@@ -28,7 +28,7 @@
 namespace h3sim {
 namespace {
 
-constexpr int kThreadsPerBlock = 128;
+constexpr int kThreadsPerBlock = 64;
 constexpr int kWarpThreads = 64;  // two warps per block, one game per warp
 
 void check(cudaError_t status, const char *call) {

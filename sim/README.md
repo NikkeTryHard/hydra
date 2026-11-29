@@ -113,12 +113,12 @@ column (rules, full observation, or token/descriptor packet).
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 39,602,381 | 1,232,731 | 32.12x | 7,317,329 | 480,394 | 15.23x | 5,659,717 | 585,230 | 9.67x |
+| 8,192 | 42,899,176 | 1,232,731 | 34.80x | 8,523,071 | 480,394 | 17.74x | 6,515,774 | 585,230 | 11.13x |
 
-Rules-only throughput reaches 48.8M decisions/s at 32,768 lanes and 50.3M at
-131,072. All values are medians of three timed repeats after a warm-up. The
+Rules-only throughput reaches 50.8M decisions/s at 131,072 lanes and 54.9M at
+524,288. All values are medians of three timed repeats after a warm-up. The
 host reference runs 439,422 decisions/s at 1,024 lanes, so the device path is
-90x faster than a single-threaded CPU loop at 8,192 lanes before any
+97x faster than a single-threaded CPU loop at 8,192 lanes before any
 multi-core comparison. The timing sweep stopped the ambient miner with
 `fish -c 'mining stop'` and restarted it afterwards, so every row had an idle
 GPU.
@@ -152,7 +152,7 @@ theoretical occupancy, 15.9% achieved). Nsight Systems attributes almost all
 GPU time to `self_play_kernel` with negligible host work inside the timed
 loop.
 
-At larger batches the same rules kernel reaches **75.3%** memory throughput at
+At larger batches the same rules kernel reaches **76.2%** memory throughput at
 524,288 lanes and **76.1%** at 2,097,152, with throughput peaking at **54.9M**
 decisions/s for 524,288–1,048,576 lanes and falling to 47.9M at 2,097,152. The
 plateau is still register-limited occupancy, not a lack of launchable work.
@@ -173,7 +173,7 @@ The rules-only kernel used to carry 24.8 KiB of local stack and peak at
 **52.6%** memory throughput. Terminal-entry, pass, and round-transition states
 now mutate in place instead of copying the 2.2 KiB state: the stack fell to
 **5.3 KiB** and rules throughput rose from 12.3M to **54.9M** decisions/s at
-the peak (39.6M at 8,192 lanes, 50.3M at 131,072, 54.9M at 524,288). The
+the peak (42.9M at 8,192 lanes, 50.8M at 131,072, 54.9M at 524,288). The
 remaining gap is occupancy: 255 registers keep two blocks per SM, and a
 168-register cap cut 131,072-lane throughput from 49.1M to 39.6M because the
 extra spills raised local traffic.
@@ -183,7 +183,7 @@ of one rules kernel plus the standalone observation kernel runs at 3.34M
 decisions/s versus 7.29M fused at 8,192 lanes, because every step reloads the
 state and the graph carries 512 nodes. A shared-state warp-per-game variant
 runs at **0.70M** decisions/s at 8,192 lanes versus **11.9M** before the
-in-place changes (39.6M now) for thread-per-game. Moving the state from local
+in-place changes (42.9M now) for thread-per-game. Moving the state from local
 to shared memory left 255 registers, so 31 idle lanes per game dominated. The
 persisted L2 window for the yaku table, the 2,256-byte State, and the
 restrict/L1 tuning are retained because they raise decisions/s and reduce DRAM
