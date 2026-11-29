@@ -162,8 +162,8 @@ The phase-cooperative look-ahead kernel reaches **85.6% compute SOL** at
 524,288 lanes (72 registers, 58.3% theoretical occupancy, 29.5 ms). It uses
 eight lanes per game to judge ron/tsumo per seat, 32 lanes for the 34 waits,
 and lanes 8–11 to build the four claim mask rows. It is exposed as
-`--lookahead` for profiling and runs at 17.6M–18.7M look-ahead decisions/s; it
-is not yet fused into the default self-play step.
+`--lookahead` and `h3sim_cuda.Batch.lookahead()`, and runs at 17.6M–18.7M
+look-ahead decisions/s; it is not yet fused into the default self-play step.
 
 The rules-only kernel is different. Each lane carries a 24.8 KiB local stack
 and the rules are sequential per game, so 255 registers cap it at two blocks

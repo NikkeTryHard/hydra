@@ -63,8 +63,10 @@ class CudaBatch {
     double time_self_play(int decisions, int warmup, int observe_each, int packet_each,
                           u64 *decision_count);
 
-    // Phase-cooperative look-ahead prototype: parallelise the yaku and wait
-    // masks across lanes. Used for profiling; not part of self-play yet.
+    // Phase-cooperative look-ahead: parallelise the yaku, wait masks and
+    // claim rows across lanes. Refreshes the cached look-ahead fields of every
+    // lane; the default self-play step still computes them inline.
+    void lookahead();
     double time_lookahead(int repeats, u64 *decision_count);
 
   private:

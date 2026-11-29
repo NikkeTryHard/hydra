@@ -168,6 +168,8 @@ class Batch {
 
     void self_play(int decisions) { batch_.self_play(decisions); }
 
+    void lookahead() { batch_.lookahead(); }
+
     py::dict observe() {
         std::vector<Observation> observations(static_cast<std::size_t>(batch_.games()));
         batch_.observe(observations.data());
@@ -237,6 +239,7 @@ PYBIND11_MODULE(h3sim_cuda, m) {
             .def("step_with_ids", &Batch::step_with_ids, py::arg("actions"), py::arg("ids"))
             .def("step_auto", &Batch::step_auto, py::arg("actions"))
             .def("self_play", &Batch::self_play, py::arg("decisions"))
+            .def("lookahead", &Batch::lookahead)
             .def("observe", &Batch::observe)
             .def("legal_masks", &Batch::legal_masks)
             .def("current_players", &Batch::current_players)

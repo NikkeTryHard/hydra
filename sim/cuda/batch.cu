@@ -518,6 +518,14 @@ void CudaBatch::download_states(State *out) {
     check(cudaStreamSynchronize(impl.stream), "state sync");
 }
 
+void CudaBatch::lookahead() {
+    Impl &impl = *impl_;
+    lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+            impl.states, impl.games, impl.tables, impl.config);
+    check(cudaGetLastError(), "lookahead_kernel");
+    check(cudaStreamSynchronize(impl.stream), "lookahead sync");
+}
+
 double CudaBatch::time_lookahead(int repeats, u64 *decision_count) {
     Impl &impl = *impl_;
     reset();

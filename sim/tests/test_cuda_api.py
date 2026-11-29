@@ -77,6 +77,7 @@ def main() -> int:
             )
         checked += 1
 
+    batch.lookahead()
     observations = batch.observe()
     if observations["hand"].shape != (1, 34):
         raise AssertionError(f"observation hand shape {observations['hand'].shape}")
