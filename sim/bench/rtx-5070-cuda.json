@@ -40,12 +40,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        2784506,
-        2782157,
-        2826091
+        2791710,
+        2791520,
+        2796315
       ],
-      "decisions_per_s_median": 2784506,
-      "steps_per_s_median": 2717.0
+      "decisions_per_s_median": 2791710,
+      "steps_per_s_median": 2726.1
     },
     {
       "games": 8192,
@@ -53,12 +53,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        11849433,
-        12099596,
-        11896582
+        12004388,
+        11841393,
+        11963689
       ],
-      "decisions_per_s_median": 11896582,
-      "steps_per_s_median": 1452.2
+      "decisions_per_s_median": 11963689,
+      "steps_per_s_median": 1460.4
     },
     {
       "games": 16384,
@@ -66,12 +66,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        11488391,
-        11490774,
-        11559520
+        11395068,
+        11387816,
+        11464407
       ],
-      "decisions_per_s_median": 11490774,
-      "steps_per_s_median": 701.3
+      "decisions_per_s_median": 11395068,
+      "steps_per_s_median": 695.5
     },
     {
       "games": 32768,
@@ -79,12 +79,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        12798060,
-        12686044,
-        12915065
+        13000936,
+        12855575,
+        12978767
       ],
-      "decisions_per_s_median": 12798060,
-      "steps_per_s_median": 390.6
+      "decisions_per_s_median": 12855575,
+      "steps_per_s_median": 392.3
     },
     {
       "games": 65536,
@@ -92,12 +92,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        12439564,
-        12531282,
-        12747442
+        12365918,
+        12315112,
+        12294352
       ],
-      "decisions_per_s_median": 12531282,
-      "steps_per_s_median": 191.2
+      "decisions_per_s_median": 12315112,
+      "steps_per_s_median": 187.9
     },
     {
       "games": 1024,
@@ -118,12 +118,12 @@
       "observe": true,
       "packet": false,
       "decisions_per_s_samples": [
-        5933862,
-        5960660,
-        6026869
+        5971325,
+        6017480,
+        5921675
       ],
-      "decisions_per_s_median": 5960660,
-      "steps_per_s_median": 727.6
+      "decisions_per_s_median": 5971325,
+      "steps_per_s_median": 728.9
     },
     {
       "games": 8192,
@@ -131,12 +131,25 @@
       "observe": false,
       "packet": true,
       "decisions_per_s_samples": [
-        4749728,
-        4751368,
-        4789972
+        4788543,
+        4767028,
+        4821542
       ],
-      "decisions_per_s_median": 4751368,
-      "steps_per_s_median": 580.0
+      "decisions_per_s_median": 4788543,
+      "steps_per_s_median": 584.5
+    },
+    {
+      "games": 131072,
+      "decisions_per_lane": 8,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        12453728,
+        12103674,
+        12264731
+      ],
+      "decisions_per_s_median": 12264731,
+      "steps_per_s_median": 93.6
     }
   ],
   "mahjax_baseline": {
@@ -159,13 +172,13 @@
   },
   "comparison": {
     "1024": {
-      "rules": 3.68,
-      "observe": 2.48
+      "rules": 3.69,
+      "observe": 2.49
     },
     "8192": {
-      "rules": 9.65,
-      "observe": 12.41,
-      "packet": 8.12
+      "rules": 9.71,
+      "observe": 12.43,
+      "packet": 8.18
     },
     "cpu_reference": {
       "games": 1024,
@@ -244,7 +257,8 @@
       "observation compiled out of the rules-only kernel via a template",
       "full-State temporaries removed from the draw path",
       "pon i32[4][34] -> u8 and hand_ids i16 -> i8 (State 2720 -> 2256 bytes)",
-      "line info off by default; nvcc --threads=0 --split-compile=0; ccache"
+      "line info off by default; nvcc --threads=0 --split-compile=0; ccache",
+      "restrict table pointers and prefer-L1 cache config for the rule kernel"
     ],
     "rules_kernel": [
       {

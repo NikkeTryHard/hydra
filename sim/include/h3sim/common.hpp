@@ -15,6 +15,12 @@
 #define H3SIM_INLINE inline
 #endif
 
+#if defined(__CUDACC__) || defined(__clang__)
+#define H3SIM_RESTRICT __restrict__
+#else
+#define H3SIM_RESTRICT
+#endif
+
 namespace h3sim {
 
 using u8 = std::uint8_t;

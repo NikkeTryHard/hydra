@@ -112,14 +112,14 @@ column (rules, full observation, or token/descriptor packet).
 
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 2,784,506 | 757,357 | 3.68x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 11,896,582 | 1,232,731 | 9.65x | 5,960,660 | 480,394 | 12.41x | 4,751,368 | 585,230 | 8.12x |
+| 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
+| 8,192 | 11,963,689 | 1,232,731 | 9.71x | 5,971,325 | 480,394 | 12.43x | 4,788,543 | 585,230 | 8.18x |
 
-Rules-only throughput continues at 11.5M decisions/s for 16,384 lanes,
-12.8M for 32,768, and 12.5M for 65,536. All values are medians of three timed
-repeats after a warm-up. The host reference runs 439,422 decisions/s at 1,024
-lanes, so the device path is 6.34x faster than a single-threaded CPU loop
-before any multi-core comparison. The timing sweep stopped the ambient miner
+Rules-only throughput continues at 11.4M decisions/s for 16,384 lanes,
+12.9M for 32,768, 12.3M for 65,536, and 12.3M for 131,072. All values are
+medians of three timed repeats after a warm-up. The host reference runs
+439,422 decisions/s at 1,024 lanes, so the device path is 6.35x faster than a
+single-threaded CPU loop before any multi-core comparison. The timing sweep stopped the ambient miner
 with `fish -c 'mining stop'` and restarted it afterwards, so every row had an
 idle GPU.
 
@@ -170,8 +170,8 @@ cut the stack only from 24.8 to 22.7 KiB and left 255 registers, so 31 idle
 lanes per game dominated. A full phase-cooperative rewrite would spend the
 same lanes on one serial decision; the current mapping is the throughput
 winner and stays the default. The persisted L2 window for the yaku table and
-the State shrink to 2,256 bytes are retained because they raise decisions/s
-and reduce DRAM demand. Exact counters and commands are in
+the State shrink to 2,256 bytes, and the restrict/L1 tuning are retained
+because they raise decisions/s and reduce DRAM demand. Exact counters and commands are in
 `sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis

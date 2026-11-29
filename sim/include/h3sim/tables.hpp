@@ -25,13 +25,13 @@ inline constexpr u8 kSuitOneDraw = 1U << 1;
 
 struct Tables {
     // 5^9 bits packed into 32-bit words: whether a suit shape is all melds.
-    const u32 *hand_bits{nullptr};
+    const u32 *H3SIM_RESTRICT hand_bits{nullptr};
     // One byte per suit shape, bit 0 complete / bit 1 one draw away.
-    const u8 *suit_flags{nullptr};
+    const u8 *H3SIM_RESTRICT suit_flags{nullptr};
     // Row-major (kSuitCodeCount, 3) packed yaku decompositions per pattern.
-    const u32 *yaku{nullptr};
+    const u32 *H3SIM_RESTRICT yaku{nullptr};
     // Row-major (kShantenRowCount, 9) marginal costs.
-    const u32 *shanten{nullptr};
+    const u32 *H3SIM_RESTRICT shanten{nullptr};
 
     H3SIM_HD bool valid() const {
         return hand_bits != nullptr && suit_flags != nullptr && yaku != nullptr &&

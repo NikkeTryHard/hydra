@@ -186,6 +186,10 @@ struct CudaBatch::Impl {
     Impl(const Tables &host_tables, EngineConfig engine_config, int lane_count, u64 seed, bool warp)
         : config(engine_config), games(lane_count), base_seed(seed), warp_layout(warp) {
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
+        // The rule kernel keeps its state in local memory and reads random
+        // table rows; give it the largest L1 carveout (no shared memory).
+        (void)cudaFuncSetCacheConfig(self_play_kernel<false>, cudaFuncCachePreferL1);
+        (void)cudaFuncSetCacheConfig(self_play_kernel<true>, cudaFuncCachePreferL1);
         const std::size_t hand_bytes = 61036 * sizeof(u32);
         const std::size_t yaku_bytes = kSuitCodeCount * 3 * sizeof(u32);
         const std::size_t shanten_bytes = kShantenRowCount * 9 * sizeof(u32);
