@@ -7,10 +7,17 @@
     "type": "Release",
     "compiler": "clang++ 23.1.5",
     "cuda_compiler": "nvcc 13.5.37",
-    "architectures": ["sm_120"],
+    "architectures": [
+      "sm_120"
+    ],
     "linker": "mold 3.0.0",
     "ccache": true,
-    "nvcc_flags": ["-O3", "--threads=0", "--split-compile=0", "-Xptxas=-O3"]
+    "nvcc_flags": [
+      "-O3",
+      "--threads=0",
+      "--split-compile=0",
+      "-Xptxas=-O3"
+    ]
   },
   "protocol": {
     "binary": "h3sim_cuda_bench",
@@ -31,7 +38,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [1275235, 1978367, 2006779],
+      "decisions_per_s_samples": [
+        1275235,
+        1978367,
+        2006779
+      ],
       "decisions_per_s_median": 1978367,
       "steps_per_s_median": 1932.0
     },
@@ -40,7 +51,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [7455533, 7441005, 7428240],
+      "decisions_per_s_samples": [
+        7455533,
+        7441005,
+        7428240
+      ],
       "decisions_per_s_median": 7441005,
       "steps_per_s_median": 908.3
     },
@@ -49,7 +64,11 @@
       "decisions_per_lane": 512,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [6588521, 6580802, 6588392],
+      "decisions_per_s_samples": [
+        6588521,
+        6580802,
+        6588392
+      ],
       "decisions_per_s_median": 6588392,
       "steps_per_s_median": 402.1
     },
@@ -58,7 +77,11 @@
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [904477, 910823, 905553],
+      "decisions_per_s_samples": [
+        904477,
+        910823,
+        905553
+      ],
       "decisions_per_s_median": 905553,
       "steps_per_s_median": 884.3
     },
@@ -67,7 +90,11 @@
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [4688728, 4675534, 4658143],
+      "decisions_per_s_samples": [
+        4688728,
+        4675534,
+        4658143
+      ],
       "decisions_per_s_median": 4675534,
       "steps_per_s_median": 570.7
     },
@@ -76,7 +103,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": true,
-      "decisions_per_s_samples": [912981, 912238, 920458],
+      "decisions_per_s_samples": [
+        912981,
+        912238,
+        920458
+      ],
       "decisions_per_s_median": 912981,
       "steps_per_s_median": 890.9
     },
@@ -85,7 +116,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": true,
-      "decisions_per_s_samples": [3832329, 3833427, 3827155],
+      "decisions_per_s_samples": [
+        3832329,
+        3833427,
+        3827155
+      ],
       "decisions_per_s_median": 3832329,
       "steps_per_s_median": 467.8
     },
@@ -93,7 +128,9 @@
       "games": 1024,
       "decisions_per_lane": 64,
       "layout": "warp-per-game (lane 0 executes, state in local memory)",
-      "decisions_per_s_samples": [370218],
+      "decisions_per_s_samples": [
+        370218
+      ],
       "decisions_per_s_median": 370218,
       "status": "rejected: one dedicated lane per game wastes 31 lanes and is slower than thread-per-game at every measured batch"
     }
@@ -103,16 +140,42 @@
     "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
     "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats",
     "decisions_per_s": {
-      "step": {"256": 305074, "1024": 757357, "2048": 881801, "4096": 1065102, "8192": 1232731},
-      "observe": {"256": 241514, "1024": 445287, "2048": 450807, "4096": 479537, "8192": 480394},
-      "packet": {"256": 231425, "1024": 482279, "2048": 455846, "4096": 449603, "8192": 585230}
+      "step": {
+        "256": 305074,
+        "1024": 757357,
+        "2048": 881801,
+        "4096": 1065102,
+        "8192": 1232731
+      },
+      "observe": {
+        "256": 241514,
+        "1024": 445287,
+        "2048": 450807,
+        "4096": 479537,
+        "8192": 480394
+      },
+      "packet": {
+        "256": 231425,
+        "1024": 482279,
+        "2048": 455846,
+        "4096": 449603,
+        "8192": 585230
+      }
     }
   },
   "comparison": {
-    "1024": {"rules": 2.61, "observe": 2.03, "packet": 1.89},
-    "8192": {"rules": 6.04, "observe": 9.73, "packet": 6.55},
+    "1024": {
+      "rules": 2.61,
+      "observe": 2.03,
+      "packet": 1.89
+    },
+    "8192": {
+      "rules": 6.04,
+      "observe": 9.73,
+      "packet": 6.55
+    },
     "ratio": "h3sim median decisions/s divided by the MahJax row at the same lane count",
-    "caveat": "The two engines use different built-in policies; both numbers include the policy, wall preparation for every step, and the full observation/packet materialisation in the matching row. MahJax's baseline is its simulator path, not the training loop."
+    "caveat": "The two engines use different built-in policies and do not perform identical per-step work. h3sim generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while h3sim's does not. h3sim writes bf16 (39x48) tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules ratio is the cleanest comparison; observe and packet ratios are indicative, not identical-work throughput."
   },
   "cpu_reference": {
     "games": 1024,

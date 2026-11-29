@@ -3,6 +3,7 @@
 // the C++ build fails loudly before a Python process is involved.
 #include "h3sim/hand.hpp"
 #include "h3sim/shanten.hpp"
+#include "h3sim/tables.hpp"
 #include "h3sim/tables_io.hpp"
 
 #include <cstdio>
@@ -47,6 +48,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     const h3sim::Tables &tables = set.view;
+
+    // 8m/8p/8s are simples; a rank-7 bound regression silently adds
+    // AllTerminalsAndHonors to hands whose winning tile is an eight.
+    check(h3sim::is_tanyao_tile(6), "7m is a simple");
+    check(h3sim::is_tanyao_tile(7), "8m is a simple");
+    check(h3sim::is_tanyao_tile(16), "8p is a simple");
+    check(h3sim::is_tanyao_tile(25), "8s is a simple");
+    check(!h3sim::is_tanyao_tile(0), "1m is not a simple");
+    check(!h3sim::is_tanyao_tile(8), "9m is not a simple");
+    check(!h3sim::is_tanyao_tile(27), "honours are not simples");
 
     check(is_tenpai(tables, {9, 10, 11, 12, 13, 14, 18, 19, 20, 27, 27, 3, 5}),
           "tenpai on a standard wait");

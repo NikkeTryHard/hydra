@@ -91,6 +91,10 @@ PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
 # nagashi, honba/kyotaku, and game end
 PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
   /path/to/pixi/python sim/tests/parity_stress.py --games 8 --steps 400
+
+# Illegal live action and stepping an already-terminal state
+PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
+  /path/to/pixi/python sim/tests/parity_illegal.py --games 2 --legal-steps 12
 ```
 
 `fuzz_hands.py` covers random hands, all yaku decompositions, fu rounding,
@@ -112,10 +116,18 @@ column (rules, full observation, or token/descriptor packet).
 | 8,192 | 7,441,005 | 1,232,731 | 6.04x | 4,675,534 | 480,394 | 9.73x | 3,832,329 | 585,230 | 6.55x |
 
 Decisions per second; all values are medians of three timed repeats after a
-warm-up. The 1,024-lane first repeat of the rules row was cold and is excluded
-from the median. The host reference runs 439,422 decisions/s at the same batch,
-so the device path is 4.5x faster than a single-threaded CPU loop before any
-multi-core comparison.
+warm-up. The first 1,024-lane rules repeat was cold; the reported value is the
+median of all three samples. The host reference runs 439,422 decisions/s at the
+same batch, so the device path is 4.5x faster than a single-threaded CPU loop
+before any multi-core comparison.
+
+The rules row is the cleanest comparison. The observe and packet rows differ in
+harness work: MahJax's rows include a scalar sink reduction to keep their
+outputs live, while h3sim writes arrays without one; h3sim's packet writes bf16
+tokens and int32 descriptors, while the MahJax producer emits f32 tokens. h3sim
+also generates walls lazily at round transitions, while MahJax prepares the
+next wall on every step. Treat the observe and packet ratios as indicative,
+not as identical-work throughput.
 
 The device path keeps each game's whole state in thread-local memory for a
 run. A warp-per-game experiment (one dedicated lane per game) was measured at

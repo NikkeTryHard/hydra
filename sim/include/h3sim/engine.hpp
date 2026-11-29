@@ -59,51 +59,62 @@ H3SIM_HD inline void step_core(const Tables &tables, State &state, int action, W
                                u64 seed, u32 &deal, const EngineConfig &config) {
     const bool is_illegal =
             action < 0 || action >= kMaxActions || state.legal_action_mask[action] == 0;
-    // Rollback is only needed on the illegal path; a legal decision must not
-    // pay for a 2.7 KB state copy.
+    // MahJax's env.step keeps the entry state when it is already terminal, and
+    // only that path needs the pre-step copy. Live illegal actions are penalized
+    // on the stepped state (after a possible round transition), not rolled back.
+    const bool was_done = state.terminated || state.truncated;
+    const int loser = state.current_player;
     State before;
-    if (is_illegal) {
+    if (was_done) {
         before = state;
     }
     const i32 previous_step_count = state.step_count;
-
-    if (action == kActionKyuushu && !slot.ready) {
-        prepare_next_wall(tables, config.rules, seed, deal, slot);
-        ++deal;
-    }
 
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = 0.0F;
     }
 
-    apply_action(state, action, tables, slot.round, config.rules);
-    // A KYUUSHU branch builds a fresh round state; the env-level counter is
-    // whatever the caller's step had plus one, independent of that reset.
-    state.step_count = previous_step_count + 1;
-
-    if (state.terminated || state.truncated) {
+    if (was_done) {
+        state = before;
         for (int player = 0; player < kPlayers; ++player) {
             state.rewards[player] = 0.0F;
         }
-    }
-    if (state.round.terminated_round && config.one_round) {
-        state.terminated = 1;
-    }
-    if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
-        !state.terminated) {
-        if (!slot.ready) {
+    } else {
+        if (action == kActionKyuushu && !slot.ready) {
             prepare_next_wall(tables, config.rules, seed, deal, slot);
             ++deal;
         }
-        start_next_round_or_end_game(tables, state, slot.round, config.rules);
+
+        apply_action(state, action, tables, slot.round, config.rules);
+        // A KYUUSHU branch builds a fresh round state; the env-level counter is
+        // whatever the caller's step had plus one, independent of that reset.
+        state.step_count = previous_step_count + 1;
+
+        if (state.terminated || state.truncated) {
+            for (int player = 0; player < kPlayers; ++player) {
+                state.rewards[player] = 0.0F;
+            }
+        }
+        if (state.round.terminated_round && config.one_round) {
+            state.terminated = 1;
+        }
+        if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
+            !state.terminated) {
+            if (!slot.ready) {
+                prepare_next_wall(tables, config.rules, seed, deal, slot);
+                ++deal;
+            }
+            start_next_round_or_end_game(tables, state, slot.round, config.rules);
+        }
     }
 
     if (is_illegal) {
-        state = before;
+        // JAX uses the player that was to act at entry, even when the illegal
+        // action also advanced the round.
         for (int player = 0; player < kPlayers; ++player) {
             state.rewards[player] = 3.0F;
         }
-        state.rewards[state.current_player] = -1.0F;
+        state.rewards[loser] = -1.0F;
         state.terminated = 1;
     }
 
