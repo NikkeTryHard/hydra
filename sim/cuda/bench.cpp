@@ -23,13 +23,14 @@ struct Options {
     int observe_each = 0;
     int warp_layout = 0;
     int packet_each = 0;
+    int lookahead = 0;
     unsigned long long seed = 20261123;
     std::string tables = "sim/assets";
 };
 
 void usage(const char *program) {
     std::printf("usage: %s [--games N] [--decisions N] [--warmup N] [--repeats N]\n"
-                "          [--observe] [--seed N] [--tables DIR]\n",
+                "          [--observe] [--packet] [--lookahead] [--seed N] [--tables DIR]\n",
                 program);
 }
 
@@ -63,6 +64,8 @@ int main(int argc, char **argv) {
             options.warp_layout = 1;
         } else if (std::strcmp(arg, "--packet") == 0) {
             options.packet_each = 1;
+        } else if (std::strcmp(arg, "--lookahead") == 0) {
+            options.lookahead = 1;
         } else if (std::strcmp(arg, "--seed") == 0 && index + 1 < argc) {
             options.seed = std::strtoull(argv[++index], nullptr, 10);
         } else if (std::strcmp(arg, "--tables") == 0 && index + 1 < argc) {
@@ -86,6 +89,15 @@ int main(int argc, char **argv) {
     h3sim::EngineConfig config;
     h3sim::CudaBatch batch(tables.view, config, options.games, options.seed,
                            options.warp_layout != 0);
+
+    if (options.lookahead != 0) {
+        h3sim::u64 decisions = 0;
+        const double seconds = batch.time_lookahead(options.repeats, &decisions);
+        const double per_second = static_cast<double>(decisions) / seconds;
+        std::printf("games=%d lookahead_repeats=%d elapsed=%.3fs decisions_per_s=%.0f\n",
+                    options.games, options.repeats, seconds, per_second);
+        return 0;
+    }
 
     for (int repeat = 0; repeat < options.repeats; ++repeat) {
         h3sim::u64 decisions = 0;

@@ -9,6 +9,8 @@
 #include "h3sim/common.hpp"
 #include "h3sim/cuda_batch.hpp"
 #include "h3sim/engine.hpp"
+#include "h3sim/evaluate.hpp"
+#include "h3sim/hand.hpp"
 #include "h3sim/observation.hpp"
 #include "h3sim/state.hpp"
 #include "h3sim/tables.hpp"
@@ -152,6 +154,75 @@ __global__ void step_kernel(State *states, const i32 *actions, u32 *deals, u64 b
     deals[lane] = deal;
 }
 
+
+// Phase-cooperative look-ahead prototype: one warp per game. The current
+// player's 34 waits are split across lanes, and lanes 0..3 judge one seat's
+// ron/tsumo in parallel. The result is written back into the shared State.
+__global__ __maxnreg__(72) void lookahead_kernel(State *states, int games, Tables tables, EngineConfig config) {
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int game = static_cast<int>(blockIdx.x) * 2 + warp;
+    if (game >= games) {
+        return;
+    }
+    __shared__ State shared_states[2];
+    State &state = shared_states[warp];
+    if (lane == 0) {
+        state = states[game];
+    }
+    __syncwarp();
+
+    const int current = state.current_player;
+    i8 hand[37];
+    for (int face = 0; face < 37; ++face) {
+        hand[face] = state.players.hand_with_red[current][face];
+    }
+    for (int wait = lane; wait < kTileTypes; wait += 32) {
+        state.players.can_win[current][wait] = hand_can_ron(tables, hand, wait) ? 1 : 0;
+    }
+
+    // Eight independent judgements: one ron and one tsumo per seat. Two lanes
+    // per seat halve the yaku critical path compared with one lane per seat.
+    if (lane < 8) {
+        const int player = lane / 2;
+        const bool is_ron = (lane % 2) == 0;
+        i8 indicators[kMaxDoraIndicators];
+        i8 ura[kMaxDoraIndicators];
+        dora_indicators_for_state(state, indicators, ura);
+        i32 rows[2][kTileTypes] = {};
+        dora_rows(config.rules, indicators, ura, rows);
+        i32 dora[kTileTypes];
+        select_dora(rows, state.players.riichi[player] != 0, dora);
+        const int tile = is_ron
+                                 ? (state.round.target >= 0 ? state.round.target
+                                                            : state.round.last_draw)
+                                 : state.round.deck[state.round.next_deck_ix];
+        const YakuValue value =
+                judge_hand(tables, state, config.rules, player, is_ron, tile, dora);
+        const int column = is_ron ? kWinCurrentTile : kWinNextDraw;
+        state.players.has_yaku[player][column] = value.has_yaku ? 1 : 0;
+        state.players.fan[player][column] = value.fan;
+        state.players.fu[player][column] = value.fu;
+    }
+
+    // Lanes 8..11 compute the four claim rows for the tile on offer. This is
+    // the mask half of the look-ahead; lanes 0..7 are still judging yaku.
+    __syncwarp();
+    if (lane >= 8 && lane < 12) {
+        const int player = lane - 8;
+        const int tile = state.round.target;
+        if (tile >= 0) {
+            mask_after_discard_no_chi(state, state.players.hand_with_red[player], player, tile,
+                                      config.rules,
+                                      state.players.legal_action_mask[player]);
+        }
+    }
+
+    __syncwarp();
+    if (lane == 0) {
+        states[game] = state;
+    }
+}
 
 __global__ void observe_kernel(const State *states, Observation *observations, int games,
                                Tables tables) {
@@ -445,6 +516,35 @@ void CudaBatch::download_states(State *out) {
                           cudaMemcpyDeviceToHost, impl.stream),
           "copy states");
     check(cudaStreamSynchronize(impl.stream), "state sync");
+}
+
+double CudaBatch::time_lookahead(int repeats, u64 *decision_count) {
+    Impl &impl = *impl_;
+    reset();
+    lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+            impl.states, impl.games, impl.tables, impl.config);
+    check(cudaGetLastError(), "lookahead warmup");
+    check(cudaStreamSynchronize(impl.stream), "lookahead warmup sync");
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    check(cudaEventCreate(&start), "event create");
+    check(cudaEventCreate(&stop), "event create");
+    check(cudaEventRecord(start, impl.stream), "event record");
+    for (int index = 0; index < repeats; ++index) {
+        lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+                impl.states, impl.games, impl.tables, impl.config);
+    }
+    check(cudaGetLastError(), "lookahead kernel");
+    check(cudaEventRecord(stop, impl.stream), "event record");
+    check(cudaEventSynchronize(stop), "event sync");
+    float milliseconds = 0.0F;
+    check(cudaEventElapsedTime(&milliseconds, start, stop), "event elapsed");
+    check(cudaEventDestroy(start), "event destroy");
+    check(cudaEventDestroy(stop), "event destroy");
+    if (decision_count != nullptr) {
+        *decision_count = static_cast<u64>(repeats) * static_cast<u64>(impl.games);
+    }
+    return static_cast<double>(milliseconds) / 1000.0;
 }
 
 double CudaBatch::time_self_play(int decisions, int warmup, int observe_each, int packet_each,

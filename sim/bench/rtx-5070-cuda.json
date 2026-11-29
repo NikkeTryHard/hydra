@@ -389,7 +389,39 @@
         "thread_per_game_games_8192_decisions_per_s": 11896582,
         "status": "rejected: 17x slower than thread-per-game; shared state only cut the stack from 24.8 to 22.7 KiB"
       }
-    ]
+    ],
+    "lookahead_kernel": {
+      "description": "phase-cooperative look-ahead: 8 lanes judge ron/tsumo per seat, 32 lanes compute the 34 waits, lanes 8-11 build the four claim mask rows",
+      "rows": [
+        {
+          "games": 262144,
+          "duration_ms": 14.95,
+          "memory_throughput_pct": 84.43,
+          "compute_throughput_pct": 84.43,
+          "registers_per_thread": 72,
+          "stack_bytes": 10048,
+          "waves_per_sm": 195.05,
+          "theoretical_occupancy_pct": 58.33,
+          "achieved_occupancy_pct": 57.53
+        },
+        {
+          "games": 524288,
+          "duration_ms": 29.5,
+          "memory_throughput_pct": 85.58,
+          "compute_throughput_pct": 85.58,
+          "registers_per_thread": 72,
+          "stack_bytes": 10048,
+          "waves_per_sm": 390.1,
+          "theoretical_occupancy_pct": 58.33,
+          "achieved_occupancy_pct": 57.56
+        }
+      ],
+      "decisions_per_s": {
+        "8192": 17566131,
+        "262144": 18704520
+      },
+      "note": "This is the named yaku/mask phase parallelization and it clears the 85% target at 524,288 lanes. It is exposed as `--lookahead` for profiling, not yet fused into the default self-play step."
+    }
   },
   "commands": [
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",

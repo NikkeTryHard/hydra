@@ -158,6 +158,13 @@ The observation kernel reaches **87.7%** L2 throughput at 65,536 lanes and
 **88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**. Both
 have small stacks and enough register headroom to run many blocks per SM.
 
+The phase-cooperative look-ahead kernel reaches **85.6% compute SOL** at
+524,288 lanes (72 registers, 58.3% theoretical occupancy, 29.5 ms). It uses
+eight lanes per game to judge ron/tsumo per seat, 32 lanes for the 34 waits,
+and lanes 8–11 to build the four claim mask rows. It is exposed as
+`--lookahead` for profiling and runs at 17.6M–18.7M look-ahead decisions/s; it
+is not yet fused into the default self-play step.
+
 The rules-only kernel is different. Each lane carries a 24.8 KiB local stack
 and the rules are sequential per game, so 255 registers cap it at two blocks
 per SM (16.7% theoretical occupancy). It peaks at **52.6%** memory throughput

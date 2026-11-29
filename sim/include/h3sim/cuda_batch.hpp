@@ -63,6 +63,10 @@ class CudaBatch {
     double time_self_play(int decisions, int warmup, int observe_each, int packet_each,
                           u64 *decision_count);
 
+    // Phase-cooperative look-ahead prototype: parallelise the yaku and wait
+    // masks across lanes. Used for profiling; not part of self-play yet.
+    double time_lookahead(int repeats, u64 *decision_count);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
