@@ -152,6 +152,11 @@ theoretical occupancy, 15.9% achieved). Nsight Systems attributes almost all
 GPU time to `self_play_kernel` with negligible host work inside the timed
 loop.
 
+At larger batches the same rules kernel reaches **75.3%** memory throughput at
+524,288 lanes and **76.1%** at 2,097,152, with throughput peaking at **54.9M**
+decisions/s for 524,288–1,048,576 lanes and falling to 47.9M at 2,097,152. The
+plateau is still register-limited occupancy, not a lack of launchable work.
+
 The data-parallel kernels meet the 85% speed-of-light target at large batch.
 The observation kernel reaches **87.7%** L2 throughput at 65,536 lanes and
 **88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**. Both
@@ -167,10 +172,11 @@ look-ahead decisions/s; it is not yet fused into the default self-play step.
 The rules-only kernel used to carry 24.8 KiB of local stack and peak at
 **52.6%** memory throughput. Terminal-entry, pass, and round-transition states
 now mutate in place instead of copying the 2.2 KiB state: the stack fell to
-**5.3 KiB** and rules throughput rose from 12.3M to **50.3M** decisions/s
-(39.6M at 8,192 lanes, 50.3M at 131,072). The remaining gap is occupancy: 255
-registers keep two blocks per SM, and a 128-register cap cut throughput because
-the extra spills raised local traffic.
+**5.3 KiB** and rules throughput rose from 12.3M to **54.9M** decisions/s at
+the peak (39.6M at 8,192 lanes, 50.3M at 131,072, 54.9M at 524,288). The
+remaining gap is occupancy: 255 registers keep two blocks per SM, and a
+168-register cap cut 131,072-lane throughput from 49.1M to 39.6M because the
+extra spills raised local traffic.
 
 A per-decision split of rules and observation was also measured: a CUDA graph
 of one rules kernel plus the standalone observation kernel runs at 3.34M

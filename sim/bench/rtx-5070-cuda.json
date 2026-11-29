@@ -460,7 +460,37 @@
       "theoretical_occupancy_pct": 16.67,
       "achieved_occupancy_pct": 15.83,
       "note": "i8 dora row/indicator arrays cut another 384 bytes of stack; rules throughput rose to 39.6M at 8192 and 50.3M at 131072 decisions/s"
-    }
+    },
+    "large_batch_scaling": [
+      {
+        "games": 131072,
+        "memory_throughput_pct": 68.32,
+        "duration_ms": 212.01,
+        "achieved_occupancy_pct": 15.83,
+        "decisions_per_s": 39602381
+      },
+      {
+        "games": 524288,
+        "memory_throughput_pct": 75.32,
+        "duration_ms": 98.05,
+        "achieved_occupancy_pct": 15.46,
+        "decisions_per_s": 54932673
+      },
+      {
+        "games": 1048576,
+        "memory_throughput_pct": 75.24,
+        "duration_ms": 196.49,
+        "achieved_occupancy_pct": 15.51,
+        "decisions_per_s": 54910408
+      },
+      {
+        "games": 2097152,
+        "memory_throughput_pct": 76.11,
+        "duration_ms": 217.25,
+        "achieved_occupancy_pct": 15.3,
+        "decisions_per_s": 47888100
+      }
+    ]
   },
   "commands": [
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",
