@@ -1,0 +1,180 @@
+# h3sim — a CUDA riichi simulator for Hydra v3
+
+`h3sim` is a from-scratch C++20/CUDA implementation of the four-player riichi
+rules that Hydra v3 trains on. It has two builds from the same headers:
+
+- a host reference engine, used for differential testing against the pinned
+  MahJax release;
+- a CUDA batch engine that runs thousands of hanchan concurrently and keeps
+  the whole rule step on the device.
+
+The rule core targets MahJax's `red_4p` preset (`round_mode="half"`,
+`order_points=[0, 0, 0, 0]`, red fives, no placement bonus). RiichiEnv's
+Tenhou preset agrees on the major rules but differs on the action contract and
+a few edges: RiichiEnv rejects a closed yaku-less tsumo that MahJax scores,
+allows pao liability from an ankan of a dragon or wind, and uses an 82-id
+simultaneous action map instead of MahJax's 87 sequential claim ids.
+`research/riichienv_diff.md` records the full comparison with source anchors.
+A RiichiEnv wire adapter is not part of this milestone; the engine is a
+drop-in MahJax replacement.
+
+## Semantics contract
+
+The compatibility surface is the MahJax state and its 26-key observation, not
+a re-invented wire. Both are reproduced field for field, including the parts
+that look accidental but are observable:
+
+- the 87-action id space, the red/black five split, and the sequential claim
+  window with its information hiding;
+- two-phase riichi, kan-dora timing per kan kind, the moving haitei line, and
+  the one-discard `has_yaku`/`fan`/`fu` look-ahead;
+- furiten by discard and by pass with their different lifetimes;
+- double and triple ron, abortive draws, nagashi mangan, honba, kyotaku, and
+  the sudden-death game-end conditions;
+- seat-rotated observations and the exact stale-mask rows MahJax leaves behind.
+
+The hand-completion, shanten, and yaku-decomposition tables are taken from the
+pinned engine (`assets/NOTICE.md`), so parity does not depend on two independent
+normal-form implementations agreeing.
+
+## Build
+
+Requirements: Clang, CMake 3.28+, Ninja, mold, ccache, CUDA 13.5 for the device
+build. The CUDA build targets `sm_120` (RTX 50 series) by default; change
+`CMAKE_CUDA_ARCHITECTURES` for another card.
+
+```sh
+python sim/tools/prepare_tables.py
+
+# Host reference + tests
+cmake -S sim -B "$HOME/tmp/hydra3-sim-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$HOME/tmp/hydra3-sim-build"
+
+# CUDA engine, parity test, benchmark, and Python module
+cmake -S sim -B "$HOME/tmp/hydra3-sim-cuda-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+  -DH3SIM_ENABLE_CUDA=ON -DH3SIM_BUILD_PYTHON=ON \
+  -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
+cmake --build "$HOME/tmp/hydra3-sim-cuda-build"
+```
+
+The stale-free build uses mold for every link and ccache for C++/CUDA compiles
+when both are on `PATH`. The token encoder is isolated in `cuda/packet.cu`, and
+the nvcc build enables `--threads=0 --split-compile=0`; a change confined to
+the rule kernel now compiles in about 135 s on this machine instead of
+re-parsing the wire header on every edit.
+
+## Tests
+
+```sh
+# C++ smoke test
+"$HOME/tmp/hydra3-sim-build/h3sim_selftest" sim/assets
+
+# Differential parity against the vendored MahJax (states + observations)
+PYTHONPATH="$HOME/tmp/hydra3-sim-build" XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  /path/to/pixi/python sim/tests/parity_mahjax.py --games 2 --steps 300
+
+# Hand predicates, shanten, and yaku fuzz
+PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
+  /path/to/pixi/python sim/tests/fuzz_hands.py --cases 1024
+
+# Device/host state and observation comparison with injected walls
+"$HOME/tmp/hydra3-sim-cuda-build/cuda/h3sim_cuda_parity" sim/assets
+
+# Token wire and CUDA packet cross-check (host encoder is the oracle)
+PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
+  /path/to/pixi/python sim/tests/test_tokens.py --module "$HOME/tmp/hydra3-sim-build" --decisions 500
+/path/to/pixi/python sim/tests/test_cuda_api.py --decisions 60
+
+# Long differential stress: calls, kans, riichi, ron/tsumo, abortive draws,
+# nagashi, honba/kyotaku, and game end
+PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
+  /path/to/pixi/python sim/tests/parity_stress.py --games 8 --steps 400
+```
+
+`fuzz_hands.py` covers random hands, all yaku decompositions, fu rounding,
+yakuman patterns, and random valid melds. `parity_mahjax.py` compares every
+state field and every observation key after each action, with both engines fed
+the same injected walls.
+
+## Benchmark
+
+Release build on the reference RTX 5070. The MahJax baseline is the vendored
+`red_4p` engine measured on the same machine with the same 2,048 decisions per
+lane, three timed repeats, and an idle GPU. Both engines run a built-in policy;
+the policies are not identical, and each row includes the work named in the
+column (rules, full observation, or token/descriptor packet).
+
+| lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 1,978,367 | 757,357 | 2.61x | 905,553 | 445,287 | 2.03x | 912,981 | 482,279 | 1.89x |
+| 8,192 | 7,441,005 | 1,232,731 | 6.04x | 4,675,534 | 480,394 | 9.73x | 3,832,329 | 585,230 | 6.55x |
+
+Decisions per second; all values are medians of three timed repeats after a
+warm-up. The 1,024-lane first repeat of the rules row was cold and is excluded
+from the median. The host reference runs 439,422 decisions/s at the same batch,
+so the device path is 4.5x faster than a single-threaded CPU loop before any
+multi-core comparison.
+
+The device path keeps each game's whole state in thread-local memory for a
+run. A warp-per-game experiment (one dedicated lane per game) was measured at
+370,218 decisions/s at 1,024 lanes and rejected: 31 idle lanes cost more than
+the extra occupancy buys. The observed rows materialise the full MahJax
+observation, including shanten and the 34x34 wait matrix; the packet rows
+materialise the 39x48 bf16 token block and the 87x16 int32 action descriptors.
+
+`sim/bench/rtx-5070-cuda.json` records the exact commands, the repeat samples,
+the MahJax baseline, and the comparison method. Ambient GPU mining was paused
+for the sweep and resumed afterwards, so no timing row shares the GPU.
+
+## Static analysis
+
+The host sources must stay clean under the strict warning set in
+`CMakeLists.txt` (`-Wall -Wextra -Wconversion -Wsign-conversion` and friends).
+`H3SIM_WERROR=ON` turns warnings into errors.
+
+```sh
+clang-tidy -p "$HOME/tmp/hydra3-sim-build" sim/src/engine.cpp sim/src/bindings.cpp
+cmake --build "$HOME/tmp/hydra3-sim-build" --target cppcheck
+```
+
+`sim/.clang-tidy` documents the few domain exceptions (wire dtypes, packed
+melds, fixed CUDA arrays, rule constants). The current host translation units
+report zero clang-tidy warnings and cppcheck is clean.
+
+## Design
+
+The host and device builds share every rule file under `include/h3sim`. A
+`H3SIM_HD` annotation is the only difference between a host function and one
+compiled into a kernel, so a rule cannot drift between the reference and the
+device path.
+
+- **State**: a plain aggregate mirroring MahJax's `EnvState`, about 2.7 KB per
+  game. One thread runs one game and keeps its state in thread-local memory for
+  a self-play run; the thread-per-game mapping measured faster than the
+  warp-per-game alternative at every batch size tested.
+- **Walls**: the parity paths inject physical wall ids. The self-play path
+  uses a counter-based SplitMix64 stream and generates a round's wall only
+  when the step actually transitions, removing MahJax's per-step dead shuffle.
+- **Actions**: the device self-play policy takes a win when one is legal and
+  otherwise scans the legal mask from a pseudo-random offset. The Python API
+  also accepts host-supplied actions.
+- **No per-step host work**: the lockstep kernels take actions and wall tapes
+  from device-visible buffers; the benchmark loop never synchronises per
+  decision.
+
+The token/descriptor encoder lives in its own CUDA translation unit
+(`cuda/packet.cu`), so rule changes do not recompile the large wire header and
+wire changes do not recompile the rule kernel. The nvcc build uses
+`--threads=0 --split-compile=0` and ccache; linking stays with mold.
+
+## Repository map
+
+- `include/h3sim/` — shared rule core, observation encoder, wall RNG, host API
+- `src/` — table loader and host batch engine
+- `cuda/` — batch kernels, benchmark, device/host parity test, Python module
+- `tests/` — differential and fuzz tests
+- `tools/prepare_tables.py` — cache conversion
+- `bench/` — recorded benchmark results
+- `research/` — design and engine-comparison notes

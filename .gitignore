@@ -9,3 +9,6 @@ runs/
 .serena/
 vendor/hydra2/
 /ppo.local.args
+# h3sim build products and generated tables
+/sim/assets/*.bin
+/.jax-cache/

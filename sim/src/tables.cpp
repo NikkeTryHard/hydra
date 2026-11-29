@@ -1,0 +1,83 @@
+// Cache table loading and the derived one-byte suit flags.
+#include "h3sim/tables.hpp"
+
+#include "h3sim/common.hpp"
+#include "h3sim/tables_io.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace h3sim {
+namespace {
+
+template <typename T>
+bool read_binary(const std::string &path, std::size_t count, std::vector<T> &out) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) {
+        return false;
+    }
+    const std::streamsize size = stream.tellg();
+    if (size < 0 || static_cast<std::size_t>(size) != count * sizeof(T)) {
+        return false;
+    }
+    stream.seekg(0);
+    out.resize(count);
+    stream.read(reinterpret_cast<char *>(out.data()), size);
+    return stream.good();
+}
+
+bool shape_is_melds(const std::vector<u32> &bits, int code) {
+    return ((bits[static_cast<std::size_t>(code) >> 5] >> (static_cast<u32>(code) & 31U)) & 1U) !=
+           0;
+}
+
+void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
+    flags.assign(kSuitCodeCount, 0);
+    for (std::size_t code = 0; code < kSuitCodeCount; ++code) {
+        const auto value = static_cast<int>(code);
+        u8 entry = 0;
+        if (shape_is_melds(bits, value)) {
+            entry |= kSuitComplete;
+        }
+        int remaining = value;
+        for (int rank = 8; rank >= 0; --rank) {
+            const int digit = remaining % 5;
+            remaining /= 5;
+            if (digit < 4 && shape_is_melds(bits, value + pow5(8 - rank))) {
+                entry |= kSuitOneDraw;
+            }
+        }
+        flags[code] = entry;
+    }
+}
+
+} // namespace
+
+bool load_tables(const std::string &directory, TableSet &set, std::string &error) {
+    const std::string hand_path = directory + "/hand_cache.bin";
+    const std::string yaku_path = directory + "/yaku_cache.bin";
+    const std::string shanten_path = directory + "/shanten_cache.bin";
+    if (!read_binary(hand_path, 61036, set.hand)) {
+        error = "cannot read " + hand_path;
+        return false;
+    }
+    if (!read_binary(yaku_path, kSuitCodeCount * 3, set.yaku)) {
+        error = "cannot read " + yaku_path;
+        return false;
+    }
+    if (!read_binary(shanten_path, kShantenRowCount * 9, set.shanten)) {
+        error = "cannot read " + shanten_path;
+        return false;
+    }
+    derive_suit_flags(set.hand, set.suit_flags);
+    set.view.hand_bits = set.hand.data();
+    set.view.suit_flags = set.suit_flags.data();
+    set.view.yaku = set.yaku.data();
+    set.view.shanten = set.shanten.data();
+    return true;
+}
+
+} // namespace h3sim
