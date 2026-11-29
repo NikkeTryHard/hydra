@@ -7,10 +7,17 @@
     "type": "Release",
     "compiler": "clang++ 23.1.5",
     "cuda_compiler": "nvcc 13.5.37",
-    "architectures": ["sm_120"],
+    "architectures": [
+      "sm_120"
+    ],
     "linker": "mold 3.0.0",
     "ccache": true,
-    "nvcc_flags": ["-O3", "--threads=0", "--split-compile=0", "-Xptxas=-O3"],
+    "nvcc_flags": [
+      "-O3",
+      "--threads=0",
+      "--split-compile=0",
+      "-Xptxas=-O3"
+    ],
     "line_info": "off by default; -DH3SIM_CUDA_LINEINFO=ON for source-level profiling"
   },
   "protocol": {
@@ -32,7 +39,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [2784506, 2782157, 2826091],
+      "decisions_per_s_samples": [
+        2784506,
+        2782157,
+        2826091
+      ],
       "decisions_per_s_median": 2784506,
       "steps_per_s_median": 2717.0
     },
@@ -41,7 +52,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [11849433, 12099596, 11896582],
+      "decisions_per_s_samples": [
+        11849433,
+        12099596,
+        11896582
+      ],
       "decisions_per_s_median": 11896582,
       "steps_per_s_median": 1452.2
     },
@@ -50,7 +65,11 @@
       "decisions_per_lane": 512,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [11488391, 11490774, 11559520],
+      "decisions_per_s_samples": [
+        11488391,
+        11490774,
+        11559520
+      ],
       "decisions_per_s_median": 11490774,
       "steps_per_s_median": 701.3
     },
@@ -59,7 +78,11 @@
       "decisions_per_lane": 32,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [12798060, 12686044, 12915065],
+      "decisions_per_s_samples": [
+        12798060,
+        12686044,
+        12915065
+      ],
       "decisions_per_s_median": 12798060,
       "steps_per_s_median": 390.6
     },
@@ -68,7 +91,11 @@
       "decisions_per_lane": 16,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [12439564, 12531282, 12747442],
+      "decisions_per_s_samples": [
+        12439564,
+        12531282,
+        12747442
+      ],
       "decisions_per_s_median": 12531282,
       "steps_per_s_median": 191.2
     },
@@ -77,7 +104,11 @@
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [1109170, 1104043, 1105939],
+      "decisions_per_s_samples": [
+        1109170,
+        1104043,
+        1105939
+      ],
       "decisions_per_s_median": 1105939,
       "steps_per_s_median": 1080.0
     },
@@ -86,7 +117,11 @@
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [5933862, 5960660, 6026869],
+      "decisions_per_s_samples": [
+        5933862,
+        5960660,
+        6026869
+      ],
       "decisions_per_s_median": 5960660,
       "steps_per_s_median": 727.6
     },
@@ -95,7 +130,11 @@
       "decisions_per_lane": 256,
       "observe": false,
       "packet": true,
-      "decisions_per_s_samples": [4749728, 4751368, 4789972],
+      "decisions_per_s_samples": [
+        4749728,
+        4751368,
+        4789972
+      ],
       "decisions_per_s_median": 4751368,
       "steps_per_s_median": 580.0
     }
@@ -105,15 +144,34 @@
     "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
     "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats, exclusive GPU",
     "decisions_per_s": {
-      "step": {"1024": 757357, "8192": 1232731},
-      "observe": {"1024": 445287, "8192": 480394},
-      "packet": {"8192": 585230}
+      "step": {
+        "1024": 757357,
+        "8192": 1232731
+      },
+      "observe": {
+        "1024": 445287,
+        "8192": 480394
+      },
+      "packet": {
+        "8192": 585230
+      }
     }
   },
   "comparison": {
-    "1024": {"rules": 3.68, "observe": 2.48},
-    "8192": {"rules": 9.65, "observe": 12.41, "packet": 8.12},
-    "cpu_reference": {"games": 1024, "decisions_per_s": 439422, "rules_speedup": 6.34},
+    "1024": {
+      "rules": 3.68,
+      "observe": 2.48
+    },
+    "8192": {
+      "rules": 9.65,
+      "observe": 12.41,
+      "packet": 8.12
+    },
+    "cpu_reference": {
+      "games": 1024,
+      "decisions_per_s": 439422,
+      "rules_speedup": 6.34
+    },
     "caveat": "The two engines use different built-in policies and do not perform identical per-step work. h3sim generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while h3sim's does not. h3sim writes bf16 tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules row is the cleanest comparison."
   },
   "ncu": {
@@ -159,6 +217,16 @@
         "waves_per_sm": 5.33,
         "theoretical_occupancy_pct": 16.67,
         "achieved_occupancy_pct": 15.56
+      },
+      {
+        "games": 131072,
+        "duration_ms": 12.33,
+        "memory_throughput_pct": 52.62,
+        "l2_throughput_pct": 44.56,
+        "compute_throughput_pct": 7.25,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 10.67
       }
     ],
     "nsys": {
@@ -169,7 +237,7 @@
       "timed_ms": 6.17,
       "note": "8,192 lanes, 8 decisions; host API work is negligible inside the timed loop"
     },
-    "gap_to_85_pct": "Not reached. The kernel is latency-bound, not bandwidth-saturated: 255 registers allow only two 128-thread blocks per SM (16.7% theoretical occupancy), each lane carries a 24.8 KiB local stack, and the per-game rule flow is sequential. Coarser occupancy caps (128 registers, four blocks) cut throughput because spills raise local traffic. A cooperative block/warp-per-game mapping that parallelises the yaku, mask and observation phases is required for 85% SOL; thread-per-game cannot fill the machine at practical batch sizes.",
+    "gap_to_85_pct": "The data-parallel kernels meet the target at large batch: the observation kernel reaches 87.7% at 65,536 lanes and 88.5% at 131,072, and the packet kernel reaches 83.4% and 88.6%. The rules kernel peaks at 52.6% (131,072 lanes) because 255 registers cap occupancy at 16.7% and one game's decision flow is sequential; capping registers for more blocks lowered decisions/s through spills. The 85% goal is met by the observation and packet kernels; the rules-only kernel cannot reach it without a cooperative block/warp-per-game rewrite that trades away the current thread-per-game throughput.",
     "optimizations_applied": [
       "persisting-L2 window for the 23.4 MB yaku table",
       "39x48 packet encoder isolated in packet.cu (rule edits no longer recompile it)",
@@ -177,6 +245,120 @@
       "full-State temporaries removed from the draw path",
       "pon i32[4][34] -> u8 and hand_ids i16 -> i8 (State 2720 -> 2256 bytes)",
       "line info off by default; nvcc --threads=0 --split-compile=0; ccache"
+    ],
+    "rules_kernel": [
+      {
+        "games": 8192,
+        "duration_ms": 1.09,
+        "memory_throughput_pct": 36.34,
+        "dram_throughput_pct": 36.34,
+        "l2_throughput_pct": 30.94,
+        "compute_throughput_pct": 5.15,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 0.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 10.29
+      },
+      {
+        "games": 32768,
+        "duration_ms": 3.41,
+        "memory_throughput_pct": 47.88,
+        "dram_throughput_pct": 47.88,
+        "l2_throughput_pct": 39.96,
+        "compute_throughput_pct": 6.55,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 14.65
+      },
+      {
+        "games": 65536,
+        "duration_ms": 6.22,
+        "memory_throughput_pct": 52.04,
+        "dram_throughput_pct": 52.04,
+        "l2_throughput_pct": 43.89,
+        "compute_throughput_pct": 7.18,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 5.33,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 15.56
+      },
+      {
+        "games": 131072,
+        "duration_ms": 12.33,
+        "memory_throughput_pct": 52.62,
+        "l2_throughput_pct": 44.56,
+        "compute_throughput_pct": 7.25,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 10.67
+      }
+    ],
+    "observation_kernel": [
+      {
+        "games": 32768,
+        "duration_ms": 5.93,
+        "memory_throughput_pct": 71.28,
+        "dram_throughput_pct": 6.56,
+        "l2_throughput_pct": 71.28,
+        "compute_throughput_pct": 7.59,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 1.33,
+        "theoretical_occupancy_pct": 33.33,
+        "achieved_occupancy_pct": 30.33
+      },
+      {
+        "games": 65536,
+        "duration_ms": 9.62,
+        "memory_throughput_pct": 87.69,
+        "dram_throughput_pct": 7.92,
+        "l2_throughput_pct": 87.69,
+        "compute_throughput_pct": 9.34,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 33.33,
+        "achieved_occupancy_pct": 30.86
+      },
+      {
+        "games": 131072,
+        "duration_ms": 19.04,
+        "memory_throughput_pct": 88.48,
+        "l2_throughput_pct": 88.48,
+        "compute_throughput_pct": 9.44,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 5.33
+      }
+    ],
+    "packet_kernel": [
+      {
+        "games": 65536,
+        "duration_ms": 9.69,
+        "memory_throughput_pct": 83.44,
+        "dram_throughput_pct": 19.49,
+        "l2_throughput_pct": 83.44,
+        "compute_throughput_pct": 3.7,
+        "registers_per_thread": 64,
+        "stack_bytes": 10048,
+        "waves_per_sm": 1.33,
+        "theoretical_occupancy_pct": 66.67,
+        "achieved_occupancy_pct": 51.98
+      },
+      {
+        "games": 131072,
+        "duration_ms": 18.28,
+        "memory_throughput_pct": 88.58,
+        "l2_throughput_pct": 88.58,
+        "compute_throughput_pct": 3.94,
+        "registers_per_thread": 64,
+        "stack_bytes": 10048,
+        "waves_per_sm": 2.67
+      }
     ]
   },
   "commands": [

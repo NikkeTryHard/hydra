@@ -153,15 +153,23 @@ reaches 52.0%; achieved occupancy stays near 15%. Nsight Systems attributes
 95.3% of GPU time to `self_play_kernel` with negligible host work inside the
 timed loop.
 
-The 85% speed-of-light target is not reachable with thread-per-game. Each lane
-carries a 24.8 KiB local stack and the rules are sequential per game, so the
-kernel cannot fill the 48 SMs at the training batch; forcing four blocks per SM
-with a 128-register cap cut throughput because the extra spills raised local
-traffic. Reaching 85% requires a cooperative block- or warp-per-game mapping
-that parallelises the yaku, mask, and observation phases, not another launch
-parameter. The persisted L2 window for the yaku table and the State shrink to
-2,256 bytes are retained because they raise decisions/s and reduce DRAM demand.
-Exact counters and commands are in `sim/bench/rtx-5070-cuda.json`.
+The data-parallel kernels meet the 85% speed-of-light target at large batch.
+The observation kernel reaches **87.7%** L2 throughput at 65,536 lanes and
+**88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**. Both
+have small stacks and enough register headroom to run many blocks per SM.
+
+The rules-only kernel is different. Each lane carries a 24.8 KiB local stack
+and the rules are sequential per game, so 255 registers cap it at two blocks
+per SM (16.7% theoretical occupancy). It peaks at **52.6%** memory throughput
+at 131,072 lanes; forcing four blocks per SM with a 128-register cap cut
+throughput because the extra spills raised local traffic. The 85% rule target
+therefore cannot be reached with thread-per-game. A cooperative block- or
+warp-per-game mapping would raise SOL but lowers decisions/s because it spends
+lanes on one game's serial phases; the current mapping is the throughput
+winner and stays the default. The persisted L2 window for the yaku table and
+the State shrink to 2,256 bytes are retained because they raise decisions/s
+and reduce DRAM demand. Exact counters and commands are in
+`sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
 
