@@ -59,53 +59,62 @@ H3SIM_HD inline void step_core(const Tables &tables, State &state, int action, W
                                u64 seed, u32 &deal, const EngineConfig &config) {
     const bool is_illegal =
             action < 0 || action >= kMaxActions || state.legal_action_mask[action] == 0;
-    // MahJax's env.step keeps the entry state when it is already terminal, and
-    // only that path needs the pre-step copy. Live illegal actions are penalized
-    // on the stepped state (after a possible round transition), not rolled back.
+    // MahJax's env.step keeps the entry state when it is already terminal.
+    // Handle that path before touching the state: it never transitions, so the
+    // 2.2 KiB pre-step copy is pure local-memory traffic in the hot kernel.
     const bool was_done = state.terminated || state.truncated;
     const int loser = state.current_player;
-    State before;
     if (was_done) {
-        before = state;
+        for (int player = 0; player < kPlayers; ++player) {
+            state.rewards[player] = 0.0F;
+        }
+        if (is_illegal) {
+            for (int player = 0; player < kPlayers; ++player) {
+                state.rewards[player] = 3.0F;
+            }
+            state.rewards[loser] = -1.0F;
+            state.terminated = 1;
+        }
+        if (state.terminated) {
+            const int current = state.current_player;
+            for (int action_index = 0; action_index < kMaxActions; ++action_index) {
+                state.players.legal_action_mask[current][action_index] = 1;
+            }
+            sync_env_mask(state);
+        }
+        return;
     }
-    const i32 previous_step_count = state.step_count;
 
+    const i32 previous_step_count = state.step_count;
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = 0.0F;
     }
 
-    if (was_done) {
-        state = before;
+    if (action == kActionKyuushu && !slot.ready) {
+        prepare_next_wall(tables, config.rules, seed, deal, slot);
+        ++deal;
+    }
+
+    apply_action(state, action, tables, slot.round, config.rules);
+    // A KYUUSHU branch builds a fresh round state; the env-level counter is
+    // whatever the caller's step had plus one, independent of that reset.
+    state.step_count = previous_step_count + 1;
+
+    if (state.terminated || state.truncated) {
         for (int player = 0; player < kPlayers; ++player) {
             state.rewards[player] = 0.0F;
         }
-    } else {
-        if (action == kActionKyuushu && !slot.ready) {
+    }
+    if (state.round.terminated_round && config.one_round) {
+        state.terminated = 1;
+    }
+    if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
+        !state.terminated) {
+        if (!slot.ready) {
             prepare_next_wall(tables, config.rules, seed, deal, slot);
             ++deal;
         }
-
-        apply_action(state, action, tables, slot.round, config.rules);
-        // A KYUUSHU branch builds a fresh round state; the env-level counter is
-        // whatever the caller's step had plus one, independent of that reset.
-        state.step_count = previous_step_count + 1;
-
-        if (state.terminated || state.truncated) {
-            for (int player = 0; player < kPlayers; ++player) {
-                state.rewards[player] = 0.0F;
-            }
-        }
-        if (state.round.terminated_round && config.one_round) {
-            state.terminated = 1;
-        }
-        if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
-            !state.terminated) {
-            if (!slot.ready) {
-                prepare_next_wall(tables, config.rules, seed, deal, slot);
-                ++deal;
-            }
-            start_next_round_or_end_game(tables, state, slot.round, config.rules);
-        }
+        start_next_round_or_end_game(tables, state, slot.round, config.rules);
     }
 
     if (is_illegal) {

@@ -53,12 +53,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        12004388,
-        11841393,
-        11963689
+        36557719,
+        37105567,
+        36959358
       ],
-      "decisions_per_s_median": 11963689,
-      "steps_per_s_median": 1460.4
+      "decisions_per_s_median": 36959358,
+      "steps_per_s_median": 4511.6
     },
     {
       "games": 16384,
@@ -75,16 +75,15 @@
     },
     {
       "games": 32768,
-      "decisions_per_lane": 32,
+      "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        13000936,
-        12855575,
-        12978767
+        49091604,
+        48407331
       ],
-      "decisions_per_s_median": 12855575,
-      "steps_per_s_median": 392.3
+      "decisions_per_s_median": 49091604,
+      "steps_per_s_median": 1498.2
     },
     {
       "games": 65536,
@@ -118,12 +117,12 @@
       "observe": true,
       "packet": false,
       "decisions_per_s_samples": [
-        5971325,
-        6017480,
-        5921675
+        7386559,
+        7292050,
+        7291201
       ],
-      "decisions_per_s_median": 5971325,
-      "steps_per_s_median": 728.9
+      "decisions_per_s_median": 7292050,
+      "steps_per_s_median": 890.1
     },
     {
       "games": 8192,
@@ -131,25 +130,24 @@
       "observe": false,
       "packet": true,
       "decisions_per_s_samples": [
-        4788543,
-        4767028,
-        4821542
+        5705970,
+        5624668,
+        5656177
       ],
-      "decisions_per_s_median": 4788543,
-      "steps_per_s_median": 584.5
+      "decisions_per_s_median": 5656177,
+      "steps_per_s_median": 690.5
     },
     {
       "games": 131072,
-      "decisions_per_lane": 8,
+      "decisions_per_lane": 64,
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        12453728,
-        12103674,
-        12264731
+        48957352,
+        49148997
       ],
-      "decisions_per_s_median": 12264731,
-      "steps_per_s_median": 93.6
+      "decisions_per_s_median": 49148997,
+      "steps_per_s_median": 375.0
     }
   ],
   "mahjax_baseline": {
@@ -176,9 +174,9 @@
       "observe": 2.49
     },
     "8192": {
-      "rules": 9.71,
-      "observe": 12.43,
-      "packet": 8.18
+      "rules": 30.06,
+      "observe": 15.17,
+      "packet": 9.67
     },
     "cpu_reference": {
       "games": 1024,
@@ -440,7 +438,18 @@
         "decisions_per_s": 701496,
         "status": "rejected: 17x slower"
       }
-    ]
+    ],
+    "self_play_after_copy_removal": {
+      "games": 131072,
+      "duration_ms": 211.6,
+      "memory_throughput_pct": 69.85,
+      "compute_throughput_pct": 15.92,
+      "registers_per_thread": 255,
+      "stack_bytes": 5664,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 15.86,
+      "note": "in-place terminal/pass/round transitions removed 19.2 KiB of per-thread local stack; rules throughput rose from 12.26M to 49.1M decisions/s at 131072 lanes"
+    }
   },
   "commands": [
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",

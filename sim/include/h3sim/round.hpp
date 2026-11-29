@@ -157,32 +157,43 @@ H3SIM_HD inline bool is_game_end(const State &state, bool dealer_continues) {
            (final_round && deal_passes && best_score >= kTargetScore);
 }
 
-// The fresh state the next round is dealt into. Only the listed fields carry
-// over; everything else reverts to MahJax's dataclass defaults.
-H3SIM_HD inline State carry_over(const State &state, bool dealer_continues) {
-    State next;
-    reset_state(next);
+// In-place carry-over. The old state fields needed for the next round are
+// copied into small local arrays, then reset_state clears the 2.2 KiB state.
+// This avoids a full State local and copy on every round transition.
+H3SIM_HD inline void carry_over_in_place(State &state, bool dealer_continues) {
     const int dealer = state.round.dealer;
     const int next_dealer = dealer_continues ? dealer : next_seat(dealer);
     bool any_won = false;
     for (int player = 0; player < kPlayers; ++player) {
         any_won = any_won || state.players.has_won[player] != 0;
     }
-    next.current_player = static_cast<i8>(next_dealer);
-    next.round.dealer = static_cast<i8>(next_dealer);
+    i8 init_wind[kPlayers];
+    i32 order_points[kPlayers];
+    i32 score[kPlayers];
     for (int player = 0; player < kPlayers; ++player) {
-        next.round.seat_wind[player] =
-                static_cast<i8>((player - next_dealer + kPlayers) % kPlayers);
-        next.round.init_wind[player] = state.round.init_wind[player];
-        next.round.order_points[player] = state.round.order_points[player];
-        next.round.score[player] = state.round.score[player];
+        init_wind[player] = state.round.init_wind[player];
+        order_points[player] = state.round.order_points[player];
+        score[player] = state.round.score[player];
     }
-    next.round.round =
-            dealer_continues ? state.round.round : static_cast<i8>(state.round.round + 1);
-    next.round.round_limit = state.round.round_limit;
-    next.round.honba = (!any_won || dealer_continues) ? state.round.honba + 1 : 0;
-    next.round.kyotaku = state.round.kyotaku;
-    return next;
+    const i8 round = state.round.round;
+    const i8 round_limit = state.round.round_limit;
+    const i32 honba = state.round.honba;
+    const i8 kyotaku = state.round.kyotaku;
+
+    reset_state(state);
+    state.current_player = static_cast<i8>(next_dealer);
+    state.round.dealer = static_cast<i8>(next_dealer);
+    for (int player = 0; player < kPlayers; ++player) {
+        state.round.seat_wind[player] =
+                static_cast<i8>((player - next_dealer + kPlayers) % kPlayers);
+        state.round.init_wind[player] = init_wind[player];
+        state.round.order_points[player] = order_points[player];
+        state.round.score[player] = score[player];
+    }
+    state.round.round = dealer_continues ? round : static_cast<i8>(round + 1);
+    state.round.round_limit = round_limit;
+    state.round.honba = (!any_won || dealer_continues) ? honba + 1 : 0;
+    state.round.kyotaku = kyotaku;
 }
 
 // Port of _init_for_next_round_from_prepared. The dealer has already been put
@@ -211,14 +222,13 @@ H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state
     const int next_index = state.round.next_deck_ix - 1;
 
     // The judge is called on the 13-tile hand with last_draw pointing at the
-    // tile that is about to be added.
-    State eval_state = state;
-    eval_state.round.last_draw = static_cast<i8>(new_tile);
+    // tile that is about to be added. Mutate that field directly: it is set to
+    // the same tile later, so a full 2.2 KiB State copy is unnecessary.
+    state.round.last_draw = static_cast<i8>(new_tile);
     i32 dora_state[2][kTileTypes] = {};
-    dora_rows(config, eval_state.round.dora_indicators, eval_state.round.ura_dora_indicators,
-              dora_state);
+    dora_rows(config, state.round.dora_indicators, state.round.ura_dora_indicators, dora_state);
     const YakuValue judged =
-            judge_hand(tables, eval_state, config, current, false, new_tile, dora_state[0]);
+            judge_hand(tables, state, config, current, false, new_tile, dora_state[0]);
 
     i8 hand_with_red[kTileTypesWithRed];
     for (int face = 0; face < kTileTypesWithRed; ++face) {
@@ -227,11 +237,10 @@ H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state
     hand_add37(hand_with_red, new_tile);
 
     // The mask is built before next_deck_ix advances, matching MahJax, and
-    // sees can_win but not the fresh has_yaku columns.
-    State mask_state = state;
-    mask_state.players.can_win[current][new_type] = prepared.can_win[current][new_type];
+    // sees can_win but not the fresh has_yaku columns. can_win was populated
+    // from the prepared round above, so the state can be read directly.
     u8 mask[kMaxActions] = {};
-    mask_after_draw(tables, mask_state, hand_with_red, current, new_tile, config, -1, mask);
+    mask_after_draw(tables, state, hand_with_red, current, new_tile, config, -1, mask);
 
     state.players.has_yaku[current][kWinCurrentTile] =
             prepared.can_win[current][new_type] != 0 ? 1 : 0;
@@ -278,14 +287,18 @@ H3SIM_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
         return true;
     }
 
-    State next = carry_over(state, dealer_continues);
-    init_round_from_prepared(tables, next, prepared, config);
-    next.current_player = next.round.dealer;
+    float old_rewards[kPlayers];
     for (int player = 0; player < kPlayers; ++player) {
-        next.rewards[player] = state.rewards[player];
+        old_rewards[player] = state.rewards[player];
     }
-    next.step_count = state.step_count;
-    state = next;
+    const i32 old_step_count = state.step_count;
+    carry_over_in_place(state, dealer_continues);
+    init_round_from_prepared(tables, state, prepared, config);
+    state.current_player = state.round.dealer;
+    for (int player = 0; player < kPlayers; ++player) {
+        state.rewards[player] = old_rewards[player];
+    }
+    state.step_count = old_step_count;
     return false;
 }
 
@@ -293,9 +306,8 @@ H3SIM_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
 // KYUUSHU) redeal at once with the dealer continuing and one more honba.
 H3SIM_HD inline void special_next_round(const Tables &tables, State &state,
                                         const PreparedRound &prepared, const RuleConfig &config) {
-    State next = carry_over(state, true);
-    init_round_from_prepared(tables, next, prepared, config);
-    state = next;
+    carry_over_in_place(state, true);
+    init_round_from_prepared(tables, state, prepared, config);
 }
 
 } // namespace h3sim

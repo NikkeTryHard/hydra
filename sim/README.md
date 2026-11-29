@@ -113,15 +113,15 @@ column (rules, full observation, or token/descriptor packet).
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 11,963,689 | 1,232,731 | 9.71x | 5,971,325 | 480,394 | 12.43x | 4,788,543 | 585,230 | 8.18x |
+| 8,192 | 36,959,358 | 1,232,731 | 30.06x | 7,292,050 | 480,394 | 15.17x | 5,656,177 | 585,230 | 9.67x |
 
-Rules-only throughput continues at 11.4M decisions/s for 16,384 lanes,
-12.9M for 32,768, 12.3M for 65,536, and 12.3M for 131,072. All values are
-medians of three timed repeats after a warm-up. The host reference runs
-439,422 decisions/s at 1,024 lanes, so the device path is 6.35x faster than a
-single-threaded CPU loop before any multi-core comparison. The timing sweep stopped the ambient miner
-with `fish -c 'mining stop'` and restarted it afterwards, so every row had an
-idle GPU.
+Rules-only throughput reaches 48.4M decisions/s at 32,768 lanes and 49.1M at
+131,072. All values are medians of three timed repeats after a warm-up. The
+host reference runs 439,422 decisions/s at 1,024 lanes, so the device path is
+84x faster than a single-threaded CPU loop at 8,192 lanes before any
+multi-core comparison. The timing sweep stopped the ambient miner with
+`fish -c 'mining stop'` and restarted it afterwards, so every row had an idle
+GPU.
 
 The rules row is the cleanest comparison. The observe and packet rows differ in
 harness work: MahJax's rows include a scalar sink reduction to keep their
@@ -144,14 +144,13 @@ for the sweep and resumed afterwards, so no timing row shares the GPU.
 
 ## Profiling
 
-Nsight Compute and Nsight Systems are available for the device path. The
-kernel is latency-bound, not bandwidth-saturated: at 8,192 lanes Nsight
-Compute reports 36.3% memory throughput, 5.2% compute throughput, 255
-registers/thread, and two resident 128-thread blocks per SM (16.7% theoretical
-occupancy). At 32,768 lanes memory throughput reaches 47.9%, and at 65,536 it
-reaches 52.0%; achieved occupancy stays near 15%. Nsight Systems attributes
-95.3% of GPU time to `self_play_kernel` with negligible host work inside the
-timed loop.
+Nsight Compute and Nsight Systems are available for the device path. The rules
+kernel is latency-bound: at 131,072 lanes it reports **69.9%** memory
+throughput and **15.9%** compute throughput, with 255 registers/thread, a
+**5.7 KiB** stack, and two resident 128-thread blocks per SM (16.7%
+theoretical occupancy, 15.9% achieved). Nsight Systems attributes almost all
+GPU time to `self_play_kernel` with negligible host work inside the timed
+loop.
 
 The data-parallel kernels meet the 85% speed-of-light target at large batch.
 The observation kernel reaches **87.7%** L2 throughput at 65,536 lanes and
@@ -165,24 +164,24 @@ and lanes 8–11 to build the four claim mask rows. It is exposed as
 `--lookahead` and `h3sim_cuda.Batch.lookahead()`, and runs at 17.6M–18.7M
 look-ahead decisions/s; it is not yet fused into the default self-play step.
 
-The rules-only kernel is different. Each lane carries a 24.8 KiB local stack
-and the rules are sequential per game, so 255 registers cap it at two blocks
-per SM (16.7% theoretical occupancy). It peaks at **52.6%** memory throughput
-at 131,072 lanes; forcing four blocks per SM with a 128-register cap cut
-throughput because the extra spills raised local traffic. A per-decision split of rules and observation was also measured: a CUDA graph
+The rules-only kernel used to carry 24.8 KiB of local stack and peak at
+**52.6%** memory throughput. Terminal-entry, pass, and round-transition states
+now mutate in place instead of copying the 2.2 KiB state: the stack fell to
+**5.7 KiB** and rules throughput rose from 12.3M to **45.2M** decisions/s
+(36.5M at 8,192 lanes, 49.1M at 131,072). The remaining gap is occupancy: 255
+registers keep two blocks per SM, and a 128-register cap cut throughput because
+the extra spills raised local traffic.
+
+A per-decision split of rules and observation was also measured: a CUDA graph
 of one rules kernel plus the standalone observation kernel runs at 3.34M
-decisions/s versus 5.97M fused at 8,192 lanes, because every step reloads the
-state and the graph carries 512 nodes. The 85% rule target therefore cannot be
-reached with thread-per-game without paying that integration cost. A shared-state warp-per-game
-variant was built and measured: **0.70M decisions/s** at 8,192 lanes versus
-**11.9M** for thread-per-game. Moving the state from local to shared memory
-cut the stack only from 24.8 to 22.7 KiB and left 255 registers, so 31 idle
-lanes per game dominated. A full phase-cooperative rewrite would spend the
-same lanes on one serial decision; the current mapping is the throughput
-winner and stays the default. The persisted L2 window for the yaku table and
-the State shrink to 2,256 bytes, and the restrict/L1 tuning are retained
-because they raise decisions/s and reduce DRAM demand. Exact counters and commands are in
-`sim/bench/rtx-5070-cuda.json`.
+decisions/s versus 7.29M fused at 8,192 lanes, because every step reloads the
+state and the graph carries 512 nodes. A shared-state warp-per-game variant
+runs at **0.70M** decisions/s at 8,192 lanes versus **11.9M** before the
+in-place changes (36.5M now) for thread-per-game. Moving the state from local
+to shared memory left 255 registers, so 31 idle lanes per game dominated. The
+persisted L2 window for the yaku table, the 2,256-byte State, and the
+restrict/L1 tuning are retained because they raise decisions/s and reduce DRAM
+demand. Exact counters and commands are in `sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
 

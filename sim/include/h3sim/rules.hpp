@@ -1088,44 +1088,40 @@ H3SIM_HD inline void pass(State &state, const RuleConfig &config) {
     const bool no_meld = !can_any_meld;
     const bool abortive_normal = live_wall_is_empty(state);
 
-    State post_ron_state;
-    if (config.allow_double_ron && can_any_ron) {
-        post_ron_state = state;
-        post_ron_state.current_player = static_cast<i8>(next_ron);
-        post_ron_state.players.legal_action_mask[next_ron][kActionPass] = 1;
-        post_ron_state.round.draw_next = 0;
-        sync_env_mask(post_ron_state);
-    } else {
-        post_ron_state = state;
-        settle_ron(post_ron_state);
-    }
-
-    State passed;
+    // The post-ron state is only built when a pending ron will actually be
+    // continued; the ordinary pass path would otherwise run settle_ron on data
+    // that is immediately discarded. Every value needed by the branches is
+    // computed above, so the pass transition can mutate the state in place
+    // instead of carrying a 2.2 KiB local copy through the hot path.
     if (is_post_ron) {
-        passed = post_ron_state;
+        if (config.allow_double_ron && can_any_ron) {
+            state.current_player = static_cast<i8>(next_ron);
+            state.players.legal_action_mask[next_ron][kActionPass] = 1;
+            state.round.draw_next = 0;
+            sync_env_mask(state);
+        } else {
+            settle_ron(state);
+        }
     } else if (no_meld) {
-        passed = state;
         const int next_player =
                 can_robbing_kan ? state.round.last_player : next_seat(state.round.last_player);
-        passed.current_player = static_cast<i8>(next_player);
-        passed.round.target = -1;
-        passed.round.draw_next = can_robbing_kan ? 0 : 1;
-        passed.round.is_abortive_draw_normal = abortive_normal ? 1 : 0;
-        sync_env_mask(passed);
+        state.current_player = static_cast<i8>(next_player);
+        state.round.target = -1;
+        state.round.draw_next = can_robbing_kan ? 0 : 1;
+        state.round.is_abortive_draw_normal = abortive_normal ? 1 : 0;
+        sync_env_mask(state);
     } else {
-        passed = state;
-        passed.current_player = static_cast<i8>(next_meld);
-        passed.players.legal_action_mask[next_meld][kActionPass] = 1;
-        sync_env_mask(passed);
+        state.current_player = static_cast<i8>(next_meld);
+        state.players.legal_action_mask[next_meld][kActionPass] = 1;
+        sync_env_mask(state);
     }
 
     const bool four_kan_draw =
             config.enable_special_abortive_draw && !can_robbing_kan && is_four_kan_draw(state);
     if (four_kan_draw && !is_post_ron && no_meld) {
-        accept_riichi(passed, config);
-        trigger_special_abortive_draw(passed);
+        accept_riichi(state, config);
+        trigger_special_abortive_draw(state);
     }
-    state = passed;
 }
 
 // --- Orchestration --------------------------------------------------------
