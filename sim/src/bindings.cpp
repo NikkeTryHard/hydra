@@ -320,10 +320,14 @@ judge_debug(Context &context,
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         meld_array[slot] = melds.data()[slot];
     }
+    i8 dora_array[kTileTypes];
+    for (int type = 0; type < kTileTypes; ++type) {
+        dora_array[type] = static_cast<i8>(dora.data()[type]);
+    }
     YakuBreakdown breakdown{};
     const YakuValue value = yaku_evaluate(context.tables().view, hand.data(), meld_array, n_meld,
                                           last_tile, riichi, is_ron, prevalent_wind, seat_wind,
-                                          dora.data(), use_red_fives, &breakdown);
+                                          dora_array, use_red_fives, &breakdown);
     py::dict details;
     details["has_yaku"] = value.has_yaku;
     details["fan"] = value.fan;
@@ -355,9 +359,13 @@ py::tuple judge(Context &context,
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         meld_array[slot] = melds.data()[slot];
     }
+    i8 dora_array[kTileTypes];
+    for (int type = 0; type < kTileTypes; ++type) {
+        dora_array[type] = static_cast<i8>(dora.data()[type]);
+    }
     const YakuValue value =
             yaku_evaluate(context.tables().view, hand.data(), meld_array, n_meld, last_tile, riichi,
-                          is_ron, prevalent_wind, seat_wind, dora.data(), use_red_fives);
+                          is_ron, prevalent_wind, seat_wind, dora_array, use_red_fives);
     return py::make_tuple(value.has_yaku, value.fan, value.fu);
 }
 

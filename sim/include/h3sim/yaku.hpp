@@ -299,7 +299,7 @@ H3SIM_HD inline void meld_addition(u16 meld, i32 *addition) {
 // the winner is in riichi; `use_red_fives` controls the red-five fan.
 H3SIM_HD inline YakuValue yaku_evaluate(const Tables &tables, const i8 *hand37, const u16 *melds,
                                         int n_meld, int last_tile, bool riichi_hand, bool is_ron,
-                                        int prevalent_wind, int seat_wind, const i32 *dora_by_type,
+                                        int prevalent_wind, int seat_wind, const i8 *dora_by_type,
                                         bool use_red_fives, YakuBreakdown *breakdown = nullptr) {
     if (last_tile < 0) {
         return {false, 0, 0};

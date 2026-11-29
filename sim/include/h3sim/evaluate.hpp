@@ -12,7 +12,7 @@ namespace h3sim {
 // Dora and ura-dora counts by face, from a set of indicators. Slot 0 is
 // ordinary dora, slot 1 is ura dora; a riichi hand scores both.
 H3SIM_HD inline void dora_rows(const RuleConfig &config, const i8 *indicators,
-                               const i8 *ura_indicators, i32 rows[2][kTileTypes]) {
+                               const i8 *ura_indicators, i8 rows[2][kTileTypes]) {
     for (int index = 0; index < kMaxDoraIndicators; ++index) {
         const int indicator = indicators[index];
         if (indicator >= 0) {
@@ -37,14 +37,14 @@ H3SIM_HD inline void dora_indicators_for_state(const State &state, i8 *indicator
 // a riichi winner, as MahJax's judge does.
 H3SIM_HD inline YakuValue judge_hand(const Tables &tables, const State &state,
                                      const RuleConfig &config, int player, bool is_ron,
-                                     int last_tile, const i32 *dora) {
+                                     int last_tile, const i8 *dora) {
     return yaku_evaluate(tables, state.players.hand_with_red[player], state.players.melds[player],
                          state.players.meld_counts[player], last_tile,
                          state.players.riichi[player] != 0, is_ron, state.round.round / kPlayers,
                          state.round.seat_wind[player], dora, config.use_red_fives);
 }
 
-H3SIM_HD inline void select_dora(const i32 rows[2][kTileTypes], bool riichi, i32 *out) {
+H3SIM_HD inline void select_dora(const i8 rows[2][kTileTypes], bool riichi, i8 *out) {
     for (int type = 0; type < kTileTypes; ++type) {
         out[type] = rows[0][type] + (riichi ? rows[1][type] : 0);
     }
@@ -61,9 +61,9 @@ H3SIM_HD inline void yaku_lookahead(const Tables &tables, const State &state,
     i8 state_ura[kMaxDoraIndicators];
     dora_indicators_for_state(state, state_indicators, state_ura);
 
-    i32 tsumo_rows[2][kTileTypes] = {};
+    i8 tsumo_rows[2][kTileTypes] = {};
     dora_rows(config, state_indicators, state_ura, tsumo_rows);
-    i32 ron_rows[2][kTileTypes] = {};
+    i8 ron_rows[2][kTileTypes] = {};
     if (ron_indicators != nullptr) {
         dora_rows(config, ron_indicators, ron_ura_indicators, ron_rows);
     } else {
@@ -76,8 +76,8 @@ H3SIM_HD inline void yaku_lookahead(const Tables &tables, const State &state,
 
     for (int player = 0; player < kPlayers; ++player) {
         const bool riichi = state.players.riichi[player] != 0;
-        i32 ron_dora[kTileTypes];
-        i32 tsumo_dora[kTileTypes];
+        i8 ron_dora[kTileTypes];
+        i8 tsumo_dora[kTileTypes];
         select_dora(ron_rows, riichi, ron_dora);
         select_dora(tsumo_rows, riichi, tsumo_dora);
 

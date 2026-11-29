@@ -189,9 +189,9 @@ __global__ __maxnreg__(72) void lookahead_kernel(State *states, int games, Table
         i8 indicators[kMaxDoraIndicators];
         i8 ura[kMaxDoraIndicators];
         dora_indicators_for_state(state, indicators, ura);
-        i32 rows[2][kTileTypes] = {};
+        i8 rows[2][kTileTypes] = {};
         dora_rows(config.rules, indicators, ura, rows);
-        i32 dora[kTileTypes];
+        i8 dora[kTileTypes];
         select_dora(rows, state.players.riichi[player] != 0, dora);
         const int tile = is_ron
                                  ? (state.round.target >= 0 ? state.round.target

@@ -225,7 +225,7 @@ H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state
     // tile that is about to be added. Mutate that field directly: it is set to
     // the same tile later, so a full 2.2 KiB State copy is unnecessary.
     state.round.last_draw = static_cast<i8>(new_tile);
-    i32 dora_state[2][kTileTypes] = {};
+    i8 dora_state[2][kTileTypes] = {};
     dora_rows(config, state.round.dora_indicators, state.round.ura_dora_indicators, dora_state);
     const YakuValue judged =
             judge_hand(tables, state, config, current, false, new_tile, dora_state[0]);

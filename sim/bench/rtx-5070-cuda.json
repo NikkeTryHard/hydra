@@ -53,12 +53,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        36557719,
-        37105567,
-        36959358
+        38491018,
+        39804162,
+        39602381
       ],
-      "decisions_per_s_median": 36959358,
-      "steps_per_s_median": 4511.6
+      "decisions_per_s_median": 39602381,
+      "steps_per_s_median": 4834.3
     },
     {
       "games": 16384,
@@ -79,11 +79,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        49091604,
-        48407331
+        48698168,
+        48792117
       ],
-      "decisions_per_s_median": 49091604,
-      "steps_per_s_median": 1498.2
+      "decisions_per_s_median": 48792117,
+      "steps_per_s_median": 1489.0
     },
     {
       "games": 65536,
@@ -117,12 +117,12 @@
       "observe": true,
       "packet": false,
       "decisions_per_s_samples": [
-        7386559,
-        7292050,
-        7291201
+        7260503,
+        7345500,
+        7317329
       ],
-      "decisions_per_s_median": 7292050,
-      "steps_per_s_median": 890.1
+      "decisions_per_s_median": 7317329,
+      "steps_per_s_median": 893.2
     },
     {
       "games": 8192,
@@ -130,12 +130,12 @@
       "observe": false,
       "packet": true,
       "decisions_per_s_samples": [
-        5705970,
-        5624668,
-        5656177
+        5622794,
+        5694874,
+        5659717
       ],
-      "decisions_per_s_median": 5656177,
-      "steps_per_s_median": 690.5
+      "decisions_per_s_median": 5659717,
+      "steps_per_s_median": 690.9
     },
     {
       "games": 131072,
@@ -143,11 +143,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        48957352,
-        49148997
+        50295739,
+        50274112
       ],
-      "decisions_per_s_median": 49148997,
-      "steps_per_s_median": 375.0
+      "decisions_per_s_median": 50295739,
+      "steps_per_s_median": 383.7
     }
   ],
   "mahjax_baseline": {
@@ -174,8 +174,8 @@
       "observe": 2.49
     },
     "8192": {
-      "rules": 30.06,
-      "observe": 15.17,
+      "rules": 32.12,
+      "observe": 15.23,
       "packet": 9.67
     },
     "cpu_reference": {
@@ -449,6 +449,17 @@
       "theoretical_occupancy_pct": 16.67,
       "achieved_occupancy_pct": 15.86,
       "note": "in-place terminal/pass/round transitions removed 19.2 KiB of per-thread local stack; rules throughput rose from 12.26M to 49.1M decisions/s at 131072 lanes"
+    },
+    "self_play_after_dora_shrink": {
+      "games": 131072,
+      "duration_ms": 212.01,
+      "memory_throughput_pct": 68.32,
+      "compute_throughput_pct": 15.64,
+      "registers_per_thread": 255,
+      "stack_bytes": 5280,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 15.83,
+      "note": "i8 dora row/indicator arrays cut another 384 bytes of stack; rules throughput rose to 39.6M at 8192 and 50.3M at 131072 decisions/s"
     }
   },
   "commands": [
