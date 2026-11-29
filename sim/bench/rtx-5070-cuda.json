@@ -421,7 +421,26 @@
         "262144": 18704520
       },
       "note": "This is the named yaku/mask phase parallelization and it clears the 85% target at 524,288 lanes. It is exposed as `--lookahead` for profiling, not yet fused into the default self-play step."
-    }
+    },
+    "integration_attempts": [
+      {
+        "mode": "fused rules + observation (default)",
+        "games": 8192,
+        "decisions_per_s": 5971325
+      },
+      {
+        "mode": "CUDA graph: one rules kernel + standalone observation kernel per decision",
+        "games": 8192,
+        "decisions_per_s": 3338573,
+        "status": "rejected: 44% slower; per-decision state reload and 512 graph nodes"
+      },
+      {
+        "mode": "warp-per-game self-play with shared state",
+        "games": 8192,
+        "decisions_per_s": 701496,
+        "status": "rejected: 17x slower"
+      }
+    ]
   },
   "commands": [
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",

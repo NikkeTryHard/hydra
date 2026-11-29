@@ -169,8 +169,11 @@ The rules-only kernel is different. Each lane carries a 24.8 KiB local stack
 and the rules are sequential per game, so 255 registers cap it at two blocks
 per SM (16.7% theoretical occupancy). It peaks at **52.6%** memory throughput
 at 131,072 lanes; forcing four blocks per SM with a 128-register cap cut
-throughput because the extra spills raised local traffic. The 85% rule target
-therefore cannot be reached with thread-per-game. A shared-state warp-per-game
+throughput because the extra spills raised local traffic. A per-decision split of rules and observation was also measured: a CUDA graph
+of one rules kernel plus the standalone observation kernel runs at 3.34M
+decisions/s versus 5.97M fused at 8,192 lanes, because every step reloads the
+state and the graph carries 512 nodes. The 85% rule target therefore cannot be
+reached with thread-per-game without paying that integration cost. A shared-state warp-per-game
 variant was built and measured: **0.70M decisions/s** at 8,192 lanes versus
 **11.9M** for thread-per-game. Moving the state from local to shared memory
 cut the stack only from 24.8 to 22.7 KiB and left 255 registers, so 31 idle
