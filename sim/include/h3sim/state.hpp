@@ -22,7 +22,7 @@ inline constexpr int kWinNextDraw = 1;
 struct PlayerState {
     i8 hand[kPlayers][kTileTypes] = {};
     i8 hand_with_red[kPlayers][kTileTypesWithRed] = {};
-    i16 hand_ids[kPlayers][kMaxHandTiles] = {};
+    i8 hand_ids[kPlayers][kMaxHandTiles] = {};
     u8 legal_action_mask[kPlayers][kMaxActions] = {};
     bool can_win[kPlayers][kTileTypes] = {};
     bool has_yaku[kPlayers][2] = {};
@@ -39,7 +39,7 @@ struct PlayerState {
     bool furiten_by_discard[kPlayers] = {};
     bool furiten_by_pass[kPlayers] = {};
     bool is_hand_concealed[kPlayers] = {};
-    i32 pon[kPlayers][kTileTypes] = {};
+    u8 pon[kPlayers][kTileTypes] = {};
     bool has_won[kPlayers] = {};
     i8 n_kan[kPlayers] = {};
     bool has_nagashi_mangan[kPlayers] = {};

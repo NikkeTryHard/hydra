@@ -112,14 +112,16 @@ column (rules, full observation, or token/descriptor packet).
 
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 1,978,367 | 757,357 | 2.61x | 905,553 | 445,287 | 2.03x | 912,981 | 482,279 | 1.89x |
-| 8,192 | 7,441,005 | 1,232,731 | 6.04x | 4,675,534 | 480,394 | 9.73x | 3,832,329 | 585,230 | 6.55x |
+| 1,024 | 2,784,506 | 757,357 | 3.68x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
+| 8,192 | 11,896,582 | 1,232,731 | 9.65x | 5,960,660 | 480,394 | 12.41x | 4,751,368 | 585,230 | 8.12x |
 
-Decisions per second; all values are medians of three timed repeats after a
-warm-up. The first 1,024-lane rules repeat was cold; the reported value is the
-median of all three samples. The host reference runs 439,422 decisions/s at the
-same batch, so the device path is 4.5x faster than a single-threaded CPU loop
-before any multi-core comparison.
+Rules-only throughput continues at 11.5M decisions/s for 16,384 lanes,
+12.8M for 32,768, and 12.5M for 65,536. All values are medians of three timed
+repeats after a warm-up. The host reference runs 439,422 decisions/s at 1,024
+lanes, so the device path is 6.34x faster than a single-threaded CPU loop
+before any multi-core comparison. The timing sweep stopped the ambient miner
+with `fish -c 'mining stop'` and restarted it afterwards, so every row had an
+idle GPU.
 
 The rules row is the cleanest comparison. The observe and packet rows differ in
 harness work: MahJax's rows include a scalar sink reduction to keep their
@@ -139,6 +141,27 @@ materialise the 39x48 bf16 token block and the 87x16 int32 action descriptors.
 `sim/bench/rtx-5070-cuda.json` records the exact commands, the repeat samples,
 the MahJax baseline, and the comparison method. Ambient GPU mining was paused
 for the sweep and resumed afterwards, so no timing row shares the GPU.
+
+## Profiling
+
+Nsight Compute and Nsight Systems are available for the device path. The
+kernel is latency-bound, not bandwidth-saturated: at 8,192 lanes Nsight
+Compute reports 36.3% memory throughput, 5.2% compute throughput, 255
+registers/thread, and two resident 128-thread blocks per SM (16.7% theoretical
+occupancy). At 32,768 lanes memory throughput reaches 47.9%, and at 65,536 it
+reaches 52.0%; achieved occupancy stays near 15%. Nsight Systems attributes
+95.3% of GPU time to `self_play_kernel` with negligible host work inside the
+timed loop.
+
+The 85% speed-of-light target is not reachable with thread-per-game. Each lane
+carries a 24.8 KiB local stack and the rules are sequential per game, so the
+kernel cannot fill the 48 SMs at the training batch; forcing four blocks per SM
+with a 128-register cap cut throughput because the extra spills raised local
+traffic. Reaching 85% requires a cooperative block- or warp-per-game mapping
+that parallelises the yaku, mask, and observation phases, not another launch
+parameter. The persisted L2 window for the yaku table and the State shrink to
+2,256 bytes are retained because they raise decisions/s and reduce DRAM demand.
+Exact counters and commands are in `sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
 
@@ -162,7 +185,7 @@ The host and device builds share every rule file under `include/h3sim`. A
 compiled into a kernel, so a rule cannot drift between the reference and the
 device path.
 
-- **State**: a plain aggregate mirroring MahJax's `EnvState`, about 2.7 KB per
+- **State**: a plain aggregate mirroring MahJax's `EnvState`, about 2.3 KB per
   game. One thread runs one game and keeps its state in thread-local memory for
   a self-play run; the thread-per-game mapping measured faster than the
   warp-per-game alternative at every batch size tested.

@@ -197,8 +197,10 @@ H3SIM_HD inline void draw(State &state, const Tables &tables, const RuleConfig &
     special = special || all_riichi;
     const bool special_draw = config.enable_special_abortive_draw && special;
 
-    State abort_state = state;
-    trigger_special_abortive_draw(abort_state);
+    if (special_draw) {
+        trigger_special_abortive_draw(state);
+        return;
+    }
 
     const bool is_haitei = state.round.next_deck_ix == state.round.last_deck_ix;
     const int new_tile = state.round.deck[state.round.next_deck_ix];
@@ -206,29 +208,26 @@ H3SIM_HD inline void draw(State &state, const Tables &tables, const RuleConfig &
     copy_hand37(state.players.hand_with_red[current], hand_with_red);
     hand_add37(hand_with_red, new_tile);
 
-    State eval_state = state;
-    eval_state.round.is_haitei = is_haitei ? 1 : 0;
+    const int previous_next_deck_ix = state.round.next_deck_ix;
+    state.round.is_haitei = is_haitei ? 1 : 0;
     u8 mask[kMaxActions] = {};
     if (state.players.riichi[current] != 0) {
-        mask_after_draw_in_riichi(tables, eval_state, hand_with_red, current, new_tile, mask);
+        mask_after_draw_in_riichi(tables, state, hand_with_red, current, new_tile, mask);
     } else {
-        mask_after_draw(tables, eval_state, hand_with_red, current, new_tile, config, -1, mask);
+        mask_after_draw(tables, state, hand_with_red, current, new_tile, config, -1, mask);
     }
 
-    State normal = state;
-    clear_furiten_by_pass(normal, current);
-    promote_next_draw_yaku(normal, current);
-    normal.round.target = -1;
-    normal.round.next_deck_ix = state.round.next_deck_ix - 1;
-    normal.round.last_draw = static_cast<i8>(new_tile);
-    normal.round.is_haitei = is_haitei ? 1 : 0;
-    normal.round.draw_next = 0;
+    clear_furiten_by_pass(state, current);
+    promote_next_draw_yaku(state, current);
+    state.round.target = -1;
+    state.round.next_deck_ix = previous_next_deck_ix - 1;
+    state.round.last_draw = static_cast<i8>(new_tile);
+    state.round.draw_next = 0;
     for (int action = 0; action < kMaxActions; ++action) {
-        normal.players.legal_action_mask[current][action] = mask[action];
-        normal.legal_action_mask[action] = mask[action];
+        state.players.legal_action_mask[current][action] = mask[action];
+        state.legal_action_mask[action] = mask[action];
     }
-    set_player_hand(normal.players, current, hand_with_red);
-    state = special_draw ? abort_state : normal;
+    set_player_hand(state.players, current, hand_with_red);
 }
 
 H3SIM_HD inline void draw_replacement(State &state, const Tables &tables, int rinshan_tile,
@@ -245,14 +244,13 @@ H3SIM_HD inline void draw_replacement(State &state, const Tables &tables, int ri
     copy_hand37(state.players.hand_with_red[current], hand_with_red);
     hand_add37(hand_with_red, rinshan_tile);
 
-    State eval_state = state;
-    eval_state.round.is_haitei = live_wall_is_empty(state) ? 1 : 0;
+    state.round.is_haitei = live_wall_is_empty(state) ? 1 : 0;
     u8 mask[kMaxActions] = {};
     if (state.players.riichi[current] != 0) {
-        mask_after_draw_in_riichi(tables, eval_state, hand_with_red, current, rinshan_tile, mask);
+        mask_after_draw_in_riichi(tables, state, hand_with_red, current, rinshan_tile, mask);
     } else {
         const int live_draws_left = state.round.next_deck_ix - state.round.last_deck_ix + 1;
-        mask_after_draw(tables, eval_state, hand_with_red, current, rinshan_tile, config,
+        mask_after_draw(tables, state, hand_with_red, current, rinshan_tile, config,
                         live_draws_left, mask);
     }
 
@@ -471,7 +469,7 @@ H3SIM_HD inline void pon(State &state, int action, const Tables &tables, const R
     hand_pon(hand, target, action);
     state.players.is_hand_concealed[current] = 0;
     state.players.pon[current][to_tile_type(target)] =
-            static_cast<i32>((src << 2) | (state.players.meld_counts[current] - 1));
+            static_cast<u8>((src << 2) | (state.players.meld_counts[current] - 1));
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
         state.players.river[last][river_index] =

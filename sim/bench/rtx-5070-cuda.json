@@ -7,17 +7,11 @@
     "type": "Release",
     "compiler": "clang++ 23.1.5",
     "cuda_compiler": "nvcc 13.5.37",
-    "architectures": [
-      "sm_120"
-    ],
+    "architectures": ["sm_120"],
     "linker": "mold 3.0.0",
     "ccache": true,
-    "nvcc_flags": [
-      "-O3",
-      "--threads=0",
-      "--split-compile=0",
-      "-Xptxas=-O3"
-    ]
+    "nvcc_flags": ["-O3", "--threads=0", "--split-compile=0", "-Xptxas=-O3"],
+    "line_info": "off by default; -DH3SIM_CUDA_LINEINFO=ON for source-level profiling"
   },
   "protocol": {
     "binary": "h3sim_cuda_bench",
@@ -29,170 +23,172 @@
     "packet_each": "writes the bf16 39x48 actor token block and the int32 87x16 action descriptors per decision"
   },
   "gpu_state": {
-    "ambient_processes": "two user peakminer processes were paused with SIGSTOP for this sweep and resumed afterwards; no benchmark process ran concurrently",
-    "note": "The 1,024-lane first repeat of the thread row was cold (1,275,235 decisions/s); the median is reported."
+    "ambient_processes": "mining stopped with `fish -c 'mining stop'` for the sweep and restarted with `fish -c 'mining start'` afterwards; GPU was idle at 2% before the runs"
   },
+  "state_bytes": 2256,
   "results": [
     {
       "games": 1024,
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [
-        1275235,
-        1978367,
-        2006779
-      ],
-      "decisions_per_s_median": 1978367,
-      "steps_per_s_median": 1932.0
+      "decisions_per_s_samples": [2784506, 2782157, 2826091],
+      "decisions_per_s_median": 2784506,
+      "steps_per_s_median": 2717.0
     },
     {
       "games": 8192,
       "decisions_per_lane": 256,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [
-        7455533,
-        7441005,
-        7428240
-      ],
-      "decisions_per_s_median": 7441005,
-      "steps_per_s_median": 908.3
+      "decisions_per_s_samples": [11849433, 12099596, 11896582],
+      "decisions_per_s_median": 11896582,
+      "steps_per_s_median": 1452.2
     },
     {
       "games": 16384,
       "decisions_per_lane": 512,
       "observe": false,
       "packet": false,
-      "decisions_per_s_samples": [
-        6588521,
-        6580802,
-        6588392
-      ],
-      "decisions_per_s_median": 6588392,
-      "steps_per_s_median": 402.1
+      "decisions_per_s_samples": [11488391, 11490774, 11559520],
+      "decisions_per_s_median": 11490774,
+      "steps_per_s_median": 701.3
+    },
+    {
+      "games": 32768,
+      "decisions_per_lane": 32,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [12798060, 12686044, 12915065],
+      "decisions_per_s_median": 12798060,
+      "steps_per_s_median": 390.6
+    },
+    {
+      "games": 65536,
+      "decisions_per_lane": 16,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [12439564, 12531282, 12747442],
+      "decisions_per_s_median": 12531282,
+      "steps_per_s_median": 191.2
     },
     {
       "games": 1024,
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [
-        904477,
-        910823,
-        905553
-      ],
-      "decisions_per_s_median": 905553,
-      "steps_per_s_median": 884.3
+      "decisions_per_s_samples": [1109170, 1104043, 1105939],
+      "decisions_per_s_median": 1105939,
+      "steps_per_s_median": 1080.0
     },
     {
       "games": 8192,
       "decisions_per_lane": 256,
       "observe": true,
       "packet": false,
-      "decisions_per_s_samples": [
-        4688728,
-        4675534,
-        4658143
-      ],
-      "decisions_per_s_median": 4675534,
-      "steps_per_s_median": 570.7
-    },
-    {
-      "games": 1024,
-      "decisions_per_lane": 256,
-      "observe": false,
-      "packet": true,
-      "decisions_per_s_samples": [
-        912981,
-        912238,
-        920458
-      ],
-      "decisions_per_s_median": 912981,
-      "steps_per_s_median": 890.9
+      "decisions_per_s_samples": [5933862, 5960660, 6026869],
+      "decisions_per_s_median": 5960660,
+      "steps_per_s_median": 727.6
     },
     {
       "games": 8192,
       "decisions_per_lane": 256,
       "observe": false,
       "packet": true,
-      "decisions_per_s_samples": [
-        3832329,
-        3833427,
-        3827155
-      ],
-      "decisions_per_s_median": 3832329,
-      "steps_per_s_median": 467.8
-    },
-    {
-      "games": 1024,
-      "decisions_per_lane": 64,
-      "layout": "warp-per-game (lane 0 executes, state in local memory)",
-      "decisions_per_s_samples": [
-        370218
-      ],
-      "decisions_per_s_median": 370218,
-      "status": "rejected: one dedicated lane per game wastes 31 lanes and is slower than thread-per-game at every measured batch"
+      "decisions_per_s_samples": [4749728, 4751368, 4789972],
+      "decisions_per_s_median": 4751368,
+      "steps_per_s_median": 580.0
     }
   ],
   "mahjax_baseline": {
     "source": "sim/bench/rtx-5070-mahjax-sim.json",
     "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
-    "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats",
+    "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats, exclusive GPU",
     "decisions_per_s": {
-      "step": {
-        "256": 305074,
-        "1024": 757357,
-        "2048": 881801,
-        "4096": 1065102,
-        "8192": 1232731
-      },
-      "observe": {
-        "256": 241514,
-        "1024": 445287,
-        "2048": 450807,
-        "4096": 479537,
-        "8192": 480394
-      },
-      "packet": {
-        "256": 231425,
-        "1024": 482279,
-        "2048": 455846,
-        "4096": 449603,
-        "8192": 585230
-      }
+      "step": {"1024": 757357, "8192": 1232731},
+      "observe": {"1024": 445287, "8192": 480394},
+      "packet": {"8192": 585230}
     }
   },
   "comparison": {
-    "1024": {
-      "rules": 2.61,
-      "observe": 2.03,
-      "packet": 1.89
-    },
-    "8192": {
-      "rules": 6.04,
-      "observe": 9.73,
-      "packet": 6.55
-    },
-    "ratio": "h3sim median decisions/s divided by the MahJax row at the same lane count",
-    "caveat": "The two engines use different built-in policies and do not perform identical per-step work. h3sim generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while h3sim's does not. h3sim writes bf16 (39x48) tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules ratio is the cleanest comparison; observe and packet ratios are indicative, not identical-work throughput."
+    "1024": {"rules": 3.68, "observe": 2.48},
+    "8192": {"rules": 9.65, "observe": 12.41, "packet": 8.12},
+    "cpu_reference": {"games": 1024, "decisions_per_s": 439422, "rules_speedup": 6.34},
+    "caveat": "The two engines use different built-in policies and do not perform identical per-step work. h3sim generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while h3sim's does not. h3sim writes bf16 tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules row is the cleanest comparison."
   },
-  "cpu_reference": {
-    "games": 1024,
-    "decisions_per_lane": 256,
-    "binary": "h3sim_cpu_bench",
-    "decisions_per_s": 439422,
-    "note": "single-threaded host loop over games; compare with the 1,978,367 decisions/s CUDA row, 4.5x"
+  "ncu": {
+    "tool": "NVIDIA Nsight Compute 2026.4.0",
+    "kernel": "self_play_kernel<false>",
+    "gpu_state": "mining stopped; idle GPU",
+    "rows": [
+      {
+        "games": 8192,
+        "duration_ms": 1.09,
+        "memory_throughput_pct": 36.34,
+        "dram_throughput_pct": 36.34,
+        "l2_throughput_pct": 30.94,
+        "compute_throughput_pct": 5.15,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 0.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 10.29
+      },
+      {
+        "games": 32768,
+        "duration_ms": 3.41,
+        "memory_throughput_pct": 47.88,
+        "dram_throughput_pct": 47.88,
+        "l2_throughput_pct": 39.96,
+        "compute_throughput_pct": 6.55,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 14.65
+      },
+      {
+        "games": 65536,
+        "duration_ms": 6.22,
+        "memory_throughput_pct": 52.04,
+        "dram_throughput_pct": 52.04,
+        "l2_throughput_pct": 43.89,
+        "compute_throughput_pct": 7.18,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 5.33,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 15.56
+      }
+    ],
+    "nsys": {
+      "tool": "NVIDIA Nsight Systems 2026.5.2",
+      "kernel_gpu_time_pct": 95.3,
+      "instances": 2,
+      "warmup_ms": 1.72,
+      "timed_ms": 6.17,
+      "note": "8,192 lanes, 8 decisions; host API work is negligible inside the timed loop"
+    },
+    "gap_to_85_pct": "Not reached. The kernel is latency-bound, not bandwidth-saturated: 255 registers allow only two 128-thread blocks per SM (16.7% theoretical occupancy), each lane carries a 24.8 KiB local stack, and the per-game rule flow is sequential. Coarser occupancy caps (128 registers, four blocks) cut throughput because spills raise local traffic. A cooperative block/warp-per-game mapping that parallelises the yaku, mask and observation phases is required for 85% SOL; thread-per-game cannot fill the machine at practical batch sizes.",
+    "optimizations_applied": [
+      "persisting-L2 window for the 23.4 MB yaku table",
+      "39x48 packet encoder isolated in packet.cu (rule edits no longer recompile it)",
+      "observation compiled out of the rules-only kernel via a template",
+      "full-State temporaries removed from the draw path",
+      "pon i32[4][34] -> u8 and hand_ids i16 -> i8 (State 2720 -> 2256 bytes)",
+      "line info off by default; nvcc --threads=0 --split-compile=0; ccache"
+    ]
   },
   "commands": [
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",
     "h3sim_cuda_bench --games 8192 --decisions 256 --warmup 64 --repeats 3 --tables sim/assets",
     "h3sim_cuda_bench --games 16384 --decisions 512 --warmup 32 --repeats 3 --tables sim/assets",
+    "h3sim_cuda_bench --games 32768 --decisions 32 --warmup 8 --repeats 3 --tables sim/assets",
+    "h3sim_cuda_bench --games 65536 --decisions 16 --warmup 4 --repeats 3 --tables sim/assets",
     "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 32 --repeats 3 --observe --tables sim/assets",
     "h3sim_cuda_bench --games 8192 --decisions 256 --warmup 32 --repeats 3 --observe --tables sim/assets",
-    "h3sim_cuda_bench --games 1024 --decisions 256 --warmup 32 --repeats 3 --packet --tables sim/assets",
     "h3sim_cuda_bench --games 8192 --decisions 256 --warmup 32 --repeats 3 --packet --tables sim/assets",
-    "h3sim_cuda_bench --games 1024 --decisions 64 --warmup 16 --repeats 1 --warp --tables sim/assets",
-    "h3sim_cpu_bench --games 1024 --decisions 256 --warmup 32 --tables sim/assets"
+    "ncu --section SpeedOfLight --section LaunchStats --section Occupancy --kernel-name regex:.*self_play_kernel.* --launch-count 1 h3sim_cuda_bench --games 8192 --decisions 1 --warmup 0 --tables sim/assets",
+    "nsys profile --stats=true -t cuda,nvtx -o /tmp/h3sim h3sim_cuda_bench --games 8192 --decisions 8 --warmup 2 --tables sim/assets"
   ]
 }

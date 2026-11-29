@@ -10,10 +10,16 @@ set_target_properties(h3sim_cuda PROPERTIES
     CUDA_ARCHITECTURES 120
     POSITION_INDEPENDENT_CODE ON
 )
-# Keep the device build honest without making nvcc swallow every host warning.
+# Device code stays with nvcc and the packet encoder is a separate CUDA TU.
+# Line info is opt-in because it slows every nvcc invocation and has no runtime
+# benefit.
+option(H3SIM_CUDA_LINEINFO "Emit CUDA line information for source-level profiling" OFF)
 target_compile_options(h3sim_cuda PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --generate-line-info -Xptxas=-O3 --threads=0 --split-compile=0>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xptxas=-O3 --threads=0 --split-compile=0>
 )
+if(H3SIM_CUDA_LINEINFO)
+    target_compile_options(h3sim_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
+endif()
 
 add_executable(h3sim_cuda_bench bench.cpp)
 target_link_libraries(h3sim_cuda_bench PRIVATE h3sim_cuda)

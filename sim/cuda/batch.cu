@@ -78,9 +78,12 @@ __global__ void step_ids_kernel(State *states, const i32 *actions, const u8 *nex
     states[lane] = state;
 }
 
+// The observation encoder is large enough to inflate the rules-only kernel's
+// register and stack footprint even when `observe_each` is zero. Compile it
+// out for the rules-only instantiation and keep a separate observing variant.
+template <bool kObserve>
 __global__ void self_play_kernel(State *states, u32 *deals, u64 base_seed, int games, int decisions,
-                                 int observe_each, Observation *observations, Tables tables,
-                                 EngineConfig config) {
+                                 Observation *observations, Tables tables, EngineConfig config) {
     const int lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (lane >= games) {
         return;
@@ -96,7 +99,7 @@ __global__ void self_play_kernel(State *states, u32 *deals, u64 base_seed, int g
         }
         const int action = choose_self_play_action(state, policy);
         step_with_seed(tables, state, action, seed, deal, config);
-        if (observe_each != 0) {
+        if constexpr (kObserve) {
             observe(tables, state, observations[lane]);
         }
     }
@@ -204,6 +207,21 @@ struct CudaBatch::Impl {
               "copy flags");
         check(cudaStreamSynchronize(stream), "table upload");
 
+        // The yaku table is a 23.4 MB random-gather working set. Reserve the
+        // 30 MB persisting-L2 window and mark the table as persisting; if the
+        // platform rejects the hint (MPS/MIG), keep running without it.
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 24U << 20);
+        cudaStreamAttrValue access{};
+        access.accessPolicyWindow.base_ptr = device_yaku;
+        access.accessPolicyWindow.num_bytes = yaku_bytes;
+        access.accessPolicyWindow.hitRatio = 1.0F;
+        access.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        access.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &access) !=
+            cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+
         tables.hand_bits = device_hand;
         tables.yaku = device_yaku;
         tables.shanten = device_shanten;
@@ -308,9 +326,9 @@ void CudaBatch::self_play(int decisions) {
                 impl.observations, impl.tables, impl.config);
         check(cudaGetLastError(), "self_play_warp_kernel");
     } else {
-        self_play_kernel<<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
-                impl.states, impl.deals, impl.base_seed, impl.games, decisions, 0,
-                impl.observations, impl.tables, impl.config);
+        self_play_kernel<false><<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
+                impl.states, impl.deals, impl.base_seed, impl.games, decisions, nullptr,
+                impl.tables, impl.config);
         check(cudaGetLastError(), "self_play_kernel");
     }
     check(cudaStreamSynchronize(impl.stream), "self-play sync");
@@ -444,10 +462,15 @@ double CudaBatch::time_self_play(int decisions, int warmup, int observe_each, in
                     impl.states, impl.deals, impl.base_seed, impl.games, count, observe,
                     impl.observations, impl.tables, impl.config);
             check(cudaGetLastError(), "self_play_warp_kernel");
-        } else {
-            self_play_kernel<<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
-                    impl.states, impl.deals, impl.base_seed, impl.games, count, observe,
+        } else if (observe != 0) {
+            self_play_kernel<true><<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
+                    impl.states, impl.deals, impl.base_seed, impl.games, count,
                     impl.observations, impl.tables, impl.config);
+            check(cudaGetLastError(), "self_play_observe_kernel");
+        } else {
+            self_play_kernel<false><<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
+                    impl.states, impl.deals, impl.base_seed, impl.games, count, nullptr,
+                    impl.tables, impl.config);
             check(cudaGetLastError(), "self_play_kernel");
         }
     };
