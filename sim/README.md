@@ -163,9 +163,12 @@ and the rules are sequential per game, so 255 registers cap it at two blocks
 per SM (16.7% theoretical occupancy). It peaks at **52.6%** memory throughput
 at 131,072 lanes; forcing four blocks per SM with a 128-register cap cut
 throughput because the extra spills raised local traffic. The 85% rule target
-therefore cannot be reached with thread-per-game. A cooperative block- or
-warp-per-game mapping would raise SOL but lowers decisions/s because it spends
-lanes on one game's serial phases; the current mapping is the throughput
+therefore cannot be reached with thread-per-game. A shared-state warp-per-game
+variant was built and measured: **0.70M decisions/s** at 8,192 lanes versus
+**11.9M** for thread-per-game. Moving the state from local to shared memory
+cut the stack only from 24.8 to 22.7 KiB and left 255 registers, so 31 idle
+lanes per game dominated. A full phase-cooperative rewrite would spend the
+same lanes on one serial decision; the current mapping is the throughput
 winner and stays the default. The persisted L2 window for the yaku table and
 the State shrink to 2,256 bytes are retained because they raise decisions/s
 and reduce DRAM demand. Exact counters and commands are in

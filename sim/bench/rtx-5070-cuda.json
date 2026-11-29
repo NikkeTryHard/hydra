@@ -359,6 +359,22 @@
         "stack_bytes": 10048,
         "waves_per_sm": 2.67
       }
+    ],
+    "cooperative_attempts": [
+      {
+        "mapping": "warp-per-game, local state",
+        "games": 8192,
+        "decisions_per_s": 370218,
+        "status": "rejected: 32x fewer active lanes"
+      },
+      {
+        "mapping": "warp-per-game, shared state, two warps/block",
+        "games": 8192,
+        "decisions_per_s": 701496,
+        "games_32768_decisions_per_s": 714386,
+        "thread_per_game_games_8192_decisions_per_s": 11896582,
+        "status": "rejected: 17x slower than thread-per-game; shared state only cut the stack from 24.8 to 22.7 KiB"
+      }
     ]
   },
   "commands": [
