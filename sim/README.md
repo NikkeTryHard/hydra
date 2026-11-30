@@ -44,13 +44,26 @@ for the device build. The CUDA build targets `sm_120` (RTX 50 series) by
 default; change `CMAKE_CUDA_ARCHITECTURES` for another card. C++23 is the newest
 dialect nvcc 13.5 accepts; both host and device code use it.
 
+A host-only reference build does not need CUDA:
+
+```sh
+cmake -S sim -B "$HOME/tmp/hydra3-sim-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \
+  -DH3SIM_ENABLE_CUDA=OFF
+cmake --build "$HOME/tmp/hydra3-sim-build"
+```
+
 The checked-in presets use Ninja, nvcc, C++23, warnings-as-errors, and the
-ccache launcher:
+ccache launcher. `default` is the best release configuration:
 
 ```sh
 python sim/tools/prepare_tables.py
 
-# Release: -O3, host ThinLTO, -march=native, CUDA -O3, all build cores.
+# Best/default: -O3, host ThinLTO, -march=native, CUDA -O3, all build cores.
+cmake --preset default
+cmake --build --preset default
+
+# Explicit release profile (same flags; separate output directory).
 cmake --preset release
 cmake --build --preset release
 
@@ -62,7 +75,9 @@ cmake --build --preset debug --target h3sim_selftest
 Presets write to `build/<preset>` and leave `H3SIM_BUILD_PYTHON=OFF` for a fast
 core-only build; add `-DH3SIM_BUILD_PYTHON=ON` at configure time when the
 Python modules are needed. If no build type is supplied, the CMakeLists
-defaults to `Release`. Ninja uses every available CPU for the host and nvcc
+defaults to `Release`; CUDA, `-march=native`, ThinLTO, and warnings-as-errors
+are also on by default and can be turned off with `-DH3SIM_ENABLE_CUDA=OFF`,
+`-DH3SIM_NATIVE=OFF`, `-DH3SIM_THIN_LTO=OFF`, or `-DH3SIM_WERROR=OFF`. Ninja uses every available CPU for the host and nvcc
 uses `--threads=0`; C++23 standard-library module scanning is disabled because
 the project has no modules, removing the unused `std.cc` scans.
 
@@ -87,7 +102,7 @@ cmake -S sim -B "$HOME/tmp/hydra3-sim-clang-cuda" -G Ninja \
 Measured clean compile of the CUDA library and benchmark on this machine:
 **nvcc 88.2 s** versus **clang 23.9 s**. The clang-built binary is much slower:
 **19.9M rules decisions/s at 8,192 lanes and 24.5M at 131,072**, versus nvcc's
-**37-40M and 45-48M**. nvcc stays the default; Clang is a fast syntax/debug
+**40M and 49.9M**. nvcc stays the default; Clang is a fast syntax/debug
 build, not a performance build.
 
 Aggressive extra flags (`--extra-device-vectorization`,
@@ -144,9 +159,9 @@ column (rules, full observation, or token/descriptor packet).
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 38,093,998 | 1,232,731 | 30.90x | 7,869,374 | 480,394 | 16.38x | 6,078,485 | 585,230 | 10.39x |
+| 8,192 | 40,175,325 | 1,232,731 | 32.59x | 8,578,126 | 480,394 | 17.86x | 6,592,167 | 585,230 | 11.26x |
 
-Rules-only throughput reaches 47.2M decisions/s at 32,768 lanes, 45.8M at
+Rules-only throughput reaches 47.2M decisions/s at 32,768 lanes, 49.9M at
 131,072, and 51.6M at 524,288. All values are medians of three timed repeats after a warm-up. The
 host reference runs 439,422 decisions/s at 1,024 lanes, so the device path is
 97x faster than a single-threaded CPU loop at 8,192 lanes before any
@@ -204,7 +219,7 @@ The rules-only kernel used to carry 24.8 KiB of local stack and peak at
 **52.6%** memory throughput. Terminal-entry, pass, and round-transition states
 now mutate in place instead of copying the 2.2 KiB state: the stack fell to
 **5.3 KiB** and rules throughput rose from 12.3M to **51.6M** decisions/s at
-the peak (38.1M at 8,192 lanes, 45.8M at 131,072, 51.6M at 524,288). The
+the peak (40.2M at 8,192 lanes, 49.9M at 131,072, 51.6M at 524,288). The
 remaining gap is occupancy: 255 registers keep two blocks per SM, and a
 168-register cap cut 131,072-lane throughput from 49.1M to 39.6M because the
 extra spills raised local traffic.
@@ -214,7 +229,7 @@ of one rules kernel plus the standalone observation kernel runs at 3.34M
 decisions/s versus 7.29M fused at 8,192 lanes, because every step reloads the
 state and the graph carries 512 nodes. A shared-state warp-per-game variant
 runs at **0.70M** decisions/s at 8,192 lanes versus **11.9M** before the
-in-place changes (38.1M now) for thread-per-game. Moving the state from local
+in-place changes (40.2M now) for thread-per-game. Moving the state from local
 to shared memory left 255 registers, so 31 idle lanes per game dominated. The
 persisted L2 window for the yaku table, the 2,256-byte State, and the
 restrict/L1 tuning are retained because they raise decisions/s and reduce DRAM

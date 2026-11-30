@@ -53,12 +53,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        38093998,
-        37262362,
-        39138052
+        40175325,
+        40068527,
+        41513767
       ],
-      "decisions_per_s_median": 38093998,
-      "steps_per_s_median": 4650.1
+      "decisions_per_s_median": 40175325,
+      "steps_per_s_median": 5067.6
     },
     {
       "games": 16384,
@@ -117,11 +117,11 @@
       "observe": true,
       "packet": false,
       "decisions_per_s_samples": [
-        7844611,
-        7869374
+        8578126,
+        8400435
       ],
-      "decisions_per_s_median": 7869374,
-      "steps_per_s_median": 960.6
+      "decisions_per_s_median": 8578126,
+      "steps_per_s_median": 1047.1
     },
     {
       "games": 8192,
@@ -129,11 +129,11 @@
       "observe": false,
       "packet": true,
       "decisions_per_s_samples": [
-        6055823,
-        6078485
+        6592167,
+        6531579
       ],
-      "decisions_per_s_median": 6078485,
-      "steps_per_s_median": 742.0
+      "decisions_per_s_median": 6592167,
+      "steps_per_s_median": 804.7
     },
     {
       "games": 131072,
@@ -141,11 +141,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        45823826,
-        44443344
+        49868503,
+        48488401
       ],
-      "decisions_per_s_median": 45823826,
-      "steps_per_s_median": 349.6
+      "decisions_per_s_median": 49868503,
+      "steps_per_s_median": 380.5
     },
     {
       "games": 524288,
@@ -184,9 +184,9 @@
       "observe": 2.49
     },
     "8192": {
-      "rules": 30.9,
-      "observe": 16.38,
-      "packet": 10.39
+      "rules": 32.59,
+      "observe": 17.86,
+      "packet": 11.26
     },
     "cpu_reference": {
       "games": 1024,

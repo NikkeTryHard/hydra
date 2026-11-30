@@ -37,6 +37,12 @@
         "H3SIM_THIN_LTO": "ON",
         "H3SIM_NATIVE": "ON"
       }
+    },
+    {
+      "name": "default",
+      "inherits": "release",
+      "displayName": "h3sim release (best config)",
+      "binaryDir": "${sourceDir}/../build/default"
     }
   ],
   "buildPresets": [
@@ -47,6 +53,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "default",
+      "configurePreset": "default"
     }
   ]
 }
