@@ -288,6 +288,7 @@ H3SIM_HD inline void draw_rinshan(State &state, const Tables &tables, const Rule
 
 // --- Discard --------------------------------------------------------------
 
+template <bool kLazyYaku = false>
 H3SIM_HD inline void discard(State &state, const Tables &tables, int action,
                              const RuleConfig &config) {
     reveal_pending_kan_dora(state, config);
@@ -317,7 +318,8 @@ H3SIM_HD inline void discard(State &state, const Tables &tables, int action,
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
     i32 fu[kPlayers][2] = {};
-    yaku_lookahead(tables, state, config, tile, next_tile, nullptr, nullptr, has_yaku, fan, fu);
+    yaku_lookahead<kLazyYaku, false>(tables, state, config, tile, next_tile, nullptr, nullptr,
+                                     has_yaku, fan, fu);
     for (int player = 0; player < kPlayers; ++player) {
         state.players.has_yaku[player][kWinCurrentTile] = has_yaku[player][kWinCurrentTile];
         state.players.has_yaku[player][kWinNextDraw] = has_yaku[player][kWinNextDraw];
@@ -566,6 +568,7 @@ H3SIM_HD inline void self_kan(State &state, int action, bool is_added) {
     }
 }
 
+template <bool kLazyYaku = false>
 H3SIM_HD inline void kan(State &state, int action, const Tables &tables, const RuleConfig &config) {
     i8 face_down_dora[kMaxDoraIndicators];
     i8 face_down_ura[kMaxDoraIndicators];
@@ -607,8 +610,8 @@ H3SIM_HD inline void kan(State &state, int action, const Tables &tables, const R
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
     i32 fu[kPlayers][2] = {};
-    yaku_lookahead(tables, state, config, tile, rinshan_tile, face_down_dora, face_down_ura,
-                   has_yaku, fan, fu);
+    yaku_lookahead<kLazyYaku, true>(tables, state, config, tile, rinshan_tile, face_down_dora,
+                                    face_down_ura, has_yaku, fan, fu);
     for (int player = 0; player < kPlayers; ++player) {
         state.players.has_yaku[player][kWinCurrentTile] = has_yaku[player][kWinCurrentTile];
         state.players.has_yaku[player][kWinNextDraw] = has_yaku[player][kWinNextDraw];
@@ -1153,15 +1156,16 @@ H3SIM_HD inline void advance_to_next_decision(State &state, const Tables &tables
     }
 }
 
+template <bool kLazyYaku = false>
 H3SIM_HD inline void apply_action(State &state, int action, const Tables &tables,
                                   const PreparedRound &next_round, const RuleConfig &config) {
     append_action_history(state, action);
     switch (action_kind(action)) {
     case ActionKind::kDiscard:
-        discard(state, tables, action, config);
+        discard<kLazyYaku>(state, tables, action, config);
         break;
     case ActionKind::kKan:
-        kan(state, action, tables, config);
+        kan<kLazyYaku>(state, action, tables, config);
         break;
     case ActionKind::kRiichi:
         riichi(state, tables);
@@ -1182,7 +1186,7 @@ H3SIM_HD inline void apply_action(State &state, int action, const Tables &tables
         pass(state, config);
         break;
     case ActionKind::kKyuushu:
-        special_next_round(tables, state, next_round, config);
+        special_next_round<kLazyYaku>(tables, state, next_round, config);
         break;
     case ActionKind::kDummy:
         break;

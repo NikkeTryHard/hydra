@@ -198,6 +198,7 @@ H3SIM_HD inline void carry_over_in_place(State &state, bool dealer_continues) {
 
 // Port of _init_for_next_round_from_prepared. The dealer has already been put
 // in current_player by carry_over.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state,
                                               const PreparedRound &prepared,
                                               const RuleConfig &config) {
@@ -225,10 +226,12 @@ H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state
     // tile that is about to be added. Mutate that field directly: it is set to
     // the same tile later, so a full 2.2 KiB State copy is unnecessary.
     state.round.last_draw = static_cast<i8>(new_tile);
-    i8 dora_state[2][kTileTypes] = {};
-    dora_rows(config, state.round.dora_indicators, state.round.ura_dora_indicators, dora_state);
-    const YakuValue judged =
-            judge_hand(tables, state, config, current, false, new_tile, dora_state[0]);
+    YakuValue judged{false, 0, 1};
+    if (!kLazyYaku || prepared.can_win[current][new_type] != 0) {
+        i8 dora_state[2][kTileTypes] = {};
+        dora_rows(config, state.round.dora_indicators, state.round.ura_dora_indicators, dora_state);
+        judged = judge_hand(tables, state, config, current, false, new_tile, dora_state[0]);
+    }
 
     i8 hand_with_red[kTileTypesWithRed];
     for (int face = 0; face < kTileTypesWithRed; ++face) {
@@ -266,6 +269,7 @@ H3SIM_HD inline void init_round_from_prepared(const Tables &tables, State &state
 
 // Game-end transition shared by env.step and the special abortive draw path.
 // Returns true when the game terminated.
+template <bool kLazyYaku = false>
 H3SIM_HD inline bool start_next_round_or_end_game(const Tables &tables, State &state,
                                                   const PreparedRound &prepared,
                                                   const RuleConfig &config) {
@@ -293,7 +297,7 @@ H3SIM_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
     }
     const i32 old_step_count = state.step_count;
     carry_over_in_place(state, dealer_continues);
-    init_round_from_prepared(tables, state, prepared, config);
+    init_round_from_prepared<kLazyYaku>(tables, state, prepared, config);
     state.current_player = state.round.dealer;
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = old_rewards[player];
@@ -304,10 +308,11 @@ H3SIM_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
 
 // Nine terminals (and the other special abortive draws, when played as
 // KYUUSHU) redeal at once with the dealer continuing and one more honba.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void special_next_round(const Tables &tables, State &state,
                                         const PreparedRound &prepared, const RuleConfig &config) {
     carry_over_in_place(state, true);
-    init_round_from_prepared(tables, state, prepared, config);
+    init_round_from_prepared<kLazyYaku>(tables, state, prepared, config);
 }
 
 } // namespace h3sim

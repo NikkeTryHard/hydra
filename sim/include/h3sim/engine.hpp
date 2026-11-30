@@ -27,6 +27,7 @@ H3SIM_HD inline void calc_wind(int east_player, i8 *wind) {
 
 // Equivalent to env.init: the caller has already chosen the dealer and
 // shuffled the first wall.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void reset_with_dealer(const Tables &tables, State &state, int dealer,
                                        const PreparedRound &first, const EngineConfig &config) {
     reset_state(state);
@@ -35,7 +36,7 @@ H3SIM_HD inline void reset_with_dealer(const Tables &tables, State &state, int d
     calc_wind(dealer, state.round.init_wind);
     calc_wind(dealer, state.round.seat_wind);
     state.round.round_limit = config.round_limit;
-    init_round_from_prepared(tables, state, first, config.rules);
+    init_round_from_prepared<kLazyYaku>(tables, state, first, config.rules);
 }
 
 // A lazily filled wall slot. `ready` distinguishes "the caller supplied the
@@ -55,6 +56,7 @@ H3SIM_HD inline void prepare_next_wall(const Tables &tables, const RuleConfig &r
 
 // One env.step, shared by the injected-wall and generated-wall callers.
 // `lazy` permits a missing slot until a branch actually reads it.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void step_core(const Tables &tables, State &state, int action, WallSlot &slot,
                                u64 seed, u32 &deal, const EngineConfig &config) {
     const bool is_illegal =
@@ -95,7 +97,7 @@ H3SIM_HD inline void step_core(const Tables &tables, State &state, int action, W
         ++deal;
     }
 
-    apply_action(state, action, tables, slot.round, config.rules);
+    apply_action<kLazyYaku>(state, action, tables, slot.round, config.rules);
     // A KYUUSHU branch builds a fresh round state; the env-level counter is
     // whatever the caller's step had plus one, independent of that reset.
     state.step_count = previous_step_count + 1;
@@ -114,7 +116,7 @@ H3SIM_HD inline void step_core(const Tables &tables, State &state, int action, W
             prepare_next_wall(tables, config.rules, seed, deal, slot);
             ++deal;
         }
-        start_next_round_or_end_game(tables, state, slot.round, config.rules);
+        start_next_round_or_end_game<kLazyYaku>(tables, state, slot.round, config.rules);
     }
 
     if (is_illegal) {
@@ -143,18 +145,20 @@ H3SIM_HD inline void step(const Tables &tables, State &state, int action,
     slot.round = next_round;
     slot.ready = true;
     u32 unused_deal = 0;
-    step_core(tables, state, action, slot, 0, unused_deal, config);
+    step_core<false>(tables, state, action, slot, 0, unused_deal, config);
 }
 
 // Generated-wall entry point: the round wall is produced only when the step
 // actually transitions. This removes MahJax's per-step dead shuffle.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void step_with_seed(const Tables &tables, State &state, int action, u64 seed,
                                     u32 &deal, const EngineConfig &config) {
     WallSlot slot;
-    step_core(tables, state, action, slot, seed, deal, config);
+    step_core<kLazyYaku>(tables, state, action, slot, seed, deal, config);
 }
 
 // Start a fresh hanchan. `deal` advances only when a wall is drawn.
+template <bool kLazyYaku = false>
 H3SIM_HD inline void reset_with_seed(const Tables &tables, State &state, u64 seed, u32 &deal,
                                      const EngineConfig &config) {
     WallRng rng{seed ^ 0xA5A5A5A5DEADBEEFULL};
@@ -162,7 +166,7 @@ H3SIM_HD inline void reset_with_seed(const Tables &tables, State &state, u64 see
     WallSlot slot;
     prepare_next_wall(tables, config.rules, seed, deal, slot);
     ++deal;
-    reset_with_dealer(tables, state, dealer, slot.round, config);
+    reset_with_dealer<kLazyYaku>(tables, state, dealer, slot.round, config);
 }
 
 // Cheap self-play policy for throughput measurement and smoke runs: always

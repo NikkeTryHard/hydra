@@ -108,9 +108,9 @@ H3SIM_HD inline bool hand_can_open_kan(const i8 *hand, int tile) {
 }
 
 H3SIM_HD inline bool hand_can_added_kan(const i8 *hand, int tile) {
-    i32 folded[kTileTypes];
-    hand_to_34(hand, folded);
-    return folded[to_tile_type(tile)] == 1;
+    const int type = to_tile_type(tile);
+    const int count = hand[type] + (is_five_type(type) ? hand[to_red(type)] : 0);
+    return count == 1;
 }
 
 H3SIM_HD inline bool hand_can_closed_kan(const i8 *hand, int tile) {
@@ -144,11 +144,13 @@ H3SIM_HD inline void hand_can_win_all(const Tables &tables, const i8 *hand37, bo
     i32 codes[3] = {};
     i32 sums[3] = {};
     hand_suit_codes(counts, codes, sums);
-    bool suit_melds[3];
+
     int base_heads = 0;
+    int guaranteed_bad_suits = 0;
     for (int suit = 0; suit < 3; ++suit) {
-        suit_melds[suit] = hand_shape_is_melds(tables, codes[suit]);
-        base_heads += sums[suit] % 3 == 2 ? 1 : 0;
+        const int rem = sums[suit] % 3;
+        base_heads += rem == 2 ? 1 : 0;
+        guaranteed_bad_suits += rem == 1 ? 1 : 0;
     }
     bool honors_ok[7];
     int bad_honors = 0;
@@ -158,24 +160,43 @@ H3SIM_HD inline void hand_can_win_all(const Tables &tables, const i8 *hand37, bo
         bad_honors += honors_ok[honor] ? 0 : 1;
         base_heads += count == 2 ? 1 : 0;
     }
-    bool all_honors_ok = true;
-    for (bool ok : honors_ok) {
-        all_honors_ok = all_honors_ok && ok;
-    }
 
     int pair_count = 0;
-    for (int type = 0; type < kTileTypes; ++type) {
-        pair_count += counts[type] == 2 ? 1 : 0;
-    }
     int orphan_sum = 0;
     int orphan_missing = 0;
     for (int type = 0; type < kTileTypes; ++type) {
+        const int count = counts[type];
+        pair_count += count == 2 ? 1 : 0;
         if (is_orphan_tile(type)) {
-            orphan_sum += counts[type];
-            orphan_missing += counts[type] == 0 ? 1 : 0;
+            orphan_sum += count;
+            orphan_missing += count == 0 ? 1 : 0;
         }
     }
 
+    const bool seven_pairs_possible = pair_count >= 6;
+    const bool orphans_possible = orphan_missing <= 1 && orphan_sum >= 13 && orphan_sum <= 14;
+    bool std_possible = (guaranteed_bad_suits + bad_honors <= 1) && (base_heads <= 2);
+
+    bool suit_melds[3] = {false, false, false};
+    if (std_possible) {
+        int bad_suits = 0;
+        for (int suit = 0; suit < 3; ++suit) {
+            if (sums[suit] % 3 != 1) {
+                suit_melds[suit] = hand_shape_is_melds(tables, codes[suit]);
+            }
+            bad_suits += suit_melds[suit] ? 0 : 1;
+        }
+        std_possible = (bad_suits + bad_honors <= 1);
+    }
+
+    if (!std_possible && !seven_pairs_possible && !orphans_possible) {
+        for (int tile = 0; tile < kTileTypes; ++tile) {
+            out34[tile] = false;
+        }
+        return;
+    }
+
+    const bool all_honors_ok = bad_honors == 0;
     const bool other_suits[3] = {
             suit_melds[1] && suit_melds[2],
             suit_melds[0] && suit_melds[2],
@@ -183,22 +204,28 @@ H3SIM_HD inline void hand_can_win_all(const Tables &tables, const i8 *hand37, bo
     };
 
     for (int tile = 0; tile < kTileTypes; ++tile) {
+        if (counts[tile] >= 4) {
+            out34[tile] = false;
+            continue;
+        }
         bool standard = false;
-        if (tile < 27) {
-            const int suit = suit_of_tile(tile);
-            const bool can_add = counts[tile] < 4;
-            const int new_code = can_add ? codes[suit] + pow5(tile % 9) : 0;
-            const int heads = base_heads - (sums[suit] % 3 == 2 ? 1 : 0) +
-                              ((sums[suit] + 1) % 3 == 2 ? 1 : 0);
-            standard = can_add && hand_shape_is_melds(tables, new_code) && other_suits[suit] &&
-                       all_honors_ok && heads == 1;
-        } else {
-            const int honor = tile - 27;
-            const int count = counts[tile];
-            const int heads = base_heads - (count == 2 ? 1 : 0) + (count == 1 ? 1 : 0);
-            const bool other_honors_ok = bad_honors == (honors_ok[honor] ? 0 : 1);
-            standard = other_honors_ok && count != 0 && count != 3 && heads == 1 && suit_melds[0] &&
-                       suit_melds[1] && suit_melds[2];
+        if (std_possible) {
+            if (tile < 27) {
+                const int suit = suit_of_tile(tile);
+                const int heads = base_heads - (sums[suit] % 3 == 2 ? 1 : 0) +
+                                  ((sums[suit] + 1) % 3 == 2 ? 1 : 0);
+                if (other_suits[suit] && all_honors_ok && heads == 1 && (sums[suit] + 1) % 3 != 1) {
+                    const int new_code = codes[suit] + pow5(tile % 9);
+                    standard = hand_shape_is_melds(tables, new_code);
+                }
+            } else {
+                const int honor = tile - 27;
+                const int count = counts[tile];
+                const int heads = base_heads - (count == 2 ? 1 : 0) + (count == 1 ? 1 : 0);
+                const bool other_honors_ok = bad_honors == (honors_ok[honor] ? 0 : 1);
+                standard = other_honors_ok && count != 0 && count != 3 && heads == 1 &&
+                           suit_melds[0] && suit_melds[1] && suit_melds[2];
+            }
         }
 
         const int seven_pairs_here =
@@ -208,7 +235,7 @@ H3SIM_HD inline void hand_can_win_all(const Tables &tables, const i8 *hand37, bo
                 orphan_missing == 0 || (orphan_missing == 1 && is_orphan && counts[tile] == 0);
         const bool orphans_ok = missing_ok && (orphan_sum + (is_orphan ? 1 : 0)) == 14;
 
-        out34[tile] = counts[tile] < 4 && (standard || seven_pairs_here == 7 || orphans_ok);
+        out34[tile] = standard || seven_pairs_here == 7 || orphans_ok;
     }
 }
 
@@ -308,8 +335,14 @@ H3SIM_HD inline bool hand_is_tenpai(const Tables &tables, const i8 *hand37) {
     }
 
     int tile_pairs = 0;
+    int orphan_sum = 0;
+    int orphan_missing = 0;
     for (int type = 0; type < kTileTypes; ++type) {
         tile_pairs += counts[type] == 2 ? 1 : 0;
+        if (is_orphan_tile(type)) {
+            orphan_sum += counts[type];
+            orphan_missing += counts[type] == 0 ? 1 : 0;
+        }
     }
     bool seven_pairs = false;
     bool orphans = false;
@@ -318,14 +351,6 @@ H3SIM_HD inline bool hand_is_tenpai(const Tables &tables, const i8 *hand37) {
                       (tile_pairs - (counts[tile] == 2 ? 1 : 0) + (counts[tile] == 1 ? 1 : 0)) == 7;
 
         const bool is_orphan = is_orphan_tile(tile);
-        int orphan_sum = 0;
-        int orphan_missing = 0;
-        for (int type = 0; type < kTileTypes; ++type) {
-            if (is_orphan_tile(type)) {
-                orphan_sum += counts[type];
-                orphan_missing += counts[type] == 0 ? 1 : 0;
-            }
-        }
         const bool missing_ok =
                 orphan_missing == 0 || (orphan_missing == 1 && is_orphan && counts[tile] == 0);
         orphans = orphans || (missing_ok && orphan_sum + (is_orphan ? 1 : 0) == 14);
@@ -343,34 +368,13 @@ H3SIM_HD inline void hand_discard_tenpai_all(const Tables &tables, const i8 *han
     i32 sums[3] = {};
     hand_suit_codes(counts, codes, sums);
 
-    bool base_complete[10];
-    bool base_drawable[10];
-    int base_residue[10];
-    for (int suit = 0; suit < 3; ++suit) {
-        const u8 flags = suit_shape_flags(tables, codes[suit]);
-        base_complete[suit] = (flags & kSuitComplete) != 0;
-        base_drawable[suit] = (flags & kSuitOneDraw) != 0;
-        base_residue[suit] = sums[suit] % 3;
-    }
-    for (int honor = 0; honor < 7; ++honor) {
-        const int count = counts[27 + honor];
-        base_complete[3 + honor] = count != 1 && count != 4;
-        base_drawable[3 + honor] = count == 1 || count == 2;
-        base_residue[3 + honor] = count % 3;
-    }
-    int base_incomplete = 0;
-    int base_pairs = 0;
-    for (int group = 0; group < 10; ++group) {
-        base_incomplete += base_complete[group] ? 0 : 1;
-        base_pairs += base_residue[group] == 2 ? 1 : 0;
-    }
-
     int zero_count = 0;
     int one_count = 0;
     int two_count = 0;
     int three_count = 0;
     int orphan_sum = 0;
     int orphan_missing = 0;
+    int non_orphan_lt4 = 0;
     bool is_orphan[kTileTypes] = {};
     for (int tile = 0; tile < kTileTypes; ++tile) {
         const int count = counts[tile];
@@ -378,19 +382,58 @@ H3SIM_HD inline void hand_discard_tenpai_all(const Tables &tables, const i8 *han
         one_count += count == 1 ? 1 : 0;
         two_count += count == 2 ? 1 : 0;
         three_count += count == 3 ? 1 : 0;
-    }
-    for (int type = 0; type < kTileTypes; ++type) {
-        is_orphan[type] = is_orphan_tile(type);
-        if (is_orphan[type]) {
-            orphan_sum += counts[type];
-            orphan_missing += counts[type] == 0 ? 1 : 0;
-        }
-    }
-    int non_orphan_lt4 = 0;
-    for (int face = 0; face < kTileTypes; ++face) {
-        if (!is_orphan[face] && counts[face] < 4) {
+        is_orphan[tile] = is_orphan_tile(tile);
+        if (is_orphan[tile]) {
+            orphan_sum += count;
+            orphan_missing += count == 0 ? 1 : 0;
+        } else if (count < 4) {
             ++non_orphan_lt4;
         }
+    }
+
+    bool base_complete[10];
+    bool base_drawable[10];
+    int base_residue[10];
+    int guaranteed_incomplete = 0;
+    for (int suit = 0; suit < 3; ++suit) {
+        base_residue[suit] = sums[suit] % 3;
+        guaranteed_incomplete += base_residue[suit] == 1 ? 1 : 0;
+    }
+    for (int honor = 0; honor < 7; ++honor) {
+        const int count = counts[27 + honor];
+        base_complete[3 + honor] = count != 1 && count != 4;
+        base_drawable[3 + honor] = count == 1 || count == 2;
+        base_residue[3 + honor] = count % 3;
+        guaranteed_incomplete += base_complete[3 + honor] ? 0 : 1;
+    }
+
+    const bool seven_pairs_possible = two_count >= 5;
+    const bool orphans_possible = orphan_missing <= 1 && orphan_sum >= 13 && orphan_sum <= 15;
+    if (guaranteed_incomplete >= 3 && !seven_pairs_possible && !orphans_possible) {
+        for (int tile = 0; tile < kTileTypes; ++tile) {
+            out34[tile] = false;
+        }
+        return;
+    }
+
+    int base_incomplete = 0;
+    int base_pairs = 0;
+    for (int suit = 0; suit < 3; ++suit) {
+        const u8 flags = suit_shape_flags(tables, codes[suit]);
+        base_complete[suit] = (flags & kSuitComplete) != 0;
+        base_drawable[suit] = (flags & kSuitOneDraw) != 0;
+    }
+    for (int group = 0; group < 10; ++group) {
+        base_incomplete += base_complete[group] ? 0 : 1;
+        base_pairs += base_residue[group] == 2 ? 1 : 0;
+    }
+
+    const bool std_possible = base_incomplete <= 2;
+    if (!std_possible && !seven_pairs_possible && !orphans_possible) {
+        for (int tile = 0; tile < kTileTypes; ++tile) {
+            out34[tile] = false;
+        }
+        return;
     }
 
     for (int tile = 0; tile < kTileTypes; ++tile) {
@@ -398,38 +441,44 @@ H3SIM_HD inline void hand_discard_tenpai_all(const Tables &tables, const i8 *han
             out34[tile] = false;
             continue;
         }
-        const int group = group_of_tile(tile);
+        bool standard = false;
+        if (std_possible) {
+            const int group = group_of_tile(tile);
+            const int incomplete_others = base_incomplete - (base_complete[group] ? 0 : 1);
+            if (incomplete_others <= 1) {
+                bool new_complete = false;
+                bool new_drawable = false;
+                int new_residue = 0;
+                if (tile < 27) {
+                    const int after = codes[suit_of_tile(tile)] - pow5(tile % 9);
+                    const u8 flags = suit_shape_flags(tables, after);
+                    new_complete = (flags & kSuitComplete) != 0;
+                    new_drawable = (flags & kSuitOneDraw) != 0;
+                    new_residue = (base_residue[group] + 2) % 3;
+                } else {
+                    const int after = counts[tile] - 1;
+                    new_complete = after != 1 && after != 4;
+                    new_drawable = after == 1 || after == 2;
+                    new_residue = after % 3;
+                }
 
-        // Shape of the tile's own group after removing one copy.
-        bool new_complete = false;
-        bool new_drawable = false;
-        int new_residue = 0;
-        if (tile < 27) {
-            const int after = codes[suit_of_tile(tile)] - pow5(tile % 9);
-            const u8 flags = suit_shape_flags(tables, after);
-            new_complete = (flags & kSuitComplete) != 0;
-            new_drawable = (flags & kSuitOneDraw) != 0;
-            new_residue = (base_residue[group] + 2) % 3;
-        } else {
-            const int after = counts[tile] - 1;
-            new_complete = after != 1 && after != 4;
-            new_drawable = after == 1 || after == 2;
-            new_residue = after % 3;
-        }
-
-        const int incomplete_others = base_incomplete - (base_complete[group] ? 0 : 1);
-        const int pairs_others = base_pairs - (base_residue[group] == 2 ? 1 : 0);
-        bool standard =
-                new_drawable && incomplete_others == 0 && pairs_others + (new_residue == 1) == 1;
-        for (int other = 0; other < 10 && !standard; ++other) {
-            if (other == group) {
-                continue;
+                const int pairs_others = base_pairs - (base_residue[group] == 2 ? 1 : 0);
+                standard = new_drawable && incomplete_others == 0 &&
+                           pairs_others + (new_residue == 1) == 1;
+                if (new_complete && !standard) {
+                    for (int other = 0; other < 10 && !standard; ++other) {
+                        if (other == group) {
+                            continue;
+                        }
+                        const int pairs_after = pairs_others + (new_residue == 2 ? 1 : 0) -
+                                                (base_residue[other] == 2 ? 1 : 0) +
+                                                (base_residue[other] == 1 ? 1 : 0);
+                        standard = base_drawable[other] &&
+                                   incomplete_others == (base_complete[other] ? 0 : 1) &&
+                                   pairs_after == 1;
+                    }
+                }
             }
-            const int pairs_after = pairs_others + (new_residue == 2 ? 1 : 0) -
-                                    (base_residue[other] == 2 ? 1 : 0) +
-                                    (base_residue[other] == 1 ? 1 : 0);
-            standard = new_complete && base_drawable[other] &&
-                       incomplete_others == (base_complete[other] ? 0 : 1) && pairs_after == 1;
         }
 
         const int zero_after = zero_count + (counts[tile] == 1 ? 1 : 0);

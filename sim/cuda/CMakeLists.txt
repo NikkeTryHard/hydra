@@ -3,7 +3,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_ARCHITECTURES 120)
 find_package(CUDAToolkit REQUIRED)
 
-add_library(h3sim_cuda STATIC batch.cu packet.cu)
+add_library(h3sim_cuda STATIC batch.cu packet.cu fast_hot.cu fast_cold.cu)
 target_include_directories(h3sim_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(h3sim_cuda PUBLIC h3sim_rules CUDA::cudart)
 set_target_properties(h3sim_cuda PROPERTIES

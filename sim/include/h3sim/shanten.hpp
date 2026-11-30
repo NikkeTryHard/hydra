@@ -30,16 +30,16 @@ H3SIM_HD inline int shanten_normal(const Tables &tables, const i32 *counts34) {
     int without_pair[4][5];
     int with_pair[4][5];
     for (int group = 0; group < 4; ++group) {
-        const u32 base = static_cast<u32>(codes[group]) * 9U;
+        const u32 packed = tables.shanten[static_cast<std::size_t>(codes[group])];
         without_pair[group][0] = 0;
-        with_pair[group][0] = static_cast<int>(shanten_entry(tables, codes[group], 4));
+        with_pair[group][0] = static_cast<int>((packed >> 8U) & 3U);
         for (int step = 1; step <= 4; ++step) {
             without_pair[group][step] =
                     without_pair[group][step - 1] +
-                    static_cast<int>(tables.shanten[base + static_cast<u32>(step - 1)]);
+                    static_cast<int>((packed >> (static_cast<u32>(step - 1) * 2U)) & 3U);
             with_pair[group][step] =
                     with_pair[group][step - 1] +
-                    static_cast<int>(tables.shanten[base + 4U + static_cast<u32>(step)]);
+                    static_cast<int>((packed >> (static_cast<u32>(4 + step) * 2U)) & 3U);
         }
     }
 

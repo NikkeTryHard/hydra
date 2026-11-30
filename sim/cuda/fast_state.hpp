@@ -1,0 +1,304 @@
+// Compact AoSoA-32 device state and SWAR bit-packed hand helpers for fast
+// CUDA self-play.
+//
+// Layout rationale:
+// - `Hot` fields live in warp-interleaved AoSoA-32 (`[warp][field][lane32]`) so
+//   every warp load/store is a single coalesced 128-byte cache-line transaction
+//   and adjacent deck/river/history indices share L1 cache lines.
+// - Each player's 37-face hand fits in 4 u32 words: 3 suits (9 ranks x 3-bit
+//   folded counts in bits 0..26, suit tile sum in bits 27..31) plus 1 honors
+//   word (7 honors x 3-bit counts in bits 0..20, 3 red-five flags in bits
+//   21..23, meld_count in bits 24..26, n_kan in bits 27..29).
+// - All hot state (156 B/game) stays in registers across a fast-path burst in
+//   `fast_hot.cu`; rare transitions (~1.6% of decisions) spill into a compacted
+//   cold queue resolved by `fast_cold.cu` using the exact reference rules.
+#pragma once
+
+#include "h3sim/action.hpp"
+#include "h3sim/common.hpp"
+#include "h3sim/meld.hpp"
+#include "h3sim/river.hpp"
+#include "h3sim/state.hpp"
+#include "h3sim/tables.hpp"
+#include "h3sim/wall.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cuda_runtime_api.h>
+
+namespace h3sim {
+struct EngineConfig;
+}
+
+namespace h3sim::fast {
+
+// Indices inside the AoSoA-32 hot buffer (`u32 hot[warp][kHotWords][32]`).
+enum HotWord : int {
+    kHandM0 = 0,
+    kHandM1 = 1,
+    kHandM2 = 2,
+    kHandM3 = 3,
+    kHandP0 = 4,
+    kHandP1 = 5,
+    kHandP2 = 6,
+    kHandP3 = 7,
+    kHandS0 = 8,
+    kHandS1 = 9,
+    kHandS2 = 10,
+    kHandS3 = 11,
+    kHandZ0 = 12,
+    kHandZ1 = 13,
+    kHandZ2 = 14,
+    kHandZ3 = 15,
+    kCanWinLo0 = 16,
+    kCanWinLo1 = 17,
+    kCanWinLo2 = 18,
+    kCanWinLo3 = 19,
+    kRiverMaskLo0 = 20,
+    kRiverMaskLo1 = 21,
+    kRiverMaskLo2 = 22,
+    kRiverMaskLo3 = 23,
+    // bits 0..7: can_win[0..3] bits 32..33 (2b each)
+    // bits 8..15: river_mask[0..3] bits 32..33 (2b each)
+    // bits 16..23: last_yaku_tile (signed i8, -1 if none)
+    // bits 24..31: last_yaku_next_tile (signed i8, -1 if none)
+    kHiMasksAndYaku = 24,
+    kEnvMask0 = 25,
+    kEnvMask1 = 26,
+    kEnvMask2 = 27,
+    // Packed 11-bit claim masks per player (bits 0..10 = actions 74..84):
+    // claim_lo: p0 in 0..10, p1 in 16..26
+    // claim_hi: p2 in 0..10, p3 in 16..26
+    kClaimLo = 28,
+    kClaimHi = 29,
+    // 8 x 4-bit player flags:
+    // 0..3 riichi, 4..7 riichi_declared, 8..11 double_riichi, 12..15 ippatsu,
+    // 16..19 furiten_by_discard, 20..23 furiten_by_pass, 24..27 is_hand_concealed,
+    // 28..31 has_won
+    kFlags0 = 30,
+    // 0..3 nagashi, 4..7 pending_winners, 8..9 current_player, 10..11 dealer,
+    // 12..14 last_player+1, 15..20 last_draw+1, 21..26 target+1,
+    // 27 draw_next, 28 kan_declared, 29 can_after_kan, 30 is_haitei,
+    // 31 is_abortive_draw_normal
+    kFlags1 = 31,
+    // 0..7 next_deck_ix (i8), 8..15 last_deck_ix (i8), 16..23 round_step (u8),
+    // 24..26 n_kan_doras (0..4), 27 terminated_round, 28 terminated, 29 truncated,
+    // 30 history_overflow, 31 can_robbing_kan
+    kRoundPack = 32,
+    // 0..4 disc_cnt[0], 5..9 disc_cnt[1], 10..14 disc_cnt[2], 15..19 disc_cnt[3],
+    // 20..23 score_ge_10[0..3], 24..27 has_pon[0..3], 28 yaku_stale,
+    // 29..31 cold_mode (0=none, 1=full_step, 2=advance_only, 3=reset_only)
+    kDiscAndMeta = 33,
+    // 4 x u8 first_river_tile (0xFF if none)
+    kFirstRiver = 34,
+    kRngLo = 35,
+    kRngHi = 36,
+    kStepCount = 37,
+    kDecDone = 38,
+    kColdAction = 39,
+    kHotWords = 40,
+};
+
+enum ColdMode : u32 {
+    kColdNone = 0U,
+    kColdFullStep = 1U,
+    kColdAdvanceOnly = 2U,
+    kColdResetOnly = 3U,
+};
+
+// Cold metadata per game: never read or written by the hot fast-path kernel.
+struct ColdMeta {
+    i32 score[kPlayers];
+    i32 order_points[kPlayers];
+    float rewards[kPlayers];
+    float pending_rewards[kPlayers];
+    i32 honba;
+    u32 deal;
+    i8 dora_indicators[kMaxDoraIndicators];
+    i8 ura_dora_indicators[kMaxDoraIndicators];
+    i8 init_wind[kPlayers];
+    i8 seat_wind[kPlayers];
+    i8 round;
+    i8 round_limit;
+    i8 kyotaku;
+    i8 dummy_count;
+    u8 has_yaku[kPlayers][2];
+    i32 fan[kPlayers][2];
+    i32 fu[kPlayers][2];
+};
+
+// Device pointer bundle passed by value to hot and cold kernels.
+struct DeviceBatch {
+    u32 *H3SIM_RESTRICT hot;        // [num_warps][kHotWords][32]
+    u32 *H3SIM_RESTRICT pmask;      // [num_warps][12][32]  (4 players x 3 u32)
+    u8 *H3SIM_RESTRICT deck;        // [num_warps][136][32]
+    u16 *H3SIM_RESTRICT river;      // [num_warps][96][32]  (4 players x 24)
+    u16 *H3SIM_RESTRICT history;    // [num_warps][200][32]
+    u16 *H3SIM_RESTRICT melds;      // [num_warps][16][32]  (4 players x 4)
+    ColdMeta *H3SIM_RESTRICT cold;  // [games]
+    int *H3SIM_RESTRICT cold_queue; // [games]
+    u32 *H3SIM_RESTRICT cold_count; // [1]
+    u32 *H3SIM_RESTRICT unfinished; // [1]
+    u32 *H3SIM_RESTRICT next_warp;  // [1] persistent warp work counter
+    int games;
+};
+
+H3SIM_HD H3SIM_INLINE u32 aosoa_idx(int lane, int stride, int field) {
+    const u32 warp = static_cast<u32>(lane) >> 5U;
+    const u32 l = static_cast<u32>(lane) & 31U;
+    return ((warp * static_cast<u32>(stride) + static_cast<u32>(field)) << 5U) | l;
+}
+
+// Fast `x % 3` for 0 <= x <= 15 via a 32-bit lookup constant (2 bits per value).
+H3SIM_HD H3SIM_INLINE u32 mod3_small(u32 x) {
+    return (0x24924924U >> (x * 2U)) & 3U;
+}
+
+// Pack bits at positions 0, 3, 6, 9, 12, 15, 18, 21, 24 into bits 0..8.
+H3SIM_HD H3SIM_INLINE u32 pack9_step3(u32 x) {
+    const u32 t = x | (x >> 2U) | (x >> 4U);
+    return (t & 0x7U) | ((t >> 6U) & 0x38U) | ((t >> 12U) & 0x1C0U);
+}
+
+// Pack bits at positions 0, 3, 6, 9, 12, 15, 18 into bits 0..6.
+H3SIM_HD H3SIM_INLINE u32 pack7_step3(u32 x) {
+    const u32 t = x | (x >> 2U) | (x >> 4U);
+    return (t & 0x7U) | ((t >> 6U) & 0x38U) | ((t >> 12U) & 0x40U);
+}
+
+H3SIM_HD H3SIM_INLINE int popcnt32(u32 x) {
+#ifdef __CUDA_ARCH__
+    return __popc(x);
+#else
+    return __builtin_popcount(x);
+#endif
+}
+
+H3SIM_HD H3SIM_INLINE int ctz32(u32 x) {
+#ifdef __CUDA_ARCH__
+    return __ffs(static_cast<int>(x)) - 1;
+#else
+    return x != 0U ? __builtin_ctz(x) : -1;
+#endif
+}
+
+H3SIM_HD H3SIM_INLINE int ctz64(u64 x) {
+#ifdef __CUDA_ARCH__
+    return __ffsll(static_cast<long long>(x)) - 1;
+#else
+    return x != 0ULL ? __builtin_ctzll(x) : -1;
+#endif
+}
+
+H3SIM_HD H3SIM_INLINE int suit_code_from_word(u32 w) {
+    int c = 0;
+#ifdef __CUDA_ARCH__
+#pragma unroll 1
+#endif
+    for (int r = 0; r < 9; ++r) {
+        c = c * 5 + static_cast<int>((w >> static_cast<u32>(r * 3)) & 7U);
+    }
+    return c;
+}
+
+// Fast exact branchless check for trivial suit sizes (sum == 0, sum % 3 == 1,
+// sum == 2, sum == 3). Returns true if `result` is known without probing `hand_bits`.
+H3SIM_HD H3SIM_INLINE bool fast_suit_melds_known(u32 w, bool &result) {
+    const u32 s = w >> 27U;
+    const u32 b0 = w & 0x01249249U;
+    const u32 b1 = (w >> 1U) & 0x01249249U;
+    const bool is0 = (s == 0U);
+    const bool rem1 = (mod3_small(s) == 1U);
+    const bool is2 = (s == 2U);
+    const bool is3 = (s == 3U);
+    const bool ok2 = (~b0 & b1) != 0U;
+    const bool ok3 = (((b0 & b1) | (b0 & (b0 >> 3U) & (b0 >> 6U))) != 0U);
+    result = is0 || (is2 && ok2) || (is3 && ok3);
+    return is0 || rem1 || is2 || is3;
+}
+
+// Pack action_history entry into u16:
+// bits 0..6: history_action (0..86), bits 7..8: tsumogiri+1 (0..2), bits 9..10: player (0..3).
+H3SIM_HD H3SIM_INLINE u16 pack_history_entry(int player, int action, int tsumogiri) {
+    return static_cast<u16>((static_cast<u32>(player) << 9U) |
+                            (static_cast<u32>(tsumogiri + 1) << 7U) |
+                            static_cast<u32>(action & 0x7F));
+}
+
+// Exact bit-for-bit equivalent of choose_self_play_action on a 96-bit mask.
+// Selects the winning 32-bit word via branchless ALU-Lite selects so only one
+// half-rate ctz32 (BREV+FLO) executes per decision.
+H3SIM_HD H3SIM_INLINE int choose_action_bitmask(u32 m0, u32 m1, u32 m2, WallRng &rng) {
+    // kActionTsumo = 73 (bit 9 of m2), kActionRon = 74 (bit 10 of m2)
+    constexpr u32 kWinBits = (1U << (kActionTsumo - 64)) | (1U << (kActionRon - 64));
+    if ((m2 & kWinBits) != 0U) {
+        return ((m2 & (1U << (kActionTsumo - 64))) != 0U) ? kActionTsumo : kActionRon;
+    }
+    const u32 start = rng_below(rng, static_cast<u32>(kMaxActions));
+    const u32 a0 = (start < 32U) ? (m0 & (~0U << start)) : 0U;
+    const u32 a1 = (start < 32U) ? m1 : ((start < 64U) ? (m1 & (~0U << (start - 32U))) : 0U);
+    const u32 a2 = (start < 64U) ? m2 : (m2 & (~0U << (start - 64U)));
+    u32 w = m2;
+    int base = 64;
+    if (m1 != 0U) {
+        w = m1;
+        base = 32;
+    }
+    if (m0 != 0U) {
+        w = m0;
+        base = 0;
+    }
+    if (a2 != 0U) {
+        w = a2;
+        base = 64;
+    }
+    if (a1 != 0U) {
+        w = a1;
+        base = 32;
+    }
+    if (a0 != 0U) {
+        w = a0;
+        base = 0;
+    }
+    return (w != 0U) ? (base + ctz32(w)) : 0;
+}
+
+// Bitmask helpers for 4-player 11-bit claim masks (actions 74..84 -> bits 0..10).
+inline constexpr u32 kClaimRonBit = 1U << 0U;     // 74
+inline constexpr u32 kClaimPonBit = 1U << 1U;     // 75
+inline constexpr u32 kClaimPonRedBit = 1U << 2U;  // 76
+inline constexpr u32 kClaimOpenKanBit = 1U << 3U; // 77
+inline constexpr u32 kClaimChiBits = 0x3F0U;      // bits 4..9 = 78..83
+inline constexpr u32 kClaimPassBit = 1U << 10U;   // 84
+inline constexpr u32 kClaimPonKanBits = kClaimPonBit | kClaimPonRedBit | kClaimOpenKanBit;
+
+H3SIM_HD H3SIM_INLINE u32 get_claim(u32 claim_lo, u32 claim_hi, int p) {
+    const u32 w = (p < 2) ? claim_lo : claim_hi;
+    return (w >> ((p & 1) * 16)) & 0x7FFU;
+}
+
+H3SIM_HD H3SIM_INLINE void set_claim(u32 &claim_lo, u32 &claim_hi, int p, u32 val) {
+    const u32 shift = static_cast<u32>((p & 1) * 16);
+    const u32 mask = ~(0x7FFU << shift);
+    if (p < 2) {
+        claim_lo = (claim_lo & mask) | ((val & 0x7FFU) << shift);
+    } else {
+        claim_hi = (claim_hi & mask) | ((val & 0x7FFU) << shift);
+    }
+}
+
+// Launch entry points implemented in fast_hot.cu and fast_cold.cu.
+void launch_fast_reset(DeviceBatch batch, u64 base_seed, Tables tables, const EngineConfig &config,
+                       cudaStream_t stream);
+void launch_pack_states(const State *states, const u32 *deals, u64 base_seed, DeviceBatch batch,
+                        cudaStream_t stream);
+void launch_unpack_states(DeviceBatch batch, State *states, u32 *deals, Tables tables,
+                          const EngineConfig &config, cudaStream_t stream);
+void launch_fast_hot_burst(DeviceBatch batch, Tables tables, int target_decisions, int burst_limit,
+                           u64 base_seed, bool init_rng, cudaStream_t stream);
+void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
+                           u64 base_seed, int target_decisions, cudaStream_t stream);
+void launch_fast_drain_stragglers(DeviceBatch batch, Tables tables, const EngineConfig &config,
+                                  u64 base_seed, int target_decisions, cudaStream_t stream);
+
+} // namespace h3sim::fast

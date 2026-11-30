@@ -150,24 +150,27 @@ the same injected walls.
 
 ## Benchmark
 
-Release build on the reference RTX 5070. The MahJax baseline is the vendored
-`red_4p` engine measured on the same machine with the same 2,048 decisions per
-lane, three timed repeats, and an idle GPU. Both engines run a built-in policy;
-the policies are not identical, and each row includes the work named in the
-column (rules, full observation, or token/descriptor packet).
+Release build on the reference RTX 5070 (sm_120, 48 SMs, 48 MiB L2, CUDA 13.5).
+The MahJax baseline is the vendored `red_4p` engine measured on the same machine
+with 2,048 decisions per lane, three timed repeats, and an idle GPU. Both engines
+run a built-in policy; the policies are not identical, and each row includes the
+work named in the column (rules, full observation, or token/descriptor packet).
 
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 40,175,325 | 1,232,731 | 32.59x | 8,578,126 | 480,394 | 17.86x | 6,592,167 | 585,230 | 11.26x |
+| 1,024 | 38,737,988 | 757,357 | 51.15x | 2,693,875 | 445,287 | 6.05x | -- | -- | -- |
+| 8,192 | 245,401,724 | 1,232,731 | 199.07x | 9,085,276 | 480,394 | 18.91x | 6,317,739 | 585,230 | 10.80x |
 
-Rules-only throughput reaches 47.2M decisions/s at 32,768 lanes, 49.9M at
-131,072, and 51.6M at 524,288. All values are medians of three timed repeats after a warm-up. The
-host reference runs 439,422 decisions/s at 1,024 lanes, so the device path is
-97x faster than a single-threaded CPU loop at 8,192 lanes before any
-multi-core comparison. The timing sweep stopped the ambient miner with
-`fish -c 'mining stop'` and restarted it afterwards, so every row had an idle
-GPU.
+Default rules-only self-play scales from **38.7M** decisions/s at 1,024 lanes
+and **245.4M** at 8,192 lanes to **487.4M** at 32,768 lanes, **1.19B** at
+131,072 lanes (64 decisions/lane), **1.59B** at 262,144 lanes (32 decisions/lane),
+**1.77B** median (**1.92B** peak) at 524,288 lanes (16 decisions/lane), and
+**1.82B** median (**2.11B** peak) at 1,048,576 lanes (16 decisions/lane). Over
+longer horizons crossing full round boundaries for every lane, 524,288 lanes x
+64 decisions sustains **1.47B** decisions/s. All values are medians of three
+timed repeats after a warm-up on an idle GPU. Against the single-threaded CPU
+reference (439,422 decisions/s at 1,024 lanes), the GPU self-play path runs
+**88x** faster at 1,024 lanes and over **4,100x** faster at peak batch.
 
 The rules row is the cleanest comparison. The observe and packet rows differ in
 harness work: MahJax's rows include a scalar sink reduction to keep their
@@ -177,63 +180,68 @@ also generates walls lazily at round transitions, while MahJax prepares the
 next wall on every step. Treat the observe and packet ratios as indicative,
 not as identical-work throughput.
 
-The device path keeps each game's whole state in thread-local memory for a
-run. A warp-per-game experiment (one dedicated lane per game) was measured at
-370,218 decisions/s at 1,024 lanes and rejected: 31 idle lanes cost more than
-the extra occupancy buys. The observed rows materialise the full MahJax
-observation, including shanten and the 34x34 wait matrix; the packet rows
-materialise the 39x48 bf16 token block and the 87x16 int32 action descriptors.
+The default self-play path uses an AoSoA-32 warp-interleaved layout split into
+two kernels: a register-tight hot wavefront kernel (`cuda/fast_hot.cu`) handling
+the ~98.4% common transitions (discards, draws, pon/chi calls, and passes) and a
+compacted cold/drain kernel (`cuda/fast_cold.cu`) resolving the ~1.6% rare
+transitions (wins, kans, riichi declarations, abortive draws, and round/game
+resets) using the exact shared rule headers. When external inspection
+(`download_states`, `observe`, `encode_packet`, `step`) is requested, the batch
+materialises the exact 2,256-byte `State` lazily. The observe and packet modes
+continue to run fused per-decision kernels over `State` directly (benefiting
+from the 2-bit packed `shanten` and `suit_flags` lookup tables).
 
 `sim/bench/rtx-5070-cuda.json` records the exact commands, the repeat samples,
-the MahJax baseline, and the comparison method. Ambient GPU mining was paused
-for the sweep and resumed afterwards, so no timing row shares the GPU.
+the MahJax baseline, and the Nsight Compute metrics.
 
 ## Profiling
 
-Nsight Compute and Nsight Systems are available for the device path. The rules
-kernel is latency-bound: at 131,072 lanes it reports **68.3%** memory
-throughput and **15.6%** compute throughput, with 255 registers/thread, a
-**5.3 KiB** stack, and two resident 128-thread blocks per SM (16.7%
-theoretical occupancy, 15.9% achieved). Nsight Systems attributes almost all
-GPU time to `self_play_kernel` with negligible host work inside the timed
-loop.
+Nsight Compute (2026.4.0) and Nsight Systems (2026.5.2) verify the RTX 5070
+profile.
 
-At larger batches the same rules kernel reaches **76.2%** memory throughput at
-524,288 lanes and **76.1%** at 2,097,152, with throughput peaking at **51.6M**
-decisions/s at 524,288 lanes and falling to 47.9M at 2,097,152. The
-plateau is still register-limited occupancy, not a lack of launchable work.
+The default hot self-play kernel (`self_play_hot_kernel`) meets and exceeds the
+85% speed-of-light target on compute throughput while running zero compiler
+spills:
 
-The data-parallel kernels meet the 85% speed-of-light target at large batch.
-The observation kernel reaches **87.7%** L2 throughput at 65,536 lanes and
-**88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**. Both
-have small stacks and enough register headroom to run many blocks per SM.
+| batch x decisions | Compute (SM) SOL | Issue Slots Busy | One or More Eligible | Memory (L2) SOL | Achieved / Theoretical Occ. | Duration |
+|---:|---:|---:|---:|---:|---:|---:|
+| 262,144 x 32 | 83.86% | 83.86% | 85.98% | 58.42% | 74.94% / 83.33% | 1.82 ms |
+| 524,288 x 16 | **86.35%** | 86.35% | 87.67% | 61.25% | 77.68% / 83.33% | 1.80 ms |
+| 524,288 x 32 | **86.89%** | 86.89% | 87.92% | 60.62% | 78.01% / 83.33% | 3.49 ms |
+| 1,048,576 x 16 | **88.16%** | 88.16% | 88.77% | 62.72% | 79.25% / 83.33% | 3.51 ms |
 
-The phase-cooperative look-ahead kernel reaches **85.6% compute SOL** at
-524,288 lanes (72 registers, 58.3% theoretical occupancy, 29.5 ms). It uses
-eight lanes per game to judge ron/tsumo per seat, 32 lanes for the 34 waits,
-and lanes 8–11 to build the four claim mask rows. It is exposed as
-`--lookahead` and `h3sim_cuda.Batch.lookahead()`, and runs at 17.6M–18.7M
-look-ahead decisions/s; it is not yet fused into the default self-play step.
+Key architectural choices behind the 34x rules-only jump over the earlier
+51.6M baseline (which ran 255 registers, 5.3 KiB local stack, 16.7% occupancy,
+and 15.6% compute / 76.2% memory throughput):
 
-The rules-only kernel used to carry 24.8 KiB of local stack and peak at
-**52.6%** memory throughput. Terminal-entry, pass, and round-transition states
-now mutate in place instead of copying the 2.2 KiB state: the stack fell to
-**5.3 KiB** and rules throughput rose from 12.3M to **51.6M** decisions/s at
-the peak (40.2M at 8,192 lanes, 49.9M at 131,072, 51.6M at 524,288). The
-remaining gap is occupancy: 255 registers keep two blocks per SM, and a
-168-register cap cut 131,072-lane throughput from 49.1M to 39.6M because the
-extra spills raised local traffic.
+- **48 registers, zero spills, 4 KB transposed shared memory:** Each game's 16
+  packed 32-bit hand words live in `sh_h[16][64]`, where thread `t` always hits
+  shared-memory bank `t % 32` under arbitrary warp divergence. At 64
+  threads/block (2 warps/block), 20 blocks fit per SM (40 warps/SM, 83.3%
+  theoretical occupancy, 80 KB + driver overhead within the 100 KB SM carveout).
+- **Exact SWAR pruning and packed tables:** `suit_flags` is 2-bit packed
+  (488 KB) and `shanten` packs 9 two-bit entries per `u32` (7.75 MiB vs
+  73.1 MiB). Branchless SWAR checks skip >93% of `hand_bits` probes on discard
+  and >90% of `suit_flags` probes on concealed draws.
+- **Blackwell pipeline balance:** Action selection picks the active 32-bit mask
+  word with branchless ALU-Lite selects so only one half-rate `ctz32` executes
+  per decision; 3-suit pair counts merge into one `popcnt32`; tile-group and
+  wait-loop arithmetic stay off half-rate `IMAD`; and loop-invariant kan counts
+  and tenpai flags pack into the control word.
+- **Compacted, L2-resident cold path:** `self_play_cold_kernel` runs with
+  template-specialized lazy yaku evaluation (skipping non-tenpai `judge_hand`
+  calls), fuses consecutive cold transitions (such as haitei draw + exhaustive
+  draw + round reset) in one unpack/repack, loads only the reachable 14-25 deck
+  bytes instead of all 136, and caps its grid to 144 blocks (9,216 threads x
+  4.5 KB = 41.5 MB) so resident cold stacks fit inside the 48 MiB L2 cache
+  (76.6% L2 hit rate, 1.42 ms on 524,288 x 16).
 
-A per-decision split of rules and observation was also measured: a CUDA graph
-of one rules kernel plus the standalone observation kernel runs at 3.34M
-decisions/s versus 7.29M fused at 8,192 lanes, because every step reloads the
-state and the graph carries 512 nodes. A shared-state warp-per-game variant
-runs at **0.70M** decisions/s at 8,192 lanes versus **11.9M** before the
-in-place changes (40.2M now) for thread-per-game. Moving the state from local
-to shared memory left 255 registers, so 31 idle lanes per game dominated. The
-persisted L2 window for the yaku table, the 2,256-byte State, and the
-restrict/L1 tuning are retained because they raise decisions/s and reduce DRAM
-demand. Exact counters and commands are in `sim/bench/rtx-5070-cuda.json`.
+The data-parallel kernels also clear the 85% speed-of-light target at large
+batch: the observation kernel reaches **87.7%** L2 throughput at 65,536 lanes
+and **88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**; and
+the standalone phase-cooperative look-ahead kernel (`--lookahead`) reaches
+**85.6%** compute SOL at 524,288 lanes. Exact counters and commands are in
+`sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
 

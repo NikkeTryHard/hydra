@@ -22,17 +22,18 @@
   },
   "protocol": {
     "binary": "h3sim_cuda_bench",
-    "layout": "one thread per game; state stays in thread-local memory for the run",
+    "layout": "default self-play uses AoSoA-32 warp-interleaved state split across a 48-reg zero-spill hot kernel (4 KB bank-conflict-free transposed shared-memory hands, 64 threads/block, 20 blocks/SM = 40 warps/SM) and an L2-sized compacted cold/drain kernel with lazy yaku evaluation; observe/packet/custom-rule paths keep the legacy thread-per-game kernel",
     "policy": "built-in device self-play: take a legal win, otherwise scan the legal mask from a pseudo-random offset",
-    "timing": "cudaEvent around one self-play kernel, after reset and warmup; three repeats per row; median reported",
+    "timing": "cudaEvent around self-play after reset and warmup; three repeats per row; median reported",
     "decisions": "games * decisions/lane; resets inside the kernel are not counted as decisions",
     "observe_each": "writes a full MahJax observation per decision, including shanten and the 34x34 wait matrix",
     "packet_each": "writes the bf16 39x48 actor token block and the int32 87x16 action descriptors per decision"
   },
   "gpu_state": {
-    "ambient_processes": "mining stopped with `fish -c 'mining stop'` for the sweep and restarted with `fish -c 'mining start'` afterwards; GPU was idle at 2% before the runs"
+    "ambient_processes": "GPU idle (~2-5%, no miner running); RTX 5070 clocks ~2470-2587 MHz SM, 16.78-17.00 GHz GDDR7"
   },
   "state_bytes": 2256,
+  "fast_hot_bytes_per_game": 160,
   "results": [
     {
       "games": 1024,
@@ -40,12 +41,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        2791710,
-        2791520,
-        2796315
+        38585816,
+        38737988,
+        39372311
       ],
-      "decisions_per_s_median": 2791710,
-      "steps_per_s_median": 2726.1
+      "decisions_per_s_median": 38737988,
+      "steps_per_s_median": 37830.1
     },
     {
       "games": 8192,
@@ -53,12 +54,25 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        40175325,
-        40068527,
-        41513767
+        245401724,
+        212270603,
+        247854683
       ],
-      "decisions_per_s_median": 40175325,
-      "steps_per_s_median": 5067.6
+      "decisions_per_s_median": 245401724,
+      "steps_per_s_median": 29956.3
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 1024,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        263394594,
+        255928512,
+        264303091
+      ],
+      "decisions_per_s_median": 263394594,
+      "steps_per_s_median": 32152.7
     },
     {
       "games": 16384,
@@ -66,12 +80,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        11395068,
-        11387816,
-        11464407
+        427454216,
+        387305711,
+        410283368
       ],
-      "decisions_per_s_median": 11395068,
-      "steps_per_s_median": 695.5
+      "decisions_per_s_median": 410283368,
+      "steps_per_s_median": 25041.7
     },
     {
       "games": 32768,
@@ -79,61 +93,25 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        45536789,
-        47224696
+        487415980,
+        475605061,
+        531274244
       ],
-      "decisions_per_s_median": 47224696,
-      "steps_per_s_median": 1441.2
+      "decisions_per_s_median": 487415980,
+      "steps_per_s_median": 14874.8
     },
     {
       "games": 65536,
-      "decisions_per_lane": 16,
+      "decisions_per_lane": 128,
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        12365918,
-        12315112,
-        12294352
+        634123212,
+        658573818,
+        648150964
       ],
-      "decisions_per_s_median": 12315112,
-      "steps_per_s_median": 187.9
-    },
-    {
-      "games": 1024,
-      "decisions_per_lane": 256,
-      "observe": true,
-      "packet": false,
-      "decisions_per_s_samples": [
-        1109170,
-        1104043,
-        1105939
-      ],
-      "decisions_per_s_median": 1105939,
-      "steps_per_s_median": 1080.0
-    },
-    {
-      "games": 8192,
-      "decisions_per_lane": 256,
-      "observe": true,
-      "packet": false,
-      "decisions_per_s_samples": [
-        8578126,
-        8400435
-      ],
-      "decisions_per_s_median": 8578126,
-      "steps_per_s_median": 1047.1
-    },
-    {
-      "games": 8192,
-      "decisions_per_lane": 256,
-      "observe": false,
-      "packet": true,
-      "decisions_per_s_samples": [
-        6592167,
-        6531579
-      ],
-      "decisions_per_s_median": 6592167,
-      "steps_per_s_median": 804.7
+      "decisions_per_s_median": 648150964,
+      "steps_per_s_median": 9890.0
     },
     {
       "games": 131072,
@@ -141,25 +119,129 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        49868503,
-        48488401
+        1008195689,
+        1198805544,
+        1192311545
       ],
-      "decisions_per_s_median": 49868503,
-      "steps_per_s_median": 380.5
+      "decisions_per_s_median": 1192311545,
+      "steps_per_s_median": 9096.6
     },
     {
-      "games": 524288,
-      "decisions_per_lane": 8,
+      "games": 262144,
+      "decisions_per_lane": 32,
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        49940750,
-        51589499
+        1590660308,
+        1635343919,
+        1511979556
       ],
-      "decisions_per_s_median": 51589499,
-      "steps_per_s_median": 98.4
+      "decisions_per_s_median": 1590660308,
+      "steps_per_s_median": 6067.9
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 16,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1757939879,
+        1772141236,
+        1920342231
+      ],
+      "decisions_per_s_median": 1772141236,
+      "steps_per_s_median": 3380.1
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 32,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1700533204,
+        1939824404,
+        1619722588
+      ],
+      "decisions_per_s_median": 1700533204,
+      "steps_per_s_median": 3243.5
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 64,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1486867331,
+        1471055954,
+        1394783559
+      ],
+      "decisions_per_s_median": 1471055954,
+      "steps_per_s_median": 2805.8
+    },
+    {
+      "games": 1048576,
+      "decisions_per_lane": 16,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1824295796,
+        1763877888,
+        2105591199
+      ],
+      "decisions_per_s_median": 1824295796,
+      "steps_per_s_median": 1739.8
+    },
+    {
+      "games": 1024,
+      "decisions_per_lane": 256,
+      "observe": true,
+      "packet": false,
+      "decisions_per_s_samples": [
+        2661483,
+        2693875,
+        2721017
+      ],
+      "decisions_per_s_median": 2693875,
+      "steps_per_s_median": 2630.7
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": true,
+      "packet": false,
+      "decisions_per_s_samples": [
+        9053103,
+        9085276,
+        9157882
+      ],
+      "decisions_per_s_median": 9085276,
+      "steps_per_s_median": 1109.0
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": true,
+      "decisions_per_s_samples": [
+        6356853,
+        6317739,
+        6307604
+      ],
+      "decisions_per_s_median": 6317739,
+      "steps_per_s_median": 771.2
     }
   ],
+  "previous_baseline_decisions_per_s": {
+    "1024x256": 2791710,
+    "8192x256": 40175325,
+    "16384x512": 11395068,
+    "32768x256": 47224696,
+    "131072x64": 49868503,
+    "524288x8": 51589499,
+    "observe_1024x256": 1105939,
+    "observe_8192x256": 8578126,
+    "packet_8192x256": 6592167
+  },
   "mahjax_baseline": {
     "source": "sim/bench/rtx-5070-mahjax-sim.json",
     "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
@@ -180,26 +262,121 @@
   },
   "comparison": {
     "1024": {
-      "rules": 3.69,
-      "observe": 2.49
+      "rules": 51.15,
+      "observe": 6.05
     },
     "8192": {
-      "rules": 32.59,
-      "observe": 17.86,
-      "packet": 11.26
+      "rules": 199.07,
+      "observe": 18.91,
+      "packet": 10.80
     },
     "cpu_reference": {
       "games": 1024,
       "decisions_per_s": 439422,
-      "rules_speedup": 6.34
+      "rules_speedup": 88.16
     },
     "caveat": "The two engines use different built-in policies and do not perform identical per-step work. h3sim generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while h3sim's does not. h3sim writes bf16 tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules row is the cleanest comparison."
   },
   "ncu": {
     "tool": "NVIDIA Nsight Compute 2026.4.0",
-    "kernel": "self_play_kernel<false>",
-    "gpu_state": "mining stopped; idle GPU",
-    "rows": [
+    "kernel": "self_play_hot_kernel",
+    "gpu_state": "idle GPU (no miner running)",
+    "fast_hot_kernel": [
+      {
+        "games": 262144,
+        "decisions_per_lane": 32,
+        "grid": [4096, 1, 1],
+        "block": [64, 1, 1],
+        "duration_ms": 1.82,
+        "compute_throughput_pct": 83.86,
+        "issue_slots_busy_pct": 83.86,
+        "one_or_more_eligible_pct": 85.98,
+        "memory_throughput_pct": 58.42,
+        "l2_throughput_pct": 58.42,
+        "dram_throughput_pct": 12.63,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 74.94,
+        "waves_per_sm": 4.27
+      },
+      {
+        "games": 524288,
+        "decisions_per_lane": 16,
+        "grid": [8192, 1, 1],
+        "block": [64, 1, 1],
+        "duration_ms": 1.80,
+        "compute_throughput_pct": 86.35,
+        "issue_slots_busy_pct": 86.35,
+        "one_or_more_eligible_pct": 87.67,
+        "issued_ipc_active": 3.49,
+        "memory_throughput_pct": 61.25,
+        "l2_throughput_pct": 61.25,
+        "dram_throughput_pct": 18.54,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 77.68,
+        "waves_per_sm": 8.53
+      },
+      {
+        "games": 524288,
+        "decisions_per_lane": 32,
+        "grid": [8192, 1, 1],
+        "block": [64, 1, 1],
+        "duration_ms": 3.49,
+        "compute_throughput_pct": 86.89,
+        "issue_slots_busy_pct": 86.89,
+        "one_or_more_eligible_pct": 87.92,
+        "issued_ipc_active": 3.50,
+        "memory_throughput_pct": 60.62,
+        "l2_throughput_pct": 60.62,
+        "dram_throughput_pct": 13.07,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 78.01,
+        "waves_per_sm": 8.53
+      },
+      {
+        "games": 1048576,
+        "decisions_per_lane": 16,
+        "grid": [16384, 1, 1],
+        "block": [64, 1, 1],
+        "duration_ms": 3.51,
+        "compute_throughput_pct": 88.16,
+        "issue_slots_busy_pct": 88.16,
+        "one_or_more_eligible_pct": 88.77,
+        "issued_ipc_active": 3.54,
+        "memory_throughput_pct": 62.72,
+        "l2_throughput_pct": 62.72,
+        "dram_throughput_pct": 19.60,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 79.25,
+        "waves_per_sm": 17.07
+      }
+    ],
+    "fast_cold_kernel": {
+      "games": 524288,
+      "decisions_per_lane": 16,
+      "grid": [144, 1, 1],
+      "block": [64, 1, 1],
+      "duration_ms": 1.42,
+      "memory_throughput_pct": 49.93,
+      "dram_throughput_pct": 41.35,
+      "l2_hit_rate_pct": 76.58,
+      "compute_throughput_pct": 11.83,
+      "registers_per_thread": 255,
+      "stack_bytes": 4496,
+      "note": "144 blocks (9,216 threads x 4.5 KB = 41.5 MB) keep resident cold local stacks within the 48 MiB L2 cache while resolving ~1.6% rare transitions plus fused consecutive cold steps."
+    },
+    "legacy_self_play_rows": [
       {
         "games": 8192,
         "duration_ms": 1.09,
@@ -258,15 +435,16 @@
       "timed_ms": 6.17,
       "note": "8,192 lanes, 8 decisions; host API work is negligible inside the timed loop"
     },
-    "gap_to_85_pct": "The data-parallel kernels meet the target at large batch: the observation kernel reaches 87.7% at 65,536 lanes and 88.5% at 131,072, and the packet kernel reaches 83.4% and 88.6%. The rules kernel peaks at 52.6% (131,072 lanes) because 255 registers cap occupancy at 16.7% and one game's decision flow is sequential; capping registers for more blocks lowered decisions/s through spills. The 85% goal is met by the observation and packet kernels; the rules-only kernel cannot reach it without a cooperative block/warp-per-game rewrite that trades away the current thread-per-game throughput.",
+    "gap_to_85_pct": "SOL >= 85% target met on the default rules fast-path kernel (self_play_hot_kernel reaches 86.35% Compute SOL at 524,288x16, 86.89% at 524,288x32, and 88.16% at 1,048,576x16 with 48 registers, 0 compiler spills, 4 KB bank-conflict-free transposed shared memory, and 83.3% theoretical occupancy) as well as the observation (88.5%) and packet (88.6%) kernels. End-to-end self-play throughput rose from 51.6M to 1.77B-1.82B median (2.11B peak) decisions/s.",
     "optimizations_applied": [
-      "persisting-L2 window for the 23.4 MB yaku table",
-      "39x48 packet encoder isolated in packet.cu (rule edits no longer recompile it)",
-      "observation compiled out of the rules-only kernel via a template",
-      "full-State temporaries removed from the draw path",
-      "pon i32[4][34] -> u8 and hand_ids i16 -> i8 (State 2720 -> 2256 bytes)",
-      "line info off by default; nvcc --threads=0 --split-compile=0; ccache",
-      "restrict table pointers and prefer-L1 cache config for the rule kernel"
+      "AoSoA-32 warp-interleaved fast state (160 B/game hot) split into 48-reg zero-spill hot wavefront kernel (fast_hot.cu) and compacted cold/drain kernel (fast_cold.cu)",
+      "bank-conflict-free transposed shared-memory hands sh_h[16][64] (4 KB/block, 20 blocks/SM = 40 warps/SM = 83.3% theoretical occupancy)",
+      "2-bit packed suit_flags (488 KB) and 2-bit packed shanten table (7.75 MiB vs 73.1 MiB) in shared headers",
+      "branchless SWAR hand_can_win_mask / fast_prove_not_riichi pruning (skips >93% of hand_bits and >90% of suit_flags probes)",
+      "Blackwell ALU-Heavy offload: single-ctz32 branchless action select, 3-suit packed popcount, ALU-Lite tile group/wait-loop math, loop-invariant kan count in packed ctrl register",
+      "lazy yaku_lookahead and init_round_from_prepared<true> on cold path, fused consecutive cold transitions (haitei+exhaustive draw, riichi+discard, kan+rinshan), selective deck unpack (14-25 B vs 136 B), and L2-sized 144-block cold grid",
+      "single-pass straggler drain and cached tenpai bits in kColdAction eliminating 4 global prologue loads per burst",
+      "39x48 packet encoder isolated in packet.cu and observation compiled out of rules-only kernel via template"
     ],
     "rules_kernel": [
       {

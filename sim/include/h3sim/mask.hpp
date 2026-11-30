@@ -56,12 +56,13 @@ H3SIM_HD inline void mask_after_draw(const Tables &tables, const State &state, c
     mask[kActionTsumogiri] = 1;
 
     const bool cannot_kan = kan_limit_reached(state);
-    for (int type = 0; type < kTileTypes; ++type) {
-        const bool can_kan =
-                (hand_can_closed_kan(hand37, type) ||
-                 (hand_can_added_kan(hand37, type) && state.players.pon[player][type] > 0)) &&
-                !state.round.is_haitei && !cannot_kan;
-        mask[kTileTypesWithRed + type] = can_kan ? 1 : 0;
+    if (!state.round.is_haitei && !cannot_kan) {
+        for (int type = 0; type < kTileTypes; ++type) {
+            const bool can_kan =
+                    hand_can_closed_kan(hand37, type) ||
+                    (state.players.pon[player][type] > 0 && hand_can_added_kan(hand37, type));
+            mask[kTileTypesWithRed + type] = can_kan ? 1 : 0;
+        }
     }
 
     const int remaining = live_draws_left >= 0

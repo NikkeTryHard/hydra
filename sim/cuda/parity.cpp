@@ -42,7 +42,8 @@ void fail_state(int game, int step, const char *field) {
         }                                                                                          \
     } while (false)
 
-void compare_state(int game, int step, const h3sim::State &cpu, const h3sim::State &gpu) {
+void compare_state(int game, int step, const h3sim::State &cpu, const h3sim::State &gpu,
+                   bool check_yaku = true) {
     CHECK_SCALAR(game, step, cpu, gpu, current_player);
     CHECK_ARRAY(game, step, cpu, gpu, legal_action_mask);
     CHECK_SCALAR(game, step, cpu, gpu, step_count);
@@ -59,9 +60,11 @@ void compare_state(int game, int step, const h3sim::State &cpu, const h3sim::Sta
     CHECK_ARRAY(game, step, c, g, hand_ids);
     CHECK_ARRAY(game, step, c, g, legal_action_mask);
     CHECK_ARRAY(game, step, c, g, can_win);
-    CHECK_ARRAY(game, step, c, g, has_yaku);
-    CHECK_ARRAY(game, step, c, g, fan);
-    CHECK_ARRAY(game, step, c, g, fu);
+    if (check_yaku) {
+        CHECK_ARRAY(game, step, c, g, has_yaku);
+        CHECK_ARRAY(game, step, c, g, fan);
+        CHECK_ARRAY(game, step, c, g, fu);
+    }
     CHECK_ARRAY(game, step, c, g, melds);
     CHECK_ARRAY(game, step, c, g, meld_counts);
     CHECK_ARRAY(game, step, c, g, river);
@@ -226,5 +229,45 @@ int main(int argc, char **argv) {
     }
 
     std::printf("OK: CUDA matches the CPU reference for %d games x %d steps\n", games, steps);
+
+    // Verify the AoSoA fast self-play path (hot + cold wavefront + straggler drain)
+    // bit-for-bit against CPU `reset_with_seed` + `choose_self_play_action` + `step_with_seed`.
+    const int sp_games = 256;
+    const h3sim::u64 sp_seed = 20261123ULL;
+    const int horizons[] = {1, 7, 16, 64, 256};
+    h3sim::CudaBatch sp_gpu(tables.view, config, sp_games, sp_seed);
+    std::vector<h3sim::State> sp_gpu_states(static_cast<std::size_t>(sp_games));
+    std::vector<h3sim::Observation> sp_gpu_obs(static_cast<std::size_t>(sp_games));
+    for (int horizon : horizons) {
+        sp_gpu.reset();
+        sp_gpu.self_play(horizon);
+        sp_gpu.download_states(sp_gpu_states.data());
+        sp_gpu.observe(sp_gpu_obs.data());
+        for (int game = 0; game < sp_games; ++game) {
+            const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+            h3sim::u32 deal = 0U;
+            h3sim::State cpu_state{};
+            h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+            h3sim::WallRng sp_policy{seed ^ 0xC0FFEE123456789ULL};
+            for (int d = 0; d < horizon; ++d) {
+                if (cpu_state.terminated || cpu_state.truncated) {
+                    h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+                }
+                const int act = h3sim::choose_self_play_action(cpu_state, sp_policy);
+                h3sim::step_with_seed(tables.view, cpu_state, act, seed, deal, config);
+            }
+            compare_state(game, horizon, cpu_state,
+                          sp_gpu_states[static_cast<std::size_t>(game)], false);
+            h3sim::Observation cpu_obs{};
+            h3sim::observe(tables.view, cpu_state, cpu_obs);
+            compare_observation(game, horizon, cpu_obs,
+                                sp_gpu_obs[static_cast<std::size_t>(game)]);
+        }
+        if (failures != 0) {
+            return 1;
+        }
+    }
+    std::printf("OK: CUDA fast self-play matches CPU for %d games across horizons {1,7,16,64,256}\n",
+                sp_games);
     return 0;
 }

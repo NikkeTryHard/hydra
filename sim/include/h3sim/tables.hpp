@@ -15,6 +15,8 @@ namespace h3sim {
 
 // Number of base-5 codes for one suit: 5^9 shapes, each digit a copy count.
 inline constexpr std::size_t kSuitCodeCount = 1953125;
+// Packed 2-bit suit flags (4 codes per byte: 488,282 bytes).
+inline constexpr std::size_t kSuitFlagsBytes = (kSuitCodeCount + 3U) / 4U;
 // The shanten table adds a fourth group for the seven honor faces (5^7 codes).
 inline constexpr std::size_t kShantenRowCount = kSuitCodeCount + 78125;
 
@@ -26,11 +28,11 @@ inline constexpr u8 kSuitOneDraw = 1U << 1;
 struct Tables {
     // 5^9 bits packed into 32-bit words: whether a suit shape is all melds.
     const u32 *H3SIM_RESTRICT hand_bits{nullptr};
-    // One byte per suit shape, bit 0 complete / bit 1 one draw away.
+    // Two bits per suit shape (4 codes per byte), bit 0 complete / bit 1 one draw away.
     const u8 *H3SIM_RESTRICT suit_flags{nullptr};
     // Row-major (kSuitCodeCount, 3) packed yaku decompositions per pattern.
     const u32 *H3SIM_RESTRICT yaku{nullptr};
-    // Row-major (kShantenRowCount, 9) marginal costs.
+    // Packed shanten marginal costs: 9 entries x 2 bits in one u32 per row.
     const u32 *H3SIM_RESTRICT shanten{nullptr};
 
     H3SIM_HD bool valid() const {
@@ -45,7 +47,8 @@ H3SIM_HD inline bool hand_shape_is_melds(const Tables &tables, int code) {
 }
 
 H3SIM_HD inline u8 suit_shape_flags(const Tables &tables, int code) {
-    return tables.suit_flags[code];
+    const u32 index = static_cast<u32>(code);
+    return static_cast<u8>((tables.suit_flags[index >> 2] >> ((index & 3U) * 2U)) & 3U);
 }
 
 // Packed yaku entry for one suit shape and pattern slot (0-2).
@@ -54,7 +57,7 @@ H3SIM_HD inline u32 yaku_entry(const Tables &tables, int code, int pattern) {
 }
 
 H3SIM_HD inline u32 shanten_entry(const Tables &tables, int row, int column) {
-    return tables.shanten[static_cast<std::size_t>(row) * 9U + static_cast<std::size_t>(column)];
+    return (tables.shanten[static_cast<std::size_t>(row)] >> (static_cast<u32>(column) * 2U)) & 3U;
 }
 
 // Digit weights 5^8 .. 5^0. A constexpr accessor keeps the value usable in

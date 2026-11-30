@@ -38,7 +38,7 @@ bool shape_is_melds(const std::vector<u32> &bits, int code) {
 }
 
 void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
-    flags.assign(kSuitCodeCount, 0);
+    flags.assign(kSuitFlagsBytes, 0);
     for (std::size_t code = 0; code < kSuitCodeCount; ++code) {
         const auto value = static_cast<int>(code);
         u8 entry = 0;
@@ -53,8 +53,25 @@ void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
                 entry |= kSuitOneDraw;
             }
         }
-        flags[code] = entry;
+        flags[code >> 2] = static_cast<u8>(flags[code >> 2] | (entry << ((code & 3U) * 2U)));
     }
+}
+
+bool pack_shanten(const std::vector<u32> &raw, std::vector<u32> &packed) {
+    packed.assign(kShantenRowCount, 0);
+    for (std::size_t row = 0; row < kShantenRowCount; ++row) {
+        u32 word = 0;
+        const std::size_t base = row * 9U;
+        for (std::size_t col = 0; col < 9U; ++col) {
+            const u32 val = raw[base + col];
+            if (val > 3U) {
+                return false;
+            }
+            word |= val << (col * 2U);
+        }
+        packed[row] = word;
+    }
+    return true;
 }
 
 } // namespace
@@ -71,8 +88,13 @@ bool load_tables(const std::string &directory, TableSet &set, std::string &error
         error = "cannot read " + yaku_path;
         return false;
     }
-    if (!read_binary(shanten_path, kShantenRowCount * 9, set.shanten)) {
+    std::vector<u32> raw_shanten;
+    if (!read_binary(shanten_path, kShantenRowCount * 9, raw_shanten)) {
         error = "cannot read " + shanten_path;
+        return false;
+    }
+    if (!pack_shanten(raw_shanten, set.shanten)) {
+        error = "shanten table value exceeds 2-bit packing range";
         return false;
     }
     derive_suit_flags(set.hand, set.suit_flags);
