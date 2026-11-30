@@ -12,3 +12,4 @@ vendor/hydra2/
 # h3sim build products and generated tables
 /sim/assets/*.bin
 /.jax-cache/
+/build/

@@ -39,31 +39,62 @@ normal-form implementations agreeing.
 
 ## Build
 
-Requirements: Clang, CMake 3.28+, Ninja, mold, ccache, CUDA 13.5 for the device
-build. The CUDA build targets `sm_120` (RTX 50 series) by default; change
-`CMAKE_CUDA_ARCHITECTURES` for another card.
+Requirements: Clang 23, CMake 3.28+, Ninja, mold 3, ccache 4.14, and CUDA 13.5
+for the device build. The CUDA build targets `sm_120` (RTX 50 series) by
+default; change `CMAKE_CUDA_ARCHITECTURES` for another card. C++23 is the newest
+dialect nvcc 13.5 accepts; both host and device code use it.
+
+The checked-in presets use Ninja, nvcc, C++23, warnings-as-errors, and the
+ccache launcher:
 
 ```sh
 python sim/tools/prepare_tables.py
 
-# Host reference + tests
-cmake -S sim -B "$HOME/tmp/hydra3-sim-build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
-cmake --build "$HOME/tmp/hydra3-sim-build"
+# Release: -O3, host ThinLTO, -march=native, CUDA -O3, all build cores.
+cmake --preset release
+cmake --build --preset release
 
-# CUDA engine, parity test, benchmark, and Python module
-cmake -S sim -B "$HOME/tmp/hydra3-sim-cuda-build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
-  -DH3SIM_ENABLE_CUDA=ON -DH3SIM_BUILD_PYTHON=ON \
-  -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build "$HOME/tmp/hydra3-sim-cuda-build"
+# Debug: -O0 -g3, CUDA -G, ThinLTO off.
+cmake --preset debug
+cmake --build --preset debug --target h3sim_selftest
 ```
 
-The stale-free build uses mold for every link and ccache for C++/CUDA compiles
-when both are on `PATH`. The token encoder is isolated in `cuda/packet.cu`, and
-the nvcc build enables `--threads=0 --split-compile=0`; a change confined to
-the rule kernel now compiles in about 135 s on this machine instead of
-re-parsing the wire header on every edit.
+Presets write to `build/<preset>` and leave `H3SIM_BUILD_PYTHON=OFF` for a fast
+core-only build; add `-DH3SIM_BUILD_PYTHON=ON` at configure time when the
+Python modules are needed. If no build type is supplied, the CMakeLists
+defaults to `Release`. Ninja uses every available CPU for the host and nvcc
+uses `--threads=0`; C++23 standard-library module scanning is disabled because
+the project has no modules, removing the unused `std.cc` scans.
+
+The ccache launcher (`sim/tools/ccache-wrapper.sh`) normalizes source paths with
+`CCACHE_BASEDIR`, sets `CCACHE_NOHASHDIR`, compresses entries, and raises the
+cache to 30 GB. A touch-only header rebuild is **0.56 s**; a cold clean build is
+about **88 s** for nvcc. `ccache -s` reports direct hits after the first build.
+A fresh build directory still pays the nvcc compile cost on this ccache setup;
+the cache avoids recompiles within a build tree, not across every directory.
+
+CUDA device code remains compiled by nvcc. Clang's CUDA frontend is supported
+for comparison:
+
+```sh
+cmake -S sim -B "$HOME/tmp/hydra3-sim-clang-cuda" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_CUDA_COMPILER=clang++ -DH3SIM_ENABLE_CUDA=ON \
+  -DH3SIM_BUILD_PYTHON=OFF -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DCMAKE_CUDA_FLAGS='--cuda-path=/opt/cuda'
+```
+
+Measured clean compile of the CUDA library and benchmark on this machine:
+**nvcc 88.2 s** versus **clang 23.9 s**. The clang-built binary is much slower:
+**19.9M rules decisions/s at 8,192 lanes and 24.5M at 131,072**, versus nvcc's
+**37-40M and 45-48M**. nvcc stays the default; Clang is a fast syntax/debug
+build, not a performance build.
+
+Aggressive extra flags (`--extra-device-vectorization`,
+`--allow-expensive-optimizations=true`, `-march=native`, host ThinLTO) were also
+measured: **88.9 s** compile and no meaningful throughput gain, so they are not
+defaults. Device LTO requires RDC and an `lto_120` gencode that conflicts with
+the normal CMake architecture flags; it is not enabled.
 
 ## Tests
 
@@ -113,10 +144,10 @@ column (rules, full observation, or token/descriptor packet).
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1,024 | 2,791,710 | 757,357 | 3.69x | 1,105,939 | 445,287 | 2.48x | -- | -- | -- |
-| 8,192 | 42,899,176 | 1,232,731 | 34.80x | 8,523,071 | 480,394 | 17.74x | 6,515,774 | 585,230 | 11.13x |
+| 8,192 | 38,093,998 | 1,232,731 | 30.90x | 7,869,374 | 480,394 | 16.38x | 6,078,485 | 585,230 | 10.39x |
 
-Rules-only throughput reaches 50.8M decisions/s at 131,072 lanes and 54.9M at
-524,288. All values are medians of three timed repeats after a warm-up. The
+Rules-only throughput reaches 47.2M decisions/s at 32,768 lanes, 45.8M at
+131,072, and 51.6M at 524,288. All values are medians of three timed repeats after a warm-up. The
 host reference runs 439,422 decisions/s at 1,024 lanes, so the device path is
 97x faster than a single-threaded CPU loop at 8,192 lanes before any
 multi-core comparison. The timing sweep stopped the ambient miner with
@@ -153,8 +184,8 @@ GPU time to `self_play_kernel` with negligible host work inside the timed
 loop.
 
 At larger batches the same rules kernel reaches **76.2%** memory throughput at
-524,288 lanes and **76.1%** at 2,097,152, with throughput peaking at **54.9M**
-decisions/s for 524,288–1,048,576 lanes and falling to 47.9M at 2,097,152. The
+524,288 lanes and **76.1%** at 2,097,152, with throughput peaking at **51.6M**
+decisions/s at 524,288 lanes and falling to 47.9M at 2,097,152. The
 plateau is still register-limited occupancy, not a lack of launchable work.
 
 The data-parallel kernels meet the 85% speed-of-light target at large batch.
@@ -172,8 +203,8 @@ look-ahead decisions/s; it is not yet fused into the default self-play step.
 The rules-only kernel used to carry 24.8 KiB of local stack and peak at
 **52.6%** memory throughput. Terminal-entry, pass, and round-transition states
 now mutate in place instead of copying the 2.2 KiB state: the stack fell to
-**5.3 KiB** and rules throughput rose from 12.3M to **54.9M** decisions/s at
-the peak (42.9M at 8,192 lanes, 50.8M at 131,072, 54.9M at 524,288). The
+**5.3 KiB** and rules throughput rose from 12.3M to **51.6M** decisions/s at
+the peak (38.1M at 8,192 lanes, 45.8M at 131,072, 51.6M at 524,288). The
 remaining gap is occupancy: 255 registers keep two blocks per SM, and a
 168-register cap cut 131,072-lane throughput from 49.1M to 39.6M because the
 extra spills raised local traffic.
@@ -183,7 +214,7 @@ of one rules kernel plus the standalone observation kernel runs at 3.34M
 decisions/s versus 7.29M fused at 8,192 lanes, because every step reloads the
 state and the graph carries 512 nodes. A shared-state warp-per-game variant
 runs at **0.70M** decisions/s at 8,192 lanes versus **11.9M** before the
-in-place changes (42.9M now) for thread-per-game. Moving the state from local
+in-place changes (38.1M now) for thread-per-game. Moving the state from local
 to shared memory left 255 registers, so 31 idle lanes per game dominated. The
 persisted L2 window for the yaku table, the 2,256-byte State, and the
 restrict/L1 tuning are retained because they raise decisions/s and reduce DRAM
@@ -192,17 +223,29 @@ demand. Exact counters and commands are in `sim/bench/rtx-5070-cuda.json`.
 ## Static analysis
 
 The host sources must stay clean under the strict warning set in
-`CMakeLists.txt` (`-Wall -Wextra -Wconversion -Wsign-conversion` and friends).
-`H3SIM_WERROR=ON` turns warnings into errors.
+`CMakeLists.txt` (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion
+-Wsign-conversion` and friends). The release and debug presets enable
+`H3SIM_WERROR=ON`; nvcc passes the same host warning set with
+`-Xcompiler=...` and turns them into errors through the same option.
 
 ```sh
 clang-tidy -p "$HOME/tmp/hydra3-sim-build" sim/src/engine.cpp sim/src/bindings.cpp
 cmake --build "$HOME/tmp/hydra3-sim-build" --target cppcheck
 ```
 
-`sim/.clang-tidy` documents the few domain exceptions (wire dtypes, packed
-melds, fixed CUDA arrays, rule constants). The current host translation units
-report zero clang-tidy warnings and cppcheck is clean.
+`sim/.clang-tidy` enables `bugprone`, `performance`, `portability`,
+`readability`, `modernize`, `cppcoreguidelines`, `cert`, `clang-analyzer`, and
+`misc` checks with `WarningsAsErrors: '*'`. The explicitly disabled checks are
+documented wire-format and CUDA-layout exceptions: signed-byte counts, packed
+melds/rivers, fixed arrays, rule constants, device-incompatible STL algorithms,
+and public table aggregate members. Clang-tidy reports zero warnings on the
+host translation units.
+
+Cppcheck runs `warning,performance,portability,style` with `--inconclusive` and
+`--check-level=normal`; only `shadowFunction` and `useStlAlgorithm` are
+suppressed because rule functions and device code intentionally share those
+names/algorithms. It finishes in about **14 s**. The CUDA build adds the strict
+host warning set to nvcc, and the `.cu` files are warning-free.
 
 ## Design
 

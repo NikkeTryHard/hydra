@@ -53,12 +53,12 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        42552667,
-        42899176,
-        43904303
+        38093998,
+        37262362,
+        39138052
       ],
-      "decisions_per_s_median": 42899176,
-      "steps_per_s_median": 5236.7
+      "decisions_per_s_median": 38093998,
+      "steps_per_s_median": 4650.1
     },
     {
       "games": 16384,
@@ -79,11 +79,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        48698168,
-        48792117
+        45536789,
+        47224696
       ],
-      "decisions_per_s_median": 48792117,
-      "steps_per_s_median": 1489.0
+      "decisions_per_s_median": 47224696,
+      "steps_per_s_median": 1441.2
     },
     {
       "games": 65536,
@@ -117,12 +117,11 @@
       "observe": true,
       "packet": false,
       "decisions_per_s_samples": [
-        8523071,
-        8623709,
-        8489761
+        7844611,
+        7869374
       ],
-      "decisions_per_s_median": 8523071,
-      "steps_per_s_median": 1040.4
+      "decisions_per_s_median": 7869374,
+      "steps_per_s_median": 960.6
     },
     {
       "games": 8192,
@@ -130,12 +129,11 @@
       "observe": false,
       "packet": true,
       "decisions_per_s_samples": [
-        6536935,
-        6515774,
-        6502052
+        6055823,
+        6078485
       ],
-      "decisions_per_s_median": 6515774,
-      "steps_per_s_median": 795.4
+      "decisions_per_s_median": 6078485,
+      "steps_per_s_median": 742.0
     },
     {
       "games": 131072,
@@ -143,11 +141,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        50838088,
-        49964883
+        45823826,
+        44443344
       ],
-      "decisions_per_s_median": 50838088,
-      "steps_per_s_median": 387.9
+      "decisions_per_s_median": 45823826,
+      "steps_per_s_median": 349.6
     },
     {
       "games": 524288,
@@ -155,11 +153,11 @@
       "observe": false,
       "packet": false,
       "decisions_per_s_samples": [
-        54039727,
-        54929474
+        49940750,
+        51589499
       ],
-      "decisions_per_s_median": 54929474,
-      "steps_per_s_median": 104.8
+      "decisions_per_s_median": 51589499,
+      "steps_per_s_median": 98.4
     }
   ],
   "mahjax_baseline": {
@@ -186,9 +184,9 @@
       "observe": 2.49
     },
     "8192": {
-      "rules": 34.8,
-      "observe": 17.74,
-      "packet": 11.13
+      "rules": 30.9,
+      "observe": 16.38,
+      "packet": 10.39
     },
     "cpu_reference": {
       "games": 1024,
@@ -486,7 +484,7 @@
         "memory_throughput_pct": 76.18,
         "duration_ms": 97.09,
         "achieved_occupancy_pct": 15.76,
-        "decisions_per_s": 54929474
+        "decisions_per_s": 51589499
       },
       {
         "games": 1048576,
@@ -519,5 +517,36 @@
     "h3sim_cuda_bench --games 8192 --decisions 256 --warmup 32 --repeats 3 --packet --tables sim/assets",
     "ncu --section SpeedOfLight --section LaunchStats --section Occupancy --kernel-name regex:.*self_play_kernel.* --launch-count 1 h3sim_cuda_bench --games 8192 --decisions 1 --warmup 0 --tables sim/assets",
     "nsys profile --stats=true -t cuda,nvtx -o /tmp/h3sim h3sim_cuda_bench --games 8192 --decisions 8 --warmup 2 --tables sim/assets"
-  ]
+  ],
+  "build_profiles": {
+    "standard": "C++23 (newest nvcc 13.5 dialect)",
+    "release": {
+      "host_flags": "-O3 -DNDEBUG -flto=thin -march=native",
+      "cuda_flags": "-O3, ptxas -O3, --threads=0 --split-compile=0",
+      "clean_compile_s": 88.2
+    },
+    "debug": {
+      "host_flags": "-O0 -g3",
+      "cuda_flags": "-g -G",
+      "thin_lto": false
+    },
+    "clang_cuda": {
+      "clean_compile_s": 23.9,
+      "rules_8192_decisions_per_s": 19900000,
+      "rules_131072_decisions_per_s": 24500000,
+      "note": "Clang CUDA compiles about 3.7x faster but the binary is about 1.9x slower than nvcc."
+    },
+    "max_ceiling": {
+      "extra_flags": "--extra-device-vectorization, --allow-expensive-optimizations=true, host -march=native/ThinLTO",
+      "clean_compile_s": 88.9,
+      "rules_8192_decisions_per_s": 38700000,
+      "rules_131072_decisions_per_s": 48500000,
+      "note": "No consistent throughput gain over the release profile."
+    },
+    "ccache": {
+      "touch_rebuild_s": 0.56,
+      "cold_clean_build_s": 88.2,
+      "launcher": "sim/tools/ccache-wrapper.sh"
+    }
+  }
 }

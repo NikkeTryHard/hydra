@@ -17,7 +17,12 @@
 #   - nested ternaries: the token encoder mirrors the Python producer's
 #     expression structure so a diff is readable against the reference
 #   - union access / member init: the float-to-bfloat16 bit cast uses the
-#     standard type-punning union, which is well-defined in C++20
+#     standard type-punning union, which is well-defined in C++23
+#   - cert-str34-c and narrowing warnings: fixed-width signed wire bytes are
+#     range-checked at their boundaries; the cast policy is deliberate
+#   - include-cleaner, const-correctness, public aggregate members: the shared
+#     host/device headers are intentionally include-light aggregates and the
+#     loop variables follow the rule tables
 # The compiler gate stays strict (-Wall -Wextra -Wconversion -Wsign-conversion,
 # with -Werror available via H3SIM_WERROR); cppcheck runs separately.
 Checks: >
@@ -28,6 +33,9 @@ Checks: >
   readability-*,
   modernize-*,
   cppcoreguidelines-*,
+  cert-*,
+  clang-analyzer-*,
+  misc-*,
   -readability-magic-numbers,
   -cppcoreguidelines-avoid-magic-numbers,
   -readability-identifier-length,
@@ -61,10 +69,15 @@ Checks: >
   -bugprone-signed-bitwise,
   -bugprone-implicit-widening-of-multiplication-result,
   -cppcoreguidelines-use-enum-class,
+  -cert-str34-c,
+  -misc-include-cleaner,
+  -misc-non-private-member-variables-in-classes,
+  -misc-const-correctness,
+  -cppcoreguidelines-narrowing-conversions,
   -readability-use-std-min-max,
   -readability-avoid-nested-conditional-operator,
   -cppcoreguidelines-pro-type-member-init,
   -cppcoreguidelines-pro-type-union-access,
 HeaderFilterRegex: 'sim/include/h3sim/.*'
 FormatStyle: file
-WarningsAsErrors: ''
+WarningsAsErrors: '*'

@@ -20,11 +20,11 @@ inline constexpr int kTokenFloats = 39 * 48;
 inline constexpr int kActionDescriptorInts = 87 * 16;
 
 void launch_packet(const State *states, std::uint16_t *tokens, std::int32_t *descriptors,
-                   int games, int blocks, int threads, cudaStream_t stream);
+                   int games, unsigned int blocks, unsigned int threads, cudaStream_t stream);
 
 void launch_self_play_packet(State *states, u32 *deals, u64 base_seed, int games, int decisions,
                              int observe_each, Observation *observations,
                              std::uint16_t *tokens, std::int32_t *descriptors, Tables tables,
-                             EngineConfig config, int blocks, int threads, cudaStream_t stream);
+                             EngineConfig config, unsigned int blocks, unsigned int threads, cudaStream_t stream);
 
 } // namespace h3sim::cuda_detail

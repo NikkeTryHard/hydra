@@ -28,8 +28,8 @@
 namespace h3sim {
 namespace {
 
-constexpr int kThreadsPerBlock = 64;
-constexpr int kWarpThreads = 64;  // two warps per block, one game per warp
+constexpr unsigned int kThreadsPerBlock = 64;
+constexpr unsigned int kWarpThreads = 64;  // two warps per block, one game per warp
 
 void check(cudaError_t status, const char *call) {
     if (status != cudaSuccess) {
@@ -158,15 +158,25 @@ __global__ void step_kernel(State *states, const i32 *actions, u32 *deals, u64 b
 // Phase-cooperative look-ahead prototype: one warp per game. The current
 // player's 34 waits are split across lanes, and lanes 0..3 judge one seat's
 // ron/tsumo in parallel. The result is written back into the shared State.
-__global__ __maxnreg__(72) void lookahead_kernel(State *states, int games, Tables tables, EngineConfig config) {
+#if defined(__clang__)
+#define H3SIM_LOOKAHEAD_MAXREGS
+#else
+#define H3SIM_LOOKAHEAD_MAXREGS __maxnreg__(72)
+#endif
+__global__ H3SIM_LOOKAHEAD_MAXREGS void lookahead_kernel(State *states, int games, Tables tables,
+                                                          EngineConfig config) {
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int game = static_cast<int>(blockIdx.x) * 2 + warp;
     if (game >= games) {
         return;
     }
-    __shared__ State shared_states[2];
-    State &state = shared_states[warp];
+    // Raw aligned storage instead of `__shared__ State[2]`: Clang rejects
+    // default-initialised shared variables, and the warp copies the state in
+    // explicitly below.
+    __shared__ alignas(State) unsigned char shared_bytes[2 * sizeof(State)];
+    State &state = *reinterpret_cast<State *>(shared_bytes + static_cast<std::size_t>(warp) *
+                                                               sizeof(State));
     if (lane == 0) {
         state = states[game];
     }
@@ -369,8 +379,12 @@ struct CudaBatch::Impl {
         }
     }
 
-    [[nodiscard]] int blocks() const { return (games + kThreadsPerBlock - 1) / kThreadsPerBlock; }
-    [[nodiscard]] int warp_blocks() const { return (games + 1) / 2; }
+    [[nodiscard]] unsigned int blocks() const {
+        return (static_cast<unsigned int>(games) + kThreadsPerBlock - 1U) / kThreadsPerBlock;
+    }
+    [[nodiscard]] unsigned int warp_blocks() const {
+        return (static_cast<unsigned int>(games) + 1U) / 2U;
+    }
 };
 
 CudaBatch::CudaBatch(const Tables &tables, EngineConfig config, int games, u64 base_seed,

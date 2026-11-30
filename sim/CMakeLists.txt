@@ -1,10 +1,19 @@
 cmake_minimum_required(VERSION 3.28)
 project(h3sim VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# C++23 headers can trigger standard-library module scans that this project
+# never consumes. Disable scanning; it only adds Ninja dyndep work.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g3")
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 # Local toolchain defaults: mold for every link and ccache for C/C++/CUDA
 # compiles. Both are optional so the project still configures on a plain box.
@@ -12,10 +21,21 @@ find_program(H3SIM_MOLD mold)
 if(H3SIM_MOLD)
     add_link_options(-fuse-ld=mold)
 endif()
+option(H3SIM_THIN_LTO "Use ThinLTO for host release builds" ON)
+option(H3SIM_NATIVE "Tune host release code for this machine" OFF)
+if(H3SIM_THIN_LTO)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -flto=thin")
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -flto=thin")
+    set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -flto=thin")
+endif()
+if(H3SIM_NATIVE)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
+endif()
 find_program(H3SIM_CCACHE ccache)
 if(H3SIM_CCACHE)
-    set(CMAKE_CXX_COMPILER_LAUNCHER ${H3SIM_CCACHE})
-    set(CMAKE_CUDA_COMPILER_LAUNCHER ${H3SIM_CCACHE})
+    set(H3SIM_CCACHE_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/tools/ccache-wrapper.sh")
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${H3SIM_CCACHE_LAUNCHER})
+    set(CMAKE_CUDA_COMPILER_LAUNCHER ${H3SIM_CCACHE_LAUNCHER})
 endif()
 
 option(H3SIM_ENABLE_CUDA "Build the CUDA batch kernel" OFF)
@@ -28,7 +48,7 @@ add_library(h3sim_rules STATIC
     src/engine.cpp
 )
 target_include_directories(h3sim_rules PUBLIC include)
-target_compile_features(h3sim_rules PUBLIC cxx_std_20)
+target_compile_features(h3sim_rules PUBLIC cxx_std_23)
 
 set(H3SIM_WARNINGS
     -Wall
@@ -81,8 +101,12 @@ find_program(H3SIM_CPPCHECK cppcheck)
 if(H3SIM_CPPCHECK)
     add_custom_target(cppcheck
         COMMAND ${H3SIM_CPPCHECK}
-            --enable=warning,performance,portability
-            --std=c++20
+            --enable=warning,performance,portability,style
+            --inconclusive
+            --check-level=normal
+            --suppress=shadowFunction
+            --suppress=useStlAlgorithm
+            --std=c++23
             --error-exitcode=1
             --inline-suppr
             --quiet
@@ -96,7 +120,7 @@ endif()
 
 if(H3SIM_ENABLE_CUDA)
     enable_language(CUDA)
-    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD 23)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     add_subdirectory(cuda)
 endif()

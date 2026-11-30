@@ -46,7 +46,7 @@ H3SIM_HD inline YakuValue judge_hand(const Tables &tables, const State &state,
 
 H3SIM_HD inline void select_dora(const i8 rows[2][kTileTypes], bool riichi, i8 *out) {
     for (int type = 0; type < kTileTypes; ++type) {
-        out[type] = rows[0][type] + (riichi ? rows[1][type] : 0);
+        out[type] = static_cast<i8>(rows[0][type] + (riichi ? rows[1][type] : 0));
     }
 }
 

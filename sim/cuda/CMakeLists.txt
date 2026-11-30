@@ -1,4 +1,4 @@
-set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD 23)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_ARCHITECTURES 120)
 find_package(CUDAToolkit REQUIRED)
@@ -14,9 +14,25 @@ set_target_properties(h3sim_cuda PROPERTIES
 # Line info is opt-in because it slows every nvcc invocation and has no runtime
 # benefit.
 option(H3SIM_CUDA_LINEINFO "Emit CUDA line information for source-level profiling" OFF)
-target_compile_options(h3sim_cuda PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xptxas=-O3 --threads=0 --split-compile=0>
-)
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    target_compile_options(h3sim_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --threads=0
+                                 $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>
+                                 $<$<NOT:$<CONFIG:Debug>>:--split-compile=0>
+                                 -Xcompiler=-Wall,-Wextra,-Wconversion,-Wsign-conversion,-Wshadow>
+    )
+    if(H3SIM_WERROR)
+        target_compile_options(h3sim_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+    endif()
+elseif(CMAKE_CUDA_COMPILER_ID MATCHES "Clang")
+    target_compile_options(h3sim_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Wno-unknown-cuda-version -Wall -Wextra -Wconversion -Wsign-conversion
+                                 -Wshadow>
+    )
+    if(H3SIM_WERROR)
+        target_compile_options(h3sim_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror>)
+    endif()
+endif()
 if(H3SIM_CUDA_LINEINFO)
     target_compile_options(h3sim_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
 endif()

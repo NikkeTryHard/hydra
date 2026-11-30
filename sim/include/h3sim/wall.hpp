@@ -16,7 +16,8 @@ struct WallRng {
 // Separate games in a batch with an odd 64-bit increment; adding the lane
 // index keeps lanes independent without another RNG state.
 H3SIM_HD inline u64 lane_seed(u64 base, int lane) {
-    return base + static_cast<u64>(lane) * 0x9E3779B97F4A7C15ULL;
+    return base + static_cast<u64>(static_cast<unsigned long long>(lane) *
+                               0x9E3779B97F4A7C15ULL);
 }
 
 H3SIM_HD inline u64 splitmix64(u64 &state) {

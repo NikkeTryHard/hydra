@@ -30,8 +30,11 @@ bool read_binary(const std::string &path, std::size_t count, std::vector<T> &out
 }
 
 bool shape_is_melds(const std::vector<u32> &bits, int code) {
-    return ((bits[static_cast<std::size_t>(code) >> 5] >> (static_cast<u32>(code) & 31U)) & 1U) !=
-           0;
+    const std::size_t word = static_cast<std::size_t>(code) >> 5;
+    if (code < 0 || word >= bits.size()) {
+        return false;
+    }
+    return ((bits[word] >> (static_cast<u32>(code) & 31U)) & 1U) != 0;
 }
 
 void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
