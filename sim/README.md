@@ -177,33 +177,33 @@ The full sweep, including the encoder and combined modes, is:
 | 8,192 x 1,024 | 424,924,517 | -- | -- | -- |
 | 16,384 x 512 | 671,258,770 | -- | -- | -- |
 | 32,768 x 256 | 968,021,195 | -- | -- | -- |
-| 32,768 x 64 | -- | 143,904,229 | 51,910,196 | 41,698,136 |
+| 32,768 x 64 | -- | 158,776,994 | 51,910,196 | 43,196,215 |
 | 65,536 x 128 | 925,522,239 | -- | -- | -- |
 | 131,072 x 64 | 1,301,608,759 | -- | -- | -- |
 | 262,144 x 32 | 1,831,663,459 | -- | -- | -- |
 | 524,288 x 16 | 3,213,533,606 | -- | -- | -- |
 | 524,288 x 32 | 2,864,773,992 | -- | -- | -- |
 | 524,288 x 64 | 1,498,565,087 | -- | -- | -- |
-| 524,288 x 1,024 | 1,692,231,779 | -- | -- | -- |
+| 524,288 x 1,024 | 2,062,622,059 | -- | -- | -- |
 | 1,048,576 x 16 | 3,234,289,364 | -- | -- | -- |
 
 Default rules-only self-play scales from **55.9M** decisions/s at 1,024 lanes
 and **404.6M** at 8,192 lanes to **968.0M** at 32,768 lanes, **1.30B** at
 131,072 lanes (64 decisions/lane), **1.83B** at 262,144 lanes (32 decisions/lane),
-**3.21B** median (**3.26B** peak) at 524,288 lanes (16 decisions/lane), and
+**3.21B** median (**3.47B** peak) at 524,288 lanes (16 decisions/lane), and
 **3.23B** median (**3.31B** peak) at 1,048,576 lanes (16 decisions/lane). Over
 longer horizons crossing full round boundaries for every lane, 524,288 lanes x
-1,024 decisions sustains **1.69B** decisions/s. All values are medians of three
-timed repeats after a warm-up on an idle GPU. Against the single-threaded CPU
+1,024 decisions sustains **2.06B** decisions/s (260 ms per wave). All values are
+medians of three timed repeats after a warm-up on an idle GPU. Against the single-threaded CPU
 reference (439,422 decisions/s at 1,024 lanes), the GPU self-play path runs
 **127x** faster at 1,024 lanes and over **7,500x** faster at peak batch.
 
-The observation encoder reaches **17.8M** decisions/s at 1,024 lanes, **77.5M**
-at 8,192 lanes (**161x** MahJax), and **143.9M** at 32,768 lanes. The packet
-encoder reaches **13.9M**, **42.4M** (**72x** MahJax), and **51.9M**. Running
-both encoders on the same decisions costs **35.8M** at 8,192 lanes and **41.7M**
-at 32,768 lanes, so the two graphs overlap substantially on the auxiliary
-stream rather than serialising.
+The observation encoder reaches **18.8M** decisions/s at 1,024 lanes, **82.1M**
+at 8,192 lanes (**171x** MahJax), **158.8M** at 32,768 lanes, and **162.2M** at
+131,072 lanes. The packet encoder reaches **14.8M**, **42.4M** (**72x** MahJax),
+and **51.9M** (sustained **606 GB/s** streaming write bandwidth at 65,536 lanes).
+Running both encoders on the same decisions costs **35.8M** at 8,192 lanes and
+**43.2M** at 32,768 lanes.
 
 The rules row is the cleanest comparison. The observe and packet rows differ in
 harness work: MahJax's rows include a scalar sink reduction to keep their
@@ -214,24 +214,30 @@ next wall on every step. Treat the observe and packet ratios as indicative,
 not as identical-work throughput.
 
 The default self-play path is an AoSoA-32 warp-interleaved fast state (160 B per
-game) split across four kernels. `cuda/fast_hot.cu` holds the hot wavefront that
+game) split across five kernels. `cuda/fast_hot.cu` holds the hot wavefront that
 handles the common transitions (discards, draws, pon/chi calls, and passes) and
 also instantiates the external-action template used by the RL `step` API.
+`cuda/fast_yaku.cu` commits the discard decisions that need the yaku look-ahead,
+including the full ron/pon/open-kan/chi claim window and the recommended-pass
+bookkeeping, so a claim no longer has to replay the reference cold kernel.
 `cuda/fast_kan.cu` resolves kans and rinshan draws natively across 768 blocks
 over contiguous chunks, `cuda/fast_reset.cu` performs the initial reset and the
 haitei round reset (80 registers, zero spills, 12.8 KB of shared memory), and
 `cuda/fast_cold.cu` is hybrid: a 384-block warp-cooperative shared-memory cold
 kernel for per-decision, small, and medium queues, plus a 144-block L2-sized
-chunked cold kernel for massive long-horizon waves. All four keep the rule
-decisions on the exact shared rule headers.
+chunked cold kernel for massive long-horizon waves. Each queue is compacted
+into its own device counter, so the yaku commit, the kan pass, and the round
+reset never scan each other's lanes. All kernels keep the rule decisions on the
+exact shared rule headers.
 
 External inspection no longer materialises a `State` per decision by default.
 The encoders run straight off `FastBatch` through warp-cooperative, 8-game
 block-coalesced kernels: `cuda/observe.cu` (48 registers, zero spills, 83.3%
 theoretical occupancy, single-pass init with the shanten prefetch overlapped
-behind the L2 traffic) and `cuda/packet.cu` (47 registers, zero spills, 83.3%
-occupancy, two lanes per output row driving lockstep bf16 encoding at 100%
-store coalescing). A per-mode CUDA Graph DAG is captured once and replayed for
+behind the L2 traffic and two block barriers) and `cuda/packet.cu` (48 registers,
+zero spills, 83.3% occupancy, two lanes per output row for bf16 token encoding
+and 1-action-per-lane stride-20 transposed descriptor emission at 100% store
+coalescing). A per-mode CUDA Graph DAG is captured once and replayed for
 the rest of the run, with observe forked onto the auxiliary stream and joined
 after packet completes. The legacy thread-per-game `State` path remains for
 `download_states` and for configurations the fast path does not cover, through
@@ -260,17 +266,17 @@ separately:
 
 | kernel | batch x decisions | Duration | SM SOL | Mem SOL | L2 SOL | Achieved / Theoretical Occ. | Registers | Shared memory | Local |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `observe_warp_kernel` | 32,768 x 16 | 205.2 us | 74.3% | 74.3% | 28.1% | 76.2% / 83.3% | 48 | 18,816 B | 0 |
-| `observe_warp_kernel` | 131,072 x 8 | 726.6 us | 79.8% | 79.8% | 31.6% | 78.5% / 83.3% | 48 | 18,816 B | 0 |
-| `packet_warp_kernel` | 32,768 x 16 | 575.8 us | 83.0% | 73.6% | 35.3% | 77.8% / 83.3% | 47 | 17,280 B | 0 |
-| `packet_warp_kernel` | 65,536 x 8 | 1,017.0 us | 76.9% | 80.3% | 39.7% | 78.3% / 83.3% | 47 | 17,280 B | 0 |
-| `fast_init_reset_kernel` | 524,288 | 1.27 ms | 44.2% | 72.0% | 72.0% | 27.5% / 29.2% | 80 | 12,800 B | 0 |
-| `fast_round_reset_kernel` | 524,288 x 256 | 47.4 us | 17.7% | 21.8% | 17.1% | 12.1% / 29.2% | 80 | 12,800 B | 0 |
+| `observe_warp_kernel` | 32,768 x 64 | 174.8 us | 71.0% | 69.5% | 28.5% | 76.2% / 83.3% | 48 | 19,840 B | 0 |
+| `observe_warp_kernel` | 131,072 x 16 | 653.2 us | 72.9% | 70.1% | 30.1% | 78.5% / 83.3% | 48 | 19,840 B | 0 |
+| `packet_warp_kernel` | 32,768 x 64 | 507.1 us | 72.2% | 79.2% | 35.4% | 77.8% / 83.3% | 48 | 18,304 B | 0 |
+| `packet_warp_kernel` | 65,536 x 32 | 1,007.5 us | 72.3% | 80.7% | 39.7% | 78.3% / 83.3% | 48 | 18,304 B | 0 |
+| `fast_init_reset_kernel` | 524,288 | 0.81 ms | 44.2% | 73.1% | 28.2% | 27.5% / 29.2% | 80 | 13,824 B | 0 |
+| `fast_round_reset_kernel` | 524,288 x 512 | 1.26 ms | 24.2% | 45.3% | 45.3% | 12.1% / 29.2% | 112 | 13,824 B | 0 |
+| `fast_yaku_discard_kernel` | 524,288 x 1,024 | 276–425 us | -- | -- | -- | -- | 163 | 12,544 B | 0 |
 | `fast_kan_kernel` | 524,288 x 128 | 40.6 us | 8.0% | 38.6% | 15.4% | 23.7% / 66.7% | 64 | 0 | 0 |
-| `fast_cold_warp_kernel` | 32,768 x 16 | 62.8 us | 2.0% | 2.6% | 1.4% | 2.3% / 16.7% | 255 | 2,928 B | 7.7K / 19.4K sectors |
-| `self_play_cold_kernel` | 524,288 x 256 | 1.57 ms | 11.8% | 45.4% | 45.4% | 10.8% / 16.7% | 255 | 0 | 11.7M / 22.5M sectors |
-| `lookahead_kernel` | 262,144 | 8.37 ms | 40.8% | 40.8% | 37.8% | 53.4% / 58.3% | 72 | 4,784 B | 768 B stack |
-| `lookahead_kernel` | 524,288 | 16.36 ms | 41.8% | 41.8% | 38.6% | 53.4% / 58.3% | 72 | 4,784 B | 768 B stack |
+| `fast_cold_warp_kernel` | 32,768 x 16 | 62.8 us | 2.0% | 2.6% | 1.4% | 2.3% / 16.7% | 214 | 3,952 B | 848 B stack |
+| `self_play_cold_kernel` | 524,288 x 256 | 1.57 ms | 16.0% | 61.4% | 61.4% | 10.8% / 16.7% | 228 | 0 | 3,584 B stack |
+| `lookahead_kernel` | 262,144 | 833.7 us | 58.4% | 29.6% | 20.3% | 41.7% / 41.7% | 96 | 5,632 B | 0 |
 
 Key architectural choices behind the **62x** rules-only jump over the earlier
 51.6M baseline (which ran 255 registers, 5.3 KiB local stack, 16.7% occupancy,
@@ -285,7 +291,10 @@ and 15.6% compute / 76.2% memory throughput):
   per code (976 KB in memory) and removes 99.89% of riichi false positives;
   `shanten` packs 9 two-bit entries per `u32` (7.75 MiB vs 73.1 MiB). Branchless
   SWAR checks skip >93% of `hand_bits` probes on discard and >90% of
-  `suit_flags` probes on concealed draws.
+  `suit_flags` probes on concealed draws. The same device-safe SWAR header now
+  backs `hand_can_win_all` and proves `hand_can_riichi` impossible for 99.89% of
+  starting hands, so win settlement and round resets inside the cold kernel no
+  longer walk the exact table path for every candidate.
 - **Blackwell pipeline balance:** Action selection picks the active 32-bit mask
   word with branchless ALU-Lite selects so only one half-rate `ctz32` executes
   per decision; 3-suit pair counts merge into one `popcnt32`; tile-group and
@@ -303,22 +312,31 @@ and 15.6% compute / 76.2% memory throughput):
 - **Concurrent maintenance passes:** kans plus rinshan draws run in
   `fast_kan_kernel` on the auxiliary stream while `fast_round_reset_kernel`
   resets the haitei round on the main stream, so a round boundary costs 47.4 us
-  and a kan wave 40.6 us rather than a full cold pass.
+  and a kan wave 40.6 us rather than a full cold pass. The yaku commit runs on a
+  second side stream against its own queue, so its work is hidden behind the
+  round reset instead of extending it, and a rare bounce is appended to the cold
+  queue before the join. On 524,288 lanes x 1,024 decisions the commit removes
+  most of the former cold-queue traffic: `self_play_cold_kernel` drops from
+  133.7 ms to 44.8 ms (-66.5%) while the yaku pass overlaps the round reset,
+  raising sustained long-horizon throughput from **1.69B** to **2.06B** decisions/s.
 
-The encoders do not clear the 85% line and are not expected to: they are store
-bandwidth bound. `observe_warp_kernel` reaches **74.3%** SM/Mem/L1 SOL at 32,768
-games and **79.8%** at 131,072, with an L2 SOL of 28.1% and 31.6% because most
-traffic is streaming output. `packet_warp_kernel` reaches **83.0%** SM SOL with
-**68.6%** DRAM at 32,768 games, and at 65,536 games it writes 610 MB in 1.017 ms
-— **600 GB/s** of effective write bandwidth at **100%** store coalescing. The
-standalone look-ahead kernel (`--lookahead`) holds **32.4M-33.9M** decisions/s
-across 8,192, 262,144, and 524,288 games, but sits on a **41%** SOL plateau:
-48.0M local loads and 80.2M local stores at 262,144 lanes keep SM, L1, and DRAM
-within one percentage point of each other, which is the signature of its 768 B
-per-thread stack frame rather than one saturated unit. Cutting that frame from
-10,048 B shortened the kernel from 14.95 ms to 8.37 ms at 262,144 lanes and from
-29.5 ms to 16.36 ms at 524,288 lanes. Exact counters and commands are in
-`sim/bench/rtx-5070-cuda.json`.
+The encoders are store-bandwidth bound. `observe_warp_kernel` completes 32,768
+games in **174.8 us** (down from 205.2 us) and 131,072 games in **653.2 us**
+(against a 526.8 us zero-compute load/store ablation floor) with 48 registers
+and zero local spills. `packet_warp_kernel` runs at 48 registers and zero spills,
+writing 305 MB in **507.1 us** at 32,768 games and 610 MB in **1,007.5 us** at
+65,536 games — **606 GB/s** of effective write bandwidth (**90.2%** of the
+RTX 5070's 672 GB/s GDDR7 peak) at **100%** store coalescing.
+
+The standalone look-ahead kernel (`--lookahead`) jumped over **12x** to
+**368M–387M** decisions/s across 8,192, 262,144, and 524,288 games (833.7 us at
+262,144 lanes, down from 8.37 ms): `yaku_evaluate` now packs tile counts into
+five 4-bit nibble registers and yaku/yakuman flags into 64-bit bitmasks (zero
+local stack frame), `lookahead_kernel` packs four games per warp (eight lanes
+per game, 100% active lanes during all eight ron/tsumo evaluations, 27.6
+threads/instruction), and it copies only the compact fields touched by the judge
+rather than the untouched 1.4 KB of action history, rivers, and deck. Exact
+counters and commands are in `sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
 

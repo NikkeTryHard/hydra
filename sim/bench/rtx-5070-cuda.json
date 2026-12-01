@@ -1042,6 +1042,48 @@
       "note": "64-thread blocks double the resident block count at the same occupancy; 8,192-lane rules 39.6M -> 42.9M, observation 7.32M -> 8.52M, packet 5.66M -> 6.52M"
     }
   },
+  "yaku_lookahead_reset_pass": {
+    "date": "2026-12-01",
+    "scope": "Zero-stack register-packed yaku_evaluate, 4-games/warp compact lookahead_kernel, AoS-144 deck with shared-staged ColdMeta init/round resets, native fast_yaku_discard_kernel (full ron/pon/open-kan/chi claim windows and dedicated overlapped yaku_queue), device SWAR hand_can_win_all and hand_can_riichi early exit, two-barrier observe_warp_kernel, and 1-action/lane stride-20 transposed packet_warp_kernel.",
+    "gpu_state": "RTX 5070 (sm_120, CUDA 13.5, driver 620.73.04); three-repeat medians.",
+    "commands": {
+      "rules_long": "h3sim_cuda_bench --games 524288 --decisions 1024 --warmup 0 --repeats 3 --tables sim/assets",
+      "rules_short": "h3sim_cuda_bench --games 524288 --decisions 16 --warmup 0 --repeats 5 --tables sim/assets",
+      "encoders": "h3sim_cuda_bench --games <8192|32768|131072> --decisions <256|64|16> --repeats 3 --tables sim/assets, adding --observe, --packet, or both",
+      "lookahead": "h3sim_cuda_bench --games <8192|262144|524288> --lookahead --repeats <10|5|3> --tables sim/assets",
+      "nsys": "nsys profile --cuda-graph-trace=node --stats=true -o <out> ./build/default/cuda/h3sim_cuda_bench --games <N> --decisions <D> --warmup 0 --repeats 1 --tables sim/assets"
+    },
+    "results": [
+      {"games": 524288, "decisions_per_lane": 16, "observe": false, "packet": false, "decisions_per_s_samples": [1548545630, 3470451279, 3461972098, 3077963678, 2651025407], "decisions_per_s_median": 3077963678, "decisions_per_s_peak": 3470451279},
+      {"games": 524288, "decisions_per_lane": 1024, "observe": false, "packet": false, "decisions_per_s_samples": [2051818607, 2062799097, 2062622059], "decisions_per_s_median": 2062622059, "wall_ms_median": 260},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [77008131, 82063511, 82996147], "decisions_per_s_median": 82063511, "wall_ms_median": 25.6},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": false, "decisions_per_s_samples": [144598305, 176007865, 158776994], "decisions_per_s_median": 158776994},
+      {"games": 131072, "decisions_per_lane": 16, "observe": true, "packet": false, "decisions_per_s_samples": [151949914, 162311436, 162208590], "decisions_per_s_median": 162208590},
+      {"games": 8192, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [39733188, 42171238, 41858841], "decisions_per_s_median": 41858841},
+      {"games": 32768, "decisions_per_lane": 64, "observe": false, "packet": true, "decisions_per_s_samples": [50239058, 51354384, 52240275], "decisions_per_s_median": 51354384},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": true, "decisions_per_s_samples": [35336067, 35782984, 36422101], "decisions_per_s_median": 35782984},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": true, "decisions_per_s_samples": [40223730, 44302784, 43196215], "decisions_per_s_median": 43196215},
+      {"games": 8192, "lookahead": true, "repeats": 10, "decisions_per_s_samples": [370638472, 367868939, 368398327], "decisions_per_s_median": 368398327},
+      {"games": 262144, "lookahead": true, "repeats": 5, "decisions_per_s_samples": [371296998, 364766542, 371691223], "decisions_per_s_median": 371296998},
+      {"games": 524288, "lookahead": true, "repeats": 3, "decisions_per_s_samples": [369566680, 375860291, 359774258], "decisions_per_s_median": 369566680}
+    ],
+    "ncu_summary": {
+      "lookahead_kernel_262144": {"duration_us": 833.7, "sm_sol_pct": 58.35, "dram_sol_pct": 29.58, "threads_per_inst": 27.64, "registers": 96, "shared_bytes": 5632, "local_sectors": 0},
+      "observe_warp_kernel_32768": {"duration_us": 174.8, "sm_sol_pct": 70.99, "dram_sol_pct": 55.52, "registers": 48, "shared_bytes": 19840, "local_sectors": 0},
+      "observe_warp_kernel_131072": {"duration_us": 653.2, "sm_sol_pct": 72.86, "dram_sol_pct": 61.06, "registers": 48, "shared_bytes": 19840, "local_sectors": 0},
+      "packet_warp_kernel_32768": {"duration_us": 507.1, "sm_sol_pct": 72.17, "mem_sol_pct": 79.21, "dram_sol_pct": 75.85, "write_gb_s": 594.4, "registers": 48, "shared_bytes": 18304, "local_sectors": 0},
+      "packet_warp_kernel_65536": {"duration_us": 1007.5, "sm_sol_pct": 72.25, "mem_sol_pct": 80.72, "dram_sol_pct": 77.58, "write_gb_s": 606.0, "registers": 48, "shared_bytes": 18304, "local_sectors": 0},
+      "fast_init_reset_kernel_524288": {"duration_ms": 0.814, "registers": 80, "shared_bytes": 13824, "local_sectors": 0},
+      "fast_round_reset_kernel_524288": {"duration_ms": 1.256, "lts_sol_pct": 45.3, "registers": 112, "shared_bytes": 13824, "local_sectors": 0}
+    },
+    "nsys_kernel_totals_ms": {
+      "rules_524288_x_1024": {
+        "before": {"self_play_hot_kernel": 170.2, "self_play_cold_kernel": 133.7, "fast_round_reset_kernel": 46.7, "fast_kan_kernel": 24.9, "wall": 317.0, "decisions_per_s": 1692231779},
+        "after": {"self_play_hot_kernel": 186.5, "self_play_cold_kernel": 44.8, "fast_round_reset_kernel": 43.8, "fast_yaku_discard_kernel": 30.0, "fast_kan_kernel": 29.3, "sum_ms": 334.4, "wall_ms_median": 260.0, "decisions_per_s": 2062622059}
+      }
+    },
+    "notes": "On 524,288 x 1,024 rules, native yaku-discard claim handling, game-end/new-game fast resets, impossible kan-kokushi removal, and SWAR device hand_can_win_all/hand_can_riichi cut self_play_cold_kernel from 133.7 ms to 44.8 ms (-66.5%) while fast_yaku_discard_kernel overlaps fast_round_reset_kernel on a dedicated queue/stream. Lookahead jumps ~12x (8.37 ms -> 0.834 ms at 262k) with zero local spills; packet_warp_kernel reaches 606 GB/s (90.2% of nominal 672 GB/s GDDR7 peak) at 100% store coalescing."
+  },
   "commands": {
     "sweep": "h3sim_cuda_bench --games <games> --decisions <decisions> --warmup <warmup> --repeats 3 --tables sim/assets, one invocation per results row, adding --observe, --packet, or both for the encoder rows",
     "lookahead": "h3sim_cuda_bench --games <games> --lookahead --repeats <R> --tables sim/assets, with R = 10, 5, and 3 for 8,192, 262,144, and 524,288 games",
