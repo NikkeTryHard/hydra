@@ -7,6 +7,7 @@
 
 #include "h3sim/action.hpp"
 #include "h3sim/common.hpp"
+#include "h3sim/swar_hand.hpp"
 #include "h3sim/tables.hpp"
 
 namespace h3sim {
@@ -138,6 +139,27 @@ H3SIM_HD inline void hand_suit_codes(const i32 *counts, i32 *codes, i32 *sums) {
 // Which draws complete a 13-tile hand, for every face. This is MahJax's
 // cache-based fast path: one table probe per suit plus one per candidate.
 H3SIM_HD inline void hand_can_win_all(const Tables &tables, const i8 *hand37, bool *out34) {
+#if defined(__CUDA_ARCH__)
+    // Device fast path: the SWAR wait mask is bit-for-bit equal to this
+    // routine for every 3n+1-tile hand except a thirteen-orphans candidate, so
+    // those shapes fall through to the exact table walk below.
+    if (tables.hand_bits != nullptr && tables.suit_flags != nullptr) {
+        u32 hm;
+        u32 hp;
+        u32 hs;
+        u32 hz;
+        int tot;
+        swar::pack_hand37(hand37, hm, hp, hs, hz, tot);
+        const bool plausibly_13 = tot == 1 || tot == 4 || tot == 7 || tot == 10 || tot == 13;
+        if (plausibly_13 && !swar::fast_kokushi_candidate(hm, hp, hs)) {
+            const u64 mask = swar::fast_can_win_mask(tables, hm, hp, hs, hz);
+            for (int tile = 0; tile < kTileTypes; ++tile) {
+                out34[tile] = ((mask >> static_cast<u32>(tile)) & 1ULL) != 0ULL;
+            }
+            return;
+        }
+    }
+#endif
     i32 counts[kTileTypes];
     hand_to_34(hand37, counts);
 
@@ -501,6 +523,21 @@ H3SIM_HD inline void hand_discard_tenpai_all(const Tables &tables, const i8 *han
 }
 
 H3SIM_HD inline bool hand_can_riichi(const Tables &tables, const i8 *hand37) {
+#if defined(__CUDA_ARCH__)
+    // `fast_prove_not_riichi` is a sound 14-tile rejection: true means no
+    // discard leaves the hand tenpai, so the ten-way table walk can be skipped.
+    if (tables.hand_bits != nullptr && tables.suit_flags != nullptr) {
+        u32 hm;
+        u32 hp;
+        u32 hs;
+        u32 hz;
+        int tot;
+        swar::pack_hand37(hand37, hm, hp, hs, hz, tot);
+        if (tot == 14 && swar::fast_prove_not_riichi(tables, hm, hp, hs, hz)) {
+            return false;
+        }
+    }
+#endif
     bool tenpai[kTileTypes];
     hand_discard_tenpai_all(tables, hand37, tenpai);
     for (bool ready : tenpai) {

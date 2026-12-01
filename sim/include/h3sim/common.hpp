@@ -144,13 +144,19 @@ H3SIM_HD inline bool is_dragon(int tile_type) {
 }
 
 // The tile a dora indicator points at.
-H3SIM_HD inline int dora_of_indicator(int tile_type) {
+H3SIM_HD constexpr int dora_of_indicator(int tile_type) {
     // Suited tiles advance within their suit; winds and dragons cycle within
-    // their own group. Kept as a table to mirror the pinned engine exactly.
-    constexpr i8 kDora[kTileTypes] = {1,  2,  3,  4,  5,  6,  7,  8,  0,  10, 11, 12,
-                                      13, 14, 15, 16, 17, 9,  19, 20, 21, 22, 23, 24,
-                                      25, 26, 18, 28, 29, 30, 27, 32, 33, 31};
-    return kDora[tile_type];
+    // their own group. This is the same mapping as the pinned engine's table,
+    // written as arithmetic: a function-local constexpr array would be
+    // materialised in local memory on every call.
+    if (tile_type < 27) {
+        const int rank = tile_type % 9;
+        return tile_type - rank + (rank == 8 ? 0 : rank + 1);
+    }
+    if (tile_type < 31) {
+        return 27 + (tile_type - 27 + 1) % 4;
+    }
+    return 31 + (tile_type - 31 + 1) % 3;
 }
 
 } // namespace h3sim

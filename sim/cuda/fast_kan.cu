@@ -194,15 +194,15 @@ __global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(DeviceBa
             hz_new += 1U << 24U;
         }
 
-        if (fast_kokushi_candidate(hm_new, hp_new, hs_new)) {
-            bounce_to_cold();
-            continue;
-        }
+        // No thirteen-orphans guard is needed here: every kan appends a meld,
+        // and the kokushi shape requires thirteen closed tiles, so the SWAR
+        // wait mask (exact for the <= 10 concealed tiles this path can reach)
+        // is the whole answer.
         const u64 cw_new = fast_can_win_mask(tables, hm_new, hp_new, hs_new, hz_new);
 
         const int rinshan_tile = static_cast<int>(
-                __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles,
-                                             kRinshanIndex + static_cast<int>(total_n_kan))));
+                __ldg(batch.deck + deck_idx(lane,
+                                            kRinshanIndex + static_cast<int>(total_n_kan))));
         const int rinshan_type = fast_tile_type(rinshan_tile);
         if (((cw_new >> static_cast<u32>(rinshan_type)) & 1ULL) != 0ULL) {
             bounce_to_cold();
@@ -231,9 +231,9 @@ __global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(DeviceBa
             if (n_kan_doras < static_cast<u32>(kMaxDoraIndicators)) {
                 const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(n_kan_doras);
                 cm.dora_indicators[n_kan_doras] = static_cast<i8>(
-                        __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix)));
+                        __ldg(batch.deck + deck_idx(lane, dora_ix)));
                 cm.ura_dora_indicators[n_kan_doras] = static_cast<i8>(
-                        __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix - 1)));
+                        __ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
             }
         }
         if (is_closed_kan) {
@@ -241,9 +241,9 @@ __global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(DeviceBa
             if (n_kan_doras < static_cast<u32>(kMaxDoraIndicators)) {
                 const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(n_kan_doras);
                 cm.dora_indicators[n_kan_doras] = static_cast<i8>(
-                        __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix)));
+                        __ldg(batch.deck + deck_idx(lane, dora_ix)));
                 cm.ura_dora_indicators[n_kan_doras] = static_cast<i8>(
-                        __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix - 1)));
+                        __ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
             }
         }
         batch.history[aosoa_idx(lane, kActionHistoryLength, static_cast<int>(round_step))] =

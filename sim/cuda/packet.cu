@@ -18,9 +18,13 @@
 //   two lanes in lockstep, each owning a disjoint half of the 48 `u16` columns,
 //   so one warp produces all 32 face rows in two passes and flushes all
 //   234 x uint4 (3,744 B) with fully coalesced 16-byte stores.
-// - Phase 3 emits all 348 x uint4 (5,568 B) action descriptors directly to
-//   global memory in one coalesced pass with zero double-writes and zero local
-//   stack spills.
+// - Phase 3 emits all 348 x uint4 (5,568 B) action descriptors one action per
+//   lane: each of the four `int4` quads is written straight-line by the lane
+//   that owns the action, so no quad-specialised branch runs at a quarter of the
+//   lanes. Batches of 24 actions are staged in the then-dead Phase 1/2 union at
+//   stride 20 u32 (80 B) and flushed 8 actions (512 B) per warp instruction,
+//   which is both bank-conflict free and fully coalesced. Four batches cover the
+//   87 actions; nothing spills to the local frame.
 #include "packet.hpp"
 
 #include "game_view.hpp"
@@ -155,6 +159,23 @@ static_assert(sizeof(PacketScratch) % 16 == 0, "PacketScratch must be 16-byte al
 // 100 KiB carveout the launchers request holds five blocks. The dominant member
 // is the 165-entry candidate array (1,320 B); `tok_u32` only needs 1,600 B
 // because two lanes share each row, so the union stays candidate-bound.
+// Phase 3 stages one batch of action descriptors in the (by then dead) Phase 1/2
+// union. `buf` sits at offset 184 of `PacketScratch`, i.e. 8 B off a 16-byte
+// boundary, so the staging base is bumped by 8 B to make the 128-bit shared
+// accesses well aligned. Each action occupies 20 u32 (80 B): 5 `int4` quads.
+// Stride 20 u32 gives `20 * lane mod 32` = 0,20,8,28,16,4,24,12 for consecutive
+// lanes, i.e. eight distinct 4-bank groups per 8-lane phase on STS.128 and zero
+// bank conflicts on both the store and the load side.
+constexpr int kDescQuadsPerAction = 4;
+constexpr int kDescStageStrideU32 = 20;
+constexpr int kDescStageStrideQuads = kDescStageStrideU32 / 4;
+constexpr int kDescActionsPerBatch = 24; // 24 * 80 B = 1,920 B of the 1,976 B union
+constexpr std::size_t kPhase3BufOff = offsetof(PacketScratch, buf);
+constexpr std::size_t kPhase3AlignPad = (16U - (kPhase3BufOff & 15U)) & 15U;
+static_assert(sizeof(PacketScratch) - kPhase3BufOff - kPhase3AlignPad >=
+                      kDescActionsPerBatch * kDescStageStrideU32 * sizeof(u32),
+              "Phase 3 staging must fit inside the Phase 1/2 union");
+
 static_assert(sizeof(KeptState) <= 192, "KeptState must stay within 192 bytes");
 static_assert(sizeof(PacketScratch) <= 2208, "PacketScratch must stay within 2,208 bytes");
 static_assert((kTokenFloats * sizeof(std::uint16_t)) % 16 == 0,
@@ -974,55 +995,88 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         const bool is_crea = is_chi || is_pon || is_okan || (is_skan && !is_kakan_step);
         const bool is_call = is_chi || is_pon || is_okan || is_skan;
 
-        auto scan_seat = [&](int q, int &db, int &cb) {
-            const bool pq = valid && (p == q);
-            const u32 m_pub = __ballot_sync(fast::kFullWarp, pq);
-            if (m_pub == 0U) {
-                return;
-            }
-            if (lane == 0) {
-                ws.kept.last_public[q] = static_cast<u8>(base + (31 - __clz(m_pub)) + 1);
-            }
+        // Four per-seat masks from three ballots: the seat index is two bits, so
+        // two bit-plane ballots plus the validity mask reconstruct `m_pub` for
+        // every seat at once, and each predicate mask is one whole-warp ballot
+        // intersected with a seat mask. That is 7 ballots per 32-step window
+        // where the old four-way `scan_seat` paid 20. Every mask below is the
+        // exact lane set the per-seat ballots produced, so the recorded positions
+        // and cursor arithmetic are bit-identical.
+        const u32 m_valid = __ballot_sync(fast::kFullWarp, valid);
+        const u32 bp0 = __ballot_sync(fast::kFullWarp, valid && ((p & 1) != 0));
+        const u32 bp1 = __ballot_sync(fast::kFullWarp, valid && ((p & 2) != 0));
+        const u32 s0 = m_valid & ~(bp0 | bp1);
+        const u32 s1 = bp0 & ~bp1;
+        const u32 s2 = bp1 & ~bp0;
+        const u32 s3 = bp0 & bp1;
+        const u32 m_disc = __ballot_sync(fast::kFullWarp, is_disc);
+        const u32 m_crea = __ballot_sync(fast::kFullWarp, is_crea);
+        const u32 m_call = __ballot_sync(fast::kFullWarp, is_call);
+        const u32 m_rii = __ballot_sync(fast::kFullWarp, is_rii);
 
-            const u32 m_disc = __ballot_sync(fast::kFullWarp, pq && is_disc);
-            if (m_disc != 0U) {
-                if (pq && is_disc) {
-                    const int slot = db + __popc(m_disc & lt_mask);
-                    if (slot < kMaxRiverTiles) {
-                        p1.discard_pos[q * kMaxRiverTiles + slot] = static_cast<u8>(step + 1);
-                    }
+        // Seat cursors stay warp-uniform scalars (one per seat, held by every
+        // lane) so a seat absent from a window never loses its position.
+        const u32 d0 = m_disc & s0;
+        const u32 d1 = m_disc & s1;
+        const u32 d2 = m_disc & s2;
+        const u32 d3 = m_disc & s3;
+        const u32 c0 = m_crea & s0;
+        const u32 c1 = m_crea & s1;
+        const u32 c2 = m_crea & s2;
+        const u32 c3 = m_crea & s3;
+
+        // Last-seen positions: the highest lane index in each mask is the latest
+        // step in the window, exactly what `31 - __clz` gave per seat.
+        if (lane == 0) {
+            auto note_seat = [&](int q, u32 s) {
+                if (s == 0U) {
+                    return;
                 }
-                db += __popc(m_disc);
-                if (lane == 0) {
-                    ws.kept.last_discard[q] = static_cast<u8>(base + (31 - __clz(m_disc)) + 1);
+                ws.kept.last_public[q] = static_cast<u8>(base + (31 - __clz(s)) + 1);
+                const u32 sd = m_disc & s;
+                if (sd != 0U) {
+                    ws.kept.last_discard[q] = static_cast<u8>(base + (31 - __clz(sd)) + 1);
                 }
-            }
-
-            const u32 m_crea = __ballot_sync(fast::kFullWarp, pq && is_crea);
-            if (m_crea != 0U) {
-                if (pq && is_crea) {
-                    const int slot = cb + __popc(m_crea & lt_mask);
-                    if (slot < kMaxMelds) {
-                        p1.creation_pos[q * kMaxMelds + slot] = static_cast<u8>(step + 1);
-                    }
+                const u32 sl = m_call & s;
+                if (sl != 0U) {
+                    ws.kept.last_call[q] = static_cast<u8>(base + (31 - __clz(sl)) + 1);
                 }
-                cb += __popc(m_crea);
-            }
+                const u32 sr = m_rii & s;
+                if (sr != 0U) {
+                    ws.kept.last_riichi[q] = static_cast<u8>(base + (31 - __clz(sr)) + 1);
+                }
+            };
+            note_seat(0, s0);
+            note_seat(1, s1);
+            note_seat(2, s2);
+            note_seat(3, s3);
+        }
 
-            const u32 m_call = __ballot_sync(fast::kFullWarp, pq && is_call);
-            if (m_call != 0U && lane == 0) {
-                ws.kept.last_call[q] = static_cast<u8>(base + (31 - __clz(m_call)) + 1);
+        // Per-lane slot assignment: a lane only ever writes its own seat's slot,
+        // at the rank of its own lane inside that seat's predicate mask.
+        const u32 s_self = (p <= 0) ? s0 : ((p == 1) ? s1 : ((p == 2) ? s2 : s3));
+        if (is_disc) {
+            const int db = (p <= 0) ? db0 : ((p == 1) ? db1 : ((p == 2) ? db2 : db3));
+            const int slot = db + __popc((m_disc & s_self) & lt_mask);
+            if (slot < kMaxRiverTiles) {
+                p1.discard_pos[p * kMaxRiverTiles + slot] = static_cast<u8>(step + 1);
             }
-
-            const u32 m_rii = __ballot_sync(fast::kFullWarp, pq && is_rii);
-            if (m_rii != 0U && lane == 0) {
-                ws.kept.last_riichi[q] = static_cast<u8>(base + (31 - __clz(m_rii)) + 1);
+        }
+        if (is_crea) {
+            const int cb = (p <= 0) ? cb0 : ((p == 1) ? cb1 : ((p == 2) ? cb2 : cb3));
+            const int slot = cb + __popc((m_crea & s_self) & lt_mask);
+            if (slot < kMaxMelds) {
+                p1.creation_pos[p * kMaxMelds + slot] = static_cast<u8>(step + 1);
             }
-        };
-        scan_seat(0, db0, cb0);
-        scan_seat(1, db1, cb1);
-        scan_seat(2, db2, cb2);
-        scan_seat(3, db3, cb3);
+        }
+        db0 += __popc(d0);
+        db1 += __popc(d1);
+        db2 += __popc(d2);
+        db3 += __popc(d3);
+        cb0 += __popc(c0);
+        cb1 += __popc(c1);
+        cb2 += __popc(c2);
+        cb3 += __popc(c3);
     }
     __syncwarp();
 
@@ -1061,7 +1115,14 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                 int best_slot = -1;
                 int best_pos = 0;
                 const int rbase = source_abs * kMaxRiverTiles;
-                for (int rslot = 0; rslot < kMaxRiverTiles; ++rslot) {
+                // Only the first `discard_counts[source_abs]` river slots can hold
+                // a discard: everything past it is `kEmptyRiver` with a zero
+                // `discard_pos`, so the old full 24-slot sweep skipped those
+                // entries anyway. Bounding the sweep by the real discard count
+                // trims the loop without changing which slot wins.
+                const int src_discards = static_cast<int>(view.discard_counts[source_abs]);
+                const int rlim = src_discards < kMaxRiverTiles ? src_discards : kMaxRiverTiles;
+                for (int rslot = 0; rslot < rlim; ++rslot) {
                     const u16 entry = view.river[rbase + rslot];
                     if (entry == kEmptyRiver || (entry & kRiverGrayBit) == 0U) {
                         continue;
@@ -1276,8 +1337,12 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     }
     __syncwarp();
 
-    // Phase 1e: each lane gathers top-4 sorted public copies for face `lane` (0..31)
-    // in registers; lanes 0..1 also extract faces 32..33 into `ws.kept`.
+    // Phase 1e: each lane gathers top-4 sorted public copies for face `lane`
+    // (0..31); lanes 0..1 accumulate faces 32..33 in the `ws.kept.top32_33`
+    // shared accumulators inside the same scan, so the old second full `n_cand`
+    // pass at 2/32 lane efficiency is gone. `insert_top4` is an order-independent
+    // min-4 selection, so folding the high faces in by candidate order cannot
+    // change the selected keys or the tie-break-free counts.
     int pub_cnt = 0;
     int pub_red = 0;
     u64 top0 = kEmptyTopKey;
@@ -1285,38 +1350,42 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     u64 top2 = kEmptyTopKey;
     u64 top3 = kEmptyTopKey;
 
+    if (lane < 2) {
+        ws.kept.pub_cnt32_33[lane] = 0U;
+        ws.kept.pub_red32_33[lane] = 0U;
+        ws.kept.top32_33[lane][0] = kEmptyTopKey;
+        ws.kept.top32_33[lane][1] = kEmptyTopKey;
+        ws.kept.top32_33[lane][2] = kEmptyTopKey;
+        ws.kept.top32_33[lane][3] = kEmptyTopKey;
+    }
+    __syncwarp();
+
+#pragma unroll 1
     for (int i = 0; i < n_cand; ++i) {
         const u64 entry = p1.hc.cand[i];
-        if (static_cast<int>(entry >> 58U) == lane) {
+        const int face = static_cast<int>(entry >> 58U);
+        if (face == lane) {
             const u64 key = entry & kSortKeyMask;
             ++pub_cnt;
             pub_red += static_cast<int>((key >> 8U) & 1U);
             insert_top4(top0, top1, top2, top3, key);
+        } else if (face >= 32 && (face - 32) == lane) {
+            // Sparse: only the two dragon faces land here (~6% of candidates).
+            const u64 key = entry & kSortKeyMask;
+            u64 *hi = ws.kept.top32_33[face - 32];
+            u64 h0 = hi[0];
+            u64 h1 = hi[1];
+            u64 h2 = hi[2];
+            u64 h3 = hi[3];
+            insert_top4(h0, h1, h2, h3, key);
+            hi[0] = h0;
+            hi[1] = h1;
+            hi[2] = h2;
+            hi[3] = h3;
+            ws.kept.pub_cnt32_33[lane] = static_cast<u8>(ws.kept.pub_cnt32_33[lane] + 1U);
+            ws.kept.pub_red32_33[lane] = static_cast<u8>(
+                    ws.kept.pub_red32_33[lane] + static_cast<u8>((key >> 8U) & 1U));
         }
-    }
-    if (lane < 2) {
-        const int f_hi = 32 + lane;
-        int cnt_hi = 0;
-        int red_hi = 0;
-        u64 h0 = kEmptyTopKey;
-        u64 h1 = kEmptyTopKey;
-        u64 h2 = kEmptyTopKey;
-        u64 h3 = kEmptyTopKey;
-        for (int i = 0; i < n_cand; ++i) {
-            const u64 entry = p1.hc.cand[i];
-            if (static_cast<int>(entry >> 58U) == f_hi) {
-                const u64 key = entry & kSortKeyMask;
-                ++cnt_hi;
-                red_hi += static_cast<int>((key >> 8U) & 1U);
-                insert_top4(h0, h1, h2, h3, key);
-            }
-        }
-        ws.kept.pub_cnt32_33[lane] = static_cast<u8>(cnt_hi);
-        ws.kept.pub_red32_33[lane] = static_cast<u8>(red_hi);
-        ws.kept.top32_33[lane][0] = h0;
-        ws.kept.top32_33[lane][1] = h1;
-        ws.kept.top32_33[lane][2] = h2;
-        ws.kept.top32_33[lane][3] = h3;
     }
     __syncwarp();
 
@@ -1373,13 +1442,43 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                           ws.buf.tok_u32[row][c + 2], ws.buf.tok_u32[row][c + 3]));
     }
 
-    // Phase 3: single-pass coalesced 16-byte action descriptor emission (348 x int4).
+    // Phase 3: action descriptors. One action per lane, 4 straight-line quads
+    // each (no `sub` divergence), staged in shared at stride 20 u32 and flushed
+    // with fully coalesced 16-byte streaming stores. 87 actions / 24 per batch =
+    // 4 warp iterations instead of the 11 a lane-per-quad mapping needs.
     auto *desc_dst = reinterpret_cast<int4 *>(
             out_descriptors +
             static_cast<std::size_t>(game) * static_cast<std::size_t>(kActionDescriptorInts));
-    constexpr int kDescQuads = kActionDescriptorInts / 4; // 348
-    for (int i = lane; i < kDescQuads; i += 32) {
-        __stcs(&desc_dst[i], encode_descriptor_quad(ws.kept, i >> 2, i & 3));
+    // 16 i32 per action = four int4 quads.
+    constexpr int kDescActions = kActionDescriptorInts / (4 * kDescQuadsPerAction); // 87
+    auto *sh_act = reinterpret_cast<int4 *>(reinterpret_cast<char *>(&ws.buf) + kPhase3AlignPad);
+    __syncwarp(); // Phase 2's token-row flush must finish before `buf` is reused
+#pragma unroll 1
+    for (int base = 0; base < kDescActions; base += kDescActionsPerBatch) {
+        const int remain = kDescActions - base;
+        const int batch_n = remain < kDescActionsPerBatch ? remain : kDescActionsPerBatch;
+        if (lane < batch_n) {
+            const int action = base + lane;
+            int4 *staged = sh_act + lane * kDescStageStrideQuads;
+            staged[0] = encode_descriptor_quad(ws.kept, action, 0);
+            staged[1] = encode_descriptor_quad(ws.kept, action, 1);
+            staged[2] = encode_descriptor_quad(ws.kept, action, 2);
+            staged[3] = encode_descriptor_quad(ws.kept, action, 3);
+        }
+        __syncwarp();
+        // Flush 8 actions (32 quads) per warp instruction: lane -> (action, sub)
+        // = (ab + lane & 7, lane >> 3), so each phase of eight lanes covers all
+        // 32 banks and the 512 B written per instruction are contiguous.
+#pragma unroll 1
+        for (int ab = 0; ab < batch_n; ab += 8) {
+            const int local_a = ab + (lane & 7);
+            const int sub = lane >> 3;
+            if (local_a < batch_n) {
+                __stcs(&desc_dst[(base + local_a) * kDescQuadsPerAction + sub],
+                       sh_act[local_a * kDescStageStrideQuads + sub]);
+            }
+        }
+        __syncwarp();
     }
 }
 

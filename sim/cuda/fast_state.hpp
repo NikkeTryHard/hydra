@@ -19,6 +19,7 @@
 #include "h3sim/meld.hpp"
 #include "h3sim/river.hpp"
 #include "h3sim/state.hpp"
+#include "h3sim/swar_hand.hpp"
 #include "h3sim/tables.hpp"
 #include "h3sim/wall.hpp"
 
@@ -87,7 +88,7 @@ enum HotWord : int {
     kRoundPack = 32,
     // 0..4 disc_cnt[0], 5..9 disc_cnt[1], 10..14 disc_cnt[2], 15..19 disc_cnt[3],
     // 20..23 score_ge_10[0..3], 24..27 has_pon[0..3], 28 yaku_stale,
-    // 29..31 cold_mode (0=none, 1=full_step, 2=advance_only, 3=reset_only)
+    // 29..31 cold_mode (see ColdMode)
     kDiscAndMeta = 33,
     // 4 x u8 first_river_tile (0xFF if none)
     kFirstRiver = 34,
@@ -106,6 +107,13 @@ enum ColdMode : u32 {
     kColdResetOnly = 3U,
     kColdWallEmpty = 4U,
     kColdKan = 5U,
+    // A discard whose hand or next draw needs the yaku judgement; the native
+    // `fast_yaku_discard_kernel` commits it, and bounces back to kColdFullStep
+    // whenever a claim, riichi or wall condition is outside its envelope.
+    kColdYakuDiscard = 6U,
+    // A terminated game that still needs a decision: the exact `reset_with_seed`
+    // replay runs in the reset kernel, so the next burst steps the new game.
+    kColdNewGameReset = 7U,
 };
 
 // Cold metadata per game: never read or written by the hot fast-path kernel.
@@ -133,7 +141,7 @@ struct ColdMeta {
 struct DeviceBatch {
     u32 *H3SIM_RESTRICT hot;        // [num_warps][kHotWords][32]
     u32 *H3SIM_RESTRICT pmask;      // [num_warps][12][32]  (4 players x 3 u32)
-    u8 *H3SIM_RESTRICT deck;        // [num_warps][136][32]
+    u8 *H3SIM_RESTRICT deck;        // [games][kDeckStride] game-major wall
     u16 *H3SIM_RESTRICT river;      // [num_warps][96][32]  (4 players x 24)
     u16 *H3SIM_RESTRICT history;    // [num_warps][200][32]
     u16 *H3SIM_RESTRICT melds;      // [num_warps][16][32]  (4 players x 4)
@@ -144,6 +152,11 @@ struct DeviceBatch {
     u32 *H3SIM_RESTRICT reset_count; // [1]
     int *H3SIM_RESTRICT kan_queue;  // [games]
     u32 *H3SIM_RESTRICT kan_count;  // [1]
+    // Discards bounced to the yaku look-ahead. They live in their own queue so
+    // the commit kernel never scans (or skips) unrelated cold entries and so
+    // the kernel overlaps the round-reset branch.
+    int *H3SIM_RESTRICT yaku_queue; // [games]
+    u32 *H3SIM_RESTRICT yaku_count; // [1]
     u32 *H3SIM_RESTRICT unfinished; // [1]
     u32 *H3SIM_RESTRICT next_warp;  // [1] persistent warp work counter
     int games;
@@ -155,30 +168,38 @@ H3SIM_HD H3SIM_INLINE u32 aosoa_idx(int lane, int stride, int field) {
     return ((warp * static_cast<u32>(stride) + static_cast<u32>(field)) << 5U) | l;
 }
 
-// Fast `x % 3` for 0 <= x <= 15 via a 32-bit lookup constant (2 bits per value).
-H3SIM_HD H3SIM_INLINE u32 mod3_small(u32 x) {
-    return (0x24924924U >> (x * 2U)) & 3U;
+// The wall is the one array a single lane rewrites in one go, so it is stored
+// game-major instead of warp-interleaved: one game owns a contiguous, 16-byte
+// aligned 144-byte run (36 whole u32 words, 5 cache sectors). The hot/kan
+// readers still touch one random byte per lane, which costs the same one
+// sector it cost in the AoSoA column layout, while a reset that rebuilds a
+// whole wall drops from 136 scattered sector stores to 5.
+inline constexpr int kDeckStride = 144;
+static_assert(kDeckStride >= kPhysicalTiles, "deck stride must hold the whole wall");
+static_assert(kDeckStride % 16 == 0, "deck stride must keep 16-byte alignment");
+
+H3SIM_HD H3SIM_INLINE std::size_t deck_idx(int lane, int i) {
+    return static_cast<std::size_t>(lane) * static_cast<std::size_t>(kDeckStride) +
+           static_cast<std::size_t>(i);
 }
 
-// Pack bits at positions 0, 3, 6, 9, 12, 15, 18, 21, 24 into bits 0..8.
-H3SIM_HD H3SIM_INLINE u32 pack9_step3(u32 x) {
-    const u32 t = x | (x >> 2U) | (x >> 4U);
-    return (t & 0x7U) | ((t >> 6U) & 0x38U) | ((t >> 12U) & 0x1C0U);
-}
-
-// Pack bits at positions 0, 3, 6, 9, 12, 15, 18 into bits 0..6.
-H3SIM_HD H3SIM_INLINE u32 pack7_step3(u32 x) {
-    const u32 t = x | (x >> 2U) | (x >> 4U);
-    return (t & 0x7U) | ((t >> 6U) & 0x38U) | ((t >> 12U) & 0x40U);
-}
-
-H3SIM_HD H3SIM_INLINE int popcnt32(u32 x) {
-#ifdef __CUDA_ARCH__
-    return __popc(x);
-#else
-    return __builtin_popcount(x);
-#endif
-}
+// The SWAR hand helpers live in the shared device-safe header so the reference
+// hand queries and these kernels use one definition.
+using swar::fast_can_win_mask;
+using swar::fast_can_win_slow;
+using swar::fast_kokushi_candidate;
+using swar::fast_prove_not_riichi;
+using swar::fast_suit_melds_known;
+using swar::ldg_hand_melds;
+using swar::ldg_suit_flags;
+using swar::mod3_small;
+using swar::pack7_step3;
+using swar::pack9_step3;
+using swar::pack_hand37;
+using swar::popcnt32;
+using swar::suit_code_from_word;
+using swar::table_ldg;
+using swar::table_ldg_u8;
 
 H3SIM_HD H3SIM_INLINE int ctz32(u32 x) {
 #ifdef __CUDA_ARCH__
@@ -194,33 +215,6 @@ H3SIM_HD H3SIM_INLINE int ctz64(u64 x) {
 #else
     return x != 0ULL ? __builtin_ctzll(x) : -1;
 #endif
-}
-
-H3SIM_HD H3SIM_INLINE int suit_code_from_word(u32 w) {
-    int c = 0;
-#ifdef __CUDA_ARCH__
-#pragma unroll 1
-#endif
-    for (int r = 0; r < 9; ++r) {
-        c = c * 5 + static_cast<int>((w >> static_cast<u32>(r * 3)) & 7U);
-    }
-    return c;
-}
-
-// Fast exact branchless check for trivial suit sizes (sum == 0, sum % 3 == 1,
-// sum == 2, sum == 3). Returns true if `result` is known without probing `hand_bits`.
-H3SIM_HD H3SIM_INLINE bool fast_suit_melds_known(u32 w, bool &result) {
-    const u32 s = w >> 27U;
-    const u32 b0 = w & 0x01249249U;
-    const u32 b1 = (w >> 1U) & 0x01249249U;
-    const bool is0 = (s == 0U);
-    const bool rem1 = (mod3_small(s) == 1U);
-    const bool is2 = (s == 2U);
-    const bool is3 = (s == 3U);
-    const bool ok2 = (~b0 & b1) != 0U;
-    const bool ok3 = (((b0 & b1) | (b0 & (b0 >> 3U) & (b0 >> 6U))) != 0U);
-    result = is0 || (is2 && ok2) || (is3 && ok3);
-    return is0 || rem1 || is2 || is3;
 }
 
 // Pack action_history entry into u16:
@@ -293,9 +287,15 @@ H3SIM_HD H3SIM_INLINE void set_claim(u32 &claim_lo, u32 &claim_hi, int p, u32 va
     }
 }
 
-// Native zero-spill round reset for haitei discards; queued by the hot kernel.
-void launch_fast_round_reset(DeviceBatch batch, Tables tables, u64 base_seed, cudaStream_t stream);
+// Native zero-spill round reset: haitei discards, finished games that still owe
+// a decision, and terminal game ends; queued by the hot kernel.
+void launch_fast_round_reset(DeviceBatch batch, Tables tables, u64 base_seed,
+                             const EngineConfig &config, cudaStream_t stream);
 void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream);
+// Native commit for the discard decisions the hot kernel bounces to the yaku
+// look-ahead; rewrites its own queue entries in place.
+void launch_fast_yaku_discard(DeviceBatch batch, Tables tables, const EngineConfig &config,
+                              cudaStream_t stream);
 void launch_fast_reset(DeviceBatch batch, u64 base_seed, Tables tables, const EngineConfig &config,
                        cudaStream_t stream);
 // Native zero-spill initial reset; lanes it cannot prove safe are bounced into

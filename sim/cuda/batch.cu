@@ -159,161 +159,314 @@ __global__ void step_kernel(State *states, const i32 *actions, u32 *deals, u64 b
 }
 
 
-// Phase-cooperative look-ahead prototype: one warp per game. The current
-// player's 34 waits are split across lanes, and lanes 0..3 judge one seat's
-// ron/tsumo in parallel. The result is written back into the shared State.
-#if defined(__clang__)
-#define H3SIM_LOOKAHEAD_MAXREGS
-#else
-#define H3SIM_LOOKAHEAD_MAXREGS __maxnreg__(72)
-#endif
-// `State` is copied in and out as whole cache lines: every lane moves one
-// uint4 per iteration so a 2,256 B block crosses a warp in about five
-// coalesced transactions instead of one lane's serial 2,256 B walk.
-static_assert(sizeof(State) % sizeof(uint4) == 0, "State must be uint4-aligned");
-inline constexpr int kStateVecs = static_cast<int>(sizeof(State) / sizeof(uint4));
+// Four games share a warp, eight lanes each. The wait scatter, the four claim
+// rows and the eight ron/tsumo judgements (two lanes per seat) all run with a
+// fully active warp; no phase leaves 24 of 32 lanes idle. A compact shared
+// record per game replaces the old whole-`State` copy, so the kernel loads and
+// stores only the fields the judge reads.
+inline constexpr int kLookaheadThreads = 128;
+inline constexpr int kLookaheadWarps = kLookaheadThreads / 32;
+inline constexpr int kLookaheadGamesPerWarp = 4;
+inline constexpr int kLookaheadGamesPerBlock = kLookaheadWarps * kLookaheadGamesPerWarp;
+inline constexpr int kLookaheadLanesPerGame = 32 / kLookaheadGamesPerWarp;
+static_assert(kLookaheadLanesPerGame == 8, "four games per warp means eight lanes per game");
 
-__global__ H3SIM_LOOKAHEAD_MAXREGS void lookahead_kernel(State *states, int games, Tables tables,
-                                                          EngineConfig config) {
-    const int lane = static_cast<int>(threadIdx.x) % 32;
-    const int warp = static_cast<int>(threadIdx.x) / 32;
-    const int game = static_cast<int>(blockIdx.x) * 2 + warp;
-    if (game >= games) {
-        return;
+struct alignas(16) LookaheadGame {
+    i8 hand_with_red[kPlayers][kTileTypesWithRed];
+    u16 melds[kPlayers][kMaxMelds];
+    i8 dora[2][kTileTypes];
+    i8 seat_wind[kPlayers];
+    i8 meld_counts[kPlayers];
+    u8 riichi[kPlayers];
+    u8 furiten[kPlayers];
+    u8 can_win[kPlayers];
+    u8 has_yaku_cur[kPlayers];
+    i8 current;
+    i8 prevalent_wind;
+    i8 ron_tile;
+    i8 tsumo_tile;
+    i8 target;
+    u8 haitei;
+    u8 cannot_kan;
+    u8 kokushi;
+    u64 cur_win_mask;
+};
+
+static_assert(sizeof(LookaheadGame) % 16 == 0, "shared game record must stay 16 B aligned");
+static_assert(sizeof(State) % 4 == 0, "State keeps its 4-byte field groups word aligned");
+static_assert((offsetof(State, players) + offsetof(PlayerState, hand_with_red)) % 4 == 0,
+              "hand_with_red must be word aligned for the packed copy");
+static_assert((offsetof(State, players) + offsetof(PlayerState, melds)) % 4 == 0,
+              "melds must be word aligned for the packed copy");
+// Both byte blocks are copied as 32-bit words; their sizes are multiples of 4
+// and their shared offsets (hand 0, melds 148) stay word aligned.
+inline constexpr int kLookaheadHandWords = (kPlayers * kTileTypesWithRed) / 4;
+inline constexpr int kLookaheadMeldWords = (kPlayers * kMaxMelds * 2) / 4;
+inline constexpr int kLookaheadDoraWords = (2 * kTileTypes) / 4;
+static_assert(kPlayers * kTileTypesWithRed == kLookaheadHandWords * 4, "hand copy is 148 B");
+static_assert(kPlayers * kMaxMelds * 2 == kLookaheadMeldWords * 4, "meld copy is 32 B");
+static_assert(2 * kTileTypes == kLookaheadDoraWords * 4, "dora rows are 68 B");
+
+// Exact `hand_can_win_all` result for a thirteen-orphans candidate hand: with
+// no rank 2..8 tile dealt every complete set is a 111/999 or honor triplet, so
+// a win on `wait` is a counting test over the thirteen orphan faces. Middle
+// waits can never complete such a hand.
+H3SIM_HD H3SIM_INLINE bool orphan_hand_can_ron(const i8 *hand, int wait) {
+    if (hand[wait] >= 4) {
+        return false;
     }
-    // Raw aligned storage instead of `__shared__ State[2]`: Clang rejects
-    // default-initialised shared variables, and the warp copies the state in
-    // explicitly below. 16 B alignment is what the uint4 copy requires, and
-    // sizeof(State) is a multiple of 16, so both halves qualify.
-    __shared__ alignas(16) unsigned char shared_bytes[2 * sizeof(State)];
-    __shared__ i8 sh_rows[2][2][kTileTypes];
-    __shared__ i8 sh_dora[2][2][kTileTypes];
-    State &state = *reinterpret_cast<State *>(shared_bytes + static_cast<std::size_t>(warp) *
-                                                               sizeof(State));
-    uint4 *dst_vecs = reinterpret_cast<uint4 *>(&state);
-    const uint4 *src_vecs = reinterpret_cast<const uint4 *>(&states[game]);
-    for (int i = lane; i < kStateVecs; i += 32) {
-        dst_vecs[i] = src_vecs[i];
+    bool wait_is_orphan = false;
+    for (int index = 0; index < 13; ++index) {
+        wait_is_orphan = wait_is_orphan || orphan_tile_of(index) == wait;
+    }
+    if (!wait_is_orphan) {
+        return false;
+    }
+    i32 total = 0;
+    i32 pairs = 0;
+    i32 present = 0;
+    i32 honor_pairs = 0;
+    bool suits_ok = true;
+    bool honors_ok = true;
+    for (int index = 0; index < 13; ++index) {
+        const int tile = orphan_tile_of(index);
+        const i32 count = static_cast<i32>(hand[tile]) + (tile == wait ? 1 : 0);
+        total += count;
+        pairs += count == 2 ? 1 : 0;
+        present += count > 0 ? 1 : 0;
+        if (tile < 27) {
+            suits_ok = suits_ok && (count == 0 || count == 3);
+        } else {
+            honors_ok = honors_ok && count != 1 && count != 4;
+            honor_pairs += count == 2 ? 1 : 0;
+        }
+    }
+    const bool standard = total == 14 && suits_ok && honors_ok && honor_pairs == 1;
+    const bool kokushi = present == 13 && total == 14;
+    return standard || kokushi || pairs == 7;
+}
+
+__global__ void lookahead_kernel(State *states, int games, Tables tables, EngineConfig config) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int sub = lane / kLookaheadLanesPerGame;
+    const int sl = lane % kLookaheadLanesPerGame;
+    const int game = (static_cast<int>(blockIdx.x) * kLookaheadWarps + warp) *
+                             kLookaheadGamesPerWarp +
+                     sub;
+    const bool active = game < games;
+    __shared__ LookaheadGame shared_games[kLookaheadGamesPerBlock];
+    LookaheadGame &sh = shared_games[warp * kLookaheadGamesPerWarp + sub];
+
+    // Phase 1: the round scalars, the per-seat fields the judge reads, and the
+    // three raw byte blocks. Every lane moves one 32-bit word per iteration.
+    if (active) {
+        const State &source = states[game];
+        u32 *dst_hand = reinterpret_cast<u32 *>(&sh.hand_with_red[0][0]);
+        const u32 *src_hand =
+                reinterpret_cast<const u32 *>(&states[game].players.hand_with_red[0][0]);
+        for (int index = sl; index < kLookaheadHandWords; index += kLookaheadLanesPerGame) {
+            dst_hand[index] = src_hand[index];
+        }
+        u32 *dst_melds = reinterpret_cast<u32 *>(&sh.melds[0][0]);
+        const u32 *src_melds = reinterpret_cast<const u32 *>(&states[game].players.melds[0][0]);
+        for (int index = sl; index < kLookaheadMeldWords; index += kLookaheadLanesPerGame) {
+            dst_melds[index] = src_melds[index];
+        }
+        u32 *dst_dora = reinterpret_cast<u32 *>(&sh.dora[0][0]);
+        for (int index = sl; index < kLookaheadDoraWords; index += kLookaheadLanesPerGame) {
+            dst_dora[index] = 0U;
+        }
+        if (sl < kPlayers) {
+            sh.seat_wind[sl] = source.round.seat_wind[sl];
+            sh.meld_counts[sl] = source.players.meld_counts[sl];
+            sh.riichi[sl] = source.players.riichi[sl] ? 1 : 0;
+            sh.furiten[sl] = (source.players.furiten_by_discard[sl] ||
+                              source.players.furiten_by_pass[sl])
+                                     ? 1
+                                     : 0;
+            sh.has_yaku_cur[sl] = 0;
+            sh.can_win[sl] = 0;
+        }
+        if (sl == 0) {
+            sh.current = source.current_player;
+            sh.prevalent_wind = static_cast<i8>(source.round.round / kPlayers);
+            sh.target = source.round.target;
+            sh.ron_tile =
+                    source.round.target >= 0 ? source.round.target : source.round.last_draw;
+            sh.tsumo_tile = source.round.deck[source.round.next_deck_ix];
+            sh.haitei = (source.round.is_haitei || live_wall_is_empty(source)) ? 1 : 0;
+            int total_kan = 0;
+            for (int player = 0; player < kPlayers; ++player) {
+                total_kan += source.players.n_kan[player];
+            }
+            sh.cannot_kan = total_kan >= kMaxKansPerRound ? 1 : 0;
+        }
     }
     __syncwarp();
 
-    const int current = state.current_player;
-    // The wait mask is one SWAR evaluation per hand, not 34 `hand_can_ron`
-    // calls: lane 0 packs the hand and evaluates `fast_can_win_mask`, then the
-    // 34 result bits are scattered across the warp. Only a thirteen-orphans
-    // shape (no rank 2..8 tile, well under 0.1% of hands) needs the reference
-    // path, which then runs lane-parallel as before.
+    // Phase 2: dora rows, the SWAR wait mask for the current hand, and the
+    // per-seat wait bit the claim rows need.
     u32 win_lo = 0U;
     u32 win_hi = 0U;
     u32 kokushi = 0U;
-    if (lane == 0) {
-        // `players.hand` already folds the red fives into their type, which is
-        // exactly the 34-count view the SWAR words encode.
-        u32 hm = 0U;
-        u32 hp = 0U;
-        u32 hs = 0U;
-        u32 hz = 0U;
-        u32 sum_m = 0U;
-        u32 sum_p = 0U;
-        u32 sum_s = 0U;
-#pragma unroll
-        for (int type = 0; type < kTileTypes; ++type) {
-            const u32 count = static_cast<u32>(state.players.hand[current][type]);
-            const int group = type / 9;
-            const u32 shift = static_cast<u32>((type - group * 9) * 3);
-            if (group == 0) {
-                hm += count << shift;
-                sum_m += count;
-            } else if (group == 1) {
-                hp += count << shift;
-                sum_p += count;
-            } else if (group == 2) {
-                hs += count << shift;
-                sum_s += count;
-            } else {
-                hz += count << shift;
+    if (active) {
+        if (sl == 0) {
+            for (int index = 0; index < kMaxDoraIndicators; ++index) {
+                const int indicator = states[game].round.dora_indicators[index];
+                if (indicator >= 0) {
+                    const int type = dora_of_indicator(to_tile_type(indicator));
+                    sh.dora[0][type] = static_cast<i8>(sh.dora[0][type] + 1);
+                    sh.dora[1][type] = static_cast<i8>(sh.dora[1][type] + 1);
+                }
+                const int ura = states[game].round.ura_dora_indicators[index];
+                if (config.rules.enable_ura_dora && ura >= 0) {
+                    const int type = dora_of_indicator(to_tile_type(ura));
+                    sh.dora[1][type] = static_cast<i8>(sh.dora[1][type] + 1);
+                }
             }
         }
-        hm += sum_m << 27U;
-        hp += sum_p << 27U;
-        hs += sum_s << 27U;
+
+        // `hand_with_red` is canonical; folding its red fives reproduces
+        // players.hand exactly, which is the count vector the SWAR wait mask
+        // consumes. Two lanes own each of the four groups, so the type sweep is
+        // five dependent steps instead of a thirty-four step serial chain on
+        // one of the eight lanes; the pair halves join with one shuffle each
+        // and the assembled group words reach every lane with three more.
+        const int grp = sl >> 1;
+        const int par = sl & 1;
+        const i8 *hand = &sh.hand_with_red[static_cast<int>(sh.current)][0];
+        const int base = (grp < 3) ? grp * 9 : 27;
+        const int span = (grp < 3) ? 9 : 7;
+        const int half = (span + 1) >> 1;
+        const int begin = par * half;
+        const int end = (begin + half) < span ? (begin + half) : span;
+        u32 gword = 0U;
+        u32 gsum = 0U;
+        for (int k = begin; k < end; ++k) {
+            u32 count = static_cast<u32>(hand[base + k]);
+            if (k == 4 && grp < 3) {
+                // The red five of this suit doubles the same face.
+                count += static_cast<u32>(hand[34 + grp]);
+            }
+            gword |= count << static_cast<u32>(k * 3);
+            gsum += count;
+        }
+        gword = gword + __shfl_xor_sync(0xFFFFFFFFU, gword, 1);
+        gsum = gsum + __shfl_xor_sync(0xFFFFFFFFU, gsum, 1);
+        if (par == 0 && grp < 3) {
+            // The 27-bit suit words carry their own tile count above bit 26.
+            gword += gsum << 27U;
+        }
+        const int lane_base = sub * kLookaheadLanesPerGame;
+        const u32 hm = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 0);
+        const u32 hp = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 2);
+        const u32 hs = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 4);
+        const u32 hz = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 6);
         kokushi = fast::fast_kokushi_candidate(hm, hp, hs) ? 1U : 0U;
         if (kokushi == 0U) {
             const u64 win_mask = fast::fast_can_win_mask(tables, hm, hp, hs, hz);
             win_lo = static_cast<u32>(win_mask);
             win_hi = static_cast<u32>(win_mask >> 32U);
         }
-        // All four judging lanes use the same dora rows, so build them once in
-        // shared memory instead of paying 68 B of stack in lanes 0..7.
-        i8 indicators[kMaxDoraIndicators];
-        i8 ura[kMaxDoraIndicators];
-        dora_indicators_for_state(state, indicators, ura);
-        for (int row = 0; row < 2; ++row) {
-            for (int type = 0; type < kTileTypes; ++type) {
-                sh_rows[warp][row][type] = 0;
+    }
+    if (active && sl < kPlayers && sh.target >= 0) {
+        const int type = to_tile_type(static_cast<int>(sh.target));
+        sh.can_win[sl] = states[game].players.can_win[sl][type] ? 1 : 0;
+    }
+    __syncwarp();
+
+    // Every lane of the group already holds the same wait mask, so no
+    // broadcast shuffle is needed: only the shared record has to be filled.
+    if (active && sl == 0) {
+        sh.kokushi = static_cast<u8>(kokushi);
+        sh.cur_win_mask = static_cast<u64>(win_lo) | (static_cast<u64>(win_hi) << 32U);
+    }
+
+    // Phase 3: refresh the current seat's 34 waits, eight lanes at a time.
+    if (active) {
+        const int player = static_cast<int>(sh.current);
+        if (kokushi != 0U) {
+            for (int wait = sl; wait < kTileTypes; wait += kLookaheadLanesPerGame) {
+                states[game].players.can_win[player][wait] =
+                        orphan_hand_can_ron(&sh.hand_with_red[player][0], wait);
+            }
+        } else {
+            const u64 win_mask =
+                    static_cast<u64>(win_lo) | (static_cast<u64>(win_hi) << 32U);
+            for (int wait = sl; wait < kTileTypes; wait += kLookaheadLanesPerGame) {
+                states[game].players.can_win[player][wait] =
+                        ((win_mask >> static_cast<u32>(wait)) & 1ULL) != 0ULL;
             }
         }
-        dora_rows(config.rules, indicators, ura, sh_rows[warp]);
-        select_dora(sh_rows[warp], false, sh_dora[warp][0]);
-        select_dora(sh_rows[warp], true, sh_dora[warp][1]);
-    }
-    kokushi = __shfl_sync(0xFFFFFFFFU, kokushi, 0);
-    win_lo = __shfl_sync(0xFFFFFFFFU, win_lo, 0);
-    win_hi = __shfl_sync(0xFFFFFFFFU, win_hi, 0);
-    __syncwarp();
-
-    if (kokushi != 0U) {
-        i8 hand[kTileTypesWithRed];
-        for (int face = 0; face < kTileTypesWithRed; ++face) {
-            hand[face] = state.players.hand_with_red[current][face];
-        }
-        for (int wait = lane; wait < kTileTypes; wait += 32) {
-            state.players.can_win[current][wait] = hand_can_ron(tables, hand, wait) ? 1 : 0;
-        }
-    } else {
-        const u64 win_mask = static_cast<u64>(win_lo) | (static_cast<u64>(win_hi) << 32U);
-        for (int wait = lane; wait < kTileTypes; wait += 32) {
-            state.players.can_win[current][wait] =
-                    ((win_mask >> static_cast<u32>(wait)) & 1U) != 0U;
-        }
     }
 
-    // Eight independent judgements: one ron and one tsumo per seat. Two lanes
-    // per seat halve the yaku critical path compared with one lane per seat.
-    if (lane < 8) {
-        const int player = lane / 2;
-        const bool is_ron = (lane % 2) == 0;
-        const i8 *dora = sh_dora[warp][state.players.riichi[player] ? 1 : 0];
-        const int tile = is_ron
-                                 ? (state.round.target >= 0 ? state.round.target
-                                                            : state.round.last_draw)
-                                 : state.round.deck[state.round.next_deck_ix];
-        const YakuValue value =
-                judge_hand(tables, state, config.rules, player, is_ron, tile, dora);
+    // Phase 4: every lane judges, two per seat (ron and tsumo).
+    if (active) {
+        const int player = sl >> 1;
+        const bool is_ron = (sl & 1) == 0;
+        const i8 *dora = sh.dora[sh.riichi[player] ? 1 : 0];
+        const int tile = is_ron ? static_cast<int>(sh.ron_tile) : static_cast<int>(sh.tsumo_tile);
+        const YakuValue value = yaku_evaluate(
+                tables, &sh.hand_with_red[player][0], &sh.melds[player][0],
+                static_cast<int>(sh.meld_counts[player]), tile, sh.riichi[player] != 0, is_ron,
+                static_cast<int>(sh.prevalent_wind), static_cast<int>(sh.seat_wind[player]), dora,
+                config.rules.use_red_fives);
         const int column = is_ron ? kWinCurrentTile : kWinNextDraw;
-        state.players.has_yaku[player][column] = value.has_yaku ? 1 : 0;
-        state.players.fan[player][column] = value.fan;
-        state.players.fu[player][column] = value.fu;
-    }
-
-    // Lanes 8..11 compute the four claim rows for the tile on offer. This is
-    // the mask half of the look-ahead; lanes 0..7 are still judging yaku.
-    __syncwarp();
-    if (lane >= 8 && lane < 12) {
-        const int player = lane - 8;
-        const int tile = state.round.target;
-        if (tile >= 0) {
-            mask_after_discard_no_chi(state, state.players.hand_with_red[player], player, tile,
-                                      config.rules,
-                                      state.players.legal_action_mask[player]);
+        states[game].players.has_yaku[player][column] = value.has_yaku;
+        states[game].players.fan[player][column] = value.fan;
+        states[game].players.fu[player][column] = value.fu;
+        if (is_ron) {
+            sh.has_yaku_cur[player] = value.has_yaku ? 1 : 0;
         }
     }
-
     __syncwarp();
-    uint4 *store_vecs = reinterpret_cast<uint4 *>(&states[game]);
-    const uint4 *out_vecs = reinterpret_cast<const uint4 *>(&state);
-    for (int i = lane; i < kStateVecs; i += 32) {
-        store_vecs[i] = out_vecs[i];
+
+    // Phase 5: claim rows for the tile on offer, only while a discard is
+    // pending. Rows of a state with no target stay exactly as the step left
+    // them, like the reference mask writer. The four 87-byte rows are one
+    // contiguous 348-byte block, so the clear is 4-byte stores spread over the
+    // group's eight lanes instead of 87 single-byte stores on four of them.
+    // `State` only guarantees 4-byte alignment (`legal_action_mask` sits at
+    // offset 428 inside it), so the wider store is not available here.
+    constexpr int kClaimRowBytes = kPlayers * kMaxActions;
+    static_assert(kClaimRowBytes % 4 == 0, "claim rows must clear in whole words");
+    if (active && sh.target >= 0) {
+        u32 *const rows = reinterpret_cast<u32 *>(&states[game].players.legal_action_mask[0][0]);
+        for (int i = sl; i < kClaimRowBytes / 4; i += kLookaheadLanesPerGame) {
+            rows[i] = 0U;
+        }
+    }
+    __syncwarp();
+    if (active && sh.target >= 0 && sl < kPlayers) {
+        const int player = sl;
+        const int tile = static_cast<int>(sh.target);
+        const i8 *hand = &sh.hand_with_red[player][0];
+        u8 *row = states[game].players.legal_action_mask[player];
+        const bool cannot_meld = sh.riichi[player] != 0 || sh.haitei != 0;
+        bool pon = hand_can_no_red_pon(hand, tile);
+        bool pon_red = hand_can_red_pon(hand, tile);
+        bool open_kan = hand_can_open_kan(hand, tile) && sh.cannot_kan == 0;
+        if (cannot_meld) {
+            pon = false;
+            pon_red = false;
+            open_kan = false;
+        }
+        row[kActionPon] = pon ? 1 : 0;
+        row[kActionPonRed] = pon_red ? 1 : 0;
+        row[kActionOpenKan] = open_kan ? 1 : 0;
+        const int type = to_tile_type(tile);
+        bool can_ron = false;
+        if (player == static_cast<int>(sh.current)) {
+            can_ron = sh.kokushi != 0
+                              ? orphan_hand_can_ron(hand, type)
+                              : ((sh.cur_win_mask >> static_cast<u32>(type)) & 1ULL) != 0ULL;
+        } else {
+            can_ron = sh.can_win[player] != 0;
+        }
+        const bool has_yaku = sh.has_yaku_cur[player] != 0;
+        row[kActionRon] =
+                ((has_yaku || sh.haitei != 0) && can_ron && sh.furiten[player] == 0) ? 1 : 0;
     }
 }
 
@@ -404,11 +557,16 @@ struct CudaBatch::Impl {
     std::int32_t *descriptors = nullptr;
     cudaStream_t stream = nullptr;
     cudaStream_t aux_stream = nullptr;
+    // Second side stream: the yaku commit shares no lane with kan or reset, so
+    // its 0.3 ms rides alongside both instead of extending the kan branch.
+    cudaStream_t aux2_stream = nullptr;
     cudaEvent_t ev_fork = nullptr;
     cudaEvent_t ev_join = nullptr;
+    cudaEvent_t ev_join2 = nullptr;
     cudaGraphExec_t per_dec_graphs[4] = {};
     fast::DeviceBatch fast_batch{};
-    u32 *fast_counters = nullptr; // [0]=cold, [1]=unfinished, [2]=next_warp, [3]=reset, [4]=kan
+    // [0]=cold, [1]=unfinished, [2]=next_warp, [3]=reset, [4]=kan, [5]=yaku
+    u32 *fast_counters = nullptr;
     u32 *h_unfinished = nullptr;  // pinned host flag
     bool fast_allocated = false;
     bool fast_valid = false;
@@ -444,7 +602,9 @@ struct CudaBatch::Impl {
                   padded * static_cast<std::size_t>(fast::kHotWords) * sizeof(u32),
                   "cudaMalloc fast.hot");
         alloc_dev(fast_batch.pmask, padded * 12U * sizeof(u32), "cudaMalloc fast.pmask");
-        alloc_dev(fast_batch.deck, padded * kPhysicalTiles * sizeof(u8), "cudaMalloc fast.deck");
+        alloc_dev(fast_batch.deck, padded * static_cast<std::size_t>(fast::kDeckStride) *
+                                           sizeof(u8),
+                  "cudaMalloc fast.deck");
         alloc_dev(fast_batch.river, padded * 96U * sizeof(u16), "cudaMalloc fast.river");
         alloc_dev(fast_batch.history, padded * kActionHistoryLength * sizeof(u16),
                   "cudaMalloc fast.history");
@@ -457,13 +617,16 @@ struct CudaBatch::Impl {
                   "cudaMalloc fast.reset_queue");
         alloc_dev(fast_batch.kan_queue, static_cast<std::size_t>(games) * sizeof(int),
                   "cudaMalloc fast.kan_queue");
-        check(cudaMalloc(&fast_counters, 5U * sizeof(u32)), "cudaMalloc fast_counters");
+        alloc_dev(fast_batch.yaku_queue, static_cast<std::size_t>(games) * sizeof(int),
+                  "cudaMalloc fast.yaku_queue");
+        check(cudaMalloc(&fast_counters, 6U * sizeof(u32)), "cudaMalloc fast_counters");
         check(cudaMallocHost(&h_unfinished, sizeof(u32)), "cudaMallocHost h_unfinished");
         fast_batch.cold_count = fast_counters;
         fast_batch.unfinished = fast_counters + 1;
         fast_batch.next_warp = fast_counters + 2;
         fast_batch.reset_count = fast_counters + 3;
         fast_batch.kan_count = fast_counters + 4;
+        fast_batch.yaku_count = fast_counters + 5;
         fast_batch.games = games;
         fast_allocated = true;
     }
@@ -493,12 +656,20 @@ struct CudaBatch::Impl {
     void launch_kan_and_reset_concurrent() {
         check(cudaEventRecord(ev_fork, stream), "ev_fork record");
         check(cudaStreamWaitEvent(aux_stream, ev_fork, 0), "aux wait fork");
+        check(cudaStreamWaitEvent(aux2_stream, ev_fork, 0), "aux2 wait fork");
         fast::launch_fast_kan(fast_batch, tables, aux_stream);
         check(cudaGetLastError(), "fast_kan_kernel");
+        // The yaku commit shares no lane with kan or reset work (a lane carries
+        // exactly one cold mode), so it gets its own stream and the cold step
+        // below waits for both joins.
+        fast::launch_fast_yaku_discard(fast_batch, tables, config, aux2_stream);
+        check(cudaGetLastError(), "fast_yaku_discard_kernel");
         check(cudaEventRecord(ev_join, aux_stream), "ev_join record");
-        fast::launch_fast_round_reset(fast_batch, tables, base_seed, stream);
+        check(cudaEventRecord(ev_join2, aux2_stream), "ev_join2 record");
+        fast::launch_fast_round_reset(fast_batch, tables, base_seed, config, stream);
         check(cudaGetLastError(), "fast_round_reset_kernel");
         check(cudaStreamWaitEvent(stream, ev_join, 0), "stream wait join");
+        check(cudaStreamWaitEvent(stream, ev_join2, 0), "stream wait join2");
     }
 
     void launch_observe_and_packet(bool do_observe, bool do_packet) {
@@ -533,7 +704,7 @@ struct CudaBatch::Impl {
         const int initial_rounds = (decisions + kBurst - 1) / kBurst + 1;
         bool first = true;
         for (int r = 0; r < initial_rounds; ++r) {
-            check(cudaMemsetAsync(fast_counters, 0, 5U * sizeof(u32), stream), "zero counters");
+            check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
             fast::launch_fast_hot_burst(fast_batch, tables, decisions, kBurst, base_seed, first,
                                         stream);
             check(cudaGetLastError(), "self_play_hot_kernel");
@@ -557,7 +728,7 @@ struct CudaBatch::Impl {
                 check(cudaGetLastError(), "drain_stragglers_kernel");
                 break;
             }
-            check(cudaMemsetAsync(fast_counters, 0, 5U * sizeof(u32), stream), "zero counters");
+            check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
             fast::launch_fast_hot_burst(fast_batch, tables, decisions, kBurst, base_seed, false,
                                         stream);
             check(cudaGetLastError(), "self_play_hot_kernel");
@@ -585,7 +756,7 @@ struct CudaBatch::Impl {
             return;
         }
         // d = 0: initialize RNG & step 1 decision directly on stream
-        check(cudaMemsetAsync(fast_counters, 0, 5U * sizeof(u32), stream), "zero counters");
+        check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
         fast::launch_fast_hot_burst(fast_batch, tables, 1, 1, base_seed, true, stream);
         check(cudaGetLastError(), "self_play_hot_kernel");
         launch_kan_and_reset_concurrent();
@@ -599,7 +770,7 @@ struct CudaBatch::Impl {
                 cudaGraph_t graph = nullptr;
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
                       "begin graph capture");
-                check(cudaMemsetAsync(fast_counters, 0, 5U * sizeof(u32), stream),
+                check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream),
                       "zero counters");
                 fast::launch_fast_hot_burst(fast_batch, tables, -1, 1, base_seed, false, stream);
                 check(cudaGetLastError(), "self_play_hot_kernel");
@@ -624,8 +795,11 @@ struct CudaBatch::Impl {
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
         check(cudaStreamCreateWithFlags(&aux_stream, cudaStreamNonBlocking),
               "cudaStreamCreateWithFlags aux_stream");
+        check(cudaStreamCreateWithFlags(&aux2_stream, cudaStreamNonBlocking),
+              "cudaStreamCreateWithFlags aux2_stream");
         check(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "ev_fork create");
         check(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming), "ev_join create");
+        check(cudaEventCreateWithFlags(&ev_join2, cudaEventDisableTiming), "ev_join2 create");
         // The rule kernel keeps its state in local memory and reads random
         // table rows; give it the largest L1 carveout (no shared memory).
         (void)cudaFuncSetCacheConfig(self_play_kernel<false>, cudaFuncCachePreferL1);
@@ -705,6 +879,9 @@ struct CudaBatch::Impl {
         if (aux_stream != nullptr) {
             cudaStreamSynchronize(aux_stream);
         }
+        if (aux2_stream != nullptr) {
+            cudaStreamSynchronize(aux2_stream);
+        }
         for (int i = 0; i < 4; ++i) {
             if (per_dec_graphs[i] != nullptr) {
                 cudaGraphExecDestroy(per_dec_graphs[i]);
@@ -715,6 +892,9 @@ struct CudaBatch::Impl {
         }
         if (ev_join != nullptr) {
             cudaEventDestroy(ev_join);
+        }
+        if (ev_join2 != nullptr) {
+            cudaEventDestroy(ev_join2);
         }
         if (fast_allocated) {
             cudaFree(fast_batch.hot);
@@ -772,6 +952,9 @@ struct CudaBatch::Impl {
         if (device_flags != nullptr) {
             cudaFree(device_flags);
         }
+        if (aux2_stream != nullptr) {
+            cudaStreamDestroy(aux2_stream);
+        }
         if (aux_stream != nullptr) {
             cudaStreamDestroy(aux_stream);
         }
@@ -785,6 +968,10 @@ struct CudaBatch::Impl {
     }
     [[nodiscard]] unsigned int warp_blocks() const {
         return (static_cast<unsigned int>(games) + 1U) / 2U;
+    }
+    [[nodiscard]] unsigned int lookahead_blocks() const {
+        return (static_cast<unsigned int>(games) + kLookaheadGamesPerBlock - 1U) /
+               kLookaheadGamesPerBlock;
     }
     [[nodiscard]] unsigned int mask_blocks() const {
         return (static_cast<unsigned int>(games) + 31U) / 32U;
@@ -867,7 +1054,7 @@ void CudaBatch::step(const i32 *actions) {
                               static_cast<std::size_t>(impl.games) * sizeof(i32),
                               cudaMemcpyHostToDevice, impl.stream),
               "copy actions");
-        check(cudaMemsetAsync(impl.fast_counters, 0, 5U * sizeof(u32), impl.stream),
+        check(cudaMemsetAsync(impl.fast_counters, 0, 6U * sizeof(u32), impl.stream),
               "zero counters");
         fast::launch_fast_hot_external_step(impl.fast_batch, impl.tables, impl.device_actions,
                                             impl.stream);
@@ -1042,7 +1229,7 @@ void CudaBatch::lookahead() {
     Impl &impl = *impl_;
     impl.ensure_states_synced();
     impl.fast_valid = false;
-    lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+    lookahead_kernel<<<impl.lookahead_blocks(), kLookaheadThreads, 0, impl.stream>>>(
             impl.states, impl.games, impl.tables, impl.config);
     check(cudaGetLastError(), "lookahead_kernel");
     check(cudaStreamSynchronize(impl.stream), "lookahead sync");
@@ -1053,7 +1240,7 @@ double CudaBatch::time_lookahead(int repeats, u64 *decision_count) {
     reset();
     impl.ensure_states_synced();
     impl.fast_valid = false;
-    lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+    lookahead_kernel<<<impl.lookahead_blocks(), kLookaheadThreads, 0, impl.stream>>>(
             impl.states, impl.games, impl.tables, impl.config);
     check(cudaGetLastError(), "lookahead warmup");
     check(cudaStreamSynchronize(impl.stream), "lookahead warmup sync");
@@ -1063,7 +1250,7 @@ double CudaBatch::time_lookahead(int repeats, u64 *decision_count) {
     check(cudaEventCreate(&stop), "event create");
     check(cudaEventRecord(start, impl.stream), "event record");
     for (int index = 0; index < repeats; ++index) {
-        lookahead_kernel<<<impl.warp_blocks(), kWarpThreads, 0, impl.stream>>>(
+        lookahead_kernel<<<impl.lookahead_blocks(), kLookaheadThreads, 0, impl.stream>>>(
                 impl.states, impl.games, impl.tables, impl.config);
     }
     check(cudaGetLastError(), "lookahead kernel");

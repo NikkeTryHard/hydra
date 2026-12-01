@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 namespace h3sim::fast {
+
 namespace {
 
 constexpr unsigned int kColdBlockThreads = 64;
@@ -327,8 +328,19 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     batch.hot[hidx(kColdAction)] = tenpai_bits << 16U;
 
     if (write_deck) {
-        for (int i = 0; i < kPhysicalTiles; ++i) {
-            batch.deck[aosoa_idx(lane, kPhysicalTiles, i)] = static_cast<u8>(state.round.deck[i]);
+        // The wall is game-major, so one lane owns a contiguous 144-byte run:
+        // 36 assembled u32 words cost five cache sectors instead of 136
+        // scattered byte stores.
+        u32 *const deck32 = reinterpret_cast<u32 *>(batch.deck + deck_idx(lane, 0));
+        for (int w = 0; w < kDeckStride / 4; ++w) {
+            u32 v = 0U;
+            for (int k = 0; k < 4; ++k) {
+                const int i = 4 * w + k;
+                if (i < kPhysicalTiles) {
+                    v |= static_cast<u32>(static_cast<u8>(state.round.deck[i])) << (8 * k);
+                }
+            }
+            deck32[w] = v;
         }
     }
     const int rstep = state.round.round_step;
@@ -537,20 +549,20 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
 
     if (load_full_deck || state.round.round_step >= kActionHistoryLength - 16) {
         for (int i = 0; i < kPhysicalTiles; ++i) {
-            state.round.deck[i] = static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, i)]);
+            state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     } else {
         // Only dead wall (0..13: rinshan + kan dora indicators) and the short
         // live draw window below next_deck_ix can ever be read before a round
         // reset replaces the entire deck.
         for (int i = 0; i < kDeadWallTiles; ++i) {
-            state.round.deck[i] = static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, i)]);
+            state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
         const int hi = state.round.next_deck_ix < kPhysicalTiles ? state.round.next_deck_ix
                                                                  : (kPhysicalTiles - 1);
         const int lo = (hi - 12 > kDeadWallTiles) ? (hi - 12) : kDeadWallTiles;
         for (int i = lo; i <= hi; ++i) {
-            state.round.deck[i] = static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, i)]);
+            state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     }
     if (load_history) {
@@ -795,19 +807,19 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
     // replaces the whole deck.
     if (sh.state.round.round_step >= kActionHistoryLength - 16) {
         for (int i = tid; i < kPhysicalTiles; i += 32) {
-            sh.state.round.deck[i] = static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, i)]);
+            sh.state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     } else {
         if (tid < kDeadWallTiles) {
             sh.state.round.deck[tid] =
-                    static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, tid)]);
+                    static_cast<i8>(batch.deck[deck_idx(lane, tid)]);
         }
         const int hi = sh.state.round.next_deck_ix < kPhysicalTiles ? sh.state.round.next_deck_ix
                                                                     : (kPhysicalTiles - 1);
         const int lo = (hi - 12 > kDeadWallTiles) ? (hi - 12) : kDeadWallTiles;
         const int i = lo + tid;
         if (i <= hi) {
-            sh.state.round.deck[i] = static_cast<i8>(batch.deck[aosoa_idx(lane, kPhysicalTiles, i)]);
+            sh.state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     }
     __syncwarp();
@@ -1080,7 +1092,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
 
     if (write_deck) {
         for (int i = tid; i < kPhysicalTiles; i += 32) {
-            batch.deck[aosoa_idx(lane, kPhysicalTiles, i)] =
+            batch.deck[deck_idx(lane, i)] =
                     static_cast<u8>(sh.state.round.deck[i]);
         }
     }
@@ -1313,7 +1325,6 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
                     (static_cast<u64>(batch.hot[hidx(kRngHi)]) << 32U)};
         bool rng_dirty = false;
         bool ran_step = false;
-
         while (force_one || (target_decisions >= 0 && static_cast<int>(dec_done) < target_decisions &&
                              ((is_drain != 0) || state_needs_cold(state)))) {
             if (!have_action) {
@@ -1345,13 +1356,19 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
         }
         batch.hot[hidx(kDecDone)] = dec_done;
 
+        // `state.round.round_step` grows monotonically inside a round and
+        // `deal` only advances when a new wall is drawn. A game end consumes a
+        // deal without re-initialising the round, so the deck and the history
+        // of that state were never materialised by the partial unpack: only a
+        // real round transition may rewrite them.
         const bool round_changed = (deal != old_deal) || (state.round.round_step < old_rstep);
+        const bool rewrote_round = round_changed && !state.terminated && !state.truncated;
         const int hist_start =
-                round_changed
+                rewrote_round
                         ? 0
                         : (old_rstep >= kActionHistoryLength ? kActionHistoryLength - 1 : old_rstep);
         const bool write_rm = ran_step || (mode != kColdAdvanceOnly) || round_changed;
-        pack_state_to_fast(state, deal, batch, lane, true, round_changed, hist_start, write_rm,
+        pack_state_to_fast(state, deal, batch, lane, true, rewrote_round, hist_start, write_rm,
                            round_changed ? nullptr : old_dcnt, round_changed ? nullptr : old_mcnt,
                            round_changed ? nullptr : old_nkan);
     }
@@ -1534,10 +1551,15 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
                 batch.hot[hidx(kDecDone)] = dec_done;
             }
 
+            // A game end consumes a deal without re-initialising the round, so
+            // its deck and history were never materialised by the partial
+            // unpack: only a real round transition may rewrite them.
             const bool round_changed =
                     (sh.deal != sh.old_deal) || (sh.state.round.round_step < sh.old_rstep);
-            sh.round_changed = round_changed ? 1 : 0;
-            sh.hist_start = round_changed
+            const bool rewrote_round =
+                    round_changed && !sh.state.terminated && !sh.state.truncated;
+            sh.round_changed = rewrote_round ? 1 : 0;
+            sh.hist_start = rewrote_round
                                     ? 0
                                     : (sh.old_rstep >= kActionHistoryLength
                                                ? kActionHistoryLength - 1
@@ -1605,7 +1627,6 @@ void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig 
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
         (void)cudaFuncSetAttribute(fast_cold_warp_kernel<false>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetCacheConfig(self_play_cold_kernel, cudaFuncCachePreferL1);
         configured = true;
     }
     const unsigned int games = static_cast<unsigned int>(batch.games);

@@ -120,20 +120,44 @@ constexpr int kAhByteEnd = kAhByteBegin + static_cast<int>(sizeof(Observation::a
 constexpr int kAhWordBegin = kAhByteBegin / 4;
 constexpr int kAhWordEnd = kAhByteEnd / 4;
 
-// One seeded 4-byte word of `Observation`: byte-for-byte identical to "store 0
-// everywhere, then fill `discard_can_win` with -1", but as a single store. That
-// field is only 2-byte aligned, so at most one word on either edge of the range
-// is half sentinel and half zero. The halves are built little-endian, matching
-// the u16 sentinel fill the previous two-pass version performed.
-H3SIM_HD constexpr u32 obs_seed_word(int byte0) {
-    u32 word = 0U;
-    if (byte0 >= kDcwByteBegin && byte0 + 2 <= kDcwByteEnd) {
-        word |= 0x0000FFFFU;
+// Word indices of the seeded `Observation` regions. `discard_can_win` is only
+// 2-byte aligned, so the two words on its edges hold a single -1 sentinel half
+// each; every word strictly inside holds two.
+constexpr int kDcwWordLo = kDcwByteBegin / 4;
+constexpr int kDcwWordHi = (kDcwByteEnd - 1) / 4;
+constexpr int kMeldByteBegin = static_cast<int>(offsetof(Observation, melds));
+constexpr int kMeldWordBegin = kMeldByteBegin / 4;
+constexpr int kMeldWordEnd = (kMeldByteBegin + static_cast<int>(sizeof(Observation::melds))) / 4;
+static_assert(kMeldWordEnd == kAhWordBegin, "melds must end where action_history begins");
+static_assert(kMeldWordBegin * 4 == kMeldByteBegin, "melds must be 4-byte aligned");
+inline constexpr int kAhWords = kAhWordEnd - kAhWordBegin;
+
+// One seeded 4-byte word of `Observation`, byte-for-byte identical to "store 0
+// everywhere, then fill `discard_can_win` with -1", but as a single store.
+H3SIM_HD constexpr u32 obs_seed_word(int word) {
+    if (word < kDcwWordLo || word > kDcwWordHi) {
+        return 0U;
     }
-    if (byte0 + 2 >= kDcwByteBegin && byte0 + 4 <= kDcwByteEnd) {
-        word |= 0xFFFF0000U;
+    if (word == kDcwWordLo) {
+        return 0xFFFF0000U;
     }
-    return word;
+    if (word == kDcwWordHi) {
+        return 0x0000FFFFU;
+    }
+    return 0xFFFFFFFFU;
+}
+
+// The vector seed below hard-codes these three facts about the layout.
+static_assert(kDcwWordLo == 51 && kDcwWordHi == 340, "vector seed boundary words moved");
+static_assert(obs_seed_word(kDcwWordLo) == 0xFFFF0000U, "low edge sentinel changed");
+static_assert(obs_seed_word(kDcwWordHi) == 0x0000FFFFU, "high edge sentinel changed");
+static_assert(kObsU32s == 524 && kAhWordEnd == 503, "vector seed tail range moved");
+
+// Expands one nibble into four bytes holding 0x00/0x01, little-endian. The
+// multiplier scatters the four bits onto byte lanes 0..3 and the mask drops the
+// partial products, so this is one multiply plus one AND.
+H3SIM_HD __forceinline__ u32 spread_nibble(u32 nibble) {
+    return (nibble * 0x00204081U) & 0x01010101U;
 }
 
 // The single-pass seed is equivalent to the old three-pass version only if
@@ -182,18 +206,43 @@ __device__ __forceinline__ void merge_shanten_dp(const u8 a0[5], const u8 a1[5],
     }
 }
 
-__device__ __forceinline__ int combine_shanten_at_T(const u8 a0[5], const u8 a1[5], const u8 b0[5],
-                                                    const u8 b1[5], int target_sets) {
+template <int kTarget>
+__device__ __forceinline__ int combine_shanten_fixed(const u8 a0[5], const u8 a1[5],
+                                                     const u8 b0[5], const u8 b1[5]) {
     u32 best = 255U;
-    for (int k = 0; k <= target_sets; ++k) {
-        const u32 c1a = static_cast<u32>(a1[target_sets - k]) + static_cast<u32>(b0[k]);
-        const u32 c1b = static_cast<u32>(a0[target_sets - k]) + static_cast<u32>(b1[k]);
+#pragma unroll
+    for (int k = 0; k <= kTarget; ++k) {
+        const u32 c1a = static_cast<u32>(a1[kTarget - k]) + static_cast<u32>(b0[k]);
+        const u32 c1b = static_cast<u32>(a0[kTarget - k]) + static_cast<u32>(b1[k]);
         const u32 c1 = c1a < c1b ? c1a : c1b;
         if (c1 < best) {
             best = c1;
         }
     }
     return static_cast<int>(best);
+}
+
+// The combine index `target_sets` derives from the game's tile count, hence it
+// is warp-uniform: only one arm of this switch ever runs, and inside it every
+// `a0`/`a1`/`b0`/`b1` index is a compile-time constant. That is what keeps the
+// five-state DP rows in registers — with a runtime bound the compiler has to
+// build a select tree per access, which was the single largest cost in the
+// per-face pass.
+__device__ __forceinline__ int combine_shanten_at_T(const u8 a0[5], const u8 a1[5],
+                                                    const u8 b0[5], const u8 b1[5],
+                                                    int target_sets) {
+    switch (target_sets) {
+    case 0:
+        return combine_shanten_fixed<0>(a0, a1, b0, b1);
+    case 1:
+        return combine_shanten_fixed<1>(a0, a1, b0, b1);
+    case 2:
+        return combine_shanten_fixed<2>(a0, a1, b0, b1);
+    case 3:
+        return combine_shanten_fixed<3>(a0, a1, b0, b1);
+    default:
+        return combine_shanten_fixed<4>(a0, a1, b0, b1);
+    }
 }
 
 __device__ __forceinline__ void extract_obs_fast(const u32 *hw, const fast::ColdMeta &cm,
@@ -244,34 +293,47 @@ __device__ __forceinline__ void extract_obs_fast(const u32 *hw, const fast::Cold
 }
 
 // Seeds every byte of `Observation` — sentinels and struct padding included — in
-// a single pass over the staged buffer. `kSkipActionHistory` is set by the fast
-// loader, whose prefill/Step 3 pair writes all three channels for all
-// `kActionHistoryLength` steps (they split the steps at `rstep`), so seeding
-// that range here would only be overwritten before the writeback.
-template <bool kSkipActionHistory>
-__device__ __forceinline__ void zero_and_seed_obs(Observation &out, u32 *seen, const ObsView &v,
-                                                  int lane) {
-    auto *obs_u32 = reinterpret_cast<u32 *>(&out);
-    constexpr int kSeedEnd = kSkipActionHistory ? kAhWordBegin : kObsU32s;
-    for (int i = lane; i < kSeedEnd; i += 32) {
-        obs_u32[i] = obs_seed_word(4 * i);
-    }
-    if constexpr (kSkipActionHistory) {
-        for (int i = kAhWordEnd + lane; i < kObsU32s; i += 32) {
-            obs_u32[i] = obs_seed_word(4 * i);
+// a single pass over the staged buffer. `kBlockCoop` is set by the fast loader,
+// whose melds, action_history and seen counters are written by the
+// block-cooperative Step 1/Step 3 pair, so those ranges are skipped here: only
+// nothing-overwritten regions are seeded, which is what lets Step 2 and Step 3
+// run without a barrier between them.
+template <bool kBlockCoop>
+__device__ __forceinline__ void zero_and_seed_obs(Observation &out, u32 *seen, int lane) {
+    // 16-byte stores: the sentinel block is one contiguous run of 0xFFFFFFFF
+    // words, so the whole seed is three vector fills plus the two half-sentinel
+    // words on its edges instead of twelve 4-byte fills.
+    auto *vec = reinterpret_cast<uint4 *>(&out);
+    const uint4 zeros = make_uint4(0U, 0U, 0U, 0U);
+    const uint4 ones = make_uint4(~0U, ~0U, ~0U, ~0U);
+    u32 *const words = reinterpret_cast<u32 *>(&out);
+    if constexpr (kBlockCoop) {
+        // Words [0, 52): padding and the two closed faces of `can_win` are
+        // zero, and word 51 holds the first half-sentinel in its high half.
+        for (int i = lane; i < 13; i += 32) {
+            vec[i] = (i == 12) ? make_uint4(0U, 0U, 0U, 0xFFFF0000U) : zeros;
         }
-    }
-    for (int f = lane; f < kTileTypes; f += 32) {
-        seen[f] = static_cast<u32>(v.hand[f]);
-    }
-}
-
-__device__ __forceinline__ void prefill_action_history(Observation &out, int rstep, int lane) {
-    for (int s = lane; s < kActionHistoryLength; s += 32) {
-        if (s >= rstep) {
-            out.action_history[0][s] = static_cast<i8>(-1);
-            out.action_history[1][s] = static_cast<i8>(-1);
-            out.action_history[2][s] = static_cast<i8>(-1);
+        // Words [52, 340): wholly inside `discard_can_win`.
+        for (int i = lane; i < 72; i += 32) {
+            reinterpret_cast<uint4 *>(words + 52)[i] = ones;
+        }
+        if (lane == 0) {
+            words[340] = 0x0000FFFFU;
+        }
+        // Words [503, 524): the tail of the observation after `action_history`.
+        for (int i = lane; i < kObsU32s - kAhWordEnd; i += 32) {
+            words[kAhWordEnd + i] = 0U;
+        }
+    } else {
+        for (int i = lane; i < kObsU32s / 4; i += 32) {
+            vec[i] = (i == 12) ? make_uint4(0U, 0U, 0U, 0xFFFF0000U)
+                               : ((i == 85) ? make_uint4(0x0000FFFFU, 0U, 0U, 0U)
+                                            : ((i >= 13 && i <= 84) ? ones : zeros));
+        }
+        // The per-warp path has no Step 1, so its counters start here. The
+        // concealed hand is added once at the flush for both paths.
+        for (int f = lane; f < kTileTypes; f += 32) {
+            seen[f] = 0U;
         }
     }
 }
@@ -327,7 +389,11 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         const int tid = static_cast<int>(threadIdx.x);
         const int g_base = static_cast<int>(blockIdx.x) * kWarpsPerBlock;
 
-        // Step 1: eight-game coalesced `hot` staging into each warp's obs_bytes.
+        // Step 1: eight-game coalesced `hot` staging into each warp's obs_bytes,
+        // plus the two block-uniform fills Step 3 relies on: the `seen`
+        // counters (atomically bumped later) and the `action_history` -1
+        // sentinel (Step 3 overwrites the live steps). Both land before the
+        // barrier, so no later phase has to order them against Step 3.
         for (int idx = tid; idx < kWarpsPerBlock * fast::kHotWords;
              idx += static_cast<int>(kObsBlockThreads)) {
             const int g_off = idx & 7;
@@ -338,74 +404,90 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
                         loader.batch.hot[fast::aosoa_idx(g, fast::kHotWords, f)];
             }
         }
+        for (int idx = tid; idx < kWarpsPerBlock * kAhWords;
+             idx += static_cast<int>(kObsBlockThreads)) {
+            const int g_off = idx / kAhWords;
+            const int w = idx - g_off * kAhWords;
+            reinterpret_cast<u32 *>(ws_all[g_off].obs_bytes)[kAhWordBegin + w] = 0xFFFFFFFFU;
+        }
+        for (int idx = tid; idx < kWarpsPerBlock * kTileTypes;
+             idx += static_cast<int>(kObsBlockThreads)) {
+            const int g_off = idx / kTileTypes;
+            ws_all[g_off].s.seen[idx - g_off * kTileTypes] = 0U;
+        }
         __syncthreads();
 
-        // Step 2: per-warp view extraction from the staged words, then zero the
-        // Observation and seed the seen counters.
+        // Step 2: per-warp view extraction from the staged words, then the
+        // single-pass seed of everything Step 3 does not write.
         if (game < games) {
             extract_obs_fast(reinterpret_cast<const u32 *>(ws.obs_bytes), loader.batch.cold[game],
                              view, lane);
             __syncwarp();
-            zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, view, lane);
-            prefill_action_history(out, static_cast<int>(view.rstep), lane);
+            zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, lane);
+            __syncwarp();
         }
-        __syncthreads();
 
-        // Step 3: eight-game coalesced meld, river, and history streaming.
+        // Step 3: eight-game coalesced meld, river, and history streaming. The
+        // per-game scalars come from `batch.hot` again instead of the view:
+        // Step 2 zeroes `obs_bytes` and writes `view` concurrently, so reading
+        // either here would need a second `__syncthreads()`. These loads hit
+        // the line Step 1 already pulled.
         constexpr int kMeldSlots = kPlayers * kMaxMelds;
         constexpr int kRiverSlots = kPlayers * kMaxRiverTiles;
+        const u32 *H3SIM_RESTRICT hot = loader.batch.hot;
+        const int g_off_t = tid & 7;
+        const int li = tid >> 3;
 
-        if (tid < kWarpsPerBlock * kMeldSlots) {
-            const int g_off = tid & 7;
-            const int m_idx = tid >> 3;
-            const int g = g_base + g_off;
+        if (li < kMeldSlots) {
+            const int g = g_base + g_off_t;
             if (g < games) {
-                WarpScratch &ws_g = ws_all[g_off];
-                const u16 meld = loader.batch.melds[fast::aosoa_idx(g, kMeldSlots, m_idx)];
-                const int seat = m_idx >> 2;
-                const int mslot = m_idx & 3;
-                const int row = (seat - static_cast<int>(ws_g.view.cur) + kPlayers) & 3;
+                const u32 cw_word = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+                const int cur = static_cast<int>((cw_word >> 8U) & 3U);
+                WarpScratch &ws_g = ws_all[g_off_t];
+                const u16 meld = loader.batch.melds[fast::aosoa_idx(g, kMeldSlots, li)];
+                const int seat = li >> 2;
+                const int mslot = li & 3;
+                const int row = (seat - cur + kPlayers) & 3;
                 auto &out_g = *reinterpret_cast<Observation *>(ws_g.obs_bytes);
                 emit_meld(meld, row, mslot, out_g, ws_g.s.seen);
             }
         }
 
-        for (int idx = tid; idx < kWarpsPerBlock * kRiverSlots;
-             idx += static_cast<int>(kObsBlockThreads)) {
-            const int g_off = idx & 7;
-            const int r_idx = idx >> 3;
-            const int g = g_base + g_off;
-            const int p = r_idx / kMaxRiverTiles;
-            const int s = r_idx - p * kMaxRiverTiles;
-            if (g < games && s < static_cast<int>(ws_all[g_off].view.discard_counts[p])) {
-                const u16 entry = loader.batch.river[fast::aosoa_idx(g, kRiverSlots, r_idx)];
-                count_river_entry(entry, ws_all[g_off].s.seen);
+        {
+            const int g = g_base + g_off_t;
+            if (g < games) {
+                const u32 dm = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
+                for (int r_idx = li; r_idx < kRiverSlots; r_idx += 32) {
+                    const int p = r_idx / kMaxRiverTiles;
+                    const int s = r_idx - p * kMaxRiverTiles;
+                    if (s < static_cast<int>((dm >> static_cast<u32>(p * 5)) & 0x1FU)) {
+                        const u16 entry =
+                                loader.batch.river[fast::aosoa_idx(g, kRiverSlots, r_idx)];
+                        count_river_entry(entry, ws_all[g_off_t].s.seen);
+                    }
+                }
             }
         }
 
-        int max_rstep = 0;
-        for (int g_off = 0; g_off < kWarpsPerBlock; ++g_off) {
-            if (g_base + g_off < games) {
-                const int rstep = static_cast<int>(ws_all[g_off].view.rstep);
-                max_rstep = rstep > max_rstep ? rstep : max_rstep;
-            }
-        }
-        for (int idx = tid; idx < kWarpsPerBlock * max_rstep;
-             idx += static_cast<int>(kObsBlockThreads)) {
-            const int g_off = idx & 7;
-            const int step = idx >> 3;
-            const int g = g_base + g_off;
-            if (g < games && step < static_cast<int>(ws_all[g_off].view.rstep)) {
-                WarpScratch &ws_g = ws_all[g_off];
+        {
+            const int g = g_base + g_off_t;
+            if (g < games) {
+                const u32 f1 = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+                const u32 rp = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+                const int cur = static_cast<int>((f1 >> 8U) & 3U);
+                const int rstep = static_cast<int>((rp >> 16U) & 0xFFU);
+                WarpScratch &ws_g = ws_all[g_off_t];
                 auto &out_g = *reinterpret_cast<Observation *>(ws_g.obs_bytes);
-                const u16 h =
-                        loader.batch.history[fast::aosoa_idx(g, kActionHistoryLength, step)];
-                const int p = static_cast<int>((h >> 9U) & 3U);
-                const int tsumo = static_cast<int>((h >> 7U) & 3U) - 1;
-                out_g.action_history[0][step] = static_cast<i8>(
-                        (p - static_cast<int>(ws_g.view.cur) + kPlayers) & 3);
-                out_g.action_history[1][step] = static_cast<i8>(h & 0x7FU);
-                out_g.action_history[2][step] = static_cast<i8>(tsumo);
+                for (int step = li; step < rstep; step += 32) {
+                    const u16 h =
+                            loader.batch.history[fast::aosoa_idx(g, kActionHistoryLength, step)];
+                    const int p = static_cast<int>((h >> 9U) & 3U);
+                    const int tsumo = static_cast<int>((h >> 7U) & 3U) - 1;
+                    out_g.action_history[0][step] =
+                            static_cast<i8>((p - cur + kPlayers) & 3);
+                    out_g.action_history[1][step] = static_cast<i8>(h & 0x7FU);
+                    out_g.action_history[2][step] = static_cast<i8>(tsumo);
+                }
             }
         }
         __syncthreads();
@@ -421,7 +503,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         // `obs_bytes` and consumed before that buffer is zeroed below.
         loader.load_meta(game, view, reinterpret_cast<u32 *>(ws.obs_bytes), lane);
         __syncwarp();
-        zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, view, lane);
+        zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, lane);
         __syncwarp();
     }
 
@@ -457,10 +539,11 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         out.dora_indicators[lane] = view.dora[lane];
     }
 
+    if (lane < 3) {
+        out.is_red[lane * 9 + 4] = view.red[lane] > 0U ? 1U : 0U;
+    }
+
     if (lane == 0) {
-        out.is_red[4] = view.red[0] > 0U ? 1U : 0U;
-        out.is_red[13] = view.red[1] > 0U ? 1U : 0U;
-        out.is_red[22] = view.red[2] > 0U ? 1U : 0U;
         out.is_discard_node = is_discard_node ? 1U : 0U;
         const bool holds_draw =
                 (view.terminated == 0U) &&
@@ -486,7 +569,11 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
 
     // `discard_can_win` already holds its -1 sentinels from the single-pass
     // seed, so only the faces Phase 3c actually evaluates are written again.
-    __syncwarp();
+    // The fast path's Phase 0 already fenced its own scratch above and its
+    // Phase 2 writes only `seen`, so it needs no second warp fence here.
+    if constexpr (!Loader::kBlockCoop) {
+        __syncwarp();
+    }
 
     // Phase 2: stream melds, history, and river straight from the source into
     // the observation, accumulating `seen` with atomics on the fly.
@@ -503,10 +590,14 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
     }
 
     // Flush tiles_seen now: `ws.s.seen` is aliased with the Phase 3 scratch
-    // below, so it must be drained before the first write to `ws.s.p3`.
+    // below, so it must be drained before the first write to `ws.s.p3`. The
+    // fast path's counters start at zero (Step 1) and Step 3 adds only melds,
+    // river and dora, so the concealed hand is added here instead of being
+    // seeded before Step 3 could race it.
     __syncwarp();
     for (int f = lane; f < kTileTypes; f += 32) {
-        out.tiles_seen[f] = static_cast<i8>(ws.s.seen[f]);
+        out.tiles_seen[f] =
+                static_cast<i8>(ws.s.seen[f] + static_cast<u32>(view.hand[f]));
     }
     __syncwarp();
 
@@ -703,8 +794,28 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
                     }
                 }
             }
-            for (int w = 0; w < kTileTypes; ++w) {
-                out.discard_can_win[f][w] = static_cast<i8>((cw >> static_cast<u32>(w)) & 1ULL);
+            // `discard_can_win` rows are 34 bytes at face stride 34, so their
+            // base byte is 0-mod-4 for odd faces and 2-mod-4 for even ones.
+            // One uniform address expression covers both: a single `u16` at
+            // `row + head` (bytes 32..33 for odd faces, 0..1 for even) plus
+            // eight aligned `u32` stores for the other 32 bytes. That replaces
+            // 34 sub-word stores per evaluated face with nine, and the eight
+            // in-flight words of the ~14 active lanes land on distinct banks
+            // because the 34-byte stride advances 8.5 words at a time.
+            const int row_byte = kDcwByteBegin + f * kTileTypes;
+            const int head = (f & 1) != 0 ? 32 : 0;
+            const int body = (f & 1) != 0 ? 0 : 2;
+            u8 *const row = reinterpret_cast<u8 *>(&out) + row_byte;
+            *reinterpret_cast<u16 *>(row + head) = static_cast<u16>(
+                    ((cw >> static_cast<u32>(head)) & 1ULL) |
+                    (((cw >> static_cast<u32>(head + 1)) & 1ULL) << 8));
+            u32 *const row_words =
+                    reinterpret_cast<u32 *>(reinterpret_cast<u8 *>(&out) +
+                                            row_byte + body);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                row_words[i] = spread_nibble(
+                        static_cast<u32>((cw >> static_cast<u32>(body + 4 * i)) & 0xFULL));
             }
         }
     }
