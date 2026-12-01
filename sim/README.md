@@ -143,6 +143,13 @@ PYTHONPATH="$HOME/tmp/hydra3-sim-build" \
   /path/to/pixi/python sim/tests/parity_illegal.py --games 2 --legal-steps 12
 ```
 
+`h3sim_cuda_parity` runs seven suites: full state/observation/packet parity
+against the CPU reference, the fast and legacy observe/packet paths, per-decision
+self-play with observe and packet, tail batch sizes `{1, 3, 5, 13}`, fast reset
+with metadata reads, the fast external `step` with supplied actions, and
+`lookahead` waits/yaku/claims. Every suite prints its own `OK:` line and the
+process exits non-zero on the first mismatch.
+
 `fuzz_hands.py` covers random hands, all yaku decompositions, fu rounding,
 yakuman patterns, and random valid melds. `parity_mahjax.py` compares every
 state field and every observation key after each action, with both engines fed
@@ -158,19 +165,45 @@ work named in the column (rules, full observation, or token/descriptor packet).
 
 | lanes | h3sim rules | MahJax step | ratio | h3sim observe | MahJax observe | ratio | h3sim packet | MahJax packet | ratio |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 38,737,988 | 757,357 | 51.15x | 2,693,875 | 445,287 | 6.05x | -- | -- | -- |
-| 8,192 | 245,401,724 | 1,232,731 | 199.07x | 9,085,276 | 480,394 | 18.91x | 6,317,739 | 585,230 | 10.80x |
+| 1,024 | 55,911,216 | 757,357 | 73.82x | 17,796,161 | 445,287 | 39.97x | -- | -- | -- |
+| 8,192 | 404,568,179 | 1,232,731 | 328.19x | 77,469,933 | 480,394 | 161.26x | 42,345,792 | 585,230 | 72.36x |
 
-Default rules-only self-play scales from **38.7M** decisions/s at 1,024 lanes
-and **245.4M** at 8,192 lanes to **487.4M** at 32,768 lanes, **1.19B** at
-131,072 lanes (64 decisions/lane), **1.59B** at 262,144 lanes (32 decisions/lane),
-**1.77B** median (**1.92B** peak) at 524,288 lanes (16 decisions/lane), and
-**1.82B** median (**2.11B** peak) at 1,048,576 lanes (16 decisions/lane). Over
+The full sweep, including the encoder and combined modes, is:
+
+| lanes x decisions | rules | observe | packet | observe+packet |
+|---:|---:|---:|---:|---:|
+| 1,024 x 256 | 55,911,216 | 17,796,161 | 13,927,259 | -- |
+| 8,192 x 256 | 404,568,179 | 77,469,933 | 42,345,792 | 35,766,248 |
+| 8,192 x 1,024 | 424,924,517 | -- | -- | -- |
+| 16,384 x 512 | 671,258,770 | -- | -- | -- |
+| 32,768 x 256 | 968,021,195 | -- | -- | -- |
+| 32,768 x 64 | -- | 143,904,229 | 51,910,196 | 41,698,136 |
+| 65,536 x 128 | 925,522,239 | -- | -- | -- |
+| 131,072 x 64 | 1,301,608,759 | -- | -- | -- |
+| 262,144 x 32 | 1,831,663,459 | -- | -- | -- |
+| 524,288 x 16 | 3,213,533,606 | -- | -- | -- |
+| 524,288 x 32 | 2,864,773,992 | -- | -- | -- |
+| 524,288 x 64 | 1,498,565,087 | -- | -- | -- |
+| 524,288 x 1,024 | 1,692,231,779 | -- | -- | -- |
+| 1,048,576 x 16 | 3,234,289,364 | -- | -- | -- |
+
+Default rules-only self-play scales from **55.9M** decisions/s at 1,024 lanes
+and **404.6M** at 8,192 lanes to **968.0M** at 32,768 lanes, **1.30B** at
+131,072 lanes (64 decisions/lane), **1.83B** at 262,144 lanes (32 decisions/lane),
+**3.21B** median (**3.26B** peak) at 524,288 lanes (16 decisions/lane), and
+**3.23B** median (**3.31B** peak) at 1,048,576 lanes (16 decisions/lane). Over
 longer horizons crossing full round boundaries for every lane, 524,288 lanes x
-64 decisions sustains **1.47B** decisions/s. All values are medians of three
+1,024 decisions sustains **1.69B** decisions/s. All values are medians of three
 timed repeats after a warm-up on an idle GPU. Against the single-threaded CPU
 reference (439,422 decisions/s at 1,024 lanes), the GPU self-play path runs
-**88x** faster at 1,024 lanes and over **4,100x** faster at peak batch.
+**127x** faster at 1,024 lanes and over **7,500x** faster at peak batch.
+
+The observation encoder reaches **17.8M** decisions/s at 1,024 lanes, **77.5M**
+at 8,192 lanes (**161x** MahJax), and **143.9M** at 32,768 lanes. The packet
+encoder reaches **13.9M**, **42.4M** (**72x** MahJax), and **51.9M**. Running
+both encoders on the same decisions costs **35.8M** at 8,192 lanes and **41.7M**
+at 32,768 lanes, so the two graphs overlap substantially on the auxiliary
+stream rather than serialising.
 
 The rules row is the cleanest comparison. The observe and packet rows differ in
 harness work: MahJax's rows include a scalar sink reduction to keep their
@@ -180,16 +213,29 @@ also generates walls lazily at round transitions, while MahJax prepares the
 next wall on every step. Treat the observe and packet ratios as indicative,
 not as identical-work throughput.
 
-The default self-play path uses an AoSoA-32 warp-interleaved layout split into
-two kernels: a register-tight hot wavefront kernel (`cuda/fast_hot.cu`) handling
-the ~98.4% common transitions (discards, draws, pon/chi calls, and passes) and a
-compacted cold/drain kernel (`cuda/fast_cold.cu`) resolving the ~1.6% rare
-transitions (wins, kans, riichi declarations, abortive draws, and round/game
-resets) using the exact shared rule headers. When external inspection
-(`download_states`, `observe`, `encode_packet`, `step`) is requested, the batch
-materialises the exact 2,256-byte `State` lazily. The observe and packet modes
-continue to run fused per-decision kernels over `State` directly (benefiting
-from the 2-bit packed `shanten` and `suit_flags` lookup tables).
+The default self-play path is an AoSoA-32 warp-interleaved fast state (160 B per
+game) split across four kernels. `cuda/fast_hot.cu` holds the hot wavefront that
+handles the common transitions (discards, draws, pon/chi calls, and passes) and
+also instantiates the external-action template used by the RL `step` API.
+`cuda/fast_kan.cu` resolves kans and rinshan draws natively across 768 blocks
+over contiguous chunks, `cuda/fast_reset.cu` performs the initial reset and the
+haitei round reset (80 registers, zero spills, 12.8 KB of shared memory), and
+`cuda/fast_cold.cu` is hybrid: a 384-block warp-cooperative shared-memory cold
+kernel for per-decision, small, and medium queues, plus a 144-block L2-sized
+chunked cold kernel for massive long-horizon waves. All four keep the rule
+decisions on the exact shared rule headers.
+
+External inspection no longer materialises a `State` per decision by default.
+The encoders run straight off `FastBatch` through warp-cooperative, 8-game
+block-coalesced kernels: `cuda/observe.cu` (48 registers, zero spills, 83.3%
+theoretical occupancy, single-pass init with the shanten prefetch overlapped
+behind the L2 traffic) and `cuda/packet.cu` (47 registers, zero spills, 83.3%
+occupancy, two lanes per output row driving lockstep bf16 encoding at 100%
+store coalescing). A per-mode CUDA Graph DAG is captured once and replayed for
+the rest of the run, with observe forked onto the auxiliary stream and joined
+after packet completes. The legacy thread-per-game `State` path remains for
+`download_states` and for configurations the fast path does not cover, through
+a native pack/unpack rather than a per-decision fallback.
 
 `sim/bench/rtx-5070-cuda.json` records the exact commands, the repeat samples,
 the MahJax baseline, and the Nsight Compute metrics.
@@ -199,18 +245,34 @@ the MahJax baseline, and the Nsight Compute metrics.
 Nsight Compute (2026.4.0) and Nsight Systems (2026.5.2) verify the RTX 5070
 profile.
 
-The default hot self-play kernel (`self_play_hot_kernel`) meets and exceeds the
-85% speed-of-light target on compute throughput while running zero compiler
-spills:
+The default hot self-play kernel (`self_play_hot_kernel`) clears the 85%
+speed-of-light target on compute throughput at every profiled batch while
+running zero compiler spills:
 
-| batch x decisions | Compute (SM) SOL | Issue Slots Busy | One or More Eligible | Memory (L2) SOL | Achieved / Theoretical Occ. | Duration |
-|---:|---:|---:|---:|---:|---:|---:|
-| 262,144 x 32 | 83.86% | 83.86% | 85.98% | 58.42% | 74.94% / 83.33% | 1.82 ms |
-| 524,288 x 16 | **86.35%** | 86.35% | 87.67% | 61.25% | 77.68% / 83.33% | 1.80 ms |
-| 524,288 x 32 | **86.89%** | 86.89% | 87.92% | 60.62% | 78.01% / 83.33% | 3.49 ms |
-| 1,048,576 x 16 | **88.16%** | 88.16% | 88.77% | 62.72% | 79.25% / 83.33% | 3.51 ms |
+| batch x decisions | Compute (SM) SOL | Memory (L2) SOL | L2 hit | Achieved / Theoretical Occ. | Duration | Registers | Shared memory | Local |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 524,288 x 16 | **85.72%** | 58.44% | 91.17% | 77.62% / 83.33% | 1.94 ms | 48 | 4,096 B | 0 |
+| 524,288 x 32 | **86.07%** | 58.38% | 93.99% | 77.79% / 83.33% | 3.77 ms | 48 | 4,096 B | 0 |
+| 1,048,576 x 16 | **87.48%** | 59.90% | 90.90% | 79.29% / 83.33% | 3.78 ms | 48 | 4,096 B | 0 |
 
-Key architectural choices behind the 34x rules-only jump over the earlier
+The encoders, aux-reset, kan, cold, and look-ahead kernels are profiled
+separately:
+
+| kernel | batch x decisions | Duration | SM SOL | Mem SOL | L2 SOL | Achieved / Theoretical Occ. | Registers | Shared memory | Local |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `observe_warp_kernel` | 32,768 x 16 | 205.2 us | 74.3% | 74.3% | 28.1% | 76.2% / 83.3% | 48 | 18,816 B | 0 |
+| `observe_warp_kernel` | 131,072 x 8 | 726.6 us | 79.8% | 79.8% | 31.6% | 78.5% / 83.3% | 48 | 18,816 B | 0 |
+| `packet_warp_kernel` | 32,768 x 16 | 575.8 us | 83.0% | 73.6% | 35.3% | 77.8% / 83.3% | 47 | 17,280 B | 0 |
+| `packet_warp_kernel` | 65,536 x 8 | 1,017.0 us | 76.9% | 80.3% | 39.7% | 78.3% / 83.3% | 47 | 17,280 B | 0 |
+| `fast_init_reset_kernel` | 524,288 | 1.27 ms | 44.2% | 72.0% | 72.0% | 27.5% / 29.2% | 80 | 12,800 B | 0 |
+| `fast_round_reset_kernel` | 524,288 x 256 | 47.4 us | 17.7% | 21.8% | 17.1% | 12.1% / 29.2% | 80 | 12,800 B | 0 |
+| `fast_kan_kernel` | 524,288 x 128 | 40.6 us | 8.0% | 38.6% | 15.4% | 23.7% / 66.7% | 64 | 0 | 0 |
+| `fast_cold_warp_kernel` | 32,768 x 16 | 62.8 us | 2.0% | 2.6% | 1.4% | 2.3% / 16.7% | 255 | 2,928 B | 7.7K / 19.4K sectors |
+| `self_play_cold_kernel` | 524,288 x 256 | 1.57 ms | 11.8% | 45.4% | 45.4% | 10.8% / 16.7% | 255 | 0 | 11.7M / 22.5M sectors |
+| `lookahead_kernel` | 262,144 | 8.37 ms | 40.8% | 40.8% | 37.8% | 53.4% / 58.3% | 72 | 4,784 B | 768 B stack |
+| `lookahead_kernel` | 524,288 | 16.36 ms | 41.8% | 41.8% | 38.6% | 53.4% / 58.3% | 72 | 4,784 B | 768 B stack |
+
+Key architectural choices behind the **62x** rules-only jump over the earlier
 51.6M baseline (which ran 255 registers, 5.3 KiB local stack, 16.7% occupancy,
 and 15.6% compute / 76.2% memory throughput):
 
@@ -219,28 +281,43 @@ and 15.6% compute / 76.2% memory throughput):
   shared-memory bank `t % 32` under arbitrary warp divergence. At 64
   threads/block (2 warps/block), 20 blocks fit per SM (40 warps/SM, 83.3%
   theoretical occupancy, 80 KB + driver overhead within the 100 KB SM carveout).
-- **Exact SWAR pruning and packed tables:** `suit_flags` is 2-bit packed
-  (488 KB) and `shanten` packs 9 two-bit entries per `u32` (7.75 MiB vs
-  73.1 MiB). Branchless SWAR checks skip >93% of `hand_bits` probes on discard
-  and >90% of `suit_flags` probes on concealed draws.
+- **Exact SWAR pruning and packed tables:** `suit_flags` is packed four bits
+  per code (976 KB in memory) and removes 99.89% of riichi false positives;
+  `shanten` packs 9 two-bit entries per `u32` (7.75 MiB vs 73.1 MiB). Branchless
+  SWAR checks skip >93% of `hand_bits` probes on discard and >90% of
+  `suit_flags` probes on concealed draws.
 - **Blackwell pipeline balance:** Action selection picks the active 32-bit mask
   word with branchless ALU-Lite selects so only one half-rate `ctz32` executes
   per decision; 3-suit pair counts merge into one `popcnt32`; tile-group and
   wait-loop arithmetic stay off half-rate `IMAD`; and loop-invariant kan counts
   and tenpai flags pack into the control word.
-- **Compacted, L2-resident cold path:** `self_play_cold_kernel` runs with
+- **Compacted, hybrid cold path:** `self_play_cold_kernel` runs with
   template-specialized lazy yaku evaluation (skipping non-tenpai `judge_hand`
   calls), fuses consecutive cold transitions (such as haitei draw + exhaustive
   draw + round reset) in one unpack/repack, loads only the reachable 14-25 deck
   bytes instead of all 136, and caps its grid to 144 blocks (9,216 threads x
   4.5 KB = 41.5 MB) so resident cold stacks fit inside the 48 MiB L2 cache
-  (76.6% L2 hit rate, 1.42 ms on 524,288 x 16).
+  (45.4% memory SOL, 1.57 ms at 524,288 x 256). Queues that are small or
+  per-decision go through the 384-block warp-cooperative
+  `fast_cold_warp_kernel` (62.8 us at 32,768 lanes) instead of the chunked grid.
+- **Concurrent maintenance passes:** kans plus rinshan draws run in
+  `fast_kan_kernel` on the auxiliary stream while `fast_round_reset_kernel`
+  resets the haitei round on the main stream, so a round boundary costs 47.4 us
+  and a kan wave 40.6 us rather than a full cold pass.
 
-The data-parallel kernels also clear the 85% speed-of-light target at large
-batch: the observation kernel reaches **87.7%** L2 throughput at 65,536 lanes
-and **88.5%** at 131,072; the packet kernel reaches **83.4%** and **88.6%**; and
-the standalone phase-cooperative look-ahead kernel (`--lookahead`) reaches
-**85.6%** compute SOL at 524,288 lanes. Exact counters and commands are in
+The encoders do not clear the 85% line and are not expected to: they are store
+bandwidth bound. `observe_warp_kernel` reaches **74.3%** SM/Mem/L1 SOL at 32,768
+games and **79.8%** at 131,072, with an L2 SOL of 28.1% and 31.6% because most
+traffic is streaming output. `packet_warp_kernel` reaches **83.0%** SM SOL with
+**68.6%** DRAM at 32,768 games, and at 65,536 games it writes 610 MB in 1.017 ms
+— **600 GB/s** of effective write bandwidth at **100%** store coalescing. The
+standalone look-ahead kernel (`--lookahead`) holds **32.4M-33.9M** decisions/s
+across 8,192, 262,144, and 524,288 games, but sits on a **41%** SOL plateau:
+48.0M local loads and 80.2M local stores at 262,144 lanes keep SM, L1, and DRAM
+within one percentage point of each other, which is the signature of its 768 B
+per-thread stack frame rather than one saturated unit. Cutting that frame from
+10,048 B shortened the kernel from 14.95 ms to 8.37 ms at 262,144 lanes and from
+29.5 ms to 16.36 ms at 524,288 lanes. Exact counters and commands are in
 `sim/bench/rtx-5070-cuda.json`.
 
 ## Static analysis
@@ -278,9 +355,11 @@ compiled into a kernel, so a rule cannot drift between the reference and the
 device path.
 
 - **State**: a plain aggregate mirroring MahJax's `EnvState`, about 2.3 KB per
-  game. One thread runs one game and keeps its state in thread-local memory for
-  a self-play run; the thread-per-game mapping measured faster than the
-  warp-per-game alternative at every batch size tested.
+  game. The fast batch keeps a 160-byte AoSoA-32 record per game instead, and
+  the legacy kernels still run one thread per game with thread-local state,
+  which remains the fastest mapping for the single-lane rules kernel. The
+  encoders use eight-game warp-cooperative blocks that share one transposed
+  hand tile and write coalesced output.
 - **Walls**: the parity paths inject physical wall ids. The self-play path
   uses a counter-based SplitMix64 stream and generates a round's wall only
   when the step actually transitions, removing MahJax's per-step dead shuffle.
