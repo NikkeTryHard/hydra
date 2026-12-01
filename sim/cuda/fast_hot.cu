@@ -10,6 +10,7 @@
 //   keeps SASS compact to avoid L0 I-cache (`no_instruction`) stalls, and holds
 //   register usage to 48 regs with zero local spills (20 blocks/SM = 40 warps/SM
 //   = 83.3% theoretical occupancy, 2 warps/block for minimal intra-block tail).
+#include "fast_hand.hpp"
 #include "fast_state.hpp"
 
 #include <cuda_runtime.h>
@@ -18,22 +19,6 @@ namespace h3sim::fast {
 namespace {
 
 constexpr unsigned int kHotBlockThreads = 64;
-constexpr u64 kOrphanBitMask = (1ULL << 0) | (1ULL << 8) | (1ULL << 9) | (1ULL << 17) |
-                               (1ULL << 18) | (1ULL << 26) | (0x7FULL << 27);
-
-__device__ __forceinline__ int fast_tile_type(int face) {
-    return (face >= kTileTypes) ? ((face - kTileTypes) * 9 + 4) : face;
-}
-
-__device__ __forceinline__ int fast_tile_group(int type) {
-    // Exact floor(type / 9) for 0 <= type <= 33 on ALU Lite (avoids half-rate IMAD).
-    return (type >= 9 ? 1 : 0) + (type >= 18 ? 1 : 0) + (type >= 27 ? 1 : 0);
-}
-
-__device__ __forceinline__ bool fast_is_orphan(int type) {
-    return ((kOrphanBitMask >> static_cast<u32>(type)) & 1ULL) != 0ULL;
-}
-
 __device__ __forceinline__ u32 sh_folded_count(const u32 sh_h[16][kHotBlockThreads], int p,
                                                int tid, int type) {
     const int g = fast_tile_group(type);
@@ -78,209 +63,6 @@ __device__ __forceinline__ void sh_sub_face(u32 sh_h[16][kHotBlockThreads], int 
     if (face >= kTileTypes) {
         sh_h[12 + p][tid] &= ~(1U << static_cast<u32>(21 + (face - kTileTypes)));
     }
-}
-
-__device__ __forceinline__ bool ldg_hand_melds(const Tables &tables, int code) {
-    const u32 c = static_cast<u32>(code);
-    return ((__ldg(tables.hand_bits + (c >> 5U)) >> (c & 31U)) & 1U) != 0U;
-}
-
-__device__ __forceinline__ u8 ldg_suit_flags(const Tables &tables, int code) {
-    const u32 c = static_cast<u32>(code);
-    return static_cast<u8>((__ldg(tables.suit_flags + (c >> 2U)) >> ((c & 3U) * 2U)) & 3U);
-}
-
-__device__ __forceinline__ void build_discard_mask37(u32 hm, u32 hp, u32 hs, u32 hz, u32 &d0,
-                                                     u32 &d1) {
-    u32 bm = pack9_step3((hm | (hm >> 1U) | (hm >> 2U)) & 0x01249249U);
-    u32 bp = pack9_step3((hp | (hp >> 1U) | (hp >> 2U)) & 0x01249249U);
-    u32 bs = pack9_step3((hs | (hs >> 1U) | (hs >> 2U)) & 0x01249249U);
-    const u32 bz = pack7_step3((hz | (hz >> 1U) | (hz >> 2U)) & 0x00049249U);
-    const u32 cm = (((hz >> 21U) & 1U) & ((((hm >> 12U) & 7U) == 1U) ? 1U : 0U)) << 4U;
-    const u32 cp = (((hz >> 22U) & 1U) & ((((hp >> 12U) & 7U) == 1U) ? 1U : 0U)) << 4U;
-    const u32 cs = (((hz >> 23U) & 1U) & ((((hs >> 12U) & 7U) == 1U) ? 1U : 0U)) << 4U;
-    bm &= ~cm;
-    bp &= ~cp;
-    bs &= ~cs;
-    d0 = bm | (bp << 9U) | (bs << 18U) | ((bz & 0x1FU) << 27U);
-    d1 = (bz >> 5U) | (((hz >> 21U) & 7U) << 2U);
-}
-
-__device__ __forceinline__ void clear_type_from_mask37(int type, u32 &d0, u32 &d1) {
-    d0 &= (type < 32) ? ~(1U << static_cast<u32>(type)) : ~0U;
-    const u32 hi_bit = (type >= 32) ? (1U << static_cast<u32>(type - 32)) : 0U;
-    const u32 red_bit = (type == 4) ? (1U << 2U)
-                                    : ((type == 13) ? (1U << 3U) : ((type == 22) ? (1U << 4U) : 0U));
-    d1 &= ~(hi_bit | red_bit);
-}
-
-__device__ __forceinline__ void clear_face_from_mask37(int face, u32 &d0, u32 &d1) {
-    d0 &= (face < 32) ? ~(1U << static_cast<u32>(face)) : ~0U;
-    d1 &= (face >= 32) ? ~(1U << static_cast<u32>(face - 32)) : ~0U;
-}
-
-__device__ __forceinline__ u64 fast_can_win_slow(const Tables &tables, u32 hm, u32 hp, u32 hs, u32 hz,
-                                                 int base_heads, int bad_h, int pairs, u32 ok_mask) {
-    // ok_mask bits: 0..2 = known[0..2], 3..5 = known_val[0..2]
-    bool vm = ((ok_mask >> 3U) & 1U) != 0U;
-    bool vp = ((ok_mask >> 4U) & 1U) != 0U;
-    bool vs = ((ok_mask >> 5U) & 1U) != 0U;
-    if ((ok_mask & 1U) == 0U) {
-        vm = ldg_hand_melds(tables, suit_code_from_word(hm));
-    }
-    if ((ok_mask & 2U) == 0U) {
-        vp = ldg_hand_melds(tables, suit_code_from_word(hp));
-    }
-    if ((ok_mask & 4U) == 0U) {
-        vs = ldg_hand_melds(tables, suit_code_from_word(hs));
-    }
-
-    u64 out = 0ULL;
-    const int bad_s = (!vm ? 1 : 0) + (!vp ? 1 : 0) + (!vs ? 1 : 0);
-    if (bad_s + bad_h <= 1 && base_heads <= 2) {
-        if (bad_h == 0) {
-            #pragma unroll 1
-            for (int s = 0; s < 3; ++s) {
-                const bool other_ok = (s == 0) ? (vp && vs) : (s == 1) ? (vm && vs) : (vm && vp);
-                if (!other_ok) {
-                    continue;
-                }
-                const u32 w = (s == 0) ? hm : (s == 1) ? hp : hs;
-                const u32 rem = mod3_small(w >> 27U);
-                const u32 rem_next = (rem == 2U) ? 0U : (rem + 1U);
-                if (rem_next == 1U) {
-                    continue;
-                }
-                const int heads_after =
-                        base_heads - (rem == 2U ? 1 : 0) + (rem_next == 2U ? 1 : 0);
-                if (heads_after != 1) {
-                    continue;
-                }
-                const int bc = suit_code_from_word(w);
-                u32 p5 = 1U;
-                #pragma unroll 1
-                for (int r = 8; r >= 0; --r) {
-                    if (((w >> static_cast<u32>(r * 3)) & 7U) < 4U &&
-                        ldg_hand_melds(tables, bc + static_cast<int>(p5))) {
-                        out |= 1ULL << static_cast<u32>(s * 9 + r);
-                    }
-                    p5 += p5 << 2U;
-                }
-            }
-        }
-        if (bad_s == 0) {
-            const u32 hb0 = hz & 0x00049249U;
-            const u32 hb1 = (hz >> 1U) & 0x00049249U;
-            const u32 hb2 = (hz >> 2U) & 0x00049249U;
-            if (bad_h == 1 && base_heads == 0) {
-                const u32 single_h = hb0 & ~hb1 & ~hb2;
-                if (single_h != 0U) {
-                    out |= static_cast<u64>(pack7_step3(single_h)) << 27U;
-                }
-            } else if (bad_h == 0 && base_heads == 2) {
-                out |= static_cast<u64>(pack7_step3(hb1 & ~hb0)) << 27U;
-            }
-        }
-    }
-
-    if (pairs == 6) {
-        const u32 s_m = pack9_step3((hm & ~(hm >> 1U) & ~(hm >> 2U)) & 0x01249249U);
-        const u32 s_p = pack9_step3((hp & ~(hp >> 1U) & ~(hp >> 2U)) & 0x01249249U);
-        const u32 s_s = pack9_step3((hs & ~(hs >> 1U) & ~(hs >> 2U)) & 0x01249249U);
-        const u32 s_z = pack7_step3((hz & ~(hz >> 1U) & ~(hz >> 2U)) & 0x00049249U);
-        out |= static_cast<u64>(s_m) | (static_cast<u64>(s_p) << 9U) |
-               (static_cast<u64>(s_s) << 18U) | (static_cast<u64>(s_z) << 27U);
-    }
-
-    return out;
-}
-
-__device__ __forceinline__ u64 fast_can_win_mask(const Tables &tables, u32 hm, u32 hp, u32 hs,
-                                                 u32 hz) {
-    const u32 hb0 = hz & 0x00049249U;
-    const u32 hb1 = (hz >> 1U) & 0x00049249U;
-    const u32 hb2 = (hz >> 2U) & 0x00049249U;
-    const int bad_h = popcnt32((hb0 & ~hb1) | hb2);
-    const int h_heads = popcnt32(hb1 & ~hb0);
-
-    const u32 rm = mod3_small(hm >> 27U);
-    const u32 rp = mod3_small(hp >> 27U);
-    const u32 rs = mod3_small(hs >> 27U);
-    const int base_heads = h_heads + (rm == 2U ? 1 : 0) + (rp == 2U ? 1 : 0) + (rs == 2U ? 1 : 0);
-
-    bool vm = false;
-    bool vp = false;
-    bool vs = false;
-    const bool km = fast_suit_melds_known(hm, vm);
-    const bool kp = fast_suit_melds_known(hp, vp);
-    const bool ks = fast_suit_melds_known(hs, vs);
-    const int guar_bad =
-            bad_h + ((km && !vm) ? 1 : 0) + ((kp && !vp) ? 1 : 0) + ((ks && !vs) ? 1 : 0);
-
-    const u32 suit_pairs = ((~hm & (hm >> 1U)) & 0x01249249U) |
-                           (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) |
-                           (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
-    const int pairs = h_heads + popcnt32(suit_pairs);
-
-    if ((guar_bad > 1 || base_heads > 2) && pairs < 6) {
-        return 0ULL;
-    }
-    const u32 ok_mask = (km ? 1U : 0U) | (kp ? 2U : 0U) | (ks ? 4U : 0U) | (vm ? 8U : 0U) |
-                        (vp ? 16U : 0U) | (vs ? 32U : 0U);
-    return fast_can_win_slow(tables, hm, hp, hs, hz, base_heads, bad_h, pairs, ok_mask);
-}
-
-__device__ __forceinline__ bool fast_prove_not_riichi(const Tables &tables, u32 hm, u32 hp, u32 hs,
-                                                      u32 hz) {
-    const u32 hb0 = hz & 0x00049249U;
-    const u32 hb1 = (hz >> 1U) & 0x00049249U;
-    const u32 hb2 = (hz >> 2U) & 0x00049249U;
-    const int bad_h = popcnt32((hb0 & ~hb1) | hb2);
-    const int h_pairs = popcnt32(hb1 & ~hb0);
-
-    const u32 suit_pairs = ((~hm & (hm >> 1U)) & 0x01249249U) |
-                           (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) |
-                           (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
-    const int pairs = h_pairs + popcnt32(suit_pairs);
-    if (pairs >= 5) {
-        return false;
-    }
-
-    const int simple_sum =
-            static_cast<int>((hm >> 27U) - (hm & 7U) - ((hm >> 24U) & 7U) + (hp >> 27U) -
-                             (hp & 7U) - ((hp >> 24U) & 7U) + (hs >> 27U) - (hs & 7U) -
-                             ((hs >> 24U) & 7U));
-    if (simple_sum <= 1) {
-        return false;
-    }
-
-    const int base_pairs = h_pairs + (mod3_small(hm >> 27U) == 2U ? 1 : 0) +
-                           (mod3_small(hp >> 27U) == 2U ? 1 : 0) +
-                           (mod3_small(hs >> 27U) == 2U ? 1 : 0);
-    if (base_pairs >= 3) {
-        return true;
-    }
-
-    bool vm = false;
-    bool vp = false;
-    bool vs = false;
-    const bool km = fast_suit_melds_known(hm, vm);
-    const bool kp = fast_suit_melds_known(hp, vp);
-    const bool ks = fast_suit_melds_known(hs, vs);
-    int incomp = bad_h + ((km && !vm) ? 1 : 0) + ((kp && !vp) ? 1 : 0) + ((ks && !vs) ? 1 : 0);
-    if (incomp >= 3) {
-        return true;
-    }
-    if (!km && (ldg_suit_flags(tables, suit_code_from_word(hm)) & kSuitComplete) == 0U) {
-        ++incomp;
-    }
-    if (!kp && (ldg_suit_flags(tables, suit_code_from_word(hp)) & kSuitComplete) == 0U) {
-        ++incomp;
-    }
-    if (!ks && (ldg_suit_flags(tables, suit_code_from_word(hs)) & kSuitComplete) == 0U) {
-        ++incomp;
-    }
-    return incomp >= 3;
 }
 
 __device__ __forceinline__ bool chi_has_legal_discard(const u32 sh_h[16][kHotBlockThreads], int p,
@@ -385,9 +167,15 @@ __device__ __forceinline__ void write_pmask_row(const DeviceBatch &batch, int la
     row[64] = m2;
 }
 
+// `kExternalAction` selects the externally driven one-step variant used by
+// `CudaBatch::step`: one supplied action per lane, no policy RNG, and every
+// rare transition forwarded to the cold kernel with the same action so the
+// reference rules decide it. The `<false>` instantiation is the self-play
+// kernel and keeps its 48-register, zero-spill code generation.
+template <bool kExternalAction>
 __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
         DeviceBatch batch, Tables tables, int target_decisions, int burst_limit, u64 base_seed,
-        int init_rng) {
+        int init_rng, const i32 *H3SIM_RESTRICT ext_actions) {
     const int tid = static_cast<int>(threadIdx.x);
     const int lane32 = tid & 31;
     const int lane = static_cast<int>(blockIdx.x * kHotBlockThreads) + tid;
@@ -400,15 +188,22 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                                        static_cast<u32>(lane32));
     auto hot_at = [hot_lane](int f) -> u32 & { return hot_lane[static_cast<u32>(f) << 5U]; };
 
-    const u32 init_dec =
-            (!in_bounds) ? static_cast<u32>(target_decisions)
-                         : ((init_rng != 0) ? 0U : hot_at(kDecDone));
-    const bool active_lane = in_bounds && (static_cast<int>(init_dec) < target_decisions);
+    bool rel_mode = false;
+    if constexpr (kExternalAction) {
+        rel_mode = true;
+    } else {
+        rel_mode = (target_decisions < 0);
+    }
+    const u32 init_dec = (!in_bounds) ? 0U : ((init_rng != 0) ? 0U : hot_at(kDecDone));
+    const bool active_lane =
+            in_bounds && (rel_mode || static_cast<int>(init_dec) < target_decisions);
     if (__ballot_sync(0xFFFFFFFFU, active_lane) == 0U) {
         return;
     }
     bool needs_cold = false;
+    bool needs_reset = false;
     bool still_unfinished = false;
+    bool needs_kan = false;
     if (active_lane) {
 
     #pragma unroll 1
@@ -426,9 +221,12 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     // bits 24..30 = (cold_action + 1) & 0x7F (0..87)
     // bit  31     = kan_dora_pending (n_kan_doras < total_n_kan, loop-invariant)
     const int rem_target = target_decisions - static_cast<int>(init_dec);
-    int max_steps = (rem_target < burst_limit) ? rem_target : burst_limit;
+    int max_steps = rel_mode ? burst_limit : ((rem_target < burst_limit) ? rem_target : burst_limit);
     if (max_steps > 255) {
         max_steps = 255;
+    }
+    if constexpr (kExternalAction) {
+        max_steps = 1;
     }
     const u32 init_ca = hot_at(kColdAction);
     u32 hi_yaku = hi_init;
@@ -449,10 +247,14 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     u32 ctrl = (static_cast<u32>(max_steps) << 8U) | (init_ca & 0x000F0000U) | init_kan_flags;
 
     WallRng rng;
-    if (init_rng != 0) {
-        rng.state = lane_seed(base_seed, lane) ^ 0xC0FFEE123456789ULL;
+    if constexpr (kExternalAction) {
+        (void)rng; // External actions never read or advance the policy RNG.
     } else {
-        rng.state = static_cast<u64>(hot_at(kRngLo)) | (static_cast<u64>(hot_at(kRngHi)) << 32U);
+        if (init_rng != 0) {
+            rng.state = lane_seed(base_seed, lane) ^ 0xC0FFEE123456789ULL;
+        } else {
+            rng.state = static_cast<u64>(hot_at(kRngLo)) | (static_cast<u64>(hot_at(kRngHi)) << 32U);
+        }
     }
 
     auto cw_has_bit = [&](int p, int tile_type) -> bool {
@@ -489,7 +291,24 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
             break;
         }
 
-        const int action = choose_action_bitmask(m0, m1, m2, rng);
+        int action;
+        if constexpr (kExternalAction) {
+            action = ext_actions[lane];
+            // Terminated/truncated lanes broke out above and reach the cold
+            // kernel, which resets the round first and applies this action after.
+            const bool in_range = (action >= 0) && (action < kMaxActions);
+            const u32 mask_w = (action < 32) ? m0 : ((action < 64) ? m1 : m2);
+            const bool is_legal =
+                    in_range && (((mask_w >> static_cast<u32>(action & 31)) & 1U) != 0U);
+            if (!is_legal) {
+                // Illegal actions still have rules-visible consequences (the
+                // 3/-1 penalty), so the reference cold path applies them.
+                set_cold(kColdFullStep, -1);
+                break;
+            }
+        } else {
+            action = choose_action_bitmask(m0, m1, m2, rng);
+        }
 
         const bool is_discard = (action < kTileTypesWithRed) || (action == kActionTsumogiri);
         const bool is_pon = (action == kActionPon) || (action == kActionPonRed);
@@ -497,7 +316,19 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
         const bool is_pass = (action == kActionPass);
 
         if (!is_discard && !is_pon && !is_chi && !is_pass) {
-            set_cold(kColdFullStep, action);
+            const bool is_kan =
+                    ((action >= kTileTypesWithRed && action < kActionTsumogiri) ||
+                     action == kActionOpenKan);
+            const bool can_kan_now = ((ctrl >> 23U) & 1U) != 0U;
+            const int next_kan = static_cast<int>(static_cast<i8>(rpack & 0xFFU));
+            const int last_kan = static_cast<int>(static_cast<i8>((rpack >> 8U) & 0xFFU));
+            if (is_kan && can_kan_now && (((flags0 >> 4U) & 0xFU) == 0U) &&
+                (((rpack >> 16U) & 0xFFU) < static_cast<u32>(kActionHistoryLength - 1)) &&
+                (((flags1 >> 30U) & 1U) == 0U) && next_kan >= last_kan) {
+                set_cold(kColdKan, action);
+            } else {
+                set_cold(kColdFullStep, action);
+            }
             break;
         }
 
@@ -507,9 +338,69 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
         const int last_deck_ix = static_cast<int>(static_cast<i8>((rpack >> 8U) & 0xFFU));
         const u32 round_step = (rpack >> 16U) & 0xFFU;
 
-        if (((flags0 >> 4U) & 0xFU) != 0U || kan_dora_pending ||
-            ((flags1 >> 29U) & 3U) != 0U || next_deck_ix <= last_deck_ix ||
+        if (((flags0 >> 4U) & 0xFU) != 0U ||
             round_step >= static_cast<u32>(kActionHistoryLength - 1)) {
+            set_cold(kColdFullStep, action);
+            break;
+        }
+        const bool after_kan = ((flags1 >> 29U) & 1U) != 0U;
+        if ((kan_dora_pending || after_kan) &&
+            (!can_kan || next_deck_ix < last_deck_ix ||
+             ((flags1 >> 30U) & 1U) != 0U)) {
+            set_cold(kColdFullStep, action);
+            break;
+        }
+        if (next_deck_ix < last_deck_ix) {
+            const int cur_h = static_cast<int>((flags1 >> 8U) & 3U);
+            const u32 dcnt_h = (dmeta >> static_cast<u32>(cur_h * 5)) & 0x1FU;
+            const bool haitei_discard = (action < kTileTypesWithRed) || (action == kActionTsumogiri);
+            if (!haitei_discard || ((flags1 >> 30U) & 1U) == 0U ||
+                dcnt_h >= static_cast<u32>(kMaxRiverTiles)) {
+                set_cold(kColdFullStep, action);
+                break;
+            }
+            const int tile_h = (action == kActionTsumogiri)
+                                       ? (static_cast<int>((flags1 >> 15U) & 0x3FU) - 1)
+                                       : action;
+            const int ttype_h = fast_tile_type(tile_h);
+            bool ron_possible = false;
+            for (int p = 0; p < 4; ++p) {
+                if (p != cur_h && cw_has_bit(p, ttype_h)) {
+                    const bool opp_fur =
+                            (((flags0 >> static_cast<u32>(16 + p)) |
+                              (flags0 >> static_cast<u32>(20 + p))) & 1U) != 0U;
+                    if (!opp_fur) {
+                        ron_possible = true;
+                    }
+                }
+            }
+            const u32 rem_nag = (flags1 & 0xFU) &
+                                ~((!fast_is_orphan(ttype_h)) ? (1U << static_cast<u32>(cur_h)) : 0U);
+            if (ron_possible || rem_nag != 0U) {
+                set_cold(kColdFullStep, action);
+                break;
+            }
+            sh_sub_face(sh_h, cur_h, tid, tile_h, 1);
+            const bool kok_h = (((sh_h[cur_h][tid] | sh_h[4 + cur_h][tid] |
+                                  sh_h[8 + cur_h][tid]) & 0x00FFFFF8U) == 0U) &&
+                               (((sh_h[12 + cur_h][tid] >> 24U) & 7U) == 0U);
+            const u64 cw_post =
+                    kok_h ? 0ULL
+                          : fast_can_win_mask(tables, sh_h[cur_h][tid], sh_h[4 + cur_h][tid],
+                                              sh_h[8 + cur_h][tid], sh_h[12 + cur_h][tid]);
+            sh_add_face(sh_h, cur_h, tid, tile_h, 1);
+            if (kok_h) {
+                set_cold(kColdFullStep, action);
+                break;
+            }
+            const u32 old_tb = (ctrl >> 16U) & 0xFU;
+            const u32 new_tb = (old_tb & ~(1U << static_cast<u32>(cur_h))) |
+                               ((cw_post != 0ULL) ? (1U << static_cast<u32>(cur_h)) : 0U);
+            ctrl = (ctrl & ~0x000F0000U) | (new_tb << 16U);
+            set_cold(kColdWallEmpty, action);
+            break;
+        }
+        if (((flags1 >> 30U) & 1U) != 0U) {
             set_cold(kColdFullStep, action);
             break;
         }
@@ -545,13 +436,21 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
             const u64 cw_cur = kok_cand ? 0ULL : fast_can_win_mask(tables, hm_a, hp_a, hs_a, hz_a);
 
             const int left = (cur + 1) & 3;
+            u32 fur_pass_mask = 0U;
             bool yaku_hit = false;
             if ((ctrl & 0x000F0000U) != 0U) {
                 const int ntype = fast_tile_type(next_tile);
                 yaku_hit = cw_has_bit(left, ntype);
                 for (int p = 0; p < 4; ++p) {
                     if (p != cur && cw_has_bit(p, ttype)) {
-                        yaku_hit = true;
+                        const bool opp_fur =
+                                (((flags0 >> static_cast<u32>(16 + p)) |
+                                  (flags0 >> static_cast<u32>(20 + p))) & 1U) != 0U;
+                        if (!opp_fur) {
+                            yaku_hit = true;
+                        } else {
+                            fur_pass_mask |= 1U << static_cast<u32>(20 + p);
+                        }
                     }
                 }
             }
@@ -560,6 +459,23 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                 set_cold(kColdFullStep, action);
                 break;
             }
+            if (after_kan || kan_dora_pending) {
+                if (kan_dora_pending) {
+                    const u32 nkd = (rpack >> 24U) & 7U;
+                    const u32 k = nkd + 1U;
+                    rpack = (rpack & ~(7U << 24U)) | (k << 24U);
+                    if (k < static_cast<u32>(kMaxDoraIndicators)) {
+                        const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(k);
+                        batch.cold[lane].dora_indicators[k] = static_cast<i8>(
+                                __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix)));
+                        batch.cold[lane].ura_dora_indicators[k] = static_cast<i8>(
+                                __ldg(batch.deck + aosoa_idx(lane, kPhysicalTiles, dora_ix - 1)));
+                    }
+                    ctrl &= ~(1U << 31U);
+                }
+                flags1 &= ~(1U << 29U);
+            }
+            flags0 |= fur_pass_mask;
 
             batch.history[aosoa_idx(lane, kActionHistoryLength, static_cast<int>(round_step))] =
                     pack_history_entry(cur, tile, is_tsumogiri ? 1 : 0);
@@ -782,6 +698,7 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
             const int draw_p = static_cast<int>((flags1 >> 8U) & 3U);
             const u32 riichi_bits = flags0 & 0xFU;
             const bool is_riichi = ((riichi_bits >> static_cast<u32>(draw_p)) & 1U) != 0U;
+            const bool drawing_haitei = (next_deck_ix == last_deck_ix);
             const int new_tile =
                     (drawn_tile >= 0)
                             ? drawn_tile
@@ -811,11 +728,14 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
             }
 
             if (is_riichi) {
-                if (sh_folded_count(sh_h, draw_p, tid, new_type) == 3U && can_kan) {
+                if (!drawing_haitei && sh_folded_count(sh_h, draw_p, tid, new_type) == 3U && can_kan) {
                     set_cold(kColdAdvanceOnly, -1);
                     break;
                 }
                 sh_add_face(sh_h, draw_p, tid, new_tile, 1);
+                if (drawing_haitei) {
+                    flags1 |= 1U << 30U;
+                }
                 rpack = (rpack & ~0xFFU) | static_cast<u32>(static_cast<u8>(next_deck_ix - 1));
                 flags1 = (flags1 & ~(0x3FU << 15U)) | (static_cast<u32>(new_tile + 1) << 15U);
                 flags1 &= ~(1U << 27U);
@@ -851,7 +771,7 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                 clear_face_from_mask37(new_tile, nm0, nm1);
             }
 
-            if (can_kan) {
+            if (can_kan && !drawing_haitei) {
                 const u32 km = pack9_step3((hm >> 2U) & 0x01249249U);
                 const u32 kp = pack9_step3((hp >> 2U) & 0x01249249U);
                 const u32 ks = pack9_step3((hs >> 2U) & 0x01249249U);
@@ -889,6 +809,9 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
             rpack = (rpack & ~0xFFU) | static_cast<u32>(static_cast<u8>(next_deck_ix - 1));
             flags1 = (flags1 & ~(0x3FU << 15U)) | (static_cast<u32>(new_tile + 1) << 15U);
             flags1 &= ~(1U << 27U);
+            if (drawing_haitei) {
+                flags1 |= 1U << 30U;
+            }
             m0 = nm0;
             m1 = nm1;
             m2 = nm2;
@@ -918,8 +841,10 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     hot_at(kFlags1) = flags1;
     hot_at(kRoundPack) = rpack;
     hot_at(kDiscAndMeta) = dmeta;
-    hot_at(kRngLo) = static_cast<u32>(rng.state);
-    hot_at(kRngHi) = static_cast<u32>(rng.state >> 32U);
+    if constexpr (!kExternalAction) {
+        hot_at(kRngLo) = static_cast<u32>(rng.state);
+        hot_at(kRngHi) = static_cast<u32>(rng.state >> 32U);
+    }
     const u32 step_delta = steps + (cold_mode == kColdAdvanceOnly ? 1U : 0U);
     if (step_delta != 0U) {
         hot_at(kStepCount) = hot_at(kStepCount) + step_delta;
@@ -929,9 +854,17 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     const u32 rew_zero_bit = (step_delta != 0U) ? 0x100U : (prev_ca & 0x100U);
     hot_at(kColdAction) = cold_act_p1 | rew_zero_bit | (ctrl & 0x000F0000U);
 
-    needs_cold = (cold_mode != kColdNone);
-    still_unfinished =
-            (static_cast<int>(dec_done) + (needs_cold ? 1 : 0)) < target_decisions;
+    needs_kan = (cold_mode == kColdKan);
+    needs_reset = (cold_mode == kColdWallEmpty);
+    needs_cold = (cold_mode != kColdNone) && !needs_reset && !needs_kan;
+    if constexpr (kExternalAction) {
+        // A one-step call is done after this decision; nothing is left pending.
+        still_unfinished = false;
+    } else {
+        still_unfinished = !rel_mode &&
+                           ((static_cast<int>(dec_done) + ((cold_mode != kColdNone) ? 1 : 0)) <
+                            target_decisions);
+    }
         } // if (active_lane)
 
         const u32 cmask = __ballot_sync(0xFFFFFFFFU, needs_cold);
@@ -947,6 +880,32 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                 batch.cold_queue[base + static_cast<u32>(__popc(cmask & lt))] = lane;
             }
         }
+        const u32 rmask = __ballot_sync(0xFFFFFFFFU, needs_reset);
+        if (rmask != 0U) {
+            u32 base = 0U;
+            const int leader = __ffs(static_cast<int>(rmask)) - 1;
+            if (lane32 == leader) {
+                base = atomicAdd(batch.reset_count, static_cast<u32>(__popc(rmask)));
+            }
+            base = __shfl_sync(0xFFFFFFFFU, base, leader);
+            if (needs_reset) {
+                const u32 lt = (1U << static_cast<u32>(lane32)) - 1U;
+                batch.reset_queue[base + static_cast<u32>(__popc(rmask & lt))] = lane;
+            }
+        }
+        const u32 kmask = __ballot_sync(0xFFFFFFFFU, needs_kan);
+        if (kmask != 0U) {
+            u32 base = 0U;
+            const int leader = __ffs(static_cast<int>(kmask)) - 1;
+            if (lane32 == leader) {
+                base = atomicAdd(batch.kan_count, static_cast<u32>(__popc(kmask)));
+            }
+            base = __shfl_sync(0xFFFFFFFFU, base, leader);
+            if (needs_kan) {
+                const u32 lt = (1U << static_cast<u32>(lane32)) - 1U;
+                batch.kan_queue[base + static_cast<u32>(__popc(kmask & lt))] = lane;
+            }
+        }
         if (__ballot_sync(0xFFFFFFFFU, still_unfinished) != 0U && lane32 == 0) {
             atomicAdd(batch.unfinished, 1U);
         }
@@ -958,14 +917,32 @@ void launch_fast_hot_burst(DeviceBatch batch, Tables tables, int target_decision
                            u64 base_seed, bool init_rng, cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        (void)cudaFuncSetAttribute(self_play_hot_kernel,
+        (void)cudaFuncSetAttribute(self_play_hot_kernel<false>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         configured = true;
     }
     const unsigned int blocks =
             (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
-    self_play_hot_kernel<<<blocks, kHotBlockThreads, 0, stream>>>(
-            batch, tables, target_decisions, burst_limit, base_seed, init_rng ? 1 : 0);
+    self_play_hot_kernel<false><<<blocks, kHotBlockThreads, 0, stream>>>(
+            batch, tables, target_decisions, burst_limit, base_seed, init_rng ? 1 : 0, nullptr);
+}
+
+void launch_fast_hot_external_step(DeviceBatch batch, Tables tables, const i32 *actions,
+                                   cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(self_play_hot_kernel<true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        configured = true;
+    }
+    const unsigned int blocks =
+            (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
+    if (blocks == 0U) {
+        return;
+    }
+    // Relative target (-1) with a burst of one: exactly one supplied action.
+    self_play_hot_kernel<true><<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL,
+                                                                      0, actions);
 }
 
 } // namespace h3sim::fast

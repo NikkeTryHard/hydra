@@ -95,7 +95,7 @@ H3SIM_HD inline ActionKind action_kind(int action) {
     case kActionDummy:
         return ActionKind::kDummy;
     default:
-        return ActionKind::kDiscard;
+        return ActionKind::kDummy;
     }
 }
 

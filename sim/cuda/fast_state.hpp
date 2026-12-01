@@ -104,6 +104,8 @@ enum ColdMode : u32 {
     kColdFullStep = 1U,
     kColdAdvanceOnly = 2U,
     kColdResetOnly = 3U,
+    kColdWallEmpty = 4U,
+    kColdKan = 5U,
 };
 
 // Cold metadata per game: never read or written by the hot fast-path kernel.
@@ -138,6 +140,10 @@ struct DeviceBatch {
     ColdMeta *H3SIM_RESTRICT cold;  // [games]
     int *H3SIM_RESTRICT cold_queue; // [games]
     u32 *H3SIM_RESTRICT cold_count; // [1]
+    int *H3SIM_RESTRICT reset_queue; // [games]
+    u32 *H3SIM_RESTRICT reset_count; // [1]
+    int *H3SIM_RESTRICT kan_queue;  // [games]
+    u32 *H3SIM_RESTRICT kan_count;  // [1]
     u32 *H3SIM_RESTRICT unfinished; // [1]
     u32 *H3SIM_RESTRICT next_warp;  // [1] persistent warp work counter
     int games;
@@ -287,9 +293,17 @@ H3SIM_HD H3SIM_INLINE void set_claim(u32 &claim_lo, u32 &claim_hi, int p, u32 va
     }
 }
 
-// Launch entry points implemented in fast_hot.cu and fast_cold.cu.
+// Native zero-spill round reset for haitei discards; queued by the hot kernel.
+void launch_fast_round_reset(DeviceBatch batch, Tables tables, u64 base_seed, cudaStream_t stream);
+void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream);
 void launch_fast_reset(DeviceBatch batch, u64 base_seed, Tables tables, const EngineConfig &config,
                        cudaStream_t stream);
+// Native zero-spill initial reset; lanes it cannot prove safe are bounced into
+// the cold queue and resolved by `launch_fast_reset_fallback`.
+void launch_fast_init_reset(DeviceBatch batch, Tables tables, u64 base_seed, i8 round_limit,
+                            cudaStream_t stream);
+void launch_fast_reset_fallback(DeviceBatch batch, u64 base_seed, Tables tables,
+                                const EngineConfig &config, cudaStream_t stream);
 void launch_pack_states(const State *states, const u32 *deals, u64 base_seed, DeviceBatch batch,
                         cudaStream_t stream);
 void launch_unpack_states(DeviceBatch batch, State *states, u32 *deals, Tables tables,
@@ -300,5 +314,12 @@ void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig 
                            u64 base_seed, int target_decisions, cudaStream_t stream);
 void launch_fast_drain_stragglers(DeviceBatch batch, Tables tables, const EngineConfig &config,
                                   u64 base_seed, int target_decisions, cudaStream_t stream);
+// One externally supplied action per lane, entirely on FastBatch: the hot
+// kernel applies legal actions in registers and only rare transitions reach
+// the cold kernel, which still applies the same external action afterwards.
+void launch_fast_hot_external_step(DeviceBatch batch, Tables tables, const i32 *actions,
+                                   cudaStream_t stream);
+void launch_fast_cold_external_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
+                                    u64 base_seed, const i32 *actions, cudaStream_t stream);
 
 } // namespace h3sim::fast

@@ -39,6 +39,8 @@ bool shape_is_melds(const std::vector<u32> &bits, int code) {
 
 void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
     flags.assign(kSuitFlagsBytes, 0);
+    std::vector<u8> raw(kSuitCodeCount, 0);
+    // Pass 1: complete and one-draw bits for every shape.
     for (std::size_t code = 0; code < kSuitCodeCount; ++code) {
         const auto value = static_cast<int>(code);
         u8 entry = 0;
@@ -53,7 +55,27 @@ void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
                 entry |= kSuitOneDraw;
             }
         }
-        flags[code >> 2] = static_cast<u8>(flags[code >> 2] | (entry << ((code & 3U) * 2U)));
+        raw[code] = entry;
+    }
+    // Pass 2: discard-to-complete and discard-to-one-draw need all raw entries.
+    for (std::size_t code = 0; code < kSuitCodeCount; ++code) {
+        u8 entry = raw[code];
+        int remaining = static_cast<int>(code);
+        for (int rank = 8; rank >= 0; --rank) {
+            const int digit = remaining % 5;
+            remaining /= 5;
+            if (digit == 0) {
+                continue;
+            }
+            const u8 prev = raw[code - static_cast<std::size_t>(pow5(rank))];
+            if ((prev & kSuitComplete) != 0U) {
+                entry |= kSuitOneDiscardComplete;
+            }
+            if ((prev & kSuitOneDraw) != 0U) {
+                entry |= kSuitOneDiscardOneDraw;
+            }
+        }
+        flags[code >> 1U] = static_cast<u8>(flags[code >> 1U] | (entry << ((code & 1U) * 4U)));
     }
 }
 

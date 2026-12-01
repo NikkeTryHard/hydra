@@ -15,20 +15,24 @@ namespace h3sim {
 
 // Number of base-5 codes for one suit: 5^9 shapes, each digit a copy count.
 inline constexpr std::size_t kSuitCodeCount = 1953125;
-// Packed 2-bit suit flags (4 codes per byte: 488,282 bytes).
-inline constexpr std::size_t kSuitFlagsBytes = (kSuitCodeCount + 3U) / 4U;
+// Packed 4-bit suit flags (2 codes per byte: 976,563 bytes).
+inline constexpr std::size_t kSuitFlagsBytes = (kSuitCodeCount + 1U) / 2U;
 // The shanten table adds a fourth group for the seven honor faces (5^7 codes).
 inline constexpr std::size_t kShantenRowCount = kSuitCodeCount + 78125;
 
 // Suit flag bits. Bit 0: the shape decomposes into complete melds. Bit 1: one
-// more copy of the queried rank would make it decompose.
+// more copy of the queried rank would make it decompose. Bit 2: some rank can
+// be discarded to leave complete melds. Bit 3: some rank can be discarded to
+// leave a shape one draw away from complete melds.
 inline constexpr u8 kSuitComplete = 1U << 0;
 inline constexpr u8 kSuitOneDraw = 1U << 1;
+inline constexpr u8 kSuitOneDiscardComplete = 1U << 2;
+inline constexpr u8 kSuitOneDiscardOneDraw = 1U << 3;
 
 struct Tables {
     // 5^9 bits packed into 32-bit words: whether a suit shape is all melds.
     const u32 *H3SIM_RESTRICT hand_bits{nullptr};
-    // Two bits per suit shape (4 codes per byte), bit 0 complete / bit 1 one draw away.
+    // Four bits per suit shape (2 codes per byte), derived in tables.cpp.
     const u8 *H3SIM_RESTRICT suit_flags{nullptr};
     // Row-major (kSuitCodeCount, 3) packed yaku decompositions per pattern.
     const u32 *H3SIM_RESTRICT yaku{nullptr};
@@ -48,7 +52,7 @@ H3SIM_HD inline bool hand_shape_is_melds(const Tables &tables, int code) {
 
 H3SIM_HD inline u8 suit_shape_flags(const Tables &tables, int code) {
     const u32 index = static_cast<u32>(code);
-    return static_cast<u8>((tables.suit_flags[index >> 2] >> ((index & 3U) * 2U)) & 3U);
+    return static_cast<u8>((tables.suit_flags[index >> 1U] >> ((index & 1U) * 4U)) & 0xFU);
 }
 
 // Packed yaku entry for one suit shape and pattern slot (0-2).

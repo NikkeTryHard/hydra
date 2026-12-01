@@ -100,14 +100,15 @@ inline constexpr int kAbsentSeat = 4;
 // Chi hand-tile offsets relative to the called tile (mahjax_actions.py:88-91).
 // Functions keep the table usable from device code; a namespace-scope array
 // is host-only under nvcc.
+// Selected with compares rather than a local `int[6]` table: a dynamically
+// indexed local array forces a 24-byte per-thread local frame in the packet
+// kernel, which is exactly what `packet_warp_kernel` must avoid.
 H3SIM_HD inline int chi_first_offset(int slot) {
-    constexpr int offsets[6] = {1, 1, -1, -1, -2, -2};
-    return offsets[slot];
+    return (slot < 2) ? 1 : ((slot < 4) ? -1 : -2);
 }
 
 H3SIM_HD inline int chi_second_offset(int slot) {
-    constexpr int offsets[6] = {2, 2, 1, 1, -1, -1};
-    return offsets[slot];
+    return (slot < 2) ? 2 : ((slot < 4) ? 1 : -1);
 }
 
 H3SIM_HD inline int mod4(int value) {

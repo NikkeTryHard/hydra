@@ -12,6 +12,9 @@
 #include "h3sim/meld.hpp"
 #include "h3sim/river.hpp"
 
+#include <cstring>
+#include <type_traits>
+
 namespace h3sim {
 
 // Columns of the cached has_yaku/fan/fu look-ahead: the tile now on offer and
@@ -93,7 +96,30 @@ struct State {
 // The values MahJax's dataclass defaults give a freshly constructed state.
 // _carry_over relies on them: every field it does not copy must revert here.
 H3SIM_HD inline void reset_state(State &state) {
-    state = State{};
+    // `state = State{}` materializes a 2,256 B stack temporary before copying it
+    // back. A plain zero fill plus the three non-zero default initializers is
+    // bit-for-bit identical and never leaves the state in registers or local
+    // memory. Every other field in State/PlayerState/RoundState defaults to 0;
+    // round_limit, next_deck_ix and last_deck_ix are restored at the bottom.
+    static_assert(std::is_trivially_copyable_v<PlayerState>,
+                  "PlayerState must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<RoundState>,
+                  "RoundState must be trivially copyable");
+    state.current_player = 0;
+    std::memset(state.legal_action_mask, 0, sizeof(state.legal_action_mask));
+    std::memset(static_cast<void *>(&state.players), 0, sizeof(state.players));
+    std::memset(static_cast<void *>(&state.round), 0, sizeof(state.round));
+    state.step_count = 0;
+    for (int player = 0; player < kPlayers; ++player) {
+        state.rewards[player] = 0.0F;
+        state.pending_rewards[player] = 0.0F;
+        state.pending_winners[player] = false;
+    }
+    state.terminated = false;
+    state.truncated = false;
+    state.round.last_draw = -1;
+    state.round.last_player = -1;
+    state.round.target = -1;
 
     for (int player = 0; player < kPlayers; ++player) {
         for (int slot = 0; slot < kMaxMelds; ++slot) {

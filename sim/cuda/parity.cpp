@@ -7,9 +7,13 @@
 #include "h3sim/common.hpp"
 #include "h3sim/cuda_batch.hpp"
 #include "h3sim/engine.hpp"
+#include "h3sim/evaluate.hpp"
+#include "h3sim/hand.hpp"
+#include "h3sim/mask.hpp"
 #include "h3sim/observation.hpp"
 #include "h3sim/state.hpp"
 #include "h3sim/tables_io.hpp"
+#include "h3sim/token_wire.hpp"
 #include "h3sim/wall.hpp"
 
 #include <algorithm>
@@ -144,6 +148,52 @@ void compare_observation(int game, int step, const h3sim::Observation &cpu,
     CHECK_SCALAR(game, step, cpu, gpu, last_player);
 }
 
+void compare_packet(int game, int step, const std::uint16_t *cpu_tok, const std::uint16_t *gpu_tok,
+                    const std::int32_t *cpu_desc, const std::int32_t *gpu_desc, const char *tag) {
+    if (std::memcmp(cpu_tok, gpu_tok,
+                    static_cast<std::size_t>(h3sim::kTokenFloats) * sizeof(std::uint16_t)) != 0) {
+        for (int i = 0; i < h3sim::kTokenFloats; ++i) {
+            if (cpu_tok[i] != gpu_tok[i]) {
+                std::printf("MISMATCH [%s] game=%d step=%d token row=%d col=%d cpu=0x%04x gpu=0x%04x\n",
+                            tag, game, step, i / h3sim::kTokenWidth, i % h3sim::kTokenWidth,
+                            static_cast<unsigned int>(cpu_tok[i]),
+                            static_cast<unsigned int>(gpu_tok[i]));
+                ++failures;
+                break;
+            }
+        }
+    }
+    if (std::memcmp(cpu_desc, gpu_desc,
+                    static_cast<std::size_t>(h3sim::kActionDescriptorInts) *
+                            sizeof(std::int32_t)) != 0) {
+        for (int i = 0; i < h3sim::kActionDescriptorInts; ++i) {
+            if (cpu_desc[i] != gpu_desc[i]) {
+                std::printf("MISMATCH [%s] game=%d step=%d desc action=%d col=%d cpu=%d gpu=%d\n",
+                            tag, game, step, i / h3sim::kActionDescriptorWidth,
+                            i % h3sim::kActionDescriptorWidth, cpu_desc[i], gpu_desc[i]);
+                ++failures;
+                break;
+            }
+        }
+    }
+}
+
+// The three fast-view metadata reads exist only as packed hot words, so their
+// host copies are compared against the same unpacked CPU state fields they
+// stand in for.
+void compare_metadata(int game, int step, const h3sim::State &cpu, const h3sim::u8 *mask_row,
+                      h3sim::i8 player, h3sim::u8 terminated) {
+    if (std::memcmp(cpu.legal_action_mask, mask_row, sizeof(cpu.legal_action_mask)) != 0) {
+        fail_state(game, step, "legal_action_mask (fast)");
+    }
+    if (cpu.current_player != player) {
+        fail_state(game, step, "current_player (fast)");
+    }
+    if (cpu.terminated != (terminated != 0)) {
+        fail_state(game, step, "terminated (fast)");
+    }
+}
+
 std::vector<h3sim::u8> random_wall(std::mt19937_64 &rng) {
     std::vector<h3sim::u8> ids(h3sim::kPhysicalTiles);
     for (int id = 0; id < h3sim::kPhysicalTiles; ++id) {
@@ -215,34 +265,79 @@ int main(int argc, char **argv) {
 
     std::vector<h3sim::Observation> cpu_observations(games);
     std::vector<h3sim::Observation> gpu_observations(games);
+    std::vector<std::uint16_t> cpu_tok(static_cast<std::size_t>(h3sim::kTokenFloats));
+    std::vector<std::int32_t> cpu_desc(static_cast<std::size_t>(h3sim::kActionDescriptorInts));
+    std::vector<std::uint16_t> gpu_tok(
+            static_cast<std::size_t>(games) * static_cast<std::size_t>(h3sim::kTokenFloats));
+    std::vector<std::int32_t> gpu_desc(
+            static_cast<std::size_t>(games) *
+            static_cast<std::size_t>(h3sim::kActionDescriptorInts));
     for (int game = 0; game < games; ++game) {
         h3sim::observe(tables.view, cpu.state(static_cast<std::size_t>(game)),
                        cpu_observations[static_cast<std::size_t>(game)]);
     }
     gpu.observe(gpu_observations.data());
+    gpu.encode_packet();
+    gpu.download_packet(gpu_tok.data(), gpu_desc.data());
     for (int game = 0; game < games; ++game) {
         compare_observation(game, steps, cpu_observations[static_cast<std::size_t>(game)],
                             gpu_observations[static_cast<std::size_t>(game)]);
+        h3sim::encode_actor_tokens_bf16(cpu.state(static_cast<std::size_t>(game)), cpu_tok.data());
+        h3sim::encode_action_descriptors(cpu.state(static_cast<std::size_t>(game)),
+                                         cpu_desc.data());
+        compare_packet(game, steps, cpu_tok.data(),
+                       gpu_tok.data() + static_cast<std::size_t>(game) *
+                                                static_cast<std::size_t>(h3sim::kTokenFloats),
+                       cpu_desc.data(),
+                       gpu_desc.data() +
+                               static_cast<std::size_t>(game) *
+                                       static_cast<std::size_t>(h3sim::kActionDescriptorInts),
+                       "state");
     }
     if (failures != 0) {
         return 1;
     }
 
-    std::printf("OK: CUDA matches the CPU reference for %d games x %d steps\n", games, steps);
+    std::printf("OK: CUDA matches the CPU reference for %d games x %d steps (state+obs+packet)\n",
+                games, steps);
 
-    // Verify the AoSoA fast self-play path (hot + cold wavefront + straggler drain)
-    // bit-for-bit against CPU `reset_with_seed` + `choose_self_play_action` + `step_with_seed`.
+    // Verify the AoSoA fast self-play path (hot + cold wavefront + straggler drain),
+    // direct fast-view observe/packet encoders, legacy state-view observe/packet encoders,
+    // and per-decision timed self-play with observe+packet bit-for-bit against CPU.
     const int sp_games = 256;
     const h3sim::u64 sp_seed = 20261123ULL;
-    const int horizons[] = {1, 7, 16, 64, 256};
+    const int horizons[] = {1, 7, 16, 64, 256, 1024};
     h3sim::CudaBatch sp_gpu(tables.view, config, sp_games, sp_seed);
+    h3sim::CudaBatch sp_legacy(tables.view, config, sp_games, sp_seed, true);
     std::vector<h3sim::State> sp_gpu_states(static_cast<std::size_t>(sp_games));
     std::vector<h3sim::Observation> sp_gpu_obs(static_cast<std::size_t>(sp_games));
+    std::vector<h3sim::Observation> sp_leg_obs(static_cast<std::size_t>(sp_games));
+    std::vector<std::uint16_t> sp_gpu_tok(
+            static_cast<std::size_t>(sp_games) * static_cast<std::size_t>(h3sim::kTokenFloats));
+    std::vector<std::int32_t> sp_gpu_desc(
+            static_cast<std::size_t>(sp_games) *
+            static_cast<std::size_t>(h3sim::kActionDescriptorInts));
+    std::vector<std::uint16_t> sp_leg_tok(
+            static_cast<std::size_t>(sp_games) * static_cast<std::size_t>(h3sim::kTokenFloats));
+    std::vector<std::int32_t> sp_leg_desc(
+            static_cast<std::size_t>(sp_games) *
+            static_cast<std::size_t>(h3sim::kActionDescriptorInts));
     for (int horizon : horizons) {
         sp_gpu.reset();
         sp_gpu.self_play(horizon);
-        sp_gpu.download_states(sp_gpu_states.data());
+        // Exercise direct FastViewLoader observe + packet BEFORE download_states unpack.
         sp_gpu.observe(sp_gpu_obs.data());
+        sp_gpu.encode_packet();
+        sp_gpu.download_packet(sp_gpu_tok.data(), sp_gpu_desc.data());
+        sp_gpu.download_states(sp_gpu_states.data());
+
+        // Exercise StateViewLoader observe + packet on the exact same post-horizon states.
+        sp_legacy.reset();
+        sp_legacy.self_play(horizon);
+        sp_legacy.observe(sp_leg_obs.data());
+        sp_legacy.encode_packet();
+        sp_legacy.download_packet(sp_leg_tok.data(), sp_leg_desc.data());
+
         for (int game = 0; game < sp_games; ++game) {
             const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
             h3sim::u32 deal = 0U;
@@ -262,12 +357,350 @@ int main(int argc, char **argv) {
             h3sim::observe(tables.view, cpu_state, cpu_obs);
             compare_observation(game, horizon, cpu_obs,
                                 sp_gpu_obs[static_cast<std::size_t>(game)]);
+            compare_observation(game, horizon, cpu_obs,
+                                sp_leg_obs[static_cast<std::size_t>(game)]);
+            h3sim::encode_actor_tokens_bf16(cpu_state, cpu_tok.data());
+            h3sim::encode_action_descriptors(cpu_state, cpu_desc.data());
+            const auto tok_off = static_cast<std::size_t>(game) *
+                                 static_cast<std::size_t>(h3sim::kTokenFloats);
+            const auto desc_off = static_cast<std::size_t>(game) *
+                                  static_cast<std::size_t>(h3sim::kActionDescriptorInts);
+            compare_packet(game, horizon, cpu_tok.data(), sp_gpu_tok.data() + tok_off,
+                           cpu_desc.data(), sp_gpu_desc.data() + desc_off, "fast");
+            compare_packet(game, horizon, cpu_tok.data(), sp_leg_tok.data() + tok_off,
+                           cpu_desc.data(), sp_leg_desc.data() + desc_off, "state");
         }
         if (failures != 0) {
             return 1;
         }
     }
-    std::printf("OK: CUDA fast self-play matches CPU for %d games across horizons {1,7,16,64,256}\n",
+    std::printf("OK: CUDA fast+state observe/packet match CPU for %d games across "
+                "{1,7,16,64,256,1024}\n",
                 sp_games);
+
+    // Also verify per-decision time_self_play(observe_each=1, packet_each=1).
+    const int pd_decisions = 32;
+    (void)sp_gpu.time_self_play(pd_decisions, 0, 1, 1, nullptr);
+    sp_gpu.download_states(sp_gpu_states.data());
+    sp_gpu.download_packet(sp_gpu_tok.data(), sp_gpu_desc.data());
+    for (int game = 0; game < sp_games; ++game) {
+        const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+        h3sim::u32 deal = 0U;
+        h3sim::State cpu_state{};
+        h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+        h3sim::WallRng sp_policy{seed ^ 0xC0FFEE123456789ULL};
+        for (int d = 0; d < pd_decisions; ++d) {
+            if (cpu_state.terminated || cpu_state.truncated) {
+                h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+            }
+            const int act = h3sim::choose_self_play_action(cpu_state, sp_policy);
+            h3sim::step_with_seed(tables.view, cpu_state, act, seed, deal, config);
+        }
+        compare_state(game, pd_decisions, cpu_state,
+                      sp_gpu_states[static_cast<std::size_t>(game)], false);
+        h3sim::encode_actor_tokens_bf16(cpu_state, cpu_tok.data());
+        h3sim::encode_action_descriptors(cpu_state, cpu_desc.data());
+        const auto tok_off = static_cast<std::size_t>(game) *
+                             static_cast<std::size_t>(h3sim::kTokenFloats);
+        const auto desc_off = static_cast<std::size_t>(game) *
+                              static_cast<std::size_t>(h3sim::kActionDescriptorInts);
+        compare_packet(game, pd_decisions, cpu_tok.data(), sp_gpu_tok.data() + tok_off,
+                       cpu_desc.data(), sp_gpu_desc.data() + desc_off, "per-dec");
+    }
+    if (failures != 0) {
+        return 1;
+    }
+    std::printf("OK: CUDA per-decision self_play(observe+packet) matches CPU for %d games x %d\n",
+                sp_games, pd_decisions);
+
+    // ------------------------------------------------------------------
+    // 1. Tail-shaped batches. 1, 3, 5 and 13 lanes are not a multiple of the
+    // 8-warp block width of the legacy block-cooperative kernels nor of the
+    // 32-lane fast warp width, so every tail-block __syncthreads()/__syncwarp()
+    // path is exercised.
+    {
+        const int tail_sizes[] = {1, 3, 5, 13};
+        const int tail_decisions = 24;
+        for (const int tail_games : tail_sizes) {
+            h3sim::CudaBatch tail_gpu(tables.view, config, tail_games, sp_seed);
+            tail_gpu.reset();
+            tail_gpu.self_play(tail_decisions);
+            const auto tail_count = static_cast<std::size_t>(tail_games);
+            std::vector<h3sim::State> tail_states(tail_count);
+            std::vector<h3sim::Observation> tail_obs(tail_count);
+            std::vector<std::uint16_t> tail_tok(
+                    tail_count * static_cast<std::size_t>(h3sim::kTokenFloats));
+            std::vector<std::int32_t> tail_desc(
+                    tail_count * static_cast<std::size_t>(h3sim::kActionDescriptorInts));
+            tail_gpu.observe(tail_obs.data());
+            tail_gpu.encode_packet();
+            tail_gpu.download_packet(tail_tok.data(), tail_desc.data());
+            tail_gpu.download_states(tail_states.data());
+            for (int game = 0; game < tail_games; ++game) {
+                const auto index = static_cast<std::size_t>(game);
+                const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+                h3sim::u32 deal = 0U;
+                h3sim::State cpu_state{};
+                h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+                h3sim::WallRng tail_policy{seed ^ 0xC0FFEE123456789ULL};
+                for (int d = 0; d < tail_decisions; ++d) {
+                    if (cpu_state.terminated || cpu_state.truncated) {
+                        h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+                    }
+                    const int act = h3sim::choose_self_play_action(cpu_state, tail_policy);
+                    h3sim::step_with_seed(tables.view, cpu_state, act, seed, deal, config);
+                }
+                compare_state(game, tail_decisions, cpu_state, tail_states[index], false);
+                h3sim::Observation cpu_obs{};
+                h3sim::observe(tables.view, cpu_state, cpu_obs);
+                compare_observation(game, tail_decisions, cpu_obs, tail_obs[index]);
+                h3sim::encode_actor_tokens_bf16(cpu_state, cpu_tok.data());
+                h3sim::encode_action_descriptors(cpu_state, cpu_desc.data());
+                compare_packet(
+                        game, tail_decisions, cpu_tok.data(),
+                        tail_tok.data() +
+                                index * static_cast<std::size_t>(h3sim::kTokenFloats),
+                        cpu_desc.data(),
+                        tail_desc.data() +
+                                index * static_cast<std::size_t>(h3sim::kActionDescriptorInts),
+                        "tail");
+            }
+            if (failures != 0) {
+                return 1;
+            }
+        }
+        std::printf("OK: CUDA fast path matches CPU for tail batch sizes {1,3,5,13}\n");
+    }
+
+    // 2. Fast reset plus the three hot-word metadata reads, all taken BEFORE
+    // download_states() forces an unpack.
+    {
+        const int meta_games = 512;
+        h3sim::CudaBatch meta_gpu(tables.view, config, meta_games, sp_seed);
+        meta_gpu.reset();
+        const auto meta_count = static_cast<std::size_t>(meta_games);
+        std::vector<h3sim::u8> meta_masks(
+                meta_count * static_cast<std::size_t>(h3sim::kMaxActions));
+        std::vector<h3sim::i8> meta_players(meta_count);
+        std::vector<h3sim::u8> meta_terminated(meta_count);
+        meta_gpu.download_legal_masks(meta_masks.data());
+        meta_gpu.download_current_players(meta_players.data());
+        meta_gpu.download_terminated(meta_terminated.data());
+        std::vector<h3sim::State> meta_states(meta_count);
+        meta_gpu.download_states(meta_states.data());
+        for (int game = 0; game < meta_games; ++game) {
+            const auto index = static_cast<std::size_t>(game);
+            const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+            h3sim::u32 deal = 0U;
+            h3sim::State cpu_state{};
+            h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+            compare_state(game, 0, cpu_state, meta_states[index]);
+            compare_metadata(
+                    game, 0, cpu_state,
+                    meta_masks.data() + index * static_cast<std::size_t>(h3sim::kMaxActions),
+                    meta_players[index], meta_terminated[index]);
+        }
+        if (failures != 0) {
+            return 1;
+        }
+        std::printf("OK: CUDA fast reset + metadata reads match CPU for %d games\n", meta_games);
+    }
+
+    // 3. Fast external step: host-chosen actions, including three deliberately
+    // illegal ones at step 20 (negative, out of range, and an in-range zero
+    // bit). Step 21 then exercises the terminated-lane auto-reset path.
+    {
+        const int ext_games = 256;
+        const int ext_steps = 80;
+        const int ext_illegal_step = 20;
+        h3sim::CudaBatch ext_gpu(tables.view, config, ext_games, sp_seed);
+        ext_gpu.reset();
+        const auto ext_count = static_cast<std::size_t>(ext_games);
+        std::vector<h3sim::State> cpu_states(ext_count);
+        std::vector<h3sim::u32> cpu_deals(ext_count, 0U);
+        std::vector<h3sim::WallRng> ext_policy(ext_count);
+        for (int game = 0; game < ext_games; ++game) {
+            const auto index = static_cast<std::size_t>(game);
+            const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+            h3sim::reset_with_seed(tables.view, cpu_states[index], seed, cpu_deals[index],
+                                   config);
+            ext_policy[index] =
+                    h3sim::WallRng{0x1234567890ABCDEFULL + static_cast<h3sim::u64>(game)};
+        }
+        std::vector<h3sim::i32> ext_actions(ext_count);
+        std::vector<h3sim::u8> ext_masks(ext_count *
+                                         static_cast<std::size_t>(h3sim::kMaxActions));
+        std::vector<h3sim::i8> ext_players(ext_count);
+        std::vector<h3sim::u8> ext_terminated(ext_count);
+        std::vector<h3sim::State> ext_states(ext_count);
+        std::vector<h3sim::Observation> ext_obs(ext_count);
+        std::vector<std::uint16_t> ext_tok(
+                ext_count * static_cast<std::size_t>(h3sim::kTokenFloats));
+        std::vector<std::int32_t> ext_desc(
+                ext_count * static_cast<std::size_t>(h3sim::kActionDescriptorInts));
+        for (int s = 0; s < ext_steps; ++s) {
+            for (int game = 0; game < ext_games; ++game) {
+                const auto index = static_cast<std::size_t>(game);
+                h3sim::State &state = cpu_states[index];
+                if (state.terminated || state.truncated) {
+                    h3sim::reset_with_seed(tables.view, state, h3sim::lane_seed(sp_seed, game),
+                                           cpu_deals[index], config);
+                }
+                int act = h3sim::choose_self_play_action(state, ext_policy[index]);
+                if (s == ext_illegal_step) {
+                    if (game == 0) {
+                        act = h3sim::kActionDummy;
+                    } else if (game == 1 && state.legal_action_mask[h3sim::kActionPass] == 0) {
+                        act = h3sim::kActionPass;
+                    } else if (game == 2) {
+                        for (int candidate = h3sim::kMaxActions - 1;
+                             candidate >= h3sim::kActionRiichi; --candidate) {
+                            if (state.legal_action_mask[candidate] == 0) {
+                                act = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ext_actions[index] = act;
+            }
+            ext_gpu.step(ext_actions.data());
+            for (int game = 0; game < ext_games; ++game) {
+                const auto index = static_cast<std::size_t>(game);
+                h3sim::step_with_seed(tables.view, cpu_states[index], ext_actions[index],
+                                      h3sim::lane_seed(sp_seed, game), cpu_deals[index], config);
+            }
+            ext_gpu.download_legal_masks(ext_masks.data());
+            ext_gpu.download_current_players(ext_players.data());
+            ext_gpu.download_terminated(ext_terminated.data());
+            ext_gpu.observe(ext_obs.data());
+            ext_gpu.encode_packet();
+            ext_gpu.download_packet(ext_tok.data(), ext_desc.data());
+            ext_gpu.download_states(ext_states.data());
+            for (int game = 0; game < ext_games; ++game) {
+                const auto index = static_cast<std::size_t>(game);
+                compare_state(game, s, cpu_states[index], ext_states[index], false);
+                compare_metadata(
+                        game, s, cpu_states[index],
+                        ext_masks.data() + index * static_cast<std::size_t>(h3sim::kMaxActions),
+                        ext_players[index], ext_terminated[index]);
+                h3sim::Observation cpu_obs{};
+                h3sim::observe(tables.view, cpu_states[index], cpu_obs);
+                compare_observation(game, s, cpu_obs, ext_obs[index]);
+                h3sim::encode_actor_tokens_bf16(cpu_states[index], cpu_tok.data());
+                h3sim::encode_action_descriptors(cpu_states[index], cpu_desc.data());
+                compare_packet(
+                        game, s, cpu_tok.data(),
+                        ext_tok.data() + index * static_cast<std::size_t>(h3sim::kTokenFloats),
+                        cpu_desc.data(),
+                        ext_desc.data() +
+                                index * static_cast<std::size_t>(h3sim::kActionDescriptorInts),
+                        "step");
+            }
+            if (failures != 0) {
+                return 1;
+            }
+        }
+        std::printf("OK: CUDA fast step(actions) matches CPU for %d games x %d steps "
+                    "(illegal actions at step %d)\n",
+                    ext_games, ext_steps, ext_illegal_step);
+    }
+
+    // 4. lookahead(): waits, the eight yaku caches and the four claim rows.
+    {
+        const int la_games = 64;
+        const int la_steps = 24;
+        h3sim::CudaBatch la_gpu(tables.view, config, la_games, sp_seed);
+        la_gpu.reset();
+        la_gpu.self_play(la_steps);
+        la_gpu.lookahead();
+        const auto la_count = static_cast<std::size_t>(la_games);
+        std::vector<h3sim::State> la_states(la_count);
+        la_gpu.download_states(la_states.data());
+        for (int game = 0; game < la_games; ++game) {
+            const auto index = static_cast<std::size_t>(game);
+            const h3sim::u64 seed = h3sim::lane_seed(sp_seed, game);
+            h3sim::u32 deal = 0U;
+            h3sim::State cpu_state{};
+            h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+            h3sim::WallRng la_policy{seed ^ 0xC0FFEE123456789ULL};
+            for (int d = 0; d < la_steps; ++d) {
+                if (cpu_state.terminated || cpu_state.truncated) {
+                    h3sim::reset_with_seed(tables.view, cpu_state, seed, deal, config);
+                }
+                const int act = h3sim::choose_self_play_action(cpu_state, la_policy);
+                h3sim::step_with_seed(tables.view, cpu_state, act, seed, deal, config);
+            }
+            const h3sim::State &gpu_state = la_states[index];
+            const int current = cpu_state.current_player;
+            bool expected_win[h3sim::kTileTypes] = {};
+            h3sim::hand_can_win_all(tables.view,
+                                    cpu_state.players.hand_with_red[current], expected_win);
+            // The claim lanes run after the judging lanes, so they read the
+            // refreshed look-ahead caches. Mirror that by judging against the
+            // pre-lookahead state and then writing the results into a copy.
+            h3sim::State ref_state = cpu_state;
+            for (int type = 0; type < h3sim::kTileTypes; ++type) {
+                ref_state.players.can_win[current][type] = expected_win[type];
+                if ((gpu_state.players.can_win[current][type] != 0) != expected_win[type]) {
+                    fail_state(game, la_steps, "can_win (lookahead)");
+                    break;
+                }
+            }
+            h3sim::i8 indicators[h3sim::kMaxDoraIndicators];
+            h3sim::i8 ura[h3sim::kMaxDoraIndicators];
+            h3sim::dora_indicators_for_state(cpu_state, indicators, ura);
+            h3sim::i8 rows[2][h3sim::kTileTypes] = {};
+            h3sim::dora_rows(config.rules, indicators, ura, rows);
+            for (int player = 0; player < h3sim::kPlayers; ++player) {
+                h3sim::i8 dora[h3sim::kTileTypes];
+                h3sim::select_dora(rows, cpu_state.players.riichi[player] != 0, dora);
+                for (int is_ron = 0; is_ron < 2; ++is_ron) {
+                    const int tile =
+                            is_ron != 0
+                                    ? (cpu_state.round.target >= 0
+                                               ? static_cast<int>(cpu_state.round.target)
+                                               : static_cast<int>(cpu_state.round.last_draw))
+                                    : static_cast<int>(
+                                              cpu_state.round.deck[cpu_state.round.next_deck_ix]);
+                    const h3sim::YakuValue value = h3sim::judge_hand(
+                            tables.view, cpu_state, config.rules, player, is_ron != 0, tile, dora);
+                    const int column = is_ron != 0 ? h3sim::kWinCurrentTile
+                                                   : h3sim::kWinNextDraw;
+                    ref_state.players.has_yaku[player][column] = value.has_yaku ? 1 : 0;
+                    ref_state.players.fan[player][column] = value.fan;
+                    ref_state.players.fu[player][column] = value.fu;
+                    const int gpu_yaku =
+                            gpu_state.players.has_yaku[player][column] ? 1 : 0;
+                    if (gpu_yaku != (value.has_yaku ? 1 : 0) ||
+                        gpu_state.players.fan[player][column] != value.fan ||
+                        gpu_state.players.fu[player][column] != value.fu) {
+                        fail_state(game, la_steps, "lookahead_yaku");
+                    }
+                }
+            }
+            if (cpu_state.round.target >= 0) {
+                for (int player = 0; player < h3sim::kPlayers; ++player) {
+                    h3sim::u8 expected[h3sim::kMaxActions];
+                    for (int action = 0; action < h3sim::kMaxActions; ++action) {
+                        expected[action] =
+                                ref_state.players.legal_action_mask[player][action];
+                    }
+                    h3sim::mask_after_discard_no_chi(
+                            ref_state, ref_state.players.hand_with_red[player], player,
+                            ref_state.round.target, config.rules, expected);
+                    if (std::memcmp(expected, gpu_state.players.legal_action_mask[player],
+                                    static_cast<std::size_t>(h3sim::kMaxActions)) != 0) {
+                        fail_state(game, la_steps, "lookahead_claim_mask");
+                    }
+                }
+            }
+        }
+        if (failures != 0) {
+            return 1;
+        }
+        std::printf("OK: CUDA lookahead() matches CPU waits/yaku/claims for %d games\n",
+                    la_games);
+    }
     return 0;
 }
