@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Simulator-only throughput benchmark for the vendored MahJax red_4p engine.
+"""Simulator-only throughput benchmark for the MahJax red_4p engine.
+
+Defaults to the local checkout, or pass ``--mahjax-root`` to benchmark a clean
+upstream clone (for example ``nissymori/mahjax`` at release tag ``v0.3.3``).
 
 One lane is one independent game.  Every lane takes exactly ``--decisions``
 actions; a lane that finishes its hanchan is restarted from a bank of pre-dealt
@@ -47,9 +50,7 @@ import traceback
 
 SIM = pathlib.Path(__file__).resolve().parents[1]
 REPO = SIM.parent
-# The reference engine is the main checkout's vendored working tree (the one
-# that carries Hand.can_win_all), not this worktree's older vendor copy.
-MAHJAX_ROOT = pathlib.Path("/home/cachybtw/dev/hydra3/vendor/mahjax")
+DEFAULT_MAHJAX_ROOT = REPO / "vendor" / "mahjax"
 PYTHON_ROOT = REPO / "python"
 OUT_PATH = SIM / "bench" / "rtx-5070-mahjax-sim.json"
 
@@ -59,9 +60,6 @@ os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["JAX_COMPILATION_CACHE_DIR"] = str(REPO / ".jax-cache")
 os.environ["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
 
-sys.path.insert(0, str(MAHJAX_ROOT))
-sys.path.insert(0, str(PYTHON_ROOT))
-
 # The JAX runtime is imported only after the exclusive-GPU check in main(), so
 # waiting for a quiet GPU never creates a CUDA context of its own.
 jax = None
@@ -69,10 +67,10 @@ jnp = None
 mahjax = None
 Hand = None
 ENV = None
+MAHJAX_ROOT = DEFAULT_MAHJAX_ROOT
 
 TSUMO = 73
 RON = 74
-MAHJAX_GIT = MAHJAX_ROOT
 
 DEFAULT_LANES = (256, 1024, 2048, 4096, 8192)
 DEFAULT_VARIANTS = ("step", "observe", "packet")
@@ -83,9 +81,12 @@ DEFAULT_POOL = 4
 SEED = 20261129
 
 
-def init_runtime() -> None:
+def init_runtime(mahjax_root: pathlib.Path) -> None:
     """Import JAX/MahJax and bind the module globals used by the benchmark."""
-    global jax, jnp, mahjax, Hand
+    global jax, jnp, mahjax, Hand, MAHJAX_ROOT
+    MAHJAX_ROOT = mahjax_root.resolve()
+    sys.path.insert(0, str(PYTHON_ROOT))
+    sys.path.insert(0, str(MAHJAX_ROOT))
     import jax as jax_module
     import jax.numpy as jnp_module
     import mahjax as mahjax_module
@@ -152,7 +153,7 @@ def device_info() -> dict:
 
 
 def gpu_compute_processes() -> list[dict]:
-    """Other processes with a GPU compute context (zed's compositor ignored)."""
+    """Other processes with a GPU compute context (desktop/remote display ignored)."""
     out = run_quiet(
         [
             "nvidia-smi",
@@ -171,7 +172,8 @@ def gpu_compute_processes() -> list[dict]:
         except ValueError:
             continue
         name = parts[1]
-        if pid == os.getpid() or "zed" in name.lower():
+        lower = name.lower()
+        if pid == os.getpid() or "zed" in lower or "rustdesk" in lower:
             continue
         processes.append({"pid": pid, "process_name": name, "memory_mib": memory_mib})
     return processes
@@ -191,22 +193,36 @@ def wait_for_idle_gpu(timeout_s: float) -> tuple[bool, list[dict]]:
 
 
 def engine_info() -> dict:
-    repo_root = run_quiet(["git", "rev-parse", "--show-toplevel"], cwd=MAHJAX_GIT)
+    repo_root = run_quiet(["git", "rev-parse", "--show-toplevel"], cwd=MAHJAX_ROOT)
     if repo_root:
-        rel = os.path.relpath(MAHJAX_GIT, repo_root)
-        dirty = run_quiet(["git", "status", "--porcelain", "--", rel], cwd=pathlib.Path(repo_root))
+        rel = os.path.relpath(MAHJAX_ROOT, repo_root)
+        dirty = run_quiet(
+            ["git", "status", "--porcelain", "--", rel], cwd=pathlib.Path(repo_root)
+        )
+        remote = run_quiet(["git", "remote", "get-url", "origin"], cwd=pathlib.Path(repo_root))
+        tag = run_quiet(
+            ["git", "describe", "--tags", "--exact-match"], cwd=pathlib.Path(repo_root)
+        )
     else:
         rel = None
         dirty = None
+        remote = None
+        tag = None
     return {
         "path": str(MAHJAX_ROOT),
+        "module_file": str(pathlib.Path(mahjax.__file__).resolve()),
+        "version": getattr(mahjax, "__version__", None),
         "env_id": "red_4p",
         "round_mode": "half",
         "order_points": [0, 0, 0, 0],
         "can_win_all_present": hasattr(Hand, "can_win_all"),
+        "git_remote": remote,
+        "git_tag": tag,
         "git_root": repo_root,
         "git_path_in_root": rel,
-        "git_head": run_quiet(["git", "rev-parse", "HEAD"], cwd=pathlib.Path(repo_root)) if repo_root else None,
+        "git_head": run_quiet(["git", "rev-parse", "HEAD"], cwd=pathlib.Path(repo_root))
+        if repo_root
+        else None,
         "git_dirty": bool(dirty),
         "git_modified_files": dirty.splitlines() if dirty else [],
         "hand_sha256": sha256_file(MAHJAX_ROOT / "mahjax" / "common" / "hand.py"),
@@ -306,9 +322,9 @@ def make_lane_fn(variant: str, decisions: int, pool_size: int):
 def build_pool(lanes: int, pool_size: int, seed: int):
     keys = jax.random.split(jax.random.key(seed), pool_size * lanes)
     keys = keys.reshape(pool_size, lanes)
-    pool = jax.vmap(jax.vmap(ENV.init))(keys)
-    pool = jax.tree_util.tree_map(lambda leaf: jnp.swapaxes(leaf, 0, 1), pool)
-    return pool
+    init_batch = jax.jit(jax.vmap(ENV.init))
+    slices = [init_batch(keys[i]) for i in range(pool_size)]
+    return jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=1), *slices)
 
 
 def initial_carry(lanes: int, pool, seed: int):
@@ -458,6 +474,12 @@ def main() -> int:
         default=600.0,
         help="seconds to wait for exclusive GPU use before refusing to measure",
     )
+    parser.add_argument(
+        "--mahjax-root",
+        type=pathlib.Path,
+        default=DEFAULT_MAHJAX_ROOT,
+        help="path to the MahJax checkout to benchmark",
+    )
     parser.add_argument("--out", type=pathlib.Path, default=OUT_PATH)
     args = parser.parse_args()
     if (
@@ -481,14 +503,8 @@ def main() -> int:
         return 3
     start_processes = gpu_compute_processes()
 
-    init_runtime()
+    init_runtime(args.mahjax_root)
     global ENV
-    if not hasattr(Hand, "can_win_all"):
-        print(
-            f"error: {MAHJAX_ROOT} is not the vendored tree with Hand.can_win_all",
-            file=sys.stderr,
-        )
-        return 4
     ENV = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
 
     backend = jax.default_backend()

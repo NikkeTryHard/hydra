@@ -48,7 +48,7 @@ cmake --build build/default -j
 
 - MahJax is pinned to 0.3.3 at `d4ca79a49676232f48d275d746d7b26dc50a534d` and used through its `red_4p` half-game preset without placement bonuses. That preset is not certified as interchangeable with RiichiEnv's Tenhou preset.
 - On the reference RTX 5070 the default policy sustains **90.2k self-play decisions/s during collection** and **37.8k decisions/s end to end**, including learning and checkpoint writes. Record: `benchmarks/mahjax/rtx-5070-self-play.json`.
-- MahCu reaches **2.06B-3.47B rules decisions/s**, **158.8M observe/s**, **606 GB/s** packet writes and **371M lookahead/s** on the same card, with bit-for-bit agreement against the CPU reference. Details and commands: [`mahcu/README.md`](mahcu/README.md) and `mahcu/bench/rtx-5070-cuda.json`.
+- MahCu reaches **2.17B-3.79B rules decisions/s**, **159.6M observe/s**, **606 GB/s** packet writes and **382M lookahead/s** on the same card (**406x-3,047x** faster than unmodified public MahJax `v0.3.3` at 1,024-8,192 games), with bit-for-bit agreement against the CPU reference. Details and commands: [`mahcu/README.md`](mahcu/README.md) and `mahcu/bench/rtx-5070-cuda.json`.
 - Engine changes are gated by parity: `tests/engine_parity.py` replays fixed seeds and actions against a recorded trace, and MahCu's `mahcu_cuda_parity` compares the device engine against the host rule core.
 
 ## Compute support

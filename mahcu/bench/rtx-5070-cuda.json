@@ -355,36 +355,46 @@
   },
   "mahjax_baseline": {
     "source": "mahcu/bench/rtx-5070-mahjax-sim.json",
-    "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
-    "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats, exclusive GPU",
+    "engine": "public upstream nissymori/mahjax v0.3.3 at d4ca79a49676232f48d275d746d7b26dc50a534d (unmodified red_4p, can_win_all_present=false)",
+    "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats, exclusive GPU, JAX 0.11.1",
     "decisions_per_s": {
       "step": {
-        "1024": 757357,
-        "8192": 1232731
+        "1024": 184373,
+        "4096": 124099,
+        "8192": 118617
       },
       "observe": {
-        "1024": 445287,
-        "8192": 480394
+        "1024": 167159,
+        "4096": 110250,
+        "8192": 102648
       },
       "packet": {
-        "8192": 585230
+        "1024": 166989,
+        "4096": 108060,
+        "8192": 107221
       }
     }
   },
   "comparison": {
     "1024": {
-      "rules": 73.82,
-      "observe": 39.97
+      "rules": 405.62,
+      "observe": 113.86,
+      "packet": 92.08
+    },
+    "4096": {
+      "rules": 1678.93,
+      "observe": 479.94,
+      "packet": 297.38
     },
     "8192": {
-      "rules": 328.19,
-      "observe": 161.26,
-      "packet": 72.36
+      "rules": 3046.88,
+      "observe": 778.99,
+      "packet": 404.72
     },
     "cpu_reference": {
       "games": 1024,
       "decisions_per_s": 439422,
-      "rules_speedup": 127.24
+      "rules_speedup": 170.19
     },
     "caveat": "The two engines use different built-in policies and do not perform identical per-step work. mahcu generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while mahcu's does not. mahcu writes bf16 tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules row is the cleanest comparison."
   },
@@ -1054,18 +1064,26 @@
       "nsys": "nsys profile --cuda-graph-trace=node --stats=true -o <out> ./build/default/cuda/mahcu_cuda_bench --games <N> --decisions <D> --warmup 0 --repeats 1 --tables mahcu/assets"
     },
     "results": [
-      {"games": 524288, "decisions_per_lane": 16, "observe": false, "packet": false, "decisions_per_s_samples": [1548545630, 3470451279, 3461972098, 3077963678, 2651025407], "decisions_per_s_median": 3077963678, "decisions_per_s_peak": 3470451279},
-      {"games": 524288, "decisions_per_lane": 1024, "observe": false, "packet": false, "decisions_per_s_samples": [2051818607, 2062799097, 2062622059], "decisions_per_s_median": 2062622059, "wall_ms_median": 260},
-      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [77008131, 82063511, 82996147], "decisions_per_s_median": 82063511, "wall_ms_median": 25.6},
-      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": false, "decisions_per_s_samples": [144598305, 176007865, 158776994], "decisions_per_s_median": 158776994},
-      {"games": 131072, "decisions_per_lane": 16, "observe": true, "packet": false, "decisions_per_s_samples": [151949914, 162311436, 162208590], "decisions_per_s_median": 162208590},
-      {"games": 8192, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [39733188, 42171238, 41858841], "decisions_per_s_median": 41858841},
-      {"games": 32768, "decisions_per_lane": 64, "observe": false, "packet": true, "decisions_per_s_samples": [50239058, 51354384, 52240275], "decisions_per_s_median": 51354384},
-      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": true, "decisions_per_s_samples": [35336067, 35782984, 36422101], "decisions_per_s_median": 35782984},
-      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": true, "decisions_per_s_samples": [40223730, 44302784, 43196215], "decisions_per_s_median": 43196215},
-      {"games": 8192, "lookahead": true, "repeats": 10, "decisions_per_s_samples": [370638472, 367868939, 368398327], "decisions_per_s_median": 368398327},
-      {"games": 262144, "lookahead": true, "repeats": 5, "decisions_per_s_samples": [371296998, 364766542, 371691223], "decisions_per_s_median": 371296998},
-      {"games": 524288, "lookahead": true, "repeats": 3, "decisions_per_s_samples": [369566680, 375860291, 359774258], "decisions_per_s_median": 369566680}
+      {"games": 1024, "decisions_per_lane": 256, "observe": false, "packet": false, "decisions_per_s_samples": [76866059, 66459521, 74784785], "decisions_per_s_median": 74784785},
+      {"games": 4096, "decisions_per_lane": 256, "observe": false, "packet": false, "decisions_per_s_samples": [208353736, 209708480, 196160369], "decisions_per_s_median": 208353736},
+      {"games": 8192, "decisions_per_lane": 256, "observe": false, "packet": false, "decisions_per_s_samples": [361412418, 367574713, 358831988], "decisions_per_s_median": 361412418},
+      {"games": 524288, "decisions_per_lane": 16, "observe": false, "packet": false, "decisions_per_s_samples": [1967457229, 3182633707, 3390903955, 3491947643, 3400404740], "decisions_per_s_median": 3390903955, "decisions_per_s_peak": 3491947643},
+      {"games": 524288, "decisions_per_lane": 1024, "observe": false, "packet": false, "decisions_per_s_samples": [2162041004, 2178707624, 2173877606], "decisions_per_s_median": 2173877606, "wall_ms_median": 247},
+      {"games": 1048576, "decisions_per_lane": 16, "observe": false, "packet": false, "decisions_per_s_samples": [2603488929, 3789248346, 3624929294, 3488949999, 3728986212], "decisions_per_s_median": 3624929294, "decisions_per_s_peak": 3789248346},
+      {"games": 1024, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [18766221, 19032043, 19785528], "decisions_per_s_median": 19032043},
+      {"games": 4096, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [53241738, 52913999, 51187282], "decisions_per_s_median": 52913999},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [78731473, 82896523, 79961150], "decisions_per_s_median": 79961150},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": false, "decisions_per_s_samples": [159630542, 157509312, 161102068], "decisions_per_s_median": 159630542},
+      {"games": 131072, "decisions_per_lane": 16, "observe": true, "packet": false, "decisions_per_s_samples": [152117798, 161231279, 156639288], "decisions_per_s_median": 156639288},
+      {"games": 1024, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [15790377, 15332068, 15376847], "decisions_per_s_median": 15376847},
+      {"games": 4096, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [32902440, 32135004, 31442841], "decisions_per_s_median": 32135004},
+      {"games": 8192, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [43394600, 42322356, 43557063], "decisions_per_s_median": 43394600},
+      {"games": 32768, "decisions_per_lane": 64, "observe": false, "packet": true, "decisions_per_s_samples": [51873010, 50491734, 51117094], "decisions_per_s_median": 51117094},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": true, "decisions_per_s_samples": [37613568, 36412510, 37399220], "decisions_per_s_median": 37399220},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": true, "decisions_per_s_samples": [42643456, 41321459, 41991467], "decisions_per_s_median": 41991467},
+      {"games": 8192, "lookahead": true, "repeats": 10, "decisions_per_s_samples": [357941836], "decisions_per_s_median": 357941836},
+      {"games": 262144, "lookahead": true, "repeats": 5, "decisions_per_s_samples": [380541836], "decisions_per_s_median": 380541836},
+      {"games": 524288, "lookahead": true, "repeats": 3, "decisions_per_s_samples": [382693468], "decisions_per_s_median": 382693468}
     ],
     "ncu_summary": {
       "lookahead_kernel_262144": {"duration_us": 833.7, "sm_sol_pct": 58.35, "dram_sol_pct": 29.58, "threads_per_inst": 27.64, "registers": 96, "shared_bytes": 5632, "local_sectors": 0},
