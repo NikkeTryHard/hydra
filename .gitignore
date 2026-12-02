@@ -12,5 +12,6 @@ vendor/hydra2/
 /ppo.local.args
 # MahCu build products and generated tables
 /mahcu/assets/*.bin
+/tests/fixtures/*.safetensors
 /.jax-cache/
 /build/
