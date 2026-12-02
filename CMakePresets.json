@@ -1,0 +1,65 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_CUDA_COMPILER": "/opt/cuda/bin/nvcc",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "HYDRA3_WERROR": "ON",
+        "MAHCU_ENABLE_CUDA": "ON",
+        "MAHCU_BUILD_PYTHON": "OFF",
+        "MAHCU_WERROR": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/hydra3-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MAHCU_THIN_LTO": "OFF",
+        "CMAKE_CUDA_FLAGS_DEBUG": "-g -G"
+      }
+    },
+    {
+      "name": "default",
+      "inherits": "base",
+      "displayName": "Hydra3 unified C++23 + CUDA 13.5 sm_120a (Release)",
+      "binaryDir": "${sourceDir}/build/hydra3",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MAHCU_THIN_LTO": "ON",
+        "MAHCU_NATIVE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default"
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
