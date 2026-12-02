@@ -5,6 +5,7 @@ __pycache__/
 *.so
 *.pyc
 native/target/
+native/bc/target/
 runs/
 .serena/
 vendor/hydra2/

@@ -1,0 +1,109 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct H3BcManifest H3BcManifest;
+typedef struct H3BcStream H3BcStream;
+
+typedef struct H3BcManifestSummary {
+    size_t train_count;
+    size_t val_count;
+    size_t total_files;
+    size_t skipped_non_mjai;
+    size_t dupes_dropped;
+} H3BcManifestSummary;
+
+// Caller-owned destination buffers (typically cudaHostAlloc pinned host RAM).
+// Directly matches Hydra3 compact GPU ArchiveGatherSrc layout:
+//   tokens_bf16 : [cap_decisions * 39 * 48] uint16_t
+//   actions_i8  : [cap_action_rows * 16]    int8_t
+//   offsets_u32 : [cap_decisions]           uint32_t
+//   legal_u8    : [cap_decisions]           uint8_t
+//   chosen_u8   : [cap_decisions]           uint8_t
+//   targets_f32 : [cap_decisions]           float
+//   forced_u8   : [cap_decisions]           uint8_t (1 if legal==1 else 0)
+typedef struct H3BcChunkDst {
+    uint16_t *tokens_bf16;
+    size_t tokens_cap_u16;
+    int8_t *actions_i8;
+    size_t actions_cap_i8;
+    uint32_t *offsets_u32;
+    size_t offsets_cap;
+    uint8_t *legal_u8;
+    size_t legal_cap;
+    uint8_t *chosen_u8;
+    size_t chosen_cap;
+    float *targets_f32;
+    size_t targets_cap;
+    uint8_t *forced_u8;
+    size_t forced_cap;
+} H3BcChunkDst;
+
+typedef struct H3BcChunkMeta {
+    size_t decisions;
+    size_t action_rows;
+    size_t games_completed;
+    size_t games_skipped;
+    size_t next_game_cursor;
+    size_t next_decision_offset;
+    uint8_t max_readout_tokens;
+} H3BcChunkMeta;
+
+typedef struct H3BcReplayResult {
+    uint16_t *tokens_bf16;
+    size_t tokens_len_u16;
+    int8_t *actions_i8;
+    size_t actions_len_i8;
+    uint32_t *offsets_u32;
+    uint8_t *legal_u8;
+    uint8_t *chosen_u8;
+    uint8_t *seats_u8;
+    float *targets_f32;
+    size_t decisions;
+    size_t action_rows;
+    int32_t scores[4];
+    uint8_t ranks[4];
+    uint8_t max_readout_tokens;
+} H3BcReplayResult;
+
+// 1. Index or load a deduplicated shuffled MJAI corpus manifest. Returns NULL on error.
+H3BcManifest *h3_bc_index_corpus(const char *root_dir, uint64_t seed, size_t val_games,
+                                 const char *manifest_path_or_null,
+                                 H3BcManifestSummary *summary_out);
+
+// 2. Free a manifest returned by h3_bc_index_corpus.
+void h3_bc_manifest_free(H3BcManifest *manifest);
+
+// 3. Open multi-core background producer over train (use_val==0) or val (use_val!=0) split.
+//    Pass has_shuffle_seed != 0 to deterministically re-shuffle the split with shuffle_seed.
+H3BcStream *h3_bc_stream_open(const H3BcManifest *manifest, int use_val, size_t chunk_decisions,
+                              size_t max_action_rows, size_t num_workers, size_t start_game,
+                              size_t start_decision, int has_shuffle_seed, uint64_t shuffle_seed);
+
+// 4. Receive next chunk into caller-owned buffers.
+//    Returns 1 if a chunk was filled, 0 on clean EOF, -1 on error (see h3_bc_last_error).
+int h3_bc_stream_next(H3BcStream *stream, const H3BcChunkDst *dst, H3BcChunkMeta *meta_out);
+
+// 5. Signal background producer to stop early (safe across threads).
+void h3_bc_stream_cancel(H3BcStream *stream);
+
+// 6. Stop, join producer thread, and free stream.
+void h3_bc_stream_close(H3BcStream *stream);
+
+// 7. Replay raw (or .gz/.zst compressed) MJAI bytes directly. Returns 0 on ok, -1 on error.
+int h3_bc_replay_bytes(const uint8_t *raw, size_t raw_len, H3BcReplayResult *out);
+
+// 8. Free buffers allocated by h3_bc_replay_bytes.
+void h3_bc_replay_free(H3BcReplayResult *res);
+
+// 9. Thread-local last error message (NUL-terminated, valid until next h3_bc_* call on thread).
+const char *h3_bc_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
