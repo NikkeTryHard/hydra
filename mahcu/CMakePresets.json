@@ -1,0 +1,62 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_CUDA_COMPILER": "/opt/cuda/bin/nvcc",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "MAHCU_ENABLE_CUDA": "ON",
+        "MAHCU_BUILD_PYTHON": "OFF",
+        "MAHCU_WERROR": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MAHCU_THIN_LTO": "OFF",
+        "CMAKE_CUDA_FLAGS_DEBUG": "-g -G"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MAHCU_THIN_LTO": "ON",
+        "MAHCU_NATIVE": "ON"
+      }
+    },
+    {
+      "name": "default",
+      "inherits": "release",
+      "displayName": "mahcu release (best config)",
+      "binaryDir": "${sourceDir}/../build/default"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "default",
+      "configurePreset": "default"
+    }
+  ]
+}

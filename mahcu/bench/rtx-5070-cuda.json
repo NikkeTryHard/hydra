@@ -1,0 +1,1126 @@
+{
+  "device": "NVIDIA GeForce RTX 5070",
+  "compute_capability": "12.0",
+  "driver": "620.73.04",
+  "cuda": "13.5",
+  "build": {
+    "type": "Release",
+    "compiler": "clang++ 23.1.5",
+    "cuda_compiler": "nvcc 13.5.37",
+    "architectures": [
+      "sm_120"
+    ],
+    "linker": "mold 3.0.0",
+    "ccache": true,
+    "nvcc_flags": [
+      "-O3",
+      "--threads=0",
+      "--split-compile=0",
+      "-Xptxas=-O3"
+    ],
+    "line_info": "off by default; -DMAHCU_CUDA_LINEINFO=ON for source-level profiling"
+  },
+  "protocol": {
+    "binary": "mahcu_cuda_bench",
+    "layout": "Default self-play runs an AoSoA-32 warp-interleaved fast path (160 B/game) driven from the host by one stream plus an auxiliary stream. The fast path is split across four kernels. fast_hot.cu carries the 48-register zero-spill hot wavefront (4 KB bank-conflict-free transposed shared-memory hands, 64 threads/block, 20 blocks/SM = 40 warps/SM) together with the kExternalAction template that drives externally supplied single steps. fast_kan.cu resolves kans and rinshan draws natively with zero spills across 768 blocks (16 blocks/SM x 48 SMs) over contiguous per-block chunks. fast_reset.cu handles the initial reset and the haitei round reset (80 registers, zero spills, 12.8 KB static shared memory). fast_cold.cu is hybrid: a 384-block warp-cooperative shared-memory cold kernel for per-decision, small, and medium queues, and a 144-block L2-sized chunked cold kernel for massive long-horizon waves. suit_flags is packed four bits per code (976 KB in memory) and removes 99.89% of riichi false positives. External inspection runs the encoders straight off FastBatch through warp-cooperative, 8-game block-coalesced kernels: observe.cu (48 registers, zero spills, 83.3% theoretical occupancy, single-pass init with overlapped shanten L2 prefetch) and packet.cu (47 registers, zero spills, 83.3% occupancy, two lanes per output row driving lockstep bf16 encoding at 100% store coalescing). Each mode is replayed from a cached per-mode CUDA Graph DAG, with observe forked onto the auxiliary stream and joined after packet completes. A native FastBatch RL policy loop exposes reset, step/step_auto, and coalesced download_legal_masks/current_players/terminated, and lookahead_kernel judges each seat with 32 lanes per game over uint4-coalesced SWAR waits.",
+    "policy": "built-in device self-play: take a legal win, otherwise scan the legal mask from a pseudo-random offset",
+    "timing": "cudaEvent around self-play after reset and warmup; three repeats per row, median reported; lookahead rows time one window of N repeated lookahead passes",
+    "decisions": "games * decisions/lane; resets inside the kernel are not counted as decisions",
+    "observe_each": "writes a full MahJax observation per decision, including shanten and the 34x34 wait matrix",
+    "packet_each": "writes the bf16 39x48 actor token block and the int32 87x16 action descriptors per decision"
+  },
+  "gpu_state": {
+    "ambient_processes": "GPU idle (~2-5%, no miner running); RTX 5070 clocks ~2470-2587 MHz SM, 16.78-17.00 GHz GDDR7"
+  },
+  "state_bytes": 2256,
+  "fast_hot_bytes_per_game": 160,
+  "results": [
+    {
+      "games": 1024,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        55177614,
+        55911216,
+        56812747
+      ],
+      "decisions_per_s_median": 55911216,
+      "steps_per_s_median": 54600.8
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        413632937,
+        404568179,
+        382964788
+      ],
+      "decisions_per_s_median": 404568179,
+      "steps_per_s_median": 49385.8
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 1024,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        442312474,
+        413973881,
+        424924517
+      ],
+      "decisions_per_s_median": 424924517,
+      "steps_per_s_median": 51870.7
+    },
+    {
+      "games": 16384,
+      "decisions_per_lane": 512,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        651903271,
+        671258770,
+        697861526
+      ],
+      "decisions_per_s_median": 671258770,
+      "steps_per_s_median": 40970.4
+    },
+    {
+      "games": 32768,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        874163004,
+        968021195,
+        977310549
+      ],
+      "decisions_per_s_median": 968021195,
+      "steps_per_s_median": 29541.7
+    },
+    {
+      "games": 65536,
+      "decisions_per_lane": 128,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        942458868,
+        883520293,
+        925522239
+      ],
+      "decisions_per_s_median": 925522239,
+      "steps_per_s_median": 14122.3
+    },
+    {
+      "games": 131072,
+      "decisions_per_lane": 64,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1320272196,
+        1218226169,
+        1301608759
+      ],
+      "decisions_per_s_median": 1301608759,
+      "steps_per_s_median": 9930.5
+    },
+    {
+      "games": 262144,
+      "decisions_per_lane": 32,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1795605289,
+        1831663459,
+        1984886728
+      ],
+      "decisions_per_s_median": 1831663459,
+      "steps_per_s_median": 6987.2
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 16,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        3019813721,
+        3213533606,
+        3260254100
+      ],
+      "decisions_per_s_median": 3213533606,
+      "steps_per_s_median": 6129.3
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 32,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        2875079516,
+        2569623513,
+        2864773992
+      ],
+      "decisions_per_s_median": 2864773992,
+      "steps_per_s_median": 5464.1
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 64,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1489822747,
+        1498565087,
+        1531973339
+      ],
+      "decisions_per_s_median": 1498565087,
+      "steps_per_s_median": 2858.3
+    },
+    {
+      "games": 524288,
+      "decisions_per_lane": 1024,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        1692231779,
+        1686493788,
+        1693109616
+      ],
+      "decisions_per_s_median": 1692231779,
+      "steps_per_s_median": 3227.7
+    },
+    {
+      "games": 1048576,
+      "decisions_per_lane": 16,
+      "observe": false,
+      "packet": false,
+      "decisions_per_s_samples": [
+        3234289364,
+        2859445880,
+        3311446004
+      ],
+      "decisions_per_s_median": 3234289364,
+      "steps_per_s_median": 3084.5
+    },
+    {
+      "games": 1024,
+      "decisions_per_lane": 256,
+      "observe": true,
+      "packet": false,
+      "decisions_per_s_samples": [
+        17701755,
+        18510903,
+        17796161
+      ],
+      "decisions_per_s_median": 17796161,
+      "steps_per_s_median": 17379.1
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": true,
+      "packet": false,
+      "decisions_per_s_samples": [
+        77428106,
+        80295815,
+        77469933
+      ],
+      "decisions_per_s_median": 77469933,
+      "steps_per_s_median": 9456.8
+    },
+    {
+      "games": 32768,
+      "decisions_per_lane": 64,
+      "observe": true,
+      "packet": false,
+      "decisions_per_s_samples": [
+        139790749,
+        145591553,
+        143904229
+      ],
+      "decisions_per_s_median": 143904229,
+      "steps_per_s_median": 4391.6
+    },
+    {
+      "games": 1024,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": true,
+      "decisions_per_s_samples": [
+        13907610,
+        14745164,
+        13927259
+      ],
+      "decisions_per_s_median": 13927259,
+      "steps_per_s_median": 13600.8
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": false,
+      "packet": true,
+      "decisions_per_s_samples": [
+        42345792,
+        42716866,
+        41837782
+      ],
+      "decisions_per_s_median": 42345792,
+      "steps_per_s_median": 5169.2
+    },
+    {
+      "games": 32768,
+      "decisions_per_lane": 64,
+      "observe": false,
+      "packet": true,
+      "decisions_per_s_samples": [
+        52672402,
+        51043520,
+        51910196
+      ],
+      "decisions_per_s_median": 51910196,
+      "steps_per_s_median": 1584.2
+    },
+    {
+      "games": 8192,
+      "decisions_per_lane": 256,
+      "observe": true,
+      "packet": true,
+      "decisions_per_s_samples": [
+        35766248,
+        36279332,
+        35159422
+      ],
+      "decisions_per_s_median": 35766248,
+      "steps_per_s_median": 4366.0
+    },
+    {
+      "games": 32768,
+      "decisions_per_lane": 64,
+      "observe": true,
+      "packet": true,
+      "decisions_per_s_samples": [
+        42662084,
+        41176201,
+        41698136
+      ],
+      "decisions_per_s_median": 41698136,
+      "steps_per_s_median": 1272.5
+    },
+    {
+      "games": 8192,
+      "observe": false,
+      "packet": false,
+      "lookahead": true,
+      "lookahead_repeats": 10,
+      "decisions_per_s_samples": [
+        33783337
+      ],
+      "decisions_per_s_median": 33783337
+    },
+    {
+      "games": 262144,
+      "observe": false,
+      "packet": false,
+      "lookahead": true,
+      "lookahead_repeats": 5,
+      "decisions_per_s_samples": [
+        32354714
+      ],
+      "decisions_per_s_median": 32354714
+    },
+    {
+      "games": 524288,
+      "observe": false,
+      "packet": false,
+      "lookahead": true,
+      "lookahead_repeats": 3,
+      "decisions_per_s_samples": [
+        33854294
+      ],
+      "decisions_per_s_median": 33854294
+    }
+  ],
+  "previous_baseline_decisions_per_s": {
+    "1024x256": 2791710,
+    "8192x256": 40175325,
+    "16384x512": 11395068,
+    "32768x256": 47224696,
+    "131072x64": 49868503,
+    "524288x8": 51589499,
+    "observe_1024x256": 1105939,
+    "observe_8192x256": 8578126,
+    "packet_8192x256": 6592167
+  },
+  "mahjax_baseline": {
+    "source": "mahcu/bench/rtx-5070-mahjax-sim.json",
+    "engine": "vendored MahJax red_4p at d4ca79a (can_win_all present)",
+    "protocol": "2048 decisions/lane, deterministic TSUMO/RON/lowest-legal policy, median of three timed repeats, exclusive GPU",
+    "decisions_per_s": {
+      "step": {
+        "1024": 757357,
+        "8192": 1232731
+      },
+      "observe": {
+        "1024": 445287,
+        "8192": 480394
+      },
+      "packet": {
+        "8192": 585230
+      }
+    }
+  },
+  "comparison": {
+    "1024": {
+      "rules": 73.82,
+      "observe": 39.97
+    },
+    "8192": {
+      "rules": 328.19,
+      "observe": 161.26,
+      "packet": 72.36
+    },
+    "cpu_reference": {
+      "games": 1024,
+      "decisions_per_s": 439422,
+      "rules_speedup": 127.24
+    },
+    "caveat": "The two engines use different built-in policies and do not perform identical per-step work. mahcu generates walls lazily only at round transitions; MahJax step prepares the next wall on every step. The observe rows both materialise the observation, but MahJax's row includes a scalar sink reduction to keep the output live while mahcu's does not. mahcu writes bf16 tokens and int32 descriptors; the MahJax producer emits f32 tokens and its harness reduces both outputs. The rules row is the cleanest comparison."
+  },
+  "ncu": {
+    "tool": "NVIDIA Nsight Compute 2026.4.0",
+    "kernel": "self_play_hot_kernel",
+    "gpu_state": "idle GPU (no miner running)",
+    "fast_hot_kernel": [
+      {
+        "games": 524288,
+        "decisions_per_lane": 16,
+        "grid": [
+          8192,
+          1,
+          1
+        ],
+        "block": [
+          64,
+          1,
+          1
+        ],
+        "duration_ms": 1.94,
+        "compute_throughput_pct": 85.72,
+        "l1_throughput_pct": 47.56,
+        "memory_throughput_pct": 58.44,
+        "l2_throughput_pct": 58.44,
+        "dram_throughput_pct": 16.53,
+        "l2_hit_rate_pct": 91.17,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 77.62,
+        "store_bytes_per_sector_pct": 24.42,
+        "waves_per_sm": 8.53
+      },
+      {
+        "games": 524288,
+        "decisions_per_lane": 32,
+        "grid": [
+          8192,
+          1,
+          1
+        ],
+        "block": [
+          64,
+          1,
+          1
+        ],
+        "duration_ms": 3.77,
+        "compute_throughput_pct": 86.07,
+        "l1_throughput_pct": 47.12,
+        "memory_throughput_pct": 58.38,
+        "l2_throughput_pct": 58.38,
+        "dram_throughput_pct": 11.54,
+        "l2_hit_rate_pct": 93.99,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 77.79,
+        "store_bytes_per_sector_pct": 21.93,
+        "waves_per_sm": 8.53
+      },
+      {
+        "games": 1048576,
+        "decisions_per_lane": 16,
+        "grid": [
+          16384,
+          1,
+          1
+        ],
+        "block": [
+          64,
+          1,
+          1
+        ],
+        "duration_ms": 3.78,
+        "compute_throughput_pct": 87.48,
+        "l1_throughput_pct": 48.56,
+        "memory_throughput_pct": 59.9,
+        "l2_throughput_pct": 59.9,
+        "dram_throughput_pct": 17.26,
+        "l2_hit_rate_pct": 90.9,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 4096,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 79.29,
+        "store_bytes_per_sector_pct": 24.42,
+        "waves_per_sm": 17.07
+      }
+    ],
+    "warp_observe_kernel": [
+      {
+        "games": 32768,
+        "decisions_per_lane": 16,
+        "grid": [
+          4096,
+          1,
+          1
+        ],
+        "block": [
+          256,
+          1,
+          1
+        ],
+        "duration_us": 205.2,
+        "compute_throughput_pct": 74.31,
+        "l1_throughput_pct": 74.31,
+        "memory_throughput_pct": 74.31,
+        "l2_throughput_pct": 28.14,
+        "dram_throughput_pct": 49.77,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 18816,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 76.2,
+        "store_bytes_per_sector_pct": 96.3
+      },
+      {
+        "games": 131072,
+        "decisions_per_lane": 8,
+        "grid": [
+          16384,
+          1,
+          1
+        ],
+        "block": [
+          256,
+          1,
+          1
+        ],
+        "duration_us": 726.6,
+        "compute_throughput_pct": 79.77,
+        "l1_throughput_pct": 79.77,
+        "memory_throughput_pct": 79.77,
+        "l2_throughput_pct": 31.6,
+        "dram_throughput_pct": 55.79,
+        "registers_per_thread": 48,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 18816,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 78.5,
+        "store_bytes_per_sector_pct": 96.3
+      }
+    ],
+    "warp_packet_kernel": [
+      {
+        "games": 32768,
+        "decisions_per_lane": 16,
+        "grid": [
+          4096,
+          1,
+          1
+        ],
+        "block": [
+          256,
+          1,
+          1
+        ],
+        "duration_us": 575.8,
+        "compute_throughput_pct": 83.0,
+        "l1_throughput_pct": 73.59,
+        "memory_throughput_pct": 73.59,
+        "l2_throughput_pct": 35.28,
+        "dram_throughput_pct": 68.61,
+        "registers_per_thread": 47,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 17280,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 77.8,
+        "store_bytes_per_sector_pct": 100.0
+      },
+      {
+        "games": 65536,
+        "decisions_per_lane": 8,
+        "grid": [
+          8192,
+          1,
+          1
+        ],
+        "block": [
+          256,
+          1,
+          1
+        ],
+        "duration_us": 1017.0,
+        "compute_throughput_pct": 76.92,
+        "l1_throughput_pct": 74.94,
+        "memory_throughput_pct": 80.29,
+        "l2_throughput_pct": 39.73,
+        "dram_throughput_pct": 77.25,
+        "write_bytes": 610363232,
+        "write_gigabytes_per_s": 600.1,
+        "registers_per_thread": 47,
+        "compiler_stack_bytes": 0,
+        "static_smem_bytes": 17280,
+        "theoretical_occupancy_pct": 83.33,
+        "achieved_occupancy_pct": 78.3,
+        "store_bytes_per_sector_pct": 100.0
+      }
+    ],
+    "fast_init_reset_kernel": {
+      "games": 524288,
+      "decisions_per_lane": 1,
+      "grid": [
+        8192,
+        1,
+        1
+      ],
+      "block": [
+        64,
+        1,
+        1
+      ],
+      "duration_ms": 1.27,
+      "compute_throughput_pct": 44.19,
+      "l1_throughput_pct": 59.0,
+      "memory_throughput_pct": 72.0,
+      "l2_throughput_pct": 72.0,
+      "dram_throughput_pct": 40.92,
+      "registers_per_thread": 80,
+      "compiler_stack_bytes": 0,
+      "static_smem_bytes": 12800,
+      "theoretical_occupancy_pct": 29.17,
+      "achieved_occupancy_pct": 27.54,
+      "note": "Native initial reset for the whole batch: deals a fresh wall, initialises hands/rivers/scores, and bounces any lane it cannot prove safe into fast_cold.cu instead of falling back to the legacy State kernel."
+    },
+    "fast_round_reset_kernel": {
+      "games": 524288,
+      "decisions_per_lane": 256,
+      "grid": [
+        336,
+        1,
+        1
+      ],
+      "block": [
+        64,
+        1,
+        1
+      ],
+      "duration_us": 47.4,
+      "compute_throughput_pct": 17.67,
+      "l1_throughput_pct": 16.1,
+      "memory_throughput_pct": 21.8,
+      "l2_throughput_pct": 17.1,
+      "dram_throughput_pct": 20.8,
+      "registers_per_thread": 80,
+      "compiler_stack_bytes": 0,
+      "static_smem_bytes": 12800,
+      "theoretical_occupancy_pct": 29.17,
+      "achieved_occupancy_pct": 12.14,
+      "note": "Haitei round reset queued by the hot kernel; 336 blocks cover the compacted wave in contiguous chunks, so a full round boundary costs 47 us rather than a full cold pass."
+    },
+    "fast_kan_kernel": {
+      "games": 524288,
+      "decisions_per_lane": 128,
+      "grid": [
+        768,
+        1,
+        1
+      ],
+      "block": [
+        64,
+        1,
+        1
+      ],
+      "duration_us": 40.6,
+      "compute_throughput_pct": 8.01,
+      "l1_throughput_pct": 13.2,
+      "memory_throughput_pct": 38.6,
+      "l2_throughput_pct": 15.4,
+      "dram_throughput_pct": 37.0,
+      "registers_per_thread": 64,
+      "compiler_stack_bytes": 0,
+      "static_smem_bytes": 0,
+      "theoretical_occupancy_pct": 66.67,
+      "achieved_occupancy_pct": 23.74,
+      "note": "Native zero-spill kan plus rinshan draw, capped at 768 blocks (16 blocks/SM x 48 SMs) and launched on the auxiliary stream concurrently with fast_round_reset_kernel."
+    },
+    "fast_cold_warp_kernel": {
+      "games": 32768,
+      "decisions_per_lane": 16,
+      "grid": [
+        384,
+        1,
+        1
+      ],
+      "block": [
+        32,
+        1,
+        1
+      ],
+      "duration_us": 62.8,
+      "compute_throughput_pct": 2.05,
+      "l1_throughput_pct": 2.0,
+      "memory_throughput_pct": 2.6,
+      "l2_throughput_pct": 1.4,
+      "dram_throughput_pct": 2.5,
+      "registers_per_thread": 255,
+      "static_smem_bytes": 2928,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 2.29,
+      "local_load_sectors": 7720,
+      "local_store_sectors": 19421,
+      "note": "Warp-cooperative shared-memory cold kernel used for per-decision, small, and medium queues; one warp per decision keeps the rare win/kan/riichi paths on the fast state instead of materialising a State."
+    },
+    "self_play_cold_kernel": {
+      "games": 524288,
+      "decisions_per_lane": 256,
+      "grid": [
+        144,
+        1,
+        1
+      ],
+      "block": [
+        64,
+        1,
+        1
+      ],
+      "duration_ms": 1.57,
+      "compute_throughput_pct": 11.79,
+      "l1_throughput_pct": 34.4,
+      "memory_throughput_pct": 45.4,
+      "l2_throughput_pct": 45.4,
+      "dram_throughput_pct": 31.4,
+      "registers_per_thread": 255,
+      "static_smem_bytes": 0,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 10.81,
+      "local_load_sectors": 11726687,
+      "local_store_sectors": 22462880,
+      "note": "144-block L2-sized chunked cold kernel for massive long-horizon waves: 9,216 threads x 4.5 KB keeps resident cold stacks inside the 48 MiB L2 cache while it resolves rare transitions and fuses consecutive cold steps."
+    },
+    "lookahead_kernel": {
+      "description": "Phase-cooperative look-ahead: 32 lanes per game judge ron/tsumo for every seat, build the 34 waits with uint4-coalesced SWAR probes, and assemble the four claim mask rows.",
+      "rows": [
+        {
+          "games": 262144,
+          "duration_ms": 8.37,
+          "decisions_per_s": 32354714,
+          "compute_throughput_pct": 40.83,
+          "l1_throughput_pct": 40.83,
+          "memory_throughput_pct": 40.83,
+          "l2_throughput_pct": 37.78,
+          "dram_throughput_pct": 38.05,
+          "registers_per_thread": 72,
+          "stack_bytes": 768,
+          "static_smem_bytes": 4784,
+          "theoretical_occupancy_pct": 58.33,
+          "achieved_occupancy_pct": 53.38,
+          "local_load_sectors": 48033093,
+          "local_store_sectors": 80189860
+        },
+        {
+          "games": 524288,
+          "duration_ms": 16.36,
+          "decisions_per_s": 33854294,
+          "compute_throughput_pct": 41.83,
+          "l1_throughput_pct": 41.83,
+          "memory_throughput_pct": 41.83,
+          "l2_throughput_pct": 38.6,
+          "dram_throughput_pct": 38.7,
+          "registers_per_thread": 72,
+          "stack_bytes": 768,
+          "static_smem_bytes": 4784,
+          "theoretical_occupancy_pct": 58.33,
+          "achieved_occupancy_pct": 53.4,
+          "local_load_sectors": 96066346,
+          "local_store_sectors": 160377674
+        }
+      ],
+      "decisions_per_s": {
+        "8192": 33783337,
+        "262144": 32354714,
+        "524288": 33854294
+      },
+      "note": "Cutting the per-thread stack from 10,048 B to 768 B and moving the wait build to 32-lane uint4-coalesced copies shortened the kernel from 14.95 ms to 8.37 ms at 262,144 lanes and from 29.5 ms to 16.36 ms at 524,288 lanes (about 1.8x), lifting throughput from 18.70M to 32.35M decisions/s at 262,144 lanes. The remaining limit is the stack frame itself: 48.0M/80.2M local sectors at 262,144 lanes put SM, L1, and DRAM within one percentage point of each other on a 41% plateau. Exposed as --lookahead for profiling, not yet fused into the default self-play step."
+    },
+    "legacy_self_play_rows": [
+      {
+        "games": 8192,
+        "duration_ms": 1.09,
+        "memory_throughput_pct": 36.34,
+        "dram_throughput_pct": 36.34,
+        "l2_throughput_pct": 30.94,
+        "compute_throughput_pct": 5.15,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 0.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 10.29
+      },
+      {
+        "games": 32768,
+        "duration_ms": 3.41,
+        "memory_throughput_pct": 47.88,
+        "dram_throughput_pct": 47.88,
+        "l2_throughput_pct": 39.96,
+        "compute_throughput_pct": 6.55,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 14.65
+      },
+      {
+        "games": 65536,
+        "duration_ms": 6.22,
+        "memory_throughput_pct": 52.04,
+        "dram_throughput_pct": 52.04,
+        "l2_throughput_pct": 43.89,
+        "compute_throughput_pct": 7.18,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 5.33,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 15.56
+      },
+      {
+        "games": 131072,
+        "duration_ms": 12.33,
+        "memory_throughput_pct": 52.62,
+        "l2_throughput_pct": 44.56,
+        "compute_throughput_pct": 7.25,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 10.67
+      }
+    ],
+    "nsys": {
+      "tool": "NVIDIA Nsight Systems 2026.5.2",
+      "kernel_gpu_time_pct": 95.3,
+      "instances": 2,
+      "warmup_ms": 1.72,
+      "timed_ms": 6.17,
+      "note": "8,192 lanes, 8 decisions; host API work is negligible inside the timed loop"
+    },
+    "gap_to_85_pct": "The rules fast path clears the 85% target at every profiled batch: self_play_hot_kernel reaches 85.72% Compute SOL at 524,288 x 16, 86.07% at 524,288 x 32, and 87.48% at 1,048,576 x 16, with 48 registers, zero compiler spills, 4 KB bank-conflict-free transposed shared memory, and 83.33% theoretical occupancy. The warp encoders sit below it and are bandwidth-bound rather than latency-bound: observe_warp_kernel 74.3% SM/Mem/L1 SOL at 32,768 games rising to 79.8% at 131,072, and packet_warp_kernel 83.0% SM with 68.6% DRAM at 32,768 games and 76.9% SM with 80.3% Mem / 77.2% DRAM at 65,536, where 610 MB of stores in 1.017 ms is 600 GB/s of effective write bandwidth at 100% store coalescing. fast_init_reset_kernel is memory-bound at 72.0% Mem/L2 SOL; lookahead_kernel plateaus near 41% because its 768 B per-thread stack frame still produces 48.0M/80.2M local sectors at 262,144 lanes. End-to-end rules throughput rose from 51.6M to 3.21B median (3.26B peak) decisions/s.",
+    "optimizations_applied": [
+      "AoSoA-32 warp-interleaved fast state (160 B/game hot) split across fast_hot.cu (48-register zero-spill wavefront plus the kExternalAction template), native zero-spill fast_kan.cu (768 blocks, contiguous chunking), fast_reset.cu (initial reset plus haitei round reset, 80 registers, 0 spills, 12.8 KB shared memory), and hybrid fast_cold.cu (384-block warp-cooperative cold kernel plus 144-block L2-sized chunked long-horizon kernel)",
+      "bank-conflict-free transposed shared-memory hands sh_h[16][64] (4 KB/block, 20 blocks/SM = 40 warps/SM = 83.3% theoretical occupancy)",
+      "4-bit packed suit_flags (976 KB, eliminating 99.89% of riichi false positives) and 2-bit packed shanten table (7.75 MiB vs 73.1 MiB) in shared headers",
+      "warp-cooperative 8-game block-coalesced observe.cu (48 registers, 0 spills, 83.3% occupancy, single-pass init with overlapped shanten L2 prefetch) and packet.cu (47 registers, 0 spills, 83.3% occupancy, two lanes per row, 100% store coalescing) operating directly on FastBatch",
+      "cached per-mode CUDA Graph DAG for external inspection, four graph variants keyed by observe/packet, with observe forked onto aux_stream and joined after packet",
+      "native FastBatch RL policy loop: reset, step/step_auto, and coalesced download_legal_masks/current_players/terminated",
+      "32-lane uint4-coalesced SWAR lookahead_kernel with the per-thread stack cut from 10,048 B to 768 B (14.95 -> 8.37 ms at 262,144 lanes, 29.5 -> 16.36 ms at 524,288 lanes)",
+      "branchless SWAR hand_can_win_mask / fast_prove_not_riichi pruning, single-ctz32 action select, 3-suit packed popcount, and packed control words for loop-invariant kan counts and tenpai flags",
+      "lazy yaku_lookahead and init_round_from_prepared<true> on the cold path, fused consecutive cold transitions, selective deck unpack (14-25 B vs 136 B), and the L2-sized 144-block cold grid"
+    ],
+    "rules_kernel": [
+      {
+        "games": 8192,
+        "duration_ms": 1.09,
+        "memory_throughput_pct": 36.34,
+        "dram_throughput_pct": 36.34,
+        "l2_throughput_pct": 30.94,
+        "compute_throughput_pct": 5.15,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 0.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 10.29
+      },
+      {
+        "games": 32768,
+        "duration_ms": 3.41,
+        "memory_throughput_pct": 47.88,
+        "dram_throughput_pct": 47.88,
+        "l2_throughput_pct": 39.96,
+        "compute_throughput_pct": 6.55,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 14.65
+      },
+      {
+        "games": 65536,
+        "duration_ms": 6.22,
+        "memory_throughput_pct": 52.04,
+        "dram_throughput_pct": 52.04,
+        "l2_throughput_pct": 43.89,
+        "compute_throughput_pct": 7.18,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 5.33,
+        "theoretical_occupancy_pct": 16.67,
+        "achieved_occupancy_pct": 15.56
+      },
+      {
+        "games": 131072,
+        "duration_ms": 12.33,
+        "memory_throughput_pct": 52.62,
+        "l2_throughput_pct": 44.56,
+        "compute_throughput_pct": 7.25,
+        "registers_per_thread": 255,
+        "stack_bytes": 24832,
+        "waves_per_sm": 10.67
+      }
+    ],
+    "legacy_observation_kernel": [
+      {
+        "games": 32768,
+        "duration_ms": 5.93,
+        "memory_throughput_pct": 71.28,
+        "dram_throughput_pct": 6.56,
+        "l2_throughput_pct": 71.28,
+        "compute_throughput_pct": 7.59,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 1.33,
+        "theoretical_occupancy_pct": 33.33,
+        "achieved_occupancy_pct": 30.33
+      },
+      {
+        "games": 65536,
+        "duration_ms": 9.62,
+        "memory_throughput_pct": 87.69,
+        "dram_throughput_pct": 7.92,
+        "l2_throughput_pct": 87.69,
+        "compute_throughput_pct": 9.34,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 2.67,
+        "theoretical_occupancy_pct": 33.33,
+        "achieved_occupancy_pct": 30.86
+      },
+      {
+        "games": 131072,
+        "duration_ms": 19.04,
+        "memory_throughput_pct": 88.48,
+        "l2_throughput_pct": 88.48,
+        "compute_throughput_pct": 9.44,
+        "registers_per_thread": 128,
+        "stack_bytes": 10048,
+        "waves_per_sm": 5.33
+      }
+    ],
+    "legacy_packet_kernel": [
+      {
+        "games": 65536,
+        "duration_ms": 9.69,
+        "memory_throughput_pct": 83.44,
+        "dram_throughput_pct": 19.49,
+        "l2_throughput_pct": 83.44,
+        "compute_throughput_pct": 3.7,
+        "registers_per_thread": 64,
+        "stack_bytes": 10048,
+        "waves_per_sm": 1.33,
+        "theoretical_occupancy_pct": 66.67,
+        "achieved_occupancy_pct": 51.98
+      },
+      {
+        "games": 131072,
+        "duration_ms": 18.28,
+        "memory_throughput_pct": 88.58,
+        "l2_throughput_pct": 88.58,
+        "compute_throughput_pct": 3.94,
+        "registers_per_thread": 64,
+        "stack_bytes": 10048,
+        "waves_per_sm": 2.67
+      }
+    ],
+    "cooperative_attempts": [
+      {
+        "mapping": "warp-per-game, local state",
+        "games": 8192,
+        "decisions_per_s": 370218,
+        "status": "rejected: 32x fewer active lanes"
+      },
+      {
+        "mapping": "warp-per-game, shared state, two warps/block",
+        "games": 8192,
+        "decisions_per_s": 701496,
+        "games_32768_decisions_per_s": 714386,
+        "thread_per_game_games_8192_decisions_per_s": 11896582,
+        "status": "rejected: 17x slower than thread-per-game; shared state only cut the stack from 24.8 to 22.7 KiB"
+      }
+    ],
+    "integration_attempts": [
+      {
+        "mode": "fused rules + observation (default)",
+        "games": 8192,
+        "decisions_per_s": 5971325
+      },
+      {
+        "mode": "CUDA graph: one rules kernel + standalone observation kernel per decision",
+        "games": 8192,
+        "decisions_per_s": 3338573,
+        "status": "rejected: 44% slower; per-decision state reload and 512 graph nodes"
+      },
+      {
+        "mode": "warp-per-game self-play with shared state",
+        "games": 8192,
+        "decisions_per_s": 701496,
+        "status": "rejected: 17x slower"
+      }
+    ],
+    "self_play_after_copy_removal": {
+      "games": 131072,
+      "duration_ms": 211.6,
+      "memory_throughput_pct": 69.85,
+      "compute_throughput_pct": 15.92,
+      "registers_per_thread": 255,
+      "stack_bytes": 5664,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 15.86,
+      "note": "in-place terminal/pass/round transitions removed 19.2 KiB of per-thread local stack; rules throughput rose from 12.26M to 49.1M decisions/s at 131072 lanes"
+    },
+    "self_play_after_dora_shrink": {
+      "games": 131072,
+      "duration_ms": 212.01,
+      "memory_throughput_pct": 68.32,
+      "compute_throughput_pct": 15.64,
+      "registers_per_thread": 255,
+      "stack_bytes": 5280,
+      "theoretical_occupancy_pct": 16.67,
+      "achieved_occupancy_pct": 15.83,
+      "note": "i8 dora row/indicator arrays cut another 384 bytes of stack; rules throughput rose to 39.6M at 8192 and 50.3M at 131072 decisions/s"
+    },
+    "large_batch_scaling": [
+      {
+        "games": 131072,
+        "memory_throughput_pct": 68.32,
+        "duration_ms": 212.01,
+        "achieved_occupancy_pct": 15.83,
+        "decisions_per_s": 39602381
+      },
+      {
+        "games": 524288,
+        "memory_throughput_pct": 76.18,
+        "duration_ms": 97.09,
+        "achieved_occupancy_pct": 15.76,
+        "decisions_per_s": 51589499
+      },
+      {
+        "games": 1048576,
+        "memory_throughput_pct": 75.24,
+        "duration_ms": 196.49,
+        "achieved_occupancy_pct": 15.51,
+        "decisions_per_s": 54910408
+      },
+      {
+        "games": 2097152,
+        "memory_throughput_pct": 76.11,
+        "duration_ms": 217.25,
+        "achieved_occupancy_pct": 15.3,
+        "decisions_per_s": 47888100
+      }
+    ],
+    "block_scaling": {
+      "threads_per_block": 64,
+      "note": "64-thread blocks double the resident block count at the same occupancy; 8,192-lane rules 39.6M -> 42.9M, observation 7.32M -> 8.52M, packet 5.66M -> 6.52M"
+    }
+  },
+  "yaku_lookahead_reset_pass": {
+    "date": "2026-12-01",
+    "scope": "Zero-stack register-packed yaku_evaluate, 4-games/warp compact lookahead_kernel, AoS-144 deck with shared-staged ColdMeta init/round resets, native fast_yaku_discard_kernel (full ron/pon/open-kan/chi claim windows and dedicated overlapped yaku_queue), device SWAR hand_can_win_all and hand_can_riichi early exit, two-barrier observe_warp_kernel, and 1-action/lane stride-20 transposed packet_warp_kernel.",
+    "gpu_state": "RTX 5070 (sm_120, CUDA 13.5, driver 620.73.04); three-repeat medians.",
+    "commands": {
+      "rules_long": "mahcu_cuda_bench --games 524288 --decisions 1024 --warmup 0 --repeats 3 --tables mahcu/assets",
+      "rules_short": "mahcu_cuda_bench --games 524288 --decisions 16 --warmup 0 --repeats 5 --tables mahcu/assets",
+      "encoders": "mahcu_cuda_bench --games <8192|32768|131072> --decisions <256|64|16> --repeats 3 --tables mahcu/assets, adding --observe, --packet, or both",
+      "lookahead": "mahcu_cuda_bench --games <8192|262144|524288> --lookahead --repeats <10|5|3> --tables mahcu/assets",
+      "nsys": "nsys profile --cuda-graph-trace=node --stats=true -o <out> ./build/default/cuda/mahcu_cuda_bench --games <N> --decisions <D> --warmup 0 --repeats 1 --tables mahcu/assets"
+    },
+    "results": [
+      {"games": 524288, "decisions_per_lane": 16, "observe": false, "packet": false, "decisions_per_s_samples": [1548545630, 3470451279, 3461972098, 3077963678, 2651025407], "decisions_per_s_median": 3077963678, "decisions_per_s_peak": 3470451279},
+      {"games": 524288, "decisions_per_lane": 1024, "observe": false, "packet": false, "decisions_per_s_samples": [2051818607, 2062799097, 2062622059], "decisions_per_s_median": 2062622059, "wall_ms_median": 260},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": false, "decisions_per_s_samples": [77008131, 82063511, 82996147], "decisions_per_s_median": 82063511, "wall_ms_median": 25.6},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": false, "decisions_per_s_samples": [144598305, 176007865, 158776994], "decisions_per_s_median": 158776994},
+      {"games": 131072, "decisions_per_lane": 16, "observe": true, "packet": false, "decisions_per_s_samples": [151949914, 162311436, 162208590], "decisions_per_s_median": 162208590},
+      {"games": 8192, "decisions_per_lane": 256, "observe": false, "packet": true, "decisions_per_s_samples": [39733188, 42171238, 41858841], "decisions_per_s_median": 41858841},
+      {"games": 32768, "decisions_per_lane": 64, "observe": false, "packet": true, "decisions_per_s_samples": [50239058, 51354384, 52240275], "decisions_per_s_median": 51354384},
+      {"games": 8192, "decisions_per_lane": 256, "observe": true, "packet": true, "decisions_per_s_samples": [35336067, 35782984, 36422101], "decisions_per_s_median": 35782984},
+      {"games": 32768, "decisions_per_lane": 64, "observe": true, "packet": true, "decisions_per_s_samples": [40223730, 44302784, 43196215], "decisions_per_s_median": 43196215},
+      {"games": 8192, "lookahead": true, "repeats": 10, "decisions_per_s_samples": [370638472, 367868939, 368398327], "decisions_per_s_median": 368398327},
+      {"games": 262144, "lookahead": true, "repeats": 5, "decisions_per_s_samples": [371296998, 364766542, 371691223], "decisions_per_s_median": 371296998},
+      {"games": 524288, "lookahead": true, "repeats": 3, "decisions_per_s_samples": [369566680, 375860291, 359774258], "decisions_per_s_median": 369566680}
+    ],
+    "ncu_summary": {
+      "lookahead_kernel_262144": {"duration_us": 833.7, "sm_sol_pct": 58.35, "dram_sol_pct": 29.58, "threads_per_inst": 27.64, "registers": 96, "shared_bytes": 5632, "local_sectors": 0},
+      "observe_warp_kernel_32768": {"duration_us": 174.8, "sm_sol_pct": 70.99, "dram_sol_pct": 55.52, "registers": 48, "shared_bytes": 19840, "local_sectors": 0},
+      "observe_warp_kernel_131072": {"duration_us": 653.2, "sm_sol_pct": 72.86, "dram_sol_pct": 61.06, "registers": 48, "shared_bytes": 19840, "local_sectors": 0},
+      "packet_warp_kernel_32768": {"duration_us": 507.1, "sm_sol_pct": 72.17, "mem_sol_pct": 79.21, "dram_sol_pct": 75.85, "write_gb_s": 594.4, "registers": 48, "shared_bytes": 18304, "local_sectors": 0},
+      "packet_warp_kernel_65536": {"duration_us": 1007.5, "sm_sol_pct": 72.25, "mem_sol_pct": 80.72, "dram_sol_pct": 77.58, "write_gb_s": 606.0, "registers": 48, "shared_bytes": 18304, "local_sectors": 0},
+      "fast_init_reset_kernel_524288": {"duration_ms": 0.814, "registers": 80, "shared_bytes": 13824, "local_sectors": 0},
+      "fast_round_reset_kernel_524288": {"duration_ms": 1.256, "lts_sol_pct": 45.3, "registers": 112, "shared_bytes": 13824, "local_sectors": 0}
+    },
+    "nsys_kernel_totals_ms": {
+      "rules_524288_x_1024": {
+        "before": {"self_play_hot_kernel": 170.2, "self_play_cold_kernel": 133.7, "fast_round_reset_kernel": 46.7, "fast_kan_kernel": 24.9, "wall": 317.0, "decisions_per_s": 1692231779},
+        "after": {"self_play_hot_kernel": 186.5, "self_play_cold_kernel": 44.8, "fast_round_reset_kernel": 43.8, "fast_yaku_discard_kernel": 30.0, "fast_kan_kernel": 29.3, "sum_ms": 334.4, "wall_ms_median": 260.0, "decisions_per_s": 2062622059}
+      }
+    },
+    "notes": "On 524,288 x 1,024 rules, native yaku-discard claim handling, game-end/new-game fast resets, impossible kan-kokushi removal, and SWAR device hand_can_win_all/hand_can_riichi cut self_play_cold_kernel from 133.7 ms to 44.8 ms (-66.5%) while fast_yaku_discard_kernel overlaps fast_round_reset_kernel on a dedicated queue/stream. Lookahead jumps ~12x (8.37 ms -> 0.834 ms at 262k) with zero local spills; packet_warp_kernel reaches 606 GB/s (90.2% of nominal 672 GB/s GDDR7 peak) at 100% store coalescing."
+  },
+  "commands": {
+    "sweep": "mahcu_cuda_bench --games <games> --decisions <decisions> --warmup <warmup> --repeats 3 --tables mahcu/assets, one invocation per results row, adding --observe, --packet, or both for the encoder rows",
+    "lookahead": "mahcu_cuda_bench --games <games> --lookahead --repeats <R> --tables mahcu/assets, with R = 10, 5, and 3 for 8,192, 262,144, and 524,288 games",
+    "ncu": [
+      "ncu --metrics gpu__time_duration.sum,dram__throughput.avg.pct_of_peak_sustained_elapsed,gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed,l1tex__throughput.avg.pct_of_peak_sustained_elapsed,lts__throughput.avg.pct_of_peak_sustained_elapsed,lts__t_sector_hit_rate.pct,sm__throughput.avg.pct_of_peak_sustained_elapsed,sm__warps_active.avg.pct_of_peak_sustained_active,sm__maximum_warps_per_active_cycle_pct,launch__registers_per_thread,launch__shared_mem_per_block_static,l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum,smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct,smsp__sass_average_data_bytes_per_sector_mem_global_op_st.pct --launch-count 1 mahcu_cuda_bench --games <games> --decisions <decisions> --warmup 0 --repeats 1 --tables mahcu/assets"
+    ],
+    "nsys": "nsys profile --stats=true -t cuda,nvtx -o /tmp/mahcu mahcu_cuda_bench --games 8192 --decisions 8 --warmup 2 --tables mahcu/assets"
+  },
+  "build_profiles": {
+    "standard": "C++23 (newest nvcc 13.5 dialect)",
+    "release": {
+      "host_flags": "-O3 -DNDEBUG -flto=thin -march=native",
+      "cuda_flags": "-O3, ptxas -O3, --threads=0 --split-compile=0",
+      "clean_compile_s": 88.2
+    },
+    "debug": {
+      "host_flags": "-O0 -g3",
+      "cuda_flags": "-g -G",
+      "thin_lto": false
+    },
+    "clang_cuda": {
+      "clean_compile_s": 23.9,
+      "rules_8192_decisions_per_s": 19900000,
+      "rules_131072_decisions_per_s": 24500000,
+      "note": "Clang CUDA compiles about 3.7x faster but the binary is about 1.9x slower than nvcc."
+    },
+    "max_ceiling": {
+      "extra_flags": "--extra-device-vectorization, --allow-expensive-optimizations=true, host -march=native/ThinLTO",
+      "clean_compile_s": 88.9,
+      "rules_8192_decisions_per_s": 38700000,
+      "rules_131072_decisions_per_s": 48500000,
+      "note": "No consistent throughput gain over the release profile."
+    },
+    "ccache": {
+      "touch_rebuild_s": 0.56,
+      "cold_clean_build_s": 88.2,
+      "launcher": "mahcu/tools/ccache-wrapper.sh"
+    }
+  }
+}

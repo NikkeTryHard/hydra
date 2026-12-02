@@ -1,0 +1,126 @@
+cmake_minimum_required(VERSION 3.28)
+project(mahcu VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# C++23 headers can trigger standard-library module scans that this project
+# never consumes. Disable scanning; it only adds Ninja dyndep work.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g3")
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
+
+# Local toolchain defaults: mold for every link and ccache for C/C++/CUDA
+# compiles. Both are optional so the project still configures on a plain box.
+find_program(MAHCU_MOLD mold)
+if(MAHCU_MOLD)
+    add_link_options(-fuse-ld=mold)
+endif()
+option(MAHCU_THIN_LTO "Use ThinLTO for host release builds" ON)
+option(MAHCU_NATIVE "Tune host release code for this machine" ON)
+if(MAHCU_THIN_LTO)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -flto=thin")
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -flto=thin")
+    set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -flto=thin")
+endif()
+if(MAHCU_NATIVE)
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
+endif()
+find_program(MAHCU_CCACHE ccache)
+if(MAHCU_CCACHE)
+    set(MAHCU_CCACHE_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/tools/ccache-wrapper.sh")
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${MAHCU_CCACHE_LAUNCHER})
+    set(CMAKE_CUDA_COMPILER_LAUNCHER ${MAHCU_CCACHE_LAUNCHER})
+endif()
+
+option(MAHCU_ENABLE_CUDA "Build the CUDA batch kernel" ON)
+option(MAHCU_WERROR "Treat compiler warnings as errors" ON)
+option(MAHCU_TIDY "Run clang-tidy as part of the build" OFF)
+option(MAHCU_BUILD_PYTHON "Build the pybind11 module" OFF)
+
+add_library(mahcu_rules STATIC
+    src/tables.cpp
+    src/engine.cpp
+)
+target_include_directories(mahcu_rules PUBLIC include)
+target_compile_features(mahcu_rules PUBLIC cxx_std_23)
+
+set(MAHCU_WARNINGS
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wshadow
+    -Wconversion
+    -Wsign-conversion
+    -Wcast-qual
+    -Wdouble-promotion
+    -Wformat=2
+    -Wold-style-cast
+    -Wundef
+    -Wnull-dereference
+    -Woverloaded-virtual
+)
+target_compile_options(mahcu_rules PRIVATE ${MAHCU_WARNINGS})
+if(MAHCU_WERROR)
+    target_compile_options(mahcu_rules PRIVATE -Werror)
+endif()
+
+if(MAHCU_TIDY)
+    find_program(MAHCU_CLANG_TIDY clang-tidy)
+    if(NOT MAHCU_CLANG_TIDY)
+        message(FATAL_ERROR "MAHCU_TIDY is ON but clang-tidy was not found")
+    endif()
+    set_target_properties(mahcu_rules PROPERTIES CXX_CLANG_TIDY "${MAHCU_CLANG_TIDY}")
+endif()
+
+add_executable(mahcu_selftest tests/test_core.cpp)
+target_link_libraries(mahcu_selftest PRIVATE mahcu_rules)
+target_compile_options(mahcu_selftest PRIVATE ${MAHCU_WARNINGS})
+
+add_executable(mahcu_cpu_bench tools/bench_cpu.cpp)
+target_link_libraries(mahcu_cpu_bench PRIVATE mahcu_rules)
+target_compile_options(mahcu_cpu_bench PRIVATE ${MAHCU_WARNINGS})
+
+enable_testing()
+add_test(NAME mahcu_selftest COMMAND mahcu_selftest ${CMAKE_CURRENT_SOURCE_DIR}/assets)
+
+if(MAHCU_BUILD_PYTHON)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+    find_package(pybind11 CONFIG REQUIRED)
+    pybind11_add_module(mahcu_core src/bindings.cpp)
+    target_link_libraries(mahcu_core PRIVATE mahcu_rules)
+    target_compile_options(mahcu_core PRIVATE -Wall -Wextra -Wshadow)
+endif()
+
+find_program(MAHCU_CPPCHECK cppcheck)
+if(MAHCU_CPPCHECK)
+    add_custom_target(cppcheck
+        COMMAND ${MAHCU_CPPCHECK}
+            --enable=warning,performance,portability,style
+            --inconclusive
+            --check-level=normal
+            --suppress=shadowFunction
+            --suppress=useStlAlgorithm
+            --std=c++23
+            --error-exitcode=1
+            --inline-suppr
+            --quiet
+            -I ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        COMMENT "cppcheck (warnings, performance, portability)"
+        VERBATIM
+    )
+endif()
+
+if(MAHCU_ENABLE_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 23)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    add_subdirectory(cuda)
+endif()

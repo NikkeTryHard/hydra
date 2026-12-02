@@ -9,7 +9,7 @@ runs/
 .serena/
 vendor/hydra2/
 /ppo.local.args
-# h3sim build products and generated tables
-/sim/assets/*.bin
+# MahCu build products and generated tables
+/mahcu/assets/*.bin
 /.jax-cache/
 /build/
