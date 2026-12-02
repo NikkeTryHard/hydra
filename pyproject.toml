@@ -36,9 +36,9 @@ pytest = "==9.2.0"
 pytest-xdist = "==3.8.0"
 ruff = "==0.17.6"
 pip = "==26.3"
-pyrefly = "==1.5.0"
-jax = { version = "==0.11.1", extras = ["cuda13"] }
-jaxlib = "==0.11.1"
+pyrefly = "==1.5.1"
+jax = { version = "==0.12.1", extras = ["cuda13"] }
+jaxlib = "==0.12.1"
 mahjax = { git = "https://github.com/nissymori/mahjax.git", rev = "d4ca79a49676232f48d275d746d7b26dc50a534d" }
 svgwrite = "==1.4.3"
 typing-extensions = ">=4.16,<5"
@@ -57,6 +57,10 @@ typecheck = "pyrefly check python tests"
 lsp = "pyrefly lsp"
 lint = "ruff check python tests"
 format-check = "ruff format --check python tests"
+cuda-configure = "cmake --preset default"
+cuda-build = "cmake --build build/hydra3 -j"
+cuda-test = "ctest --test-dir build/hydra3 --output-on-failure"
+gen-fixtures = "python scripts/gen_policy_fixture.py --scorer edit && python scripts/gen_policy_fixture.py --scorer plain --out tests/fixtures/policy_v2_plain_fixture.safetensors"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
