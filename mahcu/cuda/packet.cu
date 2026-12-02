@@ -73,6 +73,7 @@ constexpr u8 kKeptDrawnPresent = 1U << 2U;
 constexpr u8 kKeptDrawnRed = 1U << 3U;
 constexpr u8 kKeptKanDeclared = 1U << 4U;
 constexpr u8 kKeptOfferedDrawn = 1U << 5U;
+constexpr u8 kKeptRoundStart = 1U << 6U;
 
 struct KeptState {
     u64 top32_33[2][4];
@@ -139,11 +140,18 @@ struct Phase1Buf {
     u8 meld_action[kPlayers * kMaxMelds];
 };
 
+struct Phase2Buf {
+    u32 tok_u32[16][kTokRowU32Stride];
+    u32 comp_dec_idx;
+    u32 comp_act_off;
+    u32 comp_legal_cnt;
+};
+
 struct alignas(16) PacketScratch {
     KeptState kept;
     union {
         Phase1Buf p1;
-        u32 tok_u32[16][kTokRowU32Stride];
+        Phase2Buf p2;
     } buf;
 };
 
@@ -677,13 +685,13 @@ __device__ __forceinline__ int4 encode_descriptor_quad(const KeptState &k, int a
     return make_int4(removal_red1, 0, 0, claim_intent);
 }
 
-template <typename Loader>
+template <typename Loader, bool kCompactArchive = false>
 // Five blocks/SM (40 warps, 83.3% occupancy) caps the register file at
 // 65,536 / (5 x 256) = 51.2 regs/thread, i.e. <= 48 after allocation
 // granularity. Static shared memory already fits (91,520 B of 102,400 B).
 __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         Loader loader, std::uint16_t *MAHCU_RESTRICT out_tokens,
-        std::int32_t *MAHCU_RESTRICT out_descriptors, int games) {
+        std::int32_t *MAHCU_RESTRICT out_descriptors, CompactArchiveViews archive, int games) {
     using namespace token_wire_detail;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -835,6 +843,14 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         __syncthreads();
         if (game >= games) {
             return;
+        }
+        if constexpr (kCompactArchive) {
+            if (view.terminated != 0U || view.truncated != 0U) {
+                if (lane == 0 && archive.turn_dec_map != nullptr) {
+                    archive.turn_dec_map[game] = -1;
+                }
+                return;
+            }
         }
 
         const int cur = static_cast<int>(view.cur);
@@ -1234,6 +1250,11 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
             ((disc & kRiverRiichiBit) == 0U)) {
             kflags |= kKeptOfferedDrawn;
         }
+        if constexpr (kCompactArchive) {
+            if (ws.kept.flags == 0U) {
+                kflags |= kKeptRoundStart;
+            }
+        }
         ws.kept.flags = kflags;
     }
     __syncwarp();
@@ -1392,8 +1413,53 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     // Phase 2a: union-reuse shared memory for token rows 0..31, encoded 16 at a
     // time by lane pairs (lane 2r and 2r+1 own row r, each half the columns).
     // Two passes cover all 32 face rows; each pass flushes 96 x uint4.
+    if constexpr (kCompactArchive) {
+        if (lane == 0) {
+            const u32 legal_cnt = static_cast<u32>(__popc(ws.kept.legal[0]) +
+                                                   __popc(ws.kept.legal[1]) +
+                                                   __popc(ws.kept.legal[2]));
+            const u32 dec_idx = atomicAdd(archive.d_dec_cursor, 1U);
+            const u32 act_off = atomicAdd(archive.d_act_cursor, legal_cnt);
+            ws.buf.p2.comp_dec_idx = dec_idx;
+            ws.buf.p2.comp_act_off = act_off;
+            ws.buf.p2.comp_legal_cnt = legal_cnt;
+            if (archive.d_turn_active != nullptr) {
+                atomicAdd(archive.d_turn_active, 1U);
+            }
+            const bool fits = (dec_idx < archive.cap_dec) &&
+                              (act_off + legal_cnt <= archive.cap_act);
+            if (archive.turn_dec_map != nullptr) {
+                archive.turn_dec_map[game] = fits ? static_cast<i32>(dec_idx) : -1;
+            }
+            if (fits) {
+                archive.offsets[dec_idx] = act_off;
+                archive.legal_count[dec_idx] = static_cast<u8>(legal_cnt);
+                archive.slot[dec_idx] = static_cast<u16>(game);
+                archive.seat[dec_idx] = static_cast<u8>(ws.kept.cur);
+                if (archive.round_id != nullptr) {
+                    archive.round_id[dec_idx] = static_cast<u8>(ws.kept.round);
+                }
+                if (archive.step_flags != nullptr) {
+                    const u8 rstart = ((ws.kept.flags & kKeptRoundStart) != 0U) ? 1U : 0U;
+                    const u8 rdecl =
+                            (((ws.kept.flags0 >> static_cast<u32>(4 + ws.kept.cur)) & 1U) != 0U)
+                                    ? 2U
+                                    : 0U;
+                    archive.step_flags[dec_idx] = static_cast<u8>(rstart | rdecl);
+                }
+            }
+        }
+        __syncwarp();
+        if (ws.buf.p2.comp_dec_idx >= archive.cap_dec ||
+            ws.buf.p2.comp_act_off + ws.buf.p2.comp_legal_cnt > archive.cap_act) {
+            return;
+        }
+    }
     auto *tok_dst = reinterpret_cast<uint4 *>(
-            out_tokens + static_cast<std::size_t>(game) * static_cast<std::size_t>(kTokenFloats));
+            (kCompactArchive ? archive.tokens : out_tokens) +
+            static_cast<std::size_t>(kCompactArchive ? ws.buf.p2.comp_dec_idx
+                                                     : static_cast<u32>(game)) *
+                    static_cast<std::size_t>(kTokenFloats));
 #pragma unroll 1
     for (int base = 0; base < 32; base += 16) {
         const int r = lane >> 1;
@@ -1406,21 +1472,21 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         const u64 r_t2 = __shfl_sync(fast::kFullWarp, top2, src_lane);
         const u64 r_t3 = __shfl_sync(fast::kFullWarp, top3, src_lane);
         encode_tile_row_half(ws.kept, src_lane, r_pub_cnt, r_pub_red, r_t0, r_t1, r_t2, r_t3,
-                             half, reinterpret_cast<u16 *>(ws.buf.tok_u32[r]));
+                             half, reinterpret_cast<u16 *>(ws.buf.p2.tok_u32[r]));
         __syncwarp();
         for (int i = lane; i < 96; i += 32) {
             const int row = i / 6;
             const int c = (i - row * 6) * 4;
             __stcs(&tok_dst[base * 6 + i],
-                   make_uint4(ws.buf.tok_u32[row][c + 0], ws.buf.tok_u32[row][c + 1],
-                              ws.buf.tok_u32[row][c + 2], ws.buf.tok_u32[row][c + 3]));
+                   make_uint4(ws.buf.p2.tok_u32[row][c + 0], ws.buf.p2.tok_u32[row][c + 1],
+                              ws.buf.p2.tok_u32[row][c + 2], ws.buf.p2.tok_u32[row][c + 3]));
         }
         __syncwarp();
     }
 
     // Phase 2b: rows 32..38 (faces 32..33, seats 34..37, match 38), flush 42 x uint4.
     if (lane < 7) {
-        auto *row_u16 = reinterpret_cast<u16 *>(ws.buf.tok_u32[lane]);
+        auto *row_u16 = reinterpret_cast<u16 *>(ws.buf.p2.tok_u32[lane]);
         if (lane < 2) {
             encode_tile_row(ws.kept, 32 + lane, static_cast<int>(ws.kept.pub_cnt32_33[lane]),
                             static_cast<int>(ws.kept.pub_red32_33[lane]), ws.kept.top32_33[lane][0],
@@ -1438,8 +1504,81 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         const int row = i / 6;
         const int c = (i - row * 6) * 4;
         __stcs(&tok_dst[192 + i],
-               make_uint4(ws.buf.tok_u32[row][c + 0], ws.buf.tok_u32[row][c + 1],
-                          ws.buf.tok_u32[row][c + 2], ws.buf.tok_u32[row][c + 3]));
+               make_uint4(ws.buf.p2.tok_u32[row][c + 0], ws.buf.p2.tok_u32[row][c + 1],
+                          ws.buf.p2.tok_u32[row][c + 2], ws.buf.p2.tok_u32[row][c + 3]));
+    }
+
+    if constexpr (kCompactArchive) {
+        // Phase 3 (compacted int8 CSR): extract ascending legal action ids into
+        // shared memory, then pack each legal action's 16 columns into one 16-byte
+        // uint4 store while tracking the unique touched-token bitmask.
+        __syncwarp();
+        auto *sh_legal = reinterpret_cast<u8 *>(ws.buf.p2.tok_u32);
+        const u32 m0 = ws.kept.legal[0];
+        const u32 m1 = ws.kept.legal[1];
+        const u32 m2 = ws.kept.legal[2];
+        const u32 c0 = static_cast<u32>(__popc(m0));
+        const u32 c1 = static_cast<u32>(__popc(m1));
+        const u32 lt = (1U << static_cast<u32>(lane)) - 1U;
+        if (((m0 >> static_cast<u32>(lane)) & 1U) != 0U) {
+            sh_legal[__popc(m0 & lt)] = static_cast<u8>(lane);
+        }
+        if (((m1 >> static_cast<u32>(lane)) & 1U) != 0U) {
+            sh_legal[c0 + static_cast<u32>(__popc(m1 & lt))] = static_cast<u8>(32 + lane);
+        }
+        if (lane < (kMaxActions - 64) && (((m2 >> static_cast<u32>(lane)) & 1U) != 0U)) {
+            sh_legal[c0 + c1 + static_cast<u32>(__popc(m2 & lt))] = static_cast<u8>(64 + lane);
+        }
+        __syncwarp();
+
+        auto pack_i8x4 = [](int4 q) -> u32 {
+            return static_cast<u32>(static_cast<u8>(static_cast<i8>(q.x))) |
+                   (static_cast<u32>(static_cast<u8>(static_cast<i8>(q.y))) << 8U) |
+                   (static_cast<u32>(static_cast<u8>(static_cast<i8>(q.z))) << 16U) |
+                   (static_cast<u32>(static_cast<u8>(static_cast<i8>(q.w))) << 24U);
+        };
+        const u32 comp_dec_idx = ws.buf.p2.comp_dec_idx;
+        const u32 comp_act_off = ws.buf.p2.comp_act_off;
+        const u32 comp_legal_cnt = ws.buf.p2.comp_legal_cnt;
+        auto *desc_i8_dst = reinterpret_cast<uint4 *>(
+                archive.desc_i8 +
+                static_cast<std::size_t>(comp_act_off) * static_cast<std::size_t>(16));
+        u64 touched = (1ULL << 34U) | (1ULL << 38U);
+#pragma unroll 1
+        for (u32 idx = static_cast<u32>(lane); idx < comp_legal_cnt; idx += 32U) {
+            const int action = static_cast<int>(sh_legal[idx]);
+            const int4 q0 = encode_descriptor_quad(ws.kept, action, 0);
+            const int4 q1 = encode_descriptor_quad(ws.kept, action, 1);
+            const int4 q2 = encode_descriptor_quad(ws.kept, action, 2);
+            const int4 q3 = encode_descriptor_quad(ws.kept, action, 3);
+            desc_i8_dst[idx] =
+                    make_uint4(pack_i8x4(q0), pack_i8x4(q1), pack_i8x4(q2), pack_i8x4(q3));
+            if (q0.z >= 0 && q0.z < kPlayers) {
+                touched |= (1ULL << static_cast<u32>(34 + q0.z));
+            }
+            if (q0.w >= 0 && q0.w < kTileTypes) {
+                touched |= (1ULL << static_cast<u32>(q0.w));
+            }
+            if (q1.w >= 0 && q1.w < kTileTypes) {
+                touched |= (1ULL << static_cast<u32>(q1.w));
+            }
+            if (q2.x >= 0 && q2.x < kTileTypes) {
+                touched |= (1ULL << static_cast<u32>(q2.x));
+            }
+            if (q2.y >= 0 && q2.y < kTileTypes) {
+                touched |= (1ULL << static_cast<u32>(q2.y));
+            }
+            if (q2.z >= 0 && q2.z < kTileTypes) {
+                touched |= (1ULL << static_cast<u32>(q2.z));
+            }
+        }
+        for (int off = 16; off >= 1; off >>= 1) {
+            touched |= __shfl_xor_sync(fast::kFullWarp, touched, off);
+        }
+        if (lane == 0 && archive.max_readout != nullptr) {
+            archive.max_readout[comp_dec_idx] = static_cast<u8>(__popcll(touched));
+        }
+        return;
     }
 
     // Phase 3: action descriptors. One action per lane, 4 straight-line quads
@@ -1518,7 +1657,7 @@ void launch_packet_state(const State *states, std::uint16_t *tokens, std::int32_
                          int games, cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        (void)cudaFuncSetAttribute(packet_warp_kernel<fast::StateViewLoader>,
+        (void)cudaFuncSetAttribute(packet_warp_kernel<fast::StateViewLoader, false>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         configured = true;
     }
@@ -1526,15 +1665,15 @@ void launch_packet_state(const State *states, std::uint16_t *tokens, std::int32_
             (static_cast<unsigned int>(games) + static_cast<unsigned int>(kPacketWarpsPerBlock) -
              1U) /
             static_cast<unsigned int>(kPacketWarpsPerBlock);
-    packet_warp_kernel<<<blocks, kPacketBlockThreads, 0, stream>>>(
-            fast::StateViewLoader{states}, tokens, descriptors, games);
+    packet_warp_kernel<fast::StateViewLoader, false><<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::StateViewLoader{states}, tokens, descriptors, CompactArchiveViews{}, games);
 }
 
 void launch_packet_fast(fast::DeviceBatch batch, std::uint16_t *tokens, std::int32_t *descriptors,
                         cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        (void)cudaFuncSetAttribute(packet_warp_kernel<fast::FastViewLoader>,
+        (void)cudaFuncSetAttribute(packet_warp_kernel<fast::FastViewLoader, false>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         configured = true;
     }
@@ -1542,8 +1681,27 @@ void launch_packet_fast(fast::DeviceBatch batch, std::uint16_t *tokens, std::int
             (static_cast<unsigned int>(batch.games) +
              static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
             static_cast<unsigned int>(kPacketWarpsPerBlock);
-    packet_warp_kernel<<<blocks, kPacketBlockThreads, 0, stream>>>(
-            fast::FastViewLoader{batch}, tokens, descriptors, batch.games);
+    packet_warp_kernel<fast::FastViewLoader, false><<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch}, tokens, descriptors, CompactArchiveViews{}, batch.games);
+}
+
+void launch_packet_compact_fast(fast::DeviceBatch batch, CompactArchiveViews archive,
+                                cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(packet_warp_kernel<fast::FastViewLoader, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        configured = true;
+    }
+    const unsigned int blocks =
+            (static_cast<unsigned int>(batch.games) +
+             static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
+            static_cast<unsigned int>(kPacketWarpsPerBlock);
+    if (blocks == 0U) {
+        return;
+    }
+    packet_warp_kernel<fast::FastViewLoader, true><<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch}, nullptr, nullptr, archive, batch.games);
 }
 
 void launch_self_play_packet(State *states, u32 *deals, u64 base_seed, int games, int decisions,

@@ -6,6 +6,7 @@
 #include "fast_state.hpp"
 
 #include "mahcu/common.hpp"
+#include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/observation.hpp"
 #include "mahcu/state.hpp"
@@ -26,6 +27,9 @@ void launch_packet_state(const State *states, std::uint16_t *tokens, std::int32_
 
 void launch_packet_fast(fast::DeviceBatch batch, std::uint16_t *tokens, std::int32_t *descriptors,
                         cudaStream_t stream);
+
+void launch_packet_compact_fast(fast::DeviceBatch batch, CompactArchiveViews archive,
+                                cudaStream_t stream);
 
 void launch_self_play_packet(State *states, u32 *deals, u64 base_seed, int games, int decisions,
                              int observe_each, Observation *observations,

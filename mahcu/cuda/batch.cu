@@ -531,6 +531,41 @@ __global__ void extract_fast_terminated_kernel(fast::DeviceBatch batch, u8 *MAHC
     out[g] = static_cast<u8>((rpack >> 28U) & 1U);
 }
 
+// Compute settled points (score * 100) and wind-tiebroken placement ranks (1..4)
+// directly from ColdMeta without unpacking legacy AoS State.
+__global__ void extract_fast_outcomes_kernel(fast::DeviceBatch batch,
+                                             i32 *MAHCU_RESTRICT out_scores4,
+                                             u8 *MAHCU_RESTRICT out_ranks4) {
+    const int lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (lane >= batch.games) {
+        return;
+    }
+    const fast::ColdMeta &cm = batch.cold[lane];
+    int order[kPlayers] = {0, 1, 2, 3};
+    for (int i = 0; i < kPlayers; ++i) {
+        for (int j = i + 1; j < kPlayers; ++j) {
+            const int a = order[i];
+            const int b = order[j];
+            if (cm.score[b] > cm.score[a] ||
+                (cm.score[b] == cm.score[a] && cm.init_wind[b] < cm.init_wind[a])) {
+                order[i] = b;
+                order[j] = a;
+            }
+        }
+    }
+    const std::size_t base = static_cast<std::size_t>(lane) * static_cast<std::size_t>(kPlayers);
+    if (out_scores4 != nullptr) {
+        for (int p = 0; p < kPlayers; ++p) {
+            out_scores4[base + static_cast<std::size_t>(p)] = cm.score[p] * 100;
+        }
+    }
+    if (out_ranks4 != nullptr) {
+        for (int r = 0; r < kPlayers; ++r) {
+            out_ranks4[base + static_cast<std::size_t>(order[r])] = static_cast<u8>(r + 1);
+        }
+    }
+}
+
 } // namespace
 
 struct CudaBatch::Impl {
@@ -544,6 +579,7 @@ struct CudaBatch::Impl {
     Observation *observations = nullptr;
     i32 *device_actions = nullptr;
     u8 *device_ids = nullptr;
+    u64 *device_lane_seeds = nullptr;
     u32 *device_hand = nullptr;
     u32 *device_yaku = nullptr;
     u32 *device_shanten = nullptr;
@@ -579,6 +615,27 @@ struct CudaBatch::Impl {
                config.auto_round_end && !config.one_round;
     }
 
+    void ensure_states() {
+        if (states != nullptr) {
+            return;
+        }
+        const std::size_t state_bytes = static_cast<std::size_t>(games) * sizeof(State);
+        check(cudaMalloc(&states, state_bytes), "cudaMalloc states");
+        check(cudaMemsetAsync(states, 0, state_bytes, stream), "cudaMemset states");
+        check(cudaMalloc(&deals, static_cast<std::size_t>(games) * sizeof(u32)),
+              "cudaMalloc deals");
+        check(cudaMalloc(&device_ids, static_cast<std::size_t>(games) * kPhysicalTiles),
+              "cudaMalloc ids");
+    }
+
+    void ensure_lane_seeds() {
+        if (device_lane_seeds != nullptr) {
+            return;
+        }
+        check(cudaMalloc(&device_lane_seeds, static_cast<std::size_t>(games) * sizeof(u64)),
+              "cudaMalloc lane_seeds");
+    }
+
     void ensure_observations() {
         if (observations != nullptr) {
             return;
@@ -598,9 +655,10 @@ struct CudaBatch::Impl {
             check(cudaMalloc(&raw, bytes), label);
             ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(raw);
         };
-        alloc_dev(fast_batch.hot,
-                  padded * static_cast<std::size_t>(fast::kHotWords) * sizeof(u32),
-                  "cudaMalloc fast.hot");
+        const std::size_t hot_bytes =
+                padded * static_cast<std::size_t>(fast::kHotWords) * sizeof(u32);
+        alloc_dev(fast_batch.hot, hot_bytes, "cudaMalloc fast.hot");
+        check(cudaMemsetAsync(fast_batch.hot, 0, hot_bytes, stream), "cudaMemset fast.hot");
         alloc_dev(fast_batch.pmask, padded * 12U * sizeof(u32), "cudaMalloc fast.pmask");
         alloc_dev(fast_batch.deck, padded * static_cast<std::size_t>(fast::kDeckStride) *
                                            sizeof(u8),
@@ -627,6 +685,7 @@ struct CudaBatch::Impl {
         fast_batch.reset_count = fast_counters + 3;
         fast_batch.kan_count = fast_counters + 4;
         fast_batch.yaku_count = fast_counters + 5;
+        fast_batch.lane_seeds = nullptr;
         fast_batch.games = games;
         fast_allocated = true;
     }
@@ -645,6 +704,7 @@ struct CudaBatch::Impl {
     }
 
     void ensure_states_synced() {
+        ensure_states();
         if (!fast_dirty) {
             return;
         }
@@ -653,8 +713,9 @@ struct CudaBatch::Impl {
         fast_dirty = false;
     }
 
-    void launch_kan_and_reset_concurrent() {
-        check(cudaEventRecord(ev_fork, stream), "ev_fork record");
+    void launch_kan_and_reset_concurrent(cudaStream_t target_stream = nullptr) {
+        cudaStream_t s = (target_stream != nullptr) ? target_stream : stream;
+        check(cudaEventRecord(ev_fork, s), "ev_fork record");
         check(cudaStreamWaitEvent(aux_stream, ev_fork, 0), "aux wait fork");
         check(cudaStreamWaitEvent(aux2_stream, ev_fork, 0), "aux2 wait fork");
         fast::launch_fast_kan(fast_batch, tables, aux_stream);
@@ -666,10 +727,10 @@ struct CudaBatch::Impl {
         check(cudaGetLastError(), "fast_yaku_discard_kernel");
         check(cudaEventRecord(ev_join, aux_stream), "ev_join record");
         check(cudaEventRecord(ev_join2, aux2_stream), "ev_join2 record");
-        fast::launch_fast_round_reset(fast_batch, tables, base_seed, config, stream);
+        fast::launch_fast_round_reset(fast_batch, tables, base_seed, config, s);
         check(cudaGetLastError(), "fast_round_reset_kernel");
-        check(cudaStreamWaitEvent(stream, ev_join, 0), "stream wait join");
-        check(cudaStreamWaitEvent(stream, ev_join2, 0), "stream wait join2");
+        check(cudaStreamWaitEvent(s, ev_join, 0), "stream wait join");
+        check(cudaStreamWaitEvent(s, ev_join2, 0), "stream wait join2");
     }
 
     void launch_observe_and_packet(bool do_observe, bool do_packet) {
@@ -849,14 +910,11 @@ struct CudaBatch::Impl {
         tables.shanten = device_shanten;
         tables.suit_flags = device_flags;
 
-        check(cudaMalloc(&states, static_cast<std::size_t>(games) * sizeof(State)),
-              "cudaMalloc states");
-        check(cudaMalloc(&deals, static_cast<std::size_t>(games) * sizeof(u32)),
-              "cudaMalloc deals");
         check(cudaMalloc(&device_actions, static_cast<std::size_t>(games) * sizeof(i32)),
               "cudaMalloc actions");
-        check(cudaMalloc(&device_ids, static_cast<std::size_t>(games) * kPhysicalTiles),
-              "cudaMalloc ids");
+        if (!fast_eligible()) {
+            ensure_states();
+        }
     }
 
     void ensure_packet() {
@@ -907,8 +965,12 @@ struct CudaBatch::Impl {
             cudaFree(fast_batch.cold_queue);
             cudaFree(fast_batch.kan_queue);
             cudaFree(fast_batch.reset_queue);
+            cudaFree(fast_batch.yaku_queue);
             cudaFree(fast_counters);
             cudaFreeHost(h_unfinished);
+        }
+        if (device_lane_seeds != nullptr) {
+            cudaFree(device_lane_seeds);
         }
         if (token_bits != nullptr) {
             cudaFree(token_bits);
@@ -997,6 +1059,7 @@ void CudaBatch::reset() {
     Impl &impl = *impl_;
     if (impl.fast_eligible()) {
         impl.ensure_fast();
+        impl.fast_batch.lane_seeds = nullptr;
         check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), impl.stream),
               "zero cold_count");
         fast::launch_fast_init_reset(impl.fast_batch, impl.tables, impl.base_seed,
@@ -1008,6 +1071,7 @@ void CudaBatch::reset() {
         impl.fast_valid = true;
         impl.fast_dirty = true;
     } else {
+        impl.ensure_states();
         reset_kernel<<<impl.blocks(), kThreadsPerBlock, 0, impl.stream>>>(
                 impl.states, impl.deals, impl.base_seed, impl.games, impl.tables, impl.config);
         check(cudaGetLastError(), "reset_kernel");
@@ -1083,6 +1147,7 @@ void CudaBatch::step(const i32 *actions) {
 
 void CudaBatch::reset_with_ids(const u8 *physical_ids, const int *dealers) {
     Impl &impl = *impl_;
+    impl.ensure_states();
     impl.fast_valid = false;
     impl.fast_dirty = false;
     check(cudaMemcpyAsync(impl.device_ids, physical_ids,
@@ -1374,6 +1439,135 @@ void CudaBatch::download_packet(std::uint16_t *tokens, std::int32_t *descriptors
                           cudaMemcpyDeviceToHost, impl.stream),
           "copy descriptors");
     check(cudaStreamSynchronize(impl.stream), "packet download sync");
+}
+
+DeviceViews CudaBatch::device_views() {
+    Impl &impl = *impl_;
+    if (impl.fast_eligible()) {
+        impl.ensure_fast();
+    }
+    DeviceViews v{};
+    v.games = impl.games;
+    v.ext_actions = impl.device_actions;
+    v.token_bits = impl.token_bits;
+    v.descriptors = impl.descriptors;
+    v.lane_seeds = impl.device_lane_seeds;
+    v.unfinished = impl.fast_allocated ? impl.fast_batch.unfinished : nullptr;
+    v.stream = static_cast<void *>(impl.stream);
+    return v;
+}
+
+void CudaBatch::reset_with_seeds_async(const u64 *d_lane_seeds, void *cuda_stream) {
+    Impl &impl = *impl_;
+    if (!impl.fast_eligible()) {
+        throw std::runtime_error("reset_with_seeds_async requires fast-eligible EngineConfig");
+    }
+    impl.ensure_fast();
+    cudaStream_t s =
+            (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    impl.fast_batch.lane_seeds = d_lane_seeds;
+    check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), s), "zero cold_count");
+    fast::launch_fast_init_reset(impl.fast_batch, impl.tables, impl.base_seed,
+                                 impl.config.round_limit, s);
+    check(cudaGetLastError(), "fast_init_reset_kernel");
+    fast::launch_fast_reset_fallback(impl.fast_batch, impl.base_seed, impl.tables, impl.config, s);
+    check(cudaGetLastError(), "fast_reset_fallback_kernel");
+    impl.fast_valid = true;
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::reset_with_host_seeds(const u64 *h_lane_seeds) {
+    Impl &impl = *impl_;
+    impl.ensure_lane_seeds();
+    check(cudaMemcpyAsync(impl.device_lane_seeds, h_lane_seeds,
+                          static_cast<std::size_t>(impl.games) * sizeof(u64),
+                          cudaMemcpyHostToDevice, impl.stream),
+          "copy lane seeds");
+    reset_with_seeds_async(impl.device_lane_seeds, impl.stream);
+    check(cudaStreamSynchronize(impl.stream), "reset_with_host_seeds sync");
+}
+
+void CudaBatch::step_cohort_async(const i32 *d_actions, void *cuda_stream) {
+    Impl &impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error("step_cohort_async requires initialized fast-eligible CudaBatch");
+    }
+    cudaStream_t s =
+            (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    const i32 *act_ptr = (d_actions != nullptr) ? d_actions : impl.device_actions;
+    check(cudaMemsetAsync(impl.fast_counters, 0, 6U * sizeof(u32), s), "zero cohort counters");
+    fast::launch_fast_hot_cohort_step(impl.fast_batch, impl.tables, act_ptr, s);
+    check(cudaGetLastError(), "fast_hot_cohort_step_kernel");
+    impl.launch_kan_and_reset_concurrent(s);
+    fast::launch_fast_cold_external_step(impl.fast_batch, impl.tables, impl.config, impl.base_seed,
+                                         act_ptr, s);
+    check(cudaGetLastError(), "fast_cold_external_step_kernel");
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::encode_packet_compact_async(const CompactArchiveViews &archive, void *cuda_stream) {
+    Impl &impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+                "encode_packet_compact_async requires initialized fast-eligible CudaBatch");
+    }
+    cudaStream_t s =
+            (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    if (archive.d_turn_active != nullptr) {
+        check(cudaMemsetAsync(archive.d_turn_active, 0, sizeof(u32), s), "zero d_turn_active");
+    }
+    cuda_detail::launch_packet_compact_fast(impl.fast_batch, archive, s);
+    check(cudaGetLastError(), "packet_compact_fast_kernel");
+}
+
+void CudaBatch::extract_outcomes_async(i32 *d_scores4, u8 *d_ranks4, void *cuda_stream) {
+    Impl &impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+                "extract_outcomes_async requires initialized fast-eligible CudaBatch");
+    }
+    cudaStream_t s =
+            (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    extract_fast_outcomes_kernel<<<impl.extract_blocks(), 256, 0, s>>>(impl.fast_batch, d_scores4,
+                                                                       d_ranks4);
+    check(cudaGetLastError(), "extract_fast_outcomes_kernel");
+}
+
+void CudaBatch::download_outcomes(i32 *h_scores4, u8 *h_ranks4) {
+    Impl &impl = *impl_;
+    i32 *d_scores = nullptr;
+    u8 *d_ranks = nullptr;
+    const std::size_t score_bytes =
+            static_cast<std::size_t>(impl.games) * static_cast<std::size_t>(kPlayers) * sizeof(i32);
+    const std::size_t rank_bytes =
+            static_cast<std::size_t>(impl.games) * static_cast<std::size_t>(kPlayers) * sizeof(u8);
+    if (h_scores4 != nullptr) {
+        check(cudaMalloc(&d_scores, score_bytes), "cudaMalloc outcome scores");
+    }
+    if (h_ranks4 != nullptr) {
+        check(cudaMalloc(&d_ranks, rank_bytes), "cudaMalloc outcome ranks");
+    }
+    extract_outcomes_async(d_scores, d_ranks, impl.stream);
+    if (h_scores4 != nullptr) {
+        check(cudaMemcpyAsync(h_scores4, d_scores, score_bytes, cudaMemcpyDeviceToHost,
+                              impl.stream),
+              "copy outcome scores");
+    }
+    if (h_ranks4 != nullptr) {
+        check(cudaMemcpyAsync(h_ranks4, d_ranks, rank_bytes, cudaMemcpyDeviceToHost, impl.stream),
+              "copy outcome ranks");
+    }
+    check(cudaStreamSynchronize(impl.stream), "outcomes sync");
+    if (d_scores != nullptr) {
+        cudaFree(d_scores);
+    }
+    if (d_ranks != nullptr) {
+        cudaFree(d_ranks);
+    }
+}
+
+void CudaBatch::synchronize() {
+    check(cudaStreamSynchronize(impl_->stream), "CudaBatch::synchronize");
 }
 
 } // namespace mahcu

@@ -357,6 +357,10 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
             fa = f;
             ra = r;
             na = n;
+            if (n > 1) {
+                fb = f;
+                rb = r;
+            }
         } else {
             fb = f;
             rb = r;
@@ -383,23 +387,28 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
         if ((fa & kSuitOneDiscardOneDraw) != 0U && base_pairs == 1) {
             return false;
         }
-        // Case B1: discard from A, wait in a complete group. Complete suits
-        // have residue 0; count-2 honors have residue 2 and the one-draw bit.
+        // Case B1: discard from A (leaving it complete), wait in a complete
+        // residue-2 group (a count-2 honor or a complete suit with one-draw,
+        // which drops one pair to become residue 0). Discarding from A adds a
+        // pair when ra == 0 (0 -> 2) and preserves pairs when ra == 1 (1 -> 0).
         if ((fa & kSuitOneDiscardComplete) != 0U) {
             const bool suit_wait = (((fm & kSuitComplete) != 0U && (fm & kSuitOneDraw) != 0U) ||
                                     ((fp & kSuitComplete) != 0U && (fp & kSuitOneDraw) != 0U) ||
                                     ((fs & kSuitComplete) != 0U && (fs & kSuitOneDraw) != 0U));
-            if ((base_pairs == 1 && suit_wait) || (h2 != 0 && base_pairs == 2)) {
+            if ((suit_wait || h2 != 0) &&
+                ((ra == 0 && base_pairs == 1) || (ra == 1 && base_pairs == 2))) {
                 return false;
             }
         }
-        // Case B2: discard from a count-3 honor (complete after discard),
-        // wait in A. A complete suit can never be complete after a discard.
-        if (h3 != 0 && (fa & kSuitOneDraw) != 0U &&
-            ((ra == 0 && base_pairs == 0) || (ra == 2 && base_pairs == 1))) {
-            return false;
-        }
-        return true;
+        // Case B2: discard from a complete residue-0 group (a count-3 honor or
+        // a complete suit that stays complete after a discard, e.g. 111m ->
+        // 11m), wait in A. Discarding adds one pair (0 -> 2), so A must drop
+        // one pair on draw (ra == 2 -> 0) and base_pairs must be 1.
+        const bool suit_dc =
+                (((fm & kSuitComplete) != 0U && (fm & kSuitOneDiscardComplete) != 0U) ||
+                 ((fp & kSuitComplete) != 0U && (fp & kSuitOneDiscardComplete) != 0U) ||
+                 ((fs & kSuitComplete) != 0U && (fs & kSuitOneDiscardComplete) != 0U));
+        return (h3 == 0 && !suit_dc) || (fa & kSuitOneDraw) == 0U || ra != 2 || base_pairs != 1;
     }
 
     // incomp == 2: only a cross-group discard can leave the hand tenpai.

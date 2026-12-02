@@ -159,8 +159,13 @@ struct DeviceBatch {
     u32 *MAHCU_RESTRICT yaku_count; // [1]
     u32 *MAHCU_RESTRICT unfinished; // [1]
     u32 *MAHCU_RESTRICT next_warp;  // [1] persistent warp work counter
+    const u64 *MAHCU_RESTRICT lane_seeds; // optional [games] per-lane wall seeds (nullptr -> lane_seed)
     int games;
 };
+
+MAHCU_HD MAHCU_INLINE u64 resolve_lane_seed(const DeviceBatch &batch, u64 base_seed, int lane) {
+    return (batch.lane_seeds != nullptr) ? batch.lane_seeds[lane] : lane_seed(base_seed, lane);
+}
 
 MAHCU_HD MAHCU_INLINE u32 aosoa_idx(int lane, int stride, int field) {
     const u32 warp = static_cast<u32>(lane) >> 5U;
@@ -319,6 +324,8 @@ void launch_fast_drain_stragglers(DeviceBatch batch, Tables tables, const Engine
 // the cold kernel, which still applies the same external action afterwards.
 void launch_fast_hot_external_step(DeviceBatch batch, Tables tables, const i32 *actions,
                                    cudaStream_t stream);
+void launch_fast_hot_cohort_step(DeviceBatch batch, Tables tables, const i32 *actions,
+                                 cudaStream_t stream);
 void launch_fast_cold_external_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
                                     u64 base_seed, const i32 *actions, cudaStream_t stream);
 

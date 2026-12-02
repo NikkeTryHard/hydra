@@ -537,7 +537,7 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         const int lane = batch.reset_queue[idx];
         auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
         ColdMeta &cm = batch.cold[lane];
-        const u64 seed = lane_seed(base_seed, lane);
+        const u64 seed = resolve_lane_seed(batch, base_seed, lane);
 
         // A finished game that still owes a decision restarts from
         // `reset_with_seed`, which picks a fresh dealer, shuffles the current
@@ -856,7 +856,7 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
             continue;
         }
         auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
-        const u64 seed = lane_seed(base_seed, lane);
+        const u64 seed = resolve_lane_seed(batch, base_seed, lane);
         WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
         const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
         shuffle_into_column(sh, tid, seed, 0U);
