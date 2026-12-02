@@ -42,7 +42,7 @@ __device__ __forceinline__ void write_pmask_row(const DeviceBatch &batch, int la
 // rare transition forwarded to the cold kernel with the same action so the
 // reference rules decide it. The `<false>` instantiation is the self-play
 // kernel and keeps its 48-register, zero-spill code generation.
-template <bool kExternalAction>
+template <bool kExternalAction, bool kCohort = false>
 __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
         DeviceBatch batch, Tables tables, int target_decisions, int burst_limit, u64 base_seed,
         int init_rng, const i32 *MAHCU_RESTRICT ext_actions) {
@@ -158,6 +158,11 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
 
     while ((ctrl & 0xFFU) < ((ctrl >> 8U) & 0xFFU)) {
         if (((rpack >> 28U) & 3U) != 0U) {
+            // In cohort mode, terminated/truncated lanes stay idle without
+            // restarting or consuming the caller's action.
+            if constexpr (kCohort) {
+                break;
+            }
             // A finished game that still needs a decision is reset by the
             // reset kernel with the exact `reset_with_seed` replay, so the next
             // burst steps the fresh game; the bounded one-step variant keeps
@@ -750,7 +755,10 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     const bool yaku_mode = (cold_mode == kColdYakuDiscard);
     needs_yaku = yaku_mode;
     needs_cold = (cold_mode != kColdNone) && !needs_reset && !needs_kan && !yaku_mode;
-    if constexpr (kExternalAction) {
+    if constexpr (kCohort) {
+        // Count warps that still have at least one non-terminated game.
+        still_unfinished = (((rpack >> 28U) & 3U) == 0U);
+    } else if constexpr (kExternalAction) {
         // A one-step call is done after this decision; nothing is left pending.
         still_unfinished = false;
     } else {
@@ -852,8 +860,25 @@ void launch_fast_hot_external_step(DeviceBatch batch, Tables tables, const i32 *
         return;
     }
     // Relative target (-1) with a burst of one: exactly one supplied action.
-    self_play_hot_kernel<true><<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL,
-                                                                      0, actions);
+    self_play_hot_kernel<true, false><<<blocks, kHotBlockThreads, 0, stream>>>(
+            batch, tables, -1, 1, 0ULL, 0, actions);
+}
+
+void launch_fast_hot_cohort_step(DeviceBatch batch, Tables tables, const i32 *actions,
+                                 cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(self_play_hot_kernel<true, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        configured = true;
+    }
+    const unsigned int blocks =
+            (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
+    if (blocks == 0U) {
+        return;
+    }
+    self_play_hot_kernel<true, true><<<blocks, kHotBlockThreads, 0, stream>>>(
+            batch, tables, -1, 1, 0ULL, 0, actions);
 }
 
 } // namespace mahcu::fast

@@ -4,6 +4,7 @@
 #include "mahcu/engine.hpp"
 #include "mahcu/hand.hpp"
 #include "mahcu/shanten.hpp"
+#include "mahcu/swar_hand.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/tables_io.hpp"
 
@@ -143,6 +144,26 @@ int main(int argc, char **argv) {
     mahcu::hand_to_34(complete, counts);
     check(mahcu::shanten_number(tables, counts) == -1, "complete hand is -1 shanten");
     check(mahcu::hand_can_tsumo(tables, complete), "complete hand wins");
+
+    // Regression checks for fast_prove_not_riichi soundness (zero false negatives).
+    auto check_riichi_sound = [&](const std::vector<int> &tiles, const char *label) {
+        mahcu::i8 h[mahcu::kTileTypesWithRed];
+        hand_from_tiles(tiles, h);
+        mahcu::u32 hm = 0U, hp = 0U, hs = 0U, hz = 0U;
+        int tot = 0;
+        check(mahcu::swar::pack_hand37(h, hm, hp, hs, hz, tot) && tot == 14, label);
+        check(mahcu::hand_can_riichi(tables, h), label);
+        check(!mahcu::swar::fast_prove_not_riichi(tables, hm, hp, hs, hz), label);
+    };
+    // Case B1 (ra==1, base_pairs==2, suit_wait): shanpon on two suit pairs + honor singleton.
+    check_riichi_sound({0, 1, 2, 3, 3, 5, 6, 7, 13, 13, 15, 16, 17, 31},
+                       "fast_prove_not_riichi shanpon suit pairs");
+    // Case B2 (suit_dc, ra==2, base_pairs==1): discard from complete 111m -> 11m, wait in p.
+    check_riichi_sound({0, 0, 0, 10, 12, 14, 15, 16, 21, 22, 23, 24, 25, 26},
+                       "fast_prove_not_riichi complete triplet suit discard");
+    // incomp==2 (h1==2): four complete melds + two honor singletons (tanki wait).
+    check_riichi_sound({0, 1, 2, 3, 4, 5, 15, 16, 17, 18, 19, 20, 27, 28},
+                       "fast_prove_not_riichi two honor singletons tanki");
 
     if (failures == 0) {
         std::printf("OK: core self-test passed\n");

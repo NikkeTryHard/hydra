@@ -1141,7 +1141,7 @@ __global__ void fast_reset_kernel(DeviceBatch batch, u64 base_seed, Tables table
     if (lane >= batch.games) {
         return;
     }
-    const u64 seed = lane_seed(base_seed, lane);
+    const u64 seed = resolve_lane_seed(batch, base_seed, lane);
     u32 deal = 0U;
     State state;
     reset_with_seed(tables, state, seed, deal, config);
@@ -1160,7 +1160,7 @@ __global__ void fast_reset_fallback_kernel(DeviceBatch batch, u64 base_seed, Tab
     const u32 end = (start + chunk < count) ? (start + chunk) : count;
     for (u32 idx = start + static_cast<u32>(threadIdx.x); idx < end; idx += kColdBlockThreads) {
         const int lane = batch.cold_queue[idx];
-        const u64 seed = lane_seed(base_seed, lane);
+        const u64 seed = resolve_lane_seed(batch, base_seed, lane);
         u32 deal = 0U;
         WallSlot slot;
         WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
@@ -1259,7 +1259,7 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
             }
         }
 
-        const u64 seed = lane_seed(base_seed, lane);
+        const u64 seed = resolve_lane_seed(batch, base_seed, lane);
         u32 deal = 0U;
         State state;
         u32 old_deal = 0U;
@@ -1418,7 +1418,7 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
         unpack_fast_to_state_warp(batch, lane, sh, tid, mode);
 
         if (tid == 0) {
-            const u64 seed = lane_seed(base_seed, lane);
+            const u64 seed = resolve_lane_seed(batch, base_seed, lane);
             u32 dec_done = batch.hot[hidx(kDecDone)];
             bool ran_step = false;
             if constexpr (kExternalAction) {
