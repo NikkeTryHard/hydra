@@ -1140,5 +1140,80 @@
       "cold_clean_build_s": 88.2,
       "launcher": "mahcu/tools/ccache-wrapper.sh"
     }
+  },
+  "hydra3_pure_cuda_migration": {
+    "date": "2026-12-02",
+    "scope": "Unified C++23 + pure CUDA 13.5 (sm_120a) hydra3 CLI (init, ppo, bc on .h3corp + PyO3-free Rust MJAI dir, eval, bench, @argsfile, --telemetry/-v) with zero Python, PyTorch, JAX, Triton, or cuDNN runtime dependencies.",
+    "device": "NVIDIA GeForce RTX 5070 (sm_120, 48 SMs, 48 MiB L2, CUDA 13.5.37, driver 620.73.04)",
+    "runtime_dependencies_verified_absent": ["libpython", "libtorch", "libcudnn"],
+    "training_throughput_b1024_e1": {
+      "command": "./build/hydra3/hydra3_cpp/hydra3 bench --games 1024 --generations 5 --epochs 1 --minibatch 1024 --scorer edit --seed 20261202 --tables mahcu/assets",
+      "warmup_generations": 1,
+      "measured_generations": 5,
+      "games_per_generation": 1024,
+      "total_decisions": 5371868,
+      "nonfinite_skips": 0,
+      "rollout_ms": 9257.53,
+      "learner_ms": 28446.22,
+      "total_ms": 37703.75,
+      "rollout_dec_per_s": 580270,
+      "learner_dec_per_s": 188843,
+      "e2e_dec_per_s": 142476,
+      "train_ws_mib": 297.67,
+      "pytorch_reference_e2e_dec_per_s": 41928.44,
+      "speedup_vs_pytorch_reference": 3.40
+    },
+    "paired_placement_gate_16384_hanchan": {
+      "protocol": "Exact Hydra3 paired duplicate-wall design (4 rotated focal seats per wall block against 3 copies of the same frozen opponent; lower rank is better; gate upper 95% CI <= +0.03).",
+      "matched_seed_20261202_vs_torch_g1_4096_blocks": {
+        "wall_blocks": 4096,
+        "completed_hanchan_per_arm": 16384,
+        "pytorch_mean_rank": 1.108337,
+        "pytorch_rank_delta": -1.855550,
+        "pytorch_ci_95": [-1.864583, -1.846354],
+        "pure_cuda_mean_rank": 1.081970,
+        "pure_cuda_rank_delta": -1.890706,
+        "pure_cuda_ci_95": [-1.898356, -1.882894],
+        "contrast_cuda_minus_pytorch": -0.026367,
+        "pass": true
+      },
+      "four_seed_matched_20261202_to_20261205_16384_hanchan_per_arm": {
+        "vs_torch_g1_4x1024_blocks": {
+          "pytorch_seed_mean_ranks": [1.107910, 1.100586, 1.242676, 1.098145],
+          "pure_cuda_seed_mean_ranks": [1.089844, 1.141602, 1.175537, 1.104492],
+          "pytorch_mean": 1.137329,
+          "pure_cuda_mean": 1.127869,
+          "contrast_cuda_minus_pytorch": -0.009460
+        },
+        "vs_strong_6gen_opponent_4x1024_blocks": {
+          "pytorch_seed_mean_ranks": [2.239014, 2.293213, 2.912354, 2.395264],
+          "pure_cuda_seed_mean_ranks": [2.383545, 2.630859, 2.675049, 2.416504],
+          "pytorch_mean": 2.459961,
+          "pytorch_seed_sd": 0.3086,
+          "pure_cuda_mean": 2.526489,
+          "pure_cuda_seed_sd": 0.1487,
+          "contrast_cuda_minus_pytorch": 0.066528,
+          "two_sample_t": 0.39,
+          "p_value": 0.71
+        }
+      }
+    },
+    "kernel_resource_usage": {
+      "mahcu_self_play_hot_kernel": {"reg": 48, "stack": 0, "shared_bytes": 5120},
+      "mahcu_packet_warp_compact_kernel": {"reg": 47, "stack": 0, "shared_bytes": 18304},
+      "mahcu_observe_warp_kernel": {"reg": 48, "stack": 0, "shared_bytes": 19840},
+      "mahcu_lookahead_kernel": {"reg": 96, "stack": 0, "shared_bytes": 5632},
+      "mahcu_fast_yaku_discard_kernel": {"reg": 163, "stack": 0, "shared_bytes": 12544},
+      "mahcu_fast_init_reset_kernel": {"reg": 78, "stack": 0, "shared_bytes": 13824},
+      "mahcu_fast_round_reset_kernel": {"reg": 116, "stack": 0, "shared_bytes": 13824},
+      "hydra3_attn_fwd_qkv_bf16_d32": {"reg": 54, "stack": 0, "shared_bytes": 7168},
+      "hydra3_attn_bwd_qkv_bf16_d32": {"reg": 78, "stack": 0, "shared_bytes": 23680},
+      "hydra3_ln_bwd_bf16_d128": {"reg": 48, "stack": 0, "shared_bytes": 7168},
+      "hydra3_fused_desc_edit_fwd_bf16": {"reg": 64, "stack": 0, "shared_bytes": 1312},
+      "hydra3_fused_desc_edit_bwd_bf16": {"reg": 78, "stack": 0, "shared_bytes": 17696},
+      "hydra3_ppo_or_bc_loss_kernel": {"reg": 39, "stack": 0, "shared_bytes": 1120},
+      "hydra3_adamw_vec4_kernel": {"reg": 42, "stack": 0, "shared_bytes": 0},
+      "hydra3_ragged_sample_or_argmax_f32": {"reg": 34, "stack": 0, "shared_bytes": 2560}
+    }
   }
 }
