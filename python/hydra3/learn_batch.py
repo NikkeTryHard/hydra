@@ -66,19 +66,13 @@ def flatten_games(games: Iterable[GameRecord]) -> DecisionTensors:
     )
 
 
-def pad_candidates(
-    decisions: DecisionTensors, indices: torch.Tensor, *, bucket: bool = False
+def pad_candidates_fixed(
+    decisions: DecisionTensors, indices: torch.Tensor, widest: int
 ) -> torch.Tensor:
-    """Gather selected legal rows and pad only to their largest rectangle."""
+    """Gather selected legal rows into a fixed width with zero host synchronization."""
     selected = indices.to(device=decisions.actions.device, dtype=torch.int64)
-    if selected.ndim != 1 or selected.numel() == 0:
-        raise ValueError("candidate padding requires a nonempty decision index")
     counts = decisions.legal.index_select(0, selected)
     starts = decisions.offsets.index_select(0, selected)
-    widest = int(counts.max())
-    if bucket:
-        # A few widths prevent recompilation for every observed candidate count.
-        widest = max(16, 1 << (widest - 1).bit_length())
     columns = torch.arange(widest, dtype=torch.int64, device=selected.device)
     positions = starts.unsqueeze(1) + columns.unsqueeze(0)
     valid = columns.unsqueeze(0) < counts.unsqueeze(1)
@@ -87,6 +81,21 @@ def pad_candidates(
         selected.numel(), widest, ACTION_WIDTH
     )
     return padded.masked_fill(~valid.unsqueeze(-1), -1)
+
+
+def pad_candidates(
+    decisions: DecisionTensors, indices: torch.Tensor, *, bucket: bool = False
+) -> torch.Tensor:
+    """Gather selected legal rows and pad only to their largest rectangle."""
+    selected = indices.to(device=decisions.actions.device, dtype=torch.int64)
+    if selected.ndim != 1 or selected.numel() == 0:
+        raise ValueError("candidate padding requires a nonempty decision index")
+    counts = decisions.legal.index_select(0, selected)
+    widest = int(counts.max())
+    if bucket:
+        # A few widths prevent recompilation for every observed candidate count.
+        widest = max(16, 1 << (widest - 1).bit_length())
+    return pad_candidates_fixed(decisions, selected, widest)
 
 
 def minibatch_order(count: int, size: int, generator: torch.Generator) -> Iterator[torch.Tensor]:
@@ -99,7 +108,7 @@ def minibatch_order(count: int, size: int, generator: torch.Generator) -> Iterat
 
 
 def score_policy(
-    model: torch.nn.Module, tokens: torch.Tensor, actions: torch.Tensor
+    model: torch.nn.Module, tokens: torch.Tensor, actions: torch.Tensor, *, readout_capacity: int = 0
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the shared actor forward and mask candidate padding."""
     if tokens.ndim != 3 or tuple(tokens.shape[1:]) != (TOKEN_COUNT, TOKEN_WIDTH):
@@ -113,7 +122,10 @@ def score_policy(
 
     if tokens.device.type == "cuda":
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            output = model(tokens, actions)
+            if readout_capacity:
+                output = model(tokens, actions, _readout_capacity=readout_capacity)
+            else:
+                output = model(tokens, actions)
     else:
         output = model(tokens, actions)
     if not isinstance(output, tuple) or len(output) != 2:
@@ -156,9 +168,14 @@ def step_optimizer(optimizer: torch.optim.Optimizer, model: torch.nn.Module) -> 
 
 
 def assert_finite_parameters(model: torch.nn.Module) -> None:
-    for name, parameter in model.named_parameters():
-        if not bool(torch.isfinite(parameter).all()):
-            raise FloatingPointError(f"non-finite parameter after update: {name}")
+    params = list(model.named_parameters())
+    if not params:
+        return
+    flags = torch.stack([torch.isfinite(parameter).all() for _, parameter in params])
+    if not bool(flags.all()):
+        for name, parameter in params:
+            if not bool(torch.isfinite(parameter).all()):
+                raise FloatingPointError(f"non-finite parameter after update: {name}")
 
 
 def finite_metrics(metrics: dict[str, MetricValue]) -> dict[str, MetricValue]:

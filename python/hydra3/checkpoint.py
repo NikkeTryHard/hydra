@@ -13,23 +13,36 @@ FORMAT = "hydra3.policy.v1"
 UTILITY = "tenhou_4p_hanchan_centered_placement_v1"
 
 
+def _portable_optimizer_state(optimizer: torch.optim.Optimizer) -> dict:
+    """Serialize optimizer state with plain float learning rates for CPU/CUDA portability."""
+    state = optimizer.state_dict()
+    for group in state["param_groups"]:
+        lr = group.get("lr")
+        if isinstance(lr, torch.Tensor):
+            group["lr"] = float(lr.detach().cpu().item())
+    return state
+
+
 def save_checkpoint(
     path: Path,
     model: Policy,
     optimizer: torch.optim.Optimizer | None = None,
     *,
     updates: int = 0,
+    bc_state: dict[str, int | float | str] | None = None,
 ) -> None:
-    """Save a completed generation boundary; updates counts generations, not optimizer steps."""
-    payload = {
+    """Save a completed generation or streaming checkpoint boundary."""
+    payload: dict[str, object] = {
         "format": FORMAT,
         "wire": WIRE_VERSION,
         "utility": UTILITY,
         "config": asdict(model.config),
         "weights": model.state_dict(),
-        "optimizer": None if optimizer is None else optimizer.state_dict(),
+        "optimizer": None if optimizer is None else _portable_optimizer_state(optimizer),
         "updates": updates,
     }
+    if bc_state is not None:
+        payload["bc_state"] = dict(bc_state)
     atomic_torch_save(Path(path), payload)
 
 

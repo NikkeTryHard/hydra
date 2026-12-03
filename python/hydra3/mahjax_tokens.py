@@ -100,21 +100,9 @@ import jax.numpy as jnp
 
 from .model_schema import (
     COPY_RECORD_COUNT,
-    COPY_RECORD_FIRST,
-    COPY_RECORD_WIDTH,
-    DRAWN_FACE,
-    DRAWN_RED,
-    INDICATOR_COUNT,
-    INDICATOR_FIRST,
-    MATCH_TOKEN,
-    OWN_COUNT,
-    OWN_RED,
-    SELF_SEAT_TOKEN,
     TILE_FACES,
     TOKEN_COUNT,
     TOKEN_WIDTH,
-    VISIBLE_COUNT,
-    VISIBLE_RED,
 )
 
 __all__ = ["MAHJAX_WIRE_VERSION", "TOKEN_SHAPE", "WIRE_ID", "actor_tokens"]
@@ -144,11 +132,12 @@ _ACTION_OPEN_KAN = 77
 _ACTION_CHI_L = 78
 _ACTION_CHI_R_RED = 83
 
-_OWN_CANDIDATES = TILE_FACES * _OWN_COPIES
 _DISCARD_CANDIDATES = 4 * _MAX_RIVER
 _MELD_CANDIDATES = 4 * _MAX_MELDS * _MAX_MELD_TILES
+_PUBLIC_CANDIDATES = _DISCARD_CANDIDATES + _MELD_CANDIDATES + _MAX_DORA
 _POSITION_SCALE = float(_ACTION_HISTORY_CAP + 1)
 _SORT_POSITION_BASE = _ACTION_HISTORY_CAP + 2
+_KEY_INF = 0x7FFFFFFF
 
 # River bit layout in mahjax.common.tile.
 _TILE_MASK = 0x3F
@@ -181,10 +170,90 @@ def _to_red_tile(tile_type: jax.Array) -> jax.Array:
     )
 
 
-def _face_sum(faces: jax.Array, mask: jax.Array) -> jax.Array:
-    safe = jnp.clip(jnp.where(mask, faces, 0), 0, TILE_FACES - 1).reshape(-1)
-    values = jnp.where(mask, 1, 0).reshape(-1).astype(jnp.int32)
-    return jnp.zeros((TILE_FACES,), dtype=jnp.int32).at[safe].add(values)
+def _select_public_min4_and_counts(
+    pub_faces: jax.Array,
+    pub_present: jax.Array,
+    pub_red: jax.Array,
+    pub_sort_key: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-pass fused min-4 selection and visible/red counting per tile face.
+
+    Avoids materializing a ``[34, 301]`` score matrix in DRAM (which previously cost
+    165 MiB of XLA temporaries and 4 DRAM passes per turn). Tie-breaking compares
+    ``(key, index)`` lexicographically, matching sequential ``argmax`` wire order.
+    """
+    face_ids = jnp.arange(TILE_FACES, dtype=jnp.int32)[:, None]
+    match = pub_present[None, :] & (pub_faces[None, :] == face_ids)
+    k0 = jnp.where(match, pub_sort_key[None, :], jnp.int32(_KEY_INF))
+    i0 = jnp.where(
+        match,
+        jnp.broadcast_to(
+            jnp.arange(_PUBLIC_CANDIDATES, dtype=jnp.int32)[None, :],
+            (TILE_FACES, _PUBLIC_CANDIDATES),
+        ),
+        jnp.int32(_PUBLIC_CANDIDATES),
+    )
+    inf_arr = jnp.full((TILE_FACES, _PUBLIC_CANDIDATES), _KEY_INF, dtype=jnp.int32)
+    pad_idx = jnp.full((TILE_FACES, _PUBLIC_CANDIDATES), _PUBLIC_CANDIDATES, dtype=jnp.int32)
+    cnt_elem = match.astype(jnp.int32)
+    red_elem = (match & pub_red[None, :]).astype(jnp.int32)
+
+    def _lt(ka: jax.Array, ia: jax.Array, kb: jax.Array, ib: jax.Array) -> jax.Array:
+        return (ka < kb) | ((ka == kb) & (ia < ib))
+
+    def _insert(
+        a0: jax.Array,
+        a1: jax.Array,
+        a2: jax.Array,
+        a3: jax.Array,
+        b0: jax.Array,
+        b1: jax.Array,
+        b2: jax.Array,
+        b3: jax.Array,
+        kx: jax.Array,
+        ix: jax.Array,
+    ) -> tuple[
+        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+    ]:
+        c0 = _lt(kx, ix, a0, b0)
+        c1 = _lt(kx, ix, a1, b1)
+        c2 = _lt(kx, ix, a2, b2)
+        c3 = _lt(kx, ix, a3, b3)
+        return (
+            jnp.where(c0, kx, a0),
+            jnp.where(c0, a0, jnp.where(c1, kx, a1)),
+            jnp.where(c1, a1, jnp.where(c2, kx, a2)),
+            jnp.where(c2, a2, jnp.where(c3, kx, a3)),
+            jnp.where(c0, ix, b0),
+            jnp.where(c0, b0, jnp.where(c1, ix, b1)),
+            jnp.where(c1, b1, jnp.where(c2, ix, b2)),
+            jnp.where(c2, b2, jnp.where(c3, ix, b3)),
+        )
+
+    def combine(a: tuple[jax.Array, ...], b: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        ka0, ka1, ka2, ka3, ia0, ia1, ia2, ia3, cnt_a, red_a = a
+        kb0, kb1, kb2, kb3, ib0, ib1, ib2, ib3, cnt_b, red_b = b
+        r = _insert(ka0, ka1, ka2, ka3, ia0, ia1, ia2, ia3, kb0, ib0)
+        r = _insert(*r, kb1, ib1)
+        r = _insert(*r, kb2, ib2)
+        r = _insert(*r, kb3, ib3)
+        return (*r, cnt_a + cnt_b, red_a + red_b)
+
+    init = (
+        (jnp.int32(_KEY_INF),) * 4
+        + (jnp.int32(_PUBLIC_CANDIDATES),) * 4
+        + (jnp.int32(0), jnp.int32(0))
+    )
+    out = jax.lax.reduce(
+        (k0, inf_arr, inf_arr, inf_arr, i0, pad_idx, pad_idx, pad_idx, cnt_elem, red_elem),
+        init,
+        combine,
+        (1,),
+    )
+    ks = jnp.stack(out[:4], axis=1)
+    idxs = jnp.stack(out[4:8], axis=1)
+    valid = ks != _KEY_INF
+    return jnp.where(valid, idxs, 0), valid, out[8], out[9]
 
 
 def _rank_of(scores: jax.Array) -> jax.Array:
@@ -244,13 +313,24 @@ def actor_tokens(state) -> jax.Array:
     drawn_face = jnp.where(drawn_present, drawn_type, -1)
     drawn_red = drawn_present & (last_draw >= TILE_FACES)
 
-    own_face = jnp.repeat(jnp.arange(TILE_FACES, dtype=jnp.int32), _OWN_COPIES)
-    own_slot = jnp.tile(jnp.arange(_OWN_COPIES, dtype=jnp.int32), TILE_FACES)
-    own_present = own_slot < hand[own_face]
-    own_drawn = own_present & drawn_present & (own_face == drawn_face) & (own_slot == 0)
-    own_origin = jnp.where(own_drawn, 2, 1)
-    own_red_slot = jnp.where(drawn_present & ~drawn_red & (own_face == drawn_face), 1, 0)
-    own_record_red = own_present & own_red[own_face] & (own_slot == own_red_slot)
+    tiles = jnp.arange(TILE_FACES, dtype=jnp.int32)
+    h_clamped = jnp.minimum(hand, _OWN_COPIES)
+    slot_ids = jnp.arange(_OWN_COPIES, dtype=jnp.int32)[None, :]
+    own_present_4 = slot_ids < h_clamped[:, None]
+    is_drawn_face = drawn_present & (tiles == drawn_face)
+    # Every own copy has (exposure=0, call=0, origin in {1, 2}) < every public copy
+    # (origin >= 3), so own copies always fill the leading slots in sorted order:
+    # concealed black, concealed red (if any), then drawn copy (if any).
+    own_drawn_4 = own_present_4 & is_drawn_face[:, None] & (slot_ids == (h_clamped[:, None] - 1))
+    own_origin_4 = jnp.where(own_drawn_4, 2, 1)
+    has_concealed_red = own_red & jnp.where(
+        is_drawn_face, (~drawn_red) & (h_clamped >= 2), h_clamped >= 1
+    )
+    concealed_red_slot = jnp.where(is_drawn_face, h_clamped - 2, h_clamped - 1)
+    own_red_4 = own_present_4 & (
+        (own_drawn_4 & own_red[:, None] & drawn_red)
+        | (has_concealed_red[:, None] & (slot_ids == concealed_red_slot[:, None]))
+    )
 
     # ---- public rivers ---------------------------------------------------
     river = players.river.astype(jnp.int32)
@@ -447,20 +527,11 @@ def actor_tokens(state) -> jax.Array:
     indicator_red = indicator_present & (dora >= TILE_FACES)
     indicator_exposure = jnp.arange(1, _MAX_DORA + 1, dtype=jnp.int32)
 
-    indicator_columns = jnp.zeros((TILE_FACES, INDICATOR_COUNT), dtype=jnp.float32)
-    for slot in range(INDICATOR_COUNT):
-        hit = indicator_present[slot] & (
-            jnp.arange(TILE_FACES, dtype=jnp.int32) == indicator_face[slot]
-        )
-        indicator_columns = indicator_columns.at[:, slot].set(hit.astype(jnp.float32))
+    indicator_columns = (
+        indicator_present[None, :] & (tiles[:, None] == indicator_face[None, :])
+    ).astype(jnp.float32)
 
-    # ---- candidate copy records -----------------------------------------
-    own_owner = jnp.broadcast_to(actor, (_OWN_CANDIDATES,))
-    own_source = jnp.full((_OWN_CANDIDATES,), 4, dtype=jnp.int32)
-    own_exposure = jnp.zeros((_OWN_CANDIDATES,), dtype=jnp.int32)
-    own_call = jnp.zeros((_OWN_CANDIDATES,), dtype=jnp.int32)
-    own_kind = jnp.zeros((_OWN_CANDIDATES,), dtype=jnp.int32)
-
+    # ---- public candidate copy records ----------------------------------
     discard_face = river_face.reshape(-1)
     discard_present = river_open.reshape(-1)
     discard_owner = jnp.repeat(jnp.arange(4, dtype=jnp.int32), _MAX_RIVER)
@@ -474,180 +545,128 @@ def actor_tokens(state) -> jax.Array:
     meld_present_flat_full = meld_present.reshape(-1)
     meld_owner = jnp.repeat(meld_p, _MAX_MELD_TILES)
     meld_exposure_flat = meld_exposure.reshape(-1)
-    meld_call_flat = call_raw_flat[:, None] * jnp.ones((1, _MAX_MELD_TILES), dtype=jnp.int32)
-    meld_call_flat = meld_call_flat.reshape(-1)
+    meld_call_flat = jnp.repeat(call_raw_flat, _MAX_MELD_TILES)
     meld_red_flat = meld_red.reshape(-1)
     meld_drawn_flat = meld_drawn.reshape(-1)
     meld_kind_flat = jnp.repeat(meld_kind.reshape(-1), _MAX_MELD_TILES)
     meld_source_flat = meld_source.reshape(-1)
 
-    faces = jnp.concatenate((own_face, discard_face, meld_face_flat, indicator_face))
-    present = jnp.concatenate(
+    pub_faces = jnp.concatenate((discard_face, meld_face_flat, indicator_face))
+    pub_present = jnp.concatenate((discard_present, meld_present_flat_full, indicator_present))
+    pub_origin = jnp.concatenate(
         (
-            own_present,
-            discard_present,
-            meld_present_flat_full,
-            indicator_present,
-        )
-    )
-    origin = jnp.concatenate(
-        (
-            own_origin,
             jnp.full((_DISCARD_CANDIDATES,), 3, dtype=jnp.int32),
             jnp.full((_MELD_CANDIDATES,), 4, dtype=jnp.int32),
             jnp.full((_MAX_DORA,), 5, dtype=jnp.int32),
         )
     )
-    owner_abs = jnp.concatenate(
+    pub_owner_abs = jnp.concatenate(
         (
-            own_owner,
             discard_owner,
             meld_owner,
             jnp.full((_MAX_DORA,), 4, dtype=jnp.int32),
         )
     )
-    source_abs = jnp.concatenate(
+    pub_source_abs = jnp.concatenate(
         (
-            own_source,
             jnp.full((_DISCARD_CANDIDATES,), 4, dtype=jnp.int32),
             meld_source_flat,
             jnp.full((_MAX_DORA,), 4, dtype=jnp.int32),
         )
     )
-    exposure_raw = jnp.concatenate(
+    pub_exposure_raw = jnp.concatenate((discard_exposure, meld_exposure_flat, indicator_exposure))
+    pub_call_raw = jnp.concatenate(
         (
-            own_exposure,
-            discard_exposure,
-            meld_exposure_flat,
-            indicator_exposure,
-        )
-    )
-    call_raw = jnp.concatenate(
-        (
-            own_call,
             discard_call,
             meld_call_flat,
             jnp.zeros((_MAX_DORA,), dtype=jnp.int32),
         )
     )
-    red = jnp.concatenate(
+    pub_red = jnp.concatenate((discard_red, meld_red_flat, indicator_red))
+    pub_drawn = jnp.concatenate(
         (
-            own_record_red,
-            discard_red,
-            meld_red_flat,
-            indicator_red,
-        )
-    )
-    drawn = jnp.concatenate(
-        (
-            own_drawn,
             discard_drawn,
             meld_drawn_flat,
             jnp.zeros((_MAX_DORA,), dtype=jnp.bool_),
         )
     )
-    kind = jnp.concatenate(
+    pub_kind = jnp.concatenate(
         (
-            own_kind,
             discard_kind,
             meld_kind_flat,
             jnp.full((_MAX_DORA,), 13, dtype=jnp.int32),
         )
     )
 
-    sort_key = exposure_raw.astype(jnp.int32)
-    sort_key = sort_key * _SORT_POSITION_BASE + call_raw
-    sort_key = sort_key * 6 + origin
-    sort_key = sort_key * 5 + owner_abs
-    sort_key = sort_key * 5 + source_abs
-    sort_key = sort_key * 14 + kind
-    sort_key = sort_key * 2 + drawn.astype(jnp.int32)
-    sort_key = sort_key * 2 + red.astype(jnp.int32)
+    pub_sort_key = pub_exposure_raw.astype(jnp.int32)
+    pub_sort_key = pub_sort_key * _SORT_POSITION_BASE + pub_call_raw
+    pub_sort_key = pub_sort_key * 6 + pub_origin
+    pub_sort_key = pub_sort_key * 5 + pub_owner_abs
+    pub_sort_key = pub_sort_key * 5 + pub_source_abs
+    pub_sort_key = pub_sort_key * 14 + pub_kind
+    pub_sort_key = pub_sort_key * 2 + pub_drawn.astype(jnp.int32)
+    pub_sort_key = pub_sort_key * 2 + pub_red.astype(jnp.int32)
 
-    face_ids = jnp.arange(TILE_FACES, dtype=jnp.int32)[:, None]
-    match = present[None, :] & (faces[None, :] == face_ids)
-    # Only four records can survive per face. A GPU top_k on the full candidate
-    # axis lowers to segmented sorts, doing far more work than four reductions.
-    # argmax keeps the first input index on ties, preserving the wire order.
-    missing = jnp.iinfo(jnp.int32).min
-    scores_by_face = jnp.where(match, -sort_key[None, :], missing)
-    indices = []
-    valid_slots = []
-    for _ in range(COPY_RECORD_COUNT):
-        index = jnp.argmax(scores_by_face, axis=1)
-        indices.append(index)
-        valid_slots.append(scores_by_face[face_ids[:, 0], index] != missing)
-        scores_by_face = scores_by_face.at[face_ids[:, 0], index].set(missing)
-    top = jnp.stack(indices, axis=1)
-    selected = jnp.stack(valid_slots, axis=1)
-
-    def masked_int(values: jax.Array) -> jax.Array:
-        return jnp.where(selected, values[top], 0).astype(jnp.int32)
-
-    def masked_bool(values: jax.Array) -> jax.Array:
-        return jnp.where(selected, values[top], False)
-
-    selected_owner = masked_int(owner_abs)
-    owner_relative = jnp.where(
-        selected, jnp.where(selected_owner < 4, _relative(selected_owner, actor), 4), 0
+    pub_top, pub_valid, public_count, public_red = _select_public_min4_and_counts(
+        pub_faces, pub_present, pub_red, pub_sort_key
     )
-    selected_source = masked_int(source_abs)
-    source_relative = jnp.where(
-        selected, jnp.where(selected_source < 4, _relative(selected_source, actor), 4), 0
-    )
-    exposed_value = masked_int(exposure_raw).astype(jnp.float32)
-    call_value = masked_int(call_raw).astype(jnp.float32)
-    exposed_value = jnp.where(exposed_value > 0.0, exposed_value / _POSITION_SCALE, 0.0)
-    call_value = jnp.where(call_value > 0.0, call_value / _POSITION_SCALE, 0.0)
+
+    pub_slot = jnp.clip(slot_ids - h_clamped[:, None], 0, COPY_RECORD_COUNT - 1)
+    pub_idx = jnp.take_along_axis(pub_top, pub_slot, axis=1)
+    pub_sel = (~own_present_4) & jnp.take_along_axis(pub_valid, pub_slot, axis=1)
+    selected = own_present_4 | pub_sel
+
+    pub_owner_val = pub_owner_abs[pub_idx]
+    pub_owner_rel = jnp.where(pub_owner_val < 4, _relative(pub_owner_val, actor), 4)
+    pub_source_val = pub_source_abs[pub_idx]
+    pub_source_rel = jnp.where(pub_source_val < 4, _relative(pub_source_val, actor), 4)
+    pub_exp = jnp.where(pub_sel, pub_exposure_raw[pub_idx], 0).astype(jnp.float32)
+    pub_call = jnp.where(pub_sel, pub_call_raw[pub_idx], 0).astype(jnp.float32)
 
     record_fields = jnp.stack(
         (
             selected.astype(jnp.float32),
-            masked_int(origin).astype(jnp.float32),
-            owner_relative.astype(jnp.float32),
-            source_relative.astype(jnp.float32),
-            exposed_value,
-            call_value,
-            masked_bool(red).astype(jnp.float32),
-            masked_bool(drawn).astype(jnp.float32),
-            masked_int(kind).astype(jnp.float32),
+            jnp.where(
+                own_present_4, own_origin_4, jnp.where(pub_sel, pub_origin[pub_idx], 0)
+            ).astype(jnp.float32),
+            jnp.where(own_present_4, 0, jnp.where(pub_sel, pub_owner_rel, 0)).astype(jnp.float32),
+            jnp.where(own_present_4, 4, jnp.where(pub_sel, pub_source_rel, 0)).astype(jnp.float32),
+            jnp.where(pub_exp > 0.0, pub_exp / _POSITION_SCALE, 0.0),
+            jnp.where(pub_call > 0.0, pub_call / _POSITION_SCALE, 0.0),
+            jnp.where(own_present_4, own_red_4, jnp.where(pub_sel, pub_red[pub_idx], False)).astype(
+                jnp.float32
+            ),
+            jnp.where(
+                own_present_4, own_drawn_4, jnp.where(pub_sel, pub_drawn[pub_idx], False)
+            ).astype(jnp.float32),
+            jnp.where(own_present_4, 0, jnp.where(pub_sel, pub_kind[pub_idx], 0)).astype(
+                jnp.float32
+            ),
         ),
         axis=-1,
     )
 
-    # ---- public visible counts and copy records -------------------------
-    public_count = (
-        _face_sum(discard_face, discard_present)
-        + _face_sum(meld_face_flat, meld_present_flat_full)
-        + _face_sum(indicator_face, indicator_present)
-    )
-    public_red = (
-        _face_sum(discard_face, discard_present & discard_red)
-        + _face_sum(meld_face_flat, meld_present_flat_full & meld_red_flat)
-        + _face_sum(indicator_face, indicator_present & indicator_red)
-    )
-
     # ---- tile rows -------------------------------------------------------
-    tokens = jnp.zeros((TOKEN_COUNT, TOKEN_WIDTH), dtype=jnp.float32)
-    tiles = jnp.arange(TILE_FACES, dtype=jnp.int32)
-    tokens = tokens.at[:TILE_FACES, OWN_COUNT].set(hand.astype(jnp.float32))
-    tokens = tokens.at[:TILE_FACES, OWN_RED].set(own_red.astype(jnp.float32))
-    tokens = tokens.at[:TILE_FACES, DRAWN_FACE].set(
-        jnp.where(drawn_present, tiles == drawn_face, False).astype(jnp.float32)
+    tile_head = jnp.stack(
+        (
+            hand.astype(jnp.float32),
+            own_red.astype(jnp.float32),
+            jnp.where(drawn_present, tiles == drawn_face, False).astype(jnp.float32),
+            (drawn_red & (tiles == drawn_face)).astype(jnp.float32),
+            public_count.astype(jnp.float32),
+            public_red.astype(jnp.float32),
+        ),
+        axis=1,
     )
-    tokens = tokens.at[:TILE_FACES, DRAWN_RED].set(
-        (drawn_red & (tiles == drawn_face)).astype(jnp.float32)
+    tile_rows = jnp.concatenate(
+        (
+            tile_head,
+            indicator_columns,
+            record_fields.reshape(TILE_FACES, -1),
+            jnp.zeros((TILE_FACES, 1), dtype=jnp.float32),
+        ),
+        axis=1,
     )
-    tokens = tokens.at[:TILE_FACES, VISIBLE_COUNT].set(public_count.astype(jnp.float32))
-    tokens = tokens.at[:TILE_FACES, VISIBLE_RED].set(public_red.astype(jnp.float32))
-    tokens = tokens.at[
-        :TILE_FACES,
-        INDICATOR_FIRST : INDICATOR_FIRST + INDICATOR_COUNT,
-    ].set(indicator_columns)
-    tokens = tokens.at[
-        :TILE_FACES,
-        COPY_RECORD_FIRST : COPY_RECORD_FIRST + COPY_RECORD_COUNT * COPY_RECORD_WIDTH,
-    ].set(record_fields.reshape(TILE_FACES, -1))
 
     # ---- seat rows -------------------------------------------------------
     relative_seats = jnp.arange(4, dtype=jnp.int32)
@@ -658,105 +677,61 @@ def actor_tokens(state) -> jax.Array:
     round_wind = round_index // 4
     rank = _rank_of(scores)
 
-    last_public_raw = jnp.max(
-        jnp.where(
-            hist_valid[:, None] & (hist_player[:, None] == player_ids[None, :]),
-            history_one[:, None],
-            0,
-        ),
-        axis=0,
-    )
-    last_discard_raw = jnp.max(
-        jnp.where(
-            hist_is_discard[:, None] & (hist_player[:, None] == player_ids[None, :]),
-            history_one[:, None],
-            0,
-        ),
-        axis=0,
-    )
     is_call_history = hist_is_chi | hist_is_pon | hist_is_open_kan | hist_is_self_kan
-    last_call_raw = jnp.max(
+    player_match = hist_player[:, None] == player_ids[None, :]
+    event_flags = jnp.stack((hist_valid, hist_is_discard, is_call_history, hist_is_riichi), axis=0)
+    last_events = jnp.max(
         jnp.where(
-            is_call_history[:, None] & (hist_player[:, None] == player_ids[None, :]),
-            history_one[:, None],
+            event_flags[:, :, None] & player_match[None, :, :],
+            history_one[None, :, None],
             0,
         ),
-        axis=0,
+        axis=1,
     )
-    riichi_declared_raw = jnp.max(
-        jnp.where(
-            hist_is_riichi[:, None] & (hist_player[:, None] == player_ids[None, :]),
-            history_one[:, None],
-            0,
-        ),
-        axis=0,
+    last_public_raw, last_discard_raw, last_call_raw, riichi_declared_raw = (
+        last_events[0],
+        last_events[1],
+        last_events[2],
+        last_events[3],
     )
 
     def position(raw: jax.Array) -> jax.Array:
         values = raw[absolute_seats].astype(jnp.float32)
         return jnp.where(values > 0.0, values / _POSITION_SCALE, 0.0)
 
-    seat_block = jnp.zeros((4, TOKEN_WIDTH), dtype=jnp.float32)
-    seat_block = seat_block.at[:, 0].set(1.0)
-    seat_block = seat_block.at[:, 1].set(relative_seats.astype(jnp.float32) / 3.0)
-    seat_block = seat_block.at[:, 2].set(seat_wind[absolute_seats].astype(jnp.float32) / 3.0)
-    seat_block = seat_block.at[:, 3].set((dealer == absolute_seats).astype(jnp.float32))
-    seat_block = seat_block.at[:, 4].set(
-        scores[absolute_seats].astype(jnp.float32) * 100.0 / 100_000.0
-    )
-    seat_block = seat_block.at[:, 5].set((rank[absolute_seats] - 1).astype(jnp.float32) / 3.0)
     riichi_state = players.riichi[absolute_seats]
     riichi_declared_state = players.riichi_declared[absolute_seats]
-    seat_block = seat_block.at[:, 6].set(
-        jnp.where(
-            riichi_state,
-            2.0,
-            jnp.where(riichi_declared_state, 1.0, 0.0),
-        )
-        / 2.0
-    )
-    seat_block = seat_block.at[:, 7].set(players.ippatsu[absolute_seats].astype(jnp.float32))
-    seat_block = seat_block.at[:, 8].set(
-        players.meld_counts[absolute_seats].astype(jnp.float32) / 4.0
-    )
-    seat_block = seat_block.at[:, 9].set(position(last_public_raw))
-    seat_block = seat_block.at[:, 10].set(position(last_discard_raw))
-    seat_block = seat_block.at[:, 11].set(position(last_call_raw))
-    seat_block = seat_block.at[:, 12].set(position(riichi_declared_raw))
-    # Seat column 13 (riichi acceptance) is unavailable in MahJax.
-    seat_block = seat_block.at[:, 14].set(
-        (state.current_player == absolute_seats).astype(jnp.float32)
-    )
     furiten = players.furiten_by_discard[actor] | players.furiten_by_pass[actor]
     furiten_ordinal = jnp.where(furiten, jnp.where(players.riichi[actor], 2, 1), 0)
-    seat_block = seat_block.at[:, 15].set(
-        jnp.where(
-            relative_seats == 0,
-            furiten_ordinal.astype(jnp.float32) / 3.0,
-            0.0,
-        )
+    is_self_seat = relative_seats == 0
+    seat_cols = jnp.stack(
+        (
+            jnp.ones((4,), dtype=jnp.float32),
+            relative_seats.astype(jnp.float32) / 3.0,
+            seat_wind[absolute_seats].astype(jnp.float32) / 3.0,
+            (dealer == absolute_seats).astype(jnp.float32),
+            scores[absolute_seats].astype(jnp.float32) * 100.0 / 100_000.0,
+            (rank[absolute_seats] - 1).astype(jnp.float32) / 3.0,
+            jnp.where(riichi_state, 2.0, jnp.where(riichi_declared_state, 1.0, 0.0)) / 2.0,
+            players.ippatsu[absolute_seats].astype(jnp.float32),
+            players.meld_counts[absolute_seats].astype(jnp.float32) / 4.0,
+            position(last_public_raw),
+            position(last_discard_raw),
+            position(last_call_raw),
+            position(riichi_declared_raw),
+            jnp.zeros((4,), dtype=jnp.float32),
+            (state.current_player == absolute_seats).astype(jnp.float32),
+            jnp.where(is_self_seat, furiten_ordinal.astype(jnp.float32) / 3.0, 0.0),
+            jnp.where(is_self_seat, active & legal[_ACTION_TSUMO], False).astype(jnp.float32),
+            jnp.where(is_self_seat, active & legal[_ACTION_RIICHI], False).astype(jnp.float32),
+            jnp.mod(dealer - absolute_seats, 4).astype(jnp.float32) / 3.0,
+            jnp.mod(seat_wind[absolute_seats] - round_wind, 4).astype(jnp.float32) / 3.0,
+        ),
+        axis=1,
     )
-    seat_block = seat_block.at[:, 16].set(
-        jnp.where(
-            relative_seats == 0,
-            active & legal[_ACTION_TSUMO],
-            False,
-        ).astype(jnp.float32)
+    seat_block = jnp.concatenate(
+        (seat_cols, jnp.zeros((4, TOKEN_WIDTH - 20), dtype=jnp.float32)), axis=1
     )
-    seat_block = seat_block.at[:, 17].set(
-        jnp.where(
-            relative_seats == 0,
-            active & legal[_ACTION_RIICHI],
-            False,
-        ).astype(jnp.float32)
-    )
-    seat_block = seat_block.at[:, 18].set(
-        jnp.mod(dealer - absolute_seats, 4).astype(jnp.float32) / 3.0
-    )
-    seat_block = seat_block.at[:, 19].set(
-        jnp.mod(seat_wind[absolute_seats] - round_wind, 4).astype(jnp.float32) / 3.0
-    )
-    tokens = tokens.at[SELF_SEAT_TOKEN : SELF_SEAT_TOKEN + 4, :].set(seat_block)
 
     # ---- match row -------------------------------------------------------
     phase = jnp.where(
@@ -773,27 +748,26 @@ def actor_tokens(state) -> jax.Array:
         0,
     )
     kan_count = players.n_kan.astype(jnp.int32).sum()
-    match_row = jnp.zeros((TOKEN_WIDTH,), dtype=jnp.float32)
-    match_row = match_row.at[0].set(1.0)
-    match_row = match_row.at[1].set(round_wind.astype(jnp.float32) / 3.0)
-    match_row = match_row.at[2].set(((round_index % 4) + 1).astype(jnp.float32) / 16.0)
-    match_row = match_row.at[3].set(round_state.honba.astype(jnp.float32) / 8.0)
-    match_row = match_row.at[4].set(round_state.kyotaku.astype(jnp.float32) / 4.0)
-    match_row = match_row.at[5].set(jnp.mod(dealer - actor, 4).astype(jnp.float32) / 3.0)
-    match_row = match_row.at[6].set(live_wall.astype(jnp.float32) / 70.0)
-    match_row = match_row.at[7].set(kan_count.astype(jnp.float32) / 4.0)
-    match_row = match_row.at[8].set(phase.astype(jnp.float32) / 5.0)
-    match_row = match_row.at[9].set((dealer == actor).astype(jnp.float32))
-    match_row = match_row.at[10].set(seat_wind[actor].astype(jnp.float32) / 3.0)
-    match_row = match_row.at[11].set(round_index.astype(jnp.float32) / 16.0)
-    match_row = match_row.at[12].set(
-        (scores.max() - scores.min()).astype(jnp.float32) * 100.0 / 100_000.0
+    match_head = jnp.stack(
+        (
+            jnp.float32(1.0),
+            round_wind.astype(jnp.float32) / 3.0,
+            ((round_index % 4) + 1).astype(jnp.float32) / 16.0,
+            round_state.honba.astype(jnp.float32) / 8.0,
+            round_state.kyotaku.astype(jnp.float32) / 4.0,
+            jnp.mod(dealer - actor, 4).astype(jnp.float32) / 3.0,
+            live_wall.astype(jnp.float32) / 70.0,
+            kan_count.astype(jnp.float32) / 4.0,
+            phase.astype(jnp.float32) / 5.0,
+            (dealer == actor).astype(jnp.float32),
+            seat_wind[actor].astype(jnp.float32) / 3.0,
+            round_index.astype(jnp.float32) / 16.0,
+            (scores.max() - scores.min()).astype(jnp.float32) * 100.0 / 100_000.0,
+            scores[actor].astype(jnp.float32) * 100.0 / 100_000.0,
+            (rank[actor] - 1).astype(jnp.float32) / 3.0,
+            jnp.mod(state.current_player - actor, 4).astype(jnp.float32) / 3.0,
+        )
     )
-    match_row = match_row.at[13].set(scores[actor].astype(jnp.float32) * 100.0 / 100_000.0)
-    match_row = match_row.at[14].set((rank[actor] - 1).astype(jnp.float32) / 3.0)
-    match_row = match_row.at[15].set(
-        jnp.mod(state.current_player - actor, 4).astype(jnp.float32) / 3.0
-    )
-    tokens = tokens.at[MATCH_TOKEN, :].set(match_row)
+    match_row = jnp.concatenate((match_head, jnp.zeros((TOKEN_WIDTH - 16,), dtype=jnp.float32)))
 
-    return tokens
+    return jnp.concatenate((tile_rows, seat_block, match_row[None, :]), axis=0)

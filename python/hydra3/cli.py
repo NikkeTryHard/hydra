@@ -7,7 +7,10 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from .arguments import parser
+from .cache import configure_runtime_caches
 from .hardware_telemetry import sample_hardware
+
+configure_runtime_caches()
 
 
 def _record_path(path: Path, generation: int, generations: int) -> Path:
@@ -65,37 +68,60 @@ def main() -> None:
         return
 
     from .learn import bc, ppo
+    from .learn_bc import is_mjai_source
 
     if not math.isfinite(args.lr) or args.lr <= 0:
         raise SystemExit("--lr must be positive and finite")
     model, state = load_checkpoint(args.initial, device)
-    fused = getattr(args, "fused_adamw", False)
-    if fused and device.type != "cuda":
-        raise SystemExit("--fused-adamw requires CUDA")
+    fused = getattr(args, "fused_adamw", False) if device.type == "cuda" else False
+    compile_learner = getattr(args, "compile_learner", False) if device.type == "cuda" else False
     if device.type != "cuda" and (
-        getattr(args, "compile_learner", False)
-        or getattr(args, "graph_actor", False)
-        or getattr(args, "compile_actor", False)
+        getattr(args, "graph_actor", False) or getattr(args, "compile_actor", False)
     ):
-        raise SystemExit("compiled learning and CUDA actor scoring require CUDA")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, fused=fused)
+        raise SystemExit("CUDA actor scoring requires CUDA")
+    weight_decay = float(getattr(args, "weight_decay", 0.01))
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise SystemExit("--weight-decay must be finite and non-negative")
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=weight_decay,
+        fused=fused,
+        capturable=fused,
+    )
     if state.get("optimizer") is not None:
         saved_optimizer = state["optimizer"]
         for group in saved_optimizer["param_groups"]:
             group["lr"] = args.lr
+            group["weight_decay"] = weight_decay
             group["fused"] = fused
             if fused:
                 group["foreach"] = False
+                group["capturable"] = True
         optimizer.load_state_dict(saved_optimizer)
         del saved_optimizer
+    resume_state = None
+    if args.command == "bc" and getattr(args, "resume", False):
+        resume_state = state.get("bc_state")
+        if not isinstance(resume_state, dict):
+            raise SystemExit("--resume requires an initial checkpoint with saved bc_state")
     start = state["updates"]
     del state
-    verbose = args.command == "ppo" and args.verbose
+    verbose = args.command in ("ppo", "bc") and args.verbose
     gpu_uuid = (
         str(torch.cuda.get_device_properties(device).uuid)
         if verbose and device.type == "cuda"
         else None
     )
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    from .attention import custom_attention
+
+    backends = {
+        "math": SDPBackend.MATH,
+        "flash": SDPBackend.FLASH_ATTENTION,
+        "cudnn": SDPBackend.CUDNN_ATTENTION,
+    }
     for i in range(getattr(args, "generations", 1)):
         generation = start + i
         seed = derive_seed(args.seed, f"{args.command}/generation", generation)
@@ -110,39 +136,61 @@ def main() -> None:
         )
         if telemetry is not None and device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
+        attention = (
+            custom_attention(True)
+            if args.attention == "auto"
+            else sdpa_kernel(backends[args.attention])
+        )
+        custom_guard = nullcontext() if args.attention == "auto" else custom_attention(False)
+        hardware = sample_hardware(generation, gpu_uuid) if verbose else nullcontext()
         if args.command == "bc":
-            result = bc(model, optimizer, source=args.source, **common)
+            streaming = is_mjai_source(args.source)
+            with hardware, custom_guard, attention:
+                result = bc(
+                    model,
+                    optimizer,
+                    source=args.source,
+                    telemetry=telemetry,
+                    compile_learner=compile_learner,
+                    lr=args.lr,
+                    min_lr=args.min_lr,
+                    warmup_steps=args.warmup_steps,
+                    val_games=args.val_games,
+                    chunk_decisions=args.chunk_decisions,
+                    workers=args.workers,
+                    manifest=args.manifest,
+                    output=args.output if streaming else None,
+                    save_every=args.save_every,
+                    eval_every=args.eval_every,
+                    max_steps=args.max_steps,
+                    resume_state=resume_state,
+                    **common,
+                )
+            if not streaming:
+                start_save = perf_counter_ns() if telemetry is not None else 0
+                save_checkpoint(args.output, model, optimizer, updates=generation + 1)
+                if telemetry is not None:
+                    telemetry["checkpoint_ns"] = perf_counter_ns() - start_save
         else:
             record = (
                 _record_path(args.record, generation, args.generations) if args.record else None
             )
-            from torch.nn.attention import SDPBackend, sdpa_kernel
-
-            backends = {
-                "math": SDPBackend.MATH,
-                "flash": SDPBackend.FLASH_ATTENTION,
-                "cudnn": SDPBackend.CUDNN_ATTENTION,
-            }
-            attention = (
-                nullcontext() if args.attention == "auto" else sdpa_kernel(backends[args.attention])
-            )
-            hardware = sample_hardware(generation, gpu_uuid) if verbose else nullcontext()
-            with hardware, attention:
+            with hardware, custom_guard, attention:
                 result = ppo(
                     model,
                     optimizer,
                     games=args.games,
                     record=record,
                     telemetry=telemetry,
-                    compile_learner=args.compile_learner,
+                    compile_learner=compile_learner,
                     graph_actor=args.graph_actor,
                     compile_actor=args.compile_actor,
                     **common,
                 )
-        start_save = perf_counter_ns() if telemetry is not None else 0
-        save_checkpoint(args.output, model, optimizer, updates=generation + 1)
-        if telemetry is not None:
-            telemetry["checkpoint_ns"] = perf_counter_ns() - start_save
+            start_save = perf_counter_ns() if telemetry is not None else 0
+            save_checkpoint(args.output, model, optimizer, updates=generation + 1)
+            if telemetry is not None:
+                telemetry["checkpoint_ns"] = perf_counter_ns() - start_save
         print(
             json.dumps(
                 {

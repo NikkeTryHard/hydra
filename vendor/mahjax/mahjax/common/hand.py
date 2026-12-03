@@ -51,6 +51,9 @@ POWERS_OF_5_FULL = jnp.concatenate(
         5 ** jnp.arange(8, -1, -1),
     ]
 )
+_POW5_9 = POWERS_OF_5_FULL[:9]
+_SUIT_OF_27 = jnp.repeat(jnp.arange(3, dtype=jnp.int32), 9)
+_GROUP_OF_34 = jnp.concatenate((_SUIT_OF_27, jnp.arange(3, 10, dtype=jnp.int32)))
 
 
 class Hand:
@@ -216,11 +219,50 @@ class Hand:
 
         def _check_identity():
             new_hand = Hand.closed_kan(hand, tile_type)
-            new_can_win = jax.vmap(Hand.can_ron, in_axes=(None, 0))(new_hand, jnp.arange(Tile.NUM_TILE_TYPE))
+            new_can_win = Hand.can_win_all(new_hand)
             return jnp.all(original_can_win == new_can_win)
 
         can_closed_kan = Hand.can_closed_kan(hand, tile_type)
         return jax.lax.cond(can_closed_kan, _check_identity, lambda: jnp.bool_(False))
+
+    @staticmethod
+    def can_win_all(hand: Array) -> Array:
+        """Vectorized ``can_ron`` for all 34 tile types using 30 cache lookups instead of 102."""
+        hand_34 = Hand.to_34(hand).astype(jnp.int32)
+        suits = hand_34[:27].reshape(3, 9)
+        honors = hand_34[27:34]
+        base_codes = (suits * _POW5_9).sum(axis=1)
+        base_valid = Hand.cache(base_codes) == 1
+        base_sums = suits.sum(axis=1)
+        base_heads = (base_sums % 3 == 2).sum() + (honors == 2).sum()
+        honors_ok = (honors != 1) & (honors != 4)
+        all_honors_ok = honors_ok.all()
+        all_suits_valid = base_valid.all()
+
+        can_add_s = hand_34[:27] < 4
+        new_codes = jnp.where(can_add_s, base_codes[_SUIT_OF_27] + POWERS_OF_5_FULL, 0)
+        other_suits = jnp.array(
+            [
+                base_valid[1] & base_valid[2],
+                base_valid[0] & base_valid[2],
+                base_valid[0] & base_valid[1],
+            ]
+        )
+        suit_sums_t = base_sums[_SUIT_OF_27]
+        heads_s = base_heads - (suit_sums_t % 3 == 2) + ((suit_sums_t + 1) % 3 == 2)
+        std_suited = (Hand.cache(new_codes) == 1) & other_suits[_SUIT_OF_27] & all_honors_ok & (heads_s == 1)
+
+        bad_honors = ~honors_ok
+        other_honors_ok = bad_honors.sum() == bad_honors
+        heads_h = base_heads - (honors == 2) + (honors == 1)
+        std_honor = all_suits_valid & other_honors_ok & (honors != 0) & (honors != 3) & (heads_h == 1)
+
+        seven_pairs = ((hand_34 == 2).sum() - (hand_34 == 2) + (hand_34 == 1)) == 7
+        orphan = Hand.KYUUSHU_MASK.astype(jnp.bool_)
+        missing = orphan & (hand_34 == 0)
+        orphans = (missing.sum() == missing) & (((hand_34 * orphan).sum() + orphan) == 14)
+
+        return (hand_34 < 4) & (jnp.concatenate((std_suited, std_honor)) | seven_pairs | orphans)
 
     @staticmethod
     def can_tsumo(hand: Array):
@@ -273,10 +315,95 @@ class Hand:
         return standard | ((counts < 4) & (seven_pairs | orphans)).any()
 
     @staticmethod
+    def discard_tenpai_all(hand: Array) -> Array:
+        """For each of the 34 faces, whether discarding one copy leaves a tenpai hand.
+
+        Uses 30 ``_SUIT_FLAGS`` lookups and no ``[37, 34]`` hand copies instead of 111
+        lookups across 37 copied hands.
+        """
+        counts = Hand.to_34(hand).astype(jnp.int32)
+        suits = counts[:27].reshape(3, 9)
+        honors = counts[27:34]
+        base_codes = (suits * _POW5_9).sum(axis=1)
+        base_flags = Hand._SUIT_FLAGS[base_codes]
+        base_suit_complete = (base_flags & 1) != 0
+        base_suit_drawable = (base_flags & 2) != 0
+        base_suit_res = suits.sum(axis=1) % 3
+
+        base_honor_complete = (honors != 1) & (honors != 4)
+        base_honor_drawable = (honors == 1) | (honors == 2)
+        base_honor_res = honors % 3
+
+        base_complete = jnp.concatenate((base_suit_complete, base_honor_complete))
+        base_drawable = jnp.concatenate((base_suit_drawable, base_honor_drawable))
+        base_res = jnp.concatenate((base_suit_res, base_honor_res))
+        base_incomp_sum = (~base_complete).sum()
+        base_pair_sum = (base_res == 2).sum()
+
+        has_tile = counts > 0
+        safe_codes = jnp.where(has_tile[:27], base_codes[_SUIT_OF_27] - POWERS_OF_5_FULL, 0)
+        new_s_flags = Hand._SUIT_FLAGS[safe_codes]
+        new_s_c = (new_s_flags & 1) != 0
+        new_s_d = (new_s_flags & 2) != 0
+        new_s_r = (base_suit_res[_SUIT_OF_27] - 1) % 3
+
+        h_after = jnp.maximum(honors - 1, 0)
+        new_h_c = (h_after != 1) & (h_after != 4)
+        new_h_d = (h_after == 1) | (h_after == 2)
+        new_h_r = h_after % 3
+
+        new_c = jnp.concatenate((new_s_c, new_h_c))
+        new_d = jnp.concatenate((new_s_d, new_h_d))
+        new_r = jnp.concatenate((new_s_r, new_h_r))
+
+        old_c = base_complete[_GROUP_OF_34]
+        old_r = base_res[_GROUP_OF_34]
+        incomp_others = base_incomp_sum - (~old_c).astype(jnp.int32)
+        pair_others = base_pair_sum - (old_r == 2).astype(jnp.int32)
+
+        std_same = new_d & (incomp_others == 0) & ((pair_others + (new_r == 1).astype(jnp.int32)) == 1)
+
+        j_idx = jnp.arange(10, dtype=jnp.int32)[None, :]
+        is_other = j_idx != _GROUP_OF_34[:, None]
+        pair_total_after = pair_others[:, None] + (new_r == 2).astype(jnp.int32)[:, None]
+        pair_after_j = (
+            pair_total_after
+            - (base_res[None, :] == 2).astype(jnp.int32)
+            + (base_res[None, :] == 1).astype(jnp.int32)
+        )
+        ok_other = (
+            is_other
+            & new_c[:, None]
+            & base_drawable[None, :]
+            & (incomp_others[:, None] == (~base_complete[None, :]).astype(jnp.int32))
+            & (pair_after_j == 1)
+        )
+        standard = std_same | ok_other.any(axis=1)
+
+        n0 = (counts == 0).sum()
+        n1 = (counts == 1).sum()
+        n2 = (counts == 2).sum()
+        n3 = (counts == 3).sum()
+        n0_p = n0 + (counts == 1)
+        n1_p = n1 - (counts == 1) + (counts == 2)
+        n2_p = n2 - (counts == 2) + (counts == 3)
+        n3_p = n3 - (counts == 3) + (counts == 4)
+        seven_pairs = ((n2_p == 6) & (n1_p > 0)) | ((n2_p == 7) & ((n0_p + n3_p) > 0)) | (n2_p == 8)
+
+        orphan = Hand.KYUUSHU_MASK.astype(jnp.bool_)
+        orphan_sum = (counts * orphan).sum()
+        missing_cnt = (orphan & (counts == 0)).sum()
+        orphan_sum_p = orphan_sum - orphan.astype(jnp.int32)
+        missing_cnt_p = missing_cnt + (orphan & (counts == 1)).astype(jnp.int32)
+        non_orphan_lt4 = ((~orphan) & (counts < 4)).sum() + ((~orphan) & (counts == 4)).astype(jnp.int32)
+        orphans = ((orphan_sum_p == 13) & (missing_cnt_p <= 1)) | (
+            (orphan_sum_p == 14) & (missing_cnt_p == 0) & (non_orphan_lt4 > 0)
+        )
+        return has_tile & (standard | seven_pairs | orphans)
+
+    @staticmethod
     def can_riichi(hand: Array):
-        if hand.shape[0] == Tile.NUM_TILE_TYPE_WITH_RED:
-            return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(jnp.arange(Tile.NUM_TILE_TYPE_WITH_RED)).any()
-        return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(jnp.arange(Tile.NUM_TILE_TYPE)).any()
+        return Hand.discard_tenpai_all(hand).any()
 
     @staticmethod
     def can_kyuushu(hand: Array) -> Array:
@@ -317,29 +444,21 @@ class Hand:
         tile_type = Tile.to_tile_type(tile)
         chi_idx = Hand._chi_index(action)
         start = tile_type - chi_idx
-        def _remove(i: Array, h: Array) -> Array:
-            return jax.lax.cond(
-                i == tile_type,
-                lambda: h,
-                lambda: Hand.sub(h, i),
-            )
-
-        return jax.lax.fori_loop(start, start + 3, _remove, hand)
+        for offset in (0, 1, 2):
+            i = start + offset
+            hand = jnp.where(i == tile_type, hand, Hand.sub(hand, i))
+        return hand
 
     @staticmethod
     def chi_red(hand: Array, tile: Array, action: Array) -> Array:
         tile_type = Tile.to_tile_type(tile)
         chi_idx = Hand._chi_index(action)
         start = tile_type - chi_idx
-        def _remove(i: Array, h: Array) -> Array:
-            remove_tile = jax.lax.select(Hand.has_red_of(h, i), Tile.to_red(i), i)
-            return jax.lax.cond(
-                i == tile_type,
-                lambda: h,
-                lambda: Hand.sub(h, remove_tile),
-            )
-
-        return jax.lax.fori_loop(start, start + 3, _remove, hand)
+        for offset in (0, 1, 2):
+            i = start + offset
+            remove_tile = jax.lax.select(Hand.has_red_of(hand, i), Tile.to_red(i), i)
+            hand = jnp.where(i == tile_type, hand, Hand.sub(hand, remove_tile))
+        return hand
 
     @staticmethod
     def pon(hand: Array, tile: Array, action: Array) -> Array:

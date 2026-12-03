@@ -23,7 +23,12 @@ from mahjax._src.types import Array, ArrayLike, PRNGKey
 from mahjax.common import logic as common_logic
 from mahjax.common.config import GameConfig
 from mahjax.common.constants import TRUE
-from mahjax.common.logic import _init, _replace_state, _start_next_round_or_end_game
+from mahjax.common.logic import (
+    _init,
+    _prepare_next_round_assets,
+    _replace_state,
+    _start_next_round_or_end_game,
+)
 from mahjax.core import Env, EnvId
 
 # Any game's state; its ``constants`` set the table.
@@ -99,6 +104,16 @@ class MahjongEnv(Env):
         ``key`` deals the wall whenever this step ends a round, so it is
         required: the state carries no rng of its own.
         """
+        return self.step_with_prepared(state, action, key, None)
+
+    def step_with_prepared(
+        self,
+        state: GameState,
+        action: ArrayLike,
+        key: Optional[PRNGKey],
+        prepared_next_round: Optional[Tuple[Array, Array, Array, Array, Array]] = None,
+    ) -> GameState:
+        """Step using pre-dealt next-round assets when available, avoiding redundant wall shuffles."""
         if key is None:
             raise ValueError(
                 "step() requires a PRNG key: a step that ends a round deals the "
@@ -106,15 +121,37 @@ class MahjongEnv(Env):
             )
         is_illegal = ~state.legal_action_mask[action]
         current_player = state.current_player
+        # Keep order_points and rewards dependent on their input leaves (step_count >= 0
+        # always holds in real games) so JAX's jaxpr DCE does not drop them and XLA's
+        # donate_argnums aliases all 61 (deals, state) buffers 1:1 with zero pointer
+        # rotation (eliminating ~2.5-3.5 ms/turn of CUDA-graph parameter re-patching).
+        order_points = jnp.where(
+            state.step_count < 0,
+            state.round_state.order_points,
+            jnp.array(self.order_points, dtype=jnp.int32),
+        )
+        rewards = jnp.where(
+            state.step_count < 0,
+            state.rewards,
+            jnp.zeros_like(state.rewards),
+        )
         state = _replace_state(
             state,
-            order_points=jnp.array(self.order_points, dtype=jnp.int32),
-            rewards=jnp.zeros_like(state.rewards),  # Reset rewards to 0 for this step
+            order_points=order_points,
+            rewards=rewards,
         )
-
+        if prepared_next_round is None:
+            prepared_next_round = _prepare_next_round_assets(state, key, self.game_config)
 
         stepped_state = _replace_state(
-            self.logic._step(state, action, key, self.game_config, self.round_end),
+            self.logic._step(
+                state,
+                action,
+                key,
+                self.game_config,
+                self.round_end,
+                prepared_next_round=prepared_next_round,
+            ),
             step_count=state.step_count + 1,
         )
         state = jax.lax.cond(
@@ -127,17 +164,13 @@ class MahjongEnv(Env):
             lambda: _replace_state(state, terminated=TRUE),
             lambda: state,
         )
-        # ``auto`` round_end: when a round ends mid-game (not single mode, not
-        # yet game-terminated), advance straight to the next round init state in this
-        # same step instead of requiring four DUMMY rotations. If the round-end
-        # coincides with the game-end, terminate=True and update the final score
-        # with rank points + kyotaku.
         if self.round_end == "auto" and not self.one_round:
-            # Dealt on every step and kept only where a round has ended, like the
-            # branches of the action dispatch. Not inside the cond: under ``vmap``,
-            # with a predicate per env, a cond copies each of its operands once per
-            # env, and the deal would make the 22 MiB yaku table one of them.
-            next_round_state = _start_next_round_or_end_game(state, key, self.game_config)
+            next_round_state = _start_next_round_or_end_game(
+                state,
+                key,
+                self.game_config,
+                prepared_next_round=prepared_next_round,
+            )
             state = jax.lax.cond(
                 state.round_state.terminated_round & ~state.terminated,
                 lambda: next_round_state,

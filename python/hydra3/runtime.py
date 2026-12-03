@@ -12,6 +12,8 @@ class ArenaBatch:
     seat: torch.Tensor
     tokens: torch.Tensor
     actions: torch.Tensor
+    legal_counts: torch.Tensor | None = None
+    device_slot: torch.Tensor | None = None
 
 
 def derive_seed(root: int, purpose: str, index: int) -> int:

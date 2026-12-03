@@ -285,27 +285,32 @@ class Yaku:
         last_tile_type: Array,
         is_ron: Array,
     ) -> Tuple:
-        chow = Yaku.chow(code)
-        pung = Yaku.pung(code)
+        entry = Yaku.CACHE[code]
+        head = entry & 0b1111
+        chow = (entry >> 4) & 0b1111111
+        pung = (entry >> 11) & 0b111111111
+        n_pung = (entry >> 20) & 0b111
+        n_double_chow_c = (entry >> 23) & 0b11
+        outside_c = (entry >> 25) & 1
+        nine_gates_c = entry >> 26
         open_end = (chow ^ (chow & 1)) << 2 | (chow ^ (chow & 0b1000000))
         in_range = suit == last_tile_type // 9
         pos = last_tile_type % 9
         is_pinfu = is_pinfu & (((in_range == 0) | (((open_end >> pos) & 1) == 1)) & (pung == 0))
-        has_outside = has_outside & (Yaku.outside(code) == 1)
-        n_double_chow = n_double_chow + Yaku.n_double_chow(code)
+        has_outside = has_outside & (outside_c == 1)
+        n_double_chow = n_double_chow + n_double_chow_c
         all_chow = all_chow | (chow << (9 * suit))
         all_pung = all_pung | (pung << (9 * suit))
-        n_pung = Yaku.n_pung(code)
         chow_range = chow | (chow << 1) | (chow << 2)
         loss = is_ron & in_range & (((chow_range >> pos) & 1) == 0) & (((pung >> pos) & 1) == 1)
         n_concealed_pung = n_concealed_pung + n_pung - loss
-        nine_gates = nine_gates | (Yaku.nine_gates(code) == 1)
+        nine_gates = nine_gates | (nine_gates_c == 1)
         outside_pung = pung & 0b100000001
         n_outside_pung = (outside_pung & 1) + ((outside_pung >> 8) & 1)
         strong = (
             in_range
             & (
-                (1 << Yaku.head(code))
+                (1 << head)
                 | ((chow & 1) << 2)
                 | (chow & 0b1000000)
                 | (chow << 1)
@@ -472,6 +477,9 @@ class Yaku:
             jnp.full(Yaku.MAX_PATTERNS, False),
             fu,
         )
+        acc = init
+        for suit in range(3):
+            acc = _update_yaku(suit, acc)
         (
             is_pinfu,
             has_outside,
@@ -481,7 +489,7 @@ class Yaku:
             n_concealed_pung,
             nine_gates,
             fu,
-        ) = jax.lax.fori_loop(0, 3, _update_yaku, init)
+        ) = acc
 
         fu = fu * (is_pinfu == 0)
         fu = fu + 20 + 10 * (is_hand_concealed & is_ron)
@@ -490,7 +498,7 @@ class Yaku:
         flatten = Yaku.flatten(hand, melds, n_meld)
         four_winds = jnp.sum(flatten[27:31] >= 3)
         three_dragons = jnp.sum(flatten[31:34] >= 3)
-        has_tanyao = jnp.any(jax.vmap(lambda i: _one_hot_at(flatten, TANYAO_TILE[i]))(jnp.arange(21)))
+        has_tanyao = jnp.any(flatten[TANYAO_TILE] != 0)
         has_honor = jnp.any(flatten[27:] > 0)
         is_flush = (
             jnp.any(flatten[0:9] > 0).astype(jnp.int32)
@@ -517,7 +525,7 @@ class Yaku:
         yaku = yaku.at[_Internal.YAKU_UPDATE_INDICES, :].set(yaku_update_values)
 
         fan_row = _Internal.FAN[jnp.where(is_hand_concealed, 1, 0)]
-        best_pattern = jnp.argmax(jnp.dot(fan_row, yaku) * 200 + fu)
+        best_pattern = jnp.argmax((fan_row[:, None] * yaku.astype(jnp.int32)).sum(axis=0) * 200 + fu)
         yaku_best = yaku[:, best_pattern]
         fu_best = fu[best_pattern]
         fu_best = fu_best + (-fu_best % 10)
@@ -582,13 +590,17 @@ class Yaku:
         yakuman = yakuman.at[_Internal.CompletedFourConcealedPons].set(four_concealed_single)
         yakuman = yakuman.at[_Internal.CompletedThirteenOrphans].set(thirteen_orphans_thirteen_wait)
         yakuman = yakuman.at[_Internal.PureNineGates].set(nine_gates_nine_wait)
-        yakuman_num = jnp.dot(yakuman.astype(jnp.int32), _Internal.YAKUMAN)
+        yakuman_num = (yakuman.astype(jnp.int32) * _Internal.YAKUMAN).sum()
 
         def _ret_yakuman() -> Tuple[Array, Array, Array]:
             return yakuman, yakuman_num.astype(jnp.int32), jnp.int32(0)
 
         def _ret_normal() -> Tuple[Array, Array, Array]:
-            fan_val = jnp.dot(_Internal.FAN[jnp.where(is_hand_concealed, 1, 0)], yaku_best.astype(jnp.int32)) + jnp.dot(flatten, dora) + red_fan
+            fan_val = (
+                (_Internal.FAN[jnp.where(is_hand_concealed, 1, 0)] * yaku_best.astype(jnp.int32)).sum()
+                + (flatten.astype(jnp.int32) * dora.astype(jnp.int32)).sum()
+                + red_fan
+            )
             if kita is not None:
                 # Each north set aside is a dora, and one more if the north is a dora too.
                 fan_val = fan_val + jnp.int32(kita) * (1 + dora[_NORTH])
@@ -603,6 +615,7 @@ class Yaku:
         player: Array,
         rs: Any,
         use_red_fives: ArrayLike = jnp.bool_(True),
+        dora: Optional[Array] = None,
     ) -> Tuple[Array, Array, Array]:
         p = jnp.int32(player)
         melds = rs.players.melds[p]
@@ -612,7 +625,8 @@ class Yaku:
         # A wind lasts one kyoku per player.
         prevalent_wind = jnp.int32(rs.round_state.round // rs.round_state.seat_wind.shape[0])
         seat_wind = jnp.int32(rs.round_state.seat_wind[p])
-        dora = _dora_array_from_state(rs)
+        if dora is None:
+            dora = _dora_array_from_state(rs)
         kita = rs.players.kita[p] if rs.constants.HAS_KITA else None
         return Yaku.judge_hand_related(
             hand=hand,
@@ -693,7 +707,7 @@ class Yaku:
         flatten = Yaku.flatten(hand, melds, jnp.int8(0))
         four_winds = jnp.sum(flatten[27:31] >= 3)
         three_dragons = jnp.sum(flatten[31:34] >= 3)
-        has_tanyao = jnp.any(jax.vmap(lambda i: _one_hot_at(flatten, TANYAO_TILE[i]))(jnp.arange(21)))
+        has_tanyao = jnp.any(flatten[TANYAO_TILE] != 0)
         has_honor = jnp.any(flatten[27:] > 0)
         win_tile_count = hand[last_tile_type]
         four_concealed_tsumo = (n_concealed_pung == 4) & (win_tile_count >= 3) & (is_ron == 0)
@@ -727,7 +741,7 @@ class Yaku:
         yakuman = yakuman.at[_Internal.CompletedFourConcealedPons].set(four_concealed_single)
         yakuman = yakuman.at[_Internal.CompletedThirteenOrphans].set(thirteen_orphans_thirteen_wait)
         yakuman = yakuman.at[_Internal.PureNineGates].set(nine_gates_nine_wait)
-        yakuman_num = jnp.dot(yakuman.astype(jnp.int32), _Internal.YAKUMAN)
+        yakuman_num = (yakuman.astype(jnp.int32) * _Internal.YAKUMAN).sum()
         return yakuman, yakuman_num.astype(jnp.int32), jnp.int32(0)
 
 

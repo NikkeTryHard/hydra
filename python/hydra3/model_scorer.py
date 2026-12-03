@@ -9,13 +9,24 @@ aggregated before pooling.
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
-from .model_action import ActionView, gather_tiles
+from .layernorm import can_use_triton_cat2_layernorm, triton_bf16_cat2_layer_norm
+from .model_action import ActionView, action_view, gather_tiles
 from .model_descriptor import DescriptorEncoder
+from .model_encoder import layer_norm
 from .model_schema import (
     ACTION_REMOVAL_COUNT,
     MAX_OWN_COUNT,
     TILE_FACES,
+)
+from .scorer_kernels import (
+    can_use_fused_desc_edit,
+    can_use_triton_linear,
+    can_use_triton_linear_gelu,
+    fused_descriptor_and_edit_fwd,
+    triton_bf16_linear,
+    triton_bf16_linear_gelu,
 )
 
 # Own count and own red for one side of a before/after state pair.
@@ -55,10 +66,113 @@ class EditScorer(nn.Module):
         candidates: Tensor,
         own_counts: Tensor,
         own_reds: Tensor,
+        *,
+        context: Tensor | None = None,
     ) -> Tensor:
-        public, view = self.descriptor(encoded, candidates)
-        private = self.private_edit(encoded, view, own_counts, own_reds)
-        return self.fuse(torch.cat((private, public), dim=-1))
+        width = encoded.shape[-1]
+        desc_first = self.descriptor.projection[0]
+        edit_first = self.edit[0]
+        edit_second = self.edit[2]
+        assert (
+            isinstance(desc_first, nn.Linear)
+            and isinstance(edit_first, nn.Linear)
+            and isinstance(edit_second, nn.Linear)
+        )
+        # A packed readout has already remapped every primary and removal face;
+        # its separate context contains the seats followed by the match token.
+        batch = encoded.shape[0]
+        w0 = desc_first.weight
+        w_prim = w0[:, 2 * width : 3 * width]
+        w_rem = w0[:, 3 * width : 4 * width]
+        w_edit_tile = edit_first.weight[:, :width]
+        tiles = encoded[:, :TILE_FACES] if context is None else encoded
+        tile_in = tiles.reshape(-1, width)
+        w_tile_all = torch.cat((w_prim, w_rem, w_edit_tile), dim=0)
+        if can_use_triton_linear(tile_in, w_tile_all):
+            tile_all = triton_bf16_linear(tile_in, w_tile_all).view(batch, tiles.shape[1], 3 * width)
+        else:
+            tile_all = F.linear(tile_in, w_tile_all).view(batch, tiles.shape[1], 3 * width)
+        if can_use_fused_desc_edit(encoded, candidates, own_counts, own_reds):
+            from .model_schema import SEAT_TOKENS, TILE_TOKENS
+
+            w_kind = w0[:, :width]
+            w_seat = w0[:, width : 2 * width]
+            w_match = w0[:, 4 * width : 5 * width]
+            w_actor = w0[:, 5 * width : 6 * width]
+            w_scal = w0[:, 6 * width :]
+
+            kind_table = F.linear(self.descriptor.kind.weight, w_kind)
+            if context is None:
+                context = encoded[:, TILE_TOKENS:]
+            seats = context[:, :SEAT_TOKENS].reshape(-1, width)
+            seat_proj = F.linear(seats, w_seat).view(batch, SEAT_TOKENS, width)
+            null_seat_proj = F.linear(self.descriptor.null_seat, w_seat)
+            null_prim = F.linear(self.descriptor.null_tile, w_prim)
+            global_in = torch.cat((context[:, SEAT_TOKENS], context[:, 0]), dim=-1)
+            global_term = F.linear(global_in, torch.cat((w_match, w_actor), dim=1), desc_first.bias)
+
+            w_state = edit_first.weight[:, width:]
+            w_count = w_state[:, 0] * (1.0 / MAX_OWN_COUNT)
+            w_red = w_state[:, 1]
+            assert edit_first.bias is not None
+
+            desc_hidden, delta_hidden = fused_descriptor_and_edit_fwd(
+                candidates,
+                own_counts,
+                own_reds,
+                kind_table,
+                seat_proj,
+                null_seat_proj,
+                tile_all,
+                null_prim,
+                global_term,
+                w_scal,
+                w_count,
+                w_red,
+                edit_first.bias,
+            )
+            desc_second = self.descriptor.projection[2]
+            if isinstance(desc_second, nn.Linear) and can_use_triton_linear(
+                desc_hidden, desc_second.weight
+            ):
+                public = triton_bf16_linear(desc_hidden, desc_second.weight, desc_second.bias)
+            else:
+                public = desc_second(desc_hidden)
+            if can_use_triton_linear(delta_hidden, edit_second.weight):
+                private = triton_bf16_linear(delta_hidden, edit_second.weight)
+            else:
+                private = F.linear(delta_hidden, edit_second.weight)
+        else:
+            tile_prim, tile_rem, tile_edit = tile_all.chunk(3, dim=-1)
+            view = action_view(candidates)
+            public = self.descriptor.forward_projected(encoded, view, tile_prim, tile_rem)
+            private = self.private_edit(encoded, view, own_counts, own_reds, tile_edit=tile_edit)
+
+        fuse_norm = self.fuse[0]
+        assert isinstance(fuse_norm, nn.LayerNorm)
+        if (
+            can_use_triton_cat2_layernorm(private, public, fuse_norm.weight, fuse_norm.bias)
+            and fuse_norm.weight is not None
+            and fuse_norm.bias is not None
+        ):
+            fused = triton_bf16_cat2_layer_norm(
+                private, public, fuse_norm.weight, fuse_norm.bias, fuse_norm.eps
+            )
+        else:
+            fused = layer_norm(fuse_norm, torch.cat((private, public), dim=-1))
+        fuse_first = self.fuse[1]
+        fuse_second = self.fuse[3]
+        if (
+            isinstance(fuse_first, nn.Linear)
+            and isinstance(fuse_second, nn.Linear)
+            and can_use_triton_linear_gelu(fused, fuse_first)
+        ):
+            h = triton_bf16_linear_gelu(fused, fuse_first)
+            if can_use_triton_linear(h, fuse_second.weight):
+                return triton_bf16_linear(h, fuse_second.weight, fuse_second.bias)
+            return fuse_second(h)
+        fused_2d = fused.reshape(-1, fused.shape[-1])
+        return self.fuse[3](self.fuse[2](self.fuse[1](fused_2d))).view(*fused.shape[:-1], width)
 
     def private_edit(
         self,
@@ -66,6 +180,8 @@ class EditScorer(nn.Module):
         view: ActionView,
         own_counts: Tensor,
         own_reds: Tensor,
+        *,
+        tile_edit: Tensor | None = None,
     ) -> Tensor:
         """Pool one edit record per affected face, never per duplicate slot.
 
@@ -73,15 +189,22 @@ class EditScorer(nn.Module):
         claims carry their actor-owned removals there. Duplicate face slots are
         aggregated with pairwise slot equality so each affected face yields one
         before/after state pair.
+
+        Algebraically factors ``edit[0]`` over the 34 tiles (avoiding an unaligned
+        K=D+2 GEMM and 60 MB [B, K, 4, 2, D+2] stack) and factors linear ``edit[2]``
+        outside the before/after difference and slot sum (8x fewer rows, identical
+        result since ``edit[2].bias`` cancels in the difference).
         """
-        slot_faces = torch.where(
-            view.removal_present, view.removal, torch.full_like(view.removal, -1)
-        )
-        slot_present = slot_faces >= 0
-        safe_faces = slot_faces.clamp(0, TILE_FACES - 1)
-        slot_red = torch.where(
-            view.removal_present, view.removal_red, torch.zeros_like(view.removal_red)
-        )
+        width = encoded.shape[-1]
+        edit_first = self.edit[0]
+        edit_second = self.edit[2]
+        assert isinstance(edit_first, nn.Linear) and isinstance(edit_second, nn.Linear)
+        if tile_edit is None:
+            tile_edit = F.linear(encoded[:, :TILE_FACES], edit_first.weight[:, :width])
+
+        slot_present = view.removal_present
+        safe_faces = view.removal
+        slot_red = view.removal_red
 
         count = safe_faces.shape[1]
         same_face = safe_faces.unsqueeze(-1) == safe_faces.unsqueeze(-2)
@@ -100,19 +223,26 @@ class EditScorer(nn.Module):
         after_count = (before_count - removed).clamp(0, MAX_OWN_COUNT)
         after_red = (before_red - removed_red).clamp(0, 1)
 
-        tiles = gather_tiles(encoded, safe_faces, slot_present)
-        before_state = torch.stack((before_count / MAX_OWN_COUNT, before_red), dim=-1).to(
-            tiles.dtype
+        tiles = gather_tiles(tile_edit, safe_faces, slot_present)
+        dtype = tiles.dtype
+        w_state = edit_first.weight[:, width:].to(dtype)
+        b_edit = edit_first.bias.to(dtype)
+        w_count = w_state[:, 0] * (1.0 / MAX_OWN_COUNT)
+        w_red = w_state[:, 1]
+
+        before_proj = (
+            b_edit
+            + before_count.to(dtype).unsqueeze(-1) * w_count
+            + before_red.to(dtype).unsqueeze(-1) * w_red
         )
-        after_state = torch.stack((after_count / MAX_OWN_COUNT, after_red), dim=-1).to(tiles.dtype)
-        before_input = torch.cat((tiles, before_state), dim=-1)
-        after_input = torch.cat((tiles, after_state), dim=-1)
-        mapped_before, mapped_after = self.edit(
-            torch.stack((before_input, after_input), dim=-2)
-        ).unbind(-2)
-        difference = mapped_after - mapped_before
-        weights = unique.unsqueeze(-1).to(difference.dtype)
-        return (difference * weights).sum(dim=-2)
+        after_proj = (
+            b_edit
+            + after_count.to(dtype).unsqueeze(-1) * w_count
+            + after_red.to(dtype).unsqueeze(-1) * w_red
+        )
+        diff = F.gelu(tiles + after_proj) - F.gelu(tiles + before_proj)
+        delta_hidden = (diff * unique.unsqueeze(-1).to(dtype)).sum(dim=-2, dtype=dtype)
+        return F.linear(delta_hidden, edit_second.weight)
 
 
 class PlainScorer(nn.Module):

@@ -106,15 +106,22 @@ def gather_tiles(
     return torch.where(mask, gathered, null.to(dtype=gathered.dtype, device=gathered.device))
 
 
-def gather_seat(encoded: Tensor, source: Tensor, present: Tensor, null: Tensor) -> Tensor:
-    """Gather one contextual relative-seat token, or a learned empty-seat fill."""
-    seat = encoded[:, TILE_TOKENS : TILE_TOKENS + SEAT_TOKENS]
-    width = seat.shape[-1]
+def gather_projected_seat(
+    seat_proj: Tensor, source: Tensor, present: Tensor, null: Tensor
+) -> Tensor:
+    """Gather one pre-projected relative-seat token, or a projected empty-seat fill."""
+    width = seat_proj.shape[-1]
     safe = source.clamp(0, SEAT_TOKENS - 1)
     index = safe.unsqueeze(-1).expand(-1, -1, width)
-    gathered = torch.gather(seat, 1, index)
+    gathered = torch.gather(seat_proj, 1, index)
     return torch.where(
         present.unsqueeze(-1),
         gathered,
         null.to(dtype=gathered.dtype, device=gathered.device),
     )
+
+
+def gather_seat(encoded: Tensor, source: Tensor, present: Tensor, null: Tensor) -> Tensor:
+    """Gather one contextual relative-seat token, or a learned empty-seat fill."""
+    seat = encoded[:, TILE_TOKENS : TILE_TOKENS + SEAT_TOKENS]
+    return gather_projected_seat(seat, source, present, null)

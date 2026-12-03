@@ -57,7 +57,8 @@ class Rollout:
     scores: torch.Tensor
     ranks: torch.Tensor
     counts: torch.Tensor
-    order: torch.Tensor
+    order: torch.Tensor | None = None
+    _slots: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         seeds = tuple(self.seeds)
@@ -84,6 +85,15 @@ class Rollout:
             raise ValueError("outcomes must hold one score and rank per seat")
         object.__setattr__(self, "seeds", seeds)
 
+    def _slot_order(self) -> torch.Tensor:
+        if self.order is not None:
+            return self.order
+        if self._slots is None:
+            raise RuntimeError("rollout missing both slot order and slot indices")
+        order = _slot_major(self._slots, self.decisions.tokens.shape[0]).cpu()
+        object.__setattr__(self, "order", order)
+        return order
+
     @property
     def games(self) -> tuple[GameRollout, ...]:
         """Build corpus records on demand; the training path never calls this.
@@ -103,6 +113,7 @@ class Rollout:
         logp_all = self.old_logp.cpu()
         value_all = self.old_value.cpu()
         counts = self.counts.cpu()
+        slot_order = self._slot_order()
         starts = torch.cumsum(counts, dim=0) - counts
         ordered: list[GameRollout] = []
         for slot, game_seed in enumerate(self.seeds):
@@ -110,7 +121,7 @@ class Rollout:
             if count <= 0:
                 raise RuntimeError("a completed game produced no decisions")
             first = int(starts[slot])
-            rows = self.order[first : first + count]
+            rows = slot_order[first : first + count]
             # Descriptor rows follow decision order, but this game's decisions
             # are scattered through that order, so gather the union of their
             # per-decision runs instead of slicing one range.
@@ -158,6 +169,7 @@ class _Archive:
         "_action_capacity",
         "_token_capacity",
         "actions",
+        "choice",
         "chosen",
         "count",
         "legal",
@@ -171,12 +183,11 @@ class _Archive:
     )
 
     def __init__(self, place: torch.device, games: int) -> None:
-        # A cohort measures about 1,100 decisions per game and 8.5 candidate
-        # rows per decision. Reserving that up front keeps one allocation: a
-        # growth copy of a multi-gigabyte archive is what pushed the largest
-        # cohorts into host memory, and growth remains the fallback.
+        # A cohort measures about 1,100 decisions per game and 8.6 candidate
+        # rows per decision. Reserving ~1,180 decisions/game avoids mid-cohort
+        # growth copies (which briefly double the multi-GB archive on 12 GB cards).
         self.place = place
-        self._token_capacity = max(games * 1_100, 1 << 16)
+        self._token_capacity = max(games * 1_180, 1 << 16)
         self._action_capacity = max(games * 11_000, 1 << 18)
         self.tokens = torch.empty(
             (self._token_capacity, TOKEN_COUNT, TOKEN_WIDTH), dtype=torch.bfloat16, device=place
@@ -189,6 +200,7 @@ class _Archive:
         self.slot: list[torch.Tensor] = []
         self.seat: list[torch.Tensor] = []
         self.legal: list[torch.Tensor] = []
+        self.choice: list[torch.Tensor] = []
         self.chosen: list[torch.Tensor] = []
         self.logp: list[torch.Tensor] = []
         self.value: list[torch.Tensor] = []
@@ -225,27 +237,64 @@ class _Archive:
     def add(
         self,
         batch: ArenaBatch,
+        choice: torch.Tensor,
         chosen: torch.Tensor,
         logp: torch.Tensor,
         value: torch.Tensor,
     ) -> None:
         decisions = batch.slot.numel()
-        rows = batch.actions.reshape(-1, ACTION_WIDTH)
-        valid = rows[:, ACTION_ID] >= 0
-        kept = int(valid.sum())
-        try:
-            self._reserve(self.count + decisions, self.rows + kept)
-        except torch.cuda.OutOfMemoryError:
-            self._spill()
-            self._reserve(self.count + decisions, self.rows + kept)
-        end = self.count + decisions
-        self.tokens[self.count : end].copy_(batch.tokens.to(torch.bfloat16))
-        self.actions[self.rows : self.rows + kept].copy_(rows[valid])
+        if batch.legal_counts is not None and batch.actions.is_cuda and self.place.type == "cuda":
+            # MahJax packs legal descriptors into [0 .. legal_counts[i]-1] and already
+            # copied legal_counts to CPU, so archiving requires zero GPU->CPU syncs.
+            counts_cpu = batch.legal_counts.to(dtype=torch.int64)
+            kept = int(counts_cpu.sum())
+            try:
+                self._reserve(self.count + decisions, self.rows + kept)
+            except torch.cuda.OutOfMemoryError:
+                self._spill()
+                self._reserve(self.count + decisions, self.rows + kept)
+            end = self.count + decisions
+            if self.place.type == "cuda":
+                self.tokens[self.count : end].copy_(batch.tokens)
+                counts_gpu = counts_cpu.to(device=batch.actions.device, non_blocking=True)
+                starts_gpu = torch.cumsum(counts_gpu, dim=0) - counts_gpu
+                row_idx = torch.repeat_interleave(
+                    torch.arange(decisions, device=batch.actions.device),
+                    counts_gpu,
+                    output_size=kept,
+                )
+                col_idx = torch.arange(kept, device=batch.actions.device) - torch.repeat_interleave(
+                    starts_gpu, counts_gpu, output_size=kept
+                )
+                self.actions[self.rows : self.rows + kept].copy_(batch.actions[row_idx, col_idx])
+                legal_entry = counts_gpu
+            else:
+                self.tokens[self.count : end].copy_(batch.tokens.to(torch.bfloat16))
+                rows = batch.actions.reshape(-1, ACTION_WIDTH)
+                valid = rows[:, ACTION_ID] >= 0
+                self.actions[self.rows : self.rows + kept].copy_(rows[valid])
+                legal_entry = counts_cpu
+        else:
+            rows = batch.actions.reshape(-1, ACTION_WIDTH)
+            valid = rows[:, ACTION_ID] >= 0
+            kept = int(valid.sum())
+            try:
+                self._reserve(self.count + decisions, self.rows + kept)
+            except torch.cuda.OutOfMemoryError:
+                self._spill()
+                self._reserve(self.count + decisions, self.rows + kept)
+            end = self.count + decisions
+            self.tokens[self.count : end].copy_(
+                batch.tokens if self.place.type == "cuda" else batch.tokens.to(torch.bfloat16)
+            )
+            self.actions[self.rows : self.rows + kept].copy_(rows[valid])
+            legal_entry = valid.view(batch.actions.shape[:2]).sum(dim=1)
         self.count = end
         self.rows += kept
         self.slot.append(batch.slot)
         self.seat.append(batch.seat)
-        self.legal.append(valid.view(batch.actions.shape[:2]).sum(dim=1))
+        self.legal.append(legal_entry)
+        self.choice.append(choice)
         self.chosen.append(chosen)
         self.logp.append(logp)
         self.value.append(value)
@@ -292,7 +341,10 @@ def _play_cohort(
     compile_actor: bool,
 ) -> tuple[_Archive, torch.Tensor, torch.Tensor, dict[str, int]]:
     """Play one cohort of matches and archive its decisions as they arrive."""
-    arena = MahJaxArena(seeds, device)
+    if device.type == "cuda" and getattr(MahJaxArena, "_supports_tokens_bf16", False):
+        arena = MahJaxArena(seeds, device, tokens_bf16=True)
+    else:
+        arena = MahJaxArena(seeds, device)
     generator = _sampling_generator(device, sampling_seed)
     archive = _Archive(device, len(seeds))
     if compile_actor:
@@ -324,10 +376,13 @@ def _play_cohort(
             selected = batch.actions[:, :, 0].gather(1, choice.unsqueeze(1)).squeeze(1)
         counters["actor_submit_ns"] += perf_counter_ns() - start
         start = perf_counter_ns()
-        arena.step(batch.slot, selected)
+        if batch.device_slot is not None:
+            arena.step(batch.slot, selected, batch.device_slot)
+        else:
+            arena.step(batch.slot, selected)
         counters["arena_step_submit_ns"] += perf_counter_ns() - start
         start = perf_counter_ns()
-        archive.add(batch, selected, logp.detach(), value.detach())
+        archive.add(batch, choice.detach(), selected, logp.detach(), value.detach())
         counters["rollout_archive_ns"] += perf_counter_ns() - start
     if graphs is not None:
         counters["actor_graph_hits"] = graphs.hits
@@ -398,17 +453,12 @@ def collect_generation(
         raise RuntimeError("a completed game produced no decisions")
 
     offsets = torch.cumsum(legal, dim=0) - legal
-    decision_of_row = torch.repeat_interleave(torch.arange(count, device=legal.device), legal)
-    matches = actions[:, 0].eq(chosen.repeat_interleave(legal))
-    match_counts = torch.zeros(count, dtype=torch.int64, device=legal.device)
-    match_counts.index_add_(0, decision_of_row, matches.to(torch.int64))
-    if not bool((match_counts == 1).all()):
-        raise ValueError("chosen canonical id does not name one legal descriptor")
-    match_positions = matches.nonzero(as_tuple=False).squeeze(1)
-    decisions_hit = decision_of_row.index_select(0, match_positions)
-    if not torch.equal(decisions_hit, torch.arange(count, device=legal.device)):
-        raise ValueError("chosen canonical matches are not in decision order")
-    chosen_index = match_positions - offsets.index_select(0, decisions_hit)
+    chosen_index = torch.cat(archive.choice).to(dtype=torch.int64, device=legal.device)
+    if bool((chosen_index < 0).any()) or bool((chosen_index >= legal).any()):
+        raise ValueError("sampled candidate index fell outside legal actions")
+    picked_ids = actions.index_select(0, offsets + chosen_index)[:, ACTION_ID].to(torch.int64)
+    if not bool((picked_ids == chosen).all()):
+        raise ValueError("chosen canonical id does not match packed legal descriptor")
 
     scores = torch.cat(outcome_scores, dim=0)
     ranks = torch.cat(outcome_ranks, dim=0)
@@ -445,5 +495,6 @@ def collect_generation(
         scores=scores,
         ranks=ranks,
         counts=counts,
-        order=_slot_major(slots, count).cpu(),
+        order=None,
+        _slots=slots,
     )

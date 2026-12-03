@@ -2,11 +2,17 @@
 
 from pathlib import Path
 from time import perf_counter_ns
+from typing import Any
 
 import torch
 
 from .learn_batch import MetricValue, finite_metrics
-from .learn_bc import update_bc
+from .learn_bc import (
+    DEFAULT_CHUNK_DECISIONS,
+    is_mjai_source,
+    train_bc_stream,
+    update_bc,
+)
 from .learn_collect import collect_generation
 from .learn_dataset import load_dataset, save_dataset
 from .learn_ppo import update_ppo
@@ -17,6 +23,7 @@ from .learn_schema import (
     DecisionDataset,
     GameRecord,
 )
+from .model import Policy
 
 __all__ = [
     "DATASET_FORMAT",
@@ -147,8 +154,22 @@ def bc(
     epochs: int,
     minibatch: int,
     seed: int,
+    telemetry: dict[str, int] | None = None,
+    compile_learner: bool = False,
+    lr: float | None = None,
+    min_lr: float = 3e-5,
+    warmup_steps: int = 1000,
+    val_games: int = 1024,
+    chunk_decisions: int = DEFAULT_CHUNK_DECISIONS,
+    workers: int = 0,
+    manifest: Path | None = None,
+    output: Path | None = None,
+    save_every: int = 0,
+    eval_every: int = 0,
+    max_steps: int | None = None,
+    resume_state: dict[str, Any] | None = None,
 ) -> dict[str, MetricValue]:
-    """Imitate an explicitly supplied corpus.
+    """Imitate an explicitly supplied Hydra3 ``.pt`` corpus or MJAI directory/manifest.
 
     The caller asserts the corpus is actor-visible and authorized for training.
     """
@@ -156,7 +177,41 @@ def bc(
     minibatch = _positive("minibatch", minibatch)
     seed = _seed(seed)
     training_device = _device(device)
-    dataset = load_dataset(Path(source))
+    if compile_learner and training_device.type != "cuda":
+        raise ValueError("compiled BC requires CUDA")
+
+    source_path = Path(source)
+    if is_mjai_source(source_path):
+        if not isinstance(model, Policy):
+            raise TypeError("streaming MJAI BC requires a Hydra3 Policy model")
+        base_lr = float(lr) if lr is not None else float(optimizer.param_groups[0]["lr"])
+        metrics = train_bc_stream(
+            model,
+            optimizer,
+            source=source_path,
+            device=training_device,
+            epochs=epochs,
+            minibatch=minibatch,
+            seed=seed,
+            lr=base_lr,
+            min_lr=min_lr,
+            warmup_steps=warmup_steps,
+            val_games=val_games,
+            chunk_decisions=chunk_decisions,
+            workers=workers,
+            manifest=manifest,
+            output=output,
+            save_every=save_every,
+            eval_every=eval_every,
+            max_steps=max_steps,
+            resume_state=resume_state,
+            telemetry=telemetry,
+            compile_learner=compile_learner,
+        )
+        metrics["seed"] = seed
+        return finite_metrics(metrics)
+
+    dataset = load_dataset(source_path)
 
     model.train()
     try:
@@ -168,6 +223,8 @@ def bc(
             epochs=epochs,
             minibatch=minibatch,
             seed=seed,
+            telemetry=telemetry,
+            compile_learner=compile_learner,
         )
     finally:
         model.eval()
