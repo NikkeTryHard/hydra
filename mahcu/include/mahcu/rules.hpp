@@ -19,13 +19,13 @@
 
 namespace mahcu {
 
-MAHCU_HD inline void copy_hand37(const i8 *source, i8 *destination) {
+MAHCU_HD inline void copy_hand37(const i8* source, i8* destination) {
     for (int face = 0; face < kTileTypesWithRed; ++face) {
         destination[face] = source[face];
     }
 }
 
-MAHCU_HD inline void clear_all_action_rows(PlayerState &players) {
+MAHCU_HD inline void clear_all_action_rows(PlayerState& players) {
     for (int player = 0; player < kPlayers; ++player) {
         for (int action = 0; action < kMaxActions; ++action) {
             players.legal_action_mask[player][action] = 0;
@@ -33,15 +33,15 @@ MAHCU_HD inline void clear_all_action_rows(PlayerState &players) {
     }
 }
 
-MAHCU_HD inline void sync_env_mask(State &state) {
+MAHCU_HD inline void sync_env_mask(State& state) {
     for (int action = 0; action < kMaxActions; ++action) {
         state.legal_action_mask[action] =
-                state.players.legal_action_mask[state.current_player][action];
+            state.players.legal_action_mask[state.current_player][action];
     }
 }
 
 // Every row gets KYUUSHU; the next step must be the acknowledgement.
-MAHCU_HD inline void trigger_special_abortive_draw(State &state) {
+MAHCU_HD inline void trigger_special_abortive_draw(State& state) {
     for (int player = 0; player < kPlayers; ++player) {
         for (int action = 0; action < kMaxActions; ++action) {
             state.players.legal_action_mask[player][action] = 0;
@@ -54,7 +54,7 @@ MAHCU_HD inline void trigger_special_abortive_draw(State &state) {
     sync_env_mask(state);
 }
 
-MAHCU_HD inline void append_meld(State &state, u16 meld, int player) {
+MAHCU_HD inline void append_meld(State& state, u16 meld, int player) {
     const int slot = state.players.meld_counts[player];
     if (slot < kMaxMelds) {
         state.players.melds[player][slot] = meld;
@@ -62,10 +62,10 @@ MAHCU_HD inline void append_meld(State &state, u16 meld, int player) {
     state.players.meld_counts[player] = static_cast<i8>(slot + 1);
 }
 
-MAHCU_HD inline void reveal_pending_kan_dora(State &state, const RuleConfig &config);
-MAHCU_HD inline void turn_over_kan_dora(State &state, const RuleConfig &config);
+MAHCU_HD inline void reveal_pending_kan_dora(State& state, const RuleConfig& config);
+MAHCU_HD inline void turn_over_kan_dora(State& state, const RuleConfig& config);
 
-MAHCU_HD inline void reveal_pending_kan_dora(State &state, const RuleConfig &config) {
+MAHCU_HD inline void reveal_pending_kan_dora(State& state, const RuleConfig& config) {
     int total_kans = 0;
     for (int player = 0; player < kPlayers; ++player) {
         total_kans += state.players.n_kan[player];
@@ -75,7 +75,7 @@ MAHCU_HD inline void reveal_pending_kan_dora(State &state, const RuleConfig &con
     }
 }
 
-MAHCU_HD inline void turn_over_kan_dora(State &state, const RuleConfig &config) {
+MAHCU_HD inline void turn_over_kan_dora(State& state, const RuleConfig& config) {
     const int k = state.round.n_kan_doras + 1;
     state.round.n_kan_doras = static_cast<i8>(k);
     if (!config.enable_kan_dora) {
@@ -92,7 +92,7 @@ MAHCU_HD inline void turn_over_kan_dora(State &state, const RuleConfig &config) 
 
 // Riichi becomes live at the declarer's next transition. The rewards array is
 // overwritten with just the stick cost, exactly as the source does.
-MAHCU_HD inline void accept_riichi(State &state, const RuleConfig &config) {
+MAHCU_HD inline void accept_riichi(State& state, const RuleConfig& config) {
     const int last = state.round.last_player;
     if (last < 0) {
         return;
@@ -115,22 +115,22 @@ MAHCU_HD inline void accept_riichi(State &state, const RuleConfig &config) {
     state.players.riichi[last] = 1;
     state.players.ippatsu[last] = config.enable_ippatsu ? 1 : 0;
     state.players.double_riichi[last] =
-            is_uninterrupted_first_turn(state, state.round.next_deck_ix) ? 1 : 0;
+        is_uninterrupted_first_turn(state, state.round.next_deck_ix) ? 1 : 0;
     state.players.riichi_declared[last] = 0;
 }
 
-MAHCU_HD inline void clear_furiten_by_pass(State &state, int player) {
+MAHCU_HD inline void clear_furiten_by_pass(State& state, int player) {
     state.players.furiten_by_pass[player] =
-            state.players.furiten_by_pass[player] && state.players.riichi[player];
+        state.players.furiten_by_pass[player] && state.players.riichi[player];
 }
 
-MAHCU_HD inline void promote_next_draw_yaku(State &state, int player) {
+MAHCU_HD inline void promote_next_draw_yaku(State& state, int player) {
     state.players.has_yaku[player][kWinCurrentTile] = state.players.has_yaku[player][kWinNextDraw];
     state.players.fan[player][kWinCurrentTile] = state.players.fan[player][kWinNextDraw];
     state.players.fu[player][kWinCurrentTile] = state.players.fu[player][kWinNextDraw];
 }
 
-MAHCU_HD inline bool is_four_wind_draw(const State &state) {
+MAHCU_HD inline bool is_four_wind_draw(const State& state) {
     for (int player = 0; player < kPlayers; ++player) {
         if (state.players.discard_counts[player] <= 0) {
             return false;
@@ -149,7 +149,7 @@ MAHCU_HD inline bool is_four_wind_draw(const State &state) {
     return is_uninterrupted_first_turn(state, state.round.next_deck_ix);
 }
 
-MAHCU_HD inline void append_action_history(State &state, int action) {
+MAHCU_HD inline void append_action_history(State& state, int action) {
     const bool is_recorded = action != kActionPass && action != kActionRon;
     const bool is_tsumogiri = action == kActionTsumogiri;
     const bool is_discard = is_discard_action(action) || is_tsumogiri;
@@ -157,7 +157,7 @@ MAHCU_HD inline void append_action_history(State &state, int action) {
     // an out-of-range action (an illegal step still records its id) is masked
     // to the same value on both engines instead of surviving as -1 on one.
     const int recorded_action =
-            is_tsumogiri ? static_cast<int>(state.round.last_draw) : (action & 0x7F);
+        is_tsumogiri ? static_cast<int>(state.round.last_draw) : (action & 0x7F);
     const i8 history_action = static_cast<i8>(recorded_action);
     i8 history_tsumogiri = -1;
     if (is_discard) {
@@ -174,20 +174,24 @@ MAHCU_HD inline void append_action_history(State &state, int action) {
         state.round.action_history[1][index] = history_action;
         state.round.action_history[2][index] = history_tsumogiri;
         state.round.round_step =
-                cursor + 1 > kActionHistoryLength ? kActionHistoryLength : cursor + 1;
+            cursor + 1 > kActionHistoryLength ? kActionHistoryLength : cursor + 1;
         state.round.history_overflow =
-                state.round.history_overflow || cursor >= kActionHistoryLength;
+            state.round.history_overflow || cursor >= kActionHistoryLength;
     }
 }
 
-// --- Draws ----------------------------------------------------------------
+// Draws.
 
-MAHCU_HD inline void draw(State &state, const Tables &tables, const RuleConfig &config);
-MAHCU_HD inline void draw_rinshan(State &state, const Tables &tables, const RuleConfig &config);
-MAHCU_HD inline void draw_replacement(State &state, const Tables &tables, int rinshan_tile,
-                                      const RuleConfig &config);
+MAHCU_HD inline void draw(State& state, const Tables& tables, const RuleConfig& config);
+MAHCU_HD inline void draw_rinshan(State& state, const Tables& tables, const RuleConfig& config);
+MAHCU_HD inline void draw_replacement(
+    State& state,
+    const Tables& tables,
+    int rinshan_tile,
+    const RuleConfig& config
+);
 
-MAHCU_HD inline void draw(State &state, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void draw(State& state, const Tables& tables, const RuleConfig& config) {
     accept_riichi(state, config);
     const int current = state.current_player;
 
@@ -235,8 +239,12 @@ MAHCU_HD inline void draw(State &state, const Tables &tables, const RuleConfig &
     set_player_hand(state.players, current, hand_with_red);
 }
 
-MAHCU_HD inline void draw_replacement(State &state, const Tables &tables, int rinshan_tile,
-                                      const RuleConfig &config) {
+MAHCU_HD inline void draw_replacement(
+    State& state,
+    const Tables& tables,
+    int rinshan_tile,
+    const RuleConfig& config
+) {
     const int current = state.current_player;
     // can_win describes the 13-tile hand before this replacement is added.
     bool can_win[kTileTypes];
@@ -255,8 +263,16 @@ MAHCU_HD inline void draw_replacement(State &state, const Tables &tables, int ri
         mask_after_draw_in_riichi(tables, state, hand_with_red, current, rinshan_tile, mask);
     } else {
         const int live_draws_left = state.round.next_deck_ix - state.round.last_deck_ix + 1;
-        mask_after_draw(tables, state, hand_with_red, current, rinshan_tile, config,
-                        live_draws_left, mask);
+        mask_after_draw(
+            tables,
+            state,
+            hand_with_red,
+            current,
+            rinshan_tile,
+            config,
+            live_draws_left,
+            mask
+        );
     }
 
     promote_next_draw_yaku(state, current);
@@ -269,7 +285,7 @@ MAHCU_HD inline void draw_replacement(State &state, const Tables &tables, int ri
     set_player_hand(state.players, current, hand_with_red);
 }
 
-MAHCU_HD inline void draw_rinshan(State &state, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void draw_rinshan(State& state, const Tables& tables, const RuleConfig& config) {
     reveal_pending_kan_dora(state, config);
     const int current = state.current_player;
     int n_kan = 0;
@@ -291,11 +307,15 @@ MAHCU_HD inline void draw_rinshan(State &state, const Tables &tables, const Rule
     draw_replacement(state, tables, rinshan_tile, config);
 }
 
-// --- Discard --------------------------------------------------------------
+// Discards.
 
 template <bool kLazyYaku = false>
-MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
-                             const RuleConfig &config) {
+MAHCU_HD inline void discard(
+    State& state,
+    const Tables& tables,
+    int action,
+    const RuleConfig& config
+) {
     reveal_pending_kan_dora(state, config);
     const int current = state.current_player;
     const bool had_after_kan = state.round.can_after_kan != 0;
@@ -306,7 +326,7 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
     const int river_index = state.players.discard_counts[current];
     if (river_index < kMaxRiverTiles) {
         state.players.river[current][river_index] =
-                river_pack_discard(tile, is_tsumogiri, declared_riichi);
+            river_pack_discard(tile, is_tsumogiri, declared_riichi);
     }
     state.players.discard_counts[current] = static_cast<i8>(river_index + 1);
 
@@ -316,15 +336,25 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
 
     state.round.last_draw = -1;
     state.players.has_nagashi_mangan[current] =
-            state.players.has_nagashi_mangan[current] && is_terminal_or_honor(to_tile_type(tile));
+        state.players.has_nagashi_mangan[current] && is_terminal_or_honor(to_tile_type(tile));
     set_player_hand(state.players, current, hand_with_red);
 
     const int next_tile = state.round.deck[state.round.next_deck_ix];
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
     i32 fu[kPlayers][2] = {};
-    yaku_lookahead<kLazyYaku, false>(tables, state, config, tile, next_tile, nullptr, nullptr,
-                                     has_yaku, fan, fu);
+    yaku_lookahead<kLazyYaku, false>(
+        tables,
+        state,
+        config,
+        tile,
+        next_tile,
+        nullptr,
+        nullptr,
+        has_yaku,
+        fan,
+        fu
+    );
     for (int player = 0; player < kPlayers; ++player) {
         state.players.has_yaku[player][kWinCurrentTile] = has_yaku[player][kWinCurrentTile];
         state.players.has_yaku[player][kWinNextDraw] = has_yaku[player][kWinNextDraw];
@@ -352,8 +382,14 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
 
     u8 legal4p[kPlayers * kMaxActions] = {};
     for (int player = 0; player < kPlayers; ++player) {
-        mask_after_discard_no_chi(state, state.players.hand_with_red[player], player, tile, config,
-                                  legal4p + player * kMaxActions);
+        mask_after_discard_no_chi(
+            state,
+            state.players.hand_with_red[player],
+            player,
+            tile,
+            config,
+            legal4p + player * kMaxActions
+        );
     }
     const int left = next_seat(current);
     const bool haitei = state.round.is_haitei || live_wall_is_empty(state);
@@ -380,7 +416,7 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
     }
 
     const bool four_kan =
-            config.enable_special_abortive_draw && had_after_kan && is_four_kan_draw(state);
+        config.enable_special_abortive_draw && had_after_kan && is_four_kan_draw(state);
     if (four_kan) {
         for (int player = 0; player < kPlayers; ++player) {
             for (int action_index = 0; action_index < kMaxActions; ++action_index) {
@@ -426,7 +462,7 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
     for (int player = 0; player < kPlayers; ++player) {
         for (int action_index = 0; action_index < kMaxActions; ++action_index) {
             state.players.legal_action_mask[player][action_index] =
-                    legal4p[player * kMaxActions + action_index];
+                legal4p[player * kMaxActions + action_index];
         }
     }
     state.current_player = static_cast<i8>(next_meld);
@@ -437,9 +473,9 @@ MAHCU_HD inline void discard(State &state, const Tables &tables, int action,
     sync_env_mask(state);
 }
 
-// --- Calls ----------------------------------------------------------------
+// Calls.
 
-MAHCU_HD inline void open_kan(State &state, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void open_kan(State& state, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
     const int last = state.round.last_player;
@@ -454,14 +490,14 @@ MAHCU_HD inline void open_kan(State &state, const Tables &tables, const RuleConf
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
         state.players.river[last][river_index] =
-                river_mark_claimed(state.players.river[last][river_index], kActionOpenKan, src);
+            river_mark_claimed(state.players.river[last][river_index], kActionOpenKan, src);
     }
     state.round.target = -1;
     state.players.has_nagashi_mangan[last] = 0;
     set_player_hand(state.players, current, hand);
 }
 
-MAHCU_HD inline void pon(State &state, int action, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void pon(State& state, int action, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
     const int last = state.round.last_player;
@@ -476,11 +512,11 @@ MAHCU_HD inline void pon(State &state, int action, const Tables &tables, const R
     hand_pon(hand, target, action);
     state.players.is_hand_concealed[current] = 0;
     state.players.pon[current][to_tile_type(target)] =
-            static_cast<u8>((src << 2) | (state.players.meld_counts[current] - 1));
+        static_cast<u8>((src << 2) | (state.players.meld_counts[current] - 1));
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
         state.players.river[last][river_index] =
-                river_mark_claimed(state.players.river[last][river_index], action, src);
+            river_mark_claimed(state.players.river[last][river_index], action, src);
     }
 
     clear_all_action_rows(state.players);
@@ -502,7 +538,7 @@ MAHCU_HD inline void pon(State &state, int action, const Tables &tables, const R
     sync_env_mask(state);
 }
 
-MAHCU_HD inline void chi(State &state, int action, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void chi(State& state, int action, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
     const int last = state.round.last_player;
@@ -521,13 +557,13 @@ MAHCU_HD inline void chi(State &state, int action, const Tables &tables, const R
     for (int player = 0; player < kPlayers; ++player) {
         for (int action_index = 0; action_index < kMaxActions; ++action_index) {
             state.players.legal_action_mask[player][action_index] =
-                    legal4p[player * kMaxActions + action_index];
+                legal4p[player * kMaxActions + action_index];
         }
     }
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
         state.players.river[last][river_index] =
-                river_mark_claimed(state.players.river[last][river_index], action, kPlayers - 1);
+            river_mark_claimed(state.players.river[last][river_index], action, kPlayers - 1);
     }
     for (int player = 0; player < kPlayers; ++player) {
         state.players.ippatsu[player] = 0;
@@ -539,7 +575,7 @@ MAHCU_HD inline void chi(State &state, int action, const Tables &tables, const R
     sync_env_mask(state);
 }
 
-MAHCU_HD inline void closed_kan(State &state, int target) {
+MAHCU_HD inline void closed_kan(State& state, int target) {
     const int current = state.current_player;
     append_meld(state, meld_make(target + kTileTypesWithRed, target, 0), current);
     i8 hand[kTileTypesWithRed];
@@ -548,14 +584,14 @@ MAHCU_HD inline void closed_kan(State &state, int target) {
     set_player_hand(state.players, current, hand);
 }
 
-MAHCU_HD inline void added_kan(State &state, int target) {
+MAHCU_HD inline void added_kan(State& state, int target) {
     const int current = state.current_player;
     const int pon = state.players.pon[current][target];
     const int pon_src = pon >> 2;
     const int pon_index = pon & 0b11;
     if (pon_index < kMaxMelds) {
         state.players.melds[current][pon_index] =
-                meld_make(target + kTileTypesWithRed, target, pon_src);
+            meld_make(target + kTileTypesWithRed, target, pon_src);
     }
     i8 hand[kTileTypesWithRed];
     copy_hand37(state.players.hand_with_red[current], hand);
@@ -564,7 +600,7 @@ MAHCU_HD inline void added_kan(State &state, int target) {
     set_player_hand(state.players, current, hand);
 }
 
-MAHCU_HD inline void self_kan(State &state, int action, bool is_added) {
+MAHCU_HD inline void self_kan(State& state, int action, bool is_added) {
     const int target = action - kTileTypesWithRed;
     if (is_added) {
         added_kan(state, target);
@@ -574,7 +610,7 @@ MAHCU_HD inline void self_kan(State &state, int action, bool is_added) {
 }
 
 template <bool kLazyYaku = false>
-MAHCU_HD inline void kan(State &state, int action, const Tables &tables, const RuleConfig &config) {
+MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const RuleConfig& config) {
     i8 face_down_dora[kMaxDoraIndicators];
     i8 face_down_ura[kMaxDoraIndicators];
     for (int index = 0; index < kMaxDoraIndicators; ++index) {
@@ -615,8 +651,18 @@ MAHCU_HD inline void kan(State &state, int action, const Tables &tables, const R
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
     i32 fu[kPlayers][2] = {};
-    yaku_lookahead<kLazyYaku, true>(tables, state, config, tile, rinshan_tile, face_down_dora,
-                                    face_down_ura, has_yaku, fan, fu);
+    yaku_lookahead<kLazyYaku, true>(
+        tables,
+        state,
+        config,
+        tile,
+        rinshan_tile,
+        face_down_dora,
+        face_down_ura,
+        has_yaku,
+        fan,
+        fu
+    );
     for (int player = 0; player < kPlayers; ++player) {
         state.players.has_yaku[player][kWinCurrentTile] = has_yaku[player][kWinCurrentTile];
         state.players.has_yaku[player][kWinNextDraw] = has_yaku[player][kWinNextDraw];
@@ -630,15 +676,14 @@ MAHCU_HD inline void kan(State &state, int action, const Tables &tables, const R
     for (int player = 0; player < kPlayers; ++player) {
         const int type = to_tile_type(tile);
         legal4p[player * kMaxActions + kActionRon] =
-                (state.players.can_win[player][type] != 0 && !is_furiten(state.players, player))
-                        ? 1
-                        : 0;
+            (state.players.can_win[player][type] != 0 && !is_furiten(state.players, player)) ? 1
+                                                                                             : 0;
     }
     legal4p[current * kMaxActions + kActionRon] = 0;
     for (int player = 0; player < kPlayers; ++player) {
         for (int action_index = 0; action_index < kMaxActions; ++action_index) {
             state.players.legal_action_mask[player][action_index] =
-                    legal4p[player * kMaxActions + action_index];
+                legal4p[player * kMaxActions + action_index];
         }
     }
     sync_env_mask(state);
@@ -651,7 +696,7 @@ MAHCU_HD inline void kan(State &state, int action, const Tables &tables, const R
         for (int player = 0; player < kPlayers; ++player) {
             for (int action_index = 0; action_index < kMaxActions; ++action_index) {
                 state.players.legal_action_mask[player][action_index] =
-                        action_index == kActionRon ? legal4p[player * kMaxActions + kActionRon] : 0;
+                    action_index == kActionRon ? legal4p[player * kMaxActions + kActionRon] : 0;
             }
         }
         state.current_player = static_cast<i8>(next_ron);
@@ -679,9 +724,9 @@ MAHCU_HD inline void kan(State &state, int action, const Tables &tables, const R
     sync_env_mask(state);
 }
 
-// --- Riichi ---------------------------------------------------------------
+// Riichi.
 
-MAHCU_HD inline void riichi(State &state, const Tables &tables) {
+MAHCU_HD inline void riichi(State& state, const Tables& tables) {
     const int current = state.current_player;
     bool tenpai[kTileTypes];
     hand_discard_tenpai_all(tables, state.players.hand_with_red[current], tenpai);
@@ -699,18 +744,18 @@ MAHCU_HD inline void riichi(State &state, const Tables &tables) {
     }
     for (int face = 0; face < kTileTypesWithRed; ++face) {
         state.players.legal_action_mask[current][face] =
-                (candidates[face] && state.players.hand_with_red[current][face] > 0) ? 1 : 0;
+            (candidates[face] && state.players.hand_with_red[current][face] > 0) ? 1 : 0;
     }
     const int last_draw = state.round.last_draw;
     state.players.legal_action_mask[current][last_draw] =
-            (state.players.hand_with_red[current][last_draw] >= 2 && candidates[last_draw]) ? 1 : 0;
+        (state.players.hand_with_red[current][last_draw] >= 2 && candidates[last_draw]) ? 1 : 0;
     state.players.legal_action_mask[current][kActionTsumogiri] = candidates[last_draw] ? 1 : 0;
     state.players.riichi_declared[current] = 1;
     state.round.draw_next = 0;
     sync_env_mask(state);
 }
 
-// --- Wins -----------------------------------------------------------------
+// Wins.
 
 MAHCU_HD inline i32 ceil_hundred(i32 value) {
     return (value + 99) / 100;
@@ -720,7 +765,7 @@ MAHCU_HD inline i32 win_score(i32 basic_score, bool dealer) {
     return ceil_hundred(basic_score * (dealer ? 6 : 4));
 }
 
-MAHCU_HD inline void tsumo_payments(int winner, int dealer, i32 basic_score, i32 honba, i32 *out) {
+MAHCU_HD inline void tsumo_payments(int winner, int dealer, i32 basic_score, i32 honba, i32* out) {
     const i32 s1 = ceil_hundred(basic_score);
     const i32 s2 = ceil_hundred(basic_score * 2);
     for (int player = 0; player < kPlayers; ++player) {
@@ -740,12 +785,12 @@ MAHCU_HD inline void tsumo_payments(int winner, int dealer, i32 basic_score, i32
     out[winner] = s1 * (kPlayers - 2) + s2 + (kPlayers - 1) * honba;
 }
 
-MAHCU_HD inline void mangan_tsumo(const State &state, int winner, i32 *out) {
+MAHCU_HD inline void mangan_tsumo(const State& state, int winner, i32* out) {
     tsumo_payments(winner, state.round.dealer, yaku_score(5, 30), 0, out);
 }
 
-MAHCU_HD inline bool pao_active(const State &state, int winner, int &liable) {
-    const u16 *melds = state.players.melds[winner];
+MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
+    const u16* melds = state.players.melds[winner];
     bool big_three_dragons = false;
     bool big_four_winds = false;
     bool has_dragon[3] = {};
@@ -772,9 +817,10 @@ MAHCU_HD inline bool pao_active(const State &state, int winner, int &liable) {
         const int act = meld_action(meld);
         const int target = meld_target_type(meld);
         const bool open_set = act == kActionPon || act == kActionPonRed || act == kActionOpenKan ||
-                              (is_self_kan_action(act) && meld_src(meld) != 0);
-        const bool relevant = open_set && ((target >= 31 && target <= 33 && big_three_dragons) ||
-                                           (target >= 27 && target <= 30 && big_four_winds));
+            (is_self_kan_action(act) && meld_src(meld) != 0);
+        const bool relevant = open_set &&
+            ((target >= 31 && target <= 33 && big_three_dragons) ||
+             (target >= 27 && target <= 30 && big_four_winds));
         if (relevant) {
             last_index = slot;
             last_src = meld_src(meld);
@@ -787,7 +833,7 @@ MAHCU_HD inline bool pao_active(const State &state, int winner, int &liable) {
     return true;
 }
 
-MAHCU_HD inline void record_rons(State &state, const bool *winners) {
+MAHCU_HD inline void record_rons(State& state, const bool* winners) {
     for (int distance = 0; distance < kPlayers; ++distance) {
         const int seat = (state.round.last_player + distance) % kPlayers;
         if (!winners[seat]) {
@@ -799,13 +845,13 @@ MAHCU_HD inline void record_rons(State &state, const bool *winners) {
         state.round.action_history[1][index] = static_cast<i8>(kActionRon);
         state.round.action_history[2][index] = -1;
         state.round.round_step =
-                cursor + 1 > kActionHistoryLength ? kActionHistoryLength : cursor + 1;
+            cursor + 1 > kActionHistoryLength ? kActionHistoryLength : cursor + 1;
         state.round.history_overflow =
-                state.round.history_overflow || cursor >= kActionHistoryLength;
+            state.round.history_overflow || cursor >= kActionHistoryLength;
     }
 }
 
-MAHCU_HD inline void settle_ron(State &state) {
+MAHCU_HD inline void settle_ron(State& state) {
     bool winners[kPlayers];
     for (int player = 0; player < kPlayers; ++player) {
         winners[player] = state.pending_winners[player] != 0;
@@ -827,8 +873,9 @@ MAHCU_HD inline void settle_ron(State &state) {
         state.players.has_won[player] = (state.players.has_won[player] != 0) || winners[player];
     }
     for (int player = 0; player < kPlayers; ++player) {
-        state.round.score[player] = static_cast<i32>(static_cast<float>(state.round.score[player]) +
-                                                     state.pending_rewards[player]);
+        state.round.score[player] = static_cast<i32>(
+            static_cast<float>(state.round.score[player]) + state.pending_rewards[player]
+        );
         state.rewards[player] = state.pending_rewards[player];
         state.pending_rewards[player] = 0.0F;
         state.pending_winners[player] = 0;
@@ -845,7 +892,7 @@ MAHCU_HD inline void settle_ron(State &state) {
     sync_env_mask(state);
 }
 
-MAHCU_HD inline void ron(State &state, const RuleConfig &config) {
+MAHCU_HD inline void ron(State& state, const RuleConfig& config) {
     const int current = state.current_player;
     const bool ippatsu = state.players.ippatsu[current] && state.players.riichi[current];
     const bool double_riichi = state.players.double_riichi[current] != 0;
@@ -894,7 +941,7 @@ MAHCU_HD inline void ron(State &state, const RuleConfig &config) {
     u8 remaining[kPlayers * kMaxActions] = {};
     for (int player = 0; player < kPlayers; ++player) {
         remaining[player * kMaxActions + kActionRon] =
-                state.players.legal_action_mask[player][kActionRon];
+            state.players.legal_action_mask[player][kActionRon];
     }
     remaining[current * kMaxActions + kActionRon] = 0;
     int next_ron = 0;
@@ -905,7 +952,7 @@ MAHCU_HD inline void ron(State &state, const RuleConfig &config) {
     claims_open_to(state.players.legal_action_mask[0], current, open_mask);
     for (int action_index = 0; action_index < kMaxActions; ++action_index) {
         state.players.legal_action_mask[current][action_index] =
-                state.players.legal_action_mask[current][action_index] && !open_mask[action_index];
+            state.players.legal_action_mask[current][action_index] && !open_mask[action_index];
     }
 
     int winner_count = 0;
@@ -938,7 +985,7 @@ MAHCU_HD inline void ron(State &state, const RuleConfig &config) {
     settle_ron(state);
 }
 
-MAHCU_HD inline void tsumo(State &state, const RuleConfig &config) {
+MAHCU_HD inline void tsumo(State& state, const RuleConfig& config) {
     const int current = state.current_player;
     const int dealer = state.round.dealer;
     const bool can_after_kan = state.round.can_after_kan != 0;
@@ -957,7 +1004,7 @@ MAHCU_HD inline void tsumo(State &state, const RuleConfig &config) {
     }
     if (!is_yakuman) {
         fan += (can_after_kan ? 1 : 0) + (ippatsu ? 1 : 0) + (double_riichi ? 1 : 0) +
-               (is_haitei ? 1 : 0);
+            (is_haitei ? 1 : 0);
     }
     const i32 fu = is_yakuman ? 0 : state.players.fu[current][kWinCurrentTile];
     const i32 basic_score = yaku_score(fan, fu);
@@ -985,7 +1032,7 @@ MAHCU_HD inline void tsumo(State &state, const RuleConfig &config) {
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = reward[player];
         state.round.score[player] =
-                static_cast<i32>(static_cast<float>(state.round.score[player]) + reward[player]);
+            static_cast<i32>(static_cast<float>(state.round.score[player]) + reward[player]);
     }
     state.round.terminated_round = 1;
     state.round.kyotaku = 0;
@@ -997,7 +1044,7 @@ MAHCU_HD inline void tsumo(State &state, const RuleConfig &config) {
     sync_env_mask(state);
 }
 
-MAHCU_HD inline void noten_payments(const bool *tenpai, i32 *out) {
+MAHCU_HD inline void noten_payments(const bool* tenpai, i32* out) {
     int tenpai_count = 0;
     for (int player = 0; player < kPlayers; ++player) {
         tenpai_count += tenpai[player] ? 1 : 0;
@@ -1014,7 +1061,7 @@ MAHCU_HD inline void noten_payments(const bool *tenpai, i32 *out) {
     }
 }
 
-MAHCU_HD inline void nagashi_payments(const State &state, i32 *out) {
+MAHCU_HD inline void nagashi_payments(const State& state, i32* out) {
     for (int player = 0; player < kPlayers; ++player) {
         out[player] = 0;
     }
@@ -1030,7 +1077,7 @@ MAHCU_HD inline void nagashi_payments(const State &state, i32 *out) {
     }
 }
 
-MAHCU_HD inline void abortive_draw_normal(State &state) {
+MAHCU_HD inline void abortive_draw_normal(State& state) {
     bool tenpai[kPlayers] = {};
     bool any_nagashi = false;
     for (int player = 0; player < kPlayers; ++player) {
@@ -1047,8 +1094,9 @@ MAHCU_HD inline void abortive_draw_normal(State &state) {
     }
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = static_cast<float>(rewards[player]);
-        state.round.score[player] = static_cast<i32>(static_cast<float>(state.round.score[player]) +
-                                                     static_cast<float>(rewards[player]));
+        state.round.score[player] = static_cast<i32>(
+            static_cast<float>(state.round.score[player]) + static_cast<float>(rewards[player])
+        );
     }
     clear_all_action_rows(state.players);
     for (int player = 0; player < kPlayers; ++player) {
@@ -1059,9 +1107,9 @@ MAHCU_HD inline void abortive_draw_normal(State &state) {
     sync_env_mask(state);
 }
 
-// --- Pass -----------------------------------------------------------------
+// Passes.
 
-MAHCU_HD inline void pass(State &state, const RuleConfig &config) {
+MAHCU_HD inline void pass(State& state, const RuleConfig& config) {
     const int current = state.current_player;
     const bool can_robbing_kan = state.round.kan_declared != 0;
     const bool was_ron = state.players.legal_action_mask[current][kActionRon] != 0;
@@ -1073,13 +1121,13 @@ MAHCU_HD inline void pass(State &state, const RuleConfig &config) {
     claims_open_to(state.players.legal_action_mask[0], current, open_mask);
     for (int action_index = 0; action_index < kMaxActions; ++action_index) {
         state.players.legal_action_mask[current][action_index] =
-                state.players.legal_action_mask[current][action_index] && !open_mask[action_index];
+            state.players.legal_action_mask[current][action_index] && !open_mask[action_index];
     }
 
     u8 post_ron[kPlayers * kMaxActions] = {};
     for (int player = 0; player < kPlayers; ++player) {
         post_ron[player * kMaxActions + kActionRon] =
-                state.players.legal_action_mask[player][kActionRon];
+            state.players.legal_action_mask[player][kActionRon];
     }
     int next_ron = 0;
     bool can_any_ron = false;
@@ -1091,8 +1139,12 @@ MAHCU_HD inline void pass(State &state, const RuleConfig &config) {
 
     int next_meld = 0;
     bool can_any_meld = false;
-    next_meld_player(state.players.legal_action_mask[0], state.round.last_player, next_meld,
-                     can_any_meld);
+    next_meld_player(
+        state.players.legal_action_mask[0],
+        state.round.last_player,
+        next_meld,
+        can_any_meld
+    );
     const bool no_meld = !can_any_meld;
     const bool abortive_normal = live_wall_is_empty(state);
 
@@ -1112,7 +1164,7 @@ MAHCU_HD inline void pass(State &state, const RuleConfig &config) {
         }
     } else if (no_meld) {
         const int next_player =
-                can_robbing_kan ? state.round.last_player : next_seat(state.round.last_player);
+            can_robbing_kan ? state.round.last_player : next_seat(state.round.last_player);
         state.current_player = static_cast<i8>(next_player);
         state.round.target = -1;
         state.round.draw_next = can_robbing_kan ? 0 : 1;
@@ -1125,20 +1177,26 @@ MAHCU_HD inline void pass(State &state, const RuleConfig &config) {
     }
 
     const bool four_kan_draw =
-            config.enable_special_abortive_draw && !can_robbing_kan && is_four_kan_draw(state);
+        config.enable_special_abortive_draw && !can_robbing_kan && is_four_kan_draw(state);
     if (four_kan_draw && !is_post_ron && no_meld) {
         accept_riichi(state, config);
         trigger_special_abortive_draw(state);
     }
 }
 
-// --- Orchestration --------------------------------------------------------
+// Game flow.
 
-MAHCU_HD inline void advance_to_next_decision(State &state, const Tables &tables,
-                                              const RuleConfig &config);
+MAHCU_HD inline void advance_to_next_decision(
+    State& state,
+    const Tables& tables,
+    const RuleConfig& config
+);
 
-MAHCU_HD inline void advance_to_next_decision(State &state, const Tables &tables,
-                                              const RuleConfig &config) {
+MAHCU_HD inline void advance_to_next_decision(
+    State& state,
+    const Tables& tables,
+    const RuleConfig& config
+) {
     if (state.round.draw_next && !state.round.is_abortive_draw_normal) {
         draw(state, tables, config);
     }
@@ -1162,41 +1220,46 @@ MAHCU_HD inline void advance_to_next_decision(State &state, const Tables &tables
 }
 
 template <bool kLazyYaku = false>
-MAHCU_HD inline void apply_action(State &state, int action, const Tables &tables,
-                                  const PreparedRound &next_round, const RuleConfig &config) {
+MAHCU_HD inline void apply_action(
+    State& state,
+    int action,
+    const Tables& tables,
+    const PreparedRound& next_round,
+    const RuleConfig& config
+) {
     append_action_history(state, action);
     switch (action_kind(action)) {
-    case ActionKind::kDiscard:
-        discard<kLazyYaku>(state, tables, action, config);
-        break;
-    case ActionKind::kKan:
-        kan<kLazyYaku>(state, action, tables, config);
-        break;
-    case ActionKind::kRiichi:
-        riichi(state, tables);
-        break;
-    case ActionKind::kRon:
-        ron(state, config);
-        break;
-    case ActionKind::kTsumo:
-        tsumo(state, config);
-        break;
-    case ActionKind::kPon:
-        pon(state, action, tables, config);
-        break;
-    case ActionKind::kChi:
-        chi(state, action, tables, config);
-        break;
-    case ActionKind::kPass:
-        pass(state, config);
-        break;
-    case ActionKind::kKyuushu:
-        special_next_round<kLazyYaku>(tables, state, next_round, config);
-        break;
-    case ActionKind::kDummy:
-        break;
+        case ActionKind::kDiscard:
+            discard<kLazyYaku>(state, tables, action, config);
+            break;
+        case ActionKind::kKan:
+            kan<kLazyYaku>(state, action, tables, config);
+            break;
+        case ActionKind::kRiichi:
+            riichi(state, tables);
+            break;
+        case ActionKind::kRon:
+            ron(state, config);
+            break;
+        case ActionKind::kTsumo:
+            tsumo(state, config);
+            break;
+        case ActionKind::kPon:
+            pon(state, action, tables, config);
+            break;
+        case ActionKind::kChi:
+            chi(state, action, tables, config);
+            break;
+        case ActionKind::kPass:
+            pass(state, config);
+            break;
+        case ActionKind::kKyuushu:
+            special_next_round<kLazyYaku>(tables, state, next_round, config);
+            break;
+        case ActionKind::kDummy:
+            break;
     }
     advance_to_next_decision(state, tables, config);
 }
 
-} // namespace mahcu
+}  // namespace mahcu

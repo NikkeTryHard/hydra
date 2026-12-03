@@ -1,14 +1,15 @@
 #include "hydra3/io_corpus.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <stdexcept>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 
 #if defined(__SSE4_2__)
@@ -24,7 +25,7 @@ constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t align) n
 }
 
 #if !(defined(__SSE4_2__) && defined(__x86_64__))
-const std::array<std::uint32_t, 256> &crc32c_table() noexcept {
+const std::array<std::uint32_t, 256>& crc32c_table() noexcept {
     static const std::array<std::uint32_t, 256> table = [] {
         std::array<std::uint32_t, 256> t{};
         constexpr std::uint32_t kPoly = 0x82F63B78U;
@@ -41,8 +42,8 @@ const std::array<std::uint32_t, 256> &crc32c_table() noexcept {
 }
 #endif
 
-void write_all_fd(int fd, const void *buf, std::size_t len) {
-    const auto *p = static_cast<const std::byte *>(buf);
+void write_all_fd(int fd, const void* buf, std::size_t len) {
+    const auto* p = static_cast<const std::byte*>(buf);
     std::size_t done = 0U;
     while (done < len) {
         const ssize_t n = ::write(fd, p + done, len - done);
@@ -65,8 +66,8 @@ void write_zeros_fd(int fd, std::size_t len) {
     }
 }
 
-void read_all_at(int fd, void *buf, std::size_t len, std::uint64_t offset) {
-    auto *p = static_cast<std::byte *>(buf);
+void read_all_at(int fd, void* buf, std::size_t len, std::uint64_t offset) {
+    auto* p = static_cast<std::byte*>(buf);
     std::size_t done = 0U;
     while (done < len) {
         const ssize_t n = ::pread(fd, p + done, len - done, static_cast<off_t>(offset + done));
@@ -83,10 +84,10 @@ void read_all_at(int fd, void *buf, std::size_t len, std::uint64_t offset) {
     }
 }
 
-} // namespace
+}  // namespace
 
-std::uint32_t crc32c_update(std::uint32_t crc, const void *data, std::size_t len) noexcept {
-    const auto *p = static_cast<const std::uint8_t *>(data);
+std::uint32_t crc32c_update(std::uint32_t crc, const void* data, std::size_t len) noexcept {
+    const auto* p = static_cast<const std::uint8_t*>(data);
     std::uint32_t c = ~crc;
 #if defined(__SSE4_2__) && defined(__x86_64__)
     while (len >= 8U) {
@@ -101,7 +102,7 @@ std::uint32_t crc32c_update(std::uint32_t crc, const void *data, std::size_t len
         --len;
     }
 #else
-    const auto &tbl = crc32c_table();
+    const auto& tbl = crc32c_table();
     for (std::size_t i = 0U; i < len; ++i) {
         c = tbl[(c ^ p[i]) & 0xFFU] ^ (c >> 8U);
     }
@@ -109,13 +110,17 @@ std::uint32_t crc32c_update(std::uint32_t crc, const void *data, std::size_t len
     return ~c;
 }
 
-std::uint32_t compute_h3corp_header_crc(const H3CorpHeader &hdr) noexcept {
+std::uint32_t compute_h3corp_header_crc(const H3CorpHeader& hdr) noexcept {
     static_assert(offsetof(H3CorpHeader, header_crc32c) == 120U);
     return crc32c_update(0U, &hdr, offsetof(H3CorpHeader, header_crc32c));
 }
 
-std::uint64_t layout_h3corp_header(H3CorpHeader &hdr, std::uint64_t num_decisions,
-                                   std::uint64_t num_candidates, std::uint64_t num_games) noexcept {
+std::uint64_t layout_h3corp_header(
+    H3CorpHeader& hdr,
+    std::uint64_t num_decisions,
+    std::uint64_t num_candidates,
+    std::uint64_t num_games
+) noexcept {
     std::memcpy(hdr.magic, kH3CorpMagic.data(), kH3CorpMagic.size());
     hdr.version = kH3CorpVersion;
     hdr.wire = static_cast<std::uint32_t>(kWireVersion);
@@ -124,7 +129,7 @@ std::uint64_t layout_h3corp_header(H3CorpHeader &hdr, std::uint64_t num_decision
     hdr.num_games = num_games;
 
     const std::uint64_t tok_bytes =
-            num_decisions * static_cast<std::uint64_t>(kTokenCount * kTokenWidth) * 2U;
+        num_decisions * static_cast<std::uint64_t>(kTokenCount * kTokenWidth) * 2U;
     const std::uint64_t desc_bytes = num_candidates * static_cast<std::uint64_t>(kActionWidth);
     const std::uint64_t off_bytes = num_decisions * sizeof(std::uint32_t);
     const std::uint64_t u8_bytes = num_decisions;
@@ -157,7 +162,7 @@ std::uint64_t layout_h3corp_header(H3CorpHeader &hdr, std::uint64_t num_decision
     return cur;
 }
 
-void validate_h3corp_header(const H3CorpHeader &hdr, std::uint64_t file_size) {
+void validate_h3corp_header(const H3CorpHeader& hdr, std::uint64_t file_size) {
     if (std::memcmp(hdr.magic, kH3CorpMagic.data(), kH3CorpMagic.size()) != 0) {
         throw std::runtime_error("h3corp invalid magic");
     }
@@ -172,7 +177,7 @@ void validate_h3corp_header(const H3CorpHeader &hdr, std::uint64_t file_size) {
     }
     H3CorpHeader expected{};
     const std::uint64_t expected_size =
-            layout_h3corp_header(expected, hdr.num_decisions, hdr.num_candidates, hdr.num_games);
+        layout_h3corp_header(expected, hdr.num_decisions, hdr.num_candidates, hdr.num_games);
     if (hdr.off_tokens != expected.off_tokens || hdr.off_desc != expected.off_desc ||
         hdr.off_offsets != expected.off_offsets || hdr.off_legal != expected.off_legal ||
         hdr.off_chosen != expected.off_chosen || hdr.off_seat != expected.off_seat ||
@@ -185,14 +190,14 @@ void validate_h3corp_header(const H3CorpHeader &hdr, std::uint64_t file_size) {
     }
 }
 
-void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData &data) {
+void write_h3corp_atomic(const std::filesystem::path& path, const H3CorpHostData& data) {
     const std::uint64_t D = data.num_decisions;
     const std::uint64_t R = data.num_candidates;
     const std::uint64_t G = data.games.size();
     const std::size_t tok_elems =
-            static_cast<std::size_t>(D) * static_cast<std::size_t>(kTokenCount * kTokenWidth);
+        static_cast<std::size_t>(D) * static_cast<std::size_t>(kTokenCount * kTokenWidth);
     const std::size_t desc_elems =
-            static_cast<std::size_t>(R) * static_cast<std::size_t>(kActionWidth);
+        static_cast<std::size_t>(R) * static_cast<std::size_t>(kActionWidth);
     if (data.tokens.size() != tok_elems || data.desc_i8.size() != desc_elems ||
         data.offsets.size() != D || data.legal.size() != D || data.chosen.size() != D ||
         data.seat.size() != D || data.slot.size() != D || data.target.size() != D) {
@@ -214,7 +219,7 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
     const std::uint64_t total_size = layout_h3corp_header(hdr, D, R, G);
 
     std::uint32_t payload_crc = 0U;
-    auto update_sec = [&](const void *ptr, std::size_t nbytes) {
+    auto update_sec = [&](const void* ptr, std::size_t nbytes) {
         if (nbytes > 0U) {
             payload_crc = crc32c_update(payload_crc, ptr, nbytes);
         }
@@ -234,7 +239,7 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
     hdr.header_crc32c = compute_h3corp_header_crc(hdr);
 
     const std::filesystem::path parent =
-            path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
     std::filesystem::create_directories(parent);
     std::string tmpl = (parent / ("." + path.filename().string() + ".XXXXXX")).string();
     std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
@@ -247,7 +252,7 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
 
     try {
         std::uint64_t pos = 0U;
-        auto write_padded = [&](std::uint64_t target_off, const void *ptr, std::size_t nbytes) {
+        auto write_padded = [&](std::uint64_t target_off, const void* ptr, std::size_t nbytes) {
             if (target_off > pos) {
                 write_zeros_fd(fd, static_cast<std::size_t>(target_off - pos));
                 pos = target_off;
@@ -259,17 +264,28 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
         };
         write_all_fd(fd, &hdr, sizeof(hdr));
         pos = sizeof(hdr);
-        write_padded(hdr.off_tokens, data.tokens.data(), data.tokens.size() * sizeof(std::uint16_t));
+        write_padded(
+            hdr.off_tokens,
+            data.tokens.data(),
+            data.tokens.size() * sizeof(std::uint16_t)
+        );
         write_padded(hdr.off_desc, data.desc_i8.data(), data.desc_i8.size() * sizeof(std::int8_t));
-        write_padded(hdr.off_offsets, data.offsets.data(),
-                     data.offsets.size() * sizeof(std::uint32_t));
+        write_padded(
+            hdr.off_offsets,
+            data.offsets.data(),
+            data.offsets.size() * sizeof(std::uint32_t)
+        );
         write_padded(hdr.off_legal, data.legal.data(), data.legal.size());
         write_padded(hdr.off_chosen, data.chosen.data(), data.chosen.size());
         write_padded(hdr.off_seat, data.seat.data(), data.seat.size());
         write_padded(hdr.off_slot, data.slot.data(), data.slot.size() * sizeof(std::uint16_t));
         write_padded(hdr.off_target, data.target.data(), data.target.size() * sizeof(float));
         write_padded(hdr.off_forced, forced_bits.data(), forced_bits.size());
-        write_padded(hdr.off_games, data.games.data(), data.games.size() * sizeof(H3CorpGameRecord));
+        write_padded(
+            hdr.off_games,
+            data.games.data(),
+            data.games.size() * sizeof(H3CorpGameRecord)
+        );
         if (total_size > pos) {
             write_zeros_fd(fd, static_cast<std::size_t>(total_size - pos));
         }
@@ -288,8 +304,9 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
             const int drc = ::fsync(dir_fd);
             ::close(dir_fd);
             if (drc != 0) {
-                throw std::runtime_error(std::string("h3corp dir fsync failed: ") +
-                                         std::strerror(errno));
+                throw std::runtime_error(
+                    std::string("h3corp dir fsync failed: ") + std::strerror(errno)
+                );
             }
         }
     } catch (...) {
@@ -298,12 +315,12 @@ void write_h3corp_atomic(const std::filesystem::path &path, const H3CorpHostData
     }
 }
 
-H3CorpHeader read_h3corp_header(const std::filesystem::path &path) {
+H3CorpHeader read_h3corp_header(const std::filesystem::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("open failed for " + path.string() + ": " + std::strerror(errno));
     }
-    struct stat st {};
+    struct stat st{};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
@@ -325,12 +342,12 @@ H3CorpHeader read_h3corp_header(const std::filesystem::path &path) {
     return hdr;
 }
 
-H3CorpHostData read_h3corp_host(const std::filesystem::path &path, bool verify_crc) {
+H3CorpHostData read_h3corp_host(const std::filesystem::path& path, bool verify_crc) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("open failed for " + path.string() + ": " + std::strerror(errno));
     }
-    struct stat st {};
+    struct stat st{};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
@@ -361,20 +378,24 @@ H3CorpHostData read_h3corp_host(const std::filesystem::path &path, bool verify_c
         out.forced_bits.resize((D + 7U) / 8U);
         out.games.resize(G);
 
-        auto read_sec = [&](std::uint64_t off, void *ptr, std::size_t nbytes,
-                            std::uint32_t &crc_acc) {
-            if (nbytes > 0U) {
-                read_all_at(fd, ptr, nbytes, off);
-                if (verify_crc) {
-                    crc_acc = crc32c_update(crc_acc, ptr, nbytes);
+        auto read_sec =
+            [&](std::uint64_t off, void* ptr, std::size_t nbytes, std::uint32_t& crc_acc) {
+                if (nbytes > 0U) {
+                    read_all_at(fd, ptr, nbytes, off);
+                    if (verify_crc) {
+                        crc_acc = crc32c_update(crc_acc, ptr, nbytes);
+                    }
                 }
-            }
-        };
+            };
         std::uint32_t crc = 0U;
         read_sec(hdr.off_tokens, out.tokens.data(), out.tokens.size() * sizeof(std::uint16_t), crc);
         read_sec(hdr.off_desc, out.desc_i8.data(), out.desc_i8.size() * sizeof(std::int8_t), crc);
-        read_sec(hdr.off_offsets, out.offsets.data(), out.offsets.size() * sizeof(std::uint32_t),
-                 crc);
+        read_sec(
+            hdr.off_offsets,
+            out.offsets.data(),
+            out.offsets.size() * sizeof(std::uint32_t),
+            crc
+        );
         read_sec(hdr.off_legal, out.legal.data(), out.legal.size(), crc);
         read_sec(hdr.off_chosen, out.chosen.data(), out.chosen.size(), crc);
         read_sec(hdr.off_seat, out.seat.data(), out.seat.size(), crc);
@@ -394,4 +415,4 @@ H3CorpHostData read_h3corp_host(const std::filesystem::path &path, bool verify_c
     return out;
 }
 
-} // namespace hydra3
+}  // namespace hydra3

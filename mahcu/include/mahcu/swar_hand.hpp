@@ -17,7 +17,7 @@
 
 namespace mahcu::swar {
 
-MAHCU_HD MAHCU_INLINE u32 table_ldg(const u32 *ptr) {
+MAHCU_HD MAHCU_INLINE u32 table_ldg(const u32* ptr) {
 #ifdef __CUDA_ARCH__
     return __ldg(ptr);
 #else
@@ -25,7 +25,7 @@ MAHCU_HD MAHCU_INLINE u32 table_ldg(const u32 *ptr) {
 #endif
 }
 
-MAHCU_HD MAHCU_INLINE u8 table_ldg_u8(const u8 *ptr) {
+MAHCU_HD MAHCU_INLINE u8 table_ldg_u8(const u8* ptr) {
 #ifdef __CUDA_ARCH__
     return __ldg(ptr);
 #else
@@ -41,7 +41,8 @@ MAHCU_HD MAHCU_INLINE int popcnt32(u32 x) {
 #endif
 }
 
-// Fast `x % 3` for 0 <= x <= 15 via a 32-bit lookup constant (2 bits per value).
+// Fast x mod 3 for x from 0 to 15, using a 32-bit lookup constant with two bits
+// per value.
 MAHCU_HD MAHCU_INLINE u32 mod3_small(u32 x) {
     return (0x24924924U >> (x * 2U)) & 3U;
 }
@@ -69,19 +70,20 @@ MAHCU_HD MAHCU_INLINE int suit_code_from_word(u32 w) {
     return c;
 }
 
-MAHCU_HD MAHCU_INLINE bool ldg_hand_melds(const Tables &tables, int code) {
+MAHCU_HD MAHCU_INLINE bool ldg_hand_melds(const Tables& tables, int code) {
     const u32 c = static_cast<u32>(code);
     return ((table_ldg(tables.hand_bits + (c >> 5U)) >> (c & 31U)) & 1U) != 0U;
 }
 
-MAHCU_HD MAHCU_INLINE u8 ldg_suit_flags(const Tables &tables, int code) {
+MAHCU_HD MAHCU_INLINE u8 ldg_suit_flags(const Tables& tables, int code) {
     const u32 c = static_cast<u32>(code);
     return static_cast<u8>((table_ldg_u8(tables.suit_flags + (c >> 1U)) >> ((c & 1U) * 4U)) & 0xFU);
 }
 
-// Fast exact branchless check for trivial suit sizes (sum == 0, sum % 3 == 1,
-// sum == 2, sum == 3). Returns true if `result` is known without probing `hand_bits`.
-MAHCU_HD MAHCU_INLINE bool fast_suit_melds_known(u32 w, bool &result) {
+// Fast exact branchless check for trivial suit sizes: a sum of 0, 2, or 3, or a
+// sum congruent to 1 modulo 3. It returns true when result is known without
+// probing hand_bits.
+MAHCU_HD MAHCU_INLINE bool fast_suit_melds_known(u32 w, bool& result) {
     const u32 s = w >> 27U;
     const u32 b0 = w & 0x01249249U;
     const u32 b1 = (w >> 1U) & 0x01249249U;
@@ -110,8 +112,14 @@ MAHCU_HD MAHCU_INLINE bool fast_kokushi_candidate(u32 hm, u32 hp, u32 hs) {
 // to the exact reference query instead of probing the tables with them. This is
 // what keeps an illegal discard - which hands the engine a `-1` copy of a tile
 // it never held - from turning into an out-of-range suit code.
-MAHCU_HD MAHCU_INLINE bool pack_hand37(const i8 *hand37, u32 &hm, u32 &hp, u32 &hs, u32 &hz,
-                                       int &tot) {
+MAHCU_HD MAHCU_INLINE bool pack_hand37(
+    const i8* hand37,
+    u32& hm,
+    u32& hp,
+    u32& hs,
+    u32& hz,
+    int& tot
+) {
     u32 words[3] = {0U, 0U, 0U};
     int sum = 0;
     bool valid = true;
@@ -162,8 +170,17 @@ MAHCU_HD MAHCU_INLINE bool pack_hand37(const i8 *hand37, u32 &hm, u32 &hp, u32 &
 // and observe kernels must stay at 48 registers, so they keep the default
 // `#pragma unroll 1` form.
 template <bool kUnroll = false>
-MAHCU_HD MAHCU_INLINE u64 fast_can_win_slow(const Tables &tables, u32 hm, u32 hp, u32 hs, u32 hz,
-                                            int base_heads, int bad_h, int pairs, u32 ok_mask) {
+MAHCU_HD MAHCU_INLINE u64 fast_can_win_slow(
+    const Tables& tables,
+    u32 hm,
+    u32 hp,
+    u32 hs,
+    u32 hz,
+    int base_heads,
+    int bad_h,
+    int pairs,
+    u32 ok_mask
+) {
     // ok_mask bits: 0..2 = known[0..2], 3..5 = known_val[0..2]
     bool vm = ((ok_mask >> 3U) & 1U) != 0U;
     bool vp = ((ok_mask >> 4U) & 1U) != 0U;
@@ -196,8 +213,7 @@ MAHCU_HD MAHCU_INLINE u64 fast_can_win_slow(const Tables &tables, u32 hm, u32 hp
                 if (rem_next == 1U) {
                     continue;
                 }
-                const int heads_after =
-                        base_heads - (rem == 2U ? 1 : 0) + (rem_next == 2U ? 1 : 0);
+                const int heads_after = base_heads - (rem == 2U ? 1 : 0) + (rem_next == 2U ? 1 : 0);
                 if (heads_after != 1) {
                     continue;
                 }
@@ -236,14 +252,14 @@ MAHCU_HD MAHCU_INLINE u64 fast_can_win_slow(const Tables &tables, u32 hm, u32 hp
         const u32 s_s = pack9_step3((hs & ~(hs >> 1U) & ~(hs >> 2U)) & 0x01249249U);
         const u32 s_z = pack7_step3((hz & ~(hz >> 1U) & ~(hz >> 2U)) & 0x00049249U);
         out |= static_cast<u64>(s_m) | (static_cast<u64>(s_p) << 9U) |
-               (static_cast<u64>(s_s) << 18U) | (static_cast<u64>(s_z) << 27U);
+            (static_cast<u64>(s_s) << 18U) | (static_cast<u64>(s_z) << 27U);
     }
 
     return out;
 }
 
 template <bool kUnroll = false>
-MAHCU_HD MAHCU_INLINE u64 fast_can_win_mask(const Tables &tables, u32 hm, u32 hp, u32 hs, u32 hz) {
+MAHCU_HD MAHCU_INLINE u64 fast_can_win_mask(const Tables& tables, u32 hm, u32 hp, u32 hs, u32 hz) {
     const u32 hb0 = hz & 0x00049249U;
     const u32 hb1 = (hz >> 1U) & 0x00049249U;
     const u32 hb2 = (hz >> 2U) & 0x00049249U;
@@ -262,18 +278,17 @@ MAHCU_HD MAHCU_INLINE u64 fast_can_win_mask(const Tables &tables, u32 hm, u32 hp
     const bool kp = fast_suit_melds_known(hp, vp);
     const bool ks = fast_suit_melds_known(hs, vs);
     const int guar_bad =
-            bad_h + ((km && !vm) ? 1 : 0) + ((kp && !vp) ? 1 : 0) + ((ks && !vs) ? 1 : 0);
+        bad_h + ((km && !vm) ? 1 : 0) + ((kp && !vp) ? 1 : 0) + ((ks && !vs) ? 1 : 0);
 
     const u32 suit_pairs = ((~hm & (hm >> 1U)) & 0x01249249U) |
-                           (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) |
-                           (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
+        (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) | (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
     const int pairs = h_heads + popcnt32(suit_pairs);
 
     if ((guar_bad > 1 || base_heads > 2) && pairs < 6) {
         return 0ULL;
     }
     const u32 ok_mask = (km ? 1U : 0U) | (kp ? 2U : 0U) | (ks ? 4U : 0U) | (vm ? 8U : 0U) |
-                        (vp ? 16U : 0U) | (vs ? 32U : 0U);
+        (vp ? 16U : 0U) | (vs ? 32U : 0U);
     return fast_can_win_slow<kUnroll>(tables, hm, hp, hs, hz, base_heads, bad_h, pairs, ok_mask);
 }
 
@@ -282,8 +297,13 @@ MAHCU_HD MAHCU_INLINE u64 fast_can_win_mask(const Tables &tables, u32 hm, u32 hp
 // bits (complete, one-draw, discard-to-complete, discard-to-one-draw) and the
 // per-count honor buckets. False means "cannot prove", so callers must fall
 // back to the reference riichi check; true is never a false negative.
-MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u32 hp, u32 hs,
-                                                  u32 hz) {
+MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(
+    const Tables& tables,
+    u32 hm,
+    u32 hp,
+    u32 hs,
+    u32 hz
+) {
     const u32 hb0 = hz & 0x00049249U;
     const u32 hb1 = (hz >> 1U) & 0x00049249U;
     const u32 hb2 = (hz >> 2U) & 0x00049249U;
@@ -294,20 +314,18 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
     const int h4 = popcnt32(hb2);
 
     const u32 suit_pairs = ((~hm & (hm >> 1U)) & 0x01249249U) |
-                           (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) |
-                           (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
+        (((~hp & (hp >> 1U)) & 0x01249249U) << 1U) | (((~hs & (hs >> 1U)) & 0x01249249U) << 2U);
     const int pairs = h2 + popcnt32(suit_pairs);
-    const u32 triplets = (((hm & (hm >> 1U)) | (hp & (hp >> 1U)) | (hs & (hs >> 1U))) &
-                          0x01249249U) |
-                         (hb0 & hb1);
-    if (pairs >= 6 || (pairs == 5 && triplets != 0U)) { // chiitoitsu may be possible
+    const u32 triplets =
+        (((hm & (hm >> 1U)) | (hp & (hp >> 1U)) | (hs & (hs >> 1U))) & 0x01249249U) | (hb0 & hb1);
+    if (pairs >= 6 || (pairs == 5 && triplets != 0U)) {  // chiitoitsu may be possible
         return false;
     }
-    const int simple_sum =
-            static_cast<int>((hm >> 27U) - (hm & 7U) - ((hm >> 24U) & 7U) + (hp >> 27U) -
-                             (hp & 7U) - ((hp >> 24U) & 7U) + (hs >> 27U) - (hs & 7U) -
-                             ((hs >> 24U) & 7U));
-    if (simple_sum <= 1) { // kokushi may be possible
+    const int simple_sum = static_cast<int>(
+        (hm >> 27U) - (hm & 7U) - ((hm >> 24U) & 7U) + (hp >> 27U) - (hp & 7U) -
+        ((hp >> 24U) & 7U) + (hs >> 27U) - (hs & 7U) - ((hs >> 24U) & 7U)
+    );
+    if (simple_sum <= 1) {  // kokushi may be possible
         return false;
     }
 
@@ -336,17 +354,18 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
     const u8 fs = ((hs >> 27U) == 0U) ? static_cast<u8>(kSuitComplete)
                                       : ldg_suit_flags(tables, suit_code_from_word(hs));
     const int incomp = bad_h + (((fm & kSuitComplete) == 0U) ? 1 : 0) +
-                       (((fp & kSuitComplete) == 0U) ? 1 : 0) +
-                       (((fs & kSuitComplete) == 0U) ? 1 : 0);
+        (((fp & kSuitComplete) == 0U) ? 1 : 0) + (((fs & kSuitComplete) == 0U) ? 1 : 0);
     if (incomp >= 3) {
         return true;
     }
     if (incomp == 0) {
-        return false; // all ten groups complete: let the reference check it
+        return false;  // all ten groups complete: let the reference check it
     }
 
-    // Incomplete group descriptors: f holds suit-flag bits, r the residue.
-    // Honor singletons have {DC|D, 1}; honor quads have {DC, 1}.
+    // Incomplete group descriptors. f holds the suit-flag bits and r holds the
+    // residue. Honor singletons carry kSuitOneDiscardComplete or
+    // kSuitOneDiscardOneDraw with residue 1; honor quads carry
+    // kSuitOneDiscardComplete with residue 1.
     u8 fa = 0U;
     u8 fb = 0U;
     int ra = 0;
@@ -387,31 +406,34 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
         if ((fa & kSuitOneDiscardOneDraw) != 0U && base_pairs == 1) {
             return false;
         }
-        // Case B1: discard from A (leaving it complete), wait in a complete
-        // residue-2 group (a count-2 honor or a complete suit with one-draw,
-        // which drops one pair to become residue 0). Discarding from A adds a
-        // pair when ra == 0 (0 -> 2) and preserves pairs when ra == 1 (1 -> 0).
+        // Case B1: discard from A, leaving it complete, and wait in a complete
+        // residue-2 group: either a count-2 honor or a complete suit with one
+        // draw, which drops one pair to become residue 0. Discarding from A adds
+        // a pair when ra is 0 (0 to 2) and preserves pairs when ra is 1 (1 to 0).
         if ((fa & kSuitOneDiscardComplete) != 0U) {
-            const bool suit_wait = (((fm & kSuitComplete) != 0U && (fm & kSuitOneDraw) != 0U) ||
-                                    ((fp & kSuitComplete) != 0U && (fp & kSuitOneDraw) != 0U) ||
-                                    ((fs & kSuitComplete) != 0U && (fs & kSuitOneDraw) != 0U));
+            const bool suit_wait =
+                (((fm & kSuitComplete) != 0U && (fm & kSuitOneDraw) != 0U) ||
+                 ((fp & kSuitComplete) != 0U && (fp & kSuitOneDraw) != 0U) ||
+                 ((fs & kSuitComplete) != 0U && (fs & kSuitOneDraw) != 0U));
             if ((suit_wait || h2 != 0) &&
                 ((ra == 0 && base_pairs == 1) || (ra == 1 && base_pairs == 2))) {
                 return false;
             }
         }
-        // Case B2: discard from a complete residue-0 group (a count-3 honor or
-        // a complete suit that stays complete after a discard, e.g. 111m ->
-        // 11m), wait in A. Discarding adds one pair (0 -> 2), so A must drop
-        // one pair on draw (ra == 2 -> 0) and base_pairs must be 1.
+        // Case B2: discard from a complete residue-0 group, either a count-3
+        // honor or a complete suit that stays complete after a discard, for
+        // example 111m becoming 11m, and wait in A. Discarding adds one pair
+        // (0 to 2), so A must drop one pair on draw (ra goes from 2 to 0), and
+        // base_pairs must be 1.
         const bool suit_dc =
-                (((fm & kSuitComplete) != 0U && (fm & kSuitOneDiscardComplete) != 0U) ||
-                 ((fp & kSuitComplete) != 0U && (fp & kSuitOneDiscardComplete) != 0U) ||
-                 ((fs & kSuitComplete) != 0U && (fs & kSuitOneDiscardComplete) != 0U));
+            (((fm & kSuitComplete) != 0U && (fm & kSuitOneDiscardComplete) != 0U) ||
+             ((fp & kSuitComplete) != 0U && (fp & kSuitOneDiscardComplete) != 0U) ||
+             ((fs & kSuitComplete) != 0U && (fs & kSuitOneDiscardComplete) != 0U));
         return (h3 == 0 && !suit_dc) || (fa & kSuitOneDraw) == 0U || ra != 2 || base_pairs != 1;
     }
 
-    // incomp == 2: only a cross-group discard can leave the hand tenpai.
+    // With two incomplete groups, only a discard across groups can leave the
+    // hand tenpai.
     const bool distinct = (na > 1) || (fb != 0U);
     auto case_b = [base_pairs](u8 fg, int rg, u8 fh, int rh) {
         if ((fg & kSuitOneDiscardComplete) == 0U || (fh & kSuitOneDraw) == 0U) {
@@ -419,10 +441,10 @@ MAHCU_HD MAHCU_INLINE bool fast_prove_not_riichi(const Tables &tables, u32 hm, u
         }
         const int after_g = (rg + 2) % 3;
         const int pairs_after = base_pairs - ((rg == 2) ? 1 : 0) + ((after_g == 2) ? 1 : 0) -
-                                ((rh == 2) ? 1 : 0) + ((rh == 1) ? 1 : 0);
+            ((rh == 2) ? 1 : 0) + ((rh == 1) ? 1 : 0);
         return pairs_after == 1;
     };
     return !(distinct && (case_b(fa, ra, fb, rb) || case_b(fb, rb, fa, ra)));
 }
 
-} // namespace mahcu::swar
+}  // namespace mahcu::swar

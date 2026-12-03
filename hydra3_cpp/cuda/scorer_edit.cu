@@ -1,7 +1,3 @@
-#include "hydra3/kernels.cuh"
-
-#include "hydra3/config.hpp"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -10,12 +6,20 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "hydra3/config.hpp"
+#include "hydra3/kernels.cuh"
+
 namespace hydra3::kernels {
 
 namespace {
 
-__device__ __forceinline__ float to_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
-__device__ __forceinline__ float to_f32(float x) { return x; }
+__device__ __forceinline__ float to_f32(__nv_bfloat16 x) {
+    return __bfloat162float(x);
+}
+
+__device__ __forceinline__ float to_f32(float x) {
+    return x;
+}
 
 template <typename T>
 __device__ __forceinline__ T from_f32(float x);
@@ -61,10 +65,15 @@ __device__ __forceinline__ float dgelu_for(float x) {
 }
 
 template <typename T>
-__global__ void build_role_table_kernel(const T *__restrict__ suit, const T *__restrict__ rank,
-                                        const T *__restrict__ honor, const T *__restrict__ seat,
-                                        const T *__restrict__ match, T *__restrict__ out,
-                                        int width) {
+__global__ void build_role_table_kernel(
+    const T* __restrict__ suit,
+    const T* __restrict__ rank,
+    const T* __restrict__ honor,
+    const T* __restrict__ seat,
+    const T* __restrict__ match,
+    T* __restrict__ out,
+    int width
+) {
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int total = kTokenCount * width;
     if (idx >= total) {
@@ -86,30 +95,38 @@ __global__ void build_role_table_kernel(const T *__restrict__ suit, const T *__r
 }
 
 template <typename T>
-__global__ void pack_scorer_weights_kernel(const T *__restrict__ desc_w0,
-                                           const T *__restrict__ edit_w0, bool is_edit, int width,
-                                           T *__restrict__ w_tile_all, T *__restrict__ w_seat,
-                                           T *__restrict__ w_global, T *__restrict__ w_kind,
-                                           T *__restrict__ w_scal_t, T *__restrict__ w_count,
-                                           T *__restrict__ w_red) {
+__global__ void pack_scorer_weights_kernel(
+    const T* __restrict__ desc_w0,
+    const T* __restrict__ edit_w0,
+    bool is_edit,
+    int width,
+    T* __restrict__ w_tile_all,
+    T* __restrict__ w_seat,
+    T* __restrict__ w_global,
+    T* __restrict__ w_kind,
+    T* __restrict__ w_scal_t,
+    T* __restrict__ w_count,
+    T* __restrict__ w_red
+) {
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int total = width * width;
     const int desc_stride = 6 * width + 14;
     if (idx < total) {
         const int row = idx / width;
         const int col = idx - row * width;
-        const T *drow = desc_w0 + static_cast<std::size_t>(row) * static_cast<std::size_t>(desc_stride);
+        const T* drow =
+            desc_w0 + static_cast<std::size_t>(row) * static_cast<std::size_t>(desc_stride);
         w_kind[idx] = drow[0 * width + col];
         w_seat[idx] = drow[1 * width + col];
-        w_tile_all[idx] = drow[2 * width + col];                         // w_prim
-        w_tile_all[total + idx] = drow[3 * width + col];                 // w_rem
-        w_global[row * (2 * width) + col] = drow[4 * width + col];       // w_match
-        w_global[row * (2 * width) + width + col] = drow[5 * width + col]; // w_actor
+        w_tile_all[idx] = drow[2 * width + col];  // w_prim
+        w_tile_all[total + idx] = drow[3 * width + col];  // w_rem
+        w_global[row * (2 * width) + col] = drow[4 * width + col];  // w_match
+        w_global[row * (2 * width) + width + col] = drow[5 * width + col];  // w_actor
         if (is_edit && edit_w0 != nullptr) {
             const int edit_stride = width + 2;
-            w_tile_all[2 * total + idx] =
-                    edit_w0[static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride) +
-                            static_cast<std::size_t>(col)];
+            w_tile_all[2 * total + idx] = edit_w0
+                [static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride) +
+                 static_cast<std::size_t>(col)];
         }
         if (col < 14) {
             w_scal_t[col * width + row] = drow[6 * width + col];
@@ -117,31 +134,42 @@ __global__ void pack_scorer_weights_kernel(const T *__restrict__ desc_w0,
         if (col == 0 && is_edit && edit_w0 != nullptr) {
             const int edit_stride = width + 2;
             const std::size_t eb =
-                    static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride);
-            w_count[row] = from_f32<T>(to_f32(edit_w0[eb + static_cast<std::size_t>(width)]) *
-                                       (1.0f / static_cast<float>(kMaxOwnCount)));
+                static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride);
+            w_count[row] = from_f32<T>(
+                to_f32(edit_w0[eb + static_cast<std::size_t>(width)]) *
+                (1.0f / static_cast<float>(kMaxOwnCount))
+            );
             w_red[row] = edit_w0[eb + static_cast<std::size_t>(width + 1)];
         }
     }
 }
 
-// Compute kind_table[13, D] = kind_w @ w_kind^T, null_seat_proj[D] = null_seat @ w_seat^T,
-// null_prim[D] = null_tile @ w_prim^T. Grid = 15 blocks (0..12=kind, 13=null_seat, 14=null_prim),
-// blockDim = D (128).
+// Build the small projected tables: kind_table[13, D] from kind_w times w_kind
+// transpose, null_seat_proj[D] from null_seat times w_seat transpose, and
+// null_prim[D] from null_tile times w_prim transpose. The grid has 15 blocks
+// (0..12 for the kind rows, 13 for null_seat, and 14 for null_prim), and blockDim
+// is D (128).
 template <typename T>
 __global__ void project_small_scorer_tables_kernel(
-        const T *__restrict__ kind_w, const T *__restrict__ w_kind,
-        const T *__restrict__ null_seat, const T *__restrict__ w_seat,
-        const T *__restrict__ null_tile, const T *__restrict__ w_prim, int width,
-        T *__restrict__ kind_table, T *__restrict__ null_seat_proj, T *__restrict__ null_prim) {
+    const T* __restrict__ kind_w,
+    const T* __restrict__ w_kind,
+    const T* __restrict__ null_seat,
+    const T* __restrict__ w_seat,
+    const T* __restrict__ null_tile,
+    const T* __restrict__ w_prim,
+    int width,
+    T* __restrict__ kind_table,
+    T* __restrict__ null_seat_proj,
+    T* __restrict__ null_prim
+) {
     const int job = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(threadIdx.x);
     if (row >= width) {
         return;
     }
-    const T *vec = nullptr;
-    const T *w_row = nullptr;
-    T *dst = nullptr;
+    const T* vec = nullptr;
+    const T* w_row = nullptr;
+    T* dst = nullptr;
     if (job < kActionKindCount) {
         vec = kind_w + static_cast<std::size_t>(job) * static_cast<std::size_t>(width);
         w_row = w_kind + static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
@@ -163,14 +191,18 @@ __global__ void project_small_scorer_tables_kernel(
 }
 
 template <typename T>
-__global__ void extract_tiles_and_seats_kernel(const T *__restrict__ encoded,
-                                               T *__restrict__ tiles_out,
-                                               T *__restrict__ seats_out, int batch, int width) {
+__global__ void extract_tiles_and_seats_kernel(
+    const T* __restrict__ encoded,
+    T* __restrict__ tiles_out,
+    T* __restrict__ seats_out,
+    int batch,
+    int width
+) {
     const std::size_t idx =
-            static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-            static_cast<std::size_t>(threadIdx.x);
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
     const std::size_t total =
-            static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
+        static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
     if (idx >= total) {
         return;
     }
@@ -179,29 +211,32 @@ __global__ void extract_tiles_and_seats_kernel(const T *__restrict__ encoded,
     const std::size_t rem = idx - b * row_stride;
     const std::size_t tok = rem / static_cast<std::size_t>(width);
     const std::size_t col = rem - tok * static_cast<std::size_t>(width);
-    const T val = encoded[(b * static_cast<std::size_t>(kTokenCount) + tok) *
-                                  static_cast<std::size_t>(width) +
-                          col];
+    const T val = encoded
+        [(b * static_cast<std::size_t>(kTokenCount) + tok) * static_cast<std::size_t>(width) + col];
     if (tok < static_cast<std::size_t>(kTileFaces)) {
-        tiles_out[(b * static_cast<std::size_t>(kTileFaces) + tok) *
-                          static_cast<std::size_t>(width) +
-                  col] = val;
+        tiles_out
+            [(b * static_cast<std::size_t>(kTileFaces) + tok) * static_cast<std::size_t>(width) +
+             col] = val;
     } else {
-        seats_out[(b * static_cast<std::size_t>(kSeatTokens) +
-                   (tok - static_cast<std::size_t>(kTileFaces))) *
-                          static_cast<std::size_t>(width) +
-                  col] = val;
+        seats_out
+            [(b * static_cast<std::size_t>(kSeatTokens) +
+              (tok - static_cast<std::size_t>(kTileFaces))) *
+                 static_cast<std::size_t>(width) +
+             col] = val;
     }
 }
 
 // 16-byte uint4 vectorized extraction for BF16 when width is a multiple of 8.
-__global__ void extract_tiles_and_seats_bf16_vec4_kernel(const __nv_bfloat16 *__restrict__ encoded,
-                                                         __nv_bfloat16 *__restrict__ tiles_out,
-                                                         __nv_bfloat16 *__restrict__ seats_out,
-                                                         int batch, int width_vec) {
+__global__ void extract_tiles_and_seats_bf16_vec4_kernel(
+    const __nv_bfloat16* __restrict__ encoded,
+    __nv_bfloat16* __restrict__ tiles_out,
+    __nv_bfloat16* __restrict__ seats_out,
+    int batch,
+    int width_vec
+) {
     const std::size_t idx =
-            static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-            static_cast<std::size_t>(threadIdx.x);
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
     const std::size_t row_stride = static_cast<std::size_t>(38 * width_vec);
     const std::size_t total = static_cast<std::size_t>(batch) * row_stride;
     if (idx >= total) {
@@ -211,39 +246,53 @@ __global__ void extract_tiles_and_seats_bf16_vec4_kernel(const __nv_bfloat16 *__
     const std::size_t rem = idx - b * row_stride;
     const std::size_t tok = rem / static_cast<std::size_t>(width_vec);
     const std::size_t col = rem - tok * static_cast<std::size_t>(width_vec);
-    const auto *enc_v = reinterpret_cast<const uint4 *>(encoded);
-    const uint4 val = enc_v[(b * static_cast<std::size_t>(kTokenCount) + tok) *
-                                    static_cast<std::size_t>(width_vec) +
-                            col];
+    const auto* enc_v = reinterpret_cast<const uint4*>(encoded);
+    const uint4 val = enc_v
+        [(b * static_cast<std::size_t>(kTokenCount) + tok) * static_cast<std::size_t>(width_vec) +
+         col];
     if (tok < static_cast<std::size_t>(kTileFaces)) {
-        reinterpret_cast<uint4 *>(tiles_out)[(b * static_cast<std::size_t>(kTileFaces) + tok) *
-                                                     static_cast<std::size_t>(width_vec) +
-                                             col] = val;
+        reinterpret_cast<uint4*>(
+            tiles_out
+        )[(b * static_cast<std::size_t>(kTileFaces) + tok) * static_cast<std::size_t>(width_vec) +
+          col] = val;
     } else {
-        reinterpret_cast<uint4 *>(seats_out)[(b * static_cast<std::size_t>(kSeatTokens) +
-                                              (tok - static_cast<std::size_t>(kTileFaces))) *
-                                                     static_cast<std::size_t>(width_vec) +
-                                             col] = val;
+        reinterpret_cast<uint4*>(
+            seats_out
+        )[(b * static_cast<std::size_t>(kSeatTokens) +
+           (tok - static_cast<std::size_t>(kTileFaces))) *
+              static_cast<std::size_t>(width_vec) +
+          col] = val;
     }
 }
 
-// Fused ragged descriptor + sparse unique-first private edit forward pass.
-// One CTA per decision b (grid=(B,), block=(D,)).
-// Matches model_descriptor.py + model_scorer.py algebraically:
-//   - Absent primary -> null_prim; absent source -> null_seat_proj.
-//   - Absent removal slots -> 0.0f (NEVER null_tile!).
-//   - Duplicate removal faces are merged into one unique before/after state pair.
-//   - edit[2] is factored outside the before/after GELU difference.
+// Fused forward pass for the ragged descriptor and the sparse, unique-first
+// private edit. One CTA handles decision b, with grid = (B,) and block = (D,).
+// It matches the algebra of model_descriptor.py and model_scorer.py:
+// - An absent primary uses null_prim, and an absent source uses null_seat_proj.
+// - An absent removal slot contributes 0.0f. It never uses null_tile.
+// - Duplicate removal faces merge into one unique before/after state pair.
+// - edit[2] is factored outside the GELU difference between before and after.
 template <typename T, bool kIsEdit>
 __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
-        const std::int8_t *__restrict__ desc_i8, const std::uint32_t *__restrict__ offsets,
-        const std::uint8_t *__restrict__ legal_count, const T *__restrict__ tokens,
-        const T *__restrict__ kind_table, const T *__restrict__ seat_proj,
-        const T *__restrict__ null_seat_proj, const T *__restrict__ tile_all,
-        const T *__restrict__ null_prim, const T *__restrict__ global_term,
-        const T *__restrict__ w_scal_t, const T *__restrict__ w_count, const T *__restrict__ w_red,
-        const T *__restrict__ b_edit, T *__restrict__ desc_pre_out,
-        T *__restrict__ desc_hidden_out, T *__restrict__ delta_hidden_out, int width) {
+    const std::int8_t* __restrict__ desc_i8,
+    const std::uint32_t* __restrict__ offsets,
+    const std::uint8_t* __restrict__ legal_count,
+    const T* __restrict__ tokens,
+    const T* __restrict__ kind_table,
+    const T* __restrict__ seat_proj,
+    const T* __restrict__ null_seat_proj,
+    const T* __restrict__ tile_all,
+    const T* __restrict__ null_prim,
+    const T* __restrict__ global_term,
+    const T* __restrict__ w_scal_t,
+    const T* __restrict__ w_count,
+    const T* __restrict__ w_red,
+    const T* __restrict__ b_edit,
+    T* __restrict__ desc_pre_out,
+    T* __restrict__ desc_hidden_out,
+    T* __restrict__ delta_hidden_out,
+    int width
+) {
     const int b = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(threadIdx.x);
     const int lc = static_cast<int>(legal_count[b]);
@@ -259,18 +308,20 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
     if constexpr (kIsEdit) {
         if (col < kTileFaces) {
             const std::size_t tok_base =
-                    (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
-                     static_cast<std::size_t>(col)) *
-                    static_cast<std::size_t>(kTokenWidth);
-            s_own_cnt[col] = fminf(fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f),
-                                   static_cast<float>(kMaxOwnCount));
+                (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
+                 static_cast<std::size_t>(col)) *
+                static_cast<std::size_t>(kTokenWidth);
+            s_own_cnt[col] =
+                fminf(fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f), static_cast<float>(kMaxOwnCount));
             s_own_red[col] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
         }
     }
 
-    const float g_val = to_f32(global_term[static_cast<std::size_t>(b) *
-                                                   static_cast<std::size_t>(width) +
-                                           static_cast<std::size_t>(col)]);
+    const float g_val = to_f32(
+        global_term
+            [static_cast<std::size_t>(b) * static_cast<std::size_t>(width) +
+             static_cast<std::size_t>(col)]
+    );
     const float ns_val = to_f32(null_seat_proj[col]);
     const float np_val = to_f32(null_prim[col]);
     const float wc_val = kIsEdit ? to_f32(w_count[col]) : 0.0f;
@@ -278,18 +329,18 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
     const float be_val = kIsEdit ? to_f32(b_edit[col]) : 0.0f;
 
     const int tile_cols = kIsEdit ? (3 * width) : (2 * width);
-    const T *tile_b = tile_all + static_cast<std::size_t>(b) *
-                                         static_cast<std::size_t>(kTileFaces) *
-                                         static_cast<std::size_t>(tile_cols);
-    const T *seat_b = seat_proj + static_cast<std::size_t>(b) *
-                                          static_cast<std::size_t>(kSeatTokens) *
-                                          static_cast<std::size_t>(width);
+    const T* tile_b = tile_all +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
+            static_cast<std::size_t>(tile_cols);
+    const T* seat_b = seat_proj +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kSeatTokens) *
+            static_cast<std::size_t>(width);
 
     for (int k = 0; k < lc; ++k) {
         const std::size_t r = static_cast<std::size_t>(row_off) + static_cast<std::size_t>(k);
         if (col < kActionWidth) {
-            s_desc[col] = desc_i8[r * static_cast<std::size_t>(kActionWidth) +
-                                  static_cast<std::size_t>(col)];
+            s_desc[col] =
+                desc_i8[r * static_cast<std::size_t>(kActionWidth) + static_cast<std::size_t>(col)];
         }
         __syncthreads();
 
@@ -360,7 +411,7 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
         }
 
         const std::size_t out_idx =
-                r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
+            r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
         if (desc_pre_out != nullptr) {
             desc_pre_out[out_idx] = from_f32<T>(acc);
         }
@@ -397,8 +448,10 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
                 }
                 const float bc = s_own_cnt[f];
                 const float br = s_own_red[f];
-                const float ac = fminf(fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
-                                       static_cast<float>(kMaxOwnCount));
+                const float ac = fminf(
+                    fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
+                    static_cast<float>(kMaxOwnCount)
+                );
                 const float ar = fminf(fmaxf(br - static_cast<float>(rem_red_sum), 0.0f), 1.0f);
                 const float base = to_f32(tile_b[f * tile_cols + 2 * width + col]) + be_val;
                 const float after_pre = base + ac * wc_val + ar * wr_val;
@@ -411,9 +464,7 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
     }
 }
 
-// =============================================================================
-// Phase 3 Backward Kernels: Fused Descriptor + Sparse Edit, Scatter, Unpack
-// =============================================================================
+// Backward kernels for the fused descriptor, sparse edit, scatter, and unpack passes.
 
 // Layout of the 32 shared-gradient slots inside CTA SMEM [32][128]:
 //   0..12 : d_kind_table[0..12]
@@ -425,25 +476,34 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
 //   31    : d_b_edit
 template <typename T, bool kIsEdit>
 __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
-        const std::int8_t *__restrict__ desc_i8, const std::uint32_t *__restrict__ offsets,
-        const std::uint8_t *__restrict__ legal_count, const T *__restrict__ tokens,
-        const T *__restrict__ tile_all, const T *__restrict__ w_count, const T *__restrict__ w_red,
-        const T *__restrict__ b_edit, const T *__restrict__ desc_pre,
-        const T *__restrict__ d_desc_hidden, const T *__restrict__ d_delta_hidden,
-        T *__restrict__ d_tile_all, T *__restrict__ d_seat_proj, T *__restrict__ d_global_term,
-        PackedScorerGradsF32 shared_grads, int width) {
+    const std::int8_t* __restrict__ desc_i8,
+    const std::uint32_t* __restrict__ offsets,
+    const std::uint8_t* __restrict__ legal_count,
+    const T* __restrict__ tokens,
+    const T* __restrict__ tile_all,
+    const T* __restrict__ w_count,
+    const T* __restrict__ w_red,
+    const T* __restrict__ b_edit,
+    const T* __restrict__ desc_pre,
+    const T* __restrict__ d_desc_hidden,
+    const T* __restrict__ d_delta_hidden,
+    T* __restrict__ d_tile_all,
+    T* __restrict__ d_seat_proj,
+    T* __restrict__ d_global_term,
+    PackedScorerGradsF32 shared_grads,
+    int width
+) {
     const int b = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(threadIdx.x);
     const int tile_cols = kIsEdit ? (3 * width) : (2 * width);
 
-    T *d_tile_b = d_tile_all + static_cast<std::size_t>(b) *
-                                       static_cast<std::size_t>(kTileFaces) *
-                                       static_cast<std::size_t>(tile_cols);
-    T *d_seat_b = d_seat_proj + static_cast<std::size_t>(b) *
-                                        static_cast<std::size_t>(kSeatTokens) *
-                                        static_cast<std::size_t>(width);
-    T *d_glob_b = d_global_term +
-                  static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
+    T* d_tile_b = d_tile_all +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
+            static_cast<std::size_t>(tile_cols);
+    T* d_seat_b = d_seat_proj +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kSeatTokens) *
+            static_cast<std::size_t>(width);
+    T* d_glob_b = d_global_term + static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
 
     // Block-exclusive zero-init of d_tile_all[b] (no atomics needed anywhere on d_tile_b!).
     const T zero_t = from_f32<T>(0.0f);
@@ -467,7 +527,7 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     __shared__ float s_own_cnt[kTileFaces];
     __shared__ float s_own_red[kTileFaces];
     __shared__ std::int8_t s_desc[kActionWidth];
-    __shared__ float s_shg[32][128]; // 16 KiB: CTA-local FP32 accumulator for D == 128
+    __shared__ float s_shg[32][128];  // 16 KiB: CTA-local FP32 accumulator for D == 128
 
     const bool use_smem_acc = (width <= 128);
     if (use_smem_acc) {
@@ -480,11 +540,11 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     if constexpr (kIsEdit) {
         if (col < kTileFaces) {
             const std::size_t tok_base =
-                    (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
-                     static_cast<std::size_t>(col)) *
-                    static_cast<std::size_t>(kTokenWidth);
-            s_own_cnt[col] = fminf(fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f),
-                                   static_cast<float>(kMaxOwnCount));
+                (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
+                 static_cast<std::size_t>(col)) *
+                static_cast<std::size_t>(kTokenWidth);
+            s_own_cnt[col] =
+                fminf(fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f), static_cast<float>(kMaxOwnCount));
             s_own_red[col] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
         }
     }
@@ -492,9 +552,9 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     const float wc_val = kIsEdit ? to_f32(w_count[col]) : 0.0f;
     const float wr_val = kIsEdit ? to_f32(w_red[col]) : 0.0f;
     const float be_val = kIsEdit ? to_f32(b_edit[col]) : 0.0f;
-    const T *tile_b = tile_all + static_cast<std::size_t>(b) *
-                                         static_cast<std::size_t>(kTileFaces) *
-                                         static_cast<std::size_t>(tile_cols);
+    const T* tile_b = tile_all +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
+            static_cast<std::size_t>(tile_cols);
 
     float acc_glob = 0.0f;
     float acc_seat0 = 0.0f;
@@ -503,7 +563,7 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     float acc_seat3 = 0.0f;
     const std::uint32_t row_off = offsets[b];
 
-    auto add_shared = [&](int slot, float *direct_ptr, float val) {
+    auto add_shared = [&](int slot, float* direct_ptr, float val) {
         if (use_smem_acc) {
             s_shg[slot][col] += val;
         } else {
@@ -514,8 +574,8 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     for (int k = 0; k < lc; ++k) {
         const std::size_t r = static_cast<std::size_t>(row_off) + static_cast<std::size_t>(k);
         if (col < kActionWidth) {
-            s_desc[col] = desc_i8[r * static_cast<std::size_t>(kActionWidth) +
-                                  static_cast<std::size_t>(col)];
+            s_desc[col] =
+                desc_i8[r * static_cast<std::size_t>(kActionWidth) + static_cast<std::size_t>(col)];
         }
         __syncthreads();
 
@@ -546,8 +606,8 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
         }
 
         const std::size_t r_idx =
-                r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
-        // 1. Public descriptor backward: g_acc = d_desc_hidden * dgelu(desc_pre)
+            r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
+        // 1. Public descriptor backward: g_acc is d_desc_hidden times dgelu(desc_pre).
         const float g_acc = to_f32(d_desc_hidden[r_idx]) * dgelu_for<T>(to_f32(desc_pre[r_idx]));
         acc_glob += g_acc;
         add_shared(kind, shared_grads.d_kind_table + kind * width + col, g_acc);
@@ -636,8 +696,10 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
                 }
                 const float bc = s_own_cnt[f];
                 const float br = s_own_red[f];
-                const float ac = fminf(fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
-                                       static_cast<float>(kMaxOwnCount));
+                const float ac = fminf(
+                    fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
+                    static_cast<float>(kMaxOwnCount)
+                );
                 const float ar = fminf(fmaxf(br - static_cast<float>(rem_red_sum), 0.0f), 1.0f);
                 const float base = to_f32(tile_b[f * tile_cols + 2 * width + col]) + be_val;
                 const float after_pre = base + ac * wc_val + ar * wr_val;
@@ -696,37 +758,46 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     }
 }
 
-// Vectorized 16B uint4 scatter of d_tiles[B,34,D] + d_seats[B,4,D] + d_global_in[B,2,D]
-// into d_encoded[B,39,D] (zero integer divisions when D % 8 == 0!).
+// Scatter d_tiles[B, 34, D], d_seats[B, 4, D], and d_global_in[B, 2, D] into
+// d_encoded[B, 39, D], moving 16 bytes per uint4. The index math needs no integer
+// division when D is a multiple of 8.
 __global__ void __launch_bounds__(128) scatter_scorer_d_encoded_bf16_vec4_kernel(
-        const __nv_bfloat16 *__restrict__ d_tiles, const __nv_bfloat16 *__restrict__ d_seats,
-        const __nv_bfloat16 *__restrict__ d_global_in, __nv_bfloat16 *__restrict__ d_encoded,
-        int batch, int width_vec) {
+    const __nv_bfloat16* __restrict__ d_tiles,
+    const __nv_bfloat16* __restrict__ d_seats,
+    const __nv_bfloat16* __restrict__ d_global_in,
+    __nv_bfloat16* __restrict__ d_encoded,
+    int batch,
+    int width_vec
+) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= batch) {
         return;
     }
-    const auto *dt_v = reinterpret_cast<const uint4 *>(d_tiles) +
-                       static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
-                               static_cast<std::size_t>(width_vec);
-    const auto *ds_v = reinterpret_cast<const uint4 *>(d_seats) +
-                       static_cast<std::size_t>(b) * static_cast<std::size_t>(kSeatTokens) *
-                               static_cast<std::size_t>(width_vec);
-    const auto *dg_v = reinterpret_cast<const uint4 *>(d_global_in) +
-                       static_cast<std::size_t>(b) * 2U * static_cast<std::size_t>(width_vec);
-    auto *de_v = reinterpret_cast<uint4 *>(d_encoded) +
-                 static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) *
-                         static_cast<std::size_t>(width_vec);
+    const auto* dt_v = reinterpret_cast<const uint4*>(d_tiles) +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
+            static_cast<std::size_t>(width_vec);
+    const auto* ds_v = reinterpret_cast<const uint4*>(d_seats) +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kSeatTokens) *
+            static_cast<std::size_t>(width_vec);
+    const auto* dg_v = reinterpret_cast<const uint4*>(d_global_in) +
+        static_cast<std::size_t>(b) * 2U * static_cast<std::size_t>(width_vec);
+    auto* de_v = reinterpret_cast<uint4*>(d_encoded) +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) *
+            static_cast<std::size_t>(width_vec);
 
     auto add_u4_bf16 = [](uint4 a, uint4 b_in) -> uint4 {
         auto add2 = [](unsigned int x, unsigned int y) -> unsigned int {
-            const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x));
-            const float2 fy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&y));
+            const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x));
+            const float2 fy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y));
             const __nv_bfloat162 res = __floats2bfloat162_rn(fx.x + fy.x, fx.y + fy.y);
-            return *reinterpret_cast<const unsigned int *>(&res);
+            return *reinterpret_cast<const unsigned int*>(&res);
         };
-        return make_uint4(add2(a.x, b_in.x), add2(a.y, b_in.y), add2(a.z, b_in.z),
-                          add2(a.w, b_in.w));
+        return make_uint4(
+            add2(a.x, b_in.x),
+            add2(a.y, b_in.y),
+            add2(a.z, b_in.z),
+            add2(a.w, b_in.w)
+        );
     };
 
     const int total_vecs = kTokenCount * width_vec;
@@ -745,18 +816,24 @@ __global__ void __launch_bounds__(128) scatter_scorer_d_encoded_bf16_vec4_kernel
     }
 }
 
-// Scatter d_tiles[B,34,D] + d_seats[B,4,D] + d_global_in[B,2,D] back into d_encoded[B,39,D].
-// Tokens 34 (self seat) and 38 (match) ADD onto critic's gradient already in d_encoded;
-// all other tokens 0..33 and 35..37 overwrite directly (avoiding cudaMemset on d_encoded!).
+// Scatter d_tiles[B, 34, D], d_seats[B, 4, D], and d_global_in[B, 2, D] back into
+// d_encoded[B, 39, D]. Tokens 34 (self seat) and 38 (match) add onto the critic
+// gradient already in d_encoded; all other tokens, 0..33 and 35..37, overwrite
+// directly, which avoids a cudaMemset on d_encoded.
 template <typename T>
-__global__ void scatter_scorer_d_encoded_kernel(const T *__restrict__ d_tiles,
-                                                const T *__restrict__ d_seats,
-                                                const T *__restrict__ d_global_in,
-                                                T *__restrict__ d_encoded, int batch, int width) {
+__global__ void scatter_scorer_d_encoded_kernel(
+    const T* __restrict__ d_tiles,
+    const T* __restrict__ d_seats,
+    const T* __restrict__ d_global_in,
+    T* __restrict__ d_encoded,
+    int batch,
+    int width
+) {
     const std::size_t idx =
-            static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-            static_cast<std::size_t>(threadIdx.x);
-    const std::size_t row_stride = static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(width);
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
+    const std::size_t row_stride =
+        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(width);
     const std::size_t total = static_cast<std::size_t>(batch) * row_stride;
     if (idx >= total) {
         return;
@@ -771,8 +848,8 @@ __global__ void scatter_scorer_d_encoded_kernel(const T *__restrict__ d_tiles,
         d_encoded[idx] = d_tiles[(b * static_cast<std::size_t>(kTileFaces) + tok) * W + col];
     } else if (tok == static_cast<std::size_t>(kSelfSeatToken)) {
         const float v = to_f32(d_encoded[idx]) +
-                        to_f32(d_seats[(b * static_cast<std::size_t>(kSeatTokens) + 0U) * W + col]) +
-                        to_f32(d_global_in[(b * 2U + 1U) * W + col]);
+            to_f32(d_seats[(b * static_cast<std::size_t>(kSeatTokens) + 0U) * W + col]) +
+            to_f32(d_global_in[(b * 2U + 1U) * W + col]);
         d_encoded[idx] = from_f32<T>(v);
     } else if (tok < static_cast<std::size_t>(kMatchToken)) {
         const std::size_t s = tok - static_cast<std::size_t>(kTileFaces);
@@ -783,53 +860,66 @@ __global__ void scatter_scorer_d_encoded_kernel(const T *__restrict__ d_tiles,
     }
 }
 
-// Backprop small scorer projections:
-//   kind_table = kind_w @ w_kind^T  -> d_kind_w = d_kind_table @ w_kind
-//   null_seat_proj = null_seat @ w_seat^T -> d_null_seat = d_null_seat_proj @ w_seat
-//   null_prim = null_tile @ w_prim^T -> d_null_tile = d_null_prim @ w_prim
+// Backpropagate through the small scorer projections:
+// d_kind_w comes from d_kind_table times w_kind,
+// d_null_seat comes from d_null_seat_proj times w_seat, and
+// d_null_tile comes from d_null_prim times w_prim.
 __global__ void backprop_small_scorer_tables_kernel(
-        const float *__restrict__ d_kind_table, const float *__restrict__ desc_w0_f32,
-        const float *__restrict__ d_null_seat_proj, const float *__restrict__ d_null_prim,
-        float *__restrict__ grad_kind_w, float *__restrict__ grad_null_seat,
-        float *__restrict__ grad_null_tile, int width) {
+    const float* __restrict__ d_kind_table,
+    const float* __restrict__ desc_w0_f32,
+    const float* __restrict__ d_null_seat_proj,
+    const float* __restrict__ d_null_prim,
+    float* __restrict__ grad_kind_w,
+    float* __restrict__ grad_null_seat,
+    float* __restrict__ grad_null_tile,
+    int width
+) {
     const int job = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(threadIdx.x);
     if (col >= width) {
         return;
     }
     const int desc_stride = 6 * width + 14;
-    const float *d_vec = nullptr;
+    const float* d_vec = nullptr;
     int block_col_off = 0;
-    float *dst = nullptr;
+    float* dst = nullptr;
     if (job < kActionKindCount) {
         d_vec = d_kind_table + static_cast<std::size_t>(job) * static_cast<std::size_t>(width);
-        block_col_off = 0 * width; // w_kind
+        block_col_off = 0 * width;  // w_kind
         dst = grad_kind_w + static_cast<std::size_t>(job) * static_cast<std::size_t>(width) + col;
     } else if (job == kActionKindCount) {
         d_vec = d_null_seat_proj;
-        block_col_off = 1 * width; // w_seat
+        block_col_off = 1 * width;  // w_seat
         dst = grad_null_seat + col;
     } else {
         d_vec = d_null_prim;
-        block_col_off = 2 * width; // w_prim
+        block_col_off = 2 * width;  // w_prim
         dst = grad_null_tile + col;
     }
     float acc = 0.0f;
     for (int r = 0; r < width; ++r) {
         acc += d_vec[r] *
-               desc_w0_f32[static_cast<std::size_t>(r) * static_cast<std::size_t>(desc_stride) +
-                           static_cast<std::size_t>(block_col_off + col)];
+            desc_w0_f32
+                [static_cast<std::size_t>(r) * static_cast<std::size_t>(desc_stride) +
+                 static_cast<std::size_t>(block_col_off + col)];
     }
     *dst += acc;
 }
 
-// Unpack factored dW into grad[desc.proj.0.weight] and grad[edit.0.weight/bias],
-// adding the outer-product contributions from d_kind_table, d_null_seat_proj, d_null_prim.
+// Unpack the factored dW into the gradients for desc.proj.0.weight and
+// edit.0.weight and edit.0.bias, adding the outer-product contributions from
+// d_kind_table, d_null_seat_proj, and d_null_prim.
 __global__ void unpack_scorer_w0_grads_kernel(
-        PackedScorerGradsF32 g, const float *__restrict__ kind_w,
-        const float *__restrict__ null_seat, const float *__restrict__ null_tile,
-        float *__restrict__ grad_desc_w0, float *__restrict__ grad_edit_w0,
-        float *__restrict__ grad_edit_b0, bool is_edit, int width) {
+    PackedScorerGradsF32 g,
+    const float* __restrict__ kind_w,
+    const float* __restrict__ null_seat,
+    const float* __restrict__ null_tile,
+    float* __restrict__ grad_desc_w0,
+    float* __restrict__ grad_edit_w0,
+    float* __restrict__ grad_edit_b0,
+    bool is_edit,
+    int width
+) {
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int total = width * width;
     if (idx >= total) {
@@ -838,8 +928,8 @@ __global__ void unpack_scorer_w0_grads_kernel(
     const int row = idx / width;
     const int col = idx - row * width;
     const int desc_stride = 6 * width + 14;
-    float *drow =
-            grad_desc_w0 + static_cast<std::size_t>(row) * static_cast<std::size_t>(desc_stride);
+    float* drow =
+        grad_desc_w0 + static_cast<std::size_t>(row) * static_cast<std::size_t>(desc_stride);
 
     float d_wk = 0.0f;
     for (int k = 0; k < kActionKindCount; ++k) {
@@ -858,11 +948,11 @@ __global__ void unpack_scorer_w0_grads_kernel(
     if (is_edit && grad_edit_w0 != nullptr) {
         const int edit_stride = width + 2;
         const std::size_t eb =
-                static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride);
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(edit_stride);
         grad_edit_w0[eb + static_cast<std::size_t>(col)] += g.d_w_tile_all[2 * total + idx];
         if (col == 0) {
             grad_edit_w0[eb + static_cast<std::size_t>(width)] +=
-                    g.d_w_count[row] * (1.0f / static_cast<float>(kMaxOwnCount));
+                g.d_w_count[row] * (1.0f / static_cast<float>(kMaxOwnCount));
             grad_edit_w0[eb + static_cast<std::size_t>(width + 1)] += g.d_w_red[row];
             if (grad_edit_b0 != nullptr) {
                 grad_edit_b0[row] += g.d_b_edit[row];
@@ -871,62 +961,150 @@ __global__ void unpack_scorer_w0_grads_kernel(
     }
 }
 
-} // namespace
+}  // namespace
 
-void launch_build_role_table_bf16(const __nv_bfloat16 *suit, const __nv_bfloat16 *rank,
-                                  const __nv_bfloat16 *honor, const __nv_bfloat16 *seat,
-                                  const __nv_bfloat16 *match, __nv_bfloat16 *role_out, int width,
-                                  cudaStream_t stream) {
+void launch_build_role_table_bf16(
+    const __nv_bfloat16* suit,
+    const __nv_bfloat16* rank,
+    const __nv_bfloat16* honor,
+    const __nv_bfloat16* seat,
+    const __nv_bfloat16* match,
+    __nv_bfloat16* role_out,
+    int width,
+    cudaStream_t stream
+) {
     const int total = kTokenCount * width;
     constexpr unsigned int kThreads = 256U;
-    build_role_table_kernel<<<static_cast<unsigned int>((total + 255) / 256), kThreads, 0,
-                              stream>>>(suit, rank, honor, seat, match, role_out, width);
+    build_role_table_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        kThreads,
+        0,
+        stream>>>(suit, rank, honor, seat, match, role_out, width);
 }
 
-void launch_build_role_table_fp32(const float *suit, const float *rank, const float *honor,
-                                  const float *seat, const float *match, float *role_out, int width,
-                                  cudaStream_t stream) {
+void launch_build_role_table_fp32(
+    const float* suit,
+    const float* rank,
+    const float* honor,
+    const float* seat,
+    const float* match,
+    float* role_out,
+    int width,
+    cudaStream_t stream
+) {
     const int total = kTokenCount * width;
     constexpr unsigned int kThreads = 256U;
-    build_role_table_kernel<<<static_cast<unsigned int>((total + 255) / 256), kThreads, 0,
-                              stream>>>(suit, rank, honor, seat, match, role_out, width);
+    build_role_table_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        kThreads,
+        0,
+        stream>>>(suit, rank, honor, seat, match, role_out, width);
 }
 
-void launch_pack_scorer_weights_bf16(const __nv_bfloat16 *desc_w0, const __nv_bfloat16 *kind_w,
-                                     const __nv_bfloat16 *null_seat, const __nv_bfloat16 *null_tile,
-                                     const __nv_bfloat16 *edit_w0, bool is_edit, int width,
-                                     const PackedScorerWeightsBf16 &out, cudaStream_t stream) {
+void launch_pack_scorer_weights_bf16(
+    const __nv_bfloat16* desc_w0,
+    const __nv_bfloat16* kind_w,
+    const __nv_bfloat16* null_seat,
+    const __nv_bfloat16* null_tile,
+    const __nv_bfloat16* edit_w0,
+    bool is_edit,
+    int width,
+    const PackedScorerWeightsBf16& out,
+    cudaStream_t stream
+) {
     const int total = width * width;
     constexpr unsigned int kThreads = 256U;
-    pack_scorer_weights_kernel<<<static_cast<unsigned int>((total + 255) / 256), kThreads, 0,
-                                 stream>>>(desc_w0, edit_w0, is_edit, width, out.w_tile_all,
-                                           out.w_seat, out.w_global, out.w_kind, out.w_scal_t,
-                                           out.w_count, out.w_red);
-    project_small_scorer_tables_kernel<<<kActionKindCount + 2, static_cast<unsigned int>(width), 0,
-                                         stream>>>(kind_w, out.w_kind, null_seat, out.w_seat,
-                                                   null_tile, out.w_tile_all, width, out.kind_table,
-                                                   out.null_seat_proj, out.null_prim);
+    pack_scorer_weights_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        kThreads,
+        0,
+        stream>>>(
+        desc_w0,
+        edit_w0,
+        is_edit,
+        width,
+        out.w_tile_all,
+        out.w_seat,
+        out.w_global,
+        out.w_kind,
+        out.w_scal_t,
+        out.w_count,
+        out.w_red
+    );
+    project_small_scorer_tables_kernel<<<
+        kActionKindCount + 2,
+        static_cast<unsigned int>(width),
+        0,
+        stream>>>(
+        kind_w,
+        out.w_kind,
+        null_seat,
+        out.w_seat,
+        null_tile,
+        out.w_tile_all,
+        width,
+        out.kind_table,
+        out.null_seat_proj,
+        out.null_prim
+    );
 }
 
-void launch_pack_scorer_weights_fp32(const float *desc_w0, const float *kind_w,
-                                     const float *null_seat, const float *null_tile,
-                                     const float *edit_w0, bool is_edit, int width,
-                                     const PackedScorerWeightsFp32 &out, cudaStream_t stream) {
+void launch_pack_scorer_weights_fp32(
+    const float* desc_w0,
+    const float* kind_w,
+    const float* null_seat,
+    const float* null_tile,
+    const float* edit_w0,
+    bool is_edit,
+    int width,
+    const PackedScorerWeightsFp32& out,
+    cudaStream_t stream
+) {
     const int total = width * width;
     constexpr unsigned int kThreads = 256U;
-    pack_scorer_weights_kernel<<<static_cast<unsigned int>((total + 255) / 256), kThreads, 0,
-                                 stream>>>(desc_w0, edit_w0, is_edit, width, out.w_tile_all,
-                                           out.w_seat, out.w_global, out.w_kind, out.w_scal_t,
-                                           out.w_count, out.w_red);
-    project_small_scorer_tables_kernel<<<kActionKindCount + 2, static_cast<unsigned int>(width), 0,
-                                         stream>>>(kind_w, out.w_kind, null_seat, out.w_seat,
-                                                   null_tile, out.w_tile_all, width, out.kind_table,
-                                                   out.null_seat_proj, out.null_prim);
+    pack_scorer_weights_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        kThreads,
+        0,
+        stream>>>(
+        desc_w0,
+        edit_w0,
+        is_edit,
+        width,
+        out.w_tile_all,
+        out.w_seat,
+        out.w_global,
+        out.w_kind,
+        out.w_scal_t,
+        out.w_count,
+        out.w_red
+    );
+    project_small_scorer_tables_kernel<<<
+        kActionKindCount + 2,
+        static_cast<unsigned int>(width),
+        0,
+        stream>>>(
+        kind_w,
+        out.w_kind,
+        null_seat,
+        out.w_seat,
+        null_tile,
+        out.w_tile_all,
+        width,
+        out.kind_table,
+        out.null_seat_proj,
+        out.null_prim
+    );
 }
 
-void launch_extract_tiles_and_seats_bf16(const __nv_bfloat16 *encoded, __nv_bfloat16 *tiles_out,
-                                         __nv_bfloat16 *seats_out, int batch, int width,
-                                         cudaStream_t stream) {
+void launch_extract_tiles_and_seats_bf16(
+    const __nv_bfloat16* encoded,
+    __nv_bfloat16* tiles_out,
+    __nv_bfloat16* seats_out,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
@@ -934,188 +1112,431 @@ void launch_extract_tiles_and_seats_bf16(const __nv_bfloat16 *encoded, __nv_bflo
     if ((width % 8) == 0) {
         const int w_vec = width / 8;
         const std::size_t total =
-                static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * w_vec);
+            static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * w_vec);
         extract_tiles_and_seats_bf16_vec4_kernel<<<
-                static_cast<unsigned int>((total + kThreads - 1U) / kThreads), kThreads, 0,
-                stream>>>(encoded, tiles_out, seats_out, batch, w_vec);
+            static_cast<unsigned int>((total + kThreads - 1U) / kThreads),
+            kThreads,
+            0,
+            stream>>>(encoded, tiles_out, seats_out, batch, w_vec);
         return;
     }
     const std::size_t total =
-            static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
-    extract_tiles_and_seats_kernel<<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads),
-                                     kThreads, 0, stream>>>(encoded, tiles_out, seats_out, batch,
-                                                            width);
+        static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
+    extract_tiles_and_seats_kernel<<<
+        static_cast<unsigned int>((total + kThreads - 1U) / kThreads),
+        kThreads,
+        0,
+        stream>>>(encoded, tiles_out, seats_out, batch, width);
 }
 
-void launch_extract_tiles_and_seats_fp32(const float *encoded, float *tiles_out, float *seats_out,
-                                         int batch, int width, cudaStream_t stream) {
+void launch_extract_tiles_and_seats_fp32(
+    const float* encoded,
+    float* tiles_out,
+    float* seats_out,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     const std::size_t total =
-            static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
+        static_cast<std::size_t>(batch) * static_cast<std::size_t>(38 * width);
     if (total == 0U) {
         return;
     }
     constexpr unsigned int kThreads = 256U;
-    extract_tiles_and_seats_kernel<<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads),
-                                     kThreads, 0, stream>>>(encoded, tiles_out, seats_out, batch,
-                                                            width);
+    extract_tiles_and_seats_kernel<<<
+        static_cast<unsigned int>((total + kThreads - 1U) / kThreads),
+        kThreads,
+        0,
+        stream>>>(encoded, tiles_out, seats_out, batch, width);
 }
 
 void launch_fused_desc_edit_fwd_bf16(
-        const std::int8_t *desc_i8, const std::uint32_t *offsets, const std::uint8_t *legal_count,
-        const __nv_bfloat16 *tokens_bf16, const __nv_bfloat16 *kind_table,
-        const __nv_bfloat16 *seat_proj, const __nv_bfloat16 *null_seat_proj,
-        const __nv_bfloat16 *tile_all, const __nv_bfloat16 *null_prim,
-        const __nv_bfloat16 *global_term, const __nv_bfloat16 *w_scal_t,
-        const __nv_bfloat16 *w_count, const __nv_bfloat16 *w_red, const __nv_bfloat16 *b_edit,
-        __nv_bfloat16 *desc_pre_out, __nv_bfloat16 *desc_hidden_out,
-        __nv_bfloat16 *delta_hidden_out, bool is_edit, int batch, int width, cudaStream_t stream) {
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* kind_table,
+    const __nv_bfloat16* seat_proj,
+    const __nv_bfloat16* null_seat_proj,
+    const __nv_bfloat16* tile_all,
+    const __nv_bfloat16* null_prim,
+    const __nv_bfloat16* global_term,
+    const __nv_bfloat16* w_scal_t,
+    const __nv_bfloat16* w_count,
+    const __nv_bfloat16* w_red,
+    const __nv_bfloat16* b_edit,
+    __nv_bfloat16* desc_pre_out,
+    __nv_bfloat16* desc_hidden_out,
+    __nv_bfloat16* delta_hidden_out,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     if (is_edit) {
         fused_desc_edit_fwd_kernel<__nv_bfloat16, true>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_bf16, kind_table, seat_proj,
-                        null_seat_proj, tile_all, null_prim, global_term, w_scal_t, w_count, w_red,
-                        b_edit, desc_pre_out, desc_hidden_out, delta_hidden_out, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_bf16,
+                kind_table,
+                seat_proj,
+                null_seat_proj,
+                tile_all,
+                null_prim,
+                global_term,
+                w_scal_t,
+                w_count,
+                w_red,
+                b_edit,
+                desc_pre_out,
+                desc_hidden_out,
+                delta_hidden_out,
+                width
+            );
     } else {
         fused_desc_edit_fwd_kernel<__nv_bfloat16, false>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_bf16, kind_table, seat_proj,
-                        null_seat_proj, tile_all, null_prim, global_term, w_scal_t, nullptr,
-                        nullptr, nullptr, desc_pre_out, desc_hidden_out, nullptr, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_bf16,
+                kind_table,
+                seat_proj,
+                null_seat_proj,
+                tile_all,
+                null_prim,
+                global_term,
+                w_scal_t,
+                nullptr,
+                nullptr,
+                nullptr,
+                desc_pre_out,
+                desc_hidden_out,
+                nullptr,
+                width
+            );
     }
 }
 
 void launch_fused_desc_edit_fwd_fp32(
-        const std::int8_t *desc_i8, const std::uint32_t *offsets, const std::uint8_t *legal_count,
-        const float *tokens_fp32, const float *kind_table, const float *seat_proj,
-        const float *null_seat_proj, const float *tile_all, const float *null_prim,
-        const float *global_term, const float *w_scal_t, const float *w_count, const float *w_red,
-        const float *b_edit, float *desc_pre_out, float *desc_hidden_out, float *delta_hidden_out,
-        bool is_edit, int batch, int width, cudaStream_t stream) {
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const float* tokens_fp32,
+    const float* kind_table,
+    const float* seat_proj,
+    const float* null_seat_proj,
+    const float* tile_all,
+    const float* null_prim,
+    const float* global_term,
+    const float* w_scal_t,
+    const float* w_count,
+    const float* w_red,
+    const float* b_edit,
+    float* desc_pre_out,
+    float* desc_hidden_out,
+    float* delta_hidden_out,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     if (is_edit) {
         fused_desc_edit_fwd_kernel<float, true>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_fp32, kind_table, seat_proj,
-                        null_seat_proj, tile_all, null_prim, global_term, w_scal_t, w_count, w_red,
-                        b_edit, desc_pre_out, desc_hidden_out, delta_hidden_out, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_fp32,
+                kind_table,
+                seat_proj,
+                null_seat_proj,
+                tile_all,
+                null_prim,
+                global_term,
+                w_scal_t,
+                w_count,
+                w_red,
+                b_edit,
+                desc_pre_out,
+                desc_hidden_out,
+                delta_hidden_out,
+                width
+            );
     } else {
         fused_desc_edit_fwd_kernel<float, false>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_fp32, kind_table, seat_proj,
-                        null_seat_proj, tile_all, null_prim, global_term, w_scal_t, nullptr,
-                        nullptr, nullptr, desc_pre_out, desc_hidden_out, nullptr, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_fp32,
+                kind_table,
+                seat_proj,
+                null_seat_proj,
+                tile_all,
+                null_prim,
+                global_term,
+                w_scal_t,
+                nullptr,
+                nullptr,
+                nullptr,
+                desc_pre_out,
+                desc_hidden_out,
+                nullptr,
+                width
+            );
     }
 }
 
 void launch_fused_desc_edit_bwd_bf16(
-        const std::int8_t *desc_i8, const std::uint32_t *offsets, const std::uint8_t *legal_count,
-        const __nv_bfloat16 *tokens_bf16, const __nv_bfloat16 *tile_all,
-        const __nv_bfloat16 *w_count, const __nv_bfloat16 *w_red, const __nv_bfloat16 *b_edit,
-        const __nv_bfloat16 *desc_pre, const __nv_bfloat16 *d_desc_hidden,
-        const __nv_bfloat16 *d_delta_hidden, __nv_bfloat16 *d_tile_all, __nv_bfloat16 *d_seat_proj,
-        __nv_bfloat16 *d_global_term, const PackedScorerGradsF32 &shared_grads, bool is_edit,
-        int batch, int width, cudaStream_t stream) {
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* tile_all,
+    const __nv_bfloat16* w_count,
+    const __nv_bfloat16* w_red,
+    const __nv_bfloat16* b_edit,
+    const __nv_bfloat16* desc_pre,
+    const __nv_bfloat16* d_desc_hidden,
+    const __nv_bfloat16* d_delta_hidden,
+    __nv_bfloat16* d_tile_all,
+    __nv_bfloat16* d_seat_proj,
+    __nv_bfloat16* d_global_term,
+    const PackedScorerGradsF32& shared_grads,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     if (is_edit) {
         fused_desc_edit_bwd_kernel<__nv_bfloat16, true>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_bf16, tile_all, w_count, w_red,
-                        b_edit, desc_pre, d_desc_hidden, d_delta_hidden, d_tile_all, d_seat_proj,
-                        d_global_term, shared_grads, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_bf16,
+                tile_all,
+                w_count,
+                w_red,
+                b_edit,
+                desc_pre,
+                d_desc_hidden,
+                d_delta_hidden,
+                d_tile_all,
+                d_seat_proj,
+                d_global_term,
+                shared_grads,
+                width
+            );
     } else {
         fused_desc_edit_bwd_kernel<__nv_bfloat16, false>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_bf16, tile_all, nullptr, nullptr,
-                        nullptr, desc_pre, d_desc_hidden, nullptr, d_tile_all, d_seat_proj,
-                        d_global_term, shared_grads, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_bf16,
+                tile_all,
+                nullptr,
+                nullptr,
+                nullptr,
+                desc_pre,
+                d_desc_hidden,
+                nullptr,
+                d_tile_all,
+                d_seat_proj,
+                d_global_term,
+                shared_grads,
+                width
+            );
     }
 }
 
 void launch_fused_desc_edit_bwd_fp32(
-        const std::int8_t *desc_i8, const std::uint32_t *offsets, const std::uint8_t *legal_count,
-        const float *tokens_fp32, const float *tile_all, const float *w_count, const float *w_red,
-        const float *b_edit, const float *desc_pre, const float *d_desc_hidden,
-        const float *d_delta_hidden, float *d_tile_all, float *d_seat_proj, float *d_global_term,
-        const PackedScorerGradsF32 &shared_grads, bool is_edit, int batch, int width,
-        cudaStream_t stream) {
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const float* tokens_fp32,
+    const float* tile_all,
+    const float* w_count,
+    const float* w_red,
+    const float* b_edit,
+    const float* desc_pre,
+    const float* d_desc_hidden,
+    const float* d_delta_hidden,
+    float* d_tile_all,
+    float* d_seat_proj,
+    float* d_global_term,
+    const PackedScorerGradsF32& shared_grads,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     if (is_edit) {
         fused_desc_edit_bwd_kernel<float, true>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_fp32, tile_all, w_count, w_red,
-                        b_edit, desc_pre, d_desc_hidden, d_delta_hidden, d_tile_all, d_seat_proj,
-                        d_global_term, shared_grads, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_fp32,
+                tile_all,
+                w_count,
+                w_red,
+                b_edit,
+                desc_pre,
+                d_desc_hidden,
+                d_delta_hidden,
+                d_tile_all,
+                d_seat_proj,
+                d_global_term,
+                shared_grads,
+                width
+            );
     } else {
         fused_desc_edit_bwd_kernel<float, false>
-                <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                        desc_i8, offsets, legal_count, tokens_fp32, tile_all, nullptr, nullptr,
-                        nullptr, desc_pre, d_desc_hidden, nullptr, d_tile_all, d_seat_proj,
-                        d_global_term, shared_grads, width);
+            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
+                desc_i8,
+                offsets,
+                legal_count,
+                tokens_fp32,
+                tile_all,
+                nullptr,
+                nullptr,
+                nullptr,
+                desc_pre,
+                d_desc_hidden,
+                nullptr,
+                d_tile_all,
+                d_seat_proj,
+                d_global_term,
+                shared_grads,
+                width
+            );
     }
 }
 
-void launch_scatter_scorer_d_encoded_bf16(const __nv_bfloat16 *d_tiles,
-                                          const __nv_bfloat16 *d_seats,
-                                          const __nv_bfloat16 *d_global_in,
-                                          __nv_bfloat16 *d_encoded, int batch, int width,
-                                          cudaStream_t stream) {
+void launch_scatter_scorer_d_encoded_bf16(
+    const __nv_bfloat16* d_tiles,
+    const __nv_bfloat16* d_seats,
+    const __nv_bfloat16* d_global_in,
+    __nv_bfloat16* d_encoded,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     if (batch <= 0 || width <= 0) {
         return;
     }
     if ((width & 7) == 0) {
-        scatter_scorer_d_encoded_bf16_vec4_kernel<<<static_cast<unsigned int>(batch), 128U, 0,
-                                                    stream>>>(d_tiles, d_seats, d_global_in,
-                                                              d_encoded, batch, width / 8);
+        scatter_scorer_d_encoded_bf16_vec4_kernel<<<
+            static_cast<unsigned int>(batch),
+            128U,
+            0,
+            stream>>>(d_tiles, d_seats, d_global_in, d_encoded, batch, width / 8);
         return;
     }
     const std::size_t total = static_cast<std::size_t>(batch) *
-                              static_cast<std::size_t>(kTokenCount) *
-                              static_cast<std::size_t>(width);
+        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(width);
     constexpr unsigned int kThreads = 256U;
     scatter_scorer_d_encoded_kernel<__nv_bfloat16>
-            <<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads), kThreads, 0,
-               stream>>>(d_tiles, d_seats, d_global_in, d_encoded, batch, width);
+        <<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads), kThreads, 0, stream>>>(
+            d_tiles,
+            d_seats,
+            d_global_in,
+            d_encoded,
+            batch,
+            width
+        );
 }
 
-void launch_scatter_scorer_d_encoded_fp32(const float *d_tiles, const float *d_seats,
-                                          const float *d_global_in, float *d_encoded, int batch,
-                                          int width, cudaStream_t stream) {
+void launch_scatter_scorer_d_encoded_fp32(
+    const float* d_tiles,
+    const float* d_seats,
+    const float* d_global_in,
+    float* d_encoded,
+    int batch,
+    int width,
+    cudaStream_t stream
+) {
     const std::size_t total = static_cast<std::size_t>(batch) *
-                              static_cast<std::size_t>(kTokenCount) *
-                              static_cast<std::size_t>(width);
+        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(width);
     if (total == 0U) {
         return;
     }
     constexpr unsigned int kThreads = 256U;
     scatter_scorer_d_encoded_kernel<float>
-            <<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads), kThreads, 0,
-               stream>>>(d_tiles, d_seats, d_global_in, d_encoded, batch, width);
+        <<<static_cast<unsigned int>((total + kThreads - 1U) / kThreads), kThreads, 0, stream>>>(
+            d_tiles,
+            d_seats,
+            d_global_in,
+            d_encoded,
+            batch,
+            width
+        );
 }
 
 void launch_unpack_scorer_grads_f32(
-        const PackedScorerGradsF32 &g, const float *desc_w0_f32, const float *kind_w_f32,
-        const float *null_seat_f32, const float *null_tile_f32, float *grad_desc_w0,
-        float *grad_kind_w, float *grad_null_seat, float *grad_null_tile, float *grad_edit_w0,
-        float *grad_edit_b0, bool is_edit, int width, cudaStream_t stream) {
-    backprop_small_scorer_tables_kernel<<<kActionKindCount + 2, static_cast<unsigned int>(width), 0,
-                                          stream>>>(g.d_kind_table, desc_w0_f32, g.d_null_seat_proj,
-                                                    g.d_null_prim, grad_kind_w, grad_null_seat,
-                                                    grad_null_tile, width);
+    const PackedScorerGradsF32& g,
+    const float* desc_w0_f32,
+    const float* kind_w_f32,
+    const float* null_seat_f32,
+    const float* null_tile_f32,
+    float* grad_desc_w0,
+    float* grad_kind_w,
+    float* grad_null_seat,
+    float* grad_null_tile,
+    float* grad_edit_w0,
+    float* grad_edit_b0,
+    bool is_edit,
+    int width,
+    cudaStream_t stream
+) {
+    backprop_small_scorer_tables_kernel<<<
+        kActionKindCount + 2,
+        static_cast<unsigned int>(width),
+        0,
+        stream>>>(
+        g.d_kind_table,
+        desc_w0_f32,
+        g.d_null_seat_proj,
+        g.d_null_prim,
+        grad_kind_w,
+        grad_null_seat,
+        grad_null_tile,
+        width
+    );
     const int total = width * width;
     constexpr unsigned int kThreads = 256U;
-    unpack_scorer_w0_grads_kernel<<<static_cast<unsigned int>((total + 255) / 256), kThreads, 0,
-                                    stream>>>(g, kind_w_f32, null_seat_f32, null_tile_f32,
-                                              grad_desc_w0, grad_edit_w0, grad_edit_b0, is_edit,
-                                              width);
+    unpack_scorer_w0_grads_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        kThreads,
+        0,
+        stream>>>(
+        g,
+        kind_w_f32,
+        null_seat_f32,
+        null_tile_f32,
+        grad_desc_w0,
+        grad_edit_w0,
+        grad_edit_b0,
+        is_edit,
+        width
+    );
 }
 
-} // namespace hydra3::kernels
+}  // namespace hydra3::kernels

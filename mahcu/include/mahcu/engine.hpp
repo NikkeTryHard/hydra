@@ -14,12 +14,12 @@ namespace mahcu {
 // The half-game Table MahJax calls "red_4p" with no placement bonus.
 struct EngineConfig {
     RuleConfig rules{};
-    i8 round_limit = 7; // South-4 is index 7
+    i8 round_limit = 7;  // South-4 is index 7
     bool one_round = false;
     bool auto_round_end = true;
 };
 
-MAHCU_HD inline void calc_wind(int east_player, i8 *wind) {
+MAHCU_HD inline void calc_wind(int east_player, i8* wind) {
     for (int player = 0; player < kPlayers; ++player) {
         wind[player] = static_cast<i8>((player - east_player + kPlayers) % kPlayers);
     }
@@ -28,8 +28,13 @@ MAHCU_HD inline void calc_wind(int east_player, i8 *wind) {
 // Equivalent to env.init: the caller has already chosen the dealer and
 // shuffled the first wall.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void reset_with_dealer(const Tables &tables, State &state, int dealer,
-                                       const PreparedRound &first, const EngineConfig &config) {
+MAHCU_HD inline void reset_with_dealer(
+    const Tables& tables,
+    State& state,
+    int dealer,
+    const PreparedRound& first,
+    const EngineConfig& config
+) {
     reset_state(state);
     state.current_player = static_cast<i8>(dealer);
     state.round.dealer = static_cast<i8>(dealer);
@@ -46,8 +51,13 @@ struct WallSlot {
     bool ready = false;
 };
 
-MAHCU_HD inline void prepare_next_wall(const Tables &tables, const RuleConfig &rules, u64 seed,
-                                       u32 deal, WallSlot &slot) {
+MAHCU_HD inline void prepare_next_wall(
+    const Tables& tables,
+    const RuleConfig& rules,
+    u64 seed,
+    u32 deal,
+    WallSlot& slot
+) {
     i8 wall[kPhysicalTiles];
     shuffle_wall(seed, deal, wall);
     prepare_round_assets_from_faces(tables, rules, wall, slot.round);
@@ -57,10 +67,17 @@ MAHCU_HD inline void prepare_next_wall(const Tables &tables, const RuleConfig &r
 // One env.step, shared by the injected-wall and generated-wall callers.
 // `lazy` permits a missing slot until a branch actually reads it.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void step_core(const Tables &tables, State &state, int action, WallSlot &slot,
-                               u64 seed, u32 &deal, const EngineConfig &config) {
+MAHCU_HD inline void step_core(
+    const Tables& tables,
+    State& state,
+    int action,
+    WallSlot& slot,
+    u64 seed,
+    u32& deal,
+    const EngineConfig& config
+) {
     const bool is_illegal =
-            action < 0 || action >= kMaxActions || state.legal_action_mask[action] == 0;
+        action < 0 || action >= kMaxActions || state.legal_action_mask[action] == 0;
     // MahJax's env.step keeps the entry state when it is already terminal.
     // Handle that path before touching the state: it never transitions, so the
     // 2.2 KiB pre-step copy is pure local-memory traffic in the hot kernel.
@@ -139,8 +156,13 @@ MAHCU_HD inline void step_core(const Tables &tables, State &state, int action, W
 }
 
 // Injected-wall entry point used by parity tests and the CPU batch engine.
-MAHCU_HD inline void step(const Tables &tables, State &state, int action,
-                          const PreparedRound &next_round, const EngineConfig &config) {
+MAHCU_HD inline void step(
+    const Tables& tables,
+    State& state,
+    int action,
+    const PreparedRound& next_round,
+    const EngineConfig& config
+) {
     WallSlot slot;
     slot.round = next_round;
     slot.ready = true;
@@ -151,16 +173,27 @@ MAHCU_HD inline void step(const Tables &tables, State &state, int action,
 // Generated-wall entry point: the round wall is produced only when the step
 // actually transitions. This removes MahJax's per-step dead shuffle.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void step_with_seed(const Tables &tables, State &state, int action, u64 seed,
-                                    u32 &deal, const EngineConfig &config) {
+MAHCU_HD inline void step_with_seed(
+    const Tables& tables,
+    State& state,
+    int action,
+    u64 seed,
+    u32& deal,
+    const EngineConfig& config
+) {
     WallSlot slot;
     step_core<kLazyYaku>(tables, state, action, slot, seed, deal, config);
 }
 
 // Start a fresh hanchan. `deal` advances only when a wall is drawn.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void reset_with_seed(const Tables &tables, State &state, u64 seed, u32 &deal,
-                                     const EngineConfig &config) {
+MAHCU_HD inline void reset_with_seed(
+    const Tables& tables,
+    State& state,
+    u64 seed,
+    u32& deal,
+    const EngineConfig& config
+) {
     WallRng rng{seed ^ 0xA5A5A5A5DEADBEEFULL};
     const int dealer = static_cast<int>(rng_below(rng, kPlayers));
     WallSlot slot;
@@ -171,7 +204,7 @@ MAHCU_HD inline void reset_with_seed(const Tables &tables, State &state, u64 see
 
 // Cheap self-play policy for throughput measurement and smoke runs: always
 // take a win, otherwise scan the legal mask from a pseudo-random offset.
-MAHCU_HD inline int choose_self_play_action(const State &state, WallRng &rng) {
+MAHCU_HD inline int choose_self_play_action(const State& state, WallRng& rng) {
     if (state.legal_action_mask[kActionTsumo] != 0) {
         return kActionTsumo;
     }
@@ -180,8 +213,8 @@ MAHCU_HD inline int choose_self_play_action(const State &state, WallRng &rng) {
     }
     const u32 start = rng_below(rng, static_cast<u32>(kMaxActions));
     for (int offset = 0; offset < kMaxActions; ++offset) {
-        const int action = static_cast<int>((start + static_cast<u32>(offset)) %
-                                            static_cast<u32>(kMaxActions));
+        const int action =
+            static_cast<int>((start + static_cast<u32>(offset)) % static_cast<u32>(kMaxActions));
         if (state.legal_action_mask[action] != 0) {
             return action;
         }
@@ -189,4 +222,4 @@ MAHCU_HD inline int choose_self_play_action(const State &state, WallRng &rng) {
     return 0;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

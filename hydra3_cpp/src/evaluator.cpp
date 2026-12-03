@@ -1,13 +1,5 @@
 #include "hydra3/evaluator.hpp"
 
-#include "hydra3/arena.hpp"
-#include "hydra3/config.hpp"
-#include "hydra3/kernels.cuh"
-#include "hydra3/seed.hpp"
-
-#include "mahcu/cuda_batch.hpp"
-#include "mahcu/state.hpp"
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -19,6 +11,13 @@
 #include <numbers>
 #include <stdexcept>
 #include <vector>
+
+#include "hydra3/arena.hpp"
+#include "hydra3/config.hpp"
+#include "hydra3/kernels.cuh"
+#include "hydra3/seed.hpp"
+#include "mahcu/cuda_batch.hpp"
+#include "mahcu/state.hpp"
 
 namespace hydra3 {
 
@@ -32,7 +31,7 @@ int next_pow2_clamped(int v, int lo, int hi) {
     return std::min(p, hi);
 }
 
-void fft_inplace(std::vector<std::complex<double>> &a, bool invert) {
+void fft_inplace(std::vector<std::complex<double>>& a, bool invert) {
     const std::size_t n = a.size();
     for (std::size_t i = 1U, j = 0U; i < n; ++i) {
         std::size_t bit = n >> 1U;
@@ -45,8 +44,8 @@ void fft_inplace(std::vector<std::complex<double>> &a, bool invert) {
         }
     }
     for (std::size_t len = 2U; len <= n; len <<= 1U) {
-        const double ang = 2.0 * std::numbers::pi / static_cast<double>(len) *
-                           (invert ? 1.0 : -1.0);
+        const double ang =
+            2.0 * std::numbers::pi / static_cast<double>(len) * (invert ? 1.0 : -1.0);
         const std::complex<double> wlen(std::cos(ang), std::sin(ang));
         for (std::size_t i = 0U; i < n; i += len) {
             std::complex<double> w(1.0, 0.0);
@@ -62,15 +61,15 @@ void fft_inplace(std::vector<std::complex<double>> &a, bool invert) {
     }
     if (invert) {
         const double inv_n = 1.0 / static_cast<double>(n);
-        for (auto &x : a) {
+        for (auto& x : a) {
             x *= inv_n;
         }
     }
 }
 
-} // namespace
+}  // namespace
 
-std::pair<double, double> exact_contrast_ci_95(const std::vector<int> &rank_sums) {
+std::pair<double, double> exact_contrast_ci_95(const std::vector<int>& rank_sums) {
     const std::size_t n = rank_sums.size();
     if (n < 2U) {
         return {0.0, 0.0};
@@ -108,7 +107,7 @@ std::pair<double, double> exact_contrast_ci_95(const std::vector<int> &rank_sums
             dist.swap(next);
         }
     } else {
-        // Exact double-precision FFT convolution power p^{*n}.
+        // Exact double-precision FFT convolution raised to the nth power.
         std::size_t fft_n = 1U;
         while (fft_n < max_t + 1U) {
             fft_n <<= 1U;
@@ -118,7 +117,7 @@ std::pair<double, double> exact_contrast_ci_95(const std::vector<int> &rank_sums
             spec[k] = {p[k], 0.0};
         }
         fft_inplace(spec, false);
-        for (auto &z : spec) {
+        for (auto& z : spec) {
             z = std::pow(z, static_cast<int>(n));
         }
         fft_inplace(spec, true);
@@ -131,7 +130,7 @@ std::pair<double, double> exact_contrast_ci_95(const std::vector<int> &rank_sums
         }
         if (total > 0.0) {
             const double inv = 1.0 / total;
-            for (double &v : dist) {
+            for (double& v : dist) {
                 v *= inv;
             }
         }
@@ -159,9 +158,15 @@ std::pair<double, double> exact_contrast_ci_95(const std::vector<int> &rank_sums
     return {ci_lo, ci_hi};
 }
 
-EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &candidate,
-                               const PolicyParams &reference, PolicyRunner &runner, int blocks,
-                               std::uint64_t seed, int cohort_blocks) {
+EvalResult evaluate_paired_gpu(
+    const mahcu::Tables& tables,
+    const PolicyParams& candidate,
+    const PolicyParams& reference,
+    PolicyRunner& runner,
+    int blocks,
+    std::uint64_t seed,
+    int cohort_blocks
+) {
     if (blocks <= 0 || cohort_blocks <= 0) {
         throw std::invalid_argument("evaluate_paired_gpu requires positive blocks and cohort");
     }
@@ -173,13 +178,14 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
     const int ws_games = std::max(max_games, 16);
     const int ws_acts = std::max(max_turn_acts, 128);
     const std::size_t tok_elems =
-            static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
+        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
 
     // Allocate one reusable eval staging arena across all cohorts.
     ArenaPlanner pl;
-    const std::size_t o_tok = pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games) * tok_elems);
+    const std::size_t o_tok =
+        pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games) * tok_elems);
     const std::size_t o_desc =
-            pl.reserve<std::int8_t>(static_cast<std::size_t>(ws_acts) * kActionWidth);
+        pl.reserve<std::int8_t>(static_cast<std::size_t>(ws_acts) * kActionWidth);
     const std::size_t o_off = pl.reserve<std::uint32_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_lc = pl.reserve<std::uint8_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_slot = pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games));
@@ -195,9 +201,9 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
     const std::size_t o_r_off = pl.reserve<std::uint32_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_r_lc = pl.reserve<std::uint8_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_sub_tok =
-            pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games) * tok_elems);
+        pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games) * tok_elems);
     const std::size_t o_sub_desc =
-            pl.reserve<std::int8_t>(static_cast<std::size_t>(ws_acts) * kActionWidth);
+        pl.reserve<std::int8_t>(static_cast<std::size_t>(ws_acts) * kActionWidth);
     const std::size_t o_sub_log = pl.reserve<float>(static_cast<std::size_t>(ws_acts));
 
     GpuArena arena(pl.total_bytes(256U));
@@ -211,22 +217,22 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
     turn_arch.slot = arena.at<std::uint16_t>(o_slot);
     turn_arch.seat = arena.at<std::uint8_t>(o_seat);
     turn_arch.turn_dec_map = arena.at<std::int32_t>(o_map);
-    auto *cur = arena.at<std::uint32_t>(o_cur);
+    auto* cur = arena.at<std::uint32_t>(o_cur);
     turn_arch.d_dec_cursor = cur + 0;
     turn_arch.d_act_cursor = cur + 1;
     turn_arch.d_turn_active = cur + 2;
-    std::uint32_t *d_cand_counts = cur + 4; // [2]
-    std::uint32_t *d_ref_counts = cur + 6;  // [2]
+    std::uint32_t* d_cand_counts = cur + 4;  // [2]
+    std::uint32_t* d_ref_counts = cur + 6;  // [2]
 
-    auto *cand_ids = arena.at<std::int32_t>(o_c_ids);
-    auto *cand_off = arena.at<std::uint32_t>(o_c_off);
-    auto *cand_lc = arena.at<std::uint8_t>(o_c_lc);
-    auto *ref_ids = arena.at<std::int32_t>(o_r_ids);
-    auto *ref_off = arena.at<std::uint32_t>(o_r_off);
-    auto *ref_lc = arena.at<std::uint8_t>(o_r_lc);
-    auto *sub_tok = arena.at<std::uint16_t>(o_sub_tok);
-    auto *sub_desc = arena.at<std::int8_t>(o_sub_desc);
-    auto *sub_log = arena.at<float>(o_sub_log);
+    auto* cand_ids = arena.at<std::int32_t>(o_c_ids);
+    auto* cand_off = arena.at<std::uint32_t>(o_c_off);
+    auto* cand_lc = arena.at<std::uint8_t>(o_c_lc);
+    auto* ref_ids = arena.at<std::int32_t>(o_r_ids);
+    auto* ref_off = arena.at<std::uint32_t>(o_r_off);
+    auto* ref_lc = arena.at<std::uint8_t>(o_r_lc);
+    auto* sub_tok = arena.at<std::uint16_t>(o_sub_tok);
+    auto* sub_desc = arena.at<std::int8_t>(o_sub_desc);
+    auto* sub_log = arena.at<float>(o_sub_log);
 
     PolicyForwardWorkspace ws_cand(candidate.config(), ws_games, ws_acts, false);
     PolicyForwardWorkspace ws_ref(reference.config(), ws_games, ws_acts, false);
@@ -251,8 +257,10 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
         h_seeds.resize(static_cast<std::size_t>(games));
         for (int i = 0; i < cb; ++i) {
             const std::uint64_t wall = derive_seed(
-                    seed, "eval/wall",
-                    static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(i));
+                seed,
+                "eval/wall",
+                static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(i)
+            );
             for (int r = 0; r < 4; ++r) {
                 h_seeds[static_cast<std::size_t>(i) * 4U + static_cast<std::size_t>(r)] = wall;
             }
@@ -261,25 +269,55 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
         mahcu::CudaBatch batch(tables, ecfg, games, 0ULL);
         batch.reset_with_host_seeds(h_seeds.data());
         mahcu::DeviceViews views = batch.device_views();
-        auto *stream = static_cast<cudaStream_t>(views.stream);
-        cuda_check(cudaMemsetAsync(views.ext_actions, 0,
-                                   static_cast<std::size_t>(games) * sizeof(mahcu::i32), stream),
-                   "eval zero ext_actions");
+        auto* stream = static_cast<cudaStream_t>(views.stream);
+        cuda_check(
+            cudaMemsetAsync(
+                views.ext_actions,
+                0,
+                static_cast<std::size_t>(games) * sizeof(mahcu::i32),
+                stream
+            ),
+            "eval zero ext_actions"
+        );
 
         for (int turn = 0; turn < 4096; ++turn) {
-            kernels::launch_reset_turn_stage(turn_arch.d_dec_cursor, turn_arch.d_act_cursor,
-                                             turn_arch.d_turn_active, turn_arch.legal_count, games,
-                                             stream);
+            kernels::launch_reset_turn_stage(
+                turn_arch.d_dec_cursor,
+                turn_arch.d_act_cursor,
+                turn_arch.d_turn_active,
+                turn_arch.legal_count,
+                games,
+                stream
+            );
             batch.encode_packet_compact_async(turn_arch, stream);
             kernels::launch_eval_partition_turn(
-                    turn_arch.slot, turn_arch.seat, turn_arch.legal_count, turn_arch.d_dec_cursor,
-                    cand_ids, cand_off, cand_lc, d_cand_counts, ref_ids, ref_off, ref_lc,
-                    d_ref_counts, games, stream);
+                turn_arch.slot,
+                turn_arch.seat,
+                turn_arch.legal_count,
+                turn_arch.d_dec_cursor,
+                cand_ids,
+                cand_off,
+                cand_lc,
+                d_cand_counts,
+                ref_ids,
+                ref_off,
+                ref_lc,
+                d_ref_counts,
+                games,
+                stream
+            );
 
             std::uint32_t counts[4]{0U, 0U, 0U, 0U};
-            cuda_check(cudaMemcpyAsync(counts, d_cand_counts, sizeof(counts),
-                                       cudaMemcpyDeviceToHost, stream),
-                       "eval read counts");
+            cuda_check(
+                cudaMemcpyAsync(
+                    counts,
+                    d_cand_counts,
+                    sizeof(counts),
+                    cudaMemcpyDeviceToHost,
+                    stream
+                ),
+                "eval read counts"
+            );
             cuda_check(cudaStreamSynchronize(stream), "eval sync counts");
 
             const int n_cand = static_cast<int>(counts[0]);
@@ -290,33 +328,69 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
                 break;
             }
 
-            // Use the SAME padded bucket dimensions for both candidate and reference so
-            // cuBLASLt selects identical GEMM algorithms/split-K trees on both sides
-            // (guaranteeing bit-identical logits and exact delta == 0.0 when candidate == reference).
+            // Use the same padded bucket dimensions for the candidate and the
+            // reference, so cuBLASLt picks identical GEMM algorithms and split-K trees
+            // on both sides. When the two policies are equal, the logits are then
+            // bit-identical and the delta is exactly zero.
             const int b_buck = next_pow2_clamped(std::max(n_cand, n_ref), 16, ws_games);
             const int a_buck = next_pow2_clamped(std::max(a_cand, a_ref), 128, ws_acts);
 
-            auto run_side = [&](const PolicyParams &pol, PolicyForwardWorkspace &ws,
-                                const std::int32_t *ids, const std::uint32_t *offs,
-                                std::uint8_t *lcs, int n_sub) {
+            auto run_side = [&](const PolicyParams& pol,
+                                PolicyForwardWorkspace& ws,
+                                const std::int32_t* ids,
+                                const std::uint32_t* offs,
+                                std::uint8_t* lcs,
+                                int n_sub) {
                 if (n_sub <= 0) {
                     return;
                 }
                 if (b_buck > n_sub) {
-                    cuda_check(cudaMemsetAsync(lcs + n_sub, 0,
-                                               static_cast<std::size_t>(b_buck - n_sub), stream),
-                               "eval zero tail lc");
+                    cuda_check(
+                        cudaMemsetAsync(
+                            lcs + n_sub,
+                            0,
+                            static_cast<std::size_t>(b_buck - n_sub),
+                            stream
+                        ),
+                        "eval zero tail lc"
+                    );
                 }
-                kernels::launch_eval_gather_subset(turn_arch.tokens, turn_arch.desc_i8,
-                                                   turn_arch.offsets, ids, offs, lcs, sub_tok,
-                                                   sub_desc, n_sub, stream);
-                runner.forward_ragged_bf16(pol, ws,
-                                           reinterpret_cast<const __nv_bfloat16 *>(sub_tok),
-                                           sub_desc, offs, lcs, b_buck, a_buck, sub_log, nullptr,
-                                           stream);
-                kernels::launch_eval_argmax_scatter(sub_log, sub_desc, ids, offs, lcs,
-                                                    turn_arch.slot, views.ext_actions, n_sub,
-                                                    stream);
+                kernels::launch_eval_gather_subset(
+                    turn_arch.tokens,
+                    turn_arch.desc_i8,
+                    turn_arch.offsets,
+                    ids,
+                    offs,
+                    lcs,
+                    sub_tok,
+                    sub_desc,
+                    n_sub,
+                    stream
+                );
+                runner.forward_ragged_bf16(
+                    pol,
+                    ws,
+                    reinterpret_cast<const __nv_bfloat16*>(sub_tok),
+                    sub_desc,
+                    offs,
+                    lcs,
+                    b_buck,
+                    a_buck,
+                    sub_log,
+                    nullptr,
+                    stream
+                );
+                kernels::launch_eval_argmax_scatter(
+                    sub_log,
+                    sub_desc,
+                    ids,
+                    offs,
+                    lcs,
+                    turn_arch.slot,
+                    views.ext_actions,
+                    n_sub,
+                    stream
+                );
             };
 
             run_side(candidate, ws_cand, cand_ids, cand_off, cand_lc, n_cand);
@@ -333,8 +407,8 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
             for (int focal = 0; focal < 4; ++focal) {
                 const int lane = i * 4 + focal;
                 const int rank = static_cast<int>(
-                        h_ranks[static_cast<std::size_t>(lane) * 4U +
-                                static_cast<std::size_t>(focal)]);
+                    h_ranks[static_cast<std::size_t>(lane) * 4U + static_cast<std::size_t>(focal)]
+                );
                 rsum += rank;
                 seat_totals[static_cast<std::size_t>(focal)] += rank;
                 if (rank >= 1 && rank <= 4) {
@@ -353,11 +427,11 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
     for (int f = 0; f < 4; ++f) {
         total_rank += seat_totals[static_cast<std::size_t>(f)];
         res.rank_by_focal_seat[static_cast<std::size_t>(f)] =
-                static_cast<double>(seat_totals[static_cast<std::size_t>(f)]) /
-                static_cast<double>(blocks);
+            static_cast<double>(seat_totals[static_cast<std::size_t>(f)]) /
+            static_cast<double>(blocks);
     }
     res.candidate_mean_rank =
-            static_cast<double>(total_rank) / static_cast<double>(res.completed_hanchan);
+        static_cast<double>(total_rank) / static_cast<double>(res.completed_hanchan);
     res.placements_first_to_fourth = placements;
     double contrast_sum = 0.0;
     for (const int s : rank_sums) {
@@ -374,4 +448,4 @@ EvalResult evaluate_paired_gpu(const mahcu::Tables &tables, const PolicyParams &
     return res;
 }
 
-} // namespace hydra3
+}  // namespace hydra3

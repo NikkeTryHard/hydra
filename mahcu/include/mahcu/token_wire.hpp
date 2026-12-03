@@ -11,13 +11,13 @@
 // reads only fields already present in State.
 #pragma once
 
+#include <cstdint>
+
 #include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/meld.hpp"
 #include "mahcu/river.hpp"
 #include "mahcu/state.hpp"
-
-#include <cstdint>
 
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
@@ -26,7 +26,7 @@
 namespace mahcu {
 
 // Wire geometry (python/hydra3/model_schema.py:10-46).
-inline constexpr int kTokenWireVersion = 1;   // mahjax_tokens.py:111
+inline constexpr int kTokenWireVersion = 1;  // mahjax_tokens.py:111
 inline constexpr int kActionWireVersion = 1;  // mahjax_actions.py:64
 inline constexpr int kTokenCount = 39;
 inline constexpr int kTokenWidth = 48;
@@ -38,7 +38,7 @@ inline constexpr int kActionKindCount = 13;
 inline constexpr int kTokenTileFaces = 34;
 inline constexpr int kTokenSeatToken = 34;
 inline constexpr int kTokenMatchToken = 38;
-inline constexpr int kTokenHistoryScale = kActionHistoryLength + 1; // 201
+inline constexpr int kTokenHistoryScale = kActionHistoryLength + 1;  // 201
 
 // XLA lowers float division by a constant to multiplication by the
 // round-to-nearest float32 reciprocal.  Reproduce that lowering so the
@@ -61,7 +61,7 @@ inline constexpr int kTokenIndicatorFirst = 6;
 inline constexpr int kTokenIndicatorCount = kMaxDoraIndicators;
 inline constexpr int kTokenCopyRecordFirst = kTokenIndicatorFirst + kTokenIndicatorCount;
 inline constexpr int kTokenReservedFeature =
-        kTokenCopyRecordFirst + kTokenCopyRecords * kTokenCopyRecordWidth;
+    kTokenCopyRecordFirst + kTokenCopyRecords * kTokenCopyRecordWidth;
 
 namespace token_wire_detail {
 
@@ -153,24 +153,26 @@ MAHCU_HD inline bool is_red_tile_id(int tile) {
 }
 
 // Red-backed count of a five face in a MahJax 37-slot hand.
-MAHCU_HD inline int own_red_count(const i8 *hand37, int face) {
+MAHCU_HD inline int own_red_count(const i8* hand37, int face) {
     if (!is_five_face(face)) {
         return 0;
     }
     return static_cast<int>(hand37[34 + face / 9]);
 }
 
-MAHCU_HD inline int own_black_count(const i8 *hand37, int face) {
+MAHCU_HD inline int own_black_count(const i8* hand37, int face) {
     return (face >= 0 && face < kTileTypes) ? static_cast<int>(hand37[face]) : 0;
 }
 
-// Round-to-nearest-even float32 -> bfloat16 bit pattern.  Matches the cast
-// torch/JAX perform before a bf16 network consumes the token block.
+// Round-to-nearest-even conversion from float32 to a bfloat16 bit pattern. It
+// matches the cast that torch and JAX perform before a BF16 network consumes the
+// token block.
 MAHCU_HD inline std::uint16_t float_to_bfloat16_bits(float value) {
     union Bits {
         float f;
         std::uint32_t u;
     } conversion;
+
     conversion.f = value;
     std::uint32_t bits = conversion.u;
     if ((bits & 0x7F800000U) == 0x7F800000U) {
@@ -183,16 +185,16 @@ MAHCU_HD inline std::uint16_t float_to_bfloat16_bits(float value) {
     return static_cast<std::uint16_t>(bits >> 16);
 }
 
-MAHCU_HD inline void store_token(float *out, int index, float value) {
+MAHCU_HD inline void store_token(float* out, int index, float value) {
     out[index] = value;
 }
 
-MAHCU_HD inline void store_token(std::uint16_t *out, int index, float value) {
+MAHCU_HD inline void store_token(std::uint16_t* out, int index, float value) {
     out[index] = float_to_bfloat16_bits(value);
 }
 
 #if defined(__CUDACC__)
-MAHCU_HD inline void store_token(__nv_bfloat16 *out, int index, float value) {
+MAHCU_HD inline void store_token(__nv_bfloat16* out, int index, float value) {
     out[index] = __float2bfloat16(value);
 }
 #endif
@@ -211,7 +213,7 @@ struct PublicCopy {
 
 // Lexicographic order of pub_sort_key in mahjax_tokens.py:611-621, with the
 // candidate index as the final tie-break (the Python argmax order).
-MAHCU_HD inline bool public_copy_less(const PublicCopy &a, const PublicCopy &b) {
+MAHCU_HD inline bool public_copy_less(const PublicCopy& a, const PublicCopy& b) {
     if (a.exposure != b.exposure) {
         return a.exposure < b.exposure;
     }
@@ -242,7 +244,7 @@ MAHCU_HD inline bool public_copy_less(const PublicCopy &a, const PublicCopy &b) 
 inline constexpr int kPublicCopySlots = 4;
 
 // Insert into a sorted top-4 list.  Returns the new length.
-MAHCU_HD inline int insert_public_copy(PublicCopy *slots, int length, const PublicCopy &value) {
+MAHCU_HD inline int insert_public_copy(PublicCopy* slots, int length, const PublicCopy& value) {
     int position = 0;
     while (position < length && !public_copy_less(value, slots[position])) {
         ++position;
@@ -289,7 +291,7 @@ struct MeldInfo {
     bool drawn[4] = {};
 };
 
-MAHCU_HD inline void decode_meld(const State &state, int seat, int slot, MeldInfo &meld) {
+MAHCU_HD inline void decode_meld(const State& state, int seat, int slot, MeldInfo& meld) {
     meld.seat = seat;
     meld.slot = slot;
     const u16 word = state.players.melds[seat][slot];
@@ -331,17 +333,17 @@ MAHCU_HD inline void decode_meld(const State &state, int seat, int slot, MeldInf
     }
     meld.count = (meld.chi || meld.pon) ? 3 : (meld.kan ? 4 : 0);
     meld.contains_red = meld.target_red || meld.action == kActionPonRed ||
-                        meld.action == kActionChiLRed || meld.action == kActionChiMRed ||
-                        meld.action == kActionChiRRed || (meld.kan && is_five_face(meld.target));
+        meld.action == kActionChiLRed || meld.action == kActionChiMRed ||
+        meld.action == kActionChiRRed || (meld.kan && is_five_face(meld.target));
     for (int tile_slot = 0; tile_slot < 4; ++tile_slot) {
         if (tile_slot < meld.count) {
             const int face = meld.chi ? meld.low + tile_slot : meld.target;
             if (face >= 0 && face < kTileTypes) {
                 meld.present[tile_slot] = true;
                 meld.face[tile_slot] = face;
-                meld.called[tile_slot] =
-                        meld.chi ? (tile_slot == meld.chi_index)
-                                 : ((meld.pon || meld.open_kan || meld.kakan) && tile_slot == 0);
+                meld.called[tile_slot] = meld.chi
+                    ? (tile_slot == meld.chi_index)
+                    : ((meld.pon || meld.open_kan || meld.kakan) && tile_slot == 0);
             }
         }
         // red_slot in mahjax_tokens.py:480-492.
@@ -359,11 +361,11 @@ MAHCU_HD inline void decode_meld(const State &state, int seat, int slot, MeldInf
     }
 }
 
-MAHCU_HD inline bool action_legal(const State &state, int action) {
+MAHCU_HD inline bool action_legal(const State& state, int action) {
     return action >= 0 && action < kMaxActions && state.legal_action_mask[action] != 0;
 }
 
-MAHCU_HD inline bool any_action_legal(const State &state, int first, int last) {
+MAHCU_HD inline bool any_action_legal(const State& state, int first, int last) {
     for (int action = first; action <= last; ++action) {
         if (state.legal_action_mask[action] != 0) {
             return true;
@@ -393,14 +395,14 @@ struct EncodingContext {
     MeldInfo melds[4][kMaxMelds] = {};
 };
 
-MAHCU_HD inline void prepare_context(const State &state, EncodingContext &context) {
+MAHCU_HD inline void prepare_context(const State& state, EncodingContext& context) {
     context.actor = static_cast<int>(state.current_player);
     context.active = state.terminated == 0 && state.truncated == 0;
-    context.is_discard_node =
-            context.active && (any_action_legal(state, 0, kTileTypesWithRed - 1) ||
-                               state.legal_action_mask[kActionTsumogiri] != 0);
-    context.holds_draw = context.active &&
-                         (context.is_discard_node || state.legal_action_mask[kActionTsumo] != 0);
+    context.is_discard_node = context.active &&
+        (any_action_legal(state, 0, kTileTypesWithRed - 1) ||
+         state.legal_action_mask[kActionTsumogiri] != 0);
+    context.holds_draw =
+        context.active && (context.is_discard_node || state.legal_action_mask[kActionTsumo] != 0);
     const int last_draw = static_cast<int>(state.round.last_draw);
     context.drawn_present = context.holds_draw && last_draw >= 0 && last_draw < kTileTypesWithRed;
     context.drawn_face = context.drawn_present ? tile_face(last_draw) : -1;
@@ -430,7 +432,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
         }
         for (int seat = 0; seat < kPlayers; ++seat) {
             for (int slot = 0; slot < kMaxMelds; ++slot) {
-                const MeldInfo &meld = context.melds[seat][slot];
+                const MeldInfo& meld = context.melds[seat][slot];
                 if (!meld.empty && meld.kakan && seat == player && meld.action == action) {
                     kakan_occurrence[step] = true;
                 }
@@ -459,7 +461,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
             ++discard_seen[player];
         }
         const bool creation_event =
-                is_chi || is_pon || is_open_kan || (is_self_kan && !kakan_occurrence[step]);
+            is_chi || is_pon || is_open_kan || (is_self_kan && !kakan_occurrence[step]);
         if (creation_event && player < kPlayers) {
             const int slot = creation_seen[player];
             if (slot < kMaxMelds) {
@@ -470,7 +472,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
         if (is_self_kan) {
             for (int seat = 0; seat < kPlayers; ++seat) {
                 for (int slot = 0; slot < kMaxMelds; ++slot) {
-                    const MeldInfo &meld = context.melds[seat][slot];
+                    const MeldInfo& meld = context.melds[seat][slot];
                     if (!meld.empty && meld.kakan && seat == player && meld.action == action) {
                         const int position = step + 1;
                         if (position > context.call_raw[seat][slot]) {
@@ -487,7 +489,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
         for (int slot = 0; slot < kMaxMelds; ++slot) {
             const int kakan_position = context.call_raw[seat][slot];
             const int creation = context.creation_position[seat][slot];
-            MeldInfo &meld = context.melds[seat][slot];
+            MeldInfo& meld = context.melds[seat][slot];
             if (meld.empty) {
                 context.call_raw[seat][slot] = 0;
                 continue;
@@ -501,7 +503,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
     // (mahjax_tokens.py:482-521).
     for (int seat = 0; seat < kPlayers; ++seat) {
         for (int slot = 0; slot < kMaxMelds; ++slot) {
-            MeldInfo &meld = context.melds[seat][slot];
+            MeldInfo& meld = context.melds[seat][slot];
             if (meld.empty) {
                 continue;
             }
@@ -513,9 +515,9 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
             if (may_call && meld.src >= 0 && meld.src < kPlayers) {
                 source_abs = (seat + meld.src) % kPlayers;
                 const int target_tile = meld.target_red ? red_tile(meld.target) : meld.target;
-                const int expected_type =
-                        meld.chi ? 3 + meld.chi_index
-                                 : ((meld.pon || meld.kakan) ? 1 : (meld.open_kan ? 2 : 0));
+                const int expected_type = meld.chi
+                    ? 3 + meld.chi_index
+                    : ((meld.pon || meld.kakan) ? 1 : (meld.open_kan ? 2 : 0));
                 int best_slot = -1;
                 int best_position = 0;
                 for (int river_slot = 0; river_slot < kMaxRiverTiles; ++river_slot) {
@@ -540,7 +542,7 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
                 if (best_slot >= 0) {
                     called_exposure = best_position;
                     called_drawn =
-                            (state.players.river[source_abs][best_slot] & kRiverTsumogiriBit) != 0;
+                        (state.players.river[source_abs][best_slot] & kRiverTsumogiriBit) != 0;
                 }
             }
             for (int tile_slot = 0; tile_slot < 4; ++tile_slot) {
@@ -591,13 +593,13 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
             copy.index = candidate_index;
             copy.red = red;
             copy.drawn = drawn;
-            context.public_top_length[face] = insert_public_copy(
-                    context.public_top[face], context.public_top_length[face], copy);
+            context.public_top_length[face] =
+                insert_public_copy(context.public_top[face], context.public_top_length[face], copy);
         }
     }
     for (int seat = 0; seat < kPlayers; ++seat) {
         for (int slot = 0; slot < kMaxMelds; ++slot) {
-            const MeldInfo &meld = context.melds[seat][slot];
+            const MeldInfo& meld = context.melds[seat][slot];
             for (int tile_slot = 0; tile_slot < 4; ++tile_slot, ++candidate_index) {
                 if (!meld.present[tile_slot]) {
                     continue;
@@ -618,7 +620,10 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
                 copy.red = meld.red[tile_slot];
                 copy.drawn = meld.drawn[tile_slot];
                 context.public_top_length[face] = insert_public_copy(
-                        context.public_top[face], context.public_top_length[face], copy);
+                    context.public_top[face],
+                    context.public_top_length[face],
+                    copy
+                );
             }
         }
     }
@@ -645,12 +650,12 @@ MAHCU_HD inline void prepare_context(const State &state, EncodingContext &contex
         copy.red = context.indicator_red[index];
         copy.drawn = false;
         context.public_top_length[face] =
-                insert_public_copy(context.public_top[face], context.public_top_length[face], copy);
+            insert_public_copy(context.public_top[face], context.public_top_length[face], copy);
     }
 }
 
 template <typename Out>
-MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
+MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
     EncodingContext context;
     prepare_context(state, context);
 
@@ -658,7 +663,7 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
     for (int face = 0; face < kTileTypes; ++face) {
         const int hand_count = static_cast<int>(state.players.hand[actor][face]);
         const bool own_red =
-                is_five_face(face) && state.players.hand_with_red[actor][34 + face / 9] > 0;
+            is_five_face(face) && state.players.hand_with_red[actor][34 + face / 9] > 0;
         const bool is_drawn_face = context.drawn_present && context.drawn_face == face;
         const int held = hand_count < 4 ? hand_count : 4;
 
@@ -671,7 +676,7 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
         store_token(out, base + 5, static_cast<float>(context.public_red_count[face]));
         for (int index = 0; index < kMaxDoraIndicators; ++index) {
             const bool visible =
-                    context.indicator_present[index] && context.indicator_face[index] == face;
+                context.indicator_present[index] && context.indicator_face[index] == face;
             store_token(out, base + kTokenIndicatorFirst + index, visible ? 1.0F : 0.0F);
         }
 
@@ -682,11 +687,10 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
                 const bool own_drawn = is_drawn_face && record == (held - 1);
                 const int origin = own_drawn ? 2 : 1;
                 const bool has_concealed_red =
-                        own_red &&
-                        (is_drawn_face ? (!context.drawn_red && held >= 2) : (held >= 1));
+                    own_red && (is_drawn_face ? (!context.drawn_red && held >= 2) : (held >= 1));
                 const int concealed_red_slot = is_drawn_face ? (held - 2) : (held - 1);
                 const bool red = (own_drawn && own_red && context.drawn_red) ||
-                                 (has_concealed_red && record == concealed_red_slot);
+                    (has_concealed_red && record == concealed_red_slot);
                 store_token(out, offset + 0, 1.0F);
                 store_token(out, offset + 1, static_cast<float>(origin));
                 store_token(out, offset + 2, 0.0F);
@@ -700,21 +704,25 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
             }
             const int public_index = record - held;
             if (public_index < context.public_top_length[face]) {
-                const PublicCopy &copy = context.public_top[face][public_index];
+                const PublicCopy& copy = context.public_top[face][public_index];
                 const int owner =
-                        copy.owner_abs < kPlayers ? mod4(copy.owner_abs - actor) : kAbsentSeat;
+                    copy.owner_abs < kPlayers ? mod4(copy.owner_abs - actor) : kAbsentSeat;
                 const int source =
-                        copy.source_abs < kPlayers ? mod4(copy.source_abs - actor) : kAbsentSeat;
+                    copy.source_abs < kPlayers ? mod4(copy.source_abs - actor) : kAbsentSeat;
                 store_token(out, offset + 0, 1.0F);
                 store_token(out, offset + 1, static_cast<float>(copy.origin));
                 store_token(out, offset + 2, static_cast<float>(owner));
                 store_token(out, offset + 3, static_cast<float>(source));
-                store_token(out, offset + 4,
-                            copy.exposure > 0 ? static_cast<float>(copy.exposure) * kInvHistoryScale
-                                              : 0.0F);
-                store_token(out, offset + 5,
-                            copy.call > 0 ? static_cast<float>(copy.call) * kInvHistoryScale
-                                          : 0.0F);
+                store_token(
+                    out,
+                    offset + 4,
+                    copy.exposure > 0 ? static_cast<float>(copy.exposure) * kInvHistoryScale : 0.0F
+                );
+                store_token(
+                    out,
+                    offset + 5,
+                    copy.call > 0 ? static_cast<float>(copy.call) * kInvHistoryScale : 0.0F
+                );
                 store_token(out, offset + 6, copy.red ? 1.0F : 0.0F);
                 store_token(out, offset + 7, copy.drawn ? 1.0F : 0.0F);
                 store_token(out, offset + 8, static_cast<float>(copy.kind));
@@ -765,8 +773,8 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
     const int round_index = static_cast<int>(state.round.round);
     const int round_wind = round_index / 4;
     const int dealer = static_cast<int>(state.round.dealer);
-    const bool furiten = state.players.furiten_by_discard[actor] != 0 ||
-                         state.players.furiten_by_pass[actor] != 0;
+    const bool furiten =
+        state.players.furiten_by_discard[actor] != 0 || state.players.furiten_by_pass[actor] != 0;
     const int furiten_ordinal = furiten ? (state.players.riichi[actor] != 0 ? 2 : 1) : 0;
     for (int relative = 0; relative < kPlayers; ++relative) {
         const int seat = (actor + relative) % kPlayers;
@@ -790,34 +798,47 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
         store_token(out, base + 6, static_cast<float>(riichi_state) * kInvTwo);
         store_token(out, base + 7, static_cast<float>(state.players.ippatsu[seat]));
         store_token(out, base + 8, static_cast<float>(state.players.meld_counts[seat]) * kInvFour);
-        store_token(out, base + 9,
-                    last_public_raw > 0 ? static_cast<float>(last_public_raw) * kInvHistoryScale
-                                        : 0.0F);
-        store_token(out, base + 10,
-                    last_discard_raw > 0 ? static_cast<float>(last_discard_raw) * kInvHistoryScale
-                                         : 0.0F);
-        store_token(out, base + 11,
-                    last_call_raw > 0 ? static_cast<float>(last_call_raw) * kInvHistoryScale
-                                      : 0.0F);
-        store_token(out, base + 12,
-                    last_riichi_raw > 0 ? static_cast<float>(last_riichi_raw) * kInvHistoryScale
-                                        : 0.0F);
+        store_token(
+            out,
+            base + 9,
+            last_public_raw > 0 ? static_cast<float>(last_public_raw) * kInvHistoryScale : 0.0F
+        );
+        store_token(
+            out,
+            base + 10,
+            last_discard_raw > 0 ? static_cast<float>(last_discard_raw) * kInvHistoryScale : 0.0F
+        );
+        store_token(
+            out,
+            base + 11,
+            last_call_raw > 0 ? static_cast<float>(last_call_raw) * kInvHistoryScale : 0.0F
+        );
+        store_token(
+            out,
+            base + 12,
+            last_riichi_raw > 0 ? static_cast<float>(last_riichi_raw) * kInvHistoryScale : 0.0F
+        );
         store_token(out, base + 13, 0.0F);
         store_token(out, base + 14, state.current_player == seat ? 1.0F : 0.0F);
-        store_token(out, base + 15,
-                    relative == 0 ? static_cast<float>(furiten_ordinal) * kInvThree : 0.0F);
+        store_token(
+            out,
+            base + 15,
+            relative == 0 ? static_cast<float>(furiten_ordinal) * kInvThree : 0.0F
+        );
         const bool is_self = relative == 0;
         const bool can_tsumo =
-                is_self && context.active && state.legal_action_mask[kActionTsumo] != 0;
+            is_self && context.active && state.legal_action_mask[kActionTsumo] != 0;
         const bool can_riichi =
-                is_self && context.active && state.legal_action_mask[kActionRiichi] != 0;
+            is_self && context.active && state.legal_action_mask[kActionRiichi] != 0;
         store_token(out, base + 16, can_tsumo ? 1.0F : 0.0F);
         store_token(out, base + 17, can_riichi ? 1.0F : 0.0F);
         store_token(out, base + 18, static_cast<float>(mod4(dealer - seat)) * kInvThree);
-        store_token(out, base + 19,
-                    static_cast<float>(
-                            mod4(static_cast<int>(state.round.seat_wind[seat]) - round_wind)) *
-                            kInvThree);
+        store_token(
+            out,
+            base + 19,
+            static_cast<float>(mod4(static_cast<int>(state.round.seat_wind[seat]) - round_wind)) *
+                kInvThree
+        );
         for (int column = 20; column < kTokenWidth; ++column) {
             store_token(out, base + column, 0.0F);
         }
@@ -826,7 +847,7 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
     // Match row 38 (mahjax_tokens.py:724-773).
     const int match_base = kTokenMatchToken * kTokenWidth;
     const int live_wall_raw =
-            state.round.next_deck_ix - static_cast<int>(state.round.last_deck_ix) + 1;
+        state.round.next_deck_ix - static_cast<int>(state.round.last_deck_ix) + 1;
     const int live_wall = live_wall_raw > 0 ? live_wall_raw : 0;
     int kan_count = 0;
     for (int seat = 0; seat < kPlayers; ++seat) {
@@ -854,8 +875,11 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
     }
     store_token(out, match_base + 0, 1.0F);
     store_token(out, match_base + 1, static_cast<float>(round_wind) * kInvThree);
-    store_token(out, match_base + 2,
-                static_cast<float>((round_index % 4 + 4) % 4 + 1) * kInvSixteen);
+    store_token(
+        out,
+        match_base + 2,
+        static_cast<float>((round_index % 4 + 4) % 4 + 1) * kInvSixteen
+    );
     store_token(out, match_base + 3, static_cast<float>(state.round.honba) * kInvEight);
     store_token(out, match_base + 4, static_cast<float>(state.round.kyotaku) * kInvFour);
     store_token(out, match_base + 5, static_cast<float>(mod4(dealer - actor)) * kInvThree);
@@ -868,43 +892,45 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State &state, Out *out) {
     store_token(out, match_base + 12, static_cast<float>(score_max - score_min) * kScoreScale);
     store_token(out, match_base + 13, static_cast<float>(state.round.score[actor]) * kScoreScale);
     store_token(out, match_base + 14, static_cast<float>(rank[actor] - 1) * kInvThree);
-    store_token(out, match_base + 15,
-                static_cast<float>(mod4(static_cast<int>(state.current_player) - actor)) *
-                        kInvThree);
+    store_token(
+        out,
+        match_base + 15,
+        static_cast<float>(mod4(static_cast<int>(state.current_player) - actor)) * kInvThree
+    );
     for (int column = 16; column < kTokenWidth; ++column) {
         store_token(out, match_base + column, 0.0F);
     }
 }
 
-} // namespace token_wire_detail
+}  // namespace token_wire_detail
 
 // Writes exactly 39*48 row-major float32 values.  Every element is written.
-MAHCU_HD inline void encode_actor_tokens(const State &state, float *out) {
+MAHCU_HD inline void encode_actor_tokens(const State& state, float* out) {
     token_wire_detail::encode_actor_tokens_impl(state, out);
 }
 
 // Writes exactly 39*48 bfloat16 values as host-readable bit patterns.
-MAHCU_HD inline void encode_actor_tokens_bf16(const State &state, std::uint16_t *out) {
+MAHCU_HD inline void encode_actor_tokens_bf16(const State& state, std::uint16_t* out) {
     token_wire_detail::encode_actor_tokens_impl(state, out);
 }
 
 #if defined(__CUDACC__)
 // Device-native bfloat16 variant.  Same values as the bit-pattern writer.
-MAHCU_HD inline void encode_actor_tokens_bf16(const State &state, __nv_bfloat16 *out) {
+MAHCU_HD inline void encode_actor_tokens_bf16(const State& state, __nv_bfloat16* out) {
     token_wire_detail::encode_actor_tokens_impl(state, out);
 }
 #endif
 
 // Writes exactly 87*16 row-major int32 descriptors.  Illegal actions are
 // entirely -1, matching mahjax_actions.py:363-379.
-MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t *out) {
+MAHCU_HD inline void encode_action_descriptors(const State& state, std::int32_t* out) {
     using namespace token_wire_detail;
     for (int index = 0; index < kActionDescriptorInts; ++index) {
         out[index] = -1;
     }
 
     const int actor = static_cast<int>(state.current_player);
-    const i8 *hand = state.players.hand_with_red[actor];
+    const i8* hand = state.players.hand_with_red[actor];
     const int target = static_cast<int>(state.round.target);
     const int last_player = static_cast<int>(state.round.last_player);
     const int last_draw = static_cast<int>(state.round.last_draw);
@@ -929,15 +955,15 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         const bool discard_valid = last_player >= 0 && discard_count > 0 && discard != kEmptyRiver;
         offered_drawn = (discard_valid && (discard & kRiverTsumogiriBit) != 0 &&
                          (discard & kRiverRiichiBit) == 0)
-                                ? 1
-                                : 0;
+            ? 1
+            : 0;
     }
 
     for (int action = 0; action < kActionDescriptorCount; ++action) {
         if (!action_legal(state, action)) {
             continue;
         }
-        std::int32_t *row = out + action * kActionDescriptorWidth;
+        std::int32_t* row = out + action * kActionDescriptorWidth;
         const bool hand_discard = action < kTileTypesWithRed;
         const bool tsumogiri = action == kActionTsumogiri;
         const bool self_kan = action >= kTileTypesWithRed && action < kActionTsumogiri;
@@ -954,7 +980,7 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         const bool discard_family = hand_discard || tsumogiri;
 
         const bool has_pon =
-                kan_face >= 0 && kan_face < kTileTypes && state.players.pon[actor][kan_face] > 0;
+            kan_face >= 0 && kan_face < kTileTypes && state.players.pon[actor][kan_face] > 0;
         const int kan_kind = has_pon ? kKindKakan : kKindAnkan;
         int kind = kKindAcceptAbortiveDraw;
         if (kyuushu) {
@@ -1012,7 +1038,7 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         const int primary_face = tile_face(primary);
 
         const bool kakan_red = is_five_face(kan_face) && own_red_count(hand, kan_face) > 0 &&
-                               own_black_count(hand, kan_face) == 0;
+            own_black_count(hand, kan_face) == 0;
         int primary_red = 0;
         if (hand_discard) {
             primary_red = is_red_tile_id(action) ? 1 : 0;
@@ -1031,19 +1057,19 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         }
 
         const int chi_slot =
-                action >= kActionChiL && action <= kActionChiRRed ? action - kActionChiL : 0;
+            action >= kActionChiL && action <= kActionChiRRed ? action - kActionChiL : 0;
         const bool chi_red_action =
-                action == kActionChiLRed || action == kActionChiMRed || action == kActionChiRRed;
+            action == kActionChiLRed || action == kActionChiMRed || action == kActionChiRRed;
         const int chi_first = target_face + chi_first_offset(chi_slot);
         const int chi_second = target_face + chi_second_offset(chi_slot);
         const bool chi_red_first =
-                chi_red_action && is_five_face(chi_first) && own_red_count(hand, chi_first) > 0;
+            chi_red_action && is_five_face(chi_first) && own_red_count(hand, chi_first) > 0;
         const bool chi_red_second =
-                chi_red_action && is_five_face(chi_second) && own_red_count(hand, chi_second) > 0;
+            chi_red_action && is_five_face(chi_second) && own_red_count(hand, chi_second) > 0;
         const bool pon_red = action == kActionPonRed && is_five_face(target_face) &&
-                             own_red_count(hand, target_face) > 0;
+            own_red_count(hand, target_face) > 0;
         const bool open_kan_red =
-                is_five_face(target_face) && !target_red && own_red_count(hand, target_face) > 0;
+            is_five_face(target_face) && !target_red && own_red_count(hand, target_face) > 0;
         const bool ankan_red = is_five_face(kan_face) && own_red_count(hand, kan_face) > 0;
 
         int removal0 = -1;
@@ -1112,7 +1138,7 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         }
 
         const int from_draw =
-                tsumogiri ? 1 : (claim ? ((ron && kan_declared) ? 0 : offered_drawn) : 0);
+            tsumogiri ? 1 : (claim ? ((ron && kan_declared) ? 0 : offered_drawn) : 0);
 
         row[kActionId] = action;
         row[kActionKind] = kind;
@@ -1130,10 +1156,10 @@ MAHCU_HD inline void encode_action_descriptors(const State &state, std::int32_t 
         row[kActionRemovalRedFirst + 2] = 0;
         row[kActionRemovalRedFirst + 3] = 0;
         row[kActionClaimIntent] =
-                (kind == kKindChi || kind == kKindPon || kind == kKindDaiminkan || kind == kKindRon)
-                        ? 1
-                        : 0;
+            (kind == kKindChi || kind == kKindPon || kind == kKindDaiminkan || kind == kKindRon)
+            ? 1
+            : 0;
     }
 }
 
-} // namespace mahcu
+}  // namespace mahcu

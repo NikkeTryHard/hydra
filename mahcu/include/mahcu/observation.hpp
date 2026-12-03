@@ -46,7 +46,7 @@ struct Observation {
 };
 
 // A 34-face count vector in the 37-face layout the hand helpers expect.
-MAHCU_HD inline void counts34_to_hand37(const i32 *counts, i8 *hand37) {
+MAHCU_HD inline void counts34_to_hand37(const i32* counts, i8* hand37) {
     for (int face = 0; face < kTileTypesWithRed; ++face) {
         hand37[face] = 0;
     }
@@ -55,11 +55,15 @@ MAHCU_HD inline void counts34_to_hand37(const i32 *counts, i8 *hand37) {
     }
 }
 
-MAHCU_HD inline void observe(const Tables &tables, const State &state, Observation &out) {
+MAHCU_HD inline void observe(const Tables& tables, const State& state, Observation& out) {
     out = Observation{};
     const int current = state.current_player;
-    const int order[kPlayers] = {(current + 0) % kPlayers, (current + 1) % kPlayers,
-                                 (current + 2) % kPlayers, (current + 3) % kPlayers};
+    const int order[kPlayers] = {
+        (current + 0) % kPlayers,
+        (current + 1) % kPlayers,
+        (current + 2) % kPlayers,
+        (current + 3) % kPlayers
+    };
 
     for (int type = 0; type < kTileTypes; ++type) {
         out.hand[type] = state.players.hand[current][type];
@@ -68,20 +72,23 @@ MAHCU_HD inline void observe(const Tables &tables, const State &state, Observati
     out.is_red[13] = state.players.hand_with_red[current][35] > 0 ? 1 : 0;
     out.is_red[22] = state.players.hand_with_red[current][36] > 0 ? 1 : 0;
 
-    const bool is_discard_node =
-            !state.terminated && (mask_any(state.legal_action_mask, 0, kTileTypesWithRed - 1) ||
-                                  state.legal_action_mask[kActionTsumogiri] != 0);
+    const bool is_discard_node = !state.terminated &&
+        (mask_any(state.legal_action_mask, 0, kTileTypesWithRed - 1) ||
+         state.legal_action_mask[kActionTsumogiri] != 0);
     out.is_discard_node = is_discard_node ? 1 : 0;
 
     const bool holds_draw =
-            !state.terminated && (is_discard_node || state.legal_action_mask[kActionTsumo] != 0);
+        !state.terminated && (is_discard_node || state.legal_action_mask[kActionTsumo] != 0);
     out.last_draw = holds_draw ? state.round.last_draw : static_cast<i8>(-1);
 
     i32 counts[kTileTypes];
     hand_to_34(state.players.hand_with_red[current], counts);
     out.shanten_count = static_cast<i8>(shanten_number(tables, counts));
-    shanten_detailed_discard(tables, state.players.hand_with_red[current],
-                             &out.discard_shanten[0][0]);
+    shanten_detailed_discard(
+        tables,
+        state.players.hand_with_red[current],
+        &out.discard_shanten[0][0]
+    );
 
     for (int type = 0; type < kTileTypes; ++type) {
         out.can_win[type] = state.players.can_win[current][type];
@@ -190,10 +197,9 @@ MAHCU_HD inline void observe(const Tables &tables, const State &state, Observati
     }
 
     out.target = state.round.target;
-    out.last_player =
-            state.round.last_player >= 0
-                    ? static_cast<i8>((state.round.last_player - current + kPlayers) % kPlayers)
-                    : static_cast<i8>(-1);
+    out.last_player = state.round.last_player >= 0
+        ? static_cast<i8>((state.round.last_player - current + kPlayers) % kPlayers)
+        : static_cast<i8>(-1);
 }
 
-} // namespace mahcu
+}  // namespace mahcu

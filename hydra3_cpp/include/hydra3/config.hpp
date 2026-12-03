@@ -31,7 +31,9 @@ struct ModelConfig {
     int ff = 384;
     ScorerKind scorer = ScorerKind::Edit;
 
-    [[nodiscard]] int head_dim() const { return width / heads; }
+    [[nodiscard]] int head_dim() const {
+        return width / heads;
+    }
 
     void validate() const {
         if (width <= 0 || depth <= 0 || heads <= 0 || ff <= 0) {
@@ -58,4 +60,4 @@ struct ModelConfig {
     }
 };
 
-} // namespace hydra3
+}  // namespace hydra3

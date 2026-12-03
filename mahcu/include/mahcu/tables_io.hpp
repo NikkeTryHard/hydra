@@ -2,10 +2,10 @@
 // pointer bundle in tables.hpp; keep the STL out of that header.
 #pragma once
 
-#include "mahcu/tables.hpp"
-
 #include <string>
 #include <vector>
+
+#include "mahcu/tables.hpp"
 
 namespace mahcu {
 
@@ -18,6 +18,6 @@ struct TableSet {
 };
 
 // Reads the three .bin files produced by tools/prepare_tables.py.
-bool load_tables(const std::string &directory, TableSet &set, std::string &error);
+bool load_tables(const std::string& directory, TableSet& set, std::string& error);
 
-} // namespace mahcu
+}  // namespace mahcu

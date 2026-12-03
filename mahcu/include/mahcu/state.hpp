@@ -7,13 +7,13 @@
 // instance per game in device memory and the host reference uses the same type.
 #pragma once
 
+#include <cstring>
+#include <type_traits>
+
 #include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/meld.hpp"
 #include "mahcu/river.hpp"
-
-#include <cstring>
-#include <type_traits>
 
 namespace mahcu {
 
@@ -95,20 +95,25 @@ struct State {
 
 // The values MahJax's dataclass defaults give a freshly constructed state.
 // _carry_over relies on them: every field it does not copy must revert here.
-MAHCU_HD inline void reset_state(State &state) {
-    // `state = State{}` materializes a 2,256 B stack temporary before copying it
-    // back. A plain zero fill plus the three non-zero default initializers is
-    // bit-for-bit identical and never leaves the state in registers or local
-    // memory. Every other field in State/PlayerState/RoundState defaults to 0;
-    // round_limit, next_deck_ix and last_deck_ix are restored at the bottom.
-    static_assert(std::is_trivially_copyable_v<PlayerState>,
-                  "PlayerState must be trivially copyable");
-    static_assert(std::is_trivially_copyable_v<RoundState>,
-                  "RoundState must be trivially copyable");
+MAHCU_HD inline void reset_state(State& state) {
+    // Assigning State{} would build a 2,256-byte stack temporary before copying
+    // it back. A plain zero fill plus the three nonzero default initializers is
+    // bit-for-bit identical and never puts the state in registers or local
+    // memory. Every other field in State, PlayerState, and RoundState defaults
+    // to 0; round_limit, next_deck_ix, and last_deck_ix are restored at the
+    // bottom.
+    static_assert(
+        std::is_trivially_copyable_v<PlayerState>,
+        "PlayerState must be trivially copyable"
+    );
+    static_assert(
+        std::is_trivially_copyable_v<RoundState>,
+        "RoundState must be trivially copyable"
+    );
     state.current_player = 0;
     std::memset(state.legal_action_mask, 0, sizeof(state.legal_action_mask));
-    std::memset(static_cast<void *>(&state.players), 0, sizeof(state.players));
-    std::memset(static_cast<void *>(&state.round), 0, sizeof(state.round));
+    std::memset(static_cast<void*>(&state.players), 0, sizeof(state.players));
+    std::memset(static_cast<void*>(&state.round), 0, sizeof(state.round));
     state.step_count = 0;
     for (int player = 0; player < kPlayers; ++player) {
         state.rewards[player] = 0.0F;
@@ -151,11 +156,11 @@ MAHCU_HD inline void reset_state(State &state) {
     state.round.last_deck_ix = kDeadWallTiles;
 }
 
-MAHCU_HD inline bool is_furiten(const PlayerState &players, int player) {
+MAHCU_HD inline bool is_furiten(const PlayerState& players, int player) {
     return players.furiten_by_discard[player] != 0 || players.furiten_by_pass[player] != 0;
 }
 
-MAHCU_HD inline bool kan_limit_reached(const State &state) {
+MAHCU_HD inline bool kan_limit_reached(const State& state) {
     int total = 0;
     for (int player = 0; player < kPlayers; ++player) {
         total += state.players.n_kan[player];
@@ -163,11 +168,11 @@ MAHCU_HD inline bool kan_limit_reached(const State &state) {
     return total >= kMaxKansPerRound;
 }
 
-MAHCU_HD inline bool live_wall_is_empty(const State &state) {
+MAHCU_HD inline bool live_wall_is_empty(const State& state) {
     return state.round.next_deck_ix < state.round.last_deck_ix;
 }
 
-MAHCU_HD inline bool is_four_kan_draw(const State &state) {
+MAHCU_HD inline bool is_four_kan_draw(const State& state) {
     if (!kan_limit_reached(state)) {
         return false;
     }
@@ -188,7 +193,7 @@ MAHCU_HD inline int seats_after(int player, int reference) {
 
 // Rank order used at game end: score descending, ties by the wind the player
 // started with. MahJax uses a stable lexsort of (init_wind, -score).
-MAHCU_HD inline void rank_order(const RoundState &round, int *order) {
+MAHCU_HD inline void rank_order(const RoundState& round, int* order) {
     for (int player = 0; player < kPlayers; ++player) {
         order[player] = player;
     }
@@ -198,8 +203,8 @@ MAHCU_HD inline void rank_order(const RoundState &round, int *order) {
         while (j >= 0) {
             const int prior = order[j];
             const bool before = round.score[key] > round.score[prior] ||
-                                (round.score[key] == round.score[prior] &&
-                                 round.init_wind[key] < round.init_wind[prior]);
+                (round.score[key] == round.score[prior] &&
+                 round.init_wind[key] < round.init_wind[prior]);
             if (!before) {
                 break;
             }
@@ -211,7 +216,7 @@ MAHCU_HD inline void rank_order(const RoundState &round, int *order) {
 }
 
 // Raw score plus uma; the riichi sticks go to the top-ranked player.
-MAHCU_HD inline void final_score(const RoundState &round, i32 *out) {
+MAHCU_HD inline void final_score(const RoundState& round, i32* out) {
     int order[kPlayers];
     rank_order(round, order);
     for (int player = 0; player < kPlayers; ++player) {
@@ -223,4 +228,4 @@ MAHCU_HD inline void final_score(const RoundState &round, i32 *out) {
     out[order[0]] += kRiichiBetScore * round.kyotaku;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

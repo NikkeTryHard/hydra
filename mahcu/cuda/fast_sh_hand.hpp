@@ -1,11 +1,11 @@
 // Transposed shared-memory hand column shared by the hot and yaku kernels.
 //
-// The 16 packed hand words per game (`4 suits/honors x 4 players`) live in
-// `sh_h[16][kShHandThreads]`: for any per-thread player `p` and group `g`,
-// thread `t` hits bank `((g*4 + p) * kShHandThreads + t) % 32 == t % 32`, so
-// every access is bank-conflict-free even under full warp divergence. Both
-// users run one game per thread and never read another thread's column, which
-// is why the helpers take the array by reference instead of a pointer.
+// The 16 packed hand words per game (four groups by four players) live in
+// sh_h[16][kShHandThreads]. For a per-thread player p and group g, thread t
+// always hits bank t mod 32, so every access is bank-conflict-free, even under
+// full warp divergence. Both users run one game per thread and never read
+// another thread's column, which is why the helpers take the array by reference
+// instead of as a pointer.
 #pragma once
 
 #include "fast_hand.hpp"
@@ -15,8 +15,8 @@ namespace mahcu::fast {
 // Threads per block for every kernel that owns one shared hand column each.
 inline constexpr int kShHandThreads = 64;
 
-__device__ __forceinline__ u32 sh_folded_count(const u32 sh_h[16][kShHandThreads], int p, int tid,
-                                               int type) {
+__device__ __forceinline__ u32
+sh_folded_count(const u32 sh_h[16][kShHandThreads], int p, int tid, int type) {
     const int g = fast_tile_group(type);
     const int idx = type - g * 9;
     return (sh_h[g * 4 + p][tid] >> static_cast<u32>(idx * 3)) & 7U;
@@ -24,8 +24,8 @@ __device__ __forceinline__ u32 sh_folded_count(const u32 sh_h[16][kShHandThreads
 
 // Red-aware face count: a five's black count (red copy subtracted), and a
 // red face's own 0/1 flag.
-__device__ __forceinline__ u32 sh_face_count(const u32 sh_h[16][kShHandThreads], int p, int tid,
-                                             int face) {
+__device__ __forceinline__ u32
+sh_face_count(const u32 sh_h[16][kShHandThreads], int p, int tid, int face) {
     if (face >= kTileTypes) {
         return (sh_h[12 + p][tid] >> static_cast<u32>(21 + (face - kTileTypes))) & 1U;
     }
@@ -37,8 +37,13 @@ __device__ __forceinline__ u32 sh_face_count(const u32 sh_h[16][kShHandThreads],
     return folded;
 }
 
-__device__ __forceinline__ void sh_add_face(u32 sh_h[16][kShHandThreads], int p, int tid,
-                                            int face, int amount) {
+__device__ __forceinline__ void sh_add_face(
+    u32 sh_h[16][kShHandThreads],
+    int p,
+    int tid,
+    int face,
+    int amount
+) {
     const int type = fast_tile_type(face);
     const int g = fast_tile_group(type);
     const int idx = type - g * 9;
@@ -50,8 +55,13 @@ __device__ __forceinline__ void sh_add_face(u32 sh_h[16][kShHandThreads], int p,
     }
 }
 
-__device__ __forceinline__ void sh_sub_face(u32 sh_h[16][kShHandThreads], int p, int tid,
-                                            int face, int amount) {
+__device__ __forceinline__ void sh_sub_face(
+    u32 sh_h[16][kShHandThreads],
+    int p,
+    int tid,
+    int face,
+    int amount
+) {
     const int type = fast_tile_type(face);
     const int g = fast_tile_group(type);
     const int idx = type - g * 9;
@@ -65,12 +75,17 @@ __device__ __forceinline__ void sh_sub_face(u32 sh_h[16][kShHandThreads], int p,
 
 // Mirrors mask.hpp `mask_for_chi`: a chi is only offered when the resulting
 // hand still has a legal discard after the kuikae restriction.
-__device__ __forceinline__ bool chi_has_legal_discard(const u32 sh_h[16][kShHandThreads], int p,
-                                                      int tid, int suit, int rank, int idx) {
+__device__ __forceinline__ bool chi_has_legal_discard(
+    const u32 sh_h[16][kShHandThreads],
+    int p,
+    int tid,
+    int suit,
+    int rank,
+    int idx
+) {
     const u32 other_sum = ((suit != 0) ? (sh_h[p][tid] >> 27U) : 0U) +
-                          ((suit != 1) ? (sh_h[4 + p][tid] >> 27U) : 0U) +
-                          ((suit != 2) ? (sh_h[8 + p][tid] >> 27U) : 0U) +
-                          (sh_h[12 + p][tid] & 0x001FFFFFU);
+        ((suit != 1) ? (sh_h[4 + p][tid] >> 27U) : 0U) +
+        ((suit != 2) ? (sh_h[8 + p][tid] >> 27U) : 0U) + (sh_h[12 + p][tid] & 0x001FFFFFU);
     if (other_sum != 0U) {
         return true;
     }
@@ -93,13 +108,13 @@ __device__ __forceinline__ bool chi_has_legal_discard(const u32 sh_h[16][kShHand
 }
 
 // The chi bits a player may claim on `tile`, exactly as `mask_for_chi` yields.
-__device__ __forceinline__ u32 compute_chi_claims(const u32 sh_h[16][kShHandThreads], int p,
-                                                  int tid, int suit, int rank) {
+__device__ __forceinline__ u32
+compute_chi_claims(const u32 sh_h[16][kShHandThreads], int p, int tid, int suit, int rank) {
     const u32 w = sh_h[suit * 4 + p][tid];
     const u32 has_red = (sh_h[12 + p][tid] >> static_cast<u32>(21 + suit)) & 1U;
 
     u32 mask = 0U;
-    #pragma unroll 1
+#pragma unroll 1
     for (int idx = 0; idx < 3; ++idx) {
         const int start = rank - idx;
         if (start < 0 || start > 6) {
@@ -140,7 +155,7 @@ __device__ __forceinline__ int claim_priority(u32 c) {
     return -1;
 }
 
-__device__ __forceinline__ bool find_next_meld(u32 claim_lo, u32 claim_hi, int &best_p) {
+__device__ __forceinline__ bool find_next_meld(u32 claim_lo, u32 claim_hi, int& best_p) {
     int best_prio = -1;
     best_p = 0;
     for (int p = 0; p < 4; ++p) {
@@ -153,4 +168,4 @@ __device__ __forceinline__ bool find_next_meld(u32 claim_lo, u32 claim_hi, int &
     return best_prio >= 0;
 }
 
-} // namespace mahcu::fast
+}  // namespace mahcu::fast

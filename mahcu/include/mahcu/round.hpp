@@ -24,10 +24,12 @@ struct PreparedRound {
 // Turn a shuffled wall of physical ids (0..135) into faces, then deal. The
 // caller supplies the permutation; this keeps the rule engine independent of
 // the random number generator.
-MAHCU_HD MAHCU_HD inline void prepare_round_assets_from_faces(const Tables &tables,
-                                                              const RuleConfig &config,
-                                                              const i8 *faces,
-                                                              PreparedRound &prepared) {
+MAHCU_HD MAHCU_HD inline void prepare_round_assets_from_faces(
+    const Tables& tables,
+    const RuleConfig& config,
+    const i8* faces,
+    PreparedRound& prepared
+) {
     for (int index = 0; index < kPhysicalTiles; ++index) {
         int tile = faces[index];
         if (!config.use_red_fives) {
@@ -58,8 +60,12 @@ MAHCU_HD MAHCU_HD inline void prepare_round_assets_from_faces(const Tables &tabl
     }
 }
 
-MAHCU_HD inline void prepare_round_assets(const Tables &tables, const RuleConfig &config,
-                                          const u8 *physical_ids, PreparedRound &prepared) {
+MAHCU_HD inline void prepare_round_assets(
+    const Tables& tables,
+    const RuleConfig& config,
+    const u8* physical_ids,
+    PreparedRound& prepared
+) {
     for (int index = 0; index < kPhysicalTiles; ++index) {
         int tile = tile_from_id(physical_ids[index]);
         if (!config.use_red_fives) {
@@ -91,26 +97,26 @@ MAHCU_HD inline void prepare_round_assets(const Tables &tables, const RuleConfig
     }
 }
 
-MAHCU_HD inline void set_hand34(PlayerState &players, int player) {
+MAHCU_HD inline void set_hand34(PlayerState& players, int player) {
     for (int type = 0; type < kTileTypes; ++type) {
         players.hand[player][type] = players.hand_with_red[player][type];
     }
     players.hand[player][4] =
-            static_cast<i8>(players.hand[player][4] + players.hand_with_red[player][34]);
+        static_cast<i8>(players.hand[player][4] + players.hand_with_red[player][34]);
     players.hand[player][13] =
-            static_cast<i8>(players.hand[player][13] + players.hand_with_red[player][35]);
+        static_cast<i8>(players.hand[player][13] + players.hand_with_red[player][35]);
     players.hand[player][22] =
-            static_cast<i8>(players.hand[player][22] + players.hand_with_red[player][36]);
+        static_cast<i8>(players.hand[player][22] + players.hand_with_red[player][36]);
 }
 
-MAHCU_HD inline void set_player_hand(PlayerState &players, int player, const i8 *hand_with_red) {
+MAHCU_HD inline void set_player_hand(PlayerState& players, int player, const i8* hand_with_red) {
     for (int face = 0; face < kTileTypesWithRed; ++face) {
         players.hand_with_red[player][face] = hand_with_red[face];
     }
     set_hand34(players, player);
 }
 
-MAHCU_HD inline void set_player_hand_from_34(PlayerState &players, int player, const i8 *hand34) {
+MAHCU_HD inline void set_player_hand_from_34(PlayerState& players, int player, const i8* hand34) {
     for (int type = 0; type < kTileTypes; ++type) {
         players.hand[player][type] = hand34[type];
     }
@@ -122,7 +128,7 @@ MAHCU_HD inline void set_player_hand_from_34(PlayerState &players, int player, c
     players.hand_with_red[player][36] = 0;
 }
 
-MAHCU_HD inline bool will_dealer_continue(const State &state) {
+MAHCU_HD inline bool will_dealer_continue(const State& state) {
     const int dealer = state.round.dealer;
     bool any_won = false;
     for (int player = 0; player < kPlayers; ++player) {
@@ -138,8 +144,8 @@ MAHCU_HD inline bool will_dealer_continue(const State &state) {
     return (dealer_tenpai && !other_won) || dealer_won;
 }
 
-MAHCU_HD inline bool is_game_end(const State &state, bool dealer_continues) {
-    const RoundState &round = state.round;
+MAHCU_HD inline bool is_game_end(const State& state, bool dealer_continues) {
+    const RoundState& round = state.round;
     const bool final_round = round.round >= round.round_limit;
     const bool last_extra_round = round.round >= round.round_limit + kSuddenDeathRounds;
 
@@ -154,13 +160,13 @@ MAHCU_HD inline bool is_game_end(const State &state, bool dealer_continues) {
         best_score = round.score[player] > best_score ? round.score[player] : best_score;
     }
     return any_negative || (last_extra_round && !dealer_continues) ||
-           (final_round && deal_passes && best_score >= kTargetScore);
+        (final_round && deal_passes && best_score >= kTargetScore);
 }
 
 // In-place carry-over. The old state fields needed for the next round are
 // copied into small local arrays, then reset_state clears the 2.2 KiB state.
 // This avoids a full State local and copy on every round transition.
-MAHCU_HD inline void carry_over_in_place(State &state, bool dealer_continues) {
+MAHCU_HD inline void carry_over_in_place(State& state, bool dealer_continues) {
     const int dealer = state.round.dealer;
     const int next_dealer = dealer_continues ? dealer : next_seat(dealer);
     bool any_won = false;
@@ -185,7 +191,7 @@ MAHCU_HD inline void carry_over_in_place(State &state, bool dealer_continues) {
     state.round.dealer = static_cast<i8>(next_dealer);
     for (int player = 0; player < kPlayers; ++player) {
         state.round.seat_wind[player] =
-                static_cast<i8>((player - next_dealer + kPlayers) % kPlayers);
+            static_cast<i8>((player - next_dealer + kPlayers) % kPlayers);
         state.round.init_wind[player] = init_wind[player];
         state.round.order_points[player] = order_points[player];
         state.round.score[player] = score[player];
@@ -199,9 +205,12 @@ MAHCU_HD inline void carry_over_in_place(State &state, bool dealer_continues) {
 // Port of _init_for_next_round_from_prepared. The dealer has already been put
 // in current_player by carry_over.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void init_round_from_prepared(const Tables &tables, State &state,
-                                              const PreparedRound &prepared,
-                                              const RuleConfig &config) {
+MAHCU_HD inline void init_round_from_prepared(
+    const Tables& tables,
+    State& state,
+    const PreparedRound& prepared,
+    const RuleConfig& config
+) {
     state.round.last_player = -1;
     for (int index = 0; index < kPhysicalTiles; ++index) {
         state.round.deck[index] = prepared.deck[index];
@@ -246,7 +255,7 @@ MAHCU_HD inline void init_round_from_prepared(const Tables &tables, State &state
     mask_after_draw(tables, state, hand_with_red, current, new_tile, config, -1, mask);
 
     state.players.has_yaku[current][kWinCurrentTile] =
-            prepared.can_win[current][new_type] != 0 ? 1 : 0;
+        prepared.can_win[current][new_type] != 0 ? 1 : 0;
     state.players.fan[current][kWinCurrentTile] = judged.fu == 0 ? judged.fan : 0;
     state.players.fu[current][kWinCurrentTile] = 0;
     state.round.next_deck_ix = next_index;
@@ -270,9 +279,12 @@ MAHCU_HD inline void init_round_from_prepared(const Tables &tables, State &state
 // Game-end transition shared by env.step and the special abortive draw path.
 // Returns true when the game terminated.
 template <bool kLazyYaku = false>
-MAHCU_HD inline bool start_next_round_or_end_game(const Tables &tables, State &state,
-                                                  const PreparedRound &prepared,
-                                                  const RuleConfig &config) {
+MAHCU_HD inline bool start_next_round_or_end_game(
+    const Tables& tables,
+    State& state,
+    const PreparedRound& prepared,
+    const RuleConfig& config
+) {
     i32 final[kPlayers];
     final_score(state.round, final);
     const bool dealer_continues = will_dealer_continue(state);
@@ -283,9 +295,10 @@ MAHCU_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
         for (int player = 0; player < kPlayers; ++player) {
             old_score[player] = state.round.score[player];
             state.round.score[player] = final[player];
-            state.rewards[player] =
-                    static_cast<float>(static_cast<double>(state.rewards[player]) +
-                                       static_cast<double>(final[player] - old_score[player]));
+            state.rewards[player] = static_cast<float>(
+                static_cast<double>(state.rewards[player]) +
+                static_cast<double>(final[player] - old_score[player])
+            );
         }
         state.terminated = 1;
         return true;
@@ -309,10 +322,14 @@ MAHCU_HD inline bool start_next_round_or_end_game(const Tables &tables, State &s
 // Nine terminals (and the other special abortive draws, when played as
 // KYUUSHU) redeal at once with the dealer continuing and one more honba.
 template <bool kLazyYaku = false>
-MAHCU_HD inline void special_next_round(const Tables &tables, State &state,
-                                        const PreparedRound &prepared, const RuleConfig &config) {
+MAHCU_HD inline void special_next_round(
+    const Tables& tables,
+    State& state,
+    const PreparedRound& prepared,
+    const RuleConfig& config
+) {
     carry_over_in_place(state, true);
     init_round_from_prepared<kLazyYaku>(tables, state, prepared, config);
 }
 
-} // namespace mahcu
+}  // namespace mahcu

@@ -7,9 +7,9 @@
 // assets into flat binary blobs; `tables.cpp` maps them.
 #pragma once
 
-#include "mahcu/common.hpp"
-
 #include <cstddef>
+
+#include "mahcu/common.hpp"
 
 namespace mahcu {
 
@@ -35,17 +35,17 @@ inline constexpr u8 kSuitOneDiscardOneDraw = 1U << 3;
 
 struct Tables {
     // 5^9 bits packed into 32-bit words: whether a suit shape is all melds.
-    const u32 *MAHCU_RESTRICT hand_bits{nullptr};
+    const u32* MAHCU_RESTRICT hand_bits{nullptr};
     // Four bits per suit shape (2 codes per byte), derived in tables.cpp.
-    const u8 *MAHCU_RESTRICT suit_flags{nullptr};
+    const u8* MAHCU_RESTRICT suit_flags{nullptr};
     // Row-major (kSuitCodeCount, 3) packed yaku decompositions per pattern.
-    const u32 *MAHCU_RESTRICT yaku{nullptr};
+    const u32* MAHCU_RESTRICT yaku{nullptr};
     // Packed shanten marginal costs: 9 entries x 2 bits in one u32 per row.
-    const u32 *MAHCU_RESTRICT shanten{nullptr};
+    const u32* MAHCU_RESTRICT shanten{nullptr};
 
     MAHCU_HD bool valid() const {
         return hand_bits != nullptr && suit_flags != nullptr && yaku != nullptr &&
-               shanten != nullptr;
+            shanten != nullptr;
     }
 };
 
@@ -61,49 +61,45 @@ MAHCU_HD MAHCU_INLINE int gather_index(int index, int size) {
     return index >= size ? size - 1 : index;
 }
 
-MAHCU_HD inline bool hand_shape_is_melds(const Tables &tables, int code) {
+MAHCU_HD inline bool hand_shape_is_melds(const Tables& tables, int code) {
     const u32 c = static_cast<u32>(code);
     if (c < kSuitCodeCount) {
         return ((tables.hand_bits[c >> 5U] >> (c & 31U)) & 1U) != 0U;
     }
     const int word = gather_index(code >> 5, static_cast<int>(kHandCacheWords));
     return ((tables.hand_bits[static_cast<u32>(word)] >> (static_cast<u32>(code) & 31U)) & 1U) !=
-           0U;
+        0U;
 }
 
-MAHCU_HD inline u8 suit_shape_flags(const Tables &tables, int code) {
+MAHCU_HD inline u8 suit_shape_flags(const Tables& tables, int code) {
     const u32 c = static_cast<u32>(code);
     const u32 index = c < kSuitCodeCount
-                              ? c
-                              : static_cast<u32>(gather_index(code, static_cast<int>(kSuitCodeCount)));
+        ? c
+        : static_cast<u32>(gather_index(code, static_cast<int>(kSuitCodeCount)));
     return static_cast<u8>((tables.suit_flags[index >> 1U] >> ((index & 1U) * 4U)) & 0xFU);
 }
 
 // Packed yaku entry for one suit shape and pattern slot (0-2).
-MAHCU_HD inline u32 yaku_entry(const Tables &tables, int code, int pattern) {
+MAHCU_HD inline u32 yaku_entry(const Tables& tables, int code, int pattern) {
     const u32 c = static_cast<u32>(code);
-    const std::size_t row =
-            c < kSuitCodeCount
-                    ? static_cast<std::size_t>(c)
-                    : static_cast<std::size_t>(gather_index(code, static_cast<int>(kSuitCodeCount)));
-    const auto slot =
-            static_cast<std::size_t>((pattern >= 0 && pattern < 3) ? pattern : 0);
+    const std::size_t row = c < kSuitCodeCount
+        ? static_cast<std::size_t>(c)
+        : static_cast<std::size_t>(gather_index(code, static_cast<int>(kSuitCodeCount)));
+    const auto slot = static_cast<std::size_t>((pattern >= 0 && pattern < 3) ? pattern : 0);
     return tables.yaku[row * 3U + slot];
 }
 
 // The packed shanten word for one group, honouring the JAX gather bounds.
-MAHCU_HD inline u32 shanten_word(const Tables &tables, int row) {
+MAHCU_HD inline u32 shanten_word(const Tables& tables, int row) {
     const u32 r = static_cast<u32>(row);
-    const std::size_t index =
-            r < kShantenRowCount
-                    ? static_cast<std::size_t>(r)
-                    : static_cast<std::size_t>(gather_index(row, static_cast<int>(kShantenRowCount)));
+    const std::size_t index = r < kShantenRowCount
+        ? static_cast<std::size_t>(r)
+        : static_cast<std::size_t>(gather_index(row, static_cast<int>(kShantenRowCount)));
     return tables.shanten[index];
 }
 
-MAHCU_HD inline u32 shanten_entry(const Tables &tables, int row, int column) {
-    const u32 col =
-            static_cast<u32>((column >= 0 && column < kShantenColumns) ? column : 0);
+MAHCU_HD inline u32 shanten_entry(const Tables& tables, int row, int column) {
+    const u32 col = static_cast<u32>((column >= 0 && column < kShantenColumns) ? column : 0);
     return (shanten_word(tables, row) >> (col * 2U)) & 3U;
 }
 
@@ -111,24 +107,24 @@ MAHCU_HD inline u32 shanten_entry(const Tables &tables, int row, int column) {
 // device code, where a namespace-scope host array is not.
 MAHCU_HD constexpr int pow5(int rank) {
     switch (rank) {
-    case 0:
-        return 390625;
-    case 1:
-        return 78125;
-    case 2:
-        return 15625;
-    case 3:
-        return 3125;
-    case 4:
-        return 625;
-    case 5:
-        return 125;
-    case 6:
-        return 25;
-    case 7:
-        return 5;
-    default:
-        return 1;
+        case 0:
+            return 390625;
+        case 1:
+            return 78125;
+        case 2:
+            return 15625;
+        case 3:
+            return 3125;
+        case 4:
+            return 625;
+        case 5:
+            return 125;
+        case 6:
+            return 25;
+        case 7:
+            return 5;
+        default:
+            return 1;
     }
 }
 
@@ -153,4 +149,4 @@ MAHCU_HD constexpr bool is_all_green_tile(int tile) {
     return tile == 19 || tile == 20 || tile == 21 || tile == 23 || tile == 25 || tile == 32;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

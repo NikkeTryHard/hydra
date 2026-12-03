@@ -1,5 +1,3 @@
-#include "hydra3/kernels.cuh"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -9,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "hydra3/kernels.cuh"
+
 namespace hydra3::kernels {
 
 namespace {
@@ -17,67 +17,99 @@ constexpr unsigned int kFullMask = 0xFFFFFFFFU;
 
 __device__ __forceinline__ std::uint32_t pack_bf16x2(float a, float b) {
     const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
-    return *reinterpret_cast<const std::uint32_t *>(&p);
+    return *reinterpret_cast<const std::uint32_t*>(&p);
 }
 
 __device__ __forceinline__ std::uint32_t add_bf16x2_u32(std::uint32_t a, std::uint32_t b) {
-    const __nv_bfloat162 pa = *reinterpret_cast<const __nv_bfloat162 *>(&a);
-    const __nv_bfloat162 pb = *reinterpret_cast<const __nv_bfloat162 *>(&b);
+    const __nv_bfloat162 pa = *reinterpret_cast<const __nv_bfloat162*>(&a);
+    const __nv_bfloat162 pb = *reinterpret_cast<const __nv_bfloat162*>(&b);
     const __nv_bfloat162 s = __hadd2(pa, pb);
-    return *reinterpret_cast<const std::uint32_t *>(&s);
+    return *reinterpret_cast<const std::uint32_t*>(&s);
 }
 
 __device__ __forceinline__ uint4 add_bf16x8_u4(uint4 a, uint4 b) {
-    return make_uint4(add_bf16x2_u32(a.x, b.x), add_bf16x2_u32(a.y, b.y),
-                      add_bf16x2_u32(a.z, b.z), add_bf16x2_u32(a.w, b.w));
+    return make_uint4(
+        add_bf16x2_u32(a.x, b.x),
+        add_bf16x2_u32(a.y, b.y),
+        add_bf16x2_u32(a.z, b.z),
+        add_bf16x2_u32(a.w, b.w)
+    );
 }
 
-__device__ __forceinline__ void mma_m16n8k16_bf16(float &d0, float &d1, float &d2, float &d3,
-                                                  std::uint32_t a0, std::uint32_t a1,
-                                                  std::uint32_t a2, std::uint32_t a3,
-                                                  std::uint32_t b0, std::uint32_t b1) {
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3,
+    std::uint32_t a0,
+    std::uint32_t a1,
+    std::uint32_t a2,
+    std::uint32_t a3,
+    std::uint32_t b0,
+    std::uint32_t b1
+) {
     asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
 }
 
-__device__ __forceinline__ void ldmatrix_x2_trans(std::uint32_t &b0, std::uint32_t &b1,
-                                                  const void *smem_ptr) {
+__device__ __forceinline__ void ldmatrix_x2_trans(
+    std::uint32_t& b0,
+    std::uint32_t& b1,
+    const void* smem_ptr
+) {
     const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
                  : "=r"(b0), "=r"(b1)
                  : "r"(addr));
 }
 
-__device__ __forceinline__ void ldmatrix_x4_trans(std::uint32_t &a0, std::uint32_t &a1,
-                                                  std::uint32_t &a2, std::uint32_t &a3,
-                                                  const void *smem_ptr) {
+__device__ __forceinline__ void ldmatrix_x4_trans(
+    std::uint32_t& a0,
+    std::uint32_t& a1,
+    std::uint32_t& a2,
+    std::uint32_t& a3,
+    const void* smem_ptr
+) {
     const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                  : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
                  : "r"(addr));
 }
 
-// Register-resident PTX mma.sync.m16n8k16 BF16 attention kernel for Hydra3 geometry.
-//   - 1 warp per 16 query rows: 3 warps (96 thr) for SQ=39, 1 warp (32 thr) for SQ=16.
-//   - Only K and V sit in SMEM (6.1 KiB for D=32 -> 16 blocks/SM = 100% occupancy!).
-//   - Q, S, in-warp quad-reduced softmax P, and O all live 100% in registers!
-//   - Zero SMEM round-trip between QK^T, softmax, and PV (C-fragment == A-fragment identity!).
-//   - Consumes interleaved QKV [B, SKV, 3, H, D] directly and writes O [B, SQ, H, D] directly.
+// Register-resident BF16 attention kernel built on the PTX mma.sync.m16n8k16
+// instruction and shaped for the Hydra3 geometry.
+// - One warp handles 16 query rows: three warps (96 threads) for SQ = 39, and one
+//   warp (32 threads) for SQ = 16.
+// - Only K and V live in shared memory. For D = 32 that is 6.1 KiB, which allows
+//   16 blocks per SM and full occupancy.
+// - Q, the scores S, the in-warp quad-reduced softmax P, and the output O all
+//   stay in registers.
+// - Nothing round-trips through shared memory between Q times K transpose,
+//   softmax, and P times V, because the C fragment and the A fragment are the
+//   same registers.
+// - Reads the interleaved QKV [B, SKV, 3, H, D] layout and writes O [B, SQ, H, D]
+//   directly.
 template <int D, int SQ, int SKV, bool kSelectedQuery>
 __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kernel(
-        const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ qkv_bias,
-        const std::uint8_t *__restrict__ query_idx, __nv_bfloat16 *__restrict__ out,
-        float *__restrict__ lse_out, int heads, float scale) {
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ qkv_bias,
+    const std::uint8_t* __restrict__ query_idx,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ lse_out,
+    int heads,
+    float scale
+) {
     constexpr int kWarps = (SQ + 15) / 16;
-    constexpr int kPadKV = ((SKV + 15) / 16) * 16; // 48 for SKV=39
-    constexpr int kNTiles = (SKV + 7) / 8;         // 5 tiles (cols 0..39) for SKV=39
-    constexpr int kKSteps = D / 16;                // 2 for D=32, 4 for D=64
-    constexpr int kPVSteps = kPadKV / 16;          // 3 for SKV=39
-    constexpr int kOTiles = D / 8;                 // 4 for D=32, 8 for D=64
-    constexpr int kVecCols = D / 8;                // 8 bf16 per uint4 (4 for D=32, 8 for D=64)
+    constexpr int kPadKV = ((SKV + 15) / 16) * 16;  // 48 for SKV=39
+    constexpr int kNTiles = (SKV + 7) / 8;  // 5 tiles (cols 0..39) for SKV=39
+    constexpr int kKSteps = D / 16;  // 2 for D=32, 4 for D=64
+    constexpr int kPVSteps = kPadKV / 16;  // 3 for SKV=39
+    constexpr int kOTiles = D / 8;  // 4 for D=32, 8 for D=64
+    constexpr int kVecCols = D / 8;  // 8 bf16 per uint4 (4 for D=32, 8 for D=64)
     static_assert((D % 16) == 0 && (D == 32 || D == 64), "D must be 32 or 64");
     static_assert(kNTiles <= 6, "register S buffer sized for SKV <= 48");
 
@@ -88,7 +120,7 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g_row = lane >> 2;  // 0..7
-    const int g_col = lane & 3;   // 0..3
+    const int g_col = lane & 3;  // 0..3
     const int bh = static_cast<int>(blockIdx.x);
     const int b = bh / heads;
     const int h = bh - b * heads;
@@ -96,13 +128,12 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     const int width_vec = heads * kVecCols;
     const int h_vec = h * kVecCols;
 
-    const std::size_t qkv_batch_elems =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(SKV) *
-            static_cast<std::size_t>(3 * width);
-    const auto *qkv_v = reinterpret_cast<const uint4 *>(qkv + qkv_batch_elems);
-    const auto *bias_v = reinterpret_cast<const uint4 *>(qkv_bias);
-    auto *sk_v = reinterpret_cast<uint4 *>(sk);
-    auto *sv_v = reinterpret_cast<uint4 *>(sv);
+    const std::size_t qkv_batch_elems = static_cast<std::size_t>(b) *
+        static_cast<std::size_t>(SKV) * static_cast<std::size_t>(3 * width);
+    const auto* qkv_v = reinterpret_cast<const uint4*>(qkv + qkv_batch_elems);
+    const auto* bias_v = reinterpret_cast<const uint4*>(qkv_bias);
+    auto* sk_v = reinterpret_cast<uint4*>(sk);
+    auto* sv_v = reinterpret_cast<uint4*>(sv);
     const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
 
     // 1. Cooperatively load K and V into SMEM using 16B uint4 transactions (only 1 syncthreads!).
@@ -110,9 +141,9 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
         const int r = i / kVecCols;
         const int c = i & (kVecCols - 1);
         if (r < SKV) {
-            const std::size_t base = static_cast<std::size_t>(r) *
-                                             static_cast<std::size_t>(3 * width_vec) +
-                                     static_cast<std::size_t>(h_vec + c);
+            const std::size_t base =
+                static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width_vec) +
+                static_cast<std::size_t>(h_vec + c);
             uint4 kv = qkv_v[base + static_cast<std::size_t>(width_vec)];
             uint4 vv = qkv_v[base + static_cast<std::size_t>(2 * width_vec)];
             if (bias_v != nullptr) {
@@ -127,44 +158,43 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
         }
     }
 
-    // 2. Load this warp's 16 query rows directly into A-fragment registers (overlaps K/V load!).
+    // 2. Load this warp's 16 query rows directly into the A-fragment registers,
+    //    overlapping the K and V load.
     const int q_base_r = warp * 16;
     const int r0 = q_base_r + g_row;
     const int r1 = r0 + 8;
     const int qr0 = (r0 < SQ)
-                            ? (kSelectedQuery
-                                       ? static_cast<int>(
-                                                 query_idx[static_cast<std::size_t>(b) *
-                                                                   static_cast<std::size_t>(SQ) +
-                                                           static_cast<std::size_t>(r0)])
-                                       : r0)
-                            : -1;
+        ? (kSelectedQuery
+               ? static_cast<int>(query_idx
+                                      [static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) +
+                                       static_cast<std::size_t>(r0)])
+               : r0)
+        : -1;
     const int qr1 = (r1 < SQ)
-                            ? (kSelectedQuery
-                                       ? static_cast<int>(
-                                                 query_idx[static_cast<std::size_t>(b) *
-                                                                   static_cast<std::size_t>(SQ) +
-                                                           static_cast<std::size_t>(r1)])
-                                       : r1)
-                            : -1;
+        ? (kSelectedQuery
+               ? static_cast<int>(query_idx
+                                      [static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) +
+                                       static_cast<std::size_t>(r1)])
+               : r1)
+        : -1;
 
-    const __nv_bfloat16 *q_base_ptr = qkv + qkv_batch_elems + static_cast<std::size_t>(h * D);
-    const __nv_bfloat16 *qb_ptr =
-            (qkv_bias != nullptr) ? (qkv_bias + static_cast<std::size_t>(h * D)) : nullptr;
+    const __nv_bfloat16* q_base_ptr = qkv + qkv_batch_elems + static_cast<std::size_t>(h * D);
+    const __nv_bfloat16* qb_ptr =
+        (qkv_bias != nullptr) ? (qkv_bias + static_cast<std::size_t>(h * D)) : nullptr;
     std::uint32_t qa[kKSteps][4];
 #pragma unroll
     for (int kk = 0; kk < kKSteps; ++kk) {
         const int c0 = kk * 16 + g_col * 2;
         const int c1 = c0 + 8;
         const std::uint32_t qb0 =
-                (qb_ptr != nullptr) ? *reinterpret_cast<const std::uint32_t *>(qb_ptr + c0) : 0U;
+            (qb_ptr != nullptr) ? *reinterpret_cast<const std::uint32_t*>(qb_ptr + c0) : 0U;
         const std::uint32_t qb1 =
-                (qb_ptr != nullptr) ? *reinterpret_cast<const std::uint32_t *>(qb_ptr + c1) : 0U;
+            (qb_ptr != nullptr) ? *reinterpret_cast<const std::uint32_t*>(qb_ptr + c1) : 0U;
         if (qr0 >= 0) {
-            const __nv_bfloat16 *row_p =
-                    q_base_ptr + static_cast<std::size_t>(qr0) * static_cast<std::size_t>(3 * width);
-            std::uint32_t q0 = *reinterpret_cast<const std::uint32_t *>(row_p + c0);
-            std::uint32_t q2 = *reinterpret_cast<const std::uint32_t *>(row_p + c1);
+            const __nv_bfloat16* row_p =
+                q_base_ptr + static_cast<std::size_t>(qr0) * static_cast<std::size_t>(3 * width);
+            std::uint32_t q0 = *reinterpret_cast<const std::uint32_t*>(row_p + c0);
+            std::uint32_t q2 = *reinterpret_cast<const std::uint32_t*>(row_p + c1);
             if (qb_ptr != nullptr) {
                 q0 = add_bf16x2_u32(q0, qb0);
                 q2 = add_bf16x2_u32(q2, qb1);
@@ -176,10 +206,10 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
             qa[kk][2] = 0U;
         }
         if (qr1 >= 0) {
-            const __nv_bfloat16 *row_p =
-                    q_base_ptr + static_cast<std::size_t>(qr1) * static_cast<std::size_t>(3 * width);
-            std::uint32_t q1 = *reinterpret_cast<const std::uint32_t *>(row_p + c0);
-            std::uint32_t q3 = *reinterpret_cast<const std::uint32_t *>(row_p + c1);
+            const __nv_bfloat16* row_p =
+                q_base_ptr + static_cast<std::size_t>(qr1) * static_cast<std::size_t>(3 * width);
+            std::uint32_t q1 = *reinterpret_cast<const std::uint32_t*>(row_p + c0);
+            std::uint32_t q3 = *reinterpret_cast<const std::uint32_t*>(row_p + c1);
             if (qb_ptr != nullptr) {
                 q1 = add_bf16x2_u32(q1, qb0);
                 q3 = add_bf16x2_u32(q3, qb1);
@@ -193,7 +223,8 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     }
     __syncthreads();
 
-    // 3. S = Q @ K^T -> 100% register-resident [kNTiles][4] FP32 accumulators.
+    // 3. Multiply Q by K transpose into fully register-resident FP32 accumulators
+    //    shaped [kNTiles][4].
     float s[kNTiles][4];
 #pragma unroll
     for (int t = 0; t < kNTiles; ++t) {
@@ -205,12 +236,21 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
 #pragma unroll
         for (int kk = 0; kk < kKSteps; ++kk) {
             const int kc0 = kk * 16 + g_col * 2;
-            const std::uint32_t b0 =
-                    *reinterpret_cast<const std::uint32_t *>(sk + k_row * D + kc0);
+            const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(sk + k_row * D + kc0);
             const std::uint32_t b1 =
-                    *reinterpret_cast<const std::uint32_t *>(sk + k_row * D + kc0 + 8);
-            mma_m16n8k16_bf16(s[t][0], s[t][1], s[t][2], s[t][3], qa[kk][0], qa[kk][1], qa[kk][2],
-                              qa[kk][3], b0, b1);
+                *reinterpret_cast<const std::uint32_t*>(sk + k_row * D + kc0 + 8);
+            mma_m16n8k16_bf16(
+                s[t][0],
+                s[t][1],
+                s[t][2],
+                s[t][3],
+                qa[kk][0],
+                qa[kk][1],
+                qa[kk][2],
+                qa[kk][3],
+                b0,
+                b1
+            );
         }
     }
 
@@ -281,43 +321,49 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
         }
     }
 
-    // 5. O = P @ V via ldmatrix.x2.trans + mma.sync, then store directly to [B, SQ, H, D].
-    __nv_bfloat16 *out_base =
-            out +
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) *
-                    static_cast<std::size_t>(width) +
-            static_cast<std::size_t>(h * D);
+    // 5. Multiply P by V with ldmatrix.x2.trans and mma.sync, then store straight
+    //    to [B, SQ, H, D].
+    __nv_bfloat16* out_base = out +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) *
+            static_cast<std::size_t>(width) +
+        static_cast<std::size_t>(h * D);
 
-    const int ld_row = lane & 15; // threads 0..15 supply 16 rows of V for ldmatrix.x2.trans
+    const int ld_row = lane & 15;  // threads 0..15 supply 16 rows of V for ldmatrix.x2.trans
 #pragma unroll
     for (int tj = 0; tj < kOTiles; ++tj) {
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
         for (int kk = 0; kk < kPVSteps; ++kk) {
             std::uint32_t b0, b1;
-            const __nv_bfloat16 *v_ptr = sv + (kk * 16 + ld_row) * D + tj * 8;
+            const __nv_bfloat16* v_ptr = sv + (kk * 16 + ld_row) * D + tj * 8;
             ldmatrix_x2_trans(b0, b1, v_ptr);
             mma_m16n8k16_bf16(o0, o1, o2, o3, pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b0, b1);
         }
         const int col = tj * 8 + g_col * 2;
         if (r0 < SQ) {
-            *reinterpret_cast<std::uint32_t *>(
-                    out_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(width) +
-                    static_cast<std::size_t>(col)) = pack_bf16x2(o0, o1);
+            *reinterpret_cast<std::uint32_t*>(
+                out_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(col)
+            ) = pack_bf16x2(o0, o1);
         }
         if (r1 < SQ) {
-            *reinterpret_cast<std::uint32_t *>(
-                    out_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(width) +
-                    static_cast<std::size_t>(col)) = pack_bf16x2(o2, o3);
+            *reinterpret_cast<std::uint32_t*>(
+                out_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(col)
+            ) = pack_bf16x2(o2, o3);
         }
     }
 }
 
-// Exact FP32 reference attention kernel for parity & Phase 3 gradcheck.
+// Exact FP32 reference attention kernel, used for parity checks and gradient checks.
 template <int D, int S>
 __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
-        const float *__restrict__ qkv, float *__restrict__ out, float *__restrict__ lse_out,
-        int heads, float scale) {
+    const float* __restrict__ qkv,
+    float* __restrict__ out,
+    float* __restrict__ lse_out,
+    int heads,
+    float scale
+) {
     __shared__ __align__(128) float sq[S * D];
     __shared__ __align__(128) float sk[S * D];
     __shared__ __align__(128) float sv[S * D];
@@ -328,17 +374,16 @@ __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
     const int b = bh / heads;
     const int h = bh - b * heads;
     const int width = heads * D;
-    const std::size_t qkv_base =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
-            static_cast<std::size_t>(3 * width);
+    const std::size_t qkv_base = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
+        static_cast<std::size_t>(3 * width);
     const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(D);
 
     for (int i = lane; i < S * D; i += static_cast<int>(blockDim.x)) {
         const int r = i / D;
         const int c = i - r * D;
-        const std::size_t row_base =
-                qkv_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) +
-                h_off + static_cast<std::size_t>(c);
+        const std::size_t row_base = qkv_base +
+            static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) + h_off +
+            static_cast<std::size_t>(c);
         sq[i] = qkv[row_base];
         sk[i] = qkv[row_base + static_cast<std::size_t>(width)];
         sv[i] = qkv[row_base + static_cast<std::size_t>(2 * width)];
@@ -357,7 +402,7 @@ __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
     __syncthreads();
 
     if (lane < S) {
-        float *row = sp + lane * S;
+        float* row = sp + lane * S;
         float mx = -INFINITY;
         for (int j = 0; j < S; ++j) {
             mx = fmaxf(mx, row[j]);
@@ -369,8 +414,9 @@ __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
             sum += e;
         }
         if (lse_out != nullptr) {
-            lse_out[static_cast<std::size_t>(bh) * static_cast<std::size_t>(S) +
-                    static_cast<std::size_t>(lane)] = mx + logf(sum);
+            lse_out
+                [static_cast<std::size_t>(bh) * static_cast<std::size_t>(S) +
+                 static_cast<std::size_t>(lane)] = mx + logf(sum);
         }
         const float inv = 1.0f / sum;
         for (int j = 0; j < S; ++j) {
@@ -379,10 +425,9 @@ __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
     }
     __syncthreads();
 
-    const std::size_t out_base =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
+    const std::size_t out_base = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
             static_cast<std::size_t>(width) +
-            h_off;
+        h_off;
     for (int i = lane; i < S * D; i += static_cast<int>(blockDim.x)) {
         const int r = i / D;
         const int c = i - r * D;
@@ -395,24 +440,33 @@ __global__ void __launch_bounds__(128) attn_fwd_qkv_fp32_kernel(
     }
 }
 
-// Register-resident PTX mma.sync.m16n8k16 + ldmatrix BF16 attention backward:
-//   - 3 warps (96 threads) for S=39, only 21.5 KiB SMEM (4 blocks/SM on Blackwell!), 2 barriers.
-//   - Recomputes P, dP, quad-reduced rowdot, dS, and dQ entirely in registers (zero staging SMEM!).
-//   - Consumes interleaved QKV [B, S, 3, H, D] + dO [B, S, H, D] + LSE [B, H, S] directly
-//     and writes dQKV [B, S, 3, H, D] directly as coalesced bf16x2 stores.
+// Register-resident BF16 attention backward pass, built on PTX mma.sync.m16n8k16
+// and ldmatrix.
+// - Three warps (96 threads) for S = 39, using only 21.5 KiB of shared memory,
+//   which allows four blocks per SM on Blackwell, with two barriers.
+// - Recomputes P, dP, the quad-reduced rowdot, dS, and dQ entirely in registers,
+//   with no shared-memory staging.
+// - Reads the interleaved QKV [B, S, 3, H, D], dO [B, S, H, D], and LSE
+//   [B, H, S] layouts directly, and writes dQKV [B, S, 3, H, D] directly with
+//   coalesced bf16x2 stores.
 template <int D, int S, bool kAccBias>
 __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel(
-        const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ qkv_bias,
-        const __nv_bfloat16 *__restrict__ dout, const float *__restrict__ lse,
-        __nv_bfloat16 *__restrict__ dqkv, float *__restrict__ dqkv_bias_grad_f32, int heads,
-        float scale) {
-    constexpr int kWarps = (S + 15) / 16; // 3 for S=39
-    constexpr int kPad = kWarps * 16;     // 48
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ qkv_bias,
+    const __nv_bfloat16* __restrict__ dout,
+    const float* __restrict__ lse,
+    __nv_bfloat16* __restrict__ dqkv,
+    float* __restrict__ dqkv_bias_grad_f32,
+    int heads,
+    float scale
+) {
+    constexpr int kWarps = (S + 15) / 16;  // 3 for S=39
+    constexpr int kPad = kWarps * 16;  // 48
     constexpr int kNTiles = (S + 7) / 8;  // 5 (cols 0..39)
-    constexpr int kKSteps = D / 16;       // 2 for D=32, 4 for D=64
-    constexpr int kPSteps = kPad / 16;    // 3 for S=39
-    constexpr int kOTiles = D / 8;        // 4 for D=32, 8 for D=64
-    constexpr int kVecCols = D / 8;       // 4 or 8
+    constexpr int kKSteps = D / 16;  // 2 for D=32, 4 for D=64
+    constexpr int kPSteps = kPad / 16;  // 3 for S=39
+    constexpr int kOTiles = D / 8;  // 4 for D=32, 8 for D=64
+    constexpr int kVecCols = D / 8;  // 4 or 8
     static_assert((D == 32 || D == 64) && kNTiles <= 6, "geometry check");
 
     __shared__ __align__(128) __nv_bfloat16 sq[kPad * D];
@@ -426,7 +480,7 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g_row = lane >> 2; // 0..7
+    const int g_row = lane >> 2;  // 0..7
     const int g_col = lane & 3;  // 0..3
     const int bh = static_cast<int>(blockIdx.x);
     const int b = bh / heads;
@@ -435,19 +489,18 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     const int width_vec = heads * kVecCols;
     const int h_vec = h * kVecCols;
 
-    const std::size_t qkv_batch_elems =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
-            static_cast<std::size_t>(3 * width);
-    const auto *qkv_v = reinterpret_cast<const uint4 *>(qkv + qkv_batch_elems);
-    const auto *bias_v = reinterpret_cast<const uint4 *>(qkv_bias);
-    const auto *do_v = reinterpret_cast<const uint4 *>(dout) +
-                       static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
-                               static_cast<std::size_t>(width_vec) +
-                       static_cast<std::size_t>(h_vec);
-    auto *sq_v = reinterpret_cast<uint4 *>(sq);
-    auto *sk_v = reinterpret_cast<uint4 *>(sk);
-    auto *sv_v = reinterpret_cast<uint4 *>(sv);
-    auto *sdo_v = reinterpret_cast<uint4 *>(sdo);
+    const std::size_t qkv_batch_elems = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
+        static_cast<std::size_t>(3 * width);
+    const auto* qkv_v = reinterpret_cast<const uint4*>(qkv + qkv_batch_elems);
+    const auto* bias_v = reinterpret_cast<const uint4*>(qkv_bias);
+    const auto* do_v = reinterpret_cast<const uint4*>(dout) +
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
+            static_cast<std::size_t>(width_vec) +
+        static_cast<std::size_t>(h_vec);
+    auto* sq_v = reinterpret_cast<uint4*>(sq);
+    auto* sk_v = reinterpret_cast<uint4*>(sk);
+    auto* sv_v = reinterpret_cast<uint4*>(sv);
+    auto* sdo_v = reinterpret_cast<uint4*>(sdo);
     const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
 
     // 1. Load Q, K, V, dO into SMEM via 16B uint4 transactions (zero-pad rows S..kPad-1).
@@ -455,9 +508,9 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         const int r = i / kVecCols;
         const int c = i & (kVecCols - 1);
         if (r < S) {
-            const std::size_t base = static_cast<std::size_t>(r) *
-                                             static_cast<std::size_t>(3 * width_vec) +
-                                     static_cast<std::size_t>(h_vec + c);
+            const std::size_t base =
+                static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width_vec) +
+                static_cast<std::size_t>(h_vec + c);
             uint4 qv = qkv_v[base];
             uint4 kv = qkv_v[base + static_cast<std::size_t>(width_vec)];
             uint4 vv = qkv_v[base + static_cast<std::size_t>(2 * width_vec)];
@@ -469,8 +522,9 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
             sq_v[i] = qv;
             sk_v[i] = kv;
             sv_v[i] = vv;
-            sdo_v[i] = do_v[static_cast<std::size_t>(r) * static_cast<std::size_t>(width_vec) +
-                            static_cast<std::size_t>(c)];
+            sdo_v[i] = do_v
+                [static_cast<std::size_t>(r) * static_cast<std::size_t>(width_vec) +
+                 static_cast<std::size_t>(c)];
         } else {
             sq_v[i] = zero4;
             sk_v[i] = zero4;
@@ -478,7 +532,7 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
             sdo_v[i] = zero4;
         }
     }
-    __syncthreads(); // Barrier 1: Q, K, V, dO ready
+    __syncthreads();  // Barrier 1: Q, K, V, dO ready
 
     const int r0 = warp * 16 + g_row;
     const int r1 = r0 + 8;
@@ -486,15 +540,16 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     const float lse0 = (r0 < S) ? lse[lse_base + static_cast<std::size_t>(r0)] : 0.0f;
     const float lse1 = (r1 < S) ? lse[lse_base + static_cast<std::size_t>(r1)] : 0.0f;
 
-    // 2. Phase A (warp owns query rows r0/r1): S = Q @ K^T -> P in regs & sp[kPad, kPad].
+    // 2. Phase A, where the warp owns query rows r0 and r1: multiply Q by K
+    //    transpose, then keep P in registers and in sp[kPad, kPad].
     std::uint32_t fa[kKSteps][4];
 #pragma unroll
     for (int kk = 0; kk < kKSteps; ++kk) {
         const int c0 = kk * 16 + g_col * 2;
-        fa[kk][0] = *reinterpret_cast<const std::uint32_t *>(sq + r0 * D + c0);
-        fa[kk][1] = *reinterpret_cast<const std::uint32_t *>(sq + r1 * D + c0);
-        fa[kk][2] = *reinterpret_cast<const std::uint32_t *>(sq + r0 * D + c0 + 8);
-        fa[kk][3] = *reinterpret_cast<const std::uint32_t *>(sq + r1 * D + c0 + 8);
+        fa[kk][0] = *reinterpret_cast<const std::uint32_t*>(sq + r0 * D + c0);
+        fa[kk][1] = *reinterpret_cast<const std::uint32_t*>(sq + r1 * D + c0);
+        fa[kk][2] = *reinterpret_cast<const std::uint32_t*>(sq + r0 * D + c0 + 8);
+        fa[kk][3] = *reinterpret_cast<const std::uint32_t*>(sq + r1 * D + c0 + 8);
     }
 
     float p_reg[kNTiles][4];
@@ -508,10 +563,20 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
 #pragma unroll
         for (int kk = 0; kk < kKSteps; ++kk) {
             const int kc = kk * 16 + g_col * 2;
-            const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t *>(sk + kr * D + kc);
-            const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t *>(sk + kr * D + kc + 8);
-            mma_m16n8k16_bf16(p_reg[t][0], p_reg[t][1], p_reg[t][2], p_reg[t][3], fa[kk][0],
-                              fa[kk][1], fa[kk][2], fa[kk][3], b0, b1);
+            const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(sk + kr * D + kc);
+            const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(sk + kr * D + kc + 8);
+            mma_m16n8k16_bf16(
+                p_reg[t][0],
+                p_reg[t][1],
+                p_reg[t][2],
+                p_reg[t][3],
+                fa[kk][0],
+                fa[kk][1],
+                fa[kk][2],
+                fa[kk][3],
+                b0,
+                b1
+            );
         }
         const int col0 = t * 8 + g_col * 2;
         const int col1 = col0 + 1;
@@ -519,25 +584,26 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         p_reg[t][1] = (r0 < S && col1 < S) ? __expf(p_reg[t][1] * scale - lse0) : 0.0f;
         p_reg[t][2] = (r1 < S && col0 < S) ? __expf(p_reg[t][2] * scale - lse1) : 0.0f;
         p_reg[t][3] = (r1 < S && col1 < S) ? __expf(p_reg[t][3] * scale - lse1) : 0.0f;
-        *reinterpret_cast<std::uint32_t *>(sp + r0 * kPad + col0) =
-                pack_bf16x2(p_reg[t][0], p_reg[t][1]);
-        *reinterpret_cast<std::uint32_t *>(sp + r1 * kPad + col0) =
-                pack_bf16x2(p_reg[t][2], p_reg[t][3]);
+        *reinterpret_cast<std::uint32_t*>(sp + r0 * kPad + col0) =
+            pack_bf16x2(p_reg[t][0], p_reg[t][1]);
+        *reinterpret_cast<std::uint32_t*>(sp + r1 * kPad + col0) =
+            pack_bf16x2(p_reg[t][2], p_reg[t][3]);
     }
     if constexpr (kNTiles * 8 < kPad) {
         const int pad_c = kNTiles * 8 + g_col * 2;
-        *reinterpret_cast<std::uint32_t *>(sp + r0 * kPad + pad_c) = 0U;
-        *reinterpret_cast<std::uint32_t *>(sp + r1 * kPad + pad_c) = 0U;
+        *reinterpret_cast<std::uint32_t*>(sp + r0 * kPad + pad_c) = 0U;
+        *reinterpret_cast<std::uint32_t*>(sp + r1 * kPad + pad_c) = 0U;
     }
 
-    // 3. dP = dO @ V^T (reuse fa registers for dO!) + quad-reduced rowdot = sum(P * dP).
+    // 3. Multiply dO by V transpose, reusing the fa registers for dO, and build
+    //    the quad-reduced rowdot, the sum of P times dP.
 #pragma unroll
     for (int kk = 0; kk < kKSteps; ++kk) {
         const int c0 = kk * 16 + g_col * 2;
-        fa[kk][0] = *reinterpret_cast<const std::uint32_t *>(sdo + r0 * D + c0);
-        fa[kk][1] = *reinterpret_cast<const std::uint32_t *>(sdo + r1 * D + c0);
-        fa[kk][2] = *reinterpret_cast<const std::uint32_t *>(sdo + r0 * D + c0 + 8);
-        fa[kk][3] = *reinterpret_cast<const std::uint32_t *>(sdo + r1 * D + c0 + 8);
+        fa[kk][0] = *reinterpret_cast<const std::uint32_t*>(sdo + r0 * D + c0);
+        fa[kk][1] = *reinterpret_cast<const std::uint32_t*>(sdo + r1 * D + c0);
+        fa[kk][2] = *reinterpret_cast<const std::uint32_t*>(sdo + r0 * D + c0 + 8);
+        fa[kk][3] = *reinterpret_cast<const std::uint32_t*>(sdo + r1 * D + c0 + 8);
     }
 
     float dp_reg[kNTiles][4];
@@ -553,10 +619,20 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
 #pragma unroll
         for (int kk = 0; kk < kKSteps; ++kk) {
             const int vc = kk * 16 + g_col * 2;
-            const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t *>(sv + vr * D + vc);
-            const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t *>(sv + vr * D + vc + 8);
-            mma_m16n8k16_bf16(dp_reg[t][0], dp_reg[t][1], dp_reg[t][2], dp_reg[t][3], fa[kk][0],
-                              fa[kk][1], fa[kk][2], fa[kk][3], b0, b1);
+            const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(sv + vr * D + vc);
+            const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(sv + vr * D + vc + 8);
+            mma_m16n8k16_bf16(
+                dp_reg[t][0],
+                dp_reg[t][1],
+                dp_reg[t][2],
+                dp_reg[t][3],
+                fa[kk][0],
+                fa[kk][1],
+                fa[kk][2],
+                fa[kk][3],
+                b0,
+                b1
+            );
         }
         dot0 += p_reg[t][0] * dp_reg[t][0] + p_reg[t][1] * dp_reg[t][1];
         dot1 += p_reg[t][2] * dp_reg[t][2] + p_reg[t][3] * dp_reg[t][3];
@@ -566,31 +642,40 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     dot1 += __shfl_xor_sync(kFullMask, dot1, 1);
     dot1 += __shfl_xor_sync(kFullMask, dot1, 2);
 
-    // 4. dS = P * (dP - rowdot) * scale -> pack into dsa[kPSteps][4] AND store to sds[kPad, kPad].
+    // 4. Compute dS as P times (dP minus rowdot) times scale. Pack the result
+    //    into dsa[kPSteps][4] and also store it in sds[kPad, kPad].
     std::uint32_t dsa[kPSteps][4];
 #pragma unroll
     for (int kk = 0; kk < kPSteps; ++kk) {
         const int t0 = kk * 2;
         const int t1 = kk * 2 + 1;
         const int c0 = t0 * 8 + g_col * 2;
-        const std::uint32_t a0 = pack_bf16x2(p_reg[t0][0] * (dp_reg[t0][0] - dot0) * scale,
-                                             p_reg[t0][1] * (dp_reg[t0][1] - dot0) * scale);
-        const std::uint32_t a1 = pack_bf16x2(p_reg[t0][2] * (dp_reg[t0][2] - dot1) * scale,
-                                             p_reg[t0][3] * (dp_reg[t0][3] - dot1) * scale);
+        const std::uint32_t a0 = pack_bf16x2(
+            p_reg[t0][0] * (dp_reg[t0][0] - dot0) * scale,
+            p_reg[t0][1] * (dp_reg[t0][1] - dot0) * scale
+        );
+        const std::uint32_t a1 = pack_bf16x2(
+            p_reg[t0][2] * (dp_reg[t0][2] - dot1) * scale,
+            p_reg[t0][3] * (dp_reg[t0][3] - dot1) * scale
+        );
         dsa[kk][0] = a0;
         dsa[kk][1] = a1;
-        *reinterpret_cast<std::uint32_t *>(sds + r0 * kPad + c0) = a0;
-        *reinterpret_cast<std::uint32_t *>(sds + r1 * kPad + c0) = a1;
+        *reinterpret_cast<std::uint32_t*>(sds + r0 * kPad + c0) = a0;
+        *reinterpret_cast<std::uint32_t*>(sds + r1 * kPad + c0) = a1;
         if (t1 < kNTiles) {
             const int c1 = t1 * 8 + g_col * 2;
-            const std::uint32_t a2 = pack_bf16x2(p_reg[t1][0] * (dp_reg[t1][0] - dot0) * scale,
-                                                 p_reg[t1][1] * (dp_reg[t1][1] - dot0) * scale);
-            const std::uint32_t a3 = pack_bf16x2(p_reg[t1][2] * (dp_reg[t1][2] - dot1) * scale,
-                                                 p_reg[t1][3] * (dp_reg[t1][3] - dot1) * scale);
+            const std::uint32_t a2 = pack_bf16x2(
+                p_reg[t1][0] * (dp_reg[t1][0] - dot0) * scale,
+                p_reg[t1][1] * (dp_reg[t1][1] - dot0) * scale
+            );
+            const std::uint32_t a3 = pack_bf16x2(
+                p_reg[t1][2] * (dp_reg[t1][2] - dot1) * scale,
+                p_reg[t1][3] * (dp_reg[t1][3] - dot1) * scale
+            );
             dsa[kk][2] = a2;
             dsa[kk][3] = a3;
-            *reinterpret_cast<std::uint32_t *>(sds + r0 * kPad + c1) = a2;
-            *reinterpret_cast<std::uint32_t *>(sds + r1 * kPad + c1) = a3;
+            *reinterpret_cast<std::uint32_t*>(sds + r0 * kPad + c1) = a2;
+            *reinterpret_cast<std::uint32_t*>(sds + r1 * kPad + c1) = a3;
         } else {
             dsa[kk][2] = 0U;
             dsa[kk][3] = 0U;
@@ -598,8 +683,8 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     }
     if constexpr (kNTiles * 8 < kPad) {
         const int pad_c = kNTiles * 8 + g_col * 2;
-        *reinterpret_cast<std::uint32_t *>(sds + r0 * kPad + pad_c) = 0U;
-        *reinterpret_cast<std::uint32_t *>(sds + r1 * kPad + pad_c) = 0U;
+        *reinterpret_cast<std::uint32_t*>(sds + r0 * kPad + pad_c) = 0U;
+        *reinterpret_cast<std::uint32_t*>(sds + r1 * kPad + pad_c) = 0U;
     }
 
     auto acc_comp_bias = [&](int comp, int col, float o0, float o1, float o2, float o3) {
@@ -619,8 +704,9 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         }
     };
 
-    // 5. dQ = dS @ K directly from dsa registers -> write directly to dqkv (comp 0)!
-    __nv_bfloat16 *dqkv_base = dqkv + qkv_batch_elems + static_cast<std::size_t>(h * D);
+    // 5. Multiply dS by K straight from the dsa registers and write the result to
+    //    dqkv, component 0.
+    __nv_bfloat16* dqkv_base = dqkv + qkv_batch_elems + static_cast<std::size_t>(h * D);
     const int ld_row = lane & 15;
 #pragma unroll
     for (int tj = 0; tj < kOTiles; ++tj) {
@@ -629,32 +715,50 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         for (int kk = 0; kk < kPSteps; ++kk) {
             std::uint32_t b0, b1;
             ldmatrix_x2_trans(b0, b1, sk + (kk * 16 + ld_row) * D + tj * 8);
-            mma_m16n8k16_bf16(o0, o1, o2, o3, dsa[kk][0], dsa[kk][1], dsa[kk][2], dsa[kk][3], b0,
-                              b1);
+            mma_m16n8k16_bf16(
+                o0,
+                o1,
+                o2,
+                o3,
+                dsa[kk][0],
+                dsa[kk][1],
+                dsa[kk][2],
+                dsa[kk][3],
+                b0,
+                b1
+            );
         }
         const int col = tj * 8 + g_col * 2;
         if (r0 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(col)) = pack_bf16x2(o0, o1);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(col)
+            ) = pack_bf16x2(o0, o1);
         }
         if (r1 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(col)) = pack_bf16x2(o2, o3);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(col)
+            ) = pack_bf16x2(o2, o3);
         }
         acc_comp_bias(0, col, o0, o1, o2, o3);
     }
 
-    __syncthreads(); // Barrier 2: sp and sds complete for Phase B
+    __syncthreads();  // Barrier 2: sp and sds complete for Phase B
 
-    // 6. Phase B (warp owns key/value rows r0/r1): dV = P^T @ dO -> write to dqkv (comp 2).
+    // 6. Phase B, where the warp owns key and value rows r0 and r1: multiply P
+    //    transpose by dO and write to dqkv, component 2.
     const int tr_r = ((lane & 16) >> 1) + (lane & 7);
     const int tr_c = warp * 16 + (lane & 8);
 #pragma unroll
     for (int kk = 0; kk < kPSteps; ++kk) {
-        ldmatrix_x4_trans(dsa[kk][0], dsa[kk][1], dsa[kk][2], dsa[kk][3],
-                          sp + (kk * 16 + tr_r) * kPad + tr_c);
+        ldmatrix_x4_trans(
+            dsa[kk][0],
+            dsa[kk][1],
+            dsa[kk][2],
+            dsa[kk][3],
+            sp + (kk * 16 + tr_r) * kPad + tr_c
+        );
     }
 #pragma unroll
     for (int tj = 0; tj < kOTiles; ++tj) {
@@ -663,28 +767,45 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         for (int kk = 0; kk < kPSteps; ++kk) {
             std::uint32_t b0, b1;
             ldmatrix_x2_trans(b0, b1, sdo + (kk * 16 + ld_row) * D + tj * 8);
-            mma_m16n8k16_bf16(o0, o1, o2, o3, dsa[kk][0], dsa[kk][1], dsa[kk][2], dsa[kk][3], b0,
-                              b1);
+            mma_m16n8k16_bf16(
+                o0,
+                o1,
+                o2,
+                o3,
+                dsa[kk][0],
+                dsa[kk][1],
+                dsa[kk][2],
+                dsa[kk][3],
+                b0,
+                b1
+            );
         }
         const int col = tj * 8 + g_col * 2;
         if (r0 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(2 * width + col)) = pack_bf16x2(o0, o1);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(2 * width + col)
+            ) = pack_bf16x2(o0, o1);
         }
         if (r1 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(2 * width + col)) = pack_bf16x2(o2, o3);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(2 * width + col)
+            ) = pack_bf16x2(o2, o3);
         }
         acc_comp_bias(2, col, o0, o1, o2, o3);
     }
 
-    // 7. dK = dS^T @ Q -> write to dqkv (comp 1).
+    // 7. Multiply dS transpose by Q and write to dqkv, component 1.
 #pragma unroll
     for (int kk = 0; kk < kPSteps; ++kk) {
-        ldmatrix_x4_trans(dsa[kk][0], dsa[kk][1], dsa[kk][2], dsa[kk][3],
-                          sds + (kk * 16 + tr_r) * kPad + tr_c);
+        ldmatrix_x4_trans(
+            dsa[kk][0],
+            dsa[kk][1],
+            dsa[kk][2],
+            dsa[kk][3],
+            sds + (kk * 16 + tr_r) * kPad + tr_c
+        );
     }
 #pragma unroll
     for (int tj = 0; tj < kOTiles; ++tj) {
@@ -693,19 +814,31 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
         for (int kk = 0; kk < kPSteps; ++kk) {
             std::uint32_t b0, b1;
             ldmatrix_x2_trans(b0, b1, sq + (kk * 16 + ld_row) * D + tj * 8);
-            mma_m16n8k16_bf16(o0, o1, o2, o3, dsa[kk][0], dsa[kk][1], dsa[kk][2], dsa[kk][3], b0,
-                              b1);
+            mma_m16n8k16_bf16(
+                o0,
+                o1,
+                o2,
+                o3,
+                dsa[kk][0],
+                dsa[kk][1],
+                dsa[kk][2],
+                dsa[kk][3],
+                b0,
+                b1
+            );
         }
         const int col = tj * 8 + g_col * 2;
         if (r0 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(width + col)) = pack_bf16x2(o0, o1);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(width + col)
+            ) = pack_bf16x2(o0, o1);
         }
         if (r1 < S) {
-            *reinterpret_cast<std::uint32_t *>(
-                    dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
-                    static_cast<std::size_t>(width + col)) = pack_bf16x2(o2, o3);
+            *reinterpret_cast<std::uint32_t*>(
+                dqkv_base + static_cast<std::size_t>(r1) * static_cast<std::size_t>(3 * width) +
+                static_cast<std::size_t>(width + col)
+            ) = pack_bf16x2(o2, o3);
         }
         acc_comp_bias(1, col, o0, o1, o2, o3);
     }
@@ -725,11 +858,17 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32) attn_bwd_qkv_bf16_kernel
     }
 }
 
-// Exact FP32 reference attention backward for parity & finite-difference gradcheck.
+// Exact FP32 reference attention backward pass, used for parity checks and
+// finite-difference gradient checks.
 template <int D, int S>
 __global__ void __launch_bounds__(128) attn_bwd_qkv_fp32_kernel(
-        const float *__restrict__ qkv, const float *__restrict__ dout,
-        const float *__restrict__ lse, float *__restrict__ dqkv, int heads, float scale) {
+    const float* __restrict__ qkv,
+    const float* __restrict__ dout,
+    const float* __restrict__ lse,
+    float* __restrict__ dqkv,
+    int heads,
+    float scale
+) {
     __shared__ __align__(128) float sq[S * D];
     __shared__ __align__(128) float sk[S * D];
     __shared__ __align__(128) float sdo[S * D];
@@ -742,37 +881,37 @@ __global__ void __launch_bounds__(128) attn_bwd_qkv_fp32_kernel(
     const int b = bh / heads;
     const int h = bh - b * heads;
     const int width = heads * D;
-    const std::size_t qkv_base =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
-            static_cast<std::size_t>(3 * width);
+    const std::size_t qkv_base = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
+        static_cast<std::size_t>(3 * width);
     const std::size_t do_base =
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(S) *
-            static_cast<std::size_t>(width);
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(S) * static_cast<std::size_t>(width);
     const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(D);
 
     if (lane < S) {
-        lse_s[lane] = lse[static_cast<std::size_t>(bh) * static_cast<std::size_t>(S) +
-                          static_cast<std::size_t>(lane)];
+        lse_s[lane] =
+            lse[static_cast<std::size_t>(bh) * static_cast<std::size_t>(S) +
+                static_cast<std::size_t>(lane)];
     }
     for (int i = lane; i < S * D; i += static_cast<int>(blockDim.x)) {
         const int r = i / D;
         const int c = i - r * D;
-        const std::size_t rbase =
-                qkv_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) +
-                h_off + static_cast<std::size_t>(c);
+        const std::size_t rbase = qkv_base +
+            static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) + h_off +
+            static_cast<std::size_t>(c);
         sq[i] = qkv[rbase];
         sk[i] = qkv[rbase + static_cast<std::size_t>(width)];
-        sdo[i] = dout[do_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
-                      h_off + static_cast<std::size_t>(c)];
+        sdo[i] = dout
+            [do_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(width) + h_off +
+             static_cast<std::size_t>(c)];
     }
     __syncthreads();
 
     for (int i = lane; i < S * S; i += static_cast<int>(blockDim.x)) {
         const int r = i / S;
         const int c = i - r * S;
-        const std::size_t v_row =
-                qkv_base + static_cast<std::size_t>(c) * static_cast<std::size_t>(3 * width) +
-                static_cast<std::size_t>(2 * width) + h_off;
+        const std::size_t v_row = qkv_base +
+            static_cast<std::size_t>(c) * static_cast<std::size_t>(3 * width) +
+            static_cast<std::size_t>(2 * width) + h_off;
         float s_acc = 0.0f;
         float dp_acc = 0.0f;
         for (int k = 0; k < D; ++k) {
@@ -806,59 +945,84 @@ __global__ void __launch_bounds__(128) attn_bwd_qkv_fp32_kernel(
             dk += sds[j * S + r] * sq[j * D + c];
             dv += sp[j * S + r] * sdo[j * D + c];
         }
-        const std::size_t rbase =
-                qkv_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) +
-                h_off + static_cast<std::size_t>(c);
+        const std::size_t rbase = qkv_base +
+            static_cast<std::size_t>(r) * static_cast<std::size_t>(3 * width) + h_off +
+            static_cast<std::size_t>(c);
         dqkv[rbase] = dq;
         dqkv[rbase + static_cast<std::size_t>(width)] = dk;
         dqkv[rbase + static_cast<std::size_t>(2 * width)] = dv;
     }
 }
 
-} // namespace
+}  // namespace
 
-void launch_attn_fwd_qkv_bf16(const __nv_bfloat16 *qkv, __nv_bfloat16 *out, float *lse_out,
-                              int batch, int seq_len, int heads, int head_dim, cudaStream_t stream,
-                              const __nv_bfloat16 *qkv_bias) {
+void launch_attn_fwd_qkv_bf16(
+    const __nv_bfloat16* qkv,
+    __nv_bfloat16* out,
+    float* lse_out,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    const __nv_bfloat16* qkv_bias
+) {
     if (batch <= 0) {
         return;
     }
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (seq_len == 39 && head_dim == 32) {
-        attn_fwd_qkv_bf16_kernel<32, 39, 39, false><<<grid, 96, 0, stream>>>(
-                qkv, qkv_bias, nullptr, out, lse_out, heads, scale);
+        attn_fwd_qkv_bf16_kernel<32, 39, 39, false>
+            <<<grid, 96, 0, stream>>>(qkv, qkv_bias, nullptr, out, lse_out, heads, scale);
     } else if (seq_len == 39 && head_dim == 64) {
-        attn_fwd_qkv_bf16_kernel<64, 39, 39, false><<<grid, 96, 0, stream>>>(
-                qkv, qkv_bias, nullptr, out, lse_out, heads, scale);
+        attn_fwd_qkv_bf16_kernel<64, 39, 39, false>
+            <<<grid, 96, 0, stream>>>(qkv, qkv_bias, nullptr, out, lse_out, heads, scale);
     } else {
-        throw std::invalid_argument("Unsupported BF16 attention geometry (S=" +
-                                    std::to_string(seq_len) + ", D=" + std::to_string(head_dim) +
-                                    ")");
+        throw std::invalid_argument(
+            "Unsupported BF16 attention geometry (S=" + std::to_string(seq_len) +
+            ", D=" + std::to_string(head_dim) + ")"
+        );
     }
 }
 
-void launch_attn_fwd_qkv_selected_bf16(const __nv_bfloat16 *qkv, const std::uint8_t *query_idx,
-                                       __nv_bfloat16 *out, int batch, int sq, int skv, int heads,
-                                       int head_dim, cudaStream_t stream) {
+void launch_attn_fwd_qkv_selected_bf16(
+    const __nv_bfloat16* qkv,
+    const std::uint8_t* query_idx,
+    __nv_bfloat16* out,
+    int batch,
+    int sq,
+    int skv,
+    int heads,
+    int head_dim,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (sq == 16 && skv == 39 && head_dim == 32) {
-        attn_fwd_qkv_bf16_kernel<32, 16, 39, true><<<grid, 32, 0, stream>>>(
-                qkv, nullptr, query_idx, out, nullptr, heads, scale);
+        attn_fwd_qkv_bf16_kernel<32, 16, 39, true>
+            <<<grid, 32, 0, stream>>>(qkv, nullptr, query_idx, out, nullptr, heads, scale);
     } else if (sq == 16 && skv == 39 && head_dim == 64) {
-        attn_fwd_qkv_bf16_kernel<64, 16, 39, true><<<grid, 32, 0, stream>>>(
-                qkv, nullptr, query_idx, out, nullptr, heads, scale);
+        attn_fwd_qkv_bf16_kernel<64, 16, 39, true>
+            <<<grid, 32, 0, stream>>>(qkv, nullptr, query_idx, out, nullptr, heads, scale);
     } else {
         throw std::invalid_argument("Unsupported selected-query BF16 attention geometry");
     }
 }
 
-void launch_attn_fwd_qkv_fp32(const float *qkv, float *out, float *lse_out, int batch, int seq_len,
-                              int heads, int head_dim, cudaStream_t stream) {
+void launch_attn_fwd_qkv_fp32(
+    const float* qkv,
+    float* out,
+    float* lse_out,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
@@ -873,10 +1037,19 @@ void launch_attn_fwd_qkv_fp32(const float *qkv, float *out, float *lse_out, int 
     }
 }
 
-void launch_attn_bwd_qkv_bf16(const __nv_bfloat16 *qkv, const __nv_bfloat16 *dout,
-                              const float *lse, __nv_bfloat16 *dqkv, int batch, int seq_len,
-                              int heads, int head_dim, cudaStream_t stream,
-                              float *dqkv_bias_grad_f32, const __nv_bfloat16 *qkv_bias) {
+void launch_attn_bwd_qkv_bf16(
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* dout,
+    const float* lse,
+    __nv_bfloat16* dqkv,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    float* dqkv_bias_grad_f32,
+    const __nv_bfloat16* qkv_bias
+) {
     if (batch <= 0) {
         return;
     }
@@ -885,41 +1058,65 @@ void launch_attn_bwd_qkv_bf16(const __nv_bfloat16 *qkv, const __nv_bfloat16 *dou
     if (seq_len == 39 && head_dim == 32) {
         if (dqkv_bias_grad_f32 != nullptr) {
             attn_bwd_qkv_bf16_kernel<32, 39, true><<<grid, 96, 0, stream>>>(
-                    qkv, qkv_bias, dout, lse, dqkv, dqkv_bias_grad_f32, heads, scale);
+                qkv,
+                qkv_bias,
+                dout,
+                lse,
+                dqkv,
+                dqkv_bias_grad_f32,
+                heads,
+                scale
+            );
         } else {
-            attn_bwd_qkv_bf16_kernel<32, 39, false><<<grid, 96, 0, stream>>>(
-                    qkv, qkv_bias, dout, lse, dqkv, nullptr, heads, scale);
+            attn_bwd_qkv_bf16_kernel<32, 39, false>
+                <<<grid, 96, 0, stream>>>(qkv, qkv_bias, dout, lse, dqkv, nullptr, heads, scale);
         }
     } else if (seq_len == 39 && head_dim == 64) {
         if (dqkv_bias_grad_f32 != nullptr) {
             attn_bwd_qkv_bf16_kernel<64, 39, true><<<grid, 96, 0, stream>>>(
-                    qkv, qkv_bias, dout, lse, dqkv, dqkv_bias_grad_f32, heads, scale);
+                qkv,
+                qkv_bias,
+                dout,
+                lse,
+                dqkv,
+                dqkv_bias_grad_f32,
+                heads,
+                scale
+            );
         } else {
-            attn_bwd_qkv_bf16_kernel<64, 39, false><<<grid, 96, 0, stream>>>(
-                    qkv, qkv_bias, dout, lse, dqkv, nullptr, heads, scale);
+            attn_bwd_qkv_bf16_kernel<64, 39, false>
+                <<<grid, 96, 0, stream>>>(qkv, qkv_bias, dout, lse, dqkv, nullptr, heads, scale);
         }
     } else {
         throw std::invalid_argument("Unsupported BF16 attention backward geometry");
     }
 }
 
-void launch_attn_bwd_qkv_fp32(const float *qkv, const float *dout, const float *lse, float *dqkv,
-                              int batch, int seq_len, int heads, int head_dim,
-                              cudaStream_t stream) {
+void launch_attn_bwd_qkv_fp32(
+    const float* qkv,
+    const float* dout,
+    const float* lse,
+    float* dqkv,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream
+) {
     if (batch <= 0) {
         return;
     }
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (seq_len == 39 && head_dim == 32) {
-        attn_bwd_qkv_fp32_kernel<32, 39><<<grid, 128, 0, stream>>>(
-                qkv, dout, lse, dqkv, heads, scale);
+        attn_bwd_qkv_fp32_kernel<32, 39>
+            <<<grid, 128, 0, stream>>>(qkv, dout, lse, dqkv, heads, scale);
     } else if (seq_len == 39 && head_dim == 64) {
-        attn_bwd_qkv_fp32_kernel<64, 39><<<grid, 128, 0, stream>>>(
-                qkv, dout, lse, dqkv, heads, scale);
+        attn_bwd_qkv_fp32_kernel<64, 39>
+            <<<grid, 128, 0, stream>>>(qkv, dout, lse, dqkv, heads, scale);
     } else {
         throw std::invalid_argument("Unsupported FP32 attention backward geometry");
     }
 }
 
-} // namespace hydra3::kernels
+}  // namespace hydra3::kernels

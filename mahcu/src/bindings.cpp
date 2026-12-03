@@ -2,6 +2,14 @@
 //
 // Arrays are returned as copies with MahJax's field names and shapes, so the
 // parity harness can diff a state or observation without a translation layer.
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
 #include "mahcu/engine.hpp"
 #include "mahcu/observation.hpp"
 #include "mahcu/round.hpp"
@@ -12,25 +20,20 @@
 #include "mahcu/token_wire.hpp"
 #include "mahcu/yaku.hpp"
 
-#include <cstring>
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-#include <string>
-#include <vector>
-
 namespace py = pybind11;
 using namespace mahcu;
 
 namespace {
 
-template <typename T> py::array_t<T> copy_array(const T *data, std::vector<py::ssize_t> shape) {
+template <typename T>
+py::array_t<T> copy_array(const T* data, std::vector<py::ssize_t> shape) {
     py::array_t<T> out(shape);
     std::memcpy(out.mutable_data(), data, sizeof(T) * static_cast<std::size_t>(out.size()));
     return out;
 }
 
-template <typename T, std::size_t N> py::array_t<T> copy_array(const T (&data)[N]) {
+template <typename T, std::size_t N>
+py::array_t<T> copy_array(const T (&data)[N]) {
     return copy_array(data, {static_cast<py::ssize_t>(N)});
 }
 
@@ -41,11 +44,13 @@ py::array_t<T> copy_array(const T (&data)[A][B]) {
 
 template <typename T, std::size_t A, std::size_t B, std::size_t C>
 py::array_t<T> copy_array(const T (&data)[A][B][C]) {
-    return copy_array(&data[0][0][0], {static_cast<py::ssize_t>(A), static_cast<py::ssize_t>(B),
-                                       static_cast<py::ssize_t>(C)});
+    return copy_array(
+        &data[0][0][0],
+        {static_cast<py::ssize_t>(A), static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(C)}
+    );
 }
 
-py::dict observation_dict(const Observation &obs) {
+py::dict observation_dict(const Observation& obs) {
     py::dict out;
     out["hand"] = copy_array(obs.hand);
     out["is_red"] = copy_array(obs.is_red);
@@ -76,7 +81,7 @@ py::dict observation_dict(const Observation &obs) {
     return out;
 }
 
-py::dict players_dict(const PlayerState &players) {
+py::dict players_dict(const PlayerState& players) {
     py::dict out;
     out["hand"] = copy_array(players.hand);
     out["hand_with_red"] = copy_array(players.hand_with_red);
@@ -104,7 +109,7 @@ py::dict players_dict(const PlayerState &players) {
     return out;
 }
 
-py::dict round_dict(const RoundState &round) {
+py::dict round_dict(const RoundState& round) {
     py::dict out;
     out["action_history"] = copy_array(round.action_history);
     out["round_step"] = round.round_step;
@@ -138,7 +143,7 @@ py::dict round_dict(const RoundState &round) {
     return out;
 }
 
-py::dict state_dict(const State &state) {
+py::dict state_dict(const State& state) {
     py::dict out;
     out["current_player"] = state.current_player;
     out["legal_action_mask"] = copy_array(state.legal_action_mask);
@@ -154,28 +159,36 @@ py::dict state_dict(const State &state) {
 }
 
 class Context {
-  public:
-    explicit Context(const std::string &table_directory) {
+public:
+    explicit Context(const std::string& table_directory) {
         std::string error;
         if (!load_tables(table_directory, tables_, error)) {
             throw std::runtime_error(error);
         }
     }
-    TableSet &tables() { return tables_; }
 
-  private:
+    TableSet& tables() {
+        return tables_;
+    }
+
+private:
     TableSet tables_;
 };
 
 class Game {
-  public:
-    Game(Context &context, int round_limit, bool one_round)
-        : context_(&context), config_{.rules = RuleConfig{},
-                                     .round_limit = static_cast<i8>(round_limit),
-                                     .one_round = one_round} {}
+public:
+    Game(Context& context, int round_limit, bool one_round)
+        : context_(&context),
+          config_{
+              .rules = RuleConfig{},
+              .round_limit = static_cast<i8>(round_limit),
+              .one_round = one_round
+          } {}
 
-    void reset(const py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast> &ids,
-               int dealer) {
+    void reset(
+        const py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>& ids,
+        int dealer
+    ) {
         if (ids.ndim() != 1 || ids.shape(0) != kPhysicalTiles) {
             throw std::invalid_argument("deck must have 136 physical tile ids");
         }
@@ -187,9 +200,10 @@ class Game {
         reset_with_dealer(context_->tables().view, state_, dealer, prepared, config_);
     }
 
-    void
-    step(int action,
-         const py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast> &next_ids) {
+    void step(
+        int action,
+        const py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>& next_ids
+    ) {
         if (next_ids.ndim() != 1 || next_ids.shape(0) != kPhysicalTiles) {
             throw std::invalid_argument("next deck must have 136 physical tile ids");
         }
@@ -204,9 +218,13 @@ class Game {
         return observation_dict(obs);
     }
 
-    py::dict state() const { return state_dict(state_); }
+    py::dict state() const {
+        return state_dict(state_);
+    }
 
-    py::array_t<std::uint8_t> legal_mask() const { return copy_array(state_.legal_action_mask); }
+    py::array_t<std::uint8_t> legal_mask() const {
+        return copy_array(state_.legal_action_mask);
+    }
 
     py::array_t<float> encode_tokens() const {
         py::array_t<float> out({kTokenCount, kTokenWidth});
@@ -226,19 +244,28 @@ class Game {
         return out;
     }
 
-    int current_player() const { return state_.current_player; }
-    bool terminated() const { return state_.terminated != 0; }
-    int step_count() const { return state_.step_count; }
+    int current_player() const {
+        return state_.current_player;
+    }
 
-  private:
-    Context *context_;
+    bool terminated() const {
+        return state_.terminated != 0;
+    }
+
+    int step_count() const {
+        return state_.step_count;
+    }
+
+private:
+    Context* context_;
     EngineConfig config_{};
     State state_{};
 };
 
-py::array_t<bool>
-can_win_all(Context &context,
-            const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+py::array_t<bool> can_win_all(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -248,8 +275,9 @@ can_win_all(Context &context,
 }
 
 py::array_t<bool> discard_tenpai_all(
-        Context &context,
-        const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -258,9 +286,10 @@ py::array_t<bool> discard_tenpai_all(
     return copy_array(result);
 }
 
-py::array_t<std::int8_t>
-shanten_detailed(Context &context,
-                 const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+py::array_t<std::int8_t> shanten_detailed(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -269,8 +298,10 @@ shanten_detailed(Context &context,
     return copy_array(result, {kTileTypes, 3});
 }
 
-int shanten_of(Context &context,
-               const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+int shanten_of(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -284,29 +315,41 @@ int shanten_of(Context &context,
     return shanten_number(context.tables().view, counts);
 }
 
-bool is_tenpai(Context &context,
-               const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+bool is_tenpai(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     return hand_is_tenpai(context.tables().view, hand.data());
 }
 
-bool can_tsumo(Context &context,
-               const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand) {
+bool can_tsumo(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
+) {
     return hand_can_tsumo(context.tables().view, hand.data());
 }
 
-bool can_ron(Context &context,
-             const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand,
-             int tile) {
+bool can_ron(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand,
+    int tile
+) {
     return hand_can_ron(context.tables().view, hand.data(), tile);
 }
 
-py::dict
-judge_debug(Context &context,
-            const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand,
-            const py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast> &melds,
-            int n_meld, int last_tile, bool riichi, bool is_ron, int prevalent_wind, int seat_wind,
-            const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> &dora,
-            bool use_red_fives) {
+py::dict judge_debug(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand,
+    const py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast>& melds,
+    int n_meld,
+    int last_tile,
+    bool riichi,
+    bool is_ron,
+    int prevalent_wind,
+    int seat_wind,
+    const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& dora,
+    bool use_red_fives
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -325,9 +368,20 @@ judge_debug(Context &context,
         dora_array[type] = static_cast<i8>(dora.data()[type]);
     }
     YakuBreakdown breakdown{};
-    const YakuValue value = yaku_evaluate(context.tables().view, hand.data(), meld_array, n_meld,
-                                          last_tile, riichi, is_ron, prevalent_wind, seat_wind,
-                                          dora_array, use_red_fives, &breakdown);
+    const YakuValue value = yaku_evaluate(
+        context.tables().view,
+        hand.data(),
+        meld_array,
+        n_meld,
+        last_tile,
+        riichi,
+        is_ron,
+        prevalent_wind,
+        seat_wind,
+        dora_array,
+        use_red_fives,
+        &breakdown
+    );
     py::dict details;
     details["has_yaku"] = value.has_yaku;
     details["fan"] = value.fan;
@@ -345,13 +399,19 @@ judge_debug(Context &context,
     return details;
 }
 
-py::tuple judge(Context &context,
-                const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast> &hand,
-                const py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast> &melds,
-                int n_meld, int last_tile, bool riichi, bool is_ron, int prevalent_wind,
-                int seat_wind,
-                const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> &dora,
-                bool use_red_fives) {
+py::tuple judge(
+    Context& context,
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand,
+    const py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast>& melds,
+    int n_meld,
+    int last_tile,
+    bool riichi,
+    bool is_ron,
+    int prevalent_wind,
+    int seat_wind,
+    const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& dora,
+    bool use_red_fives
+) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
     }
@@ -363,34 +423,49 @@ py::tuple judge(Context &context,
     for (int type = 0; type < kTileTypes; ++type) {
         dora_array[type] = static_cast<i8>(dora.data()[type]);
     }
-    const YakuValue value =
-            yaku_evaluate(context.tables().view, hand.data(), meld_array, n_meld, last_tile, riichi,
-                          is_ron, prevalent_wind, seat_wind, dora_array, use_red_fives);
+    const YakuValue value = yaku_evaluate(
+        context.tables().view,
+        hand.data(),
+        meld_array,
+        n_meld,
+        last_tile,
+        riichi,
+        is_ron,
+        prevalent_wind,
+        seat_wind,
+        dora_array,
+        use_red_fives
+    );
     return py::make_tuple(value.has_yaku, value.fan, value.fu);
 }
 
-} // namespace
+}  // namespace
 
 PYBIND11_MODULE(mahcu_core, m) {
     m.doc() = "Batched riichi rule core for hydra3 (parity + rollout)";
 
     py::class_<Context>(m, "Context")
-            .def(py::init<const std::string &>(), py::arg("table_directory"));
+        .def(py::init<const std::string&>(), py::arg("table_directory"));
 
     py::class_<Game>(m, "Game")
-            .def(py::init<Context &, int, bool>(), py::arg("context"), py::arg("round_limit") = 7,
-                 py::arg("one_round") = false, py::keep_alive<1, 2>())
-            .def("reset", &Game::reset, py::arg("physical_ids"), py::arg("dealer"))
-            .def("step", &Game::step, py::arg("action"), py::arg("next_physical_ids"))
-            .def("observe", &Game::observe)
-            .def("state", &Game::state)
-            .def("legal_mask", &Game::legal_mask)
+        .def(
+            py::init<Context&, int, bool>(),
+            py::arg("context"),
+            py::arg("round_limit") = 7,
+            py::arg("one_round") = false,
+            py::keep_alive<1, 2>()
+        )
+        .def("reset", &Game::reset, py::arg("physical_ids"), py::arg("dealer"))
+        .def("step", &Game::step, py::arg("action"), py::arg("next_physical_ids"))
+        .def("observe", &Game::observe)
+        .def("state", &Game::state)
+        .def("legal_mask", &Game::legal_mask)
         .def("encode_tokens", &Game::encode_tokens)
         .def("encode_tokens_bf16", &Game::encode_tokens_bf16)
         .def("encode_action_descriptors", &Game::encode_action_descriptors)
-            .def_property_readonly("current_player", &Game::current_player)
-            .def_property_readonly("terminated", &Game::terminated)
-            .def_property_readonly("step_count", &Game::step_count);
+        .def_property_readonly("current_player", &Game::current_player)
+        .def_property_readonly("terminated", &Game::terminated)
+        .def_property_readonly("step_count", &Game::step_count);
 
     m.def("can_win_all", &can_win_all);
     m.def("discard_tenpai_all", &discard_tenpai_all);

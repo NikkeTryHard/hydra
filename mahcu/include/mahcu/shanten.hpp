@@ -14,7 +14,7 @@ namespace mahcu {
 inline constexpr int kShantenNotInHand = 14;
 
 // Raw (one-based) normal shanten before the conventional -1.
-MAHCU_HD inline int shanten_normal(const Tables &tables, const i32 *counts34) {
+MAHCU_HD inline int shanten_normal(const Tables& tables, const i32* counts34) {
     i32 codes[4] = {};
     for (int suit = 0; suit < 3; ++suit) {
         for (int rank = 0; rank < 9; ++rank) {
@@ -34,12 +34,10 @@ MAHCU_HD inline int shanten_normal(const Tables &tables, const i32 *counts34) {
         without_pair[group][0] = 0;
         with_pair[group][0] = static_cast<int>((packed >> 8U) & 3U);
         for (int step = 1; step <= 4; ++step) {
-            without_pair[group][step] =
-                    without_pair[group][step - 1] +
-                    static_cast<int>((packed >> (static_cast<u32>(step - 1) * 2U)) & 3U);
-            with_pair[group][step] =
-                    with_pair[group][step - 1] +
-                    static_cast<int>((packed >> (static_cast<u32>(4 + step) * 2U)) & 3U);
+            without_pair[group][step] = without_pair[group][step - 1] +
+                static_cast<int>((packed >> (static_cast<u32>(step - 1) * 2U)) & 3U);
+            with_pair[group][step] = with_pair[group][step - 1] +
+                static_cast<int>((packed >> (static_cast<u32>(4 + step) * 2U)) & 3U);
         }
     }
 
@@ -63,7 +61,7 @@ MAHCU_HD inline int shanten_normal(const Tables &tables, const i32 *counts34) {
                     for (int group = 0; group < 4; ++group) {
                         costs += without_pair[group][alloc[group]];
                         const int extra =
-                                with_pair[group][alloc[group]] - without_pair[group][alloc[group]];
+                            with_pair[group][alloc[group]] - without_pair[group][alloc[group]];
                         pair_extra = extra < pair_extra ? extra : pair_extra;
                     }
                     const int total = costs + pair_extra;
@@ -75,7 +73,7 @@ MAHCU_HD inline int shanten_normal(const Tables &tables, const i32 *counts34) {
     return best;
 }
 
-MAHCU_HD inline int shanten_seven_pairs(const i32 *counts34) {
+MAHCU_HD inline int shanten_seven_pairs(const i32* counts34) {
     int pairs = 0;
     int kinds = 0;
     for (int type = 0; type < kTileTypes; ++type) {
@@ -86,7 +84,7 @@ MAHCU_HD inline int shanten_seven_pairs(const i32 *counts34) {
     return 7 - pairs + (missing_kinds > 0 ? missing_kinds : 0);
 }
 
-MAHCU_HD inline int shanten_thirteen_orphans(const i32 *counts34) {
+MAHCU_HD inline int shanten_thirteen_orphans(const i32* counts34) {
     int pairs = 0;
     int kinds = 0;
     for (int tile = 0; tile < kTileTypes; ++tile) {
@@ -100,7 +98,7 @@ MAHCU_HD inline int shanten_thirteen_orphans(const i32 *counts34) {
 }
 
 // Standard notation: 0 is tenpai, -1 is a complete hand.
-MAHCU_HD inline int shanten_number(const Tables &tables, const i32 *counts34) {
+MAHCU_HD inline int shanten_number(const Tables& tables, const i32* counts34) {
     const int normal = shanten_normal(tables, counts34);
     const int pairs = shanten_seven_pairs(counts34);
     const int orphans = shanten_thirteen_orphans(counts34);
@@ -111,7 +109,7 @@ MAHCU_HD inline int shanten_number(const Tables &tables, const i32 *counts34) {
 
 // After discarding each held face, the three shaped shanten numbers. Entries
 // for faces the hand does not hold are kShantenNotInHand.
-MAHCU_HD inline void shanten_detailed_discard(const Tables &tables, const i8 *hand37, i8 *out34x3) {
+MAHCU_HD inline void shanten_detailed_discard(const Tables& tables, const i8* hand37, i8* out34x3) {
     i32 counts[kTileTypes];
     for (int type = 0; type < kTileTypes; ++type) {
         counts[type] = hand37[type];
@@ -138,4 +136,4 @@ MAHCU_HD inline void shanten_detailed_discard(const Tables &tables, const i8 *ha
     }
 }
 
-} // namespace mahcu
+}  // namespace mahcu

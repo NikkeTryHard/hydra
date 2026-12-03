@@ -55,8 +55,9 @@ MAHCU_HD inline u16 river_mark_claimed(u16 entry, int action, int src) {
     packed = static_cast<u16>(packed & ~(0x7U << kRiverMeldTypeShift));
     packed = static_cast<u16>(packed | kRiverGrayBit);
     packed = static_cast<u16>(packed | (static_cast<u16>(src & 0x3) << kRiverSrcShift));
-    packed = static_cast<u16>(packed | (static_cast<u16>(river_meld_type_from_action(action))
-                                        << kRiverMeldTypeShift));
+    packed = static_cast<u16>(
+        packed | (static_cast<u16>(river_meld_type_from_action(action)) << kRiverMeldTypeShift)
+    );
     return packed;
 }
 
@@ -81,4 +82,4 @@ MAHCU_HD inline bool river_is_tsumogiri(u16 entry) {
     return entry != kEmptyRiver && (entry & kRiverTsumogiriBit) != 0;
 }
 
-} // namespace mahcu
+}  // namespace mahcu
