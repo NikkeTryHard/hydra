@@ -17,8 +17,10 @@ inline constexpr u16 kEmptyMeld = 0xFFFF;
 MAHCU_HD inline u16 meld_make(int action, int target, int src) {
     const u16 target_is_red = is_red_tile(target) ? 1 : 0;
     const u16 target_type = static_cast<u16>(to_tile_type(target));
-    return static_cast<u16>((target_is_red << 15) | (static_cast<u16>(src) << 13) |
-                            (target_type << 7) | static_cast<u16>(action));
+    return static_cast<u16>(
+        (target_is_red << 15) | (static_cast<u16>(src) << 13) | (target_type << 7) |
+        static_cast<u16>(action)
+    );
 }
 
 MAHCU_HD inline bool meld_is_empty(u16 meld) {
@@ -150,4 +152,4 @@ MAHCU_HD inline int meld_prohibitive_tile_type_after_chi(int action, int target)
     return chi_index(action) == 0 ? type + 3 : type - 3;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

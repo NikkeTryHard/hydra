@@ -1,20 +1,20 @@
 // Cache table loading and the derived one-byte suit flags.
 #include "mahcu/tables.hpp"
 
-#include "mahcu/common.hpp"
-#include "mahcu/tables_io.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <string>
 #include <vector>
 
+#include "mahcu/common.hpp"
+#include "mahcu/tables_io.hpp"
+
 namespace mahcu {
 namespace {
 
 template <typename T>
-bool read_binary(const std::string &path, std::size_t count, std::vector<T> &out) {
+bool read_binary(const std::string& path, std::size_t count, std::vector<T>& out) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) {
         return false;
@@ -25,11 +25,11 @@ bool read_binary(const std::string &path, std::size_t count, std::vector<T> &out
     }
     stream.seekg(0);
     out.resize(count);
-    stream.read(reinterpret_cast<char *>(out.data()), size);
+    stream.read(reinterpret_cast<char*>(out.data()), size);
     return stream.good();
 }
 
-bool shape_is_melds(const std::vector<u32> &bits, int code) {
+bool shape_is_melds(const std::vector<u32>& bits, int code) {
     const std::size_t word = static_cast<std::size_t>(code) >> 5;
     if (code < 0 || word >= bits.size()) {
         return false;
@@ -37,7 +37,7 @@ bool shape_is_melds(const std::vector<u32> &bits, int code) {
     return ((bits[word] >> (static_cast<u32>(code) & 31U)) & 1U) != 0;
 }
 
-void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
+void derive_suit_flags(const std::vector<u32>& bits, std::vector<u8>& flags) {
     flags.assign(kSuitFlagsBytes, 0);
     std::vector<u8> raw(kSuitCodeCount, 0);
     // Pass 1: complete and one-draw bits for every shape.
@@ -79,7 +79,7 @@ void derive_suit_flags(const std::vector<u32> &bits, std::vector<u8> &flags) {
     }
 }
 
-bool pack_shanten(const std::vector<u32> &raw, std::vector<u32> &packed) {
+bool pack_shanten(const std::vector<u32>& raw, std::vector<u32>& packed) {
     packed.assign(kShantenRowCount, 0);
     for (std::size_t row = 0; row < kShantenRowCount; ++row) {
         u32 word = 0;
@@ -96,9 +96,9 @@ bool pack_shanten(const std::vector<u32> &raw, std::vector<u32> &packed) {
     return true;
 }
 
-} // namespace
+}  // namespace
 
-bool load_tables(const std::string &directory, TableSet &set, std::string &error) {
+bool load_tables(const std::string& directory, TableSet& set, std::string& error) {
     const std::string hand_path = directory + "/hand_cache.bin";
     const std::string yaku_path = directory + "/yaku_cache.bin";
     const std::string shanten_path = directory + "/shanten_cache.bin";
@@ -127,4 +127,4 @@ bool load_tables(const std::string &directory, TableSet &set, std::string &error
     return true;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

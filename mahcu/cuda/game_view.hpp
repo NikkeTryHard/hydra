@@ -12,27 +12,32 @@
 #pragma once
 
 #include "fast_state.hpp"
-
 #include "mahcu/state.hpp"
 
 namespace mahcu::fast {
 
 inline constexpr unsigned int kFullWarp = 0xFFFFFFFFU;
 
-// History entries are re-encoded so that every raw channel value in -1..86
-// round-trips: ((player + 1) << 9) | ((tsumogiri + 1) << 7) | (action + 1).
-// Zero therefore encodes the empty (-1, -1, -1) slot.
+// History entries are re-encoded so every raw channel value from -1 to 86
+// survives a round trip. The player and tsumogiri fields are stored nine and
+// seven bits up, each with one added so they shift into an unsigned range, and
+// the action sits in the low bits with one added. Zero therefore encodes the
+// empty (-1, -1, -1) slot.
 MAHCU_HD MAHCU_INLINE u16 view_hist_encode(int player, int action, int tsumogiri) {
-    return static_cast<u16>((static_cast<u32>(player + 1) << 9U) |
-                            (static_cast<u32>(tsumogiri + 1) << 7U) |
-                            static_cast<u32>(action + 1));
+    return static_cast<u16>(
+        (static_cast<u32>(player + 1) << 9U) | (static_cast<u32>(tsumogiri + 1) << 7U) |
+        static_cast<u32>(action + 1)
+    );
 }
+
 MAHCU_HD MAHCU_INLINE int view_hist_player(u16 h) {
     return static_cast<int>((h >> 9U) & 7U) - 1;
 }
+
 MAHCU_HD MAHCU_INLINE int view_hist_action(u16 h) {
     return static_cast<int>(h & 0x7FU) - 1;
 }
+
 MAHCU_HD MAHCU_INLINE int view_hist_tsumogiri(u16 h) {
     return static_cast<int>((h >> 7U) & 3U) - 1;
 }
@@ -44,19 +49,19 @@ MAHCU_HD MAHCU_INLINE int view_hist_tsumogiri(u16 h) {
 // after the history scan. Keeping them out of the view saves 400 B per warp.
 struct GameView {
     u16 river[kPlayers * kMaxRiverTiles];  // absolute seat-major, kEmptyRiver past discard_counts
-    u16 melds[kPlayers * kMaxMelds];       // absolute seat-major
+    u16 melds[kPlayers * kMaxMelds];  // absolute seat-major
     i32 score[kPlayers];
     i32 honba;
     i32 next_deck_ix;
-    u32 legal[3];      // env legal_action_mask bits 0..86
-    u32 can_win_lo;    // actor can_win faces 0..31
-    u32 can_win_hi;    // actor can_win faces 32..33
-    u32 pon_lo;        // actor faces with pon[actor][face] > 0 (0..31)
-    u32 pon_hi;        // ... faces 32..33
-    u32 flags0;        // fast kFlags0 bit layout (riichi, declared, double, ippatsu, furiten x2,
-                       // concealed, has_won)
+    u32 legal[3];  // env legal_action_mask bits 0..86
+    u32 can_win_lo;  // actor can_win faces 0..31
+    u32 can_win_hi;  // actor can_win faces 32..33
+    u32 pon_lo;  // actor faces with pon[actor][face] > 0 (0..31)
+    u32 pon_hi;  // ... faces 32..33
+    u32 flags0;  // fast kFlags0 bit layout (riichi, declared, double, ippatsu, furiten x2,
+    // concealed, has_won)
     i8 hand[kTileTypes];  // actor 34-face counts (red fives folded in)
-    u8 red[3];            // actor red five counts (hand_with_red[actor][34..36])
+    u8 red[3];  // actor red five counts (hand_with_red[actor][34..36])
     i8 dora[kMaxDoraIndicators];
     i8 seat_wind[kPlayers];
     i8 meld_counts[kPlayers];
@@ -84,7 +89,7 @@ inline constexpr int kViewScratchWords = kHotWords;
 // Gathers the view of `states[game]`. All 32 lanes must call it; the caller
 // issues `__syncwarp()` before reading the view. `hist` is per-warp scratch of
 // `kActionHistoryLength` entries and must not alias anything the view uses.
-__device__ inline void load_view_from_state(const State &st, GameView &v, u16 *hist, int lane) {
+__device__ inline void load_view_from_state(const State& st, GameView& v, u16* hist, int lane) {
     const int cur = st.current_player;
     for (int i = lane; i < kPlayers * kMaxRiverTiles; i += 32) {
         v.river[i] = st.players.river[i / kMaxRiverTiles][i % kMaxRiverTiles];
@@ -93,8 +98,11 @@ __device__ inline void load_view_from_state(const State &st, GameView &v, u16 *h
         v.melds[lane] = st.players.melds[lane >> 2][lane & 3];
     }
     for (int s = lane; s < kActionHistoryLength; s += 32) {
-        hist[s] = view_hist_encode(st.round.action_history[0][s], st.round.action_history[1][s],
-                                   st.round.action_history[2][s]);
+        hist[s] = view_hist_encode(
+            st.round.action_history[0][s],
+            st.round.action_history[1][s],
+            st.round.action_history[2][s]
+        );
     }
     const int f1 = lane + 32;
     v.hand[lane] = st.players.hand[cur][lane];
@@ -111,8 +119,8 @@ __device__ inline void load_view_from_state(const State &st, GameView &v, u16 *h
     const u32 pn_hi = __ballot_sync(kFullWarp, pn1);
     const u32 l0 = __ballot_sync(kFullWarp, st.legal_action_mask[lane] != 0);
     const u32 l1 = __ballot_sync(kFullWarp, st.legal_action_mask[32 + lane] != 0);
-    const u32 l2 = __ballot_sync(kFullWarp,
-                                 lane < kMaxActions - 64 && st.legal_action_mask[64 + lane] != 0);
+    const u32 l2 =
+        __ballot_sync(kFullWarp, lane < kMaxActions - 64 && st.legal_action_mask[64 + lane] != 0);
     const bool pl = lane < kPlayers;
     const int p = lane & 3;
     const u32 riichi = __ballot_sync(kFullWarp, pl && st.players.riichi[p]) & 0xFU;
@@ -145,7 +153,7 @@ __device__ inline void load_view_from_state(const State &st, GameView &v, u16 *h
         v.pon_lo = pn_lo;
         v.pon_hi = pn_hi & 3U;
         v.flags0 = riichi | (declared << 4U) | (dbl << 8U) | (ipp << 12U) | (fd << 16U) |
-                   (fp << 20U) | (conc << 24U) | (won << 28U);
+            (fp << 20U) | (conc << 24U) | (won << 28U);
         v.honba = st.round.honba;
         v.next_deck_ix = st.round.next_deck_ix;
         v.cur = static_cast<i8>(cur);
@@ -166,8 +174,14 @@ __device__ inline void load_view_from_state(const State &st, GameView &v, u16 *h
 // Gathers the view of fast lane `game` straight from the AoSoA buffers. `hw`
 // is per-warp shared scratch of kViewScratchWords words. The mapping mirrors
 // `unpack_fast_to_state(..., load_history = true)` field for field.
-__device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameView &v, u16 *hist,
-                                           u32 *hw, int lane) {
+__device__ inline void load_view_from_fast(
+    const DeviceBatch& b,
+    int game,
+    GameView& v,
+    u16* hist,
+    u32* hw,
+    int lane
+) {
     const u32 base = aosoa_idx(game, kHotWords, 0);
     hw[lane] = b.hot[base + (static_cast<u32>(lane) << 5U)];
     if (lane < kHotWords - 32) {
@@ -184,8 +198,8 @@ __device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameV
         const int p = i / kMaxRiverTiles;
         const int s = i - p * kMaxRiverTiles;
         const int dcnt = static_cast<int>((dmeta >> static_cast<u32>(p * 5)) & 0x1FU);
-        v.river[i] = (s < dcnt) ? b.river[aosoa_idx(game, kPlayers * kMaxRiverTiles, i)]
-                                : kEmptyRiver;
+        v.river[i] =
+            (s < dcnt) ? b.river[aosoa_idx(game, kPlayers * kMaxRiverTiles, i)] : kEmptyRiver;
     }
     u16 meld_word = kEmptyMeld;
     if (lane < kPlayers * kMaxMelds) {
@@ -196,8 +210,11 @@ __device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameV
         u16 enc = 0U;
         if (s < rstep) {
             const u32 h = b.history[aosoa_idx(game, kActionHistoryLength, s)];
-            enc = view_hist_encode(static_cast<int>((h >> 9U) & 3U), static_cast<int>(h & 0x7FU),
-                                   static_cast<int>((h >> 7U) & 3U) - 1);
+            enc = view_hist_encode(
+                static_cast<int>((h >> 9U) & 3U),
+                static_cast<int>(h & 0x7FU),
+                static_cast<int>((h >> 7U) & 3U) - 1
+            );
         }
         hist[s] = enc;
     }
@@ -214,7 +231,7 @@ __device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameV
     const int mcnt_cur = static_cast<int>((hz >> 24U) & 7U);
     const bool is_pon_slot = lane < kMaxMelds && lane < mcnt_cur;
     const u16 cur_meld =
-            static_cast<u16>(__shfl_sync(kFullWarp, static_cast<u32>(meld_word), cur * 4 + (lane & 3)));
+        static_cast<u16>(__shfl_sync(kFullWarp, static_cast<u32>(meld_word), cur * 4 + (lane & 3)));
     const bool pon_here = is_pon_slot && meld_is_pon(cur_meld);
     const int pon_type = pon_here ? meld_target_type(cur_meld) : 0;
     u32 pon_lo = (pon_here && pon_type < 32) ? (1U << static_cast<u32>(pon_type)) : 0U;
@@ -224,15 +241,14 @@ __device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameV
         pon_hi |= __shfl_xor_sync(kFullWarp, pon_hi, off);
     }
 
-    const ColdMeta &cm = b.cold[game];
+    const ColdMeta& cm = b.cold[game];
     if (lane < kPlayers) {
         const u32 hzp = hw[kHandZ0 + lane];
         v.score[lane] = cm.score[lane];
         v.seat_wind[lane] = cm.seat_wind[lane];
         v.meld_counts[lane] = static_cast<i8>((hzp >> 24U) & 7U);
         v.n_kan[lane] = static_cast<i8>((hzp >> 27U) & 7U);
-        v.discard_counts[lane] =
-                static_cast<i8>((dmeta >> static_cast<u32>(lane * 5)) & 0x1FU);
+        v.discard_counts[lane] = static_cast<i8>((dmeta >> static_cast<u32>(lane * 5)) & 0x1FU);
     }
     if (lane < kMaxDoraIndicators) {
         v.dora[lane] = cm.dora_indicators[lane];
@@ -267,19 +283,21 @@ __device__ inline void load_view_from_fast(const DeviceBatch &b, int game, GameV
 }
 
 struct StateViewLoader {
-    const State *states;
-    __device__ void load(int game, GameView &v, u16 *hist, u32 * /*hw*/, int lane) const {
+    const State* states;
+
+    __device__ void load(int game, GameView& v, u16* hist, u32* /*hw*/, int lane) const {
         load_view_from_state(states[game], v, hist, lane);
     }
 };
 
 struct FastViewLoader {
     DeviceBatch batch;
-    __device__ void load(int game, GameView &v, u16 *hist, u32 *hw, int lane) const {
+
+    __device__ void load(int game, GameView& v, u16* hist, u32* hw, int lane) const {
         load_view_from_fast(batch, game, v, hist, hw, lane);
     }
 };
 
-#endif // __CUDACC__
+#endif  // __CUDACC__
 
-} // namespace mahcu::fast
+}  // namespace mahcu::fast

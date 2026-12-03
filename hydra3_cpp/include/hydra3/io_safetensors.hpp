@@ -41,7 +41,9 @@ struct StTensorInfo {
         return n;
     }
 
-    [[nodiscard]] std::size_t nbytes() const noexcept { return data_end - data_begin; }
+    [[nodiscard]] std::size_t nbytes() const noexcept {
+        return data_end - data_begin;
+    }
 };
 
 struct StWriteTensor {
@@ -53,48 +55,53 @@ struct StWriteTensor {
 
 // Zero-copy mmap reader for HuggingFace safetensors files.
 class SafeTensorsFile {
-  public:
-    explicit SafeTensorsFile(const std::filesystem::path &path);
+public:
+    explicit SafeTensorsFile(const std::filesystem::path& path);
     ~SafeTensorsFile();
 
-    SafeTensorsFile(const SafeTensorsFile &) = delete;
-    SafeTensorsFile &operator=(const SafeTensorsFile &) = delete;
-    SafeTensorsFile(SafeTensorsFile &&other) noexcept;
-    SafeTensorsFile &operator=(SafeTensorsFile &&other) noexcept;
+    SafeTensorsFile(const SafeTensorsFile&) = delete;
+    SafeTensorsFile& operator=(const SafeTensorsFile&) = delete;
+    SafeTensorsFile(SafeTensorsFile&& other) noexcept;
+    SafeTensorsFile& operator=(SafeTensorsFile&& other) noexcept;
 
-    [[nodiscard]] const std::map<std::string, std::string> &metadata() const noexcept {
+    [[nodiscard]] const std::map<std::string, std::string>& metadata() const noexcept {
         return metadata_;
     }
-    [[nodiscard]] const std::map<std::string, StTensorInfo> &tensors() const noexcept {
+
+    [[nodiscard]] const std::map<std::string, StTensorInfo>& tensors() const noexcept {
         return tensors_;
     }
+
     [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
-    [[nodiscard]] const StTensorInfo &info(std::string_view name) const;
+    [[nodiscard]] const StTensorInfo& info(std::string_view name) const;
     [[nodiscard]] std::span<const std::byte> bytes(std::string_view name) const;
 
     template <typename T>
     [[nodiscard]] std::span<const T> view(std::string_view name, StDtype expected) const {
-        const StTensorInfo &ti = info(name);
+        const StTensorInfo& ti = info(name);
         if (ti.dtype != expected) {
             throw std::runtime_error("safetensors dtype mismatch for " + std::string(name));
         }
         const std::span<const std::byte> raw = bytes(name);
-        return {reinterpret_cast<const T *>(raw.data()), raw.size() / sizeof(T)};
+        return {reinterpret_cast<const T*>(raw.data()), raw.size() / sizeof(T)};
     }
 
-  private:
+private:
     void unmap() noexcept;
 
-    const std::byte *mapped_ = nullptr;
+    const std::byte* mapped_ = nullptr;
     std::size_t mapped_size_ = 0;
     std::size_t data_base_ = 0;
     std::map<std::string, std::string> metadata_;
     std::map<std::string, StTensorInfo> tensors_;
 };
 
-// Crash-safe atomic safetensors writer (tmp O_EXCL -> write -> fsync -> rename -> dir fsync).
-void write_safetensors_atomic(const std::filesystem::path &path,
-                              std::span<const StWriteTensor> tensors,
-                              const std::map<std::string, std::string> &metadata);
+// Crash-safe safetensors writer: create a temporary file exclusively, write it,
+// fsync the file, rename it into place, then fsync the directory.
+void write_safetensors_atomic(
+    const std::filesystem::path& path,
+    std::span<const StWriteTensor> tensors,
+    const std::map<std::string, std::string>& metadata
+);
 
-} // namespace hydra3
+}  // namespace hydra3

@@ -14,7 +14,7 @@ constexpr std::uint32_t kMultB = 0x58f38dedU;
 constexpr std::uint32_t kMixMultL = 0xca01f9ddU;
 constexpr std::uint32_t kMixMultR = 0x4973f715U;
 
-constexpr std::uint32_t hashmix(std::uint32_t value, std::uint32_t &hash_const) noexcept {
+constexpr std::uint32_t hashmix(std::uint32_t value, std::uint32_t& hash_const) noexcept {
     value ^= hash_const;
     hash_const *= kMultA;
     value *= hash_const;
@@ -28,10 +28,13 @@ constexpr std::uint32_t mix(std::uint32_t x, std::uint32_t y) noexcept {
     return result;
 }
 
-} // namespace
+}  // namespace
 
-std::uint64_t derive_seed(std::uint64_t root, std::string_view purpose,
-                          std::uint64_t index) noexcept {
+std::uint64_t derive_seed(
+    std::uint64_t root,
+    std::string_view purpose,
+    std::uint64_t index
+) noexcept {
     std::vector<std::uint32_t> entropy;
     entropy.reserve(5U + (purpose.size() + 3U) / 4U);
     entropy.push_back(static_cast<std::uint32_t>(root & 0xffffffffULL));
@@ -81,4 +84,4 @@ std::uint64_t derive_seed(std::uint64_t root, std::string_view purpose,
     return static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1]) << 32U);
 }
 
-} // namespace hydra3
+}  // namespace hydra3

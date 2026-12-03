@@ -1,9 +1,10 @@
 #include "hydra3/telemetry.hpp"
 
+#include <dlfcn.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <dlfcn.h>
 #include <format>
 #include <fstream>
 #include <print>
@@ -30,15 +31,15 @@ struct NvmlMemory {
 struct NvmlApi {
     using InitFn = int (*)();
     using ShutdownFn = int (*)();
-    using GetHandleFn = int (*)(unsigned int, void **);
-    using GetUtilFn = int (*)(void *, NvmlUtilization *);
-    using GetMemFn = int (*)(void *, NvmlMemory *);
-    using GetTempFn = int (*)(void *, unsigned int, unsigned int *);
-    using GetPowerFn = int (*)(void *, unsigned int *);
-    using GetClockFn = int (*)(void *, unsigned int, unsigned int *);
+    using GetHandleFn = int (*)(unsigned int, void**);
+    using GetUtilFn = int (*)(void*, NvmlUtilization*);
+    using GetMemFn = int (*)(void*, NvmlMemory*);
+    using GetTempFn = int (*)(void*, unsigned int, unsigned int*);
+    using GetPowerFn = int (*)(void*, unsigned int*);
+    using GetClockFn = int (*)(void*, unsigned int, unsigned int*);
 
-    void *lib = nullptr;
-    void *dev = nullptr;
+    void* lib = nullptr;
+    void* dev = nullptr;
     InitFn init = nullptr;
     ShutdownFn shutdown = nullptr;
     GetHandleFn get_handle = nullptr;
@@ -50,13 +51,13 @@ struct NvmlApi {
     bool initialized = false;
 
     NvmlApi() = default;
-    NvmlApi(const NvmlApi &) = delete;
-    NvmlApi &operator=(const NvmlApi &) = delete;
-    NvmlApi(NvmlApi &&) = delete;
-    NvmlApi &operator=(NvmlApi &&) = delete;
+    NvmlApi(const NvmlApi&) = delete;
+    NvmlApi& operator=(const NvmlApi&) = delete;
+    NvmlApi(NvmlApi&&) = delete;
+    NvmlApi& operator=(NvmlApi&&) = delete;
 
     template <typename Fn>
-    static Fn load_sym(void *handle, const char *name) noexcept {
+    static Fn load_sym(void* handle, const char* name) noexcept {
         return reinterpret_cast<Fn>(::dlsym(handle, name));
     }
 
@@ -102,7 +103,9 @@ struct NvmlApi {
         }
     }
 
-    ~NvmlApi() { close(); }
+    ~NvmlApi() {
+        close();
+    }
 };
 
 struct CpuSample {
@@ -135,7 +138,7 @@ std::vector<CpuSample> read_cpu_ticks() {
     return out;
 }
 
-} // namespace
+}  // namespace
 
 HardwareSampler::HardwareSampler(std::uint64_t generation, bool enabled, int gpu_index)
     : generation_(generation), gpu_index_(gpu_index), active_(enabled) {
@@ -144,7 +147,9 @@ HardwareSampler::HardwareSampler(std::uint64_t generation, bool enabled, int gpu
     }
 }
 
-HardwareSampler::~HardwareSampler() { stop(); }
+HardwareSampler::~HardwareSampler() {
+    stop();
+}
 
 void HardwareSampler::stop() noexcept {
     if (!active_) {
@@ -168,19 +173,24 @@ void HardwareSampler::run_loop() {
 
     std::unique_lock<std::mutex> lock(mu_);
     while (!stop_flag_.load(std::memory_order_acquire)) {
-        if (cv_.wait_for(lock, std::chrono::milliseconds(100),
-                         [this] { return stop_flag_.load(std::memory_order_acquire); })) {
+        if (cv_.wait_for(lock, std::chrono::milliseconds(100), [this] {
+                return stop_flag_.load(std::memory_order_acquire);
+            })) {
             break;
         }
         lock.unlock();
 
         const auto ts_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count();
+                               std::chrono::steady_clock::now().time_since_epoch()
+        )
+                               .count();
         const auto cur = read_cpu_ticks();
 
-        std::string json = std::format(R"({{"event":"hardware","generation":{},"timestamp_ns":{},"cpu_busy_pct":{{)",
-                                       generation_, ts_ns);
+        std::string json = std::format(
+            R"({{"event":"hardware","generation":{},"timestamp_ns":{},"cpu_busy_pct":{{)",
+            generation_,
+            ts_ns
+        );
         const std::size_t n = std::min(cur.size(), prev.size());
         for (std::size_t i = 0U; i < n; ++i) {
             if (i > 0U) {
@@ -193,7 +203,7 @@ void HardwareSampler::run_loop() {
             const std::uint64_t di = cur[i].idle - prev[i].idle;
             if (dt > 0U) {
                 const double pct =
-                        100.0 * (1.0 - static_cast<double>(di) / static_cast<double>(dt));
+                    100.0 * (1.0 - static_cast<double>(di) / static_cast<double>(dt));
                 json += std::format("{:.1f}", pct);
             } else {
                 json += "null";
@@ -210,19 +220,21 @@ void HardwareSampler::run_loop() {
             const bool ok_u = (nvml.get_util(nvml.dev, &util) == 0);
             const bool ok_m = (nvml.get_mem != nullptr && nvml.get_mem(nvml.dev, &mem) == 0);
             const bool ok_t =
-                    (nvml.get_temp != nullptr && nvml.get_temp(nvml.dev, 0U, &temp_c) == 0);
+                (nvml.get_temp != nullptr && nvml.get_temp(nvml.dev, 0U, &temp_c) == 0);
             const bool ok_p =
-                    (nvml.get_power != nullptr && nvml.get_power(nvml.dev, &power_mw) == 0);
+                (nvml.get_power != nullptr && nvml.get_power(nvml.dev, &power_mw) == 0);
             const bool ok_c =
-                    (nvml.get_clock != nullptr && nvml.get_clock(nvml.dev, 1U, &sm_mhz) == 0);
+                (nvml.get_clock != nullptr && nvml.get_clock(nvml.dev, 1U, &sm_mhz) == 0);
             if (ok_u) {
                 json += std::format(
-                        R"({{"busy_pct":{},"memory_busy_pct":{},"vram_used_mib":{:.1f},"temp_c":{},"power_w":{:.1f},"sm_mhz":{}}})",
-                        util.gpu, util.memory,
-                        ok_m ? (static_cast<double>(mem.used) / (1024.0 * 1024.0)) : 0.0,
-                        ok_t ? temp_c : 0U,
-                        ok_p ? (static_cast<double>(power_mw) * 1e-3) : 0.0,
-                        ok_c ? sm_mhz : 0U);
+                    R"({{"busy_pct":{},"memory_busy_pct":{},"vram_used_mib":{:.1f},"temp_c":{},"power_w":{:.1f},"sm_mhz":{}}})",
+                    util.gpu,
+                    util.memory,
+                    ok_m ? (static_cast<double>(mem.used) / (1024.0 * 1024.0)) : 0.0,
+                    ok_t ? temp_c : 0U,
+                    ok_p ? (static_cast<double>(power_mw) * 1e-3) : 0.0,
+                    ok_c ? sm_mhz : 0U
+                );
             } else {
                 json += "null";
             }
@@ -237,4 +249,4 @@ void HardwareSampler::run_loop() {
     }
 }
 
-} // namespace hydra3
+}  // namespace hydra3

@@ -2,17 +2,24 @@
 // CUDA self-play.
 //
 // Layout rationale:
-// - `Hot` fields live in warp-interleaved AoSoA-32 (`[warp][field][lane32]`) so
-//   every warp load/store is a single coalesced 128-byte cache-line transaction
-//   and adjacent deck/river/history indices share L1 cache lines.
+// - The Hot fields live in a warp-interleaved AoSoA-32 layout:
+//   [warp][field][lane32]. Every warp load or store is then a single coalesced
+//   128-byte cache-line transaction, and adjacent deck, river, and history
+//   indices share L1 cache lines.
 // - Each player's 37-face hand fits in 4 u32 words: 3 suits (9 ranks x 3-bit
 //   folded counts in bits 0..26, suit tile sum in bits 27..31) plus 1 honors
 //   word (7 honors x 3-bit counts in bits 0..20, 3 red-five flags in bits
 //   21..23, meld_count in bits 24..26, n_kan in bits 27..29).
-// - All hot state (156 B/game) stays in registers across a fast-path burst in
-//   `fast_hot.cu`; rare transitions (~1.6% of decisions) spill into a compacted
-//   cold queue resolved by `fast_cold.cu` using the exact reference rules.
+// - All hot state, 156 bytes per game, stays in registers across a fast-path
+//   burst in fast_hot.cu. Rare transitions, about 1.6% of decisions, spill into
+//   a compacted cold queue that fast_cold.cu resolves with the exact reference
+//   rules.
 #pragma once
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
 
 #include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
@@ -22,10 +29,6 @@
 #include "mahcu/swar_hand.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/wall.hpp"
-
-#include <cstddef>
-#include <cstdint>
-#include <cuda_runtime_api.h>
 
 namespace mahcu {
 struct EngineConfig;
@@ -67,7 +70,8 @@ enum HotWord : int {
     kEnvMask0 = 25,
     kEnvMask1 = 26,
     kEnvMask2 = 27,
-    // Packed 11-bit claim masks per player (bits 0..10 = actions 74..84):
+    // Packed 11-bit claim masks per player. Bits 0 through 10 map to actions 74
+    // through 84:
     // claim_lo: p0 in 0..10, p1 in 16..26
     // claim_hi: p2 in 0..10, p3 in 16..26
     kClaimLo = 28,
@@ -139,31 +143,32 @@ struct ColdMeta {
 
 // Device pointer bundle passed by value to hot and cold kernels.
 struct DeviceBatch {
-    u32 *MAHCU_RESTRICT hot;        // [num_warps][kHotWords][32]
-    u32 *MAHCU_RESTRICT pmask;      // [num_warps][12][32]  (4 players x 3 u32)
-    u8 *MAHCU_RESTRICT deck;        // [games][kDeckStride] game-major wall
-    u16 *MAHCU_RESTRICT river;      // [num_warps][96][32]  (4 players x 24)
-    u16 *MAHCU_RESTRICT history;    // [num_warps][200][32]
-    u16 *MAHCU_RESTRICT melds;      // [num_warps][16][32]  (4 players x 4)
-    ColdMeta *MAHCU_RESTRICT cold;  // [games]
-    int *MAHCU_RESTRICT cold_queue; // [games]
-    u32 *MAHCU_RESTRICT cold_count; // [1]
-    int *MAHCU_RESTRICT reset_queue; // [games]
-    u32 *MAHCU_RESTRICT reset_count; // [1]
-    int *MAHCU_RESTRICT kan_queue;  // [games]
-    u32 *MAHCU_RESTRICT kan_count;  // [1]
+    u32* MAHCU_RESTRICT hot;  // [num_warps][kHotWords][32]
+    u32* MAHCU_RESTRICT pmask;  // [num_warps][12][32]  (4 players x 3 u32)
+    u8* MAHCU_RESTRICT deck;  // [games][kDeckStride] game-major wall
+    u16* MAHCU_RESTRICT river;  // [num_warps][96][32]  (4 players x 24)
+    u16* MAHCU_RESTRICT history;  // [num_warps][200][32]
+    u16* MAHCU_RESTRICT melds;  // [num_warps][16][32]  (4 players x 4)
+    ColdMeta* MAHCU_RESTRICT cold;  // [games]
+    int* MAHCU_RESTRICT cold_queue;  // [games]
+    u32* MAHCU_RESTRICT cold_count;  // [1]
+    int* MAHCU_RESTRICT reset_queue;  // [games]
+    u32* MAHCU_RESTRICT reset_count;  // [1]
+    int* MAHCU_RESTRICT kan_queue;  // [games]
+    u32* MAHCU_RESTRICT kan_count;  // [1]
     // Discards bounced to the yaku look-ahead. They live in their own queue so
     // the commit kernel never scans (or skips) unrelated cold entries and so
     // the kernel overlaps the round-reset branch.
-    int *MAHCU_RESTRICT yaku_queue; // [games]
-    u32 *MAHCU_RESTRICT yaku_count; // [1]
-    u32 *MAHCU_RESTRICT unfinished; // [1]
-    u32 *MAHCU_RESTRICT next_warp;  // [1] persistent warp work counter
-    const u64 *MAHCU_RESTRICT lane_seeds; // optional [games] per-lane wall seeds (nullptr -> lane_seed)
+    int* MAHCU_RESTRICT yaku_queue;  // [games]
+    u32* MAHCU_RESTRICT yaku_count;  // [1]
+    u32* MAHCU_RESTRICT unfinished;  // [1]
+    u32* MAHCU_RESTRICT next_warp;  // [1] persistent warp work counter
+    const u64* MAHCU_RESTRICT
+        lane_seeds;  // optional [games] per-lane wall seeds (nullptr -> lane_seed)
     int games;
 };
 
-MAHCU_HD MAHCU_INLINE u64 resolve_lane_seed(const DeviceBatch &batch, u64 base_seed, int lane) {
+MAHCU_HD MAHCU_INLINE u64 resolve_lane_seed(const DeviceBatch& batch, u64 base_seed, int lane) {
     return (batch.lane_seeds != nullptr) ? batch.lane_seeds[lane] : lane_seed(base_seed, lane);
 }
 
@@ -185,7 +190,7 @@ static_assert(kDeckStride % 16 == 0, "deck stride must keep 16-byte alignment");
 
 MAHCU_HD MAHCU_INLINE std::size_t deck_idx(int lane, int i) {
     return static_cast<std::size_t>(lane) * static_cast<std::size_t>(kDeckStride) +
-           static_cast<std::size_t>(i);
+        static_cast<std::size_t>(i);
 }
 
 // The SWAR hand helpers live in the shared device-safe header so the reference
@@ -225,15 +230,16 @@ MAHCU_HD MAHCU_INLINE int ctz64(u64 x) {
 // Pack action_history entry into u16:
 // bits 0..6: history_action (0..86), bits 7..8: tsumogiri+1 (0..2), bits 9..10: player (0..3).
 MAHCU_HD MAHCU_INLINE u16 pack_history_entry(int player, int action, int tsumogiri) {
-    return static_cast<u16>((static_cast<u32>(player) << 9U) |
-                            (static_cast<u32>(tsumogiri + 1) << 7U) |
-                            static_cast<u32>(action & 0x7F));
+    return static_cast<u16>(
+        (static_cast<u32>(player) << 9U) | (static_cast<u32>(tsumogiri + 1) << 7U) |
+        static_cast<u32>(action & 0x7F)
+    );
 }
 
 // Exact bit-for-bit equivalent of choose_self_play_action on a 96-bit mask.
 // Selects the winning 32-bit word via branchless ALU-Lite selects so only one
 // half-rate ctz32 (BREV+FLO) executes per decision.
-MAHCU_HD MAHCU_INLINE int choose_action_bitmask(u32 m0, u32 m1, u32 m2, WallRng &rng) {
+MAHCU_HD MAHCU_INLINE int choose_action_bitmask(u32 m0, u32 m1, u32 m2, WallRng& rng) {
     // kActionTsumo = 73 (bit 9 of m2), kActionRon = 74 (bit 10 of m2)
     constexpr u32 kWinBits = (1U << (kActionTsumo - 64)) | (1U << (kActionRon - 64));
     if ((m2 & kWinBits) != 0U) {
@@ -268,13 +274,14 @@ MAHCU_HD MAHCU_INLINE int choose_action_bitmask(u32 m0, u32 m1, u32 m2, WallRng 
     return (w != 0U) ? (base + ctz32(w)) : 0;
 }
 
-// Bitmask helpers for 4-player 11-bit claim masks (actions 74..84 -> bits 0..10).
-inline constexpr u32 kClaimRonBit = 1U << 0U;     // 74
-inline constexpr u32 kClaimPonBit = 1U << 1U;     // 75
+// Bitmask helpers for the 11-bit four-player claim masks. Actions 74 through 84
+// map to bits 0 through 10.
+inline constexpr u32 kClaimRonBit = 1U << 0U;  // 74
+inline constexpr u32 kClaimPonBit = 1U << 1U;  // 75
 inline constexpr u32 kClaimPonRedBit = 1U << 2U;  // 76
-inline constexpr u32 kClaimOpenKanBit = 1U << 3U; // 77
-inline constexpr u32 kClaimChiBits = 0x3F0U;      // bits 4..9 = 78..83
-inline constexpr u32 kClaimPassBit = 1U << 10U;   // 84
+inline constexpr u32 kClaimOpenKanBit = 1U << 3U;  // 77
+inline constexpr u32 kClaimChiBits = 0x3F0U;  // bits 4..9 = 78..83
+inline constexpr u32 kClaimPassBit = 1U << 10U;  // 84
 inline constexpr u32 kClaimPonKanBits = kClaimPonBit | kClaimPonRedBit | kClaimOpenKanBit;
 
 MAHCU_HD MAHCU_INLINE u32 get_claim(u32 claim_lo, u32 claim_hi, int p) {
@@ -282,7 +289,7 @@ MAHCU_HD MAHCU_INLINE u32 get_claim(u32 claim_lo, u32 claim_hi, int p) {
     return (w >> ((p & 1) * 16)) & 0x7FFU;
 }
 
-MAHCU_HD MAHCU_INLINE void set_claim(u32 &claim_lo, u32 &claim_hi, int p, u32 val) {
+MAHCU_HD MAHCU_INLINE void set_claim(u32& claim_lo, u32& claim_hi, int p, u32 val) {
     const u32 shift = static_cast<u32>((p & 1) * 16);
     const u32 mask = ~(0x7FFU << shift);
     if (p < 2) {
@@ -294,39 +301,107 @@ MAHCU_HD MAHCU_INLINE void set_claim(u32 &claim_lo, u32 &claim_hi, int p, u32 va
 
 // Native zero-spill round reset: haitei discards, finished games that still owe
 // a decision, and terminal game ends; queued by the hot kernel.
-void launch_fast_round_reset(DeviceBatch batch, Tables tables, u64 base_seed,
-                             const EngineConfig &config, cudaStream_t stream);
+void launch_fast_round_reset(
+    DeviceBatch batch,
+    Tables tables,
+    u64 base_seed,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
 void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream);
 // Native commit for the discard decisions the hot kernel bounces to the yaku
 // look-ahead; rewrites its own queue entries in place.
-void launch_fast_yaku_discard(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                              cudaStream_t stream);
-void launch_fast_reset(DeviceBatch batch, u64 base_seed, Tables tables, const EngineConfig &config,
-                       cudaStream_t stream);
+void launch_fast_yaku_discard(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
+void launch_fast_reset(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
 // Native zero-spill initial reset; lanes it cannot prove safe are bounced into
 // the cold queue and resolved by `launch_fast_reset_fallback`.
-void launch_fast_init_reset(DeviceBatch batch, Tables tables, u64 base_seed, i8 round_limit,
-                            cudaStream_t stream);
-void launch_fast_reset_fallback(DeviceBatch batch, u64 base_seed, Tables tables,
-                                const EngineConfig &config, cudaStream_t stream);
-void launch_pack_states(const State *states, const u32 *deals, u64 base_seed, DeviceBatch batch,
-                        cudaStream_t stream);
-void launch_unpack_states(DeviceBatch batch, State *states, u32 *deals, Tables tables,
-                          const EngineConfig &config, cudaStream_t stream);
-void launch_fast_hot_burst(DeviceBatch batch, Tables tables, int target_decisions, int burst_limit,
-                           u64 base_seed, bool init_rng, cudaStream_t stream);
-void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                           u64 base_seed, int target_decisions, cudaStream_t stream);
-void launch_fast_drain_stragglers(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                                  u64 base_seed, int target_decisions, cudaStream_t stream);
+void launch_fast_init_reset(
+    DeviceBatch batch,
+    Tables tables,
+    u64 base_seed,
+    i8 round_limit,
+    cudaStream_t stream
+);
+void launch_fast_reset_fallback(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
+void launch_pack_states(
+    const State* states,
+    const u32* deals,
+    u64 base_seed,
+    DeviceBatch batch,
+    cudaStream_t stream
+);
+void launch_unpack_states(
+    DeviceBatch batch,
+    State* states,
+    u32* deals,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
+void launch_fast_hot_burst(
+    DeviceBatch batch,
+    Tables tables,
+    int target_decisions,
+    int burst_limit,
+    u64 base_seed,
+    bool init_rng,
+    cudaStream_t stream
+);
+void launch_fast_cold_step(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    int target_decisions,
+    cudaStream_t stream
+);
+void launch_fast_drain_stragglers(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    int target_decisions,
+    cudaStream_t stream
+);
 // One externally supplied action per lane, entirely on FastBatch: the hot
 // kernel applies legal actions in registers and only rare transitions reach
 // the cold kernel, which still applies the same external action afterwards.
-void launch_fast_hot_external_step(DeviceBatch batch, Tables tables, const i32 *actions,
-                                   cudaStream_t stream);
-void launch_fast_hot_cohort_step(DeviceBatch batch, Tables tables, const i32 *actions,
-                                 cudaStream_t stream);
-void launch_fast_cold_external_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                                    u64 base_seed, const i32 *actions, cudaStream_t stream);
+void launch_fast_hot_external_step(
+    DeviceBatch batch,
+    Tables tables,
+    const i32* actions,
+    cudaStream_t stream
+);
+void launch_fast_hot_cohort_step(
+    DeviceBatch batch,
+    Tables tables,
+    const i32* actions,
+    cudaStream_t stream
+);
+void launch_fast_cold_external_step(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    const i32* actions,
+    cudaStream_t stream
+);
 
-} // namespace mahcu::fast
+}  // namespace mahcu::fast

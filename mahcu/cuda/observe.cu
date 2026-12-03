@@ -19,11 +19,12 @@
 // - The per-face `tables.shanten` rows are prefetched before Phase 3b, so their
 //   random L2 latency hides behind the 3-of-4 group DP instead of stalling
 //   Phase 3c on the long scoreboard.
-#include "observe.hpp"
+#include <cuda_runtime.h>
+
+#include <cstddef>
 
 #include "fast_hand.hpp"
 #include "game_view.hpp"
-
 #include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/meld.hpp"
@@ -31,26 +32,25 @@
 #include "mahcu/river.hpp"
 #include "mahcu/shanten.hpp"
 #include "mahcu/tables.hpp"
-
-#include <cstddef>
-#include <cuda_runtime.h>
+#include "observe.hpp"
 
 namespace mahcu::cuda_detail {
 namespace {
 
 constexpr int kWarpsPerBlock = 8;
 constexpr unsigned int kObsBlockThreads = static_cast<unsigned int>(kWarpsPerBlock * 32);
-// The block-cooperative staging below groups eight adjacent threads per game
-// with `idx & 7` / `idx >> 3` and relies on eight consecutive games occupying
-// eight consecutive AoSoA lanes inside one 32-game AoSoA group.
+// The block-cooperative staging below assigns eight adjacent threads to each
+// game: the low three bits of the index select the thread's slot and the upper
+// bits select the game. It relies on eight consecutive games occupying eight
+// consecutive AoSoA lanes inside one 32-game AoSoA group.
 static_assert(kWarpsPerBlock == 8, "block-cooperative staging assumes eight warps per block");
 constexpr u64 kOrphanBitMask = (1ULL << 0) | (1ULL << 8) | (1ULL << 9) | (1ULL << 17) |
-                               (1ULL << 18) | (1ULL << 26) | (0x7FULL << 27);
+    (1ULL << 18) | (1ULL << 26) | (0x7FULL << 27);
 
-// Slim snapshot holding only the fields this encoder reads from the view.
-// River, melds, and history are never buffered: they are streamed straight
-// from `FastBatch` / `State` into the observation, which keeps eight warps of
-// scratch under 19,840 B so five blocks fit per SM.
+// A slim snapshot that holds only the fields this encoder reads. River, melds,
+// and history are never buffered; they stream straight from FastBatch or State
+// into the observation. That keeps the scratch for eight warps under 19,840
+// bytes, so five blocks fit per SM.
 struct ObsView {
     i32 score[kPlayers];
     i32 honba;
@@ -73,7 +73,7 @@ struct ObsView {
     i8 kyotaku;
     i8 last_deck_ix;
     u8 terminated;
-    u8 rstep; // fast buffer only: number of valid history steps
+    u8 rstep;  // fast buffer only: number of valid history steps
 };
 
 // Per-warp Phase 3 scratch. Aliased with the `seen` counters because those are
@@ -89,20 +89,28 @@ struct Phase3Scratch {
 struct alignas(16) WarpScratch {
     ObsView view;
     alignas(16) unsigned char obs_bytes[sizeof(Observation)];
+
     union {
         u32 seen[kTileTypes];
         Phase3Scratch p3;
     } s;
 };
 
-static_assert(sizeof(Observation) % 16 == 0, "Observation must be 16-byte aligned for uint4 stores");
-static_assert(sizeof(Observation) >= fast::kViewScratchWords * sizeof(u32),
-              "obs_bytes must be large enough to alias fast loader scratch");
+static_assert(
+    sizeof(Observation) % 16 == 0,
+    "Observation must be 16-byte aligned for uint4 stores"
+);
+static_assert(
+    sizeof(Observation) >= fast::kViewScratchWords * sizeof(u32),
+    "obs_bytes must be large enough to alias fast loader scratch"
+);
 // 8 warps x 2,352 B = 18,816 B + 1,024 B driver reserve = 19,840 B, so five
 // blocks (40 warps, 83.3% theoretical occupancy) are resident per SM.
 static_assert(sizeof(WarpScratch) <= 2352, "WarpScratch must fit 8 warps x 5 blocks/SM");
-static_assert(offsetof(Observation, discard_can_win) % 2 == 0,
-              "discard_can_win must be 2-byte aligned");
+static_assert(
+    offsetof(Observation, discard_can_win) % 2 == 0,
+    "discard_can_win must be 2-byte aligned"
+);
 static_assert((kTileTypes * kTileTypes) % 2 == 0, "discard_can_win byte size must be even");
 static_assert(sizeof(WarpScratch) % 16 == 0, "WarpScratch must be 16-byte aligned");
 
@@ -165,25 +173,33 @@ MAHCU_HD __forceinline__ u32 spread_nibble(u32 nibble) {
 // zero, and if `action_history` is u32 aligned so it can be skipped wholesale.
 static_assert(kObsBytes % 4 == 0, "Observation must be a whole number of u32 words");
 static_assert(kDcwByteEnd <= kAhByteBegin, "discard_can_win must precede action_history");
-static_assert(kAhByteBegin % 4 == 0 && kAhByteEnd % 4 == 0,
-              "action_history must be 4-byte aligned to be skipped by the seed loop");
-static_assert(sizeof(Observation::discard_can_win) % 2 == 0,
-              "discard_can_win is filled in whole u16 sentinels");
+static_assert(
+    kAhByteBegin % 4 == 0 && kAhByteEnd % 4 == 0,
+    "action_history must be 4-byte aligned to be skipped by the seed loop"
+);
+static_assert(
+    sizeof(Observation::discard_can_win) % 2 == 0,
+    "discard_can_win is filled in whole u16 sentinels"
+);
 
 __device__ __forceinline__ void unpack_shanten_row(u32 packed, u8 w0[5], u8 w1[5]) {
     w0[0] = 0U;
     w1[0] = static_cast<u8>((packed >> 8U) & 3U);
 #pragma unroll
     for (int s = 1; s <= 4; ++s) {
-        w0[s] = static_cast<u8>(w0[s - 1] +
-                                ((packed >> static_cast<u32>((s - 1) * 2)) & 3U));
-        w1[s] = static_cast<u8>(w1[s - 1] +
-                                ((packed >> static_cast<u32>((4 + s) * 2)) & 3U));
+        w0[s] = static_cast<u8>(w0[s - 1] + ((packed >> static_cast<u32>((s - 1) * 2)) & 3U));
+        w1[s] = static_cast<u8>(w1[s - 1] + ((packed >> static_cast<u32>((4 + s) * 2)) & 3U));
     }
 }
 
-__device__ __forceinline__ void merge_shanten_dp(const u8 a0[5], const u8 a1[5], const u8 b0[5],
-                                                 const u8 b1[5], u8 out0[5], u8 out1[5]) {
+__device__ __forceinline__ void merge_shanten_dp(
+    const u8 a0[5],
+    const u8 a1[5],
+    const u8 b0[5],
+    const u8 b1[5],
+    u8 out0[5],
+    u8 out1[5]
+) {
 #pragma unroll
     for (int s = 0; s <= 4; ++s) {
         u32 best0 = 255U;
@@ -207,8 +223,12 @@ __device__ __forceinline__ void merge_shanten_dp(const u8 a0[5], const u8 a1[5],
 }
 
 template <int kTarget>
-__device__ __forceinline__ int combine_shanten_fixed(const u8 a0[5], const u8 a1[5],
-                                                     const u8 b0[5], const u8 b1[5]) {
+__device__ __forceinline__ int combine_shanten_fixed(
+    const u8 a0[5],
+    const u8 a1[5],
+    const u8 b0[5],
+    const u8 b1[5]
+) {
     u32 best = 255U;
 #pragma unroll
     for (int k = 0; k <= kTarget; ++k) {
@@ -228,25 +248,33 @@ __device__ __forceinline__ int combine_shanten_fixed(const u8 a0[5], const u8 a1
 // five-state DP rows in registers — with a runtime bound the compiler has to
 // build a select tree per access, which was the single largest cost in the
 // per-face pass.
-__device__ __forceinline__ int combine_shanten_at_T(const u8 a0[5], const u8 a1[5],
-                                                    const u8 b0[5], const u8 b1[5],
-                                                    int target_sets) {
+__device__ __forceinline__ int combine_shanten_at_T(
+    const u8 a0[5],
+    const u8 a1[5],
+    const u8 b0[5],
+    const u8 b1[5],
+    int target_sets
+) {
     switch (target_sets) {
-    case 0:
-        return combine_shanten_fixed<0>(a0, a1, b0, b1);
-    case 1:
-        return combine_shanten_fixed<1>(a0, a1, b0, b1);
-    case 2:
-        return combine_shanten_fixed<2>(a0, a1, b0, b1);
-    case 3:
-        return combine_shanten_fixed<3>(a0, a1, b0, b1);
-    default:
-        return combine_shanten_fixed<4>(a0, a1, b0, b1);
+        case 0:
+            return combine_shanten_fixed<0>(a0, a1, b0, b1);
+        case 1:
+            return combine_shanten_fixed<1>(a0, a1, b0, b1);
+        case 2:
+            return combine_shanten_fixed<2>(a0, a1, b0, b1);
+        case 3:
+            return combine_shanten_fixed<3>(a0, a1, b0, b1);
+        default:
+            return combine_shanten_fixed<4>(a0, a1, b0, b1);
     }
 }
 
-__device__ __forceinline__ void extract_obs_fast(const u32 *hw, const fast::ColdMeta &cm,
-                                                 ObsView &v, int lane) {
+__device__ __forceinline__ void extract_obs_fast(
+    const u32* hw,
+    const fast::ColdMeta& cm,
+    ObsView& v,
+    int lane
+) {
     const u32 flags1 = hw[fast::kFlags1];
     const u32 rpack = hw[fast::kRoundPack];
     const u32 dmeta = hw[fast::kDiscAndMeta];
@@ -299,14 +327,14 @@ __device__ __forceinline__ void extract_obs_fast(const u32 *hw, const fast::Cold
 // nothing-overwritten regions are seeded, which is what lets Step 2 and Step 3
 // run without a barrier between them.
 template <bool kBlockCoop>
-__device__ __forceinline__ void zero_and_seed_obs(Observation &out, u32 *seen, int lane) {
+__device__ __forceinline__ void zero_and_seed_obs(Observation& out, u32* seen, int lane) {
     // 16-byte stores: the sentinel block is one contiguous run of 0xFFFFFFFF
     // words, so the whole seed is three vector fills plus the two half-sentinel
     // words on its edges instead of twelve 4-byte fills.
-    auto *vec = reinterpret_cast<uint4 *>(&out);
+    auto* vec = reinterpret_cast<uint4*>(&out);
     const uint4 zeros = make_uint4(0U, 0U, 0U, 0U);
     const uint4 ones = make_uint4(~0U, ~0U, ~0U, ~0U);
-    u32 *const words = reinterpret_cast<u32 *>(&out);
+    u32* const words = reinterpret_cast<u32*>(&out);
     if constexpr (kBlockCoop) {
         // Words [0, 52): padding and the two closed faces of `can_win` are
         // zero, and word 51 holds the first half-sentinel in its high half.
@@ -315,7 +343,7 @@ __device__ __forceinline__ void zero_and_seed_obs(Observation &out, u32 *seen, i
         }
         // Words [52, 340): wholly inside `discard_can_win`.
         for (int i = lane; i < 72; i += 32) {
-            reinterpret_cast<uint4 *>(words + 52)[i] = ones;
+            reinterpret_cast<uint4*>(words + 52)[i] = ones;
         }
         if (lane == 0) {
             words[340] = 0x0000FFFFU;
@@ -340,8 +368,13 @@ __device__ __forceinline__ void zero_and_seed_obs(Observation &out, u32 *seen, i
 
 // Writes one meld slot into the observation and bumps the seen counters for
 // the tiles it claims. Shared by both loaders so the meld rules stay in one place.
-__device__ __forceinline__ void emit_meld(u16 meld, int row, int mslot, Observation &out,
-                                          u32 *seen) {
+__device__ __forceinline__ void emit_meld(
+    u16 meld,
+    int row,
+    int mslot,
+    Observation& out,
+    u32* seen
+) {
     out.melds[0][row][mslot] = static_cast<i8>(meld_action(meld));
     out.melds[1][row][mslot] = static_cast<i8>(meld_target_tile(meld));
     out.melds[2][row][mslot] = static_cast<i8>(meld_src(meld));
@@ -358,7 +391,7 @@ __device__ __forceinline__ void emit_meld(u16 meld, int row, int mslot, Observat
     }
 }
 
-__device__ __forceinline__ void count_river_entry(u16 entry, u32 *seen) {
+__device__ __forceinline__ void count_river_entry(u16 entry, u32* seen) {
     const int tile = river_tile(entry);
     if (tile >= 0 && !river_is_called_away(entry)) {
         atomicAdd(&seen[to_tile_type(tile)], 1U);
@@ -367,16 +400,21 @@ __device__ __forceinline__ void count_river_entry(u16 entry, u32 *seen) {
 
 template <typename Loader>
 __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
-        Loader loader, Observation *MAHCU_RESTRICT out_global, int games, Tables tables) {
+    Loader loader,
+    Observation* MAHCU_RESTRICT out_global,
+    int games,
+    Tables tables
+) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int game = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp;
 
     __shared__ alignas(16) unsigned char raw_smem[kWarpsPerBlock * sizeof(WarpScratch)];
-    auto &ws = *reinterpret_cast<WarpScratch *>(raw_smem +
-                                                static_cast<std::size_t>(warp) * sizeof(WarpScratch));
-    ObsView &view = ws.view;
-    auto &out = *reinterpret_cast<Observation *>(ws.obs_bytes);
+    auto& ws = *reinterpret_cast<WarpScratch*>(
+        raw_smem + static_cast<std::size_t>(warp) * sizeof(WarpScratch)
+    );
+    ObsView& view = ws.view;
+    auto& out = *reinterpret_cast<Observation*>(ws.obs_bytes);
 
     if constexpr (Loader::kBlockCoop) {
         // Block-cooperative AoSoA-32 staging. The eight warps of the block own
@@ -385,7 +423,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         // contiguous bytes instead of eight separate 4-byte stripes. Every
         // access is guarded by `g < games`; no thread leaves before the last
         // `__syncthreads()`, so a tail block keeps all 256 threads alive.
-        auto *ws_all = reinterpret_cast<WarpScratch *>(raw_smem);
+        auto* ws_all = reinterpret_cast<WarpScratch*>(raw_smem);
         const int tid = static_cast<int>(threadIdx.x);
         const int g_base = static_cast<int>(blockIdx.x) * kWarpsPerBlock;
 
@@ -400,15 +438,15 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             const int f = idx >> 3;
             const int g = g_base + g_off;
             if (g < games) {
-                reinterpret_cast<u32 *>(ws_all[g_off].obs_bytes)[f] =
-                        loader.batch.hot[fast::aosoa_idx(g, fast::kHotWords, f)];
+                reinterpret_cast<u32*>(ws_all[g_off].obs_bytes)[f] =
+                    loader.batch.hot[fast::aosoa_idx(g, fast::kHotWords, f)];
             }
         }
         for (int idx = tid; idx < kWarpsPerBlock * kAhWords;
              idx += static_cast<int>(kObsBlockThreads)) {
             const int g_off = idx / kAhWords;
             const int w = idx - g_off * kAhWords;
-            reinterpret_cast<u32 *>(ws_all[g_off].obs_bytes)[kAhWordBegin + w] = 0xFFFFFFFFU;
+            reinterpret_cast<u32*>(ws_all[g_off].obs_bytes)[kAhWordBegin + w] = 0xFFFFFFFFU;
         }
         for (int idx = tid; idx < kWarpsPerBlock * kTileTypes;
              idx += static_cast<int>(kObsBlockThreads)) {
@@ -420,8 +458,12 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         // Step 2: per-warp view extraction from the staged words, then the
         // single-pass seed of everything Step 3 does not write.
         if (game < games) {
-            extract_obs_fast(reinterpret_cast<const u32 *>(ws.obs_bytes), loader.batch.cold[game],
-                             view, lane);
+            extract_obs_fast(
+                reinterpret_cast<const u32*>(ws.obs_bytes),
+                loader.batch.cold[game],
+                view,
+                lane
+            );
             __syncwarp();
             zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, lane);
             __syncwarp();
@@ -434,7 +476,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         // the line Step 1 already pulled.
         constexpr int kMeldSlots = kPlayers * kMaxMelds;
         constexpr int kRiverSlots = kPlayers * kMaxRiverTiles;
-        const u32 *MAHCU_RESTRICT hot = loader.batch.hot;
+        const u32* MAHCU_RESTRICT hot = loader.batch.hot;
         const int g_off_t = tid & 7;
         const int li = tid >> 3;
 
@@ -443,12 +485,12 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             if (g < games) {
                 const u32 cw_word = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
                 const int cur = static_cast<int>((cw_word >> 8U) & 3U);
-                WarpScratch &ws_g = ws_all[g_off_t];
+                WarpScratch& ws_g = ws_all[g_off_t];
                 const u16 meld = loader.batch.melds[fast::aosoa_idx(g, kMeldSlots, li)];
                 const int seat = li >> 2;
                 const int mslot = li & 3;
                 const int row = (seat - cur + kPlayers) & 3;
-                auto &out_g = *reinterpret_cast<Observation *>(ws_g.obs_bytes);
+                auto& out_g = *reinterpret_cast<Observation*>(ws_g.obs_bytes);
                 emit_meld(meld, row, mslot, out_g, ws_g.s.seen);
             }
         }
@@ -462,7 +504,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
                     const int s = r_idx - p * kMaxRiverTiles;
                     if (s < static_cast<int>((dm >> static_cast<u32>(p * 5)) & 0x1FU)) {
                         const u16 entry =
-                                loader.batch.river[fast::aosoa_idx(g, kRiverSlots, r_idx)];
+                            loader.batch.river[fast::aosoa_idx(g, kRiverSlots, r_idx)];
                         count_river_entry(entry, ws_all[g_off_t].s.seen);
                     }
                 }
@@ -476,15 +518,14 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
                 const u32 rp = hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
                 const int cur = static_cast<int>((f1 >> 8U) & 3U);
                 const int rstep = static_cast<int>((rp >> 16U) & 0xFFU);
-                WarpScratch &ws_g = ws_all[g_off_t];
-                auto &out_g = *reinterpret_cast<Observation *>(ws_g.obs_bytes);
+                WarpScratch& ws_g = ws_all[g_off_t];
+                auto& out_g = *reinterpret_cast<Observation*>(ws_g.obs_bytes);
                 for (int step = li; step < rstep; step += 32) {
                     const u16 h =
-                            loader.batch.history[fast::aosoa_idx(g, kActionHistoryLength, step)];
+                        loader.batch.history[fast::aosoa_idx(g, kActionHistoryLength, step)];
                     const int p = static_cast<int>((h >> 9U) & 3U);
                     const int tsumo = static_cast<int>((h >> 7U) & 3U) - 1;
-                    out_g.action_history[0][step] =
-                            static_cast<i8>((p - cur + kPlayers) & 3);
+                    out_g.action_history[0][step] = static_cast<i8>((p - cur + kPlayers) & 3);
                     out_g.action_history[1][step] = static_cast<i8>(h & 0x7FU);
                     out_g.action_history[2][step] = static_cast<i8>(tsumo);
                 }
@@ -501,7 +542,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         }
         // Phase 0: reduce the source to the slim view. Hot words are staged in
         // `obs_bytes` and consumed before that buffer is zeroed below.
-        loader.load_meta(game, view, reinterpret_cast<u32 *>(ws.obs_bytes), lane);
+        loader.load_meta(game, view, reinterpret_cast<u32*>(ws.obs_bytes), lane);
         __syncwarp();
         zero_and_seed_obs<Loader::kBlockCoop>(out, ws.s.seen, lane);
         __syncwarp();
@@ -509,9 +550,8 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
 
     const int cur = static_cast<int>(view.cur);
     const u32 cur_u = static_cast<u32>(cur);
-    const bool mask_discard =
-            (view.legal[0] != 0U) || ((view.legal[1] & 0x1FU) != 0U) ||
-            ((view.legal[2] & (1U << static_cast<u32>(kActionTsumogiri - 64))) != 0U);
+    const bool mask_discard = (view.legal[0] != 0U) || ((view.legal[1] & 0x1FU) != 0U) ||
+        ((view.legal[2] & (1U << static_cast<u32>(kActionTsumogiri - 64))) != 0U);
     const bool is_discard_node = (view.terminated == 0U) && mask_discard;
 
     // Phase 1: direct fields and the discard_shanten sentinels.
@@ -519,8 +559,9 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         const i8 hc = view.hand[f];
         out.hand[f] = hc;
         out.can_win[f] = static_cast<u8>(
-                f < 32 ? ((view.can_win_lo >> static_cast<u32>(f)) & 1U)
-                       : ((view.can_win_hi >> static_cast<u32>(f - 32)) & 1U));
+            f < 32 ? ((view.can_win_lo >> static_cast<u32>(f)) & 1U)
+                   : ((view.can_win_hi >> static_cast<u32>(f - 32)) & 1U)
+        );
         out.discard_shanten[f][0] = kShantenNotInHand;
         out.discard_shanten[f][1] = kShantenNotInHand;
         out.discard_shanten[f][2] = kShantenNotInHand;
@@ -545,10 +586,9 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
 
     if (lane == 0) {
         out.is_discard_node = is_discard_node ? 1U : 0U;
-        const bool holds_draw =
-                (view.terminated == 0U) &&
-                (is_discard_node ||
-                 ((view.legal[2] & (1U << static_cast<u32>(kActionTsumo - 64))) != 0U));
+        const bool holds_draw = (view.terminated == 0U) &&
+            (is_discard_node ||
+             ((view.legal[2] & (1U << static_cast<u32>(kActionTsumo - 64))) != 0U));
         out.last_draw = holds_draw ? view.last_draw : static_cast<i8>(-1);
         const u32 fur_bit = ((view.flags0 >> (16U + cur_u)) | (view.flags0 >> (20U + cur_u))) & 1U;
         out.furiten = static_cast<u8>(fur_bit);
@@ -559,12 +599,11 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         out.prevalent_wind = static_cast<i8>(view.round / kPlayers);
         out.seat_wind = view.seat_wind[cur];
         out.wall_remaining =
-                clamp_int(view.next_deck_ix - static_cast<int>(view.last_deck_ix) + 1, 0, 70);
+            clamp_int(view.next_deck_ix - static_cast<int>(view.last_deck_ix) + 1, 0, 70);
         out.target = view.target;
-        out.last_player =
-                view.last_player >= 0
-                        ? static_cast<i8>((static_cast<int>(view.last_player) - cur + kPlayers) & 3)
-                        : static_cast<i8>(-1);
+        out.last_player = view.last_player >= 0
+            ? static_cast<i8>((static_cast<int>(view.last_player) - cur + kPlayers) & 3)
+            : static_cast<i8>(-1);
     }
 
     // `discard_can_win` already holds its -1 sentinels from the single-pass
@@ -596,8 +635,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
     // seeded before Step 3 could race it.
     __syncwarp();
     for (int f = lane; f < kTileTypes; f += 32) {
-        out.tiles_seen[f] =
-                static_cast<i8>(ws.s.seen[f] + static_cast<u32>(view.hand[f]));
+        out.tiles_seen[f] = static_cast<i8>(ws.s.seen[f] + static_cast<u32>(view.hand[f]));
     }
     __syncwarp();
 
@@ -619,7 +657,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             ws.s.p3.base_code[lane] = code;
             ws.s.p3.hand_words[lane] = word;
             ws.s.p3.packed_sh[lane] =
-                    fast::table_ldg(tables.shanten + static_cast<std::size_t>(code));
+                fast::table_ldg(tables.shanten + static_cast<std::size_t>(code));
         } else {
             int code = static_cast<int>(kSuitCodeCount);
             u32 word = 0U;
@@ -631,8 +669,7 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             }
             ws.s.p3.base_code[3] = code;
             ws.s.p3.hand_words[3] = word;
-            ws.s.p3.packed_sh[3] =
-                    fast::table_ldg(tables.shanten + static_cast<std::size_t>(code));
+            ws.s.p3.packed_sh[3] = fast::table_ldg(tables.shanten + static_cast<std::size_t>(code));
         }
     }
 
@@ -674,9 +711,8 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
 
     const u32 pres_lo = __ballot_sync(fast::kFullWarp, view.hand[lane] > 0);
     const u32 pres_hi =
-            __ballot_sync(fast::kFullWarp, (lane + 32 < kTileTypes) && (view.hand[lane + 32] > 0));
-    const u64 present_base =
-            static_cast<u64>(pres_lo) | (static_cast<u64>(pres_hi & 3U) << 32U);
+        __ballot_sync(fast::kFullWarp, (lane + 32 < kTileTypes) && (view.hand[lane + 32] > 0));
+    const u64 present_base = static_cast<u64>(pres_lo) | (static_cast<u64>(pres_hi & 3U) << 32U);
 
     __syncwarp();
 
@@ -692,7 +728,8 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         const int idx0 = lane - g0 * 9;
         const int delta0 = (g0 < 3) ? pow5(idx0) : pow5(idx0 + 2);
         pref_sh0 = fast::table_ldg(
-                tables.shanten + static_cast<std::size_t>(ws.s.p3.base_code[g0] - delta0));
+            tables.shanten + static_cast<std::size_t>(ws.s.p3.base_code[g0] - delta0)
+        );
     }
     if (lane + 32 < kTileTypes && view.hand[lane + 32] != 0) {
         const int f1 = lane + 32;
@@ -700,7 +737,8 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         const int idx1 = f1 - g1 * 9;
         const int delta1 = (g1 < 3) ? pow5(idx1) : pow5(idx1 + 2);
         pref_sh1 = fast::table_ldg(
-                tables.shanten + static_cast<std::size_t>(ws.s.p3.base_code[g1] - delta1));
+            tables.shanten + static_cast<std::size_t>(ws.s.p3.base_code[g1] - delta1)
+        );
     }
 
     // Phase 3b: precompute 3-of-4 group DPs in parallel on lanes 0..3, plus full-hand shanten.
@@ -717,8 +755,8 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             u8 g0_0[5], g0_1[5];
             unpack_shanten_row(ws.s.p3.packed_sh[0], g0_0, g0_1);
             const int target_sets = (total_tiles / 3) < 4 ? (total_tiles / 3) : 4;
-            const int full_norm = combine_shanten_at_T(ws.s.p3.other0[0], ws.s.p3.other1[0], g0_0,
-                                                       g0_1, target_sets);
+            const int full_norm =
+                combine_shanten_at_T(ws.s.p3.other0[0], ws.s.p3.other1[0], g0_0, g0_1, target_sets);
             const int missing_k = 7 - base_kinds;
             const int full_pairs = 7 - base_pairs + (missing_k > 0 ? missing_k : 0);
             const int full_orph = 14 - base_orph_kinds - (base_orph_pairs > 0 ? 1 : 0);
@@ -744,8 +782,9 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
         const u32 packed = (f == lane) ? pref_sh0 : pref_sh1;
         u8 w0[5], w1[5];
         unpack_shanten_row(packed, w0, w1);
-        const int d_norm = combine_shanten_at_T(ws.s.p3.other0[g], ws.s.p3.other1[g], w0, w1,
-                                                target_sets_after) - 1;
+        const int d_norm =
+            combine_shanten_at_T(ws.s.p3.other0[g], ws.s.p3.other1[g], w0, w1, target_sets_after) -
+            1;
 
         const int p_after = base_pairs - (c == 2 ? 1 : 0);
         const int k_after = base_kinds - (c == 1 ? 1 : 0);
@@ -787,9 +826,9 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
                     if (omiss_after == 0) {
                         cw |= kOrphanBitMask;
                     } else {
-                        const u64 present_after =
-                                (c == 1) ? (present_base & ~(1ULL << static_cast<u32>(f)))
-                                         : present_base;
+                        const u64 present_after = (c == 1)
+                            ? (present_base & ~(1ULL << static_cast<u32>(f)))
+                            : present_base;
                         cw |= kOrphanBitMask & ~present_after;
                     }
                 }
@@ -805,41 +844,40 @@ __global__ __launch_bounds__(kObsBlockThreads, 5) void observe_warp_kernel(
             const int row_byte = kDcwByteBegin + f * kTileTypes;
             const int head = (f & 1) != 0 ? 32 : 0;
             const int body = (f & 1) != 0 ? 0 : 2;
-            u8 *const row = reinterpret_cast<u8 *>(&out) + row_byte;
-            *reinterpret_cast<u16 *>(row + head) = static_cast<u16>(
-                    ((cw >> static_cast<u32>(head)) & 1ULL) |
-                    (((cw >> static_cast<u32>(head + 1)) & 1ULL) << 8));
-            u32 *const row_words =
-                    reinterpret_cast<u32 *>(reinterpret_cast<u8 *>(&out) +
-                                            row_byte + body);
+            u8* const row = reinterpret_cast<u8*>(&out) + row_byte;
+            *reinterpret_cast<u16*>(row + head) = static_cast<u16>(
+                ((cw >> static_cast<u32>(head)) & 1ULL) |
+                (((cw >> static_cast<u32>(head + 1)) & 1ULL) << 8)
+            );
+            u32* const row_words =
+                reinterpret_cast<u32*>(reinterpret_cast<u8*>(&out) + row_byte + body);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 row_words[i] = spread_nibble(
-                        static_cast<u32>((cw >> static_cast<u32>(body + 4 * i)) & 0xFULL));
+                    static_cast<u32>((cw >> static_cast<u32>(body + 4 * i)) & 0xFULL)
+                );
             }
         }
     }
 
     // Phase 4: coalesced 16-byte streaming writeback.
     __syncwarp();
-    const auto *src_v = reinterpret_cast<const uint4 *>(ws.obs_bytes);
-    auto *dst_v = reinterpret_cast<uint4 *>(out_global + game);
+    const auto* src_v = reinterpret_cast<const uint4*>(ws.obs_bytes);
+    auto* dst_v = reinterpret_cast<uint4*>(out_global + game);
     constexpr int kObsVecs = static_cast<int>(sizeof(Observation) / sizeof(uint4));
     for (int i = lane; i < kObsVecs; i += 32) {
         __stcs(&dst_v[i], src_v[i]);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Source loaders. `load_meta` reduces the source to the slim `ObsView`;
-// `stream_*` push melds, history, and river straight into the observation,
-// accumulating the `seen` counters with atomics. None of these arrays is ever
+// Source loaders. load_meta reduces the source to the slim ObsView, and the
+// stream_* helpers push melds, history, and river straight into the observation,
+// accumulating the seen counters with atomics. None of these arrays is ever
 // staged in shared memory.
-// ---------------------------------------------------------------------------
 
 using namespace fast;
 
-__device__ __forceinline__ void load_obs_state(const State &st, ObsView &v, int lane) {
+__device__ __forceinline__ void load_obs_state(const State& st, ObsView& v, int lane) {
     const int cur = st.current_player;
     const int f1 = lane + 32;
     v.hand[lane] = st.players.hand[cur][lane];
@@ -853,7 +891,9 @@ __device__ __forceinline__ void load_obs_state(const State &st, ObsView &v, int 
     const u32 l0 = __ballot_sync(fast::kFullWarp, st.legal_action_mask[lane] != 0);
     const u32 l1 = __ballot_sync(fast::kFullWarp, st.legal_action_mask[32 + lane] != 0);
     const u32 l2 = __ballot_sync(
-            fast::kFullWarp, lane < kMaxActions - 64 && st.legal_action_mask[64 + lane] != 0);
+        fast::kFullWarp,
+        lane < kMaxActions - 64 && st.legal_action_mask[64 + lane] != 0
+    );
     const bool pl = lane < kPlayers;
     const int p = lane & 3;
     const u32 riichi = __ballot_sync(fast::kFullWarp, pl && st.players.riichi[p]) & 0xFU;
@@ -882,7 +922,7 @@ __device__ __forceinline__ void load_obs_state(const State &st, ObsView &v, int 
         v.can_win_lo = cw_lo;
         v.can_win_hi = cw_hi & 3U;
         v.flags0 = riichi | (declared << 4U) | (dbl << 8U) | (ipp << 12U) | (fd << 16U) |
-                   (fp << 20U) | (conc << 24U) | (won << 28U);
+            (fp << 20U) | (conc << 24U) | (won << 28U);
         v.honba = st.round.honba;
         v.next_deck_ix = st.round.next_deck_ix;
         v.cur = static_cast<i8>(cur);
@@ -900,14 +940,19 @@ __device__ __forceinline__ void load_obs_state(const State &st, ObsView &v, int 
 
 struct StateObsLoader {
     static constexpr bool kBlockCoop = false;
-    const State *states;
+    const State* states;
 
-    __device__ __forceinline__ void load_meta(int game, ObsView &v, u32 * /*hw*/, int lane) const {
+    __device__ __forceinline__ void load_meta(int game, ObsView& v, u32* /*hw*/, int lane) const {
         load_obs_state(states[game], v, lane);
     }
 
-    __device__ __forceinline__ void stream_melds(int game, const ObsView &v, Observation &out,
-                                                 u32 *seen, int lane) const {
+    __device__ __forceinline__ void stream_melds(
+        int game,
+        const ObsView& v,
+        Observation& out,
+        u32* seen,
+        int lane
+    ) const {
         if (lane < kPlayers * kMaxMelds) {
             const int row = lane >> 2;
             const int mslot = lane & 3;
@@ -916,22 +961,30 @@ struct StateObsLoader {
         }
     }
 
-    __device__ __forceinline__ void stream_hist(int game, const ObsView &v, Observation &out,
-                                                int lane) const {
-        const State &st = states[game];
+    __device__ __forceinline__ void stream_hist(
+        int game,
+        const ObsView& v,
+        Observation& out,
+        int lane
+    ) const {
+        const State& st = states[game];
         const int cur = static_cast<int>(v.cur);
         for (int s = lane; s < kActionHistoryLength; s += 32) {
             const int p = static_cast<int>(st.round.action_history[0][s]);
             out.action_history[0][s] =
-                    (p >= 0) ? static_cast<i8>((p - cur + kPlayers) & 3) : static_cast<i8>(-1);
+                (p >= 0) ? static_cast<i8>((p - cur + kPlayers) & 3) : static_cast<i8>(-1);
             out.action_history[1][s] = st.round.action_history[1][s];
             out.action_history[2][s] = st.round.action_history[2][s];
         }
     }
 
-    __device__ __forceinline__ void stream_river(int game, const ObsView & /*v*/, u32 *seen,
-                                                 int lane) const {
-        const State &st = states[game];
+    __device__ __forceinline__ void stream_river(
+        int game,
+        const ObsView& /*v*/,
+        u32* seen,
+        int lane
+    ) const {
+        const State& st = states[game];
         for (int i = lane; i < kPlayers * kMaxRiverTiles; i += 32) {
             count_river_entry(st.players.river[i / kMaxRiverTiles][i % kMaxRiverTiles], seen);
         }
@@ -943,37 +996,59 @@ struct FastObsLoader {
     DeviceBatch batch;
 };
 
-} // namespace
+}  // namespace
 
-void launch_observe_state(const State *states, Observation *observations, int games, Tables tables,
-                          cudaStream_t stream) {
+void launch_observe_state(
+    const State* states,
+    Observation* observations,
+    int games,
+    Tables tables,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
-        (void)cudaFuncSetAttribute(observe_warp_kernel<StateObsLoader>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            observe_warp_kernel<StateObsLoader>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
         configured = true;
     }
     const unsigned int blocks =
-            (static_cast<unsigned int>(games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
-            static_cast<unsigned int>(kWarpsPerBlock);
+        (static_cast<unsigned int>(games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kWarpsPerBlock);
     observe_warp_kernel<<<blocks, kObsBlockThreads, 0, stream>>>(
-            StateObsLoader{states}, observations, games, tables);
+        StateObsLoader{states},
+        observations,
+        games,
+        tables
+    );
 }
 
-void launch_observe_fast(fast::DeviceBatch batch, Observation *observations, Tables tables,
-                         cudaStream_t stream) {
+void launch_observe_fast(
+    fast::DeviceBatch batch,
+    Observation* observations,
+    Tables tables,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
-        (void)cudaFuncSetAttribute(observe_warp_kernel<FastObsLoader>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            observe_warp_kernel<FastObsLoader>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
         configured = true;
     }
     const unsigned int blocks =
-            (static_cast<unsigned int>(batch.games) + static_cast<unsigned int>(kWarpsPerBlock) -
-             1U) /
-            static_cast<unsigned int>(kWarpsPerBlock);
+        (static_cast<unsigned int>(batch.games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kWarpsPerBlock);
     observe_warp_kernel<<<blocks, kObsBlockThreads, 0, stream>>>(
-            FastObsLoader{batch}, observations, batch.games, tables);
+        FastObsLoader{batch},
+        observations,
+        batch.games,
+        tables
+    );
 }
 
-} // namespace mahcu::cuda_detail
+}  // namespace mahcu::cuda_detail

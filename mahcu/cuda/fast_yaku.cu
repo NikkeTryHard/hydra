@@ -3,9 +3,10 @@
 // The hot kernel cannot judge yaku in registers, so every discard where an
 // opponent could ron the tile or the next seat could tsumo the next tile hands
 // this transition to a native kernel instead of replaying the reference cold
-// kernel (a full State unpack, one `discard()` + `draw()`, and a repack).
+// kernel, which would mean a full State unpack, one call to discard() and draw(),
+// and a repack.
 //
-// This kernel reproduces `discard<true>()` + either `draw()` or the claim
+// This kernel reproduces discard<true>() followed by either draw() or the claim
 // window's `claims_open_to()` exactly, including the ron/PON/side-CHI claim
 // legality, the furiten-by-pass update, and the multi-ron nearest-seat rule,
 // so a claim is no longer bounced to the cold path. Only the shapes the SWAR
@@ -23,13 +24,13 @@
 //     scratch words the hot kernel continues from.
 // The `hand37`, `melds` and dora rows live in shared memory, so the yaku judge
 // never allocates local storage and the kernel keeps a zero-byte stack frame.
+#include <cuda_runtime.h>
+
 #include "fast_hand.hpp"
 #include "fast_sh_hand.hpp"
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
-
-#include <cuda_runtime.h>
 
 namespace mahcu::fast {
 
@@ -52,20 +53,21 @@ struct YakuShared {
 constexpr int kTsumoBit = kActionTsumo - 64;
 // Action-bit space of the env mask (`m2`), i.e. action - 64.
 constexpr u32 kEnvRonBit = 1U << (kActionRon - 64);
-constexpr u32 kEnvPonKanWord = (1U << (kActionPon - 64)) | (1U << (kActionPonRed - 64)) |
-                               (1U << (kActionOpenKan - 64));
+constexpr u32 kEnvPonKanWord =
+    (1U << (kActionPon - 64)) | (1U << (kActionPonRed - 64)) | (1U << (kActionOpenKan - 64));
 constexpr u32 kEnvChiWord = (1U << (kActionChiL - 64)) * ((1U << 6U) - 1U);
 
-// Packed count words -> the reference 37-face red-aware hand (`hand_with_red`).
-__device__ __forceinline__ void expand_hand37(i8 *out, u32 hm, u32 hp, u32 hs, u32 hz) {
-    #pragma unroll
+// Expand the packed count words into the reference 37-face red-aware hand,
+// hand_with_red.
+__device__ __forceinline__ void expand_hand37(i8* out, u32 hm, u32 hp, u32 hs, u32 hz) {
+#pragma unroll
     for (int r = 0; r < 9; ++r) {
         const u32 shift = static_cast<u32>(r * 3);
         out[r] = static_cast<i8>((hm >> shift) & 7U);
         out[9 + r] = static_cast<i8>((hp >> shift) & 7U);
         out[18 + r] = static_cast<i8>((hs >> shift) & 7U);
     }
-    #pragma unroll
+#pragma unroll
     for (int h = 0; h < 7; ++h) {
         out[27 + h] = static_cast<i8>((hz >> static_cast<u32>(h * 3)) & 7U);
     }
@@ -83,22 +85,47 @@ __device__ __forceinline__ void expand_hand37(i8 *out, u32 hm, u32 hp, u32 hs, u
 // One `judge_hand` call with the hand, melds and dora rows staged in shared
 // memory. `dora` points into `sh.dora[tid]` and is already selected for the
 // seat's riichi state.
-__device__ __forceinline__ YakuValue judge_shared(const Tables &tables, YakuShared &sh, int tid,
-                                                  const DeviceBatch &batch, int lane, int player,
-                                                  u32 hm, u32 hp, u32 hs, u32 hz, int n_meld,
-                                                  int last_tile, bool riichi, bool is_ron,
-                                                  int prevalent_wind, int seat_wind,
-                                                  const i8 *dora, bool use_red_fives) {
-    i8 *const hand37 = sh.hand37[tid];
+__device__ __forceinline__ YakuValue judge_shared(
+    const Tables& tables,
+    YakuShared& sh,
+    int tid,
+    const DeviceBatch& batch,
+    int lane,
+    int player,
+    u32 hm,
+    u32 hp,
+    u32 hs,
+    u32 hz,
+    int n_meld,
+    int last_tile,
+    bool riichi,
+    bool is_ron,
+    int prevalent_wind,
+    int seat_wind,
+    const i8* dora,
+    bool use_red_fives
+) {
+    i8* const hand37 = sh.hand37[tid];
     expand_hand37(hand37, hm, hp, hs, hz);
-    u16 *const staged = sh.melds[tid];
-    #pragma unroll
+    u16* const staged = sh.melds[tid];
+#pragma unroll
     for (int m = 0; m < kMaxMelds; ++m) {
         // Meld words live one AoSoA field apart, not one element apart.
         staged[m] = batch.melds[aosoa_idx(lane, 16, player * kMaxMelds + m)];
     }
-    return yaku_evaluate(tables, hand37, staged, n_meld, last_tile, riichi, is_ron, prevalent_wind,
-                         seat_wind, dora, use_red_fives);
+    return yaku_evaluate(
+        tables,
+        hand37,
+        staged,
+        n_meld,
+        last_tile,
+        riichi,
+        is_ron,
+        prevalent_wind,
+        seat_wind,
+        dora,
+        use_red_fives
+    );
 }
 
 __device__ __forceinline__ bool cw_has_type(u32 lo, u32 hi2, int type) {
@@ -108,11 +135,17 @@ __device__ __forceinline__ bool cw_has_type(u32 lo, u32 hi2, int type) {
     return ((hi2 >> static_cast<u32>(type - 32)) & 1U) != 0U;
 }
 
-// Writes one 96-bit legal row in action-bit space. Claim-only rows pass
-// `get_claim(...) << 10`, since action 74 is bit 10 of the third word.
-__device__ __forceinline__ void write_mask_row(const DeviceBatch &batch, int lane, int player,
-                                               u32 m0, u32 m1, u32 m2) {
-    u32 *const row = batch.pmask + aosoa_idx(lane, 12, player * 3);
+// Writes one 96-bit legal row in action-bit space. Claim-only rows shift the
+// result of get_claim left by 10, because action 74 is bit 10 of the third word.
+__device__ __forceinline__ void write_mask_row(
+    const DeviceBatch& batch,
+    int lane,
+    int player,
+    u32 m0,
+    u32 m1,
+    u32 m2
+) {
+    u32* const row = batch.pmask + aosoa_idx(lane, 12, player * 3);
     row[0] = m0;
     row[32] = m1;
     row[64] = m2;
@@ -139,7 +172,7 @@ __device__ __forceinline__ int claim_priority_of(u32 c) {
 __device__ __forceinline__ int next_meld_with_ron(u32 claim_lo, u32 claim_hi, int discarded) {
     int best_p = 0;
     int best_prio = -1;
-    #pragma unroll
+#pragma unroll
     for (int p = 0; p < kPlayers; ++p) {
         const int pr = claim_priority_of(get_claim(claim_lo, claim_hi, p));
         if (pr > best_prio) {
@@ -148,13 +181,13 @@ __device__ __forceinline__ int next_meld_with_ron(u32 claim_lo, u32 claim_hi, in
         }
     }
     int ron_count = 0;
-    #pragma unroll
+#pragma unroll
     for (int p = 0; p < kPlayers; ++p) {
         ron_count += ((get_claim(claim_lo, claim_hi, p) & kClaimRonBit) != 0U) ? 1 : 0;
     }
     if (ron_count > 1) {
         int best_distance = 1 << 30;
-        #pragma unroll
+#pragma unroll
         for (int p = 0; p < kPlayers; ++p) {
             if ((get_claim(claim_lo, claim_hi, p) & kClaimRonBit) == 0U) {
                 continue;
@@ -175,7 +208,7 @@ __device__ __forceinline__ int next_meld_with_ron(u32 claim_lo, u32 claim_hi, in
 __device__ __forceinline__ u32 open_claims_with_ron(u32 claim_lo, u32 claim_hi, int player) {
     u32 other_ron = 0U;
     u32 other_pon = 0U;
-    #pragma unroll
+#pragma unroll
     for (int p = 0; p < kPlayers; ++p) {
         if (p == player) {
             continue;
@@ -197,9 +230,9 @@ __device__ __forceinline__ u32 open_claims_with_ron(u32 claim_lo, u32 claim_hi, 
     return out;
 }
 
-__global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(DeviceBatch batch,
-                                                                              Tables tables,
-                                                                              EngineConfig config) {
+__global__ __launch_bounds__(
+    kYakuBlockThreads
+) void fast_yaku_discard_kernel(DeviceBatch batch, Tables tables, EngineConfig config) {
     __shared__ YakuShared sh;
     const int tid = static_cast<int>(threadIdx.x);
     const u32 count = *batch.yaku_count;
@@ -212,8 +245,10 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
     for (u32 idx = start + static_cast<u32>(tid); idx < end;
          idx += static_cast<u32>(kYakuBlockThreads)) {
         const int lane = batch.yaku_queue[idx];
-        auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
-        u32 *const hot = batch.hot;
+        auto hidx = [lane](int f) -> u32 {
+            return aosoa_idx(lane, kHotWords, f);
+        };
+        u32* const hot = batch.hot;
 
         u32 dmeta = hot[hidx(kDiscAndMeta)];
         if (((dmeta >> 29U) & 7U) != kColdYakuDiscard) {
@@ -243,31 +278,29 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         const u32 dcnt_cur = (dmeta >> static_cast<u32>(cur * 5)) & 0x1FU;
         const u32 riichi_bits = flags0 & 0xFU;
         const int left = (cur + 1) & 3;
-        ColdMeta &cm = batch.cold[lane];
+        ColdMeta& cm = batch.cold[lane];
 
-        #pragma unroll
+#pragma unroll
         for (int f = 0; f < 16; ++f) {
             sh.h[f][tid] = hot[hidx(kHandM0 + f)];
         }
         const u32 total_n_kan = ((sh.h[12][tid] >> 27U) & 7U) + ((sh.h[13][tid] >> 27U) & 7U) +
-                                ((sh.h[14][tid] >> 27U) & 7U) + ((sh.h[15][tid] >> 27U) & 7U);
+            ((sh.h[14][tid] >> 27U) & 7U) + ((sh.h[15][tid] >> 27U) & 7U);
         const u32 total_melds = ((sh.h[12][tid] >> 24U) & 7U) + ((sh.h[13][tid] >> 24U) & 7U) +
-                                ((sh.h[14][tid] >> 24U) & 7U) + ((sh.h[15][tid] >> 24U) & 7U);
+            ((sh.h[14][tid] >> 24U) & 7U) + ((sh.h[15][tid] >> 24U) & 7U);
 
         // Envelope: everything the hot kernel already excluded, plus the
         // conditions only this transition can see (riichi next seat, wall
         // advance, pending kan dora, transient round flags).
-        const bool outside =
-                (tile < 0) || (tile >= kTileTypesWithRed) || (N < L) ||
-                ((flags1 >> 30U) & 1U) != 0U || ((flags1 >> 29U) & 1U) != 0U ||
-                ((flags1 >> 28U) & 1U) != 0U || ((flags1 >> 27U) & 1U) != 0U ||
-                ((flags1 >> 31U) & 1U) != 0U || ((flags0 >> 4U) & 0xFU) != 0U ||
-                ((flags1 >> 4U) & 0xFU) != 0U ||
-                ((rpack >> 24U) & 7U) < total_n_kan ||
-                (rpack & ((1U << 27U) | (1U << 28U) | (1U << 29U))) != 0U ||
-                round_step >= static_cast<u32>(kActionHistoryLength - 1) ||
-                dcnt_cur >= static_cast<u32>(kMaxRiverTiles) ||
-                ((riichi_bits >> static_cast<u32>(left)) & 1U) != 0U;
+        const bool outside = (tile < 0) || (tile >= kTileTypesWithRed) || (N < L) ||
+            ((flags1 >> 30U) & 1U) != 0U || ((flags1 >> 29U) & 1U) != 0U ||
+            ((flags1 >> 28U) & 1U) != 0U || ((flags1 >> 27U) & 1U) != 0U ||
+            ((flags1 >> 31U) & 1U) != 0U || ((flags0 >> 4U) & 0xFU) != 0U ||
+            ((flags1 >> 4U) & 0xFU) != 0U || ((rpack >> 24U) & 7U) < total_n_kan ||
+            (rpack & ((1U << 27U) | (1U << 28U) | (1U << 29U))) != 0U ||
+            round_step >= static_cast<u32>(kActionHistoryLength - 1) ||
+            dcnt_cur >= static_cast<u32>(kMaxRiverTiles) ||
+            ((riichi_bits >> static_cast<u32>(left)) & 1U) != 0U;
         if (outside) {
             bounce();
             continue;
@@ -299,7 +332,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         // every seat but the discarder waits on the discarded type, and the
         // next seat waits on the tile it is about to draw.
         u32 ron_waits = 0U;
-        #pragma unroll
+#pragma unroll
         for (int p = 0; p < kPlayers; ++p) {
             if (p == cur) {
                 continue;
@@ -309,20 +342,22 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
                 ron_waits |= 1U << static_cast<u32>(p);
             }
         }
-        const bool can_tsumo =
-                cw_has_type(hot[hidx(kCanWinLo0 + left)],
-                            (hi_entry >> static_cast<u32>(left * 2)) & 3U, ntype);
+        const bool can_tsumo = cw_has_type(
+            hot[hidx(kCanWinLo0 + left)],
+            (hi_entry >> static_cast<u32>(left * 2)) & 3U,
+            ntype
+        );
 
         // Dora rows: slot 0 is the plain indicator set, slot 1 folds the ura
         // indicators in, which is exactly `select_dora` for a riichi seat.
-        i8 *const dora0 = sh.dora[tid][0];
-        i8 *const dora1 = sh.dora[tid][1];
-        #pragma unroll
+        i8* const dora0 = sh.dora[tid][0];
+        i8* const dora1 = sh.dora[tid][1];
+#pragma unroll
         for (int t = 0; t < kTileTypes; ++t) {
             dora0[t] = 0;
             dora1[t] = 0;
         }
-        #pragma unroll
+#pragma unroll
         for (int i = 0; i < kMaxDoraIndicators; ++i) {
             const int ind = static_cast<int>(cm.dora_indicators[i]);
             if (ind >= 0) {
@@ -333,18 +368,18 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
                 dora1[dora_of_indicator(to_tile_type(ura))] += 1;
             }
         }
-        #pragma unroll
+#pragma unroll
         for (int t = 0; t < kTileTypes; ++t) {
             dora1[t] = static_cast<i8>(dora1[t] + dora0[t]);
         }
         const int prevalent_wind = static_cast<int>(cm.round) / kPlayers;
 
-        // Lazy yaku look-ahead: the reference `discard<true>()` rewrites all
-        // eight slots, judges the ron for every seat waiting on the discarded
-        // type, and the tsumo for the next seat on the tile it will draw.
-        #pragma unroll
+// Lazy yaku look-ahead: the reference `discard<true>()` rewrites all
+// eight slots, judges the ron for every seat waiting on the discarded
+// type, and the tsumo for the next seat on the tile it will draw.
+#pragma unroll
         for (int p = 0; p < kPlayers; ++p) {
-            #pragma unroll
+#pragma unroll
             for (int c = 0; c < 2; ++c) {
                 cm.has_yaku[p][c] = 0U;
                 cm.fan[p][c] = 0;
@@ -352,24 +387,39 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             }
         }
         u32 ron_bits = 0U;
-        #pragma unroll 1
+#pragma unroll 1
         for (int p = 0; p < kPlayers; ++p) {
             if (((ron_waits >> static_cast<u32>(p)) & 1U) == 0U) {
                 continue;
             }
             const bool riichi_p = ((riichi_bits >> static_cast<u32>(p)) & 1U) != 0U;
             const int n_meld = static_cast<int>((sh.h[12 + p][tid] >> 24U) & 7U);
-            const YakuValue v =
-                    judge_shared(tables, sh, tid, batch, lane, p, sh.h[p][tid], sh.h[4 + p][tid],
-                                 sh.h[8 + p][tid], sh.h[12 + p][tid], n_meld, tile, riichi_p,
-                                 true, prevalent_wind, static_cast<int>(cm.seat_wind[p]),
-                                 riichi_p ? dora1 : dora0, use_red);
+            const YakuValue v = judge_shared(
+                tables,
+                sh,
+                tid,
+                batch,
+                lane,
+                p,
+                sh.h[p][tid],
+                sh.h[4 + p][tid],
+                sh.h[8 + p][tid],
+                sh.h[12 + p][tid],
+                n_meld,
+                tile,
+                riichi_p,
+                true,
+                prevalent_wind,
+                static_cast<int>(cm.seat_wind[p]),
+                riichi_p ? dora1 : dora0,
+                use_red
+            );
             cm.has_yaku[p][0] = v.has_yaku ? 1U : 0U;
             cm.fan[p][0] = v.fan;
             cm.fu[p][0] = v.fu;
-            const bool furiten = (((flags0 >> static_cast<u32>(16 + p)) |
-                                   (flags0 >> static_cast<u32>(20 + p))) &
-                                  1U) != 0U;
+            const bool furiten =
+                (((flags0 >> static_cast<u32>(16 + p)) | (flags0 >> static_cast<u32>(20 + p))) &
+                 1U) != 0U;
             // `mask_after_discard_no_chi`: ron needs yaku (the abortive haitei
             // case cannot occur here) and a non-furiten seat.
             if (v.has_yaku && !furiten) {
@@ -381,12 +431,26 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         if (can_tsumo) {
             const bool riichi_l = ((riichi_bits >> static_cast<u32>(left)) & 1U) != 0U;
             const int n_meld = static_cast<int>((sh.h[12 + left][tid] >> 24U) & 7U);
-            const YakuValue v =
-                    judge_shared(tables, sh, tid, batch, lane, left, sh.h[left][tid],
-                                 sh.h[4 + left][tid], sh.h[8 + left][tid], sh.h[12 + left][tid],
-                                 n_meld, next_tile, riichi_l, false, prevalent_wind,
-                                 static_cast<int>(cm.seat_wind[left]), riichi_l ? dora1 : dora0,
-                                 use_red);
+            const YakuValue v = judge_shared(
+                tables,
+                sh,
+                tid,
+                batch,
+                lane,
+                left,
+                sh.h[left][tid],
+                sh.h[4 + left][tid],
+                sh.h[8 + left][tid],
+                sh.h[12 + left][tid],
+                n_meld,
+                next_tile,
+                riichi_l,
+                false,
+                prevalent_wind,
+                static_cast<int>(cm.seat_wind[left]),
+                riichi_l ? dora1 : dora0,
+                use_red
+            );
             tsumo_yaku = v.has_yaku;
             cm.has_yaku[left][1] = v.has_yaku ? 1U : 0U;
             cm.fan[left][1] = v.fan;
@@ -399,7 +463,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         const bool kan_ok = total_n_kan < static_cast<u32>(kMaxKansPerRound);
         u32 new_clo = 0U;
         u32 new_chi = 0U;
-        #pragma unroll 1
+#pragma unroll 1
         for (int p = 0; p < kPlayers; ++p) {
             if (p == cur) {
                 continue;
@@ -436,9 +500,9 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             }
         }
 
-        // A seat that completes the hand but was not offered the ron becomes
-        // furiten by pass. The reference sets this in `discard()`.
-        #pragma unroll
+// A seat that completes the hand but was not offered the ron becomes
+// furiten by pass. The reference sets this in `discard()`.
+#pragma unroll
         for (int p = 0; p < kPlayers; ++p) {
             if (p == cur) {
                 continue;
@@ -459,8 +523,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             // claim would skip the draw entirely, so this only runs here.
             if (allow_special && N >= kFirstDrawIndex - kPlayers && total_melds == 0U) {
                 const bool all_disc = (dmeta & 0x1FU) > 0U && ((dmeta >> 5U) & 0x1FU) > 0U &&
-                                      ((dmeta >> 10U) & 0x1FU) > 0U &&
-                                      ((dmeta >> 15U) & 0x1FU) > 0U;
+                    ((dmeta >> 10U) & 0x1FU) > 0U && ((dmeta >> 15U) & 0x1FU) > 0U;
                 if (all_disc) {
                     u32 fr = hot[hidx(kFirstRiver)];
                     if (dcnt_cur == 0U) {
@@ -525,19 +588,20 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             m2 = 1U << static_cast<u32>(kActionTsumogiri - 64);
             if (!haitei_new && kan_ok) {
                 u64 kan34 = static_cast<u64>(pack9_step3((lm >> 2U) & 0x01249249U)) |
-                            (static_cast<u64>(pack9_step3((lp >> 2U) & 0x01249249U)) << 9U) |
-                            (static_cast<u64>(pack9_step3((ls >> 2U) & 0x01249249U)) << 18U) |
-                            (static_cast<u64>(pack7_step3((lz >> 2U) & 0x00049249U)) << 27U);
+                    (static_cast<u64>(pack9_step3((lp >> 2U) & 0x01249249U)) << 9U) |
+                    (static_cast<u64>(pack9_step3((ls >> 2U) & 0x01249249U)) << 18U) |
+                    (static_cast<u64>(pack7_step3((lz >> 2U) & 0x00049249U)) << 27U);
                 if (((dmeta >> static_cast<u32>(24 + left)) & 1U) != 0U) {
                     const int mcnt = static_cast<int>((lz >> 24U) & 7U);
-                    #pragma unroll 1
+#pragma unroll 1
                     for (int s = 0; s < mcnt; ++s) {
                         const u16 meld = batch.melds[aosoa_idx(lane, 16, left * kMaxMelds + s)];
                         if (meld_is_pon(meld)) {
                             const int mt = meld_target_type(meld);
                             const int mg = fast_tile_group(mt);
                             const int mi = mt - mg * 9;
-                            const u32 mw = (mg == 0) ? lm : ((mg == 1) ? lp : ((mg == 2) ? ls : lz));
+                            const u32 mw =
+                                (mg == 0) ? lm : ((mg == 1) ? lp : ((mg == 2) ? ls : lz));
                             if (((mw >> static_cast<u32>(mi * 3)) & 7U) == 1U) {
                                 kan34 |= 1ULL << static_cast<u32>(mt);
                             }
@@ -551,11 +615,10 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
                 m2 |= 1U << static_cast<u32>(kTsumoBit);
             }
             if (allow_special && total_melds == 0U && N >= kFirstDrawIndex - kPlayers + 1) {
-                const int okinds =
-                        ((lm & 7U) != 0U ? 1 : 0) + (((lm >> 24U) & 7U) != 0U ? 1 : 0) +
-                        ((lp & 7U) != 0U ? 1 : 0) + (((lp >> 24U) & 7U) != 0U ? 1 : 0) +
-                        ((ls & 7U) != 0U ? 1 : 0) + (((ls >> 24U) & 7U) != 0U ? 1 : 0) +
-                        popcnt32(pack7_step3((lz | (lz >> 1U) | (lz >> 2U)) & 0x00049249U));
+                const int okinds = ((lm & 7U) != 0U ? 1 : 0) + (((lm >> 24U) & 7U) != 0U ? 1 : 0) +
+                    ((lp & 7U) != 0U ? 1 : 0) + (((lp >> 24U) & 7U) != 0U ? 1 : 0) +
+                    ((ls & 7U) != 0U ? 1 : 0) + (((ls >> 24U) & 7U) != 0U ? 1 : 0) +
+                    popcnt32(pack7_step3((lz | (lz >> 1U) | (lz >> 2U)) & 0x00049249U));
                 if (okinds >= 9) {
                     m2 |= 1U << static_cast<u32>(kActionKyuushu - 64);
                 }
@@ -566,7 +629,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             // carries a ron.
             u32 other_ron = 0U;
             u32 other_pon = 0U;
-            #pragma unroll
+#pragma unroll
             for (int p = 0; p < kPlayers; ++p) {
                 if (p == left) {
                     continue;
@@ -591,15 +654,15 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
             env2 = open_claims_with_ron(new_clo, new_chi, next_meld) << 10U;
         }
 
-        // ---- commit: nothing below may branch out to the cold path ----
+        // Commit point: nothing below this line may branch back to the cold path.
         batch.river[aosoa_idx(lane, 96, cur * kMaxRiverTiles + static_cast<int>(dcnt_cur))] =
-                river_pack_discard(tile, is_tsumogiri, false);
+            river_pack_discard(tile, is_tsumogiri, false);
         batch.history[aosoa_idx(lane, kActionHistoryLength, static_cast<int>(round_step))] =
-                pack_history_entry(cur, tile, is_tsumogiri ? 1 : 0);
+            pack_history_entry(cur, tile, is_tsumogiri ? 1 : 0);
         if (dcnt_cur == 0U) {
             const u32 shift = static_cast<u32>(cur * 8);
-            hot[hidx(kFirstRiver)] = (hot[hidx(kFirstRiver)] & ~(0xFFU << shift)) |
-                                     (static_cast<u32>(tile) << shift);
+            hot[hidx(kFirstRiver)] =
+                (hot[hidx(kFirstRiver)] & ~(0xFFU << shift)) | (static_cast<u32>(tile) << shift);
         }
 
         hot[hidx(kHandM0 + cur)] = chm;
@@ -615,7 +678,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
 
         hot[hidx(kCanWinLo0 + cur)] = static_cast<u32>(cw_cur);
         u32 hi_yaku = (hi_entry & ~(3U << static_cast<u32>(cur * 2))) |
-                      ((static_cast<u32>(cw_cur >> 32U) & 3U) << static_cast<u32>(cur * 2));
+            ((static_cast<u32>(cw_cur >> 32U) & 3U) << static_cast<u32>(cur * 2));
 
         u32 rm_lo = hot[hidx(kRiverMaskLo0 + cur)];
         u32 rm_hi = (hi_yaku >> static_cast<u32>(8 + cur * 2)) & 3U;
@@ -623,7 +686,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         rm_hi |= (ttype >= 32) ? ttype_bit : 0U;
         hot[hidx(kRiverMaskLo0 + cur)] = rm_lo;
         hi_yaku = (hi_yaku & ~(3U << static_cast<u32>(8 + cur * 2))) |
-                  (rm_hi << static_cast<u32>(8 + cur * 2));
+            (rm_hi << static_cast<u32>(8 + cur * 2));
 
         // furiten_by_discard follows the updated river; ippatsu ends.
         const u64 rmask = static_cast<u64>(rm_lo) | (static_cast<u64>(rm_hi) << 32U);
@@ -658,7 +721,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
 
         dmeta = (dmeta & ~(7U << 29U)) | (1U << 28U);
         dmeta = (dmeta & ~(0x1FU << static_cast<u32>(cur * 5))) |
-                ((dcnt_cur + 1U) << static_cast<u32>(cur * 5));
+            ((dcnt_cur + 1U) << static_cast<u32>(cur * 5));
         hot[hidx(kDiscAndMeta)] = dmeta;
 
         if (!has_claim) {
@@ -669,7 +732,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         hot[hidx(kRoundPack)] = rpack;
 
         hi_yaku = (hi_yaku & 0xFFFFU) | (static_cast<u32>(tile & 0xFF) << 16U) |
-                  (static_cast<u32>(next_tile & 0xFF) << 24U);
+            (static_cast<u32>(next_tile & 0xFF) << 24U);
         hot[hidx(kHiMasksAndYaku)] = hi_yaku;
         hot[hidx(kFlags0)] = flags0;
         hot[hidx(kFlags1)] = flags1;
@@ -679,7 +742,7 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
         if (has_claim) {
             hot[hidx(kClaimLo)] = new_clo;
             hot[hidx(kClaimHi)] = new_chi;
-            #pragma unroll 1
+#pragma unroll 1
             for (int p = 0; p < kPlayers; ++p) {
                 write_mask_row(batch, lane, p, 0U, 0U, get_claim(new_clo, new_chi, p) << 10U);
             }
@@ -691,25 +754,29 @@ __global__ __launch_bounds__(kYakuBlockThreads) void fast_yaku_discard_kernel(De
 
         u32 tenpai_bits = (cold_act >> 16U) & 0xFU;
         tenpai_bits = (tenpai_bits & ~(1U << static_cast<u32>(cur))) |
-                      ((cw_cur != 0ULL) ? (1U << static_cast<u32>(cur)) : 0U);
+            ((cw_cur != 0ULL) ? (1U << static_cast<u32>(cur)) : 0U);
         hot[hidx(kColdAction)] = 0x100U | (tenpai_bits << 16U);
         hot[hidx(kStepCount)] += 1U;
         hot[hidx(kDecDone)] += 1U;
 
-        // The step zeroes the rewards in the reference; the pack convention is
-        // "flagged zero plus zeroed metadata".
-        #pragma unroll
+// The step zeroes the rewards in the reference; the pack convention is
+// "flagged zero plus zeroed metadata".
+#pragma unroll
         for (int p = 0; p < kPlayers; ++p) {
             cm.rewards[p] = 0.0F;
         }
     }
 }
 
-} // namespace
+}  // namespace
 
-void launch_fast_yaku_discard(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                              cudaStream_t stream) {
-    constexpr unsigned int kMaxYakuBlocks = 384; // 8 blocks/SM x 48 SMs on sm_120
+void launch_fast_yaku_discard(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+) {
+    constexpr unsigned int kMaxYakuBlocks = 384;  // 8 blocks/SM x 48 SMs on sm_120
     const unsigned int games_u = static_cast<unsigned int>(batch.games);
     const unsigned int by_games = (games_u + kYakuBlockThreads - 1U) / kYakuBlockThreads;
     const unsigned int blocks = (by_games < kMaxYakuBlocks) ? by_games : kMaxYakuBlocks;
@@ -719,4 +786,4 @@ void launch_fast_yaku_discard(DeviceBatch batch, Tables tables, const EngineConf
     fast_yaku_discard_kernel<<<blocks, kYakuBlockThreads, 0, stream>>>(batch, tables, config);
 }
 
-} // namespace mahcu::fast
+}  // namespace mahcu::fast

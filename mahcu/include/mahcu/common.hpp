@@ -53,10 +53,10 @@ inline constexpr int kFirstDrawIndex = kPhysicalTiles - 1 - kInitialHandTiles * 
 inline constexpr int kRinshanIndex = 10;
 inline constexpr int kFirstDoraIndicatorIndex = 9;
 
-inline constexpr int kStartingScore = 250; // hundreds of points
-inline constexpr int kTargetScore = 300;   // hundreds of points
-inline constexpr int kRiichiBetScore = 10; // hundreds of points
-inline constexpr int kHonbaScore = 3;      // hundreds of points
+inline constexpr int kStartingScore = 250;  // hundreds of points
+inline constexpr int kTargetScore = 300;  // hundreds of points
+inline constexpr int kRiichiBetScore = 10;  // hundreds of points
+inline constexpr int kHonbaScore = 3;  // hundreds of points
 inline constexpr int kHonbaPerPayer = kHonbaScore / (kPlayers - 1);
 inline constexpr int kNotenPenaltyScore = 30;
 inline constexpr int kMinLiveDrawsForRiichi = 4;
@@ -125,7 +125,7 @@ MAHCU_HD inline int to_red(int tile_type) {
 // 34..36 red-aware faces.
 MAHCU_HD inline int tile_from_id(int tile_id) {
     if (tile_id == 4 * 4 || tile_id == 13 * 4 || tile_id == 22 * 4) {
-        return 34 + (tile_id / 4 - 4) / 9; // 16 -> 34, 52 -> 35, 88 -> 36
+        return 34 + (tile_id / 4 - 4) / 9;  // 16 -> 34, 52 -> 35, 88 -> 36
     }
     return tile_id / 4;
 }
@@ -159,4 +159,4 @@ MAHCU_HD constexpr int dora_of_indicator(int tile_type) {
     return 31 + (tile_type - 31 + 1) % 3;
 }
 
-} // namespace mahcu
+}  // namespace mahcu

@@ -14,12 +14,12 @@ inline constexpr int kActionRon = 74;
 inline constexpr int kActionPon = 75;
 inline constexpr int kActionPonRed = 76;
 inline constexpr int kActionOpenKan = 77;
-inline constexpr int kActionChiL = 78;    // [4]56
-inline constexpr int kActionChiLRed = 79; // [4]5r6
-inline constexpr int kActionChiM = 80;    // 4[5]6
-inline constexpr int kActionChiMRed = 81; // 4[5r]6
-inline constexpr int kActionChiR = 82;    // 45[6]
-inline constexpr int kActionChiRRed = 83; // 45[6r]
+inline constexpr int kActionChiL = 78;  // [4]56
+inline constexpr int kActionChiLRed = 79;  // [4]5r6
+inline constexpr int kActionChiM = 80;  // 4[5]6
+inline constexpr int kActionChiMRed = 81;  // 4[5r]6
+inline constexpr int kActionChiR = 82;  // 45[6]
+inline constexpr int kActionChiRRed = 83;  // 45[6r]
 inline constexpr int kActionPass = 84;
 inline constexpr int kActionKyuushu = 85;
 inline constexpr int kActionDummy = 86;
@@ -79,24 +79,24 @@ MAHCU_HD inline ActionKind action_kind(int action) {
         return ActionKind::kChi;
     }
     switch (action) {
-    case kActionRiichi:
-        return ActionKind::kRiichi;
-    case kActionRon:
-        return ActionKind::kRon;
-    case kActionTsumo:
-        return ActionKind::kTsumo;
-    case kActionPon:
-    case kActionPonRed:
-        return ActionKind::kPon;
-    case kActionPass:
-        return ActionKind::kPass;
-    case kActionKyuushu:
-        return ActionKind::kKyuushu;
-    case kActionDummy:
-        return ActionKind::kDummy;
-    default:
-        return ActionKind::kDummy;
+        case kActionRiichi:
+            return ActionKind::kRiichi;
+        case kActionRon:
+            return ActionKind::kRon;
+        case kActionTsumo:
+            return ActionKind::kTsumo;
+        case kActionPon:
+        case kActionPonRed:
+            return ActionKind::kPon;
+        case kActionPass:
+            return ActionKind::kPass;
+        case kActionKyuushu:
+            return ActionKind::kKyuushu;
+        case kActionDummy:
+            return ActionKind::kDummy;
+        default:
+            return ActionKind::kDummy;
     }
 }
 
-} // namespace mahcu
+}  // namespace mahcu

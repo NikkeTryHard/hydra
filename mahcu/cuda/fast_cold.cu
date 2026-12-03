@@ -1,16 +1,15 @@
-// Cold-path transitions and State <-> FastBatch pack/unpack kernels.
+// Cold-path transitions, plus the kernels that pack and unpack between State and FastBatch.
 //
 // Handles the ~1.6% rare transitions (Kan, Ron, Tsumo, Riichi, Kyuushu,
 // round/game reset, tenpai yaku evaluation, full riichi tenpai check) using the
 // exact shared reference headers so rule semantics can never drift.
-#include "fast_state.hpp"
+#include <cuda_runtime.h>
 
+#include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
 #include "mahcu/round.hpp"
 #include "mahcu/rules.hpp"
-
-#include <cuda_runtime.h>
 
 namespace mahcu::fast {
 
@@ -18,11 +17,11 @@ namespace {
 
 constexpr unsigned int kColdBlockThreads = 64;
 
-// One warp (32 threads) == one block == one cold game. The whole `State` and the
-// lazily filled `WallSlot` live in shared memory, so the cold path never
-// materializes the 2,256 B state or the 432 B prepared round in local memory,
-// and all 32 lanes cooperate on the unpack/pack. ~2.9 KB per block keeps 8
-// blocks resident per SM.
+// One warp of 32 threads forms one block and handles one cold game. The whole
+// State and the lazily filled WallSlot live in shared memory, so the cold path
+// never puts the 2,256-byte state or the 432-byte prepared round in local memory,
+// and all 32 lanes cooperate on the unpack and pack. At about 2.9 KB per block,
+// eight blocks stay resident per SM.
 constexpr unsigned int kColdWarpThreads = 32;
 
 struct alignas(16) ColdShared {
@@ -51,19 +50,28 @@ __device__ __forceinline__ u32 warp_or_u32(u32 value) {
     return value;
 }
 
-__device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &batch, int lane,
-                                   bool preserve_rng_and_dec, bool write_deck = true,
-                                   int history_start = 0, bool write_river_and_melds = true,
-                                   const int *old_dcnt = nullptr, const int *old_mcnt = nullptr,
-                                   const int *old_nkan = nullptr) {
-    auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
+__device__ void pack_state_to_fast(
+    const State& state,
+    u32 deal,
+    DeviceBatch& batch,
+    int lane,
+    bool preserve_rng_and_dec,
+    bool write_deck = true,
+    int history_start = 0,
+    bool write_river_and_melds = true,
+    const int* old_dcnt = nullptr,
+    const int* old_mcnt = nullptr,
+    const int* old_nkan = nullptr
+) {
+    auto hidx = [lane](int f) -> u32 {
+        return aosoa_idx(lane, kHotWords, f);
+    };
 
     u32 hi_yaku = write_river_and_melds ? 0U : (batch.hot[hidx(kHiMasksAndYaku)] & 0xFF00U);
     u32 flags0 = 0U;
     u32 dmeta = 0U;
-    u32 first_riv = (write_river_and_melds && old_dcnt != nullptr)
-                            ? batch.hot[hidx(kFirstRiver)]
-                            : 0xFFFFFFFFU;
+    u32 first_riv =
+        (write_river_and_melds && old_dcnt != nullptr) ? batch.hot[hidx(kFirstRiver)] : 0xFFFFFFFFU;
     u32 claim_lo = 0U;
     u32 claim_hi = 0U;
     u32 tenpai_bits = 0U;
@@ -138,7 +146,7 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
                             if (s == 0) {
                                 const u32 sh = static_cast<u32>(p * 8);
                                 first_riv =
-                                        (first_riv & ~(0xFFU << sh)) | (static_cast<u32>(rt) << sh);
+                                    (first_riv & ~(0xFFU << sh)) | (static_cast<u32>(rt) << sh);
                             }
                         }
                     }
@@ -171,10 +179,9 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
 
         bool has_pon = false;
         const int mcnt = static_cast<int>(state.players.meld_counts[p]);
-        const bool write_melds =
-                write_river_and_melds &&
-                (old_mcnt == nullptr || mcnt != old_mcnt[p] ||
-                 static_cast<int>(state.players.n_kan[p]) != old_nkan[p]);
+        const bool write_melds = write_river_and_melds &&
+            (old_mcnt == nullptr || mcnt != old_mcnt[p] ||
+             static_cast<int>(state.players.n_kan[p]) != old_nkan[p]);
         if (write_melds) {
             for (int s = 0; s < kMaxMelds; ++s) {
                 const u16 mv = state.players.melds[p][s];
@@ -262,7 +269,7 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     batch.hot[hidx(kEnvMask2)] = em2;
     batch.hot[hidx(kClaimLo)] = claim_lo;
     batch.hot[hidx(kClaimHi)] = claim_hi;
-    batch.hot[hidx(kHiMasksAndYaku)] = hi_yaku | 0xFFFF0000U; // last_yaku tiles = -1
+    batch.hot[hidx(kHiMasksAndYaku)] = hi_yaku | 0xFFFF0000U;  // last_yaku tiles = -1
 
     u32 flags1 = 0U;
     for (int p = 0; p < kPlayers; ++p) {
@@ -295,9 +302,9 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     }
 
     u32 rpack = static_cast<u32>(static_cast<u8>(static_cast<i8>(state.round.next_deck_ix))) |
-                (static_cast<u32>(static_cast<u8>(state.round.last_deck_ix)) << 8U) |
-                ((static_cast<u32>(state.round.round_step) & 0xFFU) << 16U) |
-                ((static_cast<u32>(state.round.n_kan_doras) & 7U) << 24U);
+        (static_cast<u32>(static_cast<u8>(state.round.last_deck_ix)) << 8U) |
+        ((static_cast<u32>(state.round.round_step) & 0xFFU) << 16U) |
+        ((static_cast<u32>(state.round.n_kan_doras) & 7U) << 24U);
     if (state.round.terminated_round) {
         rpack |= 1U << 27U;
     }
@@ -317,8 +324,9 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     batch.hot[hidx(kFlags0)] = flags0;
     batch.hot[hidx(kFlags1)] = flags1;
     batch.hot[hidx(kRoundPack)] = rpack;
-    batch.hot[hidx(kDiscAndMeta)] = dmeta; // yaku_stale=0, cold_mode=0
-    if (write_river_and_melds && (old_dcnt == nullptr || first_riv != batch.hot[hidx(kFirstRiver)])) {
+    batch.hot[hidx(kDiscAndMeta)] = dmeta;  // yaku_stale=0, cold_mode=0
+    if (write_river_and_melds &&
+        (old_dcnt == nullptr || first_riv != batch.hot[hidx(kFirstRiver)])) {
         batch.hot[hidx(kFirstRiver)] = first_riv;
     }
     batch.hot[hidx(kStepCount)] = static_cast<u32>(state.step_count);
@@ -331,7 +339,7 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
         // The wall is game-major, so one lane owns a contiguous 144-byte run:
         // 36 assembled u32 words cost five cache sectors instead of 136
         // scattered byte stores.
-        u32 *const deck32 = reinterpret_cast<u32 *>(batch.deck + deck_idx(lane, 0));
+        u32* const deck32 = reinterpret_cast<u32*>(batch.deck + deck_idx(lane, 0));
         for (int w = 0; w < kDeckStride / 4; ++w) {
             u32 v = 0U;
             for (int k = 0; k < 4; ++k) {
@@ -346,12 +354,13 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     const int rstep = state.round.round_step;
     for (int i = history_start; i < rstep && i < kActionHistoryLength; ++i) {
         batch.history[aosoa_idx(lane, kActionHistoryLength, i)] = pack_history_entry(
-                static_cast<int>(state.round.action_history[0][i]),
-                static_cast<int>(state.round.action_history[1][i]),
-                static_cast<int>(state.round.action_history[2][i]));
+            static_cast<int>(state.round.action_history[0][i]),
+            static_cast<int>(state.round.action_history[1][i]),
+            static_cast<int>(state.round.action_history[2][i])
+        );
     }
 
-    ColdMeta &cm = batch.cold[lane];
+    ColdMeta& cm = batch.cold[lane];
     for (int p = 0; p < kPlayers; ++p) {
         cm.score[p] = state.round.score[p];
         cm.order_points[p] = state.round.order_points[p];
@@ -378,11 +387,20 @@ __device__ void pack_state_to_fast(const State &state, u32 deal, DeviceBatch &ba
     cm.dummy_count = state.round.dummy_count;
 }
 
-__device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &state, u32 &deal,
-                                     const Tables &tables, const EngineConfig &config,
-                                     bool materialize_yaku, bool load_history = true,
-                                     bool load_full_deck = true) {
-    auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
+__device__ void unpack_fast_to_state(
+    const DeviceBatch& batch,
+    int lane,
+    State& state,
+    u32& deal,
+    const Tables& tables,
+    const EngineConfig& config,
+    bool materialize_yaku,
+    bool load_history = true,
+    bool load_full_deck = true
+) {
+    auto hidx = [lane](int f) -> u32 {
+        return aosoa_idx(lane, kHotWords, f);
+    };
 
     if (load_history) {
         reset_state(state);
@@ -393,7 +411,7 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
     const u32 flags1 = batch.hot[hidx(kFlags1)];
     const u32 rpack = batch.hot[hidx(kRoundPack)];
     const u32 dmeta = batch.hot[hidx(kDiscAndMeta)];
-    const ColdMeta &cm = batch.cold[lane];
+    const ColdMeta& cm = batch.cold[lane];
 
     state.current_player = static_cast<i8>((flags1 >> 8U) & 3U);
     state.step_count = static_cast<i32>(batch.hot[hidx(kStepCount)]);
@@ -436,11 +454,12 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
         state.players.hand_with_red[p][34] = r5m;
         state.players.hand_with_red[p][35] = r5p;
         state.players.hand_with_red[p][36] = r5s;
-        state.players.hand_with_red[p][4] = static_cast<i8>(state.players.hand_with_red[p][4] - r5m);
+        state.players.hand_with_red[p][4] =
+            static_cast<i8>(state.players.hand_with_red[p][4] - r5m);
         state.players.hand_with_red[p][13] =
-                static_cast<i8>(state.players.hand_with_red[p][13] - r5p);
+            static_cast<i8>(state.players.hand_with_red[p][13] - r5p);
         state.players.hand_with_red[p][22] =
-                static_cast<i8>(state.players.hand_with_red[p][22] - r5s);
+            static_cast<i8>(state.players.hand_with_red[p][22] - r5s);
 
         state.players.meld_counts[p] = static_cast<i8>((hz >> 24U) & 7U);
         state.players.n_kan[p] = static_cast<i8>((hz >> 27U) & 7U);
@@ -457,13 +476,14 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
         const u32 pm1 = batch.pmask[aosoa_idx(lane, 12, p * 3 + 1)];
         const u32 pm2 = batch.pmask[aosoa_idx(lane, 12, p * 3 + 2)];
         for (int a = 0; a < 32; ++a) {
-            state.players.legal_action_mask[p][a] = static_cast<u8>((pm0 >> static_cast<u32>(a)) & 1U);
+            state.players.legal_action_mask[p][a] =
+                static_cast<u8>((pm0 >> static_cast<u32>(a)) & 1U);
             state.players.legal_action_mask[p][32 + a] =
-                    static_cast<u8>((pm1 >> static_cast<u32>(a)) & 1U);
+                static_cast<u8>((pm1 >> static_cast<u32>(a)) & 1U);
         }
         for (int a = 0; a < kMaxActions - 64; ++a) {
             state.players.legal_action_mask[p][64 + a] =
-                    static_cast<u8>((pm2 >> static_cast<u32>(a)) & 1U);
+                static_cast<u8>((pm2 >> static_cast<u32>(a)) & 1U);
         }
 
         if (!load_history) {
@@ -571,7 +591,8 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
             const u16 h = batch.history[aosoa_idx(lane, kActionHistoryLength, i)];
             state.round.action_history[0][i] = static_cast<i8>((h >> 9U) & 3U);
             state.round.action_history[1][i] = static_cast<i8>(h & 0x7FU);
-            state.round.action_history[2][i] = static_cast<i8>(static_cast<int>((h >> 7U) & 3U) - 1);
+            state.round.action_history[2][i] =
+                static_cast<i8>(static_cast<int>((h >> 7U) & 3U) - 1);
         }
     }
 
@@ -612,8 +633,13 @@ __device__ void unpack_fast_to_state(const DeviceBatch &batch, int lane, State &
 // same way as the single-lane version; the arrays are spread across the 32
 // lanes. The caller has already zeroed `sh.state` (the single-lane kernel relies
 // on default initialization, which is the same all-zero image).
-__device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &batch, int lane,
-                                                          ColdShared &sh, int tid, u32 mode) {
+__device__ __forceinline__ void unpack_fast_to_state_warp(
+    const DeviceBatch& batch,
+    int lane,
+    ColdShared& sh,
+    int tid,
+    u32 mode
+) {
     if (mode == kColdResetOnly) {
         if (tid == 0) {
             sh.deal = batch.cold[lane].deal;
@@ -637,7 +663,7 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
     const u32 rpack = sh.hw[kRoundPack];
     const u32 dmeta = sh.hw[kDiscAndMeta];
     const bool rewards_zeroed = (sh.hw[kColdAction] & 0x100U) != 0U;
-    const ColdMeta &cm = batch.cold[lane];
+    const ColdMeta& cm = batch.cold[lane];
 
     if (tid == 0) {
         sh.state.current_player = static_cast<i8>((flags1 >> 8U) & 3U);
@@ -715,7 +741,7 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
             sh.state.players.hand_with_red[p][34 + tid] = red;
             const int five = 4 + tid * 9;
             sh.state.players.hand_with_red[p][five] =
-                    static_cast<i8>(sh.state.players.hand_with_red[p][five] - red);
+                static_cast<i8>(sh.state.players.hand_with_red[p][five] - red);
         }
 
         const u32 cw_lo = sh.hw[kCanWinLo0 + p];
@@ -758,8 +784,7 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
         if (tid < kMaxRiverTiles) {
             const bool filled = tid < dcnt;
             sh.state.players.river[p][tid] =
-                    filled ? batch.river[aosoa_idx(lane, 96, p * kMaxRiverTiles + tid)]
-                           : kEmptyRiver;
+                filled ? batch.river[aosoa_idx(lane, 96, p * kMaxRiverTiles + tid)] : kEmptyRiver;
         }
 
         if (tid == 0) {
@@ -774,9 +799,11 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
             sh.state.players.riichi_declared[p] = ((flags0 >> static_cast<u32>(4 + p)) & 1U) != 0U;
             sh.state.players.double_riichi[p] = ((flags0 >> static_cast<u32>(8 + p)) & 1U) != 0U;
             sh.state.players.ippatsu[p] = ((flags0 >> static_cast<u32>(12 + p)) & 1U) != 0U;
-            sh.state.players.furiten_by_discard[p] = ((flags0 >> static_cast<u32>(16 + p)) & 1U) != 0U;
+            sh.state.players.furiten_by_discard[p] =
+                ((flags0 >> static_cast<u32>(16 + p)) & 1U) != 0U;
             sh.state.players.furiten_by_pass[p] = ((flags0 >> static_cast<u32>(20 + p)) & 1U) != 0U;
-            sh.state.players.is_hand_concealed[p] = ((flags0 >> static_cast<u32>(24 + p)) & 1U) != 0U;
+            sh.state.players.is_hand_concealed[p] =
+                ((flags0 >> static_cast<u32>(24 + p)) & 1U) != 0U;
             sh.state.players.has_won[p] = ((flags0 >> static_cast<u32>(28 + p)) & 1U) != 0U;
             sh.state.players.has_nagashi_mangan[p] = ((flags1 >> static_cast<u32>(p)) & 1U) != 0U;
             sh.state.pending_winners[p] = ((flags1 >> static_cast<u32>(4 + p)) & 1U) != 0U;
@@ -811,8 +838,7 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
         }
     } else {
         if (tid < kDeadWallTiles) {
-            sh.state.round.deck[tid] =
-                    static_cast<i8>(batch.deck[deck_idx(lane, tid)]);
+            sh.state.round.deck[tid] = static_cast<i8>(batch.deck[deck_idx(lane, tid)]);
         }
         const int hi = sh.state.round.next_deck_ix < kPhysicalTiles ? sh.state.round.next_deck_ix
                                                                     : (kPhysicalTiles - 1);
@@ -828,10 +854,18 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(const DeviceBatch &bat
 // Warp-cooperative `pack_state_to_fast` with `preserve_rng_and_dec=true`: lane 0
 // keeps the scalar accumulators, the per-player masks are ballot reductions and
 // the bulk arrays are written by the lanes in parallel.
-__device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBatch &batch, int lane,
-                                                        int tid, bool write_deck, int history_start,
-                                                        bool write_rm) {
-    auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
+__device__ __forceinline__ void pack_state_to_fast_warp(
+    ColdShared& sh,
+    DeviceBatch& batch,
+    int lane,
+    int tid,
+    bool write_deck,
+    int history_start,
+    bool write_rm
+) {
+    auto hidx = [lane](int f) -> u32 {
+        return aosoa_idx(lane, kHotWords, f);
+    };
     const bool use_delta = write_rm && (sh.round_changed == 0);
 
     u32 hi_yaku = write_rm ? 0U : (batch.hot[hidx(kHiMasksAndYaku)] & 0xFF00U);
@@ -883,12 +917,13 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
     for (int p = 0; p < kPlayers; ++p) {
         const u32 cw_bits = __ballot_sync(0xFFFFFFFFU, sh.state.players.can_win[p][tid] ? 1 : 0);
         const u32 pm0 =
-                __ballot_sync(0xFFFFFFFFU, sh.state.players.legal_action_mask[p][tid] != 0U);
+            __ballot_sync(0xFFFFFFFFU, sh.state.players.legal_action_mask[p][tid] != 0U);
         const u32 pm1 =
-                __ballot_sync(0xFFFFFFFFU, sh.state.players.legal_action_mask[p][32 + tid] != 0U);
+            __ballot_sync(0xFFFFFFFFU, sh.state.players.legal_action_mask[p][32 + tid] != 0U);
         const u32 pm2 = __ballot_sync(
-                0xFFFFFFFFU,
-                (tid < kMaxActions - 64) && sh.state.players.legal_action_mask[p][64 + tid] != 0U);
+            0xFFFFFFFFU,
+            (tid < kMaxActions - 64) && sh.state.players.legal_action_mask[p][64 + tid] != 0U
+        );
 
         const int dcnt = static_cast<int>(sh.state.players.discard_counts[p]);
         const int s = tid;
@@ -898,7 +933,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
             const int start_s = use_delta ? (sh.old_dcnt[p] > 0 ? sh.old_dcnt[p] - 1 : 0) : 0;
             if (s >= start_s && s < dcnt) {
                 batch.river[aosoa_idx(lane, 96, p * kMaxRiverTiles + s)] =
-                        sh.state.players.river[p][s];
+                    sh.state.players.river[p][s];
             }
             const bool is_new = use_delta ? (s >= sh.old_dcnt[p] && s < dcnt) : (s < dcnt);
             if (is_new) {
@@ -919,7 +954,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
         if (tid == 0) {
             batch.hot[hidx(kCanWinLo0 + p)] = cw_bits;
             const u32 cw_hi = (sh.state.players.can_win[p][32] ? 1U : 0U) |
-                              (sh.state.players.can_win[p][33] ? 2U : 0U);
+                (sh.state.players.can_win[p][33] ? 2U : 0U);
             if ((cw_bits | cw_hi) != 0U) {
                 tenpai_bits |= 1U << static_cast<u32>(p);
             }
@@ -937,15 +972,17 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
                     rm_lo |= batch.hot[hidx(kRiverMaskLo0 + p)];
                     rm_hi |= (batch.hot[hidx(kHiMasksAndYaku)] >> static_cast<u32>(8 + p * 2)) & 3U;
                 }
-                // The first-discard byte is the s == 0 river entry, which a
-                // single lane owns, so it is patched here rather than reduced.
-                const bool first_is_new = use_delta ? (sh.old_dcnt[p] <= 0 && dcnt > 0) : (dcnt > 0);
+                // The first-discard byte is the river entry at index 0. A single
+                // lane owns it, so it is patched here instead of going through
+                // the reduction.
+                const bool first_is_new =
+                    use_delta ? (sh.old_dcnt[p] <= 0 && dcnt > 0) : (dcnt > 0);
                 if (first_is_new) {
                     const int rt0 = river_tile(sh.state.players.river[p][0]);
                     if (rt0 >= 0) {
                         const u32 shift = static_cast<u32>(p * 8);
-                        first_riv = (first_riv & ~(0xFFU << shift)) |
-                                    (static_cast<u32>(rt0) << shift);
+                        first_riv =
+                            (first_riv & ~(0xFFU << shift)) | (static_cast<u32>(rt0) << shift);
                     }
                 }
                 batch.hot[hidx(kRiverMaskLo0 + p)] = rm_lo;
@@ -961,9 +998,9 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
         const int p = tid;
         const int mcnt = static_cast<int>(sh.state.players.meld_counts[p]);
         bool has_pon = false;
-        const bool write_melds =
-                write_rm && (!use_delta || mcnt != sh.old_mcnt[p] ||
-                             static_cast<int>(sh.state.players.n_kan[p]) != sh.old_nkan[p]);
+        const bool write_melds = write_rm &&
+            (!use_delta || mcnt != sh.old_mcnt[p] ||
+             static_cast<int>(sh.state.players.n_kan[p]) != sh.old_nkan[p]);
         if (write_melds) {
             for (int s = 0; s < kMaxMelds; ++s) {
                 const u16 mv = sh.state.players.melds[p][s];
@@ -1024,9 +1061,10 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
 
     const u32 em0 = __ballot_sync(0xFFFFFFFFU, sh.state.legal_action_mask[tid] != 0U);
     const u32 em1 = __ballot_sync(0xFFFFFFFFU, sh.state.legal_action_mask[32 + tid] != 0U);
-    const u32 em2 =
-            __ballot_sync(0xFFFFFFFFU,
-                          (tid < kMaxActions - 64) && sh.state.legal_action_mask[64 + tid] != 0U);
+    const u32 em2 = __ballot_sync(
+        0xFFFFFFFFU,
+        (tid < kMaxActions - 64) && sh.state.legal_action_mask[64 + tid] != 0U
+    );
 
     if (tid == 0) {
         batch.hot[hidx(kEnvMask0)] = em0;
@@ -1034,7 +1072,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
         batch.hot[hidx(kEnvMask2)] = em2;
         batch.hot[hidx(kClaimLo)] = claim_lo;
         batch.hot[hidx(kClaimHi)] = claim_hi;
-        batch.hot[hidx(kHiMasksAndYaku)] = hi_yaku | 0xFFFF0000U; // last_yaku tiles = -1
+        batch.hot[hidx(kHiMasksAndYaku)] = hi_yaku | 0xFFFF0000U;  // last_yaku tiles = -1
 
         u32 flags1 = flags1_lo;
         flags1 |= (static_cast<u32>(sh.state.current_player) & 3U) << 8U;
@@ -1059,10 +1097,10 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
         }
 
         u32 rpack =
-                static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.state.round.next_deck_ix))) |
-                (static_cast<u32>(static_cast<u8>(sh.state.round.last_deck_ix)) << 8U) |
-                ((static_cast<u32>(sh.state.round.round_step) & 0xFFU) << 16U) |
-                ((static_cast<u32>(sh.state.round.n_kan_doras) & 7U) << 24U);
+            static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.state.round.next_deck_ix))) |
+            (static_cast<u32>(static_cast<u8>(sh.state.round.last_deck_ix)) << 8U) |
+            ((static_cast<u32>(sh.state.round.round_step) & 0xFFU) << 16U) |
+            ((static_cast<u32>(sh.state.round.n_kan_doras) & 7U) << 24U);
         if (sh.state.round.terminated_round) {
             rpack |= 1U << 27U;
         }
@@ -1082,7 +1120,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
         batch.hot[hidx(kFlags0)] = flags0;
         batch.hot[hidx(kFlags1)] = flags1;
         batch.hot[hidx(kRoundPack)] = rpack;
-        batch.hot[hidx(kDiscAndMeta)] = dmeta; // yaku_stale=0, cold_mode=0
+        batch.hot[hidx(kDiscAndMeta)] = dmeta;  // yaku_stale=0, cold_mode=0
         if (write_rm && (!use_delta || first_riv != batch.hot[hidx(kFirstRiver)])) {
             batch.hot[hidx(kFirstRiver)] = first_riv;
         }
@@ -1092,19 +1130,19 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
 
     if (write_deck) {
         for (int i = tid; i < kPhysicalTiles; i += 32) {
-            batch.deck[deck_idx(lane, i)] =
-                    static_cast<u8>(sh.state.round.deck[i]);
+            batch.deck[deck_idx(lane, i)] = static_cast<u8>(sh.state.round.deck[i]);
         }
     }
     const int rstep = sh.state.round.round_step;
     for (int i = history_start + tid; i < rstep && i < kActionHistoryLength; i += 32) {
         batch.history[aosoa_idx(lane, kActionHistoryLength, i)] = pack_history_entry(
-                static_cast<int>(sh.state.round.action_history[0][i]),
-                static_cast<int>(sh.state.round.action_history[1][i]),
-                static_cast<int>(sh.state.round.action_history[2][i]));
+            static_cast<int>(sh.state.round.action_history[0][i]),
+            static_cast<int>(sh.state.round.action_history[1][i]),
+            static_cast<int>(sh.state.round.action_history[2][i])
+        );
     }
 
-    ColdMeta &meta = batch.cold[lane];
+    ColdMeta& meta = batch.cold[lane];
     if (tid < kPlayers) {
         const int p = tid;
         meta.score[p] = sh.state.round.score[p];
@@ -1135,8 +1173,12 @@ __device__ __forceinline__ void pack_state_to_fast_warp(ColdShared &sh, DeviceBa
     __syncwarp();
 }
 
-__global__ void fast_reset_kernel(DeviceBatch batch, u64 base_seed, Tables tables,
-                                  EngineConfig config) {
+__global__ void fast_reset_kernel(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    EngineConfig config
+) {
     const int lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (lane >= batch.games) {
         return;
@@ -1152,8 +1194,12 @@ __global__ void fast_reset_kernel(DeviceBatch batch, u64 base_seed, Tables table
 // the cold queue (~0.5%: resets whose reference yaku judgement cannot be
 // proven in registers). Rebuilds that game's initial round with the exact
 // reference rule code and repacks it; only queued lanes are touched.
-__global__ void fast_reset_fallback_kernel(DeviceBatch batch, u64 base_seed, Tables tables,
-                                           EngineConfig config) {
+__global__ void fast_reset_fallback_kernel(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    EngineConfig config
+) {
     const u32 count = *batch.cold_count;
     const u32 chunk = (count + gridDim.x - 1U) / gridDim.x;
     const u32 start = blockIdx.x * chunk;
@@ -1173,7 +1219,7 @@ __global__ void fast_reset_fallback_kernel(DeviceBatch batch, u64 base_seed, Tab
     }
 }
 
-__global__ void pack_states_kernel(const State *states, const u32 *deals, DeviceBatch batch) {
+__global__ void pack_states_kernel(const State* states, const u32* deals, DeviceBatch batch) {
     const int lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (lane >= batch.games) {
         return;
@@ -1181,8 +1227,13 @@ __global__ void pack_states_kernel(const State *states, const u32 *deals, Device
     pack_state_to_fast(states[lane], deals[lane], batch, lane, false);
 }
 
-__global__ void unpack_states_kernel(DeviceBatch batch, State *states, u32 *deals, Tables tables,
-                                     EngineConfig config) {
+__global__ void unpack_states_kernel(
+    DeviceBatch batch,
+    State* states,
+    u32* deals,
+    Tables tables,
+    EngineConfig config
+) {
     const int lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (lane >= batch.games) {
         return;
@@ -1194,7 +1245,7 @@ __global__ void unpack_states_kernel(DeviceBatch batch, State *states, u32 *deal
     deals[lane] = deal;
 }
 
-__device__ __forceinline__ bool state_needs_cold(const State &s) {
+__device__ __forceinline__ bool state_needs_cold(const State& s) {
     if (s.terminated || s.truncated) {
         return true;
     }
@@ -1213,14 +1264,21 @@ __device__ __forceinline__ bool state_needs_cold(const State &s) {
     return s.round.n_kan_doras < tot_kan;
 }
 
-// Legacy single-lane cold kernel, kept for `launch_fast_drain_stragglers`, with
-// one `step_core<true>` instantiation and one caller-owned `WallSlot`.
-// When `is_drain == 0`, processes `cold_queue` and continues
-// stepping any game that stays in a cold-triggering state (e.g. haitei draw ->
-// exhaustive draw -> round transition, riichi -> discard, kan -> rinshan discard)
-// in one unpack/repack. When `is_drain != 0`, drains the final straggler tail.
-__global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineConfig config,
-                                      u64 base_seed, int target_decisions, int is_drain) {
+// Legacy single-lane cold kernel, kept for launch_fast_drain_stragglers. It uses
+// one step_core<true> instantiation and a WallSlot supplied by the caller.
+// When is_drain is 0, the kernel processes cold_queue and keeps stepping any game
+// that remains in a cold-triggering state, such as a haitei draw continuing into
+// an exhaustive draw or a round transition, or a riichi continuing into a
+// discard, all inside one unpack and repack. When is_drain is nonzero, it drains
+// the final straggler tail.
+__global__ void self_play_cold_kernel(
+    DeviceBatch batch,
+    Tables tables,
+    EngineConfig config,
+    u64 base_seed,
+    int target_decisions,
+    int is_drain
+) {
     const u32 count = (is_drain != 0) ? static_cast<u32>(batch.games) : *batch.cold_count;
     // Huge multi-burst waves take contiguous block chunks: one block owns a
     // run of adjacent games, so the AoSoA-32 lines it streams stay in L2, and
@@ -1243,7 +1301,9 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
     }
     for (u32 idx = idx_first; idx < idx_end; idx += idx_step) {
         const int lane = (is_drain != 0) ? static_cast<int>(idx) : batch.cold_queue[idx];
-        auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
+        auto hidx = [lane](int f) -> u32 {
+            return aosoa_idx(lane, kHotWords, f);
+        };
 
         u32 dec_done = batch.hot[hidx(kDecDone)];
         u32 mode = kColdNone;
@@ -1281,8 +1341,17 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
             state.truncated = 0;
             force_one = true;
         } else {
-            unpack_fast_to_state(batch, lane, state, deal, tables, config, false, false,
-                                 is_drain != 0);
+            unpack_fast_to_state(
+                batch,
+                lane,
+                state,
+                deal,
+                tables,
+                config,
+                false,
+                false,
+                is_drain != 0
+            );
             old_deal = deal;
             old_rstep = state.round.round_step;
             for (int p = 0; p < kPlayers; ++p) {
@@ -1321,12 +1390,15 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
             }
         }
 
-        WallRng rng{static_cast<u64>(batch.hot[hidx(kRngLo)]) |
-                    (static_cast<u64>(batch.hot[hidx(kRngHi)]) << 32U)};
+        WallRng rng{
+            static_cast<u64>(batch.hot[hidx(kRngLo)]) |
+            (static_cast<u64>(batch.hot[hidx(kRngHi)]) << 32U)
+        };
         bool rng_dirty = false;
         bool ran_step = false;
-        while (force_one || (target_decisions >= 0 && static_cast<int>(dec_done) < target_decisions &&
-                             ((is_drain != 0) || state_needs_cold(state)))) {
+        while (force_one ||
+               (target_decisions >= 0 && static_cast<int>(dec_done) < target_decisions &&
+                ((is_drain != 0) || state_needs_cold(state)))) {
             if (!have_action) {
                 if (state.terminated || state.truncated) {
                     // Inlined `reset_with_seed<true>`: the caller-owned slot is
@@ -1363,14 +1435,23 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
         // real round transition may rewrite them.
         const bool round_changed = (deal != old_deal) || (state.round.round_step < old_rstep);
         const bool rewrote_round = round_changed && !state.terminated && !state.truncated;
-        const int hist_start =
-                rewrote_round
-                        ? 0
-                        : (old_rstep >= kActionHistoryLength ? kActionHistoryLength - 1 : old_rstep);
+        const int hist_start = rewrote_round
+            ? 0
+            : (old_rstep >= kActionHistoryLength ? kActionHistoryLength - 1 : old_rstep);
         const bool write_rm = ran_step || (mode != kColdAdvanceOnly) || round_changed;
-        pack_state_to_fast(state, deal, batch, lane, true, rewrote_round, hist_start, write_rm,
-                           round_changed ? nullptr : old_dcnt, round_changed ? nullptr : old_mcnt,
-                           round_changed ? nullptr : old_nkan);
+        pack_state_to_fast(
+            state,
+            deal,
+            batch,
+            lane,
+            true,
+            rewrote_round,
+            hist_start,
+            write_rm,
+            round_changed ? nullptr : old_dcnt,
+            round_changed ? nullptr : old_mcnt,
+            round_changed ? nullptr : old_nkan
+        );
     }
 }
 
@@ -1383,16 +1464,23 @@ __global__ void self_play_cold_kernel(DeviceBatch batch, Tables tables, EngineCo
 // most one decision, no policy RNG, and the supplied action is applied even
 // when it is illegal so the reference penalty path runs unchanged.
 template <bool kExternalAction>
-__global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineConfig config,
-                                      u64 base_seed, int target_decisions,
-                                      const i32 *MAHCU_RESTRICT ext_actions) {
+__global__ void fast_cold_warp_kernel(
+    DeviceBatch batch,
+    Tables tables,
+    EngineConfig config,
+    u64 base_seed,
+    int target_decisions,
+    const i32* MAHCU_RESTRICT ext_actions
+) {
     __shared__ __align__(16) unsigned char shared_raw[sizeof(ColdShared)];
-    ColdShared &sh = *reinterpret_cast<ColdShared *>(shared_raw);
+    ColdShared& sh = *reinterpret_cast<ColdShared*>(shared_raw);
     const int tid = static_cast<int>(threadIdx.x);
     const u32 count = *batch.cold_count;
     for (u32 idx = blockIdx.x; idx < count; idx += gridDim.x) {
         const int lane = batch.cold_queue[idx];
-        auto hidx = [lane](int f) -> u32 { return aosoa_idx(lane, kHotWords, f); };
+        auto hidx = [lane](int f) -> u32 {
+            return aosoa_idx(lane, kHotWords, f);
+        };
         // Every lane reads the same game, so `mode` and this early exit are
         // warp-uniform.
         const u32 mode = (batch.hot[hidx(kDiscAndMeta)] >> 29U) & 7U;
@@ -1409,7 +1497,7 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
             // The shared state is reused across games, so stale bytes from the
             // previous block iteration must be cleared before the partial
             // unpack: the single-lane kernel relied on a fresh default image.
-            auto *words = reinterpret_cast<u32 *>(&sh.state);
+            auto* words = reinterpret_cast<u32*>(&sh.state);
             for (int i = tid; i < kStateU32s; i += 32) {
                 words[i] = 0U;
             }
@@ -1463,8 +1551,12 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
                         sh.state.round.terminated_round && !sh.state.terminated) {
                         prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
                         ++sh.deal;
-                        start_next_round_or_end_game<true>(tables, sh.state, sh.slot.round,
-                                                           config.rules);
+                        start_next_round_or_end_game<true>(
+                            tables,
+                            sh.state,
+                            sh.slot.round,
+                            config.rules
+                        );
                     }
                     if (sh.state.terminated) {
                         const int current = sh.state.current_player;
@@ -1505,8 +1597,12 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
                         sh.state.round.terminated_round && !sh.state.terminated) {
                         prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
                         ++sh.deal;
-                        start_next_round_or_end_game<true>(tables, sh.state, sh.slot.round,
-                                                           config.rules);
+                        start_next_round_or_end_game<true>(
+                            tables,
+                            sh.state,
+                            sh.slot.round,
+                            config.rules
+                        );
                     }
                     if (sh.state.terminated) {
                         const int current = sh.state.current_player;
@@ -1518,20 +1614,28 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
                     ++dec_done;
                 }
 
-                WallRng rng{static_cast<u64>(batch.hot[hidx(kRngLo)]) |
-                            (static_cast<u64>(batch.hot[hidx(kRngHi)]) << 32U)};
+                WallRng rng{
+                    static_cast<u64>(batch.hot[hidx(kRngLo)]) |
+                    (static_cast<u64>(batch.hot[hidx(kRngHi)]) << 32U)
+                };
                 bool rng_dirty = false;
 
-                while (force_one || (target_decisions >= 0 &&
-                                     static_cast<int>(dec_done) < target_decisions &&
-                                     state_needs_cold(sh.state))) {
+                while (force_one ||
+                       (target_decisions >= 0 && static_cast<int>(dec_done) < target_decisions &&
+                        state_needs_cold(sh.state))) {
                     if (!have_action) {
                         if (sh.state.terminated || sh.state.truncated) {
                             WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
                             const int dealer = static_cast<int>(rng_below(drng, kPlayers));
                             prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
                             ++sh.deal;
-                            reset_with_dealer<true>(tables, sh.state, dealer, sh.slot.round, config);
+                            reset_with_dealer<true>(
+                                tables,
+                                sh.state,
+                                dealer,
+                                sh.slot.round,
+                                config
+                            );
                         }
                         act = choose_self_play_action(sh.state, rng);
                         rng_dirty = true;
@@ -1555,39 +1659,53 @@ __global__ void fast_cold_warp_kernel(DeviceBatch batch, Tables tables, EngineCo
             // its deck and history were never materialised by the partial
             // unpack: only a real round transition may rewrite them.
             const bool round_changed =
-                    (sh.deal != sh.old_deal) || (sh.state.round.round_step < sh.old_rstep);
-            const bool rewrote_round =
-                    round_changed && !sh.state.terminated && !sh.state.truncated;
+                (sh.deal != sh.old_deal) || (sh.state.round.round_step < sh.old_rstep);
+            const bool rewrote_round = round_changed && !sh.state.terminated && !sh.state.truncated;
             sh.round_changed = rewrote_round ? 1 : 0;
             sh.hist_start = rewrote_round
-                                    ? 0
-                                    : (sh.old_rstep >= kActionHistoryLength
-                                               ? kActionHistoryLength - 1
-                                               : sh.old_rstep);
+                ? 0
+                : (sh.old_rstep >= kActionHistoryLength ? kActionHistoryLength - 1 : sh.old_rstep);
             sh.write_rm = (ran_step || (mode != kColdAdvanceOnly) || round_changed) ? 1 : 0;
         }
         __syncwarp();
-        pack_state_to_fast_warp(sh, batch, lane, tid, sh.round_changed != 0, sh.hist_start,
-                                sh.write_rm != 0);
+        pack_state_to_fast_warp(
+            sh,
+            batch,
+            lane,
+            tid,
+            sh.round_changed != 0,
+            sh.hist_start,
+            sh.write_rm != 0
+        );
     }
 }
 
-} // namespace
+}  // namespace
 
-void launch_fast_reset(DeviceBatch batch, u64 base_seed, Tables tables, const EngineConfig &config,
-                       cudaStream_t stream) {
+void launch_fast_reset(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetCacheConfig(fast_reset_kernel, cudaFuncCachePreferL1);
         configured = true;
     }
     const unsigned int blocks =
-            (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
+        (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
     fast_reset_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(batch, base_seed, tables, config);
 }
 
-void launch_fast_reset_fallback(DeviceBatch batch, u64 base_seed, Tables tables,
-                                const EngineConfig &config, cudaStream_t stream) {
+void launch_fast_reset_fallback(
+    DeviceBatch batch,
+    u64 base_seed,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetCacheConfig(fast_reset_fallback_kernel, cudaFuncCachePreferL1);
@@ -1601,32 +1719,61 @@ void launch_fast_reset_fallback(DeviceBatch batch, u64 base_seed, Tables tables,
     if (blocks == 0U) {
         return;
     }
-    fast_reset_fallback_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(batch, base_seed, tables,
-                                                                        config);
+    fast_reset_fallback_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(
+        batch,
+        base_seed,
+        tables,
+        config
+    );
 }
 
-void launch_pack_states(const State *states, const u32 *deals, u64 /*base_seed*/, DeviceBatch batch,
-                        cudaStream_t stream) {
+void launch_pack_states(
+    const State* states,
+    const u32* deals,
+    u64 /*base_seed*/,
+    DeviceBatch batch,
+    cudaStream_t stream
+) {
     const unsigned int blocks =
-            (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
+        (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
     pack_states_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(states, deals, batch);
 }
 
-void launch_unpack_states(DeviceBatch batch, State *states, u32 *deals, Tables tables,
-                          const EngineConfig &config, cudaStream_t stream) {
+void launch_unpack_states(
+    DeviceBatch batch,
+    State* states,
+    u32* deals,
+    Tables tables,
+    const EngineConfig& config,
+    cudaStream_t stream
+) {
     const unsigned int blocks =
-            (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
-    unpack_states_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(batch, states, deals, tables,
-                                                                   config);
+        (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
+    unpack_states_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(
+        batch,
+        states,
+        deals,
+        tables,
+        config
+    );
 }
 
-void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                           u64 base_seed, int target_decisions, cudaStream_t stream) {
+void launch_fast_cold_step(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    int target_decisions,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
-        (void)cudaFuncSetAttribute(fast_cold_warp_kernel<false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            fast_cold_warp_kernel<false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
         configured = true;
     }
     const unsigned int games = static_cast<unsigned int>(batch.games);
@@ -1646,23 +1793,44 @@ void launch_fast_cold_step(DeviceBatch batch, Tables tables, const EngineConfig 
         constexpr unsigned int kMaxColdWarpBlocks = 384;
         const unsigned int blocks = games < kMaxColdWarpBlocks ? games : kMaxColdWarpBlocks;
         fast_cold_warp_kernel<false><<<blocks, kColdWarpThreads, 0, stream>>>(
-                batch, tables, config, base_seed, target_decisions, nullptr);
+            batch,
+            tables,
+            config,
+            base_seed,
+            target_decisions,
+            nullptr
+        );
     } else {
         // 144 blocks = 3 blocks x 48 SMs, i.e. the whole queue in one wave for
         // waves at or below 9,216 cold games per burst.
         constexpr unsigned int kMaxColdBlocks = 144;
         self_play_cold_kernel<<<kMaxColdBlocks, kColdBlockThreads, 0, stream>>>(
-                batch, tables, config, base_seed, target_decisions, 0);
+            batch,
+            tables,
+            config,
+            base_seed,
+            target_decisions,
+            0
+        );
     }
 }
 
-void launch_fast_cold_external_step(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                                    u64 base_seed, const i32 *actions, cudaStream_t stream) {
+void launch_fast_cold_external_step(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    const i32* actions,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
-        (void)cudaFuncSetAttribute(fast_cold_warp_kernel<true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            fast_cold_warp_kernel<true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
         configured = true;
     }
     constexpr unsigned int kMaxColdWarpBlocks = 384;
@@ -1673,21 +1841,33 @@ void launch_fast_cold_external_step(DeviceBatch batch, Tables tables, const Engi
     }
     // The relative target (-1) with the external flag means "at most one
     // decision, no policy RNG"; the supplied action is applied either way.
-    fast_cold_warp_kernel<true><<<blocks, kColdWarpThreads, 0, stream>>>(
-            batch, tables, config, base_seed, -1, actions);
+    fast_cold_warp_kernel<true>
+        <<<blocks, kColdWarpThreads, 0, stream>>>(batch, tables, config, base_seed, -1, actions);
 }
 
-void launch_fast_drain_stragglers(DeviceBatch batch, Tables tables, const EngineConfig &config,
-                                  u64 base_seed, int target_decisions, cudaStream_t stream) {
+void launch_fast_drain_stragglers(
+    DeviceBatch batch,
+    Tables tables,
+    const EngineConfig& config,
+    u64 base_seed,
+    int target_decisions,
+    cudaStream_t stream
+) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetCacheConfig(self_play_cold_kernel, cudaFuncCachePreferL1);
         configured = true;
     }
     const unsigned int blocks =
-            (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
+        (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
     self_play_cold_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(
-            batch, tables, config, base_seed, target_decisions, 1);
+        batch,
+        tables,
+        config,
+        base_seed,
+        target_decisions,
+        1
+    );
 }
 
-} // namespace mahcu::fast
+}  // namespace mahcu::fast

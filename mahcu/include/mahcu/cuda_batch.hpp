@@ -3,58 +3,65 @@
 // include it without nvcc.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
 #include "mahcu/common.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/observation.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
 
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-
 namespace mahcu {
 
 // Device-resident views for fused compacted-int8 packet appending directly into
 // a GPU rollout archive (zero host copies, zero illegal-row padding).
 struct CompactArchiveViews {
-    std::uint16_t *tokens = nullptr;       // [cap_dec, 39, 48] bf16 bit patterns
-    std::int8_t *desc_i8 = nullptr;        // [cap_act, 16] ascending-id legal descriptors
-    std::uint32_t *offsets = nullptr;      // [cap_dec] start row in desc_i8
-    std::uint8_t *legal_count = nullptr;   // [cap_dec] legal count 1..87
-    std::uint16_t *slot = nullptr;         // [cap_dec] game lane index
-    std::uint8_t *seat = nullptr;          // [cap_dec] acting player 0..3
-    std::uint8_t *round_id = nullptr;      // [cap_dec] round ordinal (Phase-5 GAE hook)
-    std::uint8_t *step_flags = nullptr;    // [cap_dec] bit0=round_start, bit1=riichi_declared
-    std::uint8_t *max_readout = nullptr;   // [cap_dec] unique tokens touched by legal candidates
-    std::int32_t *turn_dec_map = nullptr;  // [games] optional: dec_idx for this turn or -1 if done
-    std::uint32_t *d_dec_cursor = nullptr; // [1] atomic total decision cursor
-    std::uint32_t *d_act_cursor = nullptr; // [1] atomic total legal-row cursor
-    std::uint32_t *d_turn_active = nullptr; // [1] active lanes emitted on this turn (zeroed inside)
+    std::uint16_t* tokens = nullptr;  // [cap_dec, 39, 48] bf16 bit patterns
+    std::int8_t* desc_i8 = nullptr;  // [cap_act, 16] ascending-id legal descriptors
+    std::uint32_t* offsets = nullptr;  // [cap_dec] start row in desc_i8
+    std::uint8_t* legal_count = nullptr;  // [cap_dec] legal count 1..87
+    std::uint16_t* slot = nullptr;  // [cap_dec] game lane index
+    std::uint8_t* seat = nullptr;  // [cap_dec] acting player 0..3
+    std::uint8_t* round_id = nullptr;  // [cap_dec] round ordinal (Phase-5 GAE hook)
+    std::uint8_t* step_flags = nullptr;  // [cap_dec] bit0=round_start, bit1=riichi_declared
+    std::uint8_t* max_readout = nullptr;  // [cap_dec] unique tokens touched by legal candidates
+    std::int32_t* turn_dec_map = nullptr;  // [games] optional: dec_idx for this turn or -1 if done
+    std::uint32_t* d_dec_cursor = nullptr;  // [1] atomic total decision cursor
+    std::uint32_t* d_act_cursor = nullptr;  // [1] atomic total legal-row cursor
+    std::uint32_t* d_turn_active =
+        nullptr;  // [1] active lanes emitted on this turn (zeroed inside)
     std::uint32_t cap_dec = 0U;
     std::uint32_t cap_act = 0U;
 };
 
-// Raw device pointers exposed for zero-copy CUDA policy / trainer integration.
+// Raw device pointers exposed for zero-copy integration with the CUDA policy and
+// trainer.
 struct DeviceViews {
     int games = 0;
-    i32 *ext_actions = nullptr;
-    std::uint16_t *token_bits = nullptr;
-    std::int32_t *descriptors = nullptr;
-    u64 *lane_seeds = nullptr;
-    u32 *unfinished = nullptr;
-    void *stream = nullptr;
+    i32* ext_actions = nullptr;
+    std::uint16_t* token_bits = nullptr;
+    std::int32_t* descriptors = nullptr;
+    u64* lane_seeds = nullptr;
+    u32* unfinished = nullptr;
+    void* stream = nullptr;
 };
 
 class CudaBatch {
-  public:
-    CudaBatch(const Tables &tables, EngineConfig config, int games, u64 base_seed,
-              bool warp_layout = false);
+public:
+    CudaBatch(
+        const Tables& tables,
+        EngineConfig config,
+        int games,
+        u64 base_seed,
+        bool warp_layout = false
+    );
     ~CudaBatch();
-    CudaBatch(const CudaBatch &) = delete;
-    CudaBatch &operator=(const CudaBatch &) = delete;
-    CudaBatch(CudaBatch &&) noexcept;
-    CudaBatch &operator=(CudaBatch &&) noexcept;
+    CudaBatch(const CudaBatch&) = delete;
+    CudaBatch& operator=(const CudaBatch&) = delete;
+    CudaBatch(CudaBatch&&) noexcept;
+    CudaBatch& operator=(CudaBatch&&) noexcept;
 
     [[nodiscard]] int games() const;
 
@@ -66,56 +73,63 @@ class CudaBatch {
 
     // Lockstep step with host-supplied actions and generated round walls.
     // Terminated lanes are restarted before their next action.
-    void step(const i32 *actions);
+    void step(const i32* actions);
 
     // Parity entry points: the caller supplies every wall exactly as in the
     // CPU reference, so state transitions can be compared field by field.
-    void reset_with_ids(const u8 *physical_ids, const int *dealers);
-    void step_with_ids(const i32 *actions, const u8 *next_physical_ids);
+    void reset_with_ids(const u8* physical_ids, const int* dealers);
+    void step_with_ids(const i32* actions, const u8* next_physical_ids);
 
     // Copy the current observations of all lanes to host memory.
-    void observe(Observation *out);
+    void observe(Observation* out);
 
     // Encode the actor token wire (bf16 bit patterns) and action descriptors
     // for every lane on the device. download_packet copies both to host.
     void encode_packet();
-    void download_packet(std::uint16_t *tokens, std::int32_t *descriptors) const;
+    void download_packet(std::uint16_t* tokens, std::int32_t* descriptors) const;
 
     // Small metadata reads used by the policy loop.
-    void download_legal_masks(u8 *out);
-    void download_current_players(i8 *out);
-    void download_terminated(u8 *out);
+    void download_legal_masks(u8* out);
+    void download_current_players(i8* out);
+    void download_terminated(u8* out);
 
     // Full state download, for parity and debugging.
-    void download_states(State *out);
+    void download_states(State* out);
 
     // Timing helper: reset, warm up, then time `decisions` self-play actions
     // per lane. Returns seconds and the decision count actually executed.
-    double time_self_play(int decisions, int warmup, int observe_each, int packet_each,
-                          u64 *decision_count);
+    double time_self_play(
+        int decisions,
+        int warmup,
+        int observe_each,
+        int packet_each,
+        u64* decision_count
+    );
 
     // Phase-cooperative look-ahead: parallelise the yaku, wait masks and
     // claim rows across lanes. Refreshes the cached look-ahead fields of every
     // lane; the default self-play step still computes them inline.
     void lookahead();
-    double time_lookahead(int repeats, u64 *decision_count);
+    double time_lookahead(int repeats, u64* decision_count);
 
     // Zero-copy, stream-ordered device APIs for pure-CUDA RL rollout and paired eval.
     // All `*_async` methods accept an optional `cudaStream_t` cast to `void*`
     // (nullptr uses CudaBatch's primary stream) and never synchronize the host.
     DeviceViews device_views();
-    void reset_with_seeds_async(const u64 *d_lane_seeds, void *cuda_stream = nullptr);
-    void reset_with_host_seeds(const u64 *h_lane_seeds);
-    void step_cohort_async(const i32 *d_actions, void *cuda_stream = nullptr);
-    void encode_packet_compact_async(const CompactArchiveViews &archive,
-                                     void *cuda_stream = nullptr);
-    void extract_outcomes_async(i32 *d_scores4, u8 *d_ranks4, void *cuda_stream = nullptr);
-    void download_outcomes(i32 *h_scores4, u8 *h_ranks4);
+    void reset_with_seeds_async(const u64* d_lane_seeds, void* cuda_stream = nullptr);
+    void reset_with_host_seeds(const u64* h_lane_seeds);
+    void step_cohort_async(const i32* d_actions, void* cuda_stream = nullptr);
+    void encode_packet_compact_async(
+        const CompactArchiveViews& archive,
+        void* cuda_stream = nullptr
+    );
+    void extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream = nullptr);
+    void download_outcomes(i32* h_scores4, u8* h_ranks4);
     void synchronize();
 
-  private:
+private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace mahcu
+}  // namespace mahcu

@@ -59,9 +59,13 @@ int main(int argc, char** argv) {
             const auto index = static_cast<std::size_t>(game);
             deals[index] = 0;
             policies[index] = mahcu::WallRng{0x1234567890ABCDEFULL + static_cast<mahcu::u64>(game)};
-            mahcu::reset_with_seed(tables.view, states[index],
-                                   0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game), deals[index],
-                                   config);
+            mahcu::reset_with_seed(
+                tables.view,
+                states[index],
+                0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                deals[index],
+                config
+            );
         }
     };
     const auto run = [&](int count) {
@@ -69,15 +73,23 @@ int main(int argc, char** argv) {
             for (int game = 0; game < games; ++game) {
                 const auto index = static_cast<std::size_t>(game);
                 if (states[index].terminated || states[index].truncated) {
-                    mahcu::reset_with_seed(tables.view, states[index],
-                                           0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
-                                           deals[index], config);
+                    mahcu::reset_with_seed(
+                        tables.view,
+                        states[index],
+                        0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                        deals[index],
+                        config
+                    );
                 }
-                const int action =
-                    mahcu::choose_self_play_action(states[index], policies[index]);
-                mahcu::step_with_seed(tables.view, states[index], action,
-                                      0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
-                                      deals[index], config);
+                const int action = mahcu::choose_self_play_action(states[index], policies[index]);
+                mahcu::step_with_seed(
+                    tables.view,
+                    states[index],
+                    action,
+                    0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                    deals[index],
+                    config
+                );
             }
         }
     };
@@ -89,7 +101,12 @@ int main(int argc, char** argv) {
     const auto stop = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(stop - start).count();
     const double decisions_count = static_cast<double>(games) * static_cast<double>(decisions);
-    std::printf("cpu games=%d decisions=%d elapsed=%.3fs decisions_per_s=%.0f\n", games, decisions,
-                seconds, decisions_count / seconds);
+    std::printf(
+        "cpu games=%d decisions=%d elapsed=%.3fs decisions_per_s=%.0f\n",
+        games,
+        decisions,
+        seconds,
+        decisions_count / seconds
+    );
     return 0;
 }

@@ -1,11 +1,3 @@
-#include "hydra3/seed.hpp"
-
-#include "mahcu/cuda_batch.hpp"
-#include "mahcu/engine.hpp"
-#include "mahcu/state.hpp"
-#include "mahcu/tables_io.hpp"
-#include "mahcu/token_wire.hpp"
-
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -15,18 +7,25 @@
 #include <string>
 #include <vector>
 
+#include "hydra3/seed.hpp"
+#include "mahcu/cuda_batch.hpp"
+#include "mahcu/engine.hpp"
+#include "mahcu/state.hpp"
+#include "mahcu/tables_io.hpp"
+#include "mahcu/token_wire.hpp"
+
 namespace {
 
 int g_failures = 0;
 
-void check_cond(bool cond, const char *label) {
+void check_cond(bool cond, const char* label) {
     if (!cond) {
         std::printf("FAIL: %s\n", label);
         ++g_failures;
     }
 }
 
-void ck(cudaError_t err, const char *what) {
+void ck(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
     }
@@ -34,23 +33,26 @@ void ck(cudaError_t err, const char *what) {
 
 // Deterministic GPU test policy: pick the first (or hash-selected) legal action
 // from each active lane's compacted int8 descriptors, and write a sentinel -77
-// into terminated lanes to prove kCohort ignores terminated lanes completely!
-__global__ void pick_legal_from_archive_kernel(const mahcu::CompactArchiveViews arch, int games,
-                                               std::uint32_t turn_salt,
-                                               mahcu::i32 *__restrict__ out_actions) {
+// into terminated lanes, to prove that kCohort ignores them completely.
+__global__ void pick_legal_from_archive_kernel(
+    const mahcu::CompactArchiveViews arch,
+    int games,
+    std::uint32_t turn_salt,
+    mahcu::i32* __restrict__ out_actions
+) {
     const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (g >= games) {
         return;
     }
     const std::int32_t dec = arch.turn_dec_map[g];
     if (dec < 0) {
-        out_actions[g] = -77; // sentinel illegal action: terminated lane must ignore it!
+        out_actions[g] = -77;  // sentinel illegal action that a terminated lane must ignore
         return;
     }
     const std::uint32_t off = arch.offsets[dec];
     const std::uint32_t lc = arch.legal_count[dec];
-    const std::uint32_t pick = (lc > 0U) ? ((static_cast<std::uint32_t>(g) * 131U + turn_salt) % lc)
-                                         : 0U;
+    const std::uint32_t pick =
+        (lc > 0U) ? ((static_cast<std::uint32_t>(g) * 131U + turn_salt) % lc) : 0U;
     out_actions[g] = static_cast<mahcu::i32>(arch.desc_i8[(off + pick) * 16U]);
 }
 
@@ -103,18 +105,19 @@ struct DevArchive {
     }
 };
 
-void test_compact_packet_parity(const mahcu::Tables &tables) {
+void test_compact_packet_parity(const mahcu::Tables& tables) {
     constexpr int kGames = 64;
     mahcu::EngineConfig cfg{};
     mahcu::CudaBatch batch(tables, cfg, kGames, 0x12345678ULL);
     batch.reset();
-    batch.self_play(24); // Advance into mid-round with rivers, melds, claims, riichi.
+    batch.self_play(24);  // Advance into mid-round with rivers, melds, claims, riichi.
 
     // Reference full packet (bf16 tokens + [87,16] int32 descriptors)
     batch.encode_packet();
     std::vector<std::uint16_t> ref_tok(static_cast<std::size_t>(kGames) * mahcu::kTokenFloats);
-    std::vector<std::int32_t> ref_desc(static_cast<std::size_t>(kGames) *
-                                       mahcu::kActionDescriptorInts);
+    std::vector<std::int32_t> ref_desc(
+        static_cast<std::size_t>(kGames) * mahcu::kActionDescriptorInts
+    );
     batch.download_packet(ref_tok.data(), ref_desc.data());
 
     std::vector<mahcu::u8> ref_term(static_cast<std::size_t>(kGames));
@@ -123,8 +126,11 @@ void test_compact_packet_parity(const mahcu::Tables &tables) {
     batch.download_current_players(ref_cur.data());
 
     // Compacted archive packet
-    DevArchive arch(kGames, static_cast<std::uint32_t>(kGames * 4),
-                    static_cast<std::uint32_t>(kGames * 128));
+    DevArchive arch(
+        kGames,
+        static_cast<std::uint32_t>(kGames * 4),
+        static_cast<std::uint32_t>(kGames * 128)
+    );
     batch.encode_packet_compact_async(arch.v);
     batch.synchronize();
 
@@ -152,8 +158,12 @@ void test_compact_packet_parity(const mahcu::Tables &tables) {
     ck(cudaMemcpy(got_slot.data(), arch.v.slot, h_dec * 2U, cudaMemcpyDeviceToHost), "dl slot");
     ck(cudaMemcpy(got_seat.data(), arch.v.seat, h_dec, cudaMemcpyDeviceToHost), "dl seat");
     ck(cudaMemcpy(got_readout.data(), arch.v.max_readout, h_dec, cudaMemcpyDeviceToHost), "dl ro");
-    ck(cudaMemcpy(got_map.data(), arch.v.turn_dec_map, static_cast<std::size_t>(kGames) * 4U,
-                  cudaMemcpyDeviceToHost),
+    ck(cudaMemcpy(
+           got_map.data(),
+           arch.v.turn_dec_map,
+           static_cast<std::size_t>(kGames) * 4U,
+           cudaMemcpyDeviceToHost
+       ),
        "dl map");
 
     std::uint32_t expected_active = 0;
@@ -176,18 +186,20 @@ void test_compact_packet_parity(const mahcu::Tables &tables) {
             got_seat[du] != static_cast<std::uint8_t>(ref_cur[static_cast<std::size_t>(g)])) {
             all_exact = false;
         }
-        if (std::memcmp(got_tok.data() + du * mahcu::kTokenFloats,
-                        ref_tok.data() + static_cast<std::size_t>(g) * mahcu::kTokenFloats,
-                        mahcu::kTokenFloats * sizeof(std::uint16_t)) != 0) {
+        if (std::memcmp(
+                got_tok.data() + du * mahcu::kTokenFloats,
+                ref_tok.data() + static_cast<std::size_t>(g) * mahcu::kTokenFloats,
+                mahcu::kTokenFloats * sizeof(std::uint16_t)
+            ) != 0) {
             all_exact = false;
         }
         // Build expected compacted descriptors & touched readout count on host
         std::vector<std::int8_t> exp_rows;
         std::uint64_t exp_touched = (1ULL << 34U) | (1ULL << 38U);
-        const std::int32_t *rbase =
-                ref_desc.data() + static_cast<std::size_t>(g) * mahcu::kActionDescriptorInts;
+        const std::int32_t* rbase =
+            ref_desc.data() + static_cast<std::size_t>(g) * mahcu::kActionDescriptorInts;
         for (int a = 0; a < mahcu::kMaxActions; ++a) {
-            const std::int32_t *row = rbase + a * 16;
+            const std::int32_t* row = rbase + a * 16;
             if (row[0] < 0) {
                 continue;
             }
@@ -209,8 +221,13 @@ void test_compact_packet_parity(const mahcu::Tables &tables) {
         const auto exp_lc = static_cast<std::uint8_t>(exp_rows.size() / 16U);
         if (got_lc[du] != exp_lc) {
             all_exact = false;
-        } else if (std::memcmp(got_desc.data() + static_cast<std::size_t>(got_off[du]) * 16U,
-                               exp_rows.data(), exp_rows.size()) != 0) {
+        } else if (
+            std::memcmp(
+                got_desc.data() + static_cast<std::size_t>(got_off[du]) * 16U,
+                exp_rows.data(),
+                exp_rows.size()
+            ) != 0
+        ) {
             all_exact = false;
         }
         const auto exp_ro = static_cast<std::uint8_t>(__builtin_popcountll(exp_touched));
@@ -218,35 +235,45 @@ void test_compact_packet_parity(const mahcu::Tables &tables) {
             all_exact = false;
         }
     }
-    check_cond(h_dec == expected_active && h_active == expected_active,
-               "compact packet active count matches non-terminated lanes");
+    check_cond(
+        h_dec == expected_active && h_active == expected_active,
+        "compact packet active count matches non-terminated lanes"
+    );
     check_cond(all_exact, "compact packet tokens + int8 descriptors + max_readout bit-exact");
 }
 
-void test_cohort_completion_graph_and_outcomes(const mahcu::Tables &tables) {
+void test_cohort_completion_graph_and_outcomes(const mahcu::Tables& tables) {
     constexpr int kGames = 64;
     mahcu::EngineConfig cfg{};
     mahcu::CudaBatch batch(tables, cfg, kGames, 0xCAFEBABEULL);
     batch.reset();
 
-    DevArchive arch(kGames, static_cast<std::uint32_t>(kGames * 2048),
-                    static_cast<std::uint32_t>(kGames * 24576));
+    DevArchive arch(
+        kGames,
+        static_cast<std::uint32_t>(kGames * 2048),
+        static_cast<std::uint32_t>(kGames * 24576)
+    );
     mahcu::DeviceViews views = batch.device_views();
     auto stream = static_cast<cudaStream_t>(views.stream);
 
-    // Capture a full rollout turn (compact packet -> policy pick -> cohort step) into a CUDA Graph!
+    // Capture a full rollout turn into a CUDA Graph: compact packet, policy pick,
+    // then cohort step.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
     batch.encode_packet_compact_async(arch.v, stream);
     pick_legal_from_archive_kernel<<<(kGames + 63) / 64, 64, 0, stream>>>(
-            arch.v, kGames, 17U, views.ext_actions);
+        arch.v,
+        kGames,
+        17U,
+        views.ext_actions
+    );
     batch.step_cohort_async(views.ext_actions, stream);
     ck(cudaStreamEndCapture(stream, &graph), "end capture");
     ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate graph");
     ck(cudaGraphDestroy(graph), "destroy graph");
 
-    // Replay in 32-turn chunks until all 64 hanchan games finish!
+    // Replay in 32-turn chunks until all 64 hanchan games finish.
     std::uint32_t h_active = kGames;
     int turns = 0;
     while (h_active > 0U && turns < 4096) {
@@ -254,8 +281,13 @@ void test_cohort_completion_graph_and_outcomes(const mahcu::Tables &tables) {
             ck(cudaGraphLaunch(exec, stream), "graph launch");
         }
         turns += 32;
-        ck(cudaMemcpyAsync(&h_active, arch.v.d_turn_active, sizeof(h_active),
-                           cudaMemcpyDeviceToHost, stream),
+        ck(cudaMemcpyAsync(
+               &h_active,
+               arch.v.d_turn_active,
+               sizeof(h_active),
+               cudaMemcpyDeviceToHost,
+               stream
+           ),
            "poll turn_active");
         ck(cudaStreamSynchronize(stream), "sync poll");
     }
@@ -275,8 +307,10 @@ void test_cohort_completion_graph_and_outcomes(const mahcu::Tables &tables) {
     std::uint32_t dec_after = 0;
     ck(cudaMemcpy(&dec_after, arch.v.d_dec_cursor, sizeof(dec_after), cudaMemcpyDeviceToHost),
        "dec_after");
-    check_cond(dec_before == dec_after && dec_before > 10000U,
-               "kCohort emits 0 decisions and never restarts after completion");
+    check_cond(
+        dec_before == dec_after && dec_before > 10000U,
+        "kCohort emits 0 decisions and never restarts after completion"
+    );
 
     // Compare GPU ColdMeta outcomes vs unpacked CPU State rank_order + final_score
     std::vector<mahcu::i32> gpu_scores(static_cast<std::size_t>(kGames) * 4U);
@@ -287,7 +321,7 @@ void test_cohort_completion_graph_and_outcomes(const mahcu::Tables &tables) {
     batch.download_states(states.data());
     bool outcomes_match = true;
     for (int g = 0; g < kGames; ++g) {
-        const mahcu::State &st = states[static_cast<std::size_t>(g)];
+        const mahcu::State& st = states[static_cast<std::size_t>(g)];
         if (st.terminated == 0U || st.truncated != 0U) {
             outcomes_match = false;
             continue;
@@ -308,13 +342,13 @@ void test_cohort_completion_graph_and_outcomes(const mahcu::Tables &tables) {
     check_cond(outcomes_match, "GPU ColdMeta outcomes match CPU rank_order and settled scores");
 }
 
-void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
+void test_duplicate_deal_per_lane_seeding(const mahcu::Tables& tables) {
     constexpr int kBlocks = 8;
     constexpr int kGames = kBlocks * 4;
     std::vector<mahcu::u64> h_seeds(static_cast<std::size_t>(kGames));
     for (int g = 0; g < kGames; ++g) {
         h_seeds[static_cast<std::size_t>(g)] =
-                hydra3::derive_seed(999ULL, "eval/wall", static_cast<std::uint64_t>(g >> 2));
+            hydra3::derive_seed(999ULL, "eval/wall", static_cast<std::uint64_t>(g >> 2));
     }
 
     mahcu::EngineConfig cfg{};
@@ -329,9 +363,9 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
     batch.download_states(states0.data());
     bool init_identical = true;
     for (int blk = 0; blk < kBlocks; ++blk) {
-        const mahcu::State &ref = states0[static_cast<std::size_t>(blk * 4)];
+        const mahcu::State& ref = states0[static_cast<std::size_t>(blk * 4)];
         for (int rot = 1; rot < 4; ++rot) {
-            const mahcu::State &cur = states0[static_cast<std::size_t>(blk * 4 + rot)];
+            const mahcu::State& cur = states0[static_cast<std::size_t>(blk * 4 + rot)];
             if (cur.round.dealer != ref.round.dealer ||
                 std::memcmp(cur.round.deck, ref.round.deck, sizeof(ref.round.deck)) != 0) {
                 init_identical = false;
@@ -340,8 +374,9 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
     }
     check_cond(init_identical, "duplicate-deal lane_seeds yield identical walls and dealers");
 
-    // Advance 300 decisions with identical action 0 (lowest legal) across all 4 lanes per block
-    // to cross multiple round resets and verify fast_round_reset_kernel also respects lane_seeds!
+    // Advance 300 decisions with the same action 0 (the lowest legal action) in all
+    // four lanes of every block. This crosses several round resets and checks that
+    // fast_round_reset_kernel also honours lane_seeds.
     batch.reset_with_host_seeds(h_seeds.data());
     std::vector<mahcu::i32> h_acts(static_cast<std::size_t>(kGames), 0);
     std::vector<mahcu::u8> h_masks(static_cast<std::size_t>(kGames) * mahcu::kMaxActions);
@@ -356,7 +391,7 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
                 continue;
             }
             any = true;
-            const mahcu::u8 *m = h_masks.data() + static_cast<std::size_t>(g) * mahcu::kMaxActions;
+            const mahcu::u8* m = h_masks.data() + static_cast<std::size_t>(g) * mahcu::kMaxActions;
             mahcu::i32 chosen = 0;
             for (int a = 0; a < mahcu::kMaxActions; ++a) {
                 if (m[a] != 0U) {
@@ -369,9 +404,13 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
         if (!any) {
             break;
         }
-        ck(cudaMemcpyAsync(views.ext_actions, h_acts.data(),
-                           static_cast<std::size_t>(kGames) * sizeof(mahcu::i32),
-                           cudaMemcpyHostToDevice, stream),
+        ck(cudaMemcpyAsync(
+               views.ext_actions,
+               h_acts.data(),
+               static_cast<std::size_t>(kGames) * sizeof(mahcu::i32),
+               cudaMemcpyHostToDevice,
+               stream
+           ),
            "copy dup acts");
         batch.step_cohort_async(views.ext_actions, stream);
     }
@@ -381,12 +420,12 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
     bool multi_round_identical = true;
     int max_round_seen = 0;
     for (int blk = 0; blk < kBlocks; ++blk) {
-        const mahcu::State &ref = states1[static_cast<std::size_t>(blk * 4)];
+        const mahcu::State& ref = states1[static_cast<std::size_t>(blk * 4)];
         if (ref.round.round > max_round_seen) {
             max_round_seen = ref.round.round;
         }
         for (int rot = 1; rot < 4; ++rot) {
-            const mahcu::State &cur = states1[static_cast<std::size_t>(blk * 4 + rot)];
+            const mahcu::State& cur = states1[static_cast<std::size_t>(blk * 4 + rot)];
             if (cur.round.round != ref.round.round || cur.round.dealer != ref.round.dealer ||
                 std::memcmp(cur.round.deck, ref.round.deck, sizeof(ref.round.deck)) != 0 ||
                 std::memcmp(cur.round.score, ref.round.score, sizeof(ref.round.score)) != 0) {
@@ -394,13 +433,15 @@ void test_duplicate_deal_per_lane_seeding(const mahcu::Tables &tables) {
             }
         }
     }
-    check_cond(max_round_seen >= 1 && multi_round_identical,
-               "duplicate-deal lane_seeds stay bit-identical across multi-round resets");
+    check_cond(
+        max_round_seen >= 1 && multi_round_identical,
+        "duplicate-deal lane_seeds stay bit-identical across multi-round resets"
+    );
 }
 
-} // namespace
+}  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
     const std::string tables_dir = (argc > 1) ? argv[1] : "mahcu/assets";
     mahcu::TableSet tables{};
     std::string error;

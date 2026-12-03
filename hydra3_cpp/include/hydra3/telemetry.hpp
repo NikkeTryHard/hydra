@@ -8,19 +8,19 @@
 
 namespace hydra3 {
 
-// RAII background hardware telemetry sampler: polls /proc/stat + NVML (via dlopen)
-// every 100 ms and emits NDJSON lines on stderr with zero CUDA synchronization.
+// RAII background telemetry sampler. It polls /proc/stat and NVML (loaded with
+// dlopen) every 100 ms and writes NDJSON lines to stderr without synchronizing CUDA.
 class HardwareSampler {
-  public:
+public:
     explicit HardwareSampler(std::uint64_t generation, bool enabled = true, int gpu_index = 0);
     ~HardwareSampler();
 
-    HardwareSampler(const HardwareSampler &) = delete;
-    HardwareSampler &operator=(const HardwareSampler &) = delete;
+    HardwareSampler(const HardwareSampler&) = delete;
+    HardwareSampler& operator=(const HardwareSampler&) = delete;
 
     void stop() noexcept;
 
-  private:
+private:
     void run_loop();
 
     std::uint64_t generation_ = 0U;
@@ -32,4 +32,4 @@ class HardwareSampler {
     std::thread worker_;
 };
 
-} // namespace hydra3
+}  // namespace hydra3

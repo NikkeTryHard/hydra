@@ -1,8 +1,5 @@
 #include "hydra3/checkpoint.hpp"
 
-#include "hydra3/io_safetensors.hpp"
-#include "hydra3/seed.hpp"
-
 #include <cuda_runtime.h>
 
 #include <charconv>
@@ -18,13 +15,16 @@
 #include <string_view>
 #include <vector>
 
+#include "hydra3/io_safetensors.hpp"
+#include "hydra3/seed.hpp"
+
 namespace hydra3 {
 
 namespace {
 
 // Minimal strict JSON object reader for checkpoint metadata JSON strings (`config`, `opt`, `rng`).
 class MetaJsonReader {
-  public:
+public:
     explicit MetaJsonReader(std::string_view s) : s_(s) {}
 
     void skip_ws() noexcept {
@@ -48,8 +48,9 @@ class MetaJsonReader {
 
     void expect(char ch) {
         if (peek() != ch) {
-            throw std::runtime_error(std::string("checkpoint metadata JSON: expected '") + ch +
-                                     "'");
+            throw std::runtime_error(
+                std::string("checkpoint metadata JSON: expected '") + ch + "'"
+            );
         }
         ++pos_;
     }
@@ -77,23 +78,23 @@ class MetaJsonReader {
                 }
                 const char e = s_[pos_++];
                 switch (e) {
-                case '"':
-                case '\\':
-                case '/':
-                    out.push_back(e);
-                    break;
-                case 'n':
-                    out.push_back('\n');
-                    break;
-                case 'r':
-                    out.push_back('\r');
-                    break;
-                case 't':
-                    out.push_back('\t');
-                    break;
-                default:
-                    out.push_back(e);
-                    break;
+                    case '"':
+                    case '\\':
+                    case '/':
+                        out.push_back(e);
+                        break;
+                    case 'n':
+                        out.push_back('\n');
+                        break;
+                    case 'r':
+                        out.push_back('\r');
+                        break;
+                    case 't':
+                        out.push_back('\t');
+                        break;
+                    default:
+                        out.push_back(e);
+                        break;
                 }
             } else {
                 out.push_back(c);
@@ -118,7 +119,7 @@ class MetaJsonReader {
             throw std::runtime_error("expected number in metadata JSON");
         }
         const std::string token(s_.substr(start, pos_ - start));
-        char *end = nullptr;
+        char* end = nullptr;
         const double val = std::strtod(token.c_str(), &end);
         if (end == token.c_str() || !std::isfinite(val)) {
             throw std::runtime_error("invalid number in metadata JSON: " + token);
@@ -164,8 +165,9 @@ class MetaJsonReader {
                     stack.push_back(']');
                     continue;
                 }
-            } else if (!consume_literal("true") && !consume_literal("false") &&
-                       !consume_literal("null")) {
+            } else if (
+                !consume_literal("true") && !consume_literal("false") && !consume_literal("null")
+            ) {
                 (void)parse_number();
             }
             while (!stack.empty()) {
@@ -188,7 +190,7 @@ class MetaJsonReader {
         }
     }
 
-  private:
+private:
     std::string_view s_;
     std::size_t pos_ = 0U;
 };
@@ -234,7 +236,7 @@ ModelConfig parse_model_config_json(std::string_view json) {
     return cfg;
 }
 
-void parse_opt_json(std::string_view json, CheckpointMeta &meta) {
+void parse_opt_json(std::string_view json, CheckpointMeta& meta) {
     MetaJsonReader r(json);
     if (r.consume_literal("null")) {
         meta.has_optimizer = false;
@@ -274,7 +276,7 @@ void parse_opt_json(std::string_view json, CheckpointMeta &meta) {
     }
 }
 
-void parse_rng_json(std::string_view json, CheckpointMeta &meta) {
+void parse_rng_json(std::string_view json, CheckpointMeta& meta) {
     MetaJsonReader r(json);
     if (r.consume_literal("null")) {
         meta.has_rng = false;
@@ -302,9 +304,9 @@ void parse_rng_json(std::string_view json, CheckpointMeta &meta) {
     }
 }
 
-CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile &st) {
-    const auto &md = st.metadata();
-    auto req = [&](const char *k) -> const std::string & {
+CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile& st) {
+    const auto& md = st.metadata();
+    auto req = [&](const char* k) -> const std::string& {
         const auto it = md.find(k);
         if (it == md.end()) {
             throw std::runtime_error(std::string("checkpoint missing metadata key: ") + k);
@@ -325,7 +327,7 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile &st) {
     CheckpointMeta meta{};
     meta.config = parse_model_config_json(req("config"));
     {
-        const std::string &up = req("updates");
+        const std::string& up = req("updates");
         std::uint64_t val = 0U;
         const auto [ptr, ec] = std::from_chars(up.data(), up.data() + up.size(), val);
         if (ec != std::errc{} || ptr != up.data() + up.size()) {
@@ -336,7 +338,7 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile &st) {
     if (const auto it = md.find("param_count"); it != md.end()) {
         std::uint64_t pc = 0U;
         const auto [ptr, ec] =
-                std::from_chars(it->second.data(), it->second.data() + it->second.size(), pc);
+            std::from_chars(it->second.data(), it->second.data() + it->second.size(), pc);
         if (ec != std::errc{} || ptr != it->second.data() + it->second.size() ||
             pc != meta.config.parameter_count()) {
             throw std::runtime_error("checkpoint param_count mismatch vs config");
@@ -356,36 +358,46 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile &st) {
 
 bool is_layernorm_param(std::string_view name) noexcept {
     return name.contains("norm_") || name.contains(".fuse.0.") || name.contains("score.net.0.") ||
-           name.contains("critic.net.0.");
+        name.contains("critic.net.0.");
 }
 
 bool is_embedding_param(std::string_view name) noexcept {
     return name == "encoder.roles.suit.weight" || name == "encoder.roles.rank.weight" ||
-           name == "encoder.roles.honor.weight" || name == "encoder.roles.seat.weight" ||
-           name == "scorer.descriptor.kind.weight";
+        name == "encoder.roles.honor.weight" || name == "encoder.roles.seat.weight" ||
+        name == "scorer.descriptor.kind.weight";
 }
 
 bool is_zero_param(std::string_view name) noexcept {
     return name == "encoder.roles.match" || name == "scorer.descriptor.null_seat" ||
-           name == "scorer.descriptor.null_tile";
+        name == "scorer.descriptor.null_tile";
 }
 
-std::string format_config_json(const ModelConfig &cfg) {
-    return std::format(R"({{"depth":{},"ff":{},"heads":{},"scorer":"{}","width":{}}})", cfg.depth,
-                       cfg.ff, cfg.heads, cfg.scorer_name(), cfg.width);
-}
-
-std::string format_opt_json(const OptimizerConfig &opt, std::uint32_t step) {
+std::string format_config_json(const ModelConfig& cfg) {
     return std::format(
-            R"({{"betas":[{:.9g},{:.9g}],"decoupled_weight_decay":true,"eps":{:.9g},"lr":{:.9g},"step":{},"weight_decay":{:.9g}}})",
-            static_cast<double>(opt.beta1), static_cast<double>(opt.beta2),
-            static_cast<double>(opt.eps), static_cast<double>(opt.lr), step,
-            static_cast<double>(opt.weight_decay));
+        R"({{"depth":{},"ff":{},"heads":{},"scorer":"{}","width":{}}})",
+        cfg.depth,
+        cfg.ff,
+        cfg.heads,
+        cfg.scorer_name(),
+        cfg.width
+    );
 }
 
-} // namespace
+std::string format_opt_json(const OptimizerConfig& opt, std::uint32_t step) {
+    return std::format(
+        R"({{"betas":[{:.9g},{:.9g}],"decoupled_weight_decay":true,"eps":{:.9g},"lr":{:.9g},"step":{},"weight_decay":{:.9g}}})",
+        static_cast<double>(opt.beta1),
+        static_cast<double>(opt.beta2),
+        static_cast<double>(opt.eps),
+        static_cast<double>(opt.lr),
+        step,
+        static_cast<double>(opt.weight_decay)
+    );
+}
 
-void init_policy_seeded(PolicyParams &params, std::uint64_t seed, cudaStream_t stream) {
+}  // namespace
+
+void init_policy_seeded(PolicyParams& params, std::uint64_t seed, cudaStream_t stream) {
     const std::uint64_t init_seed = derive_seed(seed, "model/init", 0ULL);
     std::mt19937_64 rng(init_seed);
     std::normal_distribution<float> norm01(0.0F, 1.0F);
@@ -393,8 +405,8 @@ void init_policy_seeded(PolicyParams &params, std::uint64_t seed, cudaStream_t s
     std::vector<float> host_buf(params.padded_numel(), 0.0F);
     std::size_t last_linear_fan_in = 1U;
 
-    for (const ParamSpec &spec : params.specs()) {
-        float *dst = host_buf.data() + spec.offset_elems;
+    for (const ParamSpec& spec : params.specs()) {
+        float* dst = host_buf.data() + spec.offset_elems;
         if (is_zero_param(spec.name)) {
             std::fill_n(dst, spec.numel, 0.0F);
         } else if (is_layernorm_param(spec.name)) {
@@ -422,28 +434,45 @@ void init_policy_seeded(PolicyParams &params, std::uint64_t seed, cudaStream_t s
         }
     }
 
-    cuda_check(cudaMemcpyAsync(params.fp32_base(), host_buf.data(),
-                               params.padded_numel() * sizeof(float), cudaMemcpyHostToDevice,
-                               stream),
-               "init_policy_seeded H2D");
+    cuda_check(
+        cudaMemcpyAsync(
+            params.fp32_base(),
+            host_buf.data(),
+            params.padded_numel() * sizeof(float),
+            cudaMemcpyHostToDevice,
+            stream
+        ),
+        "init_policy_seeded H2D"
+    );
     params.sync_bf16_and_derived(stream);
     params.sync_fp32_derived(stream);
     cuda_check(cudaStreamSynchronize(stream), "init_policy_seeded sync");
 }
 
-CheckpointMeta read_checkpoint_meta(const std::filesystem::path &path) {
+CheckpointMeta read_checkpoint_meta(const std::filesystem::path& path) {
     const SafeTensorsFile st(path);
     return parse_checkpoint_meta_from_file(st);
 }
 
-void save_checkpoint_v2(const std::filesystem::path &path, const PolicyParams &params,
-                        const PolicyOptimState *optim, const CheckpointMeta &meta,
-                        cudaStream_t stream) {
+void save_checkpoint_v2(
+    const std::filesystem::path& path,
+    const PolicyParams& params,
+    const PolicyOptimState* optim,
+    const CheckpointMeta& meta,
+    cudaStream_t stream
+) {
     const std::size_t padded = params.padded_numel();
     std::vector<float> h_weights(padded);
-    cuda_check(cudaMemcpyAsync(h_weights.data(), params.fp32_base(), padded * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream),
-               "save_checkpoint_v2 weights D2H");
+    cuda_check(
+        cudaMemcpyAsync(
+            h_weights.data(),
+            params.fp32_base(),
+            padded * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "save_checkpoint_v2 weights D2H"
+    );
 
     std::vector<float> h_m;
     std::vector<float> h_v;
@@ -452,43 +481,67 @@ void save_checkpoint_v2(const std::filesystem::path &path, const PolicyParams &p
     if (save_opt) {
         h_m.resize(padded);
         h_v.resize(padded);
-        cuda_check(cudaMemcpyAsync(h_m.data(), optim->m_base(), padded * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "save_checkpoint_v2 opt.m D2H");
-        cuda_check(cudaMemcpyAsync(h_v.data(), optim->v_base(), padded * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "save_checkpoint_v2 opt.v D2H");
-        cuda_check(cudaMemcpyAsync(&step, optim->d_step_t(), sizeof(step), cudaMemcpyDeviceToHost,
-                                   stream),
-                   "save_checkpoint_v2 opt step D2H");
+        cuda_check(
+            cudaMemcpyAsync(
+                h_m.data(),
+                optim->m_base(),
+                padded * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            ),
+            "save_checkpoint_v2 opt.m D2H"
+        );
+        cuda_check(
+            cudaMemcpyAsync(
+                h_v.data(),
+                optim->v_base(),
+                padded * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            ),
+            "save_checkpoint_v2 opt.v D2H"
+        );
+        cuda_check(
+            cudaMemcpyAsync(&step, optim->d_step_t(), sizeof(step), cudaMemcpyDeviceToHost, stream),
+            "save_checkpoint_v2 opt step D2H"
+        );
     }
     cuda_check(cudaStreamSynchronize(stream), "save_checkpoint_v2 sync");
 
     std::vector<StWriteTensor> items;
     items.reserve(params.specs().size() * (save_opt ? 3U : 1U));
-    for (const ParamSpec &spec : params.specs()) {
-        items.push_back(StWriteTensor{
+    for (const ParamSpec& spec : params.specs()) {
+        items.push_back(
+            StWriteTensor{
                 spec.name,
                 StDtype::F32,
                 spec.shape,
-                std::as_bytes(std::span<const float>(h_weights.data() + spec.offset_elems,
-                                                     spec.numel)),
-        });
+                std::as_bytes(
+                    std::span<const float>(h_weights.data() + spec.offset_elems, spec.numel)
+                ),
+            }
+        );
         if (save_opt) {
-            items.push_back(StWriteTensor{
+            items.push_back(
+                StWriteTensor{
                     "opt.m." + spec.name,
                     StDtype::F32,
                     spec.shape,
                     std::as_bytes(
-                            std::span<const float>(h_m.data() + spec.offset_elems, spec.numel)),
-            });
-            items.push_back(StWriteTensor{
+                        std::span<const float>(h_m.data() + spec.offset_elems, spec.numel)
+                    ),
+                }
+            );
+            items.push_back(
+                StWriteTensor{
                     "opt.v." + spec.name,
                     StDtype::F32,
                     spec.shape,
                     std::as_bytes(
-                            std::span<const float>(h_v.data() + spec.offset_elems, spec.numel)),
-            });
+                        std::span<const float>(h_v.data() + spec.offset_elems, spec.numel)
+                    ),
+                }
+            );
         }
     }
 
@@ -510,11 +563,16 @@ void save_checkpoint_v2(const std::filesystem::path &path, const PolicyParams &p
     write_safetensors_atomic(path, items, md);
 }
 
-void load_checkpoint_v2(const std::filesystem::path &path, PolicyParams &params,
-                        PolicyOptimState *optim, CheckpointMeta *meta_out, cudaStream_t stream) {
+void load_checkpoint_v2(
+    const std::filesystem::path& path,
+    PolicyParams& params,
+    PolicyOptimState* optim,
+    CheckpointMeta* meta_out,
+    cudaStream_t stream
+) {
     const SafeTensorsFile st(path);
     const CheckpointMeta meta = parse_checkpoint_meta_from_file(st);
-    const ModelConfig &pc = params.config();
+    const ModelConfig& pc = params.config();
     if (meta.config.width != pc.width || meta.config.depth != pc.depth ||
         meta.config.heads != pc.heads || meta.config.ff != pc.ff ||
         meta.config.scorer != pc.scorer) {
@@ -529,7 +587,7 @@ void load_checkpoint_v2(const std::filesystem::path &path, PolicyParams &params,
         if (meta.has_optimizer && st.has_tensor(probe_key)) {
             std::vector<float> h_m(params.padded_numel(), 0.0F);
             std::vector<float> h_v(params.padded_numel(), 0.0F);
-            for (const ParamSpec &spec : params.specs()) {
+            for (const ParamSpec& spec : params.specs()) {
                 const auto mv = st.view<float>("opt.m." + spec.name, StDtype::F32);
                 const auto vv = st.view<float>("opt.v." + spec.name, StDtype::F32);
                 if (mv.size() != spec.numel || vv.size() != spec.numel) {
@@ -538,18 +596,37 @@ void load_checkpoint_v2(const std::filesystem::path &path, PolicyParams &params,
                 std::memcpy(h_m.data() + spec.offset_elems, mv.data(), spec.numel * sizeof(float));
                 std::memcpy(h_v.data() + spec.offset_elems, vv.data(), spec.numel * sizeof(float));
             }
-            cuda_check(cudaMemcpyAsync(optim->m_base(), h_m.data(),
-                                       params.padded_numel() * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream),
-                       "load_checkpoint_v2 opt.m H2D");
-            cuda_check(cudaMemcpyAsync(optim->v_base(), h_v.data(),
-                                       params.padded_numel() * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream),
-                       "load_checkpoint_v2 opt.v H2D");
+            cuda_check(
+                cudaMemcpyAsync(
+                    optim->m_base(),
+                    h_m.data(),
+                    params.padded_numel() * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ),
+                "load_checkpoint_v2 opt.m H2D"
+            );
+            cuda_check(
+                cudaMemcpyAsync(
+                    optim->v_base(),
+                    h_v.data(),
+                    params.padded_numel() * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ),
+                "load_checkpoint_v2 opt.v H2D"
+            );
             const std::uint32_t step = meta.opt_step;
-            cuda_check(cudaMemcpyAsync(optim->d_step_t(), &step, sizeof(step),
-                                       cudaMemcpyHostToDevice, stream),
-                       "load_checkpoint_v2 opt step H2D");
+            cuda_check(
+                cudaMemcpyAsync(
+                    optim->d_step_t(),
+                    &step,
+                    sizeof(step),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ),
+                "load_checkpoint_v2 opt step H2D"
+            );
             cuda_check(cudaStreamSynchronize(stream), "load_checkpoint_v2 opt sync");
         }
     }
@@ -559,13 +636,15 @@ void load_checkpoint_v2(const std::filesystem::path &path, PolicyParams &params,
     }
 }
 
-std::unique_ptr<PolicyParams> load_checkpoint_v2_new(const std::filesystem::path &path,
-                                                     CheckpointMeta *meta_out,
-                                                     cudaStream_t stream) {
+std::unique_ptr<PolicyParams> load_checkpoint_v2_new(
+    const std::filesystem::path& path,
+    CheckpointMeta* meta_out,
+    cudaStream_t stream
+) {
     const CheckpointMeta meta = read_checkpoint_meta(path);
     auto params = std::make_unique<PolicyParams>(meta.config);
     load_checkpoint_v2(path, *params, nullptr, meta_out, stream);
     return params;
 }
 
-} // namespace hydra3
+}  // namespace hydra3

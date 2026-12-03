@@ -1,8 +1,7 @@
-#include "hydra3/io_corpus.hpp"
-
-#include "hydra3/arena.hpp"
-
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -10,30 +9,38 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <stdexcept>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
+
+#include "hydra3/arena.hpp"
+#include "hydra3/io_corpus.hpp"
 
 namespace hydra3 {
 
 namespace {
 
-constexpr std::size_t kPinnedRingChunkBytes = 64U * 1024U * 1024U; // 2 x 64 MiB pinned DMA ring
+constexpr std::size_t kPinnedRingChunkBytes = 64U * 1024U * 1024U;  // 2 x 64 MiB pinned DMA ring
 
 class PinnedRing {
-  public:
+public:
     explicit PinnedRing(std::size_t chunk_bytes) : chunk_bytes_(chunk_bytes) {
         for (int i = 0; i < 2; ++i) {
-            cuda_check(cudaHostAlloc(reinterpret_cast<void **>(&buf_[i]), chunk_bytes_,
-                                     cudaHostAllocDefault),
-                       "PinnedRing cudaHostAlloc");
-            cuda_check(cudaEventCreateWithFlags(&ev_[i], cudaEventDisableTiming),
-                       "PinnedRing cudaEventCreate");
+            cuda_check(
+                cudaHostAlloc(
+                    reinterpret_cast<void**>(&buf_[i]),
+                    chunk_bytes_,
+                    cudaHostAllocDefault
+                ),
+                "PinnedRing cudaHostAlloc"
+            );
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_[i], cudaEventDisableTiming),
+                "PinnedRing cudaEventCreate"
+            );
         }
     }
+
     ~PinnedRing() {
         for (int i = 0; i < 2; ++i) {
             if (ev_[i] != nullptr) {
@@ -44,21 +51,30 @@ class PinnedRing {
             }
         }
     }
-    PinnedRing(const PinnedRing &) = delete;
-    PinnedRing &operator=(const PinnedRing &) = delete;
 
-    [[nodiscard]] std::byte *slot(int i) const noexcept { return buf_[i]; }
-    [[nodiscard]] cudaEvent_t ev(int i) const noexcept { return ev_[i]; }
-    [[nodiscard]] std::size_t chunk_bytes() const noexcept { return chunk_bytes_; }
+    PinnedRing(const PinnedRing&) = delete;
+    PinnedRing& operator=(const PinnedRing&) = delete;
 
-  private:
+    [[nodiscard]] std::byte* slot(int i) const noexcept {
+        return buf_[i];
+    }
+
+    [[nodiscard]] cudaEvent_t ev(int i) const noexcept {
+        return ev_[i];
+    }
+
+    [[nodiscard]] std::size_t chunk_bytes() const noexcept {
+        return chunk_bytes_;
+    }
+
+private:
     std::size_t chunk_bytes_ = 0U;
-    std::byte *buf_[2]{nullptr, nullptr};
+    std::byte* buf_[2]{nullptr, nullptr};
     cudaEvent_t ev_[2]{nullptr, nullptr};
 };
 
-void pwrite_all(int fd, const void *buf, std::size_t len, std::uint64_t off) {
-    const auto *p = static_cast<const std::byte *>(buf);
+void pwrite_all(int fd, const void* buf, std::size_t len, std::uint64_t off) {
+    const auto* p = static_cast<const std::byte*>(buf);
     std::size_t done = 0U;
     while (done < len) {
         const ssize_t n = ::pwrite(fd, p + done, len - done, static_cast<off_t>(off + done));
@@ -72,8 +88,8 @@ void pwrite_all(int fd, const void *buf, std::size_t len, std::uint64_t off) {
     }
 }
 
-void pread_all(int fd, void *buf, std::size_t len, std::uint64_t off) {
-    auto *p = static_cast<std::byte *>(buf);
+void pread_all(int fd, void* buf, std::size_t len, std::uint64_t off) {
+    auto* p = static_cast<std::byte*>(buf);
     std::size_t done = 0U;
     while (done < len) {
         const ssize_t n = ::pread(fd, p + done, len - done, static_cast<off_t>(off + done));
@@ -90,17 +106,22 @@ void pread_all(int fd, void *buf, std::size_t len, std::uint64_t off) {
     }
 }
 
-} // namespace
+}  // namespace
 
-void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuViews &d_views,
-                           std::uint64_t num_decisions, std::uint64_t num_candidates,
-                           std::span<const H3CorpGameRecord> games, cudaStream_t stream) {
+void write_h3corp_from_gpu(
+    const std::filesystem::path& path,
+    const H3CorpGpuViews& d_views,
+    std::uint64_t num_decisions,
+    std::uint64_t num_candidates,
+    std::span<const H3CorpGameRecord> games,
+    cudaStream_t stream
+) {
     H3CorpHeader hdr{};
     const std::uint64_t total_size =
-            layout_h3corp_header(hdr, num_decisions, num_candidates, games.size());
+        layout_h3corp_header(hdr, num_decisions, num_candidates, games.size());
 
     const std::filesystem::path parent =
-            path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
     std::filesystem::create_directories(parent);
     std::string tmpl = (parent / ("." + path.filename().string() + ".XXXXXX")).string();
     std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
@@ -113,23 +134,25 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
 
     try {
         if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
-            throw std::runtime_error(std::string("h3corp ftruncate failed: ") +
-                                     std::strerror(errno));
+            throw std::runtime_error(
+                std::string("h3corp ftruncate failed: ") + std::strerror(errno)
+            );
         }
 
         PinnedRing ring(kPinnedRingChunkBytes);
         std::uint32_t payload_crc = 0U;
 
-        auto stream_d2h_section = [&](const void *d_src, std::uint64_t file_off,
+        auto stream_d2h_section = [&](const void* d_src,
+                                      std::uint64_t file_off,
                                       std::size_t total_bytes,
-                                      std::vector<std::uint8_t> *capture_host) {
+                                      std::vector<std::uint8_t>* capture_host) {
             if (total_bytes == 0U) {
                 return;
             }
             if (capture_host != nullptr) {
                 capture_host->resize(total_bytes);
             }
-            const auto *src_bytes = static_cast<const std::byte *>(d_src);
+            const auto* src_bytes = static_cast<const std::byte*>(d_src);
             const std::size_t chunk_cap = ring.chunk_bytes();
             std::size_t issued = 0U;
             std::size_t written = 0U;
@@ -137,9 +160,10 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
 
             // Prime first slot
             const std::size_t first_len = std::min(chunk_cap, total_bytes);
-            cuda_check(cudaMemcpyAsync(ring.slot(0), src_bytes, first_len, cudaMemcpyDeviceToHost,
-                                       stream),
-                       "h3corp D2H prime");
+            cuda_check(
+                cudaMemcpyAsync(ring.slot(0), src_bytes, first_len, cudaMemcpyDeviceToHost, stream),
+                "h3corp D2H prime"
+            );
             cuda_check(cudaEventRecord(ring.ev(0), stream), "h3corp D2H event");
             issued = first_len;
 
@@ -147,11 +171,18 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
             while (written < total_bytes) {
                 const int next_slot = slot ^ 1;
                 const std::size_t next_len =
-                        (issued < total_bytes) ? std::min(chunk_cap, total_bytes - issued) : 0U;
+                    (issued < total_bytes) ? std::min(chunk_cap, total_bytes - issued) : 0U;
                 if (next_len > 0U) {
-                    cuda_check(cudaMemcpyAsync(ring.slot(next_slot), src_bytes + issued, next_len,
-                                               cudaMemcpyDeviceToHost, stream),
-                               "h3corp D2H next");
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            ring.slot(next_slot),
+                            src_bytes + issued,
+                            next_len,
+                            cudaMemcpyDeviceToHost,
+                            stream
+                        ),
+                        "h3corp D2H next"
+                    );
                     cuda_check(cudaEventRecord(ring.ev(next_slot), stream), "h3corp D2H next ev");
                     issued += next_len;
                 }
@@ -171,10 +202,18 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
         const std::size_t D = static_cast<std::size_t>(num_decisions);
         const std::size_t R = static_cast<std::size_t>(num_candidates);
         std::vector<std::uint8_t> h_legal;
-        stream_d2h_section(d_views.tokens, hdr.off_tokens,
-                           D * static_cast<std::size_t>(kTokenCount * kTokenWidth) * 2U, nullptr);
-        stream_d2h_section(d_views.desc_i8, hdr.off_desc, R * static_cast<std::size_t>(kActionWidth),
-                           nullptr);
+        stream_d2h_section(
+            d_views.tokens,
+            hdr.off_tokens,
+            D * static_cast<std::size_t>(kTokenCount * kTokenWidth) * 2U,
+            nullptr
+        );
+        stream_d2h_section(
+            d_views.desc_i8,
+            hdr.off_desc,
+            R * static_cast<std::size_t>(kActionWidth),
+            nullptr
+        );
         stream_d2h_section(d_views.offsets, hdr.off_offsets, D * sizeof(std::uint32_t), nullptr);
         stream_d2h_section(d_views.legal_count, hdr.off_legal, D, &h_legal);
         stream_d2h_section(d_views.chosen_idx, hdr.off_chosen, D, nullptr);
@@ -216,8 +255,9 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
             const int drc = ::fsync(dir_fd);
             ::close(dir_fd);
             if (drc != 0) {
-                throw std::runtime_error(std::string("h3corp dir fsync failed: ") +
-                                         std::strerror(errno));
+                throw std::runtime_error(
+                    std::string("h3corp dir fsync failed: ") + std::strerror(errno)
+                );
             }
         }
     } catch (...) {
@@ -226,15 +266,21 @@ void write_h3corp_from_gpu(const std::filesystem::path &path, const H3CorpGpuVie
     }
 }
 
-void read_h3corp_to_gpu(const std::filesystem::path &path, GpuArena &dst_arena,
-                        H3CorpGpuViews &out_views, std::vector<std::uint8_t> *out_h_legal_count,
-                        std::vector<H3CorpGameRecord> *out_games, H3CorpHeader *out_header,
-                        cudaStream_t stream, bool verify_crc) {
+void read_h3corp_to_gpu(
+    const std::filesystem::path& path,
+    GpuArena& dst_arena,
+    H3CorpGpuViews& out_views,
+    std::vector<std::uint8_t>* out_h_legal_count,
+    std::vector<H3CorpGameRecord>* out_games,
+    H3CorpHeader* out_header,
+    cudaStream_t stream,
+    bool verify_crc
+) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("open failed for " + path.string() + ": " + std::strerror(errno));
     }
-    struct stat st {};
+    struct stat st{};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
@@ -278,15 +324,17 @@ void read_h3corp_to_gpu(const std::filesystem::path &path, GpuArena &dst_arena,
         PinnedRing ring(kPinnedRingChunkBytes);
         std::uint32_t payload_crc = 0U;
 
-        auto stream_h2d_section = [&](void *d_dst, std::uint64_t file_off, std::size_t total_bytes,
-                                      std::vector<std::uint8_t> *capture_host) {
+        auto stream_h2d_section = [&](void* d_dst,
+                                      std::uint64_t file_off,
+                                      std::size_t total_bytes,
+                                      std::vector<std::uint8_t>* capture_host) {
             if (total_bytes == 0U) {
                 return;
             }
             if (capture_host != nullptr) {
                 capture_host->resize(total_bytes);
             }
-            auto *dst_bytes = static_cast<std::byte *>(d_dst);
+            auto* dst_bytes = static_cast<std::byte*>(d_dst);
             const std::size_t chunk_cap = ring.chunk_bytes();
             std::size_t done = 0U;
             int slot = 0;
@@ -305,9 +353,16 @@ void read_h3corp_to_gpu(const std::filesystem::path &path, GpuArena &dst_arena,
                 if (capture_host != nullptr) {
                     std::memcpy(capture_host->data() + done, ring.slot(slot), len);
                 }
-                cuda_check(cudaMemcpyAsync(dst_bytes + done, ring.slot(slot), len,
-                                           cudaMemcpyHostToDevice, stream),
-                           "h3corp H2D copy");
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_bytes + done,
+                        ring.slot(slot),
+                        len,
+                        cudaMemcpyHostToDevice,
+                        stream
+                    ),
+                    "h3corp H2D copy"
+                );
                 cuda_check(cudaEventRecord(ring.ev(slot), stream), "h3corp H2D ev");
                 slot_busy[slot] = true;
                 done += len;
@@ -360,4 +415,4 @@ void read_h3corp_to_gpu(const std::filesystem::path &path, GpuArena &dst_arena,
     }
 }
 
-} // namespace hydra3
+}  // namespace hydra3
