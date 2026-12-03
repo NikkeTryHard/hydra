@@ -1137,8 +1137,12 @@ MAHCU_HD inline void encode_action_descriptors(const State& state, std::int32_t*
             removal_red1 = chi_red_second ? 1 : 0;
         }
 
-        const int from_draw =
-            tsumogiri ? 1 : (claim ? ((ron && kan_declared) ? 0 : offered_drawn) : 0);
+        int from_draw = 0;
+        if (tsumogiri) {
+            from_draw = 1;
+        } else if (claim) {
+            from_draw = (ron && kan_declared) ? 0 : offered_drawn;
+        }
 
         row[kActionId] = action;
         row[kActionKind] = kind;

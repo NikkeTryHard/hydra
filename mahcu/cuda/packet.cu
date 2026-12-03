@@ -635,12 +635,13 @@ __device__ __forceinline__ int4 encode_descriptor_quad(const KeptState& k, int a
         if (tsumo) {
             primary_red = is_red_tile_id(last_draw) ? 1 : 0;
         }
-        const int from_draw = tsumogiri
-            ? 1
-            : (claim
-                   ? ((ron && kan_declared) ? 0
-                                            : static_cast<int>((k.flags & kKeptOfferedDrawn) != 0U))
-                   : 0);
+        int from_draw = 0;
+        if (tsumogiri) {
+            from_draw = 1;
+        } else if (claim) {
+            from_draw =
+                (ron && kan_declared) ? 0 : static_cast<int>((k.flags & kKeptOfferedDrawn) != 0U);
+        }
         const int declare_riichi = kind == kKindRiichiDiscard ? 1 : 0;
         int removal0 = -1;
         if (hand_discard) {

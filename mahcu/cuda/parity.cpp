@@ -926,11 +926,12 @@ int main(int argc, char** argv) {
                 mahcu::i8 dora[mahcu::kTileTypes];
                 mahcu::select_dora(rows, cpu_state.players.riichi[player] != 0, dora);
                 for (int is_ron = 0; is_ron < 2; ++is_ron) {
-                    const int tile = is_ron != 0
-                        ? (cpu_state.round.target >= 0
-                               ? static_cast<int>(cpu_state.round.target)
-                               : static_cast<int>(cpu_state.round.last_draw))
-                        : static_cast<int>(cpu_state.round.deck[cpu_state.round.next_deck_ix]);
+                    int tile = static_cast<int>(cpu_state.round.deck[cpu_state.round.next_deck_ix]);
+                    if (is_ron != 0) {
+                        tile = (cpu_state.round.target >= 0)
+                            ? static_cast<int>(cpu_state.round.target)
+                            : static_cast<int>(cpu_state.round.last_draw);
+                    }
                     const mahcu::YakuValue value = mahcu::judge_hand(
                         tables.view,
                         cpu_state,

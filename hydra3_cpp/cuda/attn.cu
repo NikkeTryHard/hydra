@@ -36,6 +36,24 @@ __device__ __forceinline__ uint4 add_bf16x8_u4(uint4 a, uint4 b) {
     );
 }
 
+template <bool kSelectedQuery>
+__device__ __forceinline__ int selected_query_row(
+    const std::uint8_t* query_idx,
+    int batch_index,
+    int seq_len,
+    int row
+) {
+    if (row >= seq_len) {
+        return -1;
+    }
+    if constexpr (kSelectedQuery) {
+        const std::size_t base =
+            static_cast<std::size_t>(batch_index) * static_cast<std::size_t>(seq_len);
+        return static_cast<int>(query_idx[base + static_cast<std::size_t>(row)]);
+    }
+    return row;
+}
+
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0,
     float& d1,
@@ -163,20 +181,8 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     const int q_base_r = warp * 16;
     const int r0 = q_base_r + g_row;
     const int r1 = r0 + 8;
-    const int qr0 = (r0 < SQ)
-        ? (kSelectedQuery
-               ? static_cast<int>(query_idx
-                                      [static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) +
-                                       static_cast<std::size_t>(r0)])
-               : r0)
-        : -1;
-    const int qr1 = (r1 < SQ)
-        ? (kSelectedQuery
-               ? static_cast<int>(query_idx
-                                      [static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) +
-                                       static_cast<std::size_t>(r1)])
-               : r1)
-        : -1;
+    const int qr0 = selected_query_row<kSelectedQuery>(query_idx, b, SQ, r0);
+    const int qr1 = selected_query_row<kSelectedQuery>(query_idx, b, SQ, r1);
 
     const __nv_bfloat16* q_base_ptr = qkv + qkv_batch_elems + static_cast<std::size_t>(h * D);
     const __nv_bfloat16* qb_ptr =

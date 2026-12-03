@@ -930,7 +930,7 @@ __device__ __forceinline__ void pack_state_to_fast_warp(
         u32 new_lo = 0U;
         u32 new_hi = 0U;
         if (write_rm && s < kMaxRiverTiles) {
-            const int start_s = use_delta ? (sh.old_dcnt[p] > 0 ? sh.old_dcnt[p] - 1 : 0) : 0;
+            const int start_s = (use_delta && sh.old_dcnt[p] > 0) ? sh.old_dcnt[p] - 1 : 0;
             if (s >= start_s && s < dcnt) {
                 batch.river[aosoa_idx(lane, 96, p * kMaxRiverTiles + s)] =
                     sh.state.players.river[p][s];
