@@ -36,7 +36,7 @@ pytest = "==9.2.0"
 pytest-xdist = "==3.8.0"
 ruff = "==0.17.6"
 pip = "==26.3"
-pyrefly = "==1.5.1"
+pyrefly = "==1.5.2"
 jax = { version = "==0.12.1", extras = ["cuda13"] }
 jaxlib = "==0.12.1"
 mahjax = { git = "https://github.com/nissymori/mahjax.git", rev = "d4ca79a49676232f48d275d746d7b26dc50a534d" }
