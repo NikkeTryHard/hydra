@@ -237,26 +237,31 @@ void print_usage() {
 RolloutArchiveBuffers::RolloutArchiveBuffers(
     int games,
     std::uint32_t cap_dec_in,
-    std::uint32_t cap_act_in
+    std::uint32_t cap_act_in,
+    bool pack_tokens
 )
     : cap_dec(cap_dec_in), cap_act(cap_act_in) {
+    const auto cap_dec_sz = static_cast<std::size_t>(cap_dec);
+    const auto cap_act_sz = static_cast<std::size_t>(cap_act);
     const std::size_t tok_elems = static_cast<std::size_t>(hydra3::kTokenCount) *
         static_cast<std::size_t>(hydra3::kTokenWidth);
     hydra3::ArenaPlanner p;
-    const std::size_t o_tok = p.reserve<std::uint16_t>(cap_dec * tok_elems);
+    const std::size_t o_tok = pack_tokens
+        ? p.reserve<std::uint8_t>(cap_dec_sz * hydra3::kernels::kPackedTokenBytes)
+        : p.reserve<std::uint16_t>(cap_dec_sz * tok_elems);
     const std::size_t o_desc =
-        p.reserve<std::int8_t>(cap_act * static_cast<std::size_t>(hydra3::kActionWidth));
-    const std::size_t o_off = p.reserve<std::uint32_t>(cap_dec);
-    const std::size_t o_lc = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_slot = p.reserve<std::uint16_t>(cap_dec);
-    const std::size_t o_seat = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_rid = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_sf = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_mr = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_ch = p.reserve<std::uint8_t>(cap_dec);
-    const std::size_t o_olp = p.reserve<float>(cap_dec);
-    const std::size_t o_oval = p.reserve<float>(cap_dec);
-    const std::size_t o_tgt = p.reserve<float>(cap_dec);
+        p.reserve<std::int8_t>(cap_act_sz * static_cast<std::size_t>(hydra3::kActionWidth));
+    const std::size_t o_off = p.reserve<std::uint32_t>(cap_dec_sz);
+    const std::size_t o_lc = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_slot = p.reserve<std::uint16_t>(cap_dec_sz);
+    const std::size_t o_seat = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_rid = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_sf = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_mr = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_ch = p.reserve<std::uint8_t>(cap_dec_sz);
+    const std::size_t o_olp = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_oval = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_tgt = p.reserve<float>(cap_dec_sz);
     const std::size_t o_sc = p.reserve<std::int32_t>(static_cast<std::size_t>(games) * 4U);
     const std::size_t o_rk = p.reserve<std::uint8_t>(static_cast<std::size_t>(games) * 4U);
     const std::size_t o_cur = p.reserve<std::uint32_t>(4U);
@@ -264,7 +269,13 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     arena.allocate(p.total_bytes(256U));
     arena.zero_async(nullptr);
 
-    ep.tokens = arena.at<std::uint16_t>(o_tok);
+    if (pack_tokens) {
+        ep.tokens = nullptr;
+        ep.tokens_packed = arena.at<std::uint8_t>(o_tok);
+    } else {
+        ep.tokens = arena.at<std::uint16_t>(o_tok);
+        ep.tokens_packed = nullptr;
+    }
     ep.desc_i8 = arena.at<std::int8_t>(o_desc);
     ep.offsets = arena.at<std::uint32_t>(o_off);
     ep.legal_count = arena.at<std::uint8_t>(o_lc);
@@ -288,6 +299,7 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     d_ranks4 = arena.at<std::uint8_t>(o_rk);
 
     gather.tokens = ep.tokens;
+    gather.tokens_packed = ep.tokens_packed;
     gather.desc_i8 = ep.desc_i8;
     gather.offsets = ep.offsets;
     gather.legal_count = ep.legal_count;

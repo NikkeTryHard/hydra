@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/token_pack.cuh"
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
 
@@ -369,12 +370,20 @@ __global__ void gather_minibatch_payload_kernel(
         ? (static_cast<std::size_t>(*d_mb_cursor) * static_cast<std::size_t>(batch))
         : 0U;
     const std::uint32_t src_d = mb_indices[perm_off + static_cast<std::size_t>(i)];
-    constexpr std::size_t kTokenUint4s = (kTokenElems * sizeof(std::uint16_t)) / sizeof(uint4);
-    const auto* st =
-        reinterpret_cast<const uint4*>(src.tokens + static_cast<std::size_t>(src_d) * kTokenElems);
-    auto* dt = reinterpret_cast<uint4*>(dst.tokens + static_cast<std::size_t>(i) * kTokenElems);
-    for (std::size_t k = threadIdx.x; k < kTokenUint4s; k += blockDim.x) {
-        dt[k] = st[k];
+    if (src.tokens_packed != nullptr) {
+        detail::unpack_token_block_816b_to_bf16(
+            src.tokens_packed + static_cast<std::size_t>(src_d) * detail::kPackedTokenBytes,
+            dst.tokens + static_cast<std::size_t>(i) * kTokenElems
+        );
+    } else {
+        constexpr std::size_t kTokenUint4s = (kTokenElems * sizeof(std::uint16_t)) / sizeof(uint4);
+        const auto* st = reinterpret_cast<const uint4*>(
+            src.tokens + static_cast<std::size_t>(src_d) * kTokenElems
+        );
+        auto* dt = reinterpret_cast<uint4*>(dst.tokens + static_cast<std::size_t>(i) * kTokenElems);
+        for (std::size_t k = threadIdx.x; k < kTokenUint4s; k += blockDim.x) {
+            dt[k] = st[k];
+        }
     }
     const int lc = static_cast<int>(dst.legal_count[i]);
     const std::uint32_t src_off = src.offsets[src_d];
@@ -619,7 +628,7 @@ void launch_gather_minibatch_bf16(
         batch,
         cand_cap
     );
-    gather_minibatch_payload_kernel<<<static_cast<unsigned int>(batch), 128U, 0, stream>>>(
+    gather_minibatch_payload_kernel<<<static_cast<unsigned int>(batch), 256U, 0, stream>>>(
         src,
         mb_indices,
         d_mb_cursor,

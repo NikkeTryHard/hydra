@@ -599,8 +599,7 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
         runner.prepare_bf16(cfg_, tier_games_[t], tier_acts_[t], stream);
     }
 
-    const void* arch_ptr =
-        (archive != nullptr) ? static_cast<const void*>(archive->tokens) : nullptr;
+    const void* arch_ptr = (archive != nullptr) ? archive->token_base() : nullptr;
     if (graph_exec_[0] == nullptr || cap_batch_ != &batch || cap_params_ != params.bf16_base() ||
         cap_archive_ != arch_ptr || cap_greedy_ != greedy || cap_fp8_ != runner.use_fp8()) {
         destroy_graph();

@@ -55,7 +55,12 @@ struct RolloutArchiveBuffers {
     std::uint32_t cap_dec = 0U;
     std::uint32_t cap_act = 0U;
 
-    RolloutArchiveBuffers(int games, std::uint32_t cap_dec_in, std::uint32_t cap_act_in);
+    RolloutArchiveBuffers(
+        int games,
+        std::uint32_t cap_dec_in,
+        std::uint32_t cap_act_in,
+        bool pack_tokens = true
+    );
     void reset_cursors_async(cudaStream_t stream) const;
 };
 

@@ -160,6 +160,9 @@ foreach(_gtest_spec
     list(GET _gtest_spec 2 _gt_prefix)
     add_executable(${_gt_target} ${_gt_src})
     target_link_libraries(${_gt_target} PRIVATE hydra3_nn GTest::gtest_main)
+    target_compile_definitions(${_gt_target} PRIVATE
+        HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+    )
     set_target_properties(${_gt_target} PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
     target_compile_options(${_gt_target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
     gtest_discover_tests(${_gt_target}

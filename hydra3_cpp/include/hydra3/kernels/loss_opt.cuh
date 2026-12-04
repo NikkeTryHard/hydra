@@ -11,6 +11,8 @@ namespace hydra3::kernels {
 // Ragged rollout sampling, archive append, evaluation partitioning, PPO/BC loss,
 // minibatch gather, and zero-sync AdamW optimizer kernels.
 
+inline constexpr std::size_t kPackedTokenBytes = 816U;
+
 void launch_reset_turn_stage(
     std::uint32_t* d_turn_dec,
     std::uint32_t* d_turn_act,
@@ -57,6 +59,7 @@ struct TurnStageViews {
 
 struct EpisodeAppendViews {
     std::uint16_t* tokens = nullptr;
+    std::uint8_t* tokens_packed = nullptr;
     std::int8_t* desc_i8 = nullptr;
     std::uint32_t* offsets = nullptr;
     std::uint8_t* legal_count = nullptr;
@@ -73,6 +76,11 @@ struct EpisodeAppendViews {
     std::uint32_t* d_scratch_bases = nullptr;
     std::uint32_t cap_dec = 0U;
     std::uint32_t cap_act = 0U;
+
+    [[nodiscard]] const void* token_base() const noexcept {
+        return (tokens_packed != nullptr) ? static_cast<const void*>(tokens_packed)
+                                          : static_cast<const void*>(tokens);
+    }
 };
 
 void launch_append_turn_to_archive(
@@ -149,6 +157,7 @@ void launch_ppo_or_bc_loss_bwd(
 
 struct ArchiveGatherSrc {
     const std::uint16_t* tokens = nullptr;
+    const std::uint8_t* tokens_packed = nullptr;
     const std::int8_t* desc_i8 = nullptr;
     const std::uint32_t* offsets = nullptr;
     const std::uint8_t* legal_count = nullptr;
@@ -156,6 +165,11 @@ struct ArchiveGatherSrc {
     const float* target = nullptr;
     const float* old_logp = nullptr;
     const float* old_value = nullptr;
+
+    [[nodiscard]] const void* token_base() const noexcept {
+        return (tokens_packed != nullptr) ? static_cast<const void*>(tokens_packed)
+                                          : static_cast<const void*>(tokens);
+    }
 };
 
 struct MinibatchDst {

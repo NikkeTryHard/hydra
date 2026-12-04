@@ -330,9 +330,10 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
     }
 
     int slot_idx = -1;
+    const void* arch_tok_base = archive.token_base();
     if (num_full_mb > 0) {
         for (int s = 0; s < kArchiveSlots; ++s) {
-            if (graph_slots_[static_cast<std::size_t>(s)].cap_archive == archive.tokens) {
+            if (graph_slots_[static_cast<std::size_t>(s)].cap_archive == arch_tok_base) {
                 slot_idx = s;
                 break;
             }
@@ -350,7 +351,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             }
         }
         auto& slot = graph_slots_[static_cast<std::size_t>(slot_idx)];
-        if (slot.cap_archive != archive.tokens || slot.graphs[2] == nullptr ||
+        if (slot.cap_archive != arch_tok_base || slot.graphs[2] == nullptr ||
             (use_tiers && slot.graphs[0] == nullptr)) {
             destroy_slot(slot_idx);
             slot.graphs[2] = capture_tier(tier_caps_[2]);
@@ -360,7 +361,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
                     slot.graphs[1] = capture_tier(tier_caps_[1]);
                 }
             }
-            slot.cap_archive = archive.tokens;
+            slot.cap_archive = arch_tok_base;
         }
     }
 

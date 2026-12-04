@@ -215,7 +215,7 @@ int cmd_ppo(const std::vector<std::string>& args) {
 
     const std::uint32_t cap_dec = static_cast<std::uint32_t>(std::max(opt.games * 1450, 262144));
     const std::uint32_t cap_act = cap_dec * 10U;
-    RolloutArchiveBuffers arch(opt.games, cap_dec, cap_act);
+    RolloutArchiveBuffers arch(opt.games, cap_dec, cap_act, opt.record_path.empty());
 
     mahcu::EngineConfig ecfg{};
     mahcu::CudaBatch batch(tables.view, ecfg, opt.games, opt.seed);

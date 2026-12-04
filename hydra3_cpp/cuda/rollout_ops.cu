@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/token_pack.cuh"
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
 
@@ -250,14 +251,21 @@ __global__ void copy_turn_decisions_to_archive_kernel(
     if (dst_dec >= dst.cap_dec) {
         return;
     }
-    // The 1,872 u16 values come to 3,744 bytes, which is exactly 234 uint4 vectors.
-    constexpr std::size_t kTokenUint4s = (kTokenElems * sizeof(std::uint16_t)) / sizeof(uint4);
-    const auto* src_tok =
-        reinterpret_cast<const uint4*>(src.tokens + static_cast<std::size_t>(b) * kTokenElems);
-    auto* dst_tok =
-        reinterpret_cast<uint4*>(dst.tokens + static_cast<std::size_t>(dst_dec) * kTokenElems);
-    for (std::size_t i = threadIdx.x; i < kTokenUint4s; i += blockDim.x) {
-        dst_tok[i] = src_tok[i];
+    if (dst.tokens_packed != nullptr) {
+        detail::pack_token_block_bf16_to_816b(
+            src.tokens + static_cast<std::size_t>(b) * kTokenElems,
+            dst.tokens_packed + static_cast<std::size_t>(dst_dec) * detail::kPackedTokenBytes
+        );
+    } else {
+        // The 1,872 u16 values come to 3,744 bytes, which is exactly 234 uint4 vectors.
+        constexpr std::size_t kTokenUint4s = (kTokenElems * sizeof(std::uint16_t)) / sizeof(uint4);
+        const auto* src_tok =
+            reinterpret_cast<const uint4*>(src.tokens + static_cast<std::size_t>(b) * kTokenElems);
+        auto* dst_tok =
+            reinterpret_cast<uint4*>(dst.tokens + static_cast<std::size_t>(dst_dec) * kTokenElems);
+        for (std::size_t i = threadIdx.x; i < kTokenUint4s; i += blockDim.x) {
+            dst_tok[i] = src_tok[i];
+        }
     }
     if (threadIdx.x == 0) {
         dst.offsets[dst_dec] = act_base + src.offsets[b];
@@ -510,7 +518,7 @@ void launch_append_turn_to_archive(
     );
     copy_turn_decisions_to_archive_kernel<<<
         static_cast<unsigned int>(max_games),
-        128U,
+        256U,
         0,
         stream>>>(src, dst);
     constexpr unsigned int kThreads = 256U;

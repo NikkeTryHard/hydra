@@ -11,7 +11,10 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/config.hpp"
+#include "hydra3/kernels/loss_opt.cuh"
 #include "hydra3/kernels/scorer.cuh"
+#include "mahcu/cuda_batch.hpp"
+#include "mahcu/tables_io.hpp"
 
 namespace {
 
@@ -665,6 +668,199 @@ TEST(ScorerMlp, EditMlpBwdBf16InPlaceParity) {
     chk("bwd_g_flnw", g_flnw.get(), dflnw_r, 8e-2f, 4e-2f);
     chk("bwd_g_flnb", g_flnb.get(), dflnb_r, 8e-2f, 4e-2f);
     chk("bwd_g_dp2b", g_dp2b.get(), ddp2b_r, 8e-2f, 4e-2f);
+}
+
+TEST(ScorerMlp, PackedArchiveRoundTripBitExactOnRealMahcu) {
+    mahcu::TableSet tables{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tables, err)) << err;
+
+    using u8 = std::uint8_t;
+    using i8 = std::int8_t;
+    using u16 = std::uint16_t;
+    using u32 = std::uint32_t;
+    using i32 = std::int32_t;
+    using u64 = std::uint64_t;
+    constexpr int kGames = 64, kTurns = 120, kMb = 512;
+    constexpr u32 kCapDec = 10000U, kCapAct = 100000U;
+    constexpr std::size_t kTokElems = sz(hydra3::kTokenCount) * sz(hydra3::kTokenWidth);
+    constexpr std::size_t kActW = sz(hydra3::kActionWidth);
+
+    mahcu::CudaBatch batch(tables.view, mahcu::EngineConfig{}, kGames, 20261204ULL);
+    std::vector<u64> lane_seeds(sz(kGames));
+    for (int g = 0; g < kGames; ++g) {
+        lane_seeds[sz(g)] = u64{20261204} + static_cast<u64>(g) * u64{0x9E3779B97F4A7C15};
+    }
+    batch.reset_with_host_seeds(lane_seeds.data());
+    auto views = batch.device_views();
+    auto stream = static_cast<cudaStream_t>(views.stream);
+
+    Buf<u16> t_tok(sz(kGames) * kTokElems), t_slot(sz(kGames));
+    Buf<i8> t_desc(sz(kGames) * 16U * kActW);
+    Buf<u32> t_off(sz(kGames)), t_dec(1U), t_act(1U), t_active(1U);
+    Buf<u32> d_step(std::vector<u32>{0U});
+    Buf<u8> t_lc(sz(kGames)), t_seat(sz(kGames)), t_rid(sz(kGames)), t_sf(sz(kGames)),
+        t_mr(sz(kGames)), t_ch(sz(kGames));
+    Buf<i32> t_dmap(sz(kGames));
+    Buf<float> t_logits(sz(kGames) * 16U), t_logp(sz(kGames)), t_val(sz(kGames));
+    Buf<u64> d_seed(std::vector<u64>{987654321ULL});
+    t_logits.zero();
+    t_val.zero();
+
+    mahcu::CompactArchiveViews tv{
+        t_tok,
+        t_desc,
+        t_off,
+        t_lc,
+        t_slot,
+        t_seat,
+        t_rid,
+        t_sf,
+        t_mr,
+        t_dmap,
+        t_dec,
+        t_act,
+        t_active,
+        static_cast<u32>(kGames),
+        static_cast<u32>(kGames * 16)
+    };
+    TurnStageViews src{
+        t_tok,
+        t_desc,
+        t_off,
+        t_lc,
+        t_slot,
+        t_seat,
+        nullptr,
+        nullptr,
+        nullptr,
+        t_ch,
+        t_logp,
+        t_val,
+        t_dec,
+        t_act
+    };
+
+    Buf<u16> r_tok(sz(kCapDec) * kTokElems), a_sl_r(kCapDec), a_sl_p(kCapDec);
+    Buf<u8> p_tok(sz(kCapDec) * kPackedTokenBytes), a_lc_r(kCapDec), a_lc_p(kCapDec),
+        a_ch_r(kCapDec), a_ch_p(kCapDec), a_se_r(kCapDec), a_se_p(kCapDec);
+    Buf<i8> a_desc_r(sz(kCapAct) * kActW), a_desc_p(sz(kCapAct) * kActW);
+    Buf<u32> a_off_r(kCapDec), a_off_p(kCapDec), a_cur_r(4U), a_cur_p(4U);
+    Buf<float> a_lp_r(kCapDec), a_lp_p(kCapDec), a_v_r(kCapDec), a_v_p(kCapDec);
+    a_cur_r.zero();
+    a_cur_p.zero();
+    r_tok.zero();
+    p_tok.zero();
+
+    EpisodeAppendViews ep_r{
+        r_tok.d,
+        nullptr,
+        a_desc_r,
+        a_off_r,
+        a_lc_r,
+        a_sl_r,
+        a_se_r,
+        nullptr,
+        nullptr,
+        nullptr,
+        a_ch_r,
+        a_lp_r,
+        a_v_r,
+        a_cur_r.d,
+        a_cur_r.d + 1,
+        a_cur_r.d + 2,
+        kCapDec,
+        kCapAct
+    };
+    EpisodeAppendViews ep_p{
+        nullptr,
+        p_tok.d,
+        a_desc_p,
+        a_off_p,
+        a_lc_p,
+        a_sl_p,
+        a_se_p,
+        nullptr,
+        nullptr,
+        nullptr,
+        a_ch_p,
+        a_lp_p,
+        a_v_p,
+        a_cur_p.d,
+        a_cur_p.d + 1,
+        a_cur_p.d + 2,
+        kCapDec,
+        kCapAct
+    };
+    for (int t = 0; t < kTurns; ++t) {
+        launch_reset_turn_stage(t_dec, t_act, t_active, t_lc, kGames, stream);
+        batch.encode_packet_compact_async(tv, stream);
+        launch_ragged_sample_or_argmax_f32(
+            t_logits,
+            t_val,
+            t_desc,
+            t_off,
+            t_lc,
+            t_dmap,
+            views.ext_actions,
+            t_ch,
+            t_logp,
+            t_val,
+            d_seed,
+            d_step,
+            false,
+            kGames,
+            stream
+        );
+        launch_append_turn_to_archive(src, ep_r, kGames, kGames * 16, stream);
+        launch_append_turn_to_archive(src, ep_p, kGames, kGames * 16, stream);
+        batch.step_cohort_async(views.ext_actions, stream);
+    }
+    cuda_check(cudaStreamSynchronize(stream), "pack archive rollout sync");
+
+    const u32 n_dec = a_cur_r.get()[0];
+    ASSERT_GT(n_dec, 1000U);
+    ASSERT_EQ(a_cur_p.get()[0], n_dec);
+    std::vector<u32> idx_h(sz(kMb));
+    std::mt19937_64 rng(777ULL);
+    std::uniform_int_distribution<u32> pick(0U, n_dec - 1U);
+    for (u32& v : idx_h) {
+        v = pick(rng);
+    }
+    Buf<u32> d_idx(idx_h), mo_r(sz(kMb)), mo_p(sz(kMb)), mtc_r(1U), mtc_p(1U);
+    Buf<u16> mt_r(sz(kMb) * kTokElems), mt_p(sz(kMb) * kTokElems);
+    Buf<i8> md_r(sz(kMb) * 16U * kActW), md_p(sz(kMb) * 16U * kActW);
+    Buf<u8> ml_r(sz(kMb)), ml_p(sz(kMb)), mc_r(sz(kMb)), mc_p(sz(kMb));
+    Buf<float> mlp_r(sz(kMb)), mlp_p(sz(kMb)), mv_r(sz(kMb)), mv_p(sz(kMb));
+
+    ArchiveGatherSrc
+        gr{r_tok.d, nullptr, a_desc_r, a_off_r, a_lc_r, a_ch_r, nullptr, a_lp_r, a_v_r};
+    ArchiveGatherSrc
+        gp{nullptr, p_tok.d, a_desc_p, a_off_p, a_lc_p, a_ch_p, nullptr, a_lp_p, a_v_p};
+    MinibatchDst dr{mt_r, md_r, mo_r, ml_r, mc_r, nullptr, mlp_r, mv_r, mtc_r};
+    MinibatchDst dp{mt_p, md_p, mo_p, ml_p, mc_p, nullptr, mlp_p, mv_p, mtc_p};
+    launch_gather_minibatch_bf16(gr, d_idx, dr, kMb, kMb * 16, stream);
+    launch_gather_minibatch_bf16(gp, d_idx, dp, kMb, kMb * 16, stream);
+    cuda_check(cudaStreamSynchronize(stream), "pack archive gather sync");
+
+    const auto tok_r = mt_r.get(), tok_p = mt_p.get();
+    ASSERT_EQ(tok_r.size(), tok_p.size());
+    int mismatches = 0;
+    for (std::size_t i = 0; i < tok_r.size(); ++i) {
+        if (tok_r[i] != tok_p[i]) {
+            if (mismatches < 5) {
+                ADD_FAILURE() << "BF16 mismatch dec=" << (i / kTokElems)
+                              << " r=" << ((i % kTokElems) / 48U)
+                              << " c=" << ((i % kTokElems) % 48U) << " raw=0x" << std::hex
+                              << tok_r[i] << " pack=0x" << tok_p[i] << std::dec;
+            }
+            ++mismatches;
+        }
+    }
+    EXPECT_EQ(mismatches, 0);
+    EXPECT_EQ(mtc_r.get()[0], mtc_p.get()[0]);
+    EXPECT_EQ(ml_r.get(), ml_p.get());
+    EXPECT_EQ(mc_r.get(), mc_p.get());
 }
 
 }  // namespace
