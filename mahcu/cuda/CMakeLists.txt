@@ -1,6 +1,10 @@
 set(CMAKE_CUDA_STANDARD 23)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_ARCHITECTURES 120)
+set(MAHCU_CUDA_ARCHS "${HYDRA3_CUDA_ARCHS}")
+if(NOT MAHCU_CUDA_ARCHS)
+    set(MAHCU_CUDA_ARCHS "120")
+endif()
+set(CMAKE_CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
 find_package(CUDAToolkit REQUIRED)
 
 add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu fast_hot.cu fast_yaku.cu fast_cold.cu
@@ -8,7 +12,7 @@ add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu fast_hot.cu fast_yak
 target_include_directories(mahcu_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(mahcu_cuda PUBLIC mahcu_rules CUDA::cudart)
 set_target_properties(mahcu_cuda PROPERTIES
-    CUDA_ARCHITECTURES 120
+    CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}"
     POSITION_INDEPENDENT_CODE ON
 )
 # Device code stays with nvcc and the packet encoder is a separate CUDA TU.

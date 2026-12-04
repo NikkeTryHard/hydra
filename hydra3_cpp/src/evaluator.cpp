@@ -158,6 +158,162 @@ std::pair<double, double> exact_contrast_ci_95(const std::vector<int>& rank_sums
     return {ci_lo, ci_hi};
 }
 
+namespace {
+
+struct EvalBuffers {
+    mahcu::CompactArchiveViews turn_arch{};
+    std::uint32_t* d_cand_counts = nullptr;
+    std::uint32_t* d_ref_counts = nullptr;
+    std::int32_t* cand_ids = nullptr;
+    std::uint32_t* cand_off = nullptr;
+    std::uint8_t* cand_lc = nullptr;
+    std::int32_t* ref_ids = nullptr;
+    std::uint32_t* ref_off = nullptr;
+    std::uint8_t* ref_lc = nullptr;
+    std::uint16_t* sub_tok = nullptr;
+    std::int8_t* sub_desc = nullptr;
+    float* sub_log = nullptr;
+    int ws_games = 0;
+    int ws_acts = 0;
+};
+
+void run_eval_turn_loop(
+    mahcu::CudaBatch& batch,
+    const PolicyParams& candidate,
+    const PolicyParams& reference,
+    PolicyRunner& runner,
+    PolicyForwardWorkspace& ws_cand,
+    PolicyForwardWorkspace& ws_ref,
+    EvalBuffers& eb,
+    int games
+) {
+    mahcu::DeviceViews views = batch.device_views();
+    auto* stream = static_cast<cudaStream_t>(views.stream);
+    cuda_check(
+        cudaMemsetAsync(
+            views.ext_actions,
+            0,
+            static_cast<std::size_t>(games) * sizeof(mahcu::i32),
+            stream
+        ),
+        "eval zero ext_actions"
+    );
+
+    auto run_side = [&](const PolicyParams& pol,
+                        PolicyForwardWorkspace& ws,
+                        const std::int32_t* ids,
+                        const std::uint32_t* offs,
+                        std::uint8_t* lcs,
+                        int n_sub,
+                        int b_buck,
+                        int a_buck) {
+        if (n_sub <= 0) {
+            return;
+        }
+        if (b_buck > n_sub) {
+            cuda_check(
+                cudaMemsetAsync(lcs + n_sub, 0, static_cast<std::size_t>(b_buck - n_sub), stream),
+                "eval zero tail lc"
+            );
+        }
+        kernels::launch_eval_gather_subset(
+            eb.turn_arch.tokens,
+            eb.turn_arch.desc_i8,
+            eb.turn_arch.offsets,
+            ids,
+            offs,
+            lcs,
+            eb.sub_tok,
+            eb.sub_desc,
+            n_sub,
+            stream
+        );
+        runner.forward_ragged_bf16(
+            pol,
+            ws,
+            reinterpret_cast<const __nv_bfloat16*>(eb.sub_tok),
+            eb.sub_desc,
+            offs,
+            lcs,
+            b_buck,
+            a_buck,
+            eb.sub_log,
+            nullptr,
+            stream
+        );
+        kernels::launch_eval_argmax_scatter(
+            eb.sub_log,
+            eb.sub_desc,
+            ids,
+            offs,
+            lcs,
+            eb.turn_arch.slot,
+            views.ext_actions,
+            n_sub,
+            stream
+        );
+    };
+
+    for (int turn = 0; turn < 4096; ++turn) {
+        kernels::launch_reset_turn_stage(
+            eb.turn_arch.d_dec_cursor,
+            eb.turn_arch.d_act_cursor,
+            eb.turn_arch.d_turn_active,
+            eb.turn_arch.legal_count,
+            games,
+            stream
+        );
+        batch.encode_packet_compact_async(eb.turn_arch, stream);
+        kernels::launch_eval_partition_turn(
+            eb.turn_arch.slot,
+            eb.turn_arch.seat,
+            eb.turn_arch.legal_count,
+            eb.turn_arch.d_dec_cursor,
+            eb.cand_ids,
+            eb.cand_off,
+            eb.cand_lc,
+            eb.d_cand_counts,
+            eb.ref_ids,
+            eb.ref_off,
+            eb.ref_lc,
+            eb.d_ref_counts,
+            games,
+            stream
+        );
+
+        std::uint32_t counts[4]{0U, 0U, 0U, 0U};
+        cuda_check(
+            cudaMemcpyAsync(
+                counts,
+                eb.d_cand_counts,
+                sizeof(counts),
+                cudaMemcpyDeviceToHost,
+                stream
+            ),
+            "eval read counts"
+        );
+        cuda_check(cudaStreamSynchronize(stream), "eval sync counts");
+
+        const int n_cand = static_cast<int>(counts[0]);
+        const int a_cand = static_cast<int>(counts[1]);
+        const int n_ref = static_cast<int>(counts[2]);
+        const int a_ref = static_cast<int>(counts[3]);
+        if (n_cand == 0 && n_ref == 0) {
+            break;
+        }
+
+        // Use identical padded bucket dimensions for candidate and reference so
+        // cuBLASLt picks matching algorithms on both sides.
+        const int b_buck = next_pow2_clamped(std::max(n_cand, n_ref), 16, eb.ws_games);
+        const int a_buck = next_pow2_clamped(std::max(a_cand, a_ref), 128, eb.ws_acts);
+        run_side(candidate, ws_cand, eb.cand_ids, eb.cand_off, eb.cand_lc, n_cand, b_buck, a_buck);
+        run_side(reference, ws_ref, eb.ref_ids, eb.ref_off, eb.ref_lc, n_ref, b_buck, a_buck);
+        batch.step_cohort_async(views.ext_actions, stream);
+    }
+}
+
+}  // namespace
+
 EvalResult evaluate_paired_gpu(
     const mahcu::Tables& tables,
     const PolicyParams& candidate,
@@ -180,7 +336,6 @@ EvalResult evaluate_paired_gpu(
     const std::size_t tok_elems =
         static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
 
-    // Allocate one reusable eval staging arena across all cohorts.
     ArenaPlanner pl;
     const std::size_t o_tok =
         pl.reserve<std::uint16_t>(static_cast<std::size_t>(ws_games) * tok_elems);
@@ -192,8 +347,6 @@ EvalResult evaluate_paired_gpu(
     const std::size_t o_seat = pl.reserve<std::uint8_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_map = pl.reserve<std::int32_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_cur = pl.reserve<std::uint32_t>(8U);
-
-    // Partitioned subset buffers (candidate + reference)
     const std::size_t o_c_ids = pl.reserve<std::int32_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_c_off = pl.reserve<std::uint32_t>(static_cast<std::size_t>(ws_games));
     const std::size_t o_c_lc = pl.reserve<std::uint8_t>(static_cast<std::size_t>(ws_games));
@@ -209,30 +362,31 @@ EvalResult evaluate_paired_gpu(
     GpuArena arena(pl.total_bytes(256U));
     arena.zero_async(nullptr);
 
-    mahcu::CompactArchiveViews turn_arch{};
-    turn_arch.tokens = arena.at<std::uint16_t>(o_tok);
-    turn_arch.desc_i8 = arena.at<std::int8_t>(o_desc);
-    turn_arch.offsets = arena.at<std::uint32_t>(o_off);
-    turn_arch.legal_count = arena.at<std::uint8_t>(o_lc);
-    turn_arch.slot = arena.at<std::uint16_t>(o_slot);
-    turn_arch.seat = arena.at<std::uint8_t>(o_seat);
-    turn_arch.turn_dec_map = arena.at<std::int32_t>(o_map);
+    EvalBuffers eb{};
+    eb.ws_games = ws_games;
+    eb.ws_acts = ws_acts;
+    eb.turn_arch.tokens = arena.at<std::uint16_t>(o_tok);
+    eb.turn_arch.desc_i8 = arena.at<std::int8_t>(o_desc);
+    eb.turn_arch.offsets = arena.at<std::uint32_t>(o_off);
+    eb.turn_arch.legal_count = arena.at<std::uint8_t>(o_lc);
+    eb.turn_arch.slot = arena.at<std::uint16_t>(o_slot);
+    eb.turn_arch.seat = arena.at<std::uint8_t>(o_seat);
+    eb.turn_arch.turn_dec_map = arena.at<std::int32_t>(o_map);
     auto* cur = arena.at<std::uint32_t>(o_cur);
-    turn_arch.d_dec_cursor = cur + 0;
-    turn_arch.d_act_cursor = cur + 1;
-    turn_arch.d_turn_active = cur + 2;
-    std::uint32_t* d_cand_counts = cur + 4;  // [2]
-    std::uint32_t* d_ref_counts = cur + 6;  // [2]
-
-    auto* cand_ids = arena.at<std::int32_t>(o_c_ids);
-    auto* cand_off = arena.at<std::uint32_t>(o_c_off);
-    auto* cand_lc = arena.at<std::uint8_t>(o_c_lc);
-    auto* ref_ids = arena.at<std::int32_t>(o_r_ids);
-    auto* ref_off = arena.at<std::uint32_t>(o_r_off);
-    auto* ref_lc = arena.at<std::uint8_t>(o_r_lc);
-    auto* sub_tok = arena.at<std::uint16_t>(o_sub_tok);
-    auto* sub_desc = arena.at<std::int8_t>(o_sub_desc);
-    auto* sub_log = arena.at<float>(o_sub_log);
+    eb.turn_arch.d_dec_cursor = cur + 0;
+    eb.turn_arch.d_act_cursor = cur + 1;
+    eb.turn_arch.d_turn_active = cur + 2;
+    eb.d_cand_counts = cur + 4;
+    eb.d_ref_counts = cur + 6;
+    eb.cand_ids = arena.at<std::int32_t>(o_c_ids);
+    eb.cand_off = arena.at<std::uint32_t>(o_c_off);
+    eb.cand_lc = arena.at<std::uint8_t>(o_c_lc);
+    eb.ref_ids = arena.at<std::int32_t>(o_r_ids);
+    eb.ref_off = arena.at<std::uint32_t>(o_r_off);
+    eb.ref_lc = arena.at<std::uint8_t>(o_r_lc);
+    eb.sub_tok = arena.at<std::uint16_t>(o_sub_tok);
+    eb.sub_desc = arena.at<std::int8_t>(o_sub_desc);
+    eb.sub_log = arena.at<float>(o_sub_log);
 
     PolicyForwardWorkspace ws_cand(candidate.config(), ws_games, ws_acts, false);
     PolicyForwardWorkspace ws_ref(reference.config(), ws_games, ws_acts, false);
@@ -250,9 +404,8 @@ EvalResult evaluate_paired_gpu(
     for (int first = 0; first < blocks; first += cohort_blocks) {
         const int cb = std::min(cohort_blocks, blocks - first);
         const int games = cb * 4;
-        const int cap_acts = games * 24;
-        turn_arch.cap_dec = static_cast<std::uint32_t>(games);
-        turn_arch.cap_act = static_cast<std::uint32_t>(cap_acts);
+        eb.turn_arch.cap_dec = static_cast<std::uint32_t>(games);
+        eb.turn_arch.cap_act = static_cast<std::uint32_t>(games * 24);
 
         h_seeds.resize(static_cast<std::size_t>(games));
         for (int i = 0; i < cb; ++i) {
@@ -268,135 +421,7 @@ EvalResult evaluate_paired_gpu(
 
         mahcu::CudaBatch batch(tables, ecfg, games, 0ULL);
         batch.reset_with_host_seeds(h_seeds.data());
-        mahcu::DeviceViews views = batch.device_views();
-        auto* stream = static_cast<cudaStream_t>(views.stream);
-        cuda_check(
-            cudaMemsetAsync(
-                views.ext_actions,
-                0,
-                static_cast<std::size_t>(games) * sizeof(mahcu::i32),
-                stream
-            ),
-            "eval zero ext_actions"
-        );
-
-        for (int turn = 0; turn < 4096; ++turn) {
-            kernels::launch_reset_turn_stage(
-                turn_arch.d_dec_cursor,
-                turn_arch.d_act_cursor,
-                turn_arch.d_turn_active,
-                turn_arch.legal_count,
-                games,
-                stream
-            );
-            batch.encode_packet_compact_async(turn_arch, stream);
-            kernels::launch_eval_partition_turn(
-                turn_arch.slot,
-                turn_arch.seat,
-                turn_arch.legal_count,
-                turn_arch.d_dec_cursor,
-                cand_ids,
-                cand_off,
-                cand_lc,
-                d_cand_counts,
-                ref_ids,
-                ref_off,
-                ref_lc,
-                d_ref_counts,
-                games,
-                stream
-            );
-
-            std::uint32_t counts[4]{0U, 0U, 0U, 0U};
-            cuda_check(
-                cudaMemcpyAsync(
-                    counts,
-                    d_cand_counts,
-                    sizeof(counts),
-                    cudaMemcpyDeviceToHost,
-                    stream
-                ),
-                "eval read counts"
-            );
-            cuda_check(cudaStreamSynchronize(stream), "eval sync counts");
-
-            const int n_cand = static_cast<int>(counts[0]);
-            const int a_cand = static_cast<int>(counts[1]);
-            const int n_ref = static_cast<int>(counts[2]);
-            const int a_ref = static_cast<int>(counts[3]);
-            if (n_cand == 0 && n_ref == 0) {
-                break;
-            }
-
-            // Use the same padded bucket dimensions for the candidate and the
-            // reference, so cuBLASLt picks identical GEMM algorithms and split-K trees
-            // on both sides. When the two policies are equal, the logits are then
-            // bit-identical and the delta is exactly zero.
-            const int b_buck = next_pow2_clamped(std::max(n_cand, n_ref), 16, ws_games);
-            const int a_buck = next_pow2_clamped(std::max(a_cand, a_ref), 128, ws_acts);
-
-            auto run_side = [&](const PolicyParams& pol,
-                                PolicyForwardWorkspace& ws,
-                                const std::int32_t* ids,
-                                const std::uint32_t* offs,
-                                std::uint8_t* lcs,
-                                int n_sub) {
-                if (n_sub <= 0) {
-                    return;
-                }
-                if (b_buck > n_sub) {
-                    cuda_check(
-                        cudaMemsetAsync(
-                            lcs + n_sub,
-                            0,
-                            static_cast<std::size_t>(b_buck - n_sub),
-                            stream
-                        ),
-                        "eval zero tail lc"
-                    );
-                }
-                kernels::launch_eval_gather_subset(
-                    turn_arch.tokens,
-                    turn_arch.desc_i8,
-                    turn_arch.offsets,
-                    ids,
-                    offs,
-                    lcs,
-                    sub_tok,
-                    sub_desc,
-                    n_sub,
-                    stream
-                );
-                runner.forward_ragged_bf16(
-                    pol,
-                    ws,
-                    reinterpret_cast<const __nv_bfloat16*>(sub_tok),
-                    sub_desc,
-                    offs,
-                    lcs,
-                    b_buck,
-                    a_buck,
-                    sub_log,
-                    nullptr,
-                    stream
-                );
-                kernels::launch_eval_argmax_scatter(
-                    sub_log,
-                    sub_desc,
-                    ids,
-                    offs,
-                    lcs,
-                    turn_arch.slot,
-                    views.ext_actions,
-                    n_sub,
-                    stream
-                );
-            };
-
-            run_side(candidate, ws_cand, cand_ids, cand_off, cand_lc, n_cand);
-            run_side(reference, ws_ref, ref_ids, ref_off, ref_lc, n_ref);
-            batch.step_cohort_async(views.ext_actions, stream);
-        }
+        run_eval_turn_loop(batch, candidate, reference, runner, ws_cand, ws_ref, eb, games);
 
         h_scores.resize(static_cast<std::size_t>(games) * 4U);
         h_ranks.resize(static_cast<std::size_t>(games) * 4U);

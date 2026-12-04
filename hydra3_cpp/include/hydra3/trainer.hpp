@@ -106,15 +106,16 @@ private:
     std::uint32_t* d_step_t_ = nullptr;
 };
 
-// Single-arena training workspace that recomputes QKV and H1. It stays at or below
-// 300 MiB at B = 1024 and N_cap = 12288.
+// Single-arena training workspace that saves all encoder activations across
+// forward and backward passes with no recomputation.
 class PolicyTrainWorkspace {
 public:
     PolicyTrainWorkspace(
         const ModelConfig& cfg,
         int max_batch,
         int max_cand_rows,
-        bool enable_fp32 = false
+        bool enable_fp32 = false,
+        bool enable_fp8 = false
     );
 
     [[nodiscard]] int max_batch() const noexcept {
@@ -129,13 +130,17 @@ public:
         return bf16_arena_.bytes();
     }
 
-    // BF16 saved activations and shared scratch. Exact lifetime aliasing keeps the
-    // arena at or below 300 MiB.
+    // BF16 saved activations and shared scratch. Stage buffers alias across
+    // non-overlapping scorer and encoder backward phases.
+    __nv_bfloat16* x_pre_in = nullptr;
     std::vector<__nv_bfloat16*> x_in_blk;
     std::vector<__nv_bfloat16*> x_mid_blk;
+    std::vector<__nv_bfloat16*> ln_attn_out;
+    std::vector<__nv_bfloat16*> ln_ff_out;
     std::vector<__nv_bfloat16*> attn_o;
-    std::vector<__nv_bfloat16*>
-        qkv_saved;  // non-null for the top min(depth, 2) layers, which skip the QKV recompute
+    std::vector<__nv_bfloat16*> qkv_saved;
+    std::vector<__nv_bfloat16*> ff0_pre;
+    std::vector<__nv_bfloat16*> ff0_act;
     __nv_bfloat16* x_final = nullptr;
     __nv_bfloat16* encoded = nullptr;
     __nv_bfloat16* d_encoded = nullptr;  // aliases encoded in place after the critic backward pass
@@ -159,16 +164,14 @@ public:
     __nv_bfloat16* tile_all_buf =
         nullptr;  // [B*(34*tile_cols + 4*W + W)] live during scorer fwd+bwd
     __nv_bfloat16* d_tile_all_buf = nullptr;  // aliases dead pub_out..score_h1 during scorer bwd
-    __nv_bfloat16* buf_3d_fwd =
-        nullptr;  // aliases stage_pool AFTER x_final+encoded during encoder fwd
     __nv_bfloat16* buf_3d_a =
         nullptr;  // aliases stage_pool during encoder bwd (after norm_out bwd)
-    __nv_bfloat16* buf_3d_b = nullptr;  // aliases stage_pool during encoder bwd
     __nv_bfloat16* d_res = nullptr;  // [max(B*40, 2*N), W]
     __nv_bfloat16* d_branch = nullptr;  // [max(B*40, 2*N), W]
     __nv_bfloat16* d_aux = nullptr;  // [max(B*39, 2*N), W]
     __nv_bfloat16* d_bgrad_bf16 =
         nullptr;  // [max(F, 3*W)] scratch for cuBLASLt DGELU_BGRAD bias out
+    float* ln_bwd_partial = nullptr;  // [3 * kLnBwdMaxPartialBlocks * 128] L2 partial reductions
 
     // FP32 statistics and loss metrics, shared by the BF16 and FP32 modes.
     float *norm_in_mean = nullptr, *norm_in_rstd = nullptr;
@@ -186,6 +189,22 @@ public:
     kernels::PackedScorerGradsF32 shared_grads{};
     std::byte* shared_grads_raw = nullptr;
     std::size_t shared_grads_bytes = 0U;
+
+    // Optional FP8 saved activations and gradient scratch, allocated when
+    // enable_fp8 is true. The four per-layer E4M3 buffers alias ln_attn_out,
+    // ln_ff_out, attn_o, and ff0_act.
+    std::vector<std::uint8_t*> ln_attn_fp8;
+    std::vector<std::uint8_t*> qkv_fp8;
+    std::vector<std::uint8_t*> ln_ff_fp8;
+    std::vector<std::uint8_t*> attn_o_fp8;
+    std::vector<std::uint8_t*> ff0_act_fp8;
+    std::vector<std::int8_t*> ff0_pre_i8;
+    __nv_bfloat16* ff0_pre_scratch =
+        nullptr;  // L2-hot [B/2 * 39, F] aliasing ff0_pre[0] upper half
+    std::uint8_t* tiles_in_fp8 = nullptr;
+    std::uint8_t* fp8_grad_a = nullptr;
+    std::uint8_t* fp8_grad_res = nullptr;
+    kernels::Fp8DelayedScaleState fp8_scales{};
 
     // Optional FP32 activation buffers, allocated only when enable_fp32 is true.
     float* fx_pre_in = nullptr;
@@ -229,16 +248,25 @@ private:
 // backward pass, and the two-kernel gradient norm and AdamW step.
 class PolicyTrainer {
 public:
-    explicit PolicyTrainer(std::size_t cublas_ws_bytes = 32U * 1024U * 1024U)
-        : cublas_(cublas_ws_bytes, true) {}
+    explicit PolicyTrainer(std::size_t cublas_ws_bytes = 32U * 1024U * 1024U, bool use_fp8 = false)
+        : cublas_(cublas_ws_bytes, true), use_fp8_(use_fp8) {}
+
+    [[nodiscard]] bool use_fp8() const noexcept {
+        return use_fp8_;
+    }
+
+    void set_use_fp8(bool enabled) noexcept {
+        use_fp8_ = enabled;
+    }
 
     // Probe every forward and backward cuBLASLt plan for the fixed (batch, cand_rows)
-    // shape before graph capture.
+    // shape before graph capture. When `bc_mode` is true, critic-only plans are skipped.
     void prepare_bf16(
         const ModelConfig& cfg,
         int batch,
         int cand_rows,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        bool bc_mode = false
     );
 
     // Run the BF16 forward pass, the PPO or behaviour-cloning loss, and the full
@@ -307,7 +335,70 @@ public:
     }
 
 private:
+    void forward_bf16_impl(
+        const PolicyParams& params,
+        PolicyTrainWorkspace& ws,
+        const __nv_bfloat16* tokens_bf16,
+        const std::int8_t* desc_i8,
+        const std::uint32_t* offsets,
+        const std::uint8_t* legal_count,
+        const std::uint8_t* chosen_idx,
+        const float* target,
+        const float* old_logp,
+        const float* old_value,
+        int batch,
+        int cand_rows,
+        const PpoConfig& ppo_cfg,
+        cudaStream_t stream
+    );
+
+    void backward_bf16_impl(
+        const PolicyParams& params,
+        PolicyOptimState& optim,
+        PolicyTrainWorkspace& ws,
+        const __nv_bfloat16* tokens_bf16,
+        const std::int8_t* desc_i8,
+        const std::uint32_t* offsets,
+        const std::uint8_t* legal_count,
+        int batch,
+        int cand_rows,
+        const PpoConfig& ppo_cfg,
+        cudaStream_t stream
+    );
+
+    void forward_fp32_impl(
+        const PolicyParams& params,
+        PolicyTrainWorkspace& ws,
+        const float* tokens_fp32,
+        const std::int8_t* desc_i8,
+        const std::uint32_t* offsets,
+        const std::uint8_t* legal_count,
+        const std::uint8_t* chosen_idx,
+        const float* target,
+        const float* old_logp,
+        const float* old_value,
+        int batch,
+        int cand_rows,
+        const PpoConfig& ppo_cfg,
+        cudaStream_t stream
+    );
+
+    void backward_fp32_impl(
+        const PolicyParams& params,
+        PolicyOptimState& optim,
+        PolicyTrainWorkspace& ws,
+        const float* tokens_fp32,
+        const std::int8_t* desc_i8,
+        const std::uint32_t* offsets,
+        const std::uint8_t* legal_count,
+        int batch,
+        int cand_rows,
+        const PpoConfig& ppo_cfg,
+        cudaStream_t stream
+    );
+
     CublasLtContext cublas_;
+    bool use_fp8_ = false;
 };
 
 // Minibatch PPO and behaviour-cloning trainer with three graphed candidate buckets:
@@ -318,11 +409,18 @@ private:
 // cand_cap, falls back to the eager path.
 class GraphedMinibatchTrainer {
 public:
-    GraphedMinibatchTrainer(const ModelConfig& cfg, int batch_size = 1024, int cand_cap = 12288);
+    explicit GraphedMinibatchTrainer(
+        const ModelConfig& cfg,
+        int batch_size = 1024,
+        int cand_cap = 12288,
+        bool enable_fp8 = false
+    );
     ~GraphedMinibatchTrainer();
 
     GraphedMinibatchTrainer(const GraphedMinibatchTrainer&) = delete;
     GraphedMinibatchTrainer& operator=(const GraphedMinibatchTrainer&) = delete;
+    GraphedMinibatchTrainer(GraphedMinibatchTrainer&&) = delete;
+    GraphedMinibatchTrainer& operator=(GraphedMinibatchTrainer&&) = delete;
 
     struct EpochStats {
         int minibatches = 0;
@@ -362,9 +460,16 @@ public:
 
 private:
     void destroy_graphs() noexcept;
+    void destroy_slot(int slot_idx) noexcept;
     void ensure_perm_capacity(std::size_t count);
 
     static constexpr int kTiers = 3;
+    static constexpr int kArchiveSlots = 2;
+
+    struct ArchiveGraphSlot {
+        std::array<cudaGraphExec_t, kTiers> graphs{nullptr, nullptr, nullptr};
+        const void* cap_archive = nullptr;
+    };
 
     ModelConfig cfg_;
     int batch_size_ = 1024;
@@ -383,12 +488,13 @@ private:
     std::size_t d_perm_cap_ = 0U;
 
     cudaStream_t own_stream_ = nullptr;
-    std::array<cudaGraphExec_t, kTiers> graphs_{nullptr, nullptr, nullptr};
+    std::array<ArchiveGraphSlot, kArchiveSlots> graph_slots_{};
+    int next_evict_slot_ = 0;
     const void* cap_params_ = nullptr;
-    const void* cap_archive_ = nullptr;
     const void* cap_perm_ = nullptr;
     float cap_lr_ = -1.0f;
     bool cap_bc_ = false;
+    bool cap_fp8_ = false;
 };
 
 }  // namespace hydra3

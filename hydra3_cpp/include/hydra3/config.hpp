@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
+#include <string_view>
 
 namespace hydra3 {
 
@@ -55,7 +55,7 @@ struct ModelConfig {
         return l * per_block + 10U * w * w + 118U * w + 2U;
     }
 
-    [[nodiscard]] std::string scorer_name() const {
+    [[nodiscard]] std::string_view scorer_name() const noexcept {
         return scorer == ScorerKind::Edit ? "edit" : "plain";
     }
 };

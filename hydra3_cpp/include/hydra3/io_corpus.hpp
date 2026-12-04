@@ -118,7 +118,9 @@ void write_h3corp_from_gpu(
 );
 
 // Copy from disk to GPU through the same double-buffered pinned ring, verifying
-// CRC32C when requested.
+// CRC32C when requested. When `skip_aux_gpu` is true (behaviour cloning), seat,
+// slot, and target sections are omitted from GPU allocation and H2D upload while
+// still being hashed into the payload CRC when `verify_crc` is true.
 void read_h3corp_to_gpu(
     const std::filesystem::path& path,
     GpuArena& dst_arena,
@@ -127,7 +129,8 @@ void read_h3corp_to_gpu(
     std::vector<H3CorpGameRecord>* out_games,
     H3CorpHeader* out_header,
     cudaStream_t stream = nullptr,
-    bool verify_crc = true
+    bool verify_crc = true,
+    bool skip_aux_gpu = false
 );
 
 }  // namespace hydra3

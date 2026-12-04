@@ -750,6 +750,9 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     auto& ws = *reinterpret_cast<PacketScratch*>(
         raw_smem + static_cast<std::size_t>(warp) * sizeof(PacketScratch)
     );
+    __shared__ u32 s_cta_dec[kPacketWarpsPerBlock];
+    __shared__ u32 s_cta_act[kPacketWarpsPerBlock];
+    __shared__ u32 s_cta_lc[kPacketWarpsPerBlock];
     Phase1Buf& p1 = ws.buf.p1;
     fast::GameView& view = p1.view;
 
@@ -780,77 +783,151 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         // because `hc.hist` and `hc.cand` alias in the union.
         if (game < games) {
             const u32* hw = reinterpret_cast<const u32*>(ws.buf.p1.hc.cand);
-            const u32 flags1 = hw[fast::kFlags1];
             const u32 rpack = hw[fast::kRoundPack];
-            const u32 dmeta = hw[fast::kDiscAndMeta];
-            const int cur = static_cast<int>((flags1 >> 8U) & 3U);
-            const int rstep = static_cast<int>((rpack >> 16U) & 0xFFU);
+            bool early_done = false;
+            if constexpr (kCompactArchive) {
+                if (((rpack >> 28U) & 3U) != 0U) {
+                    if (lane < kPlayers) {
+                        view.discard_counts[lane] = 0;
+                    }
+                    if (lane == 0) {
+                        ws.kept.flags = 0U;
+                        view.terminated = 1U;
+                        view.truncated = 0U;
+                        if (archive.turn_dec_map != nullptr) {
+                            archive.turn_dec_map[game] = -1;
+                        }
+                    }
+                    early_done = true;
+                }
+            }
+            if (!early_done) {
+                const u32 flags1 = hw[fast::kFlags1];
+                const u32 dmeta = hw[fast::kDiscAndMeta];
+                const int cur = static_cast<int>((flags1 >> 8U) & 3U);
+                const int rstep = static_cast<int>((rpack >> 16U) & 0xFFU);
 
-            for (int i = lane; i < kPlayers * kMaxRiverTiles; i += 32) {
-                view.river[i] = kEmptyRiver;
-            }
+                for (int i = lane; i < kPlayers * kMaxRiverTiles; i += 32) {
+                    view.river[i] = kEmptyRiver;
+                }
 
-            const u32 hz = hw[fast::kHandZ0 + cur];
-            for (int f = lane; f < kTileTypes; f += 32) {
-                const int grp = f >= 27 ? 3 : f / 9;
-                const int idx = f - grp * 9;
-                const u32 w = hw[grp * 4 + cur];
-                view.hand[f] = static_cast<i8>((w >> static_cast<u32>(idx * 3)) & 7U);
-            }
+                const u32 hz = hw[fast::kHandZ0 + cur];
+                for (int f = lane; f < kTileTypes; f += 32) {
+                    const int grp = f >= 27 ? 3 : f / 9;
+                    const int idx = f - grp * 9;
+                    const u32 w = hw[grp * 4 + cur];
+                    view.hand[f] = static_cast<i8>((w >> static_cast<u32>(idx * 3)) & 7U);
+                }
 
-            const fast::ColdMeta& cm = loader.batch.cold[game];
-            if (lane < kPlayers) {
-                const u32 hzp = hw[fast::kHandZ0 + lane];
-                view.score[lane] = cm.score[lane];
-                view.seat_wind[lane] = cm.seat_wind[lane];
-                view.meld_counts[lane] = static_cast<i8>((hzp >> 24U) & 7U);
-                view.n_kan[lane] = static_cast<i8>((hzp >> 27U) & 7U);
-                view.discard_counts[lane] =
-                    static_cast<i8>((dmeta >> static_cast<u32>(lane * 5)) & 0x1FU);
-            }
-            if (lane < kMaxDoraIndicators) {
-                view.dora[lane] = cm.dora_indicators[lane];
-            }
-            if (lane < 3) {
-                view.red[lane] = static_cast<u8>((hz >> static_cast<u32>(21 + lane)) & 1U);
-            }
-            if (lane == 0) {
-                ws.kept.flags = static_cast<u8>(rstep);
-                view.legal[0] = hw[fast::kEnvMask0];
-                view.legal[1] = hw[fast::kEnvMask1];
-                view.legal[2] = hw[fast::kEnvMask2];
-                view.can_win_lo = hw[fast::kCanWinLo0 + cur];
-                view.can_win_hi = (hw[fast::kHiMasksAndYaku] >> static_cast<u32>(cur * 2)) & 3U;
-                view.flags0 = hw[fast::kFlags0];
-                view.honba = cm.honba;
-                view.next_deck_ix = static_cast<i32>(static_cast<i8>(rpack & 0xFFU));
-                view.cur = static_cast<i8>(cur);
-                view.dealer = static_cast<i8>((flags1 >> 10U) & 3U);
-                view.last_player = static_cast<i8>(static_cast<int>((flags1 >> 12U) & 7U) - 1);
-                view.last_draw = static_cast<i8>(static_cast<int>((flags1 >> 15U) & 0x3FU) - 1);
-                view.target = static_cast<i8>(static_cast<int>((flags1 >> 21U) & 0x3FU) - 1);
-                view.round = cm.round;
-                view.round_limit = cm.round_limit;
-                view.kyotaku = cm.kyotaku;
-                view.last_deck_ix = static_cast<i8>((rpack >> 8U) & 0xFFU);
-                view.terminated = static_cast<u8>((rpack >> 28U) & 1U);
-                view.truncated = static_cast<u8>((rpack >> 29U) & 1U);
-                view.kan_declared = static_cast<u8>((flags1 >> 28U) & 1U);
-            }
-            // All `hw` reads for this warp are done; `__syncwarp()` makes that
-            // visible before the aliasing `hc.hist` stores below.
-            __syncwarp();
-            for (int s = lane; s < kActionHistoryLength; s += 32) {
-                p1.hc.hist[s] = 0U;
+                const fast::ColdMeta& cm = loader.batch.cold[game];
+                if (lane < kPlayers) {
+                    const u32 hzp = hw[fast::kHandZ0 + lane];
+                    view.score[lane] = cm.score[lane];
+                    view.seat_wind[lane] = cm.seat_wind[lane];
+                    view.meld_counts[lane] = static_cast<i8>((hzp >> 24U) & 7U);
+                    view.n_kan[lane] = static_cast<i8>((hzp >> 27U) & 7U);
+                    view.discard_counts[lane] =
+                        static_cast<i8>((dmeta >> static_cast<u32>(lane * 5)) & 0x1FU);
+                }
+                if (lane < kMaxDoraIndicators) {
+                    view.dora[lane] = cm.dora_indicators[lane];
+                }
+                if (lane < 3) {
+                    view.red[lane] = static_cast<u8>((hz >> static_cast<u32>(21 + lane)) & 1U);
+                }
+                if (lane == 0) {
+                    ws.kept.flags = static_cast<u8>(rstep);
+                    view.legal[0] = hw[fast::kEnvMask0];
+                    view.legal[1] = hw[fast::kEnvMask1];
+                    view.legal[2] = hw[fast::kEnvMask2];
+                    view.can_win_lo = hw[fast::kCanWinLo0 + cur];
+                    view.can_win_hi = (hw[fast::kHiMasksAndYaku] >> static_cast<u32>(cur * 2)) & 3U;
+                    view.flags0 = hw[fast::kFlags0];
+                    view.honba = cm.honba;
+                    view.next_deck_ix = static_cast<i32>(static_cast<i8>(rpack & 0xFFU));
+                    view.cur = static_cast<i8>(cur);
+                    view.dealer = static_cast<i8>((flags1 >> 10U) & 3U);
+                    view.last_player = static_cast<i8>(static_cast<int>((flags1 >> 12U) & 7U) - 1);
+                    view.last_draw = static_cast<i8>(static_cast<int>((flags1 >> 15U) & 0x3FU) - 1);
+                    view.target = static_cast<i8>(static_cast<int>((flags1 >> 21U) & 0x3FU) - 1);
+                    view.round = cm.round;
+                    view.round_limit = cm.round_limit;
+                    view.kyotaku = cm.kyotaku;
+                    view.last_deck_ix = static_cast<i8>((rpack >> 8U) & 0xFFU);
+                    view.terminated = static_cast<u8>((rpack >> 28U) & 1U);
+                    view.truncated = static_cast<u8>((rpack >> 29U) & 1U);
+                    view.kan_declared = static_cast<u8>((flags1 >> 28U) & 1U);
+                }
+                // All `hw` reads for this warp are done; `__syncwarp()` makes that
+                // visible before the aliasing `hc.hist` stores below.
+                __syncwarp();
+                for (int s = lane; s < kActionHistoryLength; s += 32) {
+                    p1.hc.hist[s] = 0U;
+                }
             }
         }
         __syncthreads();
+
+        if constexpr (kCompactArchive) {
+            bool any_active = false;
+#pragma unroll
+            for (int g_off = 0; g_off < kPacketWarpsPerBlock; ++g_off) {
+                if (g_base + g_off < games && ws_all[g_off].buf.p1.view.terminated == 0U &&
+                    ws_all[g_off].buf.p1.view.truncated == 0U) {
+                    any_active = true;
+                }
+            }
+            if (!any_active) {
+                return;
+            }
+            // Batch all 8 warps' archive cursor reservations into a single
+            // CTA-level atomicAdd per counter (8x less global atomic traffic).
+            if (tid == 0) {
+                u32 n_act = 0U;
+                u32 sum_lc = 0U;
+#pragma unroll
+                for (int g_off = 0; g_off < kPacketWarpsPerBlock; ++g_off) {
+                    const int g = g_base + g_off;
+                    if (g < games && ws_all[g_off].buf.p1.view.terminated == 0U &&
+                        ws_all[g_off].buf.p1.view.truncated == 0U) {
+                        const auto& vw = ws_all[g_off].buf.p1.view;
+                        const u32 lc = static_cast<u32>(
+                            __popc(vw.legal[0]) + __popc(vw.legal[1]) + __popc(vw.legal[2])
+                        );
+                        s_cta_lc[g_off] = lc;
+                        ++n_act;
+                        sum_lc += lc;
+                    } else {
+                        s_cta_lc[g_off] = 0xFFFFFFFFU;
+                    }
+                }
+                const u32 dec_base = atomicAdd(archive.d_dec_cursor, n_act);
+                const u32 act_base = atomicAdd(archive.d_act_cursor, sum_lc);
+                if (archive.d_turn_active != nullptr) {
+                    atomicAdd(archive.d_turn_active, n_act);
+                }
+                u32 d_cur = dec_base;
+                u32 a_cur = act_base;
+#pragma unroll
+                for (int g_off = 0; g_off < kPacketWarpsPerBlock; ++g_off) {
+                    const u32 lc = s_cta_lc[g_off];
+                    if (lc != 0xFFFFFFFFU) {
+                        s_cta_dec[g_off] = d_cur++;
+                        s_cta_act[g_off] = a_cur;
+                        a_cur += lc;
+                    }
+                }
+            }
+        }
 
         if (tid < kPacketWarpsPerBlock * kPlayers * kMaxMelds) {
             const int g_off = tid & 7;
             const int m_idx = tid >> 3;
             const int g = g_base + g_off;
-            if (g < games) {
+            if (g < games &&
+                (!kCompactArchive ||
+                 (ws_all[g_off].buf.p1.view.terminated == 0U &&
+                  ws_all[g_off].buf.p1.view.truncated == 0U))) {
                 ws_all[g_off].buf.p1.view.melds[m_idx] =
                     loader.batch.melds[fast::aosoa_idx(g, kPlayers * kMaxMelds, m_idx)];
             }
@@ -1488,17 +1565,26 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     // Two passes cover all 32 face rows; each pass flushes 96 x uint4.
     if constexpr (kCompactArchive) {
         if (lane == 0) {
-            const u32 legal_cnt = static_cast<u32>(
-                __popc(ws.kept.legal[0]) + __popc(ws.kept.legal[1]) + __popc(ws.kept.legal[2])
-            );
-            const u32 dec_idx = atomicAdd(archive.d_dec_cursor, 1U);
-            const u32 act_off = atomicAdd(archive.d_act_cursor, legal_cnt);
+            u32 dec_idx = 0U;
+            u32 act_off = 0U;
+            u32 legal_cnt = 0U;
+            if constexpr (std::is_same_v<Loader, fast::FastViewLoader>) {
+                dec_idx = s_cta_dec[warp];
+                act_off = s_cta_act[warp];
+                legal_cnt = s_cta_lc[warp];
+            } else {
+                legal_cnt = static_cast<u32>(
+                    __popc(ws.kept.legal[0]) + __popc(ws.kept.legal[1]) + __popc(ws.kept.legal[2])
+                );
+                dec_idx = atomicAdd(archive.d_dec_cursor, 1U);
+                act_off = atomicAdd(archive.d_act_cursor, legal_cnt);
+                if (archive.d_turn_active != nullptr) {
+                    atomicAdd(archive.d_turn_active, 1U);
+                }
+            }
             ws.buf.p2.comp_dec_idx = dec_idx;
             ws.buf.p2.comp_act_off = act_off;
             ws.buf.p2.comp_legal_cnt = legal_cnt;
-            if (archive.d_turn_active != nullptr) {
-                atomicAdd(archive.d_turn_active, 1U);
-            }
             const bool fits =
                 (dec_idx < archive.cap_dec) && (act_off + legal_cnt <= archive.cap_act);
             if (archive.turn_dec_map != nullptr) {

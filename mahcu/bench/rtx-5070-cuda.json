@@ -1215,5 +1215,151 @@
       "hydra3_adamw_vec4_kernel": {"reg": 42, "stack": 0, "shared_bytes": 0},
       "hydra3_ragged_sample_or_argmax_f32": {"reg": 34, "stack": 0, "shared_bytes": 2560}
     }
+  },
+  "blackwell_fp8_perfmax_pass": {
+    "date": "2026-12-03",
+    "scope": "Custom sm_120a MXFP8 (kind::mxf8f6f4) fused GEMM and attention kernels for RL rollout, RL learner, and BC training (--precision bf16|fp8), with BF16 policy scorer and critic heads retained for playing-strength parity. Includes persistent K=128 forward/backward GEMMs (qkv, ff0+GELU+i8, ff1_dx+dGELU+bgrad, attn_o_dx, tiles_proj_fwd), fused residual+LayerNorm K=128/K=384 forward and backward kernels (attn_o+add+ln, ff2+add+ln, dx+ln_bwd+d_res, tiles_proj_dx), 3-stage 96 KiB BK=128 split-K dW GEMM with vectorized red.global.v2.f32.add eliminating cuBLASLt splitKreduce_kernel, MXFP8 QKV attention forward/backward with FMA ex2.approx.ftz.f32, delayed E4M3/E5M2 scaling, GPU corpus shuffle/preload for BC, and MahCu hot/packet micro-optimizations.",
+    "device": "NVIDIA GeForce RTX 5070 (GB205, sm_120a, 48 SMs, 48 MiB L2, 672 GB/s GDDR7, 319 TFLOP/s dense MXFP8 peak, 159.5 TFLOP/s dense BF16 peak, CUDA 13.5.37, driver 620.73.04)",
+    "rl_training_throughput_b1024_e1": {
+      "command": "./build/hydra3/hydra3_cpp/hydra3 bench --precision <fp8|bf16> --games 1024 --generations 5 --epochs 1 --minibatch 1024 --scorer edit --seed 20261202 --tables mahcu/assets",
+      "warmup_generations": 1,
+      "measured_generations": 5,
+      "games_per_generation": 1024,
+      "fp8": {
+        "total_decisions": 5371608,
+        "nonfinite_skips": 0,
+        "rollout_ms": 4579.67,
+        "learner_ms": 13519.36,
+        "total_ms": 18099.03,
+        "rollout_dec_per_s": 1172925,
+        "learner_dec_per_s": 397327,
+        "e2e_dec_per_s": 296790,
+        "train_ws_mib": 702.24,
+        "peak_vram_mib_with_desktop": 8384,
+        "speedup_vs_pytorch_reference": 7.08,
+        "speedup_vs_prior_cuda_bf16": 2.08
+      },
+      "bf16": {
+        "total_decisions": 5333277,
+        "nonfinite_skips": 0,
+        "rollout_ms": 8902.66,
+        "learner_ms": 24887.79,
+        "total_ms": 33790.45,
+        "rollout_dec_per_s": 599065,
+        "learner_dec_per_s": 214293,
+        "e2e_dec_per_s": 157834,
+        "train_ws_mib": 678.49,
+        "peak_vram_mib_with_desktop": 8399,
+        "speedup_vs_pytorch_reference": 3.76,
+        "speedup_vs_prior_cuda_bf16": 1.11
+      }
+    },
+    "bc_training_throughput_d8_b1024_e5": {
+      "model": "depth=8, width=128, heads=4, ff=384, scorer=edit (1,585,154 params)",
+      "epochs": 5,
+      "minibatch": 1024,
+      "total_decisions": 2713765,
+      "nonfinite_skips": 0,
+      "fp8": {
+        "total_ms": 12944.52,
+        "e2e_dec_per_s": 209646,
+        "ce_loss": 2.048496,
+        "entropy": 2.048435,
+        "speedup_vs_bf16": 1.90
+      },
+      "bf16": {
+        "total_ms": 24574.82,
+        "e2e_dec_per_s": 110429,
+        "ce_loss": 2.048482,
+        "entropy": 2.048424
+      }
+    },
+    "mahcu_standalone": {
+      "rules_8192_x_1024": {"decisions_per_s": 384371984, "steps_per_s": 46920.4, "elapsed_s": 0.022},
+      "rules_524288_x_1024": {"decisions_per_s": 2053261455, "steps_per_s": 3916.3, "elapsed_s": 0.261},
+      "packet_8192_x_512": {"decisions_per_s": 40345773, "steps_per_s": 4925.0, "elapsed_s": 0.104}
+    },
+    "paired_placement_gate_16384_hanchan_fp8": {
+      "protocol": "Four matched seeds (20261202..20261205), 6 PPO generations each in --precision fp8 (nonfinite_skips=0 across all 24 generations), evaluated in BF16 deterministic mode on 4 x 1,024 duplicate-wall blocks (16,384 completed hanchan per opponent; lower rank is better).",
+      "vs_torch_g1_4x1024_blocks": {
+        "fp8_seed_mean_ranks": [1.170898, 1.070557, 1.104980, 1.062988],
+        "fp8_mean": 1.102356,
+        "pytorch_mean": 1.137329,
+        "bf16_mean": 1.127869,
+        "contrast_fp8_minus_pytorch": -0.034973,
+        "contrast_fp8_minus_bf16": -0.025513,
+        "pass": true
+      },
+      "vs_torch_g6_4x1024_blocks": {
+        "fp8_seed_mean_ranks": [3.049316, 2.519531, 2.575195, 2.718994],
+        "fp8_mean": 2.715759,
+        "bf16_matched_4seed_ranks": [2.714844, 2.846680, 2.924805, 2.676758],
+        "bf16_matched_4seed_mean": 2.790772,
+        "contrast_fp8_minus_bf16": -0.075013,
+        "pass": true
+      },
+      "single_minibatch_fp8_vs_fp32_grad_cosine": {
+        "depth4_b64": {"global_cos": 0.999985, "min_cos": 0.999437, "nonfinite": 0},
+        "depth4_b1024": {"global_cos": 0.999992, "min_cos": 0.994529, "nonfinite": 0},
+        "depth8_b64": {"global_cos": 0.999999, "nonfinite": 0},
+        "depth8_b1024": {"global_cos": 1.0, "nonfinite": 0}
+      }
+    },
+    "nsys_and_analytical_sol": {
+      "note": "Nsight Compute hardware counters return ERR_NVGPUCTRPERM without root; per-kernel effective TFLOP/s and L2/DRAM bandwidth are computed analytically from nsys median kernel durations using exact chunked token counts (T_train=19,968 with enc_chunks=2, T_rollout=39,936, T_tiles=34,816). Because width=128, ff=384 has low arithmetic intensity (42-192 FLOP/byte vs the 475 FLOP/byte DRAM MXFP8 ridge), fused kernels are L2-bandwidth-bound and sustain 1.07x-2.57x nominal 672 GB/s GDDR7 DRAM bandwidth.",
+      "bc_fp8_1epoch_gpu_active_pct": 96.4,
+      "bc_fp8_1epoch_kernel_sum_ms": 2496.26,
+      "rl_fp8_2gen_kernel_sum_ms": 7538.37,
+      "sustained_tflops_rl_learner_d4": 73.1,
+      "sustained_tflops_bc_d8": 73.0,
+      "hot_kernels": {
+        "mxfp8_dw_splitk_384x128_train": {"median_us": 12.75, "tflops": 154.0, "mxfp8_pct": 48.3, "eff_bw_gb_s": 817, "dram_pct": 121.6},
+        "mxfp8_dw_splitk_128x128_train": {"median_us": 7.20, "tflops": 90.9, "mxfp8_pct": 28.5, "eff_bw_gb_s": 719, "dram_pct": 107.0},
+        "mxfp8_dw_splitk_tiles_384x128": {"median_us": 19.30, "tflops": 177.3, "mxfp8_pct": 55.6, "eff_bw_gb_s": 934, "dram_pct": 139.0},
+        "mxfp8_qkv_fwd_train": {"median_us": 13.06, "tflops": 150.3, "mxfp8_pct": 47.1, "eff_bw_gb_s": 787, "dram_pct": 117.1},
+        "mxfp8_ff0_fwd_gelu_i8_train": {"median_us": 19.87, "tflops": 98.8, "mxfp8_pct": 31.0, "eff_bw_gb_s": 903, "dram_pct": 134.4},
+        "mxfp8_ff1_dx_dgelu_bgrad_train": {"median_us": 20.54, "tflops": 95.6, "mxfp8_pct": 30.0, "eff_bw_gb_s": 873, "dram_pct": 130.0},
+        "mxfp8_attn_o_fwd_add_ln_train": {"median_us": 10.02, "tflops": 65.3, "mxfp8_pct": 20.5, "eff_bw_gb_s": 1548, "dram_pct": 230.4},
+        "mxfp8_attn_o_fwd_add_ln_rollout": {"median_us": 17.76, "tflops": 73.7, "mxfp8_pct": 23.1, "eff_bw_gb_s": 1728, "dram_pct": 257.1},
+        "mxfp8_ff2_fwd_add_ln_train": {"median_us": 18.78, "tflops": 104.5, "mxfp8_pct": 32.8, "eff_bw_gb_s": 1100, "dram_pct": 163.7},
+        "mxfp8_ff2_fwd_add_ln_rollout": {"median_us": 31.71, "tflops": 123.8, "mxfp8_pct": 38.8, "eff_bw_gb_s": 1291, "dram_pct": 192.1},
+        "mxfp8_dx_ln_bwd_train": {"median_us": 22.05, "tflops": 89.0, "mxfp8_pct": 27.9, "eff_bw_gb_s": 1169, "dram_pct": 173.9},
+        "mxfp8_attn_o_dx_train": {"median_us": 5.98, "tflops": 109.4, "mxfp8_pct": 34.3, "eff_bw_gb_s": 1285, "dram_pct": 191.2},
+        "mxfp8_tiles_proj_fwd": {"median_us": 21.76, "tflops": 157.3, "mxfp8_pct": 49.3, "eff_bw_gb_s": 1436, "dram_pct": 213.7},
+        "mxfp8_tiles_proj_dx": {"median_us": 19.23, "tflops": 178.0, "mxfp8_pct": 55.8, "eff_bw_gb_s": 1161, "dram_pct": 172.8},
+        "attn_fwd_qkv_fp8_d32_h4_train": {"median_us": 9.73, "tflops": 41.0, "mxfp8_pct": 12.8, "eff_bw_gb_s": 1084, "dram_pct": 161.2},
+        "attn_bwd_qkv_fp8_d32_h4_train": {"median_us": 28.29, "tflops": 35.2, "mxfp8_pct": 11.0, "eff_bw_gb_s": 915, "dram_pct": 136.1}
+      }
+    },
+    "kernel_resource_usage_sm120a": {
+      "mxfp8_dw_splitk_kernel": {"reg": 126, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 98304},
+      "mxfp8_k128_persistent_bias_fp8": {"reg": 126, "stack": 0, "shared_bytes": 50176},
+      "mxfp8_k128_persistent_gelu_i8": {"reg": 128, "stack": 0, "shared_bytes": 50176},
+      "mxfp8_k128_persistent_dgelu_bgrad": {"reg": 128, "stack": 0, "shared_bytes": 50176},
+      "mxfp8_k128_bf16_persistent": {"reg": 120, "stack": 0, "shared_bytes": 50176},
+      "mxfp8_n128_persist_add_ln_fp8": {"reg": 128, "stack": 0, "shared_bytes": 34816},
+      "mxfp8_n128_k384_add_ln_fp8": {"reg": 178, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 66560},
+      "mxfp8_n128_k384_add_ln_bf16": {"reg": 168, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 66560},
+      "mxfp8_n128_k384_dx_ln_bwd_e5m2": {"reg": 241, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 66560},
+      "mxfp8_n128_k384_dx_ln_bwd_bf16": {"reg": 222, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 66560},
+      "mxfp8_n128_k384_dx_bf16": {"reg": 104, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 66560},
+      "attn_fwd_qkv_fp8_d32_h4": {"reg": 40, "stack": 0, "shared_bytes": 4096},
+      "attn_bwd_qkv_fp8_d32_h4": {"reg": 80, "stack": 0, "shared_bytes": 7680},
+      "bf16_to_fp8_e5m2_delayed_vec16": {"reg": 33, "stack": 0, "shared_bytes": 0},
+      "gelu_bf16_to_fp8_delayed_vec16": {"reg": 40, "stack": 0, "shared_bytes": 0},
+      "quantize_fp8_weights": {"reg": 40, "stack": 0, "shared_bytes": 2116},
+      "fp8_update_delayed_scales": {"reg": 40, "stack": 0, "shared_bytes": 0},
+      "mahcu_self_play_hot_kernel": {"reg": 48, "stack": 0, "shared_bytes": 5120},
+      "mahcu_packet_warp_compact_kernel": {"reg": 48, "stack": 0, "shared_bytes": 18400}
+    },
+    "verification_gates": {
+      "ctest": "12/12 passed (including mahcu_zero_spill and hydra3_nn_zero_spill)",
+      "warnings": "0 host and CUDA warnings (-Werror)",
+      "cppcheck": "0 findings",
+      "clang_tidy": "0 diagnostics",
+      "compute_sanitizer_memcheck": "0 errors (FP8 bench, BF16 bench, eval, mahcu_cuda_parity)",
+      "compute_sanitizer_racecheck": "0 hazards (0 errors, 0 warnings)",
+      "compute_sanitizer_synccheck": "0 errors"
+    }
   }
 }

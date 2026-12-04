@@ -1,0 +1,743 @@
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+#include "detail/model_debug.hpp"
+#include "hydra3/model.hpp"
+
+namespace hydra3 {
+
+void PolicyRunner::forward_ragged_fp32(
+    const PolicyParams& params,
+    PolicyForwardWorkspace& ws,
+    const float* tokens_fp32,
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    int batch,
+    int cand_rows,
+    float* out_logits_f32,
+    float* out_values_f32,
+    cudaStream_t stream,
+    ForwardDebugCapture* debug
+) {
+    if (batch <= 0) {
+        return;
+    }
+    if (ws.fx_a == nullptr) {
+        throw std::runtime_error("PolicyForwardWorkspace was constructed without enable_fp32=true");
+    }
+    if (batch > ws.max_batch() || cand_rows > ws.max_cand_rows()) {
+        throw std::invalid_argument("PolicyRunner::forward_ragged_fp32 exceeds workspace capacity");
+    }
+    const ModelConfig& cfg = params.config();
+    const PolicyParamIds& ids = params.ids();
+    const int BS = batch * kTokenCount;
+    const int W = cfg.width;
+    const int F = cfg.ff;
+    const bool is_edit = (cfg.scorer == ScorerKind::Edit);
+
+    cublas_.linear_fp32(
+        BS,
+        W,
+        kTokenWidth,
+        tokens_fp32,
+        params.fp32(ids.features_w),
+        params.fp32(ids.features_b),
+        ws.fx_b,
+        GemmEpilogue::Bias,
+        nullptr,
+        stream
+    );
+    kernels::launch_add_role_ln_fwd_fp32(
+        ws.fx_b,
+        params.role_table_fp32(),
+        params.fp32(ids.norm_in_w),
+        params.fp32(ids.norm_in_b),
+        nullptr,
+        ws.fx_a,
+        nullptr,
+        nullptr,
+        batch,
+        kTokenCount,
+        W,
+        stream
+    );
+    if (debug != nullptr) {
+        detail::download_f32(
+            ws.fx_a,
+            static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+            debug->x_in,
+            stream
+        );
+        debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
+    }
+
+    kernels::launch_ln_fwd_fp32(
+        ws.fx_a,
+        params.fp32(ids.blocks[0].norm_attn_w),
+        params.fp32(ids.blocks[0].norm_attn_b),
+        ws.fln_buf,
+        nullptr,
+        nullptr,
+        BS,
+        W,
+        stream
+    );
+    for (int l = 0; l < cfg.depth; ++l) {
+        const auto& b = ids.blocks[static_cast<std::size_t>(l)];
+        cublas_.linear_fp32(
+            BS,
+            3 * W,
+            W,
+            ws.fln_buf,
+            params.fp32(b.qkv_w),
+            params.fp32(b.qkv_b),
+            ws.fqkv,
+            GemmEpilogue::Bias,
+            nullptr,
+            stream
+        );
+        kernels::launch_attn_fwd_qkv_fp32(
+            ws.fqkv,
+            ws.fattn_o,
+            nullptr,
+            batch,
+            kTokenCount,
+            cfg.heads,
+            cfg.head_dim(),
+            stream
+        );
+        cublas_.linear_fp32(
+            BS,
+            W,
+            W,
+            ws.fattn_o,
+            params.fp32(b.attn_out_w),
+            params.fp32(b.attn_out_b),
+            ws.fx_b,
+            GemmEpilogue::Bias,
+            nullptr,
+            stream
+        );
+        kernels::launch_add_ln_fwd_fp32(
+            ws.fx_a,
+            ws.fx_b,
+            ws.fx_a,
+            params.fp32(b.norm_ff_w),
+            params.fp32(b.norm_ff_b),
+            ws.fln_buf,
+            nullptr,
+            nullptr,
+            BS,
+            W,
+            stream
+        );
+        cublas_.linear_fp32(
+            BS,
+            F,
+            W,
+            ws.fln_buf,
+            params.fp32(b.ff0_w),
+            params.fp32(b.ff0_b),
+            ws.fff_h1,
+            GemmEpilogue::GeluBias,
+            nullptr,
+            stream
+        );
+        cublas_.linear_fp32(
+            BS,
+            W,
+            F,
+            ws.fff_h1,
+            params.fp32(b.ff2_w),
+            params.fp32(b.ff2_b),
+            ws.fx_b,
+            GemmEpilogue::Bias,
+            nullptr,
+            stream
+        );
+        if (l + 1 < cfg.depth) {
+            const auto& nb = ids.blocks[static_cast<std::size_t>(l + 1)];
+            kernels::launch_add_ln_fwd_fp32(
+                ws.fx_a,
+                ws.fx_b,
+                ws.fx_a,
+                params.fp32(nb.norm_attn_w),
+                params.fp32(nb.norm_attn_b),
+                ws.fln_buf,
+                nullptr,
+                nullptr,
+                BS,
+                W,
+                stream
+            );
+        } else {
+            kernels::launch_add_ln_fwd_fp32(
+                ws.fx_a,
+                ws.fx_b,
+                ws.fx_a,
+                params.fp32(ids.norm_out_w),
+                params.fp32(ids.norm_out_b),
+                ws.fencoded,
+                nullptr,
+                nullptr,
+                BS,
+                W,
+                stream
+            );
+        }
+        if (debug != nullptr) {
+            detail::download_f32(
+                ws.fx_a,
+                static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+                debug->block_out[static_cast<std::size_t>(l)],
+                stream
+            );
+        }
+    }
+    if (debug != nullptr) {
+        detail::download_f32(
+            ws.fencoded,
+            static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+            debug->encoded,
+            stream
+        );
+    }
+
+    if (out_values_f32 != nullptr) {
+        kernels::launch_gather_pair_ln_fwd_fp32(
+            ws.fencoded,
+            params.fp32(ids.critic_ln_w),
+            params.fp32(ids.critic_ln_b),
+            ws.fcritic_ln,
+            nullptr,
+            nullptr,
+            batch,
+            kTokenCount,
+            kMatchToken,
+            kSelfSeatToken,
+            W,
+            stream
+        );
+        cublas_.linear_fp32(
+            batch,
+            W,
+            2 * W,
+            ws.fcritic_ln,
+            params.fp32(ids.critic1_w),
+            params.fp32(ids.critic1_b),
+            ws.fcritic_h1,
+            GemmEpilogue::GeluBias,
+            nullptr,
+            stream
+        );
+        kernels::launch_dot1_bias_fp32(
+            ws.fcritic_h1,
+            params.fp32(ids.critic3_w),
+            params.fp32(ids.critic3_b),
+            out_values_f32,
+            batch,
+            W,
+            stream
+        );
+    }
+
+    if (cand_rows <= 0 || out_logits_f32 == nullptr) {
+        return;
+    }
+
+    kernels::launch_extract_tiles_and_seats_fp32(
+        ws.fencoded,
+        ws.ftiles_in,
+        ws.fseats_in,
+        batch,
+        W,
+        stream
+    );
+    kernels::launch_gather_pair_fp32(
+        ws.fencoded,
+        ws.fglobal_in,
+        batch,
+        kTokenCount,
+        kMatchToken,
+        kSelfSeatToken,
+        W,
+        stream
+    );
+
+    const auto& pk = params.packed_fp32();
+    const int tile_cols = is_edit ? (3 * W) : (2 * W);
+    cublas_.linear_fp32(
+        batch * kTileFaces,
+        tile_cols,
+        W,
+        ws.ftiles_in,
+        pk.w_tile_all,
+        nullptr,
+        ws.ftile_all,
+        GemmEpilogue::Default,
+        nullptr,
+        stream
+    );
+    cublas_.linear_fp32(
+        batch * kSeatTokens,
+        W,
+        W,
+        ws.fseats_in,
+        pk.w_seat,
+        nullptr,
+        ws.fseat_proj,
+        GemmEpilogue::Default,
+        nullptr,
+        stream
+    );
+    cublas_.linear_fp32(
+        batch,
+        W,
+        2 * W,
+        ws.fglobal_in,
+        pk.w_global,
+        params.fp32(ids.desc_p0_b),
+        ws.fglobal_term,
+        GemmEpilogue::Bias,
+        nullptr,
+        stream
+    );
+
+    kernels::launch_fused_desc_edit_fwd_fp32(
+        desc_i8,
+        offsets,
+        legal_count,
+        tokens_fp32,
+        pk.kind_table,
+        ws.fseat_proj,
+        pk.null_seat_proj,
+        ws.ftile_all,
+        pk.null_prim,
+        ws.fglobal_term,
+        pk.w_scal_t,
+        pk.w_count,
+        pk.w_red,
+        is_edit ? params.fp32(ids.edit0_b) : nullptr,
+        nullptr,
+        ws.fdesc_hid,
+        ws.fdelta_hid,
+        is_edit,
+        batch,
+        W,
+        stream
+    );
+
+    cublas_.linear_fp32(
+        cand_rows,
+        W,
+        W,
+        ws.fdesc_hid,
+        params.fp32(ids.desc_p2_w),
+        params.fp32(ids.desc_p2_b),
+        ws.fpub_out,
+        GemmEpilogue::Bias,
+        nullptr,
+        stream
+    );
+    if (debug != nullptr) {
+        detail::download_f32(
+            ws.fpub_out,
+            static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
+            debug->public_out,
+            stream
+        );
+    }
+
+    const float* rep = ws.fpub_out;
+    if (is_edit) {
+        cublas_.linear_fp32(
+            cand_rows,
+            W,
+            W,
+            ws.fdelta_hid,
+            params.fp32(ids.edit2_w),
+            nullptr,
+            ws.fpriv_out,
+            GemmEpilogue::Default,
+            nullptr,
+            stream
+        );
+        kernels::launch_cat2_ln_fwd_fp32(
+            ws.fpriv_out,
+            ws.fpub_out,
+            params.fp32(ids.fuse_ln_w),
+            params.fp32(ids.fuse_ln_b),
+            ws.ffuse_ln,
+            nullptr,
+            nullptr,
+            cand_rows,
+            W,
+            stream
+        );
+        cublas_.linear_fp32(
+            cand_rows,
+            W,
+            2 * W,
+            ws.ffuse_ln,
+            params.fp32(ids.fuse1_w),
+            params.fp32(ids.fuse1_b),
+            ws.ffuse_h1,
+            GemmEpilogue::GeluBias,
+            nullptr,
+            stream
+        );
+        cublas_.linear_fp32(
+            cand_rows,
+            W,
+            W,
+            ws.ffuse_h1,
+            params.fp32(ids.fuse3_w),
+            params.fp32(ids.fuse3_b),
+            ws.ffuse_out,
+            GemmEpilogue::Bias,
+            nullptr,
+            stream
+        );
+        rep = ws.ffuse_out;
+        if (debug != nullptr) {
+            detail::download_f32(
+                ws.fpriv_out,
+                static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
+                debug->private_out,
+                stream
+            );
+            detail::download_f32(
+                ws.ffuse_out,
+                static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
+                debug->fused_out,
+                stream
+            );
+        }
+    }
+
+    kernels::launch_ln_fwd_fp32(
+        rep,
+        params.fp32(ids.score_ln_w),
+        params.fp32(ids.score_ln_b),
+        ws.fscore_ln,
+        nullptr,
+        nullptr,
+        cand_rows,
+        W,
+        stream
+    );
+    cublas_.linear_fp32(
+        cand_rows,
+        W,
+        W,
+        ws.fscore_ln,
+        params.fp32(ids.score1_w),
+        params.fp32(ids.score1_b),
+        ws.fscore_h1,
+        GemmEpilogue::GeluBias,
+        nullptr,
+        stream
+    );
+    kernels::launch_dot1_bias_fp32(
+        ws.fscore_h1,
+        params.fp32(ids.score3_w),
+        params.fp32(ids.score3_b),
+        out_logits_f32,
+        cand_rows,
+        W,
+        stream
+    );
+}
+
+// Rollout collector built on CUDA Graphs.
+
+GraphedRolloutCollector::GraphedRolloutCollector(
+    const ModelConfig& cfg,
+    int games,
+    int max_turn_acts_per_game
+)
+    : cfg_(cfg),
+      games_(games),
+      max_turn_acts_per_game_(max_turn_acts_per_game),
+      max_turn_acts_(games * max_turn_acts_per_game),
+      ws_(cfg, games, games * max_turn_acts_per_game, false) {
+    tier_games_[0] = games_;
+    tier_games_[1] = games_;
+    tier_games_[2] = std::max((games_ * 7) / 8, 1);
+    tier_games_[3] = std::max((games_ * 3) / 4, 1);
+    tier_games_[4] = std::max((games_ * 5) / 8, 1);
+    tier_games_[5] = std::max(games_ / 2, 1);
+    tier_games_[6] = std::max((games_ * 3) / 8, 1);
+    tier_games_[7] = std::max(games_ / 4, 1);
+    tier_games_[8] = std::max((games_ * 3) / 16, 1);
+    tier_games_[9] = std::max(games_ / 8, 1);
+    tier_games_[10] = std::max(games_ / 16, 1);
+    tier_games_[11] = std::max(games_ / 32, 1);
+    // Tier 0 covers synchronized turn-0 opening discards (up to 14/game).
+    // Once the lanes desynchronize after turn 32, the mean is about 7.8 to 8.5
+    // actions per game. At 512 lanes or more, 10.5 actions per game (10,752 at
+    // G = 1024, rounded up to a multiple of 256) is more than 11 standard
+    // deviations above the mean.
+    tier_acts_[0] = tier_games_[0] * max_turn_acts_per_game_;
+    for (int t = 1; t < kGraphTiers; ++t) {
+        const int tg = tier_games_[t];
+        int ta = tg * max_turn_acts_per_game_;
+        if (tg >= 512) {
+            ta = std::min(ta, ((tg * 11 + 255) / 256) * 256);
+        } else if (tg >= 256) {
+            ta = std::min(ta, tg * std::min(max_turn_acts_per_game_, 12));
+        }
+        tier_acts_[t] = ta;
+    }
+    const auto G = static_cast<std::size_t>(games_);
+    const auto N = static_cast<std::size_t>(max_turn_acts_);
+    const std::size_t tok_elems =
+        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
+
+    ArenaPlanner p;
+    const std::size_t o_tok = p.reserve<std::uint16_t>(G * tok_elems);
+    const std::size_t o_desc = p.reserve<std::int8_t>(N * static_cast<std::size_t>(kActionWidth));
+    const std::size_t o_off = p.reserve<std::uint32_t>(G);
+    const std::size_t o_lc = p.reserve<std::uint8_t>(G);
+    const std::size_t o_slot = p.reserve<std::uint16_t>(G);
+    const std::size_t o_seat = p.reserve<std::uint8_t>(G);
+    const std::size_t o_rid = p.reserve<std::uint8_t>(G);
+    const std::size_t o_sflg = p.reserve<std::uint8_t>(G);
+    const std::size_t o_mro = p.reserve<std::uint8_t>(G);
+    const std::size_t o_map = p.reserve<std::int32_t>(G);
+    const std::size_t o_cur = p.reserve<std::uint32_t>(4U);  // dec, act, active, step_counter
+    const std::size_t o_seed = p.reserve<std::uint64_t>(1U);
+    const std::size_t o_log = p.reserve<float>(N);
+    const std::size_t o_val = p.reserve<float>(G);
+    const std::size_t o_ch = p.reserve<std::uint8_t>(G);
+    const std::size_t o_olp = p.reserve<float>(G);
+    const std::size_t o_oval = p.reserve<float>(G);
+
+    stage_arena_.allocate(p.total_bytes(256U));
+    stage_arena_.zero_async(nullptr);
+
+    turn_arch_.tokens = stage_arena_.at<std::uint16_t>(o_tok);
+    turn_arch_.desc_i8 = stage_arena_.at<std::int8_t>(o_desc);
+    turn_arch_.offsets = stage_arena_.at<std::uint32_t>(o_off);
+    turn_arch_.legal_count = stage_arena_.at<std::uint8_t>(o_lc);
+    turn_arch_.slot = stage_arena_.at<std::uint16_t>(o_slot);
+    turn_arch_.seat = stage_arena_.at<std::uint8_t>(o_seat);
+    turn_arch_.round_id = stage_arena_.at<std::uint8_t>(o_rid);
+    turn_arch_.step_flags = stage_arena_.at<std::uint8_t>(o_sflg);
+    turn_arch_.max_readout = stage_arena_.at<std::uint8_t>(o_mro);
+    turn_arch_.turn_dec_map = stage_arena_.at<std::int32_t>(o_map);
+    auto* cursors = stage_arena_.at<std::uint32_t>(o_cur);
+    turn_arch_.d_dec_cursor = cursors + 0;
+    turn_arch_.d_act_cursor = cursors + 1;
+    turn_arch_.d_turn_active = nullptr;  // d_dec_cursor tracks active count without extra atomics
+    d_step_counter_ = cursors + 3;
+    d_rng_seed_ = stage_arena_.at<std::uint64_t>(o_seed);
+    turn_arch_.cap_dec = static_cast<std::uint32_t>(games_);
+    turn_arch_.cap_act = static_cast<std::uint32_t>(max_turn_acts_);
+
+    turn_logits_ = stage_arena_.at<float>(o_log);
+    turn_values_ = stage_arena_.at<float>(o_val);
+    turn_chosen_ = stage_arena_.at<std::uint8_t>(o_ch);
+    turn_old_logp_ = stage_arena_.at<float>(o_olp);
+    turn_old_value_ = stage_arena_.at<float>(o_oval);
+
+    turn_src_.tokens = turn_arch_.tokens;
+    turn_src_.desc_i8 = turn_arch_.desc_i8;
+    turn_src_.offsets = turn_arch_.offsets;
+    turn_src_.legal_count = turn_arch_.legal_count;
+    turn_src_.slot = turn_arch_.slot;
+    turn_src_.seat = turn_arch_.seat;
+    turn_src_.round_id = turn_arch_.round_id;
+    turn_src_.step_flags = turn_arch_.step_flags;
+    turn_src_.max_readout = turn_arch_.max_readout;
+    turn_src_.chosen_idx = turn_chosen_;
+    turn_src_.old_logp = turn_old_logp_;
+    turn_src_.old_value = turn_old_value_;
+    turn_src_.d_dec_count = turn_arch_.d_dec_cursor;
+    turn_src_.d_act_count = turn_arch_.d_act_cursor;
+}
+
+GraphedRolloutCollector::~GraphedRolloutCollector() {
+    destroy_graph();
+}
+
+void GraphedRolloutCollector::destroy_graph() noexcept {
+    for (int t = 0; t < kGraphTiers; ++t) {
+        if (graph_exec_[t] != nullptr) {
+            (void)cudaGraphExecDestroy(graph_exec_[t]);
+            graph_exec_[t] = nullptr;
+        }
+    }
+    cap_batch_ = nullptr;
+    cap_params_ = nullptr;
+    cap_archive_ = nullptr;
+}
+
+GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
+    mahcu::CudaBatch& batch,
+    const PolicyParams& params,
+    PolicyRunner& runner,
+    std::uint64_t rng_seed,
+    bool greedy,
+    const kernels::EpisodeAppendViews* archive
+) {
+    if (batch.games() != games_) {
+        throw std::invalid_argument("GraphedRolloutCollector::collect_cohort games mismatch");
+    }
+    mahcu::DeviceViews views = batch.device_views();
+    auto stream = static_cast<cudaStream_t>(views.stream);
+
+    // Pre-probe all cuBLASLt plans for every graph tier outside capture.
+    for (int t = 0; t < kGraphTiers; ++t) {
+        runner.prepare_bf16(cfg_, tier_games_[t], tier_acts_[t], stream);
+    }
+
+    const void* arch_ptr =
+        (archive != nullptr) ? static_cast<const void*>(archive->tokens) : nullptr;
+    if (graph_exec_[0] == nullptr || cap_batch_ != &batch || cap_params_ != params.bf16_base() ||
+        cap_archive_ != arch_ptr || cap_greedy_ != greedy || cap_fp8_ != runner.use_fp8()) {
+        destroy_graph();
+        for (int t = 0; t < kGraphTiers; ++t) {
+            const int tg = tier_games_[t];
+            const int ta = tier_acts_[t];
+            mahcu::CompactArchiveViews tier_arch = turn_arch_;
+            tier_arch.cap_dec = static_cast<std::uint32_t>(tg);
+            tier_arch.cap_act = static_cast<std::uint32_t>(ta);
+
+            cudaGraph_t graph = nullptr;
+            cuda_check(
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                "rollout begin capture"
+            );
+
+            kernels::launch_reset_turn_stage(
+                tier_arch.d_dec_cursor,
+                tier_arch.d_act_cursor,
+                tier_arch.d_turn_active,
+                tier_arch.legal_count,
+                tg,
+                stream
+            );
+            batch.encode_packet_compact_async(tier_arch, stream);
+            runner.forward_ragged_bf16(
+                params,
+                ws_,
+                reinterpret_cast<const __nv_bfloat16*>(tier_arch.tokens),
+                tier_arch.desc_i8,
+                tier_arch.offsets,
+                tier_arch.legal_count,
+                tg,
+                ta,
+                turn_logits_,
+                (archive != nullptr) ? turn_values_ : nullptr,
+                stream
+            );
+            kernels::launch_ragged_sample_or_argmax_f32(
+                turn_logits_,
+                (archive != nullptr) ? turn_values_ : nullptr,
+                tier_arch.desc_i8,
+                tier_arch.offsets,
+                tier_arch.legal_count,
+                tier_arch.turn_dec_map,
+                views.ext_actions,
+                (archive != nullptr) ? turn_chosen_ : nullptr,
+                (archive != nullptr) ? turn_old_logp_ : nullptr,
+                (archive != nullptr) ? turn_old_value_ : nullptr,
+                d_rng_seed_,
+                d_step_counter_,
+                greedy,
+                games_,
+                stream
+            );
+            if (archive != nullptr) {
+                kernels::launch_append_turn_to_archive(turn_src_, *archive, tg, ta, stream);
+            }
+            batch.step_cohort_async(views.ext_actions, stream);
+
+            cuda_check(cudaStreamEndCapture(stream, &graph), "rollout end capture");
+            cuda_check(
+                cudaGraphInstantiate(&graph_exec_[t], graph, 0),
+                "rollout instantiate graph"
+            );
+            (void)cudaGraphDestroy(graph);
+        }
+        cap_batch_ = &batch;
+        cap_params_ = params.bf16_base();
+        cap_archive_ = arch_ptr;
+        cap_greedy_ = greedy;
+        cap_fp8_ = runner.use_fp8();
+    }
+
+    cuda_check(
+        cudaMemcpyAsync(d_rng_seed_, &rng_seed, sizeof(rng_seed), cudaMemcpyHostToDevice, stream),
+        "upload rollout rng seed"
+    );
+    cuda_check(
+        cudaMemsetAsync(d_step_counter_, 0, sizeof(std::uint32_t), stream),
+        "zero rollout step counter"
+    );
+    cuda_check(cudaStreamSynchronize(stream), "pre-rollout sync");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::uint32_t h_active = static_cast<std::uint32_t>(games_);
+    int turns = 0;
+    constexpr int kChunk = 32;
+    constexpr int kMaxTurns = 4096;
+
+    while (h_active > 0U && turns < kMaxTurns) {
+        // Active count is strictly non-increasing in kCohort mode, so shrinking tiers is exact.
+        int tier = (turns == 0) ? 0 : 1;
+        for (int t = kGraphTiers - 1; t >= 2; --t) {
+            if (static_cast<int>(h_active) <= tier_games_[t]) {
+                tier = t;
+                break;
+            }
+        }
+        const int chunk =
+            (turns == 0) ? 8 : ((tier >= 8) ? 8 : ((tier >= 5 || turns >= 768) ? 16 : kChunk));
+        for (int r = 0; r < chunk; ++r) {
+            cuda_check(cudaGraphLaunch(graph_exec_[tier], stream), "rollout graph launch");
+        }
+        turns += chunk;
+        cuda_check(
+            cudaMemcpyAsync(
+                &h_active,
+                turn_arch_.d_dec_cursor,
+                sizeof(h_active),
+                cudaMemcpyDeviceToHost,
+                stream
+            ),
+            "poll turn_active"
+        );
+        cuda_check(cudaStreamSynchronize(stream), "sync poll");
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    RolloutStats stats{};
+    stats.turns_executed = turns;
+    stats.elapsed_ms = ms;
+    if (archive != nullptr) {
+        std::uint32_t h_dec = 0U;
+        std::uint32_t h_act = 0U;
+        cuda_check(
+            cudaMemcpy(&h_dec, archive->d_dec_cursor, sizeof(h_dec), cudaMemcpyDeviceToHost),
+            "read ep dec"
+        );
+        cuda_check(
+            cudaMemcpy(&h_act, archive->d_act_cursor, sizeof(h_act), cudaMemcpyDeviceToHost),
+            "read ep act"
+        );
+        stats.total_decisions = h_dec;
+        stats.total_candidates = h_act;
+    }
+    return stats;
+}
+
+}  // namespace hydra3

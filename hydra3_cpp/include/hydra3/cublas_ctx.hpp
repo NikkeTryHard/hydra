@@ -14,6 +14,10 @@ enum class GemmDtype : std::uint8_t {
     BF16 = 0,
     FP32 = 1,
     BF16_OUT_FP32 = 2,  // BF16 A, B -> FP32 C, D (for full-precision dW accumulation)
+    FP8_E4M3_BF16 = 3,  // E4M3 A, E4M3 B -> BF16 D (forward linear)
+    FP8_E5M2_E4M3_BF16 = 4,  // E5M2 A, E4M3 B -> BF16 D (backward dX)
+    FP8_E5M2_E4M3_FP32 = 5,  // E5M2 A, E4M3 B -> FP32 C, D (backward dW)
+    FP8_E4M3_E4M3 = 6,  // E4M3 A, E4M3 B -> E4M3 D + AMAX_D (fused forward linear + GELU)
 };
 
 enum class GemmEpilogue : std::uint8_t {
@@ -84,6 +88,123 @@ public:
         cudaStream_t stream
     );
 
+    // Row-major FP8 GEMM with device-resident per-tensor dequantization scales:
+    // D(M, N) = (scale_a * op(A)) times (scale_b * op(B)) + beta * D.
+    void gemm_fp8(
+        const GemmKey& key,
+        const void* a,
+        const void* b,
+        void* d,
+        const float* scale_a,
+        const float* scale_b,
+        const void* bias,
+        cudaStream_t stream,
+        const float* scale_d = nullptr,
+        float* amax_d = nullptr
+    );
+
+    // Forward linear layer in FP8 E4M3 -> BF16: Y(M, N) = X(M, K) times W(N, K) transpose.
+    void linear_fp8_e4m3(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* x_e4m3,
+        const float* scale_x,
+        const std::uint8_t* w_e4m3,
+        const float* scale_w,
+        const __nv_bfloat16* bias,
+        __nv_bfloat16* y,
+        GemmEpilogue epilogue,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{m, n, k, GemmDtype::FP8_E4M3_BF16, false, true, epilogue, false};
+        gemm_fp8(key, x_e4m3, w_e4m3, y, scale_x, scale_w, bias, stream);
+    }
+
+    // Forward linear layer in FP8 E4M3 -> E4M3 with fused epilogue (e.g. GELU_BIAS)
+    // and device-resident inverse output scale and amax tracking.
+    void linear_fp8_e4m3_to_e4m3(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* x_e4m3,
+        const float* scale_x,
+        const std::uint8_t* w_e4m3,
+        const float* scale_w,
+        const __nv_bfloat16* bias,
+        std::uint8_t* y_e4m3,
+        const float* inv_scale_y,
+        float* amax_y_f32,
+        GemmEpilogue epilogue,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{m, n, k, GemmDtype::FP8_E4M3_E4M3, false, true, epilogue, false};
+        gemm_fp8(
+            key,
+            x_e4m3,
+            w_e4m3,
+            y_e4m3,
+            scale_x,
+            scale_w,
+            bias,
+            stream,
+            inv_scale_y,
+            amax_y_f32
+        );
+    }
+
+    // Backward dX(M, K) = dY(M, N, E5M2) times W(N, K, E4M3) -> BF16.
+    void linear_bwd_dx_fp8(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* dy_e5m2,
+        const float* scale_dy,
+        const std::uint8_t* w_e4m3,
+        const float* scale_w,
+        __nv_bfloat16* dx,
+        bool accumulate,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{
+            m,
+            k,
+            n,
+            GemmDtype::FP8_E5M2_E4M3_BF16,
+            false,
+            false,
+            GemmEpilogue::Default,
+            accumulate
+        };
+        gemm_fp8(key, dy_e5m2, w_e4m3, dx, scale_dy, scale_w, nullptr, stream);
+    }
+
+    // Backward dW(N, K) = dY(M, N, E5M2) transpose times X(M, K, E4M3) -> FP32.
+    void linear_bwd_dw_fp8_f32(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* dy_e5m2,
+        const float* scale_dy,
+        const std::uint8_t* x_e4m3,
+        const float* scale_x,
+        float* dw_f32,
+        bool accumulate,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{
+            n,
+            k,
+            m,
+            GemmDtype::FP8_E5M2_E4M3_FP32,
+            true,
+            false,
+            GemmEpilogue::Default,
+            accumulate
+        };
+        gemm_fp8(key, dy_e5m2, x_e4m3, dw_f32, scale_dy, scale_x, nullptr, stream);
+    }
+
     // Convenience wrappers for the usual row-major linear layer:
     // Y(M, N) = X(M, K) times W(N, K) transpose, plus b.
     void linear_bf16(
@@ -142,13 +263,13 @@ public:
         int k,
         const __nv_bfloat16* dy,
         const __nv_bfloat16* w,
-        const __nv_bfloat16* pre_gelu,
+        __nv_bfloat16* pre_gelu,
         __nv_bfloat16* dz,
         __nv_bfloat16* dbias_bf16_out,
         cudaStream_t stream
     ) {
         const GemmKey key{m, k, n, GemmDtype::BF16, false, false, GemmEpilogue::DgeluBgrad, false};
-        gemm(key, dy, w, dz, dbias_bf16_out, const_cast<__nv_bfloat16*>(pre_gelu), stream);
+        gemm(key, dy, w, dz, dbias_bf16_out, pre_gelu, stream);
     }
 
     void linear_bwd_dx_fp32(

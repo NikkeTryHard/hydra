@@ -553,7 +553,7 @@ void save_checkpoint_v2(
     md["updates"] = std::to_string(meta.updates);
     md["dtype"] = "fp32";
     md["param_count"] = std::to_string(params.total_numel());
-    md["tensor_schema"] = "hydra3.nn.v1:" + params.config().scorer_name();
+    md["tensor_schema"] = "hydra3.nn.v1:" + std::string(params.config().scorer_name());
     md["opt"] = save_opt ? format_opt_json(meta.opt_cfg, step) : "null";
     md["rng"] = meta.has_rng ? ("{\"seed\":" + std::to_string(meta.rng_seed) + "}") : "null";
     if (!meta.bc_state_json.empty()) {

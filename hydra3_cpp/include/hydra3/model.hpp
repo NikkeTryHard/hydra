@@ -99,12 +99,42 @@ public:
         cudaStream_t stream = nullptr
     );
 
-    // Synchronize BF16 compute weights and packed derived views from FP32 master weights.
+    // Synchronize BF16 compute weights, packed derived views, and FP8 E4M3 weights.
     void sync_bf16_and_derived(cudaStream_t stream = nullptr);
+
+    // Refresh FP8 E4M3 weight copies and per-tensor scales from the current BF16
+    // weights and packed scorer weights (one kernel launch, ~2.5 us).
+    void sync_fp8_weights(cudaStream_t stream = nullptr) const;
 
     // Refresh the FP32 packed derived views from the FP32 master weights, for parity
     // checks and gradient checks.
     void sync_fp32_derived(cudaStream_t stream = nullptr);
+
+    struct Fp8BlockViews {
+        std::uint8_t* qkv_w = nullptr;
+        std::uint8_t* qkv_wt = nullptr;
+        std::uint8_t* attn_out_w = nullptr;
+        std::uint8_t* attn_out_wt = nullptr;
+        std::uint8_t* ff0_w = nullptr;
+        std::uint8_t* ff0_wt = nullptr;
+        std::uint8_t* ff2_w = nullptr;
+        std::uint8_t* ff2_wt = nullptr;
+        float* s_qkv_w = nullptr;
+        float* s_attn_out_w = nullptr;
+        float* s_ff0_w = nullptr;
+        float* s_ff2_w = nullptr;
+    };
+
+    struct Fp8WeightViews {
+        std::vector<Fp8BlockViews> blocks;
+        std::uint8_t* w_tile_all = nullptr;
+        std::uint8_t* w_tile_all_wt = nullptr;
+        float* s_w_tile_all = nullptr;
+    };
+
+    [[nodiscard]] const Fp8WeightViews& fp8() const noexcept {
+        return fp8_;
+    }
 
     [[nodiscard]] float* fp32_base() const noexcept {
         return fp32_base_;
@@ -154,6 +184,8 @@ private:
     float* role_table_fp32_ = nullptr;
     kernels::PackedScorerWeightsBf16 packed_bf16_{};
     kernels::PackedScorerWeightsFp32 packed_fp32_{};
+    Fp8WeightViews fp8_{};
+    kernels::Fp8WeightBatch fp8_batch_{};
 };
 
 // Optional host-downloaded layer outputs for layer-by-layer parity verification.
@@ -214,6 +246,10 @@ public:
     __nv_bfloat16* critic_ln = nullptr;  // [B, 2*D]
     __nv_bfloat16* critic_h1 = nullptr;  // [B, D]
 
+    // FP8 scratch and delayed-scaling state for fast Blackwell E4M3 rollout inference.
+    std::uint8_t* fp8_a = nullptr;  // [max(B*39*max(3*D, F), B*34*D)]
+    kernels::Fp8DelayedScaleState fp8_scales{};
+
     // Optional FP32 activation buffers, allocated only when enable_fp32 is true.
     float* fx_a = nullptr;
     float* fx_b = nullptr;
@@ -253,9 +289,18 @@ class PolicyRunner {
 public:
     explicit PolicyRunner(
         std::size_t cublas_ws_bytes = 32U * 1024U * 1024U,
-        bool allow_inplace_reduction = false
+        bool allow_inplace_reduction = false,
+        bool use_fp8 = false
     )
-        : cublas_(cublas_ws_bytes, allow_inplace_reduction) {}
+        : cublas_(cublas_ws_bytes, allow_inplace_reduction), use_fp8_(use_fp8) {}
+
+    [[nodiscard]] bool use_fp8() const noexcept {
+        return use_fp8_;
+    }
+
+    void set_use_fp8(bool enabled) noexcept {
+        use_fp8_ = enabled;
+    }
 
     // Pre-probe all cuBLASLt plans for fixed (batch, cand_rows) outside CUDA Graph capture.
     void prepare_bf16(
@@ -301,6 +346,7 @@ public:
 
 private:
     CublasLtContext cublas_;
+    bool use_fp8_ = false;
 };
 
 // Fixed-address per-turn staging buffer and multi-tier CUDA Graphs for self-play
@@ -312,6 +358,8 @@ public:
 
     GraphedRolloutCollector(const GraphedRolloutCollector&) = delete;
     GraphedRolloutCollector& operator=(const GraphedRolloutCollector&) = delete;
+    GraphedRolloutCollector(GraphedRolloutCollector&&) = delete;
+    GraphedRolloutCollector& operator=(GraphedRolloutCollector&&) = delete;
 
     struct RolloutStats {
         std::uint64_t total_decisions = 0U;
@@ -335,12 +383,10 @@ public:
 private:
     void destroy_graph() noexcept;
 
-    // Eight tiers. Tier 0 covers full initialization, with G games and room for 16
-    // actions per game while the opening turns stay synchronized. Tier 1 covers the
-    // steady state, with about 10.5 actions per game. The remaining tiers shrink the
-    // game count to seven eighths, three quarters, one half, one quarter, one eighth,
-    // and one sixteenth of G.
-    static constexpr int kGraphTiers = 8;
+    // Twelve tiers: tier 0 covers opening discards (16 actions/game), tier 1 covers
+    // full-cohort steady state (~11 actions/game), and tiers 2..11 compact the tail
+    // smoothly down to G/32 to minimize wasted compute as games finish.
+    static constexpr int kGraphTiers = 12;
 
     ModelConfig cfg_;
     int games_ = 0;
@@ -362,22 +408,14 @@ private:
     // Cached tiered graphs keyed by (batch_ptr, params_base, archive_tokens, greedy).
     // The RNG seed lives in device memory at d_rng_seed_, so changing the seed never
     // forces the graphs to be recaptured.
-    cudaGraphExec_t graph_exec_[kGraphTiers]{
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr
-    };
-    int tier_games_[kGraphTiers]{0, 0, 0, 0, 0, 0, 0, 0};
-    int tier_acts_[kGraphTiers]{0, 0, 0, 0, 0, 0, 0, 0};
+    cudaGraphExec_t graph_exec_[kGraphTiers]{};
+    int tier_games_[kGraphTiers]{};
+    int tier_acts_[kGraphTiers]{};
     const void* cap_batch_ = nullptr;
     const void* cap_params_ = nullptr;
     const void* cap_archive_ = nullptr;
     bool cap_greedy_ = false;
+    bool cap_fp8_ = false;
 };
 
 }  // namespace hydra3

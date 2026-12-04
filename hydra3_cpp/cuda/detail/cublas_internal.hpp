@@ -1,0 +1,181 @@
+#pragma once
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+#include "hydra3/cublas_ctx.hpp"
+
+namespace hydra3 {
+
+namespace detail {
+
+inline void cublas_check(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(
+            std::string(what) + " failed (cublasStatus_t=" + std::to_string(static_cast<int>(st)) +
+            ")"
+        );
+    }
+}
+
+struct GemmKeyHash {
+    [[nodiscard]] std::size_t operator()(const GemmKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(k.m);
+        h = h * 1315423911U ^ static_cast<std::size_t>(k.n);
+        h = h * 1315423911U ^ static_cast<std::size_t>(k.k);
+        h = h * 1315423911U ^ (static_cast<std::size_t>(k.dtype) << 8U) ^
+            (static_cast<std::size_t>(k.epilogue) << 4U) ^ (k.trans_a ? 1U : 0U) ^
+            (k.trans_b ? 2U : 0U) ^ (k.accumulate ? 4U : 0U);
+        return h;
+    }
+};
+
+struct CachedPlan {
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_layout = nullptr;  // cuBLASLt operand A = row-major B
+    cublasLtMatrixLayout_t b_layout = nullptr;  // cuBLASLt operand B = row-major A
+    cublasLtMatrixLayout_t c_layout = nullptr;
+    cublasLtMatrixLayout_t d_layout = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    std::size_t workspace_bytes = 0U;
+    GemmEpilogue effective_epilogue = GemmEpilogue::Default;
+    bool split_gelu = false;  // true if GELU runs via standalone exact-erf kernel after BIAS GEMM
+
+    void destroy() noexcept {
+        if (op_desc != nullptr) {
+            (void)cublasLtMatmulDescDestroy(op_desc);
+            op_desc = nullptr;
+        }
+        if (a_layout != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(a_layout);
+            a_layout = nullptr;
+        }
+        if (b_layout != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(b_layout);
+            b_layout = nullptr;
+        }
+        if (c_layout != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(c_layout);
+            c_layout = nullptr;
+        }
+        if (d_layout != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(d_layout);
+            d_layout = nullptr;
+        }
+    }
+};
+
+inline bool is_fp8_dtype(GemmDtype dt) noexcept {
+    return dt == GemmDtype::FP8_E4M3_BF16 || dt == GemmDtype::FP8_E5M2_E4M3_BF16 ||
+        dt == GemmDtype::FP8_E5M2_E4M3_FP32 || dt == GemmDtype::FP8_E4M3_E4M3;
+}
+
+inline bool is_fp8_out_dtype(GemmDtype dt) noexcept {
+    return dt == GemmDtype::FP8_E4M3_E4M3;
+}
+
+inline cudaDataType_t row_major_a_dtype(GemmDtype dt) noexcept {
+    switch (dt) {
+        case GemmDtype::FP32:
+            return CUDA_R_32F;
+        case GemmDtype::BF16:
+        case GemmDtype::BF16_OUT_FP32:
+            return CUDA_R_16BF;
+        case GemmDtype::FP8_E4M3_BF16:
+        case GemmDtype::FP8_E4M3_E4M3:
+            return CUDA_R_8F_E4M3;
+        case GemmDtype::FP8_E5M2_E4M3_BF16:
+        case GemmDtype::FP8_E5M2_E4M3_FP32:
+            return CUDA_R_8F_E5M2;
+    }
+    return CUDA_R_16BF;
+}
+
+inline cudaDataType_t row_major_b_dtype(GemmDtype dt) noexcept {
+    switch (dt) {
+        case GemmDtype::FP32:
+            return CUDA_R_32F;
+        case GemmDtype::BF16:
+        case GemmDtype::BF16_OUT_FP32:
+            return CUDA_R_16BF;
+        case GemmDtype::FP8_E4M3_BF16:
+        case GemmDtype::FP8_E4M3_E4M3:
+        case GemmDtype::FP8_E5M2_E4M3_BF16:
+        case GemmDtype::FP8_E5M2_E4M3_FP32:
+            return CUDA_R_8F_E4M3;
+    }
+    return CUDA_R_16BF;
+}
+
+inline cudaDataType_t output_dtype(GemmDtype dt) noexcept {
+    switch (dt) {
+        case GemmDtype::FP32:
+        case GemmDtype::BF16_OUT_FP32:
+        case GemmDtype::FP8_E5M2_E4M3_FP32:
+            return CUDA_R_32F;
+        case GemmDtype::BF16:
+        case GemmDtype::FP8_E4M3_BF16:
+        case GemmDtype::FP8_E5M2_E4M3_BF16:
+            return CUDA_R_16BF;
+        case GemmDtype::FP8_E4M3_E4M3:
+            return CUDA_R_8F_E4M3;
+    }
+    return CUDA_R_16BF;
+}
+
+inline std::size_t dtype_bytes(cudaDataType_t dt) noexcept {
+    if (dt == CUDA_R_32F) {
+        return 4U;
+    }
+    if (dt == CUDA_R_16BF || dt == CUDA_R_16F) {
+        return 2U;
+    }
+    return 1U;
+}
+
+inline cublasLtEpilogue_t to_cublas_epilogue(GemmEpilogue ep) {
+    switch (ep) {
+        case GemmEpilogue::Default:
+            return CUBLASLT_EPILOGUE_DEFAULT;
+        case GemmEpilogue::Bias:
+            return CUBLASLT_EPILOGUE_BIAS;
+        case GemmEpilogue::GeluBias:
+            return CUBLASLT_EPILOGUE_GELU_BIAS;
+        case GemmEpilogue::GeluAuxBias:
+            return CUBLASLT_EPILOGUE_GELU_AUX_BIAS;
+        case GemmEpilogue::DgeluBgrad:
+            return CUBLASLT_EPILOGUE_DGELU_BGRAD;
+    }
+    return CUBLASLT_EPILOGUE_DEFAULT;
+}
+
+}  // namespace detail
+
+struct CublasLtContext::Impl {
+    cublasLtHandle_t handle = nullptr;
+    void* workspace = nullptr;
+    std::size_t workspace_bytes = 0U;
+    bool allow_inplace = false;
+    bool fast_probe = false;
+    std::unordered_map<GemmKey, detail::CachedPlan, detail::GemmKeyHash> plans;
+
+    explicit Impl(std::size_t ws_bytes, bool allow_inplace_red);
+    ~Impl();
+
+    bool build_and_probe_plan(
+        const GemmKey& key,
+        GemmEpilogue ep_try,
+        detail::CachedPlan& out,
+        cudaStream_t stream
+    );
+    detail::CachedPlan& get_or_prepare(const GemmKey& key, cudaStream_t stream);
+};
+
+}  // namespace hydra3

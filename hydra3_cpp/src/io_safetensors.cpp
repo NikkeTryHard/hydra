@@ -120,6 +120,36 @@ public:
         ++pos_;
     }
 
+    void append_unicode_escape(std::string& out) {
+        if (pos_ + 4U > src_.size()) {
+            throw std::runtime_error("truncated \\u escape in safetensors JSON");
+        }
+        std::uint32_t cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char h = src_[pos_++];
+            cp <<= 4U;
+            if (h >= '0' && h <= '9') {
+                cp |= static_cast<std::uint32_t>(h - '0');
+            } else if (h >= 'a' && h <= 'f') {
+                cp |= static_cast<std::uint32_t>(h - 'a' + 10);
+            } else if (h >= 'A' && h <= 'F') {
+                cp |= static_cast<std::uint32_t>(h - 'A' + 10);
+            } else {
+                throw std::runtime_error("invalid hex in \\u escape");
+            }
+        }
+        if (cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800U) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        }
+    }
+
     [[nodiscard]] std::string parse_string() {
         expect('"');
         std::string out;
@@ -128,67 +158,40 @@ public:
             if (c == '"') {
                 return out;
             }
-            if (c == '\\') {
-                if (pos_ >= src_.size()) {
-                    throw std::runtime_error("truncated escape in safetensors JSON");
-                }
-                const char esc = src_[pos_++];
-                switch (esc) {
-                    case '"':
-                    case '\\':
-                    case '/':
-                        out.push_back(esc);
-                        break;
-                    case 'b':
-                        out.push_back('\b');
-                        break;
-                    case 'f':
-                        out.push_back('\f');
-                        break;
-                    case 'n':
-                        out.push_back('\n');
-                        break;
-                    case 'r':
-                        out.push_back('\r');
-                        break;
-                    case 't':
-                        out.push_back('\t');
-                        break;
-                    case 'u': {
-                        if (pos_ + 4U > src_.size()) {
-                            throw std::runtime_error("truncated \\u escape in safetensors JSON");
-                        }
-                        std::uint32_t cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = src_[pos_++];
-                            cp <<= 4U;
-                            if (h >= '0' && h <= '9') {
-                                cp |= static_cast<std::uint32_t>(h - '0');
-                            } else if (h >= 'a' && h <= 'f') {
-                                cp |= static_cast<std::uint32_t>(h - 'a' + 10);
-                            } else if (h >= 'A' && h <= 'F') {
-                                cp |= static_cast<std::uint32_t>(h - 'A' + 10);
-                            } else {
-                                throw std::runtime_error("invalid hex in \\u escape");
-                            }
-                        }
-                        if (cp < 0x80U) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800U) {
-                            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-                            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                        }
-                        break;
-                    }
-                    default:
-                        throw std::runtime_error("invalid escape sequence in safetensors JSON");
-                }
-            } else {
+            if (c != '\\') {
                 out.push_back(c);
+                continue;
+            }
+            if (pos_ >= src_.size()) {
+                throw std::runtime_error("truncated escape in safetensors JSON");
+            }
+            const char esc = src_[pos_++];
+            switch (esc) {
+                case '"':
+                case '\\':
+                case '/':
+                    out.push_back(esc);
+                    break;
+                case 'b':
+                    out.push_back('\b');
+                    break;
+                case 'f':
+                    out.push_back('\f');
+                    break;
+                case 'n':
+                    out.push_back('\n');
+                    break;
+                case 'r':
+                    out.push_back('\r');
+                    break;
+                case 't':
+                    out.push_back('\t');
+                    break;
+                case 'u':
+                    append_unicode_escape(out);
+                    break;
+                default:
+                    throw std::runtime_error("invalid escape sequence in safetensors JSON");
             }
         }
         throw std::runtime_error("unterminated string in safetensors JSON");
@@ -292,6 +295,74 @@ void write_all(int fd, const std::byte* buf, std::size_t len) {
     }
 }
 
+void parse_metadata_object(JsonCursor& cur, std::map<std::string, std::string>& metadata) {
+    cur.expect('{');
+    if (cur.peek() == '}') {
+        cur.expect('}');
+        return;
+    }
+    for (;;) {
+        const std::string mk = cur.parse_string();
+        cur.expect(':');
+        const std::string mv = cur.parse_string();
+        metadata.emplace(mk, mv);
+        if (cur.peek() == '}') {
+            cur.expect('}');
+            return;
+        }
+        cur.expect(',');
+    }
+}
+
+StTensorInfo parse_tensor_entry(JsonCursor& cur, const std::string& key, std::size_t payload_len) {
+    StTensorInfo ti{};
+    bool has_dtype = false;
+    bool has_shape = false;
+    bool has_offsets = false;
+    cur.expect('{');
+    if (cur.peek() == '}') {
+        cur.expect('}');
+    } else {
+        for (;;) {
+            const std::string fk = cur.parse_string();
+            cur.expect(':');
+            if (fk == "dtype") {
+                ti.dtype = parse_st_dtype(cur.parse_string());
+                has_dtype = true;
+            } else if (fk == "shape") {
+                ti.shape = cur.parse_uint_array();
+                has_shape = true;
+            } else if (fk == "data_offsets") {
+                const auto offs = cur.parse_uint_array();
+                if (offs.size() != 2U) {
+                    throw std::runtime_error("data_offsets must have 2 elements");
+                }
+                ti.data_begin = offs[0];
+                ti.data_end = offs[1];
+                has_offsets = true;
+            } else {
+                throw std::runtime_error("unknown tensor header field: " + fk);
+            }
+            if (cur.peek() == '}') {
+                cur.expect('}');
+                break;
+            }
+            cur.expect(',');
+        }
+    }
+    if (!has_dtype || !has_shape || !has_offsets) {
+        throw std::runtime_error("incomplete tensor entry: " + key);
+    }
+    if (ti.data_begin > ti.data_end || ti.data_end > payload_len) {
+        throw std::runtime_error("out-of-bounds data_offsets for: " + key);
+    }
+    const std::size_t expected_bytes = ti.numel() * st_dtype_bytes(ti.dtype);
+    if (ti.nbytes() != expected_bytes) {
+        throw std::runtime_error("byte size mismatch for tensor: " + key);
+    }
+    return ti;
+}
+
 }  // namespace
 
 SafeTensorsFile::SafeTensorsFile(const std::filesystem::path& path) {
@@ -341,69 +412,9 @@ SafeTensorsFile::SafeTensorsFile(const std::filesystem::path& path) {
                 const std::string key = cur.parse_string();
                 cur.expect(':');
                 if (key == "__metadata__") {
-                    cur.expect('{');
-                    if (cur.peek() != '}') {
-                        for (;;) {
-                            const std::string mk = cur.parse_string();
-                            cur.expect(':');
-                            const std::string mv = cur.parse_string();
-                            metadata_.emplace(mk, mv);
-                            if (cur.peek() == '}') {
-                                cur.expect('}');
-                                break;
-                            }
-                            cur.expect(',');
-                        }
-                    } else {
-                        cur.expect('}');
-                    }
+                    parse_metadata_object(cur, metadata_);
                 } else {
-                    StTensorInfo ti{};
-                    bool has_dtype = false;
-                    bool has_shape = false;
-                    bool has_offsets = false;
-                    cur.expect('{');
-                    if (cur.peek() != '}') {
-                        for (;;) {
-                            const std::string fk = cur.parse_string();
-                            cur.expect(':');
-                            if (fk == "dtype") {
-                                ti.dtype = parse_st_dtype(cur.parse_string());
-                                has_dtype = true;
-                            } else if (fk == "shape") {
-                                ti.shape = cur.parse_uint_array();
-                                has_shape = true;
-                            } else if (fk == "data_offsets") {
-                                const auto offs = cur.parse_uint_array();
-                                if (offs.size() != 2U) {
-                                    throw std::runtime_error("data_offsets must have 2 elements");
-                                }
-                                ti.data_begin = offs[0];
-                                ti.data_end = offs[1];
-                                has_offsets = true;
-                            } else {
-                                throw std::runtime_error("unknown tensor header field: " + fk);
-                            }
-                            if (cur.peek() == '}') {
-                                cur.expect('}');
-                                break;
-                            }
-                            cur.expect(',');
-                        }
-                    } else {
-                        cur.expect('}');
-                    }
-                    if (!has_dtype || !has_shape || !has_offsets) {
-                        throw std::runtime_error("incomplete tensor entry: " + key);
-                    }
-                    if (ti.data_begin > ti.data_end || ti.data_end > payload_len) {
-                        throw std::runtime_error("out-of-bounds data_offsets for: " + key);
-                    }
-                    const std::size_t expected_bytes = ti.numel() * st_dtype_bytes(ti.dtype);
-                    if (ti.nbytes() != expected_bytes) {
-                        throw std::runtime_error("byte size mismatch for tensor: " + key);
-                    }
-                    tensors_.emplace(key, std::move(ti));
+                    tensors_.emplace(key, parse_tensor_entry(cur, key, payload_len));
                 }
                 if (cur.peek() == '}') {
                     cur.expect('}');

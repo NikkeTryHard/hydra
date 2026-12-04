@@ -81,8 +81,12 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
         rel_mode = (target_decisions < 0);
     }
     const u32 init_dec = (!in_bounds) ? 0U : ((init_rng != 0) ? 0U : hot_at(kDecDone));
-    const bool active_lane =
-        in_bounds && (rel_mode || static_cast<int>(init_dec) < target_decisions);
+    bool active_lane = in_bounds && (rel_mode || static_cast<int>(init_dec) < target_decisions);
+    if constexpr (kCohort) {
+        if (active_lane && (((hot_at(kRoundPack) >> 28U) & 3U) != 0U)) {
+            active_lane = false;
+        }
+    }
     if (__ballot_sync(0xFFFFFFFFU, active_lane) == 0U) {
         return;
     }

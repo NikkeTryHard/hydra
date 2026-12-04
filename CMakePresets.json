@@ -34,10 +34,23 @@
     {
       "name": "default",
       "inherits": "base",
-      "displayName": "Hydra3 unified C++23 + CUDA 13.5 sm_120a (Release)",
+      "displayName": "Hydra3 unified C++23 + CUDA sm_120a (Release)",
       "binaryDir": "${sourceDir}/build/hydra3",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "HYDRA3_CUDA_ARCHS": "120",
+        "MAHCU_THIN_LTO": "ON",
+        "MAHCU_NATIVE": "ON"
+      }
+    },
+    {
+      "name": "a100",
+      "inherits": "base",
+      "displayName": "Hydra3 Ampere sm_80 (NSF A100 Release)",
+      "binaryDir": "${sourceDir}/build/hydra3-a100",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HYDRA3_CUDA_ARCHS": "80",
         "MAHCU_THIN_LTO": "ON",
         "MAHCU_NATIVE": "ON"
       }
@@ -51,6 +64,10 @@
     {
       "name": "debug",
       "configurePreset": "debug"
+    },
+    {
+      "name": "a100",
+      "configurePreset": "a100"
     }
   ],
   "testPresets": [
@@ -59,6 +76,10 @@
       "configurePreset": "default",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 20,
+        "resourceSpecFile": "${sourceDir}/build/hydra3/ctest_resources.json"
       }
     }
   ]

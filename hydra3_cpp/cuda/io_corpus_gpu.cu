@@ -274,7 +274,8 @@ void read_h3corp_to_gpu(
     std::vector<H3CorpGameRecord>* out_games,
     H3CorpHeader* out_header,
     cudaStream_t stream,
-    bool verify_crc
+    bool verify_crc,
+    bool skip_aux_gpu
 ) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -307,9 +308,12 @@ void read_h3corp_to_gpu(
         const std::size_t o_off = p.reserve<std::uint32_t>(std::max<std::size_t>(D, 1U));
         const std::size_t o_lc = p.reserve<std::uint8_t>(std::max<std::size_t>(D, 1U));
         const std::size_t o_ch = p.reserve<std::uint8_t>(std::max<std::size_t>(D, 1U));
-        const std::size_t o_seat = p.reserve<std::uint8_t>(std::max<std::size_t>(D, 1U));
-        const std::size_t o_slot = p.reserve<std::uint16_t>(std::max<std::size_t>(D, 1U));
-        const std::size_t o_tgt = p.reserve<float>(std::max<std::size_t>(D, 1U));
+        const std::size_t o_seat =
+            skip_aux_gpu ? 0U : p.reserve<std::uint8_t>(std::max<std::size_t>(D, 1U));
+        const std::size_t o_slot =
+            skip_aux_gpu ? 0U : p.reserve<std::uint16_t>(std::max<std::size_t>(D, 1U));
+        const std::size_t o_tgt =
+            skip_aux_gpu ? 0U : p.reserve<float>(std::max<std::size_t>(D, 1U));
 
         dst_arena.allocate(p.total_bytes(256U));
         out_views.tokens = dst_arena.at<std::uint16_t>(o_tok);
@@ -317,9 +321,9 @@ void read_h3corp_to_gpu(
         out_views.offsets = dst_arena.at<std::uint32_t>(o_off);
         out_views.legal_count = dst_arena.at<std::uint8_t>(o_lc);
         out_views.chosen_idx = dst_arena.at<std::uint8_t>(o_ch);
-        out_views.seat = dst_arena.at<std::uint8_t>(o_seat);
-        out_views.slot = dst_arena.at<std::uint16_t>(o_slot);
-        out_views.target = dst_arena.at<float>(o_tgt);
+        out_views.seat = skip_aux_gpu ? nullptr : dst_arena.at<std::uint8_t>(o_seat);
+        out_views.slot = skip_aux_gpu ? nullptr : dst_arena.at<std::uint16_t>(o_slot);
+        out_views.target = skip_aux_gpu ? nullptr : dst_arena.at<float>(o_tgt);
 
         PinnedRing ring(kPinnedRingChunkBytes);
         std::uint32_t payload_crc = 0U;
@@ -375,14 +379,34 @@ void read_h3corp_to_gpu(
             }
         };
 
+        auto hash_only_section = [&](std::uint64_t file_off, std::size_t total_bytes) {
+            if (!verify_crc || total_bytes == 0U) {
+                return;
+            }
+            const std::size_t chunk_cap = ring.chunk_bytes();
+            std::size_t done = 0U;
+            while (done < total_bytes) {
+                const std::size_t len = std::min(chunk_cap, total_bytes - done);
+                pread_all(fd, ring.slot(0), len, file_off + done);
+                payload_crc = crc32c_update(payload_crc, ring.slot(0), len);
+                done += len;
+            }
+        };
+
         stream_h2d_section(out_views.tokens, hdr.off_tokens, tok_elems * 2U, nullptr);
         stream_h2d_section(out_views.desc_i8, hdr.off_desc, desc_elems, nullptr);
         stream_h2d_section(out_views.offsets, hdr.off_offsets, D * sizeof(std::uint32_t), nullptr);
         stream_h2d_section(out_views.legal_count, hdr.off_legal, D, out_h_legal_count);
         stream_h2d_section(out_views.chosen_idx, hdr.off_chosen, D, nullptr);
-        stream_h2d_section(out_views.seat, hdr.off_seat, D, nullptr);
-        stream_h2d_section(out_views.slot, hdr.off_slot, D * sizeof(std::uint16_t), nullptr);
-        stream_h2d_section(out_views.target, hdr.off_target, D * sizeof(float), nullptr);
+        if (skip_aux_gpu) {
+            hash_only_section(hdr.off_seat, D);
+            hash_only_section(hdr.off_slot, D * sizeof(std::uint16_t));
+            hash_only_section(hdr.off_target, D * sizeof(float));
+        } else {
+            stream_h2d_section(out_views.seat, hdr.off_seat, D, nullptr);
+            stream_h2d_section(out_views.slot, hdr.off_slot, D * sizeof(std::uint16_t), nullptr);
+            stream_h2d_section(out_views.target, hdr.off_target, D * sizeof(float), nullptr);
+        }
 
         const std::size_t forced_bytes = (D + 7U) / 8U;
         if (verify_crc && forced_bytes > 0U) {

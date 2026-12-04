@@ -17,6 +17,8 @@ public:
 
     HardwareSampler(const HardwareSampler&) = delete;
     HardwareSampler& operator=(const HardwareSampler&) = delete;
+    HardwareSampler(HardwareSampler&&) = delete;
+    HardwareSampler& operator=(HardwareSampler&&) = delete;
 
     void stop() noexcept;
 

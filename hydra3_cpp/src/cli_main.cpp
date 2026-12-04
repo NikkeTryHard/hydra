@@ -1,0 +1,47 @@
+#include <cstddef>
+#include <cstdio>
+#include <exception>
+#include <print>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include "cli_common.hpp"
+
+int main(int argc, char** argv) {
+    try {
+        const std::size_t n_args = (argc > 0) ? static_cast<std::size_t>(argc) : 0U;
+        const auto args = hydra3::cli::expand_args(std::span<char*>(argv, n_args));
+        if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+            hydra3::cli::print_usage();
+            return args.empty() ? 2 : 0;
+        }
+        const std::string_view cmd = args[0];
+        if (cmd == "init") {
+            return hydra3::cli::cmd_init(args);
+        }
+        if (cmd == "eval") {
+            return hydra3::cli::cmd_eval(args);
+        }
+        if (cmd == "ppo") {
+            return hydra3::cli::cmd_ppo(args);
+        }
+        if (cmd == "bc") {
+            return hydra3::cli::cmd_bc(args);
+        }
+        if (cmd == "bench") {
+            return hydra3::cli::cmd_bench(args);
+        }
+        std::println(stderr, "Unknown command: {}", args[0]);
+        hydra3::cli::print_usage();
+        return 2;
+    } catch (const std::exception& ex) {
+        (void)std::fputs("error: ", stderr);
+        (void)std::fputs(ex.what(), stderr);
+        (void)std::fputc('\n', stderr);
+        return 1;
+    } catch (...) {
+        (void)std::fputs("error: unknown exception\n", stderr);
+        return 1;
+    }
+}

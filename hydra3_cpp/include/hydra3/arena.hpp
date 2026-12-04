@@ -97,7 +97,7 @@ public:
 
     template <typename T>
     [[nodiscard]] T* at(std::size_t byte_offset) const noexcept {
-        return reinterpret_cast<T*>(base_ + byte_offset);
+        return (base_ == nullptr) ? nullptr : reinterpret_cast<T*>(base_ + byte_offset);
     }
 
     [[nodiscard]] std::byte* raw() const noexcept {
