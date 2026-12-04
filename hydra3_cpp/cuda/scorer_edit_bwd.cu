@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
+#include "detail/mxfp8_common.cuh"
 #include "detail/scorer_common.cuh"
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
@@ -292,12 +294,21 @@ __global__ void __launch_bounds__(64) fused_desc_edit_bwd_bf16_d128_kernel(
 
     auto flush2 = [&](int slot, float* dst_base) {
         const float2 v = s_shg[slot][c2];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        if (v.x != 0.0f || v.y != 0.0f) {
+            asm volatile("red.global.v2.f32.add [%0], {%1, %2};\n"
+                         :
+                         : "l"(dst_base + 2 * c2), "f"(v.x), "f"(v.y)
+                         : "memory");
+        }
+#else
         if (v.x != 0.0f) {
             atomicAdd(dst_base + 2 * c2 + 0, v.x);
         }
         if (v.y != 0.0f) {
             atomicAdd(dst_base + 2 * c2 + 1, v.y);
         }
+#endif
     };
     for (int k = 0; k < kActionKindCount; ++k) {
         flush2(k, shared_grads.d_kind_table + k * W);
@@ -673,6 +684,17 @@ void launch_fused_desc_edit_bwd_bf16(
         return;
     }
     if (width == 128) {
+        static std::once_flag once;
+        if (!detail::stream_is_capturing(stream)) {
+            std::call_once(once, []() {
+                detail::set_smem_carveout_100(
+                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<true>)
+                );
+                detail::set_smem_carveout_100(
+                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<false>)
+                );
+            });
+        }
         if (is_edit) {
             fused_desc_edit_bwd_bf16_d128_kernel<true>
                 <<<static_cast<unsigned int>(batch), 64U, 0, stream>>>(

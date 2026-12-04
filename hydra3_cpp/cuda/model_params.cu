@@ -577,11 +577,17 @@ void PolicyRunner::prepare_bf16(
     // zero extra quantization overhead on ragged candidate rows.
     prep(batch * kSeatTokens, W, W, GemmEpilogue::Default);  // seat_proj
     prep(batch, W, 2 * W, GemmEpilogue::Bias);  // global_term
-    prep(batch, W, 2 * W, GemmEpilogue::GeluBias);  // critic.1
-    prep(cand_rows, W, W, GemmEpilogue::Bias);  // desc.proj.2, fuse.3
-    prep(cand_rows, W, W, GemmEpilogue::Default);  // edit.2
-    prep(cand_rows, W, 2 * W, GemmEpilogue::GeluBias);  // fuse.1
-    prep(cand_rows, W, W, GemmEpilogue::GeluBias);  // score.1
+    if (W == 128) {
+        kernels::prepare_scorer_mlp_kernels();
+    } else {
+        prep(batch, W, 2 * W, GemmEpilogue::GeluBias);  // critic.1
+    }
+    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
+        prep(cand_rows, W, W, GemmEpilogue::Bias);  // desc.proj.2, fuse.3
+        prep(cand_rows, W, W, GemmEpilogue::Default);  // edit.2
+        prep(cand_rows, W, 2 * W, GemmEpilogue::GeluBias);  // fuse.1
+        prep(cand_rows, W, W, GemmEpilogue::GeluBias);  // score.1
+    }
 }
 
 }  // namespace hydra3

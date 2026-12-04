@@ -532,4 +532,58 @@ void PolicyTrainer::backward_bf16_impl(
     );
 }
 
+void PolicyTrainer::forward_backward_bf16(
+    const PolicyParams& params,
+    PolicyOptimState& optim,
+    PolicyTrainWorkspace& ws,
+    const __nv_bfloat16* tokens_bf16,
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const std::uint8_t* chosen_idx,
+    const float* target,
+    const float* old_logp,
+    const float* old_value,
+    int batch,
+    int cand_rows,
+    const PpoConfig& ppo_cfg,
+    cudaStream_t stream
+) {
+    if (batch <= 0) {
+        return;
+    }
+    if (batch > ws.max_batch() || cand_rows > ws.max_cand_rows()) {
+        throw std::invalid_argument("PolicyTrainer::forward_backward_bf16 exceeds workspace");
+    }
+    forward_bf16_impl(
+        params,
+        ws,
+        tokens_bf16,
+        desc_i8,
+        offsets,
+        legal_count,
+        chosen_idx,
+        target,
+        old_logp,
+        old_value,
+        batch,
+        cand_rows,
+        ppo_cfg,
+        stream
+    );
+    backward_bf16_impl(
+        params,
+        optim,
+        ws,
+        tokens_bf16,
+        desc_i8,
+        offsets,
+        legal_count,
+        batch,
+        cand_rows,
+        ppo_cfg,
+        stream
+    );
+}
+
 }  // namespace hydra3

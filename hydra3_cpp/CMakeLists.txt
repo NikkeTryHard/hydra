@@ -91,6 +91,8 @@ add_library(hydra3_nn STATIC
     cuda/scorer_tables_bwd.cu
     cuda/scorer_edit_fwd.cu
     cuda/scorer_edit_bwd.cu
+    cuda/scorer_mlp_bf16.cu
+    cuda/critic_fwd_bf16.cu
     cuda/rollout_ops.cu
     cuda/train_loss_opt.cu
     cuda/model_params.cu
@@ -149,6 +151,7 @@ foreach(_gtest_spec
     "hydra3_gtest_attn;tests/gtest_attn.cu;attn."
     "hydra3_gtest_ln;tests/gtest_layernorm_ew.cu;ln."
     "hydra3_gtest_scorer_opt;tests/gtest_scorer_loss_opt.cu;scorer_opt."
+    "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp."
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
@@ -271,6 +274,9 @@ add_test(NAME hydra3_nn_zero_spill
         dgelu_bgrad_i8_to_fp8_e5m2_vec8_kernel
         fused_desc_edit_fwd_kernel
         fused_desc_edit_bwd_kernel
+        fused_desc_edit_bwd_bf16_d128_kernel
+        scorer_edit_mlp_fwd_bf16_kernel
+        critic_fwd_bf16_kernel
         extract_tiles_fp8_and_seats_bf16_vec4_kernel
         quantize_fp8_weights_kernel
         reduce_amax_bf16_vec8_kernel

@@ -271,4 +271,72 @@ void launch_unpack_scorer_grads_f32(
     cudaStream_t stream
 );
 
+struct ScorerEditMlpFwdParams {
+    const __nv_bfloat16* desc_hid = nullptr;  // [M, 128]
+    const __nv_bfloat16* delta_hid = nullptr;  // [M, 128]
+    const __nv_bfloat16* desc_p2_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* desc_p2_b = nullptr;  // [128]
+    const __nv_bfloat16* edit2_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* fuse_ln_w = nullptr;  // [256]
+    const __nv_bfloat16* fuse_ln_b = nullptr;  // [256]
+    const __nv_bfloat16* fuse1_w = nullptr;  // [128, 256]
+    const __nv_bfloat16* fuse1_b = nullptr;  // [128]
+    const __nv_bfloat16* fuse3_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* fuse3_b = nullptr;  // [128]
+    const __nv_bfloat16* score_ln_w = nullptr;  // [128]
+    const __nv_bfloat16* score_ln_b = nullptr;  // [128]
+    const __nv_bfloat16* score1_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* score1_b = nullptr;  // [128]
+    const __nv_bfloat16* score3_w = nullptr;  // [128]
+    const __nv_bfloat16* score3_b = nullptr;  // [1]
+    __nv_bfloat16* priv_out = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* pub_out = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* fuse_ln = nullptr;  // [M, 256] (train only)
+    float* fuse_mean = nullptr;  // [M] (train only)
+    float* fuse_rstd = nullptr;  // [M] (train only)
+    __nv_bfloat16* fuse_h1_pre = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* fuse_h1 = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* fuse_out = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* score_ln = nullptr;  // [M, 128] (train only)
+    float* score_mean = nullptr;  // [M] (train only)
+    float* score_rstd = nullptr;  // [M] (train only)
+    __nv_bfloat16* score_h1_pre = nullptr;  // [M, 128] (train only)
+    __nv_bfloat16* score_h1 = nullptr;  // [M, 128] (train only)
+    float* logits_f32 = nullptr;  // [M]
+};
+
+struct CriticFwdParams {
+    const __nv_bfloat16* encoded = nullptr;  // [B, 39, 128]
+    const __nv_bfloat16* critic_ln_w = nullptr;  // [256]
+    const __nv_bfloat16* critic_ln_b = nullptr;  // [256]
+    const __nv_bfloat16* critic1_w = nullptr;  // [128, 256]
+    const __nv_bfloat16* critic1_b = nullptr;  // [128]
+    const __nv_bfloat16* critic3_w = nullptr;  // [128]
+    const __nv_bfloat16* critic3_b = nullptr;  // [1]
+    __nv_bfloat16* critic_ln = nullptr;  // [B, 256] (train only)
+    float* critic_mean = nullptr;  // [B] (train only)
+    float* critic_rstd = nullptr;  // [B] (train only)
+    __nv_bfloat16* critic_h1_pre = nullptr;  // [B, 128] (train only)
+    __nv_bfloat16* critic_h1 = nullptr;  // [B, 128] (train only)
+    float* values_f32 = nullptr;  // [B]
+    int idx0 = 0;
+    int idx1 = 0;
+};
+
+void prepare_scorer_mlp_kernels() noexcept;
+
+void launch_scorer_edit_mlp_fwd_bf16(
+    const ScorerEditMlpFwdParams& params,
+    int cand_rows,
+    bool save_train,
+    cudaStream_t stream
+);
+
+void launch_critic_fwd_bf16(
+    const CriticFwdParams& params,
+    int batch,
+    bool save_train,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::kernels

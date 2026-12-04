@@ -608,13 +608,17 @@ void PolicyTrainer::prepare_bf16(
     // Policy scorer and critic heads stay in BF16 for logit precision.
     prep_fwd(batch * kSeatTokens, W, W, GemmEpilogue::Default);
     prep_fwd(batch, W, 2 * W, GemmEpilogue::Bias);
-    if (!bc_mode) {
+    if (W == 128) {
+        kernels::prepare_scorer_mlp_kernels();
+    } else if (!bc_mode) {
         prep_fwd(batch, W, 2 * W, GemmEpilogue::GeluAuxBias);
     }
-    prep_fwd(cand_rows, W, W, GemmEpilogue::Bias);
-    prep_fwd(cand_rows, W, W, GemmEpilogue::Default);
-    prep_fwd(cand_rows, W, 2 * W, GemmEpilogue::GeluAuxBias);
-    prep_fwd(cand_rows, W, W, GemmEpilogue::GeluAuxBias);
+    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
+        prep_fwd(cand_rows, W, W, GemmEpilogue::Bias);
+        prep_fwd(cand_rows, W, W, GemmEpilogue::Default);
+        prep_fwd(cand_rows, W, 2 * W, GemmEpilogue::GeluAuxBias);
+        prep_fwd(cand_rows, W, W, GemmEpilogue::GeluAuxBias);
+    }
 
     // Backward dX GEMMs
     if (run_fp8) {

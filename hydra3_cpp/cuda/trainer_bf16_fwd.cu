@@ -540,41 +540,64 @@ void PolicyTrainer::forward_bf16_impl(
 
     // Critic forward (always run in PPO mode; skip or zero in BC mode)
     if (!ppo_cfg.bc_mode) {
-        kernels::launch_gather_pair_ln_fwd_bf16(
-            ws.encoded,
-            params.bf16(ids.critic_ln_w),
-            params.bf16(ids.critic_ln_b),
-            ws.critic_ln,
-            ws.critic_mean,
-            ws.critic_rstd,
-            batch,
-            kTokenCount,
-            kMatchToken,
-            kSelfSeatToken,
-            W,
-            stream
-        );
-        cublas_.linear_bf16(
-            batch,
-            W,
-            2 * W,
-            ws.critic_ln,
-            params.bf16(ids.critic1_w),
-            params.bf16(ids.critic1_b),
-            ws.critic_h1,
-            GemmEpilogue::GeluAuxBias,
-            ws.critic_h1_pre,
-            stream
-        );
-        kernels::launch_dot1_bias_bf16(
-            ws.critic_h1,
-            params.bf16(ids.critic3_w),
-            params.bf16(ids.critic3_b),
-            ws.values_f32,
-            batch,
-            W,
-            stream
-        );
+        if (W == 128) {
+            kernels::launch_critic_fwd_bf16(
+                {ws.encoded,
+                 params.bf16(ids.critic_ln_w),
+                 params.bf16(ids.critic_ln_b),
+                 params.bf16(ids.critic1_w),
+                 params.bf16(ids.critic1_b),
+                 params.bf16(ids.critic3_w),
+                 params.bf16(ids.critic3_b),
+                 ws.critic_ln,
+                 ws.critic_mean,
+                 ws.critic_rstd,
+                 ws.critic_h1_pre,
+                 ws.critic_h1,
+                 ws.values_f32,
+                 kMatchToken,
+                 kSelfSeatToken},
+                batch,
+                true,
+                stream
+            );
+        } else {
+            kernels::launch_gather_pair_ln_fwd_bf16(
+                ws.encoded,
+                params.bf16(ids.critic_ln_w),
+                params.bf16(ids.critic_ln_b),
+                ws.critic_ln,
+                ws.critic_mean,
+                ws.critic_rstd,
+                batch,
+                kTokenCount,
+                kMatchToken,
+                kSelfSeatToken,
+                W,
+                stream
+            );
+            cublas_.linear_bf16(
+                batch,
+                W,
+                2 * W,
+                ws.critic_ln,
+                params.bf16(ids.critic1_w),
+                params.bf16(ids.critic1_b),
+                ws.critic_h1,
+                GemmEpilogue::GeluAuxBias,
+                ws.critic_h1_pre,
+                stream
+            );
+            kernels::launch_dot1_bias_bf16(
+                ws.critic_h1,
+                params.bf16(ids.critic3_w),
+                params.bf16(ids.critic3_b),
+                ws.values_f32,
+                batch,
+                W,
+                stream
+            );
+        }
     }
 
     // Scorer forward. The tiles_in, seats_in, and global_in buffers live in ws.d_res;
@@ -714,103 +737,141 @@ void PolicyTrainer::forward_bf16_impl(
         stream
     );
 
-    cublas_.linear_bf16(
-        cand_rows,
-        W,
-        W,
-        ws.desc_hid,
-        params.bf16(ids.desc_p2_w),
-        params.bf16(ids.desc_p2_b),
-        ws.pub_out,
-        GemmEpilogue::Bias,
-        nullptr,
-        stream
-    );
-    const __nv_bfloat16* rep = ws.pub_out;
-    if (is_edit) {
+    if (is_edit && W == 128) {
+        kernels::launch_scorer_edit_mlp_fwd_bf16(
+            {ws.desc_hid,
+             ws.delta_hid,
+             params.bf16(ids.desc_p2_w),
+             params.bf16(ids.desc_p2_b),
+             params.bf16(ids.edit2_w),
+             params.bf16(ids.fuse_ln_w),
+             params.bf16(ids.fuse_ln_b),
+             params.bf16(ids.fuse1_w),
+             params.bf16(ids.fuse1_b),
+             params.bf16(ids.fuse3_w),
+             params.bf16(ids.fuse3_b),
+             params.bf16(ids.score_ln_w),
+             params.bf16(ids.score_ln_b),
+             params.bf16(ids.score1_w),
+             params.bf16(ids.score1_b),
+             params.bf16(ids.score3_w),
+             params.bf16(ids.score3_b),
+             ws.priv_out,
+             ws.pub_out,
+             ws.fuse_ln,
+             ws.fuse_mean,
+             ws.fuse_rstd,
+             ws.fuse_h1_pre,
+             ws.fuse_h1,
+             ws.fuse_out,
+             ws.score_ln,
+             ws.score_mean,
+             ws.score_rstd,
+             ws.score_h1_pre,
+             ws.score_h1,
+             ws.logits_f32},
+            cand_rows,
+            true,
+            stream
+        );
+    } else {
         cublas_.linear_bf16(
             cand_rows,
             W,
             W,
-            ws.delta_hid,
-            params.bf16(ids.edit2_w),
-            nullptr,
-            ws.priv_out,
-            GemmEpilogue::Default,
-            nullptr,
-            stream
-        );
-        kernels::launch_cat2_ln_fwd_bf16(
-            ws.priv_out,
+            ws.desc_hid,
+            params.bf16(ids.desc_p2_w),
+            params.bf16(ids.desc_p2_b),
             ws.pub_out,
-            params.bf16(ids.fuse_ln_w),
-            params.bf16(ids.fuse_ln_b),
-            ws.fuse_ln,
-            ws.fuse_mean,
-            ws.fuse_rstd,
-            cand_rows,
-            W,
-            stream
-        );
-        cublas_.linear_bf16(
-            cand_rows,
-            W,
-            2 * W,
-            ws.fuse_ln,
-            params.bf16(ids.fuse1_w),
-            params.bf16(ids.fuse1_b),
-            ws.fuse_h1,
-            GemmEpilogue::GeluAuxBias,
-            ws.fuse_h1_pre,
-            stream
-        );
-        cublas_.linear_bf16(
-            cand_rows,
-            W,
-            W,
-            ws.fuse_h1,
-            params.bf16(ids.fuse3_w),
-            params.bf16(ids.fuse3_b),
-            ws.fuse_out,
             GemmEpilogue::Bias,
             nullptr,
             stream
         );
-        rep = ws.fuse_out;
+        const __nv_bfloat16* rep = ws.pub_out;
+        if (is_edit) {
+            cublas_.linear_bf16(
+                cand_rows,
+                W,
+                W,
+                ws.delta_hid,
+                params.bf16(ids.edit2_w),
+                nullptr,
+                ws.priv_out,
+                GemmEpilogue::Default,
+                nullptr,
+                stream
+            );
+            kernels::launch_cat2_ln_fwd_bf16(
+                ws.priv_out,
+                ws.pub_out,
+                params.bf16(ids.fuse_ln_w),
+                params.bf16(ids.fuse_ln_b),
+                ws.fuse_ln,
+                ws.fuse_mean,
+                ws.fuse_rstd,
+                cand_rows,
+                W,
+                stream
+            );
+            cublas_.linear_bf16(
+                cand_rows,
+                W,
+                2 * W,
+                ws.fuse_ln,
+                params.bf16(ids.fuse1_w),
+                params.bf16(ids.fuse1_b),
+                ws.fuse_h1,
+                GemmEpilogue::GeluAuxBias,
+                ws.fuse_h1_pre,
+                stream
+            );
+            cublas_.linear_bf16(
+                cand_rows,
+                W,
+                W,
+                ws.fuse_h1,
+                params.bf16(ids.fuse3_w),
+                params.bf16(ids.fuse3_b),
+                ws.fuse_out,
+                GemmEpilogue::Bias,
+                nullptr,
+                stream
+            );
+            rep = ws.fuse_out;
+        }
+        kernels::launch_ln_fwd_bf16(
+            rep,
+            params.bf16(ids.score_ln_w),
+            params.bf16(ids.score_ln_b),
+            ws.score_ln,
+            ws.score_mean,
+            ws.score_rstd,
+            cand_rows,
+            W,
+            stream
+        );
+        cublas_.linear_bf16(
+            cand_rows,
+            W,
+            W,
+            ws.score_ln,
+            params.bf16(ids.score1_w),
+            params.bf16(ids.score1_b),
+            ws.score_h1,
+            GemmEpilogue::GeluAuxBias,
+            ws.score_h1_pre,
+            stream
+        );
+        kernels::launch_dot1_bias_bf16(
+            ws.score_h1,
+            params.bf16(ids.score3_w),
+            params.bf16(ids.score3_b),
+            ws.logits_f32,
+            cand_rows,
+            W,
+            stream
+        );
     }
-
-    kernels::launch_ln_fwd_bf16(
-        rep,
-        params.bf16(ids.score_ln_w),
-        params.bf16(ids.score_ln_b),
-        ws.score_ln,
-        ws.score_mean,
-        ws.score_rstd,
-        cand_rows,
-        W,
-        stream
-    );
-    cublas_.linear_bf16(
-        cand_rows,
-        W,
-        W,
-        ws.score_ln,
-        params.bf16(ids.score1_w),
-        params.bf16(ids.score1_b),
-        ws.score_h1,
-        GemmEpilogue::GeluAuxBias,
-        ws.score_h1_pre,
-        stream
-    );
-    kernels::launch_dot1_bias_bf16(
-        ws.score_h1,
-        params.bf16(ids.score3_w),
-        params.bf16(ids.score3_b),
-        ws.logits_f32,
-        cand_rows,
-        W,
-        stream
-    );
 
     // 2. PPO or BC loss and output gradients.
     kernels::launch_ppo_or_bc_loss_bwd(
@@ -832,60 +893,6 @@ void PolicyTrainer::forward_bf16_impl(
         ppo_cfg.clip,
         ppo_cfg.value_coef,
         ppo_cfg.entropy_coef,
-        stream
-    );
-}
-
-void PolicyTrainer::forward_backward_bf16(
-    const PolicyParams& params,
-    PolicyOptimState& optim,
-    PolicyTrainWorkspace& ws,
-    const __nv_bfloat16* tokens_bf16,
-    const std::int8_t* desc_i8,
-    const std::uint32_t* offsets,
-    const std::uint8_t* legal_count,
-    const std::uint8_t* chosen_idx,
-    const float* target,
-    const float* old_logp,
-    const float* old_value,
-    int batch,
-    int cand_rows,
-    const PpoConfig& ppo_cfg,
-    cudaStream_t stream
-) {
-    if (batch <= 0) {
-        return;
-    }
-    if (batch > ws.max_batch() || cand_rows > ws.max_cand_rows()) {
-        throw std::invalid_argument("PolicyTrainer::forward_backward_bf16 exceeds workspace");
-    }
-    forward_bf16_impl(
-        params,
-        ws,
-        tokens_bf16,
-        desc_i8,
-        offsets,
-        legal_count,
-        chosen_idx,
-        target,
-        old_logp,
-        old_value,
-        batch,
-        cand_rows,
-        ppo_cfg,
-        stream
-    );
-    backward_bf16_impl(
-        params,
-        optim,
-        ws,
-        tokens_bf16,
-        desc_i8,
-        offsets,
-        legal_count,
-        batch,
-        cand_rows,
-        ppo_cfg,
         stream
     );
 }

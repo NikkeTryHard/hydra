@@ -533,41 +533,56 @@ void PolicyRunner::forward_ragged_bf16(
 
     // 3. Critic head. It only runs when the caller asks for values.
     if (out_values_f32 != nullptr) {
-        kernels::launch_gather_pair_ln_fwd_bf16(
-            ws.encoded,
-            params.bf16(ids.critic_ln_w),
-            params.bf16(ids.critic_ln_b),
-            ws.critic_ln,
-            nullptr,
-            nullptr,
-            batch,
-            kTokenCount,
-            kMatchToken,
-            kSelfSeatToken,
-            W,
-            stream
-        );
-        cublas_.linear_bf16(
-            batch,
-            W,
-            2 * W,
-            ws.critic_ln,
-            params.bf16(ids.critic1_w),
-            params.bf16(ids.critic1_b),
-            ws.critic_h1,
-            GemmEpilogue::GeluBias,
-            nullptr,
-            stream
-        );
-        kernels::launch_dot1_bias_bf16(
-            ws.critic_h1,
-            params.bf16(ids.critic3_w),
-            params.bf16(ids.critic3_b),
-            out_values_f32,
-            batch,
-            W,
-            stream
-        );
+        if (W == 128) {
+            kernels::CriticFwdParams cp{};
+            cp.encoded = ws.encoded;
+            cp.critic_ln_w = params.bf16(ids.critic_ln_w);
+            cp.critic_ln_b = params.bf16(ids.critic_ln_b);
+            cp.critic1_w = params.bf16(ids.critic1_w);
+            cp.critic1_b = params.bf16(ids.critic1_b);
+            cp.critic3_w = params.bf16(ids.critic3_w);
+            cp.critic3_b = params.bf16(ids.critic3_b);
+            cp.values_f32 = out_values_f32;
+            cp.idx0 = kMatchToken;
+            cp.idx1 = kSelfSeatToken;
+            kernels::launch_critic_fwd_bf16(cp, batch, false, stream);
+        } else {
+            kernels::launch_gather_pair_ln_fwd_bf16(
+                ws.encoded,
+                params.bf16(ids.critic_ln_w),
+                params.bf16(ids.critic_ln_b),
+                ws.critic_ln,
+                nullptr,
+                nullptr,
+                batch,
+                kTokenCount,
+                kMatchToken,
+                kSelfSeatToken,
+                W,
+                stream
+            );
+            cublas_.linear_bf16(
+                batch,
+                W,
+                2 * W,
+                ws.critic_ln,
+                params.bf16(ids.critic1_w),
+                params.bf16(ids.critic1_b),
+                ws.critic_h1,
+                GemmEpilogue::GeluBias,
+                nullptr,
+                stream
+            );
+            kernels::launch_dot1_bias_bf16(
+                ws.critic_h1,
+                params.bf16(ids.critic3_w),
+                params.bf16(ids.critic3_b),
+                out_values_f32,
+                batch,
+                W,
+                stream
+            );
+        }
     }
 
     if (cand_rows <= 0 || out_logits_f32 == nullptr) {
@@ -700,6 +715,33 @@ void PolicyRunner::forward_ragged_bf16(
         W,
         stream
     );
+
+    if (is_edit && W == 128 && debug == nullptr) {
+        if (run_fp8) {
+            kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
+        }
+        kernels::ScorerEditMlpFwdParams sp{};
+        sp.desc_hid = ws.desc_hid;
+        sp.delta_hid = ws.delta_hid;
+        sp.desc_p2_w = params.bf16(ids.desc_p2_w);
+        sp.desc_p2_b = params.bf16(ids.desc_p2_b);
+        sp.edit2_w = params.bf16(ids.edit2_w);
+        sp.fuse_ln_w = params.bf16(ids.fuse_ln_w);
+        sp.fuse_ln_b = params.bf16(ids.fuse_ln_b);
+        sp.fuse1_w = params.bf16(ids.fuse1_w);
+        sp.fuse1_b = params.bf16(ids.fuse1_b);
+        sp.fuse3_w = params.bf16(ids.fuse3_w);
+        sp.fuse3_b = params.bf16(ids.fuse3_b);
+        sp.score_ln_w = params.bf16(ids.score_ln_w);
+        sp.score_ln_b = params.bf16(ids.score_ln_b);
+        sp.score1_w = params.bf16(ids.score1_w);
+        sp.score1_b = params.bf16(ids.score1_b);
+        sp.score3_w = params.bf16(ids.score3_w);
+        sp.score3_b = params.bf16(ids.score3_b);
+        sp.logits_f32 = out_logits_f32;
+        kernels::launch_scorer_edit_mlp_fwd_bf16(sp, cand_rows, false, stream);
+        return;
+    }
 
     cublas_.linear_bf16(
         cand_rows,
