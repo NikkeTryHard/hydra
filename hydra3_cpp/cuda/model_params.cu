@@ -393,11 +393,18 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
                 fh1, fo, sln, sh1, cln, ch1, fp8a, fp8sc, fp8isc, fp8am, fp8hist, fp8cur;
         };
         Offs o{};
-        o.xa = p.reserve<T>(B * S * W);
+        // Place the hottest rollout buffers (x_a, fp8_a, qkv, attn_o) contiguously at
+        // the front of the arena so a single L2 AccessPolicyWindow pins them.
+        o.xa = p.reserve<T>(B * S * W, 256U);
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            const std::size_t fp8_elems =
+                std::max(B * S * W, B * static_cast<std::size_t>(kTileFaces) * W);
+            o.fp8a = p.reserve<std::uint8_t>(fp8_elems, 256U);
+        }
+        o.qkv = p.reserve<T>(B * S * 3U * W, 256U);
+        o.ao = p.reserve<T>(B * S * W, 256U);
         o.xb = p.reserve<T>(B * S * W);
         o.ln = p.reserve<T>(B * S * W);
-        o.qkv = p.reserve<T>(B * S * 3U * W);
-        o.ao = p.reserve<T>(B * S * W);
         o.h1 = p.reserve<T>(B * S * F);
         o.enc = p.reserve<T>(B * S * W);
         o.ti = p.reserve<T>(B * static_cast<std::size_t>(kTileFaces) * W);
@@ -418,10 +425,7 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
         o.cln = p.reserve<T>(B * 2U * W);
         o.ch1 = p.reserve<T>(B * W);
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-            const std::size_t fp8_elems =
-                std::max(B * S * std::max(W, F), B * static_cast<std::size_t>(kTileFaces) * W);
             const std::size_t fp8_slots = 5U * static_cast<std::size_t>(cfg.depth) + 5U;
-            o.fp8a = p.reserve<std::uint8_t>(fp8_elems, 64U);
             o.fp8sc = p.reserve<float>(fp8_slots, 64U);
             o.fp8isc = p.reserve<float>(fp8_slots, 64U);
             o.fp8am = p.reserve<std::uint32_t>(fp8_slots, 64U);
@@ -470,6 +474,10 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
     fp8_scales.num_e4m3 = 5 * cfg.depth + 5;
     fp8_scales.total_slots = 5 * cfg.depth + 5;
     kernels::launch_fp8_init_delayed_scales(fp8_scales, nullptr);
+    l2_persist_base = x_a;
+    // Pin x_a + fp8_a (~14.6 MiB at B=1024), preserving >33 MiB of normal L2 for
+    // qkv, weights, and scorer intermediates.
+    l2_persist_bytes = bo.qkv - bo.xa;
 
     if (enable_fp32) {
         const auto fo = plan_type(float{}, fp32_arena_);
@@ -525,7 +533,11 @@ void PolicyRunner::prepare_bf16(
             );
         }
     };
-    prep(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);  // features
+    if (W == 128) {
+        kernels::prepare_embed_ln_kernels();
+    } else {
+        prep(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);  // features
+    }
     if (run_fp8) {
         const bool run_mxfp8_fused = (W == 128) && (F > 0) && ((F % 128) == 0) &&
             (cfg.heads == 4) && (cfg.head_dim() == 32) && kernels::mxfp8_fused_gemm_available();

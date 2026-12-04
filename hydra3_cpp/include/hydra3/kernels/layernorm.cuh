@@ -10,6 +10,50 @@ namespace hydra3::kernels {
 
 // LayerNorm, residual, concat, and elementwise backward kernels.
 
+void prepare_embed_ln_kernels() noexcept;
+
+void launch_embed_ln_bf16_to_fp8_e4m3(
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* features_w,
+    const __nv_bfloat16* features_b,
+    const __nv_bfloat16* role_table,
+    const __nv_bfloat16* norm_in_w,
+    const __nv_bfloat16* norm_in_b,
+    const __nv_bfloat16* norm_attn_w,
+    const __nv_bfloat16* norm_attn_b,
+    __nv_bfloat16* x_pre_out,
+    __nv_bfloat16* x_in0_out,
+    float* norm_in_mean,
+    float* norm_in_rstd,
+    std::uint8_t* ln_attn_fp8_out,
+    float* ln_attn_mean,
+    float* ln_attn_rstd,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int rows,
+    cudaStream_t stream
+);
+
+void launch_embed_ln_bf16(
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* features_w,
+    const __nv_bfloat16* features_b,
+    const __nv_bfloat16* role_table,
+    const __nv_bfloat16* norm_in_w,
+    const __nv_bfloat16* norm_in_b,
+    const __nv_bfloat16* norm_attn_w,
+    const __nv_bfloat16* norm_attn_b,
+    __nv_bfloat16* x_pre_out,
+    __nv_bfloat16* x_in0_out,
+    float* norm_in_mean,
+    float* norm_in_rstd,
+    __nv_bfloat16* ln_attn_bf16_out,
+    float* ln_attn_mean,
+    float* ln_attn_rstd,
+    int rows,
+    cudaStream_t stream
+);
+
 void launch_add_role_ln_fwd_bf16(
     const __nv_bfloat16* x_proj,
     const __nv_bfloat16* role_table,

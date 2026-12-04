@@ -52,71 +52,128 @@ void PolicyRunner::forward_ragged_bf16(
         const std::size_t row_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch) *
             static_cast<std::size_t>(W);
 
-        // 1. Token embedding, role bias, and norm_in.
-        cublas_.linear_bf16(
-            bs_ch,
-            W,
-            kTokenWidth,
-            tokens_bf16 + tok_off,
-            params.bf16(ids.features_w),
-            params.bf16(ids.features_b),
-            ws.x_b,
-            GemmEpilogue::Bias,
-            nullptr,
-            stream
-        );
-        kernels::launch_add_role_ln_fwd_bf16(
-            ws.x_b,
-            params.role_table_bf16(),
-            params.bf16(ids.norm_in_w),
-            params.bf16(ids.norm_in_b),
-            nullptr,
-            ws.x_a,
-            nullptr,
-            nullptr,
-            b_ch,
-            kTokenCount,
-            W,
-            stream
-        );
-        if (debug != nullptr) {
-            detail::download_bf16_as_f32(
-                ws.x_a,
-                static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
-                debug->x_in,
-                stream
-            );
-            debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
-        }
-
-        // 2. Encoder residual blocks: pre-norm attention and a pre-norm FFN with a
-        //    fused residual add and LayerNorm.
-        if (run_fp8) {
-            kernels::launch_ln_fwd_bf16_to_fp8_e4m3(
-                ws.x_a,
-                params.bf16(ids.blocks[0].norm_attn_w),
-                params.bf16(ids.blocks[0].norm_attn_b),
-                ws.fp8_a,
-                nullptr,
-                nullptr,
-                sc.inv_scale + 0,
-                sc.amax_cur + 0,
-                bs_ch,
-                W,
-                stream
-            );
+        // 1. Token embedding, role bias, norm_in, and Layer-0 norm_attn.
+        const bool use_fused_embed = (W == 128) && (cfg.depth > 0) &&
+            ((reinterpret_cast<std::uintptr_t>(tokens_bf16 + tok_off) & 15U) == 0U);
+        if (use_fused_embed) {
+            if (run_fp8) {
+                kernels::launch_embed_ln_bf16_to_fp8_e4m3(
+                    tokens_bf16 + tok_off,
+                    params.bf16(ids.features_w),
+                    params.bf16(ids.features_b),
+                    params.role_table_bf16(),
+                    params.bf16(ids.norm_in_w),
+                    params.bf16(ids.norm_in_b),
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    nullptr,
+                    ws.x_a,
+                    nullptr,
+                    nullptr,
+                    ws.fp8_a,
+                    nullptr,
+                    nullptr,
+                    sc.inv_scale + 0,
+                    sc.amax_cur + 0,
+                    bs_ch,
+                    stream
+                );
+            } else {
+                kernels::launch_embed_ln_bf16(
+                    tokens_bf16 + tok_off,
+                    params.bf16(ids.features_w),
+                    params.bf16(ids.features_b),
+                    params.role_table_bf16(),
+                    params.bf16(ids.norm_in_w),
+                    params.bf16(ids.norm_in_b),
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    nullptr,
+                    ws.x_a,
+                    nullptr,
+                    nullptr,
+                    ws.ln_buf,
+                    nullptr,
+                    nullptr,
+                    bs_ch,
+                    stream
+                );
+            }
+            if (debug != nullptr) {
+                detail::download_bf16_as_f32(
+                    ws.x_a,
+                    static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+                    debug->x_in,
+                    stream
+                );
+                debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
+            }
         } else {
-            kernels::launch_ln_fwd_bf16(
-                ws.x_a,
-                params.bf16(ids.blocks[0].norm_attn_w),
-                params.bf16(ids.blocks[0].norm_attn_b),
-                ws.ln_buf,
-                nullptr,
-                nullptr,
+            cublas_.linear_bf16(
                 bs_ch,
+                W,
+                kTokenWidth,
+                tokens_bf16 + tok_off,
+                params.bf16(ids.features_w),
+                params.bf16(ids.features_b),
+                ws.x_b,
+                GemmEpilogue::Bias,
+                nullptr,
+                stream
+            );
+            kernels::launch_add_role_ln_fwd_bf16(
+                ws.x_b,
+                params.role_table_bf16(),
+                params.bf16(ids.norm_in_w),
+                params.bf16(ids.norm_in_b),
+                nullptr,
+                ws.x_a,
+                nullptr,
+                nullptr,
+                b_ch,
+                kTokenCount,
                 W,
                 stream
             );
+            if (debug != nullptr) {
+                detail::download_bf16_as_f32(
+                    ws.x_a,
+                    static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+                    debug->x_in,
+                    stream
+                );
+                debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
+            }
+
+            // 2. Encoder residual blocks: pre-norm attention and a pre-norm FFN with a
+            //    fused residual add and LayerNorm.
+            if (run_fp8) {
+                kernels::launch_ln_fwd_bf16_to_fp8_e4m3(
+                    ws.x_a,
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.fp8_a,
+                    nullptr,
+                    nullptr,
+                    sc.inv_scale + 0,
+                    sc.amax_cur + 0,
+                    bs_ch,
+                    W,
+                    stream
+                );
+            } else {
+                kernels::launch_ln_fwd_bf16(
+                    ws.x_a,
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.ln_buf,
+                    nullptr,
+                    nullptr,
+                    bs_ch,
+                    W,
+                    stream
+                );
+            }
         }
         const bool run_mxfp8_fused = run_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
             (cfg.heads == 4) && (cfg.head_dim() == 32) && kernels::mxfp8_fused_gemm_available();

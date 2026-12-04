@@ -248,18 +248,21 @@ __global__ __launch_bounds__(256, 1) void mxfp8_n128_k384_dx_ln_bwd_kernel(
             const int gr = mb + warp_m + g_row + sub * 8;
             const bool valid = (gr < M);
             const std::size_t row_off = static_cast<std::size_t>(gr) * 128U + warp_n;
-            x_raw[sub][0] = valid ? __ldg(reinterpret_cast<const uint4*>(x_in + row_off + q_id * 8))
-                                  : make_uint4(0U, 0U, 0U, 0U);
+            // Streaming loads (__ldcs) for one-shot saved forward activations so they
+            // do not evict hot weights and recurring gradients from L2.
+            x_raw[sub][0] = valid
+                ? __ldcs(reinterpret_cast<const uint4*>(x_in + row_off + q_id * 8))
+                : make_uint4(0U, 0U, 0U, 0U);
             x_raw[sub][1] = valid
-                ? __ldg(reinterpret_cast<const uint4*>(x_in + row_off + 32 + q_id * 8))
+                ? __ldcs(reinterpret_cast<const uint4*>(x_in + row_off + 32 + q_id * 8))
                 : make_uint4(0U, 0U, 0U, 0U);
             dr_raw[sub][0] = valid ? *reinterpret_cast<const uint4*>(d_res + row_off + q_id * 8)
                                    : make_uint4(0U, 0U, 0U, 0U);
             dr_raw[sub][1] = valid
                 ? *reinterpret_cast<const uint4*>(d_res + row_off + 32 + q_id * 8)
                 : make_uint4(0U, 0U, 0U, 0U);
-            m_row[sub] = valid ? __ldg(mean_in + gr) : 0.0f;
-            rs_row[sub] = valid ? __ldg(rstd_in + gr) : 0.0f;
+            m_row[sub] = valid ? __ldcs(mean_in + gr) : 0.0f;
+            rs_row[sub] = valid ? __ldcs(rstd_in + gr) : 0.0f;
         }
 
         uint4 x_tr[2][2];

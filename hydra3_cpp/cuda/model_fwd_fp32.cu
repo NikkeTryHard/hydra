@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "detail/l2_persist.hpp"
 #include "detail/model_debug.hpp"
 #include "hydra3/model.hpp"
 
@@ -661,6 +662,7 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
             batch.step_cohort_async(views.ext_actions, stream);
 
             cuda_check(cudaStreamEndCapture(stream, &graph), "rollout end capture");
+            detail::apply_l2_persist_window(graph, ws_.l2_persist_base, ws_.l2_persist_bytes);
             cuda_check(
                 cudaGraphInstantiate(&graph_exec_[t], graph, 0),
                 "rollout instantiate graph"

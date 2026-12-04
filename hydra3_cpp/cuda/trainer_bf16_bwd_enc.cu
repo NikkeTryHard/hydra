@@ -15,7 +15,10 @@ void backward_bf16_encoder(
     const __nv_bfloat16* tokens_bf16,
     int batch,
     bool run_fp8,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaStream_t aux_stream,
+    cudaEvent_t ev_fork,
+    cudaEvent_t ev_join
 ) {
     const ModelConfig& cfg = params.config();
     const PolicyParamIds& ids = params.ids();
@@ -33,6 +36,15 @@ void backward_bf16_encoder(
     const auto& sc = ws.fp8_scales;
     const int s_qkv_base = cfg.depth * 4 + 5;
     const int bwd_base = cfg.depth * 5 + 5;
+    const bool can_fork = (aux_stream != nullptr) && (ev_fork != nullptr) && (ev_join != nullptr);
+    auto fork_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_fork, stream), "enc_bwd fork record");
+        cuda_check(cudaStreamWaitEvent(aux_stream, ev_fork, 0), "enc_bwd fork wait");
+    };
+    auto join_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_join, aux_stream), "enc_bwd join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "enc_bwd join wait");
+    };
 
     // Encoder backward with all forward activations saved (zero recompute).
     const bool use_fused_dgelu_bgrad = cublas.is_prepared(
@@ -91,7 +103,13 @@ void backward_bf16_encoder(
                 const int sb = bwd_base + l * 4;
 
                 // FFN backward in FP8 E5M2 x E4M3 (zero separate quantize passes).
+                // Overlap each custom MXFP8 dW on aux_stream with the concurrent dX
+                // chain on stream (disjoint outputs; joined before buffer reuse).
+                const bool fork_dw = run_mxfp8_fused && can_fork;
                 if (run_mxfp8_fused) {
+                    if (fork_dw) {
+                        fork_aux();
+                    }
                     kernels::launch_mxfp8_dw_fp32(
                         fp8_grad_res_c,
                         sc.scale + sb + 0,
@@ -102,7 +120,7 @@ void backward_bf16_encoder(
                         W,
                         F,
                         true,
-                        stream
+                        fork_dw ? aux_stream : stream
                     );
                 } else {
                     cublas.linear_bwd_dw_fp8_f32(
@@ -172,7 +190,13 @@ void backward_bf16_encoder(
                         );
                     }
                 }
+                if (fork_dw) {
+                    join_aux();
+                }
                 if (run_mxfp8_fused) {
+                    if (fork_dw) {
+                        fork_aux();
+                    }
                     kernels::launch_mxfp8_dw_fp32(
                         ws.fp8_grad_a,
                         sc.scale + sb + 1,
@@ -183,7 +207,7 @@ void backward_bf16_encoder(
                         F,
                         W,
                         true,
-                        stream
+                        fork_dw ? aux_stream : stream
                     );
                 } else {
                     cublas.linear_bwd_dw_fp8_f32(
@@ -253,8 +277,15 @@ void backward_bf16_encoder(
                     );
                 }
 
+                if (fork_dw) {
+                    join_aux();
+                }
+
                 // Attention backward in FP8 E5M2 x E4M3 (zero separate quantize passes).
                 if (run_mxfp8_fused) {
+                    if (fork_dw) {
+                        fork_aux();
+                    }
                     kernels::launch_mxfp8_dw_fp32(
                         fp8_grad_res_c,
                         sc.scale + sb + 2,
@@ -265,7 +296,7 @@ void backward_bf16_encoder(
                         W,
                         W,
                         true,
-                        stream
+                        fork_dw ? aux_stream : stream
                     );
                 } else {
                     cublas.linear_bwd_dw_fp8_f32(
@@ -339,7 +370,13 @@ void backward_bf16_encoder(
                         params.bf16(b.qkv_b)
                     );
                 }
+                if (fork_dw) {
+                    join_aux();
+                }
                 if (run_mxfp8_fused) {
+                    if (fork_dw) {
+                        fork_aux();
+                    }
                     kernels::launch_mxfp8_dw_fp32(
                         ws.fp8_grad_a,
                         sc.scale + sb + 3,
@@ -350,7 +387,7 @@ void backward_bf16_encoder(
                         3 * W,
                         W,
                         true,
-                        stream
+                        fork_dw ? aux_stream : stream
                     );
                 } else {
                     cublas.linear_bwd_dw_fp8_f32(
@@ -419,6 +456,9 @@ void backward_bf16_encoder(
                         (l > 0) ? (sc.amax_cur + s_next_ff) : nullptr,
                         ws.ln_bwd_partial
                     );
+                }
+                if (fork_dw) {
+                    join_aux();
                 }
                 continue;
             }
@@ -608,6 +648,9 @@ void backward_bf16_encoder(
             nullptr,
             ws.ln_bwd_partial
         );
+        if (can_fork) {
+            fork_aux();
+        }
         kernels::launch_role_table_bwd_bf16(
             ws.d_branch,
             optim.grad(params, ids.role_suit),
@@ -617,7 +660,7 @@ void backward_bf16_encoder(
             optim.grad(params, ids.role_match),
             b_ch,
             W,
-            stream
+            can_fork ? aux_stream : stream
         );
         cublas.linear_bwd_dw_bf16_f32(
             bs_ch,
@@ -629,6 +672,9 @@ void backward_bf16_encoder(
             true,
             stream
         );
+        if (can_fork) {
+            join_aux();
+        }
     }
     if (run_fp8) {
         kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);

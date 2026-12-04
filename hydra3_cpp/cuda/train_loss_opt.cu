@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
     const int b = static_cast<int>(blockIdx.x) * kSampleWarpsPerBlock + warp;
 
     __shared__ float s_m[kSampleWarpsPerBlock][6];
-    if (lane < 6) {
+    if (b >= batch && lane < 6) {
         s_m[warp][lane] = 0.0f;
     }
 
@@ -687,8 +687,13 @@ void launch_gradnorm_and_adamw_vec4(
         return;
     }
     const std::size_t n4 = padded_numel / 4U;
-    (void)cudaMemsetAsync(d_sum_sq, 0, sizeof(float), stream);
-    (void)cudaMemsetAsync(d_step_nonfinite, 0, sizeof(std::uint32_t), stream);
+    if (reinterpret_cast<const std::byte*>(d_step_nonfinite) ==
+        reinterpret_cast<const std::byte*>(d_sum_sq) + sizeof(float)) {
+        (void)cudaMemsetAsync(d_sum_sq, 0, sizeof(float) + sizeof(std::uint32_t), stream);
+    } else {
+        (void)cudaMemsetAsync(d_sum_sq, 0, sizeof(float), stream);
+        (void)cudaMemsetAsync(d_step_nonfinite, 0, sizeof(std::uint32_t), stream);
+    }
     gradnorm_partial_kernel<<<144U, 256U, 0, stream>>>(grad_fp32, n4, d_sum_sq, d_step_nonfinite);
     adamw_vec4_kernel<<<144U, 256U, 0, stream>>>(
         fp32_master,

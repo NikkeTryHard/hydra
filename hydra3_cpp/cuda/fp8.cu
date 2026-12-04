@@ -149,6 +149,66 @@ __global__ __launch_bounds__(256) void quantize_fp8_weights_kernel(Fp8WeightBatc
     std::uint8_t* dst_t = batch.dst_t[m_idx];
     const auto rows_u = static_cast<std::size_t>(batch.rows[m_idx]);
     const auto cols_u = static_cast<std::size_t>(batch.cols[m_idx]);
+    if (dst_t != nullptr && (rows_u % 64U) == 0U && (cols_u % 64U) == 0U) {
+        // Vectorized 64x64 SMEM tile quantize + transpose (256 threads: 16B uint4
+        // BF16 reads, 8B uint2 E4M3 writes, 4x fewer barriers than 32x32).
+        __shared__ std::uint8_t s_tile64[64][65];
+        const std::size_t lr0 = static_cast<std::size_t>(threadIdx.x >> 3U);  // 0..31
+        const std::size_t lc8 = static_cast<std::size_t>(threadIdx.x & 7U) * 8U;  // 0..56
+        for (std::size_t rb = 0U; rb < rows_u; rb += 64U) {
+            for (std::size_t cb = 0U; cb < cols_u; cb += 64U) {
+#pragma unroll
+                for (std::size_t p = 0U; p < 2U; ++p) {
+                    const std::size_t lr = lr0 + p * 32U;
+                    const std::size_t r = rb + lr;
+                    const std::size_t c = cb + lc8;
+                    const uint4 raw = *reinterpret_cast<const uint4*>(src + r * cols_u + c);
+                    const float2 f0 =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                    const float2 f1 =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                    const float2 f2 =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+                    const float2 f3 =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+                    const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
+                    const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
+                    const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
+                    const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
+                    const std::uint32_t lo = static_cast<std::uint32_t>(p0.__x) |
+                        (static_cast<std::uint32_t>(p1.__x) << 16U);
+                    const std::uint32_t hi = static_cast<std::uint32_t>(p2.__x) |
+                        (static_cast<std::uint32_t>(p3.__x) << 16U);
+                    *reinterpret_cast<uint2*>(dst + r * cols_u + c) = make_uint2(lo, hi);
+                    s_tile64[lr][lc8 + 0U] = static_cast<std::uint8_t>(lo & 0xFFU);
+                    s_tile64[lr][lc8 + 1U] = static_cast<std::uint8_t>((lo >> 8U) & 0xFFU);
+                    s_tile64[lr][lc8 + 2U] = static_cast<std::uint8_t>((lo >> 16U) & 0xFFU);
+                    s_tile64[lr][lc8 + 3U] = static_cast<std::uint8_t>((lo >> 24U) & 0xFFU);
+                    s_tile64[lr][lc8 + 4U] = static_cast<std::uint8_t>(hi & 0xFFU);
+                    s_tile64[lr][lc8 + 5U] = static_cast<std::uint8_t>((hi >> 8U) & 0xFFU);
+                    s_tile64[lr][lc8 + 6U] = static_cast<std::uint8_t>((hi >> 16U) & 0xFFU);
+                    s_tile64[lr][lc8 + 7U] = static_cast<std::uint8_t>((hi >> 24U) & 0xFFU);
+                }
+                __syncthreads();
+#pragma unroll
+                for (std::size_t p = 0U; p < 2U; ++p) {
+                    const std::size_t lr = lr0 + p * 32U;
+                    const std::uint32_t tlo = static_cast<std::uint32_t>(s_tile64[lc8 + 0U][lr]) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 1U][lr]) << 8U) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 2U][lr]) << 16U) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 3U][lr]) << 24U);
+                    const std::uint32_t thi = static_cast<std::uint32_t>(s_tile64[lc8 + 4U][lr]) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 5U][lr]) << 8U) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 6U][lr]) << 16U) |
+                        (static_cast<std::uint32_t>(s_tile64[lc8 + 7U][lr]) << 24U);
+                    *reinterpret_cast<uint2*>(dst_t + (cb + lr) * rows_u + (rb + lc8)) =
+                        make_uint2(tlo, thi);
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
     if (dst_t != nullptr && (rows_u % 32U) == 0U && (cols_u % 32U) == 0U) {
         // Vectorized 32x32 SMEM tile quantize + transpose (256 threads: 32 rows x 8
         // 4-element vectors -> 8B coalesced BF16 reads, 4B coalesced E4M3 writes).

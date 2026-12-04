@@ -68,59 +68,106 @@ void PolicyTrainer::forward_bf16_impl(
         const std::size_t lse_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(b_ch) *
             static_cast<std::size_t>(cfg.heads * kTokenCount);
 
-        cublas_.linear_bf16(
-            bs_ch,
-            W,
-            kTokenWidth,
-            tokens_bf16 + tok_off,
-            params.bf16(ids.features_w),
-            params.bf16(ids.features_b),
-            ws.d_branch,
-            GemmEpilogue::Bias,
-            nullptr,
-            stream
-        );
-        kernels::launch_add_role_ln_fwd_bf16(
-            ws.d_branch,
-            params.role_table_bf16(),
-            params.bf16(ids.norm_in_w),
-            params.bf16(ids.norm_in_b),
-            ws.x_pre_in + row_off,
-            ws.x_in_blk[0] + row_off,
-            ws.norm_in_mean + stat_off,
-            ws.norm_in_rstd + stat_off,
-            b_ch,
-            kTokenCount,
-            W,
-            stream
-        );
-
-        if (run_fp8) {
-            kernels::launch_ln_fwd_bf16_to_fp8_e4m3(
-                ws.x_in_blk[0] + row_off,
-                params.bf16(ids.blocks[0].norm_attn_w),
-                params.bf16(ids.blocks[0].norm_attn_b),
-                ws.ln_attn_fp8[0] + row_off,
-                ws.ln_attn_mean[0] + stat_off,
-                ws.ln_attn_rstd[0] + stat_off,
-                sc.inv_scale + 0,
-                sc.amax_cur + 0,
-                bs_ch,
-                W,
-                stream
-            );
+        const bool use_fused_embed = (W == 128) && (cfg.depth > 0) &&
+            ((reinterpret_cast<std::uintptr_t>(tokens_bf16 + tok_off) & 15U) == 0U);
+        if (use_fused_embed) {
+            if (run_fp8) {
+                kernels::launch_embed_ln_bf16_to_fp8_e4m3(
+                    tokens_bf16 + tok_off,
+                    params.bf16(ids.features_w),
+                    params.bf16(ids.features_b),
+                    params.role_table_bf16(),
+                    params.bf16(ids.norm_in_w),
+                    params.bf16(ids.norm_in_b),
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.x_pre_in + row_off,
+                    ws.x_in_blk[0] + row_off,
+                    ws.norm_in_mean + stat_off,
+                    ws.norm_in_rstd + stat_off,
+                    ws.ln_attn_fp8[0] + row_off,
+                    ws.ln_attn_mean[0] + stat_off,
+                    ws.ln_attn_rstd[0] + stat_off,
+                    sc.inv_scale + 0,
+                    sc.amax_cur + 0,
+                    bs_ch,
+                    stream
+                );
+            } else {
+                kernels::launch_embed_ln_bf16(
+                    tokens_bf16 + tok_off,
+                    params.bf16(ids.features_w),
+                    params.bf16(ids.features_b),
+                    params.role_table_bf16(),
+                    params.bf16(ids.norm_in_w),
+                    params.bf16(ids.norm_in_b),
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.x_pre_in + row_off,
+                    ws.x_in_blk[0] + row_off,
+                    ws.norm_in_mean + stat_off,
+                    ws.norm_in_rstd + stat_off,
+                    ws.ln_attn_out[0] + row_off,
+                    ws.ln_attn_mean[0] + stat_off,
+                    ws.ln_attn_rstd[0] + stat_off,
+                    bs_ch,
+                    stream
+                );
+            }
         } else {
-            kernels::launch_ln_fwd_bf16(
-                ws.x_in_blk[0] + row_off,
-                params.bf16(ids.blocks[0].norm_attn_w),
-                params.bf16(ids.blocks[0].norm_attn_b),
-                ws.ln_attn_out[0] + row_off,
-                ws.ln_attn_mean[0] + stat_off,
-                ws.ln_attn_rstd[0] + stat_off,
+            cublas_.linear_bf16(
                 bs_ch,
+                W,
+                kTokenWidth,
+                tokens_bf16 + tok_off,
+                params.bf16(ids.features_w),
+                params.bf16(ids.features_b),
+                ws.d_branch,
+                GemmEpilogue::Bias,
+                nullptr,
+                stream
+            );
+            kernels::launch_add_role_ln_fwd_bf16(
+                ws.d_branch,
+                params.role_table_bf16(),
+                params.bf16(ids.norm_in_w),
+                params.bf16(ids.norm_in_b),
+                ws.x_pre_in + row_off,
+                ws.x_in_blk[0] + row_off,
+                ws.norm_in_mean + stat_off,
+                ws.norm_in_rstd + stat_off,
+                b_ch,
+                kTokenCount,
                 W,
                 stream
             );
+            if (run_fp8) {
+                kernels::launch_ln_fwd_bf16_to_fp8_e4m3(
+                    ws.x_in_blk[0] + row_off,
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.ln_attn_fp8[0] + row_off,
+                    ws.ln_attn_mean[0] + stat_off,
+                    ws.ln_attn_rstd[0] + stat_off,
+                    sc.inv_scale + 0,
+                    sc.amax_cur + 0,
+                    bs_ch,
+                    W,
+                    stream
+                );
+            } else {
+                kernels::launch_ln_fwd_bf16(
+                    ws.x_in_blk[0] + row_off,
+                    params.bf16(ids.blocks[0].norm_attn_w),
+                    params.bf16(ids.blocks[0].norm_attn_b),
+                    ws.ln_attn_out[0] + row_off,
+                    ws.ln_attn_mean[0] + stat_off,
+                    ws.ln_attn_rstd[0] + stat_off,
+                    bs_ch,
+                    W,
+                    stream
+                );
+            }
         }
 
         for (int l = 0; l < cfg.depth; ++l) {

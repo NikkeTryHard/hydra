@@ -74,6 +74,7 @@ add_library(hydra3_nn STATIC
     cuda/mxfp8_dw.cu
     cuda/ln_fwd_bf16.cu
     cuda/ln_fwd_bf16_aux.cu
+    cuda/embed_ln_bf16.cu
     cuda/ln_fwd_fp32.cu
     cuda/ln_bwd_bf16_stage1.cu
     cuda/ln_bwd_bf16.cu
@@ -257,6 +258,7 @@ add_test(NAME hydra3_nn_zero_spill
         attn_bwd_qkv_fp8_d32_h4_kernel
         ln_fwd_bf16_d128_kernel
         ln_fwd_bf16_to_fp8_d128_kernel
+        embed_ln_bf16_kernel
         ln_bwd_bf16_d128_kernel
         ln_bwd_bf16_d128_stage1_kernel
         ln_bwd_bf16_d128_stage1_t32_kernel

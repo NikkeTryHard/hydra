@@ -206,6 +206,10 @@ public:
     std::uint8_t* fp8_grad_res = nullptr;
     kernels::Fp8DelayedScaleState fp8_scales{};
 
+    // Contiguous hot recurring backward buffers for hardware L2 persistence pinning.
+    void* l2_persist_base = nullptr;
+    std::size_t l2_persist_bytes = 0U;
+
     // Optional FP32 activation buffers, allocated only when enable_fp32 is true.
     float* fx_pre_in = nullptr;
     std::vector<float*> fx_in_blk;
@@ -248,8 +252,13 @@ private:
 // backward pass, and the two-kernel gradient norm and AdamW step.
 class PolicyTrainer {
 public:
-    explicit PolicyTrainer(std::size_t cublas_ws_bytes = 32U * 1024U * 1024U, bool use_fp8 = false)
-        : cublas_(cublas_ws_bytes, true), use_fp8_(use_fp8) {}
+    explicit PolicyTrainer(std::size_t cublas_ws_bytes = 32U * 1024U * 1024U, bool use_fp8 = false);
+    ~PolicyTrainer();
+
+    PolicyTrainer(const PolicyTrainer&) = delete;
+    PolicyTrainer& operator=(const PolicyTrainer&) = delete;
+    PolicyTrainer(PolicyTrainer&&) = delete;
+    PolicyTrainer& operator=(PolicyTrainer&&) = delete;
 
     [[nodiscard]] bool use_fp8() const noexcept {
         return use_fp8_;
@@ -399,6 +408,9 @@ private:
 
     CublasLtContext cublas_;
     bool use_fp8_ = false;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t ev_fork_ = nullptr;
+    cudaEvent_t ev_join_ = nullptr;
 };
 
 // Minibatch PPO and behaviour-cloning trainer with three graphed candidate buckets:

@@ -160,14 +160,25 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         const std::size_t o_stage = p.reserve<std::byte>(stage_pool_bytes, 64U);
 
         // Pack hot recurring backward buffers contiguously for hardware L2 persistence
-        // (~26 MiB at B=1024, fitting inside RTX 5070's 30 MiB persisting L2 budget).
-        const std::size_t o_dr = p.reserve<__nv_bfloat16>(res_elems, 256U);
-        const std::size_t o_db = p.reserve<__nv_bfloat16>(res_elems, 256U);
+        // (<= 30 MiB at B=1024, fitting inside RTX 5070's 30 MiB persisting L2 cap).
+        // In FP8 mode, fp8_grad_a has the highest per-layer traffic (43.9 MiB/layer),
+        // so it is placed adjacent to ln_bwd_partial, fp8_grad_res, and d_res.
+        const std::size_t fp8_ga_elems = enable_fp8
+            ? std::max(
+                  std::max(enc_3d_elems, B * static_cast<std::size_t>(kTileFaces) * tile_mult * W),
+                  2U * N * W
+              )
+            : 0U;
         const std::size_t o_ln_part = p.reserve<float>(
             3U * static_cast<std::size_t>(kernels::kLnBwdMaxPartialBlocks) * 128U,
             256U
         );
         const std::size_t o_fp8_gr = enable_fp8 ? p.reserve<std::uint8_t>(bs_elems, 256U) : 0U;
+        const std::size_t o_dr = p.reserve<__nv_bfloat16>(res_elems, 256U);
+        const std::size_t o_fp8_ga = enable_fp8 ? p.reserve<std::uint8_t>(fp8_ga_elems, 256U) : 0U;
+        const std::size_t o_l2_end_fp8 = p.total_bytes(256U);
+        const std::size_t o_db = p.reserve<__nv_bfloat16>(res_elems, 256U);
+        const std::size_t o_l2_end = enable_fp8 ? o_l2_end_fp8 : p.total_bytes(256U);
 
         const std::size_t o_da = p.reserve<__nv_bfloat16>(aux_elems);
         const std::size_t o_bg = p.reserve<__nv_bfloat16>(std::max(F, 3U * W), 64U);
@@ -213,7 +224,6 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         const std::size_t sg_end = p.total_bytes(64U);
 
         std::size_t o_fp8_ti = 0U;
-        std::size_t o_fp8_ga = 0U;
         std::size_t o_fp8_sc = 0U;
         std::size_t o_fp8_isc = 0U;
         std::size_t o_fp8_am = 0U;
@@ -221,12 +231,7 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         std::size_t o_fp8_cur = 0U;
         const std::size_t fp8_slots = 9U * L + 10U;
         if (enable_fp8) {
-            const std::size_t fp8_ga_elems = std::max(
-                std::max(enc_3d_elems, B * static_cast<std::size_t>(kTileFaces) * tile_mult * W),
-                2U * N * W
-            );
             o_fp8_ti = p.reserve<std::uint8_t>(B * static_cast<std::size_t>(kTileFaces) * W, 64U);
-            o_fp8_ga = p.reserve<std::uint8_t>(fp8_ga_elems, 64U);
             o_fp8_sc = p.reserve<float>(fp8_slots, 64U);
             o_fp8_isc = p.reserve<float>(fp8_slots, 64U);
             o_fp8_am = p.reserve<std::uint32_t>(fp8_slots, 64U);
@@ -298,6 +303,14 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         d_res = bf16_arena_.at<__nv_bfloat16>(o_dr);
         d_branch = bf16_arena_.at<__nv_bfloat16>(o_db);
         ln_bwd_partial = bf16_arena_.at<float>(o_ln_part);
+        l2_persist_base = ln_bwd_partial;
+        // Pin ln_bwd_partial + fp8_grad_res + active chunk of d_res (~10.4 MiB at
+        // B=1024) so >37 MiB of normal L2 remains available for forward activations.
+        const std::size_t raw_l2_bytes = o_l2_end - o_ln_part;
+        const std::size_t chunk_dres_bytes = (res_elems / 2U) * sizeof(__nv_bfloat16);
+        const std::size_t tight_fp8_bytes = (o_dr - o_ln_part) + chunk_dres_bytes;
+        l2_persist_bytes = enable_fp8 ? std::min(raw_l2_bytes, tight_fp8_bytes)
+                                      : std::min(raw_l2_bytes, std::size_t{12U} * 1024U * 1024U);
         d_aux = bf16_arena_.at<__nv_bfloat16>(o_da);
         d_bgrad_bf16 = bf16_arena_.at<__nv_bfloat16>(o_bg);
 
@@ -436,6 +449,37 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
 
 // Policy trainer.
 
+PolicyTrainer::PolicyTrainer(std::size_t cublas_ws_bytes, bool use_fp8)
+    : cublas_(cublas_ws_bytes, true), use_fp8_(use_fp8) {
+    cuda_check(
+        cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking),
+        "PolicyTrainer aux_stream create"
+    );
+    cuda_check(
+        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming),
+        "PolicyTrainer ev_fork create"
+    );
+    cuda_check(
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming),
+        "PolicyTrainer ev_join create"
+    );
+}
+
+PolicyTrainer::~PolicyTrainer() {
+    if (ev_join_ != nullptr) {
+        (void)cudaEventDestroy(ev_join_);
+        ev_join_ = nullptr;
+    }
+    if (ev_fork_ != nullptr) {
+        (void)cudaEventDestroy(ev_fork_);
+        ev_fork_ = nullptr;
+    }
+    if (aux_stream_ != nullptr) {
+        (void)cudaStreamDestroy(aux_stream_);
+        aux_stream_ = nullptr;
+    }
+}
+
 void PolicyTrainer::prepare_bf16(
     const ModelConfig& cfg,
     int batch,
@@ -516,7 +560,11 @@ void PolicyTrainer::prepare_bf16(
 
     // Forward GEMMs (encoder uses L2-resident bs_enc chunks; qkv_b is fused into
     // attn_fwd/attn_bwd so qkv uses the faster Default epilogue).
-    prep_fwd(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);
+    if (W == 128) {
+        kernels::prepare_embed_ln_kernels();
+    } else {
+        prep_fwd(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);
+    }
     if (run_fp8) {
         const bool run_qkv_fp8 = (cfg.heads == 4) && (cfg.head_dim() == 32);
         const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&

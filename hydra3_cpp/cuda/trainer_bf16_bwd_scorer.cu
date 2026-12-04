@@ -343,6 +343,7 @@ void PolicyTrainer::backward_bf16_impl(
     __nv_bfloat16* d_seats = d_tiles + tiles_elems;
     __nv_bfloat16* d_global_in = d_seats + seats_elems;
 
+    bool forked_tile_dw = false;
     if (run_fp8) {
         const int s_dtile = bwd_base + cfg.depth * 4;
         kernels::launch_quantize_bf16_to_fp8_e5m2_delayed(
@@ -355,6 +356,14 @@ void PolicyTrainer::backward_bf16_impl(
         );
         if (run_mxfp8_fused && (tile_cols % 128) == 0) {
             // shared_grads_raw was zeroed before loss backward, so accumulate=true skips memset.
+            // Fork tiles_proj_dw onto aux_stream_ to overlap with tiles_proj_dx, seats, and global.
+            cudaStream_t dw_stream = stream;
+            if (aux_stream_ != nullptr) {
+                cuda_check(cudaEventRecord(ev_fork_, stream), "tiles_dw fork record");
+                cuda_check(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), "tiles_dw fork wait");
+                dw_stream = aux_stream_;
+                forked_tile_dw = true;
+            }
             kernels::launch_mxfp8_dw_fp32(
                 ws.fp8_grad_a,
                 sc.scale + s_dtile,
@@ -365,7 +374,7 @@ void PolicyTrainer::backward_bf16_impl(
                 tile_cols,
                 W,
                 true,
-                stream
+                dw_stream
             );
         } else {
             cublas_.linear_bwd_dw_fp8_f32(
@@ -475,6 +484,11 @@ void PolicyTrainer::backward_bf16_impl(
         stream
     );
 
+    if (forked_tile_dw) {
+        cuda_check(cudaEventRecord(ev_join_, aux_stream_), "tiles_dw join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "tiles_dw join wait");
+    }
+
     kernels::launch_unpack_scorer_grads_f32(
         ws.shared_grads,
         params.fp32(ids.desc_p0_w),
@@ -503,7 +517,19 @@ void PolicyTrainer::backward_bf16_impl(
         ppo_cfg.bc_mode
     );
 
-    detail::backward_bf16_encoder(cublas_, params, optim, ws, tokens_bf16, batch, run_fp8, stream);
+    detail::backward_bf16_encoder(
+        cublas_,
+        params,
+        optim,
+        ws,
+        tokens_bf16,
+        batch,
+        run_fp8,
+        stream,
+        aux_stream_,
+        ev_fork_,
+        ev_join_
+    );
 }
 
 }  // namespace hydra3

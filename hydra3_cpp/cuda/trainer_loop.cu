@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "detail/l2_persist.hpp"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3 {
@@ -40,6 +41,12 @@ void PolicyTrainer::step_optimizer_bf16(
     const auto& ids = params.ids();
     const auto& cfg = params.config();
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
+    const bool fork_role =
+        (aux_stream_ != nullptr) && (ev_fork_ != nullptr) && (ev_join_ != nullptr);
+    if (fork_role) {
+        cuda_check(cudaEventRecord(ev_fork_, stream), "opt role fork record");
+        cuda_check(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), "opt role fork wait");
+    }
     kernels::launch_build_role_table_bf16(
         params.bf16(ids.role_suit),
         params.bf16(ids.role_rank),
@@ -48,7 +55,7 @@ void PolicyTrainer::step_optimizer_bf16(
         params.bf16(ids.role_match),
         const_cast<__nv_bfloat16*>(params.role_table_bf16()),
         cfg.width,
-        stream
+        fork_role ? aux_stream_ : stream
     );
     kernels::launch_pack_scorer_weights_bf16(
         params.bf16(ids.desc_p0_w),
@@ -63,6 +70,10 @@ void PolicyTrainer::step_optimizer_bf16(
     );
     if (use_fp8_) {
         params.sync_fp8_weights(stream);
+    }
+    if (fork_role) {
+        cuda_check(cudaEventRecord(ev_join_, aux_stream_), "opt role join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "opt role join wait");
     }
 }
 
@@ -302,6 +313,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         );
         trainer.step_optimizer_bf16(params, optim, opt_cfg, stream);
         cuda_check(cudaStreamEndCapture(stream, &graph), "train_graph end capture");
+        detail::apply_l2_persist_window(graph, ws_.l2_persist_base, ws_.l2_persist_bytes);
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "train_graph instantiate");
         (void)cudaGraphDestroy(graph);
         return exec;

@@ -247,8 +247,12 @@ public:
     __nv_bfloat16* critic_h1 = nullptr;  // [B, D]
 
     // FP8 scratch and delayed-scaling state for fast Blackwell E4M3 rollout inference.
-    std::uint8_t* fp8_a = nullptr;  // [max(B*39*max(3*D, F), B*34*D)]
+    std::uint8_t* fp8_a = nullptr;  // [max(B*39*D, B*34*D)]
     kernels::Fp8DelayedScaleState fp8_scales{};
+
+    // Contiguous hot working set [x_a .. qkv] for hardware L2 persistence pinning.
+    void* l2_persist_base = nullptr;
+    std::size_t l2_persist_bytes = 0U;
 
     // Optional FP32 activation buffers, allocated only when enable_fp32 is true.
     float* fx_a = nullptr;

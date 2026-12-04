@@ -787,4 +787,103 @@ TEST(LayerNormEw, Dot1BiasAndRoleTableBwdAndCasts) {
     chk("bf16_add", co.get(), add_r, 1e-5, 1e-5);
 }
 
+TEST(LayerNormEw, FusedEmbedLnBf16AndFp8) {
+    std::mt19937_64 rng(808ULL);
+    constexpr int seq = hydra3::kTokenCount, k = hydra3::kTokenWidth, w = 128, rows = 5 * seq;
+    auto mkb = [&](int n, float lo = -0.5f, float hi = 0.5f) {
+        return Buf<bf16>(to_bf16(make_rand(rng, sz(n), lo, hi)));
+    };
+    Buf<bf16> tokb = mkb(rows * k), fwb = mkb(w * k), fbb = mkb(w), rtb = mkb(seq * w),
+              niwb = mkb(w, 0.5f, 1.5f), nibb = mkb(w), nawb = mkb(w, 0.5f, 1.5f), nabb = mkb(w),
+              xpre(sz(rows * w)), xin0(sz(rows * w)), ybf(sz(rows * w));
+    Buf<u8> y8(sz(rows * w));
+    Buf<float> m1(sz(rows)), rs1(sz(rows)), m2(sz(rows)), rs2(sz(rows)), isc(vf{20.0f});
+    Buf<u32> amax(1U);
+    const auto tok = f64(tokb.bf()), fw = f64(fwb.bf()), fb = f64(fbb.bf()), rt = f64(rtb.bf());
+    auto q1 = [](double v) {
+        return static_cast<double>(__bfloat162float(__float2bfloat16(static_cast<float>(v))));
+    };
+    vd xpre_ref(sz(rows * w));
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < w; ++c) {
+            double s = fb[sz(c)];
+            for (int j = 0; j < k; ++j)
+                s += tok[sz(r * k + j)] * fw[sz(c * k + j)];
+            xpre_ref[sz(r * w + c)] = q1(q1(s) + rt[sz((r % seq) * w + c)]);
+        }
+    auto r1 = cpu_ln_fwd(xpre_ref, f64(niwb.bf()), f64(nibb.bf()), rows, w);
+    for (double& v : r1.y)
+        v = q1(v);
+    const auto r2 = cpu_ln_fwd(r1.y, f64(nawb.bf()), f64(nabb.bf()), rows, w);
+    double ra = 0.0;
+    for (double v : r2.y)
+        ra = std::max(ra, std::fabs(v));
+    auto run = [&](const char* tag, bool fp8, bool stats) {
+        bf16* xp = stats ? xpre.d : nullptr;
+        float *p1 = stats ? m1.d : nullptr, *r1p = stats ? rs1.d : nullptr,
+              *p2 = stats ? m2.d : nullptr, *r2p = stats ? rs2.d : nullptr;
+        zero_all(xpre, xin0, m1, rs1, ybf, y8, m2, rs2, amax);
+        if (fp8)
+            launch_embed_ln_bf16_to_fp8_e4m3(
+                tokb,
+                fwb,
+                fbb,
+                rtb,
+                niwb,
+                nibb,
+                nawb,
+                nabb,
+                xp,
+                xin0,
+                p1,
+                r1p,
+                y8,
+                p2,
+                r2p,
+                isc,
+                amax,
+                rows,
+                S
+            );
+        else
+            launch_embed_ln_bf16(
+                tokb,
+                fwb,
+                fbb,
+                rtb,
+                niwb,
+                nibb,
+                nawb,
+                nabb,
+                xp,
+                xin0,
+                p1,
+                r1p,
+                ybf,
+                p2,
+                r2p,
+                rows,
+                S
+            );
+        sync();
+        chk(tag, xin0.bf(), r1.y, 3e-2, 2e-2);
+        if (fp8) {
+            chk8(tag, y8.get(), false, 0.05f, r2.y, 4e-2, 1.5e-1);
+            EXPECT_NEAR(std::bit_cast<float>(amax.get()[0]), ra, 1e-2 * (1.0 + ra));
+        } else
+            chk(tag, ybf.bf(), r2.y, 3e-2, 2e-2);
+        if (!stats)
+            return;
+        chk(tag, xpre.bf(), xpre_ref, 3e-2, 2e-2);
+        chk(tag, m1.get(), r1.m, 1e-3, 1e-3);
+        chk(tag, rs1.get(), r1.rs, 2e-3, 2e-3);
+        chk(tag, m2.get(), r2.m, 1e-3, 1e-3);
+        chk(tag, rs2.get(), r2.rs, 2e-3, 2e-3);
+    };
+    for (bool keep : {true, false}) {
+        run("emb bf", false, keep);
+        run("emb fp8", true, keep);
+    }
+}
+
 }  // namespace
