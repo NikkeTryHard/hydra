@@ -35,8 +35,15 @@ __device__ __forceinline__ void kan_add_face(
     const int idx = type - g * 9;
     const u32 amt = static_cast<u32>(amount);
     const u32 delta = (amt << static_cast<u32>(idx * 3)) + ((g < 3) ? (amt << 27U) : 0U);
-    u32* w = (g == 0) ? &hm : ((g == 1) ? &hp : ((g == 2) ? &hs : &hz));
-    *w += delta;
+    if (g == 0) {
+        hm += delta;
+    } else if (g == 1) {
+        hp += delta;
+    } else if (g == 2) {
+        hs += delta;
+    } else {
+        hz += delta;
+    }
     if (face >= kTileTypes) {
         hz |= 1U << static_cast<u32>(21 + g);
     }
@@ -55,8 +62,15 @@ __device__ __forceinline__ void kan_sub_face(
     const int idx = type - g * 9;
     const u32 amt = static_cast<u32>(amount);
     const u32 delta = (amt << static_cast<u32>(idx * 3)) + ((g < 3) ? (amt << 27U) : 0U);
-    u32* w = (g == 0) ? &hm : ((g == 1) ? &hp : ((g == 2) ? &hs : &hz));
-    *w -= delta;
+    if (g == 0) {
+        hm -= delta;
+    } else if (g == 1) {
+        hp -= delta;
+    } else if (g == 2) {
+        hs -= delta;
+    } else {
+        hz -= delta;
+    }
     if (face >= kTileTypes) {
         hz &= ~(1U << static_cast<u32>(21 + g));
     }

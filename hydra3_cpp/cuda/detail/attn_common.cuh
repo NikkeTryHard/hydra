@@ -176,10 +176,24 @@ __device__ __forceinline__ void stmatrix_x4(
     std::uint32_t r3
 ) {
     const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1, %2, %3, %4};"
                  :
                  : "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3)
                  : "memory");
+#else
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int group = lane >> 2;
+    const std::uint32_t word_off = static_cast<std::uint32_t>(lane & 3) * 4U;
+    auto store_mat = [&](int src_base, std::uint32_t val) {
+        const std::uint32_t row_addr = __shfl_sync(kFullMask, addr, src_base + group);
+        asm volatile("st.shared.u32 [%0], %1;\n" : : "r"(row_addr + word_off), "r"(val) : "memory");
+    };
+    store_mat(0, r0);
+    store_mat(8, r1);
+    store_mat(16, r2);
+    store_mat(24, r3);
+#endif
 }
 
 #if (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1200) || \
