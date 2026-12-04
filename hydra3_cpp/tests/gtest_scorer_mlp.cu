@@ -443,4 +443,228 @@ TEST(ScorerMlp, PersistentDescEditBwdD128Parity) {
     }
 }
 
+TEST(ScorerMlp, Bf16DwSplitKParity) {
+    prepare_scorer_mlp_kernels();
+    std::mt19937_64 rng(std::uint64_t{991});
+    for (auto [K, M, N] :
+         std::vector<std::tuple<int, int, int>>{{137, 128, 128}, {509, 128, 256}, {64, 128, 128}}) {
+        const auto a_h = qbf(make_rand(rng, sz(K) * sz(M), -0.5f, 0.5f));
+        const auto b_h = qbf(make_rand(rng, sz(K) * sz(N), -0.5f, 0.5f));
+        const auto init_h = make_rand(rng, sz(M) * sz(N), -1.0f, 1.0f);
+        vf ref(sz(M) * sz(N), 0.0f);
+        for (int k = 0; k < K; ++k) {
+            for (int m = 0; m < M; ++m) {
+                const double av = static_cast<double>(a_h[sz(k) * sz(M) + sz(m)]);
+                for (int n = 0; n < N; ++n) {
+                    ref[sz(m) * sz(N) + sz(n)] +=
+                        static_cast<float>(av * static_cast<double>(b_h[sz(k) * sz(N) + sz(n)]));
+                }
+            }
+        }
+        vf ref_acc(ref.size());
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            ref_acc[i] = init_h[i] + ref[i];
+        }
+        Buf<bf16> d_a(to_bf16(a_h)), d_b(to_bf16(b_h));
+        Buf<float> d_c(init_h);
+        launch_bf16_dw_fp32(d_a, d_b, d_c, K, M, N, false, nullptr);
+        sync();
+        chk("bf16_dw_ovw", d_c.get(), ref, 2e-2f, 1e-2f);
+        Buf<float> d_ca(init_h);
+        launch_bf16_dw_fp32(d_a, d_b, d_ca, K, M, N, true, nullptr);
+        sync();
+        chk("bf16_dw_acc", d_ca.get(), ref_acc, 2e-2f, 1e-2f);
+    }
+}
+
+TEST(ScorerMlp, EditMlpBwdBf16InPlaceParity) {
+    prepare_scorer_mlp_kernels();
+    std::mt19937_64 rng(std::uint64_t{1021});
+    constexpr int D = 128;
+    const int M = 197;
+    auto dgelu_f = [](double x) {
+        constexpr double kS = 0.7978845608028654;
+        const double x2 = x * x;
+        const double th = std::tanh(kS * x * (1.0 + 0.044715 * x2));
+        return 0.5 * (1.0 + th + x * (1.0 - th * th) * kS * (1.0 + 3.0 * 0.044715 * x2));
+    };
+    auto mm_nn = [&](const vf& a, const vf& w, int m, int k, int n) {
+        vf o(sz(m) * sz(n), 0.0f);
+        for (int r = 0; r < m; ++r) {
+            for (int c = 0; c < n; ++c) {
+                double s = 0.0;
+                for (int j = 0; j < k; ++j) {
+                    s += static_cast<double>(a[sz(r) * sz(k) + sz(j)]) *
+                        static_cast<double>(w[sz(j) * sz(n) + sz(c)]);
+                }
+                o[sz(r) * sz(n) + sz(c)] = static_cast<float>(s);
+            }
+        }
+        return o;
+    };
+    auto ln_bwd_ref = [&](const vf& dy,
+                          const vf& x,
+                          const vf& g,
+                          const vf& mn,
+                          const vf& rs,
+                          int m,
+                          int c,
+                          vf& dg,
+                          vf& db) {
+        dg.assign(sz(c), 0.0f);
+        db.assign(sz(c), 0.0f);
+        vf dx(sz(m) * sz(c), 0.0f);
+        for (int r = 0; r < m; ++r) {
+            double s1 = 0.0, s2 = 0.0;
+            const double mu = mn[sz(r)], iv = rs[sz(r)];
+            for (int j = 0; j < c; ++j) {
+                const auto idx = sz(r) * sz(c) + sz(j);
+                const double xh = (static_cast<double>(x[idx]) - mu) * iv;
+                const double d = static_cast<double>(dy[idx]);
+                dg[sz(j)] += static_cast<float>(d * xh);
+                db[sz(j)] += static_cast<float>(d);
+                s1 += d * static_cast<double>(g[sz(j)]);
+                s2 += d * static_cast<double>(g[sz(j)]) * xh;
+            }
+            s1 /= static_cast<double>(c);
+            s2 /= static_cast<double>(c);
+            for (int j = 0; j < c; ++j) {
+                const auto idx = sz(r) * sz(c) + sz(j);
+                const double xh = (static_cast<double>(x[idx]) - mu) * iv;
+                dx[idx] = static_cast<float>(
+                    iv *
+                    (static_cast<double>(dy[idx]) * static_cast<double>(g[sz(j)]) - s1 - xh * s2)
+                );
+            }
+        }
+        return dx;
+    };
+
+    // Run fused forward to get self-consistent saved activations, then verify backward + aliasing.
+    const auto dhid = qbf(make_rand(rng, sz(M) * D, -0.5f, 0.5f)),
+               dlhid = qbf(make_rand(rng, sz(M) * D, -0.5f, 0.5f));
+    const auto dp2w = qbf(make_rand(rng, D * D, -0.2f, 0.2f)),
+               dp2b = qbf(make_rand(rng, D, -0.1f, 0.1f)),
+               e2w = qbf(make_rand(rng, D * D, -0.2f, 0.2f)),
+               flnw = qbf(make_rand(rng, 2 * D, 0.8f, 1.2f)),
+               flnb = qbf(make_rand(rng, 2 * D, -0.1f, 0.1f)),
+               f1w = qbf(make_rand(rng, D * 2 * D, -0.15f, 0.15f)),
+               f1b = qbf(make_rand(rng, D, -0.1f, 0.1f)),
+               f3w = qbf(make_rand(rng, D * D, -0.2f, 0.2f)),
+               f3b = qbf(make_rand(rng, D, -0.1f, 0.1f)), slnw = qbf(make_rand(rng, D, 0.8f, 1.2f)),
+               slnb = qbf(make_rand(rng, D, -0.1f, 0.1f)),
+               s1w = qbf(make_rand(rng, D * D, -0.2f, 0.2f)),
+               s1b = qbf(make_rand(rng, D, -0.1f, 0.1f)), s3w = qbf(make_rand(rng, D, -0.3f, 0.3f)),
+               s3b = qbf(make_rand(rng, 1U, -0.2f, 0.2f)),
+               dlog = make_rand(rng, sz(M), -0.5f, 0.5f);
+
+    Buf<bf16> d_dh(to_bf16(dhid)), d_dlh(to_bf16(dlhid)), d_dp2w(to_bf16(dp2w)),
+        d_dp2b(to_bf16(dp2b)), d_e2w(to_bf16(e2w)), d_flnw(to_bf16(flnw)), d_flnb(to_bf16(flnb)),
+        d_f1w(to_bf16(f1w)), d_f1b(to_bf16(f1b)), d_f3w(to_bf16(f3w)), d_f3b(to_bf16(f3b)),
+        d_slnw(to_bf16(slnw)), d_slnb(to_bf16(slnb)), d_s1w(to_bf16(s1w)), d_s1b(to_bf16(s1b)),
+        d_s3w(to_bf16(s3w)), d_s3b(to_bf16(s3b));
+    Buf<bf16> o_priv(sz(M) * D), o_pub(sz(M) * D), o_fln(sz(M) * 2 * D), o_fh1p(sz(M) * D),
+        o_fh1(sz(M) * D), o_fout(sz(M) * D), o_sln(sz(M) * D), o_sh1p(sz(M) * D), o_sh1(sz(M) * D);
+    Buf<float> o_fm(sz(M)), o_fr(sz(M)), o_sm(sz(M)), o_sr(sz(M)), o_log(sz(M));
+    ScorerEditMlpFwdParams fp{d_dh,   d_dlh,  d_dp2w, d_dp2b, d_e2w,  d_flnw, d_flnb, d_f1w,
+                              d_f1b,  d_f3w,  d_f3b,  d_slnw, d_slnb, d_s1w,  d_s1b,  d_s3w,
+                              d_s3b,  o_priv, o_pub,  o_fln,  o_fm,   o_fr,   o_fh1p, o_fh1,
+                              o_fout, o_sln,  o_sm,   o_sr,   o_sh1p, o_sh1,  o_log};
+    launch_scorer_edit_mlp_fwd_bf16(fp, M, true, nullptr);
+    sync();
+    const vf sh1_h = o_sh1.bf(), sh1p_h = o_sh1p.bf(), fout_h = o_fout.bf(), fh1p_h = o_fh1p.bf(),
+             priv_h = o_priv.bf(), pub_h = o_pub.bf(), sm_h = o_sm.get(), sr_h = o_sr.get(),
+             fm_h = o_fm.get(), fr_h = o_fr.get();
+
+    // Exact FP32 CPU backward reference.
+    vf ds3w_r(D, 0.0f), ds1b_r(D, 0.0f), ds1p_r(sz(M) * D, 0.0f);
+    float ds3b_r = 0.0f;
+    for (int r = 0; r < M; ++r) {
+        ds3b_r += dlog[sz(r)];
+        for (int c = 0; c < D; ++c) {
+            const auto i = sz(r) * D + sz(c);
+            ds3w_r[sz(c)] += dlog[sz(r)] * sh1_h[i];
+            const float g = static_cast<float>(
+                static_cast<double>(dlog[sz(r)] * s3w[sz(c)]) * dgelu_f(sh1p_h[i])
+            );
+            ds1b_r[sz(c)] += g;
+            ds1p_r[i] = g;
+        }
+    }
+    const vf dsln_r = mm_nn(qbf(ds1p_r), s1w, M, D, D);
+    vf dslnw_r, dslnb_r;
+    const vf dfout_r = ln_bwd_ref(dsln_r, fout_h, slnw, sm_h, sr_h, M, D, dslnw_r, dslnb_r);
+    vf df3b_r(D, 0.0f);
+    for (int r = 0; r < M; ++r)
+        for (int c = 0; c < D; ++c)
+            df3b_r[sz(c)] += dfout_r[sz(r) * D + sz(c)];
+    const vf dfh1_r = mm_nn(qbf(dfout_r), f3w, M, D, D);
+    vf df1b_r(D, 0.0f), df1p_r(sz(M) * D, 0.0f);
+    for (int r = 0; r < M; ++r) {
+        for (int c = 0; c < D; ++c) {
+            const auto i = sz(r) * D + sz(c);
+            const float g = static_cast<float>(static_cast<double>(dfh1_r[i]) * dgelu_f(fh1p_h[i]));
+            df1b_r[sz(c)] += g;
+            df1p_r[i] = g;
+        }
+    }
+    const vf dfln_r = mm_nn(qbf(df1p_r), f1w, M, D, 2 * D);
+    vf cat_h(sz(M) * 2 * D);
+    for (int r = 0; r < M; ++r) {
+        std::copy_n(priv_h.data() + sz(r) * D, D, cat_h.data() + sz(r) * 2 * D);
+        std::copy_n(pub_h.data() + sz(r) * D, D, cat_h.data() + sz(r) * 2 * D + D);
+    }
+    vf dflnw_r, dflnb_r;
+    const vf dcat_r = ln_bwd_ref(dfln_r, cat_h, flnw, fm_h, fr_h, M, 2 * D, dflnw_r, dflnb_r);
+    vf dpriv_r(sz(M) * D), dpub_r(sz(M) * D), ddp2b_r(D, 0.0f);
+    for (int r = 0; r < M; ++r) {
+        std::copy_n(dcat_r.data() + sz(r) * 2 * D, D, dpriv_r.data() + sz(r) * D);
+        std::copy_n(dcat_r.data() + sz(r) * 2 * D + D, D, dpub_r.data() + sz(r) * D);
+        for (int c = 0; c < D; ++c)
+            ddp2b_r[sz(c)] += dpub_r[sz(r) * D + sz(c)];
+    }
+    const vf ddelta_r = mm_nn(qbf(dpriv_r), e2w, M, D, D);
+    const vf ddesc_r = mm_nn(qbf(dpub_r), dp2w, M, D, D);
+
+    // Run fused backward WITH in-place aliasing on all 5 pre-GEMM buffers.
+    Buf<float> d_dlog(dlog), g_s3w(D), g_s3b(1U), g_s1b(D), g_slnw(D), g_slnb(D), g_f3b(D),
+        g_f1b(D), g_flnw(2 * D), g_flnb(2 * D), g_dp2b(D);
+    g_s3w.zero();
+    g_s3b.zero();
+    g_s1b.zero();
+    g_slnw.zero();
+    g_slnb.zero();
+    g_f3b.zero();
+    g_f1b.zero();
+    g_flnw.zero();
+    g_flnb.zero();
+    g_dp2b.zero();
+    Buf<bf16> o_ddelta(sz(M) * D), o_ddesc(sz(M) * D);
+    ScorerEditMlpBwdParams bp{d_dlog,   o_sh1,   o_sh1p, o_fout, o_sm,   o_sr,   o_fh1p, o_priv,
+                              o_pub,    o_fm,    o_fr,   d_s3w,  d_s1w,  d_slnw, d_f3w,  d_f1w,
+                              d_flnw,   d_e2w,   d_dp2w, o_sh1p, o_fout, o_fh1p, o_priv, o_pub,
+                              o_ddelta, o_ddesc, g_s3w,  g_s3b,  g_s1b,  g_slnw, g_slnb, g_f3b,
+                              g_f1b,    g_flnw,  g_flnb, g_dp2b};
+    launch_scorer_edit_mlp_bwd_bf16(bp, M, nullptr);
+    sync();
+
+    chk("bwd_d_score1_pre", o_sh1p.bf(), ds1p_r, 1e-2f, 2e-2f);
+    chk("bwd_d_fuse_out", o_fout.bf(), dfout_r, 2e-2f, 2e-2f);
+    chk("bwd_d_fuse1_pre", o_fh1p.bf(), df1p_r, 2e-2f, 2e-2f);
+    chk("bwd_d_priv", o_priv.bf(), dpriv_r, 3e-2f, 3e-2f);
+    chk("bwd_d_pub", o_pub.bf(), dpub_r, 3e-2f, 3e-2f);
+    chk("bwd_d_delta_hid", o_ddelta.bf(), ddelta_r, 3e-2f, 3e-2f);
+    chk("bwd_d_desc_hid", o_ddesc.bf(), ddesc_r, 3e-2f, 3e-2f);
+    chk("bwd_g_s3w", g_s3w.get(), ds3w_r, 2e-2f, 2e-2f);
+    EXPECT_NEAR(g_s3b.get()[0], ds3b_r, 1e-2f);
+    chk("bwd_g_s1b", g_s1b.get(), ds1b_r, 2e-2f, 2e-2f);
+    chk("bwd_g_slnw", g_slnw.get(), dslnw_r, 5e-2f, 3e-2f);
+    chk("bwd_g_slnb", g_slnb.get(), dslnb_r, 5e-2f, 3e-2f);
+    chk("bwd_g_f3b", g_f3b.get(), df3b_r, 5e-2f, 3e-2f);
+    chk("bwd_g_f1b", g_f1b.get(), df1b_r, 5e-2f, 3e-2f);
+    chk("bwd_g_flnw", g_flnw.get(), dflnw_r, 8e-2f, 4e-2f);
+    chk("bwd_g_flnb", g_flnb.get(), dflnb_r, 8e-2f, 4e-2f);
+    chk("bwd_g_dp2b", g_dp2b.get(), ddp2b_r, 8e-2f, 4e-2f);
+}
+
 }  // namespace

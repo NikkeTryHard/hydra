@@ -92,6 +92,8 @@ add_library(hydra3_nn STATIC
     cuda/scorer_edit_fwd.cu
     cuda/scorer_edit_bwd.cu
     cuda/scorer_mlp_bf16.cu
+    cuda/scorer_mlp_bwd_bf16.cu
+    cuda/bf16_dw_splitk.cu
     cuda/critic_fwd_bf16.cu
     cuda/rollout_ops.cu
     cuda/train_loss_opt.cu
@@ -276,6 +278,8 @@ add_test(NAME hydra3_nn_zero_spill
         fused_desc_edit_bwd_kernel
         fused_desc_edit_bwd_bf16_d128_kernel
         scorer_edit_mlp_fwd_bf16_kernel
+        scorer_edit_mlp_bwd_bf16_kernel
+        bf16_dw_splitk_kernel
         critic_fwd_bf16_kernel
         extract_tiles_fp8_and_seats_bf16_vec4_kernel
         quantize_fp8_weights_kernel

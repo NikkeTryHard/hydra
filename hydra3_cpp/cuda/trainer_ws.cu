@@ -648,8 +648,10 @@ void PolicyTrainer::prepare_bf16(
     }
     prep_dx(batch * kSeatTokens, W, W);
     prep_dx(batch, W, 2 * W);
-    prep_dx(cand_rows, W, W);
-    prep_dx(cand_rows, W, 2 * W);
+    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
+        prep_dx(cand_rows, W, W);
+        prep_dx(cand_rows, W, 2 * W);
+    }
 
     // Backward dW GEMMs: custom MXFP8 split-K on sm_120a, cuBLASLt fallback otherwise.
     prep_dw(bs_enc, W, kTokenWidth, true);
@@ -672,13 +674,17 @@ void PolicyTrainer::prepare_bf16(
         prep_dw(bs_enc, W, F, true);
         prep_dw(batch * kTileFaces, tile_cols, W, false);
     }
-    prep_dw(batch * kSeatTokens, W, W, false);
-    prep_dw(batch, W, 2 * W, false);
-    if (!bc_mode) {
-        prep_dw(batch, W, 2 * W, true);
+    if (W != 128) {
+        prep_dw(batch * kSeatTokens, W, W, false);
+        prep_dw(batch, W, 2 * W, false);
+        if (!bc_mode) {
+            prep_dw(batch, W, 2 * W, true);
+        }
     }
-    prep_dw(cand_rows, W, W, true);
-    prep_dw(cand_rows, W, 2 * W, true);
+    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
+        prep_dw(cand_rows, W, W, true);
+        prep_dw(cand_rows, W, 2 * W, true);
+    }
 }
 
 }  // namespace hydra3

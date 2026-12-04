@@ -339,4 +339,60 @@ void launch_critic_fwd_bf16(
     cudaStream_t stream
 );
 
+struct ScorerEditMlpBwdParams {
+    const float* d_logits_f32 = nullptr;  // [M]
+    const __nv_bfloat16* score_h1 = nullptr;  // [M, 128]
+    const __nv_bfloat16* score_h1_pre = nullptr;  // [M, 128]
+    const __nv_bfloat16* fuse_out = nullptr;  // [M, 128]
+    const float* score_mean = nullptr;  // [M]
+    const float* score_rstd = nullptr;  // [M]
+    const __nv_bfloat16* fuse_h1_pre = nullptr;  // [M, 128]
+    const __nv_bfloat16* priv_out = nullptr;  // [M, 128]
+    const __nv_bfloat16* pub_out = nullptr;  // [M, 128]
+    const float* fuse_mean = nullptr;  // [M]
+    const float* fuse_rstd = nullptr;  // [M]
+    const __nv_bfloat16* score3_w = nullptr;  // [128]
+    const __nv_bfloat16* score1_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* score_ln_w = nullptr;  // [128]
+    const __nv_bfloat16* fuse3_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* fuse1_w = nullptr;  // [128, 256]
+    const __nv_bfloat16* fuse_ln_w = nullptr;  // [256]
+    const __nv_bfloat16* edit2_w = nullptr;  // [128, 128]
+    const __nv_bfloat16* desc_p2_w = nullptr;  // [128, 128]
+    __nv_bfloat16* d_score1_pre_out = nullptr;  // [M, 128] (may alias score_h1_pre)
+    __nv_bfloat16* d_fuse_out = nullptr;  // [M, 128] (may alias fuse_out)
+    __nv_bfloat16* d_fuse1_pre_out = nullptr;  // [M, 128] (may alias fuse_h1_pre)
+    __nv_bfloat16* d_priv_out = nullptr;  // [M, 128] (may alias priv_out)
+    __nv_bfloat16* d_pub_out = nullptr;  // [M, 128] (may alias pub_out)
+    __nv_bfloat16* d_delta_hid = nullptr;  // [M, 128]
+    __nv_bfloat16* d_desc_hid = nullptr;  // [M, 128]
+    float* d_score3_w = nullptr;  // [128]
+    float* d_score3_b = nullptr;  // [1]
+    float* d_score1_b = nullptr;  // [128]
+    float* d_score_ln_w = nullptr;  // [128]
+    float* d_score_ln_b = nullptr;  // [128]
+    float* d_fuse3_b = nullptr;  // [128]
+    float* d_fuse1_b = nullptr;  // [128]
+    float* d_fuse_ln_w = nullptr;  // [256]
+    float* d_fuse_ln_b = nullptr;  // [256]
+    float* d_desc_p2_b = nullptr;  // [128]
+};
+
+void launch_bf16_dw_fp32(
+    const __nv_bfloat16* dy_bf16,
+    const __nv_bfloat16* x_bf16,
+    float* dw_f32,
+    int rows,
+    int out_dim,
+    int in_dim,
+    bool accumulate,
+    cudaStream_t stream
+);
+
+void launch_scorer_edit_mlp_bwd_bf16(
+    const ScorerEditMlpBwdParams& params,
+    int cand_rows,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::kernels

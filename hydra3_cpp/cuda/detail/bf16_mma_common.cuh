@@ -11,6 +11,9 @@ namespace hydra3::kernels::detail {
 inline constexpr float kScorerLnEps = 1e-5f;
 inline constexpr unsigned int kScorerFullMask = 0xFFFFFFFFU;
 inline constexpr int kScorerMlpDynSmemBytes = 66 * 1024;  // 32 KiB sAct + 32 KiB sW[2] + 2 KiB sLN
+inline constexpr int kScorerMlpBwdDynSmemBytes =
+    72 * 1024;  // 32 KiB sAct + 32 KiB sW[2] + 2 KiB sLN + 6 KiB sGrad
+inline constexpr int kBf16DwDynSmemBytes = 96 * 1024;  // 3 stages x (16 KiB sA + 16 KiB sB)
 
 __device__ __forceinline__ void sc_cp_async_cg_16(std::uint32_t smem_addr, const void* gmem_ptr) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
@@ -29,6 +32,39 @@ __device__ __forceinline__ void sc_ldmatrix_x4(
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared::cta.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void sc_ldmatrix_x4_trans(
+    std::uint32_t& r0,
+    std::uint32_t& r1,
+    std::uint32_t& r2,
+    std::uint32_t& r3,
+    std::uint32_t smem_addr
+) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void sc_red_global_add_v2_f32(float* ptr, float x, float y) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("red.global.v2.f32.add [%0], {%1, %2};\n" : : "l"(ptr), "f"(x), "f"(y) : "memory");
+#else
+    atomicAdd(ptr, x);
+    atomicAdd(ptr + 1, y);
+#endif
+}
+
+__device__ __forceinline__ float sc_dgelu_f32(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const float x2 = x * x;
+    const float inner = kSqrt2OverPi * x * (1.0f + kCoeff * x2);
+    float th = 0.0f;
+    asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(inner));
+    const float sech2 = 1.0f - th * th;
+    const float d_inner = kSqrt2OverPi * (1.0f + 3.0f * kCoeff * x2);
+    return 0.5f * (1.0f + th + x * sech2 * d_inner);
 }
 
 __device__ __forceinline__ void sc_mma_bf16(
@@ -163,5 +199,7 @@ __device__ __forceinline__ void sc_gemm_slab_64x128_k64(
 
 void ensure_scorer_mlp_fwd_carveout(cudaStream_t stream) noexcept;
 void ensure_critic_fwd_carveout(cudaStream_t stream) noexcept;
+void ensure_bf16_dw_splitk_carveout(cudaStream_t stream) noexcept;
+void ensure_scorer_mlp_bwd_carveout(cudaStream_t stream) noexcept;
 
 }  // namespace hydra3::kernels::detail

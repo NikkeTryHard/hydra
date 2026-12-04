@@ -380,6 +380,8 @@ void prepare_scorer_mlp_kernels() noexcept {
     (void)detail::query_sm_count();
     detail::ensure_scorer_mlp_fwd_carveout(nullptr);
     detail::ensure_critic_fwd_carveout(nullptr);
+    detail::ensure_bf16_dw_splitk_carveout(nullptr);
+    detail::ensure_scorer_mlp_bwd_carveout(nullptr);
 }
 
 void launch_critic_fwd_bf16(
