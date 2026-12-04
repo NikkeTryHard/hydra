@@ -1361,5 +1361,145 @@
       "compute_sanitizer_racecheck": "0 hazards (0 errors, 0 warnings)",
       "compute_sanitizer_synccheck": "0 errors"
     }
+  },
+  "blackwell_perfmax_refactor_pass_v2": {
+    "date": "2026-12-04",
+    "commit_base": "228e6214",
+    "scope": "Modular maintainability refactor (11 god files split <=900 lines, strict .clang-tidy/cppcheck/hygiene gates, 54-test parallel GTest/CTest test-fast, Python/PyTorch/PyO3 retirement -19,192 LOC), Ampere sm_80 A100 build readiness + fast_kan zero-spill, persistent BF16 Tensor Core embed_ln + scorer_edit_mlp_fwd + critic_fwd + scorer_edit_mlp_bwd + bf16_dw_splitk, Blackwell sm_120a TMA 2D 3-stage mxfp8_dw_tma_splitk, hardware L2 AccessPolicyWindow persistence pinning, CUDA Graph aux_stream dW forking, vectorized red.global.v2.f32.add reductions, 64x64 FP8 weight transpose, and 4.59x lossless bit-exact SMEM-coalesced LUT rollout archive token packing (-4.08 GiB VRAM).",
+    "device": "NVIDIA GeForce RTX 5070 (GB205, sm_120a, 48 SMs, 48 MiB L2, 30 MiB persisting L2 cap, 672 GB/s GDDR7, 319 TFLOP/s dense MXFP8 peak, 159.5 TFLOP/s dense BF16 peak, CUDA 13.5.37, driver 620.73.04)",
+    "rl_training_throughput_b1024_e1": {
+      "command": "./build/hydra3/hydra3_cpp/hydra3 bench --precision <fp8|bf16> --games 1024 --generations 5 --epochs 1 --minibatch 1024 --scorer edit --seed 20261202 --tables mahcu/assets",
+      "warmup_generations": 1,
+      "measured_generations": 5,
+      "games_per_generation": 1024,
+      "fp8": {
+        "nonfinite_skips": 0,
+        "total_ms": 17157.42,
+        "rollout_dec_per_s": 1248028,
+        "learner_dec_per_s": 416310,
+        "e2e_dec_per_s": 312176,
+        "peak_vram_mib_with_desktop": 4207,
+        "vram_saved_vs_prior_mib": 4177,
+        "speedup_vs_prior_blackwell_pass": 1.052,
+        "speedup_vs_pytorch_reference": 7.45,
+        "speedup_vs_prior_cuda_bf16": 2.19
+      },
+      "bf16": {
+        "nonfinite_skips": 0,
+        "total_ms": 33284.80,
+        "rollout_dec_per_s": 626607,
+        "learner_dec_per_s": 216923,
+        "e2e_dec_per_s": 161139,
+        "peak_vram_mib_with_desktop": 4187,
+        "vram_saved_vs_prior_mib": 4212,
+        "speedup_vs_prior_blackwell_pass": 1.021
+      }
+    },
+    "rl_training_throughput_b2048_fp8_showcase": {
+      "command": "./build/hydra3/hydra3_cpp/hydra3 bench --precision fp8 --games 2048 --generations 2 --epochs 1 --minibatch 1024 --scorer edit --seed 20261202 --tables mahcu/assets",
+      "note": "Previously OOM on 12 GiB RTX 5070 before 4.59x lossless rollout archive packing (816 B vs 3,744 B per decision).",
+      "nonfinite_skips": 0,
+      "rollout_dec_per_s": 1165735,
+      "learner_dec_per_s": 393017,
+      "e2e_dec_per_s": 293923,
+      "peak_vram_mib_with_desktop": 5826
+    },
+    "bc_training_throughput_d8_b1024_e5": {
+      "model": "depth=8, width=128, heads=4, ff=384, scorer=edit (1,585,154 params)",
+      "epochs": 5,
+      "minibatch": 1024,
+      "nonfinite_skips": 0,
+      "fp8": {
+        "total_ms": 12504.71,
+        "e2e_dec_per_s": 217019,
+        "ce_loss": 2.048510,
+        "speedup_vs_prior_blackwell_pass": 1.035,
+        "speedup_vs_bf16": 1.874
+      },
+      "bf16": {
+        "total_ms": 23435.86,
+        "e2e_dec_per_s": 115795,
+        "ce_loss": 2.048493,
+        "speedup_vs_prior_blackwell_pass": 1.049
+      }
+    },
+    "mahcu_standalone": {
+      "rules_8192_x_1024": {"decisions_per_s": 394600000, "steps_per_s": 48171.0},
+      "rules_524288_x_1024": {"decisions_per_s": 2134000000, "steps_per_s": 4069.5},
+      "packet_8192_x_512": {"decisions_per_s": 42610000, "steps_per_s": 5200.8}
+    },
+    "paired_placement_and_parity_gates": {
+      "eight_seed_symmetric_vs_pre_track_a_608e49f4": {
+        "protocol": "Eight matched seeds (20261202..20261209), 6 PPO generations each in --precision fp8 from identical init_s20261202 (nonfinite_skips=0 across all 96 generations), evaluated symmetrically (1x HEAD vs 3x 608 and 1x 608 vs 3x HEAD) at 256 duplicate-wall blocks per seed per direction (16,384 completed hanchan total; lower rank is better).",
+        "head_vs_608_seed_mean_ranks": [2.697266, 2.167969, 2.717773, 2.808594, 2.679688, 2.413086, 2.353516, 1.689453],
+        "head_vs_608_mean": 2.440918,
+        "base608_vs_head_seed_mean_ranks": [2.200195, 2.699219, 2.243164, 2.276367, 2.306641, 2.613281, 2.666992, 2.962891],
+        "base608_vs_head_mean": 2.496094,
+        "symmetrized_head_mean_rank": 2.472412,
+        "seed_win_loss_split": "4-4",
+        "pass": true
+      },
+      "four_seed_16384_hanchan_vs_g1": {
+        "per_seed_init_ranks": [1.4055, 1.0769, 1.0188, 1.1834],
+        "per_seed_init_mean": 1.1711,
+        "matched_init202_ranks": [1.914307, 1.103027, 2.130615, 1.587891],
+        "matched_init202_mean": 1.683960,
+        "pass": true
+      },
+      "numerical_and_bit_exact_checks": {
+        "packed_archive_round_trip_real_mahcu": {"decisions": 68143, "bf16_elements": 127563696, "bit_mismatches": 0, "gather_unpack_median_us": 9.15},
+        "single_minibatch_fp8_vs_fp32_grad_cosine": {
+          "depth4_b64": {"global_cos": 0.999984, "min_cos": 0.999627, "nonfinite": 0},
+          "depth4_b1024": {"global_cos": 0.999994, "min_cos": 0.999176, "nonfinite": 0},
+          "depth8_b64": {"global_cos": 0.999999, "min_cos": 0.997237, "nonfinite": 0},
+          "depth8_b1024": {"global_cos": 1.000000, "min_cos": 0.997608, "nonfinite": 0}
+        },
+        "tail_batch_grad_cosine_vs_fp32": {
+          "batch_304_fp8_tma_non64": {"global_cos": 0.999437, "min_cos": 0.996815},
+          "batch_311_bf16_non16": {"global_cos": 0.999977, "min_cos": 0.999811}
+        },
+        "rollout_forward_vs_fp32_b1024": {
+          "bf16_logits_cos": 0.999993,
+          "bf16_values_cos": 0.999993,
+          "fp8_logits_cos": 0.999837,
+          "fp8_values_cos": 0.999861
+        },
+        "graphed_vs_eager_fb_cosine": {"bf16": 1.000000, "fp8": 1.000000}
+      }
+    },
+    "kernel_resource_usage_sm120a_new_and_updated": {
+      "embed_ln_bf16_kernel_fp8": {"reg": 118, "stack": 0, "shared_bytes": 37632},
+      "embed_ln_bf16_kernel_bf16": {"reg": 127, "stack": 0, "shared_bytes": 37632},
+      "scorer_edit_mlp_fwd_bf16_rollout": {"reg": 219, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 67584},
+      "scorer_edit_mlp_fwd_bf16_train": {"reg": 227, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 67584},
+      "critic_fwd_bf16_rollout": {"reg": 167, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 67584},
+      "critic_fwd_bf16_train": {"reg": 187, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 67584},
+      "scorer_edit_mlp_bwd_bf16_kernel": {"reg": 244, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 73728},
+      "bf16_dw_splitk_kernel": {"reg": 144, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 98304},
+      "mxfp8_dw_tma_splitk_kernel": {"reg": 119, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 98432},
+      "attn_bwd_qkv_fp8_d32_h4_kernel": {"reg": 80, "stack": 0, "shared_bytes": 7680},
+      "quantize_fp8_weights_kernel": {"reg": 40, "stack": 0, "shared_bytes": 6276},
+      "copy_turn_decisions_to_archive_kernel": {"reg": 48, "stack": 0, "shared_bytes": 5584},
+      "gather_minibatch_payload_kernel": {"reg": 40, "stack": 0, "shared_bytes": 5584},
+      "mahcu_fast_kan_kernel": {"reg": 62, "stack": 0, "shared_bytes": 0}
+    },
+    "evaluated_and_rejected_prototypes": {
+      "tma_dw_standalone_microbench": "Integrated: 1.16x-1.20x faster than cp.async on 384x128/128x384 K=34816 (146-183 TFLOP/s, cos=1.000000), cutting nsys mxfp8_dw median 13.95 -> 12.64 us.",
+      "nvfp4_e2m1_rollout_probe": "Rejected without QAT: m16n8k64 e2m1 reached 249.9 TFLOP/s GEMM-only (1.52x vs MXFP8 on FF1/FF2, REG:120 STACK:0), but unfused quant_X made total 0.78-0.88x vs MXFP8 and cos=0.9909 (13.4% rel L2) is too lossy.",
+      "attn_bwd_fp8_fused": "Rejected: both 1-head/CTA (96 threads, 37.7 us, 4x redundant d_res loads) and 4-head/CTA (384 threads, 45.1 us, 45 KiB SMEM blocking aux_stream overlap) lost to unfused L2-resident mxfp8_k128_dx_bf16 + attn_bwd_qkv_fp8 (~35 us); upgraded attn_bwd_qkv_fp8 bias reduction to red.global.v2.f32.add (28.29 -> 27.42 us) instead.",
+      "persistent_fused_desc_edit_bwd": "Rejected: 192-CTA persistent grid regressed 73.3 -> 103.6 us due to variable legal_count load imbalance; kept 1 CTA/batch + red.global.v2.f32.add + 100 KiB SMEM carveout."
+    },
+    "verification_gates": {
+      "test_fast_ctest": "54/54 passed in 10.00s (includes hydra3_code_hygiene <=900 LOC, hydra3_nn_zero_spill, mahcu_zero_spill, mahcu_cuda_parity, PackedArchiveRoundTripBitExactOnRealMahcu)",
+      "a100_sm80_preset": "98/98 targets compile cleanly with -Werror and STACK: 0",
+      "warnings": "0 host and CUDA warnings (-Werror)",
+      "hydra3_cppcheck": "0 findings",
+      "hydra3_clang_tidy": "0 diagnostics",
+      "mahcu_cppcheck": "0 findings",
+      "engine_parity": "OK: 7 checkpoints reproduce the pinned trace (23 turns)",
+      "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, graphed FP8 bench, graphed BF16 bench, DwSplitK, PackedArchive)",
+      "compute_sanitizer_racecheck": "0 hazards",
+      "compute_sanitizer_synccheck": "0 errors"
+    }
   }
 }
