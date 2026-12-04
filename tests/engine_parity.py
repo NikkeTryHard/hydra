@@ -13,15 +13,19 @@ Re-record only when engine behaviour is expected to change::
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3 import engine
 
-engine.select()
+if os.environ.get("HYDRA3_ENGINE", "vendor") != "installed":
+    vendor_root = str(Path(__file__).resolve().parents[1] / "vendor" / "mahjax")
+    if vendor_root not in sys.path:
+        sys.path.insert(0, vendor_root)
+
 import mahjax
 from mahjax.common.hand import Hand
 

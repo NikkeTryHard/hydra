@@ -6,50 +6,39 @@
 
 <p align="center">An attempt at making Mahjong reinforcement learning as fast as possible.</p>
 
-Hydra v3 trains a PyTorch tile-edit Transformer on four-player red-five hanchan
-self-play. Rollout and paired-evaluation rules run in MahJax; the Rust arena
-remains a separate reference implementation. **MahCu** (`mahcu/`) is the CUDA
-and C++23 riichi engine that reproduces the pinned MahJax table bit for bit at
-GPU throughput. No trained weights or model-strength claim are included.
+Hydra v3 trains a pure C++23 and CUDA tile-edit Transformer on four-player
+red-five hanchan self-play with zero Python, PyTorch, or cuDNN runtime
+dependencies. **MahCu** (`mahcu/`) is the CUDA and C++23 riichi engine that
+reproduces the pinned MahJax `red_4p` table bit for bit at GPU throughput. No
+trained weights or model-strength claim are included.
 
 ## Quick start
 
 ```sh
-pixi run build        # native reference extension
-pixi run test         # rebuilds it, then runs the suite
-pixi run typecheck && pixi run lint
-pixi run agent --help
+cmake --preset default
+cmake --build build/hydra3 -j
+cmake --build build/hydra3 --target test-fast
+./build/hydra3/hydra3_cpp/hydra3 bench --precision fp8 --games 1024 --generations 5 --epochs 1 --minibatch 1024 --scorer edit --tables mahcu/assets
 ```
 
-Requires Pixi 0.84.2+, Git 2.49+ and stable Rust; on x86-64 Linux also Clang,
-mold and sccache on `PATH`. PPO and paired evaluation default to CUDA, and
-`--device cpu` is available for diagnostics.
-
-MahCu builds separately with CMake and Ninja:
-
-```sh
-cmake -S mahcu --preset default        # configures build/default (Release, -Werror, CUDA)
-cmake --build build/default -j
-./build/default/mahcu_selftest mahcu/assets
-./build/default/cuda/mahcu_cuda_parity mahcu/assets
-./build/default/cuda/mahcu_cuda_bench --games 524288 --decisions 16 --repeats 5 --tables mahcu/assets
-```
+Requires CUDA 13+, CMake 3.28+, Ninja, Clang, mold, and GoogleTest (plus
+optional Rust `native/bc` for direct MJAI directory streaming). Use
+`cmake --preset a100` for Ampere (`sm_80`) clusters.
 
 ## Repo map
 
-- `python/hydra3/` — actor graph, PPO learner, collector, evaluation, checkpoints
-- `native/` — Rust arena, exposed as `hydra3._arena`
-- `mahcu/` — CUDA riichi engine: rule core, kernels, parity suites, benchmarks
-- `vendor/mahjax/` — pinned rules engine, worked on in-tree
-- `tests/` — suite plus the pinned engine parity trace
-- `benchmarks/mahjax/` — recorded RTX 5070 runs
+- `hydra3_cpp/` — pure C++23/CUDA Transformer, Blackwell MXFP8 kernels, PPO/BC trainer, paired evaluator, CLI, and GoogleTest/CTest suites
+- `mahcu/` — CUDA riichi engine: rule core, fast/cold/yaku/packet kernels, parity suites, benchmarks
+- `native/bc/` — PyO3-free Rust static library for streaming MJAI replays into BC training
+- `vendor/mahjax/` — pinned MahJax `red_4p` reference engine used for parity checks
+- `tests/` — pinned `engine_parity.py` trace and `.safetensors` fixtures
 
 ## Key facts
 
-- MahJax is pinned to 0.3.3 at `d4ca79a49676232f48d275d746d7b26dc50a534d` and used through its `red_4p` half-game preset without placement bonuses. That preset is not certified as interchangeable with RiichiEnv's Tenhou preset.
-- On the reference RTX 5070 the default policy sustains **90.2k self-play decisions/s during collection** and **37.8k decisions/s end to end**, including learning and checkpoint writes. Record: `benchmarks/mahjax/rtx-5070-self-play.json`.
-- MahCu reaches **2.17B-3.79B rules decisions/s**, **159.6M observe/s**, **606 GB/s** packet writes and **382M lookahead/s** on the same card (**406x-3,047x** faster than unmodified public MahJax `v0.3.3` at 1,024-8,192 games), with bit-for-bit agreement against the CPU reference. Details and commands: [`mahcu/README.md`](mahcu/README.md) and `mahcu/bench/rtx-5070-cuda.json`.
-- Engine changes are gated by parity: `tests/engine_parity.py` replays fixed seeds and actions against a recorded trace, and MahCu's `mahcu_cuda_parity` compares the device engine against the host rule core.
+- MahJax is pinned to 0.3.3 at `d4ca79a49676232f48d275d746d7b26dc50a534d` (`red_4p` half-game preset without placement bonuses).
+- On the reference RTX 5070 (`sm_120a`), Hydra3 sustains **296.8k RL decisions/s end-to-end** in MXFP8 (**1.17M rollout**, **397.3k learner**, **7.08x** the retired PyTorch stack) and **209.6k BC decisions/s** at `depth=8`, with 16,384-hanchan paired eval matching or beating BF16 and PyTorch. Record: `mahcu/bench/rtx-5070-cuda.json`.
+- MahCu reaches **2.05B–3.79B rules decisions/s**, **159.6M observe/s**, **606 GB/s** packet writes, and **382M lookahead/s** on the same card, matching the CPU rule core bit for bit. Details: [`mahcu/README.md`](mahcu/README.md).
+- Engine and kernel changes are gated by `test-fast` (48 parallel GoogleTest/CTest cases, zero-spill checks, and file-size/format hygiene), `mahcu_cuda_parity`, and `tests/engine_parity.py`.
 
 ## Compute support
 

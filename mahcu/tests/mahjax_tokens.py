@@ -98,7 +98,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from .model_schema import (
+from model_schema import (
     COPY_RECORD_COUNT,
     TILE_FACES,
     TOKEN_COUNT,

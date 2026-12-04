@@ -67,7 +67,7 @@ def hydra3_python_path() -> pathlib.Path:
     sibling = REPO.parent / "hydra3" / "python"
     if (sibling / "hydra3" / "mahjax_tokens.py").is_file():
         return sibling
-    return REPO / "python"
+    return Path(__file__).resolve().parent
 
 
 sys.path.insert(0, str(engine_path()))
@@ -81,7 +81,8 @@ from mahjax.common.hand import Hand  # noqa: E402
 from mahjax.mahjong_4p.players import rule_based_player  # noqa: E402
 from mahjax.mahjong_4p.state import EnvState  # noqa: E402
 
-from hydra3 import mahjax_actions, mahjax_tokens  # noqa: E402
+import mahjax_actions  # noqa: E402
+import mahjax_tokens  # noqa: E402
 
 TOKEN_SHAPE = (39, 48)
 ACTION_SHAPE = (87, 16)

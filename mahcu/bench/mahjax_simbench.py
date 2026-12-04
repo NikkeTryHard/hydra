@@ -263,8 +263,11 @@ def make_consumer(variant: str):
         return consume
 
     if variant == "packet":
-        from hydra3.mahjax_actions import action_descriptors
-        from hydra3.mahjax_tokens import actor_tokens
+        tests_dir = str(Path(__file__).resolve().parents[1] / "tests")
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from mahjax_actions import action_descriptors
+        from mahjax_tokens import actor_tokens
 
         def consume(state):
             tokens = actor_tokens(state)

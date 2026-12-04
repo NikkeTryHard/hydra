@@ -17,13 +17,9 @@ automated agents alike.
 ## Quick start
 
 ```sh
-pixi run build                      # Hydra3: Python, Rust, Pixi
-pixi run test
-pixi run typecheck && pixi run lint
-
-cmake -S mahcu --preset default     # MahCu: C++23, CUDA, CMake + Ninja
-cmake --build build/default -j
-./build/default/mahcu_selftest mahcu/assets
+cmake --preset default
+cmake --build build/hydra3 -j
+cmake --build build/hydra3 --target test-fast
 ```
 
 ## Verification gates
@@ -32,14 +28,12 @@ Run the narrowest gate that covers the change, then the full set before
 handing work back.
 
 ```sh
-pixi run test
-pixi run typecheck
-pixi run lint
-
-./build/default/cuda/mahcu_cuda_parity mahcu/assets
-cmake --build build/default --target cppcheck
-clang-tidy -p build/default mahcu/src/engine.cpp mahcu/src/tables.cpp
-/opt/cuda/bin/compute-sanitizer --tool memcheck ./build/default/cuda/mahcu_cuda_parity mahcu/assets
+cmake --build build/hydra3 --target test-fast
+cmake --build build/hydra3 --target hydra3_cppcheck
+cmake --build build/hydra3 --target hydra3_clang_tidy
+cmake --build build/hydra3 --target cppcheck
+pixi run engine-parity
+/opt/cuda/bin/compute-sanitizer --tool memcheck ./build/hydra3/mahcu/cuda/mahcu_cuda_parity mahcu/assets
 ```
 
 ## Engineering invariants
@@ -49,10 +43,10 @@ clang-tidy -p build/default mahcu/src/engine.cpp mahcu/src/tables.cpp
   `tests/engine_parity.py` passing; a deliberate engine change re-records the
   pinned trace instead of editing the expectations.
 - Builds are warning-free: `-Werror` for host and CUDA code, zero `cppcheck`
-  findings, zero user-visible `clang-tidy` diagnostics.
-- Hot kernels stay spill-free: `self_play_hot`, `observe`, `packet`,
-  `lookahead`, `fast_yaku`, `fast_init_reset` and `fast_round_reset` keep
-  `STACK: 0` in `cuobjdump --dump-resource-usage`. Record register and
-  occupancy changes in `mahcu/bench/rtx-5070-cuda.json`.
+  findings, zero `.clang-tidy` diagnostics, and every `hydra3_cpp/` source or
+  header stays at or below 900 lines (`hydra3_code_hygiene`).
+- Hot kernels stay spill-free: all hot MahCu and `hydra3_nn` kernels keep
+  `STACK: 0` in `cuobjdump --dump-resource-usage` (`*_zero_spill` CTests).
+  Record register and occupancy changes in `mahcu/bench/rtx-5070-cuda.json`.
 - A hand never holds a negative tile count. Illegal actions are applied and
   then penalised, so every count, table probe and SWAR field stays in range.
