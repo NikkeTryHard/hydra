@@ -583,12 +583,20 @@ __global__ void __launch_bounds__(96, 8) attn_bwd_qkv_fp8_d32_h4_kernel(
     }
     store_comp(smem.s1.out_u8, 1);
 
-    // Flush all 3 bias gradient components in parallel across all 96 threads.
+    // Flush all 3 bias gradient components in parallel via vectorized
+    // fire-and-forget L2 reduction (halves global atomic pressure vs scalar).
     if constexpr (kAccBias) {
         __syncthreads();
         const float tot = smem.sb[warp][0][lane] + smem.sb[warp][1][lane] + smem.sb[warp][2][lane];
         const float mult = (warp == 2) ? 1.0f : dq_k_mult;
-        atomicAdd(&dqkv_bias_grad_f32[warp * W + h * D + lane], tot * mult);
+        const float v = tot * mult;
+        const float v_odd = __shfl_xor_sync(kFullMask, v, 1);
+        if ((lane & 1) == 0) {
+            asm volatile("red.global.v2.f32.add [%0], {%1, %2};\n"
+                         :
+                         : "l"(&dqkv_bias_grad_f32[warp * W + h * D + lane]), "f"(v), "f"(v_odd)
+                         : "memory");
+        }
     }
     float local_max = fmaxf(local_max_dv, local_max_dqk * dq_k_mult);
     local_max = warp_max_attn(local_max);

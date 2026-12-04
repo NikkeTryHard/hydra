@@ -113,7 +113,7 @@ add_library(hydra3_nn STATIC
 )
 target_include_directories(hydra3_nn PUBLIC include)
 target_compile_features(hydra3_nn PUBLIC cxx_std_23)
-target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt)
+target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
 target_compile_options(hydra3_nn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -297,6 +297,7 @@ add_test(NAME hydra3_nn_zero_spill
         mxfp8_n128_k384_dx_ln_bwd_kernel
         mxfp8_n128_k384_dx_bf16_kernel
         mxfp8_dw_splitk_kernel
+        mxfp8_dw_tma_splitk_kernel
         ragged_sample_or_argmax_f32_kernel
         ppo_or_bc_loss_bwd_kernel
         adamw_vec4_kernel
