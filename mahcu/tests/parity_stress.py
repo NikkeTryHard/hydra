@@ -52,7 +52,9 @@ import time
 
 import numpy as np
 
-os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache"))
+os.environ.setdefault(
+    "JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache")
+)
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -61,8 +63,8 @@ SIM = HERE.parent
 # Import the pinned harness for its field lists, prepared-asset construction,
 # comparison and first-diff reporter.  Do not rebuild MahJax states here.
 sys.path.insert(0, str(HERE))
-from build_paths import ensure_importable  # noqa: E402
 import parity_mahjax as pj  # noqa: E402
+from build_paths import ensure_importable  # noqa: E402
 
 jax = pj.jax
 jnp = pj.jnp
@@ -575,7 +577,9 @@ def craft_yakuman_game_end(rng: np.random.Generator, dealer: int):
     pattern = (0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, FIVE_PIN)
     slots = hand_slots(dealer)
     for index, tile_type in zip(slots, pattern):
-        builder.assign(index, five_ids[0] if tile_type == FIVE_PIN else builder.take_base(tile_type))
+        builder.assign(
+            index, five_ids[0] if tile_type == FIVE_PIN else builder.take_base(tile_type)
+        )
     builder.assign(FIRST_DRAW_INDEX, five_ids[1])
     for player in range(NUM_PLAYERS):
         if player == dealer:
@@ -627,7 +631,11 @@ def _legal_actions(mask: np.ndarray) -> list[int]:
 
 
 def _discard_actions(mask: np.ndarray) -> list[int]:
-    return [action for action in _legal_actions(mask) if action < NUM_FACE_ACTIONS or action == TSUMOGIRI]
+    return [
+        action
+        for action in _legal_actions(mask)
+        if action < NUM_FACE_ACTIONS or action == TSUMOGIRI
+    ]
 
 
 def _self_kan_actions(mask: np.ndarray) -> list[int]:
@@ -665,7 +673,9 @@ def _weighted_choice(
     rng: np.random.Generator,
     entries: list[tuple[str, list[int], float]],
 ) -> int | None:
-    entries = [(name, actions, weight) for name, actions, weight in entries if actions and weight > 0]
+    entries = [
+        (name, actions, weight) for name, actions, weight in entries if actions and weight > 0
+    ]
     if not entries:
         return None
     total = sum(weight for _, _, weight in entries)
@@ -698,7 +708,6 @@ def generic_action(
 
     current = int(pre["current_player"])
     players = pre["players"]
-    round_state = pre["round_state"]
 
     if bool(mask[RON]):
         pending = int(np.asarray(pre["pending_winners"]).sum())
@@ -708,9 +717,8 @@ def generic_action(
         # are the branch under test, and winning rounds reach game end sooner.
         return RON
 
-    if bool(mask[TSUMO]):
-        if coverage["tsumo"] == 0 or not passive:
-            return TSUMO
+    if bool(mask[TSUMO]) and (coverage["tsumo"] == 0 or not passive):
+        return TSUMO
 
     discards = _discard_actions(mask)
     riichi = [RIICHI] if bool(mask[RIICHI]) else []
@@ -823,7 +831,13 @@ def scenario_action(
             return wind
         discards = _discard_actions(mask)
         if discards:
-            non_wind = [action for action in discards if not (27 <= face_to_type(action if action != TSUMOGIRI else obs["last_draw"]) <= 30)]
+            non_wind = [
+                action
+                for action in discards
+                if not (
+                    27 <= face_to_type(action if action != TSUMOGIRI else obs["last_draw"]) <= 30
+                )
+            ]
             return _pick_discard(non_wind or discards, obs, rng, 0.9)
         return None
 
@@ -839,7 +853,11 @@ def scenario_action(
             non_wind = [
                 action
                 for action in discards
-                if not (27 <= face_to_type(action if action != TSUMOGIRI else round_state["last_draw"]) <= 30)
+                if not (
+                    27
+                    <= face_to_type(action if action != TSUMOGIRI else round_state["last_draw"])
+                    <= 30
+                )
             ]
             if non_wind:
                 return _pick_discard(non_wind, obs, rng, 0.9)
@@ -854,7 +872,11 @@ def scenario_action(
         if discards:
             wait = scenario["wait"]
             if current == scenario["dealer"] and int(players["discard_counts"][current]) == 0:
-                matching = [action for action in discards if action != TSUMOGIRI and face_to_type(action) == wait]
+                matching = [
+                    action
+                    for action in discards
+                    if action != TSUMOGIRI and face_to_type(action) == wait
+                ]
                 if matching:
                     return matching[0]
             return _pick_discard(discards, obs, rng, 0.8)
@@ -879,7 +901,8 @@ def scenario_action(
             discards = _discard_actions(mask)
             if discards:
                 matching = [
-                    action for action in discards
+                    action
+                    for action in discards
                     if action != TSUMOGIRI and face_to_type(action) == scenario["kan_type"]
                 ]
                 return (matching or discards)[0]
@@ -902,14 +925,16 @@ def scenario_action(
             return None
         if current == scenario["left"] and int(players["discard_counts"][current]) == 0:
             matching = [
-                action for action in discards
+                action
+                for action in discards
                 if action != TSUMOGIRI and face_to_type(action) == scenario["kan_type"]
             ]
             if matching:
                 return matching[0]
         if current == dealer:
             non_kan = [
-                action for action in discards
+                action
+                for action in discards
                 if action == TSUMOGIRI or face_to_type(action) != scenario["kan_type"]
             ]
             return _pick_discard(non_kan or discards, obs, rng, 0.8)
@@ -981,9 +1006,8 @@ def note_action(action: int, pre: dict, post: dict, coverage: dict[str, int]) ->
     elif action == PASS:
         coverage["passes"] += 1
 
-    if action < NUM_FACE_ACTIONS or action == TSUMOGIRI:
-        if bool(round_state["is_haitei"]):
-            coverage["houtei"] += 1
+    if (action < NUM_FACE_ACTIONS or action == TSUMOGIRI) and bool(round_state["is_haitei"]):
+        coverage["houtei"] += 1
 
     if bool(np.asarray(post["players"]["double_riichi"]).any()) and not bool(
         np.asarray(players["double_riichi"]).any()
@@ -1115,13 +1139,9 @@ def run_game(game: int, args, core, context, step_fn, coverage: dict[str, int]) 
             break
 
         mask = np.asarray(pre["legal_action_mask"], dtype=bool)
-        action = choose_action(
-            pre, mask, pre_obs, action_rng, policy_coverage, scenario, passive
-        )
+        action = choose_action(pre, mask, pre_obs, action_rng, policy_coverage, scenario, passive)
         if not bool(mask[action]):
-            raise RuntimeError(
-                f"policy chose illegal action {action} at game {game} step {step}"
-            )
+            raise RuntimeError(f"policy chose illegal action {action} at game {game} step {step}")
         last_action = action
 
         # The fan cache written by this action judges the tile the next draw
@@ -1188,14 +1208,12 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_importable(args.module)
-    import mahcu_core as core  # noqa: F811
+    import mahcu_core as core
 
     env = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
     step_key = jax.random.key(0)
     step_fn = jax.jit(
-        lambda state, action, prepared: env.step_with_prepared(
-            state, action, step_key, prepared
-        )
+        lambda state, action, prepared: env.step_with_prepared(state, action, step_key, prepared)
     )
     context = core.Context(args.tables)
     coverage = new_coverage()

@@ -165,10 +165,10 @@ foreach(_gtest_spec
     )
     set_target_properties(${_gt_target} PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
     target_compile_options(${_gt_target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
-    gtest_discover_tests(${_gt_target}
-        TEST_PREFIX "${_gt_prefix}"
-        PROPERTIES LABELS "gpu;unit" RESOURCE_GROUPS "gpu:1"
+    add_test(NAME ${_gt_target}
+        COMMAND ${_gt_target} --gtest_brief=1
     )
+    set_tests_properties(${_gt_target} PROPERTIES LABELS "gpu;unit" RESOURCE_GROUPS "gpu:1" COST 10)
 endforeach()
 
 add_executable(hydra3_test_phase1 tests/test_phase1_mahcu.cu)
@@ -192,10 +192,10 @@ target_link_libraries(hydra3_gradcheck PRIVATE hydra3_nn)
 set_target_properties(hydra3_gradcheck PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
 target_compile_options(hydra3_gradcheck PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 
-# Generate CTest GPU resource spec (4 concurrent lightweight GPU slots on 1 device).
+# Generate CTest GPU resource spec (8 concurrent lightweight GPU slots on 1 device).
 set(HYDRA3_CTEST_RESOURCES "${CMAKE_BINARY_DIR}/ctest_resources.json")
 file(WRITE "${HYDRA3_CTEST_RESOURCES}"
-"{\n  \"version\": { \"major\": 1, \"minor\": 0 },\n  \"local\": [\n    { \"gpu\": [ { \"id\": \"0\", \"slots\": 4 } ] }\n  ]\n}\n"
+"{\n  \"version\": { \"major\": 1, \"minor\": 0 },\n  \"local\": [\n    { \"gpu\": [ { \"id\": \"0\", \"slots\": 8 } ] }\n  ]\n}\n"
 )
 
 gtest_discover_tests(hydra3_gtest_host
@@ -216,42 +216,42 @@ set_tests_properties(hydra3_code_hygiene PROPERTIES LABELS "cpu;lint")
 add_test(NAME hydra3_test_phase1
     COMMAND hydra3_test_phase1 ${CMAKE_SOURCE_DIR}/mahcu/assets
 )
-set_tests_properties(hydra3_test_phase1 PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2")
+set_tests_properties(hydra3_test_phase1 PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:1" COST 8)
 
 add_test(NAME hydra3_gradcheck
     COMMAND hydra3_gradcheck
 )
-set_tests_properties(hydra3_gradcheck PROPERTIES LABELS "gpu;gradcheck" RESOURCE_GROUPS "gpu:2")
+set_tests_properties(hydra3_gradcheck PROPERTIES LABELS "gpu;gradcheck" RESOURCE_GROUPS "gpu:1" COST 8)
 
 add_test(NAME hydra3_parity_forward_edit
     COMMAND hydra3_parity_test --mode forward ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_fixture.safetensors
 )
-set_tests_properties(hydra3_parity_forward_edit PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2")
+set_tests_properties(hydra3_parity_forward_edit PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:1" COST 10)
 
 add_test(NAME hydra3_parity_forward_plain
     COMMAND hydra3_parity_test --mode forward ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_plain_fixture.safetensors
 )
-set_tests_properties(hydra3_parity_forward_plain PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2")
+set_tests_properties(hydra3_parity_forward_plain PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:1" COST 10)
 
 add_test(NAME hydra3_parity_train_edit
     COMMAND hydra3_parity_test --mode train ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_fixture.safetensors
 )
-set_tests_properties(hydra3_parity_train_edit PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:4")
+set_tests_properties(hydra3_parity_train_edit PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 15)
 
 add_test(NAME hydra3_parity_train_plain
     COMMAND hydra3_parity_test --mode train ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_plain_fixture.safetensors
 )
-set_tests_properties(hydra3_parity_train_plain PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:4")
+set_tests_properties(hydra3_parity_train_plain PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 15)
 
 add_test(NAME hydra3_eval_sanity
     COMMAND hydra3_parity_test --mode eval --tables ${CMAKE_SOURCE_DIR}/mahcu/assets ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_fixture.safetensors
 )
-set_tests_properties(hydra3_eval_sanity PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:4")
+set_tests_properties(hydra3_eval_sanity PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 25)
 
 add_test(NAME mahcu_cuda_parity
     COMMAND $<TARGET_FILE:mahcu_cuda_parity> ${CMAKE_SOURCE_DIR}/mahcu/assets
 )
-set_tests_properties(mahcu_cuda_parity PROPERTIES LABELS "gpu;mahcu" RESOURCE_GROUPS "gpu:4")
+set_tests_properties(mahcu_cuda_parity PROPERTIES LABELS "gpu;mahcu" RESOURCE_GROUPS "gpu:2" COST 25)
 
 add_test(NAME mahcu_zero_spill
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh $<TARGET_FILE:hydra3_test_phase1>
@@ -320,14 +320,18 @@ add_custom_target(test-fast
         -j ${HYDRA3_NPROC}
         --resource-spec-file "${HYDRA3_CTEST_RESOURCES}"
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-    COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, 4 GPU slots)"
+    COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, 8 GPU slots)"
     VERBATIM
 )
 
 find_program(HYDRA3_CPPCHECK cppcheck)
 if(HYDRA3_CPPCHECK)
+    set(HYDRA3_CPPCHECK_CACHE "${CMAKE_BINARY_DIR}/cppcheck_cache/hydra3")
+    file(MAKE_DIRECTORY "${HYDRA3_CPPCHECK_CACHE}")
     add_custom_target(hydra3_cppcheck
         COMMAND ${HYDRA3_CPPCHECK}
+            -j ${HYDRA3_NPROC}
+            --cppcheck-build-dir=${HYDRA3_CPPCHECK_CACHE}
             --enable=warning,performance,portability
             --std=c++23
             --error-exitcode=1
@@ -336,13 +340,26 @@ if(HYDRA3_CPPCHECK)
             -I ${CMAKE_CURRENT_SOURCE_DIR}/include
             -I ${CMAKE_SOURCE_DIR}/mahcu/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src
-        COMMENT "cppcheck on hydra3_cpp/src"
+        COMMENT "cppcheck on hydra3_cpp/src (${HYDRA3_NPROC} jobs, cached)"
         VERBATIM
     )
 endif()
 
 find_program(HYDRA3_CLANG_TIDY clang-tidy)
-if(HYDRA3_CLANG_TIDY)
+find_program(HYDRA3_RUN_CLANG_TIDY run-clang-tidy)
+if(HYDRA3_CLANG_TIDY AND HYDRA3_RUN_CLANG_TIDY)
+    add_custom_target(hydra3_clang_tidy
+        COMMAND ${HYDRA3_RUN_CLANG_TIDY}
+            -clang-tidy-binary ${HYDRA3_CLANG_TIDY}
+            -config-file=${CMAKE_SOURCE_DIR}/.clang-tidy
+            -p ${CMAKE_BINARY_DIR}
+            -j ${HYDRA3_NPROC}
+            -quiet
+            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|cli_main)\\.cpp$"
+        COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs)"
+        VERBATIM
+    )
+elseif(HYDRA3_CLANG_TIDY)
     add_custom_target(hydra3_clang_tidy
         COMMAND ${HYDRA3_CLANG_TIDY}
             --config-file=${CMAKE_SOURCE_DIR}/.clang-tidy

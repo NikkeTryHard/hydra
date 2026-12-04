@@ -17,9 +17,7 @@ BUILD = pathlib.Path.home() / "tmp" / "mahcu-py315-build"
 def ensure_importable(module_dir: str | pathlib.Path | None = None) -> None:
     """Make ``mahcu_core`` and ``mahcu_cuda`` importable if they are not yet."""
     missing = [
-        name
-        for name in ("mahcu_core", "mahcu_cuda")
-        if importlib.util.find_spec(name) is None
+        name for name in ("mahcu_core", "mahcu_cuda") if importlib.util.find_spec(name) is None
     ]
     if not missing:
         return

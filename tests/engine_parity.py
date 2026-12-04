@@ -47,18 +47,25 @@ def fold(state) -> str:
 
 def trace() -> dict:
     env = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
-    init, step = jax.vmap(env.init), jax.vmap(env.step)
+    init = jax.jit(jax.vmap(env.init))
+
+    @jax.jit
+    def step_turn(state, turn):
+        keys = jax.random.fold_in(jax.random.key(7), turn)
+        scores = jax.random.uniform(keys, state.legal_action_mask.shape)
+        action = jnp.argmax(jnp.where(state.legal_action_mask, scores, -1.0), axis=1)
+        nxt = jax.vmap(env.step)(
+            state, action, jax.random.split(jax.random.fold_in(keys, 1), LANES)
+        )
+        return nxt, (nxt.terminated | nxt.truncated).all()
+
     state = init(jax.random.split(jax.random.key(20261123), LANES))
     checkpoints = {}
     for turn in range(TURNS):
-        legal = state.legal_action_mask
-        keys = jax.random.fold_in(jax.random.key(7), turn)
-        scores = jax.random.uniform(keys, legal.shape)
-        action = jnp.argmax(jnp.where(legal, scores, -1.0), axis=1)
-        state = step(state, action, jax.random.split(jax.random.fold_in(keys, 1), LANES))
+        state, done = step_turn(state, jnp.int32(turn))
         if turn % CHECK_EVERY == 0:
             checkpoints[str(turn)] = fold(state)
-        if bool((state.terminated | state.truncated).all()):
+        if bool(done):
             break
     checkpoints["final"] = fold(state)
     return {"engine": mahjax.__file__, "turns": turn, "checkpoints": checkpoints}
@@ -78,10 +85,18 @@ def check_waits() -> None:
     counts = np.stack([np.bincount(tiles, minlength=37) for tiles, _ in cases])
     hands = jnp.asarray(counts, jnp.int8)
     expected = np.asarray([ready for _, ready in cases])
+
+    @jax.jit
+    def eval_waits(rows):
+        return (
+            jax.vmap(Hand.is_tenpai)(rows),
+            jax.vmap(Hand.is_tenpai)(jax.vmap(Hand.to_34)(rows)),
+        )
+
     # Red and ordinary fives share a face for completion but not a discard id.
     # Compare both wire representations so flattening cannot create a fifth copy.
-    for rows in (hands, jax.vmap(Hand.to_34)(hands)):
-        np.testing.assert_array_equal(np.asarray(jax.vmap(Hand.is_tenpai)(rows)), expected)
+    for actual in eval_waits(hands):
+        np.testing.assert_array_equal(np.asarray(actual), expected)
 
 
 def main() -> int:

@@ -99,8 +99,17 @@ endif()
 
 find_program(MAHCU_CPPCHECK cppcheck)
 if(MAHCU_CPPCHECK)
+    include(ProcessorCount)
+    ProcessorCount(MAHCU_NPROC)
+    if(NOT MAHCU_NPROC OR MAHCU_NPROC EQUAL 0)
+        set(MAHCU_NPROC 8)
+    endif()
+    set(MAHCU_CPPCHECK_CACHE "${CMAKE_BINARY_DIR}/cppcheck_cache/mahcu")
+    file(MAKE_DIRECTORY "${MAHCU_CPPCHECK_CACHE}")
     add_custom_target(cppcheck
         COMMAND ${MAHCU_CPPCHECK}
+            -j ${MAHCU_NPROC}
+            --cppcheck-build-dir=${MAHCU_CPPCHECK_CACHE}
             --enable=warning,performance,portability,style
             --inconclusive
             --check-level=normal
@@ -113,7 +122,7 @@ if(MAHCU_CPPCHECK)
             -I ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/tests
-        COMMENT "cppcheck (warnings, performance, portability)"
+        COMMENT "cppcheck on mahcu (${MAHCU_NPROC} jobs, cached)"
         VERBATIM
     )
 endif()

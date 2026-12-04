@@ -21,14 +21,16 @@ import sys
 
 import numpy as np
 
-os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache"))
+os.environ.setdefault(
+    "JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache")
+)
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 
 SIM = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SIM / "tests"))
 
-from build_paths import ensure_importable  # noqa: E402
 import parity_mahjax as pm  # noqa: E402
+from build_paths import ensure_importable  # noqa: E402
 
 jax = pm.jax
 mahjax = pm.mahjax
@@ -44,14 +46,12 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_importable(args.module)
-    import mahcu_core as core  # noqa: E402
+    import mahcu_core as core
 
     env = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
     step_key = jax.random.key(0)
     step_fn = jax.jit(
-        lambda state, action, prepared: env.step_with_prepared(
-            state, action, step_key, prepared
-        )
+        lambda state, action, prepared: env.step_with_prepared(state, action, step_key, prepared)
     )
     context = core.Context(args.tables)
     wall_rng = np.random.default_rng(args.seed)

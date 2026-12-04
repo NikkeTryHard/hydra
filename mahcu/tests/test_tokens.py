@@ -67,7 +67,7 @@ def hydra3_python_path() -> pathlib.Path:
     sibling = REPO.parent / "hydra3" / "python"
     if (sibling / "hydra3" / "mahjax_tokens.py").is_file():
         return sibling
-    return Path(__file__).resolve().parent
+    return pathlib.Path(__file__).resolve().parent
 
 
 sys.path.insert(0, str(engine_path()))
@@ -76,13 +76,12 @@ sys.path.insert(0, str(hydra3_python_path()))
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import mahjax  # noqa: E402
+import mahjax_actions  # noqa: E402
+import mahjax_tokens  # noqa: E402
 from mahjax.common import logic as mjlogic  # noqa: E402
 from mahjax.common.hand import Hand  # noqa: E402
 from mahjax.mahjong_4p.players import rule_based_player  # noqa: E402
 from mahjax.mahjong_4p.state import EnvState  # noqa: E402
-
-import mahjax_actions  # noqa: E402
-import mahjax_tokens  # noqa: E402
 
 TOKEN_SHAPE = (39, 48)
 ACTION_SHAPE = (87, 16)
@@ -157,9 +156,7 @@ def state_dict(state) -> dict:
         "pending_winners": np.asarray(state.pending_winners),
         "terminated": int(state.terminated),
         "truncated": int(state.truncated),
-        "players": {
-            name: np.asarray(getattr(state.players, name)) for name in PLAYER_FIELDS
-        },
+        "players": {name: np.asarray(getattr(state.players, name)) for name in PLAYER_FIELDS},
         "round_state": {
             name: np.asarray(getattr(state.round_state, name)) for name in ROUND_FIELDS
         },
@@ -182,9 +179,7 @@ def prepared_round(physical_ids: np.ndarray):
     hands = jnp.zeros((4, 37), dtype=jnp.int8)
     deal = deck[-52:].reshape(4, 13)
     for player in range(4):
-        hands = hands.at[player].add(
-            jnp.zeros((37,), dtype=jnp.int8).at[deal[player]].add(1)
-        )
+        hands = hands.at[player].add(jnp.zeros((37,), dtype=jnp.int8).at[deal[player]].add(1))
     can_win = jax.vmap(Hand.can_win_all)(hands)
     return deck, dora, ura, hands, can_win
 
@@ -260,9 +255,7 @@ def load_encoder(module_dir: pathlib.Path, tables: pathlib.Path):
             continue
         if module_name == "mahcu_core":
             core = module
-        if hasattr(module, "encode_actor_tokens") and hasattr(
-            module, "encode_action_descriptors"
-        ):
+        if hasattr(module, "encode_actor_tokens") and hasattr(module, "encode_action_descriptors"):
             direct_modules.append(module)
     if direct_modules:
         return DirectEncoder(direct_modules[0])
@@ -304,9 +297,7 @@ def report_mismatch(
     raise AssertionError("\n".join(lines))
 
 
-def select_action(
-    state, player_fn, player_key, rng: np.random.Generator, bias_calls: bool
-) -> int:
+def select_action(state, player_fn, player_key, rng: np.random.Generator, bias_calls: bool) -> int:
     mask = np.asarray(state.legal_action_mask)
     legal = np.flatnonzero(mask)
     if legal.size == 0:
@@ -319,9 +310,7 @@ def select_action(
     # kakan reuse and red slots are exercised within the decision budget.
     if bias_calls and rng.random() < 0.5:
         calls = [
-            value
-            for value in (*range(37, 71), 75, 76, 77, 78, 79, 80, 81, 82, 83)
-            if mask[value]
+            value for value in (*range(37, 71), 75, 76, 77, 78, 79, 80, 81, 82, 83) if mask[value]
         ]
         kans = [value for value in range(37, 71) if mask[value]]
         if kans and rng.random() < 0.5:
@@ -344,9 +333,7 @@ def run(
     env = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
     step_key = jax.random.key(0)
     step_fn = jax.jit(
-        lambda state, action, prepared: env.step_with_prepared(
-            state, action, step_key, prepared
-        )
+        lambda state, action, prepared: env.step_with_prepared(state, action, step_key, prepared)
     )
     tokens_fn = jax.jit(mahjax_tokens.actor_tokens)
     descriptors_fn = jax.jit(mahjax_actions.action_descriptors)
@@ -399,9 +386,7 @@ def run(
                     f"mahjax={expected_descriptors.shape} cpp={actual_descriptors.shape}"
                 )
             if not np.array_equal(expected_tokens, actual_tokens):
-                report_mismatch(
-                    "token", decisions, expected_tokens, actual_tokens, "row"
-                )
+                report_mismatch("token", decisions, expected_tokens, actual_tokens, "row")
             if not np.array_equal(expected_descriptors, actual_descriptors):
                 report_mismatch(
                     "descriptor",
@@ -430,9 +415,7 @@ def run(
                         )
                     bf16_checks += 1
 
-            coverage["meld"] += int(
-                np.asarray(mahjax_state.players.meld_counts).sum() > 0
-            )
+            coverage["meld"] += int(np.asarray(mahjax_state.players.meld_counts).sum() > 0)
             coverage["riichi"] += int(
                 np.asarray(mahjax_state.players.riichi).any()
                 or np.asarray(mahjax_state.players.riichi_declared).any()
@@ -440,10 +423,7 @@ def run(
             history_action = np.asarray(mahjax_state.round_state.action_history[1])
             history_player = np.asarray(mahjax_state.round_state.action_history[0])
             coverage["kan"] += int(
-                np.any(
-                    (history_player >= 0)
-                    & ((history_action >= 37) & (history_action < 71))
-                )
+                np.any((history_player >= 0) & ((history_action >= 37) & (history_action < 71)))
             )
             coverage["red"] += int(
                 np.asarray(mahjax_state.players.hand_with_red[:, 34:37]).sum() > 0
@@ -482,9 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--seed", type=int, default=20261129)
     parser.add_argument("--tables", default=str(SIM / "assets"))
-    parser.add_argument(
-        "--module", default=str(pathlib.Path.home() / "tmp/mahcu-py315-build")
-    )
+    parser.add_argument("--module", default=str(pathlib.Path.home() / "tmp/mahcu-py315-build"))
     parser.add_argument("--no-bf16", action="store_true")
     args = parser.parse_args(argv)
     try:

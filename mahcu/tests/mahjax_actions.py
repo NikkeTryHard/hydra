@@ -38,7 +38,6 @@ from typing import Protocol
 
 import jax.numpy as jnp
 from jax import Array
-
 from model_schema import (
     ACTION_CLAIM_INTENT,
     ACTION_DECLARE_RIICHI,

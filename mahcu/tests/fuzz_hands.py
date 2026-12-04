@@ -16,7 +16,9 @@ import sys
 
 import numpy as np
 
-os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache"))
+os.environ.setdefault(
+    "JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache")
+)
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 
 SIM = pathlib.Path(__file__).resolve().parents[1]
@@ -45,8 +47,6 @@ import jax.numpy as jnp  # noqa: E402
 from mahjax.common.hand import Hand  # noqa: E402
 from mahjax.common.shanten import Shanten  # noqa: E402
 from mahjax.common.yaku import Yaku  # noqa: E402
-
-import mahcu_core  # noqa: E402
 
 
 def tile_faces(physical_ids: np.ndarray) -> np.ndarray:
@@ -116,7 +116,7 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_importable()
-    import mahcu_core as core  # noqa: F811
+    import mahcu_core as core
 
     rng = np.random.default_rng(args.seed)
     context = core.Context(args.tables)
@@ -133,12 +133,19 @@ def main() -> int:
             jax.vmap(Hand.is_tenpai)(batch),
             jax.vmap(Hand.can_tsumo)(batch),
             jax.vmap(Shanten.number, in_axes=(0,))(jnp.asarray(counts34, dtype=jnp.int8)),
-            jax.vmap(Shanten.detailed_discard_shanten, in_axes=(0,))(jnp.asarray(counts34, dtype=jnp.int8)),
+            jax.vmap(Shanten.detailed_discard_shanten, in_axes=(0,))(
+                jnp.asarray(counts34, dtype=jnp.int8)
+            ),
         )
 
-    expected_can_win, expected_tenpai_discards, expected_is_tenpai, expected_tsumo, expected_shanten, expected_detailed = (
-        predicates(jnp.asarray(hands))
-    )
+    (
+        expected_can_win,
+        expected_tenpai_discards,
+        expected_is_tenpai,
+        expected_tsumo,
+        expected_shanten,
+        expected_detailed,
+    ) = predicates(jnp.asarray(hands))
     expected_can_win = np.asarray(expected_can_win)
     expected_tenpai_discards = np.asarray(expected_tenpai_discards)
     expected_is_tenpai = np.asarray(expected_is_tenpai)
@@ -160,7 +167,12 @@ def main() -> int:
             print("actual  ", actual_discards)
             return 1
         if bool(core.is_tenpai(context, hands[row])) != bool(expected_is_tenpai[row]):
-            print("is_tenpai mismatch", row, core.is_tenpai(context, hands[row]), expected_is_tenpai[row])
+            print(
+                "is_tenpai mismatch",
+                row,
+                core.is_tenpai(context, hands[row]),
+                expected_is_tenpai[row],
+            )
             return 1
         if bool(core.can_tsumo(context, hands[row])) != bool(expected_tsumo[row]):
             print("can_tsumo mismatch", row)
@@ -187,7 +199,9 @@ def main() -> int:
     use_red = rng.random(args.cases) < 0.5
 
     @jax.jit
-    def judge_batch(hands, melds, n_meld, last_tile, riichi, is_ron, prevalent, seat, dora, use_red):
+    def judge_batch(
+        hands, melds, n_meld, last_tile, riichi, is_ron, prevalent, seat, dora, use_red
+    ):
         return jax.vmap(Yaku.judge_hand_related)(
             hands, melds, n_meld, last_tile, riichi, is_ron, prevalent, seat, dora, use_red
         )
@@ -209,7 +223,9 @@ def main() -> int:
     expected_fu = np.asarray(fu)
 
     for row in range(args.cases):
-        combined_dora = dora[row, 0].astype(np.int32) + (dora[row, 1].astype(np.int32) if riichi[row] else 0)
+        combined_dora = dora[row, 0].astype(np.int32) + (
+            dora[row, 1].astype(np.int32) if riichi[row] else 0
+        )
         has_yaku, actual_fan, actual_fu = core.judge(
             context,
             hands[row],

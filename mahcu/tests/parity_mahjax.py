@@ -20,7 +20,9 @@ import sys
 
 import numpy as np
 
-os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache"))
+os.environ.setdefault(
+    "JAX_COMPILATION_CACHE_DIR", str(pathlib.Path(__file__).resolve().parents[2] / ".jax-cache")
+)
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 
 SIM = pathlib.Path(__file__).resolve().parents[1]
@@ -45,14 +47,12 @@ def engine_path() -> pathlib.Path:
 sys.path.insert(0, str(engine_path()))
 sys.path.insert(0, str(SIM / "tests"))
 
-from build_paths import ensure_importable  # noqa: E402
-
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import mahjax  # noqa: E402
+from build_paths import ensure_importable  # noqa: E402
 from mahjax.common import logic as mjlogic  # noqa: E402
 from mahjax.common.hand import Hand  # noqa: E402
-from mahjax.common.tile import Tile  # noqa: E402
 from mahjax.mahjong_4p import observation as mj_observation  # noqa: E402
 from mahjax.mahjong_4p.state import EnvState  # noqa: E402
 
@@ -170,9 +170,7 @@ def prepared_from_ids(physical_ids: np.ndarray):
     hands = jnp.zeros((4, 37), dtype=jnp.int8)
     deal = deck[-52:].reshape(4, 13)
     for player in range(4):
-        hands = hands.at[player].add(
-            jnp.zeros((37,), dtype=jnp.int8).at[deal[player]].add(1)
-        )
+        hands = hands.at[player].add(jnp.zeros((37,), dtype=jnp.int8).at[deal[player]].add(1))
     can_win = jax.vmap(Hand.can_win_all)(hands)
     return (deck, dora, ura, hands, can_win)
 
@@ -205,7 +203,9 @@ def fail(step: int, label: str, expected, actual) -> None:
         flat_expected = expected_array.reshape(-1)
         flat_actual = actual_array.reshape(-1)
         differences = np.flatnonzero(flat_expected != flat_actual)
-        print(f"  differing entries: {differences.size}/{differences.size + np.count_nonzero(flat_expected == flat_actual)}")
+        print(
+            f"  differing entries: {differences.size}/{differences.size + np.count_nonzero(flat_expected == flat_actual)}"
+        )
         for index in differences[:12]:
             print(f"  index {index}: jax={flat_expected[index]!r} cpp={flat_actual[index]!r}")
     else:
@@ -263,14 +263,12 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_importable(args.module)
-    import mahcu_core as core  # noqa: F811
+    import mahcu_core as core
 
     env = mahjax.make("red_4p", round_mode="half", order_points=[0, 0, 0, 0])
     step_key = jax.random.key(0)
     step_fn = jax.jit(
-        lambda state, action, prepared: env.step_with_prepared(
-            state, action, step_key, prepared
-        )
+        lambda state, action, prepared: env.step_with_prepared(state, action, step_key, prepared)
     )
     context = core.Context(args.tables)
     wall_rng = np.random.default_rng(args.seed)

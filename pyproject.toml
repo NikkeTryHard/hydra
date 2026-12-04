@@ -18,19 +18,26 @@ libpython = "==3.15.2"
 [tool.pixi.pypi-dependencies]
 numpy = "==2.5.5"
 ruff = "==0.17.6"
-jax = { version = "==0.12.1", extras = ["cuda13"] }
+jax = "==0.12.1"
 jaxlib = "==0.12.1"
-mahjax = { git = "https://github.com/nissymori/mahjax.git", rev = "d4ca79a49676232f48d275d746d7b26dc50a534d" }
+mahjax = "==0.3.4"
 svgwrite = "==1.4.3"
 typing-extensions = ">=4.16,<5"
+
+[tool.pixi.feature.jax-cuda.pypi-dependencies]
+jax = { version = "==0.12.1", extras = ["cuda13"] }
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+jax-cuda = { features = ["jax-cuda"], solve-group = "jax-cuda" }
 
 [tool.pixi.tasks]
 build-bc = "cargo build --release --manifest-path native/bc/Cargo.toml"
 cuda-configure = "cmake --preset default"
 cuda-build = "cmake --build build/hydra3 -j"
 cuda-test = "cmake --build build/hydra3 --target test-fast"
-cuda-lint = "cmake --build build/hydra3 --target hydra3_cppcheck && cmake --build build/hydra3 --target hydra3_clang_tidy"
-engine-parity = { cmd = "python tests/engine_parity.py", env = { XLA_PYTHON_CLIENT_PREALLOCATE = "false", JAX_COMPILATION_CACHE_DIR = ".pixi/jax-cache", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = "0" } }
+cuda-lint = "cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
+engine-parity = { cmd = "python tests/engine_parity.py", env = { JAX_PLATFORMS = "cpu", JAX_COMPILATION_CACHE_DIR = ".pixi/jax-cache-v2", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = "0", JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES = "0" } }
 lint = "ruff check tests/engine_parity.py mahcu/tests"
 format-check = "ruff format --check tests/engine_parity.py mahcu/tests"
 
@@ -39,4 +46,4 @@ target-version = "py315"
 line-length = 100
 
 [tool.ruff.lint]
-extend-select = ["I"]
+extend-select = ["E402", "I"]
