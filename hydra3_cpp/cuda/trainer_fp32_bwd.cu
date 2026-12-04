@@ -27,6 +27,8 @@ void PolicyTrainer::backward_fp32_impl(
     const int F = cfg.ff;
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
     const int tile_cols = is_edit ? (3 * W) : (2 * W);
+    const int r_seglen = cfg.attn_res_seg_len();
+    const int num_segs = (cfg.depth + r_seglen - 1) / r_seglen;
     const auto& pk = params.packed_fp32();
 
     const std::size_t tiles_elems = static_cast<std::size_t>(batch) *
@@ -48,18 +50,33 @@ void PolicyTrainer::backward_fp32_impl(
         "zero shared_grads fp32"
     );
 
-    if (!ppo_cfg.bc_mode) {
-        kernels::launch_dot1_bias_bwd_fp32(
-            ws.d_values_f32,
-            ws.fcritic_h1,
-            params.fp32(ids.critic3_w),
-            ws.fd_aux,
-            optim.grad(params, ids.critic3_w),
-            optim.grad(params, ids.critic3_b),
-            batch,
-            W,
-            stream
-        );
+    if (ppo_cfg.run_critic()) {
+        if (cfg.critic_classes == 1) {
+            kernels::launch_dot1_bias_bwd_fp32(
+                ws.d_values_f32,
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                ws.fd_aux,
+                optim.grad(params, ids.critic3_w),
+                optim.grad(params, ids.critic3_b),
+                batch,
+                W,
+                stream
+            );
+        } else {
+            kernels::launch_critic_head_c_bwd_fp32(
+                ws.d_values_f32,
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                ws.fd_aux,
+                optim.grad(params, ids.critic3_w),
+                optim.grad(params, ids.critic3_b),
+                batch,
+                W,
+                cfg.critic_classes,
+                stream
+            );
+        }
         kernels::launch_dgelu_bgrad_fp32(
             ws.fd_aux,
             ws.fcritic_h1_pre,
@@ -116,6 +133,9 @@ void PolicyTrainer::backward_fp32_impl(
             ),
             "zero fd_encoded bc"
         );
+    }
+    if (ppo_cfg.critic_only) {
+        return;
     }
 
     kernels::launch_dot1_bias_bwd_fp32(
@@ -467,10 +487,78 @@ void PolicyTrainer::backward_fp32_impl(
         false,
         stream
     );
+    const std::size_t bs_w = static_cast<std::size_t>(BS) * static_cast<std::size_t>(W);
+    if (cfg.attn_res) {
+        for (int s = 0; s <= num_segs; ++s) {
+            cuda_check(
+                cudaMemsetAsync(
+                    ws.d_res_summaries[static_cast<std::size_t>(s)],
+                    0,
+                    bs_w * sizeof(float),
+                    stream
+                ),
+                "attnres fp32 zero d_res_summaries"
+            );
+        }
+        cuda_check(
+            cudaMemsetAsync(ws.d_res_partial, 0, bs_w * sizeof(float), stream),
+            "attnres fp32 zero d_res_partial"
+        );
+        kernels::AttnResPtrs<float> final_ptrs{};
+        kernels::AttnResGradPtrs d_final_ptrs{};
+        for (int i = 0; i <= num_segs; ++i) {
+            final_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+            d_final_ptrs.ptr[i] = ws.d_res_summaries[static_cast<std::size_t>(i)];
+        }
+        kernels::launch_block_attnres_bwd_fp32(
+            ws.fd_res,
+            final_ptrs,
+            num_segs + 1,
+            params.fp32(ids.attn_res_q) +
+                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+            ws.res_alpha[static_cast<std::size_t>(cfg.depth)],
+            ws.res_rms_inv[static_cast<std::size_t>(cfg.depth)],
+            d_final_ptrs,
+            optim.grad(params, ids.attn_res_q) +
+                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+            BS,
+            W,
+            stream
+        );
+    }
 
     for (int l = cfg.depth - 1; l >= 0; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b = ids.blocks[lu];
+        const int r_s = l / r_seglen;
+        const bool r_seg_start = (l % r_seglen) == 0;
+        const bool r_seg_end = ((l + 1) % r_seglen == 0) || (l == cfg.depth - 1);
+        if (cfg.attn_res) {
+            const float* src_g = r_seg_end ? ws.d_res_summaries[static_cast<std::size_t>(r_s + 1)]
+                                           : ws.d_res_partial;
+            cuda_check(
+                cudaMemcpyAsync(
+                    ws.fd_res,
+                    src_g,
+                    bs_w * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ),
+                "attnres fp32 copy G to fd_res"
+            );
+            if (r_seg_end && !r_seg_start) {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        ws.d_res_partial,
+                        ws.d_res_summaries[static_cast<std::size_t>(r_s + 1)],
+                        bs_w * sizeof(float),
+                        cudaMemcpyDeviceToDevice,
+                        stream
+                    ),
+                    "attnres fp32 copy G to d_res_partial"
+                );
+            }
+        }
 
         kernels::launch_ln_fwd_fp32(
             ws.fx_mid_blk[lu],
@@ -552,22 +640,38 @@ void PolicyTrainer::backward_fp32_impl(
             params.fp32(b.norm_ff_w),
             ws.ln_ff_mean[lu],
             ws.ln_ff_rstd[lu],
-            ws.fd_res,
+            cfg.attn_res ? ws.fd_lnff_tmp : ws.fd_res,
             optim.grad(params, b.norm_ff_w),
             optim.grad(params, b.norm_ff_b),
             BS,
             W,
-            true,
+            !cfg.attn_res,
             stream
         );
+        if (cfg.attn_res) {
+            kernels::launch_f32_add_inplace(ws.fd_res, ws.fd_lnff_tmp, bs_w, stream);
+        }
 
         kernels::launch_bias_grad_fp32(ws.fd_res, optim.grad(params, b.attn_out_b), BS, W, stream);
+        const float* attn_out_in = ws.fattn_o[lu];
+        if (cfg.gated_attn) {
+            kernels::launch_g1_apply_gate_fp32(
+                ws.fattn_o[lu],
+                ws.attn_gate_probs[lu],
+                ws.fd_aux,
+                BS,
+                W,
+                cfg.heads,
+                stream
+            );
+            attn_out_in = ws.fd_aux;
+        }
         cublas_.linear_bwd_dw_fp32(
             BS,
             W,
             W,
             ws.fd_res,
-            ws.fattn_o[lu],
+            attn_out_in,
             optim.grad(params, b.attn_out_w),
             true,
             stream
@@ -582,6 +686,20 @@ void PolicyTrainer::backward_fp32_impl(
             false,
             stream
         );
+        if (cfg.gated_attn) {
+            kernels::launch_g1_attn_gate_bwd_fp32(
+                ws.fd_branch,
+                ws.fattn_o[lu],
+                ws.attn_gate_probs[lu],
+                ws.fd_branch,
+                ws.attn_gate_dz,
+                optim.grad(params, b.attn_gate_b),
+                BS,
+                W,
+                cfg.heads,
+                stream
+            );
+        }
 
         kernels::launch_ln_fwd_fp32(
             ws.fx_in_blk[lu],
@@ -644,19 +762,72 @@ void PolicyTrainer::backward_fp32_impl(
             false,
             stream
         );
+        float* dx_attn_target = cfg.attn_res ? ws.fd_lnff_tmp : ws.fd_res;
         kernels::launch_ln_bwd_fp32(
             ws.fd_branch,
             ws.fx_in_blk[lu],
             params.fp32(b.norm_attn_w),
             ws.ln_attn_mean[lu],
             ws.ln_attn_rstd[lu],
-            ws.fd_res,
+            dx_attn_target,
             optim.grad(params, b.norm_attn_w),
             optim.grad(params, b.norm_attn_b),
             BS,
             W,
             true,
             stream
+        );
+        if (cfg.gated_attn) {
+            kernels::launch_g1_gate_proj_bwd_fp32(
+                ws.attn_gate_dz,
+                ws.fx_in_blk[lu],
+                params.fp32(b.attn_gate_w),
+                dx_attn_target,
+                optim.grad(params, b.attn_gate_w),
+                BS,
+                W,
+                cfg.heads,
+                stream
+            );
+        }
+        if (cfg.attn_res) {
+            kernels::AttnResPtrs<float> res_ptrs{};
+            kernels::AttnResGradPtrs d_res_ptrs{};
+            for (int i = 0; i <= r_s; ++i) {
+                res_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+                d_res_ptrs.ptr[i] = ws.d_res_summaries[static_cast<std::size_t>(i)];
+            }
+            int n_src = r_s + 1;
+            if (!r_seg_start) {
+                res_ptrs.ptr[n_src] = ws.fres_partial[lu - 1U];
+                d_res_ptrs.ptr[n_src] = ws.d_res_partial;
+                ++n_src;
+            }
+            kernels::launch_block_attnres_bwd_fp32(
+                ws.fd_lnff_tmp,
+                res_ptrs,
+                n_src,
+                params.fp32(ids.attn_res_q) + lu * static_cast<std::size_t>(W),
+                ws.res_alpha[lu],
+                ws.res_rms_inv[lu],
+                d_res_ptrs,
+                optim.grad(params, ids.attn_res_q) + lu * static_cast<std::size_t>(W),
+                BS,
+                W,
+                stream
+            );
+        }
+    }
+    if (cfg.attn_res) {
+        cuda_check(
+            cudaMemcpyAsync(
+                ws.fd_res,
+                ws.d_res_summaries[0],
+                bs_w * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ),
+            "attnres fp32 copy d_b0"
         );
     }
 

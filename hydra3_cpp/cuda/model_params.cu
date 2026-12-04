@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -62,8 +63,17 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
         b.ff0_b = add_param(p + "ff.0.bias", {f});
         b.ff2_w = add_param(p + "ff.2.weight", {w, f});
         b.ff2_b = add_param(p + "ff.2.bias", {w});
+        if (cfg_.gated_attn) {
+            const auto h = static_cast<std::size_t>(cfg_.heads);
+            b.attn_gate_w = add_param(p + "attention_gate.weight", {h, w});
+            b.attn_gate_b = add_param(p + "attention_gate.bias", {h});
+        }
     }
 
+    if (cfg_.attn_res) {
+        ids_.attn_res_q =
+            add_param("encoder.attn_res.query", {static_cast<std::size_t>(cfg_.depth) + 1U, w});
+    }
     ids_.norm_out_w = add_param("encoder.norm_out.weight", {w});
     ids_.norm_out_b = add_param("encoder.norm_out.bias", {w});
 
@@ -100,8 +110,9 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
     ids_.critic_ln_b = add_param("critic.net.0.bias", {2U * w});
     ids_.critic1_w = add_param("critic.net.1.weight", {w, 2U * w});
     ids_.critic1_b = add_param("critic.net.1.bias", {w});
-    ids_.critic3_w = add_param("critic.net.3.weight", {1U, w});
-    ids_.critic3_b = add_param("critic.net.3.bias", {1U});
+    const auto c = static_cast<std::size_t>(cfg_.critic_classes);
+    ids_.critic3_w = add_param("critic.net.3.weight", {c, w});
+    ids_.critic3_b = add_param("critic.net.3.bias", {c});
 
     padded_numel_ = align_up(padded_numel_, 8U);
     if (total_numel_ != cfg_.parameter_count()) {
@@ -143,6 +154,9 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
         throw std::runtime_error("Model depth exceeds Fp8WeightBatch capacity");
     }
 
+    const bool need_fp8_t =
+        (cfg_.width == 128) && (cfg_.heads == 4) && !cfg_.gated_attn && !cfg_.attn_res;
+
     struct Fp8BlkOffs {
         std::size_t qkv, qkv_t, ao, ao_t, ff0, ff0_t, ff2, ff2_t;
     };
@@ -150,16 +164,17 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
     std::vector<Fp8BlkOffs> fp8_bo(L);
     for (std::size_t l = 0U; l < L; ++l) {
         fp8_bo[l].qkv = p.reserve<std::uint8_t>(3U * w * w, 64U);
-        fp8_bo[l].qkv_t = p.reserve<std::uint8_t>(w * 3U * w, 64U);
+        fp8_bo[l].qkv_t = need_fp8_t ? p.reserve<std::uint8_t>(w * 3U * w, 64U) : 0U;
         fp8_bo[l].ao = p.reserve<std::uint8_t>(w * w, 64U);
-        fp8_bo[l].ao_t = p.reserve<std::uint8_t>(w * w, 64U);
+        fp8_bo[l].ao_t = need_fp8_t ? p.reserve<std::uint8_t>(w * w, 64U) : 0U;
         fp8_bo[l].ff0 = p.reserve<std::uint8_t>(f * w, 64U);
-        fp8_bo[l].ff0_t = p.reserve<std::uint8_t>(w * f, 64U);
+        fp8_bo[l].ff0_t = need_fp8_t ? p.reserve<std::uint8_t>(w * f, 64U) : 0U;
         fp8_bo[l].ff2 = p.reserve<std::uint8_t>(w * f, 64U);
-        fp8_bo[l].ff2_t = p.reserve<std::uint8_t>(f * w, 64U);
+        fp8_bo[l].ff2_t = need_fp8_t ? p.reserve<std::uint8_t>(f * w, 64U) : 0U;
     }
     const std::size_t off_fp8_tile = p.reserve<std::uint8_t>(tile_mult * w * w, 64U);
-    const std::size_t off_fp8_tile_t = p.reserve<std::uint8_t>(tile_mult * w * w, 64U);
+    const std::size_t off_fp8_tile_t =
+        need_fp8_t ? p.reserve<std::uint8_t>(tile_mult * w * w, 64U) : 0U;
     const std::size_t off_fp8_scales = p.reserve<float>(4U * L + 1U, 64U);
 
     arena_.allocate(p.total_bytes(256U));
@@ -218,13 +233,13 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
         const auto& bid = ids_.blocks[l];
         auto& fb = fp8_.blocks[l];
         fb.qkv_w = arena_.at<std::uint8_t>(fp8_bo[l].qkv);
-        fb.qkv_wt = arena_.at<std::uint8_t>(fp8_bo[l].qkv_t);
+        fb.qkv_wt = need_fp8_t ? arena_.at<std::uint8_t>(fp8_bo[l].qkv_t) : nullptr;
         fb.attn_out_w = arena_.at<std::uint8_t>(fp8_bo[l].ao);
-        fb.attn_out_wt = arena_.at<std::uint8_t>(fp8_bo[l].ao_t);
+        fb.attn_out_wt = need_fp8_t ? arena_.at<std::uint8_t>(fp8_bo[l].ao_t) : nullptr;
         fb.ff0_w = arena_.at<std::uint8_t>(fp8_bo[l].ff0);
-        fb.ff0_wt = arena_.at<std::uint8_t>(fp8_bo[l].ff0_t);
+        fb.ff0_wt = need_fp8_t ? arena_.at<std::uint8_t>(fp8_bo[l].ff0_t) : nullptr;
         fb.ff2_w = arena_.at<std::uint8_t>(fp8_bo[l].ff2);
-        fb.ff2_wt = arena_.at<std::uint8_t>(fp8_bo[l].ff2_t);
+        fb.ff2_wt = need_fp8_t ? arena_.at<std::uint8_t>(fp8_bo[l].ff2_t) : nullptr;
         fb.s_qkv_w = fp8_scales + 4U * l + 0U;
         fb.s_attn_out_w = fp8_scales + 4U * l + 1U;
         fb.s_ff0_w = fp8_scales + 4U * l + 2U;
@@ -267,7 +282,7 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
         );
     }
     fp8_.w_tile_all = arena_.at<std::uint8_t>(off_fp8_tile);
-    fp8_.w_tile_all_wt = arena_.at<std::uint8_t>(off_fp8_tile_t);
+    fp8_.w_tile_all_wt = need_fp8_t ? arena_.at<std::uint8_t>(off_fp8_tile_t) : nullptr;
     fp8_.s_w_tile_all = fp8_scales + 4U * L + 0U;
     push_fp8_mat(
         packed_bf16_.w_tile_all,
@@ -390,7 +405,8 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
         ArenaPlanner p;
         struct Offs {
             std::size_t xa, xb, ln, qkv, ao, h1, enc, ti, si, gi, ta, sp, gt, dh, dlh, po, pro, fln,
-                fh1, fo, sln, sh1, cln, ch1, fp8a, fp8sc, fp8isc, fp8am, fp8hist, fp8cur;
+                fh1, fo, sln, sh1, cln, ch1, res_acc, fp8a, fp8sc, fp8isc, fp8am, fp8hist, fp8cur;
+            std::array<std::size_t, 5> res_sum;
         };
         Offs o{};
         // Place the hottest rollout buffers (x_a, fp8_a, qkv, attn_o) contiguously at
@@ -424,6 +440,12 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
         o.sh1 = p.reserve<T>(N * W);
         o.cln = p.reserve<T>(B * 2U * W);
         o.ch1 = p.reserve<T>(B * W);
+        if (cfg.attn_res) {
+            for (std::size_t i = 0U; i < o.res_sum.size(); ++i) {
+                o.res_sum[i] = p.reserve<T>(B * S * W);
+            }
+            o.res_acc = p.reserve<T>(B * S * W);
+        }
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
             const std::size_t fp8_slots = 5U * static_cast<std::size_t>(cfg.depth) + 5U;
             o.fp8sc = p.reserve<float>(fp8_slots, 64U);
@@ -465,6 +487,12 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
     score_h1 = bf16_arena_.at<__nv_bfloat16>(bo.sh1);
     critic_ln = bf16_arena_.at<__nv_bfloat16>(bo.cln);
     critic_h1 = bf16_arena_.at<__nv_bfloat16>(bo.ch1);
+    if (cfg.attn_res) {
+        for (std::size_t i = 0U; i < res_summaries.size(); ++i) {
+            res_summaries[i] = bf16_arena_.at<__nv_bfloat16>(bo.res_sum[i]);
+        }
+        res_seg_acc = bf16_arena_.at<__nv_bfloat16>(bo.res_acc);
+    }
     fp8_a = bf16_arena_.at<std::uint8_t>(bo.fp8a);
     fp8_scales.scale = bf16_arena_.at<float>(bo.fp8sc);
     fp8_scales.inv_scale = bf16_arena_.at<float>(bo.fp8isc);
@@ -505,6 +533,12 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
         fscore_h1 = fp32_arena_.at<float>(fo.sh1);
         fcritic_ln = fp32_arena_.at<float>(fo.cln);
         fcritic_h1 = fp32_arena_.at<float>(fo.ch1);
+        if (cfg.attn_res) {
+            for (std::size_t i = 0U; i < fres_summaries.size(); ++i) {
+                fres_summaries[i] = fp32_arena_.at<float>(fo.res_sum[i]);
+            }
+            fres_seg_acc = fp32_arena_.at<float>(fo.res_acc);
+        }
     }
 }
 
@@ -516,7 +550,7 @@ void PolicyRunner::prepare_bf16(
 ) {
     const int W = cfg.width;
     const int F = cfg.ff;
-    const bool run_fp8 = use_fp8_ && (W == 128) && ((batch % 16) == 0) && ((F % 16) == 0);
+    const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
     const int enc_chunks = (!run_fp8 && batch >= 768 && (batch % 32) == 0) ? 2 : 1;
     const int bs_enc = (batch / enc_chunks) * kTokenCount;
     const int tile_cols = (cfg.scorer == ScorerKind::Edit) ? (3 * W) : (2 * W);
@@ -533,14 +567,15 @@ void PolicyRunner::prepare_bf16(
             );
         }
     };
-    if (W == 128) {
+    if (W == 128 && !cfg.attn_res) {
         kernels::prepare_embed_ln_kernels();
     } else {
         prep(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);  // features
     }
     if (run_fp8) {
         const bool run_mxfp8_fused = (W == 128) && (F > 0) && ((F % 128) == 0) &&
-            (cfg.heads == 4) && (cfg.head_dim() == 32) && kernels::mxfp8_fused_gemm_available();
+            (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn && !cfg.attn_res &&
+            kernels::mxfp8_fused_gemm_available();
         if (run_mxfp8_fused) {
             kernels::prepare_mxfp8_gemm_kernels();
         } else {
@@ -579,7 +614,8 @@ void PolicyRunner::prepare_bf16(
     prep(batch, W, 2 * W, GemmEpilogue::Bias);  // global_term
     if (W == 128) {
         kernels::prepare_scorer_mlp_kernels();
-    } else {
+    }
+    if (W != 128 || cfg.critic_classes > 1) {
         prep(batch, W, 2 * W, GemmEpilogue::GeluBias);  // critic.1
     }
     if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {

@@ -10,8 +10,9 @@
 // 16-byte-aligned 816 B layout:
 //   [  0..543] copy_records : 34 x 4 x u32 (bit 0 present, 1..3 origin, 4..6 owner,
 //                7..9 source, 10 red, 11 drawn, 12..15 kind, 16..23 exp, 24..31 call)
-//   [544..623] tile_hdr     : 34 u16 + 6 zero-pad u16 (0..2 hand_count, 3 own_red,
-//                4 is_drawn_face, 5 drawn_red, 6..8 pub_cnt, 9 pub_red, 10..14 dora[0..4])
+//   [544..623] tile_hdr     : 34 u16 + 4 seat20 u16 + 2 zero-pad u16 (0..2 hand_count,
+//                3 own_red, 4 is_drawn_face, 5 drawn_red, 6..8 pub_cnt, 9 pub_red,
+//                10..14 dora[0..4], 15 riichi_tile_present; [34..37] seat[0..3][20])
 //   [624..783] tail_lo      : rows 34..38 cols 0..15 raw BF16 (10 uint4)
 //   [784..815] seat_hi      : rows 34..37 cols 16..19 raw BF16 (4 uint2)
 
@@ -117,7 +118,7 @@ __device__ __forceinline__ std::uint16_t pack_tile_hdr(const std::uint16_t* r) {
     const std::uint32_t h = rd_small_int(r[0], 7U) | (rd_bit(r[1]) << 3U) | (rd_bit(r[2]) << 4U) |
         (rd_bit(r[3]) << 5U) | (rd_small_int(r[4], 7U) << 6U) | (rd_bit(r[5]) << 9U) |
         (rd_bit(r[6]) << 10U) | (rd_bit(r[7]) << 11U) | (rd_bit(r[8]) << 12U) |
-        (rd_bit(r[9]) << 13U) | (rd_bit(r[10]) << 14U);
+        (rd_bit(r[9]) << 13U) | (rd_bit(r[10]) << 14U) | (rd_bit(r[47]) << 15U);
     return static_cast<std::uint16_t>(h);
 }
 
@@ -147,9 +148,12 @@ __device__ __forceinline__ void pack_token_block_bf16_to_816b(
                 token_pack_impl::pack_copy_record(s_tok + off);
         } else if (t < 176U) {
             const std::uint32_t h = t - 136U;
-            const std::uint16_t val = (h < 34U)
-                ? token_pack_impl::pack_tile_hdr(s_tok + static_cast<std::size_t>(h) * 48U)
-                : 0U;
+            std::uint16_t val = 0U;
+            if (h < 34U) {
+                val = token_pack_impl::pack_tile_hdr(s_tok + static_cast<std::size_t>(h) * 48U);
+            } else if (h < 38U) {
+                val = s_tok[(34U + static_cast<std::size_t>(h - 34U)) * 48U + 20U];
+            }
             reinterpret_cast<std::uint16_t*>(s_pack + kPackedTileHdrOffset)[h] = val;
         } else if (t < 186U) {
             const std::uint32_t i = t - 176U;
@@ -226,7 +230,7 @@ __device__ __forceinline__ void unpack_token_block_816b_to_bf16(
             dst[8] = b1((h >> 12U) & 1U);
             dst[9] = b1((h >> 13U) & 1U);
             dst[10] = b1((h >> 14U) & 1U);
-            dst[47] = kBf16Zero;
+            dst[47] = b1((h >> 15U) & 1U);
         } else if (t < 180U) {
             const std::uint32_t i = t - 170U;
             const std::uint32_t row = 34U + (i >> 1U);
@@ -236,7 +240,10 @@ __device__ __forceinline__ void unpack_token_block_816b_to_bf16(
         } else if (t < 184U) {
             const std::uint32_t s = t - 180U;
             const uint2 hi = reinterpret_cast<const uint2*>(s_pack + kPackedSeatHiOffset)[s];
-            s_tok_q[(34U + s) * 6U + 2U] = make_uint4(hi.x, hi.y, 0U, 0U);
+            const std::uint16_t seat20 =
+                reinterpret_cast<const std::uint16_t*>(s_pack + kPackedTileHdrOffset)[34U + s];
+            s_tok_q[(34U + s) * 6U + 2U] =
+                make_uint4(hi.x, hi.y, static_cast<std::uint32_t>(seat20), 0U);
         } else if (t < 196U) {
             const std::uint32_t k = t - 184U;
             const std::uint32_t s = k / 3U;

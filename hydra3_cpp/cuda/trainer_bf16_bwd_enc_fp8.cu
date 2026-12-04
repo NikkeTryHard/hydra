@@ -1,0 +1,530 @@
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "detail/trainer_internal.hpp"
+
+namespace hydra3::detail {
+
+bool backward_bf16_encoder_fp8_layer(
+    CublasLtContext& cublas,
+    const PolicyParams& params,
+    PolicyOptimState& optim,
+    PolicyTrainWorkspace& ws,
+    int l,
+    int c,
+    int b_ch,
+    int bs_ch,
+    bool run_qkv_fp8,
+    bool run_mxfp8_fused,
+    bool use_ff0_pre_i8,
+    cudaStream_t stream,
+    cudaStream_t aux_stream,
+    cudaEvent_t ev_fork,
+    cudaEvent_t ev_join
+) {
+    const ModelConfig& cfg = params.config();
+    const PolicyParamIds& ids = params.ids();
+    const int W = cfg.width;
+    const int F = cfg.ff;
+    const auto lu = static_cast<std::size_t>(l);
+    const auto& b = ids.blocks[lu];
+    const auto& fb = params.fp8().blocks[lu];
+    const auto& sc = ws.fp8_scales;
+    const int s_qkv_base = cfg.depth * 4 + 5;
+    const int bwd_base = cfg.depth * 5 + 5;
+    const int sf = l * 4;
+    const int sb = bwd_base + l * 4;
+
+    const std::size_t row_off =
+        static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch) * static_cast<std::size_t>(W);
+    const std::size_t stat_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch);
+    const std::size_t gate_off = stat_off * static_cast<std::size_t>(cfg.heads);
+    const std::size_t qkv_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch) *
+        static_cast<std::size_t>(3 * W);
+    const std::size_t ff_off =
+        static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch) * static_cast<std::size_t>(F);
+    const std::size_t lse_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(b_ch) *
+        static_cast<std::size_t>(cfg.heads * kTokenCount);
+    __nv_bfloat16* d_res_c = ws.d_res + row_off;
+    std::uint8_t* fp8_grad_res_c = ws.fp8_grad_res + row_off;
+
+    const bool can_fork = (aux_stream != nullptr) && (ev_fork != nullptr) && (ev_join != nullptr);
+    auto fork_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_fork, stream), "enc_bwd fork record");
+        cuda_check(cudaStreamWaitEvent(aux_stream, ev_fork, 0), "enc_bwd fork wait");
+    };
+    auto join_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_join, aux_stream), "enc_bwd join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "enc_bwd join wait");
+    };
+
+    // FFN backward in FP8 E5M2 x E4M3 (zero separate quantize passes).
+    // Overlap each custom MXFP8 dW on aux_stream with the concurrent dX
+    // chain on stream (disjoint outputs; joined before buffer reuse).
+    const bool fork_dw = run_mxfp8_fused && can_fork;
+    if (run_mxfp8_fused) {
+        if (fork_dw) {
+            fork_aux();
+        }
+        kernels::launch_mxfp8_dw_fp32(
+            fp8_grad_res_c,
+            sc.scale + sb + 0,
+            ws.ff0_act_fp8[lu] + ff_off,
+            sc.scale + sf + 3,
+            optim.grad(params, b.ff2_w),
+            bs_ch,
+            W,
+            F,
+            true,
+            fork_dw ? aux_stream : stream
+        );
+    } else {
+        cublas.linear_bwd_dw_fp8_f32(
+            bs_ch,
+            W,
+            F,
+            fp8_grad_res_c,
+            sc.scale + sb + 0,
+            ws.ff0_act_fp8[lu] + ff_off,
+            sc.scale + sf + 3,
+            optim.grad(params, b.ff2_w),
+            true,
+            stream
+        );
+    }
+    if (run_mxfp8_fused) {
+        kernels::launch_mxfp8_ff1_dx_dgelu_bgrad_e5m2(
+            fp8_grad_res_c,
+            sc.scale + sb + 0,
+            fb.ff2_wt,
+            fb.s_ff2_w,
+            ws.ff0_pre_i8[lu] + ff_off,
+            ws.fp8_grad_a,
+            optim.grad(params, b.ff0_b),
+            sc.inv_scale + sb + 1,
+            sc.amax_cur + sb + 1,
+            bs_ch,
+            F,
+            stream
+        );
+    } else {
+        cublas.linear_bwd_dx_fp8(
+            bs_ch,
+            W,
+            F,
+            fp8_grad_res_c,
+            sc.scale + sb + 0,
+            fb.ff2_w,
+            fb.s_ff2_w,
+            ws.buf_3d_a,
+            false,
+            stream
+        );
+        if (use_ff0_pre_i8) {
+            kernels::launch_dgelu_bgrad_i8_to_fp8_e5m2(
+                ws.buf_3d_a,
+                ws.ff0_pre_i8[lu] + ff_off,
+                ws.fp8_grad_a,
+                optim.grad(params, b.ff0_b),
+                sc.inv_scale + sb + 1,
+                sc.amax_cur + sb + 1,
+                bs_ch,
+                F,
+                stream
+            );
+        } else {
+            kernels::launch_dgelu_bgrad_bf16_to_fp8_e5m2(
+                ws.buf_3d_a,
+                ws.ff0_pre[lu] + ff_off,
+                ws.fp8_grad_a,
+                optim.grad(params, b.ff0_b),
+                sc.inv_scale + sb + 1,
+                sc.amax_cur + sb + 1,
+                bs_ch,
+                F,
+                stream
+            );
+        }
+    }
+    if (fork_dw) {
+        join_aux();
+    }
+    if (run_mxfp8_fused) {
+        if (fork_dw) {
+            fork_aux();
+        }
+        kernels::launch_mxfp8_dw_fp32(
+            ws.fp8_grad_a,
+            sc.scale + sb + 1,
+            ws.ln_ff_fp8[lu] + row_off,
+            sc.scale + sf + 2,
+            optim.grad(params, b.ff0_w),
+            bs_ch,
+            F,
+            W,
+            true,
+            fork_dw ? aux_stream : stream
+        );
+    } else {
+        cublas.linear_bwd_dw_fp8_f32(
+            bs_ch,
+            F,
+            W,
+            ws.fp8_grad_a,
+            sc.scale + sb + 1,
+            ws.ln_ff_fp8[lu] + row_off,
+            sc.scale + sf + 2,
+            optim.grad(params, b.ff0_w),
+            true,
+            stream
+        );
+    }
+    if (run_mxfp8_fused && F == 384) {
+        kernels::launch_mxfp8_k384_dx_ln_bwd(
+            ws.fp8_grad_a,
+            sc.scale + sb + 1,
+            fb.ff0_wt,
+            fb.s_ff0_w,
+            ws.x_mid_blk[lu] + row_off,
+            params.bf16(b.norm_ff_w),
+            ws.ln_ff_mean[lu] + stat_off,
+            ws.ln_ff_rstd[lu] + stat_off,
+            d_res_c,
+            optim.grad(params, b.norm_ff_w),
+            optim.grad(params, b.norm_ff_b),
+            optim.grad(params, b.attn_out_b),
+            fp8_grad_res_c,
+            sc.inv_scale + sb + 2,
+            sc.amax_cur + sb + 2,
+            bs_ch,
+            stream
+        );
+    } else {
+        cublas.linear_bwd_dx_fp8(
+            bs_ch,
+            F,
+            W,
+            ws.fp8_grad_a,
+            sc.scale + sb + 1,
+            fb.ff0_w,
+            fb.s_ff0_w,
+            ws.d_branch,
+            false,
+            stream
+        );
+        if (cfg.attn_res) {
+            const int r_seglen = cfg.attn_res_seg_len();
+            const int r_s = l / r_seglen;
+            const __nv_bfloat16* d_res_sum_c =
+                ws.d_res_summaries_bf16[static_cast<std::size_t>(r_s + 1)] + row_off;
+            kernels::launch_ln_bwd_attnres_normff_bf16(
+                ws.d_branch,
+                ws.x_mid_blk[lu] + row_off,
+                params.bf16(b.norm_ff_w),
+                ws.ln_ff_mean[lu] + stat_off,
+                ws.ln_ff_rstd[lu] + stat_off,
+                ws.d_lnff_tmp + row_off,
+                d_res_sum_c,
+                nullptr,
+                optim.grad(params, b.norm_ff_w),
+                optim.grad(params, b.norm_ff_b),
+                optim.grad(params, b.attn_out_b),
+                fp8_grad_res_c,
+                sc.inv_scale + sb + 2,
+                sc.amax_cur + sb + 2,
+                bs_ch,
+                W,
+                stream,
+                ws.ln_bwd_partial
+            );
+        } else {
+            kernels::launch_ln_bwd_bf16(
+                ws.d_branch,
+                ws.x_mid_blk[lu] + row_off,
+                params.bf16(b.norm_ff_w),
+                ws.ln_ff_mean[lu] + stat_off,
+                ws.ln_ff_rstd[lu] + stat_off,
+                d_res_c,
+                optim.grad(params, b.norm_ff_w),
+                optim.grad(params, b.norm_ff_b),
+                bs_ch,
+                W,
+                true,
+                stream,
+                optim.grad(params, b.attn_out_b),
+                fp8_grad_res_c,
+                sc.inv_scale + sb + 2,
+                sc.amax_cur + sb + 2,
+                ws.ln_bwd_partial
+            );
+        }
+    }
+
+    if (fork_dw) {
+        join_aux();
+    }
+
+    // Attention backward in FP8 E5M2 x E4M3 (zero separate quantize passes).
+    if (run_mxfp8_fused) {
+        if (fork_dw) {
+            fork_aux();
+        }
+        kernels::launch_mxfp8_dw_fp32(
+            fp8_grad_res_c,
+            sc.scale + sb + 2,
+            ws.attn_o_fp8[lu] + row_off,
+            sc.scale + sf + 1,
+            optim.grad(params, b.attn_out_w),
+            bs_ch,
+            W,
+            W,
+            true,
+            fork_dw ? aux_stream : stream
+        );
+    } else {
+        cublas.linear_bwd_dw_fp8_f32(
+            bs_ch,
+            W,
+            W,
+            fp8_grad_res_c,
+            sc.scale + sb + 2,
+            ws.attn_o_fp8[lu] + row_off,
+            sc.scale + sf + 1,
+            optim.grad(params, b.attn_out_w),
+            true,
+            stream
+        );
+    }
+    if (run_mxfp8_fused) {
+        kernels::launch_mxfp8_k128_dx_bf16(
+            fp8_grad_res_c,
+            sc.scale + sb + 2,
+            fb.attn_out_wt,
+            fb.s_attn_out_w,
+            ws.d_branch,
+            bs_ch,
+            stream
+        );
+    } else {
+        cublas.linear_bwd_dx_fp8(
+            bs_ch,
+            W,
+            W,
+            fp8_grad_res_c,
+            sc.scale + sb + 2,
+            fb.attn_out_w,
+            fb.s_attn_out_w,
+            ws.d_branch,
+            false,
+            stream
+        );
+    }
+    if (cfg.gated_attn) {
+        kernels::launch_g1_attn_gate_bwd_bf16(
+            ws.d_branch,
+            ws.attn_o[lu] + row_off,
+            ws.attn_gate_probs[lu] + gate_off,
+            ws.d_branch,
+            ws.attn_gate_dz + gate_off,
+            optim.grad(params, b.attn_gate_b),
+            bs_ch,
+            W,
+            cfg.heads,
+            stream
+        );
+    }
+    if (run_qkv_fp8) {
+        const int s_qkv = s_qkv_base + l;
+        kernels::launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
+            ws.qkv_fp8[lu] + qkv_off,
+            sc.scale + s_qkv,
+            ws.d_branch,
+            ws.attn_lse[lu] + lse_off,
+            ws.fp8_grad_a,
+            sc.inv_scale + sb + 3,
+            sc.amax_cur + sb + 3,
+            b_ch,
+            kTokenCount,
+            cfg.heads,
+            cfg.head_dim(),
+            stream,
+            optim.grad(params, b.qkv_b)
+        );
+    } else {
+        kernels::launch_attn_bwd_qkv_bf16_to_fp8_e5m2(
+            ws.qkv_saved[lu] + qkv_off,
+            ws.d_branch,
+            ws.attn_lse[lu] + lse_off,
+            ws.fp8_grad_a,
+            sc.inv_scale + sb + 3,
+            sc.amax_cur + sb + 3,
+            b_ch,
+            kTokenCount,
+            cfg.heads,
+            cfg.head_dim(),
+            stream,
+            optim.grad(params, b.qkv_b),
+            params.bf16(b.qkv_b)
+        );
+    }
+    if (fork_dw) {
+        join_aux();
+    }
+    if (run_mxfp8_fused) {
+        if (fork_dw) {
+            fork_aux();
+        }
+        kernels::launch_mxfp8_dw_fp32(
+            ws.fp8_grad_a,
+            sc.scale + sb + 3,
+            ws.ln_attn_fp8[lu] + row_off,
+            sc.scale + sf + 0,
+            optim.grad(params, b.qkv_w),
+            bs_ch,
+            3 * W,
+            W,
+            true,
+            fork_dw ? aux_stream : stream
+        );
+    } else {
+        cublas.linear_bwd_dw_fp8_f32(
+            bs_ch,
+            3 * W,
+            W,
+            ws.fp8_grad_a,
+            sc.scale + sb + 3,
+            ws.ln_attn_fp8[lu] + row_off,
+            sc.scale + sf + 0,
+            optim.grad(params, b.qkv_w),
+            true,
+            stream
+        );
+    }
+    const int s_next_ff = bwd_base + (l - 1) * 4 + 0;
+    bool gate_bwd_done = false;
+    if (run_mxfp8_fused) {
+        kernels::launch_mxfp8_k384_dx_ln_bwd(
+            ws.fp8_grad_a,
+            sc.scale + sb + 3,
+            fb.qkv_wt,
+            fb.s_qkv_w,
+            ws.x_in_blk[lu] + row_off,
+            params.bf16(b.norm_attn_w),
+            ws.ln_attn_mean[lu] + stat_off,
+            ws.ln_attn_rstd[lu] + stat_off,
+            d_res_c,
+            optim.grad(params, b.norm_attn_w),
+            optim.grad(params, b.norm_attn_b),
+            (l > 0) ? optim.grad(params, ids.blocks[lu - 1U].ff2_b) : nullptr,
+            (l > 0) ? fp8_grad_res_c : nullptr,
+            (l > 0) ? (sc.inv_scale + s_next_ff) : nullptr,
+            (l > 0) ? (sc.amax_cur + s_next_ff) : nullptr,
+            bs_ch,
+            stream
+        );
+    } else {
+        cublas.linear_bwd_dx_fp8(
+            bs_ch,
+            3 * W,
+            W,
+            ws.fp8_grad_a,
+            sc.scale + sb + 3,
+            fb.qkv_w,
+            fb.s_qkv_w,
+            ws.d_branch,
+            false,
+            stream
+        );
+        if (cfg.attn_res) {
+            if (cfg.gated_attn &&
+                kernels::try_launch_ln_bwd_bf16_fused_gate_dx(
+                    ws.d_branch,
+                    ws.x_in_blk[lu] + row_off,
+                    params.bf16(b.norm_attn_w),
+                    ws.ln_attn_mean[lu] + stat_off,
+                    ws.ln_attn_rstd[lu] + stat_off,
+                    ws.attn_gate_dz + gate_off,
+                    params.bf16(b.attn_gate_w),
+                    ws.d_lnff_tmp + row_off,
+                    optim.grad(params, b.norm_attn_w),
+                    optim.grad(params, b.norm_attn_b),
+                    bs_ch,
+                    W,
+                    cfg.heads,
+                    stream
+                )) {
+                kernels::launch_g1_gate_proj_dw_bf16(
+                    ws.attn_gate_dz + gate_off,
+                    ws.x_in_blk[lu] + row_off,
+                    optim.grad(params, b.attn_gate_w),
+                    bs_ch,
+                    W,
+                    cfg.heads,
+                    stream
+                );
+                gate_bwd_done = true;
+            } else {
+                kernels::launch_ln_bwd_bf16(
+                    ws.d_branch,
+                    ws.x_in_blk[lu] + row_off,
+                    params.bf16(b.norm_attn_w),
+                    ws.ln_attn_mean[lu] + stat_off,
+                    ws.ln_attn_rstd[lu] + stat_off,
+                    ws.d_lnff_tmp + row_off,
+                    optim.grad(params, b.norm_attn_w),
+                    optim.grad(params, b.norm_attn_b),
+                    bs_ch,
+                    W,
+                    true,
+                    stream,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    ws.ln_bwd_partial
+                );
+            }
+        } else {
+            if (cfg.gated_attn) {
+                kernels::launch_g1_gate_proj_bwd_bf16(
+                    ws.attn_gate_dz + gate_off,
+                    ws.x_in_blk[lu] + row_off,
+                    params.bf16(b.attn_gate_w),
+                    d_res_c,
+                    optim.grad(params, b.attn_gate_w),
+                    bs_ch,
+                    W,
+                    cfg.heads,
+                    stream
+                );
+            }
+            kernels::launch_ln_bwd_bf16(
+                ws.d_branch,
+                ws.x_in_blk[lu] + row_off,
+                params.bf16(b.norm_attn_w),
+                ws.ln_attn_mean[lu] + stat_off,
+                ws.ln_attn_rstd[lu] + stat_off,
+                d_res_c,
+                optim.grad(params, b.norm_attn_w),
+                optim.grad(params, b.norm_attn_b),
+                bs_ch,
+                W,
+                true,
+                stream,
+                (l > 0) ? optim.grad(params, ids.blocks[lu - 1U].ff2_b) : nullptr,
+                (l > 0) ? fp8_grad_res_c : nullptr,
+                (l > 0) ? (sc.inv_scale + s_next_ff) : nullptr,
+                (l > 0) ? (sc.amax_cur + s_next_ff) : nullptr,
+                ws.ln_bwd_partial
+            );
+        }
+    }
+    if (fork_dw) {
+        join_aux();
+    }
+    return gate_bwd_done;
+}
+
+}  // namespace hydra3::detail

@@ -16,3 +16,4 @@ vendor/hydra2/
 /tests/fixtures/*.safetensors
 /.jax-cache/
 /build/
+experiments/

@@ -202,9 +202,11 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
         }
     };
 
-    __shared__ float sg[4][512];
-    __shared__ float sb[4][512];
-    for (int i = lane; i < full_w; i += 32) {
+    static constexpr int kMaxSmemCols = 1024;
+    __shared__ float sg[4][kMaxSmemCols];
+    __shared__ float sb[4][kMaxSmemCols];
+    const int smem_cols = (full_w < kMaxSmemCols) ? full_w : kMaxSmemCols;
+    for (int i = lane; i < smem_cols; i += 32) {
         sg[warp][i] = 0.0f;
         sb[warp][i] = 0.0f;
     }
@@ -234,10 +236,20 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
             const float dg1 = y1 * load_f(gamma[width + i]);
             s1 += dg0 + dg1;
             s2 += dg0 * xh0 + dg1 * xh1;
-            sg[warp][i] += y0 * xh0;
-            sb[warp][i] += y0;
-            sg[warp][width + i] += y1 * xh1;
-            sb[warp][width + i] += y1;
+            if (i < kMaxSmemCols) {
+                sg[warp][i] += y0 * xh0;
+                sb[warp][i] += y0;
+            } else {
+                atomicAdd(&dgamma_f32[i], y0 * xh0);
+                atomicAdd(&dbeta_f32[i], y0);
+            }
+            if (width + i < kMaxSmemCols) {
+                sg[warp][width + i] += y1 * xh1;
+                sb[warp][width + i] += y1;
+            } else {
+                atomicAdd(&dgamma_f32[width + i], y1 * xh1);
+                atomicAdd(&dbeta_f32[width + i], y1);
+            }
         }
         s1 = warp_sum(s1) * inv_w;
         s2 = warp_sum(s2) * inv_w;
@@ -257,7 +269,7 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
         }
     }
     __syncthreads();
-    for (int i = static_cast<int>(threadIdx.x); i < full_w; i += static_cast<int>(blockDim.x)) {
+    for (int i = static_cast<int>(threadIdx.x); i < smem_cols; i += static_cast<int>(blockDim.x)) {
         atomicAdd(&dgamma_f32[i], sg[0][i] + sg[1][i] + sg[2][i] + sg[3][i]);
         atomicAdd(&dbeta_f32[i], sb[0][i] + sb[1][i] + sb[2][i] + sb[3][i]);
     }
@@ -365,7 +377,7 @@ __global__ __launch_bounds__(256) void role_table_bwd_kernel(
     int width
 ) {
     const int tok = static_cast<int>(blockIdx.x);
-    const int col = static_cast<int>(threadIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (tok >= 39 || col >= width) {
         return;
     }
@@ -573,7 +585,9 @@ void launch_role_table_bwd_bf16(
         );
         return;
     }
-    role_table_bwd_kernel<__nv_bfloat16><<<39U, static_cast<unsigned int>(width), 0, stream>>>(
+    const dim3 grid(39U, (static_cast<unsigned int>(width) + 255U) / 256U);
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
+    role_table_bwd_kernel<__nv_bfloat16><<<grid, threads, 0, stream>>>(
         d_x_pre,
         d_suit,
         d_rank,
@@ -599,7 +613,9 @@ void launch_role_table_bwd_fp32(
     if (batch <= 0) {
         return;
     }
-    role_table_bwd_kernel<float><<<39U, static_cast<unsigned int>(width), 0, stream>>>(
+    const dim3 grid(39U, (static_cast<unsigned int>(width) + 255U) / 256U);
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
+    role_table_bwd_kernel<float><<<grid, threads, 0, stream>>>(
         d_x_pre,
         d_suit,
         d_rank,

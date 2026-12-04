@@ -41,6 +41,8 @@ void PolicyRunner::forward_ragged_fp32(
     const int W = cfg.width;
     const int F = cfg.ff;
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
+    const int r_seglen = cfg.attn_res_seg_len();
+    const int num_segs = (cfg.depth + r_seglen - 1) / r_seglen;
 
     cublas_.linear_fp32(
         BS,
@@ -78,19 +80,68 @@ void PolicyRunner::forward_ragged_fp32(
         debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
     }
 
-    kernels::launch_ln_fwd_fp32(
-        ws.fx_a,
-        params.fp32(ids.blocks[0].norm_attn_w),
-        params.fp32(ids.blocks[0].norm_attn_b),
-        ws.fln_buf,
-        nullptr,
-        nullptr,
-        BS,
-        W,
-        stream
-    );
+    if (cfg.attn_res) {
+        cuda_check(
+            cudaMemcpyAsync(
+                ws.fres_summaries[0],
+                ws.fx_a,
+                static_cast<std::size_t>(BS) * static_cast<std::size_t>(W) * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ),
+            "attnres fp32 copy b0"
+        );
+    } else {
+        kernels::launch_ln_fwd_fp32(
+            ws.fx_a,
+            params.fp32(ids.blocks[0].norm_attn_w),
+            params.fp32(ids.blocks[0].norm_attn_b),
+            ws.fln_buf,
+            nullptr,
+            nullptr,
+            BS,
+            W,
+            stream
+        );
+    }
     for (int l = 0; l < cfg.depth; ++l) {
-        const auto& b = ids.blocks[static_cast<std::size_t>(l)];
+        const auto lu = static_cast<std::size_t>(l);
+        const auto& b = ids.blocks[lu];
+        const int r_s = l / r_seglen;
+        const bool r_seg_start = (l % r_seglen) == 0;
+        const bool r_seg_end = ((l + 1) % r_seglen == 0) || (l == cfg.depth - 1);
+        if (cfg.attn_res) {
+            kernels::AttnResPtrs<float> res_ptrs{};
+            for (int i = 0; i <= r_s; ++i) {
+                res_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+            }
+            int n_src = r_s + 1;
+            if (!r_seg_start) {
+                res_ptrs.ptr[n_src++] = ws.fres_seg_acc;
+            }
+            kernels::launch_block_attnres_fwd_fp32(
+                res_ptrs,
+                n_src,
+                params.fp32(ids.attn_res_q) + lu * static_cast<std::size_t>(W),
+                ws.fx_a,
+                nullptr,
+                nullptr,
+                BS,
+                W,
+                stream
+            );
+            kernels::launch_ln_fwd_fp32(
+                ws.fx_a,
+                params.fp32(b.norm_attn_w),
+                params.fp32(b.norm_attn_b),
+                ws.fln_buf,
+                nullptr,
+                nullptr,
+                BS,
+                W,
+                stream
+            );
+        }
         cublas_.linear_fp32(
             BS,
             3 * W,
@@ -113,6 +164,20 @@ void PolicyRunner::forward_ragged_fp32(
             cfg.head_dim(),
             stream
         );
+        if (cfg.gated_attn) {
+            kernels::launch_g1_attn_gate_fwd_fp32(
+                ws.fattn_o,
+                ws.fx_a,
+                params.fp32(b.attn_gate_w),
+                params.fp32(b.attn_gate_b),
+                ws.fattn_o,
+                nullptr,
+                BS,
+                W,
+                cfg.heads,
+                stream
+            );
+        }
         cublas_.linear_fp32(
             BS,
             W,
@@ -128,7 +193,7 @@ void PolicyRunner::forward_ragged_fp32(
         kernels::launch_add_ln_fwd_fp32(
             ws.fx_a,
             ws.fx_b,
-            ws.fx_a,
+            cfg.attn_res ? ws.fencoded : ws.fx_a,
             params.fp32(b.norm_ff_w),
             params.fp32(b.norm_ff_b),
             ws.fln_buf,
@@ -162,8 +227,22 @@ void PolicyRunner::forward_ragged_fp32(
             nullptr,
             stream
         );
-        if (l + 1 < cfg.depth) {
-            const auto& nb = ids.blocks[static_cast<std::size_t>(l + 1)];
+        if (cfg.attn_res) {
+            float* p_dst =
+                r_seg_end ? ws.fres_summaries[static_cast<std::size_t>(r_s + 1)] : ws.fres_seg_acc;
+            kernels::launch_accum_block_delta_fp32(
+                r_seg_start ? nullptr : ws.fres_seg_acc,
+                ws.fx_a,
+                ws.fencoded,
+                ws.fx_b,
+                nullptr,
+                p_dst,
+                BS,
+                W,
+                stream
+            );
+        } else if (l + 1 < cfg.depth) {
+            const auto& nb = ids.blocks[lu + 1U];
             kernels::launch_add_ln_fwd_fp32(
                 ws.fx_a,
                 ws.fx_b,
@@ -194,12 +273,43 @@ void PolicyRunner::forward_ragged_fp32(
         }
         if (debug != nullptr) {
             detail::download_f32(
-                ws.fx_a,
+                cfg.attn_res ? (r_seg_end ? ws.fres_summaries[static_cast<std::size_t>(r_s + 1)]
+                                          : ws.fres_seg_acc)
+                             : ws.fx_a,
                 static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
-                debug->block_out[static_cast<std::size_t>(l)],
+                debug->block_out[lu],
                 stream
             );
         }
+    }
+    if (cfg.attn_res) {
+        kernels::AttnResPtrs<float> final_ptrs{};
+        for (int i = 0; i <= num_segs; ++i) {
+            final_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+        }
+        kernels::launch_block_attnres_fwd_fp32(
+            final_ptrs,
+            num_segs + 1,
+            params.fp32(ids.attn_res_q) +
+                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+            ws.fx_a,
+            nullptr,
+            nullptr,
+            BS,
+            W,
+            stream
+        );
+        kernels::launch_ln_fwd_fp32(
+            ws.fx_a,
+            params.fp32(ids.norm_out_w),
+            params.fp32(ids.norm_out_b),
+            ws.fencoded,
+            nullptr,
+            nullptr,
+            BS,
+            W,
+            stream
+        );
     }
     if (debug != nullptr) {
         detail::download_f32(
@@ -237,15 +347,28 @@ void PolicyRunner::forward_ragged_fp32(
             nullptr,
             stream
         );
-        kernels::launch_dot1_bias_fp32(
-            ws.fcritic_h1,
-            params.fp32(ids.critic3_w),
-            params.fp32(ids.critic3_b),
-            out_values_f32,
-            batch,
-            W,
-            stream
-        );
+        if (cfg.critic_classes == 1) {
+            kernels::launch_dot1_bias_fp32(
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                params.fp32(ids.critic3_b),
+                out_values_f32,
+                batch,
+                W,
+                stream
+            );
+        } else {
+            kernels::launch_critic_head_c_fwd_fp32(
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                params.fp32(ids.critic3_b),
+                out_values_f32,
+                batch,
+                W,
+                cfg.critic_classes,
+                stream
+            );
+        }
     }
 
     if (cand_rows <= 0 || out_logits_f32 == nullptr) {
@@ -515,7 +638,7 @@ GraphedRolloutCollector::GraphedRolloutCollector(
     const std::size_t o_cur = p.reserve<std::uint32_t>(4U);  // dec, act, active, step_counter
     const std::size_t o_seed = p.reserve<std::uint64_t>(1U);
     const std::size_t o_log = p.reserve<float>(N);
-    const std::size_t o_val = p.reserve<float>(G);
+    const std::size_t o_val = p.reserve<float>(G * static_cast<std::size_t>(cfg_.critic_classes));
     const std::size_t o_ch = p.reserve<std::uint8_t>(G);
     const std::size_t o_olp = p.reserve<float>(G);
     const std::size_t o_oval = p.reserve<float>(G);
@@ -586,7 +709,8 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
     PolicyRunner& runner,
     std::uint64_t rng_seed,
     bool greedy,
-    const kernels::EpisodeAppendViews* archive
+    const kernels::EpisodeAppendViews* archive,
+    float ppo_lambda
 ) {
     if (batch.games() != games_) {
         throw std::invalid_argument("GraphedRolloutCollector::collect_cohort games mismatch");
@@ -601,7 +725,8 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
 
     const void* arch_ptr = (archive != nullptr) ? archive->token_base() : nullptr;
     if (graph_exec_[0] == nullptr || cap_batch_ != &batch || cap_params_ != params.bf16_base() ||
-        cap_archive_ != arch_ptr || cap_greedy_ != greedy || cap_fp8_ != runner.use_fp8()) {
+        cap_archive_ != arch_ptr || cap_greedy_ != greedy || cap_fp8_ != runner.use_fp8() ||
+        cap_lambda_ != ppo_lambda) {
         destroy_graph();
         for (int t = 0; t < kGraphTiers; ++t) {
             const int tg = tier_games_[t];
@@ -653,7 +778,9 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
                 d_step_counter_,
                 greedy,
                 games_,
-                stream
+                stream,
+                cfg_.critic_classes,
+                ppo_lambda
             );
             if (archive != nullptr) {
                 kernels::launch_append_turn_to_archive(turn_src_, *archive, tg, ta, stream);
@@ -673,6 +800,7 @@ GraphedRolloutCollector::RolloutStats GraphedRolloutCollector::collect_cohort(
         cap_archive_ = arch_ptr;
         cap_greedy_ = greedy;
         cap_fp8_ = runner.use_fp8();
+        cap_lambda_ = ppo_lambda;
     }
 
     cuda_check(

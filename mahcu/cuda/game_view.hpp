@@ -63,6 +63,7 @@ struct GameView {
     i8 hand[kTileTypes];  // actor 34-face counts (red fives folded in)
     u8 red[3];  // actor red five counts (hand_with_red[actor][34..36])
     i8 dora[kMaxDoraIndicators];
+    i8 init_wind[kPlayers];
     i8 seat_wind[kPlayers];
     i8 meld_counts[kPlayers];
     i8 n_kan[kPlayers];
@@ -133,6 +134,7 @@ __device__ inline void load_view_from_state(const State& st, GameView& v, u16* h
     const u32 won = __ballot_sync(kFullWarp, pl && st.players.has_won[p]) & 0xFU;
     if (pl) {
         v.score[p] = st.round.score[p];
+        v.init_wind[p] = st.round.init_wind[p];
         v.seat_wind[p] = st.round.seat_wind[p];
         v.meld_counts[p] = st.players.meld_counts[p];
         v.n_kan[p] = st.players.n_kan[p];
@@ -245,6 +247,7 @@ __device__ inline void load_view_from_fast(
     if (lane < kPlayers) {
         const u32 hzp = hw[kHandZ0 + lane];
         v.score[lane] = cm.score[lane];
+        v.init_wind[lane] = cm.init_wind[lane];
         v.seat_wind[lane] = cm.seat_wind[lane];
         v.meld_counts[lane] = static_cast<i8>((hzp >> 24U) & 7U);
         v.n_kan[lane] = static_cast<i8>((hzp >> 27U) & 7U);

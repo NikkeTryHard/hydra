@@ -528,6 +528,8 @@ int main(int argc, char** argv) {
             );
         } else if (mode == "bench_train") {
             hydra3::test_parity::run_train_bench(fixture, tables_dir, bench_games, enforce_gate);
+        } else if (mode == "v7") {
+            hydra3::test_parity::run_v7_parity();
         } else if (mode == "all") {
             hydra3::test_parity::run_forward_parity(fixture);
             hydra3::test_parity::run_train_parity(fixture);

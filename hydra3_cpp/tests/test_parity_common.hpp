@@ -150,5 +150,6 @@ void run_train_bench(
     int games,
     bool enforce_gate
 );
+void run_v7_parity();
 
 }  // namespace hydra3::test_parity

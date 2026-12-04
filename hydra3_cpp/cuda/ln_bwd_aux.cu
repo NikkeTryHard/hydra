@@ -242,9 +242,11 @@ __global__ __launch_bounds__(128) void cat2_ln_bwd_kernel(
         }
     };
 
-    __shared__ float sg[4][512];
-    __shared__ float sb[4][512];
-    for (int i = lane; i < full_w; i += 32) {
+    static constexpr int kMaxSmemCols = 1024;
+    __shared__ float sg[4][kMaxSmemCols];
+    __shared__ float sb[4][kMaxSmemCols];
+    const int smem_cols = (full_w < kMaxSmemCols) ? full_w : kMaxSmemCols;
+    for (int i = lane; i < smem_cols; i += 32) {
         sg[warp][i] = 0.0f;
         sb[warp][i] = 0.0f;
     }
@@ -270,10 +272,20 @@ __global__ __launch_bounds__(128) void cat2_ln_bwd_kernel(
             const float dgr = yr * load_f(gamma[half_width + i]);
             s1 += dgl + dgr;
             s2 += dgl * xhl + dgr * xhr;
-            sg[warp][i] += yl * xhl;
-            sb[warp][i] += yl;
-            sg[warp][half_width + i] += yr * xhr;
-            sb[warp][half_width + i] += yr;
+            if (i < kMaxSmemCols) {
+                sg[warp][i] += yl * xhl;
+                sb[warp][i] += yl;
+            } else {
+                atomicAdd(&dgamma_f32[i], yl * xhl);
+                atomicAdd(&dbeta_f32[i], yl);
+            }
+            if (half_width + i < kMaxSmemCols) {
+                sg[warp][half_width + i] += yr * xhr;
+                sb[warp][half_width + i] += yr;
+            } else {
+                atomicAdd(&dgamma_f32[half_width + i], yr * xhr);
+                atomicAdd(&dbeta_f32[half_width + i], yr);
+            }
         }
         s1 = warp_sum(s1) * inv_w;
         s2 = warp_sum(s2) * inv_w;
@@ -287,7 +299,7 @@ __global__ __launch_bounds__(128) void cat2_ln_bwd_kernel(
         }
     }
     __syncthreads();
-    for (int i = static_cast<int>(threadIdx.x); i < full_w; i += static_cast<int>(blockDim.x)) {
+    for (int i = static_cast<int>(threadIdx.x); i < smem_cols; i += static_cast<int>(blockDim.x)) {
         atomicAdd(&dgamma_f32[i], sg[0][i] + sg[1][i] + sg[2][i] + sg[3][i]);
         atomicAdd(&dbeta_f32[i], sb[0][i] + sb[1][i] + sb[2][i] + sb[3][i]);
     }
@@ -376,6 +388,9 @@ void launch_cat2_ln_bwd_bf16(
         rows,
         half_width
     );
+    if (d_right_bias_grad_f32 != nullptr) {
+        launch_bias_grad_bf16(d_right, d_right_bias_grad_f32, rows, half_width, stream);
+    }
 }
 
 void launch_cat2_ln_bwd_fp32(

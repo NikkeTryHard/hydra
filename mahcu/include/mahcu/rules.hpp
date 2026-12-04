@@ -417,7 +417,9 @@ MAHCU_HD inline void discard(
 
     const bool four_kan =
         config.enable_special_abortive_draw && had_after_kan && is_four_kan_draw(state);
-    if (four_kan) {
+    const bool four_wind =
+        config.enable_special_abortive_draw && is_four_wind_draw(state);
+    if (four_kan || four_wind) {
         for (int player = 0; player < kPlayers; ++player) {
             for (int action_index = 0; action_index < kMaxActions; ++action_index) {
                 if (action_index != kActionRon) {
@@ -796,10 +798,14 @@ MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
     bool has_dragon[3] = {};
     bool has_wind[4] = {};
     for (int slot = 0; slot < kMaxMelds; ++slot) {
-        const int target = meld_target_type(melds[slot]);
-        if (target >= 31) {
+        const u16 meld = melds[slot];
+        if (slot >= state.players.meld_counts[winner] || meld_is_empty(meld)) {
+            continue;
+        }
+        const int target = meld_target_type(meld);
+        if (target >= 31 && target <= 33) {
             has_dragon[target - 31] = true;
-        } else if (target >= 27) {
+        } else if (target >= 27 && target <= 30) {
             has_wind[target - 27] = true;
         }
     }
@@ -807,29 +813,32 @@ MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
     big_four_winds = has_wind[0] && has_wind[1] && has_wind[2] && has_wind[3];
 
     int last_index = -1;
-    int last_src = 0;
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         const u16 meld = melds[slot];
         const bool valid = slot < state.players.meld_counts[winner];
         if (!valid || meld_is_empty(meld)) {
             continue;
         }
-        const int act = meld_action(meld);
         const int target = meld_target_type(meld);
-        const bool open_set = act == kActionPon || act == kActionPonRed || act == kActionOpenKan ||
-            (is_self_kan_action(act) && meld_src(meld) != 0);
-        const bool relevant = open_set &&
+        const bool relevant =
             ((target >= 31 && target <= 33 && big_three_dragons) ||
              (target >= 27 && target <= 30 && big_four_winds));
         if (relevant) {
             last_index = slot;
-            last_src = meld_src(meld);
         }
     }
     if (last_index < 0) {
         return false;
     }
-    liable = (winner + last_src) % kPlayers;
+    const u16 confirming = melds[last_index];
+    const int act = meld_action(confirming);
+    const int src = meld_src(confirming);
+    const bool open_set = act == kActionPon || act == kActionPonRed || act == kActionOpenKan ||
+        (is_self_kan_action(act) && src != 0);
+    if (!open_set) {
+        return false;
+    }
+    liable = (winner + src) % kPlayers;
     return true;
 }
 

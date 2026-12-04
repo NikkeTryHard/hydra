@@ -369,6 +369,35 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                         }
                     }
                 }
+                bool four_wind_disc = false;
+                if (dcnt == 0U && ttype >= 27 && ttype < 31 &&
+                    next_deck_ix >= kFirstDrawIndex - kPlayers) {
+                    const u32 total_melds_d = ((sh_h[12][tid] >> 24U) & 7U) +
+                        ((sh_h[13][tid] >> 24U) & 7U) + ((sh_h[14][tid] >> 24U) & 7U) +
+                        ((sh_h[15][tid] >> 24U) & 7U);
+                    if (total_melds_d == 0U) {
+                        const u32 dcnt_now = dmeta | (1U << static_cast<u32>(cur * 5));
+                        const bool all_disc_now = ((dcnt_now & 0x1FU) > 0U) &&
+                            (((dcnt_now >> 5U) & 0x1FU) > 0U) &&
+                            (((dcnt_now >> 10U) & 0x1FU) > 0U) &&
+                            (((dcnt_now >> 15U) & 0x1FU) > 0U);
+                        if (all_disc_now) {
+                            const u32 sh_w = static_cast<u32>(cur * 8);
+                            const u32 fr_now = (hot_at(kFirstRiver) & ~(0xFFU << sh_w)) |
+                                (static_cast<u32>(tile) << sh_w);
+                            const u32 f0 = fr_now & 0xFFU;
+                            four_wind_disc = (f0 >= 27U && f0 < 31U) &&
+                                (((fr_now >> 8U) & 0xFFU) == f0) &&
+                                (((fr_now >> 16U) & 0xFFU) == f0) &&
+                                (((fr_now >> 24U) & 0xFFU) == f0);
+                        }
+                    }
+                }
+                if (four_wind_disc) {
+                    sh_add_face(sh_h, cur, tid, tile, 1);
+                    set_cold(kColdFullStep, action);
+                    break;
+                }
                 if (yaku_hit || kok_cand) {
                     sh_add_face(sh_h, cur, tid, tile, 1);
                     // The yaku look-ahead and the next draw's tsumo legality are

@@ -86,7 +86,9 @@ struct KeptState {
     u8 hand[(kTileTypes + 1) / 2];  // two 4-bit face counts per byte (counts are 0..4)
     u8 red[3];
     i8 dora[kMaxDoraIndicators];
+    i8 init_wind[kPlayers];
     i8 seat_wind[kPlayers];
+    i8 riichi_decl[kPlayers];
     i8 meld_counts[kPlayers];
     i8 n_kan[kPlayers];
     u8 last_public[kPlayers];
@@ -386,7 +388,14 @@ __device__ __forceinline__ void encode_tile_row_half(
         }
     }
     if (half != 0) {
-        row[kTokenReservedFeature] = 0U;
+        bool has_riichi_disc = false;
+        for (int s = 0; s < kPlayers; ++s) {
+            const int rd = static_cast<int>(k.riichi_decl[s]);
+            if (rd >= 0 && (rd & 0x3F) == face) {
+                has_riichi_disc = true;
+            }
+        }
+        row[kTokenReservedFeature] = f32_to_bf16(has_riichi_disc ? 1.0F : 0.0F);
     }
 }
 
@@ -410,8 +419,15 @@ __device__ __forceinline__ void encode_tile_row(
 
 __device__ __forceinline__ int compute_seat_rank(const KeptState& k, int seat) {
     const i32 s = k.score[seat];
-    return 1 + (k.score[0] > s ? 1 : 0) + (k.score[1] > s ? 1 : 0) + (k.score[2] > s ? 1 : 0) +
-        (k.score[3] > s ? 1 : 0);
+    const i8 w = k.init_wind[seat];
+    int better = 0;
+#pragma unroll
+    for (int other = 0; other < kPlayers; ++other) {
+        if (k.score[other] > s || (k.score[other] == s && k.init_wind[other] < w)) {
+            ++better;
+        }
+    }
+    return 1 + better;
 }
 
 __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative, u16* row) {
@@ -439,7 +455,7 @@ __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative
     row[1] = f32_to_bf16(static_cast<float>(relative) * kInvThree);
     row[2] = f32_to_bf16(static_cast<float>(k.seat_wind[seat]) * kInvThree);
     row[3] = f32_to_bf16(dealer == seat ? 1.0F : 0.0F);
-    row[4] = f32_to_bf16(static_cast<float>(k.score[seat]) * kScoreScale);
+    row[4] = f32_to_bf16(scale_score(k.score[seat]));
     row[5] = f32_to_bf16(static_cast<float>(rank - 1) * kInvThree);
     row[6] = f32_to_bf16(static_cast<float>(riichi_state) * kInvTwo);
     row[7] = f32_to_bf16(static_cast<float>(seat_ippatsu));
@@ -448,7 +464,7 @@ __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative
     row[10] = ld > 0 ? f32_to_bf16(static_cast<float>(ld) * kInvHistoryScale) : 0U;
     row[11] = lc > 0 ? f32_to_bf16(static_cast<float>(lc) * kInvHistoryScale) : 0U;
     row[12] = lr > 0 ? f32_to_bf16(static_cast<float>(lr) * kInvHistoryScale) : 0U;
-    row[13] = 0U;
+    row[13] = f32_to_bf16(static_cast<float>(k.init_wind[seat]) * kInvThree);
     row[14] = f32_to_bf16(actor == seat ? 1.0F : 0.0F);
     row[15] = relative == 0 ? f32_to_bf16(static_cast<float>(furiten_ordinal) * kInvThree) : 0U;
     const bool is_self = relative == 0;
@@ -462,8 +478,10 @@ __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative
     row[19] = f32_to_bf16(
         static_cast<float>((static_cast<int>(k.seat_wind[seat]) - round_wind) & 3) * kInvThree
     );
+    const int rd_seat = static_cast<int>(k.riichi_decl[seat]);
+    row[20] = f32_to_bf16((rd_seat >= 0 && (rd_seat & 0x40) != 0) ? 1.0F : 0.0F);
 #pragma unroll
-    for (int col = 20; col < kTokenWidth; ++col) {
+    for (int col = 21; col < kTokenWidth; ++col) {
         row[col] = 0U;
     }
 }
@@ -512,8 +530,8 @@ __device__ __forceinline__ void encode_match_row(const KeptState& k, u16* row) {
     row[9] = f32_to_bf16(dealer == actor ? 1.0F : 0.0F);
     row[10] = f32_to_bf16(static_cast<float>(k.seat_wind[actor]) * kInvThree);
     row[11] = f32_to_bf16(static_cast<float>(round_index) * kInvSixteen);
-    row[12] = f32_to_bf16(static_cast<float>(smax - smin) * kScoreScale);
-    row[13] = f32_to_bf16(static_cast<float>(k.score[actor]) * kScoreScale);
+    row[12] = f32_to_bf16(scale_score(smax - smin));
+    row[13] = f32_to_bf16(scale_score(k.score[actor]));
     row[14] = f32_to_bf16(static_cast<float>(actor_rank - 1) * kInvThree);
     row[15] = 0U;
 #pragma unroll
@@ -823,6 +841,7 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                 if (lane < kPlayers) {
                     const u32 hzp = hw[fast::kHandZ0 + lane];
                     view.score[lane] = cm.score[lane];
+                    view.init_wind[lane] = cm.init_wind[lane];
                     view.seat_wind[lane] = cm.seat_wind[lane];
                     view.meld_counts[lane] = static_cast<i8>((hzp >> 24U) & 7U);
                     view.n_kan[lane] = static_cast<i8>((hzp >> 27U) & 7U);
@@ -1299,9 +1318,11 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     // Copy small persistent state fields into `ws.kept` before union reuse.
     if (lane < kPlayers) {
         ws.kept.score[lane] = view.score[lane];
+        ws.kept.init_wind[lane] = view.init_wind[lane];
         ws.kept.seat_wind[lane] = view.seat_wind[lane];
         ws.kept.meld_counts[lane] = view.meld_counts[lane];
         ws.kept.n_kan[lane] = view.n_kan[lane];
+        ws.kept.riichi_decl[lane] = -1;
     }
     for (int f = lane; f < (kTileTypes + 1) / 2; f += 32) {
         const int f0 = f * 2;
@@ -1370,7 +1391,7 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         }
         const u16 disc = view.river[src_seat * kMaxRiverTiles + ridx];
         const bool valid_disc = (lp >= 0) && (dcnt > 0) && (disc != kEmptyRiver);
-        if (valid_disc && ((disc & kRiverTsumogiriBit) != 0U) && ((disc & kRiverRiichiBit) == 0U)) {
+        if (valid_disc && ((disc & kRiverTsumogiriBit) != 0U)) {
             kflags |= kKeptOfferedDrawn;
         }
         if constexpr (kCompactArchive) {
@@ -1391,15 +1412,20 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         const u16 entry = view.river[idx];
         bool ok = false;
         u64 packed = 0ULL;
-        if (entry != kEmptyRiver && (entry & kRiverGrayBit) == 0U) {
+        if (entry != kEmptyRiver) {
             const int tile = static_cast<int>(entry & kRiverTileMask);
             const int face = tile_face(tile);
-            if (face >= 0 && face < kTileTypes) {
+            const bool riichi = (entry & kRiverRiichiBit) != 0U;
+            const bool gray = (entry & kRiverGrayBit) != 0U;
+            if (face >= 0 && face < kTileTypes && riichi) {
+                ws.kept.riichi_decl[idx / kMaxRiverTiles] =
+                    static_cast<i8>(face | (gray ? 0x40 : 0));
+            }
+            if (!gray && face >= 0 && face < kTileTypes) {
                 ok = true;
                 const int seat = idx / kMaxRiverTiles;
                 const bool red = tile >= kTileTypes;
                 const bool drawn = (entry & kRiverTsumogiriBit) != 0U;
-                const bool riichi = (entry & kRiverRiichiBit) != 0U;
                 const int kind =
                     riichi ? kKindRiichiDiscard : (drawn ? kKindTsumogiri : kKindDiscard);
                 packed = pack_public_candidate(
@@ -1445,7 +1471,7 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                 const bool called = is_chi ? (tslot == static_cast<int>(p1.meld_chi_idx[m]))
                                            : ((is_pon || is_okan || is_kakan) && tslot == 0);
                 const bool red_slot = is_chi
-                    ? (face == static_cast<int>(p1.meld_low[m]) + 1)
+                    ? token_wire_detail::is_five_face(face)
                     : (is_ankan
                            ? (tslot == 0)
                            : (((mf & kMeldFlagTargetRed) != 0U) ? (tslot == 0) : (tslot == 1)));

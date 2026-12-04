@@ -73,11 +73,13 @@ add_library(hydra3_nn STATIC
     cuda/mxfp8_dx_bwd.cu
     cuda/mxfp8_dw.cu
     cuda/ln_fwd_bf16.cu
+    cuda/ln_fp8_wide.cu
     cuda/ln_fwd_bf16_aux.cu
     cuda/embed_ln_bf16.cu
     cuda/ln_fwd_fp32.cu
     cuda/ln_bwd_bf16_stage1.cu
     cuda/ln_bwd_bf16.cu
+    cuda/ln_bwd_wide.cu
     cuda/ln_bwd_aux.cu
     cuda/ln_bwd_gather_role.cu
     cuda/elementwise_bwd.cu
@@ -95,15 +97,25 @@ add_library(hydra3_nn STATIC
     cuda/scorer_mlp_bwd_bf16.cu
     cuda/bf16_dw_splitk.cu
     cuda/critic_fwd_bf16.cu
+    cuda/v7_blocks.cu
+    cuda/v7_blocks_wide.cu
+    cuda/v7_attnres.cu
+    cuda/v7_attnres_wide.cu
+    cuda/v7_attnres_bwd_wide.cu
     cuda/rollout_ops.cu
     cuda/train_loss_opt.cu
+    cuda/v7_rl_ops.cu
+    cuda/league_rollout.cu
     cuda/model_params.cu
+    cuda/model_fwd_bf16_enc.cu
     cuda/model_fwd_bf16.cu
     cuda/model_fwd_fp32.cu
     cuda/trainer_ws.cu
+    cuda/trainer_bf16_fwd_enc.cu
     cuda/trainer_bf16_fwd.cu
     cuda/trainer_bf16_bwd_scorer.cu
     cuda/trainer_bf16_bwd_enc.cu
+    cuda/trainer_bf16_bwd_enc_fp8.cu
     cuda/trainer_fp32_fwd.cu
     cuda/trainer_fp32_bwd.cu
     cuda/trainer_loop.cu
@@ -122,6 +134,8 @@ target_compile_options(hydra3_nn PRIVATE
 
 add_executable(hydra3
     src/cli_common.cpp
+    src/bc_eval.cpp
+    src/ppo_league.cpp
     src/cli_ppo.cpp
     src/cli_bc.cpp
     src/cli_main.cpp
@@ -154,6 +168,8 @@ foreach(_gtest_spec
     "hydra3_gtest_ln;tests/gtest_layernorm_ew.cu;ln."
     "hydra3_gtest_scorer_opt;tests/gtest_scorer_loss_opt.cu;scorer_opt."
     "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp."
+    "hydra3_gtest_v7;tests/gtest_v7.cu;v7."
+    "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl."
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
@@ -179,6 +195,7 @@ target_compile_options(hydra3_test_phase1 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${H
 add_executable(hydra3_parity_test
     tests/test_parity_fwd.cu
     tests/test_parity_train.cu
+    tests/test_parity_v7.cu
 )
 target_link_libraries(hydra3_parity_test PRIVATE hydra3_nn)
 set_target_properties(hydra3_parity_test PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
@@ -187,6 +204,7 @@ target_compile_options(hydra3_parity_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${H
 add_executable(hydra3_gradcheck
     tests/test_gradcheck_ln.cu
     tests/test_gradcheck_attn_scorer.cu
+    tests/test_gradcheck_v7.cu
 )
 target_link_libraries(hydra3_gradcheck PRIVATE hydra3_nn)
 set_target_properties(hydra3_gradcheck PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
@@ -243,6 +261,11 @@ add_test(NAME hydra3_parity_train_plain
 )
 set_tests_properties(hydra3_parity_train_plain PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 15)
 
+add_test(NAME hydra3_parity_v7
+    COMMAND hydra3_parity_test --mode v7
+)
+set_tests_properties(hydra3_parity_v7 PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 15)
+
 add_test(NAME hydra3_eval_sanity
     COMMAND hydra3_parity_test --mode eval --tables ${CMAKE_SOURCE_DIR}/mahcu/assets ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_fixture.safetensors
 )
@@ -273,6 +296,10 @@ add_test(NAME hydra3_nn_zero_spill
         add_ln_fwd_bf16_d128_kernel
         add_ln_fwd_bf16_to_fp8_d128_kernel
         add_ln_fwd_bf16_kernel
+        ln_fwd_bf16_to_fp8_wide_kernel
+        add_ln_fwd_bf16_to_fp8_wide_kernel
+        ln_bwd_bf16_to_fp8_wide_kernel
+        ln_bwd_bf16_w_kernel
         cat2_ln_fwd_bf16_kernel
         dgelu_bgrad_kernel
         dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel
@@ -284,6 +311,24 @@ add_test(NAME hydra3_nn_zero_spill
         scorer_edit_mlp_bwd_bf16_kernel
         bf16_dw_splitk_kernel
         critic_fwd_bf16_kernel
+        g1_attn_gate_fwd_bf16_kernel
+        g1_attn_gate_fwd_bf16_vec8_kernel
+        g1_attn_gate_bwd_kernel
+        g1_attn_gate_bwd_bf16_hd64_kernel
+        g1_gate_proj_dx_kernel
+        g1_gate_proj_dx_bf16_vec8_kernel
+        g1_gate_proj_dw_kernel
+        g1_gate_proj_dw_bf16_vec_kernel
+        block_attnres_fwd_kernel
+        block_attnres_fwd_ln_bf16_w_kernel
+        block_attnres_bwd_kernel
+        block_attnres_bwd_bf16_w_kernel
+        accum_block_delta_kernel
+        accum_block_delta_bf16_vec8_kernel
+        bf16_add_inplace_vec8_kernel
+        bf16_to_fp8_e5m2_bgrad_kernel
+        critic_head_c_fwd_kernel
+        critic_head_c_bwd_dx_kernel
         extract_tiles_fp8_and_seats_bf16_vec4_kernel
         quantize_fp8_weights_kernel
         reduce_amax_bf16_vec8_kernel
@@ -306,6 +351,21 @@ add_test(NAME hydra3_nn_zero_spill
         adamw_vec4_kernel
 )
 set_tests_properties(hydra3_nn_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME hydra3_v7_rl_zero_spill
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh $<TARGET_FILE:hydra3_gtest_v7_rl>
+        compute_gae_and_stats_kernel
+        compute_easyppo_crn_weights_kernel
+        normalize_easyppo_crn_weights_kernel
+        build_abs_adv_hist_kernel
+        finalize_adv_and_weights_kernel
+        bc_eval_metrics_kernel
+        compute_anchor_logp_kernel
+        league_sample_and_append_kernel
+        league_append_cand_to_archive_kernel
+        league_sample_scatter_kernel
+)
+set_tests_properties(hydra3_v7_rl_zero_spill PROPERTIES LABELS "cpu;spill")
 
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
@@ -355,7 +415,7 @@ if(HYDRA3_CLANG_TIDY AND HYDRA3_RUN_CLANG_TIDY)
             -p ${CMAKE_BINARY_DIR}
             -j ${HYDRA3_NPROC}
             -quiet
-            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|cli_main)\\.cpp$"
+            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|cli_main)\\.cpp$"
         COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs)"
         VERBATIM
     )
@@ -371,6 +431,8 @@ elseif(HYDRA3_CLANG_TIDY)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/checkpoint.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/evaluator.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_common.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/bc_eval.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_league.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_ppo.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_bc.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_main.cpp

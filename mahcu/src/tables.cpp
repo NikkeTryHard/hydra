@@ -51,7 +51,7 @@ void derive_suit_flags(const std::vector<u32>& bits, std::vector<u8>& flags) {
         for (int rank = 8; rank >= 0; --rank) {
             const int digit = remaining % 5;
             remaining /= 5;
-            if (digit < 4 && shape_is_melds(bits, value + pow5(8 - rank))) {
+            if (digit < 4 && shape_is_melds(bits, value + pow5(rank))) {
                 entry |= kSuitOneDraw;
             }
         }

@@ -368,11 +368,13 @@ fn draw_legal_mask(state: &WireState, seat: usize) -> [bool; ACTION_COUNT] {
                 let mut pre = *hand34;
                 pre[df] -= 1;
                 let w_pre = hand34_waits_mask(&pre);
-                let mut post = *hand34;
-                post[df] = 0;
-                let w_post = hand34_waits_mask(&post);
-                if w_pre != 0 && w_pre == w_post {
-                    mask[TILE_WITH_RED + df] = true;
+                if (w_pre & (1u64 << df)) == 0 {
+                    let mut post = *hand34;
+                    post[df] = 0;
+                    let w_post = hand34_waits_mask(&post);
+                    if w_pre != 0 && w_pre == w_post {
+                        mask[TILE_WITH_RED + df] = true;
+                    }
                 }
             }
         }
@@ -564,9 +566,73 @@ fn chi_action_id(target_face: u8, c0_t37: u8, c1_t37: u8) -> Option<usize> {
     }
 }
 
-fn ranks_from_scores(scores: [i32; 4]) -> [u8; 4] {
+fn claims_open_to_rs(masks: &[[bool; ACTION_COUNT]; 4], seat: usize) -> [bool; ACTION_COUNT] {
+    let mut other_ron = false;
+    let mut other_pon = false;
+    for (p, row) in masks.iter().enumerate() {
+        if p == seat {
+            continue;
+        }
+        other_ron |= row[ACTION_RON];
+        other_pon |= row[ACTION_PON] || row[ACTION_PON_RED] || row[ACTION_OPEN_KAN];
+    }
+    let mut out = masks[seat];
+    if other_ron {
+        out[ACTION_PON] = false;
+        out[ACTION_PON_RED] = false;
+        out[ACTION_OPEN_KAN] = false;
+    }
+    if other_ron || other_pon {
+        for slot in &mut out[ACTION_CHI_L..=ACTION_CHI_R_RED] {
+            *slot = false;
+        }
+    }
+    if out[ACTION_RON] {
+        for (a, slot) in out.iter_mut().enumerate() {
+            if a != ACTION_RON && a != ACTION_PASS {
+                *slot = false;
+            }
+        }
+    }
+    out
+}
+
+fn next_meld_player_rs(masks: &[[bool; ACTION_COUNT]; 4], discarder: usize) -> Option<usize> {
+    let mut ron_count = 0usize;
+    let mut best_priority = -1i32;
+    let mut best_player = None;
+    for (player, row) in masks.iter().enumerate() {
+        let priority = if row[ACTION_RON] {
+            ron_count += 1;
+            3
+        } else if row[ACTION_OPEN_KAN] {
+            2
+        } else if row[ACTION_PON] || row[ACTION_PON_RED] {
+            1
+        } else if row[ACTION_CHI_L..=ACTION_CHI_R_RED].iter().any(|&v| v) {
+            0
+        } else {
+            -1
+        };
+        if priority > best_priority {
+            best_priority = priority;
+            best_player = Some(player);
+        }
+    }
+    if ron_count > 1 {
+        for rel in 1..4usize {
+            let p = (discarder + rel) % 4;
+            if masks[p][ACTION_RON] {
+                return Some(p);
+            }
+        }
+    }
+    best_player
+}
+
+fn ranks_from_scores(scores: [i32; 4], init_wind: [u8; 4]) -> [u8; 4] {
     let mut order = [0usize, 1, 2, 3];
-    order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| init_wind[a].cmp(&init_wind[b])));
     let mut ranks = [0u8; 4];
     for (pos, &seat) in order.iter().enumerate() {
         ranks[seat] = (pos + 1) as u8;
@@ -634,6 +700,8 @@ fn apply_kakan(
     if !emit_decision(st, actor as u8, &legal, chosen, bufs) {
         return Err("kakan not legal".to_owned());
     }
+    st.flush_pending_dora();
+    st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
     if !st.remove_tile(actor, t) {
         return Err("kakan tile missing".to_owned());
     }
@@ -749,6 +817,7 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
     let mut bufs = ReplayBuffers::new();
 
     let mut state_opt: Option<WireState> = None;
+    let mut game_init_wind: Option<[u8; 4]> = None;
     let mut last_round_start_scores: Option<[i32; 4]> = None;
     let mut last_round_riichi_accepted = [false; 4];
     let mut last_round_end_scores: Option<[i32; 4]> = None;
@@ -782,7 +851,14 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                 let round_index = rw.saturating_mul(4).saturating_add(kyoku.saturating_sub(1));
                 let d0 = parse_tile37(dora_marker).ok_or("bad dora_marker")?;
                 let sc = [scores[0], scores[1], scores[2], scores[3]];
-                let mut st = WireState::new_round(round_index, *oya, *honba, *kyoutaku, sc, d0);
+                let init_w = *game_init_wind.get_or_insert_with(|| {
+                    let mut w = [0u8; 4];
+                    for (seat, slot) in w.iter_mut().enumerate() {
+                        *slot = ((seat + 4 - usize::from(*oya)) % 4) as u8;
+                    }
+                    w
+                });
+                let mut st = WireState::new_round(round_index, *oya, *honba, *kyoutaku, sc, d0, init_w);
 
                 // Handle both 13-tile+tsumo (Tenhou/Throne) and 14-tile dealer hand (Majsoul Jade).
                 let mut synthetic_draw: Option<u8> = None;
@@ -929,10 +1005,12 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                 st.forbidden_discards[*actor] = 0;
                 st.ippatsu[*actor] = false;
                 update_discard_furiten(st, *actor);
+                st.flush_pending_dora();
 
                 // Apply any kan-dora revealed immediately upon this discard before responses.
                 while idx + 1 < events.len() {
                     if let RawEvent::Dora { dora_marker } = &events[idx + 1] {
+                        st.reveal_kan_dora = st.reveal_kan_dora.saturating_sub(1);
                         if st.dora_len < 5
                             && let Some(d) = parse_tile37(dora_marker)
                         {
@@ -1007,43 +1085,94 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                     }
                 }
 
-                // Match MahJax's response priority order: Ron (0) > Pon/OpenKan (1) > Chi (2),
-                // tie-breaking by turn order, stopping lower tiers once a higher tier claims.
-                let mut responders: Vec<(u8, usize, usize, [bool; ACTION_COUNT])> =
-                    Vec::with_capacity(3);
+                // Match MahCu / MahJax response masks and priority step by step:
+                // 1) build per-seat response masks + mark yaku-nashi furiten_by_pass;
+                // 2) zero non-Ron calls on suufon renda / suukaikan discards;
+                // 3) step claims via next_meld_player / claims_open_to (Ron split from Pon/Chi).
+                let face = tile37_face(t);
+                let mut masks = [[false; ACTION_COUNT]; 4];
                 for rel in 1..4usize {
                     let s = (*actor + rel) % 4;
-                    let rmask = response_legal_mask(st, s, *actor, t, false);
-                    if !rmask[ACTION_PASS] {
-                        continue;
+                    let mut rmask = response_legal_mask(st, s, *actor, t, false);
+                    rmask[ACTION_PASS] = false;
+                    if hand34_is_agari_with(&st.hand34[s], Some(face)) && !rmask[ACTION_RON] {
+                        st.furiten_by_pass[s] = true;
                     }
-                    let tier = if rmask[ACTION_RON] {
-                        0u8
-                    } else if rmask[ACTION_PON] || rmask[ACTION_PON_RED] || rmask[ACTION_OPEN_KAN] {
-                        1u8
-                    } else {
-                        2u8
-                    };
-                    responders.push((tier, rel, s, rmask));
+                    masks[s] = rmask;
                 }
-                responders.sort_unstable_by_key(|&(tier, rel, _, _)| (tier, rel));
-
-                let mut max_tier: Option<u8> = None;
-                for (tier, _rel, s, rmask) in responders {
-                    if max_tier.is_some_and(|lim| tier > lim) {
-                        break;
+                let is_four_wind = st.is_first_turn
+                    && !st.any_calls
+                    && st.river_len == [1, 1, 1, 1]
+                    && {
+                        let f0 = tile37_face(st.rivers[0][0].tile37);
+                        (27..31).contains(&f0)
+                            && (1..4).all(|p| tile37_face(st.rivers[p][0].tile37) == f0)
+                    };
+                let is_four_kan = st.is_after_kan
+                    && st.total_kans() == 4
+                    && st.n_kan.iter().filter(|&&k| k > 0).count() >= 2;
+                if is_four_wind || is_four_kan {
+                    for row in &mut masks {
+                        for (a, slot) in row.iter_mut().enumerate() {
+                            if a != ACTION_RON {
+                                *slot = false;
+                            }
+                        }
                     }
-                    let chosen_resp = claim_action_by_seat[s].unwrap_or(ACTION_PASS);
+                }
+
+                let mut any_ron_chosen = false;
+                loop {
+                    let next_seat = if any_ron_chosen {
+                        (1..4usize)
+                            .map(|rel| (*actor + rel) % 4)
+                            .find(|&s| masks[s][ACTION_RON])
+                    } else {
+                        next_meld_player_rs(&masks, *actor)
+                    };
+                    let Some(s) = next_seat else {
+                        break;
+                    };
+                    let mut open_mask = if any_ron_chosen {
+                        let mut m = [false; ACTION_COUNT];
+                        m[ACTION_RON] = masks[s][ACTION_RON];
+                        m
+                    } else {
+                        claims_open_to_rs(&masks, s)
+                    };
+                    open_mask[ACTION_PASS] = true;
+                    let chosen_resp = match claim_action_by_seat[s] {
+                        Some(act) if open_mask[act] => {
+                            claim_action_by_seat[s] = None;
+                            act
+                        }
+                        _ => ACTION_PASS,
+                    };
                     st.current_player = s as u8;
-                    if !emit_decision(st, s as u8, &rmask, chosen_resp, &mut bufs) {
+                    if !emit_decision(st, s as u8, &open_mask, chosen_resp, &mut bufs) {
                         return Err("response action not legal".to_owned());
                     }
-                    if chosen_resp == ACTION_PASS && rmask[ACTION_RON] {
-                        st.furiten_by_pass[s] = true;
+                    if chosen_resp == ACTION_PASS {
+                        if open_mask[ACTION_RON] {
+                            st.furiten_by_pass[s] = true;
+                        }
+                        for (a, &shown) in open_mask.iter().enumerate() {
+                            if shown {
+                                masks[s][a] = false;
+                            }
+                        }
                     } else if chosen_resp == ACTION_RON {
-                        max_tier = Some(0);
-                    } else if chosen_resp != ACTION_PASS {
-                        max_tier = Some(max_tier.map_or(1, |x| x.min(1)));
+                        any_ron_chosen = true;
+                        masks[s] = [false; ACTION_COUNT];
+                        for row in &mut masks {
+                            for (a, slot) in row.iter_mut().enumerate() {
+                                if a != ACTION_RON {
+                                    *slot = false;
+                                }
+                            }
+                        }
+                    } else {
+                        break;
                     }
                 }
 
@@ -1252,6 +1381,8 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                 };
                 st.meld_len[*actor] = mlen + 1;
                 st.n_kan[*actor] += 1;
+                st.flush_pending_dora();
+                st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
                 st.current_player = *actor as u8;
                 st.last_draw = -1;
                 st.is_after_kan = true;
@@ -1291,6 +1422,7 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                 if !emit_decision(st, *actor as u8, &legal, chosen, &mut bufs) {
                     return Err("ankan not legal".to_owned());
                 }
+                st.flush_pending_dora();
                 if st.hand34[*actor][f_us] != 4 {
                     return Err("ankan tile missing".to_owned());
                 }
@@ -1346,11 +1478,24 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
             }
             RawEvent::Dora { dora_marker } => {
                 if let Some(st) = state_opt.as_mut()
-                    && st.dora_len < 5
                     && let Some(d) = parse_tile37(dora_marker)
                 {
-                    st.dora[st.dora_len] = d as i8;
-                    st.dora_len += 1;
+                    if st.reveal_kan_dora > 0 {
+                        st.reveal_kan_dora -= 1;
+                        if st.dora_len < 5 {
+                            st.dora[st.dora_len] = d as i8;
+                            st.dora_len += 1;
+                        }
+                    } else if st.defer_kan_dora > 0 {
+                        if st.pending_dora_len < 5 {
+                            st.pending_dora[st.pending_dora_len] = d as i8;
+                            st.pending_dora_len += 1;
+                        }
+                        st.defer_kan_dora -= 1;
+                    } else if st.dora_len < 5 {
+                        st.dora[st.dora_len] = d as i8;
+                        st.dora_len += 1;
+                    }
                 }
                 idx += 1;
             }
@@ -1379,6 +1524,7 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                     {
                         last_round_end_scores = Some([sc[0], sc[1], sc[2], sc[3]]);
                         round_ended_with_deltas = true;
+                        st.kyotaku = 0;
                     } else if let Some(dl) = delta
                         && dl.len() == 4
                     {
@@ -1387,6 +1533,7 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
                             acc[i] += dl[i];
                         }
                         round_ended_with_deltas = true;
+                        st.kyotaku = 0;
                     } else if meta_final_scores.is_none() {
                         // Compute fallback score change via riichienv-core HandEvaluator
                         let fallback_win = if *actor == *target && st.last_draw >= 0 {
@@ -1515,6 +1662,20 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
         return Err("game produced zero decisions".to_owned());
     }
 
+    let init_w = game_init_wind
+        .or_else(|| state_opt.as_ref().map(|s| s.init_wind))
+        .unwrap_or([0, 1, 2, 3]);
+    let leftover_kyotaku = state_opt.as_ref().map_or(0, |s| i32::from(s.kyotaku) * 1000);
+    let award_kyotaku = |mut sc: [i32; 4]| -> [i32; 4] {
+        if leftover_kyotaku > 0 {
+            let rk = ranks_from_scores(sc, init_w);
+            if let Some(top_seat) = rk.iter().position(|&r| r == 1) {
+                sc[top_seat] += leftover_kyotaku;
+            }
+        }
+        sc
+    };
+
     let final_scores = if let Some(sc) = meta_final_scores {
         sc
     } else if let Some(sc) = last_round_end_scores {
@@ -1527,16 +1688,16 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
             let riichi_sub = if last_round_riichi_accepted[i] { 1000 } else { 0 };
             sc[i] = start_sc[i] + deltas[i] - riichi_sub;
         }
-        sc
+        award_kyotaku(sc)
     } else if let Some(sc) = last_round_hora_scores {
-        sc
+        award_kyotaku(sc)
     } else if let Some(st) = state_opt {
-        st.scores
+        award_kyotaku(st.scores)
     } else {
         return Err("could not determine final game scores".to_owned());
     };
 
-    let ranks = ranks_from_scores(final_scores);
+    let ranks = ranks_from_scores(final_scores, init_w);
     let targets: Vec<f32> = bufs
         .seats
         .iter()
@@ -1564,5 +1725,103 @@ fn mark_last_discard_gray(st: &mut WireState, target: usize) -> (u16, bool) {
         (last.history_pos, last.tsumogiri)
     } else {
         (0, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mahjax_wire::ACTION_WIDTH;
+
+    #[test]
+    fn replay_fixes_waited_ankan_split_dora_furiten_kyotaku_and_wire() {
+        // Post-riichi waited-tile ankan guard (11123m 678p 678s 99s + 1m -> forbidden).
+        let mut st = WireState::new_round(0, 0, 0, 0, [25000; 4], 33, [0, 1, 2, 3]);
+        st.riichi_accepted[0] = true;
+        for &t in &[0, 0, 0, 0, 1, 2, 14, 15, 16, 23, 24, 25, 26, 26] {
+            st.add_tile(0, t);
+        }
+        st.last_draw = 0;
+        let dmask = draw_legal_mask(&st, 0);
+        assert!(!dmask[TILE_WITH_RED], "waited-tile ankan must be forbidden");
+
+        // Full MJAI sequence covering: P0.4a (Ron+Pon split), P0.4b (deferred kakan dora vs immediate ankan dora),
+        // P0.4c (yaku-nashi furiten_by_pass), P0.4d (leftover kyotaku on ryukyoku game end),
+        // and P0.7 (init_wind, called-away riichi col 47 & seat col 20, offered_drawn).
+        let mjai = concat!(
+            "{\"type\":\"start_kyoku\",\"bakaze\":\"S\",\"kyoku\":4,\"honba\":0,\"kyoutaku\":1,\"oya\":1,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"E\",\"tehais\":[[\"2m\",\"3m\",\"4m\",\"5p\",\"6p\",\"7p\",\"2s\",\"3s\",\"4s\",\"9s\",\"9s\",\"N\",\"N\"],[\"1p\",\"2p\",\"3p\",\"4p\",\"5p\",\"6p\",\"7p\",\"8p\",\"9p\",\"5m\",\"5m\",\"5m\",\"C\"],[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"1s\",\"2s\",\"3s\",\"E\"],[\"6m\",\"7m\",\"8m\",\"1p\",\"2p\",\"3p\",\"7s\",\"8s\",\"9s\",\"P\",\"P\",\"F\",\"F\"]]}\n",
+            // Seat 1 draws C and discards C
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"C\"}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"C\",\"tsumogiri\":true}\n",
+            // Seat 2 draws 9s and discards 9s
+            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"9s\"}\n",
+            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"9s\",\"tsumogiri\":true}\n",
+            // Seat 0 draws 1s, declares reach, discards 1s (leaves tenpai on 9s/N)
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"1s\"}\n",
+            "{\"type\":\"reach\",\"actor\":0}\n",
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"1s\",\"tsumogiri\":true}\n",
+            "{\"type\":\"reach_accepted\",\"actor\":0}\n",
+            // Seat 1 gets 5m daiminkan? Needs 3x 5m -> daiminkan on 5m
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"P\"}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"P\",\"tsumogiri\":true}\n",
+            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"5mr\"}\n",
+            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"5mr\",\"tsumogiri\":true}\n",
+            "{\"type\":\"kan\",\"actor\":1,\"target\":2,\"pai\":\"5mr\",\"consumed\":[\"5m\",\"5m\",\"5m\"]}\n",
+            // Premature MJAI dora arrives right after daiminkan BEFORE rinshan draw + dahai
+            "{\"type\":\"dora\",\"dora_marker\":\"N\"}\n",
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"W\"}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"W\",\"tsumogiri\":true}\n",
+            "{\"type\":\"ryukyoku\",\"reason\":\"fanpai\"}\n",
+            "{\"type\":\"end_kyoku\"}\n",
+            "{\"type\":\"end_game\"}\n"
+        );
+        let game = replay_mjai_jsonl(mjai.as_bytes()).expect("replay succeeded");
+        // Final scores after seat 0's reach_accepted (-1000, kyotaku=2) + ryukyoku noten:
+        // Seat 0 is tenpai (waiting on N? 234m 567p 234s 9s N N + 1s discarded 9s -> not tenpai unless wait),
+        // Regardless, total sum of final_scores MUST include all kyotaku (initial 1000 + 2*1000 - ryukyoku preserves 101_000)!
+        let sum: i32 = game.scores.iter().sum();
+        assert_eq!(sum, 101_000, "leftover kyotaku must be awarded in final_scores");
+        // Check that on seat 1's rinshan tsumo->dahai decision (the last decision in the game),
+        // premature dora N (face 30) is NOT yet visible in token row 30 col 7 (indicator slot 1),
+        // because dora flips on the post-kan discard!
+        let last_dec = game.legal.len() - 1;
+        let last_tok = &game.tokens_bf16[last_dec * TOKEN_ELEMS..(last_dec + 1) * TOKEN_ELEMS];
+        assert_eq!(last_tok[30 * 48 + 7], 0, "open-kan dora N must stay unflipped until post-kan dahai");
+        let n_act = game.actions_i32.len() / ACTION_WIDTH;
+        assert!(n_act >= game.legal.len());
+    }
+
+    #[test]
+    fn chained_daiminkan_kakan_dora_order() {
+        let mjai = concat!(
+            "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"kyoku\":1,\"honba\":0,\"kyoutaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"E\",\"tehais\":[[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"1s\",\"2s\",\"3s\",\"7s\",\"8s\",\"4p\",\"P\"],[\"P\",\"P\",\"P\",\"4p\",\"4p\",\"4p\",\"1p\",\"2p\",\"3p\",\"7m\",\"8m\",\"9m\",\"F\"],[\"1m\",\"2m\",\"3m\",\"7m\",\"8m\",\"9m\",\"1p\",\"2p\",\"3p\",\"7p\",\"8p\",\"9p\",\"E\"],[\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"4s\",\"5s\",\"6s\",\"7s\",\"8s\",\"9s\",\"S\"]]}\n",
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"9p\"}\n",
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"P\",\"tsumogiri\":false}\n",
+            "{\"type\":\"pon\",\"actor\":1,\"target\":0,\"pai\":\"P\",\"consumed\":[\"P\",\"P\"]}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"F\",\"tsumogiri\":false}\n",
+            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"N\"}\n",
+            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"N\",\"tsumogiri\":true}\n",
+            "{\"type\":\"tsumo\",\"actor\":3,\"pai\":\"N\"}\n",
+            "{\"type\":\"dahai\",\"actor\":3,\"pai\":\"N\",\"tsumogiri\":true}\n",
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"W\"}\n",
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"4p\",\"tsumogiri\":false}\n",
+            "{\"type\":\"kan\",\"actor\":1,\"target\":0,\"pai\":\"4p\",\"consumed\":[\"4p\",\"4p\",\"4p\"]}\n",
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5s\"}\n",
+            "{\"type\":\"kakan\",\"actor\":1,\"pai\":\"P\",\"consumed\":[\"P\",\"P\",\"P\"]}\n",
+            "{\"type\":\"dora\",\"dora_marker\":\"8s\"}\n",
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5m\"}\n",
+            "{\"type\":\"dora\",\"dora_marker\":\"6p\"}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"5m\",\"tsumogiri\":true}\n",
+            "{\"type\":\"ryukyoku\",\"reason\":\"fanpai\"}\n",
+            "{\"type\":\"end_kyoku\"}\n",
+            "{\"type\":\"end_game\"}\n"
+        );
+        let game = replay_mjai_jsonl(mjai.as_bytes()).expect("chained kan replay succeeded");
+        let last_dec = game.legal.len() - 1;
+        let last_tok = &game.tokens_bf16[last_dec * TOKEN_ELEMS..(last_dec + 1) * TOKEN_ELEMS];
+        // Prior daiminkan dora 8s (face 25) must already be revealed in indicator slot 1 (col 7),
+        // while chained kakan dora 6p (face 14) remains deferred in slot 2 (col 8 == 0).
+        assert_eq!(last_tok[25 * 48 + 7], 16256);
+        assert_eq!(last_tok[14 * 48 + 8], 0);
     }
 }

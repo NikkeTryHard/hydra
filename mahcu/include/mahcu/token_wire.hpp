@@ -52,9 +52,11 @@ inline constexpr float kInvSixteen = 1.0F / 16.0F;
 inline constexpr float kInvSeventy = 1.0F / 70.0F;
 inline constexpr float kInvHistoryScale = 1.0F / 201.0F;
 inline constexpr float kInvHundredThousand = 1.0F / 100000.0F;
-// XLA reassociates ``score * 100 / 100000`` into ``score * (100 * 1e-5f)``
-// under jit, so the constant is folded the same way here.
-inline constexpr float kScoreScale = 100.0F * kInvHundredThousand;
+// XLA (JAX 0.12+) evaluates ``(score * 100.0f) * (1.0f / 100000.0f)``
+// without reassociating 100 into kInvHundredThousand.
+MAHCU_HD inline constexpr float scale_score(int score_units) noexcept {
+    return static_cast<float>(score_units * 100) * kInvHundredThousand;
+}
 inline constexpr int kTokenCopyRecords = 4;
 inline constexpr int kTokenCopyRecordWidth = 9;
 inline constexpr int kTokenIndicatorFirst = 6;
@@ -349,7 +351,7 @@ MAHCU_HD inline void decode_meld(const State& state, int seat, int slot, MeldInf
         // red_slot in mahjax_tokens.py:480-492.
         bool red_slot = false;
         if (meld.chi) {
-            red_slot = meld.face[tile_slot] == (meld.low + 1);
+            red_slot = is_five_face(meld.face[tile_slot]);
         } else if (meld.ankan) {
             red_slot = tile_slot == 0;
         } else if (meld.target_red) {
@@ -390,6 +392,8 @@ struct EncodingContext {
     int call_raw[4][kMaxMelds] = {};
     int public_count[kTileTypes] = {};
     int public_red_count[kTileTypes] = {};
+    bool riichi_tile_present[kTileTypes] = {};
+    bool riichi_called[kPlayers] = {};
     PublicCopy public_top[kTileTypes][kPublicCopySlots] = {};
     int public_top_length[kTileTypes] = {};
     MeldInfo melds[4][kMaxMelds] = {};
@@ -568,18 +572,28 @@ MAHCU_HD inline void prepare_context(const State& state, EncodingContext& contex
     for (int seat = 0; seat < kPlayers; ++seat) {
         for (int slot = 0; slot < kMaxRiverTiles; ++slot, ++candidate_index) {
             const u16 entry = state.players.river[seat][slot];
-            if (entry == kEmptyRiver || (entry & kRiverGrayBit) != 0) {
+            if (entry == kEmptyRiver) {
                 continue;
             }
             const int tile = static_cast<int>(entry & kRiverTileMask);
             const int face = tile_face(tile);
+            const bool riichi = (entry & kRiverRiichiBit) != 0;
+            const bool gray = (entry & kRiverGrayBit) != 0;
+            if (face >= 0 && face < kTileTypes && riichi) {
+                context.riichi_tile_present[face] = true;
+                if (gray) {
+                    context.riichi_called[seat] = true;
+                }
+            }
+            if (gray) {
+                continue;
+            }
             if (face < 0 || face >= kTileTypes) {
                 continue;
             }
             ++context.public_count[face];
             const bool red = tile >= kTileTypes;
             const bool drawn = (entry & kRiverTsumogiriBit) != 0;
-            const bool riichi = (entry & kRiverRiichiBit) != 0;
             if (red) {
                 ++context.public_red_count[face];
             }
@@ -732,15 +746,22 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
                 store_token(out, offset + field, 0.0F);
             }
         }
-        store_token(out, base + kTokenReservedFeature, 0.0F);
+        store_token(
+            out,
+            base + kTokenReservedFeature,
+            context.riichi_tile_present[face] ? 1.0F : 0.0F
+        );
     }
 
-    // Seat rows 34..37 (mahjax_tokens.py:668-722).
+    // Seat rows 34..37 (mahjax_tokens.py:668-722), with Kamicha init_wind tie-break.
     int rank[kPlayers] = {};
     for (int seat = 0; seat < kPlayers; ++seat) {
         int better = 0;
         for (int other = 0; other < kPlayers; ++other) {
-            if (state.round.score[other] > state.round.score[seat]) {
+            const bool ahead = state.round.score[other] > state.round.score[seat] ||
+                (state.round.score[other] == state.round.score[seat] &&
+                 state.round.init_wind[other] < state.round.init_wind[seat]);
+            if (ahead) {
                 ++better;
             }
         }
@@ -793,7 +814,7 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
         store_token(out, base + 1, static_cast<float>(relative) * kInvThree);
         store_token(out, base + 2, static_cast<float>(state.round.seat_wind[seat]) * kInvThree);
         store_token(out, base + 3, dealer == seat ? 1.0F : 0.0F);
-        store_token(out, base + 4, static_cast<float>(state.round.score[seat]) * kScoreScale);
+        store_token(out, base + 4, scale_score(state.round.score[seat]));
         store_token(out, base + 5, static_cast<float>(rank[seat] - 1) * kInvThree);
         store_token(out, base + 6, static_cast<float>(riichi_state) * kInvTwo);
         store_token(out, base + 7, static_cast<float>(state.players.ippatsu[seat]));
@@ -818,7 +839,7 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
             base + 12,
             last_riichi_raw > 0 ? static_cast<float>(last_riichi_raw) * kInvHistoryScale : 0.0F
         );
-        store_token(out, base + 13, 0.0F);
+        store_token(out, base + 13, static_cast<float>(state.round.init_wind[seat]) * kInvThree);
         store_token(out, base + 14, state.current_player == seat ? 1.0F : 0.0F);
         store_token(
             out,
@@ -839,7 +860,8 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
             static_cast<float>(mod4(static_cast<int>(state.round.seat_wind[seat]) - round_wind)) *
                 kInvThree
         );
-        for (int column = 20; column < kTokenWidth; ++column) {
+        store_token(out, base + 20, context.riichi_called[seat] ? 1.0F : 0.0F);
+        for (int column = 21; column < kTokenWidth; ++column) {
             store_token(out, base + column, 0.0F);
         }
     }
@@ -889,8 +911,8 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
     store_token(out, match_base + 9, dealer == actor ? 1.0F : 0.0F);
     store_token(out, match_base + 10, static_cast<float>(state.round.seat_wind[actor]) * kInvThree);
     store_token(out, match_base + 11, static_cast<float>(round_index) * kInvSixteen);
-    store_token(out, match_base + 12, static_cast<float>(score_max - score_min) * kScoreScale);
-    store_token(out, match_base + 13, static_cast<float>(state.round.score[actor]) * kScoreScale);
+    store_token(out, match_base + 12, scale_score(score_max - score_min));
+    store_token(out, match_base + 13, scale_score(state.round.score[actor]));
     store_token(out, match_base + 14, static_cast<float>(rank[actor] - 1) * kInvThree);
     store_token(
         out,
@@ -953,10 +975,7 @@ MAHCU_HD inline void encode_action_descriptors(const State& state, std::int32_t*
         }
         const u16 discard = state.players.river[source_seat][river_index];
         const bool discard_valid = last_player >= 0 && discard_count > 0 && discard != kEmptyRiver;
-        offered_drawn = (discard_valid && (discard & kRiverTsumogiriBit) != 0 &&
-                         (discard & kRiverRiichiBit) == 0)
-            ? 1
-            : 0;
+        offered_drawn = (discard_valid && (discard & kRiverTsumogiriBit) != 0) ? 1 : 0;
     }
 
     for (int action = 0; action < kActionDescriptorCount; ++action) {

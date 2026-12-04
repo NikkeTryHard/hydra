@@ -1,5 +1,8 @@
 #include "cli_common.hpp"
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -8,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <print>
 #include <span>
 #include <stdexcept>
@@ -19,8 +23,10 @@
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/config.hpp"
 #include "hydra3/evaluator.hpp"
+#include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
 #include "hydra3/seed.hpp"
+#include "mahcu/cuda_batch.hpp"
 
 namespace hydra3::cli {
 
@@ -181,6 +187,16 @@ float parse_pos_float(std::string_view val, const char* flag) {
     return v;
 }
 
+float parse_nonneg_float(std::string_view val, const char* flag) {
+    const std::string s(val);
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(v) || v < 0.0F) {
+        throw std::invalid_argument(std::string(flag) + " must be non-negative and finite");
+    }
+    return v;
+}
+
 bool parse_precision_fp8(std::string_view val) {
     if (val == "bf16") {
         return false;
@@ -219,18 +235,32 @@ void print_usage() {
         "Usage: hydra3 <command> [options] [@profile.args]\n"
         "Commands:\n"
         "  init  <out.safetensors> [--scorer edit|plain] [--width 128] [--depth 4]\n"
-        "        [--heads 4] [--ff 384] [--seed 1]\n"
+        "        [--heads 4] [--ff 384] [--critic-classes 1|4] [--gated-attn] [--attn-res]\n"
+        "        [--v7] [--seed 1]\n"
         "  ppo   <init.safetensors> <out.safetensors> [--games 1024] [--generations 1]\n"
-        "        [--epochs 1] [--minibatch 1024] [--lr 3e-4] [--precision bf16|fp8]\n"
-        "        [--seed 1] [--tables mahcu/assets] [--record out.h3corp] [--telemetry] [-v]\n"
+        "        [--epochs 1] [--minibatch 1024] [--lr 3e-4] [--min-lr 0] [--warmup-steps 0]\n"
+        "        [--total-steps 0] [--lambda 12.0] [--crn-group 1|4] [--gae-lambda 1.0]\n"
+        "        [--gamma 1.0] [--adv-norm] [--easyppo-norm] [--actor-keep-frac 1.0]\n"
+        "        [--critic-warmup-gens 0] [--anchor-ckpt p] [--kl-coef 0] [--kl-min-coef 0]\n"
+        "        [--league-dir d] [--league-frac 0] [--snapshot-every 0] [--opp-greedy]\n"
+        "        [--dinkelbach-adaptive] [--lambda-min 9] [--lambda-max 14] [--lambda-ema 0.1]\n"
+        "        [--chord-bc-dir d] [--chord-dirs csv] [--chord-tenhou-00a9-only]\n"
+        "        [--chord-coef 0] [--chord-min-coef 0] [--chord-decisions 8192]\n"
+        "        [--precision bf16|fp8] [--seed 1] [--tables mahcu/assets]\n"
+        "        [--record out.h3corp] [--telemetry] [-v]\n"
         "  bc    <source.h3corp|mjai_dir> <init.safetensors> <out.safetensors>\n"
-        "        [--epochs 1] [--minibatch 1024] [--lr 3e-4] [--precision bf16|fp8]\n"
-        "        [--seed 1] [--chunk-decisions 65536] [--workers 0] [--start-game 0]\n"
-        "        [--start-decision 0] [--val-games 0] [--manifest path] [--telemetry] [-v]\n"
+        "        [--epochs 1] [--minibatch 1024] [--lr 3e-4] [--min-lr 0] [--warmup-steps 0]\n"
+        "        [--total-steps 0] [--precision bf16|fp8] [--seed 1] [--chunk-decisions 65536]\n"
+        "        [--workers 0] [--start-game 0] [--start-decision 0] [--val-games 0]\n"
+        "        [--val-decisions 0] [--eval-every-chunks 0] [--save-every-chunks 0]\n"
+        "        [--max-chunks 0] [--best-out p] [--manifest path] [--dirs csv]\n"
+        "        [--val-dirs csv] [--tenhou-00a9-only] [--value-coef 0.5] [--telemetry] [-v]\n"
         "  eval  <cand.safetensors> <opp.safetensors> [--blocks 4] [--cohort 64]\n"
         "        [--seed 1] [--tables mahcu/assets]\n"
         "  bench [--games 1024] [--generations 2] [--epochs 1] [--minibatch 1024]\n"
-        "        [--scorer edit|plain] [--precision bf16|fp8] [--seed 1] [--tables mahcu/assets]\n"
+        "        [--scorer edit|plain] [--width 128] [--depth 4] [--heads 4] [--ff 384]\n"
+        "        [--critic-classes 1|4] [--gated-attn] [--attn-res] [--v7]\n"
+        "        [--precision bf16|fp8] [--seed 1] [--tables mahcu/assets]\n"
     );
 }
 
@@ -240,9 +270,10 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     std::uint32_t cap_act_in,
     bool pack_tokens
 )
-    : cap_dec(cap_dec_in), cap_act(cap_act_in) {
+    : cap_dec(cap_dec_in), cap_act(cap_act_in), num_games(games) {
     const auto cap_dec_sz = static_cast<std::size_t>(cap_dec);
     const auto cap_act_sz = static_cast<std::size_t>(cap_act);
+    const auto games_4_sz = static_cast<std::size_t>(games) * 4U;
     const std::size_t tok_elems = static_cast<std::size_t>(hydra3::kTokenCount) *
         static_cast<std::size_t>(hydra3::kTokenWidth);
     hydra3::ArenaPlanner p;
@@ -262,9 +293,17 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     const std::size_t o_olp = p.reserve<float>(cap_dec_sz);
     const std::size_t o_oval = p.reserve<float>(cap_dec_sz);
     const std::size_t o_tgt = p.reserve<float>(cap_dec_sz);
-    const std::size_t o_sc = p.reserve<std::int32_t>(static_cast<std::size_t>(games) * 4U);
-    const std::size_t o_rk = p.reserve<std::uint8_t>(static_cast<std::size_t>(games) * 4U);
+    const std::size_t o_sc = p.reserve<std::int32_t>(games_4_sz);
+    const std::size_t o_rk = p.reserve<std::uint8_t>(games_4_sz);
     const std::size_t o_cur = p.reserve<std::uint32_t>(4U);
+    const std::size_t o_prev = p.reserve<std::int32_t>(cap_dec_sz);
+    const std::size_t o_thead = p.reserve<std::int32_t>(games_4_sz);
+    const std::size_t o_adv = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_aw = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_cw = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_anc = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_tcw = p.reserve<float>(games_4_sz);
+    const std::size_t o_ast = p.reserve<double>(hydra3::kernels::kAdvScratchDoubles);
 
     arena.allocate(p.total_bytes(256U));
     arena.zero_async(nullptr);
@@ -297,6 +336,18 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     d_target = arena.at<float>(o_tgt);
     d_scores4 = arena.at<std::int32_t>(o_sc);
     d_ranks4 = arena.at<std::uint8_t>(o_rk);
+    d_prev_dec = arena.at<std::int32_t>(o_prev);
+    d_traj_head = arena.at<std::int32_t>(o_thead);
+    d_adv = arena.at<float>(o_adv);
+    d_actor_weight = arena.at<float>(o_aw);
+    d_critic_weight = arena.at<float>(o_cw);
+    d_anchor_logp = arena.at<float>(o_anc);
+    d_traj_critic_w = arena.at<float>(o_tcw);
+    d_adv_stats = arena.at<double>(o_ast);
+
+    ep.prev_dec = d_prev_dec;
+    ep.d_traj_head = d_traj_head;
+    ep.slot_offset = 0U;
 
     gather.tokens = ep.tokens;
     gather.tokens_packed = ep.tokens_packed;
@@ -323,6 +374,17 @@ void RolloutArchiveBuffers::reset_cursors_async(cudaStream_t stream) const {
         cudaMemsetAsync(d_cursors, 0, 4U * sizeof(std::uint32_t), stream),
         "reset archive cursors"
     );
+    if (d_traj_head != nullptr && num_games > 0) {
+        hydra3::cuda_check(
+            cudaMemsetAsync(
+                d_traj_head,
+                0xFF,
+                static_cast<std::size_t>(num_games) * 4U * sizeof(std::int32_t),
+                stream
+            ),
+            "reset archive traj_head"
+        );
+    }
 }
 
 int cmd_init(const std::vector<std::string>& args) {
@@ -349,6 +411,17 @@ int cmd_init(const std::vector<std::string>& args) {
             cfg.heads = parse_pos_int(require_arg(args, i, "--heads"), "--heads");
         } else if (a == "--ff") {
             cfg.ff = parse_pos_int(require_arg(args, i, "--ff"), "--ff");
+        } else if (a == "--critic-classes") {
+            cfg.critic_classes =
+                parse_pos_int(require_arg(args, i, "--critic-classes"), "--critic-classes");
+        } else if (a == "--gated-attn") {
+            cfg.gated_attn = true;
+        } else if (a == "--attn-res") {
+            cfg.attn_res = true;
+        } else if (a == "--v7") {
+            cfg.critic_classes = 4;
+            cfg.gated_attn = true;
+            cfg.attn_res = true;
         } else if (a == "--seed") {
             seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
         } else if (a.starts_with('-')) {
@@ -440,7 +513,275 @@ int cmd_eval(const std::vector<std::string>& args) {
     } else {
         std::print("null");
     }
+    std::print(R"(,"d_star_phoenix":)");
+    if (res.has_d_star) {
+        std::print("{:.6f}", res.d_star_phoenix);
+    } else {
+        std::print("null");
+    }
+    std::print(R"(,"d_star_ci_95":)");
+    if (res.has_d_star_ci) {
+        std::print("[{:.6f},{:.6f}]", res.d_star_ci_low, res.d_star_ci_high);
+    } else {
+        std::print("null");
+    }
+    std::print(
+        R"(,"p4_zero_replicates":{},"delta_pt_7d":{:.6f},"delta_pt_9d":{:.6f},"delta_pt_10d":{:.6f},"pt10_ci_95":)",
+        res.p4_zero_replicates,
+        res.delta_pt_7d,
+        res.delta_pt_9d,
+        res.delta_pt_10d
+    );
+    if (res.has_pt10_ci) {
+        std::print("[{:.6f},{:.6f}]", res.pt10_ci_low, res.pt10_ci_high);
+    } else {
+        std::print("null");
+    }
     std::println(R"(,"elapsed_ms":{:.2f}}})", res.elapsed_ms);
+    return 0;
+}
+
+namespace {
+
+struct BenchOptions {
+    hydra3::ModelConfig cfg{};
+    std::string tables_dir = "mahcu/assets";
+    std::uint64_t seed = 1ULL;
+    int games = 1024;
+    int generations = 2;
+    int epochs = 1;
+    int minibatch = 1024;
+    bool use_fp8 = false;
+};
+
+BenchOptions parse_bench_options(const std::vector<std::string>& args) {
+    BenchOptions bopt{};
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--games") {
+            bopt.games = parse_pos_int(require_arg(args, i, "--games"), "--games");
+        } else if (a == "--generations") {
+            bopt.generations =
+                parse_pos_int(require_arg(args, i, "--generations"), "--generations");
+        } else if (a == "--epochs") {
+            bopt.epochs = parse_pos_int(require_arg(args, i, "--epochs"), "--epochs");
+        } else if (a == "--minibatch") {
+            bopt.minibatch = parse_pos_int(require_arg(args, i, "--minibatch"), "--minibatch");
+        } else if (a == "--seed") {
+            bopt.seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
+        } else if (a == "--tables") {
+            bopt.tables_dir = std::string(require_arg(args, i, "--tables"));
+        } else if (a == "--scorer") {
+            const auto sc = require_arg(args, i, "--scorer");
+            bopt.cfg.scorer =
+                (sc == "plain") ? hydra3::ScorerKind::Plain : hydra3::ScorerKind::Edit;
+        } else if (a == "--width") {
+            bopt.cfg.width = parse_pos_int(require_arg(args, i, "--width"), "--width");
+        } else if (a == "--depth") {
+            bopt.cfg.depth = parse_pos_int(require_arg(args, i, "--depth"), "--depth");
+        } else if (a == "--heads") {
+            bopt.cfg.heads = parse_pos_int(require_arg(args, i, "--heads"), "--heads");
+        } else if (a == "--ff") {
+            bopt.cfg.ff = parse_pos_int(require_arg(args, i, "--ff"), "--ff");
+        } else if (a == "--critic-classes") {
+            bopt.cfg.critic_classes =
+                parse_pos_int(require_arg(args, i, "--critic-classes"), "--critic-classes");
+        } else if (a == "--gated-attn") {
+            bopt.cfg.gated_attn = true;
+        } else if (a == "--attn-res") {
+            bopt.cfg.attn_res = true;
+        } else if (a == "--v7") {
+            bopt.cfg.critic_classes = 4;
+            bopt.cfg.gated_attn = true;
+            bopt.cfg.attn_res = true;
+        } else if (a == "--precision") {
+            bopt.use_fp8 = parse_precision_fp8(require_arg(args, i, "--precision"));
+        } else {
+            throw std::invalid_argument("unknown bench option: " + std::string(a));
+        }
+    }
+    bopt.cfg.validate();
+    return bopt;
+}
+
+}  // namespace
+
+int cmd_bench(const std::vector<std::string>& args) {
+    const BenchOptions bopt = parse_bench_options(args);
+    const hydra3::ModelConfig& cfg = bopt.cfg;
+    const std::string& tables_dir = bopt.tables_dir;
+    const int games = bopt.games;
+    const int generations = bopt.generations;
+    const int epochs = bopt.epochs;
+    const int minibatch = bopt.minibatch;
+    const std::uint64_t seed = bopt.seed;
+    const bool use_fp8 = bopt.use_fp8;
+
+    const mahcu::TableSet tables = load_mahcu_tables(tables_dir);
+    hydra3::PolicyParams params(cfg);
+    hydra3::init_policy_seeded(params, seed);
+    hydra3::PolicyOptimState optim(params);
+
+    const std::uint32_t cap_dec = static_cast<std::uint32_t>(std::max(games * 1450, 262144));
+    const std::uint32_t cap_act = cap_dec * 10U;
+    RolloutArchiveBuffers arch(games, cap_dec, cap_act);
+
+    mahcu::EngineConfig ecfg{};
+    mahcu::CudaBatch batch(tables.view, ecfg, games, seed);
+    hydra3::PolicyRunner runner(32U * 1024U * 1024U, /*allow_inplace_reduction=*/true, use_fp8);
+    hydra3::GraphedRolloutCollector collector(cfg, games, 16);
+    hydra3::PolicyTrainer trainer(32U * 1024U * 1024U, use_fp8);
+    const int cand_cap = std::max(minibatch * 12, 2048);
+    hydra3::GraphedMinibatchTrainer mb_trainer(cfg, minibatch, cand_cap, use_fp8);
+
+    cudaStream_t train_stream = nullptr;
+    hydra3::cuda_check(
+        cudaStreamCreateWithFlags(&train_stream, cudaStreamNonBlocking),
+        "bench stream"
+    );
+    auto stream_cleanup = [&] noexcept {
+        if (train_stream != nullptr) {
+            (void)cudaStreamDestroy(train_stream);
+            train_stream = nullptr;
+        }
+    };
+
+    double total_roll_ms = 0.0;
+    double total_learn_ms = 0.0;
+    std::uint64_t total_dec = 0U;
+    std::uint32_t total_skips = 0U;
+
+    try {
+        const hydra3::OptimizerConfig opt_cfg{};
+        const hydra3::PpoConfig ppo_cfg{};
+        PinnedBuffer<std::uint8_t> h_legal_count(cap_dec);
+        PinnedBuffer<std::uint32_t> h_perm(cap_dec);
+        std::vector<std::uint64_t> lane_seeds(static_cast<std::size_t>(games));
+
+        auto run_one = [&](std::uint64_t gen_idx,
+                           double& roll_ms_out,
+                           double& learn_ms_out,
+                           std::uint64_t& dec_out,
+                           std::uint32_t& skips_out) {
+            const std::uint64_t gen_seed = hydra3::derive_seed(seed, "bench/generation", gen_idx);
+            const auto t0 = Clock::now();
+            for (int g = 0; g < games; ++g) {
+                lane_seeds[static_cast<std::size_t>(g)] =
+                    hydra3::derive_seed(gen_seed, "rollout/game", static_cast<std::uint64_t>(g));
+            }
+            cudaStream_t bstream = static_cast<cudaStream_t>(batch.device_views().stream);
+            arch.reset_cursors_async(bstream);
+            batch.reset_with_host_seeds(lane_seeds.data());
+            const auto roll = collector.collect_cohort(
+                batch,
+                params,
+                runner,
+                hydra3::derive_seed(gen_seed, "rollout/policy", 0ULL),
+                false,
+                &arch.ep
+            );
+            const int n_dec = static_cast<int>(roll.total_decisions);
+            batch.extract_outcomes_async(arch.d_scores4, arch.d_ranks4, bstream);
+            hydra3::kernels::launch_fill_terminal_targets_f32(
+                arch.ep.slot,
+                arch.ep.seat,
+                arch.d_ranks4,
+                arch.d_target,
+                n_dec,
+                bstream
+            );
+            hydra3::cuda_check(
+                cudaMemcpyAsync(
+                    h_legal_count.data(),
+                    arch.ep.legal_count,
+                    static_cast<std::size_t>(n_dec),
+                    cudaMemcpyDeviceToHost,
+                    bstream
+                ),
+                "bench D2H legal"
+            );
+            hydra3::cuda_check(cudaStreamSynchronize(bstream), "bench rollout sync");
+            const auto t1 = Clock::now();
+
+            std::iota(h_perm.data(), h_perm.data() + static_cast<std::size_t>(n_dec), 0U);
+            std::uint32_t skips = 0U;
+            for (int ep = 0; ep < epochs; ++ep) {
+                fast_shuffle_u32(
+                    h_perm.data(),
+                    static_cast<std::size_t>(n_dec),
+                    hydra3::derive_seed(gen_seed, "train/minibatch", static_cast<std::uint64_t>(ep))
+                );
+                const auto st = mb_trainer.run_epoch_bf16(
+                    params,
+                    optim,
+                    trainer,
+                    arch.gather,
+                    h_perm.data(),
+                    n_dec,
+                    ppo_cfg,
+                    opt_cfg,
+                    train_stream,
+                    h_legal_count.data(),
+                    /*include_tail=*/true
+                );
+                skips += st.nonfinite_skips;
+            }
+            const auto t2 = Clock::now();
+            roll_ms_out = elapsed_ms(t0, t1);
+            learn_ms_out = elapsed_ms(t1, t2);
+            dec_out = roll.total_decisions;
+            skips_out = skips;
+        };
+
+        // Warmup generation, which captures the rollout and three-tier training graphs
+        // and probes the cuBLASLt plans.
+        double w_rm = 0.0;
+        double w_lm = 0.0;
+        std::uint64_t w_dec = 0U;
+        std::uint32_t w_sk = 0U;
+        run_one(0ULL, w_rm, w_lm, w_dec, w_sk);
+
+        for (int g = 0; g < generations; ++g) {
+            double rm = 0.0;
+            double lm = 0.0;
+            std::uint64_t dec = 0U;
+            std::uint32_t sk = 0U;
+            run_one(static_cast<std::uint64_t>(g) + 1ULL, rm, lm, dec, sk);
+            total_roll_ms += rm;
+            total_learn_ms += lm;
+            total_dec += dec;
+            total_skips += sk;
+        }
+    } catch (...) {
+        stream_cleanup();
+        throw;
+    }
+    stream_cleanup();
+
+    const double roll_dps = static_cast<double>(total_dec) / (total_roll_ms * 1e-3);
+    const double learn_dps = static_cast<double>(total_dec * static_cast<std::uint64_t>(epochs)) /
+        (total_learn_ms * 1e-3);
+    const double e2e_dps =
+        static_cast<double>(total_dec) / ((total_roll_ms + total_learn_ms) * 1e-3);
+    const double ws_mib = static_cast<double>(mb_trainer.workspace_bytes()) / (1024.0 * 1024.0);
+
+    std::println(
+        R"({{"precision":"{}","games":{},"generations":{},"epochs":{},"minibatch":{},"decisions":{},"nonfinite_skips":{},"rollout_ms":{:.2f},"learner_ms":{:.2f},"total_ms":{:.2f},"rollout_dec_per_s":{:.0f},"learner_dec_per_s":{:.0f},"e2e_dec_per_s":{:.0f},"train_ws_mib":{:.2f}}})",
+        use_fp8 ? "fp8" : "bf16",
+        games,
+        generations,
+        epochs,
+        minibatch,
+        total_dec,
+        total_skips,
+        total_roll_ms,
+        total_learn_ms,
+        total_roll_ms + total_learn_ms,
+        roll_dps,
+        learn_dps,
+        e2e_dps,
+        ws_mib
+    );
     return 0;
 }
 

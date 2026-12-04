@@ -124,7 +124,12 @@ pub(crate) struct WireState {
     pub pon_count: [[u8; TILE_FACES]; 4],
     pub dora: [i8; 5],
     pub dora_len: usize,
+    pub pending_dora: [i8; 5],
+    pub pending_dora_len: usize,
+    pub defer_kan_dora: u8,
+    pub reveal_kan_dora: u8,
     pub scores: [i32; 4],
+    pub init_wind: [u8; 4],
     pub seat_wind: [u8; 4],
     pub riichi_declared: [bool; 4],
     pub riichi_accepted: [bool; 4],
@@ -162,6 +167,7 @@ impl WireState {
         kyotaku: u8,
         scores: [i32; 4],
         dora0: u8,
+        init_wind: [u8; 4],
     ) -> Self {
         let mut seat_wind = [0u8; 4];
         for (seat, wind) in seat_wind.iter_mut().enumerate() {
@@ -179,7 +185,12 @@ impl WireState {
             pon_count: [[0; TILE_FACES]; 4],
             dora,
             dora_len: 1,
+            pending_dora: [-1; 5],
+            pending_dora_len: 0,
+            defer_kan_dora: 0,
+            reveal_kan_dora: 0,
             scores,
+            init_wind,
             seat_wind,
             riichi_declared: [false; 4],
             riichi_accepted: [false; 4],
@@ -241,6 +252,20 @@ impl WireState {
     }
 
     #[inline]
+    pub(crate) fn flush_pending_dora(&mut self) {
+        for idx in 0..self.pending_dora_len {
+            let d = self.pending_dora[idx];
+            if d >= 0 && self.dora_len < 5 {
+                self.dora[self.dora_len] = d;
+                self.dora_len += 1;
+            }
+        }
+        self.pending_dora_len = 0;
+        self.reveal_kan_dora = self.reveal_kan_dora.saturating_add(self.defer_kan_dora);
+        self.defer_kan_dora = 0;
+    }
+
+    #[inline]
     pub(crate) fn next_history_pos(&mut self) -> u16 {
         self.history_pos = self.history_pos.saturating_add(1);
         self.history_pos
@@ -252,7 +277,9 @@ impl WireState {
         for i in 0..4 {
             let mut better = 0u8;
             for j in 0..4 {
-                if self.scores[j] > self.scores[i] {
+                if self.scores[j] > self.scores[i]
+                    || (self.scores[j] == self.scores[i] && self.init_wind[j] < self.init_wind[i])
+                {
                     better += 1;
                 }
             }
@@ -330,14 +357,22 @@ impl WireState {
             k
         };
 
-        // 1. Open (unclaimed) river discards
+        // 1. Open (unclaimed) river discards & riichi declaration markers
+        let mut riichi_tile_present = [false; TILE_FACES];
+        let mut riichi_called = [false; 4];
         for seat in 0..4u8 {
             let s = usize::from(seat);
             for r in &self.rivers[s][..self.river_len[s]] {
+                let face = usize::from(tile37_face(r.tile37));
+                if r.riichi && face < TILE_FACES {
+                    riichi_tile_present[face] = true;
+                    if r.gray {
+                        riichi_called[s] = true;
+                    }
+                }
                 if r.gray {
                     continue;
                 }
-                let face = usize::from(tile37_face(r.tile37));
                 let red = tile37_is_red(r.tile37);
                 let kind = if r.riichi {
                     3u8
@@ -506,6 +541,7 @@ impl WireState {
                     }
                 }
             }
+            buf[base + 47] = f32::from(u8::from(riichi_tile_present[face]));
         }
 
         // Seat rows 34..38
@@ -540,7 +576,7 @@ impl WireState {
             buf[base + 1] = f32::from(rel) / 3.0;
             buf[base + 2] = f32::from(self.seat_wind[s]) / 3.0;
             buf[base + 3] = f32::from(u8::from(self.dealer == abs));
-            buf[base + 4] = self.scores[s] as f32 / 100_000.0;
+            buf[base + 4] = self.scores[s] as f32 * (1.0f32 / 100_000.0f32);
             buf[base + 5] = f32::from(ranks[s] - 1) / 3.0;
             buf[base + 6] = riichi_val;
             buf[base + 7] = f32::from(u8::from(self.ippatsu[s]));
@@ -549,7 +585,7 @@ impl WireState {
             buf[base + 10] = pos(self.last_discard_pos[s]);
             buf[base + 11] = pos(self.last_call_pos[s]);
             buf[base + 12] = pos(self.riichi_declared_pos[s]);
-            buf[base + 13] = 0.0; // matches mahjax_tokens.py line 722
+            buf[base + 13] = f32::from(self.init_wind[s]) / 3.0;
             buf[base + 14] = f32::from(u8::from(self.current_player == abs));
             if rel == 0 {
                 buf[base + 15] = f32::from(furiten_ord) / 3.0;
@@ -558,6 +594,7 @@ impl WireState {
             }
             buf[base + 18] = f32::from((self.dealer + 4 - abs) % 4) / 3.0;
             buf[base + 19] = f32::from((self.seat_wind[s] + 4 - round_wind) % 4) / 3.0;
+            buf[base + 20] = f32::from(u8::from(riichi_called[s]));
         }
 
         // Match row 38
@@ -583,8 +620,8 @@ impl WireState {
         buf[mbase + 9] = f32::from(u8::from(self.dealer == actor));
         buf[mbase + 10] = f32::from(self.seat_wind[a_us]) / 3.0;
         buf[mbase + 11] = f32::from(self.round_index) / 16.0;
-        buf[mbase + 12] = (best - worst) as f32 / 100_000.0;
-        buf[mbase + 13] = self.scores[a_us] as f32 / 100_000.0;
+        buf[mbase + 12] = (best - worst) as f32 * (1.0f32 / 100_000.0f32);
+        buf[mbase + 13] = self.scores[a_us] as f32 * (1.0f32 / 100_000.0f32);
         buf[mbase + 14] = f32::from(ranks[a_us] - 1) / 3.0;
         buf[mbase + 15] = f32::from((self.current_player + 4 - actor) % 4) / 3.0;
 
@@ -613,7 +650,7 @@ impl WireState {
             let len = self.river_len[src];
             if len > 0 {
                 let last = self.rivers[src][len - 1];
-                last.tsumogiri && !last.riichi
+                last.tsumogiri
             } else {
                 false
             }

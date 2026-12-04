@@ -355,7 +355,8 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     int batch,
     int width
 ) {
-    const int col = static_cast<int>(threadIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * 256 + tid;
     const int tile_cols = kIsEdit ? (3 * width) : (2 * width);
     const T zero_t = from_f32<T>(0.0f);
 
@@ -367,18 +368,18 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
     if (use_smem_acc) {
 #pragma unroll
         for (int s = 0; s < 32; ++s) {
-            s_shg[s][col] = 0.0f;
+            s_shg[s][tid] = 0.0f;
         }
     }
 
-    const float wc_val = kIsEdit ? to_f32(w_count[col]) : 0.0f;
-    const float wr_val = kIsEdit ? to_f32(w_red[col]) : 0.0f;
-    const float be_val = kIsEdit ? to_f32(b_edit[col]) : 0.0f;
+    const float wc_val = (kIsEdit && col < width) ? to_f32(w_count[col]) : 0.0f;
+    const float wr_val = (kIsEdit && col < width) ? to_f32(w_red[col]) : 0.0f;
+    const float be_val = (kIsEdit && col < width) ? to_f32(b_edit[col]) : 0.0f;
     const auto* desc_v = reinterpret_cast<const uint4*>(desc_i8);
 
     auto add_shared = [&](int slot, float* direct_ptr, float val) {
         if (use_smem_acc) {
-            s_shg[slot][col] += val;
+            s_shg[slot][tid] += val;
         } else {
             atomicAdd(direct_ptr, val);
         }
@@ -397,15 +398,15 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
         // Block-exclusive vectorized zero-init of d_tile_all[b] and s_own load before 1 sync.
         bool need_sync = false;
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-            if ((width & 7) == 0) {
+            if (gridDim.y == 1U && (width & 7) == 0) {
                 const int total_u4 = (kTileFaces * tile_cols) >> 3;
                 auto* dt_u4 = reinterpret_cast<uint4*>(d_tile_b);
                 const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
-                for (int i = col; i < total_u4; i += width) {
+                for (int i = tid; i < total_u4; i += width) {
                     dt_u4[i] = z4;
                 }
                 need_sync = (lc > 0);
-            } else {
+            } else if (col < width) {
                 for (int f = 0; f < kTileFaces; ++f) {
                     d_tile_b[f * tile_cols + col] = zero_t;
                     d_tile_b[f * tile_cols + width + col] = zero_t;
@@ -414,7 +415,7 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
                     }
                 }
             }
-        } else {
+        } else if (col < width) {
             for (int f = 0; f < kTileFaces; ++f) {
                 d_tile_b[f * tile_cols + col] = zero_t;
                 d_tile_b[f * tile_cols + width + col] = zero_t;
@@ -425,24 +426,26 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
         }
 
         if (lc <= 0) {
-            for (int s = 0; s < kSeatTokens; ++s) {
-                d_seat_b[s * width + col] = zero_t;
+            if (col < width) {
+                for (int s = 0; s < kSeatTokens; ++s) {
+                    d_seat_b[s * width + col] = zero_t;
+                }
+                d_glob_b[col] = zero_t;
             }
-            d_glob_b[col] = zero_t;
             continue;
         }
 
         if constexpr (kIsEdit) {
-            if (col < kTileFaces) {
+            if (tid < kTileFaces) {
                 const std::size_t tok_base =
                     (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
-                     static_cast<std::size_t>(col)) *
+                     static_cast<std::size_t>(tid)) *
                     static_cast<std::size_t>(kTokenWidth);
-                s_own_cnt[col] = fminf(
+                s_own_cnt[tid] = fminf(
                     fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f),
                     static_cast<float>(kMaxOwnCount)
                 );
-                s_own_red[col] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
+                s_own_red[tid] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
             }
             need_sync = true;
         }
@@ -450,208 +453,216 @@ __global__ void __launch_bounds__(256) fused_desc_edit_bwd_kernel(
             __syncthreads();
         }
 
-        const T* tile_b = tile_all +
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
-                static_cast<std::size_t>(tile_cols);
-        float acc_glob = 0.0f;
-        float acc_seat0 = 0.0f;
-        float acc_seat1 = 0.0f;
-        float acc_seat2 = 0.0f;
-        float acc_seat3 = 0.0f;
-        const std::uint32_t row_off = offsets[b];
+        if (col < width) {
+            const T* tile_b = tile_all +
+                static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces) *
+                    static_cast<std::size_t>(tile_cols);
+            float acc_glob = 0.0f;
+            float acc_seat0 = 0.0f;
+            float acc_seat1 = 0.0f;
+            float acc_seat2 = 0.0f;
+            float acc_seat3 = 0.0f;
+            const std::uint32_t row_off = offsets[b];
 
-        for (int k = 0; k < lc; ++k) {
-            const std::size_t r = static_cast<std::size_t>(row_off) + static_cast<std::size_t>(k);
-            // Broadcast all 16 descriptor bytes via one uniform 128-bit L1 load (zero barriers).
-            const uint4 d_raw = desc_v[r];
+            for (int k = 0; k < lc; ++k) {
+                const std::size_t r =
+                    static_cast<std::size_t>(row_off) + static_cast<std::size_t>(k);
+                // Broadcast all 16 descriptor bytes via one uniform 128-bit L1 load (zero barriers).
+                const uint4 d_raw = desc_v[r];
 
-            int kind = desc_i8_at(d_raw, 1);
-            if (kind < 0) {
-                kind = 0;
-            } else if (kind >= kActionKindCount) {
-                kind = kActionKindCount - 1;
-            }
-            const int src_raw = desc_i8_at(d_raw, 2);
-            const bool src_ok = (src_raw >= 0 && src_raw < kSeatTokens);
-            const int pri_raw = desc_i8_at(d_raw, 3);
-            const bool pri_ok = (pri_raw >= 0 && pri_raw < kTileFaces);
-            const bool pri_red = pri_ok && (desc_i8_at(d_raw, 4) > 0);
-            const bool drawn = (desc_i8_at(d_raw, 5) > 0);
-            const bool riichi = (desc_i8_at(d_raw, 6) > 0);
-            const bool claim = (desc_i8_at(d_raw, 15) > 0);
+                int kind = desc_i8_at(d_raw, 1);
+                if (kind < 0) {
+                    kind = 0;
+                } else if (kind >= kActionKindCount) {
+                    kind = kActionKindCount - 1;
+                }
+                const int src_raw = desc_i8_at(d_raw, 2);
+                const bool src_ok = (src_raw >= 0 && src_raw < kSeatTokens);
+                const int pri_raw = desc_i8_at(d_raw, 3);
+                const bool pri_ok = (pri_raw >= 0 && pri_raw < kTileFaces);
+                const bool pri_red = pri_ok && (desc_i8_at(d_raw, 4) > 0);
+                const bool drawn = (desc_i8_at(d_raw, 5) > 0);
+                const bool riichi = (desc_i8_at(d_raw, 6) > 0);
+                const bool claim = (desc_i8_at(d_raw, 15) > 0);
 
-            int rem[4];
-            bool rem_ok[4];
-            int rem_red[4];
+                int rem[4];
+                bool rem_ok[4];
+                int rem_red[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int rr = desc_i8_at(d_raw, 7 + j);
-                rem_ok[j] = (rr >= 0 && rr < kTileFaces);
-                rem[j] = rem_ok[j] ? rr : 0;
-                rem_red[j] = (rem_ok[j] && desc_i8_at(d_raw, 11 + j) > 0) ? 1 : 0;
-            }
+                for (int j = 0; j < 4; ++j) {
+                    const int rr = desc_i8_at(d_raw, 7 + j);
+                    rem_ok[j] = (rr >= 0 && rr < kTileFaces);
+                    rem[j] = rem_ok[j] ? rr : 0;
+                    rem_red[j] = (rem_ok[j] && desc_i8_at(d_raw, 11 + j) > 0) ? 1 : 0;
+                }
 
-            const std::size_t r_idx =
-                r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
-            const float g_acc =
-                to_f32(d_desc_hidden[r_idx]) * dgelu_for<T>(to_f32(desc_pre[r_idx]));
-            acc_glob += g_acc;
-            add_shared(kind, shared_grads.d_kind_table + kind * width + col, g_acc);
-            if (src_ok) {
-                if (src_raw == 0) {
-                    acc_seat0 += g_acc;
-                } else if (src_raw == 1) {
-                    acc_seat1 += g_acc;
-                } else if (src_raw == 2) {
-                    acc_seat2 += g_acc;
-                } else {
-                    acc_seat3 += g_acc;
-                }
-            } else {
-                add_shared(13, shared_grads.d_null_seat_proj + col, g_acc);
-            }
-            if (pri_ok) {
-                const int tidx = pri_raw * tile_cols + col;
-                d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_acc);
-            } else {
-                add_shared(14, shared_grads.d_null_prim + col, g_acc);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (rem_ok[j]) {
-                    const int tidx = rem[j] * tile_cols + width + col;
-                    d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_acc);
-                }
-            }
-            if (pri_red) {
-                add_shared(15 + 0, shared_grads.d_w_scal_t + 0 * width + col, g_acc);
-            }
-            if (drawn) {
-                add_shared(15 + 1, shared_grads.d_w_scal_t + 1 * width + col, g_acc);
-            }
-            if (riichi) {
-                add_shared(15 + 2, shared_grads.d_w_scal_t + 2 * width + col, g_acc);
-            }
-            if (claim) {
-                add_shared(15 + 3, shared_grads.d_w_scal_t + 3 * width + col, g_acc);
-            }
-            if (src_ok) {
-                add_shared(15 + 4, shared_grads.d_w_scal_t + 4 * width + col, g_acc);
-            }
-            if (pri_ok) {
-                add_shared(15 + 5, shared_grads.d_w_scal_t + 5 * width + col, g_acc);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (rem_ok[j]) {
-                    add_shared(15 + 6 + j, shared_grads.d_w_scal_t + (6 + j) * width + col, g_acc);
-                }
-                if (rem_red[j] != 0) {
-                    add_shared(
-                        15 + 10 + j,
-                        shared_grads.d_w_scal_t + (10 + j) * width + col,
-                        g_acc
-                    );
-                }
-            }
-
-            if constexpr (kIsEdit) {
-                const float g_dh = to_f32(d_delta_hidden[r_idx]);
-                // Pack the 4 removed tile faces (0..33 or 0xFF if unused) and red flags into
-                // two scalar registers so the non-unrolled loop stays 100% spill-free.
-                const std::uint32_t rem_pack =
-                    (rem_ok[0] ? static_cast<std::uint32_t>(rem[0]) : 0xFFU) |
-                    ((rem_ok[1] ? static_cast<std::uint32_t>(rem[1]) : 0xFFU) << 8) |
-                    ((rem_ok[2] ? static_cast<std::uint32_t>(rem[2]) : 0xFFU) << 16) |
-                    ((rem_ok[3] ? static_cast<std::uint32_t>(rem[3]) : 0xFFU) << 24);
-                const std::uint32_t red_mask = (rem_red[0] ? 1U : 0U) | (rem_red[1] ? 2U : 0U) |
-                    (rem_red[2] ? 4U : 0U) | (rem_red[3] ? 8U : 0U);
-#pragma unroll 1
-                for (int i = 0; i < 4; ++i) {
-                    const std::uint32_t f_u = (rem_pack >> (i * 8)) & 0xFFU;
-                    if (f_u == 0xFFU) {
-                        continue;
+                const std::size_t r_idx =
+                    r * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
+                const float g_acc =
+                    to_f32(d_desc_hidden[r_idx]) * dgelu_for<T>(to_f32(desc_pre[r_idx]));
+                acc_glob += g_acc;
+                add_shared(kind, shared_grads.d_kind_table + kind * width + col, g_acc);
+                if (src_ok) {
+                    if (src_raw == 0) {
+                        acc_seat0 += g_acc;
+                    } else if (src_raw == 1) {
+                        acc_seat1 += g_acc;
+                    } else if (src_raw == 2) {
+                        acc_seat2 += g_acc;
+                    } else {
+                        acc_seat3 += g_acc;
                     }
-                    bool dup = false;
-                    int rem_cnt = 0;
-                    int rem_red_sum = 0;
+                } else {
+                    add_shared(13, shared_grads.d_null_seat_proj + col, g_acc);
+                }
+                if (pri_ok) {
+                    const int tidx = pri_raw * tile_cols + col;
+                    d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_acc);
+                } else {
+                    add_shared(14, shared_grads.d_null_prim + col, g_acc);
+                }
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const std::uint32_t fj = (rem_pack >> (j * 8)) & 0xFFU;
-                        if (fj == f_u) {
-                            if (j < i) {
-                                dup = true;
-                            } else {
-                                ++rem_cnt;
-                                rem_red_sum += static_cast<int>((red_mask >> j) & 1U);
+                for (int j = 0; j < 4; ++j) {
+                    if (rem_ok[j]) {
+                        const int tidx = rem[j] * tile_cols + width + col;
+                        d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_acc);
+                    }
+                }
+                if (pri_red) {
+                    add_shared(15 + 0, shared_grads.d_w_scal_t + 0 * width + col, g_acc);
+                }
+                if (drawn) {
+                    add_shared(15 + 1, shared_grads.d_w_scal_t + 1 * width + col, g_acc);
+                }
+                if (riichi) {
+                    add_shared(15 + 2, shared_grads.d_w_scal_t + 2 * width + col, g_acc);
+                }
+                if (claim) {
+                    add_shared(15 + 3, shared_grads.d_w_scal_t + 3 * width + col, g_acc);
+                }
+                if (src_ok) {
+                    add_shared(15 + 4, shared_grads.d_w_scal_t + 4 * width + col, g_acc);
+                }
+                if (pri_ok) {
+                    add_shared(15 + 5, shared_grads.d_w_scal_t + 5 * width + col, g_acc);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (rem_ok[j]) {
+                        add_shared(
+                            15 + 6 + j,
+                            shared_grads.d_w_scal_t + (6 + j) * width + col,
+                            g_acc
+                        );
+                    }
+                    if (rem_red[j] != 0) {
+                        add_shared(
+                            15 + 10 + j,
+                            shared_grads.d_w_scal_t + (10 + j) * width + col,
+                            g_acc
+                        );
+                    }
+                }
+
+                if constexpr (kIsEdit) {
+                    const float g_dh = to_f32(d_delta_hidden[r_idx]);
+                    // Pack the 4 removed tile faces (0..33 or 0xFF if unused) and red flags into
+                    // two scalar registers so the non-unrolled loop stays 100% spill-free.
+                    const std::uint32_t rem_pack =
+                        (rem_ok[0] ? static_cast<std::uint32_t>(rem[0]) : 0xFFU) |
+                        ((rem_ok[1] ? static_cast<std::uint32_t>(rem[1]) : 0xFFU) << 8) |
+                        ((rem_ok[2] ? static_cast<std::uint32_t>(rem[2]) : 0xFFU) << 16) |
+                        ((rem_ok[3] ? static_cast<std::uint32_t>(rem[3]) : 0xFFU) << 24);
+                    const std::uint32_t red_mask = (rem_red[0] ? 1U : 0U) | (rem_red[1] ? 2U : 0U) |
+                        (rem_red[2] ? 4U : 0U) | (rem_red[3] ? 8U : 0U);
+#pragma unroll 1
+                    for (int i = 0; i < 4; ++i) {
+                        const std::uint32_t f_u = (rem_pack >> (i * 8)) & 0xFFU;
+                        if (f_u == 0xFFU) {
+                            continue;
+                        }
+                        bool dup = false;
+                        int rem_cnt = 0;
+                        int rem_red_sum = 0;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const std::uint32_t fj = (rem_pack >> (j * 8)) & 0xFFU;
+                            if (fj == f_u) {
+                                if (j < i) {
+                                    dup = true;
+                                } else {
+                                    ++rem_cnt;
+                                    rem_red_sum += static_cast<int>((red_mask >> j) & 1U);
+                                }
                             }
                         }
+                        if (dup) {
+                            continue;
+                        }
+                        const int f = static_cast<int>(f_u);
+                        const float bc = s_own_cnt[f];
+                        const float br = s_own_red[f];
+                        const float ac = fminf(
+                            fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
+                            static_cast<float>(kMaxOwnCount)
+                        );
+                        const float ar =
+                            fminf(fmaxf(br - static_cast<float>(rem_red_sum), 0.0f), 1.0f);
+                        const float base = to_f32(tile_b[f * tile_cols + 2 * width + col]) + be_val;
+                        const float after_pre = base + ac * wc_val + ar * wr_val;
+                        const float before_pre = base + bc * wc_val + br * wr_val;
+                        const float ga = g_dh * dgelu_for<T>(after_pre);
+                        const float gb = -g_dh * dgelu_for<T>(before_pre);
+                        const float g_base = ga + gb;
+                        const int tidx = f * tile_cols + 2 * width + col;
+                        d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_base);
+                        add_shared(29, shared_grads.d_w_count + col, ga * ac + gb * bc);
+                        add_shared(30, shared_grads.d_w_red + col, ga * ar + gb * br);
+                        add_shared(31, shared_grads.d_b_edit + col, g_base);
                     }
-                    if (dup) {
-                        continue;
-                    }
-                    const int f = static_cast<int>(f_u);
-                    const float bc = s_own_cnt[f];
-                    const float br = s_own_red[f];
-                    const float ac = fminf(
-                        fmaxf(bc - static_cast<float>(rem_cnt), 0.0f),
-                        static_cast<float>(kMaxOwnCount)
-                    );
-                    const float ar = fminf(fmaxf(br - static_cast<float>(rem_red_sum), 0.0f), 1.0f);
-                    const float base = to_f32(tile_b[f * tile_cols + 2 * width + col]) + be_val;
-                    const float after_pre = base + ac * wc_val + ar * wr_val;
-                    const float before_pre = base + bc * wc_val + br * wr_val;
-                    const float ga = g_dh * dgelu_for<T>(after_pre);
-                    const float gb = -g_dh * dgelu_for<T>(before_pre);
-                    const float g_base = ga + gb;
-                    const int tidx = f * tile_cols + 2 * width + col;
-                    d_tile_b[tidx] = from_f32<T>(to_f32(d_tile_b[tidx]) + g_base);
-                    add_shared(29, shared_grads.d_w_count + col, ga * ac + gb * bc);
-                    add_shared(30, shared_grads.d_w_red + col, ga * ar + gb * br);
-                    add_shared(31, shared_grads.d_b_edit + col, g_base);
                 }
             }
-        }
 
-        d_seat_b[0 * width + col] = from_f32<T>(acc_seat0);
-        d_seat_b[1 * width + col] = from_f32<T>(acc_seat1);
-        d_seat_b[2 * width + col] = from_f32<T>(acc_seat2);
-        d_seat_b[3 * width + col] = from_f32<T>(acc_seat3);
-        d_glob_b[col] = from_f32<T>(acc_glob);
+            d_seat_b[0 * width + col] = from_f32<T>(acc_seat0);
+            d_seat_b[1 * width + col] = from_f32<T>(acc_seat1);
+            d_seat_b[2 * width + col] = from_f32<T>(acc_seat2);
+            d_seat_b[3 * width + col] = from_f32<T>(acc_seat3);
+            d_glob_b[col] = from_f32<T>(acc_glob);
+        }
         if constexpr (kIsEdit) {
             __syncthreads();
         }
     }
 
     // Flush CTA-accumulated shared gradients once per persistent CTA.
-    if (use_smem_acc) {
+    if (use_smem_acc && col < width) {
         for (int k = 0; k < kActionKindCount; ++k) {
-            const float v = s_shg[k][col];
+            const float v = s_shg[k][tid];
             if (v != 0.0f) {
                 atomicAdd(shared_grads.d_kind_table + k * width + col, v);
             }
         }
-        if (s_shg[13][col] != 0.0f) {
-            atomicAdd(shared_grads.d_null_seat_proj + col, s_shg[13][col]);
+        if (s_shg[13][tid] != 0.0f) {
+            atomicAdd(shared_grads.d_null_seat_proj + col, s_shg[13][tid]);
         }
-        if (s_shg[14][col] != 0.0f) {
-            atomicAdd(shared_grads.d_null_prim + col, s_shg[14][col]);
+        if (s_shg[14][tid] != 0.0f) {
+            atomicAdd(shared_grads.d_null_prim + col, s_shg[14][tid]);
         }
         for (int s = 0; s < 14; ++s) {
-            const float v = s_shg[15 + s][col];
+            const float v = s_shg[15 + s][tid];
             if (v != 0.0f) {
                 atomicAdd(shared_grads.d_w_scal_t + s * width + col, v);
             }
         }
         if constexpr (kIsEdit) {
-            if (s_shg[29][col] != 0.0f) {
-                atomicAdd(shared_grads.d_w_count + col, s_shg[29][col]);
+            if (s_shg[29][tid] != 0.0f) {
+                atomicAdd(shared_grads.d_w_count + col, s_shg[29][tid]);
             }
-            if (s_shg[30][col] != 0.0f) {
-                atomicAdd(shared_grads.d_w_red + col, s_shg[30][col]);
+            if (s_shg[30][tid] != 0.0f) {
+                atomicAdd(shared_grads.d_w_red + col, s_shg[30][tid]);
             }
-            if (s_shg[31][col] != 0.0f) {
-                atomicAdd(shared_grads.d_b_edit + col, s_shg[31][col]);
+            if (s_shg[31][tid] != 0.0f) {
+                atomicAdd(shared_grads.d_b_edit + col, s_shg[31][tid]);
             }
         }
     }
@@ -738,49 +749,51 @@ void launch_fused_desc_edit_bwd_bf16(
         }
         return;
     }
-    const unsigned int grid = static_cast<unsigned int>(batch);
+    const dim3 grid(
+        static_cast<unsigned int>(batch),
+        (static_cast<unsigned int>(width) + 255U) / 256U
+    );
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
     if (is_edit) {
-        fused_desc_edit_bwd_kernel<__nv_bfloat16, true>
-            <<<grid, static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_bf16,
-                tile_all,
-                w_count,
-                w_red,
-                b_edit,
-                desc_pre,
-                d_desc_hidden,
-                d_delta_hidden,
-                d_tile_all,
-                d_seat_proj,
-                d_global_term,
-                shared_grads,
-                batch,
-                width
-            );
+        fused_desc_edit_bwd_kernel<__nv_bfloat16, true><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_bf16,
+            tile_all,
+            w_count,
+            w_red,
+            b_edit,
+            desc_pre,
+            d_desc_hidden,
+            d_delta_hidden,
+            d_tile_all,
+            d_seat_proj,
+            d_global_term,
+            shared_grads,
+            batch,
+            width
+        );
     } else {
-        fused_desc_edit_bwd_kernel<__nv_bfloat16, false>
-            <<<grid, static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_bf16,
-                tile_all,
-                nullptr,
-                nullptr,
-                nullptr,
-                desc_pre,
-                d_desc_hidden,
-                nullptr,
-                d_tile_all,
-                d_seat_proj,
-                d_global_term,
-                shared_grads,
-                batch,
-                width
-            );
+        fused_desc_edit_bwd_kernel<__nv_bfloat16, false><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_bf16,
+            tile_all,
+            nullptr,
+            nullptr,
+            nullptr,
+            desc_pre,
+            d_desc_hidden,
+            nullptr,
+            d_tile_all,
+            d_seat_proj,
+            d_global_term,
+            shared_grads,
+            batch,
+            width
+        );
     }
 }
 
@@ -808,49 +821,51 @@ void launch_fused_desc_edit_bwd_fp32(
     if (batch <= 0) {
         return;
     }
-    const unsigned int grid = static_cast<unsigned int>(batch);
+    const dim3 grid(
+        static_cast<unsigned int>(batch),
+        (static_cast<unsigned int>(width) + 255U) / 256U
+    );
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
     if (is_edit) {
-        fused_desc_edit_bwd_kernel<float, true>
-            <<<grid, static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_fp32,
-                tile_all,
-                w_count,
-                w_red,
-                b_edit,
-                desc_pre,
-                d_desc_hidden,
-                d_delta_hidden,
-                d_tile_all,
-                d_seat_proj,
-                d_global_term,
-                shared_grads,
-                batch,
-                width
-            );
+        fused_desc_edit_bwd_kernel<float, true><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_fp32,
+            tile_all,
+            w_count,
+            w_red,
+            b_edit,
+            desc_pre,
+            d_desc_hidden,
+            d_delta_hidden,
+            d_tile_all,
+            d_seat_proj,
+            d_global_term,
+            shared_grads,
+            batch,
+            width
+        );
     } else {
-        fused_desc_edit_bwd_kernel<float, false>
-            <<<grid, static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_fp32,
-                tile_all,
-                nullptr,
-                nullptr,
-                nullptr,
-                desc_pre,
-                d_desc_hidden,
-                nullptr,
-                d_tile_all,
-                d_seat_proj,
-                d_global_term,
-                shared_grads,
-                batch,
-                width
-            );
+        fused_desc_edit_bwd_kernel<float, false><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_fp32,
+            tile_all,
+            nullptr,
+            nullptr,
+            nullptr,
+            desc_pre,
+            d_desc_hidden,
+            nullptr,
+            d_tile_all,
+            d_seat_proj,
+            d_global_term,
+            shared_grads,
+            batch,
+            width
+        );
     }
 }
 

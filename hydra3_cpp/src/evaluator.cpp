@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numbers>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -314,6 +315,98 @@ void run_eval_turn_loop(
 
 }  // namespace
 
+void populate_phoenix_metrics(
+    EvalResult& res,
+    const std::vector<std::array<int, 4>>& block_placements,
+    std::uint64_t seed
+) {
+    const auto& placements = res.placements_first_to_fourth;
+    const auto n1 = static_cast<double>(placements[0]);
+    const auto n2 = static_cast<double>(placements[1]);
+    const auto n4 = static_cast<double>(placements[3]);
+    const auto total =
+        static_cast<double>(placements[0] + placements[1] + placements[2] + placements[3]);
+    res.has_d_star = false;
+    res.d_star_phoenix = 0.0;
+    res.has_d_star_ci = false;
+    res.d_star_ci_low = 0.0;
+    res.d_star_ci_high = 0.0;
+    res.p4_zero_replicates = 0;
+    res.delta_pt_7d = 0.0;
+    res.delta_pt_9d = 0.0;
+    res.delta_pt_10d = 0.0;
+    res.has_pt10_ci = false;
+    res.pt10_ci_low = 0.0;
+    res.pt10_ci_high = 0.0;
+    if (total <= 0.0) {
+        return;
+    }
+    const double p1 = n1 / total;
+    const double p2 = n2 / total;
+    const double p4 = n4 / total;
+    res.delta_pt_7d = 90.0 * p1 + 45.0 * p2 - 135.0 * p4;
+    res.delta_pt_9d = 90.0 * p1 + 45.0 * p2 - 165.0 * p4;
+    res.delta_pt_10d = 90.0 * p1 + 45.0 * p2 - 180.0 * p4;
+    if (placements[3] > 0) {
+        res.has_d_star = true;
+        res.d_star_phoenix = (6.0 * n1 + 3.0 * n2) / n4 - 2.0;
+    }
+
+    const std::size_t n_blocks = block_placements.size();
+    if (n_blocks < 2U) {
+        return;
+    }
+    constexpr int kBootDraws = 2000;
+    std::mt19937_64 rng(derive_seed(seed, "eval/phoenix_boot", 0ULL));
+    std::uniform_int_distribution<std::size_t> dist(0U, n_blocks - 1U);
+    std::vector<double> pt10_samples;
+    std::vector<double> dstar_samples;
+    pt10_samples.reserve(static_cast<std::size_t>(kBootDraws));
+    dstar_samples.reserve(static_cast<std::size_t>(kBootDraws));
+
+    for (int r = 0; r < kBootDraws; ++r) {
+        double b1 = 0.0;
+        double b2 = 0.0;
+        double b3 = 0.0;
+        double b4 = 0.0;
+        for (std::size_t j = 0U; j < n_blocks; ++j) {
+            const auto& bp = block_placements[dist(rng)];
+            b1 += static_cast<double>(bp[0]);
+            b2 += static_cast<double>(bp[1]);
+            b3 += static_cast<double>(bp[2]);
+            b4 += static_cast<double>(bp[3]);
+        }
+        const double btot = b1 + b2 + b3 + b4;
+        if (btot > 0.0) {
+            pt10_samples.push_back((90.0 * b1 + 45.0 * b2 - 180.0 * b4) / btot);
+        }
+        if (b4 > 0.0) {
+            dstar_samples.push_back((6.0 * b1 + 3.0 * b2) / b4 - 2.0);
+        } else {
+            ++res.p4_zero_replicates;
+        }
+    }
+    auto emp_ci = [](std::vector<double>& s) -> std::pair<double, double> {
+        std::ranges::sort(s);
+        const std::size_t m = s.size();
+        const auto lo = static_cast<std::size_t>(std::floor(0.025 * static_cast<double>(m - 1U)));
+        const auto hi = static_cast<std::size_t>(std::ceil(0.975 * static_cast<double>(m - 1U)));
+        return {s[lo], s[hi]};
+    };
+    if (pt10_samples.size() >= 2U) {
+        const auto [lo, hi] = emp_ci(pt10_samples);
+        res.has_pt10_ci = true;
+        res.pt10_ci_low = lo;
+        res.pt10_ci_high = hi;
+    }
+    if (res.p4_zero_replicates == 0 && dstar_samples.size() >= 2U) {
+        const auto [lo, hi] = emp_ci(dstar_samples);
+        res.has_d_star_ci = true;
+        res.d_star_ci_low = lo;
+        res.d_star_ci_high = hi;
+    }
+}
+
 EvalResult evaluate_paired_gpu(
     const mahcu::Tables& tables,
     const PolicyParams& candidate,
@@ -393,6 +486,8 @@ EvalResult evaluate_paired_gpu(
 
     std::vector<int> rank_sums;
     rank_sums.reserve(static_cast<std::size_t>(blocks));
+    std::vector<std::array<int, 4>> block_placements;
+    block_placements.reserve(static_cast<std::size_t>(blocks));
     std::array<int, 4> seat_totals{0, 0, 0, 0};
     std::array<int, 4> placements{0, 0, 0, 0};
 
@@ -429,6 +524,7 @@ EvalResult evaluate_paired_gpu(
 
         for (int i = 0; i < cb; ++i) {
             int rsum = 0;
+            std::array<int, 4> bp{0, 0, 0, 0};
             for (int focal = 0; focal < 4; ++focal) {
                 const int lane = i * 4 + focal;
                 const int rank = static_cast<int>(
@@ -438,9 +534,11 @@ EvalResult evaluate_paired_gpu(
                 seat_totals[static_cast<std::size_t>(focal)] += rank;
                 if (rank >= 1 && rank <= 4) {
                     placements[static_cast<std::size_t>(rank - 1)] += 1;
+                    bp[static_cast<std::size_t>(rank - 1)] += 1;
                 }
             }
             rank_sums.push_back(rsum);
+            block_placements.push_back(bp);
         }
     }
 
@@ -458,6 +556,7 @@ EvalResult evaluate_paired_gpu(
     res.candidate_mean_rank =
         static_cast<double>(total_rank) / static_cast<double>(res.completed_hanchan);
     res.placements_first_to_fourth = placements;
+    populate_phoenix_metrics(res, block_placements, seed);
     double contrast_sum = 0.0;
     for (const int s : rank_sums) {
         contrast_sum += static_cast<double>(s - 10) / 3.0;

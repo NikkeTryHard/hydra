@@ -80,6 +80,17 @@ H3BcManifest* h3_bc_index_corpus(
     H3BcManifestSummary* summary_out
 );
 
+H3BcManifest* h3_bc_index_corpus_filtered(
+    const char* root_dir,
+    uint64_t seed,
+    size_t val_games,
+    const char* manifest_path_or_null,
+    const char* allow_dirs_csv_or_null,
+    const char* val_dirs_csv_or_null,
+    int tenhou_00a9_only,
+    H3BcManifestSummary* summary_out
+);
+
 // 2. Free a manifest returned by h3_bc_index_corpus.
 void h3_bc_manifest_free(H3BcManifest* manifest);
 

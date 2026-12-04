@@ -23,13 +23,21 @@ constexpr std::size_t kTokenElems =
 
 __global__ void count_actor_rows_kernel(
     const std::uint8_t* __restrict__ legal_count,
+    const float* __restrict__ actor_weight,
     std::uint32_t* __restrict__ d_actor_rows,
-    int batch
+    int batch,
+    bool critic_only
 ) {
+    if (critic_only) {
+        if (threadIdx.x == 0U) {
+            *d_actor_rows = 0U;
+        }
+        return;
+    }
     __shared__ std::uint32_t s_cnt[256];
     std::uint32_t local = 0U;
     for (int i = static_cast<int>(threadIdx.x); i < batch; i += static_cast<int>(blockDim.x)) {
-        if (legal_count[i] > 1U) {
+        if (legal_count[i] > 1U && (actor_weight == nullptr || actor_weight[i] > 0.0f)) {
             ++local;
         }
     }
@@ -50,6 +58,45 @@ __global__ void count_actor_rows_kernel(
 // offsets[b] + legal_count[b]. It computes the exact PPO or behaviour-cloning
 // loss, the exact d_logits and d_value, and six device metrics:
 // [total_loss, policy_sum, entropy_sum, value_sum, kl_sum, clip_hits].
+__device__ __forceinline__ float four_class_ce_grad_row(
+    const float* __restrict__ value_f32,
+    float* __restrict__ d_value_f32,
+    int b,
+    int cls,
+    int batch,
+    float value_coef,
+    int lane
+) {
+    const std::size_t vbase = static_cast<std::size_t>(b) * 4U;
+    const float z0 = value_f32[vbase + 0U];
+    const float z1 = value_f32[vbase + 1U];
+    const float z2 = value_f32[vbase + 2U];
+    const float z3 = value_f32[vbase + 3U];
+    const float mx_v = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+    const float e0 = expf(z0 - mx_v);
+    const float e1 = expf(z1 - mx_v);
+    const float e2 = expf(z2 - mx_v);
+    const float e3 = expf(z3 - mx_v);
+    const float se = e0 + e1 + e2 + e3;
+    const float inv_se = 1.0f / se;
+    const float lse_v = mx_v + logf(se);
+    const float z_cls = (cls == 0) ? z0 : ((cls == 1) ? z1 : ((cls == 2) ? z2 : z3));
+    const float ce = lse_v - z_cls;
+    if (lane == 0 && d_value_f32 != nullptr) {
+        const float scale = value_coef / static_cast<float>(batch);
+        d_value_f32[vbase + 0U] = scale * (e0 * inv_se - ((cls == 0) ? 1.0f : 0.0f));
+        d_value_f32[vbase + 1U] = scale * (e1 * inv_se - ((cls == 1) ? 1.0f : 0.0f));
+        d_value_f32[vbase + 2U] = scale * (e2 * inv_se - ((cls == 2) ? 1.0f : 0.0f));
+        d_value_f32[vbase + 3U] = scale * (e3 * inv_se - ((cls == 3) ? 1.0f : 0.0f));
+    }
+    return ce;
+}
+
+__device__ __forceinline__ int target_to_placement_class(float t) {
+    const int raw_cls = static_cast<int>(lroundf(1.5f - t));
+    return (raw_cls < 0) ? 0 : ((raw_cls > 3) ? 3 : raw_cls);
+}
+
 __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel(
     const float* __restrict__ logits_f32,
     const float* __restrict__ value_f32,
@@ -67,7 +114,14 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
     bool bc_mode,
     float ppo_clip,
     float value_coef,
-    float entropy_coef
+    float entropy_coef,
+    int critic_classes,
+    float ppo_lambda,
+    const float* __restrict__ precomputed_adv,
+    const float* __restrict__ actor_weight,
+    const float* __restrict__ critic_weight,
+    bool chord_parabolic,
+    bool critic_only
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -79,11 +133,13 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
     }
 
     if (b < batch) {
-        const std::uint32_t off = offsets[b];
+        const float aw = (actor_weight != nullptr) ? actor_weight[b] : 1.0f;
+        const float cw = (critic_weight != nullptr) ? critic_weight[b] : 1.0f;
         const int lc = static_cast<int>(legal_count[b]);
-        const int chosen = static_cast<int>(chosen_idx[b]);
+        const bool is_actor = !critic_only && (logits_f32 != nullptr) && (lc > 1) && (aw > 0.0f);
+        const std::uint32_t off = is_actor ? offsets[b] : 0U;
+        const int chosen = is_actor ? static_cast<int>(chosen_idx[b]) : 0;
         const std::uint32_t actor_rows = *d_actor_rows;
-        const bool is_actor = (lc > 1);
         const float inv_rows = (actor_rows > 0U) ? (1.0f / static_cast<float>(actor_rows)) : 0.0f;
 
         // Cache logits in registers (lc <= 87 < 3*32) so logits_f32 is read once.
@@ -158,22 +214,69 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
         float row_loss = 0.0f;
 
         if (bc_mode) {
+            if (value_f32 != nullptr && target != nullptr && value_coef > 0.0f) {
+                const float t = target[b];
+                if (critic_classes == 4) {
+                    const int cls = target_to_placement_class(t);
+                    per_val = four_class_ce_grad_row(
+                        value_f32,
+                        d_value_f32,
+                        b,
+                        cls,
+                        batch,
+                        value_coef * cw,
+                        lane
+                    );
+                    row_loss = value_coef * cw * per_val / static_cast<float>(batch);
+                } else {
+                    const float v = value_f32[b];
+                    const float diff = v - t;
+                    per_val = 0.5f * diff * diff;
+                    row_loss = value_coef * cw * per_val / static_cast<float>(batch);
+                    if (lane == 0 && d_value_f32 != nullptr) {
+                        d_value_f32[b] = value_coef * cw * diff / static_cast<float>(batch);
+                    }
+                }
+            }
             if (is_actor && actor_rows > 0U) {
+                const float p_c = expf(lp_c);
+                const float phi = chord_parabolic ? (4.0f * p_c * (1.0f - p_c)) : 1.0f;
                 per_policy = -lp_c;
-                A = -inv_rows;
-                row_loss = per_policy * inv_rows;
+                A = -inv_rows * aw * phi;
+                row_loss += (aw * phi * per_policy) * inv_rows;
             }
         } else {
-            const float v = (value_f32 != nullptr) ? value_f32[b] : 0.0f;
             const float t = target[b];
-            const float diff = v - t;
-            per_val = 0.5f * diff * diff;
-            row_loss = value_coef * per_val / static_cast<float>(batch);
-            if (lane == 0 && d_value_f32 != nullptr) {
-                d_value_f32[b] = value_coef * diff / static_cast<float>(batch);
+            const int cls = target_to_placement_class(t);
+            if (critic_classes == 4) {
+                if (value_f32 != nullptr) {
+                    per_val = four_class_ce_grad_row(
+                        value_f32,
+                        d_value_f32,
+                        b,
+                        cls,
+                        batch,
+                        value_coef * cw,
+                        lane
+                    );
+                    row_loss = value_coef * cw * per_val / static_cast<float>(batch);
+                }
+            } else {
+                const float v = (value_f32 != nullptr) ? value_f32[b] : 0.0f;
+                const float diff = v - t;
+                per_val = 0.5f * diff * diff;
+                row_loss = value_coef * cw * per_val / static_cast<float>(batch);
+                if (lane == 0 && d_value_f32 != nullptr) {
+                    d_value_f32[b] = value_coef * cw * diff / static_cast<float>(batch);
+                }
             }
             if (is_actor && actor_rows > 0U) {
-                const float adv = t - old_value[b];
+                const float u_real =
+                    ((cls == 0) ? 6.0f : ((cls == 1) ? 3.0f : ((cls == 3) ? -ppo_lambda : 0.0f))) *
+                    (1.0f / 6.0f);
+                const float adv = (precomputed_adv != nullptr)
+                    ? precomputed_adv[b]
+                    : (((critic_classes == 4) ? u_real : t) - old_value[b]);
                 const float lr = lp_c - old_logp[b];
                 const float lr_c = fminf(lr, 20.0f);
                 const float ratio = expf(lr_c);
@@ -182,9 +285,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
                 const float s2 = clipped * adv;
                 per_policy = -fminf(s1, s2);
                 const bool pick = ((adv * (ratio - clipped) <= 0.0f) && (lr < 20.0f));
-                A = pick ? (-inv_rows * adv * ratio) : 0.0f;
-                B = entropy_coef * inv_rows;
-                row_loss += (per_policy - entropy_coef * H) * inv_rows;
+                A = pick ? (-inv_rows * aw * adv * ratio) : 0.0f;
+                B = entropy_coef * inv_rows * aw;
+                row_loss += aw * (per_policy - entropy_coef * H) * inv_rows;
                 const float dr = ratio - 1.0f;
                 kl_term = dr - lr;
                 clip_hit = (fabsf(dr) > ppo_clip) ? 1.0f : 0.0f;
@@ -302,14 +405,23 @@ __global__ void __launch_bounds__(256) gather_minibatch_meta_kernel(
                 dst.legal_count[i] = 0U;
             }
             dst.chosen_idx[i] = src.chosen_idx[src_d];
-            if (src.target != nullptr) {
+            if (src.target != nullptr && dst.target != nullptr) {
                 dst.target[i] = src.target[src_d];
             }
-            if (src.old_logp != nullptr) {
+            if (src.old_logp != nullptr && dst.old_logp != nullptr) {
                 dst.old_logp[i] = src.old_logp[src_d];
             }
-            if (src.old_value != nullptr) {
+            if (src.old_value != nullptr && dst.old_value != nullptr) {
                 dst.old_value[i] = src.old_value[src_d];
+            }
+            if (src.adv != nullptr && dst.adv != nullptr) {
+                dst.adv[i] = src.adv[src_d];
+            }
+            if (src.actor_weight != nullptr && dst.actor_weight != nullptr) {
+                dst.actor_weight[i] = src.actor_weight[src_d];
+            }
+            if (src.critic_weight != nullptr && dst.critic_weight != nullptr) {
+                dst.critic_weight[i] = src.critic_weight[src_d];
             }
         }
         __syncthreads();
@@ -318,22 +430,6 @@ __global__ void __launch_bounds__(256) gather_minibatch_meta_kernel(
     if (tid == 0) {
         *dst.d_total_cands = running_base;
     }
-}
-
-__global__ void fill_terminal_targets_f32_kernel(
-    const std::uint16_t* __restrict__ d_slot,
-    const std::uint8_t* __restrict__ d_seat,
-    const std::uint8_t* __restrict__ d_ranks4,
-    float* __restrict__ d_target,
-    int num_dec
-) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= num_dec) {
-        return;
-    }
-    const std::uint32_t idx =
-        static_cast<std::uint32_t>(d_slot[i]) * 4U + static_cast<std::uint32_t>(d_seat[i]);
-    d_target[i] = 2.5f - static_cast<float>(d_ranks4[idx]);
 }
 
 __global__ void accum_epoch_metrics_kernel(
@@ -399,6 +495,7 @@ __global__ void gather_minibatch_payload_kernel(
 // gradient norm and flags non-finite values.
 __global__ __launch_bounds__(256) void gradnorm_partial_kernel(
     const float* __restrict__ grad_fp32,
+    std::size_t start_n4,
     std::size_t n4,
     float* __restrict__ d_sum_sq,
     std::uint32_t* __restrict__ d_nonfinite_flag
@@ -412,7 +509,7 @@ __global__ __launch_bounds__(256) void gradnorm_partial_kernel(
 
     float acc = 0.0f;
     std::uint32_t bad = 0U;
-    for (std::size_t i = tid; i < n4; i += stride) {
+    for (std::size_t i = start_n4 + tid; i < n4; i += stride) {
         const float4 v = g4[i];
         if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {
             bad = 1U;
@@ -457,8 +554,12 @@ __global__ __launch_bounds__(256) void adamw_vec4_kernel(
     float* __restrict__ adam_v,
     const float* __restrict__ grad_fp32,
     __nv_bfloat16* __restrict__ bf16_compute,
+    std::size_t start_n4,
     std::size_t n4,
     float lr,
+    float min_lr,
+    std::uint32_t warmup_steps,
+    std::uint32_t total_steps,
     float beta1,
     float beta2,
     float eps,
@@ -471,7 +572,7 @@ __global__ __launch_bounds__(256) void adamw_vec4_kernel(
     if (*d_nonfinite_flag != 0U) {
         return;
     }
-    __shared__ float s_scalars[3];
+    __shared__ float s_scalars[4];
     if (threadIdx.x == 0U) {
         const std::uint32_t step = *d_step_t + 1U;
         const float total_norm = sqrtf(*d_sum_sq);
@@ -479,15 +580,31 @@ __global__ __launch_bounds__(256) void adamw_vec4_kernel(
             (max_grad_norm > 0.0f) ? fminf(1.0f, max_grad_norm / (total_norm + 1e-6f)) : 1.0f;
         const float bc1 = 1.0f - powf(beta1, static_cast<float>(step));
         const float bc2 = 1.0f - powf(beta2, static_cast<float>(step));
+        float eff_lr = lr;
+        if (warmup_steps > 0U && step <= warmup_steps) {
+            eff_lr = lr * (static_cast<float>(step) / static_cast<float>(warmup_steps));
+        } else if (total_steps > warmup_steps) {
+            const float prog = fminf(
+                1.0f,
+                fmaxf(
+                    0.0f,
+                    static_cast<float>(step - warmup_steps) /
+                        static_cast<float>(total_steps - warmup_steps)
+                )
+            );
+            eff_lr =
+                min_lr + 0.5f * (lr - min_lr) * (1.0f + __cosf(3.14159265358979323846f * prog));
+        }
         s_scalars[0] = clip_coef;
-        s_scalars[1] = lr / bc1;
+        s_scalars[1] = eff_lr / bc1;
         s_scalars[2] = rsqrtf(bc2);
+        s_scalars[3] = 1.0f - eff_lr * weight_decay;
     }
     __syncthreads();
     const float clip_coef = s_scalars[0];
     const float step_size = s_scalars[1];
     const float inv_sqrt_bc2 = s_scalars[2];
-    const float wd_scale = 1.0f - lr * weight_decay;
+    const float wd_scale = s_scalars[3];
     const float one_m_b1 = 1.0f - beta1;
     const float one_m_b2 = 1.0f - beta2;
 
@@ -511,7 +628,7 @@ __global__ __launch_bounds__(256) void adamw_vec4_kernel(
         p -= step_size * m / (sqrtf(v) * inv_sqrt_bc2 + eps);
     };
 
-    for (std::size_t i = tid; i < n4; i += stride) {
+    for (std::size_t i = start_n4 + tid; i < n4; i += stride) {
         float4 p = p4[i];
         float4 m = m4[i];
         float4 v = v4[i];
@@ -567,12 +684,19 @@ void launch_ppo_or_bc_loss_bwd(
     float ppo_clip,
     float value_coef,
     float entropy_coef,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int critic_classes,
+    float ppo_lambda,
+    const float* precomputed_adv,
+    const float* actor_weight,
+    const float* critic_weight,
+    bool chord_parabolic,
+    bool critic_only
 ) {
     if (batch <= 0) {
         return;
     }
-    if (total_cand_rows > 0) {
+    if (total_cand_rows > 0 && d_logits_f32 != nullptr && !critic_only) {
         (void)cudaMemsetAsync(
             d_logits_f32,
             0,
@@ -580,10 +704,26 @@ void launch_ppo_or_bc_loss_bwd(
             stream
         );
     }
+    if (d_value_f32 != nullptr && critic_classes > 0 &&
+        (value_f32 == nullptr || (!critic_only && bc_mode && value_coef <= 0.0f))) {
+        (void)cudaMemsetAsync(
+            d_value_f32,
+            0,
+            static_cast<std::size_t>(batch) * static_cast<std::size_t>(critic_classes) *
+                sizeof(float),
+            stream
+        );
+    }
     if (d_metrics6 != nullptr) {
         (void)cudaMemsetAsync(d_metrics6, 0, 6U * sizeof(float), stream);
     }
-    count_actor_rows_kernel<<<1, 256, 0, stream>>>(legal_count, d_actor_rows, batch);
+    count_actor_rows_kernel<<<1, 256, 0, stream>>>(
+        legal_count,
+        actor_weight,
+        d_actor_rows,
+        batch,
+        critic_only
+    );
     const unsigned int blocks =
         (static_cast<unsigned int>(batch) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kSampleWarpsPerBlock);
@@ -604,7 +744,14 @@ void launch_ppo_or_bc_loss_bwd(
         bc_mode,
         ppo_clip,
         value_coef,
-        entropy_coef
+        entropy_coef,
+        critic_classes,
+        ppo_lambda,
+        precomputed_adv,
+        actor_weight,
+        critic_weight,
+        chord_parabolic,
+        critic_only
     );
 }
 
@@ -635,25 +782,6 @@ void launch_gather_minibatch_bf16(
         dst,
         batch
     );
-}
-
-void launch_fill_terminal_targets_f32(
-    const std::uint16_t* d_slot,
-    const std::uint8_t* d_seat,
-    const std::uint8_t* d_ranks4,
-    float* d_target,
-    int num_dec,
-    cudaStream_t stream
-) {
-    if (num_dec <= 0) {
-        return;
-    }
-    constexpr unsigned int kThreads = 256U;
-    fill_terminal_targets_f32_kernel<<<
-        static_cast<unsigned int>((num_dec + 255) / 256),
-        kThreads,
-        0,
-        stream>>>(d_slot, d_seat, d_ranks4, d_target, num_dec);
 }
 
 void launch_accum_epoch_metrics(
@@ -690,12 +818,17 @@ void launch_gradnorm_and_adamw_vec4(
     std::uint32_t* d_step_nonfinite,
     std::uint32_t* d_epoch_nonfinite,
     std::uint32_t* d_step_t,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float min_lr,
+    std::uint32_t warmup_steps,
+    std::uint32_t total_steps,
+    std::size_t start_elem
 ) {
     if (padded_numel == 0U) {
         return;
     }
     const std::size_t n4 = padded_numel / 4U;
+    const std::size_t start_n4 = (start_elem / 4U <= n4) ? (start_elem / 4U) : n4;
     if (reinterpret_cast<const std::byte*>(d_step_nonfinite) ==
         reinterpret_cast<const std::byte*>(d_sum_sq) + sizeof(float)) {
         (void)cudaMemsetAsync(d_sum_sq, 0, sizeof(float) + sizeof(std::uint32_t), stream);
@@ -703,15 +836,25 @@ void launch_gradnorm_and_adamw_vec4(
         (void)cudaMemsetAsync(d_sum_sq, 0, sizeof(float), stream);
         (void)cudaMemsetAsync(d_step_nonfinite, 0, sizeof(std::uint32_t), stream);
     }
-    gradnorm_partial_kernel<<<144U, 256U, 0, stream>>>(grad_fp32, n4, d_sum_sq, d_step_nonfinite);
+    gradnorm_partial_kernel<<<144U, 256U, 0, stream>>>(
+        grad_fp32,
+        start_n4,
+        n4,
+        d_sum_sq,
+        d_step_nonfinite
+    );
     adamw_vec4_kernel<<<144U, 256U, 0, stream>>>(
         fp32_master,
         adam_m,
         adam_v,
         grad_fp32,
         bf16_compute,
+        start_n4,
         n4,
         lr,
+        min_lr,
+        warmup_steps,
+        total_steps,
         beta1,
         beta2,
         eps,

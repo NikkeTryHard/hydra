@@ -199,11 +199,7 @@ def action_descriptors(state: _MahJaxState) -> Array:
     river_index = jnp.clip(discards - 1, 0, state.players.river.shape[-1] - 1)
     discard = state.players.river[source_seat, river_index].astype(jnp.int32)
     discard_valid = (last_player >= 0) & (discards > 0) & (discard != _EMPTY_RIVER)
-    offered_drawn = (
-        discard_valid
-        & ((discard & _RIVER_TSUMOGIRI_BIT) != 0)
-        & ((discard & _RIVER_RIICHI_BIT) == 0)
-    )
+    offered_drawn = discard_valid & ((discard & _RIVER_TSUMOGIRI_BIT) != 0)
 
     hand_discard = action < _TILE_TYPES_WITH_RED
     tsumogiri = action == _ACTION_TSUMOGIRI

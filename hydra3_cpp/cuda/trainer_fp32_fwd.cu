@@ -22,7 +22,10 @@ void PolicyTrainer::forward_fp32_impl(
     int batch,
     int cand_rows,
     const PpoConfig& ppo_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const float* precomputed_adv,
+    const float* actor_weight,
+    const float* critic_weight
 ) {
     if (batch <= 0) {
         return;
@@ -40,6 +43,8 @@ void PolicyTrainer::forward_fp32_impl(
     const int F = cfg.ff;
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
     const int tile_cols = is_edit ? (3 * W) : (2 * W);
+    const int r_seglen = cfg.attn_res_seg_len();
+    const int num_segs = (cfg.depth + r_seglen - 1) / r_seglen;
 
     // 1. FP32 Forward
     cublas_.linear_fp32(
@@ -68,21 +73,68 @@ void PolicyTrainer::forward_fp32_impl(
         W,
         stream
     );
-    kernels::launch_ln_fwd_fp32(
-        ws.fx_in_blk[0],
-        params.fp32(ids.blocks[0].norm_attn_w),
-        params.fp32(ids.blocks[0].norm_attn_b),
-        ws.fd_aux,
-        ws.ln_attn_mean[0],
-        ws.ln_attn_rstd[0],
-        BS,
-        W,
-        stream
-    );
+    if (cfg.attn_res) {
+        cuda_check(
+            cudaMemcpyAsync(
+                ws.fres_summaries[0],
+                ws.fx_in_blk[0],
+                static_cast<std::size_t>(BS) * static_cast<std::size_t>(W) * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ),
+            "attnres fp32 train copy b0"
+        );
+    } else {
+        kernels::launch_ln_fwd_fp32(
+            ws.fx_in_blk[0],
+            params.fp32(ids.blocks[0].norm_attn_w),
+            params.fp32(ids.blocks[0].norm_attn_b),
+            ws.fd_aux,
+            ws.ln_attn_mean[0],
+            ws.ln_attn_rstd[0],
+            BS,
+            W,
+            stream
+        );
+    }
 
     for (int l = 0; l < cfg.depth; ++l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b = ids.blocks[lu];
+        const int r_s = l / r_seglen;
+        const bool r_seg_start = (l % r_seglen) == 0;
+        if (cfg.attn_res) {
+            kernels::AttnResPtrs<float> res_ptrs{};
+            for (int i = 0; i <= r_s; ++i) {
+                res_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+            }
+            int n_src = r_s + 1;
+            if (!r_seg_start) {
+                res_ptrs.ptr[n_src++] = ws.fres_partial[lu - 1U];
+            }
+            kernels::launch_block_attnres_fwd_fp32(
+                res_ptrs,
+                n_src,
+                params.fp32(ids.attn_res_q) + lu * static_cast<std::size_t>(W),
+                ws.fx_in_blk[lu],
+                ws.res_alpha[lu],
+                ws.res_rms_inv[lu],
+                BS,
+                W,
+                stream
+            );
+            kernels::launch_ln_fwd_fp32(
+                ws.fx_in_blk[lu],
+                params.fp32(b.norm_attn_w),
+                params.fp32(b.norm_attn_b),
+                ws.fd_aux,
+                ws.ln_attn_mean[lu],
+                ws.ln_attn_rstd[lu],
+                BS,
+                W,
+                stream
+            );
+        }
         cublas_.linear_fp32(
             BS,
             3 * W,
@@ -105,11 +157,27 @@ void PolicyTrainer::forward_fp32_impl(
             cfg.head_dim(),
             stream
         );
+        const float* attn_out_in = ws.fattn_o[lu];
+        if (cfg.gated_attn) {
+            kernels::launch_g1_attn_gate_fwd_fp32(
+                ws.fattn_o[lu],
+                ws.fx_in_blk[lu],
+                params.fp32(b.attn_gate_w),
+                params.fp32(b.attn_gate_b),
+                ws.fd_aux,
+                ws.attn_gate_probs[lu],
+                BS,
+                W,
+                cfg.heads,
+                stream
+            );
+            attn_out_in = ws.fd_aux;
+        }
         cublas_.linear_fp32(
             BS,
             W,
             W,
-            ws.fattn_o[lu],
+            attn_out_in,
             params.fp32(b.attn_out_w),
             params.fp32(b.attn_out_b),
             ws.fd_branch,
@@ -154,7 +222,19 @@ void PolicyTrainer::forward_fp32_impl(
             nullptr,
             stream
         );
-        if (l + 1 < cfg.depth) {
+        if (cfg.attn_res) {
+            kernels::launch_accum_block_delta_fp32(
+                r_seg_start ? nullptr : ws.fres_partial[lu - 1U],
+                ws.fx_in_blk[lu],
+                ws.fx_mid_blk[lu],
+                ws.fd_branch,
+                nullptr,
+                ws.fres_partial[lu],
+                BS,
+                W,
+                stream
+            );
+        } else if (l + 1 < cfg.depth) {
             const auto& nb = ids.blocks[lu + 1U];
             kernels::launch_add_ln_fwd_fp32(
                 ws.fx_mid_blk[lu],
@@ -185,8 +265,37 @@ void PolicyTrainer::forward_fp32_impl(
             );
         }
     }
+    if (cfg.attn_res) {
+        kernels::AttnResPtrs<float> final_ptrs{};
+        for (int i = 0; i <= num_segs; ++i) {
+            final_ptrs.ptr[i] = ws.fres_summaries[static_cast<std::size_t>(i)];
+        }
+        kernels::launch_block_attnres_fwd_fp32(
+            final_ptrs,
+            num_segs + 1,
+            params.fp32(ids.attn_res_q) +
+                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+            ws.fx_final,
+            ws.res_alpha[static_cast<std::size_t>(cfg.depth)],
+            ws.res_rms_inv[static_cast<std::size_t>(cfg.depth)],
+            BS,
+            W,
+            stream
+        );
+        kernels::launch_ln_fwd_fp32(
+            ws.fx_final,
+            params.fp32(ids.norm_out_w),
+            params.fp32(ids.norm_out_b),
+            ws.fencoded,
+            ws.norm_out_mean,
+            ws.norm_out_rstd,
+            BS,
+            W,
+            stream
+        );
+    }
 
-    if (!ppo_cfg.bc_mode) {
+    if (ppo_cfg.run_critic()) {
         kernels::launch_gather_pair_ln_fwd_fp32(
             ws.fencoded,
             params.fp32(ids.critic_ln_w),
@@ -213,15 +322,59 @@ void PolicyTrainer::forward_fp32_impl(
             ws.fcritic_h1_pre,
             stream
         );
-        kernels::launch_dot1_bias_fp32(
-            ws.fcritic_h1,
-            params.fp32(ids.critic3_w),
-            params.fp32(ids.critic3_b),
+        if (cfg.critic_classes == 1) {
+            kernels::launch_dot1_bias_fp32(
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                params.fp32(ids.critic3_b),
+                ws.values_f32,
+                batch,
+                W,
+                stream
+            );
+        } else {
+            kernels::launch_critic_head_c_fwd_fp32(
+                ws.fcritic_h1,
+                params.fp32(ids.critic3_w),
+                params.fp32(ids.critic3_b),
+                ws.values_f32,
+                batch,
+                W,
+                cfg.critic_classes,
+                stream
+            );
+        }
+    }
+    if (ppo_cfg.critic_only) {
+        kernels::launch_ppo_or_bc_loss_bwd(
+            nullptr,
             ws.values_f32,
+            offsets,
+            legal_count,
+            chosen_idx,
+            target,
+            old_logp,
+            old_value,
+            nullptr,
+            ws.d_values_f32,
+            ws.d_metrics6,
+            ws.d_actor_rows,
             batch,
-            W,
-            stream
+            cand_rows,
+            false,
+            ppo_cfg.clip,
+            ppo_cfg.value_coef,
+            ppo_cfg.entropy_coef,
+            stream,
+            cfg.critic_classes,
+            ppo_cfg.ppo_lambda,
+            precomputed_adv,
+            actor_weight,
+            critic_weight,
+            false,
+            true
         );
+        return;
     }
 
     const std::size_t tiles_elems = static_cast<std::size_t>(batch) *
@@ -413,7 +566,7 @@ void PolicyTrainer::forward_fp32_impl(
     // 2. PPO or BC loss and output gradients.
     kernels::launch_ppo_or_bc_loss_bwd(
         ws.logits_f32,
-        ppo_cfg.bc_mode ? nullptr : ws.values_f32,
+        ppo_cfg.run_critic() ? ws.values_f32 : nullptr,
         offsets,
         legal_count,
         chosen_idx,
@@ -430,7 +583,14 @@ void PolicyTrainer::forward_fp32_impl(
         ppo_cfg.clip,
         ppo_cfg.value_coef,
         ppo_cfg.entropy_coef,
-        stream
+        stream,
+        cfg.critic_classes,
+        ppo_cfg.ppo_lambda,
+        precomputed_adv,
+        actor_weight,
+        critic_weight,
+        ppo_cfg.chord_parabolic,
+        ppo_cfg.critic_only
     );
 }
 
@@ -449,7 +609,10 @@ void PolicyTrainer::forward_backward_fp32(
     int batch,
     int cand_rows,
     const PpoConfig& ppo_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const float* precomputed_adv,
+    const float* actor_weight,
+    const float* critic_weight
 ) {
     if (batch <= 0) {
         return;
@@ -474,7 +637,10 @@ void PolicyTrainer::forward_backward_fp32(
         batch,
         cand_rows,
         ppo_cfg,
-        stream
+        stream,
+        precomputed_adv,
+        actor_weight,
+        critic_weight
     );
     backward_fp32_impl(
         params,

@@ -719,7 +719,7 @@ MAHCU_HD inline YakuValue yaku_evaluate(
         }
     }
     if (last_type >= 27 && tile_count_get(counts, last_type) == 2) {
-        fu_base += 1;
+        fu_base += 2;
     }
 
     YakuPatternState pattern0{};

@@ -18,7 +18,9 @@ use crossbeam_channel::{Receiver, bounded};
 use rayon::prelude::*;
 
 use self::decompress::{decompress_mjai_bytes, read_mjai_file};
-use self::index::{CorpusManifest, build_manifest, load_manifest, save_manifest, shuffle_strings};
+use self::index::{
+    CorpusManifest, build_manifest_filtered, load_manifest, save_manifest, shuffle_strings,
+};
 use self::mahjax_wire::{ACTION_WIDTH, TOKEN_ELEMS};
 use self::replay::{EncodedGame, replay_mjai_jsonl};
 
@@ -187,18 +189,40 @@ pub unsafe extern "C" fn h3_bc_last_error() -> *const c_char {
     LAST_ERROR.with(|cell| cell.borrow().as_ptr())
 }
 
-/// Indexes an MJAI corpus directory and returns an owned manifest handle.
+fn parse_csv_opt(ptr_val: *const c_char, label: &str) -> Result<Option<Vec<String>>, String> {
+    if ptr_val.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller passes a valid NUL-terminated UTF-8 string when non-null.
+    let raw = unsafe { cstr_to_str(ptr_val, label) }?;
+    let items: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if items.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(items))
+    }
+}
+
+/// Indexes an MJAI corpus directory with optional directory allowlists, temporal
+/// validation split directories, and Tenhou `00a9` filtering.
 ///
 /// # Safety
-/// `root_dir` must be a valid NUL-terminated UTF-8 string. `manifest_path_or_null`, when non-null,
-/// must be a valid NUL-terminated UTF-8 string. `summary_out`, when non-null, must point to valid
-/// writable memory for `H3BcManifestSummary`.
+/// Pointer arguments that are non-null must point to valid NUL-terminated UTF-8 strings;
+/// `summary_out`, when non-null, must be valid writable memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn h3_bc_index_corpus(
+pub unsafe extern "C" fn h3_bc_index_corpus_filtered(
     root_dir: *const c_char,
     seed: u64,
     val_games: usize,
     manifest_path_or_null: *const c_char,
+    allow_dirs_csv_or_null: *const c_char,
+    val_dirs_csv_or_null: *const c_char,
+    tenhou_00a9_only: c_int,
     summary_out: *mut H3BcManifestSummary,
 ) -> *mut H3BcManifest {
     clear_last_error();
@@ -223,17 +247,42 @@ pub unsafe extern "C" fn h3_bc_index_corpus(
             }
         }
     };
+    let allow_dirs = match parse_csv_opt(allow_dirs_csv_or_null, "allow_dirs") {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let val_dirs = match parse_csv_opt(val_dirs_csv_or_null, "val_dirs") {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
 
     let manifest_res = (|| -> Result<CorpusManifest, String> {
         if let Some(mp) = manifest_path {
             let p = Path::new(mp);
             if p.is_file() {
                 let mut loaded = load_manifest(p)?;
-                loaded.resplit(val_games);
+                if val_dirs.is_none() {
+                    loaded.resplit(val_games);
+                } else if val_games > 0 && loaded.val_paths.len() > val_games {
+                    loaded.val_paths.truncate(val_games);
+                }
                 return Ok(loaded);
             }
         }
-        let built = build_manifest(Path::new(root), seed, val_games)?;
+        let built = build_manifest_filtered(
+            Path::new(root),
+            seed,
+            val_games,
+            allow_dirs.as_deref(),
+            val_dirs.as_deref(),
+            tenhou_00a9_only != 0,
+        )?;
         if let Some(mp) = manifest_path {
             save_manifest(Path::new(mp), &built)?;
         }
@@ -261,6 +310,35 @@ pub unsafe extern "C" fn h3_bc_index_corpus(
         }
     }
     Box::into_raw(Box::new(H3BcManifest { inner }))
+}
+
+/// Indexes an MJAI corpus directory and returns an owned manifest handle.
+///
+/// # Safety
+/// `root_dir` must be a valid NUL-terminated UTF-8 string. `manifest_path_or_null`, when non-null,
+/// must be a valid NUL-terminated UTF-8 string. `summary_out`, when non-null, must point to valid
+/// writable memory for `H3BcManifestSummary`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_index_corpus(
+    root_dir: *const c_char,
+    seed: u64,
+    val_games: usize,
+    manifest_path_or_null: *const c_char,
+    summary_out: *mut H3BcManifestSummary,
+) -> *mut H3BcManifest {
+    // SAFETY: Caller invariants are identical to `h3_bc_index_corpus_filtered`.
+    unsafe {
+        h3_bc_index_corpus_filtered(
+            root_dir,
+            seed,
+            val_games,
+            manifest_path_or_null,
+            ptr::null(),
+            ptr::null(),
+            0,
+            summary_out,
+        )
+    }
 }
 
 /// Frees a manifest handle previously returned by [`h3_bc_index_corpus`].

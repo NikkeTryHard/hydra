@@ -9,6 +9,7 @@
 
 #include "detail/bf16_mma_common.cuh"
 #include "detail/mxfp8_common.cuh"
+#include "detail/trainer_internal.hpp"
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
 
@@ -413,3 +414,98 @@ void launch_critic_fwd_bf16(
 }
 
 }  // namespace hydra3::kernels
+
+namespace hydra3::detail {
+
+void forward_bf16_critic(
+    CublasLtContext& cublas,
+    const PolicyParams& params,
+    const __nv_bfloat16* encoded,
+    __nv_bfloat16* critic_ln,
+    float* critic_mean,
+    float* critic_rstd,
+    __nv_bfloat16* critic_h1_pre,
+    __nv_bfloat16* critic_h1,
+    float* values_f32,
+    int batch,
+    bool save_train,
+    cudaStream_t stream
+) {
+    if (batch <= 0 || values_f32 == nullptr) {
+        return;
+    }
+    const ModelConfig& cfg = params.config();
+    const PolicyParamIds& ids = params.ids();
+    const int W = cfg.width;
+    if (W == 128 && cfg.critic_classes == 1) {
+        kernels::CriticFwdParams cp{};
+        cp.encoded = encoded;
+        cp.critic_ln_w = params.bf16(ids.critic_ln_w);
+        cp.critic_ln_b = params.bf16(ids.critic_ln_b);
+        cp.critic1_w = params.bf16(ids.critic1_w);
+        cp.critic1_b = params.bf16(ids.critic1_b);
+        cp.critic3_w = params.bf16(ids.critic3_w);
+        cp.critic3_b = params.bf16(ids.critic3_b);
+        cp.critic_ln = critic_ln;
+        cp.critic_mean = critic_mean;
+        cp.critic_rstd = critic_rstd;
+        cp.critic_h1_pre = critic_h1_pre;
+        cp.critic_h1 = critic_h1;
+        cp.values_f32 = values_f32;
+        cp.idx0 = kMatchToken;
+        cp.idx1 = kSelfSeatToken;
+        kernels::launch_critic_fwd_bf16(cp, batch, save_train, stream);
+        return;
+    }
+    kernels::launch_gather_pair_ln_fwd_bf16(
+        encoded,
+        params.bf16(ids.critic_ln_w),
+        params.bf16(ids.critic_ln_b),
+        critic_ln,
+        critic_mean,
+        critic_rstd,
+        batch,
+        kTokenCount,
+        kMatchToken,
+        kSelfSeatToken,
+        W,
+        stream
+    );
+    cublas.linear_bf16(
+        batch,
+        W,
+        2 * W,
+        critic_ln,
+        params.bf16(ids.critic1_w),
+        params.bf16(ids.critic1_b),
+        critic_h1,
+        (save_train && critic_h1_pre != nullptr) ? GemmEpilogue::GeluAuxBias
+                                                 : GemmEpilogue::GeluBias,
+        save_train ? critic_h1_pre : nullptr,
+        stream
+    );
+    if (cfg.critic_classes == 1) {
+        kernels::launch_dot1_bias_bf16(
+            critic_h1,
+            params.bf16(ids.critic3_w),
+            params.bf16(ids.critic3_b),
+            values_f32,
+            batch,
+            W,
+            stream
+        );
+    } else {
+        kernels::launch_critic_head_c_fwd_bf16(
+            critic_h1,
+            params.bf16(ids.critic3_w),
+            params.bf16(ids.critic3_b),
+            values_f32,
+            batch,
+            W,
+            cfg.critic_classes,
+            stream
+        );
+    }
+}
+
+}  // namespace hydra3::detail

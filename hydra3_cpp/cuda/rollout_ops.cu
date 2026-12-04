@@ -75,7 +75,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
     const std::uint64_t* __restrict__ d_rng_seed,
     const std::uint32_t* __restrict__ d_step_counter,
     bool greedy,
-    int games
+    int games,
+    int critic_classes,
+    float ppo_lambda
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -213,7 +215,25 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
             out_old_logp[dec] = zc - (mx + logf(total_sum));
         }
         if (out_old_value != nullptr && values_f32 != nullptr) {
-            out_old_value[dec] = values_f32[dec];
+            if (critic_classes == 4) {
+                const std::size_t base = static_cast<std::size_t>(dec) * 4U;
+                const float v0 = values_f32[base + 0U];
+                const float v1 = values_f32[base + 1U];
+                const float v2 = values_f32[base + 2U];
+                const float v3 = values_f32[base + 3U];
+                const float mx_v = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                const float e0 = expf(v0 - mx_v);
+                const float e1 = expf(v1 - mx_v);
+                const float e2 = expf(v2 - mx_v);
+                const float e3 = expf(v3 - mx_v);
+                const float inv_sv = 1.0f / (e0 + e1 + e2 + e3);
+                const float p0 = e0 * inv_sv;
+                const float p1 = e1 * inv_sv;
+                const float p3 = e3 * inv_sv;
+                out_old_value[dec] = (6.0f * p0 + 3.0f * p1 - ppo_lambda * p3) * (1.0f / 6.0f);
+            } else {
+                out_old_value[dec] = values_f32[dec];
+            }
         }
     }
 }
@@ -268,10 +288,17 @@ __global__ void copy_turn_decisions_to_archive_kernel(
         }
     }
     if (threadIdx.x == 0) {
+        const std::uint16_t out_slot = static_cast<std::uint16_t>(src.slot[b] + dst.slot_offset);
         dst.offsets[dst_dec] = act_base + src.offsets[b];
         dst.legal_count[dst_dec] = src.legal_count[b];
-        dst.slot[dst_dec] = src.slot[b];
+        dst.slot[dst_dec] = out_slot;
         dst.seat[dst_dec] = src.seat[b];
+        if (dst.prev_dec != nullptr && dst.d_traj_head != nullptr) {
+            const std::uint32_t traj_id =
+                static_cast<std::uint32_t>(out_slot) * 4U + static_cast<std::uint32_t>(src.seat[b]);
+            dst.prev_dec[dst_dec] = dst.d_traj_head[traj_id];
+            dst.d_traj_head[traj_id] = static_cast<std::int32_t>(dst_dec);
+        }
         if (dst.round_id != nullptr && src.round_id != nullptr) {
             dst.round_id[dst_dec] = src.round_id[b];
         }
@@ -470,7 +497,9 @@ void launch_ragged_sample_or_argmax_f32(
     std::uint32_t* d_step_counter,
     bool greedy,
     int games,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int critic_classes,
+    float ppo_lambda
 ) {
     if (games <= 0) {
         return;
@@ -492,7 +521,9 @@ void launch_ragged_sample_or_argmax_f32(
         d_rng_seed,
         d_step_counter,
         greedy,
-        games
+        games,
+        critic_classes,
+        ppo_lambda
     );
     if (d_step_counter != nullptr) {
         increment_u32_kernel<<<1, 1, 0, stream>>>(d_step_counter);

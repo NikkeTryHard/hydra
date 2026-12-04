@@ -141,6 +141,16 @@ public:
         return val;
     }
 
+    [[nodiscard]] bool parse_bool() {
+        if (consume_literal("true")) {
+            return true;
+        }
+        if (consume_literal("false")) {
+            return false;
+        }
+        throw std::runtime_error("expected boolean in metadata JSON");
+    }
+
     void skip_value() {
         std::vector<char> stack;
         for (;;) {
@@ -211,6 +221,12 @@ ModelConfig parse_model_config_json(std::string_view json) {
                 cfg.heads = static_cast<int>(r.parse_u64());
             } else if (key == "ff") {
                 cfg.ff = static_cast<int>(r.parse_u64());
+            } else if (key == "critic_classes") {
+                cfg.critic_classes = static_cast<int>(r.parse_u64());
+            } else if (key == "gated_attn") {
+                cfg.gated_attn = r.parse_bool();
+            } else if (key == "attn_res") {
+                cfg.attn_res = r.parse_bool();
             } else if (key == "scorer") {
                 const std::string sc = r.parse_string();
                 if (sc == "edit") {
@@ -369,14 +385,17 @@ bool is_embedding_param(std::string_view name) noexcept {
 
 bool is_zero_param(std::string_view name) noexcept {
     return name == "encoder.roles.match" || name == "scorer.descriptor.null_seat" ||
-        name == "scorer.descriptor.null_tile";
+        name == "scorer.descriptor.null_tile" || name == "encoder.attn_res.query";
 }
 
 std::string format_config_json(const ModelConfig& cfg) {
     return std::format(
-        R"({{"depth":{},"ff":{},"heads":{},"scorer":"{}","width":{}}})",
+        R"({{"attn_res":{},"critic_classes":{},"depth":{},"ff":{},"gated_attn":{},"heads":{},"scorer":"{}","width":{}}})",
+        cfg.attn_res ? "true" : "false",
+        cfg.critic_classes,
         cfg.depth,
         cfg.ff,
+        cfg.gated_attn ? "true" : "false",
         cfg.heads,
         cfg.scorer_name(),
         cfg.width
@@ -423,6 +442,8 @@ void init_policy_seeded(PolicyParams& params, std::uint64_t seed, cudaStream_t s
             for (std::size_t i = 0U; i < spec.numel; ++i) {
                 dst[i] = dist(rng);
             }
+        } else if (spec.name.ends_with(".attention_gate.bias")) {
+            std::fill_n(dst, spec.numel, 1.0F);
         } else if (spec.shape.size() == 1U && spec.name.ends_with(".bias")) {
             const float bound = 1.0F / std::sqrt(static_cast<float>(last_linear_fan_in));
             std::uniform_real_distribution<float> dist(-bound, bound);
@@ -575,7 +596,8 @@ void load_checkpoint_v2(
     const ModelConfig& pc = params.config();
     if (meta.config.width != pc.width || meta.config.depth != pc.depth ||
         meta.config.heads != pc.heads || meta.config.ff != pc.ff ||
-        meta.config.scorer != pc.scorer) {
+        meta.config.scorer != pc.scorer || meta.config.critic_classes != pc.critic_classes ||
+        meta.config.gated_attn != pc.gated_attn || meta.config.attn_res != pc.attn_res) {
         throw std::runtime_error("checkpoint ModelConfig does not match destination PolicyParams");
     }
 

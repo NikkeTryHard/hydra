@@ -23,6 +23,9 @@ struct OptimizerConfig {
     float eps = 1e-8f;
     float weight_decay = 1e-2f;
     float max_grad_norm = 1.0f;
+    float min_lr = 0.0f;
+    std::uint32_t warmup_steps = 0U;
+    std::uint32_t total_steps = 0U;  // 0 => constant lr (legacy behavior)
 };
 
 struct PpoConfig {
@@ -30,6 +33,14 @@ struct PpoConfig {
     float value_coef = 0.5f;
     float entropy_coef = 0.01f;
     bool bc_mode = false;
+    bool train_value_in_bc = false;
+    bool critic_only = false;  // Frozen-actor critic warmup (Three Regimes O2O, 2510.01460)
+    bool chord_parabolic = false;  // CHORD parabolic 4*p*(1-p) BC weighting (2508.11408)
+    float ppo_lambda = 12.0F;
+
+    [[nodiscard]] bool run_critic() const noexcept {
+        return critic_only || !bc_mode || (train_value_in_bc && value_coef > 0.0f);
+    }
 };
 
 struct TrainStepMetrics {
@@ -206,6 +217,18 @@ public:
     std::uint8_t* fp8_grad_res = nullptr;
     kernels::Fp8DelayedScaleState fp8_scales{};
 
+    // v7 G1 gate & Block AttnRes state/scratch (allocated only when enabled in cfg).
+    std::vector<float*> attn_gate_probs;  // L x [B*39, H]
+    float* attn_gate_dz = nullptr;  // [B*39, H]
+    std::array<__nv_bfloat16*, 5> res_summaries{};  // [B*39, W] each
+    std::vector<__nv_bfloat16*> res_partial;  // L x [B*39, W] (tail aliases res_summaries[s+1])
+    std::vector<float*> res_alpha;  // (L+1) x [B*39, 5]
+    std::vector<float*> res_rms_inv;  // (L+1) x [B*39, 5]
+    std::array<float*, 5> d_res_summaries{};  // [B*39, W] FP32
+    float* d_res_partial = nullptr;  // [B*39, W] FP32
+    std::array<__nv_bfloat16*, 5> d_res_summaries_bf16{};  // [B*39, W] BF16
+    __nv_bfloat16* d_lnff_tmp = nullptr;  // [B*39, W] BF16
+
     // Contiguous hot recurring backward buffers for hardware L2 persistence pinning.
     void* l2_persist_base = nullptr;
     std::size_t l2_persist_bytes = 0U;
@@ -240,6 +263,9 @@ public:
     float* fd_res = nullptr;
     float* fd_branch = nullptr;
     float* fd_aux = nullptr;
+    std::array<float*, 5> fres_summaries{};
+    std::vector<float*> fres_partial;
+    float* fd_lnff_tmp = nullptr;
 
 private:
     int max_batch_ = 0;
@@ -295,7 +321,10 @@ public:
         int batch,
         int cand_rows,
         const PpoConfig& ppo_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const float* precomputed_adv = nullptr,
+        const float* actor_weight = nullptr,
+        const float* critic_weight = nullptr
     );
 
     // Run the exact FP32 forward pass, the PPO or behaviour-cloning loss, and the
@@ -315,7 +344,10 @@ public:
         int batch,
         int cand_rows,
         const PpoConfig& ppo_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const float* precomputed_adv = nullptr,
+        const float* actor_weight = nullptr,
+        const float* critic_weight = nullptr
     );
 
     // Two-kernel zero-sync gradient norm and vectorized AdamW, followed by the BF16
@@ -324,14 +356,16 @@ public:
         PolicyParams& params,
         PolicyOptimState& optim,
         const OptimizerConfig& opt_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool critic_only = false
     );
 
     void step_optimizer_fp32(
         PolicyParams& params,
         PolicyOptimState& optim,
         const OptimizerConfig& opt_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool critic_only = false
     );
 
     [[nodiscard]] static TrainStepMetrics download_metrics(
@@ -358,7 +392,10 @@ private:
         int batch,
         int cand_rows,
         const PpoConfig& ppo_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const float* precomputed_adv = nullptr,
+        const float* actor_weight = nullptr,
+        const float* critic_weight = nullptr
     );
 
     void backward_bf16_impl(
@@ -389,7 +426,10 @@ private:
         int batch,
         int cand_rows,
         const PpoConfig& ppo_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const float* precomputed_adv = nullptr,
+        const float* actor_weight = nullptr,
+        const float* critic_weight = nullptr
     );
 
     void backward_fp32_impl(
@@ -505,8 +545,18 @@ private:
     const void* cap_params_ = nullptr;
     const void* cap_perm_ = nullptr;
     float cap_lr_ = -1.0f;
+    float cap_min_lr_ = 0.0f;
+    std::uint32_t cap_warmup_ = 0U;
+    std::uint32_t cap_total_steps_ = 0U;
     bool cap_bc_ = false;
+    bool cap_run_critic_ = false;
+    bool cap_critic_only_ = false;
+    bool cap_chord_ = false;
     bool cap_fp8_ = false;
+    bool cap_has_adv_ = false;
+    bool cap_has_aw_ = false;
+    bool cap_has_cw_ = false;
+    float cap_lambda_ = 0.0F;
 };
 
 }  // namespace hydra3

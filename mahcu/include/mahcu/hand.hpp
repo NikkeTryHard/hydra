@@ -568,7 +568,8 @@ MAHCU_HD inline bool hand_can_closed_kan_after_riichi(
     int tile,
     const bool* original_can_win
 ) {
-    if (!hand_can_closed_kan(hand37, tile)) {
+    if (tile < 0 || tile >= kTileTypes || original_can_win[tile] ||
+        !hand_can_closed_kan(hand37, tile)) {
         return false;
     }
     i8 after[kTileTypesWithRed];

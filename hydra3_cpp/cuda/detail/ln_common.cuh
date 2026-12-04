@@ -263,4 +263,69 @@ void launch_ln_bwd_bf16_d128_2stage(
     float* partial_buf
 );
 
+void launch_ln_fwd_bf16_to_fp8_wide(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gamma,
+    const __nv_bfloat16* beta,
+    std::uint8_t* y_fp8,
+    float* mean_out,
+    float* rstd_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int rows,
+    int width,
+    cudaStream_t stream
+);
+
+void launch_add_ln_fwd_bf16_to_fp8_wide(
+    const __nv_bfloat16* res,
+    const __nv_bfloat16* branch,
+    const __nv_bfloat16* branch_bias,
+    __nv_bfloat16* res_out,
+    const __nv_bfloat16* gamma,
+    const __nv_bfloat16* beta,
+    std::uint8_t* ln_out_fp8,
+    float* mean_out,
+    float* rstd_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int rows,
+    int width,
+    cudaStream_t stream
+);
+
+void launch_ln_bwd_bf16_to_fp8_wide(
+    const __nv_bfloat16* dy,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gamma,
+    const float* mean,
+    const float* rstd,
+    __nv_bfloat16* dx,
+    float* dgamma_f32,
+    float* dbeta_f32,
+    std::uint8_t* dx_fp8_e5m2,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int rows,
+    int width,
+    bool add_dx,
+    cudaStream_t stream
+);
+
+bool try_launch_ln_bwd_bf16_wide(
+    const __nv_bfloat16* dy,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gamma,
+    const float* mean,
+    const float* rstd,
+    __nv_bfloat16* dx,
+    float* dgamma_f32,
+    float* dbeta_f32,
+    int rows,
+    int width,
+    bool add_dx,
+    float* dx_bias_grad_f32,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::kernels::detail

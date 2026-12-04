@@ -170,7 +170,8 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
               )
             : 0U;
         const std::size_t o_ln_part = p.reserve<float>(
-            3U * static_cast<std::size_t>(kernels::kLnBwdMaxPartialBlocks) * 128U,
+            3U * static_cast<std::size_t>(kernels::kLnBwdMaxPartialBlocks) *
+                std::max<std::size_t>(W, 128U),
             256U
         );
         const std::size_t o_fp8_gr = enable_fp8 ? p.reserve<std::uint8_t>(bs_elems, 256U) : 0U;
@@ -203,9 +204,11 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         const std::size_t o_cm = p.reserve<float>(B);
         const std::size_t o_cr = p.reserve<float>(B);
         const std::size_t o_log = p.reserve<float>(N);
-        const std::size_t o_val = p.reserve<float>(B);
+        const std::size_t o_val =
+            p.reserve<float>(B * static_cast<std::size_t>(cfg.critic_classes));
         const std::size_t o_dlog = p.reserve<float>(N);
-        const std::size_t o_dval = p.reserve<float>(B);
+        const std::size_t o_dval =
+            p.reserve<float>(B * static_cast<std::size_t>(cfg.critic_classes));
         const std::size_t o_met = p.reserve<float>(6U);
         const std::size_t o_act = p.reserve<std::uint32_t>(1U);
 
@@ -240,6 +243,53 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                 64U
             );
             o_fp8_cur = p.reserve<std::uint32_t>(1U, 64U);
+        }
+
+        std::vector<std::size_t> o_ao_fp8;
+        if (enable_fp8 && cfg.gated_attn) {
+            o_ao_fp8.resize(L);
+            for (std::size_t l = 0; l < L; ++l) {
+                o_ao_fp8[l] = p.reserve<std::uint8_t>(bs_elems, 64U);
+            }
+        }
+        std::vector<std::size_t> o_gate_p;
+        std::size_t o_gate_dz = 0U;
+        if (cfg.gated_attn) {
+            o_gate_p.resize(L);
+            for (std::size_t l = 0; l < L; ++l) {
+                o_gate_p[l] = p.reserve<float>(B * S * H, 64U);
+            }
+            o_gate_dz = p.reserve<float>(B * S * H, 64U);
+        }
+        std::array<std::size_t, 5> o_rsum{};
+        std::vector<std::size_t> o_rpart;
+        std::vector<std::size_t> o_ralpha, o_rrms;
+        std::array<std::size_t, 5> o_drsum_bf16{};
+        std::size_t o_dlnfft = 0U;
+        const int r_segs = cfg.attn_res_segments();
+        const int r_seglen = cfg.attn_res_seg_len();
+        if (cfg.attn_res) {
+            for (std::size_t i = 0; i < 5U; ++i) {
+                o_rsum[i] = p.reserve<__nv_bfloat16>(bs_elems, 64U);
+            }
+            o_rpart.resize(L);
+            for (int l = 0; l < cfg.depth; ++l) {
+                const bool seg_end = ((l + 1) % r_seglen == 0) || (l == cfg.depth - 1);
+                const int s = l / r_seglen;
+                o_rpart[static_cast<std::size_t>(l)] = seg_end
+                    ? o_rsum[static_cast<std::size_t>(s + 1)]
+                    : p.reserve<__nv_bfloat16>(bs_elems, 64U);
+            }
+            o_ralpha.resize(L + 1U);
+            o_rrms.resize(L + 1U);
+            for (std::size_t l = 0; l <= L; ++l) {
+                o_ralpha[l] = p.reserve<float>(B * S * 5U, 64U);
+                o_rrms[l] = p.reserve<float>(B * S * 5U, 64U);
+            }
+            for (int s = 0; s <= r_segs; ++s) {
+                o_drsum_bf16[static_cast<std::size_t>(s)] = p.reserve<__nv_bfloat16>(bs_elems, 64U);
+            }
+            o_dlnfft = p.reserve<__nv_bfloat16>(bs_elems, 64U);
         }
 
         bf16_arena_.allocate(p.total_bytes(256U));
@@ -355,7 +405,8 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                 ln_attn_fp8[l] = reinterpret_cast<std::uint8_t*>(ln_attn_out[l]);
                 qkv_fp8[l] = reinterpret_cast<std::uint8_t*>(qkv_saved[l]);
                 ln_ff_fp8[l] = reinterpret_cast<std::uint8_t*>(ln_ff_out[l]);
-                attn_o_fp8[l] = reinterpret_cast<std::uint8_t*>(attn_o[l]);
+                attn_o_fp8[l] = cfg.gated_attn ? bf16_arena_.at<std::uint8_t>(o_ao_fp8[l])
+                                               : reinterpret_cast<std::uint8_t*>(attn_o[l]);
                 ff0_act_fp8[l] = reinterpret_cast<std::uint8_t*>(ff0_act[l]);
                 ff0_pre_i8[l] = reinterpret_cast<std::int8_t*>(ff0_pre[l]);
             }
@@ -371,6 +422,33 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
             fp8_scales.num_e4m3 = 5 * cfg.depth + 5;
             fp8_scales.total_slots = 9 * cfg.depth + 10;
             kernels::launch_fp8_init_delayed_scales(fp8_scales, nullptr);
+        }
+        if (cfg.gated_attn) {
+            attn_gate_probs.resize(L);
+            for (std::size_t l = 0; l < L; ++l) {
+                attn_gate_probs[l] = bf16_arena_.at<float>(o_gate_p[l]);
+            }
+            attn_gate_dz = bf16_arena_.at<float>(o_gate_dz);
+        }
+        if (cfg.attn_res) {
+            for (std::size_t i = 0; i < 5U; ++i) {
+                res_summaries[i] = bf16_arena_.at<__nv_bfloat16>(o_rsum[i]);
+            }
+            res_partial.resize(L);
+            for (std::size_t l = 0; l < L; ++l) {
+                res_partial[l] = bf16_arena_.at<__nv_bfloat16>(o_rpart[l]);
+            }
+            res_alpha.resize(L + 1U);
+            res_rms_inv.resize(L + 1U);
+            for (std::size_t l = 0; l <= L; ++l) {
+                res_alpha[l] = bf16_arena_.at<float>(o_ralpha[l]);
+                res_rms_inv[l] = bf16_arena_.at<float>(o_rrms[l]);
+            }
+            for (int s = 0; s <= r_segs; ++s) {
+                d_res_summaries_bf16[static_cast<std::size_t>(s)] =
+                    bf16_arena_.at<__nv_bfloat16>(o_drsum_bf16[static_cast<std::size_t>(s)]);
+            }
+            d_lnff_tmp = bf16_arena_.at<__nv_bfloat16>(o_dlnfft);
         }
     }
 
@@ -408,6 +486,30 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         const std::size_t o_dr = p.reserve<float>(res_elems);
         const std::size_t o_db = p.reserve<float>(res_elems);
         const std::size_t o_da = p.reserve<float>(aux_elems);
+        std::array<std::size_t, 5> o_frsum{};
+        std::vector<std::size_t> o_frpart;
+        std::array<std::size_t, 5> o_drsum{};
+        std::size_t o_drpart = 0U;
+        std::size_t o_fdlnfft = 0U;
+        const int r_segs = cfg.attn_res_segments();
+        const int r_seglen = cfg.attn_res_seg_len();
+        if (cfg.attn_res) {
+            for (std::size_t i = 0; i < 5U; ++i) {
+                o_frsum[i] = p.reserve<float>(bs_elems);
+            }
+            o_frpart.resize(L);
+            for (int l = 0; l < cfg.depth; ++l) {
+                const bool seg_end = ((l + 1) % r_seglen == 0) || (l == cfg.depth - 1);
+                const int s = l / r_seglen;
+                o_frpart[static_cast<std::size_t>(l)] =
+                    seg_end ? o_frsum[static_cast<std::size_t>(s + 1)] : p.reserve<float>(bs_elems);
+            }
+            for (int s = 0; s <= r_segs; ++s) {
+                o_drsum[static_cast<std::size_t>(s)] = p.reserve<float>(bs_elems);
+            }
+            o_drpart = p.reserve<float>(bs_elems);
+            o_fdlnfft = p.reserve<float>(bs_elems);
+        }
 
         fp32_arena_.allocate(p.total_bytes(256U));
         fp32_arena_.zero_async(nullptr);
@@ -444,6 +546,21 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         fd_res = fp32_arena_.at<float>(o_dr);
         fd_branch = fp32_arena_.at<float>(o_db);
         fd_aux = fp32_arena_.at<float>(o_da);
+        if (cfg.attn_res) {
+            for (std::size_t i = 0; i < 5U; ++i) {
+                fres_summaries[i] = fp32_arena_.at<float>(o_frsum[i]);
+            }
+            fres_partial.resize(L);
+            for (std::size_t l = 0; l < L; ++l) {
+                fres_partial[l] = fp32_arena_.at<float>(o_frpart[l]);
+            }
+            for (int s = 0; s <= r_segs; ++s) {
+                d_res_summaries[static_cast<std::size_t>(s)] =
+                    fp32_arena_.at<float>(o_drsum[static_cast<std::size_t>(s)]);
+            }
+            d_res_partial = fp32_arena_.at<float>(o_drpart);
+            fd_lnff_tmp = fp32_arena_.at<float>(o_fdlnfft);
+        }
     }
 }
 
@@ -489,7 +606,8 @@ void PolicyTrainer::prepare_bf16(
 ) {
     const int W = cfg.width;
     const int F = cfg.ff;
-    const bool run_fp8 = use_fp8_ && (W == 128) && ((batch % 16) == 0) && ((F % 16) == 0);
+    (void)bc_mode;
+    const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
     const int enc_chunks = (batch >= 768 && (batch % 32) == 0) ? 2 : 1;
     const int bs_enc = (batch / enc_chunks) * kTokenCount;
     const int tile_cols = (cfg.scorer == ScorerKind::Edit) ? (3 * W) : (2 * W);
@@ -560,15 +678,15 @@ void PolicyTrainer::prepare_bf16(
 
     // Forward GEMMs (encoder uses L2-resident bs_enc chunks; qkv_b is fused into
     // attn_fwd/attn_bwd so qkv uses the faster Default epilogue).
-    if (W == 128) {
+    if (W == 128 && !cfg.attn_res) {
         kernels::prepare_embed_ln_kernels();
     } else {
         prep_fwd(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);
     }
     if (run_fp8) {
-        const bool run_qkv_fp8 = (cfg.heads == 4) && (cfg.head_dim() == 32);
+        const bool run_qkv_fp8 = (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
         const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-            kernels::mxfp8_fused_gemm_available();
+            !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
         if (run_mxfp8_fused) {
             kernels::prepare_mxfp8_gemm_kernels();
         } else {
@@ -610,7 +728,8 @@ void PolicyTrainer::prepare_bf16(
     prep_fwd(batch, W, 2 * W, GemmEpilogue::Bias);
     if (W == 128) {
         kernels::prepare_scorer_mlp_kernels();
-    } else if (!bc_mode) {
+    }
+    if (W != 128 || cfg.critic_classes > 1) {
         prep_fwd(batch, W, 2 * W, GemmEpilogue::GeluAuxBias);
     }
     if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
@@ -623,7 +742,8 @@ void PolicyTrainer::prepare_bf16(
     // Backward dX GEMMs
     if (run_fp8) {
         const bool run_mxfp8_fused = (cfg.heads == 4) && (cfg.head_dim() == 32) && (W == 128) &&
-            (F > 0) && ((F % 128) == 0) && kernels::mxfp8_fused_gemm_available();
+            (F > 0) && ((F % 128) == 0) && !cfg.gated_attn && !cfg.attn_res &&
+            kernels::mxfp8_fused_gemm_available();
         if (!run_mxfp8_fused) {
             prep_fp8_dx(bs_enc, W, F);
             prep_fp8_dx(bs_enc, W, W);
@@ -657,7 +777,8 @@ void PolicyTrainer::prepare_bf16(
     prep_dw(bs_enc, W, kTokenWidth, true);
     if (run_fp8) {
         const bool run_mxfp8_fused = (cfg.heads == 4) && (cfg.head_dim() == 32) && (W == 128) &&
-            (F > 0) && ((F % 128) == 0) && kernels::mxfp8_fused_gemm_available();
+            (F > 0) && ((F % 128) == 0) && !cfg.gated_attn && !cfg.attn_res &&
+            kernels::mxfp8_fused_gemm_available();
         if (!run_mxfp8_fused) {
             prep_fp8_dw(bs_enc, 3 * W, W, true);
             prep_fp8_dw(bs_enc, W, W, true);
@@ -677,9 +798,9 @@ void PolicyTrainer::prepare_bf16(
     if (W != 128) {
         prep_dw(batch * kSeatTokens, W, W, false);
         prep_dw(batch, W, 2 * W, false);
-        if (!bc_mode) {
-            prep_dw(batch, W, 2 * W, true);
-        }
+    }
+    if (W != 128 || cfg.critic_classes > 1) {
+        prep_dw(batch, W, 2 * W, true);
     }
     if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
         prep_dw(cand_rows, W, W, true);

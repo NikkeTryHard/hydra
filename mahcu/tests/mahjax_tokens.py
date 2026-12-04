@@ -255,8 +255,11 @@ def _select_public_min4_and_counts(
     return jnp.where(valid, idxs, 0), valid, out[8], out[9]
 
 
-def _rank_of(scores: jax.Array) -> jax.Array:
-    better = (scores[None, :] > scores[:, None]).sum(axis=1)
+def _rank_of(scores: jax.Array, init_wind: jax.Array) -> jax.Array:
+    better = (
+        (scores[None, :] > scores[:, None])
+        | ((scores[None, :] == scores[:, None]) & (init_wind[None, :] < init_wind[:, None]))
+    ).sum(axis=1)
     return better.astype(jnp.int32) + 1
 
 
@@ -342,6 +345,11 @@ def actor_tokens(state) -> jax.Array:
     river_face = _to_tile_type(river_tile)
     river_red = (~river_empty) & (river_tile >= TILE_FACES)
     river_open = (~river_empty) & ~river_gray
+    riichi_tile_present = (
+        (river_riichi & (river_face >= 0) & (river_face < TILE_FACES))[..., None]
+        & (river_face[..., None] == tiles)
+    ).any(axis=(0, 1))
+    riichi_called = (river_riichi & river_gray).any(axis=1)
 
     # ---- public action history ------------------------------------------
     history = round_state.action_history.astype(jnp.int32)
@@ -503,10 +511,9 @@ def actor_tokens(state) -> jax.Array:
     meld_contains_red = (
         meld_target_red | (meld_action == _ACTION_PON_RED) | red_chi | (meld_kan & is_five)
     )
-    red_face = jnp.where(meld_chi, meld_low + 1, meld_target)
     red_slot = jnp.where(
         meld_chi[..., None],
-        meld_face == red_face[..., None],
+        (meld_face == 4) | (meld_face == 13) | (meld_face == 22),
         jnp.where(
             meld_ankan[..., None],
             meld_tile_slot == 0,
@@ -662,7 +669,7 @@ def actor_tokens(state) -> jax.Array:
             tile_head,
             indicator_columns,
             record_fields.reshape(TILE_FACES, -1),
-            jnp.zeros((TILE_FACES, 1), dtype=jnp.float32),
+            riichi_tile_present[:, None].astype(jnp.float32),
         ),
         axis=1,
     )
@@ -671,10 +678,11 @@ def actor_tokens(state) -> jax.Array:
     relative_seats = jnp.arange(4, dtype=jnp.int32)
     absolute_seats = jnp.mod(actor + relative_seats, 4)
     seat_wind = round_state.seat_wind.astype(jnp.int32)
+    init_wind = round_state.init_wind.astype(jnp.int32)
     dealer = round_state.dealer.astype(jnp.int32)
     round_index = round_state.round.astype(jnp.int32)
     round_wind = round_index // 4
-    rank = _rank_of(scores)
+    rank = _rank_of(scores, init_wind)
 
     is_call_history = hist_is_chi | hist_is_pon | hist_is_open_kan | hist_is_self_kan
     player_match = hist_player[:, None] == player_ids[None, :]
@@ -718,18 +726,19 @@ def actor_tokens(state) -> jax.Array:
             position(last_discard_raw),
             position(last_call_raw),
             position(riichi_declared_raw),
-            jnp.zeros((4,), dtype=jnp.float32),
+            init_wind[absolute_seats].astype(jnp.float32) / 3.0,
             (state.current_player == absolute_seats).astype(jnp.float32),
             jnp.where(is_self_seat, furiten_ordinal.astype(jnp.float32) / 3.0, 0.0),
             jnp.where(is_self_seat, active & legal[_ACTION_TSUMO], False).astype(jnp.float32),
             jnp.where(is_self_seat, active & legal[_ACTION_RIICHI], False).astype(jnp.float32),
             jnp.mod(dealer - absolute_seats, 4).astype(jnp.float32) / 3.0,
             jnp.mod(seat_wind[absolute_seats] - round_wind, 4).astype(jnp.float32) / 3.0,
+            riichi_called[absolute_seats].astype(jnp.float32),
         ),
         axis=1,
     )
     seat_block = jnp.concatenate(
-        (seat_cols, jnp.zeros((4, TOKEN_WIDTH - 20), dtype=jnp.float32)), axis=1
+        (seat_cols, jnp.zeros((4, TOKEN_WIDTH - 21), dtype=jnp.float32)), axis=1
     )
 
     # ---- match row -------------------------------------------------------

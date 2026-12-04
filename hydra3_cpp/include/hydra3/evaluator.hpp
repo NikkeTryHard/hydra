@@ -11,17 +11,37 @@
 namespace hydra3 {
 
 struct EvalResult {
-    int wall_blocks = 0;
-    int completed_hanchan = 0;
     double candidate_mean_rank = 0.0;
-    std::array<double, 4> rank_by_focal_seat{};
-    std::array<int, 4> placements_first_to_fourth{};
     double rank_delta = 0.0;  // (4 * mean_rank - 10) / 3; negative means candidate is stronger
-    bool has_ci = false;
     double ci_low = 0.0;
     double ci_high = 0.0;
+    double d_star_phoenix = 0.0;
+    double d_star_ci_low = 0.0;
+    double d_star_ci_high = 0.0;
+    double delta_pt_7d = 0.0;
+    double delta_pt_9d = 0.0;
+    double delta_pt_10d = 0.0;
+    double pt10_ci_low = 0.0;
+    double pt10_ci_high = 0.0;
     double elapsed_ms = 0.0;
+    std::array<double, 4> rank_by_focal_seat{};
+    int wall_blocks = 0;
+    int completed_hanchan = 0;
+    int p4_zero_replicates = 0;
+    std::array<int, 4> placements_first_to_fourth{};
+    bool has_ci = false;
+    bool has_d_star = false;
+    bool has_d_star_ci = false;
+    bool has_pt10_ci = false;
 };
+
+// Compute Tenhou Phoenix Stable Rank D* = (6*p1 + 3*p2)/p4 - 2, rank-pt rates
+// for 7d/9d/10d Phoenix rooms, and 2000-draw seeded wall-block bootstrap 95% CIs.
+void populate_phoenix_metrics(
+    EvalResult& res,
+    const std::vector<std::array<int, 4>>& block_placements,
+    std::uint64_t seed
+);
 
 // Exact bootstrap 95% confidence interval for the mean block contrast, with no
 // random sampling. The rank-sum lattice has 13 atoms, S in {4..16}, and the

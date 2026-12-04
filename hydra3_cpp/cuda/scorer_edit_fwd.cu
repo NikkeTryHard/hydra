@@ -313,7 +313,8 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
     int width
 ) {
     const int b = static_cast<int>(blockIdx.x);
-    const int col = static_cast<int>(threadIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * 256 + tid;
     const int lc = static_cast<int>(legal_count[b]);
     if (lc <= 0) {
         return;
@@ -324,16 +325,19 @@ __global__ void __launch_bounds__(256) fused_desc_edit_fwd_kernel(
     __shared__ float s_own_red[kIsEdit ? kTileFaces : 1];
 
     if constexpr (kIsEdit) {
-        if (col < kTileFaces) {
+        if (tid < kTileFaces) {
             const std::size_t tok_base =
                 (static_cast<std::size_t>(b) * static_cast<std::size_t>(kTokenCount) +
-                 static_cast<std::size_t>(col)) *
+                 static_cast<std::size_t>(tid)) *
                 static_cast<std::size_t>(kTokenWidth);
-            s_own_cnt[col] =
+            s_own_cnt[tid] =
                 fminf(fmaxf(to_f32(tokens[tok_base + 0U]), 0.0f), static_cast<float>(kMaxOwnCount));
-            s_own_red[col] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
+            s_own_red[tid] = fminf(fmaxf(to_f32(tokens[tok_base + 1U]), 0.0f), 1.0f);
         }
         __syncthreads();
+    }
+    if (col >= width) {
+        return;
     }
 
     const float g_val = to_f32(
@@ -623,50 +627,53 @@ void launch_fused_desc_edit_fwd_bf16(
         }
         return;
     }
+    const dim3 grid(
+        static_cast<unsigned int>(batch),
+        (static_cast<unsigned int>(width) + 255U) / 256U
+    );
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
     if (is_edit) {
-        fused_desc_edit_fwd_kernel<__nv_bfloat16, true>
-            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_bf16,
-                kind_table,
-                seat_proj,
-                null_seat_proj,
-                tile_all,
-                null_prim,
-                global_term,
-                w_scal_t,
-                w_count,
-                w_red,
-                b_edit,
-                desc_pre_out,
-                desc_hidden_out,
-                delta_hidden_out,
-                width
-            );
+        fused_desc_edit_fwd_kernel<__nv_bfloat16, true><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_bf16,
+            kind_table,
+            seat_proj,
+            null_seat_proj,
+            tile_all,
+            null_prim,
+            global_term,
+            w_scal_t,
+            w_count,
+            w_red,
+            b_edit,
+            desc_pre_out,
+            desc_hidden_out,
+            delta_hidden_out,
+            width
+        );
     } else {
-        fused_desc_edit_fwd_kernel<__nv_bfloat16, false>
-            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_bf16,
-                kind_table,
-                seat_proj,
-                null_seat_proj,
-                tile_all,
-                null_prim,
-                global_term,
-                w_scal_t,
-                nullptr,
-                nullptr,
-                nullptr,
-                desc_pre_out,
-                desc_hidden_out,
-                nullptr,
-                width
-            );
+        fused_desc_edit_fwd_kernel<__nv_bfloat16, false><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_bf16,
+            kind_table,
+            seat_proj,
+            null_seat_proj,
+            tile_all,
+            null_prim,
+            global_term,
+            w_scal_t,
+            nullptr,
+            nullptr,
+            nullptr,
+            desc_pre_out,
+            desc_hidden_out,
+            nullptr,
+            width
+        );
     }
 }
 
@@ -696,50 +703,53 @@ void launch_fused_desc_edit_fwd_fp32(
     if (batch <= 0) {
         return;
     }
+    const dim3 grid(
+        static_cast<unsigned int>(batch),
+        (static_cast<unsigned int>(width) + 255U) / 256U
+    );
+    const unsigned int threads = (width > 256) ? 256U : static_cast<unsigned int>(width);
     if (is_edit) {
-        fused_desc_edit_fwd_kernel<float, true>
-            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_fp32,
-                kind_table,
-                seat_proj,
-                null_seat_proj,
-                tile_all,
-                null_prim,
-                global_term,
-                w_scal_t,
-                w_count,
-                w_red,
-                b_edit,
-                desc_pre_out,
-                desc_hidden_out,
-                delta_hidden_out,
-                width
-            );
+        fused_desc_edit_fwd_kernel<float, true><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_fp32,
+            kind_table,
+            seat_proj,
+            null_seat_proj,
+            tile_all,
+            null_prim,
+            global_term,
+            w_scal_t,
+            w_count,
+            w_red,
+            b_edit,
+            desc_pre_out,
+            desc_hidden_out,
+            delta_hidden_out,
+            width
+        );
     } else {
-        fused_desc_edit_fwd_kernel<float, false>
-            <<<static_cast<unsigned int>(batch), static_cast<unsigned int>(width), 0, stream>>>(
-                desc_i8,
-                offsets,
-                legal_count,
-                tokens_fp32,
-                kind_table,
-                seat_proj,
-                null_seat_proj,
-                tile_all,
-                null_prim,
-                global_term,
-                w_scal_t,
-                nullptr,
-                nullptr,
-                nullptr,
-                desc_pre_out,
-                desc_hidden_out,
-                nullptr,
-                width
-            );
+        fused_desc_edit_fwd_kernel<float, false><<<grid, threads, 0, stream>>>(
+            desc_i8,
+            offsets,
+            legal_count,
+            tokens_fp32,
+            kind_table,
+            seat_proj,
+            null_seat_proj,
+            tile_all,
+            null_prim,
+            global_term,
+            w_scal_t,
+            nullptr,
+            nullptr,
+            nullptr,
+            desc_pre_out,
+            desc_hidden_out,
+            nullptr,
+            width
+        );
     }
 }
 

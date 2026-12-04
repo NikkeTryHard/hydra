@@ -56,11 +56,12 @@ inline double exact_gelu_f64(double x) {
     return 0.5 * x * (1.0 + std::erf(x * 0.7071067811865475244));
 }
 
-inline bool check_grad_vec(
+inline bool check_grad_vec_tol(
     const char* name,
     const std::vector<float>& got,
     const std::vector<double>& ref,
-    const std::vector<std::size_t>& indices
+    const std::vector<std::size_t>& indices,
+    double tol
 ) {
     double max_err = 0.0;
     double max_ratio = 0.0;
@@ -82,7 +83,7 @@ inline bool check_grad_vec(
             worst_ref = r;
         }
     }
-    const bool ok = (max_ratio <= kGradTol);
+    const bool ok = (max_ratio <= tol);
     std::printf(
         "  [%s] %-26s checked=%zu max_err=%.2e max_rel=%.2e (idx=%zu got=%.7f fd=%.7f)\n",
         ok ? "PASS" : "FAIL",
@@ -98,6 +99,15 @@ inline bool check_grad_vec(
         ++g_failures;
     }
     return ok;
+}
+
+inline bool check_grad_vec(
+    const char* name,
+    const std::vector<float>& got,
+    const std::vector<double>& ref,
+    const std::vector<std::size_t>& indices
+) {
+    return check_grad_vec_tol(name, got, ref, indices, kGradTol);
 }
 
 inline std::vector<std::size_t> all_indices(std::size_t n) {
@@ -131,6 +141,7 @@ void test_gather_pair_ln_bwd(std::mt19937_64& rng);
 void test_elementwise_and_small_bwd(std::mt19937_64& rng);
 void test_attn_bwd(std::mt19937_64& rng);
 void test_fused_desc_edit_bwd(std::mt19937_64& rng, bool is_edit);
-void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode);
+void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode, bool train_value_in_bc = false);
+void run_v7_gradchecks(std::mt19937_64& rng);
 
 }  // namespace hydra3::test_gc

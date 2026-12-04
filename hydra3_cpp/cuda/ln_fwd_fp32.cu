@@ -111,9 +111,9 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_role_ln_fwd_fp32_kernel(
 }
 
 __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_fp32_kernel(
-    const float* __restrict__ res,
+    const float* res,
     const float* __restrict__ branch,
-    float* __restrict__ res_out,
+    float* res_out,
     const float* __restrict__ gamma,
     const float* __restrict__ beta,
     float* __restrict__ ln_out,
@@ -130,19 +130,22 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_fp32_kernel(
     const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
     const float* rr = res + off;
     const float* br = branch + off;
-    float* ro = res_out + off;
+    float* ro = (res_out != nullptr) ? (res_out + off) : nullptr;
     float* yo = ln_out + off;
     float sum = 0.0f;
     for (int i = lane; i < width; i += 32) {
         const float v = rr[i] + br[i];
-        ro[i] = v;
+        if (ro != nullptr) {
+            ro[i] = v;
+        }
         sum += v;
     }
     const float inv_w = 1.0f / static_cast<float>(width);
     const float mean = warp_sum(sum) * inv_w;
     float var_sum = 0.0f;
     for (int i = lane; i < width; i += 32) {
-        const float d = ro[i] - mean;
+        const float v = (ro != nullptr) ? ro[i] : (rr[i] + br[i]);
+        const float d = v - mean;
         var_sum += d * d;
     }
     const float rstd = rsqrtf(warp_sum(var_sum) * inv_w + kLnEps);
@@ -155,7 +158,8 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_fp32_kernel(
         }
     }
     for (int i = lane; i < width; i += 32) {
-        yo[i] = (ro[i] - mean) * rstd * gamma[i] + beta[i];
+        const float v = (ro != nullptr) ? ro[i] : (rr[i] + br[i]);
+        yo[i] = (v - mean) * rstd * gamma[i] + beta[i];
     }
 }
 

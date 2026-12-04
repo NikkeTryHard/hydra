@@ -1500,6 +1500,141 @@
       "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, graphed FP8 bench, graphed BF16 bench, DwSplitK, PackedArchive)",
       "compute_sanitizer_racecheck": "0 hazards",
       "compute_sanitizer_synccheck": "0 errors"
+    },
+    "hydra3_v7_24m_fp8_phase3_perf": {
+      "config": {
+        "width": 512,
+        "depth": 8,
+        "heads": 8,
+        "ff": 1408,
+        "gated_attn": true,
+        "attn_res": true,
+        "critic_classes": 4,
+        "precision": "fp8",
+        "device": "NVIDIA GeForce RTX 5070 (12227 MiB, sm_120a)"
+      },
+      "nsys_before_vs_after": {
+        "bench_games64_mb256": {
+          "before": {
+            "rollout_dec_per_s": 40351,
+            "learner_dec_per_s": 12494,
+            "e2e_dec_per_s": 9540,
+            "rollout_ms": 1713.97,
+            "learner_ms": 5535.33,
+            "total_ms": 7249.30,
+            "train_ws_mib": 1474.38,
+            "total_gpu_kern_ms": 14213.64
+          },
+          "after": {
+            "rollout_dec_per_s": 51275,
+            "learner_dec_per_s": 16418,
+            "e2e_dec_per_s": 12436,
+            "rollout_ms": 1351.71,
+            "learner_ms": 4221.50,
+            "total_ms": 5573.21,
+            "train_ws_mib": 1406.13,
+            "total_gpu_kern_ms": 11235.49
+          },
+          "speedup": {
+            "rollout_pct": 27.1,
+            "learner_pct": 31.4,
+            "e2e_pct": 30.4,
+            "gpu_kern_ms_pct": -21.0
+          }
+        },
+        "bc_houou2024_2chunks_mb256_w8": {
+          "before": {
+            "elapsed_ms": 6527.08,
+            "dec_per_s": 10041,
+            "total_gpu_kern_ms": 5244.21
+          },
+          "after": {
+            "elapsed_ms": 5142.45,
+            "dec_per_s": 12744,
+            "total_gpu_kern_ms": 4090.59
+          },
+          "speedup": {
+            "dec_per_s_pct": 26.9,
+            "gpu_kern_ms_pct": -22.0
+          }
+        },
+        "ppo_v7_games64_2gens_mb256": {
+          "before": {
+            "gen1_rollout_dec_per_s": 7481,
+            "gen1_learner_dec_per_s": 36118,
+            "gen1_e2e_dec_per_s": 6197,
+            "gen2_rollout_dec_per_s": 10188,
+            "gen2_learner_dec_per_s": 11965,
+            "gen2_e2e_dec_per_s": 5503,
+            "total_gpu_kern_ms": 14587.32
+          },
+          "after": {
+            "gen1_rollout_dec_per_s": 11363,
+            "gen1_learner_dec_per_s": 38393,
+            "gen1_e2e_dec_per_s": 8768,
+            "gen2_rollout_dec_per_s": 15208,
+            "gen2_learner_dec_per_s": 15720,
+            "gen2_e2e_dec_per_s": 7730,
+            "total_gpu_kern_ms": 10193.38
+          },
+          "speedup": {
+            "gen1_rollout_pct": 51.9,
+            "gen1_e2e_pct": 41.5,
+            "gen2_rollout_pct": 49.3,
+            "gen2_learner_pct": 31.4,
+            "gen2_e2e_pct": 40.5,
+            "gpu_kern_ms_pct": -30.1
+          }
+        }
+      },
+      "bare_sweep": {
+        "bench_fp8": [
+          {"games": 64, "mb": 256, "decisions": 68514, "nonfinite_skips": 0, "rollout_dec_per_s": 52572, "learner_dec_per_s": 16537, "e2e_dec_per_s": 12580, "train_ws_mib": 1406.13},
+          {"games": 256, "mb": 256, "decisions": 270395, "nonfinite_skips": 0, "rollout_dec_per_s": 63627, "learner_dec_per_s": 16721, "e2e_dec_per_s": 13241, "train_ws_mib": 1406.13},
+          {"games": 512, "mb": 256, "decisions": 546428, "nonfinite_skips": 0, "rollout_dec_per_s": 55375, "learner_dec_per_s": 16243, "e2e_dec_per_s": 12559, "train_ws_mib": 1406.13},
+          {"games": 512, "mb": 512, "decisions": 545999, "nonfinite_skips": 0, "rollout_dec_per_s": 55296, "learner_dec_per_s": 15931, "e2e_dec_per_s": 12368, "train_ws_mib": 2803.94}
+        ],
+        "bc_houou2024_val2026_262k_dec": [
+          {"mb": 256, "workers": 8, "elapsed_ms": 19782.17, "dec_per_s": 13252, "val_ce": 0.965519, "val_top1": 0.662689, "peak_vram_mib": 5006},
+          {"mb": 256, "workers": 12, "elapsed_ms": 18356.41, "dec_per_s": 14281, "val_ce": 0.950593, "val_top1": 0.671029, "peak_vram_mib": 5007},
+          {"mb": 512, "workers": 8, "elapsed_ms": 18916.60, "dec_per_s": 13858, "val_ce": 0.954329, "val_top1": 0.667308, "peak_vram_mib": 6641},
+          {"mb": 512, "workers": 12, "elapsed_ms": 18885.00, "dec_per_s": 13881, "val_ce": 0.944479, "val_top1": 0.671799, "peak_vram_mib": 6654}
+        ],
+        "recommended_stage1_bc_params": {"minibatch": 256, "workers": 12, "chunk_decisions": 262144}
+      },
+      "stage1_corpus_probe": {
+        "train_dirs": "tenhou-houou-2010..2025 (--tenhou-00a9-only)",
+        "val_dirs": "tenhou-houou-2026 (--tenhou-00a9-only, --val-games 0)",
+        "manifest_path": "~/tmp/stage1-bc/manifest.txt",
+        "total_files": 2505536,
+        "skipped_non_mjai": 10,
+        "dupes_dropped": 0,
+        "val_games": 12188,
+        "train_games": 2493338
+      },
+      "kernel_resource_usage_sm120a_phase3": {
+        "g1_attn_gate_fwd_bf16_vec8_kernel": {"reg": 40, "stack": 0, "shared_bytes": 1184},
+        "g1_attn_gate_bwd_bf16_hd64_kernel": {"reg": 40, "stack": 0, "shared_bytes": 1088},
+        "g1_gate_proj_dx_bf16_vec8_kernel": {"reg": 40, "stack": 0, "shared_bytes": 1152},
+        "g1_gate_proj_dw_bf16_vec_kernel": {"reg": 40, "stack": 0, "shared_bytes": 2048},
+        "ln_bwd_bf16_w_kernel_w512_gate_dx": {"reg": 116, "stack": 0, "shared_bytes": 17472},
+        "ln_bwd_bf16_w_kernel_w512_normff_dual_fp8": {"reg": 128, "stack": 0, "shared_bytes": 13312},
+        "block_attnres_fwd_ln_bf16_w_kernel_w512_k5": {"reg": 117, "stack": 0, "shared_bytes": 2208},
+        "block_attnres_bwd_bf16_w_kernel_w512_k5": {"reg": 168, "stack": 0, "shared_bytes": 10560},
+        "accum_block_delta_bf16_vec8_kernel": {"reg": 41, "stack": 0, "shared_bytes": 0},
+        "bf16_add_inplace_vec8_kernel": {"reg": 24, "stack": 0, "shared_bytes": 0},
+        "bf16_to_fp8_e5m2_bgrad_kernel_w512_fp8_bg": {"reg": 47, "stack": 0, "shared_bytes": 5120}
+      },
+      "verification_gates": {
+        "test_fast_ctest": "29/29 passed in 4.76s",
+        "warnings": "0 host and CUDA warnings (-Werror)",
+        "code_hygiene": "0 files > 900 lines (max 894 lines), clang-format clean",
+        "hydra3_cppcheck": "0 findings",
+        "hydra3_clang_tidy": "0 diagnostics",
+        "cppcheck": "0 findings",
+        "engine_parity": "OK: 7 checkpoints reproduce the pinned trace (23 turns)",
+        "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, hydra3_parity_test --mode v7, hydra3_gtest_v7_rl)"
+      }
     }
   }
 }

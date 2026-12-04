@@ -469,9 +469,12 @@ void test_fused_desc_edit_bwd(std::mt19937_64& rng, bool is_edit) {
     }
 }
 
-// 7. ppo_or_bc_loss_bwd (both PPO and BC)
-void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode) {
-    std::printf("Test 7 (%s): ppo_or_bc_loss_bwd\n", bc_mode ? "BC" : "PPO");
+// 7. ppo_or_bc_loss_bwd (PPO, pure BC, and BC+critic)
+void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode, bool train_value_in_bc) {
+    std::printf(
+        "Test 7 (%s): ppo_or_bc_loss_bwd\n",
+        bc_mode ? (train_value_in_bc ? "BC+critic" : "BC") : "PPO"
+    );
     constexpr int B = 6;
     // Row 0 is forced, with a legal count of one. Rows 1 through 5 are active,
     // with varied advantage and ratio signs, including clipped and unclipped rows.
@@ -525,6 +528,12 @@ void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode) {
                 H -= p * lp;
             }
             if (bc_mode) {
+                if (train_value_in_bc) {
+                    const double diff = v[static_cast<std::size_t>(b)] -
+                        static_cast<double>(tgt_f[static_cast<std::size_t>(b)]);
+                    total +=
+                        static_cast<double>(vcoef) * (0.5 * diff * diff) / static_cast<double>(B);
+                }
                 if (lc > 1 && rows > 0) {
                     total += (-lp_c) / static_cast<double>(rows);
                 }
@@ -578,7 +587,7 @@ void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode) {
 
     hydra3::kernels::launch_ppo_or_bc_loss_bwd(
         a.at<float>(oz),
-        bc_mode ? nullptr : a.at<float>(ov),
+        (!bc_mode || train_value_in_bc) ? a.at<float>(ov) : nullptr,
         a.at<std::uint32_t>(ooff),
         a.at<std::uint8_t>(olc),
         a.at<std::uint8_t>(och),
@@ -641,7 +650,9 @@ int main() {
         hydra3::test_gc::test_fused_desc_edit_bwd(rng, true);
         hydra3::test_gc::test_fused_desc_edit_bwd(rng, false);
         hydra3::test_gc::test_ppo_bc_loss_bwd(rng, false);
-        hydra3::test_gc::test_ppo_bc_loss_bwd(rng, true);
+        hydra3::test_gc::test_ppo_bc_loss_bwd(rng, true, false);
+        hydra3::test_gc::test_ppo_bc_loss_bwd(rng, true, true);
+        hydra3::test_gc::run_v7_gradchecks(rng);
 
         if (hydra3::test_gc::g_failures == 0) {
             std::printf("OK: hydra3_gradcheck passed (0 failures)\n");

@@ -15,7 +15,8 @@ void PolicyTrainer::step_optimizer_bf16(
     PolicyParams& params,
     PolicyOptimState& optim,
     const OptimizerConfig& opt_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool critic_only
 ) {
     kernels::launch_gradnorm_and_adamw_vec4(
         params.fp32_base(),
@@ -34,8 +35,15 @@ void PolicyTrainer::step_optimizer_bf16(
         optim.d_step_nonfinite(),
         optim.d_epoch_nonfinite(),
         optim.d_step_t(),
-        stream
+        stream,
+        opt_cfg.min_lr,
+        opt_cfg.warmup_steps,
+        opt_cfg.total_steps,
+        critic_only ? params.critic_param_offset() : 0U
     );
+    if (critic_only) {
+        return;
+    }
     // Refresh the packed role table and scorer views directly from the updated
     // BF16 base weights.
     const auto& ids = params.ids();
@@ -81,7 +89,8 @@ void PolicyTrainer::step_optimizer_fp32(
     PolicyParams& params,
     PolicyOptimState& optim,
     const OptimizerConfig& opt_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool critic_only
 ) {
     kernels::launch_gradnorm_and_adamw_vec4(
         params.fp32_base(),
@@ -100,8 +109,15 @@ void PolicyTrainer::step_optimizer_fp32(
         optim.d_step_nonfinite(),
         optim.d_epoch_nonfinite(),
         optim.d_step_t(),
-        stream
+        stream,
+        opt_cfg.min_lr,
+        opt_cfg.warmup_steps,
+        opt_cfg.total_steps,
+        critic_only ? params.critic_param_offset() : 0U
     );
+    if (critic_only) {
+        return;
+    }
     params.sync_fp32_derived(stream);
 }
 
@@ -159,6 +175,9 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     const std::size_t o_tgt = p.reserve<float>(B);
     const std::size_t o_olp = p.reserve<float>(B);
     const std::size_t o_oval = p.reserve<float>(B);
+    const std::size_t o_adv = p.reserve<float>(B);
+    const std::size_t o_aw = p.reserve<float>(B);
+    const std::size_t o_cw = p.reserve<float>(B);
     const std::size_t o_cnt = p.reserve<std::uint32_t>(1U);
     const std::size_t o_em = p.reserve<float>(6U);
     const std::size_t o_ea = p.reserve<std::uint64_t>(1U);
@@ -176,6 +195,9 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     mb_dst_.old_logp = mb_arena_.at<float>(o_olp);
     mb_dst_.old_value = mb_arena_.at<float>(o_oval);
     mb_dst_.d_total_cands = mb_arena_.at<std::uint32_t>(o_cnt);
+    mb_dst_.adv = mb_arena_.at<float>(o_adv);
+    mb_dst_.actor_weight = mb_arena_.at<float>(o_aw);
+    mb_dst_.critic_weight = mb_arena_.at<float>(o_cw);
     d_epoch_metrics6_ = mb_arena_.at<float>(o_em);
     d_epoch_actor_rows_ = mb_arena_.at<std::uint64_t>(o_ea);
     ensure_perm_capacity(2U * 1024U * 1024U);
@@ -260,16 +282,20 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
     ensure_perm_capacity(static_cast<std::size_t>(upload_n));
 
     const bool use_tiers = (h_legal_count != nullptr && tier_caps_[0] < cand_cap_);
+    const bool bc_no_critic = !ppo_cfg.run_critic();
     if (num_full_mb > 0) {
-        trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[2], stream, ppo_cfg.bc_mode);
+        trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[2], stream, bc_no_critic);
         if (use_tiers) {
-            trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[0], stream, ppo_cfg.bc_mode);
+            trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[0], stream, bc_no_critic);
             if (tier_caps_[1] != tier_caps_[0] && tier_caps_[1] != tier_caps_[2]) {
-                trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[1], stream, ppo_cfg.bc_mode);
+                trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[1], stream, bc_no_critic);
             }
         }
     }
 
+    const bool has_adv = (archive.adv != nullptr);
+    const bool has_aw = (archive.actor_weight != nullptr);
+    const bool has_cw = (archive.critic_weight != nullptr);
     auto capture_tier = [&](int tier_cands) -> cudaGraphExec_t {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -301,7 +327,10 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             batch_size_,
             tier_cands,
             ppo_cfg,
-            stream
+            stream,
+            has_adv ? mb_dst_.adv : nullptr,
+            has_aw ? mb_dst_.actor_weight : nullptr,
+            has_cw ? mb_dst_.critic_weight : nullptr
         );
         kernels::launch_accum_epoch_metrics(
             ws_.d_metrics6,
@@ -311,7 +340,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             stream,
             d_mb_cursor_
         );
-        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream);
+        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream, ppo_cfg.critic_only);
         cuda_check(cudaStreamEndCapture(stream, &graph), "train_graph end capture");
         detail::apply_l2_persist_window(graph, ws_.l2_persist_base, ws_.l2_persist_bytes);
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "train_graph instantiate");
@@ -320,13 +349,28 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
     };
 
     if (cap_params_ != params.bf16_base() || cap_perm_ != d_perm_ || cap_lr_ != opt_cfg.lr ||
-        cap_bc_ != ppo_cfg.bc_mode || cap_fp8_ != trainer.use_fp8()) {
+        cap_min_lr_ != opt_cfg.min_lr || cap_warmup_ != opt_cfg.warmup_steps ||
+        cap_total_steps_ != opt_cfg.total_steps || cap_bc_ != ppo_cfg.bc_mode ||
+        cap_run_critic_ != ppo_cfg.run_critic() || cap_critic_only_ != ppo_cfg.critic_only ||
+        cap_chord_ != ppo_cfg.chord_parabolic || cap_fp8_ != trainer.use_fp8() ||
+        cap_has_adv_ != has_adv || cap_has_aw_ != has_aw || cap_has_cw_ != has_cw ||
+        cap_lambda_ != ppo_cfg.ppo_lambda) {
         destroy_graphs();
         cap_params_ = params.bf16_base();
         cap_perm_ = d_perm_;
         cap_lr_ = opt_cfg.lr;
+        cap_min_lr_ = opt_cfg.min_lr;
+        cap_warmup_ = opt_cfg.warmup_steps;
+        cap_total_steps_ = opt_cfg.total_steps;
         cap_bc_ = ppo_cfg.bc_mode;
+        cap_run_critic_ = ppo_cfg.run_critic();
+        cap_critic_only_ = ppo_cfg.critic_only;
+        cap_chord_ = ppo_cfg.chord_parabolic;
         cap_fp8_ = trainer.use_fp8();
+        cap_has_adv_ = has_adv;
+        cap_has_aw_ = has_aw;
+        cap_has_cw_ = has_cw;
+        cap_lambda_ = ppo_cfg.ppo_lambda;
     }
 
     int slot_idx = -1;
@@ -467,7 +511,10 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             tail_n,
             tail_cands,
             ppo_cfg,
-            stream
+            stream,
+            has_adv ? mb_dst_.adv : nullptr,
+            has_aw ? mb_dst_.actor_weight : nullptr,
+            has_cw ? mb_dst_.critic_weight : nullptr
         );
         kernels::launch_accum_epoch_metrics(
             ws_.d_metrics6,
@@ -477,7 +524,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             stream,
             d_mb_cursor_
         );
-        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream);
+        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream, ppo_cfg.critic_only);
         ++total_mb;
     }
 

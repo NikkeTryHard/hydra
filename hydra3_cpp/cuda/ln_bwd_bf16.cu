@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
@@ -188,10 +189,11 @@ __global__ __launch_bounds__(128) void ln_bwd_generic_kernel(
         }
     };
 
-    // The shared-memory block reduction supports widths up to 512.
-    __shared__ float sg[4][512];
-    __shared__ float sb[4][512];
-    for (int i = lane; i < width; i += 32) {
+    static constexpr int kMaxSmemCols = 1024;
+    __shared__ float sg[4][kMaxSmemCols];
+    __shared__ float sb[4][kMaxSmemCols];
+    const int smem_cols = (width < kMaxSmemCols) ? width : kMaxSmemCols;
+    for (int i = lane; i < smem_cols; i += 32) {
         sg[warp][i] = 0.0f;
         sb[warp][i] = 0.0f;
     }
@@ -212,8 +214,13 @@ __global__ __launch_bounds__(128) void ln_bwd_generic_kernel(
             const float dyg = yv * load_f(gamma[i]);
             s1 += dyg;
             s2 += dyg * xh;
-            sg[warp][i] += yv * xh;
-            sb[warp][i] += yv;
+            if (i < kMaxSmemCols) {
+                sg[warp][i] += yv * xh;
+                sb[warp][i] += yv;
+            } else {
+                atomicAdd(&dgamma_f32[i], yv * xh);
+                atomicAdd(&dbeta_f32[i], yv);
+            }
         }
         s1 = warp_sum(s1) * inv_w;
         s2 = warp_sum(s2) * inv_w;
@@ -228,7 +235,7 @@ __global__ __launch_bounds__(128) void ln_bwd_generic_kernel(
         }
     }
     __syncthreads();
-    for (int i = static_cast<int>(threadIdx.x); i < width; i += static_cast<int>(blockDim.x)) {
+    for (int i = static_cast<int>(threadIdx.x); i < smem_cols; i += static_cast<int>(blockDim.x)) {
         atomicAdd(&dgamma_f32[i], sg[0][i] + sg[1][i] + sg[2][i] + sg[3][i]);
         atomicAdd(&dbeta_f32[i], sb[0][i] + sb[1][i] + sb[2][i] + sb[3][i]);
     }
@@ -330,6 +337,49 @@ void launch_ln_bwd_bf16(
                 }
             }
         }
+        return;
+    }
+    if (dx_fp8_e5m2 != nullptr) {
+        if ((width % 8) != 0) {
+            throw std::invalid_argument("launch_ln_bwd_bf16 with dx_fp8 requires width % 8 == 0");
+        }
+        detail::launch_ln_bwd_bf16_to_fp8_wide(
+            dy,
+            x,
+            gamma,
+            mean,
+            rstd,
+            dx,
+            dgamma_f32,
+            dbeta_f32,
+            dx_fp8_e5m2,
+            d_inv_scale,
+            d_amax_cur,
+            rows,
+            width,
+            add_dx,
+            stream
+        );
+        if (dx_bias_grad_f32 != nullptr) {
+            launch_bias_grad_bf16(dx, dx_bias_grad_f32, rows, width, stream);
+        }
+        return;
+    }
+    if (detail::try_launch_ln_bwd_bf16_wide(
+            dy,
+            x,
+            gamma,
+            mean,
+            rstd,
+            dx,
+            dgamma_f32,
+            dbeta_f32,
+            rows,
+            width,
+            add_dx,
+            dx_bias_grad_f32,
+            stream
+        )) {
         return;
     }
     if (add_dx) {

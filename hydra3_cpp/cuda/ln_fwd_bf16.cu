@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "detail/ln_common.cuh"
 #include "hydra3/kernels.cuh"
@@ -437,10 +438,10 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_to_fp8_d128_k
 }
 
 __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_kernel(
-    const __nv_bfloat16* __restrict__ res,
+    const __nv_bfloat16* res,
     const __nv_bfloat16* __restrict__ branch,
     const __nv_bfloat16* __restrict__ branch_bias,
-    __nv_bfloat16* __restrict__ res_out,
+    __nv_bfloat16* res_out,
     const __nv_bfloat16* __restrict__ gamma,
     const __nv_bfloat16* __restrict__ beta,
     __nv_bfloat16* __restrict__ ln_out,
@@ -457,7 +458,7 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_kernel(
     const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
     const __nv_bfloat16* rr = res + off;
     const __nv_bfloat16* br = branch + off;
-    __nv_bfloat16* ro = res_out + off;
+    __nv_bfloat16* ro = (res_out != nullptr) ? (res_out + off) : nullptr;
     __nv_bfloat16* yo = ln_out + off;
 
     if (width == 128) {
@@ -471,7 +472,7 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_kernel(
         }
         const __nv_bfloat162 h01 = __hadd2(rv.lo, bv_in.lo);
         const __nv_bfloat162 h23 = __hadd2(rv.hi, bv_in.hi);
-        {
+        if (ro != nullptr) {
             uint2 raw;
             raw.x = *reinterpret_cast<const unsigned int*>(&h01);
             raw.y = *reinterpret_cast<const unsigned int*>(&h23);
@@ -510,18 +511,25 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_kernel(
         return;
     }
 
+    auto load_sum = [&](int i) -> __nv_bfloat16 {
+        const __nv_bfloat16 bval = (branch_bias != nullptr) ? __hadd(br[i], branch_bias[i]) : br[i];
+        return __hadd(rr[i], bval);
+    };
+
     float sum = 0.0f;
     for (int i = lane; i < width; i += 32) {
-        const __nv_bfloat16 bval = (branch_bias != nullptr) ? __hadd(br[i], branch_bias[i]) : br[i];
-        const __nv_bfloat16 v = __hadd(rr[i], bval);
-        ro[i] = v;
+        const __nv_bfloat16 v = load_sum(i);
+        if (ro != nullptr) {
+            ro[i] = v;
+        }
         sum += __bfloat162float(v);
     }
     const float inv_w = 1.0f / static_cast<float>(width);
     const float mean = warp_sum(sum) * inv_w;
     float var_sum = 0.0f;
     for (int i = lane; i < width; i += 32) {
-        const float d = __bfloat162float(ro[i]) - mean;
+        const __nv_bfloat16 v = (ro != nullptr) ? ro[i] : load_sum(i);
+        const float d = __bfloat162float(v) - mean;
         var_sum += d * d;
     }
     const float rstd = rsqrtf(warp_sum(var_sum) * inv_w + kLnEps);
@@ -534,7 +542,8 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_kernel(
         }
     }
     for (int i = lane; i < width; i += 32) {
-        const float xn = (__bfloat162float(ro[i]) - mean) * rstd;
+        const __nv_bfloat16 v = (ro != nullptr) ? ro[i] : load_sum(i);
+        const float xn = (__bfloat162float(v) - mean) * rstd;
         yo[i] = __float2bfloat16(xn * __bfloat162float(gamma[i]) + __bfloat162float(beta[i]));
     }
 }
@@ -592,10 +601,27 @@ void launch_ln_fwd_bf16_to_fp8_e4m3(
     int width,
     cudaStream_t stream
 ) {
-    if (rows <= 0 || width != 128) {
+    if (rows <= 0) {
         return;
     }
-    ln_fwd_bf16_to_fp8_d128_kernel<<<ln_blocks_8(rows), kLnBlockThreads, 0, stream>>>(
+    if (width == 128) {
+        ln_fwd_bf16_to_fp8_d128_kernel<<<ln_blocks_8(rows), kLnBlockThreads, 0, stream>>>(
+            x,
+            gamma,
+            beta,
+            y_fp8,
+            mean_out,
+            rstd_out,
+            d_inv_scale,
+            d_amax_cur,
+            rows
+        );
+        return;
+    }
+    if ((width % 8) != 0) {
+        throw std::invalid_argument("launch_ln_fwd_bf16_to_fp8_e4m3 requires width % 8 == 0");
+    }
+    detail::launch_ln_fwd_bf16_to_fp8_wide(
         x,
         gamma,
         beta,
@@ -604,7 +630,9 @@ void launch_ln_fwd_bf16_to_fp8_e4m3(
         rstd_out,
         d_inv_scale,
         d_amax_cur,
-        rows
+        rows,
+        width,
+        stream
     );
 }
 
@@ -671,10 +699,30 @@ void launch_add_ln_fwd_bf16_to_fp8_e4m3(
     cudaStream_t stream,
     const __nv_bfloat16* branch_bias
 ) {
-    if (rows <= 0 || width != 128) {
+    if (rows <= 0) {
         return;
     }
-    add_ln_fwd_bf16_to_fp8_d128_kernel<<<ln_blocks_8(rows), kLnBlockThreads, 0, stream>>>(
+    if (width == 128) {
+        add_ln_fwd_bf16_to_fp8_d128_kernel<<<ln_blocks_8(rows), kLnBlockThreads, 0, stream>>>(
+            res,
+            branch,
+            branch_bias,
+            res_out,
+            gamma,
+            beta,
+            ln_out_fp8,
+            mean_out,
+            rstd_out,
+            d_inv_scale,
+            d_amax_cur,
+            rows
+        );
+        return;
+    }
+    if ((width % 8) != 0) {
+        throw std::invalid_argument("launch_add_ln_fwd_bf16_to_fp8_e4m3 requires width % 8 == 0");
+    }
+    detail::launch_add_ln_fwd_bf16_to_fp8_wide(
         res,
         branch,
         branch_bias,
@@ -686,7 +734,9 @@ void launch_add_ln_fwd_bf16_to_fp8_e4m3(
         rstd_out,
         d_inv_scale,
         d_amax_cur,
-        rows
+        rows,
+        width,
+        stream
     );
 }
 

@@ -20,7 +20,7 @@ pub(crate) struct CorpusManifest {
 impl CorpusManifest {
     /// Losslessly re-split the seed-shuffled pool (`val_paths ++ train_paths`) at `val_games`.
     ///
-    /// Because `build_manifest` splits `val_paths` from the head of the shuffled unique pool
+    /// Because `build_manifest_filtered` splits `val_paths` from the head of the shuffled unique pool
     /// without altering the permutation, concatenating `val_paths` and `train_paths` recovers
     /// the exact pool and guarantees zero orphaned games when a cached manifest is reused with
     /// a different `val_games` value.
@@ -120,7 +120,10 @@ pub(crate) fn shuffle_strings(items: &mut [String], seed: u64) {
     }
 }
 
-fn collect_leaf_dirs(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_leaf_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if depth >= 16 {
+        return Ok(());
+    }
     let entries = fs::read_dir(root)
         .map_err(|e| format!("read_dir {} failed: {e}", root.display()))?;
     let mut has_files = false;
@@ -135,9 +138,9 @@ fn collect_leaf_dirs(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         let ft = entry
             .file_type()
             .map_err(|e| format!("file_type error: {e}"))?;
-        if ft.is_dir() {
+        if ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()) {
             subdirs.push(entry.path());
-        } else if ft.is_file() {
+        } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
             has_files = true;
         }
     }
@@ -150,31 +153,45 @@ fn collect_leaf_dirs(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         dir_priority(&an).cmp(&dir_priority(&bn))
     });
     for sub in subdirs {
-        collect_leaf_dirs(&sub, out)?;
+        collect_leaf_dirs(&sub, depth + 1, out)?;
     }
     Ok(())
 }
 
-/// Scan `root_dir` in parallel across subdirectories, drop `.bak`/non-MJAI files,
-/// deduplicate games across years/directories, shuffle globally, and split into
-/// disjoint validation and training sets.
-pub(crate) fn build_manifest(
-    root_dir: &Path,
-    seed: u64,
-    val_games: usize,
-) -> Result<CorpusManifest, String> {
-    if !root_dir.is_dir() {
-        return Err(format!("corpus root is not a directory: {}", root_dir.display()));
-    }
-    let mut dirs = Vec::new();
-    collect_leaf_dirs(root_dir, &mut dirs)?;
+fn dir_matches_patterns(root: &Path, dir: &Path, patterns: &[String]) -> bool {
+    let rel = dir.strip_prefix(root).ok().map(|p| p.to_string_lossy());
+    let name = dir.file_name().map(|s| s.to_string_lossy());
+    let matches_pat = |cand: &str, pat: &str| -> bool {
+        if let Some(prefix) = pat.strip_suffix('*') {
+            cand.starts_with(prefix)
+        } else {
+            cand == pat
+        }
+    };
+    patterns.iter().any(|pat| {
+        let p = pat.trim();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(ref r) = rel
+            && !r.is_empty()
+            && matches_pat(r, p)
+        {
+            return true;
+        }
+        name.as_deref().is_some_and(|n| matches_pat(n, p))
+    })
+}
+
+fn scan_dirs_unique(
+    dirs: &[PathBuf],
+    tenhou_00a9_only: bool,
+    seen: &mut FxHashSet<String>,
+) -> Result<(Vec<String>, usize, usize, usize), String> {
     if dirs.is_empty() {
-        return Err(format!("no directories with files found under {}", root_dir.display()));
+        return Ok((Vec::new(), 0, 0, 0));
     }
-
     type DirScanResult = Result<(Vec<(String, String)>, usize, usize), String>;
-
-    // Parallel read_dir per subdirectory; preserve deterministic priority order afterward.
     let scanned: Vec<DirScanResult> = dirs
         .par_iter()
         .map(|dir| {
@@ -192,7 +209,9 @@ pub(crate) fn build_manifest(
                     continue;
                 };
                 total += 1;
-                if !is_supported_mjai_name(name_str) {
+                if !is_supported_mjai_name(name_str)
+                    || (tenhou_00a9_only && name_str.contains("gm-") && !name_str.contains("gm-00a9-"))
+                {
                     skipped += 1;
                     continue;
                 }
@@ -208,7 +227,6 @@ pub(crate) fn build_manifest(
     let mut total_files = 0usize;
     let mut skipped_non_mjai = 0usize;
     let mut dupes_dropped = 0usize;
-    let mut seen: FxHashSet<String> = FxHashSet::default();
     let mut unique_paths: Vec<String> = Vec::new();
 
     for res in scanned {
@@ -225,7 +243,87 @@ pub(crate) fn build_manifest(
             }
         }
     }
+    Ok((unique_paths, total_files, skipped_non_mjai, dupes_dropped))
+}
 
+/// Scan `root_dir` in parallel across subdirectories, drop `.bak`/non-MJAI files,
+/// apply optional directory allowlist / `00a9` / temporal val-dir filters, deduplicate
+/// games across years/directories, shuffle, and split into disjoint val and train sets.
+pub(crate) fn build_manifest_filtered(
+    root_dir: &Path,
+    seed: u64,
+    val_games: usize,
+    allow_dirs: Option<&[String]>,
+    val_dirs: Option<&[String]>,
+    tenhou_00a9_only: bool,
+) -> Result<CorpusManifest, String> {
+    if !root_dir.is_dir() {
+        return Err(format!("corpus root is not a directory: {}", root_dir.display()));
+    }
+    let mut dirs = Vec::new();
+    collect_leaf_dirs(root_dir, 0, &mut dirs)?;
+    if dirs.is_empty() {
+        return Err(format!("no directories with files found under {}", root_dir.display()));
+    }
+
+    let has_val_dirs = val_dirs.is_some_and(|v| !v.is_empty());
+    let has_allow_dirs = allow_dirs.is_some_and(|v| !v.is_empty());
+
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    if has_val_dirs {
+        let v_pats = val_dirs.unwrap_or(&[]);
+        let val_leaf_dirs: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|d| dir_matches_patterns(root_dir, d, v_pats))
+            .cloned()
+            .collect();
+        let train_leaf_dirs: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|d| {
+                !dir_matches_patterns(root_dir, d, v_pats)
+                    && (!has_allow_dirs
+                        || allow_dirs.is_some_and(|a| dir_matches_patterns(root_dir, d, a)))
+            })
+            .cloned()
+            .collect();
+        if train_leaf_dirs.is_empty() {
+            return Err(format!("no training directories matched filters under {}", root_dir.display()));
+        }
+        // Scan temporal validation first so zero holdout games can ever leak into train.
+        let (mut val_paths, vt, vs, vd) = scan_dirs_unique(&val_leaf_dirs, tenhou_00a9_only, &mut seen)?;
+        let (mut train_paths, tt, ts, td) =
+            scan_dirs_unique(&train_leaf_dirs, tenhou_00a9_only, &mut seen)?;
+        if train_paths.is_empty() {
+            return Err(format!("no supported MJAI training files found under {}", root_dir.display()));
+        }
+        shuffle_strings(&mut val_paths, seed ^ 0x517C_C1B7_2722_0A95);
+        if val_games > 0 && val_paths.len() > val_games {
+            val_paths.truncate(val_games);
+        }
+        shuffle_strings(&mut train_paths, seed);
+        return Ok(CorpusManifest {
+            train_paths,
+            val_paths,
+            total_files: vt + tt,
+            skipped_non_mjai: vs + ts,
+            dupes_dropped: vd + td,
+        });
+    }
+
+    let selected_dirs: Vec<PathBuf> = if has_allow_dirs {
+        let a_pats = allow_dirs.unwrap_or(&[]);
+        dirs.into_iter()
+            .filter(|d| dir_matches_patterns(root_dir, d, a_pats))
+            .collect()
+    } else {
+        dirs
+    };
+    if selected_dirs.is_empty() {
+        return Err(format!("no directories matched allowlist under {}", root_dir.display()));
+    }
+
+    let (mut unique_paths, total_files, skipped_non_mjai, dupes_dropped) =
+        scan_dirs_unique(&selected_dirs, tenhou_00a9_only, &mut seen)?;
     if unique_paths.is_empty() {
         return Err(format!("no supported MJAI files found under {}", root_dir.display()));
     }
@@ -325,4 +423,58 @@ pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
         skipped_non_mjai,
         dupes_dropped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_manifest_enforces_allowlist_00a9_and_temporal_split() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_index_unit");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tenhou-houou-2024")).unwrap();
+        fs::create_dir_all(base.join("tenhou-houou-2025")).unwrap();
+        fs::create_dir_all(base.join("majsoul-jade-2024")).unwrap();
+        File::create(base.join("tenhou-houou-2024/2024010100gm-00a9-0000-aaaaaaaa.mjai.json.zst")).unwrap();
+        File::create(base.join("tenhou-houou-2024/2024010100gm-00e9-0000-bbbbbbbb.mjai.json.zst")).unwrap();
+        File::create(base.join("tenhou-houou-2025/2025010100gm-00a9-0000-cccccccc.mjai.json.zst")).unwrap();
+        File::create(base.join("majsoul-jade-2024/240101_00000000-0000-0000-0000-000000000001.mjai.json.zst")).unwrap();
+
+        let allow = vec!["tenhou-houou-2024".to_owned()];
+        let val = vec!["tenhou-houou-2025".to_owned()];
+        let m = build_manifest_filtered(&base, 7, 0, Some(&allow), Some(&val), true).unwrap();
+        assert_eq!(m.train_paths.len(), 1);
+        assert!(m.train_paths[0].contains("gm-00a9-0000-aaaaaaaa"));
+        assert_eq!(m.val_paths.len(), 1);
+        assert!(m.val_paths[0].contains("gm-00a9-0000-cccccccc"));
+        assert_eq!(m.skipped_non_mjai, 1);
+
+        let all_unfiltered = build_manifest_filtered(&base, 7, 1, None, None, false).unwrap();
+        assert_eq!(all_unfiltered.train_paths.len() + all_unfiltered.val_paths.len(), 4);
+
+        #[cfg(unix)]
+        {
+            let sym_src = base.with_extension("sym_src");
+            let _ = fs::remove_dir_all(&sym_src);
+            fs::create_dir_all(&sym_src).unwrap();
+            let target = sym_src.join("2023010100gm-00a9-0000-dddddddd.mjai.json.zst");
+            File::create(&target).unwrap();
+            fs::create_dir_all(base.join("tenhou-houou-2023")).unwrap();
+            let link = base.join("tenhou-houou-2023/2023010100gm-00a9-0000-dddddddd.mjai.json.zst");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let sym_allow = vec!["tenhou-houou-2023".to_owned()];
+            let sym_m =
+                build_manifest_filtered(&base, 7, 0, Some(&sym_allow), None, true).unwrap();
+            assert_eq!(sym_m.train_paths.len(), 1);
+            assert!(sym_m.train_paths[0].contains("gm-00a9-0000-dddddddd"));
+            let _ = fs::remove_dir_all(&sym_src);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

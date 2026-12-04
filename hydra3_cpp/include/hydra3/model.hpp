@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,10 +40,12 @@ struct PolicyParamIds {
         int norm_ff_w = -1, norm_ff_b = -1;
         int ff0_w = -1, ff0_b = -1;
         int ff2_w = -1, ff2_b = -1;
+        int attn_gate_w = -1, attn_gate_b = -1;
     };
 
     std::vector<BlockIds> blocks;
 
+    int attn_res_q = -1;
     int norm_out_w = -1, norm_out_b = -1;
 
     int desc_kind = -1, desc_null_seat = -1, desc_null_tile = -1;
@@ -88,6 +91,10 @@ public:
 
     [[nodiscard]] std::size_t padded_numel() const noexcept {
         return padded_numel_;
+    }
+
+    [[nodiscard]] std::size_t critic_param_offset() const noexcept {
+        return specs_[static_cast<std::size_t>(ids_.critic_ln_w)].offset_elems;
     }
 
     // Load FP32 parameters from a safetensors file, using a prefix such as "w." for
@@ -245,6 +252,8 @@ public:
     __nv_bfloat16* score_h1 = nullptr;  // [N, D]
     __nv_bfloat16* critic_ln = nullptr;  // [B, 2*D]
     __nv_bfloat16* critic_h1 = nullptr;  // [B, D]
+    std::array<__nv_bfloat16*, 5> res_summaries{};  // Block AttnRes [b_0..b_N], each [B*39, W]
+    __nv_bfloat16* res_seg_acc = nullptr;  // Block AttnRes running partial sum [B*39, W]
 
     // FP8 scratch and delayed-scaling state for fast Blackwell E4M3 rollout inference.
     std::uint8_t* fp8_a = nullptr;  // [max(B*39*D, B*34*D)]
@@ -279,6 +288,8 @@ public:
     float* fscore_h1 = nullptr;
     float* fcritic_ln = nullptr;
     float* fcritic_h1 = nullptr;
+    std::array<float*, 5> fres_summaries{};
+    float* fres_seg_acc = nullptr;
 
 private:
     int max_batch_ = 0;
@@ -381,7 +392,8 @@ public:
         PolicyRunner& runner,
         std::uint64_t rng_seed,
         bool greedy,
-        const kernels::EpisodeAppendViews* archive = nullptr
+        const kernels::EpisodeAppendViews* archive = nullptr,
+        float ppo_lambda = 12.0F
     );
 
 private:
@@ -420,6 +432,7 @@ private:
     const void* cap_archive_ = nullptr;
     bool cap_greedy_ = false;
     bool cap_fp8_ = false;
+    float cap_lambda_ = 0.0F;
 };
 
 }  // namespace hydra3

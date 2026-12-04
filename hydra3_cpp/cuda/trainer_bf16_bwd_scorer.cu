@@ -27,10 +27,11 @@ void PolicyTrainer::backward_bf16_impl(
     const int F = cfg.ff;
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
     const int tile_cols = is_edit ? (3 * W) : (2 * W);
-    const bool run_fp8 = use_fp8_ && (W == 128) && ((batch % 16) == 0) && ((F % 16) == 0);
-    const bool run_qkv_fp8 = run_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32);
+    const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
+    const bool run_qkv_fp8 =
+        run_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
     const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-        kernels::mxfp8_fused_gemm_available();
+        !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
     const auto& sc = ws.fp8_scales;
     const int bwd_base = cfg.depth * 5 + 5;
     const int s_tile = cfg.depth * 4;
@@ -56,18 +57,33 @@ void PolicyTrainer::backward_bf16_impl(
     );
 
     // Critic backward. It initializes ws.d_encoded on tokens 34 and 38.
-    if (!ppo_cfg.bc_mode) {
-        kernels::launch_dot1_bias_bwd_bf16(
-            ws.d_values_f32,
-            ws.critic_h1,
-            params.bf16(ids.critic3_w),
-            ws.d_aux,
-            optim.grad(params, ids.critic3_w),
-            optim.grad(params, ids.critic3_b),
-            batch,
-            W,
-            stream
-        );
+    if (ppo_cfg.run_critic()) {
+        if (cfg.critic_classes == 1) {
+            kernels::launch_dot1_bias_bwd_bf16(
+                ws.d_values_f32,
+                ws.critic_h1,
+                params.bf16(ids.critic3_w),
+                ws.d_aux,
+                optim.grad(params, ids.critic3_w),
+                optim.grad(params, ids.critic3_b),
+                batch,
+                W,
+                stream
+            );
+        } else {
+            kernels::launch_critic_head_c_bwd_bf16(
+                ws.d_values_f32,
+                ws.critic_h1,
+                params.bf16(ids.critic3_w),
+                ws.d_aux,
+                optim.grad(params, ids.critic3_w),
+                optim.grad(params, ids.critic3_b),
+                batch,
+                W,
+                cfg.critic_classes,
+                stream
+            );
+        }
         kernels::launch_dgelu_bgrad_bf16(
             ws.d_aux,
             ws.critic_h1_pre,
@@ -166,6 +182,12 @@ void PolicyTrainer::backward_bf16_impl(
                 stream
             );
         }
+    }
+    if (ppo_cfg.critic_only) {
+        if (run_fp8) {
+            kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
+        }
+        return;
     }
     // In bc_mode, scatter_scorer_d_encoded overwrites d_encoded directly (no 10 MiB memset).
 
@@ -723,7 +745,7 @@ void PolicyTrainer::backward_bf16_impl(
         batch,
         W,
         stream,
-        ppo_cfg.bc_mode
+        !ppo_cfg.run_critic()
     );
 
     detail::backward_bf16_encoder(
@@ -756,7 +778,10 @@ void PolicyTrainer::forward_backward_bf16(
     int batch,
     int cand_rows,
     const PpoConfig& ppo_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const float* precomputed_adv,
+    const float* actor_weight,
+    const float* critic_weight
 ) {
     if (batch <= 0) {
         return;
@@ -778,7 +803,10 @@ void PolicyTrainer::forward_backward_bf16(
         batch,
         cand_rows,
         ppo_cfg,
-        stream
+        stream,
+        precomputed_adv,
+        actor_weight,
+        critic_weight
     );
     backward_bf16_impl(
         params,

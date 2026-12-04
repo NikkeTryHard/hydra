@@ -37,7 +37,9 @@ void launch_ragged_sample_or_argmax_f32(
     std::uint32_t* d_step_counter,
     bool greedy,
     int games,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int critic_classes = 1,
+    float ppo_lambda = 12.0F
 );
 
 struct TurnStageViews {
@@ -76,6 +78,9 @@ struct EpisodeAppendViews {
     std::uint32_t* d_scratch_bases = nullptr;
     std::uint32_t cap_dec = 0U;
     std::uint32_t cap_act = 0U;
+    std::int32_t* prev_dec = nullptr;
+    std::int32_t* d_traj_head = nullptr;
+    std::uint16_t slot_offset = 0U;
 
     [[nodiscard]] const void* token_base() const noexcept {
         return (tokens_packed != nullptr) ? static_cast<const void*>(tokens_packed)
@@ -152,7 +157,14 @@ void launch_ppo_or_bc_loss_bwd(
     float ppo_clip,
     float value_coef,
     float entropy_coef,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int critic_classes = 1,
+    float ppo_lambda = 12.0F,
+    const float* precomputed_adv = nullptr,
+    const float* actor_weight = nullptr,
+    const float* critic_weight = nullptr,
+    bool chord_parabolic = false,
+    bool critic_only = false
 );
 
 struct ArchiveGatherSrc {
@@ -165,6 +177,9 @@ struct ArchiveGatherSrc {
     const float* target = nullptr;
     const float* old_logp = nullptr;
     const float* old_value = nullptr;
+    const float* adv = nullptr;
+    const float* actor_weight = nullptr;
+    const float* critic_weight = nullptr;
 
     [[nodiscard]] const void* token_base() const noexcept {
         return (tokens_packed != nullptr) ? static_cast<const void*>(tokens_packed)
@@ -182,6 +197,9 @@ struct MinibatchDst {
     float* old_logp = nullptr;
     float* old_value = nullptr;
     std::uint32_t* d_total_cands = nullptr;
+    float* adv = nullptr;
+    float* actor_weight = nullptr;
+    float* critic_weight = nullptr;
 };
 
 void launch_gather_minibatch_bf16(
@@ -229,7 +247,11 @@ void launch_gradnorm_and_adamw_vec4(
     std::uint32_t* d_step_nonfinite,
     std::uint32_t* d_epoch_nonfinite,
     std::uint32_t* d_step_t,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float min_lr = 0.0f,
+    std::uint32_t warmup_steps = 0U,
+    std::uint32_t total_steps = 0U,
+    std::size_t start_elem = 0U
 );
 
 }  // namespace hydra3::kernels

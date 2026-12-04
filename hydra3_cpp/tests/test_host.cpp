@@ -336,6 +336,50 @@ void test_hydra3_bc_rust() {
         check(exact_suffix, "h3_bc mid-game resume bit-exact tokens & chosen suffix");
         h3_bc_manifest_free(man);
     }
+
+    // 3. Filtered index test: allowlist + temporal val-dirs + tenhou-00a9-only
+    {
+        std::filesystem::remove_all(bc_dir);
+        std::filesystem::create_directories(bc_dir / "tenhou-houou-2024");
+        std::filesystem::create_directories(bc_dir / "tenhou-houou-2025");
+        std::filesystem::create_directories(bc_dir / "majsoul-jade-2024");
+        write_file_str(
+            bc_dir / "tenhou-houou-2024" / "2024010100gm-00a9-0000-11111111.mjai.json",
+            sample_mjai
+        );
+        write_file_str(
+            bc_dir / "tenhou-houou-2024" / "2024010100gm-00e9-0000-22222222.mjai.json",
+            sample_mjai
+        );
+        write_file_str(
+            bc_dir / "tenhou-houou-2025" / "2025010100gm-00a9-0000-33333333.mjai.json",
+            sample_mjai
+        );
+        write_file_str(
+            bc_dir / "majsoul-jade-2024" / "240101_00000000-0000-0000-0000-000000000001.mjai.json",
+            sample_mjai
+        );
+
+        H3BcManifestSummary fsum{};
+        H3BcManifest* fman = h3_bc_index_corpus_filtered(
+            dir_s.c_str(),
+            42ULL,
+            0U,
+            nullptr,
+            "tenhou-houou-2024",
+            "tenhou-houou-2025",
+            1,
+            &fsum
+        );
+        check(fman != nullptr, "h3_bc_index_corpus_filtered succeeded");
+        if (fman != nullptr) {
+            check(
+                fsum.train_count == 1U && fsum.val_count == 1U && fsum.skipped_non_mjai == 1U,
+                "filtered manifest enforces allow_dirs, val_dirs, and 00a9-only"
+            );
+            h3_bc_manifest_free(fman);
+        }
+    }
     std::filesystem::remove_all(bc_dir);
 }
 #endif
