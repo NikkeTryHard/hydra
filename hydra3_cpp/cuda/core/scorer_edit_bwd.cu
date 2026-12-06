@@ -11,7 +11,9 @@
 #include "detail/mxfp8_common.cuh"
 #include "detail/scorer_common.cuh"
 #include "hydra3/config.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
+#include "hydra3/kernels/g4/scorer_edit_bwd_g4.cuh"
 
 namespace hydra3::kernels {
 
@@ -680,11 +682,8 @@ bool launch_fused_desc_edit_bwd_bf16_ext(
     if (batch <= 0) {
         return want_fp8;
     }
-    auto aligned16 = [](const void* p) noexcept {
-        return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
-    };
-    auto aligned4 = [](const void* p) noexcept {
-        return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & 3U) == 0U);
+    auto aligned = [](const void* p, std::uintptr_t mask) noexcept {
+        return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & mask) == 0U);
     };
     const DescBwdArgs<__nv_bfloat16> args{
         desc_i8,
@@ -709,25 +708,24 @@ bool launch_fused_desc_edit_bwd_bf16_ext(
         want_fp8 ? d_dtile_inv_scale : nullptr,
         want_fp8 ? d_dtile_amax_cur : nullptr
     };
-    const bool vec2_ok = (width == 128 || width == 256 || width == 512) && aligned16(d_tile_all) &&
-        aligned16(args.fp8_d_tile_all) && aligned4(tile_all) && aligned4(d_seat_proj) &&
-        aligned4(d_global_term) && aligned4(desc_pre) && aligned4(d_desc_hidden) &&
-        aligned4(args.d_delta_hidden) && aligned4(args.w_count) && aligned4(args.w_red) &&
-        aligned4(args.b_edit);
+    const bool vec2_ok = (width == 128 || width == 256 || width == 512) &&
+        aligned(d_tile_all, 15U) && aligned(args.fp8_d_tile_all, 15U) && aligned(tile_all, 3U) &&
+        aligned(d_seat_proj, 3U) && aligned(d_global_term, 3U) && aligned(desc_pre, 3U) &&
+        aligned(d_desc_hidden, 3U) && aligned(args.d_delta_hidden, 3U) &&
+        aligned(args.w_count, 3U) && aligned(args.w_red, 3U) && aligned(args.b_edit, 3U);
     const auto grid_b = static_cast<unsigned int>(batch);
     if (vec2_ok) {
         static std::once_flag once;
         if (!detail::stream_is_capturing(stream)) {
             std::call_once(once, []() {
-                const void* const kFns[] = {
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<true>),
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<false>),
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w256_kernel<true>),
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w256_kernel<false>),
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_kernel<true>),
-                    reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_kernel<false>),
-                };
-                for (const void* fn : kFns) {
+                for (const void* fn : {
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<true>),
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_d128_kernel<false>),
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w256_kernel<true>),
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w256_kernel<false>),
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_kernel<true>),
+                         reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_kernel<false>),
+                     }) {
                     detail::set_smem_carveout_100(fn);
                 }
             });
@@ -745,6 +743,34 @@ bool launch_fused_desc_edit_bwd_bf16_ext(
                 fused_desc_edit_bwd_bf16_w256_kernel<false><<<grid_b, 128U, 0, stream>>>(args);
             }
         } else {
+            if (query_device_profile().is_g4) {
+                const ScorerEditBwdG4Params g4_p{
+                    desc_i8,
+                    offsets,
+                    legal_count,
+                    tokens_bf16,
+                    tile_all,
+                    args.w_count,
+                    args.w_red,
+                    args.b_edit,
+                    desc_pre,
+                    d_desc_hidden,
+                    args.d_delta_hidden,
+                    d_tile_all,
+                    d_seat_proj,
+                    d_global_term,
+                    shared_grads,
+                    actor_weight,
+                    args.fp8_d_tile_all,
+                    args.d_dtile_inv_scale,
+                    args.d_dtile_amax_cur,
+                    batch,
+                    is_edit
+                };
+                if (launch_fused_desc_edit_bwd_bf16_w512_g4(g4_p, stream)) {
+                    return want_fp8;
+                }
+            }
             const dim3 grid512(grid_b, 2U);
             if (is_edit) {
                 fused_desc_edit_bwd_bf16_w512_kernel<true><<<grid512, 128U, 0, stream>>>(args);

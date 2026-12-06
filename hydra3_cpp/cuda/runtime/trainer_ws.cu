@@ -130,6 +130,11 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         const std::size_t o_l2_end_fp8 = p.total_bytes(256U);
         const std::size_t o_db = p.reserve<__nv_bfloat16>(res_elems, 256U);
         const std::size_t o_l2_end = enable_fp8 ? o_l2_end_fp8 : p.total_bytes(256U);
+        const bool alloc_g4_fp8_alt = enable_fp8 && query_device_profile().is_g4;
+        const std::size_t o_fp8_gr_g4_alt =
+            alloc_g4_fp8_alt ? p.reserve<std::uint8_t>(bs_elems, 256U) : 0U;
+        const std::size_t o_fp8_ga_g4_alt =
+            alloc_g4_fp8_alt ? p.reserve<std::uint8_t>(fp8_ga_elems, 256U) : 0U;
 
         const std::size_t o_da = p.reserve<__nv_bfloat16>(aux_elems);
         const std::size_t o_bg = p.reserve<__nv_bfloat16>(std::max(F, 3U * W), 64U);
@@ -397,6 +402,10 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
             tiles_in_fp8 = bf16_arena_.at<std::uint8_t>(o_fp8_ti);
             fp8_grad_a = bf16_arena_.at<std::uint8_t>(o_fp8_ga);
             fp8_grad_res = bf16_arena_.at<std::uint8_t>(o_fp8_gr);
+            if (alloc_g4_fp8_alt) {
+                fp8_grad_a_g4_alt = bf16_arena_.at<std::uint8_t>(o_fp8_ga_g4_alt);
+                fp8_grad_res_g4_alt = bf16_arena_.at<std::uint8_t>(o_fp8_gr_g4_alt);
+            }
             fp8_chunk_amax = bf16_arena_.at<float>(o_fp8_cam);
             fp8_scales.scale = bf16_arena_.at<float>(o_fp8_sc);
             fp8_scales.inv_scale = bf16_arena_.at<float>(o_fp8_isc);
@@ -572,9 +581,37 @@ PolicyTrainer::PolicyTrainer(std::size_t cublas_ws_bytes, bool use_fp8)
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming),
         "PolicyTrainer ev_join create"
     );
+    for (int i = 0; i < 2; ++i) {
+        cuda_check(
+            cudaEventCreateWithFlags(&ev_res_done_g4_[i], cudaEventDisableTiming),
+            "PolicyTrainer ev_res_done_g4 create"
+        );
+        cuda_check(
+            cudaEventCreateWithFlags(&ev_a_done_g4_[i], cudaEventDisableTiming),
+            "PolicyTrainer ev_a_done_g4 create"
+        );
+    }
+    cuda_check(
+        cudaEventCreateWithFlags(&ev_dz_done_g4_, cudaEventDisableTiming),
+        "PolicyTrainer ev_dz_done_g4 create"
+    );
 }
 
 PolicyTrainer::~PolicyTrainer() {
+    if (ev_dz_done_g4_ != nullptr) {
+        (void)cudaEventDestroy(ev_dz_done_g4_);
+        ev_dz_done_g4_ = nullptr;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (ev_a_done_g4_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_a_done_g4_[i]);
+            ev_a_done_g4_[i] = nullptr;
+        }
+        if (ev_res_done_g4_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_res_done_g4_[i]);
+            ev_res_done_g4_[i] = nullptr;
+        }
+    }
     if (ev_join_ != nullptr) {
         (void)cudaEventDestroy(ev_join_);
         ev_join_ = nullptr;
@@ -772,14 +809,6 @@ void PolicyTrainer::prepare_bf16(
                 prep_fp8_dw(cublas_, bs_enc, F, W, acc);
                 prep_fp8_dw(cublas_, bs_enc, W, F, acc);
             }
-            cublas_aux_.copy_plan_cache_from(cublas_);
-            for (int acc_i = 0; acc_i < 2; ++acc_i) {
-                const bool acc = (acc_i != 0);
-                prep_fp8_dw(cublas_aux_, bs_enc, 3 * W, W, acc);
-                prep_fp8_dw(cublas_aux_, bs_enc, W, W, acc);
-                prep_fp8_dw(cublas_aux_, bs_enc, F, W, acc);
-                prep_fp8_dw(cublas_aux_, bs_enc, W, F, acc);
-            }
         }
         if (!(run_mxfp8_fused && (tile_cols % 128) == 0)) {
             prep_fp8_dw(cublas_, batch * kTileFaces, tile_cols, W, false);
@@ -815,6 +844,9 @@ void PolicyTrainer::prepare_bf16(
         prep_dw(cand_rows, W, W, true);
         prep_dw(cand_rows, W, 2 * W, true);
     }
+    // Clone every probed GEMM plan (encoder, scorer, critic, Edit MLP) into cublas_aux_
+    // once with zero re-probing so concurrent G4 aux dW GEMMs never miss the plan cache.
+    cublas_aux_.copy_plan_cache_from(cublas_);
 }
 
 }  // namespace hydra3

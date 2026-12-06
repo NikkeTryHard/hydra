@@ -99,7 +99,7 @@ __device__ __forceinline__ int target_to_placement_class(float t) {
 
 struct LossBwdArgs {
     const float *logits_f32, *value_f32, *target, *old_logp, *old_value;
-    const float *precomputed_adv, *actor_weight, *critic_weight;
+    const float *precomputed_adv, *actor_weight, *critic_weight, *d_anchor_kl_coef;
     const __half* anchor_cand_logp;
     const std::uint32_t *offsets, *d_actor_rows;
     const std::uint8_t *legal_count, *chosen_idx;
@@ -298,10 +298,10 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             const bool pick = ((adv * (ratio - clipped) <= 0.0f) && (lr < 20.0f));
             A = pick ? (-inv_rows * aw * adv * ratio) : 0.0f;
             B = a.entropy_coef * inv_rows * aw;
-            C = (has_anchor_cand && a.anchor_kl_coef > 0.0f) ? (a.anchor_kl_coef * inv_rows * aw)
-                                                             : 0.0f;
-            row_loss +=
-                aw * (per_policy - a.entropy_coef * H + a.anchor_kl_coef * exact_kl) * inv_rows;
+            const float kl_coef =
+                (a.d_anchor_kl_coef != nullptr) ? *a.d_anchor_kl_coef : a.anchor_kl_coef;
+            C = (has_anchor_cand && kl_coef > 0.0f) ? (kl_coef * inv_rows * aw) : 0.0f;
+            row_loss += aw * (per_policy - a.entropy_coef * H + kl_coef * exact_kl) * inv_rows;
             const float dr = ratio - 1.0f;
             kl_term = dr - lr;
             clip_hit = (fabsf(dr) > a.ppo_clip) ? 1.0f : 0.0f;
@@ -570,7 +570,8 @@ void launch_ppo_or_bc_loss_bwd(
     bool critic_only,
     const __half* anchor_cand_logp,
     float anchor_kl_coef,
-    float* d_exact_kl_sum
+    float* d_exact_kl_sum,
+    const float* d_anchor_kl_coef
 ) {
     if (batch <= 0) {
         return;
@@ -615,13 +616,13 @@ void launch_ppo_or_bc_loss_bwd(
     const unsigned int blocks =
         (static_cast<unsigned int>(batch) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kSampleWarpsPerBlock);
-    const LossBwdArgs largs{logits_f32,       value_f32,       target,         old_logp,
-                            old_value,        precomputed_adv, actor_weight,   critic_weight,
-                            anchor_cand_logp, offsets,         d_actor_rows,   legal_count,
-                            chosen_idx,       d_logits_f32,    d_value_f32,    d_metrics6,
-                            d_exact_kl_sum,   batch,           critic_classes, ppo_clip,
-                            value_coef,       entropy_coef,    ppo_lambda,     anchor_kl_coef,
-                            bc_mode,          chord_parabolic, critic_only};
+    const LossBwdArgs largs{logits_f32,       value_f32,        target,          old_logp,
+                            old_value,        precomputed_adv,  actor_weight,    critic_weight,
+                            d_anchor_kl_coef, anchor_cand_logp, offsets,         d_actor_rows,
+                            legal_count,      chosen_idx,       d_logits_f32,    d_value_f32,
+                            d_metrics6,       d_exact_kl_sum,   batch,           critic_classes,
+                            ppo_clip,         value_coef,       entropy_coef,    ppo_lambda,
+                            anchor_kl_coef,   bc_mode,          chord_parabolic, critic_only};
     ppo_or_bc_loss_bwd_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(largs);
 }
 

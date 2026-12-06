@@ -20,7 +20,9 @@ void backward_bf16_encoder(
     cudaStream_t stream,
     cudaStream_t aux_stream,
     cudaEvent_t ev_fork,
-    cudaEvent_t ev_join
+    cudaEvent_t ev_join,
+    CublasLtContext* cublas_aux,
+    const G4EncBwdEvents* g4_ev
 ) {
     const ModelConfig& cfg = params.config();
     const PolicyParamIds& ids = params.ids();
@@ -150,7 +152,30 @@ void backward_bf16_encoder(
         __nv_bfloat16* d_res_c = ws.d_res + row_off;
         std::uint8_t* fp8_grad_res_c = run_fp8 ? (ws.fp8_grad_res + row_off) : nullptr;
 
-        for (int l = cfg.depth - 1; l >= 0; --l) {
+        bool ran_g4_chunk = false;
+        if (run_fp8 && !run_mxfp8_fused && query_device_profile().is_g4 && can_fork &&
+            g4_ev != nullptr) {
+            CublasLtContext& aux_ctx = (cublas_aux != nullptr)
+                ? *cublas_aux
+                : ((ws.cublas_aux_ptr != nullptr) ? *ws.cublas_aux_ptr : cublas);
+            ran_g4_chunk = backward_bf16_encoder_fp8_chunk_g4(
+                cublas,
+                aux_ctx,
+                params,
+                optim,
+                ws,
+                c,
+                b_ch,
+                bs_ch,
+                run_qkv_fp8,
+                use_ff0_pre_i8,
+                stream,
+                aux_stream,
+                *g4_ev
+            );
+        }
+
+        for (int l = ran_g4_chunk ? -1 : (cfg.depth - 1); l >= 0; --l) {
             const auto lu = static_cast<std::size_t>(l);
             const auto& b = ids.blocks[lu];
             const int r_s = l / r_seglen;

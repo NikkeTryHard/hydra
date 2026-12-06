@@ -224,7 +224,8 @@ void launch_ppo_or_bc_loss_bwd(
     bool critic_only = false,
     const __half* anchor_cand_logp = nullptr,
     float anchor_kl_coef = 0.0f,
-    float* d_exact_kl_sum = nullptr
+    float* d_exact_kl_sum = nullptr,
+    const float* d_anchor_kl_coef = nullptr
 );
 
 struct ArchiveGatherSrc {

@@ -343,73 +343,78 @@ __global__ __launch_bounds__(
     }
 }
 
-// G4-tuned persistent W=512 fused Add + LayerNorm -> FP8 E4M3 (128T = 4 rows/CTA,
-// 6 CTAs/SM): 256-bit BF16 + 128-bit L2-hot FP8, single unpack, CTA amax, PDL.
-__global__ __launch_bounds__(128, 6) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
+// G4-tuned non-persistent W=512 fused Add + LayerNorm -> FP8 E4M3 (128T = 4 rows/CTA,
+// 8 CTAs/SM, zero SMEM/barriers): streaming BF16 + L2-hot FP8, single unpack, PDL.
+__global__ __launch_bounds__(128, 8) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
     AddLnFwdFp8W512G4Params a
 ) {
     constexpr float kInvW = 1.0f / 512.0f;
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-    const int col = lane * 16, row_stride = static_cast<int>(gridDim.x) * 4;
-
-    __shared__ float s_max[4U];
-    pdl_wait();
-    const float inv_scale = *a.d_inv_scale;
-    float local_max = 0.0f;
-
-    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < a.rows; row += row_stride) {
-        const std::size_t row_col =
-            static_cast<std::size_t>(row) * 512U + static_cast<std::size_t>(col);
-        const Bf16x16 rv = load_bf16x16_evict_last(a.res + row_col);
-        Bf16x16 bv = load_bf16x16_stream(a.branch + row_col);
-        if (a.branch_bias != nullptr) {
-            bv.lo = add_bf16x8(bv.lo, ldg_bf16x8(a.branch_bias + col));
-            bv.hi = add_bf16x8(bv.hi, ldg_bf16x8(a.branch_bias + col + 8));
-        }
-        const Bf16x16 hv{add_bf16x8(rv.lo, bv.lo), add_bf16x8(rv.hi, bv.hi)};
-        if (a.res_out != nullptr) {
-            store_bf16x16_evict_last(a.res_out + row_col, hv);
-        }
-
-        float h[16];
-        bf16x8_to_f8(hv.lo, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        bf16x8_to_f8(hv.hi, h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
-        float sum = 0.0f, var_sum = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            sum += h[i];
-        }
-        const float mean = warp_sum(sum) * kInvW;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const float d = h[i] - mean;
-            var_sum = fmaf(d, d, var_sum);
-        }
-        const float rstd = rsqrtf(warp_sum(var_sum) * kInvW + kLnEps);
-        if (lane == 0) {
-            if (a.mean_out != nullptr) {
-                a.mean_out[row] = mean;
-            }
-            if (a.rstd_out != nullptr) {
-                a.rstd_out[row] = rstd;
-            }
-        }
-
-        const NormScale ns{mean, rstd, inv_scale};
-        const Bf16x8 g0 = ldg_bf16x8(a.gamma + col), b0 = ldg_bf16x8(a.beta + col);
-        const Bf16x8 g1 = ldg_bf16x8(a.gamma + col + 8), b1 = ldg_bf16x8(a.beta + col + 8);
-        const uint2 p_lo = emit_fp8_e4m3_8(h, g0, b0, ns, local_max);
-        const uint2 p_hi = emit_fp8_e4m3_8(h + 8, g1, b1, ns, local_max);
-        store_fp8x16_evict_last(a.ln_out_fp8 + row_col, p_lo, p_hi);
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row >= a.rows) {
+        return;
     }
+    const int col = lane * 16;
+    const std::size_t row_col =
+        static_cast<std::size_t>(row) * 512U + static_cast<std::size_t>(col);
+
+    pdl_wait();
+    const Bf16x16 rv = load_bf16x16_stream(a.res + row_col);
+    Bf16x16 bv = load_bf16x16_stream(a.branch + row_col);
+    if (a.branch_bias != nullptr) {
+        bv.lo = add_bf16x8(bv.lo, ldg_bf16x8(a.branch_bias + col));
+        bv.hi = add_bf16x8(bv.hi, ldg_bf16x8(a.branch_bias + col + 8));
+    }
+    const Bf16x16 hv{add_bf16x8(rv.lo, bv.lo), add_bf16x8(rv.hi, bv.hi)};
+    if (a.res_out != nullptr) {
+        store_bf16x16_stream(a.res_out + row_col, hv);
+    }
+
+    float h[16];
+    bf16x8_to_f8(hv.lo, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    bf16x8_to_f8(hv.hi, h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+    float sum = 0.0f, var_sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        sum += h[i];
+    }
+    const float mean = warp_sum(sum) * kInvW;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float d = h[i] - mean;
+        var_sum = fmaf(d, d, var_sum);
+    }
+    const float rstd = rsqrtf(warp_sum(var_sum) * kInvW + kLnEps);
+    if (lane == 0) {
+        if (a.mean_out != nullptr) {
+            a.mean_out[row] = mean;
+        }
+        if (a.rstd_out != nullptr) {
+            a.rstd_out[row] = rstd;
+        }
+    }
+
+    const NormScale ns{mean, rstd, *a.d_inv_scale};
+    float local_max = 0.0f;
+    pdl_trigger();
+    const uint2 p_lo =
+        emit_fp8_e4m3_8(h, ldg_bf16x8(a.gamma + col), ldg_bf16x8(a.beta + col), ns, local_max);
+    const uint2 p_hi = emit_fp8_e4m3_8(
+        h + 8,
+        ldg_bf16x8(a.gamma + col + 8),
+        ldg_bf16x8(a.beta + col + 8),
+        ns,
+        local_max
+    );
+    store_fp8x16_evict_last(a.ln_out_fp8 + row_col, p_lo, p_hi);
 
     local_max = warp_max_ln(local_max);
-    if (lane == 0) {
-        s_max[warp] = local_max;
+    if (lane == 0 && a.d_amax_cur != nullptr && isfinite(local_max)) {
+        const std::uint32_t u = __float_as_uint(local_max);
+        if (u > *a.d_amax_cur) {
+            atomicMax(a.d_amax_cur, u);
+        }
     }
-    __syncthreads();
-    pdl_trigger();
-    flush_cta_amax(s_max, tid, a.d_amax_cur);
 }
 
 // G4-tuned W=512 G1 gate-projection dW (128T = 32x4, 5 CTAs/SM): gridDim.z =
@@ -551,8 +556,9 @@ bool launch_add_ln_fwd_bf16_to_fp8_w512_g4(const AddLnFwdFp8W512G4Params& p, cud
         !ptr_aligned16(p.gamma) || !ptr_aligned16(p.beta) || !ptr_aligned16(p.ln_out_fp8)) {
         return false;
     }
+    const unsigned int blocks = (static_cast<unsigned int>(p.rows) + 3U) / 4U;
     auto* fn = add_ln_fwd_bf16_to_fp8_w512_g4_kernel;
-    (void)launch_kernel_pdl(g4_row4_blocks(p.rows, 6U), 128U, 0U, stream, fn, p);
+    (void)launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p);
     return true;
 }
 

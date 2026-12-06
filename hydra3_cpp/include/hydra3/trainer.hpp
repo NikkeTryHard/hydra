@@ -238,10 +238,15 @@ public:
     std::uint8_t* tiles_in_fp8 = nullptr;
     std::uint8_t* fp8_grad_a = nullptr;
     std::uint8_t* fp8_grad_res = nullptr;
+    std::uint8_t* fp8_grad_a_g4_alt =
+        nullptr;  // G4 ping-pong slot 1 (only when enable_fp8 && is_g4)
+    std::uint8_t* fp8_grad_res_g4_alt =
+        nullptr;  // G4 ping-pong slot 1 (only when enable_fp8 && is_g4)
     float* fp8_chunk_amax = nullptr;  // 1-float scratch for chunked FP8 AMAX_D_POINTER
     bool fp8_only_acts = false;  // True when ln_attn_out/ln_ff_out/ff0_act are 1B FP8-sized
     bool overwrite_enc_dw_on_c0 = false;  // True during MB0 capture to use beta=0 on encoder dW
     CublasLtContext* cublas_aux_ptr = nullptr;  // Optional 2nd handle for concurrent aux dW
+    const float* d_anchor_kl_coef_ptr = nullptr;  // Dynamic device scalar set during graph capture
     kernels::Fp8DelayedScaleState fp8_scales{};
 
     // v7 G1 gate & Block AttnRes state/scratch (allocated only when enabled in cfg).
@@ -493,6 +498,9 @@ private:
     cudaStream_t aux_stream_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr;
     cudaEvent_t ev_join_ = nullptr;
+    cudaEvent_t ev_res_done_g4_[2]{nullptr, nullptr};
+    cudaEvent_t ev_a_done_g4_[2]{nullptr, nullptr};
+    cudaEvent_t ev_dz_done_g4_ = nullptr;
 };
 
 // Minibatch PPO and behaviour-cloning trainer with three graphed candidate buckets:
@@ -593,8 +601,8 @@ private:
         EpochSummaryBuf summary{};
         float opt_dyn_full[3]{};  // [lr, min_lr, grad_scale]
         std::uint32_t total_decisions = 0U;
+        float anchor_kl_coef = 0.0f;
         float opt_dyn_tail[3]{};
-        std::uint32_t pad = 0U;
     };
 
     struct ArchiveGraphSlot {
@@ -619,7 +627,6 @@ private:
         float cap_eps = 1e-8f;
         float cap_weight_decay = 1e-2f;
         float cap_max_grad_norm = 1.0f;
-        float cap_anchor_kl_coef = 0.0f;
         bool cap_detach_critic_enc = false;
         float cap_enc_lr_scale = 1.0f;
         float cap_anchor_wd = 0.0f;
@@ -644,8 +651,10 @@ private:
     float* d_epoch_first_mb_ = nullptr;
     float* d_epoch_exact_kl_ = nullptr;
     std::uint64_t* d_epoch_actor_rows_ = nullptr;
-    float* d_opt_dyn_ = nullptr;  // Contiguous [lr, min_lr, grad_scale] + d_total_decisions_
+    float* d_opt_dyn_ =
+        nullptr;  // Contiguous [lr, min_lr, grad_scale] + d_total_decisions_ + d_anchor_kl_coef_
     std::uint32_t* d_total_decisions_ = nullptr;
+    float* d_anchor_kl_coef_ = nullptr;
     EpochSummaryBuf* d_epoch_summary_ = nullptr;
     EpochPinnedHost* h_pinned_ = nullptr;
 

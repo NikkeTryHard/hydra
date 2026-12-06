@@ -263,7 +263,7 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     const std::size_t o_eek = p.reserve<float>(slot_idx(ExactKlStatSlot::Count), 16U);
     const std::size_t o_ea = p.reserve<std::uint64_t>(1U, 16U);
     const std::size_t o_ez_end = p.total_bytes(64U);
-    const std::size_t o_dyn = p.reserve<float>(4U, 64U);
+    const std::size_t o_dyn = p.reserve<float>(5U, 64U);
     const std::size_t o_sum = p.reserve<EpochSummaryBuf>(1U, 64U);
     const std::size_t o_tok = p.reserve<std::uint16_t>(B * tok_elems);
     const std::size_t o_desc = p.reserve<std::int8_t>(N * static_cast<std::size_t>(kActionWidth));
@@ -293,6 +293,7 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     d_opt_dyn_ = mb_arena_.at<float>(o_dyn);
     static_assert(sizeof(float) == sizeof(std::uint32_t));
     d_total_decisions_ = reinterpret_cast<std::uint32_t*>(d_opt_dyn_ + 3);
+    d_anchor_kl_coef_ = d_opt_dyn_ + 4;
     d_epoch_summary_ = mb_arena_.at<EpochSummaryBuf>(o_sum);
 
     mb_dst_.tokens = mb_arena_.at<std::uint16_t>(o_tok);
@@ -462,17 +463,20 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
                 CublasLtContext* aux,
                 bool overwrite_c0,
                 bool defer_unpack,
-                bool acc_shared
+                bool acc_shared,
+                const float* anchor_kl_ptr
             )
                 : ws(w) {
                 ws.cublas_aux_ptr = aux;
                 ws.overwrite_enc_dw_on_c0 = overwrite_c0;
+                ws.d_anchor_kl_coef_ptr = anchor_kl_ptr;
                 detail::set_defer_scorer_unpack_for_capture(defer_unpack, acc_shared);
             }
 
             ~WsCaptureGuard() {
                 ws.cublas_aux_ptr = nullptr;
                 ws.overwrite_enc_dw_on_c0 = false;
+                ws.d_anchor_kl_coef_ptr = nullptr;
                 detail::set_defer_scorer_unpack_for_capture(false, false);
             }
 
@@ -483,7 +487,8 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             &trainer.cublas_aux(),
             zero_grads && overwrite_enc_dw,
             defer_scorer_unpack,
-            defer_scorer_unpack && !zero_grads
+            defer_scorer_unpack && !zero_grads,
+            d_anchor_kl_coef_
         );
 
         cudaGraph_t graph = nullptr;
@@ -618,7 +623,6 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             (slot.cap_beta2 != opt_cfg.beta2) || (slot.cap_eps != opt_cfg.eps) ||
             (slot.cap_weight_decay != opt_cfg.weight_decay) ||
             (slot.cap_max_grad_norm != opt_cfg.max_grad_norm) ||
-            (slot.cap_anchor_kl_coef != ppo_cfg.anchor_kl_coef) ||
             (slot.cap_detach_critic_enc != ppo_cfg.detach_critic_encoder) ||
             (slot.cap_enc_lr_scale != opt_cfg.enc_lr_scale) ||
             (slot.cap_anchor_wd != opt_cfg.anchor_wd) ||
@@ -663,7 +667,6 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             slot.cap_eps = opt_cfg.eps;
             slot.cap_weight_decay = opt_cfg.weight_decay;
             slot.cap_max_grad_norm = opt_cfg.max_grad_norm;
-            slot.cap_anchor_kl_coef = ppo_cfg.anchor_kl_coef;
             slot.cap_detach_critic_enc = ppo_cfg.detach_critic_encoder;
             slot.cap_enc_lr_scale = opt_cfg.enc_lr_scale;
             slot.cap_anchor_wd = opt_cfg.anchor_wd;
@@ -684,15 +687,20 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
     h_pinned_->opt_dyn_full[1] = opt_cfg.min_lr;
     h_pinned_->opt_dyn_full[2] = full_gs;
     h_pinned_->total_decisions = static_cast<std::uint32_t>(upload_n);
+    h_pinned_->anchor_kl_coef = ppo_cfg.anchor_kl_coef;
     static_assert(
         offsetof(EpochPinnedHost, total_decisions) ==
         offsetof(EpochPinnedHost, opt_dyn_full) + 3U * sizeof(float)
+    );
+    static_assert(
+        offsetof(EpochPinnedHost, anchor_kl_coef) ==
+        offsetof(EpochPinnedHost, opt_dyn_full) + 4U * sizeof(float)
     );
     cuda_check(
         cudaMemcpyAsync(
             d_opt_dyn_,
             h_pinned_->opt_dyn_full,
-            4U * sizeof(float),
+            5U * sizeof(float),
             cudaMemcpyHostToDevice,
             stream
         ),

@@ -12,7 +12,6 @@
 #include "detail/ln_common.cuh"
 #include "detail/pdl.cuh"
 #include "detail/v7_common.cuh"
-#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels/g4/v7_attnres_g4.cuh"
 
 namespace hydra3::kernels {
@@ -21,37 +20,9 @@ using namespace detail;
 
 namespace {
 
-template <std::size_t kSlots>
-struct SmemSrc {
-    std::uint32_t buf[4U][kSlots][8U][32U];
-};
-
-template <>
-struct SmemSrc<0U> {
-    std::uint32_t dummy;
-};
-
-template <bool kEnabled>
-struct SmemPtrs {
-    const __nv_bfloat16* ptr[5U];
-};
-
-template <>
-struct SmemPtrs<false> {
-    std::uint32_t dummy;
-};
-
 struct F16 {
     float v[16]{};
 };
-
-__device__ __forceinline__ Bf16x8 ldg_bf16x8(const __nv_bfloat16* p) {
-    return unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(p)));
-}
-
-__device__ __forceinline__ Bf16x8 ldg_bf16x8_opt(const __nv_bfloat16* p, int col_off) {
-    return (p != nullptr) ? ldg_bf16x8(p + col_off) : Bf16x8{};
-}
 
 __device__ __forceinline__ void store_fp8x16_evict_last(std::uint8_t* dst, uint2 lo, uint2 hi) {
     __stwb(reinterpret_cast<uint4*>(dst), make_uint4(lo.x, lo.y, hi.x, hi.y));
@@ -130,16 +101,20 @@ __device__ __forceinline__ Bf16x8 compute_delta_bf16x8_vals(
     };
 }
 
-__device__ __forceinline__ Bf16x16
-compute_delta_lane_w512_g4(const AttnResDeltaFwdLnG4Params& a, std::size_t row_col, int col) {
+__device__ __forceinline__ Bf16x16 compute_delta_lane_w512_g4(
+    const AttnResDeltaFwdLnG4Params& a,
+    std::size_t row_col,
+    const std::uint32_t (&s_bias)[8U][32U],
+    int lane
+) {
     const float xi_sign = (a.x_in != nullptr) ? ((a.x_mid != nullptr) ? -1.0f : 1.0f) : 0.0f;
-    const Bf16x16 xi = (a.x_in != nullptr) ? load_bf16x16_evict_last(a.x_in + row_col) : Bf16x16{};
-    const Bf16x16 xm =
-        (a.x_mid != nullptr) ? load_bf16x16_evict_last(a.x_mid + row_col) : Bf16x16{};
+    const Bf16x16 xi = (a.x_in != nullptr) ? load_bf16x16_stream(a.x_in + row_col) : Bf16x16{};
+    const Bf16x16 xm = (a.x_mid != nullptr) ? load_bf16x16_stream(a.x_mid + row_col) : Bf16x16{};
     Bf16x16 ff = load_bf16x16_stream(a.ff2_out + row_col);
     const Bf16x16 pin =
-        (a.partial_in != nullptr) ? load_bf16x16_evict_last(a.partial_in + row_col) : Bf16x16{};
-    const Bf16x8 b0 = ldg_bf16x8_opt(a.ff2_bias, col), b1 = ldg_bf16x8_opt(a.ff2_bias, col + 8);
+        (a.partial_in != nullptr) ? load_bf16x16_stream(a.partial_in + row_col) : Bf16x16{};
+    const Bf16x8 b0 = load_smem_bf16x8(s_bias, 0, lane);
+    const Bf16x8 b1 = load_smem_bf16x8(s_bias, 4, lane);
     ff.lo = compute_delta_bf16x8_vals(xi.lo, xm.lo, ff.lo, pin.lo, xi_sign, b0);
     ff.hi = compute_delta_bf16x8_vals(xi.hi, xm.hi, ff.hi, pin.hi, xi_sign, b1);
     if (a.delta_dst != nullptr) {
@@ -213,7 +188,9 @@ __device__ __forceinline__ void emit_ln_16_g4(
     const F16& r,
     const AttnResDeltaFwdLnG4Params& a,
     std::size_t row_col,
-    int col,
+    const std::uint32_t (&s_gamma)[8U][32U],
+    const std::uint32_t (&s_beta)[8U][32U],
+    int lane,
     float m,
     float rs,
     [[maybe_unused]] float inv_scale,
@@ -222,8 +199,8 @@ __device__ __forceinline__ void emit_ln_16_g4(
     [[maybe_unused]] uint2 fp8_v[2]{};
     [[maybe_unused]] Bf16x16 out{};
     unroll_k<0, 2>([&](auto ch) {
-        const Bf16x8 gm = ldg_bf16x8_opt(a.ln_gamma, col + ch.value * 8);
-        const Bf16x8 bt = ldg_bf16x8_opt(a.ln_beta, col + ch.value * 8);
+        const Bf16x8 gm = load_smem_bf16x8(s_gamma, ch.value * 4, lane);
+        const Bf16x8 bt = load_smem_bf16x8(s_beta, ch.value * 4, lane);
         float y[8];
         ln_half_f16<ch.value * 8>(r, gm, bt, m, rs, y);
         if constexpr (kFp8Out) {
@@ -243,48 +220,60 @@ __device__ __forceinline__ void emit_ln_16_g4(
     if constexpr (kFp8Out) {
         store_fp8x16_evict_last(a.ln_fp8_out + row_col, fp8_v[0], fp8_v[1]);
     } else {
-        store_bf16x16_evict_last(a.ln_out + row_col, out);
+        store_bf16x16_stream(a.ln_out + row_col, out);
     }
 }
 
 template <int kN, bool kFp8Out, bool kEmitG1Gate>
 __global__ __launch_bounds__(128, 6) void block_attnres_delta_fwd_ln_w512_g4_kernel(
-    AttnResDeltaFwdLnG4Params a
+    AttnResDeltaFwdLnG4Params a,
+    int rows_per_warp
 ) {
     constexpr int kWidth = 512;
     constexpr int kElemsPerLane = 16;
     constexpr float kInvW = 1.0f / static_cast<float>(kWidth);
-    constexpr std::size_t kSmS = (kN >= 3) ? static_cast<std::size_t>(kN - 2) : 0U;
 
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-    const int col = lane * kElemsPerLane, row_stride = static_cast<int>(gridDim.x) * 4;
+    const int col = lane * kElemsPerLane;
+    const int row_start = static_cast<int>(blockIdx.x) * (4 * rows_per_warp) + warp * rows_per_warp;
 
-    __shared__ SmemSrc<kSmS> s_src;
-    __shared__ SmemPtrs<(kN >= 3)> s_ptrs;
+    __shared__ std::uint32_t s_const[4U][8U][32U];
+    __shared__ const __nv_bfloat16* s_ptrs[5U];
     __shared__ float s_rms_inv[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_alpha[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_max[4U];
 
-    if constexpr (kN >= 3) {
-        if (tid == 0) {
-            unroll_k<0, 5>([&](auto k_tag) {
-                s_ptrs.ptr[k_tag.value] = a.sources.ptr[k_tag.value];
-            });
-        }
-        __syncthreads();
+    if (tid == 0) {
+        unroll_k<0, 5>([&](auto k_tag) {
+            s_ptrs[k_tag.value] = a.sources.ptr[k_tag.value];
+        });
     }
+    {
+        const __nv_bfloat16* const src_ptr = (warp == 0) ? a.query
+            : (warp == 1)                                ? a.ff2_bias
+            : (warp == 2)                                ? a.ln_gamma
+                                                         : a.ln_beta;
+        const Bf16x8 c0 = (src_ptr != nullptr) ? load_bf16x8(src_ptr + col) : Bf16x8{};
+        store_smem_bf16x8(s_const[warp], 0, lane, c0);
+        const Bf16x8 c1 = (src_ptr != nullptr) ? load_bf16x8(src_ptr + col + 8) : Bf16x8{};
+        store_smem_bf16x8(s_const[warp], 4, lane, c1);
+    }
+    __syncthreads();
     pdl_wait();
 
     const float inv_scale = kFp8Out ? __ldg(a.d_inv_scale) : 0.0f;
     float local_max = 0.0f;
 
-#pragma unroll 1
-    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < a.rows; row += row_stride) {
+    for (int r_off = 0; r_off < rows_per_warp; ++r_off) {
+        const int row = row_start + r_off;
+        if (row >= a.rows) {
+            break;
+        }
         const std::size_t row_col =
             static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
             static_cast<std::size_t>(col);
 
-        const Bf16x16 d_v = compute_delta_lane_w512_g4(a, row_col, col);
+        const Bf16x16 d_v = compute_delta_lane_w512_g4(a, row_col, s_const[1], lane);
         F16 r{};
 
         if constexpr (kN == 1) {
@@ -305,10 +294,11 @@ __global__ __launch_bounds__(128, 6) void block_attnres_delta_fwd_ln_w512_g4_ker
                 a.alpha_out[static_cast<std::size_t>(row) * 5U] = 1.0f;
             }
         } else {
+            [[maybe_unused]] Bf16x16 v_reg0{};
             auto eval_src = [&](int k_idx, const Bf16x16& vec) {
-                float sq_sum = dot8(vec.lo, vec.lo) + dot8(vec.hi, vec.hi);
-                float qdot = dot8(ldg_bf16x8_opt(a.query, col), vec.lo);
-                qdot += dot8(ldg_bf16x8_opt(a.query, col + 8), vec.hi);
+                float sq_sum = 0.0f;
+                float qdot = 0.0f;
+                score_lane_vec<512>(vec, s_const[0], lane, sq_sum, qdot);
                 sq_sum = warp_sum(sq_sum);
                 qdot = warp_sum(qdot);
                 if (lane == 0) {
@@ -318,15 +308,21 @@ __global__ __launch_bounds__(128, 6) void block_attnres_delta_fwd_ln_w512_g4_ker
                 }
             };
 
-            const Bf16x16 v_reg0 = load_bf16x16_evict_last(a.sources.ptr[0] + row_col);
-            eval_src(0, v_reg0);
-            if constexpr (kN >= 3) {
+            if constexpr (kN == 3) {
 #pragma unroll 1
-                for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
-                    const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs.ptr[k_idx] + row_col);
-                    store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 0, lane, vk.lo);
-                    store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 4, lane, vk.hi);
+                for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                    const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
                     eval_src(k_idx, vk);
+                }
+            } else {
+                v_reg0 = load_bf16x16_evict_last(a.sources.ptr[0] + row_col);
+                eval_src(0, v_reg0);
+                if constexpr (kN >= 4) {
+#pragma unroll 1
+                    for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
+                        const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
+                        eval_src(k_idx, vk);
+                    }
                 }
             }
             eval_src(kN - 1, d_v);
@@ -361,14 +357,20 @@ __global__ __launch_bounds__(128, 6) void block_attnres_delta_fwd_ln_w512_g4_ker
                 }
             }
 
-            fma_bf16x16_to_f16(v_reg0, s_alpha[warp][0], r);
-            if constexpr (kN >= 3) {
+            if constexpr (kN == 3) {
 #pragma unroll 1
-                for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
-                    const float ak = s_alpha[warp][k_idx];
-                    const auto& slot = s_src.buf[warp][k_idx - 1];
-                    fma_bf16x8_to_f16<0>(load_smem_bf16x8(slot, 0, lane), ak, r);
-                    fma_bf16x8_to_f16<8>(load_smem_bf16x8(slot, 4, lane), ak, r);
+                for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                    const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
+                    fma_bf16x16_to_f16(vk, s_alpha[warp][k_idx], r);
+                }
+            } else {
+                fma_bf16x16_to_f16(v_reg0, s_alpha[warp][0], r);
+                if constexpr (kN >= 4) {
+#pragma unroll 1
+                    for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
+                        const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
+                        fma_bf16x16_to_f16(vk, s_alpha[warp][k_idx], r);
+                    }
                 }
             }
             fma_bf16x16_to_f16(d_v, s_alpha[warp][kN - 1], r);
@@ -398,10 +400,11 @@ __global__ __launch_bounds__(128, 6) void block_attnres_delta_fwd_ln_w512_g4_ker
             }
         }
 
-        if (row >= a.rows - row_stride) {
+        if (r_off + 1 == rows_per_warp || row + 1 >= a.rows) {
             pdl_trigger();
         }
-        emit_ln_16_g4<kFp8Out>(r, a, row_col, col, m, rs, inv_scale, local_max);
+        emit_ln_16_g4<
+            kFp8Out>(r, a, row_col, s_const[2], s_const[3], lane, m, rs, inv_scale, local_max);
         if constexpr (kEmitG1Gate) {
             emit_delta_g1_gate_512_h8(r, a, row, col, lane);
         }
@@ -440,7 +443,6 @@ inline void dispatch_sources(int n, Fn&& fn) {
 
 template <int kN>
 void reg_fwd_g4_carveout() noexcept {
-    constexpr int kPct = (kN >= 3) ? 100 : 25;
     const void* fns[4] = {
         reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, false>),
         reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, true>),
@@ -448,7 +450,7 @@ void reg_fwd_g4_carveout() noexcept {
         reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, true>)
     };
     for (const void* fn : fns) {
-        set_preferred_smem_carveout(fn, kPct);
+        set_preferred_smem_carveout(fn, 25);
     }
     if constexpr (kN < 5) {
         reg_fwd_g4_carveout<kN + 1>();
@@ -502,9 +504,10 @@ bool launch_block_attnres_delta_fwd_ln_w512_g4(
     }
 
     ensure_fwd_g4_carveout(stream);
-    const unsigned int need = (static_cast<unsigned int>(p.rows) + 3U) / 4U;
-    const unsigned int cap = query_device_profile().sm_grid(6U);
-    const unsigned int blocks = (need < cap) ? need : cap;
+    const int rpw = (p.rows >= 19968) ? 2 : 1;
+    const unsigned int rows_per_cta = static_cast<unsigned int>(4 * rpw);
+    const unsigned int blocks =
+        (static_cast<unsigned int>(p.rows) + rows_per_cta - 1U) / rows_per_cta;
     cudaError_t err = cudaSuccess;
     dispatch_bool(fp8_out, [&](auto fp8_tag) {
         dispatch_bool(want_g1, [&](auto g1_tag) {
@@ -513,7 +516,7 @@ bool launch_block_attnres_delta_fwd_ln_w512_g4(
                     n_tag.value,
                     fp8_tag.value,
                     g1_tag.value>;
-                err = launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p);
+                err = launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p, rpw);
             });
         });
     });

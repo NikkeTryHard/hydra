@@ -63,6 +63,7 @@ run_memcheck "hydra3_gtest_attn" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_attn" --g
 run_memcheck "hydra3_gtest_mxfp8" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_mxfp8" --gtest_brief=1
 run_memcheck "hydra3_gtest_v8_kernels" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_v8_kernels" --gtest_brief=1
 run_memcheck "hydra3_gtest_g4" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_g4" --gtest_brief=1
+run_memcheck "hydra3_gtest_g4_wave3" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_g4_wave3" --gtest_brief=1
 
 run_racecheck "hydra3_gtest_v7" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_v7" --gtest_brief=1
 run_racecheck "hydra3_gtest_scorer_opt" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_scorer_opt" --gtest_brief=1
@@ -71,6 +72,10 @@ run_racecheck "hydra3_gtest_attn" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_attn" --
 run_racecheck "hydra3_gtest_mxfp8" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_mxfp8" --gtest_brief=1
 run_racecheck "hydra3_gtest_v8_kernels" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_v8_kernels" --gtest_brief=1
 run_racecheck "hydra3_gtest_g4" "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_g4" --gtest_brief=1
+run_racecheck "hydra3_gtest_g4_wave3 (custom kernels)" \
+    "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_g4_wave3" \
+    --gtest_brief=1 \
+    "--gtest_filter=G4Wave3.AttnBwdFp8G1G4Parity:G4Wave3.ScorerEditBwdW512G4Parity"
 run_racecheck "hydra3_gtest_v7_rl (custom kernels)" \
     "${BUILD_DIR}/hydra3_cpp/hydra3_gtest_v7_rl" \
     --gtest_brief=1 \

@@ -6,9 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 #include "detail/attn_common.cuh"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
+#include "hydra3/kernels/g4/attn_bwd_g4.cuh"
 
 namespace hydra3::kernels {
 
@@ -786,11 +789,58 @@ void launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
     const bool acc_bias = (dqkv_bias_grad_f32 != nullptr);
     const bool gated = (gate_probs != nullptr);
 
+    if (query_device_profile().is_g4 && seq_len == 39 && heads == 8 && head_dim == 64) {
+        const AttnBwdFp8G4Params g4_p{
+            qkv_fp8,
+            d_qkv_scale,
+            d_y_bf16,
+            gate_probs,
+            lse,
+            dqkv_fp8,
+            dqkv_bias_grad_f32,
+            d_inv_scale,
+            d_amax_cur,
+            dz_out,
+            d_b_gate_f32,
+            batch,
+            scale
+        };
+        if (launch_attn_bwd_qkv_fp8_g1_g4(g4_p, stream)) {
+            return;
+        }
+    }
+    using DispatchFn = decltype(&dispatch_attn_bwd_fp8_g1<64, 8, true, true>);
+    DispatchFn fn = nullptr;
     if (seq_len == 39 && heads == 8 && head_dim == 64) {
-        auto fn = acc_bias ? (gated ? &dispatch_attn_bwd_fp8_g1<64, 8, true, true>
-                                    : &dispatch_attn_bwd_fp8_g1<64, 8, true, false>)
-                           : (gated ? &dispatch_attn_bwd_fp8_g1<64, 8, false, true>
-                                    : &dispatch_attn_bwd_fp8_g1<64, 8, false, false>);
+        fn = acc_bias ? (gated ? &dispatch_attn_bwd_fp8_g1<64, 8, true, true>
+                               : &dispatch_attn_bwd_fp8_g1<64, 8, true, false>)
+                      : (gated ? &dispatch_attn_bwd_fp8_g1<64, 8, false, true>
+                               : &dispatch_attn_bwd_fp8_g1<64, 8, false, false>);
+    } else if (seq_len == 39 && heads == 4 && head_dim == 32) {
+        if (gated) {
+            fn = acc_bias ? &dispatch_attn_bwd_fp8_g1<32, 4, true, true>
+                          : &dispatch_attn_bwd_fp8_g1<32, 4, false, true>;
+        } else {
+            auto launch_d32 = [&](auto acc_tag) {
+                constexpr bool kAcc = decltype(acc_tag)::value;
+                attn_bwd_qkv_fp8_d32_h4_kernel<kAcc><<<grid, 96, 0, stream>>>(
+                    qkv_fp8,
+                    d_qkv_scale,
+                    d_y_bf16,
+                    lse,
+                    dqkv_fp8,
+                    kAcc ? dqkv_bias_grad_f32 : nullptr,
+                    d_inv_scale,
+                    d_amax_cur,
+                    scale
+                );
+            };
+            acc_bias ? launch_d32(std::true_type{}) : launch_d32(std::false_type{});
+        }
+    } else {
+        throw std::invalid_argument("Unsupported FP8-input attention backward geometry");
+    }
+    if (fn != nullptr) {
         fn(grid,
            stream,
            qkv_fp8,
@@ -805,51 +855,6 @@ void launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
            dz_out,
            d_b_gate_f32,
            scale);
-    } else if (seq_len == 39 && heads == 4 && head_dim == 32) {
-        if (gated) {
-            auto fn = acc_bias ? &dispatch_attn_bwd_fp8_g1<32, 4, true, true>
-                               : &dispatch_attn_bwd_fp8_g1<32, 4, false, true>;
-            fn(grid,
-               stream,
-               qkv_fp8,
-               d_qkv_scale,
-               d_y_bf16,
-               gate_probs,
-               lse,
-               dqkv_fp8,
-               dqkv_bias_grad_f32,
-               d_inv_scale,
-               d_amax_cur,
-               dz_out,
-               d_b_gate_f32,
-               scale);
-        } else if (acc_bias) {
-            attn_bwd_qkv_fp8_d32_h4_kernel<true><<<grid, 96, 0, stream>>>(
-                qkv_fp8,
-                d_qkv_scale,
-                d_y_bf16,
-                lse,
-                dqkv_fp8,
-                dqkv_bias_grad_f32,
-                d_inv_scale,
-                d_amax_cur,
-                scale
-            );
-        } else {
-            attn_bwd_qkv_fp8_d32_h4_kernel<false><<<grid, 96, 0, stream>>>(
-                qkv_fp8,
-                d_qkv_scale,
-                d_y_bf16,
-                lse,
-                dqkv_fp8,
-                nullptr,
-                d_inv_scale,
-                d_amax_cur,
-                scale
-            );
-        }
-    } else {
-        throw std::invalid_argument("Unsupported FP8-input attention backward geometry");
     }
 }
 

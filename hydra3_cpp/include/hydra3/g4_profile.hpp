@@ -55,15 +55,16 @@ struct DeviceProfile {
     p.max_persist_l2_bytes = max_persist_l2_bytes;
     p.max_window_bytes = max_window_bytes;
     p.total_vram_bytes = total_vram_bytes;
-    const bool native_g4 = (p.sm_count >= kG4MinSmCount) && (l2_bytes >= kG4MinL2Bytes);
+    const bool large_l2 = (l2_bytes >= kG4MinL2Bytes);
+    const bool native_g4 = (p.sm_count >= kG4MinSmCount) && large_l2;
     p.is_g4 = native_g4 || force_g4_env;
     p.forced_g4_env = !native_g4 && force_g4_env;
     if (!p.is_g4) {
         return p;
     }
     const bool large_vram = (total_vram_bytes >= kG4LargeVramThresholdBytes);
-    p.enc_train_chunk_w512 = 1024;
-    p.enc_rollout_chunk_w512 = 512;
+    p.enc_train_chunk_w512 = large_l2 ? 512 : 256;
+    p.enc_rollout_chunk_w512 = large_l2 ? 256 : 128;
     p.grid_scale_sm = static_cast<unsigned int>(p.sm_count);
     p.cublas_ws_bytes =
         large_vram ? (std::size_t{128U} * 1024U * 1024U) : (std::size_t{32U} * 1024U * 1024U);
@@ -73,7 +74,7 @@ struct DeviceProfile {
     p.cublas_probe_inplace_dw = true;
     p.init_perm_cap =
         large_vram ? (std::size_t{8U} * 1024U * 1024U) : (std::size_t{2U} * 1024U * 1024U);
-    p.enable_w512_attnres_l2_persist = true;
+    p.enable_w512_attnres_l2_persist = large_l2;
     p.use_wide_bucket_steps = true;
     p.anchor_chunk_b = large_vram ? 2048 : 1024;
     p.anchor_cand_cap = large_vram ? 32768 : 16384;

@@ -17,21 +17,20 @@ namespace hydra3::kernels {
 
 namespace {
 
-inline constexpr int kWsTileM = 128;
-inline constexpr int kWsTileN = 128;
-inline constexpr int kWsTileK = 64;
-inline constexpr int kWsStages = 4;
-inline constexpr int kWsPreStages = 2;
+inline constexpr int kWsTileM = 128, kWsTileN = 128, kWsTileK = 64;
+inline constexpr int kWsStages = 4, kWsPreStages = 2;
 inline constexpr std::uint32_t kWsStageBytesA = static_cast<std::uint32_t>(kWsTileM * kWsTileK);
 inline constexpr std::uint32_t kWsStageBytesB = static_cast<std::uint32_t>(kWsTileN * kWsTileK);
 inline constexpr std::uint32_t kWsStageBytesPre = static_cast<std::uint32_t>(kWsTileM * kWsTileN);
 inline constexpr std::uint32_t kWsTxBytesAB = kWsStageBytesA + kWsStageBytesB;
 inline constexpr std::size_t kWsPreOff = static_cast<std::size_t>(kWsStages) * kWsTxBytesAB;
-inline constexpr int kWsDxG4SmemBytes =
-    static_cast<int>(kWsPreOff + static_cast<std::size_t>(kWsPreStages) * kWsStageBytesPre + 256U);
+inline constexpr std::size_t kWsDxG4LutOff =
+    kWsPreOff + static_cast<std::size_t>(kWsPreStages) * kWsStageBytesPre + 256U;
+inline constexpr int kWsDxG4SmemBytes = static_cast<int>(kWsDxG4LutOff) + 1024;
 
 static_assert(kWsPreOff == 65536U);
-static_assert(kWsDxG4SmemBytes == 98560);
+static_assert(kWsDxG4LutOff == 98560U);
+static_assert(kWsDxG4SmemBytes == 99584);
 static_assert(kWsDxG4SmemBytes <= 101376);
 
 struct WsDxG4Args {
@@ -42,6 +41,62 @@ struct WsDxG4Args {
     const float* d_inv_scale_out;
     std::uint32_t* d_amax_out;
     int m, n, k;
+};
+
+// Exact-erf dGELU(qi * 0.05) 256-entry LUT loaded once per CTA into SMEM s_lut.
+[[maybe_unused]] __device__ const float kDgeluI8LutG4[256] = {
+    -3.17872131e-09f, -4.33624144e-09f, -5.90008018e-09f, -8.00728503e-09f, -1.08391444e-08f,
+    -1.46347895e-08f, -1.97087516e-08f, -2.64735569e-08f, -3.54687095e-08f, -4.73977511e-08f,
+    -6.31754975e-08f, -8.39880505e-08f, -1.11368793e-07f, -1.47294312e-07f, -1.94305069e-07f,
+    -2.55656712e-07f, -3.35509158e-07f, -4.39162086e-07f, -5.73347240e-07f, -7.46589979e-07f,
+    -9.69654948e-07f, -1.25609350e-06f, -1.62291374e-06f, -2.09139766e-06f, -2.68809412e-06f,
+    -3.44602098e-06f, -4.40611519e-06f, -5.61897508e-06f, -7.14694600e-06f, -9.06660706e-06f,
+    -1.14717244e-05f, -1.44767442e-05f, -1.82209075e-05f, -2.28730764e-05f, -2.86373709e-05f,
+    -3.57597233e-05f, -4.45354648e-05f, -5.53180666e-05f, -6.85291619e-05f, -8.46699809e-05f,
+    -1.04334330e-04f, -1.28223244e-04f, -1.57161441e-04f, -1.92115680e-04f, -2.34215136e-04f,
+    -2.84773847e-04f, -3.45315288e-04f, -4.17599059e-04f, -5.03649661e-04f, -6.05787218e-04f,
+    -7.26659994e-04f, -8.69278421e-04f, -1.03705027e-03f, -1.23381652e-03f, -1.46388727e-03f,
+    -1.73207700e-03f, -2.04373836e-03f, -2.40479327e-03f, -2.82176035e-03f, -3.30177719e-03f,
+    -3.85261591e-03f, -4.48269039e-03f, -5.20105336e-03f, -6.01738114e-03f, -6.94194431e-03f,
+    -7.98556169e-03f, -9.15953586e-03f, -1.04755676e-02f, -1.19456472e-02f, -1.35819211e-02f,
+    -1.53965307e-02f, -1.74014236e-02f, -1.96081341e-02f, -2.20275336e-02f, -2.46695502e-02f,
+    -2.75428570e-02f, -3.06545320e-02f, -3.40096892e-02f, -3.76110859e-02f, -4.14587075e-02f,
+    -4.55493368e-02f, -4.98761113e-02f, -5.44280768e-02f, -5.91897440e-02f, -6.41406567e-02f,
+    -6.92549820e-02f, -7.45011310e-02f, -7.98414227e-02f, -8.52318011e-02f, -9.06216173e-02f,
+    -9.59534883e-02f, -1.01163243e-01f, -1.06179966e-01f, -1.10926151e-01f, -1.15317969e-01f,
+    -1.19265657e-01f, -1.22674044e-01f, -1.25443193e-01f, -1.27469192e-01f, -1.28645062e-01f,
+    -1.28861793e-01f, -1.28009500e-01f, -1.25978685e-01f, -1.22661583e-01f, -1.17953596e-01f,
+    -1.11754773e-01f, -1.03971334e-01f, -9.45171913e-02f, -8.33154706e-02f, -7.02999773e-02f,
+    -5.54165996e-02f, -3.86246101e-02f, -1.98978436e-02f, 7.74278261e-04f,  2.33858989e-02f,
+    4.79140770e-02f,  7.43183560e-02f,  1.02540567e-01f,  1.32504875e-01f,  1.64118087e-01f,
+    1.97270202e-01f,  2.31835227e-01f,  2.67672233e-01f,  3.04626645e-01f,  3.42531752e-01f,
+    3.81210408e-01f,  4.20476908e-01f,  4.60138998e-01f,  5.00000000e-01f,  5.39861002e-01f,
+    5.79523092e-01f,  6.18789592e-01f,  6.57468248e-01f,  6.95373355e-01f,  7.32327767e-01f,
+    7.68164773e-01f,  8.02729798e-01f,  8.35881913e-01f,  8.67495125e-01f,  8.97459433e-01f,
+    9.25681644e-01f,  9.52085923e-01f,  9.76614101e-01f,  9.99225722e-01f,  1.01989784e+00f,
+    1.03862461e+00f,  1.05541660e+00f,  1.07029998e+00f,  1.08331547e+00f,  1.09451719e+00f,
+    1.10397133e+00f,  1.11175477e+00f,  1.11795360e+00f,  1.12266158e+00f,  1.12597869e+00f,
+    1.12800950e+00f,  1.12886179e+00f,  1.12864506e+00f,  1.12746919e+00f,  1.12544319e+00f,
+    1.12267404e+00f,  1.11926566e+00f,  1.11531797e+00f,  1.11092615e+00f,  1.10617997e+00f,
+    1.10116324e+00f,  1.09595349e+00f,  1.09062162e+00f,  1.08523180e+00f,  1.07984142e+00f,
+    1.07450113e+00f,  1.06925498e+00f,  1.06414066e+00f,  1.05918974e+00f,  1.05442808e+00f,
+    1.04987611e+00f,  1.04554934e+00f,  1.04145871e+00f,  1.03761109e+00f,  1.03400969e+00f,
+    1.03065453e+00f,  1.02754286e+00f,  1.02466955e+00f,  1.02202753e+00f,  1.01960813e+00f,
+    1.01740142e+00f,  1.01539653e+00f,  1.01358192e+00f,  1.01194565e+00f,  1.01047557e+00f,
+    1.00915954e+00f,  1.00798556e+00f,  1.00694194e+00f,  1.00601738e+00f,  1.00520105e+00f,
+    1.00448269e+00f,  1.00385262e+00f,  1.00330178e+00f,  1.00282176e+00f,  1.00240479e+00f,
+    1.00204374e+00f,  1.00173208e+00f,  1.00146389e+00f,  1.00123382e+00f,  1.00103705e+00f,
+    1.00086928e+00f,  1.00072666e+00f,  1.00060579e+00f,  1.00050365e+00f,  1.00041760e+00f,
+    1.00034532e+00f,  1.00028477e+00f,  1.00023422e+00f,  1.00019212e+00f,  1.00015716e+00f,
+    1.00012822e+00f,  1.00010433e+00f,  1.00008467e+00f,  1.00006853e+00f,  1.00005532e+00f,
+    1.00004454e+00f,  1.00003576e+00f,  1.00002864e+00f,  1.00002287e+00f,  1.00001822e+00f,
+    1.00001448e+00f,  1.00001147e+00f,  1.00000907e+00f,  1.00000715e+00f,  1.00000562e+00f,
+    1.00000441e+00f,  1.00000345e+00f,  1.00000269e+00f,  1.00000209e+00f,  1.00000162e+00f,
+    1.00000126e+00f,  1.00000097e+00f,  1.00000075e+00f,  1.00000057e+00f,  1.00000044e+00f,
+    1.00000034e+00f,  1.00000026e+00f,  1.00000019e+00f,  1.00000015e+00f,  1.00000011e+00f,
+    1.00000008e+00f,  1.00000006e+00f,  1.00000005e+00f,  1.00000004e+00f,  1.00000003e+00f,
+    1.00000002e+00f,  1.00000001e+00f,  1.00000001e+00f,  1.00000001e+00f,  1.00000001e+00f,
+    1.00000000e+00f,
 };
 
 #if HYDRA3_SM120A_MXFP8
@@ -122,20 +177,6 @@ __device__ __forceinline__ void mma_e5m2_pair(
     }
 }
 
-// Register-only dGELU(x) using hardware MUFU tanh.approx + ex2.approx.
-// Eliminates the 64 bank-conflicted s_lut LDS.32 lookups per tile epilogue.
-__device__ __forceinline__ float fast_dgelu_f32(float x) {
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    constexpr float kInvSqrt2Pi = 0.3989422804014327f;
-    constexpr float kNegHalfLog2E = -0.7213475204444817f;
-    const float x2 = x * x;
-    const float u = kSqrt2OverPi * x * fmaf(0.044715f, x2, 1.0f);
-    float th = 0.0f, ex = 0.0f;
-    asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(u));
-    asm("ex2.approx.f32 %0, %1;\n" : "=f"(ex) : "f"(kNegHalfLog2E * x2));
-    return fmaf(kInvSqrt2Pi * x, ex, 0.5f * (1.0f + th));
-}
-
 __device__ __forceinline__ void reduce_warp_db_pair(float& lo, float& hi) {
 #pragma unroll
     for (int off = 4; off <= 16; off <<= 1) {
@@ -203,7 +244,7 @@ __device__ __forceinline__ void reduce_amax_warps8(
 // 2-stage 128B-swizzled sPre fused FF2 dX + dGELU + bgrad + FP8 E5M2 kernel.
 // Uses pre-transposed w_e4m3_t ([ff, width]) with ldmatrix_x4 (zero MT1616
 // transpose tax), vectorized LDS.128 sPre loads + unpack_64b_row_quad,
-// register-only MUFU dGELU (no SMEM LUT), and red.global.v2.f32.add bgrad.
+// SMEM exact-erf dGELU LUT (zero SFU stall), and red.global.v2.f32.add bgrad.
 __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
     const __grid_constant__ CUtensorMap tma_a,
     const __grid_constant__ CUtensorMap tma_b,
@@ -222,6 +263,10 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
+    auto* s_lut = reinterpret_cast<float*>(smem + kWsDxG4LutOff);
+    if (tid < 256) {
+        s_lut[tid] = __ldg(&kDgeluI8LutG4[tid]);
+    }
     if (warp == 0 && elect_one_ws()) {
         mbar_pairs_ws<kWsStages, true>(full0, empty0);
         mbar_pairs_ws<kWsPreStages, true>(pre_full0, pre_empty0);
@@ -375,14 +420,13 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                     detail::unpack_64b_row_quad(pre_v, q_id, pre_p);
 #pragma unroll
                     for (int ni = 0; ni < 8; ++ni) {
-                        const float x0 =
-                            static_cast<float>(static_cast<std::int8_t>(pre_p[ni] & 0xFFU)) * 0.05f;
-                        const float x1 =
-                            static_cast<float>(static_cast<std::int8_t>(pre_p[ni] >> 8U)) * 0.05f;
+                        const int qi0 =
+                            static_cast<int>(static_cast<std::int8_t>(pre_p[ni] & 0xFFU));
+                        const int qi1 = static_cast<int>(static_cast<std::int8_t>(pre_p[ni] >> 8U));
                         const float g0 =
-                            valid ? (acc[mi][ni][sub * 2 + 0] * alpha * fast_dgelu_f32(x0)) : 0.0f;
+                            valid ? (acc[mi][ni][sub * 2 + 0] * alpha * s_lut[qi0 + 128]) : 0.0f;
                         const float g1 =
-                            valid ? (acc[mi][ni][sub * 2 + 1] * alpha * fast_dgelu_f32(x1)) : 0.0f;
+                            valid ? (acc[mi][ni][sub * 2 + 1] * alpha * s_lut[qi1 + 128]) : 0.0f;
                         db_lo[ni] += g0;
                         db_hi[ni] += g1;
                         local_max = fmaxf(local_max, fmaxf(fabsf(g0), fabsf(g1)));
@@ -482,7 +526,7 @@ void ensure_sm120a_ffn_g4_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
     std::call_once(once, [stream]() {
         // Temporarily relax thread capture mode if first launch occurs inside a
-        // captured CUDA Graph so the 98.5 KiB dynamic SMEM opt-in still lands.
+        // captured CUDA Graph so the 99.6 KiB dynamic SMEM opt-in still lands.
         const bool capturing = detail::stream_is_capturing(stream);
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
         const bool swapped =

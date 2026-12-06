@@ -1782,6 +1782,63 @@
         "engine_parity": "OK: 7 checkpoints reproduce the pinned trace (23 turns)",
         "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, hydra3_gtest_v7_rl, hydra3_gtest_mxfp8, hydra3_parity_test --mode v7, check_wavec_kl_nvfp4)"
       }
+    },
+    "hydra3_v7_24m_fp8_g4_waves_1_3": {
+      "target_gpu": "Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition: sm_120a, 188 SMs, 128 MB L2, 96 GB GDDR7)",
+      "local_verification_gpu": "NVIDIA GeForce RTX 5070 (sm_120a, 48 SMs, 48 MB L2, 12 GB GDDR7, CUDA 13.5)",
+      "protocol": "hydra3 bench --v7 --width 512 --depth 8 --heads 8 --ff 1408 --scorer edit --precision fp8 --games 512 --generations 1 --epochs 1 --minibatch 512 (default RTX 5070 path vs HYDRA3_FORCE_G4_PROFILE=1 forced-G4 dispatch)",
+      "e2e_bench_rtx5070": {
+        "default_rtx5070_preserved": {
+          "rollout_ms": 7656.01,
+          "learner_ms": 24414.98,
+          "total_ms": 32070.99,
+          "e2e_dec_per_s": 16963,
+          "train_ws_mib": 1855.75,
+          "nonfinite_skips": 0,
+          "baseline_e2e_dec_per_s": 16767
+        },
+        "forced_g4_wave3_final": {
+          "rollout_ms": 7554.54,
+          "learner_ms": 23715.04,
+          "total_ms": 31269.58,
+          "e2e_dec_per_s": 17526,
+          "peak_run_e2e_dec_per_s": 18042,
+          "train_ws_mib": 1894.75,
+          "nonfinite_skips": 0,
+          "note": "Ping-pong aux-stream dW buffers add +39 MiB only when is_g4 && enable_fp8 (0 bytes on RTX 5070); L2-gated chunks (512/256) and L2 persistence activate only when l2_bytes >= 96 MiB."
+        }
+      },
+      "nsys_per_kernel_rtx5070_forced_g4_vs_baseline": {
+        "ff2_dx_g4": {"base_us": 142.57, "g4_us": 111.96, "delta_pct": -21.5, "base_total_ms": 4872.6, "g4_total_ms": 3819.0},
+        "scorer_edit_bwd_g4": {"base_us": 339.36, "g4_us": 263.81, "delta_pct": -22.3, "base_total_ms": 724.9, "g4_total_ms": 562.4, "note": "30992 B SMEM fits 3 CTAs/SM (+50% occupancy over 2-CTA baseline)"},
+        "ln_bwd_w512_g4": {"base_us": 85.90, "g4_us": 82.63, "delta_pct": -3.8, "base_total_ms": 3486.0, "g4_total_ms": 3347.3},
+        "add_ln_fwd_w512_g4": {"base_us": 12.45, "g4_us": 12.08, "delta_pct": -3.0, "base_total_ms": 1322.4, "g4_total_ms": 1276.1},
+        "attnres_fwd_w512_g4": {"base_us": 57.33, "g4_us": 57.53, "delta_pct": 0.3, "base_total_ms": 6087.4, "g4_total_ms": 6075.0},
+        "ln_bwd_attnres_bwd_w512_g4": {"base_us": 195.24, "g4_us": 195.82, "delta_pct": 0.3, "base_total_ms": 7506.6, "g4_total_ms": 7514.9},
+        "attn_bwd_fp8_g1_g4": {"base_us": 59.53, "g4_us": 59.61, "delta_pct": 0.1, "base_total_ms": 2034.4, "g4_total_ms": 2033.3},
+        "g1_gate_proj_dw_g4": {"base_us": 18.84, "g4_us": 29.69, "note": "Runs concurrently on aux_stream_ overlapped with main-stream backward (hidden wall time)"}
+      },
+      "kernel_resource_usage_sm120a_g4": {
+        "mxfp8_ffn_ws288_ff2_dx_g4_kernel": {"reg": 154, "stack": 0, "static_shared_bytes": 1024, "dynamic_shared_bytes": 99584},
+        "block_attnres_delta_fwd_ln_w512_g4_kernel_k5": {"reg": 80, "stack": 0, "static_shared_bytes": 5336},
+        "ln_bwd_attnres_bwd_w512_g4_kernel_k5_dual": {"reg": 167, "stack": 0, "static_shared_bytes": 30244},
+        "ln_bwd_bf16_w512_g4_kernel_fp8": {"reg": 96, "stack": 0, "static_shared_bytes": 9488},
+        "add_ln_fwd_bf16_to_fp8_w512_g4_kernel": {"reg": 48, "stack": 0, "static_shared_bytes": 0},
+        "g1_gate_proj_dw_g4_kernel": {"reg": 96, "stack": 0, "static_shared_bytes": 9472},
+        "attn_bwd_qkv_fp8_g1_g4_kernel": {"reg": 80, "stack": 0, "static_shared_bytes": 12672},
+        "fused_desc_edit_bwd_bf16_w512_g4_kernel_clip": {"reg": 109, "stack": 0, "static_shared_bytes": 30992},
+        "fused_desc_edit_bwd_bf16_w512_g4_kernel_noclip": {"reg": 90, "stack": 0, "static_shared_bytes": 30720}
+      },
+      "verification_gates": {
+        "test_fast_ctest": "73/73 passed (all 7 *_zero_spill suites STACK:0, hydra3_code_hygiene 187/187)",
+        "warnings": "0 host and CUDA warnings (-Werror)",
+        "hydra3_cppcheck": "0 findings",
+        "hydra3_clang_tidy": "0 diagnostics",
+        "cppcheck": "0 findings",
+        "engine_parity": "PASS",
+        "test_sanitizer": "memcheck 11/11 (0 errors) + racecheck 9/9 (0 hazards/errors/warnings) + forced-G4 memcheck/racecheck 0 errors/hazards",
+        "asan_cpu": "46/46 passed"
+      }
     }
   }
 }

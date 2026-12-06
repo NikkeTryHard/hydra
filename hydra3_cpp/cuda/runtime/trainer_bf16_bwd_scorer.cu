@@ -119,6 +119,16 @@ void PolicyTrainer::backward_bf16_impl(
     const bool run_mxfp8_fused = run_qkv_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) &&
         !cfg.gated_attn && (W == 128) && (F > 0) && ((F % 128) == 0) && !cfg.attn_res &&
         kernels::mxfp8_fused_gemm_available();
+    const bool g4_aux_fork = query_device_profile().is_g4 && (W != 128) &&
+        (aux_stream_ != nullptr) && (ev_fork_ != nullptr) && (ev_join_ != nullptr);
+    auto fork_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_fork_, stream), "scorer_bwd fork record");
+        cuda_check(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), "scorer_bwd fork wait");
+    };
+    auto join_aux = [&]() {
+        cuda_check(cudaEventRecord(ev_join_, aux_stream_), "scorer_bwd join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "scorer_bwd join wait");
+    };
     const auto& sc = ws.fp8_scales;
     const int s_tile = fp8_tile_slot(cfg.depth);
     const auto& pk = params.packed_bf16();
@@ -197,16 +207,21 @@ void PolicyTrainer::backward_bf16_impl(
                 critic_dw_stream
             );
         } else {
-            cublas_.linear_bwd_dw_bf16_f32(
-                batch,
-                W,
-                2 * W,
-                ws.d_branch,
-                ws.critic_ln,
-                optim.grad(params, ids.critic1_w),
-                true,
-                stream
-            );
+            if (g4_aux_fork) {
+                fork_aux();
+                forked_critic_dw = true;
+            }
+            (g4_aux_fork ? cublas_aux_ : cublas_)
+                .linear_bwd_dw_bf16_f32(
+                    batch,
+                    W,
+                    2 * W,
+                    ws.d_branch,
+                    ws.critic_ln,
+                    optim.grad(params, ids.critic1_w),
+                    true,
+                    g4_aux_fork ? aux_stream_ : stream
+                );
         }
         cublas_.linear_bwd_dx_bf16(
             batch,
@@ -270,6 +285,7 @@ void PolicyTrainer::backward_bf16_impl(
     const std::size_t cand_w = static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W);
     __nv_bfloat16* d_desc_hid = ws.d_aux;
     __nv_bfloat16* d_delta_hid = ws.d_aux + cand_w;
+    bool forked_edit_dw = false;
     if (is_edit && W == 128) {
         // Single fused persistent backward dX + dGELU + LN_BWD + 1D grad kernel.
         // The 5 pre-GEMM BF16 gradients safely overwrite their now-dead forward buffers
@@ -379,13 +395,37 @@ void PolicyTrainer::backward_bf16_impl(
         auto g = [&](int wid) {
             return optim.grad(params, wid);
         };
+        auto dx_cand = [&](int ki, const __nv_bfloat16* dy, int id, __nv_bfloat16* dx) {
+            cublas_.linear_bwd_dx_bf16(cand_rows, W, ki, dy, params.bf16(id), dx, false, stream);
+        };
+        auto dw_cand =
+            [&](int ki, const __nv_bfloat16* dy, const __nv_bfloat16* x, int id, bool on_aux) {
+                (on_aux ? cublas_aux_ : cublas_)
+                    .linear_bwd_dw_bf16_f32(
+                        cand_rows,
+                        W,
+                        ki,
+                        dy,
+                        x,
+                        g(id),
+                        true,
+                        on_aux ? aux_stream_ : stream
+                    );
+            };
         auto b_bf16 = [&](int ki,
                           const __nv_bfloat16* dy,
                           const __nv_bfloat16* x,
                           int id,
                           __nv_bfloat16* dx) {
-            cublas_.linear_bwd_dw_bf16_f32(cand_rows, W, ki, dy, x, g(id), true, stream);
-            cublas_.linear_bwd_dx_bf16(cand_rows, W, ki, dy, params.bf16(id), dx, false, stream);
+            if (g4_aux_fork) {
+                fork_aux();
+                dx_cand(ki, dy, id, dx);
+                dw_cand(ki, dy, x, id, true);
+                join_aux();
+            } else {
+                dw_cand(ki, dy, x, id, false);
+                dx_cand(ki, dy, id, dx);
+            }
         };
         auto* s3w = params.bf16(ids.score3_w);
         kernels::launch_dot1_bias_bwd_bf16(
@@ -459,8 +499,17 @@ void PolicyTrainer::backward_bf16_impl(
                 stream,
                 g(ids.desc_p2_b)
             );
-            b_bf16(W, d_priv, ws.delta_hid, ids.edit2_w, d_delta_hid);
-            b_bf16(W, d_pub, ws.desc_hid, ids.desc_p2_w, d_desc_hid);
+            if (g4_aux_fork) {
+                fork_aux();
+                forked_edit_dw = true;
+                dx_cand(W, d_priv, ids.edit2_w, d_delta_hid);
+                dx_cand(W, d_pub, ids.desc_p2_w, d_desc_hid);
+                dw_cand(W, d_priv, ws.delta_hid, ids.edit2_w, true);
+                dw_cand(W, d_pub, ws.desc_hid, ids.desc_p2_w, true);
+            } else {
+                b_bf16(W, d_priv, ws.delta_hid, ids.edit2_w, d_delta_hid);
+                b_bf16(W, d_pub, ws.desc_hid, ids.desc_p2_w, d_desc_hid);
+            }
         } else {
             b_bf16(W, ws.d_branch, ws.desc_hid, ids.desc_p2_w, d_desc_hid);
         }
@@ -495,6 +544,9 @@ void PolicyTrainer::backward_bf16_impl(
         run_fp8 ? (sc.inv_scale + s_dtile) : nullptr,
         run_fp8 ? (sc.amax_cur + s_dtile) : nullptr
     );
+    if (forked_edit_dw) {
+        join_aux();
+    }
 
     __nv_bfloat16* d_tiles = ws.d_branch;
     __nv_bfloat16* d_seats = d_tiles + tiles_elems;
@@ -511,6 +563,10 @@ void PolicyTrainer::backward_bf16_impl(
                 tile_all_elems,
                 stream
             );
+        }
+        if (g4_aux_fork) {
+            fork_aux();
+            forked_aux = true;
         }
         if (run_mxfp8_fused && (tile_cols % 128) == 0) {
             cudaStream_t dw_stream = stream;
@@ -533,18 +589,19 @@ void PolicyTrainer::backward_bf16_impl(
                 dw_stream
             );
         } else {
-            cublas_.linear_bwd_dw_fp8_f32(
-                batch * kTileFaces,
-                tile_cols,
-                W,
-                ws.fp8_grad_a,
-                sc.scale + s_dtile,
-                ws.tiles_in_fp8,
-                sc.scale + s_tile,
-                ws.shared_grads.d_w_tile_all,
-                acc_shared,
-                stream
-            );
+            (g4_aux_fork ? cublas_aux_ : cublas_)
+                .linear_bwd_dw_fp8_f32(
+                    batch * kTileFaces,
+                    tile_cols,
+                    W,
+                    ws.fp8_grad_a,
+                    sc.scale + s_dtile,
+                    ws.tiles_in_fp8,
+                    sc.scale + s_tile,
+                    ws.shared_grads.d_w_tile_all,
+                    acc_shared,
+                    g4_aux_fork ? aux_stream_ : stream
+                );
         }
         if (run_mxfp8_fused && tile_cols == 384) {
             kernels::launch_mxfp8_k384_dx_bf16(
@@ -571,16 +628,21 @@ void PolicyTrainer::backward_bf16_impl(
             );
         }
     } else {
-        cublas_.linear_bwd_dw_bf16_f32(
-            batch * kTileFaces,
-            tile_cols,
-            W,
-            d_tile_all,
-            tiles_in,
-            ws.shared_grads.d_w_tile_all,
-            acc_shared,
-            stream
-        );
+        if (g4_aux_fork) {
+            fork_aux();
+            forked_aux = true;
+        }
+        (g4_aux_fork ? cublas_aux_ : cublas_)
+            .linear_bwd_dw_bf16_f32(
+                batch * kTileFaces,
+                tile_cols,
+                W,
+                d_tile_all,
+                tiles_in,
+                ws.shared_grads.d_w_tile_all,
+                acc_shared,
+                g4_aux_fork ? aux_stream_ : stream
+            );
         cublas_.linear_bwd_dx_bf16(
             batch * kTileFaces,
             tile_cols,
@@ -594,6 +656,7 @@ void PolicyTrainer::backward_bf16_impl(
     }
 
     const cudaStream_t sg_dw_stream = forked_aux ? aux_stream_ : stream;
+    CublasLtContext& sg_dw_ctx = g4_aux_fork ? cublas_aux_ : cublas_;
     if (W == 128) {
         kernels::launch_bf16_dw_fp32(
             d_seat_proj,
@@ -606,7 +669,7 @@ void PolicyTrainer::backward_bf16_impl(
             sg_dw_stream
         );
     } else {
-        cublas_.linear_bwd_dw_bf16_f32(
+        sg_dw_ctx.linear_bwd_dw_bf16_f32(
             batch * kSeatTokens,
             W,
             W,
@@ -614,7 +677,7 @@ void PolicyTrainer::backward_bf16_impl(
             seats_in,
             ws.shared_grads.d_w_seat,
             acc_shared,
-            stream
+            g4_aux_fork ? aux_stream_ : stream
         );
     }
     cublas_.linear_bwd_dx_bf16(
@@ -639,7 +702,7 @@ void PolicyTrainer::backward_bf16_impl(
             sg_dw_stream
         );
     } else {
-        cublas_.linear_bwd_dw_bf16_f32(
+        sg_dw_ctx.linear_bwd_dw_bf16_f32(
             batch,
             W,
             2 * W,
@@ -647,7 +710,7 @@ void PolicyTrainer::backward_bf16_impl(
             global_in,
             ws.shared_grads.d_w_global,
             acc_shared,
-            stream
+            g4_aux_fork ? aux_stream_ : stream
         );
     }
 
@@ -698,6 +761,13 @@ void PolicyTrainer::backward_bf16_impl(
         cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "scorer_tail join wait");
     }
 
+    const detail::G4EncBwdEvents g4_ev{
+        ev_fork_,
+        ev_join_,
+        {ev_res_done_g4_[0], ev_res_done_g4_[1]},
+        {ev_a_done_g4_[0], ev_a_done_g4_[1]},
+        ev_dz_done_g4_,
+    };
     detail::backward_bf16_encoder(
         cublas_,
         params,
@@ -709,7 +779,9 @@ void PolicyTrainer::backward_bf16_impl(
         stream,
         aux_stream_,
         ev_fork_,
-        ev_join_
+        ev_join_,
+        &cublas_aux_,
+        &g4_ev
     );
 }
 

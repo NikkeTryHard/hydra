@@ -474,7 +474,8 @@ void PolicyTrainer::forward_bf16_impl(
         ppo_cfg.critic_only,
         anchor_cand_logp,
         ppo_cfg.anchor_kl_coef,
-        ws.d_exact_kl_sum
+        ws.d_exact_kl_sum,
+        ws.d_anchor_kl_coef_ptr
     );
 }
 

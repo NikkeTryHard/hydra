@@ -5,6 +5,7 @@
 
 #include "hydra3/cublas_ctx.hpp"
 #include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/trainer_bwd_g4.hpp"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3::detail {
@@ -76,7 +77,9 @@ void backward_bf16_encoder(
     cudaStream_t stream,
     cudaStream_t aux_stream,
     cudaEvent_t ev_fork,
-    cudaEvent_t ev_join
+    cudaEvent_t ev_join,
+    CublasLtContext* cublas_aux = nullptr,
+    const G4EncBwdEvents* g4_ev = nullptr
 );
 
 bool backward_bf16_encoder_fp8_layer(
