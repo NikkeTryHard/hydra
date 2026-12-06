@@ -552,7 +552,12 @@ void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode, bool train_value_i
                         1.0 - static_cast<double>(clip),
                         1.0 + static_cast<double>(clip)
                     );
-                    const double pol = -std::min(ratio * adv, clipped * adv);
+                    double surr = std::min(ratio * adv, clipped * adv);
+                    constexpr double kDualClip = 3.0;
+                    if (adv < 0.0 && ratio > kDualClip) {
+                        surr = std::max(surr, kDualClip * adv);
+                    }
+                    const double pol = -surr;
                     total += (pol - static_cast<double>(ecoef) * H) / static_cast<double>(rows);
                 }
             }

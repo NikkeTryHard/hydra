@@ -512,7 +512,9 @@ public:
         const hydra3::OptimizerConfig& base_opt_cfg,
         float chord_coef,
         cudaStream_t stream,
-        bool chord_parabolic = true
+        bool chord_parabolic = true,
+        bool detach_critic_encoder = false,
+        float ppo_lambda = 12.0F
     );
 
 private:
@@ -614,6 +616,13 @@ struct PpoGenMetrics {
     float effective_lambda = 12.0F;
     bool critic_only = false;
     bool has_adv_stats = false;
+    bool has_regime_stats = false;
+    double sp_adv_mean = 0.0;
+    double sp_adv_std = 0.0;
+    double lg_adv_mean = 0.0;
+    double lg_adv_std = 0.0;
+    double sp_critic_bias = 0.0;
+    double lg_critic_bias = 0.0;
     bool has_anchor_kl = false;
     bool has_league = false;
     bool has_league_dstar = false;

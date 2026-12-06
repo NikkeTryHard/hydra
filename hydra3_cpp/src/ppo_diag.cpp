@@ -528,6 +528,17 @@ void print_ppo_generation_json(
             m.actor_kept
         );
     }
+    if (m.has_regime_stats) {
+        std::print(
+            R"(,"sp_adv_mean":{:.6f},"sp_adv_std":{:.6f},"lg_adv_mean":{:.6f},"lg_adv_std":{:.6f},"sp_critic_bias":{:.6f},"lg_critic_bias":{:.6f})",
+            m.sp_adv_mean,
+            m.sp_adv_std,
+            m.lg_adv_mean,
+            m.lg_adv_std,
+            m.sp_critic_bias,
+            m.lg_critic_bias
+        );
+    }
     if (m.has_anchor_kl) {
         std::print(R"(,"anchor_kl":{:.6f})", m.anchor_kl);
     }

@@ -328,8 +328,14 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             const float clipped = fminf(fmaxf(ratio, 1.0f - a.ppo_clip), 1.0f + a.ppo_clip);
             const float s1 = ratio * adv;
             const float s2 = clipped * adv;
-            per_policy = -fminf(s1, s2);
-            const bool pick = ((adv * (ratio - clipped) <= 0.0f) && (lr < 20.0f));
+            float surr = fminf(s1, s2);
+            constexpr float kDualClip = 3.0f;
+            const bool dual_clipped = (adv < 0.0f) && (ratio > kDualClip);
+            if (dual_clipped) {
+                surr = fmaxf(surr, kDualClip * adv);
+            }
+            per_policy = -surr;
+            const bool pick = ((adv * (ratio - clipped) <= 0.0f) && !dual_clipped && (lr < 20.0f));
             A = pick ? (-inv_rows * aw * adv * ratio) : 0.0f;
             B = a.entropy_coef * inv_rows * aw;
             const float kl_coef =

@@ -30,6 +30,7 @@ constexpr int kHistBins = 128;
 constexpr std::size_t kHistDoubleOff = 16U;
 constexpr std::size_t kMinMaxDoubleOff = 82U;
 constexpr std::size_t kKeptDoubleOff = 83U;
+constexpr std::size_t kRegimeDoubleOff = 84U;
 
 __device__ __forceinline__ float utility_from_rank(
     std::uint8_t rank,
@@ -596,6 +597,17 @@ void cuda_check_v7_rl(cudaError_t err, const char* what) {
     }
 }
 
+void copy_scratch_sync(
+    void* dst,
+    const void* src,
+    std::size_t bytes,
+    cudaStream_t stream,
+    const char* tag
+) {
+    cuda_check_v7_rl(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream), tag);
+    cuda_check_v7_rl(cudaStreamSynchronize(stream), tag);
+}
+
 }  // namespace
 
 void launch_fill_terminal_targets_f32(
@@ -707,20 +719,17 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
         );
     }
 
+    const bool split_regime = (cfg.sp_games > 0) && (cfg.sp_games < cfg.games);
+    double* const r_out = d_stats_scratch + kRegimeDoubleOff;
+    const RegimeAdvPtrs rptrs{d_slot, d_seat, d_legal_count, d_ranks4, d_old_value, d_adv, r_out};
+    if (split_regime) {
+        launch_collect_regime_adv_stats(cfg, rptrs, stream);
+    }
     std::array<double, kAdvScratchDoubles> h_stack{};
     double* h_buf = (h_pinned_scratch != nullptr) ? h_pinned_scratch : h_stack.data();
-    const std::size_t copy_doubles = (use_easyppo || filter_actor) ? (kMinMaxDoubleOff + 1U) : 11U;
-    cuda_check_v7_rl(
-        cudaMemcpyAsync(
-            h_buf,
-            d_stats_scratch,
-            copy_doubles * sizeof(double),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "v7_rl copy packed scratch"
-    );
-    cuda_check_v7_rl(cudaStreamSynchronize(stream), "v7_rl sync stats");
+    const std::size_t base_n = (use_easyppo || filter_actor) ? (kMinMaxDoubleOff + 1U) : 11U;
+    const std::size_t copy_doubles = split_regime ? (kRegimeDoubleOff + 10U) : base_n;
+    copy_scratch_sync(h_buf, d_stats_scratch, copy_doubles * sizeof(double), stream, "v7_rl stats");
 
     const double* h_stats = h_buf;
     std::array<std::uint32_t, kHistBins + 2> h_hist{};
@@ -752,6 +761,10 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
     if (use_easyppo && h_mm[1] >= h_mm[0]) {
         stats.critic_weight_min = static_cast<double>(h_mm[0]);
         stats.critic_weight_max = static_cast<double>(h_mm[1]);
+    }
+
+    if (split_regime) {
+        populate_regime_adv_stats(h_buf + kRegimeDoubleOff, stats);
     }
 
     float abs_adv_tau = 0.0f;
@@ -797,23 +810,16 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
         d_critic_weight,
         d_kept,
         cfg.num_dec,
-        cfg.adv_norm,
+        cfg.adv_norm && !split_regime,
         static_cast<float>(stats.adv_mean),
         static_cast<float>(stats.adv_std),
         filter_actor,
         abs_adv_tau
     );
-    cuda_check_v7_rl(
-        cudaMemcpyAsync(
-            h_buf + kKeptDoubleOff,
-            d_kept,
-            sizeof(std::uint64_t),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "v7_rl copy kept"
-    );
-    cuda_check_v7_rl(cudaStreamSynchronize(stream), "v7_rl sync kept");
+    if (cfg.adv_norm && split_regime) {
+        launch_apply_regime_adv_norm(rptrs, cfg, stats, h_buf + kRegimeDoubleOff, stream);
+    }
+    copy_scratch_sync(h_buf + kKeptDoubleOff, d_kept, sizeof(std::uint64_t), stream, "v7_rl kept");
     std::uint64_t h_kept = 0U;
     std::memcpy(&h_kept, h_buf + kKeptDoubleOff, sizeof(h_kept));
     stats.actor_kept = h_kept;

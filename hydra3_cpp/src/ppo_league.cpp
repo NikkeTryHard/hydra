@@ -383,6 +383,7 @@ void prepare_ppo_adv_stage(
         const auto t_adv0 = Clock::now();
         hydra3::kernels::PpoAdvConfig acfg{};
         acfg.games = cfg.total_games;
+        acfg.sp_games = (cfg.sp_games > 0 && cfg.lg_games > 0) ? cfg.sp_games : 0;
         acfg.num_dec = cfg.n_dec;
         acfg.critic_classes = cfg.critic_classes;
         acfg.crn_group = (cfg.crn_group == 4 && (cfg.sp_games % 4) == 0) ? 4 : 1;
@@ -425,6 +426,13 @@ void prepare_ppo_adv_stage(
         m.actor_total = astats.actor_total;
         m.actor_kept = astats.actor_kept;
         m.actor_kept_frac = astats.actor_kept_frac;
+        m.has_regime_stats = astats.has_regime_stats;
+        m.sp_adv_mean = astats.sp_adv_mean;
+        m.sp_adv_std = astats.sp_adv_std;
+        m.lg_adv_mean = astats.lg_adv_mean;
+        m.lg_adv_std = astats.lg_adv_std;
+        m.sp_critic_bias = astats.sp_critic_bias;
+        m.lg_critic_bias = astats.lg_critic_bias;
         if (use_anchor) {
             m.anchor_kl = astats.mean_kl_anchor;
         }
@@ -773,7 +781,9 @@ ChordStepStats ChordBcRunner::run_step(
     const hydra3::OptimizerConfig& base_opt_cfg,
     float chord_coef,
     cudaStream_t stream,
-    bool chord_parabolic
+    bool chord_parabolic,
+    bool detach_critic_encoder,
+    float ppo_lambda
 ) {
     ChordStepStats out{};
     if (impl_ == nullptr || chord_coef <= 0.0F) {
@@ -804,9 +814,10 @@ ChordStepStats ChordBcRunner::run_step(
     hydra3::PpoConfig chord_ppo{};
     chord_ppo.bc_mode = true;
     chord_ppo.chord_parabolic = chord_parabolic;
+    chord_ppo.detach_critic_encoder = detach_critic_encoder;
     chord_ppo.value_coef = impl_->value_coef;
     chord_ppo.train_value_in_bc = (impl_->value_coef > 0.0F);
-    chord_ppo.ppo_lambda = params.config().critic_classes == 4 ? 12.0F : 0.0F;
+    chord_ppo.ppo_lambda = (params.config().critic_classes == 4) ? ppo_lambda : 0.0F;
 
     const double ppo_eff_lr = compute_effective_lr(base_opt_cfg, ppo_opt_step);
     const auto chord_lr = static_cast<float>(ppo_eff_lr * static_cast<double>(chord_coef));
@@ -875,7 +886,9 @@ ChordStepStats ChordBcRunner::run_step(
     const hydra3::OptimizerConfig& /*base_opt_cfg*/,
     float /*chord_coef*/,
     cudaStream_t /*stream*/,
-    bool /*chord_parabolic*/
+    bool /*chord_parabolic*/,
+    bool /*detach_critic_encoder*/,
+    float /*ppo_lambda*/
 ) {
     return {};
 }

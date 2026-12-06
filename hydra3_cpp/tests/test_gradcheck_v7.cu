@@ -507,7 +507,12 @@ void test_ppo_bc_loss_c4_gradcheck(std::mt19937_64& rng, bool bc_mode) {
                         1.0 - static_cast<double>(kClip),
                         1.0 + static_cast<double>(kClip)
                     );
-                    const double pol = -std::min(ratio * adv, clipped * adv);
+                    double surr = std::min(ratio * adv, clipped * adv);
+                    constexpr double kDualClip = 3.0;
+                    if (adv < 0.0 && ratio > kDualClip) {
+                        surr = std::max(surr, kDualClip * adv);
+                    }
+                    const double pol = -surr;
                     total +=
                         (pol - static_cast<double>(kEcoef) * H) / static_cast<double>(actor_rows);
                 }

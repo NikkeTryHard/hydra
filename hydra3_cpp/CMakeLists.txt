@@ -173,6 +173,7 @@ add_library(hydra3_nn STATIC
     cuda/runtime/train_loss_opt.cu
     cuda/runtime/train_opt.cu
     cuda/runtime/v7_rl_ops.cu
+    cuda/runtime/v7_rl_regime.cu
     cuda/runtime/v7_rl_diag.cu
     cuda/runtime/bc_metrics.cu
     cuda/runtime/league_rollout.cu
@@ -284,6 +285,7 @@ foreach(_gtest_spec
     "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp.;10"
     "hydra3_gtest_v7;tests/gtest_v7.cu;v7.;10"
     "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl.;22"
+    "hydra3_gtest_v7_rl_run5;tests/gtest_v7_rl_run5.cu;v7_rl_run5.;10"
     "hydra3_gtest_g4;tests/gtest_g4_kernels.cu;g4.;10"
     "hydra3_gtest_g4_wave3;tests/gtest_g4_wave3.cu;g4_w3.;20"
     "hydra3_gtest_g4_wave4;tests/gtest_g4_wave4.cu;g4_w4.;20"
@@ -529,6 +531,8 @@ add_test(NAME hydra3_v7_rl_zero_spill
         quantize_nvfp4_weights_batch_kernel
         ppo_rollout_diag_dec_kernel
         ppo_rollout_diag_game_kernel
+        compute_regime_adv_stats_kernel
+        apply_regime_adv_norm_kernel
 )
 set_tests_properties(hydra3_v7_rl_zero_spill PROPERTIES LABELS "cpu;spill")
 
@@ -654,6 +658,7 @@ add_custom_target(test-sanitizer
         mahcu_cuda_parity
         hydra3_gtest_v7
         hydra3_gtest_v7_rl
+        hydra3_gtest_v7_rl_run5
         hydra3_gtest_scorer_opt
         hydra3_gtest_scorer_mlp
         hydra3_gtest_ln
@@ -682,6 +687,7 @@ add_custom_target(check-all
         hydra3_gtest_v8_host
         hydra3_gtest_v7
         hydra3_gtest_v7_rl
+        hydra3_gtest_v7_rl_run5
         hydra3_gtest_scorer_opt
         hydra3_gtest_scorer_mlp
         hydra3_gtest_ln

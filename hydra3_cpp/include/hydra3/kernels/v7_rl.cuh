@@ -15,6 +15,7 @@ inline constexpr std::size_t kBcRichMetricsCount = slot_idx(BcRichMetricSlot::Co
 
 struct PpoAdvConfig {
     int games = 0;
+    int sp_games = 0;  // 0 = single-regime global normalization; (0, games) = split SP vs league
     int num_dec = 0;
     int critic_classes = 4;
     int crn_group = 1;  // 1 = independent games, 4 = 4-game duplicate-wall CRN blocks
@@ -38,6 +39,13 @@ struct PpoAdvStats {
     double critic_weight_max = 1.0;
     std::uint64_t actor_total = 0U;
     std::uint64_t actor_kept = 0U;
+    bool has_regime_stats = false;
+    double sp_adv_mean = 0.0;
+    double sp_adv_std = 0.0;
+    double lg_adv_mean = 0.0;
+    double lg_adv_std = 0.0;
+    double sp_critic_bias = 0.0;
+    double lg_critic_bias = 0.0;
 };
 
 struct PpoRolloutDiagConfig {
@@ -156,6 +164,30 @@ struct PpoRolloutDiagStats {
 PpoRolloutDiagStats launch_collect_ppo_rollout_diag(
     const PpoRolloutDiagConfig& cfg,
     const PpoRolloutDiagViews& views,
+    cudaStream_t stream
+);
+
+struct RegimeAdvPtrs {
+    const std::uint16_t* d_slot = nullptr;
+    const std::uint8_t* d_seat = nullptr;
+    const std::uint8_t* d_legal_count = nullptr;
+    const std::uint8_t* d_ranks4 = nullptr;
+    const float* d_old_value = nullptr;
+    float* d_adv = nullptr;
+    double* d_stats_out = nullptr;
+};
+
+void launch_collect_regime_adv_stats(
+    const PpoAdvConfig& cfg,
+    const RegimeAdvPtrs& ptrs,
+    cudaStream_t stream
+);
+void populate_regime_adv_stats(const double* h_regime10, PpoAdvStats& stats) noexcept;
+void launch_apply_regime_adv_norm(
+    const RegimeAdvPtrs& ptrs,
+    const PpoAdvConfig& cfg,
+    const PpoAdvStats& stats,
+    const double* h_regime10,
     cudaStream_t stream
 );
 

@@ -490,7 +490,9 @@ void run_ppo_learn_and_chord(
             chord_opt_cfg,
             mu_chord,
             ctx.train_stream,
-            opt.chord_parabolic
+            opt.chord_parabolic,
+            opt.critic_detach_enc,
+            ctx.cur_lambda
         );
         if (ch.ran) {
             m.chord_ce = ch.ce;

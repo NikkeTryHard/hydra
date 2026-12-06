@@ -68,6 +68,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("memcheck", "hydra3_gtest_g4_wave5"),
         gt("memcheck", "hydra3_gtest_g4_wave6"),
         gt("memcheck", "hydra3_gtest_v7_rl"),
+        gt("memcheck", "hydra3_gtest_v7_rl_run5"),
         ("memcheck", "mahcu_cuda_parity", mahcu, [assets], {}),
     ]
     if os.environ.get("HYDRA3_RACECHECK_MAHCU") == "1":
@@ -92,6 +93,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("racecheck", "hydra3_gtest_g4_wave5"),
         gt("racecheck", "hydra3_gtest_g4_wave6"),
         gt("racecheck", "hydra3_gtest_v7_rl", V7RL_RC),
+        gt("racecheck", "hydra3_gtest_v7_rl_run5"),
     ]
     jobs.extend(
         gt("racecheck", n)
