@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "detail/trainer_internal.hpp"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3 {
@@ -17,7 +19,7 @@ PolicyOptimState::PolicyOptimState(const PolicyParams& params)
     const std::size_t o_g = p.reserve<float>(padded_numel_, 64U);
     const std::size_t o_m = p.reserve<float>(padded_numel_, 64U);
     const std::size_t o_v = p.reserve<float>(padded_numel_, 64U);
-    const std::size_t o_sc = p.reserve<std::uint32_t>(4U, 64U);
+    const std::size_t o_sc = p.reserve<std::uint32_t>(7U, 64U);
     arena_.allocate(p.total_bytes(256U));
     arena_.zero_async(nullptr);
 
@@ -29,12 +31,28 @@ PolicyOptimState::PolicyOptimState(const PolicyParams& params)
     d_step_nonfinite_ = scalars + 1;
     d_epoch_nonfinite_ = scalars + 2;
     d_step_t_ = scalars + 3;
+    d_sum_sq_parts_ = reinterpret_cast<float*>(scalars + 4);
 }
 
 void PolicyOptimState::zero_grads_async(cudaStream_t stream) const {
     cuda_check(
         cudaMemsetAsync(grad_base_, 0, padded_numel_ * sizeof(float), stream),
         "PolicyOptimState::zero_grads_async"
+    );
+}
+
+void PolicyOptimState::zero_grads_range_async(std::size_t start_elem, cudaStream_t stream) const {
+    if (start_elem >= padded_numel_) {
+        return;
+    }
+    cuda_check(
+        cudaMemsetAsync(
+            grad_base_ + start_elem,
+            0,
+            (padded_numel_ - start_elem) * sizeof(float),
+            stream
+        ),
+        "PolicyOptimState::zero_grads_range_async"
     );
 }
 
@@ -102,6 +120,10 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
     //    layer-normed inputs, QKV projections, attention outputs, and FFN
     //    pre/post-GELU tensors) are retained across the backward pass so no
     //    recompute GEMMs or LayerNorm stats passes run during backpropagation.
+    fp8_only_acts = enable_fp8 && !enable_fp32 && ((cfg.width % 16) == 0) &&
+        ((max_batch % 16) == 0) && ((cfg.ff % 16) == 0);
+    const bool ws_qkv_fp8 = fp8_only_acts && detail::should_use_qkv_fp8(cfg, true);
+    const bool need_attn_o_bf16 = !fp8_only_acts || (cfg.gated_attn && !ws_qkv_fp8);
     {
         ArenaPlanner p;
         const std::size_t o_xpre = p.reserve<__nv_bfloat16>(bs_elems);
@@ -110,12 +132,18 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         for (std::size_t l = 0; l < L; ++l) {
             o_xin[l] = p.reserve<__nv_bfloat16>(bs_elems);
             o_xmid[l] = p.reserve<__nv_bfloat16>(bs_elems);
-            o_lna[l] = p.reserve<__nv_bfloat16>(bs_elems);
-            o_lnf[l] = p.reserve<__nv_bfloat16>(bs_elems);
-            o_ao[l] = p.reserve<__nv_bfloat16>(bs_elems);
-            o_qkv[l] = p.reserve<__nv_bfloat16>(B * S * 3U * W);
-            o_ffp[l] = p.reserve<__nv_bfloat16>(B * S * F);
-            o_ffa[l] = p.reserve<__nv_bfloat16>(B * S * F);
+            o_lna[l] = fp8_only_acts ? p.reserve<std::uint8_t>(bs_elems)
+                                     : p.reserve<__nv_bfloat16>(bs_elems);
+            o_lnf[l] = fp8_only_acts ? p.reserve<std::uint8_t>(bs_elems)
+                                     : p.reserve<__nv_bfloat16>(bs_elems);
+            o_ao[l] = need_attn_o_bf16 ? p.reserve<__nv_bfloat16>(bs_elems)
+                                       : p.reserve<std::uint8_t>(bs_elems);
+            o_qkv[l] = ws_qkv_fp8 ? p.reserve<std::uint8_t>(B * S * 3U * W)
+                                  : p.reserve<__nv_bfloat16>(B * S * 3U * W);
+            o_ffp[l] = (fp8_only_acts && l > 0U) ? p.reserve<std::int8_t>(B * S * F)
+                                                 : p.reserve<__nv_bfloat16>(B * S * F);
+            o_ffa[l] = fp8_only_acts ? p.reserve<std::uint8_t>(B * S * F)
+                                     : p.reserve<__nv_bfloat16>(B * S * F);
         }
 
         // The stage_pool buffers share memory over time:
@@ -164,10 +192,7 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         // In FP8 mode, fp8_grad_a has the highest per-layer traffic (43.9 MiB/layer),
         // so it is placed adjacent to ln_bwd_partial, fp8_grad_res, and d_res.
         const std::size_t fp8_ga_elems = enable_fp8
-            ? std::max(
-                  std::max(enc_3d_elems, B * static_cast<std::size_t>(kTileFaces) * tile_mult * W),
-                  2U * N * W
-              )
+            ? std::max(enc_3d_elems, B * static_cast<std::size_t>(kTileFaces) * tile_mult * W)
             : 0U;
         const std::size_t o_ln_part = p.reserve<float>(
             3U * static_cast<std::size_t>(kernels::kLnBwdMaxPartialBlocks) *
@@ -232,7 +257,8 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         std::size_t o_fp8_am = 0U;
         std::size_t o_fp8_hist = 0U;
         std::size_t o_fp8_cur = 0U;
-        const std::size_t fp8_slots = 9U * L + 10U;
+        std::size_t o_fp8_cam = 0U;
+        const std::size_t fp8_slots = 9U * L + 6U;
         if (enable_fp8) {
             o_fp8_ti = p.reserve<std::uint8_t>(B * static_cast<std::size_t>(kTileFaces) * W, 64U);
             o_fp8_sc = p.reserve<float>(fp8_slots, 64U);
@@ -243,10 +269,11 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                 64U
             );
             o_fp8_cur = p.reserve<std::uint32_t>(1U, 64U);
+            o_fp8_cam = p.reserve<float>(1U, 64U);
         }
 
         std::vector<std::size_t> o_ao_fp8;
-        if (enable_fp8 && cfg.gated_attn) {
+        if (enable_fp8 && need_attn_o_bf16 && cfg.gated_attn) {
             o_ao_fp8.resize(L);
             for (std::size_t l = 0; l < L; ++l) {
                 o_ao_fp8[l] = p.reserve<std::uint8_t>(bs_elems, 64U);
@@ -356,11 +383,17 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         l2_persist_base = ln_bwd_partial;
         // Pin ln_bwd_partial + fp8_grad_res + active chunk of d_res (~10.4 MiB at
         // B=1024) so >37 MiB of normal L2 remains available for forward activations.
+        // Wide attn_res leaves all 48 MiB dynamic for qkv, pre_gelu, and s0..s4.
         const std::size_t raw_l2_bytes = o_l2_end - o_ln_part;
         const std::size_t chunk_dres_bytes = (res_elems / 2U) * sizeof(__nv_bfloat16);
         const std::size_t tight_fp8_bytes = (o_dr - o_ln_part) + chunk_dres_bytes;
-        l2_persist_bytes = enable_fp8 ? std::min(raw_l2_bytes, tight_fp8_bytes)
-                                      : std::min(raw_l2_bytes, std::size_t{12U} * 1024U * 1024U);
+        l2_persist_bytes = (cfg.width >= 512 && cfg.attn_res)
+            ? 0U
+            : (enable_fp8 ? std::min(raw_l2_bytes, tight_fp8_bytes)
+                          : std::min(raw_l2_bytes, std::size_t{12U} * 1024U * 1024U));
+        if (l2_persist_bytes == 0U) {
+            l2_persist_base = nullptr;
+        }
         d_aux = bf16_arena_.at<__nv_bfloat16>(o_da);
         d_bgrad_bf16 = bf16_arena_.at<__nv_bfloat16>(o_bg);
 
@@ -405,8 +438,9 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                 ln_attn_fp8[l] = reinterpret_cast<std::uint8_t*>(ln_attn_out[l]);
                 qkv_fp8[l] = reinterpret_cast<std::uint8_t*>(qkv_saved[l]);
                 ln_ff_fp8[l] = reinterpret_cast<std::uint8_t*>(ln_ff_out[l]);
-                attn_o_fp8[l] = cfg.gated_attn ? bf16_arena_.at<std::uint8_t>(o_ao_fp8[l])
-                                               : reinterpret_cast<std::uint8_t*>(attn_o[l]);
+                attn_o_fp8[l] = (need_attn_o_bf16 && cfg.gated_attn)
+                    ? bf16_arena_.at<std::uint8_t>(o_ao_fp8[l])
+                    : reinterpret_cast<std::uint8_t*>(attn_o[l]);
                 ff0_act_fp8[l] = reinterpret_cast<std::uint8_t*>(ff0_act[l]);
                 ff0_pre_i8[l] = reinterpret_cast<std::int8_t*>(ff0_pre[l]);
             }
@@ -414,13 +448,14 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
             tiles_in_fp8 = bf16_arena_.at<std::uint8_t>(o_fp8_ti);
             fp8_grad_a = bf16_arena_.at<std::uint8_t>(o_fp8_ga);
             fp8_grad_res = bf16_arena_.at<std::uint8_t>(o_fp8_gr);
+            fp8_chunk_amax = bf16_arena_.at<float>(o_fp8_cam);
             fp8_scales.scale = bf16_arena_.at<float>(o_fp8_sc);
             fp8_scales.inv_scale = bf16_arena_.at<float>(o_fp8_isc);
             fp8_scales.amax_cur = bf16_arena_.at<std::uint32_t>(o_fp8_am);
             fp8_scales.amax_hist = bf16_arena_.at<float>(o_fp8_hist);
             fp8_scales.hist_cursor = bf16_arena_.at<std::uint32_t>(o_fp8_cur);
             fp8_scales.num_e4m3 = 5 * cfg.depth + 5;
-            fp8_scales.total_slots = 9 * cfg.depth + 10;
+            fp8_scales.total_slots = 9 * cfg.depth + 6;
             kernels::launch_fp8_init_delayed_scales(fp8_scales, nullptr);
         }
         if (cfg.gated_attn) {
@@ -567,9 +602,16 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
 // Policy trainer.
 
 PolicyTrainer::PolicyTrainer(std::size_t cublas_ws_bytes, bool use_fp8)
-    : cublas_(cublas_ws_bytes, true), use_fp8_(use_fp8) {
+    : cublas_(cublas_ws_bytes, true), cublas_aux_(cublas_ws_bytes, true), use_fp8_(use_fp8) {
+    int least_pri = 0;
+    int greatest_pri = 0;
     cuda_check(
-        cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking),
+        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+        "PolicyTrainer stream priority range"
+    );
+    (void)greatest_pri;
+    cuda_check(
+        cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, least_pri),
         "PolicyTrainer aux_stream create"
     );
     cuda_check(
@@ -608,9 +650,15 @@ void PolicyTrainer::prepare_bf16(
     const int F = cfg.ff;
     (void)bc_mode;
     const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
-    const int enc_chunks = (batch >= 768 && (batch % 32) == 0) ? 2 : 1;
+    const int enc_chunks = detail::encoder_chunk_count(cfg, batch, run_fp8, true);
     const int bs_enc = (batch / enc_chunks) * kTokenCount;
     const int tile_cols = (cfg.scorer == ScorerKind::Edit) ? (3 * W) : (2 * W);
+    const bool run_qkv_fp8 = detail::should_use_qkv_fp8(cfg, run_fp8);
+    const bool run_mxfp8_fused = run_qkv_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) &&
+        !cfg.gated_attn && (W == 128) && (F > 0) && ((F % 128) == 0) && !cfg.attn_res &&
+        kernels::mxfp8_fused_gemm_available();
+    const bool use_sm120a_ffn =
+        run_fp8 && !run_mxfp8_fused && kernels::sm120a_ffn_fused_supported(bs_enc, W, F);
 
     auto prep_fwd = [&](int m, int n, int k, GemmEpilogue ep) {
         if (m > 0 && n > 0 && k > 0) {
@@ -658,9 +706,9 @@ void PolicyTrainer::prepare_bf16(
             );
         }
     };
-    auto prep_fp8_dw = [&](int m, int n, int k, bool acc) {
+    auto prep_fp8_dw = [&](CublasLtContext& ctx, int m, int n, int k, bool acc) {
         if (m > 0 && n > 0 && k > 0) {
-            cublas_.prepare(
+            ctx.prepare(
                 GemmKey{
                     n,
                     k,
@@ -684,9 +732,6 @@ void PolicyTrainer::prepare_bf16(
         prep_fwd(bs_enc, W, kTokenWidth, GemmEpilogue::Bias);
     }
     if (run_fp8) {
-        const bool run_qkv_fp8 = (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
-        const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-            !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
         if (run_mxfp8_fused) {
             kernels::prepare_mxfp8_gemm_kernels();
         } else {
@@ -708,7 +753,11 @@ void PolicyTrainer::prepare_bf16(
                 prep_fp8_fwd(bs_enc, 3 * W, W, GemmEpilogue::Default);
             }
             prep_fp8_fwd(bs_enc, W, W, GemmEpilogue::Default);
-            prep_fp8_fwd(bs_enc, F, W, GemmEpilogue::Bias);
+            if (use_sm120a_ffn) {
+                kernels::prepare_mxfp8_ffn_sm120a_kernels();
+            } else {
+                prep_fp8_fwd(bs_enc, F, W, GemmEpilogue::Bias);
+            }
         }
         if (!(run_mxfp8_fused && F == 384)) {
             prep_fp8_fwd(bs_enc, W, F, GemmEpilogue::Default);
@@ -723,7 +772,7 @@ void PolicyTrainer::prepare_bf16(
         prep_fwd(bs_enc, W, F, GemmEpilogue::Default);  // ff.2 (bias fused into add_ln_fwd)
         prep_fwd(batch * kTileFaces, tile_cols, W, GemmEpilogue::Default);
     }
-    // Policy scorer and critic heads stay in BF16 for logit precision.
+    // Final logit head (score3/dot1) and seat/critic heads stay BF16 for precision.
     prep_fwd(batch * kSeatTokens, W, W, GemmEpilogue::Default);
     prep_fwd(batch, W, 2 * W, GemmEpilogue::Bias);
     if (W == 128) {
@@ -732,20 +781,13 @@ void PolicyTrainer::prepare_bf16(
     if (W != 128 || cfg.critic_classes > 1) {
         prep_fwd(batch, W, 2 * W, GemmEpilogue::GeluAuxBias);
     }
-    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
-        prep_fwd(cand_rows, W, W, GemmEpilogue::Bias);
-        prep_fwd(cand_rows, W, W, GemmEpilogue::Default);
-        prep_fwd(cand_rows, W, 2 * W, GemmEpilogue::GeluAuxBias);
-        prep_fwd(cand_rows, W, W, GemmEpilogue::GeluAuxBias);
-    }
 
     // Backward dX GEMMs
     if (run_fp8) {
-        const bool run_mxfp8_fused = (cfg.heads == 4) && (cfg.head_dim() == 32) && (W == 128) &&
-            (F > 0) && ((F % 128) == 0) && !cfg.gated_attn && !cfg.attn_res &&
-            kernels::mxfp8_fused_gemm_available();
         if (!run_mxfp8_fused) {
-            prep_fp8_dx(bs_enc, W, F);
+            if (!use_sm120a_ffn) {
+                prep_fp8_dx(bs_enc, W, F);
+            }
             prep_fp8_dx(bs_enc, W, W);
             prep_fp8_dx(bs_enc, 3 * W, W);
         }
@@ -768,41 +810,54 @@ void PolicyTrainer::prepare_bf16(
     }
     prep_dx(batch * kSeatTokens, W, W);
     prep_dx(batch, W, 2 * W);
-    if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
-        prep_dx(cand_rows, W, W);
-        prep_dx(cand_rows, W, 2 * W);
-    }
 
     // Backward dW GEMMs: custom MXFP8 split-K on sm_120a, cuBLASLt fallback otherwise.
     prep_dw(bs_enc, W, kTokenWidth, true);
     if (run_fp8) {
-        const bool run_mxfp8_fused = (cfg.heads == 4) && (cfg.head_dim() == 32) && (W == 128) &&
-            (F > 0) && ((F % 128) == 0) && !cfg.gated_attn && !cfg.attn_res &&
-            kernels::mxfp8_fused_gemm_available();
         if (!run_mxfp8_fused) {
-            prep_fp8_dw(bs_enc, 3 * W, W, true);
-            prep_fp8_dw(bs_enc, W, W, true);
-            prep_fp8_dw(bs_enc, F, W, true);
-            prep_fp8_dw(bs_enc, W, F, true);
+            for (int acc_i = 0; acc_i < 2; ++acc_i) {
+                const bool acc = (acc_i != 0);
+                prep_fp8_dw(cublas_, bs_enc, 3 * W, W, acc);
+                prep_fp8_dw(cublas_, bs_enc, W, W, acc);
+                prep_fp8_dw(cublas_, bs_enc, F, W, acc);
+                prep_fp8_dw(cublas_, bs_enc, W, F, acc);
+                prep_fp8_dw(cublas_aux_, bs_enc, 3 * W, W, acc);
+                prep_fp8_dw(cublas_aux_, bs_enc, W, W, acc);
+                prep_fp8_dw(cublas_aux_, bs_enc, F, W, acc);
+                prep_fp8_dw(cublas_aux_, bs_enc, W, F, acc);
+            }
         }
         if (!(run_mxfp8_fused && (tile_cols % 128) == 0)) {
-            prep_fp8_dw(batch * kTileFaces, tile_cols, W, false);
+            prep_fp8_dw(cublas_, batch * kTileFaces, tile_cols, W, false);
+            prep_fp8_dw(cublas_, batch * kTileFaces, tile_cols, W, true);
         }
     } else {
-        prep_dw(bs_enc, 3 * W, W, true);
-        prep_dw(bs_enc, W, W, true);
-        prep_dw(bs_enc, F, W, true);
-        prep_dw(bs_enc, W, F, true);
+        for (int acc_i = 0; acc_i < 2; ++acc_i) {
+            const bool acc = (acc_i != 0);
+            prep_dw(bs_enc, 3 * W, W, acc);
+            prep_dw(bs_enc, W, W, acc);
+            prep_dw(bs_enc, F, W, acc);
+            prep_dw(bs_enc, W, F, acc);
+        }
         prep_dw(batch * kTileFaces, tile_cols, W, false);
+        prep_dw(batch * kTileFaces, tile_cols, W, true);
     }
     if (W != 128) {
         prep_dw(batch * kSeatTokens, W, W, false);
+        prep_dw(batch * kSeatTokens, W, W, true);
         prep_dw(batch, W, 2 * W, false);
+        prep_dw(batch, W, 2 * W, true);
     }
     if (W != 128 || cfg.critic_classes > 1) {
         prep_dw(batch, W, 2 * W, true);
     }
     if (!(cfg.scorer == ScorerKind::Edit && W == 128)) {
+        prep_fwd(cand_rows, W, W, GemmEpilogue::Bias);
+        prep_fwd(cand_rows, W, W, GemmEpilogue::Default);
+        prep_fwd(cand_rows, W, 2 * W, GemmEpilogue::GeluAuxBias);
+        prep_fwd(cand_rows, W, W, GemmEpilogue::GeluAuxBias);
+        prep_dx(cand_rows, W, W);
+        prep_dx(cand_rows, W, 2 * W);
         prep_dw(cand_rows, W, W, true);
         prep_dw(cand_rows, W, 2 * W, true);
     }

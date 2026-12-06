@@ -11,7 +11,7 @@ namespace hydra3::kernels {
 // FP8 quantization, delayed scaling, and Blackwell sm_120a fused MXFP8 GEMMs.
 
 struct Fp8WeightBatch {
-    static constexpr int kMaxMats = 64;
+    static constexpr int kMaxMats = 256;
     const __nv_bfloat16* src[kMaxMats]{};
     std::uint8_t* dst[kMaxMats]{};
     std::uint8_t* dst_t[kMaxMats]{};
@@ -63,6 +63,9 @@ struct Fp8DelayedScaleState {
     int total_slots = 0;
 };
 
+// Delayed FP8 scale slot mapping:
+// 0..5*L+4 E4M3 (encoder fwd 0..4*L-1, tile 4*L, reserved 4*L+1..4*L+4, qkv 4*L+5..5*L+4),
+// 5*L+5..9*L+5 E5M2 (encoder bwd bwd_base=5*L+5..9*L+4, s_dtile 9*L+5).
 void launch_fp8_init_delayed_scales(const Fp8DelayedScaleState& st, cudaStream_t stream);
 void launch_fp8_update_delayed_scales(const Fp8DelayedScaleState& st, cudaStream_t stream);
 
@@ -74,6 +77,15 @@ void launch_gelu_bf16_to_fp8_e4m3_delayed(
     std::size_t numel,
     cudaStream_t stream,
     std::int8_t* pre_i8_out = nullptr
+);
+
+void launch_quantize_bf16_to_fp8_e4m3_delayed(
+    const __nv_bfloat16* src,
+    std::uint8_t* dst_e4m3,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    std::size_t numel,
+    cudaStream_t stream
 );
 
 void launch_quantize_bf16_to_fp8_e5m2_delayed(

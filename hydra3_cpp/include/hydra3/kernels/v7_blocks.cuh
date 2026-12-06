@@ -212,7 +212,80 @@ void launch_block_attnres_fwd_ln_bf16(
     std::uint32_t* d_amax_cur,
     int rows,
     int width,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const __nv_bfloat16* g1_w_gate = nullptr,
+    const __nv_bfloat16* g1_b_gate = nullptr,
+    float* g1_gate_probs_out = nullptr,
+    int g1_heads = 0
+);
+
+// Fused block delta accumulation + Block AttnRes + LayerNorm for steady-state
+// layer transitions (`delta_dst` aliases `sources.ptr[num_sources - 1]`, or
+// `delta_dst == nullptr` skips writing the delta while using it as source kN-1).
+// Delta modes:
+//   x_in != nullptr && x_mid != nullptr: partial_in + (x_mid - x_in) + ff2_out + ff2_bias
+//   x_in != nullptr && x_mid == nullptr: partial_in + x_in + ff2_out + ff2_bias
+//   x_in == nullptr && x_mid == nullptr: partial_in + ff2_out + ff2_bias
+void launch_block_attnres_delta_fwd_ln_bf16(
+    AttnResPtrs<__nv_bfloat16> sources,
+    int num_sources,
+    const __nv_bfloat16* partial_in,
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* x_mid,
+    const __nv_bfloat16* ff2_out,
+    const __nv_bfloat16* ff2_bias,
+    __nv_bfloat16* delta_dst,
+    const __nv_bfloat16* query,
+    __nv_bfloat16* res_out,
+    float* alpha_out,
+    float* rms_inv_out,
+    const __nv_bfloat16* ln_gamma,
+    const __nv_bfloat16* ln_beta,
+    __nv_bfloat16* ln_out,
+    std::uint8_t* ln_fp8_out,
+    float* ln_mean_out,
+    float* ln_rstd_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int rows,
+    int width,
+    cudaStream_t stream,
+    const __nv_bfloat16* g1_w_gate = nullptr,
+    const __nv_bfloat16* g1_b_gate = nullptr,
+    float* g1_gate_probs_out = nullptr,
+    int g1_heads = 0
+);
+
+// Fused add_role + norm_in + Block AttnRes (kN = 1) + layer-0 norm_attn
+// (+ optional FP8 E4M3 and optional G1 gate probabilities).
+void launch_add_role_ln_attnres1_fwd_bf16(
+    const __nv_bfloat16* x_proj,
+    const __nv_bfloat16* role_table,
+    const __nv_bfloat16* norm_in_gamma,
+    const __nv_bfloat16* norm_in_beta,
+    __nv_bfloat16* x_pre_out,
+    __nv_bfloat16* res_out,
+    __nv_bfloat16* x_in0_out,
+    float* norm_in_mean_out,
+    float* norm_in_rstd_out,
+    float* alpha_out,
+    float* rms_inv_out,
+    const __nv_bfloat16* ln_gamma,
+    const __nv_bfloat16* ln_beta,
+    __nv_bfloat16* ln_out,
+    std::uint8_t* ln_fp8_out,
+    float* ln_mean_out,
+    float* ln_rstd_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int seq_len,
+    int width,
+    cudaStream_t stream,
+    const __nv_bfloat16* g1_w_gate = nullptr,
+    const __nv_bfloat16* g1_b_gate = nullptr,
+    float* g1_gate_probs_out = nullptr,
+    int g1_heads = 0
 );
 
 void launch_block_attnres_fwd_fp32(
@@ -253,7 +326,67 @@ void launch_block_attnres_bwd_bf16(
     int rows,
     int width,
     bool overwrite,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::uint8_t* next_fp8_e5m2 = nullptr,
+    float* next_bgrad_f32 = nullptr,
+    const float* next_d_inv_scale = nullptr,
+    std::uint32_t* next_d_amax_cur = nullptr
+);
+
+// Fused LayerNorm backward (+ optional d_res_in + optional G1 gate_dx) + Block
+// AttnRes backward (+ optional next_fp8_e5m2 & next_bgrad_f32 on source kN-1).
+// Recomputes x = bf16(sum_k alpha_k * sources[k]) on the fly.
+void launch_ln_bwd_attnres_bwd_bf16(
+    const __nv_bfloat16* dy_ln,
+    const __nv_bfloat16* d_res_in,
+    const __nv_bfloat16* ln_gamma,
+    const float* ln_mean,
+    const float* ln_rstd,
+    float* d_ln_gamma_f32,
+    float* d_ln_beta_f32,
+    const float* gate_dz,
+    const __nv_bfloat16* w_gate,
+    int heads,
+    AttnResPtrs<__nv_bfloat16> sources,
+    int num_sources,
+    const __nv_bfloat16* query,
+    const float* alpha,
+    const float* rms_inv,
+    AttnResGradBf16Ptrs d_sources_bf16,
+    float* d_query_f32,
+    int rows,
+    int width,
+    bool overwrite,
+    cudaStream_t stream,
+    std::uint8_t* next_fp8_e5m2 = nullptr,
+    float* next_bgrad_f32 = nullptr,
+    const float* next_d_inv_scale = nullptr,
+    std::uint32_t* next_d_amax_cur = nullptr
+);
+
+// Fused norm_out LayerNorm backward + final Block AttnRes backward (overwrite=true)
+// + optional top-layer FP8 E5M2 & ff2 bias-grad emission from d_sources_bf16[num_sources-1].
+void launch_ln_bwd_norm_out_final_attnres_bwd_bf16(
+    const __nv_bfloat16* d_encoded,
+    const __nv_bfloat16* norm_out_gamma,
+    const float* norm_out_mean,
+    const float* norm_out_rstd,
+    float* d_norm_out_gamma_f32,
+    float* d_norm_out_beta_f32,
+    AttnResPtrs<__nv_bfloat16> sources,
+    int num_sources,
+    const __nv_bfloat16* query,
+    const float* alpha,
+    const float* rms_inv,
+    AttnResGradBf16Ptrs d_sources_bf16,
+    float* d_query_f32,
+    int rows,
+    int width,
+    cudaStream_t stream,
+    std::uint8_t* next_fp8_e5m2 = nullptr,
+    float* next_bgrad_f32 = nullptr,
+    const float* next_d_inv_scale = nullptr,
+    std::uint32_t* next_d_amax_cur = nullptr
 );
 
 void launch_block_attnres_bwd_fp32(

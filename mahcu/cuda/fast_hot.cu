@@ -17,12 +17,33 @@
 #include "fast_hand.hpp"
 #include "fast_sh_hand.hpp"
 #include "fast_state.hpp"
+#include "packet.hpp"
 
 namespace mahcu::fast {
 
 namespace {
 
 constexpr unsigned int kHotBlockThreads = kShHandThreads;
+// Packed into the existing `init_flags` kernel argument (zero extra params):
+// bit 0 = init_rng, bit 1 = enable_special_abortive_draw, bit 2 = enable_nagashi_mangan.
+constexpr int kHotFlagInitRng = 1 << 0;
+constexpr int kHotFlagSpecialAbort = 1 << 1;
+constexpr int kHotFlagNagashi = 1 << 2;
+
+int pack_hot_init_flags(bool init_rng, const RuleConfig& rules) {
+    return (init_rng ? kHotFlagInitRng : 0) |
+        (rules.enable_special_abortive_draw ? kHotFlagSpecialAbort : 0) |
+        (rules.enable_nagashi_mangan ? kHotFlagNagashi : 0);
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+// Hopper sm_90a reaches 48+ regs right at 20 blocks/SM; 16 blocks/SM gives
+// 64 regs/thr with zero local spills (32 warps/SM, 1,824 resident blocks on H100).
+constexpr int kHotMinBlocksPerSm = 16;
+#else
+// Blackwell sm_120a keeps 20 blocks/SM (48 regs/thr, 40 warps/SM, STACK: 0).
+constexpr int kHotMinBlocksPerSm = 20;
+#endif
 
 // On the hot path (no Ron claims), at most one seat can hold Pon/OpenKan (only
 // 3 copies of the discarded tile remain) and find_next_meld dispatches Pon/Kan
@@ -51,13 +72,13 @@ __device__ __forceinline__ void write_pmask_row(
 // reference rules decide it. The `<false>` instantiation is the self-play
 // kernel and keeps its 48-register, zero-spill code generation.
 template <bool kExternalAction, bool kCohort = false>
-__global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
+__global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_play_hot_kernel(
     DeviceBatch batch,
     Tables tables,
     int target_decisions,
     int burst_limit,
     u64 base_seed,
-    int init_rng,
+    int init_flags,
     const i32* MAHCU_RESTRICT ext_actions
 ) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -80,6 +101,7 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
     } else {
         rel_mode = (target_decisions < 0);
     }
+    const int init_rng = init_flags & kHotFlagInitRng;
     const u32 init_dec = (!in_bounds) ? 0U : ((init_rng != 0) ? 0U : hot_at(kDecDone));
     bool active_lane = in_bounds && (rel_mode || static_cast<int>(init_dec) < target_decisions);
     if constexpr (kCohort) {
@@ -285,7 +307,7 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                 }
                 const u32 rem_nag = (flags1 & 0xFU) &
                     ~((!fast_is_orphan(ttype_h)) ? (1U << static_cast<u32>(cur_h)) : 0U);
-                if (ron_possible || rem_nag != 0U) {
+                if (ron_possible || (((init_flags & kHotFlagNagashi) != 0) && rem_nag != 0U)) {
                     set_cold(kColdFullStep, action);
                     break;
                 }
@@ -370,8 +392,8 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                     }
                 }
                 bool four_wind_disc = false;
-                if (dcnt == 0U && ttype >= 27 && ttype < 31 &&
-                    next_deck_ix >= kFirstDrawIndex - kPlayers) {
+                if (((init_flags & kHotFlagSpecialAbort) != 0) && dcnt == 0U && ttype >= 27 &&
+                    ttype < 31 && next_deck_ix >= kFirstDrawIndex - kPlayers) {
                     const u32 total_melds_d = ((sh_h[12][tid] >> 24U) & 7U) +
                         ((sh_h[13][tid] >> 24U) & 7U) + ((sh_h[14][tid] >> 24U) & 7U) +
                         ((sh_h[15][tid] >> 24U) & 7U);
@@ -678,8 +700,10 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                 const u32 total_melds = ((sh_h[12][tid] >> 24U) & 7U) +
                     ((sh_h[13][tid] >> 24U) & 7U) + ((sh_h[14][tid] >> 24U) & 7U) +
                     ((sh_h[15][tid] >> 24U) & 7U);
+                const bool allow_special = (init_flags & kHotFlagSpecialAbort) != 0;
                 bool four_wind = false;
-                if (next_deck_ix >= kFirstDrawIndex - kPlayers && total_melds == 0U) {
+                if (allow_special && next_deck_ix >= kFirstDrawIndex - kPlayers &&
+                    total_melds == 0U) {
                     const bool all_disc = ((dmeta & 0x1FU) > 0U) &&
                         (((dmeta >> 5U) & 0x1FU) > 0U) && (((dmeta >> 10U) & 0x1FU) > 0U) &&
                         (((dmeta >> 15U) & 0x1FU) > 0U);
@@ -691,7 +715,7 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                     }
                 }
 
-                if (riichi_bits == 0xFU || can_tsumo || four_wind) {
+                if ((allow_special && riichi_bits == 0xFU) || can_tsumo || four_wind) {
                     set_cold(kColdAdvanceOnly, -1);
                     break;
                 }
@@ -767,7 +791,8 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
                     nm2 |= static_cast<u32>(kan34 >> 27U);
                 }
 
-                if (next_deck_ix >= kFirstDrawIndex - kPlayers + 1 && total_melds == 0U) {
+                if (allow_special && next_deck_ix >= kFirstDrawIndex - kPlayers + 1 &&
+                    total_melds == 0U) {
                     const int okinds = ((hm & 7U) != 0U ? 1 : 0) +
                         (((hm >> 24U) & 7U) != 0U ? 1 : 0) + ((hp & 7U) != 0U ? 1 : 0) +
                         (((hp >> 24U) & 7U) != 0U ? 1 : 0) + ((hs & 7U) != 0U ? 1 : 0) +
@@ -911,13 +936,14 @@ __global__ __launch_bounds__(kHotBlockThreads, 20) void self_play_hot_kernel(
 
 }  // namespace
 
-void launch_fast_hot_burst(
+void launch_fast_hot_burst_with_rules(
     DeviceBatch batch,
     Tables tables,
     int target_decisions,
     int burst_limit,
     u64 base_seed,
     bool init_rng,
+    const RuleConfig& rules,
     cudaStream_t stream
 ) {
     static bool configured = false;
@@ -937,15 +963,37 @@ void launch_fast_hot_burst(
         target_decisions,
         burst_limit,
         base_seed,
-        init_rng ? 1 : 0,
+        pack_hot_init_flags(init_rng, rules),
         nullptr
     );
 }
 
-void launch_fast_hot_external_step(
+void launch_fast_hot_burst(
+    DeviceBatch batch,
+    Tables tables,
+    int target_decisions,
+    int burst_limit,
+    u64 base_seed,
+    bool init_rng,
+    cudaStream_t stream
+) {
+    launch_fast_hot_burst_with_rules(
+        batch,
+        tables,
+        target_decisions,
+        burst_limit,
+        base_seed,
+        init_rng,
+        RuleConfig{},
+        stream
+    );
+}
+
+void launch_fast_hot_external_step_with_rules(
     DeviceBatch batch,
     Tables tables,
     const i32* actions,
+    const RuleConfig& rules,
     cudaStream_t stream
 ) {
     static bool configured = false;
@@ -963,14 +1011,31 @@ void launch_fast_hot_external_step(
         return;
     }
     // Relative target (-1) with a burst of one: exactly one supplied action.
-    self_play_hot_kernel<true, false>
-        <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, 0, actions);
+    self_play_hot_kernel<true, false><<<blocks, kHotBlockThreads, 0, stream>>>(
+        batch,
+        tables,
+        -1,
+        1,
+        0ULL,
+        pack_hot_init_flags(false, rules),
+        actions
+    );
 }
 
-void launch_fast_hot_cohort_step(
+void launch_fast_hot_external_step(
     DeviceBatch batch,
     Tables tables,
     const i32* actions,
+    cudaStream_t stream
+) {
+    launch_fast_hot_external_step_with_rules(batch, tables, actions, RuleConfig{}, stream);
+}
+
+void launch_fast_hot_cohort_step_with_rules(
+    DeviceBatch batch,
+    Tables tables,
+    const i32* actions,
+    const RuleConfig& rules,
     cudaStream_t stream
 ) {
     static bool configured = false;
@@ -987,8 +1052,24 @@ void launch_fast_hot_cohort_step(
     if (blocks == 0U) {
         return;
     }
-    self_play_hot_kernel<true, true>
-        <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, 0, actions);
+    self_play_hot_kernel<true, true><<<blocks, kHotBlockThreads, 0, stream>>>(
+        batch,
+        tables,
+        -1,
+        1,
+        0ULL,
+        pack_hot_init_flags(false, rules),
+        actions
+    );
+}
+
+void launch_fast_hot_cohort_step(
+    DeviceBatch batch,
+    Tables tables,
+    const i32* actions,
+    cudaStream_t stream
+) {
+    launch_fast_hot_cohort_step_with_rules(batch, tables, actions, RuleConfig{}, stream);
 }
 
 }  // namespace mahcu::fast

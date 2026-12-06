@@ -2,9 +2,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
@@ -17,76 +19,159 @@ namespace hydra3::kernels {
 
 namespace {
 
-template <bool kOverwrite>
-__device__ __forceinline__ void bwd_chunk(
+struct BwdEmitArgs {
+    float ak;
+    float dr;
+    float srw;
+    bool has_dst;
+    bool emit_fp8_now;
+    bool has_bgrad;
+};
+
+template <std::size_t kSmemWords, std::size_t kSmemRows>
+struct BwdLaneCtx {
+    const std::uint32_t (&s_q_w)[kSmemWords][32U];
+    float (&s_acc)[4U][kSmemRows][32U];
+    const float& s_inv_scale;
+    float* dq;
+    float& local_max;
+};
+
+template <bool kOverwrite, bool kEmitNextFp8, std::size_t kSmemWords, std::size_t kSmemRows>
+__device__ __forceinline__ void bwd_half_8(
     const detail::Bf16x8& dyv,
-    const detail::Bf16x8& qv,
     const detail::Bf16x8& vk,
-    float ak,
-    float rk,
-    float sk,
-    float dsk,
-    float inv_w,
-    __nv_bfloat16* dst,
-    float& dq0,
-    float& dq1,
-    float& dq2,
-    float& dq3,
-    float& dq4,
-    float& dq5,
-    float& dq6,
-    float& dq7
+    const detail::Bf16x8& pv,
+    const BwdEmitArgs& a,
+    const BwdLaneCtx<kSmemWords, kSmemRows>& ctx,
+    int q_base,
+    int smem_base,
+    detail::Bf16x8& out_bf16,
+    uint2& out_fp8
 ) {
-    const float2 d0 = __bfloat1622float2(dyv.v0), q0 = __bfloat1622float2(qv.v0);
-    const float2 d1 = __bfloat1622float2(dyv.v1), q1 = __bfloat1622float2(qv.v1);
-    const float2 d2 = __bfloat1622float2(dyv.v2), q2 = __bfloat1622float2(qv.v2);
-    const float2 d3 = __bfloat1622float2(dyv.v3), q3 = __bfloat1622float2(qv.v3);
-    const float2 v0 = __bfloat1622float2(vk.v0);
-    const float2 v1 = __bfloat1622float2(vk.v1);
-    const float2 v2 = __bfloat1622float2(vk.v2);
-    const float2 v3 = __bfloat1622float2(vk.v3);
-
-    const float dr = dsk * rk;
-    const float srw = sk * rk * inv_w;
-    dq0 = fmaf(dr, v0.x, dq0);
-    dq1 = fmaf(dr, v0.y, dq1);
-    dq2 = fmaf(dr, v1.x, dq2);
-    dq3 = fmaf(dr, v1.y, dq3);
-    dq4 = fmaf(dr, v2.x, dq4);
-    dq5 = fmaf(dr, v2.y, dq5);
-    dq6 = fmaf(dr, v3.x, dq6);
-    dq7 = fmaf(dr, v3.y, dq7);
-
-    if (dst != nullptr) {
-        float g0 = ak * d0.x + dr * (q0.x - srw * v0.x);
-        float g1 = ak * d0.y + dr * (q0.y - srw * v0.y);
-        float g2 = ak * d1.x + dr * (q1.x - srw * v1.x);
-        float g3 = ak * d1.y + dr * (q1.y - srw * v1.y);
-        float g4 = ak * d2.x + dr * (q2.x - srw * v2.x);
-        float g5 = ak * d2.y + dr * (q2.y - srw * v2.y);
-        float g6 = ak * d3.x + dr * (q3.x - srw * v3.x);
-        float g7 = ak * d3.y + dr * (q3.y - srw * v3.y);
-        if constexpr (!kOverwrite) {
-            const detail::Bf16x8 pv = detail::load_bf16x8(dst);
-            const float2 p0 = __bfloat1622float2(pv.v0);
-            const float2 p1 = __bfloat1622float2(pv.v1);
-            const float2 p2 = __bfloat1622float2(pv.v2);
-            const float2 p3 = __bfloat1622float2(pv.v3);
-            g0 += p0.x;
-            g1 += p0.y;
-            g2 += p1.x;
-            g3 += p1.y;
-            g4 += p2.x;
-            g5 += p2.y;
-            g6 += p3.x;
-            g7 += p3.y;
+    const int w = static_cast<int>(threadIdx.x) >> 5;
+    const int l = static_cast<int>(threadIdx.x) & 31;
+    std::uint16_t p0 = 0U, p1 = 0U, p2 = 0U, p3 = 0U;
+    auto step =
+        [&](int i, __nv_bfloat162 dy, __nv_bfloat162 v, __nv_bfloat162 p, std::uint16_t& fp8_out) {
+            const int idx = smem_base + 2 * i;
+            const float2 vf = __bfloat1622float2(v);
+            if constexpr (kEmitNextFp8) {
+                ctx.dq[idx] = fmaf(a.dr, vf.x, ctx.dq[idx]);
+                ctx.dq[idx + 1] = fmaf(a.dr, vf.y, ctx.dq[idx + 1]);
+            } else {
+                ctx.s_acc[w][idx][l] = fmaf(a.dr, vf.x, ctx.s_acc[w][idx][l]);
+                ctx.s_acc[w][idx + 1][l] = fmaf(a.dr, vf.y, ctx.s_acc[w][idx + 1][l]);
+            }
+            if (!a.has_dst) {
+                return __nv_bfloat162{};
+            }
+            const float2 df = __bfloat1622float2(dy);
+            const float2 qf =
+                __bfloat1622float2(detail::load_smem_bf16x2(ctx.s_q_w, q_base + i, l));
+            float g0 = a.ak * df.x + a.dr * (qf.x - a.srw * vf.x);
+            float g1 = a.ak * df.y + a.dr * (qf.y - a.srw * vf.y);
+            if constexpr (!kOverwrite) {
+                const float2 pf = __bfloat1622float2(p);
+                g0 += pf.x;
+                g1 += pf.y;
+            }
+            if constexpr (kEmitNextFp8) {
+                if (a.emit_fp8_now) {
+                    const float inv_s = ctx.s_inv_scale;
+                    const __nv_fp8x2_e5m2 packed(make_float2(g0 * inv_s, g1 * inv_s));
+                    fp8_out = packed.__x;
+                    ctx.local_max = fmaxf(ctx.local_max, fmaxf(fabsf(g0), fabsf(g1)));
+                    if (a.has_bgrad) {
+                        ctx.s_acc[w][idx][l] += g0;
+                        ctx.s_acc[w][idx + 1][l] += g1;
+                    }
+                }
+            }
+            return __floats2bfloat162_rn(g0, g1);
+        };
+    out_bf16.v0 = step(0, dyv.v0, vk.v0, pv.v0, p0);
+    out_bf16.v1 = step(1, dyv.v1, vk.v1, pv.v1, p1);
+    out_bf16.v2 = step(2, dyv.v2, vk.v2, pv.v2, p2);
+    out_bf16.v3 = step(3, dyv.v3, vk.v3, pv.v3, p3);
+    if constexpr (kEmitNextFp8) {
+        if (a.emit_fp8_now) {
+            out_fp8 = make_uint2(
+                static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16U),
+                static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16U)
+            );
         }
-        detail::store_bf16x8(dst, g0, g1, g2, g3, g4, g5, g6, g7);
     }
 }
 
-template <int kWidth, int kN, bool kOverwrite>
-__global__ __launch_bounds__(128) void block_attnres_bwd_bf16_w_kernel(
+template <
+    int kWidth,
+    bool kOverwrite,
+    bool kEmitNextFp8,
+    std::size_t kSmemWords,
+    std::size_t kSmemRows>
+__device__ __forceinline__ void bwd_emit_lane(
+    const detail::LaneBf16Vec<kWidth>& dy,
+    const detail::LaneBf16Vec<kWidth>& v,
+    const BwdEmitArgs& a,
+    const BwdLaneCtx<kSmemWords, kSmemRows>& ctx,
+    __nv_bfloat16* dst,
+    [[maybe_unused]] std::uint8_t* next_fp8_base,
+    [[maybe_unused]] std::size_t row_col
+) {
+    detail::LaneBf16Vec<kWidth> out{};
+    if constexpr (kWidth == 512) {
+        detail::Bf16x8 pv_lo{}, pv_hi{};
+        if constexpr (!kOverwrite && !kEmitNextFp8) {
+            if (a.has_dst) {
+                const detail::Bf16x16 pv = detail::load_bf16x16_evict_last(dst);
+                pv_lo = pv.lo;
+                pv_hi = pv.hi;
+            }
+        }
+        uint2 fp8_lo{}, fp8_hi{};
+        if constexpr (!kOverwrite && kEmitNextFp8) {
+            if (a.has_dst) {
+                pv_lo = detail::load_bf16x8(dst);
+            }
+        }
+        bwd_half_8<kOverwrite, kEmitNextFp8>(dy.lo, v.lo, pv_lo, a, ctx, 0, 0, out.lo, fp8_lo);
+        if constexpr (!kOverwrite && kEmitNextFp8) {
+            if (a.has_dst) {
+                pv_hi = detail::load_bf16x8(dst + 8);
+            }
+        }
+        bwd_half_8<kOverwrite, kEmitNextFp8>(dy.hi, v.hi, pv_hi, a, ctx, 4, 8, out.hi, fp8_hi);
+        if (a.has_dst) {
+            detail::store_bf16x16_evict_last(dst, out);
+            if constexpr (kEmitNextFp8) {
+                if (a.emit_fp8_now) {
+                    detail::store_fp8x16_stream(next_fp8_base + row_col, fp8_lo, fp8_hi);
+                }
+            }
+        }
+    } else {
+        detail::Bf16x8 pv{};
+        if constexpr (!kOverwrite) {
+            if (a.has_dst) {
+                pv = detail::load_bf16x8(dst);
+            }
+        }
+        uint2 fp8_lo{};
+        bwd_half_8<kOverwrite, kEmitNextFp8>(dy, v, pv, a, ctx, 0, 0, out, fp8_lo);
+        if (a.has_dst) {
+            detail::store_bf16x8_raw(dst, out.v0, out.v1, out.v2, out.v3);
+            if constexpr (kEmitNextFp8) {
+                if (a.emit_fp8_now) {
+                    detail::store_fp8x8_stream(next_fp8_base + row_col, fp8_lo);
+                }
+            }
+        }
+    }
+}
+
+template <int kWidth, int kN, bool kOverwrite, bool kEmitNextFp8 = false>
+__global__ __launch_bounds__(128, 6) void block_attnres_bwd_bf16_w_kernel(
     const __nv_bfloat16* __restrict__ d_out,
     const __nv_bfloat16* __restrict__ s0,
     const __nv_bfloat16* __restrict__ s1,
@@ -102,51 +187,73 @@ __global__ __launch_bounds__(128) void block_attnres_bwd_bf16_w_kernel(
     __nv_bfloat16* __restrict__ ds3,
     __nv_bfloat16* __restrict__ ds4,
     float* __restrict__ d_query_f32,
-    int rows
+    int rows,
+    std::uint8_t* __restrict__ next_fp8_e5m2,
+    float* __restrict__ next_bgrad_f32,
+    const float* __restrict__ next_d_inv_scale,
+    std::uint32_t* __restrict__ next_d_amax_cur
 ) {
     static_assert(kWidth == 256 || kWidth == 512, "supported widths");
     constexpr bool kHasCh1 = (kWidth == 512);
-    constexpr int kRowsPerWarp = 4;
-    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kWidth / 32);
+    constexpr int kElemsPerLane = kWidth / 32;
+    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kElemsPerLane);
+    constexpr std::size_t kSmemWords = static_cast<std::size_t>(kWidth / 64);
     constexpr float kInvW = 1.0f / static_cast<float>(kWidth);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row_start = static_cast<int>(blockIdx.x) * (4 * kRowsPerWarp) + warp * kRowsPerWarp;
-    const int col0 = lane * 8;
-    const int col1 = 256 + lane * 8;
+    const int col = lane * kElemsPerLane;
 
-    alignas(16) __shared__ __nv_bfloat16 s_q[static_cast<std::size_t>(kWidth)];
+    __shared__ float s_acc[4U][kSmemRows][32U];
+    __shared__ std::uint32_t s_q_w[kSmemWords][32U];
+    __shared__ const __nv_bfloat16* s_ptrs[5U];
+    __shared__ __nv_bfloat16* ds_ptrs[5U];
     __shared__ float s_a[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_r[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_s[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_ds[4U][static_cast<std::size_t>(kN)];
-    __shared__ float s_dq[4U][kSmemRows][32U];
+    __shared__ float s_max[4U];
+    __shared__ float s_inv_scale;
 
-    if (tid * 8 < kWidth) {
-        *reinterpret_cast<uint4*>(s_q + tid * 8) = *reinterpret_cast<const uint4*>(query + tid * 8);
+    if (tid == 0) {
+        s_ptrs[0] = s0;
+        s_ptrs[1] = s1;
+        s_ptrs[2] = s2;
+        s_ptrs[3] = s3;
+        s_ptrs[4] = s4;
+        ds_ptrs[0] = ds0;
+        ds_ptrs[1] = ds1;
+        ds_ptrs[2] = ds2;
+        ds_ptrs[3] = ds3;
+        ds_ptrs[4] = ds4;
+        s_inv_scale = kEmitNextFp8 ? *next_d_inv_scale : 0.0f;
+    }
+
+    if (warp == 0) {
+        detail::store_smem_bf16x8(s_q_w, 0, lane, detail::load_bf16x8(query + col));
+        if constexpr (kHasCh1) {
+            detail::store_smem_bf16x8(s_q_w, 4, lane, detail::load_bf16x8(query + col + 8));
+        }
+    }
+
+    const bool has_bgrad = kEmitNextFp8 && (next_bgrad_f32 != nullptr);
+    if (!kEmitNextFp8 || has_bgrad) {
+        for (std::size_t j = 0U; j < kSmemRows; ++j) {
+            s_acc[warp][j][lane] = 0.0f;
+        }
     }
     __syncthreads();
 
-    const detail::Bf16x8 q0 = detail::load_bf16x8(s_q + col0);
-    detail::Bf16x8 q1{};
-    if constexpr (kHasCh1) {
-        q1 = detail::load_bf16x8(s_q + col1);
-    }
+    float dq[kEmitNextFp8 ? kElemsPerLane : 1]{};
+    float local_max = 0.0f;
+    const BwdLaneCtx<kSmemWords, kSmemRows> lane_ctx{s_q_w, s_acc, s_inv_scale, dq, local_max};
 
-    float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
-    float dq4 = 0.0f, dq5 = 0.0f, dq6 = 0.0f, dq7 = 0.0f;
-    float dq8 = 0.0f, dq9 = 0.0f, dq10 = 0.0f, dq11 = 0.0f;
-    float dq12 = 0.0f, dq13 = 0.0f, dq14 = 0.0f, dq15 = 0.0f;
-
-    for (int r_off = 0; r_off < kRowsPerWarp; ++r_off) {
-        const int row = row_start + r_off;
-        if (row >= rows) {
-            break;
-        }
-        const std::size_t row_off =
-            static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth);
+    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < rows;
+         row += static_cast<int>(gridDim.x) * 4) {
+        const std::size_t row_col =
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
+            static_cast<std::size_t>(col);
         if (lane < kN) {
             const std::size_t st_idx =
                 static_cast<std::size_t>(row) * 5U + static_cast<std::size_t>(lane);
@@ -155,23 +262,18 @@ __global__ __launch_bounds__(128) void block_attnres_bwd_bf16_w_kernel(
         }
         __syncwarp();
 
-        const detail::Bf16x8 dy0 =
-            detail::load_bf16x8(d_out + row_off + static_cast<std::size_t>(col0));
-        detail::Bf16x8 dy1{};
-        if constexpr (kHasCh1) {
-            dy1 = detail::load_bf16x8(d_out + row_off + static_cast<std::size_t>(col1));
-        }
+        const auto dy = detail::load_lane_stream<kWidth>(d_out + row_col);
 
-        detail::unroll_k<0, kN>([&](auto k_tag) {
-            constexpr int k = decltype(k_tag)::value;
-            const __nv_bfloat16* src = detail::pick_ptr<k>(s0, s1, s2, s3, s4) + row_off;
-            const detail::Bf16x8 v0 = detail::load_bf16x8(src + static_cast<std::size_t>(col0));
-            float da = detail::dot8(dy0, v0);
-            float qdot = detail::dot8(q0, v0);
+        auto eval_bwd_src = [&](int k, const detail::LaneBf16Vec<kWidth>& v) {
+            float da = 0.0f;
+            float qdot = 0.0f;
             if constexpr (kHasCh1) {
-                const detail::Bf16x8 v1 = detail::load_bf16x8(src + static_cast<std::size_t>(col1));
-                da += detail::dot8(dy1, v1);
-                qdot += detail::dot8(q1, v1);
+                da = detail::dot8(dy.lo, v.lo) + detail::dot8(dy.hi, v.hi);
+                qdot = detail::dot8(detail::load_smem_bf16x8(s_q_w, 0, lane), v.lo) +
+                    detail::dot8(detail::load_smem_bf16x8(s_q_w, 4, lane), v.hi);
+            } else {
+                da = detail::dot8(dy, v);
+                qdot = detail::dot8(detail::load_smem_bf16x8(s_q_w, 0, lane), v);
             }
             da = detail::warp_sum(da);
             qdot = detail::warp_sum(qdot);
@@ -179,104 +281,119 @@ __global__ __launch_bounds__(128) void block_attnres_bwd_bf16_w_kernel(
                 s_ds[warp][k] = da;
                 s_s[warp][k] = qdot * s_r[warp][k];
             }
-        });
-        __syncwarp();
+        };
 
-        if (lane == 0) {
-            float dot_a = 0.0f;
-            for (int k = 0; k < kN; ++k) {
-                dot_a += s_a[warp][k] * s_ds[warp][k];
-            }
-            for (int k = 0; k < kN; ++k) {
-                s_ds[warp][k] = s_a[warp][k] * (s_ds[warp][k] - dot_a);
-            }
-        }
-        __syncwarp();
-
-        detail::unroll_k<0, kN>([&](auto k_tag) {
-            constexpr int k = decltype(k_tag)::value;
-            const __nv_bfloat16* src = detail::pick_ptr<k>(s0, s1, s2, s3, s4) + row_off;
-            __nv_bfloat16* dst = detail::pick_ptr<k>(ds0, ds1, ds2, ds3, ds4);
-            __nv_bfloat16* dst_row = (dst != nullptr) ? (dst + row_off) : nullptr;
-            const float ak = s_a[warp][k];
+        auto make_args = [&](int k, bool has_dst, bool emit_now) {
             const float rk = s_r[warp][k];
-            const float sk = s_s[warp][k];
-            const float dsk = s_ds[warp][k];
+            return BwdEmitArgs{
+                s_a[warp][k],
+                s_ds[warp][k] * rk,
+                s_s[warp][k] * rk * kInvW,
+                has_dst,
+                emit_now,
+                emit_now && has_bgrad
+            };
+        };
 
-            const detail::Bf16x8 v0 = detail::load_bf16x8(src + static_cast<std::size_t>(col0));
-            bwd_chunk<kOverwrite>(
-                dy0,
-                q0,
+        if constexpr (kN == 1) {
+            const auto v0 = detail::load_lane_evict_last<kWidth>(s0 + row_col);
+            eval_bwd_src(0, v0);
+            if (lane == 0) {
+                const float ak = s_a[warp][0];
+                const float da = s_ds[warp][0];
+                s_ds[warp][0] = ak * (da - ak * da);
+            }
+            __syncwarp();
+            bwd_emit_lane<kWidth, kOverwrite, kEmitNextFp8>(
+                dy,
                 v0,
-                ak,
-                rk,
-                sk,
-                dsk,
-                kInvW,
-                (dst_row != nullptr) ? (dst_row + static_cast<std::size_t>(col0)) : nullptr,
-                dq0,
-                dq1,
-                dq2,
-                dq3,
-                dq4,
-                dq5,
-                dq6,
-                dq7
+                make_args(0, ds0 != nullptr, kEmitNextFp8),
+                lane_ctx,
+                (ds0 != nullptr) ? (ds0 + row_col) : nullptr,
+                next_fp8_e5m2,
+                row_col
             );
-            if constexpr (kHasCh1) {
-                const detail::Bf16x8 v1 = detail::load_bf16x8(src + static_cast<std::size_t>(col1));
-                bwd_chunk<kOverwrite>(
-                    dy1,
-                    q1,
-                    v1,
-                    ak,
-                    rk,
-                    sk,
-                    dsk,
-                    kInvW,
-                    (dst_row != nullptr) ? (dst_row + static_cast<std::size_t>(col1)) : nullptr,
-                    dq8,
-                    dq9,
-                    dq10,
-                    dq11,
-                    dq12,
-                    dq13,
-                    dq14,
-                    dq15
+        } else {
+#pragma unroll 1
+            for (int k = 0; k < kN; ++k) {
+                const auto vk = detail::load_lane_evict_last<kWidth>(s_ptrs[k] + row_col);
+                eval_bwd_src(k, vk);
+            }
+            __syncwarp();
+
+            if (lane == 0) {
+                float dot_a = 0.0f;
+                for (int k = 0; k < kN; ++k) {
+                    dot_a += s_a[warp][k] * s_ds[warp][k];
+                }
+                for (int k = 0; k < kN; ++k) {
+                    s_ds[warp][k] = s_a[warp][k] * (s_ds[warp][k] - dot_a);
+                }
+            }
+            __syncwarp();
+
+#pragma unroll 1
+            for (int k = 0; k < kN; ++k) {
+                __nv_bfloat16* dst = ds_ptrs[k];
+                const auto vk = detail::load_lane_evict_last<kWidth>(s_ptrs[k] + row_col);
+                const bool emit_now = kEmitNextFp8 && (k == kN - 1);
+                bwd_emit_lane<kWidth, kOverwrite, kEmitNextFp8>(
+                    dy,
+                    vk,
+                    make_args(k, dst != nullptr, emit_now),
+                    lane_ctx,
+                    (dst != nullptr) ? (dst + row_col) : nullptr,
+                    next_fp8_e5m2,
+                    row_col
                 );
             }
-        });
+        }
     }
 
-    if (d_query_f32 != nullptr) {
-        s_dq[warp][0][lane] = dq0;
-        s_dq[warp][1][lane] = dq1;
-        s_dq[warp][2][lane] = dq2;
-        s_dq[warp][3][lane] = dq3;
-        s_dq[warp][4][lane] = dq4;
-        s_dq[warp][5][lane] = dq5;
-        s_dq[warp][6][lane] = dq6;
-        s_dq[warp][7][lane] = dq7;
-        if constexpr (kHasCh1) {
-            s_dq[warp][8][lane] = dq8;
-            s_dq[warp][9][lane] = dq9;
-            s_dq[warp][10][lane] = dq10;
-            s_dq[warp][11][lane] = dq11;
-            s_dq[warp][12][lane] = dq12;
-            s_dq[warp][13][lane] = dq13;
-            s_dq[warp][14][lane] = dq14;
-            s_dq[warp][15][lane] = dq15;
+    if constexpr (kEmitNextFp8) {
+        local_max = detail::warp_max_ln(local_max);
+        if (lane == 0) {
+            s_max[warp] = local_max;
         }
-        __syncthreads();
-        for (int i = tid; i < kWidth; i += 128) {
-            const int k = i >> 5;
-            const int cl = i & 31;
-            const int col = (k >> 3) * 256 + cl * 8 + (k & 7);
-            const float sum = s_dq[0][k][cl] + s_dq[1][k][cl] + s_dq[2][k][cl] + s_dq[3][k][cl];
-            if (sum != 0.0f) {
-                atomicAdd(&d_query_f32[col], sum);
+    }
+    __syncthreads();
+    if constexpr (kEmitNextFp8) {
+        if (tid == 0 && next_d_amax_cur != nullptr) {
+            const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+            if (isfinite(cta_max)) {
+                const std::uint32_t u = __float_as_uint(cta_max);
+                if (u > *next_d_amax_cur) {
+                    atomicMax(next_d_amax_cur, u);
+                }
             }
         }
+    }
+
+    auto flush_smem_acc = [&](float* dst_f32) {
+        for (int i = tid; i < kWidth; i += 128) {
+            const int j = i >> 5;
+            const int cl = i & 31;
+            const int col_out = cl * kElemsPerLane + j;
+            const float sum = s_acc[0][j][cl] + s_acc[1][j][cl] + s_acc[2][j][cl] + s_acc[3][j][cl];
+            if (sum != 0.0f) {
+                atomicAdd(&dst_f32[col_out], sum);
+            }
+        }
+        __syncthreads();
+    };
+    if constexpr (kEmitNextFp8) {
+        if (has_bgrad) {
+            flush_smem_acc(next_bgrad_f32);
+        }
+        if (d_query_f32 != nullptr) {
+            for (std::size_t j = 0U; j < kSmemRows; ++j) {
+                s_acc[warp][j][lane] = dq[j];
+            }
+            __syncthreads();
+            flush_smem_acc(d_query_f32);
+        }
+    } else if (d_query_f32 != nullptr) {
+        flush_smem_acc(d_query_f32);
     }
 }
 
@@ -413,9 +530,8 @@ struct Bf16E5m2BgradSmem<false, kRows> {
 };
 
 template <bool kHasFp8, bool kHasBgrad, std::size_t kSmemRows>
-__device__ __forceinline__ void quant_bgrad_chunk(
+__device__ __forceinline__ uint2 quant_bgrad_8(
     const detail::Bf16x8& xv,
-    std::uint8_t* dst_fp8,
     float inv_scale,
     float& local_max,
     Bf16E5m2BgradSmem<kHasBgrad, kSmemRows>& sb,
@@ -438,21 +554,11 @@ __device__ __forceinline__ void quant_bgrad_chunk(
         sb.buf[warp][smem_base + 7][lane] += x3.y;
     }
     if constexpr (kHasFp8) {
-        detail::store_fp8x8_e5m2(
-            dst_fp8,
-            inv_scale,
-            x0.x,
-            x0.y,
-            x1.x,
-            x1.y,
-            x2.x,
-            x2.y,
-            x3.x,
-            x3.y
-        );
-        const float m0 = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x1.x), fabsf(x1.y)));
-        const float m1 = fmaxf(fmaxf(fabsf(x2.x), fabsf(x2.y)), fmaxf(fabsf(x3.x), fabsf(x3.y)));
-        local_max = fmaxf(local_max, fmaxf(m0, m1));
+        local_max =
+            fmaxf(local_max, detail::max_abs8(x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y));
+        return detail::pack_fp8x8_e5m2(inv_scale, x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y);
+    } else {
+        return make_uint2(0U, 0U);
     }
 }
 
@@ -466,20 +572,20 @@ __global__ __launch_bounds__(64) void bf16_to_fp8_e5m2_bgrad_kernel(
     int rows
 ) {
     static_assert(kWidth == 256 || kWidth == 512, "supported widths");
-    constexpr bool kHasCh1 = (kWidth == 512);
+    constexpr int kElemsPerLane = kWidth / 32;
     constexpr int kRowsPerWarp = 16;
-    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kWidth / 32);
+    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kElemsPerLane);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row_start = static_cast<int>(blockIdx.x) * (2 * kRowsPerWarp) + warp * kRowsPerWarp;
-    const int col0 = lane * 8;
+    const int col = lane * kElemsPerLane;
 
     __shared__ Bf16E5m2BgradSmem<kHasBgrad, kSmemRows> sb;
     if constexpr (kHasBgrad) {
-        for (std::size_t k = 0U; k < kSmemRows; ++k) {
-            sb.buf[warp][k][lane] = 0.0f;
+        for (std::size_t j = 0U; j < kSmemRows; ++j) {
+            sb.buf[warp][j][lane] = 0.0f;
         }
     }
 
@@ -490,25 +596,21 @@ __global__ __launch_bounds__(64) void bf16_to_fp8_e5m2_bgrad_kernel(
         if (row >= rows) {
             break;
         }
-        const std::size_t off0 = static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
-            static_cast<std::size_t>(col0);
-        const detail::Bf16x8 x0 = detail::load_bf16x8(src_bf16 + off0);
-        quant_bgrad_chunk<kHasFp8, kHasBgrad, kSmemRows>(
-            x0,
-            kHasFp8 ? (dst_fp8_e5m2 + off0) : nullptr,
-            inv_scale,
-            local_max,
-            sb,
-            warp,
-            lane,
-            0
-        );
-        if constexpr (kHasCh1) {
-            const std::size_t off1 = off0 + 256U;
-            const detail::Bf16x8 x1 = detail::load_bf16x8(src_bf16 + off1);
-            quant_bgrad_chunk<kHasFp8, kHasBgrad, kSmemRows>(
-                x1,
-                kHasFp8 ? (dst_fp8_e5m2 + off1) : nullptr,
+        const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
+            static_cast<std::size_t>(col);
+        const auto xv = detail::load_lane_stream<kWidth>(src_bf16 + off);
+        if constexpr (kWidth == 512) {
+            const uint2 p_lo = quant_bgrad_8<kHasFp8, kHasBgrad, kSmemRows>(
+                xv.lo,
+                inv_scale,
+                local_max,
+                sb,
+                warp,
+                lane,
+                0
+            );
+            const uint2 p_hi = quant_bgrad_8<kHasFp8, kHasBgrad, kSmemRows>(
+                xv.hi,
                 inv_scale,
                 local_max,
                 sb,
@@ -516,12 +618,28 @@ __global__ __launch_bounds__(64) void bf16_to_fp8_e5m2_bgrad_kernel(
                 lane,
                 8
             );
+            if constexpr (kHasFp8) {
+                detail::store_fp8x16_stream(dst_fp8_e5m2 + off, p_lo, p_hi);
+            }
+        } else {
+            const uint2 p_lo = quant_bgrad_8<kHasFp8, kHasBgrad, kSmemRows>(
+                xv,
+                inv_scale,
+                local_max,
+                sb,
+                warp,
+                lane,
+                0
+            );
+            if constexpr (kHasFp8) {
+                detail::store_fp8x8_stream(dst_fp8_e5m2 + off, p_lo);
+            }
         }
     }
 
     if constexpr (kHasFp8) {
         local_max = detail::warp_max_ln(local_max);
-        if (lane == 0 && isfinite(local_max)) {
+        if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
             const std::uint32_t u = __float_as_uint(local_max);
             if (u > *d_amax_cur) {
                 atomicMax(d_amax_cur, u);
@@ -531,12 +649,54 @@ __global__ __launch_bounds__(64) void bf16_to_fp8_e5m2_bgrad_kernel(
     if constexpr (kHasBgrad) {
         __syncthreads();
         for (int i = tid; i < kWidth; i += 64) {
-            const int k = i >> 5;
+            const int j = i >> 5;
             const int cl = i & 31;
-            const int col = (k >> 3) * 256 + cl * 8 + (k & 7);
-            atomicAdd(&db_f32[col], sb.buf[0][k][cl] + sb.buf[1][k][cl]);
+            const int col_out = cl * kElemsPerLane + j;
+            atomicAdd(&db_f32[col_out], sb.buf[0][j][cl] + sb.buf[1][j][cl]);
         }
     }
+}
+
+template <typename Fn>
+inline void dispatch_bool(bool v, Fn&& fn) {
+    v ? fn(std::true_type{}) : fn(std::false_type{});
+}
+
+template <int kI = 1, typename Fn>
+inline void dispatch_sources(int n, Fn&& fn) {
+    if constexpr (kI <= 5) {
+        if (n == kI || kI == 5) {
+            fn(std::integral_constant<int, kI>{});
+        } else {
+            dispatch_sources<kI + 1>(n, fn);
+        }
+    }
+}
+
+template <int kN>
+void set_bwd_carveout_n() noexcept {
+    auto reg = [](const void* fn) {
+        detail::set_preferred_smem_carveout(fn, 50);
+    };
+    reg(reinterpret_cast<const void*>(block_attnres_bwd_bf16_w_kernel<512, kN, false, false>));
+    reg(reinterpret_cast<const void*>(block_attnres_bwd_bf16_w_kernel<512, kN, false, true>));
+    reg(reinterpret_cast<const void*>(block_attnres_bwd_bf16_w_kernel<512, kN, true, false>));
+    reg(reinterpret_cast<const void*>(block_attnres_bwd_bf16_w_kernel<512, kN, true, true>));
+}
+
+void ensure_attnres_bwd_carveout(cudaStream_t stream) noexcept {
+    static std::atomic<bool> configured{false};
+    if (configured.load(std::memory_order_acquire) || detail::attnres_stream_is_capturing(stream)) {
+        return;
+    }
+    static std::once_flag once;
+    std::call_once(once, []() {
+        set_bwd_carveout_n<2>();
+        set_bwd_carveout_n<3>();
+        set_bwd_carveout_n<4>();
+        set_bwd_carveout_n<5>();
+        configured.store(true, std::memory_order_release);
+    });
 }
 
 }  // namespace
@@ -553,77 +713,68 @@ void launch_block_attnres_bwd_bf16(
     int rows,
     int width,
     bool overwrite,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::uint8_t* next_fp8_e5m2,
+    float* next_bgrad_f32,
+    const float* next_d_inv_scale,
+    std::uint32_t* next_d_amax_cur
 ) {
     detail::validate_attnres_sources(num_sources, width);
     if (rows <= 0) {
         return;
     }
-    bool aligned = detail::ptr_aligned16(d_out) && detail::ptr_aligned16(query);
+    bool aligned = detail::ptr_aligned_2d(d_out, width) && detail::ptr_aligned16(query) &&
+        detail::ptr_aligned_fp8(next_fp8_e5m2, width);
     for (int i = 0; i < num_sources; ++i) {
-        aligned = aligned && detail::ptr_aligned16(sources.ptr[i]) &&
-            detail::ptr_aligned16(d_sources_bf16.ptr[i]);
+        aligned = aligned && detail::ptr_aligned_2d(sources.ptr[i], width) &&
+            detail::ptr_aligned_2d(d_sources_bf16.ptr[i], width);
     }
+    const bool emit_fp8 = (next_fp8_e5m2 != nullptr);
     if ((width == 256 || width == 512) && aligned) {
-        const unsigned int blocks = (static_cast<unsigned int>(rows) + 15U) / 16U;
-        auto run = [&](auto w_tag, auto n_tag, auto ow_tag) {
-            block_attnres_bwd_bf16_w_kernel<w_tag.value, n_tag.value, ow_tag.value>
-                <<<blocks, 128U, 0U, stream>>>(
-                    d_out,
-                    sources.ptr[0],
-                    sources.ptr[1],
-                    sources.ptr[2],
-                    sources.ptr[3],
-                    sources.ptr[4],
-                    query,
-                    alpha,
-                    rms_inv,
-                    d_sources_bf16.ptr[0],
-                    d_sources_bf16.ptr[1],
-                    d_sources_bf16.ptr[2],
-                    d_sources_bf16.ptr[3],
-                    d_sources_bf16.ptr[4],
-                    d_query_f32,
-                    rows
-                );
-        };
-        auto dispatch_n = [&](auto w_tag, auto ow_tag) {
-            switch (num_sources) {
-                case 1:
-                    run(w_tag, std::integral_constant<int, 1>{}, ow_tag);
-                    break;
-                case 2:
-                    run(w_tag, std::integral_constant<int, 2>{}, ow_tag);
-                    break;
-                case 3:
-                    run(w_tag, std::integral_constant<int, 3>{}, ow_tag);
-                    break;
-                case 4:
-                    run(w_tag, std::integral_constant<int, 4>{}, ow_tag);
-                    break;
-                default:
-                    run(w_tag, std::integral_constant<int, 5>{}, ow_tag);
-                    break;
-            }
-        };
-        if (width == 512) {
-            if (overwrite) {
-                dispatch_n(std::integral_constant<int, 512>{}, std::true_type{});
-            } else {
-                dispatch_n(std::integral_constant<int, 512>{}, std::false_type{});
-            }
-        } else {
-            if (overwrite) {
-                dispatch_n(std::integral_constant<int, 256>{}, std::true_type{});
-            } else {
-                dispatch_n(std::integral_constant<int, 256>{}, std::false_type{});
-            }
-        }
+        ensure_attnres_bwd_carveout(stream);
+        constexpr unsigned int kMaxBlocks = 288U;
+        const unsigned int need_blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
+        const unsigned int blocks = (need_blocks < kMaxBlocks) ? need_blocks : kMaxBlocks;
+        dispatch_bool(width == 512, [&](auto w_flag) {
+            constexpr int kW = w_flag.value ? 512 : 256;
+            dispatch_bool(overwrite, [&](auto ow_flag) {
+                dispatch_bool(emit_fp8, [&](auto fp8_flag) {
+                    dispatch_sources(num_sources, [&](auto n_tag) {
+                        block_attnres_bwd_bf16_w_kernel<
+                            kW,
+                            n_tag.value,
+                            ow_flag.value,
+                            fp8_flag.value><<<blocks, 128U, 0U, stream>>>(
+                            d_out,
+                            sources.ptr[0],
+                            sources.ptr[1],
+                            sources.ptr[2],
+                            sources.ptr[3],
+                            sources.ptr[4],
+                            query,
+                            alpha,
+                            rms_inv,
+                            d_sources_bf16.ptr[0],
+                            d_sources_bf16.ptr[1],
+                            d_sources_bf16.ptr[2],
+                            d_sources_bf16.ptr[3],
+                            d_sources_bf16.ptr[4],
+                            d_query_f32,
+                            rows,
+                            next_fp8_e5m2,
+                            next_bgrad_f32,
+                            next_d_inv_scale,
+                            next_d_amax_cur
+                        );
+                    });
+                });
+            });
+        });
         return;
     }
 
     const unsigned int blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
-    auto run_gen = [&](auto n_tag) {
+    dispatch_sources(num_sources, [&](auto n_tag) {
         block_attnres_bwd_bf16_generic_kernel<n_tag.value><<<blocks, 128U, 0U, stream>>>(
             d_out,
             sources.ptr[0],
@@ -644,23 +795,18 @@ void launch_block_attnres_bwd_bf16(
             width,
             overwrite
         );
-    };
-    switch (num_sources) {
-        case 1:
-            run_gen(std::integral_constant<int, 1>{});
-            break;
-        case 2:
-            run_gen(std::integral_constant<int, 2>{});
-            break;
-        case 3:
-            run_gen(std::integral_constant<int, 3>{});
-            break;
-        case 4:
-            run_gen(std::integral_constant<int, 4>{});
-            break;
-        default:
-            run_gen(std::integral_constant<int, 5>{});
-            break;
+    });
+    if (emit_fp8) {
+        launch_bf16_to_fp8_e5m2_bgrad(
+            d_sources_bf16.ptr[num_sources - 1],
+            next_fp8_e5m2,
+            next_bgrad_f32,
+            next_d_inv_scale,
+            next_d_amax_cur,
+            rows,
+            width,
+            stream
+        );
     }
 }
 
@@ -679,34 +825,25 @@ void launch_bf16_to_fp8_e5m2_bgrad(
     if (rows <= 0 || width <= 0 || (!has_fp8 && !has_bgrad)) {
         return;
     }
-    if ((width == 256 || width == 512) && detail::ptr_aligned16(src_bf16) &&
-        detail::ptr_aligned8(dst_fp8_e5m2)) {
+    if ((width == 256 || width == 512) && detail::ptr_aligned_2d(src_bf16, width) &&
+        detail::ptr_aligned_fp8(dst_fp8_e5m2, width)) {
         const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
-        auto run = [&](auto w_tag, auto fp8_tag, auto bg_tag) {
-            bf16_to_fp8_e5m2_bgrad_kernel<w_tag.value, fp8_tag.value, bg_tag.value>
-                <<<blocks, 64U, 0U, stream>>>(
-                    src_bf16,
-                    dst_fp8_e5m2,
-                    db_f32,
-                    d_inv_scale,
-                    d_amax_cur,
-                    rows
-                );
-        };
-        auto dispatch_flags = [&](auto w_tag) {
-            if (has_fp8 && has_bgrad) {
-                run(w_tag, std::true_type{}, std::true_type{});
-            } else if (has_fp8) {
-                run(w_tag, std::true_type{}, std::false_type{});
-            } else {
-                run(w_tag, std::false_type{}, std::true_type{});
-            }
-        };
-        if (width == 512) {
-            dispatch_flags(std::integral_constant<int, 512>{});
-        } else {
-            dispatch_flags(std::integral_constant<int, 256>{});
-        }
+        dispatch_bool(width == 512, [&](auto w_flag) {
+            constexpr int kW = w_flag.value ? 512 : 256;
+            dispatch_bool(has_fp8, [&](auto fp8_tag) {
+                dispatch_bool(has_bgrad, [&](auto bg_tag) {
+                    bf16_to_fp8_e5m2_bgrad_kernel<kW, fp8_tag.value, bg_tag.value>
+                        <<<blocks, 64U, 0U, stream>>>(
+                            src_bf16,
+                            dst_fp8_e5m2,
+                            db_f32,
+                            d_inv_scale,
+                            d_amax_cur,
+                            rows
+                        );
+                });
+            });
+        });
         return;
     }
     if (has_fp8) {

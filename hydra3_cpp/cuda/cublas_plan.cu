@@ -13,6 +13,37 @@
 
 namespace hydra3 {
 
+namespace {
+
+struct ScopedCudaEvent {
+    cudaEvent_t ev = nullptr;
+    ScopedCudaEvent() = default;
+
+    ~ScopedCudaEvent() {
+        if (ev != nullptr) {
+            (void)cudaEventDestroy(ev);
+        }
+    }
+
+    ScopedCudaEvent(const ScopedCudaEvent&) = delete;
+    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
+};
+
+struct ScopedStreamSync {
+    cudaStream_t stream = nullptr;
+
+    explicit ScopedStreamSync(cudaStream_t s) noexcept : stream(s) {}
+
+    ~ScopedStreamSync() {
+        (void)cudaStreamSynchronize(stream);
+    }
+
+    ScopedStreamSync(const ScopedStreamSync&) = delete;
+    ScopedStreamSync& operator=(const ScopedStreamSync&) = delete;
+};
+
+}  // namespace
+
 CublasLtContext::Impl::Impl(std::size_t ws_bytes, bool allow_inplace_red)
     : workspace_bytes(ws_bytes), allow_inplace(allow_inplace_red) {
     detail::cublas_check(cublasLtCreate(&handle), "cublasLtCreate");
@@ -45,12 +76,35 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     out.destroy();
     const bool fp8 = detail::is_fp8_dtype(key.dtype);
     const bool fp8_out = detail::is_fp8_out_dtype(key.dtype);
+    const bool nvfp4 = detail::is_nvfp4_dtype(key.dtype);
+    if (nvfp4) {
+        if (key.epilogue == GemmEpilogue::GeluAuxBias || key.epilogue == GemmEpilogue::DgeluBgrad ||
+            ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad) {
+            return false;
+        }
+#if !defined(CUDART_VERSION) || (CUDART_VERSION < 12080)
+        return false;
+#else
+        if ((key.m % 16) != 0 || (key.n % 32) != 0 || (key.k % 32) != 0 || key.trans_a ||
+            !key.trans_b) {
+            return false;
+        }
+        int dev = 0;
+        int cc_major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) !=
+                cudaSuccess ||
+            cc_major < 12) {
+            return false;
+        }
+#endif
+    }
     const cudaDataType_t rm_a_dt = detail::row_major_a_dtype(key.dtype);
     const cudaDataType_t rm_b_dt = detail::row_major_b_dtype(key.dtype);
     const cudaDataType_t out_dt = detail::output_dtype(key.dtype);
     const cudaDataType_t c_bias_dt = fp8_out ? CUDA_R_16BF : out_dt;
-    const std::size_t rm_a_bytes = detail::dtype_bytes(rm_a_dt);
-    const std::size_t rm_b_bytes = detail::dtype_bytes(rm_b_dt);
+    const std::size_t rm_a_bytes = nvfp4 ? 0U : detail::dtype_bytes(rm_a_dt);
+    const std::size_t rm_b_bytes = nvfp4 ? 0U : detail::dtype_bytes(rm_b_dt);
     const std::size_t out_elem_bytes = detail::dtype_bytes(out_dt);
     const std::size_t c_bias_elem_bytes = detail::dtype_bytes(c_bias_dt);
 
@@ -83,7 +137,9 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         "set TRANSB"
     );
     if (fp8) {
-        const std::int8_t fast_accum = 1;
+        // v8.1 lock (H100 + Blackwell parity): disable 14-bit Hopper WGMMA
+        // fast accumulation (saves 64x FP8 KL floor; preserves full FP32).
+        const std::int8_t fast_accum = 0;
         detail::cublas_check(
             cublasLtMatmulDescSetAttribute(
                 out.op_desc,
@@ -94,6 +150,29 @@ bool CublasLtContext::Impl::build_and_probe_plan(
             "set FAST_ACCUM"
         );
     }
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    if (nvfp4) {
+        const cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        detail::cublas_check(
+            cublasLtMatmulDescSetAttribute(
+                out.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                &scale_mode,
+                sizeof(scale_mode)
+            ),
+            "set NVFP4 A_SCALE_MODE"
+        );
+        detail::cublas_check(
+            cublasLtMatmulDescSetAttribute(
+                out.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                &scale_mode,
+                sizeof(scale_mode)
+            ),
+            "set NVFP4 B_SCALE_MODE"
+        );
+    }
+#endif
 
     const cublasLtEpilogue_t ep = detail::to_cublas_epilogue(ep_try);
     detail::cublas_check(
@@ -185,10 +264,12 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     // Allocate temporary zeroed probe buffers BEFORE heuristic query so
     // D_SCALE_POINTER, AMAX_D_POINTER, and BIAS_POINTER are present when
     // cuBLASLt filters candidate algorithms (required for FP8 D + AMAX_D).
-    const std::size_t a_bytes =
-        static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k) * rm_a_bytes;
-    const std::size_t b_bytes =
-        static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n) * rm_b_bytes;
+    const std::size_t a_bytes = nvfp4
+        ? ((static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k)) / 2U)
+        : (static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k) * rm_a_bytes);
+    const std::size_t b_bytes = nvfp4
+        ? ((static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n)) / 2U)
+        : (static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n) * rm_b_bytes);
     const std::size_t d_bytes =
         static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.n) * out_elem_bytes;
     const std::size_t c_bytes =
@@ -205,7 +286,14 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         ? planner.reserve<std::byte>(c_bytes, 256U)
         : 0U;
     const std::size_t off_scales = fp8 ? planner.reserve<float>(4U, 64U) : 0U;
+    const std::size_t off_sf_a = nvfp4
+        ? planner.reserve<std::uint8_t>(detail::nvfp4_scale_tensor_bytes(key.m, key.k), 256U)
+        : 0U;
+    const std::size_t off_sf_b = nvfp4
+        ? planner.reserve<std::uint8_t>(detail::nvfp4_scale_tensor_bytes(key.n, key.k), 256U)
+        : 0U;
     GpuArena scratch(planner.total_bytes(256U));
+    ScopedStreamSync scratch_sync_guard(stream);
     scratch.zero_async(stream);
 
     const void* probe_a = scratch.at<std::byte>(off_a);
@@ -215,6 +303,28 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     void* probe_aux = (ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad)
         ? scratch.at<std::byte>(off_aux)
         : nullptr;
+    if (nvfp4) {
+        const std::uint8_t* sf_a = scratch.at<std::uint8_t>(off_sf_a);
+        const std::uint8_t* sf_b = scratch.at<std::uint8_t>(off_sf_b);
+        detail::cublas_check(
+            cublasLtMatmulDescSetAttribute(
+                out.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                &sf_b,
+                sizeof(sf_b)
+            ),
+            "set probe NVFP4 A_SCALE_POINTER"
+        );
+        detail::cublas_check(
+            cublasLtMatmulDescSetAttribute(
+                out.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                &sf_a,
+                sizeof(sf_a)
+            ),
+            "set probe NVFP4 B_SCALE_POINTER"
+        );
+    }
     if (fp8) {
         float* probe_scales = scratch.at<float>(off_scales);
         const float ones[4] = {1.0f, 1.0f, 1.0f, 0.0f};
@@ -396,17 +506,18 @@ bool CublasLtContext::Impl::build_and_probe_plan(
                 results[i].workspaceSize,
                 stream
             );
-            if (st == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess) {
+            const cudaError_t sync_err = cudaStreamSynchronize(stream);
+            const cudaError_t last_err = cudaGetLastError();
+            if (st == CUBLAS_STATUS_SUCCESS && sync_err == cudaSuccess && last_err == cudaSuccess) {
                 best_idx = i;
                 break;
             }
         }
-        cuda_check(cudaStreamSynchronize(stream), "fast probe sync");
     } else {
-        cudaEvent_t ev0 = nullptr;
-        cudaEvent_t ev1 = nullptr;
-        cuda_check(cudaEventCreate(&ev0), "probe event create 0");
-        cuda_check(cudaEventCreate(&ev1), "probe event create 1");
+        ScopedCudaEvent ev0{};
+        ScopedCudaEvent ev1{};
+        cuda_check(cudaEventCreate(&ev0.ev), "probe event create 0");
+        cuda_check(cudaEventCreate(&ev1.ev), "probe event create 1");
         float best_ms = std::numeric_limits<float>::infinity();
         for (int i = 0; i < found; ++i) {
             if (results[i].state != CUBLAS_STATUS_SUCCESS ||
@@ -440,40 +551,48 @@ bool CublasLtContext::Impl::build_and_probe_plan(
                 }
             }
             if (!ok) {
+                (void)cudaStreamSynchronize(stream);
+                (void)cudaGetLastError();
                 continue;
             }
-            cuda_check(cudaEventRecord(ev0, stream), "probe ev0");
+            cuda_check(cudaEventRecord(ev0.ev, stream), "probe ev0");
             constexpr int kProbeIters = 8;
             for (int r = 0; r < kProbeIters; ++r) {
-                if (cublasLtMatmul(
-                        handle,
-                        out.op_desc,
-                        &alpha,
-                        probe_b,
-                        out.a_layout,
-                        probe_a,
-                        out.b_layout,
-                        &beta,
-                        probe_c,
-                        out.c_layout,
-                        probe_d,
-                        out.d_layout,
-                        &results[i].algo,
-                        workspace,
-                        results[i].workspaceSize,
-                        stream
-                    ) != CUBLAS_STATUS_SUCCESS) {
+                const cublasStatus_t st = cublasLtMatmul(
+                    handle,
+                    out.op_desc,
+                    &alpha,
+                    probe_b,
+                    out.a_layout,
+                    probe_a,
+                    out.b_layout,
+                    &beta,
+                    probe_c,
+                    out.c_layout,
+                    probe_d,
+                    out.d_layout,
+                    &results[i].algo,
+                    workspace,
+                    results[i].workspaceSize,
+                    stream
+                );
+                if (st != CUBLAS_STATUS_SUCCESS || cudaGetLastError() != cudaSuccess) {
                     ok = false;
                     break;
                 }
             }
-            cuda_check(cudaEventRecord(ev1, stream), "probe ev1");
-            cuda_check(cudaEventSynchronize(ev1), "probe sync");
             if (!ok) {
+                (void)cudaStreamSynchronize(stream);
+                (void)cudaGetLastError();
+                continue;
+            }
+            cuda_check(cudaEventRecord(ev1.ev, stream), "probe ev1");
+            if (cudaEventSynchronize(ev1.ev) != cudaSuccess) {
+                (void)cudaGetLastError();
                 continue;
             }
             float ms = 0.0f;
-            cuda_check(cudaEventElapsedTime(&ms, ev0, ev1), "probe elapsed");
+            cuda_check(cudaEventElapsedTime(&ms, ev0.ev, ev1.ev), "probe elapsed");
             if (ms < best_ms) {
                 best_ms = ms;
                 best_idx = i;
@@ -481,15 +600,24 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         }
         // For tall-K weight-gradient shapes (small M/N, large K >= 8192), cuBLASLt's
         // default heuristic split-K factor can underfill or oversubscribe 48 SMs.
-        // Sweep explicit split-K factors on the top heuristic candidates with exact
-        // compute-type (FP32) reduction to pick the fastest wave-aligned schedule.
-        if (best_idx >= 0 && key.k >= 8192 && key.m <= 512 && key.n <= 512) {
+        // Sweep explicit split-K factors on the top heuristic candidates plus the
+        // initial probe winner with exact compute-type (FP32) reduction.
+        if (best_idx >= 0 && key.k >= 4096 && key.m <= 2048 && key.n <= 2048) {
             cublasLtMatmulAlgo_t best_algo_override = results[best_idx].algo;
             std::size_t best_ws_override = results[best_idx].workspaceSize;
             bool used_override = false;
-            constexpr std::int32_t kSplitKGrid[] = {4, 8, 12, 16, 24, 32};
+            constexpr std::int32_t kSplitKGrid[] = {2, 3, 4, 6, 8, 12, 16, 24};
             const int sweep_lim = std::min(found, 4);
+            int sweep_indices[5]{};
+            int n_sweep = 0;
             for (int i = 0; i < sweep_lim; ++i) {
+                sweep_indices[n_sweep++] = i;
+            }
+            if (best_idx >= sweep_lim) {
+                sweep_indices[n_sweep++] = best_idx;
+            }
+            for (int si = 0; si < n_sweep; ++si) {
+                const int i = sweep_indices[si];
                 if (results[i].state != CUBLAS_STATUS_SUCCESS) {
                     continue;
                 }
@@ -562,40 +690,48 @@ bool CublasLtContext::Impl::build_and_probe_plan(
                         }
                     }
                     if (!ok) {
+                        (void)cudaStreamSynchronize(stream);
+                        (void)cudaGetLastError();
                         continue;
                     }
-                    cuda_check(cudaEventRecord(ev0, stream), "sk probe ev0");
+                    cuda_check(cudaEventRecord(ev0.ev, stream), "sk probe ev0");
                     constexpr int kProbeIters = 8;
                     for (int r = 0; r < kProbeIters; ++r) {
-                        if (cublasLtMatmul(
-                                handle,
-                                out.op_desc,
-                                &alpha,
-                                probe_b,
-                                out.a_layout,
-                                probe_a,
-                                out.b_layout,
-                                &beta,
-                                probe_c,
-                                out.c_layout,
-                                probe_d,
-                                out.d_layout,
-                                &cand,
-                                workspace,
-                                chk.workspaceSize,
-                                stream
-                            ) != CUBLAS_STATUS_SUCCESS) {
+                        const cublasStatus_t st = cublasLtMatmul(
+                            handle,
+                            out.op_desc,
+                            &alpha,
+                            probe_b,
+                            out.a_layout,
+                            probe_a,
+                            out.b_layout,
+                            &beta,
+                            probe_c,
+                            out.c_layout,
+                            probe_d,
+                            out.d_layout,
+                            &cand,
+                            workspace,
+                            chk.workspaceSize,
+                            stream
+                        );
+                        if (st != CUBLAS_STATUS_SUCCESS || cudaGetLastError() != cudaSuccess) {
                             ok = false;
                             break;
                         }
                     }
-                    cuda_check(cudaEventRecord(ev1, stream), "sk probe ev1");
-                    cuda_check(cudaEventSynchronize(ev1), "sk probe sync");
                     if (!ok) {
+                        (void)cudaStreamSynchronize(stream);
+                        (void)cudaGetLastError();
+                        continue;
+                    }
+                    cuda_check(cudaEventRecord(ev1.ev, stream), "sk probe ev1");
+                    if (cudaEventSynchronize(ev1.ev) != cudaSuccess) {
+                        (void)cudaGetLastError();
                         continue;
                     }
                     float ms = 0.0f;
-                    cuda_check(cudaEventElapsedTime(&ms, ev0, ev1), "sk probe elapsed");
+                    cuda_check(cudaEventElapsedTime(&ms, ev0.ev, ev1.ev), "sk probe elapsed");
                     if (ms < best_ms) {
                         best_ms = ms;
                         best_algo_override = cand;
@@ -609,8 +745,6 @@ bool CublasLtContext::Impl::build_and_probe_plan(
                 results[best_idx].workspaceSize = best_ws_override;
             }
         }
-        (void)cudaEventDestroy(ev0);
-        (void)cudaEventDestroy(ev1);
     }
 
     if (best_idx < 0) {
@@ -652,7 +786,8 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
         }
         plan.split_gelu = true;
     } else if (!build_and_probe_plan(key, key.epilogue, plan, stream)) {
-        if (want_gelu && build_and_probe_plan(key, GemmEpilogue::Bias, plan, stream)) {
+        if (want_gelu && !detail::is_fp8_out_dtype(key.dtype) &&
+            build_and_probe_plan(key, GemmEpilogue::Bias, plan, stream)) {
             plan.split_gelu = true;
         } else {
             throw std::runtime_error(

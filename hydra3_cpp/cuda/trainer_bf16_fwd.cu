@@ -7,6 +7,54 @@
 #include "detail/trainer_internal.hpp"
 #include "hydra3/trainer.hpp"
 
+namespace hydra3::kernels::detail {
+
+void launch_extract_tiles_fp8_and_seats_bf16_masked(
+    const __nv_bfloat16* encoded,
+    std::uint8_t* tiles_fp8_out,
+    __nv_bfloat16* seats_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int width,
+    cudaStream_t stream,
+    __nv_bfloat16* global_out,
+    const float* actor_weight
+);
+
+void launch_fused_desc_edit_fwd_bf16_masked(
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* kind_table,
+    const __nv_bfloat16* seat_proj,
+    const __nv_bfloat16* null_seat_proj,
+    const __nv_bfloat16* tile_all,
+    const __nv_bfloat16* null_prim,
+    const __nv_bfloat16* global_term,
+    const __nv_bfloat16* w_scal_t,
+    const __nv_bfloat16* w_count,
+    const __nv_bfloat16* w_red,
+    const __nv_bfloat16* b_edit,
+    __nv_bfloat16* desc_pre_out,
+    __nv_bfloat16* desc_hidden_out,
+    __nv_bfloat16* delta_hidden_out,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream,
+    std::uint8_t* desc_hidden_fp8,
+    const float* desc_inv_scale,
+    std::uint32_t* desc_amax_cur,
+    std::uint8_t* delta_hidden_fp8,
+    const float* delta_inv_scale,
+    std::uint32_t* delta_amax_cur,
+    const float* actor_weight
+);
+
+}  // namespace hydra3::kernels::detail
+
 namespace hydra3 {
 
 void PolicyTrainer::forward_bf16_impl(
@@ -47,10 +95,10 @@ void PolicyTrainer::forward_bf16_impl(
     if (run_fp8 && ws.fp8_grad_a == nullptr) {
         throw std::runtime_error("PolicyTrainWorkspace was constructed without enable_fp8=true");
     }
-    const bool run_qkv_fp8 =
-        run_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
-    const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-        !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
+    const bool run_qkv_fp8 = detail::should_use_qkv_fp8(cfg, run_fp8);
+    const bool run_mxfp8_fused = run_qkv_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) &&
+        !cfg.gated_attn && (W == 128) && (F > 0) && ((F % 128) == 0) && !cfg.attn_res &&
+        kernels::mxfp8_fused_gemm_available();
     const auto& sc = ws.fp8_scales;
 
     detail::forward_bf16_encoder(
@@ -133,7 +181,7 @@ void PolicyTrainer::forward_bf16_impl(
     const auto& pk = params.packed_bf16();
     const int s_tile = cfg.depth * 4;
     if (run_fp8) {
-        kernels::launch_extract_tiles_fp8_and_seats_bf16(
+        kernels::detail::launch_extract_tiles_fp8_and_seats_bf16_masked(
             ws.encoded,
             ws.tiles_in_fp8,
             seats_in,
@@ -142,7 +190,8 @@ void PolicyTrainer::forward_bf16_impl(
             batch,
             W,
             stream,
-            global_in
+            global_in,
+            actor_weight
         );
         if (run_mxfp8_fused && (tile_cols % 128) == 0) {
             kernels::launch_mxfp8_k128_fwd_bf16(
@@ -227,7 +276,7 @@ void PolicyTrainer::forward_bf16_impl(
         stream
     );
 
-    kernels::launch_fused_desc_edit_fwd_bf16(
+    kernels::detail::launch_fused_desc_edit_fwd_bf16_masked(
         desc_i8,
         offsets,
         legal_count,
@@ -248,7 +297,14 @@ void PolicyTrainer::forward_bf16_impl(
         is_edit,
         batch,
         W,
-        stream
+        stream,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        actor_weight
     );
 
     if (is_edit && W == 128) {
@@ -289,6 +345,7 @@ void PolicyTrainer::forward_bf16_impl(
             stream
         );
     } else {
+        const __nv_bfloat16* rep = ws.pub_out;
         cublas_.linear_bf16(
             cand_rows,
             W,
@@ -301,7 +358,6 @@ void PolicyTrainer::forward_bf16_impl(
             nullptr,
             stream
         );
-        const __nv_bfloat16* rep = ws.pub_out;
         if (is_edit) {
             cublas_.linear_bf16(
                 cand_rows,

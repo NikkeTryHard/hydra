@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "fast_hand.hpp"
+#include "packet.hpp"
 
 namespace mahcu::fast {
 namespace {
@@ -76,10 +77,10 @@ __device__ __forceinline__ void kan_sub_face(
     }
 }
 
-__global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(
-    DeviceBatch batch,
-    Tables tables
-) {
+__global__ __launch_bounds__(
+    kKanBlockThreads,
+    16
+) void fast_kan_kernel(DeviceBatch batch, Tables tables, bool enable_kokushi_ankan_chankan) {
     const int tid = static_cast<int>(threadIdx.x);
     const u32 count = *batch.kan_count;
     const u32 chunk = (count + gridDim.x - 1U) / gridDim.x;
@@ -148,11 +149,15 @@ __global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(
         const bool is_added_kan = (!is_open_kan && pon_slot >= 0);
         const bool is_closed_kan = (!is_open_kan && !is_added_kan);
 
-        if (is_added_kan) {
+        if (is_added_kan ||
+            (is_closed_kan && enable_kokushi_ankan_chankan && is_terminal_or_honor(self_type))) {
             bool robbed = false;
 #pragma unroll 1
             for (int p = 0; p < kPlayers; ++p) {
                 if (p == cur) {
+                    continue;
+                }
+                if (is_closed_kan && (((hot[hidx(kHandZ0 + p)] >> 24U) & 7U) != 0U)) {
                     continue;
                 }
                 const u64 cw = static_cast<u64>(hot[hidx(kCanWinLo0 + p)]) |
@@ -413,14 +418,27 @@ __global__ __launch_bounds__(kKanBlockThreads, 16) void fast_kan_kernel(
 
 }  // namespace
 
-void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream) {
-    constexpr unsigned int kMaxKanBlocks = 768;  // 16 blocks/SM x 48 SMs on sm_120
+void launch_fast_kan_with_rules(
+    DeviceBatch batch,
+    Tables tables,
+    const RuleConfig& rules,
+    cudaStream_t stream
+) {
+    const unsigned int max_kan_blocks = 16U * query_device_sm_count();
     const unsigned int games_u = static_cast<unsigned int>(batch.games);
-    const unsigned int blocks = (games_u < kMaxKanBlocks) ? games_u : kMaxKanBlocks;
+    const unsigned int blocks = (games_u < max_kan_blocks) ? games_u : max_kan_blocks;
     if (blocks == 0U) {
         return;
     }
-    fast_kan_kernel<<<blocks, kKanBlockThreads, 0, stream>>>(batch, tables);
+    fast_kan_kernel<<<blocks, kKanBlockThreads, 0, stream>>>(
+        batch,
+        tables,
+        rules.enable_kokushi_ankan_chankan
+    );
+}
+
+void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream) {
+    launch_fast_kan_with_rules(batch, tables, RuleConfig{}, stream);
 }
 
 }  // namespace mahcu::fast

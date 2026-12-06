@@ -755,4 +755,84 @@ TEST(ScorerLossOpt, RaggedSampleArgmaxAndTerminalTargets) {
     EXPECT_EQ(cur.get()[0], 6U);
 }
 
+TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
+    const std::size_t n = 128U;
+    const std::size_t actor_elem = 32U;
+    const std::size_t critic_elem = 96U;
+    vf gh(n);
+    for (std::size_t i = 0U; i < n; ++i) {
+        gh[i] = (i < actor_elem) ? 1.0f : ((i < critic_elem) ? 2.0f : 4.0f);
+    }
+    Buf<float> p(vf(n, 0.0f)), m(vf(n, 0.0f)), v(vf(n, 0.0f)), g(gh);
+    Buf<float> sq(1U), sq_parts(3U), egs(7U);
+    Buf<bf16> b(n);
+    Buf<u32> sf(1U), ef(1U), st(1U);
+    sf.zero();
+    ef.zero();
+    st.zero();
+    egs.zero();
+
+    launch_gradnorm_and_adamw_vec4(
+        p,
+        m,
+        v,
+        g,
+        b,
+        n,
+        1e-3f,
+        0.9f,
+        0.999f,
+        1e-8f,
+        0.0f,
+        100.0f,
+        sq,
+        sf,
+        ef,
+        st,
+        S,
+        0.0f,
+        0U,
+        0U,
+        0U,
+        0.5f,
+        nullptr,
+        egs,
+        sq_parts,
+        actor_elem,
+        critic_elem
+    );
+    sync();
+    EXPECT_EQ(sf.get()[0], 0U);
+    EXPECT_EQ(st.get()[0], 1U);
+    const auto sq_g = sq.get();
+    const auto parts_g = sq_parts.get();
+    const auto egs_g = egs.get();
+    EXPECT_NEAR(parts_g[0], 32.0f, 1e-4f);
+    EXPECT_NEAR(parts_g[1], 256.0f, 1e-4f);
+    EXPECT_NEAR(parts_g[2], 512.0f, 1e-4f);
+    EXPECT_NEAR(sq_g[0], 800.0f, 1e-4f);
+    EXPECT_NEAR(egs_g[3], 1.0f, 1e-6f);
+    EXPECT_NEAR(egs_g[4], std::sqrt(32.0f) * 0.5f, 1e-5f);
+    EXPECT_NEAR(egs_g[5], 8.0f, 1e-5f);
+    EXPECT_NEAR(egs_g[6], std::sqrt(512.0f) * 0.5f, 1e-5f);
+
+    const vf mbm0_h{0.0f, 0.0f, 0.0f, 0.0f, 0.375f, 0.0f};
+    const vf mbm1_h{0.0f, 0.0f, 0.0f, 0.0f, 0.999f, 0.0f};
+    Buf<float> mbm0(mbm0_h), mbm1(mbm1_h), epm(6U), fmb(2U);
+    Buf<u32> mba0(vu32{42U}), mba1(vu32{11U}), cur(vu32{0U});
+    Buf<u64> epa(1U);
+    epm.zero();
+    fmb.zero();
+    epa.zero();
+    launch_accum_epoch_metrics(mbm0, mba0, epm, epa, S, cur, fmb);
+    launch_accum_epoch_metrics(mbm1, mba1, epm, epa, S, cur, fmb);
+    sync();
+    EXPECT_EQ(cur.get()[0], 2U);
+    EXPECT_EQ(epa.get()[0], 53ULL);
+    const auto fmb_g = fmb.get();
+    EXPECT_FLOAT_EQ(fmb_g[0], 0.375f);
+    EXPECT_FLOAT_EQ(fmb_g[1], 42.0f);
+    EXPECT_NEAR(epm.get()[4], 1.374f, 1e-5f);
+}
+
 }  // namespace

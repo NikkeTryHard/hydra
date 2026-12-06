@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "detail/ln_common.cuh"
+#include "detail/pdl.cuh"
 
 namespace hydra3::kernels::detail {
 
@@ -106,7 +107,163 @@ __global__ __launch_bounds__(kLnBlockThreads) void ln_fwd_bf16_to_fp8_wide_kerne
         local_max = fmaxf(local_max, fmaxf(m0, m1));
     }
     local_max = warp_max_ln(local_max);
-    if (lane == 0 && isfinite(local_max)) {
+    if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
+        const std::uint32_t u = __float_as_uint(local_max);
+        if (u > *d_amax_cur) {
+            atomicMax(d_amax_cur, u);
+        }
+    }
+}
+
+// Wave-filled, zero-SMEM fused Add + LayerNorm -> FP8 E4M3 for W=256/512:
+// 1 row per warp (4 rows/CTA, blocks = ln_blocks(rows)), keeping the summed
+// BF16 chunks in 8 registers (no SMEM, no __syncthreads, no wave-tail cliff).
+template <int kWidth>
+__global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_to_fp8_w_kernel(
+    const __nv_bfloat16* res,
+    const __nv_bfloat16* __restrict__ branch,
+    const __nv_bfloat16* __restrict__ branch_bias,
+    __nv_bfloat16* res_out,
+    const __nv_bfloat16* __restrict__ gamma,
+    const __nv_bfloat16* __restrict__ beta,
+    std::uint8_t* __restrict__ ln_out_fp8,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    const float* __restrict__ d_inv_scale,
+    std::uint32_t* __restrict__ d_amax_cur,
+    int rows
+) {
+    static_assert(kWidth == 256 || kWidth == 512, "supported widths");
+    constexpr bool kHasCh1 = (kWidth == 512);
+    constexpr float kInvW = 1.0f / static_cast<float>(kWidth);
+
+    const int row = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= rows) {
+        return;
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth);
+    const int col0 = lane * 8;
+
+    auto sum_chunk = [&](int col) -> Bf16x8 {
+        const std::size_t idx = off + static_cast<std::size_t>(col);
+        const Bf16x8 rv = load_bf16x8(res + idx);
+        Bf16x8 bv = load_bf16x8(branch + idx);
+        if (branch_bias != nullptr) {
+            const Bf16x8 bbv = load_bf16x8(branch_bias + col);
+            bv.v0 = __hadd2(bv.v0, bbv.v0);
+            bv.v1 = __hadd2(bv.v1, bbv.v1);
+            bv.v2 = __hadd2(bv.v2, bbv.v2);
+            bv.v3 = __hadd2(bv.v3, bbv.v3);
+        }
+        Bf16x8 out;
+        out.v0 = __hadd2(rv.v0, bv.v0);
+        out.v1 = __hadd2(rv.v1, bv.v1);
+        out.v2 = __hadd2(rv.v2, bv.v2);
+        out.v3 = __hadd2(rv.v3, bv.v3);
+        if (res_out != nullptr) {
+            store_bf16x8_raw(res_out + idx, out.v0, out.v1, out.v2, out.v3);
+        }
+        return out;
+    };
+
+    if constexpr (kWidth == 512) {
+        pdl_wait();
+    }
+    const Bf16x8 hv0 = sum_chunk(col0);
+    Bf16x8 hv1{};
+    float sum = 0.0f;
+    {
+        const float2 v01 = __bfloat1622float2(hv0.v0);
+        const float2 v23 = __bfloat1622float2(hv0.v1);
+        const float2 v45 = __bfloat1622float2(hv0.v2);
+        const float2 v67 = __bfloat1622float2(hv0.v3);
+        sum = v01.x + v01.y + v23.x + v23.y + v45.x + v45.y + v67.x + v67.y;
+    }
+    if constexpr (kHasCh1) {
+        hv1 = sum_chunk(col0 + 256);
+        const float2 u01 = __bfloat1622float2(hv1.v0);
+        const float2 u23 = __bfloat1622float2(hv1.v1);
+        const float2 u45 = __bfloat1622float2(hv1.v2);
+        const float2 u67 = __bfloat1622float2(hv1.v3);
+        sum += u01.x + u01.y + u23.x + u23.y + u45.x + u45.y + u67.x + u67.y;
+    } else {
+        (void)hv1;
+    }
+    const float mean = warp_sum(sum) * kInvW;
+
+    auto var_chunk = [&](const Bf16x8& hv) -> float {
+        const float2 v01 = __bfloat1622float2(hv.v0);
+        const float2 v23 = __bfloat1622float2(hv.v1);
+        const float2 v45 = __bfloat1622float2(hv.v2);
+        const float2 v67 = __bfloat1622float2(hv.v3);
+        const float d0 = v01.x - mean, d1 = v01.y - mean;
+        const float d2 = v23.x - mean, d3 = v23.y - mean;
+        const float d4 = v45.x - mean, d5 = v45.y - mean;
+        const float d6 = v67.x - mean, d7 = v67.y - mean;
+        return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;
+    };
+    float var_sum = var_chunk(hv0);
+    if constexpr (kHasCh1) {
+        var_sum += var_chunk(hv1);
+    }
+    const float rstd = rsqrtf(warp_sum(var_sum) * kInvW + kLnEps);
+    if (lane == 0) {
+        if (mean_out != nullptr) {
+            mean_out[row] = mean;
+        }
+        if (rstd_out != nullptr) {
+            rstd_out[row] = rstd;
+        }
+    }
+
+    const float inv_scale = *d_inv_scale;
+    float local_max = 0.0f;
+    auto emit_chunk = [&](const Bf16x8& hv, int col) {
+        const Bf16x8 gv = load_bf16x8(gamma + col);
+        const Bf16x8 bv = load_bf16x8(beta + col);
+        const float2 v01 = __bfloat1622float2(hv.v0), g01 = __bfloat1622float2(gv.v0),
+                     b01 = __bfloat1622float2(bv.v0);
+        const float2 v23 = __bfloat1622float2(hv.v1), g23 = __bfloat1622float2(gv.v1),
+                     b23 = __bfloat1622float2(bv.v1);
+        const float2 v45 = __bfloat1622float2(hv.v2), g45 = __bfloat1622float2(gv.v2),
+                     b45 = __bfloat1622float2(bv.v2);
+        const float2 v67 = __bfloat1622float2(hv.v3), g67 = __bfloat1622float2(gv.v3),
+                     b67 = __bfloat1622float2(bv.v3);
+        const float y0 = (v01.x - mean) * rstd * g01.x + b01.x;
+        const float y1 = (v01.y - mean) * rstd * g01.y + b01.y;
+        const float y2 = (v23.x - mean) * rstd * g23.x + b23.x;
+        const float y3 = (v23.y - mean) * rstd * g23.y + b23.y;
+        const float y4 = (v45.x - mean) * rstd * g45.x + b45.x;
+        const float y5 = (v45.y - mean) * rstd * g45.y + b45.y;
+        const float y6 = (v67.x - mean) * rstd * g67.x + b67.x;
+        const float y7 = (v67.y - mean) * rstd * g67.y + b67.y;
+        store_fp8x8_e4m3(
+            ln_out_fp8 + off + static_cast<std::size_t>(col),
+            inv_scale,
+            y0,
+            y1,
+            y2,
+            y3,
+            y4,
+            y5,
+            y6,
+            y7
+        );
+        const float m0 = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+        const float m1 = fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7)));
+        local_max = fmaxf(local_max, fmaxf(m0, m1));
+    };
+    if constexpr (kWidth == 512) {
+        pdl_trigger();
+    }
+    emit_chunk(hv0, col0);
+    if constexpr (kHasCh1) {
+        emit_chunk(hv1, col0 + 256);
+    }
+
+    local_max = warp_max_ln(local_max);
+    if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
         const std::uint32_t u = __float_as_uint(local_max);
         if (u > *d_amax_cur) {
             atomicMax(d_amax_cur, u);
@@ -236,7 +393,7 @@ __global__ __launch_bounds__(kLnBlockThreads) void add_ln_fwd_bf16_to_fp8_wide_k
         local_max = fmaxf(local_max, fmaxf(m0, m1));
     }
     local_max = warp_max_ln(local_max);
-    if (lane == 0 && isfinite(local_max)) {
+    if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
         const std::uint32_t u = __float_as_uint(local_max);
         if (u > *d_amax_cur) {
             atomicMax(d_amax_cur, u);
@@ -417,7 +574,7 @@ __global__ __launch_bounds__(128) void ln_bwd_bf16_to_fp8_wide_kernel(
         }
     }
     local_max = warp_max_ln(local_max);
-    if (lane == 0 && isfinite(local_max)) {
+    if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
         const std::uint32_t u = __float_as_uint(local_max);
         if (u > *d_amax_cur) {
             atomicMax(d_amax_cur, u);
@@ -475,6 +632,53 @@ void launch_add_ln_fwd_bf16_to_fp8_wide(
     int width,
     cudaStream_t stream
 ) {
+    if (rows <= 0 || ln_out_fp8 == nullptr) {
+        return;
+    }
+    auto align16 = [](const void* p) noexcept {
+        return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
+    };
+    const bool align8_fp8 = ((reinterpret_cast<std::uintptr_t>(ln_out_fp8) & 7U) == 0U);
+    if ((width == 256 || width == 512) && align16(res) && align16(branch) && align16(branch_bias) &&
+        align16(res_out) && align16(gamma) && align16(beta) && align8_fp8) {
+        if (width == 512) {
+            launch_kernel_pdl(
+                ln_blocks(rows),
+                static_cast<unsigned int>(kLnBlockThreads),
+                0U,
+                stream,
+                add_ln_fwd_bf16_to_fp8_w_kernel<512>,
+                res,
+                branch,
+                branch_bias,
+                res_out,
+                gamma,
+                beta,
+                ln_out_fp8,
+                mean_out,
+                rstd_out,
+                d_inv_scale,
+                d_amax_cur,
+                rows
+            );
+        } else {
+            add_ln_fwd_bf16_to_fp8_w_kernel<256><<<ln_blocks(rows), kLnBlockThreads, 0U, stream>>>(
+                res,
+                branch,
+                branch_bias,
+                res_out,
+                gamma,
+                beta,
+                ln_out_fp8,
+                mean_out,
+                rstd_out,
+                d_inv_scale,
+                d_amax_cur,
+                rows
+            );
+        }
+        return;
+    }
     add_ln_fwd_bf16_to_fp8_wide_kernel<<<ln_blocks(rows), kLnBlockThreads, 0, stream>>>(
         res,
         branch,

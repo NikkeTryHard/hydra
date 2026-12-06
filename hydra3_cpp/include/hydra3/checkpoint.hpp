@@ -24,8 +24,21 @@ struct CheckpointMeta {
     std::uint32_t opt_step = 0U;
     bool has_rng = false;
     std::uint64_t rng_seed = 0U;
+    bool has_ppo_lambda = false;
+    float ppo_lambda = 12.0F;
     std::string bc_state_json;
 };
+
+struct BcStateJson {
+    std::size_t next_game_cursor = 0U;
+    std::size_t next_decision_offset = 0U;
+    double best_val_ce = 1e30;
+    std::size_t chunks_done = 0U;
+    bool has_best_val_ce = false;
+};
+
+[[nodiscard]] BcStateJson parse_bc_state_json(std::string_view json);
+[[nodiscard]] std::string format_bc_state_json(const BcStateJson& state);
 
 // Seeded initialization that matches PyTorch's distributions: Kaiming uniform for
 // Linear weights and biases, standard normal for embeddings, zeros for the null
@@ -60,5 +73,36 @@ void load_checkpoint_v2(
     CheckpointMeta* meta_out = nullptr,
     cudaStream_t stream = nullptr
 );
+
+// Asynchronous checkpoint & snapshot writer backed by persistent pinned host buffers,
+// a dedicated non-blocking D2H copy stream, and a background I/O thread. When both
+// `out_path` and `snap_path` are non-empty, weights are copied D2H once and reused.
+class AsyncCheckpointWriter {
+public:
+    AsyncCheckpointWriter();
+    ~AsyncCheckpointWriter();
+
+    AsyncCheckpointWriter(const AsyncCheckpointWriter&) = delete;
+    AsyncCheckpointWriter& operator=(const AsyncCheckpointWriter&) = delete;
+    AsyncCheckpointWriter(AsyncCheckpointWriter&&) = delete;
+    AsyncCheckpointWriter& operator=(AsyncCheckpointWriter&&) = delete;
+
+    void enqueue_save(
+        const std::filesystem::path& out_path,
+        const std::filesystem::path& snap_path,
+        const PolicyParams& params,
+        const PolicyOptimState* optim,
+        const CheckpointMeta& meta,
+        cudaStream_t src_stream = nullptr
+    );
+
+    void wait_for_copy(cudaStream_t dst_stream) const;
+    [[nodiscard]] bool is_idle() const noexcept;
+    void wait();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace hydra3

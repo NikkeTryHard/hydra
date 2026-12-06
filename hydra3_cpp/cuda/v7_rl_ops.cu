@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 #include "hydra3/config.hpp"
@@ -41,6 +42,30 @@ __device__ __forceinline__ float utility_from_rank(
     const int cls = (rank < 1U) ? 0 : ((rank > 4U) ? 3 : static_cast<int>(rank) - 1);
     const float raw = (cls == 0) ? 6.0f : ((cls == 1) ? 3.0f : ((cls == 3) ? -ppo_lambda : 0.0f));
     return raw * (1.0f / 6.0f);
+}
+
+template <typename T>
+__device__ __forceinline__ T block_sum_256(T val) {
+    __shared__ T sm[8];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    if (lane == 0) {
+        sm[warp] = val;
+    }
+    __syncthreads();
+    T tot = (warp == 0 && lane < 8) ? sm[lane] : static_cast<T>(0);
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_down_sync(kFullMask, tot, off);
+        }
+    }
+    return tot;
 }
 
 __device__ __forceinline__ int adv_log_bin(float a) {
@@ -193,6 +218,11 @@ __global__ void __launch_bounds__(256) compute_easyppo_crn_weights_kernel(
     double s_w = 0.0;
     double s_cnt = 0.0;
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        auto* mm = reinterpret_cast<std::uint32_t*>(d_stats + kMinMaxDoubleOff);
+        mm[0] = 0x7F7FFFFFU;  // FLT_MAX bits
+        mm[1] = 0U;  // 0.0f bits
+    }
     if (tid < num_traj) {
         if (d_traj_head[tid] >= 0) {
             const int game = tid >> 2;
@@ -236,35 +266,14 @@ __global__ void __launch_bounds__(256) compute_easyppo_crn_weights_kernel(
         }
     }
 
-    __shared__ double sm_w[8];
-    __shared__ double sm_c[8];
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        s_w += __shfl_down_sync(kFullMask, s_w, off);
-        s_cnt += __shfl_down_sync(kFullMask, s_cnt, off);
-    }
-    if (lane == 0) {
-        sm_w[warp] = s_w;
-        sm_c[warp] = s_cnt;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        double tw = (lane < 8) ? sm_w[lane] : 0.0;
-        double tc = (lane < 8) ? sm_c[lane] : 0.0;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            tw += __shfl_down_sync(kFullMask, tw, off);
-            tc += __shfl_down_sync(kFullMask, tc, off);
+    const double tw = block_sum_256(s_w);
+    const double tc = block_sum_256(s_cnt);
+    if (threadIdx.x == 0U) {
+        if (tw != 0.0) {
+            atomicAdd(&d_stats[8], tw);
         }
-        if (lane == 0) {
-            if (tw != 0.0) {
-                atomicAdd(&d_stats[8], tw);
-            }
-            if (tc != 0.0) {
-                atomicAdd(&d_stats[9], tc);
-            }
+        if (tc != 0.0) {
+            atomicAdd(&d_stats[9], tc);
         }
     }
 }
@@ -313,35 +322,14 @@ __global__ void __launch_bounds__(256) build_abs_adv_hist_kernel(
         }
     }
 
-    __shared__ std::uint32_t sm_hl[8];
-    __shared__ std::uint32_t sm_non[8];
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        hl_local += __shfl_down_sync(kFullMask, hl_local, off);
-        non_hl_local += __shfl_down_sync(kFullMask, non_hl_local, off);
-    }
-    if (lane == 0) {
-        sm_hl[warp] = hl_local;
-        sm_non[warp] = non_hl_local;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        std::uint32_t th = (lane < 8) ? sm_hl[lane] : 0U;
-        std::uint32_t tn = (lane < 8) ? sm_non[lane] : 0U;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            th += __shfl_down_sync(kFullMask, th, off);
-            tn += __shfl_down_sync(kFullMask, tn, off);
+    const std::uint32_t th = block_sum_256(hl_local);
+    const std::uint32_t tn = block_sum_256(non_hl_local);
+    if (threadIdx.x == 0U) {
+        if (th != 0U) {
+            atomicAdd(&d_hist_and_counts[kHistBins + 0], th);
         }
-        if (lane == 0) {
-            if (th != 0U) {
-                atomicAdd(&d_hist_and_counts[kHistBins + 0], th);
-            }
-            if (tn != 0U) {
-                atomicAdd(&d_hist_and_counts[kHistBins + 1], tn);
-            }
+        if (tn != 0U) {
+            atomicAdd(&d_hist_and_counts[kHistBins + 1], tn);
         }
     }
 }
@@ -392,29 +380,12 @@ __global__ void __launch_bounds__(256) finalize_adv_and_weights_kernel(
         }
     }
 
-    __shared__ std::uint32_t sm_k[8];
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        kept_local += __shfl_down_sync(kFullMask, kept_local, off);
-    }
-    if (lane == 0) {
-        sm_k[warp] = kept_local;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        std::uint32_t tk = (lane < 8) ? sm_k[lane] : 0U;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            tk += __shfl_down_sync(kFullMask, tk, off);
-        }
-        if (lane == 0 && tk != 0U && d_kept_count != nullptr) {
-            atomicAdd(
-                reinterpret_cast<unsigned long long*>(d_kept_count),
-                static_cast<unsigned long long>(tk)
-            );
-        }
+    const std::uint32_t tk = block_sum_256(kept_local);
+    if (threadIdx.x == 0U && tk != 0U && d_kept_count != nullptr) {
+        atomicAdd(
+            reinterpret_cast<unsigned long long*>(d_kept_count),
+            static_cast<unsigned long long>(tk)
+        );
     }
 }
 
@@ -423,6 +394,7 @@ __global__ void __launch_bounds__(kWarpThreads) compute_anchor_logp_kernel(
     const std::uint32_t* __restrict__ offsets,
     const std::uint8_t* __restrict__ legal_count,
     const std::uint8_t* __restrict__ chosen_idx,
+    const std::uint32_t* __restrict__ scatter_idx,
     float* __restrict__ out_logp,
     int batch
 ) {
@@ -432,10 +404,12 @@ __global__ void __launch_bounds__(kWarpThreads) compute_anchor_logp_kernel(
     if (b >= batch) {
         return;
     }
+    const std::uint32_t out_i =
+        (scatter_idx != nullptr) ? scatter_idx[b] : static_cast<std::uint32_t>(b);
     const int lc = static_cast<int>(legal_count[b]);
     if (lc <= 1) {
         if (lane == 0) {
-            out_logp[b] = 0.0f;
+            out_logp[out_i] = 0.0f;
         }
         return;
     }
@@ -465,7 +439,7 @@ __global__ void __launch_bounds__(kWarpThreads) compute_anchor_logp_kernel(
     }
     const float zc = __shfl_sync(kFullMask, z_chosen, chosen & 31);
     if (lane == 0) {
-        out_logp[b] = zc - (mx + logf(sum_exp));
+        out_logp[out_i] = zc - (mx + logf(sum_exp));
     }
 }
 
@@ -648,7 +622,8 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
     float* d_critic_weight,
     float* d_traj_critic_w,
     double* d_stats_scratch,
-    cudaStream_t stream
+    cudaStream_t stream,
+    double* h_pinned_scratch
 ) {
     PpoAdvStats stats{};
     if (cfg.games <= 0 || cfg.num_dec <= 0) {
@@ -662,11 +637,6 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
     cuda_check_v7_rl(
         cudaMemsetAsync(d_stats_scratch, 0, kAdvScratchDoubles * sizeof(double), stream),
         "v7_rl zero scratch"
-    );
-    const std::uint32_t init_minmax[2] = {0x7F7FFFFFU, 0U};  // FLT_MAX bits, 0.0f bits
-    cuda_check_v7_rl(
-        cudaMemcpyAsync(d_minmax, init_minmax, sizeof(init_minmax), cudaMemcpyHostToDevice, stream),
-        "v7_rl init minmax"
     );
 
     const unsigned int traj_blocks = static_cast<unsigned int>((num_traj + 255) / 256);
@@ -723,32 +693,30 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
         );
     }
 
-    std::array<double, 8> h_stats{};
-    std::array<std::uint32_t, kHistBins + 2> h_hist{};
-    std::array<float, 2> h_mm{1.0f, 1.0f};
+    std::array<double, kAdvScratchDoubles> h_stack{};
+    double* h_buf = (h_pinned_scratch != nullptr) ? h_pinned_scratch : h_stack.data();
+    const std::size_t copy_doubles = (use_easyppo || filter_actor) ? (kMinMaxDoubleOff + 1U) : 8U;
     cuda_check_v7_rl(
         cudaMemcpyAsync(
-            h_stats.data(),
+            h_buf,
             d_stats_scratch,
-            sizeof(h_stats),
+            copy_doubles * sizeof(double),
             cudaMemcpyDeviceToHost,
             stream
         ),
-        "v7_rl copy stats"
+        "v7_rl copy packed scratch"
     );
-    if (use_easyppo) {
-        cuda_check_v7_rl(
-            cudaMemcpyAsync(h_mm.data(), d_minmax, sizeof(h_mm), cudaMemcpyDeviceToHost, stream),
-            "v7_rl copy minmax"
-        );
-    }
-    if (filter_actor) {
-        cuda_check_v7_rl(
-            cudaMemcpyAsync(h_hist.data(), d_hist, sizeof(h_hist), cudaMemcpyDeviceToHost, stream),
-            "v7_rl copy hist"
-        );
-    }
     cuda_check_v7_rl(cudaStreamSynchronize(stream), "v7_rl sync stats");
+
+    const double* h_stats = h_buf;
+    std::array<std::uint32_t, kHistBins + 2> h_hist{};
+    std::array<float, 2> h_mm{1.0f, 1.0f};
+    if (filter_actor) {
+        std::memcpy(h_hist.data(), h_buf + kHistDoubleOff, sizeof(h_hist));
+    }
+    if (use_easyppo) {
+        std::memcpy(h_mm.data(), h_buf + kMinMaxDoubleOff, sizeof(h_mm));
+    }
 
     const double cnt_all = h_stats[3];
     if (cnt_all > 0.0) {
@@ -820,12 +788,19 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
         filter_actor,
         abs_adv_tau
     );
-    std::uint64_t h_kept = 0U;
     cuda_check_v7_rl(
-        cudaMemcpyAsync(&h_kept, d_kept, sizeof(h_kept), cudaMemcpyDeviceToHost, stream),
+        cudaMemcpyAsync(
+            h_buf + kKeptDoubleOff,
+            d_kept,
+            sizeof(std::uint64_t),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
         "v7_rl copy kept"
     );
     cuda_check_v7_rl(cudaStreamSynchronize(stream), "v7_rl sync kept");
+    std::uint64_t h_kept = 0U;
+    std::memcpy(&h_kept, h_buf + kKeptDoubleOff, sizeof(h_kept));
     stats.actor_kept = h_kept;
     stats.actor_kept_frac = (stats.actor_total > 0U)
         ? (static_cast<double>(h_kept) / static_cast<double>(stats.actor_total))
@@ -840,7 +815,8 @@ void launch_compute_anchor_logp(
     const std::uint8_t* chosen_idx,
     float* out_logp,
     int batch,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::uint32_t* scatter_idx
 ) {
     if (batch <= 0) {
         return;
@@ -853,6 +829,7 @@ void launch_compute_anchor_logp(
         offsets,
         legal_count,
         chosen_idx,
+        scatter_idx,
         out_logp,
         batch
     );

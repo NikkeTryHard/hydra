@@ -18,6 +18,7 @@ enum class GemmDtype : std::uint8_t {
     FP8_E5M2_E4M3_BF16 = 4,  // E5M2 A, E4M3 B -> BF16 D (backward dX)
     FP8_E5M2_E4M3_FP32 = 5,  // E5M2 A, E4M3 B -> FP32 C, D (backward dW)
     FP8_E4M3_E4M3 = 6,  // E4M3 A, E4M3 B -> E4M3 D + AMAX_D (fused forward linear + GELU)
+    NVFP4_E2M1_BF16 = 7,  // E2M1 A, E2M1 B + VEC16_UE4M3 swizzled scales -> BF16 D
 };
 
 enum class GemmEpilogue : std::uint8_t {
@@ -52,6 +53,12 @@ struct GemmKey {
 // valid algorithm is cached.
 class CublasLtContext {
 public:
+    static constexpr bool kFp8FastAccum = false;
+
+    [[nodiscard]] static constexpr bool fp8_fast_accum_enabled() noexcept {
+        return kFp8FastAccum;
+    }
+
     explicit CublasLtContext(
         std::size_t workspace_bytes = 32U * 1024U * 1024U,
         bool allow_inplace_reduction = false
@@ -100,7 +107,23 @@ public:
         const void* bias,
         cudaStream_t stream,
         const float* scale_d = nullptr,
-        float* amax_d = nullptr
+        float* amax_d = nullptr,
+        void* aux = nullptr
+    );
+
+    // Row-major NVFP4 (CUDA_R_4F_E2M1) GEMM with Blackwell 128x4 swizzled
+    // VEC16_UE4M3 block scales and host scalar alpha:
+    // D(M, N, BF16) = alpha * (op(A) * op(B)) + beta * D (+ bias/epilogue).
+    void gemm_nvfp4(
+        const GemmKey& key,
+        const void* a_e2m1,
+        const void* b_e2m1,
+        void* d_bf16,
+        const std::uint8_t* scale_a_ue4m3,
+        const std::uint8_t* scale_b_ue4m3,
+        const void* bias,
+        float alpha,
+        cudaStream_t stream
     );
 
     // Forward linear layer in FP8 E4M3 -> BF16: Y(M, N) = X(M, K) times W(N, K) transpose.
@@ -115,14 +138,34 @@ public:
         const __nv_bfloat16* bias,
         __nv_bfloat16* y,
         GemmEpilogue epilogue,
-        cudaStream_t stream
+        cudaStream_t stream,
+        void* aux = nullptr
     ) {
         const GemmKey key{m, n, k, GemmDtype::FP8_E4M3_BF16, false, true, epilogue, false};
-        gemm_fp8(key, x_e4m3, w_e4m3, y, scale_x, scale_w, bias, stream);
+        gemm_fp8(key, x_e4m3, w_e4m3, y, scale_x, scale_w, bias, stream, nullptr, nullptr, aux);
     }
 
-    // Forward linear layer in FP8 E4M3 -> E4M3 with fused epilogue (e.g. GELU_BIAS)
-    // and device-resident inverse output scale and amax tracking.
+    // Forward linear layer in NVFP4 E2M1 -> BF16: Y(M, N) = alpha * X(M, K) times W(N, K)^T.
+    void linear_nvfp4_e2m1(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* x_e2m1,
+        const std::uint8_t* scale_x_ue4m3,
+        const std::uint8_t* w_e2m1,
+        const std::uint8_t* scale_w_ue4m3,
+        const __nv_bfloat16* bias,
+        __nv_bfloat16* y,
+        float alpha,
+        GemmEpilogue epilogue,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{m, n, k, GemmDtype::NVFP4_E2M1_BF16, false, true, epilogue, false};
+        gemm_nvfp4(key, x_e2m1, w_e2m1, y, scale_x_ue4m3, scale_w_ue4m3, bias, alpha, stream);
+    }
+
+    // Forward linear layer in FP8 E4M3 -> E4M3 with fused epilogue (e.g. GELU_BIAS,
+    // GELU_AUX_BIAS) and device-resident inverse output scale and amax tracking.
     void linear_fp8_e4m3_to_e4m3(
         int m,
         int n,
@@ -136,7 +179,8 @@ public:
         const float* inv_scale_y,
         float* amax_y_f32,
         GemmEpilogue epilogue,
-        cudaStream_t stream
+        cudaStream_t stream,
+        void* aux = nullptr
     ) {
         const GemmKey key{m, n, k, GemmDtype::FP8_E4M3_E4M3, false, true, epilogue, false};
         gemm_fp8(
@@ -149,7 +193,8 @@ public:
             bias,
             stream,
             inv_scale_y,
-            amax_y_f32
+            amax_y_f32,
+            aux
         );
     }
 

@@ -20,6 +20,7 @@ namespace {
 using hydra3::ArenaPlanner;
 using hydra3::cuda_check;
 using hydra3::GpuArena;
+using namespace hydra3::kernels;
 
 template <typename T>
 void h2d(T* dst, const std::vector<T>& src) {
@@ -81,20 +82,11 @@ std::vector<std::uint8_t> quant_e4m3(const std::vector<float>& src, float scale)
     return dst;
 }
 
-std::vector<float> dequant_e4m3(const std::vector<std::uint8_t>& src, float scale) {
+template <typename Fp8>
+std::vector<float> dequant_fp8(const std::vector<std::uint8_t>& src, float scale) {
     std::vector<float> dst(src.size());
     for (std::size_t i = 0; i < src.size(); ++i) {
-        __nv_fp8_e4m3 q{};
-        q.__x = src[i];
-        dst[i] = static_cast<float>(q) * scale;
-    }
-    return dst;
-}
-
-std::vector<float> dequant_e5m2(const std::vector<std::uint8_t>& src, float scale) {
-    std::vector<float> dst(src.size());
-    for (std::size_t i = 0; i < src.size(); ++i) {
-        __nv_fp8_e5m2 q{};
+        Fp8 q{};
         q.__x = src[i];
         dst[i] = static_cast<float>(q) * scale;
     }
@@ -106,6 +98,8 @@ struct AttnCpuRef {
     std::vector<float> lse;
     std::vector<float> dqkv;
     std::vector<float> dbias;
+    std::vector<float> dz;
+    std::vector<float> db_gate;
 };
 
 AttnCpuRef cpu_attn_fwd_bwd(
@@ -115,7 +109,8 @@ AttnCpuRef cpu_attn_fwd_bwd(
     int batch,
     int seq_len,
     int heads,
-    int head_dim
+    int head_dim,
+    const std::vector<float>* gate_probs = nullptr
 ) {
     const std::size_t b_s = static_cast<std::size_t>(batch);
     const std::size_t s_s = static_cast<std::size_t>(seq_len);
@@ -129,6 +124,9 @@ AttnCpuRef cpu_attn_fwd_bwd(
     ref.lse.assign(b_s * h_s * s_s, 0.0f);
     ref.dqkv.assign(b_s * s_s * 3U * w_s, 0.0f);
     ref.dbias.assign(3U * w_s, 0.0f);
+    ref.dz.assign(b_s * s_s * h_s, 0.0f);
+    ref.db_gate.assign(h_s, 0.0f);
+    std::vector<double> db_gate_acc(h_s, 0.0);
 
     std::vector<double> scores(s_s * s_s);
     std::vector<double> probs(s_s * s_s);
@@ -147,6 +145,11 @@ AttnCpuRef cpu_attn_fwd_bwd(
             v += static_cast<double>((*bias)[(c * h_s + h) * d_s + d]);
         }
         return v;
+    };
+
+    auto get_gate = [&](std::size_t b, std::size_t s, std::size_t h) {
+        return (gate_probs != nullptr) ? static_cast<double>((*gate_probs)[(b * s_s + s) * h_s + h])
+                                       : 1.0;
     };
 
     for (std::size_t b = 0; b < b_s; ++b) {
@@ -173,16 +176,18 @@ AttnCpuRef cpu_attn_fwd_bwd(
                 for (std::size_t j = 0; j < s_s; ++j) {
                     probs[i * s_s + j] *= inv_sum;
                 }
+                const double g_i = get_gate(b, i, h);
                 for (std::size_t d = 0; d < d_s; ++d) {
                     double acc = 0.0;
                     for (std::size_t j = 0; j < s_s; ++j) {
                         acc += probs[i * s_s + j] * get_qkv(b, j, 2U, h, d);
                     }
-                    ref.out[out_idx(b, i, h, d)] = static_cast<float>(acc);
+                    ref.out[out_idx(b, i, h, d)] = static_cast<float>(acc * g_i);
                 }
             }
 
             for (std::size_t i = 0; i < s_s; ++i) {
+                const double g_i = get_gate(b, i, h);
                 double dot_p_dp = 0.0;
                 for (std::size_t j = 0; j < s_s; ++j) {
                     double v = 0.0;
@@ -193,8 +198,13 @@ AttnCpuRef cpu_attn_fwd_bwd(
                     dp[i * s_s + j] = v;
                     dot_p_dp += probs[i * s_s + j] * v;
                 }
+                if (gate_probs != nullptr) {
+                    const double dz_v = dot_p_dp * g_i * (1.0 - g_i);
+                    ref.dz[(b * s_s + i) * h_s + h] = static_cast<float>(dz_v);
+                    db_gate_acc[h] += dz_v;
+                }
                 for (std::size_t j = 0; j < s_s; ++j) {
-                    ds[i * s_s + j] = probs[i * s_s + j] * (dp[i * s_s + j] - dot_p_dp);
+                    ds[i * s_s + j] = g_i * probs[i * s_s + j] * (dp[i * s_s + j] - dot_p_dp);
                 }
             }
 
@@ -215,7 +225,8 @@ AttnCpuRef cpu_attn_fwd_bwd(
                     double dv = 0.0;
                     for (std::size_t i = 0; i < s_s; ++i) {
                         dk += ds[i * s_s + j] * get_qkv(b, i, 0U, h, d);
-                        dv += probs[i * s_s + j] * static_cast<double>(dout[out_idx(b, i, h, d)]);
+                        dv += get_gate(b, i, h) * probs[i * s_s + j] *
+                            static_cast<double>(dout[out_idx(b, i, h, d)]);
                     }
                     dk *= scale;
                     ref.dqkv[qkv_idx(b, j, 1U, h, d)] = static_cast<float>(dk);
@@ -225,6 +236,9 @@ AttnCpuRef cpu_attn_fwd_bwd(
                 }
             }
         }
+    }
+    for (std::size_t h = 0; h < h_s; ++h) {
+        ref.db_gate[h] = static_cast<float>(db_gate_acc[h]);
     }
     return ref;
 }
@@ -283,41 +297,21 @@ TEST(Attention, Fp32FwdAndBwdExact) {
         const auto o_dout = p.reserve<float>(dout.size());
         const auto o_dqkv = p.reserve<float>(qkv.size());
         GpuArena arena(p.total_bytes());
-        h2d(arena.at<float>(o_qkv), qkv);
-        h2d(arena.at<float>(o_dout), dout);
+        auto* d_qkv = arena.at<float>(o_qkv);
+        auto* d_out = arena.at<float>(o_out);
+        auto* d_lse = arena.at<float>(o_lse);
+        auto* d_dout = arena.at<float>(o_dout);
+        auto* d_dqkv = arena.at<float>(o_dqkv);
+        h2d(d_qkv, qkv);
+        h2d(d_dout, dout);
 
-        hydra3::kernels::launch_attn_fwd_qkv_fp32(
-            arena.at<float>(o_qkv),
-            arena.at<float>(o_out),
-            arena.at<float>(o_lse),
-            b,
-            kS,
-            kH,
-            kD,
-            nullptr
-        );
-        hydra3::kernels::launch_attn_bwd_qkv_fp32(
-            arena.at<float>(o_qkv),
-            arena.at<float>(o_dout),
-            arena.at<float>(o_lse),
-            arena.at<float>(o_dqkv),
-            b,
-            kS,
-            kH,
-            kD,
-            nullptr
-        );
+        launch_attn_fwd_qkv_fp32(d_qkv, d_out, d_lse, b, kS, kH, kD, nullptr);
+        launch_attn_bwd_qkv_fp32(d_qkv, d_dout, d_lse, d_dqkv, b, kS, kH, kD, nullptr);
         cuda_check(cudaDeviceSynchronize(), "fp32 attn sync");
 
-        EXPECT_LT(compare_vecs(d2h(arena.at<float>(o_out), ref.out.size()), ref.out).max_err, 1e-4f)
-            << "B=" << b;
-        EXPECT_LT(compare_vecs(d2h(arena.at<float>(o_lse), ref.lse.size()), ref.lse).max_err, 1e-4f)
-            << "B=" << b;
-        EXPECT_LT(
-            compare_vecs(d2h(arena.at<float>(o_dqkv), ref.dqkv.size()), ref.dqkv).max_err,
-            1e-4f
-        ) << "B="
-          << b;
+        EXPECT_LT(compare_vecs(d2h(d_out, ref.out.size()), ref.out).max_err, 1e-4f) << "B=" << b;
+        EXPECT_LT(compare_vecs(d2h(d_lse, ref.lse.size()), ref.lse).max_err, 1e-4f) << "B=" << b;
+        EXPECT_LT(compare_vecs(d2h(d_dqkv, ref.dqkv.size()), ref.dqkv).max_err, 1e-4f) << "B=" << b;
     }
 }
 
@@ -350,47 +344,31 @@ TEST(Attention, Bf16FwdAndBwdWithBiasAndBiasGrad) {
             GpuArena arena(p.total_bytes());
             arena.zero_async(nullptr);
 
-            h2d(arena.at<__nv_bfloat16>(o_qkv), qkv_bf);
+            auto* d_q = arena.at<__nv_bfloat16>(o_qkv);
+            auto* d_o = arena.at<__nv_bfloat16>(o_out);
+            auto* d_l = arena.at<float>(o_lse);
+            auto* d_do = arena.at<__nv_bfloat16>(o_dout);
+            auto* d_dq = arena.at<__nv_bfloat16>(o_dqkv);
+            auto* d_db = with_bias ? arena.at<float>(o_dbias) : nullptr;
+            h2d(d_q, qkv_bf);
             h2d(arena.at<__nv_bfloat16>(o_bias), bias_bf);
-            h2d(arena.at<__nv_bfloat16>(o_dout), dout_bf);
+            h2d(d_do, dout_bf);
 
-            const __nv_bfloat16* d_bias = with_bias ? arena.at<__nv_bfloat16>(o_bias) : nullptr;
-            hydra3::kernels::launch_attn_fwd_qkv_bf16(
-                arena.at<__nv_bfloat16>(o_qkv),
-                arena.at<__nv_bfloat16>(o_out),
-                arena.at<float>(o_lse),
-                b,
-                kS,
-                kH,
-                kD,
-                nullptr,
-                d_bias
-            );
-            hydra3::kernels::launch_attn_bwd_qkv_bf16(
-                arena.at<__nv_bfloat16>(o_qkv),
-                arena.at<__nv_bfloat16>(o_dout),
-                arena.at<float>(o_lse),
-                arena.at<__nv_bfloat16>(o_dqkv),
-                b,
-                kS,
-                kH,
-                kD,
-                nullptr,
-                with_bias ? arena.at<float>(o_dbias) : nullptr,
-                d_bias
-            );
+            const __nv_bfloat16* d_b = with_bias ? arena.at<__nv_bfloat16>(o_bias) : nullptr;
+            launch_attn_fwd_qkv_bf16(d_q, d_o, d_l, b, kS, kH, kD, nullptr, d_b);
+            launch_attn_bwd_qkv_bf16(d_q, d_do, d_l, d_dq, b, kS, kH, kD, nullptr, d_db, d_b);
             cuda_check(cudaDeviceSynchronize(), "bf16 attn sync");
 
-            const auto got_out = from_bf16(d2h(arena.at<__nv_bfloat16>(o_out), ref.out.size()));
-            const auto got_lse = d2h(arena.at<float>(o_lse), ref.lse.size());
-            const auto got_dqkv = from_bf16(d2h(arena.at<__nv_bfloat16>(o_dqkv), ref.dqkv.size()));
+            const auto got_out = from_bf16(d2h(d_o, ref.out.size()));
+            const auto got_lse = d2h(d_l, ref.lse.size());
+            const auto got_dqkv = from_bf16(d2h(d_dq, ref.dqkv.size()));
             EXPECT_GE(compare_vecs(got_out, ref.out).cosine, 0.9999);
             EXPECT_LE(compare_vecs(got_out, ref.out).max_err, 2e-2f);
             EXPECT_LE(compare_vecs(got_lse, ref.lse).max_err, 5e-3f);
             EXPECT_GE(compare_vecs(got_dqkv, ref.dqkv).cosine, 0.9995);
             EXPECT_LE(compare_vecs(got_dqkv, ref.dqkv).max_err, 2e-2f);
             if (with_bias) {
-                const auto got_db = d2h(arena.at<float>(o_dbias), ref.dbias.size());
+                const auto got_db = d2h(d_db, ref.dbias.size());
                 EXPECT_GE(compare_vecs(got_db, ref.dbias).cosine, 0.9999);
                 EXPECT_LE(
                     compare_vecs(got_db, ref.dbias).max_err,
@@ -429,63 +407,64 @@ TEST(Attention, Bf16ToFp8FwdAndBwd) {
             const auto o_dout = p.reserve<__nv_bfloat16>(dout_bf.size());
             const auto o_dqkv8 = p.reserve<std::uint8_t>(ref.dqkv.size());
             const auto o_dbias = p.reserve<float>(bias_bf.size());
-            const auto o_inv_out = p.reserve<float>(1U);
-            const auto o_inv_dqkv = p.reserve<float>(1U);
-            const auto o_amax_out = p.reserve<std::uint32_t>(1U);
-            const auto o_amax_dqkv = p.reserve<std::uint32_t>(1U);
+            const auto o_inv = p.reserve<float>(2U);
+            const auto o_amax = p.reserve<std::uint32_t>(2U);
             GpuArena arena(p.total_bytes());
             arena.zero_async(nullptr);
 
-            h2d(arena.at<__nv_bfloat16>(o_qkv), qkv_bf);
+            auto* d_q = arena.at<__nv_bfloat16>(o_qkv);
+            auto* d_o8 = arena.at<std::uint8_t>(o_out8);
+            auto* d_l = arena.at<float>(o_lse);
+            auto* d_do = arena.at<__nv_bfloat16>(o_dout);
+            auto* d_dq = arena.at<std::uint8_t>(o_dqkv8);
+            auto* d_db = with_bias ? arena.at<float>(o_dbias) : nullptr;
+            auto* d_iv = arena.at<float>(o_inv);
+            auto* d_am = arena.at<std::uint32_t>(o_amax);
+            h2d(d_q, qkv_bf);
             h2d(arena.at<__nv_bfloat16>(o_bias), bias_bf);
-            h2d(arena.at<__nv_bfloat16>(o_dout), dout_bf);
-            h2d(arena.at<float>(o_inv_out), std::vector<float>{1.0f / s_out});
-            h2d(arena.at<float>(o_inv_dqkv), std::vector<float>{1.0f / s_dqkv});
+            h2d(d_do, dout_bf);
+            h2d(d_iv, std::vector<float>{1.0f / s_out, 1.0f / s_dqkv});
 
-            const __nv_bfloat16* d_bias = with_bias ? arena.at<__nv_bfloat16>(o_bias) : nullptr;
-            hydra3::kernels::launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
-                arena.at<__nv_bfloat16>(o_qkv),
-                arena.at<std::uint8_t>(o_out8),
-                arena.at<float>(o_lse),
-                arena.at<float>(o_inv_out),
-                arena.at<std::uint32_t>(o_amax_out),
+            const __nv_bfloat16* d_b = with_bias ? arena.at<__nv_bfloat16>(o_bias) : nullptr;
+            launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
+                d_q,
+                d_o8,
+                d_l,
+                d_iv,
+                d_am,
                 b,
                 kS,
                 kH,
                 kD,
                 nullptr,
-                d_bias
+                d_b
             );
-            hydra3::kernels::launch_attn_bwd_qkv_bf16_to_fp8_e5m2(
-                arena.at<__nv_bfloat16>(o_qkv),
-                arena.at<__nv_bfloat16>(o_dout),
-                arena.at<float>(o_lse),
-                arena.at<std::uint8_t>(o_dqkv8),
-                arena.at<float>(o_inv_dqkv),
-                arena.at<std::uint32_t>(o_amax_dqkv),
+            launch_attn_bwd_qkv_bf16_to_fp8_e5m2(
+                d_q,
+                d_do,
+                d_l,
+                d_dq,
+                d_iv + 1,
+                d_am + 1,
                 b,
                 kS,
                 kH,
                 kD,
                 nullptr,
-                with_bias ? arena.at<float>(o_dbias) : nullptr,
-                d_bias
+                d_db,
+                d_b
             );
             cuda_check(cudaDeviceSynchronize(), "bf16_to_fp8 attn sync");
 
-            const auto got_out =
-                dequant_e4m3(d2h(arena.at<std::uint8_t>(o_out8), ref.out.size()), s_out);
-            const auto got_dqkv =
-                dequant_e5m2(d2h(arena.at<std::uint8_t>(o_dqkv8), ref.dqkv.size()), s_dqkv);
-            EXPECT_GE(compare_vecs(got_out, ref.out).cosine, 0.995);
-            EXPECT_GE(compare_vecs(got_dqkv, ref.dqkv).cosine, 0.995);
-            const float amax_o = u32_bits_to_f32(d2h(arena.at<std::uint32_t>(o_amax_out), 1U)[0]);
-            const float amax_d = u32_bits_to_f32(d2h(arena.at<std::uint32_t>(o_amax_dqkv), 1U)[0]);
-            EXPECT_NEAR(amax_o, max_abs_vec(ref.out), 2e-2f);
-            EXPECT_NEAR(amax_d, max_abs_vec(ref.dqkv), 2e-2f);
+            const auto out_f = dequant_fp8<__nv_fp8_e4m3>(d2h(d_o8, ref.out.size()), s_out);
+            const auto dq_f = dequant_fp8<__nv_fp8_e5m2>(d2h(d_dq, ref.dqkv.size()), s_dqkv);
+            EXPECT_GE(compare_vecs(out_f, ref.out).cosine, 0.995);
+            EXPECT_GE(compare_vecs(dq_f, ref.dqkv).cosine, 0.995);
+            const auto am = d2h(d_am, 2U);
+            EXPECT_NEAR(u32_bits_to_f32(am[0]), max_abs_vec(ref.out), 2e-2f);
+            EXPECT_NEAR(u32_bits_to_f32(am[1]), max_abs_vec(ref.dqkv), 2e-2f);
             if (with_bias) {
-                const auto got_db = d2h(arena.at<float>(o_dbias), ref.dbias.size());
-                EXPECT_GE(compare_vecs(got_db, ref.dbias).cosine, 0.9999);
+                EXPECT_GE(compare_vecs(d2h(d_db, ref.dbias.size()), ref.dbias).cosine, 0.9999);
             }
         }
     }
@@ -512,72 +491,72 @@ TEST(Attention, Fp8Mxfp8FwdAndBwd) {
             const auto qkv_q =
                 quant_e4m3(make_rand(rng, b_s * kS * 3U * kH * kD, -1.5f, 1.5f), s_qkv);
             const auto dout_bf = to_bf16(make_rand(rng, b_s * kS * kH * kD, -1.0f, 1.0f));
-            const auto qkv_dq = dequant_e4m3(qkv_q, s_qkv);
+            const auto qkv_dq = dequant_fp8<__nv_fp8_e4m3>(qkv_q, s_qkv);
             const auto dout_f = from_bf16(dout_bf);
             const auto ref = cpu_attn_fwd_bwd(qkv_dq, nullptr, dout_f, b, kS, kH, kD);
 
             ArenaPlanner p;
-            const auto o_qkv = p.reserve<std::uint8_t>(qkv_q.size());
-            const auto o_out = p.reserve<std::uint8_t>(ref.out.size());
-            const auto o_lse = p.reserve<float>(ref.lse.size());
-            const auto o_dout = p.reserve<__nv_bfloat16>(dout_bf.size());
-            const auto o_dqkv = p.reserve<std::uint8_t>(qkv_q.size());
-            const auto o_dbias = p.reserve<float>(3U * kH * kD);
-            const auto o_sqkv = p.reserve<float>(1U);
-            const auto o_inv_out = p.reserve<float>(1U);
-            const auto o_inv_dqkv = p.reserve<float>(1U);
-            const auto o_amax_out = p.reserve<std::uint32_t>(1U);
-            const auto o_amax_dqkv = p.reserve<std::uint32_t>(1U);
+            const auto o_q = p.reserve<std::uint8_t>(qkv_q.size());
+            const auto o_o = p.reserve<std::uint8_t>(ref.out.size());
+            const auto o_l = p.reserve<float>(ref.lse.size());
+            const auto o_do = p.reserve<__nv_bfloat16>(dout_bf.size());
+            const auto o_dq = p.reserve<std::uint8_t>(qkv_q.size());
+            const auto o_db = p.reserve<float>(3U * kH * kD);
+            const auto o_s = p.reserve<float>(3U);
+            const auto o_a = p.reserve<std::uint32_t>(2U);
             GpuArena arena(p.total_bytes());
             arena.zero_async(nullptr);
 
-            h2d(arena.at<std::uint8_t>(o_qkv), qkv_q);
-            h2d(arena.at<__nv_bfloat16>(o_dout), dout_bf);
-            h2d(arena.at<float>(o_sqkv), std::vector<float>{s_qkv});
-            h2d(arena.at<float>(o_inv_out), std::vector<float>{1.0f / s_out});
-            h2d(arena.at<float>(o_inv_dqkv), std::vector<float>{1.0f / s_dqkv});
+            auto* d_q = arena.at<std::uint8_t>(o_q);
+            auto* d_o = arena.at<std::uint8_t>(o_o);
+            auto* d_l = arena.at<float>(o_l);
+            auto* d_do = arena.at<__nv_bfloat16>(o_do);
+            auto* d_dq = arena.at<std::uint8_t>(o_dq);
+            auto* d_db = with_dbias ? arena.at<float>(o_db) : nullptr;
+            auto* d_s = arena.at<float>(o_s);
+            auto* d_a = arena.at<std::uint32_t>(o_a);
+            h2d(d_q, qkv_q);
+            h2d(d_do, dout_bf);
+            h2d(d_s, std::vector<float>{s_qkv, 1.0f / s_out, 1.0f / s_dqkv});
 
-            hydra3::kernels::launch_attn_fwd_qkv_fp8_e4m3_to_fp8_e4m3(
-                arena.at<std::uint8_t>(o_qkv),
-                arena.at<float>(o_sqkv),
-                arena.at<std::uint8_t>(o_out),
-                arena.at<float>(o_lse),
-                arena.at<float>(o_inv_out),
-                arena.at<std::uint32_t>(o_amax_out),
+            launch_attn_fwd_qkv_fp8_e4m3_to_fp8_e4m3(
+                d_q,
+                d_s,
+                d_o,
+                d_l,
+                d_s + 1,
+                d_a,
                 b,
                 kS,
                 kH,
                 kD,
                 nullptr
             );
-            hydra3::kernels::launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
-                arena.at<std::uint8_t>(o_qkv),
-                arena.at<float>(o_sqkv),
-                arena.at<__nv_bfloat16>(o_dout),
-                arena.at<float>(o_lse),
-                arena.at<std::uint8_t>(o_dqkv),
-                arena.at<float>(o_inv_dqkv),
-                arena.at<std::uint32_t>(o_amax_dqkv),
+            launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
+                d_q,
+                d_s,
+                d_do,
+                d_l,
+                d_dq,
+                d_s + 2,
+                d_a + 1,
                 b,
                 kS,
                 kH,
                 kD,
                 nullptr,
-                with_dbias ? arena.at<float>(o_dbias) : nullptr
+                d_db
             );
             cuda_check(cudaDeviceSynchronize(), "fp8 mxfp8 attn sync");
 
-            const auto got_out =
-                dequant_e4m3(d2h(arena.at<std::uint8_t>(o_out), ref.out.size()), s_out);
-            const auto got_lse = d2h(arena.at<float>(o_lse), ref.lse.size());
-            const auto got_dqkv =
-                dequant_e5m2(d2h(arena.at<std::uint8_t>(o_dqkv), ref.dqkv.size()), s_dqkv);
-            EXPECT_GE(compare_vecs(got_out, ref.out).cosine, 0.995) << "B=" << b;
-            EXPECT_LE(compare_vecs(got_lse, ref.lse).max_err, 2e-2f) << "B=" << b;
-            EXPECT_GE(compare_vecs(got_dqkv, ref.dqkv).cosine, 0.995) << "B=" << b;
+            const auto out_f = dequant_fp8<__nv_fp8_e4m3>(d2h(d_o, ref.out.size()), s_out);
+            const auto dq_f = dequant_fp8<__nv_fp8_e5m2>(d2h(d_dq, ref.dqkv.size()), s_dqkv);
+            EXPECT_GE(compare_vecs(out_f, ref.out).cosine, 0.995) << "B=" << b;
+            EXPECT_LE(compare_vecs(d2h(d_l, ref.lse.size()), ref.lse).max_err, 2e-2f) << "B=" << b;
+            EXPECT_GE(compare_vecs(dq_f, ref.dqkv).cosine, 0.995) << "B=" << b;
             if (with_dbias) {
-                const auto got_db = d2h(arena.at<float>(o_dbias), ref.dbias.size());
-                EXPECT_GE(compare_vecs(got_db, ref.dbias).cosine, 0.995) << "B=" << b;
+                EXPECT_GE(compare_vecs(d2h(d_db, ref.dbias.size()), ref.dbias).cosine, 0.995)
+                    << "B=" << b;
             }
         }
     }
@@ -590,24 +569,16 @@ TEST(Attention, SoftmaxExtremeLogitsStability) {
     constexpr int kD = 32;
     std::mt19937_64 rng(555ULL);
     std::vector<float> qkv_f(static_cast<std::size_t>(kB) * kS * 3U * kH * kD, 0.0f);
+    constexpr std::size_t kW = static_cast<std::size_t>(kH * kD);
     for (int b = 0; b < kB; ++b) {
         for (int s = 0; s < kS; ++s) {
-            for (int h = 0; h < kH; ++h) {
-                const float sign_k = ((s % 3) == 0) ? 1.0f : -1.0f;
-                for (int d = 0; d < kD; ++d) {
-                    const std::size_t q_i =
-                        (((static_cast<std::size_t>(b) * kS + static_cast<std::size_t>(s)) * 3U +
-                          0U) *
-                             kH +
-                         static_cast<std::size_t>(h)) *
-                            kD +
-                        static_cast<std::size_t>(d);
-                    const std::size_t k_i = q_i + kH * kD;
-                    const std::size_t v_i = k_i + kH * kD;
-                    qkv_f[q_i] = 2.5f;
-                    qkv_f[k_i] = sign_k * 2.5f;
-                    qkv_f[v_i] = 0.25f * static_cast<float>((s % 5) - 2);
-                }
+            const float sign_k = ((s % 3) == 0) ? 1.0f : -1.0f;
+            const std::size_t row_base =
+                (static_cast<std::size_t>(b) * kS + static_cast<std::size_t>(s)) * 3U * kW;
+            for (std::size_t hd = 0; hd < kW; ++hd) {
+                qkv_f[row_base + hd] = 2.5f;
+                qkv_f[row_base + kW + hd] = sign_k * 2.5f;
+                qkv_f[row_base + 2U * kW + hd] = 0.25f * static_cast<float>((s % 5) - 2);
             }
         }
     }
@@ -630,69 +601,56 @@ TEST(Attention, SoftmaxExtremeLogitsStability) {
     GpuArena arena(p.total_bytes());
     arena.zero_async(nullptr);
 
-    h2d(arena.at<__nv_bfloat16>(o_qkv_bf), qkv_bf);
-    h2d(arena.at<__nv_bfloat16>(o_dout_bf), dout_bf);
-    h2d(arena.at<float>(o_s1), std::vector<float>{1.0f});
+    auto* d_qkv_bf = arena.at<__nv_bfloat16>(o_qkv_bf);
+    auto* d_out_bf = arena.at<__nv_bfloat16>(o_out_bf);
+    auto* d_lse = arena.at<float>(o_lse);
+    auto* d_dout_bf = arena.at<__nv_bfloat16>(o_dout_bf);
+    auto* d_dqkv_bf = arena.at<__nv_bfloat16>(o_dqkv_bf);
+    auto* d_q8 = arena.at<std::uint8_t>(o_qkv_fp8);
+    auto* d_o8 = arena.at<std::uint8_t>(o_out_fp8);
+    auto* d_dq8 = arena.at<std::uint8_t>(o_dqkv_fp8);
+    auto* d_s1 = arena.at<float>(o_s1);
+    auto* d_am = arena.at<std::uint32_t>(o_amax);
+    h2d(d_qkv_bf, qkv_bf);
+    h2d(d_dout_bf, dout_bf);
+    h2d(d_s1, std::vector<float>{1.0f});
 
-    hydra3::kernels::launch_attn_fwd_qkv_bf16(
-        arena.at<__nv_bfloat16>(o_qkv_bf),
-        arena.at<__nv_bfloat16>(o_out_bf),
-        arena.at<float>(o_lse),
-        kB,
-        kS,
-        kH,
-        kD,
-        nullptr
-    );
-    hydra3::kernels::launch_attn_bwd_qkv_bf16(
-        arena.at<__nv_bfloat16>(o_qkv_bf),
-        arena.at<__nv_bfloat16>(o_dout_bf),
-        arena.at<float>(o_lse),
-        arena.at<__nv_bfloat16>(o_dqkv_bf),
-        kB,
-        kS,
-        kH,
-        kD,
-        nullptr
-    );
+    launch_attn_fwd_qkv_bf16(d_qkv_bf, d_out_bf, d_lse, kB, kS, kH, kD, nullptr);
+    launch_attn_bwd_qkv_bf16(d_qkv_bf, d_dout_bf, d_lse, d_dqkv_bf, kB, kS, kH, kD, nullptr);
     cuda_check(cudaDeviceSynchronize(), "extreme bf16 sync");
 
-    const auto bf_out = from_bf16(d2h(arena.at<__nv_bfloat16>(o_out_bf), ref.out.size()));
-    const auto bf_lse = d2h(arena.at<float>(o_lse), ref.lse.size());
-    const auto bf_dqkv = from_bf16(d2h(arena.at<__nv_bfloat16>(o_dqkv_bf), ref.dqkv.size()));
-    EXPECT_GE(compare_vecs(bf_out, ref.out).cosine, 0.999);
-    EXPECT_LE(compare_vecs(bf_lse, ref.lse).max_err, 5e-2f);
-    EXPECT_GE(compare_vecs(bf_dqkv, ref.dqkv).cosine, 0.99);
+    EXPECT_GE(compare_vecs(from_bf16(d2h(d_out_bf, ref.out.size())), ref.out).cosine, 0.999);
+    EXPECT_LE(compare_vecs(d2h(d_lse, ref.lse.size()), ref.lse).max_err, 5e-2f);
+    EXPECT_GE(compare_vecs(from_bf16(d2h(d_dqkv_bf, ref.dqkv.size())), ref.dqkv).cosine, 0.99);
 
-    if (hydra3::kernels::mxfp8_fused_gemm_available()) {
+    if (mxfp8_fused_gemm_available()) {
         const auto qkv_q = quant_e4m3(qkv_f, 1.0f);
-        h2d(arena.at<std::uint8_t>(o_qkv_fp8), qkv_q);
         arena.zero_async(nullptr);
-        h2d(arena.at<__nv_bfloat16>(o_dout_bf), dout_bf);
-        h2d(arena.at<std::uint8_t>(o_qkv_fp8), qkv_q);
-        h2d(arena.at<float>(o_s1), std::vector<float>{1.0f});
+        h2d(d_dout_bf, dout_bf);
+        h2d(d_q8, qkv_q);
+        h2d(d_s1, std::vector<float>{1.0f});
 
-        hydra3::kernels::launch_attn_fwd_qkv_fp8_e4m3_to_fp8_e4m3(
-            arena.at<std::uint8_t>(o_qkv_fp8),
-            arena.at<float>(o_s1),
-            arena.at<std::uint8_t>(o_out_fp8),
-            arena.at<float>(o_lse),
-            arena.at<float>(o_s1),
-            arena.at<std::uint32_t>(o_amax),
+        launch_attn_fwd_qkv_fp8_e4m3_to_fp8_e4m3(
+            d_q8,
+            d_s1,
+            d_o8,
+            d_lse,
+            d_s1,
+            d_am,
             kB,
             kS,
             kH,
             kD,
             nullptr
         );
-        hydra3::kernels::launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
-            arena.at<std::uint8_t>(o_qkv_fp8),
-            arena.at<float>(o_s1),
-            arena.at<__nv_bfloat16>(o_dout_bf),
-            arena.at<float>(o_lse),
-            arena.at<std::uint8_t>(o_dqkv_fp8),
-            arena.at<float>(o_s1),
-            arena.at<std::uint32_t>(o_amax),
+        launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
+            d_q8,
+            d_s1,
+            d_dout_bf,
+            d_lse,
+            d_dq8,
+            d_s1,
+            d_am,
             kB,
             kS,
             kH,
@@ -701,13 +659,10 @@ TEST(Attention, SoftmaxExtremeLogitsStability) {
         );
         cuda_check(cudaDeviceSynchronize(), "extreme fp8 sync");
 
-        const auto fp8_out =
-            dequant_e4m3(d2h(arena.at<std::uint8_t>(o_out_fp8), ref.out.size()), 1.0f);
-        const auto fp8_lse = d2h(arena.at<float>(o_lse), ref.lse.size());
-        const auto fp8_dqkv =
-            dequant_e5m2(d2h(arena.at<std::uint8_t>(o_dqkv_fp8), ref.dqkv.size()), 1.0f);
+        const auto fp8_out = dequant_fp8<__nv_fp8_e4m3>(d2h(d_o8, ref.out.size()), 1.0f);
+        const auto fp8_dqkv = dequant_fp8<__nv_fp8_e5m2>(d2h(d_dq8, ref.dqkv.size()), 1.0f);
         EXPECT_GE(compare_vecs(fp8_out, ref.out).cosine, 0.995);
-        EXPECT_LE(compare_vecs(fp8_lse, ref.lse).max_err, 0.15f);
+        EXPECT_LE(compare_vecs(d2h(d_lse, ref.lse.size()), ref.lse).max_err, 0.15f);
         for (float v : fp8_dqkv) {
             EXPECT_TRUE(std::isfinite(v));
         }
@@ -737,56 +692,189 @@ TEST(Attention, SelectedQueriesBf16) {
         const auto o_sel = p.reserve<__nv_bfloat16>(b_s * kSq * kH * kD);
         GpuArena arena(p.total_bytes());
 
-        h2d(arena.at<__nv_bfloat16>(o_qkv), qkv_bf);
-        h2d(arena.at<std::uint8_t>(o_idx), q_idx);
+        auto* d_qkv = arena.at<__nv_bfloat16>(o_qkv);
+        auto* d_idx = arena.at<std::uint8_t>(o_idx);
+        auto* d_full = arena.at<__nv_bfloat16>(o_full);
+        auto* d_sel = arena.at<__nv_bfloat16>(o_sel);
+        h2d(d_qkv, qkv_bf);
+        h2d(d_idx, q_idx);
 
-        hydra3::kernels::launch_attn_fwd_qkv_bf16(
-            arena.at<__nv_bfloat16>(o_qkv),
-            arena.at<__nv_bfloat16>(o_full),
-            nullptr,
-            b,
-            kSkv,
-            kH,
-            kD,
-            nullptr
-        );
-        hydra3::kernels::launch_attn_fwd_qkv_selected_bf16(
-            arena.at<__nv_bfloat16>(o_qkv),
-            arena.at<std::uint8_t>(o_idx),
-            arena.at<__nv_bfloat16>(o_sel),
-            b,
-            kSq,
-            kSkv,
-            kH,
-            kD,
-            nullptr
-        );
+        launch_attn_fwd_qkv_bf16(d_qkv, d_full, nullptr, b, kSkv, kH, kD, nullptr);
+        launch_attn_fwd_qkv_selected_bf16(d_qkv, d_idx, d_sel, b, kSq, kSkv, kH, kD, nullptr);
         cuda_check(cudaDeviceSynchronize(), "selected attn sync");
 
-        const auto full_f = from_bf16(d2h(arena.at<__nv_bfloat16>(o_full), b_s * kSkv * kH * kD));
-        const auto sel_f = from_bf16(d2h(arena.at<__nv_bfloat16>(o_sel), b_s * kSq * kH * kD));
+        const auto full_f = from_bf16(d2h(d_full, b_s * kSkv * kH * kD));
+        const auto sel_f = from_bf16(d2h(d_sel, b_s * kSq * kH * kD));
         std::vector<float> gathered(sel_f.size());
+        constexpr std::size_t kW = static_cast<std::size_t>(kH * kD);
         for (int bi = 0; bi < b; ++bi) {
             for (int qi = 0; qi < kSq; ++qi) {
-                const int src_s = static_cast<int>(
-                    q_idx[static_cast<std::size_t>(bi) * kSq + static_cast<std::size_t>(qi)]
-                );
-                for (int hd = 0; hd < kH * kD; ++hd) {
-                    const std::size_t dst_i =
-                        (static_cast<std::size_t>(bi) * kSq + static_cast<std::size_t>(qi)) *
-                            (kH * kD) +
-                        static_cast<std::size_t>(hd);
-                    const std::size_t src_i =
-                        (static_cast<std::size_t>(bi) * kSkv + static_cast<std::size_t>(src_s)) *
-                            (kH * kD) +
-                        static_cast<std::size_t>(hd);
-                    gathered[dst_i] = full_f[src_i];
-                }
+                const std::size_t idx =
+                    static_cast<std::size_t>(bi) * kSq + static_cast<std::size_t>(qi);
+                const std::size_t src_row =
+                    static_cast<std::size_t>(bi) * kSkv + static_cast<std::size_t>(q_idx[idx]);
+                std::copy_n(&full_f[src_row * kW], kW, &gathered[idx * kW]);
             }
         }
         const auto m = compare_vecs(sel_f, gathered);
         EXPECT_GE(m.cosine, 0.99999);
         EXPECT_LE(m.max_err, 1e-3f);
+    }
+}
+
+TEST(Attention, G1D64H8FwdAndBwdParity) {
+    std::mt19937_64 rng(777ULL);
+    constexpr int kS = 39;
+    constexpr int kH = 8;
+    constexpr int kD = 64;
+    const float s_qkv = 0.25f;
+    const float s_out = 0.125f;
+    const float s_dqkv = 0.25f;
+
+    for (int b : {32, 256}) {
+        const std::size_t b_s = static_cast<std::size_t>(b);
+        const auto qkv_q = quant_e4m3(make_rand(rng, b_s * kS * 3U * kH * kD, -1.5f, 1.5f), s_qkv);
+        const auto qkv_dq = dequant_fp8<__nv_fp8_e4m3>(qkv_q, s_qkv);
+        const auto qkv_bf = to_bf16(qkv_dq);
+        const auto dout_bf = to_bf16(make_rand(rng, b_s * kS * kH * kD, -1.0f, 1.0f));
+        auto gate = make_rand(rng, b_s * kS * kH, 0.05f, 0.95f);
+        for (std::size_t i = 0; i < gate.size(); i += 97U) {
+            gate[i] = ((i / 97U) % 2U == 0U) ? 0.0f : 1.0f;
+        }
+        const auto ref =
+            cpu_attn_fwd_bwd(qkv_dq, nullptr, from_bf16(dout_bf), b, kS, kH, kD, &gate);
+
+        ArenaPlanner p;
+        const auto o_q8 = p.reserve<std::uint8_t>(qkv_q.size());
+        const auto o_qb = p.reserve<__nv_bfloat16>(qkv_bf.size());
+        const auto o_g = p.reserve<float>(gate.size());
+        const auto o_o8 = p.reserve<std::uint8_t>(ref.out.size());
+        const auto o_l = p.reserve<float>(ref.lse.size());
+        const auto o_do = p.reserve<__nv_bfloat16>(dout_bf.size());
+        const auto o_dq = p.reserve<std::uint8_t>(qkv_q.size());
+        const auto o_db = p.reserve<float>(3U * kH * kD);
+        const auto o_dz = p.reserve<float>(ref.dz.size());
+        const auto o_dg = p.reserve<float>(kH);
+        const auto o_sc = p.reserve<float>(3U);
+        const auto o_am = p.reserve<std::uint32_t>(2U);
+        GpuArena arena(p.total_bytes());
+        auto* d_q8 = arena.at<std::uint8_t>(o_q8);
+        auto* d_qb = arena.at<__nv_bfloat16>(o_qb);
+        auto* d_g = arena.at<float>(o_g);
+        auto* d_o8 = arena.at<std::uint8_t>(o_o8);
+        auto* d_l = arena.at<float>(o_l);
+        auto* d_do = arena.at<__nv_bfloat16>(o_do);
+        auto* d_dq = arena.at<std::uint8_t>(o_dq);
+        auto* d_db = arena.at<float>(o_db);
+        auto* d_dz = arena.at<float>(o_dz);
+        auto* d_dg = arena.at<float>(o_dg);
+        auto* d_sc = arena.at<float>(o_sc);
+        auto* d_am = arena.at<std::uint32_t>(o_am);
+
+        auto run_and_check = [&](bool use_fp8, const char* tag) {
+            arena.zero_async(nullptr);
+            h2d(d_q8, qkv_q);
+            h2d(d_qb, qkv_bf);
+            h2d(d_g, gate);
+            h2d(d_do, dout_bf);
+            h2d(d_sc, std::vector<float>{s_qkv, 1.0f / s_out, 1.0f / s_dqkv});
+            auto call_fwd = [&](float* lse_p, std::uint32_t* amax_p) {
+                if (use_fp8) {
+                    launch_attn_fwd_qkv_fp8_e4m3_g1_to_fp8_e4m3(
+                        d_q8,
+                        d_sc,
+                        d_g,
+                        d_o8,
+                        lse_p,
+                        d_sc + 1,
+                        amax_p,
+                        b,
+                        kS,
+                        kH,
+                        kD,
+                        nullptr
+                    );
+                } else {
+                    launch_attn_fwd_qkv_bf16_g1_to_fp8_e4m3(
+                        d_qb,
+                        d_g,
+                        d_o8,
+                        lse_p,
+                        d_sc + 1,
+                        amax_p,
+                        b,
+                        kS,
+                        kH,
+                        kD,
+                        nullptr
+                    );
+                }
+            };
+            call_fwd(d_l, d_am);
+            if (use_fp8) {
+                launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
+                    d_q8,
+                    d_sc,
+                    d_do,
+                    d_g,
+                    d_l,
+                    d_dq,
+                    d_sc + 2,
+                    d_am + 1,
+                    d_dz,
+                    d_dg,
+                    b,
+                    kS,
+                    kH,
+                    kD,
+                    nullptr,
+                    d_db
+                );
+            } else {
+                launch_attn_bwd_qkv_bf16_g1_to_fp8_e5m2(
+                    d_qb,
+                    d_do,
+                    d_g,
+                    d_l,
+                    d_dq,
+                    d_sc + 2,
+                    d_am + 1,
+                    d_dz,
+                    d_dg,
+                    b,
+                    kS,
+                    kH,
+                    kD,
+                    nullptr,
+                    d_db
+                );
+            }
+            cuda_check(cudaDeviceSynchronize(), tag);
+            const auto got_o = d2h(d_o8, ref.out.size());
+            const auto out_f = dequant_fp8<__nv_fp8_e4m3>(got_o, s_out);
+            const auto dq_f = dequant_fp8<__nv_fp8_e5m2>(d2h(d_dq, ref.dqkv.size()), s_dqkv);
+            EXPECT_GE(compare_vecs(out_f, ref.out).cosine, 0.995) << tag;
+            EXPECT_LE(compare_vecs(d2h(d_l, ref.lse.size()), ref.lse).max_err, 2e-2f) << tag;
+            EXPECT_GE(compare_vecs(dq_f, ref.dqkv).cosine, 0.995) << tag;
+            EXPECT_GE(compare_vecs(d2h(d_dz, ref.dz.size()), ref.dz).cosine, 0.995) << tag;
+            EXPECT_GE(compare_vecs(d2h(d_dg, kH), ref.db_gate).cosine, 0.995) << tag;
+            EXPECT_GE(compare_vecs(d2h(d_db, ref.dbias.size()), ref.dbias).cosine, 0.995) << tag;
+            const auto am = d2h(d_am, 2U);
+            const float mo = max_abs_vec(ref.out);
+            const float md = max_abs_vec(ref.dqkv);
+            EXPECT_NEAR(u32_bits_to_f32(am[0]), mo, 0.05f + 0.05f * mo) << tag;
+            EXPECT_NEAR(u32_bits_to_f32(am[1]), md, 0.05f + 0.05f * md) << tag;
+            // Verify C14 null-amax / null-LSE inference path produces identical FP8 output.
+            cuda_check(cudaMemset(d_o8, 0, ref.out.size()), "clear out8");
+            call_fwd(nullptr, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "inf fwd");
+            EXPECT_EQ(d2h(d_o8, ref.out.size()), got_o) << tag << " inf B=" << b;
+        };
+
+        run_and_check(false, "bf16_g1");
+        if (mxfp8_fused_gemm_available()) {
+            run_and_check(true, "fp8_g1");
+        }
     }
 }
 

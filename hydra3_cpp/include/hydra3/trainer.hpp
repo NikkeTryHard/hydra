@@ -26,6 +26,7 @@ struct OptimizerConfig {
     float min_lr = 0.0f;
     std::uint32_t warmup_steps = 0U;
     std::uint32_t total_steps = 0U;  // 0 => constant lr (legacy behavior)
+    int grad_accum = 1;
 };
 
 struct PpoConfig {
@@ -59,6 +60,8 @@ public:
     explicit PolicyOptimState(const PolicyParams& params);
 
     void zero_grads_async(cudaStream_t stream) const;
+    void zero_grads_range_async(std::size_t start_elem, cudaStream_t stream) const;
+    void zero_non_enc_dw_grads_async(const PolicyParams& params, cudaStream_t stream) const;
     void reset_optimizer_async(cudaStream_t stream) const;
 
     [[nodiscard]] float* grad_base() const noexcept {
@@ -79,6 +82,10 @@ public:
 
     [[nodiscard]] float* d_sum_sq() const noexcept {
         return d_sum_sq_;
+    }
+
+    [[nodiscard]] float* d_sum_sq_parts() const noexcept {
+        return d_sum_sq_parts_;
     }
 
     [[nodiscard]] std::uint32_t* d_step_nonfinite() const noexcept {
@@ -112,6 +119,7 @@ private:
     float* m_base_ = nullptr;
     float* v_base_ = nullptr;
     float* d_sum_sq_ = nullptr;
+    float* d_sum_sq_parts_ = nullptr;
     std::uint32_t* d_step_nonfinite_ = nullptr;
     std::uint32_t* d_epoch_nonfinite_ = nullptr;
     std::uint32_t* d_step_t_ = nullptr;
@@ -215,6 +223,10 @@ public:
     std::uint8_t* tiles_in_fp8 = nullptr;
     std::uint8_t* fp8_grad_a = nullptr;
     std::uint8_t* fp8_grad_res = nullptr;
+    float* fp8_chunk_amax = nullptr;  // 1-float scratch for chunked FP8 AMAX_D_POINTER
+    bool fp8_only_acts = false;  // True when ln_attn_out/ln_ff_out/ff0_act are 1B FP8-sized
+    bool overwrite_enc_dw_on_c0 = false;  // True during MB0 capture to use beta=0 on encoder dW
+    CublasLtContext* cublas_aux_ptr = nullptr;  // Optional 2nd handle for concurrent aux dW
     kernels::Fp8DelayedScaleState fp8_scales{};
 
     // v7 G1 gate & Block AttnRes state/scratch (allocated only when enabled in cfg).
@@ -324,7 +336,8 @@ public:
         cudaStream_t stream,
         const float* precomputed_adv = nullptr,
         const float* actor_weight = nullptr,
-        const float* critic_weight = nullptr
+        const float* critic_weight = nullptr,
+        bool zero_grads = true
     );
 
     // Run the exact FP32 forward pass, the PPO or behaviour-cloning loss, and the
@@ -357,7 +370,10 @@ public:
         PolicyOptimState& optim,
         const OptimizerConfig& opt_cfg,
         cudaStream_t stream,
-        bool critic_only = false
+        bool critic_only = false,
+        float grad_scale_override = 0.0f,
+        const float* d_opt_dyn = nullptr,
+        float* d_epoch_grad_stats = nullptr
     );
 
     void step_optimizer_fp32(
@@ -365,7 +381,8 @@ public:
         PolicyOptimState& optim,
         const OptimizerConfig& opt_cfg,
         cudaStream_t stream,
-        bool critic_only = false
+        bool critic_only = false,
+        float grad_scale_override = 0.0f
     );
 
     [[nodiscard]] static TrainStepMetrics download_metrics(
@@ -375,6 +392,10 @@ public:
 
     [[nodiscard]] CublasLtContext& cublas() noexcept {
         return cublas_;
+    }
+
+    [[nodiscard]] CublasLtContext& cublas_aux() noexcept {
+        return cublas_aux_;
     }
 
 private:
@@ -409,7 +430,8 @@ private:
         int batch,
         int cand_rows,
         const PpoConfig& ppo_cfg,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool zero_grads = true
     );
 
     void forward_fp32_impl(
@@ -447,6 +469,7 @@ private:
     );
 
     CublasLtContext cublas_;
+    CublasLtContext cublas_aux_;
     bool use_fp8_ = false;
     cudaStream_t aux_stream_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr;
@@ -486,6 +509,15 @@ public:
         double clip_fraction = 0.0;
         double elapsed_ms = 0.0;
         double dec_per_sec = 0.0;
+        float last_grad_norm = 0.0f;
+        double grad_norm_mean = 0.0;
+        double grad_norm_max = 0.0;
+        double grad_clip_frac = 0.0;
+        double grad_norm_enc_mean = 0.0;
+        double grad_norm_actor_mean = 0.0;
+        double grad_norm_critic_mean = 0.0;
+        double first_mb_kl = 0.0;
+        std::uint32_t opt_step = 0U;
     };
 
     // Run one full epoch over total_decisions items, shuffled by the host permutation
@@ -518,9 +550,47 @@ private:
     static constexpr int kTiers = 3;
     static constexpr int kArchiveSlots = 2;
 
+    struct EpochSummaryBuf {
+        float metrics6[6]{};
+        float
+            grad_stats7[7]{};  // [sum_norm, max_norm, clip_hits, finite_steps, enc, actor, critic]
+        float first_mb_kl2[2]{};  // [kl_sum, actor_rows]
+        float last_sum_sq = 0.0f;
+        std::uint32_t nonfinite = 0U;
+        std::uint32_t opt_step = 0U;
+        std::uint64_t actor_rows = 0U;
+    };
+
+    struct EpochPinnedHost {
+        EpochSummaryBuf summary{};
+        float opt_dyn_full[3]{};  // [lr, min_lr, grad_scale]
+        std::uint32_t total_decisions = 0U;
+        float opt_dyn_tail[3]{};
+        std::uint32_t pad = 0U;
+    };
+
     struct ArchiveGraphSlot {
         std::array<cudaGraphExec_t, kTiers> graphs{nullptr, nullptr, nullptr};
-        const void* cap_archive = nullptr;
+        std::array<cudaGraphExec_t, kTiers> acc_graphs{nullptr, nullptr, nullptr};
+        cudaGraphExec_t opt_graph = nullptr;
+        kernels::ArchiveGatherSrc cap_arch{};
+        std::uint32_t cap_warmup = 0U;
+        std::uint32_t cap_total_steps = 0U;
+        int cap_grad_accum = 1;
+        bool cap_bc = false;
+        bool cap_run_critic = false;
+        bool cap_critic_only = false;
+        bool cap_chord = false;
+        bool cap_has_adv = false;
+        float cap_lambda = 0.0F;
+        float cap_clip = 0.2f;
+        float cap_value_coef = 0.5f;
+        float cap_entropy_coef = 0.01f;
+        float cap_beta1 = 0.9f;
+        float cap_beta2 = 0.999f;
+        float cap_eps = 1e-8f;
+        float cap_weight_decay = 1e-2f;
+        float cap_max_grad_norm = 1.0f;
     };
 
     ModelConfig cfg_;
@@ -530,11 +600,19 @@ private:
     PolicyTrainWorkspace ws_;
     GpuArena mb_arena_;
 
+    std::byte* d_epoch_zero_base_ = nullptr;
+    std::size_t epoch_zero_bytes_ = 0U;
     std::uint32_t* d_mb_cursor_ =
         nullptr;  // 1 u32 incremented in-graph (zero inter-graph D2D copy!)
     kernels::MinibatchDst mb_dst_{};
     float* d_epoch_metrics6_ = nullptr;
+    float* d_epoch_grad_stats_ = nullptr;
+    float* d_epoch_first_mb_ = nullptr;
     std::uint64_t* d_epoch_actor_rows_ = nullptr;
+    float* d_opt_dyn_ = nullptr;  // Contiguous [lr, min_lr, grad_scale] + d_total_decisions_
+    std::uint32_t* d_total_decisions_ = nullptr;
+    EpochSummaryBuf* d_epoch_summary_ = nullptr;
+    EpochPinnedHost* h_pinned_ = nullptr;
 
     std::uint32_t* d_perm_ = nullptr;
     std::size_t d_perm_cap_ = 0U;
@@ -543,20 +621,12 @@ private:
     std::array<ArchiveGraphSlot, kArchiveSlots> graph_slots_{};
     int next_evict_slot_ = 0;
     const void* cap_params_ = nullptr;
+    const void* cap_optim_grad_ = nullptr;
+    const void* cap_optim_m_ = nullptr;
+    const void* cap_optim_v_ = nullptr;
+    const void* cap_trainer_ = nullptr;
     const void* cap_perm_ = nullptr;
-    float cap_lr_ = -1.0f;
-    float cap_min_lr_ = 0.0f;
-    std::uint32_t cap_warmup_ = 0U;
-    std::uint32_t cap_total_steps_ = 0U;
-    bool cap_bc_ = false;
-    bool cap_run_critic_ = false;
-    bool cap_critic_only_ = false;
-    bool cap_chord_ = false;
     bool cap_fp8_ = false;
-    bool cap_has_adv_ = false;
-    bool cap_has_aw_ = false;
-    bool cap_has_cw_ = false;
-    float cap_lambda_ = 0.0F;
 };
 
 }  // namespace hydra3

@@ -93,6 +93,10 @@ public:
         return padded_numel_;
     }
 
+    [[nodiscard]] std::size_t actor_param_offset() const noexcept {
+        return specs_[static_cast<std::size_t>(ids_.desc_kind)].offset_elems;
+    }
+
     [[nodiscard]] std::size_t critic_param_offset() const noexcept {
         return specs_[static_cast<std::size_t>(ids_.critic_ln_w)].offset_elems;
     }
@@ -258,6 +262,7 @@ public:
     // FP8 scratch and delayed-scaling state for fast Blackwell E4M3 rollout inference.
     std::uint8_t* fp8_a = nullptr;  // [max(B*39*D, B*34*D)]
     kernels::Fp8DelayedScaleState fp8_scales{};
+    float* fp8_chunk_amax = nullptr;  // [1] scratch for multi-chunk cuBLAS AMAX_D folding
 
     // Contiguous hot working set [x_a .. qkv] for hardware L2 persistence pinning.
     void* l2_persist_base = nullptr;
@@ -364,6 +369,9 @@ private:
     bool use_fp8_ = false;
 };
 
+// Clear any active device-wide persisting L2 cache window so subsequent phases get full L2.
+void reset_persisting_l2_cache() noexcept;
+
 // Fixed-address per-turn staging buffer and multi-tier CUDA Graphs for self-play
 // collection.
 class GraphedRolloutCollector {
@@ -420,10 +428,20 @@ private:
     float* turn_old_value_ = nullptr;
     std::uint32_t* d_step_counter_ = nullptr;
     std::uint64_t* d_rng_seed_ = nullptr;
+    float* d_ppo_lambda_ = nullptr;
 
-    // Cached tiered graphs keyed by (batch_ptr, params_base, archive_tokens, greedy).
-    // The RNG seed lives in device memory at d_rng_seed_, so changing the seed never
-    // forces the graphs to be recaptured.
+    struct PinnedScalars {
+        std::uint64_t rng_seed = 0U;
+        float ppo_lambda = 12.0F;
+        std::uint32_t active = 0U;
+        std::uint32_t ep_dec = 0U;
+        std::uint32_t ep_act = 0U;
+    };
+
+    PinnedScalars* h_scalars_ = nullptr;
+
+    // Cached tiered graphs keyed by (batch_ptr, params_base, archive_tokens, greedy, fp8).
+    // RNG seed and ppo_lambda live in device memory, so changing them never recaptures graphs.
     cudaGraphExec_t graph_exec_[kGraphTiers]{};
     int tier_games_[kGraphTiers]{};
     int tier_acts_[kGraphTiers]{};
@@ -432,7 +450,6 @@ private:
     const void* cap_archive_ = nullptr;
     bool cap_greedy_ = false;
     bool cap_fp8_ = false;
-    float cap_lambda_ = 0.0F;
 };
 
 }  // namespace hydra3

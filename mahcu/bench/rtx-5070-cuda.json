@@ -1635,6 +1635,153 @@
         "engine_parity": "OK: 7 checkpoints reproduce the pinned trace (23 turns)",
         "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, hydra3_parity_test --mode v7, hydra3_gtest_v7_rl)"
       }
+    },
+    "hydra3_v7_24m_fp8_stage2_ppo_sol": {
+      "config": {
+        "width": 512,
+        "depth": 8,
+        "heads": 8,
+        "ff": 1408,
+        "scorer": "edit",
+        "gated_attn": true,
+        "attn_res": true,
+        "critic_classes": 4,
+        "parameters": 24007749,
+        "precision": "fp8",
+        "games": 1024,
+        "minibatch": 512,
+        "grad_accum": 2,
+        "device": "NVIDIA GeForce RTX 5070 (sm_120a, CUDA 13.5)",
+        "lact_clocks": "GDDR7 +6000 (17001 MHz, verified 740.12 GB/s copy BW, 0 bit errors), core +400, 300W"
+      },
+      "progression_gen1": {
+        "baseline_512_512_1": {
+          "wall_dec_per_s": 5756,
+          "learner_dec_per_s": 15478,
+          "total_ms": 46722.9,
+          "sp_rollout_ms": 4744.0,
+          "league_rollout_ms": 2451.8,
+          "anchor_kl_ms": 4494.3,
+          "ppo_learn_ms": 34218.0,
+          "chord_ms": 532.2,
+          "anchor_kl": 0.000221,
+          "peak_fb_mib": 7643,
+          "avg_sm_pct": 88.8,
+          "avg_pwr_w": 251
+        },
+        "stage2c3_best_512_256_4": {
+          "wall_dec_per_s": 6388,
+          "learner_dec_per_s": 18109
+        },
+        "wave_a_1024_512_2": {
+          "wall_dec_per_s": 7435,
+          "learner_dec_per_s": 20798,
+          "total_ms": 73664.5,
+          "sp_rollout_ms": 8807.5,
+          "league_rollout_ms": 4052.6,
+          "anchor_kl_ms": 8080.4,
+          "ppo_learn_ms": 52271.0,
+          "chord_ms": 397.8,
+          "anchor_kl": 0.000313,
+          "peak_fb_mib": 8019,
+          "avg_sm_pct": 97.5,
+          "avg_pwr_w": 291
+        },
+        "wave_b_fix_1024_512_2": {
+          "wall_dec_per_s": 8620,
+          "learner_dec_per_s": 23578,
+          "total_ms": 62622.8,
+          "sp_rollout_ms": 7196.6,
+          "league_rollout_ms": 2911.8,
+          "anchor_kl_ms": 6673.4,
+          "ppo_learn_ms": 45429.5,
+          "chord_ms": 360.6,
+          "anchor_kl": 0.000563,
+          "peak_fb_mib": 7934,
+          "avg_sm_pct": 95.2,
+          "avg_pwr_w": 286
+        },
+        "wave_c_pre_step3_1024_512_2": {
+          "wall_dec_per_s": 8786,
+          "learner_dec_per_s": 23966,
+          "total_ms": 61323.8,
+          "sp_rollout_ms": 7161.2,
+          "league_rollout_ms": 2535.2,
+          "anchor_kl_ms": 6619.3,
+          "ppo_learn_ms": 44607.3,
+          "chord_ms": 355.4,
+          "anchor_kl": 0.000595,
+          "peak_fb_mib": 7957,
+          "avg_sm_pct": 94.7,
+          "avg_pwr_w": 285
+        },
+        "final_post_step3_1024_512_2": {
+          "wall_dec_per_s": 8771,
+          "learner_dec_per_s": 24024,
+          "total_ms": 61384.6,
+          "sp_rollout_ms": 7183.5,
+          "league_rollout_ms": 2687.1,
+          "anchor_kl_ms": 6646.1,
+          "ppo_learn_ms": 44466.1,
+          "chord_ms": 355.0,
+          "anchor_kl": 0.000461,
+          "chord_ce": 0.4860,
+          "nonfinite_skips": 0,
+          "peak_fb_mib": 7878,
+          "avg_sm_pct": 94.5,
+          "avg_pwr_w": 284,
+          "temp_c": 66
+        }
+      },
+      "nsys_3gen_timeline_comparison": {
+        "before_baseline": {
+          "total_wall_ms": 165469.14,
+          "kernel_busy_pct": 96.61,
+          "gpu_any_busy_pct": 97.25,
+          "steady_75pct_busy_pct": 98.62,
+          "max_steady_idle_gap_ms": 118.041
+        },
+        "after_final_opt": {
+          "total_wall_ms": 153417.04,
+          "kernel_busy_pct": 97.91,
+          "gpu_any_busy_pct": 98.00,
+          "steady_75pct_busy_pct": 99.26,
+          "max_steady_idle_gap_ms": 49.832
+        }
+      },
+      "evaluated_and_rejected": {
+        "part_a_run_scorer_fp8": "Dropped: FP8 scorer MLPs failed [BWD BC] parity (serial zero-sum head), and fwd-only scorer FP8 increased anchor_kl_abs_mean by +22% with lower wall throughput (8676 vs 8786 dec/s at 1024/512/2)."
+      },
+      "kernel_resource_usage_sm120a_stage2_sol": {
+        "cuobjdump_total_functions_checked": 1008,
+        "cuobjdump_spills_or_local": 0,
+        "mxfp8_ffn_ws288_fwd_kernel_false": {"reg": 157, "stack": 0, "static_shared_bytes": 1024},
+        "mxfp8_ffn_ws288_fwd_kernel_true": {"reg": 159, "stack": 0, "static_shared_bytes": 1024},
+        "mxfp8_ffn_ws288_ff2_dx_kernel": {"reg": 157, "stack": 0, "static_shared_bytes": 1024},
+        "attn_fwd_qkv_fp8_d64_h8_kernel": {"reg": 40, "stack": 0, "static_shared_bytes": 7168},
+        "attn_bwd_qkv_fp8_g1_kernel_d64_h8_acc": {"reg": 80, "stack": 0, "static_shared_bytes": 12672},
+        "add_ln_fwd_bf16_to_fp8_w_kernel_w512": {"reg": 40, "stack": 0, "static_shared_bytes": 0},
+        "ln_bwd_bf16_w_kernel_w512_fp8": {"reg": 121, "stack": 0, "static_shared_bytes": 9488},
+        "block_attnres_delta_fwd_ln_bf16_w512_k5": {"reg": 80, "stack": 0, "static_shared_bytes": 5336},
+        "ln_bwd_attnres_bwd_bf16_w512_k5_fp8": {"reg": 79, "stack": 0, "static_shared_bytes": 10788},
+        "g1_gate_proj_dw_bf16_vec4_kernel_h8_g1": {"reg": 168, "stack": 0, "static_shared_bytes": 9472},
+        "adamw_vec4_kernel": {"reg": 38, "stack": 0, "static_shared_bytes": 1040},
+        "fold_fp8_chunk_amax_kernel": {"reg": 8, "stack": 0, "static_shared_bytes": 0},
+        "quantize_nvfp4_weights_batch_kernel": {"reg": 39, "stack": 0, "static_shared_bytes": 0},
+        "quantize_bf16_to_nvfp4_swizzled_kernel": {"reg": 39, "stack": 0, "static_shared_bytes": 0},
+        "gelu_bf16_to_fp8_delayed_vec16_kernel": {"reg": 40, "stack": 0, "static_shared_bytes": 0},
+        "reduce_fp8_weight_amax_kernel": {"reg": 39, "stack": 0, "static_shared_bytes": 1056}
+      },
+      "verification_gates": {
+        "test_fast_ctest": "67/67 passed in 4.28s (includes hydra3_code_hygiene <=900L, all zero_spill tests, parity, RL)",
+        "cuobjdump_sm120a": "1008/1008 functions STACK:0 LOCAL:0",
+        "warnings": "0 host and CUDA warnings (-Werror)",
+        "hydra3_cppcheck": "0 findings",
+        "hydra3_clang_tidy": "0 diagnostics (13/13 files)",
+        "cppcheck": "0 findings",
+        "engine_parity": "OK: 7 checkpoints reproduce the pinned trace (23 turns)",
+        "compute_sanitizer_memcheck": "0 errors (mahcu_cuda_parity, hydra3_gtest_v7_rl, hydra3_gtest_mxfp8, hydra3_parity_test --mode v7, check_wavec_kl_nvfp4)"
+      }
     }
   }
 }

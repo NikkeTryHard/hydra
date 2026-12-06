@@ -73,6 +73,7 @@ constexpr u8 kKeptDrawnRed = 1U << 3U;
 constexpr u8 kKeptKanDeclared = 1U << 4U;
 constexpr u8 kKeptOfferedDrawn = 1U << 5U;
 constexpr u8 kKeptRoundStart = 1U << 6U;
+constexpr u8 kKeptPublicView = 1U << 7U;
 
 struct KeptState {
     u64 top32_33[2][4];
@@ -296,6 +297,7 @@ __device__ __forceinline__ u64 pick_top4(int i, u64 t0, u64 t1, u64 t2, u64 t3) 
 // with no read-modify-write and no race. When half is 0 it writes columns 0..28
 // (header, dora indicators, and copy records 0 and 1); when half is 1 it writes
 // columns 29..47 (copy records 2 and 3 plus the reserved feature column).
+template <bool kUseSideband>
 __device__ __forceinline__ void encode_tile_row_half(
     const KeptState& k,
     int face,
@@ -309,11 +311,12 @@ __device__ __forceinline__ void encode_tile_row_half(
     u16* row
 ) {
     using namespace token_wire_detail;
+    const bool priv = !kUseSideband || ((k.flags & kKeptPublicView) == 0U);
     const int actor = static_cast<int>(k.cur);
-    const int hand_count = kept_hand_count(k, face);
-    const bool own_red = is_five_face(face) && k.red[face / 9] > 0U;
+    const int hand_count = priv ? kept_hand_count(k, face) : 0;
+    const bool own_red = priv && is_five_face(face) && k.red[face / 9] > 0U;
     const bool is_drawn_face =
-        ((k.flags & kKeptDrawnPresent) != 0U) && (static_cast<int>(k.drawn_face) == face);
+        priv && ((k.flags & kKeptDrawnPresent) != 0U) && (static_cast<int>(k.drawn_face) == face);
     const bool drawn_red = (k.flags & kKeptDrawnRed) != 0U;
     const int held = hand_count < 4 ? hand_count : 4;
 
@@ -402,6 +405,7 @@ __device__ __forceinline__ void encode_tile_row_half(
 // Single-lane fallback: encoded rows 32..33 (faces 32..33) in Phase 2b, where
 // one lane owns the whole row and there is no partner to split the columns
 // with.
+template <bool kUseSideband>
 __device__ __forceinline__ void encode_tile_row(
     const KeptState& k,
     int face,
@@ -413,8 +417,8 @@ __device__ __forceinline__ void encode_tile_row(
     u64 t3,
     u16* row
 ) {
-    encode_tile_row_half(k, face, pub_cnt, pub_red, t0, t1, t2, t3, 0, row);
-    encode_tile_row_half(k, face, pub_cnt, pub_red, t0, t1, t2, t3, 1, row);
+    encode_tile_row_half<kUseSideband>(k, face, pub_cnt, pub_red, t0, t1, t2, t3, 0, row);
+    encode_tile_row_half<kUseSideband>(k, face, pub_cnt, pub_red, t0, t1, t2, t3, 1, row);
 }
 
 __device__ __forceinline__ int compute_seat_rank(const KeptState& k, int seat) {
@@ -430,14 +434,17 @@ __device__ __forceinline__ int compute_seat_rank(const KeptState& k, int seat) {
     return 1 + better;
 }
 
+template <bool kUseSideband>
 __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative, u16* row) {
+    const bool public_view = kUseSideband && ((k.flags & kKeptPublicView) != 0U);
     const int actor = static_cast<int>(k.cur);
     const int seat = (actor + relative) & 3;
     const u32 su = static_cast<u32>(seat);
     const u32 au = static_cast<u32>(actor);
     const int round_wind = static_cast<int>(k.round) / 4;
     const int dealer = static_cast<int>(k.dealer);
-    const bool furiten = (((k.flags0 >> (16U + au)) | (k.flags0 >> (20U + au))) & 1U) != 0U;
+    const bool furiten =
+        !public_view && ((((k.flags0 >> (16U + au)) | (k.flags0 >> (20U + au))) & 1U) != 0U);
     const bool actor_riichi = ((k.flags0 >> au) & 1U) != 0U;
     const int furiten_ordinal = furiten ? (actor_riichi ? 2 : 1) : 0;
     const bool seat_riichi = ((k.flags0 >> su) & 1U) != 0U;
@@ -469,9 +476,9 @@ __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative
     row[15] = relative == 0 ? f32_to_bf16(static_cast<float>(furiten_ordinal) * kInvThree) : 0U;
     const bool is_self = relative == 0;
     const bool can_tsumo =
-        is_self && ((k.flags & kKeptActive) != 0U) && kept_legal(k, kActionTsumo);
+        !public_view && is_self && ((k.flags & kKeptActive) != 0U) && kept_legal(k, kActionTsumo);
     const bool can_riichi =
-        is_self && ((k.flags & kKeptActive) != 0U) && kept_legal(k, kActionRiichi);
+        !public_view && is_self && ((k.flags & kKeptActive) != 0U) && kept_legal(k, kActionRiichi);
     row[16] = f32_to_bf16(can_tsumo ? 1.0F : 0.0F);
     row[17] = f32_to_bf16(can_riichi ? 1.0F : 0.0F);
     row[18] = f32_to_bf16(static_cast<float>((dealer - seat) & 3) * kInvThree);
@@ -486,7 +493,9 @@ __device__ __forceinline__ void encode_seat_row(const KeptState& k, int relative
     }
 }
 
+template <bool kUseSideband>
 __device__ __forceinline__ void encode_match_row(const KeptState& k, u16* row) {
+    const bool public_view = kUseSideband && ((k.flags & kKeptPublicView) != 0U);
     const int actor = static_cast<int>(k.cur);
     const int round_index = static_cast<int>(k.round);
     const int round_wind = round_index / 4;
@@ -497,7 +506,7 @@ __device__ __forceinline__ void encode_match_row(const KeptState& k, u16* row) {
         static_cast<int>(k.n_kan[2]) + static_cast<int>(k.n_kan[3]);
     int phase = 0;
     if ((k.flags & kKeptActive) != 0U) {
-        if (((k.flags & kKeptDiscardNode) != 0U) || kept_legal(k, kActionTsumo)) {
+        if (((k.flags & kKeptDiscardNode) != 0U) || (!public_view && kept_legal(k, kActionTsumo))) {
             phase = 1;
         } else if ((k.flags & kKeptKanDeclared) != 0U) {
             phase = 3;
@@ -748,16 +757,19 @@ __device__ __forceinline__ int4 encode_descriptor_quad(const KeptState& k, int a
     return make_int4(removal_red1, 0, 0, claim_intent);
 }
 
-template <typename Loader, bool kCompactArchive = false>
+template <typename Loader, bool kCompactArchive = false, bool kUseSideband = false>
 // Five blocks per SM (40 warps, 83.3% occupancy) caps the register file at
 // 65,536 / (5 x 256) = 51.2 registers per thread, which is 48 or fewer after
 // allocation granularity. Static shared memory already fits: 91,520 of 102,400
-// bytes.
-__global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
+// bytes. The cold AoS StateViewLoader+Sideband fallback uses 4 blocks/SM on
+// sm_90a so every instantiation remains strictly STACK: 0 on both architectures.
+__global__
+__launch_bounds__(kPacketBlockThreads, (std::is_same_v<Loader, fast::StateViewLoader> && kUseSideband) ? 4 : 5) void packet_warp_kernel(
     Loader loader,
     std::uint16_t* MAHCU_RESTRICT out_tokens,
     std::int32_t* MAHCU_RESTRICT out_descriptors,
     CompactArchiveViews archive,
+    MahcuV8Sideband sideband,
     int games
 ) {
     using namespace token_wire_detail;
@@ -1399,6 +1411,11 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                 kflags |= kKeptRoundStart;
             }
         }
+        if constexpr (kUseSideband) {
+            if (sideband.public_view_mask_g != nullptr && sideband.public_view_mask_g[game] != 0U) {
+                kflags |= kKeptPublicView;
+            }
+        }
         ws.kept.flags = kflags;
     }
     __syncwarp();
@@ -1629,7 +1646,10 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                     const u8 rdecl =
                         (((ws.kept.flags0 >> static_cast<u32>(4 + ws.kept.cur)) & 1U) != 0U) ? 2U
                                                                                              : 0U;
-                    archive.step_flags[dec_idx] = static_cast<u8>(rstart | rdecl);
+                    const u32 r_any = (ws.kept.flags0 | (ws.kept.flags0 >> 4U)) & 0xFU;
+                    const u8 opp_r =
+                        ((r_any & ~(1U << static_cast<u32>(ws.kept.cur))) != 0U) ? 4U : 0U;
+                    archive.step_flags[dec_idx] = static_cast<u8>(rstart | rdecl | opp_r);
                 }
             }
         }
@@ -1656,7 +1676,7 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
         const u64 r_t1 = __shfl_sync(fast::kFullWarp, top1, src_lane);
         const u64 r_t2 = __shfl_sync(fast::kFullWarp, top2, src_lane);
         const u64 r_t3 = __shfl_sync(fast::kFullWarp, top3, src_lane);
-        encode_tile_row_half(
+        encode_tile_row_half<kUseSideband>(
             ws.kept,
             src_lane,
             r_pub_cnt,
@@ -1689,7 +1709,7 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
     if (lane < 7) {
         auto* row_u16 = reinterpret_cast<u16*>(ws.buf.p2.tok_u32[lane]);
         if (lane < 2) {
-            encode_tile_row(
+            encode_tile_row<kUseSideband>(
                 ws.kept,
                 32 + lane,
                 static_cast<int>(ws.kept.pub_cnt32_33[lane]),
@@ -1701,12 +1721,50 @@ __global__ __launch_bounds__(kPacketBlockThreads, 5) void packet_warp_kernel(
                 row_u16
             );
         } else if (lane < 6) {
-            encode_seat_row(ws.kept, lane - 2, row_u16);
+            encode_seat_row<kUseSideband>(ws.kept, lane - 2, row_u16);
         } else {
-            encode_match_row(ws.kept, row_u16);
+            encode_match_row<kUseSideband>(ws.kept, row_u16);
         }
     }
     __syncwarp();
+
+    if constexpr (kUseSideband) {
+        if (sideband.seat_ext_g_4x27 != nullptr && lane < 27) {
+            const float* base_ext = sideband.seat_ext_g_4x27 +
+                static_cast<std::size_t>(game) * static_cast<std::size_t>(kPlayers * 27);
+#pragma unroll 1
+            for (int rel = 0; rel < kPlayers; ++rel) {
+                reinterpret_cast<u16*>(ws.buf.p2.tok_u32[2 + rel])[21 + lane] =
+                    f32_to_bf16(base_ext[rel * 27 + lane]);
+            }
+        }
+        auto* match_u16 = reinterpret_cast<u16*>(ws.buf.p2.tok_u32[6]);
+        const int rgame = sideband.rule_vec_broadcast ? 0 : game;
+        if (lane < kRuleVector12Width && sideband.rule_vec_g_12 != nullptr) {
+            match_u16[16 + lane] =
+                f32_to_bf16(sideband.rule_vec_g_12
+                                [static_cast<std::size_t>(rgame) *
+                                     static_cast<std::size_t>(kRuleVector12Width) +
+                                 static_cast<std::size_t>(lane)]);
+        }
+        if (lane < 8 && sideband.phase_vec_g_8 != nullptr) {
+            match_u16[28 + lane] = f32_to_bf16(
+                sideband.phase_vec_g_8
+                    [static_cast<std::size_t>(game) * 8U + static_cast<std::size_t>(lane)]
+            );
+        }
+        if (lane == 0 && ((ws.kept.flags & kKeptPublicView) != 0U)) {
+            match_u16[36] = f32_to_bf16(1.0F);
+        }
+        if (lane < kRuleVectorExt5Width && sideband.rule_ext_g_5 != nullptr) {
+            match_u16[37 + lane] =
+                f32_to_bf16(sideband.rule_ext_g_5
+                                [static_cast<std::size_t>(rgame) *
+                                     static_cast<std::size_t>(kRuleVectorExt5Width) +
+                                 static_cast<std::size_t>(lane)]);
+        }
+        __syncwarp();
+    }
 
     for (int i = lane; i < 42; i += 32) {
         const int row = i / 6;
@@ -1890,7 +1948,7 @@ void launch_packet_state(
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            packet_warp_kernel<fast::StateViewLoader, false>,
+            packet_warp_kernel<fast::StateViewLoader, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1899,13 +1957,49 @@ void launch_packet_state(
     const unsigned int blocks =
         (static_cast<unsigned int>(games) + static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
-    packet_warp_kernel<fast::StateViewLoader, false><<<blocks, kPacketBlockThreads, 0, stream>>>(
-        fast::StateViewLoader{states},
-        tokens,
-        descriptors,
-        CompactArchiveViews{},
-        games
-    );
+    packet_warp_kernel<fast::StateViewLoader, false, false>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::StateViewLoader{states},
+            tokens,
+            descriptors,
+            CompactArchiveViews{},
+            MahcuV8Sideband{},
+            games
+        );
+}
+
+void launch_packet_state_v8(
+    const State* states,
+    std::uint16_t* tokens,
+    std::int32_t* descriptors,
+    MahcuV8Sideband sideband,
+    int games,
+    cudaStream_t stream
+) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(
+            packet_warp_kernel<fast::StateViewLoader, false, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        configured = true;
+    }
+    const unsigned int blocks =
+        (static_cast<unsigned int>(games) + static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kPacketWarpsPerBlock);
+    if (blocks == 0U) {
+        return;
+    }
+    packet_warp_kernel<fast::StateViewLoader, false, true>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::StateViewLoader{states},
+            tokens,
+            descriptors,
+            CompactArchiveViews{},
+            sideband,
+            games
+        );
 }
 
 void launch_packet_fast(
@@ -1917,7 +2011,7 @@ void launch_packet_fast(
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            packet_warp_kernel<fast::FastViewLoader, false>,
+            packet_warp_kernel<fast::FastViewLoader, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1926,24 +2020,28 @@ void launch_packet_fast(
     const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
                                  static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
-    packet_warp_kernel<fast::FastViewLoader, false><<<blocks, kPacketBlockThreads, 0, stream>>>(
-        fast::FastViewLoader{batch},
-        tokens,
-        descriptors,
-        CompactArchiveViews{},
-        batch.games
-    );
+    packet_warp_kernel<fast::FastViewLoader, false, false>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch},
+            tokens,
+            descriptors,
+            CompactArchiveViews{},
+            MahcuV8Sideband{},
+            batch.games
+        );
 }
 
-void launch_packet_compact_fast(
+void launch_packet_fast_v8(
     fast::DeviceBatch batch,
-    CompactArchiveViews archive,
+    std::uint16_t* tokens,
+    std::int32_t* descriptors,
+    MahcuV8Sideband sideband,
     cudaStream_t stream
 ) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            packet_warp_kernel<fast::FastViewLoader, true>,
+            packet_warp_kernel<fast::FastViewLoader, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1955,13 +2053,78 @@ void launch_packet_compact_fast(
     if (blocks == 0U) {
         return;
     }
-    packet_warp_kernel<fast::FastViewLoader, true><<<blocks, kPacketBlockThreads, 0, stream>>>(
-        fast::FastViewLoader{batch},
-        nullptr,
-        nullptr,
-        archive,
-        batch.games
-    );
+    packet_warp_kernel<fast::FastViewLoader, false, true>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch},
+            tokens,
+            descriptors,
+            CompactArchiveViews{},
+            sideband,
+            batch.games
+        );
+}
+
+void launch_packet_compact_fast(
+    fast::DeviceBatch batch,
+    CompactArchiveViews archive,
+    cudaStream_t stream
+) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(
+            packet_warp_kernel<fast::FastViewLoader, true, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        configured = true;
+    }
+    const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
+                                 static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kPacketWarpsPerBlock);
+    if (blocks == 0U) {
+        return;
+    }
+    packet_warp_kernel<fast::FastViewLoader, true, false>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch},
+            nullptr,
+            nullptr,
+            archive,
+            MahcuV8Sideband{},
+            batch.games
+        );
+}
+
+void launch_packet_compact_fast_v8(
+    fast::DeviceBatch batch,
+    CompactArchiveViews archive,
+    MahcuV8Sideband sideband,
+    cudaStream_t stream
+) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(
+            packet_warp_kernel<fast::FastViewLoader, true, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        configured = true;
+    }
+    const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
+                                 static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kPacketWarpsPerBlock);
+    if (blocks == 0U) {
+        return;
+    }
+    packet_warp_kernel<fast::FastViewLoader, true, true>
+        <<<blocks, kPacketBlockThreads, 0, stream>>>(
+            fast::FastViewLoader{batch},
+            nullptr,
+            nullptr,
+            archive,
+            sideband,
+            batch.games
+        );
 }
 
 void launch_self_play_packet(

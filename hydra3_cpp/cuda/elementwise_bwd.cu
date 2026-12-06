@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
@@ -169,6 +170,32 @@ __global__ __launch_bounds__(128) void dgelu_bgrad_bf16_vec4_kernel(
     }
 }
 
+__device__ __forceinline__ Bf16x4 load_bf16x4_cs(const __nv_bfloat16* ptr) {
+    uint2 raw;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(ptr));
+    Bf16x4 out;
+    out.lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+    out.hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+    return out;
+}
+
+__device__ __forceinline__ void store_fp8x4_e5m2_cg(
+    std::uint8_t* dst,
+    float inv_scale,
+    float a0,
+    float a1,
+    float a2,
+    float a3
+) {
+    const __nv_fp8x2_e5m2 p0(make_float2(a0 * inv_scale, a1 * inv_scale));
+    const __nv_fp8x2_e5m2 p1(make_float2(a2 * inv_scale, a3 * inv_scale));
+    const std::uint32_t packed =
+        static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
+    asm("st.global.cg.b32 [%0], %1;" : : "l"(dst), "r"(packed));
+}
+
+// Coalesced full-warp 8B dy + streaming BF16 pre_gelu -> fast tanh dGELU
+// -> 4B FP8 E5M2 output + SMEM-reduced bias gradient and single-CTA amax.
 __global__ __launch_bounds__(128) void dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel(
     const __nv_bfloat16* __restrict__ dy,
     const __nv_bfloat16* __restrict__ pre_gelu,
@@ -179,23 +206,25 @@ __global__ __launch_bounds__(128) void dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel(
     int rows,
     int width
 ) {
-    constexpr int kRowsPerWarp = 16;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int col_base = static_cast<int>(blockIdx.y) * 128;
     const int col = col_base + lane * 4;
-    const int r0 = static_cast<int>(blockIdx.x) * (4 * kRowsPerWarp) + warp * kRowsPerWarp;
-    const int r_end = (r0 + kRowsPerWarp < rows) ? (r0 + kRowsPerWarp) : rows;
     const float inv_scale = *d_inv_scale;
+
+    __shared__ float sb[4][128];
+    __shared__ float s_max[4];
 
     float ab0 = 0.0f, ab1 = 0.0f, ab2 = 0.0f, ab3 = 0.0f;
     float local_max = 0.0f;
+    const int stride_rows = static_cast<int>(gridDim.x) * 4;
     if (col < width) {
-        for (int r = r0; r < r_end; ++r) {
+        for (int r = static_cast<int>(blockIdx.x) * 4 + warp; r < rows; r += stride_rows) {
             const std::size_t off = static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
                 static_cast<std::size_t>(col);
-            const Bf16x4 yv = load_bf16x4(dy + off);
-            const Bf16x4 zv = load_bf16x4(pre_gelu + off);
+            const Bf16x4 yv = load_bf16x4_cs(dy + off);
+            const Bf16x4 zv = load_bf16x4_cs(pre_gelu + off);
             const float2 y01 = __bfloat1622float2(yv.lo);
             const float2 y23 = __bfloat1622float2(yv.hi);
             const float2 z01 = __bfloat1622float2(zv.lo);
@@ -206,7 +235,7 @@ __global__ __launch_bounds__(128) void dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel(
             const float g3 = y23.y * fast_dgelu_bf16_f32(z23.y);
             local_max =
                 fmaxf(local_max, fmaxf(fmaxf(fabsf(g0), fabsf(g1)), fmaxf(fabsf(g2), fabsf(g3))));
-            store_fp8x4_e5m2(dz_fp8 + off, inv_scale, g0, g1, g2, g3);
+            store_fp8x4_e5m2_cg(dz_fp8 + off, inv_scale, g0, g1, g2, g3);
             ab0 += g0;
             ab1 += g1;
             ab2 += g2;
@@ -214,31 +243,35 @@ __global__ __launch_bounds__(128) void dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel(
         }
     }
     if (dbias_f32 != nullptr) {
-        __shared__ float sb[4][128];
         sb[warp][lane * 4 + 0] = ab0;
         sb[warp][lane * 4 + 1] = ab1;
         sb[warp][lane * 4 + 2] = ab2;
         sb[warp][lane * 4 + 3] = ab3;
-        __syncthreads();
-        const int tid = static_cast<int>(threadIdx.x);
-        if (col_base + tid < width) {
-            atomicAdd(
-                &dbias_f32[col_base + tid],
-                sb[0][tid] + sb[1][tid] + sb[2][tid] + sb[3][tid]
-            );
-        }
     }
     local_max = warp_max_ln(local_max);
-    if (lane == 0 && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
+    if (lane == 0) {
+        s_max[warp] = local_max;
+    }
+    __syncthreads();
+    if (dbias_f32 != nullptr && col_base + tid < width) {
+        const float sum = sb[0][tid] + sb[1][tid] + sb[2][tid] + sb[3][tid];
+        if (sum != 0.0f) {
+            atomicAdd(&dbias_f32[col_base + tid], sum);
+        }
+    }
+    if (tid == 0 && d_amax_cur != nullptr) {
+        const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        if (isfinite(cta_max)) {
+            const std::uint32_t u = __float_as_uint(cta_max);
+            if (u > *d_amax_cur) {
+                atomicMax(d_amax_cur, u);
+            }
         }
     }
 }
 
-// Vectorized 16B dy + 8B streaming int8 pre_gelu -> 256-entry exact-erf SMEM LUT
-// -> 8B FP8 E5M2 output + bias gradient. Zero transcendentals in the hot loop.
+// Coalesced full-warp 8B dy + streaming int8 pre_gelu -> L1-cached exact-erf LUT
+// -> 4B FP8 E5M2 output + SMEM-reduced bias gradient and single-CTA amax.
 __global__ __launch_bounds__(128) void dgelu_bgrad_i8_to_fp8_e5m2_vec8_kernel(
     const __nv_bfloat16* __restrict__ dy,
     const std::int8_t* __restrict__ pre_gelu_i8,
@@ -250,78 +283,68 @@ __global__ __launch_bounds__(128) void dgelu_bgrad_i8_to_fp8_e5m2_vec8_kernel(
     int width
 ) {
     const int tid = static_cast<int>(threadIdx.x);
-    const int hw = tid >> 4;  // 0..7 half-warps per CTA
-    const int hlane = tid & 15;  // 16 threads * 8 cols = 128 cols
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int col_base = static_cast<int>(blockIdx.y) * 128;
-    const int col = col_base + hlane * 8;
+    const int col = col_base + lane * 4;
     const float inv_scale = *d_inv_scale;
 
+    __shared__ float sb[4][128];
+    __shared__ float s_max[4];
+
     float ab0 = 0.0f, ab1 = 0.0f, ab2 = 0.0f, ab3 = 0.0f;
-    float ab4 = 0.0f, ab5 = 0.0f, ab6 = 0.0f, ab7 = 0.0f;
     float local_max = 0.0f;
-    const int stride_rows = static_cast<int>(gridDim.x) * 8;
+    const int stride_rows = static_cast<int>(gridDim.x) * 4;
     if (col < width) {
-        auto lut = [](std::uint32_t word, unsigned int shift) -> float {
+        auto lut = [&](std::uint32_t word, unsigned int shift) -> float {
             const int qi = static_cast<int>(static_cast<std::int8_t>((word >> shift) & 0xFFU));
             return __ldg(&kDgeluI8Lut[qi + 128]);
         };
-        for (int r = static_cast<int>(blockIdx.x) * 8 + hw; r < rows; r += stride_rows) {
+        for (int r = static_cast<int>(blockIdx.x) * 4 + warp; r < rows; r += stride_rows) {
             const std::size_t off = static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
                 static_cast<std::size_t>(col);
-            const Bf16x8 yv = load_bf16x8(dy + off);
-            const uint2 qv = __ldcs(reinterpret_cast<const uint2*>(pre_gelu_i8 + off));
-            const float2 y01 = __bfloat1622float2(yv.v0);
-            const float2 y23 = __bfloat1622float2(yv.v1);
-            const float2 y45 = __bfloat1622float2(yv.v2);
-            const float2 y67 = __bfloat1622float2(yv.v3);
-            const float g0 = y01.x * lut(qv.x, 0U);
-            const float g1 = y01.y * lut(qv.x, 8U);
-            const float g2 = y23.x * lut(qv.x, 16U);
-            const float g3 = y23.y * lut(qv.x, 24U);
-            const float g4 = y45.x * lut(qv.y, 0U);
-            const float g5 = y45.y * lut(qv.y, 8U);
-            const float g6 = y67.x * lut(qv.y, 16U);
-            const float g7 = y67.y * lut(qv.y, 24U);
-            local_max = fmaxf(
-                local_max,
-                fmaxf(
-                    fmaxf(fmaxf(fabsf(g0), fabsf(g1)), fmaxf(fabsf(g2), fabsf(g3))),
-                    fmaxf(fmaxf(fabsf(g4), fabsf(g5)), fmaxf(fabsf(g6), fabsf(g7)))
-                )
-            );
-            store_fp8x8_e5m2(dz_fp8 + off, inv_scale, g0, g1, g2, g3, g4, g5, g6, g7);
+            const Bf16x4 yv = load_bf16x4_cs(dy + off);
+            const std::uint32_t qv =
+                __ldcs(reinterpret_cast<const std::uint32_t*>(pre_gelu_i8 + off));
+            const float2 y01 = __bfloat1622float2(yv.lo);
+            const float2 y23 = __bfloat1622float2(yv.hi);
+            const float g0 = y01.x * lut(qv, 0U);
+            const float g1 = y01.y * lut(qv, 8U);
+            const float g2 = y23.x * lut(qv, 16U);
+            const float g3 = y23.y * lut(qv, 24U);
+            local_max =
+                fmaxf(local_max, fmaxf(fmaxf(fabsf(g0), fabsf(g1)), fmaxf(fabsf(g2), fabsf(g3))));
+            store_fp8x4_e5m2_cg(dz_fp8 + off, inv_scale, g0, g1, g2, g3);
             ab0 += g0;
             ab1 += g1;
             ab2 += g2;
             ab3 += g3;
-            ab4 += g4;
-            ab5 += g5;
-            ab6 += g6;
-            ab7 += g7;
         }
     }
     if (dbias_f32 != nullptr) {
-        __shared__ float sb[8][128];
-        sb[hw][hlane * 8 + 0] = ab0;
-        sb[hw][hlane * 8 + 1] = ab1;
-        sb[hw][hlane * 8 + 2] = ab2;
-        sb[hw][hlane * 8 + 3] = ab3;
-        sb[hw][hlane * 8 + 4] = ab4;
-        sb[hw][hlane * 8 + 5] = ab5;
-        sb[hw][hlane * 8 + 6] = ab6;
-        sb[hw][hlane * 8 + 7] = ab7;
-        __syncthreads();
-        if (col_base + tid < width) {
-            const float sum = sb[0][tid] + sb[1][tid] + sb[2][tid] + sb[3][tid] + sb[4][tid] +
-                sb[5][tid] + sb[6][tid] + sb[7][tid];
+        sb[warp][lane * 4 + 0] = ab0;
+        sb[warp][lane * 4 + 1] = ab1;
+        sb[warp][lane * 4 + 2] = ab2;
+        sb[warp][lane * 4 + 3] = ab3;
+    }
+    local_max = warp_max_ln(local_max);
+    if (lane == 0) {
+        s_max[warp] = local_max;
+    }
+    __syncthreads();
+    if (dbias_f32 != nullptr && col_base + tid < width) {
+        const float sum = sb[0][tid] + sb[1][tid] + sb[2][tid] + sb[3][tid];
+        if (sum != 0.0f) {
             atomicAdd(&dbias_f32[col_base + tid], sum);
         }
     }
-    local_max = warp_max_ln(local_max);
-    if ((tid & 31) == 0 && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
+    if (tid == 0 && d_amax_cur != nullptr) {
+        const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        if (isfinite(cta_max)) {
+            const std::uint32_t u = __float_as_uint(cta_max);
+            if (u > *d_amax_cur) {
+                atomicMax(d_amax_cur, u);
+            }
         }
     }
 }
@@ -529,14 +552,17 @@ void launch_dgelu_bgrad_bf16_to_fp8_e5m2(
     int width,
     cudaStream_t stream
 ) {
-    if (rows <= 0 || width <= 0 || (width & 3) != 0) {
+    if (rows <= 0 || width <= 0) {
         return;
     }
-    const dim3 grid(
-        (static_cast<unsigned int>(rows) + 63U) / 64U,
-        (static_cast<unsigned int>(width) + 127U) / 128U
-    );
-    dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel<<<grid, 128, 0, stream>>>(
+    if ((width & 3) != 0) {
+        throw std::invalid_argument("launch_dgelu_bgrad_bf16_to_fp8_e5m2 requires width % 4 == 0");
+    }
+    const unsigned int gy = (static_cast<unsigned int>(width) + 127U) / 128U;
+    const unsigned int gx_max = (288U / gy > 0U) ? (288U / gy) : 1U;
+    const unsigned int need_x = (static_cast<unsigned int>(rows) + 3U) / 4U;
+    const unsigned int gx = (need_x < gx_max) ? need_x : gx_max;
+    dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel<<<dim3(gx, gy), 128, 0, stream>>>(
         dy,
         pre_gelu,
         dz_fp8,
@@ -559,12 +585,16 @@ void launch_dgelu_bgrad_i8_to_fp8_e5m2(
     int width,
     cudaStream_t stream
 ) {
-    if (rows <= 0 || width <= 0 || (width & 7) != 0) {
+    if (rows <= 0 || width <= 0) {
         return;
     }
-    const unsigned int need_x = (static_cast<unsigned int>(rows) + 7U) / 8U;
-    const unsigned int gx = (need_x < 128U) ? need_x : 128U;
+    if ((width & 3) != 0) {
+        throw std::invalid_argument("launch_dgelu_bgrad_i8_to_fp8_e5m2 requires width % 4 == 0");
+    }
     const unsigned int gy = (static_cast<unsigned int>(width) + 127U) / 128U;
+    const unsigned int gx_max = (288U / gy > 0U) ? (288U / gy) : 1U;
+    const unsigned int need_x = (static_cast<unsigned int>(rows) + 3U) / 4U;
+    const unsigned int gx = (need_x < gx_max) ? need_x : gx_max;
     dgelu_bgrad_i8_to_fp8_e5m2_vec8_kernel<<<dim3(gx, gy), 128, 0, stream>>>(
         dy,
         pre_gelu_i8,

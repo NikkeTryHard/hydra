@@ -2,12 +2,15 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
+#include "detail/v7_common.cuh"
 #include "hydra3/kernels/fp8.cuh"
 #include "hydra3/kernels/layernorm.cuh"
 #include "hydra3/kernels/v7_blocks.cuh"
@@ -16,482 +19,431 @@ namespace hydra3::kernels {
 
 namespace {
 
-template <bool kHasBiasGrad, std::size_t kRows>
-struct BiasGradSmem {
-    float buf[2][kRows][32];
+struct LnBwdWArgs {
+    const __nv_bfloat16* dy;
+    const __nv_bfloat16* x;
+    const __nv_bfloat16* gamma;
+    const float* mean;
+    const float* rstd;
+    __nv_bfloat16* dx_or_dln;
+    const __nv_bfloat16* dual_res_in;
+    __nv_bfloat16* dual_res_out;
+    float* dgamma_f32;
+    float* dbeta_f32;
+    float* dx_bias_grad_f32;
+    std::uint8_t* dx_fp8;
+    const float* d_inv_scale;
+    std::uint32_t* d_amax_cur;
+    const float* gate_dz;
+    const __nv_bfloat16* w_gate;
+    int rows;
+    int heads;
 };
 
-template <std::size_t kRows>
-struct BiasGradSmem<false, kRows> {
-    float buf[1][1][1];
+template <bool kActive>
+struct SmemGateDz {
+    float dz[4U][8U];
 };
 
-template <bool kFuseGateDx, std::size_t kWidth>
-struct WGateSmem {
-    alignas(16) __nv_bfloat16 buf[8U][kWidth];
+template <>
+struct SmemGateDz<false> {
+    float dummy;
 };
 
-template <std::size_t kWidth>
-struct WGateSmem<false, kWidth> {
-    std::uint32_t dummy;
+template <std::size_t kN>
+struct RegAcc {
+    float v[kN]{};
 };
 
-template <std::size_t kRows>
-__device__ __forceinline__ void pass1_chunk(
-    const detail::Bf16x8& xv,
-    const detail::Bf16x8& yv,
-    const detail::Bf16x8& gv,
-    float m,
-    float rs,
-    int warp,
-    int lane,
-    int smem_base,
-    float& s1,
-    float& s2,
-    float sg[2][kRows][32],
-    float sb[2][kRows][32]
-) {
-    const float2 x01 = __bfloat1622float2(xv.v0);
-    const float2 x23 = __bfloat1622float2(xv.v1);
-    const float2 x45 = __bfloat1622float2(xv.v2);
-    const float2 x67 = __bfloat1622float2(xv.v3);
-    const float2 y01 = __bfloat1622float2(yv.v0);
-    const float2 y23 = __bfloat1622float2(yv.v1);
-    const float2 y45 = __bfloat1622float2(yv.v2);
-    const float2 y67 = __bfloat1622float2(yv.v3);
-    const float2 g01 = __bfloat1622float2(gv.v0);
-    const float2 g23 = __bfloat1622float2(gv.v1);
-    const float2 g45 = __bfloat1622float2(gv.v2);
-    const float2 g67 = __bfloat1622float2(gv.v3);
-
-    const float xh0 = (x01.x - m) * rs, xh1 = (x01.y - m) * rs;
-    const float xh2 = (x23.x - m) * rs, xh3 = (x23.y - m) * rs;
-    const float xh4 = (x45.x - m) * rs, xh5 = (x45.y - m) * rs;
-    const float xh6 = (x67.x - m) * rs, xh7 = (x67.y - m) * rs;
-
-    const float dg0 = y01.x * g01.x, dg1 = y01.y * g01.y;
-    const float dg2 = y23.x * g23.x, dg3 = y23.y * g23.y;
-    const float dg4 = y45.x * g45.x, dg5 = y45.y * g45.y;
-    const float dg6 = y67.x * g67.x, dg7 = y67.y * g67.y;
-
-    s1 += dg0 + dg1 + dg2 + dg3 + dg4 + dg5 + dg6 + dg7;
-    s2 += dg0 * xh0 + dg1 * xh1 + dg2 * xh2 + dg3 * xh3 + dg4 * xh4 + dg5 * xh5 + dg6 * xh6 +
-        dg7 * xh7;
-
-    sg[warp][smem_base + 0][lane] += y01.x * xh0;
-    sg[warp][smem_base + 1][lane] += y01.y * xh1;
-    sg[warp][smem_base + 2][lane] += y23.x * xh2;
-    sg[warp][smem_base + 3][lane] += y23.y * xh3;
-    sg[warp][smem_base + 4][lane] += y45.x * xh4;
-    sg[warp][smem_base + 5][lane] += y45.y * xh5;
-    sg[warp][smem_base + 6][lane] += y67.x * xh6;
-    sg[warp][smem_base + 7][lane] += y67.y * xh7;
-    sb[warp][smem_base + 0][lane] += y01.x;
-    sb[warp][smem_base + 1][lane] += y01.y;
-    sb[warp][smem_base + 2][lane] += y23.x;
-    sb[warp][smem_base + 3][lane] += y23.y;
-    sb[warp][smem_base + 4][lane] += y45.x;
-    sb[warp][smem_base + 5][lane] += y45.y;
-    sb[warp][smem_base + 6][lane] += y67.x;
-    sb[warp][smem_base + 7][lane] += y67.y;
+__device__ __forceinline__ detail::Bf16x8 ldg_bf16x8(const __nv_bfloat16* p) {
+    return detail::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(p)));
 }
 
-template <
-    int kWidth,
-    bool kAddDx,
-    bool kHasBiasGrad,
-    bool kHasFp8,
-    bool kDualAttnRes,
-    bool kFuseGateDx,
-    std::size_t kSmemRows>
-__device__ __forceinline__ void pass2_chunk(
-    const detail::Bf16x8& xv,
-    const detail::Bf16x8& yv,
-    const detail::Bf16x8& gv,
-    float m,
-    float rs,
-    float s1,
-    float s2,
-    std::size_t off,
-    int col,
-    int warp,
-    int lane,
-    int smem_base,
-    __nv_bfloat16* dx_or_dln,
-    const __nv_bfloat16* dual_res_in,
-    __nv_bfloat16* dual_res_out,
-    std::uint8_t* dx_fp8,
-    float inv_scale,
-    float& local_max,
-    BiasGradSmem<kHasBiasGrad, kSmemRows>& s_bdx,
-    const float s_dz[2][8],
-    const __nv_bfloat16* w_gate,
-    int heads
-) {
-    const float2 x01 = __bfloat1622float2(xv.v0);
-    const float2 x23 = __bfloat1622float2(xv.v1);
-    const float2 x45 = __bfloat1622float2(xv.v2);
-    const float2 x67 = __bfloat1622float2(xv.v3);
-    const float2 y01 = __bfloat1622float2(yv.v0);
-    const float2 y23 = __bfloat1622float2(yv.v1);
-    const float2 y45 = __bfloat1622float2(yv.v2);
-    const float2 y67 = __bfloat1622float2(yv.v3);
-    const float2 g01 = __bfloat1622float2(gv.v0);
-    const float2 g23 = __bfloat1622float2(gv.v1);
-    const float2 g45 = __bfloat1622float2(gv.v2);
-    const float2 g67 = __bfloat1622float2(gv.v3);
-
-    float v0 = rs * (y01.x * g01.x - s1 - ((x01.x - m) * rs) * s2);
-    float v1 = rs * (y01.y * g01.y - s1 - ((x01.y - m) * rs) * s2);
-    float v2 = rs * (y23.x * g23.x - s1 - ((x23.x - m) * rs) * s2);
-    float v3 = rs * (y23.y * g23.y - s1 - ((x23.y - m) * rs) * s2);
-    float v4 = rs * (y45.x * g45.x - s1 - ((x45.x - m) * rs) * s2);
-    float v5 = rs * (y45.y * g45.y - s1 - ((x45.y - m) * rs) * s2);
-    float v6 = rs * (y67.x * g67.x - s1 - ((x67.x - m) * rs) * s2);
-    float v7 = rs * (y67.y * g67.y - s1 - ((x67.y - m) * rs) * s2);
-
-    const std::size_t idx = off + static_cast<std::size_t>(col);
-    if constexpr (kDualAttnRes) {
-        detail::store_bf16x8(dx_or_dln + idx, v0, v1, v2, v3, v4, v5, v6, v7);
-        const detail::Bf16x8 rv = detail::load_bf16x8(dual_res_in + idx);
-        const float2 r01 = __bfloat1622float2(rv.v0);
-        const float2 r23 = __bfloat1622float2(rv.v1);
-        const float2 r45 = __bfloat1622float2(rv.v2);
-        const float2 r67 = __bfloat1622float2(rv.v3);
-        const float u0 = r01.x + v0, u1 = r01.y + v1;
-        const float u2 = r23.x + v2, u3 = r23.y + v3;
-        const float u4 = r45.x + v4, u5 = r45.y + v5;
-        const float u6 = r67.x + v6, u7 = r67.y + v7;
-        if (dual_res_out != nullptr) {
-            detail::store_bf16x8(dual_res_out + idx, u0, u1, u2, u3, u4, u5, u6, u7);
-        }
-        if constexpr (kHasBiasGrad) {
-            s_bdx.buf[warp][smem_base + 0][lane] += u0;
-            s_bdx.buf[warp][smem_base + 1][lane] += u1;
-            s_bdx.buf[warp][smem_base + 2][lane] += u2;
-            s_bdx.buf[warp][smem_base + 3][lane] += u3;
-            s_bdx.buf[warp][smem_base + 4][lane] += u4;
-            s_bdx.buf[warp][smem_base + 5][lane] += u5;
-            s_bdx.buf[warp][smem_base + 6][lane] += u6;
-            s_bdx.buf[warp][smem_base + 7][lane] += u7;
-        }
-        if constexpr (kHasFp8) {
-            detail::store_fp8x8_e5m2(dx_fp8 + idx, inv_scale, u0, u1, u2, u3, u4, u5, u6, u7);
-            const float m0 = fmaxf(fmaxf(fabsf(u0), fabsf(u1)), fmaxf(fabsf(u2), fabsf(u3)));
-            const float m1 = fmaxf(fmaxf(fabsf(u4), fabsf(u5)), fmaxf(fabsf(u6), fabsf(u7)));
-            local_max = fmaxf(local_max, fmaxf(m0, m1));
-        }
+template <int kWidth, int kChunk, typename Vec>
+__device__ __forceinline__ auto& lane_half(Vec& v) {
+    if constexpr (kWidth == 256) {
+        return v;
+    } else if constexpr (kChunk == 0) {
+        return v.lo;
     } else {
-        if constexpr (kAddDx) {
-            const detail::Bf16x8 pv = detail::load_bf16x8(dx_or_dln + idx);
-            const float2 p01 = __bfloat1622float2(pv.v0);
-            const float2 p23 = __bfloat1622float2(pv.v1);
-            const float2 p45 = __bfloat1622float2(pv.v2);
-            const float2 p67 = __bfloat1622float2(pv.v3);
-            v0 += p01.x;
-            v1 += p01.y;
-            v2 += p23.x;
-            v3 += p23.y;
-            v4 += p45.x;
-            v5 += p45.y;
-            v6 += p67.x;
-            v7 += p67.y;
-        }
-        if constexpr (kFuseGateDx) {
-            for (int h = 0; h < heads; ++h) {
-                const float dz = s_dz[warp][h];
-                const detail::Bf16x8 wv = detail::load_bf16x8(
-                    w_gate + static_cast<std::size_t>(h) * static_cast<std::size_t>(kWidth) +
-                    static_cast<std::size_t>(col)
-                );
-                const float2 w01 = __bfloat1622float2(wv.v0);
-                const float2 w23 = __bfloat1622float2(wv.v1);
-                const float2 w45 = __bfloat1622float2(wv.v2);
-                const float2 w67 = __bfloat1622float2(wv.v3);
-                v0 = fmaf(dz, w01.x, v0);
-                v1 = fmaf(dz, w01.y, v1);
-                v2 = fmaf(dz, w23.x, v2);
-                v3 = fmaf(dz, w23.y, v3);
-                v4 = fmaf(dz, w45.x, v4);
-                v5 = fmaf(dz, w45.y, v5);
-                v6 = fmaf(dz, w67.x, v6);
-                v7 = fmaf(dz, w67.y, v7);
-            }
-        }
-        detail::store_bf16x8(dx_or_dln + idx, v0, v1, v2, v3, v4, v5, v6, v7);
-        if constexpr (kHasBiasGrad) {
-            s_bdx.buf[warp][smem_base + 0][lane] += v0;
-            s_bdx.buf[warp][smem_base + 1][lane] += v1;
-            s_bdx.buf[warp][smem_base + 2][lane] += v2;
-            s_bdx.buf[warp][smem_base + 3][lane] += v3;
-            s_bdx.buf[warp][smem_base + 4][lane] += v4;
-            s_bdx.buf[warp][smem_base + 5][lane] += v5;
-            s_bdx.buf[warp][smem_base + 6][lane] += v6;
-            s_bdx.buf[warp][smem_base + 7][lane] += v7;
-        }
-        if constexpr (kHasFp8) {
-            detail::store_fp8x8_e5m2(dx_fp8 + idx, inv_scale, v0, v1, v2, v3, v4, v5, v6, v7);
-            const float m0 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            const float m1 = fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7)));
-            local_max = fmaxf(local_max, fmaxf(m0, m1));
-        }
+        return v.hi;
     }
 }
 
+template <int kWidth>
+constexpr int ln_bwd_min_blocks() noexcept {
+    return (kWidth == 512) ? 4 : 6;
+}
+
+// 32-thread warp-per-row LayerNorm backward (128T = 4 rows/CTA): zero barriers
+// and zero SMEM RMW inside the persistent row loop. At W=512 (32B-aligned 2D
+// tensors, 16B-aligned 1D params), emits sm_120a LDG.E.NA.EFL2.256 /
+// STG.E.NA.EFL2.256 / LDG.E.ELL2.256 / STG.E.EF.128 with register dg/db/bg.
 template <
     int kWidth,
     bool kAddDx,
     bool kHasBiasGrad,
     bool kHasFp8,
     bool kDualAttnRes,
-    bool kFuseGateDx>
-__global__ __launch_bounds__(64) void ln_bwd_bf16_w_kernel(
-    const __nv_bfloat16* __restrict__ dy,
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gamma,
-    const float* __restrict__ mean,
-    const float* __restrict__ rstd,
-    __nv_bfloat16* dx_or_dln,
-    const __nv_bfloat16* dual_res_in,
-    __nv_bfloat16* dual_res_out,
-    float* __restrict__ dgamma_f32,
-    float* __restrict__ dbeta_f32,
-    float* __restrict__ dx_bias_grad_f32,
-    std::uint8_t* __restrict__ dx_fp8,
-    const float* __restrict__ d_inv_scale,
-    std::uint32_t* __restrict__ d_amax_cur,
-    const float* __restrict__ gate_dz,
-    const __nv_bfloat16* __restrict__ w_gate,
-    int rows,
-    int heads
+    bool kHasDualResOut,
+    bool kFuseGateDx,
+    int kFixedHeads = 0>
+__global__ __launch_bounds__(128, ln_bwd_min_blocks<kWidth>()) void ln_bwd_bf16_w_kernel(
+    LnBwdWArgs a
 ) {
     static_assert(kWidth == 256 || kWidth == 512, "supported widths");
     constexpr bool kHasCh1 = (kWidth == 512);
-    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kWidth / 32);
-    constexpr int kRowsPerWarp = 16;
+    constexpr int kChunks = kHasCh1 ? 2 : 1;
+    constexpr int kElems = kWidth / 32;
+    constexpr std::size_t kSmemRows = static_cast<std::size_t>(kElems);
     constexpr float kInvW = 1.0f / static_cast<float>(kWidth);
+    constexpr bool kDualNeedsRes = kDualAttnRes && (kHasDualResOut || kHasBiasGrad || kHasFp8);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row_start = static_cast<int>(blockIdx.x) * (2 * kRowsPerWarp) + warp * kRowsPerWarp;
-    const int col0 = lane * 8;
-    const int col1 = 256 + lane * 8;
+    const int col = lane * kElems;
+    const int row_stride = static_cast<int>(gridDim.x) * 4;
 
-    __shared__ float sg[2][kSmemRows][32];
-    __shared__ float sb[2][kSmemRows][32];
-    __shared__ BiasGradSmem<kHasBiasGrad, kSmemRows> s_bdx;
-    __shared__ float s_dz[2][8];
-    alignas(16) __shared__ WGateSmem<kFuseGateDx, static_cast<std::size_t>(kWidth)> s_wg;
+    __shared__ float s_ep[4U][kSmemRows][33U];
+    __shared__ SmemGateDz<kFuseGateDx> s_dz;
+    __shared__ float s_max[4U];
 
-    for (std::size_t k = 0U; k < kSmemRows; ++k) {
-        sg[warp][k][lane] = 0.0f;
-        sb[warp][k][lane] = 0.0f;
-        if constexpr (kHasBiasGrad) {
-            s_bdx.buf[warp][k][lane] = 0.0f;
-        }
-    }
+    RegAcc<kSmemRows> dg{};
+    RegAcc<kSmemRows> db{};
+    [[maybe_unused]] RegAcc<kHasBiasGrad ? kSmemRows : 1U> bg{};
 
-    const __nv_bfloat16* wg_src = w_gate;
-    if constexpr (kFuseGateDx) {
-        for (int h = 0; h < heads; ++h) {
-            if (tid * 8 < kWidth) {
-                const std::size_t wg_off =
-                    static_cast<std::size_t>(h) * static_cast<std::size_t>(kWidth) +
-                    static_cast<std::size_t>(tid) * 8U;
-                *reinterpret_cast<uint4*>(&s_wg.buf[h][tid * 8]) =
-                    *reinterpret_cast<const uint4*>(w_gate + wg_off);
-            }
-        }
-        __syncthreads();
-        wg_src = &s_wg.buf[0][0];
-    }
-
-    const detail::Bf16x8 g0 = detail::load_bf16x8(gamma + col0);
-    detail::Bf16x8 g1{};
-    if constexpr (kHasCh1) {
-        g1 = detail::load_bf16x8(gamma + col1);
-    }
-    const float inv_scale = kHasFp8 ? *d_inv_scale : 0.0f;
+    const float inv_scale = kHasFp8 ? *a.d_inv_scale : 0.0f;
     float local_max = 0.0f;
 
-    for (int r_off = 0; r_off < kRowsPerWarp; ++r_off) {
-        const int row = row_start + r_off;
-        if (row >= rows) {
-            break;
-        }
-        const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth);
-        const float m = mean[row];
-        const float rs = rstd[row];
+    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < a.rows; row += row_stride) {
+        const std::size_t row_col =
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
+            static_cast<std::size_t>(col);
+        const float m = a.mean[row];
+        const float rs = a.rstd[row];
         if constexpr (kFuseGateDx) {
-            if (lane < heads) {
-                s_dz[warp][lane] = gate_dz
-                    [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-                     static_cast<std::size_t>(lane)];
+            const int h_cnt = (kFixedHeads > 0) ? kFixedHeads : a.heads;
+            if (lane < h_cnt) {
+                s_dz.dz[warp][lane] =
+                    a.gate_dz
+                        [static_cast<std::size_t>(row) * static_cast<std::size_t>(a.heads) +
+                         static_cast<std::size_t>(lane)];
             }
             __syncwarp();
         }
 
-        const detail::Bf16x8 x0 = detail::load_bf16x8(x + off + col0);
-        const detail::Bf16x8 y0 = detail::load_bf16x8(dy + off + col0);
-        detail::Bf16x8 x1{};
-        detail::Bf16x8 y1{};
+        const auto xv = detail::load_lane_stream<kWidth>(a.x + row_col);
+        const auto yv = detail::load_lane_stream<kWidth>(a.dy + row_col);
+
         float s1 = 0.0f;
         float s2 = 0.0f;
-        pass1_chunk<kSmemRows>(x0, y0, g0, m, rs, warp, lane, 0, s1, s2, sg, sb);
-        if constexpr (kHasCh1) {
-            x1 = detail::load_bf16x8(x + off + col1);
-            y1 = detail::load_bf16x8(dy + off + col1);
-            pass1_chunk<kSmemRows>(x1, y1, g1, m, rs, warp, lane, 8, s1, s2, sg, sb);
-        }
+        detail::unroll_k<0, kChunks>([&](auto ch) {
+            const auto& xh = lane_half<kWidth, ch.value>(xv);
+            const auto& yh = lane_half<kWidth, ch.value>(yv);
+            const detail::Bf16x8 gh = ldg_bf16x8(a.gamma + col + ch.value * 8);
+            auto step = [&](auto o_tag, __nv_bfloat162 x2, __nv_bfloat162 y2, __nv_bfloat162 g2) {
+                constexpr int kIdx = ch.value * 8 + decltype(o_tag)::value;
+                const float2 xf = __bfloat1622float2(x2);
+                const float2 yf = __bfloat1622float2(y2);
+                const float2 gf = __bfloat1622float2(g2);
+                const float x0 = (xf.x - m) * rs;
+                const float x1 = (xf.y - m) * rs;
+                const float d0 = yf.x * gf.x;
+                const float d1 = yf.y * gf.y;
+                s1 += d0 + d1;
+                s2 += d0 * x0 + d1 * x1;
+                dg.v[kIdx] = fmaf(yf.x, x0, dg.v[kIdx]);
+                dg.v[kIdx + 1] = fmaf(yf.y, x1, dg.v[kIdx + 1]);
+                db.v[kIdx] += yf.x;
+                db.v[kIdx + 1] += yf.y;
+            };
+            step(std::integral_constant<int, 0>{}, xh.v0, yh.v0, gh.v0);
+            step(std::integral_constant<int, 2>{}, xh.v1, yh.v1, gh.v1);
+            step(std::integral_constant<int, 4>{}, xh.v2, yh.v2, gh.v2);
+            step(std::integral_constant<int, 6>{}, xh.v3, yh.v3, gh.v3);
+        });
         s1 = detail::warp_sum(s1) * kInvW;
         s2 = detail::warp_sum(s2) * kInvW;
 
-        pass2_chunk<kWidth, kAddDx, kHasBiasGrad, kHasFp8, kDualAttnRes, kFuseGateDx, kSmemRows>(
-            x0,
-            y0,
-            g0,
-            m,
-            rs,
-            s1,
-            s2,
-            off,
-            col0,
-            warp,
-            lane,
-            0,
-            dx_or_dln,
-            dual_res_in,
-            dual_res_out,
-            dx_fp8,
-            inv_scale,
-            local_max,
-            s_bdx,
-            s_dz,
-            wg_src,
-            heads
-        );
-        if constexpr (kHasCh1) {
-            pass2_chunk<
-                kWidth,
-                kAddDx,
-                kHasBiasGrad,
-                kHasFp8,
-                kDualAttnRes,
-                kFuseGateDx,
-                kSmemRows>(
-                x1,
-                y1,
-                g1,
-                m,
-                rs,
-                s1,
-                s2,
-                off,
-                col1,
-                warp,
-                lane,
-                8,
-                dx_or_dln,
-                dual_res_in,
-                dual_res_out,
-                dx_fp8,
-                inv_scale,
-                local_max,
-                s_bdx,
-                s_dz,
-                wg_src,
-                heads
-            );
+        if constexpr (kDualAttnRes) {
+            [[maybe_unused]] detail::LaneBf16Vec<kWidth> rv{};
+            if constexpr (kDualNeedsRes) {
+                rv = detail::load_lane_evict_last<kWidth>(a.dual_res_in + row_col);
+            }
+            detail::LaneBf16Vec<kWidth> out_dln{};
+            [[maybe_unused]] detail::LaneBf16Vec<kWidth> out_u{};
+            [[maybe_unused]] uint2 fp8_v[kChunks]{};
+            detail::unroll_k<0, kChunks>([&](auto ch) {
+                const auto& xh = lane_half<kWidth, ch.value>(xv);
+                const auto& yh = lane_half<kWidth, ch.value>(yv);
+                [[maybe_unused]] const auto& rh = lane_half<kWidth, ch.value>(rv);
+                const detail::Bf16x8 gh = ldg_bf16x8(a.gamma + col + ch.value * 8);
+                auto& od = lane_half<kWidth, ch.value>(out_dln);
+                [[maybe_unused]] auto& ou = lane_half<kWidth, ch.value>(out_u);
+                [[maybe_unused]] std::uint16_t p[4]{};
+                auto step = [&](auto i_tag,
+                                __nv_bfloat162 x2,
+                                __nv_bfloat162 y2,
+                                __nv_bfloat162 g2,
+                                [[maybe_unused]] __nv_bfloat162 r2,
+                                __nv_bfloat162& dln_o,
+                                [[maybe_unused]] __nv_bfloat162& u_o) {
+                    [[maybe_unused]] constexpr int kI = decltype(i_tag)::value;
+                    const float2 xf = __bfloat1622float2(x2);
+                    const float2 yf = __bfloat1622float2(y2);
+                    const float2 gf = __bfloat1622float2(g2);
+                    const float v0 = rs * (yf.x * gf.x - s1 - ((xf.x - m) * rs) * s2);
+                    const float v1 = rs * (yf.y * gf.y - s1 - ((xf.y - m) * rs) * s2);
+                    dln_o = __floats2bfloat162_rn(v0, v1);
+                    if constexpr (kDualNeedsRes) {
+                        const float2 rf = __bfloat1622float2(r2);
+                        const float u0 = rf.x + v0;
+                        const float u1 = rf.y + v1;
+                        if constexpr (kHasDualResOut) {
+                            u_o = __floats2bfloat162_rn(u0, u1);
+                        }
+                        if constexpr (kHasBiasGrad) {
+                            constexpr int kIdx = ch.value * 8 + 2 * kI;
+                            bg.v[kIdx] += u0;
+                            bg.v[kIdx + 1] += u1;
+                        }
+                        if constexpr (kHasFp8) {
+                            p[kI] =
+                                __nv_fp8x2_e5m2(make_float2(u0 * inv_scale, u1 * inv_scale)).__x;
+                            local_max = fmaxf(local_max, fmaxf(fabsf(u0), fabsf(u1)));
+                        }
+                    }
+                };
+                step(std::integral_constant<int, 0>{}, xh.v0, yh.v0, gh.v0, rh.v0, od.v0, ou.v0);
+                step(std::integral_constant<int, 1>{}, xh.v1, yh.v1, gh.v1, rh.v1, od.v1, ou.v1);
+                step(std::integral_constant<int, 2>{}, xh.v2, yh.v2, gh.v2, rh.v2, od.v2, ou.v2);
+                step(std::integral_constant<int, 3>{}, xh.v3, yh.v3, gh.v3, rh.v3, od.v3, ou.v3);
+                if constexpr (kHasFp8) {
+                    fp8_v[ch.value] = make_uint2(
+                        static_cast<std::uint32_t>(p[0]) |
+                            (static_cast<std::uint32_t>(p[1]) << 16U),
+                        static_cast<std::uint32_t>(p[2]) | (static_cast<std::uint32_t>(p[3]) << 16U)
+                    );
+                }
+            });
+            detail::store_lane_stream<kWidth>(a.dx_or_dln + row_col, out_dln);
+            if constexpr (kHasDualResOut) {
+                detail::store_lane_stream<kWidth>(a.dual_res_out + row_col, out_u);
+            }
+            if constexpr (kHasFp8) {
+                if constexpr (kHasCh1) {
+                    detail::store_fp8x16_stream(a.dx_fp8 + row_col, fp8_v[0], fp8_v[1]);
+                } else {
+                    detail::store_fp8x8_stream(a.dx_fp8 + row_col, fp8_v[0]);
+                }
+            }
+        } else {
+            [[maybe_unused]] detail::LaneBf16Vec<kWidth> pv{};
+            if constexpr (kAddDx) {
+                pv = detail::load_lane_stream<kWidth>(a.dx_or_dln + row_col);
+            }
+            detail::LaneBf16Vec<kWidth> out{};
+            [[maybe_unused]] uint2 fp8_v[kChunks]{};
+            detail::unroll_k<0, kChunks>([&](auto ch) {
+                const auto& xh = lane_half<kWidth, ch.value>(xv);
+                const auto& yh = lane_half<kWidth, ch.value>(yv);
+                const detail::Bf16x8 gh = ldg_bf16x8(a.gamma + col + ch.value * 8);
+                [[maybe_unused]] const auto& ph = lane_half<kWidth, ch.value>(pv);
+                auto& ob = lane_half<kWidth, ch.value>(out);
+                if constexpr (kFuseGateDx) {
+                    float v[8];
+                    auto comp = [&](int o,
+                                    __nv_bfloat162 x2,
+                                    __nv_bfloat162 y2,
+                                    __nv_bfloat162 g2,
+                                    __nv_bfloat162 p2) {
+                        const float2 xf = __bfloat1622float2(x2);
+                        const float2 yf = __bfloat1622float2(y2);
+                        const float2 gf = __bfloat1622float2(g2);
+                        v[o] = rs * (yf.x * gf.x - s1 - ((xf.x - m) * rs) * s2);
+                        v[o + 1] = rs * (yf.y * gf.y - s1 - ((xf.y - m) * rs) * s2);
+                        if constexpr (kAddDx) {
+                            const float2 pf = __bfloat1622float2(p2);
+                            v[o] += pf.x;
+                            v[o + 1] += pf.y;
+                        }
+                    };
+                    comp(0, xh.v0, yh.v0, gh.v0, ph.v0);
+                    comp(2, xh.v1, yh.v1, gh.v1, ph.v1);
+                    comp(4, xh.v2, yh.v2, gh.v2, ph.v2);
+                    comp(6, xh.v3, yh.v3, gh.v3, ph.v3);
+                    const int h_cnt = (kFixedHeads > 0) ? kFixedHeads : a.heads;
+#pragma unroll 1
+                    for (int h = 0; h < h_cnt; ++h) {
+                        const std::size_t wo =
+                            static_cast<std::size_t>(h) * static_cast<std::size_t>(kWidth) +
+                            static_cast<std::size_t>(col + ch.value * 8);
+                        detail::fma8_from_bf16(
+                            ldg_bf16x8(a.w_gate + wo),
+                            s_dz.dz[warp][h],
+                            v[0],
+                            v[1],
+                            v[2],
+                            v[3],
+                            v[4],
+                            v[5],
+                            v[6],
+                            v[7]
+                        );
+                    }
+                    ob.v0 = __floats2bfloat162_rn(v[0], v[1]);
+                    ob.v1 = __floats2bfloat162_rn(v[2], v[3]);
+                    ob.v2 = __floats2bfloat162_rn(v[4], v[5]);
+                    ob.v3 = __floats2bfloat162_rn(v[6], v[7]);
+                } else {
+                    [[maybe_unused]] std::uint16_t p[4]{};
+                    auto step = [&](auto i_tag,
+                                    __nv_bfloat162 x2,
+                                    __nv_bfloat162 y2,
+                                    __nv_bfloat162 g2,
+                                    [[maybe_unused]] __nv_bfloat162 p2) {
+                        [[maybe_unused]] constexpr int kI = decltype(i_tag)::value;
+                        const float2 xf = __bfloat1622float2(x2);
+                        const float2 yf = __bfloat1622float2(y2);
+                        const float2 gf = __bfloat1622float2(g2);
+                        float v0 = rs * (yf.x * gf.x - s1 - ((xf.x - m) * rs) * s2);
+                        float v1 = rs * (yf.y * gf.y - s1 - ((xf.y - m) * rs) * s2);
+                        if constexpr (kAddDx) {
+                            const float2 pf = __bfloat1622float2(p2);
+                            v0 += pf.x;
+                            v1 += pf.y;
+                        }
+                        if constexpr (kHasBiasGrad) {
+                            constexpr int kIdx = ch.value * 8 + 2 * kI;
+                            bg.v[kIdx] += v0;
+                            bg.v[kIdx + 1] += v1;
+                        }
+                        if constexpr (kHasFp8) {
+                            p[kI] =
+                                __nv_fp8x2_e5m2(make_float2(v0 * inv_scale, v1 * inv_scale)).__x;
+                            local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
+                        }
+                        return __floats2bfloat162_rn(v0, v1);
+                    };
+                    ob.v0 = step(std::integral_constant<int, 0>{}, xh.v0, yh.v0, gh.v0, ph.v0);
+                    ob.v1 = step(std::integral_constant<int, 1>{}, xh.v1, yh.v1, gh.v1, ph.v1);
+                    ob.v2 = step(std::integral_constant<int, 2>{}, xh.v2, yh.v2, gh.v2, ph.v2);
+                    ob.v3 = step(std::integral_constant<int, 3>{}, xh.v3, yh.v3, gh.v3, ph.v3);
+                    if constexpr (kHasFp8) {
+                        fp8_v[ch.value] = make_uint2(
+                            static_cast<std::uint32_t>(p[0]) |
+                                (static_cast<std::uint32_t>(p[1]) << 16U),
+                            static_cast<std::uint32_t>(p[2]) |
+                                (static_cast<std::uint32_t>(p[3]) << 16U)
+                        );
+                    }
+                }
+            });
+            detail::store_lane_stream<kWidth>(a.dx_or_dln + row_col, out);
+            if constexpr (kHasFp8) {
+                if constexpr (kHasCh1) {
+                    detail::store_fp8x16_stream(a.dx_fp8 + row_col, fp8_v[0], fp8_v[1]);
+                } else {
+                    detail::store_fp8x8_stream(a.dx_fp8 + row_col, fp8_v[0]);
+                }
+            }
         }
     }
 
     if constexpr (kHasFp8) {
         local_max = detail::warp_max_ln(local_max);
-        if (lane == 0 && isfinite(local_max)) {
-            const std::uint32_t u = __float_as_uint(local_max);
-            if (u > *d_amax_cur) {
-                atomicMax(d_amax_cur, u);
-            }
+        if (lane == 0) {
+            s_max[warp] = local_max;
         }
     }
     __syncthreads();
-    for (int i = tid; i < kWidth; i += 64) {
-        const int k = i >> 5;
-        const int cl = i & 31;
-        const int ch = k >> 3;
-        const int col = ch * 256 + cl * 8 + (k & 7);
-        atomicAdd(&dgamma_f32[col], sg[0][k][cl] + sg[1][k][cl]);
-        atomicAdd(&dbeta_f32[col], sb[0][k][cl] + sb[1][k][cl]);
-        if constexpr (kHasBiasGrad) {
-            if (dx_bias_grad_f32 != nullptr) {
-                atomicAdd(&dx_bias_grad_f32[col], s_bdx.buf[0][k][cl] + s_bdx.buf[1][k][cl]);
+
+    auto flush_reg = [&](const RegAcc<kSmemRows>& acc, float* dst_f32) {
+        if (dst_f32 == nullptr) {
+            return;
+        }
+        detail::unroll_k<0, kElems>([&](auto j) {
+            s_ep[warp][j.value][lane] = acc.v[j.value];
+        });
+        __syncthreads();
+        for (int c = tid; c < kWidth; c += 128) {
+            const int cl = c / kElems;
+            const int j = c & (kElems - 1);
+            const float sum = s_ep[0][j][cl] + s_ep[1][j][cl] + s_ep[2][j][cl] + s_ep[3][j][cl];
+            if (sum != 0.0f) {
+                atomicAdd(&dst_f32[c], sum);
+            }
+        }
+        __syncthreads();
+    };
+
+    flush_reg(dg, a.dgamma_f32);
+    flush_reg(db, a.dbeta_f32);
+    if constexpr (kHasBiasGrad) {
+        flush_reg(bg, a.dx_bias_grad_f32);
+    }
+
+    if constexpr (kHasFp8) {
+        if (tid == 0 && a.d_amax_cur != nullptr) {
+            const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+            if (isfinite(cta_max)) {
+                const std::uint32_t u = __float_as_uint(cta_max);
+                if (u > *a.d_amax_cur) {
+                    atomicMax(a.d_amax_cur, u);
+                }
             }
         }
     }
 }
 
-bool ptr_aligned16(const void* p) noexcept {
-    return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
+template <bool kA, bool kB, bool kC, bool kD, bool kE, bool kF, int kH = 0>
+void set_carveout512() noexcept {
+    detail::set_preferred_smem_carveout(
+        reinterpret_cast<const void*>(ln_bwd_bf16_w_kernel<512, kA, kB, kC, kD, kE, kF, kH>),
+        50
+    );
 }
 
-bool ptr_aligned8(const void* p) noexcept {
-    return p == nullptr || ((reinterpret_cast<std::uintptr_t>(p) & 7U) == 0U);
-}
-
-template <int kWidth>
-void launch_standard_w(
-    const __nv_bfloat16* dy,
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* gamma,
-    const float* mean,
-    const float* rstd,
-    __nv_bfloat16* dx,
-    float* dgamma_f32,
-    float* dbeta_f32,
-    int rows,
-    bool add_dx,
-    float* dx_bias_grad_f32,
-    cudaStream_t stream
-) {
-    const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
-    const bool has_bgrad = (dx_bias_grad_f32 != nullptr);
-    auto run = [&](auto add_t, auto bg_t) {
-        ln_bwd_bf16_w_kernel<kWidth, add_t.value, bg_t.value, false, false, false>
-            <<<blocks, 64U, 0U, stream>>>(
-                dy,
-                x,
-                gamma,
-                mean,
-                rstd,
-                dx,
-                nullptr,
-                nullptr,
-                dgamma_f32,
-                dbeta_f32,
-                dx_bias_grad_f32,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                rows,
-                0
-            );
-    };
-    if (add_dx) {
-        if (has_bgrad) {
-            run(std::true_type{}, std::true_type{});
-        } else {
-            run(std::true_type{}, std::false_type{});
-        }
-    } else {
-        if (has_bgrad) {
-            run(std::false_type{}, std::true_type{});
-        } else {
-            run(std::false_type{}, std::false_type{});
-        }
+void ensure_ln_bwd_w_carveout(cudaStream_t stream) noexcept {
+    static std::atomic<bool> configured{false};
+    if (configured.load(std::memory_order_acquire) || detail::attnres_stream_is_capturing(stream)) {
+        return;
     }
+    static std::once_flag once;
+    std::call_once(once, []() {
+        set_carveout512<false, false, false, false, false, false>();
+        set_carveout512<false, true, false, false, false, false>();
+        set_carveout512<true, false, false, false, false, false>();
+        set_carveout512<true, true, false, false, false, false>();
+        set_carveout512<false, false, false, true, false, false>();
+        set_carveout512<false, false, false, true, true, false>();
+        set_carveout512<false, false, true, true, false, false>();
+        set_carveout512<false, false, true, true, true, false>();
+        set_carveout512<false, true, false, true, false, false>();
+        set_carveout512<false, true, false, true, true, false>();
+        set_carveout512<false, true, true, true, false, false>();
+        set_carveout512<false, true, true, true, true, false>();
+        set_carveout512<true, false, false, false, false, true, 0>();
+        set_carveout512<true, false, false, false, false, true, 8>();
+        configured.store(true, std::memory_order_release);
+    });
+}
+
+template <typename Fn>
+void dispatch_bool(bool flag, Fn&& fn) {
+    flag ? fn(std::true_type{}) : fn(std::false_type{});
+}
+
+template <typename Fn>
+void dispatch_width(int width, Fn&& fn) {
+    (width == 512) ? fn(std::integral_constant<int, 512>{})
+                   : fn(std::integral_constant<int, 256>{});
+}
+
+inline unsigned int ln_bwd_w_blocks(int rows, unsigned int max_blocks) noexcept {
+    const unsigned int need_blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
+    return (need_blocks < max_blocks) ? need_blocks : max_blocks;
 }
 
 __global__ __launch_bounds__(256) void dual_res_fallback_kernel(
@@ -551,41 +503,54 @@ bool try_launch_ln_bwd_bf16_wide(
     float* dx_bias_grad_f32,
     cudaStream_t stream
 ) {
-    if ((width != 256 && width != 512) || !ptr_aligned16(dy) || !ptr_aligned16(x) ||
-        !ptr_aligned16(gamma) || !ptr_aligned16(dx)) {
+    if (rows <= 0) {
+        return true;
+    }
+    if ((width != 256 && width != 512) || !detail::ptr_aligned_2d(dy, width) ||
+        !detail::ptr_aligned_2d(x, width) || !detail::ptr_aligned16(gamma) ||
+        !detail::ptr_aligned_2d(dx, width)) {
         return false;
     }
     if (width == 512) {
-        launch_standard_w<512>(
-            dy,
-            x,
-            gamma,
-            mean,
-            rstd,
-            dx,
-            dgamma_f32,
-            dbeta_f32,
-            rows,
-            add_dx,
-            dx_bias_grad_f32,
-            stream
-        );
-    } else {
-        launch_standard_w<256>(
-            dy,
-            x,
-            gamma,
-            mean,
-            rstd,
-            dx,
-            dgamma_f32,
-            dbeta_f32,
-            rows,
-            add_dx,
-            dx_bias_grad_f32,
-            stream
-        );
+        ensure_ln_bwd_w_carveout(stream);
     }
+    const LnBwdWArgs args{
+        dy,
+        x,
+        gamma,
+        mean,
+        rstd,
+        dx,
+        nullptr,
+        nullptr,
+        dgamma_f32,
+        dbeta_f32,
+        dx_bias_grad_f32,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        rows,
+        0
+    };
+    dispatch_width(width, [&](auto w_tag) {
+        dispatch_bool(add_dx, [&](auto add_t) {
+            dispatch_bool(dx_bias_grad_f32 != nullptr, [&](auto bg_t) {
+                constexpr unsigned int kMaxBlocks =
+                    static_cast<unsigned int>(48 * ln_bwd_min_blocks<w_tag.value>());
+                const unsigned int blocks = ln_bwd_w_blocks(rows, kMaxBlocks);
+                ln_bwd_bf16_w_kernel<
+                    w_tag.value,
+                    add_t.value,
+                    bg_t.value,
+                    false,
+                    false,
+                    false,
+                    false><<<blocks, 128U, 0U, stream>>>(args);
+            });
+        });
+    });
     return true;
 }
 
@@ -614,47 +579,54 @@ void launch_ln_bwd_attnres_normff_bf16(
     if (rows <= 0) {
         return;
     }
-    if ((width == 256 || width == 512) && ptr_aligned16(dy) && ptr_aligned16(x) &&
-        ptr_aligned16(gamma) && ptr_aligned16(d_ln_out) && ptr_aligned16(dual_res_in) &&
-        ptr_aligned16(dual_res_out) && ptr_aligned8(dx_fp8_e5m2)) {
-        const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
-        const bool fp8_out = (dx_fp8_e5m2 != nullptr);
-        auto run = [&](auto w_tag, auto fp8_tag) {
-            ln_bwd_bf16_w_kernel<w_tag.value, false, true, fp8_tag.value, true, false>
-                <<<blocks, 64U, 0U, stream>>>(
-                    dy,
-                    x,
-                    gamma,
-                    mean,
-                    rstd,
-                    d_ln_out,
-                    dual_res_in,
-                    dual_res_out,
-                    dgamma_f32,
-                    dbeta_f32,
-                    dx_bias_grad_f32,
-                    fp8_tag.value ? dx_fp8_e5m2 : nullptr,
-                    fp8_tag.value ? d_inv_scale : nullptr,
-                    fp8_tag.value ? d_amax_cur : nullptr,
-                    nullptr,
-                    nullptr,
-                    rows,
-                    0
-                );
-        };
+    const bool fp8_out = (dx_fp8_e5m2 != nullptr);
+    if ((width == 256 || width == 512) && detail::ptr_aligned_2d(dy, width) &&
+        detail::ptr_aligned_2d(x, width) && detail::ptr_aligned16(gamma) &&
+        detail::ptr_aligned_2d(d_ln_out, width) && detail::ptr_aligned_2d(dual_res_in, width) &&
+        detail::ptr_aligned_2d(dual_res_out, width) &&
+        detail::ptr_aligned_fp8(dx_fp8_e5m2, width) && (!fp8_out || d_inv_scale != nullptr)) {
         if (width == 512) {
-            if (fp8_out) {
-                run(std::integral_constant<int, 512>{}, std::true_type{});
-            } else {
-                run(std::integral_constant<int, 512>{}, std::false_type{});
-            }
-        } else {
-            if (fp8_out) {
-                run(std::integral_constant<int, 256>{}, std::true_type{});
-            } else {
-                run(std::integral_constant<int, 256>{}, std::false_type{});
-            }
+            ensure_ln_bwd_w_carveout(stream);
         }
+        const LnBwdWArgs args{
+            dy,
+            x,
+            gamma,
+            mean,
+            rstd,
+            d_ln_out,
+            dual_res_in,
+            dual_res_out,
+            dgamma_f32,
+            dbeta_f32,
+            dx_bias_grad_f32,
+            fp8_out ? dx_fp8_e5m2 : nullptr,
+            fp8_out ? d_inv_scale : nullptr,
+            fp8_out ? d_amax_cur : nullptr,
+            nullptr,
+            nullptr,
+            rows,
+            0
+        };
+        dispatch_width(width, [&](auto w_tag) {
+            dispatch_bool(dx_bias_grad_f32 != nullptr, [&](auto bg_tag) {
+                dispatch_bool(fp8_out, [&](auto fp8_tag) {
+                    dispatch_bool(dual_res_out != nullptr, [&](auto dro_tag) {
+                        constexpr unsigned int kMaxBlocks =
+                            static_cast<unsigned int>(48 * ln_bwd_min_blocks<w_tag.value>());
+                        const unsigned int blocks = ln_bwd_w_blocks(rows, kMaxBlocks);
+                        ln_bwd_bf16_w_kernel<
+                            w_tag.value,
+                            false,
+                            bg_tag.value,
+                            fp8_tag.value,
+                            true,
+                            dro_tag.value,
+                            false><<<blocks, 128U, 0U, stream>>>(args);
+                    });
+                });
+            });
+        });
         return;
     }
     launch_ln_bwd_bf16(
@@ -710,55 +682,45 @@ bool try_launch_ln_bwd_bf16_fused_gate_dx(
     if (rows <= 0) {
         return true;
     }
-    if ((width != 256 && width != 512) || heads <= 0 || heads > 8 || !ptr_aligned16(dy) ||
-        !ptr_aligned16(x) || !ptr_aligned16(gamma) || !ptr_aligned16(w_gate) ||
-        !ptr_aligned16(dx_inout)) {
+    if ((width != 256 && width != 512) || heads <= 0 || heads > 8 ||
+        !detail::ptr_aligned_2d(dy, width) || !detail::ptr_aligned_2d(x, width) ||
+        !detail::ptr_aligned16(gamma) || !detail::ptr_aligned16(w_gate) ||
+        !detail::ptr_aligned_2d(dx_inout, width)) {
         return false;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
     if (width == 512) {
-        ln_bwd_bf16_w_kernel<512, true, false, false, false, true><<<blocks, 64U, 0U, stream>>>(
-            dy,
-            x,
-            gamma,
-            mean,
-            rstd,
-            dx_inout,
-            nullptr,
-            nullptr,
-            dgamma_f32,
-            dbeta_f32,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            gate_dz,
-            w_gate,
-            rows,
-            heads
-        );
-    } else {
-        ln_bwd_bf16_w_kernel<256, true, false, false, false, true><<<blocks, 64U, 0U, stream>>>(
-            dy,
-            x,
-            gamma,
-            mean,
-            rstd,
-            dx_inout,
-            nullptr,
-            nullptr,
-            dgamma_f32,
-            dbeta_f32,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            gate_dz,
-            w_gate,
-            rows,
-            heads
-        );
+        ensure_ln_bwd_w_carveout(stream);
     }
+    const LnBwdWArgs args{
+        dy,
+        x,
+        gamma,
+        mean,
+        rstd,
+        dx_inout,
+        nullptr,
+        nullptr,
+        dgamma_f32,
+        dbeta_f32,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        gate_dz,
+        w_gate,
+        rows,
+        heads
+    };
+    dispatch_width(width, [&](auto w_tag) {
+        dispatch_bool(heads == 8, [&](auto h8_tag) {
+            constexpr int kH = h8_tag.value ? 8 : 0;
+            constexpr unsigned int kMaxBlocks =
+                static_cast<unsigned int>(48 * ln_bwd_min_blocks<w_tag.value>());
+            const unsigned int blocks = ln_bwd_w_blocks(rows, kMaxBlocks);
+            ln_bwd_bf16_w_kernel<w_tag.value, true, false, false, false, false, true, kH>
+                <<<blocks, 128U, 0U, stream>>>(args);
+        });
+    });
     return true;
 }
 

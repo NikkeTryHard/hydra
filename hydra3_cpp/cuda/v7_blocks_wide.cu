@@ -36,7 +36,44 @@ __device__ __forceinline__ void accum_gate_head_u4(
     dot = fmaf(x67.y, w67.y, dot);
 }
 
-__global__ __launch_bounds__(128) void g1_attn_gate_fwd_bf16_vec8_kernel(
+__device__ __forceinline__ void scale_gate_chunk(
+    float g,
+    std::size_t row_off,
+    int vc,
+    const __nv_bfloat16* attn_o_pre,
+    __nv_bfloat16* attn_o_out,
+    bool emit_fp8,
+    std::uint8_t* attn_o_fp8_out,
+    float inv_scale,
+    float& local_max
+) {
+    const std::size_t out_off = row_off + static_cast<std::size_t>(vc) * 8U;
+    const Bf16x8 av = load_bf16x8(attn_o_pre + out_off);
+    const float2 a01 = __bfloat1622float2(av.v0);
+    const float2 a23 = __bfloat1622float2(av.v1);
+    const float2 a45 = __bfloat1622float2(av.v2);
+    const float2 a67 = __bfloat1622float2(av.v3);
+    const float o0 = a01.x * g;
+    const float o1 = a01.y * g;
+    const float o2 = a23.x * g;
+    const float o3 = a23.y * g;
+    const float o4 = a45.x * g;
+    const float o5 = a45.y * g;
+    const float o6 = a67.x * g;
+    const float o7 = a67.y * g;
+    if (attn_o_out != nullptr) {
+        store_bf16x8(attn_o_out + out_off, o0, o1, o2, o3, o4, o5, o6, o7);
+    }
+    if (emit_fp8) {
+        store_fp8x8_e4m3(attn_o_fp8_out + out_off, inv_scale, o0, o1, o2, o3, o4, o5, o6, o7);
+        const float m0 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+        const float m1 = fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)));
+        local_max = fmaxf(local_max, fmaxf(m0, m1));
+    }
+}
+
+template <int kFixedHeads = 0, int kFixedWidth = 0>
+__global__ __launch_bounds__(128, 8) void g1_attn_gate_fwd_bf16_vec8_kernel(
     const __nv_bfloat16* attn_o_pre,
     const __nv_bfloat16* __restrict__ x_in,
     const __nv_bfloat16* __restrict__ w_gate,
@@ -48,24 +85,28 @@ __global__ __launch_bounds__(128) void g1_attn_gate_fwd_bf16_vec8_kernel(
     std::uint32_t* __restrict__ d_amax_cur,
     int rows,
     int width,
-    int heads
+    int heads,
+    int rows_per_warp
 ) {
     extern __shared__ uint4 s_w[];
     __shared__ float s_b[8];
     __shared__ float s_g[4][8];
+    __shared__ float s_max[4];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int vec_w = width >> 3;
-    const int hd_vec = (width / heads) >> 3;
+    const int w_val = (kFixedWidth > 0) ? kFixedWidth : width;
+    const int vec_w = w_val >> 3;
+    const int hd_vec = (w_val / ((kFixedHeads > 0) ? kFixedHeads : heads)) >> 3;
+    const int h_cnt = (kFixedHeads > 0) ? kFixedHeads : heads;
 
     const auto* wg_u4 = reinterpret_cast<const uint4*>(w_gate);
-    const int w_tot = heads * vec_w;
+    const int w_tot = h_cnt * vec_w;
     for (int idx = tid; idx < w_tot; idx += 128) {
         s_w[idx] = wg_u4[idx];
     }
-    if (tid < heads) {
+    if (tid < h_cnt) {
         s_b[tid] = (b_gate != nullptr) ? __bfloat162float(b_gate[tid]) : 0.0f;
     }
     __syncthreads();
@@ -74,114 +115,123 @@ __global__ __launch_bounds__(128) void g1_attn_gate_fwd_bf16_vec8_kernel(
     const float inv_scale = emit_fp8 ? *d_inv_scale : 0.0f;
     float local_max = 0.0f;
 
-    for (int r_off = 0; r_off < 2; ++r_off) {
-        const int row = static_cast<int>(blockIdx.x) * 8 + warp * 2 + r_off;
+    for (int r_off = 0; r_off < rows_per_warp; ++r_off) {
+        const int row =
+            static_cast<int>(blockIdx.x) * (4 * rows_per_warp) + warp * rows_per_warp + r_off;
         if (row >= rows) {
             break;
         }
-        const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+        const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(w_val);
         const auto* x_row_u4 = reinterpret_cast<const uint4*>(x_in + row_off);
 
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        float d[8]{};
         for (int vc = lane; vc < vec_w; vc += 32) {
             const uint4 xv = x_row_u4[vc];
             const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
             const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
             const float2 x45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
             const float2 x67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-            accum_gate_head_u4(s_w[0 * vec_w + vc], x01, x23, x45, x67, d0);
-            if (heads > 1)
-                accum_gate_head_u4(s_w[1 * vec_w + vc], x01, x23, x45, x67, d1);
-            if (heads > 2)
-                accum_gate_head_u4(s_w[2 * vec_w + vc], x01, x23, x45, x67, d2);
-            if (heads > 3)
-                accum_gate_head_u4(s_w[3 * vec_w + vc], x01, x23, x45, x67, d3);
-            if (heads > 4)
-                accum_gate_head_u4(s_w[4 * vec_w + vc], x01, x23, x45, x67, d4);
-            if (heads > 5)
-                accum_gate_head_u4(s_w[5 * vec_w + vc], x01, x23, x45, x67, d5);
-            if (heads > 6)
-                accum_gate_head_u4(s_w[6 * vec_w + vc], x01, x23, x45, x67, d6);
-            if (heads > 7)
-                accum_gate_head_u4(s_w[7 * vec_w + vc], x01, x23, x45, x67, d7);
+            if constexpr (kFixedHeads > 0) {
+#pragma unroll
+                for (int h = 0; h < kFixedHeads; ++h) {
+                    accum_gate_head_u4(s_w[h * vec_w + vc], x01, x23, x45, x67, d[h]);
+                }
+            } else {
+                unroll_k<0, 8>([&](auto h_tag) {
+                    constexpr int h = decltype(h_tag)::value;
+                    if (h < heads) {
+                        accum_gate_head_u4(s_w[h * vec_w + vc], x01, x23, x45, x67, d[h]);
+                    }
+                });
+            }
         }
 
-        auto finish_gate = [&](int h, float dh) {
-            const float s = warp_sum(dh);
-            if (lane == 0) {
-                const float g = 1.0f / (1.0f + expf(-(s + s_b[h])));
-                s_g[warp][h] = g;
-                if (gate_probs_out != nullptr) {
-                    gate_probs_out
-                        [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-                         static_cast<std::size_t>(h)] = g;
+        if constexpr (kFixedHeads > 0) {
+#pragma unroll
+            for (int h = 0; h < kFixedHeads; ++h) {
+                const float s = warp_sum(d[h]);
+                if (lane == 0) {
+                    const float g = 1.0f / (1.0f + expf(-(s + s_b[h])));
+                    s_g[warp][h] = g;
+                    if (gate_probs_out != nullptr) {
+                        gate_probs_out
+                            [static_cast<std::size_t>(row) * static_cast<std::size_t>(kFixedHeads) +
+                             static_cast<std::size_t>(h)] = g;
+                    }
                 }
             }
-        };
-        finish_gate(0, d0);
-        if (heads > 1)
-            finish_gate(1, d1);
-        if (heads > 2)
-            finish_gate(2, d2);
-        if (heads > 3)
-            finish_gate(3, d3);
-        if (heads > 4)
-            finish_gate(4, d4);
-        if (heads > 5)
-            finish_gate(5, d5);
-        if (heads > 6)
-            finish_gate(6, d6);
-        if (heads > 7)
-            finish_gate(7, d7);
+        } else {
+            unroll_k<0, 8>([&](auto h_tag) {
+                constexpr int h = decltype(h_tag)::value;
+                if (h < heads) {
+                    const float s = warp_sum(d[h]);
+                    if (lane == 0) {
+                        const float g = 1.0f / (1.0f + expf(-(s + s_b[h])));
+                        s_g[warp][h] = g;
+                        if (gate_probs_out != nullptr) {
+                            gate_probs_out
+                                [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
+                                 static_cast<std::size_t>(h)] = g;
+                        }
+                    }
+                }
+            });
+        }
         __syncwarp();
 
-        for (int vc = lane; vc < vec_w; vc += 32) {
-            const int h = vc / hd_vec;
-            const float g = s_g[warp][h];
-            const std::size_t out_off = row_off + static_cast<std::size_t>(vc) * 8U;
-            const Bf16x8 av = load_bf16x8(attn_o_pre + out_off);
-            const float2 a01 = __bfloat1622float2(av.v0);
-            const float2 a23 = __bfloat1622float2(av.v1);
-            const float2 a45 = __bfloat1622float2(av.v2);
-            const float2 a67 = __bfloat1622float2(av.v3);
-            const float o0 = a01.x * g;
-            const float o1 = a01.y * g;
-            const float o2 = a23.x * g;
-            const float o3 = a23.y * g;
-            const float o4 = a45.x * g;
-            const float o5 = a45.y * g;
-            const float o6 = a67.x * g;
-            const float o7 = a67.y * g;
-            if (attn_o_out != nullptr) {
-                store_bf16x8(attn_o_out + out_off, o0, o1, o2, o3, o4, o5, o6, o7);
-            }
-            if (emit_fp8) {
-                store_fp8x8_e4m3(
-                    attn_o_fp8_out + out_off,
+        if constexpr (kFixedHeads == 8 && kFixedWidth == 512) {
+            scale_gate_chunk(
+                s_g[warp][lane >> 3],
+                row_off,
+                lane,
+                attn_o_pre,
+                attn_o_out,
+                emit_fp8,
+                attn_o_fp8_out,
+                inv_scale,
+                local_max
+            );
+            scale_gate_chunk(
+                s_g[warp][4 + (lane >> 3)],
+                row_off,
+                lane + 32,
+                attn_o_pre,
+                attn_o_out,
+                emit_fp8,
+                attn_o_fp8_out,
+                inv_scale,
+                local_max
+            );
+        } else {
+            for (int vc = lane; vc < vec_w; vc += 32) {
+                scale_gate_chunk(
+                    s_g[warp][vc / hd_vec],
+                    row_off,
+                    vc,
+                    attn_o_pre,
+                    attn_o_out,
+                    emit_fp8,
+                    attn_o_fp8_out,
                     inv_scale,
-                    o0,
-                    o1,
-                    o2,
-                    o3,
-                    o4,
-                    o5,
-                    o6,
-                    o7
+                    local_max
                 );
-                const float m0 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
-                const float m1 = fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)));
-                local_max = fmaxf(local_max, fmaxf(m0, m1));
             }
         }
     }
 
     if (emit_fp8) {
         local_max = warp_max_ln(local_max);
-        if (lane == 0 && isfinite(local_max)) {
-            const std::uint32_t u = __float_as_uint(local_max);
-            if (u > *d_amax_cur) {
-                atomicMax(d_amax_cur, u);
+        if (lane == 0) {
+            s_max[warp] = local_max;
+        }
+        __syncthreads();
+        if (tid == 0 && d_amax_cur != nullptr) {
+            const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+            if (isfinite(cta_max)) {
+                const std::uint32_t u = __float_as_uint(cta_max);
+                if (u > *d_amax_cur) {
+                    atomicMax(d_amax_cur, u);
+                }
             }
         }
     }
@@ -333,6 +383,110 @@ __global__ __launch_bounds__(128) void g1_gate_proj_dx_bf16_vec8_kernel(
     }
 }
 
+template <int kN>
+struct DwAcc {
+    float v[static_cast<std::size_t>(kN)]{};
+};
+
+template <int kFixedHeads, bool kUseVec256>
+constexpr int g1_dw_min_blocks() noexcept {
+    if constexpr (!kUseVec256) {
+        return 6;
+    } else if constexpr (kFixedHeads > 0 && kFixedHeads <= 4) {
+        return 5;
+    } else {
+        return 3;
+    }
+}
+
+template <int kFixedHeads = 0, bool kUseVec256 = false>
+__global__
+__launch_bounds__(128, g1_dw_min_blocks<kFixedHeads, kUseVec256>()) void g1_gate_proj_dw_bf16_vec4_kernel(
+    const float* __restrict__ d_z,
+    const __nv_bfloat16* __restrict__ x_in,
+    float* __restrict__ d_w_gate_f32,
+    int rows,
+    int width,
+    int heads
+) {
+    constexpr int kAccHeads = (kFixedHeads > 0) ? kFixedHeads : 8;
+    constexpr int kElems = kUseVec256 ? 16 : 4;
+    constexpr int kTileCols = kElems * 32;
+    const int tx = static_cast<int>(threadIdx.x);
+    const int ty = static_cast<int>(threadIdx.y);
+    const int col_base = static_cast<int>(blockIdx.x) * kTileCols;
+    const int col = col_base + tx * kElems;
+    const int row_start = static_cast<int>(blockIdx.y) * 4 + ty;
+    const int row_stride = static_cast<int>(gridDim.y) * 4;
+    const int h_cnt = (kFixedHeads > 0) ? kFixedHeads : heads;
+
+    DwAcc<kElems> acc[kAccHeads]{};
+    auto accum_pair = [&](auto p_tag, __nv_bfloat162 x2, const float* dz_r) {
+        constexpr int kOff = decltype(p_tag)::value * 2;
+        const float2 xf = __bfloat1622float2(x2);
+        unroll_k<0, kAccHeads>([&](auto h_tag) {
+            constexpr int kH = decltype(h_tag)::value;
+            if constexpr (kFixedHeads > 0) {
+                const float z = __ldg(dz_r + kH);
+                acc[kH].v[kOff] = fmaf(z, xf.x, acc[kH].v[kOff]);
+                acc[kH].v[kOff + 1] = fmaf(z, xf.y, acc[kH].v[kOff + 1]);
+            } else if (kH < heads) {
+                const float z = __ldg(dz_r + kH);
+                acc[kH].v[kOff] = fmaf(z, xf.x, acc[kH].v[kOff]);
+                acc[kH].v[kOff + 1] = fmaf(z, xf.y, acc[kH].v[kOff + 1]);
+            }
+        });
+    };
+
+    for (int r = row_start; r < rows; r += row_stride) {
+        const std::size_t x_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
+            static_cast<std::size_t>(col);
+        const float* dz_r = d_z + static_cast<std::size_t>(r) * static_cast<std::size_t>(h_cnt);
+        if constexpr (kUseVec256) {
+            const Bf16x16 xv = load_bf16x16_stream(x_in + x_off);
+            accum_pair(std::integral_constant<int, 0>{}, xv.lo.v0, dz_r);
+            accum_pair(std::integral_constant<int, 1>{}, xv.lo.v1, dz_r);
+            accum_pair(std::integral_constant<int, 2>{}, xv.lo.v2, dz_r);
+            accum_pair(std::integral_constant<int, 3>{}, xv.lo.v3, dz_r);
+            accum_pair(std::integral_constant<int, 4>{}, xv.hi.v0, dz_r);
+            accum_pair(std::integral_constant<int, 5>{}, xv.hi.v1, dz_r);
+            accum_pair(std::integral_constant<int, 6>{}, xv.hi.v2, dz_r);
+            accum_pair(std::integral_constant<int, 7>{}, xv.hi.v3, dz_r);
+        } else {
+            const Bf16x4 xv = load_bf16x4(x_in + x_off);
+            accum_pair(std::integral_constant<int, 0>{}, xv.lo, dz_r);
+            accum_pair(std::integral_constant<int, 1>{}, xv.hi, dz_r);
+        }
+    }
+
+    __shared__ float s_red[4U][static_cast<std::size_t>(kElems)][33U];
+    const int tid = ty * 32 + tx;
+    unroll_k<0, kAccHeads>([&](auto h_tag) {
+        constexpr int kH = decltype(h_tag)::value;
+        if (kFixedHeads > 0 || kH < heads) {
+            unroll_k<0, kElems>([&](auto j) {
+                s_red[ty][j.value][tx] = acc[kH].v[j.value];
+            });
+            __syncthreads();
+            for (int c = tid; c < kTileCols; c += 128) {
+                const int cl = c / kElems;
+                const int j = c & (kElems - 1);
+                const float tot =
+                    s_red[0][j][cl] + s_red[1][j][cl] + s_red[2][j][cl] + s_red[3][j][cl];
+                if (tot != 0.0f) {
+                    atomicAdd(
+                        &d_w_gate_f32
+                            [static_cast<std::size_t>(kH) * static_cast<std::size_t>(width) +
+                             static_cast<std::size_t>(col_base + c)],
+                        tot
+                    );
+                }
+            }
+            __syncthreads();
+        }
+    });
+}
+
 __global__ __launch_bounds__(128) void g1_gate_proj_dw_bf16_vec_kernel(
     const float* __restrict__ d_z,
     const __nv_bfloat16* __restrict__ x_in,
@@ -451,29 +605,46 @@ bool try_launch_g1_attn_gate_fwd_bf16_wide(
     int heads,
     cudaStream_t stream
 ) {
+    if (heads <= 0 || heads > 8 || width <= 0 || width > 1024 || (width % heads) != 0 ||
+        (width % 8) != 0) {
+        return false;
+    }
     const int hd = width / heads;
-    if (heads <= 0 || heads > 8 || width <= 0 || width > 1024 || (width % 8) != 0 ||
-        (hd % 8) != 0 || !ptr_aligned16(attn_o_pre) || !ptr_aligned16(x_in) ||
+    if ((hd % 8) != 0 || !ptr_aligned16(attn_o_pre) || !ptr_aligned16(x_in) ||
         !ptr_aligned16(w_gate) || !ptr_aligned16(attn_o_out) || !ptr_aligned8(attn_o_fp8_out)) {
         return false;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(rows) + 7U) / 8U;
+    const int rpw = std::clamp(rows / (288 * 4), 1, 8);
+    const unsigned int rows_per_cta = static_cast<unsigned int>(4 * rpw);
+    const unsigned int blocks =
+        (static_cast<unsigned int>(rows) + rows_per_cta - 1U) / rows_per_cta;
     const std::size_t smem_bytes =
         static_cast<std::size_t>(heads) * static_cast<std::size_t>(width >> 3) * sizeof(uint4);
-    g1_attn_gate_fwd_bf16_vec8_kernel<<<blocks, 128U, smem_bytes, stream>>>(
-        attn_o_pre,
-        x_in,
-        w_gate,
-        b_gate,
-        attn_o_out,
-        gate_probs_out,
-        attn_o_fp8_out,
-        d_inv_scale,
-        d_amax_cur,
-        rows,
-        width,
-        heads
-    );
+    auto launch = [&](auto h_tag, auto w_tag) {
+        g1_attn_gate_fwd_bf16_vec8_kernel<h_tag.value, w_tag.value>
+            <<<blocks, 128U, smem_bytes, stream>>>(
+                attn_o_pre,
+                x_in,
+                w_gate,
+                b_gate,
+                attn_o_out,
+                gate_probs_out,
+                attn_o_fp8_out,
+                d_inv_scale,
+                d_amax_cur,
+                rows,
+                width,
+                heads,
+                rpw
+            );
+    };
+    if (heads == 8 && width == 512) {
+        launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 512>{});
+    } else if (heads == 8) {
+        launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 0>{});
+    } else {
+        launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    }
     return true;
 }
 
@@ -489,8 +660,11 @@ bool try_launch_g1_attn_gate_bwd_bf16_wide(
     int heads,
     cudaStream_t stream
 ) {
+    if (heads <= 0 || width <= 0 || (width % heads) != 0 || (width % 8) != 0) {
+        return false;
+    }
     const int hd = width / heads;
-    if (hd != 64 || (width % 8) != 0 || !ptr_aligned16(d_y) || !ptr_aligned16(attn_o_pre) ||
+    if (hd != 64 || !ptr_aligned16(d_y) || !ptr_aligned16(attn_o_pre) ||
         !ptr_aligned16(d_attn_o_pre_out)) {
         return false;
     }
@@ -550,7 +724,36 @@ bool try_launch_g1_gate_proj_dw_bf16_wide(
         ((reinterpret_cast<std::uintptr_t>(x_in) & 3U) != 0U)) {
         return false;
     }
-    const int splits = (rows <= 256) ? 1 : std::min(32, (rows + 127) / 128);
+    if ((width % 512) == 0 && ptr_aligned32(x_in)) {
+        const unsigned int gx = static_cast<unsigned int>(width / 512);
+        const int max_splits = std::max(1, ((heads == 4) ? 240 : 144) / static_cast<int>(gx));
+        const int splits = std::clamp((rows + 15) / 16, 1, max_splits);
+        const dim3 grid(gx, static_cast<unsigned int>(splits));
+        if (heads == 8) {
+            g1_gate_proj_dw_bf16_vec4_kernel<8, true>
+                <<<grid, dim3(32U, 4U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        } else if (heads == 4) {
+            g1_gate_proj_dw_bf16_vec4_kernel<4, true>
+                <<<grid, dim3(32U, 4U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        } else {
+            g1_gate_proj_dw_bf16_vec4_kernel<0, true>
+                <<<grid, dim3(32U, 4U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        }
+        return true;
+    }
+    if ((width % 128) == 0 && ((reinterpret_cast<std::uintptr_t>(x_in) & 7U) == 0U)) {
+        const int splits = std::clamp((rows + 15) / 16, 1, 72);
+        const dim3 grid(static_cast<unsigned int>(width / 128), static_cast<unsigned int>(splits));
+        if (heads == 8) {
+            g1_gate_proj_dw_bf16_vec4_kernel<8, false>
+                <<<grid, dim3(32U, 4U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        } else {
+            g1_gate_proj_dw_bf16_vec4_kernel<0, false>
+                <<<grid, dim3(32U, 4U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        }
+        return true;
+    }
+    const int splits = std::clamp((rows + 15) / 16, 1, 32);
     const dim3 grid(static_cast<unsigned int>(width / 64), static_cast<unsigned int>(splits));
     g1_gate_proj_dw_bf16_vec_kernel<<<grid, dim3(32U, 4U), 0U, stream>>>(
         d_z,

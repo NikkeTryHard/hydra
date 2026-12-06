@@ -2,9 +2,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 
@@ -17,136 +19,80 @@ namespace hydra3::kernels {
 
 namespace {
 
-__device__ __forceinline__ void bf16x8_to_f8(
-    const detail::Bf16x8& v,
-    float& r0,
-    float& r1,
-    float& r2,
-    float& r3,
-    float& r4,
-    float& r5,
-    float& r6,
-    float& r7
-) {
-    const float2 f0 = __bfloat1622float2(v.v0);
-    const float2 f1 = __bfloat1622float2(v.v1);
-    const float2 f2 = __bfloat1622float2(v.v2);
-    const float2 f3 = __bfloat1622float2(v.v3);
-    r0 = f0.x;
-    r1 = f0.y;
-    r2 = f1.x;
-    r3 = f1.y;
-    r4 = f2.x;
-    r5 = f2.y;
-    r6 = f3.x;
-    r7 = f3.y;
+__device__ __forceinline__ float dot4_u2(float4 v, std::uint32_t u0, std::uint32_t u1, float acc) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+    return fmaf(v.x, f0.x, fmaf(v.y, f0.y, fmaf(v.z, f1.x, fmaf(v.w, f1.y, acc))));
 }
 
-__device__ __forceinline__ void fma8_from_bf16(
-    const detail::Bf16x8& v,
-    float a,
-    float& r0,
-    float& r1,
-    float& r2,
-    float& r3,
-    float& r4,
-    float& r5,
-    float& r6,
-    float& r7
+__device__ __forceinline__ void emit_g1_gate_512_h8(
+    float4 a,
+    float4 b,
+    float4 c,
+    float4 d,
+    const __nv_bfloat16* __restrict__ w_gate,
+    const __nv_bfloat16* __restrict__ b_gate,
+    float* __restrict__ gate_probs_out,
+    int row,
+    int col,
+    int lane
 ) {
-    const float2 f0 = __bfloat1622float2(v.v0);
-    const float2 f1 = __bfloat1622float2(v.v1);
-    const float2 f2 = __bfloat1622float2(v.v2);
-    const float2 f3 = __bfloat1622float2(v.v3);
-    r0 = fmaf(a, f0.x, r0);
-    r1 = fmaf(a, f0.y, r1);
-    r2 = fmaf(a, f1.x, r2);
-    r3 = fmaf(a, f1.y, r3);
-    r4 = fmaf(a, f2.x, r4);
-    r5 = fmaf(a, f2.y, r5);
-    r6 = fmaf(a, f3.x, r6);
-    r7 = fmaf(a, f3.y, r7);
-}
-
-__device__ __forceinline__ void round_bf16_8(
-    float& r0,
-    float& r1,
-    float& r2,
-    float& r3,
-    float& r4,
-    float& r5,
-    float& r6,
-    float& r7,
-    __nv_bfloat16* opt_out
-) {
-    const __nv_bfloat162 b0 = __floats2bfloat162_rn(r0, r1);
-    const __nv_bfloat162 b1 = __floats2bfloat162_rn(r2, r3);
-    const __nv_bfloat162 b2 = __floats2bfloat162_rn(r4, r5);
-    const __nv_bfloat162 b3 = __floats2bfloat162_rn(r6, r7);
-    if (opt_out != nullptr) {
-        detail::store_bf16x8_raw(opt_out, b0, b1, b2, b3);
-    }
-    const float2 f0 = __bfloat1622float2(b0);
-    const float2 f1 = __bfloat1622float2(b1);
-    const float2 f2 = __bfloat1622float2(b2);
-    const float2 f3 = __bfloat1622float2(b3);
-    r0 = f0.x;
-    r1 = f0.y;
-    r2 = f1.x;
-    r3 = f1.y;
-    r4 = f2.x;
-    r5 = f2.y;
-    r6 = f3.x;
-    r7 = f3.y;
-}
-
-template <bool kFp8Out>
-__device__ __forceinline__ void emit_ln_8(
-    float x0,
-    float x1,
-    float x2,
-    float x3,
-    float x4,
-    float x5,
-    float x6,
-    float x7,
-    const __nv_bfloat16* gamma_ptr,
-    const __nv_bfloat16* beta_ptr,
-    float m,
-    float rs,
-    __nv_bfloat16* bf16_dst,
-    std::uint8_t* fp8_dst,
-    float inv_scale,
-    float& local_max
-) {
-    const detail::Bf16x8 gm = detail::load_bf16x8(gamma_ptr);
-    const detail::Bf16x8 bt = detail::load_bf16x8(beta_ptr);
-    const float2 gm0 = __bfloat1622float2(gm.v0), bt0 = __bfloat1622float2(bt.v0);
-    const float2 gm1 = __bfloat1622float2(gm.v1), bt1 = __bfloat1622float2(bt.v1);
-    const float2 gm2 = __bfloat1622float2(gm.v2), bt2 = __bfloat1622float2(bt.v2);
-    const float2 gm3 = __bfloat1622float2(gm.v3), bt3 = __bfloat1622float2(bt.v3);
-
-    const float y0 = fmaf((x0 - m) * rs, gm0.x, bt0.x);
-    const float y1 = fmaf((x1 - m) * rs, gm0.y, bt0.y);
-    const float y2 = fmaf((x2 - m) * rs, gm1.x, bt1.x);
-    const float y3 = fmaf((x3 - m) * rs, gm1.y, bt1.y);
-    const float y4 = fmaf((x4 - m) * rs, gm2.x, bt2.x);
-    const float y5 = fmaf((x5 - m) * rs, gm2.y, bt2.y);
-    const float y6 = fmaf((x6 - m) * rs, gm3.x, bt3.x);
-    const float y7 = fmaf((x7 - m) * rs, gm3.y, bt3.y);
-
-    if constexpr (kFp8Out) {
-        detail::store_fp8x8_e4m3(fp8_dst, inv_scale, y0, y1, y2, y3, y4, y5, y6, y7);
-        const float m0 = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-        const float m1 = fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7)));
-        local_max = fmaxf(local_max, fmaxf(m0, m1));
-    } else {
-        detail::store_bf16x8(bf16_dst, y0, y1, y2, y3, y4, y5, y6, y7);
+#pragma unroll 1
+    for (int h = 0; h < 8; ++h) {
+        const auto* wp = reinterpret_cast<const uint4*>(
+            w_gate + static_cast<std::size_t>(h) * 512U + static_cast<std::size_t>(col)
+        );
+        const uint4 w0 = __ldg(wp);
+        const uint4 w1 = __ldg(wp + 1);
+        float dot = dot4_u2(a, w0.x, w0.y, 0.0f);
+        dot = dot4_u2(b, w0.z, w0.w, dot);
+        dot = dot4_u2(c, w1.x, w1.y, dot);
+        dot = detail::warp_sum(dot4_u2(d, w1.z, w1.w, dot));
+        if (lane == 0) {
+            const float bv = (b_gate != nullptr) ? __bfloat162float(__ldg(b_gate + h)) : 0.0f;
+            gate_probs_out[static_cast<std::size_t>(row) * 8U + static_cast<std::size_t>(h)] =
+                1.0f / (1.0f + expf(-(dot + bv)));
+        }
     }
 }
 
-template <int kWidth, int kN, bool kFp8Out>
-__global__ __launch_bounds__(128) void block_attnres_fwd_ln_bf16_w_kernel(
+__global__ __launch_bounds__(128) void g1_gate_probs_only_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ w_gate,
+    const __nv_bfloat16* __restrict__ b_gate,
+    float* __restrict__ gate_probs_out,
+    int rows,
+    int width,
+    int heads
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row >= rows) {
+        return;
+    }
+    const __nv_bfloat16* xr =
+        x_in + static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+    for (int h = 0; h < heads; ++h) {
+        const __nv_bfloat16* wr =
+            w_gate + static_cast<std::size_t>(h) * static_cast<std::size_t>(width);
+        float dot = 0.0f;
+        for (int c = lane; c < width; c += 32) {
+            dot = fmaf(__bfloat162float(xr[c]), __bfloat162float(wr[c]), dot);
+        }
+        dot = detail::warp_sum(dot);
+        if (lane == 0) {
+            const float b = (b_gate != nullptr) ? __bfloat162float(b_gate[h]) : 0.0f;
+            gate_probs_out
+                [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
+                 static_cast<std::size_t>(h)] = 1.0f / (1.0f + expf(-(dot + b)));
+        }
+    }
+}
+
+template <int kWidth, int kN, bool kFp8Out, bool kEmitG1Gate = false>
+__global__
+__launch_bounds__(128, (kWidth == 512) ? ((kN <= 2 && !kEmitG1Gate) ? 8 : 6) : 8) void block_attnres_fwd_ln_bf16_w_kernel(
     const __nv_bfloat16* __restrict__ s0,
     const __nv_bfloat16* __restrict__ s1,
     const __nv_bfloat16* __restrict__ s2,
@@ -164,200 +110,234 @@ __global__ __launch_bounds__(128) void block_attnres_fwd_ln_bf16_w_kernel(
     float* __restrict__ ln_rstd_out,
     const float* __restrict__ d_inv_scale,
     std::uint32_t* __restrict__ d_amax_cur,
-    int rows
+    const __nv_bfloat16* __restrict__ g1_w_gate,
+    const __nv_bfloat16* __restrict__ g1_b_gate,
+    float* __restrict__ g1_gate_probs_out,
+    int rows,
+    int rows_per_warp
 ) {
     static_assert(kWidth == 256 || kWidth == 512, "supported widths");
     constexpr bool kHasCh1 = (kWidth == 512);
+    constexpr int kElemsPerLane = kWidth / 32;
+    constexpr std::size_t kSmemWords = static_cast<std::size_t>(kWidth / 64);
     constexpr float kInvW = 1.0f / static_cast<float>(kWidth);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int row_start = static_cast<int>(blockIdx.x) * (4 * rows_per_warp) + warp * rows_per_warp;
+    const int col = lane * kElemsPerLane;
 
-    alignas(16) __shared__ __nv_bfloat16 s_q[static_cast<std::size_t>(kWidth)];
+    __shared__ std::uint32_t s_const[3U][kSmemWords][32U];
+    __shared__ const __nv_bfloat16* s_ptrs[5U];
     __shared__ float s_rms_inv[4U][static_cast<std::size_t>(kN)];
     __shared__ float s_alpha[4U][static_cast<std::size_t>(kN)];
+    __shared__ float s_max[4U];
 
-    if (tid * 8 < kWidth) {
-        *reinterpret_cast<uint4*>(s_q + tid * 8) = *reinterpret_cast<const uint4*>(query + tid * 8);
+    if (tid == 0) {
+        s_ptrs[0] = s0;
+        s_ptrs[1] = s1;
+        s_ptrs[2] = s2;
+        s_ptrs[3] = s3;
+        s_ptrs[4] = s4;
+    }
+
+    if (warp < 3) {
+        const __nv_bfloat16* const src_ptr =
+            (warp == 0) ? query : ((warp == 1) ? ln_gamma : ln_beta);
+        const detail::Bf16x8 c0 =
+            (src_ptr != nullptr) ? detail::load_bf16x8(src_ptr + col) : detail::Bf16x8{};
+        detail::store_smem_bf16x8(s_const[warp], 0, lane, c0);
+        if constexpr (kHasCh1) {
+            const detail::Bf16x8 c1 =
+                (src_ptr != nullptr) ? detail::load_bf16x8(src_ptr + col + 8) : detail::Bf16x8{};
+            detail::store_smem_bf16x8(s_const[warp], 4, lane, c1);
+        }
     }
     __syncthreads();
-    if (row >= rows) {
-        return;
-    }
-
-    const int col0 = lane * 8;
-    const int col1 = 256 + lane * 8;
-    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth);
-    const detail::Bf16x8 q0 = detail::load_bf16x8(s_q + col0);
-    detail::Bf16x8 q1{};
-    if constexpr (kHasCh1) {
-        q1 = detail::load_bf16x8(s_q + col1);
-    }
-
-    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-    float r4 = 0.0f, r5 = 0.0f, r6 = 0.0f, r7 = 0.0f;
-    float r8 = 0.0f, r9 = 0.0f, r10 = 0.0f, r11 = 0.0f;
-    float r12 = 0.0f, r13 = 0.0f, r14 = 0.0f, r15 = 0.0f;
-
-    if constexpr (kN == 1) {
-        const detail::Bf16x8 v0 =
-            detail::load_bf16x8(s0 + row_off + static_cast<std::size_t>(col0));
-        bf16x8_to_f8(v0, r0, r1, r2, r3, r4, r5, r6, r7);
-        float sq_sum =
-            r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4 + r5 * r5 + r6 * r6 + r7 * r7;
-        if constexpr (kHasCh1) {
-            const detail::Bf16x8 v1 =
-                detail::load_bf16x8(s0 + row_off + static_cast<std::size_t>(col1));
-            bf16x8_to_f8(v1, r8, r9, r10, r11, r12, r13, r14, r15);
-            sq_sum += r8 * r8 + r9 * r9 + r10 * r10 + r11 * r11 + r12 * r12 + r13 * r13 +
-                r14 * r14 + r15 * r15;
-        }
-        if (rms_inv_out != nullptr) {
-            sq_sum = detail::warp_sum(sq_sum);
-            if (lane == 0) {
-                rms_inv_out[static_cast<std::size_t>(row) * 5U] =
-                    rsqrtf(sq_sum * kInvW + detail::kLnEps);
-            }
-        }
-        if (alpha_out != nullptr && lane == 0) {
-            alpha_out[static_cast<std::size_t>(row) * 5U] = 1.0f;
-        }
-    } else {
-        detail::unroll_k<0, kN>([&](auto k_tag) {
-            constexpr int k = decltype(k_tag)::value;
-            const __nv_bfloat16* src = detail::pick_ptr<k>(s0, s1, s2, s3, s4) + row_off;
-            const detail::Bf16x8 v0 = detail::load_bf16x8(src + static_cast<std::size_t>(col0));
-            float sq_sum = detail::dot8(v0, v0);
-            float qdot = detail::dot8(q0, v0);
-            if constexpr (kHasCh1) {
-                const detail::Bf16x8 v1 = detail::load_bf16x8(src + static_cast<std::size_t>(col1));
-                sq_sum += detail::dot8(v1, v1);
-                qdot += detail::dot8(q1, v1);
-            }
-            sq_sum = detail::warp_sum(sq_sum);
-            qdot = detail::warp_sum(qdot);
-            if (lane == 0) {
-                const float r_k = rsqrtf(sq_sum * kInvW + detail::kLnEps);
-                s_rms_inv[warp][k] = r_k;
-                s_alpha[warp][k] = qdot * r_k;
-            }
-        });
-        __syncwarp();
-
-        if (lane == 0) {
-            float mx = s_alpha[warp][0];
-            for (int k = 1; k < kN; ++k) {
-                mx = fmaxf(mx, s_alpha[warp][k]);
-            }
-            float se = 0.0f;
-            for (int k = 0; k < kN; ++k) {
-                const float e = expf(s_alpha[warp][k] - mx);
-                s_alpha[warp][k] = e;
-                se += e;
-            }
-            const float inv_se = 1.0f / se;
-            for (int k = 0; k < kN; ++k) {
-                const float a = s_alpha[warp][k] * inv_se;
-                s_alpha[warp][k] = a;
-                const std::size_t st_idx =
-                    static_cast<std::size_t>(row) * 5U + static_cast<std::size_t>(k);
-                if (alpha_out != nullptr) {
-                    alpha_out[st_idx] = a;
-                }
-                if (rms_inv_out != nullptr) {
-                    rms_inv_out[st_idx] = s_rms_inv[warp][k];
-                }
-            }
-        }
-        __syncwarp();
-
-        detail::unroll_k<0, kN>([&](auto k_tag) {
-            constexpr int k = decltype(k_tag)::value;
-            const float ak = s_alpha[warp][k];
-            const __nv_bfloat16* src = detail::pick_ptr<k>(s0, s1, s2, s3, s4) + row_off;
-            const detail::Bf16x8 v0 = detail::load_bf16x8(src + static_cast<std::size_t>(col0));
-            fma8_from_bf16(v0, ak, r0, r1, r2, r3, r4, r5, r6, r7);
-            if constexpr (kHasCh1) {
-                const detail::Bf16x8 v1 = detail::load_bf16x8(src + static_cast<std::size_t>(col1));
-                fma8_from_bf16(v1, ak, r8, r9, r10, r11, r12, r13, r14, r15);
-            }
-        });
-    }
-
-    round_bf16_8(
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        r5,
-        r6,
-        r7,
-        (res_out != nullptr) ? (res_out + row_off + static_cast<std::size_t>(col0)) : nullptr
-    );
-    if constexpr (kHasCh1) {
-        round_bf16_8(
-            r8,
-            r9,
-            r10,
-            r11,
-            r12,
-            r13,
-            r14,
-            r15,
-            (res_out != nullptr) ? (res_out + row_off + static_cast<std::size_t>(col1)) : nullptr
-        );
-    }
-
-    float sum = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;
-    if constexpr (kHasCh1) {
-        sum += r8 + r9 + r10 + r11 + r12 + r13 + r14 + r15;
-    }
-    const float m = detail::warp_sum(sum) * kInvW;
-
-    const float d0 = r0 - m, d1 = r1 - m, d2 = r2 - m, d3 = r3 - m;
-    const float d4 = r4 - m, d5 = r5 - m, d6 = r6 - m, d7 = r7 - m;
-    float var = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;
-    if constexpr (kHasCh1) {
-        const float d8 = r8 - m, d9 = r9 - m, d10 = r10 - m, d11 = r11 - m;
-        const float d12 = r12 - m, d13 = r13 - m, d14 = r14 - m, d15 = r15 - m;
-        var += d8 * d8 + d9 * d9 + d10 * d10 + d11 * d11 + d12 * d12 + d13 * d13 + d14 * d14 +
-            d15 * d15;
-    }
-    const float rs = rsqrtf(detail::warp_sum(var) * kInvW + detail::kLnEps);
-    if (lane == 0) {
-        if (ln_mean_out != nullptr) {
-            ln_mean_out[row] = m;
-        }
-        if (ln_rstd_out != nullptr) {
-            ln_rstd_out[row] = rs;
-        }
-    }
 
     const float inv_scale = kFp8Out ? *d_inv_scale : 0.0f;
     float local_max = 0.0f;
-    emit_ln_8<kFp8Out>(
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        r5,
-        r6,
-        r7,
-        ln_gamma + col0,
-        ln_beta + col0,
-        m,
-        rs,
-        kFp8Out ? nullptr : (ln_out + row_off + static_cast<std::size_t>(col0)),
-        kFp8Out ? (ln_fp8_out + row_off + static_cast<std::size_t>(col0)) : nullptr,
-        inv_scale,
-        local_max
-    );
-    if constexpr (kHasCh1) {
-        emit_ln_8<kFp8Out>(
+
+    for (int r_off = 0; r_off < rows_per_warp; ++r_off) {
+        const int row = row_start + r_off;
+        if (row >= rows) {
+            break;
+        }
+        const std::size_t row_col =
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
+            static_cast<std::size_t>(col);
+
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        float r8 = 0.0f, r9 = 0.0f, r10 = 0.0f, r11 = 0.0f;
+        float r12 = 0.0f, r13 = 0.0f, r14 = 0.0f, r15 = 0.0f;
+
+        if constexpr (kN == 1) {
+            const auto v = detail::load_lane_evict_last<kWidth>(s0 + row_col);
+            if constexpr (kHasCh1) {
+                detail::bf16x8_to_f8(v.lo, r0, r1, r2, r3, r4, r5, r6, r7);
+                detail::bf16x8_to_f8(v.hi, r8, r9, r10, r11, r12, r13, r14, r15);
+            } else {
+                detail::bf16x8_to_f8(v, r0, r1, r2, r3, r4, r5, r6, r7);
+            }
+            if (rms_inv_out != nullptr) {
+                float sq_sum =
+                    r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4 + r5 * r5 + r6 * r6 + r7 * r7;
+                if constexpr (kHasCh1) {
+                    sq_sum += r8 * r8 + r9 * r9 + r10 * r10 + r11 * r11 + r12 * r12 + r13 * r13 +
+                        r14 * r14 + r15 * r15;
+                }
+                sq_sum = detail::warp_sum(sq_sum);
+                if (lane == 0) {
+                    rms_inv_out[static_cast<std::size_t>(row) * 5U] =
+                        rsqrtf(sq_sum * kInvW + detail::kLnEps);
+                }
+            }
+            if (alpha_out != nullptr && lane == 0) {
+                alpha_out[static_cast<std::size_t>(row) * 5U] = 1.0f;
+            }
+        } else {
+            detail::LaneBf16Vec<kWidth> v_reg0{};
+            detail::LaneBf16Vec<kWidth> v_reg1{};
+
+            auto eval_src = [&](int k, const detail::LaneBf16Vec<kWidth>& v) {
+                float sq_sum = 0.0f;
+                float qdot = 0.0f;
+                detail::score_lane_vec<kWidth>(v, s_const[0], lane, sq_sum, qdot);
+                sq_sum = detail::warp_sum(sq_sum);
+                qdot = detail::warp_sum(qdot);
+                if (lane == 0) {
+                    const float r_k = rsqrtf(sq_sum * kInvW + detail::kLnEps);
+                    s_rms_inv[warp][k] = r_k;
+                    s_alpha[warp][k] = qdot * r_k;
+                }
+            };
+
+            v_reg0 = detail::load_lane_evict_last<kWidth>(s0 + row_col);
+            eval_src(0, v_reg0);
+            v_reg1 = detail::load_lane_evict_last<kWidth>(s1 + row_col);
+            eval_src(1, v_reg1);
+            if constexpr (kN >= 3) {
+#pragma unroll 1
+                for (int k = 2; k < kN; ++k) {
+                    const auto vk = detail::load_lane_evict_last<kWidth>(s_ptrs[k] + row_col);
+                    eval_src(k, vk);
+                }
+            }
+            __syncwarp();
+
+            if (lane == 0) {
+                float mx = s_alpha[warp][0];
+                for (int k = 1; k < kN; ++k) {
+                    mx = fmaxf(mx, s_alpha[warp][k]);
+                }
+                float se = 0.0f;
+                for (int k = 0; k < kN; ++k) {
+                    const float e = expf(s_alpha[warp][k] - mx);
+                    s_alpha[warp][k] = e;
+                    se += e;
+                }
+                const float inv_se = 1.0f / se;
+                for (int k = 0; k < kN; ++k) {
+                    const float a = s_alpha[warp][k] * inv_se;
+                    s_alpha[warp][k] = a;
+                    const std::size_t st_idx =
+                        static_cast<std::size_t>(row) * 5U + static_cast<std::size_t>(k);
+                    if (alpha_out != nullptr) {
+                        alpha_out[st_idx] = a;
+                    }
+                    if (rms_inv_out != nullptr) {
+                        rms_inv_out[st_idx] = s_rms_inv[warp][k];
+                    }
+                }
+            }
+            __syncwarp();
+
+            r0 = 0.0f;
+            r1 = 0.0f;
+            r2 = 0.0f;
+            r3 = 0.0f;
+            r4 = 0.0f;
+            r5 = 0.0f;
+            r6 = 0.0f;
+            r7 = 0.0f;
+            detail::fma_lane_vec<kWidth>(
+                v_reg0,
+                s_alpha[warp][0],
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                r15
+            );
+            detail::fma_lane_vec<kWidth>(
+                v_reg1,
+                s_alpha[warp][1],
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                r15
+            );
+            if constexpr (kN >= 3) {
+#pragma unroll 1
+                for (int k = 2; k < kN; ++k) {
+                    const auto vk = detail::load_lane_evict_last<kWidth>(s_ptrs[k] + row_col);
+                    detail::fma_lane_vec<kWidth>(
+                        vk,
+                        s_alpha[warp][k],
+                        r0,
+                        r1,
+                        r2,
+                        r3,
+                        r4,
+                        r5,
+                        r6,
+                        r7,
+                        r8,
+                        r9,
+                        r10,
+                        r11,
+                        r12,
+                        r13,
+                        r14,
+                        r15
+                    );
+                }
+            }
+        }
+
+        detail::round_bf16_lane<kWidth>(
+            r0,
+            r1,
+            r2,
+            r3,
+            r4,
+            r5,
+            r6,
+            r7,
             r8,
             r9,
             r10,
@@ -366,25 +346,146 @@ __global__ __launch_bounds__(128) void block_attnres_fwd_ln_bf16_w_kernel(
             r13,
             r14,
             r15,
-            ln_gamma + col1,
-            ln_beta + col1,
-            m,
-            rs,
-            kFp8Out ? nullptr : (ln_out + row_off + static_cast<std::size_t>(col1)),
-            kFp8Out ? (ln_fp8_out + row_off + static_cast<std::size_t>(col1)) : nullptr,
-            inv_scale,
-            local_max
+            (res_out != nullptr) ? (res_out + row_col) : nullptr
         );
+
+        float sum = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;
+        if constexpr (kHasCh1) {
+            sum += r8 + r9 + r10 + r11 + r12 + r13 + r14 + r15;
+        }
+        const float m = detail::warp_sum(sum) * kInvW;
+
+        const float d0 = r0 - m, d1 = r1 - m, d2 = r2 - m, d3 = r3 - m;
+        const float d4 = r4 - m, d5 = r5 - m, d6 = r6 - m, d7 = r7 - m;
+        float var = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;
+        if constexpr (kHasCh1) {
+            const float d8 = r8 - m, d9 = r9 - m, d10 = r10 - m, d11 = r11 - m;
+            const float d12 = r12 - m, d13 = r13 - m, d14 = r14 - m, d15 = r15 - m;
+            var += d8 * d8 + d9 * d9 + d10 * d10 + d11 * d11 + d12 * d12 + d13 * d13 + d14 * d14 +
+                d15 * d15;
+        }
+        const float rs = rsqrtf(detail::warp_sum(var) * kInvW + detail::kLnEps);
+        if (lane == 0) {
+            if (ln_mean_out != nullptr) {
+                ln_mean_out[row] = m;
+            }
+            if (ln_rstd_out != nullptr) {
+                ln_rstd_out[row] = rs;
+            }
+        }
+
+        if constexpr (kHasCh1) {
+            detail::emit_ln_16_vecs<kFp8Out>(
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                r15,
+                detail::load_smem_bf16x8(s_const[1], 0, lane),
+                detail::load_smem_bf16x8(s_const[2], 0, lane),
+                detail::load_smem_bf16x8(s_const[1], 4, lane),
+                detail::load_smem_bf16x8(s_const[2], 4, lane),
+                m,
+                rs,
+                kFp8Out ? nullptr : (ln_out + row_col),
+                kFp8Out ? (ln_fp8_out + row_col) : nullptr,
+                inv_scale,
+                local_max
+            );
+            if constexpr (kEmitG1Gate) {
+                emit_g1_gate_512_h8(
+                    make_float4(r0, r1, r2, r3),
+                    make_float4(r4, r5, r6, r7),
+                    make_float4(r8, r9, r10, r11),
+                    make_float4(r12, r13, r14, r15),
+                    g1_w_gate,
+                    g1_b_gate,
+                    g1_gate_probs_out,
+                    row,
+                    col,
+                    lane
+                );
+            }
+        } else {
+            detail::emit_ln_8_vecs<kFp8Out>(
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                detail::load_smem_bf16x8(s_const[1], 0, lane),
+                detail::load_smem_bf16x8(s_const[2], 0, lane),
+                m,
+                rs,
+                kFp8Out ? nullptr : (ln_out + row_col),
+                kFp8Out ? (ln_fp8_out + row_col) : nullptr,
+                inv_scale,
+                local_max
+            );
+        }
     }
+
     if constexpr (kFp8Out) {
         local_max = detail::warp_max_ln(local_max);
-        if (lane == 0 && isfinite(local_max)) {
-            const std::uint32_t u = __float_as_uint(local_max);
-            if (u > *d_amax_cur) {
-                atomicMax(d_amax_cur, u);
+        if (lane == 0) {
+            s_max[warp] = local_max;
+        }
+        __syncthreads();
+        if (tid == 0 && d_amax_cur != nullptr) {
+            const float cta_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+            if (isfinite(cta_max)) {
+                const std::uint32_t u = __float_as_uint(cta_max);
+                if (u > *d_amax_cur) {
+                    atomicMax(d_amax_cur, u);
+                }
             }
         }
     }
+}
+
+void ensure_attnres_fwd_ln_carveout(cudaStream_t stream) noexcept {
+    static std::atomic<bool> configured{false};
+    if (configured.load(std::memory_order_acquire) || detail::attnres_stream_is_capturing(stream)) {
+        return;
+    }
+    static std::once_flag once;
+    std::call_once(once, []() {
+        auto set_n = [](auto w_tag, auto fp8_tag, auto g1_tag) {
+            auto reg = [](const void* fn) {
+                detail::set_preferred_smem_carveout(fn, 25);
+            };
+            reg(reinterpret_cast<const void*>(
+                block_attnres_fwd_ln_bf16_w_kernel<w_tag.value, 3, fp8_tag.value, g1_tag.value>
+            ));
+            reg(reinterpret_cast<const void*>(
+                block_attnres_fwd_ln_bf16_w_kernel<w_tag.value, 4, fp8_tag.value, g1_tag.value>
+            ));
+            reg(reinterpret_cast<const void*>(
+                block_attnres_fwd_ln_bf16_w_kernel<w_tag.value, 5, fp8_tag.value, g1_tag.value>
+            ));
+        };
+        set_n(std::integral_constant<int, 512>{}, std::false_type{}, std::false_type{});
+        set_n(std::integral_constant<int, 512>{}, std::true_type{}, std::false_type{});
+        set_n(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{});
+        set_n(std::integral_constant<int, 512>{}, std::true_type{}, std::true_type{});
+        set_n(std::integral_constant<int, 256>{}, std::false_type{}, std::false_type{});
+        set_n(std::integral_constant<int, 256>{}, std::true_type{}, std::false_type{});
+        configured.store(true, std::memory_order_release);
+    });
 }
 
 __device__ __forceinline__ void accum_delta_chunk(
@@ -589,84 +690,125 @@ void launch_block_attnres_fwd_ln_bf16(
     std::uint32_t* d_amax_cur,
     int rows,
     int width,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const __nv_bfloat16* g1_w_gate,
+    const __nv_bfloat16* g1_b_gate,
+    float* g1_gate_probs_out,
+    int g1_heads
 ) {
     detail::validate_attnres_sources(num_sources, width);
     if (rows <= 0) {
         return;
     }
-    const bool fp8_out = (ln_fp8_out != nullptr);
-    bool aligned = detail::ptr_aligned16(query) && detail::ptr_aligned16(res_out) &&
-        detail::ptr_aligned16(ln_gamma) && detail::ptr_aligned16(ln_beta) &&
-        detail::ptr_aligned16(ln_out) && detail::ptr_aligned8(ln_fp8_out);
-    for (int i = 0; i < num_sources; ++i) {
-        aligned = aligned && detail::ptr_aligned16(sources.ptr[i]);
+    const bool want_g1 = (g1_gate_probs_out != nullptr);
+    if (want_g1 && (g1_w_gate == nullptr || g1_heads <= 0)) {
+        throw std::invalid_argument(
+            "launch_block_attnres_fwd_ln_bf16 g1_gate_probs_out requires g1_w_gate and g1_heads > 0"
+        );
     }
-    if ((width == 256 || width == 512) && aligned) {
-        const unsigned int blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
-        auto run = [&](auto w_tag, auto n_tag, auto fp8_tag) {
-            block_attnres_fwd_ln_bf16_w_kernel<w_tag.value, n_tag.value, fp8_tag.value>
-                <<<blocks, 128U, 0U, stream>>>(
-                    sources.ptr[0],
-                    sources.ptr[1],
-                    sources.ptr[2],
-                    sources.ptr[3],
-                    sources.ptr[4],
-                    query,
-                    res_out,
-                    alpha_out,
-                    rms_inv_out,
-                    ln_gamma,
-                    ln_beta,
-                    ln_out,
-                    ln_fp8_out,
-                    ln_mean_out,
-                    ln_rstd_out,
-                    d_inv_scale,
-                    d_amax_cur,
-                    rows
-                );
+    const bool fp8_out = (ln_fp8_out != nullptr);
+    const bool fuse_g1_w512 =
+        want_g1 && (width == 512) && (g1_heads == 8) && detail::ptr_aligned16(g1_w_gate);
+    bool aligned = detail::ptr_aligned16(query) && detail::ptr_aligned_2d(res_out, width) &&
+        detail::ptr_aligned16(ln_gamma) && detail::ptr_aligned16(ln_beta) &&
+        detail::ptr_aligned_2d(ln_out, width) && detail::ptr_aligned_fp8(ln_fp8_out, width);
+    for (int i = 0; i < num_sources; ++i) {
+        aligned = aligned && detail::ptr_aligned_2d(sources.ptr[i], width);
+    }
+    if ((width == 256 || width == 512) && aligned &&
+        (!want_g1 || fuse_g1_w512 || res_out != nullptr)) {
+        ensure_attnres_fwd_ln_carveout(stream);
+        const int rpw = (rows >= 19968) ? 2 : 1;
+        const unsigned int rows_per_cta = static_cast<unsigned int>(4 * rpw);
+        const unsigned int blocks =
+            (static_cast<unsigned int>(rows) + rows_per_cta - 1U) / rows_per_cta;
+        auto run = [&](auto w_tag, auto n_tag, auto fp8_tag, auto g1_tag) {
+            block_attnres_fwd_ln_bf16_w_kernel<
+                w_tag.value,
+                n_tag.value,
+                fp8_tag.value,
+                g1_tag.value><<<blocks, 128U, 0U, stream>>>(
+                sources.ptr[0],
+                sources.ptr[1],
+                sources.ptr[2],
+                sources.ptr[3],
+                sources.ptr[4],
+                query,
+                res_out,
+                alpha_out,
+                rms_inv_out,
+                ln_gamma,
+                ln_beta,
+                ln_out,
+                ln_fp8_out,
+                ln_mean_out,
+                ln_rstd_out,
+                d_inv_scale,
+                d_amax_cur,
+                g1_tag.value ? g1_w_gate : nullptr,
+                g1_tag.value ? g1_b_gate : nullptr,
+                g1_tag.value ? g1_gate_probs_out : nullptr,
+                rows,
+                rpw
+            );
         };
-        auto dispatch_n = [&](auto w_tag, auto fp8_tag) {
+        auto dispatch_bool = [](bool v, auto&& fn) {
+            if (v) {
+                fn(std::true_type{});
+            } else {
+                fn(std::false_type{});
+            }
+        };
+        auto dispatch_n = [&](auto w_tag, auto fp8_tag, auto g1_tag) {
             switch (num_sources) {
                 case 1:
-                    run(w_tag, std::integral_constant<int, 1>{}, fp8_tag);
+                    run(w_tag, std::integral_constant<int, 1>{}, fp8_tag, g1_tag);
                     break;
                 case 2:
-                    run(w_tag, std::integral_constant<int, 2>{}, fp8_tag);
+                    run(w_tag, std::integral_constant<int, 2>{}, fp8_tag, g1_tag);
                     break;
                 case 3:
-                    run(w_tag, std::integral_constant<int, 3>{}, fp8_tag);
+                    run(w_tag, std::integral_constant<int, 3>{}, fp8_tag, g1_tag);
                     break;
                 case 4:
-                    run(w_tag, std::integral_constant<int, 4>{}, fp8_tag);
+                    run(w_tag, std::integral_constant<int, 4>{}, fp8_tag, g1_tag);
                     break;
                 default:
-                    run(w_tag, std::integral_constant<int, 5>{}, fp8_tag);
+                    run(w_tag, std::integral_constant<int, 5>{}, fp8_tag, g1_tag);
                     break;
             }
         };
         if (width == 512) {
-            if (fp8_out) {
-                dispatch_n(std::integral_constant<int, 512>{}, std::true_type{});
-            } else {
-                dispatch_n(std::integral_constant<int, 512>{}, std::false_type{});
-            }
+            dispatch_bool(fp8_out, [&](auto fp8_tag) {
+                dispatch_bool(fuse_g1_w512, [&](auto g1_tag) {
+                    dispatch_n(std::integral_constant<int, 512>{}, fp8_tag, g1_tag);
+                });
+            });
         } else {
-            if (fp8_out) {
-                dispatch_n(std::integral_constant<int, 256>{}, std::true_type{});
-            } else {
-                dispatch_n(std::integral_constant<int, 256>{}, std::false_type{});
-            }
+            dispatch_bool(fp8_out, [&](auto fp8_tag) {
+                dispatch_n(std::integral_constant<int, 256>{}, fp8_tag, std::false_type{});
+            });
+        }
+        if (want_g1 && !fuse_g1_w512) {
+            const unsigned int g_blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
+            g1_gate_probs_only_bf16_kernel<<<g_blocks, 128U, 0U, stream>>>(
+                res_out,
+                g1_w_gate,
+                g1_b_gate,
+                g1_gate_probs_out,
+                rows,
+                width,
+                g1_heads
+            );
         }
         return;
     }
 
     __nv_bfloat16* tmp_res = res_out;
     if (tmp_res == nullptr) {
-        if (fp8_out) {
+        if (fp8_out || want_g1) {
             throw std::invalid_argument(
-                "launch_block_attnres_fwd_ln_bf16 fallback requires res_out != nullptr for FP8"
+                "launch_block_attnres_fwd_ln_bf16 fallback requires res_out != nullptr for FP8/G1"
             );
         }
         tmp_res = ln_out;
@@ -707,6 +849,18 @@ void launch_block_attnres_fwd_ln_bf16(
             rows,
             width,
             stream
+        );
+    }
+    if (want_g1) {
+        const unsigned int g_blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
+        g1_gate_probs_only_bf16_kernel<<<g_blocks, 128U, 0U, stream>>>(
+            tmp_res,
+            g1_w_gate,
+            g1_b_gate,
+            g1_gate_probs_out,
+            rows,
+            width,
+            g1_heads
         );
     }
 }

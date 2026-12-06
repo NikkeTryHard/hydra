@@ -81,6 +81,16 @@ inline bool is_fp8_out_dtype(GemmDtype dt) noexcept {
     return dt == GemmDtype::FP8_E4M3_E4M3;
 }
 
+inline bool is_nvfp4_dtype(GemmDtype dt) noexcept {
+    return dt == GemmDtype::NVFP4_E2M1_BF16;
+}
+
+inline std::size_t nvfp4_scale_tensor_bytes(int outer, int inner) noexcept {
+    const std::size_t outer_pad = ((static_cast<std::size_t>(outer) + 127U) / 128U) * 128U;
+    const std::size_t inner_pad = ((static_cast<std::size_t>(inner) + 63U) / 64U) * 64U;
+    return outer_pad * (inner_pad / 16U);
+}
+
 inline cudaDataType_t row_major_a_dtype(GemmDtype dt) noexcept {
     switch (dt) {
         case GemmDtype::FP32:
@@ -94,6 +104,12 @@ inline cudaDataType_t row_major_a_dtype(GemmDtype dt) noexcept {
         case GemmDtype::FP8_E5M2_E4M3_BF16:
         case GemmDtype::FP8_E5M2_E4M3_FP32:
             return CUDA_R_8F_E5M2;
+        case GemmDtype::NVFP4_E2M1_BF16:
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+            return CUDA_R_4F_E2M1;
+#else
+            return CUDA_R_16BF;
+#endif
     }
     return CUDA_R_16BF;
 }
@@ -110,6 +126,12 @@ inline cudaDataType_t row_major_b_dtype(GemmDtype dt) noexcept {
         case GemmDtype::FP8_E5M2_E4M3_BF16:
         case GemmDtype::FP8_E5M2_E4M3_FP32:
             return CUDA_R_8F_E4M3;
+        case GemmDtype::NVFP4_E2M1_BF16:
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+            return CUDA_R_4F_E2M1;
+#else
+            return CUDA_R_16BF;
+#endif
     }
     return CUDA_R_16BF;
 }
@@ -123,6 +145,7 @@ inline cudaDataType_t output_dtype(GemmDtype dt) noexcept {
         case GemmDtype::BF16:
         case GemmDtype::FP8_E4M3_BF16:
         case GemmDtype::FP8_E5M2_E4M3_BF16:
+        case GemmDtype::NVFP4_E2M1_BF16:
             return CUDA_R_16BF;
         case GemmDtype::FP8_E4M3_E4M3:
             return CUDA_R_8F_E4M3;

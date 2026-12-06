@@ -417,8 +417,7 @@ MAHCU_HD inline void discard(
 
     const bool four_kan =
         config.enable_special_abortive_draw && had_after_kan && is_four_kan_draw(state);
-    const bool four_wind =
-        config.enable_special_abortive_draw && is_four_wind_draw(state);
+    const bool four_wind = config.enable_special_abortive_draw && is_four_wind_draw(state);
     if (four_kan || four_wind) {
         for (int player = 0; player < kPlayers; ++player) {
             for (int action_index = 0; action_index < kMaxActions; ++action_index) {
@@ -611,6 +610,27 @@ MAHCU_HD inline void self_kan(State& state, int action, bool is_added) {
     }
 }
 
+MAHCU_HD inline bool hand_can_kokushi_ron(const i8* hand34, int meld_count, int tile_type) {
+    if (meld_count != 0 || !is_terminal_or_honor(tile_type)) {
+        return false;
+    }
+    for (int face = 0; face < kTileTypes; ++face) {
+        if (!is_terminal_or_honor(face) && hand34[face] != 0) {
+            return false;
+        }
+    }
+    int orphan_sum = 0;
+    for (int o = 0; o < 13; ++o) {
+        const int face = orphan_tile_of(o);
+        const int count = static_cast<int>(hand34[face]);
+        if (count + (face == tile_type ? 1 : 0) <= 0) {
+            return false;
+        }
+        orphan_sum += count;
+    }
+    return orphan_sum == kInitialHandTiles;
+}
+
 template <bool kLazyYaku = false>
 MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const RuleConfig& config) {
     i8 face_down_dora[kMaxDoraIndicators];
@@ -674,14 +694,22 @@ MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const R
         state.players.fu[player][kWinNextDraw] = fu[player][kWinNextDraw];
     }
 
+    const int type = to_tile_type(tile);
     u8 legal4p[kPlayers * kMaxActions] = {};
     for (int player = 0; player < kPlayers; ++player) {
-        const int type = to_tile_type(tile);
+        if (player == current) {
+            continue;
+        }
+        const bool can_rob = is_added_kan ? (state.players.can_win[player][type] != 0)
+                                          : (is_closed_kan && config.enable_kokushi_ankan_chankan &&
+                                             hand_can_kokushi_ron(
+                                                 state.players.hand[player],
+                                                 state.players.meld_counts[player],
+                                                 type
+                                             ));
         legal4p[player * kMaxActions + kActionRon] =
-            (state.players.can_win[player][type] != 0 && !is_furiten(state.players, player)) ? 1
-                                                                                             : 0;
+            (can_rob && !is_furiten(state.players, player)) ? 1 : 0;
     }
-    legal4p[current * kMaxActions + kActionRon] = 0;
     for (int player = 0; player < kPlayers; ++player) {
         for (int action_index = 0; action_index < kMaxActions; ++action_index) {
             state.players.legal_action_mask[player][action_index] =
@@ -694,7 +722,9 @@ MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const R
     bool can_any_ron = false;
     next_ron_player(legal4p, current, next_ron, can_any_ron);
 
-    if (is_added_kan && can_any_ron) {
+    const bool allow_chankan =
+        is_added_kan || (is_closed_kan && config.enable_kokushi_ankan_chankan);
+    if (allow_chankan && can_any_ron) {
         for (int player = 0; player < kPlayers; ++player) {
             for (int action_index = 0; action_index < kMaxActions; ++action_index) {
                 state.players.legal_action_mask[player][action_index] =
@@ -712,6 +742,9 @@ MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const R
             state.round.ura_dora_indicators[index] = face_down_ura[index];
         }
         state.round.n_kan_doras = face_down_kan_doras;
+        if (is_closed_kan) {
+            state.round.last_deck_ix = static_cast<i8>(state.round.last_deck_ix - 1);
+        }
         sync_env_mask(state);
         return;
     }
@@ -791,12 +824,20 @@ MAHCU_HD inline void mangan_tsumo(const State& state, int winner, i32* out) {
     tsumo_payments(winner, state.round.dealer, yaku_score(5, 30), 0, out);
 }
 
-MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
+struct PaoInfo {
+    bool active{false};
+    int liable{-1};
+    i32 pao_yakuman_mult{0};
+};
+
+MAHCU_HD inline PaoInfo pao_info(const State& state, int winner, const RuleConfig& config) {
     const u16* melds = state.players.melds[winner];
-    bool big_three_dragons = false;
-    bool big_four_winds = false;
     bool has_dragon[3] = {};
     bool has_wind[4] = {};
+    int last_dragon_slot = -1;
+    int last_wind_slot = -1;
+    int kan_count = 0;
+    int last_kan_slot = -1;
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         const u16 meld = melds[slot];
         if (slot >= state.players.meld_counts[winner] || meld_is_empty(meld)) {
@@ -805,30 +846,34 @@ MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
         const int target = meld_target_type(meld);
         if (target >= 31 && target <= 33) {
             has_dragon[target - 31] = true;
+            last_dragon_slot = slot;
         } else if (target >= 27 && target <= 30) {
             has_wind[target - 27] = true;
+            last_wind_slot = slot;
+        }
+        if (meld_is_kan(meld)) {
+            ++kan_count;
+            last_kan_slot = slot;
         }
     }
-    big_three_dragons = has_dragon[0] && has_dragon[1] && has_dragon[2];
-    big_four_winds = has_wind[0] && has_wind[1] && has_wind[2] && has_wind[3];
+    const bool big_three_dragons = has_dragon[0] && has_dragon[1] && has_dragon[2];
+    const bool big_four_winds = has_wind[0] && has_wind[1] && has_wind[2] && has_wind[3];
+    const bool four_kans = config.enable_suukantsu_pao && kan_count == kMaxMelds;
 
     int last_index = -1;
-    for (int slot = 0; slot < kMaxMelds; ++slot) {
-        const u16 meld = melds[slot];
-        const bool valid = slot < state.players.meld_counts[winner];
-        if (!valid || meld_is_empty(meld)) {
-            continue;
-        }
-        const int target = meld_target_type(meld);
-        const bool relevant =
-            ((target >= 31 && target <= 33 && big_three_dragons) ||
-             (target >= 27 && target <= 30 && big_four_winds));
-        if (relevant) {
-            last_index = slot;
-        }
+    i32 pao_mult = 0;
+    if (big_three_dragons) {
+        last_index = last_dragon_slot;
+        pao_mult = 1;
+    } else if (big_four_winds) {
+        last_index = last_wind_slot;
+        pao_mult = config.enable_single_double_yakuman ? 2 : 1;
+    } else if (four_kans) {
+        last_index = last_kan_slot;
+        pao_mult = 1;
     }
     if (last_index < 0) {
-        return false;
+        return {};
     }
     const u16 confirming = melds[last_index];
     const int act = meld_action(confirming);
@@ -836,9 +881,17 @@ MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
     const bool open_set = act == kActionPon || act == kActionPonRed || act == kActionOpenKan ||
         (is_self_kan_action(act) && src != 0);
     if (!open_set) {
+        return {};
+    }
+    return {true, (winner + src) % kPlayers, pao_mult};
+}
+
+MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
+    const PaoInfo info = pao_info(state, winner, RuleConfig{});
+    if (!info.active) {
         return false;
     }
-    liable = (winner + src) % kPlayers;
+    liable = info.liable;
     return true;
 }
 
@@ -912,25 +965,43 @@ MAHCU_HD inline void ron(State& state, const RuleConfig& config) {
     if (!is_yakuman) {
         fan += (ippatsu ? 1 : 0) + (double_riichi ? 1 : 0) + (robbing ? 1 : 0) + (houtei ? 1 : 0);
     }
-    const i32 basic_score = yaku_score(fan, state.players.fu[current][kWinCurrentTile]);
+    const i32 basic_score =
+        yaku_score(fan, state.players.fu[current][kWinCurrentTile], config.enable_kiriage_mangan);
     const i32 score = win_score(basic_score, state.round.dealer == current);
     bool first_ron = true;
     for (int player = 0; player < kPlayers; ++player) {
         first_ron = first_ron && state.pending_winners[player] == 0;
     }
-    const i32 honba = first_ron ? state.round.honba * kHonbaScore : 0;
+    const bool honba_paid = first_ron || config.multi_ron_all_honba;
+    const i32 honba = honba_paid ? state.round.honba * kHonbaScore : 0;
 
     float normal_reward[kPlayers] = {};
     normal_reward[current] = static_cast<float>(score + honba);
     normal_reward[state.round.last_player] = static_cast<float>(-score - honba);
 
-    int pao_player = 0;
-    const bool is_pao = config.enable_pao && pao_active(state, current, pao_player);
+    const PaoInfo pao = config.enable_pao ? pao_info(state, current, config) : PaoInfo{};
+    const bool is_pao = pao.active;
     float pao_reward[kPlayers] = {};
     pao_reward[current] = static_cast<float>(score + honba);
     if (is_pao) {
-        pao_reward[pao_player] = static_cast<float>(-score) / 2.0F - static_cast<float>(honba);
-        pao_reward[state.round.last_player] += static_cast<float>(-score) / 2.0F;
+        if (config.enable_per_yakuman_pao && is_yakuman) {
+            const i32 pao_mult = clamp_int(pao.pao_yakuman_mult, 0, fan);
+            const i32 non_pao_mult = fan - pao_mult;
+            const bool is_dealer = state.round.dealer == current;
+            const i32 pao_score = pao_mult > 0
+                ? win_score(yaku_score(pao_mult, 0, config.enable_kiriage_mangan), is_dealer)
+                : 0;
+            const i32 non_pao_score = non_pao_mult > 0
+                ? win_score(yaku_score(non_pao_mult, 0, config.enable_kiriage_mangan), is_dealer)
+                : 0;
+            pao_reward[pao.liable] -=
+                static_cast<float>(pao_score) / 2.0F + static_cast<float>(honba);
+            pao_reward[state.round.last_player] -=
+                static_cast<float>(pao_score) / 2.0F + static_cast<float>(non_pao_score);
+        } else {
+            pao_reward[pao.liable] = static_cast<float>(-score) / 2.0F - static_cast<float>(honba);
+            pao_reward[state.round.last_player] += static_cast<float>(-score) / 2.0F;
+        }
     }
 
     float reward[kPlayers];
@@ -968,7 +1039,8 @@ MAHCU_HD inline void ron(State& state, const RuleConfig& config) {
     for (int player = 0; player < kPlayers; ++player) {
         winner_count += state.pending_winners[player] != 0 ? 1 : 0;
     }
-    const bool triple_ron = config.enable_special_abortive_draw && winner_count >= 3;
+    const bool triple_ron =
+        config.enable_special_abortive_draw && config.enable_triple_ron_abort && winner_count >= 3;
     if (triple_ron) {
         bool winners[kPlayers];
         for (int player = 0; player < kPlayers; ++player) {
@@ -1016,7 +1088,7 @@ MAHCU_HD inline void tsumo(State& state, const RuleConfig& config) {
             (is_haitei ? 1 : 0);
     }
     const i32 fu = is_yakuman ? 0 : state.players.fu[current][kWinCurrentTile];
-    const i32 basic_score = yaku_score(fan, fu);
+    const i32 basic_score = yaku_score(fan, fu, config.enable_kiriage_mangan);
     const i32 honba = state.round.honba * kHonbaPerPayer;
     float normal_reward[kPlayers] = {};
     i32 payments[kPlayers] = {};
@@ -1025,12 +1097,39 @@ MAHCU_HD inline void tsumo(State& state, const RuleConfig& config) {
         normal_reward[player] = static_cast<float>(payments[player]);
     }
 
-    int pao_player = 0;
-    const bool is_pao = config.enable_pao && pao_active(state, current, pao_player);
+    const PaoInfo pao = config.enable_pao ? pao_info(state, current, config) : PaoInfo{};
+    const bool is_pao = pao.active;
     float pao_reward[kPlayers] = {};
     if (is_pao) {
-        pao_reward[current] = normal_reward[current];
-        pao_reward[pao_player] = -normal_reward[current];
+        if (config.enable_per_yakuman_pao && is_yakuman) {
+            const i32 pao_mult = clamp_int(pao.pao_yakuman_mult, 0, fan);
+            const i32 non_pao_mult = fan - pao_mult;
+            if (non_pao_mult > 0) {
+                i32 non_pao_pay[kPlayers] = {};
+                tsumo_payments(
+                    current,
+                    dealer,
+                    yaku_score(non_pao_mult, 0, config.enable_kiriage_mangan),
+                    0,
+                    non_pao_pay
+                );
+                for (int player = 0; player < kPlayers; ++player) {
+                    pao_reward[player] = static_cast<float>(non_pao_pay[player]);
+                }
+            }
+            const i32 pao_total =
+                (pao_mult > 0 ? win_score(
+                                    yaku_score(pao_mult, 0, config.enable_kiriage_mangan),
+                                    dealer == current
+                                )
+                              : 0) +
+                (kPlayers - 1) * honba;
+            pao_reward[current] += static_cast<float>(pao_total);
+            pao_reward[pao.liable] -= static_cast<float>(pao_total);
+        } else {
+            pao_reward[current] = normal_reward[current];
+            pao_reward[pao.liable] = -normal_reward[current];
+        }
     }
     float reward[kPlayers];
     for (int player = 0; player < kPlayers; ++player) {
@@ -1086,14 +1185,16 @@ MAHCU_HD inline void nagashi_payments(const State& state, i32* out) {
     }
 }
 
-MAHCU_HD inline void abortive_draw_normal(State& state) {
+MAHCU_HD inline void abortive_draw_normal(State& state, const RuleConfig& config = RuleConfig{}) {
     bool tenpai[kPlayers] = {};
     bool any_nagashi = false;
     for (int player = 0; player < kPlayers; ++player) {
         for (int type = 0; type < kTileTypes; ++type) {
             tenpai[player] = tenpai[player] || state.players.can_win[player][type] != 0;
         }
-        any_nagashi = any_nagashi || state.players.has_nagashi_mangan[player] != 0;
+        if (config.enable_nagashi_mangan) {
+            any_nagashi = any_nagashi || state.players.has_nagashi_mangan[player] != 0;
+        }
     }
     i32 rewards[kPlayers] = {};
     if (any_nagashi) {
@@ -1219,7 +1320,7 @@ MAHCU_HD inline void advance_to_next_decision(
         }
     }
     if (state.round.is_abortive_draw_normal && state.round.dummy_count == 0 && !state.terminated) {
-        abortive_draw_normal(state);
+        abortive_draw_normal(state, config);
     }
     u8 open_mask[kMaxActions] = {};
     claims_open_to(state.players.legal_action_mask[0], state.current_player, open_mask);

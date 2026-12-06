@@ -8,6 +8,23 @@
 
 namespace hydra3::detail {
 
+inline int encoder_chunk_count(
+    const ModelConfig& cfg,
+    int batch,
+    bool run_fp8,
+    bool is_train
+) noexcept {
+    if (cfg.width <= 256) {
+        return is_train ? ((batch >= 768 && (batch % 32) == 0) ? 2 : 1)
+                        : ((!run_fp8 && batch >= 768 && (batch % 32) == 0) ? 2 : 1);
+    }
+    const int target = is_train ? 256 : 128;
+    if (batch > target && (batch % target) == 0) {
+        return batch / target;
+    }
+    return 1;
+}
+
 void forward_bf16_model_encoder(
     CublasLtContext& cublas,
     const PolicyParams& params,
@@ -77,5 +94,7 @@ bool backward_bf16_encoder_fp8_layer(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join
 );
+
+[[nodiscard]] bool should_use_qkv_fp8(const ModelConfig& cfg, bool run_fp8) noexcept;
 
 }  // namespace hydra3::detail

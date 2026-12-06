@@ -25,7 +25,8 @@ struct CompactArchiveViews {
     std::uint16_t* slot = nullptr;  // [cap_dec] game lane index
     std::uint8_t* seat = nullptr;  // [cap_dec] acting player 0..3
     std::uint8_t* round_id = nullptr;  // [cap_dec] round ordinal (Phase-5 GAE hook)
-    std::uint8_t* step_flags = nullptr;  // [cap_dec] bit0=round_start, bit1=riichi_declared
+    std::uint8_t* step_flags =
+        nullptr;  // [cap_dec] bit0=round_start, bit1=riichi_declared, bit2=opp_riichi
     std::uint8_t* max_readout = nullptr;  // [cap_dec] unique tokens touched by legal candidates
     std::int32_t* turn_dec_map = nullptr;  // [games] optional: dec_idx for this turn or -1 if done
     std::uint32_t* d_dec_cursor = nullptr;  // [1] atomic total decision cursor
@@ -34,6 +35,17 @@ struct CompactArchiveViews {
         nullptr;  // [1] active lanes emitted on this turn (zeroed inside)
     std::uint32_t cap_dec = 0U;
     std::uint32_t cap_act = 0U;
+};
+
+// Optional device-resident v8 side-band buffers streamed directly into
+// packet_warp_kernel during Phase 2 (+0 B to KeptState <= 192 B SMEM).
+struct MahcuV8Sideband {
+    const float* seat_ext_g_4x27 = nullptr;  // [games, 4, 27] Seat rows 34..37 cols 21..47
+    const float* rule_vec_g_12 = nullptr;  // [games, 12] (or [12] when rule_vec_broadcast)
+    const float* phase_vec_g_8 = nullptr;  // [games, 8] Match cols 28..35
+    const float* rule_ext_g_5 = nullptr;  // [games, 5] (or [5] when rule_vec_broadcast)
+    const std::uint8_t* public_view_mask_g = nullptr;  // [games] non-zero -> B2_pub sanitization
+    bool rule_vec_broadcast = false;  // share [12]/[5] rule vec across all games
 };
 
 // Raw device pointers exposed for zero-copy integration with the CUDA policy and
@@ -86,6 +98,7 @@ public:
     // Encode the actor token wire (bf16 bit patterns) and action descriptors
     // for every lane on the device. download_packet copies both to host.
     void encode_packet();
+    void encode_packet_v8(const MahcuV8Sideband& sideband);
     void download_packet(std::uint16_t* tokens, std::int32_t* descriptors) const;
 
     // Small metadata reads used by the policy loop.
@@ -121,6 +134,11 @@ public:
     void step_cohort_async(const i32* d_actions, void* cuda_stream = nullptr);
     void encode_packet_compact_async(
         const CompactArchiveViews& archive,
+        void* cuda_stream = nullptr
+    );
+    void encode_packet_compact_v8_async(
+        const CompactArchiveViews& archive,
+        const MahcuV8Sideband& sideband,
         void* cuda_stream = nullptr
     );
     void extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream = nullptr);

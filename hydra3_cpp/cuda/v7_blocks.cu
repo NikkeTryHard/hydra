@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 #include "detail/ln_common.cuh"
 #include "detail/v7_common.cuh"
@@ -20,6 +21,18 @@ using detail::warp_max_ln;
 using detail::warp_sum;
 
 namespace {
+
+struct F8 {
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+};
+
+__device__ __forceinline__ void fma8_bf16(const detail::Bf16x8& v, float a, F8& r) {
+    detail::fma8_from_bf16(v, a, r.v0, r.v1, r.v2, r.v3, r.v4, r.v5, r.v6, r.v7);
+}
+
+inline unsigned int ceil_div_u(int n, unsigned int d) noexcept {
+    return (static_cast<unsigned int>(n) + d - 1U) / d;
+}
 
 __global__ __launch_bounds__(128) void g1_attn_gate_fwd_bf16_kernel(
     const __nv_bfloat16* attn_o_pre,
@@ -42,44 +55,45 @@ __global__ __launch_bounds__(128) void g1_attn_gate_fwd_bf16_kernel(
         return;
     }
     const int hd = width / heads;
-    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto hd_u = static_cast<std::size_t>(hd);
+    const auto row_u = static_cast<std::size_t>(row);
+    const std::size_t row_off = row_u * w_u;
     const bool emit_fp8 = (attn_o_fp8_out != nullptr);
     const float inv_scale = emit_fp8 ? *d_inv_scale : 0.0f;
     float local_max = 0.0f;
 
     for (int h = 0; h < heads; ++h) {
-        const std::size_t w_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(width);
+        const auto h_u = static_cast<std::size_t>(h);
+        const std::size_t w_off = h_u * w_u;
         float dot = 0.0f;
         for (int col = lane; col < width; col += 32) {
-            dot += __bfloat162float(x_in[row_off + static_cast<std::size_t>(col)]) *
-                __bfloat162float(w_gate[w_off + static_cast<std::size_t>(col)]);
+            const auto c_u = static_cast<std::size_t>(col);
+            dot += __bfloat162float(x_in[row_off + c_u]) * __bfloat162float(w_gate[w_off + c_u]);
         }
         dot = warp_sum(dot);
         const float bias = (b_gate != nullptr) ? __bfloat162float(b_gate[h]) : 0.0f;
-        const float z = dot + bias;
-        const float g = 1.0f / (1.0f + expf(-z));
+        const float g = 1.0f / (1.0f + expf(-(dot + bias)));
         if (lane == 0 && gate_probs_out != nullptr) {
-            gate_probs_out
-                [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-                 static_cast<std::size_t>(h)] = g;
+            gate_probs_out[row_u * static_cast<std::size_t>(heads) + h_u] = g;
         }
-        const std::size_t h_off =
-            row_off + static_cast<std::size_t>(h) * static_cast<std::size_t>(hd);
+        const std::size_t h_off = row_off + h_u * hd_u;
         for (int k = lane; k < hd; k += 32) {
-            const float val = __bfloat162float(attn_o_pre[h_off + static_cast<std::size_t>(k)]) * g;
+            const auto k_u = static_cast<std::size_t>(k);
+            const float val = __bfloat162float(attn_o_pre[h_off + k_u]) * g;
             if (attn_o_out != nullptr) {
-                attn_o_out[h_off + static_cast<std::size_t>(k)] = __float2bfloat16(val);
+                attn_o_out[h_off + k_u] = __float2bfloat16(val);
             }
             if (emit_fp8) {
                 const __nv_fp8_e4m3 q(val * inv_scale);
-                attn_o_fp8_out[h_off + static_cast<std::size_t>(k)] = q.__x;
+                attn_o_fp8_out[h_off + k_u] = q.__x;
                 local_max = fmaxf(local_max, fabsf(val));
             }
         }
     }
     if (emit_fp8) {
         local_max = warp_max_ln(local_max);
-        if (lane == 0 && isfinite(local_max)) {
+        if (lane == 0 && d_amax_cur != nullptr && isfinite(local_max)) {
             const std::uint32_t u = __float_as_uint(local_max);
             if (u > *d_amax_cur) {
                 atomicMax(d_amax_cur, u);
@@ -106,25 +120,26 @@ __global__ __launch_bounds__(128) void g1_attn_gate_fwd_fp32_kernel(
         return;
     }
     const int hd = width / heads;
-    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto hd_u = static_cast<std::size_t>(hd);
+    const auto row_u = static_cast<std::size_t>(row);
+    const std::size_t row_off = row_u * w_u;
 
     for (int h = 0; h < heads; ++h) {
-        const std::size_t w_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(width);
+        const auto h_u = static_cast<std::size_t>(h);
+        const std::size_t w_off = h_u * w_u;
         float dot = 0.0f;
         for (int col = lane; col < width; col += 32) {
-            dot += x_in[row_off + static_cast<std::size_t>(col)] *
-                w_gate[w_off + static_cast<std::size_t>(col)];
+            const auto c_u = static_cast<std::size_t>(col);
+            dot += x_in[row_off + c_u] * w_gate[w_off + c_u];
         }
         dot = warp_sum(dot);
         const float bias = (b_gate != nullptr) ? b_gate[h] : 0.0f;
         const float g = 1.0f / (1.0f + expf(-(dot + bias)));
         if (lane == 0 && gate_probs_out != nullptr) {
-            gate_probs_out
-                [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-                 static_cast<std::size_t>(h)] = g;
+            gate_probs_out[row_u * static_cast<std::size_t>(heads) + h_u] = g;
         }
-        const std::size_t h_off =
-            row_off + static_cast<std::size_t>(h) * static_cast<std::size_t>(hd);
+        const std::size_t h_off = row_off + h_u * hd_u;
         for (int k = lane; k < hd; k += 32) {
             if (attn_o_out != nullptr) {
                 attn_o_out[h_off + static_cast<std::size_t>(k)] =
@@ -148,13 +163,11 @@ __global__ __launch_bounds__(256) void g1_apply_gate_kernel(
     if (row >= rows || col >= width) {
         return;
     }
-    const int hd = width / heads;
-    const int h = col / hd;
-    const float g = gate_probs
-        [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-         static_cast<std::size_t>(h)];
-    const std::size_t idx = static_cast<std::size_t>(row) * static_cast<std::size_t>(width) +
-        static_cast<std::size_t>(col);
+    const int h = col / (width / heads);
+    const auto row_u = static_cast<std::size_t>(row);
+    const float g =
+        gate_probs[row_u * static_cast<std::size_t>(heads) + static_cast<std::size_t>(h)];
+    const std::size_t idx = row_u * static_cast<std::size_t>(width) + static_cast<std::size_t>(col);
     attn_o_out[idx] = store_elem_t<T>(load_elem_f32(attn_o_pre[idx]) * g);
 }
 
@@ -180,24 +193,23 @@ __global__ __launch_bounds__(128) void g1_attn_gate_bwd_kernel(
     float dz_val = 0.0f;
 
     if (row < rows) {
-        const float g = gate_probs
-            [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-             static_cast<std::size_t>(h)];
-        const std::size_t h_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(width) +
-            static_cast<std::size_t>(h) * static_cast<std::size_t>(hd);
+        const auto row_u = static_cast<std::size_t>(row);
+        const auto h_u = static_cast<std::size_t>(h);
+        const std::size_t g_idx = row_u * static_cast<std::size_t>(heads) + h_u;
+        const float g = gate_probs[g_idx];
+        const std::size_t h_off =
+            row_u * static_cast<std::size_t>(width) + h_u * static_cast<std::size_t>(hd);
         float dg = 0.0f;
         for (int k = lane; k < hd; k += 32) {
-            const float dy_v = load_elem_f32(d_y[h_off + static_cast<std::size_t>(k)]);
-            const float pre_v = load_elem_f32(attn_o_pre[h_off + static_cast<std::size_t>(k)]);
-            dg += dy_v * pre_v;
-            d_attn_o_pre_out[h_off + static_cast<std::size_t>(k)] = store_elem_t<T>(dy_v * g);
+            const auto k_u = static_cast<std::size_t>(k);
+            const float dy_v = load_elem_f32(d_y[h_off + k_u]);
+            dg += dy_v * load_elem_f32(attn_o_pre[h_off + k_u]);
+            d_attn_o_pre_out[h_off + k_u] = store_elem_t<T>(dy_v * g);
         }
         dg = warp_sum(dg);
         if (lane == 0) {
             dz_val = dg * g * (1.0f - g);
-            d_z_out
-                [static_cast<std::size_t>(row) * static_cast<std::size_t>(heads) +
-                 static_cast<std::size_t>(h)] = dz_val;
+            d_z_out[g_idx] = dz_val;
         }
     }
     if (lane == 0) {
@@ -226,18 +238,15 @@ __global__ __launch_bounds__(256) void g1_gate_proj_dx_kernel(
     if (row >= rows || col >= width) {
         return;
     }
-    float acc = 0.0f;
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto c_u = static_cast<std::size_t>(col);
     const std::size_t z_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(heads);
+    float acc = 0.0f;
     for (int h = 0; h < heads; ++h) {
         acc += d_z[z_off + static_cast<std::size_t>(h)] *
-            load_elem_f32(
-                   w_gate
-                       [static_cast<std::size_t>(h) * static_cast<std::size_t>(width) +
-                        static_cast<std::size_t>(col)]
-            );
+            load_elem_f32(w_gate[static_cast<std::size_t>(h) * w_u + c_u]);
     }
-    const std::size_t idx = static_cast<std::size_t>(row) * static_cast<std::size_t>(width) +
-        static_cast<std::size_t>(col);
+    const std::size_t idx = static_cast<std::size_t>(row) * w_u + c_u;
     d_x_in_inout[idx] = store_elem_t<T>(load_elem_f32(d_x_in_inout[idx]) + acc);
 }
 
@@ -256,17 +265,16 @@ __global__ __launch_bounds__(256) void g1_gate_proj_dw_kernel(
     const int h = static_cast<int>(blockIdx.y);
     const int r_begin = static_cast<int>(blockIdx.z) * 64;
     const int r_end = (r_begin + 64 < rows) ? (r_begin + 64) : rows;
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto h_u = static_cast<std::size_t>(h);
+    const auto c_u = static_cast<std::size_t>(col);
 
     float acc = 0.0f;
     if (col < width) {
+        const auto hs_u = static_cast<std::size_t>(heads);
         for (int r = r_begin + ty; r < r_end; r += 8) {
-            acc += d_z[static_cast<std::size_t>(r) * static_cast<std::size_t>(heads) +
-                       static_cast<std::size_t>(h)] *
-                load_elem_f32(
-                       x_in
-                           [static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
-                            static_cast<std::size_t>(col)]
-                );
+            const auto r_u = static_cast<std::size_t>(r);
+            acc += d_z[r_u * hs_u + h_u] * load_elem_f32(x_in[r_u * w_u + c_u]);
         }
     }
     __shared__ float s_acc[8][32];
@@ -279,12 +287,7 @@ __global__ __launch_bounds__(256) void g1_gate_proj_dw_kernel(
             sum += s_acc[k][tx];
         }
         if (sum != 0.0f) {
-            atomicAdd(
-                &d_w_gate_f32
-                    [static_cast<std::size_t>(h) * static_cast<std::size_t>(width) +
-                     static_cast<std::size_t>(col)],
-                sum
-            );
+            atomicAdd(&d_w_gate_f32[h_u * w_u + c_u], sum);
         }
     }
 }
@@ -305,20 +308,102 @@ __global__ __launch_bounds__(128) void critic_head_c_fwd_kernel(
     if (b >= batch) {
         return;
     }
-    const T* h_row = h1 + static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto cls_u = static_cast<std::size_t>(classes);
+    const auto b_u = static_cast<std::size_t>(b);
+    const T* h_row = h1 + b_u * w_u;
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if ((width & 7) == 0 && ((reinterpret_cast<std::uintptr_t>(h1) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(w) & 15U) == 0U)) {
+            const int w8 = width >> 3;
+            if (classes == 4) {
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                for (int c8 = lane; c8 < w8; c8 += 32) {
+                    const auto col = static_cast<std::size_t>(c8 << 3);
+                    const detail::Bf16x8 hv = detail::load_bf16x8(h_row + col);
+                    d0 += detail::dot8(hv, detail::load_bf16x8(w + 0U * w_u + col));
+                    d1 += detail::dot8(hv, detail::load_bf16x8(w + 1U * w_u + col));
+                    d2 += detail::dot8(hv, detail::load_bf16x8(w + 2U * w_u + col));
+                    d3 += detail::dot8(hv, detail::load_bf16x8(w + 3U * w_u + col));
+                }
+                d0 = warp_sum(d0);
+                d1 = warp_sum(d1);
+                d2 = warp_sum(d2);
+                d3 = warp_sum(d3);
+                if (lane == 0) {
+                    const auto ob = b_u * 4U;
+                    out_f32[ob + 0U] = d0 + ((b_w != nullptr) ? __bfloat162float(b_w[0]) : 0.0f);
+                    out_f32[ob + 1U] = d1 + ((b_w != nullptr) ? __bfloat162float(b_w[1]) : 0.0f);
+                    out_f32[ob + 2U] = d2 + ((b_w != nullptr) ? __bfloat162float(b_w[2]) : 0.0f);
+                    out_f32[ob + 3U] = d3 + ((b_w != nullptr) ? __bfloat162float(b_w[3]) : 0.0f);
+                }
+                return;
+            }
+            for (int c = 0; c < classes; ++c) {
+                const __nv_bfloat16* w_row = w + static_cast<std::size_t>(c) * w_u;
+                float dot = 0.0f;
+                for (int c8 = lane; c8 < w8; c8 += 32) {
+                    const auto col = static_cast<std::size_t>(c8 << 3);
+                    dot += detail::dot8(
+                        detail::load_bf16x8(h_row + col),
+                        detail::load_bf16x8(w_row + col)
+                    );
+                }
+                dot = warp_sum(dot);
+                if (lane == 0) {
+                    out_f32[b_u * cls_u + static_cast<std::size_t>(c)] =
+                        dot + ((b_w != nullptr) ? __bfloat162float(b_w[c]) : 0.0f);
+                }
+            }
+            return;
+        }
+    }
     for (int c = 0; c < classes; ++c) {
-        const T* w_row = w + static_cast<std::size_t>(c) * static_cast<std::size_t>(width);
+        const T* w_row = w + static_cast<std::size_t>(c) * w_u;
         float dot = 0.0f;
         for (int col = lane; col < width; col += 32) {
             dot += load_elem_f32(h_row[col]) * load_elem_f32(w_row[col]);
         }
         dot = warp_sum(dot);
         if (lane == 0) {
-            const float bias = (b_w != nullptr) ? load_elem_f32(b_w[c]) : 0.0f;
-            out_f32
-                [static_cast<std::size_t>(b) * static_cast<std::size_t>(classes) +
-                 static_cast<std::size_t>(c)] = dot + bias;
+            out_f32[b_u * cls_u + static_cast<std::size_t>(c)] =
+                dot + ((b_w != nullptr) ? load_elem_f32(b_w[c]) : 0.0f);
         }
+    }
+}
+
+__global__ __launch_bounds__(128) void critic_head_c_bwd_dx_bf16_vec8_kernel(
+    const float* __restrict__ d_out_f32,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ d_h1,
+    int batch,
+    int width,
+    int classes
+) {
+    const int b = static_cast<int>(blockIdx.x) * 2 + (static_cast<int>(threadIdx.x) >> 6);
+    if (b >= batch) {
+        return;
+    }
+    const int lane64 = static_cast<int>(threadIdx.x) & 63;
+    const int w8 = width >> 3;
+    const auto w_u = static_cast<std::size_t>(width);
+    const std::size_t o_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(classes);
+    __nv_bfloat16* dst_row = d_h1 + static_cast<std::size_t>(b) * w_u;
+    for (int c8 = lane64; c8 < w8; c8 += 64) {
+        const auto col = static_cast<std::size_t>(c8 << 3);
+        F8 r{};
+        if (classes == 4) {
+            fma8_bf16(detail::load_bf16x8(w + 0U * w_u + col), d_out_f32[o_off + 0U], r);
+            fma8_bf16(detail::load_bf16x8(w + 1U * w_u + col), d_out_f32[o_off + 1U], r);
+            fma8_bf16(detail::load_bf16x8(w + 2U * w_u + col), d_out_f32[o_off + 2U], r);
+            fma8_bf16(detail::load_bf16x8(w + 3U * w_u + col), d_out_f32[o_off + 3U], r);
+        } else {
+            for (int c = 0; c < classes; ++c) {
+                const auto cu = static_cast<std::size_t>(c);
+                fma8_bf16(detail::load_bf16x8(w + cu * w_u + col), d_out_f32[o_off + cu], r);
+            }
+        }
+        detail::store_bf16x8(dst_row + col, r.v0, r.v1, r.v2, r.v3, r.v4, r.v5, r.v6, r.v7);
     }
 }
 
@@ -336,18 +421,15 @@ __global__ __launch_bounds__(256) void critic_head_c_bwd_dx_kernel(
     if (b >= batch || col >= width) {
         return;
     }
-    float acc = 0.0f;
+    const auto w_u = static_cast<std::size_t>(width);
+    const auto c_u = static_cast<std::size_t>(col);
     const std::size_t o_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(classes);
+    float acc = 0.0f;
     for (int c = 0; c < classes; ++c) {
         acc += d_out_f32[o_off + static_cast<std::size_t>(c)] *
-            load_elem_f32(
-                   w[static_cast<std::size_t>(c) * static_cast<std::size_t>(width) +
-                     static_cast<std::size_t>(col)]
-            );
+            load_elem_f32(w[static_cast<std::size_t>(c) * w_u + c_u]);
     }
-    d_h1
-        [static_cast<std::size_t>(b) * static_cast<std::size_t>(width) +
-         static_cast<std::size_t>(col)] = store_elem_t<T>(acc);
+    d_h1[static_cast<std::size_t>(b) * w_u + c_u] = store_elem_t<T>(acc);
 }
 
 __global__ __launch_bounds__(128) void critic_head_c_bwd_db_kernel(
@@ -360,11 +442,11 @@ __global__ __launch_bounds__(128) void critic_head_c_bwd_db_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int r0 = static_cast<int>(blockIdx.x) * 512;
     const int r_end = (r0 + 512 < batch) ? (r0 + 512) : batch;
+    const auto cls_u = static_cast<std::size_t>(classes);
+    const auto c_u = static_cast<std::size_t>(c);
     float sum = 0.0f;
     for (int r = r0 + tid; r < r_end; r += static_cast<int>(blockDim.x)) {
-        sum += d_out_f32
-            [static_cast<std::size_t>(r) * static_cast<std::size_t>(classes) +
-             static_cast<std::size_t>(c)];
+        sum += d_out_f32[static_cast<std::size_t>(r) * cls_u + c_u];
     }
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -386,6 +468,11 @@ void validate_gate_dims(int width, int heads) {
     if (heads <= 0 || width <= 0 || (width % heads) != 0) {
         throw std::invalid_argument("G1 attention gate requires width > 0 divisible by heads > 0");
     }
+}
+
+void launch_critic_db(const float* d_out, float* d_b, int batch, int classes, cudaStream_t stream) {
+    const dim3 g(ceil_div_u(batch, 512U), static_cast<unsigned int>(classes));
+    critic_head_c_bwd_db_kernel<<<g, 128U, 0U, stream>>>(d_out, d_b, batch, classes);
 }
 
 }  // namespace
@@ -426,8 +513,7 @@ void launch_g1_attn_gate_fwd_bf16(
         )) {
         return;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
-    g1_attn_gate_fwd_bf16_kernel<<<blocks, 128U, 0U, stream>>>(
+    g1_attn_gate_fwd_bf16_kernel<<<ceil_div_u(rows, 4U), 128U, 0U, stream>>>(
         attn_o_pre,
         x_in,
         w_gate,
@@ -459,8 +545,7 @@ void launch_g1_attn_gate_fwd_fp32(
     if (rows <= 0) {
         return;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(rows) + 3U) / 4U;
-    g1_attn_gate_fwd_fp32_kernel<<<blocks, 128U, 0U, stream>>>(
+    g1_attn_gate_fwd_fp32_kernel<<<ceil_div_u(rows, 4U), 128U, 0U, stream>>>(
         attn_o_pre,
         x_in,
         w_gate,
@@ -486,10 +571,7 @@ void launch_g1_apply_gate_bf16(
     if (rows <= 0) {
         return;
     }
-    const dim3 grid(
-        static_cast<unsigned int>(rows),
-        (static_cast<unsigned int>(width) + 255U) / 256U
-    );
+    const dim3 grid(static_cast<unsigned int>(rows), ceil_div_u(width, 256U));
     g1_apply_gate_kernel<__nv_bfloat16>
         <<<grid, 256U, 0U, stream>>>(attn_o_pre, gate_probs, attn_o_out, rows, width, heads);
 }
@@ -507,10 +589,7 @@ void launch_g1_apply_gate_fp32(
     if (rows <= 0) {
         return;
     }
-    const dim3 grid(
-        static_cast<unsigned int>(rows),
-        (static_cast<unsigned int>(width) + 255U) / 256U
-    );
+    const dim3 grid(static_cast<unsigned int>(rows), ceil_div_u(width, 256U));
     g1_apply_gate_kernel<float>
         <<<grid, 256U, 0U, stream>>>(attn_o_pre, gate_probs, attn_o_out, rows, width, heads);
 }
@@ -545,7 +624,7 @@ void launch_g1_attn_gate_bwd_bf16(
         )) {
         return;
     }
-    const dim3 grid((static_cast<unsigned int>(rows) + 3U) / 4U, static_cast<unsigned int>(heads));
+    const dim3 grid(ceil_div_u(rows, 4U), static_cast<unsigned int>(heads));
     g1_attn_gate_bwd_kernel<__nv_bfloat16><<<grid, 128U, 0U, stream>>>(
         d_y,
         attn_o_pre,
@@ -575,7 +654,7 @@ void launch_g1_attn_gate_bwd_fp32(
     if (rows <= 0) {
         return;
     }
-    const dim3 grid((static_cast<unsigned int>(rows) + 3U) / 4U, static_cast<unsigned int>(heads));
+    const dim3 grid(ceil_div_u(rows, 4U), static_cast<unsigned int>(heads));
     g1_attn_gate_bwd_kernel<float><<<grid, 128U, 0U, stream>>>(
         d_y,
         attn_o_pre,
@@ -613,13 +692,9 @@ void launch_g1_gate_proj_dw_bf16(
         )) {
         return;
     }
-    const dim3 grid_dw(
-        (static_cast<unsigned int>(width) + 31U) / 32U,
-        static_cast<unsigned int>(heads),
-        (static_cast<unsigned int>(rows) + 63U) / 64U
-    );
+    const dim3 g(ceil_div_u(width, 32U), static_cast<unsigned int>(heads), ceil_div_u(rows, 64U));
     g1_gate_proj_dw_kernel<__nv_bfloat16>
-        <<<grid_dw, dim3(32U, 8U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+        <<<g, dim3(32U, 8U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
 }
 
 void launch_g1_gate_proj_bwd_bf16(
@@ -637,29 +712,19 @@ void launch_g1_gate_proj_bwd_bf16(
     if (rows <= 0) {
         return;
     }
-    if (d_x_in_inout != nullptr && w_gate != nullptr) {
-        if (!detail::try_launch_g1_gate_proj_dx_bf16_wide(
-                d_z,
-                w_gate,
-                d_x_in_inout,
-                rows,
-                width,
-                heads,
-                stream
-            )) {
-            const dim3 grid_dx(
-                (static_cast<unsigned int>(width) + 31U) / 32U,
-                (static_cast<unsigned int>(rows) + 7U) / 8U
-            );
-            g1_gate_proj_dx_kernel<__nv_bfloat16><<<grid_dx, dim3(32U, 8U), 0U, stream>>>(
-                d_z,
-                w_gate,
-                d_x_in_inout,
-                rows,
-                width,
-                heads
-            );
-        }
+    if (d_x_in_inout != nullptr && w_gate != nullptr &&
+        !detail::try_launch_g1_gate_proj_dx_bf16_wide(
+            d_z,
+            w_gate,
+            d_x_in_inout,
+            rows,
+            width,
+            heads,
+            stream
+        )) {
+        const dim3 g(ceil_div_u(width, 32U), ceil_div_u(rows, 8U));
+        g1_gate_proj_dx_kernel<__nv_bfloat16>
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_z, w_gate, d_x_in_inout, rows, width, heads);
     }
     if (d_w_gate_f32 != nullptr && x_in != nullptr) {
         launch_g1_gate_proj_dw_bf16(d_z, x_in, d_w_gate_f32, rows, width, heads, stream);
@@ -682,21 +747,18 @@ void launch_g1_gate_proj_bwd_fp32(
         return;
     }
     if (d_x_in_inout != nullptr && w_gate != nullptr) {
-        const dim3 grid_dx(
-            (static_cast<unsigned int>(width) + 31U) / 32U,
-            (static_cast<unsigned int>(rows) + 7U) / 8U
-        );
+        const dim3 g(ceil_div_u(width, 32U), ceil_div_u(rows, 8U));
         g1_gate_proj_dx_kernel<float>
-            <<<grid_dx, dim3(32U, 8U), 0U, stream>>>(d_z, w_gate, d_x_in_inout, rows, width, heads);
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_z, w_gate, d_x_in_inout, rows, width, heads);
     }
     if (d_w_gate_f32 != nullptr && x_in != nullptr) {
-        const dim3 grid_dw(
-            (static_cast<unsigned int>(width) + 31U) / 32U,
+        const dim3 g(
+            ceil_div_u(width, 32U),
             static_cast<unsigned int>(heads),
-            (static_cast<unsigned int>(rows) + 63U) / 64U
+            ceil_div_u(rows, 64U)
         );
         g1_gate_proj_dw_kernel<float>
-            <<<grid_dw, dim3(32U, 8U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_z, x_in, d_w_gate_f32, rows, width, heads);
     }
 }
 
@@ -713,9 +775,8 @@ void launch_critic_head_c_fwd_bf16(
     if (batch <= 0 || classes <= 0 || width <= 0) {
         return;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(batch) + 3U) / 4U;
     critic_head_c_fwd_kernel<__nv_bfloat16>
-        <<<blocks, 128U, 0U, stream>>>(h1, w, b_w, out_f32, batch, width, classes);
+        <<<ceil_div_u(batch, 4U), 128U, 0U, stream>>>(h1, w, b_w, out_f32, batch, width, classes);
 }
 
 void launch_critic_head_c_fwd_fp32(
@@ -731,9 +792,8 @@ void launch_critic_head_c_fwd_fp32(
     if (batch <= 0 || classes <= 0 || width <= 0) {
         return;
     }
-    const unsigned int blocks = (static_cast<unsigned int>(batch) + 3U) / 4U;
     critic_head_c_fwd_kernel<float>
-        <<<blocks, 128U, 0U, stream>>>(h1, w, b_w, out_f32, batch, width, classes);
+        <<<ceil_div_u(batch, 4U), 128U, 0U, stream>>>(h1, w, b_w, out_f32, batch, width, classes);
 }
 
 void launch_critic_head_c_bwd_bf16(
@@ -752,49 +812,41 @@ void launch_critic_head_c_bwd_bf16(
         return;
     }
     if (d_h1 != nullptr && w != nullptr) {
-        const dim3 grid_dx(
-            (static_cast<unsigned int>(width) + 31U) / 32U,
-            (static_cast<unsigned int>(batch) + 7U) / 8U
-        );
-        critic_head_c_bwd_dx_kernel<__nv_bfloat16>
-            <<<grid_dx, dim3(32U, 8U), 0U, stream>>>(d_out_f32, w, d_h1, batch, width, classes);
-    }
-    if (d_w_f32 != nullptr && h1 != nullptr) {
-        if (!detail::try_launch_g1_gate_proj_dw_bf16_wide(
+        if ((width & 7) == 0 && detail::ptr_aligned16(w) && detail::ptr_aligned16(d_h1)) {
+            critic_head_c_bwd_dx_bf16_vec8_kernel<<<ceil_div_u(batch, 2U), 128U, 0U, stream>>>(
                 d_out_f32,
-                h1,
-                d_w_f32,
-                batch,
-                width,
-                classes,
-                stream
-            )) {
-            const dim3 grid_dw(
-                (static_cast<unsigned int>(width) + 31U) / 32U,
-                static_cast<unsigned int>(classes),
-                (static_cast<unsigned int>(batch) + 63U) / 64U
-            );
-            g1_gate_proj_dw_kernel<__nv_bfloat16><<<grid_dw, dim3(32U, 8U), 0U, stream>>>(
-                d_out_f32,
-                h1,
-                d_w_f32,
+                w,
+                d_h1,
                 batch,
                 width,
                 classes
             );
+        } else {
+            const dim3 g(ceil_div_u(width, 32U), ceil_div_u(batch, 8U));
+            critic_head_c_bwd_dx_kernel<__nv_bfloat16>
+                <<<g, dim3(32U, 8U), 0U, stream>>>(d_out_f32, w, d_h1, batch, width, classes);
         }
     }
-    if (d_b_f32 != nullptr) {
-        const dim3 grid_db(
-            (static_cast<unsigned int>(batch) + 511U) / 512U,
-            static_cast<unsigned int>(classes)
-        );
-        critic_head_c_bwd_db_kernel<<<grid_db, 128U, 0U, stream>>>(
+    if (d_w_f32 != nullptr && h1 != nullptr &&
+        !detail::try_launch_g1_gate_proj_dw_bf16_wide(
             d_out_f32,
-            d_b_f32,
+            h1,
+            d_w_f32,
             batch,
-            classes
+            width,
+            classes,
+            stream
+        )) {
+        const dim3 g(
+            ceil_div_u(width, 32U),
+            static_cast<unsigned int>(classes),
+            ceil_div_u(batch, 64U)
         );
+        g1_gate_proj_dw_kernel<__nv_bfloat16>
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_out_f32, h1, d_w_f32, batch, width, classes);
+    }
+    if (d_b_f32 != nullptr) {
+        launch_critic_db(d_out_f32, d_b_f32, batch, classes, stream);
     }
 }
 
@@ -814,33 +866,21 @@ void launch_critic_head_c_bwd_fp32(
         return;
     }
     if (d_h1 != nullptr && w != nullptr) {
-        const dim3 grid_dx(
-            (static_cast<unsigned int>(width) + 31U) / 32U,
-            (static_cast<unsigned int>(batch) + 7U) / 8U
-        );
+        const dim3 g(ceil_div_u(width, 32U), ceil_div_u(batch, 8U));
         critic_head_c_bwd_dx_kernel<float>
-            <<<grid_dx, dim3(32U, 8U), 0U, stream>>>(d_out_f32, w, d_h1, batch, width, classes);
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_out_f32, w, d_h1, batch, width, classes);
     }
     if (d_w_f32 != nullptr && h1 != nullptr) {
-        const dim3 grid_dw(
-            (static_cast<unsigned int>(width) + 31U) / 32U,
+        const dim3 g(
+            ceil_div_u(width, 32U),
             static_cast<unsigned int>(classes),
-            (static_cast<unsigned int>(batch) + 63U) / 64U
+            ceil_div_u(batch, 64U)
         );
         g1_gate_proj_dw_kernel<float>
-            <<<grid_dw, dim3(32U, 8U), 0U, stream>>>(d_out_f32, h1, d_w_f32, batch, width, classes);
+            <<<g, dim3(32U, 8U), 0U, stream>>>(d_out_f32, h1, d_w_f32, batch, width, classes);
     }
     if (d_b_f32 != nullptr) {
-        const dim3 grid_db(
-            (static_cast<unsigned int>(batch) + 511U) / 512U,
-            static_cast<unsigned int>(classes)
-        );
-        critic_head_c_bwd_db_kernel<<<grid_db, 128U, 0U, stream>>>(
-            d_out_f32,
-            d_b_f32,
-            batch,
-            classes
-        );
+        launch_critic_db(d_out_f32, d_b_f32, batch, classes, stream);
     }
 }
 

@@ -54,6 +54,30 @@
         "MAHCU_THIN_LTO": "ON",
         "MAHCU_NATIVE": "ON"
       }
+    },
+    {
+      "name": "h100",
+      "inherits": "base",
+      "displayName": "Hydra3 Hopper sm_90a (ACES/Stampede3 H100 Release)",
+      "binaryDir": "${sourceDir}/build/hydra3-h100",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HYDRA3_CUDA_ARCHS": "90a",
+        "MAHCU_THIN_LTO": "ON",
+        "MAHCU_NATIVE": "OFF"
+      }
+    },
+    {
+      "name": "v8-dual",
+      "inherits": "base",
+      "displayName": "Hydra3 v8 Dual-Arch sm_90a + sm_120a (H100 + Blackwell Release)",
+      "binaryDir": "${sourceDir}/build/hydra3-v8-dual",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HYDRA3_CUDA_ARCHS": "90a;120a",
+        "MAHCU_THIN_LTO": "ON",
+        "MAHCU_NATIVE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -68,6 +92,14 @@
     {
       "name": "a100",
       "configurePreset": "a100"
+    },
+    {
+      "name": "h100",
+      "configurePreset": "h100"
+    },
+    {
+      "name": "v8-dual",
+      "configurePreset": "v8-dual"
     }
   ],
   "testPresets": [
@@ -80,6 +112,43 @@
       "execution": {
         "jobs": 20,
         "resourceSpecFile": "${sourceDir}/build/hydra3/ctest_resources.json"
+      }
+    },
+    {
+      "name": "h100",
+      "configurePreset": "h100",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 20,
+        "resourceSpecFile": "${sourceDir}/build/hydra3-h100/ctest_resources.json"
+      }
+    },
+    {
+      "name": "v8-dual",
+      "configurePreset": "v8-dual",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 20,
+        "resourceSpecFile": "${sourceDir}/build/hydra3-v8-dual/ctest_resources.json"
+      }
+    },
+    {
+      "name": "v8-dual-cpu",
+      "configurePreset": "v8-dual",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      },
+      "execution": {
+        "jobs": 20
       }
     }
   ]

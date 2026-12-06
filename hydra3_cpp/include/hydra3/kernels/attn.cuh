@@ -38,11 +38,48 @@ void launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
     const __nv_bfloat16* qkv_bias = nullptr
 );
 
+// BF16 QKV attention forward with optional fused G1 per-head sigmoid gate
+// (`gate_probs` shaped [B*S, H]; pass nullptr for non-gated), writing FP8 E4M3
+// O + optional delayed amax + optional FP32 LSE.
+void launch_attn_fwd_qkv_bf16_g1_to_fp8_e4m3(
+    const __nv_bfloat16* qkv,
+    const float* gate_probs,
+    std::uint8_t* out_fp8,
+    float* lse_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    const __nv_bfloat16* qkv_bias = nullptr
+);
+
 // Blackwell sm_120a MXFP8 attention forward: reads FP8 E4M3 QKV (already
-// bias-added) and writes FP8 E4M3 O + FP32 LSE.
+// bias-added) and writes FP8 E4M3 O + optional delayed amax + optional FP32 LSE.
 void launch_attn_fwd_qkv_fp8_e4m3_to_fp8_e4m3(
     const std::uint8_t* qkv_fp8,
     const float* d_qkv_scale,
+    std::uint8_t* out_fp8,
+    float* lse_out,
+    const float* d_inv_out_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream
+);
+
+// Blackwell sm_120a MXFP8 attention forward with optional fused G1 per-head
+// gate (`gate_probs` shaped [B*S, H]; pass nullptr for non-gated): reads FP8
+// E4M3 QKV (bias already fused) and writes FP8 E4M3 O + optional delayed amax
+// + optional FP32 LSE.
+void launch_attn_fwd_qkv_fp8_e4m3_g1_to_fp8_e4m3(
+    const std::uint8_t* qkv_fp8,
+    const float* d_qkv_scale,
+    const float* gate_probs,
     std::uint8_t* out_fp8,
     float* lse_out,
     const float* d_inv_out_scale,
@@ -113,6 +150,29 @@ void launch_attn_bwd_qkv_bf16_to_fp8_e5m2(
     const __nv_bfloat16* qkv_bias = nullptr
 );
 
+// BF16 QKV attention backward with fused division-free G1 gate backward:
+// consumes post-gate BF16 dY [B, S, H, D] and optional gate_probs [B*S, H],
+// emits dz_out [B*S, H] + optional d_b_gate_f32 [H] + FP8 E5M2 dQKV + optional
+// delayed amax + optional FP32 QKV bias gradients.
+void launch_attn_bwd_qkv_bf16_g1_to_fp8_e5m2(
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* d_y_bf16,
+    const float* gate_probs,
+    const float* lse,
+    std::uint8_t* dqkv_fp8,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    float* dz_out,
+    float* d_b_gate_f32,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    float* dqkv_bias_grad_f32 = nullptr,
+    const __nv_bfloat16* qkv_bias = nullptr
+);
+
 // Blackwell sm_120a MXFP8 attention backward: reads FP8 E4M3 QKV, BF16 dO, and
 // FP32 LSE, and writes FP8 E5M2 dQKV plus optional FP32 QKV bias gradients.
 void launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
@@ -123,6 +183,30 @@ void launch_attn_bwd_qkv_fp8_e4m3_to_fp8_e5m2(
     std::uint8_t* dqkv_fp8,
     const float* d_inv_scale,
     std::uint32_t* d_amax_cur,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    float* dqkv_bias_grad_f32 = nullptr
+);
+
+// Blackwell sm_120a MXFP8 attention backward with fused division-free G1 gate
+// backward: reads FP8 E4M3 QKV, post-gate BF16 dY, optional FP32 gate_probs
+// [B*S, H] (pass nullptr for non-gated), and FP32 LSE; writes FP8 E5M2 dQKV +
+// optional delayed amax + optional dz_out [B*S, H] + optional d_b_gate_f32 [H]
+// + optional FP32 QKV bias gradients.
+void launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
+    const std::uint8_t* qkv_fp8,
+    const float* d_qkv_scale,
+    const __nv_bfloat16* d_y_bf16,
+    const float* gate_probs,
+    const float* lse,
+    std::uint8_t* dqkv_fp8,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    float* dz_out,
+    float* d_b_gate_f32,
     int batch,
     int seq_len,
     int heads,

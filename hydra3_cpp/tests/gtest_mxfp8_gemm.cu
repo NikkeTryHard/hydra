@@ -14,6 +14,7 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/kernels/fp8.cuh"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
 namespace {
 
@@ -437,39 +438,25 @@ void run_add_ln(
     if (!k384 || fp8_out) {
         auto fn =
             k384 ? hk::launch_mxfp8_ff2_fwd_add_ln_fp8 : hk::launch_mxfp8_attn_o_fwd_add_ln_fp8;
-        fn(d_x.ptr(),
-           d_sx.ptr(),
-           d_w.ptr(),
-           d_sw.ptr(),
+        fn(d_x,
+           d_sx,
+           d_w,
+           d_sw,
            pb,
-           d_ri.ptr(),
+           d_ri,
            pro,
-           d_g.ptr(),
-           d_bt.ptr(),
-           d_y8.ptr(),
+           d_g,
+           d_bt,
+           d_y8,
            pm,
            prs,
-           d_inv.ptr(),
-           d_am.ptr(),
+           d_inv,
+           d_am,
            rows,
            nullptr);
     } else {
-        hk::launch_mxfp8_ff2_fwd_add_ln_bf16(
-            d_x.ptr(),
-            d_sx.ptr(),
-            d_w.ptr(),
-            d_sw.ptr(),
-            pb,
-            d_ri.ptr(),
-            pro,
-            d_g.ptr(),
-            d_bt.ptr(),
-            d_y16.ptr(),
-            pm,
-            prs,
-            rows,
-            nullptr
-        );
+        auto* fn = hk::launch_mxfp8_ff2_fwd_add_ln_bf16;
+        fn(d_x, d_sx, d_w, d_sw, pb, d_ri, pro, d_g, d_bt, d_y16, pm, prs, rows, nullptr);
     }
     cuda_check(cudaDeviceSynchronize(), "add_ln");
 
@@ -767,6 +754,135 @@ TEST(Mxfp8Gemm, ZeroInputsAndScaleInvariance) {
     }
     cuda_check(cudaDeviceSynchronize(), "scale inv");
     EXPECT_EQ(from_bf16(d_c1.download()), from_bf16(d_c2.download()));
+}
+
+TEST(Mxfp8Gemm, Sm120aFfnFwdAndFf2DxParity) {
+    if (!hk::sm120a_ffn_fused_available()) {
+        GTEST_SKIP() << "sm_120a fused FFN kernels not available";
+    }
+    hk::prepare_mxfp8_ffn_sm120a_kernels();
+    EXPECT_TRUE(hk::sm120a_ffn_fused_supported(257, 512, 1408));
+    EXPECT_FALSE(hk::sm120a_ffn_fused_supported(257, 500, 1408));
+
+    std::mt19937_64 rng(std::uint64_t{1201});
+    constexpr int kW = 512, kF = 1408;
+    const float sx = 0.25f, sw = 0.125f, s0 = 0.5f, s2 = 0.25f;
+    const auto w0_q = quant_fp8<E4>(make_rand(rng, sz(kF * kW), -1.2f, 1.2f), sw);
+    const auto w2_q = quant_fp8<E4>(make_rand(rng, sz(kW * kF), -1.2f, 1.2f), sw);
+    const auto w0_dq = dequant_fp8<E4>(w0_q, sw), w2_dq = dequant_fp8<E4>(w2_q, sw);
+    auto b_raw = make_rand(rng, sz(kF), -0.8f, 0.8f);
+    b_raw[0] = 8.0f;
+    b_raw[1] = -8.0f;
+    const auto b_bf = to_bf16(b_raw);
+    const auto b_f = from_bf16(b_bf);
+    DevBuf<std::uint8_t> d_w0(w0_q), d_w2(w2_q);
+    DevBuf<Bf16> d_b(b_bf);
+    auto d_sx = DevBuf<float>::scalar(sx), d_sw = DevBuf<float>::scalar(sw);
+    auto d_i0 = DevBuf<float>::scalar(1.0f / s0), d_i2 = DevBuf<float>::scalar(1.0f / s2);
+    auto dgelu = [](std::int8_t qi) {
+        const double x = static_cast<double>(qi) * 0.05;
+        return 0.5 * (1.0 + std::erf(x * 0.7071067811865475)) +
+            x * 0.3989422804014327 * std::exp(-0.5 * x * x);
+    };
+
+    for (int rows : {1, 39, 127, 257, 9984}) {
+        const std::size_t n_rf = sz(rows) * sz(kF), n_rw = sz(rows) * sz(kW);
+        const auto x_q = quant_fp8<E4>(make_rand(rng, n_rw, -1.5f, 1.5f), sx);
+        const auto dy_q = quant_fp8<E5>(make_rand(rng, n_rw, -1.0f, 1.0f), sx);
+        const auto x_dq = dequant_fp8<E4>(x_q, sx), dy_dq = dequant_fp8<E5>(dy_q, sx);
+        std::vector<std::int8_t> pre_i8(n_rf);
+        std::vector<double> dy_sum(sz(kW), 0.0);
+        std::uniform_int_distribution<int> idist(-127, 127);
+        for (int r = 0; r < rows; ++r) {
+            for (int k = 0; rows > 257 && k < kW; ++k) {
+                dy_sum[sz(k)] += static_cast<double>(dy_dq[sz(r) * sz(kW) + sz(k)]);
+            }
+            for (int c = 0; c < kF; ++c) {
+                const int qv = (rows <= 257) ? idist(rng) : (((c * 17) % 255) - 127);
+                pre_i8[sz(r) * sz(kF) + sz(c)] = static_cast<std::int8_t>(qv);
+            }
+        }
+        const auto init_db =
+            (rows == 257) ? make_rand(rng, sz(kF), -1.5f, 1.5f) : std::vector<float>(sz(kF), 0.0f);
+        DevBuf<std::uint8_t> d_x(x_q), d_dy(dy_q), d_y1(n_rf), d_y2(n_rf), d_dz(n_rf);
+        DevBuf<std::int8_t> d_i8(n_rf), d_pre(pre_i8);
+        DevBuf<float> d_db(init_db);
+        DevBuf<std::uint32_t> d_a1(1U), d_a2(1U), d_a3(1U);
+
+        auto* f0 = hk::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a;
+        auto* f2 = hk::launch_mxfp8_ff2_dx_dgelu_bgrad_e5m2_sm120a;
+        for (int m = 0; m < ((rows == 39) ? 3 : 2); ++m) {
+            const bool tr = (m == 0), nb = (m == 2);
+            const Bf16* bp = nb ? nullptr : d_b.ptr();
+            auto* yp = tr ? d_y1.ptr() : (nb ? d_dz.ptr() : d_y2.ptr());
+            auto* ip = tr ? d_i8.ptr() : nullptr;
+            auto* ap = nb ? nullptr : (tr ? d_a1.ptr() : d_a2.ptr());
+            f0(d_x, d_sx, d_w0, d_sw, bp, yp, ip, d_i0, ap, rows, kW, kF, nullptr);
+        }
+        for (int m = 0; m < ((rows == 39) ? 2 : 1); ++m) {
+            float* dbp = (m == 0) ? d_db.ptr() : nullptr;
+            auto* ap = (m == 0) ? d_a3.ptr() : nullptr;
+            f2(d_dy, d_sx, d_w2, d_sw, d_pre, d_dz, dbp, d_i2, ap, rows, kW, kF, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize(), "sm120a ffn");
+
+        const auto y1 = d_y1.download(), dz = d_dz.download();
+        const auto y1_dq = dequant_fp8<E4>(y1, s0), dz_dq = dequant_fp8<E5>(dz, s2);
+        const auto got_i8 = d_i8.download();
+        EXPECT_EQ(y1, d_y2.download());
+        EXPECT_EQ(d_a1.download()[0], d_a2.download()[0]);
+
+        std::vector<float> g0, r0, g2, r2, ref_db = init_db;
+        const int step = (rows <= 257) ? 1 : 509;
+        for (int r = 0; r < rows;
+             r = (r + step < rows) ? (r + step) : ((r == rows - 1) ? rows : rows - 1)) {
+            const float* xr = x_dq.data() + sz(r) * sz(kW);
+            const float* dyr = dy_dq.data() + sz(r) * sz(kW);
+            for (int c = 0; c < kF; ++c) {
+                const std::size_t idx = sz(r) * sz(kF) + sz(c);
+                double a0 = 0.0, a2 = 0.0;
+                for (int k = 0; k < kW; ++k) {
+                    const float w0v = w0_dq[sz(c) * sz(kW) + sz(k)];
+                    const float w2v = w2_dq[sz(k) * sz(kF) + sz(c)];
+                    a0 += static_cast<double>(xr[k]) * static_cast<double>(w0v);
+                    a2 += static_cast<double>(dyr[k]) * static_cast<double>(w2v);
+                }
+                const float pre = static_cast<float>(a0) + b_f[sz(c)];
+                const double xd = static_cast<double>(pre);
+                r0.push_back(
+                    static_cast<float>(0.5 * xd * (1.0 + std::erf(xd * 0.7071067811865475)))
+                );
+                g0.push_back(y1_dq[idx]);
+                const int rq =
+                    static_cast<int>(std::nearbyintf(std::clamp(pre * 20.0f, -127.0f, 127.0f)));
+                EXPECT_LE(std::abs(static_cast<int>(got_i8[idx]) - rq), 1);
+
+                const float dzv = static_cast<float>(a2 * dgelu(pre_i8[idx]));
+                if (rows <= 257) {
+                    ref_db[sz(c)] += dzv;
+                }
+                r2.push_back(dzv);
+                g2.push_back(dz_dq[idx]);
+            }
+        }
+        for (int c = 0; rows > 257 && c < kF; ++c) {
+            double dc = 0.0;
+            for (int k = 0; k < kW; ++k) {
+                dc += dy_sum[sz(k)] * static_cast<double>(w2_dq[sz(k) * sz(kF) + sz(c)]);
+            }
+            ref_db[sz(c)] += static_cast<float>(dc * dgelu(pre_i8[sz(c)]));
+        }
+        check_vecs(g0, r0, 0.995, -1.0f);
+        check_vecs(g2, r2, 0.995, -1.0f);
+        check_vecs(d_db.download(), ref_db, 0.9999, 5e-3f + 1e-3f * max_abs_vec(ref_db));
+        const float am0 = u32_to_f32(d_a1.download()[0]), am2 = u32_to_f32(d_a3.download()[0]);
+        EXPECT_GE(am0, max_abs_vec(r0) - 0.05f);
+        EXPECT_GE(am2, max_abs_vec(r2) - 1e-2f);
+        if (rows <= 257) {
+            EXPECT_LE(am0, max_abs_vec(r0) + 0.05f);
+            EXPECT_LE(am2, max_abs_vec(r2) + 1e-2f);
+        }
+    }
 }
 
 }  // namespace

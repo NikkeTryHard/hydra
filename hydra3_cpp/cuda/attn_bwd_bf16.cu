@@ -26,16 +26,20 @@ using namespace detail;
 //   stmatrix, and uint4 output staging.
 // - Reads interleaved QKV [B, S, 3, H, D], dO [B, S, H, D], and LSE [B, H, S],
 //   and writes dQKV [B, S, 3, H, D] via coalesced 16-byte uint4 stores.
-template <int D, int S, bool kAccBias, bool kFp8Out = false>
-__global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_bwd_qkv_bf16_kernel(
+template <int D, int S, bool kAccBias, bool kFp8Out = false, bool kGated = false>
+__global__ void
+__launch_bounds__(((S + 15) / 16) * 32, (D == 32 && !kGated) ? 8 : 4) attn_bwd_qkv_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ qkv_bias,
     const __nv_bfloat16* __restrict__ dout,
+    const float* __restrict__ gate_probs,
     const float* __restrict__ lse,
     void* __restrict__ dqkv_raw,
     float* __restrict__ dqkv_bias_grad_f32,
     const float* __restrict__ d_inv_scale,
     std::uint32_t* __restrict__ d_amax_cur,
+    float* __restrict__ dz_out,
+    float* __restrict__ d_b_gate_f32,
     int heads,
     float scale
 ) {
@@ -58,13 +62,6 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
     auto swiz_p = [](int r, int t) -> int {
         return t ^ ((r >> 2) & 1);
     };
-    auto swiz_fp8 = [](int r, int ch) -> int {
-        if constexpr (D == 32) {
-            return ch ^ ((r >> 2) & 1);
-        } else {
-            return ch ^ ((r >> 1) & 3);
-        }
-    };
 
     struct alignas(128) AttnBwdSmem {
         __nv_bfloat16 sq[kPad * D];
@@ -84,6 +81,7 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
         } s2;
 
         float sb[kAccBias ? kWarps : 1][kAccBias ? D : 1];
+        float s_dbg[kGated ? kWarps : 1];
     };
 
     __shared__ AttnBwdSmem smem;
@@ -221,10 +219,14 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
     for (int half = 0; half < D / 32; ++half) {
         const int vc = half * 4 + g_col;
         uint4 dv0 = (r0 < S)
-            ? do_v[static_cast<std::size_t>(r0) * static_cast<std::size_t>(width_vec) + vc]
+            ? do_v
+                  [static_cast<std::size_t>(r0) * static_cast<std::size_t>(width_vec) +
+                   static_cast<std::size_t>(vc)]
             : zero4;
         uint4 dv1 = (r1 < S)
-            ? do_v[static_cast<std::size_t>(r1) * static_cast<std::size_t>(width_vec) + vc]
+            ? do_v
+                  [static_cast<std::size_t>(r1) * static_cast<std::size_t>(width_vec) +
+                   static_cast<std::size_t>(vc)]
             : zero4;
         transpose_4x4_u32_quad(g_col, dv0.x, dv0.y, dv0.z, dv0.w);
         transpose_4x4_u32_quad(g_col, dv1.x, dv1.y, dv1.z, dv1.w);
@@ -274,59 +276,74 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
     dot1 += __shfl_xor_sync(kFullMask, dot1, 1);
     dot1 += __shfl_xor_sync(kFullMask, dot1, 2);
 
+    if constexpr (kGated) {
+        const std::size_t g_batch =
+            static_cast<std::size_t>(b) * static_cast<std::size_t>(S * heads);
+        const float g0 =
+            (r0 < S) ? gate_probs[g_batch + static_cast<std::size_t>(r0 * heads + h)] : 0.0f;
+        const float g1 =
+            (r1 < S) ? gate_probs[g_batch + static_cast<std::size_t>(r1 * heads + h)] : 0.0f;
+        float dbg_local = 0.0f;
+        if (g_col == 0) {
+            if (r0 < S) {
+                const float dz0 = dot0 * g0 * (1.0f - g0);
+                if (dz_out != nullptr) {
+                    dz_out[g_batch + static_cast<std::size_t>(r0 * heads + h)] = dz0;
+                }
+                dbg_local += dz0;
+            }
+            if (r1 < S) {
+                const float dz1 = dot1 * g1 * (1.0f - g1);
+                if (dz_out != nullptr) {
+                    dz_out[g_batch + static_cast<std::size_t>(r1 * heads + h)] = dz1;
+                }
+                dbg_local += dz1;
+            }
+        }
+        dbg_local += __shfl_xor_sync(kFullMask, dbg_local, 4);
+        dbg_local += __shfl_xor_sync(kFullMask, dbg_local, 8);
+        dbg_local += __shfl_xor_sync(kFullMask, dbg_local, 16);
+        if (lane == 0) {
+            smem.s_dbg[warp] = dbg_local;
+        }
+#pragma unroll
+        for (int t = 0; t < kNTiles; ++t) {
+            p_reg[t][0] *= g0;
+            p_reg[t][1] *= g0;
+            p_reg[t][2] *= g1;
+            p_reg[t][3] *= g1;
+        }
+    } else {
+        (void)gate_probs;
+        (void)dz_out;
+        (void)d_b_gate_f32;
+    }
+
     // 4. Pack P into pa[kPSteps][4] and dS into dsa[kPSteps][4] in registers.
     //    When kFp8Out is enabled, keep dS unscaled here and fold `scale` into the
     //    dQ/dK FP8 quantization factor and bias flush (saves 20 FMULs per warp).
     std::uint32_t pa[kPSteps][4];
     std::uint32_t dsa[kPSteps][4];
-    const float ds_scale = kFp8Out ? 1.0f : scale;
+    auto pack_ds = [&](float p0, float dp0, float p1, float dp1, float row_dot) -> std::uint32_t {
+        if constexpr (kFp8Out) {
+            return pack_bf16x2(p0 * (dp0 - row_dot), p1 * (dp1 - row_dot));
+        } else {
+            return pack_bf16x2(p0 * (dp0 - row_dot) * scale, p1 * (dp1 - row_dot) * scale);
+        }
+    };
 #pragma unroll
     for (int kk = 0; kk < kPSteps; ++kk) {
         const int t0 = kk * 2;
         const int t1 = kk * 2 + 1;
         pa[kk][0] = pack_bf16x2(p_reg[t0][0], p_reg[t0][1]);
         pa[kk][1] = pack_bf16x2(p_reg[t0][2], p_reg[t0][3]);
-        if constexpr (kFp8Out) {
-            dsa[kk][0] = pack_bf16x2(
-                p_reg[t0][0] * (dp_reg[t0][0] - dot0),
-                p_reg[t0][1] * (dp_reg[t0][1] - dot0)
-            );
-            dsa[kk][1] = pack_bf16x2(
-                p_reg[t0][2] * (dp_reg[t0][2] - dot1),
-                p_reg[t0][3] * (dp_reg[t0][3] - dot1)
-            );
-        } else {
-            dsa[kk][0] = pack_bf16x2(
-                p_reg[t0][0] * (dp_reg[t0][0] - dot0) * ds_scale,
-                p_reg[t0][1] * (dp_reg[t0][1] - dot0) * ds_scale
-            );
-            dsa[kk][1] = pack_bf16x2(
-                p_reg[t0][2] * (dp_reg[t0][2] - dot1) * ds_scale,
-                p_reg[t0][3] * (dp_reg[t0][3] - dot1) * ds_scale
-            );
-        }
+        dsa[kk][0] = pack_ds(p_reg[t0][0], dp_reg[t0][0], p_reg[t0][1], dp_reg[t0][1], dot0);
+        dsa[kk][1] = pack_ds(p_reg[t0][2], dp_reg[t0][2], p_reg[t0][3], dp_reg[t0][3], dot1);
         if (t1 < kNTiles) {
             pa[kk][2] = pack_bf16x2(p_reg[t1][0], p_reg[t1][1]);
             pa[kk][3] = pack_bf16x2(p_reg[t1][2], p_reg[t1][3]);
-            if constexpr (kFp8Out) {
-                dsa[kk][2] = pack_bf16x2(
-                    p_reg[t1][0] * (dp_reg[t1][0] - dot0),
-                    p_reg[t1][1] * (dp_reg[t1][1] - dot0)
-                );
-                dsa[kk][3] = pack_bf16x2(
-                    p_reg[t1][2] * (dp_reg[t1][2] - dot1),
-                    p_reg[t1][3] * (dp_reg[t1][3] - dot1)
-                );
-            } else {
-                dsa[kk][2] = pack_bf16x2(
-                    p_reg[t1][0] * (dp_reg[t1][0] - dot0) * ds_scale,
-                    p_reg[t1][1] * (dp_reg[t1][1] - dot0) * ds_scale
-                );
-                dsa[kk][3] = pack_bf16x2(
-                    p_reg[t1][2] * (dp_reg[t1][2] - dot1) * ds_scale,
-                    p_reg[t1][3] * (dp_reg[t1][3] - dot1) * ds_scale
-                );
-            }
+            dsa[kk][2] = pack_ds(p_reg[t1][0], dp_reg[t1][0], p_reg[t1][1], dp_reg[t1][1], dot0);
+            dsa[kk][3] = pack_ds(p_reg[t1][2], dp_reg[t1][2], p_reg[t1][3], dp_reg[t1][3], dot1);
         } else {
             pa[kk][2] = 0U;
             pa[kk][3] = 0U;
@@ -350,6 +367,12 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
                 smem.sb[warp][col] = ve;
                 smem.sb[warp][col + 1] = vo;
             }
+        } else {
+            (void)col;
+            (void)o0;
+            (void)o1;
+            (void)o2;
+            (void)o3;
         }
     };
     auto flush_comp_bias = [&](int comp, float comp_scale) {
@@ -360,8 +383,19 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
                 for (int w = 0; w < kWarps; ++w) {
                     tot += smem.sb[w][tid];
                 }
-                atomicAdd(&dqkv_bias_grad_f32[comp * width + h * D + tid], tot * comp_scale);
+                const float val = tot * comp_scale;
+                const float val_odd = __shfl_xor_sync(kFullMask, val, 1);
+                if ((tid & 1) == 0) {
+                    red_global_add_v2_f32_attn(
+                        &dqkv_bias_grad_f32[comp * width + h * D + tid],
+                        val,
+                        val_odd
+                    );
+                }
             }
+        } else {
+            (void)comp;
+            (void)comp_scale;
         }
     };
 
@@ -371,45 +405,46 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
     float local_max = 0.0f;
     float local_max_s = 0.0f;
 
-    auto stage_tile = [&](void* smem_stage,
-                          int tj,
-                          float o0,
-                          float o1,
-                          float o2,
-                          float o3,
-                          bool apply_scale) {
-        if constexpr (kFp8Out) {
-            const float m01 = fmaxf(fabsf(o0), fabsf(o1));
-            const float m23 = fmaxf(fabsf(o2), fabsf(o3));
-            if (apply_scale) {
-                local_max_s = fmaxf(local_max_s, fmaxf(m01, m23));
+    auto stage_tile =
+        [&](void* smem_stage, int tj, float o0, float o1, float o2, float o3, bool apply_scale) {
+            if constexpr (kFp8Out) {
+                const float m01 = fmaxf(fabsf(o0), fabsf(o1));
+                const float m23 = fmaxf(fabsf(o2), fabsf(o3));
+                if (apply_scale) {
+                    local_max_s = fmaxf(local_max_s, fmaxf(m01, m23));
+                } else {
+                    local_max = fmaxf(local_max, fmaxf(m01, m23));
+                }
+                const float q_inv = apply_scale ? inv_scale_s : inv_scale;
+                const std::uint32_t p01 =
+                    static_cast<std::uint32_t>(pack_fp8x2_e5m2(o0 * q_inv, o1 * q_inv));
+                const std::uint32_t p23 =
+                    static_cast<std::uint32_t>(pack_fp8x2_e5m2(o2 * q_inv, o3 * q_inv));
+                const std::uint32_t peer01 = __shfl_xor_sync(kFullMask, p01, 1);
+                const std::uint32_t peer23 = __shfl_xor_sync(kFullMask, p23, 1);
+                if ((lane & 1) == 0) {
+                    auto* s_u8 = static_cast<std::uint8_t*>(smem_stage);
+                    const int c_byte = tj * 8 + g_col * 2;
+                    const int ch = c_byte >> 4;
+                    const int in_ch = c_byte & 15;
+                    *reinterpret_cast<std::uint32_t*>(
+                        s_u8 + r0 * D + swiz_fp8_d<D>(r0, ch) * 16 + in_ch
+                    ) = p01 | (peer01 << 16U);
+                    *reinterpret_cast<std::uint32_t*>(
+                        s_u8 + r1 * D + swiz_fp8_d<D>(r1, ch) * 16 + in_ch
+                    ) = p23 | (peer23 << 16U);
+                }
             } else {
-                local_max = fmaxf(local_max, fmaxf(m01, m23));
+                (void)apply_scale;
+                auto* s_bf16 = static_cast<__nv_bfloat16*>(smem_stage);
+                *reinterpret_cast<std::uint32_t*>(
+                    s_bf16 + r0 * D + swiz_d(r0, tj) * 8 + g_col * 2
+                ) = pack_bf16x2(o0, o1);
+                *reinterpret_cast<std::uint32_t*>(
+                    s_bf16 + r1 * D + swiz_d(r1, tj) * 8 + g_col * 2
+                ) = pack_bf16x2(o2, o3);
             }
-            const float q_inv = apply_scale ? inv_scale_s : inv_scale;
-            const std::uint32_t p01 = pack_fp8x2_e5m2(o0 * q_inv, o1 * q_inv);
-            const std::uint32_t p23 = pack_fp8x2_e5m2(o2 * q_inv, o3 * q_inv);
-            const std::uint32_t peer01 = __shfl_xor_sync(kFullMask, p01, 1);
-            const std::uint32_t peer23 = __shfl_xor_sync(kFullMask, p23, 1);
-            if ((lane & 1) == 0) {
-                auto* s_u8 = static_cast<std::uint8_t*>(smem_stage);
-                const int c_byte = tj * 8 + g_col * 2;
-                const int ch = c_byte >> 4;
-                const int in_ch = c_byte & 15;
-                *reinterpret_cast<std::uint32_t*>(s_u8 + r0 * D + swiz_fp8(r0, ch) * 16 + in_ch) =
-                    p01 | (peer01 << 16U);
-                *reinterpret_cast<std::uint32_t*>(s_u8 + r1 * D + swiz_fp8(r1, ch) * 16 + in_ch) =
-                    p23 | (peer23 << 16U);
-            }
-        } else {
-            (void)apply_scale;
-            auto* s_bf16 = static_cast<__nv_bfloat16*>(smem_stage);
-            *reinterpret_cast<std::uint32_t*>(s_bf16 + r0 * D + swiz_d(r0, tj) * 8 + g_col * 2) =
-                pack_bf16x2(o0, o1);
-            *reinterpret_cast<std::uint32_t*>(s_bf16 + r1 * D + swiz_d(r1, tj) * 8 + g_col * 2) =
-                pack_bf16x2(o2, o3);
-        }
-    };
+        };
 
     auto store_staged_comp = [&](const void* smem_stage, int comp) {
         __syncwarp();
@@ -425,7 +460,7 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
                 const int ch = idx & (kOutU4Fp8 - 1);
                 if (r < S) {
                     const uint4 v =
-                        *reinterpret_cast<const uint4*>(s_u8 + r * D + swiz_fp8(r, ch) * 16);
+                        *reinterpret_cast<const uint4*>(s_u8 + r * D + swiz_fp8_d<D>(r, ch) * 16);
                     *reinterpret_cast<uint4*>(
                         dst_u8 + static_cast<std::size_t>(r) * row_stride +
                         static_cast<std::size_t>(ch * 16)
@@ -452,36 +487,56 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
     };
 
     // Wait for all warps to finish reading sv before reusing s2 for dQ staging.
-    __syncthreads();  // Barrier 2: sv dead
+    __syncthreads();  // Barrier 2: sv dead, s_dbg ready
+
+    if constexpr (kGated) {
+        if (tid == 0 && d_b_gate_f32 != nullptr) {
+            float dbg_tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                dbg_tot += smem.s_dbg[w];
+            }
+            if (dbg_tot != 0.0f) {
+                atomicAdd(&d_b_gate_f32[h], dbg_tot);
+            }
+        }
+    }
 
     // 5. Multiply dS by K straight from dsa registers, stage dQ into s2, and
     //    write coalesced 16B stores to dqkv, component 0.
     const int ld_row = lane & 15;
+    auto run_bf16_bwd_comp = [&](const __nv_bfloat16* s_b,
+                                 void* s_stage,
+                                 const std::uint32_t (&a_frags)[kPSteps][4],
+                                 int comp,
+                                 bool apply_scale) {
 #pragma unroll
-    for (int tj = 0; tj < kOTiles; ++tj) {
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (int tj = 0; tj < kOTiles; ++tj) {
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
-        for (int kk = 0; kk < kPSteps; ++kk) {
-            std::uint32_t b0, b1;
-            const int kr = kk * 16 + ld_row;
-            ldmatrix_x2_trans(b0, b1, smem.s1.sk + kr * D + swiz_d(kr, tj) * 8);
-            mma_m16n8k16_bf16(
-                o0,
-                o1,
-                o2,
-                o3,
-                dsa[kk][0],
-                dsa[kk][1],
-                dsa[kk][2],
-                dsa[kk][3],
-                b0,
-                b1
-            );
+            for (int kk = 0; kk < kPSteps; ++kk) {
+                std::uint32_t b0, b1;
+                const int br = kk * 16 + ld_row;
+                ldmatrix_x2_trans(b0, b1, s_b + br * D + swiz_d(br, tj) * 8);
+                mma_m16n8k16_bf16(
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                    a_frags[kk][0],
+                    a_frags[kk][1],
+                    a_frags[kk][2],
+                    a_frags[kk][3],
+                    b0,
+                    b1
+                );
+            }
+            stage_tile(s_stage, tj, o0, o1, o2, o3, apply_scale);
+            acc_comp_bias(tj * 8 + g_col * 2, o0, o1, o2, o3);
         }
-        stage_tile(smem.s2.out_bf16, tj, o0, o1, o2, o3, true);
-        acc_comp_bias(tj * 8 + g_col * 2, o0, o1, o2, o3);
-    }
-    store_staged_comp(smem.s2.out_bf16, 0);
+        store_staged_comp(s_stage, comp);
+    };
+    run_bf16_bwd_comp(smem.s1.sk, smem.s2.out_bf16, dsa, 0, true);
 
     __syncthreads();  // Barrier 3: sk, s2 dQ stage, and sb finished
     flush_comp_bias(0, kFp8Out ? scale : 1.0f);
@@ -493,7 +548,9 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
         const int c = i & (kVecCols - 1);
         const int dst_i = r * kVecCols + swiz_d(r, c);
         sdo_v[dst_i] = (r < S)
-            ? do_v[static_cast<std::size_t>(r) * static_cast<std::size_t>(width_vec) + c]
+            ? do_v
+                  [static_cast<std::size_t>(r) * static_cast<std::size_t>(width_vec) +
+                   static_cast<std::size_t>(c)]
             : zero4;
     }
     const int st_r = q_base_r + (lane & 15);
@@ -528,21 +585,7 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
         );
     }
     __syncthreads();  // Barrier 5: sp read complete; s2 free for dV staging
-
-#pragma unroll
-    for (int tj = 0; tj < kOTiles; ++tj) {
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-#pragma unroll
-        for (int kk = 0; kk < kPSteps; ++kk) {
-            std::uint32_t b0, b1;
-            const int dr = kk * 16 + ld_row;
-            ldmatrix_x2_trans(b0, b1, smem.s1.sdo + dr * D + swiz_d(dr, tj) * 8);
-            mma_m16n8k16_bf16(o0, o1, o2, o3, pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b0, b1);
-        }
-        stage_tile(smem.s2.out_bf16, tj, o0, o1, o2, o3, false);
-        acc_comp_bias(tj * 8 + g_col * 2, o0, o1, o2, o3);
-    }
-    store_staged_comp(smem.s2.out_bf16, 2);
+    run_bf16_bwd_comp(smem.s1.sdo, smem.s2.out_bf16, pa, 2, false);
 
     __syncthreads();  // Barrier 6: sdo, s2 dV stage, and sb finished
     flush_comp_bias(2, 1.0f);
@@ -573,45 +616,135 @@ __global__ void __launch_bounds__(((S + 15) / 16) * 32, (D == 32) ? 8 : 4) attn_
             smem.s2.sds + sr * kPad + swiz_p(sr, tr_t) * 8
         );
     }
-#pragma unroll
-    for (int tj = 0; tj < kOTiles; ++tj) {
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-#pragma unroll
-        for (int kk = 0; kk < kPSteps; ++kk) {
-            std::uint32_t b0, b1;
-            const int qr = kk * 16 + ld_row;
-            ldmatrix_x2_trans(b0, b1, smem.sq + qr * D + swiz_d(qr, tj) * 8);
-            mma_m16n8k16_bf16(
-                o0,
-                o1,
-                o2,
-                o3,
-                dsa[kk][0],
-                dsa[kk][1],
-                dsa[kk][2],
-                dsa[kk][3],
-                b0,
-                b1
-            );
-        }
-        stage_tile(smem.s1.sdo, tj, o0, o1, o2, o3, true);
-        acc_comp_bias(tj * 8 + g_col * 2, o0, o1, o2, o3);
-    }
-    store_staged_comp(smem.s1.sdo, 1);
+    run_bf16_bwd_comp(smem.sq, smem.s1.sdo, dsa, 1, true);
     if constexpr (kAccBias) {
         __syncthreads();
         flush_comp_bias(1, kFp8Out ? scale : 1.0f);
+    } else {
+        (void)dqkv_bias_grad_f32;
     }
     if constexpr (kFp8Out) {
-        local_max = fmaxf(local_max, local_max_s * scale);
-        local_max = warp_max_attn(local_max);
-        if (lane == 0 && isfinite(local_max)) {
-            const std::uint32_t u = __float_as_uint(local_max);
-            if (u > *d_amax_cur) {
-                atomicMax(d_amax_cur, u);
+        if (d_amax_cur != nullptr) {
+            local_max = fmaxf(local_max, local_max_s * scale);
+            local_max = warp_max_attn(local_max);
+            if (lane == 0) {
+                atomic_max_amax_u32(d_amax_cur, local_max);
             }
         }
+    } else {
+        (void)inv_scale;
+        (void)inv_scale_s;
+        (void)local_max;
+        (void)local_max_s;
+        (void)d_amax_cur;
     }
+}
+
+template <int D, bool kAccBias, bool kFp8Out, bool kGated>
+void dispatch_attn_bwd_bf16_kernel(
+    unsigned int grid,
+    cudaStream_t stream,
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* qkv_bias,
+    const __nv_bfloat16* dout,
+    const float* gate_probs,
+    const float* lse,
+    void* dqkv_raw,
+    float* dqkv_bias_grad_f32,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    float* dz_out,
+    float* d_b_gate_f32,
+    int heads,
+    float scale
+) {
+    attn_bwd_qkv_bf16_kernel<D, 39, kAccBias, kFp8Out, kGated><<<grid, 96, 0, stream>>>(
+        qkv,
+        qkv_bias,
+        dout,
+        kGated ? gate_probs : nullptr,
+        lse,
+        dqkv_raw,
+        kAccBias ? dqkv_bias_grad_f32 : nullptr,
+        kFp8Out ? d_inv_scale : nullptr,
+        kFp8Out ? d_amax_cur : nullptr,
+        kGated ? dz_out : nullptr,
+        kGated ? d_b_gate_f32 : nullptr,
+        heads,
+        scale
+    );
+}
+
+template <bool kFp8Out, bool kGated>
+void launch_attn_bwd_qkv_bf16_dispatch(
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* dout,
+    const float* gate_probs,
+    const float* lse,
+    void* dqkv_raw,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    float* dz_out,
+    float* d_b_gate_f32,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    float* dqkv_bias_grad_f32,
+    const __nv_bfloat16* qkv_bias
+) {
+    if (batch <= 0) {
+        return;
+    }
+    const unsigned int grid = static_cast<unsigned int>(batch * heads);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const bool acc_bias = (dqkv_bias_grad_f32 != nullptr);
+    using Fn = void (*)(
+        unsigned int,
+        cudaStream_t,
+        const __nv_bfloat16*,
+        const __nv_bfloat16*,
+        const __nv_bfloat16*,
+        const float*,
+        const float*,
+        void*,
+        float*,
+        const float*,
+        std::uint32_t*,
+        float*,
+        float*,
+        int,
+        float
+    );
+    Fn fn = nullptr;
+    if (seq_len == 39 && head_dim == 32) {
+        fn = acc_bias ? &dispatch_attn_bwd_bf16_kernel<32, true, kFp8Out, kGated>
+                      : &dispatch_attn_bwd_bf16_kernel<32, false, kFp8Out, kGated>;
+    } else if (seq_len == 39 && head_dim == 64) {
+        fn = acc_bias ? &dispatch_attn_bwd_bf16_kernel<64, true, kFp8Out, kGated>
+                      : &dispatch_attn_bwd_bf16_kernel<64, false, kFp8Out, kGated>;
+    } else {
+        throw std::invalid_argument(
+            kFp8Out ? "Unsupported FP8 attention backward geometry"
+                    : "Unsupported BF16 attention backward geometry"
+        );
+    }
+    fn(grid,
+       stream,
+       qkv,
+       qkv_bias,
+       dout,
+       gate_probs,
+       lse,
+       dqkv_raw,
+       dqkv_bias_grad_f32,
+       d_inv_scale,
+       d_amax_cur,
+       dz_out,
+       d_b_gate_f32,
+       heads,
+       scale);
 }
 
 }  // namespace
@@ -629,69 +762,82 @@ void launch_attn_bwd_qkv_bf16(
     float* dqkv_bias_grad_f32,
     const __nv_bfloat16* qkv_bias
 ) {
-    if (batch <= 0) {
-        return;
-    }
-    const unsigned int grid = static_cast<unsigned int>(batch * heads);
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    if (seq_len == 39 && head_dim == 32) {
-        if (dqkv_bias_grad_f32 != nullptr) {
-            attn_bwd_qkv_bf16_kernel<32, 39, true, false><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv,
-                dqkv_bias_grad_f32,
-                nullptr,
-                nullptr,
-                heads,
-                scale
-            );
-        } else {
-            attn_bwd_qkv_bf16_kernel<32, 39, false, false><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv,
-                nullptr,
-                nullptr,
-                nullptr,
-                heads,
-                scale
-            );
-        }
-    } else if (seq_len == 39 && head_dim == 64) {
-        if (dqkv_bias_grad_f32 != nullptr) {
-            attn_bwd_qkv_bf16_kernel<64, 39, true, false><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv,
-                dqkv_bias_grad_f32,
-                nullptr,
-                nullptr,
-                heads,
-                scale
-            );
-        } else {
-            attn_bwd_qkv_bf16_kernel<64, 39, false, false><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv,
-                nullptr,
-                nullptr,
-                nullptr,
-                heads,
-                scale
-            );
-        }
+    launch_attn_bwd_qkv_bf16_dispatch<false, false>(
+        qkv,
+        dout,
+        nullptr,
+        lse,
+        dqkv,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        batch,
+        seq_len,
+        heads,
+        head_dim,
+        stream,
+        dqkv_bias_grad_f32,
+        qkv_bias
+    );
+}
+
+void launch_attn_bwd_qkv_bf16_g1_to_fp8_e5m2(
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* d_y_bf16,
+    const float* gate_probs,
+    const float* lse,
+    std::uint8_t* dqkv_fp8,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    float* dz_out,
+    float* d_b_gate_f32,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    float* dqkv_bias_grad_f32,
+    const __nv_bfloat16* qkv_bias
+) {
+    if (gate_probs != nullptr) {
+        launch_attn_bwd_qkv_bf16_dispatch<true, true>(
+            qkv,
+            d_y_bf16,
+            gate_probs,
+            lse,
+            dqkv_fp8,
+            d_inv_scale,
+            d_amax_cur,
+            dz_out,
+            d_b_gate_f32,
+            batch,
+            seq_len,
+            heads,
+            head_dim,
+            stream,
+            dqkv_bias_grad_f32,
+            qkv_bias
+        );
     } else {
-        throw std::invalid_argument("Unsupported BF16 attention backward geometry");
+        launch_attn_bwd_qkv_bf16_dispatch<true, false>(
+            qkv,
+            d_y_bf16,
+            nullptr,
+            lse,
+            dqkv_fp8,
+            d_inv_scale,
+            d_amax_cur,
+            nullptr,
+            nullptr,
+            batch,
+            seq_len,
+            heads,
+            head_dim,
+            stream,
+            dqkv_bias_grad_f32,
+            qkv_bias
+        );
     }
 }
 
@@ -710,70 +856,24 @@ void launch_attn_bwd_qkv_bf16_to_fp8_e5m2(
     float* dqkv_bias_grad_f32,
     const __nv_bfloat16* qkv_bias
 ) {
-    if (batch <= 0) {
-        return;
-    }
-    const unsigned int grid = static_cast<unsigned int>(batch * heads);
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    if (seq_len == 39 && head_dim == 32) {
-        if (dqkv_bias_grad_f32 != nullptr) {
-            attn_bwd_qkv_bf16_kernel<32, 39, true, true><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv_fp8,
-                dqkv_bias_grad_f32,
-                d_inv_scale,
-                d_amax_cur,
-                heads,
-                scale
-            );
-        } else {
-            attn_bwd_qkv_bf16_kernel<32, 39, false, true><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv_fp8,
-                nullptr,
-                d_inv_scale,
-                d_amax_cur,
-                heads,
-                scale
-            );
-        }
-    } else if (seq_len == 39 && head_dim == 64) {
-        if (dqkv_bias_grad_f32 != nullptr) {
-            attn_bwd_qkv_bf16_kernel<64, 39, true, true><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv_fp8,
-                dqkv_bias_grad_f32,
-                d_inv_scale,
-                d_amax_cur,
-                heads,
-                scale
-            );
-        } else {
-            attn_bwd_qkv_bf16_kernel<64, 39, false, true><<<grid, 96, 0, stream>>>(
-                qkv,
-                qkv_bias,
-                dout,
-                lse,
-                dqkv_fp8,
-                nullptr,
-                d_inv_scale,
-                d_amax_cur,
-                heads,
-                scale
-            );
-        }
-    } else {
-        throw std::invalid_argument("Unsupported FP8 attention backward geometry");
-    }
+    launch_attn_bwd_qkv_bf16_g1_to_fp8_e5m2(
+        qkv,
+        dout,
+        nullptr,
+        lse,
+        dqkv_fp8,
+        d_inv_scale,
+        d_amax_cur,
+        nullptr,
+        nullptr,
+        batch,
+        seq_len,
+        heads,
+        head_dim,
+        stream,
+        dqkv_bias_grad_f32,
+        qkv_bias
+    );
 }
 
 }  // namespace hydra3::kernels

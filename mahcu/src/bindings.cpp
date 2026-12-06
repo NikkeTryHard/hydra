@@ -348,7 +348,8 @@ py::dict judge_debug(
     int prevalent_wind,
     int seat_wind,
     const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& dora,
-    bool use_red_fives
+    bool use_red_fives,
+    bool enable_single_double_yakuman = false
 ) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
@@ -380,7 +381,8 @@ py::dict judge_debug(
         seat_wind,
         dora_array,
         use_red_fives,
-        &breakdown
+        &breakdown,
+        enable_single_double_yakuman
     );
     py::dict details;
     details["has_yaku"] = value.has_yaku;
@@ -410,7 +412,8 @@ py::tuple judge(
     int prevalent_wind,
     int seat_wind,
     const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& dora,
-    bool use_red_fives
+    bool use_red_fives,
+    bool enable_single_double_yakuman = false
 ) {
     if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
         throw std::invalid_argument("hand must have 37 faces");
@@ -434,7 +437,9 @@ py::tuple judge(
         prevalent_wind,
         seat_wind,
         dora_array,
-        use_red_fives
+        use_red_fives,
+        nullptr,
+        enable_single_double_yakuman
     );
     return py::make_tuple(value.has_yaku, value.fan, value.fu);
 }
@@ -474,8 +479,38 @@ PYBIND11_MODULE(mahcu_core, m) {
     m.def("is_tenpai", &is_tenpai);
     m.def("can_tsumo", &can_tsumo);
     m.def("can_ron", &can_ron);
-    m.def("judge", &judge);
-    m.def("judge_debug", &judge_debug);
+    m.def(
+        "judge",
+        &judge,
+        py::arg("context"),
+        py::arg("hand"),
+        py::arg("melds"),
+        py::arg("n_meld"),
+        py::arg("last_tile"),
+        py::arg("riichi"),
+        py::arg("is_ron"),
+        py::arg("prevalent_wind"),
+        py::arg("seat_wind"),
+        py::arg("dora"),
+        py::arg("use_red_fives"),
+        py::arg("enable_single_double_yakuman") = false
+    );
+    m.def(
+        "judge_debug",
+        &judge_debug,
+        py::arg("context"),
+        py::arg("hand"),
+        py::arg("melds"),
+        py::arg("n_meld"),
+        py::arg("last_tile"),
+        py::arg("riichi"),
+        py::arg("is_ron"),
+        py::arg("prevalent_wind"),
+        py::arg("seat_wind"),
+        py::arg("dora"),
+        py::arg("use_red_fives"),
+        py::arg("enable_single_double_yakuman") = false
+    );
     m.def("tile_type", &to_tile_type);
     m.def("tile_from_id", &tile_from_id);
 }

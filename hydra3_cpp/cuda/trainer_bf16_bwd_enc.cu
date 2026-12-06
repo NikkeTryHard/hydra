@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "detail/trainer_internal.hpp"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
 namespace hydra3::detail {
 
@@ -25,15 +27,22 @@ void backward_bf16_encoder(
     const int BS = batch * kTokenCount;
     const int W = cfg.width;
     const int F = cfg.ff;
-    const int enc_chunks = (batch >= 768 && (batch % 32) == 0) ? 2 : 1;
+    const int enc_chunks = encoder_chunk_count(cfg, batch, run_fp8, true);
     const int b_ch = batch / enc_chunks;
     const int bs_ch = b_ch * kTokenCount;
-    const bool run_qkv_fp8 =
-        run_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
-    const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-        !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
+    const bool run_qkv_fp8 = should_use_qkv_fp8(cfg, run_fp8);
+    const bool run_mxfp8_fused = run_qkv_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) &&
+        !cfg.gated_attn && (W == 128) && (F > 0) && ((F % 128) == 0) && !cfg.attn_res &&
+        kernels::mxfp8_fused_gemm_available();
+    if (!run_fp8 && ws.fp8_only_acts) {
+        throw std::runtime_error(
+            "PolicyTrainWorkspace allocated for FP8-only activations cannot run BF16 encoder"
+        );
+    }
+    const bool use_sm120a_ffn =
+        run_fp8 && !run_mxfp8_fused && kernels::sm120a_ffn_fused_supported(bs_ch, W, F);
     const bool use_ff0_pre_i8 = run_fp8 && (ws.ff0_pre_scratch != nullptr) &&
-        (run_mxfp8_fused || (enc_chunks == 1) || (b_ch * 2 <= ws.max_batch()));
+        (run_mxfp8_fused || use_sm120a_ffn || (enc_chunks == 1) || (b_ch * 2 <= ws.max_batch()));
     const auto& sc = ws.fp8_scales;
     const int bwd_base = cfg.depth * 5 + 5;
     const int r_seglen = cfg.attn_res_seg_len();
@@ -53,54 +62,75 @@ void backward_bf16_encoder(
         GemmKey{bs_ch, F, W, GemmDtype::BF16, false, false, GemmEpilogue::DgeluBgrad, false}
     );
 
-    // Run the norm_out backward once across the full batch, so x_final and
-    // d_encoded in stage_pool are completely dead before buf_3d_a reuses that
-    // memory. In FP8 mode, also emit E5M2 fp8_grad_res for the top block.
-    const bool norm_out_fp8 = run_fp8 && !cfg.attn_res && (cfg.depth > 0);
+    // Run norm_out backward (+ final Block AttnRes backward when enabled) across all chunks
+    // before the layer loop so x_final and d_encoded in stage_pool are dead before buf_3d_a
+    // reuses that memory. Emits top-layer ff2_b grad and FP8 E5M2 fp8_grad_res when applicable.
     const int s_last_ff = bwd_base + (cfg.depth - 1) * 4 + 0;
-    kernels::launch_ln_bwd_bf16(
-        ws.d_encoded,
-        ws.x_final,
-        params.bf16(ids.norm_out_w),
-        ws.norm_out_mean,
-        ws.norm_out_rstd,
-        ws.d_res,
-        optim.grad(params, ids.norm_out_w),
-        optim.grad(params, ids.norm_out_b),
-        BS,
-        W,
-        false,
-        stream,
-        (!cfg.attn_res && cfg.depth > 0)
-            ? optim.grad(params, ids.blocks[static_cast<std::size_t>(cfg.depth - 1)].ff2_b)
-            : nullptr,
-        norm_out_fp8 ? ws.fp8_grad_res : nullptr,
-        norm_out_fp8 ? (sc.inv_scale + s_last_ff) : nullptr,
-        norm_out_fp8 ? (sc.amax_cur + s_last_ff) : nullptr,
-        ws.ln_bwd_partial
-    );
     if (cfg.attn_res) {
         kernels::AttnResPtrs<__nv_bfloat16> final_ptrs{};
         kernels::AttnResGradBf16Ptrs d_final_ptrs{};
-        for (int i = 0; i <= num_segs; ++i) {
-            final_ptrs.ptr[i] = ws.res_summaries[static_cast<std::size_t>(i)];
-            d_final_ptrs.ptr[i] = ws.d_res_summaries_bf16[static_cast<std::size_t>(i)];
+        const bool has_top = (cfg.depth > 0);
+        const bool top_fp8 = run_fp8 && has_top;
+        for (int c = 0; c < enc_chunks; ++c) {
+            const std::size_t row_off = static_cast<std::size_t>(c) *
+                static_cast<std::size_t>(bs_ch) * static_cast<std::size_t>(W);
+            const std::size_t stat_off =
+                static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch);
+            const std::size_t stat5_off = stat_off * 5U;
+            for (int i = 0; i <= num_segs; ++i) {
+                final_ptrs.ptr[i] = ws.res_summaries[static_cast<std::size_t>(i)] + row_off;
+                d_final_ptrs.ptr[i] =
+                    ws.d_res_summaries_bf16[static_cast<std::size_t>(i)] + row_off;
+            }
+            kernels::launch_ln_bwd_norm_out_final_attnres_bwd_bf16(
+                ws.d_encoded + row_off,
+                params.bf16(ids.norm_out_w),
+                ws.norm_out_mean + stat_off,
+                ws.norm_out_rstd + stat_off,
+                optim.grad(params, ids.norm_out_w),
+                optim.grad(params, ids.norm_out_b),
+                final_ptrs,
+                num_segs + 1,
+                params.bf16(ids.attn_res_q) +
+                    static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+                ws.res_alpha[static_cast<std::size_t>(cfg.depth)] + stat5_off,
+                ws.res_rms_inv[static_cast<std::size_t>(cfg.depth)] + stat5_off,
+                d_final_ptrs,
+                optim.grad(params, ids.attn_res_q) +
+                    static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+                bs_ch,
+                W,
+                stream,
+                top_fp8 ? (ws.fp8_grad_res + row_off) : nullptr,
+                has_top
+                    ? optim.grad(params, ids.blocks[static_cast<std::size_t>(cfg.depth - 1)].ff2_b)
+                    : nullptr,
+                top_fp8 ? (sc.inv_scale + s_last_ff) : nullptr,
+                top_fp8 ? (sc.amax_cur + s_last_ff) : nullptr
+            );
         }
-        kernels::launch_block_attnres_bwd_bf16(
+    } else {
+        const bool norm_out_fp8 = run_fp8 && (cfg.depth > 0);
+        kernels::launch_ln_bwd_bf16(
+            ws.d_encoded,
+            ws.x_final,
+            params.bf16(ids.norm_out_w),
+            ws.norm_out_mean,
+            ws.norm_out_rstd,
             ws.d_res,
-            final_ptrs,
-            num_segs + 1,
-            params.bf16(ids.attn_res_q) +
-                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
-            ws.res_alpha[static_cast<std::size_t>(cfg.depth)],
-            ws.res_rms_inv[static_cast<std::size_t>(cfg.depth)],
-            d_final_ptrs,
-            optim.grad(params, ids.attn_res_q) +
-                static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(W),
+            optim.grad(params, ids.norm_out_w),
+            optim.grad(params, ids.norm_out_b),
             BS,
             W,
-            true,
-            stream
+            false,
+            stream,
+            (cfg.depth > 0)
+                ? optim.grad(params, ids.blocks[static_cast<std::size_t>(cfg.depth - 1)].ff2_b)
+                : nullptr,
+            norm_out_fp8 ? ws.fp8_grad_res : nullptr,
+            norm_out_fp8 ? (sc.inv_scale + s_last_ff) : nullptr,
+            norm_out_fp8 ? (sc.amax_cur + s_last_ff) : nullptr,
+            ws.ln_bwd_partial
         );
     }
 
@@ -129,22 +159,9 @@ void backward_bf16_encoder(
             __nv_bfloat16* d_res_sum_c = cfg.attn_res
                 ? (ws.d_res_summaries_bf16[static_cast<std::size_t>(r_s + 1)] + row_off)
                 : d_res_c;
-            if (cfg.attn_res) {
-                kernels::launch_bf16_to_fp8_e5m2_bgrad(
-                    d_res_sum_c,
-                    fp8_grad_res_c,
-                    optim.grad(params, b.ff2_b),
-                    run_fp8 ? (sc.inv_scale + bwd_base + l * 4 + 0) : nullptr,
-                    run_fp8 ? (sc.amax_cur + bwd_base + l * 4 + 0) : nullptr,
-                    bs_ch,
-                    W,
-                    stream
-                );
-            }
 
-            bool gate_bwd_done = false;
             if (run_fp8) {
-                gate_bwd_done = backward_bf16_encoder_fp8_layer(
+                (void)backward_bf16_encoder_fp8_layer(
                     cublas,
                     params,
                     optim,
@@ -162,6 +179,7 @@ void backward_bf16_encoder(
                     ev_join
                 );
             } else {
+                const bool acc_dw = !(ws.overwrite_enc_dw_on_c0 && (c == 0));
                 // FFN backward using saved ff0_act, ff0_pre, and ln_ff_out.
                 cublas.linear_bwd_dw_bf16_f32(
                     bs_ch,
@@ -170,7 +188,7 @@ void backward_bf16_encoder(
                     d_res_sum_c,
                     ws.ff0_act[lu] + ff_off,
                     optim.grad(params, b.ff2_w),
-                    true,
+                    acc_dw,
                     stream
                 );
                 if (use_fused_dgelu_bgrad) {
@@ -219,7 +237,7 @@ void backward_bf16_encoder(
                     ws.buf_3d_a,
                     ws.ln_ff_out[lu] + row_off,
                     optim.grad(params, b.ff0_w),
-                    true,
+                    acc_dw,
                     stream
                 );
                 cublas.linear_bwd_dx_bf16(
@@ -296,7 +314,7 @@ void backward_bf16_encoder(
                     d_res_c,
                     attn_out_in,
                     optim.grad(params, b.attn_out_w),
-                    true,
+                    acc_dw,
                     stream
                 );
                 cublas.linear_bwd_dx_bf16(
@@ -343,7 +361,7 @@ void backward_bf16_encoder(
                     ws.buf_3d_a,
                     ws.ln_attn_out[lu] + row_off,
                     optim.grad(params, b.qkv_w),
-                    true,
+                    acc_dw,
                     stream
                 );
                 cublas.linear_bwd_dx_bf16(
@@ -356,56 +374,7 @@ void backward_bf16_encoder(
                     false,
                     stream
                 );
-                if (cfg.attn_res) {
-                    if (cfg.gated_attn &&
-                        kernels::try_launch_ln_bwd_bf16_fused_gate_dx(
-                            ws.d_branch,
-                            ws.x_in_blk[lu] + row_off,
-                            params.bf16(b.norm_attn_w),
-                            ws.ln_attn_mean[lu] + stat_off,
-                            ws.ln_attn_rstd[lu] + stat_off,
-                            ws.attn_gate_dz + gate_off,
-                            params.bf16(b.attn_gate_w),
-                            ws.d_lnff_tmp + row_off,
-                            optim.grad(params, b.norm_attn_w),
-                            optim.grad(params, b.norm_attn_b),
-                            bs_ch,
-                            W,
-                            cfg.heads,
-                            stream
-                        )) {
-                        kernels::launch_g1_gate_proj_dw_bf16(
-                            ws.attn_gate_dz + gate_off,
-                            ws.x_in_blk[lu] + row_off,
-                            optim.grad(params, b.attn_gate_w),
-                            bs_ch,
-                            W,
-                            cfg.heads,
-                            stream
-                        );
-                        gate_bwd_done = true;
-                    } else {
-                        kernels::launch_ln_bwd_bf16(
-                            ws.d_branch,
-                            ws.x_in_blk[lu] + row_off,
-                            params.bf16(b.norm_attn_w),
-                            ws.ln_attn_mean[lu] + stat_off,
-                            ws.ln_attn_rstd[lu] + stat_off,
-                            ws.d_lnff_tmp + row_off,
-                            optim.grad(params, b.norm_attn_w),
-                            optim.grad(params, b.norm_attn_b),
-                            bs_ch,
-                            W,
-                            true,
-                            stream,
-                            nullptr,
-                            nullptr,
-                            nullptr,
-                            nullptr,
-                            ws.ln_bwd_partial
-                        );
-                    }
-                } else {
+                if (!cfg.attn_res) {
                     if (cfg.gated_attn) {
                         kernels::launch_g1_gate_proj_bwd_bf16(
                             ws.attn_gate_dz + gate_off,
@@ -441,19 +410,6 @@ void backward_bf16_encoder(
                 }
             }
             if (cfg.attn_res) {
-                if (cfg.gated_attn && !gate_bwd_done) {
-                    kernels::launch_g1_gate_proj_bwd_bf16(
-                        ws.attn_gate_dz + gate_off,
-                        ws.x_in_blk[lu] + row_off,
-                        params.bf16(b.attn_gate_w),
-                        ws.d_lnff_tmp + row_off,
-                        optim.grad(params, b.attn_gate_w),
-                        bs_ch,
-                        W,
-                        cfg.heads,
-                        stream
-                    );
-                }
                 kernels::AttnResPtrs<__nv_bfloat16> res_ptrs{};
                 kernels::AttnResGradBf16Ptrs d_res_ptrs{};
                 for (int i = 0; i <= r_s; ++i) {
@@ -467,8 +423,19 @@ void backward_bf16_encoder(
                     d_res_ptrs.ptr[n_src] = d_res_sum_c;
                     ++n_src;
                 }
-                kernels::launch_block_attnres_bwd_bf16(
+                const bool has_prev = (l > 0);
+                const bool emit_next_fp8 = run_fp8 && has_prev;
+                kernels::launch_ln_bwd_attnres_bwd_bf16(
+                    ws.d_branch,
                     ws.d_lnff_tmp + row_off,
+                    params.bf16(b.norm_attn_w),
+                    ws.ln_attn_mean[lu] + stat_off,
+                    ws.ln_attn_rstd[lu] + stat_off,
+                    optim.grad(params, b.norm_attn_w),
+                    optim.grad(params, b.norm_attn_b),
+                    cfg.gated_attn ? (ws.attn_gate_dz + gate_off) : nullptr,
+                    cfg.gated_attn ? params.bf16(b.attn_gate_w) : nullptr,
+                    cfg.gated_attn ? cfg.heads : 0,
                     res_ptrs,
                     n_src,
                     params.bf16(ids.attn_res_q) + lu * static_cast<std::size_t>(W),
@@ -479,8 +446,28 @@ void backward_bf16_encoder(
                     bs_ch,
                     W,
                     false,
-                    stream
+                    stream,
+                    emit_next_fp8 ? fp8_grad_res_c : nullptr,
+                    has_prev ? optim.grad(params, ids.blocks[lu - 1U].ff2_b) : nullptr,
+                    emit_next_fp8 ? (sc.inv_scale + bwd_base + (l - 1) * 4 + 0) : nullptr,
+                    emit_next_fp8 ? (sc.amax_cur + bwd_base + (l - 1) * 4 + 0) : nullptr
                 );
+                if (cfg.gated_attn) {
+                    kernels::launch_g1_gate_proj_dw_bf16(
+                        ws.attn_gate_dz + gate_off,
+                        ws.x_in_blk[lu] + row_off,
+                        optim.grad(params, b.attn_gate_w),
+                        bs_ch,
+                        W,
+                        cfg.heads,
+                        stream
+                    );
+                }
+            }
+            // Join deferred QKV_dW from aux_stream after fused norm_attn + attnres_bwd
+            // and gate_proj_dw complete so QKV_dW overlaps with them.
+            if (run_fp8 && !run_mxfp8_fused && can_fork) {
+                join_aux();
             }
         }
 
@@ -507,6 +494,16 @@ void backward_bf16_encoder(
         if (can_fork) {
             fork_aux();
         }
+        cublas.linear_bwd_dw_bf16_f32(
+            bs_ch,
+            W,
+            kTokenWidth,
+            ws.d_branch,
+            tokens_bf16 + tok_off,
+            optim.grad(params, ids.features_w),
+            true,
+            stream
+        );
         kernels::launch_role_table_bwd_bf16(
             ws.d_branch,
             optim.grad(params, ids.role_suit),
@@ -517,16 +514,6 @@ void backward_bf16_encoder(
             b_ch,
             W,
             can_fork ? aux_stream : stream
-        );
-        cublas.linear_bwd_dw_bf16_f32(
-            bs_ch,
-            W,
-            kTokenWidth,
-            ws.d_branch,
-            tokens_bf16 + tok_off,
-            optim.grad(params, ids.features_w),
-            true,
-            stream
         );
         if (can_fork) {
             join_aux();

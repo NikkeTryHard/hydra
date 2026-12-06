@@ -120,8 +120,14 @@ __device__ __forceinline__ uint4 embed_pack_64b_row_quad(const std::uint16_t p[8
 // double-buffered token tiles (12 KiB) and split sLN buffers (2 KiB) for
 // 2 CTAs/SM occupancy (35.75 KiB SMEM/CTA) and zero DRAM round-trips of x_proj
 // or x_in0.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+constexpr int kEmbedLnMinBlocks = 1;
+#else
+constexpr int kEmbedLnMinBlocks = 2;
+#endif
+
 template <bool kEmitFp8, bool kSaveStats>
-__global__ __launch_bounds__(256, 2) void embed_ln_bf16_kernel(
+__global__ __launch_bounds__(256, kEmbedLnMinBlocks) void embed_ln_bf16_kernel(
     const __nv_bfloat16* __restrict__ tokens,
     const __nv_bfloat16* __restrict__ features_w,
     const __nv_bfloat16* __restrict__ features_b,

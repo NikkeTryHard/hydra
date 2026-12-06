@@ -55,8 +55,17 @@ for f in "${FILES[@]}"; do
     fi
 done
 
+# 4. Block non-portable sm_100 tcgen05 instructions in sm_90a/sm_120a CUDA sources.
+for f in "${FILES[@]}"; do
+    if [[ "$f" == "${REPO_ROOT}/hydra3_cpp/cuda/"* ]] && grep -En '\btcgen05\b' "$f" >&2; then
+        rel="${f#"${REPO_ROOT}/"}"
+        echo "FAIL: forbidden tcgen05 instruction in ${rel}" >&2
+        FAIL=1
+    fi
+done
+
 if (( FAIL != 0 )); then
     exit 1
 fi
 
-echo "OK: ${#FILES[@]} files passed <=${MAX_LINES}-line cap, clang-format, and pragma hygiene"
+echo "OK: ${#FILES[@]} files passed <=${MAX_LINES}-line cap, clang-format, pragma, and tcgen05 hygiene"

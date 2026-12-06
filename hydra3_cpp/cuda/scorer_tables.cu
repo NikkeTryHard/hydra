@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "detail/scorer_common.cuh"
 #include "hydra3/config.hpp"
@@ -102,6 +103,124 @@ __global__ void pack_scorer_weights_kernel(
 // null_prim[D] from null_tile times w_prim transpose. The grid has 15 blocks
 // (0..12 for the kind rows, 13 for null_seat, and 14 for null_prim), and blockDim
 // is D (128).
+// Coalesced multi-CTA BF16 projection for width divisible by 8: 4 warps/CTA
+// (1 warp per output row), coalesced 16B uint4 loads along columns. Section 0
+// reads w_kind[row, :] ONCE across all 13 kind rows (13x less w_kind traffic);
+// sections 1 and 2 compute null_seat_proj and null_prim across 3*(width/4) CTAs.
+__device__ __forceinline__ float dot_u4_bf16_f32(
+    float2 w0,
+    float2 w1,
+    float2 w2,
+    float2 w3,
+    uint4 v_raw
+) {
+    const float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v_raw.x));
+    const float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v_raw.y));
+    const float2 v2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v_raw.z));
+    const float2 v3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v_raw.w));
+    return fmaf(
+        w0.x,
+        v0.x,
+        fmaf(
+            w0.y,
+            v0.y,
+            fmaf(
+                w1.x,
+                v1.x,
+                fmaf(w1.y, v1.y, fmaf(w2.x, v2.x, fmaf(w2.y, v2.y, fmaf(w3.x, v3.x, w3.y * v3.y))))
+            )
+        )
+    );
+}
+
+__device__ __forceinline__ float warp_sum_tbl(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
+
+__global__ __launch_bounds__(128) void project_small_scorer_tables_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ kind_w,
+    const __nv_bfloat16* __restrict__ w_kind,
+    const __nv_bfloat16* __restrict__ null_seat,
+    const __nv_bfloat16* __restrict__ w_seat,
+    const __nv_bfloat16* __restrict__ null_tile,
+    const __nv_bfloat16* __restrict__ w_prim,
+    int width,
+    int row_blocks,
+    __nv_bfloat16* __restrict__ kind_table,
+    __nv_bfloat16* __restrict__ null_seat_proj,
+    __nv_bfloat16* __restrict__ null_prim
+) {
+    const int section = static_cast<int>(blockIdx.x) / row_blocks;
+    const int blk_in_sec = static_cast<int>(blockIdx.x) - section * row_blocks;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = blk_in_sec * 4 + warp;
+    if (row >= width) {
+        return;
+    }
+    const int w8 = width >> 3;
+    const auto w8_u = static_cast<std::size_t>(w8);
+    const auto row_u = static_cast<std::size_t>(row);
+
+    if (section == 0) {
+        const auto* wk_row = reinterpret_cast<const uint4*>(w_kind) + row_u * w8_u;
+        const auto* kw_u4 = reinterpret_cast<const uint4*>(kind_w);
+        float acc[kActionKindCount];
+#pragma unroll
+        for (int k = 0; k < kActionKindCount; ++k) {
+            acc[k] = 0.0f;
+        }
+        for (int c8 = lane; c8 < w8; c8 += 32) {
+            const uint4 wv = __ldg(wk_row + c8);
+            const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+            const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+#pragma unroll
+            for (int k = 0; k < kActionKindCount; ++k) {
+                const uint4 kv = __ldg(
+                    kw_u4 + static_cast<std::size_t>(k) * w8_u + static_cast<std::size_t>(c8)
+                );
+                acc[k] += dot_u4_bf16_f32(w0, w1, w2, w3, kv);
+            }
+        }
+        const auto w_u = static_cast<std::size_t>(width);
+#pragma unroll
+        for (int k = 0; k < kActionKindCount; ++k) {
+            const float s = warp_sum_tbl(acc[k]);
+            if (lane == 0) {
+                kind_table[static_cast<std::size_t>(k) * w_u + row_u] = __float2bfloat16(s);
+            }
+        }
+        return;
+    }
+
+    const auto* vec_u4 = reinterpret_cast<const uint4*>((section == 1) ? null_seat : null_tile);
+    const auto* w_row =
+        reinterpret_cast<const uint4*>((section == 1) ? w_seat : w_prim) + row_u * w8_u;
+    float acc = 0.0f;
+    for (int c8 = lane; c8 < w8; c8 += 32) {
+        const uint4 wv = __ldg(w_row + c8);
+        const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        acc += dot_u4_bf16_f32(w0, w1, w2, w3, __ldg(vec_u4 + c8));
+    }
+    acc = warp_sum_tbl(acc);
+    if (lane == 0) {
+        if (section == 1) {
+            null_seat_proj[row] = __float2bfloat16(acc);
+        } else {
+            null_prim[row] = __float2bfloat16(acc);
+        }
+    }
+}
+
 template <typename T>
 __global__ void project_small_scorer_tables_kernel(
     const T* __restrict__ kind_w,
@@ -226,7 +345,8 @@ __global__ __launch_bounds__(256) void extract_tiles_fp8_and_seats_bf16_vec4_ker
     const float* __restrict__ d_inv_scale,
     std::uint32_t* __restrict__ d_amax_cur,
     int batch,
-    int width_vec
+    int width_vec,
+    const float* __restrict__ actor_weight
 ) {
     const float inv_scale = *d_inv_scale;
     const std::size_t idx =
@@ -241,56 +361,89 @@ __global__ __launch_bounds__(256) void extract_tiles_fp8_and_seats_bf16_vec4_ker
         const std::size_t rem = idx - b * row_stride;
         const std::size_t tok = rem / static_cast<std::size_t>(width_vec);
         const std::size_t col = rem - tok * static_cast<std::size_t>(width_vec);
-        const auto* enc_v = reinterpret_cast<const uint4*>(encoded);
-        const uint4 val = enc_v
-            [(b * static_cast<std::size_t>(kTokenCount) + tok) *
-                 static_cast<std::size_t>(width_vec) +
-             col];
-        if (tok < static_cast<std::size_t>(kTileFaces)) {
-            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.x));
-            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.y));
-            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.z));
-            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.w));
-            local_max = fmaxf(
-                fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
-                fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))
-            );
-            const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-            const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-            const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-            const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-            const std::uint32_t lo =
-                static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-            const std::uint32_t hi =
-                static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-            reinterpret_cast<uint2*>(
-                tiles_fp8_out
-            )[(b * static_cast<std::size_t>(kTileFaces) + tok) *
-                  static_cast<std::size_t>(width_vec) +
-              col] = make_uint2(lo, hi);
-        } else if (tok < static_cast<std::size_t>(kMatchToken)) {
-            reinterpret_cast<uint4*>(
-                seats_out
-            )[(b * static_cast<std::size_t>(kSeatTokens) +
-               (tok - static_cast<std::size_t>(kTileFaces))) *
-                  static_cast<std::size_t>(width_vec) +
-              col] = val;
-            if (global_out != nullptr && tok == static_cast<std::size_t>(kSelfSeatToken)) {
+        const bool masked = (actor_weight != nullptr) && (actor_weight[b] <= 0.0f);
+        if (masked) {
+            if (tok < static_cast<std::size_t>(kTileFaces)) {
+                reinterpret_cast<uint2*>(
+                    tiles_fp8_out
+                )[(b * static_cast<std::size_t>(kTileFaces) + tok) *
+                      static_cast<std::size_t>(width_vec) +
+                  col] = make_uint2(0U, 0U);
+            } else if (tok < static_cast<std::size_t>(kMatchToken)) {
+                const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+                reinterpret_cast<uint4*>(
+                    seats_out
+                )[(b * static_cast<std::size_t>(kSeatTokens) +
+                   (tok - static_cast<std::size_t>(kTileFaces))) *
+                      static_cast<std::size_t>(width_vec) +
+                  col] = z4;
+                if (global_out != nullptr && tok == static_cast<std::size_t>(kSelfSeatToken)) {
+                    reinterpret_cast<uint4*>(
+                        global_out
+                    )[(b * 2U + 1U) * static_cast<std::size_t>(width_vec) + col] = z4;
+                }
+            } else if (global_out != nullptr) {
                 reinterpret_cast<uint4*>(
                     global_out
-                )[(b * 2U + 1U) * static_cast<std::size_t>(width_vec) + col] = val;
+                )[(b * 2U + 0U) * static_cast<std::size_t>(width_vec) + col] =
+                    make_uint4(0U, 0U, 0U, 0U);
             }
-        } else if (global_out != nullptr) {
-            reinterpret_cast<uint4*>(
-                global_out
-            )[(b * 2U + 0U) * static_cast<std::size_t>(width_vec) + col] = val;
+        } else {
+            const auto* enc_v = reinterpret_cast<const uint4*>(encoded);
+            const uint4 val = enc_v
+                [(b * static_cast<std::size_t>(kTokenCount) + tok) *
+                     static_cast<std::size_t>(width_vec) +
+                 col];
+            if (tok < static_cast<std::size_t>(kTileFaces)) {
+                const float2 f0 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.x));
+                const float2 f1 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.y));
+                const float2 f2 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.z));
+                const float2 f3 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&val.w));
+                local_max = fmaxf(
+                    fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                    fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))
+                );
+                const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
+                const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
+                const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
+                const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
+                const std::uint32_t lo = static_cast<std::uint32_t>(p0.__x) |
+                    (static_cast<std::uint32_t>(p1.__x) << 16U);
+                const std::uint32_t hi = static_cast<std::uint32_t>(p2.__x) |
+                    (static_cast<std::uint32_t>(p3.__x) << 16U);
+                reinterpret_cast<uint2*>(
+                    tiles_fp8_out
+                )[(b * static_cast<std::size_t>(kTileFaces) + tok) *
+                      static_cast<std::size_t>(width_vec) +
+                  col] = make_uint2(lo, hi);
+            } else if (tok < static_cast<std::size_t>(kMatchToken)) {
+                reinterpret_cast<uint4*>(
+                    seats_out
+                )[(b * static_cast<std::size_t>(kSeatTokens) +
+                   (tok - static_cast<std::size_t>(kTileFaces))) *
+                      static_cast<std::size_t>(width_vec) +
+                  col] = val;
+                if (global_out != nullptr && tok == static_cast<std::size_t>(kSelfSeatToken)) {
+                    reinterpret_cast<uint4*>(
+                        global_out
+                    )[(b * 2U + 1U) * static_cast<std::size_t>(width_vec) + col] = val;
+                }
+            } else if (global_out != nullptr) {
+                reinterpret_cast<uint4*>(
+                    global_out
+                )[(b * 2U + 0U) * static_cast<std::size_t>(width_vec) + col] = val;
+            }
         }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, off));
     }
-    if ((threadIdx.x & 31U) == 0U && isfinite(local_max)) {
+    if ((threadIdx.x & 31U) == 0U && d_amax_cur != nullptr && isfinite(local_max)) {
         const std::uint32_t u = __float_as_uint(local_max);
         if (u > *d_amax_cur) {
             atomicMax(d_amax_cur, u);
@@ -349,6 +502,34 @@ void pack_scorer_weights_impl(
         out.w_count,
         out.w_red
     );
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        auto aligned16 = [](const void* p) noexcept {
+            return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U;
+        };
+        if ((width & 7) == 0 && aligned16(kind_w) && aligned16(out.w_kind) &&
+            aligned16(null_seat) && aligned16(out.w_seat) && aligned16(null_tile) &&
+            aligned16(out.w_tile_all)) {
+            const int row_blocks = (width + 3) / 4;
+            project_small_scorer_tables_bf16_vec8_kernel<<<
+                static_cast<unsigned int>(3 * row_blocks),
+                128U,
+                0,
+                stream>>>(
+                kind_w,
+                out.w_kind,
+                null_seat,
+                out.w_seat,
+                null_tile,
+                out.w_tile_all,
+                width,
+                row_blocks,
+                out.kind_table,
+                out.null_seat_proj,
+                out.null_prim
+            );
+            return;
+        }
+    }
     project_small_scorer_tables_kernel<<<
         kActionKindCount + 2,
         static_cast<unsigned int>(width),
@@ -475,7 +656,9 @@ void launch_extract_tiles_and_seats_bf16(
         stream>>>(encoded, tiles_out, seats_out, batch, width);
 }
 
-void launch_extract_tiles_fp8_and_seats_bf16(
+namespace detail {
+
+void launch_extract_tiles_fp8_and_seats_bf16_masked(
     const __nv_bfloat16* encoded,
     std::uint8_t* tiles_fp8_out,
     __nv_bfloat16* seats_out,
@@ -484,7 +667,8 @@ void launch_extract_tiles_fp8_and_seats_bf16(
     int batch,
     int width,
     cudaStream_t stream,
-    __nv_bfloat16* global_out
+    __nv_bfloat16* global_out,
+    const float* actor_weight
 ) {
     if (batch <= 0 || (width % 8) != 0) {
         return;
@@ -506,7 +690,35 @@ void launch_extract_tiles_fp8_and_seats_bf16(
         d_inv_scale,
         d_amax_cur,
         batch,
-        w_vec
+        w_vec,
+        actor_weight
+    );
+}
+
+}  // namespace detail
+
+void launch_extract_tiles_fp8_and_seats_bf16(
+    const __nv_bfloat16* encoded,
+    std::uint8_t* tiles_fp8_out,
+    __nv_bfloat16* seats_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int width,
+    cudaStream_t stream,
+    __nv_bfloat16* global_out
+) {
+    detail::launch_extract_tiles_fp8_and_seats_bf16_masked(
+        encoded,
+        tiles_fp8_out,
+        seats_out,
+        d_inv_scale,
+        d_amax_cur,
+        batch,
+        width,
+        stream,
+        global_out,
+        nullptr
     );
 }
 

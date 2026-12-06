@@ -62,7 +62,9 @@ MAHCU_HD inline YakuValue judge_hand(
         state.round.round / kPlayers,
         state.round.seat_wind[player],
         dora,
-        config.use_red_fives
+        config.use_red_fives,
+        nullptr,
+        config.enable_single_double_yakuman
     );
 }
 

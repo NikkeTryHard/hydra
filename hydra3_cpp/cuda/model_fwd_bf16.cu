@@ -6,11 +6,15 @@
 
 #include "detail/model_debug.hpp"
 #include "detail/trainer_internal.hpp"
+#include "hydra3/kernels/nvfp4_opp.cuh"
 #include "hydra3/model.hpp"
 
 namespace hydra3 {
 
-void PolicyRunner::forward_ragged_bf16(
+namespace detail {
+
+void forward_bf16_model_post_encoder(
+    CublasLtContext& cublas,
     const PolicyParams& params,
     PolicyForwardWorkspace& ws,
     const __nv_bfloat16* tokens_bf16,
@@ -19,43 +23,23 @@ void PolicyRunner::forward_ragged_bf16(
     const std::uint8_t* legal_count,
     int batch,
     int cand_rows,
+    bool run_fp8,
     float* out_logits_f32,
     float* out_values_f32,
     cudaStream_t stream,
     ForwardDebugCapture* debug
 ) {
-    if (batch <= 0) {
-        return;
-    }
-    if (batch > ws.max_batch() || cand_rows > ws.max_cand_rows()) {
-        throw std::invalid_argument("PolicyRunner::forward_ragged_bf16 exceeds workspace capacity");
-    }
     const ModelConfig& cfg = params.config();
     const PolicyParamIds& ids = params.ids();
     const int W = cfg.width;
     const int F = cfg.ff;
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
-
-    // Tile large batches across the four-layer encoder so activations stay
-    // resident in the 48 MiB L2 cache with minimal DRAM round trips.
-    const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
     const auto& sc = ws.fp8_scales;
-
-    detail::forward_bf16_model_encoder(
-        cublas_,
-        params,
-        ws,
-        tokens_bf16,
-        batch,
-        run_fp8,
-        stream,
-        debug
-    );
 
     // 3. Critic head. It only runs when the caller asks for values.
     if (out_values_f32 != nullptr) {
         detail::forward_bf16_critic(
-            cublas_,
+            cublas,
             params,
             ws.encoded,
             ws.critic_ln,
@@ -106,7 +90,7 @@ void PolicyRunner::forward_ragged_bf16(
                 stream
             );
         } else {
-            cublas_.linear_fp8_e4m3(
+            cublas.linear_fp8_e4m3(
                 batch * kTileFaces,
                 tile_cols,
                 W,
@@ -120,6 +104,7 @@ void PolicyRunner::forward_ragged_bf16(
                 stream
             );
         }
+        kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
     } else {
         kernels::launch_extract_tiles_and_seats_bf16(
             ws.encoded,
@@ -139,7 +124,7 @@ void PolicyRunner::forward_ragged_bf16(
             W,
             stream
         );
-        cublas_.linear_bf16(
+        cublas.linear_bf16(
             batch * kTileFaces,
             tile_cols,
             W,
@@ -152,7 +137,7 @@ void PolicyRunner::forward_ragged_bf16(
             stream
         );
     }
-    cublas_.linear_bf16(
+    cublas.linear_bf16(
         batch * kSeatTokens,
         W,
         W,
@@ -164,7 +149,7 @@ void PolicyRunner::forward_ragged_bf16(
         nullptr,
         stream
     );
-    cublas_.linear_bf16(
+    cublas.linear_bf16(
         batch,
         W,
         2 * W,
@@ -202,9 +187,6 @@ void PolicyRunner::forward_ragged_bf16(
     );
 
     if (is_edit && W == 128 && debug == nullptr) {
-        if (run_fp8) {
-            kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
-        }
         kernels::ScorerEditMlpFwdParams sp{};
         sp.desc_hid = ws.desc_hid;
         sp.delta_hid = ws.delta_hid;
@@ -228,7 +210,8 @@ void PolicyRunner::forward_ragged_bf16(
         return;
     }
 
-    cublas_.linear_bf16(
+    const std::size_t cand_w = static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W);
+    cublas.linear_bf16(
         cand_rows,
         W,
         W,
@@ -241,17 +224,12 @@ void PolicyRunner::forward_ragged_bf16(
         stream
     );
     if (debug != nullptr) {
-        detail::download_bf16_as_f32(
-            ws.pub_out,
-            static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
-            debug->public_out,
-            stream
-        );
+        detail::download_bf16_as_f32(ws.pub_out, cand_w, debug->public_out, stream);
     }
 
     const __nv_bfloat16* rep = ws.pub_out;
     if (is_edit) {
-        cublas_.linear_bf16(
+        cublas.linear_bf16(
             cand_rows,
             W,
             W,
@@ -275,7 +253,7 @@ void PolicyRunner::forward_ragged_bf16(
             W,
             stream
         );
-        cublas_.linear_bf16(
+        cublas.linear_bf16(
             cand_rows,
             W,
             2 * W,
@@ -287,7 +265,7 @@ void PolicyRunner::forward_ragged_bf16(
             nullptr,
             stream
         );
-        cublas_.linear_bf16(
+        cublas.linear_bf16(
             cand_rows,
             W,
             W,
@@ -301,22 +279,9 @@ void PolicyRunner::forward_ragged_bf16(
         );
         rep = ws.fuse_out;
         if (debug != nullptr) {
-            detail::download_bf16_as_f32(
-                ws.priv_out,
-                static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
-                debug->private_out,
-                stream
-            );
-            detail::download_bf16_as_f32(
-                ws.fuse_out,
-                static_cast<std::size_t>(cand_rows) * static_cast<std::size_t>(W),
-                debug->fused_out,
-                stream
-            );
+            detail::download_bf16_as_f32(ws.priv_out, cand_w, debug->private_out, stream);
+            detail::download_bf16_as_f32(ws.fuse_out, cand_w, debug->fused_out, stream);
         }
-    }
-    if (run_fp8) {
-        kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
     }
 
     // 5. Score head, producing FP32 ragged logits.
@@ -331,7 +296,7 @@ void PolicyRunner::forward_ragged_bf16(
         W,
         stream
     );
-    cublas_.linear_bf16(
+    cublas.linear_bf16(
         cand_rows,
         W,
         W,
@@ -351,6 +316,61 @@ void PolicyRunner::forward_ragged_bf16(
         cand_rows,
         W,
         stream
+    );
+}
+
+}  // namespace detail
+
+void PolicyRunner::forward_ragged_bf16(
+    const PolicyParams& params,
+    PolicyForwardWorkspace& ws,
+    const __nv_bfloat16* tokens_bf16,
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    int batch,
+    int cand_rows,
+    float* out_logits_f32,
+    float* out_values_f32,
+    cudaStream_t stream,
+    ForwardDebugCapture* debug
+) {
+    if (batch <= 0) {
+        return;
+    }
+    if (batch > ws.max_batch() || cand_rows > ws.max_cand_rows()) {
+        throw std::invalid_argument("PolicyRunner::forward_ragged_bf16 exceeds workspace capacity");
+    }
+    const ModelConfig& cfg = params.config();
+    const int W = cfg.width;
+    const int F = cfg.ff;
+    const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
+
+    detail::forward_bf16_model_encoder(
+        cublas_,
+        params,
+        ws,
+        tokens_bf16,
+        batch,
+        run_fp8,
+        stream,
+        debug
+    );
+    detail::forward_bf16_model_post_encoder(
+        cublas_,
+        params,
+        ws,
+        tokens_bf16,
+        desc_i8,
+        offsets,
+        legal_count,
+        batch,
+        cand_rows,
+        run_fp8,
+        out_logits_f32,
+        out_values_f32,
+        stream,
+        debug
     );
 }
 

@@ -13,6 +13,7 @@
 
 #include "fast_hand.hpp"
 #include "mahcu/engine.hpp"
+#include "packet.hpp"
 
 namespace mahcu::fast {
 namespace {
@@ -237,7 +238,8 @@ __device__ __forceinline__ bool commit_fresh_round(
     i8 round_limit,
     u32 deal,
     bool preserve_dec,
-    bool enable_ura
+    bool enable_ura,
+    bool allow_special
 ) {
     auto hidx = [lane](int f) -> u32 {
         return aosoa_idx(lane, kHotWords, f);
@@ -316,7 +318,7 @@ __device__ __forceinline__ bool commit_fresh_round(
         ((hpd & 7U) != 0U ? 1 : 0) + (((hpd >> 24U) & 7U) != 0U ? 1 : 0) +
         ((hsd & 7U) != 0U ? 1 : 0) + (((hsd >> 24U) & 7U) != 0U ? 1 : 0) +
         popcnt32(pack7_step3((hzd | (hzd >> 1U) | (hzd >> 2U)) & 0x00049249U));
-    if (okinds >= 9) {
+    if (allow_special && okinds >= 9) {
         m2 |= 1U << static_cast<u32>(kActionKyuushu - 64);
     }
 
@@ -556,10 +558,13 @@ __device__ __forceinline__ void commit_abortive_game_end(
     cm.deal += 1U;
 }
 
-__global__ __launch_bounds__(
-    kResetBlockThreads,
-    7
-) void fast_round_reset_kernel(DeviceBatch batch, Tables tables, u64 base_seed, i8 round_limit) {
+__global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel(
+    DeviceBatch batch,
+    Tables tables,
+    u64 base_seed,
+    i8 round_limit,
+    RuleConfig rules
+) {
     // The wall and the four hands are the only live shared arrays.
     __shared__ ResetShared sh;
 
@@ -594,7 +599,8 @@ __global__ __launch_bounds__(
                     round_limit,
                     old_deal + 1U,
                     true,
-                    true
+                    rules.enable_ura_dora,
+                    rules.enable_special_abortive_draw
                 )) {
                 continue;
             }
@@ -649,9 +655,14 @@ __global__ __launch_bounds__(
         const bool any_negative = s0 < 0 || s1 < 0 || s2 < 0 || s3 < 0;
         const bool final_round = cm.round >= cm.round_limit;
         const bool last_extra_round = cm.round >= cm.round_limit + kSuddenDeathRounds;
-        const bool deal_passes = !dealer_continues || best_player == static_cast<int>(dealer);
-        const bool game_end = any_won || any_negative || (last_extra_round && !dealer_continues) ||
-            (final_round && deal_passes && best_score >= kTargetScore);
+        const bool deal_passes = !dealer_continues ||
+            (rules.enable_agariyame && best_player == static_cast<int>(dealer));
+        const bool tobi_end = rules.enable_tobi && any_negative;
+        const bool west_end = rules.enable_west_round
+            ? ((last_extra_round && !dealer_continues) ||
+               (final_round && deal_passes && best_score >= kTargetScore))
+            : (final_round && deal_passes);
+        const bool game_end = any_won || tobi_end || west_end;
         if (game_end) {
             // The state is not wiped here, so the final discard and the
             // terminal scoring have to be committed for real.
@@ -760,7 +771,7 @@ __global__ __launch_bounds__(
             ((hpd & 7U) != 0U ? 1 : 0) + (((hpd >> 24U) & 7U) != 0U ? 1 : 0) +
             ((hsd & 7U) != 0U ? 1 : 0) + (((hsd >> 24U) & 7U) != 0U ? 1 : 0) +
             popcnt32(pack7_step3((hzd | (hzd >> 1U) | (hzd >> 2U)) & 0x00049249U));
-        if (okinds >= 9) {
+        if (rules.enable_special_abortive_draw && okinds >= 9) {
             m2 |= 1U << static_cast<u32>(kActionKyuushu - 64);
         }
 
@@ -846,7 +857,9 @@ __global__ __launch_bounds__(
         const u32 sw2 = (2U - next_dealer) & 3U;
         const u32 sw3 = (3U - next_dealer) & 3U;
         const u32 dora0 = static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.deck[9][tid])));
-        const u32 ura0 = static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.deck[8][tid])));
+        const u32 ura0 = rules.enable_ura_dora
+            ? static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.deck[8][tid])))
+            : 0xFFU;
         cm64[0] = static_cast<u64>(static_cast<u32>(s0)) |
             (static_cast<u64>(static_cast<u32>(s1)) << 32U);
         cm64[1] = static_cast<u64>(static_cast<u32>(s2)) |
@@ -886,10 +899,13 @@ __global__ __launch_bounds__(
 // candidate, tenhou, or a hand that might declare riichi) are tagged
 // kColdResetOnly and pushed onto cold_queue; the cold fallback replays
 // reset_with_seed from deal 0 with the full reference engine.
-__global__ __launch_bounds__(
-    kResetBlockThreads,
-    7
-) void fast_init_reset_kernel(DeviceBatch batch, Tables tables, u64 base_seed, i8 round_limit) {
+__global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
+    DeviceBatch batch,
+    Tables tables,
+    u64 base_seed,
+    i8 round_limit,
+    RuleConfig rules
+) {
     __shared__ ResetShared sh;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -917,7 +933,8 @@ __global__ __launch_bounds__(
                 round_limit,
                 1U,
                 false,
-                true
+                rules.enable_ura_dora,
+                rules.enable_special_abortive_draw
             )) {
             continue;
         }
@@ -948,13 +965,10 @@ void launch_fast_round_reset(
         );
         configured = true;
     }
-    constexpr unsigned int kMaxBlocks = 336;  // 7 blocks/SM x 48 SMs on sm_120
+    const unsigned int max_blocks = 7U * query_device_sm_count();
     const unsigned int games_u = static_cast<unsigned int>(batch.games);
-    // One block per 64 games is all the work can occupy; a per-decision launch
-    // on a small batch therefore pays a 128-block grid instead of 336 blocks,
-    // and an empty queue costs one block instead of 336.
     const unsigned int needed = (games_u + kResetBlockThreads - 1U) / kResetBlockThreads;
-    const unsigned int blocks = (needed < kMaxBlocks) ? needed : kMaxBlocks;
+    const unsigned int blocks = (needed < max_blocks) ? needed : max_blocks;
     if (blocks == 0U) {
         return;
     }
@@ -962,15 +976,16 @@ void launch_fast_round_reset(
         batch,
         tables,
         base_seed,
-        config.round_limit
+        config.round_limit,
+        config.rules
     );
 }
 
-void launch_fast_init_reset(
+void launch_fast_init_reset_with_rules(
     DeviceBatch batch,
     Tables tables,
     u64 base_seed,
-    i8 round_limit,
+    const EngineConfig& config,
     cudaStream_t stream
 ) {
     static bool configured = false;
@@ -993,8 +1008,21 @@ void launch_fast_init_reset(
         batch,
         tables,
         base_seed,
-        round_limit
+        config.round_limit,
+        config.rules
     );
+}
+
+void launch_fast_init_reset(
+    DeviceBatch batch,
+    Tables tables,
+    u64 base_seed,
+    i8 round_limit,
+    cudaStream_t stream
+) {
+    EngineConfig config{};
+    config.round_limit = round_limit;
+    launch_fast_init_reset_with_rules(batch, tables, base_seed, config, stream);
 }
 
 }  // namespace mahcu::fast

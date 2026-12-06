@@ -22,7 +22,30 @@ if(HYDRA3_WERROR)
     list(APPEND HYDRA3_CXX_WARNINGS -Werror)
 endif()
 
-set(HYDRA3_CUDA_ARCHS "120" CACHE STRING "CUDA architectures (e.g. 120 for RTX 50-series, 80 for A100)")
+if(NOT DEFINED HYDRA3_EFFECTIVE_CUDA_ARCHS OR "${HYDRA3_EFFECTIVE_CUDA_ARCHS}" STREQUAL "")
+    set(HYDRA3_CUDA_ARCHS "120" CACHE STRING "CUDA architectures (e.g. 120, 80, 90a, 90a;120a)")
+    set(HYDRA3_EFFECTIVE_CUDA_ARCHS "")
+    set(HYDRA3_SPILL_REQUIRED_ARCHS "")
+    set(MAHCU_SPILL_REQUIRED_ARCHS "")
+    set(HYDRA3_SPILL_FORBID_ARCHS "")
+    set(HYDRA3_NEEDS_LEGACY_120A FALSE)
+    foreach(_arch IN LISTS HYDRA3_CUDA_ARCHS)
+        if(_arch MATCHES "^(90a|100a|120a)$")
+            list(APPEND HYDRA3_EFFECTIVE_CUDA_ARCHS "${_arch}-real")
+            list(APPEND HYDRA3_SPILL_REQUIRED_ARCHS "sm_${_arch}")
+            list(APPEND MAHCU_SPILL_REQUIRED_ARCHS "sm_${_arch}")
+        else()
+            list(APPEND HYDRA3_EFFECTIVE_CUDA_ARCHS "${_arch}")
+            string(REGEX REPLACE "-(real|virtual)$" "" _base "${_arch}")
+            list(APPEND HYDRA3_SPILL_REQUIRED_ARCHS "sm_${_base}")
+            list(APPEND MAHCU_SPILL_REQUIRED_ARCHS "sm_${_base}")
+        endif()
+    endforeach()
+    if(("120" IN_LIST HYDRA3_CUDA_ARCHS) AND NOT ("120a" IN_LIST HYDRA3_CUDA_ARCHS) AND NOT ("120a-real" IN_LIST HYDRA3_CUDA_ARCHS))
+        set(HYDRA3_NEEDS_LEGACY_120A TRUE)
+        list(APPEND HYDRA3_SPILL_REQUIRED_ARCHS "sm_120a")
+    endif()
+endif()
 set(HYDRA3_CUDA_FLAGS
     --expt-relaxed-constexpr
     --threads=0
@@ -30,7 +53,7 @@ set(HYDRA3_CUDA_FLAGS
     $<$<NOT:$<CONFIG:Debug>>:--split-compile=0>
     -Xcompiler=-Wall,-Wextra,-Wconversion,-Wsign-conversion,-Wshadow
 )
-if(HYDRA3_CUDA_ARCHS MATCHES "120")
+if(HYDRA3_NEEDS_LEGACY_120A)
     list(APPEND HYDRA3_CUDA_FLAGS -gencode arch=compute_120a,code=sm_120a)
 endif()
 if(HYDRA3_WERROR)
@@ -62,16 +85,47 @@ target_compile_features(hydra3_host PUBLIC cxx_std_23)
 target_link_libraries(hydra3_host PUBLIC Threads::Threads)
 target_compile_options(hydra3_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
+add_library(hydra3_v8_kernels STATIC
+    cuda/v8_smolgen.cu
+    cuda/v8_smoldiff_fwd.cu
+    cuda/v8_smoldiff_bwd.cu
+    cuda/v8_block_attnres.cu
+    cuda/v8_swiglu_quant_moe.cu
+    cuda/v8_mxfp8_fwd_dx_sm120a.cu
+    cuda/v8_mxfp8_dw_sm120a.cu
+    cuda/v8_fp8_wgmma_fwd_dx_sm90a.cu
+    cuda/v8_fp8_wgmma_dw_sm90a.cu
+    cuda/v8_cd1_bregman_fwd.cu
+    cuda/v8_cd1_schur_bwd.cu
+    cuda/v8_mbgfn_sample.cu
+    cuda/v8_warp_slab_search.cu
+    cuda/v8_sh_opmmd_mi.cu
+    cuda/v8_simbav2_hlgauss.cu
+    cuda/v8_belief_heads_b1_b4.cu
+    cuda/v8_opt_muon_cautious.cu
+    cuda/v8_jackknife_snr_rl.cu
+)
+target_include_directories(hydra3_v8_kernels PUBLIC include)
+target_compile_features(hydra3_v8_kernels PUBLIC cxx_std_23)
+target_link_libraries(hydra3_v8_kernels PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+set_target_properties(hydra3_v8_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_v8_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+
 add_library(hydra3_nn STATIC
     cuda/cublas_plan.cu
     cuda/cublas_exec.cu
     cuda/fp8.cu
+    cuda/nvfp4_opp.cu
     cuda/mxfp8_k128.cu
     cuda/mxfp8_k128_bf16.cu
     cuda/mxfp8_add_ln.cu
     cuda/mxfp8_k384_add_ln.cu
     cuda/mxfp8_dx_bwd.cu
     cuda/mxfp8_dw.cu
+    cuda/mxfp8_ffn_sm120a.cu
     cuda/ln_fwd_bf16.cu
     cuda/ln_fp8_wide.cu
     cuda/ln_fwd_bf16_aux.cu
@@ -101,10 +155,14 @@ add_library(hydra3_nn STATIC
     cuda/v7_blocks_wide.cu
     cuda/v7_attnres.cu
     cuda/v7_attnres_wide.cu
+    cuda/v7_attnres_fused_wide.cu
     cuda/v7_attnres_bwd_wide.cu
     cuda/rollout_ops.cu
     cuda/train_loss_opt.cu
+    cuda/train_opt.cu
     cuda/v7_rl_ops.cu
+    cuda/v7_rl_diag.cu
+    cuda/bc_metrics.cu
     cuda/league_rollout.cu
     cuda/model_params.cu
     cuda/model_fwd_bf16_enc.cu
@@ -125,8 +183,8 @@ add_library(hydra3_nn STATIC
 )
 target_include_directories(hydra3_nn PUBLIC include)
 target_compile_features(hydra3_nn PUBLIC cxx_std_23)
-target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
-set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
+target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_nn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
@@ -136,6 +194,7 @@ add_executable(hydra3
     src/cli_common.cpp
     src/bc_eval.cpp
     src/ppo_league.cpp
+    src/ppo_diag.cpp
     src/cli_ppo.cpp
     src/cli_bc.cpp
     src/cli_main.cpp
@@ -162,6 +221,33 @@ target_compile_definitions(hydra3_gtest_host PRIVATE
 )
 target_compile_options(hydra3_gtest_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
+add_executable(hydra3_gtest_v8_host
+    tests/gtest_v8_foundation_cpu.cpp
+    tests/gtest_v8_attn_cpu.cpp
+    tests/gtest_v8_ffn_moe_cpu.cpp
+    tests/gtest_v8_belief_cd1_cpu.cpp
+    tests/gtest_v8_search_mbgfn_cpu.cpp
+    tests/gtest_v8_heads_opt_cpu.cpp
+)
+target_include_directories(hydra3_gtest_v8_host SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(hydra3_gtest_v8_host PRIVATE hydra3_host mahcu_rules GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v8_host PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+target_compile_options(hydra3_gtest_v8_host PRIVATE ${HYDRA3_CXX_WARNINGS})
+
+add_executable(hydra3_gtest_v8_kernels tests/gtest_v8_kernels_link.cu)
+target_link_libraries(hydra3_gtest_v8_kernels PRIVATE hydra3_v8_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v8_kernels PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v8_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v8_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v8_kernels
+    COMMAND hydra3_gtest_v8_kernels --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v8_kernels PROPERTIES LABELS "gpu;unit;v8" RESOURCE_GROUPS "gpu:1" COST 10)
+
 foreach(_gtest_spec
     "hydra3_gtest_mxfp8;tests/gtest_mxfp8_gemm.cu;mxfp8."
     "hydra3_gtest_attn;tests/gtest_attn.cu;attn."
@@ -179,17 +265,18 @@ foreach(_gtest_spec
     target_compile_definitions(${_gt_target} PRIVATE
         HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
     )
-    set_target_properties(${_gt_target} PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
+    set_target_properties(${_gt_target} PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
     target_compile_options(${_gt_target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
     add_test(NAME ${_gt_target}
         COMMAND ${_gt_target} --gtest_brief=1
     )
     set_tests_properties(${_gt_target} PROPERTIES LABELS "gpu;unit" RESOURCE_GROUPS "gpu:1" COST 10)
 endforeach()
+target_sources(hydra3_gtest_v7_rl PRIVATE tests/gtest_bc_upgrade.cu)
 
 add_executable(hydra3_test_phase1 tests/test_phase1_mahcu.cu)
 target_link_libraries(hydra3_test_phase1 PRIVATE hydra3_host mahcu_cuda CUDA::cudart)
-set_target_properties(hydra3_test_phase1 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
+set_target_properties(hydra3_test_phase1 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_test_phase1 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 
 add_executable(hydra3_parity_test
@@ -198,7 +285,7 @@ add_executable(hydra3_parity_test
     tests/test_parity_v7.cu
 )
 target_link_libraries(hydra3_parity_test PRIVATE hydra3_nn)
-set_target_properties(hydra3_parity_test PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
+set_target_properties(hydra3_parity_test PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_parity_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 
 add_executable(hydra3_gradcheck
@@ -207,7 +294,7 @@ add_executable(hydra3_gradcheck
     tests/test_gradcheck_v7.cu
 )
 target_link_libraries(hydra3_gradcheck PRIVATE hydra3_nn)
-set_target_properties(hydra3_gradcheck PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_CUDA_ARCHS}")
+set_target_properties(hydra3_gradcheck PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gradcheck PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 
 # Generate CTest GPU resource spec (8 concurrent lightweight GPU slots on 1 device).
@@ -219,6 +306,11 @@ file(WRITE "${HYDRA3_CTEST_RESOURCES}"
 gtest_discover_tests(hydra3_gtest_host
     TEST_PREFIX "host."
     PROPERTIES LABELS "cpu;unit"
+)
+
+gtest_discover_tests(hydra3_gtest_v8_host
+    TEST_PREFIX "v8_host."
+    PROPERTIES LABELS "cpu;unit;v8"
 )
 
 add_test(NAME hydra3_selftest
@@ -276,13 +368,23 @@ add_test(NAME mahcu_cuda_parity
 )
 set_tests_properties(mahcu_cuda_parity PROPERTIES LABELS "gpu;mahcu" RESOURCE_GROUPS "gpu:2" COST 25)
 
+string(JOIN "," _mahcu_req_csv ${MAHCU_SPILL_REQUIRED_ARCHS})
+string(JOIN "," _hydra3_req_csv ${HYDRA3_SPILL_REQUIRED_ARCHS})
+string(JOIN "," _forbid_csv ${HYDRA3_SPILL_FORBID_ARCHS})
+set(_mahcu_spill_flags "--require-archs=${_mahcu_req_csv}")
+set(_hydra3_spill_flags "--require-archs=${_hydra3_req_csv}")
+if(NOT "${_forbid_csv}" STREQUAL "")
+    list(APPEND _mahcu_spill_flags "--forbid-archs=${_forbid_csv}")
+    list(APPEND _hydra3_spill_flags "--forbid-archs=${_forbid_csv}")
+endif()
+
 add_test(NAME mahcu_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh $<TARGET_FILE:hydra3_test_phase1>
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
 )
 set_tests_properties(mahcu_zero_spill PROPERTIES LABELS "cpu;spill")
 
 add_test(NAME hydra3_nn_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh $<TARGET_FILE:hydra3_parity_test>
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
         attn_fwd_qkv_bf16_kernel
         attn_bwd_qkv_bf16_kernel
         attn_fwd_qkv_fp8_d32_h4_kernel
@@ -297,6 +399,7 @@ add_test(NAME hydra3_nn_zero_spill
         add_ln_fwd_bf16_to_fp8_d128_kernel
         add_ln_fwd_bf16_kernel
         ln_fwd_bf16_to_fp8_wide_kernel
+        add_ln_fwd_bf16_to_fp8_w_kernel
         add_ln_fwd_bf16_to_fp8_wide_kernel
         ln_bwd_bf16_to_fp8_wide_kernel
         ln_bwd_bf16_w_kernel
@@ -318,9 +421,11 @@ add_test(NAME hydra3_nn_zero_spill
         g1_gate_proj_dx_kernel
         g1_gate_proj_dx_bf16_vec8_kernel
         g1_gate_proj_dw_kernel
+        g1_gate_proj_dw_bf16_vec4_kernel
         g1_gate_proj_dw_bf16_vec_kernel
         block_attnres_fwd_kernel
         block_attnres_fwd_ln_bf16_w_kernel
+        block_attnres_delta_fwd_ln_bf16_w_kernel
         block_attnres_bwd_kernel
         block_attnres_bwd_bf16_w_kernel
         accum_block_delta_kernel
@@ -330,11 +435,15 @@ add_test(NAME hydra3_nn_zero_spill
         critic_head_c_fwd_kernel
         critic_head_c_bwd_dx_kernel
         extract_tiles_fp8_and_seats_bf16_vec4_kernel
+        reduce_fp8_weight_amax_kernel
         quantize_fp8_weights_kernel
         reduce_amax_bf16_vec8_kernel
         bf16_to_fp8_vec8_kernel
         gelu_bf16_to_fp8_vec8_kernel
         gelu_bf16_to_fp8_delayed_vec8_kernel
+        gelu_bf16_to_fp8_delayed_vec16_kernel
+        bf16_to_fp8_e4m3_delayed_vec8_kernel
+        bf16_to_fp8_e4m3_delayed_vec16_kernel
         bf16_to_fp8_e5m2_delayed_vec8_kernel
         bf16_to_fp8_e5m2_delayed_vec16_kernel
         fp8_update_delayed_scales_kernel
@@ -346,26 +455,104 @@ add_test(NAME hydra3_nn_zero_spill
         mxfp8_n128_k384_dx_bf16_kernel
         mxfp8_dw_splitk_kernel
         mxfp8_dw_tma_splitk_kernel
+        mxfp8_ffn_ws288_fwd_kernel
+        mxfp8_ffn_ws288_ff2_dx_kernel
+        attn_fwd_qkv_fp8_d64_h8_kernel
+        attn_bwd_qkv_fp8_g1_kernel
+        ln_bwd_attnres_bwd_bf16_w_kernel
+        add_role_ln_attnres1_fwd_bf16_w512_kernel
+        fused_desc_edit_fwd_bf16_w512_kernel
+        fused_desc_edit_bwd_bf16_w512_kernel
         ragged_sample_or_argmax_f32_kernel
         ppo_or_bc_loss_bwd_kernel
         adamw_vec4_kernel
 )
 set_tests_properties(hydra3_nn_zero_spill PROPERTIES LABELS "cpu;spill")
 
+add_test(NAME hydra3_mxfp8_ffn_zero_spill
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_mxfp8>
+        mxfp8_ffn_ws288_fwd_kernel
+        mxfp8_ffn_ws288_ff2_dx_kernel
+)
+set_tests_properties(hydra3_mxfp8_ffn_zero_spill PROPERTIES LABELS "cpu;spill")
+
 add_test(NAME hydra3_v7_rl_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh $<TARGET_FILE:hydra3_gtest_v7_rl>
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v7_rl>
         compute_gae_and_stats_kernel
         compute_easyppo_crn_weights_kernel
         normalize_easyppo_crn_weights_kernel
         build_abs_adv_hist_kernel
         finalize_adv_and_weights_kernel
         bc_eval_metrics_kernel
+        bc_eval_metrics_rich_kernel
         compute_anchor_logp_kernel
         league_sample_and_append_kernel
         league_append_cand_to_archive_kernel
         league_sample_scatter_kernel
+        quantize_bf16_to_nvfp4_swizzled_kernel
+        quantize_nvfp4_weights_batch_kernel
+        ppo_rollout_diag_dec_kernel
+        ppo_rollout_diag_game_kernel
 )
 set_tests_properties(hydra3_v7_rl_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME hydra3_v8_zero_spill
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v8_kernels>
+        v8_smolgen_bias_fwd_kernel
+        v8_smolgen_bias_bwd_kernel
+        v8_graph_smoldiff_g1_fwd_kernel
+        v8_graph_smoldiff_g1_bwd_kernel
+        v8_qk_clip_scale_kernel
+        v8_block_attnres_rmsnorm_fwd_kernel
+        v8_block_attnres_rmsnorm_bwd_kernel
+        v8_swiglu_act_quant_fwd_kernel
+        v8_swiglu_act_bwd_kernel
+        v8_quant_row_ue8m0_1x128_kernel
+        v8_quant_row_ue8m0_1x32_kernel
+        v8_quant_dual_row_col_ue8m0_kernel
+        v8_transpose_fp8_w_128x128_kernel
+        v8_det_phasemoe_route_gather_kernel
+        v8_det_phasemoe_combine_ramp_fwd_kernel
+        v8_det_phasemoe_combine_ramp_bwd_kernel
+        sm_120a:v8_mxfp8_gemm_1x32_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_dx_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_smallm_sm120a_kernel
+        sm_120a:v8_mxfp8_m_grouped_gemm_1x32_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_dw_splitk_sm120a_kernel
+        sm_120a:v8_mxfp8_k_grouped_gemm_dw_sm120a_kernel
+        sm_90a:v8_fp8_gemm_1d2d_sm90a_kernel
+        sm_90a:v8_fp8_m_grouped_gemm_1d2d_sm90a_kernel
+        sm_90a:v8_fp8_gemm_1d1d_dw_sm90a_kernel
+        sm_90a:v8_fp8_k_grouped_gemm_1d1d_dw_sm90a_kernel
+        v8_cd1_bregman_dykstra_4x37_fwd_kernel
+        v8_cd1_schur_4x4_vjp_bwd_kernel
+        v8_rblsmc_quiet_update_kernel
+        v8_smc_seatwise_resample_rsmc_kernel
+        v8_mbgfn_easy_first_step_kernel
+        v8_mbgfn_remdm_cross_seat_mh_kernel
+        v8_warp_slab_gumbel_pikl_kernel
+        v8_warp_slab_mel_rollout_hot_kernel
+        v8_warp_slab_mel_cold_score_kernel
+        v8_ponder_vector_js_blend_kernel
+        v8_sh_opmmd_vr_noswap_ce_kernel
+        v8_blahut_arimoto_mi_pool_kernel
+        v8_simbav2_block_fwd_kernel
+        v8_simbav2_block_bwd_kernel
+        v8_simbav2_weight_l2_proj_kernel
+        v8_hl_gauss_loss_bwd_kernel
+        v8_belief_b1_b4_fwd_kernel
+        v8_belief_b1_b4_bwd_kernel
+        v8_deltanet_m2_16x16_step_kernel
+        v8_muon_momentum_prep_kernel
+        v8_muonclip_apply_vec4_kernel
+        v8_cautious_adamw_vec4_kernel
+        v8_pcgrad_precond_dot_kernel
+        v8_component_gradnorm3_kernel
+        v8_b2b_rb_gsmd_target_kernel
+        v8_jackknife_snr_rl_loss_kernel
+        v8_cd6_per_priority_update_kernel
+)
+set_tests_properties(hydra3_v8_zero_spill PROPERTIES LABELS "cpu;spill;v8")
 
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
@@ -415,7 +602,7 @@ if(HYDRA3_CLANG_TIDY AND HYDRA3_RUN_CLANG_TIDY)
             -p ${CMAKE_BINARY_DIR}
             -j ${HYDRA3_NPROC}
             -quiet
-            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|cli_main)\\.cpp$"
+            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|ppo_diag|cli_main)\\.cpp$"
         COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs)"
         VERBATIM
     )
@@ -433,6 +620,7 @@ elseif(HYDRA3_CLANG_TIDY)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_common.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/bc_eval.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_league.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_diag.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_ppo.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_bc.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_main.cpp

@@ -2,22 +2,89 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "detail/l2_persist.hpp"
+#include "detail/trainer_internal.hpp"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3 {
 
-void PolicyTrainer::step_optimizer_bf16(
+namespace detail {
+
+void set_defer_scorer_unpack_for_capture(bool defer_unpack, bool acc_shared) noexcept;
+
+void finalize_scorer_shared_grads(
+    const PolicyParams& params,
+    PolicyOptimState& optim,
+    const PolicyTrainWorkspace& ws,
+    cudaStream_t stream
+);
+
+}  // namespace detail
+
+namespace {
+
+__global__ void pack_epoch_summary_kernel(
+    const float* __restrict__ d_epoch_metrics6,
+    const float* __restrict__ d_epoch_grad_stats,
+    const float* __restrict__ d_epoch_first_mb,
+    const float* __restrict__ d_sum_sq,
+    const std::uint32_t* __restrict__ d_epoch_nonfinite,
+    const std::uint32_t* __restrict__ d_step_t,
+    const std::uint64_t* __restrict__ d_epoch_actor_rows,
+    float* __restrict__ out_metrics6,
+    float* __restrict__ out_grad_stats7,
+    float* __restrict__ out_first_mb_kl2,
+    float* __restrict__ out_last_sum_sq,
+    std::uint32_t* __restrict__ out_nonfinite,
+    std::uint32_t* __restrict__ out_opt_step,
+    std::uint64_t* __restrict__ out_actor_rows
+) {
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        out_metrics6[i] = d_epoch_metrics6[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 7; ++i) {
+        out_grad_stats7[i] = d_epoch_grad_stats[i];
+    }
+    out_first_mb_kl2[0] = d_epoch_first_mb[0];
+    out_first_mb_kl2[1] = d_epoch_first_mb[1];
+    *out_last_sum_sq = *d_sum_sq;
+    *out_nonfinite = *d_epoch_nonfinite;
+    *out_opt_step = *d_step_t;
+    *out_actor_rows = *d_epoch_actor_rows;
+}
+
+bool archive_ptrs_equal(
+    const kernels::ArchiveGatherSrc& a,
+    const kernels::ArchiveGatherSrc& b
+) noexcept {
+    return (a.tokens == b.tokens) && (a.tokens_packed == b.tokens_packed) &&
+        (a.desc_i8 == b.desc_i8) && (a.offsets == b.offsets) && (a.legal_count == b.legal_count) &&
+        (a.chosen_idx == b.chosen_idx) && (a.target == b.target) && (a.old_logp == b.old_logp) &&
+        (a.old_value == b.old_value) && (a.adv == b.adv) && (a.actor_weight == b.actor_weight) &&
+        (a.critic_weight == b.critic_weight);
+}
+
+void launch_policy_adamw(
     PolicyParams& params,
     PolicyOptimState& optim,
     const OptimizerConfig& opt_cfg,
     cudaStream_t stream,
-    bool critic_only
+    bool critic_only,
+    float grad_scale_override,
+    const float* d_opt_dyn = nullptr,
+    float* d_epoch_grad_stats = nullptr
 ) {
+    const float grad_scale = (grad_scale_override > 0.0f)
+        ? grad_scale_override
+        : (1.0f / static_cast<float>(std::max(opt_cfg.grad_accum, 1)));
     kernels::launch_gradnorm_and_adamw_vec4(
         params.fp32_base(),
         optim.m_base(),
@@ -39,7 +106,37 @@ void PolicyTrainer::step_optimizer_bf16(
         opt_cfg.min_lr,
         opt_cfg.warmup_steps,
         opt_cfg.total_steps,
-        critic_only ? params.critic_param_offset() : 0U
+        critic_only ? params.critic_param_offset() : 0U,
+        grad_scale,
+        d_opt_dyn,
+        d_epoch_grad_stats,
+        critic_only ? nullptr : optim.d_sum_sq_parts(),
+        critic_only ? 0U : params.actor_param_offset(),
+        critic_only ? 0U : params.critic_param_offset()
+    );
+}
+
+}  // namespace
+
+void PolicyTrainer::step_optimizer_bf16(
+    PolicyParams& params,
+    PolicyOptimState& optim,
+    const OptimizerConfig& opt_cfg,
+    cudaStream_t stream,
+    bool critic_only,
+    float grad_scale_override,
+    const float* d_opt_dyn,
+    float* d_epoch_grad_stats
+) {
+    launch_policy_adamw(
+        params,
+        optim,
+        opt_cfg,
+        stream,
+        critic_only,
+        grad_scale_override,
+        d_opt_dyn,
+        d_epoch_grad_stats
     );
     if (critic_only) {
         return;
@@ -90,31 +187,10 @@ void PolicyTrainer::step_optimizer_fp32(
     PolicyOptimState& optim,
     const OptimizerConfig& opt_cfg,
     cudaStream_t stream,
-    bool critic_only
+    bool critic_only,
+    float grad_scale_override
 ) {
-    kernels::launch_gradnorm_and_adamw_vec4(
-        params.fp32_base(),
-        optim.m_base(),
-        optim.v_base(),
-        optim.grad_base(),
-        params.bf16_base(),
-        optim.padded_numel(),
-        opt_cfg.lr,
-        opt_cfg.beta1,
-        opt_cfg.beta2,
-        opt_cfg.eps,
-        opt_cfg.weight_decay,
-        opt_cfg.max_grad_norm,
-        optim.d_sum_sq(),
-        optim.d_step_nonfinite(),
-        optim.d_epoch_nonfinite(),
-        optim.d_step_t(),
-        stream,
-        opt_cfg.min_lr,
-        opt_cfg.warmup_steps,
-        opt_cfg.total_steps,
-        critic_only ? params.critic_param_offset() : 0U
-    );
+    launch_policy_adamw(params, optim, opt_cfg, stream, critic_only, grad_scale_override);
     if (critic_only) {
         return;
     }
@@ -146,13 +222,7 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
       batch_size_(batch_size),
       cand_cap_(cand_cap),
       ws_(cfg, batch_size, cand_cap, false, enable_fp8) {
-    // Three 256-aligned candidate buckets for the Tensor Core GEMMs:
-    // - Tier 0 holds 8,448 rows, which is 33 blocks of 256, and catches about 98% of
-    //   trained-policy minibatches, whose mean is around 8,038.
-    // - Tier 1 holds 9,216 rows, which is 36 blocks of 256, and catches more than
-    //   99.9% of untrained-policy minibatches, whose mean is around 8,725.
-    // - Tier 2 holds 12,288 rows, which is 48 blocks of 256, and handles outliers
-    //   beyond 22 standard deviations with no drops.
+    // Three 256-aligned candidate buckets (trained mean ~8k, untrained ~8.7k, cap 12k+).
     const auto align256 = [](int v) {
         return ((v + 255) / 256) * 256;
     };
@@ -166,7 +236,14 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
         static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
 
     ArenaPlanner p;
-    const std::size_t o_cur = p.reserve<std::uint32_t>(1U);
+    const std::size_t o_cur = p.reserve<std::uint32_t>(1U, 64U);
+    const std::size_t o_em = p.reserve<float>(6U, 16U);
+    const std::size_t o_egs = p.reserve<float>(7U, 16U);
+    const std::size_t o_fmb = p.reserve<float>(2U, 16U);
+    const std::size_t o_ea = p.reserve<std::uint64_t>(1U, 16U);
+    const std::size_t o_ez_end = p.total_bytes(64U);
+    const std::size_t o_dyn = p.reserve<float>(4U, 64U);
+    const std::size_t o_sum = p.reserve<EpochSummaryBuf>(1U, 64U);
     const std::size_t o_tok = p.reserve<std::uint16_t>(B * tok_elems);
     const std::size_t o_desc = p.reserve<std::int8_t>(N * static_cast<std::size_t>(kActionWidth));
     const std::size_t o_off = p.reserve<std::uint32_t>(B);
@@ -179,13 +256,22 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     const std::size_t o_aw = p.reserve<float>(B);
     const std::size_t o_cw = p.reserve<float>(B);
     const std::size_t o_cnt = p.reserve<std::uint32_t>(1U);
-    const std::size_t o_em = p.reserve<float>(6U);
-    const std::size_t o_ea = p.reserve<std::uint64_t>(1U);
 
     mb_arena_.allocate(p.total_bytes(256U));
     mb_arena_.zero_async(nullptr);
 
+    d_epoch_zero_base_ = mb_arena_.at<std::byte>(o_cur);
+    epoch_zero_bytes_ = o_ez_end - o_cur;
     d_mb_cursor_ = mb_arena_.at<std::uint32_t>(o_cur);
+    d_epoch_metrics6_ = mb_arena_.at<float>(o_em);
+    d_epoch_grad_stats_ = mb_arena_.at<float>(o_egs);
+    d_epoch_first_mb_ = mb_arena_.at<float>(o_fmb);
+    d_epoch_actor_rows_ = mb_arena_.at<std::uint64_t>(o_ea);
+    d_opt_dyn_ = mb_arena_.at<float>(o_dyn);
+    static_assert(sizeof(float) == sizeof(std::uint32_t));
+    d_total_decisions_ = reinterpret_cast<std::uint32_t*>(d_opt_dyn_ + 3);
+    d_epoch_summary_ = mb_arena_.at<EpochSummaryBuf>(o_sum);
+
     mb_dst_.tokens = mb_arena_.at<std::uint16_t>(o_tok);
     mb_dst_.desc_i8 = mb_arena_.at<std::int8_t>(o_desc);
     mb_dst_.offsets = mb_arena_.at<std::uint32_t>(o_off);
@@ -198,17 +284,32 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     mb_dst_.adv = mb_arena_.at<float>(o_adv);
     mb_dst_.actor_weight = mb_arena_.at<float>(o_aw);
     mb_dst_.critic_weight = mb_arena_.at<float>(o_cw);
-    d_epoch_metrics6_ = mb_arena_.at<float>(o_em);
-    d_epoch_actor_rows_ = mb_arena_.at<std::uint64_t>(o_ea);
+
+    void* pinned_raw = nullptr;
+    cuda_check(cudaMallocHost(&pinned_raw, sizeof(EpochPinnedHost)), "epoch pinned cudaMallocHost");
+    h_pinned_ = static_cast<EpochPinnedHost*>(pinned_raw);
+    *h_pinned_ = EpochPinnedHost{};
+
     ensure_perm_capacity(2U * 1024U * 1024U);
+    int least_pri = 0;
+    int greatest_pri = 0;
     cuda_check(
-        cudaStreamCreateWithFlags(&own_stream_, cudaStreamNonBlocking),
+        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+        "GraphedMinibatchTrainer stream priority range"
+    );
+    (void)least_pri;
+    cuda_check(
+        cudaStreamCreateWithPriority(&own_stream_, cudaStreamNonBlocking, greatest_pri),
         "GraphedMinibatchTrainer stream create"
     );
 }
 
 GraphedMinibatchTrainer::~GraphedMinibatchTrainer() {
     destroy_graphs();
+    if (h_pinned_ != nullptr) {
+        (void)cudaFreeHost(h_pinned_);
+        h_pinned_ = nullptr;
+    }
     if (d_perm_ != nullptr) {
         (void)cudaFree(d_perm_);
         d_perm_ = nullptr;
@@ -222,13 +323,18 @@ GraphedMinibatchTrainer::~GraphedMinibatchTrainer() {
 
 void GraphedMinibatchTrainer::destroy_slot(int slot_idx) noexcept {
     auto& slot = graph_slots_[static_cast<std::size_t>(slot_idx)];
-    for (int t = 0; t < kTiers; ++t) {
-        if (slot.graphs[static_cast<std::size_t>(t)] != nullptr) {
-            (void)cudaGraphExecDestroy(slot.graphs[static_cast<std::size_t>(t)]);
-            slot.graphs[static_cast<std::size_t>(t)] = nullptr;
+    auto destroy_exec = [](cudaGraphExec_t& e) noexcept {
+        if (e != nullptr) {
+            (void)cudaGraphExecDestroy(e);
+            e = nullptr;
         }
+    };
+    for (int t = 0; t < kTiers; ++t) {
+        destroy_exec(slot.graphs[static_cast<std::size_t>(t)]);
+        destroy_exec(slot.acc_graphs[static_cast<std::size_t>(t)]);
     }
-    slot.cap_archive = nullptr;
+    destroy_exec(slot.opt_graph);
+    slot.cap_arch = kernels::ArchiveGatherSrc{};
 }
 
 void GraphedMinibatchTrainer::destroy_graphs() noexcept {
@@ -237,6 +343,10 @@ void GraphedMinibatchTrainer::destroy_graphs() noexcept {
     }
     next_evict_slot_ = 0;
     cap_params_ = nullptr;
+    cap_optim_grad_ = nullptr;
+    cap_optim_m_ = nullptr;
+    cap_optim_v_ = nullptr;
+    cap_trainer_ = nullptr;
     cap_perm_ = nullptr;
 }
 
@@ -283,7 +393,8 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
 
     const bool use_tiers = (h_legal_count != nullptr && tier_caps_[0] < cand_cap_);
     const bool bc_no_critic = !ppo_cfg.run_critic();
-    if (num_full_mb > 0) {
+    const bool has_work = (num_full_mb > 0) || (tail_n > 0);
+    if (has_work) {
         trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[2], stream, bc_no_critic);
         if (use_tiers) {
             trainer.prepare_bf16(cfg_, batch_size_, tier_caps_[0], stream, bc_no_critic);
@@ -293,10 +404,62 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         }
     }
 
+    const int ga = std::max(opt_cfg.grad_accum, 1);
     const bool has_adv = (archive.adv != nullptr);
-    const bool has_aw = (archive.actor_weight != nullptr);
-    const bool has_cw = (archive.critic_weight != nullptr);
-    auto capture_tier = [&](int tier_cands) -> cudaGraphExec_t {
+    const bool run_fp8 = trainer.use_fp8() && ((cfg_.width % 16) == 0) &&
+        ((batch_size_ % 16) == 0) && ((cfg_.ff % 16) == 0);
+    const bool run_qkv_fp8 = detail::should_use_qkv_fp8(cfg_, run_fp8);
+    const bool run_mxfp8_fused = run_qkv_fp8 && (cfg_.heads == 4) && (cfg_.head_dim() == 32) &&
+        !cfg_.gated_attn && (cfg_.width == 128) && (cfg_.ff > 0) && ((cfg_.ff % 128) == 0) &&
+        !cfg_.attn_res && kernels::mxfp8_fused_gemm_available();
+    const bool overwrite_enc_dw = !ppo_cfg.critic_only && !run_mxfp8_fused && (cfg_.depth > 0);
+    const bool defer_scorer_unpack = (ga > 1) && !ppo_cfg.critic_only && (cfg_.width != 128);
+
+    auto run_opt_step = [&]() {
+        trainer.step_optimizer_bf16(
+            params,
+            optim,
+            opt_cfg,
+            stream,
+            ppo_cfg.critic_only,
+            0.0f,
+            d_opt_dyn_,
+            d_epoch_grad_stats_
+        );
+    };
+    auto capture_tier = [&](int tier_cands, bool zero_grads, bool with_opt) -> cudaGraphExec_t {
+        struct WsCaptureGuard {
+            PolicyTrainWorkspace& ws;
+
+            WsCaptureGuard(
+                PolicyTrainWorkspace& w,
+                CublasLtContext* aux,
+                bool overwrite_c0,
+                bool defer_unpack,
+                bool acc_shared
+            )
+                : ws(w) {
+                ws.cublas_aux_ptr = aux;
+                ws.overwrite_enc_dw_on_c0 = overwrite_c0;
+                detail::set_defer_scorer_unpack_for_capture(defer_unpack, acc_shared);
+            }
+
+            ~WsCaptureGuard() {
+                ws.cublas_aux_ptr = nullptr;
+                ws.overwrite_enc_dw_on_c0 = false;
+                detail::set_defer_scorer_unpack_for_capture(false, false);
+            }
+
+            WsCaptureGuard(const WsCaptureGuard&) = delete;
+            WsCaptureGuard& operator=(const WsCaptureGuard&) = delete;
+        } ws_guard(
+            ws_,
+            &trainer.cublas_aux(),
+            zero_grads && overwrite_enc_dw,
+            defer_scorer_unpack,
+            defer_scorer_unpack && !zero_grads
+        );
+
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         cuda_check(
@@ -310,8 +473,18 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             batch_size_,
             tier_cands,
             stream,
-            d_mb_cursor_
+            d_mb_cursor_,
+            d_total_decisions_
         );
+        if (zero_grads) {
+            if (ppo_cfg.critic_only) {
+                optim.zero_grads_range_async(params.critic_param_offset(), stream);
+            } else if (overwrite_enc_dw) {
+                optim.zero_non_enc_dw_grads_async(params, stream);
+            } else {
+                optim.zero_grads_async(stream);
+            }
+        }
         trainer.forward_backward_bf16(
             params,
             optim,
@@ -329,8 +502,9 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             ppo_cfg,
             stream,
             has_adv ? mb_dst_.adv : nullptr,
-            has_aw ? mb_dst_.actor_weight : nullptr,
-            has_cw ? mb_dst_.critic_weight : nullptr
+            mb_dst_.actor_weight,
+            mb_dst_.critic_weight,
+            false
         );
         kernels::launch_accum_epoch_metrics(
             ws_.d_metrics6,
@@ -338,240 +512,316 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             d_epoch_metrics6_,
             d_epoch_actor_rows_,
             stream,
-            d_mb_cursor_
+            d_mb_cursor_,
+            d_epoch_first_mb_
         );
-        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream, ppo_cfg.critic_only);
+        if (with_opt) {
+            run_opt_step();
+        }
         cuda_check(cudaStreamEndCapture(stream, &graph), "train_graph end capture");
         detail::apply_l2_persist_window(graph, ws_.l2_persist_base, ws_.l2_persist_bytes);
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "train_graph instantiate");
         (void)cudaGraphDestroy(graph);
         return exec;
     };
+    auto capture_opt = [&]() -> cudaGraphExec_t {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cuda_check(
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            "opt_graph begin capture"
+        );
+        if (defer_scorer_unpack) {
+            detail::finalize_scorer_shared_grads(params, optim, ws_, stream);
+        }
+        run_opt_step();
+        cuda_check(cudaStreamEndCapture(stream, &graph), "opt_graph end capture");
+        cuda_check(cudaGraphInstantiate(&exec, graph, 0), "opt_graph instantiate");
+        (void)cudaGraphDestroy(graph);
+        return exec;
+    };
 
-    if (cap_params_ != params.bf16_base() || cap_perm_ != d_perm_ || cap_lr_ != opt_cfg.lr ||
-        cap_min_lr_ != opt_cfg.min_lr || cap_warmup_ != opt_cfg.warmup_steps ||
-        cap_total_steps_ != opt_cfg.total_steps || cap_bc_ != ppo_cfg.bc_mode ||
-        cap_run_critic_ != ppo_cfg.run_critic() || cap_critic_only_ != ppo_cfg.critic_only ||
-        cap_chord_ != ppo_cfg.chord_parabolic || cap_fp8_ != trainer.use_fp8() ||
-        cap_has_adv_ != has_adv || cap_has_aw_ != has_aw || cap_has_cw_ != has_cw ||
-        cap_lambda_ != ppo_cfg.ppo_lambda) {
+    const float eff_lambda = (ppo_cfg.bc_mode || has_adv) ? 0.0F : ppo_cfg.ppo_lambda;
+    if (cap_params_ != params.bf16_base() || cap_optim_grad_ != optim.grad_base() ||
+        cap_optim_m_ != optim.m_base() || cap_optim_v_ != optim.v_base() ||
+        cap_trainer_ != &trainer || cap_perm_ != d_perm_ || cap_fp8_ != trainer.use_fp8()) {
         destroy_graphs();
         cap_params_ = params.bf16_base();
+        cap_optim_grad_ = optim.grad_base();
+        cap_optim_m_ = optim.m_base();
+        cap_optim_v_ = optim.v_base();
+        cap_trainer_ = &trainer;
         cap_perm_ = d_perm_;
-        cap_lr_ = opt_cfg.lr;
-        cap_min_lr_ = opt_cfg.min_lr;
-        cap_warmup_ = opt_cfg.warmup_steps;
-        cap_total_steps_ = opt_cfg.total_steps;
-        cap_bc_ = ppo_cfg.bc_mode;
-        cap_run_critic_ = ppo_cfg.run_critic();
-        cap_critic_only_ = ppo_cfg.critic_only;
-        cap_chord_ = ppo_cfg.chord_parabolic;
         cap_fp8_ = trainer.use_fp8();
-        cap_has_adv_ = has_adv;
-        cap_has_aw_ = has_aw;
-        cap_has_cw_ = has_cw;
-        cap_lambda_ = ppo_cfg.ppo_lambda;
     }
 
     int slot_idx = -1;
     const void* arch_tok_base = archive.token_base();
-    if (num_full_mb > 0) {
+    if (has_work) {
+        int free_slot = -1;
         for (int s = 0; s < kArchiveSlots; ++s) {
-            if (graph_slots_[static_cast<std::size_t>(s)].cap_archive == arch_tok_base) {
+            const void* tok = graph_slots_[static_cast<std::size_t>(s)].cap_arch.token_base();
+            if (tok == arch_tok_base) {
                 slot_idx = s;
                 break;
             }
+            if (tok == nullptr && free_slot < 0) {
+                free_slot = s;
+            }
         }
         if (slot_idx < 0) {
-            for (int s = 0; s < kArchiveSlots; ++s) {
-                if (graph_slots_[static_cast<std::size_t>(s)].cap_archive == nullptr) {
-                    slot_idx = s;
-                    break;
-                }
-            }
-            if (slot_idx < 0) {
-                slot_idx = next_evict_slot_;
+            slot_idx = (free_slot >= 0) ? free_slot : next_evict_slot_;
+            if (free_slot < 0) {
                 next_evict_slot_ = (next_evict_slot_ + 1) % kArchiveSlots;
             }
         }
         auto& slot = graph_slots_[static_cast<std::size_t>(slot_idx)];
-        if (slot.cap_archive != arch_tok_base || slot.graphs[2] == nullptr ||
-            (use_tiers && slot.graphs[0] == nullptr)) {
+        const bool need_acc = (ga > 1);
+        const bool slot_cfg_changed = !archive_ptrs_equal(slot.cap_arch, archive) ||
+            (slot.cap_warmup != opt_cfg.warmup_steps) ||
+            (slot.cap_total_steps != opt_cfg.total_steps) || (slot.cap_grad_accum != ga) ||
+            (slot.cap_bc != ppo_cfg.bc_mode) || (slot.cap_run_critic != ppo_cfg.run_critic()) ||
+            (slot.cap_critic_only != ppo_cfg.critic_only) ||
+            (slot.cap_chord != ppo_cfg.chord_parabolic) || (slot.cap_has_adv != has_adv) ||
+            (slot.cap_lambda != eff_lambda) || (slot.cap_clip != ppo_cfg.clip) ||
+            (slot.cap_value_coef != ppo_cfg.value_coef) ||
+            (slot.cap_entropy_coef != ppo_cfg.entropy_coef) || (slot.cap_beta1 != opt_cfg.beta1) ||
+            (slot.cap_beta2 != opt_cfg.beta2) || (slot.cap_eps != opt_cfg.eps) ||
+            (slot.cap_weight_decay != opt_cfg.weight_decay) ||
+            (slot.cap_max_grad_norm != opt_cfg.max_grad_norm);
+        if (slot_cfg_changed || slot.graphs[2] == nullptr ||
+            (use_tiers && slot.graphs[0] == nullptr) ||
+            (need_acc && (slot.acc_graphs[2] == nullptr || slot.opt_graph == nullptr))) {
             destroy_slot(slot_idx);
-            slot.graphs[2] = capture_tier(tier_caps_[2]);
+            auto cap_slot = [&](int t) {
+                const auto tu = static_cast<std::size_t>(t);
+                slot.graphs[tu] = capture_tier(tier_caps_[tu], true, !need_acc);
+                if (need_acc) {
+                    slot.acc_graphs[tu] = capture_tier(tier_caps_[tu], false, false);
+                }
+            };
+            cap_slot(2);
             if (use_tiers) {
-                slot.graphs[0] = capture_tier(tier_caps_[0]);
+                cap_slot(0);
                 if (tier_caps_[1] != tier_caps_[0] && tier_caps_[1] != tier_caps_[2]) {
-                    slot.graphs[1] = capture_tier(tier_caps_[1]);
+                    cap_slot(1);
                 }
             }
-            slot.cap_archive = arch_tok_base;
+            if (need_acc) {
+                slot.opt_graph = capture_opt();
+            }
+            slot.cap_arch = archive;
+            slot.cap_warmup = opt_cfg.warmup_steps;
+            slot.cap_total_steps = opt_cfg.total_steps;
+            slot.cap_grad_accum = ga;
+            slot.cap_bc = ppo_cfg.bc_mode;
+            slot.cap_run_critic = ppo_cfg.run_critic();
+            slot.cap_critic_only = ppo_cfg.critic_only;
+            slot.cap_chord = ppo_cfg.chord_parabolic;
+            slot.cap_has_adv = has_adv;
+            slot.cap_lambda = eff_lambda;
+            slot.cap_clip = ppo_cfg.clip;
+            slot.cap_value_coef = ppo_cfg.value_coef;
+            slot.cap_entropy_coef = ppo_cfg.entropy_coef;
+            slot.cap_beta1 = opt_cfg.beta1;
+            slot.cap_beta2 = opt_cfg.beta2;
+            slot.cap_eps = opt_cfg.eps;
+            slot.cap_weight_decay = opt_cfg.weight_decay;
+            slot.cap_max_grad_norm = opt_cfg.max_grad_norm;
         }
     }
 
-    // Start the permutation upload and the counter resets asynchronously, then
-    // build the CPU tier schedule while the host-to-device copy is still running.
+    // Start the permutation upload, dynamic opt scalars, and counter resets
+    // asynchronously, then build the CPU tier schedule while H2D runs.
     const std::size_t perm_bytes = static_cast<std::size_t>(upload_n) * sizeof(std::uint32_t);
     cuda_check(
         cudaMemcpyAsync(d_perm_, h_perm, perm_bytes, cudaMemcpyHostToDevice, stream),
         "epoch perm H2D"
     );
-    cuda_check(cudaMemsetAsync(d_mb_cursor_, 0, sizeof(std::uint32_t), stream), "zero mb cursor");
+    const float full_gs = 1.0f / static_cast<float>(ga);
+    h_pinned_->opt_dyn_full[0] = opt_cfg.lr;
+    h_pinned_->opt_dyn_full[1] = opt_cfg.min_lr;
+    h_pinned_->opt_dyn_full[2] = full_gs;
+    h_pinned_->total_decisions = static_cast<std::uint32_t>(upload_n);
+    static_assert(
+        offsetof(EpochPinnedHost, total_decisions) ==
+        offsetof(EpochPinnedHost, opt_dyn_full) + 3U * sizeof(float)
+    );
+    cuda_check(
+        cudaMemcpyAsync(
+            d_opt_dyn_,
+            h_pinned_->opt_dyn_full,
+            4U * sizeof(float),
+            cudaMemcpyHostToDevice,
+            stream
+        ),
+        "epoch opt_dyn H2D"
+    );
+    cuda_check(
+        cudaMemsetAsync(d_epoch_zero_base_, 0, epoch_zero_bytes_, stream),
+        "zero epoch counters"
+    );
     optim.reset_epoch_nonfinite_async(stream);
-    cuda_check(
-        cudaMemsetAsync(d_epoch_metrics6_, 0, 6U * sizeof(float), stream),
-        "zero epoch metrics6"
-    );
-    cuda_check(
-        cudaMemsetAsync(d_epoch_actor_rows_, 0, sizeof(std::uint64_t), stream),
-        "zero epoch actor_rows"
-    );
 
-    const auto& active_graphs =
-        graph_slots_[static_cast<std::size_t>(std::max(slot_idx, 0))].graphs;
+    const auto& active_slot = graph_slots_[static_cast<std::size_t>(std::max(slot_idx, 0))];
+    auto pick_tier = [&](int sum_c) -> std::uint8_t {
+        if (sum_c <= tier_caps_[0]) {
+            return 0U;
+        }
+        if (sum_c <= tier_caps_[1]) {
+            return (active_slot.graphs[1] != nullptr) ? 1U : 2U;
+        }
+        return 2U;
+    };
+    auto tier_for_range = [&](std::size_t base, int count) -> std::uint8_t {
+        int sum_c = 0;
+        for (int i = 0; i < count; ++i) {
+            sum_c += static_cast<int>(h_legal_count[h_perm[base + static_cast<std::size_t>(i)]]);
+        }
+        return pick_tier(sum_c);
+    };
     std::vector<std::uint8_t> mb_tier(static_cast<std::size_t>(num_full_mb), 2U);
     if (use_tiers) {
         for (int mb = 0; mb < num_full_mb; ++mb) {
-            int sum_c = 0;
             const std::size_t base =
                 static_cast<std::size_t>(mb) * static_cast<std::size_t>(batch_size_);
-            for (int i = 0; i < batch_size_; ++i) {
-                sum_c +=
-                    static_cast<int>(h_legal_count[h_perm[base + static_cast<std::size_t>(i)]]);
-            }
-            if (sum_c <= tier_caps_[0]) {
-                mb_tier[static_cast<std::size_t>(mb)] = 0U;
-            } else if (sum_c <= tier_caps_[1]) {
-                mb_tier[static_cast<std::size_t>(mb)] = (active_graphs[1] != nullptr) ? 1U : 2U;
-            } else {
-                mb_tier[static_cast<std::size_t>(mb)] = 2U;
-            }
+            mb_tier[static_cast<std::size_t>(mb)] = tier_for_range(base, batch_size_);
+        }
+    }
+
+    if (ws_.l2_persist_base != nullptr && ws_.l2_persist_bytes > 0U) {
+        int dev = 0;
+        int persist_max = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev) ==
+                cudaSuccess &&
+            persist_max > 0) {
+            const std::size_t lim =
+                std::min(ws_.l2_persist_bytes, static_cast<std::size_t>(persist_max) / 2U);
+            (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, lim);
         }
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    int opt_steps = (ga == 1) ? num_full_mb : (num_full_mb / ga);
+    int pending_micros = (ga == 1) ? 0 : (num_full_mb % ga);
+    float last_step_grad_scale = full_gs;
     for (int mb = 0; mb < num_full_mb; ++mb) {
-        cudaGraphExec_t exec = active_graphs[mb_tier[static_cast<std::size_t>(mb)]];
+        const auto tier = mb_tier[static_cast<std::size_t>(mb)];
+        const int micro = (ga == 1) ? 0 : (mb % ga);
+        cudaGraphExec_t exec =
+            (micro == 0) ? active_slot.graphs[tier] : active_slot.acc_graphs[tier];
         cuda_check(cudaGraphLaunch(exec, stream), "launch train_graph");
-    }
-
-    int total_mb = num_full_mb;
-    if (tail_n > 0) {
-        int tail_cands = cand_cap_;
-        if (h_legal_count != nullptr) {
-            int sum_c = 0;
-            const std::size_t base =
-                static_cast<std::size_t>(num_full_mb) * static_cast<std::size_t>(batch_size_);
-            for (int i = 0; i < tail_n; ++i) {
-                sum_c +=
-                    static_cast<int>(h_legal_count[h_perm[base + static_cast<std::size_t>(i)]]);
-            }
-            tail_cands = std::min(cand_cap_, std::max(sum_c, 1));
+        if (ga > 1 && micro == ga - 1) {
+            cuda_check(cudaGraphLaunch(active_slot.opt_graph, stream), "launch opt_graph");
         }
-        const std::uint32_t* d_tail_idx =
-            d_perm_ + static_cast<std::size_t>(num_full_mb) * static_cast<std::size_t>(batch_size_);
-
-        struct FastProbeGuard {
-            CublasLtContext& ctx;
-
-            explicit FastProbeGuard(CublasLtContext& c) noexcept : ctx(c) {
-                ctx.set_fast_probe(true);
-            }
-
-            ~FastProbeGuard() {
-                ctx.set_fast_probe(false);
-            }
-
-            FastProbeGuard(const FastProbeGuard&) = delete;
-            FastProbeGuard& operator=(const FastProbeGuard&) = delete;
-            FastProbeGuard(FastProbeGuard&&) = delete;
-            FastProbeGuard& operator=(FastProbeGuard&&) = delete;
-        } fast_guard(trainer.cublas());
-
-        kernels::launch_gather_minibatch_bf16(
-            archive,
-            d_tail_idx,
-            mb_dst_,
-            tail_n,
-            tail_cands,
-            stream
-        );
-        trainer.forward_backward_bf16(
-            params,
-            optim,
-            ws_,
-            reinterpret_cast<const __nv_bfloat16*>(mb_dst_.tokens),
-            mb_dst_.desc_i8,
-            mb_dst_.offsets,
-            mb_dst_.legal_count,
-            mb_dst_.chosen_idx,
-            mb_dst_.target,
-            mb_dst_.old_logp,
-            mb_dst_.old_value,
-            tail_n,
-            tail_cands,
-            ppo_cfg,
-            stream,
-            has_adv ? mb_dst_.adv : nullptr,
-            has_aw ? mb_dst_.actor_weight : nullptr,
-            has_cw ? mb_dst_.critic_weight : nullptr
-        );
-        kernels::launch_accum_epoch_metrics(
-            ws_.d_metrics6,
-            ws_.d_actor_rows,
-            d_epoch_metrics6_,
-            d_epoch_actor_rows_,
-            stream,
-            d_mb_cursor_
-        );
-        trainer.step_optimizer_bf16(params, optim, opt_cfg, stream, ppo_cfg.critic_only);
-        ++total_mb;
     }
 
-    float h_m[6]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    std::uint64_t h_actor_rows = 0U;
-    std::uint32_t h_nonfinite = 0U;
-    cuda_check(
-        cudaMemcpyAsync(h_m, d_epoch_metrics6_, sizeof(h_m), cudaMemcpyDeviceToHost, stream),
-        "download epoch metrics6"
+    auto upload_tail_dyn = [&](float gs, const char* label) {
+        h_pinned_->opt_dyn_tail[0] = opt_cfg.lr;
+        h_pinned_->opt_dyn_tail[1] = opt_cfg.min_lr;
+        h_pinned_->opt_dyn_tail[2] = gs;
+        cuda_check(
+            cudaMemcpyAsync(
+                d_opt_dyn_,
+                h_pinned_->opt_dyn_tail,
+                3U * sizeof(float),
+                cudaMemcpyHostToDevice,
+                stream
+            ),
+            label
+        );
+    };
+    if (tail_n > 0) {
+        const std::size_t tail_base =
+            static_cast<std::size_t>(num_full_mb) * static_cast<std::size_t>(batch_size_);
+        const std::uint8_t tail_tier = use_tiers ? tier_for_range(tail_base, tail_n) : 2U;
+        const float eff_micros = static_cast<float>(pending_micros) +
+            static_cast<float>(tail_n) / static_cast<float>(batch_size_);
+        const float tail_gs = 1.0f / eff_micros;
+        if (ga == 1) {
+            upload_tail_dyn(tail_gs, "tail opt_dyn H2D");
+            cuda_check(cudaGraphLaunch(active_slot.graphs[tail_tier], stream), "launch tail_graph");
+        } else {
+            cudaGraphExec_t tail_exec = (pending_micros == 0) ? active_slot.graphs[tail_tier]
+                                                              : active_slot.acc_graphs[tail_tier];
+            cuda_check(cudaGraphLaunch(tail_exec, stream), "launch tail_graph");
+            upload_tail_dyn(tail_gs, "tail opt_dyn H2D");
+            cuda_check(cudaGraphLaunch(active_slot.opt_graph, stream), "launch tail opt_graph");
+        }
+        last_step_grad_scale = tail_gs;
+        pending_micros = 0;
+        ++opt_steps;
+    } else if (pending_micros > 0) {
+        const float rem_gs = 1.0f / static_cast<float>(pending_micros);
+        upload_tail_dyn(rem_gs, "rem opt_dyn H2D");
+        cuda_check(cudaGraphLaunch(active_slot.opt_graph, stream), "launch rem opt_graph");
+        last_step_grad_scale = rem_gs;
+        pending_micros = 0;
+        ++opt_steps;
+    }
+
+    pack_epoch_summary_kernel<<<1U, 1U, 0, stream>>>(
+        d_epoch_metrics6_,
+        d_epoch_grad_stats_,
+        d_epoch_first_mb_,
+        optim.d_sum_sq(),
+        optim.d_epoch_nonfinite(),
+        optim.d_step_t(),
+        d_epoch_actor_rows_,
+        d_epoch_summary_->metrics6,
+        d_epoch_summary_->grad_stats7,
+        d_epoch_summary_->first_mb_kl2,
+        &d_epoch_summary_->last_sum_sq,
+        &d_epoch_summary_->nonfinite,
+        &d_epoch_summary_->opt_step,
+        &d_epoch_summary_->actor_rows
     );
     cuda_check(
         cudaMemcpyAsync(
-            &h_actor_rows,
-            d_epoch_actor_rows_,
-            sizeof(h_actor_rows),
+            &h_pinned_->summary,
+            d_epoch_summary_,
+            sizeof(EpochSummaryBuf),
             cudaMemcpyDeviceToHost,
             stream
         ),
-        "download epoch actor_rows"
-    );
-    cuda_check(
-        cudaMemcpyAsync(
-            &h_nonfinite,
-            optim.d_epoch_nonfinite(),
-            sizeof(h_nonfinite),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "download epoch nonfinite"
+        "download epoch summary"
     );
     cuda_check(cudaStreamSynchronize(stream), "epoch sync");
+    detail::reset_l2_persist();
     const auto t1 = std::chrono::steady_clock::now();
 
+    const EpochSummaryBuf& s = h_pinned_->summary;
     EpochStats st{};
-    st.minibatches = total_mb;
+    st.minibatches = opt_steps;
     st.decisions_processed = static_cast<std::uint64_t>(upload_n);
-    st.trainable_decisions = h_actor_rows;
-    st.nonfinite_skips = h_nonfinite;
-    if (h_actor_rows > 0U) {
-        const double inv_a = 1.0 / static_cast<double>(h_actor_rows);
-        st.policy_loss = static_cast<double>(h_m[1]) * inv_a;
-        st.entropy = static_cast<double>(h_m[2]) * inv_a;
-        st.approx_kl = static_cast<double>(h_m[4]) * inv_a;
-        st.clip_fraction = static_cast<double>(h_m[5]) * inv_a;
+    st.trainable_decisions = s.actor_rows;
+    st.nonfinite_skips = s.nonfinite;
+    st.last_grad_norm = std::sqrt(std::max(0.0f, s.last_sum_sq)) * last_step_grad_scale;
+    const double gn_steps = static_cast<double>(s.grad_stats7[3]);
+    if (gn_steps > 0.0) {
+        st.grad_norm_mean = static_cast<double>(s.grad_stats7[0]) / gn_steps;
+        st.grad_norm_max = static_cast<double>(s.grad_stats7[1]);
+        st.grad_clip_frac = static_cast<double>(s.grad_stats7[2]) / gn_steps;
+        st.grad_norm_enc_mean = static_cast<double>(s.grad_stats7[4]) / gn_steps;
+        st.grad_norm_actor_mean = static_cast<double>(s.grad_stats7[5]) / gn_steps;
+        st.grad_norm_critic_mean = static_cast<double>(s.grad_stats7[6]) / gn_steps;
+    }
+    if (s.first_mb_kl2[1] > 0.0f) {
+        st.first_mb_kl =
+            static_cast<double>(s.first_mb_kl2[0]) / static_cast<double>(s.first_mb_kl2[1]);
+    }
+    st.opt_step = s.opt_step;
+    if (s.actor_rows > 0U) {
+        const double inv_a = 1.0 / static_cast<double>(s.actor_rows);
+        st.policy_loss = static_cast<double>(s.metrics6[1]) * inv_a;
+        st.entropy = static_cast<double>(s.metrics6[2]) * inv_a;
+        st.approx_kl = static_cast<double>(s.metrics6[4]) * inv_a;
+        st.clip_fraction = static_cast<double>(s.metrics6[5]) * inv_a;
     }
     if (st.decisions_processed > 0U) {
-        st.value_loss = static_cast<double>(h_m[3]) / static_cast<double>(st.decisions_processed);
+        st.value_loss =
+            static_cast<double>(s.metrics6[3]) / static_cast<double>(st.decisions_processed);
     }
     st.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     st.dec_per_sec = static_cast<double>(st.decisions_processed) / (st.elapsed_ms * 1e-3);

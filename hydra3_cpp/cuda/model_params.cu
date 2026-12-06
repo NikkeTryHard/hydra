@@ -11,9 +11,26 @@
 #include <type_traits>
 #include <vector>
 
+#include "detail/trainer_internal.hpp"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 #include "hydra3/model.hpp"
 
 namespace hydra3 {
+
+namespace detail {
+
+bool should_use_qkv_fp8(const ModelConfig& cfg, bool run_fp8) noexcept {
+    if (!run_fp8) {
+        return false;
+    }
+    if (!cfg.gated_attn && cfg.heads == 4 && cfg.head_dim() == 32) {
+        return true;
+    }
+    return cfg.heads == 8 && cfg.head_dim() == 64 && (!cfg.gated_attn || cfg.attn_res) &&
+        kernels::sm120a_ffn_fused_available();
+}
+
+}  // namespace detail
 
 // Policy parameters.
 
@@ -150,7 +167,7 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
     const auto pf = reserve_packed(float{});
 
     const std::size_t L = static_cast<std::size_t>(cfg_.depth);
-    if (4U * L + 5U > static_cast<std::size_t>(kernels::Fp8WeightBatch::kMaxMats)) {
+    if (4U * L + 1U > static_cast<std::size_t>(kernels::Fp8WeightBatch::kMaxMats)) {
         throw std::runtime_error("Model depth exceeds Fp8WeightBatch capacity");
     }
 
@@ -405,7 +422,8 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
         ArenaPlanner p;
         struct Offs {
             std::size_t xa, xb, ln, qkv, ao, h1, enc, ti, si, gi, ta, sp, gt, dh, dlh, po, pro, fln,
-                fh1, fo, sln, sh1, cln, ch1, res_acc, fp8a, fp8sc, fp8isc, fp8am, fp8hist, fp8cur;
+                fh1, fo, sln, sh1, cln, ch1, res_acc, fp8a, fp8sc, fp8isc, fp8am, fp8hist, fp8cur,
+                fp8cam;
             std::array<std::size_t, 5> res_sum;
         };
         Offs o{};
@@ -456,6 +474,7 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
                 64U
             );
             o.fp8cur = p.reserve<std::uint32_t>(1U, 64U);
+            o.fp8cam = p.reserve<float>(1U, 64U);
         }
         arena.allocate(p.total_bytes(256U));
         arena.zero_async(nullptr);
@@ -499,12 +518,13 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
     fp8_scales.amax_cur = bf16_arena_.at<std::uint32_t>(bo.fp8am);
     fp8_scales.amax_hist = bf16_arena_.at<float>(bo.fp8hist);
     fp8_scales.hist_cursor = bf16_arena_.at<std::uint32_t>(bo.fp8cur);
+    fp8_chunk_amax = bf16_arena_.at<float>(bo.fp8cam);
     fp8_scales.num_e4m3 = 5 * cfg.depth + 5;
     fp8_scales.total_slots = 5 * cfg.depth + 5;
     kernels::launch_fp8_init_delayed_scales(fp8_scales, nullptr);
     l2_persist_base = x_a;
-    // Pin x_a + fp8_a (~14.6 MiB at B=1024), preserving >33 MiB of normal L2 for
-    // qkv, weights, and scorer intermediates.
+    // Pin x_a + fp8_a (~14.6 MiB at B=1024), preserving >33 MiB of normal L2
+    // for qkv, weights, and scorer intermediates.
     l2_persist_bytes = bo.qkv - bo.xa;
 
     if (enable_fp32) {
@@ -551,7 +571,7 @@ void PolicyRunner::prepare_bf16(
     const int W = cfg.width;
     const int F = cfg.ff;
     const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
-    const int enc_chunks = (!run_fp8 && batch >= 768 && (batch % 32) == 0) ? 2 : 1;
+    const int enc_chunks = detail::encoder_chunk_count(cfg, batch, run_fp8, false);
     const int bs_enc = (batch / enc_chunks) * kTokenCount;
     const int tile_cols = (cfg.scorer == ScorerKind::Edit) ? (3 * W) : (2 * W);
     auto prep = [&](int m, int n, int k, GemmEpilogue ep) {
@@ -576,24 +596,48 @@ void PolicyRunner::prepare_bf16(
         const bool run_mxfp8_fused = (W == 128) && (F > 0) && ((F % 128) == 0) &&
             (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn && !cfg.attn_res &&
             kernels::mxfp8_fused_gemm_available();
+        const bool run_qkv_fp8 = detail::should_use_qkv_fp8(cfg, run_fp8);
         if (run_mxfp8_fused) {
             kernels::prepare_mxfp8_gemm_kernels();
         } else {
-            prep_fp8(bs_enc, 3 * W, W, GemmEpilogue::Default);
+            if (run_qkv_fp8) {
+                cublas_.prepare(
+                    GemmKey{
+                        bs_enc,
+                        3 * W,
+                        W,
+                        GemmDtype::FP8_E4M3_E4M3,
+                        false,
+                        true,
+                        GemmEpilogue::Bias,
+                        false
+                    },
+                    stream
+                );
+            } else {
+                prep_fp8(bs_enc, 3 * W, W, GemmEpilogue::Default);
+            }
+            if (cfg.attn_res) {
+                prep_fp8(bs_enc, W, W, GemmEpilogue::Bias);
+            }
             prep_fp8(bs_enc, W, W, GemmEpilogue::Default);
-            cublas_.prepare(
-                GemmKey{
-                    bs_enc,
-                    F,
-                    W,
-                    GemmDtype::FP8_E4M3_E4M3,
-                    false,
-                    true,
-                    GemmEpilogue::GeluBias,
-                    false
-                },
-                stream
-            );
+            if (kernels::sm120a_ffn_fused_supported(bs_enc, W, F)) {
+                kernels::prepare_mxfp8_ffn_sm120a_kernels();
+            } else {
+                cublas_.prepare(
+                    GemmKey{
+                        bs_enc,
+                        F,
+                        W,
+                        GemmDtype::FP8_E4M3_E4M3,
+                        false,
+                        true,
+                        GemmEpilogue::GeluBias,
+                        false
+                    },
+                    stream
+                );
+            }
         }
         if (!(run_mxfp8_fused && F == 384)) {
             prep_fp8(bs_enc, W, F, GemmEpilogue::Default);  // ff.2 (bias fused into add_ln_fwd)

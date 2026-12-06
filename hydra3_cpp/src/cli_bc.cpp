@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -35,132 +36,6 @@
 namespace hydra3::cli {
 
 namespace {
-
-struct BcOptions {
-    std::filesystem::path source_path;
-    std::filesystem::path init_path;
-    std::filesystem::path out_path;
-    std::filesystem::path best_out_path;
-    std::filesystem::path manifest_path;
-    std::string dirs_csv;
-    std::string val_dirs_csv;
-    std::uint64_t seed = 1ULL;
-    std::size_t chunk_decisions = 65536U;
-    std::size_t num_workers = 0U;
-    std::size_t start_game = 0U;
-    std::size_t start_decision = 0U;
-    std::size_t val_games = 0U;
-    std::size_t val_decisions = 0U;
-    std::size_t eval_every_chunks = 0U;
-    std::size_t save_every_chunks = 0U;
-    std::size_t max_chunks = 0U;
-    int epochs = 1;
-    int minibatch = 1024;
-    float lr = 3e-4F;
-    float min_lr = 0.0F;
-    float value_coef = 0.5F;
-    std::uint32_t warmup_steps = 0U;
-    std::uint32_t total_steps = 0U;
-    bool tenhou_00a9_only = false;
-    bool use_fp8 = false;
-    bool telemetry = false;
-    bool verbose = false;
-};
-
-BcOptions parse_bc_options(const std::vector<std::string>& args) {
-    BcOptions opt{};
-    for (std::size_t i = 1U; i < args.size(); ++i) {
-        const std::string_view a = args[i];
-        if (a == "--epochs") {
-            opt.epochs = parse_pos_int(require_arg(args, i, "--epochs"), "--epochs");
-        } else if (a == "--minibatch") {
-            opt.minibatch = parse_pos_int(require_arg(args, i, "--minibatch"), "--minibatch");
-        } else if (a == "--lr") {
-            opt.lr = parse_pos_float(require_arg(args, i, "--lr"), "--lr");
-        } else if (a == "--min-lr") {
-            opt.min_lr = parse_nonneg_float(require_arg(args, i, "--min-lr"), "--min-lr");
-        } else if (a == "--warmup-steps") {
-            opt.warmup_steps = static_cast<std::uint32_t>(
-                parse_u64(require_arg(args, i, "--warmup-steps"), "--warmup-steps")
-            );
-        } else if (a == "--total-steps") {
-            opt.total_steps = static_cast<std::uint32_t>(
-                parse_u64(require_arg(args, i, "--total-steps"), "--total-steps")
-            );
-        } else if (a == "--precision") {
-            opt.use_fp8 = parse_precision_fp8(require_arg(args, i, "--precision"));
-        } else if (a == "--seed") {
-            opt.seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
-        } else if (a == "--chunk-decisions") {
-            opt.chunk_decisions = static_cast<std::size_t>(
-                parse_pos_int(require_arg(args, i, "--chunk-decisions"), "--chunk-decisions")
-            );
-        } else if (a == "--workers") {
-            opt.num_workers =
-                static_cast<std::size_t>(parse_u64(require_arg(args, i, "--workers"), "--workers"));
-        } else if (a == "--start-game") {
-            opt.start_game = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--start-game"), "--start-game")
-            );
-        } else if (a == "--start-decision") {
-            opt.start_decision = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--start-decision"), "--start-decision")
-            );
-        } else if (a == "--val-games") {
-            opt.val_games = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--val-games"), "--val-games")
-            );
-        } else if (a == "--val-decisions") {
-            opt.val_decisions = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--val-decisions"), "--val-decisions")
-            );
-        } else if (a == "--eval-every-chunks") {
-            opt.eval_every_chunks = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--eval-every-chunks"), "--eval-every-chunks")
-            );
-        } else if (a == "--save-every-chunks") {
-            opt.save_every_chunks = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--save-every-chunks"), "--save-every-chunks")
-            );
-        } else if (a == "--max-chunks") {
-            opt.max_chunks = static_cast<std::size_t>(
-                parse_u64(require_arg(args, i, "--max-chunks"), "--max-chunks")
-            );
-        } else if (a == "--best-out") {
-            opt.best_out_path = require_arg(args, i, "--best-out");
-        } else if (a == "--manifest") {
-            opt.manifest_path = require_arg(args, i, "--manifest");
-        } else if (a == "--dirs") {
-            opt.dirs_csv = std::string(require_arg(args, i, "--dirs"));
-        } else if (a == "--val-dirs") {
-            opt.val_dirs_csv = std::string(require_arg(args, i, "--val-dirs"));
-        } else if (a == "--tenhou-00a9-only") {
-            opt.tenhou_00a9_only = true;
-        } else if (a == "--value-coef") {
-            opt.value_coef =
-                parse_nonneg_float(require_arg(args, i, "--value-coef"), "--value-coef");
-        } else if (a == "--telemetry") {
-            opt.telemetry = true;
-        } else if (a == "-v" || a == "--verbose") {
-            opt.verbose = true;
-            opt.telemetry = true;
-        } else if (a.starts_with('-')) {
-            throw std::invalid_argument("unknown bc option: " + std::string(a));
-        } else if (opt.source_path.empty()) {
-            opt.source_path = a;
-        } else if (opt.init_path.empty()) {
-            opt.init_path = a;
-        } else if (opt.out_path.empty()) {
-            opt.out_path = a;
-        } else {
-            throw std::invalid_argument("unexpected positional argument: " + std::string(a));
-        }
-    }
-    if (opt.source_path.empty() || opt.init_path.empty() || opt.out_path.empty()) {
-        throw std::invalid_argument("bc requires <source> <init.safetensors> <out.safetensors>");
-    }
-    return opt;
-}
 
 void run_bc_h3corp(
     const BcOptions& opt,
@@ -403,14 +278,17 @@ BcEvalHook make_bc_eval_hook(
     std::uint64_t base_updates,
     std::size_t last_next_game,
     std::size_t last_next_dec,
-    bool force_eval
+    bool force_eval,
+    bool eval_only_now = false
 ) {
     BcEvalHook hook{};
     hook.out_path = opt.out_path;
     hook.best_out_path = opt.best_out_path;
+    hook.snapshot_dir = opt.snapshot_dir;
     hook.val_decisions = opt.val_decisions;
     hook.eval_every_chunks = opt.eval_every_chunks;
     hook.save_every_chunks = opt.save_every_chunks;
+    hook.snapshot_every_chunks = opt.snapshot_every_chunks;
     hook.num_workers = opt.num_workers;
     hook.seed = opt.seed;
     hook.base_updates = base_updates;
@@ -419,6 +297,7 @@ BcEvalHook make_bc_eval_hook(
     hook.minibatch = opt.minibatch;
     hook.has_val_split = has_val_split;
     hook.force_eval = force_eval;
+    hook.eval_only_now = eval_only_now;
     return hook;
 }
 
@@ -521,6 +400,7 @@ void run_bc_mjai_epoch(int ep, BcEpochContext& ctx) {
         std::uint64_t chunk_idx = 0U;
         std::array<bool, 2> h2d_inflight{false, false};
         for (;;) {
+            const auto tc0 = Clock::now();
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] {
@@ -575,14 +455,27 @@ void run_bc_mjai_epoch(int ep, BcEpochContext& ctx) {
                 /*include_tail=*/true
             );
             h2d_inflight[sidx] = false;
+            const auto tc1 = Clock::now();
 
-            stats.sum_ce += st.policy_loss * static_cast<double>(st.trainable_decisions);
-            stats.sum_ent += st.entropy * static_cast<double>(st.trainable_decisions);
-            stats.sum_val += st.value_loss * static_cast<double>(st.decisions_processed);
+            const double ce_chunk = st.policy_loss * static_cast<double>(st.trainable_decisions);
+            const double ent_chunk = st.entropy * static_cast<double>(st.trainable_decisions);
+            const double val_chunk = st.value_loss * static_cast<double>(st.decisions_processed);
+            stats.sum_ce += ce_chunk;
+            stats.sum_ent += ent_chunk;
+            stats.sum_val += val_chunk;
             stats.total_decisions += st.decisions_processed;
             stats.total_trainable += st.trainable_decisions;
             stats.total_updates += st.minibatches;
             stats.total_skips += st.nonfinite_skips;
+            stats.win_ce_sum += ce_chunk;
+            stats.win_ent_sum += ent_chunk;
+            stats.win_val_sum += val_chunk;
+            stats.win_train_ms += elapsed_ms(tc0, tc1);
+            stats.win_decisions += st.decisions_processed;
+            stats.win_trainable += st.trainable_decisions;
+            stats.win_skips += st.nonfinite_skips;
+            stats.last_grad_norm = static_cast<double>(st.last_grad_norm);
+            stats.opt_step = st.opt_step;
             stats.chunks_done += 1U;
             *ctx.last_next_game = cm.next_game_cursor;
             *ctx.last_next_dec = cm.next_decision_offset;
@@ -673,6 +566,10 @@ void run_bc_mjai_dir(
         );
     }
     const ManifestGuard mguard{manifest};
+    stats.train_games_total = msum.train_count;
+    if (!opt.snapshot_dir.empty()) {
+        std::filesystem::create_directories(opt.snapshot_dir);
+    }
 
     std::array<std::unique_ptr<PinnedChunkSlot>, 2> slots{
         std::make_unique<PinnedChunkSlot>(opt.chunk_decisions, max_act_rows, tok_elems),
@@ -731,6 +628,27 @@ void run_bc_mjai_dir(
         base_updates, stream, &stats,   &last_next_game, &last_next_dec,
     };
 
+    if (opt.eval_at_start) {
+        maybe_eval_and_save_bc_mjai(
+            manifest,
+            make_bc_eval_hook(
+                opt,
+                msum.val_count > 0U,
+                base_updates,
+                last_next_game,
+                last_next_dec,
+                false,
+                true
+            ),
+            params,
+            optim,
+            val_runner,
+            opt_cfg,
+            stream,
+            stats
+        );
+    }
+
     for (int ep = 0; ep < opt.epochs; ++ep) {
         if (opt.max_chunks > 0U && stats.chunks_done >= opt.max_chunks) {
             break;
@@ -757,10 +675,14 @@ void run_bc_mjai_dir(
             stats
         );
     }
-    stats.bc_state_json = std::format(
-        R"({{"next_game_cursor":{},"next_decision_offset":{}}})",
-        last_next_game,
-        last_next_dec
+    stats.bc_state_json = hydra3::format_bc_state_json(
+        hydra3::BcStateJson{
+            last_next_game,
+            last_next_dec,
+            stats.best_val_ce,
+            stats.resume_chunk_offset + stats.chunks_done,
+            stats.best_val_ce < 1e20,
+        }
     );
 }
 #endif
@@ -768,13 +690,30 @@ void run_bc_mjai_dir(
 }  // namespace
 
 int cmd_bc(const std::vector<std::string>& args) {
-    const BcOptions opt = parse_bc_options(args);
+    const BcOptions raw_opt = parse_bc_options(args);
 
-    const hydra3::CheckpointMeta init_meta = hydra3::read_checkpoint_meta(opt.init_path);
+    const hydra3::CheckpointMeta init_meta = hydra3::read_checkpoint_meta(raw_opt.init_path);
     hydra3::PolicyParams params(init_meta.config);
     hydra3::PolicyOptimState optim(params);
     hydra3::CheckpointMeta loaded_meta{};
-    hydra3::load_checkpoint_v2(opt.init_path, params, &optim, &loaded_meta);
+    hydra3::load_checkpoint_v2(raw_opt.init_path, params, &optim, &loaded_meta);
+
+    BcOptions opt = raw_opt;
+    BcRunStats stats{};
+    stats.opt_step = loaded_meta.opt_step;
+    if (opt.resume && !loaded_meta.bc_state_json.empty()) {
+        const auto restored = hydra3::parse_bc_state_json(loaded_meta.bc_state_json);
+        if (!opt.start_game_set) {
+            opt.start_game = restored.next_game_cursor;
+        }
+        if (!opt.start_decision_set) {
+            opt.start_decision = restored.next_decision_offset;
+        }
+        stats.resume_chunk_offset = restored.chunks_done;
+        if (!opt.reset_best && restored.has_best_val_ce) {
+            stats.best_val_ce = restored.best_val_ce;
+        }
+    }
 
     hydra3::OptimizerConfig opt_cfg =
         loaded_meta.has_optimizer ? loaded_meta.opt_cfg : hydra3::OptimizerConfig{};
@@ -782,10 +721,29 @@ int cmd_bc(const std::vector<std::string>& args) {
     opt_cfg.min_lr = opt.min_lr;
     opt_cfg.warmup_steps = opt.warmup_steps;
     opt_cfg.total_steps = opt.total_steps;
+    opt_cfg.grad_accum = opt.grad_accum;
     hydra3::PpoConfig ppo_cfg{};
     ppo_cfg.bc_mode = true;
     ppo_cfg.value_coef = opt.value_coef;
     ppo_cfg.train_value_in_bc = (opt.value_coef > 0.0F);
+
+    if (opt.resume || opt.eval_at_start || !opt.snapshot_dir.empty()) {
+        std::println(
+            R"({{"event":"bc_start","init":{},"resume":{},"opt_step":{},"start_game":{},"start_decision":{},"resume_chunk_offset":{},"grad_accum":{},"value_coef":{:.4f},"lr":{:.8g},"min_lr":{:.8g},"total_steps":{}}})",
+            json_escape(opt.init_path.string()),
+            opt.resume ? "true" : "false",
+            stats.opt_step,
+            opt.start_game,
+            opt.start_decision,
+            stats.resume_chunk_offset,
+            opt_cfg.grad_accum,
+            opt.value_coef,
+            opt.lr,
+            opt.min_lr,
+            opt.total_steps
+        );
+        (void)std::fflush(stdout);
+    }
 
     hydra3::PolicyTrainer trainer(32U * 1024U * 1024U, opt.use_fp8);
     const int cand_cap = std::max(opt.minibatch * 12, 2048);
@@ -804,7 +762,6 @@ int cmd_bc(const std::vector<std::string>& args) {
     try {
         hydra3::HardwareSampler hw_sampler(loaded_meta.updates, opt.verbose);
         const auto t0 = Clock::now();
-        BcRunStats stats{};
 
         if (std::filesystem::is_regular_file(opt.source_path)) {
             run_bc_h3corp(opt, params, optim, trainer, mb_trainer, ppo_cfg, opt_cfg, stream, stats);

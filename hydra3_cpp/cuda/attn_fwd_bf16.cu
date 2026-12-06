@@ -26,11 +26,12 @@ using namespace detail;
 // - Q loads use 16-byte uint4 transactions transposed inside each 4-lane quad via
 //   four butterfly shuffles, and O outputs stage through dead sk for coalesced
 //   16-byte uint4 global stores in both BF16 and FP8 E4M3.
-template <int D, int SQ, int SKV, bool kSelectedQuery, bool kFp8Out = false>
+template <int D, int SQ, int SKV, bool kSelectedQuery, bool kFp8Out = false, bool kGated = false>
 __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ qkv_bias,
     const std::uint8_t* __restrict__ query_idx,
+    const float* __restrict__ gate_probs,
     void* __restrict__ out_raw,
     float* __restrict__ lse_out,
     const float* __restrict__ d_inv_scale,
@@ -55,13 +56,6 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
 
     auto swiz_d = [](int r, int c) -> int {
         return c ^ ((r >> kSwizShift) & kSwizMask);
-    };
-    auto swiz_fp8 = [](int r, int ch) -> int {
-        if constexpr (D == 32) {
-            return ch ^ ((r >> 2) & 1);
-        } else {
-            return ch ^ ((r >> 1) & 3);
-        }
     };
 
     __shared__ __align__(128) __nv_bfloat16 sk[kPadKV * D];
@@ -194,12 +188,19 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     float mx1 = -INFINITY;
 #pragma unroll
     for (int t = 0; t < kNTiles; ++t) {
-        const int col0 = t * 8 + g_col * 2;
-        const int col1 = col0 + 1;
-        s[t][0] = (col0 < SKV) ? (s[t][0] * scale_log2e) : -INFINITY;
-        s[t][1] = (col1 < SKV) ? (s[t][1] * scale_log2e) : -INFINITY;
-        s[t][2] = (col0 < SKV) ? (s[t][2] * scale_log2e) : -INFINITY;
-        s[t][3] = (col1 < SKV) ? (s[t][3] * scale_log2e) : -INFINITY;
+        if (t * 8 + 7 < SKV) {
+            s[t][0] *= scale_log2e;
+            s[t][1] *= scale_log2e;
+            s[t][2] *= scale_log2e;
+            s[t][3] *= scale_log2e;
+        } else {
+            const int col0 = t * 8 + g_col * 2;
+            const int col1 = col0 + 1;
+            s[t][0] = (col0 < SKV) ? (s[t][0] * scale_log2e) : -INFINITY;
+            s[t][1] = (col1 < SKV) ? (s[t][1] * scale_log2e) : -INFINITY;
+            s[t][2] = (col0 < SKV) ? (s[t][2] * scale_log2e) : -INFINITY;
+            s[t][3] = (col1 < SKV) ? (s[t][3] * scale_log2e) : -INFINITY;
+        }
         mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
         mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
     }
@@ -212,12 +213,19 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
     float sum1 = 0.0f;
 #pragma unroll
     for (int t = 0; t < kNTiles; ++t) {
-        const int col0 = t * 8 + g_col * 2;
-        const int col1 = col0 + 1;
-        s[t][0] = (col0 < SKV) ? fast_exp2f(s[t][0] - mx0) : 0.0f;
-        s[t][1] = (col1 < SKV) ? fast_exp2f(s[t][1] - mx0) : 0.0f;
-        s[t][2] = (col0 < SKV) ? fast_exp2f(s[t][2] - mx1) : 0.0f;
-        s[t][3] = (col1 < SKV) ? fast_exp2f(s[t][3] - mx1) : 0.0f;
+        if (t * 8 + 7 < SKV) {
+            s[t][0] = fast_exp2f(s[t][0] - mx0);
+            s[t][1] = fast_exp2f(s[t][1] - mx0);
+            s[t][2] = fast_exp2f(s[t][2] - mx1);
+            s[t][3] = fast_exp2f(s[t][3] - mx1);
+        } else {
+            const int col0 = t * 8 + g_col * 2;
+            const int col1 = col0 + 1;
+            s[t][0] = (col0 < SKV) ? fast_exp2f(s[t][0] - mx0) : 0.0f;
+            s[t][1] = (col1 < SKV) ? fast_exp2f(s[t][1] - mx0) : 0.0f;
+            s[t][2] = (col0 < SKV) ? fast_exp2f(s[t][2] - mx1) : 0.0f;
+            s[t][3] = (col1 < SKV) ? fast_exp2f(s[t][3] - mx1) : 0.0f;
+        }
         sum0 += s[t][0] + s[t][1];
         sum1 += s[t][2] + s[t][3];
     }
@@ -262,8 +270,26 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
         __syncthreads();
     }
 
-    // 5. Multiply P by V with ldmatrix.x2.trans and mma.sync, stage into sk, and
-    //    emit coalesced 16B uint4 global stores to [B, SQ, H, D].
+    // 5. Multiply P by V with ldmatrix.x2.trans and mma.sync, optionally apply
+    //    G1 per-head scalar gate in FP32, stage into sk, and emit coalesced 16B
+    //    uint4 global stores to [B, SQ, H, D].
+    float g0 = 1.0f;
+    float g1 = 1.0f;
+    if constexpr (kGated) {
+        const std::size_t g_batch =
+            static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ * heads);
+        if (r0 < SQ) {
+            g0 = gate_probs[g_batch + static_cast<std::size_t>(r0 * heads + h)];
+        }
+        if (r1 < SQ) {
+            g1 = gate_probs[g_batch + static_cast<std::size_t>(r1 * heads + h)];
+        }
+    } else {
+        (void)gate_probs;
+        (void)g0;
+        (void)g1;
+    }
+
     const std::size_t out_base_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(SQ) *
             static_cast<std::size_t>(width) +
         static_cast<std::size_t>(h * D);
@@ -283,6 +309,12 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
             ldmatrix_x2_trans(b0, b1, v_ptr);
             mma_m16n8k16_bf16(o0, o1, o2, o3, pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b0, b1);
         }
+        if constexpr (kGated) {
+            o0 *= g0;
+            o1 *= g0;
+            o2 *= g1;
+            o3 *= g1;
+        }
         if constexpr (kFp8Out) {
             if (r0 < SQ) {
                 local_max = fmaxf(local_max, fmaxf(fabsf(o0), fabsf(o1)));
@@ -290,8 +322,10 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
             if (r1 < SQ) {
                 local_max = fmaxf(local_max, fmaxf(fabsf(o2), fabsf(o3)));
             }
-            const std::uint32_t p01 = pack_fp8x2_e4m3(o0 * inv_scale, o1 * inv_scale);
-            const std::uint32_t p23 = pack_fp8x2_e4m3(o2 * inv_scale, o3 * inv_scale);
+            const std::uint32_t p01 =
+                static_cast<std::uint32_t>(pack_fp8x2_e4m3(o0 * inv_scale, o1 * inv_scale));
+            const std::uint32_t p23 =
+                static_cast<std::uint32_t>(pack_fp8x2_e4m3(o2 * inv_scale, o3 * inv_scale));
             const std::uint32_t peer01 = __shfl_xor_sync(kFullMask, p01, 1);
             const std::uint32_t peer23 = __shfl_xor_sync(kFullMask, p23, 1);
             if ((lane & 1) == 0) {
@@ -299,10 +333,10 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
                 const int ch = c_byte >> 4;
                 const int in_ch = c_byte & 15;
                 *reinterpret_cast<std::uint32_t*>(
-                    s_out_u8 + r0 * D + swiz_fp8(r0, ch) * 16 + in_ch
+                    s_out_u8 + r0 * D + swiz_fp8_d<D>(r0, ch) * 16 + in_ch
                 ) = p01 | (peer01 << 16U);
                 *reinterpret_cast<std::uint32_t*>(
-                    s_out_u8 + r1 * D + swiz_fp8(r1, ch) * 16 + in_ch
+                    s_out_u8 + r1 * D + swiz_fp8_d<D>(r1, ch) * 16 + in_ch
                 ) = p23 | (peer23 << 16U);
             }
         } else {
@@ -322,21 +356,24 @@ __global__ void __launch_bounds__(((SQ + 15) / 16) * 32) attn_fwd_qkv_bf16_kerne
             const int ch = idx & (kOutU4Fp8 - 1);
             if (r < SQ) {
                 const uint4 v =
-                    *reinterpret_cast<const uint4*>(s_out_u8 + r * D + swiz_fp8(r, ch) * 16);
+                    *reinterpret_cast<const uint4*>(s_out_u8 + r * D + swiz_fp8_d<D>(r, ch) * 16);
                 *reinterpret_cast<uint4*>(
                     dst_u8 + static_cast<std::size_t>(r) * static_cast<std::size_t>(width) +
                     static_cast<std::size_t>(ch * 16)
                 ) = v;
             }
         }
-        local_max = warp_max_attn(local_max);
-        if (lane == 0 && isfinite(local_max)) {
-            const std::uint32_t u = __float_as_uint(local_max);
-            if (u > *d_amax_cur) {
-                atomicMax(d_amax_cur, u);
+        if (d_amax_cur != nullptr) {
+            local_max = warp_max_attn(local_max);
+            if (lane == 0) {
+                atomic_max_amax_u32(d_amax_cur, local_max);
             }
         }
     } else {
+        (void)inv_scale;
+        (void)local_max;
+        (void)s_out_u8;
+        (void)d_amax_cur;
         auto* dst_bf16 = static_cast<__nv_bfloat16*>(out_raw) + out_base_off;
 #pragma unroll
         for (int idx = lane; idx < 16 * kVecCols; idx += 32) {
@@ -372,9 +409,10 @@ void launch_attn_fwd_qkv_bf16(
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (seq_len == 39 && head_dim == 32) {
-        attn_fwd_qkv_bf16_kernel<32, 39, 39, false, false><<<grid, 96, 0, stream>>>(
+        attn_fwd_qkv_bf16_kernel<32, 39, 39, false, false, false><<<grid, 96, 0, stream>>>(
             qkv,
             qkv_bias,
+            nullptr,
             nullptr,
             out,
             lse_out,
@@ -384,9 +422,10 @@ void launch_attn_fwd_qkv_bf16(
             scale
         );
     } else if (seq_len == 39 && head_dim == 64) {
-        attn_fwd_qkv_bf16_kernel<64, 39, 39, false, false><<<grid, 96, 0, stream>>>(
+        attn_fwd_qkv_bf16_kernel<64, 39, 39, false, false, false><<<grid, 96, 0, stream>>>(
             qkv,
             qkv_bias,
+            nullptr,
             nullptr,
             out,
             lse_out,
@@ -403,8 +442,9 @@ void launch_attn_fwd_qkv_bf16(
     }
 }
 
-void launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
+void launch_attn_fwd_qkv_bf16_g1_to_fp8_e4m3(
     const __nv_bfloat16* qkv,
+    const float* gate_probs,
     std::uint8_t* out_fp8,
     float* lse_out,
     const float* d_inv_scale,
@@ -421,33 +461,95 @@ void launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
     }
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const bool gated = (gate_probs != nullptr);
     if (seq_len == 39 && head_dim == 32) {
-        attn_fwd_qkv_bf16_kernel<32, 39, 39, false, true><<<grid, 96, 0, stream>>>(
-            qkv,
-            qkv_bias,
-            nullptr,
-            out_fp8,
-            lse_out,
-            d_inv_scale,
-            d_amax_cur,
-            heads,
-            scale
-        );
+        if (gated) {
+            attn_fwd_qkv_bf16_kernel<32, 39, 39, false, true, true><<<grid, 96, 0, stream>>>(
+                qkv,
+                qkv_bias,
+                nullptr,
+                gate_probs,
+                out_fp8,
+                lse_out,
+                d_inv_scale,
+                d_amax_cur,
+                heads,
+                scale
+            );
+        } else {
+            attn_fwd_qkv_bf16_kernel<32, 39, 39, false, true, false><<<grid, 96, 0, stream>>>(
+                qkv,
+                qkv_bias,
+                nullptr,
+                nullptr,
+                out_fp8,
+                lse_out,
+                d_inv_scale,
+                d_amax_cur,
+                heads,
+                scale
+            );
+        }
     } else if (seq_len == 39 && head_dim == 64) {
-        attn_fwd_qkv_bf16_kernel<64, 39, 39, false, true><<<grid, 96, 0, stream>>>(
-            qkv,
-            qkv_bias,
-            nullptr,
-            out_fp8,
-            lse_out,
-            d_inv_scale,
-            d_amax_cur,
-            heads,
-            scale
-        );
+        if (gated) {
+            attn_fwd_qkv_bf16_kernel<64, 39, 39, false, true, true><<<grid, 96, 0, stream>>>(
+                qkv,
+                qkv_bias,
+                nullptr,
+                gate_probs,
+                out_fp8,
+                lse_out,
+                d_inv_scale,
+                d_amax_cur,
+                heads,
+                scale
+            );
+        } else {
+            attn_fwd_qkv_bf16_kernel<64, 39, 39, false, true, false><<<grid, 96, 0, stream>>>(
+                qkv,
+                qkv_bias,
+                nullptr,
+                nullptr,
+                out_fp8,
+                lse_out,
+                d_inv_scale,
+                d_amax_cur,
+                heads,
+                scale
+            );
+        }
     } else {
         throw std::invalid_argument("Unsupported FP8 attention forward geometry");
     }
+}
+
+void launch_attn_fwd_qkv_bf16_to_fp8_e4m3(
+    const __nv_bfloat16* qkv,
+    std::uint8_t* out_fp8,
+    float* lse_out,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    int batch,
+    int seq_len,
+    int heads,
+    int head_dim,
+    cudaStream_t stream,
+    const __nv_bfloat16* qkv_bias
+) {
+    launch_attn_fwd_qkv_bf16_g1_to_fp8_e4m3(
+        qkv,
+        nullptr,
+        out_fp8,
+        lse_out,
+        d_inv_scale,
+        d_amax_cur,
+        batch,
+        seq_len,
+        heads,
+        head_dim,
+        stream,
+        qkv_bias
+    );
 }
 
 void launch_attn_fwd_qkv_selected_bf16(
@@ -467,10 +569,11 @@ void launch_attn_fwd_qkv_selected_bf16(
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (sq == 16 && skv == 39 && head_dim == 32) {
-        attn_fwd_qkv_bf16_kernel<32, 16, 39, true, false><<<grid, 32, 0, stream>>>(
+        attn_fwd_qkv_bf16_kernel<32, 16, 39, true, false, false><<<grid, 32, 0, stream>>>(
             qkv,
             nullptr,
             query_idx,
+            nullptr,
             out,
             nullptr,
             nullptr,
@@ -479,10 +582,11 @@ void launch_attn_fwd_qkv_selected_bf16(
             scale
         );
     } else if (sq == 16 && skv == 39 && head_dim == 64) {
-        attn_fwd_qkv_bf16_kernel<64, 16, 39, true, false><<<grid, 32, 0, stream>>>(
+        attn_fwd_qkv_bf16_kernel<64, 16, 39, true, false, false><<<grid, 32, 0, stream>>>(
             qkv,
             nullptr,
             query_idx,
+            nullptr,
             out,
             nullptr,
             nullptr,

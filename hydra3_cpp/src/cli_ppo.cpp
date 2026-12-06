@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -11,7 +12,8 @@
 #include <print>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "cli_common.hpp"
@@ -26,186 +28,13 @@
 #include "hydra3/trainer.hpp"
 #include "mahcu/cuda_batch.hpp"
 
+#ifdef HYDRA3_HAS_BC_RUST
+#include "hydra3/hydra3_bc.h"
+#endif
+
 namespace hydra3::cli {
 
 namespace {
-
-struct PpoOptions {
-    std::filesystem::path init_path;
-    std::filesystem::path out_path;
-    std::filesystem::path record_path;
-    std::filesystem::path anchor_ckpt;
-    std::filesystem::path league_dir;
-    std::filesystem::path chord_bc_dir;
-    std::string tables_dir = "mahcu/assets";
-    std::string chord_dirs_csv;
-    std::uint64_t seed = 1ULL;
-    std::size_t chord_decisions = 8192U;
-    int games = 1024;
-    int generations = 1;
-    int epochs = 1;
-    int minibatch = 1024;
-    int crn_group = 1;
-    int critic_warmup_gens = 0;
-    int snapshot_every = 0;
-    float lr = 3e-4F;
-    float min_lr = 0.0F;
-    float ppo_lambda = 12.0F;
-    float gae_lambda = 1.0F;
-    float gamma = 1.0F;
-    float actor_keep_frac = 1.0F;
-    float kl_coef = 0.0F;
-    float kl_min_coef = 0.0F;
-    float league_frac = 0.0F;
-    float lambda_min = 9.0F;
-    float lambda_max = 14.0F;
-    float lambda_ema = 0.1F;
-    float chord_coef = 0.0F;
-    float chord_min_coef = 0.0F;
-    std::uint32_t warmup_steps = 0U;
-    std::uint32_t total_steps = 0U;
-    bool adv_norm = false;
-    bool easyppo_norm = false;
-    bool opp_greedy = false;
-    bool dinkelbach_adaptive = false;
-    bool chord_tenhou_00a9_only = false;
-    bool use_fp8 = false;
-    bool telemetry = false;
-    bool verbose = false;
-};
-
-bool try_parse_ppo_v7_opt(
-    const std::vector<std::string>& args,
-    std::size_t& i,
-    std::string_view a,
-    PpoOptions& opt
-) {
-    if (a == "--min-lr") {
-        opt.min_lr = parse_nonneg_float(require_arg(args, i, "--min-lr"), "--min-lr");
-    } else if (a == "--warmup-steps") {
-        opt.warmup_steps = static_cast<std::uint32_t>(
-            parse_u64(require_arg(args, i, "--warmup-steps"), "--warmup-steps")
-        );
-    } else if (a == "--total-steps") {
-        opt.total_steps = static_cast<std::uint32_t>(
-            parse_u64(require_arg(args, i, "--total-steps"), "--total-steps")
-        );
-    } else if (a == "--crn-group") {
-        opt.crn_group = parse_pos_int(require_arg(args, i, "--crn-group"), "--crn-group");
-        if (opt.crn_group != 1 && opt.crn_group != 4) {
-            throw std::invalid_argument("--crn-group must be 1 or 4");
-        }
-    } else if (a == "--gae-lambda") {
-        opt.gae_lambda = parse_nonneg_float(require_arg(args, i, "--gae-lambda"), "--gae-lambda");
-    } else if (a == "--gamma") {
-        opt.gamma = parse_pos_float(require_arg(args, i, "--gamma"), "--gamma");
-    } else if (a == "--adv-norm") {
-        opt.adv_norm = true;
-    } else if (a == "--easyppo-norm") {
-        opt.easyppo_norm = true;
-    } else if (a == "--actor-keep-frac") {
-        opt.actor_keep_frac =
-            parse_pos_float(require_arg(args, i, "--actor-keep-frac"), "--actor-keep-frac");
-    } else if (a == "--critic-warmup-gens") {
-        opt.critic_warmup_gens = static_cast<int>(
-            parse_u64(require_arg(args, i, "--critic-warmup-gens"), "--critic-warmup-gens")
-        );
-    } else if (a == "--anchor-ckpt") {
-        opt.anchor_ckpt = require_arg(args, i, "--anchor-ckpt");
-    } else if (a == "--kl-coef") {
-        opt.kl_coef = parse_nonneg_float(require_arg(args, i, "--kl-coef"), "--kl-coef");
-    } else if (a == "--kl-min-coef") {
-        opt.kl_min_coef =
-            parse_nonneg_float(require_arg(args, i, "--kl-min-coef"), "--kl-min-coef");
-    } else if (a == "--league-dir") {
-        opt.league_dir = require_arg(args, i, "--league-dir");
-    } else if (a == "--league-frac") {
-        opt.league_frac =
-            parse_nonneg_float(require_arg(args, i, "--league-frac"), "--league-frac");
-    } else if (a == "--snapshot-every") {
-        opt.snapshot_every = static_cast<int>(
-            parse_u64(require_arg(args, i, "--snapshot-every"), "--snapshot-every")
-        );
-    } else if (a == "--opp-greedy") {
-        opt.opp_greedy = true;
-    } else if (a == "--dinkelbach-adaptive") {
-        opt.dinkelbach_adaptive = true;
-    } else if (a == "--lambda-min") {
-        opt.lambda_min = parse_pos_float(require_arg(args, i, "--lambda-min"), "--lambda-min");
-    } else if (a == "--lambda-max") {
-        opt.lambda_max = parse_pos_float(require_arg(args, i, "--lambda-max"), "--lambda-max");
-    } else if (a == "--lambda-ema") {
-        opt.lambda_ema = parse_pos_float(require_arg(args, i, "--lambda-ema"), "--lambda-ema");
-    } else if (a == "--chord-bc-dir") {
-        opt.chord_bc_dir = require_arg(args, i, "--chord-bc-dir");
-    } else if (a == "--chord-dirs") {
-        opt.chord_dirs_csv = std::string(require_arg(args, i, "--chord-dirs"));
-    } else if (a == "--chord-tenhou-00a9-only") {
-        opt.chord_tenhou_00a9_only = true;
-    } else if (a == "--chord-coef") {
-        opt.chord_coef = parse_nonneg_float(require_arg(args, i, "--chord-coef"), "--chord-coef");
-    } else if (a == "--chord-min-coef") {
-        opt.chord_min_coef =
-            parse_nonneg_float(require_arg(args, i, "--chord-min-coef"), "--chord-min-coef");
-    } else if (a == "--chord-decisions") {
-        opt.chord_decisions = static_cast<std::size_t>(
-            parse_pos_int(require_arg(args, i, "--chord-decisions"), "--chord-decisions")
-        );
-    } else {
-        return false;
-    }
-    return true;
-}
-
-PpoOptions parse_ppo_options(const std::vector<std::string>& args) {
-    PpoOptions opt{};
-    for (std::size_t i = 1U; i < args.size(); ++i) {
-        const std::string_view a = args[i];
-        if (a == "--games") {
-            opt.games = parse_pos_int(require_arg(args, i, "--games"), "--games");
-        } else if (a == "--generations") {
-            opt.generations = parse_pos_int(require_arg(args, i, "--generations"), "--generations");
-        } else if (a == "--epochs") {
-            opt.epochs = parse_pos_int(require_arg(args, i, "--epochs"), "--epochs");
-        } else if (a == "--minibatch") {
-            opt.minibatch = parse_pos_int(require_arg(args, i, "--minibatch"), "--minibatch");
-        } else if (a == "--lr") {
-            opt.lr = parse_pos_float(require_arg(args, i, "--lr"), "--lr");
-        } else if (a == "--lambda") {
-            opt.ppo_lambda = parse_pos_float(require_arg(args, i, "--lambda"), "--lambda");
-        } else if (a == "--precision") {
-            opt.use_fp8 = parse_precision_fp8(require_arg(args, i, "--precision"));
-        } else if (a == "--seed") {
-            opt.seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
-        } else if (a == "--tables") {
-            opt.tables_dir = std::string(require_arg(args, i, "--tables"));
-        } else if (a == "--record") {
-            opt.record_path = require_arg(args, i, "--record");
-        } else if (a == "--telemetry") {
-            opt.telemetry = true;
-        } else if (a == "-v" || a == "--verbose") {
-            opt.verbose = true;
-            opt.telemetry = true;
-        } else if (try_parse_ppo_v7_opt(args, i, a, opt)) {
-            continue;
-        } else if (a.starts_with('-')) {
-            throw std::invalid_argument("unknown ppo option: " + std::string(a));
-        } else if (opt.init_path.empty()) {
-            opt.init_path = a;
-        } else if (opt.out_path.empty()) {
-            opt.out_path = a;
-        } else {
-            throw std::invalid_argument("unexpected positional argument: " + std::string(a));
-        }
-    }
-    if (opt.init_path.empty() || opt.out_path.empty()) {
-        throw std::invalid_argument("ppo requires <init.safetensors> <out.safetensors>");
-    }
-    if (opt.crn_group == 4 && (opt.games % 4) != 0) {
-        throw std::invalid_argument("ppo --crn-group 4 requires --games divisible by 4");
-    }
-    return opt;
-}
 
 void record_ppo_generation(
     const std::filesystem::path& record_path,
@@ -242,6 +71,18 @@ void record_ppo_generation(
     );
 }
 
+int compute_league_games(int total_games, float league_frac) noexcept {
+    if (league_frac <= 0.0F || total_games <= 0) {
+        return 0;
+    }
+    const int want = static_cast<int>(
+        std::lround(static_cast<double>(total_games) * static_cast<double>(league_frac))
+    );
+    const int max_b = std::max(1, total_games / 4);
+    const int lg_b = std::clamp((want + 2) / 4, 1, max_b);
+    return lg_b * 4;
+}
+
 struct PpoRunContext {
     const PpoOptions* opt = nullptr;
     const mahcu::TableSet* tables = nullptr;
@@ -252,20 +93,29 @@ struct PpoRunContext {
     hydra3::GraphedMinibatchTrainer* mb_trainer = nullptr;
     RolloutArchiveBuffers* arch = nullptr;
     PinnedBuffer<std::uint8_t>* h_legal_count = nullptr;
-    PinnedBuffer<std::uint32_t>* h_perm = nullptr;
+    std::array<PinnedBuffer<std::uint32_t>*, 2> h_perm{nullptr, nullptr};
+    PinnedBuffer<double>* h_adv_scratch = nullptr;
     hydra3::OptimizerConfig* opt_cfg = nullptr;
     const hydra3::PolicyParams* anchor_params = nullptr;
     AnchorLogpCache* anchor_cache = nullptr;
     LeaguePool* league_pool = nullptr;
     hydra3::LeagueRolloutCollector* league_collector = nullptr;
     ChordBcRunner* chord_runner = nullptr;
+    const H3BcManifest* val_bc_manifest = nullptr;
+    BcValCache* val_bc_cache = nullptr;
+    hydra3::AsyncCheckpointWriter* ckpt_writer = nullptr;
     cudaStream_t train_stream = nullptr;
     std::unique_ptr<mahcu::CudaBatch> sp_batch;
     std::unique_ptr<hydra3::GraphedRolloutCollector> sp_collector;
     std::unique_ptr<mahcu::CudaBatch> lg_batch;
+    const hydra3::PolicyParams* cached_opp_params = nullptr;
+    std::string cached_opp_name;
+    double best_eval_pt10 = -1e30;
+    std::uint64_t total_gens = 0U;
     int cur_sp_games = -1;
     int cur_lg_games = -1;
     float cur_lambda = 12.0F;
+    bool pending_snap_rescan = false;
 };
 
 void ensure_rollout_batches(PpoRunContext& ctx, int sp_games, int lg_games, std::uint64_t seed) {
@@ -303,12 +153,16 @@ int collect_ppo_rollouts(
     const std::string& opp_name,
     std::vector<std::uint64_t>& all_seeds,
     PpoGenMetrics& m,
+    PpoPhaseTimings& timings,
     std::uint64_t& n_cand_out
 ) {
     const PpoOptions& opt = *ctx.opt;
-    int n_dec = 0;
+    std::uint64_t raw_dec = 0U;
     n_cand_out = 0U;
+    m.sp_games = sp_games;
+    m.lg_games = lg_games;
     if (sp_games > 0) {
+        const auto t_sp0 = Clock::now();
         std::vector<std::uint64_t> sp_seeds(static_cast<std::size_t>(sp_games));
         fill_generation_seeds(sp_seeds, gen_seed, "rollout/sp_crn", opt.crn_group);
         std::ranges::copy(sp_seeds, all_seeds.begin());
@@ -324,14 +178,16 @@ int collect_ppo_rollouts(
             &ctx.arch->ep,
             ctx.cur_lambda
         );
-        n_dec += static_cast<int>(roll.total_decisions);
+        raw_dec += roll.total_decisions;
         n_cand_out += roll.total_candidates;
         ctx.sp_batch->extract_outcomes_async(ctx.arch->d_scores4, ctx.arch->d_ranks4, bstream);
         hydra3::cuda_check(cudaStreamSynchronize(bstream), "ppo sp rollout sync");
+        timings.sp_rollout_ms = elapsed_ms(t_sp0, Clock::now());
     }
 
     m.effective_lambda = ctx.cur_lambda;
     if (lg_games > 0 && opp_params != nullptr) {
+        const auto t_lg0 = Clock::now();
         std::vector<std::uint64_t> lg_seeds(static_cast<std::size_t>(lg_games));
         fill_generation_seeds(lg_seeds, gen_seed, "rollout/lg_crn", 4);
         std::ranges::copy(lg_seeds, all_seeds.begin() + sp_games);
@@ -349,15 +205,42 @@ int collect_ppo_rollouts(
             ctx.cur_lambda,
             opt.opp_greedy
         );
-        n_dec += static_cast<int>(lstats.candidate_decisions);
+        raw_dec += lstats.candidate_decisions;
         n_cand_out += lstats.candidate_candidates;
         m.has_league = true;
         m.league_opp = opp_name;
         m.league_delta_pt_10d = lstats.delta_pt_10d;
+        const auto ln1 = static_cast<double>(lstats.placements_first_to_fourth[0]);
+        const auto ln2 = static_cast<double>(lstats.placements_first_to_fourth[1]);
+        const auto ln4 = static_cast<double>(lstats.placements_first_to_fourth[3]);
+        const double ltot =
+            ln1 + ln2 + static_cast<double>(lstats.placements_first_to_fourth[2]) + ln4;
+        m.league_delta_pt_7d =
+            (ltot > 0.0) ? ((90.0 * ln1 + 45.0 * ln2 - 135.0 * ln4) / ltot) : 0.0;
+        m.league_mean_rank = lstats.candidate_mean_rank;
+        m.league_placements = lstats.placements_first_to_fourth;
+        m.league_turns = lstats.turns_executed;
+        m.league_decisions = lstats.candidate_decisions;
         m.has_league_dstar = lstats.has_d_star;
         m.league_d_star = lstats.d_star_phoenix;
+        timings.league_rollout_ms = elapsed_ms(t_lg0, Clock::now());
     }
     ctx.arch->ep.slot_offset = 0U;
+
+    if (raw_dec > ctx.arch->cap_dec || n_cand_out > ctx.arch->cap_act) {
+        std::println(
+            stderr,
+            "WARN: rollout archive overflow (dec={}/{}, cand={}/{}); clamping to cap_dec",
+            raw_dec,
+            ctx.arch->cap_dec,
+            n_cand_out,
+            ctx.arch->cap_act
+        );
+    }
+    const int n_dec = static_cast<int>(
+        std::min<std::uint64_t>(raw_dec, static_cast<std::uint64_t>(ctx.arch->cap_dec))
+    );
+    n_cand_out = std::min<std::uint64_t>(n_cand_out, static_cast<std::uint64_t>(ctx.arch->cap_act));
 
     if (n_dec > 0) {
         hydra3::cuda_check(
@@ -375,34 +258,324 @@ int collect_ppo_rollouts(
     return n_dec;
 }
 
+hydra3::CheckpointMeta make_ppo_ckpt_meta(
+    const PpoRunContext& ctx,
+    std::uint64_t updates,
+    std::uint64_t rng_seed
+) {
+    hydra3::CheckpointMeta meta{};
+    meta.config = ctx.params->config();
+    meta.updates = updates;
+    meta.has_optimizer = true;
+    meta.opt_cfg = *ctx.opt_cfg;
+    meta.has_rng = true;
+    meta.rng_seed = rng_seed;
+    meta.has_ppo_lambda = true;
+    meta.ppo_lambda = ctx.cur_lambda;
+    return meta;
+}
+
+void maybe_run_periodic_evals(
+    PpoRunContext& ctx,
+    std::uint64_t done_gens,
+    std::uint32_t opt_step,
+    bool at_start
+) {
+    const PpoOptions& opt = *ctx.opt;
+    const bool do_anchor_eval = (ctx.anchor_params != nullptr) &&
+        (at_start ? opt.eval_at_start
+                  : (opt.eval_every > 0 && done_gens > 0U &&
+                     (done_gens % static_cast<std::uint64_t>(opt.eval_every)) == 0U));
+    if (do_anchor_eval) {
+        hydra3::cuda_check(cudaStreamSynchronize(ctx.train_stream), "ppo pre-eval sync");
+        const hydra3::EvalResult res = hydra3::evaluate_paired_gpu(
+            ctx.tables->view,
+            *ctx.params,
+            *ctx.anchor_params,
+            *ctx.runner,
+            opt.eval_blocks,
+            hydra3::derive_seed(opt.seed, "ppo/eval", done_gens),
+            opt.eval_cohort
+        );
+        const bool is_best = (res.delta_pt_10d > ctx.best_eval_pt10);
+        if (is_best) {
+            ctx.best_eval_pt10 = res.delta_pt_10d;
+            if (!opt.best_out.empty()) {
+                const hydra3::CheckpointMeta best_meta = make_ppo_ckpt_meta(
+                    ctx,
+                    done_gens,
+                    hydra3::derive_seed(opt.seed, "ppo/eval", done_gens)
+                );
+                ctx.ckpt_writer->enqueue_save(
+                    opt.best_out,
+                    {},
+                    *ctx.params,
+                    ctx.optim,
+                    best_meta,
+                    ctx.train_stream
+                );
+            }
+        }
+        print_ppo_anchor_eval_json(
+            done_gens,
+            opt_step,
+            opt.anchor_ckpt,
+            res,
+            is_best,
+            ctx.best_eval_pt10
+        );
+    }
+
+#ifdef HYDRA3_HAS_BC_RUST
+    const bool do_val_bc = (ctx.val_bc_manifest != nullptr) && (opt.val_bc_decisions > 0U) &&
+        (at_start ? opt.eval_at_start
+                  : (opt.val_bc_every > 0 && done_gens > 0U &&
+                     (done_gens % static_cast<std::uint64_t>(opt.val_bc_every)) == 0U));
+    if (do_val_bc) {
+        const BcEvalResult ev = run_bc_validation_mjai(
+            ctx.val_bc_manifest,
+            *ctx.params,
+            *ctx.runner,
+            opt.minibatch,
+            opt.val_bc_decisions,
+            static_cast<std::size_t>(opt.val_bc_workers),
+            hydra3::derive_seed(opt.seed, "ppo/val_bc", done_gens),
+            ctx.train_stream,
+            ctx.val_bc_cache
+        );
+        print_ppo_val_bc_json(done_gens, opt_step, ev);
+    }
+#else
+    (void)opt_step;
+#endif
+}
+
+void run_ppo_learn_and_chord(
+    PpoRunContext& ctx,
+    std::uint64_t generation,
+    std::uint64_t gen_seed,
+    int n_dec,
+    bool critic_only,
+    PpoGenMetrics& m,
+    PpoPhaseTimings& timings
+) {
+    const PpoOptions& opt = *ctx.opt;
+    ctx.ckpt_writer->wait_for_copy(ctx.train_stream);
+    if (opt.critic_warmup_gens > 0 && std::cmp_equal(generation, opt.critic_warmup_gens)) {
+        ctx.optim->reset_optimizer_async(ctx.train_stream);
+    }
+
+    const auto t_learn0 = Clock::now();
+    const auto n_dec_u = static_cast<std::size_t>(std::max(n_dec, 0));
+    auto prep_perm = [&](std::uint32_t* buf, int ep) noexcept {
+        std::iota(buf, buf + n_dec_u, 0U);
+        const std::uint64_t shuf_seed =
+            hydra3::derive_seed(gen_seed, "train/minibatch", static_cast<std::uint64_t>(ep));
+        fast_shuffle_u32(buf, n_dec_u, shuf_seed);
+    };
+    if (opt.epochs > 0 && n_dec > 0) {
+        prep_perm(ctx.h_perm[0]->data(), 0);
+    }
+
+    hydra3::PpoConfig ppo_cfg{};
+    ppo_cfg.bc_mode = false;
+    ppo_cfg.critic_only = critic_only;
+    ppo_cfg.ppo_lambda = ctx.cur_lambda;
+    ppo_cfg.clip = opt.ppo_clip;
+    ppo_cfg.value_coef = opt.value_coef;
+    ppo_cfg.entropy_coef = opt.entropy_coef;
+
+    hydra3::OptimizerConfig step_opt_cfg = *ctx.opt_cfg;
+    if (critic_only && opt.critic_warmup_lr > 0.0F) {
+        step_opt_cfg.lr = opt.critic_warmup_lr;
+        step_opt_cfg.min_lr = opt.critic_warmup_lr;
+        step_opt_cfg.warmup_steps = 0U;
+        step_opt_cfg.total_steps = 0U;
+    }
+
+    double sum_gn_mean = 0.0;
+    double sum_gn_clip = 0.0;
+    double sum_gn_enc = 0.0;
+    double sum_gn_act = 0.0;
+    double sum_gn_crit = 0.0;
+    double max_gn = 0.0;
+    int gn_weight_mb = 0;
+    for (int ep = 0; ep < opt.epochs; ++ep) {
+        std::jthread next_shuf;
+        if (ep + 1 < opt.epochs && n_dec > 0) {
+            std::uint32_t* next_buf = ctx.h_perm[static_cast<std::size_t>((ep + 1) & 1)]->data();
+            const int next_ep = ep + 1;
+            next_shuf = std::jthread([&prep_perm, next_buf, next_ep] noexcept {
+                prep_perm(next_buf, next_ep);
+            });
+        }
+
+        const auto st = ctx.mb_trainer->run_epoch_bf16(
+            *ctx.params,
+            *ctx.optim,
+            *ctx.trainer,
+            ctx.arch->gather,
+            ctx.h_perm[static_cast<std::size_t>(ep & 1)]->data(),
+            n_dec,
+            ppo_cfg,
+            step_opt_cfg,
+            ctx.train_stream,
+            ctx.h_legal_count->data(),
+            /*include_tail=*/true
+        );
+        if (next_shuf.joinable()) {
+            next_shuf.join();
+        }
+        m.sum_pol += st.policy_loss * static_cast<double>(st.trainable_decisions);
+        m.sum_ent += st.entropy * static_cast<double>(st.trainable_decisions);
+        m.sum_kl += st.approx_kl * static_cast<double>(st.trainable_decisions);
+        m.sum_clip += st.clip_fraction * static_cast<double>(st.trainable_decisions);
+        m.sum_val += st.value_loss * static_cast<double>(st.decisions_processed);
+        m.total_actor_rows += st.trainable_decisions;
+        m.total_val_rows += st.decisions_processed;
+        m.total_updates += st.minibatches;
+        m.total_skips += st.nonfinite_skips;
+        m.opt_step = st.opt_step;
+        m.grad_norm = static_cast<double>(st.last_grad_norm);
+        if (st.minibatches > 0) {
+            const auto wmb = static_cast<double>(st.minibatches);
+            sum_gn_mean += st.grad_norm_mean * wmb;
+            sum_gn_clip += st.grad_clip_frac * wmb;
+            sum_gn_enc += st.grad_norm_enc_mean * wmb;
+            sum_gn_act += st.grad_norm_actor_mean * wmb;
+            sum_gn_crit += st.grad_norm_critic_mean * wmb;
+            max_gn = std::max(max_gn, st.grad_norm_max);
+            gn_weight_mb += st.minibatches;
+        }
+        if (ep == 0) {
+            m.has_ep0_stats = true;
+            m.ep0_init_kl = st.first_mb_kl;
+            m.ep0_approx_kl = st.approx_kl;
+            m.ep0_clip_frac = st.clip_fraction;
+        } else if (ep == 1) {
+            m.has_ep1_stats = true;
+            m.ep1_approx_kl = st.approx_kl;
+            m.ep1_clip_frac = st.clip_fraction;
+        }
+    }
+    if (gn_weight_mb > 0) {
+        const double inv_w = 1.0 / static_cast<double>(gn_weight_mb);
+        m.grad_norm_mean = sum_gn_mean * inv_w;
+        m.grad_clip_frac = sum_gn_clip * inv_w;
+        m.grad_norm_enc_mean = sum_gn_enc * inv_w;
+        m.grad_norm_actor_mean = sum_gn_act * inv_w;
+        m.grad_norm_critic_mean = sum_gn_crit * inv_w;
+        m.grad_norm_max = max_gn;
+    }
+    m.eff_lr = compute_effective_lr(step_opt_cfg, m.opt_step);
+    timings.ppo_learn_ms = elapsed_ms(t_learn0, Clock::now());
+
+    if (!critic_only && ctx.chord_runner != nullptr) {
+        const auto t_ch0 = Clock::now();
+        const float mu_raw =
+            cosine_decay_scalar(opt.chord_coef, opt.chord_min_coef, generation, ctx.total_gens);
+        const float mu_chord = std::max(opt.chord_min_coef, std::round(mu_raw * 200.0F) / 200.0F);
+        m.cur_chord_coef = mu_chord;
+        const ChordStepStats ch = ctx.chord_runner->run_step(
+            *ctx.params,
+            *ctx.optim,
+            *ctx.trainer,
+            *ctx.mb_trainer,
+            *ctx.opt_cfg,
+            mu_chord,
+            ctx.train_stream
+        );
+        if (ch.ran) {
+            m.chord_ce = ch.ce;
+            m.chord_value_loss = ch.value_loss;
+            m.chord_skips = ch.skips;
+            m.chord_grad_norm = static_cast<double>(ch.last_grad_norm);
+            m.total_skips += ch.skips;
+            m.opt_step = ch.opt_step;
+            m.eff_lr = ch.eff_lr;
+        }
+        timings.chord_ms = elapsed_ms(t_ch0, Clock::now());
+    }
+}
+
+void save_ppo_generation_ckpts(
+    PpoRunContext& ctx,
+    int gi,
+    std::uint64_t generation,
+    std::uint64_t gen_seed,
+    PpoGenMetrics& m,
+    PpoPhaseTimings& timings
+) {
+    const PpoOptions& opt = *ctx.opt;
+    const auto t_save0 = Clock::now();
+    const std::uint64_t done_gens = generation + 1U;
+    const bool do_save_out = (done_gens % static_cast<std::uint64_t>(opt.save_every)) == 0U ||
+        (gi + 1) == opt.generations;
+    const bool do_snap =
+        (ctx.league_pool != nullptr && opt.snapshot_every > 0 &&
+         (done_gens % static_cast<std::uint64_t>(opt.snapshot_every)) == 0U);
+    if (do_save_out || do_snap) {
+        const hydra3::CheckpointMeta save_meta = make_ppo_ckpt_meta(ctx, done_gens, gen_seed);
+        const std::filesystem::path out_p = do_save_out ? opt.out_path : std::filesystem::path{};
+        const std::filesystem::path snap_p = do_snap
+            ? (opt.league_dir / std::format("gen_{:06}.safetensors", done_gens))
+            : std::filesystem::path{};
+        ctx.ckpt_writer->enqueue_save(
+            out_p,
+            snap_p,
+            *ctx.params,
+            do_save_out ? ctx.optim : nullptr,
+            save_meta,
+            ctx.train_stream
+        );
+        m.saved_ckpt = do_save_out;
+        if (do_snap) {
+            ctx.pending_snap_rescan = true;
+        }
+    }
+    timings.checkpoint_ms = elapsed_ms(t_save0, Clock::now());
+}
+
 void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen) {
     const PpoOptions& opt = *ctx.opt;
     const std::uint64_t generation = start_gen + static_cast<std::uint64_t>(gi);
     const std::uint64_t gen_seed = hydra3::derive_seed(opt.seed, "ppo/generation", generation);
 
+    if (ctx.pending_snap_rescan && ctx.ckpt_writer->is_idle()) {
+        ctx.ckpt_writer->wait();
+        ctx.league_pool->rescan();
+        ctx.pending_snap_rescan = false;
+    }
+
     hydra3::HardwareSampler hw_sampler(generation, opt.verbose);
     const auto t_gen0 = Clock::now();
+    PpoPhaseTimings timings{};
 
     int lg_games = 0;
     std::string opp_name;
     const hydra3::PolicyParams* opp_params = nullptr;
     if (ctx.league_pool != nullptr && ctx.league_collector != nullptr && opt.league_frac > 0.0F &&
         !ctx.league_pool->empty()) {
-        opp_params = ctx.league_pool->pick_opponent(gen_seed, opp_name);
+        if (ctx.cached_opp_params == nullptr ||
+            (generation % static_cast<std::uint64_t>(opt.league_rotate_every)) == 0U) {
+            ctx.cached_opp_params = ctx.league_pool->pick_opponent(gen_seed, ctx.cached_opp_name);
+        }
+        opp_params = ctx.cached_opp_params;
+        opp_name = ctx.cached_opp_name;
         if (opp_params != nullptr) {
-            const int want = static_cast<int>(
-                std::lround(static_cast<double>(opt.games) * static_cast<double>(opt.league_frac))
-            );
-            const int max_b = std::max(1, opt.games / 4);
-            const int lg_b = std::clamp((want + 2) / 4, 1, max_b);
-            lg_games = lg_b * 4;
+            lg_games = compute_league_games(opt.games, opt.league_frac);
         }
     }
     const int sp_games = opt.games - lg_games;
     ensure_rollout_batches(ctx, sp_games, lg_games, opt.seed);
 
-    ctx.arch->reset_cursors_async(ctx.train_stream);
-    hydra3::cuda_check(cudaStreamSynchronize(ctx.train_stream), "ppo reset sync");
+    cudaStream_t reset_stream = ctx.train_stream;
+    if (sp_games > 0) {
+        reset_stream = static_cast<cudaStream_t>(ctx.sp_batch->device_views().stream);
+    } else if (lg_games > 0) {
+        reset_stream = static_cast<cudaStream_t>(ctx.lg_batch->device_views().stream);
+    }
+    ctx.arch->reset_cursors_async(reset_stream);
 
     std::vector<std::uint64_t> all_seeds(static_cast<std::size_t>(opt.games));
     PpoGenMetrics m{};
@@ -416,17 +589,21 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
         opp_name,
         all_seeds,
         m,
+        timings,
         n_cand
     );
 
-    const float cur_kl = cosine_decay_scalar(opt.kl_coef, opt.kl_min_coef, gi, opt.generations);
-    const bool critic_only = (gi < opt.critic_warmup_gens);
+    const float cur_kl =
+        cosine_decay_scalar(opt.kl_coef, opt.kl_min_coef, generation, ctx.total_gens);
+    const bool critic_only = std::cmp_less(generation, opt.critic_warmup_gens);
     m.critic_only = critic_only;
+    m.cur_kl_coef = cur_kl;
 
     PpoAdvStageArgs acfg{};
     acfg.anchor_params = ctx.anchor_params;
     acfg.anchor_cache = ctx.anchor_cache;
     acfg.h_legal_count = ctx.h_legal_count->data();
+    acfg.h_pinned_adv_scratch = ctx.h_adv_scratch->data();
     acfg.total_games = opt.games;
     acfg.sp_games = sp_games;
     acfg.lg_games = lg_games;
@@ -439,10 +616,10 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
     acfg.gamma = opt.gamma;
     acfg.gae_lambda = opt.gae_lambda;
     acfg.actor_keep_frac = opt.actor_keep_frac;
+    acfg.critic_only = critic_only;
     acfg.adv_norm = opt.adv_norm;
     acfg.easyppo_norm = opt.easyppo_norm;
-    prepare_ppo_adv_stage(acfg, *ctx.runner, *ctx.arch, ctx.train_stream, m);
-    const auto t_roll1 = Clock::now();
+    prepare_ppo_adv_stage(acfg, *ctx.runner, *ctx.arch, ctx.train_stream, m, timings);
 
     if (!opt.record_path.empty() && ctx.sp_batch != nullptr && lg_games == 0) {
         record_ppo_generation(
@@ -459,57 +636,9 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
         );
     }
 
-    const auto t_learn0 = Clock::now();
-    std::iota(ctx.h_perm->data(), ctx.h_perm->data() + static_cast<std::size_t>(n_dec), 0U);
+    run_ppo_learn_and_chord(ctx, generation, gen_seed, n_dec, critic_only, m, timings);
 
-    hydra3::PpoConfig ppo_cfg{};
-    ppo_cfg.bc_mode = false;
-    ppo_cfg.critic_only = critic_only;
-    ppo_cfg.ppo_lambda = ctx.cur_lambda;
-
-    for (int ep = 0; ep < opt.epochs; ++ep) {
-        const std::uint64_t shuf_seed =
-            hydra3::derive_seed(gen_seed, "train/minibatch", static_cast<std::uint64_t>(ep));
-        fast_shuffle_u32(ctx.h_perm->data(), static_cast<std::size_t>(n_dec), shuf_seed);
-        const auto st = ctx.mb_trainer->run_epoch_bf16(
-            *ctx.params,
-            *ctx.optim,
-            *ctx.trainer,
-            ctx.arch->gather,
-            ctx.h_perm->data(),
-            n_dec,
-            ppo_cfg,
-            *ctx.opt_cfg,
-            ctx.train_stream,
-            ctx.h_legal_count->data(),
-            /*include_tail=*/true
-        );
-        m.sum_pol += st.policy_loss * static_cast<double>(st.trainable_decisions);
-        m.sum_ent += st.entropy * static_cast<double>(st.trainable_decisions);
-        m.sum_kl += st.approx_kl * static_cast<double>(st.trainable_decisions);
-        m.sum_clip += st.clip_fraction * static_cast<double>(st.trainable_decisions);
-        m.sum_val += st.value_loss * static_cast<double>(st.decisions_processed);
-        m.total_actor_rows += st.trainable_decisions;
-        m.total_val_rows += st.decisions_processed;
-        m.total_updates += st.minibatches;
-        m.total_skips += st.nonfinite_skips;
-    }
-    if (!critic_only && ctx.chord_runner != nullptr) {
-        const float mu_chord =
-            cosine_decay_scalar(opt.chord_coef, opt.chord_min_coef, gi, opt.generations);
-        m.chord_ce = ctx.chord_runner->run_step(
-            *ctx.params,
-            *ctx.optim,
-            *ctx.trainer,
-            *ctx.mb_trainer,
-            *ctx.opt_cfg,
-            mu_chord,
-            ctx.train_stream
-        );
-    }
-    const auto t_learn1 = Clock::now();
-
-    if (opt.dinkelbach_adaptive && m.has_league_dstar) {
+    if (opt.dinkelbach_adaptive && !critic_only && m.has_league_dstar) {
         const auto target_lam = static_cast<float>(m.league_d_star + 2.0);
         ctx.cur_lambda = std::clamp(
             (1.0F - opt.lambda_ema) * ctx.cur_lambda + opt.lambda_ema * target_lam,
@@ -518,24 +647,14 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
         );
     }
 
-    const auto t_save0 = Clock::now();
-    hydra3::CheckpointMeta save_meta{};
-    save_meta.config = ctx.params->config();
-    save_meta.updates = generation + 1U;
-    save_meta.has_optimizer = true;
-    save_meta.opt_cfg = *ctx.opt_cfg;
-    save_meta.has_rng = true;
-    save_meta.rng_seed = gen_seed;
-    hydra3::save_checkpoint_v2(opt.out_path, *ctx.params, ctx.optim, save_meta, ctx.train_stream);
-    if (ctx.league_pool != nullptr && opt.snapshot_every > 0 &&
-        ((gi + 1) % opt.snapshot_every) == 0) {
-        const std::filesystem::path snap_path =
-            opt.league_dir / std::format("gen_{:06}.safetensors", generation + 1U);
-        hydra3::save_checkpoint_v2(snap_path, *ctx.params, nullptr, save_meta, ctx.train_stream);
-        ctx.league_pool->rescan();
-    }
-    const auto t_save1 = Clock::now();
+    save_ppo_generation_ckpts(ctx, gi, generation, gen_seed, m, timings);
+
+    const auto t_eval0 = Clock::now();
+    maybe_run_periodic_evals(ctx, generation + 1U, m.opt_step, false);
+    timings.eval_ms = elapsed_ms(t_eval0, Clock::now());
+
     hw_sampler.stop();
+    timings.total_ms = elapsed_ms(t_gen0, Clock::now());
 
     print_ppo_generation_json(
         generation,
@@ -545,14 +664,28 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
         n_dec,
         m,
         opt.telemetry,
-        t_gen0,
-        t_roll1,
-        t_learn0,
-        t_learn1,
-        t_save0,
-        t_save1
+        timings
     );
 }
+
+#ifdef HYDRA3_HAS_BC_RUST
+struct PpoValManifestGuard {
+    H3BcManifest* m = nullptr;
+
+    ~PpoValManifestGuard() {
+        if (m != nullptr) {
+            h3_bc_manifest_free(m);
+            m = nullptr;
+        }
+    }
+
+    PpoValManifestGuard() = default;
+    PpoValManifestGuard(const PpoValManifestGuard&) = delete;
+    PpoValManifestGuard& operator=(const PpoValManifestGuard&) = delete;
+    PpoValManifestGuard(PpoValManifestGuard&&) = delete;
+    PpoValManifestGuard& operator=(PpoValManifestGuard&&) = delete;
+};
+#endif
 
 }  // namespace
 
@@ -564,14 +697,24 @@ int cmd_ppo(const std::vector<std::string>& args) {
     hydra3::PolicyParams params(init_meta.config);
     hydra3::PolicyOptimState optim(params);
     hydra3::CheckpointMeta loaded_meta{};
-    hydra3::load_checkpoint_v2(opt.init_path, params, &optim, &loaded_meta);
+    hydra3::load_checkpoint_v2(
+        opt.init_path,
+        params,
+        opt.reset_opt ? nullptr : &optim,
+        &loaded_meta
+    );
 
-    hydra3::OptimizerConfig opt_cfg =
-        loaded_meta.has_optimizer ? loaded_meta.opt_cfg : hydra3::OptimizerConfig{};
+    hydra3::OptimizerConfig opt_cfg = (loaded_meta.has_optimizer && !opt.reset_opt)
+        ? loaded_meta.opt_cfg
+        : hydra3::OptimizerConfig{};
     opt_cfg.lr = opt.lr;
     opt_cfg.min_lr = opt.min_lr;
+    opt_cfg.beta2 = opt.beta2;
+    opt_cfg.weight_decay = opt.weight_decay;
+    opt_cfg.max_grad_norm = opt.max_grad_norm;
     opt_cfg.warmup_steps = opt.warmup_steps;
     opt_cfg.total_steps = opt.total_steps;
+    opt_cfg.grad_accum = opt.grad_accum;
 
     const std::uint32_t cap_dec = static_cast<std::uint32_t>(std::max(opt.games * 1450, 262144));
     const std::uint32_t cap_act = cap_dec * 10U;
@@ -597,10 +740,14 @@ int cmd_ppo(const std::vector<std::string>& args) {
     std::unique_ptr<hydra3::LeagueRolloutCollector> league_collector;
     if (!opt.league_dir.empty()) {
         std::filesystem::create_directories(opt.league_dir);
-        league_pool = std::make_unique<LeaguePool>(opt.league_dir);
-        if (opt.league_frac > 0.0F) {
-            league_collector =
-                std::make_unique<hydra3::LeagueRolloutCollector>(init_meta.config, opt.games, 16);
+        league_pool = std::make_unique<LeaguePool>(opt.league_dir, anchor_params.get());
+        const int max_lg_games = compute_league_games(opt.games, opt.league_frac);
+        if (max_lg_games > 0) {
+            league_collector = std::make_unique<hydra3::LeagueRolloutCollector>(
+                init_meta.config,
+                max_lg_games,
+                16
+            );
         }
     }
     std::unique_ptr<ChordBcRunner> chord_runner;
@@ -612,12 +759,52 @@ int cmd_ppo(const std::vector<std::string>& args) {
             opt.chord_decisions,
             opt.minibatch,
             opt.lr,
-            0.5F,
+            opt.chord_value_coef,
             opt.use_fp8,
             opt.seed,
-            init_meta.config
+            init_meta.config,
+            opt.chord_manifest,
+            opt.chord_workers
         );
     }
+
+#ifdef HYDRA3_HAS_BC_RUST
+    PpoValManifestGuard val_bc_guard{};
+    if (opt.val_bc_every > 0 || (opt.eval_at_start && !opt.val_bc_dir.empty())) {
+        const std::filesystem::path vdir =
+            opt.val_bc_dir.empty() ? opt.chord_bc_dir : opt.val_bc_dir;
+        if (!vdir.empty()) {
+            const std::filesystem::path vman =
+                opt.val_bc_manifest.empty() ? opt.chord_manifest : opt.val_bc_manifest;
+            const std::string vdir_str = vdir.string();
+            const std::string vman_str = vman.string();
+            const std::size_t val_games_hint =
+                opt.val_bc_dirs_csv.empty() ? read_manifest_val_count(vman) : 0U;
+            H3BcManifestSummary vmsum{};
+            val_bc_guard.m = h3_bc_index_corpus_filtered(
+                vdir_str.c_str(),
+                opt.seed,
+                val_games_hint,
+                vman.empty() ? nullptr : vman_str.c_str(),
+                nullptr,
+                opt.val_bc_dirs_csv.empty() ? nullptr : opt.val_bc_dirs_csv.c_str(),
+                opt.val_bc_tenhou_00a9_only ? 1 : 0,
+                &vmsum
+            );
+            if (val_bc_guard.m == nullptr) {
+                throw std::runtime_error(
+                    std::string("val_bc h3_bc_index_corpus_filtered failed: ") + h3_bc_last_error()
+                );
+            }
+            if (vmsum.val_count == 0U) {
+                throw std::runtime_error(
+                    "val_bc manifest has 0 validation games (pass --val-bc-dirs or a manifest with "
+                    "val_paths)"
+                );
+            }
+        }
+    }
+#endif
 
     cudaStream_t train_stream = nullptr;
     hydra3::cuda_check(
@@ -633,37 +820,53 @@ int cmd_ppo(const std::vector<std::string>& args) {
 
     try {
         PinnedBuffer<std::uint8_t> h_legal_count(cap_dec);
-        PinnedBuffer<std::uint32_t> h_perm(cap_dec);
-        PpoRunContext ctx{
-            &opt,
-            &tables,
-            &params,
-            &optim,
-            &runner,
-            &trainer,
-            &mb_trainer,
-            &arch,
-            &h_legal_count,
-            &h_perm,
-            &opt_cfg,
-            anchor_params.get(),
-            anchor_cache.get(),
-            league_pool.get(),
-            league_collector.get(),
-            chord_runner.get(),
-            train_stream,
-            nullptr,
-            nullptr,
-            nullptr,
-            -1,
-            -1,
-            opt.ppo_lambda,
-        };
+        PinnedBuffer<std::uint32_t> h_perm0(cap_dec);
+        PinnedBuffer<std::uint32_t> h_perm1(cap_dec);
+        PinnedBuffer<double> h_adv_scratch(hydra3::kernels::kAdvScratchDoubles);
+        BcValCache val_bc_cache;
+        hydra3::AsyncCheckpointWriter ckpt_writer;
 
-        const std::uint64_t start_gen = loaded_meta.updates;
+        const std::uint64_t start_gen = opt.reset_opt ? 0ULL : loaded_meta.updates;
+        const std::uint64_t total_gens = start_gen + static_cast<std::uint64_t>(opt.generations);
+        const std::uint32_t start_opt_step = opt.reset_opt ? 0U : loaded_meta.opt_step;
+        float init_lambda = opt.ppo_lambda;
+        if (!opt.reset_opt && opt.dinkelbach_adaptive && loaded_meta.has_ppo_lambda) {
+            init_lambda = std::clamp(loaded_meta.ppo_lambda, opt.lambda_min, opt.lambda_max);
+        }
+
+        PpoRunContext ctx{};
+        ctx.opt = &opt;
+        ctx.tables = &tables;
+        ctx.params = &params;
+        ctx.optim = &optim;
+        ctx.runner = &runner;
+        ctx.trainer = &trainer;
+        ctx.mb_trainer = &mb_trainer;
+        ctx.arch = &arch;
+        ctx.h_legal_count = &h_legal_count;
+        ctx.h_perm = {&h_perm0, &h_perm1};
+        ctx.h_adv_scratch = &h_adv_scratch;
+        ctx.opt_cfg = &opt_cfg;
+        ctx.anchor_params = anchor_params.get();
+        ctx.anchor_cache = anchor_cache.get();
+        ctx.league_pool = league_pool.get();
+        ctx.league_collector = league_collector.get();
+        ctx.chord_runner = chord_runner.get();
+#ifdef HYDRA3_HAS_BC_RUST
+        ctx.val_bc_manifest = val_bc_guard.m;
+#endif
+        ctx.val_bc_cache = &val_bc_cache;
+        ctx.ckpt_writer = &ckpt_writer;
+        ctx.train_stream = train_stream;
+        ctx.total_gens = total_gens;
+        ctx.cur_lambda = init_lambda;
+
+        print_ppo_start_json(opt, opt_cfg, start_gen, start_opt_step, params.total_numel());
+        maybe_run_periodic_evals(ctx, start_gen, start_opt_step, true);
         for (int gi = 0; gi < opt.generations; ++gi) {
             run_one_ppo_generation(ctx, gi, start_gen);
         }
+        ckpt_writer.wait();
     } catch (...) {
         stream_cleanup();
         throw;

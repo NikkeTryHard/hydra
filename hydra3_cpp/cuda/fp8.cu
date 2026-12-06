@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "hydra3/kernels.cuh"
 
@@ -94,176 +95,239 @@ __device__ __forceinline__ void store_cg_v4_b32(void* ptr, uint4 v) {
         : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
-// One CTA per weight matrix: computes exact per-tensor absmax in pass 1 and
-// quantizes BF16 -> FP8 E4M3 in pass 2, writing the dequantization scale.
-__global__ __launch_bounds__(256) void quantize_fp8_weights_kernel(Fp8WeightBatch batch) {
+__device__ __forceinline__ uint4 load_cs_v4_u32(const void* ptr) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float amax_bf16x8(uint4 v) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    const float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    const float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+    return fmaxf(m0, m1);
+}
+
+template <typename Fp8x2T>
+__device__ __forceinline__ std::uint32_t pack_fp8x4_pair(float2 a, float2 b, float inv_scale) {
+    const Fp8x2T p0(make_float2(a.x * inv_scale, a.y * inv_scale));
+    const Fp8x2T p1(make_float2(b.x * inv_scale, b.y * inv_scale));
+    return static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
+}
+
+template <typename Fp8x2T>
+__device__ __forceinline__ uint2 pack_bf16x8_fp8(uint4 raw, float inv_scale) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+    return make_uint2(
+        pack_fp8x4_pair<Fp8x2T>(f0, f1, inv_scale),
+        pack_fp8x4_pair<Fp8x2T>(f2, f3, inv_scale)
+    );
+}
+
+__device__ __forceinline__ void flush_warp_amax(float local_max, std::uint32_t* d_amax_cur) {
+    local_max = warp_max(local_max);
+    if ((threadIdx.x & 31U) == 0U && d_amax_cur != nullptr && isfinite(local_max)) {
+        const std::uint32_t u = __float_as_uint(local_max);
+        if (u > *d_amax_cur) {
+            atomicMax(d_amax_cur, u);
+        }
+    }
+}
+
+constexpr std::size_t kWeightChunkElems = 32768U;
+constexpr std::size_t kWeightMaxChunks = 64U;
+
+__host__ __device__ __forceinline__ std::size_t weight_mat_chunks(std::size_t n) noexcept {
+    const std::size_t c = (n + kWeightChunkElems - 1U) / kWeightChunkElems;
+    return (c == 0U) ? 1U : ((c > kWeightMaxChunks) ? kWeightMaxChunks : c);
+}
+
+struct Fp8WeightScaleBatch {
+    float* scale[Fp8WeightBatch::kMaxMats]{};
+    int count = 0;
+};
+
+__global__ __launch_bounds__(256) void zero_fp8_weight_amax_kernel(Fp8WeightScaleBatch sb) {
+    for (int i = static_cast<int>(threadIdx.x); i < sb.count; i += 256) {
+        *reinterpret_cast<std::uint32_t*>(sb.scale[i]) = 0U;
+    }
+}
+
+// Multi-CTA per-matrix absmax reduction using vectorized 16B loads and a single
+// atomicMax per CTA into batch.scale[m] (reused as u32 amax before finalize).
+__global__ __launch_bounds__(256) void reduce_fp8_weight_amax_kernel(Fp8WeightBatch batch) {
     const int m_idx = static_cast<int>(blockIdx.x);
     if (m_idx >= batch.count) {
         return;
     }
-    const __nv_bfloat16* src = batch.src[m_idx];
-    auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(batch.dst[m_idx]);
-    float* scale_out = batch.scale[m_idx];
     const std::size_t n = batch.numel[m_idx];
+    const std::size_t m_chunks = weight_mat_chunks(n);
+    const std::size_t chunk = static_cast<std::size_t>(blockIdx.y);
+    if (chunk >= m_chunks) {
+        return;
+    }
+    const __nv_bfloat16* src = batch.src[m_idx];
     const std::size_t n8 = n / 8U;
+    const std::size_t per_c = (n8 + m_chunks - 1U) / m_chunks;
+    const std::size_t i0 = chunk * per_c;
+    const std::size_t i1 = (i0 + per_c < n8) ? (i0 + per_c) : n8;
 
     const auto* src_v = reinterpret_cast<const uint4*>(src);
     float local_max = 0.0f;
-    for (std::size_t i = threadIdx.x; i < n8; i += 256U) {
-        const uint4 v = src_v[i];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        local_max = fmaxf(local_max, fmaxf(fabsf(f0.x), fabsf(f0.y)));
-        local_max = fmaxf(local_max, fmaxf(fabsf(f1.x), fabsf(f1.y)));
-        local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
-        local_max = fmaxf(local_max, fmaxf(fabsf(f3.x), fabsf(f3.y)));
+    for (std::size_t i = i0 + static_cast<std::size_t>(threadIdx.x); i < i1; i += 256U) {
+        local_max = fmaxf(local_max, amax_bf16x8(src_v[i]));
     }
-    const std::size_t tail_start = n8 * 8U;
-    for (std::size_t i = tail_start + threadIdx.x; i < n; i += 256U) {
-        local_max = fmaxf(local_max, fabsf(__bfloat162float(src[i])));
+    if (chunk + 1U == m_chunks) {
+        for (std::size_t i = n8 * 8U + static_cast<std::size_t>(threadIdx.x); i < n; i += 256U) {
+            local_max = fmaxf(local_max, fabsf(__bfloat162float(src[i])));
+        }
     }
-
     local_max = warp_max(local_max);
     __shared__ float s_wmax[8];
     if ((threadIdx.x & 31U) == 0U) {
         s_wmax[threadIdx.x >> 5U] = local_max;
     }
     __syncthreads();
-
-    __shared__ float s_inv_scale;
     if (threadIdx.x == 0U) {
         float amax = 0.0f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) {
             amax = fmaxf(amax, s_wmax[w]);
         }
-        const float scale = fmaxf(amax * (1.0f / kFp8E4M3Max), kMinFp8Scale);
-        *scale_out = scale;
-        s_inv_scale = 1.0f / scale;
+        if (isfinite(amax) && amax > 0.0f) {
+            atomicMax(reinterpret_cast<std::uint32_t*>(batch.scale[m_idx]), __float_as_uint(amax));
+        }
     }
-    __syncthreads();
+}
 
-    const float inv_scale = s_inv_scale;
+__global__ __launch_bounds__(256) void finalize_fp8_weight_scales_kernel(Fp8WeightScaleBatch sb) {
+    for (int i = static_cast<int>(threadIdx.x); i < sb.count; i += 256) {
+        const std::uint32_t u = *reinterpret_cast<const std::uint32_t*>(sb.scale[i]);
+        const float amax = __uint_as_float(u);
+        *sb.scale[i] =
+            isfinite(amax) ? fmaxf(amax * (1.0f / kFp8E4M3Max), kMinFp8Scale) : kMinFp8Scale;
+    }
+}
+
+// Multi-CTA BF16 -> FP8 E4M3 quantization using finalized per-matrix scales.
+__global__ __launch_bounds__(256) void quantize_fp8_weights_kernel(Fp8WeightBatch batch) {
+    const int m_idx = static_cast<int>(blockIdx.x);
+    if (m_idx >= batch.count) {
+        return;
+    }
+    const std::size_t n = batch.numel[m_idx];
+    const std::size_t m_chunks = weight_mat_chunks(n);
+    const std::size_t chunk = static_cast<std::size_t>(blockIdx.y);
+    if (chunk >= m_chunks) {
+        return;
+    }
+    const __nv_bfloat16* src = batch.src[m_idx];
+    auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(batch.dst[m_idx]);
+    const float inv_scale = 1.0f / (*batch.scale[m_idx]);
     std::uint8_t* dst_t = batch.dst_t[m_idx];
     const auto rows_u = static_cast<std::size_t>(batch.rows[m_idx]);
     const auto cols_u = static_cast<std::size_t>(batch.cols[m_idx]);
-    if (dst_t != nullptr && (rows_u % 64U) == 0U && (cols_u % 64U) == 0U) {
-        // Vectorized 64x64 SMEM tile quantize + transpose (256 threads: 16B uint4
-        // BF16 reads, 8B uint2 E4M3 writes, 4x fewer barriers than 32x32).
+    if (dst_t != nullptr && rows_u > 0U && cols_u > 0U && (rows_u % 64U) == 0U &&
+        (cols_u % 64U) == 0U) {
         __shared__ std::uint8_t s_tile64[64][65];
-        const std::size_t lr0 = static_cast<std::size_t>(threadIdx.x >> 3U);  // 0..31
-        const std::size_t lc8 = static_cast<std::size_t>(threadIdx.x & 7U) * 8U;  // 0..56
-        for (std::size_t rb = 0U; rb < rows_u; rb += 64U) {
-            for (std::size_t cb = 0U; cb < cols_u; cb += 64U) {
+        const std::size_t lr0 = static_cast<std::size_t>(threadIdx.x >> 3U);
+        const std::size_t lc8 = static_cast<std::size_t>(threadIdx.x & 7U) * 8U;
+        const std::size_t num_ct = cols_u / 64U;
+        const std::size_t total_tiles = (rows_u / 64U) * num_ct;
+        for (std::size_t t = chunk; t < total_tiles; t += m_chunks) {
+            const std::size_t rb = (t / num_ct) * 64U;
+            const std::size_t cb = (t % num_ct) * 64U;
 #pragma unroll
-                for (std::size_t p = 0U; p < 2U; ++p) {
-                    const std::size_t lr = lr0 + p * 32U;
-                    const std::size_t r = rb + lr;
-                    const std::size_t c = cb + lc8;
-                    const uint4 raw = *reinterpret_cast<const uint4*>(src + r * cols_u + c);
-                    const float2 f0 =
-                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-                    const float2 f1 =
-                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-                    const float2 f2 =
-                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
-                    const float2 f3 =
-                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
-                    const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-                    const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-                    const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-                    const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-                    const std::uint32_t lo = static_cast<std::uint32_t>(p0.__x) |
-                        (static_cast<std::uint32_t>(p1.__x) << 16U);
-                    const std::uint32_t hi = static_cast<std::uint32_t>(p2.__x) |
-                        (static_cast<std::uint32_t>(p3.__x) << 16U);
-                    *reinterpret_cast<uint2*>(dst + r * cols_u + c) = make_uint2(lo, hi);
-                    s_tile64[lr][lc8 + 0U] = static_cast<std::uint8_t>(lo & 0xFFU);
-                    s_tile64[lr][lc8 + 1U] = static_cast<std::uint8_t>((lo >> 8U) & 0xFFU);
-                    s_tile64[lr][lc8 + 2U] = static_cast<std::uint8_t>((lo >> 16U) & 0xFFU);
-                    s_tile64[lr][lc8 + 3U] = static_cast<std::uint8_t>((lo >> 24U) & 0xFFU);
-                    s_tile64[lr][lc8 + 4U] = static_cast<std::uint8_t>(hi & 0xFFU);
-                    s_tile64[lr][lc8 + 5U] = static_cast<std::uint8_t>((hi >> 8U) & 0xFFU);
-                    s_tile64[lr][lc8 + 6U] = static_cast<std::uint8_t>((hi >> 16U) & 0xFFU);
-                    s_tile64[lr][lc8 + 7U] = static_cast<std::uint8_t>((hi >> 24U) & 0xFFU);
-                }
-                __syncthreads();
-#pragma unroll
-                for (std::size_t p = 0U; p < 2U; ++p) {
-                    const std::size_t lr = lr0 + p * 32U;
-                    const std::uint32_t tlo = static_cast<std::uint32_t>(s_tile64[lc8 + 0U][lr]) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 1U][lr]) << 8U) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 2U][lr]) << 16U) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 3U][lr]) << 24U);
-                    const std::uint32_t thi = static_cast<std::uint32_t>(s_tile64[lc8 + 4U][lr]) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 5U][lr]) << 8U) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 6U][lr]) << 16U) |
-                        (static_cast<std::uint32_t>(s_tile64[lc8 + 7U][lr]) << 24U);
-                    *reinterpret_cast<uint2*>(dst_t + (cb + lr) * rows_u + (rb + lc8)) =
-                        make_uint2(tlo, thi);
-                }
-                __syncthreads();
-            }
-        }
-        return;
-    }
-    if (dst_t != nullptr && (rows_u % 32U) == 0U && (cols_u % 32U) == 0U) {
-        // Vectorized 32x32 SMEM tile quantize + transpose (256 threads: 32 rows x 8
-        // 4-element vectors -> 8B coalesced BF16 reads, 4B coalesced E4M3 writes).
-        __shared__ std::uint8_t s_tile[32][33];
-        const std::size_t lr = static_cast<std::size_t>(threadIdx.x >> 3U);  // 0..31
-        const std::size_t lc4 = static_cast<std::size_t>(threadIdx.x & 7U) * 4U;  // 0..28
-        for (std::size_t rb = 0U; rb < rows_u; rb += 32U) {
-            for (std::size_t cb = 0U; cb < cols_u; cb += 32U) {
+            for (std::size_t p = 0U; p < 2U; ++p) {
+                const std::size_t lr = lr0 + p * 32U;
                 const std::size_t r = rb + lr;
-                const std::size_t c = cb + lc4;
-                const uint2 raw = *reinterpret_cast<const uint2*>(src + r * cols_u + c);
-                const float2 f0 =
-                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-                const float2 f1 =
-                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-                const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-                const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-                const std::uint32_t packed = static_cast<std::uint32_t>(p0.__x) |
-                    (static_cast<std::uint32_t>(p1.__x) << 16U);
-                *reinterpret_cast<std::uint32_t*>(dst + r * cols_u + c) = packed;
-                s_tile[lr][lc4 + 0U] = static_cast<std::uint8_t>(packed & 0xFFU);
-                s_tile[lr][lc4 + 1U] = static_cast<std::uint8_t>((packed >> 8U) & 0xFFU);
-                s_tile[lr][lc4 + 2U] = static_cast<std::uint8_t>((packed >> 16U) & 0xFFU);
-                s_tile[lr][lc4 + 3U] = static_cast<std::uint8_t>((packed >> 24U) & 0xFFU);
-                __syncthreads();
-                const std::uint32_t tpacked = static_cast<std::uint32_t>(s_tile[lc4 + 0U][lr]) |
-                    (static_cast<std::uint32_t>(s_tile[lc4 + 1U][lr]) << 8U) |
-                    (static_cast<std::uint32_t>(s_tile[lc4 + 2U][lr]) << 16U) |
-                    (static_cast<std::uint32_t>(s_tile[lc4 + 3U][lr]) << 24U);
-                *reinterpret_cast<std::uint32_t*>(dst_t + (cb + lr) * rows_u + (rb + lc4)) =
-                    tpacked;
-                __syncthreads();
+                const std::size_t c = cb + lc8;
+                const uint4 raw = load_cs_v4_u32(src + r * cols_u + c);
+                const uint2 pk = pack_bf16x8_fp8<__nv_fp8x2_e4m3>(raw, inv_scale);
+                *reinterpret_cast<uint2*>(dst + r * cols_u + c) = pk;
+                s_tile64[lr][lc8 + 0U] = static_cast<std::uint8_t>(pk.x & 0xFFU);
+                s_tile64[lr][lc8 + 1U] = static_cast<std::uint8_t>((pk.x >> 8U) & 0xFFU);
+                s_tile64[lr][lc8 + 2U] = static_cast<std::uint8_t>((pk.x >> 16U) & 0xFFU);
+                s_tile64[lr][lc8 + 3U] = static_cast<std::uint8_t>((pk.x >> 24U) & 0xFFU);
+                s_tile64[lr][lc8 + 4U] = static_cast<std::uint8_t>(pk.y & 0xFFU);
+                s_tile64[lr][lc8 + 5U] = static_cast<std::uint8_t>((pk.y >> 8U) & 0xFFU);
+                s_tile64[lr][lc8 + 6U] = static_cast<std::uint8_t>((pk.y >> 16U) & 0xFFU);
+                s_tile64[lr][lc8 + 7U] = static_cast<std::uint8_t>((pk.y >> 24U) & 0xFFU);
             }
+            __syncthreads();
+#pragma unroll
+            for (std::size_t p = 0U; p < 2U; ++p) {
+                const std::size_t lr = lr0 + p * 32U;
+                const std::uint32_t tlo = static_cast<std::uint32_t>(s_tile64[lc8 + 0U][lr]) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 1U][lr]) << 8U) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 2U][lr]) << 16U) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 3U][lr]) << 24U);
+                const std::uint32_t thi = static_cast<std::uint32_t>(s_tile64[lc8 + 4U][lr]) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 5U][lr]) << 8U) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 6U][lr]) << 16U) |
+                    (static_cast<std::uint32_t>(s_tile64[lc8 + 7U][lr]) << 24U);
+                *reinterpret_cast<uint2*>(dst_t + (cb + lr) * rows_u + (rb + lc8)) =
+                    make_uint2(tlo, thi);
+            }
+            __syncthreads();
         }
         return;
     }
-    auto* dst_v = reinterpret_cast<uint2*>(dst);
-    for (std::size_t i = threadIdx.x; i < n8; i += 256U) {
-        const uint4 v = src_v[i];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-        const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-        const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-        const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-        const std::uint32_t lo =
-            static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-        const std::uint32_t hi =
-            static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-        dst_v[i] = make_uint2(lo, hi);
+    if (dst_t != nullptr && rows_u > 0U && cols_u > 0U && (rows_u % 32U) == 0U &&
+        (cols_u % 32U) == 0U) {
+        __shared__ std::uint8_t s_tile[32][33];
+        const std::size_t lr = static_cast<std::size_t>(threadIdx.x >> 3U);
+        const std::size_t lc4 = static_cast<std::size_t>(threadIdx.x & 7U) * 4U;
+        const std::size_t num_ct = cols_u / 32U;
+        const std::size_t total_tiles = (rows_u / 32U) * num_ct;
+        for (std::size_t t = chunk; t < total_tiles; t += m_chunks) {
+            const std::size_t rb = (t / num_ct) * 32U;
+            const std::size_t cb = (t % num_ct) * 32U;
+            const std::size_t r = rb + lr;
+            const std::size_t c = cb + lc4;
+            const uint2 raw = *reinterpret_cast<const uint2*>(src + r * cols_u + c);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
+            const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
+            const std::uint32_t packed =
+                static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
+            *reinterpret_cast<std::uint32_t*>(dst + r * cols_u + c) = packed;
+            s_tile[lr][lc4 + 0U] = static_cast<std::uint8_t>(packed & 0xFFU);
+            s_tile[lr][lc4 + 1U] = static_cast<std::uint8_t>((packed >> 8U) & 0xFFU);
+            s_tile[lr][lc4 + 2U] = static_cast<std::uint8_t>((packed >> 16U) & 0xFFU);
+            s_tile[lr][lc4 + 3U] = static_cast<std::uint8_t>((packed >> 24U) & 0xFFU);
+            __syncthreads();
+            const std::uint32_t tpacked = static_cast<std::uint32_t>(s_tile[lc4 + 0U][lr]) |
+                (static_cast<std::uint32_t>(s_tile[lc4 + 1U][lr]) << 8U) |
+                (static_cast<std::uint32_t>(s_tile[lc4 + 2U][lr]) << 16U) |
+                (static_cast<std::uint32_t>(s_tile[lc4 + 3U][lr]) << 24U);
+            *reinterpret_cast<std::uint32_t*>(dst_t + (cb + lr) * rows_u + (rb + lc4)) = tpacked;
+            __syncthreads();
+        }
+        return;
     }
-    for (std::size_t i = tail_start + threadIdx.x; i < n; i += 256U) {
-        dst[i] = __nv_fp8_e4m3(__bfloat162float(src[i]) * inv_scale);
+    const std::size_t n8 = n / 8U;
+    const std::size_t per_c = (n8 + m_chunks - 1U) / m_chunks;
+    const std::size_t i0 = chunk * per_c;
+    const std::size_t i1 = (i0 + per_c < n8) ? (i0 + per_c) : n8;
+    const auto* src_v = reinterpret_cast<const uint4*>(src);
+    auto* dst_v = reinterpret_cast<uint2*>(dst);
+    for (std::size_t i = i0 + static_cast<std::size_t>(threadIdx.x); i < i1; i += 256U) {
+        dst_v[i] = pack_bf16x8_fp8<__nv_fp8x2_e4m3>(load_cs_v4_u32(src_v + i), inv_scale);
+    }
+    if (chunk + 1U == m_chunks) {
+        for (std::size_t i = n8 * 8U + static_cast<std::size_t>(threadIdx.x); i < n; i += 256U) {
+            dst[i] = __nv_fp8_e4m3(__bfloat162float(src[i]) * inv_scale);
+        }
     }
 }
 
@@ -284,20 +348,15 @@ __global__ __launch_bounds__(256) void reduce_amax_bf16_vec8_kernel(
     float local_max = kPosOnlyForGelu ? 0.17f : 0.0f;
     for (std::size_t i = tid; i < n8; i += stride) {
         const uint4 v = src_v[i];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
         if constexpr (kPosOnlyForGelu) {
-            local_max = fmaxf(local_max, fmaxf(f0.x, f0.y));
-            local_max = fmaxf(local_max, fmaxf(f1.x, f1.y));
-            local_max = fmaxf(local_max, fmaxf(f2.x, f2.y));
-            local_max = fmaxf(local_max, fmaxf(f3.x, f3.y));
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+            local_max = fmaxf(local_max, fmaxf(fmaxf(f0.x, f0.y), fmaxf(f1.x, f1.y)));
+            local_max = fmaxf(local_max, fmaxf(fmaxf(f2.x, f2.y), fmaxf(f3.x, f3.y)));
         } else {
-            local_max = fmaxf(local_max, fmaxf(fabsf(f0.x), fabsf(f0.y)));
-            local_max = fmaxf(local_max, fmaxf(fabsf(f1.x), fabsf(f1.y)));
-            local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
-            local_max = fmaxf(local_max, fmaxf(fabsf(f3.x), fabsf(f3.y)));
+            local_max = fmaxf(local_max, amax_bf16x8(v));
         }
     }
 
@@ -342,28 +401,8 @@ __global__ __launch_bounds__(256) void bf16_to_fp8_vec8_kernel(
         return;
     }
     const uint4 v = reinterpret_cast<const uint4*>(src)[idx];
-    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    std::uint32_t lo = 0U;
-    std::uint32_t hi = 0U;
-    if constexpr (kIsE5M2) {
-        const __nv_fp8x2_e5m2 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-        const __nv_fp8x2_e5m2 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-        const __nv_fp8x2_e5m2 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-        const __nv_fp8x2_e5m2 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-        lo = static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-        hi = static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-    } else {
-        const __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-        const __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-        const __nv_fp8x2_e4m3 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-        const __nv_fp8x2_e4m3 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-        lo = static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-        hi = static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-    }
-    reinterpret_cast<uint2*>(dst)[idx] = make_uint2(lo, hi);
+    using Fp8x2T = std::conditional_t<kIsE5M2, __nv_fp8x2_e5m2, __nv_fp8x2_e4m3>;
+    reinterpret_cast<uint2*>(dst)[idx] = pack_bf16x8_fp8<Fp8x2T>(v, inv_scale);
 }
 
 // Fused GELU(pre_gelu) -> FP8 E4M3 vectorized kernel (never writes BF16 ff0_act).
@@ -391,29 +430,21 @@ __global__ __launch_bounds__(256) void gelu_bf16_to_fp8_vec8_kernel(
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
     const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    const __nv_fp8x2_e4m3 p0(
-        make_float2(fast_gelu_f32(f0.x) * inv_scale, fast_gelu_f32(f0.y) * inv_scale)
+    const float2 g0 = make_float2(fast_gelu_f32(f0.x), fast_gelu_f32(f0.y));
+    const float2 g1 = make_float2(fast_gelu_f32(f1.x), fast_gelu_f32(f1.y));
+    const float2 g2 = make_float2(fast_gelu_f32(f2.x), fast_gelu_f32(f2.y));
+    const float2 g3 = make_float2(fast_gelu_f32(f3.x), fast_gelu_f32(f3.y));
+    reinterpret_cast<uint2*>(dst_e4m3)[idx] = make_uint2(
+        pack_fp8x4_pair<__nv_fp8x2_e4m3>(g0, g1, inv_scale),
+        pack_fp8x4_pair<__nv_fp8x2_e4m3>(g2, g3, inv_scale)
     );
-    const __nv_fp8x2_e4m3 p1(
-        make_float2(fast_gelu_f32(f1.x) * inv_scale, fast_gelu_f32(f1.y) * inv_scale)
-    );
-    const __nv_fp8x2_e4m3 p2(
-        make_float2(fast_gelu_f32(f2.x) * inv_scale, fast_gelu_f32(f2.y) * inv_scale)
-    );
-    const __nv_fp8x2_e4m3 p3(
-        make_float2(fast_gelu_f32(f3.x) * inv_scale, fast_gelu_f32(f3.y) * inv_scale)
-    );
-    const std::uint32_t lo =
-        static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-    const std::uint32_t hi =
-        static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-    reinterpret_cast<uint2*>(dst_e4m3)[idx] = make_uint2(lo, hi);
 }
 
 __global__ __launch_bounds__(128) void fp8_init_delayed_scales_kernel(Fp8DelayedScaleState st) {
     for (int i = static_cast<int>(threadIdx.x); i < st.total_slots;
          i += static_cast<int>(blockDim.x)) {
-        const float sc = (i < st.num_e4m3) ? (16.0f / kFp8E4M3Max) : (1.0f / 256.0f);
+        const bool is_e4m3 = (i < st.num_e4m3);
+        const float sc = is_e4m3 ? (16.0f / kFp8E4M3Max) : (1.0f / 256.0f);
         st.scale[i] = sc;
         st.inv_scale[i] = 1.0f / sc;
         st.amax_cur[i] = 0U;
@@ -431,18 +462,21 @@ __global__ __launch_bounds__(128) void fp8_update_delayed_scales_kernel(Fp8Delay
         (*st.hist_cursor) & static_cast<std::uint32_t>(kFp8AmaxHistLen - 1);
     for (int i = static_cast<int>(threadIdx.x); i < st.total_slots;
          i += static_cast<int>(blockDim.x)) {
+        const bool is_e4m3 = (i < st.num_e4m3);
         const float cur = __uint_as_float(st.amax_cur[i]);
         st.amax_cur[i] = 0U;
         float* hrow = st.amax_hist + i * kFp8AmaxHistLen;
-        hrow[cur_idx] = cur;
+        if (isfinite(cur)) {
+            hrow[cur_idx] = cur;
+        }
         float amax = 0.0f;
 #pragma unroll
         for (int h = 0; h < kFp8AmaxHistLen; ++h) {
             amax = fmaxf(amax, hrow[h]);
         }
         if (isfinite(amax) && amax > 0.0f) {
-            const float sc = (i < st.num_e4m3) ? fmaxf(amax * (1.25f / kFp8E4M3Max), kMinFp8Scale)
-                                               : fmaxf(amax * (1.0f / 256.0f), kMinFp8Scale);
+            const float sc = is_e4m3 ? fmaxf(amax * (1.25f / kFp8E4M3Max), kMinFp8Scale)
+                                     : fmaxf(amax * (1.0f / 256.0f), kMinFp8Scale);
             st.scale[i] = sc;
             st.inv_scale[i] = 1.0f / sc;
         }
@@ -518,30 +552,16 @@ __global__ __launch_bounds__(256) void gelu_bf16_to_fp8_delayed_vec16_kernel(
         );
         local_max = fmaxf(local_max, fmaxf(m0, m1));
 
-        const __nv_fp8x2_e4m3 p0(make_float2(g0.x * inv_scale, g0.y * inv_scale));
-        const __nv_fp8x2_e4m3 p1(make_float2(g1.x * inv_scale, g1.y * inv_scale));
-        const __nv_fp8x2_e4m3 p2(make_float2(g2.x * inv_scale, g2.y * inv_scale));
-        const __nv_fp8x2_e4m3 p3(make_float2(g3.x * inv_scale, g3.y * inv_scale));
-        const __nv_fp8x2_e4m3 p4(make_float2(g4.x * inv_scale, g4.y * inv_scale));
-        const __nv_fp8x2_e4m3 p5(make_float2(g5.x * inv_scale, g5.y * inv_scale));
-        const __nv_fp8x2_e4m3 p6(make_float2(g6.x * inv_scale, g6.y * inv_scale));
-        const __nv_fp8x2_e4m3 p7(make_float2(g7.x * inv_scale, g7.y * inv_scale));
         const uint4 out4 = make_uint4(
-            static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U),
-            static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U),
-            static_cast<std::uint32_t>(p4.__x) | (static_cast<std::uint32_t>(p5.__x) << 16U),
-            static_cast<std::uint32_t>(p6.__x) | (static_cast<std::uint32_t>(p7.__x) << 16U)
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g0, g1, inv_scale),
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g2, g3, inv_scale),
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g4, g5, inv_scale),
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g6, g7, inv_scale)
         );
         store_cg_v4_b32(&dst_u4[idx], out4);
     }
 
-    local_max = warp_max(local_max);
-    if ((threadIdx.x & 31U) == 0U && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
-        }
-    }
+    flush_warp_amax(local_max, d_amax_cur);
 }
 
 template <bool kSavePreI8>
@@ -568,40 +588,26 @@ __global__ __launch_bounds__(256) void gelu_bf16_to_fp8_delayed_vec8_kernel(
             const std::uint32_t qhi = pack_i8x4_pre(f2.x, f2.y, f3.x, f3.y);
             __stcs(&reinterpret_cast<uint2*>(pre_i8_out)[idx], make_uint2(qlo, qhi));
         }
-        const float g0 = fast_gelu_f32(f0.x);
-        const float g1 = fast_gelu_f32(f0.y);
-        const float g2 = fast_gelu_f32(f1.x);
-        const float g3 = fast_gelu_f32(f1.y);
-        const float g4 = fast_gelu_f32(f2.x);
-        const float g5 = fast_gelu_f32(f2.y);
-        const float g6 = fast_gelu_f32(f3.x);
-        const float g7 = fast_gelu_f32(f3.y);
+        const float2 g0 = make_float2(fast_gelu_f32(f0.x), fast_gelu_f32(f0.y));
+        const float2 g1 = make_float2(fast_gelu_f32(f1.x), fast_gelu_f32(f1.y));
+        const float2 g2 = make_float2(fast_gelu_f32(f2.x), fast_gelu_f32(f2.y));
+        const float2 g3 = make_float2(fast_gelu_f32(f3.x), fast_gelu_f32(f3.y));
         local_max = fmaxf(
-            fmaxf(fmaxf(fabsf(g0), fabsf(g1)), fmaxf(fabsf(g2), fabsf(g3))),
-            fmaxf(fmaxf(fabsf(g4), fabsf(g5)), fmaxf(fabsf(g6), fabsf(g7)))
+            fmaxf(fmaxf(fabsf(g0.x), fabsf(g0.y)), fmaxf(fabsf(g1.x), fabsf(g1.y))),
+            fmaxf(fmaxf(fabsf(g2.x), fabsf(g2.y)), fmaxf(fabsf(g3.x), fabsf(g3.y)))
         );
-        const __nv_fp8x2_e4m3 p0(make_float2(g0 * inv_scale, g1 * inv_scale));
-        const __nv_fp8x2_e4m3 p1(make_float2(g2 * inv_scale, g3 * inv_scale));
-        const __nv_fp8x2_e4m3 p2(make_float2(g4 * inv_scale, g5 * inv_scale));
-        const __nv_fp8x2_e4m3 p3(make_float2(g6 * inv_scale, g7 * inv_scale));
-        const std::uint32_t lo =
-            static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-        const std::uint32_t hi =
-            static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-        reinterpret_cast<uint2*>(dst_e4m3)[idx] = make_uint2(lo, hi);
+        reinterpret_cast<uint2*>(dst_e4m3)[idx] = make_uint2(
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g0, g1, inv_scale),
+            pack_fp8x4_pair<__nv_fp8x2_e4m3>(g2, g3, inv_scale)
+        );
     }
-    local_max = warp_max(local_max);
-    if ((threadIdx.x & 31U) == 0U && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
-        }
-    }
+    flush_warp_amax(local_max, d_amax_cur);
 }
 
-__global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec16_kernel(
+template <typename Fp8x2T>
+__device__ __forceinline__ void bf16_to_fp8_delayed_vec16_impl(
     const __nv_bfloat16* __restrict__ src,
-    std::uint8_t* __restrict__ dst_e5m2,
+    std::uint8_t* __restrict__ dst_fp8,
     const float* __restrict__ d_inv_scale,
     std::uint32_t* __restrict__ d_amax_cur,
     std::size_t n16
@@ -609,60 +615,26 @@ __global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec16_kernel(
     const float inv_scale = *d_inv_scale;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
     float local_max = 0.0f;
-    auto* dst_u4 = reinterpret_cast<uint4*>(dst_e5m2);
-
+    auto* dst_u4 = reinterpret_cast<uint4*>(dst_fp8);
     for (std::size_t idx =
              static_cast<std::size_t>(blockIdx.x) * 256U + static_cast<std::size_t>(threadIdx.x);
          idx < n16;
          idx += stride) {
         const U32x8 v = load_v8_b32(src + idx * 16U);
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r0));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r1));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r2));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r3));
-        const float2 f4 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r4));
-        const float2 f5 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r5));
-        const float2 f6 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r6));
-        const float2 f7 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.r7));
-        const float m0 = fmaxf(
-            fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
-            fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))
-        );
-        const float m1 = fmaxf(
-            fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))),
-            fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y)))
-        );
-        local_max = fmaxf(local_max, fmaxf(m0, m1));
-
-        const __nv_fp8x2_e5m2 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-        const __nv_fp8x2_e5m2 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-        const __nv_fp8x2_e5m2 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-        const __nv_fp8x2_e5m2 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-        const __nv_fp8x2_e5m2 p4(make_float2(f4.x * inv_scale, f4.y * inv_scale));
-        const __nv_fp8x2_e5m2 p5(make_float2(f5.x * inv_scale, f5.y * inv_scale));
-        const __nv_fp8x2_e5m2 p6(make_float2(f6.x * inv_scale, f6.y * inv_scale));
-        const __nv_fp8x2_e5m2 p7(make_float2(f7.x * inv_scale, f7.y * inv_scale));
-        const uint4 out4 = make_uint4(
-            static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U),
-            static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U),
-            static_cast<std::uint32_t>(p4.__x) | (static_cast<std::uint32_t>(p5.__x) << 16U),
-            static_cast<std::uint32_t>(p6.__x) | (static_cast<std::uint32_t>(p7.__x) << 16U)
-        );
-        store_cg_v4_b32(&dst_u4[idx], out4);
+        const uint4 v0 = make_uint4(v.r0, v.r1, v.r2, v.r3);
+        const uint4 v1 = make_uint4(v.r4, v.r5, v.r6, v.r7);
+        local_max = fmaxf(local_max, fmaxf(amax_bf16x8(v0), amax_bf16x8(v1)));
+        const uint2 lo = pack_bf16x8_fp8<Fp8x2T>(v0, inv_scale);
+        const uint2 hi = pack_bf16x8_fp8<Fp8x2T>(v1, inv_scale);
+        store_cg_v4_b32(&dst_u4[idx], make_uint4(lo.x, lo.y, hi.x, hi.y));
     }
-
-    local_max = warp_max(local_max);
-    if ((threadIdx.x & 31U) == 0U && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
-        }
-    }
+    flush_warp_amax(local_max, d_amax_cur);
 }
 
-__global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec8_kernel(
+template <typename Fp8x2T>
+__device__ __forceinline__ void bf16_to_fp8_delayed_vec8_impl(
     const __nv_bfloat16* __restrict__ src,
-    std::uint8_t* __restrict__ dst_e5m2,
+    std::uint8_t* __restrict__ dst_fp8,
     const float* __restrict__ d_inv_scale,
     std::uint32_t* __restrict__ d_amax_cur,
     std::size_t n8
@@ -673,31 +645,50 @@ __global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec8_kernel(
     float local_max = 0.0f;
     if (idx < n8) {
         const uint4 v = reinterpret_cast<const uint4*>(src)[idx];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        local_max = fmaxf(
-            fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
-            fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))
-        );
-        const __nv_fp8x2_e5m2 p0(make_float2(f0.x * inv_scale, f0.y * inv_scale));
-        const __nv_fp8x2_e5m2 p1(make_float2(f1.x * inv_scale, f1.y * inv_scale));
-        const __nv_fp8x2_e5m2 p2(make_float2(f2.x * inv_scale, f2.y * inv_scale));
-        const __nv_fp8x2_e5m2 p3(make_float2(f3.x * inv_scale, f3.y * inv_scale));
-        const std::uint32_t lo =
-            static_cast<std::uint32_t>(p0.__x) | (static_cast<std::uint32_t>(p1.__x) << 16U);
-        const std::uint32_t hi =
-            static_cast<std::uint32_t>(p2.__x) | (static_cast<std::uint32_t>(p3.__x) << 16U);
-        reinterpret_cast<uint2*>(dst_e5m2)[idx] = make_uint2(lo, hi);
+        local_max = amax_bf16x8(v);
+        reinterpret_cast<uint2*>(dst_fp8)[idx] = pack_bf16x8_fp8<Fp8x2T>(v, inv_scale);
     }
-    local_max = warp_max(local_max);
-    if ((threadIdx.x & 31U) == 0U && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *d_amax_cur) {
-            atomicMax(d_amax_cur, u);
-        }
-    }
+    flush_warp_amax(local_max, d_amax_cur);
+}
+
+__global__ __launch_bounds__(256) void bf16_to_fp8_e4m3_delayed_vec16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ dst_e4m3,
+    const float* __restrict__ d_inv_scale,
+    std::uint32_t* __restrict__ d_amax_cur,
+    std::size_t n16
+) {
+    bf16_to_fp8_delayed_vec16_impl<__nv_fp8x2_e4m3>(src, dst_e4m3, d_inv_scale, d_amax_cur, n16);
+}
+
+__global__ __launch_bounds__(256) void bf16_to_fp8_e4m3_delayed_vec8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ dst_e4m3,
+    const float* __restrict__ d_inv_scale,
+    std::uint32_t* __restrict__ d_amax_cur,
+    std::size_t n8
+) {
+    bf16_to_fp8_delayed_vec8_impl<__nv_fp8x2_e4m3>(src, dst_e4m3, d_inv_scale, d_amax_cur, n8);
+}
+
+__global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ dst_e5m2,
+    const float* __restrict__ d_inv_scale,
+    std::uint32_t* __restrict__ d_amax_cur,
+    std::size_t n16
+) {
+    bf16_to_fp8_delayed_vec16_impl<__nv_fp8x2_e5m2>(src, dst_e5m2, d_inv_scale, d_amax_cur, n16);
+}
+
+__global__ __launch_bounds__(256) void bf16_to_fp8_e5m2_delayed_vec8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ dst_e5m2,
+    const float* __restrict__ d_inv_scale,
+    std::uint32_t* __restrict__ d_amax_cur,
+    std::size_t n8
+) {
+    bf16_to_fp8_delayed_vec8_impl<__nv_fp8x2_e5m2>(src, dst_e5m2, d_inv_scale, d_amax_cur, n8);
 }
 
 }  // namespace
@@ -706,7 +697,43 @@ void launch_quantize_fp8_weights_e4m3(const Fp8WeightBatch& batch, cudaStream_t 
     if (batch.count <= 0) {
         return;
     }
-    quantize_fp8_weights_kernel<<<static_cast<unsigned int>(batch.count), 256U, 0, stream>>>(batch);
+    Fp8WeightScaleBatch sb{};
+    sb.count = batch.count;
+    std::size_t max_chunks = 1U;
+    for (int i = 0; i < batch.count; ++i) {
+        sb.scale[i] = batch.scale[i];
+        const std::size_t c = weight_mat_chunks(batch.numel[i]);
+        if (c > max_chunks) {
+            max_chunks = c;
+        }
+    }
+    const dim3 grid(static_cast<unsigned int>(batch.count), static_cast<unsigned int>(max_chunks));
+    zero_fp8_weight_amax_kernel<<<1U, 256U, 0, stream>>>(sb);
+    reduce_fp8_weight_amax_kernel<<<grid, 256U, 0, stream>>>(batch);
+    finalize_fp8_weight_scales_kernel<<<1U, 256U, 0, stream>>>(sb);
+    quantize_fp8_weights_kernel<<<grid, 256U, 0, stream>>>(batch);
+}
+
+template <bool kIsE5M2>
+void launch_bf16_to_fp8_dynamic_impl(
+    const __nv_bfloat16* src,
+    std::uint8_t* dst,
+    std::uint32_t* d_amax_u32,
+    float* d_scale_out,
+    std::size_t numel,
+    cudaStream_t stream
+) {
+    if (numel == 0U) {
+        return;
+    }
+    const std::size_t n8 = numel / 8U;
+    (void)cudaMemsetAsync(d_amax_u32, 0, sizeof(std::uint32_t), stream);
+    const unsigned int red_blocks =
+        static_cast<unsigned int>((n8 + 255U) / 256U < 192U ? (n8 + 255U) / 256U : 192U);
+    reduce_amax_bf16_vec8_kernel<false><<<red_blocks, 256U, 0, stream>>>(src, d_amax_u32, n8);
+    const unsigned int cast_blocks = static_cast<unsigned int>((n8 + 255U) / 256U);
+    bf16_to_fp8_vec8_kernel<kIsE5M2>
+        <<<cast_blocks, 256U, 0, stream>>>(src, dst, d_amax_u32, d_scale_out, n8);
 }
 
 void launch_quantize_bf16_to_fp8_e4m3_dynamic(
@@ -717,17 +744,7 @@ void launch_quantize_bf16_to_fp8_e4m3_dynamic(
     std::size_t numel,
     cudaStream_t stream
 ) {
-    if (numel == 0U) {
-        return;
-    }
-    const std::size_t n8 = numel / 8U;
-    (void)cudaMemsetAsync(d_amax_u32, 0, sizeof(std::uint32_t), stream);
-    const unsigned int red_blocks =
-        static_cast<unsigned int>((n8 + 255U) / 256U < 192U ? (n8 + 255U) / 256U : 192U);
-    reduce_amax_bf16_vec8_kernel<false><<<red_blocks, 256U, 0, stream>>>(src, d_amax_u32, n8);
-    const unsigned int cast_blocks = static_cast<unsigned int>((n8 + 255U) / 256U);
-    bf16_to_fp8_vec8_kernel<false>
-        <<<cast_blocks, 256U, 0, stream>>>(src, dst_e4m3, d_amax_u32, d_scale_out, n8);
+    launch_bf16_to_fp8_dynamic_impl<false>(src, dst_e4m3, d_amax_u32, d_scale_out, numel, stream);
 }
 
 void launch_quantize_bf16_to_fp8_e5m2_dynamic(
@@ -738,17 +755,7 @@ void launch_quantize_bf16_to_fp8_e5m2_dynamic(
     std::size_t numel,
     cudaStream_t stream
 ) {
-    if (numel == 0U) {
-        return;
-    }
-    const std::size_t n8 = numel / 8U;
-    (void)cudaMemsetAsync(d_amax_u32, 0, sizeof(std::uint32_t), stream);
-    const unsigned int red_blocks =
-        static_cast<unsigned int>((n8 + 255U) / 256U < 192U ? (n8 + 255U) / 256U : 192U);
-    reduce_amax_bf16_vec8_kernel<false><<<red_blocks, 256U, 0, stream>>>(src, d_amax_u32, n8);
-    const unsigned int cast_blocks = static_cast<unsigned int>((n8 + 255U) / 256U);
-    bf16_to_fp8_vec8_kernel<true>
-        <<<cast_blocks, 256U, 0, stream>>>(src, dst_e5m2, d_amax_u32, d_scale_out, n8);
+    launch_bf16_to_fp8_dynamic_impl<true>(src, dst_e5m2, d_amax_u32, d_scale_out, numel, stream);
 }
 
 void launch_gelu_bf16_to_fp8_e4m3_dynamic(
@@ -810,48 +817,23 @@ void launch_gelu_bf16_to_fp8_e4m3_delayed(
     if (aligned_vec16) {
         const std::size_t n16 = numel / 16U;
         const std::size_t need = (n16 + 255U) / 256U;
-        const unsigned int blocks = static_cast<unsigned int>(need < 384U ? need : 384U);
-        if (pre_i8_out != nullptr) {
-            gelu_bf16_to_fp8_delayed_vec16_kernel<true><<<blocks, 256U, 0, stream>>>(
-                pre_gelu,
-                dst_e4m3,
-                pre_i8_out,
-                d_inv_scale,
-                d_amax_cur,
-                n16
-            );
-        } else {
-            gelu_bf16_to_fp8_delayed_vec16_kernel<false><<<blocks, 256U, 0, stream>>>(
-                pre_gelu,
-                dst_e4m3,
-                nullptr,
-                d_inv_scale,
-                d_amax_cur,
-                n16
-            );
-        }
+        const unsigned int blk = static_cast<unsigned int>(need < 288U ? need : 288U);
+        auto* fn = (pre_i8_out != nullptr) ? gelu_bf16_to_fp8_delayed_vec16_kernel<true>
+                                           : gelu_bf16_to_fp8_delayed_vec16_kernel<false>;
+        fn<<<blk, 256U, 0, stream>>>(pre_gelu, dst_e4m3, pre_i8_out, d_inv_scale, d_amax_cur, n16);
         return;
     }
     const std::size_t n8 = numel / 8U;
-    const unsigned int blocks = static_cast<unsigned int>((n8 + 255U) / 256U);
-    if (pre_i8_out != nullptr) {
-        gelu_bf16_to_fp8_delayed_vec8_kernel<true><<<blocks, 256U, 0, stream>>>(
-            pre_gelu,
-            dst_e4m3,
-            pre_i8_out,
-            d_inv_scale,
-            d_amax_cur,
-            n8
-        );
-    } else {
-        gelu_bf16_to_fp8_delayed_vec8_kernel<false>
-            <<<blocks, 256U, 0, stream>>>(pre_gelu, dst_e4m3, nullptr, d_inv_scale, d_amax_cur, n8);
-    }
+    const unsigned int blk = static_cast<unsigned int>((n8 + 255U) / 256U);
+    auto* fn = (pre_i8_out != nullptr) ? gelu_bf16_to_fp8_delayed_vec8_kernel<true>
+                                       : gelu_bf16_to_fp8_delayed_vec8_kernel<false>;
+    fn<<<blk, 256U, 0, stream>>>(pre_gelu, dst_e4m3, pre_i8_out, d_inv_scale, d_amax_cur, n8);
 }
 
-void launch_quantize_bf16_to_fp8_e5m2_delayed(
+template <bool kIsE5M2>
+void launch_bf16_to_fp8_delayed_impl(
     const __nv_bfloat16* src,
-    std::uint8_t* dst_e5m2,
+    std::uint8_t* dst,
     const float* d_inv_scale,
     std::uint32_t* d_amax_cur,
     std::size_t numel,
@@ -862,29 +844,43 @@ void launch_quantize_bf16_to_fp8_e5m2_delayed(
     }
     const bool aligned_vec16 = ((numel & 15U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(src) & 31U) == 0U) &&
-        ((reinterpret_cast<std::uintptr_t>(dst_e5m2) & 15U) == 0U);
+        ((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U);
     if (aligned_vec16) {
         const std::size_t n16 = numel / 16U;
         const std::size_t need = (n16 + 255U) / 256U;
-        const unsigned int blocks = static_cast<unsigned int>(need < 384U ? need : 384U);
-        bf16_to_fp8_e5m2_delayed_vec16_kernel<<<blocks, 256U, 0, stream>>>(
-            src,
-            dst_e5m2,
-            d_inv_scale,
-            d_amax_cur,
-            n16
-        );
+        const unsigned int blk = static_cast<unsigned int>(need < 288U ? need : 288U);
+        auto* fn =
+            kIsE5M2 ? bf16_to_fp8_e5m2_delayed_vec16_kernel : bf16_to_fp8_e4m3_delayed_vec16_kernel;
+        fn<<<blk, 256U, 0, stream>>>(src, dst, d_inv_scale, d_amax_cur, n16);
         return;
     }
     const std::size_t n8 = numel / 8U;
-    const unsigned int blocks = static_cast<unsigned int>((n8 + 255U) / 256U);
-    bf16_to_fp8_e5m2_delayed_vec8_kernel<<<blocks, 256U, 0, stream>>>(
-        src,
-        dst_e5m2,
-        d_inv_scale,
-        d_amax_cur,
-        n8
-    );
+    const unsigned int blk = static_cast<unsigned int>((n8 + 255U) / 256U);
+    auto* fn =
+        kIsE5M2 ? bf16_to_fp8_e5m2_delayed_vec8_kernel : bf16_to_fp8_e4m3_delayed_vec8_kernel;
+    fn<<<blk, 256U, 0, stream>>>(src, dst, d_inv_scale, d_amax_cur, n8);
+}
+
+void launch_quantize_bf16_to_fp8_e4m3_delayed(
+    const __nv_bfloat16* src,
+    std::uint8_t* dst_e4m3,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    std::size_t numel,
+    cudaStream_t stream
+) {
+    launch_bf16_to_fp8_delayed_impl<false>(src, dst_e4m3, d_inv_scale, d_amax_cur, numel, stream);
+}
+
+void launch_quantize_bf16_to_fp8_e5m2_delayed(
+    const __nv_bfloat16* src,
+    std::uint8_t* dst_e5m2,
+    const float* d_inv_scale,
+    std::uint32_t* d_amax_cur,
+    std::size_t numel,
+    cudaStream_t stream
+) {
+    launch_bf16_to_fp8_delayed_impl<true>(src, dst_e5m2, d_inv_scale, d_amax_cur, numel, stream);
 }
 
 }  // namespace hydra3::kernels

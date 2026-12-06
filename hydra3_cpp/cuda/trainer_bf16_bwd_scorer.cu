@@ -6,7 +6,93 @@
 #include "detail/trainer_internal.hpp"
 #include "hydra3/trainer.hpp"
 
+namespace hydra3::kernels::detail {
+
+bool launch_fused_desc_edit_bwd_bf16_ext(
+    const std::int8_t* desc_i8,
+    const std::uint32_t* offsets,
+    const std::uint8_t* legal_count,
+    const __nv_bfloat16* tokens_bf16,
+    const __nv_bfloat16* tile_all,
+    const __nv_bfloat16* w_count,
+    const __nv_bfloat16* w_red,
+    const __nv_bfloat16* b_edit,
+    const __nv_bfloat16* desc_pre,
+    const __nv_bfloat16* d_desc_hidden,
+    const __nv_bfloat16* d_delta_hidden,
+    __nv_bfloat16* d_tile_all,
+    __nv_bfloat16* d_seat_proj,
+    __nv_bfloat16* d_global_term,
+    const PackedScorerGradsF32& shared_grads,
+    bool is_edit,
+    int batch,
+    int width,
+    cudaStream_t stream,
+    const float* actor_weight,
+    std::uint8_t* fp8_d_tile_all,
+    const float* d_dtile_inv_scale,
+    std::uint32_t* d_dtile_amax_cur
+);
+
+}  // namespace hydra3::kernels::detail
+
 namespace hydra3 {
+
+namespace {
+
+thread_local const float* g_active_actor_weight = nullptr;
+thread_local bool g_defer_scorer_unpack = false;
+thread_local bool g_acc_shared_grads = false;
+
+struct ScopedActorWeight {
+    const float* prev;
+
+    explicit ScopedActorWeight(const float* next) noexcept : prev(g_active_actor_weight) {
+        g_active_actor_weight = next;
+    }
+
+    ~ScopedActorWeight() {
+        g_active_actor_weight = prev;
+    }
+};
+
+}  // namespace
+
+namespace detail {
+
+void set_defer_scorer_unpack_for_capture(bool defer_unpack, bool acc_shared) noexcept {
+    g_defer_scorer_unpack = defer_unpack;
+    g_acc_shared_grads = acc_shared;
+}
+
+void finalize_scorer_shared_grads(
+    const PolicyParams& params,
+    PolicyOptimState& optim,
+    const PolicyTrainWorkspace& ws,
+    cudaStream_t stream
+) {
+    const ModelConfig& cfg = params.config();
+    const PolicyParamIds& ids = params.ids();
+    const bool is_edit = (cfg.scorer == ScorerKind::Edit);
+    kernels::launch_unpack_scorer_grads_f32(
+        ws.shared_grads,
+        params.fp32(ids.desc_p0_w),
+        params.fp32(ids.desc_kind),
+        params.fp32(ids.desc_null_seat),
+        params.fp32(ids.desc_null_tile),
+        optim.grad(params, ids.desc_p0_w),
+        optim.grad(params, ids.desc_kind),
+        optim.grad(params, ids.desc_null_seat),
+        optim.grad(params, ids.desc_null_tile),
+        is_edit ? optim.grad(params, ids.edit0_w) : nullptr,
+        is_edit ? optim.grad(params, ids.edit0_b) : nullptr,
+        is_edit,
+        cfg.width,
+        stream
+    );
+}
+
+}  // namespace detail
 
 void PolicyTrainer::backward_bf16_impl(
     const PolicyParams& params,
@@ -19,7 +105,8 @@ void PolicyTrainer::backward_bf16_impl(
     int batch,
     int cand_rows,
     const PpoConfig& ppo_cfg,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool zero_grads
 ) {
     const ModelConfig& cfg = params.config();
     const PolicyParamIds& ids = params.ids();
@@ -28,10 +115,10 @@ void PolicyTrainer::backward_bf16_impl(
     const bool is_edit = (cfg.scorer == ScorerKind::Edit);
     const int tile_cols = is_edit ? (3 * W) : (2 * W);
     const bool run_fp8 = use_fp8_ && ((W % 16) == 0) && ((batch % 16) == 0) && ((F % 16) == 0);
-    const bool run_qkv_fp8 =
-        run_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) && !cfg.gated_attn;
-    const bool run_mxfp8_fused = run_qkv_fp8 && (W == 128) && (F > 0) && ((F % 128) == 0) &&
-        !cfg.attn_res && kernels::mxfp8_fused_gemm_available();
+    const bool run_qkv_fp8 = detail::should_use_qkv_fp8(cfg, run_fp8);
+    const bool run_mxfp8_fused = run_qkv_fp8 && (cfg.heads == 4) && (cfg.head_dim() == 32) &&
+        !cfg.gated_attn && (W == 128) && (F > 0) && ((F % 128) == 0) && !cfg.attn_res &&
+        kernels::mxfp8_fused_gemm_available();
     const auto& sc = ws.fp8_scales;
     const int bwd_base = cfg.depth * 5 + 5;
     const int s_tile = cfg.depth * 4;
@@ -50,11 +137,9 @@ void PolicyTrainer::backward_bf16_impl(
     __nv_bfloat16* tile_all = ws.tile_all_buf;
     const __nv_bfloat16* rep = is_edit ? ws.fuse_out : ws.pub_out;
 
-    optim.zero_grads_async(stream);
-    cuda_check(
-        cudaMemsetAsync(ws.shared_grads_raw, 0, ws.shared_grads_bytes, stream),
-        "zero shared_grads"
-    );
+    if (zero_grads) {
+        optim.zero_grads_async(stream);
+    }
 
     // Critic backward. It initializes ws.d_encoded on tokens 34 and 38.
     if (ppo_cfg.run_critic()) {
@@ -93,8 +178,8 @@ void PolicyTrainer::backward_bf16_impl(
             W,
             stream
         );
+        bool forked_critic_dw = false;
         if (W == 128) {
-            bool forked_critic_dw = false;
             cudaStream_t critic_dw_stream = stream;
             if (aux_stream_ != nullptr) {
                 cuda_check(cudaEventRecord(ev_fork_, stream), "critic_dw fork record");
@@ -112,37 +197,6 @@ void PolicyTrainer::backward_bf16_impl(
                 true,
                 critic_dw_stream
             );
-            cublas_.linear_bwd_dx_bf16(
-                batch,
-                W,
-                2 * W,
-                ws.d_branch,
-                params.bf16(ids.critic1_w),
-                ws.d_aux,
-                false,
-                stream
-            );
-            kernels::launch_gather_pair_ln_bwd_bf16(
-                ws.d_aux,
-                ws.encoded,
-                params.bf16(ids.critic_ln_w),
-                ws.critic_mean,
-                ws.critic_rstd,
-                ws.d_encoded,
-                optim.grad(params, ids.critic_ln_w),
-                optim.grad(params, ids.critic_ln_b),
-                batch,
-                kTokenCount,
-                kMatchToken,
-                kSelfSeatToken,
-                W,
-                false,
-                stream
-            );
-            if (forked_critic_dw) {
-                cuda_check(cudaEventRecord(ev_join_, aux_stream_), "critic_dw join record");
-                cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "critic_dw join wait");
-            }
         } else {
             cublas_.linear_bwd_dw_bf16_f32(
                 batch,
@@ -154,33 +208,37 @@ void PolicyTrainer::backward_bf16_impl(
                 true,
                 stream
             );
-            cublas_.linear_bwd_dx_bf16(
-                batch,
-                W,
-                2 * W,
-                ws.d_branch,
-                params.bf16(ids.critic1_w),
-                ws.d_aux,
-                false,
-                stream
-            );
-            kernels::launch_gather_pair_ln_bwd_bf16(
-                ws.d_aux,
-                ws.encoded,
-                params.bf16(ids.critic_ln_w),
-                ws.critic_mean,
-                ws.critic_rstd,
-                ws.d_encoded,
-                optim.grad(params, ids.critic_ln_w),
-                optim.grad(params, ids.critic_ln_b),
-                batch,
-                kTokenCount,
-                kMatchToken,
-                kSelfSeatToken,
-                W,
-                false,
-                stream
-            );
+        }
+        cublas_.linear_bwd_dx_bf16(
+            batch,
+            W,
+            2 * W,
+            ws.d_branch,
+            params.bf16(ids.critic1_w),
+            ws.d_aux,
+            false,
+            stream
+        );
+        kernels::launch_gather_pair_ln_bwd_bf16(
+            ws.d_aux,
+            ws.encoded,
+            params.bf16(ids.critic_ln_w),
+            ws.critic_mean,
+            ws.critic_rstd,
+            ws.d_encoded,
+            optim.grad(params, ids.critic_ln_w),
+            optim.grad(params, ids.critic_ln_b),
+            batch,
+            kTokenCount,
+            kMatchToken,
+            kSelfSeatToken,
+            W,
+            false,
+            stream
+        );
+        if (forked_critic_dw) {
+            cuda_check(cudaEventRecord(ev_join_, aux_stream_), "critic_dw join record");
+            cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "critic_dw join wait");
         }
     }
     if (ppo_cfg.critic_only) {
@@ -188,6 +246,24 @@ void PolicyTrainer::backward_bf16_impl(
             kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
         }
         return;
+    }
+    const bool defer_unpack = g_defer_scorer_unpack;
+    const bool acc_shared = g_acc_shared_grads;
+    if (!acc_shared) {
+        void* sg_zero_ptr = ws.shared_grads_raw;
+        std::size_t sg_zero_bytes = ws.shared_grads_bytes;
+        if (W != 128 && !run_mxfp8_fused && ws.shared_grads.d_kind_table != nullptr) {
+            const auto base_addr = reinterpret_cast<std::uintptr_t>(ws.shared_grads_raw);
+            const auto tail_addr = reinterpret_cast<std::uintptr_t>(ws.shared_grads.d_kind_table);
+            if (tail_addr >= base_addr) {
+                const auto off = static_cast<std::size_t>(tail_addr - base_addr);
+                if (off < ws.shared_grads_bytes) {
+                    sg_zero_ptr = ws.shared_grads.d_kind_table;
+                    sg_zero_bytes = ws.shared_grads_bytes - off;
+                }
+            }
+        }
+        cuda_check(cudaMemsetAsync(sg_zero_ptr, 0, sg_zero_bytes, stream), "zero shared_grads");
     }
     // In bc_mode, scatter_scorer_d_encoded overwrites d_encoded directly (no 10 MiB memset).
 
@@ -301,13 +377,25 @@ void PolicyTrainer::backward_bf16_impl(
             cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "scorer_mlp_dw join wait");
         }
     } else {
+        auto g = [&](int wid) {
+            return optim.grad(params, wid);
+        };
+        auto b_bf16 = [&](int ki,
+                          const __nv_bfloat16* dy,
+                          const __nv_bfloat16* x,
+                          int id,
+                          __nv_bfloat16* dx) {
+            cublas_.linear_bwd_dw_bf16_f32(cand_rows, W, ki, dy, x, g(id), true, stream);
+            cublas_.linear_bwd_dx_bf16(cand_rows, W, ki, dy, params.bf16(id), dx, false, stream);
+        };
+        auto* s3w = params.bf16(ids.score3_w);
         kernels::launch_dot1_bias_bwd_bf16(
             ws.d_logits_f32,
             ws.score_h1,
-            params.bf16(ids.score3_w),
+            s3w,
             ws.d_aux,
-            optim.grad(params, ids.score3_w),
-            optim.grad(params, ids.score3_b),
+            g(ids.score3_w),
+            g(ids.score3_b),
             cand_rows,
             W,
             stream
@@ -316,31 +404,13 @@ void PolicyTrainer::backward_bf16_impl(
             ws.d_aux,
             ws.score_h1_pre,
             ws.d_branch,
-            optim.grad(params, ids.score1_b),
+            g(ids.score1_b),
             cand_rows,
             W,
             stream
         );
-        cublas_.linear_bwd_dw_bf16_f32(
-            cand_rows,
-            W,
-            W,
-            ws.d_branch,
-            ws.score_ln,
-            optim.grad(params, ids.score1_w),
-            true,
-            stream
-        );
-        cublas_.linear_bwd_dx_bf16(
-            cand_rows,
-            W,
-            W,
-            ws.d_branch,
-            params.bf16(ids.score1_w),
-            ws.d_aux,
-            false,
-            stream
-        );
+        b_bf16(W, ws.d_branch, ws.score_ln, ids.score1_w, ws.d_aux);
+        float* bg_out = is_edit ? g(ids.fuse3_b) : g(ids.desc_p2_b);
         kernels::launch_ln_bwd_bf16(
             ws.d_aux,
             rep,
@@ -348,155 +418,60 @@ void PolicyTrainer::backward_bf16_impl(
             ws.score_mean,
             ws.score_rstd,
             ws.d_branch,
-            optim.grad(params, ids.score_ln_w),
-            optim.grad(params, ids.score_ln_b),
+            g(ids.score_ln_w),
+            g(ids.score_ln_b),
             cand_rows,
             W,
             false,
             stream,
-            is_edit ? optim.grad(params, ids.fuse3_b) : optim.grad(params, ids.desc_p2_b),
+            bg_out,
             nullptr,
             nullptr,
             nullptr,
             ws.ln_bwd_partial
         );
         if (is_edit) {
-            cublas_.linear_bwd_dw_bf16_f32(
-                cand_rows,
-                W,
-                W,
-                ws.d_branch,
-                ws.fuse_h1,
-                optim.grad(params, ids.fuse3_w),
-                true,
-                stream
-            );
-            cublas_.linear_bwd_dx_bf16(
-                cand_rows,
-                W,
-                W,
-                ws.d_branch,
-                params.bf16(ids.fuse3_w),
-                ws.d_aux,
-                false,
-                stream
-            );
+            b_bf16(W, ws.d_branch, ws.fuse_h1, ids.fuse3_w, ws.d_aux);
             kernels::launch_dgelu_bgrad_bf16(
                 ws.d_aux,
                 ws.fuse_h1_pre,
                 ws.d_branch,
-                optim.grad(params, ids.fuse1_b),
+                g(ids.fuse1_b),
                 cand_rows,
                 W,
                 stream
             );
-            cublas_.linear_bwd_dw_bf16_f32(
-                cand_rows,
-                W,
-                2 * W,
-                ws.d_branch,
-                ws.fuse_ln,
-                optim.grad(params, ids.fuse1_w),
-                true,
-                stream
-            );
-            cublas_.linear_bwd_dx_bf16(
-                cand_rows,
-                W,
-                2 * W,
-                ws.d_branch,
-                params.bf16(ids.fuse1_w),
-                ws.d_aux,
-                false,
-                stream
-            );
-            __nv_bfloat16* d_priv = ws.d_branch;
-            __nv_bfloat16* d_pub = ws.d_branch + cand_w;
+            b_bf16(2 * W, ws.d_branch, ws.fuse_ln, ids.fuse1_w, ws.d_aux);
+            __nv_bfloat16 *d_priv = ws.d_branch, *d_pub = ws.d_branch + cand_w;
+            auto* flw = params.bf16(ids.fuse_ln_w);
             kernels::launch_cat2_ln_bwd_bf16(
                 ws.d_aux,
                 ws.priv_out,
                 ws.pub_out,
-                params.bf16(ids.fuse_ln_w),
+                flw,
                 ws.fuse_mean,
                 ws.fuse_rstd,
                 d_priv,
                 d_pub,
-                optim.grad(params, ids.fuse_ln_w),
-                optim.grad(params, ids.fuse_ln_b),
+                g(ids.fuse_ln_w),
+                g(ids.fuse_ln_b),
                 cand_rows,
                 W,
                 stream,
-                optim.grad(params, ids.desc_p2_b)
+                g(ids.desc_p2_b)
             );
-            cublas_.linear_bwd_dw_bf16_f32(
-                cand_rows,
-                W,
-                W,
-                d_priv,
-                ws.delta_hid,
-                optim.grad(params, ids.edit2_w),
-                true,
-                stream
-            );
-            cublas_.linear_bwd_dx_bf16(
-                cand_rows,
-                W,
-                W,
-                d_priv,
-                params.bf16(ids.edit2_w),
-                d_delta_hid,
-                false,
-                stream
-            );
-            cublas_.linear_bwd_dw_bf16_f32(
-                cand_rows,
-                W,
-                W,
-                d_pub,
-                ws.desc_hid,
-                optim.grad(params, ids.desc_p2_w),
-                true,
-                stream
-            );
-            cublas_.linear_bwd_dx_bf16(
-                cand_rows,
-                W,
-                W,
-                d_pub,
-                params.bf16(ids.desc_p2_w),
-                d_desc_hid,
-                false,
-                stream
-            );
+            b_bf16(W, d_priv, ws.delta_hid, ids.edit2_w, d_delta_hid);
+            b_bf16(W, d_pub, ws.desc_hid, ids.desc_p2_w, d_desc_hid);
         } else {
-            __nv_bfloat16* d_pub = ws.d_branch;
-            cublas_.linear_bwd_dw_bf16_f32(
-                cand_rows,
-                W,
-                W,
-                d_pub,
-                ws.desc_hid,
-                optim.grad(params, ids.desc_p2_w),
-                true,
-                stream
-            );
-            cublas_.linear_bwd_dx_bf16(
-                cand_rows,
-                W,
-                W,
-                d_pub,
-                params.bf16(ids.desc_p2_w),
-                d_desc_hid,
-                false,
-                stream
-            );
+            b_bf16(W, ws.d_branch, ws.desc_hid, ids.desc_p2_w, d_desc_hid);
         }
     }
 
     __nv_bfloat16* d_tile_all = ws.d_tile_all_buf;
     __nv_bfloat16* d_seat_proj = d_tile_all + tile_all_elems;
     __nv_bfloat16* d_global_term = d_seat_proj + seats_elems;
-    kernels::launch_fused_desc_edit_bwd_bf16(
+    const int s_dtile = bwd_base + cfg.depth * 4;
+    const bool fused_dtile_fp8 = kernels::detail::launch_fused_desc_edit_bwd_bf16_ext(
         desc_i8,
         offsets,
         legal_count,
@@ -515,33 +490,36 @@ void PolicyTrainer::backward_bf16_impl(
         is_edit,
         batch,
         W,
-        stream
+        stream,
+        g_active_actor_weight,
+        run_fp8 ? ws.fp8_grad_a : nullptr,
+        run_fp8 ? (sc.inv_scale + s_dtile) : nullptr,
+        run_fp8 ? (sc.amax_cur + s_dtile) : nullptr
     );
 
     __nv_bfloat16* d_tiles = ws.d_branch;
     __nv_bfloat16* d_seats = d_tiles + tiles_elems;
     __nv_bfloat16* d_global_in = d_seats + seats_elems;
 
-    bool forked_tile_dw = false;
+    bool forked_aux = false;
     if (run_fp8) {
-        const int s_dtile = bwd_base + cfg.depth * 4;
-        kernels::launch_quantize_bf16_to_fp8_e5m2_delayed(
-            d_tile_all,
-            ws.fp8_grad_a,
-            sc.inv_scale + s_dtile,
-            sc.amax_cur + s_dtile,
-            tile_all_elems,
-            stream
-        );
+        if (!fused_dtile_fp8) {
+            kernels::launch_quantize_bf16_to_fp8_e5m2_delayed(
+                d_tile_all,
+                ws.fp8_grad_a,
+                sc.inv_scale + s_dtile,
+                sc.amax_cur + s_dtile,
+                tile_all_elems,
+                stream
+            );
+        }
         if (run_mxfp8_fused && (tile_cols % 128) == 0) {
-            // shared_grads_raw was zeroed before loss backward, so accumulate=true skips memset.
-            // Fork tiles_proj_dw onto aux_stream_ to overlap with tiles_proj_dx, seats, and global.
             cudaStream_t dw_stream = stream;
             if (aux_stream_ != nullptr) {
                 cuda_check(cudaEventRecord(ev_fork_, stream), "tiles_dw fork record");
                 cuda_check(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), "tiles_dw fork wait");
                 dw_stream = aux_stream_;
-                forked_tile_dw = true;
+                forked_aux = true;
             }
             kernels::launch_mxfp8_dw_fp32(
                 ws.fp8_grad_a,
@@ -565,7 +543,7 @@ void PolicyTrainer::backward_bf16_impl(
                 ws.tiles_in_fp8,
                 sc.scale + s_tile,
                 ws.shared_grads.d_w_tile_all,
-                false,
+                acc_shared,
                 stream
             );
         }
@@ -601,7 +579,7 @@ void PolicyTrainer::backward_bf16_impl(
             d_tile_all,
             tiles_in,
             ws.shared_grads.d_w_tile_all,
-            false,
+            acc_shared,
             stream
         );
         cublas_.linear_bwd_dx_bf16(
@@ -615,9 +593,9 @@ void PolicyTrainer::backward_bf16_impl(
             stream
         );
     }
+
+    const cudaStream_t sg_dw_stream = forked_aux ? aux_stream_ : stream;
     if (W == 128) {
-        // shared_grads_raw was zeroed before loss backward, so accumulate=true skips memset.
-        cudaStream_t sg_dw_stream = forked_tile_dw ? aux_stream_ : stream;
         kernels::launch_bf16_dw_fp32(
             d_seat_proj,
             seats_in,
@@ -627,43 +605,6 @@ void PolicyTrainer::backward_bf16_impl(
             W,
             true,
             sg_dw_stream
-        );
-        cublas_.linear_bwd_dx_bf16(
-            batch * kSeatTokens,
-            W,
-            W,
-            d_seat_proj,
-            pk.w_seat,
-            d_seats,
-            false,
-            stream
-        );
-        kernels::launch_bias_grad_bf16(
-            d_global_term,
-            optim.grad(params, ids.desc_p0_b),
-            batch,
-            W,
-            stream
-        );
-        kernels::launch_bf16_dw_fp32(
-            d_global_term,
-            global_in,
-            ws.shared_grads.d_w_global,
-            batch,
-            W,
-            2 * W,
-            true,
-            sg_dw_stream
-        );
-        cublas_.linear_bwd_dx_bf16(
-            batch,
-            W,
-            2 * W,
-            d_global_term,
-            pk.w_global,
-            d_global_in,
-            false,
-            stream
         );
     } else {
         cublas_.linear_bwd_dw_bf16_f32(
@@ -673,26 +614,32 @@ void PolicyTrainer::backward_bf16_impl(
             d_seat_proj,
             seats_in,
             ws.shared_grads.d_w_seat,
-            false,
+            acc_shared,
             stream
         );
-        cublas_.linear_bwd_dx_bf16(
-            batch * kSeatTokens,
-            W,
-            W,
-            d_seat_proj,
-            pk.w_seat,
-            d_seats,
-            false,
-            stream
-        );
-        kernels::launch_bias_grad_bf16(
+    }
+    cublas_.linear_bwd_dx_bf16(
+        batch * kSeatTokens,
+        W,
+        W,
+        d_seat_proj,
+        pk.w_seat,
+        d_seats,
+        false,
+        stream
+    );
+    if (W == 128) {
+        kernels::launch_bf16_dw_fp32(
             d_global_term,
-            optim.grad(params, ids.desc_p0_b),
+            global_in,
+            ws.shared_grads.d_w_global,
             batch,
             W,
-            stream
+            2 * W,
+            true,
+            sg_dw_stream
         );
+    } else {
         cublas_.linear_bwd_dw_bf16_f32(
             batch,
             W,
@@ -700,43 +647,43 @@ void PolicyTrainer::backward_bf16_impl(
             d_global_term,
             global_in,
             ws.shared_grads.d_w_global,
-            false,
-            stream
-        );
-        cublas_.linear_bwd_dx_bf16(
-            batch,
-            W,
-            2 * W,
-            d_global_term,
-            pk.w_global,
-            d_global_in,
-            false,
+            acc_shared,
             stream
         );
     }
 
-    if (forked_tile_dw) {
-        cuda_check(cudaEventRecord(ev_join_, aux_stream_), "tiles_dw join record");
-        cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "tiles_dw join wait");
+    // Overlap desc_p0_b bias grad + scorer shared_grads unpack on aux_stream_ with
+    // global dX and scatter_scorer_d_encoded on stream.
+    cudaStream_t aux_tail = stream;
+    if (forked_aux) {
+        aux_tail = aux_stream_;
+    } else if (aux_stream_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+        cuda_check(cudaEventRecord(ev_fork_, stream), "scorer_tail fork record");
+        cuda_check(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), "scorer_tail fork wait");
+        aux_tail = aux_stream_;
+        forked_aux = true;
     }
-
-    kernels::launch_unpack_scorer_grads_f32(
-        ws.shared_grads,
-        params.fp32(ids.desc_p0_w),
-        params.fp32(ids.desc_kind),
-        params.fp32(ids.desc_null_seat),
-        params.fp32(ids.desc_null_tile),
-        optim.grad(params, ids.desc_p0_w),
-        optim.grad(params, ids.desc_kind),
-        optim.grad(params, ids.desc_null_seat),
-        optim.grad(params, ids.desc_null_tile),
-        is_edit ? optim.grad(params, ids.edit0_w) : nullptr,
-        is_edit ? optim.grad(params, ids.edit0_b) : nullptr,
-        is_edit,
+    kernels::launch_bias_grad_bf16(
+        d_global_term,
+        optim.grad(params, ids.desc_p0_b),
+        batch,
         W,
+        aux_tail
+    );
+    if (!defer_unpack) {
+        detail::finalize_scorer_shared_grads(params, optim, ws, aux_tail);
+    }
+
+    cublas_.linear_bwd_dx_bf16(
+        batch,
+        W,
+        2 * W,
+        d_global_term,
+        pk.w_global,
+        d_global_in,
+        false,
         stream
     );
-
     kernels::launch_scatter_scorer_d_encoded_bf16(
         d_tiles,
         d_seats,
@@ -747,6 +694,10 @@ void PolicyTrainer::backward_bf16_impl(
         stream,
         !ppo_cfg.run_critic()
     );
+    if (forked_aux) {
+        cuda_check(cudaEventRecord(ev_join_, aux_stream_), "scorer_tail join record");
+        cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "scorer_tail join wait");
+    }
 
     detail::backward_bf16_encoder(
         cublas_,
@@ -781,7 +732,8 @@ void PolicyTrainer::forward_backward_bf16(
     cudaStream_t stream,
     const float* precomputed_adv,
     const float* actor_weight,
-    const float* critic_weight
+    const float* critic_weight,
+    bool zero_grads
 ) {
     if (batch <= 0) {
         return;
@@ -808,6 +760,7 @@ void PolicyTrainer::forward_backward_bf16(
         actor_weight,
         critic_weight
     );
+    const ScopedActorWeight actor_weight_guard(actor_weight);
     backward_bf16_impl(
         params,
         optim,
@@ -819,7 +772,8 @@ void PolicyTrainer::forward_backward_bf16(
         batch,
         cand_rows,
         ppo_cfg,
-        stream
+        stream,
+        zero_grads
     );
 }
 

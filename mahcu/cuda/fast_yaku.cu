@@ -31,6 +31,7 @@
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
+#include "packet.hpp"
 
 namespace mahcu::fast {
 
@@ -103,7 +104,8 @@ __device__ __forceinline__ YakuValue judge_shared(
     int prevalent_wind,
     int seat_wind,
     const i8* dora,
-    bool use_red_fives
+    bool use_red_fives,
+    bool enable_single_double_yakuman
 ) {
     i8* const hand37 = sh.hand37[tid];
     expand_hand37(hand37, hm, hp, hs, hz);
@@ -124,7 +126,9 @@ __device__ __forceinline__ YakuValue judge_shared(
         prevalent_wind,
         seat_wind,
         dora,
-        use_red_fives
+        use_red_fives,
+        nullptr,
+        enable_single_double_yakuman
     );
 }
 
@@ -241,6 +245,7 @@ __global__ __launch_bounds__(
     const u32 end = (start + chunk < count) ? (start + chunk) : count;
     const bool use_red = config.rules.use_red_fives;
     const bool allow_special = config.rules.enable_special_abortive_draw;
+    const bool single_double_ym = config.rules.enable_single_double_yakuman;
 
     for (u32 idx = start + static_cast<u32>(tid); idx < end;
          idx += static_cast<u32>(kYakuBlockThreads)) {
@@ -412,7 +417,8 @@ __global__ __launch_bounds__(
                 prevalent_wind,
                 static_cast<int>(cm.seat_wind[p]),
                 riichi_p ? dora1 : dora0,
-                use_red
+                use_red,
+                single_double_ym
             );
             cm.has_yaku[p][0] = v.has_yaku ? 1U : 0U;
             cm.fan[p][0] = v.fan;
@@ -449,7 +455,8 @@ __global__ __launch_bounds__(
                 prevalent_wind,
                 static_cast<int>(cm.seat_wind[left]),
                 riichi_l ? dora1 : dora0,
-                use_red
+                use_red,
+                single_double_ym
             );
             tsumo_yaku = v.has_yaku;
             cm.has_yaku[left][1] = v.has_yaku ? 1U : 0U;
@@ -776,10 +783,10 @@ void launch_fast_yaku_discard(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    constexpr unsigned int kMaxYakuBlocks = 384;  // 8 blocks/SM x 48 SMs on sm_120
+    const unsigned int max_yaku_blocks = 8U * query_device_sm_count();
     const unsigned int games_u = static_cast<unsigned int>(batch.games);
     const unsigned int by_games = (games_u + kYakuBlockThreads - 1U) / kYakuBlockThreads;
-    const unsigned int blocks = (by_games < kMaxYakuBlocks) ? by_games : kMaxYakuBlocks;
+    const unsigned int blocks = (by_games < max_yaku_blocks) ? by_games : max_yaku_blocks;
     if (blocks == 0U) {
         return;
     }

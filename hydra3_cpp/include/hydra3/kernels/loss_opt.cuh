@@ -209,7 +209,8 @@ void launch_gather_minibatch_bf16(
     int batch,
     int cand_cap,
     cudaStream_t stream,
-    const std::uint32_t* d_mb_cursor = nullptr
+    const std::uint32_t* d_mb_cursor = nullptr,
+    const std::uint32_t* d_total_decisions = nullptr
 );
 
 void launch_fill_terminal_targets_f32(
@@ -227,7 +228,8 @@ void launch_accum_epoch_metrics(
     float* d_epoch_metrics6,
     std::uint64_t* d_epoch_actor_rows,
     cudaStream_t stream,
-    std::uint32_t* d_mb_cursor = nullptr
+    std::uint32_t* d_mb_cursor = nullptr,
+    float* d_first_mb_kl2 = nullptr
 );
 
 void launch_gradnorm_and_adamw_vec4(
@@ -251,7 +253,13 @@ void launch_gradnorm_and_adamw_vec4(
     float min_lr = 0.0f,
     std::uint32_t warmup_steps = 0U,
     std::uint32_t total_steps = 0U,
-    std::size_t start_elem = 0U
+    std::size_t start_elem = 0U,
+    float grad_scale = 1.0f,
+    const float* d_opt_dyn = nullptr,
+    float* d_epoch_grad_stats = nullptr,
+    float* d_sum_sq_parts = nullptr,
+    std::size_t actor_elem = 0U,
+    std::size_t critic_elem = 0U
 );
 
 }  // namespace hydra3::kernels

@@ -144,14 +144,19 @@ MAHCU_HD inline bool will_dealer_continue(const State& state) {
     return (dealer_tenpai && !other_won) || dealer_won;
 }
 
-MAHCU_HD inline bool is_game_end(const State& state, bool dealer_continues) {
+MAHCU_HD inline bool is_game_end(
+    const State& state,
+    bool dealer_continues,
+    const RuleConfig& config = RuleConfig{}
+) {
     const RoundState& round = state.round;
     const bool final_round = round.round >= round.round_limit;
     const bool last_extra_round = round.round >= round.round_limit + kSuddenDeathRounds;
 
     int order[kPlayers];
     rank_order(round, order);
-    const bool deal_passes = !dealer_continues || order[0] == round.dealer;
+    const bool deal_passes =
+        !dealer_continues || (config.enable_agariyame && order[0] == round.dealer);
 
     bool any_negative = false;
     i32 best_score = round.score[0];
@@ -159,8 +164,12 @@ MAHCU_HD inline bool is_game_end(const State& state, bool dealer_continues) {
         any_negative = any_negative || round.score[player] < 0;
         best_score = round.score[player] > best_score ? round.score[player] : best_score;
     }
-    return any_negative || (last_extra_round && !dealer_continues) ||
-        (final_round && deal_passes && best_score >= kTargetScore);
+    const bool tobi_end = config.enable_tobi && any_negative;
+    const bool west_end = config.enable_west_round
+        ? ((last_extra_round && !dealer_continues) ||
+           (final_round && deal_passes && best_score >= kTargetScore))
+        : (final_round && deal_passes);
+    return tobi_end || west_end;
 }
 
 // In-place carry-over. The old state fields needed for the next round are
@@ -288,7 +297,7 @@ MAHCU_HD inline bool start_next_round_or_end_game(
     i32 final[kPlayers];
     final_score(state.round, final);
     const bool dealer_continues = will_dealer_continue(state);
-    const bool game_end = is_game_end(state, dealer_continues);
+    const bool game_end = is_game_end(state, dealer_continues, config);
 
     if (game_end) {
         i32 old_score[kPlayers];

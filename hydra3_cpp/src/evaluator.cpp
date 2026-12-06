@@ -3,14 +3,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <numbers>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "hydra3/arena.hpp"
@@ -22,14 +25,85 @@
 
 namespace hydra3 {
 
+namespace kernels {
+
+void launch_eval_partition_turn_bypass_forced(
+    const std::uint16_t* turn_slot,
+    const std::uint8_t* turn_seat,
+    const std::uint8_t* turn_legal,
+    const std::uint32_t* turn_offsets,
+    const std::int8_t* turn_desc_i8,
+    const std::uint32_t* d_turn_dec,
+    std::int32_t* cand_dec_ids,
+    std::uint32_t* cand_offsets,
+    std::uint8_t* cand_legal,
+    std::uint32_t* d_cand_counts,
+    std::int32_t* ref_dec_ids,
+    std::uint32_t* ref_offsets,
+    std::uint8_t* ref_legal,
+    std::uint32_t* d_ref_counts,
+    std::int32_t* out_ext_actions,
+    std::uint32_t bypass_flags,
+    int max_games,
+    cudaStream_t stream
+);
+
+void launch_eval_gather_subset_device(
+    const std::uint16_t* turn_tokens,
+    const std::int8_t* turn_desc_i8,
+    const std::uint32_t* turn_offsets,
+    const std::int32_t* sub_dec_ids,
+    std::uint32_t* sub_offsets,
+    std::uint8_t* sub_legal,
+    const std::uint32_t* d_sub_count,
+    std::uint16_t* sub_tokens,
+    std::int8_t* sub_desc_i8,
+    int b_buck,
+    int max_acts,
+    cudaStream_t stream
+);
+
+void launch_eval_argmax_scatter_device(
+    const float* sub_logits,
+    const std::int8_t* sub_desc_i8,
+    const std::int32_t* sub_dec_ids,
+    const std::uint32_t* sub_offsets,
+    const std::uint8_t* sub_legal,
+    const std::uint16_t* turn_slot,
+    const std::uint32_t* d_sub_count,
+    std::int32_t* out_ext_actions,
+    int b_buck,
+    cudaStream_t stream
+);
+
+}  // namespace kernels
+
 namespace {
 
-int next_pow2_clamped(int v, int lo, int hi) {
-    int p = lo;
-    while (p < v && p < hi) {
-        p <<= 1;
+int align_eval_batch(int n, int ws_games) noexcept {
+    if (n <= 16) {
+        return std::min(16, ws_games);
     }
-    return std::min(p, hi);
+    int step = 16;
+    if (n > 256) {
+        step = 64;
+    } else if (n > 128) {
+        step = 32;
+    }
+    return std::min(((n + step - 1) / step) * step, ws_games);
+}
+
+int align_eval_acts(int b_buck, int a_max, int ws_acts) noexcept {
+    const int a_need = std::max(a_max, 1);
+    const int t0 = std::min(ws_acts, std::max(((b_buck * 12 + 127) / 128) * 128, 256));
+    if (a_need <= t0) {
+        return t0;
+    }
+    const int t1 = std::min(ws_acts, std::max(((b_buck * 16 + 127) / 128) * 128, 256));
+    if (a_need <= t1) {
+        return t1;
+    }
+    return ws_acts;
 }
 
 void fft_inplace(std::vector<std::complex<double>>& a, bool invert) {
@@ -178,6 +252,218 @@ struct EvalBuffers {
     int ws_acts = 0;
 };
 
+struct PinnedEvalCounts {
+    std::uint32_t* data = nullptr;
+
+    PinnedEvalCounts() {
+        void* ptr = nullptr;
+        cuda_check(
+            cudaHostAlloc(&ptr, 8U * sizeof(std::uint32_t), cudaHostAllocDefault),
+            "eval pinned counts alloc"
+        );
+        data = static_cast<std::uint32_t*>(ptr);
+    }
+
+    ~PinnedEvalCounts() noexcept {
+        if (data != nullptr) {
+            (void)cudaFreeHost(data);
+            data = nullptr;
+        }
+    }
+
+    PinnedEvalCounts(const PinnedEvalCounts&) = delete;
+    PinnedEvalCounts& operator=(const PinnedEvalCounts&) = delete;
+    PinnedEvalCounts(PinnedEvalCounts&&) = delete;
+    PinnedEvalCounts& operator=(PinnedEvalCounts&&) = delete;
+};
+
+struct EvalGraphCache {
+    const mahcu::CudaBatch* cap_batch = nullptr;
+    int cap_games = 0;
+    cudaGraphExec_t pre_exec = nullptr;
+    cudaGraphExec_t step_exec = nullptr;
+    std::vector<std::pair<std::uint64_t, cudaGraphExec_t>> side_execs;
+
+    EvalGraphCache() = default;
+
+    ~EvalGraphCache() noexcept {
+        clear_all();
+    }
+
+    EvalGraphCache(const EvalGraphCache&) = delete;
+    EvalGraphCache& operator=(const EvalGraphCache&) = delete;
+    EvalGraphCache(EvalGraphCache&&) = delete;
+    EvalGraphCache& operator=(EvalGraphCache&&) = delete;
+
+    void clear_all() noexcept {
+        if (pre_exec != nullptr) {
+            (void)cudaGraphExecDestroy(pre_exec);
+            pre_exec = nullptr;
+        }
+        if (step_exec != nullptr) {
+            (void)cudaGraphExecDestroy(step_exec);
+            step_exec = nullptr;
+        }
+        for (const auto& kv : side_execs) {
+            if (kv.second != nullptr) {
+                (void)cudaGraphExecDestroy(kv.second);
+            }
+        }
+        side_execs.clear();
+        cap_batch = nullptr;
+        cap_games = 0;
+    }
+};
+
+struct EvalSideView {
+    const std::int32_t* ids = nullptr;
+    std::uint32_t* offs = nullptr;
+    std::uint8_t* lcs = nullptr;
+    const std::uint32_t* d_counts = nullptr;
+    bool is_ref = false;
+};
+
+void ensure_eval_batch_graphs(
+    EvalGraphCache& cache,
+    mahcu::CudaBatch& batch,
+    const EvalBuffers& eb,
+    std::int32_t* ext_actions,
+    int games,
+    cudaStream_t stream
+) {
+    if (cache.cap_batch == &batch && cache.cap_games == games && cache.pre_exec != nullptr &&
+        cache.step_exec != nullptr) {
+        return;
+    }
+    cache.clear_all();
+
+    cudaGraph_t pre_g = nullptr;
+    cuda_check(
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+        "eval pre capture begin"
+    );
+    kernels::launch_reset_turn_stage(
+        eb.turn_arch.d_dec_cursor,
+        eb.turn_arch.d_act_cursor,
+        eb.turn_arch.d_turn_active,
+        eb.turn_arch.legal_count,
+        games,
+        stream
+    );
+    batch.encode_packet_compact_async(eb.turn_arch, stream);
+    kernels::launch_eval_partition_turn_bypass_forced(
+        eb.turn_arch.slot,
+        eb.turn_arch.seat,
+        eb.turn_arch.legal_count,
+        eb.turn_arch.offsets,
+        eb.turn_arch.desc_i8,
+        eb.turn_arch.d_dec_cursor,
+        eb.cand_ids,
+        eb.cand_off,
+        eb.cand_lc,
+        eb.d_cand_counts,
+        eb.ref_ids,
+        eb.ref_off,
+        eb.ref_lc,
+        eb.d_ref_counts,
+        ext_actions,
+        3U,
+        games,
+        stream
+    );
+    cuda_check(cudaStreamEndCapture(stream, &pre_g), "eval pre capture end");
+    cuda_check(cudaGraphInstantiate(&cache.pre_exec, pre_g, 0), "eval pre instantiate");
+    (void)cudaGraphDestroy(pre_g);
+
+    cudaGraph_t step_g = nullptr;
+    cuda_check(
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+        "eval step capture begin"
+    );
+    batch.step_cohort_async(ext_actions, stream);
+    cuda_check(cudaStreamEndCapture(stream, &step_g), "eval step capture end");
+    cuda_check(cudaGraphInstantiate(&cache.step_exec, step_g, 0), "eval step instantiate");
+    (void)cudaGraphDestroy(step_g);
+
+    cache.cap_batch = &batch;
+    cache.cap_games = games;
+}
+
+void run_eval_side_graphed(
+    EvalGraphCache& cache,
+    const EvalBuffers& eb,
+    const PolicyParams& pol,
+    PolicyForwardWorkspace& ws,
+    const EvalSideView& side,
+    PolicyRunner& runner,
+    std::int32_t* ext_actions,
+    int b_buck,
+    int a_buck,
+    cudaStream_t stream
+) {
+    const std::uint64_t key = (side.is_ref ? (std::uint64_t{1} << 40U) : std::uint64_t{0}) |
+        (static_cast<std::uint64_t>(b_buck) << 20U) | static_cast<std::uint64_t>(a_buck);
+    cudaGraphExec_t exec = nullptr;
+    for (const auto& kv : cache.side_execs) {
+        if (kv.first == key) {
+            exec = kv.second;
+            break;
+        }
+    }
+    if (exec == nullptr) {
+        runner.prepare_bf16(pol.config(), b_buck, a_buck, stream);
+        cudaGraph_t graph = nullptr;
+        cuda_check(
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            "eval side capture begin"
+        );
+        kernels::launch_eval_gather_subset_device(
+            eb.turn_arch.tokens,
+            eb.turn_arch.desc_i8,
+            eb.turn_arch.offsets,
+            side.ids,
+            side.offs,
+            side.lcs,
+            side.d_counts,
+            eb.sub_tok,
+            eb.sub_desc,
+            b_buck,
+            a_buck,
+            stream
+        );
+        runner.forward_ragged_bf16(
+            pol,
+            ws,
+            reinterpret_cast<const __nv_bfloat16*>(eb.sub_tok),
+            eb.sub_desc,
+            side.offs,
+            side.lcs,
+            b_buck,
+            a_buck,
+            eb.sub_log,
+            nullptr,
+            stream
+        );
+        kernels::launch_eval_argmax_scatter_device(
+            eb.sub_log,
+            eb.sub_desc,
+            side.ids,
+            side.offs,
+            side.lcs,
+            eb.turn_arch.slot,
+            side.d_counts,
+            ext_actions,
+            b_buck,
+            stream
+        );
+        cuda_check(cudaStreamEndCapture(stream, &graph), "eval side capture end");
+        cuda_check(cudaGraphInstantiate(&exec, graph, 0), "eval side instantiate");
+        (void)cudaGraphDestroy(graph);
+        cache.side_execs.emplace_back(key, exec);
+    }
+    cuda_check(cudaGraphLaunch(exec, stream), "eval side launch");
+}
+
 void run_eval_turn_loop(
     mahcu::CudaBatch& batch,
     const PolicyParams& candidate,
@@ -185,11 +471,14 @@ void run_eval_turn_loop(
     PolicyRunner& runner,
     PolicyForwardWorkspace& ws_cand,
     PolicyForwardWorkspace& ws_ref,
-    EvalBuffers& eb,
+    const EvalBuffers& eb,
+    PinnedEvalCounts& pinned,
+    EvalGraphCache& cache,
     int games
 ) {
     mahcu::DeviceViews views = batch.device_views();
     auto* stream = static_cast<cudaStream_t>(views.stream);
+    ensure_eval_batch_graphs(cache, batch, eb, views.ext_actions, games, stream);
     cuda_check(
         cudaMemsetAsync(
             views.ext_actions,
@@ -200,94 +489,28 @@ void run_eval_turn_loop(
         "eval zero ext_actions"
     );
 
-    auto run_side = [&](const PolicyParams& pol,
-                        PolicyForwardWorkspace& ws,
-                        const std::int32_t* ids,
-                        const std::uint32_t* offs,
-                        std::uint8_t* lcs,
-                        int n_sub,
-                        int b_buck,
-                        int a_buck) {
-        if (n_sub <= 0) {
-            return;
-        }
-        if (b_buck > n_sub) {
-            cuda_check(
-                cudaMemsetAsync(lcs + n_sub, 0, static_cast<std::size_t>(b_buck - n_sub), stream),
-                "eval zero tail lc"
-            );
-        }
-        kernels::launch_eval_gather_subset(
-            eb.turn_arch.tokens,
-            eb.turn_arch.desc_i8,
-            eb.turn_arch.offsets,
-            ids,
-            offs,
-            lcs,
-            eb.sub_tok,
-            eb.sub_desc,
-            n_sub,
-            stream
-        );
-        runner.forward_ragged_bf16(
-            pol,
-            ws,
-            reinterpret_cast<const __nv_bfloat16*>(eb.sub_tok),
-            eb.sub_desc,
-            offs,
-            lcs,
-            b_buck,
-            a_buck,
-            eb.sub_log,
-            nullptr,
-            stream
-        );
-        kernels::launch_eval_argmax_scatter(
-            eb.sub_log,
-            eb.sub_desc,
-            ids,
-            offs,
-            lcs,
-            eb.turn_arch.slot,
-            views.ext_actions,
-            n_sub,
-            stream
-        );
+    const EvalSideView cand_side{
+        eb.cand_ids,
+        eb.cand_off,
+        eb.cand_lc,
+        eb.d_cand_counts,
+        false,
+    };
+    const EvalSideView ref_side{
+        eb.ref_ids,
+        eb.ref_off,
+        eb.ref_lc,
+        eb.d_ref_counts,
+        true,
     };
 
     for (int turn = 0; turn < 4096; ++turn) {
-        kernels::launch_reset_turn_stage(
-            eb.turn_arch.d_dec_cursor,
-            eb.turn_arch.d_act_cursor,
-            eb.turn_arch.d_turn_active,
-            eb.turn_arch.legal_count,
-            games,
-            stream
-        );
-        batch.encode_packet_compact_async(eb.turn_arch, stream);
-        kernels::launch_eval_partition_turn(
-            eb.turn_arch.slot,
-            eb.turn_arch.seat,
-            eb.turn_arch.legal_count,
-            eb.turn_arch.d_dec_cursor,
-            eb.cand_ids,
-            eb.cand_off,
-            eb.cand_lc,
-            eb.d_cand_counts,
-            eb.ref_ids,
-            eb.ref_off,
-            eb.ref_lc,
-            eb.d_ref_counts,
-            games,
-            stream
-        );
-
-        std::uint32_t counts[4]{0U, 0U, 0U, 0U};
+        cuda_check(cudaGraphLaunch(cache.pre_exec, stream), "eval pre launch");
         cuda_check(
             cudaMemcpyAsync(
-                counts,
-                eb.d_cand_counts,
-                sizeof(counts),
+                pinned.data,
+                eb.turn_arch.d_dec_cursor,
+                8U * sizeof(std::uint32_t),
                 cudaMemcpyDeviceToHost,
                 stream
             ),
@@ -295,21 +518,49 @@ void run_eval_turn_loop(
         );
         cuda_check(cudaStreamSynchronize(stream), "eval sync counts");
 
-        const int n_cand = static_cast<int>(counts[0]);
-        const int a_cand = static_cast<int>(counts[1]);
-        const int n_ref = static_cast<int>(counts[2]);
-        const int a_ref = static_cast<int>(counts[3]);
-        if (n_cand == 0 && n_ref == 0) {
+        if (pinned.data[0] == 0U) {
             break;
         }
+        const int n_cand = static_cast<int>(pinned.data[4]);
+        const int a_cand = static_cast<int>(pinned.data[5]);
+        const int n_ref = static_cast<int>(pinned.data[6]);
+        const int a_ref = static_cast<int>(pinned.data[7]);
 
         // Use identical padded bucket dimensions for candidate and reference so
         // cuBLASLt picks matching algorithms on both sides.
-        const int b_buck = next_pow2_clamped(std::max(n_cand, n_ref), 16, eb.ws_games);
-        const int a_buck = next_pow2_clamped(std::max(a_cand, a_ref), 128, eb.ws_acts);
-        run_side(candidate, ws_cand, eb.cand_ids, eb.cand_off, eb.cand_lc, n_cand, b_buck, a_buck);
-        run_side(reference, ws_ref, eb.ref_ids, eb.ref_off, eb.ref_lc, n_ref, b_buck, a_buck);
-        batch.step_cohort_async(views.ext_actions, stream);
+        if (n_cand > 0 || n_ref > 0) {
+            const int b_buck = align_eval_batch(std::max(n_cand, n_ref), eb.ws_games);
+            const int a_buck = align_eval_acts(b_buck, std::max(a_cand, a_ref), eb.ws_acts);
+            if (n_cand > 0) {
+                run_eval_side_graphed(
+                    cache,
+                    eb,
+                    candidate,
+                    ws_cand,
+                    cand_side,
+                    runner,
+                    views.ext_actions,
+                    b_buck,
+                    a_buck,
+                    stream
+                );
+            }
+            if (n_ref > 0) {
+                run_eval_side_graphed(
+                    cache,
+                    eb,
+                    reference,
+                    ws_ref,
+                    ref_side,
+                    runner,
+                    views.ext_actions,
+                    b_buck,
+                    a_buck,
+                    stream
+                );
+            }
+        }
+        cuda_check(cudaGraphLaunch(cache.step_exec, stream), "eval step launch");
     }
 }
 
@@ -468,7 +719,7 @@ EvalResult evaluate_paired_gpu(
     auto* cur = arena.at<std::uint32_t>(o_cur);
     eb.turn_arch.d_dec_cursor = cur + 0;
     eb.turn_arch.d_act_cursor = cur + 1;
-    eb.turn_arch.d_turn_active = cur + 2;
+    eb.turn_arch.d_turn_active = nullptr;
     eb.d_cand_counts = cur + 4;
     eb.d_ref_counts = cur + 6;
     eb.cand_ids = arena.at<std::int32_t>(o_c_ids);
@@ -483,6 +734,7 @@ EvalResult evaluate_paired_gpu(
 
     PolicyForwardWorkspace ws_cand(candidate.config(), ws_games, ws_acts, false);
     PolicyForwardWorkspace ws_ref(reference.config(), ws_games, ws_acts, false);
+    cuda_check(cudaStreamSynchronize(nullptr), "eval arena init sync");
 
     std::vector<int> rank_sums;
     rank_sums.reserve(static_cast<std::size_t>(blocks));
@@ -495,6 +747,10 @@ EvalResult evaluate_paired_gpu(
     std::vector<mahcu::u64> h_seeds;
     std::vector<mahcu::i32> h_scores;
     std::vector<mahcu::u8> h_ranks;
+    std::unique_ptr<mahcu::CudaBatch> batch;
+    int batch_games = 0;
+    PinnedEvalCounts pinned_counts;
+    EvalGraphCache graph_cache;
 
     for (int first = 0; first < blocks; first += cohort_blocks) {
         const int cb = std::min(cohort_blocks, blocks - first);
@@ -514,13 +770,28 @@ EvalResult evaluate_paired_gpu(
             }
         }
 
-        mahcu::CudaBatch batch(tables, ecfg, games, 0ULL);
-        batch.reset_with_host_seeds(h_seeds.data());
-        run_eval_turn_loop(batch, candidate, reference, runner, ws_cand, ws_ref, eb, games);
+        if (batch == nullptr || batch_games != games) {
+            graph_cache.clear_all();
+            batch = std::make_unique<mahcu::CudaBatch>(tables, ecfg, games, 0ULL);
+            batch_games = games;
+        }
+        batch->reset_with_host_seeds(h_seeds.data());
+        run_eval_turn_loop(
+            *batch,
+            candidate,
+            reference,
+            runner,
+            ws_cand,
+            ws_ref,
+            eb,
+            pinned_counts,
+            graph_cache,
+            games
+        );
 
         h_scores.resize(static_cast<std::size_t>(games) * 4U);
         h_ranks.resize(static_cast<std::size_t>(games) * 4U);
-        batch.download_outcomes(h_scores.data(), h_ranks.data());
+        batch->download_outcomes(h_scores.data(), h_ranks.data());
 
         for (int i = 0; i < cb; ++i) {
             int rsum = 0;

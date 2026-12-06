@@ -38,6 +38,37 @@ __device__ __forceinline__ float warp_max_attn(float v) {
     return v;
 }
 
+__device__ __forceinline__ void atomic_max_amax_u32(std::uint32_t* d_amax_cur, float val) {
+    if (d_amax_cur != nullptr && val > 0.0f && isfinite(val)) {
+        const std::uint32_t u = __float_as_uint(val);
+        if (u > *d_amax_cur) {
+            atomicMax(d_amax_cur, u);
+        }
+    }
+}
+
+__device__ __forceinline__ std::uint32_t splat_u8_to_u32(std::uint32_t v) {
+    return v | (v << 8U) | (v << 16U) | (v << 24U);
+}
+
+__device__ __forceinline__ void red_global_add_v2_f32_attn(float* ptr, float x, float y) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("red.global.v2.f32.add [%0], {%1, %2};\n" : : "l"(ptr), "f"(x), "f"(y) : "memory");
+#else
+    atomicAdd(ptr, x);
+    atomicAdd(ptr + 1, y);
+#endif
+}
+
+template <int D>
+__device__ __forceinline__ int swiz_fp8_d(int r, int ch) {
+    if constexpr (D == 32) {
+        return ch ^ ((r >> 2) & 1);
+    } else {
+        return ch ^ ((r >> 1) & 3);
+    }
+}
+
 __device__ __forceinline__ std::uint32_t add_bf16x2_u32(std::uint32_t a, std::uint32_t b) {
     const __nv_bfloat162 pa = *reinterpret_cast<const __nv_bfloat162*>(&a);
     const __nv_bfloat162 pb = *reinterpret_cast<const __nv_bfloat162*>(&b);
@@ -357,6 +388,62 @@ __device__ __forceinline__ std::uint32_t pack_p_pair_u32(
     const std::uint32_t word = lo | (hi << 16U);
     const int src = (lane & ~3) | ((g_col & 1) << 1) | (g_col >> 1);
     return __shfl_sync(kFullMask, word, src);
+}
+
+__device__ __forceinline__ void shuffle_e4m3x8_to_m16n8k32_a(
+    int lane,
+    uint2 r0_q,
+    uint2 r1_q,
+    std::uint32_t& a0,
+    std::uint32_t& a1,
+    std::uint32_t& a2,
+    std::uint32_t& a3
+) {
+    const int g_col = lane & 3;
+    const int src0 = (lane & ~3) | (g_col >> 1);
+    const int src1 = (lane & ~3) | 2 | (g_col >> 1);
+    const bool odd = (g_col & 1) != 0;
+    const std::uint32_t a0_lo = __shfl_sync(kFullMask, r0_q.x, src0);
+    const std::uint32_t a0_hi = __shfl_sync(kFullMask, r0_q.y, src0);
+    const std::uint32_t a1_lo = __shfl_sync(kFullMask, r1_q.x, src0);
+    const std::uint32_t a1_hi = __shfl_sync(kFullMask, r1_q.y, src0);
+    const std::uint32_t a2_lo = __shfl_sync(kFullMask, r0_q.x, src1);
+    const std::uint32_t a2_hi = __shfl_sync(kFullMask, r0_q.y, src1);
+    const std::uint32_t a3_lo = __shfl_sync(kFullMask, r1_q.x, src1);
+    const std::uint32_t a3_hi = __shfl_sync(kFullMask, r1_q.y, src1);
+    a0 = odd ? a0_hi : a0_lo;
+    a1 = odd ? a1_hi : a1_lo;
+    a2 = odd ? a2_hi : a2_lo;
+    a3 = odd ? a3_hi : a3_lo;
+}
+
+template <bool kApplyScale = true>
+__device__ __forceinline__ void pack_5tiles_to_m16n8k32_fp8(
+    int lane,
+    const float m[5][4],
+    float sc0,
+    float sc1,
+    std::uint32_t& pa00,
+    std::uint32_t& pa01,
+    std::uint32_t& pa02,
+    std::uint32_t& pa03,
+    std::uint32_t& pa10,
+    std::uint32_t& pa11
+) {
+    auto q2 = [](float a, float b, float sc) -> std::uint32_t {
+        if constexpr (kApplyScale) {
+            return static_cast<std::uint32_t>(pack_fp8x2_e4m3(a * sc, b * sc));
+        } else {
+            (void)sc;
+            return static_cast<std::uint32_t>(pack_fp8x2_e4m3(a, b));
+        }
+    };
+    pa00 = pack_p_pair_u32(lane, q2(m[0][0], m[0][1], sc0), q2(m[1][0], m[1][1], sc0));
+    pa01 = pack_p_pair_u32(lane, q2(m[0][2], m[0][3], sc1), q2(m[1][2], m[1][3], sc1));
+    pa02 = pack_p_pair_u32(lane, q2(m[2][0], m[2][1], sc0), q2(m[3][0], m[3][1], sc0));
+    pa03 = pack_p_pair_u32(lane, q2(m[2][2], m[2][3], sc1), q2(m[3][2], m[3][3], sc1));
+    pa10 = pack_p_pair_u32(lane, q2(m[4][0], m[4][1], sc0), 0U);
+    pa11 = pack_p_pair_u32(lane, q2(m[4][2], m[4][3], sc1), 0U);
 }
 #endif
 

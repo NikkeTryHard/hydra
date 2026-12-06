@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
+#include "detail/v7_common.cuh"
 #include "hydra3/kernels.cuh"
 
 namespace hydra3::kernels {
@@ -34,14 +35,17 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_bf16_d128_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row_start = static_cast<int>(blockIdx.x) * (4 * kRowsPerWarp) + warp * kRowsPerWarp;
     const int col = lane * 4;
-
-    const Bf16x4 gl = load_bf16x4(gamma + col);
-    const Bf16x4 gr = load_bf16x4(gamma + 128 + col);
-
-    float agl0 = 0.0f, agl1 = 0.0f, agl2 = 0.0f, agl3 = 0.0f;
-    float agr0 = 0.0f, agr1 = 0.0f, agr2 = 0.0f, agr3 = 0.0f;
-    float abl0 = 0.0f, abl1 = 0.0f, abl2 = 0.0f, abl3 = 0.0f;
-    float abr0 = 0.0f, abr1 = 0.0f, abr2 = 0.0f, abr3 = 0.0f;
+    auto unpack4 = [](Bf16x4 b, float (&o)[4]) {
+        const float2 f0 = __bfloat1622float2(b.lo), f1 = __bfloat1622float2(b.hi);
+        o[0] = f0.x;
+        o[1] = f0.y;
+        o[2] = f1.x;
+        o[3] = f1.y;
+    };
+    float glf[4], grf[4];
+    unpack4(load_bf16x4(gamma + col), glf);
+    unpack4(load_bf16x4(gamma + 128 + col), grf);
+    float agl[4]{}, agr[4]{}, abl[4]{}, abr[4]{};
 
 #pragma unroll 1
     for (int r_off = 0; r_off < kRowsPerWarp; ++r_off) {
@@ -57,98 +61,60 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_bf16_d128_kernel(
             base + static_cast<std::size_t>(idx1) * 128U + static_cast<std::size_t>(col);
         const std::size_t foff = static_cast<std::size_t>(b) * 256U + static_cast<std::size_t>(col);
 
-        const Bf16x4 lv = load_bf16x4(encoded + off0);
-        const Bf16x4 rv = load_bf16x4(encoded + off1);
-        const Bf16x4 dyl = load_bf16x4(dy + foff);
-        const Bf16x4 dyr = load_bf16x4(dy + foff + 128U);
-        const float2 l01 = __bfloat1622float2(lv.lo), l23 = __bfloat1622float2(lv.hi);
-        const float2 r01 = __bfloat1622float2(rv.lo), r23 = __bfloat1622float2(rv.hi);
-        const float2 yl01 = __bfloat1622float2(dyl.lo), yl23 = __bfloat1622float2(dyl.hi);
-        const float2 yr01 = __bfloat1622float2(dyr.lo), yr23 = __bfloat1622float2(dyr.hi);
+        float lf[4], rf[4], ylf[4], yrf[4];
+        unpack4(load_bf16x4(encoded + off0), lf);
+        unpack4(load_bf16x4(encoded + off1), rf);
+        unpack4(load_bf16x4(dy + foff), ylf);
+        unpack4(load_bf16x4(dy + foff + 128U), yrf);
 
-        const float m = mean[b];
-        const float rs = rstd[b];
-        const float xl0 = (l01.x - m) * rs, xl1 = (l01.y - m) * rs;
-        const float xl2 = (l23.x - m) * rs, xl3 = (l23.y - m) * rs;
-        const float xr0 = (r01.x - m) * rs, xr1 = (r01.y - m) * rs;
-        const float xr2 = (r23.x - m) * rs, xr3 = (r23.y - m) * rs;
-
-        agl0 += yl01.x * xl0;
-        agl1 += yl01.y * xl1;
-        agl2 += yl23.x * xl2;
-        agl3 += yl23.y * xl3;
-        agr0 += yr01.x * xr0;
-        agr1 += yr01.y * xr1;
-        agr2 += yr23.x * xr2;
-        agr3 += yr23.y * xr3;
-        abl0 += yl01.x;
-        abl1 += yl01.y;
-        abl2 += yl23.x;
-        abl3 += yl23.y;
-        abr0 += yr01.x;
-        abr1 += yr01.y;
-        abr2 += yr23.x;
-        abr3 += yr23.y;
-
-        const float2 gl01 = __bfloat1622float2(gl.lo), gl23 = __bfloat1622float2(gl.hi);
-        const float2 gr01 = __bfloat1622float2(gr.lo), gr23 = __bfloat1622float2(gr.hi);
-        const float dgl0 = yl01.x * gl01.x, dgl1 = yl01.y * gl01.y;
-        const float dgl2 = yl23.x * gl23.x, dgl3 = yl23.y * gl23.y;
-        const float dgr0 = yr01.x * gr01.x, dgr1 = yr01.y * gr01.y;
-        const float dgr2 = yr23.x * gr23.x, dgr3 = yr23.y * gr23.y;
-
-        const float s1 =
-            warp_sum(dgl0 + dgl1 + dgl2 + dgl3 + dgr0 + dgr1 + dgr2 + dgr3) * (1.0f / 256.0f);
-        const float s2 = warp_sum(
-                             dgl0 * xl0 + dgl1 * xl1 + dgl2 * xl2 + dgl3 * xl3 + dgr0 * xr0 +
-                             dgr1 * xr1 + dgr2 * xr2 + dgr3 * xr3
-                         ) *
-            (1.0f / 256.0f);
-
-        float ol0 = rs * (dgl0 - s1 - xl0 * s2);
-        float ol1 = rs * (dgl1 - s1 - xl1 * s2);
-        float ol2 = rs * (dgl2 - s1 - xl2 * s2);
-        float ol3 = rs * (dgl3 - s1 - xl3 * s2);
-        float or0 = rs * (dgr0 - s1 - xr0 * s2);
-        float or1 = rs * (dgr1 - s1 - xr1 * s2);
-        float or2 = rs * (dgr2 - s1 - xr2 * s2);
-        float or3 = rs * (dgr3 - s1 - xr3 * s2);
-        if constexpr (kAddOut) {
-            const Bf16x4 pl = load_bf16x4(d_encoded + off0);
-            const Bf16x4 pr = load_bf16x4(d_encoded + off1);
-            const float2 pl01 = __bfloat1622float2(pl.lo), pl23 = __bfloat1622float2(pl.hi);
-            const float2 pr01 = __bfloat1622float2(pr.lo), pr23 = __bfloat1622float2(pr.hi);
-            ol0 += pl01.x;
-            ol1 += pl01.y;
-            ol2 += pl23.x;
-            ol3 += pl23.y;
-            or0 += pr01.x;
-            or1 += pr01.y;
-            or2 += pr23.x;
-            or3 += pr23.y;
+        const float m = mean[b], rs = rstd[b];
+        float xl[4], xr[4], dgl[4], dgr[4];
+        float s1 = 0.0f, s2 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            xl[j] = (lf[j] - m) * rs;
+            xr[j] = (rf[j] - m) * rs;
+            agl[j] += ylf[j] * xl[j];
+            agr[j] += yrf[j] * xr[j];
+            abl[j] += ylf[j];
+            abr[j] += yrf[j];
+            dgl[j] = ylf[j] * glf[j];
+            dgr[j] = yrf[j] * grf[j];
+            s1 += dgl[j] + dgr[j];
+            s2 += dgl[j] * xl[j] + dgr[j] * xr[j];
         }
-        store_bf16x4(d_encoded + off0, ol0, ol1, ol2, ol3);
-        store_bf16x4(d_encoded + off1, or0, or1, or2, or3);
+        s1 = warp_sum(s1) * (1.0f / 256.0f);
+        s2 = warp_sum(s2) * (1.0f / 256.0f);
+
+        float ol[4], orv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ol[j] = rs * (dgl[j] - s1 - xl[j] * s2);
+            orv[j] = rs * (dgr[j] - s1 - xr[j] * s2);
+        }
+        if constexpr (kAddOut) {
+            float pl[4], pr[4];
+            unpack4(load_bf16x4(d_encoded + off0), pl);
+            unpack4(load_bf16x4(d_encoded + off1), pr);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ol[j] += pl[j];
+                orv[j] += pr[j];
+            }
+        }
+        store_bf16x4(d_encoded + off0, ol[0], ol[1], ol[2], ol[3]);
+        store_bf16x4(d_encoded + off1, orv[0], orv[1], orv[2], orv[3]);
     }
 
     __shared__ float sg[4][256];
     __shared__ float sb[4][256];
-    sg[warp][col + 0] = agl0;
-    sg[warp][col + 1] = agl1;
-    sg[warp][col + 2] = agl2;
-    sg[warp][col + 3] = agl3;
-    sg[warp][128 + col + 0] = agr0;
-    sg[warp][128 + col + 1] = agr1;
-    sg[warp][128 + col + 2] = agr2;
-    sg[warp][128 + col + 3] = agr3;
-    sb[warp][col + 0] = abl0;
-    sb[warp][col + 1] = abl1;
-    sb[warp][col + 2] = abl2;
-    sb[warp][col + 3] = abl3;
-    sb[warp][128 + col + 0] = abr0;
-    sb[warp][128 + col + 1] = abr1;
-    sb[warp][128 + col + 2] = abr2;
-    sb[warp][128 + col + 3] = abr3;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sg[warp][col + j] = agl[j];
+        sg[warp][128 + col + j] = agr[j];
+        sb[warp][col + j] = abl[j];
+        sb[warp][128 + col + j] = abr[j];
+    }
     __syncthreads();
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -164,17 +130,19 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_bf16_d128_kernel(
     );
 }
 
-template <typename T, bool kAddOut>
-__global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
+template <typename T, bool kGather, bool kAddOut>
+__global__ __launch_bounds__(128) void pair_ln_bwd_generic_kernel(
     const T* __restrict__ dy,
-    const T* encoded,
+    const T* src0,
+    const T* src1,
     const T* __restrict__ gamma,
     const float* __restrict__ mean,
     const float* __restrict__ rstd,
-    T* d_encoded,
+    T* dst0,
+    T* dst1,
     float* __restrict__ dgamma_f32,
     float* __restrict__ dbeta_f32,
-    int batch,
+    int rows,
     int seq_len,
     int idx0,
     int idx1,
@@ -187,21 +155,6 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
     const int full_w = 2 * width;
     const float inv_w = 1.0f / static_cast<float>(full_w);
 
-    auto load_f = [](T v) -> float {
-        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-            return __bfloat162float(v);
-        } else {
-            return v;
-        }
-    };
-    auto store_t = [](float v) -> T {
-        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-            return __float2bfloat16(v);
-        } else {
-            return v;
-        }
-    };
-
     static constexpr int kMaxSmemCols = 1024;
     __shared__ float sg[4][kMaxSmemCols];
     __shared__ float sb[4][kMaxSmemCols];
@@ -211,29 +164,33 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
         sb[warp][i] = 0.0f;
     }
 
+    const T* s1_base = kGather ? src0 : src1;
+    T* d1_base = kGather ? dst0 : dst1;
     for (int r_off = 0; r_off < kRowsPerWarp; ++r_off) {
         const int b = row_start + r_off;
-        if (b >= batch) {
+        if (b >= rows) {
             break;
         }
-        const std::size_t base = static_cast<std::size_t>(b) * static_cast<std::size_t>(seq_len) *
-            static_cast<std::size_t>(width);
-        const std::size_t off0 =
-            base + static_cast<std::size_t>(idx0) * static_cast<std::size_t>(width);
-        const std::size_t off1 =
-            base + static_cast<std::size_t>(idx1) * static_cast<std::size_t>(width);
+        std::size_t off0 = 0U, off1 = 0U;
+        if constexpr (kGather) {
+            const std::size_t base = static_cast<std::size_t>(b) *
+                static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(width);
+            off0 = base + static_cast<std::size_t>(idx0) * static_cast<std::size_t>(width);
+            off1 = base + static_cast<std::size_t>(idx1) * static_cast<std::size_t>(width);
+        } else {
+            off0 = static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
+            off1 = off0;
+        }
         const std::size_t foff = static_cast<std::size_t>(b) * static_cast<std::size_t>(full_w);
-        const float m = mean[b];
-        const float rs = rstd[b];
-        float s1 = 0.0f;
-        float s2 = 0.0f;
+        const float m = mean[b], rs = rstd[b];
+        float s1 = 0.0f, s2 = 0.0f;
         for (int i = lane; i < width; i += 32) {
-            const float xh0 = (load_f(encoded[off0 + i]) - m) * rs;
-            const float xh1 = (load_f(encoded[off1 + i]) - m) * rs;
-            const float y0 = load_f(dy[foff + i]);
-            const float y1 = load_f(dy[foff + width + i]);
-            const float dg0 = y0 * load_f(gamma[i]);
-            const float dg1 = y1 * load_f(gamma[width + i]);
+            const float xh0 = (load_elem_f32(src0[off0 + i]) - m) * rs;
+            const float xh1 = (load_elem_f32(s1_base[off1 + i]) - m) * rs;
+            const float y0 = load_elem_f32(dy[foff + i]);
+            const float y1 = load_elem_f32(dy[foff + width + i]);
+            const float dg0 = y0 * load_elem_f32(gamma[i]);
+            const float dg1 = y1 * load_elem_f32(gamma[width + i]);
             s1 += dg0 + dg1;
             s2 += dg0 * xh0 + dg1 * xh1;
             if (i < kMaxSmemCols) {
@@ -254,18 +211,18 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
         s1 = warp_sum(s1) * inv_w;
         s2 = warp_sum(s2) * inv_w;
         for (int i = lane; i < width; i += 32) {
-            const float xh0 = (load_f(encoded[off0 + i]) - m) * rs;
-            const float xh1 = (load_f(encoded[off1 + i]) - m) * rs;
-            const float dg0 = load_f(dy[foff + i]) * load_f(gamma[i]);
-            const float dg1 = load_f(dy[foff + width + i]) * load_f(gamma[width + i]);
+            const float xh0 = (load_elem_f32(src0[off0 + i]) - m) * rs;
+            const float xh1 = (load_elem_f32(s1_base[off1 + i]) - m) * rs;
+            const float dg0 = load_elem_f32(dy[foff + i]) * load_elem_f32(gamma[i]);
+            const float dg1 = load_elem_f32(dy[foff + width + i]) * load_elem_f32(gamma[width + i]);
             float v0 = rs * (dg0 - s1 - xh0 * s2);
             float v1 = rs * (dg1 - s1 - xh1 * s2);
             if constexpr (kAddOut) {
-                v0 += load_f(d_encoded[off0 + i]);
-                v1 += load_f(d_encoded[off1 + i]);
+                v0 += load_elem_f32(dst0[off0 + i]);
+                v1 += load_elem_f32(d1_base[off1 + i]);
             }
-            d_encoded[off0 + i] = store_t(v0);
-            d_encoded[off1 + i] = store_t(v1);
+            dst0[off0 + i] = store_elem_t<T>(v0);
+            d1_base[off1 + i] = store_elem_t<T>(v1);
         }
     }
     __syncthreads();
@@ -275,8 +232,6 @@ __global__ __launch_bounds__(128) void gather_pair_ln_bwd_kernel(
     }
 }
 
-// Vectorized multi-CTA BF16 role_table_bwd for width == 128: grid = (39, batch_tiles),
-// 128 threads = 8 half-warps reading uint4 (8 BF16s/lane) across batch tiles.
 __global__ __launch_bounds__(128) void role_table_bwd_bf16_d128_kernel(
     const __nv_bfloat16* __restrict__ d_x_pre,
     float* __restrict__ d_suit,
@@ -292,67 +247,46 @@ __global__ __launch_bounds__(128) void role_table_bwd_bf16_d128_kernel(
         return;
     }
     const int tid = static_cast<int>(threadIdx.x);
-    const int hw = tid >> 4;  // 0..7
-    const int hlane = tid & 15;
-    const int col = hlane * 8;
+    const int hw = tid >> 4, hlane = tid & 15, col = hlane * 8;
     const int tile = static_cast<int>(blockIdx.y);
     const int b_per_tile = (batch + batch_tiles - 1) / batch_tiles;
     const int b0 = tile * b_per_tile;
     const int b1 = (b0 + b_per_tile < batch) ? (b0 + b_per_tile) : batch;
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a[8]{};
     for (int b = b0 + hw; b < b1; b += 8) {
         const std::size_t off =
             (static_cast<std::size_t>(b) * 39U + static_cast<std::size_t>(tok)) * 128U +
             static_cast<std::size_t>(col);
-        const Bf16x8 v = load_bf16x8(d_x_pre + off);
-        const float2 f01 = __bfloat1622float2(v.v0);
-        const float2 f23 = __bfloat1622float2(v.v1);
-        const float2 f45 = __bfloat1622float2(v.v2);
-        const float2 f67 = __bfloat1622float2(v.v3);
-        a0 += f01.x;
-        a1 += f01.y;
-        a2 += f23.x;
-        a3 += f23.y;
-        a4 += f45.x;
-        a5 += f45.y;
-        a6 += f67.x;
-        a7 += f67.y;
+        fma8_from_bf16(
+            load_bf16x8(d_x_pre + off),
+            1.0f,
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            a[6],
+            a[7]
+        );
     }
-
-    auto fold_hw = [](float v) {
-        return v + __shfl_xor_sync(kFullMask, v, 16);
-    };
-    a0 = fold_hw(a0);
-    a1 = fold_hw(a1);
-    a2 = fold_hw(a2);
-    a3 = fold_hw(a3);
-    a4 = fold_hw(a4);
-    a5 = fold_hw(a5);
-    a6 = fold_hw(a6);
-    a7 = fold_hw(a7);
-
     __shared__ float sa[4][128];
     const int warp = tid >> 5;
-    if ((tid & 16) == 0) {
-        sa[warp][col + 0] = a0;
-        sa[warp][col + 1] = a1;
-        sa[warp][col + 2] = a2;
-        sa[warp][col + 3] = a3;
-        sa[warp][col + 4] = a4;
-        sa[warp][col + 5] = a5;
-        sa[warp][col + 6] = a6;
-        sa[warp][col + 7] = a7;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        a[j] += __shfl_xor_sync(kFullMask, a[j], 16);
+        if ((tid & 16) == 0) {
+            sa[warp][col + j] = a[j];
+        }
     }
     __syncthreads();
 
     const float tot = sa[0][tid] + sa[1][tid] + sa[2][tid] + sa[3][tid];
     if (tok < 27) {
         const int s = tok / 9;
-        const int r = tok - s * 9;
         atomicAdd(&d_suit[s * 128 + tid], tot);
-        atomicAdd(&d_rank[r * 128 + tid], tot);
+        atomicAdd(&d_rank[(tok - s * 9) * 128 + tid], tot);
     } else if (tok < 34) {
         atomicAdd(&d_honor[(tok - 27) * 128 + tid], tot);
     } else if (tok < 38) {
@@ -362,9 +296,6 @@ __global__ __launch_bounds__(128) void role_table_bwd_bf16_d128_kernel(
     }
 }
 
-// Reduce d_x_pre[B, 39, D] over the batch into the suit [3, D], rank [9, D],
-// honor [7, D], seat [4, D], and match [D] gradients. The grid has 39 blocks and
-// each block has D threads.
 template <typename T>
 __global__ __launch_bounds__(256) void role_table_bwd_kernel(
     const T* __restrict__ d_x_pre,
@@ -387,17 +318,12 @@ __global__ __launch_bounds__(256) void role_table_bwd_kernel(
             (static_cast<std::size_t>(b) * 39U + static_cast<std::size_t>(tok)) *
                 static_cast<std::size_t>(width) +
             static_cast<std::size_t>(col);
-        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-            acc += __bfloat162float(d_x_pre[idx]);
-        } else {
-            acc += d_x_pre[idx];
-        }
+        acc += load_elem_f32(d_x_pre[idx]);
     }
     if (tok < 27) {
         const int s = tok / 9;
-        const int r = tok - s * 9;
         atomicAdd(&d_suit[s * width + col], acc);
-        atomicAdd(&d_rank[r * width + col], acc);
+        atomicAdd(&d_rank[(tok - s * 9) * width + col], acc);
     } else if (tok < 34) {
         atomicAdd(&d_honor[(tok - 27) * width + col], acc);
     } else if (tok < 38) {
@@ -407,7 +333,318 @@ __global__ __launch_bounds__(256) void role_table_bwd_kernel(
     }
 }
 
+struct PairLnBwd512Args {
+    const __nv_bfloat16* dy;
+    const __nv_bfloat16* src0;
+    const __nv_bfloat16* src1;
+    const __nv_bfloat16* gamma;
+    const float* mean;
+    const float* rstd;
+    __nv_bfloat16* dst0;
+    __nv_bfloat16* dst1;
+    float* dgamma_f32;
+    float* dbeta_f32;
+    float* d_right_bias_grad_f32;
+    int rows;
+    int seq_len;
+    int idx0;
+    int idx1;
+};
+
+template <bool kEnabled>
+struct SmemRightBias512 {
+    float buf[16U][32U];
+};
+
+template <>
+struct SmemRightBias512<false> {
+    float dummy;
+};
+
+template <bool kGather, bool kAddOut, bool kAccRightBias>
+__global__ __launch_bounds__(128, 5) void pair_ln_bwd_bf16_w512_kernel(PairLnBwd512Args a) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col = lane * 16;
+
+    __shared__ std::uint32_t s_gamma[2U][8U][32U];
+    __shared__ float s_dg[32U][32U];
+    __shared__ float s_db[32U][32U];
+    __shared__ SmemRightBias512<kAccRightBias> s_rb;
+
+    if (warp < 2) {
+        const __nv_bfloat16* gp = a.gamma + static_cast<std::size_t>(warp) * 512U + col;
+        store_smem_bf16x8(s_gamma[warp], 0, lane, load_bf16x8(gp));
+        store_smem_bf16x8(s_gamma[warp], 4, lane, load_bf16x8(gp + 8));
+    }
+    for (int i = tid; i < 1024; i += 128) {
+        s_dg[i >> 5][i & 31] = 0.0f;
+        s_db[i >> 5][i & 31] = 0.0f;
+    }
+    if constexpr (kAccRightBias) {
+        for (int i = tid; i < 512; i += 128) {
+            s_rb.buf[i >> 5][i & 31] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    auto stats8 = [&](const Bf16x8& xv,
+                      const Bf16x8& yv,
+                      const Bf16x8& gv,
+                      float m,
+                      float rs,
+                      int base,
+                      float& s1,
+                      float& s2) {
+        auto pair = [&](int o, __nv_bfloat162 x2, __nv_bfloat162 y2, __nv_bfloat162 g2) {
+            const float2 xf = __bfloat1622float2(x2), yf = __bfloat1622float2(y2);
+            const float2 gf = __bfloat1622float2(g2);
+            const float xh0 = (xf.x - m) * rs, xh1 = (xf.y - m) * rs;
+            const float dg0 = yf.x * gf.x, dg1 = yf.y * gf.y;
+            s1 += dg0 + dg1;
+            s2 += dg0 * xh0 + dg1 * xh1;
+            atomicAdd(&s_dg[base + o][lane], yf.x * xh0);
+            atomicAdd(&s_dg[base + o + 1][lane], yf.y * xh1);
+            atomicAdd(&s_db[base + o][lane], yf.x);
+            atomicAdd(&s_db[base + o + 1][lane], yf.y);
+        };
+        pair(0, xv.v0, yv.v0, gv.v0);
+        pair(2, xv.v1, yv.v1, gv.v1);
+        pair(4, xv.v2, yv.v2, gv.v2);
+        pair(6, xv.v3, yv.v3, gv.v3);
+    };
+
+    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < a.rows;
+         row += static_cast<int>(gridDim.x) * 4) {
+        std::size_t off0 = 0U, off1 = 0U;
+        if constexpr (kGather) {
+            const std::size_t base =
+                static_cast<std::size_t>(row) * static_cast<std::size_t>(a.seq_len) * 512U;
+            off0 = base + static_cast<std::size_t>(a.idx0) * 512U + static_cast<std::size_t>(col);
+            off1 = base + static_cast<std::size_t>(a.idx1) * 512U + static_cast<std::size_t>(col);
+        } else {
+            off0 = static_cast<std::size_t>(row) * 512U + static_cast<std::size_t>(col);
+            off1 = off0;
+        }
+        const std::size_t foff =
+            static_cast<std::size_t>(row) * 1024U + static_cast<std::size_t>(col);
+        const __nv_bfloat16* s1_base = kGather ? a.src0 : a.src1;
+        __nv_bfloat16* d1_base = kGather ? a.dst0 : a.dst1;
+
+        const Bf16x16 lv = load_bf16x16_stream(a.src0 + off0);
+        const Bf16x16 rv = load_bf16x16_stream(s1_base + off1);
+        const Bf16x16 dyl = load_bf16x16_stream(a.dy + foff);
+        const Bf16x16 dyr = load_bf16x16_stream(a.dy + foff + 512U);
+        const float m = a.mean[row], rs = a.rstd[row];
+        float s1 = 0.0f, s2 = 0.0f;
+        stats8(lv.lo, dyl.lo, load_smem_bf16x8(s_gamma[0], 0, lane), m, rs, 0, s1, s2);
+        stats8(lv.hi, dyl.hi, load_smem_bf16x8(s_gamma[0], 4, lane), m, rs, 8, s1, s2);
+        stats8(rv.lo, dyr.lo, load_smem_bf16x8(s_gamma[1], 0, lane), m, rs, 16, s1, s2);
+        stats8(rv.hi, dyr.hi, load_smem_bf16x8(s_gamma[1], 4, lane), m, rs, 24, s1, s2);
+        s1 = warp_sum(s1) * (1.0f / 1024.0f);
+        s2 = warp_sum(s2) * (1.0f / 1024.0f);
+
+        auto emit8 = [&](const Bf16x8& xv,
+                         const Bf16x8& yv,
+                         const Bf16x8& gv,
+                         const Bf16x8& pv,
+                         bool acc_rb,
+                         int rb_base) {
+            auto pair = [&](int o,
+                            __nv_bfloat162 x2,
+                            __nv_bfloat162 y2,
+                            __nv_bfloat162 g2,
+                            __nv_bfloat162 p2) {
+                const float2 xf = __bfloat1622float2(x2), yf = __bfloat1622float2(y2);
+                const float2 gf = __bfloat1622float2(g2);
+                float o0 = rs * (yf.x * gf.x - s1 - ((xf.x - m) * rs) * s2);
+                float o1 = rs * (yf.y * gf.y - s1 - ((xf.y - m) * rs) * s2);
+                if constexpr (kAddOut) {
+                    const float2 pf = __bfloat1622float2(p2);
+                    o0 += pf.x;
+                    o1 += pf.y;
+                }
+                if constexpr (kAccRightBias) {
+                    if (acc_rb) {
+                        atomicAdd(&s_rb.buf[rb_base + o][lane], o0);
+                        atomicAdd(&s_rb.buf[rb_base + o + 1][lane], o1);
+                    }
+                }
+                return __floats2bfloat162_rn(o0, o1);
+            };
+            Bf16x8 out{};
+            out.v0 = pair(0, xv.v0, yv.v0, gv.v0, pv.v0);
+            out.v1 = pair(2, xv.v1, yv.v1, gv.v1, pv.v1);
+            out.v2 = pair(4, xv.v2, yv.v2, gv.v2, pv.v2);
+            out.v3 = pair(6, xv.v3, yv.v3, gv.v3, pv.v3);
+            return out;
+        };
+        {
+            Bf16x16 pl{};
+            if constexpr (kAddOut) {
+                pl = load_bf16x16_evict_last(a.dst0 + off0);
+            }
+            const Bf16x16 ol{
+                emit8(lv.lo, dyl.lo, load_smem_bf16x8(s_gamma[0], 0, lane), pl.lo, false, 0),
+                emit8(lv.hi, dyl.hi, load_smem_bf16x8(s_gamma[0], 4, lane), pl.hi, false, 0)
+            };
+            if constexpr (kGather) {
+                store_bf16x16_evict_last(a.dst0 + off0, ol);
+            } else {
+                store_bf16x16_stream(a.dst0 + off0, ol);
+            }
+        }
+        {
+            Bf16x16 pr{};
+            if constexpr (kAddOut) {
+                pr = load_bf16x16_evict_last(d1_base + off1);
+            }
+            const Bf16x16 or_v{
+                emit8(rv.lo, dyr.lo, load_smem_bf16x8(s_gamma[1], 0, lane), pr.lo, true, 0),
+                emit8(rv.hi, dyr.hi, load_smem_bf16x8(s_gamma[1], 4, lane), pr.hi, true, 8)
+            };
+            if constexpr (kGather) {
+                store_bf16x16_evict_last(d1_base + off1, or_v);
+            } else {
+                store_bf16x16_stream(d1_base + off1, or_v);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < 1024; i += 128) {
+        const int j = i >> 5, cl = i & 31;
+        const int col_out = (j < 16) ? (cl * 16 + j) : (512 + cl * 16 + (j - 16));
+        if (s_dg[j][cl] != 0.0f) {
+            atomicAdd(&a.dgamma_f32[col_out], s_dg[j][cl]);
+        }
+        if (s_db[j][cl] != 0.0f) {
+            atomicAdd(&a.dbeta_f32[col_out], s_db[j][cl]);
+        }
+    }
+    if constexpr (kAccRightBias) {
+        for (int i = tid; i < 512; i += 128) {
+            const float r = s_rb.buf[i >> 5][i & 31];
+            if (r != 0.0f) {
+                atomicAdd(&a.d_right_bias_grad_f32[(i & 31) * 16 + (i >> 5)], r);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+namespace detail {
+
+void launch_cat2_ln_bwd_bf16_non_d128(
+    const __nv_bfloat16* dy,
+    const __nv_bfloat16* left,
+    const __nv_bfloat16* right,
+    const __nv_bfloat16* gamma,
+    const float* mean,
+    const float* rstd,
+    __nv_bfloat16* d_left,
+    __nv_bfloat16* d_right,
+    float* dgamma_f32,
+    float* dbeta_f32,
+    float* d_right_bias_grad_f32,
+    bool has_fp8,
+    int rows,
+    int half_width,
+    cudaStream_t stream
+) {
+    if (half_width == 512 && !has_fp8 && ptr_aligned32(dy) && ptr_aligned32(left) &&
+        ptr_aligned32(right) && ptr_aligned32(d_left) && ptr_aligned32(d_right) &&
+        ptr_aligned16(gamma)) {
+        const unsigned int need = (static_cast<unsigned int>(rows) + 3U) / 4U;
+        const unsigned int blocks = (need < 192U) ? need : 192U;
+        const PairLnBwd512Args args{
+            dy,
+            left,
+            right,
+            gamma,
+            mean,
+            rstd,
+            d_left,
+            d_right,
+            dgamma_f32,
+            dbeta_f32,
+            d_right_bias_grad_f32,
+            rows,
+            0,
+            0,
+            0
+        };
+        if (d_right_bias_grad_f32 != nullptr) {
+            pair_ln_bwd_bf16_w512_kernel<false, false, true><<<blocks, 128U, 0U, stream>>>(args);
+        } else {
+            pair_ln_bwd_bf16_w512_kernel<false, false, false><<<blocks, 128U, 0U, stream>>>(args);
+        }
+        return;
+    }
+    const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
+    pair_ln_bwd_generic_kernel<__nv_bfloat16, false, false><<<blocks, 128U, 0U, stream>>>(
+        dy,
+        left,
+        right,
+        gamma,
+        mean,
+        rstd,
+        d_left,
+        d_right,
+        dgamma_f32,
+        dbeta_f32,
+        rows,
+        0,
+        0,
+        0,
+        half_width
+    );
+    if (d_right_bias_grad_f32 != nullptr) {
+        launch_bias_grad_bf16(d_right, d_right_bias_grad_f32, rows, half_width, stream);
+    }
+}
+
+}  // namespace detail
+
+void launch_cat2_ln_bwd_fp32(
+    const float* dy,
+    const float* left,
+    const float* right,
+    const float* gamma,
+    const float* mean,
+    const float* rstd,
+    float* d_left,
+    float* d_right,
+    float* dgamma_f32,
+    float* dbeta_f32,
+    int rows,
+    int half_width,
+    cudaStream_t stream
+) {
+    if (rows <= 0) {
+        return;
+    }
+    const unsigned int blocks = (static_cast<unsigned int>(rows) + 31U) / 32U;
+    pair_ln_bwd_generic_kernel<float, false, false><<<blocks, 128U, 0U, stream>>>(
+        dy,
+        left,
+        right,
+        gamma,
+        mean,
+        rstd,
+        d_left,
+        d_right,
+        dgamma_f32,
+        dbeta_f32,
+        rows,
+        0,
+        0,
+        0,
+        half_width
+    );
+}
 
 void launch_gather_pair_ln_bwd_bf16(
     const __nv_bfloat16* dy,
@@ -429,10 +666,13 @@ void launch_gather_pair_ln_bwd_bf16(
     if (batch <= 0) {
         return;
     }
+    auto run_bool = [&](auto&& fn) {
+        add_to_d_encoded ? fn(std::true_type{}) : fn(std::false_type{});
+    };
     if (width == 128) {
         const unsigned int blocks = (static_cast<unsigned int>(batch) + 63U) / 64U;
-        if (add_to_d_encoded) {
-            gather_pair_ln_bwd_bf16_d128_kernel<true><<<blocks, 128, 0, stream>>>(
+        run_bool([&](auto add_tag) {
+            gather_pair_ln_bwd_bf16_d128_kernel<add_tag.value><<<blocks, 128, 0, stream>>>(
                 dy,
                 encoded,
                 gamma,
@@ -446,33 +686,47 @@ void launch_gather_pair_ln_bwd_bf16(
                 idx0,
                 idx1
             );
-        } else {
-            gather_pair_ln_bwd_bf16_d128_kernel<false><<<blocks, 128, 0, stream>>>(
-                dy,
-                encoded,
-                gamma,
-                mean,
-                rstd,
-                d_encoded,
-                dgamma_f32,
-                dbeta_f32,
-                batch,
-                seq_len,
-                idx0,
-                idx1
-            );
-        }
+        });
+        return;
+    }
+    if (width == 512 && idx0 != idx1 && ptr_aligned32(dy) && ptr_aligned32(encoded) &&
+        ptr_aligned32(d_encoded) && ptr_aligned16(gamma)) {
+        const unsigned int need = (static_cast<unsigned int>(batch) + 3U) / 4U;
+        const unsigned int blocks = (need < 64U) ? need : 64U;
+        const PairLnBwd512Args args{
+            dy,
+            encoded,
+            nullptr,
+            gamma,
+            mean,
+            rstd,
+            d_encoded,
+            nullptr,
+            dgamma_f32,
+            dbeta_f32,
+            nullptr,
+            batch,
+            seq_len,
+            idx0,
+            idx1
+        };
+        run_bool([&](auto add_tag) {
+            pair_ln_bwd_bf16_w512_kernel<true, add_tag.value, false>
+                <<<blocks, 128U, 0U, stream>>>(args);
+        });
         return;
     }
     const unsigned int blocks = (static_cast<unsigned int>(batch) + 31U) / 32U;
-    if (add_to_d_encoded) {
-        gather_pair_ln_bwd_kernel<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(
+    run_bool([&](auto add_tag) {
+        pair_ln_bwd_generic_kernel<__nv_bfloat16, true, add_tag.value><<<blocks, 128, 0, stream>>>(
             dy,
             encoded,
+            nullptr,
             gamma,
             mean,
             rstd,
             d_encoded,
+            nullptr,
             dgamma_f32,
             dbeta_f32,
             batch,
@@ -481,23 +735,7 @@ void launch_gather_pair_ln_bwd_bf16(
             idx1,
             width
         );
-    } else {
-        gather_pair_ln_bwd_kernel<__nv_bfloat16, false><<<blocks, 128, 0, stream>>>(
-            dy,
-            encoded,
-            gamma,
-            mean,
-            rstd,
-            d_encoded,
-            dgamma_f32,
-            dbeta_f32,
-            batch,
-            seq_len,
-            idx0,
-            idx1,
-            width
-        );
-    }
+    });
 }
 
 void launch_gather_pair_ln_bwd_fp32(
@@ -521,14 +759,16 @@ void launch_gather_pair_ln_bwd_fp32(
         return;
     }
     const unsigned int blocks = (static_cast<unsigned int>(batch) + 31U) / 32U;
-    if (add_to_d_encoded) {
-        gather_pair_ln_bwd_kernel<float, true><<<blocks, 128, 0, stream>>>(
+    auto run = [&](auto add_tag) {
+        pair_ln_bwd_generic_kernel<float, true, add_tag.value><<<blocks, 128, 0, stream>>>(
             dy,
             encoded,
+            nullptr,
             gamma,
             mean,
             rstd,
             d_encoded,
+            nullptr,
             dgamma_f32,
             dbeta_f32,
             batch,
@@ -537,23 +777,8 @@ void launch_gather_pair_ln_bwd_fp32(
             idx1,
             width
         );
-    } else {
-        gather_pair_ln_bwd_kernel<float, false><<<blocks, 128, 0, stream>>>(
-            dy,
-            encoded,
-            gamma,
-            mean,
-            rstd,
-            d_encoded,
-            dgamma_f32,
-            dbeta_f32,
-            batch,
-            seq_len,
-            idx0,
-            idx1,
-            width
-        );
-    }
+    };
+    add_to_d_encoded ? run(std::true_type{}) : run(std::false_type{});
 }
 
 void launch_role_table_bwd_bf16(

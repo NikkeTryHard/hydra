@@ -74,7 +74,89 @@ struct RuleConfig {
     bool enable_ippatsu{true};
     bool enable_kan_dora{true};
     bool enable_ura_dora{true};
+    // v8 multi-ruleset extensions (defaults preserve bit-exact MahJax red_4p / Tenhou):
+    bool enable_triple_ron_abort{true};
+    bool enable_single_double_yakuman{false};
+    bool enable_per_yakuman_pao{false};
+    bool enable_kiriage_mangan{false};
+    bool enable_tobi{true};
+    bool enable_west_round{true};
+    bool enable_agariyame{true};
+    bool enable_nagashi_mangan{true};
+    bool enable_kokushi_ankan_chankan{false};
+    bool multi_ron_all_honba{false};
+    bool enable_suukantsu_pao{false};
+
+    static MAHCU_HD constexpr RuleConfig tenhou_houou() noexcept {
+        return RuleConfig{};
+    }
+
+    static MAHCU_HD constexpr RuleConfig majsoul_throne() noexcept {
+        RuleConfig c{};
+        c.enable_triple_ron_abort = false;
+        c.enable_single_double_yakuman = true;
+        c.enable_per_yakuman_pao = true;
+        c.enable_kokushi_ankan_chankan = true;
+        return c;
+    }
+
+    static MAHCU_HD constexpr RuleConfig mleague() noexcept {
+        RuleConfig c{};
+        c.allow_double_ron = false;
+        c.enable_special_abortive_draw = false;
+        c.enable_triple_ron_abort = false;
+        c.enable_per_yakuman_pao = true;
+        c.enable_kiriage_mangan = true;
+        c.enable_tobi = false;
+        c.enable_west_round = false;
+        c.enable_agariyame = false;
+        c.enable_nagashi_mangan = false;
+        c.enable_kokushi_ankan_chankan = true;
+        return c;
+    }
 };
+
+struct RuleMeta {
+    bool is_tenhou{true};
+    float raw_score_weight{0.0F};
+    float uma_norm[kPlayers]{0.0F, 0.0F, 0.0F, 0.0F};
+    float lobby_skill_tier{1.0F};
+    float era_year_norm{0.0F};
+    float human_vs_selfplay{0.0F};
+};
+
+inline constexpr int kRuleVector12Width = 12;  // Match cols 16..27
+inline constexpr int kRuleVectorExt5Width = 5;  // Match cols 37..41
+
+MAHCU_HD inline void encode_rule_vector_12(
+    const RuleConfig& rules,
+    const RuleMeta& meta,
+    float out12[kRuleVector12Width]
+) noexcept {
+    out12[0] = meta.is_tenhou ? 1.0F : 0.0F;
+    out12[1] = rules.enable_kiriage_mangan ? 1.0F : 0.0F;
+    out12[2] = rules.enable_triple_ron_abort ? 1.0F : 0.0F;
+    out12[3] = rules.enable_single_double_yakuman ? 1.0F : 0.0F;
+    out12[4] = meta.raw_score_weight;
+    out12[5] = meta.uma_norm[0];
+    out12[6] = meta.uma_norm[1];
+    out12[7] = meta.uma_norm[2];
+    out12[8] = meta.uma_norm[3];
+    out12[9] = meta.lobby_skill_tier;
+    out12[10] = meta.era_year_norm;
+    out12[11] = meta.human_vs_selfplay;
+}
+
+MAHCU_HD inline void encode_rule_vector_ext5(
+    const RuleConfig& rules,
+    float out5[kRuleVectorExt5Width]
+) noexcept {
+    out5[0] = rules.allow_double_ron ? 1.0F : 0.0F;
+    out5[1] = rules.enable_tobi ? 1.0F : 0.0F;
+    out5[2] = rules.enable_west_round ? 1.0F : 0.0F;
+    out5[3] = rules.enable_agariyame ? 1.0F : 0.0F;
+    out5[4] = rules.enable_special_abortive_draw ? 1.0F : 0.0F;
+}
 
 MAHCU_HD constexpr int clamp_int(int value, int low, int high) {
     if (value < low) {

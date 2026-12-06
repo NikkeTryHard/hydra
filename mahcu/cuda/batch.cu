@@ -465,7 +465,9 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
             static_cast<int>(sh.prevalent_wind),
             static_cast<int>(sh.seat_wind[player]),
             dora,
-            config.rules.use_red_fives
+            config.rules.use_red_fives,
+            nullptr,
+            config.rules.enable_single_double_yakuman
         );
         const int column = is_ron ? kWinCurrentTile : kWinNextDraw;
         states[game].players.has_yaku[player][column] = value.has_yaku;
@@ -668,8 +670,7 @@ struct CudaBatch::Impl {
     bool fast_dirty = false;
 
     [[nodiscard]] bool fast_eligible() const {
-        return !warp_layout && config.rules.use_red_fives &&
-            config.rules.enable_special_abortive_draw && config.rules.enable_kan_dora &&
+        return !warp_layout && config.rules.use_red_fives && config.rules.enable_kan_dora &&
             config.rules.enable_ippatsu && config.rules.enable_ura_dora && config.auto_round_end &&
             !config.one_round;
     }
@@ -813,7 +814,7 @@ struct CudaBatch::Impl {
         check(cudaEventRecord(ev_fork, s), "ev_fork record");
         check(cudaStreamWaitEvent(aux_stream, ev_fork, 0), "aux wait fork");
         check(cudaStreamWaitEvent(aux2_stream, ev_fork, 0), "aux2 wait fork");
-        fast::launch_fast_kan(fast_batch, tables, aux_stream);
+        fast::launch_fast_kan_with_rules(fast_batch, tables, config.rules, aux_stream);
         check(cudaGetLastError(), "fast_kan_kernel");
         // The yaku commit shares no lane with kan or reset work (a lane carries
         // exactly one cold mode), so it gets its own stream and the cold step
@@ -861,13 +862,14 @@ struct CudaBatch::Impl {
         bool first = true;
         for (int r = 0; r < initial_rounds; ++r) {
             check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
-            fast::launch_fast_hot_burst(
+            fast::launch_fast_hot_burst_with_rules(
                 fast_batch,
                 tables,
                 decisions,
                 kBurst,
                 base_seed,
                 first,
+                config.rules,
                 stream
             );
             check(cudaGetLastError(), "self_play_hot_kernel");
@@ -905,13 +907,14 @@ struct CudaBatch::Impl {
                 break;
             }
             check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
-            fast::launch_fast_hot_burst(
+            fast::launch_fast_hot_burst_with_rules(
                 fast_batch,
                 tables,
                 decisions,
                 kBurst,
                 base_seed,
                 false,
+                config.rules,
                 stream
             );
             check(cudaGetLastError(), "self_play_hot_kernel");
@@ -940,7 +943,16 @@ struct CudaBatch::Impl {
         }
         // d = 0: initialize RNG & step 1 decision directly on stream
         check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
-        fast::launch_fast_hot_burst(fast_batch, tables, 1, 1, base_seed, true, stream);
+        fast::launch_fast_hot_burst_with_rules(
+            fast_batch,
+            tables,
+            1,
+            1,
+            base_seed,
+            true,
+            config.rules,
+            stream
+        );
         check(cudaGetLastError(), "self_play_hot_kernel");
         launch_kan_and_reset_concurrent();
         fast::launch_fast_cold_step(fast_batch, tables, config, base_seed, 1, stream);
@@ -956,7 +968,16 @@ struct CudaBatch::Impl {
                     "begin graph capture"
                 );
                 check(cudaMemsetAsync(fast_counters, 0, 6U * sizeof(u32), stream), "zero counters");
-                fast::launch_fast_hot_burst(fast_batch, tables, -1, 1, base_seed, false, stream);
+                fast::launch_fast_hot_burst_with_rules(
+                    fast_batch,
+                    tables,
+                    -1,
+                    1,
+                    base_seed,
+                    false,
+                    config.rules,
+                    stream
+                );
                 check(cudaGetLastError(), "self_play_hot_kernel");
                 launch_kan_and_reset_concurrent();
                 fast::launch_fast_cold_step(fast_batch, tables, config, base_seed, -1, stream);
@@ -1234,11 +1255,11 @@ void CudaBatch::reset() {
         impl.ensure_fast();
         impl.fast_batch.lane_seeds = nullptr;
         check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), impl.stream), "zero cold_count");
-        fast::launch_fast_init_reset(
+        fast::launch_fast_init_reset_with_rules(
             impl.fast_batch,
             impl.tables,
             impl.base_seed,
-            impl.config.round_limit,
+            impl.config,
             impl.stream
         );
         check(cudaGetLastError(), "fast_init_reset_kernel");
@@ -1336,10 +1357,11 @@ void CudaBatch::step(const i32* actions) {
             cudaMemsetAsync(impl.fast_counters, 0, 6U * sizeof(u32), impl.stream),
             "zero counters"
         );
-        fast::launch_fast_hot_external_step(
+        fast::launch_fast_hot_external_step_with_rules(
             impl.fast_batch,
             impl.tables,
             impl.device_actions,
+            impl.config.rules,
             impl.stream
         );
         check(cudaGetLastError(), "fast_hot_external_step_kernel");
@@ -1838,6 +1860,33 @@ void CudaBatch::encode_packet() {
     check(cudaStreamSynchronize(impl.stream), "packet sync");
 }
 
+void CudaBatch::encode_packet_v8(const MahcuV8Sideband& sideband) {
+    Impl& impl = *impl_;
+    impl.ensure_packet();
+    if (impl.fast_valid) {
+        cuda_detail::launch_packet_fast_v8(
+            impl.fast_batch,
+            impl.token_bits,
+            impl.descriptors,
+            sideband,
+            impl.stream
+        );
+        check(cudaGetLastError(), "packet_fast_v8_kernel");
+    } else {
+        impl.ensure_states_synced();
+        cuda_detail::launch_packet_state_v8(
+            impl.states,
+            impl.token_bits,
+            impl.descriptors,
+            sideband,
+            impl.games,
+            impl.stream
+        );
+        check(cudaGetLastError(), "packet_state_v8_kernel");
+    }
+    check(cudaStreamSynchronize(impl.stream), "packet v8 sync");
+}
+
 void CudaBatch::download_packet(std::uint16_t* tokens, std::int32_t* descriptors) const {
     const Impl& impl = *impl_;
     check(
@@ -1891,11 +1940,11 @@ void CudaBatch::reset_with_seeds_async(const u64* d_lane_seeds, void* cuda_strea
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     impl.fast_batch.lane_seeds = d_lane_seeds;
     check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), s), "zero cold_count");
-    fast::launch_fast_init_reset(
+    fast::launch_fast_init_reset_with_rules(
         impl.fast_batch,
         impl.tables,
         impl.base_seed,
-        impl.config.round_limit,
+        impl.config,
         s
     );
     check(cudaGetLastError(), "fast_init_reset_kernel");
@@ -1931,7 +1980,13 @@ void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream) {
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     const i32* act_ptr = (d_actions != nullptr) ? d_actions : impl.device_actions;
     check(cudaMemsetAsync(impl.fast_counters, 0, 6U * sizeof(u32), s), "zero cohort counters");
-    fast::launch_fast_hot_cohort_step(impl.fast_batch, impl.tables, act_ptr, s);
+    fast::launch_fast_hot_cohort_step_with_rules(
+        impl.fast_batch,
+        impl.tables,
+        act_ptr,
+        impl.config.rules,
+        s
+    );
     check(cudaGetLastError(), "fast_hot_cohort_step_kernel");
     impl.launch_kan_and_reset_concurrent(s);
     fast::launch_fast_cold_external_step(
@@ -1960,6 +2015,26 @@ void CudaBatch::encode_packet_compact_async(const CompactArchiveViews& archive, 
     }
     cuda_detail::launch_packet_compact_fast(impl.fast_batch, archive, s);
     check(cudaGetLastError(), "packet_compact_fast_kernel");
+}
+
+void CudaBatch::encode_packet_compact_v8_async(
+    const CompactArchiveViews& archive,
+    const MahcuV8Sideband& sideband,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "encode_packet_compact_v8_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    if (archive.d_turn_active != nullptr) {
+        check(cudaMemsetAsync(archive.d_turn_active, 0, sizeof(u32), s), "zero d_turn_active");
+    }
+    cuda_detail::launch_packet_compact_fast_v8(impl.fast_batch, archive, sideband, s);
+    check(cudaGetLastError(), "packet_compact_fast_v8_kernel");
 }
 
 void CudaBatch::extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream) {

@@ -10,6 +10,7 @@
 #include "mahcu/evaluate.hpp"
 #include "mahcu/round.hpp"
 #include "mahcu/rules.hpp"
+#include "packet.hpp"
 
 namespace mahcu::fast {
 
@@ -1711,11 +1712,10 @@ void launch_fast_reset_fallback(
         (void)cudaFuncSetCacheConfig(fast_reset_fallback_kernel, cudaFuncCachePreferL1);
         configured = true;
     }
-    // 144 blocks x 64 threads drain the bounce queue with contiguous chunks, so
-    // the whole tail of a large wave is resolved in a single wave.
-    constexpr unsigned int kMaxFallbackBlocks = 144;
+    // 3 blocks/SM x 64 threads drain the bounce queue with contiguous chunks.
+    const unsigned int max_fallback_blocks = 3U * query_device_sm_count();
     const unsigned int games = static_cast<unsigned int>(batch.games);
-    const unsigned int blocks = (games < kMaxFallbackBlocks) ? games : kMaxFallbackBlocks;
+    const unsigned int blocks = (games < max_fallback_blocks) ? games : max_fallback_blocks;
     if (blocks == 0U) {
         return;
     }
@@ -1787,11 +1787,11 @@ void launch_fast_cold_step(
     // pays the per-game block ramp over and over, so it runs the contiguous
     // block-chunk kernel: 144 blocks x 64 threads cover the queue evenly and
     // each game keeps its own AoSoA stream hot in L2.
+    const unsigned int sm_count = query_device_sm_count();
     if (target_decisions < 0 || batch.games <= 65536 || target_decisions <= 32) {
-        // 384 blocks = 8 resident warps/SM x 48 SMs, i.e. up to 384 concurrent
-        // cold games spread over every SM instead of serialising on one.
-        constexpr unsigned int kMaxColdWarpBlocks = 384;
-        const unsigned int blocks = games < kMaxColdWarpBlocks ? games : kMaxColdWarpBlocks;
+        // 8 resident warps/SM across every SM on the active device.
+        const unsigned int max_cold_warp_blocks = 8U * sm_count;
+        const unsigned int blocks = games < max_cold_warp_blocks ? games : max_cold_warp_blocks;
         fast_cold_warp_kernel<false><<<blocks, kColdWarpThreads, 0, stream>>>(
             batch,
             tables,
@@ -1801,10 +1801,9 @@ void launch_fast_cold_step(
             nullptr
         );
     } else {
-        // 144 blocks = 3 blocks x 48 SMs, i.e. the whole queue in one wave for
-        // waves at or below 9,216 cold games per burst.
-        constexpr unsigned int kMaxColdBlocks = 144;
-        self_play_cold_kernel<<<kMaxColdBlocks, kColdBlockThreads, 0, stream>>>(
+        // 3 blocks/SM across every SM on the active device.
+        const unsigned int max_cold_blocks = 3U * sm_count;
+        self_play_cold_kernel<<<max_cold_blocks, kColdBlockThreads, 0, stream>>>(
             batch,
             tables,
             config,
@@ -1833,9 +1832,9 @@ void launch_fast_cold_external_step(
         );
         configured = true;
     }
-    constexpr unsigned int kMaxColdWarpBlocks = 384;
+    const unsigned int max_cold_warp_blocks = 8U * query_device_sm_count();
     const unsigned int games = static_cast<unsigned int>(batch.games);
-    const unsigned int blocks = games < kMaxColdWarpBlocks ? games : kMaxColdWarpBlocks;
+    const unsigned int blocks = games < max_cold_warp_blocks ? games : max_cold_warp_blocks;
     if (blocks == 0U) {
         return;
     }

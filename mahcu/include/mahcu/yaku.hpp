@@ -165,9 +165,12 @@ MAHCU_HD constexpr i32 score_tier(int tier) {
 }
 
 // Basic points from fan and fu. A yakuman, indicated by fu equal to 0, is paid flat.
-MAHCU_HD inline i32 yaku_score(i32 fan, i32 fu) {
+MAHCU_HD inline i32 yaku_score(i32 fan, i32 fu, bool enable_kiriage_mangan = false) {
     if (fu == 0) {
         return 8000 * fan;
+    }
+    if (enable_kiriage_mangan && ((fan == 4 && fu == 30) || (fan == 3 && fu == 60))) {
+        return 2000;
     }
     const i32 capped_fan = fan < 5 ? fan : 5;
     const i32 raw = fu * (1 << (capped_fan + 2));
@@ -237,9 +240,8 @@ MAHCU_HD MAHCU_INLINE i32 tile_count_get(const TileCounts& counts, int index) {
 
 MAHCU_HD MAHCU_INLINE void tile_count_add(TileCounts& counts, int index, u32 delta) {
     const u32 idx = static_cast<u32>(index);
-    const u32 word = idx / 6U;
-    const u32 inc = delta << ((idx - word * 6U) * 5U);
-    switch (word) {
+    const u32 inc = delta << ((idx % 6U) * 5U);
+    switch (idx / 6U) {
         case 0U:
             counts.w0 += inc;
             break;
@@ -629,7 +631,8 @@ MAHCU_HD inline YakuValue yaku_evaluate(
     int seat_wind,
     const i8* dora_by_type,
     bool use_red_fives,
-    YakuBreakdown* breakdown = nullptr
+    YakuBreakdown* breakdown = nullptr,
+    bool enable_single_double_yakuman = false
 ) {
     if (last_tile < 0) {
         return {false, 0, 0};
@@ -892,6 +895,7 @@ MAHCU_HD inline YakuValue yaku_evaluate(
     const bool nine_gates_nine_wait =
         any_nine_gates && win_tile_count == ((rank == 0 || rank == 8) ? 4 : 2);
 
+    const i32 double_ym = enable_single_double_yakuman ? 2 : 1;
     i32 yakuman_count = 0;
     if (three_dragons == 3) {
         ++yakuman_count;
@@ -900,7 +904,7 @@ MAHCU_HD inline YakuValue yaku_evaluate(
         ++yakuman_count;
     }
     if (four_concealed_single) {
-        ++yakuman_count;
+        yakuman_count += double_ym;
     }
     if (!has_suited) {
         ++yakuman_count;
@@ -915,16 +919,16 @@ MAHCU_HD inline YakuValue yaku_evaluate(
         ++yakuman_count;
     }
     if (nine_gates_nine_wait) {
-        ++yakuman_count;
+        yakuman_count += double_ym;
     }
     if (thirteen_orphans && !thirteen_orphans_thirteen_wait) {
         ++yakuman_count;
     }
     if (thirteen_orphans_thirteen_wait) {
-        ++yakuman_count;
+        yakuman_count += double_ym;
     }
     if (four_winds == 4) {
-        ++yakuman_count;
+        yakuman_count += double_ym;
     }
     if (tile_count_get(flatten, 27) >= 2 && tile_count_get(flatten, 28) >= 2 &&
         tile_count_get(flatten, 29) >= 2 && tile_count_get(flatten, 30) >= 2 && four_winds == 3) {

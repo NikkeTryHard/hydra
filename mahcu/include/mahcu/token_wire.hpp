@@ -52,11 +52,13 @@ inline constexpr float kInvSixteen = 1.0F / 16.0F;
 inline constexpr float kInvSeventy = 1.0F / 70.0F;
 inline constexpr float kInvHistoryScale = 1.0F / 201.0F;
 inline constexpr float kInvHundredThousand = 1.0F / 100000.0F;
+
 // XLA (JAX 0.12+) evaluates ``(score * 100.0f) * (1.0f / 100000.0f)``
 // without reassociating 100 into kInvHundredThousand.
 MAHCU_HD inline constexpr float scale_score(int score_units) noexcept {
     return static_cast<float>(score_units * 100) * kInvHundredThousand;
 }
+
 inline constexpr int kTokenCopyRecords = 4;
 inline constexpr int kTokenCopyRecordWidth = 9;
 inline constexpr int kTokenIndicatorFirst = 6;
@@ -668,17 +670,32 @@ MAHCU_HD inline void prepare_context(const State& state, EncodingContext& contex
     }
 }
 
+}  // namespace token_wire_detail
+
+// Optional v8 token wire side-band features and B2_pub public-observer mode.
+struct TokenExtV8 {
+    const float* seat_ext_4x27{nullptr};  // optional [4, 27] Seat rows 34..37 cols 21..47
+    const float* rule_vec_12{nullptr};  // optional [12] Match cols 16..27
+    const float* phase_vec_8{nullptr};  // optional [8] Match cols 28..35
+    const float* rule_ext_5{nullptr};  // optional [5] Match cols 37..41
+    bool public_observer_view{false};  // Match col 36 (B2_pub public-observer view)
+};
+
+namespace token_wire_detail {
+
 template <typename Out>
-MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
+MAHCU_HD inline void encode_actor_tokens_impl(const State& state, const TokenExtV8* ext, Out* out) {
     EncodingContext context;
     prepare_context(state, context);
 
+    const bool public_view = (ext != nullptr) && ext->public_observer_view;
     const int actor = context.actor;
     for (int face = 0; face < kTileTypes; ++face) {
-        const int hand_count = static_cast<int>(state.players.hand[actor][face]);
-        const bool own_red =
-            is_five_face(face) && state.players.hand_with_red[actor][34 + face / 9] > 0;
-        const bool is_drawn_face = context.drawn_present && context.drawn_face == face;
+        const int hand_count = public_view ? 0 : static_cast<int>(state.players.hand[actor][face]);
+        const bool own_red = !public_view && is_five_face(face) &&
+            state.players.hand_with_red[actor][34 + face / 9] > 0;
+        const bool is_drawn_face =
+            !public_view && context.drawn_present && context.drawn_face == face;
         const int held = hand_count < 4 ? hand_count : 4;
 
         const int base = face * kTokenWidth;
@@ -794,8 +811,8 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
     const int round_index = static_cast<int>(state.round.round);
     const int round_wind = round_index / 4;
     const int dealer = static_cast<int>(state.round.dealer);
-    const bool furiten =
-        state.players.furiten_by_discard[actor] != 0 || state.players.furiten_by_pass[actor] != 0;
+    const bool furiten = !public_view &&
+        (state.players.furiten_by_discard[actor] != 0 || state.players.furiten_by_pass[actor] != 0);
     const int furiten_ordinal = furiten ? (state.players.riichi[actor] != 0 ? 2 : 1) : 0;
     for (int relative = 0; relative < kPlayers; ++relative) {
         const int seat = (actor + relative) % kPlayers;
@@ -848,9 +865,9 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
         );
         const bool is_self = relative == 0;
         const bool can_tsumo =
-            is_self && context.active && state.legal_action_mask[kActionTsumo] != 0;
-        const bool can_riichi =
-            is_self && context.active && state.legal_action_mask[kActionRiichi] != 0;
+            !public_view && is_self && context.active && state.legal_action_mask[kActionTsumo] != 0;
+        const bool can_riichi = !public_view && is_self && context.active &&
+            state.legal_action_mask[kActionRiichi] != 0;
         store_token(out, base + 16, can_tsumo ? 1.0F : 0.0F);
         store_token(out, base + 17, can_riichi ? 1.0F : 0.0F);
         store_token(out, base + 18, static_cast<float>(mod4(dealer - seat)) * kInvThree);
@@ -861,8 +878,11 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
                 kInvThree
         );
         store_token(out, base + 20, context.riichi_called[seat] ? 1.0F : 0.0F);
+        const float* seat_ext = (ext != nullptr && ext->seat_ext_4x27 != nullptr)
+            ? (ext->seat_ext_4x27 + relative * 27)
+            : nullptr;
         for (int column = 21; column < kTokenWidth; ++column) {
-            store_token(out, base + column, 0.0F);
+            store_token(out, base + column, seat_ext != nullptr ? seat_ext[column - 21] : 0.0F);
         }
     }
 
@@ -877,7 +897,8 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
     }
     int phase = 0;
     if (context.active) {
-        if (context.is_discard_node || state.legal_action_mask[kActionTsumo] != 0) {
+        if (context.is_discard_node ||
+            (!public_view && state.legal_action_mask[kActionTsumo] != 0)) {
             phase = 1;
         } else if (state.round.kan_declared != 0) {
             phase = 3;
@@ -919,7 +940,23 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
         match_base + 15,
         static_cast<float>(mod4(static_cast<int>(state.current_player) - actor)) * kInvThree
     );
-    for (int column = 16; column < kTokenWidth; ++column) {
+    for (int i = 0; i < kRuleVector12Width; ++i) {
+        const float value =
+            (ext != nullptr && ext->rule_vec_12 != nullptr) ? ext->rule_vec_12[i] : 0.0F;
+        store_token(out, match_base + 16 + i, value);
+    }
+    for (int i = 0; i < 8; ++i) {
+        const float value =
+            (ext != nullptr && ext->phase_vec_8 != nullptr) ? ext->phase_vec_8[i] : 0.0F;
+        store_token(out, match_base + 28 + i, value);
+    }
+    store_token(out, match_base + 36, public_view ? 1.0F : 0.0F);
+    for (int i = 0; i < kRuleVectorExt5Width; ++i) {
+        const float value =
+            (ext != nullptr && ext->rule_ext_5 != nullptr) ? ext->rule_ext_5[i] : 0.0F;
+        store_token(out, match_base + 37 + i, value);
+    }
+    for (int column = 42; column < kTokenWidth; ++column) {
         store_token(out, match_base + column, 0.0F);
     }
 }
@@ -928,18 +965,40 @@ MAHCU_HD inline void encode_actor_tokens_impl(const State& state, Out* out) {
 
 // Writes exactly 39*48 row-major float32 values.  Every element is written.
 MAHCU_HD inline void encode_actor_tokens(const State& state, float* out) {
-    token_wire_detail::encode_actor_tokens_impl(state, out);
+    token_wire_detail::encode_actor_tokens_impl(state, nullptr, out);
 }
 
 // Writes exactly 39*48 bfloat16 values as host-readable bit patterns.
 MAHCU_HD inline void encode_actor_tokens_bf16(const State& state, std::uint16_t* out) {
-    token_wire_detail::encode_actor_tokens_impl(state, out);
+    token_wire_detail::encode_actor_tokens_impl(state, nullptr, out);
+}
+
+// Writes v8 [39, 48] float32 tokens with optional side-band and B2_pub sanitization.
+MAHCU_HD inline void encode_actor_tokens_v8(const State& state, const TokenExtV8* ext, float* out) {
+    token_wire_detail::encode_actor_tokens_impl(state, ext, out);
+}
+
+// Writes v8 [39, 48] bfloat16 bit patterns with optional side-band and B2_pub sanitization.
+MAHCU_HD inline void encode_actor_tokens_v8_bf16(
+    const State& state,
+    const TokenExtV8* ext,
+    std::uint16_t* out
+) {
+    token_wire_detail::encode_actor_tokens_impl(state, ext, out);
 }
 
 #if defined(__CUDACC__)
 // Device-native bfloat16 variant.  Same values as the bit-pattern writer.
 MAHCU_HD inline void encode_actor_tokens_bf16(const State& state, __nv_bfloat16* out) {
-    token_wire_detail::encode_actor_tokens_impl(state, out);
+    token_wire_detail::encode_actor_tokens_impl(state, nullptr, out);
+}
+
+MAHCU_HD inline void encode_actor_tokens_v8_bf16(
+    const State& state,
+    const TokenExtV8* ext,
+    __nv_bfloat16* out
+) {
+    token_wire_detail::encode_actor_tokens_impl(state, ext, out);
 }
 #endif
 

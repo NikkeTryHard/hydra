@@ -35,7 +35,8 @@ inline void apply_l2_persist_window(
     if (persist_max <= 0 || window_max <= 0) {
         return;
     }
-    const std::size_t persist_bytes = std::min(num_bytes, static_cast<std::size_t>(persist_max));
+    const std::size_t persist_bytes =
+        std::min(num_bytes, static_cast<std::size_t>(persist_max) / 2U);
     const std::size_t window_bytes = std::min(num_bytes, static_cast<std::size_t>(window_max));
     if (persist_bytes == 0U || window_bytes == 0U) {
         return;
@@ -75,6 +76,22 @@ inline void apply_l2_persist_window(
                 &attr
             );
         }
+    }
+}
+
+// Release persisting L2 lines and clear the persisting L2 partition limit so
+// subsequent phases (e.g. Anchor KL, League rollout) get full normal L2 capacity.
+inline void reset_l2_persist() noexcept {
+    (void)cudaCtxResetPersistingL2Cache();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return;
+    }
+    int persist_max = 0;
+    if (cudaDeviceGetAttribute(&persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev) ==
+            cudaSuccess &&
+        persist_max > 0) {
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0U);
     }
 }
 

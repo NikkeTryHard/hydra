@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
         }
     }
     const float mx = local_max;
-    const int argmax_k = local_arg;
+    const int argmax_k = (local_arg < lc) ? local_arg : 0;
 
     float total_sum = 0.0f;
     int chosen = argmax_k;
@@ -342,11 +342,15 @@ __global__ void copy_turn_descs_to_archive_kernel(
 // Paired evaluation partition: split the active turn decisions by focal seat,
 // where the seat is the slot number modulo four. Both count buffers have shape
 // [n_dec, n_act]: d_cand_counts for the candidate side and d_ref_counts for the
-// reference side.
+// reference side. Optional forced-move bypass (bypass_flags bit 0 = cand,
+// bit 1 = ref) writes the single legal external action id directly into
+// out_ext_actions[slot] when legal_count == 1, skipping the neural net cleanly.
 __global__ void eval_partition_turn_kernel(
     const std::uint16_t* __restrict__ turn_slot,
     const std::uint8_t* __restrict__ turn_seat,
     const std::uint8_t* __restrict__ turn_legal,
+    const std::uint32_t* __restrict__ turn_offsets,
+    const std::int8_t* __restrict__ turn_desc_i8,
     const std::uint32_t* __restrict__ d_turn_dec,
     std::int32_t* __restrict__ cand_dec_ids,
     std::uint32_t* __restrict__ cand_offsets,
@@ -355,7 +359,9 @@ __global__ void eval_partition_turn_kernel(
     std::int32_t* __restrict__ ref_dec_ids,
     std::uint32_t* __restrict__ ref_offsets,
     std::uint8_t* __restrict__ ref_legal,
-    std::uint32_t* __restrict__ d_ref_counts
+    std::uint32_t* __restrict__ d_ref_counts,
+    std::int32_t* __restrict__ out_ext_actions,
+    std::uint32_t bypass_flags
 ) {
     const std::uint32_t n_dec = *d_turn_dec;
     const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -366,6 +372,14 @@ __global__ void eval_partition_turn_kernel(
     const std::uint8_t seat = turn_seat[d];
     const std::uint8_t lc = turn_legal[d];
     const bool is_cand = (seat == static_cast<std::uint8_t>(slot & 3U));
+    const bool bypass = is_cand ? ((bypass_flags & 1U) != 0U) : ((bypass_flags & 2U) != 0U);
+    if (bypass && lc == 1U && out_ext_actions != nullptr && turn_offsets != nullptr &&
+        turn_desc_i8 != nullptr) {
+        const std::size_t row =
+            static_cast<std::size_t>(turn_offsets[d]) * static_cast<std::size_t>(kActionWidth);
+        out_ext_actions[slot] = static_cast<std::int32_t>(turn_desc_i8[row]);
+        return;
+    }
     if (is_cand) {
         const std::uint32_t out_i = atomicAdd(&d_cand_counts[0], 1U);
         const std::uint32_t out_a = atomicAdd(&d_cand_counts[1], static_cast<std::uint32_t>(lc));
@@ -386,14 +400,26 @@ __global__ void eval_gather_subset_kernel(
     const std::int8_t* __restrict__ turn_desc_i8,
     const std::uint32_t* __restrict__ turn_offsets,
     const std::int32_t* __restrict__ sub_dec_ids,
-    const std::uint32_t* __restrict__ sub_offsets,
-    const std::uint8_t* __restrict__ sub_legal,
+    const std::uint32_t* sub_offsets,
+    const std::uint8_t* sub_legal,
+    std::uint32_t* pad_offsets_out,
+    std::uint8_t* pad_legal_out,
+    const std::uint32_t* __restrict__ d_sub_count,
     std::uint16_t* __restrict__ sub_tokens,
     std::int8_t* __restrict__ sub_desc_i8,
-    int sub_n
+    int sub_n_or_buck,
+    int max_acts
 ) {
     const int i = static_cast<int>(blockIdx.x);
+    if (i >= sub_n_or_buck) {
+        return;
+    }
+    const int sub_n = (d_sub_count != nullptr) ? static_cast<int>(*d_sub_count) : sub_n_or_buck;
     if (i >= sub_n) {
+        if (threadIdx.x == 0U && pad_legal_out != nullptr && pad_offsets_out != nullptr) {
+            pad_legal_out[i] = 0U;
+            pad_offsets_out[i] = 0U;
+        }
         return;
     }
     const int src_dec = sub_dec_ids[i];
@@ -410,9 +436,13 @@ __global__ void eval_gather_subset_kernel(
     const int lc = static_cast<int>(sub_legal[i]);
     const auto* src_d = reinterpret_cast<const uint4*>(turn_desc_i8);
     auto* dst_d = reinterpret_cast<uint4*>(sub_desc_i8);
+    const std::uint32_t cap_act =
+        (max_acts > 0) ? static_cast<std::uint32_t>(max_acts) : 0xFFFFFFFFU;
     for (int k = static_cast<int>(threadIdx.x); k < lc; k += static_cast<int>(blockDim.x)) {
-        dst_d[dst_off + static_cast<std::uint32_t>(k)] =
-            src_d[src_off + static_cast<std::uint32_t>(k)];
+        const std::uint32_t dst_row = dst_off + static_cast<std::uint32_t>(k);
+        if (dst_row < cap_act) {
+            dst_d[dst_row] = src_d[src_off + static_cast<std::uint32_t>(k)];
+        }
     }
 }
 
@@ -423,17 +453,22 @@ __global__ void __launch_bounds__(kSampleBlockThreads) eval_argmax_scatter_kerne
     const std::uint32_t* __restrict__ sub_offsets,
     const std::uint8_t* __restrict__ sub_legal,
     const std::uint16_t* __restrict__ turn_slot,
+    const std::uint32_t* __restrict__ d_sub_count,
     std::int32_t* __restrict__ out_ext_actions,
-    int sub_n
+    int sub_n_or_buck
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int i = static_cast<int>(blockIdx.x) * kSampleWarpsPerBlock + warp;
-    if (i >= sub_n) {
+    const int sub_n = (d_sub_count != nullptr) ? static_cast<int>(*d_sub_count) : sub_n_or_buck;
+    if (i >= sub_n || i >= sub_n_or_buck) {
         return;
     }
     const std::uint32_t off = sub_offsets[i];
     const int lc = static_cast<int>(sub_legal[i]);
+    if (lc <= 0) {
+        return;
+    }
     float best_v = -INFINITY;
     int best_k = lc;
     for (int k = lane; k < lc; k += 32) {
@@ -453,6 +488,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) eval_argmax_scatter_kerne
         }
     }
     if (lane == 0) {
+        if (best_k >= lc) {
+            best_k = 0;
+        }
         const int src_dec = sub_dec_ids[i];
         const int g = static_cast<int>(turn_slot[src_dec]);
         const std::size_t row = (static_cast<std::size_t>(off) + static_cast<std::size_t>(best_k)) *
@@ -560,10 +598,12 @@ void launch_append_turn_to_archive(
         stream>>>(src, dst);
 }
 
-void launch_eval_partition_turn(
+void launch_eval_partition_turn_bypass_forced(
     const std::uint16_t* turn_slot,
     const std::uint8_t* turn_seat,
     const std::uint8_t* turn_legal,
+    const std::uint32_t* turn_offsets,
+    const std::int8_t* turn_desc_i8,
     const std::uint32_t* d_turn_dec,
     std::int32_t* cand_dec_ids,
     std::uint32_t* cand_offsets,
@@ -573,6 +613,8 @@ void launch_eval_partition_turn(
     std::uint32_t* ref_offsets,
     std::uint8_t* ref_legal,
     std::uint32_t* d_ref_counts,
+    std::int32_t* out_ext_actions,
+    std::uint32_t bypass_flags,
     int max_games,
     cudaStream_t stream
 ) {
@@ -590,6 +632,8 @@ void launch_eval_partition_turn(
         turn_slot,
         turn_seat,
         turn_legal,
+        turn_offsets,
+        turn_desc_i8,
         d_turn_dec,
         cand_dec_ids,
         cand_offsets,
@@ -598,7 +642,81 @@ void launch_eval_partition_turn(
         ref_dec_ids,
         ref_offsets,
         ref_legal,
-        d_ref_counts
+        d_ref_counts,
+        out_ext_actions,
+        bypass_flags
+    );
+}
+
+void launch_eval_partition_turn(
+    const std::uint16_t* turn_slot,
+    const std::uint8_t* turn_seat,
+    const std::uint8_t* turn_legal,
+    const std::uint32_t* d_turn_dec,
+    std::int32_t* cand_dec_ids,
+    std::uint32_t* cand_offsets,
+    std::uint8_t* cand_legal,
+    std::uint32_t* d_cand_counts,
+    std::int32_t* ref_dec_ids,
+    std::uint32_t* ref_offsets,
+    std::uint8_t* ref_legal,
+    std::uint32_t* d_ref_counts,
+    int max_games,
+    cudaStream_t stream
+) {
+    launch_eval_partition_turn_bypass_forced(
+        turn_slot,
+        turn_seat,
+        turn_legal,
+        nullptr,
+        nullptr,
+        d_turn_dec,
+        cand_dec_ids,
+        cand_offsets,
+        cand_legal,
+        d_cand_counts,
+        ref_dec_ids,
+        ref_offsets,
+        ref_legal,
+        d_ref_counts,
+        nullptr,
+        0U,
+        max_games,
+        stream
+    );
+}
+
+void launch_eval_gather_subset_device(
+    const std::uint16_t* turn_tokens,
+    const std::int8_t* turn_desc_i8,
+    const std::uint32_t* turn_offsets,
+    const std::int32_t* sub_dec_ids,
+    std::uint32_t* sub_offsets,
+    std::uint8_t* sub_legal,
+    const std::uint32_t* d_sub_count,
+    std::uint16_t* sub_tokens,
+    std::int8_t* sub_desc_i8,
+    int b_buck,
+    int max_acts,
+    cudaStream_t stream
+) {
+    if (b_buck <= 0) {
+        return;
+    }
+    eval_gather_subset_kernel<<<static_cast<unsigned int>(b_buck), 128U, 0, stream>>>(
+        turn_tokens,
+        turn_desc_i8,
+        turn_offsets,
+        sub_dec_ids,
+        sub_offsets,
+        sub_legal,
+        sub_offsets,
+        sub_legal,
+        d_sub_count,
+        sub_tokens,
+        sub_desc_i8,
+        b_buck,
+        max_acts
     );
 }
 
@@ -624,9 +742,44 @@ void launch_eval_gather_subset(
         sub_dec_ids,
         sub_offsets,
         sub_legal,
+        nullptr,
+        nullptr,
+        nullptr,
         sub_tokens,
         sub_desc_i8,
-        sub_n
+        sub_n,
+        0
+    );
+}
+
+void launch_eval_argmax_scatter_device(
+    const float* sub_logits,
+    const std::int8_t* sub_desc_i8,
+    const std::int32_t* sub_dec_ids,
+    const std::uint32_t* sub_offsets,
+    const std::uint8_t* sub_legal,
+    const std::uint16_t* turn_slot,
+    const std::uint32_t* d_sub_count,
+    std::int32_t* out_ext_actions,
+    int b_buck,
+    cudaStream_t stream
+) {
+    if (b_buck <= 0) {
+        return;
+    }
+    const unsigned int blocks =
+        (static_cast<unsigned int>(b_buck) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kSampleWarpsPerBlock);
+    eval_argmax_scatter_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(
+        sub_logits,
+        sub_desc_i8,
+        sub_dec_ids,
+        sub_offsets,
+        sub_legal,
+        turn_slot,
+        d_sub_count,
+        out_ext_actions,
+        b_buck
     );
 }
 
@@ -641,21 +794,17 @@ void launch_eval_argmax_scatter(
     int sub_n,
     cudaStream_t stream
 ) {
-    if (sub_n <= 0) {
-        return;
-    }
-    const unsigned int blocks =
-        (static_cast<unsigned int>(sub_n) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
-        static_cast<unsigned int>(kSampleWarpsPerBlock);
-    eval_argmax_scatter_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(
+    launch_eval_argmax_scatter_device(
         sub_logits,
         sub_desc_i8,
         sub_dec_ids,
         sub_offsets,
         sub_legal,
         turn_slot,
+        nullptr,
         out_ext_actions,
-        sub_n
+        sub_n,
+        stream
     );
 }
 

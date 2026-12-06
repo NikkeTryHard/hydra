@@ -3,22 +3,22 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <memory>
-#include <numbers>
+#include <mutex>
 #include <numeric>
-#include <print>
-#include <ranges>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cli_common.hpp"
 #include "hydra3/arena.hpp"
-#include "hydra3/checkpoint.hpp"
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
@@ -29,102 +29,6 @@
 #endif
 
 namespace hydra3::cli {
-
-float cosine_decay_scalar(float hi, float lo, int gi, int generations) noexcept {
-    if (generations <= 1 || gi <= 0) {
-        return hi;
-    }
-    if (gi >= generations - 1) {
-        return lo;
-    }
-    const double prog = static_cast<double>(gi) / static_cast<double>(generations - 1);
-    const double weight = 0.5 * (1.0 + std::cos(std::numbers::pi * prog));
-    return lo + (hi - lo) * static_cast<float>(weight);
-}
-
-void fill_generation_seeds(
-    std::vector<std::uint64_t>& lane_seeds,
-    std::uint64_t gen_seed,
-    const char* tag,
-    int crn_group
-) {
-    const int n = static_cast<int>(lane_seeds.size());
-    for (int g = 0; g < n; ++g) {
-        const int key_idx = (crn_group == 4) ? (g / 4) : g;
-        lane_seeds[static_cast<std::size_t>(g)] =
-            hydra3::derive_seed(gen_seed, tag, static_cast<std::uint64_t>(key_idx));
-    }
-}
-
-LeaguePool::LeaguePool(std::filesystem::path dir) : dir_(std::move(dir)) {
-    rescan();
-}
-
-LeaguePool::~LeaguePool() = default;
-
-void LeaguePool::rescan() {
-    snapshots_.clear();
-    anchor_path_.clear();
-    has_anchor_ = false;
-    if (dir_.empty() || !std::filesystem::exists(dir_) || !std::filesystem::is_directory(dir_)) {
-        return;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
-        if (!entry.is_regular_file()) {
-            continue;
-        }
-        const std::filesystem::path& p = entry.path();
-        if (p.extension() != ".safetensors") {
-            continue;
-        }
-        if (p.filename() == "bc_anchor.safetensors") {
-            anchor_path_ = p;
-            has_anchor_ = true;
-        } else {
-            snapshots_.push_back(p);
-        }
-    }
-    std::ranges::sort(snapshots_);
-}
-
-bool LeaguePool::empty() const noexcept {
-    return !has_anchor_ && snapshots_.empty();
-}
-
-const hydra3::PolicyParams* LeaguePool::pick_opponent(
-    std::uint64_t seed,
-    std::string& chosen_name_out
-) {
-    if (empty()) {
-        chosen_name_out.clear();
-        return nullptr;
-    }
-    std::filesystem::path target;
-    if (has_anchor_ && !snapshots_.empty()) {
-        const std::uint64_t r = hydra3::derive_seed(seed, "league/pick_anchor", 0ULL);
-        if ((r % 100ULL) < 30ULL) {
-            target = anchor_path_;
-        } else {
-            const std::uint64_t idx =
-                hydra3::derive_seed(seed, "league/pick_snap", 0ULL) % snapshots_.size();
-            target = snapshots_[static_cast<std::size_t>(idx)];
-        }
-    } else if (has_anchor_) {
-        target = anchor_path_;
-    } else {
-        const std::uint64_t idx =
-            hydra3::derive_seed(seed, "league/pick_snap", 0ULL) % snapshots_.size();
-        target = snapshots_[static_cast<std::size_t>(idx)];
-    }
-
-    chosen_name_out = target.filename().string();
-    if (cached_params_ != nullptr && cached_path_ == target) {
-        return cached_params_.get();
-    }
-    cached_params_ = hydra3::load_checkpoint_v2_new(target);
-    cached_path_ = std::move(target);
-    return cached_params_.get();
-}
 
 AnchorLogpCache::~AnchorLogpCache() {
     destroy_graphs();
@@ -140,6 +44,14 @@ void AnchorLogpCache::destroy_graphs() noexcept {
 }
 
 namespace {
+
+void h2d_async(void* dst, const void* src, std::size_t bytes, cudaStream_t s, const char* what) {
+    hydra3::cuda_check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s), what);
+}
+
+void zero_async(void* dst, std::size_t bytes, cudaStream_t s, const char* what) {
+    hydra3::cuda_check(cudaMemsetAsync(dst, 0, bytes, s), what);
+}
 
 struct AnchorScratchViews {
     hydra3::kernels::MinibatchDst mb{};
@@ -182,12 +94,8 @@ AnchorScratchViews prepare_anchor_scratch(
         cache.scratch.zero_async(stream);
         cache.h_idx =
             std::make_unique<PinnedBuffer<std::uint32_t>>(static_cast<std::size_t>(alloc_cap));
-        std::iota(
-            cache.h_idx->data(),
-            cache.h_idx->data() + static_cast<std::size_t>(alloc_cap),
-            0U
-        );
         cache.cap_dec = alloc_cap;
+        cache.d_idx_iota_ready = false;
     }
 
     AnchorScratchViews v{};
@@ -223,27 +131,10 @@ void run_anchor_fwd_buck(
     hydra3::PolicyRunner& runner,
     const hydra3::kernels::MinibatchDst& mb,
     float* d_logits,
-    int b_pad,
     int a_buck,
     cudaStream_t stream
 ) {
-    if (b_pad != AnchorLogpCache::kChunkB) {
-        runner.prepare_bf16(anchor_params.config(), b_pad, a_buck, stream);
-        runner.forward_ragged_bf16(
-            anchor_params,
-            *cache.ws_anchor,
-            reinterpret_cast<const __nv_bfloat16*>(mb.tokens),
-            mb.desc_i8,
-            mb.offsets,
-            mb.legal_count,
-            b_pad,
-            a_buck,
-            d_logits,
-            nullptr,
-            stream
-        );
-        return;
-    }
+    constexpr int kB = AnchorLogpCache::kChunkB;
     cudaGraphExec_t exec = nullptr;
     for (const auto& kv : cache.fwd_graphs) {
         if (kv.first == a_buck) {
@@ -252,7 +143,7 @@ void run_anchor_fwd_buck(
         }
     }
     if (exec == nullptr) {
-        runner.prepare_bf16(anchor_params.config(), b_pad, a_buck, stream);
+        runner.prepare_bf16(anchor_params.config(), kB, a_buck, stream);
         cudaGraph_t g = nullptr;
         hydra3::cuda_check(
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
@@ -265,7 +156,7 @@ void run_anchor_fwd_buck(
             mb.desc_i8,
             mb.offsets,
             mb.legal_count,
-            b_pad,
+            kB,
             a_buck,
             d_logits,
             nullptr,
@@ -294,29 +185,69 @@ void compute_archive_anchor_logp(
     if (n_dec <= 0 || d_anchor_logp_out == nullptr) {
         return;
     }
+    hydra3::reset_persisting_l2_cache();
     AnchorLogpCache local_cache;
     AnchorLogpCache& c = (cache != nullptr) ? *cache : local_cache;
     const AnchorScratchViews v =
         prepare_anchor_scratch(c, anchor_params, runner.use_fp8(), n_dec, stream);
 
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            v.d_idx,
-            c.h_idx->data(),
-            static_cast<std::size_t>(n_dec) * sizeof(std::uint32_t),
-            cudaMemcpyHostToDevice,
-            stream
-        ),
-        "anchor idx H2D"
+    zero_async(
+        d_anchor_logp_out,
+        static_cast<std::size_t>(n_dec) * sizeof(float),
+        stream,
+        "anchor zero logp"
     );
 
-    for (int pos = 0; pos < n_dec;) {
-        const int n_sub = std::min(AnchorLogpCache::kChunkB, n_dec - pos);
+    const bool filter_forced = (h_legal_count != nullptr);
+    int n_act = n_dec;
+    if (filter_forced) {
+        n_act = 0;
+        std::uint32_t* dst = c.h_idx->data();
+        for (int d = 0; d < n_dec; ++d) {
+            if (h_legal_count[d] > 1U) {
+                dst[n_act++] = static_cast<std::uint32_t>(d);
+            }
+        }
+        c.d_idx_iota_ready = false;
+        if (n_act == 0) {
+            hydra3::cuda_check(cudaStreamSynchronize(stream), "anchor empty sync");
+            hydra3::reset_persisting_l2_cache();
+            return;
+        }
+        h2d_async(
+            v.d_idx,
+            dst,
+            static_cast<std::size_t>(n_act) * sizeof(std::uint32_t),
+            stream,
+            "anchor filtered idx H2D"
+        );
+    } else if (!c.d_idx_iota_ready) {
+        std::iota(c.h_idx->data(), c.h_idx->data() + static_cast<std::size_t>(c.cap_dec), 0U);
+        h2d_async(
+            v.d_idx,
+            c.h_idx->data(),
+            static_cast<std::size_t>(c.cap_dec) * sizeof(std::uint32_t),
+            stream,
+            "anchor iota idx H2D"
+        );
+        c.d_idx_iota_ready = true;
+    }
+
+    const std::uint32_t* h_idx_ptr = c.h_idx->data();
+    for (int pos = 0; pos < n_act;) {
+        const int max_sub = std::min(AnchorLogpCache::kChunkB, n_act - pos);
+        int n_sub = max_sub;
         int sum_a = AnchorLogpCache::kCandCap;
-        if (h_legal_count != nullptr) {
+        if (filter_forced) {
+            n_sub = 0;
             sum_a = 0;
-            for (int j = 0; j < n_sub; ++j) {
-                sum_a += static_cast<int>(h_legal_count[pos + j]);
+            while (n_sub < max_sub) {
+                const int lc = static_cast<int>(h_legal_count[h_idx_ptr[pos + n_sub]]);
+                if (n_sub > 0 && sum_a + lc > AnchorLogpCache::kCandCap) {
+                    break;
+                }
+                sum_a += lc;
+                ++n_sub;
             }
         }
         hydra3::kernels::launch_gather_minibatch_bf16(
@@ -327,33 +258,36 @@ void compute_archive_anchor_logp(
             AnchorLogpCache::kCandCap,
             stream
         );
-        const int b_pad = ((std::max(n_sub, 16) + 15) / 16) * 16;
-        if (b_pad > n_sub) {
-            hydra3::cuda_check(
-                cudaMemsetAsync(
-                    v.mb.legal_count + n_sub,
-                    0,
-                    static_cast<std::size_t>(b_pad - n_sub),
-                    stream
-                ),
+        if (n_sub < AnchorLogpCache::kChunkB) {
+            zero_async(
+                v.mb.legal_count + n_sub,
+                static_cast<std::size_t>(AnchorLogpCache::kChunkB - n_sub),
+                stream,
                 "anchor zero tail lc"
             );
         }
-        const int a_raw = std::max(sum_a, 1);
-        const int a_buck = std::min(((a_raw + 511) / 512) * 512, AnchorLogpCache::kCandCap);
-        run_anchor_fwd_buck(c, anchor_params, runner, v.mb, v.d_logits, b_pad, a_buck, stream);
+        int a_buck = AnchorLogpCache::kCandCap;
+        for (const int t : AnchorLogpCache::kCandTiers) {
+            if (sum_a <= t) {
+                a_buck = t;
+                break;
+            }
+        }
+        run_anchor_fwd_buck(c, anchor_params, runner, v.mb, v.d_logits, a_buck, stream);
         hydra3::kernels::launch_compute_anchor_logp(
             v.d_logits,
             v.mb.offsets,
             v.mb.legal_count,
             v.mb.chosen_idx,
-            d_anchor_logp_out + pos,
+            filter_forced ? d_anchor_logp_out : (d_anchor_logp_out + pos),
             n_sub,
-            stream
+            stream,
+            filter_forced ? (v.d_idx + pos) : nullptr
         );
         pos += n_sub;
     }
     hydra3::cuda_check(cudaStreamSynchronize(stream), "anchor logp sync");
+    hydra3::reset_persisting_l2_cache();
 }
 
 void prepare_ppo_adv_stage(
@@ -361,15 +295,18 @@ void prepare_ppo_adv_stage(
     hydra3::PolicyRunner& runner,
     RolloutArchiveBuffers& arch,
     cudaStream_t stream,
-    PpoGenMetrics& m
+    PpoGenMetrics& m,
+    PpoPhaseTimings& timings
 ) {
     const bool use_v7_adv = (cfg.critic_classes == 4) || (cfg.gae_lambda < 0.999F) ||
         (cfg.gamma < 0.999F) || cfg.adv_norm || cfg.easyppo_norm ||
         (cfg.actor_keep_frac < 0.999F) || (cfg.cur_kl > 0.0F) || (cfg.lg_games > 0) ||
         (cfg.critic_warmup_gens > 0);
+    const bool use_anchor = !cfg.critic_only && use_v7_adv && (cfg.n_dec > 0) &&
+        (cfg.anchor_params != nullptr) && (cfg.cur_kl > 0.0F);
     if (use_v7_adv && cfg.n_dec > 0) {
-        const bool use_anchor = (cfg.anchor_params != nullptr) && (cfg.cur_kl > 0.0F);
         if (use_anchor) {
+            const auto t_kl0 = Clock::now();
             compute_archive_anchor_logp(
                 *cfg.anchor_params,
                 runner,
@@ -380,8 +317,10 @@ void prepare_ppo_adv_stage(
                 stream,
                 cfg.anchor_cache
             );
+            timings.anchor_kl_ms = elapsed_ms(t_kl0, Clock::now());
             m.has_anchor_kl = true;
         }
+        const auto t_adv0 = Clock::now();
         hydra3::kernels::PpoAdvConfig acfg{};
         acfg.games = cfg.total_games;
         acfg.num_dec = cfg.n_dec;
@@ -413,10 +352,18 @@ void prepare_ppo_adv_stage(
             arch.d_critic_weight,
             arch.d_traj_critic_w,
             arch.d_adv_stats,
-            stream
+            stream,
+            cfg.h_pinned_adv_scratch
         );
+        timings.adv_ms = elapsed_ms(t_adv0, Clock::now());
         m.has_adv_stats = true;
         m.critic_ev = astats.critic_ev;
+        m.adv_mean = astats.adv_mean;
+        m.adv_std = astats.adv_std;
+        m.critic_weight_min = astats.critic_weight_min;
+        m.critic_weight_max = astats.critic_weight_max;
+        m.actor_total = astats.actor_total;
+        m.actor_kept = astats.actor_kept;
         m.actor_kept_frac = astats.actor_kept_frac;
         if (use_anchor) {
             m.anchor_kl = astats.mean_kl_anchor;
@@ -425,7 +372,8 @@ void prepare_ppo_adv_stage(
         arch.gather.actor_weight = (cfg.actor_keep_frac < 0.999F) ? arch.d_actor_weight : nullptr;
         arch.gather.critic_weight =
             (cfg.easyppo_norm && acfg.crn_group == 4) ? arch.d_critic_weight : nullptr;
-    } else {
+    } else if (cfg.n_dec > 0) {
+        const auto t_adv0 = Clock::now();
         hydra3::kernels::launch_fill_terminal_targets_f32(
             arch.ep.slot,
             arch.ep.seat,
@@ -438,98 +386,39 @@ void prepare_ppo_adv_stage(
         arch.gather.actor_weight = nullptr;
         arch.gather.critic_weight = nullptr;
         hydra3::cuda_check(cudaStreamSynchronize(stream), "ppo fill targets sync");
+        timings.adv_ms = elapsed_ms(t_adv0, Clock::now());
     }
-}
 
-void print_ppo_generation_json(
-    std::uint64_t generation,
-    const std::filesystem::path& out_path,
-    int games,
-    int epochs,
-    int n_dec,
-    const PpoGenMetrics& m,
-    bool telemetry,
-    Clock::time_point t_gen0,
-    Clock::time_point t_roll1,
-    Clock::time_point t_learn0,
-    Clock::time_point t_learn1,
-    Clock::time_point t_save0,
-    Clock::time_point t_save1
-) {
-    const double pol_loss =
-        (m.total_actor_rows > 0U) ? (m.sum_pol / static_cast<double>(m.total_actor_rows)) : 0.0;
-    const double ent =
-        (m.total_actor_rows > 0U) ? (m.sum_ent / static_cast<double>(m.total_actor_rows)) : 0.0;
-    const double kl =
-        (m.total_actor_rows > 0U) ? (m.sum_kl / static_cast<double>(m.total_actor_rows)) : 0.0;
-    const double clip_frac =
-        (m.total_actor_rows > 0U) ? (m.sum_clip / static_cast<double>(m.total_actor_rows)) : 0.0;
-    const double val_loss =
-        (m.total_val_rows > 0U) ? (m.sum_val / static_cast<double>(m.total_val_rows)) : 0.0;
-    const std::uint64_t trainable_one_epoch =
-        (epochs > 0) ? (m.total_actor_rows / static_cast<std::uint64_t>(epochs)) : 0U;
-
-    std::print(
-        R"({{"generation":{},"checkpoint":{},"games":{},"decisions":{},"trainable_decisions":{},"updates":{},"policy_loss":{:.6f},"value_loss":{:.6f},"entropy":{:.6f},"approx_kl":{:.6f},"clip_fraction":{:.6f},"nonfinite_skips":{},"critic_only":{},"lambda":{:.4f})",
-        generation,
-        json_escape(out_path.string()),
-        games,
-        n_dec,
-        trainable_one_epoch,
-        m.total_updates,
-        pol_loss,
-        val_loss,
-        ent,
-        kl,
-        clip_frac,
-        m.total_skips,
-        m.critic_only ? "true" : "false",
-        static_cast<double>(m.effective_lambda)
-    );
-    if (m.has_adv_stats) {
-        std::print(
-            R"(,"critic_ev":{:.6f},"actor_kept_frac":{:.6f})",
-            m.critic_ev,
-            m.actor_kept_frac
-        );
+    if (cfg.n_dec > 0) {
+        const auto t_diag0 = Clock::now();
+        hydra3::kernels::PpoRolloutDiagConfig dcfg{};
+        dcfg.total_games = cfg.total_games;
+        dcfg.sp_games = cfg.sp_games;
+        dcfg.num_dec = cfg.n_dec;
+        dcfg.critic_classes = cfg.critic_classes;
+        dcfg.ppo_lambda = cfg.cur_lambda;
+        hydra3::kernels::PpoRolloutDiagViews dviews{};
+        dviews.desc_i8 = arch.ep.desc_i8;
+        dviews.offsets = arch.ep.offsets;
+        dviews.legal_count = arch.ep.legal_count;
+        dviews.chosen_idx = arch.ep.chosen_idx;
+        dviews.slot = arch.ep.slot;
+        dviews.seat = arch.ep.seat;
+        dviews.old_value = arch.ep.old_value;
+        dviews.old_logp = arch.ep.old_logp;
+        dviews.anchor_logp = use_anchor ? arch.d_anchor_logp : nullptr;
+        dviews.adv = use_v7_adv ? arch.d_adv : nullptr;
+        dviews.scores4 = arch.d_scores4;
+        dviews.ranks4 = arch.d_ranks4;
+        dviews.scratch_doubles = arch.d_adv_stats;
+        dviews.step_flags = arch.ep.step_flags;
+        dviews.h_pinned_scratch = cfg.h_pinned_adv_scratch;
+        dviews.round_id = arch.ep.round_id;
+        dviews.actor_weight = arch.gather.actor_weight;
+        m.diag = hydra3::kernels::launch_collect_ppo_rollout_diag(dcfg, dviews, stream);
+        m.has_diag = true;
+        timings.diag_ms = elapsed_ms(t_diag0, Clock::now());
     }
-    if (m.has_anchor_kl) {
-        std::print(R"(,"anchor_kl":{:.6f})", m.anchor_kl);
-    }
-    if (m.has_league) {
-        std::print(
-            R"(,"league_opponent":{},"league_delta_pt_10d":{:.6f})",
-            json_escape(m.league_opp),
-            m.league_delta_pt_10d
-        );
-        if (m.has_league_dstar) {
-            std::print(R"(,"league_d_star":{:.6f})", m.league_d_star);
-        }
-    }
-    if (m.chord_ce >= 0.0) {
-        std::print(R"(,"chord_ce":{:.6f})", m.chord_ce);
-    }
-    if (telemetry) {
-        const double roll_ms = elapsed_ms(t_gen0, t_roll1);
-        const double learn_ms = elapsed_ms(t_learn0, t_learn1);
-        const double save_ms = elapsed_ms(t_save0, t_save1);
-        const double total_ms = elapsed_ms(t_gen0, t_save1);
-        const double roll_dps = static_cast<double>(n_dec) / (roll_ms * 1e-3);
-        const double learn_dps = static_cast<double>(m.total_val_rows) / (learn_ms * 1e-3);
-        const double e2e_dps = static_cast<double>(n_dec) / ((roll_ms + learn_ms) * 1e-3);
-        std::print(
-            R"(,"telemetry":{{"rollout_ms":{:.2f},"learner_ms":{:.2f},"checkpoint_ms":{:.2f},"total_ms":{:.2f},"rollout_dec_per_s":{:.0f},"learner_dec_per_s":{:.0f},"e2e_dec_per_s":{:.0f}}})",
-            roll_ms,
-            learn_ms,
-            save_ms,
-            total_ms,
-            roll_dps,
-            learn_dps,
-            e2e_dps
-        );
-    }
-    std::println("}}");
-    (void)std::fflush(stdout);
 }
 
 #ifdef HYDRA3_HAS_BC_RUST
@@ -539,6 +428,7 @@ struct ChordBcRunner::Impl {
     std::size_t step_decisions = 0U;
     std::size_t max_act_rows = 0U;
     std::size_t tok_elems = 0U;
+    std::size_t num_workers = 4U;
     std::uint64_t seed = 1ULL;
     std::uint64_t stream_epoch = 0U;
     std::uint64_t chunk_idx = 0U;
@@ -562,11 +452,23 @@ struct ChordBcRunner::Impl {
     std::size_t o_ch = 0U;
     std::size_t o_tgt = 0U;
 
+    std::mutex pf_mu;
+    std::condition_variable pf_cv;
+    H3BcChunkMeta pf_meta{};
+    std::exception_ptr pf_err;
+    bool pf_req = false;
+    bool pf_ready = false;
+    bool pf_ok = false;
+    bool pf_stop = false;
+    std::thread pf_thread;
+
     Impl(
         const std::filesystem::path& source_dir,
+        const std::filesystem::path& manifest_path,
         const std::string& dirs_csv,
         bool tenhou_00a9_only,
         std::size_t step_dec,
+        int workers,
         float val_coef,
         std::uint64_t s
     )
@@ -576,6 +478,7 @@ struct ChordBcRunner::Impl {
               static_cast<std::size_t>(hydra3::kTokenCount) *
               static_cast<std::size_t>(hydra3::kTokenWidth)
           ),
+          num_workers(static_cast<std::size_t>(std::max(workers, 1))),
           seed(s),
           value_coef(val_coef),
           h_tok(step_dec * tok_elems),
@@ -588,11 +491,12 @@ struct ChordBcRunner::Impl {
           h_perm(step_dec) {
         H3BcManifestSummary msum{};
         const std::string root_str = source_dir.string();
+        const std::string man_str = manifest_path.string();
         manifest = h3_bc_index_corpus_filtered(
             root_str.c_str(),
             seed,
             0U,
-            nullptr,
+            manifest_path.empty() ? nullptr : man_str.c_str(),
             dirs_csv.empty() ? nullptr : dirs_csv.c_str(),
             nullptr,
             tenhou_00a9_only ? 1 : 0,
@@ -621,9 +525,21 @@ struct ChordBcRunner::Impl {
         gather.chosen_idx = gpu.at<std::uint8_t>(o_ch);
         gather.target = (value_coef > 0.0F) ? gpu.at<float>(o_tgt) : nullptr;
         open_stream();
+        pf_req = true;
+        pf_thread = std::thread([this] {
+            prefetch_loop();
+        });
     }
 
     ~Impl() {
+        {
+            std::scoped_lock lk(pf_mu);
+            pf_stop = true;
+        }
+        pf_cv.notify_all();
+        if (pf_thread.joinable()) {
+            pf_thread.join();
+        }
         close_stream();
         if (manifest != nullptr) {
             h3_bc_manifest_free(manifest);
@@ -636,11 +552,82 @@ struct ChordBcRunner::Impl {
     Impl(Impl&&) = delete;
     Impl& operator=(Impl&&) = delete;
 
+    void request_prefetch() {
+        {
+            std::scoped_lock lk(pf_mu);
+            pf_ready = false;
+            pf_req = true;
+        }
+        pf_cv.notify_one();
+    }
+
+    bool wait_prefetched(H3BcChunkMeta& cm_out) {
+        std::unique_lock<std::mutex> lk(pf_mu);
+        pf_cv.wait(lk, [this] {
+            return pf_ready;
+        });
+        if (pf_err != nullptr) {
+            std::exception_ptr e = pf_err;
+            pf_err = nullptr;
+            std::rethrow_exception(e);
+        }
+        cm_out = pf_meta;
+        return pf_ok;
+    }
+
+    void prefetch_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(pf_mu);
+                pf_cv.wait(lk, [this] {
+                    return pf_req || pf_stop;
+                });
+                if (pf_stop) {
+                    return;
+                }
+                pf_req = false;
+            }
+            H3BcChunkMeta cm{};
+            bool ok = false;
+            std::exception_ptr err;
+            try {
+                ok = next_chunk(cm);
+                if (ok) {
+                    std::iota(h_perm.data(), h_perm.data() + cm.decisions, 0U);
+                    fast_shuffle_u32(
+                        h_perm.data(),
+                        cm.decisions,
+                        hydra3::derive_seed(seed, "chord/shuf", chunk_idx++)
+                    );
+                }
+            } catch (...) {
+                err = std::current_exception();
+            }
+            {
+                std::scoped_lock lk(pf_mu);
+                pf_meta = cm;
+                pf_ok = ok;
+                pf_err = err;
+                pf_ready = true;
+            }
+            pf_cv.notify_all();
+        }
+    }
+
     void open_stream() {
         close_stream();
         const std::uint64_t shuf_seed = hydra3::derive_seed(seed, "chord/epoch", stream_epoch++);
-        bc_stream =
-            h3_bc_stream_open(manifest, 0, step_decisions, max_act_rows, 0U, 0U, 0U, 1, shuf_seed);
+        bc_stream = h3_bc_stream_open(
+            manifest,
+            0,
+            step_decisions,
+            max_act_rows,
+            num_workers,
+            0U,
+            0U,
+            1,
+            shuf_seed
+        );
         if (bc_stream == nullptr) {
             throw std::runtime_error(
                 std::string("CHORD h3_bc_stream_open failed: ") + h3_bc_last_error()
@@ -697,16 +684,26 @@ ChordBcRunner::ChordBcRunner(
     float value_coef,
     bool /*use_fp8*/,
     std::uint64_t seed,
-    const hydra3::ModelConfig& /*cfg*/
+    const hydra3::ModelConfig& /*cfg*/,
+    const std::filesystem::path& manifest_path,
+    int num_workers
 )
     : impl_(
-          std::make_unique<
-              Impl>(source_dir, dirs_csv, tenhou_00a9_only, step_decisions, value_coef, seed)
+          std::make_unique<Impl>(
+              source_dir,
+              manifest_path,
+              dirs_csv,
+              tenhou_00a9_only,
+              step_decisions,
+              num_workers,
+              value_coef,
+              seed
+          )
       ) {}
 
 ChordBcRunner::~ChordBcRunner() = default;
 
-double ChordBcRunner::run_step(
+ChordStepStats ChordBcRunner::run_step(
     hydra3::PolicyParams& params,
     hydra3::PolicyOptimState& optim,
     hydra3::PolicyTrainer& trainer,
@@ -715,82 +712,59 @@ double ChordBcRunner::run_step(
     float chord_coef,
     cudaStream_t stream
 ) {
+    ChordStepStats out{};
     if (impl_ == nullptr || chord_coef <= 0.0F) {
-        return -1.0;
+        return out;
     }
     H3BcChunkMeta cm{};
-    if (!impl_->next_chunk(cm)) {
-        return -1.0;
+    if (!impl_->wait_prefetched(cm)) {
+        impl_->request_prefetch();
+        return out;
     }
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            impl_->gpu.at<std::uint16_t>(impl_->o_tok),
-            impl_->h_tok.data(),
-            cm.decisions * impl_->tok_elems * sizeof(std::uint16_t),
-            cudaMemcpyHostToDevice,
-            stream
-        ),
+    h2d_async(
+        impl_->gpu.at<std::uint16_t>(impl_->o_tok),
+        impl_->h_tok.data(),
+        cm.decisions * impl_->tok_elems * sizeof(std::uint16_t),
+        stream,
         "chord tok H2D"
     );
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            impl_->gpu.at<std::int8_t>(impl_->o_desc),
-            impl_->h_act.data(),
-            cm.action_rows * hydra3::kActionWidth,
-            cudaMemcpyHostToDevice,
-            stream
-        ),
+    h2d_async(
+        impl_->gpu.at<std::int8_t>(impl_->o_desc),
+        impl_->h_act.data(),
+        cm.action_rows * hydra3::kActionWidth,
+        stream,
         "chord desc H2D"
     );
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            impl_->gpu.at<std::uint32_t>(impl_->o_off),
-            impl_->h_off.data(),
-            cm.decisions * sizeof(std::uint32_t),
-            cudaMemcpyHostToDevice,
-            stream
-        ),
+    h2d_async(
+        impl_->gpu.at<std::uint32_t>(impl_->o_off),
+        impl_->h_off.data(),
+        cm.decisions * sizeof(std::uint32_t),
+        stream,
         "chord off H2D"
     );
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            impl_->gpu.at<std::uint8_t>(impl_->o_lc),
-            impl_->h_lc.data(),
-            cm.decisions,
-            cudaMemcpyHostToDevice,
-            stream
-        ),
+    h2d_async(
+        impl_->gpu.at<std::uint8_t>(impl_->o_lc),
+        impl_->h_lc.data(),
+        cm.decisions,
+        stream,
         "chord lc H2D"
     );
-    hydra3::cuda_check(
-        cudaMemcpyAsync(
-            impl_->gpu.at<std::uint8_t>(impl_->o_ch),
-            impl_->h_ch.data(),
-            cm.decisions,
-            cudaMemcpyHostToDevice,
-            stream
-        ),
+    h2d_async(
+        impl_->gpu.at<std::uint8_t>(impl_->o_ch),
+        impl_->h_ch.data(),
+        cm.decisions,
+        stream,
         "chord ch H2D"
     );
     if (impl_->gather.target != nullptr) {
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                impl_->gpu.at<float>(impl_->o_tgt),
-                impl_->h_tgt.data(),
-                cm.decisions * sizeof(float),
-                cudaMemcpyHostToDevice,
-                stream
-            ),
+        h2d_async(
+            impl_->gpu.at<float>(impl_->o_tgt),
+            impl_->h_tgt.data(),
+            cm.decisions * sizeof(float),
+            stream,
             "chord tgt H2D"
         );
     }
-
-    std::iota(impl_->h_perm.data(), impl_->h_perm.data() + cm.decisions, 0U);
-    fast_shuffle_u32(
-        impl_->h_perm.data(),
-        cm.decisions,
-        hydra3::derive_seed(impl_->seed, "chord/shuf", impl_->chunk_idx++)
-    );
 
     hydra3::PpoConfig chord_ppo{};
     chord_ppo.bc_mode = true;
@@ -816,7 +790,17 @@ double ChordBcRunner::run_step(
         impl_->h_lc.data(),
         /*include_tail=*/true
     );
-    return (st.trainable_decisions > 0U) ? st.policy_loss : -1.0;
+    impl_->request_prefetch();
+
+    out.ce = (st.trainable_decisions > 0U) ? st.policy_loss : -1.0;
+    out.value_loss = st.value_loss;
+    out.updates = st.minibatches;
+    out.skips = st.nonfinite_skips;
+    out.last_grad_norm = st.last_grad_norm;
+    out.opt_step = st.opt_step;
+    out.eff_lr = compute_effective_lr(base_opt_cfg, st.opt_step);
+    out.ran = true;
+    return out;
 }
 #else
 struct ChordBcRunner::Impl {};
@@ -831,14 +815,16 @@ ChordBcRunner::ChordBcRunner(
     float /*value_coef*/,
     bool /*use_fp8*/,
     std::uint64_t /*seed*/,
-    const hydra3::ModelConfig& /*cfg*/
+    const hydra3::ModelConfig& /*cfg*/,
+    const std::filesystem::path& /*manifest_path*/,
+    int /*num_workers*/
 ) {
     throw std::runtime_error("CHORD MJAI requires HYDRA3_ENABLE_BC_RUST=ON (libhydra3_bc.a)");
 }
 
 ChordBcRunner::~ChordBcRunner() = default;
 
-double ChordBcRunner::run_step(
+ChordStepStats ChordBcRunner::run_step(
     hydra3::PolicyParams& /*params*/,
     hydra3::PolicyOptimState& /*optim*/,
     hydra3::PolicyTrainer& /*trainer*/,
@@ -847,7 +833,7 @@ double ChordBcRunner::run_step(
     float /*chord_coef*/,
     cudaStream_t /*stream*/
 ) {
-    return -1.0;
+    return {};
 }
 #endif
 
