@@ -17,11 +17,9 @@
 #include "hydra3/kernels/g4/v7_ln_g4.cuh"
 
 namespace hydra3::kernels {
-
 using namespace detail;
 
 namespace {
-
 template <bool kActive, std::size_t kM, std::size_t kN>
 struct Smem4 {
     float buf[4U][kM][kN];
@@ -295,7 +293,11 @@ __global__ __launch_bounds__(128, kLnBwdG4MinBlocks) void ln_bwd_bf16_w512_g4_ke
                 fp8_v[ch.value] = pack_e5m2_arr(v, inv_scale, local_max);
             }
         });
-        store_bf16x16_evict_last(a.dx_or_dln + row_col, out_main);
+        if constexpr (kDualAttnRes) {
+            store_bf16x16_stream(a.dx_or_dln + row_col, out_main);
+        } else {
+            store_bf16x16_evict_last(a.dx_or_dln + row_col, out_main);
+        }
         if constexpr (kDualAttnRes && kHasDualResOut) {
             store_bf16x16_evict_last(a.dual_res_out + row_col, out_u);
         }
@@ -499,9 +501,7 @@ struct BwdRunner {
                 carved.store(true, std::memory_order_release);
             });
         }
-        const unsigned int blocks =
-            g4_row4_blocks(p.rows, static_cast<unsigned int>(kLnBwdG4MinBlocks));
-        (void)launch_kernel_pdl(blocks, 128U, 0U, s, fn, p);
+        (void)launch_kernel_pdl(g4_row4_blocks(p.rows, kLnBwdG4MinBlocks), 128U, 0U, s, fn, p);
     }
 };
 
@@ -509,7 +509,6 @@ template <typename Fn>
 void dispatch_bool(bool flag, Fn&& fn) {
     flag ? fn(std::true_type{}) : fn(std::false_type{});
 }
-
 }  // namespace
 
 bool launch_ln_bwd_bf16_w512_g4(const LnBwdW512G4Params& p, cudaStream_t stream) {

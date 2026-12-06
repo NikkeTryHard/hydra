@@ -488,7 +488,7 @@ void run_qkv_normattn_step(G4ChunkState& st, int l, int next_a, int next_res) {
     if (cfg.attn_res && cfg.gated_attn) {
         kernels::launch_g1_gate_proj_dw_bf16(
             st.ws.attn_gate_dz + st.gate_off,
-            st.ws.x_in_blk[lu] + st.row_off,
+            (l == 0) ? (st.ws.res_summaries[0] + st.row_off) : (st.ws.x_in_blk[lu] + st.row_off),
             st.grad(b.attn_gate_w),
             st.bs_ch,
             st.w,

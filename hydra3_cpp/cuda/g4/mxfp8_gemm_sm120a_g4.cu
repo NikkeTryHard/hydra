@@ -12,6 +12,7 @@
 #include <string>
 
 #include "detail/mxfp8_common.cuh"
+#include "detail/pdl.cuh"
 #include "hydra3/kernels/g4/mxfp8_gemm_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
@@ -205,7 +206,7 @@ __device__ __forceinline__ void reduce_amax_gemm_warps8(
 // G4-tuned sm_120a native unit-scale MXFP8 TMA GEMM (288T: 1 TMA warp + 8 MMA warps,
 // 1 CTA/SM): column-major N-tile persistence for B L2 pinning, exact-zero FMA parity with
 // fast_accum=0, WB uint4 BF16 stores (L2-hot) and CG uint4 E4M3 stores + optional amax.
-template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out>
+template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out, bool kHasBias, bool kFullM>
 __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
     const __grid_constant__ CUtensorMap tma_a,
     const __grid_constant__ CUtensorMap tma_b,
@@ -232,6 +233,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
         asm volatile("prefetch.tensormap [%0];\n" : : "l"(&tma_b) : "memory");
     }
     __syncthreads();
+    detail::pdl_wait();
 
     const int k_tiles = p.k / kTileK;
     const int m_tiles = (p.m + kGemmTileM - 1) / kGemmTileM;
@@ -262,6 +264,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
                 }
             }
         }
+        detail::pdl_trigger();
     } else {
         const int warp_m = (warp >> 1) * 32, warp_n = (warp & 1) * 64;
         const int a_lr = lane & 15, a_lc = lane >> 4;
@@ -270,23 +273,26 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
         const float alpha = (*p.d_scale_a) * (*p.d_scale_b);
         [[maybe_unused]] const float inv_s = kFp8Out ? *p.d_inv_scale_out : 0.0f;
         [[maybe_unused]] float local_max = 0.0f;
-        float b_lo[8]{}, b_hi[8]{};
-        int cur_nt = -1, cslot = 0;
+        [[maybe_unused]] float b_lo[8]{}, b_hi[8]{};
+        [[maybe_unused]] int cur_nt = -1;
+        int cslot = 0;
 
         for (int t = t0; t < t1; ++t) {
             const int nt = t / m_tiles, mt = t - nt * m_tiles;
             const int m_row = mt * kGemmTileM, n_col = nt * kGemmTileN;
-            if (p.bias != nullptr && nt != cur_nt) {
+            if constexpr (kHasBias) {
+                if (nt != cur_nt) {
 #pragma unroll
-                for (int ni = 0; ni < 8; ++ni) {
-                    const int nc = n_col + warp_n + ni * 8 + g_col;
-                    const float2 bf = __bfloat1622float2(
-                        __ldg(reinterpret_cast<const __nv_bfloat162*>(p.bias + nc))
-                    );
-                    b_lo[ni] = bf.x;
-                    b_hi[ni] = bf.y;
+                    for (int ni = 0; ni < 8; ++ni) {
+                        const int nc = n_col + warp_n + ni * 8 + g_col;
+                        const float2 bf = __bfloat1622float2(
+                            __ldg(reinterpret_cast<const __nv_bfloat162*>(p.bias + nc))
+                        );
+                        b_lo[ni] = bf.x;
+                        b_hi[ni] = bf.y;
+                    }
+                    cur_nt = nt;
                 }
-                cur_nt = nt;
             }
 
             float acc[2][8][4]{};
@@ -330,13 +336,16 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
                     mbar_arrive_gemm(empty0 + su * 8U);
                 }
             }
+            if (t + 1 == t1) {
+                detail::pdl_trigger();
+            }
 
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
-                    const bool valid = (gr < p.m);
+                    const bool valid = kFullM || (gr < p.m);
                     const std::size_t row_col =
                         static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
                         static_cast<std::size_t>(n_col + warp_n);
@@ -345,7 +354,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
                     for (int ni = 0; ni < 8; ++ni) {
                         v0[ni] = acc[mi][ni][sub * 2 + 0] * alpha;
                         v1[ni] = acc[mi][ni][sub * 2 + 1] * alpha;
-                        if (p.bias != nullptr) {
+                        if constexpr (kHasBias) {
                             v0[ni] += b_lo[ni];
                             v1[ni] += b_hi[ni];
                         }
@@ -437,7 +446,14 @@ bool encode_tma_gemm_u8(CUtensorMap& map, const void* ptr, int outer, int inner)
            ) == CUDA_SUCCESS;
 }
 
-template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out, int kSmemBytes>
+template <
+    int kTileK,
+    int kStages,
+    bool kAIsE5M2,
+    bool kFp8Out,
+    bool kHasBias,
+    bool kFullM,
+    int kSmemBytes>
 void ensure_sm120a_gemm_g4_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
     std::call_once(once, [stream]() {
@@ -446,7 +462,7 @@ void ensure_sm120a_gemm_g4_attrs(cudaStream_t stream) noexcept {
         const bool swapped =
             capturing && (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         (void)cuInit(0U);
-        auto* fn = mxfp8_gemm_tma_g4_kernel<kTileK, kStages, kAIsE5M2, kFp8Out>;
+        auto* fn = mxfp8_gemm_tma_g4_kernel<kTileK, kStages, kAIsE5M2, kFp8Out, kHasBias, kFullM>;
         detail::set_dyn_smem_and_carveout(reinterpret_cast<const void*>(fn), kSmemBytes);
         if (swapped) {
             (void)cudaThreadExchangeStreamCaptureMode(&mode);
@@ -454,12 +470,14 @@ void ensure_sm120a_gemm_g4_attrs(cudaStream_t stream) noexcept {
     });
 }
 
-template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out>
+template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out, bool kHasBias, bool kFullM>
 void launch_variant(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
     constexpr int kSmemBytes = kStages * (256 * kTileK) + kStages * 16 + 32;
     static_assert(kSmemBytes <= 101376);
-    ensure_sm120a_gemm_g4_attrs<kTileK, kStages, kAIsE5M2, kFp8Out, kSmemBytes>(stream);
-    auto* fn = mxfp8_gemm_tma_g4_kernel<kTileK, kStages, kAIsE5M2, kFp8Out>;
+    ensure_sm120a_gemm_g4_attrs<kTileK, kStages, kAIsE5M2, kFp8Out, kHasBias, kFullM, kSmemBytes>(
+        stream
+    );
+    auto* fn = mxfp8_gemm_tma_g4_kernel<kTileK, kStages, kAIsE5M2, kFp8Out, kHasBias, kFullM>;
 
     CUtensorMap ta{}, tb{};
     if (!encode_tma_gemm_u8<kTileK>(ta, p.a, p.m, p.k) ||
@@ -480,17 +498,53 @@ void launch_variant(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
         p.n,
         p.k
     };
-    fn<<<grid, 288U, static_cast<std::size_t>(kSmemBytes), stream>>>(ta, tb, args);
+    cudaLaunchAttribute attr{};
+    const cudaLaunchConfig_t cfg = detail::launch_config_pdl(
+        dim3(grid),
+        dim3(288U),
+        static_cast<std::size_t>(kSmemBytes),
+        stream,
+        attr,
+        true
+    );
+    (void)cudaLaunchKernelEx(&cfg, fn, ta, tb, args);
+}
+
+template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out>
+void dispatch_bias_full(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
+    const bool has_bias = (p.bias != nullptr);
+    const bool full_m = (kTileK == 128) && ((p.m % kGemmTileM) == 0);
+    if constexpr (kAIsE5M2) {
+        if (!has_bias) {
+            if (full_m) {
+                launch_variant<kTileK, kStages, true, false, false, true>(p, stream);
+            } else {
+                launch_variant<kTileK, kStages, true, false, false, false>(p, stream);
+            }
+        } else {
+            launch_variant<kTileK, kStages, true, false, true, false>(p, stream);
+        }
+        return;
+    }
+    if (!has_bias && full_m) {
+        launch_variant<kTileK, kStages, false, kFp8Out, false, true>(p, stream);
+    } else if (!has_bias) {
+        launch_variant<kTileK, kStages, false, kFp8Out, false, false>(p, stream);
+    } else if (full_m) {
+        launch_variant<kTileK, kStages, false, kFp8Out, true, true>(p, stream);
+    } else {
+        launch_variant<kTileK, kStages, false, kFp8Out, true, false>(p, stream);
+    }
 }
 
 template <int kTileK, int kStages>
 void dispatch_dtype(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
     if (p.a_is_e5m2) {
-        launch_variant<kTileK, kStages, true, false>(p, stream);
+        dispatch_bias_full<kTileK, kStages, true, false>(p, stream);
     } else if (p.fp8_out) {
-        launch_variant<kTileK, kStages, false, true>(p, stream);
+        dispatch_bias_full<kTileK, kStages, false, true>(p, stream);
     } else {
-        launch_variant<kTileK, kStages, false, false>(p, stream);
+        dispatch_bias_full<kTileK, kStages, false, false>(p, stream);
     }
 }
 

@@ -606,9 +606,9 @@ PolicyTrainer::PolicyTrainer(std::size_t cublas_ws_bytes, bool use_fp8)
         cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
         "PolicyTrainer stream priority range"
     );
-    (void)greatest_pri;
+    const int aux_pri = query_device_profile().is_g4 ? greatest_pri : least_pri;
     cuda_check(
-        cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, least_pri),
+        cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_pri),
         "PolicyTrainer aux_stream create"
     );
     cuda_check(

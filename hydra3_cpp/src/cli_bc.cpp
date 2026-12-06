@@ -751,7 +751,17 @@ int cmd_bc(const std::vector<std::string>& args) {
         mb_trainer(init_meta.config, opt.minibatch, cand_cap, opt.use_fp8);
 
     cudaStream_t stream = nullptr;
-    hydra3::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bc stream");
+    int least_pri = 0;
+    int greatest_pri = 0;
+    hydra3::cuda_check(
+        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+        "bc stream priority range"
+    );
+    (void)least_pri;
+    hydra3::cuda_check(
+        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest_pri),
+        "bc stream"
+    );
     auto cleanup_stream = [&] noexcept {
         if (stream != nullptr) {
             (void)cudaStreamDestroy(stream);

@@ -111,7 +111,7 @@ __device__ __forceinline__ void defer_flush_reg16(
 }
 
 __device__ __forceinline__ void defer_finish_bgrad_and_amax(
-    const float (&s_bg)[4U][16U][32U],
+    const float (&s_bg)[16U][32U],
     float (&s_max)[4U],
     int tid,
     int lane,
@@ -141,10 +141,7 @@ __device__ __forceinline__ void defer_finish_bgrad_and_amax(
     if (has_bgrad && bgrad_f32 != nullptr) {
         for (int pair_idx = tid; pair_idx < 256; pair_idx += 128) {
             const int cl = pair_idx >> 3, j0 = (pair_idx & 7) * 2;
-            const float v0 = s_bg[0][j0][cl] + s_bg[1][j0][cl] + s_bg[2][j0][cl] + s_bg[3][j0][cl];
-            const float v1 = s_bg[0][j0 + 1][cl] + s_bg[1][j0 + 1][cl] + s_bg[2][j0 + 1][cl] +
-                s_bg[3][j0 + 1][cl];
-            defer_red_global_add_f32_pair(bgrad_f32, pair_idx * 2, v0, v1);
+            defer_red_global_add_f32_pair(bgrad_f32, pair_idx * 2, s_bg[j0][cl], s_bg[j0 + 1][cl]);
         }
     }
 }
@@ -300,14 +297,13 @@ __device__ __forceinline__ void defer_emit_fp8_e5m2_and_bgrad(
     bool has_bgrad,
     std::uint8_t* fp8_dst,
     std::size_t rc,
-    float (&s_bg)[4U][16U][32U],
-    int warp,
+    float (&s_bg)[16U][32U],
     int lane,
     float& local_max
 ) {
     if (has_bgrad) {
         unroll_k<0, 16>([&](auto i_tag) {
-            s_bg[warp][i_tag.value][lane] += acc[i_tag.value];
+            atomicAdd(&s_bg[i_tag.value][lane], acc[i_tag.value]);
         });
     }
     if (has_fp8) {

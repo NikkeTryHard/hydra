@@ -210,7 +210,6 @@ __global__ __launch_bounds__(256, 1) void mxfp8_dw_tma_splitk_g4_kernel(
             const int row_swiz = k_row & 7;
 
             std::uint32_t a_reg[2][4];
-            std::uint32_t b_reg[4][4];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int ch_swiz = (warp_m_ch + mi) ^ row_swiz;
@@ -225,18 +224,19 @@ __global__ __launch_bounds__(256, 1) void mxfp8_dw_tma_splitk_g4_kernel(
 #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 const int ch_swiz = (warp_n_ch + pair) ^ row_swiz;
+                std::uint32_t b0 = 0U;
+                std::uint32_t b1 = 0U;
+                std::uint32_t b2 = 0U;
+                std::uint32_t b3 = 0U;
                 ldmatrix_m16n16_x2_trans_b8(
-                    b_reg[pair][0],
-                    b_reg[pair][1],
-                    b_reg[pair][2],
-                    b_reg[pair][3],
+                    b0,
+                    b1,
+                    b2,
+                    b3,
                     cur_sB + static_cast<std::uint32_t>(row_base + (ch_swiz << 4))
                 );
-            }
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-                for (int pair = 0; pair < 4; ++pair) {
+                for (int mi = 0; mi < 2; ++mi) {
                     mma_mxfp8_e5m2_e4m3(
                         acc[mi][pair * 2 + 0][0],
                         acc[mi][pair * 2 + 0][1],
@@ -246,8 +246,8 @@ __global__ __launch_bounds__(256, 1) void mxfp8_dw_tma_splitk_g4_kernel(
                         a_reg[mi][1],
                         a_reg[mi][2],
                         a_reg[mi][3],
-                        b_reg[pair][0],
-                        b_reg[pair][2]
+                        b0,
+                        b2
                     );
                     mma_mxfp8_e5m2_e4m3(
                         acc[mi][pair * 2 + 1][0],
@@ -258,8 +258,8 @@ __global__ __launch_bounds__(256, 1) void mxfp8_dw_tma_splitk_g4_kernel(
                         a_reg[mi][1],
                         a_reg[mi][2],
                         a_reg[mi][3],
-                        b_reg[pair][1],
-                        b_reg[pair][3]
+                        b1,
+                        b3
                     );
                 }
             }

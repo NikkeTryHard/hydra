@@ -37,7 +37,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
     };
 
     __shared__ WorkSmem s_work;
-    __shared__ float s_bg[4U][16U][32U];
+    __shared__ float s_bg[16U][32U];
     __shared__ const __nv_bfloat16 *s_ptrs[5U], *s_ext_dh[2U], *s_ext_q[2U];
     __shared__ const float *s_ext_a[2U], *s_ext_dr[2U], *s_ext_c[2U];
     __shared__ float s_a[4U][static_cast<std::size_t>(kN)], s_r[4U][static_cast<std::size_t>(kN)];
@@ -58,9 +58,9 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
         });
         s_inv_scale = (a.next_fp8_e5m2 != nullptr) ? __ldg(a.next_d_inv_scale) : 0.0f;
     }
-    unroll_k<0, 16>([&](auto j_tag) {
-        s_bg[warp][j_tag.value][lane] = 0.0f;
-    });
+    for (int j = warp; j < 16; j += 4) {
+        s_bg[j][lane] = 0.0f;
+    }
     __syncthreads();
     pdl_wait();
 
@@ -113,7 +113,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
             dg,
             db
         );
-        store_bf16x16_evict_last(a.d_h_out + rc, dy_ar);
+        store_bf16x16_stream(a.d_h_out + rc, dy_ar);
         defer_compute_softmax_bwd<kN, kN>(dy_ar, s_work.src, s_a, s_ds, warp, lane);
 
         for (int k = 0; k < kTop; ++k) {
@@ -150,11 +150,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
                 const std::size_t st5 = static_cast<std::size_t>(row) * 5U + kTop;
                 const float ed_dr = __ldg(s_ext_dr[d] + st4);
                 c_sum += __ldg(s_ext_c[d] + st4);
-                defer_fma16_arr(
-                    load_bf16x16_evict_last(s_ext_dh[d] + rc),
-                    __ldg(s_ext_a[d] + st5),
-                    pf
-                );
+                defer_fma16_arr(load_bf16x16_stream(s_ext_dh[d] + rc), __ldg(s_ext_a[d] + st5), pf);
                 defer_fma8_arr(defer_ldg_bf16x8(s_ext_q[d] + col), ed_dr, pf);
                 defer_fma8_arr(defer_ldg_bf16x8(s_ext_q[d] + col + 8), ed_dr, pf + 8);
             });
@@ -172,7 +168,6 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
                 a.next_fp8_e5m2,
                 rc,
                 s_bg,
-                warp,
                 lane,
                 local_max
             );
@@ -198,7 +193,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
 
 template <int kN, int kDeferCnt>
 constexpr int exact_flush_min_blocks() noexcept {
-    return (kN + kDeferCnt <= 6) ? 3 : 2;
+    return (kN + kDeferCnt <= 7) ? 3 : 2;
 }
 
 template <int kN, int kDeferCnt, bool kOverwrite>
@@ -217,7 +212,7 @@ __global__ __launch_bounds__(
     };
 
     __shared__ WorkSmem s_work;
-    __shared__ float s_bg[4U][16U][32U];
+    __shared__ float s_bg[16U][32U];
     __shared__ const __nv_bfloat16 *s_ptrs[5U], *s_dh_ptrs[4U], *s_def_q[4U];
     __shared__ __nv_bfloat16* ds_ptrs[5U];
     __shared__ float s_a[4U][static_cast<std::size_t>(kN)], s_r[4U][static_cast<std::size_t>(kN)];
@@ -238,9 +233,9 @@ __global__ __launch_bounds__(
         });
         s_inv_scale = (a.next_fp8_e5m2 != nullptr) ? __ldg(a.next_d_inv_scale) : 0.0f;
     }
-    unroll_k<0, 16>([&](auto j_tag) {
-        s_bg[warp][j_tag.value][lane] = 0.0f;
-    });
+    for (int j = warp; j < 16; j += 4) {
+        s_bg[j][lane] = 0.0f;
+    }
     __syncthreads();
     pdl_wait();
 
@@ -274,7 +269,7 @@ __global__ __launch_bounds__(
 
         unroll_k<0, kDeferCnt>([&](auto d_tag) {
             constexpr int d = decltype(d_tag)::value;
-            const Bf16x16 dh_d = load_bf16x16_evict_last(s_dh_ptrs[d] + rc);
+            const Bf16x16 dh_d = load_bf16x16_stream(s_dh_ptrs[d] + rc);
             store_smem_bf16x8(s_work.src_dh[warp][kN + d], 0, lane, dh_d.lo);
             store_smem_bf16x8(s_work.src_dh[warp][kN + d], 4, lane, dh_d.hi);
         });
@@ -354,7 +349,6 @@ __global__ __launch_bounds__(
                     a.next_fp8_e5m2,
                     rc,
                     s_bg,
-                    warp,
                     lane,
                     local_max
                 );

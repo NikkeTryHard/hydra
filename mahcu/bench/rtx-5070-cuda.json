@@ -2135,6 +2135,101 @@
           "compute_sanitizer": "memcheck g4 6/6 + wave6 2/2 (0 errors), racecheck g4 6/6 + wave6 2/2 (0 hazards)"
         }
       }
+    },
+    "hydra3_v7_24m_fp8_g4_wave7a": {
+      "target_gpu": "Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition: sm_120a, 188 SMs, 128 MB L2, 96 GB GDDR7, CUDA 13.0.88)",
+      "local_verification_gpu": "NVIDIA GeForce RTX 5070 (sm_120a, 48 SMs, 48 MB L2, 12 GB GDDR7, CUDA 13.5)",
+      "changes": "Wave 7A G4 optimizations (mxfp8_dw_tma_splitk_g4_kernel register-saving pair/mi loop at REG:106 CUDA 13.0, equal greatest_pri aux_stream_ on is_g4 + greatest_pri main stream in cmd_bench/cmd_bc, mxfp8_gemm_tma_g4_kernel kHasBias/kFullM specializations + PDL, opt1a attn_out_proj + bias -> d_aux + direct G4 qkv_fwd + l=0 res_summaries[0] alias, streaming L2 eviction hints in v7_ln_g4.cu & v7_attnres_defer_g4, shared s_bg + 3 CTAs/SM flush<3,4,1>).",
+      "g4_prof_eager_b2048_nsys": {
+        "nvtx_wall_ms_per_mb": 31.14,
+        "dec_per_s": 65761,
+        "delta_vs_wave6_ms_per_mb": -0.65,
+        "gpu_busy_pct": 99.32,
+        "kernel_sum_ms_per_mb": 42.05,
+        "overlap_x": 1.360,
+        "stream_main_ms_per_mb": 33.13,
+        "stream_aux_ms_per_mb": 8.93,
+        "attnres_ln_ms_per_mb": 13.025,
+        "attnres_ln_delta_vs_wave6_ms_per_mb": -0.739,
+        "mxfp8_dw_ms_per_mb": 7.08,
+        "mxfp8_gemm_g4_ms_per_mb": 10.24
+      },
+      "g4_e2e_bench_rows": {
+        "protocol": "hydra3 bench --v7 --width 512 --depth 8 --heads 8 --ff 1408 --scorer edit --precision fp8 --generations 1 --epochs 1 (CUDA 13.0.88 on live G4)",
+        "2048_2048": {
+          "games": 2048,
+          "mb": 2048,
+          "decisions": 2181865,
+          "nonfinite_skips": 0,
+          "rollout_ms": 10981.11,
+          "learner_ms": 33916.19,
+          "total_ms": 44897.30,
+          "rollout_dec_per_s": 198693,
+          "learner_dec_per_s": 64331,
+          "e2e_dec_per_s": 48597,
+          "train_ws_mib": 7755.13,
+          "delta_vs_wave6_pct": 1.0
+        },
+        "4096_4096": {
+          "games": 4096,
+          "mb": 4096,
+          "decisions": 4342072,
+          "nonfinite_skips": 0,
+          "rollout_ms": 21775.06,
+          "learner_ms": 66670.14,
+          "total_ms": 88445.19,
+          "rollout_dec_per_s": 199406,
+          "learner_dec_per_s": 65128,
+          "e2e_dec_per_s": 49093,
+          "train_ws_mib": 15381.29,
+          "delta_vs_wave6_pct": 1.1
+        }
+      },
+      "rtx5070_non_regression": {
+        "precision": "fp8",
+        "games": 512,
+        "generations": 1,
+        "epochs": 1,
+        "minibatch": 512,
+        "decisions": 545636,
+        "nonfinite_skips": 0,
+        "rollout_ms": 7272.47,
+        "learner_ms": 23610.57,
+        "total_ms": 30883.04,
+        "rollout_dec_per_s": 75028,
+        "learner_dec_per_s": 23110,
+        "e2e_dec_per_s": 17668,
+        "train_ws_mib": 1855.75
+      },
+      "kernel_resource_usage_sm120a_wave7a": {
+        "cuda_13_0_g4": {
+          "mxfp8_dw_tma_splitk_g4_kernel": {"insts": 2, "reg": 106, "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_64x4": {"insts": 11, "reg": "121..141", "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_128x3": {"insts": 11, "reg": "136..156", "stack": 0, "shared_bytes": 1024},
+          "attnres_bwd_exact_defer_g4_kernel": {"insts": 5, "reg": "149..155", "stack": 0, "shared_bytes": "15740..24060"},
+          "attnres_bwd_exact_flush_g4_kernel": {"insts": 2, "reg": "155..160", "stack": 0, "shared_bytes": "15852..32804"}
+        },
+        "cuda_13_5_local": {
+          "mxfp8_dw_tma_splitk_g4_kernel": {"insts": 2, "reg": 119, "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_64x4": {"insts": 11, "reg": "126..150", "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_128x3": {"insts": 11, "reg": "140..162", "stack": 0, "shared_bytes": 1024},
+          "attnres_bwd_exact_defer_g4_kernel": {"insts": 5, "reg": "154..164", "stack": 0, "shared_bytes": "15740..24060"},
+          "attnres_bwd_exact_flush_g4_kernel": {"insts": 2, "reg": "162..168", "stack": 0, "shared_bytes": "15852..32804"}
+        }
+      },
+      "verification_gates": {
+        "local_cuda_13_5": {
+          "test_fast_ctest": "80/80 passed in 3.67s (all 10 *_zero_spill suites STACK:0, hydra3_code_hygiene passed)",
+          "warnings": "0 host and CUDA warnings (-Werror), lint-cpp OK, asan 47/47 passed",
+          "engine_parity": "PASS (7 checkpoints, 23 turns)",
+          "compute_sanitizer": "hydra3_gtest_g4_wave4 (4/4), wave5 (5/5), wave6 (2/2) default & HYDRA3_FORCE_G4=1 memcheck (0 errors) + racecheck (0 hazards)"
+        },
+        "live_g4_cuda_13_0": {
+          "zero_spill": "libhydra3_nn.a (10 patterns) and wave4/wave5/wave6 binaries STACK:0 (sm_120a)",
+          "gtest_and_parity": "g4 6/6, g4_wave3 4/4, g4_wave4 4/4, g4_wave5 5/5, g4_wave6 2/2, v7 6/6, v7_rl 13/13, parity --mode v7 PASS",
+          "compute_sanitizer": "wave4 (4/4), wave5 (5/5), wave6 (2/2), g4 (6/6) memcheck + racecheck + synccheck (0 errors, 0 hazards)"
+        }
+      }
     }
   }
 }

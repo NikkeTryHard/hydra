@@ -684,8 +684,15 @@ int cmd_bench(const std::vector<std::string>& args) {
     hydra3::GraphedMinibatchTrainer mb_trainer(cfg, minibatch, cand_cap, use_fp8);
 
     cudaStream_t train_stream = nullptr;
+    int least_pri = 0;
+    int greatest_pri = 0;
     hydra3::cuda_check(
-        cudaStreamCreateWithFlags(&train_stream, cudaStreamNonBlocking),
+        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+        "bench stream priority range"
+    );
+    (void)least_pri;
+    hydra3::cuda_check(
+        cudaStreamCreateWithPriority(&train_stream, cudaStreamNonBlocking, greatest_pri),
         "bench stream"
     );
     auto stream_cleanup = [&] noexcept {

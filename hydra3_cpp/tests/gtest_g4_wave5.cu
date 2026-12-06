@@ -434,4 +434,84 @@ TEST(G4Wave5, G1GateProjDwG4SinglePassParity) {
     }
 }
 
+TEST(G4Wave5, Mxfp8GemmG4FullMSpecAndPdlParity) {
+    if (!sm120a_ffn_fused_available()) {
+        GTEST_SKIP() << "sm_120a TMA GEMM requires Blackwell sm_120";
+    }
+    constexpr int kM = 256, kN = 256, kK = 256;
+    constexpr float kSa = 0.25f, kSb = 0.5f, kInvS = 2.0f;
+    CublasLtContext ctx(32U * 1024U * 1024U, true);
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "fullm stream");
+    std::mt19937_64 rng(0x5A05ULL);
+
+    const auto [a4_q, a4_f] = make_fp8<__nv_fp8_e4m3>(rng, kM, kK, kSa);
+    const auto [a5_q, a5_f] = make_fp8<__nv_fp8_e5m2>(rng, kM, kK, kSa);
+    const auto [w_q, w_f] = make_fp8<__nv_fp8_e4m3>(rng, kN, kK, kSb);
+    const auto [b_bf, b_f] = make_bf16(rng, static_cast<sz>(kN), -0.5f, 0.5f);
+    Buf<u8> d_a4(a4_q), d_a5(a5_q), d_w(w_q), d_fp8(static_cast<sz>(kM) * kN);
+    Buf<Bf16> d_b(b_bf), d_bf_out(static_cast<sz>(kM) * kN), d_cb(static_cast<sz>(kM) * kN);
+    Buf<float> d_sa(vf{kSa}), d_sb(vf{kSb}), d_invs(vf{kInvS});
+    Buf<u32> d_am(1U);
+
+    // 1. E4M3 -> BF16 with bias == nullptr (kFullM=true, kHasBias=false)
+    const vf ref_nb = matmul_ref_nt(a4_f, w_f, kM, kN, kK);
+    launch_mxfp8_gemm_g4(
+        {d_a4, d_w, d_sa, d_sb, nullptr, d_bf_out, nullptr, nullptr, kM, kN, kK, false, false},
+        stream
+    );
+    const GemmKey
+        k_nb{kM, kN, kK, GemmDtype::FP8_E4M3_BF16, false, true, GemmEpilogue::Default, false};
+    ctx.prepare(k_nb, stream);
+    ctx.gemm_fp8(k_nb, d_a4, d_w, d_cb, d_sa, d_sb, nullptr, stream);
+    cuda_check(cudaStreamSynchronize(stream), "fullm bf16 nb");
+    check_vec(bf16_to_f32(d_bf_out.get()), ref_nb, 0.9999, 2e-2, "fullm_bf16_nb_ref");
+    check_vec(
+        bf16_to_f32(d_bf_out.get()),
+        bf16_to_f32(d_cb.get()),
+        0.99999,
+        5e-3,
+        "fullm_bf16_nb_cb"
+    );
+
+    // 2. E4M3 -> BF16 with bias != nullptr (kFullM=true, kHasBias=true)
+    const vf ref_wb = matmul_ref_nt(a4_f, w_f, kM, kN, kK, &b_f);
+    launch_mxfp8_gemm_g4(
+        {d_a4, d_w, d_sa, d_sb, d_b, d_bf_out, nullptr, nullptr, kM, kN, kK, false, false},
+        stream
+    );
+    const GemmKey
+        k_wb{kM, kN, kK, GemmDtype::FP8_E4M3_BF16, false, true, GemmEpilogue::Bias, false};
+    ctx.prepare(k_wb, stream);
+    ctx.gemm_fp8(k_wb, d_a4, d_w, d_cb, d_sa, d_sb, d_b, stream);
+    cuda_check(cudaStreamSynchronize(stream), "fullm bf16 wb");
+    check_vec(bf16_to_f32(d_bf_out.get()), ref_wb, 0.9999, 2e-2, "fullm_bf16_wb_ref");
+    check_vec(
+        bf16_to_f32(d_bf_out.get()),
+        bf16_to_f32(d_cb.get()),
+        0.99999,
+        5e-3,
+        "fullm_bf16_wb_cb"
+    );
+
+    // 3. E4M3 -> E4M3 with bias != nullptr (kFullM=true, kHasBias=true, kFp8Out=true)
+    d_am.a.zero_async(stream);
+    launch_mxfp8_gemm_g4(
+        {d_a4, d_w, d_sa, d_sb, d_b, d_fp8, d_invs, d_am, kM, kN, kK, false, true},
+        stream
+    );
+    cuda_check(cudaStreamSynchronize(stream), "fullm fp8 wb");
+    check_vec(decode_e4m3(d_fp8.get(), kInvS), ref_wb, 0.995, 8e-2, "fullm_fp8_wb_ref");
+
+    // 4. E5M2 -> BF16 with bias == nullptr (kFullM=true, kAIsE5M2=true, kHasBias=false)
+    const vf ref_dx = matmul_ref_nt(a5_f, w_f, kM, kN, kK);
+    launch_mxfp8_gemm_g4(
+        {d_a5, d_w, d_sa, d_sb, nullptr, d_bf_out, nullptr, nullptr, kM, kN, kK, true, false},
+        stream
+    );
+    cuda_check(cudaStreamSynchronize(stream), "fullm dx");
+    check_vec(bf16_to_f32(d_bf_out.get()), ref_dx, 0.9999, 2e-2, "fullm_dx_ref");
+    cuda_check(cudaStreamDestroy(stream), "fullm destroy");
+}
+
 }  // namespace

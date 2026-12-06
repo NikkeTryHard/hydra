@@ -503,7 +503,7 @@ void backward_bf16_encoder(
                 if (cfg.gated_attn) {
                     kernels::launch_g1_gate_proj_dw_bf16(
                         ws.attn_gate_dz + gate_off,
-                        ws.x_in_blk[lu] + row_off,
+                        (l == 0) ? (ws.res_summaries[0] + row_off) : (ws.x_in_blk[lu] + row_off),
                         optim.grad(params, b.attn_gate_w),
                         bs_ch,
                         W,
