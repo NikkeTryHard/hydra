@@ -22,6 +22,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/config.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/io_corpus.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
@@ -757,9 +758,9 @@ int cmd_bc(const std::vector<std::string>& args) {
         cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
         "bc stream priority range"
     );
-    (void)least_pri;
+    const int train_pri = hydra3::main_train_stream_priority(least_pri, greatest_pri);
     hydra3::cuda_check(
-        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest_pri),
+        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, train_pri),
         "bc stream"
     );
     auto cleanup_stream = [&] noexcept {

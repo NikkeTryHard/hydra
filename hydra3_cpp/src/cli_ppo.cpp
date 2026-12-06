@@ -723,10 +723,10 @@ cudaStream_t create_high_priority_stream() {
         cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
         "ppo train stream priority range"
     );
-    (void)least_pri;
+    const int train_pri = hydra3::main_train_stream_priority(least_pri, greatest_pri);
     cudaStream_t stream = nullptr;
     hydra3::cuda_check(
-        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest_pri),
+        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, train_pri),
         "ppo train stream"
     );
     return stream;

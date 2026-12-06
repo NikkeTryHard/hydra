@@ -201,6 +201,10 @@ __device__ __forceinline__ void store_bf16x16_evict_last(__nv_bfloat16* ptr, con
 #endif
 }
 
+__device__ __forceinline__ void store_fp8x16_evict_last(std::uint8_t* dst, uint2 lo, uint2 hi) {
+    __stwb(reinterpret_cast<uint4*>(dst), make_uint4(lo.x, lo.y, hi.x, hi.y));
+}
+
 __device__ __forceinline__ uint2 pack_fp8x8_e4m3(
     float inv_scale,
     float a0,
@@ -427,7 +431,7 @@ __device__ __forceinline__ void emit_ln_8_vecs(
     }
 }
 
-template <bool kFp8Out>
+template <bool kFp8Out, bool kCacheFp8 = false>
 __device__ __forceinline__ void emit_ln_16_vecs(
     float x0,
     float x1,
@@ -506,7 +510,11 @@ __device__ __forceinline__ void emit_ln_16_vecs(
         );
         const uint2 p_hi = pack_fp8x8_e4m3(inv_scale, y0, y1, y2, y3, y4, y5, y6, y7);
         local_max = fmaxf(local_max, max_abs8(y0, y1, y2, y3, y4, y5, y6, y7));
-        store_fp8x16_stream(fp8_dst, p_lo, p_hi);
+        if constexpr (kCacheFp8) {
+            store_fp8x16_evict_last(fp8_dst, p_lo, p_hi);
+        } else {
+            store_fp8x16_stream(fp8_dst, p_lo, p_hi);
+        }
     } else {
         Bf16x16 out;
         out.lo.v0 = __floats2bfloat162_rn(y0, y1);

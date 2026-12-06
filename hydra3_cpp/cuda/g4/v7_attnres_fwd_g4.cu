@@ -38,10 +38,6 @@ struct FwdSrcSmem<0> {
     std::uint32_t dummy;
 };
 
-__device__ __forceinline__ void store_fp8x16_evict_last(std::uint8_t* dst, uint2 lo, uint2 hi) {
-    __stwb(reinterpret_cast<uint4*>(dst), make_uint4(lo.x, lo.y, hi.x, hi.y));
-}
-
 template <int kBase>
 __device__ __forceinline__ void bf16x8_to_f16(const Bf16x8& vec, F16& r) {
     const float2 f0 = __bfloat1622float2(vec.v0), f1 = __bfloat1622float2(vec.v1);
@@ -80,7 +76,21 @@ __device__ __forceinline__ void round_bf16_f16(F16& r, __nv_bfloat16* opt_out) {
     b.lo = round_f8_to_bf16x8(r.v[0], r.v[1], r.v[2], r.v[3], r.v[4], r.v[5], r.v[6], r.v[7]);
     b.hi = round_f8_to_bf16x8(r.v[8], r.v[9], r.v[10], r.v[11], r.v[12], r.v[13], r.v[14], r.v[15]);
     if (opt_out != nullptr) {
-        store_bf16x16_stream(opt_out, b);
+        store_bf16x16_evict_last(opt_out, b);
+    }
+}
+
+template <bool kL2Cache>
+__device__ __forceinline__ Bf16x16 load_ar_bf16(const __nv_bfloat16* p) {
+    return kL2Cache ? load_bf16x16_evict_last(p) : load_bf16x16_stream(p);
+}
+
+template <bool kL2Cache>
+__device__ __forceinline__ void store_ar_bf16(__nv_bfloat16* p, const Bf16x16& v) {
+    if constexpr (kL2Cache) {
+        store_bf16x16_evict_last(p, v);
+    } else {
+        store_bf16x16_stream(p, v);
     }
 }
 
@@ -115,20 +125,21 @@ __device__ __forceinline__ Bf16x8 compute_delta_bf16x8_vals(
     };
 }
 
+template <bool kL2Cache>
 __device__ __forceinline__ Bf16x16
 compute_delta_lane_w512_g4(const AttnResDeltaFwdLnG4Params& a, std::size_t row_col, int col) {
     const float xi_sign = (a.x_in != nullptr) ? ((a.x_mid != nullptr) ? -1.0f : 1.0f) : 0.0f;
-    const Bf16x16 xi = (a.x_in != nullptr) ? load_bf16x16_stream(a.x_in + row_col) : Bf16x16{};
-    const Bf16x16 xm = (a.x_mid != nullptr) ? load_bf16x16_stream(a.x_mid + row_col) : Bf16x16{};
-    Bf16x16 ff = load_bf16x16_stream(a.ff2_out + row_col);
+    const Bf16x16 xi = (a.x_in != nullptr) ? load_ar_bf16<kL2Cache>(a.x_in + row_col) : Bf16x16{};
+    const Bf16x16 xm = (a.x_mid != nullptr) ? load_ar_bf16<kL2Cache>(a.x_mid + row_col) : Bf16x16{};
+    Bf16x16 ff = load_ar_bf16<kL2Cache>(a.ff2_out + row_col);
     const Bf16x16 pin =
-        (a.partial_in != nullptr) ? load_bf16x16_stream(a.partial_in + row_col) : Bf16x16{};
+        (a.partial_in != nullptr) ? load_ar_bf16<kL2Cache>(a.partial_in + row_col) : Bf16x16{};
     const Bf16x8 b0 = (a.ff2_bias != nullptr) ? ldg_bf16x8(a.ff2_bias + col) : Bf16x8{};
     const Bf16x8 b1 = (a.ff2_bias != nullptr) ? ldg_bf16x8(a.ff2_bias + col + 8) : Bf16x8{};
     ff.lo = compute_delta_bf16x8_vals(xi.lo, xm.lo, ff.lo, pin.lo, xi_sign, b0);
     ff.hi = compute_delta_bf16x8_vals(xi.hi, xm.hi, ff.hi, pin.hi, xi_sign, b1);
     if (a.delta_dst != nullptr) {
-        store_bf16x16_stream(a.delta_dst + row_col, ff);
+        store_ar_bf16<kL2Cache>(a.delta_dst + row_col, ff);
     }
     return ff;
 }
@@ -238,7 +249,7 @@ constexpr int attnres_fwd_min_blocks(int kN, bool kFp8Out, bool kEmitG1Gate) noe
     return (kN >= 4 && kFp8Out && !kEmitG1Gate) ? 5 : 6;
 }
 
-template <int kN, bool kFp8Out, bool kEmitG1Gate>
+template <int kN, bool kFp8Out, bool kEmitG1Gate, bool kL2Cache>
 __global__ __launch_bounds__(
     128,
     attnres_fwd_min_blocks(kN, kFp8Out, kEmitG1Gate)
@@ -285,7 +296,7 @@ __global__ __launch_bounds__(
             static_cast<std::size_t>(row) * static_cast<std::size_t>(kWidth) +
             static_cast<std::size_t>(col);
 
-        const Bf16x16 d_v = compute_delta_lane_w512_g4(a, row_col, col);
+        const Bf16x16 d_v = compute_delta_lane_w512_g4<kL2Cache>(a, row_col, col);
         F16 r{};
 
         if constexpr (kN == 1) {
@@ -319,12 +330,12 @@ __global__ __launch_bounds__(
                 }
             };
 
-            const Bf16x16 v_reg0 = load_bf16x16_stream(a.sources.ptr[0] + row_col);
+            const Bf16x16 v_reg0 = load_ar_bf16<kL2Cache>(a.sources.ptr[0] + row_col);
             eval_src(0, v_reg0);
             if constexpr (kN >= 3) {
 #pragma unroll 1
                 for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
-                    const Bf16x16 vk = load_bf16x16_stream(s_ptrs[k_idx] + row_col);
+                    const Bf16x16 vk = load_ar_bf16<kL2Cache>(s_ptrs[k_idx] + row_col);
                     store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 0, lane, vk.lo);
                     store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 4, lane, vk.hi);
                     eval_src(k_idx, vk);
@@ -442,11 +453,31 @@ inline void dispatch_sources(int n, Fn&& fn) {
 
 template <int kN>
 void reg_fwd_g4_carveout() noexcept {
-    const void* fns[4] = {
-        reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, false>),
-        reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, true>),
-        reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, false>),
-        reinterpret_cast<const void*>(block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, true>)
+    const void* fns[8] = {
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, false, false>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, false, true>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, true, false>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, false, true, true>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, false, false>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, false, true>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, true, false>
+        ),
+        reinterpret_cast<const void*>(
+            block_attnres_delta_fwd_ln_w512_g4_kernel<kN, true, true, true>
+        )
     };
     for (const void* fn : fns) {
         set_preferred_smem_carveout(fn, (kN >= 3) ? 100 : 25);
@@ -503,19 +534,23 @@ bool launch_block_attnres_delta_fwd_ln_w512_g4(
     }
 
     ensure_fwd_g4_carveout(stream);
-    const int rpw = (p.rows >= 19968) ? 2 : 1;
+    const int rpw = (p.rows >= 9984) ? 2 : 1;
+    const bool l2_cache = (p.rows <= 9984);
     const unsigned int rows_per_cta = static_cast<unsigned int>(4 * rpw);
     const unsigned int blocks =
         (static_cast<unsigned int>(p.rows) + rows_per_cta - 1U) / rows_per_cta;
     cudaError_t err = cudaSuccess;
     dispatch_bool(fp8_out, [&](auto fp8_tag) {
         dispatch_bool(want_g1, [&](auto g1_tag) {
-            dispatch_sources(p.num_sources, [&](auto n_tag) {
-                auto* fn = block_attnres_delta_fwd_ln_w512_g4_kernel<
-                    n_tag.value,
-                    fp8_tag.value,
-                    g1_tag.value>;
-                err = launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p, rpw);
+            dispatch_bool(l2_cache, [&](auto l2_tag) {
+                dispatch_sources(p.num_sources, [&](auto n_tag) {
+                    auto* fn = block_attnres_delta_fwd_ln_w512_g4_kernel<
+                        n_tag.value,
+                        fp8_tag.value,
+                        g1_tag.value,
+                        l2_tag.value>;
+                    err = launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p, rpw);
+                });
             });
         });
     });

@@ -31,6 +31,7 @@ struct ScorerEditBwdG4Params {
     std::uint32_t* d_dtile_amax_cur = nullptr;
     int batch = 0;
     bool is_edit = true;
+    bool fp8_only_dtile = false;
 };
 
 bool launch_fused_desc_edit_bwd_bf16_w512_g4(const ScorerEditBwdG4Params& p, cudaStream_t stream);

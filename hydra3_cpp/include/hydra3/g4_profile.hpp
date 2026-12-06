@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -82,5 +83,14 @@ struct DeviceProfile {
 }
 
 [[nodiscard]] const DeviceProfile& query_device_profile() noexcept;
+
+/// Returns the main training stream priority: on G4 (`is_g4`), yields one step
+/// below `greatest_pri` so `aux_stream_` weight-gradient kernels break SMEM starvation.
+[[nodiscard]] inline int main_train_stream_priority(int least_pri, int greatest_pri) noexcept {
+    if (!query_device_profile().is_g4) {
+        return greatest_pri;
+    }
+    return std::min(least_pri, greatest_pri + 1);
+}
 
 }  // namespace hydra3

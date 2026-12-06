@@ -311,38 +311,70 @@ __device__ __forceinline__ void mxfp8_ffn_fwd_g4_body(
             if (t + 1 == t1) {
                 detail::pdl_trigger();
             }
-
+            if constexpr (kSavePreI8) {
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
+                for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
-                    const bool valid = kFullM || (gr < p.m);
-                    const std::size_t off =
-                        static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
-                        static_cast<std::size_t>(n_col + warp_n + q_id * 16);
-                    std::uint16_t fp8_p[8], i8_p[8];
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
+                        const bool valid = kFullM || (gr < p.m);
+                        const std::size_t off =
+                            static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
+                            static_cast<std::size_t>(n_col + warp_n + q_id * 16);
+                        float p0[8], p1[8];
+                        std::uint32_t th_u[8];
+                        std::uint16_t i8_p[8];
 #pragma unroll
-                    for (int ni = 0; ni < 8; ++ni) {
-                        const float p0 = acc[mi][ni][sub * 2 + 0] * alpha + b_lo[ni];
-                        const float p1 = acc[mi][ni][sub * 2 + 1] * alpha + b_hi[ni];
-                        if constexpr (kSavePreI8) {
-                            i8_p[ni] = detail::quant_pre_gelu_i8x2(p0, p1);
+                        for (int ni = 0; ni < 8; ++ni) {
+                            p0[ni] = acc[mi][ni][sub * 2 + 0] * alpha + b_lo[ni];
+                            p1[ni] = acc[mi][ni][sub * 2 + 1] * alpha + b_hi[ni];
+                            i8_p[ni] = detail::quant_pre_gelu_i8x2(p0[ni], p1[ni]);
+                            th_u[ni] = detail::fast_gelu_tanh_bf16x2(p0[ni], p1[ni]);
                         }
-                        const float2 y = detail::fast_gelu_pair_bf16x2(p0, p1);
-                        if (valid) {
-                            local_max = fmaxf(local_max, fmaxf(fabsf(y.x), fabsf(y.y)));
-                        }
-                        fp8_p[ni] = detail::f32x2_to_e4m3x2(y.x * inv_s, y.y * inv_s);
-                    }
-                    const uint4 out_v = detail::pack_64b_row_quad(fp8_p, q_id);
-                    if (valid) {
-                        st_global_cg_u4(p.out_fp8 + off, out_v);
-                    }
-                    if constexpr (kSavePreI8) {
                         const uint4 i8_v = detail::pack_64b_row_quad(i8_p, q_id);
                         if (valid) {
                             __stcs(reinterpret_cast<uint4*>(p.pre_i8_out + off), i8_v);
+                        }
+                        std::uint16_t fp8_p[8];
+#pragma unroll
+                        for (int ni = 0; ni < 8; ++ni) {
+                            const float2 y =
+                                detail::fast_gelu_finish_bf16x2(p0[ni], p1[ni], th_u[ni]);
+                            if (valid) {
+                                local_max = fmaxf(local_max, fmaxf(fabsf(y.x), fabsf(y.y)));
+                            }
+                            fp8_p[ni] = detail::f32x2_to_e4m3x2(y.x * inv_s, y.y * inv_s);
+                        }
+                        const uint4 out_v = detail::pack_64b_row_quad(fp8_p, q_id);
+                        if (valid) {
+                            st_global_cg_u4(p.out_fp8 + off, out_v);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
+                        const bool valid = kFullM || (gr < p.m);
+                        const std::size_t off =
+                            static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
+                            static_cast<std::size_t>(n_col + warp_n + q_id * 16);
+                        std::uint16_t fp8_p[8];
+#pragma unroll
+                        for (int ni = 0; ni < 8; ++ni) {
+                            const float p0 = acc[mi][ni][sub * 2 + 0] * alpha + b_lo[ni];
+                            const float p1 = acc[mi][ni][sub * 2 + 1] * alpha + b_hi[ni];
+                            const float2 y = detail::fast_gelu_pair_bf16x2(p0, p1);
+                            if (valid) {
+                                local_max = fmaxf(local_max, fmaxf(fabsf(y.x), fabsf(y.y)));
+                            }
+                            fp8_p[ni] = detail::f32x2_to_e4m3x2(y.x * inv_s, y.y * inv_s);
+                        }
+                        const uint4 out_v = detail::pack_64b_row_quad(fp8_p, q_id);
+                        if (valid) {
+                            st_global_cg_u4(p.out_fp8 + off, out_v);
                         }
                     }
                 }

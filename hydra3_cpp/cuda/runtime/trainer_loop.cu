@@ -328,9 +328,9 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
         cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
         "GraphedMinibatchTrainer stream priority range"
     );
-    (void)least_pri;
+    const int train_pri = main_train_stream_priority(least_pri, greatest_pri);
     cuda_check(
-        cudaStreamCreateWithPriority(&own_stream_, cudaStreamNonBlocking, greatest_pri),
+        cudaStreamCreateWithPriority(&own_stream_, cudaStreamNonBlocking, train_pri),
         "GraphedMinibatchTrainer stream create"
     );
 }

@@ -32,7 +32,6 @@ using i8 = std::int8_t;
 using u32 = std::uint32_t;
 using sz = std::size_t;
 using vf = std::vector<float>;
-using vd = std::vector<double>;
 using vbf = std::vector<Bf16>;
 
 void cpy(void* d, const void* s, sz nb, cudaMemcpyKind k) {
@@ -156,12 +155,10 @@ double chk(const G& got, const R& ref, std::array<double, 4> t, const char* tg) 
 }
 
 void fill_tok_desc(vf& tok, std::vector<i8>& ds, int B, u32 tot) {
-    for (int b = 0; b < B; ++b) {
-        for (int f = 0; f < kTileFaces; ++f) {
-            const sz tb = (sz(b) * sz(kTokenCount) + sz(f)) * sz(kTokenWidth);
-            tok[tb] = static_cast<float>((b + f) % 5);
-            tok[tb + 1U] = static_cast<float>((b + f) & 1);
-        }
+    for (int bf = 0; bf < B * kTileFaces; ++bf) {
+        const sz tb = sz(bf) * sz(kTokenWidth);
+        tok[tb] = static_cast<float>((bf / kTileFaces + bf % kTileFaces) % 5);
+        tok[tb + 1U] = static_cast<float>((bf / kTileFaces + bf % kTileFaces) & 1);
     }
     auto c = [](u32 v) {
         return static_cast<i8>(v);
@@ -211,9 +208,8 @@ struct SynthBatch {
             htg[sz(b)] = 1.5f - static_cast<float>(b & 3);
             hol[sz(b)] = -1.2f - 0.1f * static_cast<float>(b & 3);
             hov[sz(b)] = 0.25f - 0.15f * static_cast<float>(b & 3);
-            for (int k = 0; k < kLc; ++k) {
-                han[sz(b * kLc + k)] = __float2half_rn(static_cast<float>((k ? 0.0 : 3.0) - lse));
-            }
+            std::fill_n(&han[sz(b * kLc)], kLc, __float2half_rn(static_cast<float>(-lse)));
+            han[sz(b * kLc)] = __float2half_rn(static_cast<float>(3.0 - lse));
         }
         tf.put(htf);
         tb.put(BfPair(htf).h);
@@ -254,7 +250,7 @@ TEST(G4Wave3, AttnBwdFp8G1G4Parity) {
     Buf<u32> am(1U);
     double pr[kS][kS], ds[kS][kS];
     for (const bool gt : {false, true}) {
-        vd r_dq(qdq.size()), r_db(3U * kW), r_dz(gate.size()), r_bg(kH);
+        std::vector<double> r_dq(qdq.size()), r_db(3U * kW), r_dz(gate.size()), r_bg(kH);
         for (sz b = 0U; b < kB; ++b) {
             for (sz h = 0U; h < kH; ++h) {
                 const sz qb = b * kS * 3U * kW + h * kD, ob = b * kS * kW + h * kD;
@@ -366,12 +362,10 @@ TEST(G4Wave3, ScorerEditBwdW512G4Parity) {
         Buf<float> f_to(tn);
         Buf<u8> d_f8(std::vector<u8>(tn, 0x3CU));
         zero_all(sg, rsg, d_am, f_st, f_gl);
-        const ScorerEditBwdG4Params p{
-            d_ds,         d_of,         d_lc, tk.b, ti.b,         wc.b.opt(ed),
-            wr.b.opt(ed), be.b.opt(ed), dp.b, dh.b, dl.b.opt(ed), d_to,
-            d_st,         d_gl,         sh,   d_aw, d_f8.opt(ed), d_is.opt(ed),
-            d_am.opt(ed), kB,           ed
-        };
+        ScorerEditBwdG4Params p{d_ds,         d_of,         d_lc, tk.b, ti.b,         wc.b.opt(ed),
+                                wr.b.opt(ed), be.b.opt(ed), dp.b, dh.b, dl.b.opt(ed), d_to,
+                                d_st,         d_gl,         sh,   d_aw, d_f8.opt(ed), d_is.opt(ed),
+                                d_am.opt(ed), kB,           ed};
         ASSERT_TRUE(launch_fused_desc_edit_bwd_bf16_w512_g4(p, nullptr)) << "ed=" << ed;
         launch_fused_desc_edit_bwd_fp32(
             d_ds,
@@ -396,8 +390,10 @@ TEST(G4Wave3, ScorerEditBwdW512G4Parity) {
         );
         cuda_check(cudaDeviceSynchronize(), "scorer_bwd_g4");
         vbf gt = d_to.get(), gs = d_st.get(), gg = d_gl.get(), gtu;
-        vf rt = f_to.get(), rs = f_st.get(), rg = f_gl.get(), sgv = sg.get(), rsgv = rsg.get(), rtu;
+        vf rt = f_to.get(), rs = f_st.get(), rg = f_gl.get(), sgv_full = sg.get(), sgv = sgv_full,
+           rsgv = rsg.get(), rtu;
         const std::vector<u8> gf8 = d_f8.get();
+        const u32 am_u32 = d_am.get()[0U];
         for (int b = 0; b < kB; ++b) {
             const bool msk = (lcr[sz(b)] == 0U), zr = msk || (b == 19);
             const sz tbo = sz(b) * tr, sbo = sz(b) * sz(kS * kW), gbo = sz(b) * sz(kW);
@@ -423,25 +419,37 @@ TEST(G4Wave3, ScorerEditBwdW512G4Parity) {
         if (ed) {
             const double rm =
                 chk(dq_fp8<__nv_fp8_e5m2>(gf8, kSF8), rt, {0.995, 0.12, 0.0, 0.1}, "f8");
-            const double amv = static_cast<double>(std::bit_cast<float>(d_am.get()[0U]));
+            const double amv = static_cast<double>(std::bit_cast<float>(am_u32));
             EXPECT_NEAR(amv, rm, 2e-2 * rm + 2e-2);
+            zero_all(sg, d_am);
+            d_to.put(vbf(tn, pois));
+            d_st.put(vbf(sz(kB * kS * kW), pois));
+            d_gl.put(vbf(sz(kB * kW), pois));
+            d_f8.put(std::vector<u8>(tn, 0x3CU));
+            p.fp8_only_dtile = true;
+            ASSERT_TRUE(launch_fused_desc_edit_bwd_bf16_w512_g4(p, nullptr));
+            cuda_check(cudaDeviceSynchronize(), "scorer_bwd_g4 fp8_only");
+            EXPECT_EQ(d_f8.get(), gf8);
+            EXPECT_EQ(d_st.get(), gs);
+            EXPECT_EQ(d_gl.get(), gg);
+            EXPECT_EQ(d_am.get()[0U], am_u32);
+            chk(sg.get(), sgv_full, {0.999999, 1e-5, 1e-4, 1.0}, "fp8o_sg");
         }
     }
 }
 
 TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
-    constexpr int kLb = 8;
-    constexpr sz kLu = static_cast<sz>(kLb);
+    constexpr sz kLu = 8U;
     const std::vector<u8> lca{1U, 4U, 6U, 8U, 3U, 5U, 7U, 2U}, cha{0U, 1U, 2U, 3U, 1U, 4U, 5U, 0U};
     std::vector<u32> ofa(kLu);
     u32 tota = 0U;
     std::mt19937_64 rng(0x3C03ULL);
     std::vector<__half> anca;
-    for (int b = 0; b < kLb; ++b) {
-        ofa[sz(b)] = tota;
-        tota += lca[sz(b)];
-        const double lse = std::log(std::exp(3.0) + static_cast<double>(lca[sz(b)] - 1U));
-        for (u32 k = 0U; k < lca[sz(b)]; ++k) {
+    for (sz b = 0U; b < kLu; ++b) {
+        ofa[b] = tota;
+        tota += lca[b];
+        const double lse = std::log(std::exp(3.0) + static_cast<double>(lca[b] - 1U));
+        for (u32 k = 0U; k < lca[b]; ++k) {
             anca.push_back(__float2half_rn(static_cast<float>((k ? 0.0 : 3.0) - lse)));
         }
     }
@@ -457,7 +465,7 @@ TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
     auto run_l = [&](float vc, const float* dp, float* dlo, float* mo, float* eo) {
         auto* fn = launch_ppo_or_bc_loss_bwd;
         call_fn(fn, {lg,      vl,      of,    lc,    ch,   tg,   ol,    ov,      dlo, ddv,   mo,
-                     ar,      kLb,     nt,    false, 0.2f, 0.5f, 0.01f, nullptr, 4,   12.0f, ad,
+                     ar,      8,       nt,    false, 0.2f, 0.5f, 0.01f, nullptr, 4,   12.0f, ad,
                      nullptr, nullptr, false, false, an,   vc,   eo,    dp,      0U});
     };
     std::array<float, 3> kCf{0.05f, 0.01f, 0.0f}, tl{};
@@ -470,10 +478,9 @@ TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
         cuda_check(cudaDeviceSynchronize(), "dyn_kl");
         const vf gv = dlv.get(), gd = dld.get(), m0 = mv.get(), m1 = md.get(), e0 = ev.get(),
                  e1 = ed.get();
+        EXPECT_TRUE(m1 == m0 && e1 == e0);
         for (sz j = 0U; j < gd.size(); ++j) {
             EXPECT_FLOAT_EQ(gd[j], gv[j]);
-            EXPECT_FLOAT_EQ(j < kMs ? m1[j] : 0.0f, j < kMs ? m0[j] : 0.0f);
-            EXPECT_FLOAT_EQ(j < kKs ? e1[j] : 0.0f, j < kKs ? e0[j] : 0.0f);
             mdg = (i == 2U) ? std::max(mdg, std::fabs(static_cast<double>(g05[j] - gd[j]))) : mdg;
         }
         tl[i] = m1[slot_idx(LossMetricSlot::TotalLoss)];
@@ -517,8 +524,6 @@ TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
     const PpoConfig bp{0.2f, 0.5f, 0.0f, true, true};
     cpy(fsc.freeze_flag, &frz, 4U, cudaMemcpyHostToDevice);
     const auto sb0 = call_m(mb, ep, {params, ao, tr, sb.arch, pm, 16, bp, opt, nullptr, hl, false});
-    frz = 0U;
-    cpy(fsc.freeze_flag, &frz, 4U, cudaMemcpyHostToDevice);
     cpy(&hc1, fsc.hist_cursor, 4U, cudaMemcpyDeviceToHost);
     cpy(sc1.data(), fsc.scale, sc1.size() * 4U, cudaMemcpyDeviceToHost);
     EXPECT_TRUE(sb0.opt_step == 1U && optim.download_step() == 3U && hc1 == hc0 && sc1 == sc0);
@@ -528,67 +533,55 @@ TEST(G4Wave3, PingPongEncoderBackwardFiniteAndParity) {
     const ModelConfig cfg{512, 4, 8, 1408, ScorerKind::Edit, 4, true, true};
     std::mt19937_64 rng(0x3C04ULL);
     constexpr int kB = 16, kLc = 8, kN = kB * kLc, kCap = 256;
-    const SynthBatch sb(rng, kB, kLc, false);
-    PolicyParams params(cfg);
-    init_policy_seeded(params, 0x3C44ULL);
+    const SynthBatch s(rng, kB, kLc, false);
+    PolicyParams p(cfg);
+    init_policy_seeded(p, 0x3C44ULL);
     const vf qi = make_rand(rng, sz((cfg.depth + 1) * cfg.width), -0.02f, 0.02f);
-    cpy(params.fp32(params.ids().attn_res_q), qi.data(), qi.size() * 4U, cudaMemcpyHostToDevice);
-    params.sync_bf16_and_derived();
-    params.sync_fp32_derived();
-    PolicyOptimState optim(params);
-    PolicyTrainWorkspace ws(cfg, kB, kCap, true, true);
+    cpy(p.fp32(p.ids().attn_res_q), qi.data(), qi.size() * 4U, cudaMemcpyHostToDevice);
+    p.sync_bf16_and_derived();
+    p.sync_fp32_derived();
+    PolicyOptimState o(p);
+    PolicyTrainWorkspace w(cfg, kB, kCap, true, true);
     PolicyTrainer tr(32U * 1024U * 1024U, true);
     tr.prepare_bf16(cfg, kB, kN, nullptr, false);
     const PpoConfig ppo{0.2f, 0.5f, 0.01f};
     auto fb = &PolicyTrainer::forward_backward_bf16;
     auto run_bf = [&](bool zg) {
-        call_m(tr, fb, {params,  optim,   ws,      sb.tb,   sb.desc, sb.off, sb.lc,
-                        sb.ch,   sb.tgt,  sb.olp,  sb.ov,   kB,      kN,     ppo,
-                        nullptr, nullptr, nullptr, nullptr, zg,      nullptr});
+        call_m(tr, fb, {p,    o,  w,  s.tb, s.desc,  s.off,   s.lc,    s.ch,    s.tgt, s.olp,
+                        s.ov, kB, kN, ppo,  nullptr, nullptr, nullptr, nullptr, zg,    nullptr});
     };
     auto get_g = [&]() {
-        vf g(params.padded_numel());
-        cpy(g.data(), optim.grad_base(), g.size() * 4U, cudaMemcpyDeviceToHost);
+        vf g(p.padded_numel());
+        cpy(g.data(), o.grad_base(), g.size() * 4U, cudaMemcpyDeviceToHost);
         return g;
     };
-    tr.forward_backward_fp32(
-        params,
-        optim,
-        ws,
-        sb.tf,
-        sb.desc,
-        sb.off,
-        sb.lc,
-        sb.ch,
-        sb.tgt,
-        sb.olp,
-        sb.ov,
-        kB,
-        kN,
-        ppo,
-        nullptr
+    auto a = std::tie(p, o, w, s.tf, s.desc, s.off, s.lc, s.ch, s.tgt, s.olp, s.ov, kB, kN, ppo);
+    std::apply(
+        [&](auto&... x) {
+            tr.forward_backward_fp32(x..., nullptr);
+        },
+        a
     );
-    const auto mf32 = PolicyTrainer::download_metrics(ws, nullptr);
+    const auto mf32 = PolicyTrainer::download_metrics(w, nullptr);
     const vf gf32 = get_g();
-    launch_fp8_init_delayed_scales(ws.fp8_scales, nullptr);
-    for (int w = 0; w < 4; ++w) {
+    launch_fp8_init_delayed_scales(w.fp8_scales, nullptr);
+    for (int i = 0; i < 4; ++i) {
         run_bf(true);
     }
     const u32 freeze = 1U;
-    cpy(ws.fp8_scales.freeze_flag, &freeze, sizeof(u32), cudaMemcpyHostToDevice);
+    cpy(w.fp8_scales.freeze_flag, &freeze, sizeof(u32), cudaMemcpyHostToDevice);
     run_bf(true);
-    const auto mf8 = PolicyTrainer::download_metrics(ws, nullptr);
+    const auto mf8 = PolicyTrainer::download_metrics(w, nullptr);
     const vf gf8 = get_g();
-    ws.overwrite_enc_dw_on_c0 = true;
-    optim.zero_non_enc_dw_grads_async(params, nullptr);
+    w.overwrite_enc_dw_on_c0 = true;
+    o.zero_non_enc_dw_grads_async(p, nullptr);
     run_bf(false);
-    ws.overwrite_enc_dw_on_c0 = false;
     const vf gow = get_g();
 
     EXPECT_TRUE(std::isfinite(mf8.loss) && std::fabs(mf8.loss - mf32.loss) < 0.08f);
     chk(gf8, gf32, {0.98, 0.25, 0.0, 0.1}, "all_grads");
     chk(gow, gf8, {0.999, 5e-2, 0.0, 0.1}, "ow_grads");
-    for (const auto& sp : params.specs()) {
+    for (const auto& sp : p.specs()) {
         const float *r0 = gf32.data() + sp.offset_elems, *e0 = gf8.data() + sp.offset_elems;
         const double r2 = std::inner_product(r0, r0 + sp.numel, r0, 0.0);
         const double e2 = std::inner_product(e0, e0 + sp.numel, e0, 0.0);

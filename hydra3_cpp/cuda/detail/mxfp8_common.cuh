@@ -139,19 +139,30 @@ __device__ __forceinline__ std::uint16_t f32x2_to_e5m2x2(float a, float b) {
     return out;
 }
 
-__device__ __forceinline__ float2 fast_gelu_pair_bf16x2(float x0, float x1) {
+__device__ __forceinline__ std::uint32_t fast_gelu_tanh_bf16x2(float x0, float x1) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    const float i0 = kSqrt2OverPi * x0 * (1.0f + 0.044715f * x0 * x0);
-    const float i1 = kSqrt2OverPi * x1 * (1.0f + 0.044715f * x1 * x1);
+    constexpr float kCubicCoeff = 0.044715f * kSqrt2OverPi;
+    const float i0 = fmaf(x0 * x0, kCubicCoeff, kSqrt2OverPi) * x0;
+    const float i1 = fmaf(x1 * x1, kCubicCoeff, kSqrt2OverPi) * x1;
     const __nv_bfloat162 in2 = __floats2bfloat162_rn(i0, i1);
     std::uint32_t in_u = 0U;
     std::memcpy(&in_u, &in2, sizeof(in_u));
     std::uint32_t out_u = 0U;
     asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(out_u) : "r"(in_u));
+    return out_u;
+}
+
+__device__ __forceinline__ float2 fast_gelu_finish_bf16x2(float x0, float x1, std::uint32_t out_u) {
     __nv_bfloat162 out2{};
     std::memcpy(&out2, &out_u, sizeof(out2));
     const float2 th = __bfloat1622float2(out2);
-    return make_float2(0.5f * x0 * (1.0f + th.x), 0.5f * x1 * (1.0f + th.y));
+    const float hx0 = 0.5f * x0;
+    const float hx1 = 0.5f * x1;
+    return make_float2(fmaf(hx0, th.x, hx0), fmaf(hx1, th.y, hx1));
+}
+
+__device__ __forceinline__ float2 fast_gelu_pair_bf16x2(float x0, float x1) {
+    return fast_gelu_finish_bf16x2(x0, x1, fast_gelu_tanh_bf16x2(x0, x1));
 }
 
 __device__ __forceinline__ std::uint16_t quant_pre_gelu_i8x2(float a, float b) {

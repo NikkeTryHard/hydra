@@ -129,47 +129,22 @@ __device__ __forceinline__ void load_own_tile_stats_nosync_g4(
     }
 }
 
-__device__ __forceinline__ void zero_slice_u4_g4(
-    void* base,
-    int slices,
-    int row_u4,
-    int slice_u4,
-    int base_u4,
-    int tid,
-    int stride
-) {
-    auto* dst = reinterpret_cast<uint4*>(base);
-    const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
-    const int total = slices * slice_u4;
-    for (int i = tid; i < total; i += stride) {
-        const int sl = i / slice_u4;
-        dst[sl * row_u4 + base_u4 + (i - sl * slice_u4)] = z4;
-    }
-}
-
 // Persistent G4 W=512 BF16 descriptor/edit backward kernel (grid=(gx, 2),
-// 128 threads, 29.3 KiB static SMEM -> <= 33,792 B incl. runtime SMEM = 3 CTAs/SM,
-// STACK: 0). Keeps slots 0..28 in s_shg[29][128] and edit-only grads (w_count,
-// w_red, b_edit) in registers across persistent rows before a single epilogue flush.
-template <bool kIsEdit>
+// 128T, <= 33.8 KiB SMEM -> 3 CTAs/SM, STACK: 0). Uses per-thread touched[3]
+// bitmask (skipping upfront zero_slice + untouched reads) and optional kFp8Only
+// CTA-private L2-resident scratch in d_tile_all + warp-coalesced st.global.cg.v4.
+template <bool kIsEdit, bool kFp8Only>
 __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kernel(
     ScorerEditBwdG4Params a
 ) {
-    constexpr int W = 512;
-    constexpr int W2 = W >> 1;
-    constexpr int kCtaCols2 = 128;
-    constexpr int kChans = kIsEdit ? 3 : 2;
-    constexpr int kTileCols = kChans * W;
-    constexpr int kTileCols2 = kChans * W2;
-
+    constexpr int W = 512, W2 = W >> 1, kCtaCols2 = 128, kChans = kIsEdit ? 3 : 2;
+    constexpr int kTileCols = kChans * W, kTileCols2 = kChans * W2;
     const int tid = static_cast<int>(threadIdx.x);
     const int col_base2 = static_cast<int>(blockIdx.y) * kCtaCols2;
     const int col2 = col_base2 + tid;
 
-    __shared__ float s_own_cnt[kIsEdit ? kTileFaces : 1];
-    __shared__ float s_own_red[kIsEdit ? kTileFaces : 1];
+    __shared__ float s_own_cnt[kIsEdit ? kTileFaces : 1], s_own_red[kIsEdit ? kTileFaces : 1];
     __shared__ float2 s_shg[29][kCtaCols2];
-
     const float2 zf2 = make_float2(0.0f, 0.0f);
 #pragma unroll
     for (int s = 0; s < 29; ++s) {
@@ -198,21 +173,23 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
     const auto* dpre_v2 = reinterpret_cast<const __nv_bfloat162*>(a.desc_pre);
     const auto* ddh_v2 = reinterpret_cast<const __nv_bfloat162*>(a.d_desc_hidden);
     const auto* ddl_v2 = reinterpret_cast<const __nv_bfloat162*>(a.d_delta_hidden);
+    auto* const d_tile_cta_v2 = reinterpret_cast<__nv_bfloat162*>(
+        a.d_tile_all +
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(kTileFaces * kTileCols)
+    );
 
     bool any_shg_dirty = false;
     float cta_lmax = 0.0f;
-    [[maybe_unused]] float2 g_wc = zf2;
-    [[maybe_unused]] float2 g_wr = zf2;
-    [[maybe_unused]] float2 g_be = zf2;
+    [[maybe_unused]] float2 g_wc = zf2, g_wr = zf2, g_be = zf2;
 
     for (int b = static_cast<int>(blockIdx.x); b < a.batch; b += static_cast<int>(gridDim.x)) {
         const int lc = static_cast<int>(a.legal_count[b]);
         const bool masked = (lc <= 0) || (a.actor_weight != nullptr && a.actor_weight[b] <= 0.0f);
-
         const std::size_t tile_b_off =
             static_cast<std::size_t>(b) * static_cast<std::size_t>(kTileFaces * kTileCols);
-        __nv_bfloat16* d_tile_b = a.d_tile_all + tile_b_off;
-        auto* d_tile_v2 = reinterpret_cast<__nv_bfloat162*>(d_tile_b);
+        __nv_bfloat16* const d_tile_b = a.d_tile_all + tile_b_off;
+        auto* const d_tile_v2 =
+            kFp8Only ? d_tile_cta_v2 : reinterpret_cast<__nv_bfloat162*>(d_tile_b);
         auto* d_seat_v2 = reinterpret_cast<__nv_bfloat162*>(
             a.d_seat_proj + static_cast<std::size_t>(b) * static_cast<std::size_t>(kSeatTokens * W)
         );
@@ -221,26 +198,29 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
         );
 
         if (masked) {
-            if (a.fp8_d_tile_all != nullptr) {
-                zero_slice_u4_g4(
-                    a.fp8_d_tile_all + tile_b_off,
-                    kTileFaces * kChans,
-                    W >> 4,
-                    kCtaCols2 >> 3,
-                    col_base2 >> 3,
-                    tid,
-                    kCtaCols2
-                );
-            } else {
-                zero_slice_u4_g4(
-                    d_tile_b,
-                    kTileFaces * kChans,
-                    W >> 3,
-                    kCtaCols2 >> 2,
-                    col_base2 >> 2,
-                    tid,
-                    kCtaCols2
-                );
+            if constexpr (!kFp8Only) {
+                if ((tid & 3) == 0) {
+                    auto* const dt_u4 = reinterpret_cast<uint4*>(d_tile_b);
+                    const std::size_t col_u4 = static_cast<std::size_t>(col2) >> 2;
+                    for (int s = 0; s < kTileFaces * kChans; ++s) {
+                        const uint4* ptr = dt_u4 + static_cast<std::size_t>(s) * (W >> 3) + col_u4;
+                        asm volatile("st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};\n"
+                                     :
+                                     : "l"(ptr), "r"(0U), "r"(0U), "r"(0U), "r"(0U)
+                                     : "memory");
+                    }
+                }
+            }
+            if (a.fp8_d_tile_all != nullptr && (tid & 7) == 0) {
+                auto* const fp8_u4 = reinterpret_cast<uint4*>(a.fp8_d_tile_all + tile_b_off);
+                const std::size_t col_u4 = static_cast<std::size_t>(col2) >> 3;
+                for (int s = 0; s < kTileFaces * kChans; ++s) {
+                    const uint4* ptr = fp8_u4 + static_cast<std::size_t>(s) * (W >> 4) + col_u4;
+                    asm volatile("st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};\n"
+                                 :
+                                 : "l"(ptr), "r"(0U), "r"(0U), "r"(0U), "r"(0U)
+                                 : "memory");
+                }
             }
             const __nv_bfloat162 z2 = __floats2bfloat162_rn(0.0f, 0.0f);
 #pragma unroll
@@ -251,34 +231,25 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
             continue;
         }
 
-        zero_slice_u4_g4(
-            d_tile_b,
-            kTileFaces * kChans,
-            W >> 3,
-            kCtaCols2 >> 2,
-            col_base2 >> 2,
-            tid,
-            kCtaCols2
-        );
         if constexpr (kIsEdit) {
             load_own_tile_stats_nosync_g4(a.tokens_bf16, b, tid, s_own_cnt, s_own_red);
+            __syncthreads();
         }
-        __syncthreads();
 
-        auto add_tile2 = [&](int idx2, float g0, float g1) {
-            const float2 cur = ld2(d_tile_v2 + idx2);
+        std::uint64_t touched[3]{0ULL, 0ULL, 0ULL};
+        auto add_tile2 = [&](int f, int ch, float g0, float g1) {
+            const int idx2 = f * kTileCols2 + ch * W2 + col2;
+            const std::uint64_t bit = 1ULL << static_cast<unsigned int>(f);
+            const bool hit = (touched[ch] & bit) != 0ULL;
+            const float2 cur = hit ? ld2(d_tile_v2 + idx2) : zf2;
+            touched[ch] |= bit;
             d_tile_v2[idx2] = __floats2bfloat162_rn(cur.x + g0, cur.y + g1);
         };
 
-        const __nv_bfloat162* tile_v2 = nullptr;
-        if constexpr (kIsEdit) {
-            tile_v2 = reinterpret_cast<const __nv_bfloat162*>(a.tile_all + tile_b_off);
-        }
-
-        float ag0 = 0.0f, ag1 = 0.0f;
-        float as00 = 0.0f, as01 = 0.0f, as10 = 0.0f, as11 = 0.0f;
-        float as20 = 0.0f, as21 = 0.0f, as30 = 0.0f, as31 = 0.0f;
-        bool row_dirty = false;
+        const __nv_bfloat162* tile_v2 =
+            kIsEdit ? reinterpret_cast<const __nv_bfloat162*>(a.tile_all + tile_b_off) : nullptr;
+        float ag0 = 0.0f, ag1 = 0.0f, as00 = 0.0f, as01 = 0.0f, as10 = 0.0f, as11 = 0.0f,
+              as20 = 0.0f, as21 = 0.0f, as30 = 0.0f, as31 = 0.0f;
         const std::uint32_t row_off = a.offsets[b];
 
         for (int k = 0; k < lc; ++k) {
@@ -290,10 +261,8 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
             if (dy2.x == 0.0f && dy2.y == 0.0f && (!kIsEdit || (gdh.x == 0.0f && gdh.y == 0.0f))) {
                 continue;
             }
-            row_dirty = true;
             any_shg_dirty = true;
             const DecodedDescG4 d = decode_desc_i8_g4(desc_v[r]);
-
             const float2 zp2 = ld2(dpre_v2 + r2);
             const float g0 = dy2.x * dgelu_for<__nv_bfloat16>(zp2.x);
             const float g1 = dy2.y * dgelu_for<__nv_bfloat16>(zp2.y);
@@ -314,7 +283,7 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
                 add_sh2(13, g0, g1);
             }
             if (d.pri_ok) {
-                add_tile2(d.pri_raw * kTileCols2 + col2, g0, g1);
+                add_tile2(d.pri_raw, 0, g0, g1);
             } else {
                 add_sh2(14, g0, g1);
             }
@@ -323,7 +292,7 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
                 const std::uint32_t fj =
                     (d.rem_pack >> (static_cast<unsigned int>(j) * 8U)) & 0xFFU;
                 if (fj != 0xFFU) {
-                    add_tile2(static_cast<int>(fj) * kTileCols2 + W2 + col2, g0, g1);
+                    add_tile2(static_cast<int>(fj), 1, g0, g1);
                 }
             }
 #pragma unroll
@@ -332,7 +301,6 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
                     add_sh2(15 + s, g0, g1);
                 }
             }
-
             if constexpr (kIsEdit) {
 #pragma unroll 1
                 for (int i = 0; i < 4; ++i) {
@@ -340,10 +308,8 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
                     if (!next_unique_edit_face_g4(d, i, s_own_cnt, s_own_red, ef)) {
                         continue;
                     }
-                    const int tidx2 = ef.f * kTileCols2 + 2 * W2 + col2;
-                    const float2 tv = ld2(tile_v2 + tidx2);
-                    const float b0 = tv.x + be_v.x;
-                    const float b1 = tv.y + be_v.y;
+                    const float2 tv = ld2(tile_v2 + ef.f * kTileCols2 + 2 * W2 + col2);
+                    const float b0 = tv.x + be_v.x, b1 = tv.y + be_v.y;
                     const float ga0 =
                         gdh.x * dgelu_for<__nv_bfloat16>(b0 + ef.ac * wc_v.x + ef.ar * wr_v.x);
                     const float gb0 =
@@ -352,9 +318,8 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
                         gdh.y * dgelu_for<__nv_bfloat16>(b1 + ef.ac * wc_v.y + ef.ar * wr_v.y);
                     const float gb1 =
                         -gdh.y * dgelu_for<__nv_bfloat16>(b1 + ef.bc * wc_v.y + ef.br * wr_v.y);
-                    const float gbase0 = ga0 + gb0;
-                    const float gbase1 = ga1 + gb1;
-                    add_tile2(tidx2, gbase0, gbase1);
+                    const float gbase0 = ga0 + gb0, gbase1 = ga1 + gb1;
+                    add_tile2(ef.f, 2, gbase0, gbase1);
                     g_wc.x += ga0 * ef.ac + gb0 * ef.bc;
                     g_wc.y += ga1 * ef.ac + gb1 * ef.bc;
                     g_wr.x += ga0 * ef.ar + gb0 * ef.br;
@@ -371,26 +336,58 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
         d_seat_v2[3 * W2 + col2] = __floats2bfloat162_rn(as30, as31);
         d_glob_v2[col2] = __floats2bfloat162_rn(ag0, ag1);
 
-        if (a.fp8_d_tile_all != nullptr) {
-            auto* fp8_tile_v2 = reinterpret_cast<std::uint16_t*>(a.fp8_d_tile_all + tile_b_off);
-            for (int f = 0; f < kTileFaces; ++f) {
-                const int row_base2 = f * kTileCols2 + col2;
+        const __nv_bfloat162 z2 = __floats2bfloat162_rn(0.0f, 0.0f);
+        auto* const fp8_tile_v2 = (a.fp8_d_tile_all != nullptr)
+            ? reinterpret_cast<std::uint16_t*>(a.fp8_d_tile_all + tile_b_off)
+            : nullptr;
+        for (int f = 0; f < kTileFaces; ++f) {
+            const std::uint64_t bit = 1ULL << static_cast<unsigned int>(f);
+            const int row_base2 = f * kTileCols2 + col2;
 #pragma unroll
-                for (int ch = 0; ch < kChans; ++ch) {
-                    const int idx2 = row_base2 + ch * W2;
-                    if (row_dirty) {
-                        const float2 v = ld2(d_tile_v2 + idx2);
-                        cta_lmax = fmaxf(cta_lmax, fmaxf(fabsf(v.x), fabsf(v.y)));
-                        const __nv_fp8x2_e5m2 q(make_float2(v.x * inv_sc, v.y * inv_sc));
-                        fp8_tile_v2[idx2] = q.__x;
+            for (int ch = 0; ch < kChans; ++ch) {
+                const bool hit = (touched[ch] & bit) != 0ULL;
+                const int idx2 = row_base2 + ch * W2;
+                if constexpr (!kFp8Only) {
+                    if (!hit) {
+                        d_tile_v2[idx2] = z2;
+                    }
+                }
+                if (fp8_tile_v2 != nullptr) {
+                    if (__ballot_sync(0xFFFFFFFFU, hit) == 0U) {
+                        if ((tid & 7) == 0) {
+                            asm volatile(
+                                "st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};\n"
+                                :
+                                : "l"(fp8_tile_v2 + idx2), "r"(0U), "r"(0U), "r"(0U), "r"(0U)
+                                : "memory"
+                            );
+                        }
                     } else {
-                        fp8_tile_v2[idx2] = 0U;
+                        std::uint16_t q16 = 0U;
+                        if (hit) {
+                            const float2 v = ld2(d_tile_v2 + idx2);
+                            cta_lmax = fmaxf(cta_lmax, fmaxf(fabsf(v.x), fabsf(v.y)));
+                            const __nv_fp8x2_e5m2 q(make_float2(v.x * inv_sc, v.y * inv_sc));
+                            q16 = q.__x;
+                        }
+                        const std::uint32_t lane_u = static_cast<std::uint32_t>(q16);
+                        const std::uint32_t p2 =
+                            lane_u | (__shfl_down_sync(0xFFFFFFFFU, lane_u, 1) << 16U);
+                        const std::uint32_t w1 = __shfl_down_sync(0xFFFFFFFFU, p2, 2);
+                        const std::uint32_t w2 = __shfl_down_sync(0xFFFFFFFFU, p2, 4);
+                        const std::uint32_t w3 = __shfl_down_sync(0xFFFFFFFFU, p2, 6);
+                        if ((tid & 7) == 0) {
+                            asm volatile(
+                                "st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};\n"
+                                :
+                                : "l"(fp8_tile_v2 + idx2), "r"(p2), "r"(w1), "r"(w2), "r"(w3)
+                                : "memory"
+                            );
+                        }
                     }
                 }
             }
         }
-
-        // Prevent next persistent iteration from overwriting s_own_cnt/s_own_red while in use.
         if constexpr (kIsEdit) {
             __syncthreads();
         }
@@ -456,12 +453,20 @@ void ensure_scorer_edit_bwd_g4_carveout(cudaStream_t stream) noexcept {
     }
     static std::once_flag once;
     std::call_once(once, []() {
-        detail::set_smem_carveout_100(
-            reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_g4_kernel<true>)
-        );
-        detail::set_smem_carveout_100(
-            reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_g4_kernel<false>)
-        );
+        for (const void* fn : {
+                 reinterpret_cast<const void*>(
+                     fused_desc_edit_bwd_bf16_w512_g4_kernel<true, false>
+                 ),
+                 reinterpret_cast<const void*>(fused_desc_edit_bwd_bf16_w512_g4_kernel<true, true>),
+                 reinterpret_cast<const void*>(
+                     fused_desc_edit_bwd_bf16_w512_g4_kernel<false, false>
+                 ),
+                 reinterpret_cast<const void*>(
+                     fused_desc_edit_bwd_bf16_w512_g4_kernel<false, true>
+                 ),
+             }) {
+            detail::set_smem_carveout_100(fn);
+        }
         configured.store(true, std::memory_order_release);
     });
 }
@@ -527,29 +532,20 @@ bool launch_fused_desc_edit_bwd_bf16_w512_g4(const ScorerEditBwdG4Params& p, cud
     }
 
     ensure_scorer_edit_bwd_g4_carveout(stream);
-    const unsigned int target_bx = (static_cast<unsigned int>(args.batch) + 1U) / 2U;
-    const unsigned int max_bx = std::max(1U, query_device_profile().sm_grid(3U) * 2U);
-    const unsigned int gx = std::max(1U, std::min(target_bx, max_bx));
-    const dim3 grid(gx, 2U);
-    if (args.is_edit) {
-        (void)detail::launch_kernel_pdl(
-            grid,
-            128U,
-            0U,
-            stream,
-            fused_desc_edit_bwd_bf16_w512_g4_kernel<true>,
-            args
-        );
-    } else {
-        (void)detail::launch_kernel_pdl(
-            grid,
-            128U,
-            0U,
-            stream,
-            fused_desc_edit_bwd_bf16_w512_g4_kernel<false>,
-            args
-        );
-    }
+    const bool fp8_only = args.fp8_only_dtile && (args.fp8_d_tile_all != nullptr);
+    const unsigned int max_bx = std::max(
+        1U,
+        fp8_only ? (query_device_profile().sm_grid(3U) / 2U)
+                 : (query_device_profile().sm_grid(3U) * 2U)
+    );
+    const unsigned int target_bx = fp8_only ? static_cast<unsigned int>(args.batch)
+                                            : ((static_cast<unsigned int>(args.batch) + 1U) / 2U);
+    const dim3 grid(std::max(1U, std::min(target_bx, max_bx)), 2U);
+    auto* fn = args.is_edit ? (fp8_only ? fused_desc_edit_bwd_bf16_w512_g4_kernel<true, true>
+                                        : fused_desc_edit_bwd_bf16_w512_g4_kernel<true, false>)
+                            : (fp8_only ? fused_desc_edit_bwd_bf16_w512_g4_kernel<false, true>
+                                        : fused_desc_edit_bwd_bf16_w512_g4_kernel<false, false>);
+    (void)detail::launch_kernel_pdl(grid, 128U, 0U, stream, fn, args);
     return true;
 }
 

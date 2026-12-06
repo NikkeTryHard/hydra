@@ -82,10 +82,6 @@ __device__ __forceinline__ uint2 pack_e5m2_arr(const float (&v)[8], float inv_s,
     return pack_fp8x8_e5m2(inv_s, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }
 
-__device__ __forceinline__ void store_fp8x16_evict_last(std::uint8_t* dst, uint2 lo, uint2 hi) {
-    __stwb(reinterpret_cast<uint4*>(dst), make_uint4(lo.x, lo.y, hi.x, hi.y));
-}
-
 __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1) {
     if (v0 == 0.0f && v1 == 0.0f) {
         return;
@@ -107,14 +103,11 @@ __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1)
     }
 }
 
-__device__ __forceinline__ void flush_cta_amax(const float (&sm)[4U], int tid, std::uint32_t* out) {
-    if (tid == 0 && out != nullptr) {
-        const float cta_max = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
-        if (isfinite(cta_max)) {
-            const std::uint32_t u = __float_as_uint(cta_max);
-            if (u > *out) {
-                atomicMax(out, u);
-            }
+__device__ __forceinline__ void atomic_max_f32(std::uint32_t* out, float v) {
+    if (out != nullptr && isfinite(v)) {
+        const std::uint32_t u = __float_as_uint(v);
+        if (u > *out) {
+            atomicMax(out, u);
         }
     }
 }
@@ -149,8 +142,14 @@ __device__ __forceinline__ void compute_dx8(
     }
 }
 
-__device__ __forceinline__ uint2
-emit_fp8_e4m3_8(const float* h, const Bf16x8& gm, const Bf16x8& bt, NormScale ns, float& lmax) {
+__device__ __forceinline__ uint2 emit_fp8_e4m3_8(
+    const float* h,
+    const __nv_bfloat16* gm_p,
+    const __nv_bfloat16* bt_p,
+    NormScale ns,
+    float& lmax
+) {
+    const Bf16x8 gm = ldg_bf16x8(gm_p), bt = ldg_bf16x8(bt_p);
     float y[8];
     const __nv_bfloat162 gv[4]{gm.v0, gm.v1, gm.v2, gm.v3};
     const __nv_bfloat162 bv[4]{bt.v0, bt.v1, bt.v2, bt.v3};
@@ -334,12 +333,18 @@ __global__ __launch_bounds__(128, kLnBwdG4MinBlocks) void ln_bwd_bf16_w512_g4_ke
         }
     }
     if constexpr (kHasFp8) {
-        flush_cta_amax(s_max, tid, a.d_amax_cur);
+        if (tid == 0) {
+            atomic_max_f32(
+                a.d_amax_cur,
+                fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]))
+            );
+        }
     }
 }
 
 // G4-tuned non-persistent W=512 fused Add + LayerNorm -> FP8 E4M3 (128T = 4 rows/CTA,
 // 8 CTAs/SM, zero SMEM/barriers): streaming BF16 + L2-hot FP8, single unpack, PDL.
+template <bool kCacheRes>
 __global__ __launch_bounds__(128, 8) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
     AddLnFwdFp8W512G4Params a
 ) {
@@ -352,10 +357,10 @@ __global__ __launch_bounds__(128, 8) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
     const int col = lane * 16;
     const std::size_t row_col =
         static_cast<std::size_t>(row) * 512U + static_cast<std::size_t>(col);
-
     pdl_wait();
-    const Bf16x16 rv = load_bf16x16_stream(a.res + row_col);
-    Bf16x16 bv = load_bf16x16_stream(a.branch + row_col);
+    const Bf16x16 rv =
+        kCacheRes ? load_bf16x16_evict_last(a.res + row_col) : load_bf16x16_stream(a.res + row_col);
+    Bf16x16 bv = load_bf16x16_evict_last(a.branch + row_col);
     if (a.branch_bias != nullptr) {
         bv.lo = add_bf16x8(bv.lo, ldg_bf16x8(a.branch_bias + col));
         bv.hi = add_bf16x8(bv.hi, ldg_bf16x8(a.branch_bias + col + 8));
@@ -392,23 +397,13 @@ __global__ __launch_bounds__(128, 8) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
     const NormScale ns{mean, rstd, *a.d_inv_scale};
     float local_max = 0.0f;
     pdl_trigger();
-    const uint2 p_lo =
-        emit_fp8_e4m3_8(h, ldg_bf16x8(a.gamma + col), ldg_bf16x8(a.beta + col), ns, local_max);
-    const uint2 p_hi = emit_fp8_e4m3_8(
-        h + 8,
-        ldg_bf16x8(a.gamma + col + 8),
-        ldg_bf16x8(a.beta + col + 8),
-        ns,
-        local_max
-    );
+    const uint2 p_lo = emit_fp8_e4m3_8(h, a.gamma + col, a.beta + col, ns, local_max);
+    const uint2 p_hi = emit_fp8_e4m3_8(h + 8, a.gamma + col + 8, a.beta + col + 8, ns, local_max);
     store_fp8x16_evict_last(a.ln_out_fp8 + row_col, p_lo, p_hi);
 
     local_max = warp_max_ln(local_max);
-    if (lane == 0 && a.d_amax_cur != nullptr && isfinite(local_max)) {
-        const std::uint32_t u = __float_as_uint(local_max);
-        if (u > *a.d_amax_cur) {
-            atomicMax(a.d_amax_cur, u);
-        }
+    if (lane == 0) {
+        atomic_max_f32(a.d_amax_cur, local_max);
     }
 }
 
@@ -570,7 +565,9 @@ bool launch_add_ln_fwd_bf16_to_fp8_w512_g4(const AddLnFwdFp8W512G4Params& p, cud
         return false;
     }
     const unsigned int blocks = (static_cast<unsigned int>(p.rows) + 3U) / 4U;
-    auto* fn = add_ln_fwd_bf16_to_fp8_w512_g4_kernel;
+    auto* fn = ((p.res_out == nullptr) && (p.rows <= 9984))
+        ? add_ln_fwd_bf16_to_fp8_w512_g4_kernel<true>
+        : add_ln_fwd_bf16_to_fp8_w512_g4_kernel<false>;
     (void)launch_kernel_pdl(blocks, 128U, 0U, stream, fn, p);
     return true;
 }

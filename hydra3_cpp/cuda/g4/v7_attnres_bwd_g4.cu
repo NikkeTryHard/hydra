@@ -66,10 +66,6 @@ __device__ __forceinline__ void fma_bf16x8_to_reg(const Bf16x8& vec, float s, Re
     acc.v[kBase + 7] = fmaf(s, f3.y, acc.v[kBase + 7]);
 }
 
-__device__ __forceinline__ void store_fp8x16_evict_last(std::uint8_t* dst, uint2 lo, uint2 hi) {
-    __stwb(reinterpret_cast<uint4*>(dst), make_uint4(lo.x, lo.y, hi.x, hi.y));
-}
-
 __device__ __forceinline__ void red_global_add_f32_pair(float* dst, int c, float v0, float v1) {
     if (dst == nullptr || (v0 == 0.0f && v1 == 0.0f)) {
         return;

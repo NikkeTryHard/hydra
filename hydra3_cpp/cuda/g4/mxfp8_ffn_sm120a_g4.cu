@@ -18,25 +18,23 @@ namespace hydra3::kernels {
 
 namespace {
 
-inline constexpr int kWsTileM = 128, kWsTileN = 128, kWsTileK = 64;
-inline constexpr int kWsStages = 4, kWsPreStages = 2;
+inline constexpr int kWsTileM = 128, kWsTileN = 128, kWsTileK = 128;
+inline constexpr int kWsStages = 3;
 inline constexpr std::uint32_t kWsStageBytesA = static_cast<std::uint32_t>(kWsTileM * kWsTileK);
 inline constexpr std::uint32_t kWsStageBytesB = static_cast<std::uint32_t>(kWsTileN * kWsTileK);
-inline constexpr std::uint32_t kWsStageBytesPre = static_cast<std::uint32_t>(kWsTileM * kWsTileN);
 inline constexpr std::uint32_t kWsTxBytesAB = kWsStageBytesA + kWsStageBytesB;
-inline constexpr std::size_t kWsPreOff = static_cast<std::size_t>(kWsStages) * kWsTxBytesAB;
 inline constexpr std::size_t kWsDxG4LutOff =
-    kWsPreOff + static_cast<std::size_t>(kWsPreStages) * kWsStageBytesPre + 256U;
+    static_cast<std::size_t>(kWsStages) * kWsTxBytesAB + 64U;
 inline constexpr int kWsDxG4SmemBytes = static_cast<int>(kWsDxG4LutOff) + 1024;
 
-static_assert(kWsPreOff == 65536U);
-static_assert(kWsDxG4LutOff == 98560U);
-static_assert(kWsDxG4SmemBytes == 99584);
+static_assert(kWsDxG4LutOff == 98368U);
+static_assert(kWsDxG4SmemBytes == 99392);
 static_assert(kWsDxG4SmemBytes <= 101376);
 
 struct WsDxG4Args {
     const float* d_scale_dy;
     const float* d_scale_w;
+    const std::int8_t* pre_i8;
     std::uint8_t* out_e5m2;
     float* dbias_f32;
     const float* d_inv_scale_out;
@@ -241,27 +239,23 @@ __device__ __forceinline__ void reduce_amax_warps8(
 
 #endif  // HYDRA3_SM120A_MXFP8
 
-// G4-tuned sm_120a warp-specialized 288T (1 TMA + 8 MMA warps) 4-stage A/B +
-// 2-stage 128B-swizzled sPre fused FF2 dX + dGELU + bgrad + FP8 E5M2 kernel.
-// Uses pre-transposed w_e4m3_t ([ff, width]) with ldmatrix_x4 (zero MT1616
-// transpose tax), vectorized LDS.128 sPre loads + unpack_64b_row_quad,
-// SMEM exact-erf dGELU LUT (zero SFU stall), and red.global.v2.f32.add bgrad.
+// G4-tuned sm_120a warp-specialized 288T (1 TMA + 8 MMA warps) 3-stage BK=128
+// 128B-swizzled fused FF2 dX + dGELU + bgrad + FP8 E5M2 kernel.
+// Uses pre-transposed w_e4m3_t ([ff, width]) with ldmatrix_x4, coalesced async
+// pre_i8 global prefetch overlapped across the final K-step, SMEM exact-erf
+// dGELU LUT (zero SFU stall), and red.global.v2.f32.add bgrad.
 template <bool kFullM>
 __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
     const __grid_constant__ CUtensorMap tma_a,
     const __grid_constant__ CUtensorMap tma_b,
-    const __grid_constant__ CUtensorMap tma_pre,
     WsDxG4Args p
 ) {
 #if HYDRA3_SM120A_MXFP8
     extern __shared__ __align__(1024) std::uint8_t smem[];
     const auto sA0 = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
     const std::uint32_t sB0 = sA0 + static_cast<std::uint32_t>(kWsStages) * kWsStageBytesA;
-    const std::uint32_t sPre0 = sA0 + static_cast<std::uint32_t>(kWsPreOff);
-    const std::uint32_t full0 = sPre0 + static_cast<std::uint32_t>(kWsPreStages) * kWsStageBytesPre;
+    const std::uint32_t full0 = sB0 + static_cast<std::uint32_t>(kWsStages) * kWsStageBytesB;
     const std::uint32_t empty0 = full0 + static_cast<std::uint32_t>(kWsStages) * 8U;
-    const std::uint32_t pre_full0 = empty0 + static_cast<std::uint32_t>(kWsStages) * 8U;
-    const std::uint32_t pre_empty0 = pre_full0 + static_cast<std::uint32_t>(kWsPreStages) * 8U;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
@@ -272,11 +266,9 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
     }
     if (warp == 0 && elect_one_ws()) {
         mbar_pairs_ws<kWsStages, true>(full0, empty0);
-        mbar_pairs_ws<kWsPreStages, true>(pre_full0, pre_empty0);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("prefetch.tensormap [%0];\n" : : "l"(&tma_a) : "memory");
         asm volatile("prefetch.tensormap [%0];\n" : : "l"(&tma_b) : "memory");
-        asm volatile("prefetch.tensormap [%0];\n" : : "l"(&tma_pre) : "memory");
     }
     __syncthreads();
     detail::pdl_wait();
@@ -290,24 +282,14 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
 
     if (warp == 8) {
         if (elect_one_ws()) {
-            int pslot = 0, pre_idx = 0;
+            std::uint32_t su = 0U, e_ph = 1U;
+            int produced = 0;
             for (int t = t_start; t < t_end; ++t) {
                 const int nt = t / m_tiles, mt = t - nt * m_tiles;
                 const auto m_row = static_cast<std::int32_t>(mt * kWsTileM);
                 const auto n_col = static_cast<std::int32_t>(nt * kWsTileN);
-                const auto ps_u = static_cast<std::uint32_t>(pre_idx % kWsPreStages);
-                const auto pe_ph = static_cast<std::uint32_t>(((pre_idx / kWsPreStages) & 1) ^ 1);
-                if (pre_idx >= kWsPreStages) {
-                    mbar_wait_ws(pre_empty0 + ps_u * 8U, pe_ph);
-                }
-                const std::uint32_t pfm = pre_full0 + ps_u * 8U;
-                mbar_expect_tx_ws(pfm, kWsStageBytesPre);
-                tma_2d_ws(sPre0 + ps_u * kWsStageBytesPre, &tma_pre, n_col, m_row, pfm);
-                ++pre_idx;
                 for (int kt = 0; kt < k_tiles; ++kt) {
-                    const auto su = static_cast<std::uint32_t>(pslot % kWsStages);
-                    const auto e_ph = static_cast<std::uint32_t>(((pslot / kWsStages) & 1) ^ 1);
-                    if (pslot >= kWsStages) {
+                    if (produced >= kWsStages) {
                         mbar_wait_ws(empty0 + su * 8U, e_ph);
                     }
                     const std::uint32_t fm = full0 + su * 8U;
@@ -315,7 +297,11 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                     mbar_expect_tx_ws(fm, kWsTxBytesAB);
                     tma_2d_ws(sA0 + su * kWsStageBytesA, &tma_a, kc, m_row, fm);
                     tma_2d_ws(sB0 + su * kWsStageBytesB, &tma_b, kc, n_col, fm);
-                    ++pslot;
+                    ++produced;
+                    if (++su == static_cast<std::uint32_t>(kWsStages)) {
+                        su = 0U;
+                        e_ph ^= 1U;
+                    }
                 }
             }
         }
@@ -325,13 +311,13 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
         const int a_lr = lane & 15, a_lc = lane >> 4;
         const int b_lr = ((lane >> 4) << 3) + (lane & 7), b_lc = (lane >> 3) & 1;
         const int g_row = lane >> 2, q_id = lane & 3, g_col = q_id * 2;
-        const int pre_ch = (warp_n >> 4) + q_id;
         const bool db_aligned8 = (p.dbias_f32 != nullptr) &&
             ((reinterpret_cast<std::uintptr_t>(p.dbias_f32) & 7U) == 0U);
         const float inv_s = *p.d_inv_scale_out;
         float local_max = 0.0f;
         float db_lo[8]{}, db_hi[8]{};
-        int cur_nt = -1, cslot = 0, pre_idx = 0;
+        int cur_nt = -1;
+        std::uint32_t su = 0U, f_ph = 0U;
 
         for (int t = t_start; t < t_end; ++t) {
             const int nt = t / m_tiles, mt = t - nt * m_tiles;
@@ -352,22 +338,44 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
             }
             cur_nt = nt;
             float acc[2][8][4]{};
+            uint4 pre_v[2][2]{};
 
             for (int kt = 0; kt < k_tiles; ++kt) {
-                const auto su = static_cast<std::uint32_t>(cslot % kWsStages);
-                const auto f_ph = static_cast<std::uint32_t>((cslot / kWsStages) & 1);
-                ++cslot;
                 mbar_wait_ws(full0 + su * 8U, f_ph);
+                if (kt + 1 == k_tiles) {
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
+                            if (kFullM || gr < p.m) {
+                                const std::size_t off =
+                                    static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
+                                    static_cast<std::size_t>(n_col + warp_n + q_id * 16);
+                                asm volatile(
+                                    "ld.global.nc.L1::evict_first.v4.b32 {%0, %1, %2, %3}, "
+                                    "[%4];\n"
+                                    : "=r"(pre_v[mi][sub].x),
+                                      "=r"(pre_v[mi][sub].y),
+                                      "=r"(pre_v[mi][sub].z),
+                                      "=r"(pre_v[mi][sub].w)
+                                    : "l"(p.pre_i8 + off)
+                                    : "memory"
+                                );
+                            }
+                        }
+                    }
+                }
                 const std::uint32_t cur_sA = sA0 + su * kWsStageBytesA;
                 const std::uint32_t cur_sB = sB0 + su * kWsStageBytesB;
 #pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
+                for (int ks = 0; ks < 4; ++ks) {
                     const int kc = ks * 2;
                     std::uint32_t a_reg[2][4];
 #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         const int r = warp_m + mi * 16 + a_lr;
-                        const int c_sw = (kc + a_lc) ^ ((r >> 1) & 3);
+                        const int c_sw = (kc + a_lc) ^ (r & 7);
                         const auto a_addr =
                             cur_sA + static_cast<std::uint32_t>(r * kWsTileK + (c_sw << 4));
                         auto& ar = a_reg[mi];
@@ -376,7 +384,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
 #pragma unroll
                     for (int pair = 0; pair < 4; ++pair) {
                         const int nr = warp_n + pair * 16 + b_lr;
-                        const int c_sw = (kc + b_lc) ^ ((nr >> 1) & 3);
+                        const int c_sw = (kc + b_lc) ^ (nr & 7);
                         std::uint32_t b00 = 0U, b01 = 0U, b10 = 0U, b11 = 0U;
                         const auto b_addr =
                             cur_sB + static_cast<std::uint32_t>(nr * kWsTileK + (c_sw << 4));
@@ -387,34 +395,23 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                 if (elect_one_ws()) {
                     mbar_arrive_ws(empty0 + su * 8U);
                 }
+                if (++su == static_cast<std::uint32_t>(kWsStages)) {
+                    su = 0U;
+                    f_ph ^= 1U;
+                }
             }
-
-            const auto ps_u = static_cast<std::uint32_t>(pre_idx % kWsPreStages);
-            const auto pf_ph = static_cast<std::uint32_t>((pre_idx / kWsPreStages) & 1);
-            ++pre_idx;
-            mbar_wait_ws(pre_full0 + ps_u * 8U, pf_ph);
-            if (t + 1 == t_end) {
-                detail::pdl_trigger();
-            }
-            const std::uint8_t* cur_sPre =
-                smem + kWsPreOff + static_cast<std::size_t>(ps_u) * kWsStageBytesPre;
 
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
-                    const int lr = warp_m + mi * 16 + g_row + sub * 8;
-                    const int gr = m_row + lr;
+                    const int gr = m_row + warp_m + mi * 16 + g_row + sub * 8;
                     const bool valid = kFullM || (gr < p.m);
                     const std::size_t off =
                         static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
                         static_cast<std::size_t>(n_col + warp_n + q_id * 16);
-                    const int sw_ch = pre_ch ^ (lr & 7);
-                    const uint4 pre_v = *reinterpret_cast<const uint4*>(
-                        cur_sPre + static_cast<std::size_t>(lr * kWsTileN + (sw_ch << 4))
-                    );
                     std::uint16_t pre_p[8], fp8_p[8];
-                    detail::unpack_64b_row_quad(pre_v, q_id, pre_p);
+                    detail::unpack_64b_row_quad(pre_v[mi][sub], q_id, pre_p);
 #pragma unroll
                     for (int ni = 0; ni < 8; ++ni) {
                         const int qi0 =
@@ -441,9 +438,6 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                                      : "memory");
                     }
                 }
-            }
-            if (elect_one_ws()) {
-                mbar_arrive_ws(pre_empty0 + ps_u * 8U);
             }
         }
 
@@ -481,12 +475,10 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
     __syncthreads();
     if (warp == 0 && elect_one_ws()) {
         mbar_pairs_ws<kWsStages, false>(full0, empty0);
-        mbar_pairs_ws<kWsPreStages, false>(pre_full0, pre_empty0);
     }
 #else
     (void)tma_a;
     (void)tma_b;
-    (void)tma_pre;
     (void)p;
 #ifdef __CUDA_ARCH__
     __trap();
@@ -494,14 +486,14 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
 #endif
 }
 
-bool encode_tma_u8(CUtensorMap& map, const void* ptr, int inner, int outer, bool is_pre) noexcept {
+bool encode_tma_u8(CUtensorMap& map, const void* ptr, int inner, int outer) noexcept {
     if (ptr == nullptr || (reinterpret_cast<std::uintptr_t>(ptr) & 15U) != 0U || inner <= 0 ||
         outer <= 0 || (inner & 15) != 0) {
         return false;
     }
     const cuuint64_t gd[2] = {static_cast<std::uint64_t>(inner), static_cast<std::uint64_t>(outer)};
     const cuuint64_t gs[1] = {static_cast<std::uint64_t>(inner)};
-    const cuuint32_t bd[2] = {is_pre ? 128U : 64U, 128U};
+    const cuuint32_t bd[2] = {static_cast<cuuint32_t>(kWsTileK), static_cast<cuuint32_t>(kWsTileM)};
     const cuuint32_t es[2] = {1U, 1U};
     return cuTensorMapEncodeTiled(
                &map,
@@ -513,8 +505,8 @@ bool encode_tma_u8(CUtensorMap& map, const void* ptr, int inner, int outer, bool
                bd,
                es,
                CU_TENSOR_MAP_INTERLEAVE_NONE,
-               is_pre ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B,
-               is_pre ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+               CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
            ) == CUDA_SUCCESS;
 }
@@ -552,17 +544,16 @@ void launch_mxfp8_ff2_dx_dgelu_bgrad_e5m2_sm120a_g4(
         throw std::runtime_error(std::string(op) + " requires compute capability 12.0");
     }
     if (p.k < kWsTileK || (p.k % kWsTileK) != 0 || p.n < kWsTileN || (p.n % kWsTileN) != 0) {
-        throw std::invalid_argument(std::string(op) + ": width%64!=0 or ff%128!=0");
+        throw std::invalid_argument(std::string(op) + ": width%128!=0 or ff%128!=0");
     }
     if (p.d_scale_dy == nullptr || p.d_scale_w == nullptr || p.d_inv_scale_out == nullptr ||
+        p.pre_i8 == nullptr || (reinterpret_cast<std::uintptr_t>(p.pre_i8) & 15U) != 0U ||
         p.out_e5m2 == nullptr || (reinterpret_cast<std::uintptr_t>(p.out_e5m2) & 15U) != 0U) {
         throw std::invalid_argument(std::string(op) + ": bad pointer/alignment");
     }
     ensure_sm120a_ffn_g4_attrs(stream);
-    CUtensorMap ta{}, tb{}, tp{};
-    if (!encode_tma_u8(ta, p.dy_e5m2, p.k, p.m, false) ||
-        !encode_tma_u8(tb, p.w_e4m3_t, p.k, p.n, false) ||
-        !encode_tma_u8(tp, p.pre_i8, p.n, p.m, true)) {
+    CUtensorMap ta{}, tb{};
+    if (!encode_tma_u8(ta, p.dy_e5m2, p.k, p.m) || !encode_tma_u8(tb, p.w_e4m3_t, p.k, p.n)) {
         throw std::invalid_argument(std::string(op) + ": TMA descriptor failed");
     }
     const int total_tiles = ((p.m + kWsTileM - 1) / kWsTileM) * (p.n / kWsTileN);
@@ -571,6 +562,7 @@ void launch_mxfp8_ff2_dx_dgelu_bgrad_e5m2_sm120a_g4(
     const WsDxG4Args args{
         p.d_scale_dy,
         p.d_scale_w,
+        p.pre_i8,
         p.out_e5m2,
         p.dbias_f32,
         p.d_inv_scale_out,
@@ -590,7 +582,7 @@ void launch_mxfp8_ff2_dx_dgelu_bgrad_e5m2_sm120a_g4(
     );
     auto* fn = ((p.m % kWsTileM) == 0) ? mxfp8_ffn_ws288_ff2_dx_g4_kernel<true>
                                        : mxfp8_ffn_ws288_ff2_dx_g4_kernel<false>;
-    (void)cudaLaunchKernelEx(&cfg, fn, ta, tb, tp, args);
+    (void)cudaLaunchKernelEx(&cfg, fn, ta, tb, args);
 }
 
 }  // namespace hydra3::kernels

@@ -765,7 +765,8 @@ bool launch_fused_desc_edit_bwd_bf16_ext(
                     args.d_dtile_inv_scale,
                     args.d_dtile_amax_cur,
                     batch,
-                    is_edit
+                    is_edit,
+                    want_fp8
                 };
                 if (launch_fused_desc_edit_bwd_bf16_w512_g4(g4_p, stream)) {
                     return want_fp8;

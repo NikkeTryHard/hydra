@@ -690,9 +690,9 @@ int cmd_bench(const std::vector<std::string>& args) {
         cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
         "bench stream priority range"
     );
-    (void)least_pri;
+    const int train_pri = hydra3::main_train_stream_priority(least_pri, greatest_pri);
     hydra3::cuda_check(
-        cudaStreamCreateWithPriority(&train_stream, cudaStreamNonBlocking, greatest_pri),
+        cudaStreamCreateWithPriority(&train_stream, cudaStreamNonBlocking, train_pri),
         "bench stream"
     );
     auto stream_cleanup = [&] noexcept {

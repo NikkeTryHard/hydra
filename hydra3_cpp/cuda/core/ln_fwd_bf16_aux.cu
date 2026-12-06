@@ -9,7 +9,9 @@
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
+#include "detail/pdl.cuh"
 #include "detail/v7_common.cuh"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/kernels/v7_blocks.cuh"
 
@@ -214,7 +216,7 @@ struct AddRoleAr1Args {
     int seq_len;
 };
 
-template <bool kFp8Out, bool kEmitG1Gate>
+template <bool kFp8Out, bool kEmitG1Gate, bool kCacheFp8 = false>
 __global__ __launch_bounds__(128, 6) void add_role_ln_attnres1_fwd_bf16_w512_kernel(
     AddRoleAr1Args a
 ) {
@@ -293,7 +295,7 @@ __global__ __launch_bounds__(128, 6) void add_role_ln_attnres1_fwd_bf16_w512_ker
             float r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15;
             bf16x8_to_f8(res_b.lo, r0, r1, r2, r3, r4, r5, r6, r7);
             bf16x8_to_f8(res_b.hi, r8, r9, r10, r11, r12, r13, r14, r15);
-            emit_ln_16_vecs<true>(
+            emit_ln_16_vecs<true, kCacheFp8>(
                 r0,
                 r1,
                 r2,
@@ -321,6 +323,9 @@ __global__ __launch_bounds__(128, 6) void add_role_ln_attnres1_fwd_bf16_w512_ker
                 inv_scale,
                 local_max
             );
+            if constexpr (kCacheFp8) {
+                detail::pdl_trigger();
+            }
         }
         if constexpr (kEmitG1Gate) {
 #pragma unroll 1
@@ -634,12 +639,27 @@ void launch_add_role_ln_attnres1_fwd_bf16(
                                   g1_gate_probs_out,
                                   total,
                                   seq_len};
-        auto run = [&](auto f_t, auto g_t) {
-            add_role_ln_attnres1_fwd_bf16_w512_kernel<f_t.value, g_t.value>
-                <<<ln_blocks(total), kLnBlockThreads, 0, stream>>>(args);
+        const bool cache_fp8 = fp8_out && query_device_profile().is_g4;
+        auto run = [&](auto f_t, auto g_t, auto c_t) {
+            auto* fn = add_role_ln_attnres1_fwd_bf16_w512_kernel<f_t.value, g_t.value, c_t.value>;
+            if constexpr (c_t.value) {
+                (void)detail::launch_kernel_pdl(
+                    ln_blocks(total),
+                    kLnBlockThreads,
+                    0U,
+                    stream,
+                    fn,
+                    args
+                );
+            } else {
+                fn<<<ln_blocks(total), kLnBlockThreads, 0, stream>>>(args);
+            }
+        };
+        auto run_c = [&](auto f_t, auto g_t) {
+            cache_fp8 ? run(f_t, g_t, std::true_type{}) : run(f_t, g_t, std::false_type{});
         };
         auto run_g = [&](auto f_t) {
-            want_g1 ? run(f_t, std::true_type{}) : run(f_t, std::false_type{});
+            want_g1 ? run_c(f_t, std::true_type{}) : run_c(f_t, std::false_type{});
         };
         fp8_out ? run_g(std::true_type{}) : run_g(std::false_type{});
         return;
