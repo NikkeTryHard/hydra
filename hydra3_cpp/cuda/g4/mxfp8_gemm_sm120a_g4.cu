@@ -244,15 +244,14 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
 
     if (warp == 8) {
         if (elect_one_gemm()) {
-            int pslot = 0;
+            std::uint32_t su = 0U, e_ph = 1U;
+            int produced = 0;
             for (int t = t0; t < t1; ++t) {
                 const int nt = t / m_tiles, mt = t - nt * m_tiles;
                 const auto m_row = static_cast<std::int32_t>(mt * kGemmTileM);
                 const auto n_col = static_cast<std::int32_t>(nt * kGemmTileN);
                 for (int kt = 0; kt < k_tiles; ++kt) {
-                    const auto su = static_cast<std::uint32_t>(pslot % kStages);
-                    const auto e_ph = static_cast<std::uint32_t>(((pslot / kStages) & 1) ^ 1);
-                    if (pslot >= kStages) {
+                    if (produced >= kStages) {
                         mbar_wait_gemm(empty0 + su * 8U, e_ph);
                     }
                     const std::uint32_t fm = full0 + su * 8U;
@@ -260,7 +259,11 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
                     mbar_expect_tx_gemm(fm, kTxBytesAB);
                     tma_2d_gemm(sA0 + su * kStageBytesA, &tma_a, kc, m_row, fm);
                     tma_2d_gemm(sB0 + su * kStageBytesB, &tma_b, kc, n_col, fm);
-                    ++pslot;
+                    ++produced;
+                    if (++su == static_cast<std::uint32_t>(kStages)) {
+                        su = 0U;
+                        e_ph ^= 1U;
+                    }
                 }
             }
         }
@@ -275,7 +278,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
         [[maybe_unused]] float local_max = 0.0f;
         [[maybe_unused]] float b_lo[8]{}, b_hi[8]{};
         [[maybe_unused]] int cur_nt = -1;
-        int cslot = 0;
+        std::uint32_t su = 0U, f_ph = 0U;
 
         for (int t = t0; t < t1; ++t) {
             const int nt = t / m_tiles, mt = t - nt * m_tiles;
@@ -297,9 +300,6 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
 
             float acc[2][8][4]{};
             for (int kt = 0; kt < k_tiles; ++kt) {
-                const auto su = static_cast<std::uint32_t>(cslot % kStages);
-                const auto f_ph = static_cast<std::uint32_t>((cslot / kStages) & 1);
-                ++cslot;
                 mbar_wait_gemm(full0 + su * 8U, f_ph);
                 const std::uint32_t cur_sA = sA0 + su * kStageBytesA;
                 const std::uint32_t cur_sB = sB0 + su * kStageBytesB;
@@ -334,6 +334,10 @@ __global__ __launch_bounds__(288, 1) void mxfp8_gemm_tma_g4_kernel(
                 }
                 if (elect_one_gemm()) {
                     mbar_arrive_gemm(empty0 + su * 8U);
+                }
+                if (++su == static_cast<std::uint32_t>(kStages)) {
+                    su = 0U;
+                    f_ph ^= 1U;
                 }
             }
             if (t + 1 == t1) {
@@ -513,7 +517,7 @@ void launch_variant(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
 template <int kTileK, int kStages, bool kAIsE5M2, bool kFp8Out>
 void dispatch_bias_full(const Mxfp8GemmG4Params& p, cudaStream_t stream) {
     const bool has_bias = (p.bias != nullptr);
-    const bool full_m = (kTileK == 128) && ((p.m % kGemmTileM) == 0);
+    const bool full_m = ((p.m % kGemmTileM) == 0);
     if constexpr (kAIsE5M2) {
         if (!has_bias) {
             if (full_m) {

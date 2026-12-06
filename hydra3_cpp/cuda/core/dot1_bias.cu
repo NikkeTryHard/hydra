@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #include "detail/ln_common.cuh"
@@ -65,6 +66,36 @@ __global__ __launch_bounds__(kLnBlockThreads) void dot1_bias_bf16_kernel(
     for (int i = lane; i < width; i += 32) {
         acc += __bfloat162float(xr[i]) * __bfloat162float(w[i]);
     }
+    const float sum = warp_sum(acc);
+    if (lane == 0) {
+        out_f32[row] = sum + __bfloat162float(bias[0]);
+    }
+}
+
+__global__ __launch_bounds__(kLnBlockThreads) void dot1_bias_bf16_d512_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ bias,
+    float* __restrict__ out_f32,
+    int rows
+) {
+    const int row = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= rows) {
+        return;
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int c0 = lane * 16;
+    const std::size_t off = static_cast<std::size_t>(row) * 512U + static_cast<std::size_t>(c0);
+    auto dot8 = [](const Bf16x8& xv, const Bf16x8& wv) {
+        const float2 x01 = __bfloat1622float2(xv.v0), w01 = __bfloat1622float2(wv.v0);
+        const float2 x23 = __bfloat1622float2(xv.v1), w23 = __bfloat1622float2(wv.v1);
+        const float2 x45 = __bfloat1622float2(xv.v2), w45 = __bfloat1622float2(wv.v2);
+        const float2 x67 = __bfloat1622float2(xv.v3), w67 = __bfloat1622float2(wv.v3);
+        return x01.x * w01.x + x01.y * w01.y + x23.x * w23.x + x23.y * w23.y + x45.x * w45.x +
+            x45.y * w45.y + x67.x * w67.x + x67.y * w67.y;
+    };
+    const float acc = dot8(load_bf16x8(x + off), load_bf16x8(w + c0)) +
+        dot8(load_bf16x8(x + off + 8U), load_bf16x8(w + c0 + 8));
     const float sum = warp_sum(acc);
     if (lane == 0) {
         out_f32[row] = sum + __bfloat162float(bias[0]);
@@ -163,6 +194,98 @@ __global__ __launch_bounds__(128) void dot1_bias_bwd_bf16_d128_kernel(
     }
 }
 
+__global__ __launch_bounds__(128) void dot1_bias_bwd_bf16_d512_kernel(
+    const float* __restrict__ dy_f32,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ dx,
+    float* __restrict__ dw_f32,
+    float* __restrict__ db_f32,
+    int rows
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c0 = lane * 16;
+    auto unpack8 = [](const Bf16x8& v, float (&f)[8]) {
+        const float2 a = __bfloat1622float2(v.v0), b = __bfloat1622float2(v.v1);
+        const float2 c = __bfloat1622float2(v.v2), d = __bfloat1622float2(v.v3);
+        f[0] = a.x;
+        f[1] = a.y;
+        f[2] = b.x;
+        f[3] = b.y;
+        f[4] = c.x;
+        f[5] = c.y;
+        f[6] = d.x;
+        f[7] = d.y;
+    };
+    float w0[8], w1[8], a0[8]{}, a1[8]{};
+    unpack8(load_bf16x8(w + c0), w0);
+    unpack8(load_bf16x8(w + c0 + 8), w1);
+    float acc_db = 0.0f;
+
+    const int stride = static_cast<int>(gridDim.x) * 4;
+#pragma unroll 1
+    for (int r = static_cast<int>(blockIdx.x) * 4 + warp; r < rows; r += stride) {
+        const float gy = __ldg(dy_f32 + r);
+        const std::size_t base = static_cast<std::size_t>(r) * 512U + static_cast<std::size_t>(c0);
+        float x0[8], x1[8];
+        unpack8(load_bf16x8(x + base), x0);
+        unpack8(load_bf16x8(x + base + 8U), x1);
+        store_bf16x8(
+            dx + base,
+            gy * w0[0],
+            gy * w0[1],
+            gy * w0[2],
+            gy * w0[3],
+            gy * w0[4],
+            gy * w0[5],
+            gy * w0[6],
+            gy * w0[7]
+        );
+        store_bf16x8(
+            dx + base + 8U,
+            gy * w1[0],
+            gy * w1[1],
+            gy * w1[2],
+            gy * w1[3],
+            gy * w1[4],
+            gy * w1[5],
+            gy * w1[6],
+            gy * w1[7]
+        );
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a0[i] = fmaf(gy, x0[i], a0[i]);
+            a1[i] = fmaf(gy, x1[i], a1[i]);
+        }
+        if (lane == 0) {
+            acc_db += gy;
+        }
+    }
+
+    __shared__ float sdw[4][512];
+    __shared__ float sdb[4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sdw[warp][c0 + i] = a0[i];
+        sdw[warp][c0 + 8 + i] = a1[i];
+    }
+    if (lane == 0) {
+        sdb[warp] = acc_db;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int col = tid + k * 128;
+        atomicAdd(&dw_f32[col], sdw[0][col] + sdw[1][col] + sdw[2][col] + sdw[3][col]);
+    }
+    if (tid == 0 && db_f32 != nullptr) {
+        atomicAdd(db_f32, sdb[0] + sdb[1] + sdb[2] + sdb[3]);
+    }
+}
+
 // The grid is ceil(rows / 32) by ceil(width / 128), and each block has 128 threads.
 template <typename T>
 __global__ __launch_bounds__(128) void dot1_bias_bwd_kernel(
@@ -237,6 +360,18 @@ void launch_dot1_bias_bf16(
         );
         return;
     }
+    if (width == 512 &&
+        (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(w)) & 15U) ==
+         0U)) {
+        dot1_bias_bf16_d512_kernel<<<ln_blocks(rows), kLnBlockThreads, 0, stream>>>(
+            x,
+            w,
+            bias,
+            out_f32,
+            rows
+        );
+        return;
+    }
     dot1_bias_bf16_kernel<<<ln_blocks(rows), kLnBlockThreads, 0, stream>>>(
         x,
         w,
@@ -265,6 +400,23 @@ void launch_dot1_bias_bwd_bf16(
         const int need = (rows + 7) / 8;
         const unsigned int blocks = static_cast<unsigned int>(need < 48 ? need : 48);
         dot1_bias_bwd_bf16_d128_kernel<<<blocks, 128U, 0, stream>>>(
+            dy_f32,
+            x,
+            w,
+            dx,
+            dw_f32,
+            db_f32,
+            rows
+        );
+        return;
+    }
+    if (width == 512 &&
+        (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(w) |
+           reinterpret_cast<std::uintptr_t>(dx)) &
+          15U) == 0U)) {
+        const int need = (rows + 3) / 4;
+        const unsigned int blocks = static_cast<unsigned int>(need < 188 ? need : 188);
+        dot1_bias_bwd_bf16_d512_kernel<<<blocks, 128U, 0, stream>>>(
             dy_f32,
             x,
             w,

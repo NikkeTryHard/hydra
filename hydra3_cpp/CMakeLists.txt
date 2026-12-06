@@ -117,6 +117,7 @@ target_compile_options(hydra3_v8_kernels PRIVATE
 add_library(hydra3_nn STATIC
     cuda/g4/g4_profile.cu
     cuda/g4/mxfp8_dw_sm120a_g4.cu
+    cuda/g4/mxfp8_ffn_fwd_sm120a_g4.cu
     cuda/g4/mxfp8_ffn_sm120a_g4.cu
     cuda/g4/mxfp8_gemm_sm120a_g4.cu
     cuda/g4/v7_attnres_bwd_g4.cu
@@ -623,6 +624,7 @@ add_test(NAME hydra3_g4_wave5_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave5>
         mxfp8_gemm_tma_g4_kernel
         g1_gate_proj_dw_g4_kernel
+        mxfp8_ffn_ws288_fwd_g4_kernel
 )
 set_tests_properties(hydra3_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;g4")
 

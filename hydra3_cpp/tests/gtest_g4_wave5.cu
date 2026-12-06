@@ -9,11 +9,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/cublas_ctx.hpp"
+#include "hydra3/kernels/g4/mxfp8_ffn_g4.cuh"
 #include "hydra3/kernels/g4/mxfp8_gemm_g4.cuh"
 #include "hydra3/kernels/g4/v7_ln_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
@@ -512,6 +514,70 @@ TEST(G4Wave5, Mxfp8GemmG4FullMSpecAndPdlParity) {
     cuda_check(cudaStreamSynchronize(stream), "fullm dx");
     check_vec(bf16_to_f32(d_bf_out.get()), ref_dx, 0.9999, 2e-2, "fullm_dx_ref");
     cuda_check(cudaStreamDestroy(stream), "fullm destroy");
+}
+
+TEST(G4Wave5, Mxfp8FfnFwdG4Parity) {
+    if (!sm120a_ffn_fused_available()) {
+        GTEST_SKIP() << "sm_120a FFN fwd requires Blackwell sm_120";
+    }
+    constexpr int kK = 256, kN = 256;
+    constexpr float kSx = 0.25f, kSw = 0.25f, kInvS = 2.0f;
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "ffnfwd stream");
+    std::mt19937_64 rng(0x5A06ULL);
+    for (const int m : {256, 130}) {
+        const bool save_i8 = (m == 256);
+        const auto x_q = make_fp8<__nv_fp8_e4m3>(rng, m, kK, kSx).first;
+        const auto w_q = make_fp8<__nv_fp8_e4m3>(rng, kN, kK, kSw).first;
+        const auto b_bf = make_bf16(rng, static_cast<sz>(kN), -0.5f, 0.5f).first;
+        const sz out_n = static_cast<sz>(m) * kN;
+        Buf<u8> d_x(x_q), d_w(w_q), d_yg(out_n), d_yr(out_n);
+        Buf<Bf16> d_b(b_bf);
+        Buf<std::int8_t> d_ig(out_n), d_ir(out_n);
+        auto* pi8_g = save_i8 ? static_cast<std::int8_t*>(d_ig) : nullptr;
+        auto* pi8_r = save_i8 ? static_cast<std::int8_t*>(d_ir) : nullptr;
+        Buf<float> d_sx(vf{kSx}), d_sw(vf{kSw}), d_invs(vf{kInvS});
+        Buf<u32> d_amg(1U), d_amr(1U);
+        d_amg.a.zero_async(stream);
+        d_amr.a.zero_async(stream);
+        launch_mxfp8_ff0_fwd_gelu_fp8_sm120a_g4(
+            {d_x, d_sx, d_w, d_sw, d_b, d_yg, pi8_g, d_invs, d_amg, m, kK, kN},
+            stream
+        );
+        launch_mxfp8_ff0_fwd_gelu_fp8_sm120a(
+            d_x,
+            d_sx,
+            d_w,
+            d_sw,
+            d_b,
+            d_yr,
+            pi8_r,
+            d_invs,
+            d_amr,
+            m,
+            kK,
+            kN,
+            stream
+        );
+        cuda_check(cudaStreamSynchronize(stream), "ffnfwd sync");
+        check_vec(
+            decode_e4m3(d_yg.get(), kInvS),
+            decode_e4m3(d_yr.get(), kInvS),
+            0.99999,
+            5e-3,
+            "ffn"
+        );
+        if (save_i8) {
+            const auto ig = d_ig.get(), ir = d_ir.get();
+            for (sz i = 0U; i < ig.size(); ++i) {
+                EXPECT_LE(std::abs(int{ig[i]} - int{ir[i]}), 1) << "i=" << i;
+            }
+        }
+        const float ag = std::bit_cast<float>(d_amg.get()[0]);
+        const float ar = std::bit_cast<float>(d_amr.get()[0]);
+        EXPECT_NEAR(ag, ar, 1e-3f);
+    }
+    cuda_check(cudaStreamDestroy(stream), "ffnfwd destroy");
 }
 
 }  // namespace

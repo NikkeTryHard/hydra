@@ -6,6 +6,9 @@
 
 #include "detail/model_debug.hpp"
 #include "detail/trainer_internal.hpp"
+#include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/mxfp8_ffn_g4.cuh"
+#include "hydra3/kernels/g4/mxfp8_gemm_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
 namespace hydra3::detail {
@@ -58,6 +61,9 @@ void forward_bf16_model_encoder(
     const bool use_opt1a =
         run_fp8 && !run_mxfp8_fused && cfg.attn_res && (debug == nullptr) && (W == 256 || W == 512);
     const bool fused_l0 = cfg.attn_res && (cfg.depth > 0) && (debug == nullptr);
+    const bool is_g4 = query_device_profile().is_g4;
+    const bool alias_l0_xin =
+        is_g4 && fused_l0 && run_fp8 && !run_mxfp8_fused && run_qkv_fp8 && use_opt1a;
     const bool emit_g1_probs = run_fp8 && !run_mxfp8_fused && run_qkv_fp8 && cfg.gated_attn;
     // ws.ln_buf ([bs_ch, W] BF16) is unused across the encoder loop in run_fp8;
     // reuse it for [bs_ch, cfg.heads] FP32 G1 gate probabilities.
@@ -81,6 +87,56 @@ void forward_bf16_model_encoder(
             static_cast<std::size_t>(kTokenWidth);
         const std::size_t row_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch) *
             static_cast<std::size_t>(W);
+        auto capture_xin = [&](const __nv_bfloat16* p) {
+            if (debug != nullptr) {
+                download_bf16_as_f32(
+                    p,
+                    static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
+                    debug->x_in,
+                    stream
+                );
+                debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
+            }
+        };
+        auto add_ln_bf16 = [&](__nv_bfloat16* res_out, int nw, int nb, __nv_bfloat16* out, int bb) {
+            kernels::launch_add_ln_fwd_bf16(
+                ws.x_a,
+                ws.x_b,
+                res_out,
+                params.bf16(nw),
+                params.bf16(nb),
+                out,
+                nullptr,
+                nullptr,
+                bs_ch,
+                W,
+                stream,
+                params.bf16(bb)
+            );
+        };
+        auto add_ln_fp8 = [&](const __nv_bfloat16* x_a,
+                              __nv_bfloat16* res_out,
+                              int nw,
+                              int nb,
+                              int slot,
+                              const __nv_bfloat16* bb) {
+            kernels::launch_add_ln_fwd_bf16_to_fp8_e4m3(
+                x_a,
+                ws.x_b,
+                res_out,
+                params.bf16(nw),
+                params.bf16(nb),
+                ws.fp8_a,
+                nullptr,
+                nullptr,
+                sc.inv_scale + slot,
+                sc.amax_cur + slot,
+                bs_ch,
+                W,
+                stream,
+                bb
+            );
+        };
 
         // 1. Token embedding, role bias, norm_in, and (when !attn_res) Layer-0 norm_attn.
         const bool use_fused_embed = (W == 128) && !cfg.attn_res && (cfg.depth > 0) &&
@@ -129,15 +185,7 @@ void forward_bf16_model_encoder(
                     stream
                 );
             }
-            if (debug != nullptr) {
-                download_bf16_as_f32(
-                    ws.x_a,
-                    static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
-                    debug->x_in,
-                    stream
-                );
-                debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
-            }
+            capture_xin(ws.x_a);
         } else {
             cublas.linear_bf16(
                 bs_ch,
@@ -160,7 +208,7 @@ void forward_bf16_model_encoder(
                     params.bf16(ids.norm_in_b),
                     nullptr,
                     ws.res_summaries[0],
-                    ws.x_a,
+                    alias_l0_xin ? nullptr : ws.x_a,
                     nullptr,
                     nullptr,
                     nullptr,
@@ -197,15 +245,7 @@ void forward_bf16_model_encoder(
                     W,
                     stream
                 );
-                if (debug != nullptr) {
-                    download_bf16_as_f32(
-                        cfg.attn_res ? ws.res_summaries[0] : ws.x_a,
-                        static_cast<std::size_t>(BS) * static_cast<std::size_t>(W),
-                        debug->x_in,
-                        stream
-                    );
-                    debug->block_out.resize(static_cast<std::size_t>(cfg.depth));
-                }
+                capture_xin(cfg.attn_res ? ws.res_summaries[0] : ws.x_a);
 
                 if (!cfg.attn_res) {
                     if (run_fp8) {
@@ -256,13 +296,13 @@ void forward_bf16_model_encoder(
                                   const __nv_bfloat16* nw,
                                   const __nv_bfloat16* nb,
                                   __nv_bfloat16* ln_bf16,
-                                  std::uint8_t* ln_fp8,
-                                  const float* inv_sc,
-                                  std::uint32_t* amax_cur,
-                                  const __nv_bfloat16* g1_w,
-                                  const __nv_bfloat16* g1_b,
-                                  float* g1_probs,
-                                  int g1_h) {
+                                  std::uint8_t* ln_fp8 = nullptr,
+                                  const float* inv_sc = nullptr,
+                                  std::uint32_t* amax_cur = nullptr,
+                                  const __nv_bfloat16* g1_w = nullptr,
+                                  const __nv_bfloat16* g1_b = nullptr,
+                                  float* g1_probs = nullptr,
+                                  int g1_h = 0) {
             if (pending_delta.active) {
                 const auto& pd = pending_delta;
                 kernels::launch_block_attnres_delta_fwd_ln_bf16(
@@ -422,22 +462,42 @@ void forward_bf16_model_encoder(
                     if (run_qkv_fp8) {
                         const int s_qkv = fp8_qkv_slot(cfg.depth, l);
                         auto* qkv_fp8_buf = reinterpret_cast<std::uint8_t*>(ws.qkv);
-                        cublas.linear_fp8_e4m3_to_e4m3(
-                            bs_ch,
-                            3 * W,
-                            W,
+                        const int s_la = fp8_fwd_slot(l, Fp8FwdSlot::LnAttn);
+                        const kernels::Mxfp8GemmG4Params qkv_gp{
                             ws.fp8_a,
-                            sc.scale + fp8_fwd_slot(l, Fp8FwdSlot::LnAttn),
                             fb.qkv_w,
+                            sc.scale + s_la,
                             fb.s_qkv_w,
                             params.bf16(b.qkv_b),
                             qkv_fp8_buf,
                             sc.inv_scale + s_qkv,
-                            e4m3_amax(c, s_qkv),
-                            GemmEpilogue::Bias,
-                            stream
-                        );
-                        finish_amax(s_qkv);
+                            sc.amax_cur + s_qkv,
+                            bs_ch,
+                            3 * W,
+                            W,
+                            false,
+                            true
+                        };
+                        if (is_g4 && kernels::mxfp8_gemm_g4_supported(qkv_gp)) {
+                            kernels::launch_mxfp8_gemm_g4(qkv_gp, stream);
+                        } else {
+                            cublas.linear_fp8_e4m3_to_e4m3(
+                                bs_ch,
+                                3 * W,
+                                W,
+                                ws.fp8_a,
+                                sc.scale + s_la,
+                                fb.qkv_w,
+                                fb.s_qkv_w,
+                                params.bf16(b.qkv_b),
+                                qkv_fp8_buf,
+                                sc.inv_scale + s_qkv,
+                                e4m3_amax(c, s_qkv),
+                                GemmEpilogue::Bias,
+                                stream
+                            );
+                            finish_amax(s_qkv);
+                        }
                         kernels::launch_attn_fwd_qkv_fp8_e4m3_g1_to_fp8_e4m3(
                             qkv_fp8_buf,
                             sc.scale + s_qkv,
@@ -522,38 +582,50 @@ void forward_bf16_model_encoder(
                         use_opt1a ? GemmEpilogue::Bias : GemmEpilogue::Default,
                         stream
                     );
-                    kernels::launch_add_ln_fwd_bf16_to_fp8_e4m3(
-                        ws.x_a,
-                        ws.x_b,
+                    add_ln_fp8(
+                        (l == 0 && alias_l0_xin) ? ws.res_summaries[0] : ws.x_a,
                         use_opt1a ? nullptr : (cfg.attn_res ? (ws.encoded + row_off) : ws.x_a),
-                        params.bf16(b.norm_ff_w),
-                        params.bf16(b.norm_ff_b),
-                        ws.fp8_a,
-                        nullptr,
-                        nullptr,
-                        sc.inv_scale + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
-                        sc.amax_cur + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
-                        bs_ch,
-                        W,
-                        stream,
+                        b.norm_ff_w,
+                        b.norm_ff_b,
+                        fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
                         use_opt1a ? nullptr : params.bf16(b.attn_out_b)
                     );
                     if (use_sm120a_ffn) {
-                        kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a(
-                            ws.fp8_a,
-                            sc.scale + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
-                            fb.ff0_w,
-                            fb.s_ff0_w,
-                            params.bf16(b.ff0_b),
-                            ff_act_fp8,
-                            nullptr,
-                            sc.inv_scale + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
-                            sc.amax_cur + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
-                            bs_ch,
-                            W,
-                            F,
-                            stream
-                        );
+                        const int s_ff0 = fp8_fwd_slot(l, Fp8FwdSlot::LnFf);
+                        const int s_ffa = fp8_fwd_slot(l, Fp8FwdSlot::FfAct);
+                        if (is_g4 && (W % 128 == 0)) {
+                            const kernels::Mxfp8FfnFwdG4Params ffn_gp{
+                                ws.fp8_a,
+                                sc.scale + s_ff0,
+                                fb.ff0_w,
+                                fb.s_ff0_w,
+                                params.bf16(b.ff0_b),
+                                ff_act_fp8,
+                                nullptr,
+                                sc.inv_scale + s_ffa,
+                                sc.amax_cur + s_ffa,
+                                bs_ch,
+                                W,
+                                F
+                            };
+                            kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a_g4(ffn_gp, stream);
+                        } else {
+                            kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a(
+                                ws.fp8_a,
+                                sc.scale + s_ff0,
+                                fb.ff0_w,
+                                fb.s_ff0_w,
+                                params.bf16(b.ff0_b),
+                                ff_act_fp8,
+                                nullptr,
+                                sc.inv_scale + s_ffa,
+                                sc.amax_cur + s_ffa,
+                                bs_ch,
+                                W,
+                                F,
+                                stream
+                            );
+                        }
                     } else {
                         cublas.linear_fp8_e4m3_to_e4m3(
                             bs_ch,
@@ -665,52 +737,46 @@ void forward_bf16_model_encoder(
                         }
                     } else if (l + 1 < cfg.depth) {
                         const auto& nb = ids.blocks[lu + 1U];
-                        kernels::launch_add_ln_fwd_bf16_to_fp8_e4m3(
+                        add_ln_fp8(
                             ws.x_a,
-                            ws.x_b,
                             ws.x_a,
-                            params.bf16(nb.norm_attn_w),
-                            params.bf16(nb.norm_attn_b),
-                            ws.fp8_a,
-                            nullptr,
-                            nullptr,
-                            sc.inv_scale + fp8_fwd_slot(l + 1, Fp8FwdSlot::LnAttn),
-                            sc.amax_cur + fp8_fwd_slot(l + 1, Fp8FwdSlot::LnAttn),
-                            bs_ch,
-                            W,
-                            stream,
+                            nb.norm_attn_w,
+                            nb.norm_attn_b,
+                            fp8_fwd_slot(l + 1, Fp8FwdSlot::LnAttn),
                             params.bf16(b.ff2_b)
                         );
                     } else {
-                        kernels::launch_add_ln_fwd_bf16(
-                            ws.x_a,
-                            ws.x_b,
+                        add_ln_bf16(
                             (debug != nullptr) ? ws.x_a : nullptr,
-                            params.bf16(ids.norm_out_w),
-                            params.bf16(ids.norm_out_b),
+                            ids.norm_out_w,
+                            ids.norm_out_b,
                             ws.encoded + row_off,
-                            nullptr,
-                            nullptr,
-                            bs_ch,
-                            W,
-                            stream,
-                            params.bf16(b.ff2_b)
+                            b.ff2_b
                         );
                     }
                 }
             } else {
-                cublas.linear_bf16(
-                    bs_ch,
-                    3 * W,
-                    W,
-                    ws.ln_buf,
-                    params.bf16(b.qkv_w),
-                    params.bf16(b.qkv_b),
-                    ws.qkv,
-                    GemmEpilogue::Bias,
-                    nullptr,
-                    stream
-                );
+                auto lin_bf16 = [&](int n_out,
+                                    int k_in,
+                                    const __nv_bfloat16* x,
+                                    int wid,
+                                    int bid,
+                                    __nv_bfloat16* y,
+                                    GemmEpilogue epi) {
+                    cublas.linear_bf16(
+                        bs_ch,
+                        n_out,
+                        k_in,
+                        x,
+                        params.bf16(wid),
+                        (bid >= 0) ? params.bf16(bid) : nullptr,
+                        y,
+                        epi,
+                        nullptr,
+                        stream
+                    );
+                };
+                lin_bf16(3 * W, W, ws.ln_buf, b.qkv_w, b.qkv_b, ws.qkv, GemmEpilogue::Bias);
                 kernels::launch_attn_fwd_qkv_bf16(
                     ws.qkv,
                     ws.attn_o,
@@ -738,56 +804,16 @@ void forward_bf16_model_encoder(
                         stream
                     );
                 }
-                cublas.linear_bf16(
-                    bs_ch,
-                    W,
-                    W,
-                    ws.attn_o,
-                    params.bf16(b.attn_out_w),
-                    nullptr,
-                    ws.x_b,
-                    GemmEpilogue::Default,
-                    nullptr,
-                    stream
-                );
-                kernels::launch_add_ln_fwd_bf16(
-                    ws.x_a,
-                    ws.x_b,
+                lin_bf16(W, W, ws.attn_o, b.attn_out_w, -1, ws.x_b, GemmEpilogue::Default);
+                add_ln_bf16(
                     cfg.attn_res ? (ws.encoded + row_off) : ws.x_a,
-                    params.bf16(b.norm_ff_w),
-                    params.bf16(b.norm_ff_b),
+                    b.norm_ff_w,
+                    b.norm_ff_b,
                     ws.ln_buf,
-                    nullptr,
-                    nullptr,
-                    bs_ch,
-                    W,
-                    stream,
-                    params.bf16(b.attn_out_b)
+                    b.attn_out_b
                 );
-                cublas.linear_bf16(
-                    bs_ch,
-                    F,
-                    W,
-                    ws.ln_buf,
-                    params.bf16(b.ff0_w),
-                    params.bf16(b.ff0_b),
-                    ff_h1_buf,
-                    GemmEpilogue::GeluBias,
-                    nullptr,
-                    stream
-                );
-                cublas.linear_bf16(
-                    bs_ch,
-                    W,
-                    F,
-                    ff_h1_buf,
-                    params.bf16(b.ff2_w),
-                    nullptr,
-                    ws.x_b,
-                    GemmEpilogue::Default,
-                    nullptr,
-                    stream
-                );
+                lin_bf16(F, W, ws.ln_buf, b.ff0_w, b.ff0_b, ff_h1_buf, GemmEpilogue::GeluBias);
+                lin_bf16(W, F, ff_h1_buf, b.ff2_w, -1, ws.x_b, GemmEpilogue::Default);
                 if (cfg.attn_res) {
                     __nv_bfloat16* p_dst = r_seg_end
                         ? ws.res_summaries[static_cast<std::size_t>(r_s + 1)]
@@ -817,34 +843,14 @@ void forward_bf16_model_encoder(
                     }
                 } else if (l + 1 < cfg.depth) {
                     const auto& nb = ids.blocks[lu + 1U];
-                    kernels::launch_add_ln_fwd_bf16(
-                        ws.x_a,
-                        ws.x_b,
-                        ws.x_a,
-                        params.bf16(nb.norm_attn_w),
-                        params.bf16(nb.norm_attn_b),
-                        ws.ln_buf,
-                        nullptr,
-                        nullptr,
-                        bs_ch,
-                        W,
-                        stream,
-                        params.bf16(b.ff2_b)
-                    );
+                    add_ln_bf16(ws.x_a, nb.norm_attn_w, nb.norm_attn_b, ws.ln_buf, b.ff2_b);
                 } else {
-                    kernels::launch_add_ln_fwd_bf16(
-                        ws.x_a,
-                        ws.x_b,
+                    add_ln_bf16(
                         (debug != nullptr) ? ws.x_a : nullptr,
-                        params.bf16(ids.norm_out_w),
-                        params.bf16(ids.norm_out_b),
+                        ids.norm_out_w,
+                        ids.norm_out_b,
                         ws.encoded + row_off,
-                        nullptr,
-                        nullptr,
-                        bs_ch,
-                        W,
-                        stream,
-                        params.bf16(b.ff2_b)
+                        b.ff2_b
                     );
                 }
             }
@@ -872,14 +878,7 @@ void forward_bf16_model_encoder(
                 (debug != nullptr) ? ws.x_a : nullptr,
                 params.bf16(ids.norm_out_w),
                 params.bf16(ids.norm_out_b),
-                ws.encoded + row_off,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                0
+                ws.encoded + row_off
             );
         }
     }

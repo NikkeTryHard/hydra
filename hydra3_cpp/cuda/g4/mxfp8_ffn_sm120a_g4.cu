@@ -10,6 +10,7 @@
 #include <string>
 
 #include "detail/mxfp8_common.cuh"
+#include "detail/pdl.cuh"
 #include "hydra3/kernels/g4/mxfp8_ffn_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
@@ -245,6 +246,7 @@ __device__ __forceinline__ void reduce_amax_warps8(
 // Uses pre-transposed w_e4m3_t ([ff, width]) with ldmatrix_x4 (zero MT1616
 // transpose tax), vectorized LDS.128 sPre loads + unpack_64b_row_quad,
 // SMEM exact-erf dGELU LUT (zero SFU stall), and red.global.v2.f32.add bgrad.
+template <bool kFullM>
 __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
     const __grid_constant__ CUtensorMap tma_a,
     const __grid_constant__ CUtensorMap tma_b,
@@ -263,9 +265,10 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
+    const float init_alpha = (tid < 256) ? ((*p.d_scale_dy) * (*p.d_scale_w)) : 0.0f;
     auto* s_lut = reinterpret_cast<float*>(smem + kWsDxG4LutOff);
     if (tid < 256) {
-        s_lut[tid] = __ldg(&kDgeluI8LutG4[tid]);
+        s_lut[tid] = __ldg(&kDgeluI8LutG4[tid]) * init_alpha;
     }
     if (warp == 0 && elect_one_ws()) {
         mbar_pairs_ws<kWsStages, true>(full0, empty0);
@@ -276,6 +279,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
         asm volatile("prefetch.tensormap [%0];\n" : : "l"(&tma_pre) : "memory");
     }
     __syncthreads();
+    detail::pdl_wait();
 
     const int k_tiles = p.k / kWsTileK;
     const int m_tiles = (p.m + kWsTileM - 1) / kWsTileM;
@@ -315,6 +319,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                 }
             }
         }
+        detail::pdl_trigger();
     } else {
         const int warp_m = (warp >> 1) * 32, warp_n = (warp & 1) * 64;
         const int a_lr = lane & 15, a_lc = lane >> 4;
@@ -323,7 +328,6 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
         const int pre_ch = (warp_n >> 4) + q_id;
         const bool db_aligned8 = (p.dbias_f32 != nullptr) &&
             ((reinterpret_cast<std::uintptr_t>(p.dbias_f32) & 7U) == 0U);
-        const float alpha = (*p.d_scale_dy) * (*p.d_scale_w);
         const float inv_s = *p.d_inv_scale_out;
         float local_max = 0.0f;
         float db_lo[8]{}, db_hi[8]{};
@@ -347,17 +351,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                 }
             }
             cur_nt = nt;
-            float acc[2][8][4];
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-                for (int ni = 0; ni < 8; ++ni) {
-                    acc[mi][ni][0] = 0.0f;
-                    acc[mi][ni][1] = 0.0f;
-                    acc[mi][ni][2] = 0.0f;
-                    acc[mi][ni][3] = 0.0f;
-                }
-            }
+            float acc[2][8][4]{};
 
             for (int kt = 0; kt < k_tiles; ++kt) {
                 const auto su = static_cast<std::uint32_t>(cslot % kWsStages);
@@ -399,6 +393,9 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
             const auto pf_ph = static_cast<std::uint32_t>((pre_idx / kWsPreStages) & 1);
             ++pre_idx;
             mbar_wait_ws(pre_full0 + ps_u * 8U, pf_ph);
+            if (t + 1 == t_end) {
+                detail::pdl_trigger();
+            }
             const std::uint8_t* cur_sPre =
                 smem + kWsPreOff + static_cast<std::size_t>(ps_u) * kWsStageBytesPre;
 
@@ -408,7 +405,7 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                 for (int sub = 0; sub < 2; ++sub) {
                     const int lr = warp_m + mi * 16 + g_row + sub * 8;
                     const int gr = m_row + lr;
-                    const bool valid = (gr < p.m);
+                    const bool valid = kFullM || (gr < p.m);
                     const std::size_t off =
                         static_cast<std::size_t>(gr) * static_cast<std::size_t>(p.n) +
                         static_cast<std::size_t>(n_col + warp_n + q_id * 16);
@@ -424,9 +421,9 @@ __global__ __launch_bounds__(288, 1) void mxfp8_ffn_ws288_ff2_dx_g4_kernel(
                             static_cast<int>(static_cast<std::int8_t>(pre_p[ni] & 0xFFU));
                         const int qi1 = static_cast<int>(static_cast<std::int8_t>(pre_p[ni] >> 8U));
                         const float g0 =
-                            valid ? (acc[mi][ni][sub * 2 + 0] * alpha * s_lut[qi0 + 128]) : 0.0f;
+                            valid ? (acc[mi][ni][sub * 2 + 0] * s_lut[qi0 + 128]) : 0.0f;
                         const float g1 =
-                            valid ? (acc[mi][ni][sub * 2 + 1] * alpha * s_lut[qi1 + 128]) : 0.0f;
+                            valid ? (acc[mi][ni][sub * 2 + 1] * s_lut[qi1 + 128]) : 0.0f;
                         db_lo[ni] += g0;
                         db_hi[ni] += g1;
                         local_max = fmaxf(local_max, fmaxf(fabsf(g0), fabsf(g1)));
@@ -525,17 +522,16 @@ bool encode_tma_u8(CUtensorMap& map, const void* ptr, int inner, int outer, bool
 void ensure_sm120a_ffn_g4_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
     std::call_once(once, [stream]() {
-        // Temporarily relax thread capture mode if first launch occurs inside a
-        // captured CUDA Graph so the 99.6 KiB dynamic SMEM opt-in still lands.
         const bool capturing = detail::stream_is_capturing(stream);
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
         const bool swapped =
             capturing && (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         (void)cuInit(0U);
-        detail::set_dyn_smem_and_carveout(
-            reinterpret_cast<const void*>(mxfp8_ffn_ws288_ff2_dx_g4_kernel),
-            kWsDxG4SmemBytes
-        );
+        auto reg = [](auto k) {
+            detail::set_dyn_smem_and_carveout(reinterpret_cast<const void*>(k), kWsDxG4SmemBytes);
+        };
+        reg(mxfp8_ffn_ws288_ff2_dx_g4_kernel<true>);
+        reg(mxfp8_ffn_ws288_ff2_dx_g4_kernel<false>);
         if (swapped) {
             (void)cudaThreadExchangeStreamCaptureMode(&mode);
         }
@@ -583,8 +579,18 @@ void launch_mxfp8_ff2_dx_dgelu_bgrad_e5m2_sm120a_g4(
         p.n,
         p.k
     };
-    const auto smem_b = static_cast<std::size_t>(kWsDxG4SmemBytes);
-    mxfp8_ffn_ws288_ff2_dx_g4_kernel<<<grid, 288U, smem_b, stream>>>(ta, tb, tp, args);
+    cudaLaunchAttribute attr{};
+    const cudaLaunchConfig_t cfg = detail::launch_config_pdl(
+        dim3(grid),
+        dim3(288U),
+        static_cast<std::size_t>(kWsDxG4SmemBytes),
+        stream,
+        attr,
+        true
+    );
+    auto* fn = ((p.m % kWsTileM) == 0) ? mxfp8_ffn_ws288_ff2_dx_g4_kernel<true>
+                                       : mxfp8_ffn_ws288_ff2_dx_g4_kernel<false>;
+    (void)cudaLaunchKernelEx(&cfg, fn, ta, tb, tp, args);
 }
 
 }  // namespace hydra3::kernels

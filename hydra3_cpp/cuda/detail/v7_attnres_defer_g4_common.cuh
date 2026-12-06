@@ -7,12 +7,37 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "ln_common.cuh"
 #include "pdl.cuh"
 #include "v7_common.cuh"
 
 namespace hydra3::kernels::detail {
+
+template <bool kPerWarp>
+struct BgSmem {
+    float buf[kPerWarp ? 4U : 1U][16U][32U];
+};
+
+__device__ __forceinline__ void defer_store_smem_bf16x8(
+    uint4 (&arr)[2U][32U],
+    int half_idx,
+    int lane,
+    const Bf16x8& v
+) {
+    uint4 raw{};
+    std::memcpy(&raw, &v, sizeof(raw));
+    arr[half_idx][lane] = raw;
+}
+
+__device__ __forceinline__ Bf16x8
+defer_load_smem_bf16x8(const uint4 (&arr)[2U][32U], int half_idx, int lane) {
+    const uint4 raw = arr[half_idx][lane];
+    Bf16x8 out{};
+    std::memcpy(&out, &raw, sizeof(out));
+    return out;
+}
 
 template <std::size_t kElems>
 struct DeferRegAcc {
@@ -110,8 +135,9 @@ __device__ __forceinline__ void defer_flush_reg16(
     __syncthreads();
 }
 
+template <bool kPerWarpBg>
 __device__ __forceinline__ void defer_finish_bgrad_and_amax(
-    const float (&s_bg)[16U][32U],
+    const BgSmem<kPerWarpBg>& s_bg,
     float (&s_max)[4U],
     int tid,
     int lane,
@@ -141,7 +167,20 @@ __device__ __forceinline__ void defer_finish_bgrad_and_amax(
     if (has_bgrad && bgrad_f32 != nullptr) {
         for (int pair_idx = tid; pair_idx < 256; pair_idx += 128) {
             const int cl = pair_idx >> 3, j0 = (pair_idx & 7) * 2;
-            defer_red_global_add_f32_pair(bgrad_f32, pair_idx * 2, s_bg[j0][cl], s_bg[j0 + 1][cl]);
+            if constexpr (kPerWarpBg) {
+                const float v0 = s_bg.buf[0][j0][cl] + s_bg.buf[1][j0][cl] + s_bg.buf[2][j0][cl] +
+                    s_bg.buf[3][j0][cl];
+                const float v1 = s_bg.buf[0][j0 + 1][cl] + s_bg.buf[1][j0 + 1][cl] +
+                    s_bg.buf[2][j0 + 1][cl] + s_bg.buf[3][j0 + 1][cl];
+                defer_red_global_add_f32_pair(bgrad_f32, pair_idx * 2, v0, v1);
+            } else {
+                defer_red_global_add_f32_pair(
+                    bgrad_f32,
+                    pair_idx * 2,
+                    s_bg.buf[0][j0][cl],
+                    s_bg.buf[0][j0 + 1][cl]
+                );
+            }
         }
     }
 }
@@ -149,7 +188,7 @@ __device__ __forceinline__ void defer_finish_bgrad_and_amax(
 template <int kN, int kRowSlots>
 __device__ __forceinline__ Bf16x16 defer_stage_sources_and_qdot(
     const __nv_bfloat16* const (&s_ptrs)[5U],
-    std::uint32_t (&src_smem)[4U][static_cast<std::size_t>(kRowSlots)][8U][32U],
+    uint4 (&src_smem)[4U][static_cast<std::size_t>(kRowSlots)][2U][32U],
     const Bf16x8& q0,
     const Bf16x8& q1,
     const float (&s_a)[4U][static_cast<std::size_t>(kN)],
@@ -163,8 +202,8 @@ __device__ __forceinline__ Bf16x16 defer_stage_sources_and_qdot(
 #pragma unroll 1
     for (int k = 0; k < kN; ++k) {
         const Bf16x16 vk = load_bf16x16_stream(s_ptrs[k] + rc);
-        store_smem_bf16x8(src_smem[warp][k], 0, lane, vk.lo);
-        store_smem_bf16x8(src_smem[warp][k], 4, lane, vk.hi);
+        defer_store_smem_bf16x8(src_smem[warp][k], 0, lane, vk.lo);
+        defer_store_smem_bf16x8(src_smem[warp][k], 1, lane, vk.hi);
         defer_fma16_arr(vk, s_a[warp][k], xf);
         const float qd = warp_sum(dot8(q0, vk.lo) + dot8(q1, vk.hi));
         if (lane == 0) {
@@ -262,7 +301,7 @@ __device__ __forceinline__ Bf16x16 defer_compute_ln_bwd_dy_ar(
 template <int kN, int kRowSlots>
 __device__ __forceinline__ void defer_compute_softmax_bwd(
     const Bf16x16& dy_ar,
-    const std::uint32_t (&src_smem)[4U][static_cast<std::size_t>(kRowSlots)][8U][32U],
+    const uint4 (&src_smem)[4U][static_cast<std::size_t>(kRowSlots)][2U][32U],
     const float (&s_a)[4U][static_cast<std::size_t>(kN)],
     float (&s_ds)[4U][static_cast<std::size_t>(kN)],
     int warp,
@@ -270,8 +309,8 @@ __device__ __forceinline__ void defer_compute_softmax_bwd(
 ) {
 #pragma unroll 1
     for (int k = 0; k < kN; ++k) {
-        const Bf16x8 v0 = load_smem_bf16x8(src_smem[warp][k], 0, lane);
-        const Bf16x8 v1 = load_smem_bf16x8(src_smem[warp][k], 4, lane);
+        const Bf16x8 v0 = defer_load_smem_bf16x8(src_smem[warp][k], 0, lane);
+        const Bf16x8 v1 = defer_load_smem_bf16x8(src_smem[warp][k], 1, lane);
         const float da = warp_sum(dot8(dy_ar.lo, v0) + dot8(dy_ar.hi, v1));
         if (lane == 0) {
             s_ds[warp][k] = da;
@@ -290,6 +329,7 @@ __device__ __forceinline__ void defer_compute_softmax_bwd(
     __syncwarp();
 }
 
+template <bool kPerWarpBg>
 __device__ __forceinline__ void defer_emit_fp8_e5m2_and_bgrad(
     const float* acc,
     float inv_sc,
@@ -297,14 +337,46 @@ __device__ __forceinline__ void defer_emit_fp8_e5m2_and_bgrad(
     bool has_bgrad,
     std::uint8_t* fp8_dst,
     std::size_t rc,
-    float (&s_bg)[16U][32U],
+    BgSmem<kPerWarpBg>& s_bg,
+    int warp,
     int lane,
     float& local_max
 ) {
     if (has_bgrad) {
-        unroll_k<0, 16>([&](auto i_tag) {
-            atomicAdd(&s_bg[i_tag.value][lane], acc[i_tag.value]);
-        });
+        if constexpr (kPerWarpBg) {
+            unroll_k<0, 16>([&](auto i_tag) {
+                s_bg.buf[warp][i_tag.value][lane] += acc[i_tag.value];
+            });
+        } else {
+            auto add_bg4 = [&](auto base_tag) {
+                constexpr int kB = decltype(base_tag)::value;
+                atomicAdd(&s_bg.buf[0][kB + 0][lane], acc[kB + 0]);
+                atomicAdd(&s_bg.buf[0][kB + 1][lane], acc[kB + 1]);
+                atomicAdd(&s_bg.buf[0][kB + 2][lane], acc[kB + 2]);
+                atomicAdd(&s_bg.buf[0][kB + 3][lane], acc[kB + 3]);
+            };
+            if (warp == 0) {
+                add_bg4(std::integral_constant<int, 0>{});
+                add_bg4(std::integral_constant<int, 4>{});
+                add_bg4(std::integral_constant<int, 8>{});
+                add_bg4(std::integral_constant<int, 12>{});
+            } else if (warp == 1) {
+                add_bg4(std::integral_constant<int, 4>{});
+                add_bg4(std::integral_constant<int, 8>{});
+                add_bg4(std::integral_constant<int, 12>{});
+                add_bg4(std::integral_constant<int, 0>{});
+            } else if (warp == 2) {
+                add_bg4(std::integral_constant<int, 8>{});
+                add_bg4(std::integral_constant<int, 12>{});
+                add_bg4(std::integral_constant<int, 0>{});
+                add_bg4(std::integral_constant<int, 4>{});
+            } else {
+                add_bg4(std::integral_constant<int, 12>{});
+                add_bg4(std::integral_constant<int, 0>{});
+                add_bg4(std::integral_constant<int, 4>{});
+                add_bg4(std::integral_constant<int, 8>{});
+            }
+        }
     }
     if (has_fp8) {
         local_max = fmaxf(

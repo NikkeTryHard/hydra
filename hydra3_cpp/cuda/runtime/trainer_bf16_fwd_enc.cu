@@ -7,6 +7,7 @@
 
 #include "detail/trainer_internal.hpp"
 #include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/mxfp8_ffn_g4.cuh"
 #include "hydra3/kernels/g4/mxfp8_gemm_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
@@ -509,21 +510,39 @@ void forward_bf16_encoder(
                         use_g4_opt1a ? nullptr : params.bf16(b.attn_out_b)
                     );
                     if (use_sm120a_ffn) {
-                        kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a(
-                            ws.ln_ff_fp8[lu] + row_off,
-                            sc.scale + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
-                            fb.ff0_w,
-                            fb.s_ff0_w,
-                            params.bf16(b.ff0_b),
-                            ws.ff0_act_fp8[lu] + ff_off,
-                            ws.ff0_pre_i8[lu] + ff_off,
-                            sc.inv_scale + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
-                            sc.amax_cur + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
-                            bs_ch,
-                            W,
-                            F,
-                            stream
-                        );
+                        if (query_device_profile().is_g4 && (W % 128 == 0)) {
+                            const kernels::Mxfp8FfnFwdG4Params fp{
+                                ws.ln_ff_fp8[lu] + row_off,
+                                sc.scale + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
+                                fb.ff0_w,
+                                fb.s_ff0_w,
+                                params.bf16(b.ff0_b),
+                                ws.ff0_act_fp8[lu] + ff_off,
+                                ws.ff0_pre_i8[lu] + ff_off,
+                                sc.inv_scale + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
+                                sc.amax_cur + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
+                                bs_ch,
+                                W,
+                                F,
+                            };
+                            kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a_g4(fp, stream);
+                        } else {
+                            kernels::launch_mxfp8_ff0_fwd_gelu_fp8_sm120a(
+                                ws.ln_ff_fp8[lu] + row_off,
+                                sc.scale + fp8_fwd_slot(l, Fp8FwdSlot::LnFf),
+                                fb.ff0_w,
+                                fb.s_ff0_w,
+                                params.bf16(b.ff0_b),
+                                ws.ff0_act_fp8[lu] + ff_off,
+                                ws.ff0_pre_i8[lu] + ff_off,
+                                sc.inv_scale + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
+                                sc.amax_cur + fp8_fwd_slot(l, Fp8FwdSlot::FfAct),
+                                bs_ch,
+                                W,
+                                F,
+                                stream
+                            );
+                        }
                     } else {
                         __nv_bfloat16* ff0_pre_dst = use_ff0_pre_i8
                             ? ((enc_chunks == 1) ? ws.buf_3d_a : ws.ff0_pre_scratch)

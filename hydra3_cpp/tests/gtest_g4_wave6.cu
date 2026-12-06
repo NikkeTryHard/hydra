@@ -454,34 +454,7 @@ TEST(G4Wave6, TrainerV7FullStepWave6G4ParityAndGraphCapture) {
         EXPECT_NE(ws_w6.attnres_g4_dh_final, nullptr);
         PolicyTrainWorkspace ws_base(cfg, kB, kCap, true, true);
         ws_base.attnres_g4_dh_final = nullptr;
-        auto run_and_get = [&](PolicyTrainWorkspace& ws) {
-            launch_fp8_init_delayed_scales(ws.fp8_scales, nullptr);
-            for (int w = 0; w < 3; ++w) {
-                tr.forward_backward_bf16(
-                    params,
-                    optim,
-                    ws,
-                    d_tb,
-                    d_desc,
-                    d_off,
-                    d_lc,
-                    d_ch,
-                    d_tgt,
-                    d_olp,
-                    d_ov,
-                    kB,
-                    kN,
-                    ppo,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    true,
-                    nullptr
-                );
-            }
-            const u32 freeze = 1U;
-            cpy(ws.fp8_scales.freeze_flag, &freeze, sizeof(u32), cudaMemcpyHostToDevice);
+        auto run_one_step = [&](PolicyTrainWorkspace& ws) {
             tr.forward_backward_bf16(
                 params,
                 optim,
@@ -504,14 +477,54 @@ TEST(G4Wave6, TrainerV7FullStepWave6G4ParityAndGraphCapture) {
                 true,
                 nullptr
             );
+        };
+        auto read_grads = [&]() {
             cuda_check(cudaDeviceSynchronize(), "wave6 trainer step sync");
             vf g(params.padded_numel());
             cpy(g.data(), optim.grad_base(), g.size() * 4U, cudaMemcpyDeviceToHost);
             return g;
         };
+        auto run_and_get = [&](PolicyTrainWorkspace& ws) {
+            launch_fp8_init_delayed_scales(ws.fp8_scales, nullptr);
+            for (int w = 0; w < 3; ++w) {
+                run_one_step(ws);
+            }
+            const u32 freeze = 1U;
+            cpy(ws.fp8_scales.freeze_flag, &freeze, sizeof(u32), cudaMemcpyHostToDevice);
+            run_one_step(ws);
+            return read_grads();
+        };
         const vf g_base = run_and_get(ws_base);
+        const sz nsl = static_cast<sz>(ws_base.fp8_scales.total_slots);
+        vf s_base(nsl);
+        cpy(s_base.data(), ws_base.fp8_scales.scale, nsl * sizeof(float), cudaMemcpyDeviceToHost);
+
+        // Shared-scale apples-to-apples parity under identical frozen E4M3/E5M2 delayed scales.
+        launch_fp8_init_delayed_scales(ws_w6.fp8_scales, nullptr);
+        cpy(ws_w6.fp8_scales.scale,
+            ws_base.fp8_scales.scale,
+            nsl * sizeof(float),
+            cudaMemcpyDeviceToDevice);
+        cpy(ws_w6.fp8_scales.inv_scale,
+            ws_base.fp8_scales.inv_scale,
+            nsl * sizeof(float),
+            cudaMemcpyDeviceToDevice);
+        const u32 freeze_w6 = 1U;
+        cpy(ws_w6.fp8_scales.freeze_flag, &freeze_w6, sizeof(u32), cudaMemcpyHostToDevice);
+        run_one_step(ws_w6);
+        const vf g_w6_shared = read_grads();
+        check_vec(g_w6_shared, g_base, 0.9999, 1e-2, "v7_w6_all_grads_shared_scales");
+
+        // Independent delayed-scale warmup exercises ws_w6 amax_cur tracking end-to-end.
         const vf g_w6 = run_and_get(ws_w6);
-        check_vec(g_w6, g_base, 0.9999, 1e-2, "v7_w6_all_grads");
+        vf s_w6(nsl);
+        cpy(s_w6.data(), ws_w6.fp8_scales.scale, nsl * sizeof(float), cudaMemcpyDeviceToHost);
+        for (sz i = 0U; i < nsl; ++i) {
+            ASSERT_TRUE(std::isfinite(s_w6[i]) && s_w6[i] > 0.0f) << "scale slot=" << i;
+            EXPECT_NEAR(s_w6[i], s_base[i], std::max(1e-7f, s_base[i] * 0.12f))
+                << "scale slot=" << i;
+        }
+        check_vec(g_w6, g_base, 0.9999, 1.5e-2, "v7_w6_all_grads");
     }
 
     GraphedMinibatchTrainer mb(cfg, kB, kCap, true);

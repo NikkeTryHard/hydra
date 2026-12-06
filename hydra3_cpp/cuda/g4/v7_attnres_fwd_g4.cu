@@ -128,7 +128,7 @@ compute_delta_lane_w512_g4(const AttnResDeltaFwdLnG4Params& a, std::size_t row_c
     ff.lo = compute_delta_bf16x8_vals(xi.lo, xm.lo, ff.lo, pin.lo, xi_sign, b0);
     ff.hi = compute_delta_bf16x8_vals(xi.hi, xm.hi, ff.hi, pin.hi, xi_sign, b1);
     if (a.delta_dst != nullptr) {
-        store_bf16x16_evict_last(a.delta_dst + row_col, ff);
+        store_bf16x16_stream(a.delta_dst + row_col, ff);
     }
     return ff;
 }
@@ -319,12 +319,12 @@ __global__ __launch_bounds__(
                 }
             };
 
-            const Bf16x16 v_reg0 = load_bf16x16_evict_last(a.sources.ptr[0] + row_col);
+            const Bf16x16 v_reg0 = load_bf16x16_stream(a.sources.ptr[0] + row_col);
             eval_src(0, v_reg0);
             if constexpr (kN >= 3) {
 #pragma unroll 1
                 for (int k_idx = 1; k_idx < kN - 1; ++k_idx) {
-                    const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
+                    const Bf16x16 vk = load_bf16x16_stream(s_ptrs[k_idx] + row_col);
                     store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 0, lane, vk.lo);
                     store_smem_bf16x8(s_src.buf[warp][k_idx - 1], 4, lane, vk.hi);
                     eval_src(k_idx, vk);

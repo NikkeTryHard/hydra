@@ -10,6 +10,7 @@
 #include <mutex>
 
 #include "detail/mxfp8_common.cuh"
+#include "detail/pdl.cuh"
 #include "detail/scorer_common.cuh"
 #include "hydra3/config.hpp"
 #include "hydra3/g4_profile.hpp"
@@ -407,6 +408,7 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
             }
         }
     }
+    detail::pdl_trigger();
 
     if (!any_shg_dirty) {
         return;
@@ -530,9 +532,23 @@ bool launch_fused_desc_edit_bwd_bf16_w512_g4(const ScorerEditBwdG4Params& p, cud
     const unsigned int gx = std::max(1U, std::min(target_bx, max_bx));
     const dim3 grid(gx, 2U);
     if (args.is_edit) {
-        fused_desc_edit_bwd_bf16_w512_g4_kernel<true><<<grid, 128U, 0, stream>>>(args);
+        (void)detail::launch_kernel_pdl(
+            grid,
+            128U,
+            0U,
+            stream,
+            fused_desc_edit_bwd_bf16_w512_g4_kernel<true>,
+            args
+        );
     } else {
-        fused_desc_edit_bwd_bf16_w512_g4_kernel<false><<<grid, 128U, 0, stream>>>(args);
+        (void)detail::launch_kernel_pdl(
+            grid,
+            128U,
+            0U,
+            stream,
+            fused_desc_edit_bwd_bf16_w512_g4_kernel<false>,
+            args
+        );
     }
     return true;
 }

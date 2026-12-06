@@ -32,12 +32,12 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
     const int col = lane * 16, row_stride = static_cast<int>(gridDim.x) * 4;
 
     union WorkSmem {
-        std::uint32_t src[4U][static_cast<std::size_t>(kN)][8U][32U];
+        uint4 src[4U][static_cast<std::size_t>(kN)][2U][32U];
         float ep[4U][16U][33U];
     };
 
     __shared__ WorkSmem s_work;
-    __shared__ float s_bg[16U][32U];
+    __shared__ BgSmem<true> s_bg;
     __shared__ const __nv_bfloat16 *s_ptrs[5U], *s_ext_dh[2U], *s_ext_q[2U];
     __shared__ const float *s_ext_a[2U], *s_ext_dr[2U], *s_ext_c[2U];
     __shared__ float s_a[4U][static_cast<std::size_t>(kN)], s_r[4U][static_cast<std::size_t>(kN)];
@@ -58,8 +58,8 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
         });
         s_inv_scale = (a.next_fp8_e5m2 != nullptr) ? __ldg(a.next_d_inv_scale) : 0.0f;
     }
-    for (int j = warp; j < 16; j += 4) {
-        s_bg[j][lane] = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        s_bg.buf[warp][j][lane] = 0.0f;
     }
     __syncthreads();
     pdl_wait();
@@ -126,14 +126,14 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
                 a.d_c_out[off] = dr * srw;
             }
             if (dr != 0.0f) {
-                defer_fma8_arr(load_smem_bf16x8(s_work.src[warp][k], 0, lane), dr, dq.v);
-                defer_fma8_arr(load_smem_bf16x8(s_work.src[warp][k], 4, lane), dr, dq.v + 8);
+                defer_fma8_arr(defer_load_smem_bf16x8(s_work.src[warp][k], 0, lane), dr, dq.v);
+                defer_fma8_arr(defer_load_smem_bf16x8(s_work.src[warp][k], 1, lane), dr, dq.v + 8);
             }
         }
         {
             const float rk = s_r[warp][kTop], ak = s_a[warp][kTop], dr = s_ds[warp][kTop] * rk;
-            const Bf16x8 v0 = load_smem_bf16x8(s_work.src[warp][kTop], 0, lane);
-            const Bf16x8 v1 = load_smem_bf16x8(s_work.src[warp][kTop], 4, lane);
+            const Bf16x8 v0 = defer_load_smem_bf16x8(s_work.src[warp][kTop], 0, lane);
+            const Bf16x8 v1 = defer_load_smem_bf16x8(s_work.src[warp][kTop], 1, lane);
             float pf[16]{};
             if constexpr (!kOverwriteTop) {
                 defer_fma16_arr(load_bf16x16_evict_last(a.d_top_out + rc), 1.0f, pf);
@@ -160,7 +160,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
                 a.d_top_out + rc,
                 {defer_pack8_arr(pf), defer_pack8_arr(pf + 8)}
             );
-            defer_emit_fp8_e5m2_and_bgrad(
+            defer_emit_fp8_e5m2_and_bgrad<true>(
                 pf,
                 s_inv_scale,
                 has_fp8,
@@ -168,6 +168,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
                 a.next_fp8_e5m2,
                 rc,
                 s_bg,
+                warp,
                 lane,
                 local_max
             );
@@ -175,7 +176,7 @@ __global__ __launch_bounds__(128, kExactDeferMinBlocks) void attnres_bwd_exact_d
         __syncwarp();
     }
 
-    defer_finish_bgrad_and_amax(
+    defer_finish_bgrad_and_amax<true>(
         s_bg,
         s_max,
         tid,
@@ -203,16 +204,17 @@ __global__ __launch_bounds__(
 ) void attnres_bwd_exact_flush_g4_kernel(AttnResBwdFlushG4Params a) {
     constexpr float kInvW = 1.0f / 512.0f;
     constexpr int kBufCnt = kN + kDeferCnt;
+    constexpr bool kPerWarpBg = (kBufCnt <= 6);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int col = lane * 16, row_stride = static_cast<int>(gridDim.x) * 4;
 
     union WorkSmem {
-        std::uint32_t src_dh[4U][static_cast<std::size_t>(kBufCnt)][8U][32U];
+        uint4 src_dh[4U][static_cast<std::size_t>(kBufCnt)][2U][32U];
         float ep[4U][16U][33U];
     };
 
     __shared__ WorkSmem s_work;
-    __shared__ float s_bg[16U][32U];
+    __shared__ BgSmem<kPerWarpBg> s_bg;
     __shared__ const __nv_bfloat16 *s_ptrs[5U], *s_dh_ptrs[4U], *s_def_q[4U];
     __shared__ __nv_bfloat16* ds_ptrs[5U];
     __shared__ float s_a[4U][static_cast<std::size_t>(kN)], s_r[4U][static_cast<std::size_t>(kN)];
@@ -233,8 +235,14 @@ __global__ __launch_bounds__(
         });
         s_inv_scale = (a.next_fp8_e5m2 != nullptr) ? __ldg(a.next_d_inv_scale) : 0.0f;
     }
-    for (int j = warp; j < 16; j += 4) {
-        s_bg[j][lane] = 0.0f;
+    if constexpr (kPerWarpBg) {
+        for (int j = 0; j < 16; ++j) {
+            s_bg.buf[warp][j][lane] = 0.0f;
+        }
+    } else {
+        for (int j = warp; j < 16; j += 4) {
+            s_bg.buf[0][j][lane] = 0.0f;
+        }
     }
     __syncthreads();
     pdl_wait();
@@ -270,8 +278,8 @@ __global__ __launch_bounds__(
         unroll_k<0, kDeferCnt>([&](auto d_tag) {
             constexpr int d = decltype(d_tag)::value;
             const Bf16x16 dh_d = load_bf16x16_stream(s_dh_ptrs[d] + rc);
-            store_smem_bf16x8(s_work.src_dh[warp][kN + d], 0, lane, dh_d.lo);
-            store_smem_bf16x8(s_work.src_dh[warp][kN + d], 4, lane, dh_d.hi);
+            defer_store_smem_bf16x8(s_work.src_dh[warp][kN + d], 0, lane, dh_d.lo);
+            defer_store_smem_bf16x8(s_work.src_dh[warp][kN + d], 1, lane, dh_d.hi);
         });
 
         const Bf16x8 q0 = defer_ldg_bf16x8(a.query + col);
@@ -310,8 +318,8 @@ __global__ __launch_bounds__(
             const float rk = s_r[warp][k], ak = s_a[warp][k], dr = s_ds[warp][k] * rk;
             const bool is_last = (k == kN - 1);
             __nv_bfloat16* const dst = ds_ptrs[k];
-            const Bf16x8 v0 = load_smem_bf16x8(s_work.src_dh[warp][k], 0, lane);
-            const Bf16x8 v1 = load_smem_bf16x8(s_work.src_dh[warp][k], 4, lane);
+            const Bf16x8 v0 = defer_load_smem_bf16x8(s_work.src_dh[warp][k], 0, lane);
+            const Bf16x8 v1 = defer_load_smem_bf16x8(s_work.src_dh[warp][k], 1, lane);
 
             float acc[16]{};
             if constexpr (!kOverwrite) {
@@ -330,8 +338,16 @@ __global__ __launch_bounds__(
             for (int d = 0; d < kDeferCnt; ++d) {
                 const float ad = s_da[warp][d][k], drd = s_ddr[warp][d][k];
                 c_sum += s_dc[warp][d][k];
-                defer_fma8_arr(load_smem_bf16x8(s_work.src_dh[warp][kN + d], 0, lane), ad, acc);
-                defer_fma8_arr(load_smem_bf16x8(s_work.src_dh[warp][kN + d], 4, lane), ad, acc + 8);
+                defer_fma8_arr(
+                    defer_load_smem_bf16x8(s_work.src_dh[warp][kN + d], 0, lane),
+                    ad,
+                    acc
+                );
+                defer_fma8_arr(
+                    defer_load_smem_bf16x8(s_work.src_dh[warp][kN + d], 1, lane),
+                    ad,
+                    acc + 8
+                );
                 defer_fma8_arr(defer_ldg_bf16x8(s_def_q[d] + col), drd, acc);
                 defer_fma8_arr(defer_ldg_bf16x8(s_def_q[d] + col + 8), drd, acc + 8);
             }
@@ -341,7 +357,7 @@ __global__ __launch_bounds__(
             const Bf16x16 out_v{defer_pack8_arr(acc), defer_pack8_arr(acc + 8)};
             if (is_last) {
                 store_bf16x16_evict_last(dst + rc, out_v);
-                defer_emit_fp8_e5m2_and_bgrad(
+                defer_emit_fp8_e5m2_and_bgrad<kPerWarpBg>(
                     acc,
                     s_inv_scale,
                     has_fp8,
@@ -349,6 +365,7 @@ __global__ __launch_bounds__(
                     a.next_fp8_e5m2,
                     rc,
                     s_bg,
+                    warp,
                     lane,
                     local_max
                 );
@@ -359,7 +376,7 @@ __global__ __launch_bounds__(
         __syncwarp();
     }
 
-    defer_finish_bgrad_and_amax(
+    defer_finish_bgrad_and_amax<kPerWarpBg>(
         s_bg,
         s_max,
         tid,

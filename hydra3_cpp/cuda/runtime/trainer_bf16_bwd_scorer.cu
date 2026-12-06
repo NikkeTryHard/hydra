@@ -368,26 +368,14 @@ void PolicyTrainer::backward_bf16_impl(
             true,
             stream
         );
-        kernels::launch_bf16_dw_fp32(
-            ws.priv_out,
-            ws.delta_hid,
-            optim.grad(params, ids.edit2_w),
-            cand_rows,
-            W,
-            W,
-            true,
-            dw_aux
-        );
-        kernels::launch_bf16_dw_fp32(
-            ws.pub_out,
-            ws.desc_hid,
-            optim.grad(params, ids.desc_p2_w),
-            cand_rows,
-            W,
-            W,
-            true,
-            stream
-        );
+        auto dw_mlp = [&](const __nv_bfloat16* dy,
+                          const __nv_bfloat16* x,
+                          int wid,
+                          cudaStream_t s) {
+            kernels::launch_bf16_dw_fp32(dy, x, optim.grad(params, wid), cand_rows, W, W, true, s);
+        };
+        dw_mlp(ws.priv_out, ws.delta_hid, ids.edit2_w, dw_aux);
+        dw_mlp(ws.pub_out, ws.desc_hid, ids.desc_p2_w, stream);
         if (forked_mlp_dw) {
             cuda_check(cudaEventRecord(ev_join_, aux_stream_), "scorer_mlp_dw join record");
             cuda_check(cudaStreamWaitEvent(stream, ev_join_, 0), "scorer_mlp_dw join wait");
@@ -428,11 +416,25 @@ void PolicyTrainer::backward_bf16_impl(
                 dx_cand(ki, dy, id, dx);
             }
         };
-        auto* s3w = params.bf16(ids.score3_w);
+        const bool ping_g4 = g4_aux_fork && is_edit && (ev_a_done_g4_[0] != nullptr);
+        __nv_bfloat16* const d_br0 = ws.d_branch;
+        __nv_bfloat16* const d_br1 = ping_g4 ? (ws.d_branch + cand_w) : ws.d_branch;
+        auto b_async = [&](int ki, const __nv_bfloat16* dy, const __nv_bfloat16* x, int id) {
+            if (!ping_g4) {
+                b_bf16(ki, dy, x, id, ws.d_aux);
+                return;
+            }
+            fork_aux();
+            dx_cand(ki, dy, id, ws.d_aux);
+            dw_cand(ki, dy, x, id, true);
+        };
+        auto dgelu_b = [&](const __nv_bfloat16* pre, int bid) {
+            kernels::launch_dgelu_bgrad_bf16(ws.d_aux, pre, d_br0, g(bid), cand_rows, W, stream);
+        };
         kernels::launch_dot1_bias_bwd_bf16(
             ws.d_logits_f32,
             ws.score_h1,
-            s3w,
+            params.bf16(ids.score3_w),
             ws.d_aux,
             g(ids.score3_w),
             g(ids.score3_b),
@@ -440,55 +442,46 @@ void PolicyTrainer::backward_bf16_impl(
             W,
             stream
         );
-        kernels::launch_dgelu_bgrad_bf16(
-            ws.d_aux,
-            ws.score_h1_pre,
-            ws.d_branch,
-            g(ids.score1_b),
-            cand_rows,
-            W,
-            stream
-        );
-        b_bf16(W, ws.d_branch, ws.score_ln, ids.score1_w, ws.d_aux);
-        float* bg_out = is_edit ? g(ids.fuse3_b) : g(ids.desc_p2_b);
+        dgelu_b(ws.score_h1_pre, ids.score1_b);
+        b_async(W, d_br0, ws.score_ln, ids.score1_w);
+        if (ping_g4) {
+            cuda_check(cudaEventRecord(ev_a_done_g4_[0], aux_stream_), "score1_dw record");
+        }
         kernels::launch_ln_bwd_bf16(
             ws.d_aux,
             rep,
             params.bf16(ids.score_ln_w),
             ws.score_mean,
             ws.score_rstd,
-            ws.d_branch,
+            d_br1,
             g(ids.score_ln_w),
             g(ids.score_ln_b),
             cand_rows,
             W,
             false,
             stream,
-            bg_out,
+            is_edit ? g(ids.fuse3_b) : g(ids.desc_p2_b),
             nullptr,
             nullptr,
             nullptr,
             ws.ln_bwd_partial
         );
         if (is_edit) {
-            b_bf16(W, ws.d_branch, ws.fuse_h1, ids.fuse3_w, ws.d_aux);
-            kernels::launch_dgelu_bgrad_bf16(
-                ws.d_aux,
-                ws.fuse_h1_pre,
-                ws.d_branch,
-                g(ids.fuse1_b),
-                cand_rows,
-                W,
-                stream
-            );
-            b_bf16(2 * W, ws.d_branch, ws.fuse_ln, ids.fuse1_w, ws.d_aux);
-            __nv_bfloat16 *d_priv = ws.d_branch, *d_pub = ws.d_branch + cand_w;
-            auto* flw = params.bf16(ids.fuse_ln_w);
+            b_async(W, d_br1, ws.fuse_h1, ids.fuse3_w);
+            if (ping_g4) {
+                cuda_check(cudaStreamWaitEvent(stream, ev_a_done_g4_[0], 0), "score1_dw wait");
+            }
+            dgelu_b(ws.fuse_h1_pre, ids.fuse1_b);
+            b_async(2 * W, d_br0, ws.fuse_ln, ids.fuse1_w);
+            if (ping_g4) {
+                join_aux();
+            }
+            __nv_bfloat16 *d_priv = d_br0, *d_pub = ws.d_branch + cand_w;
             kernels::launch_cat2_ln_bwd_bf16(
                 ws.d_aux,
                 ws.priv_out,
                 ws.pub_out,
-                flw,
+                params.bf16(ids.fuse_ln_w),
                 ws.fuse_mean,
                 ws.fuse_rstd,
                 d_priv,

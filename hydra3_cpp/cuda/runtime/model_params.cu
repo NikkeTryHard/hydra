@@ -529,14 +529,26 @@ PolicyForwardWorkspace::PolicyForwardWorkspace(
     fp8_scales.total_slots = fp8_e4m3_slots(cfg.depth);
     kernels::launch_fp8_init_delayed_scales(fp8_scales, nullptr);
     l2_persist_base = x_a;
-    // Pin x_a + fp8_a (~14.6 MiB at B=1024), preserving >33 MiB of normal L2
-    // for qkv, weights, and scorer intermediates. On G4 at large batch (e.g.
-    // G=4096), shift the window base to fp8_a if x_a + fp8_a exceeds hardware
-    // max_window_bytes so fp8_a stays inside the AccessPolicyWindow.
+    // Pin x_a + fp8_a on !is_g4; on G4 W>=512 pin active fp8_a chunk within L2 persist budget.
     l2_persist_bytes = bo.qkv - bo.xa;
     const auto& prof = query_device_profile();
     const auto window_cap = static_cast<std::size_t>(prof.max_window_bytes);
-    if (prof.is_g4 && window_cap > 0U && l2_persist_bytes > window_cap) {
+    if (prof.is_g4 && W >= 512U) {
+        const std::size_t b_ch =
+            std::min<std::size_t>(B, static_cast<std::size_t>(prof.enc_rollout_chunk_w512));
+        std::size_t cap = std::min(
+            bo.qkv - bo.fp8a,
+            std::max(b_ch * S * W, B * static_cast<std::size_t>(kTileFaces) * W)
+        );
+        if (prof.max_persist_l2_bytes > 0U) {
+            cap = std::min(cap, static_cast<std::size_t>(prof.max_persist_l2_bytes) / 2U);
+        }
+        if (window_cap > 0U) {
+            cap = std::min(cap, window_cap);
+        }
+        l2_persist_base = fp8_a;
+        l2_persist_bytes = cap;
+    } else if (prof.is_g4 && window_cap > 0U && l2_persist_bytes > window_cap) {
         l2_persist_base = fp8_a;
         l2_persist_bytes = std::min(bo.qkv - bo.fp8a, window_cap);
     }
