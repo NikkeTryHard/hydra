@@ -273,19 +273,20 @@ add_test(NAME hydra3_gtest_v8_kernels
 set_tests_properties(hydra3_gtest_v8_kernels PROPERTIES LABELS "gpu;unit;v8" RESOURCE_GROUPS "gpu:1" COST 10)
 
 foreach(_gtest_spec
-    "hydra3_gtest_mxfp8;tests/gtest_mxfp8_gemm.cu;mxfp8."
-    "hydra3_gtest_attn;tests/gtest_attn.cu;attn."
-    "hydra3_gtest_ln;tests/gtest_layernorm_ew.cu;ln."
-    "hydra3_gtest_scorer_opt;tests/gtest_scorer_loss_opt.cu;scorer_opt."
-    "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp."
-    "hydra3_gtest_v7;tests/gtest_v7.cu;v7."
-    "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl."
-    "hydra3_gtest_g4;tests/gtest_g4_kernels.cu;g4."
-    "hydra3_gtest_g4_wave3;tests/gtest_g4_wave3.cu;g4_w3."
+    "hydra3_gtest_mxfp8;tests/gtest_mxfp8_gemm.cu;mxfp8.;20"
+    "hydra3_gtest_attn;tests/gtest_attn.cu;attn.;18"
+    "hydra3_gtest_ln;tests/gtest_layernorm_ew.cu;ln.;10"
+    "hydra3_gtest_scorer_opt;tests/gtest_scorer_loss_opt.cu;scorer_opt.;10"
+    "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp.;10"
+    "hydra3_gtest_v7;tests/gtest_v7.cu;v7.;10"
+    "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl.;22"
+    "hydra3_gtest_g4;tests/gtest_g4_kernels.cu;g4.;10"
+    "hydra3_gtest_g4_wave3;tests/gtest_g4_wave3.cu;g4_w3.;20"
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
     list(GET _gtest_spec 2 _gt_prefix)
+    list(GET _gtest_spec 3 _gt_cost)
     add_executable(${_gt_target} ${_gt_src})
     target_link_libraries(${_gt_target} PRIVATE hydra3_nn GTest::gtest_main)
     target_compile_definitions(${_gt_target} PRIVATE
@@ -296,7 +297,7 @@ foreach(_gtest_spec
     add_test(NAME ${_gt_target}
         COMMAND ${_gt_target} --gtest_brief=1
     )
-    set_tests_properties(${_gt_target} PROPERTIES LABELS "gpu;unit" RESOURCE_GROUPS "gpu:1" COST 10)
+    set_tests_properties(${_gt_target} PROPERTIES LABELS "gpu;unit" RESOURCE_GROUPS "gpu:1" COST ${_gt_cost})
 endforeach()
 target_sources(hydra3_gtest_v7_rl PRIVATE tests/gtest_bc_upgrade.cu)
 
@@ -323,10 +324,12 @@ target_link_libraries(hydra3_gradcheck PRIVATE hydra3_nn)
 set_target_properties(hydra3_gradcheck PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gradcheck PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 
-# Generate CTest GPU resource spec (8 concurrent lightweight GPU slots on 1 device).
+# Generate CTest GPU resource spec (concurrent lightweight GPU slots on 1 device).
+find_program(HYDRA3_PYTHON3 python3 REQUIRED)
+set(HYDRA3_CTEST_GPU_SLOTS "12" CACHE STRING "Concurrent CTest GPU slots on local device")
 set(HYDRA3_CTEST_RESOURCES "${CMAKE_BINARY_DIR}/ctest_resources.json")
 file(WRITE "${HYDRA3_CTEST_RESOURCES}"
-"{\n  \"version\": { \"major\": 1, \"minor\": 0 },\n  \"local\": [\n    { \"gpu\": [ { \"id\": \"0\", \"slots\": 8 } ] }\n  ]\n}\n"
+"{\n  \"version\": { \"major\": 1, \"minor\": 0 },\n  \"local\": [\n    { \"gpu\": [ { \"id\": \"0\", \"slots\": ${HYDRA3_CTEST_GPU_SLOTS} } ] }\n  ]\n}\n"
 )
 
 gtest_discover_tests(hydra3_gtest_host
@@ -345,9 +348,9 @@ add_test(NAME hydra3_selftest
 set_tests_properties(hydra3_selftest PROPERTIES LABELS "cpu;smoke")
 
 add_test(NAME hydra3_code_hygiene
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_code_hygiene.sh ${CMAKE_SOURCE_DIR}
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_code_hygiene.py ${CMAKE_SOURCE_DIR}
 )
-set_tests_properties(hydra3_code_hygiene PROPERTIES LABELS "cpu;lint")
+set_tests_properties(hydra3_code_hygiene PROPERTIES LABELS "cpu;lint" COST 12)
 
 add_test(NAME hydra3_test_phase1
     COMMAND hydra3_test_phase1 ${CMAKE_SOURCE_DIR}/mahcu/assets
@@ -382,7 +385,7 @@ set_tests_properties(hydra3_parity_train_plain PROPERTIES LABELS "gpu;parity" RE
 add_test(NAME hydra3_parity_v7
     COMMAND hydra3_parity_test --mode v7
 )
-set_tests_properties(hydra3_parity_v7 PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 15)
+set_tests_properties(hydra3_parity_v7 PROPERTIES LABELS "gpu;parity" RESOURCE_GROUPS "gpu:2" COST 30)
 
 add_test(NAME hydra3_eval_sanity
     COMMAND hydra3_parity_test --mode eval --tables ${CMAKE_SOURCE_DIR}/mahcu/assets ${CMAKE_SOURCE_DIR}/tests/fixtures/policy_v2_fixture.safetensors
@@ -392,7 +395,7 @@ set_tests_properties(hydra3_eval_sanity PROPERTIES LABELS "gpu;parity" RESOURCE_
 add_test(NAME mahcu_cuda_parity
     COMMAND $<TARGET_FILE:mahcu_cuda_parity> ${CMAKE_SOURCE_DIR}/mahcu/assets
 )
-set_tests_properties(mahcu_cuda_parity PROPERTIES LABELS "gpu;mahcu" RESOURCE_GROUPS "gpu:2" COST 25)
+set_tests_properties(mahcu_cuda_parity PROPERTIES LABELS "gpu;mahcu" RESOURCE_GROUPS "gpu:2" COST 19)
 
 string(JOIN "," _mahcu_req_csv ${MAHCU_SPILL_REQUIRED_ARCHS})
 string(JOIN "," _hydra3_req_csv ${HYDRA3_SPILL_REQUIRED_ARCHS})
@@ -405,12 +408,12 @@ if(NOT "${_forbid_csv}" STREQUAL "")
 endif()
 
 add_test(NAME mahcu_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
 )
 set_tests_properties(mahcu_zero_spill PROPERTIES LABELS "cpu;spill")
 
 add_test(NAME hydra3_nn_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
         attn_fwd_qkv_bf16_kernel
         attn_bwd_qkv_bf16_kernel
         attn_fwd_qkv_fp8_d32_h4_kernel
@@ -493,17 +496,17 @@ add_test(NAME hydra3_nn_zero_spill
         ppo_or_bc_loss_bwd_kernel
         adamw_vec4_kernel
 )
-set_tests_properties(hydra3_nn_zero_spill PROPERTIES LABELS "cpu;spill")
+set_tests_properties(hydra3_nn_zero_spill PROPERTIES LABELS "cpu;spill" COST 12)
 
 add_test(NAME hydra3_mxfp8_ffn_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_mxfp8>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_mxfp8>
         mxfp8_ffn_ws288_fwd_kernel
         mxfp8_ffn_ws288_ff2_dx_kernel
 )
 set_tests_properties(hydra3_mxfp8_ffn_zero_spill PROPERTIES LABELS "cpu;spill")
 
 add_test(NAME hydra3_v7_rl_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v7_rl>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v7_rl>
         compute_gae_and_stats_kernel
         compute_easyppo_crn_weights_kernel
         normalize_easyppo_crn_weights_kernel
@@ -523,7 +526,7 @@ add_test(NAME hydra3_v7_rl_zero_spill
 set_tests_properties(hydra3_v7_rl_zero_spill PROPERTIES LABELS "cpu;spill")
 
 add_test(NAME hydra3_v8_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v8_kernels>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v8_kernels>
         v8_smolgen_bias_fwd_kernel
         v8_smolgen_bias_bwd_kernel
         v8_graph_smoldiff_g1_fwd_kernel
@@ -581,7 +584,7 @@ add_test(NAME hydra3_v8_zero_spill
 set_tests_properties(hydra3_v8_zero_spill PROPERTIES LABELS "cpu;spill;v8")
 
 add_test(NAME hydra3_g4_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4>
         mxfp8_ffn_ws288_ff2_dx_g4_kernel
         ln_bwd_attnres_bwd_w512_g4_kernel
         block_attnres_delta_fwd_ln_w512_g4_kernel
@@ -592,7 +595,7 @@ add_test(NAME hydra3_g4_zero_spill
 set_tests_properties(hydra3_g4_zero_spill PROPERTIES LABELS "cpu;spill;g4")
 
 add_test(NAME hydra3_g4_wave3_zero_spill
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave3>
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave3>
         attn_bwd_qkv_fp8_g1_g4_kernel
         fused_desc_edit_bwd_bf16_w512_g4_kernel
 )
@@ -605,18 +608,18 @@ if(NOT HYDRA3_NPROC OR HYDRA3_NPROC EQUAL 0)
     set(HYDRA3_NPROC 8)
 endif()
 add_custom_target(test-fast
-    COMMAND ${CMAKE_CTEST_COMMAND}
-        --output-on-failure
-        --progress
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/run_test_fast.py
+        "${CMAKE_BINARY_DIR}"
+        "${HYDRA3_CTEST_RESOURCES}"
         -j ${HYDRA3_NPROC}
-        --resource-spec-file "${HYDRA3_CTEST_RESOURCES}"
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-    COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, 8 GPU slots)"
+    COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, ${HYDRA3_CTEST_GPU_SLOTS} GPU slots, CUDA MPS)"
+    USES_TERMINAL
     VERBATIM
 )
 
 add_custom_target(test-sanitizer
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gpu_sanitizers.sh
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/run_gpu_sanitizers.py
         "${CMAKE_BINARY_DIR}"
         "${CMAKE_SOURCE_DIR}/mahcu/assets"
     DEPENDS
@@ -632,6 +635,34 @@ add_custom_target(test-sanitizer
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
     COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
+    USES_TERMINAL
+    VERBATIM
+)
+
+add_custom_target(check-all
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/run_check_all.py
+        "${CMAKE_BINARY_DIR}"
+        "${CMAKE_SOURCE_DIR}/mahcu/assets"
+    DEPENDS
+        mahcu_selftest
+        mahcu_cuda_parity
+        hydra3_selftest
+        hydra3_gtest_host
+        hydra3_gtest_v8_host
+        hydra3_gtest_v7
+        hydra3_gtest_v7_rl
+        hydra3_gtest_scorer_opt
+        hydra3_gtest_scorer_mlp
+        hydra3_gtest_ln
+        hydra3_gtest_attn
+        hydra3_gtest_mxfp8
+        hydra3_gtest_v8_kernels
+        hydra3_gtest_g4
+        hydra3_gtest_g4_wave3
+        hydra3_test_phase1
+        hydra3_parity_test
+        hydra3_gradcheck
+    COMMENT "Running full parallel verification (static analysis || test-fast, then GPU sanitizers)"
     USES_TERMINAL
     VERBATIM
 )
@@ -658,39 +689,16 @@ if(HYDRA3_CPPCHECK)
 endif()
 
 find_program(HYDRA3_CLANG_TIDY clang-tidy)
-find_program(HYDRA3_RUN_CLANG_TIDY run-clang-tidy)
-if(HYDRA3_CLANG_TIDY AND HYDRA3_RUN_CLANG_TIDY)
+if(HYDRA3_CLANG_TIDY)
     add_custom_target(hydra3_clang_tidy
-        COMMAND ${HYDRA3_RUN_CLANG_TIDY}
-            -clang-tidy-binary ${HYDRA3_CLANG_TIDY}
-            -config-file=${CMAKE_SOURCE_DIR}/.clang-tidy
-            -p ${CMAKE_BINARY_DIR}
+        COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/run_clang_tidy_cached.py
+            --clang-tidy ${HYDRA3_CLANG_TIDY}
+            --config-file ${CMAKE_SOURCE_DIR}/.clang-tidy
+            --build-dir ${CMAKE_BINARY_DIR}
+            --cache-dir ${CMAKE_BINARY_DIR}/clang_tidy_cache
             -j ${HYDRA3_NPROC}
-            -quiet
             "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|ppo_diag|ppo_weight_diag|cli_main)\\.cpp$"
-        COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs)"
-        VERBATIM
-    )
-elseif(HYDRA3_CLANG_TIDY)
-    add_custom_target(hydra3_clang_tidy
-        COMMAND ${HYDRA3_CLANG_TIDY}
-            --config-file=${CMAKE_SOURCE_DIR}/.clang-tidy
-            -p ${CMAKE_BINARY_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/seed.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/io_safetensors.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/io_corpus.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/telemetry.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/checkpoint.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/evaluator.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_common.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/bc_eval.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_league.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_diag.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_weight_diag.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_ppo.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_bc.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_main.cpp
-        COMMENT "clang-tidy on hydra3_cpp/src"
+        COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs, cached)"
         VERBATIM
     )
 endif()

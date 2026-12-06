@@ -32,14 +32,19 @@ default = { solve-group = "default" }
 jax-cuda = { features = ["jax-cuda"], solve-group = "jax-cuda" }
 
 [tool.pixi.tasks]
+configure = "cmake --preset default"
+build = "cmake --build build/hydra3 -j"
 build-bc = "cargo build --release --manifest-path native/bc/Cargo.toml"
-cuda-configure = "cmake --preset default"
-cuda-build = "cmake --build build/hydra3 -j"
-cuda-test = "cmake --build build/hydra3 --target test-fast"
-cuda-lint = "cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
+test = "cmake --build build/hydra3 --target test-fast"
+hygiene = "python scripts/check_code_hygiene.py"
+lint-cpp = "cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
+sanitizer = "cmake --build build/hydra3 --target test-sanitizer"
+sanitizer-full = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --full"
+asan = "cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host -j && ctest --preset asan-cpu"
+check-all = "cmake --build build/hydra3 --target check-all"
 engine-parity = { cmd = "python tests/engine_parity.py", env = { JAX_PLATFORMS = "cpu", JAX_COMPILATION_CACHE_DIR = ".pixi/jax-cache-v2", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = "0", JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES = "0" } }
-lint = "ruff check tests/engine_parity.py mahcu/tests"
-format-check = "ruff format --check tests/engine_parity.py mahcu/tests"
+lint = "ruff check scripts tests/engine_parity.py mahcu/tests"
+format-check = "ruff format --check scripts tests/engine_parity.py mahcu/tests"
 
 [tool.ruff]
 target-version = "py315"

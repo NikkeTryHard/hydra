@@ -32,10 +32,22 @@ if(MAHCU_NATIVE)
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
 endif()
 find_program(MAHCU_CCACHE ccache)
-if(MAHCU_CCACHE)
-    set(MAHCU_CCACHE_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/tools/ccache-wrapper.sh")
+find_program(MAHCU_ENV env)
+if(MAHCU_CCACHE AND MAHCU_ENV)
+    set(MAHCU_CCACHE_LAUNCHER
+        ${MAHCU_ENV}
+        "CCACHE_BASEDIR=${CMAKE_SOURCE_DIR}"
+        "CCACHE_NOHASHDIR=1"
+        "CCACHE_COMPRESS=1"
+        "CCACHE_ABSSTDERR=1"
+        "CCACHE_MAXSIZE=30G"
+        ${MAHCU_CCACHE}
+    )
     set(CMAKE_CXX_COMPILER_LAUNCHER ${MAHCU_CCACHE_LAUNCHER})
     set(CMAKE_CUDA_COMPILER_LAUNCHER ${MAHCU_CCACHE_LAUNCHER})
+elseif(MAHCU_CCACHE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${MAHCU_CCACHE})
+    set(CMAKE_CUDA_COMPILER_LAUNCHER ${MAHCU_CCACHE})
 endif()
 
 option(MAHCU_ENABLE_CUDA "Build the CUDA batch kernel" ON)
@@ -88,6 +100,7 @@ target_compile_options(mahcu_cpu_bench PRIVATE ${MAHCU_WARNINGS})
 
 enable_testing()
 add_test(NAME mahcu_selftest COMMAND mahcu_selftest ${CMAKE_CURRENT_SOURCE_DIR}/assets)
+set_tests_properties(mahcu_selftest PROPERTIES LABELS "cpu;mahcu")
 
 if(MAHCU_BUILD_PYTHON)
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)

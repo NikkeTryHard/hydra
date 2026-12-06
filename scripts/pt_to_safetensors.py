@@ -100,9 +100,7 @@ def read_safetensors(path: Path) -> tuple[dict[str, torch.Tensor], dict[str, str
     if 8 + header_len > len(data):
         raise ValueError(f"invalid header length {header_len} in {path}")
     header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    metadata: dict[str, str] = {
-        str(k): str(v) for k, v in header.pop("__metadata__", {}).items()
-    }
+    metadata: dict[str, str] = {str(k): str(v) for k, v in header.pop("__metadata__", {}).items()}
     base = 8 + header_len
     tensors: dict[str, torch.Tensor] = {}
     for name, info in header.items():
@@ -143,18 +141,27 @@ def convert_pt_to_safetensors(src: Path, dst: Path) -> dict[str, str]:
             entry = state_map.get(idx)
             if entry is None:
                 continue
-            s = int(entry["step"].item()) if isinstance(entry["step"], torch.Tensor) else int(entry["step"])
+            s = (
+                int(entry["step"].item())
+                if isinstance(entry["step"], torch.Tensor)
+                else int(entry["step"])
+            )
             if step_val is None:
                 step_val = s
             elif step_val != s:
                 raise ValueError(f"inconsistent AdamW step across params ({step_val} vs {s})")
             tensors[f"opt.m.{key}"] = entry["exp_avg"].detach().cpu().to(torch.float32).contiguous()
-            tensors[f"opt.v.{key}"] = entry["exp_avg_sq"].detach().cpu().to(torch.float32).contiguous()
+            tensors[f"opt.v.{key}"] = (
+                entry["exp_avg_sq"].detach().cpu().to(torch.float32).contiguous()
+            )
         if groups:
             g0 = groups[0]
             opt_meta = {
                 "lr": float(g0.get("lr", 3e-4)),
-                "betas": [float(g0.get("betas", (0.9, 0.999))[0]), float(g0.get("betas", (0.9, 0.999))[1])],
+                "betas": [
+                    float(g0.get("betas", (0.9, 0.999))[0]),
+                    float(g0.get("betas", (0.9, 0.999))[1]),
+                ],
                 "eps": float(g0.get("eps", 1e-8)),
                 "weight_decay": float(g0.get("weight_decay", 1e-2)),
                 "decoupled_weight_decay": True,
@@ -184,9 +191,7 @@ def convert_safetensors_to_pt(src: Path, dst: Path) -> dict[str, Any]:
         raise ValueError(f"expected {FORMAT_V2} metadata in {src}")
     config = json.loads(metadata["config"])
     weights = {
-        k: v.to(torch.float32).contiguous()
-        for k, v in tensors.items()
-        if not k.startswith("opt.")
+        k: v.to(torch.float32).contiguous() for k, v in tensors.items() if not k.startswith("opt.")
     }
     payload: dict[str, Any] = {
         "format": FORMAT_V1,
@@ -229,7 +234,9 @@ def main() -> None:
         for k, v in orig.items():
             diff = float((loaded[k] - v.detach().cpu().to(torch.float32)).abs().max().item())
             assert diff == 0.0, f"round-trip mismatch on {k}: {diff}"
-    print(f"Converted {args.src} -> {args.dst} ({meta['param_count']} params, verified={args.verify})")
+    print(
+        f"Converted {args.src} -> {args.dst} ({meta['param_count']} params, verified={args.verify})"
+    )
 
 
 if __name__ == "__main__":
