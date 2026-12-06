@@ -229,6 +229,11 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
         std::size_t o_dlnfft = 0U;
         const int r_segs = cfg.attn_res_segments();
         const int r_seglen = cfg.attn_res_seg_len();
+        const bool alloc_g4_ar_defer =
+            alloc_g4_fp8_alt && (cfg.width == 512) && (cfg.depth == 8) && (r_seglen == 2);
+        std::size_t o_ar_dh_fin = 0U, o_ar_dr_fin = 0U, o_ar_c_fin = 0U;
+        std::array<std::size_t, 3> o_ar_dh_ch{}, o_ar_dr_ch{}, o_ar_c_ch{};
+        std::size_t ar_ch_rows = 0U;
         if (cfg.attn_res) {
             for (std::size_t i = 0; i < 5U; ++i) {
                 o_rsum[i] = p.reserve<__nv_bfloat16>(bs_elems, 64U);
@@ -251,6 +256,27 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                 o_drsum_bf16[static_cast<std::size_t>(s)] = p.reserve<__nv_bfloat16>(bs_elems, 64U);
             }
             o_dlnfft = p.reserve<__nv_bfloat16>(bs_elems, 64U);
+            if (alloc_g4_ar_defer) {
+                const int enc_ch =
+                    std::max(1, detail::encoder_chunk_count(cfg, max_batch, enable_fp8, true));
+                const std::size_t ch_b = std::min<std::size_t>(
+                    B,
+                    std::max<std::size_t>(
+                        1024U,
+                        (B + static_cast<std::size_t>(enc_ch) - 1U) /
+                            static_cast<std::size_t>(enc_ch)
+                    )
+                );
+                ar_ch_rows = ch_b * S;
+                o_ar_dh_fin = p.reserve<__nv_bfloat16>(bs_elems, 256U);
+                o_ar_dr_fin = p.reserve<float>(B * S * 4U, 64U);
+                o_ar_c_fin = p.reserve<float>(B * S * 4U, 64U);
+                for (std::size_t i = 0U; i < 3U; ++i) {
+                    o_ar_dh_ch[i] = p.reserve<__nv_bfloat16>(ar_ch_rows * W, 256U);
+                    o_ar_dr_ch[i] = p.reserve<float>(ar_ch_rows * 4U, 64U);
+                    o_ar_c_ch[i] = p.reserve<float>(ar_ch_rows * 4U, 64U);
+                }
+            }
         }
 
         bf16_arena_.allocate(p.total_bytes(256U));
@@ -444,6 +470,17 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
                     bf16_arena_.at<__nv_bfloat16>(o_drsum_bf16[static_cast<std::size_t>(s)]);
             }
             d_lnff_tmp = bf16_arena_.at<__nv_bfloat16>(o_dlnfft);
+            if (alloc_g4_ar_defer) {
+                attnres_g4_dh_final = bf16_arena_.at<__nv_bfloat16>(o_ar_dh_fin);
+                attnres_g4_dr_final = bf16_arena_.at<float>(o_ar_dr_fin);
+                attnres_g4_c_final = bf16_arena_.at<float>(o_ar_c_fin);
+                for (std::size_t i = 0U; i < 3U; ++i) {
+                    attnres_g4_dh_ch[i] = bf16_arena_.at<__nv_bfloat16>(o_ar_dh_ch[i]);
+                    attnres_g4_dr_ch[i] = bf16_arena_.at<float>(o_ar_dr_ch[i]);
+                    attnres_g4_c_ch[i] = bf16_arena_.at<float>(o_ar_c_ch[i]);
+                }
+                attnres_g4_ch_rows = ar_ch_rows;
+            }
         }
     }
 

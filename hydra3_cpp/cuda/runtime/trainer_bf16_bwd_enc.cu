@@ -67,6 +67,16 @@ void backward_bf16_encoder(
     // before the layer loop so x_final and d_encoded in stage_pool are dead before buf_3d_a
     // reuses that memory. Emits top-layer ff2_b grad and FP8 E5M2 fp8_grad_res when applicable.
     const int s_last_ff = fp8_bwd_slot(cfg.depth, cfg.depth - 1, Fp8BwdSlot::DResFf);
+    const bool use_g4_defer_ar = detail::g4_deferred_attnres_eligible(
+        cfg,
+        ws,
+        bs_ch,
+        run_fp8,
+        run_mxfp8_fused,
+        can_fork,
+        g4_ev
+    );
+    ws.g4_defer_attnres_active = use_g4_defer_ar;
     if (cfg.attn_res) {
         kernels::AttnResPtrs<__nv_bfloat16> final_ptrs{};
         kernels::AttnResGradBf16Ptrs d_final_ptrs{};
@@ -78,6 +88,19 @@ void backward_bf16_encoder(
             const std::size_t stat_off =
                 static_cast<std::size_t>(c) * static_cast<std::size_t>(bs_ch);
             const std::size_t stat5_off = stat_off * 5U;
+            if (use_g4_defer_ar &&
+                detail::launch_g4_deferred_attnres_final_bwd(
+                    params,
+                    optim,
+                    ws,
+                    c,
+                    bs_ch,
+                    top_fp8,
+                    stream
+                )) {
+                continue;
+            }
+            ws.g4_defer_attnres_active = false;
             for (int i = 0; i <= num_segs; ++i) {
                 final_ptrs.ptr[i] = ws.res_summaries[static_cast<std::size_t>(i)] + row_off;
                 d_final_ptrs.ptr[i] =
@@ -544,6 +567,7 @@ void backward_bf16_encoder(
             join_aux();
         }
     }
+    ws.g4_defer_attnres_active = false;
     if (run_fp8) {
         kernels::launch_fp8_update_delayed_scales(ws.fp8_scales, stream);
     }

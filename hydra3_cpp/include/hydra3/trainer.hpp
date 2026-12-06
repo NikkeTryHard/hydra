@@ -272,6 +272,16 @@ public:
     std::array<__nv_bfloat16*, 5> d_res_summaries_bf16{};  // [B*39, W] BF16
     __nv_bfloat16* d_lnff_tmp = nullptr;  // [B*39, W] BF16
 
+    // G4 Wave 6 deferred AttnRes scratch (0 bytes unless is_g4 && fp8 && W=512 D=8 seg=2).
+    __nv_bfloat16* attnres_g4_dh_final = nullptr;
+    float* attnres_g4_dr_final = nullptr;
+    float* attnres_g4_c_final = nullptr;
+    std::array<__nv_bfloat16*, 3> attnres_g4_dh_ch{};
+    std::array<float*, 3> attnres_g4_dr_ch{};
+    std::array<float*, 3> attnres_g4_c_ch{};
+    std::size_t attnres_g4_ch_rows = 0U;
+    bool g4_defer_attnres_active = false;
+
     // Contiguous hot recurring backward buffers for hardware L2 persistence pinning.
     void* l2_persist_base = nullptr;
     std::size_t l2_persist_bytes = 0U;

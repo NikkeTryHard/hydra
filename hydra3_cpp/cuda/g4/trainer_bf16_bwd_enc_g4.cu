@@ -20,6 +20,7 @@ struct G4ChunkState {
     const PolicyParams& params;
     PolicyOptimState& optim;
     PolicyTrainWorkspace& ws;
+    int chunk_idx;
     int b_ch;
     int bs_ch;
     int w;
@@ -389,51 +390,64 @@ void run_qkv_normattn_step(G4ChunkState& st, int l, int next_a, int next_res) {
     st.fork_aux();
     st.dx_fp8(3 * st.w, st.w, dy, s_dqkv, fb.qkv_w, fb.qkv_wt, fb.s_qkv_w, st.ws.d_branch);
     if (cfg.attn_res) {
-        const int r_seglen = cfg.attn_res_seg_len();
-        const int r_s = l / r_seglen;
-        __nv_bfloat16* d_res_sum_c =
-            st.ws.d_res_summaries_bf16[static_cast<std::size_t>(r_s + 1)] + st.row_off;
-        kernels::AttnResPtrs<__nv_bfloat16> res_ptrs{};
-        kernels::AttnResGradBf16Ptrs d_res_ptrs{};
-        for (int i = 0; i <= r_s; ++i) {
-            res_ptrs.ptr[i] = st.ws.res_summaries[static_cast<std::size_t>(i)] + st.row_off;
-            d_res_ptrs.ptr[i] =
-                st.ws.d_res_summaries_bf16[static_cast<std::size_t>(i)] + st.row_off;
+        const G4DeferredAttnResNext next{next_fp8, prev_ff2_b, next_inv, next_amax};
+        if (!(st.ws.g4_defer_attnres_active &&
+              launch_g4_deferred_attnres_layer_bwd(
+                  st.params,
+                  st.optim,
+                  st.ws,
+                  l,
+                  st.chunk_idx,
+                  st.bs_ch,
+                  next,
+                  st.stream
+              ))) {
+            const int r_seglen = cfg.attn_res_seg_len();
+            const int r_s = l / r_seglen;
+            __nv_bfloat16* d_res_sum_c =
+                st.ws.d_res_summaries_bf16[static_cast<std::size_t>(r_s + 1)] + st.row_off;
+            kernels::AttnResPtrs<__nv_bfloat16> res_ptrs{};
+            kernels::AttnResGradBf16Ptrs d_res_ptrs{};
+            for (int i = 0; i <= r_s; ++i) {
+                res_ptrs.ptr[i] = st.ws.res_summaries[static_cast<std::size_t>(i)] + st.row_off;
+                d_res_ptrs.ptr[i] =
+                    st.ws.d_res_summaries_bf16[static_cast<std::size_t>(i)] + st.row_off;
+            }
+            int n_src = r_s + 1;
+            if ((l % r_seglen) != 0) {
+                res_ptrs.ptr[n_src] = st.ws.res_partial[lu - 1U] + st.row_off;
+                d_res_ptrs.ptr[n_src] = d_res_sum_c;
+                ++n_src;
+            }
+            const std::size_t q_off = lu * static_cast<std::size_t>(st.w);
+            kernels::launch_ln_bwd_attnres_bwd_bf16(
+                st.ws.d_branch,
+                st.ws.d_lnff_tmp + st.row_off,
+                st.params.bf16(b.norm_attn_w),
+                st.ws.ln_attn_mean[lu] + st.stat_off,
+                st.ws.ln_attn_rstd[lu] + st.stat_off,
+                st.grad(b.norm_attn_w),
+                st.grad(b.norm_attn_b),
+                cfg.gated_attn ? (st.ws.attn_gate_dz + st.gate_off) : nullptr,
+                cfg.gated_attn ? st.params.bf16(b.attn_gate_w) : nullptr,
+                cfg.gated_attn ? cfg.heads : 0,
+                res_ptrs,
+                n_src,
+                st.params.bf16(ids.attn_res_q) + q_off,
+                st.ws.res_alpha[lu] + st.stat_off * 5U,
+                st.ws.res_rms_inv[lu] + st.stat_off * 5U,
+                d_res_ptrs,
+                st.grad(ids.attn_res_q) + q_off,
+                st.bs_ch,
+                st.w,
+                false,
+                st.stream,
+                next_fp8,
+                prev_ff2_b,
+                next_inv,
+                next_amax
+            );
         }
-        int n_src = r_s + 1;
-        if ((l % r_seglen) != 0) {
-            res_ptrs.ptr[n_src] = st.ws.res_partial[lu - 1U] + st.row_off;
-            d_res_ptrs.ptr[n_src] = d_res_sum_c;
-            ++n_src;
-        }
-        const std::size_t q_off = lu * static_cast<std::size_t>(st.w);
-        kernels::launch_ln_bwd_attnres_bwd_bf16(
-            st.ws.d_branch,
-            st.ws.d_lnff_tmp + st.row_off,
-            st.params.bf16(b.norm_attn_w),
-            st.ws.ln_attn_mean[lu] + st.stat_off,
-            st.ws.ln_attn_rstd[lu] + st.stat_off,
-            st.grad(b.norm_attn_w),
-            st.grad(b.norm_attn_b),
-            cfg.gated_attn ? (st.ws.attn_gate_dz + st.gate_off) : nullptr,
-            cfg.gated_attn ? st.params.bf16(b.attn_gate_w) : nullptr,
-            cfg.gated_attn ? cfg.heads : 0,
-            res_ptrs,
-            n_src,
-            st.params.bf16(ids.attn_res_q) + q_off,
-            st.ws.res_alpha[lu] + st.stat_off * 5U,
-            st.ws.res_rms_inv[lu] + st.stat_off * 5U,
-            d_res_ptrs,
-            st.grad(ids.attn_res_q) + q_off,
-            st.bs_ch,
-            st.w,
-            false,
-            st.stream,
-            next_fp8,
-            prev_ff2_b,
-            next_inv,
-            next_amax
-        );
     } else {
         if (cfg.gated_attn) {
             kernels::launch_g1_gate_proj_bwd_bf16(
@@ -531,6 +545,7 @@ bool backward_bf16_encoder_fp8_chunk_g4(
         params,
         optim,
         ws,
+        chunk_idx,
         b_ch,
         bs_ch,
         w,

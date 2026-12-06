@@ -120,10 +120,12 @@ add_library(hydra3_nn STATIC
     cuda/g4/mxfp8_ffn_sm120a_g4.cu
     cuda/g4/mxfp8_gemm_sm120a_g4.cu
     cuda/g4/v7_attnres_bwd_g4.cu
+    cuda/g4/v7_attnres_defer_g4.cu
     cuda/g4/v7_attnres_fwd_g4.cu
     cuda/g4/v7_ln_g4.cu
     cuda/g4/attn_bwd_fp8_g4.cu
     cuda/g4/scorer_edit_bwd_g4.cu
+    cuda/g4/trainer_attnres_defer_g4.cu
     cuda/g4/trainer_bf16_bwd_enc_g4.cu
     cuda/core/cublas_plan.cu
     cuda/core/cublas_exec.cu
@@ -286,6 +288,7 @@ foreach(_gtest_spec
     "hydra3_gtest_g4_wave3;tests/gtest_g4_wave3.cu;g4_w3.;20"
     "hydra3_gtest_g4_wave4;tests/gtest_g4_wave4.cu;g4_w4.;20"
     "hydra3_gtest_g4_wave5;tests/gtest_g4_wave5.cu;g4_w5.;20"
+    "hydra3_gtest_g4_wave6;tests/gtest_g4_wave6.cu;g4_w6.;20"
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
@@ -619,6 +622,13 @@ add_test(NAME hydra3_g4_wave5_zero_spill
 )
 set_tests_properties(hydra3_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;g4")
 
+add_test(NAME hydra3_g4_wave6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave6>
+        attnres_bwd_exact_defer_g4_kernel
+        attnres_bwd_exact_flush_g4_kernel
+)
+set_tests_properties(hydra3_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
 ProcessorCount(HYDRA3_NPROC)
@@ -654,6 +664,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
         hydra3_gtest_g4_wave5
+        hydra3_gtest_g4_wave6
     COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
     USES_TERMINAL
     VERBATIM
@@ -681,6 +692,7 @@ add_custom_target(check-all
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
         hydra3_gtest_g4_wave5
+        hydra3_gtest_g4_wave6
         hydra3_test_phase1
         hydra3_parity_test
         hydra3_gradcheck

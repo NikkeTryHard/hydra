@@ -2048,6 +2048,93 @@
           "compute_sanitizer": "memcheck g4 6/6 + wave5 4/4 (0 errors), racecheck g4 6/6 + wave5 4/4 (0 hazards)"
         }
       }
+    },
+    "hydra3_v7_24m_fp8_g4_wave6": {
+      "target_gpu": "Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition: sm_120a, 188 SMs, 128 MB L2, 96 GB GDDR7, CUDA 13.0.88)",
+      "local_verification_gpu": "NVIDIA GeForce RTX 5070 (sm_120a, 48 SMs, 48 MB L2, 12 GB GDDR7, CUDA 13.5)",
+      "changes": "Wave 6 Arch 6B exact deferred AttnRes d_b flush across l=8..2 on G4 (attnres_bwd_exact_defer_g4_kernel + attnres_bwd_exact_flush_g4_kernel replacing intermediate BF16 source gradient RMWs on b_0..3 with compact defer scratch and FP32 accumulation; 0 extra bytes on RTX 5070).",
+      "g4_prof_eager_b2048_nsys": {
+        "nvtx_wall_ms_per_mb": 31.79,
+        "dec_per_s": 64419,
+        "delta_vs_wave51_ms_per_mb": -0.92,
+        "gpu_busy_pct": 98.50,
+        "kernel_sum_ms_per_mb": 40.84,
+        "overlap_x": 1.304,
+        "stream_main_ms_per_mb": 31.01,
+        "stream_aux_ms_per_mb": 9.84,
+        "attnres_ln_ms_per_mb": 13.764,
+        "attnres_ln_delta_vs_wave51_ms_per_mb": -1.065
+      },
+      "g4_e2e_bench_rows": {
+        "protocol": "hydra3 bench --v7 --width 512 --depth 8 --heads 8 --ff 1408 --scorer edit --precision fp8 --generations 1 --epochs 1 (CUDA 13.0.88 on live G4)",
+        "2048_2048": {
+          "games": 2048,
+          "mb": 2048,
+          "decisions": 2185456,
+          "nonfinite_skips": 0,
+          "rollout_ms": 11206.98,
+          "learner_ms": 34224.50,
+          "total_ms": 45431.47,
+          "rollout_dec_per_s": 195009,
+          "learner_dec_per_s": 63856,
+          "e2e_dec_per_s": 48104,
+          "train_ws_mib": 7755.13,
+          "delta_vs_wave51_pct": 2.0
+        },
+        "4096_4096": {
+          "games": 4096,
+          "mb": 4096,
+          "decisions": 4354670,
+          "nonfinite_skips": 0,
+          "rollout_ms": 22101.84,
+          "learner_ms": 67601.03,
+          "total_ms": 89702.87,
+          "rollout_dec_per_s": 197027,
+          "learner_dec_per_s": 64417,
+          "e2e_dec_per_s": 48545,
+          "train_ws_mib": 15381.29,
+          "delta_vs_wave51_pct": 1.9
+        }
+      },
+      "rtx5070_non_regression": {
+        "precision": "fp8",
+        "games": 512,
+        "generations": 1,
+        "epochs": 1,
+        "minibatch": 512,
+        "decisions": 547373,
+        "nonfinite_skips": 0,
+        "rollout_ms": 7250.29,
+        "learner_ms": 23425.86,
+        "total_ms": 30676.15,
+        "rollout_dec_per_s": 75497,
+        "learner_dec_per_s": 23366,
+        "e2e_dec_per_s": 17844,
+        "train_ws_mib": 1855.75
+      },
+      "kernel_resource_usage_sm120a_wave6": {
+        "cuda_13_0_g4": {
+          "attnres_bwd_exact_defer_g4_kernel": {"insts": 5, "reg": "162..164", "stack": 0, "shared_bytes": "21884..30204"},
+          "attnres_bwd_exact_flush_g4_kernel": {"insts": 2, "reg": "168..184", "stack": 0, "shared_bytes": "21996..38948"}
+        },
+        "cuda_13_5_local": {
+          "attnres_bwd_exact_defer_g4_kernel": {"insts": 5, "reg": "156..164", "stack": 0, "shared_bytes": "21884..30204"},
+          "attnres_bwd_exact_flush_g4_kernel": {"insts": 2, "reg": "163..194", "stack": 0, "shared_bytes": "21996..38948"}
+        }
+      },
+      "verification_gates": {
+        "local_cuda_13_5": {
+          "test_fast_ctest": "79/79 passed in 3.61s (all 10 *_zero_spill suites STACK:0, hydra3_code_hygiene passed)",
+          "warnings": "0 host and CUDA warnings (-Werror)",
+          "engine_parity": "PASS (7 checkpoints, 23 turns)",
+          "compute_sanitizer": "hydra3_gtest_g4_wave6 default memcheck 2/2 (0 errors); HYDRA3_FORCE_G4=1 memcheck 2/2 (0 errors) + racecheck 2/2 (0 hazards)"
+        },
+        "live_g4_cuda_13_0": {
+          "zero_spill": "libhydra3_nn.a (9 patterns) and hydra3_gtest_g4_wave6 (2 patterns) STACK:0",
+          "gtest_and_parity": "g4 6/6, g4_wave3 4/4, g4_wave4 4/4, g4_wave5 4/4, g4_wave6 2/2, v7 6/6, v7_rl 13/13, parity --mode v7 PASS",
+          "compute_sanitizer": "memcheck g4 6/6 + wave6 2/2 (0 errors), racecheck g4 6/6 + wave6 2/2 (0 hazards)"
+        }
+      }
     }
   }
 }
