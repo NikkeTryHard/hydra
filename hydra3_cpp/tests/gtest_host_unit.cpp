@@ -861,7 +861,7 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     const auto g4 = make_device_profile(188, 128U * kM, 64U * kM, 128U * kM, 96U * kG, false);
     EXPECT_TRUE(g4.is_g4);
     EXPECT_FALSE(g4.forced_g4_env);
-    EXPECT_EQ(g4.enc_train_chunk_w512, 512);
+    EXPECT_EQ(g4.enc_train_chunk_w512, 1024);
     EXPECT_EQ(g4.enc_rollout_chunk_w512, 256);
     EXPECT_EQ(g4.sm_grid(3U), 564U);
     EXPECT_EQ(g4.sm_grid(6U), 1128U);

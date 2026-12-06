@@ -306,6 +306,11 @@ CublasLtContext::Impl::~Impl() {
     }
     plans.clear();
     release_probe_arena(this);
+    if (fp8_transpose_scratch != nullptr) {
+        (void)cudaFree(fp8_transpose_scratch);
+        fp8_transpose_scratch = nullptr;
+        fp8_transpose_bytes = 0U;
+    }
     if (workspace != nullptr) {
         (void)cudaFree(workspace);
         workspace = nullptr;
@@ -314,6 +319,22 @@ CublasLtContext::Impl::~Impl() {
         (void)cublasLtDestroy(handle);
         handle = nullptr;
     }
+}
+
+void CublasLtContext::Impl::ensure_fp8_transpose_scratch(std::size_t need_bytes) {
+    if (need_bytes <= fp8_transpose_bytes) {
+        return;
+    }
+    if (fp8_transpose_scratch != nullptr) {
+        (void)cudaFree(fp8_transpose_scratch);
+        fp8_transpose_scratch = nullptr;
+        fp8_transpose_bytes = 0U;
+    }
+    cuda_check(
+        cudaMalloc(&fp8_transpose_scratch, need_bytes),
+        "cublasLt fp8 transpose scratch cudaMalloc"
+    );
+    fp8_transpose_bytes = need_bytes;
 }
 
 bool CublasLtContext::Impl::build_and_probe_plan(
@@ -723,6 +744,34 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     return true;
 }
 
+bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
+    const GemmKey& key,
+    GemmEpilogue ep_try,
+    detail::CachedPlan& out,
+    cudaStream_t stream
+) {
+    if (build_and_probe_plan(key, ep_try, out, stream)) {
+        return true;
+    }
+    if (!detail::is_fp8_dtype(key.dtype) || (!key.trans_a && key.trans_b)) {
+        return false;
+    }
+    GemmKey tn = key;
+    tn.trans_a = false;
+    tn.trans_b = true;
+    if (!build_and_probe_plan(tn, ep_try, out, stream)) {
+        return false;
+    }
+    ScopedPlanCleanup cleanup{&out};
+    out.fp8_tn_transpose_a = key.trans_a;
+    out.fp8_tn_transpose_b = !key.trans_b;
+    ensure_fp8_transpose_scratch(
+        detail::fp8_tn_scratch_bytes(key, out.fp8_tn_transpose_a, out.fp8_tn_transpose_b)
+    );
+    cleanup.release();
+    return true;
+}
+
 detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cudaStream_t stream) {
     auto it = plans.find(key);
     if (it != plans.end()) {
@@ -750,9 +799,9 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             );
         }
         plan.split_gelu = true;
-    } else if (!build_and_probe_plan(key, key.epilogue, plan, stream)) {
+    } else if (!try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
         if (want_gelu && !detail::is_fp8_out_dtype(key.dtype) &&
-            build_and_probe_plan(key, GemmEpilogue::Bias, plan, stream)) {
+            try_build_with_fp8_tn_fallback(key, GemmEpilogue::Bias, plan, stream)) {
             plan.split_gelu = true;
         } else {
             throw std::runtime_error(
@@ -781,7 +830,7 @@ bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
         return true;
     }
     detail::CachedPlan plan{};
-    if (!impl_->build_and_probe_plan(key, key.epilogue, plan, stream)) {
+    if (!impl_->try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
         return false;
     }
     impl_->plans.emplace(key, plan);
@@ -810,11 +859,23 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
         }
         detail::CachedPlan dst{};
         ScopedPlanCleanup dst_guard{&dst};
-        build_plan_descriptors(key, src.effective_epilogue, dst);
+        GemmKey eff = key;
+        if (src.fp8_tn_transpose_a || src.fp8_tn_transpose_b) {
+            eff.trans_a = false;
+            eff.trans_b = true;
+        }
+        build_plan_descriptors(eff, src.effective_epilogue, dst);
         dst.algo = src.algo;
         dst.workspace_bytes = src.workspace_bytes;
         dst.effective_epilogue = src.effective_epilogue;
         dst.split_gelu = src.split_gelu;
+        dst.fp8_tn_transpose_a = src.fp8_tn_transpose_a;
+        dst.fp8_tn_transpose_b = src.fp8_tn_transpose_b;
+        if (dst.fp8_tn_transpose_a || dst.fp8_tn_transpose_b) {
+            impl_->ensure_fp8_transpose_scratch(
+                detail::fp8_tn_scratch_bytes(key, dst.fp8_tn_transpose_a, dst.fp8_tn_transpose_b)
+            );
+        }
         impl_->plans.emplace(key, dst);
         dst_guard.release();
     }

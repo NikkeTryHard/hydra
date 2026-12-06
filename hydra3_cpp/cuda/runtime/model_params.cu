@@ -172,10 +172,11 @@ PolicyParams::PolicyParams(const ModelConfig& cfg) : cfg_(cfg) {
         throw std::runtime_error("Model depth exceeds Fp8WeightBatch capacity");
     }
 
-    const bool need_fp8_t =
-        (cfg_.width == 128) && (cfg_.heads == 4) && !cfg_.gated_attn && !cfg_.attn_res;
-    const bool need_ff2_wt = need_fp8_t ||
-        (query_device_profile().is_g4 && (cfg_.width % 64) == 0 && (cfg_.ff % 128) == 0);
+    const bool g4_fp8_t =
+        query_device_profile().is_g4 && (cfg_.width % 64) == 0 && (cfg_.ff % 64) == 0;
+    const bool need_fp8_t = g4_fp8_t ||
+        ((cfg_.width == 128) && (cfg_.heads == 4) && !cfg_.gated_attn && !cfg_.attn_res);
+    const bool need_ff2_wt = need_fp8_t;
 
     struct Fp8BlkOffs {
         std::size_t qkv, qkv_t, ao, ao_t, ff0, ff0_t, ff2, ff2_t;

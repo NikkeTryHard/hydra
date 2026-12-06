@@ -47,6 +47,8 @@ struct CachedPlan {
     std::size_t workspace_bytes = 0U;
     GemmEpilogue effective_epilogue = GemmEpilogue::Default;
     bool split_gelu = false;  // true if GELU runs via standalone exact-erf kernel after BIAS GEMM
+    bool fp8_tn_transpose_a = false;
+    bool fp8_tn_transpose_b = false;
 
     void destroy() noexcept {
         if (op_desc != nullptr) {
@@ -179,12 +181,29 @@ inline cublasLtEpilogue_t to_cublas_epilogue(GemmEpilogue ep) {
     return CUBLASLT_EPILOGUE_DEFAULT;
 }
 
+inline std::size_t align_up_256(std::size_t n) noexcept {
+    return (n + 255U) & ~std::size_t{255U};
+}
+
+inline std::size_t fp8_tn_scratch_bytes(const GemmKey& key, bool ta, bool tb) noexcept {
+    std::size_t bytes = 0U;
+    if (ta) {
+        bytes += align_up_256(static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k));
+    }
+    if (tb) {
+        bytes += align_up_256(static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n));
+    }
+    return bytes;
+}
+
 }  // namespace detail
 
 struct CublasLtContext::Impl {
     cublasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0U;
+    void* fp8_transpose_scratch = nullptr;
+    std::size_t fp8_transpose_bytes = 0U;
     bool allow_inplace = false;
     bool fast_probe = false;
     std::unordered_map<GemmKey, detail::CachedPlan, detail::GemmKeyHash> plans;
@@ -192,7 +211,14 @@ struct CublasLtContext::Impl {
     explicit Impl(std::size_t ws_bytes, bool allow_inplace_red);
     ~Impl();
 
+    void ensure_fp8_transpose_scratch(std::size_t need_bytes);
     bool build_and_probe_plan(
+        const GemmKey& key,
+        GemmEpilogue ep_try,
+        detail::CachedPlan& out,
+        cudaStream_t stream
+    );
+    bool try_build_with_fp8_tn_fallback(
         const GemmKey& key,
         GemmEpilogue ep_try,
         detail::CachedPlan& out,

@@ -103,7 +103,7 @@ struct SmemBg<false> {
 };
 
 constexpr int attnres_bwd_min_blocks(int kN, bool kOverwrite, bool kEmitNext) noexcept {
-    return (kEmitNext && (kN >= 4 || (kN == 2 && !kOverwrite))) ? 3 : 4;
+    return (kN == 1 || (kEmitNext && (kN >= 4 || (kN == 2 && !kOverwrite)))) ? 3 : 4;
 }
 
 template <int kN, bool kOverwrite, bool kEmitNext>
@@ -179,7 +179,7 @@ __global__ __launch_bounds__(
             float xf[16]{};
 #pragma unroll 1
             for (int k_idx = 0; k_idx < kN; ++k_idx) {
-                const Bf16x16 vk = load_bf16x16_evict_last(s_ptrs[k_idx] + row_col);
+                const Bf16x16 vk = load_bf16x16_stream(s_ptrs[k_idx] + row_col);
                 store_smem_bf16x8(s_work.src[warp][k_idx], 0, lane, vk.lo);
                 store_smem_bf16x8(s_work.src[warp][k_idx], 4, lane, vk.hi);
                 const float ak = s_a[warp][k_idx];
@@ -325,9 +325,11 @@ __global__ __launch_bounds__(
             [[maybe_unused]] const bool e_bg = kEmitNext && (k_idx == kN - 1) && has_bgrad;
             [[maybe_unused]] const float inv_sc = s_inv_scale;
 
+            const bool is_last_src = (k_idx == kN - 1);
             Bf16x16 buf{};
             if constexpr (!kOverwrite) {
-                buf = load_bf16x16_evict_last(dst + row_col);
+                buf = is_last_src ? load_bf16x16_evict_last(dst + row_col)
+                                  : load_bf16x16_stream(dst + row_col);
             }
             [[maybe_unused]] uint2 fp8_v[2]{};
             unroll_k<0, 2>([&](auto ch) {
@@ -382,7 +384,11 @@ __global__ __launch_bounds__(
                     }
                 }
             });
-            store_bf16x16_evict_last(dst + row_col, buf);
+            if (is_last_src) {
+                store_bf16x16_evict_last(dst + row_col, buf);
+            } else {
+                store_bf16x16_stream(dst + row_col, buf);
+            }
             if constexpr (kEmitNext) {
                 if (e_fp8) {
                     store_fp8x16_evict_last(a.next_fp8_e5m2 + row_col, fp8_v[0], fp8_v[1]);

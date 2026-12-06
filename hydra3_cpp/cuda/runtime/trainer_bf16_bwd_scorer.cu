@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "detail/trainer_internal.hpp"
+#include "hydra3/kernels/g4/mxfp8_dw_g4.cuh"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3::kernels::detail {
@@ -588,6 +589,29 @@ void PolicyTrainer::backward_bf16_impl(
                 true,
                 dw_stream
             );
+        } else if (
+            query_device_profile().is_g4 &&
+            kernels::mxfp8_dw_g4_supported(
+                batch * kTileFaces,
+                tile_cols,
+                W,
+                ws.fp8_grad_a,
+                ws.tiles_in_fp8,
+                ws.shared_grads.d_w_tile_all
+            )
+        ) {
+            const kernels::Mxfp8DwG4Params dw_p{
+                ws.fp8_grad_a,
+                sc.scale + s_dtile,
+                ws.tiles_in_fp8,
+                sc.scale + s_tile,
+                ws.shared_grads.d_w_tile_all,
+                batch * kTileFaces,
+                tile_cols,
+                W,
+                acc_shared,
+            };
+            kernels::launch_mxfp8_dw_fp32_g4(dw_p, g4_aux_fork ? aux_stream_ : stream);
         } else {
             (g4_aux_fork ? cublas_aux_ : cublas_)
                 .linear_bwd_dw_fp8_f32(
@@ -611,6 +635,19 @@ void PolicyTrainer::backward_bf16_impl(
                 params.fp8().s_w_tile_all,
                 d_tiles,
                 batch * kTileFaces,
+                stream
+            );
+        } else if (query_device_profile().is_g4 && params.fp8().w_tile_all_wt != nullptr) {
+            cublas_.linear_bwd_dx_fp8_wt(
+                batch * kTileFaces,
+                tile_cols,
+                W,
+                ws.fp8_grad_a,
+                sc.scale + s_dtile,
+                params.fp8().w_tile_all_wt,
+                params.fp8().s_w_tile_all,
+                d_tiles,
+                false,
                 stream
             );
         } else {

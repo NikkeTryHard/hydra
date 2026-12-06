@@ -22,9 +22,12 @@ namespace {
 
 bool should_decay_param(const ParamSpec& spec) noexcept {
     const std::string_view n = spec.name;
-    return (spec.shape.size() >= 2U) && !n.ends_with(".bias") && !n.contains("norm_") &&
-        !n.contains(".fuse.0.") && !n.contains("score.net.0.") && !n.contains("critic.net.0.") &&
-        (n != "encoder.attn_res.query") && !n.contains("encoder.roles.") &&
+    const auto has = [n](std::string_view sub) noexcept {
+        return n.find(sub) != std::string_view::npos;
+    };
+    return (spec.shape.size() >= 2U) && !n.ends_with(".bias") && !has("norm_") &&
+        !has(".fuse.0.") && !has("score.net.0.") && !has("critic.net.0.") &&
+        (n != "encoder.attn_res.query") && !has("encoder.roles.") &&
         (n != "scorer.descriptor.kind.weight");
 }
 

@@ -169,13 +169,10 @@ emit_fp8_e4m3_8(const float* h, const Bf16x8& gm, const Bf16x8& bt, NormScale ns
     return pack_fp8x8_e4m3(ns.inv_s, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
 }
 
-template <bool kDualAttnRes, bool kAddDx, bool kHasFp8>
-constexpr int ln_bwd_g4_min_blocks() noexcept {
-    return (!kDualAttnRes && !kAddDx && kHasFp8) ? 4 : 5;
-}
+constexpr int kLnBwdG4MinBlocks = 4;
 
-// G4-tuned W=512 LayerNorm backward (128T = 4 rows/CTA, 5 CTAs/SM -> <=96 regs,
-// zero spills): per-warp SMEM s_bg, G4 128 MB L2 hints, PDL + red.global.v2.f32.add.
+// G4-tuned W=512 LayerNorm backward (128T = 4 rows/CTA, 4 CTAs/SM -> <=128 regs,
+// zero spills across CUDA 13.0 and 13.5): per-warp SMEM s_bg, G4 128 MB L2 hints, PDL + red.global.v2.f32.add.
 template <
     bool kAddDx,
     bool kHasBiasGrad,
@@ -184,10 +181,9 @@ template <
     bool kHasDualResOut,
     bool kFuseGateDx,
     int kFixedHeads = 0>
-__global__ __launch_bounds__(
-    128,
-    ln_bwd_g4_min_blocks<kDualAttnRes, kAddDx, kHasFp8>()
-) void ln_bwd_bf16_w512_g4_kernel(LnBwdW512G4Params a) {
+__global__ __launch_bounds__(128, kLnBwdG4MinBlocks) void ln_bwd_bf16_w512_g4_kernel(
+    LnBwdW512G4Params a
+) {
     constexpr float kInvW = 1.0f / 512.0f;
     constexpr bool kDualNeedsRes = kDualAttnRes && (kHasDualResOut || kHasBiasGrad || kHasFp8);
 
@@ -486,7 +482,7 @@ struct BwdRunner {
             });
         }
         const unsigned int blocks =
-            g4_row4_blocks(p.rows, static_cast<unsigned int>(ln_bwd_g4_min_blocks<kD, kA, kC>()));
+            g4_row4_blocks(p.rows, static_cast<unsigned int>(kLnBwdG4MinBlocks));
         (void)launch_kernel_pdl(blocks, 128U, 0U, s, fn, p);
     }
 };

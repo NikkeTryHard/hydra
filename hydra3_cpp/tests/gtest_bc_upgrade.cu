@@ -798,8 +798,11 @@ TEST(BcUpgradeTest, DetachCriticEncoderBlocksCriticEncoderGrad) {
 
     std::vector<float> h_w(params.padded_numel(), 0.0f);
     for (const auto& sp : params.specs()) {
-        const bool is_norm = sp.name.contains("norm_") || sp.name.contains(".fuse.0.") ||
-            sp.name.contains("score.net.0.") || sp.name.contains("critic.net.0.");
+        const auto has = [&](std::string_view sub) noexcept {
+            return sp.name.find(sub) != std::string::npos;
+        };
+        const bool is_norm =
+            has("norm_") || has(".fuse.0.") || has("score.net.0.") || has("critic.net.0.");
         const bool is_bias = sp.name.ends_with(".bias");
         for (std::size_t k = 0; k < sp.numel; ++k) {
             const float s = std::sin(0.37f * static_cast<float>(sp.offset_elems + k) + 0.2f);

@@ -63,7 +63,7 @@ struct DeviceProfile {
         return p;
     }
     const bool large_vram = (total_vram_bytes >= kG4LargeVramThresholdBytes);
-    p.enc_train_chunk_w512 = large_l2 ? 512 : 256;
+    p.enc_train_chunk_w512 = (large_l2 && large_vram) ? 1024 : (large_l2 ? 512 : 256);
     p.enc_rollout_chunk_w512 = large_l2 ? 256 : 128;
     p.grid_scale_sm = static_cast<unsigned int>(p.sm_count);
     p.cublas_ws_bytes =

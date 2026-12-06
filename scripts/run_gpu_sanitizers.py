@@ -13,6 +13,10 @@ from _mps import mps_session
 
 # Skips CUDA 13.5 compute-sanitizer crash on filtered cudaGraphLaunch in LeagueRollout and redundant Trainer graph replay.
 G4W3_RC = "G4Wave3.AttnBwdFp8G1G4Parity:G4Wave3.ScorerEditBwdW512G4Parity"
+G4W4_RC = (
+    "G4Wave4.Mxfp8DwTmaG4ParityAndAccumulate:G4Wave4.LinearBwdDxFp8WtParity:"
+    "G4Wave4.CublasFp8NonTnFallbackParity"
+)
 V7RL_RC = (
     "V7RlTest.TokenPackRoundTripV7:V7RlTest.GaeEasyPpoAtaraxosAndAnchorKl:"
     "V7RlTest.ChordParabolicAndBcEvalMetrics:"
@@ -60,6 +64,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("racecheck", "hydra3_gtest_mxfp8"),
         gt("racecheck", "hydra3_gtest_g4"),
         gt("memcheck", "hydra3_gtest_g4_wave3"),
+        gt("memcheck", "hydra3_gtest_g4_wave4"),
         gt("memcheck", "hydra3_gtest_v7_rl"),
         ("memcheck", "mahcu_cuda_parity", mahcu, [assets], {}),
     ]
@@ -69,12 +74,15 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         jobs += [
             gt("racecheck", "hydra3_gtest_g4", "", g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4_wave3", G4W3_RC, g4_env, " (forced-g4)"),
+            gt("racecheck", "hydra3_gtest_g4_wave4", G4W4_RC, g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4_wave3", "", g4_env, " (forced-g4)"),
+            gt("memcheck", "hydra3_gtest_g4_wave4", "", g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4", "", g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_scorer_mlp"),
         ]
     jobs += [
         gt("racecheck", "hydra3_gtest_g4_wave3", G4W3_RC),
+        gt("racecheck", "hydra3_gtest_g4_wave4", G4W4_RC),
         gt("racecheck", "hydra3_gtest_v7_rl", V7RL_RC),
     ]
     jobs.extend(

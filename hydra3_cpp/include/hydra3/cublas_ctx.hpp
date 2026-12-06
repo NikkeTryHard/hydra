@@ -228,6 +228,32 @@ public:
         gemm_fp8(key, dy_e5m2, w_e4m3, dx, scale_dy, scale_w, nullptr, stream);
     }
 
+    // Backward dX(M, K) = dY(M, N, E5M2) times W_t(K, N, E4M3) transpose -> BF16 (TN).
+    void linear_bwd_dx_fp8_wt(
+        int m,
+        int n,
+        int k,
+        const std::uint8_t* dy_e5m2,
+        const float* scale_dy,
+        const std::uint8_t* w_e4m3_t,
+        const float* scale_w,
+        __nv_bfloat16* dx,
+        bool accumulate,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{
+            m,
+            k,
+            n,
+            GemmDtype::FP8_E5M2_E4M3_BF16,
+            false,
+            true,
+            GemmEpilogue::Default,
+            accumulate
+        };
+        gemm_fp8(key, dy_e5m2, w_e4m3_t, dx, scale_dy, scale_w, nullptr, stream);
+    }
+
     // Backward dW(N, K) = dY(M, N, E5M2) transpose times X(M, K, E4M3) -> FP32.
     void linear_bwd_dw_fp8_f32(
         int m,

@@ -47,6 +47,57 @@ __global__ void split_gelu_bf16_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void fp8_transpose_u8_smem_kernel(
+    const std::uint8_t* __restrict__ src,
+    std::uint8_t* __restrict__ dst,
+    int rows,
+    int cols
+) {
+    __shared__ std::uint8_t tile[32][33];
+    const int x = static_cast<int>(threadIdx.x);
+    const int y = static_cast<int>(threadIdx.y);
+    const int c0 = static_cast<int>(blockIdx.x) * 32;
+    const int r0 = static_cast<int>(blockIdx.y) * 32;
+    const int col = c0 + x;
+#pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        const int row = r0 + y + i;
+        if (row < rows && col < cols) {
+            tile[y + i][x] =
+                src[static_cast<std::size_t>(row) * static_cast<std::size_t>(cols) +
+                    static_cast<std::size_t>(col)];
+        }
+    }
+    __syncthreads();
+    const int d_col = r0 + x;
+#pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        const int d_row = c0 + y + i;
+        if (d_row < cols && d_col < rows) {
+            dst[static_cast<std::size_t>(d_row) * static_cast<std::size_t>(rows) +
+                static_cast<std::size_t>(d_col)] = tile[x][y + i];
+        }
+    }
+}
+
+void launch_fp8_transpose_u8(
+    const std::uint8_t* src,
+    std::uint8_t* dst,
+    int rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) {
+        return;
+    }
+    const dim3 block(32U, 8U);
+    const dim3 grid(
+        static_cast<unsigned int>((cols + 31) / 32),
+        static_cast<unsigned int>((rows + 31) / 32)
+    );
+    fp8_transpose_u8_smem_kernel<<<grid, block, 0, stream>>>(src, dst, rows, cols);
+}
+
 }  // namespace
 
 void CublasLtContext::gemm(
@@ -227,6 +278,38 @@ void CublasLtContext::gemm_fp8(
         );
     }
 
+    const void* a_exec = a;
+    const void* b_exec = b;
+    if (plan.fp8_tn_transpose_a || plan.fp8_tn_transpose_b) {
+        auto* scratch = static_cast<std::uint8_t*>(impl_->fp8_transpose_scratch);
+        std::size_t off = 0U;
+        if (plan.fp8_tn_transpose_a) {
+            auto* a_dst = scratch + off;
+            off += detail::align_up_256(
+                static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k)
+            );
+            launch_fp8_transpose_u8(
+                static_cast<const std::uint8_t*>(a),
+                a_dst,
+                key.k,
+                key.m,
+                stream
+            );
+            a_exec = a_dst;
+        }
+        if (plan.fp8_tn_transpose_b) {
+            auto* b_dst = scratch + off;
+            launch_fp8_transpose_u8(
+                static_cast<const std::uint8_t*>(b),
+                b_dst,
+                key.k,
+                key.n,
+                stream
+            );
+            b_exec = b_dst;
+        }
+    }
+
     const void* c_ptr = detail::is_fp8_out_dtype(key.dtype) ? nullptr : d;
     const float alpha = 1.0f;
     const float beta = key.accumulate ? 1.0f : 0.0f;
@@ -235,9 +318,9 @@ void CublasLtContext::gemm_fp8(
             impl_->handle,
             plan.op_desc,
             &alpha,
-            b,
+            b_exec,
             plan.a_layout,
-            a,
+            a_exec,
             plan.b_layout,
             &beta,
             c_ptr,

@@ -5,6 +5,7 @@
 
 #include "detail/trainer_internal.hpp"
 #include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/mxfp8_dw_g4.cuh"
 #include "hydra3/kernels/g4/mxfp8_ffn_g4.cuh"
 #include "hydra3/kernels/g4/trainer_bwd_g4.hpp"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
@@ -69,9 +70,25 @@ struct G4ChunkState {
         const std::uint8_t* dy,
         int s_dy,
         const std::uint8_t* w_e4m3,
+        const std::uint8_t* w_e4m3_t,
         const float* s_w,
         __nv_bfloat16* dx
     ) const {
+        if (w_e4m3_t != nullptr) {
+            cublas.linear_bwd_dx_fp8_wt(
+                bs_ch,
+                n,
+                k,
+                dy,
+                ws.fp8_scales.scale + s_dy,
+                w_e4m3_t,
+                s_w,
+                dx,
+                false,
+                stream
+            );
+            return;
+        }
         cublas.linear_bwd_dx_fp8(
             bs_ch,
             n,
@@ -95,15 +112,33 @@ struct G4ChunkState {
         int s_x,
         int id
     ) const {
+        float* const g_out = grad(id);
+        const float* const s_dy_ptr = ws.fp8_scales.scale + s_dy;
+        const float* const s_x_ptr = ws.fp8_scales.scale + s_x;
+        if (kernels::mxfp8_dw_g4_supported(bs_ch, n, k, dy, x, g_out)) {
+            const kernels::Mxfp8DwG4Params p{
+                dy,
+                s_dy_ptr,
+                x,
+                s_x_ptr,
+                g_out,
+                bs_ch,
+                n,
+                k,
+                acc_dw,
+            };
+            kernels::launch_mxfp8_dw_fp32_g4(p, aux_stream);
+            return;
+        }
         cublas_aux.linear_bwd_dw_fp8_f32(
             bs_ch,
             n,
             k,
             dy,
-            ws.fp8_scales.scale + s_dy,
+            s_dy_ptr,
             x,
-            ws.fp8_scales.scale + s_x,
-            grad(id),
+            s_x_ptr,
+            g_out,
             acc_dw,
             aux_stream
         );
@@ -156,7 +191,7 @@ void run_ff2_step(G4ChunkState& st, int l, int cur_res, int a_w) {
             st.stream
         );
     } else {
-        st.dx_fp8(st.w, st.f, dy, s_dres_ff, fb.ff2_w, fb.s_ff2_w, st.ws.buf_3d_a);
+        st.dx_fp8(st.w, st.f, dy, s_dres_ff, fb.ff2_w, fb.ff2_wt, fb.s_ff2_w, st.ws.buf_3d_a);
         if (st.use_ff0_pre_i8) {
             kernels::launch_dgelu_bgrad_i8_to_fp8_e5m2(
                 st.ws.buf_3d_a,
@@ -200,7 +235,7 @@ void run_ff0_normff_step(G4ChunkState& st, int l, int a_w, int next_res) {
 
     st.wait_ev(st.res_busy[next_res], st.ev.ev_res_done[next_res], "g4_enc_bwd wait_res");
     st.fork_aux();
-    st.dx_fp8(st.f, st.w, dy, s_dff0, fb.ff0_w, fb.s_ff0_w, st.ws.d_branch);
+    st.dx_fp8(st.f, st.w, dy, s_dff0, fb.ff0_w, fb.ff0_wt, fb.s_ff0_w, st.ws.d_branch);
     if (cfg.attn_res) {
         const int r_s = l / cfg.attn_res_seg_len();
         const __nv_bfloat16* d_res_sum_c =
@@ -266,7 +301,16 @@ void run_attn_out_bwd_step(G4ChunkState& st, int l, int cur_res, int next_a) {
         st.wait_ev(st.dz_busy, st.ev.ev_dz_done, "g4_enc_bwd wait_dz");
     }
     st.fork_aux();
-    st.dx_fp8(st.w, st.w, dy, s_dres_attn, fb.attn_out_w, fb.s_attn_out_w, st.ws.d_branch);
+    st.dx_fp8(
+        st.w,
+        st.w,
+        dy,
+        s_dres_attn,
+        fb.attn_out_w,
+        fb.attn_out_wt,
+        fb.s_attn_out_w,
+        st.ws.d_branch
+    );
     if (st.run_qkv_fp8) {
         const int s_qkv = fp8_qkv_slot(cfg.depth, l);
         kernels::launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
@@ -343,7 +387,7 @@ void run_qkv_normattn_step(G4ChunkState& st, int l, int next_a, int next_res) {
         st.wait_ev(st.res_busy[next_res], st.ev.ev_res_done[next_res], "g4_enc_bwd wait_res");
     }
     st.fork_aux();
-    st.dx_fp8(3 * st.w, st.w, dy, s_dqkv, fb.qkv_w, fb.s_qkv_w, st.ws.d_branch);
+    st.dx_fp8(3 * st.w, st.w, dy, s_dqkv, fb.qkv_w, fb.qkv_wt, fb.s_qkv_w, st.ws.d_branch);
     if (cfg.attn_res) {
         const int r_seglen = cfg.attn_res_seg_len();
         const int r_s = l / r_seglen;

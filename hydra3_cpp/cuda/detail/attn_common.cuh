@@ -303,8 +303,14 @@ __device__ __forceinline__ void stmatrix_x2(void* smem_ptr, std::uint32_t r0, st
 }
 
 __device__ __forceinline__ std::uint16_t cvt_bf16x2_to_e4m3x2(std::uint32_t bf2) {
-    std::uint16_t out;
+    std::uint16_t out = 0U;
+#if defined(__CUDACC_VER_MAJOR__) && \
+    ((__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
     asm("cvt.rn.satfinite.e4m3x2.bf16x2 %0, %1;" : "=h"(out) : "r"(bf2));
+#else
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf2));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(f.x), "f"(f.y));
+#endif
     return out;
 }
 

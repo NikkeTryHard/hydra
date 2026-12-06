@@ -60,7 +60,7 @@ add_library(mahcu_rules STATIC
     src/engine.cpp
 )
 target_include_directories(mahcu_rules PUBLIC include)
-target_compile_features(mahcu_rules PUBLIC cxx_std_23)
+target_compile_features(mahcu_rules PUBLIC cxx_std_20)
 
 set(MAHCU_WARNINGS
     -Wall
@@ -142,7 +142,11 @@ endif()
 
 if(MAHCU_ENABLE_CUDA)
     enable_language(CUDA)
-    set(CMAKE_CUDA_STANDARD 23)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.2")
+        set(CMAKE_CUDA_STANDARD 23)
+    else()
+        set(CMAKE_CUDA_STANDARD 20)
+    endif()
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     add_subdirectory(cuda)
 endif()

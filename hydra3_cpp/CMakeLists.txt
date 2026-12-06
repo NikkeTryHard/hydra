@@ -81,7 +81,7 @@ add_library(hydra3_host STATIC
     src/telemetry.cpp
 )
 target_include_directories(hydra3_host PUBLIC include)
-target_compile_features(hydra3_host PUBLIC cxx_std_23)
+target_compile_features(hydra3_host PUBLIC cxx_std_20)
 target_link_libraries(hydra3_host PUBLIC Threads::Threads)
 target_compile_options(hydra3_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
@@ -106,7 +106,7 @@ add_library(hydra3_v8_kernels STATIC
     cuda/v8/v8_jackknife_snr_rl.cu
 )
 target_include_directories(hydra3_v8_kernels PUBLIC include PRIVATE cuda)
-target_compile_features(hydra3_v8_kernels PUBLIC cxx_std_23)
+target_compile_features(hydra3_v8_kernels PUBLIC cxx_std_20)
 target_link_libraries(hydra3_v8_kernels PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_v8_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_v8_kernels PRIVATE
@@ -116,6 +116,7 @@ target_compile_options(hydra3_v8_kernels PRIVATE
 
 add_library(hydra3_nn STATIC
     cuda/g4/g4_profile.cu
+    cuda/g4/mxfp8_dw_sm120a_g4.cu
     cuda/g4/mxfp8_ffn_sm120a_g4.cu
     cuda/g4/v7_attnres_bwd_g4.cu
     cuda/g4/v7_attnres_fwd_g4.cu
@@ -190,7 +191,7 @@ add_library(hydra3_nn STATIC
     src/evaluator.cpp
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
-target_compile_features(hydra3_nn PUBLIC cxx_std_23)
+target_compile_features(hydra3_nn PUBLIC cxx_std_20)
 target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_nn PRIVATE
@@ -282,6 +283,7 @@ foreach(_gtest_spec
     "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl.;22"
     "hydra3_gtest_g4;tests/gtest_g4_kernels.cu;g4.;10"
     "hydra3_gtest_g4_wave3;tests/gtest_g4_wave3.cu;g4_w3.;20"
+    "hydra3_gtest_g4_wave4;tests/gtest_g4_wave4.cu;g4_w4.;20"
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
@@ -601,6 +603,13 @@ add_test(NAME hydra3_g4_wave3_zero_spill
 )
 set_tests_properties(hydra3_g4_wave3_zero_spill PROPERTIES LABELS "cpu;spill;g4")
 
+add_test(NAME hydra3_g4_wave4_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave4>
+        mxfp8_dw_tma_splitk_g4_kernel
+        fp8_transpose_u8_smem_kernel
+)
+set_tests_properties(hydra3_g4_wave4_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
 ProcessorCount(HYDRA3_NPROC)
@@ -634,6 +643,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v8_kernels
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
+        hydra3_gtest_g4_wave4
     COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
     USES_TERMINAL
     VERBATIM
@@ -659,6 +669,7 @@ add_custom_target(check-all
         hydra3_gtest_v8_kernels
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
+        hydra3_gtest_g4_wave4
         hydra3_test_phase1
         hydra3_parity_test
         hydra3_gradcheck

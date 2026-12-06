@@ -7,6 +7,7 @@
 
 #include "detail/trainer_internal.hpp"
 #include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/mxfp8_dw_g4.cuh"
 #include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 #include "hydra3/trainer.hpp"
 
@@ -646,6 +647,10 @@ void PolicyTrainer::prepare_bf16(
         kernels::mxfp8_fused_gemm_available();
     const bool use_sm120a_ffn =
         run_fp8 && !run_mxfp8_fused && kernels::sm120a_ffn_fused_supported(bs_enc, W, F);
+    const bool is_g4 = query_device_profile().is_g4;
+    const bool use_g4_wt_dx = is_g4 && !run_mxfp8_fused && ((W % 64) == 0) && ((F % 64) == 0);
+    const bool use_g4_tma_dw = is_g4 && !run_mxfp8_fused && kernels::mxfp8_dw_g4_available() &&
+        ((W % 128) == 0) && ((F % 128) == 0);
 
     auto prep_fwd = [&](int m, int n, int k, GemmEpilogue ep) {
         if (m > 0 && n > 0 && k > 0) {
@@ -685,7 +690,7 @@ void PolicyTrainer::prepare_bf16(
                     n,
                     GemmDtype::FP8_E5M2_E4M3_BF16,
                     false,
-                    false,
+                    use_g4_wt_dx,
                     GemmEpilogue::Default,
                     false
                 },
@@ -801,7 +806,10 @@ void PolicyTrainer::prepare_bf16(
     // Backward dW GEMMs: custom MXFP8 split-K on sm_120a, cuBLASLt fallback otherwise.
     prep_dw(bs_enc, W, kTokenWidth, true);
     if (run_fp8) {
-        if (!run_mxfp8_fused) {
+        if (use_g4_tma_dw) {
+            kernels::prepare_mxfp8_dw_g4_kernels();
+        }
+        if (!run_mxfp8_fused && !use_g4_tma_dw) {
             for (int acc_i = 0; acc_i < 2; ++acc_i) {
                 const bool acc = (acc_i != 0);
                 prep_fp8_dw(cublas_, bs_enc, 3 * W, W, acc);
@@ -810,7 +818,8 @@ void PolicyTrainer::prepare_bf16(
                 prep_fp8_dw(cublas_, bs_enc, W, F, acc);
             }
         }
-        if (!(run_mxfp8_fused && (tile_cols % 128) == 0)) {
+        if (!(run_mxfp8_fused && (tile_cols % 128) == 0) &&
+            !(use_g4_tma_dw && (tile_cols % 128) == 0)) {
             prep_fp8_dw(cublas_, batch * kTileFaces, tile_cols, W, false);
             prep_fp8_dw(cublas_, batch * kTileFaces, tile_cols, W, true);
         }
