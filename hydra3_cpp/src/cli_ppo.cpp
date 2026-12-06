@@ -369,6 +369,7 @@ void run_ppo_learn_and_chord(
     ppo_cfg.value_coef = opt.value_coef;
     ppo_cfg.entropy_coef = opt.entropy_coef;
     ppo_cfg.anchor_kl_coef = ctx.cur_kl_loss_coef;
+    ppo_cfg.anchor_kl_mode = opt.kl_loss_mode;
     ppo_cfg.detach_critic_encoder = opt.critic_detach_enc;
 
     hydra3::OptimizerConfig step_opt_cfg = *ctx.opt_cfg;
@@ -483,7 +484,7 @@ void run_ppo_learn_and_chord(
         chord_opt_cfg.d_anchor_fp32 = nullptr;
         const ChordStepStats ch = ctx.chord_runner->run_step(
             *ctx.params,
-            *ctx.optim,
+            m.opt_step,
             *ctx.trainer,
             *ctx.mb_trainer,
             chord_opt_cfg,
@@ -497,8 +498,6 @@ void run_ppo_learn_and_chord(
             m.chord_skips = ch.skips;
             m.chord_grad_norm = static_cast<double>(ch.last_grad_norm);
             m.total_skips += ch.skips;
-            m.opt_step = ch.opt_step;
-            m.eff_lr = ch.eff_lr;
         }
         timings.chord_ms = elapsed_ms(t_ch0, Clock::now());
     }
@@ -606,9 +605,7 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
         cosine_decay_scalar(opt.kl_coef, opt.kl_min_coef, generation, ctx.total_gens);
     const float kl_loss_raw =
         cosine_decay_scalar(opt.kl_loss_coef, opt.kl_loss_min_coef, generation, ctx.total_gens);
-    const float cur_kl_loss = (opt.kl_loss_coef > 0.0F)
-        ? std::max(opt.kl_loss_min_coef, std::round(kl_loss_raw * 1000.0F) / 1000.0F)
-        : 0.0F;
+    const float cur_kl_loss = (opt.kl_loss_coef > 0.0F) ? kl_loss_raw : 0.0F;
     const bool critic_only = std::cmp_less(generation, opt.critic_warmup_gens);
     ctx.cur_kl_loss_coef = cur_kl_loss;
     m.critic_only = critic_only;

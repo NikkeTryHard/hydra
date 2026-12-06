@@ -45,6 +45,8 @@ void fast_shuffle_u32(std::uint32_t* data, std::size_t n, std::uint64_t seed) no
 [[nodiscard]] float parse_pos_float(std::string_view val, const char* flag);
 [[nodiscard]] float parse_nonneg_float(std::string_view val, const char* flag);
 [[nodiscard]] bool parse_precision_fp8(std::string_view val);
+[[nodiscard]] hydra3::AnchorKlMode parse_kl_loss_mode(std::string_view val);
+[[nodiscard]] const char* anchor_kl_mode_name(hydra3::AnchorKlMode mode) noexcept;
 
 [[nodiscard]] std::filesystem::path generation_record_path(
     const std::filesystem::path& base,
@@ -309,6 +311,7 @@ struct PpoOptions {
     float kl_min_coef = 0.0F;
     float kl_loss_coef = 0.0F;
     float kl_loss_min_coef = 0.0F;
+    hydra3::AnchorKlMode kl_loss_mode = hydra3::AnchorKlMode::Reverse;
     float enc_lr_scale = 1.0F;
     float anchor_wd = 0.0F;
     float league_frac = 0.0F;
@@ -499,10 +502,11 @@ public:
     ChordBcRunner(ChordBcRunner&&) = delete;
     ChordBcRunner& operator=(ChordBcRunner&&) = delete;
 
-    // Runs one CHORD parabolic BC step with effective LR `base_lr * chord_coef`.
+    // Runs one CHORD parabolic BC step with isolated optimizer state, frozen trainer
+    // FP8 scales, and effective LR `compute_effective_lr(base_opt_cfg, ppo_opt_step) * chord_coef`.
     ChordStepStats run_step(
         hydra3::PolicyParams& params,
-        hydra3::PolicyOptimState& optim,
+        std::uint32_t ppo_opt_step,
         hydra3::PolicyTrainer& trainer,
         hydra3::GraphedMinibatchTrainer& mb_trainer,
         const hydra3::OptimizerConfig& base_opt_cfg,

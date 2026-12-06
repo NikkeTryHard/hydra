@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "hydra3/arena.hpp"
@@ -714,18 +717,17 @@ TEST(V7Test, WideFp8LayerNormAndCat2Bwd512) {
     }
 }
 
+template <typename... A>
+__host__ void call_fn(void (*fn)(A...), std::type_identity_t<std::tuple<A...>> args) {
+    std::apply(fn, std::move(args));
+}
+
 TEST(V7Test, FourClassLossZeroingAndRolloutScalarization) {
     std::mt19937_64 rng(0x1234ABCDULL);
-    constexpr int G = 6;
+    constexpr int G = 6, D = 5, N = 54;
     const std::vector<std::int32_t> turn_map{0, 1, -1, 2, 3, 4};
-    constexpr int D = 5;
     const std::vector<u8> h_lc{3U, 8U, 1U, 37U, 5U};
-    std::vector<u32> h_off(D);
-    int N = 0;
-    for (int d = 0; d < D; ++d) {
-        h_off[static_cast<std::size_t>(d)] = static_cast<u32>(N);
-        N += static_cast<int>(h_lc[static_cast<std::size_t>(d)]);
-    }
+    const std::vector<u32> h_off{0U, 3U, 11U, 12U, 49U};
     const auto logits = make_rand(rng, static_cast<std::size_t>(N), -2.0f, 2.0f);
     const auto vals4 = make_rand(rng, static_cast<std::size_t>(D) * 4U, -1.5f, 1.5f);
     std::vector<std::int8_t> desc(static_cast<std::size_t>(N) * hydra3::kActionWidth, 0);
@@ -733,23 +735,11 @@ TEST(V7Test, FourClassLossZeroingAndRolloutScalarization) {
         desc[static_cast<std::size_t>(k) * hydra3::kActionWidth] = static_cast<std::int8_t>(k & 31);
     }
 
-    GpuArena d_log(logits.size() * sizeof(float));
-    GpuArena d_val(vals4.size() * sizeof(float));
-    GpuArena d_desc(desc.size());
-    GpuArena d_off(D * sizeof(u32));
-    GpuArena d_lc(D);
-    GpuArena d_map(G * sizeof(std::int32_t));
-    GpuArena d_ext(G * sizeof(std::int32_t));
-    GpuArena d_ch(D);
-    GpuArena d_olp(D * sizeof(float));
-    GpuArena d_oval(D * sizeof(float));
-    GpuArena d_seed(sizeof(std::uint64_t));
-    GpuArena d_step(sizeof(u32));
-    GpuArena d_dv(vals4.size() * sizeof(float));
-    GpuArena d_dl(logits.size() * sizeof(float));
-    GpuArena d_tgt(D * sizeof(float));
-    GpuArena d_met(hydra3::slot_idx(hydra3::LossMetricSlot::Count) * sizeof(float));
-    GpuArena d_act(sizeof(u32));
+    GpuArena d_log(logits.size() * 4U), d_val(vals4.size() * 4U), d_desc(desc.size());
+    GpuArena d_off(D * 4U), d_lc(D), d_map(G * 4U), d_ext(G * 4U), d_ch(D);
+    GpuArena d_olp(D * 4U), d_oval(D * 4U), d_seed(8U), d_step(4U);
+    GpuArena d_dv(vals4.size() * 4U), d_dl(logits.size() * 4U), d_tgt(D * 4U);
+    GpuArena d_met(hydra3::slot_idx(hydra3::LossMetricSlot::Count) * 4U), d_act(4U);
 
     h2d(d_log.at<float>(0U), logits);
     h2d(d_val.at<float>(0U), vals4);
@@ -785,45 +775,124 @@ TEST(V7Test, FourClassLossZeroingAndRolloutScalarization) {
     for (int d = 0; d < D; ++d) {
         const auto du = static_cast<std::size_t>(d) * 4U;
         const float mx = std::max({vals4[du], vals4[du + 1U], vals4[du + 2U], vals4[du + 3U]});
-        const double e0 = std::exp(static_cast<double>(vals4[du + 0U] - mx));
-        const double e1 = std::exp(static_cast<double>(vals4[du + 1U] - mx));
-        const double e2 = std::exp(static_cast<double>(vals4[du + 2U] - mx));
-        const double e3 = std::exp(static_cast<double>(vals4[du + 3U] - mx));
-        const double se = e0 + e1 + e2 + e3;
+        double e[4]{};
+        for (std::size_t c = 0U; c < 4U; ++c) {
+            e[c] = std::exp(static_cast<double>(vals4[du + c] - mx));
+        }
+        const double se = e[0] + e[1] + e[2] + e[3];
         const double ref_u =
-            (6.0 * (e0 / se) + 3.0 * (e1 / se) - static_cast<double>(kLam) * (e3 / se)) / 6.0;
+            (6.0 * (e[0] / se) + 3.0 * (e[1] / se) - static_cast<double>(kLam) * (e[3] / se)) / 6.0;
         EXPECT_NEAR(got_oval[static_cast<std::size_t>(d)], static_cast<float>(ref_u), 1e-6f);
     }
 
     // Verify BC value_coef=0 zeroes d_value_f32 for critic_classes=4
-    h2d(d_dv.at<float>(0U), vf(vals4.size(), 9.0f));
-    h2d(d_tgt.at<float>(0U), vf{1.5f, 0.5f, -0.5f, -1.5f, 1.5f});
-    hydra3::kernels::launch_ppo_or_bc_loss_bwd(
-        d_log.at<float>(0U),
-        d_val.at<float>(0U),
-        d_off.at<u32>(0U),
-        d_lc.at<u8>(0U),
-        d_ch.at<u8>(0U),
-        d_tgt.at<float>(0U),
-        d_olp.at<float>(0U),
-        d_oval.at<float>(0U),
-        d_dl.at<float>(0U),
-        d_dv.at<float>(0U),
-        d_met.at<float>(0U),
-        d_act.at<u32>(0U),
-        D,
-        N,
-        true,
-        0.2f,
-        0.0f,
-        0.01f,
-        nullptr,
-        4,
-        kLam
-    );
+    auto *pl0 = d_log.at<float>(0U), *pv0 = d_val.at<float>(0U), *polp = d_olp.at<float>(0U),
+         *poval = d_oval.at<float>(0U), *pdv = d_dv.at<float>(0U), *pdl = d_dl.at<float>(0U),
+         *ptgt = d_tgt.at<float>(0U), *pmet = d_met.at<float>(0U);
+    auto *poff = d_off.at<u32>(0U), *pact = d_act.at<u32>(0U);
+    auto *plc = d_lc.at<u8>(0U), *pch = d_ch.at<u8>(0U);
+    h2d(pdv, vf(vals4.size(), 9.0f));
+    h2d(ptgt, vf{1.5f, 0.5f, -0.5f, -1.5f, 1.5f});
+    auto* fn_l = hydra3::kernels::launch_ppo_or_bc_loss_bwd;
+    call_fn(fn_l, {pl0,   pv0,   poff,    plc,  pch,     ptgt,    polp,    poval,
+                   pdl,   pdv,   pmet,    pact, D,       N,       true,    0.2f,
+                   0.0f,  0.01f, nullptr, 4,    kLam,    nullptr, nullptr, nullptr,
+                   false, false, nullptr, 0.0f, nullptr, nullptr, 0U});
     cuda_check(cudaDeviceSynchronize(), "bc zero dval sync");
-    for (float x : d2h(d_dv.at<float>(0U), vals4.size())) {
-        EXPECT_FLOAT_EQ(x, 0.0f);
+    const vf got_dv = d2h(pdv, vals4.size());
+    EXPECT_FLOAT_EQ(*std::max_element(got_dv.begin(), got_dv.end()), 0.0f);
+    EXPECT_FLOAT_EQ(*std::min_element(got_dv.begin(), got_dv.end()), 0.0f);
+}
+
+TEST(V7Test, AnchorKlForwardAndSymmetricFiniteDiff) {
+    constexpr int kB = 3, kN = 10;
+    constexpr float kCf = 0.08f;
+    const vu8 h_lc{1U, 4U, 5U}, h_ch{0U, 2U, 1U};
+    const std::vector<u32> h_off{0U, 1U, 5U};
+    const vf h_log{0.4f, -1.8f, 0.7f, 1.5f, -0.3f, 2.2f, -2.5f, 0.1f, -0.9f, 0.6f};
+    const vf h_raw{0.0f, -0.3f, -2.5f, -24.0f, -1.1f, -3.2f, -0.2f, -1.7f, -4.5f, -0.9f};
+    std::vector<__half> h_anc(kN);
+    vf h_lpr(kN);
+    for (std::size_t i = 0U; i < kN; ++i) {
+        h_anc[i] = __float2half_rn(h_raw[i]);
+        h_lpr[i] = std::max(__half2float(h_anc[i]), -20.0f);
+    }
+    const auto kMs = hydra3::slot_idx(hydra3::LossMetricSlot::Count);
+    const auto kKs = hydra3::slot_idx(hydra3::ExactKlStatSlot::Count);
+    GpuArena dl(kN * 4U), dof(kB * 4U), dlc(kB), dch(kB), dz(kB * 4U), ddl(kN * 4U), da(kN * 2U),
+        dar(4U), dm(kMs * 4U), de(kKs * 4U);
+    auto *pl = dl.at<float>(0U), *pz = dz.at<float>(0U), *pg = ddl.at<float>(0U),
+         *pm = dm.at<float>(0U), *pe = de.at<float>(0U);
+    auto *po = dof.at<u32>(0U), *pr = dar.at<u32>(0U);
+    auto *pc = dlc.at<u8>(0U), *ph = dch.at<u8>(0U);
+    auto* pa = da.at<__half>(0U);
+    h2d(pl, h_log);
+    h2d(po, h_off);
+    h2d(pc, h_lc);
+    h2d(ph, h_ch);
+    dz.zero_async(nullptr);
+    cuda_check(cudaMemcpy(da.raw(), h_anc.data(), da.bytes(), cudaMemcpyHostToDevice), "anc");
+    auto ref = [&](const vd& z, u32 m) -> std::pair<double, double> {
+        double ls = 0.0, ks = 0.0;
+        for (std::size_t b = 1U; b < kB; ++b) {
+            const std::size_t o = h_off[b], n = h_lc[b];
+            const auto bo = static_cast<std::ptrdiff_t>(o), bn = static_cast<std::ptrdiff_t>(n);
+            const double mx = *std::max_element(z.begin() + bo, z.begin() + bo + bn);
+            double se = 0.0, qs = 0.0, rkl = 0.0, fkl = 0.0;
+            for (std::size_t k = 0U; k < n; ++k) {
+                se += std::exp(z[o + k] - mx);
+                qs += std::exp(static_cast<double>(h_lpr[o + k]));
+            }
+            const double lse = mx + std::log(se), lqs = std::log(qs);
+            for (std::size_t k = 0U; k < n; ++k) {
+                const double lp = z[o + k] - lse, lpr = h_lpr[o + k];
+                rkl += std::exp(lp) * (lp - lpr);
+                fkl += (std::exp(lpr) / qs) * ((lpr - lqs) - lp);
+            }
+            const double rk = (m == 0U) ? rkl : ((m == 1U) ? fkl : 0.5 * (rkl + lqs + fkl));
+            ls += rk;
+            ks += (m != 0U) ? std::max(rk, 0.0) : rk;
+        }
+        return {static_cast<double>(kCf) * ls * 0.5, ks};
+    };
+    auto run = [&](u32 m) {
+        auto* fn = hydra3::kernels::launch_ppo_or_bc_loss_bwd;
+        call_fn(fn, {pl,      nullptr, po,    pc,    ph,   pz,   pz,   pz,      pg, nullptr, pm,
+                     pr,      kB,      kN,    false, 0.2f, 0.0f, 0.0f, nullptr, 4,  12.0f,   pz,
+                     nullptr, nullptr, false, false, pa,   kCf,  pe,   nullptr, m});
+        cuda_check(cudaDeviceSynchronize(), "kl mode");
+        return d2h(pg, kN);
+    };
+    const vd z0(h_log.begin(), h_log.end());
+    std::array<vf, 3> gr{};
+    for (u32 m : {0U, 1U, 2U}) {
+        gr[m] = run(m);
+        const auto [rl, rk] = ref(z0, m);
+        EXPECT_NEAR(d2h(pm, kMs)[hydra3::slot_idx(hydra3::LossMetricSlot::TotalLoss)], rl, 1e-5);
+        EXPECT_NEAR(d2h(pe, kKs)[hydra3::slot_idx(hydra3::ExactKlStatSlot::Sum)], rk, 1e-4);
+        EXPECT_FLOAT_EQ(gr[m][0], 0.0f);
+        for (std::size_t b = 1U; b < kB; ++b) {
+            double gs = 0.0;
+            for (std::size_t k = 0U; k < h_lc[b]; ++k) {
+                const std::size_t j = h_off[b] + k;
+                vd zp = z0, zm = z0;
+                zp[j] += 1e-5;
+                zm[j] -= 1e-5;
+                EXPECT_NEAR(gr[m][j], (ref(zp, m).first - ref(zm, m).first) / 2e-5, 1e-5);
+                gs += gr[m][j];
+            }
+            EXPECT_NEAR(gs, 0.0, 1e-5);
+        }
+    }
+    for (std::size_t i = 1U; i < kN; ++i) {
+        EXPECT_NEAR(gr[2][i], 0.5f * (gr[0][i] + gr[1][i]), 1e-5f);
+    }
+    h2d(pl, h_lpr);
+    for (u32 m : {1U, 2U}) {
+        const vf gm = run(m);
+        EXPECT_LT(d2h(pe, kKs)[hydra3::slot_idx(hydra3::ExactKlStatSlot::Sum)], 1e-4f);
+        EXPECT_LT(*std::max_element(gm.begin(), gm.end()), 1e-5f);
+        EXPECT_GT(*std::min_element(gm.begin(), gm.end()), -1e-5f);
     }
 }
 

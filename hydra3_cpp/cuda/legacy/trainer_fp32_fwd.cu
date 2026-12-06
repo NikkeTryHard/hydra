@@ -594,7 +594,9 @@ void PolicyTrainer::forward_fp32_impl(
         ppo_cfg.critic_only,
         anchor_cand_logp,
         ppo_cfg.anchor_kl_coef,
-        ws.d_exact_kl_sum
+        ws.d_exact_kl_sum,
+        nullptr,
+        static_cast<std::uint32_t>(ppo_cfg.anchor_kl_mode)
     );
 }
 

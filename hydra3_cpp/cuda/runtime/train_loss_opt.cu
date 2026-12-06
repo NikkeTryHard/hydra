@@ -105,6 +105,7 @@ struct LossBwdArgs {
     const std::uint8_t *legal_count, *chosen_idx;
     float *d_logits_f32, *d_value_f32, *d_metrics6, *d_exact_kl_sum;
     int batch, critic_classes;
+    std::uint32_t anchor_kl_mode;
     float ppo_clip, value_coef, entropy_coef, ppo_lambda, anchor_kl_coef;
     bool bc_mode, chord_parabolic, critic_only;
 };
@@ -149,6 +150,7 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
         const std::uint32_t actor_rows = *a.d_actor_rows;
         const float inv_rows = (actor_rows > 0U) ? (1.0f / static_cast<float>(actor_rows)) : 0.0f;
         const bool has_anchor_cand = (!a.bc_mode && a.anchor_cand_logp != nullptr);
+        const bool need_fkl = has_anchor_cand && (a.anchor_kl_mode != 0U);
 
         // Cache logits and anchor logprobs in registers (lc <= 87 < 3*32).
         float z_reg[3]{0.0f, 0.0f, 0.0f};
@@ -159,7 +161,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
         float lse = 0.0f;
         float inv_sum = 0.0f;
         float H = 0.0f;
+        float exact_rkl = 0.0f;
         float exact_kl = 0.0f;
+        float inv_q_sum = 0.0f;
         float z_chosen = 0.0f;
         if (is_actor) {
 #pragma unroll
@@ -192,7 +196,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             inv_sum = 1.0f / sum_exp;
 
             float ent_part = 0.0f;
-            float exact_kl_part = 0.0f;
+            float exact_rkl_part = 0.0f;
+            float q_sum_part = 0.0f;
+            float q_num_part = 0.0f;
 #pragma unroll
             for (int r = 0; r < 3; ++r) {
                 const int k = r * 32 + lane;
@@ -207,17 +213,37 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
                             -20.0f
                         );
                         lp_ref_reg[r] = lpr;
-                        exact_kl_part += p * (lp - lpr);
+                        exact_rkl_part += p * (lp - lpr);
+                        if (need_fkl) {
+                            const float qr = expf(lpr);
+                            q_sum_part += qr;
+                            q_num_part += qr * (lpr - lp);
+                        }
                     }
                 }
             }
 #pragma unroll
             for (int s = 16; s > 0; s >>= 1) {
                 ent_part += __shfl_xor_sync(kFullMask, ent_part, s);
-                exact_kl_part += __shfl_xor_sync(kFullMask, exact_kl_part, s);
+                exact_rkl_part += __shfl_xor_sync(kFullMask, exact_rkl_part, s);
+                if (need_fkl) {
+                    q_sum_part += __shfl_xor_sync(kFullMask, q_sum_part, s);
+                    q_num_part += __shfl_xor_sync(kFullMask, q_num_part, s);
+                }
             }
             H = ent_part;
-            exact_kl = has_anchor_cand ? exact_kl_part : 0.0f;
+            exact_rkl = has_anchor_cand ? exact_rkl_part : 0.0f;
+            if (need_fkl) {
+                const float safe_q_sum = fmaxf(q_sum_part, 1e-20f);
+                inv_q_sum = 1.0f / safe_q_sum;
+                const float log_q_sum = logf(safe_q_sum);
+                const float exact_fkl = q_num_part * inv_q_sum - log_q_sum;
+                exact_kl = (a.anchor_kl_mode == 1U)
+                    ? exact_fkl
+                    : (0.5f * ((exact_rkl + log_q_sum) + exact_fkl));
+            } else {
+                exact_kl = exact_rkl;
+            }
             const int c_r = chosen >> 5;
             const int c_lane = chosen & 31;
             const float z_mine = (c_r == 0) ? z_reg[0] : ((c_r == 1) ? z_reg[1] : z_reg[2]);
@@ -329,8 +355,18 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
                     const float p = p_reg[r];
                     const float lp = z_reg[r] - lse;
                     const float ind = (k == chosen) ? 1.0f : 0.0f;
-                    const float kl_g =
-                        (C > 0.0f) ? (C * p * ((lp - lp_ref_reg[r]) - exact_kl)) : 0.0f;
+                    float kl_g = 0.0f;
+                    if (C > 0.0f) {
+                        if (a.anchor_kl_mode == 0U) {
+                            kl_g = C * p * ((lp - lp_ref_reg[r]) - exact_rkl);
+                        } else {
+                            const float q = expf(lp_ref_reg[r]) * inv_q_sum;
+                            const float fkl_g = p - q;
+                            kl_g = (a.anchor_kl_mode == 1U)
+                                ? (C * fkl_g)
+                                : (0.5f * C * (p * ((lp - lp_ref_reg[r]) - exact_rkl) + fkl_g));
+                        }
+                    }
                     a.d_logits_f32[off + static_cast<std::uint32_t>(k)] =
                         A * (ind - p) + B * p * (lp + H) + kl_g;
                 }
@@ -347,7 +383,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             s_m[warp][slot_idx(L::ClipFrac)] = is_actor ? clip_hit : 0.0f;
             s_m[warp][slot_idx(L::ClipHiFrac)] = is_actor ? clip_hi_hit : 0.0f;
             s_m[warp][slot_idx(L::ClipLoFrac)] = is_actor ? clip_lo_hit : 0.0f;
-            s_m[warp][kLossSumSlots] = (is_actor && has_anchor_cand) ? exact_kl : 0.0f;
+            s_m[warp][kLossSumSlots] = (a.anchor_kl_mode != 0U)
+                ? ekl_val
+                : ((is_actor && has_anchor_cand) ? exact_kl : 0.0f);
             s_kl_tail[warp][slot_idx(K::Gt01) - 1U] = (ekl_val > 0.1f) ? 1.0f : 0.0f;
             s_kl_tail[warp][slot_idx(K::Gt05) - 1U] = (ekl_val > 0.5f) ? 1.0f : 0.0f;
             s_kl_tail[warp][slot_idx(K::Max) - 1U] = ekl_val;
@@ -607,7 +645,8 @@ void launch_ppo_or_bc_loss_bwd(
     const __half* anchor_cand_logp,
     float anchor_kl_coef,
     float* d_exact_kl_sum,
-    const float* d_anchor_kl_coef
+    const float* d_anchor_kl_coef,
+    std::uint32_t anchor_kl_mode
 ) {
     if (batch <= 0) {
         return;
@@ -652,13 +691,14 @@ void launch_ppo_or_bc_loss_bwd(
     const unsigned int blocks =
         (static_cast<unsigned int>(batch) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kSampleWarpsPerBlock);
-    const LossBwdArgs largs{logits_f32,       value_f32,        target,          old_logp,
-                            old_value,        precomputed_adv,  actor_weight,    critic_weight,
-                            d_anchor_kl_coef, anchor_cand_logp, offsets,         d_actor_rows,
-                            legal_count,      chosen_idx,       d_logits_f32,    d_value_f32,
-                            d_metrics6,       d_exact_kl_sum,   batch,           critic_classes,
-                            ppo_clip,         value_coef,       entropy_coef,    ppo_lambda,
-                            anchor_kl_coef,   bc_mode,          chord_parabolic, critic_only};
+    const LossBwdArgs largs{logits_f32,       value_f32,        target,       old_logp,
+                            old_value,        precomputed_adv,  actor_weight, critic_weight,
+                            d_anchor_kl_coef, anchor_cand_logp, offsets,      d_actor_rows,
+                            legal_count,      chosen_idx,       d_logits_f32, d_value_f32,
+                            d_metrics6,       d_exact_kl_sum,   batch,        critic_classes,
+                            anchor_kl_mode,   ppo_clip,         value_coef,   entropy_coef,
+                            ppo_lambda,       anchor_kl_coef,   bc_mode,      chord_parabolic,
+                            critic_only};
     ppo_or_bc_loss_bwd_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(largs);
 }
 

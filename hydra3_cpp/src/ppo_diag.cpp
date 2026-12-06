@@ -148,6 +148,8 @@ bool try_parse_ppo_v7_opt(
     } else if (a == "--kl-loss-min-coef") {
         opt.kl_loss_min_coef =
             parse_nonneg_float(require_arg(args, i, "--kl-loss-min-coef"), "--kl-loss-min-coef");
+    } else if (a == "--kl-loss-mode") {
+        opt.kl_loss_mode = parse_kl_loss_mode(require_arg(args, i, "--kl-loss-mode"));
     } else if (a == "--enc-lr-scale") {
         opt.enc_lr_scale =
             parse_nonneg_float(require_arg(args, i, "--enc-lr-scale"), "--enc-lr-scale");
@@ -376,7 +378,7 @@ void print_ppo_start_json(
     std::size_t trainable_params
 ) {
     std::println(
-        R"({{"event":"ppo_start","ts_unix":{},"init":{},"out":{},"trainable_parameters":{},"start_gen":{},"start_opt_step":{},"reset_opt":{},"precision":"{}","games":{},"generations":{},"epochs":{},"minibatch":{},"grad_accum":{},"lr":{:.8g},"min_lr":{:.8g},"enc_lr_scale":{:.6g},"warmup_steps":{},"total_steps":{},"beta2":{:.6g},"weight_decay":{:.6g},"anchor_wd":{:.6g},"max_grad_norm":{:.6g},"ppo_clip":{:.6g},"value_coef":{:.6g},"entropy_coef":{:.6g},"critic_detach_enc":{},"critic_warmup_gens":{},"critic_warmup_lr":{:.8g},"gae_lambda":{:.6g},"gamma":{:.6g},"crn_group":{},"adv_norm":{},"easyppo_norm":{},"actor_keep_frac":{:.6g},"kl_coef":{:.6g},"kl_min_coef":{:.6g},"kl_loss_coef":{:.6g},"kl_loss_min_coef":{:.6g},"league_frac":{:.6g},"league_anchor_prob":{:.6g},"league_opp_fp8":{},"league_rotate_every":{},"snapshot_every":{},"save_every":{},"chord_coef":{:.6g},"chord_min_coef":{:.6g},"chord_value_coef":{:.6g},"chord_decisions":{},"chord_parabolic":{},"dinkelbach_adaptive":{},"lambda":{:.6g}}})",
+        R"({{"event":"ppo_start","ts_unix":{},"init":{},"out":{},"trainable_parameters":{},"start_gen":{},"start_opt_step":{},"reset_opt":{},"precision":"{}","games":{},"generations":{},"epochs":{},"minibatch":{},"grad_accum":{},"lr":{:.8g},"min_lr":{:.8g},"enc_lr_scale":{:.6g},"warmup_steps":{},"total_steps":{},"beta2":{:.6g},"weight_decay":{:.6g},"anchor_wd":{:.6g},"max_grad_norm":{:.6g},"ppo_clip":{:.6g},"value_coef":{:.6g},"entropy_coef":{:.6g},"critic_detach_enc":{},"critic_warmup_gens":{},"critic_warmup_lr":{:.8g},"gae_lambda":{:.6g},"gamma":{:.6g},"crn_group":{},"adv_norm":{},"easyppo_norm":{},"actor_keep_frac":{:.6g},"kl_coef":{:.6g},"kl_min_coef":{:.6g},"kl_loss_coef":{:.6g},"kl_loss_min_coef":{:.6g},"kl_loss_mode":"{}","league_frac":{:.6g},"league_anchor_prob":{:.6g},"opp_greedy":{},"league_opp_fp8":{},"league_rotate_every":{},"snapshot_every":{},"save_every":{},"chord_coef":{:.6g},"chord_min_coef":{:.6g},"chord_value_coef":{:.6g},"chord_decisions":{},"chord_parabolic":{},"dinkelbach_adaptive":{},"lambda":{:.6g}}})",
         unix_epoch_seconds(),
         json_escape(opt.init_path.string()),
         json_escape(opt.out_path.string()),
@@ -415,8 +417,10 @@ void print_ppo_start_json(
         static_cast<double>(opt.kl_min_coef),
         static_cast<double>(opt.kl_loss_coef),
         static_cast<double>(opt.kl_loss_min_coef),
+        anchor_kl_mode_name(opt.kl_loss_mode),
         static_cast<double>(opt.league_frac),
         static_cast<double>(opt.league_anchor_prob),
+        opt.opp_greedy ? "true" : "false",
         opt.league_opp_fp8 ? "true" : "false",
         opt.league_rotate_every,
         opt.snapshot_every,

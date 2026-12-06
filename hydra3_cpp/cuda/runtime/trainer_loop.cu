@@ -366,6 +366,9 @@ void GraphedMinibatchTrainer::destroy_slot(int slot_idx) noexcept {
     }
     destroy_exec(slot.opt_graph);
     slot.cap_arch = kernels::ArchiveGatherSrc{};
+    slot.cap_optim_grad = nullptr;
+    slot.cap_optim_m = nullptr;
+    slot.cap_optim_v = nullptr;
 }
 
 void GraphedMinibatchTrainer::destroy_graphs() noexcept {
@@ -374,9 +377,6 @@ void GraphedMinibatchTrainer::destroy_graphs() noexcept {
     }
     next_evict_slot_ = 0;
     cap_params_ = nullptr;
-    cap_optim_grad_ = nullptr;
-    cap_optim_m_ = nullptr;
-    cap_optim_v_ = nullptr;
     cap_trainer_ = nullptr;
     cap_perm_ = nullptr;
 }
@@ -582,14 +582,10 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
     };
 
     const float eff_lambda = (ppo_cfg.bc_mode || has_adv) ? 0.0F : ppo_cfg.ppo_lambda;
-    if (cap_params_ != params.bf16_base() || cap_optim_grad_ != optim.grad_base() ||
-        cap_optim_m_ != optim.m_base() || cap_optim_v_ != optim.v_base() ||
-        cap_trainer_ != &trainer || cap_perm_ != d_perm_ || cap_fp8_ != trainer.use_fp8()) {
+    if (cap_params_ != params.bf16_base() || cap_trainer_ != &trainer || cap_perm_ != d_perm_ ||
+        cap_fp8_ != trainer.use_fp8()) {
         destroy_graphs();
         cap_params_ = params.bf16_base();
-        cap_optim_grad_ = optim.grad_base();
-        cap_optim_m_ = optim.m_base();
-        cap_optim_v_ = optim.v_base();
         cap_trainer_ = &trainer;
         cap_perm_ = d_perm_;
         cap_fp8_ = trainer.use_fp8();
@@ -618,7 +614,8 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         auto& slot = graph_slots_[static_cast<std::size_t>(arch_slot)];
         const bool need_acc = (ga > 1);
         const bool slot_cfg_changed = !archive_ptrs_equal(slot.cap_arch, archive) ||
-            (slot.cap_warmup != opt_cfg.warmup_steps) ||
+            (slot.cap_optim_grad != optim.grad_base()) || (slot.cap_optim_m != optim.m_base()) ||
+            (slot.cap_optim_v != optim.v_base()) || (slot.cap_warmup != opt_cfg.warmup_steps) ||
             (slot.cap_total_steps != opt_cfg.total_steps) || (slot.cap_grad_accum != ga) ||
             (slot.cap_bc != ppo_cfg.bc_mode) || (slot.cap_run_critic != ppo_cfg.run_critic()) ||
             (slot.cap_critic_only != ppo_cfg.critic_only) ||
@@ -633,7 +630,8 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             (slot.cap_enc_lr_scale != opt_cfg.enc_lr_scale) ||
             (slot.cap_anchor_wd != opt_cfg.anchor_wd) ||
             (slot.cap_anchor_fp32 != opt_cfg.d_anchor_fp32) ||
-            (slot.cap_selective_wd != opt_cfg.selective_wd);
+            (slot.cap_selective_wd != opt_cfg.selective_wd) ||
+            (slot.cap_anchor_kl_mode != ppo_cfg.anchor_kl_mode);
         if (slot_cfg_changed || slot.graphs[2] == nullptr ||
             (use_tiers && slot.graphs[0] == nullptr) ||
             (need_acc && (slot.acc_graphs[2] == nullptr || slot.opt_graph == nullptr))) {
@@ -656,6 +654,9 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
                 slot.opt_graph = capture_opt();
             }
             slot.cap_arch = archive;
+            slot.cap_optim_grad = optim.grad_base();
+            slot.cap_optim_m = optim.m_base();
+            slot.cap_optim_v = optim.v_base();
             slot.cap_warmup = opt_cfg.warmup_steps;
             slot.cap_total_steps = opt_cfg.total_steps;
             slot.cap_grad_accum = ga;
@@ -678,6 +679,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             slot.cap_anchor_wd = opt_cfg.anchor_wd;
             slot.cap_anchor_fp32 = opt_cfg.d_anchor_fp32;
             slot.cap_selective_wd = opt_cfg.selective_wd;
+            slot.cap_anchor_kl_mode = ppo_cfg.anchor_kl_mode;
         }
     }
 

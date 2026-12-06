@@ -35,6 +35,12 @@ struct OptimizerConfig {
     bool selective_wd = true;
 };
 
+enum class AnchorKlMode : std::uint8_t {
+    Reverse = 0U,
+    Forward = 1U,
+    Symmetric = 2U,
+};
+
 struct PpoConfig {
     float clip = 0.2f;
     float value_coef = 0.5f;
@@ -44,8 +50,9 @@ struct PpoConfig {
     bool critic_only = false;  // Frozen-actor critic warmup (Three Regimes O2O, 2510.01460)
     bool chord_parabolic = false;  // CHORD parabolic 4*p*(1-p) BC weighting (2508.11408)
     float ppo_lambda = 12.0F;
-    float anchor_kl_coef = 0.0F;  // Direct analytic D_KL(pi || pi_anchor) loss coefficient
+    float anchor_kl_coef = 0.0F;  // Direct analytic anchor KL loss coefficient
     bool detach_critic_encoder = false;  // Stop critic backward at encoder output
+    AnchorKlMode anchor_kl_mode = AnchorKlMode::Reverse;
 
     [[nodiscard]] bool run_critic() const noexcept {
         return critic_only || !bc_mode || (train_value_in_bc && value_coef > 0.0f);
@@ -636,10 +643,14 @@ private:
         float cap_weight_decay = 1e-2f;
         float cap_max_grad_norm = 1.0f;
         bool cap_detach_critic_enc = false;
+        const void* cap_optim_grad = nullptr;
+        const void* cap_optim_m = nullptr;
+        const void* cap_optim_v = nullptr;
         float cap_enc_lr_scale = 1.0f;
         float cap_anchor_wd = 0.0f;
         const float* cap_anchor_fp32 = nullptr;
         bool cap_selective_wd = true;
+        AnchorKlMode cap_anchor_kl_mode = AnchorKlMode::Reverse;
     };
 
     ModelConfig cfg_;
@@ -673,9 +684,6 @@ private:
     std::array<ArchiveGraphSlot, kArchiveSlots> graph_slots_{};
     int next_evict_slot_ = 0;
     const void* cap_params_ = nullptr;
-    const void* cap_optim_grad_ = nullptr;
-    const void* cap_optim_m_ = nullptr;
-    const void* cap_optim_v_ = nullptr;
     const void* cap_trainer_ = nullptr;
     const void* cap_perm_ = nullptr;
     bool cap_fp8_ = false;

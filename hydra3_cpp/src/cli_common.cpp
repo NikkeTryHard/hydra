@@ -215,6 +215,29 @@ bool parse_precision_fp8(std::string_view val) {
     throw std::invalid_argument("invalid --precision: must be bf16 or fp8");
 }
 
+hydra3::AnchorKlMode parse_kl_loss_mode(std::string_view val) {
+    if (val == "reverse") {
+        return hydra3::AnchorKlMode::Reverse;
+    }
+    if (val == "forward") {
+        return hydra3::AnchorKlMode::Forward;
+    }
+    if (val == "symmetric") {
+        return hydra3::AnchorKlMode::Symmetric;
+    }
+    throw std::invalid_argument("invalid --kl-loss-mode: must be reverse, forward, or symmetric");
+}
+
+const char* anchor_kl_mode_name(hydra3::AnchorKlMode mode) noexcept {
+    if (mode == hydra3::AnchorKlMode::Forward) {
+        return "forward";
+    }
+    if (mode == hydra3::AnchorKlMode::Symmetric) {
+        return "symmetric";
+    }
+    return "reverse";
+}
+
 std::filesystem::path generation_record_path(
     const std::filesystem::path& base,
     std::uint64_t generation,
@@ -254,6 +277,7 @@ void print_usage() {
         "        [--adv-norm] [--easyppo-norm] [--actor-keep-frac 1.0]\n"
         "        [--critic-warmup-gens 0] [--critic-warmup-lr 0] [--anchor-ckpt p]\n"
         "        [--kl-coef 0] [--kl-min-coef 0] [--kl-loss-coef 0] [--kl-loss-min-coef 0]\n"
+        "        [--kl-loss-mode reverse|forward|symmetric]\n"
         "        [--league-dir d] [--league-frac 0] [--league-anchor-prob 0.30]\n"
         "        [--snapshot-every 0] [--league-rotate-every 1] [--opp-greedy] [--league-opp-fp8]\n"
         "        [--dinkelbach-adaptive] [--lambda-min 9] [--lambda-max 14] [--lambda-ema 0.1]\n"

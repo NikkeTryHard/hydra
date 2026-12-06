@@ -71,6 +71,30 @@ void zero_async(void* dst, std::size_t bytes, cudaStream_t s, const char* what) 
     hydra3::cuda_check(cudaMemsetAsync(dst, 0, bytes, s), what);
 }
 
+struct ScopedFp8ScaleFreeze {
+    std::uint32_t* flag = nullptr;
+    cudaStream_t stream = nullptr;
+
+    ScopedFp8ScaleFreeze(std::uint32_t* f, cudaStream_t s) : flag(f), stream(s) {
+        if (flag != nullptr) {
+            static constexpr std::uint32_t kOn = 1U;
+            h2d_async(flag, &kOn, sizeof(kOn), stream, "chord freeze fp8 scales");
+        }
+    }
+
+    ~ScopedFp8ScaleFreeze() {
+        if (flag != nullptr) {
+            (void)cudaMemsetAsync(flag, 0, sizeof(std::uint32_t), stream);
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    ScopedFp8ScaleFreeze(const ScopedFp8ScaleFreeze&) = delete;
+    ScopedFp8ScaleFreeze& operator=(const ScopedFp8ScaleFreeze&) = delete;
+    ScopedFp8ScaleFreeze(ScopedFp8ScaleFreeze&&) = delete;
+    ScopedFp8ScaleFreeze& operator=(ScopedFp8ScaleFreeze&&) = delete;
+};
+
 struct AnchorScratchViews {
     hydra3::kernels::MinibatchDst mb{};
     std::uint32_t* d_idx = nullptr;
@@ -481,6 +505,7 @@ struct ChordBcRunner::Impl {
     PinnedBuffer<std::uint32_t> h_perm;
 
     hydra3::GpuArena gpu;
+    std::unique_ptr<hydra3::PolicyOptimState> chord_optim;
     hydra3::kernels::ArchiveGatherSrc gather{};
     std::size_t o_tok = 0U;
     std::size_t o_desc = 0U;
@@ -742,7 +767,7 @@ ChordBcRunner::~ChordBcRunner() = default;
 
 ChordStepStats ChordBcRunner::run_step(
     hydra3::PolicyParams& params,
-    hydra3::PolicyOptimState& optim,
+    std::uint32_t ppo_opt_step,
     hydra3::PolicyTrainer& trainer,
     hydra3::GraphedMinibatchTrainer& mb_trainer,
     const hydra3::OptimizerConfig& base_opt_cfg,
@@ -759,49 +784,21 @@ ChordStepStats ChordBcRunner::run_step(
         impl_->request_prefetch();
         return out;
     }
-    h2d_async(
-        impl_->gpu.at<std::uint16_t>(impl_->o_tok),
-        impl_->h_tok.data(),
-        cm.decisions * impl_->tok_elems * sizeof(std::uint16_t),
-        stream,
-        "chord tok H2D"
-    );
-    h2d_async(
-        impl_->gpu.at<std::int8_t>(impl_->o_desc),
-        impl_->h_act.data(),
-        cm.action_rows * hydra3::kActionWidth,
-        stream,
-        "chord desc H2D"
-    );
-    h2d_async(
-        impl_->gpu.at<std::uint32_t>(impl_->o_off),
-        impl_->h_off.data(),
-        cm.decisions * sizeof(std::uint32_t),
-        stream,
-        "chord off H2D"
-    );
-    h2d_async(
-        impl_->gpu.at<std::uint8_t>(impl_->o_lc),
-        impl_->h_lc.data(),
-        cm.decisions,
-        stream,
-        "chord lc H2D"
-    );
-    h2d_async(
-        impl_->gpu.at<std::uint8_t>(impl_->o_ch),
-        impl_->h_ch.data(),
-        cm.decisions,
-        stream,
-        "chord ch H2D"
-    );
+    if (impl_->chord_optim == nullptr ||
+        impl_->chord_optim->padded_numel() != params.padded_numel()) {
+        impl_->chord_optim = std::make_unique<hydra3::PolicyOptimState>(params);
+    }
+    auto up = [&](std::size_t off, const void* src, std::size_t bytes, const char* tag) {
+        h2d_async(impl_->gpu.at<std::byte>(off), src, bytes, stream, tag);
+    };
+    constexpr std::size_t kU16 = sizeof(std::uint16_t);
+    up(impl_->o_tok, impl_->h_tok.data(), cm.decisions * impl_->tok_elems * kU16, "chord tok");
+    up(impl_->o_desc, impl_->h_act.data(), cm.action_rows * hydra3::kActionWidth, "chord desc");
+    up(impl_->o_off, impl_->h_off.data(), cm.decisions * sizeof(std::uint32_t), "chord off");
+    up(impl_->o_lc, impl_->h_lc.data(), cm.decisions, "chord lc");
+    up(impl_->o_ch, impl_->h_ch.data(), cm.decisions, "chord ch");
     if (impl_->gather.target != nullptr) {
-        h2d_async(
-            impl_->gpu.at<float>(impl_->o_tgt),
-            impl_->h_tgt.data(),
-            cm.decisions * sizeof(float),
-            stream,
-            "chord tgt H2D"
-        );
+        up(impl_->o_tgt, impl_->h_tgt.data(), cm.decisions * sizeof(float), "chord tgt");
     }
 
     hydra3::PpoConfig chord_ppo{};
@@ -811,23 +808,31 @@ ChordStepStats ChordBcRunner::run_step(
     chord_ppo.train_value_in_bc = (impl_->value_coef > 0.0F);
     chord_ppo.ppo_lambda = params.config().critic_classes == 4 ? 12.0F : 0.0F;
 
+    const double ppo_eff_lr = compute_effective_lr(base_opt_cfg, ppo_opt_step);
+    const auto chord_lr = static_cast<float>(ppo_eff_lr * static_cast<double>(chord_coef));
     hydra3::OptimizerConfig chord_opt = base_opt_cfg;
-    chord_opt.lr = base_opt_cfg.lr * chord_coef;
-    chord_opt.min_lr = base_opt_cfg.min_lr * chord_coef;
+    chord_opt.lr = chord_lr;
+    chord_opt.min_lr = chord_lr;
+    chord_opt.warmup_steps = 0U;
+    chord_opt.total_steps = 0U;
 
-    const auto st = mb_trainer.run_epoch_bf16(
-        params,
-        optim,
-        trainer,
-        impl_->gather,
-        impl_->h_perm.data(),
-        static_cast<int>(cm.decisions),
-        chord_ppo,
-        chord_opt,
-        stream,
-        impl_->h_lc.data(),
-        /*include_tail=*/true
-    );
+    GraphedMinibatchTrainer::EpochStats st{};
+    {
+        const ScopedFp8ScaleFreeze fp8_freeze(mb_trainer.fp8_scales().freeze_flag, stream);
+        st = mb_trainer.run_epoch_bf16(
+            params,
+            *impl_->chord_optim,
+            trainer,
+            impl_->gather,
+            impl_->h_perm.data(),
+            static_cast<int>(cm.decisions),
+            chord_ppo,
+            chord_opt,
+            stream,
+            impl_->h_lc.data(),
+            /*include_tail=*/true
+        );
+    }
     impl_->request_prefetch();
 
     out.ce = (st.trainable_decisions > 0U) ? st.policy_loss : -1.0;
@@ -836,7 +841,7 @@ ChordStepStats ChordBcRunner::run_step(
     out.skips = st.nonfinite_skips;
     out.last_grad_norm = st.last_grad_norm;
     out.opt_step = st.opt_step;
-    out.eff_lr = compute_effective_lr(base_opt_cfg, st.opt_step);
+    out.eff_lr = static_cast<double>(chord_lr);
     out.ran = true;
     return out;
 }
@@ -864,7 +869,7 @@ ChordBcRunner::~ChordBcRunner() = default;
 
 ChordStepStats ChordBcRunner::run_step(
     hydra3::PolicyParams& /*params*/,
-    hydra3::PolicyOptimState& /*optim*/,
+    std::uint32_t /*ppo_opt_step*/,
     hydra3::PolicyTrainer& /*trainer*/,
     hydra3::GraphedMinibatchTrainer& /*mb_trainer*/,
     const hydra3::OptimizerConfig& /*base_opt_cfg*/,

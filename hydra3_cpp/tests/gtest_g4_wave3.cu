@@ -456,9 +456,9 @@ TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
     const int nt = static_cast<int>(tota);
     auto run_l = [&](float vc, const float* dp, float* dlo, float* mo, float* eo) {
         auto* fn = launch_ppo_or_bc_loss_bwd;
-        call_fn(fn, {lg,    vl, of,      lc,      ch,    tg,    ol,   ov,    dlo,     ddv,
-                     mo,    ar, kLb,     nt,      false, 0.2f,  0.5f, 0.01f, nullptr, 4,
-                     12.0f, ad, nullptr, nullptr, false, false, an,   vc,    eo,      dp});
+        call_fn(fn, {lg,      vl,      of,    lc,    ch,   tg,   ol,    ov,      dlo, ddv,   mo,
+                     ar,      kLb,     nt,    false, 0.2f, 0.5f, 0.01f, nullptr, 4,   12.0f, ad,
+                     nullptr, nullptr, false, false, an,   vc,   eo,    dp,      0U});
     };
     std::array<float, 3> kCf{0.05f, 0.01f, 0.0f}, tl{};
     vf g05;
@@ -508,6 +508,20 @@ TEST(G4Wave3, DynamicAnchorKlCoefNoRecaptureParity) {
     }
     const double g0 = st[0].grad_norm_actor_mean, g1 = st[1].grad_norm_actor_mean;
     EXPECT_TRUE(g0 > 1e-4 && g1 > 0.0 && g1 < g0 * 0.5 && st[2].grad_norm_actor_mean == 0.0);
+    const auto& fsc = mb.fp8_scales();
+    u32 hc0 = 0U, hc1 = 0U, frz = 1U;
+    vf sc0(sz(fsc.total_slots)), sc1(sz(fsc.total_slots));
+    cpy(&hc0, fsc.hist_cursor, 4U, cudaMemcpyDeviceToHost);
+    cpy(sc0.data(), fsc.scale, sc0.size() * 4U, cudaMemcpyDeviceToHost);
+    PolicyOptimState ao(params);
+    const PpoConfig bp{0.2f, 0.5f, 0.0f, true, true};
+    cpy(fsc.freeze_flag, &frz, 4U, cudaMemcpyHostToDevice);
+    const auto sb0 = call_m(mb, ep, {params, ao, tr, sb.arch, pm, 16, bp, opt, nullptr, hl, false});
+    frz = 0U;
+    cpy(fsc.freeze_flag, &frz, 4U, cudaMemcpyHostToDevice);
+    cpy(&hc1, fsc.hist_cursor, 4U, cudaMemcpyDeviceToHost);
+    cpy(sc1.data(), fsc.scale, sc1.size() * 4U, cudaMemcpyDeviceToHost);
+    EXPECT_TRUE(sb0.opt_step == 1U && optim.download_step() == 3U && hc1 == hc0 && sc1 == sc0);
 }
 
 TEST(G4Wave3, PingPongEncoderBackwardFiniteAndParity) {
