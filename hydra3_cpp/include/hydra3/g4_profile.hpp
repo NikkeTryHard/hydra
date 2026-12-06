@@ -1,0 +1,85 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace hydra3 {
+
+inline constexpr int kG4MinSmCount = 128;
+inline constexpr std::size_t kG4MinL2Bytes = std::size_t{96U} * 1024U * 1024U;
+inline constexpr std::size_t kG4LargeVramThresholdBytes = std::size_t{24U} * 1024U * 1024U * 1024U;
+
+struct DeviceProfile {
+    int sm_count = 48;
+    std::size_t l2_bytes = std::size_t{48U} * 1024U * 1024U;
+    std::size_t max_persist_l2_bytes = 0U;
+    std::size_t max_window_bytes = 0U;
+    std::size_t total_vram_bytes = 0U;
+    bool is_g4 = false;
+    bool forced_g4_env = false;
+
+    int enc_train_chunk_w512 = 256;
+    int enc_rollout_chunk_w512 = 128;
+    unsigned int grid_scale_sm = 48U;
+    std::size_t cublas_ws_bytes = std::size_t{32U} * 1024U * 1024U;
+    int cublas_splitk_sweep_lim = 4;
+    int cublas_splitk_min_k = 4096;
+    bool cublas_use_g4_splitk_grid = false;
+    bool cublas_probe_inplace_dw = false;
+    std::size_t init_perm_cap = std::size_t{2U} * 1024U * 1024U;
+    bool enable_w512_attnres_l2_persist = false;
+    bool use_wide_bucket_steps = false;
+    int anchor_chunk_b = 1024;
+    int anchor_cand_cap = 16384;
+
+    [[nodiscard]] constexpr unsigned int sm_grid(unsigned int mult) const noexcept {
+        return grid_scale_sm * mult;
+    }
+
+    [[nodiscard]] constexpr int sm_grid_i(int mult) const noexcept {
+        return static_cast<int>(grid_scale_sm) * mult;
+    }
+};
+
+[[nodiscard]] constexpr DeviceProfile make_device_profile(
+    int sm_count,
+    std::size_t l2_bytes,
+    std::size_t max_persist_l2_bytes,
+    std::size_t max_window_bytes,
+    std::size_t total_vram_bytes,
+    bool force_g4_env = false
+) noexcept {
+    DeviceProfile p{};
+    p.sm_count = (sm_count > 0) ? sm_count : 48;
+    p.l2_bytes = l2_bytes;
+    p.max_persist_l2_bytes = max_persist_l2_bytes;
+    p.max_window_bytes = max_window_bytes;
+    p.total_vram_bytes = total_vram_bytes;
+    const bool native_g4 = (p.sm_count >= kG4MinSmCount) && (l2_bytes >= kG4MinL2Bytes);
+    p.is_g4 = native_g4 || force_g4_env;
+    p.forced_g4_env = !native_g4 && force_g4_env;
+    if (!p.is_g4) {
+        return p;
+    }
+    const bool large_vram = (total_vram_bytes >= kG4LargeVramThresholdBytes);
+    p.enc_train_chunk_w512 = 1024;
+    p.enc_rollout_chunk_w512 = 512;
+    p.grid_scale_sm = static_cast<unsigned int>(p.sm_count);
+    p.cublas_ws_bytes =
+        large_vram ? (std::size_t{128U} * 1024U * 1024U) : (std::size_t{32U} * 1024U * 1024U);
+    p.cublas_splitk_sweep_lim = 8;
+    p.cublas_splitk_min_k = 2048;
+    p.cublas_use_g4_splitk_grid = true;
+    p.cublas_probe_inplace_dw = true;
+    p.init_perm_cap =
+        large_vram ? (std::size_t{8U} * 1024U * 1024U) : (std::size_t{2U} * 1024U * 1024U);
+    p.enable_w512_attnres_l2_persist = true;
+    p.use_wide_bucket_steps = true;
+    p.anchor_chunk_b = large_vram ? 2048 : 1024;
+    p.anchor_cand_cap = large_vram ? 32768 : 16384;
+    return p;
+}
+
+[[nodiscard]] const DeviceProfile& query_device_profile() noexcept;
+
+}  // namespace hydra3

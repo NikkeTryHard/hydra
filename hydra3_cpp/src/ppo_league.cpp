@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -20,6 +21,7 @@
 #include "cli_common.hpp"
 #include "hydra3/arena.hpp"
 #include "hydra3/config.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
 #include "hydra3/seed.hpp"
@@ -29,6 +31,22 @@
 #endif
 
 namespace hydra3::cli {
+
+namespace {
+
+std::array<int, 3> make_anchor_cand_tiers(int chunk_b, int cand_cap) noexcept {
+    return {std::min((chunk_b * 17) / 2, cand_cap), std::min(chunk_b * 11, cand_cap), cand_cap};
+}
+
+}  // namespace
+
+AnchorLogpCache::AnchorLogpCache()
+    : chunk_b(hydra3::query_device_profile().anchor_chunk_b),
+      cand_cap(hydra3::query_device_profile().anchor_cand_cap),
+      cand_tiers(make_anchor_cand_tiers(
+          hydra3::query_device_profile().anchor_chunk_b,
+          hydra3::query_device_profile().anchor_cand_cap
+      )) {}
 
 AnchorLogpCache::~AnchorLogpCache() {
     destroy_graphs();
@@ -66,12 +84,12 @@ AnchorScratchViews prepare_anchor_scratch(
     int n_dec,
     cudaStream_t stream
 ) {
-    constexpr int kChunkB = AnchorLogpCache::kChunkB;
-    constexpr int kCandCap = AnchorLogpCache::kCandCap;
+    const int chunk_b = cache.chunk_b;
+    const int cand_cap = cache.cand_cap;
     const std::size_t tok_elems = static_cast<std::size_t>(hydra3::kTokenCount) *
         static_cast<std::size_t>(hydra3::kTokenWidth);
-    const auto cb_u = static_cast<std::size_t>(kChunkB);
-    const auto cc_u = static_cast<std::size_t>(kCandCap);
+    const auto cb_u = static_cast<std::size_t>(chunk_b);
+    const auto cc_u = static_cast<std::size_t>(cand_cap);
     const int need_cap = std::max(n_dec, 1);
 
     hydra3::ArenaPlanner p;
@@ -113,14 +131,15 @@ AnchorScratchViews prepare_anchor_scratch(
         cache.destroy_graphs();
         cache.ws_anchor = std::make_unique<hydra3::PolicyForwardWorkspace>(
             anchor_params.config(),
-            kChunkB,
-            kCandCap,
+            chunk_b,
+            cand_cap,
             false
         );
         hydra3::cuda_check(cudaStreamSynchronize(nullptr), "anchor ws init sync");
         cache.cap_params = anchor_params.bf16_base();
         cache.cap_fp8 = use_fp8;
         cache.cap_tok = v.mb.tokens;
+        cache.anchor_scales_frozen = false;
     }
     return v;
 }
@@ -134,7 +153,7 @@ void run_anchor_fwd_buck(
     int a_buck,
     cudaStream_t stream
 ) {
-    constexpr int kB = AnchorLogpCache::kChunkB;
+    const int chunk_b = cache.chunk_b;
     cudaGraphExec_t exec = nullptr;
     for (const auto& kv : cache.fwd_graphs) {
         if (kv.first == a_buck) {
@@ -143,7 +162,7 @@ void run_anchor_fwd_buck(
         }
     }
     if (exec == nullptr) {
-        runner.prepare_bf16(anchor_params.config(), kB, a_buck, stream);
+        runner.prepare_bf16(anchor_params.config(), chunk_b, a_buck, stream);
         cudaGraph_t g = nullptr;
         hydra3::cuda_check(
             cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
@@ -156,7 +175,7 @@ void run_anchor_fwd_buck(
             mb.desc_i8,
             mb.offsets,
             mb.legal_count,
-            kB,
+            chunk_b,
             a_buck,
             d_logits,
             nullptr,
@@ -180,7 +199,8 @@ void compute_archive_anchor_logp(
     int n_dec,
     float* d_anchor_logp_out,
     cudaStream_t stream,
-    AnchorLogpCache* cache
+    AnchorLogpCache* cache,
+    __half* d_anchor_cand_logp_out
 ) {
     if (n_dec <= 0 || d_anchor_logp_out == nullptr) {
         return;
@@ -235,15 +255,15 @@ void compute_archive_anchor_logp(
 
     const std::uint32_t* h_idx_ptr = c.h_idx->data();
     for (int pos = 0; pos < n_act;) {
-        const int max_sub = std::min(AnchorLogpCache::kChunkB, n_act - pos);
+        const int max_sub = std::min(c.chunk_b, n_act - pos);
         int n_sub = max_sub;
-        int sum_a = AnchorLogpCache::kCandCap;
+        int sum_a = c.cand_cap;
         if (filter_forced) {
             n_sub = 0;
             sum_a = 0;
             while (n_sub < max_sub) {
                 const int lc = static_cast<int>(h_legal_count[h_idx_ptr[pos + n_sub]]);
-                if (n_sub > 0 && sum_a + lc > AnchorLogpCache::kCandCap) {
+                if (n_sub > 0 && sum_a + lc > c.cand_cap) {
                     break;
                 }
                 sum_a += lc;
@@ -255,34 +275,48 @@ void compute_archive_anchor_logp(
             v.d_idx + pos,
             v.mb,
             n_sub,
-            AnchorLogpCache::kCandCap,
+            c.cand_cap,
             stream
         );
-        if (n_sub < AnchorLogpCache::kChunkB) {
+        if (n_sub < c.chunk_b) {
             zero_async(
                 v.mb.legal_count + n_sub,
-                static_cast<std::size_t>(AnchorLogpCache::kChunkB - n_sub),
+                static_cast<std::size_t>(c.chunk_b - n_sub),
                 stream,
                 "anchor zero tail lc"
             );
         }
-        int a_buck = AnchorLogpCache::kCandCap;
-        for (const int t : AnchorLogpCache::kCandTiers) {
+        int a_buck = c.cand_cap;
+        for (const int t : c.cand_tiers) {
             if (sum_a <= t) {
                 a_buck = t;
                 break;
             }
         }
         run_anchor_fwd_buck(c, anchor_params, runner, v.mb, v.d_logits, a_buck, stream);
+        if (runner.use_fp8() && !c.anchor_scales_frozen &&
+            c.ws_anchor->fp8_scales.freeze_flag != nullptr) {
+            hydra3::kernels::launch_copy_fp8_e4m3_scales(
+                c.ws_anchor->fp8_scales,
+                c.ws_anchor->fp8_scales,
+                true,
+                stream
+            );
+            c.anchor_scales_frozen = true;
+        }
+        const std::uint32_t* s_idx =
+            (filter_forced || d_anchor_cand_logp_out != nullptr) ? (v.d_idx + pos) : nullptr;
         hydra3::kernels::launch_compute_anchor_logp(
             v.d_logits,
             v.mb.offsets,
             v.mb.legal_count,
             v.mb.chosen_idx,
-            filter_forced ? d_anchor_logp_out : (d_anchor_logp_out + pos),
+            (s_idx != nullptr) ? d_anchor_logp_out : (d_anchor_logp_out + pos),
             n_sub,
             stream,
-            filter_forced ? (v.d_idx + pos) : nullptr
+            s_idx,
+            gather.offsets,
+            d_anchor_cand_logp_out
         );
         pos += n_sub;
     }
@@ -300,10 +334,10 @@ void prepare_ppo_adv_stage(
 ) {
     const bool use_v7_adv = (cfg.critic_classes == 4) || (cfg.gae_lambda < 0.999F) ||
         (cfg.gamma < 0.999F) || cfg.adv_norm || cfg.easyppo_norm ||
-        (cfg.actor_keep_frac < 0.999F) || (cfg.cur_kl > 0.0F) || (cfg.lg_games > 0) ||
-        (cfg.critic_warmup_gens > 0);
+        (cfg.actor_keep_frac < 0.999F) || (cfg.cur_kl > 0.0F) || (cfg.cur_kl_loss > 0.0F) ||
+        (cfg.lg_games > 0) || (cfg.critic_warmup_gens > 0);
     const bool use_anchor = !cfg.critic_only && use_v7_adv && (cfg.n_dec > 0) &&
-        (cfg.anchor_params != nullptr) && (cfg.cur_kl > 0.0F);
+        (cfg.anchor_params != nullptr) && (cfg.cur_kl > 0.0F || cfg.cur_kl_loss > 0.0F);
     if (use_v7_adv && cfg.n_dec > 0) {
         if (use_anchor) {
             const auto t_kl0 = Clock::now();
@@ -315,11 +349,13 @@ void prepare_ppo_adv_stage(
                 cfg.n_dec,
                 arch.d_anchor_logp,
                 stream,
-                cfg.anchor_cache
+                cfg.anchor_cache,
+                arch.d_anchor_cand_logp
             );
             timings.anchor_kl_ms = elapsed_ms(t_kl0, Clock::now());
             m.has_anchor_kl = true;
         }
+        arch.gather.anchor_cand_logp = use_anchor ? arch.d_anchor_cand_logp : nullptr;
         const auto t_adv0 = Clock::now();
         hydra3::kernels::PpoAdvConfig acfg{};
         acfg.games = cfg.total_games;
@@ -385,6 +421,7 @@ void prepare_ppo_adv_stage(
         arch.gather.adv = nullptr;
         arch.gather.actor_weight = nullptr;
         arch.gather.critic_weight = nullptr;
+        arch.gather.anchor_cand_logp = nullptr;
         hydra3::cuda_check(cudaStreamSynchronize(stream), "ppo fill targets sync");
         timings.adv_ms = elapsed_ms(t_adv0, Clock::now());
     }
@@ -710,7 +747,8 @@ ChordStepStats ChordBcRunner::run_step(
     hydra3::GraphedMinibatchTrainer& mb_trainer,
     const hydra3::OptimizerConfig& base_opt_cfg,
     float chord_coef,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool chord_parabolic
 ) {
     ChordStepStats out{};
     if (impl_ == nullptr || chord_coef <= 0.0F) {
@@ -768,7 +806,7 @@ ChordStepStats ChordBcRunner::run_step(
 
     hydra3::PpoConfig chord_ppo{};
     chord_ppo.bc_mode = true;
-    chord_ppo.chord_parabolic = true;
+    chord_ppo.chord_parabolic = chord_parabolic;
     chord_ppo.value_coef = impl_->value_coef;
     chord_ppo.train_value_in_bc = (impl_->value_coef > 0.0F);
     chord_ppo.ppo_lambda = params.config().critic_classes == 4 ? 12.0F : 0.0F;
@@ -831,7 +869,8 @@ ChordStepStats ChordBcRunner::run_step(
     hydra3::GraphedMinibatchTrainer& /*mb_trainer*/,
     const hydra3::OptimizerConfig& /*base_opt_cfg*/,
     float /*chord_coef*/,
-    cudaStream_t /*stream*/
+    cudaStream_t /*stream*/,
+    bool /*chord_parabolic*/
 ) {
     return {};
 }

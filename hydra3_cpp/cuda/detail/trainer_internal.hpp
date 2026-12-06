@@ -4,6 +4,7 @@
 #include <cuda_runtime_api.h>
 
 #include "hydra3/cublas_ctx.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/trainer.hpp"
 
 namespace hydra3::detail {
@@ -18,7 +19,8 @@ inline int encoder_chunk_count(
         return is_train ? ((batch >= 768 && (batch % 32) == 0) ? 2 : 1)
                         : ((!run_fp8 && batch >= 768 && (batch % 32) == 0) ? 2 : 1);
     }
-    const int target = is_train ? 256 : 128;
+    const auto& prof = query_device_profile();
+    const int target = is_train ? prof.enc_train_chunk_w512 : prof.enc_rollout_chunk_w512;
     if (batch > target && (batch % target) == 0) {
         return batch / target;
     }

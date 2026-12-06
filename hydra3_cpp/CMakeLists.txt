@@ -86,26 +86,26 @@ target_link_libraries(hydra3_host PUBLIC Threads::Threads)
 target_compile_options(hydra3_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
 add_library(hydra3_v8_kernels STATIC
-    cuda/v8_smolgen.cu
-    cuda/v8_smoldiff_fwd.cu
-    cuda/v8_smoldiff_bwd.cu
-    cuda/v8_block_attnres.cu
-    cuda/v8_swiglu_quant_moe.cu
-    cuda/v8_mxfp8_fwd_dx_sm120a.cu
-    cuda/v8_mxfp8_dw_sm120a.cu
-    cuda/v8_fp8_wgmma_fwd_dx_sm90a.cu
-    cuda/v8_fp8_wgmma_dw_sm90a.cu
-    cuda/v8_cd1_bregman_fwd.cu
-    cuda/v8_cd1_schur_bwd.cu
-    cuda/v8_mbgfn_sample.cu
-    cuda/v8_warp_slab_search.cu
-    cuda/v8_sh_opmmd_mi.cu
-    cuda/v8_simbav2_hlgauss.cu
-    cuda/v8_belief_heads_b1_b4.cu
-    cuda/v8_opt_muon_cautious.cu
-    cuda/v8_jackknife_snr_rl.cu
+    cuda/v8/v8_smolgen.cu
+    cuda/v8/v8_smoldiff_fwd.cu
+    cuda/v8/v8_smoldiff_bwd.cu
+    cuda/v8/v8_block_attnres.cu
+    cuda/v8/v8_swiglu_quant_moe.cu
+    cuda/v8/v8_mxfp8_fwd_dx_sm120a.cu
+    cuda/v8/v8_mxfp8_dw_sm120a.cu
+    cuda/v8/v8_fp8_wgmma_fwd_dx_sm90a.cu
+    cuda/v8/v8_fp8_wgmma_dw_sm90a.cu
+    cuda/v8/v8_cd1_bregman_fwd.cu
+    cuda/v8/v8_cd1_schur_bwd.cu
+    cuda/v8/v8_mbgfn_sample.cu
+    cuda/v8/v8_warp_slab_search.cu
+    cuda/v8/v8_sh_opmmd_mi.cu
+    cuda/v8/v8_simbav2_hlgauss.cu
+    cuda/v8/v8_belief_heads_b1_b4.cu
+    cuda/v8/v8_opt_muon_cautious.cu
+    cuda/v8/v8_jackknife_snr_rl.cu
 )
-target_include_directories(hydra3_v8_kernels PUBLIC include)
+target_include_directories(hydra3_v8_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v8_kernels PUBLIC cxx_std_23)
 target_link_libraries(hydra3_v8_kernels PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_v8_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
@@ -115,73 +115,78 @@ target_compile_options(hydra3_v8_kernels PRIVATE
 )
 
 add_library(hydra3_nn STATIC
-    cuda/cublas_plan.cu
-    cuda/cublas_exec.cu
-    cuda/fp8.cu
-    cuda/nvfp4_opp.cu
-    cuda/mxfp8_k128.cu
-    cuda/mxfp8_k128_bf16.cu
-    cuda/mxfp8_add_ln.cu
-    cuda/mxfp8_k384_add_ln.cu
-    cuda/mxfp8_dx_bwd.cu
-    cuda/mxfp8_dw.cu
-    cuda/mxfp8_ffn_sm120a.cu
-    cuda/ln_fwd_bf16.cu
-    cuda/ln_fp8_wide.cu
-    cuda/ln_fwd_bf16_aux.cu
-    cuda/embed_ln_bf16.cu
-    cuda/ln_fwd_fp32.cu
-    cuda/ln_bwd_bf16_stage1.cu
-    cuda/ln_bwd_bf16.cu
-    cuda/ln_bwd_wide.cu
-    cuda/ln_bwd_aux.cu
-    cuda/ln_bwd_gather_role.cu
-    cuda/elementwise_bwd.cu
-    cuda/dot1_bias.cu
-    cuda/attn_fwd_bf16.cu
-    cuda/attn_fwd_fp8.cu
-    cuda/attn_bwd_bf16.cu
-    cuda/attn_bwd_fp8.cu
-    cuda/attn_fp32.cu
-    cuda/scorer_tables.cu
-    cuda/scorer_tables_bwd.cu
-    cuda/scorer_edit_fwd.cu
-    cuda/scorer_edit_bwd.cu
-    cuda/scorer_mlp_bf16.cu
-    cuda/scorer_mlp_bwd_bf16.cu
-    cuda/bf16_dw_splitk.cu
-    cuda/critic_fwd_bf16.cu
-    cuda/v7_blocks.cu
-    cuda/v7_blocks_wide.cu
-    cuda/v7_attnres.cu
-    cuda/v7_attnres_wide.cu
-    cuda/v7_attnres_fused_wide.cu
-    cuda/v7_attnres_bwd_wide.cu
-    cuda/rollout_ops.cu
-    cuda/train_loss_opt.cu
-    cuda/train_opt.cu
-    cuda/v7_rl_ops.cu
-    cuda/v7_rl_diag.cu
-    cuda/bc_metrics.cu
-    cuda/league_rollout.cu
-    cuda/model_params.cu
-    cuda/model_fwd_bf16_enc.cu
-    cuda/model_fwd_bf16.cu
-    cuda/model_fwd_fp32.cu
-    cuda/trainer_ws.cu
-    cuda/trainer_bf16_fwd_enc.cu
-    cuda/trainer_bf16_fwd.cu
-    cuda/trainer_bf16_bwd_scorer.cu
-    cuda/trainer_bf16_bwd_enc.cu
-    cuda/trainer_bf16_bwd_enc_fp8.cu
-    cuda/trainer_fp32_fwd.cu
-    cuda/trainer_fp32_bwd.cu
-    cuda/trainer_loop.cu
-    cuda/io_corpus_gpu.cu
+    cuda/g4/g4_profile.cu
+    cuda/g4/mxfp8_ffn_sm120a_g4.cu
+    cuda/g4/v7_attnres_bwd_g4.cu
+    cuda/g4/v7_attnres_fwd_g4.cu
+    cuda/g4/v7_ln_g4.cu
+    cuda/core/cublas_plan.cu
+    cuda/core/cublas_exec.cu
+    cuda/core/fp8.cu
+    cuda/v7/nvfp4_opp.cu
+    cuda/legacy/mxfp8_k128.cu
+    cuda/legacy/mxfp8_k128_bf16.cu
+    cuda/legacy/mxfp8_add_ln.cu
+    cuda/legacy/mxfp8_k384_add_ln.cu
+    cuda/legacy/mxfp8_dx_bwd.cu
+    cuda/legacy/mxfp8_dw.cu
+    cuda/v7/mxfp8_ffn_sm120a.cu
+    cuda/core/ln_fwd_bf16.cu
+    cuda/v7/ln_fp8_wide.cu
+    cuda/core/ln_fwd_bf16_aux.cu
+    cuda/legacy/embed_ln_bf16.cu
+    cuda/legacy/ln_fwd_fp32.cu
+    cuda/core/ln_bwd_bf16_stage1.cu
+    cuda/core/ln_bwd_bf16.cu
+    cuda/v7/ln_bwd_wide.cu
+    cuda/v7/ln_bwd_aux.cu
+    cuda/core/ln_bwd_gather_role.cu
+    cuda/core/elementwise_bwd.cu
+    cuda/core/dot1_bias.cu
+    cuda/core/attn_fwd_bf16.cu
+    cuda/core/attn_fwd_fp8.cu
+    cuda/core/attn_bwd_bf16.cu
+    cuda/core/attn_bwd_fp8.cu
+    cuda/legacy/attn_fp32.cu
+    cuda/core/scorer_tables.cu
+    cuda/core/scorer_tables_bwd.cu
+    cuda/core/scorer_edit_fwd.cu
+    cuda/core/scorer_edit_bwd.cu
+    cuda/legacy/scorer_mlp_bf16.cu
+    cuda/legacy/scorer_mlp_bwd_bf16.cu
+    cuda/core/bf16_dw_splitk.cu
+    cuda/core/critic_fwd_bf16.cu
+    cuda/v7/v7_blocks.cu
+    cuda/v7/v7_blocks_wide.cu
+    cuda/v7/v7_attnres.cu
+    cuda/v7/v7_attnres_wide.cu
+    cuda/v7/v7_attnres_fused_wide.cu
+    cuda/v7/v7_attnres_bwd_wide.cu
+    cuda/runtime/rollout_ops.cu
+    cuda/runtime/train_loss_opt.cu
+    cuda/runtime/train_opt.cu
+    cuda/runtime/v7_rl_ops.cu
+    cuda/runtime/v7_rl_diag.cu
+    cuda/runtime/bc_metrics.cu
+    cuda/runtime/league_rollout.cu
+    cuda/runtime/model_params.cu
+    cuda/runtime/model_fwd_bf16_enc.cu
+    cuda/runtime/model_fwd_bf16.cu
+    cuda/legacy/model_fwd_fp32.cu
+    cuda/runtime/trainer_ws.cu
+    cuda/runtime/trainer_bf16_fwd_enc.cu
+    cuda/runtime/trainer_bf16_fwd.cu
+    cuda/runtime/trainer_bf16_bwd_scorer.cu
+    cuda/runtime/trainer_bf16_bwd_enc.cu
+    cuda/runtime/trainer_bf16_bwd_enc_fp8.cu
+    cuda/legacy/trainer_fp32_fwd.cu
+    cuda/legacy/trainer_fp32_bwd.cu
+    cuda/runtime/trainer_loop.cu
+    cuda/runtime/io_corpus_gpu.cu
     src/checkpoint.cpp
     src/evaluator.cpp
 )
-target_include_directories(hydra3_nn PUBLIC include)
+target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_23)
 target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
@@ -195,6 +200,7 @@ add_executable(hydra3
     src/bc_eval.cpp
     src/ppo_league.cpp
     src/ppo_diag.cpp
+    src/ppo_weight_diag.cpp
     src/cli_ppo.cpp
     src/cli_bc.cpp
     src/cli_main.cpp
@@ -236,6 +242,21 @@ target_compile_definitions(hydra3_gtest_v8_host PRIVATE
 )
 target_compile_options(hydra3_gtest_v8_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
+if(HYDRA3_HOST_ASAN)
+    target_compile_options(hydra3_host PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
+    )
+    foreach(_asan_target IN ITEMS hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host)
+        target_compile_options(${_asan_target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
+        )
+        target_link_options(${_asan_target} PRIVATE
+            -fsanitize=address,undefined
+            -fno-omit-frame-pointer
+        )
+    endforeach()
+endif()
+
 add_executable(hydra3_gtest_v8_kernels tests/gtest_v8_kernels_link.cu)
 target_link_libraries(hydra3_gtest_v8_kernels PRIVATE hydra3_v8_kernels hydra3_nn GTest::gtest_main)
 target_compile_definitions(hydra3_gtest_v8_kernels PRIVATE
@@ -256,6 +277,7 @@ foreach(_gtest_spec
     "hydra3_gtest_scorer_mlp;tests/gtest_scorer_mlp.cu;scorer_mlp."
     "hydra3_gtest_v7;tests/gtest_v7.cu;v7."
     "hydra3_gtest_v7_rl;tests/gtest_v7_rl.cu;v7_rl."
+    "hydra3_gtest_g4;tests/gtest_g4_kernels.cu;g4."
 )
     list(GET _gtest_spec 0 _gt_target)
     list(GET _gtest_spec 1 _gt_src)
@@ -554,6 +576,17 @@ add_test(NAME hydra3_v8_zero_spill
 )
 set_tests_properties(hydra3_v8_zero_spill PROPERTIES LABELS "cpu;spill;v8")
 
+add_test(NAME hydra3_g4_zero_spill
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_zero_spill.sh ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4>
+        mxfp8_ffn_ws288_ff2_dx_g4_kernel
+        ln_bwd_attnres_bwd_w512_g4_kernel
+        block_attnres_delta_fwd_ln_w512_g4_kernel
+        ln_bwd_bf16_w512_g4_kernel
+        add_ln_fwd_bf16_to_fp8_w512_g4_kernel
+        g1_gate_proj_dw_g4_kernel
+)
+set_tests_properties(hydra3_g4_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
 ProcessorCount(HYDRA3_NPROC)
@@ -568,6 +601,26 @@ add_custom_target(test-fast
         --resource-spec-file "${HYDRA3_CTEST_RESOURCES}"
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, 8 GPU slots)"
+    VERBATIM
+)
+
+add_custom_target(test-sanitizer
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gpu_sanitizers.sh
+        "${CMAKE_BINARY_DIR}"
+        "${CMAKE_SOURCE_DIR}/mahcu/assets"
+    DEPENDS
+        mahcu_cuda_parity
+        hydra3_gtest_v7
+        hydra3_gtest_v7_rl
+        hydra3_gtest_scorer_opt
+        hydra3_gtest_scorer_mlp
+        hydra3_gtest_ln
+        hydra3_gtest_attn
+        hydra3_gtest_mxfp8
+        hydra3_gtest_v8_kernels
+        hydra3_gtest_g4
+    COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
+    USES_TERMINAL
     VERBATIM
 )
 
@@ -602,7 +655,7 @@ if(HYDRA3_CLANG_TIDY AND HYDRA3_RUN_CLANG_TIDY)
             -p ${CMAKE_BINARY_DIR}
             -j ${HYDRA3_NPROC}
             -quiet
-            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|ppo_diag|cli_main)\\.cpp$"
+            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|ppo_diag|ppo_weight_diag|cli_main)\\.cpp$"
         COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs)"
         VERBATIM
     )
@@ -621,6 +674,7 @@ elseif(HYDRA3_CLANG_TIDY)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/bc_eval.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_league.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_diag.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/ppo_weight_diag.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_ppo.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_bc.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/cli_main.cpp

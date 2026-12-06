@@ -26,6 +26,7 @@
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
 #include "hydra3/seed.hpp"
+#include "hydra3/slot_layout.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -624,11 +625,12 @@ BcEvalResult run_bc_validation_mjai(
     hydra3::reset_persisting_l2_cache();
     const auto t1 = Clock::now();
 
-    const auto n_act = static_cast<std::uint64_t>(std::llround(h_m29[4]));
-    const auto n_disc = static_cast<std::uint64_t>(std::llround(h_m29[8]));
-    const auto n_call = static_cast<std::uint64_t>(std::llround(h_m29[14]));
-    const auto n_riichi = static_cast<std::uint64_t>(std::llround(h_m29[20]));
-    const auto n_tot = static_cast<std::uint64_t>(std::llround(h_m29[28]));
+    using B = hydra3::BcRichMetricSlot;
+    const auto n_act = static_cast<std::uint64_t>(std::llround(h_m29[slot_idx(B::AllCount)]));
+    const auto n_disc = static_cast<std::uint64_t>(std::llround(h_m29[slot_idx(B::DiscardCount)]));
+    const auto n_call = static_cast<std::uint64_t>(std::llround(h_m29[slot_idx(B::CallCount)]));
+    const auto n_riichi = static_cast<std::uint64_t>(std::llround(h_m29[slot_idx(B::RiichiCount)]));
+    const auto n_tot = static_cast<std::uint64_t>(std::llround(h_m29[slot_idx(B::ValCount)]));
     if (n_tot == 0U) {
         throw std::runtime_error(
             "run_bc_validation_mjai produced 0 validation decisions (check --val-bc-dirs / "
@@ -642,43 +644,45 @@ BcEvalResult run_bc_validation_mjai(
     res.riichi_n = n_riichi;
     if (n_act > 0U) {
         const double inv_a = 1.0 / static_cast<double>(n_act);
-        res.ce_loss = h_m29[0] * inv_a;
-        res.top1_acc = h_m29[1] * inv_a;
-        res.top3_acc = h_m29[2] * inv_a;
-        res.entropy = h_m29[3] * inv_a;
+        res.ce_loss = h_m29[slot_idx(B::AllCe)] * inv_a;
+        res.top1_acc = h_m29[slot_idx(B::AllTop1)] * inv_a;
+        res.top3_acc = h_m29[slot_idx(B::AllTop3)] * inv_a;
+        res.entropy = h_m29[slot_idx(B::AllEntropy)] * inv_a;
+        res.mean_conf = h_m29[slot_idx(B::LogitMaxProb)] * inv_a;
+        res.logit_std = h_m29[slot_idx(B::LogitStd)] * inv_a;
+        res.logit_range = h_m29[slot_idx(B::LogitRange)] * inv_a;
     }
     if (n_disc > 0U) {
         const double inv_d = 1.0 / static_cast<double>(n_disc);
-        res.discard_ce = h_m29[5] * inv_d;
-        res.discard_top1 = h_m29[6] * inv_d;
-        res.discard_top3 = h_m29[7] * inv_d;
+        res.discard_ce = h_m29[slot_idx(B::DiscardCe)] * inv_d;
+        res.discard_top1 = h_m29[slot_idx(B::DiscardTop1)] * inv_d;
+        res.discard_top3 = h_m29[slot_idx(B::DiscardTop3)] * inv_d;
     }
     if (n_call > 0U) {
         const double inv_c = 1.0 / static_cast<double>(n_call);
-        res.call_ce = h_m29[9] * inv_c;
-        res.call_top1 = h_m29[10] * inv_c;
-        compute_prf(h_m29[11], h_m29[12], h_m29[13], res.call_prec, res.call_rec, res.call_f1);
+        res.call_ce = h_m29[slot_idx(B::CallCe)] * inv_c;
+        res.call_top1 = h_m29[slot_idx(B::CallTop1)] * inv_c;
+        const double tp = h_m29[slot_idx(B::CallTp)];
+        const double fp = h_m29[slot_idx(B::CallFp)];
+        const double fn = h_m29[slot_idx(B::CallFn)];
+        compute_prf(tp, fp, fn, res.call_prec, res.call_rec, res.call_f1);
     }
     if (n_riichi > 0U) {
         const double inv_r = 1.0 / static_cast<double>(n_riichi);
-        res.riichi_ce = h_m29[15] * inv_r;
-        res.riichi_top1 = h_m29[16] * inv_r;
-        compute_prf(
-            h_m29[17],
-            h_m29[18],
-            h_m29[19],
-            res.riichi_prec,
-            res.riichi_rec,
-            res.riichi_f1
-        );
+        res.riichi_ce = h_m29[slot_idx(B::RiichiCe)] * inv_r;
+        res.riichi_top1 = h_m29[slot_idx(B::RiichiTop1)] * inv_r;
+        const double tp = h_m29[slot_idx(B::RiichiTp)];
+        const double fp = h_m29[slot_idx(B::RiichiFp)];
+        const double fn = h_m29[slot_idx(B::RiichiFn)];
+        compute_prf(tp, fp, fn, res.riichi_prec, res.riichi_rec, res.riichi_f1);
     }
     if (n_tot > 0U) {
         const double inv_t = 1.0 / static_cast<double>(n_tot);
-        res.value_loss = h_m29[21] * inv_t;
-        res.value_brier = h_m29[22] * inv_t;
-        res.value_top1 = h_m29[23] * inv_t;
+        res.value_loss = h_m29[slot_idx(B::ValLoss)] * inv_t;
+        res.value_brier = h_m29[slot_idx(B::ValBrier)] * inv_t;
+        res.value_top1 = h_m29[slot_idx(B::ValTop1)] * inv_t;
         for (std::size_t c = 0U; c < 4U; ++c) {
-            res.value_p_mean[c] = h_m29[24U + c] * inv_t;
+            res.value_p_mean[c] = h_m29[slot_idx(B::ValP1) + c] * inv_t;
         }
     }
     res.elapsed_ms = elapsed_ms(t0, t1);

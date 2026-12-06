@@ -1,14 +1,17 @@
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
 
+#include "hydra3/slot_layout.hpp"
+
 namespace hydra3::kernels {
 
 inline constexpr std::size_t kAdvScratchDoubles = 128U;
-inline constexpr std::size_t kBcRichMetricsCount = 29U;
+inline constexpr std::size_t kBcRichMetricsCount = slot_idx(BcRichMetricSlot::Count);
 
 struct PpoAdvConfig {
     int games = 0;
@@ -189,7 +192,9 @@ void launch_compute_anchor_logp(
     float* out_logp,
     int batch,
     cudaStream_t stream,
-    const std::uint32_t* scatter_idx = nullptr
+    const std::uint32_t* scatter_idx = nullptr,
+    const std::uint32_t* dst_arch_offsets = nullptr,
+    __half* out_cand_logp = nullptr
 );
 
 // Accumulates exact validation BC metrics into `d_metrics7` (7 doubles):

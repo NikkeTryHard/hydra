@@ -33,6 +33,21 @@ struct EvalResult {
     bool has_d_star = false;
     bool has_d_star_ci = false;
     bool has_pt10_ci = false;
+    bool has_combat = false;
+    double cand_mean_score = 0.0;
+    double ref_mean_score = 0.0;
+    double cand_bust_rate = 0.0;
+    double ref_bust_rate = 0.0;
+    double cand_ron_per_game = 0.0;
+    double ref_ron_per_game = 0.0;
+    double cand_tsumo_per_game = 0.0;
+    double ref_tsumo_per_game = 0.0;
+    double cand_riichi_rate = 0.0;
+    double ref_riichi_rate = 0.0;
+    double cand_call_rate = 0.0;
+    double ref_call_rate = 0.0;
+    double cand_tedashi_frac = 0.0;
+    double ref_tedashi_frac = 0.0;
 };
 
 // Compute Tenhou Phoenix Stable Rank D* = (6*p1 + 3*p2)/p4 - 2, rank-pt rates

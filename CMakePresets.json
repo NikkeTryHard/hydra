@@ -78,6 +78,19 @@
         "MAHCU_THIN_LTO": "ON",
         "MAHCU_NATIVE": "ON"
       }
+    },
+    {
+      "name": "asan",
+      "inherits": "base",
+      "displayName": "Hydra3 Host ASan + UBSan (CPU RelWithDebInfo)",
+      "binaryDir": "${sourceDir}/build/hydra3-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "HYDRA3_CUDA_ARCHS": "120",
+        "HYDRA3_HOST_ASAN": "ON",
+        "MAHCU_THIN_LTO": "OFF",
+        "MAHCU_NATIVE": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -100,6 +113,10 @@
     {
       "name": "v8-dual",
       "configurePreset": "v8-dual"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
     }
   ],
   "testPresets": [
@@ -145,6 +162,24 @@
       "filter": {
         "include": {
           "label": "cpu"
+        }
+      },
+      "execution": {
+        "jobs": 20
+      }
+    },
+    {
+      "name": "asan-cpu",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        },
+        "exclude": {
+          "label": "spill"
         }
       },
       "execution": {

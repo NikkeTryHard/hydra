@@ -301,7 +301,9 @@ void run_train_parity(const std::filesystem::path& fixture_path) {
     // 3. 10 AdamW steps in FP32 vs PyTorch step10.losses & step10_w.*
     params.load_safetensors(st, "w.");
     optim.reset_optimizer_async(nullptr);
-    const hydra3::OptimizerConfig opt_cfg{};
+    // Reference v2 fixture was recorded with uniform PyTorch AdamW(weight_decay=1e-2).
+    hydra3::OptimizerConfig opt_cfg{};
+    opt_cfg.selective_wd = false;
     const auto ref_s10_losses = st.view<float>("step10.losses", hydra3::StDtype::F32);
     float max_step_loss_err = 0.0f;
     for (int s = 0; s < 10; ++s) {

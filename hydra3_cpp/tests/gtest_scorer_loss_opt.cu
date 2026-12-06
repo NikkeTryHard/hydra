@@ -16,6 +16,8 @@
 #include "hydra3/kernels/fp8.cuh"
 #include "hydra3/kernels/loss_opt.cuh"
 #include "hydra3/kernels/scorer.cuh"
+#include "hydra3/model.hpp"
+#include "hydra3/trainer.hpp"
 
 namespace {
 
@@ -833,6 +835,53 @@ TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
     EXPECT_FLOAT_EQ(fmb_g[0], 0.375f);
     EXPECT_FLOAT_EQ(fmb_g[1], 42.0f);
     EXPECT_NEAR(epm.get()[4], 1.374f, 1e-5f);
+}
+
+TEST(ScorerLossOptTest, Fp8DelayedScaleCopyAndFreeze) {
+    hydra3::ModelConfig cfg{.width = 32, .depth = 2, .heads = 4, .ff = 64};
+    hydra3::PolicyTrainWorkspace tws(cfg, 4, 32, false, true);
+    hydra3::PolicyForwardWorkspace fws(cfg, 4, 32, false);
+    sync();
+    const int n_e4 = tws.fp8_scales.num_e4m3;
+    ASSERT_GT(n_e4, 0);
+    const auto n_u = static_cast<std::size_t>(n_e4);
+    vf src_sc(n_u), src_isc(n_u);
+    for (int i = 0; i < n_e4; ++i) {
+        src_sc[static_cast<std::size_t>(i)] = 0.01f * static_cast<float>(i + 1);
+        src_isc[static_cast<std::size_t>(i)] = 100.0f / static_cast<float>(i + 1);
+    }
+    auto cp = [](void* d, const void* s, std::size_t b, cudaMemcpyKind k) {
+        cuda_check(cudaMemcpy(d, s, b, k), "fp8 memcpy");
+    };
+    auto d2h = [&]<typename T>(const T* p, int n) {
+        std::vector<T> o(static_cast<std::size_t>(n));
+        cp(o.data(), p, o.size() * sizeof(T), cudaMemcpyDeviceToHost);
+        return o;
+    };
+    const u32 cur_in = 7U;
+    cp(tws.fp8_scales.scale, src_sc.data(), n_u * 4U, cudaMemcpyHostToDevice);
+    cp(tws.fp8_scales.inv_scale, src_isc.data(), n_u * 4U, cudaMemcpyHostToDevice);
+    cp(tws.fp8_scales.hist_cursor, &cur_in, 4U, cudaMemcpyHostToDevice);
+    launch_copy_fp8_e4m3_scales(tws.fp8_scales, fws.fp8_scales, true, S);
+    sync();
+    EXPECT_EQ(d2h(fws.fp8_scales.scale, n_e4), src_sc);
+    EXPECT_EQ(d2h(fws.fp8_scales.inv_scale, n_e4), src_isc);
+    EXPECT_EQ(d2h(fws.fp8_scales.hist_cursor, 1)[0], 7U);
+    EXPECT_EQ(d2h(fws.fp8_scales.freeze_flag, 1)[0], 1U);
+
+    const std::vector<u32> dirty(
+        static_cast<std::size_t>(fws.fp8_scales.total_slots),
+        std::bit_cast<u32>(999.0f)
+    );
+    cp(fws.fp8_scales.amax_cur, dirty.data(), dirty.size() * 4U, cudaMemcpyHostToDevice);
+    launch_fp8_update_delayed_scales(fws.fp8_scales, S);
+    sync();
+    EXPECT_EQ(d2h(fws.fp8_scales.scale, n_e4), src_sc);
+    EXPECT_EQ(d2h(fws.fp8_scales.inv_scale, n_e4), src_isc);
+    EXPECT_EQ(d2h(fws.fp8_scales.hist_cursor, 1)[0], 7U);
+    for (u32 v : d2h(fws.fp8_scales.amax_cur, fws.fp8_scales.total_slots)) {
+        EXPECT_EQ(v, 0U);
+    }
 }
 
 }  // namespace

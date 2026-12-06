@@ -20,9 +20,11 @@
 #include <vector>
 
 #include "hydra3/config.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/io_corpus.hpp"
 #include "hydra3/io_safetensors.hpp"
 #include "hydra3/seed.hpp"
+#include "hydra3/slot_layout.hpp"
 #include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/engine.hpp"
@@ -733,6 +735,158 @@ TEST(HostUnit, MahcuCpuDeterministicReplay) {
             std::as_bytes(std::span<const mahcu::State, 1>(&state_other, 1))
         )
     );
+}
+
+TEST(HostUnit, SlotLayoutExactInvariants) {
+    using hydra3::BcRichMetricSlot;
+    using hydra3::EpochGradStatSlot;
+    using hydra3::EvalSideStatSlot;
+    using hydra3::ExactKlStatSlot;
+    using hydra3::Fp8BwdSlot;
+    using hydra3::Fp8FwdSlot;
+    using hydra3::LossMetricSlot;
+    using hydra3::slot_idx;
+
+    EXPECT_EQ(slot_idx(LossMetricSlot::Count), 6U);
+    EXPECT_EQ(slot_idx(ExactKlStatSlot::Count), 4U);
+    EXPECT_EQ(slot_idx(EvalSideStatSlot::Count), 10U);
+    EXPECT_EQ(slot_idx(BcRichMetricSlot::Count), 32U);
+    EXPECT_EQ(slot_idx(EpochGradStatSlot::Total), 7U);
+
+    constexpr std::array<Fp8FwdSlot, 4> kFwdSlots{
+        Fp8FwdSlot::LnAttn,
+        Fp8FwdSlot::AttnOut,
+        Fp8FwdSlot::LnFf,
+        Fp8FwdSlot::FfAct,
+    };
+    constexpr std::array<Fp8BwdSlot, 4> kBwdSlots{
+        Fp8BwdSlot::DResFf,
+        Fp8BwdSlot::DFf0,
+        Fp8BwdSlot::DResAttn,
+        Fp8BwdSlot::DQkv,
+    };
+
+    for (const int depth : {1, 2, 4, 8, 12, 16}) {
+        const int tile_slot = hydra3::fp8_tile_slot(depth);
+        const int qkv_base = hydra3::fp8_qkv_base(depth);
+        const int e4m3_slots = hydra3::fp8_e4m3_slots(depth);
+        const int bwd_base = hydra3::fp8_bwd_base(depth);
+        const int dtile_slot = hydra3::fp8_dtile_slot(depth);
+        const int total_slots = hydra3::fp8_total_train_slots(depth);
+
+        EXPECT_EQ(tile_slot, 4 * depth);
+        EXPECT_EQ(qkv_base, 4 * depth + 1 + hydra3::kFp8ReservedPostTileSlots);
+        EXPECT_EQ(e4m3_slots, 5 * depth + 5);
+        EXPECT_EQ(bwd_base, e4m3_slots);
+        EXPECT_EQ(dtile_slot, 9 * depth + 5);
+        EXPECT_EQ(total_slots, 9 * depth + 6);
+
+        std::set<int> e4m3_used;
+        std::set<int> e5m2_used;
+
+        EXPECT_GE(tile_slot, 0);
+        EXPECT_LT(tile_slot, e4m3_slots);
+        EXPECT_TRUE(e4m3_used.insert(tile_slot).second);
+
+        for (int layer = 0; layer < depth; ++layer) {
+            for (const Fp8FwdSlot s : kFwdSlots) {
+                const int slot = hydra3::fp8_fwd_slot(layer, s);
+                EXPECT_GE(slot, 0);
+                EXPECT_LT(slot, 4 * depth);
+                EXPECT_NE(slot, tile_slot);
+                EXPECT_LT(slot, e4m3_slots);
+                EXPECT_TRUE(e4m3_used.insert(slot).second)
+                    << "depth=" << depth << " layer=" << layer;
+            }
+            const int qkv_slot = hydra3::fp8_qkv_slot(depth, layer);
+            EXPECT_GE(qkv_slot, 4 * depth + 5);
+            EXPECT_LE(qkv_slot, 5 * depth + 4);
+            EXPECT_NE(qkv_slot, tile_slot);
+            EXPECT_LT(qkv_slot, e4m3_slots);
+            EXPECT_TRUE(e4m3_used.insert(qkv_slot).second)
+                << "depth=" << depth << " layer=" << layer;
+
+            for (const Fp8BwdSlot s : kBwdSlots) {
+                const int bslot = hydra3::fp8_bwd_slot(depth, layer, s);
+                EXPECT_GE(bslot, bwd_base);
+                EXPECT_LT(bslot, dtile_slot);
+                EXPECT_LE(bslot, total_slots - 1);
+                EXPECT_TRUE(e5m2_used.insert(bslot).second)
+                    << "depth=" << depth << " layer=" << layer;
+            }
+        }
+
+        EXPECT_GE(dtile_slot, bwd_base);
+        EXPECT_LE(dtile_slot, total_slots - 1);
+        EXPECT_TRUE(e5m2_used.insert(dtile_slot).second);
+
+        for (int r = 1; r <= hydra3::kFp8ReservedPostTileSlots; ++r) {
+            const int rslot = tile_slot + r;
+            EXPECT_LT(rslot, qkv_base);
+            EXPECT_FALSE(e4m3_used.contains(rslot));
+        }
+
+        EXPECT_EQ(
+            e4m3_used.size(),
+            static_cast<std::size_t>(e4m3_slots - hydra3::kFp8ReservedPostTileSlots)
+        );
+        EXPECT_EQ(e5m2_used.size(), static_cast<std::size_t>(total_slots - bwd_base));
+    }
+}
+
+TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
+    using hydra3::make_device_profile;
+    constexpr std::size_t kM = std::size_t{1024U} * 1024U;
+    constexpr std::size_t kG = kM * 1024U;
+
+    const auto rtx = make_device_profile(48, 48U * kM, 30U * kM, 128U * kM, 12U * kG, false);
+    EXPECT_FALSE(rtx.is_g4);
+    EXPECT_FALSE(rtx.forced_g4_env);
+    EXPECT_EQ(rtx.enc_train_chunk_w512, 256);
+    EXPECT_EQ(rtx.enc_rollout_chunk_w512, 128);
+    EXPECT_EQ(rtx.sm_grid(3U), 144U);
+    EXPECT_EQ(rtx.sm_grid(6U), 288U);
+    EXPECT_EQ(rtx.sm_grid_i(3), 144);
+    EXPECT_EQ(rtx.cublas_ws_bytes, 32U * kM);
+    EXPECT_EQ(rtx.cublas_splitk_sweep_lim, 4);
+    EXPECT_EQ(rtx.cublas_splitk_min_k, 4096);
+    EXPECT_FALSE(rtx.cublas_use_g4_splitk_grid);
+    EXPECT_FALSE(rtx.cublas_probe_inplace_dw);
+    EXPECT_EQ(rtx.init_perm_cap, 2U * kM);
+    EXPECT_FALSE(rtx.enable_w512_attnres_l2_persist);
+    EXPECT_FALSE(rtx.use_wide_bucket_steps);
+    EXPECT_EQ(rtx.anchor_chunk_b, 1024);
+    EXPECT_EQ(rtx.anchor_cand_cap, 16384);
+
+    const auto g4 = make_device_profile(188, 128U * kM, 64U * kM, 128U * kM, 96U * kG, false);
+    EXPECT_TRUE(g4.is_g4);
+    EXPECT_FALSE(g4.forced_g4_env);
+    EXPECT_EQ(g4.enc_train_chunk_w512, 1024);
+    EXPECT_EQ(g4.enc_rollout_chunk_w512, 512);
+    EXPECT_EQ(g4.sm_grid(3U), 564U);
+    EXPECT_EQ(g4.sm_grid(6U), 1128U);
+    EXPECT_EQ(g4.sm_grid_i(6), 1128);
+    EXPECT_EQ(g4.cublas_ws_bytes, 128U * kM);
+    EXPECT_EQ(g4.cublas_splitk_sweep_lim, 8);
+    EXPECT_EQ(g4.cublas_splitk_min_k, 2048);
+    EXPECT_TRUE(g4.cublas_use_g4_splitk_grid);
+    EXPECT_TRUE(g4.cublas_probe_inplace_dw);
+    EXPECT_EQ(g4.init_perm_cap, 8U * kM);
+    EXPECT_TRUE(g4.enable_w512_attnres_l2_persist);
+    EXPECT_TRUE(g4.use_wide_bucket_steps);
+    EXPECT_EQ(g4.anchor_chunk_b, 2048);
+    EXPECT_EQ(g4.anchor_cand_cap, 32768);
+
+    const auto forced = make_device_profile(48, 48U * kM, 30U * kM, 128U * kM, 12U * kG, true);
+    EXPECT_TRUE(forced.is_g4);
+    EXPECT_TRUE(forced.forced_g4_env);
+    EXPECT_EQ(forced.enc_train_chunk_w512, 1024);
+    EXPECT_EQ(forced.enc_rollout_chunk_w512, 512);
+    EXPECT_EQ(forced.sm_grid(6U), 288U);
+    EXPECT_EQ(forced.cublas_ws_bytes, 32U * kM);
+    EXPECT_EQ(forced.init_perm_cap, 2U * kM);
+    EXPECT_EQ(forced.anchor_chunk_b, 1024);
+    EXPECT_EQ(forced.anchor_cand_cap, 16384);
 }
 
 }  // namespace

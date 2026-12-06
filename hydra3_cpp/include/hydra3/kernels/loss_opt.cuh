@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
+
+#include "hydra3/slot_layout.hpp"
 
 namespace hydra3::kernels {
 
@@ -126,6 +129,60 @@ void launch_eval_gather_subset(
     cudaStream_t stream
 );
 
+inline constexpr std::size_t kEvalSideStatsCount = slot_idx(EvalSideStatSlot::Count);
+
+void launch_eval_partition_turn_bypass_forced(
+    const std::uint16_t* turn_slot,
+    const std::uint8_t* turn_seat,
+    const std::uint8_t* turn_legal,
+    const std::uint32_t* turn_offsets,
+    const std::int8_t* turn_desc_i8,
+    const std::uint32_t* d_turn_dec,
+    std::int32_t* cand_dec_ids,
+    std::uint32_t* cand_offsets,
+    std::uint8_t* cand_legal,
+    std::uint32_t* d_cand_counts,
+    std::int32_t* ref_dec_ids,
+    std::uint32_t* ref_offsets,
+    std::uint8_t* ref_legal,
+    std::uint32_t* d_ref_counts,
+    std::int32_t* out_ext_actions,
+    std::uint32_t bypass_flags,
+    int max_games,
+    cudaStream_t stream,
+    std::uint32_t* d_cand_stats = nullptr,
+    std::uint32_t* d_ref_stats = nullptr
+);
+
+void launch_eval_gather_subset_device(
+    const std::uint16_t* turn_tokens,
+    const std::int8_t* turn_desc_i8,
+    const std::uint32_t* turn_offsets,
+    const std::int32_t* sub_dec_ids,
+    std::uint32_t* sub_offsets,
+    std::uint8_t* sub_legal,
+    const std::uint32_t* d_sub_count,
+    std::uint16_t* sub_tokens,
+    std::int8_t* sub_desc_i8,
+    int b_buck,
+    int max_acts,
+    cudaStream_t stream
+);
+
+void launch_eval_argmax_scatter_device(
+    const float* sub_logits,
+    const std::int8_t* sub_desc_i8,
+    const std::int32_t* sub_dec_ids,
+    const std::uint32_t* sub_offsets,
+    const std::uint8_t* sub_legal,
+    const std::uint16_t* turn_slot,
+    const std::uint32_t* d_sub_count,
+    std::int32_t* out_ext_actions,
+    int b_buck,
+    cudaStream_t stream,
+    std::uint32_t* d_side_stats = nullptr
+);
+
 void launch_eval_argmax_scatter(
     const float* sub_logits,
     const std::int8_t* sub_desc_i8,
@@ -164,7 +221,10 @@ void launch_ppo_or_bc_loss_bwd(
     const float* actor_weight = nullptr,
     const float* critic_weight = nullptr,
     bool chord_parabolic = false,
-    bool critic_only = false
+    bool critic_only = false,
+    const __half* anchor_cand_logp = nullptr,
+    float anchor_kl_coef = 0.0f,
+    float* d_exact_kl_sum = nullptr
 );
 
 struct ArchiveGatherSrc {
@@ -180,6 +240,7 @@ struct ArchiveGatherSrc {
     const float* adv = nullptr;
     const float* actor_weight = nullptr;
     const float* critic_weight = nullptr;
+    const __half* anchor_cand_logp = nullptr;
 
     [[nodiscard]] const void* token_base() const noexcept {
         return (tokens_packed != nullptr) ? static_cast<const void*>(tokens_packed)
@@ -200,6 +261,7 @@ struct MinibatchDst {
     float* adv = nullptr;
     float* actor_weight = nullptr;
     float* critic_weight = nullptr;
+    __half* anchor_cand_logp = nullptr;
 };
 
 void launch_gather_minibatch_bf16(
@@ -229,7 +291,9 @@ void launch_accum_epoch_metrics(
     std::uint64_t* d_epoch_actor_rows,
     cudaStream_t stream,
     std::uint32_t* d_mb_cursor = nullptr,
-    float* d_first_mb_kl2 = nullptr
+    float* d_first_mb_kl2 = nullptr,
+    const float* d_mb_exact_kl = nullptr,
+    float* d_epoch_exact_kl = nullptr
 );
 
 void launch_gradnorm_and_adamw_vec4(
@@ -259,7 +323,11 @@ void launch_gradnorm_and_adamw_vec4(
     float* d_epoch_grad_stats = nullptr,
     float* d_sum_sq_parts = nullptr,
     std::size_t actor_elem = 0U,
-    std::size_t critic_elem = 0U
+    std::size_t critic_elem = 0U,
+    float enc_lr_scale = 1.0f,
+    float anchor_wd = 0.0f,
+    const float* d_anchor_fp32 = nullptr,
+    const std::uint32_t* d_wd_mask = nullptr
 );
 
 }  // namespace hydra3::kernels

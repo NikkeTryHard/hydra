@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
 #include <array>
@@ -13,6 +14,7 @@
 #include "hydra3/cublas_ctx.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
+#include "hydra3/slot_layout.hpp"
 
 namespace hydra3 {
 
@@ -27,6 +29,10 @@ struct OptimizerConfig {
     std::uint32_t warmup_steps = 0U;
     std::uint32_t total_steps = 0U;  // 0 => constant lr (legacy behavior)
     int grad_accum = 1;
+    float enc_lr_scale = 1.0f;
+    float anchor_wd = 0.0f;
+    const float* d_anchor_fp32 = nullptr;
+    bool selective_wd = true;
 };
 
 struct PpoConfig {
@@ -38,6 +44,8 @@ struct PpoConfig {
     bool critic_only = false;  // Frozen-actor critic warmup (Three Regimes O2O, 2510.01460)
     bool chord_parabolic = false;  // CHORD parabolic 4*p*(1-p) BC weighting (2508.11408)
     float ppo_lambda = 12.0F;
+    float anchor_kl_coef = 0.0F;  // Direct analytic D_KL(pi || pi_anchor) loss coefficient
+    bool detach_critic_encoder = false;  // Stop critic backward at encoder output
 
     [[nodiscard]] bool run_critic() const noexcept {
         return critic_only || !bc_mode || (train_value_in_bc && value_coef > 0.0f);
@@ -104,6 +112,10 @@ public:
         return padded_numel_;
     }
 
+    [[nodiscard]] const std::uint32_t* wd_mask() const noexcept {
+        return d_wd_mask_;
+    }
+
     [[nodiscard]] std::size_t arena_bytes() const noexcept {
         return arena_.bytes();
     }
@@ -115,6 +127,7 @@ public:
 private:
     std::size_t padded_numel_ = 0U;
     GpuArena arena_;
+    GpuArena wd_mask_arena_;
     float* grad_base_ = nullptr;
     float* m_base_ = nullptr;
     float* v_base_ = nullptr;
@@ -123,6 +136,7 @@ private:
     std::uint32_t* d_step_nonfinite_ = nullptr;
     std::uint32_t* d_epoch_nonfinite_ = nullptr;
     std::uint32_t* d_step_t_ = nullptr;
+    std::uint32_t* d_wd_mask_ = nullptr;
 };
 
 // Single-arena training workspace that saves all encoder activations across
@@ -204,6 +218,7 @@ public:
     float *logits_f32 = nullptr, *values_f32 = nullptr;
     float *d_logits_f32 = nullptr, *d_values_f32 = nullptr;
     float* d_metrics6 = nullptr;
+    float* d_exact_kl_sum = nullptr;
     std::uint32_t* d_actor_rows = nullptr;
     kernels::PackedScorerGradsF32 shared_grads{};
     std::byte* shared_grads_raw = nullptr;
@@ -337,7 +352,8 @@ public:
         const float* precomputed_adv = nullptr,
         const float* actor_weight = nullptr,
         const float* critic_weight = nullptr,
-        bool zero_grads = true
+        bool zero_grads = true,
+        const __half* anchor_cand_logp = nullptr
     );
 
     // Run the exact FP32 forward pass, the PPO or behaviour-cloning loss, and the
@@ -360,7 +376,8 @@ public:
         cudaStream_t stream,
         const float* precomputed_adv = nullptr,
         const float* actor_weight = nullptr,
-        const float* critic_weight = nullptr
+        const float* critic_weight = nullptr,
+        const __half* anchor_cand_logp = nullptr
     );
 
     // Two-kernel zero-sync gradient norm and vectorized AdamW, followed by the BF16
@@ -416,7 +433,8 @@ private:
         cudaStream_t stream,
         const float* precomputed_adv = nullptr,
         const float* actor_weight = nullptr,
-        const float* critic_weight = nullptr
+        const float* critic_weight = nullptr,
+        const __half* anchor_cand_logp = nullptr
     );
 
     void backward_bf16_impl(
@@ -451,7 +469,8 @@ private:
         cudaStream_t stream,
         const float* precomputed_adv = nullptr,
         const float* actor_weight = nullptr,
-        const float* critic_weight = nullptr
+        const float* critic_weight = nullptr,
+        const __half* anchor_cand_logp = nullptr
     );
 
     void backward_fp32_impl(
@@ -517,6 +536,10 @@ public:
         double grad_norm_actor_mean = 0.0;
         double grad_norm_critic_mean = 0.0;
         double first_mb_kl = 0.0;
+        double exact_anchor_kl = 0.0;
+        double exact_anchor_kl_gt01 = 0.0;
+        double exact_anchor_kl_gt05 = 0.0;
+        double exact_anchor_kl_max = 0.0;
         std::uint32_t opt_step = 0U;
     };
 
@@ -542,6 +565,10 @@ public:
         return ws_.bf16_arena_bytes();
     }
 
+    [[nodiscard]] const kernels::Fp8DelayedScaleState& fp8_scales() const noexcept {
+        return ws_.fp8_scales;
+    }
+
 private:
     void destroy_graphs() noexcept;
     void destroy_slot(int slot_idx) noexcept;
@@ -551,10 +578,11 @@ private:
     static constexpr int kArchiveSlots = 2;
 
     struct EpochSummaryBuf {
-        float metrics6[6]{};
-        float
-            grad_stats7[7]{};  // [sum_norm, max_norm, clip_hits, finite_steps, enc, actor, critic]
+        float metrics6[slot_idx(LossMetricSlot::Count)]{};
+        // [sum_norm, max_norm, clip_hits, finite_steps, enc, actor, critic]
+        float grad_stats7[slot_idx(EpochGradStatSlot::Total)]{};
         float first_mb_kl2[2]{};  // [kl_sum, actor_rows]
+        float exact_kl_stats4[slot_idx(ExactKlStatSlot::Count)]{};
         float last_sum_sq = 0.0f;
         std::uint32_t nonfinite = 0U;
         std::uint32_t opt_step = 0U;
@@ -591,6 +619,12 @@ private:
         float cap_eps = 1e-8f;
         float cap_weight_decay = 1e-2f;
         float cap_max_grad_norm = 1.0f;
+        float cap_anchor_kl_coef = 0.0f;
+        bool cap_detach_critic_enc = false;
+        float cap_enc_lr_scale = 1.0f;
+        float cap_anchor_wd = 0.0f;
+        const float* cap_anchor_fp32 = nullptr;
+        bool cap_selective_wd = true;
     };
 
     ModelConfig cfg_;
@@ -608,6 +642,7 @@ private:
     float* d_epoch_metrics6_ = nullptr;
     float* d_epoch_grad_stats_ = nullptr;
     float* d_epoch_first_mb_ = nullptr;
+    float* d_epoch_exact_kl_ = nullptr;
     std::uint64_t* d_epoch_actor_rows_ = nullptr;
     float* d_opt_dyn_ = nullptr;  // Contiguous [lr, min_lr, grad_scale] + d_total_decisions_
     std::uint32_t* d_total_decisions_ = nullptr;

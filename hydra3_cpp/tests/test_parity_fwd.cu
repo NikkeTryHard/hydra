@@ -389,6 +389,34 @@ void run_eval_sanity(const std::filesystem::path& fixture_path, const std::strin
         res.has_ci && std::fabs(res.ci_low) < 1e-12 && std::fabs(res.ci_high) < 1e-12,
         "self-eval exact CI == [0, 0]"
     );
+    check_cond(
+        res.has_combat && std::fabs(res.cand_mean_score - res.ref_mean_score) < 1e-9,
+        "self-eval combat cand_mean_score == ref_mean_score"
+    );
+    check_cond(
+        std::fabs(res.cand_ron_per_game - res.ref_ron_per_game) < 1e-9 &&
+            std::fabs(res.cand_riichi_rate - res.ref_riichi_rate) < 1e-9,
+        "self-eval combat action symmetry"
+    );
+
+    hydra3::PolicyRunner fp8_runner(32U * 1024U * 1024U, false, true);
+    const hydra3::EvalResult fp8_res =
+        hydra3::evaluate_paired_gpu(tables.view, params, params, fp8_runner, 16, 12345ULL, 16);
+    check_cond(fp8_res.completed_hanchan == 64, "fp8 self-eval completed 64 hanchan");
+    check_cond(std::fabs(fp8_res.rank_delta) < 1e-12, "fp8 self-eval exact rank_delta == 0.0");
+    check_cond(
+        std::fabs(fp8_res.candidate_mean_rank - 2.5) < 1e-12,
+        "fp8 self-eval candidate_mean_rank == 2.5"
+    );
+    check_cond(
+        fp8_res.has_ci && std::fabs(fp8_res.ci_low) < 1e-12 && std::fabs(fp8_res.ci_high) < 1e-12,
+        "fp8 self-eval exact CI == [0, 0]"
+    );
+    check_cond(
+        fp8_res.has_combat && std::fabs(fp8_res.cand_mean_score - fp8_res.ref_mean_score) < 1e-9 &&
+            std::fabs(fp8_res.cand_ron_per_game - fp8_res.ref_ron_per_game) < 1e-9,
+        "fp8 self-eval combat symmetry"
+    );
 }
 
 void run_collection_bench(

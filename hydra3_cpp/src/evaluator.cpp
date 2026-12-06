@@ -18,65 +18,14 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/config.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/seed.hpp"
+#include "hydra3/slot_layout.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/state.hpp"
 
 namespace hydra3 {
-
-namespace kernels {
-
-void launch_eval_partition_turn_bypass_forced(
-    const std::uint16_t* turn_slot,
-    const std::uint8_t* turn_seat,
-    const std::uint8_t* turn_legal,
-    const std::uint32_t* turn_offsets,
-    const std::int8_t* turn_desc_i8,
-    const std::uint32_t* d_turn_dec,
-    std::int32_t* cand_dec_ids,
-    std::uint32_t* cand_offsets,
-    std::uint8_t* cand_legal,
-    std::uint32_t* d_cand_counts,
-    std::int32_t* ref_dec_ids,
-    std::uint32_t* ref_offsets,
-    std::uint8_t* ref_legal,
-    std::uint32_t* d_ref_counts,
-    std::int32_t* out_ext_actions,
-    std::uint32_t bypass_flags,
-    int max_games,
-    cudaStream_t stream
-);
-
-void launch_eval_gather_subset_device(
-    const std::uint16_t* turn_tokens,
-    const std::int8_t* turn_desc_i8,
-    const std::uint32_t* turn_offsets,
-    const std::int32_t* sub_dec_ids,
-    std::uint32_t* sub_offsets,
-    std::uint8_t* sub_legal,
-    const std::uint32_t* d_sub_count,
-    std::uint16_t* sub_tokens,
-    std::int8_t* sub_desc_i8,
-    int b_buck,
-    int max_acts,
-    cudaStream_t stream
-);
-
-void launch_eval_argmax_scatter_device(
-    const float* sub_logits,
-    const std::int8_t* sub_desc_i8,
-    const std::int32_t* sub_dec_ids,
-    const std::uint32_t* sub_offsets,
-    const std::uint8_t* sub_legal,
-    const std::uint16_t* turn_slot,
-    const std::uint32_t* d_sub_count,
-    std::int32_t* out_ext_actions,
-    int b_buck,
-    cudaStream_t stream
-);
-
-}  // namespace kernels
 
 namespace {
 
@@ -84,11 +33,10 @@ int align_eval_batch(int n, int ws_games) noexcept {
     if (n <= 16) {
         return std::min(16, ws_games);
     }
-    int step = 16;
-    if (n > 256) {
-        step = 64;
-    } else if (n > 128) {
-        step = 32;
+    const bool wide = query_device_profile().use_wide_bucket_steps;
+    int step = (n > 256) ? 64 : ((n > 128) ? 32 : 16);
+    if (wide && n > 512) {
+        step = (n > 1024) ? 256 : 128;
     }
     return std::min(((n + step - 1) / step) * step, ws_games);
 }
@@ -248,6 +196,8 @@ struct EvalBuffers {
     std::uint16_t* sub_tok = nullptr;
     std::int8_t* sub_desc = nullptr;
     float* sub_log = nullptr;
+    std::uint32_t* d_cand_stats = nullptr;
+    std::uint32_t* d_ref_stats = nullptr;
     int ws_games = 0;
     int ws_acts = 0;
 };
@@ -320,6 +270,7 @@ struct EvalSideView {
     std::uint32_t* offs = nullptr;
     std::uint8_t* lcs = nullptr;
     const std::uint32_t* d_counts = nullptr;
+    std::uint32_t* d_stats = nullptr;
     bool is_ref = false;
 };
 
@@ -369,7 +320,9 @@ void ensure_eval_batch_graphs(
         ext_actions,
         3U,
         games,
-        stream
+        stream,
+        eb.d_cand_stats,
+        eb.d_ref_stats
     );
     cuda_check(cudaStreamEndCapture(stream, &pre_g), "eval pre capture end");
     cuda_check(cudaGraphInstantiate(&cache.pre_exec, pre_g, 0), "eval pre instantiate");
@@ -454,7 +407,8 @@ void run_eval_side_graphed(
             side.d_counts,
             ext_actions,
             b_buck,
-            stream
+            stream,
+            side.d_stats
         );
         cuda_check(cudaStreamEndCapture(stream, &graph), "eval side capture end");
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "eval side instantiate");
@@ -494,6 +448,7 @@ void run_eval_turn_loop(
         eb.cand_off,
         eb.cand_lc,
         eb.d_cand_counts,
+        eb.d_cand_stats,
         false,
     };
     const EvalSideView ref_side{
@@ -501,6 +456,7 @@ void run_eval_turn_loop(
         eb.ref_off,
         eb.ref_lc,
         eb.d_ref_counts,
+        eb.d_ref_stats,
         true,
     };
 
@@ -562,6 +518,92 @@ void run_eval_turn_loop(
         }
         cuda_check(cudaGraphLaunch(cache.step_exec, stream), "eval step launch");
     }
+}
+
+void accum_eval_batch_outcomes(
+    int cb,
+    const std::vector<mahcu::i32>& h_scores,
+    const std::vector<mahcu::u8>& h_ranks,
+    std::array<int, 4>& seat_totals,
+    std::array<int, 4>& placements,
+    std::vector<int>& rank_sums,
+    std::vector<std::array<int, 4>>& block_placements,
+    double& cand_score_sum,
+    double& ref_score_sum,
+    std::uint64_t& cand_busts,
+    std::uint64_t& ref_busts
+) {
+    for (int i = 0; i < cb; ++i) {
+        int rsum = 0;
+        std::array<int, 4> bp{0, 0, 0, 0};
+        for (int focal = 0; focal < 4; ++focal) {
+            const int lane = i * 4 + focal;
+            const int rank = static_cast<int>(
+                h_ranks[static_cast<std::size_t>(lane) * 4U + static_cast<std::size_t>(focal)]
+            );
+            rsum += rank;
+            seat_totals[static_cast<std::size_t>(focal)] += rank;
+            if (rank >= 1 && rank <= 4) {
+                placements[static_cast<std::size_t>(rank - 1)] += 1;
+                bp[static_cast<std::size_t>(rank - 1)] += 1;
+            }
+            for (int s = 0; s < 4; ++s) {
+                const mahcu::i32 sc =
+                    h_scores[static_cast<std::size_t>(lane) * 4U + static_cast<std::size_t>(s)];
+                const bool is_cand = (s == focal);
+                (is_cand ? cand_score_sum : ref_score_sum) += static_cast<double>(sc);
+                (is_cand ? cand_busts : ref_busts) += (sc < 0) ? 1ULL : 0ULL;
+            }
+        }
+        rank_sums.push_back(rsum);
+        block_placements.push_back(bp);
+    }
+}
+
+void populate_eval_combat_stats(
+    EvalResult& res,
+    const EvalBuffers& eb,
+    double cand_score_sum,
+    double ref_score_sum,
+    std::uint64_t cand_busts,
+    std::uint64_t ref_busts
+) {
+    if (res.completed_hanchan <= 0) {
+        return;
+    }
+    std::array<std::uint32_t, kernels::kEvalSideStatsCount> cs{};
+    std::array<std::uint32_t, kernels::kEvalSideStatsCount> rs{};
+    cuda_check(
+        cudaMemcpy(cs.data(), eb.d_cand_stats, sizeof(cs), cudaMemcpyDeviceToHost),
+        "eval cand stats D2H"
+    );
+    cuda_check(
+        cudaMemcpy(rs.data(), eb.d_ref_stats, sizeof(rs), cudaMemcpyDeviceToHost),
+        "eval ref stats D2H"
+    );
+    const auto cg = static_cast<double>(res.completed_hanchan);
+    const double rg = cg * 3.0;
+    using E = EvalSideStatSlot;
+    auto rate = [](std::uint32_t num, std::uint32_t den) noexcept {
+        return (den > 0U) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
+    };
+    res.has_combat = true;
+    res.cand_mean_score = cand_score_sum / cg;
+    res.ref_mean_score = ref_score_sum / rg;
+    res.cand_bust_rate = static_cast<double>(cand_busts) / cg;
+    res.ref_bust_rate = static_cast<double>(ref_busts) / rg;
+    res.cand_ron_per_game = static_cast<double>(cs[slot_idx(E::Ron)]) / cg;
+    res.ref_ron_per_game = static_cast<double>(rs[slot_idx(E::Ron)]) / rg;
+    res.cand_tsumo_per_game = static_cast<double>(cs[slot_idx(E::Tsumo)]) / cg;
+    res.ref_tsumo_per_game = static_cast<double>(rs[slot_idx(E::Tsumo)]) / rg;
+    res.cand_riichi_rate = rate(cs[slot_idx(E::RiichiTake)], cs[slot_idx(E::RiichiOpp)]);
+    res.ref_riichi_rate = rate(rs[slot_idx(E::RiichiTake)], rs[slot_idx(E::RiichiOpp)]);
+    res.cand_call_rate = rate(cs[slot_idx(E::CallTake)], cs[slot_idx(E::CallOpp)]);
+    res.ref_call_rate = rate(rs[slot_idx(E::CallTake)], rs[slot_idx(E::CallOpp)]);
+    const auto cd = cs[slot_idx(E::Tedashi)] + cs[slot_idx(E::Tsumogiri)];
+    const auto rd = rs[slot_idx(E::Tedashi)] + rs[slot_idx(E::Tsumogiri)];
+    res.cand_tedashi_frac = rate(cs[slot_idx(E::Tedashi)], cd);
+    res.ref_tedashi_frac = rate(rs[slot_idx(E::Tedashi)], rd);
 }
 
 }  // namespace
@@ -670,6 +712,7 @@ EvalResult evaluate_paired_gpu(
     if (blocks <= 0 || cohort_blocks <= 0) {
         throw std::invalid_argument("evaluate_paired_gpu requires positive blocks and cohort");
     }
+    const ScopedRunnerBf16 bf16_guard(runner);
     const auto t0 = std::chrono::steady_clock::now();
 
     const int max_cb = std::min(blocks, cohort_blocks);
@@ -702,6 +745,8 @@ EvalResult evaluate_paired_gpu(
     const std::size_t o_sub_desc =
         pl.reserve<std::int8_t>(static_cast<std::size_t>(ws_acts) * kActionWidth);
     const std::size_t o_sub_log = pl.reserve<float>(static_cast<std::size_t>(ws_acts));
+    const std::size_t o_c_st = pl.reserve<std::uint32_t>(kernels::kEvalSideStatsCount);
+    const std::size_t o_r_st = pl.reserve<std::uint32_t>(kernels::kEvalSideStatsCount);
 
     GpuArena arena(pl.total_bytes(256U));
     arena.zero_async(nullptr);
@@ -731,6 +776,8 @@ EvalResult evaluate_paired_gpu(
     eb.sub_tok = arena.at<std::uint16_t>(o_sub_tok);
     eb.sub_desc = arena.at<std::int8_t>(o_sub_desc);
     eb.sub_log = arena.at<float>(o_sub_log);
+    eb.d_cand_stats = arena.at<std::uint32_t>(o_c_st);
+    eb.d_ref_stats = arena.at<std::uint32_t>(o_r_st);
 
     PolicyForwardWorkspace ws_cand(candidate.config(), ws_games, ws_acts, false);
     PolicyForwardWorkspace ws_ref(reference.config(), ws_games, ws_acts, false);
@@ -742,6 +789,10 @@ EvalResult evaluate_paired_gpu(
     block_placements.reserve(static_cast<std::size_t>(blocks));
     std::array<int, 4> seat_totals{0, 0, 0, 0};
     std::array<int, 4> placements{0, 0, 0, 0};
+    double cand_score_sum = 0.0;
+    double ref_score_sum = 0.0;
+    std::uint64_t cand_busts = 0U;
+    std::uint64_t ref_busts = 0U;
 
     mahcu::EngineConfig ecfg{};
     std::vector<mahcu::u64> h_seeds;
@@ -792,25 +843,19 @@ EvalResult evaluate_paired_gpu(
         h_scores.resize(static_cast<std::size_t>(games) * 4U);
         h_ranks.resize(static_cast<std::size_t>(games) * 4U);
         batch->download_outcomes(h_scores.data(), h_ranks.data());
-
-        for (int i = 0; i < cb; ++i) {
-            int rsum = 0;
-            std::array<int, 4> bp{0, 0, 0, 0};
-            for (int focal = 0; focal < 4; ++focal) {
-                const int lane = i * 4 + focal;
-                const int rank = static_cast<int>(
-                    h_ranks[static_cast<std::size_t>(lane) * 4U + static_cast<std::size_t>(focal)]
-                );
-                rsum += rank;
-                seat_totals[static_cast<std::size_t>(focal)] += rank;
-                if (rank >= 1 && rank <= 4) {
-                    placements[static_cast<std::size_t>(rank - 1)] += 1;
-                    bp[static_cast<std::size_t>(rank - 1)] += 1;
-                }
-            }
-            rank_sums.push_back(rsum);
-            block_placements.push_back(bp);
-        }
+        accum_eval_batch_outcomes(
+            cb,
+            h_scores,
+            h_ranks,
+            seat_totals,
+            placements,
+            rank_sums,
+            block_placements,
+            cand_score_sum,
+            ref_score_sum,
+            cand_busts,
+            ref_busts
+        );
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -839,6 +884,7 @@ EvalResult evaluate_paired_gpu(
         res.ci_low = lo;
         res.ci_high = hi;
     }
+    populate_eval_combat_stats(res, eb, cand_score_sum, ref_score_sum, cand_busts, ref_busts);
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return res;
 }

@@ -82,6 +82,10 @@ public:
     // Fast-probe mode skips multi-candidate timing sweeps (used for one-shot tail minibatches).
     void set_fast_probe(bool fast) noexcept;
 
+    // Clone cached GEMM plans from another context with fresh descriptors and no re-probing,
+    // skipping keys already cached or incompatible with this context's workspace/determinism.
+    void copy_plan_cache_from(const CublasLtContext& other);
+
     // Row-major GEMM: D(M, N) = op(A) times op(B), optionally accumulating into
     // beta times D and adding bias or GELU. With the GeluAuxBias epilogue, `aux`
     // receives the pre-GELU [M, N] buffer in the same dtype as D.

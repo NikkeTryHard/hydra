@@ -369,6 +369,25 @@ private:
     bool use_fp8_ = false;
 };
 
+// RAII scope guard that temporarily forces a PolicyRunner to run in BF16.
+struct ScopedRunnerBf16 {
+    PolicyRunner& runner;
+    bool prev_fp8 = false;
+
+    explicit ScopedRunnerBf16(PolicyRunner& r) noexcept : runner(r), prev_fp8(r.use_fp8()) {
+        runner.set_use_fp8(false);
+    }
+
+    ~ScopedRunnerBf16() {
+        runner.set_use_fp8(prev_fp8);
+    }
+
+    ScopedRunnerBf16(const ScopedRunnerBf16&) = delete;
+    ScopedRunnerBf16& operator=(const ScopedRunnerBf16&) = delete;
+    ScopedRunnerBf16(ScopedRunnerBf16&&) = delete;
+    ScopedRunnerBf16& operator=(ScopedRunnerBf16&&) = delete;
+};
+
 // Clear any active device-wide persisting L2 cache window so subsequent phases get full L2.
 void reset_persisting_l2_cache() noexcept;
 
@@ -403,6 +422,10 @@ public:
         const kernels::EpisodeAppendViews* archive = nullptr,
         float ppo_lambda = 12.0F
     );
+
+    [[nodiscard]] const kernels::Fp8DelayedScaleState& fp8_scales() const noexcept {
+        return ws_.fp8_scales;
+    }
 
 private:
     void destroy_graph() noexcept;

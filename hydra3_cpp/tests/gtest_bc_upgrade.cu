@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -16,6 +17,7 @@
 #include "hydra3/config.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
+#include "hydra3/slot_layout.hpp"
 #include "hydra3/trainer.hpp"
 
 namespace {
@@ -26,6 +28,7 @@ using u32 = std::uint32_t;
 using i8 = std::int8_t;
 using hydra3::cuda_check;
 using hydra3::GpuArena;
+using hydra3::slot_idx;
 
 template <typename T>
 void upload(T* dst, const std::vector<T>& src) {
@@ -137,24 +140,29 @@ TEST(BcUpgradeTest, RichBcEvalMetricsPerActionAndValueCalibration) {
     cuda_check(cudaDeviceSynchronize(), "rich bc eval sync");
     const auto m = download(d_m29.at<double>(0U), hydra3::kernels::kBcRichMetricsCount);
 
-    EXPECT_DOUBLE_EQ(m[4], 4.0);  // trainable actor rows (dec 1..4)
-    EXPECT_DOUBLE_EQ(m[1], 1.0);  // overall top1 hits (dec 4)
-    EXPECT_DOUBLE_EQ(m[2], 4.0);  // overall top3 hits (dec 1,2,3,4)
-    EXPECT_DOUBLE_EQ(m[8], 3.0);  // discard rows (dec 1, 3, 4)
-    EXPECT_DOUBLE_EQ(m[14], 1.0);  // call rows (dec 2)
-    EXPECT_DOUBLE_EQ(m[11], 1.0);  // call TP
-    EXPECT_DOUBLE_EQ(m[12], 0.0);  // call FP
-    EXPECT_DOUBLE_EQ(m[13], 0.0);  // call FN
-    EXPECT_DOUBLE_EQ(m[20], 1.0);  // riichi rows (dec 3 only; dec 4 excluded)
-    EXPECT_DOUBLE_EQ(m[17], 0.0);  // riichi TP
-    EXPECT_DOUBLE_EQ(m[18], 0.0);  // riichi FP
-    EXPECT_DOUBLE_EQ(m[19], 1.0);  // riichi FN
-    EXPECT_DOUBLE_EQ(m[23], 4.0);  // value top1 hits (4 of 5)
-    EXPECT_DOUBLE_EQ(m[28], 5.0);  // total rows
-    const double p_sum = m[24] + m[25] + m[26] + m[27];
+    using B = hydra3::BcRichMetricSlot;
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::AllCount)], 4.0);  // trainable actor rows (dec 1..4)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::AllTop1)], 1.0);  // overall top1 hits (dec 4)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::AllTop3)], 4.0);  // overall top3 hits (dec 1,2,3,4)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::DiscardCount)], 3.0);  // discard rows (dec 1, 3, 4)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::CallCount)], 1.0);  // call rows (dec 2)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::CallTp)], 1.0);  // call TP
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::CallFp)], 0.0);  // call FP
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::CallFn)], 0.0);  // call FN
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::RiichiCount)], 1.0);  // riichi rows (dec 3; dec 4 excluded)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::RiichiTp)], 0.0);  // riichi TP
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::RiichiFp)], 0.0);  // riichi FP
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::RiichiFn)], 1.0);  // riichi FN
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::ValTop1)], 4.0);  // value top1 hits (4 of 5)
+    EXPECT_DOUBLE_EQ(m[slot_idx(B::ValCount)], 5.0);  // total rows
+    EXPECT_NEAR(m[slot_idx(B::LogitMaxProb)], 2.8840, 1e-3);  // mean_conf sum over dec 1..4
+    EXPECT_NEAR(m[slot_idx(B::LogitStd)], 3.68175, 1e-3);  // logit_std sum over dec 1..4
+    EXPECT_NEAR(m[slot_idx(B::LogitRange)], 9.0, 1e-5);  // logit_range sum over dec 1..4
+    const double p_sum = m[slot_idx(B::ValP1)] + m[slot_idx(B::ValP2)] + m[slot_idx(B::ValP3)] +
+        m[slot_idx(B::ValP4)];
     EXPECT_NEAR(p_sum, 5.0, 1e-5);
-    EXPECT_GT(m[0], 0.0);
-    EXPECT_GT(m[21], 0.0);
+    EXPECT_GT(m[slot_idx(B::AllCe)], 0.0);
+    EXPECT_GT(m[slot_idx(B::ValLoss)], 0.0);
 }
 
 TEST(BcUpgradeTest, GradAccumMatchesFullBatchUpdate) {
@@ -511,6 +519,376 @@ TEST(BcUpgradeTest, PpoRolloutDiagRichSplitAndDefense) {
     EXPECT_NEAR(stats.critic_bias_s4, 0.5, 1e-5);
     EXPECT_NEAR(stats.adv_kept_mean, 0.16, 1e-5);
     EXPECT_NEAR(stats.adv_kept_std, 0.32, 1e-5);
+}
+
+TEST(BcUpgradeTest, ExactAnalyticAnchorKlLossAndGrad) {
+    constexpr int kBatch = 3;
+    constexpr int kCand = 8;
+    const std::vector<u8> h_lc{1U, 4U, 3U};
+    const std::vector<u32> h_off{0U, 1U, 5U};
+    const std::vector<u8> h_ch{0U, 2U, 1U};
+    const std::vector<float> h_logits{0.7f, 1.2f, -0.4f, 0.3f, -1.1f, -0.2f, 0.9f, 0.1f};
+    const std::vector<float> h_zeros(kBatch, 0.0f);
+
+    std::vector<__half> h_same_lpr(kCand, __float2half_rn(0.0f));
+    std::vector<std::vector<float>> row_p(kBatch);
+    std::vector<std::vector<float>> row_lp(kBatch);
+    for (int b = 1; b < kBatch; ++b) {
+        const int lc = static_cast<int>(h_lc[static_cast<std::size_t>(b)]);
+        const u32 off = h_off[static_cast<std::size_t>(b)];
+        float mx = -1e30f;
+        for (int k = 0; k < lc; ++k) {
+            mx = std::max(mx, h_logits[off + static_cast<std::size_t>(k)]);
+        }
+        float se = 0.0f;
+        for (int k = 0; k < lc; ++k) {
+            se += std::exp(h_logits[off + static_cast<std::size_t>(k)] - mx);
+        }
+        const float lse = mx + std::log(se);
+        row_p[static_cast<std::size_t>(b)].resize(static_cast<std::size_t>(lc));
+        row_lp[static_cast<std::size_t>(b)].resize(static_cast<std::size_t>(lc));
+        for (int k = 0; k < lc; ++k) {
+            const float lp = h_logits[off + static_cast<std::size_t>(k)] - lse;
+            row_p[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)] = std::exp(lp);
+            row_lp[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)] = lp;
+            h_same_lpr[off + static_cast<std::size_t>(k)] = __float2half_rn(lp);
+        }
+    }
+
+    const GpuArena d_logits = make_dev(h_logits);
+    const GpuArena d_off = make_dev(h_off);
+    const GpuArena d_lc = make_dev(h_lc);
+    const GpuArena d_ch = make_dev(h_ch);
+    const GpuArena d_tgt = make_dev(h_zeros);
+    const GpuArena d_olp = make_dev(h_zeros);
+    const GpuArena d_oval = make_dev(h_zeros);
+    const GpuArena d_adv = make_dev(h_zeros);
+    const GpuArena d_same = make_dev(h_same_lpr);
+    GpuArena d_dlogits(kCand * sizeof(float));
+    using K = hydra3::ExactKlStatSlot;
+    GpuArena d_m6(slot_idx(hydra3::LossMetricSlot::Count) * sizeof(float));
+    GpuArena d_ar(sizeof(u32));
+    GpuArena d_ekl(slot_idx(K::Count) * sizeof(float));
+
+    auto run_kl = [&](const __half* anc_ptr) {
+        d_dlogits.zero_async(nullptr);
+        d_m6.zero_async(nullptr);
+        d_ar.zero_async(nullptr);
+        d_ekl.zero_async(nullptr);
+        hydra3::kernels::launch_ppo_or_bc_loss_bwd(
+            d_logits.at<float>(0U),
+            nullptr,
+            d_off.at<u32>(0U),
+            d_lc.at<u8>(0U),
+            d_ch.at<u8>(0U),
+            d_tgt.at<float>(0U),
+            d_olp.at<float>(0U),
+            d_oval.at<float>(0U),
+            d_dlogits.at<float>(0U),
+            nullptr,
+            d_m6.at<float>(0U),
+            d_ar.at<u32>(0U),
+            kBatch,
+            kCand,
+            false,
+            0.15f,
+            0.0f,
+            0.0f,
+            nullptr,
+            4,
+            12.0f,
+            d_adv.at<float>(0U),
+            nullptr,
+            nullptr,
+            false,
+            false,
+            anc_ptr,
+            0.05f,
+            d_ekl.at<float>(0U)
+        );
+        cuda_check(cudaDeviceSynchronize(), "kl test sync");
+    };
+
+    run_kl(d_same.at<__half>(0U));
+    const auto g_same = download(d_dlogits.at<float>(0U), kCand);
+    const auto ekl_same = download(d_ekl.at<float>(0U), slot_idx(K::Count));
+    EXPECT_LT(std::fabs(ekl_same[slot_idx(K::Sum)]), 1e-3f);
+    EXPECT_FLOAT_EQ(ekl_same[slot_idx(K::Gt01)], 0.0f);
+    EXPECT_FLOAT_EQ(ekl_same[slot_idx(K::Gt05)], 0.0f);
+    EXPECT_LT(ekl_same[slot_idx(K::Max)], 1e-3f);
+    EXPECT_FLOAT_EQ(g_same[0], 0.0f);
+    for (float v : g_same) {
+        EXPECT_LT(std::fabs(v), 1e-3f);
+    }
+
+    const std::vector<float> h_diff_f{0.0f, -1.5f, -0.8f, -2.1f, -0.3f, -1.9f, -0.5f, -1.2f};
+    std::vector<__half> h_diff(kCand);
+    for (int i = 0; i < kCand; ++i) {
+        h_diff[static_cast<std::size_t>(i)] =
+            __float2half_rn(h_diff_f[static_cast<std::size_t>(i)]);
+    }
+    const GpuArena d_diff = make_dev(h_diff);
+    run_kl(d_diff.at<__half>(0U));
+    const auto g_diff = download(d_dlogits.at<float>(0U), kCand);
+    const auto ekl_diff = download(d_ekl.at<float>(0U), slot_idx(K::Count));
+    const float kl_diff = ekl_diff[slot_idx(K::Sum)];
+    EXPECT_FLOAT_EQ(g_diff[0], 0.0f);
+
+    float ref_kl_sum = 0.0f;
+    float ref_kl_max = 0.0f;
+    float ref_gt01 = 0.0f;
+    float ref_gt05 = 0.0f;
+    constexpr float kCoef = 0.05f * 0.5f;  // 2 actor rows
+    for (int b = 1; b < kBatch; ++b) {
+        const int lc = static_cast<int>(h_lc[static_cast<std::size_t>(b)]);
+        const u32 off = h_off[static_cast<std::size_t>(b)];
+        float ekl_row = 0.0f;
+        for (int k = 0; k < lc; ++k) {
+            const float lpr = __half2float(h_diff[off + static_cast<std::size_t>(k)]);
+            ekl_row += row_p[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)] *
+                (row_lp[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)] - lpr);
+        }
+        ref_kl_sum += ekl_row;
+        const float pos_kl = std::max(ekl_row, 0.0f);
+        ref_kl_max = std::max(ref_kl_max, pos_kl);
+        if (pos_kl > 0.1f) {
+            ref_gt01 += 1.0f;
+        }
+        if (pos_kl > 0.5f) {
+            ref_gt05 += 1.0f;
+        }
+        float row_g_sum = 0.0f;
+        for (int k = 0; k < lc; ++k) {
+            const float p = row_p[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)];
+            const float lp = row_lp[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)];
+            const float lpr = __half2float(h_diff[off + static_cast<std::size_t>(k)]);
+            const float ref_g = kCoef * p * ((lp - lpr) - ekl_row);
+            const float got_g = g_diff[off + static_cast<std::size_t>(k)];
+            EXPECT_NEAR(got_g, ref_g, 1e-5f);
+            row_g_sum += got_g;
+        }
+        EXPECT_NEAR(row_g_sum, 0.0f, 1e-5f);
+    }
+    EXPECT_NEAR(kl_diff, ref_kl_sum, 1e-4f);
+    EXPECT_FLOAT_EQ(ekl_diff[slot_idx(K::Gt01)], ref_gt01);
+    EXPECT_FLOAT_EQ(ekl_diff[slot_idx(K::Gt05)], ref_gt05);
+    EXPECT_NEAR(ekl_diff[slot_idx(K::Max)], ref_kl_max, 1e-4f);
+}
+
+TEST(BcUpgradeTest, AdamwEncLrScaleWdMaskAndAnchorWd) {
+    hydra3::ModelConfig cfg{};
+    cfg.width = 32;
+    cfg.depth = 1;
+    cfg.heads = 4;
+    cfg.ff = 64;
+    cfg.scorer = hydra3::ScorerKind::Edit;
+    cfg.attn_res = true;
+    cfg.critic_classes = 4;
+
+    hydra3::PolicyParams params(cfg);
+    hydra3::PolicyOptimState optim(params);
+    const std::size_t n = params.padded_numel();
+    const std::size_t mask_words = std::max<std::size_t>((n + 31U) / 32U, 1U);
+    const auto mask0 = download(optim.wd_mask(), mask_words);
+    auto bit_on = [&](int pid) {
+        const auto off = params.specs()[static_cast<std::size_t>(pid)].offset_elems;
+        return ((mask0[off >> 5U] >> (off & 31U)) & 1U) != 0U;
+    };
+    const auto& ids = params.ids();
+    EXPECT_FALSE(bit_on(ids.features_b));
+    EXPECT_FALSE(bit_on(ids.norm_in_w));
+    EXPECT_FALSE(bit_on(ids.attn_res_q));
+    EXPECT_FALSE(bit_on(ids.role_suit));
+    EXPECT_FALSE(bit_on(ids.desc_kind));
+    EXPECT_FALSE(bit_on(ids.edit2_b));
+    EXPECT_FALSE(bit_on(ids.critic_ln_w));
+    EXPECT_FALSE(bit_on(ids.critic3_b));
+    EXPECT_TRUE(bit_on(ids.blocks[0].qkv_w));
+    EXPECT_TRUE(bit_on(ids.score1_w));
+    EXPECT_TRUE(bit_on(ids.critic1_w));
+    EXPECT_TRUE(bit_on(ids.critic3_w));
+
+    optim.reset_optimizer_async(nullptr);
+    cuda_check(cudaDeviceSynchronize(), "optim reset sync");
+    EXPECT_EQ(download(optim.wd_mask(), mask_words), mask0);
+
+    const std::vector<float> h_ones(n, 1.0f);
+    const std::vector<float> h_twos(n, 2.0f);
+    const GpuArena d_anchor = make_dev(h_twos);
+    auto run_adamw = [&](float anc_wd, const float* anc_ptr, const char* tag) {
+        upload(params.fp32_base(), h_ones);
+        optim.reset_optimizer_async(nullptr);
+        optim.zero_grads_async(nullptr);
+        hydra3::kernels::launch_gradnorm_and_adamw_vec4(
+            params.fp32_base(),
+            optim.m_base(),
+            optim.v_base(),
+            optim.grad_base(),
+            params.bf16_base(),
+            n,
+            0.01f,
+            0.9f,
+            0.99f,
+            1e-8f,
+            0.2f,
+            1.0f,
+            optim.d_sum_sq(),
+            optim.d_step_nonfinite(),
+            optim.d_epoch_nonfinite(),
+            optim.d_step_t(),
+            nullptr,
+            0.01f,
+            0U,
+            0U,
+            0U,
+            1.0f,
+            nullptr,
+            nullptr,
+            nullptr,
+            params.actor_param_offset(),
+            params.critic_param_offset(),
+            0.25f,
+            anc_wd,
+            anc_ptr,
+            optim.wd_mask()
+        );
+        cuda_check(cudaDeviceSynchronize(), tag);
+        return download(params.fp32_base(), n);
+    };
+
+    const auto w_awd = run_adamw(0.1f, d_anchor.at<float>(0U), "adamw anchor_wd sync");
+    auto at_awd = [&](int pid) {
+        return w_awd[params.specs()[static_cast<std::size_t>(pid)].offset_elems];
+    };
+    EXPECT_NEAR(at_awd(ids.features_w), 1.00025f, 1e-6f);
+    EXPECT_NEAR(at_awd(ids.score1_w), 1.001f, 1e-6f);
+    EXPECT_NEAR((at_awd(ids.features_w) - 1.0f) * 4.0f, at_awd(ids.score1_w) - 1.0f, 1e-5f);
+    EXPECT_NEAR(at_awd(ids.critic1_w), 0.998f, 1e-6f);
+    EXPECT_FLOAT_EQ(at_awd(ids.critic3_b), 1.0f);
+
+    const auto w_std = run_adamw(0.0f, nullptr, "adamw std wd sync");
+    auto at_std = [&](int pid) {
+        return w_std[params.specs()[static_cast<std::size_t>(pid)].offset_elems];
+    };
+    EXPECT_FLOAT_EQ(at_std(ids.features_b), 1.0f);
+    EXPECT_FLOAT_EQ(at_std(ids.norm_in_w), 1.0f);
+    EXPECT_FLOAT_EQ(at_std(ids.attn_res_q), 1.0f);
+    EXPECT_FLOAT_EQ(at_std(ids.edit2_b), 1.0f);
+    EXPECT_NEAR(at_std(ids.blocks[0].qkv_w), 0.9995f, 1e-6f);
+    EXPECT_NEAR(at_std(ids.score1_w), 0.998f, 1e-6f);
+}
+
+TEST(BcUpgradeTest, DetachCriticEncoderBlocksCriticEncoderGrad) {
+    hydra3::ModelConfig cfg{};
+    cfg.width = 64;
+    cfg.depth = 1;
+    cfg.heads = 2;
+    cfg.ff = 128;
+    cfg.scorer = hydra3::ScorerKind::Edit;
+    cfg.critic_classes = 4;
+
+    hydra3::PolicyParams params(cfg);
+    hydra3::PolicyOptimState optim(params);
+    hydra3::PolicyTrainWorkspace ws(cfg, 4, 32, false, false);
+    hydra3::PolicyTrainer trainer(8U * 1024U * 1024U, false);
+    trainer.prepare_bf16(cfg, 4, 32, nullptr, false);
+
+    std::vector<float> h_w(params.padded_numel(), 0.0f);
+    for (const auto& sp : params.specs()) {
+        const bool is_norm = sp.name.contains("norm_") || sp.name.contains(".fuse.0.") ||
+            sp.name.contains("score.net.0.") || sp.name.contains("critic.net.0.");
+        const bool is_bias = sp.name.ends_with(".bias");
+        for (std::size_t k = 0; k < sp.numel; ++k) {
+            const float s = std::sin(0.37f * static_cast<float>(sp.offset_elems + k) + 0.2f);
+            h_w[sp.offset_elems + k] = (is_norm && !is_bias) ? 1.0f : (0.05f * s);
+        }
+    }
+    upload(params.fp32_base(), h_w);
+    params.sync_bf16_and_derived(nullptr);
+
+    std::vector<__nv_bfloat16> h_tok(4U * hydra3::kTokenCount * hydra3::kTokenWidth);
+    for (std::size_t i = 0; i < h_tok.size(); ++i) {
+        h_tok[i] = __float2bfloat16_rn(0.15f * std::cos(0.13f * static_cast<float>(i)));
+    }
+    std::vector<i8> h_desc(11U * hydra3::kActionWidth, 0);
+    for (int k = 0; k < 11; ++k) {
+        const std::size_t b = static_cast<std::size_t>(k) * hydra3::kActionWidth;
+        h_desc[b + 0U] = static_cast<i8>(k % hydra3::kActionKindCount);
+        h_desc[b + 2U] = static_cast<i8>(k % hydra3::kTileFaces);
+        h_desc[b + 3U] = -1;
+        h_desc[b + 4U] = -1;
+        h_desc[b + 5U] = -1;
+    }
+    const GpuArena d_tok = make_dev(h_tok);
+    const GpuArena d_desc = make_dev(h_desc);
+    const GpuArena d_off = make_dev(std::vector<u32>{0U, 2U, 5U, 7U});
+    const GpuArena d_lc = make_dev(std::vector<u8>{2U, 3U, 2U, 4U});
+    const GpuArena d_ch = make_dev(std::vector<u8>{0U, 1U, 0U, 2U});
+    const GpuArena d_tgt = make_dev(std::vector<float>{1.0f, 0.0f, -1.0f, -2.0f});
+    const GpuArena d_olp = make_dev(std::vector<float>{-0.7f, -1.1f, -0.7f, -1.4f});
+    const GpuArena d_oval = make_dev(std::vector<float>{0.1f, -0.2f, 0.3f, -0.4f});
+
+    auto run_bwd = [&](float vcoef, bool detach) {
+        hydra3::PpoConfig pcfg{};
+        pcfg.clip = 0.2f;
+        pcfg.value_coef = vcoef;
+        pcfg.entropy_coef = 0.01f;
+        pcfg.detach_critic_encoder = detach;
+        trainer.forward_backward_bf16(
+            params,
+            optim,
+            ws,
+            d_tok.at<__nv_bfloat16>(0U),
+            d_desc.at<i8>(0U),
+            d_off.at<u32>(0U),
+            d_lc.at<u8>(0U),
+            d_ch.at<u8>(0U),
+            d_tgt.at<float>(0U),
+            d_olp.at<float>(0U),
+            d_oval.at<float>(0U),
+            4,
+            11,
+            pcfg,
+            nullptr
+        );
+        cuda_check(cudaDeviceSynchronize(), "detach bwd sync");
+        return download(optim.grad_base(), params.padded_numel());
+    };
+
+    const auto g_joint = run_bwd(0.5f, false);
+    const auto g_detach = run_bwd(0.5f, true);
+    const auto g_actor_only = run_bwd(0.0f, false);
+    const auto& ids = params.ids();
+    for (int cid :
+         {ids.critic_ln_w,
+          ids.critic_ln_b,
+          ids.critic1_w,
+          ids.critic1_b,
+          ids.critic3_w,
+          ids.critic3_b}) {
+        const auto& sp = params.specs()[static_cast<std::size_t>(cid)];
+        for (std::size_t k = 0; k < sp.numel; ++k) {
+            EXPECT_FLOAT_EQ(g_detach[sp.offset_elems + k], g_joint[sp.offset_elems + k]);
+        }
+    }
+    double max_enc_diff_detached = 0.0;
+    double max_enc_diff_joint = 0.0;
+    for (int eid : {ids.features_w, ids.blocks[0].qkv_w, ids.norm_out_w}) {
+        const auto& sp = params.specs()[static_cast<std::size_t>(eid)];
+        for (std::size_t k = 0; k < sp.numel; ++k) {
+            const std::size_t idx = sp.offset_elems + k;
+            max_enc_diff_detached = std::max(
+                max_enc_diff_detached,
+                static_cast<double>(std::fabs(g_detach[idx] - g_actor_only[idx]))
+            );
+            max_enc_diff_joint = std::max(
+                max_enc_diff_joint,
+                static_cast<double>(std::fabs(g_joint[idx] - g_actor_only[idx]))
+            );
+        }
+    }
+    EXPECT_LT(max_enc_diff_detached, 1e-5);
+    EXPECT_GT(max_enc_diff_joint, 1e-4);
 }
 
 }  // namespace

@@ -23,6 +23,7 @@
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/config.hpp"
 #include "hydra3/evaluator.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
 #include "hydra3/seed.hpp"
@@ -240,16 +241,19 @@ void print_usage() {
         "  ppo   <init.safetensors> <out.safetensors> [--games 1024] [--generations 1]\n"
         "        [--epochs 1] [--minibatch 1024] [--grad-accum 1] [--lr 3e-4] [--min-lr 0]\n"
         "        [--warmup-steps 0] [--total-steps 0] [--beta2 0.999] [--weight-decay 1e-2]\n"
+        "        [--enc-lr-scale 1.0] [--anchor-wd 0] [--critic-detach-enc]\n"
         "        [--max-grad-norm 1.0] [--ppo-clip 0.2] [--value-coef 0.5] [--entropy-coef 0.01]\n"
         "        [--lambda 12.0] [--crn-group 1|4] [--gae-lambda 1.0] [--gamma 1.0]\n"
         "        [--adv-norm] [--easyppo-norm] [--actor-keep-frac 1.0]\n"
         "        [--critic-warmup-gens 0] [--critic-warmup-lr 0] [--anchor-ckpt p]\n"
-        "        [--kl-coef 0] [--kl-min-coef 0] [--league-dir d] [--league-frac 0]\n"
-        "        [--snapshot-every 0] [--league-rotate-every 1] [--opp-greedy]\n"
+        "        [--kl-coef 0] [--kl-min-coef 0] [--kl-loss-coef 0] [--kl-loss-min-coef 0]\n"
+        "        [--league-dir d] [--league-frac 0] [--league-anchor-prob 0.30]\n"
+        "        [--snapshot-every 0] [--league-rotate-every 1] [--opp-greedy] [--league-opp-fp8]\n"
         "        [--dinkelbach-adaptive] [--lambda-min 9] [--lambda-max 14] [--lambda-ema 0.1]\n"
         "        [--chord-bc-dir d] [--chord-manifest path] [--chord-dirs csv]\n"
         "        [--chord-tenhou-00a9-only] [--chord-workers 4] [--chord-coef 0]\n"
         "        [--chord-min-coef 0] [--chord-value-coef 0.5] [--chord-decisions 8192]\n"
+        "        [--chord-no-parabolic]\n"
         "        [--save-every 1] [--reset-opt] [--best-out p] [--eval-every 0] [--eval-blocks "
         "64]\n"
         "        [--eval-cohort 64] [--eval-at-start] [--val-bc-dir d]\n"
@@ -313,6 +317,7 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     const std::size_t o_aw = p.reserve<float>(cap_dec_sz);
     const std::size_t o_cw = p.reserve<float>(cap_dec_sz);
     const std::size_t o_anc = p.reserve<float>(cap_dec_sz);
+    const std::size_t o_ancc = p.reserve<__half>(cap_act_sz);
     const std::size_t o_tcw = p.reserve<float>(games_4_sz);
     const std::size_t o_ast = p.reserve<double>(hydra3::kernels::kAdvScratchDoubles);
 
@@ -353,6 +358,7 @@ RolloutArchiveBuffers::RolloutArchiveBuffers(
     d_actor_weight = arena.at<float>(o_aw);
     d_critic_weight = arena.at<float>(o_cw);
     d_anchor_logp = arena.at<float>(o_anc);
+    d_anchor_cand_logp = arena.at<__half>(o_ancc);
     d_traj_critic_w = arena.at<float>(o_tcw);
     d_adv_stats = arena.at<double>(o_ast);
 
@@ -639,9 +645,10 @@ int cmd_bench(const std::vector<std::string>& args) {
 
     mahcu::EngineConfig ecfg{};
     mahcu::CudaBatch batch(tables.view, ecfg, games, seed);
-    hydra3::PolicyRunner runner(32U * 1024U * 1024U, /*allow_inplace_reduction=*/true, use_fp8);
+    const std::size_t cublas_ws = hydra3::query_device_profile().cublas_ws_bytes;
+    hydra3::PolicyRunner runner(cublas_ws, /*allow_inplace_reduction=*/true, use_fp8);
     hydra3::GraphedRolloutCollector collector(cfg, games, 16);
-    hydra3::PolicyTrainer trainer(32U * 1024U * 1024U, use_fp8);
+    hydra3::PolicyTrainer trainer(cublas_ws, use_fp8);
     const int cand_cap = std::max(minibatch * 12, 2048);
     hydra3::GraphedMinibatchTrainer mb_trainer(cfg, minibatch, cand_cap, use_fp8);
 

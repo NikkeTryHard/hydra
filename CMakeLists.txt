@@ -19,6 +19,7 @@ option(HYDRA3_ENABLE_BC_RUST "Link Rust hydra3_bc staticlib for MJAI streaming" 
 option(HYDRA3_CUDA_LINEINFO "Emit CUDA line info for profiling" OFF)
 option(MAHCU_THIN_LTO "Use ThinLTO for host release builds" ON)
 option(MAHCU_NATIVE "Tune host release code for this machine" ON)
+option(HYDRA3_HOST_ASAN "Enable ASan+UBSan on host C++ libraries and CPU unit tests" OFF)
 
 set(HYDRA3_CUDA_ARCHS "120" CACHE STRING "CUDA architectures (e.g. 120, 80, 90a, 90a;120a)")
 set(HYDRA3_EFFECTIVE_CUDA_ARCHS "")
@@ -83,4 +84,20 @@ set(MAHCU_WERROR ${HYDRA3_WERROR} CACHE BOOL "" FORCE)
 
 enable_testing()
 add_subdirectory(mahcu)
+if(HYDRA3_HOST_ASAN)
+    if(TARGET mahcu_rules)
+        target_compile_options(mahcu_rules PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
+        )
+    endif()
+    if(TARGET mahcu_selftest)
+        target_compile_options(mahcu_selftest PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
+        )
+        target_link_options(mahcu_selftest PRIVATE
+            -fsanitize=address,undefined
+            -fno-omit-frame-pointer
+        )
+    endif()
+endif()
 add_subdirectory(hydra3_cpp)

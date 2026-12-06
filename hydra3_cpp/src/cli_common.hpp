@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -80,6 +81,7 @@ struct RolloutArchiveBuffers {
     float* d_actor_weight = nullptr;
     float* d_critic_weight = nullptr;
     float* d_anchor_logp = nullptr;
+    __half* d_anchor_cand_logp = nullptr;
     float* d_traj_critic_w = nullptr;
     double* d_adv_stats = nullptr;
     std::uint32_t cap_dec = 0U;
@@ -158,6 +160,9 @@ struct BcEvalResult {
     double value_brier = 0.0;
     double value_top1 = 0.0;
     std::array<double, 4> value_p_mean{};
+    double mean_conf = 0.0;
+    double logit_std = 0.0;
+    double logit_range = 0.0;
     double elapsed_ms = 0.0;
     std::uint64_t decisions = 0U;
     std::uint64_t trainable = 0U;
@@ -301,7 +306,12 @@ struct PpoOptions {
     float actor_keep_frac = 1.0F;
     float kl_coef = 0.0F;
     float kl_min_coef = 0.0F;
+    float kl_loss_coef = 0.0F;
+    float kl_loss_min_coef = 0.0F;
+    float enc_lr_scale = 1.0F;
+    float anchor_wd = 0.0F;
     float league_frac = 0.0F;
+    float league_anchor_prob = 0.30F;
     float lambda_min = 9.0F;
     float lambda_max = 14.0F;
     float lambda_ema = 0.1F;
@@ -311,8 +321,11 @@ struct PpoOptions {
     std::uint32_t total_steps = 0U;
     bool adv_norm = false;
     bool easyppo_norm = false;
+    bool critic_detach_enc = false;
     bool opp_greedy = false;
+    bool league_opp_fp8 = false;
     bool dinkelbach_adaptive = false;
+    bool chord_parabolic = true;
     bool chord_tenhou_00a9_only = false;
     bool val_bc_tenhou_00a9_only = false;
     bool reset_opt = false;
@@ -380,7 +393,8 @@ class LeaguePool {
 public:
     explicit LeaguePool(
         std::filesystem::path dir,
-        const hydra3::PolicyParams* pinned_anchor = nullptr
+        const hydra3::PolicyParams* pinned_anchor = nullptr,
+        float anchor_prob = 0.30F
     );
     ~LeaguePool();
 
@@ -393,7 +407,8 @@ public:
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] const hydra3::PolicyParams* pick_opponent(
         std::uint64_t seed,
-        std::string& chosen_name_out
+        std::string& chosen_name_out,
+        std::uint64_t rotation_idx = 0ULL
     );
 
 private:
@@ -403,13 +418,14 @@ private:
     std::vector<std::filesystem::path> snapshots_;
     std::filesystem::path cached_path_;
     std::unique_ptr<hydra3::PolicyParams> cached_params_;
+    float anchor_prob_ = 0.30F;
     bool has_anchor_ = false;
 };
 
 struct AnchorLogpCache {
-    static constexpr int kChunkB = 1024;
-    static constexpr int kCandCap = 16384;
-    static constexpr std::array<int, 3> kCandTiers{8704, 11264, kCandCap};
+    int chunk_b = 1024;
+    int cand_cap = 16384;
+    std::array<int, 3> cand_tiers{8704, 11264, 16384};
 
     hydra3::GpuArena scratch;
     std::unique_ptr<hydra3::PolicyForwardWorkspace> ws_anchor;
@@ -420,8 +436,9 @@ struct AnchorLogpCache {
     int cap_dec = 0;
     bool cap_fp8 = false;
     bool d_idx_iota_ready = false;
+    bool anchor_scales_frozen = false;
 
-    AnchorLogpCache() = default;
+    AnchorLogpCache();
     ~AnchorLogpCache();
 
     AnchorLogpCache(const AnchorLogpCache&) = delete;
@@ -441,7 +458,8 @@ void compute_archive_anchor_logp(
     int n_dec,
     float* d_anchor_logp_out,
     cudaStream_t stream,
-    AnchorLogpCache* cache = nullptr
+    AnchorLogpCache* cache = nullptr,
+    __half* d_anchor_cand_logp_out = nullptr
 );
 
 struct ChordStepStats {
@@ -488,7 +506,8 @@ public:
         hydra3::GraphedMinibatchTrainer& mb_trainer,
         const hydra3::OptimizerConfig& base_opt_cfg,
         float chord_coef,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool chord_parabolic = true
     );
 
 private:
@@ -507,6 +526,21 @@ struct PpoPhaseTimings {
     double checkpoint_ms = 0.0;
     double eval_ms = 0.0;
     double total_ms = 0.0;
+};
+
+struct Fp8DiagMetrics {
+    bool valid = false;
+    double e4m3_scale_min = 0.0;
+    double e4m3_scale_max = 0.0;
+    double e4m3_sat_ratio_max = 0.0;
+    int e4m3_sat_slots = 0;
+    int e4m3_active_slots = 0;
+    double e5m2_scale_min = 0.0;
+    double e5m2_scale_max = 0.0;
+    double e5m2_sat_ratio_max = 0.0;
+    int e5m2_active_slots = 0;
+    double rollout_scale_rel_diff_max = 0.0;
+    int nonfinite_slots = 0;
 };
 
 struct PpoGenMetrics {
@@ -534,6 +568,7 @@ struct PpoGenMetrics {
     bool has_ep0_stats = false;
     bool has_ep1_stats = false;
     float cur_kl_coef = 0.0F;
+    float cur_kl_loss_coef = 0.0F;
     float cur_chord_coef = 0.0F;
     int sp_games = 0;
     int lg_games = 0;
@@ -547,6 +582,11 @@ struct PpoGenMetrics {
     std::uint64_t actor_kept = 0U;
     double actor_kept_frac = 1.0;
     double anchor_kl = 0.0;
+    double sum_exact_kl = 0.0;
+    double sum_exact_kl_gt01 = 0.0;
+    double sum_exact_kl_gt05 = 0.0;
+    double max_exact_kl = 0.0;
+    bool has_exact_anchor_kl = false;
     double league_d_star = 0.0;
     double league_delta_pt_10d = 0.0;
     double league_delta_pt_7d = 0.0;
@@ -569,6 +609,7 @@ struct PpoGenMetrics {
     bool has_league_dstar = false;
     hydra3::kernels::PpoRolloutDiagStats diag{};
     bool has_diag = false;
+    Fp8DiagMetrics fp8_diag{};
 };
 
 struct PpoAdvStageArgs {
@@ -585,6 +626,7 @@ struct PpoAdvStageArgs {
     int critic_warmup_gens = 0;
     float cur_lambda = 12.0F;
     float cur_kl = 0.0F;
+    float cur_kl_loss = 0.0F;
     float gamma = 1.0F;
     float gae_lambda = 1.0F;
     float actor_keep_frac = 1.0F;
@@ -621,6 +663,50 @@ void print_ppo_generation_json(
     const PpoPhaseTimings& timings
 );
 
+// Tracks per-module weight drift relative to Stage 1 anchor and window-to-window cosines.
+class PpoWeightDiagTracker {
+public:
+    PpoWeightDiagTracker(
+        const hydra3::PolicyParams& init_params,
+        const hydra3::PolicyParams& anchor_params,
+        cudaStream_t stream
+    );
+    ~PpoWeightDiagTracker();
+
+    PpoWeightDiagTracker(const PpoWeightDiagTracker&) = delete;
+    PpoWeightDiagTracker& operator=(const PpoWeightDiagTracker&) = delete;
+
+    void report(
+        const hydra3::PolicyParams& params,
+        std::uint64_t done_gens,
+        std::uint32_t opt_step,
+        cudaStream_t stream
+    );
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+void record_ppo_generation(
+    const std::filesystem::path& record_path,
+    std::uint64_t generation,
+    int total_generations,
+    int games,
+    const std::vector<std::uint64_t>& lane_seeds,
+    mahcu::CudaBatch& batch,
+    const RolloutArchiveBuffers& arch,
+    std::uint64_t total_decisions,
+    std::uint64_t total_candidates,
+    cudaStream_t train_stream
+);
+
+[[nodiscard]] Fp8DiagMetrics collect_fp8_diag(
+    const hydra3::kernels::Fp8DelayedScaleState& trainer_sc,
+    const hydra3::kernels::Fp8DelayedScaleState* rollout_sc,
+    cudaStream_t stream
+);
+
 void print_ppo_anchor_eval_json(
     std::uint64_t generation,
     std::uint32_t opt_step,
@@ -635,6 +721,17 @@ void print_ppo_val_bc_json(
     std::uint32_t opt_step,
     const BcEvalResult& ev
 );
+
+[[nodiscard]] int compute_league_games(int total_games, float league_frac) noexcept;
+
+#ifdef HYDRA3_HAS_BC_RUST
+struct PpoValManifestDeleter {
+    void operator()(H3BcManifest* m) const noexcept;
+};
+
+using PpoValManifestPtr = std::unique_ptr<H3BcManifest, PpoValManifestDeleter>;
+[[nodiscard]] PpoValManifestPtr open_ppo_val_manifest(const PpoOptions& opt);
+#endif
 
 void print_usage();
 int cmd_init(const std::vector<std::string>& args);

@@ -54,8 +54,13 @@ public:
         std::int32_t* d_scores4_dst,
         std::uint8_t* d_ranks4_dst,
         float ppo_lambda,
-        bool opp_greedy = false
+        bool opp_greedy = false,
+        bool opp_use_fp8 = false
     );
+
+    [[nodiscard]] const kernels::Fp8DelayedScaleState& cand_fp8_scales() const noexcept {
+        return ws_cand_.fp8_scales;
+    }
 
 private:
     struct FwdGraphEntry {

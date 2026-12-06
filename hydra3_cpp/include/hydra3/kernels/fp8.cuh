@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "hydra3/slot_layout.hpp"
+
 namespace hydra3::kernels {
 
 // FP8 quantization, delayed scaling, and Blackwell sm_120a fused MXFP8 GEMMs.
@@ -53,6 +55,7 @@ void launch_gelu_bf16_to_fp8_e4m3_dynamic(
 
 constexpr int kFp8AmaxHistLen = 16;
 
+// See hydra3/slot_layout.hpp for exact Fp8FwdSlot/Fp8BwdSlot indices (0..5*L+4 E4M3, 5*L+5..9*L+5 E5M2).
 struct Fp8DelayedScaleState {
     float* scale = nullptr;  // [total_slots]
     float* inv_scale = nullptr;  // [total_slots]
@@ -61,13 +64,17 @@ struct Fp8DelayedScaleState {
     std::uint32_t* hist_cursor = nullptr;  // [1]
     int num_e4m3 = 0;
     int total_slots = 0;
+    std::uint32_t* freeze_flag = nullptr;  // [1] optional; nonzero freezes scale updates
 };
 
-// Delayed FP8 scale slot mapping:
-// 0..5*L+4 E4M3 (encoder fwd 0..4*L-1, tile 4*L, reserved 4*L+1..4*L+4, qkv 4*L+5..5*L+4),
-// 5*L+5..9*L+5 E5M2 (encoder bwd bwd_base=5*L+5..9*L+4, s_dtile 9*L+5).
 void launch_fp8_init_delayed_scales(const Fp8DelayedScaleState& st, cudaStream_t stream);
 void launch_fp8_update_delayed_scales(const Fp8DelayedScaleState& st, cudaStream_t stream);
+void launch_copy_fp8_e4m3_scales(
+    const Fp8DelayedScaleState& src,
+    const Fp8DelayedScaleState& dst,
+    bool freeze_dst,
+    cudaStream_t stream
+);
 
 void launch_gelu_bf16_to_fp8_e4m3_delayed(
     const __nv_bfloat16* pre_gelu,
