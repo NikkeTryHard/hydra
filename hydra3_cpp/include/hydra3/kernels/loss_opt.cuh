@@ -180,7 +180,9 @@ void launch_eval_argmax_scatter_device(
     std::int32_t* out_ext_actions,
     int b_buck,
     cudaStream_t stream,
-    std::uint32_t* d_side_stats = nullptr
+    std::uint32_t* d_side_stats = nullptr,
+    const std::uint8_t* turn_seat = nullptr,
+    std::uint32_t* d_other_stats = nullptr
 );
 
 void launch_eval_argmax_scatter(

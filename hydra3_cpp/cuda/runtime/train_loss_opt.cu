@@ -116,21 +116,25 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
 
     using L = LossMetricSlot;
     using K = ExactKlStatSlot;
-    constexpr int kLossSlots = slot_i(L::Count);
-    constexpr int kSmMetricSlots = kLossSlots + 1;
+    constexpr int kLossSumSlots = slot_i(L::RatioMax);
+    constexpr int kSmMetricSlots = kLossSumSlots + 1;
     constexpr int kKlTailSlots = slot_i(K::Count) - 1;
-    constexpr unsigned int kLossSlotsU = static_cast<unsigned int>(kLossSlots);
+    constexpr unsigned int kLossSumSlotsU = static_cast<unsigned int>(kLossSumSlots);
     constexpr unsigned int kSmMetricSlotsU = static_cast<unsigned int>(kSmMetricSlots);
     constexpr unsigned int kKlTailSlotsU = static_cast<unsigned int>(kKlTailSlots);
 
     __shared__ float s_m[kSampleWarpsPerBlock][kSmMetricSlots];
     __shared__ float s_kl_tail[kSampleWarpsPerBlock][kKlTailSlots];
+    __shared__ std::uint32_t s_ratio_mm[kSampleWarpsPerBlock][2];
     if (b >= a.batch) {
         if (lane < kSmMetricSlots) {
             s_m[warp][lane] = 0.0f;
         }
         if (lane < kKlTailSlots) {
             s_kl_tail[warp][lane] = 0.0f;
+        }
+        if (lane < 2) {
+            s_ratio_mm[warp][lane] = 0U;
         }
     }
 
@@ -230,6 +234,10 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
         float per_val = 0.0f;
         float kl_term = 0.0f;
         float clip_hit = 0.0f;
+        float clip_hi_hit = 0.0f;
+        float clip_lo_hit = 0.0f;
+        float ratio_val = 0.0f;
+        bool has_ratio = false;
         float row_loss = 0.0f;
 
         const float t = (a.target != nullptr) ? a.target[b] : 0.0f;
@@ -304,7 +312,11 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             row_loss += aw * (per_policy - a.entropy_coef * H + kl_coef * exact_kl) * inv_rows;
             const float dr = ratio - 1.0f;
             kl_term = dr - lr;
-            clip_hit = (fabsf(dr) > a.ppo_clip) ? 1.0f : 0.0f;
+            clip_hi_hit = (dr > a.ppo_clip) ? 1.0f : 0.0f;
+            clip_lo_hit = (dr < -a.ppo_clip) ? 1.0f : 0.0f;
+            clip_hit = ((clip_hi_hit + clip_lo_hit) > 0.0f) ? 1.0f : 0.0f;
+            ratio_val = ratio;
+            has_ratio = true;
         }
 
         // Write exact d_logits directly from register cache (forced lc <= 1 rows
@@ -333,10 +345,20 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
             s_m[warp][slot_idx(L::ValueLoss)] = per_val;
             s_m[warp][slot_idx(L::ApproxKl)] = is_actor ? kl_term : 0.0f;
             s_m[warp][slot_idx(L::ClipFrac)] = is_actor ? clip_hit : 0.0f;
-            s_m[warp][kLossSlots] = (is_actor && has_anchor_cand) ? exact_kl : 0.0f;
+            s_m[warp][slot_idx(L::ClipHiFrac)] = is_actor ? clip_hi_hit : 0.0f;
+            s_m[warp][slot_idx(L::ClipLoFrac)] = is_actor ? clip_lo_hit : 0.0f;
+            s_m[warp][kLossSumSlots] = (is_actor && has_anchor_cand) ? exact_kl : 0.0f;
             s_kl_tail[warp][slot_idx(K::Gt01) - 1U] = (ekl_val > 0.1f) ? 1.0f : 0.0f;
             s_kl_tail[warp][slot_idx(K::Gt05) - 1U] = (ekl_val > 0.5f) ? 1.0f : 0.0f;
             s_kl_tail[warp][slot_idx(K::Max) - 1U] = ekl_val;
+            if (has_ratio && isfinite(ratio_val)) {
+                const std::uint32_t ru = __float_as_uint(fmaxf(ratio_val, 0.0f));
+                s_ratio_mm[warp][0] = ru;
+                s_ratio_mm[warp][1] = kRatioMinEncBias - ru;
+            } else {
+                s_ratio_mm[warp][0] = 0U;
+                s_ratio_mm[warp][1] = 0U;
+            }
         }
     }
     __syncthreads();
@@ -344,9 +366,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
         const float sum =
             s_m[0][threadIdx.x] + s_m[1][threadIdx.x] + s_m[2][threadIdx.x] + s_m[3][threadIdx.x];
         if (sum != 0.0f) {
-            if (threadIdx.x < kLossSlotsU && a.d_metrics6 != nullptr) {
+            if (threadIdx.x < kLossSumSlotsU && a.d_metrics6 != nullptr) {
                 atomicAdd(&a.d_metrics6[threadIdx.x], sum);
-            } else if (threadIdx.x == kLossSlotsU && a.d_exact_kl_sum != nullptr) {
+            } else if (threadIdx.x == kLossSumSlotsU && a.d_exact_kl_sum != nullptr) {
                 atomicAdd(&a.d_exact_kl_sum[slot_idx(K::Sum)], sum);
             }
         }
@@ -373,6 +395,20 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ppo_or_bc_loss_bwd_kernel
                     __float_as_uint(mx)
                 );
             }
+        }
+    } else if (
+        a.d_metrics6 != nullptr && threadIdx.x >= kSmMetricSlotsU + kKlTailSlotsU &&
+        threadIdx.x < kSmMetricSlotsU + kKlTailSlotsU + 2U
+    ) {
+        const unsigned int ri = threadIdx.x - (kSmMetricSlotsU + kKlTailSlotsU);
+        const std::uint32_t m01 =
+            (s_ratio_mm[0][ri] > s_ratio_mm[1][ri]) ? s_ratio_mm[0][ri] : s_ratio_mm[1][ri];
+        const std::uint32_t m23 =
+            (s_ratio_mm[2][ri] > s_ratio_mm[3][ri]) ? s_ratio_mm[2][ri] : s_ratio_mm[3][ri];
+        const std::uint32_t blk_u = (m01 > m23) ? m01 : m23;
+        if (blk_u > 0U) {
+            const std::size_t slot = (ri == 0U) ? slot_idx(L::RatioMax) : slot_idx(L::RatioMin);
+            atomicMax(reinterpret_cast<unsigned int*>(&a.d_metrics6[slot]), blk_u);
         }
     }
 }

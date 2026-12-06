@@ -571,7 +571,7 @@ void test_ppo_bc_loss_bwd(std::mt19937_64& rng, bool bc_mode, bool train_value_i
     const auto oov = pl.reserve<float>(B);
     const auto odz = pl.reserve<float>(static_cast<std::size_t>(N));
     const auto odv = pl.reserve<float>(B);
-    const auto omet = pl.reserve<float>(6U);
+    const auto omet = pl.reserve<float>(hydra3::slot_idx(hydra3::LossMetricSlot::Count));
     const auto oact = pl.reserve<std::uint32_t>(1U);
     hydra3::GpuArena a(pl.total_bytes(256U));
     a.zero_async(nullptr);

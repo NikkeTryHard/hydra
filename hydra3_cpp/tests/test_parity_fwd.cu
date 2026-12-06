@@ -395,6 +395,8 @@ void run_eval_sanity(const std::filesystem::path& fixture_path, const std::strin
     );
     check_cond(
         std::fabs(res.cand_ron_per_game - res.ref_ron_per_game) < 1e-9 &&
+            std::fabs(res.cand_houjuu_per_game - res.ref_houjuu_per_game) < 1e-9 &&
+            std::fabs(res.cand_houjuu_per_game - res.cand_ron_per_game) < 1e-9 &&
             std::fabs(res.cand_riichi_rate - res.ref_riichi_rate) < 1e-9,
         "self-eval combat action symmetry"
     );

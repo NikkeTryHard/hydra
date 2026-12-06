@@ -192,7 +192,19 @@ TEST(V7Test, CheckpointV2RoundTripAndInit) {
     EXPECT_EQ(loaded_meta.config.critic_classes, 4);
     EXPECT_TRUE(loaded_meta.config.gated_attn);
     EXPECT_TRUE(loaded_meta.config.attn_res);
+    EXPECT_FALSE(loaded_meta.has_ppo_best_eval_pt10);
     EXPECT_EQ(reloaded->total_numel(), params.total_numel());
+
+    // Verify ppo_best_eval_pt10 round-trips cleanly (both positive and negative finite values).
+    for (const double best_val : {14.375, -7.25}) {
+        hydra3::CheckpointMeta best_meta = meta;
+        best_meta.has_ppo_best_eval_pt10 = true;
+        best_meta.ppo_best_eval_pt10 = best_val;
+        hydra3::save_checkpoint_v2(guard.path(), params, nullptr, best_meta);
+        const hydra3::CheckpointMeta read_back = hydra3::read_checkpoint_meta(guard.path());
+        EXPECT_TRUE(read_back.has_ppo_best_eval_pt10);
+        EXPECT_NEAR(read_back.ppo_best_eval_pt10, best_val, 1e-9);
+    }
 
     const auto w_orig = d2h(params.fp32_base(), params.padded_numel());
     const auto w_load = d2h(reloaded->fp32_base(), reloaded->padded_numel());
@@ -736,7 +748,7 @@ TEST(V7Test, FourClassLossZeroingAndRolloutScalarization) {
     GpuArena d_dv(vals4.size() * sizeof(float));
     GpuArena d_dl(logits.size() * sizeof(float));
     GpuArena d_tgt(D * sizeof(float));
-    GpuArena d_met(6U * sizeof(float));
+    GpuArena d_met(hydra3::slot_idx(hydra3::LossMetricSlot::Count) * sizeof(float));
     GpuArena d_act(sizeof(u32));
 
     h2d(d_log.at<float>(0U), logits);

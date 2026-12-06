@@ -44,14 +44,10 @@ __global__ void reset_turn_stage_kernel(
 ) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i == 0) {
-        if (d_turn_dec != nullptr) {
-            *d_turn_dec = 0U;
-        }
-        if (d_turn_act != nullptr) {
-            *d_turn_act = 0U;
-        }
-        if (d_turn_active != nullptr) {
-            *d_turn_active = 0U;
+        for (std::uint32_t* p : {d_turn_dec, d_turn_act, d_turn_active}) {
+            if (p != nullptr) {
+                *p = 0U;
+            }
         }
     }
     if (i < games && turn_legal_count != nullptr) {
@@ -130,6 +126,15 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
 
     float total_sum = 0.0f;
     int chosen = argmax_k;
+    auto draw_target = [&]() -> float {
+        float target = 0.0f;
+        if (lane == 0) {
+            const std::uint64_t rng_seed = (d_rng_seed != nullptr) ? *d_rng_seed : 0ULL;
+            const std::uint32_t step = (d_step_counter != nullptr) ? *d_step_counter : 0U;
+            target = uniform_open01(rng_seed, step, static_cast<std::uint32_t>(g)) * total_sum;
+        }
+        return __shfl_sync(kFullMask, target, 0);
+    };
     if (lc <= 32) {
         // Fast path (99.9%+ of Riichi turns): single warp-parallel inclusive scan
         // computes both the softmax normalizer and the sampling CDF with zero SMEM.
@@ -143,13 +148,7 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
         }
         total_sum = __shfl_sync(kFullMask, cdf, 31);
         if (!greedy && lc > 1) {
-            float target = 0.0f;
-            if (lane == 0) {
-                const std::uint64_t rng_seed = (d_rng_seed != nullptr) ? *d_rng_seed : 0ULL;
-                const std::uint32_t step = (d_step_counter != nullptr) ? *d_step_counter : 0U;
-                target = uniform_open01(rng_seed, step, static_cast<std::uint32_t>(g)) * total_sum;
-            }
-            target = __shfl_sync(kFullMask, target, 0);
+            const float target = draw_target();
             const unsigned int hit = __ballot_sync(kFullMask, (lane < lc) && (cdf >= target));
             chosen = (hit != 0U) ? (__ffs(static_cast<int>(hit)) - 1) : (lc - 1);
         }
@@ -165,13 +164,7 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
         }
         total_sum = local_sum;
         if (!greedy && lc > 1) {
-            float target = 0.0f;
-            if (lane == 0) {
-                const std::uint64_t rng_seed = (d_rng_seed != nullptr) ? *d_rng_seed : 0ULL;
-                const std::uint32_t step = (d_step_counter != nullptr) ? *d_step_counter : 0U;
-                target = uniform_open01(rng_seed, step, static_cast<std::uint32_t>(g)) * total_sum;
-            }
-            target = __shfl_sync(kFullMask, target, 0);
+            const float target = draw_target();
             float prefix = 0.0f;
             chosen = lc - 1;
             for (int base = 0; base < lc; base += 32) {
@@ -218,20 +211,14 @@ __global__ void __launch_bounds__(kSampleBlockThreads) ragged_sample_or_argmax_f
         if (out_old_value != nullptr && values_f32 != nullptr) {
             if (critic_classes == 4) {
                 const std::size_t base = static_cast<std::size_t>(dec) * 4U;
-                const float v0 = values_f32[base + 0U];
-                const float v1 = values_f32[base + 1U];
-                const float v2 = values_f32[base + 2U];
-                const float v3 = values_f32[base + 3U];
+                const float v0 = values_f32[base], v1 = values_f32[base + 1U];
+                const float v2 = values_f32[base + 2U], v3 = values_f32[base + 3U];
                 const float mx_v = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-                const float e0 = expf(v0 - mx_v);
-                const float e1 = expf(v1 - mx_v);
-                const float e2 = expf(v2 - mx_v);
-                const float e3 = expf(v3 - mx_v);
+                const float e0 = expf(v0 - mx_v), e1 = expf(v1 - mx_v);
+                const float e2 = expf(v2 - mx_v), e3 = expf(v3 - mx_v);
                 const float inv_sv = 1.0f / (e0 + e1 + e2 + e3);
-                const float p0 = e0 * inv_sv;
-                const float p1 = e1 * inv_sv;
-                const float p3 = e3 * inv_sv;
-                out_old_value[dec] = (6.0f * p0 + 3.0f * p1 - ppo_lambda * p3) * (1.0f / 6.0f);
+                out_old_value[dec] =
+                    (6.0f * e0 + 3.0f * e1 - ppo_lambda * e3) * inv_sv * (1.0f / 6.0f);
             } else {
                 out_old_value[dec] = values_f32[dec];
             }
@@ -300,24 +287,17 @@ __global__ void copy_turn_decisions_to_archive_kernel(
             dst.prev_dec[dst_dec] = dst.d_traj_head[traj_id];
             dst.d_traj_head[traj_id] = static_cast<std::int32_t>(dst_dec);
         }
-        if (dst.round_id != nullptr && src.round_id != nullptr) {
-            dst.round_id[dst_dec] = src.round_id[b];
-        }
-        if (dst.step_flags != nullptr && src.step_flags != nullptr) {
-            dst.step_flags[dst_dec] = src.step_flags[b];
-        }
-        if (dst.max_readout != nullptr && src.max_readout != nullptr) {
-            dst.max_readout[dst_dec] = src.max_readout[b];
-        }
-        if (dst.chosen_idx != nullptr && src.chosen_idx != nullptr) {
-            dst.chosen_idx[dst_dec] = src.chosen_idx[b];
-        }
-        if (dst.old_logp != nullptr && src.old_logp != nullptr) {
-            dst.old_logp[dst_dec] = src.old_logp[b];
-        }
-        if (dst.old_value != nullptr && src.old_value != nullptr) {
-            dst.old_value[dst_dec] = src.old_value[b];
-        }
+        auto cp_opt = [&](auto* dp, const auto* sp) {
+            if (dp != nullptr && sp != nullptr) {
+                dp[dst_dec] = sp[b];
+            }
+        };
+        cp_opt(dst.round_id, src.round_id);
+        cp_opt(dst.step_flags, src.step_flags);
+        cp_opt(dst.max_readout, src.max_readout);
+        cp_opt(dst.chosen_idx, src.chosen_idx);
+        cp_opt(dst.old_logp, src.old_logp);
+        cp_opt(dst.old_value, src.old_value);
     }
 }
 
@@ -338,6 +318,30 @@ __global__ void copy_turn_descs_to_archive_kernel(
     const auto* src_v = reinterpret_cast<const uint4*>(src.desc_i8);
     auto* dst_v = reinterpret_cast<uint4*>(dst.desc_i8);
     dst_v[dst_row] = src_v[idx];
+}
+
+__device__ __forceinline__ void record_eval_win_stat(
+    std::uint32_t* winner_stats,
+    std::uint32_t* other_stats,
+    int kind,
+    int src,
+    int actor_seat,
+    int focal_seat
+) {
+    using E = EvalSideStatSlot;
+    if (kind == 9) {
+        atomicAdd(&winner_stats[slot_idx(E::Ron)], 1U);
+        if (src >= 0 && src < 4 && actor_seat >= 0) {
+            const int loser = (actor_seat + src) & 3;
+            const bool same_side = ((loser == focal_seat) == (actor_seat == focal_seat));
+            std::uint32_t* lst = same_side ? winner_stats : other_stats;
+            if (lst != nullptr) {
+                atomicAdd(&lst[slot_idx(E::Houjuu)], 1U);
+            }
+        }
+    } else if (kind == 10) {
+        atomicAdd(&winner_stats[slot_idx(E::Tsumo)], 1U);
+    }
 }
 
 // Paired evaluation partition: split the active turn decisions by focal seat,
@@ -383,29 +387,23 @@ __global__ void eval_partition_turn_kernel(
         out_ext_actions[slot] = static_cast<std::int32_t>(turn_desc_i8[row]);
         std::uint32_t* st = is_cand ? d_cand_stats : d_ref_stats;
         if (st != nullptr) {
-            using E = EvalSideStatSlot;
-            const int kind = static_cast<int>(turn_desc_i8[row + 1U]);
-            if (kind == 9) {
-                atomicAdd(&st[slot_idx(E::Ron)], 1U);
-            } else if (kind == 10) {
-                atomicAdd(&st[slot_idx(E::Tsumo)], 1U);
-            }
+            record_eval_win_stat(
+                st,
+                is_cand ? d_ref_stats : d_cand_stats,
+                static_cast<int>(turn_desc_i8[row + 1U]),
+                static_cast<int>(turn_desc_i8[row + 2U]),
+                static_cast<int>(seat),
+                static_cast<int>(slot & 3U)
+            );
         }
         return;
     }
-    if (is_cand) {
-        const std::uint32_t out_i = atomicAdd(&d_cand_counts[0], 1U);
-        const std::uint32_t out_a = atomicAdd(&d_cand_counts[1], static_cast<std::uint32_t>(lc));
-        cand_dec_ids[out_i] = static_cast<std::int32_t>(d);
-        cand_offsets[out_i] = out_a;
-        cand_legal[out_i] = lc;
-    } else {
-        const std::uint32_t out_i = atomicAdd(&d_ref_counts[0], 1U);
-        const std::uint32_t out_a = atomicAdd(&d_ref_counts[1], static_cast<std::uint32_t>(lc));
-        ref_dec_ids[out_i] = static_cast<std::int32_t>(d);
-        ref_offsets[out_i] = out_a;
-        ref_legal[out_i] = lc;
-    }
+    std::uint32_t* cnt = is_cand ? d_cand_counts : d_ref_counts;
+    const std::uint32_t out_i = atomicAdd(&cnt[0], 1U);
+    const std::uint32_t out_a = atomicAdd(&cnt[1], static_cast<std::uint32_t>(lc));
+    (is_cand ? cand_dec_ids : ref_dec_ids)[out_i] = static_cast<std::int32_t>(d);
+    (is_cand ? cand_offsets : ref_offsets)[out_i] = out_a;
+    (is_cand ? cand_legal : ref_legal)[out_i] = lc;
 }
 
 __global__ void eval_gather_subset_kernel(
@@ -463,27 +461,34 @@ __global__ void eval_gather_subset_kernel(
     }
 }
 
+struct EvalScatterArgs {
+    const float* sub_logits;
+    const std::int8_t* sub_desc_i8;
+    const std::int32_t* sub_dec_ids;
+    const std::uint32_t* sub_offsets;
+    const std::uint8_t* sub_legal;
+    const std::uint16_t* turn_slot;
+    const std::uint8_t* turn_seat;
+    const std::uint32_t* d_sub_count;
+    std::int32_t* out_ext_actions;
+    std::uint32_t* d_side_stats;
+    std::uint32_t* d_other_stats;
+    int sub_n_or_buck;
+};
+
 __global__ void __launch_bounds__(kSampleBlockThreads) eval_argmax_scatter_kernel(
-    const float* __restrict__ sub_logits,
-    const std::int8_t* __restrict__ sub_desc_i8,
-    const std::int32_t* __restrict__ sub_dec_ids,
-    const std::uint32_t* __restrict__ sub_offsets,
-    const std::uint8_t* __restrict__ sub_legal,
-    const std::uint16_t* __restrict__ turn_slot,
-    const std::uint32_t* __restrict__ d_sub_count,
-    std::int32_t* __restrict__ out_ext_actions,
-    std::uint32_t* __restrict__ d_side_stats,
-    int sub_n_or_buck
+    EvalScatterArgs a
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int i = static_cast<int>(blockIdx.x) * kSampleWarpsPerBlock + warp;
-    const int sub_n = (d_sub_count != nullptr) ? static_cast<int>(*d_sub_count) : sub_n_or_buck;
-    if (i >= sub_n || i >= sub_n_or_buck) {
+    const int sub_n =
+        (a.d_sub_count != nullptr) ? static_cast<int>(*a.d_sub_count) : a.sub_n_or_buck;
+    if (i >= sub_n || i >= a.sub_n_or_buck) {
         return;
     }
-    const std::uint32_t off = sub_offsets[i];
-    const int lc = static_cast<int>(sub_legal[i]);
+    const std::uint32_t off = a.sub_offsets[i];
+    const int lc = static_cast<int>(a.sub_legal[i]);
     if (lc <= 0) {
         return;
     }
@@ -492,9 +497,9 @@ __global__ void __launch_bounds__(kSampleBlockThreads) eval_argmax_scatter_kerne
     int best_kind = -1;
     unsigned int lf = 0U;
     for (int k = lane; k < lc; k += 32) {
-        const float z = sub_logits[off + static_cast<std::uint32_t>(k)];
+        const float z = a.sub_logits[off + static_cast<std::uint32_t>(k)];
         const int kind =
-            static_cast<int>(sub_desc_i8
+            static_cast<int>(a.sub_desc_i8
                                  [(static_cast<std::size_t>(off) + static_cast<std::size_t>(k)) *
                                       static_cast<std::size_t>(kActionWidth) +
                                   1U]);
@@ -529,39 +534,41 @@ __global__ void __launch_bounds__(kSampleBlockThreads) eval_argmax_scatter_kerne
         if (best_k >= lc) {
             best_k = 0;
         }
-        const int src_dec = sub_dec_ids[i];
-        const int g = static_cast<int>(turn_slot[src_dec]);
+        const int src_dec = a.sub_dec_ids[i];
+        const int g = static_cast<int>(a.turn_slot[src_dec]);
         const std::size_t row = (static_cast<std::size_t>(off) + static_cast<std::size_t>(best_k)) *
             static_cast<std::size_t>(kActionWidth);
-        out_ext_actions[g] = static_cast<std::int32_t>(sub_desc_i8[row]);
-        if (d_side_stats != nullptr) {
+        a.out_ext_actions[g] = static_cast<std::int32_t>(a.sub_desc_i8[row]);
+        if (a.d_side_stats != nullptr) {
             using E = EvalSideStatSlot;
             const int chosen_kind =
-                (best_kind >= 0) ? best_kind : static_cast<int>(sub_desc_i8[row + 1U]);
-            if (chosen_kind == 9) {
-                atomicAdd(&d_side_stats[slot_idx(E::Ron)], 1U);
-            } else if (chosen_kind == 10) {
-                atomicAdd(&d_side_stats[slot_idx(E::Tsumo)], 1U);
-            }
+                (best_kind >= 0) ? best_kind : static_cast<int>(a.sub_desc_i8[row + 1U]);
+            record_eval_win_stat(
+                a.d_side_stats,
+                a.d_other_stats,
+                chosen_kind,
+                static_cast<int>(a.sub_desc_i8[row + 2U]),
+                (a.turn_seat != nullptr) ? static_cast<int>(a.turn_seat[src_dec]) : -1,
+                g & 3
+            );
             if (lc > 1) {
-                atomicAdd(&d_side_stats[slot_idx(E::DecNonForced)], 1U);
-                if (chosen_kind == 1) {
-                    atomicAdd(&d_side_stats[slot_idx(E::Tedashi)], 1U);
-                } else if (chosen_kind == 2) {
-                    atomicAdd(&d_side_stats[slot_idx(E::Tsumogiri)], 1U);
-                } else if (chosen_kind == 0) {
-                    atomicAdd(&d_side_stats[slot_idx(E::Pass)], 1U);
+                atomicAdd(&a.d_side_stats[slot_idx(E::DecNonForced)], 1U);
+                if (chosen_kind == 1 || chosen_kind == 2 || chosen_kind == 0) {
+                    const auto kslot = (chosen_kind == 1)
+                        ? slot_idx(E::Tedashi)
+                        : ((chosen_kind == 2) ? slot_idx(E::Tsumogiri) : slot_idx(E::Pass));
+                    atomicAdd(&a.d_side_stats[kslot], 1U);
                 }
                 if ((lf & 4U) != 0U && (lf & 8U) != 0U) {
-                    atomicAdd(&d_side_stats[slot_idx(E::CallOpp)], 1U);
+                    atomicAdd(&a.d_side_stats[slot_idx(E::CallOpp)], 1U);
                     if (chosen_kind >= 4 && chosen_kind <= 6) {
-                        atomicAdd(&d_side_stats[slot_idx(E::CallTake)], 1U);
+                        atomicAdd(&a.d_side_stats[slot_idx(E::CallTake)], 1U);
                     }
                 }
                 if ((lf & 1U) != 0U && (lf & 2U) != 0U) {
-                    atomicAdd(&d_side_stats[slot_idx(E::RiichiOpp)], 1U);
+                    atomicAdd(&a.d_side_stats[slot_idx(E::RiichiOpp)], 1U);
                     if (chosen_kind == 3) {
-                        atomicAdd(&d_side_stats[slot_idx(E::RiichiTake)], 1U);
+                        atomicAdd(&a.d_side_stats[slot_idx(E::RiichiTake)], 1U);
                     }
                 }
             }
@@ -837,7 +844,9 @@ void launch_eval_argmax_scatter_device(
     std::int32_t* out_ext_actions,
     int b_buck,
     cudaStream_t stream,
-    std::uint32_t* d_side_stats
+    std::uint32_t* d_side_stats,
+    const std::uint8_t* turn_seat,
+    std::uint32_t* d_other_stats
 ) {
     if (b_buck <= 0) {
         return;
@@ -845,18 +854,21 @@ void launch_eval_argmax_scatter_device(
     const unsigned int blocks =
         (static_cast<unsigned int>(b_buck) + static_cast<unsigned int>(kSampleWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kSampleWarpsPerBlock);
-    eval_argmax_scatter_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(
+    const EvalScatterArgs args{
         sub_logits,
         sub_desc_i8,
         sub_dec_ids,
         sub_offsets,
         sub_legal,
         turn_slot,
+        turn_seat,
         d_sub_count,
         out_ext_actions,
         d_side_stats,
+        d_other_stats,
         b_buck
-    );
+    };
+    eval_argmax_scatter_kernel<<<blocks, kSampleBlockThreads, 0, stream>>>(args);
 }
 
 void launch_eval_argmax_scatter(

@@ -271,6 +271,7 @@ struct EvalSideView {
     std::uint8_t* lcs = nullptr;
     const std::uint32_t* d_counts = nullptr;
     std::uint32_t* d_stats = nullptr;
+    std::uint32_t* d_other_stats = nullptr;
     bool is_ref = false;
 };
 
@@ -408,7 +409,9 @@ void run_eval_side_graphed(
             ext_actions,
             b_buck,
             stream,
-            side.d_stats
+            side.d_stats,
+            eb.turn_arch.seat,
+            side.d_other_stats
         );
         cuda_check(cudaStreamEndCapture(stream, &graph), "eval side capture end");
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "eval side instantiate");
@@ -449,6 +452,7 @@ void run_eval_turn_loop(
         eb.cand_lc,
         eb.d_cand_counts,
         eb.d_cand_stats,
+        eb.d_ref_stats,
         false,
     };
     const EvalSideView ref_side{
@@ -457,6 +461,7 @@ void run_eval_turn_loop(
         eb.ref_lc,
         eb.d_ref_counts,
         eb.d_ref_stats,
+        eb.d_cand_stats,
         true,
     };
 
@@ -596,6 +601,8 @@ void populate_eval_combat_stats(
     res.ref_ron_per_game = static_cast<double>(rs[slot_idx(E::Ron)]) / rg;
     res.cand_tsumo_per_game = static_cast<double>(cs[slot_idx(E::Tsumo)]) / cg;
     res.ref_tsumo_per_game = static_cast<double>(rs[slot_idx(E::Tsumo)]) / rg;
+    res.cand_houjuu_per_game = static_cast<double>(cs[slot_idx(E::Houjuu)]) / cg;
+    res.ref_houjuu_per_game = static_cast<double>(rs[slot_idx(E::Houjuu)]) / rg;
     res.cand_riichi_rate = rate(cs[slot_idx(E::RiichiTake)], cs[slot_idx(E::RiichiOpp)]);
     res.ref_riichi_rate = rate(rs[slot_idx(E::RiichiTake)], rs[slot_idx(E::RiichiOpp)]);
     res.cand_call_rate = rate(cs[slot_idx(E::CallTake)], cs[slot_idx(E::CallOpp)]);

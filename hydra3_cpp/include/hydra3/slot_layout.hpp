@@ -92,6 +92,10 @@ HYDRA3_SLOT_HD constexpr int fp8_total_train_slots(int depth) noexcept {
 }
 
 // Per-minibatch loss and PPO accumulator indices (d_metrics6).
+// RatioMin stores the order-reversing uint32 encoding (kRatioMinEncBias - __float_as_uint(r))
+// so zero-initialized buffers support lock-free atomicMax across blocks and minibatches.
+inline constexpr std::uint32_t kRatioMinEncBias = 0x7F800000U;
+
 enum class LossMetricSlot : std::uint8_t {
     TotalLoss = 0,
     PolicyLoss = 1,
@@ -99,7 +103,11 @@ enum class LossMetricSlot : std::uint8_t {
     ValueLoss = 3,
     ApproxKl = 4,
     ClipFrac = 5,
-    Count = 6
+    ClipHiFrac = 6,
+    ClipLoFrac = 7,
+    RatioMax = 8,
+    RatioMin = 9,
+    Count = 10
 };
 
 // Exact full-distribution anchor KL reduction slots (d_exact_kl_sum / exact_kl_stats4).
@@ -123,7 +131,8 @@ enum class EvalSideStatSlot : std::uint8_t {
     Pass = 7,
     CallOpp = 8,
     RiichiOpp = 9,
-    Count = 10
+    Houjuu = 10,
+    Count = 11
 };
 
 // BC evaluation rich metrics buffer slots (d_metrics29 / sm_m).
@@ -180,9 +189,9 @@ static_assert(fp8_qkv_base(8) == 37);
 static_assert(fp8_bwd_base(8) == 45);
 static_assert(fp8_dtile_slot(8) == 77);
 static_assert(fp8_total_train_slots(8) == 78);
-static_assert(slot_idx(LossMetricSlot::Count) == 6U);
+static_assert(slot_idx(LossMetricSlot::Count) == 10U);
 static_assert(slot_idx(ExactKlStatSlot::Count) == 4U);
-static_assert(slot_idx(EvalSideStatSlot::Count) == 10U);
+static_assert(slot_idx(EvalSideStatSlot::Count) == 11U);
 static_assert(slot_idx(BcRichMetricSlot::Count) == 32U);
 static_assert(slot_idx(EpochGradStatSlot::Total) == 7U);
 

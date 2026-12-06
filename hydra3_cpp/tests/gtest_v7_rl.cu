@@ -486,27 +486,30 @@ TEST(V7RlTest, GaeEasyPpoAtaraxosAndAnchorKl) {
     cfg.adv_norm = true;
     cfg.easyppo_norm = true;
 
-    const auto stats = hydra3::kernels::launch_prepare_ppo_advantages_and_weights(
-        cfg,
-        d_slot.at<u16>(0U),
-        d_seat.at<u8>(0U),
-        d_lc.at<u8>(0U),
-        d_rid.at<u8>(0U),
-        d_sf.at<u8>(0U),
-        d_prev.at<i32>(0U),
-        d_thead.at<i32>(0U),
-        d_ranks.at<u8>(0U),
-        d_olp.at<float>(0U),
-        d_oval.at<float>(0U),
-        d_alp.at<float>(0U),
-        d_tgt.at<float>(0U),
-        d_adv.at<float>(0U),
-        d_aw.at<float>(0U),
-        d_cw.at<float>(0U),
-        d_tcw.at<float>(0U),
-        d_scr.at<double>(0U),
-        nullptr
-    );
+    auto run_adv = [&]() {
+        return hydra3::kernels::launch_prepare_ppo_advantages_and_weights(
+            cfg,
+            d_slot.at<u16>(0U),
+            d_seat.at<u8>(0U),
+            d_lc.at<u8>(0U),
+            d_rid.at<u8>(0U),
+            d_sf.at<u8>(0U),
+            d_prev.at<i32>(0U),
+            d_thead.at<i32>(0U),
+            d_ranks.at<u8>(0U),
+            d_olp.at<float>(0U),
+            d_oval.at<float>(0U),
+            d_alp.at<float>(0U),
+            d_tgt.at<float>(0U),
+            d_adv.at<float>(0U),
+            d_aw.at<float>(0U),
+            d_cw.at<float>(0U),
+            d_tcw.at<float>(0U),
+            d_scr.at<double>(0U),
+            nullptr
+        );
+    };
+    const auto stats = run_adv();
 
     EXPECT_NEAR(stats.critic_ev, ref_ev, 1e-4);
     EXPECT_NEAR(stats.mean_kl_anchor, ref_kl, 1e-5);
@@ -530,6 +533,12 @@ TEST(V7RlTest, GaeEasyPpoAtaraxosAndAnchorKl) {
     EXPECT_FLOAT_EQ(got_aw[4 * kSteps], 1.0f);  // round_id >= 7 high leverage
     // Block 0 (game 0, zero variance across wall copies) > Block 1 (game 4, high variance on seat 0)
     EXPECT_GT(got_cw[0], got_cw[4 * 4 * kSteps]);
+
+    // Verify anchor KL is still reported accurately when kl_coef == 0.0f.
+    cfg.kl_coef = 0.0f;
+    const auto stats_kl0 = run_adv();
+    EXPECT_NEAR(stats_kl0.mean_kl_anchor, ref_kl, 1e-5);
+    EXPECT_GT(stats_kl0.mean_kl_anchor_abs, 0.0);
 }
 
 TEST(V7RlTest, ChordParabolicAndBcEvalMetrics) {
@@ -562,7 +571,8 @@ TEST(V7RlTest, ChordParabolicAndBcEvalMetrics) {
     GpuArena d_lc = make_dev(h_lc), d_ch = make_dev(h_ch), d_tgt = make_dev(h_tgt);
     GpuArena d_dl_plain(h_logits.size() * sizeof(float)),
         d_dl_chord(h_logits.size() * sizeof(float));
-    GpuArena d_dv(h_vals.size() * sizeof(float)), d_met(6U * sizeof(float)), d_act(sizeof(u32));
+    GpuArena d_dv(h_vals.size() * sizeof(float)),
+        d_met(hydra3::slot_idx(hydra3::LossMetricSlot::Count) * sizeof(float)), d_act(sizeof(u32));
     GpuArena d_m7(7U * sizeof(double));
     d_m7.zero_async(nullptr);
 

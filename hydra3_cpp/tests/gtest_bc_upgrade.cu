@@ -519,6 +519,9 @@ TEST(BcUpgradeTest, PpoRolloutDiagRichSplitAndDefense) {
     EXPECT_NEAR(stats.critic_bias_s4, 0.5, 1e-5);
     EXPECT_NEAR(stats.adv_kept_mean, 0.16, 1e-5);
     EXPECT_NEAR(stats.adv_kept_std, 0.32, 1e-5);
+    EXPECT_NEAR(stats.adv_min, -0.8, 1e-5);
+    EXPECT_NEAR(stats.adv_max, 0.6, 1e-5);
+    EXPECT_NEAR(stats.adv_skew, -0.04 / std::pow(1.28 / 6.0, 1.5), 1e-4);
 }
 
 TEST(BcUpgradeTest, ExactAnalyticAnchorKlLossAndGrad) {

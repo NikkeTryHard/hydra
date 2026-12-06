@@ -527,7 +527,7 @@ void test_ppo_bc_loss_c4_gradcheck(std::mt19937_64& rng, bool bc_mode) {
     const auto oov = pl.reserve<float>(B);
     const auto odz = pl.reserve<float>(static_cast<std::size_t>(N));
     const auto odv = pl.reserve<float>(static_cast<std::size_t>(B) * C);
-    const auto omet = pl.reserve<float>(6U);
+    const auto omet = pl.reserve<float>(slot_idx(LossMetricSlot::Count));
     const auto oact = pl.reserve<std::uint32_t>(1U);
     GpuArena a(pl.total_bytes(256U));
     a.zero_async(nullptr);

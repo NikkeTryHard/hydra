@@ -59,6 +59,10 @@ struct TrainStepMetrics {
     float value_sum = 0.0f;
     float kl_sum = 0.0f;
     float clip_hits = 0.0f;
+    float clip_hi_hits = 0.0f;
+    float clip_lo_hits = 0.0f;
+    float ratio_max = 0.0f;
+    float ratio_min = 0.0f;
 };
 
 // Owns FP32 gradients, AdamW first/second moments, step counter, and non-finite counters
@@ -534,6 +538,10 @@ public:
         double entropy = 0.0;
         double approx_kl = 0.0;
         double clip_fraction = 0.0;
+        double clip_hi_fraction = 0.0;
+        double clip_lo_fraction = 0.0;
+        double ratio_min = 0.0;
+        double ratio_max = 0.0;
         double elapsed_ms = 0.0;
         double dec_per_sec = 0.0;
         float last_grad_norm = 0.0f;
@@ -577,14 +585,6 @@ public:
         return ws_.fp8_scales;
     }
 
-private:
-    void destroy_graphs() noexcept;
-    void destroy_slot(int slot_idx) noexcept;
-    void ensure_perm_capacity(std::size_t count);
-
-    static constexpr int kTiers = 3;
-    static constexpr int kArchiveSlots = 2;
-
     struct EpochSummaryBuf {
         float metrics6[slot_idx(LossMetricSlot::Count)]{};
         // [sum_norm, max_norm, clip_hits, finite_steps, enc, actor, critic]
@@ -596,6 +596,14 @@ private:
         std::uint32_t opt_step = 0U;
         std::uint64_t actor_rows = 0U;
     };
+
+private:
+    void destroy_graphs() noexcept;
+    void destroy_slot(int slot_idx) noexcept;
+    void ensure_perm_capacity(std::size_t count);
+
+    static constexpr int kTiers = 3;
+    static constexpr int kArchiveSlots = 2;
 
     struct EpochPinnedHost {
         EpochSummaryBuf summary{};

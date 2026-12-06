@@ -209,7 +209,7 @@ bool try_parse_ppo_v7_opt(
 
 void print_diag_json(const hydra3::kernels::PpoRolloutDiagStats& d) {
     std::print(
-        R"(,"diag":{{"actor_dec":{},"mean_legal_actions":{:.4f},"sp_dec_per_game":{:.2f},"mean_rounds_per_game":{:.4f},"sp_draw_rate":{:.6f},"sp_fourth_rate":{:.6f},"adv_abs_mean":{:.6f},"adv_max_abs":{:.6f},"adv_frac_pos":{:.6f},"anchor_kl_abs_mean":{:.6f},"anchor_kl_max_abs":{:.6f},"anchor_kl_clip_frac":{:.6f},"anchor_kl_pos_frac":{:.6f},"pred_u_mean":{:.6f},"pred_u_std":{:.6f},"real_u_mean":{:.6f},"real_u_std":{:.6f},"critic_bias":{:.6f},"critic_mse":{:.6f},"sp_score_std":{:.2f},"sp_bust_rate":{:.6f},"sp_first_score_mean":{:.2f},"sp_fourth_score_mean":{:.2f},"act_tedashi":{:.6f},"act_tsumogiri":{:.6f},"act_riichi":{:.6f},"act_chi":{:.6f},"act_pon":{:.6f},"act_kan":{:.6f},"act_ron":{:.6f},"act_tsumo":{:.6f},"act_pass":{:.6f},"call_take_rate":{:.6f},"riichi_take_rate":{:.6f},"kan_take_rate":{:.6f},"call_opps":{},"riichi_opps":{},"kan_opps":{},"disc_entropy":{:.6f},"call_entropy":{:.6f},"riichi_entropy":{:.6f},"disc_anchor_kl":{:.6f},"call_anchor_kl":{:.6f},"riichi_anchor_kl":{:.6f},"disc_anchor_kl_abs":{:.6f},"call_anchor_kl_abs":{:.6f},"riichi_anchor_kl_abs":{:.6f},"sp_win_rate":{:.6f},"sp_tsumo_rate":{:.6f},"sp_houjuu_rate":{:.6f},"sp_riichi_rate":{:.6f},"opp_riichi_dec":{},"opp_riichi_call_take_rate":{:.6f},"opp_riichi_riichi_take_rate":{:.6f},"opp_riichi_tedashi_frac":{:.6f},"opp_riichi_anchor_kl_abs":{:.6f},"critic_ev_east":{:.6f},"critic_ev_south":{:.6f},"critic_ev_s4":{:.6f},"critic_bias_east":{:.6f},"critic_bias_south":{:.6f},"critic_bias_s4":{:.6f},"adv_kept_mean":{:.6f},"adv_kept_std":{:.6f}}})",
+        R"(,"diag":{{"actor_dec":{},"mean_legal_actions":{:.4f},"sp_dec_per_game":{:.2f},"mean_rounds_per_game":{:.4f},"sp_draw_rate":{:.6f},"sp_fourth_rate":{:.6f},"adv_abs_mean":{:.6f},"adv_max_abs":{:.6f},"adv_min":{:.6f},"adv_max":{:.6f},"adv_skew":{:.6f},"adv_frac_pos":{:.6f},"anchor_kl_abs_mean":{:.6f},"anchor_kl_max_abs":{:.6f},"anchor_kl_clip_frac":{:.6f},"anchor_kl_pos_frac":{:.6f},"pred_u_mean":{:.6f},"pred_u_std":{:.6f},"real_u_mean":{:.6f},"real_u_std":{:.6f},"critic_bias":{:.6f},"critic_mse":{:.6f},"sp_score_std":{:.2f},"sp_bust_rate":{:.6f},"sp_first_score_mean":{:.2f},"sp_fourth_score_mean":{:.2f},"act_tedashi":{:.6f},"act_tsumogiri":{:.6f},"act_riichi":{:.6f},"act_chi":{:.6f},"act_pon":{:.6f},"act_kan":{:.6f},"act_ron":{:.6f},"act_tsumo":{:.6f},"act_pass":{:.6f},"call_take_rate":{:.6f},"riichi_take_rate":{:.6f},"kan_take_rate":{:.6f},"call_opps":{},"riichi_opps":{},"kan_opps":{},"disc_entropy":{:.6f},"call_entropy":{:.6f},"riichi_entropy":{:.6f},"disc_anchor_kl":{:.6f},"call_anchor_kl":{:.6f},"riichi_anchor_kl":{:.6f},"disc_anchor_kl_abs":{:.6f},"call_anchor_kl_abs":{:.6f},"riichi_anchor_kl_abs":{:.6f},"sp_win_rate":{:.6f},"sp_tsumo_rate":{:.6f},"sp_houjuu_rate":{:.6f},"sp_riichi_rate":{:.6f},"opp_riichi_dec":{},"opp_riichi_call_take_rate":{:.6f},"opp_riichi_riichi_take_rate":{:.6f},"opp_riichi_tedashi_frac":{:.6f},"opp_riichi_anchor_kl_abs":{:.6f},"critic_ev_east":{:.6f},"critic_ev_south":{:.6f},"critic_ev_s4":{:.6f},"critic_bias_east":{:.6f},"critic_bias_south":{:.6f},"critic_bias_s4":{:.6f},"adv_kept_mean":{:.6f},"adv_kept_std":{:.6f}}})",
         d.actor_dec,
         d.mean_legal_actions,
         d.sp_dec_per_game,
@@ -218,6 +218,9 @@ void print_diag_json(const hydra3::kernels::PpoRolloutDiagStats& d) {
         d.sp_fourth_rate,
         d.adv_abs_mean,
         d.adv_max_abs,
+        d.adv_min,
+        d.adv_max,
+        d.adv_skew,
         d.adv_frac_pos,
         d.anchor_kl_abs_mean,
         d.anchor_kl_max_abs,
@@ -373,7 +376,8 @@ void print_ppo_start_json(
     std::size_t trainable_params
 ) {
     std::println(
-        R"({{"event":"ppo_start","init":{},"out":{},"trainable_parameters":{},"start_gen":{},"start_opt_step":{},"reset_opt":{},"precision":"{}","games":{},"generations":{},"epochs":{},"minibatch":{},"grad_accum":{},"lr":{:.8g},"min_lr":{:.8g},"enc_lr_scale":{:.6g},"warmup_steps":{},"total_steps":{},"beta2":{:.6g},"weight_decay":{:.6g},"anchor_wd":{:.6g},"max_grad_norm":{:.6g},"ppo_clip":{:.6g},"value_coef":{:.6g},"entropy_coef":{:.6g},"critic_detach_enc":{},"critic_warmup_gens":{},"critic_warmup_lr":{:.8g},"gae_lambda":{:.6g},"gamma":{:.6g},"crn_group":{},"adv_norm":{},"easyppo_norm":{},"actor_keep_frac":{:.6g},"kl_coef":{:.6g},"kl_min_coef":{:.6g},"kl_loss_coef":{:.6g},"kl_loss_min_coef":{:.6g},"league_frac":{:.6g},"league_anchor_prob":{:.6g},"league_opp_fp8":{},"league_rotate_every":{},"snapshot_every":{},"save_every":{},"chord_coef":{:.6g},"chord_min_coef":{:.6g},"chord_value_coef":{:.6g},"chord_decisions":{},"chord_parabolic":{},"dinkelbach_adaptive":{},"lambda":{:.6g}}})",
+        R"({{"event":"ppo_start","ts_unix":{},"init":{},"out":{},"trainable_parameters":{},"start_gen":{},"start_opt_step":{},"reset_opt":{},"precision":"{}","games":{},"generations":{},"epochs":{},"minibatch":{},"grad_accum":{},"lr":{:.8g},"min_lr":{:.8g},"enc_lr_scale":{:.6g},"warmup_steps":{},"total_steps":{},"beta2":{:.6g},"weight_decay":{:.6g},"anchor_wd":{:.6g},"max_grad_norm":{:.6g},"ppo_clip":{:.6g},"value_coef":{:.6g},"entropy_coef":{:.6g},"critic_detach_enc":{},"critic_warmup_gens":{},"critic_warmup_lr":{:.8g},"gae_lambda":{:.6g},"gamma":{:.6g},"crn_group":{},"adv_norm":{},"easyppo_norm":{},"actor_keep_frac":{:.6g},"kl_coef":{:.6g},"kl_min_coef":{:.6g},"kl_loss_coef":{:.6g},"kl_loss_min_coef":{:.6g},"league_frac":{:.6g},"league_anchor_prob":{:.6g},"league_opp_fp8":{},"league_rotate_every":{},"snapshot_every":{},"save_every":{},"chord_coef":{:.6g},"chord_min_coef":{:.6g},"chord_value_coef":{:.6g},"chord_decisions":{},"chord_parabolic":{},"dinkelbach_adaptive":{},"lambda":{:.6g}}})",
+        unix_epoch_seconds(),
         json_escape(opt.init_path.string()),
         json_escape(opt.out_path.string()),
         trainable_params,
@@ -446,14 +450,19 @@ void print_ppo_generation_json(
         (m.total_actor_rows > 0U) ? (m.sum_kl / static_cast<double>(m.total_actor_rows)) : 0.0;
     const double clip_frac =
         (m.total_actor_rows > 0U) ? (m.sum_clip / static_cast<double>(m.total_actor_rows)) : 0.0;
+    const double clip_hi_frac =
+        (m.total_actor_rows > 0U) ? (m.sum_clip_hi / static_cast<double>(m.total_actor_rows)) : 0.0;
+    const double clip_lo_frac =
+        (m.total_actor_rows > 0U) ? (m.sum_clip_lo / static_cast<double>(m.total_actor_rows)) : 0.0;
     const double val_loss =
         (m.total_val_rows > 0U) ? (m.sum_val / static_cast<double>(m.total_val_rows)) : 0.0;
     const std::uint64_t trainable_one_epoch =
         (epochs > 0) ? (m.total_actor_rows / static_cast<std::uint64_t>(epochs)) : 0U;
 
     std::print(
-        R"({{"generation":{},"checkpoint":{},"games":{},"sp_games":{},"lg_games":{},"decisions":{},"trainable_decisions":{},"updates":{},"opt_step":{},"eff_lr":{:.8g},"grad_norm":{:.6f},"grad_norm_mean":{:.6f},"grad_norm_max":{:.6f},"grad_clip_frac":{:.6f},"grad_norm_enc_mean":{:.6f},"grad_norm_actor_mean":{:.6f},"grad_norm_critic_mean":{:.6f},"policy_loss":{:.6f},"value_loss":{:.6f},"entropy":{:.6f},"approx_kl":{:.6f},"clip_fraction":{:.6f},"nonfinite_skips":{},"critic_only":{},"lambda":{:.4f},"kl_coef":{:.6f},"kl_loss_coef":{:.6f},"chord_coef":{:.6f},"saved_ckpt":{})",
+        R"({{"generation":{},"ts_unix":{},"checkpoint":{},"games":{},"sp_games":{},"lg_games":{},"decisions":{},"trainable_decisions":{},"updates":{},"opt_step":{},"eff_lr":{:.8g},"grad_norm":{:.6f},"grad_norm_mean":{:.6f},"grad_norm_max":{:.6f},"grad_clip_frac":{:.6f},"grad_norm_enc_mean":{:.6f},"grad_norm_actor_mean":{:.6f},"grad_norm_critic_mean":{:.6f},"policy_loss":{:.6f},"value_loss":{:.6f},"entropy":{:.6f},"approx_kl":{:.6f},"clip_fraction":{:.6f},"clip_hi_frac":{:.6f},"clip_lo_frac":{:.6f},"ratio_min":{:.6f},"ratio_max":{:.6f},"nonfinite_skips":{},"critic_only":{},"lambda":{:.4f},"kl_coef":{:.6f},"kl_loss_coef":{:.6f},"chord_coef":{:.6f},"saved_ckpt":{})",
         generation,
+        unix_epoch_seconds(),
         json_escape(out_path.string()),
         games,
         m.sp_games,
@@ -475,6 +484,10 @@ void print_ppo_generation_json(
         ent,
         kl,
         clip_frac,
+        clip_hi_frac,
+        clip_lo_frac,
+        m.ratio_min,
+        m.ratio_max,
         m.total_skips,
         m.critic_only ? "true" : "false",
         static_cast<double>(m.effective_lambda),
@@ -590,7 +603,8 @@ void print_ppo_anchor_eval_json(
     double best_delta_pt_10d
 ) {
     std::print(
-        R"({{"event":"ppo_eval_anchor","generation":{},"opt_step":{},"opponent":{},"wall_blocks":{},"completed_hanchan":{},"candidate_mean_rank":{:.6f},"rank_by_focal_seat":[{:.6f},{:.6f},{:.6f},{:.6f}],"placements_first_to_fourth":[{},{},{},{}],"rank_delta":{:.6f},"ci_95":)",
+        R"({{"event":"ppo_eval_anchor","ts_unix":{},"generation":{},"opt_step":{},"opponent":{},"wall_blocks":{},"completed_hanchan":{},"candidate_mean_rank":{:.6f},"rank_by_focal_seat":[{:.6f},{:.6f},{:.6f},{:.6f}],"placements_first_to_fourth":[{},{},{},{}],"rank_delta":{:.6f},"ci_95":)",
+        unix_epoch_seconds(),
         generation,
         opt_step,
         json_escape(opp_path.string()),
@@ -638,7 +652,7 @@ void print_ppo_anchor_eval_json(
     }
     if (res.has_combat) {
         std::print(
-            R"(,"combat":{{"cand_mean_score":{:.2f},"ref_mean_score":{:.2f},"cand_bust_rate":{:.6f},"ref_bust_rate":{:.6f},"cand_ron_per_game":{:.6f},"ref_ron_per_game":{:.6f},"cand_tsumo_per_game":{:.6f},"ref_tsumo_per_game":{:.6f},"cand_riichi_rate":{:.6f},"ref_riichi_rate":{:.6f},"cand_call_rate":{:.6f},"ref_call_rate":{:.6f},"cand_tedashi_frac":{:.6f},"ref_tedashi_frac":{:.6f}}})",
+            R"(,"combat":{{"cand_mean_score":{:.2f},"ref_mean_score":{:.2f},"cand_bust_rate":{:.6f},"ref_bust_rate":{:.6f},"cand_ron_per_game":{:.6f},"ref_ron_per_game":{:.6f},"cand_tsumo_per_game":{:.6f},"ref_tsumo_per_game":{:.6f},"cand_houjuu_per_game":{:.6f},"ref_houjuu_per_game":{:.6f},"cand_riichi_rate":{:.6f},"ref_riichi_rate":{:.6f},"cand_call_rate":{:.6f},"ref_call_rate":{:.6f},"cand_tedashi_frac":{:.6f},"ref_tedashi_frac":{:.6f}}})",
             res.cand_mean_score,
             res.ref_mean_score,
             res.cand_bust_rate,
@@ -647,6 +661,8 @@ void print_ppo_anchor_eval_json(
             res.ref_ron_per_game,
             res.cand_tsumo_per_game,
             res.ref_tsumo_per_game,
+            res.cand_houjuu_per_game,
+            res.ref_houjuu_per_game,
             res.cand_riichi_rate,
             res.ref_riichi_rate,
             res.cand_call_rate,
@@ -670,7 +686,8 @@ void print_ppo_val_bc_json(
     const BcEvalResult& ev
 ) {
     std::println(
-        R"({{"event":"ppo_val_bc","generation":{},"opt_step":{},"val_decisions":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_f1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_overconf":{:.6f},"val_logit_std":{:.6f},"val_logit_range":{:.6f},"val_ms":{:.2f}}})",
+        R"({{"event":"ppo_val_bc","ts_unix":{},"generation":{},"opt_step":{},"val_decisions":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_f1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_overconf":{:.6f},"val_logit_std":{:.6f},"val_logit_range":{:.6f},"val_ms":{:.2f}}})",
+        unix_epoch_seconds(),
         generation,
         opt_step,
         ev.decisions,

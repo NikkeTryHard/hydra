@@ -52,6 +52,10 @@ constexpr std::size_t sz(u32 v) {
     return static_cast<std::size_t>(v);
 }
 
+float enc_ratio_min(float r) {
+    return std::bit_cast<float>(hydra3::kRatioMinEncBias - std::bit_cast<u32>(r));
+}
+
 void sync() {
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
 }
@@ -204,7 +208,8 @@ void test_loss(bool bc, u64 seed) {
             olp_h[sz(b)] = static_cast<float>(lpc + static_cast<double>(dlt[sz(b)]));
     }
 
-    Buf<float> l(log_h), val(val_h), tgt(tgt_h), olp(olp_h), ov(ov_h), d(tot), w(sz(B)), m(6U);
+    const std::size_t n_met = hydra3::slot_idx(hydra3::LossMetricSlot::Count);
+    Buf<float> l(log_h), val(val_h), tgt(tgt_h), olp(olp_h), ov(ov_h), d(tot), w(sz(B)), m(n_met);
     Buf<u32> o(off_h), a(1U);
     Buf<u8> n(lc_h), c(ch_h);
     w.zero();
@@ -216,7 +221,8 @@ void test_loss(bool bc, u64 seed) {
     EXPECT_EQ(a.get()[0], static_cast<u32>(actor_rows));
 
     const double inv_r = (actor_rows > 0) ? (1.0 / static_cast<double>(actor_rows)) : 0.0;
-    vd dlr(tot, 0.0), dvr(sz(B), 0.0), m6r(6U, 0.0);
+    vd dlr(tot, 0.0), dvr(sz(B), 0.0), m6r(n_met, 0.0);
+    double ref_rmax = 0.0, ref_rmin = 1e30;
     for (int b = 0; b < B; ++b) {
         if (!bc) {
             const double df = static_cast<double>(val_h[sz(b)]) - static_cast<double>(tgt_h[sz(b)]);
@@ -256,6 +262,10 @@ void test_loss(bool bc, u64 seed) {
             m6r[1] += pp;
             m6r[4] += (rt - 1.0) - lr;
             m6r[5] += (std::fabs(rt - 1.0) > 0.2) ? 1.0 : 0.0;
+            m6r[6] += (rt - 1.0 > 0.2) ? 1.0 : 0.0;
+            m6r[7] += (rt - 1.0 < -0.2) ? 1.0 : 0.0;
+            ref_rmax = std::max(ref_rmax, rt);
+            ref_rmin = std::min(ref_rmin, rt);
         }
         m6r[2] += H;
         for (int i = 0; i < nlc; ++i) {
@@ -267,7 +277,16 @@ void test_loss(bool bc, u64 seed) {
     }
     chk(bc ? "bc dl" : "ppo dl", d.get(), dlr, 1e-5, 1e-5);
     chk(bc ? "bc dv" : "ppo dv", w.get(), dvr, 1e-6, 1e-6);
-    chk(bc ? "bc m6" : "ppo m6", m.get(), m6r, 1e-5, 1e-5);
+    const auto mg = m.get();
+    for (std::size_t i = 0U; i < 8U; ++i)
+        EXPECT_NEAR(mg[i], m6r[i], 1e-5);
+    const auto rmin_enc = std::bit_cast<u32>(mg[9]);
+    EXPECT_NEAR(mg[8], bc ? 0.0 : ref_rmax, 1e-5);
+    EXPECT_NEAR(
+        (rmin_enc > 0U) ? std::bit_cast<float>(hydra3::kRatioMinEncBias - rmin_enc) : 0.0f,
+        bc ? 0.0 : ref_rmin,
+        1e-5
+    );
 }
 
 TEST(ScorerLossOpt, RoleTableAndScorerPackUnpack) {
@@ -735,10 +754,10 @@ TEST(ScorerLossOpt, RaggedSampleArgmaxAndTerminalTargets) {
     const std::vector<u16> sl_h{0U, 0U, 1U, 1U, 2U, 2U, 3U, 3U, 0U, 1U, 2U, 3U, 0U, 1U, 2U, 3U};
     const vu8 se_h{0U, 1U, 2U, 3U, 0U, 1U, 2U, 3U, 2U, 0U, 3U, 1U, 3U, 1U, 2U, 0U};
     const vu8 rk_h{1U, 2U, 3U, 4U, 4U, 1U, 2U, 3U, 2U, 4U, 1U, 3U, 3U, 2U, 4U, 1U};
-    const vf mbm_h{1.25f, 2.5f, 0.75f, 0.5f, 0.125f, 3.0f};
+    const vf mbm_h{1.25f, 2.5f, 0.75f, 0.5f, 0.125f, 3.0f, 2.0f, 1.0f, 1.4f, enc_ratio_min(0.75f)};
     Buf<u16> sl(sl_h);
     Buf<u8> se(se_h), rk(rk_h);
-    Buf<float> tg(sz(nd)), mbm(mbm_h), epm(6U);
+    Buf<float> tg(sz(nd)), mbm(mbm_h), epm(mbm_h.size());
     Buf<u32> mba(vu32{42U}), cur(vu32{5U});
     Buf<u64> epa(1U);
     zero_all(epm, epa);
@@ -751,29 +770,24 @@ TEST(ScorerLossOpt, RaggedSampleArgmaxAndTerminalTargets) {
         const float er = 2.5f - static_cast<float>(rk_h[sz(sl_h[sz(i)]) * 4U + sz(se_h[sz(i)])]);
         EXPECT_FLOAT_EQ(tg_g[sz(i)], er);
     }
-    for (std::size_t i = 0; i < 6U; ++i)
+    for (std::size_t i = 0; i < 8U; ++i)
         EXPECT_FLOAT_EQ(epm_g[i], 2.0f * mbm_h[i]);
+    EXPECT_FLOAT_EQ(epm_g[8], 1.4f);
+    EXPECT_EQ(std::bit_cast<u32>(epm_g[9]), std::bit_cast<u32>(mbm_h[9]));
     EXPECT_EQ(epa.get()[0], 84ULL);
     EXPECT_EQ(cur.get()[0], 6U);
 }
 
 TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
-    const std::size_t n = 128U;
-    const std::size_t actor_elem = 32U;
-    const std::size_t critic_elem = 96U;
+    const std::size_t n = 128U, a_e = 32U, c_e = 96U;
     vf gh(n);
-    for (std::size_t i = 0U; i < n; ++i) {
-        gh[i] = (i < actor_elem) ? 1.0f : ((i < critic_elem) ? 2.0f : 4.0f);
-    }
+    for (std::size_t i = 0U; i < n; ++i)
+        gh[i] = (i < a_e) ? 1.0f : ((i < c_e) ? 2.0f : 4.0f);
     Buf<float> p(vf(n, 0.0f)), m(vf(n, 0.0f)), v(vf(n, 0.0f)), g(gh);
-    Buf<float> sq(1U), sq_parts(3U), egs(7U);
+    Buf<float> sq(1U), sp(3U), egs(7U);
     Buf<bf16> b(n);
     Buf<u32> sf(1U), ef(1U), st(1U);
-    sf.zero();
-    ef.zero();
-    st.zero();
-    egs.zero();
-
+    zero_all(sf, ef, st, egs);
     launch_gradnorm_and_adamw_vec4(
         p,
         m,
@@ -799,16 +813,14 @@ TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
         0.5f,
         nullptr,
         egs,
-        sq_parts,
-        actor_elem,
-        critic_elem
+        sp,
+        a_e,
+        c_e
     );
     sync();
     EXPECT_EQ(sf.get()[0], 0U);
     EXPECT_EQ(st.get()[0], 1U);
-    const auto sq_g = sq.get();
-    const auto parts_g = sq_parts.get();
-    const auto egs_g = egs.get();
+    const auto sq_g = sq.get(), parts_g = sp.get(), egs_g = egs.get();
     EXPECT_NEAR(parts_g[0], 32.0f, 1e-4f);
     EXPECT_NEAR(parts_g[1], 256.0f, 1e-4f);
     EXPECT_NEAR(parts_g[2], 512.0f, 1e-4f);
@@ -818,14 +830,12 @@ TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
     EXPECT_NEAR(egs_g[5], 8.0f, 1e-5f);
     EXPECT_NEAR(egs_g[6], std::sqrt(512.0f) * 0.5f, 1e-5f);
 
-    const vf mbm0_h{0.0f, 0.0f, 0.0f, 0.0f, 0.375f, 0.0f};
-    const vf mbm1_h{0.0f, 0.0f, 0.0f, 0.0f, 0.999f, 0.0f};
-    Buf<float> mbm0(mbm0_h), mbm1(mbm1_h), epm(6U), fmb(2U);
+    const vf mbm0_h{0.0f, 0.0f, 0.0f, 0.0f, 0.375f, 0.0f, 0.0f, 0.0f, 1.3f, enc_ratio_min(0.8f)};
+    const vf mbm1_h{0.0f, 0.0f, 0.0f, 0.0f, 0.999f, 0.0f, 0.0f, 0.0f, 1.7f, enc_ratio_min(0.6f)};
+    Buf<float> mbm0(mbm0_h), mbm1(mbm1_h), epm(mbm0_h.size()), fmb(2U);
     Buf<u32> mba0(vu32{42U}), mba1(vu32{11U}), cur(vu32{0U});
     Buf<u64> epa(1U);
-    epm.zero();
-    fmb.zero();
-    epa.zero();
+    zero_all(epm, fmb, epa);
     launch_accum_epoch_metrics(mbm0, mba0, epm, epa, S, cur, fmb);
     launch_accum_epoch_metrics(mbm1, mba1, epm, epa, S, cur, fmb);
     sync();
@@ -834,7 +844,10 @@ TEST(ScorerLossOpt, GradNormSplitAndFirstMbKl) {
     const auto fmb_g = fmb.get();
     EXPECT_FLOAT_EQ(fmb_g[0], 0.375f);
     EXPECT_FLOAT_EQ(fmb_g[1], 42.0f);
-    EXPECT_NEAR(epm.get()[4], 1.374f, 1e-5f);
+    const auto epm2 = epm.get();
+    EXPECT_NEAR(epm2[4], 1.374f, 1e-5f);
+    EXPECT_FLOAT_EQ(epm2[8], 1.7f);
+    EXPECT_EQ(std::bit_cast<u32>(epm2[9]), std::bit_cast<u32>(mbm1_h[9]));
 }
 
 TEST(ScorerLossOptTest, Fp8DelayedScaleCopyAndFreeze) {

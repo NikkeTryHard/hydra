@@ -29,6 +29,7 @@ namespace hydra3::cli {
 using Clock = std::chrono::steady_clock;
 
 [[nodiscard]] double elapsed_ms(Clock::time_point t0, Clock::time_point t1) noexcept;
+[[nodiscard]] std::int64_t unix_epoch_seconds() noexcept;
 
 void fast_shuffle_u32(std::uint32_t* data, std::size_t n, std::uint64_t seed) noexcept;
 [[nodiscard]] std::string json_escape(std::string_view s);
@@ -548,6 +549,11 @@ struct PpoGenMetrics {
     double sum_ent = 0.0;
     double sum_kl = 0.0;
     double sum_clip = 0.0;
+    double sum_clip_hi = 0.0;
+    double sum_clip_lo = 0.0;
+    double ratio_min = 0.0;
+    double ratio_max = 0.0;
+    bool has_ratio_bounds = false;
     double sum_val = 0.0;
     std::uint64_t total_actor_rows = 0U;
     std::uint64_t total_val_rows = 0U;

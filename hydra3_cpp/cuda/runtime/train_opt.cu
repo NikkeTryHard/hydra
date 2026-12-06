@@ -235,14 +235,25 @@ __global__ void accum_epoch_metrics_kernel(
 ) {
     using L = LossMetricSlot;
     using K = ExactKlStatSlot;
+    constexpr unsigned int kLossSumEnd = static_cast<unsigned int>(slot_idx(L::RatioMax));
+    constexpr unsigned int kRatioMaxTid = static_cast<unsigned int>(slot_idx(L::RatioMax));
+    constexpr unsigned int kRatioMinTid = static_cast<unsigned int>(slot_idx(L::RatioMin));
     constexpr unsigned int kLossCount = static_cast<unsigned int>(slot_idx(L::Count));
     constexpr unsigned int kActorTid = kLossCount;
     constexpr unsigned int kCursorTid = kLossCount + 1U;
     constexpr unsigned int kKlBaseTid = kLossCount + 2U;
     constexpr unsigned int kKlSumEndTid = kKlBaseTid + static_cast<unsigned int>(slot_idx(K::Max));
     const unsigned int tid = threadIdx.x;
-    if (tid < kLossCount) {
+    if (tid < kLossSumEnd) {
         d_epoch_metrics6[tid] += d_mb_metrics6[tid];
+    } else if (tid == kRatioMaxTid) {
+        d_epoch_metrics6[tid] = fmaxf(d_epoch_metrics6[tid], d_mb_metrics6[tid]);
+    } else if (tid == kRatioMinTid) {
+        auto* ep_u = reinterpret_cast<std::uint32_t*>(&d_epoch_metrics6[tid]);
+        const auto* mb_u = reinterpret_cast<const std::uint32_t*>(&d_mb_metrics6[tid]);
+        if (*mb_u > *ep_u) {
+            *ep_u = *mb_u;
+        }
     } else if (tid == kActorTid) {
         *d_epoch_actor_rows += static_cast<std::uint64_t>(*d_mb_actor_rows);
     } else if (tid == kCursorTid && d_mb_cursor != nullptr) {

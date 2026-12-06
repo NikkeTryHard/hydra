@@ -280,6 +280,31 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile& st) {
         }
         return it->second;
     };
+    auto parse_u64 = [](std::string_view s, const char* k) {
+        std::uint64_t v = 0U;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (ec != std::errc{} || p != s.data() + s.size()) {
+            throw std::runtime_error(
+                std::string("invalid checkpoint ") + k + " metadata: " + std::string(s)
+            );
+        }
+        return v;
+    };
+    auto parse_opt_d = [&](const char* k, bool pos, bool& has_o, double& o) {
+        const auto it = md.find(k);
+        if (it == md.end() || it->second.empty() || it->second == "null") {
+            return;
+        }
+        char* end = nullptr;
+        const double v = std::strtod(it->second.c_str(), &end);
+        if (end == it->second.c_str() || *end != '\0' || !std::isfinite(v) || (pos && v <= 0.0)) {
+            throw std::runtime_error(
+                std::string("invalid checkpoint ") + k + " metadata: " + it->second
+            );
+        }
+        has_o = true;
+        o = v;
+    };
 
     if (req("format") != kCheckpointFormatV2) {
         throw std::runtime_error("unsupported checkpoint format: " + req("format"));
@@ -293,23 +318,10 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile& st) {
 
     CheckpointMeta meta{};
     meta.config = parse_model_config_json(req("config"));
-    {
-        const std::string& up = req("updates");
-        std::uint64_t val = 0U;
-        const auto [ptr, ec] = std::from_chars(up.data(), up.data() + up.size(), val);
-        if (ec != std::errc{} || ptr != up.data() + up.size()) {
-            throw std::runtime_error("invalid checkpoint updates metadata: " + up);
-        }
-        meta.updates = val;
-    }
-    if (const auto it = md.find("param_count"); it != md.end()) {
-        std::uint64_t pc = 0U;
-        const auto [ptr, ec] =
-            std::from_chars(it->second.data(), it->second.data() + it->second.size(), pc);
-        if (ec != std::errc{} || ptr != it->second.data() + it->second.size() ||
-            pc != meta.config.parameter_count()) {
-            throw std::runtime_error("checkpoint param_count mismatch vs config");
-        }
+    meta.updates = parse_u64(req("updates"), "updates");
+    if (const auto it = md.find("param_count");
+        it != md.end() && parse_u64(it->second, "param_count") != meta.config.parameter_count()) {
+        throw std::runtime_error("checkpoint param_count mismatch vs config");
     }
     if (const auto it = md.find("opt"); it != md.end()) {
         parse_opt_json(it->second, meta);
@@ -320,16 +332,12 @@ CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile& st) {
     if (const auto it = md.find("bc_state"); it != md.end() && it->second != "null") {
         meta.bc_state_json = it->second;
     }
-    if (const auto it = md.find("ppo_lambda");
-        it != md.end() && !it->second.empty() && it->second != "null") {
-        char* end = nullptr;
-        const double val = std::strtod(it->second.c_str(), &end);
-        if (end == it->second.c_str() || *end != '\0' || !std::isfinite(val) || val <= 0.0) {
-            throw std::runtime_error("invalid checkpoint ppo_lambda metadata: " + it->second);
-        }
-        meta.has_ppo_lambda = true;
-        meta.ppo_lambda = static_cast<float>(val);
+    double ppo_lam = 0.0;
+    parse_opt_d("ppo_lambda", true, meta.has_ppo_lambda, ppo_lam);
+    if (meta.has_ppo_lambda) {
+        meta.ppo_lambda = static_cast<float>(ppo_lam);
     }
+    parse_opt_d("ppo_best_eval_pt10", false, meta.has_ppo_best_eval_pt10, meta.ppo_best_eval_pt10);
     return meta;
 }
 
@@ -437,7 +445,7 @@ void write_checkpoint_from_host(
                 std::move(name),
                 StDtype::F32,
                 spec.shape,
-                std::as_bytes(std::span<const float>(base + spec.offset_elems, spec.numel)),
+                std::as_bytes(std::span<const float>(base + spec.offset_elems, spec.numel))
             }
         );
     };
@@ -461,6 +469,9 @@ void write_checkpoint_from_host(
     md["rng"] = p.meta->has_rng ? ("{\"seed\":" + std::to_string(p.meta->rng_seed) + "}") : "null";
     if (p.meta->has_ppo_lambda) {
         md["ppo_lambda"] = std::format("{:.9g}", static_cast<double>(p.meta->ppo_lambda));
+    }
+    if (p.meta->has_ppo_best_eval_pt10 && std::isfinite(p.meta->ppo_best_eval_pt10)) {
+        md["ppo_best_eval_pt10"] = std::format("{:.12g}", p.meta->ppo_best_eval_pt10);
     }
     if (!p.meta->bc_state_json.empty()) {
         md["bc_state"] = p.meta->bc_state_json;
@@ -554,7 +565,7 @@ void save_checkpoint_v2(
         h_m.data(),
         h_v.data(),
         step,
-        &meta,
+        &meta
     };
     write_checkpoint_from_host(path, payload, save_opt);
 }
@@ -648,19 +659,15 @@ BcStateJson parse_bc_state_json(std::string_view json) {
 }
 
 std::string format_bc_state_json(const BcStateJson& state) {
-    if (state.has_best_val_ce && std::isfinite(state.best_val_ce) && state.best_val_ce > 0.0) {
-        return std::format(
-            R"({{"next_game_cursor":{},"next_decision_offset":{},"best_val_ce":{:.8f},"chunks_done":{}}})",
-            state.next_game_cursor,
-            state.next_decision_offset,
-            state.best_val_ce,
-            state.chunks_done
-        );
-    }
+    const std::string best =
+        (state.has_best_val_ce && std::isfinite(state.best_val_ce) && state.best_val_ce > 0.0)
+        ? std::format(R"(,"best_val_ce":{:.8f})", state.best_val_ce)
+        : std::string{};
     return std::format(
-        R"({{"next_game_cursor":{},"next_decision_offset":{},"chunks_done":{}}})",
+        R"({{"next_game_cursor":{},"next_decision_offset":{}{},"chunks_done":{}}})",
         state.next_game_cursor,
         state.next_decision_offset,
+        best,
         state.chunks_done
     );
 }
@@ -779,16 +786,8 @@ struct AsyncCheckpointWriter::Impl {
             try {
                 cuda_check(cudaEventSynchronize(copy_done_ev), "async ckpt copy sync");
                 const std::uint32_t step = cur.save_opt ? *h_step : cur.meta.opt_step;
-                const HostCkptPayload payload{
-                    &cur.specs,
-                    &cur.cfg,
-                    cur.total_numel,
-                    h_w,
-                    h_m,
-                    h_v,
-                    step,
-                    &cur.meta,
-                };
+                const HostCkptPayload
+                    payload{&cur.specs, &cur.cfg, cur.total_numel, h_w, h_m, h_v, step, &cur.meta};
                 if (!cur.out_path.empty()) {
                     write_checkpoint_from_host(cur.out_path, payload, cur.save_opt);
                 }
@@ -857,7 +856,7 @@ void AsyncCheckpointWriter::enqueue_save(
         params.config(),
         params.total_numel(),
         meta,
-        save_opt,
+        save_opt
     };
     {
         std::scoped_lock lk(impl_->mu);

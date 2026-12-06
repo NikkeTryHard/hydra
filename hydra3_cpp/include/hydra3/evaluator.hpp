@@ -42,6 +42,8 @@ struct EvalResult {
     double ref_ron_per_game = 0.0;
     double cand_tsumo_per_game = 0.0;
     double ref_tsumo_per_game = 0.0;
+    double cand_houjuu_per_game = 0.0;
+    double ref_houjuu_per_game = 0.0;
     double cand_riichi_rate = 0.0;
     double ref_riichi_rate = 0.0;
     double cand_call_rate = 0.0;

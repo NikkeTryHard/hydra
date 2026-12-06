@@ -32,6 +32,7 @@ struct PpoAdvStats {
     double adv_mean = 0.0;
     double adv_std = 0.0;
     double mean_kl_anchor = 0.0;
+    double mean_kl_anchor_abs = 0.0;
     double actor_kept_frac = 1.0;
     double critic_weight_min = 1.0;
     double critic_weight_max = 1.0;
@@ -60,9 +61,9 @@ struct PpoRolloutDiagViews {
     const float* adv = nullptr;
     const std::int32_t* scores4 = nullptr;
     const std::uint8_t* ranks4 = nullptr;
-    double* scratch_doubles = nullptr;  // must hold >= 89 doubles (fits in kAdvScratchDoubles)
+    double* scratch_doubles = nullptr;  // must hold >= 90 doubles (fits in kAdvScratchDoubles)
     const std::uint8_t* step_flags = nullptr;
-    double* h_pinned_scratch = nullptr;  // optional pinned host mirror (>= 89 doubles)
+    double* h_pinned_scratch = nullptr;  // optional pinned host mirror (>= 90 doubles)
     const std::uint8_t* round_id = nullptr;
     const float* actor_weight = nullptr;
 };
@@ -93,6 +94,9 @@ struct PpoRolloutDiagStats {
     // Advantage & anchor-KL drift diagnostics.
     double adv_abs_mean = 0.0;
     double adv_max_abs = 0.0;
+    double adv_min = 0.0;
+    double adv_max = 0.0;
+    double adv_skew = 0.0;
     double adv_frac_pos = 0.0;
     double anchor_kl_abs_mean = 0.0;
     double anchor_kl_max_abs = 0.0;

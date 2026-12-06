@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -40,33 +41,34 @@ __global__ void pack_epoch_summary_kernel(
     const std::uint32_t* __restrict__ d_epoch_nonfinite,
     const std::uint32_t* __restrict__ d_step_t,
     const std::uint64_t* __restrict__ d_epoch_actor_rows,
-    float* __restrict__ out_metrics6,
-    float* __restrict__ out_grad_stats7,
-    float* __restrict__ out_first_mb_kl2,
-    float* __restrict__ out_exact_kl_stats4,
-    float* __restrict__ out_last_sum_sq,
-    std::uint32_t* __restrict__ out_nonfinite,
-    std::uint32_t* __restrict__ out_opt_step,
-    std::uint64_t* __restrict__ out_actor_rows
+    GraphedMinibatchTrainer::EpochSummaryBuf* __restrict__ out
 ) {
+    const auto* src_m = reinterpret_cast<const std::uint32_t*>(d_epoch_metrics6);
+    auto* dst_m = reinterpret_cast<std::uint32_t*>(out->metrics6);
 #pragma unroll
     for (std::size_t i = 0U; i < slot_idx(LossMetricSlot::Count); ++i) {
-        out_metrics6[i] = d_epoch_metrics6[i];
+        dst_m[i] = src_m[i];
     }
 #pragma unroll
     for (std::size_t i = 0U; i < slot_idx(EpochGradStatSlot::Total); ++i) {
-        out_grad_stats7[i] = d_epoch_grad_stats[i];
+        out->grad_stats7[i] = d_epoch_grad_stats[i];
     }
-    out_first_mb_kl2[0] = d_epoch_first_mb[0];
-    out_first_mb_kl2[1] = d_epoch_first_mb[1];
+    out->first_mb_kl2[0] = d_epoch_first_mb[0];
+    out->first_mb_kl2[1] = d_epoch_first_mb[1];
 #pragma unroll
     for (std::size_t i = 0U; i < slot_idx(ExactKlStatSlot::Count); ++i) {
-        out_exact_kl_stats4[i] = d_epoch_exact_kl[i];
+        out->exact_kl_stats4[i] = d_epoch_exact_kl[i];
     }
-    *out_last_sum_sq = *d_sum_sq;
-    *out_nonfinite = *d_epoch_nonfinite;
-    *out_opt_step = *d_step_t;
-    *out_actor_rows = *d_epoch_actor_rows;
+    out->last_sum_sq = *d_sum_sq;
+    out->nonfinite = *d_epoch_nonfinite;
+    out->opt_step = *d_step_t;
+    out->actor_rows = *d_epoch_actor_rows;
+}
+
+float decode_ratio_min_bits(float raw) noexcept {
+    const auto enc = std::bit_cast<std::uint32_t>(raw);
+    return (enc > 0U && enc <= kRatioMinEncBias) ? std::bit_cast<float>(kRatioMinEncBias - enc)
+                                                 : 0.0f;
 }
 
 bool archive_ptrs_equal(
@@ -227,6 +229,10 @@ TrainStepMetrics PolicyTrainer::download_metrics(
         h[slot_idx(L::ValueLoss)],
         h[slot_idx(L::ApproxKl)],
         h[slot_idx(L::ClipFrac)],
+        h[slot_idx(L::ClipHiFrac)],
+        h[slot_idx(L::ClipLoFrac)],
+        h[slot_idx(L::RatioMax)],
+        decode_ratio_min_bits(h[slot_idx(L::RatioMin)]),
     };
 }
 
@@ -819,14 +825,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         optim.d_epoch_nonfinite(),
         optim.d_step_t(),
         d_epoch_actor_rows_,
-        d_epoch_summary_->metrics6,
-        d_epoch_summary_->grad_stats7,
-        d_epoch_summary_->first_mb_kl2,
-        d_epoch_summary_->exact_kl_stats4,
-        &d_epoch_summary_->last_sum_sq,
-        &d_epoch_summary_->nonfinite,
-        &d_epoch_summary_->opt_step,
-        &d_epoch_summary_->actor_rows
+        d_epoch_summary_
     );
     cuda_check(
         cudaMemcpyAsync(
@@ -874,6 +873,11 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         st.entropy = static_cast<double>(s.metrics6[slot_idx(L::Entropy)]) * inv_a;
         st.approx_kl = static_cast<double>(s.metrics6[slot_idx(L::ApproxKl)]) * inv_a;
         st.clip_fraction = static_cast<double>(s.metrics6[slot_idx(L::ClipFrac)]) * inv_a;
+        st.clip_hi_fraction = static_cast<double>(s.metrics6[slot_idx(L::ClipHiFrac)]) * inv_a;
+        st.clip_lo_fraction = static_cast<double>(s.metrics6[slot_idx(L::ClipLoFrac)]) * inv_a;
+        st.ratio_max = static_cast<double>(s.metrics6[slot_idx(L::RatioMax)]);
+        st.ratio_min =
+            static_cast<double>(decode_ratio_min_bits(s.metrics6[slot_idx(L::RatioMin)]));
         st.exact_anchor_kl = static_cast<double>(s.exact_kl_stats4[slot_idx(K::Sum)]) * inv_a;
         st.exact_anchor_kl_gt01 = static_cast<double>(s.exact_kl_stats4[slot_idx(K::Gt01)]) * inv_a;
         st.exact_anchor_kl_gt05 = static_cast<double>(s.exact_kl_stats4[slot_idx(K::Gt05)]) * inv_a;

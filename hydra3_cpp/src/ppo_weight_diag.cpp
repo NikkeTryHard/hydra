@@ -344,7 +344,8 @@ void PpoWeightDiagTracker::report(
     impl_->has_prev_delta = true;
 
     std::print(
-        R"({{"event":"ppo_weight_diag","generation":{},"opt_step":{},"enc_rel_drift":{:.6f},"enc_win_step":{:.6f},"enc_win_cos":{:.6f},"attn_res_rel_drift":{:.6f},"attn_res_win_cos":{:.6f},"scorer_rel_drift":{:.6f},"scorer_win_cos":{:.6f},"score_net_rel_drift":{:.6f},"score_net_win_cos":{:.6f},"score3_w_norm":{:.6f},"critic_rel_drift":{:.6f},"critic_win_cos":{:.6f},"weights_2d_rel_drift":{:.6f},"biases_rel_drift":{:.6f},"norms_rel_drift":{:.6f},"embeddings_rel_drift":{:.6f},"enc_block_max_rel_drift":{:.6f},"enc_block_max_idx":{},"top5_policy_drift":[)",
+        R"({{"event":"ppo_weight_diag","ts_unix":{},"generation":{},"opt_step":{},"enc_rel_drift":{:.6f},"enc_win_step":{:.6f},"enc_win_cos":{:.6f},"attn_res_rel_drift":{:.6f},"attn_res_win_cos":{:.6f},"scorer_rel_drift":{:.6f},"scorer_win_cos":{:.6f},"score_net_rel_drift":{:.6f},"score_net_win_cos":{:.6f},"score3_w_norm":{:.6f},"critic_rel_drift":{:.6f},"critic_win_cos":{:.6f},"weights_2d_rel_drift":{:.6f},"biases_rel_drift":{:.6f},"norms_rel_drift":{:.6f},"embeddings_rel_drift":{:.6f},"enc_block_max_rel_drift":{:.6f},"enc_block_max_idx":{},"top5_policy_drift":[)",
+        unix_epoch_seconds(),
         done_gens,
         opt_step,
         enc.rel_drift,

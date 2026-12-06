@@ -23,8 +23,20 @@ constexpr int kDecAccumCount = 80;
 constexpr int kGameAccumCount = 8;
 constexpr std::size_t kGameDoubleOff = static_cast<std::size_t>(kDecAccumCount);
 constexpr std::size_t kMaxDoubleOff = kGameDoubleOff + static_cast<std::size_t>(kGameAccumCount);
-constexpr std::size_t kDiagScratchUsedDoubles = kMaxDoubleOff + 1U;
+constexpr std::size_t kDiagScratchUsedDoubles = kMaxDoubleOff + 2U;
 static_assert(kDiagScratchUsedDoubles <= kAdvScratchDoubles);
+
+__device__ __forceinline__ std::uint32_t float_to_ordered_u32(float f) {
+    const std::uint32_t u = __float_as_uint(f);
+    return u ^ (((u & 0x80000000U) != 0U) ? 0xFFFFFFFFU : 0x80000000U);
+}
+
+double ordered_u32_to_double(std::uint32_t ord) noexcept {
+    const std::uint32_t raw = ((ord & 0x80000000U) != 0U) ? (ord ^ 0x80000000U) : ~ord;
+    float f = 0.0f;
+    std::memcpy(&f, &raw, sizeof(f));
+    return static_cast<double>(f);
+}
 
 __device__ __forceinline__ float diag_utility_from_rank(
     std::uint8_t rank,
@@ -67,14 +79,12 @@ __global__ void __launch_bounds__(kDiagDecThreads) ppo_rollout_diag_dec_kernel(
     const int d = static_cast<int>(blockIdx.x) * kDiagDecWarps + warp;
 
     __shared__ double sm[kDiagDecWarps][kDecAccumCount];
-    __shared__ float sm_max_adv[kDiagDecWarps];
-    __shared__ float sm_max_kl[kDiagDecWarps];
+    __shared__ std::uint32_t sm_max_u32[kDiagDecWarps][4];
     for (int zi = lane; zi < kDecAccumCount; zi += 32) {
         sm[warp][zi] = 0.0;
     }
-    if (lane == 0) {
-        sm_max_adv[warp] = 0.0f;
-        sm_max_kl[warp] = 0.0f;
+    if (lane < 4) {
+        sm_max_u32[warp][lane] = 0U;
     }
     __syncwarp();
 
@@ -196,8 +206,15 @@ __global__ void __launch_bounds__(kDiagDecThreads) ppo_rollout_diag_dec_kernel(
                     const double da = static_cast<double>(a);
                     sm[warp][18] = static_cast<double>(abs_a);
                     sm[warp][19] = (a > 0.0f) ? 1.0 : 0.0;
-                    if (isfinite(abs_a)) {
-                        sm_max_adv[warp] = abs_a;
+                    if (isfinite(a)) {
+                        sm[warp][74] = da;
+                        sm[warp][75] = da * da;
+                        sm[warp][76] = da * da * da;
+                        sm[warp][77] = 1.0;
+                        const std::uint32_t ord = float_to_ordered_u32(a);
+                        sm_max_u32[warp][0] = __float_as_uint(abs_a);
+                        sm_max_u32[warp][2] = ord;
+                        sm_max_u32[warp][3] = ~ord;
                     }
                     if (actor_weight == nullptr || actor_weight[d] > 0.0f) {
                         sm[warp][71] = da;
@@ -217,7 +234,7 @@ __global__ void __launch_bounds__(kDiagDecThreads) ppo_rollout_diag_dec_kernel(
                     sm[warp][22] = (raw_kl > 0.0f) ? 1.0 : 0.0;
                     sm[warp][29] = 1.0;
                     if (isfinite(abs_kl)) {
-                        sm_max_kl[warp] = abs_kl;
+                        sm_max_u32[warp][1] = __float_as_uint(abs_kl);
                     }
                     if (disc_opp) {
                         sm[warp][34] = static_cast<double>(raw_kl);
@@ -260,18 +277,14 @@ __global__ void __launch_bounds__(kDiagDecThreads) ppo_rollout_diag_dec_kernel(
             atomicAdd(&d_dec_diag[tid], tot);
         }
     }
-    if (tid == 0) {
-        const float blk_adv =
-            fmaxf(fmaxf(sm_max_adv[0], sm_max_adv[1]), fmaxf(sm_max_adv[2], sm_max_adv[3]));
-        const std::uint32_t u_adv = __float_as_uint(blk_adv);
-        if (u_adv > d_max_u32[0]) {
-            atomicMax(&d_max_u32[0], u_adv);
-        }
-        const float blk_kl =
-            fmaxf(fmaxf(sm_max_kl[0], sm_max_kl[1]), fmaxf(sm_max_kl[2], sm_max_kl[3]));
-        const std::uint32_t u_kl = __float_as_uint(blk_kl);
-        if (u_kl > d_max_u32[1]) {
-            atomicMax(&d_max_u32[1], u_kl);
+    if (tid < 4) {
+        const std::uint32_t m01 =
+            (sm_max_u32[0][tid] > sm_max_u32[1][tid]) ? sm_max_u32[0][tid] : sm_max_u32[1][tid];
+        const std::uint32_t m23 =
+            (sm_max_u32[2][tid] > sm_max_u32[3][tid]) ? sm_max_u32[2][tid] : sm_max_u32[3][tid];
+        const std::uint32_t blk_u = (m01 > m23) ? m01 : m23;
+        if (blk_u > d_max_u32[tid]) {
+            atomicMax(&d_max_u32[tid], blk_u);
         }
     }
 }
@@ -480,7 +493,7 @@ PpoRolloutDiagStats launch_collect_ppo_rollout_diag(
         out.anchor_kl_pos_frac = h[22] * inv_kl;
     }
 
-    std::uint32_t max_u32[2]{0U, 0U};
+    std::uint32_t max_u32[4]{0U, 0U, 0U, 0U};
     std::memcpy(max_u32, &h[kMaxDoubleOff], sizeof(max_u32));
     float max_adv = 0.0f;
     float max_kl = 0.0f;
@@ -488,6 +501,22 @@ PpoRolloutDiagStats launch_collect_ppo_rollout_diag(
     std::memcpy(&max_kl, &max_u32[1], sizeof(max_kl));
     out.adv_max_abs = static_cast<double>(max_adv);
     out.anchor_kl_max_abs = static_cast<double>(max_kl);
+    if (max_u32[2] != 0U) {
+        out.adv_max = ordered_u32_to_double(max_u32[2]);
+    }
+    if (max_u32[3] != 0U) {
+        out.adv_min = ordered_u32_to_double(~max_u32[3]);
+    }
+    if (h[77] > 0.0) {
+        const double inv_n = 1.0 / h[77];
+        const double mu = h[74] * inv_n;
+        const double m2 = h[75] * inv_n;
+        const double m3 = h[76] * inv_n;
+        const double var = std::max(0.0, m2 - mu * mu);
+        if (var > 1e-12) {
+            out.adv_skew = (m3 - 3.0 * mu * m2 + 2.0 * mu * mu * mu) / (var * std::sqrt(var));
+        }
+    }
 
     if (h[kGameDoubleOff + 5U] > 0.0) {
         const double inv_s = 1.0 / h[kGameDoubleOff + 5U];

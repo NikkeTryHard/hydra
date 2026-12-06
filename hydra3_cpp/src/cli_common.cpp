@@ -68,6 +68,13 @@ double elapsed_ms(Clock::time_point t0, Clock::time_point t1) noexcept {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
+std::int64_t unix_epoch_seconds() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()
+    )
+        .count();
+}
+
 void fast_shuffle_u32(std::uint32_t* data, std::size_t n, std::uint64_t seed) noexcept {
     if (n <= 1U) {
         return;

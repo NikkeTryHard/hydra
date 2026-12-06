@@ -185,13 +185,10 @@ int collect_ppo_rollouts(
         m.has_league = true;
         m.league_opp = opp_name;
         m.league_delta_pt_10d = lstats.delta_pt_10d;
-        const auto ln1 = static_cast<double>(lstats.placements_first_to_fourth[0]);
-        const auto ln2 = static_cast<double>(lstats.placements_first_to_fourth[1]);
-        const auto ln4 = static_cast<double>(lstats.placements_first_to_fourth[3]);
-        const double ltot =
-            ln1 + ln2 + static_cast<double>(lstats.placements_first_to_fourth[2]) + ln4;
+        const auto& lp = lstats.placements_first_to_fourth;
+        const auto ltot = static_cast<double>(lp[0] + lp[1] + lp[2] + lp[3]);
         m.league_delta_pt_7d =
-            (ltot > 0.0) ? ((90.0 * ln1 + 45.0 * ln2 - 135.0 * ln4) / ltot) : 0.0;
+            (ltot > 0.0) ? ((90.0 * lp[0] + 45.0 * lp[1] - 135.0 * lp[3]) / ltot) : 0.0;
         m.league_mean_rank = lstats.candidate_mean_rank;
         m.league_placements = lstats.placements_first_to_fourth;
         m.league_turns = lstats.turns_executed;
@@ -247,6 +244,10 @@ hydra3::CheckpointMeta make_ppo_ckpt_meta(
     meta.rng_seed = rng_seed;
     meta.has_ppo_lambda = true;
     meta.ppo_lambda = ctx.cur_lambda;
+    if (std::isfinite(ctx.best_eval_pt10) && ctx.best_eval_pt10 > -1e29) {
+        meta.has_ppo_best_eval_pt10 = true;
+        meta.ppo_best_eval_pt10 = ctx.best_eval_pt10;
+    }
     return meta;
 }
 
@@ -415,6 +416,13 @@ void run_ppo_learn_and_chord(
         m.sum_ent += st.entropy * static_cast<double>(st.trainable_decisions);
         m.sum_kl += st.approx_kl * static_cast<double>(st.trainable_decisions);
         m.sum_clip += st.clip_fraction * static_cast<double>(st.trainable_decisions);
+        m.sum_clip_hi += st.clip_hi_fraction * static_cast<double>(st.trainable_decisions);
+        m.sum_clip_lo += st.clip_lo_fraction * static_cast<double>(st.trainable_decisions);
+        if (!critic_only && st.trainable_decisions > 0U && st.ratio_max > 0.0) {
+            m.ratio_max = m.has_ratio_bounds ? std::max(m.ratio_max, st.ratio_max) : st.ratio_max;
+            m.ratio_min = m.has_ratio_bounds ? std::min(m.ratio_min, st.ratio_min) : st.ratio_min;
+            m.has_ratio_bounds = true;
+        }
         if (!critic_only && ctx.arch->gather.anchor_cand_logp != nullptr) {
             m.sum_exact_kl += st.exact_anchor_kl * static_cast<double>(st.trainable_decisions);
             m.sum_exact_kl_gt01 +=
@@ -689,6 +697,26 @@ void run_one_ppo_generation(PpoRunContext& ctx, int gi, std::uint64_t start_gen)
     );
 }
 
+double restore_best_eval_pt10(const PpoOptions& opt, const hydra3::CheckpointMeta& loaded_meta) {
+    double best = -1e30;
+    auto take = [&](const hydra3::CheckpointMeta& m) noexcept {
+        if (m.has_ppo_best_eval_pt10 && std::isfinite(m.ppo_best_eval_pt10)) {
+            best = std::max(best, m.ppo_best_eval_pt10);
+        }
+    };
+    if (!opt.reset_opt) {
+        take(loaded_meta);
+        if (!opt.best_out.empty() && std::filesystem::is_regular_file(opt.best_out)) {
+            try {
+                take(hydra3::read_checkpoint_meta(opt.best_out));
+            } catch (const std::exception& err) {
+                std::println(stderr, "WARN: ignoring unreadable best_out metadata: {}", err.what());
+            }
+        }
+    }
+    return best;
+}
+
 cudaStream_t create_high_priority_stream() {
     int least_pri = 0;
     int greatest_pri = 0;
@@ -850,6 +878,7 @@ int cmd_ppo(const std::vector<std::string>& args) {
         ctx.ckpt_writer = &ckpt_writer;
         ctx.weight_diag = &weight_diag;
         ctx.train_stream = train_stream;
+        ctx.best_eval_pt10 = restore_best_eval_pt10(opt, loaded_meta);
         ctx.total_gens = total_gens;
         ctx.cur_lambda = init_lambda;
 

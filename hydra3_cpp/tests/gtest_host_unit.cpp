@@ -747,9 +747,9 @@ TEST(HostUnit, SlotLayoutExactInvariants) {
     using hydra3::LossMetricSlot;
     using hydra3::slot_idx;
 
-    EXPECT_EQ(slot_idx(LossMetricSlot::Count), 6U);
+    EXPECT_EQ(slot_idx(LossMetricSlot::Count), 10U);
     EXPECT_EQ(slot_idx(ExactKlStatSlot::Count), 4U);
-    EXPECT_EQ(slot_idx(EvalSideStatSlot::Count), 10U);
+    EXPECT_EQ(slot_idx(EvalSideStatSlot::Count), 11U);
     EXPECT_EQ(slot_idx(BcRichMetricSlot::Count), 32U);
     EXPECT_EQ(slot_idx(EpochGradStatSlot::Total), 7U);
 

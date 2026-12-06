@@ -22,8 +22,8 @@ constexpr int kWarpsPerBlock = kWarpThreads / 32;
 constexpr int kHistBins = 128;
 
 // Offsets inside the caller's double[kAdvScratchDoubles] scratch buffer:
-//   [0..9]   double accumulators (sum_u, sum_u2, sum_err2, count_all, sum_adv, sum_adv2,
-//                                 sum_kl, count_actor, sum_traj_w, count_active_traj)
+//   [0..10]  double accumulators (sum_u, sum_u2, sum_err2, count_all, sum_adv, sum_adv2,
+//                                 sum_kl, count_actor, sum_traj_w, count_active_traj, sum_kl_abs)
 //   [16..80] 130 x u32 log-histogram bins (+ 128: count_hl, 129: count_non_hl)
 //   [82]     u32 pair {min_w_bits, max_w_bits}
 //   [83]     u64 kept actor decision counter
@@ -119,6 +119,7 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
     double s_adv = 0.0;
     double s_adv2 = 0.0;
     double s_kl = 0.0;
+    double s_kl_abs = 0.0;
     double s_cnt_act = 0.0;
 
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
@@ -136,11 +137,11 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
                 const bool is_actor = (d_legal_count[d] > 1U);
                 const float v_cur = (d_old_value != nullptr) ? d_old_value[d] : 0.0f;
                 float raw_kl = 0.0f;
-                if (is_actor && kl_coef > 0.0f && d_anchor_logp != nullptr &&
-                    d_old_logp != nullptr) {
+                if (is_actor && d_anchor_logp != nullptr && d_old_logp != nullptr) {
                     raw_kl = fminf(fmaxf(d_old_logp[d] - d_anchor_logp[d], -10.0f), 10.0f);
                 }
-                const float r = (has_next ? 0.0f : u_real) - kl_coef * raw_kl;
+                const float r =
+                    (has_next ? 0.0f : u_real) - ((kl_coef > 0.0f) ? (kl_coef * raw_kl) : 0.0f);
                 const float delta = r + gamma * v_next - v_cur;
                 gae = delta + gamma * gae_lambda * gae;
 
@@ -159,6 +160,7 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
                     s_adv += da;
                     s_adv2 += da * da;
                     s_kl += static_cast<double>(raw_kl);
+                    s_kl_abs += static_cast<double>(fabsf(raw_kl));
                     s_cnt_act += 1.0;
                 }
 
@@ -169,7 +171,7 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
         }
     }
 
-    __shared__ double sm_red[8][8];
+    __shared__ double sm_red[8][9];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
 #pragma unroll
@@ -182,6 +184,7 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
         s_adv2 += __shfl_down_sync(kFullMask, s_adv2, off);
         s_kl += __shfl_down_sync(kFullMask, s_kl, off);
         s_cnt_act += __shfl_down_sync(kFullMask, s_cnt_act, off);
+        s_kl_abs += __shfl_down_sync(kFullMask, s_kl_abs, off);
     }
     if (lane == 0) {
         sm_red[warp][0] = s_u;
@@ -192,16 +195,17 @@ __global__ void __launch_bounds__(256) compute_gae_and_stats_kernel(
         sm_red[warp][5] = s_adv2;
         sm_red[warp][6] = s_kl;
         sm_red[warp][7] = s_cnt_act;
+        sm_red[warp][8] = s_kl_abs;
     }
     __syncthreads();
-    if (warp == 0 && lane < 8) {
+    if (warp == 0 && lane < 9) {
         double tot = 0.0;
 #pragma unroll
         for (int w = 0; w < 8; ++w) {
             tot += sm_red[w][lane];
         }
         if (tot != 0.0) {
-            atomicAdd(&d_stats[lane], tot);
+            atomicAdd(&d_stats[(lane == 8) ? 10 : lane], tot);
         }
     }
 }
@@ -705,7 +709,7 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
 
     std::array<double, kAdvScratchDoubles> h_stack{};
     double* h_buf = (h_pinned_scratch != nullptr) ? h_pinned_scratch : h_stack.data();
-    const std::size_t copy_doubles = (use_easyppo || filter_actor) ? (kMinMaxDoubleOff + 1U) : 8U;
+    const std::size_t copy_doubles = (use_easyppo || filter_actor) ? (kMinMaxDoubleOff + 1U) : 11U;
     cuda_check_v7_rl(
         cudaMemcpyAsync(
             h_buf,
@@ -743,6 +747,7 @@ PpoAdvStats launch_prepare_ppo_advantages_and_weights(
             std::max(0.0, (h_stats[5] / cnt_act) - stats.adv_mean * stats.adv_mean);
         stats.adv_std = std::sqrt(var_a);
         stats.mean_kl_anchor = h_stats[6] / cnt_act;
+        stats.mean_kl_anchor_abs = h_stats[10] / cnt_act;
     }
     if (use_easyppo && h_mm[1] >= h_mm[0]) {
         stats.critic_weight_min = static_cast<double>(h_mm[0]);

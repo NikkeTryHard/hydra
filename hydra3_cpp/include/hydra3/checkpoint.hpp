@@ -26,6 +26,8 @@ struct CheckpointMeta {
     std::uint64_t rng_seed = 0U;
     bool has_ppo_lambda = false;
     float ppo_lambda = 12.0F;
+    bool has_ppo_best_eval_pt10 = false;
+    double ppo_best_eval_pt10 = -1e30;
     std::string bc_state_json;
 };
 
