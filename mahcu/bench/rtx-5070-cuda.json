@@ -1958,6 +1958,96 @@
           "compute_sanitizer": "memcheck g4 6/6 + wave4 4/4 (0 errors), racecheck g4 6/6 + wave4 3/3 (0 hazards)"
         }
       }
+    },
+    "hydra3_v7_24m_fp8_g4_wave51": {
+      "target_gpu": "Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition: sm_120a, 188 SMs, 128 MB L2, 96 GB GDDR7, CUDA 13.0.88)",
+      "local_verification_gpu": "NVIDIA GeForce RTX 5070 (sm_120a, 48 SMs, 48 MB L2, 12 GB GDDR7, CUDA 13.5)",
+      "changes": "Native sm_120a unit-scale MXFP8 TMA FP8 GEMM (mxfp8_gemm_tma_g4_kernel <128,3> and <64,4> replacing all sm89_xmma_gemm calls on G4) + single-pass streaming g1_gate_proj_dw_g4_kernel (gridDim.z=1, 2x float4 __ldg, red.global.v2.f32.add).",
+      "g4_prof_eager_b2048_nsys": {
+        "nvtx_wall_ms_per_mb": 32.71,
+        "dec_per_s": 62619,
+        "delta_vs_wave45_ms_per_mb": -0.96,
+        "gpu_busy_pct": 98.55,
+        "kernel_sum_ms_per_mb": 42.21,
+        "overlap_x": 1.310,
+        "stream_main_ms_per_mb": 31.91,
+        "stream_aux_ms_per_mb": 10.30,
+        "sm89_xmma_gemm_calls": 0
+      },
+      "g4_e2e_bench_rows": {
+        "protocol": "hydra3 bench --v7 --width 512 --depth 8 --heads 8 --ff 1408 --scorer edit --precision fp8 --generations 1 --epochs 1 (CUDA 13.0.88 on live G4)",
+        "2048_2048": {
+          "games": 2048,
+          "mb": 2048,
+          "decisions": 2178598,
+          "nonfinite_skips": 0,
+          "rollout_ms": 11162.01,
+          "learner_ms": 35053.55,
+          "total_ms": 46215.56,
+          "rollout_dec_per_s": 195180,
+          "learner_dec_per_s": 62151,
+          "e2e_dec_per_s": 47140,
+          "train_ws_mib": 7554.04,
+          "delta_vs_wave45_pct": 3.3
+        },
+        "4096_4096": {
+          "games": 4096,
+          "mb": 4096,
+          "decisions": 4361625,
+          "nonfinite_skips": 0,
+          "rollout_ms": 22133.97,
+          "learner_ms": 69382.31,
+          "total_ms": 91516.28,
+          "rollout_dec_per_s": 197056,
+          "learner_dec_per_s": 62864,
+          "e2e_dec_per_s": 47660,
+          "train_ws_mib": 15099.76,
+          "delta_vs_wave45_pct": 2.8
+        }
+      },
+      "rtx5070_non_regression": {
+        "precision": "fp8",
+        "games": 512,
+        "generations": 1,
+        "epochs": 1,
+        "minibatch": 512,
+        "decisions": 547086,
+        "nonfinite_skips": 0,
+        "rollout_ms": 7272.03,
+        "learner_ms": 23528.29,
+        "total_ms": 30800.32,
+        "rollout_dec_per_s": 75232,
+        "learner_dec_per_s": 23252,
+        "e2e_dec_per_s": 17762,
+        "train_ws_mib": 1855.75
+      },
+      "kernel_resource_usage_sm120a_wave51": {
+        "cuda_13_0_g4": {
+          "mxfp8_gemm_tma_g4_kernel_64x4": {"insts": 3, "reg": "147..151", "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_128x3": {"insts": 3, "reg": 161, "stack": 0, "shared_bytes": 1024},
+          "g1_gate_proj_dw_g4_kernel_4": {"reg": 90, "stack": 0, "shared_bytes": 9216},
+          "g1_gate_proj_dw_g4_kernel_8": {"reg": 96, "stack": 0, "shared_bytes": 5120}
+        },
+        "cuda_13_5_local": {
+          "mxfp8_gemm_tma_g4_kernel_64x4": {"insts": 3, "reg": "146..150", "stack": 0, "shared_bytes": 1024},
+          "mxfp8_gemm_tma_g4_kernel_128x3": {"insts": 3, "reg": "160..161", "stack": 0, "shared_bytes": 1024},
+          "g1_gate_proj_dw_g4_kernel_4": {"reg": 96, "stack": 0, "shared_bytes": 9216},
+          "g1_gate_proj_dw_g4_kernel_8": {"reg": 92, "stack": 0, "shared_bytes": 5120}
+        }
+      },
+      "verification_gates": {
+        "local_cuda_13_5": {
+          "test_fast_ctest": "77/77 passed in 3.48s (all 9 *_zero_spill suites STACK:0, hydra3_code_hygiene 193/193)",
+          "warnings": "0 host and CUDA warnings (-Werror)",
+          "engine_parity": "PASS (7 checkpoints, 23 turns)",
+          "compute_sanitizer": "hydra3_gtest_g4_wave5 default & forced-G4 memcheck 4/4 (0 errors) + racecheck 4/4 (0 hazards); hydra3_gtest_g4 memcheck 6/6 (0 errors)"
+        },
+        "live_g4_cuda_13_0": {
+          "zero_spill": "libhydra3_nn.a (7 patterns) and hydra3_gtest_g4_wave5 (2 patterns) STACK:0",
+          "gtest_and_parity": "g4 6/6, g4_wave3 4/4, g4_wave4 4/4, g4_wave5 4/4, v7 6/6, v7_rl 13/13, parity --mode v7 PASS",
+          "compute_sanitizer": "memcheck g4 6/6 + wave5 4/4 (0 errors), racecheck g4 6/6 + wave5 4/4 (0 hazards)"
+        }
+      }
     }
   }
 }

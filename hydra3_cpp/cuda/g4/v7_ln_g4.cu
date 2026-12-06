@@ -139,32 +139,29 @@ __device__ __forceinline__ void compute_dx8(
     LnRowStats st,
     float (&v)[8]
 ) {
-    auto pair = [&](auto o_tag, __nv_bfloat162 x2, __nv_bfloat162 y2, __nv_bfloat162 g2) {
-        constexpr int kO = decltype(o_tag)::value;
-        const float2 xf = __bfloat1622float2(x2), yf = __bfloat1622float2(y2);
-        const float2 gf = __bfloat1622float2(g2);
-        v[kO] = st.rs * (yf.x * gf.x - st.s1 - ((xf.x - st.m) * st.rs) * st.s2);
-        v[kO + 1] = st.rs * (yf.y * gf.y - st.s1 - ((xf.y - st.m) * st.rs) * st.s2);
-    };
-    pair(std::integral_constant<int, 0>{}, x.v0, y.v0, g.v0);
-    pair(std::integral_constant<int, 2>{}, x.v1, y.v1, g.v1);
-    pair(std::integral_constant<int, 4>{}, x.v2, y.v2, g.v2);
-    pair(std::integral_constant<int, 6>{}, x.v3, y.v3, g.v3);
+    const __nv_bfloat162 xv[4]{x.v0, x.v1, x.v2, x.v3};
+    const __nv_bfloat162 yv[4]{y.v0, y.v1, y.v2, y.v3};
+    const __nv_bfloat162 gv[4]{g.v0, g.v1, g.v2, g.v3};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(xv[i]), yf = __bfloat1622float2(yv[i]);
+        const float2 gf = __bfloat1622float2(gv[i]);
+        v[i * 2] = st.rs * (yf.x * gf.x - st.s1 - ((xf.x - st.m) * st.rs) * st.s2);
+        v[i * 2 + 1] = st.rs * (yf.y * gf.y - st.s1 - ((xf.y - st.m) * st.rs) * st.s2);
+    }
 }
 
 __device__ __forceinline__ uint2
 emit_fp8_e4m3_8(const float* h, const Bf16x8& gm, const Bf16x8& bt, NormScale ns, float& lmax) {
     float y[8];
-    auto pair = [&](auto o_tag, __nv_bfloat162 g2, __nv_bfloat162 b2) {
-        constexpr int kO = decltype(o_tag)::value;
-        const float2 gf = __bfloat1622float2(g2), bf = __bfloat1622float2(b2);
-        y[kO] = fmaf((h[kO] - ns.m) * ns.rs, gf.x, bf.x);
-        y[kO + 1] = fmaf((h[kO + 1] - ns.m) * ns.rs, gf.y, bf.y);
-    };
-    pair(std::integral_constant<int, 0>{}, gm.v0, bt.v0);
-    pair(std::integral_constant<int, 2>{}, gm.v1, bt.v1);
-    pair(std::integral_constant<int, 4>{}, gm.v2, bt.v2);
-    pair(std::integral_constant<int, 6>{}, gm.v3, bt.v3);
+    const __nv_bfloat162 gv[4]{gm.v0, gm.v1, gm.v2, gm.v3};
+    const __nv_bfloat162 bv[4]{bt.v0, bt.v1, bt.v2, bt.v3};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 gf = __bfloat1622float2(gv[i]), bf = __bfloat1622float2(bv[i]);
+        y[i * 2] = fmaf((h[i * 2] - ns.m) * ns.rs, gf.x, bf.x);
+        y[i * 2 + 1] = fmaf((h[i * 2 + 1] - ns.m) * ns.rs, gf.y, bf.y);
+    }
     lmax = fmaxf(lmax, max_abs8(y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]));
     return pack_fp8x8_e4m3(ns.inv_s, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
 }
@@ -413,52 +410,73 @@ __global__ __launch_bounds__(128, 8) void add_ln_fwd_bf16_to_fp8_w512_g4_kernel(
     }
 }
 
-// G4-tuned W=512 G1 gate-projection dW (128T = 32x4, 5 CTAs/SM): gridDim.z =
-// heads / 4 (64 acc regs/thread), 256-bit L2-hot x_in, red.global.v2.f32.add.
+// G4-tuned W=512 G1 gate-projection dW (128T, 5 CTAs/SM, single pass, gridDim.z=1):
+// kHeads==8 uses (64,2) with streaming load_bf16x8_stream (0 L2 pollution) and 4 KiB s_red;
+// kHeads==4 uses (32,4) with load_bf16x16_stream and 8 KiB s_red.
+template <int kHeads>
 __global__ __launch_bounds__(128, 5) void g1_gate_proj_dw_g4_kernel(G1GateProjDwG4Params a) {
+    constexpr int kRows = (kHeads == 8) ? 2 : 4, kTxCount = 128 / kRows, kCols = 512 / kTxCount;
     const int tx = static_cast<int>(threadIdx.x), ty = static_cast<int>(threadIdx.y);
-    const int tid = ty * 32 + tx, col = tx * 16, h_base = static_cast<int>(blockIdx.z) * 4;
-    const int row_start = static_cast<int>(blockIdx.y) * 4 + ty;
-    const int row_stride = static_cast<int>(gridDim.y) * 4;
+    const int tid = ty * kTxCount + tx, col = tx * kCols;
+    const int row_start = static_cast<int>(blockIdx.y) * kRows + ty;
+    const int row_stride = static_cast<int>(gridDim.y) * kRows;
 
-    F32x16 acc[4]{};
+    float acc[kHeads][kCols]{};
     for (int r = row_start; r < a.rows; r += row_stride) {
         const auto rs = static_cast<std::size_t>(r);
-        const float* dz_r =
-            a.d_z + rs * static_cast<std::size_t>(a.heads) + static_cast<std::size_t>(h_base);
-        const Bf16x16 xv =
-            load_bf16x16_evict_last(a.x_in + rs * 512U + static_cast<std::size_t>(col));
-        const float z[4] = {__ldg(dz_r), __ldg(dz_r + 1), __ldg(dz_r + 2), __ldg(dz_r + 3)};
-        unroll_k<0, 2>([&](auto ch_tag) {
-            const auto& xh = vec_half<ch_tag.value>(xv);
-            auto accum_p = [&](auto p_tag, __nv_bfloat162 x2) {
-                constexpr int kOff = ch_tag.value * 8 + decltype(p_tag)::value * 2;
-                const float2 xf = __bfloat1622float2(x2);
-                unroll_k<0, 4>([&](auto h_tag) {
-                    constexpr int kH = decltype(h_tag)::value;
-                    acc[kH].v[kOff] = fmaf(z[kH], xf.x, acc[kH].v[kOff]);
-                    acc[kH].v[kOff + 1] = fmaf(z[kH], xf.y, acc[kH].v[kOff + 1]);
-                });
-            };
-            accum_p(std::integral_constant<int, 0>{}, xh.v0);
-            accum_p(std::integral_constant<int, 1>{}, xh.v1);
-            accum_p(std::integral_constant<int, 2>{}, xh.v2);
-            accum_p(std::integral_constant<int, 3>{}, xh.v3);
-        });
+        const float* dz_r = a.d_z + rs * static_cast<std::size_t>(kHeads);
+        const __nv_bfloat16* x_p = a.x_in + rs * 512U + static_cast<std::size_t>(col);
+        float z[kHeads]{}, x[kCols]{};
+        if constexpr (kHeads == 8) {
+            const float4 z0 = __ldg(reinterpret_cast<const float4*>(dz_r));
+            const float4 z1 = __ldg(reinterpret_cast<const float4*>(dz_r + 4));
+            const float tmp[8]{z0.x, z0.y, z0.z, z0.w, z1.x, z1.y, z1.z, z1.w};
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                z[h] = tmp[h];
+            }
+            bf16x8_to_f8(load_bf16x8_stream(x_p), x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+        } else {
+            const Bf16x16 xv = load_bf16x16_stream(x_p);
+            bf16x8_to_f8(xv.lo, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+            bf16x8_to_f8(xv.hi, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]);
+#pragma unroll
+            for (int h = 0; h < kHeads; ++h) {
+                z[h] = __ldg(dz_r + h);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+#pragma unroll
+            for (int j = 0; j < kCols; ++j) {
+                acc[h][j] = fmaf(z[h], x[j], acc[h][j]);
+            }
+        }
     }
 
-    __shared__ float s_red[4U][16U][33U];
-    unroll_k<0, 4>([&](auto h_tag) {
-        constexpr int kH = decltype(h_tag)::value;
-        unroll_k<0, 16>([&](auto j_tag) {
-            s_red[ty][j_tag.value][tx] = acc[kH].v[j_tag.value];
-        });
+    __shared__ float s_red[kRows][512U];
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+#pragma unroll
+        for (int j = 0; j < kCols; ++j) {
+            s_red[ty][col + j] = acc[h][j];
+        }
         __syncthreads();
-        flush_pairs(s_red, tid, a.d_w_gate_f32 + static_cast<std::size_t>(h_base + kH) * 512U);
-        if constexpr (kH + 1 < 4) {
+        float* const dst = a.d_w_gate_f32 + static_cast<std::size_t>(h) * 512U;
+        for (int p = tid; p < 256; p += 128) {
+            const int c = p * 2;
+            float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                v0 += s_red[r][c];
+                v1 += s_red[r][c + 1];
+            }
+            atomic_add_f32x2(dst + c, v0, v1);
+        }
+        if (h + 1 < kHeads) {
             __syncthreads();
         }
-    });
+    }
 }
 
 inline unsigned int g4_row4_blocks(int rows, unsigned int mult) noexcept {
@@ -560,17 +578,21 @@ bool launch_add_ln_fwd_bf16_to_fp8_w512_g4(const AddLnFwdFp8W512G4Params& p, cud
 
 bool launch_g1_gate_proj_dw_g4(const G1GateProjDwG4Params& p, cudaStream_t stream) {
     if (p.width != 512 || (p.heads != 4 && p.heads != 8) || p.d_z == nullptr || p.x_in == nullptr ||
-        p.d_w_gate_f32 == nullptr || !ptr_aligned32(p.x_in)) {
+        p.d_w_gate_f32 == nullptr || !ptr_aligned32(p.x_in) ||
+        (p.heads == 8 && (reinterpret_cast<std::uintptr_t>(p.d_z) & 15U) != 0U)) {
         return false;
     }
     if (p.rows <= 0) {
         return true;
     }
-    const int gz = p.heads / 4;
-    const int splits =
-        std::min((p.rows + 3) / 4, std::max(1, query_device_profile().sm_grid_i(5) / gz));
-    const dim3 grid(1U, static_cast<unsigned int>(splits), static_cast<unsigned int>(gz));
-    g1_gate_proj_dw_g4_kernel<<<grid, dim3(32U, 4U, 1U), 0U, stream>>>(p);
+    const int max_grid = std::max(1, query_device_profile().sm_grid_i(5));
+    if (p.heads == 8) {
+        const dim3 grid(1U, static_cast<unsigned int>(std::min((p.rows + 1) / 2, max_grid)), 1U);
+        g1_gate_proj_dw_g4_kernel<8><<<grid, dim3(64U, 2U, 1U), 0U, stream>>>(p);
+    } else {
+        const dim3 grid(1U, static_cast<unsigned int>(std::min((p.rows + 3) / 4, max_grid)), 1U);
+        g1_gate_proj_dw_g4_kernel<4><<<grid, dim3(32U, 4U, 1U), 0U, stream>>>(p);
+    }
     return true;
 }
 

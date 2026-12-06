@@ -4,6 +4,9 @@
 #include <stdexcept>
 
 #include "detail/cublas_internal.hpp"
+#include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
+#include "hydra3/kernels/g4/mxfp8_gemm_g4.cuh"
 
 namespace hydra3 {
 
@@ -203,6 +206,45 @@ void CublasLtContext::gemm_fp8(
 ) {
     if (key.m <= 0 || key.n <= 0 || key.k <= 0) {
         return;
+    }
+    const bool eligible_g4_dtype = (key.dtype == GemmDtype::FP8_E5M2_E4M3_BF16) ||
+        (key.dtype == GemmDtype::FP8_E4M3_BF16) || (key.dtype == GemmDtype::FP8_E4M3_E4M3);
+    if (query_device_profile().is_g4 && eligible_g4_dtype && !key.trans_a && key.trans_b &&
+        !key.accumulate &&
+        (key.epilogue == GemmEpilogue::Default || key.epilogue == GemmEpilogue::Bias)) {
+        const bool fp8_out = detail::is_fp8_out_dtype(key.dtype);
+        if (fp8_out && scale_d == nullptr) {
+            throw std::invalid_argument("CublasLtContext::gemm_fp8 scale_d pointer is null");
+        }
+        if (key.epilogue == GemmEpilogue::Bias && bias == nullptr) {
+            throw std::invalid_argument("CublasLtContext::gemm_fp8 bias pointer is null");
+        }
+        const kernels::Mxfp8GemmG4Params gp{
+            a,
+            b,
+            scale_a,
+            scale_b,
+            (key.epilogue == GemmEpilogue::Bias) ? static_cast<const __nv_bfloat16*>(bias)
+                                                 : nullptr,
+            d,
+            fp8_out ? scale_d : nullptr,
+            fp8_out ? reinterpret_cast<std::uint32_t*>(amax_d) : nullptr,
+            key.m,
+            key.n,
+            key.k,
+            key.dtype == GemmDtype::FP8_E5M2_E4M3_BF16,
+            fp8_out
+        };
+        if (kernels::mxfp8_gemm_g4_supported(gp)) {
+            if (gp.fp8_out && amax_d != nullptr) {
+                cuda_check(
+                    cudaMemsetAsync(amax_d, 0, sizeof(float), stream),
+                    "mxfp8_gemm_g4 zero amax"
+                );
+            }
+            kernels::launch_mxfp8_gemm_g4(gp, stream);
+            return;
+        }
     }
     detail::CachedPlan& plan = impl_->get_or_prepare(key, stream);
 
