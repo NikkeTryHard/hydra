@@ -131,6 +131,15 @@ struct V71BlockActs {
     __nv_bfloat16* attn_gated_bf16 = nullptr;  // [B*T, W]
     __nv_bfloat16* ln_ff_bf16 = nullptr;  // [B*T, W]
     __nv_bfloat16* ff_act_bf16 = nullptr;  // [B*T, F]
+
+    // Wave 4 G4 Bf16Sr saved encoder intermediates (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* qgkv_bf16 = nullptr;  // [B*T, 4W]
+    __nv_bfloat16* q_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* k_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_raw_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_out_pre_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ff_pre_bf16 = nullptr;  // [B*T, F]
+    __nv_bfloat16* ff_out_pre_bf16 = nullptr;  // [B*T, W]
 };
 
 struct V71TrainWorkspace {
@@ -221,6 +230,9 @@ struct V71TrainWorkspace {
     __nv_bfloat16* bf16_dy_alt = nullptr;  // ping-pong dY BF16 buffer (G4 Bf16Sr only)
     __nv_bfloat16* v_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
     __nv_bfloat16* dy_sub_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* ar_coeff_bf16 = nullptr;  // [2*D + 1, B*T] (G4 Bf16Sr only)
+    __nv_bfloat16* dff_tmp_bf16 = nullptr;  // [B*T, F] (G4 Bf16Sr only)
+    __nv_bfloat16* dx_tmp1_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,

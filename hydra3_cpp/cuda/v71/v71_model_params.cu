@@ -454,15 +454,23 @@ V71ForwardWorkspace::V71ForwardWorkspace(
         const bool is_g4 = hydra3::query_device_profile().is_g4;
         ArenaPlanner bp;
         const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need, 64U);
-        const std::size_t o_vbf = is_g4 ? bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U) : 0U;
+        std::size_t o_vbf = 0U, o_qgkv_bf = 0U, o_qn_bf = 0U, o_kn_bf = 0U, o_act_bf = 0U;
+        if (is_g4) {
+            o_vbf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
+            o_qgkv_bf = bp.reserve<__nv_bfloat16>(bt * 4U * w, 64U);
+            o_qn_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+            o_kn_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+            o_act_bf = bp.reserve<__nv_bfloat16>(bt * std::max(w, f), 64U);
+        }
         bf16_arena.allocate(bp.total_bytes(256U));
         bf16_act_a = bf16_arena.at<__nv_bfloat16>(o_ba);
-        bf16_act_b = nullptr;
-        v_bank_bf16 = is_g4 ? bf16_arena.at<__nv_bfloat16>(o_vbf) : nullptr;
-    } else {
-        bf16_act_a = nullptr;
-        bf16_act_b = nullptr;
-        v_bank_bf16 = nullptr;
+        if (is_g4) {
+            v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);
+            qgkv_bf16 = bf16_arena.at<__nv_bfloat16>(o_qgkv_bf);
+            q_norm_bf16 = bf16_arena.at<__nv_bfloat16>(o_qn_bf);
+            k_norm_bf16 = bf16_arena.at<__nv_bfloat16>(o_kn_bf);
+            act_bf16_out = bf16_arena.at<__nv_bfloat16>(o_act_bf);
+        }
     }
 }
 

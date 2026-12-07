@@ -36,6 +36,15 @@ namespace {
 
 constexpr int kHelperThreads = 256;
 constexpr unsigned int kMaxHelperBlocks = 1024U;
+using Sz = std::size_t;
+
+__device__ __forceinline__ Sz g_tid() noexcept {
+    return static_cast<Sz>(blockIdx.x) * static_cast<Sz>(blockDim.x) + static_cast<Sz>(threadIdx.x);
+}
+
+__device__ __forceinline__ Sz g_stride() noexcept {
+    return static_cast<Sz>(gridDim.x) * static_cast<Sz>(blockDim.x);
+}
 
 __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_bias_f32_kernel(
     float* __restrict__ y,
@@ -43,14 +52,8 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_bias_f32_kernel(
     int rows,
     int cols
 ) {
-    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    const auto cols_sz = static_cast<std::size_t>(cols);
-    for (std::size_t i = tid; i < total; i += stride) {
+    const Sz cols_sz = static_cast<Sz>(cols), total = static_cast<Sz>(rows) * cols_sz;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
         y[i] += bias[i % cols_sz];
     }
 }
@@ -62,29 +65,18 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_roles_f32_kernel(
     int seq_len,
     int width
 ) {
-    const std::size_t sw = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(width);
-    const std::size_t total = static_cast<std::size_t>(batch) * sw;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
+    const Sz sw = static_cast<Sz>(seq_len) * static_cast<Sz>(width);
+    const Sz total = static_cast<Sz>(batch) * sw;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
         stem[i] += roles[i % sw];
     }
 }
 
-__global__ void __launch_bounds__(kHelperThreads, 4) v71_add_inplace_f32_kernel(
-    float* __restrict__ dst,
-    const float* __restrict__ src,
-    std::size_t numel
-) {
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < numel; i += stride) {
+__global__ void __launch_bounds__(
+    kHelperThreads,
+    4
+) v71_add_inplace_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, Sz numel) {
+    for (Sz i = g_tid(), st = g_stride(); i < numel; i += st) {
         dst[i] += src[i];
     }
 }
@@ -97,23 +89,12 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_gather_token_slice_kern
     int count,
     int width
 ) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t cnt_sz = static_cast<std::size_t>(count);
-    const std::size_t total = static_cast<std::size_t>(batch) * cnt_sz * w_sz;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t col = i % w_sz;
-        const std::size_t bt = i / w_sz;
-        const std::size_t b = bt / cnt_sz;
-        const std::size_t t = bt - b * cnt_sz;
-        const std::size_t src_idx =
-            (b * static_cast<std::size_t>(kTokenCount) + static_cast<std::size_t>(start_tok) + t) *
-                w_sz +
-            col;
+    const Sz w_sz = static_cast<Sz>(width), cnt_sz = static_cast<Sz>(count);
+    const Sz total = static_cast<Sz>(batch) * cnt_sz * w_sz;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
+        const Sz col = i % w_sz, bt = i / w_sz, b = bt / cnt_sz, t = bt - b * cnt_sz;
+        const Sz src_idx =
+            (b * static_cast<Sz>(kTokenCount) + static_cast<Sz>(start_tok) + t) * w_sz + col;
         out[i] = enc_h[src_idx];
     }
 }
@@ -124,28 +105,20 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_gather_b3_pair_kernel(
     int batch,
     int width
 ) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t two_w = 2U * w_sz;
-    const std::size_t total = static_cast<std::size_t>(batch) * two_w;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t b = i / two_w;
-        const std::size_t off = i - b * two_w;
-        const std::size_t tok = (off < w_sz) ? static_cast<std::size_t>(kSelfSeatToken)
-                                             : static_cast<std::size_t>(kMatchToken);
-        const std::size_t col = (off < w_sz) ? off : (off - w_sz);
-        b3_in[i] = enc_h[(b * static_cast<std::size_t>(kTokenCount) + tok) * w_sz + col];
+    const Sz w_sz = static_cast<Sz>(width), two_w = 2U * w_sz;
+    const Sz total = static_cast<Sz>(batch) * two_w;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
+        const Sz b = i / two_w, off = i - b * two_w;
+        const Sz tok = static_cast<Sz>((off < w_sz) ? kSelfSeatToken : kMatchToken);
+        const Sz col = (off < w_sz) ? off : (off - w_sz);
+        b3_in[i] = enc_h[(b * static_cast<Sz>(kTokenCount) + tok) * w_sz + col];
     }
 }
 
-[[nodiscard]] unsigned int helper_grid(std::size_t total) noexcept {
-    const std::size_t need = (total + static_cast<std::size_t>(kHelperThreads) - 1U) /
-        static_cast<std::size_t>(kHelperThreads);
-    return static_cast<unsigned int>(std::min<std::size_t>(need, kMaxHelperBlocks));
+[[nodiscard]] unsigned int helper_grid(Sz total) noexcept {
+    const Sz need =
+        (total + static_cast<Sz>(kHelperThreads) - 1U) / static_cast<Sz>(kHelperThreads);
+    return static_cast<unsigned int>(std::min<Sz>(need, kMaxHelperBlocks));
 }
 
 }  // namespace
@@ -162,9 +135,8 @@ void v71_gather_token_slice(
     if (batch <= 0 || count <= 0 || width <= 0) {
         return;
     }
-    const std::size_t total = static_cast<std::size_t>(batch) * static_cast<std::size_t>(count) *
-        static_cast<std::size_t>(width);
-    v71_gather_token_slice_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(
+    const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(count) * static_cast<Sz>(width);
+    v71_gather_token_slice_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
         enc_h,
         out,
         batch,
@@ -178,9 +150,8 @@ void v71_gather_b3_pair(const float* enc_h, float* b3_in, int batch, int width, 
     if (batch <= 0 || width <= 0) {
         return;
     }
-    const std::size_t total =
-        static_cast<std::size_t>(batch) * 2U * static_cast<std::size_t>(width);
-    v71_gather_b3_pair_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(
+    const Sz n = static_cast<Sz>(batch) * 2U * static_cast<Sz>(width);
+    v71_gather_b3_pair_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
         enc_h,
         b3_in,
         batch,
@@ -192,8 +163,8 @@ void v71_add_bias_f32(float* y, const float* bias, int rows, int cols, cudaStrea
     if (rows <= 0 || cols <= 0 || y == nullptr || bias == nullptr) {
         return;
     }
-    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-    v71_add_bias_f32_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(y, bias, rows, cols);
+    const Sz n = static_cast<Sz>(rows) * static_cast<Sz>(cols);
+    v71_add_bias_f32_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(y, bias, rows, cols);
 }
 
 void v71_add_roles_f32(
@@ -207,9 +178,8 @@ void v71_add_roles_f32(
     if (batch <= 0 || seq_len <= 0 || width <= 0 || stem == nullptr || roles == nullptr) {
         return;
     }
-    const std::size_t total = static_cast<std::size_t>(batch) * static_cast<std::size_t>(seq_len) *
-        static_cast<std::size_t>(width);
-    v71_add_roles_f32_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(
+    const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(seq_len) * static_cast<Sz>(width);
+    v71_add_roles_f32_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
         stem,
         roles,
         batch,
@@ -218,7 +188,7 @@ void v71_add_roles_f32(
     );
 }
 
-void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s) {
+void v71_add_inplace_f32(float* dst, const float* src, Sz numel, cudaStream_t s) {
     if (numel == 0U || dst == nullptr || src == nullptr) {
         return;
     }
@@ -232,7 +202,7 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
     const bool can_bf16 = (a.precision == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
         (a.bf16_x != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (can_bf16) {
-        const std::size_t x_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.k);
+        const Sz x_elems = static_cast<Sz>(a.m) * static_cast<Sz>(a.k);
         kernels::launch_v71_cast_f32_to_bf16(a.x_f32, a.bf16_x, x_elems, false, 0ULL, 0U, s);
         const GemmKey key{
             a.m,
@@ -294,16 +264,15 @@ void V71PolicyRunner::forward(
     const PrecisionMode prec = params.precision();
     const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
     const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
-    const int B = in.batch;
-    const int BT = B * kTokenCount;
-    const int W = cfg.width;
-    const int H = cfg.heads;
-    const int HD = cfg.head_dim();
-    const int F = cfg.ff;
-    const int Q_ar = cfg.attnres_queries();
+    const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
+    const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
     const bool g4_w3 = g4_bf16 && ((W % 8) == 0) && ((F % 8) == 0) && (ws.v_bank_bf16 != nullptr);
+    const bool g4_w4 = g4_w3 && (HD == 64) && (ws.qgkv_bf16 != nullptr);
     const auto w_sz = static_cast<std::size_t>(W);
     const std::size_t bt_w = static_cast<std::size_t>(BT) * w_sz;
+    auto pw = [&](int id) noexcept {
+        return params.f32_ptr(id);
+    };
 
     auto lin_impl = [&](bool precast,
                         PrecisionMode mode,
@@ -314,6 +283,7 @@ void V71PolicyRunner::forward(
                         int w_id,
                         int b_id,
                         float* y) {
+        const bool is_bf = (mode == PrecisionMode::Bf16Sr);
         const detail::V71LinearFwdArgs args{
             &cublas_,
             mode,
@@ -321,11 +291,11 @@ void V71PolicyRunner::forward(
             n,
             k,
             x,
-            params.f32_ptr(w_id),
-            (mode == PrecisionMode::Bf16Sr) ? params.bf16_ptr(w_id) : nullptr,
-            (b_id >= 0) ? params.f32_ptr(b_id) : nullptr,
+            pw(w_id),
+            is_bf ? params.bf16_ptr(w_id) : nullptr,
+            (b_id >= 0) ? pw(b_id) : nullptr,
             y,
-            (mode == PrecisionMode::Bf16Sr) ? ws.bf16_act_a : nullptr,
+            is_bf ? ws.bf16_act_a : nullptr,
             false
         };
         if (precast) {
@@ -341,6 +311,12 @@ void V71PolicyRunner::forward(
     auto lin_pre = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
         lin_impl(g4_bf16, prec, m, n, k, x, w_id, b_id, y);
     };
+    auto lin_pre_bf16_out =
+        [&](int m, int n, int k, const __nv_bfloat16* x_bf, int w_id, __nv_bfloat16* y_bf) {
+            constexpr auto kDef = GemmEpilogue::Default;
+            const auto* wb = params.bf16_ptr(w_id);
+            cublas_.linear_bf16(m, n, k, x_bf, wb, nullptr, y_bf, kDef, nullptr, stream);
+        };
     auto f32_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
         lin(PrecisionMode::Fp32, m, n, k, x, w_id, b_id, y);
     };
@@ -348,7 +324,7 @@ void V71PolicyRunner::forward(
         lin(head_prec, m, n, k, x, w_id, b_id, y);
     };
     auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd, bool fuse = false) {
-        const float* g = (g_id >= 0) ? params.f32_ptr(g_id) : nullptr;
+        const float* g = (g_id >= 0) ? pw(g_id) : nullptr;
         if (fuse && g4_bf16) {
             kernels::launch_v71_rmsnorm_fwd_bf16_g4(
                 {rows, W, cfg.rms_eps, false},
@@ -360,7 +336,7 @@ void V71PolicyRunner::forward(
         }
     };
     auto gelu = [&](int rows, int cols, const float* x, int b_id, float* y, bool fuse = false) {
-        const float* b = (b_id >= 0) ? params.f32_ptr(b_id) : nullptr;
+        const float* b = (b_id >= 0) ? pw(b_id) : nullptr;
         if (fuse && g4_bf16) {
             kernels::launch_v71_gelu_erff_fwd_bf16_g4(
                 {rows, cols, b != nullptr},
@@ -375,38 +351,35 @@ void V71PolicyRunner::forward(
             );
         }
     };
-    const float* ar_q = params.f32_ptr(ids.attnres_q);
+    const float* ar_q = pw(ids.attnres_q);
     auto attnres_rms = [&](int s_idx, int g_id, float* ln_f32, bool is_final) {
         const auto su = static_cast<std::size_t>(s_idx);
+        const kernels::SublayerAttnResConfig ac{BT, W, s_idx + 1, Q_ar, cfg.rms_eps};
         if (g4_w3) {
-            kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(
-                {BT, W, s_idx + 1, Q_ar, cfg.rms_eps},
-                {ws.v_bank_bf16,
-                 ar_q + su * w_sz,
-                 params.f32_ptr(g_id),
-                 nullptr,
-                 is_final ? ln_f32 : nullptr,
-                 is_final ? nullptr : ws.bf16_act_a,
-                 nullptr,
-                 nullptr,
-                 nullptr},
-                stream
-            );
+            const kernels::AttnResRmsNormBf16G4FwdViews v{
+                ws.v_bank_bf16,
+                ar_q + su * w_sz,
+                pw(g_id),
+                nullptr,
+                is_final ? ln_f32 : nullptr,
+                is_final ? nullptr : ws.bf16_act_a
+            };
+            kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
         } else {
             kernels::launch_v71_sublayer_attnres_fwd(
-                {BT, W, s_idx + 1, Q_ar, cfg.rms_eps},
+                ac,
                 {ws.v_bank, ar_q + su * w_sz, ws.sub_out, nullptr, nullptr},
                 stream
             );
             rms(BT, ws.sub_out, g_id, ln_f32, ws.rstd_tmp, !is_final);
         }
     };
-    auto post_norm = [&](const float* x, int g_id, int bank_idx) {
+    auto post_norm = [&](const float* x, const __nv_bfloat16* x_bf, int g_id, int bank_idx) {
         const std::size_t off = static_cast<std::size_t>(bank_idx) * bt_w;
         if (g4_w3) {
             kernels::launch_v71_rmsnorm_fwd_bf16_g4(
                 {BT, W, cfg.rms_eps, false},
-                {x, params.f32_ptr(g_id), nullptr, ws.v_bank_bf16 + off, nullptr},
+                {x, pw(g_id), nullptr, ws.v_bank_bf16 + off, nullptr, x_bf},
                 stream
             );
         } else {
@@ -416,59 +389,95 @@ void V71PolicyRunner::forward(
 
     // 1. Stem: linear + roles + stem RMSNorm -> v_bank[0] (or v_bank_bf16[0]).
     lin(prec, BT, W, cfg.token_width, in.tokens_f32, ids.feat_w, ids.feat_b, ws.sub_out);
-    detail::v71_add_roles_f32(ws.sub_out, params.f32_ptr(ids.roles), B, kTokenCount, W, stream);
-    post_norm(ws.sub_out, ids.stem_norm, 0);
+    detail::v71_add_roles_f32(ws.sub_out, pw(ids.roles), B, kTokenCount, W, stream);
+    post_norm(ws.sub_out, nullptr, ids.stem_norm, 0);
 
     // 2. Depth blocks: Full 16-sublayer AttnRes + Peri-LN + Post-Norm G1 + QK-RMSNorm + erff FFN.
+    const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
+    const kernels::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
     for (int l = 0; l < cfg.depth; ++l) {
         const auto& b_ids = ids.blocks[static_cast<std::size_t>(l)];
-        const int s_attn = 2 * l;
-        const int s_ff = 2 * l + 1;
+        const int s_attn = 2 * l, s_ff = 2 * l + 1;
 
         attnres_rms(s_attn, b_ids.norm_attn, ws.x_norm, false);
-        lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
-        kernels::launch_v71_qk_rmsnorm_fwd(
-            {BT, H, HD, 4 * W, cfg.rms_eps},
-            {ws.qgkv,
-             params.f32_ptr(b_ids.q_norm),
-             params.f32_ptr(b_ids.k_norm),
-             ws.q_norm,
-             ws.k_norm,
-             ws.q_rstd,
-             ws.k_rstd},
-            stream
-        );
-        if (g4_bf16) {
-            const bool precast_attn = (HD == 64);
-            const bool zero_f32 = g4_w3 && precast_attn;
-            kernels::launch_v71_attn_g1_fwd_tc_g4(
-                {B, kTokenCount, H, HD, false},
-                {ws.q_norm,
-                 ws.k_norm,
-                 ws.qgkv,
-                 zero_f32 ? nullptr : ws.attn_gated,
-                 precast_attn ? ws.bf16_act_a : nullptr,
-                 nullptr,
-                 nullptr,
-                 nullptr},
-                stream
-            );
-            lin_impl(precast_attn, prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+        if (g4_w4) {
+            lin_pre_bf16_out(BT, 4 * W, W, ws.bf16_act_a, b_ids.qgkv_w, ws.qgkv_bf16);
+            const kernels::QkRmsNormBf16G4FwdViews qv{
+                ws.qgkv_bf16,
+                pw(b_ids.q_norm),
+                pw(b_ids.k_norm),
+                ws.q_norm_bf16,
+                ws.k_norm_bf16
+            };
+            kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
+            kernels::AttnG1TcG4FwdViews av{};
+            av.out_gated_bf16 = ws.bf16_act_a;
+            av.q_norm_bf16 = ws.q_norm_bf16;
+            av.k_norm_bf16 = ws.k_norm_bf16;
+            av.qgkv_bf16 = ws.qgkv_bf16;
+            kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            lin_pre_bf16_out(BT, W, W, ws.bf16_act_a, b_ids.attn_out_w, ws.act_bf16_out);
+            post_norm(nullptr, ws.act_bf16_out, b_ids.post_attn_norm, s_attn + 1);
         } else {
-            kernels::launch_v71_attn_g1_fwd(
-                {B, kTokenCount, H, HD, false},
-                {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated, nullptr, nullptr, nullptr},
-                stream
-            );
-            lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+            lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
+            const kernels::QkRmsNormFwdViews qv{
+                ws.qgkv,
+                pw(b_ids.q_norm),
+                pw(b_ids.k_norm),
+                ws.q_norm,
+                ws.k_norm,
+                ws.q_rstd,
+                ws.k_rstd
+            };
+            kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
+            if (g4_bf16) {
+                const bool precast_attn = (HD == 64), zero_f32 = g4_w3 && precast_attn;
+                const kernels::AttnG1TcG4FwdViews av{
+                    ws.q_norm,
+                    ws.k_norm,
+                    ws.qgkv,
+                    zero_f32 ? nullptr : ws.attn_gated,
+                    precast_attn ? ws.bf16_act_a : nullptr
+                };
+                kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+                lin_impl(
+                    precast_attn,
+                    prec,
+                    BT,
+                    W,
+                    W,
+                    ws.attn_gated,
+                    b_ids.attn_out_w,
+                    -1,
+                    ws.sub_out
+                );
+            } else {
+                kernels::launch_v71_attn_g1_fwd(
+                    acfg,
+                    {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated},
+                    stream
+                );
+                lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+            }
+            post_norm(ws.sub_out, nullptr, b_ids.post_attn_norm, s_attn + 1);
         }
-        post_norm(ws.sub_out, b_ids.post_attn_norm, s_attn + 1);
 
         attnres_rms(s_ff, b_ids.norm_ff, ws.x_norm, false);
-        lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
-        gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);
-        lin_pre(BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
-        post_norm(ws.sub_out, b_ids.post_ff_norm, s_ff + 1);
+        if (g4_w4) {
+            lin_pre_bf16_out(BT, F, W, ws.bf16_act_a, b_ids.ff0_w, ws.act_bf16_out);
+            kernels::GeluBf16G4Views gv{};
+            gv.bias = pw(b_ids.ff0_b);
+            gv.y_bf16_out = ws.bf16_act_a;
+            gv.x_bf16_in = ws.act_bf16_out;
+            kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT, F, true}, gv, stream);
+            lin_pre_bf16_out(BT, W, F, ws.bf16_act_a, b_ids.ff2_w, ws.act_bf16_out);
+            post_norm(nullptr, ws.act_bf16_out, b_ids.post_ff_norm, s_ff + 1);
+        } else {
+            lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
+            gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);
+            lin_pre(BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
+            post_norm(ws.sub_out, nullptr, b_ids.post_ff_norm, s_ff + 1);
+        }
     }
 
     // 3. Final encoder AttnRes + final RMSNorm.
@@ -534,15 +543,8 @@ void V71PolicyRunner::forward(
         );
         hd_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
         if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-            hd_lin(
-                B,
-                W,
-                cfg.priv_feat_dim,
-                in.priv_feats_f32,
-                ids.priv_proj_w,
-                -1,
-                ws.priv_proj_out
-            );
+            const int pd = cfg.priv_feat_dim;
+            hd_lin(B, W, pd, in.priv_feats_f32, ids.priv_proj_w, -1, ws.priv_proj_out);
             detail::v71_add_inplace_f32(
                 ws.critic_h0,
                 ws.priv_proj_out,
@@ -555,44 +557,20 @@ void V71PolicyRunner::forward(
         hd_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
         kernels::launch_v71_simbav2_fwd(
             {B, W, cfg.rms_eps},
-            {ws.critic_h0, ws.critic_res, params.f32_ptr(ids.simba_alpha), ws.critic_out, nullptr},
+            {ws.critic_h0, ws.critic_res, pw(ids.simba_alpha), ws.critic_out, nullptr},
             stream
         );
+        const int c4 = cfg.critic_classes, hb = cfg.hl_gauss_bins;
         if (out.value_4c_out != nullptr) {
-            f32_lin(
-                B,
-                cfg.critic_classes,
-                W,
-                ws.critic_out,
-                ids.critic_4c_w,
-                ids.critic_4c_b,
-                out.value_4c_out
-            );
+            f32_lin(B, c4, W, ws.critic_out, ids.critic_4c_w, ids.critic_4c_b, out.value_4c_out);
             if (cfg.is_priv_critic) {
-                f32_lin(
-                    B,
-                    cfg.critic_classes,
-                    W,
-                    ws.critic_out,
-                    ids.priv_delta_w,
-                    -1,
-                    ws.priv_proj_out
-                );
-                const auto v4_n =
-                    static_cast<std::size_t>(B) * static_cast<std::size_t>(cfg.critic_classes);
+                f32_lin(B, c4, W, ws.critic_out, ids.priv_delta_w, -1, ws.priv_proj_out);
+                const auto v4_n = static_cast<std::size_t>(B) * static_cast<std::size_t>(c4);
                 detail::v71_add_inplace_f32(out.value_4c_out, ws.priv_proj_out, v4_n, stream);
             }
         }
         if (out.value_hl_out != nullptr) {
-            f32_lin(
-                B,
-                cfg.hl_gauss_bins,
-                W,
-                ws.critic_out,
-                ids.critic_hl_w,
-                ids.critic_hl_b,
-                out.value_hl_out
-            );
+            f32_lin(B, hb, W, ws.critic_out, ids.critic_hl_w, ids.critic_hl_b, out.value_hl_out);
         }
     }
 }

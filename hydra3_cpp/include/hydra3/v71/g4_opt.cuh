@@ -29,6 +29,11 @@ struct AttnG1TcG4FwdViews {
     float* lse_out = nullptr;  // optional [B, H, 39]
     float* attn_raw_out = nullptr;  // optional [B, 39, W]
     float* g1_head_stats = nullptr;  // optional [H * 4]
+    // Wave 4 optional BF16 inputs/outputs (halves HBM bandwidth on G4):
+    const __nv_bfloat16* q_norm_bf16 = nullptr;
+    const __nv_bfloat16* k_norm_bf16 = nullptr;
+    const __nv_bfloat16* qgkv_bf16 = nullptr;
+    __nv_bfloat16* attn_raw_bf16_out = nullptr;
 };
 
 struct AttnG1TcG4BwdViews {
@@ -41,6 +46,13 @@ struct AttnG1TcG4BwdViews {
     float* dq_norm = nullptr;  // [B, 39, W]
     float* dk_norm = nullptr;  // [B, 39, W]
     float* dqgkv = nullptr;  // [B, 39, 4W] (writes G and V slices)
+    // Wave 4 optional BF16 inputs and direct G/V BF16 output:
+    const __nv_bfloat16* q_norm_bf16 = nullptr;
+    const __nv_bfloat16* k_norm_bf16 = nullptr;
+    const __nv_bfloat16* qgkv_bf16 = nullptr;
+    const __nv_bfloat16* attn_raw_bf16 = nullptr;
+    const __nv_bfloat16* d_out_gated_bf16 = nullptr;
+    __nv_bfloat16* dqgkv_gv_bf16_out = nullptr;  // writes G [W..2W) & V [3W..4W)
 };
 
 // BF16 Tensor Core (mma.sync.m16n8k16) FlashAttention G1 with exact FP32 softmax & accumulation.
@@ -64,6 +76,7 @@ struct RmsNormBf16G4FwdViews {
     float* y_f32_out = nullptr;
     __nv_bfloat16* y_bf16_out = nullptr;  // optional fused BF16 cast output
     float* rstd_out = nullptr;  // optional [rows]
+    const __nv_bfloat16* x_bf16_in = nullptr;  // Wave 4 optional BF16 input
 };
 
 struct RmsNormBf16G4BwdViews {
@@ -85,6 +98,10 @@ struct GeluBf16G4Views {
     float* pre_out = nullptr;  // fwd optional post-bias pre-gelu cache
     const float* dy = nullptr;  // bwd upstream grad
     float* dbias = nullptr;  // bwd optional bias grad
+    // Wave 4 optional BF16 inputs/cache:
+    const __nv_bfloat16* x_bf16_in = nullptr;
+    __nv_bfloat16* pre_bf16_out = nullptr;
+    const __nv_bfloat16* dy_bf16 = nullptr;
 };
 
 void launch_v71_rmsnorm_fwd_bf16_g4(
@@ -142,6 +159,19 @@ struct AttnResPullPostNormBf16G4BwdViews {
     float* dx_f32_out = nullptr;  // optional [rows, width]
     __nv_bfloat16* dx_bf16_out = nullptr;  // optional [rows, width]
     float* dgamma_post = nullptr;  // optional [width]
+    // Wave 4 zero-atomic coeff output [n_dq, rows] & BF16 post_x input:
+    const __nv_bfloat16* post_x_bf16_in = nullptr;
+    __nv_bfloat16* coeff_bf16_out = nullptr;
+};
+
+struct QkRmsNormBf16G4FwdViews {
+    const __nv_bfloat16* qgkv_bf16 = nullptr;  // [rows, 4W]
+    const float* q_gamma = nullptr;  // [W]
+    const float* k_gamma = nullptr;  // [W]
+    __nv_bfloat16* q_norm_bf16 = nullptr;  // [rows, W]
+    __nv_bfloat16* k_norm_bf16 = nullptr;  // [rows, W]
+    float* q_rstd = nullptr;  // optional [rows, H]
+    float* k_rstd = nullptr;  // optional [rows, H]
 };
 
 struct QkRmsNormBf16G4BwdViews {
@@ -157,6 +187,7 @@ struct QkRmsNormBf16G4BwdViews {
     __nv_bfloat16* dqgkv_bf16_out = nullptr;  // optional [rows, 4W]
     float* dq_gamma = nullptr;  // optional [W]
     float* dk_gamma = nullptr;  // optional [W]
+    const __nv_bfloat16* qgkv_bf16 = nullptr;  // Wave 4 optional BF16 qgkv input
 };
 
 void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
@@ -168,6 +199,12 @@ void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
 void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
     const SublayerAttnResConfig& cfg,
     const AttnResPullPostNormBf16G4BwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_qk_rmsnorm_fwd_bf16_g4(
+    const QkRmsNormConfig& cfg,
+    const QkRmsNormBf16G4FwdViews& v,
     cudaStream_t s
 );
 

@@ -210,7 +210,9 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
         const float w_old = v.param_f32[i];
         float w_new = w_old;
         if (do_wd) {
-            if (cfg.weight_decay > 0.0F) {
+            // Cautious Weight Decay (CWD, arXiv:2510.12402): apply decoupled WD only when
+            // aligned with the update direction (also halts zero-grad head decay during BC).
+            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (upd * w_old > 0.0F))) {
                 w_new -= lr * cfg.weight_decay * w_old;
             }
             if (v.anchor_f32 != nullptr && cfg.anchor_wd > 0.0F) {

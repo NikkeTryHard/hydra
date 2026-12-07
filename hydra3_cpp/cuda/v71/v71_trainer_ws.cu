@@ -330,20 +330,20 @@ V71TrainWorkspace::V71TrainWorkspace(
         const std::size_t o_bb = bp.reserve<__nv_bfloat16>(need_b, 64U);
 
         struct BlkBfOffs {
-            std::size_t ln_a = 0U;
-            std::size_t agat = 0U;
-            std::size_t ln_f = 0U;
-            std::size_t ff_act = 0U;
+            std::size_t ln_a = 0U, agat = 0U, ln_f = 0U, ff_act = 0U;
+            std::size_t qgkv = 0U, qn = 0U, kn = 0U, araw = 0U, aout = 0U, ff_pre = 0U, ff_out = 0U;
         };
 
-        std::size_t o_dy_alt = 0U;
-        std::size_t o_vbf = 0U;
-        std::size_t o_dybf = 0U;
+        std::size_t o_dy_alt = 0U, o_vbf = 0U, o_dybf = 0U;
+        std::size_t o_arc = 0U, o_dff_bf = 0U, o_dx1_bf = 0U;
         std::vector<BlkBfOffs> bbf_offs;
         if (is_g4) {
             o_dy_alt = bp.reserve<__nv_bfloat16>(need_a, 64U);
             o_vbf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
             o_dybf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
+            o_arc = bp.reserve<__nv_bfloat16>(q_ar * bt, 64U);
+            o_dff_bf = bp.reserve<__nv_bfloat16>(bt * f, 64U);
+            o_dx1_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
             bbf_offs.resize(d);
             for (std::size_t l = 0U; l < d; ++l) {
                 auto& bfo = bbf_offs[l];
@@ -351,6 +351,13 @@ V71TrainWorkspace::V71TrainWorkspace(
                 bfo.agat = bp.reserve<__nv_bfloat16>(bt * w, 64U);
                 bfo.ln_f = bp.reserve<__nv_bfloat16>(bt * w, 64U);
                 bfo.ff_act = bp.reserve<__nv_bfloat16>(bt * f, 64U);
+                bfo.qgkv = bp.reserve<__nv_bfloat16>(bt * 4U * w, 64U);
+                bfo.qn = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.kn = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.araw = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.aout = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.ff_pre = bp.reserve<__nv_bfloat16>(bt * f, 64U);
+                bfo.ff_out = bp.reserve<__nv_bfloat16>(bt * w, 64U);
             }
         }
         bf16_arena.allocate(bp.total_bytes(256U));
@@ -360,6 +367,9 @@ V71TrainWorkspace::V71TrainWorkspace(
             bf16_dy_alt = bf16_arena.at<__nv_bfloat16>(o_dy_alt);
             v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);
             dy_sub_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_dybf);
+            ar_coeff_bf16 = bf16_arena.at<__nv_bfloat16>(o_arc);
+            dff_tmp_bf16 = bf16_arena.at<__nv_bfloat16>(o_dff_bf);
+            dx_tmp1_bf16 = bf16_arena.at<__nv_bfloat16>(o_dx1_bf);
             for (std::size_t l = 0U; l < d; ++l) {
                 const auto& bfo = bbf_offs[l];
                 auto& ba = blocks[l];
@@ -367,6 +377,13 @@ V71TrainWorkspace::V71TrainWorkspace(
                 ba.attn_gated_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.agat);
                 ba.ln_ff_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ln_f);
                 ba.ff_act_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_act);
+                ba.qgkv_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.qgkv);
+                ba.q_norm_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.qn);
+                ba.k_norm_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.kn);
+                ba.attn_raw_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.araw);
+                ba.attn_out_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.aout);
+                ba.ff_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_pre);
+                ba.ff_out_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_out);
             }
         }
     } else {
