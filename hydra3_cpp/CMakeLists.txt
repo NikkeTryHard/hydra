@@ -146,10 +146,12 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_rl_loss.cu
     cuda/v71/v71_rollout.cu
     cuda/v71/v71_league_rollout.cu
+    cuda/v71/v71_vrpo_qboost.cu
+    cuda/v71/v71_pikl_rerank.cu
 )
 target_include_directories(hydra3_v71_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_kernels PUBLIC cxx_std_20)
-target_link_libraries(hydra3_v71_kernels PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+target_link_libraries(hydra3_v71_kernels PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_v71_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_v71_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -264,6 +266,8 @@ add_executable(hydra3
     src/bc_eval_v71.cpp
     src/ppo_league.cpp
     src/ppo_league_pfsp.cpp
+    src/ppo_exploiters.cpp
+    src/ppo_exploiters_psro.cpp
     src/ppo_diag.cpp
     src/ppo_weight_diag.cpp
     src/cli_ppo.cpp
@@ -424,6 +428,27 @@ add_test(NAME hydra3_gtest_v71_rl
     COMMAND hydra3_gtest_v71_rl --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_rl PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 18)
+
+add_executable(hydra3_gtest_v71_phase5
+    tests/gtest_v71_phase5.cu
+    tests/gtest_v71_phase5_oorasu.cu
+    src/ppo_league_pfsp.cpp
+    src/ppo_exploiters.cpp
+    src/ppo_exploiters_psro.cpp
+)
+target_link_libraries(hydra3_gtest_v71_phase5 PRIVATE hydra3_v71_kernels hydra3_nn mahcu_cuda GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_phase5 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_phase5 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_phase5 PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+add_test(NAME hydra3_gtest_v71_phase5
+    COMMAND hydra3_gtest_v71_phase5 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_phase5 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
 
 add_executable(hydra3_gradcheck_v71 tests/test_gradcheck_v71.cu)
 target_link_libraries(hydra3_gradcheck_v71 PRIVATE hydra3_nn)
@@ -652,6 +677,17 @@ add_test(NAME hydra3_v71_rl_zero_spill
         v71_token_unpack_64_kernel
 )
 set_tests_properties(hydra3_v71_rl_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_phase5_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase5>
+        v71_vrpo_expected_sarsa_adv_kernel
+        v71_vrpo_q_head_fwd_kernel
+        v71_vrpo_q_head_bwd_kernel
+        v71_vrpo_recompute_v_exp_kernel
+        v71_pikl_rerank_kernel
+        v71_all_last_pmcpa_kernel
+)
+set_tests_properties(hydra3_v71_phase5_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
 add_test(NAME hydra3_nn_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
@@ -903,6 +939,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
         hydra3_gtest_v71_rl
+        hydra3_gtest_v71_phase5
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -938,6 +975,7 @@ add_custom_target(check-all
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
         hydra3_gtest_v71_rl
+        hydra3_gtest_v71_phase5
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
