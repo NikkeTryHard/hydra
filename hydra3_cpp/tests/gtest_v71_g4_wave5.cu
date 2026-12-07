@@ -445,6 +445,56 @@ TEST(V71G4Wave5Test, FullModelWave5B8GraphReplayParity) {
             << "r=" << r << " max=" << cw.mx;
     }
     EXPECT_TRUE(runner.graph_replays() == 2U && runner.eager_fallbacks() <= 1U);
+
+    // P1-2 regression: decaying label_smoothing must hit cached graph with ZERO thrashing
+    // while updating d_logits / parameter gradients via device scalar d_label_smoothing!
+    const std::uint64_t fb0 = runner.eager_fallbacks();
+    Vf g_ls_hi, g_ls_lo;
+    for (const float ls : {0.15F, 0.10F, 0.05F, 0.005F}) {
+        env.upload(0x715D02ULL);
+        auto ga = env.args(params, pg);
+        ga.label_smoothing = ls;
+        runner.run_microbatch(ga, env.s);
+        if (ls > 0.12F) {
+            g_ls_hi = d2h(pg.op.grad_base(), np, env.s);
+        } else if (ls < 0.01F) {
+            g_ls_lo = d2h(pg.op.grad_base(), np, env.s);
+        }
+    }
+    EXPECT_EQ(runner.graph_replays(), 6U);
+    EXPECT_EQ(runner.eager_fallbacks(), fb0);
+    EXPECT_GT(cmp_vec(g_ls_hi, g_ls_lo).mx, 1.0e-5F);
+
+    // P1-3 regression: reset_scorer_zeroed() clears poisoned NaN tail rows without evicting graphs.
+    const std::uint16_t kNanBf16 = 0x7FC0U;
+    std::vector<std::uint16_t> nan_tail(sz(kMc8 - kAc8) * 6U * 512U, kNanBf16);
+    if (pg.w.edit_in_bf16 != nullptr) {
+        cuda_check(
+            cudaMemcpyAsync(
+                pg.w.edit_in_bf16 + sz(kAc8) * 6U * 512U,
+                nan_tail.data(),
+                nan_tail.size() * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice,
+                env.s
+            ),
+            "poison nan tail"
+        );
+    }
+    runner.reset_scorer_zeroed();
+    env.upload(0x715D02ULL);
+    runner.run_microbatch(env.args(params, pg), env.s);
+    EXPECT_EQ(runner.graph_replays(), 7U);
+    EXPECT_EQ(runner.eager_fallbacks(), fb0);
+    const Vf after_rec = d2h(pg.op.grad_base(), np, env.s);
+    EXPECT_TRUE(cmp_vec(after_rec, w_grad).mx < 1.0e-5F);
+
+    // P1-1 / P0-6 regression: probe_v71_weight_canaries sees encoder.attn_res.query & belief L2.
+    V71BcEvalResult wres{};
+    probe_v71_weight_canaries(params, env.s, wres);
+    EXPECT_GT(wres.attnres_q_max_abs, 0.05);
+    EXPECT_GT(wres.w2d_belief_l2, 0.0);
+    EXPECT_GT(wres.w2d_enc_l2, 0.0);
+    EXPECT_GT(wres.w2d_max_rms, 0.0);
 }
 
 }  // namespace

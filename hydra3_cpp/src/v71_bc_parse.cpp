@@ -212,8 +212,10 @@ template <typename T>
             return true;
         }
     }
-    const std::array<std::pair<std::string_view, bool*>, 6U> bools = {{
+    const std::array<std::pair<std::string_view, bool*>, 8U> bools = {{
         {"--resume", &opt.resume},
+        {"--reset-cursor", &opt.reset_cursor},
+        {"--allow-cold-opt", &opt.allow_cold_opt},
         {"--reset-best", &opt.reset_best},
         {"--eval-at-start", &opt.eval_at_start},
         {"--eval-only", &opt.eval_only},
@@ -355,7 +357,7 @@ void print_v71_bc_val_json(
     bool is_best
 ) {
     std::println(
-        R"({{"event":"bc_val","opt_step":{},"chunk":{},"decisions_seen":{},"is_best":{},"val_decisions":{},"val_trainable":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_f1":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_logit_std":{:.6f},"val_logit_max_abs":{:.6f},"max_abs_logit":{:.6f},"val_overconf":{:.6f},"val_b1_loss":{:.6f},"val_b2a_loss":{:.6f},"val_b2b_loss":{:.6f},"val_b3_hl_loss":{:.6f},"val_b3_cls_loss":{:.6f},"b2_tenpai_auroc":{:.6f},"b3_hlgauss_ev":{:.6f},"ln_gamma_min":{:.6f},"ln_gamma_max":{:.6f},"attnres_q_max_abs":{:.6f},"w2d_rms":{:.6f},"w2d_max_rms":{:.6f},"w2d_enc_l2":{:.4f},"w2d_scorer_l2":{:.4f},"w2d_critic_l2":{:.4f},"g1_min_head_std":{:.6f},"g1_min_head_mean":{:.6f},"g1_max_head_mean":{:.6f},"g1_dead_heads":{},"val_ms":{:.2f}}})",
+        R"({{"event":"bc_val","opt_step":{},"chunk":{},"decisions_seen":{},"is_best":{},"val_decisions":{},"val_trainable":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_f1":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_logit_std":{:.6f},"val_logit_max_abs":{:.6f},"max_abs_logit":{:.6f},"val_overconf":{:.6f},"val_b1_loss":{:.6f},"val_b2a_loss":{:.6f},"val_b2b_loss":{:.6f},"val_b3_hl_loss":{:.6f},"val_b3_cls_loss":{:.6f},"b2_tenpai_auroc":{:.6f},"b3_hlgauss_ev":{:.6f},"ln_gamma_min":{:.6f},"ln_gamma_max":{:.6f},"attnres_q_max_abs":{:.6f},"w2d_rms":{:.6f},"w2d_max_rms":{:.6f},"w2d_enc_l2":{:.4f},"w2d_scorer_l2":{:.4f},"w2d_critic_l2":{:.4f},"w2d_belief_l2":{:.6f},"g1_min_head_std":{:.6f},"g1_min_head_mean":{:.6f},"g1_max_head_mean":{:.6f},"g1_dead_heads":{},"val_ms":{:.2f}}})",
         opt_step,
         chunk_idx,
         decisions_seen,
@@ -409,6 +411,7 @@ void print_v71_bc_val_json(
         v.w2d_enc_l2,
         v.w2d_scorer_l2,
         v.w2d_critic_l2,
+        v.w2d_belief_l2,
         v.g1_min_head_std,
         v.g1_min_head_mean,
         v.g1_max_head_mean,
@@ -432,12 +435,14 @@ void probe_v71_weight_canaries(
     double sq_enc = 0.0;
     double sq_sc = 0.0;
     double sq_cr = 0.0;
+    double sq_bel = 0.0;
     double max_rms = 0.0;
     std::size_t n_all = 0U;
     for (const auto& sp : params.specs()) {
         const bool is_ln =
             (sp.name.contains("norm") || sp.name.contains("ln")) && sp.name.ends_with(".weight");
-        const bool is_aq = sp.name.contains("attnres_q");
+        const bool is_aq =
+            (sp.name == "encoder.attn_res.query" || sp.name.contains("attn_res.query"));
         if (!is_ln && !is_aq && !sp.apply_wd) {
             continue;
         }
@@ -457,8 +462,12 @@ void probe_v71_weight_canaries(
         if (sp.apply_wd && sp.numel > 0U) {
             sq_all += sq_t;
             n_all += sp.numel;
-            max_rms = std::max(max_rms, std::sqrt(sq_t / static_cast<double>(sp.numel)));
-            if (sp.lr_group == LrGroup::Encoder) {
+            if (sp.shape.size() == 2U && sp.shape[0] >= 32U && sp.shape[1] >= 32U) {
+                max_rms = std::max(max_rms, std::sqrt(sq_t / static_cast<double>(sp.numel)));
+            }
+            if (sp.name.starts_with("belief.")) {
+                sq_bel += sq_t;
+            } else if (sp.lr_group == LrGroup::Encoder) {
                 sq_enc += sq_t;
             } else if (sp.lr_group == LrGroup::Scorer) {
                 sq_sc += sq_t;
@@ -478,6 +487,7 @@ void probe_v71_weight_canaries(
         res.w2d_enc_l2 = std::sqrt(sq_enc);
         res.w2d_scorer_l2 = std::sqrt(sq_sc);
         res.w2d_critic_l2 = std::sqrt(sq_cr);
+        res.w2d_belief_l2 = std::sqrt(sq_bel);
     }
 }
 

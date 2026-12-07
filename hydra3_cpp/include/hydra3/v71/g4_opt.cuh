@@ -302,6 +302,7 @@ public:
     void run_microbatch(const V71BcGraphMicroArgs& args, cudaStream_t stream);
 
     void invalidate();
+    void reset_scorer_zeroed() noexcept;
     [[nodiscard]] std::uint64_t graph_replays() const noexcept;
     [[nodiscard]] std::uint64_t eager_fallbacks() const noexcept;
 

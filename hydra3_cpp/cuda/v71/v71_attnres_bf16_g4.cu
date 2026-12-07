@@ -165,13 +165,12 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
     float m_run = -INFINITY, l_run = 0.0F;
     if ((w <= kFastWidth) && ((w & 7) == 0) && is_al(v.v_bank_bf16, 15U)) {
         const int w8 = w >> 3;
-        const auto* vbp = v.v_bank_bf16;
         float4 q[4], a[4] = {f4_zero(), f4_zero(), f4_zero(), f4_zero()};
         ld_f4_u8(s_q, lane, w8, q);
-        U4x2 vr = ld_u4<false>(vbp + bank_off(0, row, r, w), lane, w8);
+        U4x2 vr = ld_u4<false>(v.v_bank_bf16 + bank_off(0, row, r, w), lane, w8);
         for (int k = 0; k < cfg.num_sources; ++k) {
             const bool hn = (k + 1 < cfg.num_sources);
-            const auto* vpn = vbp + bank_off(hn ? k + 1 : k, row, r, w);
+            const auto* vpn = v.v_bank_bf16 + bank_off(hn ? k + 1 : k, row, r, w);
             const U4x2 vn = ld_u4_sel(vpn, lane, w8, k + 1 >= kL2Pin, hn);
             float sq_k = 0.0F, qd_k = 0.0F;
 #pragma unroll
@@ -198,10 +197,9 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
             }
             vr = vn;
         }
-        const float inv_l = 1.0F / l_run;
-        float* xr = row_ptr(v.x_in_f32_out, row_off);
-        auto* xbr = row_ptr(v.x_in_bf16_out, row_off);
-        float sq_x = 0.0F;
+        float *xr = row_ptr(v.x_in_f32_out, row_off), *lr = row_ptr(v.ln_f32_out, row_off);
+        auto *xbr = row_ptr(v.x_in_bf16_out, row_off), *lbr = row_ptr(v.ln_bf16_out, row_off);
+        float inv_l = 1.0F / l_run, sq_x = 0.0F;
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const int j = g * 2, i8 = lane + g * 32;
@@ -218,8 +216,6 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
         }
         if (emit_ln) {
             const auto* sg4 = reinterpret_cast<const float4*>(s_g);
-            float* lr = row_ptr(v.ln_f32_out, row_off);
-            auto* lbr = row_ptr(v.ln_bf16_out, row_off);
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const int j = g * 2, i8 = lane + g * 32;
@@ -435,13 +431,14 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
               *ss = sc + kMaxSources;
         const bool has_mda = (v.mean_da_bank != nullptr);
         const float *ab = v.alpha_bank, *pg = v.post_gamma, *pr = v.post_rstd;
+        if (src_k == 0 && lane == 0) {
+            sa[0] = 1.0F;
+            sc[0] = ss[0] = 0.0F;
+        }
+        __syncwarp();
         for (int row = r0; row < r; row += r_s) {
             const std::size_t row_off = uz(row) * w_sz;
             const __nv_bfloat16* v_k = v.v_bank_bf16 + bank_off(src_k, row, r, w);
-            if (src_k == 0 && lane == 0) {
-                sa[0] = 1.0F;
-                sc[0] = ss[0] = 0.0F;
-            }
             for (int q = q0; q < total_q; ++q) {
                 const __nv_bfloat16* dy_q = v.dy_bank_bf16 + bank_off(q, row, r, w);
                 const float* qp = row_ptr(v.queries, uz(q) * w_sz);
@@ -523,6 +520,7 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
                 const float gv = (pg != nullptr) ? pg[col] : 1.0F;
                 store_pair(dxr, dxbr, col, rs * (eval_dv(col, false) * gv - pxv(col) * c));
             }
+            __syncwarp();
         }
     }
     if (dq_sm || do_dg) {
@@ -590,7 +588,9 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
     auto* const fn = coeff ? v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<true, true>
         : fast             ? v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<true, false>
                            : v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<false, false>;
-    if (sb + uz(fast ? 4 : 1) * uz(kFastWidth) * 4U > 49152U) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (sb + uz(fast ? 4 : 1) * uz(kFastWidth) * 4U + 1024U > 49152U &&
+        cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
         const int sbi = static_cast<int>(sb);
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sbi);
     }

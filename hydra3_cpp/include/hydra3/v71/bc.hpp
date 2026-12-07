@@ -140,6 +140,8 @@ struct BcV71LossViews {
     float* d_b3_cls = nullptr;  // [batch, b3_classes], optional
     float* d_losses_out =
         nullptr;  // [6]: actor_ce, actor_ent, val_ce, b3_cls, trainable_w, total_b
+    const float* d_label_smoothing =
+        nullptr;  // optional [1] device scalar override (avoids CUDA Graph cache thrash)
 };
 
 struct BcV71EvalViews {
@@ -253,6 +255,7 @@ struct V71BcEvalResult {
     double w2d_enc_l2 = 0.0;
     double w2d_scorer_l2 = 0.0;
     double w2d_critic_l2 = 0.0;
+    double w2d_belief_l2 = 0.0;
     double b2_tenpai_auroc = 0.0;
     double b3_hlgauss_ev = 0.0;
     double elapsed_ms = 0.0;
@@ -321,6 +324,8 @@ struct V71BcOptions {
     bool start_game_set = false;
     bool start_decision_set = false;
     bool resume = false;
+    bool reset_cursor = false;
+    bool allow_cold_opt = false;
     bool reset_best = false;
     bool eval_at_start = false;
     bool eval_only = false;

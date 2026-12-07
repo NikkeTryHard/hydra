@@ -17,8 +17,10 @@
 
 #include "cli_common.hpp"
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -140,6 +142,11 @@ void probe_belief_and_g1(
     const std::size_t target = std::min(n_decs, kProbeMaxDecs - acc.probed);
     V71TrainWorkspace tws(cfg, kProbeB, 0, ep.precision());
     V71PolicyTrainer tr(16U * 1024U * 1024U, false);
+    const bool g4_w3 = (ep.precision() == PrecisionMode::Bf16Sr) &&
+        hydra3::query_device_profile().is_g4 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+        (tws.v_bank_bf16 != nullptr) && !tws.blocks.empty() &&
+        (tws.blocks[0].ln_attn_bf16 != nullptr);
+    const bool g4_w4_base = g4_w3 && (hd == 64);
     std::vector<float> hg1(dh * 4U);
 
     for (std::size_t pos = 0U; pos < target; pos += static_cast<std::size_t>(kProbeB)) {
@@ -156,11 +163,22 @@ void probe_belief_and_g1(
             for (int l = 0; l < cfg.depth; ++l) {
                 const auto& ba = tws.blocks[static_cast<std::size_t>(l)];
                 float* gl = g.d_g1 + static_cast<std::size_t>(l) * static_cast<std::size_t>(h) * 4U;
-                kernels::launch_v71_attn_g1_fwd(
-                    {np, kTokenCount, h, hd, true},
-                    {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_gated, nullptr, nullptr, gl},
-                    s
-                );
+                if (g4_w4_base && ba.qgkv_bf16 != nullptr && ba.q_norm_bf16 != nullptr &&
+                    ba.k_norm_bf16 != nullptr && ba.attn_gated_bf16 != nullptr) {
+                    kernels::AttnG1TcG4FwdViews av{};
+                    av.out_gated_bf16 = ba.attn_gated_bf16;
+                    av.g1_head_stats = gl;
+                    av.q_norm_bf16 = ba.q_norm_bf16;
+                    av.k_norm_bf16 = ba.k_norm_bf16;
+                    av.qgkv_bf16 = ba.qgkv_bf16;
+                    kernels::launch_v71_attn_g1_fwd_tc_g4({np, kTokenCount, h, hd, true}, av, s);
+                } else {
+                    kernels::launch_v71_attn_g1_fwd(
+                        {np, kTokenCount, h, hd, true},
+                        {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_gated, nullptr, nullptr, gl},
+                        s
+                    );
+                }
             }
             cp_async(hg1.data(), g.d_g1, dh * 16U, cudaMemcpyDeviceToHost, s);
             cuda_check(cudaStreamSynchronize(s), "val g1 sync");

@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cli_common.hpp"
@@ -33,6 +34,7 @@ namespace hydra3::v71 {
 
 namespace detail {
 void v71_bc_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
+void run_v71_bc_microbatch_eager(const V71BcGraphMicroArgs& args, cudaStream_t s);
 }  // namespace detail
 
 namespace {
@@ -93,7 +95,6 @@ void run_microbatch_v71(
 ) {
     const V71BcOptions& opt = *ctx.opt;
     const MbGpuBufs& mb = *ctx.mb;
-    const V71ModelConfig& cfg = ctx.params->config();
     const int cand_cap = ctx.tws->max_cands;
     cudaStream_t s = ctx.train_s;
 
@@ -112,81 +113,24 @@ void run_microbatch_v71(
         opt.stable_steps,
         ctx.rs->lr_cfg.total_steps
     );
+    const V71BcGraphMicroArgs ga{
+        ctx.params, ctx.trainer, ctx.tws,   ctx.optim,     mb.tok,      mb.desc,
+        mb.off,     mb.lc,       mb.ch,     mb.st4,        mb.aw,       mb.b1,
+        mb.b2a,     mb.b2b,      mb.b3d,    mb.b3c,        mb.d_logits, mb.d_val4,
+        mb.d_b1,    mb.d_b2a,    mb.d_b2b,  mb.d_b3_hl,    mb.d_b3_cls, mb.d_losses,
+        b,          tc,          cand_cap,  mb.has_belief, accum == 0,  opt.value_coef,
+        ls,         opt.w_b1,    opt.w_b2a, opt.w_b2b,     opt.w_b3_hl, opt.w_b3_cls
+    };
     if (ctx.graph_g4 != nullptr) {
-        const V71BcGraphMicroArgs ga{
-            ctx.params, ctx.trainer, ctx.tws,   ctx.optim,     mb.tok,      mb.desc,
-            mb.off,     mb.lc,       mb.ch,     mb.st4,        mb.aw,       mb.b1,
-            mb.b2a,     mb.b2b,      mb.b3d,    mb.b3c,        mb.d_logits, mb.d_val4,
-            mb.d_b1,    mb.d_b2a,    mb.d_b2b,  mb.d_b3_hl,    mb.d_b3_cls, mb.d_losses,
-            b,          tc,          cand_cap,  mb.has_belief, accum == 0,  opt.value_coef,
-            ls,         opt.w_b1,    opt.w_b2a, opt.w_b2b,     opt.w_b3_hl, opt.w_b3_cls
-        };
         ctx.graph_g4->run_microbatch(ga, s);
     } else {
-        const V71ForwardInputs fi{mb.tok, mb.desc, mb.off, mb.lc, nullptr, b, tc, cand_cap};
-        ctx.trainer->forward(*ctx.params, *ctx.tws, fi, s);
-
-        const V71TrainWorkspace& tw = *ctx.tws;
-        const bool use_b12 =
-            mb.has_belief && (opt.w_b1 > 0.0F || opt.w_b2a > 0.0F || opt.w_b2b > 0.0F);
-        const bool use_hl = mb.has_belief && (opt.w_b3_hl > 0.0F);
-        const bool use_b3c = mb.has_belief && (opt.w_b3_cls > 0.0F);
-        float* dv4 = (opt.value_coef > 0.0F) ? mb.d_val4 : nullptr;
-        float* db1 = (mb.has_belief && opt.w_b1 > 0.0F) ? mb.d_b1 : nullptr;
-        float* db2a = (mb.has_belief && opt.w_b2a > 0.0F) ? mb.d_b2a : nullptr;
-        float* db2b = (mb.has_belief && opt.w_b2b > 0.0F) ? mb.d_b2b : nullptr;
-        float* dhl = use_hl ? mb.d_b3_hl : nullptr;
-        float* db3 = use_b3c ? mb.d_b3_cls : nullptr;
-        const float* b3l = use_b3c ? tw.b3_cls_logits : nullptr;
-        const std::uint8_t* b3t = use_b3c ? mb.b3c : nullptr;
-
-        kernels::BcV71LossConfig lcfg{b, tc, cand_cap, opt.value_coef, ls};
-        lcfg.w_b3_cls = opt.w_b3_cls;
-        lcfg.b3_classes = cfg.b3_outcome_classes;
-        kernels::BcV71LossViews lv{tw.logits, mb.desc, mb.off, mb.lc, mb.ch, mb.aw, tw.value_4c};
-        lv.soft_target4 = mb.st4;
-        lv.b3_cls_logits = b3l;
-        lv.b3_outcome = b3t;
-        lv.d_logits = mb.d_logits;
-        lv.d_value_4c = dv4;
-        lv.d_b3_cls = db3;
-        lv.d_losses_out = mb.d_losses;
-        kernels::launch_v71_bc_loss_bwd(lcfg, lv, s);
-
-        if (use_b12) {
-            kernels::BeliefV71Config bcfg{b, cfg.belief_rank, opt.w_b1, opt.w_b2a, opt.w_b2b};
-            bcfg.w_b3_hl = opt.w_b3_hl;
-            bcfg.w_b3_cls = opt.w_b3_cls;
-            bcfg.b3_bins = cfg.hl_gauss_bins;
-            bcfg.b3_classes = cfg.b3_outcome_classes;
-            kernels::BeliefV71LossViews blv{tw.b1_logits, mb.b1, tw.b2a_logits, mb.b2a};
-            blv.b2b_logits = tw.b2b_logits;
-            blv.b2b_wait_mask = mb.b2b;
-            blv.db1_logits = db1;
-            blv.db2a_logits = db2a;
-            blv.db2b_logits = db2b;
-            blv.d_losses_out = mb.d_losses + 6;
-            kernels::launch_v71_belief_loss_bwd(bcfg, blv, s);
-        } else {
-            cuda_check(cudaMemsetAsync(mb.d_losses + 6, 0, 12U, s), "zero b12");
-        }
-        cuda_check(cudaMemsetAsync(mb.d_losses + 9, 0, 4U, s), "zero hl");
-        if (use_hl) {
-            kernels::launch_v71_hl_gauss_loss_bwd(
-                {b, cfg.hl_gauss_bins, -1.0F, 1.0F, 0.075F, opt.w_b3_hl},
-                {tw.b3_hl_logits, mb.b3d, nullptr, dhl, mb.d_losses + 9, nullptr},
-                s
-            );
-        }
-        const V71BackwardGrads
-            bg{mb.d_logits, dv4, nullptr, db1, db2a, db2b, dhl, db3, false, accum == 0};
-        ctx.trainer->backward(*ctx.params, *ctx.tws, *ctx.optim, fi, bg, s);
+        detail::run_v71_bc_microbatch_eager(ga, s);
     }
     float* ldst = ctx.h_lring->data() + static_cast<std::size_t>(accum) * 10U;
     cp_async(ldst, mb.d_losses, 40U, cudaMemcpyDeviceToHost, s);
 }
 
-void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
+void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     const V71BcOptions& opt = *ctx.opt;
     BcRunState& rs = *ctx.rs;
     cudaStream_t s = ctx.train_s;
@@ -209,6 +153,9 @@ void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
     if (nf != 0U || !std::isfinite(gn_sq)) {
         ctx.optim->set_step(prev_step);
         ctx.optim->zero_grad(s);
+        if (ctx.graph_g4 != nullptr) {
+            ctx.graph_g4->reset_scorer_zeroed();
+        }
         ++out.skips;
         ++rs.total_skips;
         return;
@@ -241,7 +188,7 @@ void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
     save_step_snapshot(ctx);
 }
 
-void train_chunk_v71(
+[[nodiscard]] std::size_t train_chunk_v71(
     const BcRunCtx& ctx,
     const H3BcV71ChunkDst& host,
     const H3BcChunkMeta& cm,
@@ -260,6 +207,7 @@ void train_chunk_v71(
     cuda_check(cudaMemsetAsync(ctx.mb->meta + 1, 0, sizeof(std::uint32_t), s), "zero ov");
 
     int accum = 0;
+    std::size_t trained_decs = 0U;
     const auto mb_u = static_cast<std::size_t>(opt.minibatch);
     for (std::size_t pos = 0U; pos < n_dec; pos += mb_u) {
         const std::size_t b_sz = std::min(mb_u, n_dec - pos);
@@ -270,6 +218,7 @@ void train_chunk_v71(
         const int tc =
             static_cast<int>(std::min<std::size_t>(sum_a, static_cast<std::size_t>(cand_cap)));
         run_microbatch_v71(ctx, gpu, pos, static_cast<int>(b_sz), tc, accum);
+        trained_decs += b_sz;
         ++accum;
         if (accum < opt.grad_accum && (pos + b_sz) < n_dec) {
             continue;
@@ -292,6 +241,7 @@ void train_chunk_v71(
         std::println(stderr, "WARN: v7.1 BC chunk {} overflows={} cap={}", cid, ov, cand_cap);
         (void)std::fflush(stderr);
     }
+    return trained_decs;
 }
 
 struct PrefetchOutcome {
@@ -360,6 +310,9 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
     const std::string assets_s = opt.assets_dir.string();
     const std::string grp_s = opt.grp_weights_path.string();
     const std::string pw_s = opt.player_weights_path.string();
+    const auto cstr = [](const std::string& x) noexcept {
+        return x.empty() ? nullptr : x.c_str();
+    };
 
     for (std::size_t ep = rs.cursor.epoch; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
         rs.cursor.epoch = ep;
@@ -374,9 +327,9 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
         so.reservoir_decisions = opt.reservoir_decisions;
         so.augment_mode = opt.augment_mode;
         so.grp_lambda_mc = opt.grp_lambda_mc;
-        so.assets_dir_or_null = assets_s.empty() ? nullptr : assets_s.c_str();
-        so.grp_weights_path_or_null = grp_s.empty() ? nullptr : grp_s.c_str();
-        so.player_weights_path_or_null = pw_s.empty() ? nullptr : pw_s.c_str();
+        so.assets_dir_or_null = cstr(assets_s);
+        so.grp_weights_path_or_null = cstr(grp_s);
+        so.player_weights_path_or_null = cstr(pw_s);
         so.actor_weight_min = opt.actor_weight_min;
         so.actor_weight_max = opt.actor_weight_max;
 
@@ -426,7 +379,8 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
             }
             ChunkMetrics cm_m{};
             const GpuChunkSlot& g_cur = g_chunks[ctx.async_h2d_ring ? cur : 0U];
-            train_chunk_v71(ctx, h_chunks[cur].dst, cur_cm, g_cur, cm_m);
+            const std::size_t trained_decs =
+                train_chunk_v71(ctx, h_chunks[cur].dst, cur_cm, g_cur, cm_m);
             if (ctx.async_h2d_ring) {
                 cuda_check(cudaEventRecord(ev_chunk_done[cur].ev, ctx.train_s), "rec chunk cur");
                 gpu_pending[cur] = true;
@@ -439,11 +393,11 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
             }
             ++rs.cursor.chunk_idx;
             ++rs.chunks_this_run;
-            rs.cursor.decisions_seen += static_cast<std::uint64_t>(cur_cm.decisions);
+            rs.cursor.decisions_seen += static_cast<std::uint64_t>(trained_decs);
             rs.cursor.next_game_cursor = cur_cm.next_game_cursor;
             rs.cursor.next_decision_offset = cur_cm.next_decision_offset;
             const double ms = cli::elapsed_ms(ct0, Clock::now());
-            print_bc_chunk_json(rs, cm_m, ctx.optim->step(), cur_cm.decisions, ms);
+            print_bc_chunk_json(rs, cm_m, ctx.optim->step(), trained_decs, ms);
             if (opt.max_chunks > 0U && rs.chunks_this_run >= opt.max_chunks) {
                 rs.hit_limit = true;
             }
@@ -500,28 +454,60 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     V71OptimState optim(params);
     V71CheckpointMeta loaded_meta{};
     load_v71_checkpoint(opt.init_path, params, opt.resume ? &optim : nullptr, &loaded_meta);
+    if (opt.resume && !opt.eval_only && !opt.allow_cold_opt &&
+        (!loaded_meta.has_optimizer || (loaded_meta.opt_step > 0U && optim.step() == 0U))) {
+        throw std::runtime_error(
+            "v7.1 BC --resume checkpoint missing optimizer moments (pass --allow-cold-opt)"
+        );
+    }
 
     BcRunState rs = init_bc_run_state(opt, args, loaded_meta);
+    if (opt.resume && opt.reset_cursor) {
+        rs.cursor.epoch = 0U;
+        rs.cursor.next_game_cursor = 0U;
+        rs.cursor.next_decision_offset = 0U;
+        opt.start_game = opt.start_game_set ? opt.start_game : 0U;
+        opt.start_decision = opt.start_decision_set ? opt.start_decision : 0U;
+    }
 
     const std::string src_s = opt.source_path.string();
     const std::string man_s = opt.manifest_path.string();
-    const char* man_p = man_s.empty() ? nullptr : man_s.c_str();
-    const char* dirs_p = opt.dirs_csv.empty() ? nullptr : opt.dirs_csv.c_str();
-    const char* vdirs_p = opt.val_dirs_csv.empty() ? nullptr : opt.val_dirs_csv.c_str();
-    const int t00a9 = opt.tenhou_00a9_only ? 1 : 0;
+    const auto cstr = [](const std::string& x) noexcept {
+        return x.empty() ? nullptr : x.c_str();
+    };
     H3BcManifestSummary msum{};
     std::unique_ptr<H3BcManifest, ManifestDel> manifest(h3_bc_index_corpus_filtered(
         src_s.c_str(),
         opt.seed,
         opt.val_games,
-        man_p,
-        dirs_p,
-        vdirs_p,
-        t00a9,
+        cstr(man_s),
+        cstr(opt.dirs_csv),
+        cstr(opt.val_dirs_csv),
+        opt.tenhou_00a9_only ? 1 : 0,
         &msum
     ));
     if (!manifest) {
         throw std::runtime_error(std::string("h3_bc_index_corpus_filtered: ") + h3_bc_last_error());
+    }
+    if (!opt.eval_only) {
+        if (std::cmp_greater_equal(rs.cursor.epoch, opt.epochs)) {
+            throw std::invalid_argument(
+                std::format(
+                    "resumed epoch ({}) >= --epochs ({}); pass --reset-cursor or raise --epochs",
+                    rs.cursor.epoch,
+                    opt.epochs
+                )
+            );
+        }
+        if (msum.train_count > 0U && opt.start_game >= msum.train_count) {
+            throw std::invalid_argument(
+                std::format(
+                    "start_game ({}) >= train_count ({}); pass --reset-cursor to restart",
+                    opt.start_game,
+                    msum.train_count
+                )
+            );
+        }
     }
     print_bc_start_json(opt, rs, optim.step(), msum);
 

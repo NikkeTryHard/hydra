@@ -48,7 +48,6 @@ struct GraphKey {
     int batch = 0;
     bool zero_grad_first = false;
     bool has_belief = false;
-    std::uint32_t label_smoothing_bits = 0U;
     std::uint32_t value_coef_bits = 0U;
     std::uint32_t w_b1_bits = 0U;
     std::uint32_t w_b2a_bits = 0U;
@@ -93,7 +92,6 @@ struct GraphKey {
         a.batch,
         a.zero_grad_first,
         a.has_belief,
-        std::bit_cast<std::uint32_t>(a.label_smoothing),
         std::bit_cast<std::uint32_t>(a.value_coef),
         std::bit_cast<std::uint32_t>(a.w_b1),
         std::bit_cast<std::uint32_t>(a.w_b2a),
@@ -131,6 +129,7 @@ void execute_sequence(
     const V71BcGraphMicroArgs& args,
     int total_cands,
     int cand_cap,
+    const float* d_label_smoothing,
     cudaStream_t stream
 ) {
     const V71PolicyParams& params = *args.params;
@@ -178,6 +177,7 @@ void execute_sequence(
         (args.value_coef > 0.0F) ? args.d_val4 : nullptr,
         use_b3c ? args.d_b3_cls : nullptr,
         args.d_losses,
+        d_label_smoothing,
     };
     kernels::launch_v71_bc_loss_bwd(lcfg, lv, stream);
 
@@ -251,6 +251,7 @@ void execute_sequence(
 [[nodiscard]] bool try_capture_and_launch(
     const V71BcGraphMicroArgs& args,
     int bucket_cap,
+    const float* d_label_smoothing,
     cudaStream_t stream,
     cudaGraphExec_t& out_exec
 ) {
@@ -261,7 +262,7 @@ void execute_sequence(
     }
     bool seq_ok = true;
     try {
-        execute_sequence(args, bucket_cap, bucket_cap, stream);
+        execute_sequence(args, bucket_cap, bucket_cap, d_label_smoothing, stream);
     } catch (...) {
         seq_ok = false;
     }
@@ -314,7 +315,47 @@ struct V71BcGraphRunnerG4::Impl {
     const __nv_bfloat16* zeroed_edit_in_bf16 = nullptr;
     const __nv_bfloat16* zeroed_desc_in_bf16 = nullptr;
     int zeroed_max_cands = 0;
+    float* d_label_smoothing = nullptr;
+    float* h_ls = nullptr;
+    cudaEvent_t ls_copy_done = nullptr;
+    std::uint32_t last_ls_bits = 0U;
+    cudaStream_t last_ls_stream = nullptr;
+    bool ls_initialized = false;
+    bool ls_copy_recorded = false;
     bool capture_disabled = false;
+
+    Impl() = default;
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
+
+    ~Impl() noexcept {
+        clear_graphs();
+        if (ls_copy_done != nullptr) {
+            if (ls_copy_recorded) {
+                (void)cudaEventSynchronize(ls_copy_done);
+            }
+            (void)cudaEventDestroy(ls_copy_done);
+            ls_copy_done = nullptr;
+        }
+        if (h_ls != nullptr) {
+            (void)cudaFreeHost(h_ls);
+            h_ls = nullptr;
+        }
+        if (d_label_smoothing != nullptr) {
+            (void)cudaFree(d_label_smoothing);
+            d_label_smoothing = nullptr;
+        }
+    }
+
+    void reset_scorer_zeroed() noexcept {
+        zeroed_edit_in = nullptr;
+        zeroed_desc_in = nullptr;
+        zeroed_edit_in_bf16 = nullptr;
+        zeroed_desc_in_bf16 = nullptr;
+        zeroed_max_cands = 0;
+    }
 
     void clear_graphs() noexcept {
         for (Entry& e : entries) {
@@ -323,12 +364,48 @@ struct V71BcGraphRunnerG4::Impl {
             }
             e = Entry{};
         }
-        zeroed_edit_in = nullptr;
-        zeroed_desc_in = nullptr;
-        zeroed_edit_in_bf16 = nullptr;
-        zeroed_desc_in_bf16 = nullptr;
-        zeroed_max_cands = 0;
+        reset_scorer_zeroed();
+        ls_initialized = false;
+        last_ls_stream = nullptr;
         capture_disabled = false;
+    }
+
+    void ensure_label_smoothing(float ls, cudaStream_t stream) {
+        if (d_label_smoothing == nullptr) {
+            cuda_check(
+                cudaMalloc(reinterpret_cast<void**>(&d_label_smoothing), sizeof(float)),
+                "v71_bc_graph_g4 alloc d_label_smoothing"
+            );
+        }
+        if (h_ls == nullptr) {
+            cuda_check(
+                cudaHostAlloc(reinterpret_cast<void**>(&h_ls), sizeof(float), cudaHostAllocDefault),
+                "v71_bc_graph_g4 alloc h_ls"
+            );
+        }
+        if (ls_copy_done == nullptr) {
+            cuda_check(
+                cudaEventCreateWithFlags(&ls_copy_done, cudaEventDisableTiming),
+                "v71_bc_graph_g4 create ls_copy_done"
+            );
+        }
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(ls);
+        if (ls_initialized && bits == last_ls_bits && stream == last_ls_stream) {
+            return;
+        }
+        if (ls_copy_recorded) {
+            cuda_check(cudaEventSynchronize(ls_copy_done), "v71_bc_graph_g4 wait ls copy");
+        }
+        *h_ls = ls;
+        cuda_check(
+            cudaMemcpyAsync(d_label_smoothing, h_ls, sizeof(float), cudaMemcpyHostToDevice, stream),
+            "v71_bc_graph_g4 h2d label_smoothing"
+        );
+        cuda_check(cudaEventRecord(ls_copy_done, stream), "v71_bc_graph_g4 rec ls copy");
+        ls_copy_recorded = true;
+        ls_initialized = true;
+        last_ls_bits = bits;
+        last_ls_stream = stream;
     }
 
     void ensure_scorer_zeroed(const V71BcGraphMicroArgs& args, cudaStream_t stream) {
@@ -340,30 +417,23 @@ struct V71BcGraphRunnerG4::Impl {
         }
         const auto w = static_cast<std::size_t>(args.params->config().width);
         const auto mc = static_cast<std::size_t>(std::max(tws.max_cands, 0));
-        if (tws.edit_in != nullptr && mc > 0U) {
-            cuda_check(
-                cudaMemsetAsync(tws.edit_in, 0, mc * 6U * w * sizeof(float), stream),
-                "v71_bc_graph_g4 zero edit_in"
-            );
-        }
-        if (tws.desc_in != nullptr && mc > 0U) {
-            cuda_check(
-                cudaMemsetAsync(tws.desc_in, 0, mc * 4U * w * sizeof(float), stream),
-                "v71_bc_graph_g4 zero desc_in"
-            );
-        }
-        if (tws.edit_in_bf16 != nullptr && mc > 0U) {
-            cuda_check(
-                cudaMemsetAsync(tws.edit_in_bf16, 0, mc * 6U * w * sizeof(__nv_bfloat16), stream),
-                "v71_bc_graph_g4 zero edit_in_bf16"
-            );
-        }
-        if (tws.desc_in_bf16 != nullptr && mc > 0U) {
-            cuda_check(
-                cudaMemsetAsync(tws.desc_in_bf16, 0, mc * 4U * w * sizeof(__nv_bfloat16), stream),
-                "v71_bc_graph_g4 zero desc_in_bf16"
-            );
-        }
+        auto zero_buf = [&](void* p, std::size_t bytes, const char* tag) {
+            if (p != nullptr && bytes > 0U) {
+                cuda_check(cudaMemsetAsync(p, 0, bytes, stream), tag);
+            }
+        };
+        zero_buf(tws.edit_in, mc * 6U * w * sizeof(float), "v71_bc_graph_g4 zero edit_in");
+        zero_buf(tws.desc_in, mc * 4U * w * sizeof(float), "v71_bc_graph_g4 zero desc_in");
+        zero_buf(
+            tws.edit_in_bf16,
+            mc * 6U * w * sizeof(__nv_bfloat16),
+            "v71_bc_graph_g4 zero edit_in_bf16"
+        );
+        zero_buf(
+            tws.desc_in_bf16,
+            mc * 4U * w * sizeof(__nv_bfloat16),
+            "v71_bc_graph_g4 zero desc_in_bf16"
+        );
         zeroed_edit_in = tws.edit_in;
         zeroed_desc_in = tws.desc_in;
         zeroed_edit_in_bf16 = tws.edit_in_bf16;
@@ -413,6 +483,12 @@ void V71BcGraphRunnerG4::invalidate() {
     }
 }
 
+void V71BcGraphRunnerG4::reset_scorer_zeroed() noexcept {
+    if (impl_) {
+        impl_->reset_scorer_zeroed();
+    }
+}
+
 std::uint64_t V71BcGraphRunnerG4::graph_replays() const noexcept {
     return impl_ ? impl_->graph_replays : 0U;
 }
@@ -433,13 +509,13 @@ void V71BcGraphRunnerG4::run_microbatch(const V71BcGraphMicroArgs& args, cudaStr
     if (overflow) {
         const int cap = std::max(eff_max_cands, 0);
         const int tc = std::clamp(args.actual_cands, 0, cap);
-        execute_sequence(args, tc, cap, stream);
+        execute_sequence(args, tc, cap, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
 
     if (impl_->capture_disabled || stream == nullptr) {
-        execute_sequence(args, args.actual_cands, eff_max_cands, stream);
+        execute_sequence(args, args.actual_cands, eff_max_cands, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
@@ -447,12 +523,12 @@ void V71BcGraphRunnerG4::run_microbatch(const V71BcGraphMicroArgs& args, cudaStr
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
         (void)cudaGetLastError();
-        execute_sequence(args, args.actual_cands, eff_max_cands, stream);
+        execute_sequence(args, args.actual_cands, eff_max_cands, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
     if (cap_status != cudaStreamCaptureStatusNone) {
-        execute_sequence(args, args.actual_cands, eff_max_cands, stream);
+        execute_sequence(args, args.actual_cands, eff_max_cands, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
@@ -460,6 +536,9 @@ void V71BcGraphRunnerG4::run_microbatch(const V71BcGraphMicroArgs& args, cudaStr
     // Zero padded scorer rows once before any bucketed warmup/capture so rows
     // [actual_cands, bucket_cap) stay finite and produce identically 0.0f grads.
     impl_->ensure_scorer_zeroed(args, stream);
+    // Update the device label_smoothing scalar outside the graph so WSD decay
+    // hits 100% CUDA Graph cache hits without recapturing or evicting entries.
+    impl_->ensure_label_smoothing(args.label_smoothing, stream);
 
     const BucketChoice bucket = select_bucket(args.batch, args.actual_cands, eff_max_cands);
     const GraphKey key = make_graph_key(args, bucket);
@@ -475,21 +554,21 @@ void V71BcGraphRunnerG4::run_microbatch(const V71BcGraphMicroArgs& args, cudaStr
         hit->occupied = false;
         (void)cudaGetLastError();
         impl_->capture_disabled = true;
-        execute_sequence(args, args.actual_cands, eff_max_cands, stream);
+        execute_sequence(args, args.actual_cands, eff_max_cands, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
 
     if (hit != nullptr && hit->warmed_up) {
         cudaGraphExec_t exec = nullptr;
-        if (try_capture_and_launch(args, bucket.cap, stream, exec)) {
+        if (try_capture_and_launch(args, bucket.cap, impl_->d_label_smoothing, stream, exec)) {
             hit->exec = exec;
             hit->last_used = ++impl_->tick;
             ++impl_->graph_replays;
             return;
         }
         impl_->capture_disabled = true;
-        execute_sequence(args, args.actual_cands, eff_max_cands, stream);
+        execute_sequence(args, args.actual_cands, eff_max_cands, nullptr, stream);
         ++impl_->eager_fallbacks;
         return;
     }
@@ -502,8 +581,16 @@ void V71BcGraphRunnerG4::run_microbatch(const V71BcGraphMicroArgs& args, cudaStr
     slot.last_used = ++impl_->tick;
     // First-seen key: run 1 eager warmup pass at bucket.cap so cuBLASLt caches
     // all plans before the next call enters stream capture.
-    execute_sequence(args, bucket.cap, bucket.cap, stream);
+    execute_sequence(args, bucket.cap, bucket.cap, impl_->d_label_smoothing, stream);
     ++impl_->eager_fallbacks;
 }
+
+namespace detail {
+
+void run_v71_bc_microbatch_eager(const V71BcGraphMicroArgs& args, cudaStream_t stream) {
+    execute_sequence(args, args.actual_cands, args.max_cands, nullptr, stream);
+}
+
+}  // namespace detail
 
 }  // namespace hydra3::v71
