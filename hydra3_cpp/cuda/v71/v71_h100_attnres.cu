@@ -117,15 +117,6 @@ __device__ __forceinline__ void ld_bf16_f4(const void* ptr, int ln, int w8, bool
     }
 }
 
-__device__ __forceinline__ void ld_f4_u8(const float* ptr, int lane, int w8, float4 dst[4]) {
-    const auto* p = reinterpret_cast<const float4*>(ptr);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int i8 = lane + (j >> 1) * 32;
-        dst[j] = (p != nullptr && i8 < w8) ? p[(i8 << 1) | (j & 1)] : f4_zero();
-    }
-}
-
 __device__ __forceinline__ uint2 pack_bf4(float4 v) {
     const auto a = __float22bfloat162_rn({v.x, v.y});
     const auto b = __float22bfloat162_rn({v.z, v.w});

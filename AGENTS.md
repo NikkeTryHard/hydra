@@ -5,9 +5,10 @@ automated agents alike.
 
 ## Documentation hygiene
 
-- **Do not create new Markdown files.** No scratch notes, research dumps, design
-  memos, changelogs, wave logs or subfolder READMEs. When a fact changes, edit
-  the section that already owns it.
+- **Do not commit random Markdown files.** Keep scratch notes, research dumps,
+  changelogs, and wave logs out of git (when a repo fact changes, edit the
+  section that already owns it). Creating Markdown files for logging and
+  decision records (under `~/tmp` or untracked) is fine.
 - **Do not grow the existing Markdown files.** `README.md`, `mahcu/README.md`
   and this file stay short and scannable. Replace stale text instead of
   appending, and keep measurements in `mahcu/bench/*.json` or `benchmarks/`.

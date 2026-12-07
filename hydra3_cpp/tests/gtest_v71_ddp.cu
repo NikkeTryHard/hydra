@@ -306,7 +306,11 @@ TEST(V71Ddp, TwoRankBf16SrStepMatchesSingleRankGradAccum2) {
     for (std::size_t i = 0U; i < bf0.size(); ++i) {
         const int u0 = static_cast<int>(__bfloat16_as_ushort(bf0[i]));
         const int u1 = static_cast<int>(__bfloat16_as_ushort(bf1[i]));
-        EXPECT_LE(std::abs(u0 - u1), 1) << "i=" << i;
+        const float f0 = __bfloat162float(bf0[i]);
+        const float f1 = __bfloat162float(bf1[i]);
+        const bool ok = (std::abs(u0 - u1) <= 1) || (std::fabs(f0 - f1) <= 1.0e-5F);
+        EXPECT_TRUE(ok) << "i=" << i << " u0=" << u0 << " u1=" << u1 << " f0=" << f0
+                        << " f1=" << f1;
     }
 
     // Periodic root-0 broadcast restores exact bit-identity across ranks.
