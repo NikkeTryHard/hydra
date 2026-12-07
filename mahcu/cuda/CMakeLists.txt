@@ -34,8 +34,8 @@ endif()
 set(CMAKE_CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
 find_package(CUDAToolkit REQUIRED)
 
-add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu fast_hot.cu fast_yaku.cu fast_cold.cu
-    fast_reset.cu fast_kan.cu)
+add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu packet_v71_shanten.cu
+    packet_v71_core.cu fast_hot.cu fast_yaku.cu fast_cold.cu fast_reset.cu fast_kan.cu)
 target_include_directories(mahcu_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(mahcu_cuda PUBLIC mahcu_rules CUDA::cudart)
 set_target_properties(mahcu_cuda PROPERTIES

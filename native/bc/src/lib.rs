@@ -4,8 +4,11 @@
 mod decompress;
 mod index;
 mod mahjax_wire;
+mod mahjax_wire_v71;
 mod mjai_serve;
 mod replay;
+mod replay_v71;
+mod shanten_v71;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -24,8 +27,9 @@ use self::index::{
     save_manifest, shuffle_strings,
 };
 pub use self::mjai_serve::H3MjaiSession;
-use self::mahjax_wire::{ACTION_WIDTH, TOKEN_ELEMS};
+use self::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TOKEN_ELEMS};
 use self::replay::{EncodedGame, replay_mjai_jsonl};
+use self::replay_v71::replay_mjai_jsonl_v71;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -109,6 +113,28 @@ pub struct H3BcReplayResult {
     pub scores: [i32; 4],
     pub ranks: [u8; 4],
     pub max_readout_tokens: u8,
+}
+
+#[repr(C)]
+pub struct H3BcReplayV71Result {
+    pub tokens_bf16: *mut u16,
+    pub tokens_len_u16: usize,
+    pub actions_i8: *mut i8,
+    pub actions_len_i8: usize,
+    pub offsets_u32: *mut u32,
+    pub legal_u8: *mut u8,
+    pub chosen_u8: *mut u8,
+    pub seats_u8: *mut u8,
+    pub targets_f32: *mut f32,
+    pub b1_owner_u8: *mut u8,
+    pub b2a_tenpai_u8: *mut u8,
+    pub b2b_waits_u64: *mut u64,
+    pub b3_delta_f32: *mut f32,
+    pub b3_outcome_u8: *mut u8,
+    pub decisions: usize,
+    pub action_rows: usize,
+    pub scores: [i32; 4],
+    pub ranks: [u8; 4],
 }
 
 pub struct H3BcManifest {
@@ -951,10 +977,159 @@ pub unsafe extern "C" fn h3_bc_replay_free(res: *mut H3BcReplayResult) {
     }
 }
 
+/// Replays a single raw or compressed MJAI JSONL payload into v7.1 `[39, 64]` BF16 tokens,
+/// fused-Riichi `[K, 16]` `i8` descriptors (`0..124`), and B1/B2a/B2b/B3 belief targets.
+///
+/// # Safety
+/// `raw` must point to `raw_len` readable bytes. `assets_dir_or_null`, when non-null, must be a
+/// valid NUL-terminated UTF-8 string. `out` must point to valid writable `H3BcReplayV71Result`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_replay_v71_bytes(
+    raw: *const u8,
+    raw_len: usize,
+    assets_dir_or_null: *const c_char,
+    out: *mut H3BcReplayV71Result,
+) -> c_int {
+    clear_last_error();
+    if raw.is_null() || out.is_null() {
+        set_last_error("raw and out must not be null".to_owned());
+        return -1;
+    }
+    let assets_dir = if assets_dir_or_null.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a valid NUL-terminated UTF-8 path when non-null.
+        match unsafe { cstr_to_str(assets_dir_or_null, "assets_dir") } {
+            Ok(s) if !s.is_empty() => Some(Path::new(s)),
+            Ok(_) => None,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        }
+    };
+    // SAFETY: Caller provided readable slice `[raw, raw + raw_len)`.
+    let slice = unsafe { std::slice::from_raw_parts(raw, raw_len) };
+    let game = match decompress_mjai_bytes(slice).and_then(|d| replay_mjai_jsonl_v71(&d, assets_dir)) {
+        Ok(g) => g,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+    let n_dec = game.legal_u8.len();
+    let n_act = game.actions_i8.len() / ACTION_WIDTH;
+    let tokens_len = game.tokens_bf16.len();
+    let actions_len = game.actions_i8.len();
+    let res = H3BcReplayV71Result {
+        tokens_bf16: leak_vec(game.tokens_bf16),
+        tokens_len_u16: tokens_len,
+        actions_i8: leak_vec(game.actions_i8),
+        actions_len_i8: actions_len,
+        offsets_u32: leak_vec(game.offsets_u32),
+        legal_u8: leak_vec(game.legal_u8),
+        chosen_u8: leak_vec(game.chosen_u8),
+        seats_u8: leak_vec(game.seats_u8),
+        targets_f32: leak_vec(game.targets_f32),
+        b1_owner_u8: leak_vec(game.b1_owner_u8),
+        b2a_tenpai_u8: leak_vec(game.b2a_tenpai_u8),
+        b2b_waits_u64: leak_vec(game.b2b_waits_u64),
+        b3_delta_f32: leak_vec(game.b3_delta_f32),
+        b3_outcome_u8: leak_vec(game.b3_outcome_u8),
+        decisions: n_dec,
+        action_rows: n_act,
+        scores: game.scores,
+        ranks: game.ranks,
+    };
+    // SAFETY: Caller passed a valid writable pointer to `H3BcReplayV71Result`.
+    unsafe {
+        *out = res;
+    }
+    0
+}
+
+/// Frees buffers populated by [`h3_bc_replay_v71_bytes`].
+///
+/// # Safety
+/// `res` must be null or point to a live `H3BcReplayV71Result` from `h3_bc_replay_v71_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_replay_v71_free(res: *mut H3BcReplayV71Result) {
+    if res.is_null() {
+        return;
+    }
+    // SAFETY: Buffers were allocated by `h3_bc_replay_v71_bytes`.
+    unsafe {
+        let r = &mut *res;
+        free_leaked(r.tokens_bf16, r.tokens_len_u16);
+        free_leaked(r.actions_i8, r.actions_len_i8);
+        free_leaked(r.offsets_u32, r.decisions);
+        free_leaked(r.legal_u8, r.decisions);
+        free_leaked(r.chosen_u8, r.decisions);
+        free_leaked(r.seats_u8, r.decisions);
+        free_leaked(r.targets_f32, r.decisions);
+        free_leaked(r.b1_owner_u8, r.decisions * TILE_FACES);
+        free_leaked(r.b2a_tenpai_u8, r.decisions * 3);
+        free_leaked(r.b2b_waits_u64, r.decisions * 3);
+        free_leaked(r.b3_delta_f32, r.decisions);
+        free_leaked(r.b3_outcome_u8, r.decisions);
+        *r = H3BcReplayV71Result {
+            tokens_bf16: ptr::null_mut(),
+            tokens_len_u16: 0,
+            actions_i8: ptr::null_mut(),
+            actions_len_i8: 0,
+            offsets_u32: ptr::null_mut(),
+            legal_u8: ptr::null_mut(),
+            chosen_u8: ptr::null_mut(),
+            seats_u8: ptr::null_mut(),
+            targets_f32: ptr::null_mut(),
+            b1_owner_u8: ptr::null_mut(),
+            b2a_tenpai_u8: ptr::null_mut(),
+            b2b_waits_u64: ptr::null_mut(),
+            b3_delta_f32: ptr::null_mut(),
+            b3_outcome_u8: ptr::null_mut(),
+            decisions: 0,
+            action_rows: 0,
+            scores: [0; 4],
+            ranks: [0; 4],
+        };
+    }
+}
+
 /// Allocates a stateful zero-leakage live MJAI session pool indexed by `slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn h3_mjai_session_new() -> *mut H3MjaiSession {
     Box::into_raw(Box::new(H3MjaiSession::new()))
+}
+
+/// Allocates a stateful zero-leakage v7.1 (`[39, 64]` + fused Riichi) live MJAI session pool.
+///
+/// # Safety
+/// `assets_dir_or_null`, when non-null, must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_new_v71(
+    assets_dir_or_null: *const c_char,
+) -> *mut H3MjaiSession {
+    clear_last_error();
+    let assets_dir = if assets_dir_or_null.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a valid NUL-terminated UTF-8 path when non-null.
+        match unsafe { cstr_to_str(assets_dir_or_null, "assets_dir") } {
+            Ok(s) if !s.is_empty() => Some(Path::new(s)),
+            Ok(_) => None,
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        }
+    };
+    match H3MjaiSession::new_v71(assets_dir) {
+        Ok(sess) => Box::into_raw(Box::new(sess)),
+        Err(e) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Frees a session previously allocated by [`h3_mjai_session_new`].
@@ -1059,7 +1234,7 @@ pub unsafe extern "C" fn h3_mjai_session_encode(
     }
     // SAFETY: Caller provided non-overlapping writable output buffers with sufficient capacity.
     unsafe {
-        ptr::copy_nonoverlapping(enc.tokens_bf16.as_ptr(), tokens_bf16_out, TOKEN_ELEMS);
+        ptr::copy_nonoverlapping(enc.tokens_bf16.as_ptr(), tokens_bf16_out, enc.tokens_bf16.len());
         if lc > 0 {
             ptr::copy_nonoverlapping(enc.actions_i8.as_ptr(), actions_i8_out, lc * ACTION_WIDTH);
             ptr::copy_nonoverlapping(enc.action_ids.as_ptr(), action_ids_out, lc);
@@ -1296,6 +1471,494 @@ mod tests {
                     &mut jlen,
                 ),
                 -1
+            );
+            h3_mjai_session_free(sess);
+        }
+    }
+
+    fn crc32_u16_le(vals: &[u16]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &v in vals {
+            for b in v.to_le_bytes() {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn shanten_v71_packed_fallback_edge_cases_and_bruteforce_parity() {
+        use crate::mahjax_wire::is_five_face;
+        use crate::replay::hand34_waits_mask;
+        use crate::shanten_v71::{
+            HONOR_CODE_COUNT, NodePhase, POW5, SUIT_CODE_COUNT, ShantenInput, ShantenTable,
+            compute_shanten_v71, opponent_tenpai_and_waits, shanten_table,
+        };
+
+        let table = shanten_table(None).expect("load shanten_cache.bin");
+        let packed_slice = match table {
+            ShantenTable::Packed(b) => b,
+            ShantenTable::FallbackDp => panic!("expected Packed shanten_cache.bin in repo"),
+        };
+        assert_eq!(packed_slice.len(), SUIT_CODE_COUNT + HONOR_CODE_COUNT);
+
+        // 1. Packed vs FallbackDp exact agreement across suit + honor codes (incl. 8m9m penchan & 1123455m).
+        let edge_codes = [
+            0usize,
+            POW5[7] + POW5[8],                                     // 8m 9m penchan
+            POW5[6] + POW5[8],                                     // 7m 9m kanchan
+            2 * POW5[0] + POW5[1] + POW5[2] + POW5[3] + 2 * POW5[4], // 1123455m
+            4 * POW5[0] + POW5[1] + POW5[2],                       // 111123m
+            SUIT_CODE_COUNT + 3 * POW5[2] + 2 * POW5[8],           // EEE CCC
+        ];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let eval_direct_hand = |t: &ShantenTable, h: &[u8; TILE_FACES], mc: u8| -> (i8, i8, i8, i8) {
+            let inp = ShantenInput {
+                hand34: h,
+                meld_count: mc,
+                phase: NodePhase::Response,
+                tiles_seen: h,
+                dora_mult: &[0; TILE_FACES],
+                own_red: &[false; TILE_FACES],
+                pub_red: &[false; TILE_FACES],
+                own_discarded_river: &[false; TILE_FACES],
+            };
+            let full = compute_shanten_v71(t, &inp).full_shanten;
+            // Also extract exact chiitoi & kokushi for closed hands.
+            let (mut pairs, mut kinds, mut op, mut ok) = (0i8, 0i8, 0i8, 0i8);
+            for (f, &c) in h.iter().enumerate() {
+                if c >= 2 { pairs += 1; }
+                if c >= 1 { kinds += 1; }
+                if f >= 27 || f.is_multiple_of(9) || f % 9 == 8 {
+                    if c >= 2 { op += 1; }
+                    if c >= 1 { ok += 1; }
+                }
+            }
+            let dp = if mc == 0 { (6 - pairs) + (7 - kinds).max(0) } else { 14 };
+            let do_ = if mc == 0 { 13 - ok - i8::from(op > 0) } else { 14 };
+            (full, dp, do_, full)
+        };
+        // Check Packed vs FallbackDp on edge suit/honor codes by embedding each into a hand.
+        for &code in edge_codes.iter().chain(
+            &(0..120)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        SUIT_CODE_COUNT + (next_u64() as usize % HONOR_CODE_COUNT)
+                    } else {
+                        next_u64() as usize % SUIT_CODE_COUNT
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ) {
+            let mut h = [0u8; TILE_FACES];
+            if code < SUIT_CODE_COUNT {
+                let mut rem = code;
+                for i in (0..9).rev() {
+                    h[i] = (rem % 5) as u8;
+                    rem /= 5;
+                }
+            } else {
+                let mut rem = code - SUIT_CODE_COUNT;
+                for i in (0..7).rev() {
+                    h[27 + i] = (rem % 5) as u8;
+                    rem /= 5;
+                }
+            }
+            let sum: u8 = h.iter().sum();
+            if sum > 14 { continue; }
+            for mc in 0..=3u8 {
+                let (fp, _, _, _) = eval_direct_hand(table, &h, mc);
+                let (ff, _, _, _) = eval_direct_hand(&ShantenTable::FallbackDp, &h, mc);
+                assert_eq!(fp, ff, "Packed vs FallbackDp mismatch for code {code} mc {mc}");
+            }
+        }
+
+        // 2. Open-meld chiitoi/kokushi gate: 1 open meld + 10 distinct orphans + 2m (11 tiles).
+        let mut h_open_orph = [0u8; TILE_FACES];
+        for &f in &[0usize, 8, 9, 17, 18, 26, 27, 28, 29, 30, 1] {
+            h_open_orph[f] = 1;
+        }
+        let out_open = compute_shanten_v71(table, &ShantenInput {
+            hand34: &h_open_orph,
+            meld_count: 1,
+            phase: NodePhase::Discard,
+            tiles_seen: &h_open_orph,
+            dora_mult: &[0; TILE_FACES],
+            own_red: &[false; TILE_FACES],
+            pub_red: &[false; TILE_FACES],
+            own_discarded_river: &[false; TILE_FACES],
+        });
+        assert_eq!(out_open.d_pairs, [14; TILE_FACES], "open meld must gate chiitoi");
+        assert_eq!(out_open.d_orph, [14; TILE_FACES], "open meld must gate kokushi");
+        assert!(out_open.full_shanten >= 4, "open orphan hand must not get kokushi shanten");
+
+        // 3. 4-of-a-kind karaten / base-5 carry guard: 1111m 234p 567p 789s + 9p.
+        let mut h_kara = [0u8; TILE_FACES];
+        h_kara[0] = 4;
+        for &f in &[10usize, 11, 12, 13, 14, 15, 24, 25, 26, 17] {
+            h_kara[f] = 1;
+        }
+        let out_kara = compute_shanten_v71(table, &ShantenInput {
+            hand34: &h_kara,
+            meld_count: 0,
+            phase: NodePhase::Discard,
+            tiles_seen: &h_kara,
+            dora_mult: &[0; TILE_FACES],
+            own_red: &[false; TILE_FACES],
+            pub_red: &[false; TILE_FACES],
+            own_discarded_river: &[false; TILE_FACES],
+        });
+        assert_eq!(out_kara.d_min[17], 1, "1111m 234p 567p 789s is 1-shanten (5th 1m illegal)");
+        assert!(!out_kara.riichi_tenpai[17], "5th-tile 1m karaten must NOT be riichi_tenpai");
+        assert_eq!(out_kara.ukeire_live[17], 122, "all 33 other live faces reduce 1-shanten -> 0");
+        assert_eq!(out_kara.d_min[0], 0, "discarding 1m leaves 0-shanten 9p tanki");
+        assert!(out_kara.riichi_tenpai[0], "discarding 1m leaves valid 9p tanki tenpai");
+        assert_eq!(out_kara.ukeire_live[0], 3, "9p tanki has 3 live 9p remaining");
+        assert!(!out_kara.disc_tenpai_furiten[0], "9p tanki is not furiten");
+
+        // 4. Backstep a == d on complete hand: 123m 456m 789m 123p 55s.
+        let mut h_comp = [0u8; TILE_FACES];
+        for &f in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+            h_comp[f] = 1;
+        }
+        h_comp[22] = 2;
+        let out_comp = compute_shanten_v71(table, &ShantenInput {
+            hand34: &h_comp,
+            meld_count: 0,
+            phase: NodePhase::Discard,
+            tiles_seen: &h_comp,
+            dora_mult: &[0; TILE_FACES],
+            own_red: &[false; TILE_FACES],
+            pub_red: &[false; TILE_FACES],
+            own_discarded_river: &[false; TILE_FACES],
+        });
+        assert_eq!(out_comp.full_shanten, -1);
+        assert_eq!(out_comp.d_min[0], 0);
+        assert!(out_comp.riichi_tenpai[0], "discarding 1m waits on 1m (a==d backstep) & 4m");
+        assert!(out_comp.disc_tenpai_furiten[0], "a==d backstep wait must mark furiten");
+        assert!(out_comp.ukeire_live[0] >= 3, "a==d backstep must count remaining 1m tiles");
+
+        // 5. Brute-force reference parity across 200 random hands (same-group + cross-group + opponent waits).
+        for case in 0..200usize {
+            let mc = (case % 4) as u8;
+            let is_disc = (case & 1) == 0;
+            let target_tiles = 3 * usize::from(4 - mc) + if is_disc { 2 } else { 1 };
+            let mut h = [0u8; TILE_FACES];
+            let mut n = 0usize;
+            while n < target_tiles {
+                let f = (next_u64() as usize) % TILE_FACES;
+                if h[f] < 4 {
+                    h[f] += 1;
+                    n += 1;
+                }
+            }
+            let tiles_seen: [u8; TILE_FACES] = std::array::from_fn(|f| (h[f] + (next_u64() as u8 % 2)).min(4));
+            let dora_mult: [u8; TILE_FACES] = std::array::from_fn(|_| u8::from(next_u64().is_multiple_of(11)));
+            let own_red: [bool; TILE_FACES] = std::array::from_fn(|f| is_five_face(f as u8) && h[f] > 0 && next_u64().is_multiple_of(2));
+            let pub_red: [bool; TILE_FACES] = std::array::from_fn(|f| is_five_face(f as u8) && !own_red[f] && tiles_seen[f] > h[f] && next_u64().is_multiple_of(2));
+            let own_disc: [bool; TILE_FACES] = std::array::from_fn(|_| next_u64().is_multiple_of(7));
+
+            let got = compute_shanten_v71(table, &ShantenInput {
+                hand34: &h,
+                meld_count: mc,
+                phase: if is_disc { NodePhase::Discard } else { NodePhase::Response },
+                tiles_seen: &tiles_seen,
+                dora_mult: &dora_mult,
+                own_red: &own_red,
+                pub_red: &pub_red,
+                own_discarded_river: &own_disc,
+            });
+            if !is_disc {
+                let (tp, wmask) = opponent_tenpai_and_waits(table, &h, mc);
+                let ref_mask = hand34_waits_mask(&h);
+                assert_eq!(wmask, ref_mask, "opponent waits mismatch on case {case}");
+                assert_eq!(tp, ref_mask != 0);
+            } else {
+                for d in 0..TILE_FACES {
+                    if h[d] == 0 { continue; }
+                    let mut hd = h;
+                    hd[d] -= 1;
+                    let (dm, dp, do_, _) = eval_direct_hand(table, &hd, mc);
+                    assert_eq!(got.d_min[d], dm, "d_min mismatch case {case} d {d}");
+                    assert_eq!(got.d_pairs[d], dp, "d_pairs mismatch case {case} d {d}");
+                    assert_eq!(got.d_orph[d], do_, "d_orph mismatch case {case} d {d}");
+                    let (mut ul, mut uk, mut ud, mut rtp, mut fur) = (0u16, 0u8, 0u16, false, false);
+                    for a in 0..TILE_FACES {
+                        if hd[a] >= 4 { continue; }
+                        let mut hda = hd;
+                        hda[a] += 1;
+                        let (nsh, _, _, _) = eval_direct_hand(table, &hda, mc);
+                        if nsh < dm {
+                            let live = u16::from(4u8.saturating_sub(tiles_seen[a]));
+                            ul += live;
+                            if live > 0 {
+                                uk += 1;
+                                let aka = u16::from(is_five_face(a as u8) && !own_red[a] && !pub_red[a]);
+                                ud += u16::from(dora_mult[a]) * live + aka;
+                            }
+                        }
+                        if dm == 0 && nsh == -1 {
+                            rtp = true;
+                            if own_disc[a] || a == d { fur = true; }
+                        }
+                    }
+                    assert_eq!(got.ukeire_live[d], ul, "ukeire_live mismatch case {case} d {d}");
+                    assert_eq!(got.ukeire_kinds[d], uk, "ukeire_kinds mismatch case {case} d {d}");
+                    assert_eq!(got.ukeire_dora[d], ud, "ukeire_dora mismatch case {case} d {d}");
+                    assert_eq!(got.riichi_tenpai[d], rtp, "riichi_tenpai mismatch case {case} d {d}");
+                    assert_eq!(got.disc_tenpai_furiten[d], fur, "furiten mismatch case {case} d {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v71_wire_lut_descriptors_beliefs_and_c_abi_houou_replay() {
+        use crate::mahjax_wire::{
+            ACTION_RIICHI, ACTION_TSUMOGIRI, KIND_RIICHI_DISCARD, SOURCE_ABSENT, f32_to_bf16,
+        };
+        use crate::mahjax_wire_v71::{
+            ACTION_RIICHI_DISCARD_FIRST, ACTION_RIICHI_TSUMOGIRI, RECENCY_STEP_LUT,
+            RECENCY_TURN_LUT, TOKEN_ELEMS_V71, TOKEN_WIDTH_V71,
+        };
+        use crate::replay_v71::replay_mjai_jsonl_v71;
+
+        // 1. Exact Recency LUT verification & canonical checksums (shared with P2-A token_wire_v71.hpp).
+        for (i, &v) in RECENCY_STEP_LUT.iter().enumerate() {
+            assert_eq!(v, f32_to_bf16((-0.08_f64 * i as f64).exp() as f32), "STEP_LUT[{i}]");
+        }
+        for (i, &v) in RECENCY_TURN_LUT.iter().enumerate() {
+            assert_eq!(v, f32_to_bf16((-0.15_f64 * i as f64).exp() as f32), "TURN_LUT[{i}]");
+        }
+        assert_eq!(crc32_u16_le(&RECENCY_STEP_LUT), 0x1C8E_9FF5);
+        assert_eq!(RECENCY_STEP_LUT.iter().map(|&v| u64::from(v)).sum::<u64>(), 3_677_465);
+        assert_eq!(RECENCY_STEP_LUT.iter().fold(0u16, |a, &b| a ^ b), 0x070D);
+        assert_eq!(crc32_u16_le(&RECENCY_TURN_LUT), 0x7E7C_D969);
+        assert_eq!(RECENCY_TURN_LUT.iter().map(|&v| u64::from(v)).sum::<u64>(), 506_220);
+        assert_eq!(RECENCY_TURN_LUT.iter().fold(0u16, |a, &b| a ^ b), 0x01E8);
+
+        // 2. Synthetic Turn-1 Double Riichi + open terminal Pon (1m) + Ankan (P) + post_riichi_turns + B1/B2/B3.
+        let synth = concat!(
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyoutaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"1m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","P","P","P","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","5p","6p","7p","8p","9p","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}"#, "\n",
+            // Seat 0 draws 1m, declares Turn-1 Double Riichi discarding 1m (tsumogiri -> act 124).
+            // Seat 1 has 1m 1m so Seat 1 gets a Pon response window BEFORE ReachAccepted!
+            r#"{"type":"tsumo","actor":0,"pai":"1m"}"#, "\n",
+            r#"{"type":"reach","actor":0}"#, "\n",
+            r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}"#, "\n",
+            // Seat 1 calls Pon on 1m -> ReachAccepted arrives -> Seat 0's double_riichi promotes!
+            r#"{"type":"reach_accepted","actor":0}"#, "\n",
+            r#"{"type":"pon","actor":1,"target":0,"pai":"1m","consumed":["1m","1m"]}"#, "\n",
+            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#, "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"W"}"#, "\n",
+            r#"{"type":"dahai","actor":2,"pai":"W","tsumogiri":true}"#, "\n",
+            r#"{"type":"tsumo","actor":3,"pai":"C"}"#, "\n",
+            r#"{"type":"dahai","actor":3,"pai":"C","tsumogiri":true}"#, "\n",
+            // Seat 0 draws 9p and tsumogiris -> post_riichi_turns == 0 right before this discard, 1/18 after!
+            r#"{"type":"tsumo","actor":0,"pai":"9p"}"#, "\n",
+            r#"{"type":"dahai","actor":0,"pai":"9p","tsumogiri":true}"#, "\n",
+            // Seat 1 draws 8p, declares Ankan of P -> melds: open Pon(1m) + Ankan(P).
+            r#"{"type":"tsumo","actor":1,"pai":"8p"}"#, "\n",
+            r#"{"type":"ankan","actor":1,"consumed":["P","P","P","P"]}"#, "\n",
+            r#"{"type":"dora","dora_marker":"9s"}"#, "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"E"}"#, "\n",
+            r#"{"type":"dahai","actor":1,"pai":"E","tsumogiri":true}"#, "\n",
+            // Seat 0 wins Ron on Seat 1's E!
+            r#"{"type":"hora","actor":0,"target":1,"pai":"E","deltas":[12000,-12000,0,0]}"#, "\n",
+            r#"{"type":"end_kyoku"}"#, "\n",
+            r#"{"type":"end_game"}"#, "\n"
+        );
+        let g = replay_mjai_jsonl_v71(synth.as_bytes(), None).expect("synth v7.1 replay ok");
+        assert!(g.legal_u8.len() >= 8, "expected >= 8 decisions, got {}", g.legal_u8.len());
+        // Decision 0: Seat 0 Turn-1 fused Riichi tsumogiri (124) on 1m (face 0, red 0).
+        let off0 = g.offsets_u32[0] as usize;
+        let lc0 = usize::from(g.legal_u8[0]);
+        let c0 = usize::from(g.chosen_u8[0]);
+        let row0 = &g.actions_i8[(off0 + c0) * ACTION_WIDTH..(off0 + c0 + 1) * ACTION_WIDTH];
+        assert_eq!(
+            row0,
+            &[
+                ACTION_RIICHI_TSUMOGIRI as i8,
+                KIND_RIICHI_DISCARD as i8,
+                SOURCE_ABSENT as i8,
+                0, 0, 1, 1, 0, -1, -1, -1, 0, 0, 0, 0, 0
+            ],
+            "fused riichi tsumogiri descriptor must match canonical §6 layout"
+        );
+        // Legacy ACTION_RIICHI (72) must NEVER appear in ANY row.
+        for r in 0..(g.actions_i8.len() / ACTION_WIDTH) {
+            assert_ne!(g.actions_i8[r * ACTION_WIDTH], ACTION_RIICHI as i8);
+        }
+        // Check Tile col 0 raw count (5m face=4 has hc=1 -> 1.0 = 0x3F80) and col 1 raw own_red (5mr -> 1.0).
+        let t0 = &g.tokens_bf16[0..TOKEN_ELEMS_V71];
+        assert_eq!(t0[4 * TOKEN_WIDTH_V71], 0x3F80);
+        assert_eq!(t0[4 * TOKEN_WIDTH_V71 + 1], 0x3F80);
+        // Decision 1: Seat 1's response to Seat 0's riichi 1m discard (BEFORE ReachAccepted).
+        assert_eq!(g.seats_u8[1], 1);
+        let t1 = &g.tokens_bf16[TOKEN_ELEMS_V71..2 * TOKEN_ELEMS_V71];
+        // Rel seat 3 from seat 1 is seat 0 -> row 34 + 3 = 37: double_riichi (col 28) MUST be 0 before ReachAccepted!
+        assert_eq!(t1[37 * TOKEN_WIDTH_V71 + 28], 0, "double_riichi must be 0 before ReachAccepted");
+        assert_eq!(t1[37 * TOKEN_WIDTH_V71 + 27], 0x3F80, "riichi_declared must be 1");
+        // Genbutsu for opp seat 0 (rel=3 -> tile col 28 + 2*6 = 40) on face 0 (1m): MUST be 1 even before/after call.
+        assert_eq!(t1[40], 0x3F80);
+        // Decision 2: Seat 1's post-Pon discard (AFTER ReachAccepted, 1m was called away = gray!).
+        assert_eq!(g.seats_u8[2], 1);
+        let t2 = &g.tokens_bf16[2 * TOKEN_ELEMS_V71..3 * TOKEN_ELEMS_V71];
+        assert_eq!(t2[37 * TOKEN_WIDTH_V71 + 28], 0x3F80, "double_riichi must promote after ReachAccepted");
+        assert_eq!(t2[37 * TOKEN_WIDTH_V71 + 30], 0x3F80, "riichi_tile_called must be 1 after 1m Pon");
+        assert_eq!(t2[37 * TOKEN_WIDTH_V71 + 39], 0, "post_riichi_turns must be 0 right after riichi discard");
+        // Genbutsu for seat 0 on gray/called 1m (face 0, rel=3 -> col 40) MUST still be 1!
+        assert_eq!(t2[40], 0x3F80, "genbutsu must include gray/called riichi discard");
+        // Seat 1's open Pon of 1m: col 49 all_tanyao == 0, col 51 single_suit == 1 (1m is manzu!).
+        assert_eq!(t2[34 * TOKEN_WIDTH_V71 + 49], 0);
+        assert_eq!(t2[34 * TOKEN_WIDTH_V71 + 51], 0x3F80);
+        // Find Seat 1's post-Ankan(P) discard decision (after Seat 0's 9p discard).
+        let post_ankan_dec = g.seats_u8.len() - 2; // second-to-last is Seat 1's E dahai; last is Seat 0's Ron!
+        assert_eq!(g.seats_u8[post_ankan_dec], 1);
+        let t_pa = &g.tokens_bf16[post_ankan_dec * TOKEN_ELEMS_V71..(post_ankan_dec + 1) * TOKEN_ELEMS_V71];
+        assert_eq!(t_pa[34 * TOKEN_WIDTH_V71 + 50], 0x3F80, "Ankan of P sets melds_has_yakuhai");
+        assert_eq!(t_pa[34 * TOKEN_WIDTH_V71 + 51], 0x3F80, "open Pon 1m + Ankan P keeps single_suit == 1");
+        assert_eq!(
+            t_pa[37 * TOKEN_WIDTH_V71 + 39],
+            f32_to_bf16(1.0 / 18.0),
+            "post_riichi_turns must be 1/18 after 1 subsequent discard"
+        );
+        // B1 on post_ankan_dec (actor=1): P (face 31) has all 4 in Seat 1's Ankan -> tiles_seen[31]==4 -> 255!
+        assert_eq!(g.b1_owner_u8[post_ankan_dec * TILE_FACES + 31], 255);
+        // B2a/B2b on post_ankan_dec (actor=1): rel=3 is Seat 0 (waiting on E, face 27) -> b2a=1, b2b=1<<27!
+        assert_eq!(g.b2a_tenpai_u8[post_ankan_dec * 3 + 2], 1);
+        assert_eq!(g.b2b_waits_u64[post_ankan_dec * 3 + 2], 1u64 << 27);
+        // B3: Seat 0 won (+12000 - 1000 riichi = +11000 -> 11000/24000, outcome=0); Seat 1 dealt in (-12000 -> -0.5, outcome=1).
+        assert_eq!(g.b3_outcome_u8[0], 0);
+        assert!((g.b3_delta_f32[0] - 11_000.0 / 24_000.0).abs() < 1e-6, "unexpected b3 delta[0]={}", g.b3_delta_f32[0]);
+        assert_eq!(g.b3_outcome_u8[1], 1);
+        assert!((g.b3_delta_f32[1] - (-12_000.0 / 24_000.0)).abs() < 1e-6, "unexpected b3 delta[1]={}", g.b3_delta_f32[1]);
+        assert!(lc0 >= 2, "expected >= 2 legal actions on dec 0, got {lc0}");
+
+        // 3. Real Tenhou Houou 2025 replay through C ABI h3_bc_replay_v71_bytes + h3_bc_replay_v71_free.
+        let houou = Path::new("/mnt/samsung_nvme/samsung/mahjong_dataset/tenhou-houou-2025");
+        if houou.is_dir() {
+            let mut tested = 0usize;
+            let mut total_fused_riichi = 0usize;
+            for ent in fs::read_dir(houou).unwrap().flatten() {
+                let p = ent.path();
+                if !p.to_str().is_some_and(|s| s.ends_with(".mjai.json.zst")) { continue; }
+                let raw = fs::read(&p).unwrap();
+                let mut res = H3BcReplayV71Result {
+                    tokens_bf16: ptr::null_mut(), tokens_len_u16: 0,
+                    actions_i8: ptr::null_mut(), actions_len_i8: 0,
+                    offsets_u32: ptr::null_mut(), legal_u8: ptr::null_mut(),
+                    chosen_u8: ptr::null_mut(), seats_u8: ptr::null_mut(),
+                    targets_f32: ptr::null_mut(), b1_owner_u8: ptr::null_mut(),
+                    b2a_tenpai_u8: ptr::null_mut(), b2b_waits_u64: ptr::null_mut(),
+                    b3_delta_f32: ptr::null_mut(), b3_outcome_u8: ptr::null_mut(),
+                    decisions: 0, action_rows: 0, scores: [0; 4], ranks: [0; 4],
+                };
+                // SAFETY: `raw` points to `raw.len()` valid bytes and `res` is a valid writable struct.
+                let rc = unsafe { h3_bc_replay_v71_bytes(raw.as_ptr(), raw.len(), ptr::null(), &mut res) };
+                if rc != 0 { continue; }
+                // SAFETY: `rc == 0` guarantees all output buffers in `res` are valid until `h3_bc_replay_v71_free`.
+                unsafe {
+                    assert!(res.decisions > 100, "expected >100 decisions, got {}", res.decisions);
+                    assert_eq!(res.tokens_len_u16, res.decisions * TOKEN_ELEMS_V71);
+                    assert_eq!(res.actions_len_i8, res.action_rows * ACTION_WIDTH);
+                    let toks = std::slice::from_raw_parts(res.tokens_bf16, res.tokens_len_u16);
+                    assert!(toks.iter().all(|&b| (b & 0x7F80) != 0x7F80), "no NaN/Inf BF16 tokens");
+                    let acts = std::slice::from_raw_parts(res.actions_i8, res.actions_len_i8);
+                    for r in 0..res.action_rows {
+                        let aid = acts[r * ACTION_WIDTH] as u8;
+                        assert_ne!(aid, ACTION_RIICHI as u8, "72 must never appear in v7.1");
+                        assert!(usize::from(aid) < 125, "v7.1 action_id out of range: {aid}");
+                        if (ACTION_RIICHI_DISCARD_FIRST as u8..=ACTION_RIICHI_TSUMOGIRI as u8).contains(&aid) {
+                            total_fused_riichi += 1;
+                        }
+                    }
+                    let b1 = std::slice::from_raw_parts(res.b1_owner_u8, res.decisions * TILE_FACES);
+                    assert!(b1.iter().all(|&v| v <= 3 || v == 255), "invalid b1 class in Houou replay");
+                    let b2a = std::slice::from_raw_parts(res.b2a_tenpai_u8, res.decisions * 3);
+                    let b2b = std::slice::from_raw_parts(res.b2b_waits_u64, res.decisions * 3);
+                    for (&tp, &wm) in b2a.iter().zip(b2b.iter()) {
+                        assert_eq!(tp != 0, wm != 0);
+                    }
+                    let b3d = std::slice::from_raw_parts(res.b3_delta_f32, res.decisions);
+                    let b3o = std::slice::from_raw_parts(res.b3_outcome_u8, res.decisions);
+                    assert!(b3d.iter().all(|&d| (-1.0..=1.0).contains(&d)), "b3_delta out of [-1, 1]");
+                    assert!(b3o.iter().all(|&o| o <= 3), "b3_outcome out of 0..=3");
+                    h3_bc_replay_v71_free(&mut res);
+                    assert!(res.tokens_bf16.is_null(), "free must null out tokens_bf16");
+                }
+                tested += 1;
+                if tested >= 3 { break; }
+            }
+            assert!(tested >= 1, "expected >= 1 real Houou game replayed via C ABI v7.1");
+            assert!(total_fused_riichi >= 1, "expected fused Riichi actions in real Houou games");
+        }
+
+        // 4. C ABI h3_mjai_session_new_v71 fused-Riichi roundtrip.
+        // SAFETY: Passing NULL assets_dir uses auto-discovery and returns a heap-allocated session.
+        let sess = unsafe { h3_mjai_session_new_v71(ptr::null()) };
+        assert!(!sess.is_null(), "h3_mjai_session_new_v71 returned null");
+        // SAFETY: `sess` is non-null and valid until `h3_mjai_session_free`; stack buffers meet required sizes.
+        unsafe {
+            assert_eq!(h3_mjai_session_reset_game(sess, 0, 0), 0);
+            let ev1 = concat!(
+                r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"#,
+                r#""scores":[25000,25000,25000,25000],"dora_marker":"1m","#,
+                r#""tehais":[["1m","2m","3m","4m","5mr","6m","1p","2p","3p","7s","8s","9s","E"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},"#,
+                r#"{"type":"tsumo","actor":0,"pai":"N"}]"#
+            );
+            let mut toks = [0u16; TOKEN_ELEMS_V71];
+            let mut acts = [0i8; 64 * ACTION_WIDTH];
+            let mut lc = 0u8;
+            let mut ids = [0u8; 64];
+            assert_eq!(
+                h3_mjai_session_encode(
+                    sess, 0, ev1.as_ptr().cast::<c_char>(), ev1.len(),
+                    toks.as_mut_ptr(), acts.as_mut_ptr(), 64, &mut lc, ids.as_mut_ptr(),
+                ),
+                0
+            );
+            assert!(ids[..usize::from(lc)].contains(&(ACTION_RIICHI_TSUMOGIRI as u8)), "missing fused riichi 124");
+            assert!(!ids[..usize::from(lc)].contains(&(ACTION_RIICHI as u8)), "legacy 72 must not appear");
+            let mut buf = [0u8; 256];
+            let mut jlen = 0usize;
+            assert_eq!(
+                h3_mjai_session_format_action(
+                    sess, 0, ACTION_RIICHI_TSUMOGIRI as u8, buf.as_mut_ptr().cast::<c_char>(), buf.len(), &mut jlen,
+                ),
+                0
+            );
+            assert_eq!(std::str::from_utf8(&buf[..jlen]).unwrap(), r#"{"type":"reach","actor":0}"#);
+            let ev2 = r#"[{"type":"reach","actor":0}]"#;
+            assert_eq!(
+                h3_mjai_session_encode(
+                    sess, 0, ev2.as_ptr().cast::<c_char>(), ev2.len(),
+                    toks.as_mut_ptr(), acts.as_mut_ptr(), 64, &mut lc, ids.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(lc, 1, "step2 auto-dahai must return lc == 1");
+            assert_eq!(ids[0], ACTION_TSUMOGIRI as u8);
+            assert_eq!(
+                h3_mjai_session_format_action(
+                    sess, 0, ids[0], buf.as_mut_ptr().cast::<c_char>(), buf.len(), &mut jlen,
+                ),
+                0
+            );
+            assert_eq!(
+                std::str::from_utf8(&buf[..jlen]).unwrap(),
+                r#"{"type":"dahai","actor":0,"pai":"N","tsumogiri":true}"#
             );
             h3_mjai_session_free(sess);
         }

@@ -563,7 +563,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
     Tables tables,
     u64 base_seed,
     i8 round_limit,
-    RuleConfig rules
+    RuleConfig rules,
+    bool crn_round_wall_key
 ) {
     // The wall and the four hands are the only live shared arrays.
     __shared__ ResetShared sh;
@@ -588,7 +589,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
             WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
             const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
             const u32 old_deal = cm.deal;
-            shuffle_into_column(sh, tid, seed, old_deal);
+            const u32 wall_key = crn_round_wall_key ? crn_wall_key(0, 0) : old_deal;
+            shuffle_into_column(sh, tid, seed, wall_key);
             if (commit_fresh_round(
                     batch,
                     tables,
@@ -679,8 +681,12 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         };
 
         // Exact lazy wall generation: prepare_next_wall uses this seed and
-        // deal, then start_next_round_or_end_game advances the deal counter.
-        shuffle_into_column(sh, tid, seed, cm.deal);
+        // deal (or deterministic (round, honba) CRN key when enabled), then
+        // start_next_round_or_end_game advances the deal counter.
+        const int next_round = static_cast<int>(cm.round) + (dealer_continues ? 0 : 1);
+        const int next_honba = cm.honba + 1;
+        const u32 wall_key = crn_round_wall_key ? crn_wall_key(next_round, next_honba) : cm.deal;
+        shuffle_into_column(sh, tid, seed, wall_key);
 
         // next_dealer depends only on the carried tenpai bits, so it is known
         // before hands are dealt. Each seat's four hand words go into the shared
@@ -977,7 +983,8 @@ void launch_fast_round_reset(
         tables,
         base_seed,
         config.round_limit,
-        config.rules
+        config.rules,
+        config.crn_round_wall_key
     );
 }
 

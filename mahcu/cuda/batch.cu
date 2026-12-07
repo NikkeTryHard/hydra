@@ -25,6 +25,7 @@
 #include "mahcu/observation.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
+#include "mahcu/token_wire_v71.hpp"
 #include "mahcu/wall.hpp"
 #include "observe.hpp"
 #include "packet.hpp"
@@ -652,6 +653,7 @@ struct CudaBatch::Impl {
     u8* device_terminated = nullptr;
     std::uint16_t* token_bits = nullptr;
     std::int32_t* descriptors = nullptr;
+    ShantenOutV71* device_shanten_v71 = nullptr;
     cudaStream_t stream = nullptr;
     cudaStream_t aux_stream = nullptr;
     // Second side stream: the yaku commit shares no lane with kan or reset, so
@@ -1115,6 +1117,19 @@ struct CudaBatch::Impl {
         );
     }
 
+    void ensure_shanten_v71() {
+        if (device_shanten_v71 != nullptr) {
+            return;
+        }
+        check(
+            cudaMalloc(
+                &device_shanten_v71,
+                static_cast<std::size_t>(games) * sizeof(ShantenOutV71)
+            ),
+            "cudaMalloc device_shanten_v71"
+        );
+    }
+
     ~Impl() {
         if (stream != nullptr) {
             cudaStreamSynchronize(stream);
@@ -1171,6 +1186,9 @@ struct CudaBatch::Impl {
         }
         if (descriptors != nullptr) {
             cudaFree(descriptors);
+        }
+        if (device_shanten_v71 != nullptr) {
+            cudaFree(device_shanten_v71);
         }
         if (states != nullptr) {
             cudaFree(states);
@@ -1971,7 +1989,7 @@ void CudaBatch::reset_with_host_seeds(const u64* h_lane_seeds) {
     check(cudaStreamSynchronize(impl.stream), "reset_with_host_seeds sync");
 }
 
-void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream) {
+void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream, bool fused_riichi) {
     Impl& impl = *impl_;
     if (!impl.fast_eligible() || !impl.fast_valid) {
         throw std::runtime_error("step_cohort_async requires initialized fast-eligible CudaBatch");
@@ -1989,10 +2007,12 @@ void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream) {
     );
     check(cudaGetLastError(), "fast_hot_cohort_step_kernel");
     impl.launch_kan_and_reset_concurrent(s);
+    EngineConfig step_cfg = impl.config;
+    step_cfg.fused_riichi = impl.config.fused_riichi || fused_riichi;
     fast::launch_fast_cold_external_step(
         impl.fast_batch,
         impl.tables,
-        impl.config,
+        step_cfg,
         impl.base_seed,
         act_ptr,
         s
@@ -2035,6 +2055,115 @@ void CudaBatch::encode_packet_compact_v8_async(
     }
     cuda_detail::launch_packet_compact_fast_v8(impl.fast_batch, archive, sideband, s);
     check(cudaGetLastError(), "packet_compact_fast_v8_kernel");
+}
+
+void CudaBatch::encode_packet_v71_async(
+    const CompactArchiveViews& archive,
+    void* cuda_stream,
+    const std::uint8_t* d_public_view_mask
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "encode_packet_v71_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    impl.ensure_shanten_v71();
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    if (archive.d_turn_active != nullptr) {
+        check(cudaMemsetAsync(archive.d_turn_active, 0, sizeof(u32), s), "zero d_turn_active");
+    }
+    cuda_detail::launch_packet_v71_shanten_fast(
+        impl.fast_batch,
+        impl.tables,
+        impl.device_shanten_v71,
+        d_public_view_mask,
+        s
+    );
+    check(cudaGetLastError(), "packet_v71_shanten_fast_kernel");
+    cuda_detail::launch_packet_v71_core_compact_fast(
+        impl.fast_batch,
+        impl.device_shanten_v71,
+        archive,
+        impl.config.rules,
+        d_public_view_mask,
+        s
+    );
+    check(cudaGetLastError(), "packet_v71_core_compact_fast_kernel");
+}
+
+void CudaBatch::encode_packet_v71_dense_async(const PacketV71DenseViews& views, void* cuda_stream) {
+    Impl& impl = *impl_;
+    impl.ensure_shanten_v71();
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    if (impl.fast_valid) {
+        cuda_detail::launch_packet_v71_shanten_fast(
+            impl.fast_batch,
+            impl.tables,
+            impl.device_shanten_v71,
+            views.public_view_mask,
+            s
+        );
+        check(cudaGetLastError(), "packet_v71_shanten_fast_kernel");
+        cuda_detail::launch_packet_v71_core_dense_fast(
+            impl.fast_batch,
+            impl.device_shanten_v71,
+            views,
+            impl.config.rules,
+            s
+        );
+        check(cudaGetLastError(), "packet_v71_core_dense_fast_kernel");
+    } else {
+        impl.ensure_states_synced();
+        cuda_detail::launch_packet_v71_shanten_state(
+            impl.states,
+            impl.games,
+            impl.tables,
+            impl.device_shanten_v71,
+            views.public_view_mask,
+            s
+        );
+        check(cudaGetLastError(), "packet_v71_shanten_state_kernel");
+        cuda_detail::launch_packet_v71_core_dense_state(
+            impl.states,
+            impl.games,
+            impl.device_shanten_v71,
+            views,
+            impl.config.rules,
+            s
+        );
+        check(cudaGetLastError(), "packet_v71_core_dense_state_kernel");
+    }
+}
+
+void CudaBatch::extract_v71_priv_and_belief_async(
+    const PrivBeliefV71Views& views,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    if (impl.fast_valid) {
+        cuda_detail::launch_extract_v71_priv_and_belief_fast(
+            impl.fast_batch,
+            impl.tables,
+            views,
+            s
+        );
+        check(cudaGetLastError(), "extract_v71_priv_and_belief_fast_kernel");
+    } else {
+        impl.ensure_states_synced();
+        cuda_detail::launch_extract_v71_priv_and_belief_state(
+            impl.states,
+            impl.games,
+            impl.tables,
+            views,
+            s
+        );
+        check(cudaGetLastError(), "extract_v71_priv_and_belief_state_kernel");
+    }
 }
 
 void CudaBatch::extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream) {

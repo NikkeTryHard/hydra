@@ -139,7 +139,8 @@ void forward_bf16_model_encoder(
         };
 
         // 1. Token embedding, role bias, norm_in, and (when !attn_res) Layer-0 norm_attn.
-        const bool use_fused_embed = (W == 128) && !cfg.attn_res && (cfg.depth > 0) &&
+        const bool use_fused_embed = (kTokenWidth == 48) && (W == 128) && !cfg.attn_res &&
+            (cfg.depth > 0) &&
             ((reinterpret_cast<std::uintptr_t>(tokens_bf16 + tok_off) & 15U) == 0U);
         if (use_fused_embed) {
             if (run_fp8) {

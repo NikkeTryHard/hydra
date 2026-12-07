@@ -1,0 +1,308 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "hydra3/arena.hpp"
+#include "hydra3/cublas_ctx.hpp"
+#include "hydra3/v71/config.hpp"
+#include "hydra3/v71/model.hpp"
+
+namespace hydra3::v71 {
+
+struct V71OptimConfig {
+    OptimizerKind kind = OptimizerKind::CautiousAdamW;
+    float lr_enc = 3.0e-4F;
+    float lr_scorer = 3.0e-4F;
+    float lr_critic = 3.0e-4F;
+    float min_lr_ratio = 0.05F;
+    float beta1 = 0.9F;
+    float beta2 = 0.95F;
+    float eps = 1.0e-8F;
+    float weight_decay = 0.01F;
+    float anchor_wd = 0.0F;
+    float max_grad_norm = 1.0F;
+    int grad_accum = 1;
+    bool cautious = true;
+    std::uint64_t sr_seed = 0x517CC1B727220A95ULL;
+};
+
+class V71OptimState {
+public:
+    explicit V71OptimState(const V71PolicyParams& params);
+
+    void zero_grad(cudaStream_t stream = nullptr);
+    void reset_moments(cudaStream_t stream = nullptr);
+
+    [[nodiscard]] float* grad_base() noexcept {
+        return d_grad_;
+    }
+
+    [[nodiscard]] const float* grad_base() const noexcept {
+        return d_grad_;
+    }
+
+    [[nodiscard]] float* grad_ptr(const V71PolicyParams& p, int id) noexcept {
+        return d_grad_ + p.specs()[static_cast<std::size_t>(id)].offset_elems;
+    }
+
+    [[nodiscard]] float* m_base() noexcept {
+        return d_m_;
+    }
+
+    [[nodiscard]] float* v_base() noexcept {
+        return d_v_;
+    }
+
+    [[nodiscard]] float* grad_norm_sq() noexcept {
+        return d_norm_sq_;
+    }
+
+    [[nodiscard]] std::uint32_t* nonfinite_flag() noexcept {
+        return d_nonfinite_;
+    }
+
+    [[nodiscard]] float* muon_scratch() noexcept {
+        return d_muon_scratch_;
+    }
+
+    [[nodiscard]] std::uint32_t step() const noexcept {
+        return step_;
+    }
+
+    void set_step(std::uint32_t s) noexcept {
+        step_ = s;
+    }
+
+    void inc_step() noexcept {
+        ++step_;
+    }
+
+private:
+    std::size_t total_numel_ = 0U;
+    std::uint32_t step_ = 0U;
+    GpuArena arena_;
+    float* d_grad_ = nullptr;
+    float* d_m_ = nullptr;
+    float* d_v_ = nullptr;
+    float* d_norm_sq_ = nullptr;
+    std::uint32_t* d_nonfinite_ = nullptr;
+    float* d_muon_scratch_ = nullptr;
+};
+
+struct V71BlockActs {
+    float* x_attn_in = nullptr;  // [B*T, W]
+    float* ln_attn = nullptr;  // [B*T, W]
+    float* ln_attn_rstd = nullptr;  // [B*T]
+    float* qgkv = nullptr;  // [B*T, 4W]
+    float* q_norm = nullptr;  // [B*T, W]
+    float* k_norm = nullptr;  // [B*T, W]
+    float* q_rstd = nullptr;  // [B*T, H]
+    float* k_rstd = nullptr;  // [B*T, H]
+    float* attn_raw = nullptr;  // [B*T, W]
+    float* attn_lse = nullptr;  // [B, H, T]
+    float* attn_gated = nullptr;  // [B*T, W]
+    float* attn_out_pre = nullptr;  // [B*T, W]
+    float* attn_post_rstd = nullptr;  // [B*T]
+
+    float* x_ff_in = nullptr;  // [B*T, W]
+    float* ln_ff = nullptr;  // [B*T, W]
+    float* ln_ff_rstd = nullptr;  // [B*T]
+    float* ff_pre = nullptr;  // [B*T, F]
+    float* ff_act = nullptr;  // [B*T, F]
+    float* ff_out_pre = nullptr;  // [B*T, W]
+    float* ff_post_rstd = nullptr;  // [B*T]
+};
+
+struct V71TrainWorkspace {
+    V71ModelConfig cfg{};
+    PrecisionMode precision = PrecisionMode::Fp32;
+    int max_batch = 0;
+    int max_cands = 0;
+    bool save_gemm_acts = true;
+
+    GpuArena f32_arena;
+    GpuArena bf16_arena;  // 0 bytes when precision != Bf16Sr!
+
+    // Stem + Full 16-sublayer AttnRes state bank (strict IEEE FP32)
+    float* stem_pre_norm = nullptr;  // [B*T, W]
+    float* stem_rstd = nullptr;  // [B*T]
+    float* v_bank = nullptr;  // [2*D + 1, B*T, W]
+    float* alpha_bank = nullptr;  // [2*D + 1, B*T, 2*D + 1]
+    float* rstd_bank = nullptr;  // [2*D + 1, B*T, 2*D + 1]
+    float* enc_pre_final = nullptr;  // [B*T, W]
+    float* enc_final_rstd = nullptr;  // [B*T]
+    float* enc_final = nullptr;  // [B*T, W]
+    std::vector<V71BlockActs> blocks;
+
+    // Scorer saved activations
+    float* edit_in = nullptr;  // [max_cands, 6W]
+    float* edit_pre = nullptr;  // [max_cands, W]
+    float* edit_act = nullptr;  // [max_cands, W]
+    float* desc_in = nullptr;  // [max_cands, 4W]
+    float* desc_out = nullptr;  // [max_cands, W]
+    float* score_n0 = nullptr;  // [max_cands, W]
+    float* score_n0_rstd = nullptr;  // [max_cands]
+    float* score_h1_pre = nullptr;  // [max_cands, W]
+    float* score_h1 = nullptr;  // [max_cands, W]
+    float* score_h1_rstd = nullptr;  // [max_cands]
+    float* z_raw = nullptr;  // [max_cands]
+    float* logits = nullptr;  // [max_cands]
+
+    // PMA-4 + SimBaV2 critic saved activations
+    float* pma_k = nullptr;  // [B*T, W]
+    float* pma_v = nullptr;  // [B*T, W]
+    float* pma_probs = nullptr;  // [B, H, ps, T]
+    float* pma_pool = nullptr;  // [B, ps*W]
+    float* critic_h0 = nullptr;  // [B, W]
+    float* critic_h1_pre = nullptr;  // [B, W]
+    float* critic_h1 = nullptr;  // [B, W]
+    float* critic_res = nullptr;  // [B, W]
+    float* critic_inv_norm = nullptr;  // [B]
+    float* critic_out = nullptr;  // [B, W]
+    float* value_4c = nullptr;  // [B, 4]
+    float* value_hl = nullptr;  // [B, 21]
+
+    // Belief saved activations (when enable_belief_heads)
+    float* b1_tile = nullptr;  // [B, 34, R]
+    float* b1_seat = nullptr;  // [B, 4, R]
+    float* b1_logits = nullptr;  // [B, 34, 4]
+    float* b2a_logits = nullptr;  // [B, 3]
+    float* b2b_tile = nullptr;  // [B, 34, R]
+    float* b2b_seat = nullptr;  // [B, 3, R]
+    float* b2b_logits = nullptr;  // [B, 3, 34]
+    float* b3_in = nullptr;  // [B, 2W]
+    float* b3_pre = nullptr;  // [B, 256]
+    float* b3_act = nullptr;  // [B, 256]
+    float* b3_hl_logits = nullptr;  // [B, 21]
+    float* b3_cls_logits = nullptr;  // [B, 4]
+
+    // Backward scratch buffers (strict FP32)
+    float* dv_bank = nullptr;  // [2*D + 1, B*T, W]
+    float* dy_sub_bank = nullptr;  // [2*D + 1, B*T, W]
+    float* dx_tmp0 = nullptr;  // [B*T, W]
+    float* dx_tmp1 = nullptr;  // [B*T, W]
+    float* dqgkv = nullptr;  // [B*T, 4W]
+    float* dq_norm = nullptr;  // [B*T, W]
+    float* dk_norm = nullptr;  // [B*T, W]
+    float* dff_tmp = nullptr;  // [B*T, F]
+    float* d_edit_in = nullptr;  // [max_cands, 6W]
+    float* d_desc_in = nullptr;  // [max_cands, 4W]
+    float* d_cand_w0 = nullptr;  // [max_cands, W]
+    float* d_cand_w1 = nullptr;  // [max_cands, W]
+    float* d_enc_h = nullptr;  // [B*T, W]
+    float* d_pma_pool = nullptr;  // [B, ps*W]
+    float* d_critic_w0 = nullptr;  // [B, W]
+    float* d_critic_w1 = nullptr;  // [B, W]
+
+    // Optional BF16 GEMM input scratch (nullptr when precision != Bf16Sr!)
+    __nv_bfloat16* bf16_a = nullptr;
+    __nv_bfloat16* bf16_b = nullptr;
+
+    V71TrainWorkspace(
+        V71ModelConfig cfg_in,
+        int max_batch_in,
+        int max_cands_in,
+        PrecisionMode precision_in = PrecisionMode::Fp32
+    );
+
+    [[nodiscard]] std::size_t bf16_arena_bytes() const noexcept {
+        return bf16_arena.bytes();
+    }
+};
+
+struct V71BackwardGrads {
+    const float* d_logits = nullptr;  // [cand_cap]
+    const float* d_value_4c = nullptr;  // [B, 4]
+    const float* d_value_hl = nullptr;  // [B, 21] optional
+    const float* d_b1_logits = nullptr;  // [B, 34, 4] optional
+    const float* d_b2a_logits = nullptr;  // [B, 3] optional
+    const float* d_b2b_logits = nullptr;  // [B, 3, 34] optional
+    const float* d_b3_hl = nullptr;  // [B, 21] optional
+    const float* d_b3_cls = nullptr;  // [B, 4] optional
+    bool detach_critic_enc = false;
+    bool zero_grad_first = false;
+};
+
+class V71PolicyTrainer {
+public:
+    explicit V71PolicyTrainer(
+        std::size_t cublas_ws_bytes = 32U * 1024U * 1024U,
+        bool allow_inplace_reduction = false
+    );
+
+    [[nodiscard]] CublasLtContext& cublas() noexcept {
+        return cublas_;
+    }
+
+    // Shares exact same forward kernel sequence as V71PolicyRunner -> ep0_init_kl == 0.0!
+    void forward(
+        const V71PolicyParams& params,
+        V71TrainWorkspace& ws,
+        const V71ForwardInputs& in,
+        cudaStream_t stream = nullptr
+    );
+
+    void backward(
+        const V71PolicyParams& params,
+        V71TrainWorkspace& ws,
+        V71OptimState& optim,
+        const V71ForwardInputs& in,
+        const V71BackwardGrads& grads,
+        cudaStream_t stream = nullptr
+    );
+
+    // Executes global grad-norm check + Cautious-AdamW (or MuonClip/Pion) + Fair Cast SR sync.
+    void optimizer_step(
+        V71PolicyParams& params,
+        V71OptimState& optim,
+        const V71OptimConfig& opt_cfg,
+        const V71PolicyParams* anchor_params = nullptr,
+        cudaStream_t stream = nullptr
+    );
+
+private:
+    CublasLtContext cublas_;
+};
+
+struct V71MinibatchStepStats {
+    float grad_norm = 0.0F;
+    bool skipped_nonfinite = false;
+    bool stepped = false;
+    std::uint32_t opt_step = 0U;
+    std::uint32_t cand_overflow_count = 0U;
+};
+
+class V71GraphedMinibatchTrainer {
+public:
+    V71GraphedMinibatchTrainer(
+        V71PolicyTrainer& trainer,
+        V71TrainWorkspace& ws,
+        V71OptimState& optim
+    );
+
+    // Executes one microbatch (accumulating grads cleanly over `opt_cfg.grad_accum` steps,
+    // handling `drop_small_tail`, dynamic `cand_cap` overflow check, and sticky-NaN quarantine).
+    V71MinibatchStepStats run_microbatch(
+        V71PolicyParams& params,
+        const V71ForwardInputs& in,
+        const V71BackwardGrads& grads,
+        const V71OptimConfig& opt_cfg,
+        int micro_idx,
+        bool force_step,
+        const V71PolicyParams* anchor_params = nullptr,
+        cudaStream_t stream = nullptr
+    );
+
+private:
+    V71PolicyTrainer& trainer_;
+    V71TrainWorkspace& ws_;
+    V71OptimState& optim_;
+    int accum_count_ = 0;
+};
+
+}  // namespace hydra3::v71

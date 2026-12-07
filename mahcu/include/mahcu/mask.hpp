@@ -22,6 +22,9 @@ MAHCU_HD inline void clear_mask(u8* mask) {
 
 // Sets a face and, for fives, its red twin: kuikae forbids the whole face.
 MAHCU_HD inline void set_tile_type_action(u8* mask, int tile_type, u8 value) {
+    if (tile_type < 0 || tile_type >= kTileTypes) {
+        return;
+    }
     mask[tile_type] = value;
     if (is_five_type(tile_type)) {
         mask[to_red(tile_type)] = value;

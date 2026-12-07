@@ -524,25 +524,27 @@ __global__ __launch_bounds__(
         const bool has_claim = (new_clo | new_chi) != 0U;
         const bool haitei_new = (N == L);
 
-        if (!has_claim) {
-            // Four-wind abortive draw: the reference replaces the whole draw
-            // with the special abort, so this transition hands it back. A
-            // claim would skip the draw entirely, so this only runs here.
-            if (allow_special && N >= kFirstDrawIndex - kPlayers && total_melds == 0U) {
-                const bool all_disc = (dmeta & 0x1FU) > 0U && ((dmeta >> 5U) & 0x1FU) > 0U &&
-                    ((dmeta >> 10U) & 0x1FU) > 0U && ((dmeta >> 15U) & 0x1FU) > 0U;
-                if (all_disc) {
-                    u32 fr = hot[hidx(kFirstRiver)];
-                    if (dcnt_cur == 0U) {
-                        const u32 shift = static_cast<u32>(cur * 8);
-                        fr = (fr & ~(0xFFU << shift)) | (static_cast<u32>(tile) << shift);
-                    }
-                    const u32 f0 = fr & 0xFFU;
-                    if (f0 >= 27U && f0 < 31U && (((fr >> 8U) & 0xFFU) == f0) &&
-                        (((fr >> 16U) & 0xFFU) == f0) && (((fr >> 24U) & 0xFFU) == f0)) {
-                        bounce();
-                        continue;
-                    }
+        // Four-wind abortive draw: check BEFORE `if (!has_claim)` because the
+        // reference (`rules.hpp:420-429`) suppresses Pon/Chi/OpenKan claims
+        // (keeping Ron only) whenever all four seats' first discards are the
+        // same wind. `dmeta` still holds pre-discard counts, so `cur`'s own
+        // discard counts as `> 0`.
+        if (allow_special && N >= kFirstDrawIndex - kPlayers && total_melds == 0U) {
+            const bool all_disc = (cur == 0 || (dmeta & 0x1FU) > 0U) &&
+                (cur == 1 || ((dmeta >> 5U) & 0x1FU) > 0U) &&
+                (cur == 2 || ((dmeta >> 10U) & 0x1FU) > 0U) &&
+                (cur == 3 || ((dmeta >> 15U) & 0x1FU) > 0U);
+            if (all_disc) {
+                u32 fr = hot[hidx(kFirstRiver)];
+                if (dcnt_cur == 0U) {
+                    const u32 shift = static_cast<u32>(cur * 8);
+                    fr = (fr & ~(0xFFU << shift)) | (static_cast<u32>(tile) << shift);
+                }
+                const u32 f0 = fr & 0xFFU;
+                if (f0 >= 27U && f0 < 31U && (((fr >> 8U) & 0xFFU) == f0) &&
+                    (((fr >> 16U) & 0xFFU) == f0) && (((fr >> 24U) & 0xFFU) == f0)) {
+                    bounce();
+                    continue;
                 }
             }
         }

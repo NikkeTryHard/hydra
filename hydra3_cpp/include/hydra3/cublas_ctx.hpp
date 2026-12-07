@@ -19,6 +19,7 @@ enum class GemmDtype : std::uint8_t {
     FP8_E5M2_E4M3_FP32 = 5,  // E5M2 A, E4M3 B -> FP32 C, D (backward dW)
     FP8_E4M3_E4M3 = 6,  // E4M3 A, E4M3 B -> E4M3 D + AMAX_D (fused forward linear + GELU)
     NVFP4_E2M1_BF16 = 7,  // E2M1 A, E2M1 B + VEC16_UE4M3 swizzled scales -> BF16 D
+    TF32 = 8,  // FP32 A, B, C, D with CUBLAS_COMPUTE_32F_FAST_TF32 (portable sm_80/90a/120)
 };
 
 enum class GemmEpilogue : std::uint8_t {
@@ -314,6 +315,22 @@ public:
         gemm(key, x, w, y, bias, aux, stream);
     }
 
+    void linear_tf32(
+        int m,
+        int n,
+        int k,
+        const float* x,
+        const float* w,
+        const float* bias,
+        float* y,
+        GemmEpilogue epilogue,
+        float* aux,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{m, n, k, GemmDtype::TF32, false, true, epilogue, false};
+        gemm(key, x, w, y, bias, aux, stream);
+    }
+
     // Backward for dX(M, K) = dY(M, N) times W(N, K), accumulating into beta times
     // dX when accumulate is true.
     void linear_bwd_dx_bf16(
@@ -362,6 +379,21 @@ public:
         gemm(key, dy, w, dx, nullptr, nullptr, stream);
     }
 
+    void linear_bwd_dx_tf32(
+        int m,
+        int n,
+        int k,
+        const float* dy,
+        const float* w,
+        float* dx,
+        bool accumulate,
+        cudaStream_t stream
+    ) {
+        const GemmKey
+            key{m, k, n, GemmDtype::TF32, false, false, GemmEpilogue::Default, accumulate};
+        gemm(key, dy, w, dx, nullptr, nullptr, stream);
+    }
+
     // Backward for dW(N, K) = dY(M, N) transpose times X(M, K), written as FP32 and
     // accumulated into beta times dW when accumulate is true.
     void linear_bwd_dw_bf16_f32(
@@ -390,6 +422,20 @@ public:
         cudaStream_t stream
     ) {
         const GemmKey key{n, k, m, GemmDtype::FP32, true, false, GemmEpilogue::Default, accumulate};
+        gemm(key, dy, x, dw_f32, nullptr, nullptr, stream);
+    }
+
+    void linear_bwd_dw_tf32(
+        int m,
+        int n,
+        int k,
+        const float* dy,
+        const float* x,
+        float* dw_f32,
+        bool accumulate,
+        cudaStream_t stream
+    ) {
+        const GemmKey key{n, k, m, GemmDtype::TF32, true, false, GemmEpilogue::Default, accumulate};
         gemm(key, dy, x, dw_f32, nullptr, nullptr, stream);
     }
 

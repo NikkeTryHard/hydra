@@ -257,9 +257,31 @@ __global__ void __launch_bounds__(kBlockThreads, 4) v8_hl_gauss_loss_bwd_kernel(
     float sigma,
     float loss_weight
 ) {
+    __shared__ float s_w[kWarpsPerBlock];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    float inv_denom = (batch > 0) ? (1.0f / static_cast<float>(batch)) : 0.0f;
+    if (weights_opt != nullptr) {
+        float w_loc = 0.0f;
+        for (int i = tid; i < batch; i += kBlockThreads) {
+            w_loc += fmaxf(weights_opt[i], 0.0f);
+        }
+        w_loc = warp_reduce_sum(w_loc);
+        if (lane == 0) {
+            s_w[warp] = w_loc;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float w_tot = (lane < kWarpsPerBlock) ? s_w[lane] : 0.0f;
+            w_tot = warp_reduce_sum(w_tot);
+            if (lane == 0) {
+                s_w[0] = (w_tot > 0.0f) ? (1.0f / w_tot) : 0.0f;
+            }
+        }
+        __syncthreads();
+        inv_denom = s_w[0];
+    }
     const int b = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp;
     if (b >= batch || num_bins <= 0 || num_bins > detail::kMaxHlGaussBins) {
         return;
@@ -277,11 +299,10 @@ __global__ void __launch_bounds__(kBlockThreads, 4) v8_hl_gauss_loss_bwd_kernel(
     const float p_tgt = active
         ? detail::hl_gauss_bin_prob(lane, num_bins, targets_f32[b], v_min, v_max, sigma)
         : 0.0f;
-    const float row_w = (weights_opt != nullptr) ? weights_opt[b] : 1.0f;
+    const float row_w = (weights_opt != nullptr) ? fmaxf(weights_opt[b], 0.0f) : 1.0f;
     const float ce_part = active ? (-p_tgt * (z - lse)) : 0.0f;
     const float ce = warp_reduce_sum(ce_part);
-    const float inv_batch = 1.0f / static_cast<float>(batch);
-    const float scale = loss_weight * row_w * inv_batch;
+    const float scale = loss_weight * row_w * inv_denom;
 
     if (active && d_logits_f32 != nullptr) {
         d_logits_f32[off + static_cast<std::size_t>(lane)] = scale * (p_pred - p_tgt);

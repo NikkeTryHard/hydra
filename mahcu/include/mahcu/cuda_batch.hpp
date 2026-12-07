@@ -37,6 +37,21 @@ struct CompactArchiveViews {
     std::uint32_t cap_act = 0U;
 };
 
+// Device-resident dense v7.1 [39, 64] BF16 token + [125, 16] i8 descriptor outputs.
+struct PacketV71DenseViews {
+    std::uint16_t* tokens_bf16 = nullptr;  // [games, 39, 64]
+    std::int8_t* desc_i8 = nullptr;  // [games, 125, 16]
+    const std::uint8_t* public_view_mask = nullptr;  // optional [games]
+};
+
+// Device-resident v7.1 order-invariant 160-float privileged features + B1/B2 targets.
+struct PrivBeliefV71Views {
+    float* priv_f32 = nullptr;  // optional [games, 160]
+    std::uint8_t* b1_owner_u8 = nullptr;  // optional [games, 34]
+    std::uint8_t* b2a_tenpai_u8 = nullptr;  // optional [games, 3]
+    std::uint64_t* b2b_waits_u64 = nullptr;  // optional [games, 3]
+};
+
 // Optional device-resident v8 side-band buffers streamed directly into
 // packet_warp_kernel during Phase 2 (+0 B to KeptState <= 192 B SMEM).
 struct MahcuV8Sideband {
@@ -131,7 +146,11 @@ public:
     DeviceViews device_views();
     void reset_with_seeds_async(const u64* d_lane_seeds, void* cuda_stream = nullptr);
     void reset_with_host_seeds(const u64* h_lane_seeds);
-    void step_cohort_async(const i32* d_actions, void* cuda_stream = nullptr);
+    void step_cohort_async(
+        const i32* d_actions,
+        void* cuda_stream = nullptr,
+        bool fused_riichi = false
+    );
     void encode_packet_compact_async(
         const CompactArchiveViews& archive,
         void* cuda_stream = nullptr
@@ -139,6 +158,20 @@ public:
     void encode_packet_compact_v8_async(
         const CompactArchiveViews& archive,
         const MahcuV8Sideband& sideband,
+        void* cuda_stream = nullptr
+    );
+    // v7.1 2-kernel zero-spill [39, 64] BF16 + fused-Riichi [K, 16] i8 encoders.
+    void encode_packet_v71_async(
+        const CompactArchiveViews& archive,
+        void* cuda_stream = nullptr,
+        const std::uint8_t* d_public_view_mask = nullptr
+    );
+    void encode_packet_v71_dense_async(
+        const PacketV71DenseViews& views,
+        void* cuda_stream = nullptr
+    );
+    void extract_v71_priv_and_belief_async(
+        const PrivBeliefV71Views& views,
         void* cuda_stream = nullptr
     );
     void extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream = nullptr);

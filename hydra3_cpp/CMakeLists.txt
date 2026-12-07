@@ -127,6 +127,25 @@ target_compile_options(hydra3_v8_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
 )
 
+add_library(hydra3_v71_kernels STATIC
+    cuda/v71/v71_rmsnorm_gelu.cu
+    cuda/v71/v71_attn_g1_fp32.cu
+    cuda/v71/v71_sublayer_attnres.cu
+    cuda/v71/v71_scorer_softcap.cu
+    cuda/v71/v71_pma_simbav2_critic.cu
+    cuda/v71/v71_belief_heads.cu
+    cuda/v71/v71_opt_cautious_adamw.cu
+    cuda/v71/v71_opt_muon_pion.cu
+)
+target_include_directories(hydra3_v71_kernels PUBLIC include PRIVATE cuda)
+target_compile_features(hydra3_v71_kernels PUBLIC cxx_std_20)
+target_link_libraries(hydra3_v71_kernels PUBLIC hydra3_host mahcu_cuda CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+set_target_properties(hydra3_v71_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_v71_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+
 add_library(hydra3_nn STATIC
     cuda/g4/g4_profile.cu
     cuda/g4/mxfp8_dw_sm120a_g4.cu
@@ -142,6 +161,7 @@ add_library(hydra3_nn STATIC
     cuda/g4/trainer_attnres_defer_g4.cu
     cuda/g4/trainer_bf16_bwd_enc_g4.cu
     cuda/core/cublas_plan.cu
+    cuda/core/cublas_fp32_plan.cu
     cuda/core/cublas_exec.cu
     cuda/core/fp8.cu
     cuda/v7/nvfp4_opp.cu
@@ -205,12 +225,18 @@ add_library(hydra3_nn STATIC
     cuda/legacy/trainer_fp32_bwd.cu
     cuda/runtime/trainer_loop.cu
     cuda/runtime/io_corpus_gpu.cu
+    cuda/v71/v71_model_params.cu
+    cuda/v71/v71_model_fwd.cu
+    cuda/v71/v71_trainer_ws.cu
+    cuda/v71/v71_trainer_fwd.cu
+    cuda/v71/v71_trainer_bwd.cu
+    cuda/v71/v71_trainer_loop.cu
     src/checkpoint.cpp
     src/evaluator.cpp
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_20)
-target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels hydra3_v71_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_nn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -309,6 +335,55 @@ add_test(NAME hydra3_gtest_v8_kernels
     COMMAND hydra3_gtest_v8_kernels --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v8_kernels PROPERTIES LABELS "gpu;unit;v8" RESOURCE_GROUPS "gpu:1" COST 10)
+
+add_executable(hydra3_gtest_v71_kernels tests/gtest_v71_kernels.cu)
+target_link_libraries(hydra3_gtest_v71_kernels PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_kernels PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_kernels
+    COMMAND hydra3_gtest_v71_kernels --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_kernels PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 12)
+
+add_executable(hydra3_gtest_v71_fp32 tests/gtest_v71_fp32.cu)
+target_link_libraries(hydra3_gtest_v71_fp32 PRIVATE hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_fp32 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_fp32 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_fp32 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_fp32
+    COMMAND hydra3_gtest_v71_fp32 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_fp32 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
+
+add_executable(hydra3_gtest_v71_wire tests/gtest_v71_wire.cu)
+target_link_libraries(hydra3_gtest_v71_wire PRIVATE hydra3_nn mahcu_cuda GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_wire PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+if(HYDRA3_HAS_BC_RUST_LIB)
+    target_compile_definitions(hydra3_gtest_v71_wire PRIVATE HYDRA3_HAS_BC_RUST=1)
+    target_link_libraries(hydra3_gtest_v71_wire PRIVATE hydra3_bc_rust m)
+endif()
+set_target_properties(hydra3_gtest_v71_wire PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_wire PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_wire
+    COMMAND hydra3_gtest_v71_wire --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_wire PROPERTIES LABELS "gpu;unit;v71;parity" RESOURCE_GROUPS "gpu:1" COST 16)
+
+add_executable(hydra3_gradcheck_v71 tests/test_gradcheck_v71.cu)
+target_link_libraries(hydra3_gradcheck_v71 PRIVATE hydra3_nn)
+set_target_properties(hydra3_gradcheck_v71 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gradcheck_v71 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gradcheck_v71
+    COMMAND hydra3_gradcheck_v71
+)
+set_tests_properties(hydra3_gradcheck_v71 PROPERTIES LABELS "gpu;gradcheck;v71" RESOURCE_GROUPS "gpu:1" COST 18)
 
 foreach(_gtest_spec
     "hydra3_gtest_mxfp8;tests/gtest_mxfp8_gemm.cu;mxfp8.;20"
@@ -458,6 +533,52 @@ add_test(NAME mahcu_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
 )
 set_tests_properties(mahcu_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME mahcu_v71_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_wire>
+        packet_v71_shanten_kernel
+        packet_v71_core_kernel
+        extract_v71_priv_and_belief_kernel
+)
+set_tests_properties(mahcu_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_kernels>
+        v71_rmsnorm_fwd_kernel
+        v71_rmsnorm_bwd_kernel
+        v71_gelu_erff_fwd_kernel
+        v71_gelu_erff_bwd_kernel
+        v71_qk_rmsnorm_fwd_kernel
+        v71_qk_rmsnorm_bwd_kernel
+        v71_attn_g1_fwd_fp32_kernel
+        v71_attn_g1_bwd_fp32_kernel
+        v71_sublayer_attnres_fwd_kernel
+        v71_sublayer_attnres_bwd_kernel
+        v71_sublayer_attnres_pull_bwd_kernel
+        v71_scorer_edit_gather_fwd_kernel
+        v71_scorer_edit_gather_bwd_kernel
+        v71_scorer_dot_softcap_fwd_kernel
+        v71_scorer_dot_softcap_bwd_kernel
+        v71_pma4_fwd_kernel
+        v71_pma4_bwd_kernel
+        v71_simbav2_fwd_kernel
+        v71_simbav2_bwd_kernel
+        v71_hl_gauss_loss_bwd_kernel
+        v71_belief_bilinear_fwd_kernel
+        v71_belief_bilinear_bwd_kernel
+        v71_belief_loss_bwd_kernel
+        v71_grad_norm_sq_kernel
+        v71_cautious_adamw_step_kernel
+        v71_cast_f32_to_bf16_kernel
+        v71_cast_bf16_to_f32_kernel
+        v71_muon_prep_kernel
+        v71_muon_frob_norm_kernel
+        v71_muon_gram_kernel
+        v71_muon_ax_kernel
+        v71_muon_ns_combine_kernel
+        v71_muon_apply_kernel
+)
+set_tests_properties(hydra3_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
 add_test(NAME hydra3_nn_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
@@ -704,6 +825,9 @@ add_custom_target(test-sanitizer
         hydra3_gtest_attn
         hydra3_gtest_mxfp8
         hydra3_gtest_v8_kernels
+        hydra3_gtest_v71_kernels
+        hydra3_gtest_v71_fp32
+        hydra3_gtest_v71_wire
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -734,6 +858,9 @@ add_custom_target(check-all
         hydra3_gtest_attn
         hydra3_gtest_mxfp8
         hydra3_gtest_v8_kernels
+        hydra3_gtest_v71_kernels
+        hydra3_gtest_v71_fp32
+        hydra3_gtest_v71_wire
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -742,6 +869,7 @@ add_custom_target(check-all
         hydra3_test_phase1
         hydra3_parity_test
         hydra3_gradcheck
+        hydra3_gradcheck_v71
     COMMENT "Running full parallel verification (static analysis || test-fast, then GPU sanitizers)"
     USES_TERMINAL
     VERBATIM

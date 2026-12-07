@@ -24,6 +24,14 @@ inline constexpr int kActionPass = 84;
 inline constexpr int kActionKyuushu = 85;
 inline constexpr int kActionDummy = 86;
 
+// v7.1 single-step fused Riichi action ids:
+//   87..123 = declare Riichi + tedashi discard of tile37 (action - 87)
+//   124     = declare Riichi + tsumogiri discard
+// Legacy kActionRiichi (72) and kMaxActions (87) remain unchanged for MahJax parity.
+inline constexpr int kActionRiichiDiscardFirst = 87;
+inline constexpr int kActionRiichiTsumogiri = 124;
+inline constexpr int kNumActionsV71 = 125;
+
 // Behavioural categories, matching MahJax's ACTION_KIND dispatch.
 enum class ActionKind : i8 {
     kDiscard = 0,
@@ -44,6 +52,15 @@ MAHCU_HD inline bool is_discard_action(int action) {
 
 MAHCU_HD inline bool is_self_kan_action(int action) {
     return action >= kTileTypesWithRed && action < kActionTsumogiri;
+}
+
+MAHCU_HD inline bool is_fused_riichi_action(int action) {
+    return action >= kActionRiichiDiscardFirst && action <= kActionRiichiTsumogiri;
+}
+
+MAHCU_HD inline int fused_riichi_discard_action(int action) {
+    return action == kActionRiichiTsumogiri ? kActionTsumogiri
+                                            : (action - kActionRiichiDiscardFirst);
 }
 
 MAHCU_HD inline bool is_chi_action(int action) {

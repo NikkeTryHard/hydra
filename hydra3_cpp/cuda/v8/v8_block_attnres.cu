@@ -123,6 +123,7 @@ __global__ __launch_bounds__(
             }
         }
     } else {
+        const float kInvSqrtW = rsqrtf(static_cast<float>(kWidth));
 #pragma unroll
         for (int k = 0; k < kN; ++k) {
             float sq_sum = 0.0f;
@@ -150,7 +151,7 @@ __global__ __launch_bounds__(
             if (lane == 0) {
                 const float rk = rsqrtf(sq_sum * kInvW + rms_eps);
                 s_rms_inv[warp][k] = rk;
-                s_alpha[warp][k] = qdot * rk;
+                s_alpha[warp][k] = qdot * rk * kInvSqrtW;
             }
         }
         __syncwarp();
@@ -480,6 +481,7 @@ __global__ __launch_bounds__(128, 8) void v8_block_attnres_rmsnorm_bwd_kernel(
     }
 
     if constexpr (kN > 1) {
+        const float kInvSqrtW = rsqrtf(static_cast<float>(kWidth));
         __syncwarp();
         if (lane == 0) {
             float mean_da = 0.0f;
@@ -489,7 +491,7 @@ __global__ __launch_bounds__(128, 8) void v8_block_attnres_rmsnorm_bwd_kernel(
             }
 #pragma unroll
             for (int k = 0; k < kN; ++k) {
-                s_d_logit[warp][k] = s_alpha[warp][k] * (s_d_alpha[warp][k] - mean_da);
+                s_d_logit[warp][k] = s_alpha[warp][k] * (s_d_alpha[warp][k] - mean_da) * kInvSqrtW;
             }
         }
         __syncwarp();

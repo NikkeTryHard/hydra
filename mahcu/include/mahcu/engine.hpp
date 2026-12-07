@@ -17,7 +17,31 @@ struct EngineConfig {
     i8 round_limit = 7;  // South-4 is index 7
     bool one_round = false;
     bool auto_round_end = true;
+    // v7.1 extensions (default false preserves 100% MahJax red_4p parity):
+    bool fused_riichi = false;
+    bool crn_round_wall_key = false;
 };
+
+// Deterministic CRN wall key from (round, honba) so same-kyoku siblings see
+// identical walls regardless of earlier renchan/abort deal counts.
+MAHCU_HD constexpr u32 crn_wall_key(int round_idx, int honba) noexcept {
+    return (static_cast<u32>(round_idx & 0xFFFF) << 16U) | static_cast<u32>(honba & 0xFFFF);
+}
+
+MAHCU_HD inline u32 next_round_wall_key(const State& state, u32 deal, bool crn_key) noexcept {
+    if (!crn_key) {
+        return deal;
+    }
+    const bool dealer_continues = will_dealer_continue(state);
+    bool any_won = false;
+    for (int player = 0; player < kPlayers; ++player) {
+        any_won = any_won || state.players.has_won[player] != 0;
+    }
+    const int next_round = dealer_continues ? static_cast<int>(state.round.round)
+                                            : static_cast<int>(state.round.round) + 1;
+    const int next_honba = (!any_won || dealer_continues) ? (state.round.honba + 1) : 0;
+    return crn_wall_key(next_round, next_honba);
+}
 
 MAHCU_HD inline void calc_wind(int east_player, i8* wind) {
     for (int player = 0; player < kPlayers; ++player) {
@@ -110,7 +134,10 @@ MAHCU_HD inline void step_core(
     }
 
     if (action == kActionKyuushu && !slot.ready) {
-        prepare_next_wall(tables, config.rules, seed, deal, slot);
+        const u32 wall_key = config.crn_round_wall_key
+            ? crn_wall_key(static_cast<int>(state.round.round), state.round.honba + 1)
+            : deal;
+        prepare_next_wall(tables, config.rules, seed, wall_key, slot);
         ++deal;
     }
 
@@ -130,7 +157,8 @@ MAHCU_HD inline void step_core(
     if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
         !state.terminated) {
         if (!slot.ready) {
-            prepare_next_wall(tables, config.rules, seed, deal, slot);
+            const u32 wall_key = next_round_wall_key(state, deal, config.crn_round_wall_key);
+            prepare_next_wall(tables, config.rules, seed, wall_key, slot);
             ++deal;
         }
         start_next_round_or_end_game<kLazyYaku>(tables, state, slot.round, config.rules);
@@ -170,6 +198,35 @@ MAHCU_HD inline void step(
     step_core<false>(tables, state, action, slot, 0, unused_deal, config);
 }
 
+// External action step supporting optional single-step fused Riichi (87..124).
+// When kFusedRiichi is enabled and action is in [87, 124] with kActionRiichi
+// legal, executes step_core(kActionRiichi) followed immediately by
+// step_core(tile_act) atomically; callers count this as one decision.
+template <bool kLazyYaku = false, bool kFusedRiichi = false>
+MAHCU_HD inline void step_core_external(
+    const Tables& tables,
+    State& state,
+    int action,
+    WallSlot& slot,
+    u64 seed,
+    u32& deal,
+    const EngineConfig& config
+) {
+    if constexpr (kFusedRiichi) {
+        if (is_fused_riichi_action(action) && !state.terminated && !state.truncated &&
+            state.players.legal_action_mask[state.current_player][kActionRiichi] != 0) {
+            const int tile_act = fused_riichi_discard_action(action);
+            slot.ready = false;
+            step_core<kLazyYaku>(tables, state, kActionRiichi, slot, seed, deal, config);
+            slot.ready = false;
+            step_core<kLazyYaku>(tables, state, tile_act, slot, seed, deal, config);
+            return;
+        }
+    }
+    slot.ready = false;
+    step_core<kLazyYaku>(tables, state, action, slot, seed, deal, config);
+}
+
 // Generated-wall entry point: the round wall is produced only when the step
 // actually transitions. This removes MahJax's per-step dead shuffle.
 template <bool kLazyYaku = false>
@@ -182,7 +239,11 @@ MAHCU_HD inline void step_with_seed(
     const EngineConfig& config
 ) {
     WallSlot slot;
-    step_core<kLazyYaku>(tables, state, action, slot, seed, deal, config);
+    if (config.fused_riichi) {
+        step_core_external<kLazyYaku, true>(tables, state, action, slot, seed, deal, config);
+    } else {
+        step_core<kLazyYaku>(tables, state, action, slot, seed, deal, config);
+    }
 }
 
 // Start a fresh hanchan. `deal` advances only when a wall is drawn.
@@ -197,7 +258,8 @@ MAHCU_HD inline void reset_with_seed(
     WallRng rng{seed ^ 0xA5A5A5A5DEADBEEFULL};
     const int dealer = static_cast<int>(rng_below(rng, kPlayers));
     WallSlot slot;
-    prepare_next_wall(tables, config.rules, seed, deal, slot);
+    const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;
+    prepare_next_wall(tables, config.rules, seed, wall_key, slot);
     ++deal;
     reset_with_dealer<kLazyYaku>(tables, state, dealer, slot.round, config);
 }

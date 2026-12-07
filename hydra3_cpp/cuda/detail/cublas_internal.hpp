@@ -96,6 +96,7 @@ inline std::size_t nvfp4_scale_tensor_bytes(int outer, int inner) noexcept {
 inline cudaDataType_t row_major_a_dtype(GemmDtype dt) noexcept {
     switch (dt) {
         case GemmDtype::FP32:
+        case GemmDtype::TF32:
             return CUDA_R_32F;
         case GemmDtype::BF16:
         case GemmDtype::BF16_OUT_FP32:
@@ -119,6 +120,7 @@ inline cudaDataType_t row_major_a_dtype(GemmDtype dt) noexcept {
 inline cudaDataType_t row_major_b_dtype(GemmDtype dt) noexcept {
     switch (dt) {
         case GemmDtype::FP32:
+        case GemmDtype::TF32:
             return CUDA_R_32F;
         case GemmDtype::BF16:
         case GemmDtype::BF16_OUT_FP32:
@@ -141,6 +143,7 @@ inline cudaDataType_t row_major_b_dtype(GemmDtype dt) noexcept {
 inline cudaDataType_t output_dtype(GemmDtype dt) noexcept {
     switch (dt) {
         case GemmDtype::FP32:
+        case GemmDtype::TF32:
         case GemmDtype::BF16_OUT_FP32:
         case GemmDtype::FP8_E5M2_E4M3_FP32:
             return CUDA_R_32F;

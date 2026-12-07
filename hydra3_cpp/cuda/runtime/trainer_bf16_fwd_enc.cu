@@ -82,7 +82,8 @@ void forward_bf16_encoder(
         const std::size_t lse_off = static_cast<std::size_t>(c) * static_cast<std::size_t>(b_ch) *
             static_cast<std::size_t>(cfg.heads * kTokenCount);
 
-        const bool use_fused_embed = (W == 128) && !cfg.attn_res && (cfg.depth > 0) &&
+        const bool use_fused_embed = (kTokenWidth == 48) && (W == 128) && !cfg.attn_res &&
+            (cfg.depth > 0) &&
             ((reinterpret_cast<std::uintptr_t>(tokens_bf16 + tok_off) & 15U) == 0U);
         if (use_fused_embed) {
             if (run_fp8) {

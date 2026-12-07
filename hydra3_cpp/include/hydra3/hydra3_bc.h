@@ -72,6 +72,27 @@ typedef struct H3BcReplayResult {
     uint8_t max_readout_tokens;
 } H3BcReplayResult;
 
+typedef struct H3BcReplayV71Result {
+    uint16_t* tokens_bf16;
+    size_t tokens_len_u16;
+    int8_t* actions_i8;
+    size_t actions_len_i8;
+    uint32_t* offsets_u32;
+    uint8_t* legal_u8;
+    uint8_t* chosen_u8;
+    uint8_t* seats_u8;
+    float* targets_f32;
+    uint8_t* b1_owner_u8;
+    uint8_t* b2a_tenpai_u8;
+    uint64_t* b2b_waits_u64;
+    float* b3_delta_f32;
+    uint8_t* b3_outcome_u8;
+    size_t decisions;
+    size_t action_rows;
+    int32_t scores[4];
+    uint8_t ranks[4];
+} H3BcReplayV71Result;
+
 // 1. Index or load a deduplicated shuffled MJAI corpus manifest. Returns NULL on error.
 H3BcManifest* h3_bc_index_corpus(
     const char* root_dir,
@@ -126,12 +147,25 @@ int h3_bc_replay_bytes(const uint8_t* raw, size_t raw_len, H3BcReplayResult* out
 // 8. Free buffers allocated by h3_bc_replay_bytes.
 void h3_bc_replay_free(H3BcReplayResult* res);
 
+// 8b. Replay raw (or .gz/.zst compressed) MJAI bytes directly into Hydra3 v7.1
+//     [39, 64] BF16 tokens, fused-Riichi [K, 16] i8 descriptors (0..124), and B1/B2/B3 targets.
+int h3_bc_replay_v71_bytes(
+    const uint8_t* raw,
+    size_t raw_len,
+    const char* assets_dir_or_null,
+    H3BcReplayV71Result* out
+);
+
+// 8c. Free buffers allocated by h3_bc_replay_v71_bytes.
+void h3_bc_replay_v71_free(H3BcReplayV71Result* res);
+
 // 9. Thread-local last error message (NUL-terminated, valid until next h3_bc_* call on thread).
 const char* h3_bc_last_error(void);
 
 // 10. Stateful zero-leakage live MJAI session pool for `hydra3 mjai-serve`.
 //     Tracks only the focal `player_id`'s private hand plus public table state.
 H3MjaiSession* h3_mjai_session_new(void);
+H3MjaiSession* h3_mjai_session_new_v71(const char* assets_dir_or_null);
 void h3_mjai_session_free(H3MjaiSession* s);
 int h3_mjai_session_reset_game(H3MjaiSession* s, uint32_t slot, uint8_t player_id);
 int h3_mjai_session_encode(

@@ -1212,7 +1212,8 @@ __global__ void fast_reset_fallback_kernel(
         WallSlot slot;
         WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
         const int dealer = static_cast<int>(rng_below(drng, kPlayers));
-        prepare_next_wall(tables, config.rules, seed, deal, slot);
+        const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;
+        prepare_next_wall(tables, config.rules, seed, wall_key, slot);
         ++deal;
         State state;
         reset_with_dealer(tables, state, dealer, slot.round, config);
@@ -1376,7 +1377,9 @@ __global__ void self_play_cold_kernel(
                 }
                 if (config.auto_round_end && !config.one_round && state.round.terminated_round &&
                     !state.terminated) {
-                    prepare_next_wall(tables, config.rules, seed, deal, slot);
+                    const u32 wall_key =
+                        next_round_wall_key(state, deal, config.crn_round_wall_key);
+                    prepare_next_wall(tables, config.rules, seed, wall_key, slot);
                     ++deal;
                     start_next_round_or_end_game<true>(tables, state, slot.round, config.rules);
                 }
@@ -1406,7 +1409,8 @@ __global__ void self_play_cold_kernel(
                     // reused instead of a fresh 432 B local copy per reset.
                     WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
                     const int dealer = static_cast<int>(rng_below(drng, kPlayers));
-                    prepare_next_wall(tables, config.rules, seed, deal, slot);
+                    const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;
+                    prepare_next_wall(tables, config.rules, seed, wall_key, slot);
                     ++deal;
                     reset_with_dealer<true>(tables, state, dealer, slot.round, config);
                 }
@@ -1464,7 +1468,7 @@ __global__ void self_play_cold_kernel(
 // `kExternalAction` drives the one-step externally supplied action variant: at
 // most one decision, no policy RNG, and the supplied action is applied even
 // when it is illegal so the reference penalty path runs unchanged.
-template <bool kExternalAction>
+template <bool kExternalAction, bool kFusedRiichi = false>
 __global__ void fast_cold_warp_kernel(
     DeviceBatch batch,
     Tables tables,
@@ -1522,20 +1526,35 @@ __global__ void fast_cold_warp_kernel(
                     // reset-then-step sequence of the reference `step_kernel`.
                     WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
                     const int dealer = static_cast<int>(rng_below(drng, kPlayers));
-                    prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
+                    const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : sh.deal;
+                    prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                     ++sh.deal;
                     reset_with_dealer<true>(tables, sh.state, dealer, sh.slot.round, config);
                     const int act = ext_actions[lane];
-                    sh.slot.ready = false;
-                    step_core<true>(tables, sh.state, act, sh.slot, seed, sh.deal, config);
+                    step_core_external<true, kFusedRiichi>(
+                        tables,
+                        sh.state,
+                        act,
+                        sh.slot,
+                        seed,
+                        sh.deal,
+                        config
+                    );
                     ++dec_done;
                     ran_step = true;
                 } else if (mode == kColdFullStep) {
                     // The supplied action bypasses the legal mask exactly like
                     // `step_kernel`, so out-of-range actions take the penalty.
                     const int act = ext_actions[lane];
-                    sh.slot.ready = false;
-                    step_core<true>(tables, sh.state, act, sh.slot, seed, sh.deal, config);
+                    step_core_external<true, kFusedRiichi>(
+                        tables,
+                        sh.state,
+                        act,
+                        sh.slot,
+                        seed,
+                        sh.deal,
+                        config
+                    );
                     ++dec_done;
                     ran_step = true;
                 } else if (mode == kColdAdvanceOnly) {
@@ -1550,7 +1569,9 @@ __global__ void fast_cold_warp_kernel(
                     }
                     if (config.auto_round_end && !config.one_round &&
                         sh.state.round.terminated_round && !sh.state.terminated) {
-                        prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
+                        const u32 wall_key =
+                            next_round_wall_key(sh.state, sh.deal, config.crn_round_wall_key);
+                        prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                         ++sh.deal;
                         start_next_round_or_end_game<true>(
                             tables,
@@ -1596,7 +1617,9 @@ __global__ void fast_cold_warp_kernel(
                     }
                     if (config.auto_round_end && !config.one_round &&
                         sh.state.round.terminated_round && !sh.state.terminated) {
-                        prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
+                        const u32 wall_key =
+                            next_round_wall_key(sh.state, sh.deal, config.crn_round_wall_key);
+                        prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                         ++sh.deal;
                         start_next_round_or_end_game<true>(
                             tables,
@@ -1628,7 +1651,9 @@ __global__ void fast_cold_warp_kernel(
                         if (sh.state.terminated || sh.state.truncated) {
                             WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
                             const int dealer = static_cast<int>(rng_below(drng, kPlayers));
-                            prepare_next_wall(tables, config.rules, seed, sh.deal, sh.slot);
+                            const u32 wall_key =
+                                config.crn_round_wall_key ? crn_wall_key(0, 0) : sh.deal;
+                            prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                             ++sh.deal;
                             reset_with_dealer<true>(
                                 tables,
@@ -1826,7 +1851,12 @@ void launch_fast_cold_external_step(
     if (!configured) {
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
         (void)cudaFuncSetAttribute(
-            fast_cold_warp_kernel<true>,
+            fast_cold_warp_kernel<true, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            fast_cold_warp_kernel<true, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1840,8 +1870,25 @@ void launch_fast_cold_external_step(
     }
     // The relative target (-1) with the external flag means "at most one
     // decision, no policy RNG"; the supplied action is applied either way.
-    fast_cold_warp_kernel<true>
-        <<<blocks, kColdWarpThreads, 0, stream>>>(batch, tables, config, base_seed, -1, actions);
+    if (config.fused_riichi) {
+        fast_cold_warp_kernel<true, true><<<blocks, kColdWarpThreads, 0, stream>>>(
+            batch,
+            tables,
+            config,
+            base_seed,
+            -1,
+            actions
+        );
+    } else {
+        fast_cold_warp_kernel<true, false><<<blocks, kColdWarpThreads, 0, stream>>>(
+            batch,
+            tables,
+            config,
+            base_seed,
+            -1,
+            actions
+        );
+    }
 }
 
 void launch_fast_drain_stragglers(
