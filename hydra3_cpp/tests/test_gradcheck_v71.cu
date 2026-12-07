@@ -395,7 +395,11 @@ void gc_pma_simba_hlgauss() {
     chk("pma4.d_v_proj", vp, dv, ev_pma);
 
     Df sx = rnd(hsdo.size(), -0.8F, 0.8F), sr = rnd(hsdo.size(), -0.8F, 0.8F);
-    Df sa = rnd(sz(kW), 0.1F, 0.9F), so(sx.n), sinv(sz(kB)), sdo(hsdo);
+    Vf hsa = mrand(sz(kW), 0.15F, 0.85F);
+    for (std::size_t i = 0U; i < hsa.size(); i += 2U) {
+        hsa[i] = -hsa[i];
+    }
+    Df sa(hsa), so(sx.n), sinv(sz(kB)), sdo(hsdo);
     Df sdx(sx.n), sdr(sr.n), sda(sa.n);
     const SimBaV2V71Config sc{kB, kW, 1.0e-6F};
     auto ev_sb = [&]() {

@@ -1,19 +1,25 @@
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <numbers>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
+#include "../src/v71_bc_buffers.hpp"
 #include "hydra3/build_info.hpp"
+#include "hydra3/io_safetensors.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/config.hpp"
@@ -363,6 +369,129 @@ TEST(V71BcCpu, ParseV71BcOptionsFlags) {
     EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus -1")), std::exception);
     EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus 65")), std::exception);
     EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus two")), std::exception);
+}
+
+TEST(V71BcCpu, ParseV711RootCauseFlagsAndValidation) {
+    const V71BcOptions def = parse_v71_bc_options(split_ws("bc s i.st o.st"));
+    EXPECT_FLOAT_EQ(def.critic_lr_scale, 1.0F);
+    EXPECT_FLOAT_EQ(def.critic_wd, -1.0F);
+    EXPECT_FLOAT_EQ(def.norm_wd, 0.0F);
+    EXPECT_FALSE(def.cautious_wd);
+    EXPECT_FALSE(def.detach_critic_enc);
+    EXPECT_FALSE(def.critic_subsample_kyoku);
+
+    const V71BcOptions on = parse_v71_bc_options(split_ws(
+        "bc s i.st o.st --critic-lr-scale 0.25 --critic-wd 0.05 --norm-wd 0.002 "
+        "--cautious-wd --detach-critic-enc --critic-subsample-kyoku"
+    ));
+    EXPECT_NEAR(static_cast<double>(on.critic_lr_scale), 0.25, 1.0e-6);
+    EXPECT_NEAR(static_cast<double>(on.critic_wd), 0.05, 1.0e-6);
+    EXPECT_NEAR(static_cast<double>(on.norm_wd), 0.002, 1.0e-6);
+    EXPECT_TRUE(on.cautious_wd);
+    EXPECT_TRUE(on.detach_critic_enc);
+    EXPECT_TRUE(on.critic_subsample_kyoku);
+
+    const V71BcOptions zero = parse_v71_bc_options(split_ws(
+        "bc s i.st o.st --critic-lr-scale 0.0 --critic-wd 0.0 --norm-wd 0.0 "
+        "--cautious-wd --no-cautious-wd"
+    ));
+    EXPECT_FLOAT_EQ(zero.critic_lr_scale, 0.0F);
+    EXPECT_FLOAT_EQ(zero.critic_wd, 0.0F);
+    EXPECT_FLOAT_EQ(zero.norm_wd, 0.0F);
+    EXPECT_FALSE(zero.cautious_wd);
+
+    EXPECT_FLOAT_EQ(
+        parse_v71_bc_options(split_ws("bc s i.st o.st --critic-lr-scale 10.0")).critic_lr_scale,
+        10.0F
+    );
+
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --critic-lr-scale 99.0")),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --critic-lr-scale 10.01")),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --critic-lr-scale -0.1")),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --critic-wd -0.01")),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --norm-wd -0.01")),
+        std::invalid_argument
+    );
+}
+
+TEST(V71BcCpu, ShouldDispatchV71BcNewBoolFlags) {
+    struct TempFileGuard {
+        std::filesystem::path path;
+
+        explicit TempFileGuard(std::string_view tag) {
+            static std::atomic<std::uint64_t> seq{0U};
+            const std::uint64_t id = seq.fetch_add(1U, std::memory_order_relaxed);
+            path = std::filesystem::temp_directory_path() /
+                ("hydra3_v71_bc_cpu_" + std::to_string(::getpid()) + "_" + std::string(tag) + "_" +
+                 std::to_string(id) + ".safetensors");
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+
+        TempFileGuard(const TempFileGuard&) = delete;
+        TempFileGuard& operator=(const TempFileGuard&) = delete;
+        TempFileGuard(TempFileGuard&&) = delete;
+        TempFileGuard& operator=(TempFileGuard&&) = delete;
+    };
+
+    const TempFileGuard ckpt("dispatch");
+    const std::array<float, 1> dummy_w{1.0F};
+    const std::array<hydra3::StWriteTensor, 1> items{{
+        {"dummy", hydra3::StDtype::F32, {1U}, std::as_bytes(std::span<const float>(dummy_w))},
+    }};
+    const std::map<std::string, std::string> meta{{"format", std::string(kCheckpointFormatV71)}};
+    hydra3::write_safetensors_atomic(ckpt.path, items, meta);
+    ASSERT_TRUE(is_v71_checkpoint(ckpt.path));
+
+    const std::string p = ckpt.path.string();
+    EXPECT_TRUE(bc_detail::should_dispatch_v71_bc({"bc", "--cautious-wd", "src", p, "out.st"}));
+    EXPECT_TRUE(bc_detail::should_dispatch_v71_bc({"bc", "--no-cautious-wd", "src", p, "out.st"}));
+    EXPECT_TRUE(
+        bc_detail::should_dispatch_v71_bc({"bc", "--detach-critic-enc", "src", p, "out.st"})
+    );
+    EXPECT_TRUE(
+        bc_detail::should_dispatch_v71_bc({"bc", "--critic-subsample-kyoku", "src", p, "out.st"})
+    );
+    EXPECT_TRUE(
+        bc_detail::should_dispatch_v71_bc(
+            {"bc",
+             "--cautious-wd",
+             "--detach-critic-enc",
+             "--critic-subsample-kyoku",
+             "--critic-lr-scale",
+             "0.25",
+             "--critic-wd",
+             "0.05",
+             "--norm-wd",
+             "0.0",
+             "src",
+             p,
+             "out.st"}
+        )
+    );
+    EXPECT_FALSE(
+        bc_detail::should_dispatch_v71_bc(
+            {"bc", "--detach-critic-enc", "src", "nonexistent_v2.safetensors", "out.st"}
+        )
+    );
 }
 
 #ifdef HYDRA3_HAS_BC_RUST

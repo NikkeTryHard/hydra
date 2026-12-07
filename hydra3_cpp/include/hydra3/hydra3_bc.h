@@ -209,6 +209,7 @@ typedef struct H3BcV71StreamOpts {
     const char* player_weights_path_or_null;
     float actor_weight_min;
     float actor_weight_max;
+    int critic_subsample_kyoku;
 } H3BcV71StreamOpts;
 
 typedef struct H3BcV71ChunkDst {

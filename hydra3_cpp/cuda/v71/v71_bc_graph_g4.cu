@@ -48,6 +48,7 @@ struct GraphKey {
     int batch = 0;
     bool zero_grad_first = false;
     bool has_belief = false;
+    bool detach_critic_enc = false;
     std::uint32_t value_coef_bits = 0U;
     std::uint32_t w_b1_bits = 0U;
     std::uint32_t w_b2a_bits = 0U;
@@ -92,6 +93,7 @@ struct GraphKey {
         a.batch,
         a.zero_grad_first,
         a.has_belief,
+        a.detach_critic_enc,
         std::bit_cast<std::uint32_t>(a.value_coef),
         std::bit_cast<std::uint32_t>(a.w_b1),
         std::bit_cast<std::uint32_t>(a.w_b2a),
@@ -242,7 +244,7 @@ void execute_sequence(
         (eff_belief && args.w_b2b > 0.0F) ? args.d_b2b : nullptr,
         use_hl ? args.d_b3_hl : nullptr,
         use_b3c ? args.d_b3_cls : nullptr,
-        false,
+        args.detach_critic_enc,
         args.zero_grad_first,
     };
     args.trainer->backward(params, tws, *args.optim, fi, bg, stream);

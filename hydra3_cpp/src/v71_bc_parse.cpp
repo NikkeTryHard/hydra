@@ -184,7 +184,7 @@ template <typename T>
         bool allow_zero = false;
     };
 
-    const std::array<FloatSpec, 18U> floats = {{
+    const std::array<FloatSpec, 21U> floats = {{
         {"--lr", &opt.lr, false},
         {"--min-lr", &opt.min_lr, true},
         {"--beta1", &opt.beta1, false},
@@ -203,6 +203,9 @@ template <typename T>
         {"--w-b2b", &opt.w_b2b, true},
         {"--w-b3-hl", &opt.w_b3_hl, true},
         {"--w-b3-cls", &opt.w_b3_cls, true},
+        {"--critic-lr-scale", &opt.critic_lr_scale, true},
+        {"--critic-wd", &opt.critic_wd, true},
+        {"--norm-wd", &opt.norm_wd, true},
     }};
     for (const FloatSpec& fs : floats) {
         if (a == fs.flag) {
@@ -210,7 +213,7 @@ template <typename T>
             return true;
         }
     }
-    const std::array<std::pair<std::string_view, bool*>, 8U> bools = {{
+    const std::array<std::pair<std::string_view, bool*>, 10U> bools = {{
         {"--resume", &opt.resume},
         {"--reset-cursor", &opt.reset_cursor},
         {"--allow-cold-opt", &opt.allow_cold_opt},
@@ -219,6 +222,8 @@ template <typename T>
         {"--eval-only", &opt.eval_only},
         {"--tenhou-00a9-only", &opt.tenhou_00a9_only},
         {"--telemetry", &opt.telemetry},
+        {"--detach-critic-enc", &opt.detach_critic_enc},
+        {"--critic-subsample-kyoku", &opt.critic_subsample_kyoku},
     }};
     for (const auto& [k, dst] : bools) {
         if (a == k) {
@@ -298,6 +303,14 @@ template <typename T>
         opt.cautious = true;
         return true;
     }
+    if (a == "--no-cautious-wd") {
+        opt.cautious_wd = false;
+        return true;
+    }
+    if (a == "--cautious-wd") {
+        opt.cautious_wd = true;
+        return true;
+    }
     if (a == "-v" || a == "--verbose") {
         opt.verbose = true;
         opt.telemetry = true;
@@ -327,6 +340,9 @@ void validate_v71_bc_options(const V71BcOptions& opt, bool lr_schedule_explicit)
     }
     if (opt.label_smoothing > 0.5F || opt.label_smoothing_end > 0.5F) {
         throw std::invalid_argument("--label-smoothing and --label-smoothing-end must be <= 0.5");
+    }
+    if (opt.critic_lr_scale > 10.0F) {
+        throw std::invalid_argument("--critic-lr-scale must be in [0.0, 10.0]");
     }
     const std::uint32_t effective_total_steps =
         (opt.total_steps > 0U) ? opt.total_steps : opt.max_steps;

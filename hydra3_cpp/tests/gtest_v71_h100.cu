@@ -495,16 +495,30 @@ TEST(V71H100Opt, RmsNormFwdBwdParity) {
 
 TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
     constexpr Sz kN = 16387U;  // intentionally non-multiple-of-4 to test tail path
-    const auto hp = rand_f32(kN, 701U, -1.0F, 1.0F);
-    const auto hg = rand_f32(kN, 702U, -0.5F, 0.5F);
+    const auto hp = rand_f32(kN, 701U, -1.5F, 2.0F);
+    auto hg = rand_f32(kN, 702U, -0.5F, 0.5F);
+    const Sz n_vec = kN & ~Sz{3U};
+    for (Sz i = 0U; i + 4U <= n_vec; i += 64U) {
+        hg[i] = 0.0F;
+        hg[i + 1U] = 0.0F;
+        hg[i + 2U] = 0.0F;
+        hg[i + 3U] = 0.0F;
+        if (i + 5U < n_vec) {
+            hg[i + 5U] = 0.0F;  // mixed zero/active inside a float4
+        }
+    }
     const auto hm = rand_f32(kN, 703U, -0.2F, 0.2F);
     const auto hv = rand_f32(kN, 704U, 0.01F, 0.25F);
+    const auto hpb = to_bf16(hp);
     std::vector<std::uint8_t> hgrp(kN);
     std::vector<std::uint8_t> hwd(kN);
     for (Sz i = 0U; i < kN; ++i) {
         hgrp[i] = static_cast<std::uint8_t>(i % 3U);
-        hwd[i] = static_cast<std::uint8_t>((i & 1U) == 0U ? 1U : 0U);
+        hwd[i] = static_cast<std::uint8_t>((i / 3U) % 3U);
     }
+    hwd[kN - 3U] = 0U;
+    hwd[kN - 2U] = 1U;
+    hwd[kN - 1U] = 2U;
 
     DevBuf<float> d_g(kN), d_p_ref(kN), d_m_ref(kN), d_v_ref(kN);
     DevBuf<float> d_p_h(kN), d_m_h(kN), d_v_h(kN);
@@ -514,14 +528,6 @@ TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
     DevBuf<std::uint32_t> d_nf_ref(1U), d_nf_h(1U);
 
     d_g.upload(hg);
-    d_p_ref.upload(hp);
-    d_p_h.upload(hp);
-    d_m_ref.upload(hm);
-    d_m_h.upload(hm);
-    d_v_ref.upload(hv);
-    d_v_h.upload(hv);
-    d_pb_ref.upload(to_bf16(hp));
-    d_pb_h.upload(to_bf16(hp));
     d_grp.upload(hgrp);
     d_wd.upload(hwd);
     d_nsq_ref.zero();
@@ -533,8 +539,10 @@ TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
     EXPECT_TRUE(
         vk::try_launch_v71_grad_norm_sq_h100(d_g.ptr, kN, d_nsq_h.ptr, d_nf_h.ptr, nullptr)
     );
+    hydra3::cuda_check(cudaDeviceSynchronize(), "grad_norm sync");
+    EXPECT_EQ(d_nf_h.download()[0], 0U);
+    EXPECT_NEAR(d_nsq_ref.download()[0], d_nsq_h.download()[0], 1e-3F);
 
-    // Deterministic non-cautious RTN parity (exact per-element match, zero block-phi variance).
     vk::CautiousAdamWConfig cfg{};
     cfg.total_numel = kN;
     cfg.step = 7U;
@@ -546,44 +554,85 @@ TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
     cfg.eps = 1e-8F;
     cfg.weight_decay = 0.01F;
     cfg.max_grad_norm = 1.0F;
-    cfg.cautious = false;
-    cfg.fair_cast_sr = false;
-    const float bc1_inv = 1.0F / (1.0F - std::pow(cfg.beta1, 7.0F));
-    const float bc2_inv = 1.0F / (1.0F - std::pow(cfg.beta2, 7.0F));
+    cfg.weight_decay_critic = 0.08F;
+    cfg.norm_wd = 0.02F;
+    const double bc1 =
+        1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(cfg.step));
+    const double bc2 =
+        1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(cfg.step));
+    const float bc1_inv = static_cast<float>(1.0 / bc1);
+    const float bc2_inv = static_cast<float>(1.0 / bc2);
 
-    vk::CautiousAdamWViews v_ref{
-        d_p_ref.ptr,
-        d_pb_ref.ptr,
-        d_g.ptr,
-        d_m_ref.ptr,
-        d_v_ref.ptr,
-        nullptr,
-        d_grp.ptr,
-        d_wd.ptr,
-        d_nsq_ref.ptr,
-        d_nf_ref.ptr
-    };
+    vk::CautiousAdamWViews v_ref{};
+    v_ref.param_f32 = d_p_ref.ptr;
+    v_ref.param_bf16 = d_pb_ref.ptr;
+    v_ref.grad_f32 = d_g.ptr;
+    v_ref.m_f32 = d_m_ref.ptr;
+    v_ref.v_f32 = d_v_ref.ptr;
+    v_ref.apply_wd_mask = d_wd.ptr;
+    v_ref.lr_group_id = d_grp.ptr;
+    v_ref.grad_norm_sq = d_nsq_ref.ptr;
+    v_ref.nonfinite_flag = d_nf_ref.ptr;
+
     vk::CautiousAdamWViews v_h = v_ref;
     v_h.param_f32 = d_p_h.ptr;
     v_h.param_bf16 = d_pb_h.ptr;
     v_h.m_f32 = d_m_h.ptr;
     v_h.v_f32 = d_v_h.ptr;
-    v_h.grad_norm_sq = d_nsq_h.ptr;
     v_h.nonfinite_flag = d_nf_h.ptr;
 
-    vk::launch_v71_cautious_adamw_step(cfg, v_ref, nullptr);
-    EXPECT_TRUE(vk::try_launch_v71_cautious_adamw_step_h100(cfg, v_h, bc1_inv, bc2_inv, nullptr));
-    hydra3::cuda_check(cudaDeviceSynchronize(), "adamw det sync");
+    auto run_parity = [&](bool use_cautious, bool use_cautious_wd) -> std::vector<float> {
+        d_p_ref.upload(hp);
+        d_p_h.upload(hp);
+        d_m_ref.upload(hm);
+        d_m_h.upload(hm);
+        d_v_ref.upload(hv);
+        d_v_h.upload(hv);
+        d_pb_ref.upload(hpb);
+        d_pb_h.upload(hpb);
 
-    EXPECT_EQ(d_nf_h.download()[0], 0U);
-    EXPECT_NEAR(d_nsq_ref.download()[0], d_nsq_h.download()[0], 1e-3F);
-    EXPECT_LE(max_abs_diff(d_p_ref.download(), d_p_h.download()), 1e-6F);
-    EXPECT_LE(max_abs_diff(d_m_ref.download(), d_m_h.download()), 1e-6F);
-    EXPECT_LE(max_abs_diff(d_v_ref.download(), d_v_h.download()), 1e-6F);
-    EXPECT_LE(max_bf16_ulp_diff(d_pb_ref.download(), d_pb_h.download()), 1U);
+        cfg.cautious = use_cautious;
+        cfg.cautious_wd = use_cautious_wd;
+        cfg.fair_cast_sr = false;
+        v_h.grad_norm_sq = use_cautious ? d_nsq_ref.ptr : d_nsq_h.ptr;
+
+        vk::launch_v71_cautious_adamw_step(cfg, v_ref, nullptr);
+        EXPECT_TRUE(
+            vk::try_launch_v71_cautious_adamw_step_h100(cfg, v_h, bc1_inv, bc2_inv, nullptr)
+        );
+        hydra3::cuda_check(cudaDeviceSynchronize(), "adamw parity sync");
+
+        const auto p_ref = d_p_ref.download();
+        const auto p_h = d_p_h.download();
+        EXPECT_LE(max_abs_diff(p_ref, p_h), 1e-6F);
+        EXPECT_LE(max_abs_diff(d_m_ref.download(), d_m_h.download()), 1e-6F);
+        EXPECT_LE(max_abs_diff(d_v_ref.download(), d_v_h.download()), 1e-6F);
+        EXPECT_LE(max_bf16_ulp_diff(d_pb_ref.download(), d_pb_h.download()), 1U);
+        if (use_cautious) {
+            for (Sz i = 0U; i < kN; ++i) {
+                if (hg[i] == 0.0F) {
+                    EXPECT_FLOAT_EQ(p_ref[i], hp[i]) << "ref zero-grad idx=" << i;
+                    EXPECT_FLOAT_EQ(p_h[i], hp[i]) << "h100 zero-grad idx=" << i;
+                }
+            }
+        }
+        return p_h;
+    };
+
+    // Non-cautious RTN parity and cautious parity for both standard WD and legacy CWD.
+    (void)run_parity(false, false);
+    const auto p_std = run_parity(true, false);
+    const auto p_cwd = run_parity(true, true);
+    EXPECT_GT(max_abs_diff(p_std, p_cwd), 1e-7F);
 
     // Also exercise cautious + Fair Cast SR path on Hopper kernel (finite, <=1 ULP BF16 from w).
+    d_p_h.upload(hp);
+    d_m_h.upload(hm);
+    d_v_h.upload(hv);
+    d_pb_h.upload(hpb);
+    v_h.grad_norm_sq = d_nsq_h.ptr;
     cfg.cautious = true;
+    cfg.cautious_wd = false;
     cfg.fair_cast_sr = true;
     cfg.sr_seed = 0x123456789ABCDEF0ULL;
     EXPECT_TRUE(vk::try_launch_v71_cautious_adamw_step_h100(cfg, v_h, bc1_inv, bc2_inv, nullptr));
@@ -594,6 +643,9 @@ TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
         ASSERT_TRUE(std::isfinite(wp[i]));
         ASSERT_TRUE(std::isfinite(wb[i]));
         EXPECT_LE(std::fabs(wp[i] - wb[i]), std::max(1e-2F, 0.02F * std::fabs(wp[i])));
+        if (hg[i] == 0.0F) {
+            EXPECT_FLOAT_EQ(wp[i], hp[i]);
+        }
     }
 }
 

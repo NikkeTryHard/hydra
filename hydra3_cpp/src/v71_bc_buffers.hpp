@@ -405,6 +405,15 @@ inline void print_bc_start_json(
         opt.label_smoothing_end,
         opt.value_coef
     );
+    std::print(
+        R"(,"critic_lr_scale":{:.4f},"critic_wd":{:.5f},"norm_wd":{:.5f},"cautious_wd":{},"detach_critic_enc":{},"critic_subsample_kyoku":{})",
+        opt.critic_lr_scale,
+        opt.critic_wd,
+        opt.norm_wd,
+        opt.cautious_wd,
+        opt.detach_critic_enc,
+        opt.critic_subsample_kyoku
+    );
     std::println(
         R"(,"grp_lambda_mc":{:.3f},"actor_weight_min":{:.3f},"actor_weight_max":{:.3f},"w_b1":{:.3f},"w_b2a":{:.3f},"w_b2b":{:.3f},"w_b3_hl":{:.3f},"w_b3_cls":{:.3f},"augment":{},"reservoir_decisions":{},"git_sha":{},"git_dirty":{},"binary_sha256":{},"parent_ckpt_sha256":{}}})",
         opt.grp_lambda_mc,
@@ -539,9 +548,12 @@ inline void print_bc_done_json(
     rs.opt_cfg.beta2 = opt.beta2;
     rs.opt_cfg.eps = opt.eps;
     rs.opt_cfg.weight_decay = opt.weight_decay;
+    rs.opt_cfg.weight_decay_critic = opt.critic_wd;
+    rs.opt_cfg.norm_wd = opt.norm_wd;
     rs.opt_cfg.max_grad_norm = opt.max_grad_norm;
     rs.opt_cfg.grad_accum = opt.grad_accum;
     rs.opt_cfg.cautious = opt.cautious;
+    rs.opt_cfg.cautious_wd = opt.cautious_wd;
     rs.opt_cfg.sr_seed = derive_seed(opt.seed, "bc_v71/sr", 0ULL);
     return rs;
 }
@@ -570,7 +582,7 @@ struct TrainCtx {
 #endif
 
 [[nodiscard]] inline bool should_dispatch_v71_bc(const std::vector<std::string>& args) {
-    static constexpr std::array<std::string_view, 12U> kBool = {
+    static constexpr std::array<std::string_view, 16U> kBool = {
         "--resume",
         "--reset-cursor",
         "--allow-cold-opt",
@@ -583,6 +595,10 @@ struct TrainCtx {
         "--verbose",
         "--no-cautious",
         "--cautious",
+        "--cautious-wd",
+        "--no-cautious-wd",
+        "--detach-critic-enc",
+        "--critic-subsample-kyoku",
     };
     int pos = 0;
     for (std::size_t i = 1U; i < args.size(); ++i) {

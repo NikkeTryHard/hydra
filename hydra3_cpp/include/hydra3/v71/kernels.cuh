@@ -356,6 +356,25 @@ void launch_v71_simbav2_bwd(
     cudaStream_t s
 );
 
+struct SimBaV2WeightProjConfig {
+    int rows = 0;
+    int cols = 0;
+    float eps = 1.0e-8F;
+};
+
+struct SimBaV2WeightProjViews {
+    float* weight_f32 = nullptr;  // [rows, cols]
+    __nv_bfloat16* weight_bf16 = nullptr;  // optional [rows, cols]
+    const std::uint32_t* nonfinite_flag = nullptr;  // optional [1]; skip if != 0
+    const float* grad_f32 = nullptr;  // optional [rows, cols]; skip bit-exact unit rows if grad==0
+};
+
+void launch_v71_simbav2_weight_l2_proj(
+    const SimBaV2WeightProjConfig& cfg,
+    const SimBaV2WeightProjViews& v,
+    cudaStream_t s
+);
+
 struct HlGaussV71Config {
     int batch = 0;
     int num_bins = 21;
@@ -470,6 +489,9 @@ struct CautiousAdamWConfig {
     bool cautious = true;
     bool fair_cast_sr = false;  // Fair Cast Stochastic Rounding (arXiv:2610.41073)
     std::uint64_t sr_seed = 0ULL;
+    float weight_decay_critic = -1.0F;  // < 0 inherits weight_decay for LrGroup::Critic
+    float norm_wd = 0.0F;  // L2-Init decay toward 1.0 for apply_wd_mask == 2
+    bool cautious_wd = false;  // false = standard decoupled WD (g != 0 guard when cautious)
 };
 
 struct CautiousAdamWViews {
@@ -479,7 +501,8 @@ struct CautiousAdamWViews {
     float* m_f32 = nullptr;
     float* v_f32 = nullptr;
     const float* anchor_f32 = nullptr;  // optional
-    const std::uint8_t* apply_wd_mask = nullptr;  // [total_numel] 1=decay, 0=no-decay
+    const std::uint8_t* apply_wd_mask =
+        nullptr;  // [total_numel] 0=none, 1=decay->0, 2=L2-Init decay->1
     const std::uint8_t* lr_group_id = nullptr;  // [total_numel] 0=enc, 1=scorer, 2=critic
     const float* grad_norm_sq = nullptr;  // [1] device global squared L2 norm
     std::uint32_t* nonfinite_flag = nullptr;  // [1] device non-finite skip guard

@@ -63,10 +63,13 @@ V71PolicyParams::V71PolicyParams(V71ModelConfig cfg, PrecisionMode precision)
     : cfg_(cfg), precision_(precision) {
     cfg_.validate();
 
+    constexpr std::uint8_t kWdNone = 0U;
+    constexpr std::uint8_t kWdZero = 1U;
+    constexpr std::uint8_t kWdNorm = 2U;
     auto add_param = [&](std::string name,
                          std::vector<std::size_t> shape,
                          LrGroup grp,
-                         bool apply_wd,
+                         std::uint8_t wd_mode,
                          bool is_2d_muon) -> int {
         std::size_t n = 1U;
         for (const std::size_t dim : shape) {
@@ -80,8 +83,9 @@ V71PolicyParams::V71PolicyParams(V71ModelConfig cfg, PrecisionMode precision)
                 total_numel_,
                 n,
                 grp,
-                apply_wd,
-                is_2d_muon
+                wd_mode == kWdZero,
+                is_2d_muon,
+                wd_mode
             }
         );
         total_numel_ += n;
@@ -102,113 +106,117 @@ V71PolicyParams::V71PolicyParams(V71ModelConfig cfg, PrecisionMode precision)
     const auto pd = static_cast<std::size_t>(cfg_.priv_feat_dim);
 
     // Stem (all sizes are multiples of W so every matrix stays 64-elem aligned).
-    ids_.feat_w = add_param("encoder.features.weight", {w, tw}, LrGroup::Encoder, true, false);
-    ids_.feat_b = add_param("encoder.features.bias", {w}, LrGroup::Encoder, false, false);
+    ids_.feat_w = add_param("encoder.features.weight", {w, tw}, LrGroup::Encoder, kWdZero, false);
+    ids_.feat_b = add_param("encoder.features.bias", {w}, LrGroup::Encoder, kWdNone, false);
     ids_.roles = add_param(
         "encoder.roles.weight",
         {static_cast<std::size_t>(kTokenCount), w},
         LrGroup::Encoder,
-        false,
+        kWdNone,
         false
     );
-    ids_.stem_norm = add_param("encoder.stem_norm.weight", {w}, LrGroup::Encoder, false, false);
+    ids_.stem_norm = add_param("encoder.stem_norm.weight", {w}, LrGroup::Encoder, kWdNorm, false);
 
     // Transformer blocks (Peri-LN + fused QGKV [4W, W] + QK-RMSNorm + exact erff FFN).
     ids_.blocks.resize(d);
     for (int l = 0; l < cfg_.depth; ++l) {
         const std::string p = "encoder.blocks." + std::to_string(l) + ".";
         auto& b = ids_.blocks[static_cast<std::size_t>(l)];
-        b.norm_attn = add_param(p + "norm_attention.weight", {w}, LrGroup::Encoder, false, false);
-        b.qgkv_w = add_param(p + "qgkv.weight", {4U * w, w}, LrGroup::Encoder, true, true);
-        b.q_norm = add_param(p + "q_norm.weight", {h, hd}, LrGroup::Encoder, false, false);
-        b.k_norm = add_param(p + "k_norm.weight", {h, hd}, LrGroup::Encoder, false, false);
-        b.attn_out_w = add_param(p + "attention_out.weight", {w, w}, LrGroup::Encoder, true, true);
+        b.norm_attn = add_param(p + "norm_attention.weight", {w}, LrGroup::Encoder, kWdNorm, false);
+        b.qgkv_w = add_param(p + "qgkv.weight", {4U * w, w}, LrGroup::Encoder, kWdZero, true);
+        b.q_norm = add_param(p + "q_norm.weight", {h, hd}, LrGroup::Encoder, kWdNorm, false);
+        b.k_norm = add_param(p + "k_norm.weight", {h, hd}, LrGroup::Encoder, kWdNorm, false);
+        b.attn_out_w =
+            add_param(p + "attention_out.weight", {w, w}, LrGroup::Encoder, kWdZero, true);
         b.post_attn_norm =
-            add_param(p + "post_attn_norm.weight", {w}, LrGroup::Encoder, false, false);
-        b.norm_ff = add_param(p + "norm_ff.weight", {w}, LrGroup::Encoder, false, false);
-        b.ff0_w = add_param(p + "ff.0.weight", {f, w}, LrGroup::Encoder, true, true);
-        b.ff0_b = add_param(p + "ff.0.bias", {f}, LrGroup::Encoder, false, false);
-        b.ff2_w = add_param(p + "ff.2.weight", {w, f}, LrGroup::Encoder, true, true);
-        b.post_ff_norm = add_param(p + "post_ff_norm.weight", {w}, LrGroup::Encoder, false, false);
+            add_param(p + "post_attn_norm.weight", {w}, LrGroup::Encoder, kWdNorm, false);
+        b.norm_ff = add_param(p + "norm_ff.weight", {w}, LrGroup::Encoder, kWdNorm, false);
+        b.ff0_w = add_param(p + "ff.0.weight", {f, w}, LrGroup::Encoder, kWdZero, true);
+        b.ff0_b = add_param(p + "ff.0.bias", {f}, LrGroup::Encoder, kWdNone, false);
+        b.ff2_w = add_param(p + "ff.2.weight", {w, f}, LrGroup::Encoder, kWdZero, true);
+        b.post_ff_norm =
+            add_param(p + "post_ff_norm.weight", {w}, LrGroup::Encoder, kWdNorm, false);
     }
 
     ids_.attnres_q = add_param(
         "encoder.attn_res.query",
         {static_cast<std::size_t>(cfg_.attnres_queries()), w},
         LrGroup::Encoder,
-        false,
+        kWdZero,
         false
     );
-    ids_.final_norm = add_param("encoder.final_norm.weight", {w}, LrGroup::Encoder, false, false);
+    ids_.final_norm = add_param("encoder.final_norm.weight", {w}, LrGroup::Encoder, kWdNorm, false);
 
     // PMA-4 + SimBaV2 + 4c/21-bin HL-Gauss Critic (small biases registered at the very end
     // so every 2D GEMM matrix stays cleanly aligned with zero padding gaps).
-    ids_.pma_q = add_param("critic.pma.queries", {ps, w}, LrGroup::Critic, false, false);
-    ids_.pma_k_w = add_param("critic.pma.k.weight", {w, w}, LrGroup::Critic, true, true);
-    ids_.pma_v_w = add_param("critic.pma.v.weight", {w, w}, LrGroup::Critic, true, true);
-    ids_.pma_out_w = add_param("critic.pma.out.weight", {w, ps * w}, LrGroup::Critic, true, true);
-    ids_.pma_out_b = add_param("critic.pma.out.bias", {w}, LrGroup::Critic, false, false);
-    ids_.simba_w1 = add_param("critic.simba.w1.weight", {w, w}, LrGroup::Critic, true, true);
-    ids_.simba_w2 = add_param("critic.simba.w2.weight", {w, w}, LrGroup::Critic, true, true);
-    ids_.simba_alpha = add_param("critic.simba.alpha", {w}, LrGroup::Critic, false, false);
-    ids_.critic_4c_w = add_param("critic.out_4c.weight", {c, w}, LrGroup::Critic, true, false);
-    ids_.critic_hl_w = add_param("critic.out_hl.weight", {hb, w}, LrGroup::Critic, true, false);
+    ids_.pma_q = add_param("critic.pma.queries", {ps, w}, LrGroup::Critic, kWdNone, false);
+    ids_.pma_k_w = add_param("critic.pma.k.weight", {w, w}, LrGroup::Critic, kWdZero, true);
+    ids_.pma_v_w = add_param("critic.pma.v.weight", {w, w}, LrGroup::Critic, kWdZero, true);
+    ids_.pma_out_w =
+        add_param("critic.pma.out.weight", {w, ps * w}, LrGroup::Critic, kWdZero, true);
+    ids_.pma_out_b = add_param("critic.pma.out.bias", {w}, LrGroup::Critic, kWdNone, false);
+    ids_.simba_w1 = add_param("critic.simba.w1.weight", {w, w}, LrGroup::Critic, kWdNone, true);
+    ids_.simba_w2 = add_param("critic.simba.w2.weight", {w, w}, LrGroup::Critic, kWdNone, true);
+    ids_.simba_alpha = add_param("critic.simba.alpha", {w}, LrGroup::Critic, kWdNone, false);
+    ids_.critic_4c_w = add_param("critic.out_4c.weight", {c, w}, LrGroup::Critic, kWdZero, false);
+    ids_.critic_hl_w = add_param("critic.out_hl.weight", {hb, w}, LrGroup::Critic, kWdZero, false);
 
     if (cfg_.is_priv_critic) {
         ids_.priv_proj_w =
-            add_param("critic.priv_proj.weight", {w, pd}, LrGroup::Critic, true, false);
+            add_param("critic.priv_proj.weight", {w, pd}, LrGroup::Critic, kWdZero, false);
         ids_.priv_delta_w =
-            add_param("critic.priv_delta.weight", {c, w}, LrGroup::Critic, true, false);
+            add_param("critic.priv_delta.weight", {c, w}, LrGroup::Critic, kWdZero, false);
     } else {
         // Cleaned v7.1 Edit Scorer (deleted edit2_b, score3_b, null_seat).
         ids_.kind_emb = add_param(
             "scorer.descriptor.kind.weight",
             {static_cast<std::size_t>(kActionKindCount), w},
             LrGroup::Scorer,
-            false,
+            kWdZero,
             false
         );
         ids_.null_tile =
-            add_param("scorer.descriptor.null_tile", {w}, LrGroup::Scorer, false, false);
-        ids_.edit0_w = add_param("scorer.edit.0.weight", {w, 6U * w}, LrGroup::Scorer, true, true);
-        ids_.edit0_b = add_param("scorer.edit.0.bias", {w}, LrGroup::Scorer, false, false);
-        ids_.edit2_w = add_param("scorer.edit.2.weight", {w, w}, LrGroup::Scorer, true, true);
-        ids_.desc_w = add_param("scorer.desc.weight", {w, 4U * w}, LrGroup::Scorer, true, true);
-        ids_.desc_b = add_param("scorer.desc.bias", {w}, LrGroup::Scorer, false, false);
-        ids_.score1_w = add_param("score.net.1.weight", {w, w}, LrGroup::Scorer, true, true);
-        ids_.score1_b = add_param("score.net.1.bias", {w}, LrGroup::Scorer, false, false);
-        ids_.score3_w = add_param("score.net.3.weight", {1U, w}, LrGroup::Scorer, true, false);
+            add_param("scorer.descriptor.null_tile", {w}, LrGroup::Scorer, kWdZero, false);
+        ids_.edit0_w =
+            add_param("scorer.edit.0.weight", {w, 6U * w}, LrGroup::Scorer, kWdZero, true);
+        ids_.edit0_b = add_param("scorer.edit.0.bias", {w}, LrGroup::Scorer, kWdNone, false);
+        ids_.edit2_w = add_param("scorer.edit.2.weight", {w, w}, LrGroup::Scorer, kWdZero, true);
+        ids_.desc_w = add_param("scorer.desc.weight", {w, 4U * w}, LrGroup::Scorer, kWdZero, true);
+        ids_.desc_b = add_param("scorer.desc.bias", {w}, LrGroup::Scorer, kWdNone, false);
+        ids_.score1_w = add_param("score.net.1.weight", {w, w}, LrGroup::Scorer, kWdZero, true);
+        ids_.score1_b = add_param("score.net.1.bias", {w}, LrGroup::Scorer, kWdNone, false);
+        ids_.score3_w = add_param("score.net.3.weight", {1U, w}, LrGroup::Scorer, kWdZero, false);
 
         if (cfg_.enable_belief_heads) {
             ids_.b1_tile_w =
-                add_param("belief.b1.tile.weight", {r, w}, LrGroup::Encoder, true, false);
+                add_param("belief.b1.tile.weight", {r, w}, LrGroup::Encoder, kWdZero, false);
             ids_.b1_seat_w =
-                add_param("belief.b1.seat.weight", {r, w}, LrGroup::Encoder, true, false);
+                add_param("belief.b1.seat.weight", {r, w}, LrGroup::Encoder, kWdZero, false);
             ids_.b2a_w =
-                add_param("belief.b2a.tenpai.weight", {1U, w}, LrGroup::Encoder, true, false);
+                add_param("belief.b2a.tenpai.weight", {1U, w}, LrGroup::Encoder, kWdZero, false);
             ids_.b2b_tile_w =
-                add_param("belief.b2b.tile.weight", {r, w}, LrGroup::Encoder, true, false);
+                add_param("belief.b2b.tile.weight", {r, w}, LrGroup::Encoder, kWdZero, false);
             ids_.b2b_seat_w =
-                add_param("belief.b2b.seat.weight", {r, w}, LrGroup::Encoder, true, false);
+                add_param("belief.b2b.seat.weight", {r, w}, LrGroup::Encoder, kWdZero, false);
             ids_.b3_in_w =
-                add_param("belief.b3.in.weight", {256U, 2U * w}, LrGroup::Encoder, true, false);
-            ids_.b3_in_b = add_param("belief.b3.in.bias", {256U}, LrGroup::Encoder, false, false);
+                add_param("belief.b3.in.weight", {256U, 2U * w}, LrGroup::Encoder, kWdZero, false);
+            ids_.b3_in_b = add_param("belief.b3.in.bias", {256U}, LrGroup::Encoder, kWdNone, false);
             ids_.b3_hl_w =
-                add_param("belief.b3.hl.weight", {hb, 256U}, LrGroup::Encoder, true, false);
+                add_param("belief.b3.hl.weight", {hb, 256U}, LrGroup::Encoder, kWdZero, false);
             ids_.b3_cls_w =
-                add_param("belief.b3.cls.weight", {bo, 256U}, LrGroup::Encoder, true, false);
+                add_param("belief.b3.cls.weight", {bo, 256U}, LrGroup::Encoder, kWdZero, false);
         }
     }
 
     // Trailing small-dimension biases (non-64-aligned sizes) so no matrix follows them.
-    ids_.critic_4c_b = add_param("critic.out_4c.bias", {c}, LrGroup::Critic, false, false);
-    ids_.critic_hl_b = add_param("critic.out_hl.bias", {hb}, LrGroup::Critic, false, false);
+    ids_.critic_4c_b = add_param("critic.out_4c.bias", {c}, LrGroup::Critic, kWdNone, false);
+    ids_.critic_hl_b = add_param("critic.out_hl.bias", {hb}, LrGroup::Critic, kWdNone, false);
     if (!cfg_.is_priv_critic && cfg_.enable_belief_heads) {
-        ids_.b1_bias = add_param("belief.b1.bias", {4U}, LrGroup::Encoder, false, false);
-        ids_.b2a_b = add_param("belief.b2a.tenpai.bias", {1U}, LrGroup::Encoder, false, false);
-        ids_.b2b_bias = add_param("belief.b2b.wait.bias", {1U}, LrGroup::Encoder, false, false);
-        ids_.b3_hl_b = add_param("belief.b3.hl.bias", {hb}, LrGroup::Encoder, false, false);
-        ids_.b3_cls_b = add_param("belief.b3.cls.bias", {bo}, LrGroup::Encoder, false, false);
+        ids_.b1_bias = add_param("belief.b1.bias", {4U}, LrGroup::Encoder, kWdNone, false);
+        ids_.b2a_b = add_param("belief.b2a.tenpai.bias", {1U}, LrGroup::Encoder, kWdNone, false);
+        ids_.b2b_bias = add_param("belief.b2b.wait.bias", {1U}, LrGroup::Encoder, kWdNone, false);
+        ids_.b3_hl_b = add_param("belief.b3.hl.bias", {hb}, LrGroup::Encoder, kWdNone, false);
+        ids_.b3_cls_b = add_param("belief.b3.cls.bias", {bo}, LrGroup::Encoder, kWdNone, false);
     }
 
     if (total_numel_ != cfg_.parameter_count()) {
@@ -241,7 +249,7 @@ V71PolicyParams::V71PolicyParams(V71ModelConfig cfg, PrecisionMode precision)
     std::vector<std::uint8_t> h_wd(total_numel_, 0U);
     std::vector<std::uint8_t> h_lr(total_numel_, 0U);
     for (const auto& sp : specs_) {
-        const std::uint8_t wd_val = sp.apply_wd ? 1U : 0U;
+        const std::uint8_t wd_val = sp.wd_mode;
         const auto lr_val = static_cast<std::uint8_t>(sp.lr_group);
         for (std::size_t i = 0U; i < sp.numel; ++i) {
             h_wd[sp.offset_elems + i] = wd_val;
@@ -265,7 +273,8 @@ void V71PolicyParams::init_seeded(std::uint64_t seed, cudaStream_t stream) {
 
     for (std::size_t idx = 0U; idx < specs_.size(); ++idx) {
         const auto& sp = specs_[idx];
-        const InitKind kind = classify_init(ids_, static_cast<int>(idx));
+        const int id = static_cast<int>(idx);
+        const InitKind kind = classify_init(ids_, id);
         float* dst = host.data() + sp.offset_elems;
         if (kind == InitKind::Zeros) {
             continue;
@@ -287,6 +296,21 @@ void V71PolicyParams::init_seeded(std::uint64_t seed, cudaStream_t stream) {
         std::normal_distribution<float> dist(0.0F, std_dev);
         for (std::size_t i = 0U; i < sp.numel; ++i) {
             dst[i] = dist(rng);
+        }
+        if (id == ids_.simba_w1 || id == ids_.simba_w2) {
+            const auto w = static_cast<std::size_t>(cfg_.width);
+            for (std::size_t r = 0U; r < w; ++r) {
+                float* row = dst + r * w;
+                double sq = 0.0;
+                for (std::size_t c = 0U; c < w; ++c) {
+                    const double v = static_cast<double>(row[c]);
+                    sq += v * v;
+                }
+                const float denom = std::max(static_cast<float>(std::sqrt(sq)), 1.0e-8F);
+                for (std::size_t c = 0U; c < w; ++c) {
+                    row[c] /= denom;
+                }
+            }
         }
     }
     copy_f32_from_host(host, stream);

@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -277,9 +278,11 @@ __global__ void __launch_bounds__(kPmaThreads, 4) v71_pma4_bwd_kernel(
     }
 }
 
-// FP32 SimBaV2 hyperspherical lerp block:
-//   u_c = x_in_c + alpha_c * (residual_c - x_in_c)
-//   inv_norm = rsqrtf(sum_c u_c^2 + eps), out_c = u_c * inv_norm.
+// Canonical FP32 SimBaV2 hyperspherical lerp block (arXiv:2502.15280 Sec. 4.1-4.4,
+// nGPT arXiv:2410.01131 App. A.2):
+//   xh = x_in * rsqrtf(||x_in||^2 + eps), rh = residual * rsqrtf(||residual||^2 + eps),
+//   a_eff = |alpha_c|, u = xh + a_eff * (rh - xh),
+//   inv_u = rsqrtf(||u||^2 + eps), out = u * inv_u.
 __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_fwd_kernel(
     SimBaV2V71Config cfg,
     SimBaV2V71FwdViews v
@@ -292,23 +295,37 @@ __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_fwd_kernel(
     __shared__ float s_warp[kBlockWarps256];
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg.width);
 
-    float local_sq = 0.0F;
+    float local_sq_x = 0.0F;
+    float local_sq_r = 0.0F;
     for (int c = tid; c < cfg.width; c += kBlockThreads256) {
         const std::size_t idx = row_off + static_cast<std::size_t>(c);
         const float x = v.x_in[idx];
-        const float a = (v.alpha != nullptr) ? v.alpha[c] : 0.5F;
-        const float u = x + a * (v.residual[idx] - x);
+        const float r = v.residual[idx];
+        local_sq_x += x * x;
+        local_sq_r += r * r;
+    }
+    const float inv_x = rsqrtf(block_sum_256(local_sq_x, s_warp, warp, lane) + cfg.eps);
+    const float inv_r = rsqrtf(block_sum_256(local_sq_r, s_warp, warp, lane) + cfg.eps);
+
+    float local_sq_u = 0.0F;
+    for (int c = tid; c < cfg.width; c += kBlockThreads256) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(c);
+        const float xh = v.x_in[idx] * inv_x;
+        const float rh = v.residual[idx] * inv_r;
+        const float a_eff = fabsf((v.alpha != nullptr) ? v.alpha[c] : 0.5F);
+        const float u = xh + a_eff * (rh - xh);
         if (c < kSimbaSmemWidth) {
             s_u[c] = u;
         }
-        local_sq += u * u;
+        local_sq_u += u * u;
     }
-    const float tot_sq = block_sum_256(local_sq, s_warp, tid >> 5, tid & 31);
-    const float inv_norm = rsqrtf(tot_sq + cfg.eps);
+    const float inv_u = rsqrtf(block_sum_256(local_sq_u, s_warp, warp, lane) + cfg.eps);
     if (tid == 0 && v.inv_norm_out != nullptr) {
-        v.inv_norm_out[b] = inv_norm;
+        v.inv_norm_out[b] = inv_u;
     }
     for (int c = tid; c < cfg.width; c += kBlockThreads256) {
         const std::size_t idx = row_off + static_cast<std::size_t>(c);
@@ -316,15 +333,17 @@ __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_fwd_kernel(
         if (c < kSimbaSmemWidth) {
             u = s_u[c];
         } else {
-            const float x = v.x_in[idx];
-            const float a = (v.alpha != nullptr) ? v.alpha[c] : 0.5F;
-            u = x + a * (v.residual[idx] - x);
+            const float xh = v.x_in[idx] * inv_x;
+            const float rh = v.residual[idx] * inv_r;
+            const float a_eff = fabsf((v.alpha != nullptr) ? v.alpha[c] : 0.5F);
+            u = xh + a_eff * (rh - xh);
         }
-        v.out[idx] = u * inv_norm;
+        v.out[idx] = u * inv_u;
     }
 }
 
 // Grid: min(batch, 64), Block: 256 threads.
+// Exact backward through all three unit-L2 normalizations (inv_u, inv_x, inv_r) and |alpha|.
 // Accumulates dalpha in SMEM across CTA's rows before flushing with atomicAdd.
 __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_bwd_kernel(
     SimBaV2V71Config cfg,
@@ -334,6 +353,8 @@ __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_bwd_kernel(
     __shared__ float s_warp[kBlockWarps256];
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int smem_w = (cfg.width < kSimbaSmemWidth) ? cfg.width : kSimbaSmemWidth;
     if (v.dalpha != nullptr) {
         for (int c = tid; c < smem_w; c += kBlockThreads256) {
@@ -345,32 +366,65 @@ __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_bwd_kernel(
     for (int b = static_cast<int>(blockIdx.x); b < cfg.batch; b += static_cast<int>(gridDim.x)) {
         const std::size_t row_off =
             static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg.width);
-        const float inv_norm = v.inv_norm[b];
+        const float inv_u = v.inv_norm[b];
 
-        float local_dot = 0.0F;
-        for (int c = tid; c < cfg.width; c += kBlockThreads256) {
-            const std::size_t idx = row_off + static_cast<std::size_t>(c);
-            const float x = v.x_in[idx];
-            const float a = (v.alpha != nullptr) ? v.alpha[c] : 0.5F;
-            local_dot += v.dout[idx] * ((x + a * (v.residual[idx] - x)) * inv_norm);
-        }
-        const float dot_val = block_sum_256(local_dot, s_warp, tid >> 5, tid & 31);
-
+        float local_sq_x = 0.0F;
+        float local_sq_r = 0.0F;
         for (int c = tid; c < cfg.width; c += kBlockThreads256) {
             const std::size_t idx = row_off + static_cast<std::size_t>(c);
             const float x = v.x_in[idx];
             const float r = v.residual[idx];
-            const float a = (v.alpha != nullptr) ? v.alpha[c] : 0.5F;
-            const float y_hat = (x + a * (r - x)) * inv_norm;
-            const float du = inv_norm * (v.dout[idx] - y_hat * dot_val);
+            local_sq_x += x * x;
+            local_sq_r += r * r;
+        }
+        const float inv_x = rsqrtf(block_sum_256(local_sq_x, s_warp, warp, lane) + cfg.eps);
+        const float inv_r = rsqrtf(block_sum_256(local_sq_r, s_warp, warp, lane) + cfg.eps);
+
+        float local_dot_y = 0.0F;
+        for (int c = tid; c < cfg.width; c += kBlockThreads256) {
+            const std::size_t idx = row_off + static_cast<std::size_t>(c);
+            const float xh = v.x_in[idx] * inv_x;
+            const float rh = v.residual[idx] * inv_r;
+            const float a_eff = fabsf((v.alpha != nullptr) ? v.alpha[c] : 0.5F);
+            const float y_hat = (xh + a_eff * (rh - xh)) * inv_u;
+            local_dot_y += v.dout[idx] * y_hat;
+        }
+        const float dot_y = block_sum_256(local_dot_y, s_warp, warp, lane);
+
+        float local_dot_x = 0.0F;
+        float local_dot_r = 0.0F;
+        for (int c = tid; c < cfg.width; c += kBlockThreads256) {
+            const std::size_t idx = row_off + static_cast<std::size_t>(c);
+            const float xh = v.x_in[idx] * inv_x;
+            const float rh = v.residual[idx] * inv_r;
+            const float a_eff = fabsf((v.alpha != nullptr) ? v.alpha[c] : 0.5F);
+            const float y_hat = (xh + a_eff * (rh - xh)) * inv_u;
+            const float du = inv_u * (v.dout[idx] - y_hat * dot_y);
+            local_dot_x += ((1.0F - a_eff) * du) * xh;
+            local_dot_r += (a_eff * du) * rh;
+        }
+        const float dot_x = block_sum_256(local_dot_x, s_warp, warp, lane);
+        const float dot_r = block_sum_256(local_dot_r, s_warp, warp, lane);
+
+        for (int c = tid; c < cfg.width; c += kBlockThreads256) {
+            const std::size_t idx = row_off + static_cast<std::size_t>(c);
+            const float xh = v.x_in[idx] * inv_x;
+            const float rh = v.residual[idx] * inv_r;
+            const float a_raw = (v.alpha != nullptr) ? v.alpha[c] : 0.5F;
+            const float a_eff = fabsf(a_raw);
+            const float sign_a = (a_raw < 0.0F) ? -1.0F : 1.0F;
+            const float y_hat = (xh + a_eff * (rh - xh)) * inv_u;
+            const float du = inv_u * (v.dout[idx] - y_hat * dot_y);
             if (v.dx_in != nullptr) {
-                v.dx_in[idx] = (1.0F - a) * du;
+                const float dxh = (1.0F - a_eff) * du;
+                v.dx_in[idx] = inv_x * (dxh - xh * dot_x);
             }
             if (v.dresidual != nullptr) {
-                v.dresidual[idx] = a * du;
+                const float drh = a_eff * du;
+                v.dresidual[idx] = inv_r * (drh - rh * dot_r);
             }
             if (v.dalpha != nullptr) {
-                const float g_a = du * (r - x);
+                const float g_a = du * (rh - xh) * sign_a;
                 if (c < kSimbaSmemWidth) {
                     s_da[c] += g_a;
                 } else if (g_a != 0.0F) {
@@ -387,6 +441,52 @@ __global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_bwd_kernel(
             if (ga != 0.0F) {
                 atomicAdd(&v.dalpha[c], ga);
             }
+        }
+    }
+}
+
+// Row-wise unit-L2 projection for SimBaV2 weight matrices (arXiv:2502.15280 Sec. 4.1).
+// Skips bit-exact when nonfinite_flag != 0.
+__global__ void __launch_bounds__(kBlockThreads256, 4) v71_simbav2_weight_l2_proj_kernel(
+    SimBaV2WeightProjConfig cfg,
+    SimBaV2WeightProjViews v
+) {
+    if (v.nonfinite_flag != nullptr && *v.nonfinite_flag != 0U) {
+        return;
+    }
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= cfg.rows || cfg.cols <= 0) {
+        return;
+    }
+    __shared__ float s_warp[kBlockWarps256];
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t row_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(cfg.cols);
+
+    float local_sq = 0.0F;
+    float local_g_nz = 0.0F;
+    for (int c = tid; c < cfg.cols; c += kBlockThreads256) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(c);
+        const float w = v.weight_f32[idx];
+        local_sq += w * w;
+        if (v.grad_f32 != nullptr && v.grad_f32[idx] != 0.0F) {
+            local_g_nz = 1.0F;
+        }
+    }
+    const float tot_sq = block_sum_256(local_sq, s_warp, tid >> 5, tid & 31);
+    if (v.grad_f32 != nullptr) {
+        const float any_g = block_sum_256(local_g_nz, s_warp, tid >> 5, tid & 31);
+        if (any_g == 0.0F && fabsf(tot_sq - 1.0F) <= 1.0e-5F) {
+            return;
+        }
+    }
+    const float inv_norm = 1.0F / fmaxf(sqrtf(fmaxf(tot_sq, 0.0F)), fmaxf(cfg.eps, 1.0e-12F));
+
+    for (int c = tid; c < cfg.cols; c += kBlockThreads256) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(c);
+        const float w_proj = v.weight_f32[idx] * inv_norm;
+        v.weight_f32[idx] = w_proj;
+        if (v.weight_bf16 != nullptr) {
+            v.weight_bf16[idx] = __float2bfloat16(w_proj);
         }
     }
 }
@@ -508,6 +608,21 @@ void launch_v71_simbav2_bwd(
         ? static_cast<unsigned int>(cfg.batch)
         : kSimbaBwdMaxCtas;
     v71_simbav2_bwd_kernel<<<blocks, kBlockThreads256, 0, s>>>(cfg, v);
+}
+
+void launch_v71_simbav2_weight_l2_proj(
+    const SimBaV2WeightProjConfig& cfg,
+    const SimBaV2WeightProjViews& v,
+    cudaStream_t s
+) {
+    if (cfg.rows <= 0 || cfg.cols <= 0 || v.weight_f32 == nullptr) {
+        return;
+    }
+    v71_simbav2_weight_l2_proj_kernel<<<
+        static_cast<unsigned int>(cfg.rows),
+        kBlockThreads256,
+        0,
+        s>>>(cfg, v);
 }
 
 void launch_v71_hl_gauss_loss_bwd(

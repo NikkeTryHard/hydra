@@ -645,4 +645,132 @@ TEST(V71Kernels, OptimizerZeroGradAndFrozenCtaInvariance) {
     }
 }
 
+TEST(V71Kernels, StandardWdModesNormDecayAndSimbaWeightProj) {
+    // 1-3. Standard decoupled WD (cautious_wd=false) vs legacy CWD, norm_wd (wd_mode=2),
+    // and critic-only weight_decay_critic (grp=2).
+    constexpr std::size_t kN = 9U;
+    constexpr float kLr = 0.05F;
+    constexpr float kWd = 0.10F;
+    constexpr float kWdCritic = 0.40F;
+    constexpr float kNormWd = 0.05F;
+    const Vf p0{1.0F, 1.0F, 2.0F, 2.0F, 0.2F, 1.0F, 1.0F, 1.0F, 1.0F};
+    const Vf g0{-0.2F, 0.0F, 0.0F, 0.2F, 0.2F, 0.2F, 0.2F, 0.2F, 0.2F};
+    const Vf m0{-0.2F, 0.25F, 0.25F, -0.2F, -0.2F, -0.2F, -0.2F, -0.2F, -0.2F};
+    const Vf v0(kN, 0.04F);
+    const std::vector<u8> hwd{1U, 1U, 2U, 2U, 2U, 1U, 1U, 1U, 0U};
+    const std::vector<u8> hgrp{0U, 0U, 0U, 0U, 0U, 0U, 1U, 2U, 2U};
+
+    auto run_opt = [&](bool use_cautious_wd, float wd_critic, std::vector<__nv_bfloat16>& bf_out) {
+        Df dp(p0), dg(g0), dm(m0), dv(v0);
+        Dev<__nv_bfloat16> dbf(kN);
+        Dev<u8> dwd(hwd), dgrp(hgrp);
+        launch_v71_cast_f32_to_bf16(dp, dbf, kN, false, 0ULL, 0U, nullptr);
+        CautiousAdamWConfig cfg{};
+        cfg.total_numel = kN;
+        cfg.step = 5U;
+        cfg.lr_enc = kLr;
+        cfg.lr_scorer = kLr;
+        cfg.lr_critic = kLr;
+        cfg.beta1 = 0.9F;
+        cfg.beta2 = 0.95F;
+        cfg.eps = 1.0e-8F;
+        cfg.weight_decay = kWd;
+        cfg.max_grad_norm = 0.0F;
+        cfg.cautious = true;
+        cfg.fair_cast_sr = false;
+        cfg.weight_decay_critic = wd_critic;
+        cfg.norm_wd = kNormWd;
+        cfg.cautious_wd = use_cautious_wd;
+        const CautiousAdamWViews views{dp, dbf, dg, dm, dv, nullptr, dwd, dgrp, nullptr, nullptr};
+        launch_v71_cautious_adamw_step(cfg, views, nullptr);
+        sync_gpu();
+        bf_out = dbf.host();
+        return dp.host();
+    };
+
+    std::vector<__nv_bfloat16> bf_std, bf_cwd, bf_inh;
+    const Vf p_std = run_opt(/*use_cautious_wd=*/false, kWdCritic, bf_std);
+    const Vf p_cwd = run_opt(/*use_cautious_wd=*/true, kWdCritic, bf_cwd);
+    const Vf p_inh = run_opt(/*use_cautious_wd=*/false, -1.0F, bf_inh);
+
+    // 1. Outward-growing active weight (w=1.0, g=-0.2, m=-0.2 -> u_raw * w_old < 0):
+    // standard decoupled WD shrinks it vs legacy CWD; zero-grad weights stay bit-exact.
+    EXPECT_LT(p_std[0], p_cwd[0]);
+    EXPECT_NEAR(p_cwd[0] - p_std[0], kLr * kWd * p0[0], 1.0e-6F);
+    for (const std::size_t zi : {std::size_t{1U}, std::size_t{2U}}) {
+        EXPECT_FLOAT_EQ(p_std[zi], p0[zi]);
+        EXPECT_FLOAT_EQ(p_cwd[zi], p0[zi]);
+        const __nv_bfloat16 exp_bf = __float2bfloat16(p0[zi]);
+        EXPECT_EQ(std::memcmp(&bf_std[zi], &exp_bf, sizeof(__nv_bfloat16)), 0);
+        EXPECT_EQ(std::memcmp(&bf_cwd[zi], &exp_bf, sizeof(__nv_bfloat16)), 0);
+    }
+
+    // 2. wd_mode == 2 pulls norm gammas toward 1.0 from both above (2.0) and below (0.2).
+    EXPECT_LT(p_std[3], p0[3]);
+    EXPECT_NEAR(p_std[3], p0[3] - kLr * kNormWd * (p0[3] - 1.0F), 1.0e-6F);
+    EXPECT_GT(p_std[4], p0[4]);
+    EXPECT_NEAR(p_std[4], p0[4] - kLr * kNormWd * (p0[4] - 1.0F), 1.0e-6F);
+
+    // 3. weight_decay_critic applies strictly to grp == 2 and leaves grp == 0/1 at weight_decay.
+    EXPECT_NEAR(p_std[5], p0[5] - kLr * kWd * p0[5], 1.0e-6F);
+    EXPECT_NEAR(p_std[6], p0[6] - kLr * kWd * p0[6], 1.0e-6F);
+    EXPECT_NEAR(p_std[5], p_std[6], 1.0e-7F);
+    EXPECT_NEAR(p_std[7], p0[7] - kLr * kWdCritic * p0[7], 1.0e-6F);
+    EXPECT_LT(p_std[7], p_std[5]);
+    EXPECT_FLOAT_EQ(p_std[8], p0[8]);  // wd_mode == 0 disables WD even on critic group
+    EXPECT_NEAR(p_inh[7], p_inh[5], 1.0e-7F);  // weight_decay_critic < 0 inherits weight_decay
+
+    // 4. SimBaV2 weight L2 row projection: [16, 64] unit-norm rows, BF16 mirror update,
+    // and complete skip when *nonfinite_flag != 0.
+    constexpr int kRows = 16;
+    constexpr int kCols = 64;
+    constexpr std::size_t kMat = static_cast<std::size_t>(kRows * kCols);
+    Vf hw = mrand(kMat, -2.5F, 2.5F);
+    for (int r = 0; r < kRows; ++r) {
+        const float scale = 0.25F + 0.5F * static_cast<float>(r);
+        for (int c = 0; c < kCols; ++c) {
+            hw[sz(r * kCols + c)] *= scale;
+        }
+        float& lead = hw[sz(r * kCols)];
+        lead += (lead >= 0.0F) ? 0.5F : -0.5F;
+    }
+    const __nv_bfloat16 kSentinelBf = __float2bfloat16(9.0F);
+    Df d_w(hw);
+    Dev<__nv_bfloat16> d_wbf(std::vector<__nv_bfloat16>(kMat, kSentinelBf));
+    Dev<u32> d_nf(std::vector<u32>{1U});
+    const SimBaV2WeightProjConfig proj_cfg{kRows, kCols, 1.0e-8F};
+    const SimBaV2WeightProjViews proj_views{d_w, d_wbf, d_nf};
+
+    launch_v71_simbav2_weight_l2_proj(proj_cfg, proj_views, nullptr);
+    sync_gpu();
+    EXPECT_EQ(max_diff(hw, d_w.host()), 0.0F);
+    const auto bf_skip = d_wbf.host();
+    for (std::size_t i = 0U; i < kMat; ++i) {
+        EXPECT_EQ(std::memcmp(&bf_skip[i], &kSentinelBf, sizeof(__nv_bfloat16)), 0) << "i=" << i;
+    }
+
+    h2d<u32>(d_nf, {0U});
+    launch_v71_simbav2_weight_l2_proj(proj_cfg, proj_views, nullptr);
+    sync_gpu();
+    const Vf wp = d_w.host();
+    const auto wbf = d_wbf.host();
+    for (int r = 0; r < kRows; ++r) {
+        double orig_sq = 0.0;
+        double proj_sq = 0.0;
+        for (int c = 0; c < kCols; ++c) {
+            const std::size_t idx = sz(r * kCols + c);
+            orig_sq += D(hw[idx]) * D(hw[idx]);
+            proj_sq += D(wp[idx]) * D(wp[idx]);
+        }
+        EXPECT_NEAR(std::sqrt(proj_sq), 1.0, 1.0e-5) << "row=" << r;
+        const double inv_orig = 1.0 / std::sqrt(orig_sq);
+        for (int c = 0; c < kCols; ++c) {
+            const std::size_t idx = sz(r * kCols + c);
+            EXPECT_NEAR(wp[idx], F(D(hw[idx]) * inv_orig), 1.0e-5F) << "r=" << r << " c=" << c;
+            EXPECT_FLOAT_EQ(__bfloat162float(wbf[idx]), __bfloat162float(__float2bfloat16(wp[idx])))
+                << "bf16 r=" << r << " c=" << c;
+        }
+    }
+}
+
 }  // namespace

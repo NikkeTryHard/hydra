@@ -428,33 +428,53 @@ TEST(V71Fp32, ApplyWdAndAnchorWdMaskEnforcement) {
     V71PolicyParams params(cfg, PrecisionMode::Fp32), anchor(cfg, PrecisionMode::Fp32);
     const auto& ids = params.ids();
     const auto& specs = params.specs();
-    auto chk_wd = [&](std::initializer_list<int> list, bool exp) {
+    constexpr u8 kWdNone = 0U, kWdZero = 1U, kWdNorm = 2U;
+    auto chk_wd = [&](std::initializer_list<int> list, bool exp_apply, u8 exp_mode) {
         for (int id : list) {
-            EXPECT_EQ(specs[sz(id)].apply_wd, exp) << specs[sz(id)].name;
+            EXPECT_EQ(specs[sz(id)].apply_wd, exp_apply) << specs[sz(id)].name;
+            EXPECT_EQ(specs[sz(id)].wd_mode, exp_mode) << specs[sz(id)].name;
         }
     };
     chk_wd(
-        {ids.feat_b,   ids.roles,     ids.stem_norm,   ids.attnres_q,   ids.final_norm,
-         ids.kind_emb, ids.null_tile, ids.edit0_b,     ids.desc_b,      ids.score1_b,
-         ids.pma_q,    ids.pma_out_b, ids.simba_alpha, ids.critic_4c_b, ids.critic_hl_b,
-         ids.b1_bias,  ids.b2a_b,     ids.b2b_bias,    ids.b3_in_b,     ids.b3_hl_b,
+        {ids.feat_b,
+         ids.roles,
+         ids.edit0_b,
+         ids.desc_b,
+         ids.score1_b,
+         ids.pma_q,
+         ids.pma_out_b,
+         ids.simba_w1,
+         ids.simba_w2,
+         ids.simba_alpha,
+         ids.critic_4c_b,
+         ids.critic_hl_b,
+         ids.b1_bias,
+         ids.b2a_b,
+         ids.b2b_bias,
+         ids.b3_in_b,
+         ids.b3_hl_b,
          ids.b3_cls_b},
-        false
+        false,
+        kWdNone
     );
+    chk_wd({ids.stem_norm, ids.final_norm}, false, kWdNorm);
     chk_wd(
-        {ids.feat_w,   ids.edit0_w,     ids.edit2_w,     ids.desc_w,    ids.score1_w,
-         ids.score3_w, ids.pma_k_w,     ids.pma_v_w,     ids.pma_out_w, ids.simba_w1,
-         ids.simba_w2, ids.critic_4c_w, ids.critic_hl_w, ids.b1_tile_w, ids.b1_seat_w,
-         ids.b2a_w,    ids.b2b_tile_w,  ids.b2b_seat_w,  ids.b3_in_w,   ids.b3_hl_w,
-         ids.b3_cls_w},
-        true
+        {ids.feat_w,    ids.attnres_q, ids.kind_emb,    ids.null_tile,   ids.edit0_w,
+         ids.edit2_w,   ids.desc_w,    ids.score1_w,    ids.score3_w,    ids.pma_k_w,
+         ids.pma_v_w,   ids.pma_out_w, ids.critic_4c_w, ids.critic_hl_w, ids.b1_tile_w,
+         ids.b1_seat_w, ids.b2a_w,     ids.b2b_tile_w,  ids.b2b_seat_w,  ids.b3_in_w,
+         ids.b3_hl_w,   ids.b3_cls_w},
+        true,
+        kWdZero
     );
     for (const auto& b : ids.blocks) {
+        chk_wd({b.ff0_b}, false, kWdNone);
         chk_wd(
-            {b.norm_attn, b.q_norm, b.k_norm, b.post_attn_norm, b.norm_ff, b.ff0_b, b.post_ff_norm},
-            false
+            {b.norm_attn, b.q_norm, b.k_norm, b.post_attn_norm, b.norm_ff, b.post_ff_norm},
+            false,
+            kWdNorm
         );
-        chk_wd({b.qgkv_w, b.attn_out_w, b.ff0_w, b.ff2_w}, true);
+        chk_wd({b.qgkv_w, b.attn_out_w, b.ff0_w, b.ff2_w}, true, kWdZero);
     }
     const Vf w0(params.total_numel(), 0.5F);
     anchor.copy_f32_from_host(Vf(params.total_numel(), 1.5F), nullptr);
@@ -465,14 +485,29 @@ TEST(V71Fp32, ApplyWdAndAnchorWdMaskEnforcement) {
     oc.weight_decay = 0.1F;
     oc.cautious = false;
     V71PolicyTrainer tr;
-    auto check_step = [&](const V71PolicyParams* anc, bool inc) {
+    const float inv_sqrt_w = 1.0F / std::sqrt(static_cast<float>(cfg.width));
+    auto check_step = [&](const V71PolicyParams* anc, bool inc, bool expect_norm_inc) {
         params.copy_f32_from_host(w0, nullptr);
         tr.optimizer_step(params, optim, oc, anc, nullptr);
         sync_gpu();
         Vf wa;
         params.copy_f32_to_host(wa, nullptr);
-        for (const auto& sp : specs) {
-            if (!sp.apply_wd) {
+        for (std::size_t idx = 0U; idx < specs.size(); ++idx) {
+            const auto& sp = specs[idx];
+            const int id = static_cast<int>(idx);
+            if (id == ids.simba_w1 || id == ids.simba_w2) {
+                for (std::size_t k = 0; k < sp.numel; ++k) {
+                    EXPECT_NEAR(wa[sp.offset_elems + k], inv_sqrt_w, 1.0e-6F) << sp.name;
+                }
+            } else if (sp.wd_mode == kWdNorm) {
+                for (std::size_t k = 0; k < sp.numel; ++k) {
+                    if (expect_norm_inc) {
+                        EXPECT_GT(wa[sp.offset_elems + k], 0.502F) << sp.name;
+                    } else {
+                        EXPECT_EQ(wa[sp.offset_elems + k], 0.5F) << sp.name;
+                    }
+                }
+            } else if (sp.wd_mode == kWdNone) {
                 for (std::size_t k = 0; k < sp.numel; ++k) {
                     EXPECT_EQ(wa[sp.offset_elems + k], 0.5F) << sp.name;
                 }
@@ -482,9 +517,28 @@ TEST(V71Fp32, ApplyWdAndAnchorWdMaskEnforcement) {
             }
         }
     };
-    check_step(nullptr, false);
+    check_step(nullptr, false, false);
     oc.anchor_wd = 0.1F;
-    check_step(&anchor, true);
+    check_step(&anchor, true, false);
+    oc.anchor_wd = 0.0F;
+    oc.norm_wd = 0.1F;
+    check_step(nullptr, false, true);
+
+    params.init_seeded(707ULL, nullptr);
+    Vf w_init;
+    params.copy_f32_to_host(w_init, nullptr);
+    for (const int id : {ids.simba_w1, ids.simba_w2}) {
+        const auto& sp = specs[sz(id)];
+        const std::size_t w = sz(cfg.width);
+        for (std::size_t r = 0U; r < w; ++r) {
+            double sq = 0.0;
+            for (std::size_t c = 0U; c < w; ++c) {
+                const double v = static_cast<double>(w_init[sp.offset_elems + r * w + c]);
+                sq += v * v;
+            }
+            EXPECT_NEAR(std::sqrt(sq), 1.0, 1.0e-5) << sp.name << " row " << r;
+        }
+    }
 }
 
 TEST(V71Fp32, FairCastStochasticRoundingKillsWeightFreeze) {

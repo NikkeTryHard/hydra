@@ -42,7 +42,7 @@ using cli::Clock;
 constexpr int kValB = 512;
 constexpr int kValCandCap = 8192;
 constexpr int kProbeB = 64;
-constexpr std::size_t kProbeMaxDecs = 4096U;
+constexpr std::size_t kProbeMaxDecs = 16384U;
 constexpr std::size_t kG1MaxDecs = 1024U;
 
 struct EvalGpuBufs {
@@ -129,6 +129,7 @@ void probe_belief_and_g1(
     const V71PolicyParams& ep,
     const EvalGpuBufs& g,
     std::size_t n_decs,
+    std::size_t max_decs,
     ProbeAccum& acc,
     cudaStream_t s
 ) {
@@ -139,7 +140,14 @@ void probe_belief_and_g1(
     const int h = cfg.heads;
     const int hd = cfg.head_dim();
     const std::size_t dh = acc.g1_s.size();
-    const std::size_t target = std::min(n_decs, kProbeMaxDecs - acc.probed);
+    constexpr auto kProbeStep = static_cast<std::size_t>(kProbeB);
+    const std::size_t denom = std::max<std::size_t>(max_decs, 1U);
+    const std::size_t prop_budget = (kProbeMaxDecs * n_decs + denom - 1U) / denom;
+    const std::size_t chunk_budget = std::min(
+        {n_decs, kProbeMaxDecs - acc.probed, std::max<std::size_t>(kProbeStep, prop_budget)}
+    );
+    const std::size_t n_batches = (chunk_budget + kProbeStep - 1U) / kProbeStep;
+    const std::size_t slack = n_decs - chunk_budget;
     V71TrainWorkspace tws(cfg, kProbeB, 0, ep.precision());
     V71PolicyTrainer tr(16U * 1024U * 1024U, false);
     const bool g4_w3 = (ep.precision() == PrecisionMode::Bf16Sr) &&
@@ -149,8 +157,12 @@ void probe_belief_and_g1(
     const bool g4_w4_base = g4_w3 && (hd == 64);
     std::vector<float> hg1(dh * 4U);
 
-    for (std::size_t pos = 0U; pos < target; pos += static_cast<std::size_t>(kProbeB)) {
-        const int np = static_cast<int>(std::min<std::size_t>(kProbeB, target - pos));
+    for (std::size_t j = 0U; j < n_batches; ++j) {
+        const std::size_t done_in_chunk = j * kProbeStep;
+        const std::size_t np_u = std::min<std::size_t>(kProbeStep, chunk_budget - done_in_chunk);
+        const int np = static_cast<int>(np_u);
+        const std::size_t pos =
+            (n_batches <= 1U) ? 0U : (done_in_chunk + (j * slack) / (n_batches - 1U));
         kernels::BcV71GatherViews gv{};
         gv.row_idx = g.d_idx + pos;
         gv.src_tok = g.c.tok;
@@ -348,7 +360,7 @@ void eval_chunk_v71(
         pos += n_sub;
         seen += n_sub;
     }
-    probe_belief_and_g1(*ctx.ep, g, use_n, *ctx.acc, s);
+    probe_belief_and_g1(*ctx.ep, g, use_n, max_decs, *ctx.acc, s);
     cuda_check(cudaStreamSynchronize(s), "val chunk sync");
 }
 
@@ -514,6 +526,7 @@ V71BcEvalResult run_v71_bc_validation_mjai(
     so.assets_dir_or_null = assets_s.empty() ? nullptr : assets_s.c_str();
     so.actor_weight_min = 1.0F;
     so.actor_weight_max = 1.0F;
+    so.critic_subsample_kyoku = 0;
 
     std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(manifest, &so));
     if (!st) {

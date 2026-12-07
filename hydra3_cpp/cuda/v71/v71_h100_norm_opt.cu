@@ -103,6 +103,14 @@ __device__ __forceinline__ float lr_from_grp(const CautiousAdamWConfig& cfg, std
     return (grp == 0U) ? cfg.lr_enc : ((grp == 1U) ? cfg.lr_scorer : cfg.lr_critic);
 }
 
+__device__ __forceinline__ float wd_rate_from_grp(
+    const CautiousAdamWConfig& cfg,
+    std::uint8_t grp
+) {
+    return (grp == 2U && cfg.weight_decay_critic >= 0.0F) ? cfg.weight_decay_critic
+                                                          : cfg.weight_decay;
+}
+
 // Hopper 8-CTA/SM single-unpack BF16 RMSNorm forward (width <= 512, 16B aligned).
 // Hoists gamma into registers once per CTA and unpacks x once per row (zero double-unpack).
 __global__ __launch_bounds__(kRmsThreads, 8) void v71_rmsnorm_fwd_bf16_h100_kernel(
@@ -481,7 +489,7 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
                         float& v_val,
                         float anc_val,
                         std::uint8_t grp,
-                        std::uint8_t do_wd_u) -> float {
+                        std::uint8_t wd_mode) -> float {
         const float lr = lr_from_grp(cfg, grp);
         if (lr <= 0.0F) {
             return w_old;
@@ -495,17 +503,22 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         const float m_hat = m_new * bc1_inv;
         const float v_hat = v_new * bc2_inv;
         const float u_raw = m_hat * __frcp_rn(sqrtf(fmaxf(v_hat, 0.0F)) + cfg.eps);
-        float upd = u_raw;
-        if (cfg.cautious) {
-            upd = (m_new * g > 0.0F) ? (u_raw * cautious_scale) : 0.0F;
-        }
+        const float upd =
+            cfg.cautious ? ((m_new * g > 0.0F) ? (u_raw * cautious_scale) : 0.0F) : u_raw;
+        const float wd_rate = wd_rate_from_grp(cfg, grp);
+        const bool wd_active =
+            !cfg.cautious || (cfg.cautious_wd ? (g != 0.0F && u_raw * w_old > 0.0F) : (g != 0.0F));
         float w_new = w_old;
-        if (do_wd_u != 0U) {
-            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (g != 0.0F && u_raw * w_old > 0.0F))) {
-                w_new = fmaf(-lr * cfg.weight_decay, w_old, w_new);
+        if (wd_mode == 1U) {
+            if (wd_rate > 0.0F && wd_active) {
+                w_new = fmaf(-lr * wd_rate, w_old, w_new);
             }
             if (anc4 != nullptr && cfg.anchor_wd > 0.0F) {
                 w_new = fmaf(-lr * cfg.anchor_wd, w_old - anc_val, w_new);
+            }
+        } else if (wd_mode == 2U) {
+            if (cfg.norm_wd > 0.0F && wd_active) {
+                w_new = fmaf(-lr * cfg.norm_wd, w_old - 1.0F, w_new);
             }
         }
         return fmaf(-lr, upd, w_new);

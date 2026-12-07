@@ -211,7 +211,8 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
     }
 
     for (std::size_t i = start + tid; i < end; i += bdim) {
-        const float lr = resolve_group_lr(cfg, v.lr_group_id, i);
+        const std::uint8_t grp = (v.lr_group_id != nullptr) ? v.lr_group_id[i] : 0U;
+        const float lr = (grp == 0U) ? cfg.lr_enc : ((grp == 1U) ? cfg.lr_scorer : cfg.lr_critic);
         if (lr <= 0.0F) {
             continue;
         }
@@ -230,19 +231,29 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
             upd = (m_new * g > 0.0F) ? (u_raw * cautious_scale) : 0.0F;
         }
 
-        const bool do_wd = (v.apply_wd_mask == nullptr) || (v.apply_wd_mask[i] != 0U);
+        const std::uint8_t wd_mode = (v.apply_wd_mask != nullptr) ? v.apply_wd_mask[i] : 1U;
+        const float wd_rate = (grp == 2U && cfg.weight_decay_critic >= 0.0F)
+            ? cfg.weight_decay_critic
+            : cfg.weight_decay;
 
         const float w_old = v.param_f32[i];
         float w_new = w_old;
-        if (do_wd) {
-            // Cautious Weight Decay (arXiv:2510.12402): gate on unmasked Adam step `u_raw`
-            // and require active gradient `g != 0` so zero-grad heads (even with residual
-            // momentum `m_old != 0`) do not decay.
-            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (g != 0.0F && u_raw * w_old > 0.0F))) {
-                w_new -= lr * cfg.weight_decay * w_old;
+        // Standard decoupled WD (cautious_wd == false) restores AdamW's 1/lambda box constraint
+        // on outward-growing weights while keeping g != 0 gating when cautious == true so frozen
+        // or zero-grad heads (even with residual momentum) stay bit-exact. Legacy sign-gated CWD
+        // (arXiv:2510.12402) remains available via cautious_wd == true.
+        const bool wd_active =
+            !cfg.cautious || (cfg.cautious_wd ? (g != 0.0F && u_raw * w_old > 0.0F) : (g != 0.0F));
+        if (wd_mode == 1U) {
+            if (wd_rate > 0.0F && wd_active) {
+                w_new -= lr * wd_rate * w_old;
             }
             if (v.anchor_f32 != nullptr && cfg.anchor_wd > 0.0F) {
                 w_new -= lr * cfg.anchor_wd * (w_old - v.anchor_f32[i]);
+            }
+        } else if (wd_mode == 2U) {
+            if (cfg.norm_wd > 0.0F && wd_active) {
+                w_new -= lr * cfg.norm_wd * (w_old - 1.0F);
             }
         }
         w_new -= lr * upd;

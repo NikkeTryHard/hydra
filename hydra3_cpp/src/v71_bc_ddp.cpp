@@ -252,7 +252,8 @@ void run_rank_microbatch(
         opt.w_b2a,
         opt.w_b2b,
         opt.w_b3_hl,
-        opt.w_b3_cls
+        opt.w_b3_cls,
+        opt.detach_critic_enc,
     };
     if (rs_dev.graph_g4 != nullptr) {
         rs_dev.graph_g4->run_microbatch(ga, s);
@@ -312,11 +313,11 @@ void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now
         const std::uint32_t nf = sh.ranks[rk].h_nf->data()[0];
         if ((nf != 0U) || !std::isfinite(gsq)) {
             any_nf = true;
+        } else {
+            any_ok = true;
             if (clean_root < 0) {
                 clean_root = static_cast<int>(rk);
             }
-        } else {
-            any_ok = true;
         }
     }
     sh.step_dec.any_nf = any_nf;
@@ -423,7 +424,8 @@ void rank_execute_chunk(DdpShared& sh, std::size_t r_idx) {
         const double lr_now = compute_v71_lr(sh.rs->lr_cfg, prev_step + 1U);
         local_opt.lr_enc = static_cast<float>(lr_now);
         local_opt.lr_scorer = static_cast<float>(lr_now);
-        local_opt.lr_critic = static_cast<float>(lr_now);
+        local_opt.lr_critic =
+            static_cast<float>(lr_now * static_cast<double>(sh.opt->critic_lr_scale));
         me.trainer->optimizer_step(*me.params, *me.optim, local_opt, nullptr, s);
 
         cp_async(me.h_gn_sq->data(), me.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
@@ -530,6 +532,7 @@ void run_rank0_epochs(DdpShared& sh) {
         so.player_weights_path_or_null = cstr(pw_s);
         so.actor_weight_min = opt.actor_weight_min;
         so.actor_weight_max = opt.actor_weight_max;
+        so.critic_subsample_kyoku = opt.critic_subsample_kyoku ? 1 : 0;
 
         std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(sh.manifest, &so));
         if (!st) {

@@ -22,6 +22,7 @@ struct V71ParamSpec {
     LrGroup lr_group = LrGroup::Encoder;
     bool apply_wd = false;
     bool is_2d_muon = false;
+    std::uint8_t wd_mode = 0U;  // 0=none, 1=decay toward 0.0, 2=L2-Init decay toward 1.0 (norms)
 };
 
 struct V71BlockParamIds {

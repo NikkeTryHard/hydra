@@ -805,6 +805,7 @@ add_test(NAME hydra3_v71_zero_spill
         v71_pma4_bwd_kernel
         v71_simbav2_fwd_kernel
         v71_simbav2_bwd_kernel
+        v71_simbav2_weight_l2_proj_kernel
         v71_hl_gauss_loss_bwd_kernel
         v71_belief_bilinear_fwd_kernel
         v71_belief_bilinear_bwd_kernel

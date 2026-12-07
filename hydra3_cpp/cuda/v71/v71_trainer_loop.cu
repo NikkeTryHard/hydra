@@ -458,7 +458,10 @@ void V71PolicyTrainer::optimizer_step(
             opt_cfg.max_grad_norm,
             opt_cfg.cautious,
             fair_sr,
-            opt_cfg.sr_seed ^ static_cast<std::uint64_t>(off)
+            opt_cfg.sr_seed ^ static_cast<std::uint64_t>(off),
+            opt_cfg.weight_decay_critic,
+            opt_cfg.norm_wd,
+            opt_cfg.cautious_wd
         };
         const kernels::CautiousAdamWViews av{
             params.f32_base() + off,
@@ -477,53 +480,74 @@ void V71PolicyTrainer::optimizer_step(
 
     if (opt_cfg.kind == OptimizerKind::CautiousAdamW) {
         run_adamw_span(0U, total);
-        return;
-    }
-
-    const auto& specs = params.specs();
-    std::size_t span_start = 0U;
-    std::size_t span_len = 0U;
-    for (std::size_t i = 0U; i < specs.size(); ++i) {
-        const auto& sp = specs[i];
-        if (!sp.is_2d_muon || sp.shape.size() != 2U) {
-            if (span_len == 0U) {
-                span_start = sp.offset_elems;
+    } else {
+        const auto& specs = params.specs();
+        std::size_t span_start = 0U;
+        std::size_t span_len = 0U;
+        for (std::size_t i = 0U; i < specs.size(); ++i) {
+            const auto& sp = specs[i];
+            if (!sp.is_2d_muon || sp.shape.size() != 2U) {
+                if (span_len == 0U) {
+                    span_start = sp.offset_elems;
+                }
+                span_len += sp.numel;
+                continue;
             }
-            span_len += sp.numel;
-            continue;
+            if (span_len > 0U) {
+                run_adamw_span(span_start, span_len);
+                span_len = 0U;
+            }
+            const int id = static_cast<int>(i);
+            const float grp_wd =
+                (sp.lr_group == LrGroup::Critic && opt_cfg.weight_decay_critic >= 0.0F)
+                ? opt_cfg.weight_decay_critic
+                : opt_cfg.weight_decay;
+            const kernels::MuonPionConfig mcfg{
+                static_cast<int>(sp.shape[0]),
+                static_cast<int>(sp.shape[1]),
+                5,
+                lr_for_group(opt_cfg, sp.lr_group),
+                opt_cfg.beta1,
+                sp.apply_wd ? grp_wd : 0.0F,
+                0.2F,
+                opt_cfg.cautious,
+                fair_sr,
+                opt_cfg.sr_seed ^ static_cast<std::uint64_t>(i),
+                optim.step()
+            };
+            const kernels::MuonPionViews mv{
+                params.f32_ptr(id),
+                params.bf16_ptr(id),
+                optim.grad_ptr(params, id),
+                optim.m_base() + sp.offset_elems,
+                optim.muon_scratch(),
+                optim.grad_norm_sq(),
+                opt_cfg.max_grad_norm,
+                optim.nonfinite_flag()
+            };
+            kernels::launch_v71_muon_pion_step(mcfg, mv, stream);
         }
         if (span_len > 0U) {
             run_adamw_span(span_start, span_len);
-            span_len = 0U;
         }
-        const int id = static_cast<int>(i);
-        const kernels::MuonPionConfig mcfg{
-            static_cast<int>(sp.shape[0]),
-            static_cast<int>(sp.shape[1]),
-            5,
-            lr_for_group(opt_cfg, sp.lr_group),
-            opt_cfg.beta1,
-            sp.apply_wd ? opt_cfg.weight_decay : 0.0F,
-            0.2F,
-            opt_cfg.cautious,
-            fair_sr,
-            opt_cfg.sr_seed ^ static_cast<std::uint64_t>(i),
-            optim.step()
-        };
-        const kernels::MuonPionViews mv{
-            params.f32_ptr(id),
-            params.bf16_ptr(id),
-            optim.grad_ptr(params, id),
-            optim.m_base() + sp.offset_elems,
-            optim.muon_scratch(),
-            optim.grad_norm_sq(),
-            opt_cfg.max_grad_norm,
-            optim.nonfinite_flag()
-        };
-        kernels::launch_v71_muon_pion_step(mcfg, mv, stream);
     }
-    if (span_len > 0U) {
-        run_adamw_span(span_start, span_len);
+
+    // Post-step unit-L2 row projection for SimBaV2 weight matrices (both AdamW and Muon).
+    if (opt_cfg.lr_critic > 0.0F) {
+        const int w_dim = params.config().width;
+        const kernels::SimBaV2WeightProjConfig pcfg{w_dim, w_dim, 1.0e-8F};
+        const auto& ids = params.ids();
+        for (const int id : {ids.simba_w1, ids.simba_w2}) {
+            if (id >= 0) {
+                const kernels::SimBaV2WeightProjViews pv{
+                    params.f32_ptr(id),
+                    params.bf16_ptr(id),
+                    optim.nonfinite_flag(),
+                    optim.grad_ptr(params, id)
+                };
+                kernels::launch_v71_simbav2_weight_l2_proj(pcfg, pv, stream);
+            }
+        }
     }
 }
 

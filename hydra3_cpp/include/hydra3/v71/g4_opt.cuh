@@ -286,6 +286,7 @@ struct V71BcGraphMicroArgs {
     float w_b2b = 0.10F;
     float w_b3_hl = 0.15F;
     float w_b3_cls = 0.10F;
+    bool detach_critic_enc = false;
 };
 
 class V71BcGraphRunnerG4 {

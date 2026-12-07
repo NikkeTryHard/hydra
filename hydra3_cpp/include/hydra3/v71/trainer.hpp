@@ -30,6 +30,9 @@ struct V71OptimConfig {
     int grad_accum = 1;
     bool cautious = true;
     std::uint64_t sr_seed = 0x517CC1B727220A95ULL;
+    float weight_decay_critic = -1.0F;
+    float norm_wd = 0.0F;
+    bool cautious_wd = false;
 };
 
 class V71OptimState {

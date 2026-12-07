@@ -528,4 +528,89 @@ TEST(V71BcLoss, GatherMinibatchRoundtripAndOverflowGuard) {
     }
 }
 
+TEST(V71BcLoss, SentinelMaskedCriticRowsNormalizedAndZeroed) {
+    constexpr int kB = 4;
+    const Vf hval{
+        0.4F,
+        -0.2F,
+        0.7F,
+        -0.5F,
+        -0.3F,
+        0.8F,
+        0.1F,
+        -0.6F,
+        0.9F,
+        0.2F,
+        -0.4F,
+        0.5F,
+        -0.7F,
+        -0.1F,
+        0.3F,
+        0.6F
+    };
+    // Rows 0 and 2 valid; rows 1 and 3 sentinel-masked (q[0] < 0).
+    const Vf hst4{
+        0.40F,
+        0.30F,
+        0.20F,
+        0.10F,
+        -1.0F,
+        0.0F,
+        0.0F,
+        0.0F,
+        0.15F,
+        0.25F,
+        0.35F,
+        0.25F,
+        -1.0F,
+        0.0F,
+        0.0F,
+        0.0F
+    };
+    Df val(hval), st4(hst4), d_val(Vf(sz(kB * 4), 99.0F)), losses(6U);
+    BcV71LossConfig cfg{};
+    cfg.batch = kB;
+    cfg.value_coef = 0.5F;
+    BcV71LossViews v{};
+    v.value_4c = val;
+    v.soft_target4 = st4;
+    v.d_value_4c = d_val;
+    v.d_losses_out = losses;
+    launch_v71_bc_loss_bwd(cfg, v, nullptr);
+    sync_gpu();
+    const Vf g = d_val.host();
+    const Vf l = losses.host();
+
+    double exp_ce = 0.0;
+    for (const int b : {0, 2}) {
+        Vd p;
+        double lse = 0.0;
+        softmax_ref(hval.data() + b * 4, 4, p, lse);
+        double dot = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            dot += D(hst4[sz(b * 4 + c)]) * D(hval[sz(b * 4 + c)]);
+            const double exp_g = (0.5 / 2.0) * (p[sz(c)] - D(hst4[sz(b * 4 + c)]));
+            EXPECT_NEAR(g[sz(b * 4 + c)], F(exp_g), 1.0e-6F) << "valid row " << b << " c=" << c;
+        }
+        exp_ce += (lse - dot) / 2.0;
+    }
+    for (const int b : {1, 3}) {
+        for (int c = 0; c < 4; ++c) {
+            EXPECT_FLOAT_EQ(g[sz(b * 4 + c)], 0.0F) << "masked row " << b << " c=" << c;
+        }
+    }
+    EXPECT_NEAR(l[2], F(exp_ce), 1.0e-5F);
+
+    // All-masked batch: finite zero loss and all-zero gradients.
+    const Vf all_mask(sz(kB * 4), -1.0F);
+    st4.fill_host(all_mask);
+    d_val.fill_host(Vf(sz(kB * 4), 42.0F));
+    launch_v71_bc_loss_bwd(cfg, v, nullptr);
+    sync_gpu();
+    EXPECT_FLOAT_EQ(losses.host()[2], 0.0F);
+    for (const float gv : d_val.host()) {
+        EXPECT_FLOAT_EQ(gv, 0.0F);
+    }
+}
+
 }  // namespace

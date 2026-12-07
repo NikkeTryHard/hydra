@@ -333,6 +333,12 @@ struct V71BcOptions {
     bool tenhou_00a9_only = false;
     bool telemetry = false;
     bool verbose = false;
+    float critic_lr_scale = 1.0F;
+    float critic_wd = -1.0F;
+    float norm_wd = 0.0F;
+    bool cautious_wd = false;
+    bool detach_critic_enc = false;
+    bool critic_subsample_kyoku = false;
 };
 
 [[nodiscard]] V71BcOptions parse_v71_bc_options(const std::vector<std::string>& args);

@@ -5,15 +5,20 @@ automated agents alike.
 
 ## Documentation hygiene
 
-- **Do not commit random Markdown files.** Keep scratch notes, research dumps,
-  changelogs, and wave logs out of git (when a repo fact changes, edit the
-  section that already owns it). Creating Markdown files for logging and
-  decision records (under `~/tmp` or untracked) is fine.
-- **Do not grow the existing Markdown files.** `README.md`, `mahcu/README.md`
-  and this file stay short and scannable. Replace stale text instead of
-  appending, and keep measurements in `mahcu/bench/*.json` or `benchmarks/`.
-- Keep profiling output, temporary scripts and scratch work outside the
-  repository, under `~/tmp`.
+- **Do not commit random Markdown files to git.** Keep tracked docs (`README.md`,
+  `mahcu/README.md`, and this file) short and scannable; replace stale text
+  instead of appending, and keep tracked benchmark JSONs in `mahcu/bench/` or
+  `benchmarks/`.
+- **Store everything related to Hydra3 v7.1 in `v7.1/` (gitignored, NEVER in
+  `~/tmp`).** All v7.1 checkpoints, logs, research papers, plans, forensics,
+  evaluation artifacts, cluster scripts, and decision records live under
+  `v7.1/` (`docs/`, `forensics/`, `runs/`, `research/`, `eval/`, `infra/`,
+  `archive/`). Never upload `v7.1/` via `rsync` to remote clusters.
+- **Document every important decision and artifact thoroughly in `v7.1/docs/`.**
+  Record architectural, data, optimizer, training, and kernel decisions as
+  verbosely as possible in `v7.1/docs/DECISION_LOG.md` (with full rationale,
+  empirical measurements, code locations, commit SHAs, and primary citations),
+  and archive supporting scripts/outputs under `v7.1/forensics/`.
 
 ## Quick start
 

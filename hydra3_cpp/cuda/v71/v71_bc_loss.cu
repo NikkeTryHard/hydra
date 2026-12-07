@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
     BcV71LossViews v
 ) {
     __shared__ float s_red[kLossWarps][4];
-    __shared__ float s_inv[3];
+    __shared__ float s_inv[4];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -170,9 +170,10 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
     const bool has_b3 =
         v.b3_cls_logits && v.b3_outcome && cfg.b3_classes > 0 && cfg.b3_classes <= 32;
 
-    // Pass 1: exact per-minibatch active actor-weight sum and valid B3 count (zero host sync).
+    // Pass 1: exact per-minibatch active actor-weight sum and valid B3/critic counts (zero host sync).
     float loc_aw = 0.0F;
     float loc_b3 = 0.0F;
+    float loc_val = 0.0F;
     for (int i = tid; i < cfg.batch; i += kLossThreads) {
         if (has_act) {
             const int lc = static_cast<int>(v.legal_cnt[i]);
@@ -184,15 +185,18 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
                 : 0.0F;
         }
         loc_b3 += (has_b3 && static_cast<int>(v.b3_outcome[i]) < cfg.b3_classes) ? 1.0F : 0.0F;
+        loc_val += (has_val && v.soft_target4[static_cast<sz>(i) * 4U] >= 0.0F) ? 1.0F : 0.0F;
     }
     loc_aw = wsum(loc_aw);
     loc_b3 = wsum(loc_b3);
+    loc_val = wsum(loc_val);
     if (lane == 0) {
         s_red[warp][0] = loc_aw;
         s_red[warp][1] = loc_b3;
+        s_red[warp][2] = loc_val;
     }
     __syncthreads();
-    if (warp == 0 && lane < 2) {
+    if (warp == 0 && lane < 3) {
         float tot = 0.0F;
 #pragma unroll
         for (int w = 0; w < kLossWarps; ++w) {
@@ -204,19 +208,19 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
             v.d_losses_out[5] = static_cast<float>(cfg.batch);
         }
     }
-    if (warp == 0 && lane == 2) {
+    if (warp == 0 && lane == 3) {
         const float ls_raw = (has_act && v.d_logits != nullptr && v.d_label_smoothing != nullptr)
             ? *v.d_label_smoothing
             : cfg.label_smoothing;
-        s_inv[2] = (ls_raw > 0.0F) ? fminf(ls_raw, 1.0F) : 0.0F;
+        s_inv[3] = (ls_raw > 0.0F) ? fminf(ls_raw, 1.0F) : 0.0F;
     }
     __syncthreads();
 
-    // Pass 2: actor BC, unconditional soft 4-class critic CE, and MEAN-reduced B3 outcome CE.
+    // Pass 2: actor BC, masked soft 4-class critic CE, and MEAN-reduced B3 outcome CE.
     const float inv_aw = s_inv[0];
     const float inv_b3 = s_inv[1];
-    const float ls_eff = s_inv[2];
-    const float inv_b = (cfg.batch > 0) ? (1.0F / static_cast<float>(cfg.batch)) : 0.0F;
+    const float inv_val = s_inv[2];
+    const float ls_eff = s_inv[3];
     float a_ce = 0.0F;
     float a_ent = 0.0F;
     float a_val = 0.0F;
@@ -228,16 +232,24 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
         }
         if (has_val && lane == 0) {
             const sz vb = static_cast<sz>(b) * 4U;
-            const float* z = v.value_4c + vb;
             const float* q = v.soft_target4 + vb;
-            const Softmax4 sm = softmax4(z);
-            a_val += (sm.lse - (q[0] * z[0] + q[1] * z[1] + q[2] * z[2] + q[3] * z[3])) * inv_b;
-            if (v.d_value_4c != nullptr) {
-                const float sc = cfg.value_coef * inv_b;
-                v.d_value_4c[vb] = sc * (sm.p0 - q[0]);
-                v.d_value_4c[vb + 1U] = sc * (sm.p1 - q[1]);
-                v.d_value_4c[vb + 2U] = sc * (sm.p2 - q[2]);
-                v.d_value_4c[vb + 3U] = sc * (sm.p3 - q[3]);
+            if (q[0] >= 0.0F) {
+                const float* z = v.value_4c + vb;
+                const Softmax4 sm = softmax4(z);
+                a_val +=
+                    (sm.lse - (q[0] * z[0] + q[1] * z[1] + q[2] * z[2] + q[3] * z[3])) * inv_val;
+                if (v.d_value_4c != nullptr) {
+                    const float sc = cfg.value_coef * inv_val;
+                    v.d_value_4c[vb] = sc * (sm.p0 - q[0]);
+                    v.d_value_4c[vb + 1U] = sc * (sm.p1 - q[1]);
+                    v.d_value_4c[vb + 2U] = sc * (sm.p2 - q[2]);
+                    v.d_value_4c[vb + 3U] = sc * (sm.p3 - q[3]);
+                }
+            } else if (v.d_value_4c != nullptr) {
+                v.d_value_4c[vb] = 0.0F;
+                v.d_value_4c[vb + 1U] = 0.0F;
+                v.d_value_4c[vb + 2U] = 0.0F;
+                v.d_value_4c[vb + 3U] = 0.0F;
             }
         }
         if (has_b3) {

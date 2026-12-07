@@ -115,12 +115,43 @@ void run_microbatch_v71(
         ctx.rs->lr_cfg.total_steps
     );
     const V71BcGraphMicroArgs ga{
-        ctx.params, ctx.trainer, ctx.tws,   ctx.optim,     mb.tok,      mb.desc,
-        mb.off,     mb.lc,       mb.ch,     mb.st4,        mb.aw,       mb.b1,
-        mb.b2a,     mb.b2b,      mb.b3d,    mb.b3c,        mb.d_logits, mb.d_val4,
-        mb.d_b1,    mb.d_b2a,    mb.d_b2b,  mb.d_b3_hl,    mb.d_b3_cls, mb.d_losses,
-        b,          tc,          cand_cap,  mb.has_belief, accum == 0,  opt.value_coef,
-        ls,         opt.w_b1,    opt.w_b2a, opt.w_b2b,     opt.w_b3_hl, opt.w_b3_cls
+        ctx.params,
+        ctx.trainer,
+        ctx.tws,
+        ctx.optim,
+        mb.tok,
+        mb.desc,
+        mb.off,
+        mb.lc,
+        mb.ch,
+        mb.st4,
+        mb.aw,
+        mb.b1,
+        mb.b2a,
+        mb.b2b,
+        mb.b3d,
+        mb.b3c,
+        mb.d_logits,
+        mb.d_val4,
+        mb.d_b1,
+        mb.d_b2a,
+        mb.d_b2b,
+        mb.d_b3_hl,
+        mb.d_b3_cls,
+        mb.d_losses,
+        b,
+        tc,
+        cand_cap,
+        mb.has_belief,
+        accum == 0,
+        opt.value_coef,
+        ls,
+        opt.w_b1,
+        opt.w_b2a,
+        opt.w_b2b,
+        opt.w_b3_hl,
+        opt.w_b3_cls,
+        opt.detach_critic_enc,
     };
     if (ctx.graph_g4 != nullptr) {
         ctx.graph_g4->run_microbatch(ga, s);
@@ -143,7 +174,7 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     const double lr_now = compute_v71_lr(rs.lr_cfg, prev_step + 1U);
     rs.opt_cfg.lr_enc = static_cast<float>(lr_now);
     rs.opt_cfg.lr_scorer = static_cast<float>(lr_now);
-    rs.opt_cfg.lr_critic = static_cast<float>(lr_now);
+    rs.opt_cfg.lr_critic = static_cast<float>(lr_now * static_cast<double>(opt.critic_lr_scale));
     ctx.trainer->optimizer_step(*ctx.params, *ctx.optim, rs.opt_cfg, nullptr, s);
 
     cp_async(ctx.h_gn_sq->data(), ctx.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
@@ -333,6 +364,7 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
         so.player_weights_path_or_null = cstr(pw_s);
         so.actor_weight_min = opt.actor_weight_min;
         so.actor_weight_max = opt.actor_weight_max;
+        so.critic_subsample_kyoku = opt.critic_subsample_kyoku ? 1 : 0;
 
         std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(ctx.manifest, &so));
         if (!st) {
