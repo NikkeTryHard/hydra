@@ -2,14 +2,11 @@
 
 #include <cuda_runtime.h>
 
-#include <charconv>
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <map>
 #include <mutex>
 #include <random>
@@ -26,321 +23,6 @@ namespace hydra3 {
 
 namespace {
 
-// Minimal strict JSON object reader for checkpoint metadata JSON strings (`config`, `opt`, `rng`).
-class MetaJsonReader {
-public:
-    explicit MetaJsonReader(std::string_view s) : s_(s) {}
-
-    void skip_ws() noexcept {
-        while (pos_ < s_.size() &&
-               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
-            ++pos_;
-        }
-    }
-
-    [[nodiscard]] char peek() {
-        skip_ws();
-        if (pos_ >= s_.size()) {
-            throw std::runtime_error("unexpected end of checkpoint metadata JSON");
-        }
-        return s_[pos_];
-    }
-
-    void expect(char ch) {
-        if (peek() != ch) {
-            throw std::runtime_error(
-                std::string("checkpoint metadata JSON: expected '") + ch + "'"
-            );
-        }
-        ++pos_;
-    }
-
-    [[nodiscard]] bool consume_literal(std::string_view lit) noexcept {
-        skip_ws();
-        if (s_.substr(pos_, lit.size()) == lit) {
-            pos_ += lit.size();
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] std::string parse_string() {
-        expect('"');
-        std::string out;
-        while (pos_ < s_.size()) {
-            const char c = s_[pos_++];
-            if (c == '"') {
-                return out;
-            }
-            if (c == '\\') {
-                if (pos_ >= s_.size()) {
-                    throw std::runtime_error("truncated escape in metadata JSON");
-                }
-                const char e = s_[pos_++];
-                out.push_back((e == 'n') ? '\n' : ((e == 'r') ? '\r' : ((e == 't') ? '\t' : e)));
-            } else {
-                out.push_back(c);
-            }
-        }
-        throw std::runtime_error("unterminated string in metadata JSON");
-    }
-
-    [[nodiscard]] double parse_number() {
-        skip_ws();
-        const std::size_t start = pos_;
-        while (pos_ < s_.size()) {
-            const char c = s_[pos_];
-            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' ||
-                c == 'E') {
-                ++pos_;
-            } else {
-                break;
-            }
-        }
-        if (pos_ == start) {
-            throw std::runtime_error("expected number in metadata JSON");
-        }
-        const std::string token(s_.substr(start, pos_ - start));
-        char* end = nullptr;
-        const double val = std::strtod(token.c_str(), &end);
-        if (end == token.c_str() || !std::isfinite(val)) {
-            throw std::runtime_error("invalid number in metadata JSON: " + token);
-        }
-        return val;
-    }
-
-    [[nodiscard]] std::uint64_t parse_u64() {
-        skip_ws();
-        const std::size_t start = pos_;
-        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
-            ++pos_;
-        }
-        std::uint64_t val = 0U;
-        const auto [ptr, ec] = std::from_chars(s_.data() + start, s_.data() + pos_, val);
-        if (ec != std::errc{} || ptr != s_.data() + pos_) {
-            throw std::runtime_error("expected uint64 in metadata JSON");
-        }
-        return val;
-    }
-
-    [[nodiscard]] bool parse_bool() {
-        if (consume_literal("true")) {
-            return true;
-        }
-        if (consume_literal("false")) {
-            return false;
-        }
-        throw std::runtime_error("expected boolean in metadata JSON");
-    }
-
-    void skip_value() {
-        const char first = peek();
-        if (first != '{' && first != '[') {
-            if (first == '"') {
-                (void)parse_string();
-            } else if (
-                !consume_literal("true") && !consume_literal("false") && !consume_literal("null")
-            ) {
-                (void)parse_number();
-            }
-            return;
-        }
-        std::vector<char> stack;
-        stack.push_back(first == '{' ? '}' : ']');
-        ++pos_;
-        while (!stack.empty()) {
-            const char c = peek();
-            if (c == '"') {
-                (void)parse_string();
-            } else if (c == '{' || c == '[') {
-                stack.push_back(c == '{' ? '}' : ']');
-                ++pos_;
-            } else if (c == '}' || c == ']') {
-                expect(stack.back());
-                stack.pop_back();
-            } else if (c == ':' || c == ',') {
-                ++pos_;
-            } else if (
-                !consume_literal("true") && !consume_literal("false") && !consume_literal("null")
-            ) {
-                (void)parse_number();
-            }
-        }
-    }
-
-    template <typename Fn>
-    void for_each_field(const Fn& on_field) {
-        expect('{');
-        if (peek() == '}') {
-            expect('}');
-            return;
-        }
-        for (;;) {
-            const std::string key = parse_string();
-            expect(':');
-            on_field(key);
-            if (peek() == '}') {
-                expect('}');
-                return;
-            }
-            expect(',');
-        }
-    }
-
-private:
-    std::string_view s_;
-    std::size_t pos_ = 0U;
-};
-
-ModelConfig parse_model_config_json(std::string_view json) {
-    MetaJsonReader r(json);
-    ModelConfig cfg{};
-    r.for_each_field([&](const std::string& key) {
-        if (key == "width") {
-            cfg.width = static_cast<int>(r.parse_u64());
-        } else if (key == "depth") {
-            cfg.depth = static_cast<int>(r.parse_u64());
-        } else if (key == "heads") {
-            cfg.heads = static_cast<int>(r.parse_u64());
-        } else if (key == "ff") {
-            cfg.ff = static_cast<int>(r.parse_u64());
-        } else if (key == "critic_classes") {
-            cfg.critic_classes = static_cast<int>(r.parse_u64());
-        } else if (key == "gated_attn") {
-            cfg.gated_attn = r.parse_bool();
-        } else if (key == "attn_res") {
-            cfg.attn_res = r.parse_bool();
-        } else if (key == "scorer") {
-            const std::string sc = r.parse_string();
-            if (sc == "edit") {
-                cfg.scorer = ScorerKind::Edit;
-            } else if (sc == "plain") {
-                cfg.scorer = ScorerKind::Plain;
-            } else {
-                throw std::runtime_error("unknown scorer in checkpoint config: " + sc);
-            }
-        } else {
-            r.skip_value();
-        }
-    });
-    cfg.validate();
-    return cfg;
-}
-
-void parse_opt_json(std::string_view json, CheckpointMeta& meta) {
-    MetaJsonReader r(json);
-    if (r.consume_literal("null")) {
-        meta.has_optimizer = false;
-        return;
-    }
-    meta.has_optimizer = true;
-    r.for_each_field([&](const std::string& key) {
-        if (key == "lr") {
-            meta.opt_cfg.lr = static_cast<float>(r.parse_number());
-        } else if (key == "eps") {
-            meta.opt_cfg.eps = static_cast<float>(r.parse_number());
-        } else if (key == "weight_decay") {
-            meta.opt_cfg.weight_decay = static_cast<float>(r.parse_number());
-        } else if (key == "step") {
-            meta.opt_step = static_cast<std::uint32_t>(r.parse_u64());
-        } else if (key == "betas") {
-            r.expect('[');
-            meta.opt_cfg.beta1 = static_cast<float>(r.parse_number());
-            r.expect(',');
-            meta.opt_cfg.beta2 = static_cast<float>(r.parse_number());
-            r.expect(']');
-        } else {
-            r.skip_value();
-        }
-    });
-}
-
-void parse_rng_json(std::string_view json, CheckpointMeta& meta) {
-    MetaJsonReader r(json);
-    if (r.consume_literal("null")) {
-        meta.has_rng = false;
-        return;
-    }
-    meta.has_rng = true;
-    r.for_each_field([&](const std::string& key) {
-        if (key == "seed") {
-            meta.rng_seed = r.parse_u64();
-        } else {
-            r.skip_value();
-        }
-    });
-}
-
-CheckpointMeta parse_checkpoint_meta_from_file(const SafeTensorsFile& st) {
-    const auto& md = st.metadata();
-    auto req = [&](const char* k) -> const std::string& {
-        const auto it = md.find(k);
-        if (it == md.end()) {
-            throw std::runtime_error(std::string("checkpoint missing metadata key: ") + k);
-        }
-        return it->second;
-    };
-    auto parse_u64 = [](std::string_view s, const char* k) {
-        std::uint64_t v = 0U;
-        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-        if (ec != std::errc{} || p != s.data() + s.size()) {
-            throw std::runtime_error(
-                std::string("invalid checkpoint ") + k + " metadata: " + std::string(s)
-            );
-        }
-        return v;
-    };
-    auto parse_opt_d = [&](const char* k, bool pos, bool& has_o, double& o) {
-        const auto it = md.find(k);
-        if (it == md.end() || it->second.empty() || it->second == "null") {
-            return;
-        }
-        char* end = nullptr;
-        const double v = std::strtod(it->second.c_str(), &end);
-        if (end == it->second.c_str() || *end != '\0' || !std::isfinite(v) || (pos && v <= 0.0)) {
-            throw std::runtime_error(
-                std::string("invalid checkpoint ") + k + " metadata: " + it->second
-            );
-        }
-        has_o = true;
-        o = v;
-    };
-
-    if (req("format") != kCheckpointFormatV2) {
-        throw std::runtime_error("unsupported checkpoint format: " + req("format"));
-    }
-    if (req("wire") != std::to_string(kWireVersion)) {
-        throw std::runtime_error("incompatible checkpoint wire version: " + req("wire"));
-    }
-    if (req("utility") != kCheckpointUtilityV1) {
-        throw std::runtime_error("incompatible checkpoint utility contract: " + req("utility"));
-    }
-
-    CheckpointMeta meta{};
-    meta.config = parse_model_config_json(req("config"));
-    meta.updates = parse_u64(req("updates"), "updates");
-    if (const auto it = md.find("param_count");
-        it != md.end() && parse_u64(it->second, "param_count") != meta.config.parameter_count()) {
-        throw std::runtime_error("checkpoint param_count mismatch vs config");
-    }
-    if (const auto it = md.find("opt"); it != md.end()) {
-        parse_opt_json(it->second, meta);
-    }
-    if (const auto it = md.find("rng"); it != md.end()) {
-        parse_rng_json(it->second, meta);
-    }
-    if (const auto it = md.find("bc_state"); it != md.end() && it->second != "null") {
-        meta.bc_state_json = it->second;
-    }
-    double ppo_lam = 0.0;
-    parse_opt_d("ppo_lambda", true, meta.has_ppo_lambda, ppo_lam);
-    if (meta.has_ppo_lambda) {
-        meta.ppo_lambda = static_cast<float>(ppo_lam);
-    }
-    parse_opt_d("ppo_best_eval_pt10", false, meta.has_ppo_best_eval_pt10, meta.ppo_best_eval_pt10);
-    return meta;
-}
-
 bool is_layernorm_param(std::string_view name) noexcept {
     return name.contains("norm_") || name.contains(".fuse.0.") || name.contains("score.net.0.") ||
         name.contains("critic.net.0.");
@@ -355,32 +37,6 @@ bool is_embedding_param(std::string_view name) noexcept {
 bool is_zero_param(std::string_view name) noexcept {
     return name == "encoder.roles.match" || name == "scorer.descriptor.null_seat" ||
         name == "scorer.descriptor.null_tile" || name == "encoder.attn_res.query";
-}
-
-std::string format_config_json(const ModelConfig& cfg) {
-    return std::format(
-        R"({{"attn_res":{},"critic_classes":{},"depth":{},"ff":{},"gated_attn":{},"heads":{},"scorer":"{}","width":{}}})",
-        cfg.attn_res ? "true" : "false",
-        cfg.critic_classes,
-        cfg.depth,
-        cfg.ff,
-        cfg.gated_attn ? "true" : "false",
-        cfg.heads,
-        cfg.scorer_name(),
-        cfg.width
-    );
-}
-
-std::string format_opt_json(const OptimizerConfig& opt, std::uint32_t step) {
-    return std::format(
-        R"({{"betas":[{:.9g},{:.9g}],"decoupled_weight_decay":true,"eps":{:.9g},"lr":{:.9g},"step":{},"weight_decay":{:.9g}}})",
-        static_cast<double>(opt.beta1),
-        static_cast<double>(opt.beta2),
-        static_cast<double>(opt.eps),
-        static_cast<double>(opt.lr),
-        step,
-        static_cast<double>(opt.weight_decay)
-    );
 }
 
 void copy_d2h(void* dst, const void* src, std::size_t bytes, cudaStream_t s, const char* what) {
@@ -456,26 +112,8 @@ void write_checkpoint_from_host(
             push("opt.v." + spec.name, spec, p.h_v);
         }
     }
-    std::map<std::string, std::string> md;
-    md["format"] = std::string(kCheckpointFormatV2);
-    md["wire"] = std::to_string(kWireVersion);
-    md["utility"] = std::string(kCheckpointUtilityV1);
-    md["config"] = format_config_json(*p.cfg);
-    md["updates"] = std::to_string(p.meta->updates);
-    md["dtype"] = "fp32";
-    md["param_count"] = std::to_string(p.total_numel);
-    md["tensor_schema"] = "hydra3.nn.v1:" + std::string(p.cfg->scorer_name());
-    md["opt"] = save_opt ? format_opt_json(p.meta->opt_cfg, p.step) : "null";
-    md["rng"] = p.meta->has_rng ? ("{\"seed\":" + std::to_string(p.meta->rng_seed) + "}") : "null";
-    if (p.meta->has_ppo_lambda) {
-        md["ppo_lambda"] = std::format("{:.9g}", static_cast<double>(p.meta->ppo_lambda));
-    }
-    if (p.meta->has_ppo_best_eval_pt10 && std::isfinite(p.meta->ppo_best_eval_pt10)) {
-        md["ppo_best_eval_pt10"] = std::format("{:.12g}", p.meta->ppo_best_eval_pt10);
-    }
-    if (!p.meta->bc_state_json.empty()) {
-        md["bc_state"] = p.meta->bc_state_json;
-    }
+    const std::map<std::string, std::string> md =
+        build_checkpoint_metadata_map(*p.cfg, p.total_numel, save_opt, p.step, *p.meta);
     write_safetensors_atomic(path, items, md);
 }
 
@@ -530,11 +168,6 @@ void init_policy_seeded(PolicyParams& params, std::uint64_t seed, cudaStream_t s
     cuda_check(cudaStreamSynchronize(stream), "init_policy_seeded sync");
 }
 
-CheckpointMeta read_checkpoint_meta(const std::filesystem::path& path) {
-    const SafeTensorsFile st(path);
-    return parse_checkpoint_meta_from_file(st);
-}
-
 void save_checkpoint_v2(
     const std::filesystem::path& path,
     const PolicyParams& params,
@@ -578,7 +211,7 @@ void load_checkpoint_v2(
     cudaStream_t stream
 ) {
     const SafeTensorsFile st(path);
-    const CheckpointMeta meta = parse_checkpoint_meta_from_file(st);
+    const CheckpointMeta meta = parse_checkpoint_metadata_map(st.metadata(), path);
     const ModelConfig& pc = params.config();
     if (meta.config.width != pc.width || meta.config.depth != pc.depth ||
         meta.config.heads != pc.heads || meta.config.ff != pc.ff ||
@@ -627,49 +260,6 @@ std::unique_ptr<PolicyParams> load_checkpoint_v2_new(
     auto params = std::make_unique<PolicyParams>(meta.config);
     load_checkpoint_v2(path, *params, nullptr, meta_out, stream);
     return params;
-}
-
-BcStateJson parse_bc_state_json(std::string_view json) {
-    BcStateJson out{};
-    if (json.empty()) {
-        return out;
-    }
-    MetaJsonReader r(json);
-    if (r.consume_literal("null")) {
-        return out;
-    }
-    r.for_each_field([&](const std::string& key) {
-        if (key == "next_game_cursor") {
-            out.next_game_cursor = static_cast<std::size_t>(r.parse_u64());
-        } else if (key == "next_decision_offset") {
-            out.next_decision_offset = static_cast<std::size_t>(r.parse_u64());
-        } else if (key == "chunks_done") {
-            out.chunks_done = static_cast<std::size_t>(r.parse_u64());
-        } else if (key == "best_val_ce") {
-            const double val = r.parse_number();
-            if (std::isfinite(val) && val > 0.0) {
-                out.best_val_ce = val;
-                out.has_best_val_ce = true;
-            }
-        } else {
-            r.skip_value();
-        }
-    });
-    return out;
-}
-
-std::string format_bc_state_json(const BcStateJson& state) {
-    const std::string best =
-        (state.has_best_val_ce && std::isfinite(state.best_val_ce) && state.best_val_ce > 0.0)
-        ? std::format(R"(,"best_val_ce":{:.8f})", state.best_val_ce)
-        : std::string{};
-    return std::format(
-        R"({{"next_game_cursor":{},"next_decision_offset":{}{},"chunks_done":{}}})",
-        state.next_game_cursor,
-        state.next_decision_offset,
-        best,
-        state.chunks_done
-    );
 }
 
 struct AsyncCheckpointWriter::Impl {

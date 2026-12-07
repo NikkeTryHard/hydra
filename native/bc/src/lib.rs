@@ -4,6 +4,7 @@
 mod decompress;
 mod index;
 mod mahjax_wire;
+mod mjai_serve;
 mod replay;
 
 use std::cell::RefCell;
@@ -19,8 +20,10 @@ use rayon::prelude::*;
 
 use self::decompress::{decompress_mjai_bytes, read_mjai_file};
 use self::index::{
-    CorpusManifest, build_manifest_filtered, load_manifest, save_manifest, shuffle_strings,
+    CorpusManifest, build_manifest_filtered, compute_filter_sig, load_manifest_checked,
+    save_manifest, shuffle_strings,
 };
+pub use self::mjai_serve::H3MjaiSession;
 use self::mahjax_wire::{ACTION_WIDTH, TOKEN_ELEMS};
 use self::replay::{EncodedGame, replay_mjai_jsonl};
 
@@ -262,15 +265,24 @@ pub unsafe extern "C" fn h3_bc_index_corpus_filtered(
         }
     };
 
+    let expected_sig = compute_filter_sig(
+        allow_dirs.as_deref(),
+        val_dirs.as_deref(),
+        tenhou_00a9_only != 0,
+        seed,
+        val_games,
+    );
     let manifest_res = (|| -> Result<CorpusManifest, String> {
         if let Some(mp) = manifest_path {
             let p = Path::new(mp);
             if p.is_file() {
-                let mut loaded = load_manifest(p)?;
-                if val_dirs.is_none() {
+                let mut loaded = load_manifest_checked(p, Some(&expected_sig))?;
+                if loaded.explicit_val_dirs || val_dirs.is_some() {
+                    if val_games > 0 && loaded.val_paths.len() > val_games {
+                        loaded.val_paths.truncate(val_games);
+                    }
+                } else if val_games > 0 {
                     loaded.resplit(val_games);
-                } else if val_games > 0 && loaded.val_paths.len() > val_games {
-                    loaded.val_paths.truncate(val_games);
                 }
                 return Ok(loaded);
             }
@@ -936,5 +948,356 @@ pub unsafe extern "C" fn h3_bc_replay_free(res: *mut H3BcReplayResult) {
             ranks: [0; 4],
             max_readout_tokens: 0,
         };
+    }
+}
+
+/// Allocates a stateful zero-leakage live MJAI session pool indexed by `slot`.
+#[unsafe(no_mangle)]
+pub extern "C" fn h3_mjai_session_new() -> *mut H3MjaiSession {
+    Box::into_raw(Box::new(H3MjaiSession::new()))
+}
+
+/// Frees a session previously allocated by [`h3_mjai_session_new`].
+///
+/// # Safety
+/// `s` must be null or a live pointer returned by `h3_mjai_session_new` not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_free(s: *mut H3MjaiSession) {
+    if !s.is_null() {
+        // SAFETY: `s` was allocated by `h3_mjai_session_new`.
+        unsafe {
+            let _ = Box::from_raw(s);
+        }
+    }
+}
+
+/// Resets `slot` to a fresh live game state tracking focal seat `player_id` (0..4).
+///
+/// # Safety
+/// `s` must be a valid non-null pointer returned by `h3_mjai_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_reset_game(
+    s: *mut H3MjaiSession,
+    slot: u32,
+    player_id: u8,
+) -> c_int {
+    clear_last_error();
+    if s.is_null() {
+        set_last_error("session must not be null".to_owned());
+        return -1;
+    }
+    // SAFETY: Caller passed a valid live `H3MjaiSession` pointer.
+    let sess = unsafe { &mut *s };
+    match sess.reset_game(slot as usize, player_id) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(e);
+            -1
+        }
+    }
+}
+
+/// Feeds incremental MJAI JSON events into `slot` and encodes `[39*48]` BF16 tokens,
+/// `[legal_count*16]` int8 action descriptors, and `action_ids[legal_count]`.
+///
+/// # Safety
+/// `s` and all output pointers must be valid writable memory; `events_json` must point to
+/// `events_len` readable UTF-8 bytes when `events_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_encode(
+    s: *mut H3MjaiSession,
+    slot: u32,
+    events_json: *const c_char,
+    events_len: usize,
+    tokens_bf16_out: *mut u16,
+    actions_i8_out: *mut i8,
+    actions_cap_rows: usize,
+    legal_count_out: *mut u8,
+    action_ids_out: *mut u8,
+) -> c_int {
+    clear_last_error();
+    if s.is_null()
+        || tokens_bf16_out.is_null()
+        || actions_i8_out.is_null()
+        || legal_count_out.is_null()
+        || action_ids_out.is_null()
+    {
+        set_last_error("session and output pointers must not be null".to_owned());
+        return -1;
+    }
+    let events_str = if events_len == 0 {
+        ""
+    } else if events_json.is_null() {
+        set_last_error("events_json is null with nonzero events_len".to_owned());
+        return -1;
+    } else {
+        // SAFETY: Caller provided readable byte slice of length `events_len`.
+        let bytes = unsafe { std::slice::from_raw_parts(events_json.cast::<u8>(), events_len) };
+        match std::str::from_utf8(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("events_json invalid UTF-8: {e}"));
+                return -1;
+            }
+        }
+    };
+    // SAFETY: Caller passed a valid live `H3MjaiSession` pointer.
+    let sess = unsafe { &mut *s };
+    let enc = match sess.encode(slot as usize, events_str) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+    let lc = usize::from(enc.legal_count);
+    if lc > actions_cap_rows {
+        set_last_error(format!(
+            "actions_cap_rows too small: need {lc}, have {actions_cap_rows}"
+        ));
+        return -1;
+    }
+    // SAFETY: Caller provided non-overlapping writable output buffers with sufficient capacity.
+    unsafe {
+        ptr::copy_nonoverlapping(enc.tokens_bf16.as_ptr(), tokens_bf16_out, TOKEN_ELEMS);
+        if lc > 0 {
+            ptr::copy_nonoverlapping(enc.actions_i8.as_ptr(), actions_i8_out, lc * ACTION_WIDTH);
+            ptr::copy_nonoverlapping(enc.action_ids.as_ptr(), action_ids_out, lc);
+        }
+        *legal_count_out = enc.legal_count;
+    }
+    0
+}
+
+/// Formats a legal `action_id` for `slot` into canonical MJAI reaction JSON (NUL-terminated).
+/// Returns `-1` if `action_id` is illegal or buffer is too small.
+///
+/// # Safety
+/// `s`, `json_buf_out` (`json_buf_cap` bytes), and `json_len_out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_format_action(
+    s: *mut H3MjaiSession,
+    slot: u32,
+    action_id: u8,
+    json_buf_out: *mut c_char,
+    json_buf_cap: usize,
+    json_len_out: *mut usize,
+) -> c_int {
+    clear_last_error();
+    if s.is_null() || json_buf_out.is_null() || json_len_out.is_null() {
+        set_last_error("session, json_buf_out, and json_len_out must not be null".to_owned());
+        return -1;
+    }
+    // SAFETY: Caller passed a valid live `H3MjaiSession` pointer.
+    let sess = unsafe { &mut *s };
+    let json = match sess.format_action(slot as usize, action_id) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+    let bytes = json.as_bytes();
+    if bytes.len() + 1 > json_buf_cap {
+        set_last_error(format!(
+            "json_buf_cap too small: need {}, have {json_buf_cap}",
+            bytes.len() + 1
+        ));
+        return -1;
+    }
+    // SAFETY: Caller provided writable buffer of `json_buf_cap >= bytes.len() + 1` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), json_buf_out.cast::<u8>(), bytes.len());
+        *json_buf_out.add(bytes.len()) = 0;
+        *json_len_out = bytes.len();
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+
+    #[test]
+    fn c_abi_explicit_val_dirs_never_leaks_2026_into_train_when_val_games_zero() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_cabi_val_leak_unit");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tenhou-houou-2025")).unwrap();
+        fs::create_dir_all(base.join("tenhou-houou-2026")).unwrap();
+        File::create(base.join("tenhou-houou-2025/2025010100gm-00a9-0000-aaaaaaaa.mjai.json.zst"))
+            .unwrap();
+        File::create(base.join("tenhou-houou-2026/2026010100gm-00a9-0000-bbbbbbbb.mjai.json.zst"))
+            .unwrap();
+
+        let root_c = CString::new(base.to_str().unwrap()).unwrap();
+        let man_path = base.join("val2026.manifest");
+        let man_c = CString::new(man_path.to_str().unwrap()).unwrap();
+        let allow_c = CString::new("tenhou-houou-2025").unwrap();
+        let val_c = CString::new("tenhou-houou-2026").unwrap();
+
+        let mut summary = H3BcManifestSummary {
+            train_count: 0,
+            val_count: 0,
+            total_files: 0,
+            skipped_non_mjai: 0,
+            dupes_dropped: 0,
+        };
+        let m1 = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                17,
+                0,
+                man_c.as_ptr(),
+                allow_c.as_ptr(),
+                val_c.as_ptr(),
+                1,
+                &mut summary,
+            )
+        };
+        assert!(!m1.is_null(), "initial manifest build must succeed");
+        assert_eq!(summary.train_count, 1);
+        assert_eq!(summary.val_count, 1);
+        unsafe {
+            assert!((*m1).inner.train_paths.iter().all(|p| !p.contains("2026")));
+            assert!((*m1).inner.val_paths.iter().all(|p| p.contains("2026")));
+            h3_bc_manifest_free(m1);
+        }
+
+        // Reload with identical args (val_games == 0): 0 2026 files in train, 1 in val.
+        let m2 = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                17,
+                0,
+                man_c.as_ptr(),
+                allow_c.as_ptr(),
+                val_c.as_ptr(),
+                1,
+                &mut summary,
+            )
+        };
+        assert!(!m2.is_null(), "matching manifest reload must succeed");
+        assert_eq!(summary.train_count, 1);
+        assert_eq!(summary.val_count, 1);
+        unsafe {
+            assert!((*m2).inner.train_paths.iter().all(|p| !p.contains("2026")));
+            h3_bc_manifest_free(m2);
+        }
+
+        // Reloading with val_dirs omitted (null) MUST fail filter_sig mismatch (never leak 2026!).
+        let m_bad = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                17,
+                0,
+                man_c.as_ptr(),
+                allow_c.as_ptr(),
+                ptr::null(),
+                1,
+                &mut summary,
+            )
+        };
+        assert!(m_bad.is_null(), "mismatched val_dirs must be rejected");
+        let err = unsafe { CStr::from_ptr(h3_bc_last_error()).to_string_lossy().into_owned() };
+        assert!(err.contains("filter_sig mismatch"), "unexpected err: {err}");
+
+        // Legacy v1 manifest with 2026 in val + val_games == 0 + val_dirs == null MUST NOT leak 2026.
+        let v1_path = base.join("v1.manifest");
+        fs::write(
+            &v1_path,
+            "#hydra3.mjai.manifest.v1 2 0 0 1 1\n/x/tenhou-houou-2026/a.mjai.json\n/x/tenhou-houou-2025/b.mjai.json\n",
+        )
+        .unwrap();
+        let v1_c = CString::new(v1_path.to_str().unwrap()).unwrap();
+        let mv1 = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                17,
+                0,
+                v1_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut summary,
+            )
+        };
+        assert!(!mv1.is_null(), "v1 manifest reload must succeed");
+        assert_eq!(summary.val_count, 1);
+        assert_eq!(summary.train_count, 1);
+        unsafe {
+            assert!((*mv1).inner.train_paths.iter().all(|p| !p.contains("2026")));
+            h3_bc_manifest_free(mv1);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c_abi_mjai_session_roundtrip() {
+        let sess = h3_mjai_session_new();
+        assert!(!sess.is_null(), "session allocation must succeed");
+        unsafe {
+            assert_eq!(h3_mjai_session_reset_game(sess, 2, 0), 0);
+            let evs = concat!(
+                r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"#,
+                r#""scores":[25000,25000,25000,25000],"dora_marker":"1m","#,
+                r#""tehais":[["1m","2m","3m","4m","5mr","6m","1p","2p","3p","7s","8s","9s","E"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+                r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},"#,
+                r#"{"type":"tsumo","actor":0,"pai":"E"}]"#
+            );
+            let mut toks = [0u16; TOKEN_ELEMS];
+            let mut acts = [0i8; 64 * ACTION_WIDTH];
+            let mut lc = 0u8;
+            let mut ids = [0u8; 64];
+            let rc = h3_mjai_session_encode(
+                sess,
+                2,
+                evs.as_ptr().cast::<c_char>(),
+                evs.len(),
+                toks.as_mut_ptr(),
+                acts.as_mut_ptr(),
+                64,
+                &mut lc,
+                ids.as_mut_ptr(),
+            );
+            assert_eq!(rc, 0, "encode failed: {:?}", CStr::from_ptr(h3_bc_last_error()));
+            assert!(lc > 0);
+            let mut buf = [0u8; 256];
+            let mut jlen = 0usize;
+            assert_eq!(
+                h3_mjai_session_format_action(
+                    sess,
+                    2,
+                    ids[0],
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                    &mut jlen,
+                ),
+                0
+            );
+            let out = std::str::from_utf8(&buf[..jlen]).unwrap();
+            assert!(out.contains("\"type\""), "unexpected reaction: {out}");
+            // Illegal action ID 84 (PASS) on a draw turn must fail with -1.
+            assert_eq!(
+                h3_mjai_session_format_action(
+                    sess,
+                    2,
+                    84,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                    &mut jlen,
+                ),
+                -1
+            );
+            h3_mjai_session_free(sess);
+        }
     }
 }

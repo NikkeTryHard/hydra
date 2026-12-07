@@ -106,19 +106,56 @@ void run_bc_h3corp(
 }
 
 #ifdef HYDRA3_HAS_BC_RUST
-struct ManifestGuard {
-    H3BcManifest* m = nullptr;
+struct BcManifestDeleter {
+    void operator()(H3BcManifest* m) const noexcept {
+        if (m != nullptr) {
+            h3_bc_manifest_free(m);
+        }
+    }
+};
 
-    explicit ManifestGuard(H3BcManifest* ptr) noexcept : m(ptr) {}
+struct BcStreamDeleter {
+    void operator()(H3BcStream* s) const noexcept {
+        if (s != nullptr) {
+            h3_bc_stream_close(s);
+        }
+    }
+};
 
-    ~ManifestGuard() {
-        h3_bc_manifest_free(m);
+using BcManifestGuard = std::unique_ptr<H3BcManifest, BcManifestDeleter>;
+using BcStreamGuard = std::unique_ptr<H3BcStream, BcStreamDeleter>;
+
+struct BcPrefetchScope {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool abort = false;
+    H3BcStream* stream = nullptr;
+    std::thread worker;
+
+    explicit BcPrefetchScope(H3BcStream* s) noexcept : stream(s) {}
+
+    ~BcPrefetchScope() {
+        {
+            std::scoped_lock lk(mu);
+            abort = true;
+        }
+        cv.notify_all();
+        if (stream != nullptr) {
+            h3_bc_stream_cancel(stream);
+        }
+        if (worker.joinable()) {
+            try {
+                worker.join();
+            } catch (const std::exception& err) {
+                (void)std::fprintf(stderr, "bc prefetch join failed: %s\n", err.what());
+            }
+        }
     }
 
-    ManifestGuard(const ManifestGuard&) = delete;
-    ManifestGuard& operator=(const ManifestGuard&) = delete;
-    ManifestGuard(ManifestGuard&&) = delete;
-    ManifestGuard& operator=(ManifestGuard&&) = delete;
+    BcPrefetchScope(const BcPrefetchScope&) = delete;
+    BcPrefetchScope& operator=(const BcPrefetchScope&) = delete;
+    BcPrefetchScope(BcPrefetchScope&&) = delete;
+    BcPrefetchScope& operator=(BcPrefetchScope&&) = delete;
 };
 
 // Double-buffered pinned host staging slots filled by background prefetch thread.
@@ -165,10 +202,10 @@ struct PinnedChunkSlot {
 };
 
 struct H2dGuard {
-    cudaStream_t s = nullptr;
+    cudaStream_t* s = nullptr;
     std::array<cudaEvent_t, 2>* evs = nullptr;
 
-    H2dGuard(cudaStream_t in_stream, std::array<cudaEvent_t, 2>* in_events) noexcept
+    H2dGuard(cudaStream_t* in_stream, std::array<cudaEvent_t, 2>* in_events) noexcept
         : s(in_stream), evs(in_events) {}
 
     H2dGuard(const H2dGuard&) = delete;
@@ -177,14 +214,16 @@ struct H2dGuard {
     H2dGuard& operator=(H2dGuard&&) = delete;
 
     ~H2dGuard() {
-        if (s != nullptr) {
-            (void)cudaStreamSynchronize(s);
-            (void)cudaStreamDestroy(s);
+        if (s != nullptr && *s != nullptr) {
+            (void)cudaStreamSynchronize(*s);
+            (void)cudaStreamDestroy(*s);
+            *s = nullptr;
         }
         if (evs != nullptr) {
             for (auto& e : *evs) {
                 if (e != nullptr) {
                     (void)cudaEventDestroy(e);
+                    e = nullptr;
                 }
             }
         }
@@ -206,66 +245,47 @@ struct BcGpuStaging {
 
     void enqueue_h2d(std::size_t idx, const PinnedChunkSlot& slot) const {
         const H3BcChunkMeta cm = slot.meta;
-        const std::size_t n_act = cm.action_rows;
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                chunk_gpu[idx].at<std::uint16_t>(o_tok),
-                slot.tokens.data(),
-                cm.decisions * tok_elems * sizeof(std::uint16_t),
-                cudaMemcpyHostToDevice,
-                h2d_stream
-            ),
+        const auto copy = [&](void* dst, const void* src, std::size_t bytes, const char* tag) {
+            hydra3::cuda_check(
+                cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, h2d_stream),
+                tag
+            );
+        };
+        copy(
+            chunk_gpu[idx].at<std::uint16_t>(o_tok),
+            slot.tokens.data(),
+            cm.decisions * tok_elems * sizeof(std::uint16_t),
             "bc tokens H2D"
         );
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                chunk_gpu[idx].at<std::int8_t>(o_desc),
-                slot.actions.data(),
-                n_act * hydra3::kActionWidth,
-                cudaMemcpyHostToDevice,
-                h2d_stream
-            ),
+        copy(
+            chunk_gpu[idx].at<std::int8_t>(o_desc),
+            slot.actions.data(),
+            cm.action_rows * hydra3::kActionWidth,
             "bc actions H2D"
         );
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                chunk_gpu[idx].at<std::uint32_t>(o_off),
-                slot.offsets.data(),
-                cm.decisions * sizeof(std::uint32_t),
-                cudaMemcpyHostToDevice,
-                h2d_stream
-            ),
+        copy(
+            chunk_gpu[idx].at<std::uint32_t>(o_off),
+            slot.offsets.data(),
+            cm.decisions * sizeof(std::uint32_t),
             "bc offsets H2D"
         );
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                chunk_gpu[idx].at<std::uint8_t>(o_lc),
-                slot.legal.data(),
-                cm.decisions,
-                cudaMemcpyHostToDevice,
-                h2d_stream
-            ),
+        copy(
+            chunk_gpu[idx].at<std::uint8_t>(o_lc),
+            slot.legal.data(),
+            cm.decisions,
             "bc legal H2D"
         );
-        hydra3::cuda_check(
-            cudaMemcpyAsync(
-                chunk_gpu[idx].at<std::uint8_t>(o_ch),
-                slot.chosen.data(),
-                cm.decisions,
-                cudaMemcpyHostToDevice,
-                h2d_stream
-            ),
+        copy(
+            chunk_gpu[idx].at<std::uint8_t>(o_ch),
+            slot.chosen.data(),
+            cm.decisions,
             "bc chosen H2D"
         );
         if (gathers[idx].target != nullptr) {
-            hydra3::cuda_check(
-                cudaMemcpyAsync(
-                    chunk_gpu[idx].at<float>(o_tgt),
-                    slot.targets.data(),
-                    cm.decisions * sizeof(float),
-                    cudaMemcpyHostToDevice,
-                    h2d_stream
-                ),
+            copy(
+                chunk_gpu[idx].at<float>(o_tgt),
+                slot.targets.data(),
+                cm.decisions * sizeof(float),
                 "bc targets H2D"
             );
         }
@@ -335,7 +355,7 @@ void run_bc_mjai_epoch(int ep, BcEpochContext& ctx) {
     const std::size_t ep_start_dec = (ep == 0) ? opt.start_decision : 0U;
     const std::uint64_t shuf_seed =
         hydra3::derive_seed(opt.seed, "bc/epoch_order", static_cast<std::uint64_t>(ep));
-    H3BcStream* bc_stream = h3_bc_stream_open(
+    BcStreamGuard bc_stream(h3_bc_stream_open(
         ctx.manifest,
         0,
         opt.chunk_decisions,
@@ -345,192 +365,168 @@ void run_bc_mjai_epoch(int ep, BcEpochContext& ctx) {
         ep_start_dec,
         1,
         shuf_seed
-    );
-    if (bc_stream == nullptr) {
+    ));
+    if (!bc_stream) {
         throw std::runtime_error(std::string("h3_bc_stream_open failed: ") + h3_bc_last_error());
     }
 
-    std::mutex mu;
-    std::condition_variable cv;
-    bool abort_prefetch = false;
     for (const auto& sl : slots) {
         sl->ready = false;
         sl->eof = false;
         sl->error.clear();
     }
 
-    std::thread prefetch([&] {
+    BcPrefetchScope pf(bc_stream.get());
+    pf.worker = std::thread([&] {
         std::size_t sidx = 0U;
         for (;;) {
             {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] {
-                    return abort_prefetch || !slots[sidx]->ready;
+                std::unique_lock<std::mutex> lk(pf.mu);
+                pf.cv.wait(lk, [&] {
+                    return pf.abort || !slots[sidx]->ready;
                 });
-                if (abort_prefetch) {
+                if (pf.abort) {
                     return;
                 }
             }
             const H3BcChunkDst d = slots[sidx]->dst();
             H3BcChunkMeta cm{};
-            const int rc = h3_bc_stream_next(bc_stream, &d, &cm);
+            const int rc = h3_bc_stream_next(pf.stream, &d, &cm);
             {
-                std::scoped_lock lk(mu);
+                std::scoped_lock lk(pf.mu);
                 slots[sidx]->meta = cm;
                 if (rc < 0) {
                     slots[sidx]->error = h3_bc_last_error();
                     slots[sidx]->ready = true;
-                    cv.notify_all();
+                    pf.cv.notify_all();
                     return;
                 }
                 if (rc == 0) {
                     slots[sidx]->eof = true;
                     slots[sidx]->ready = true;
-                    cv.notify_all();
+                    pf.cv.notify_all();
                     return;
                 }
                 slots[sidx]->ready = true;
             }
-            cv.notify_all();
+            pf.cv.notify_all();
             sidx ^= 1U;
         }
     });
 
-    try {
-        std::size_t sidx = 0U;
-        std::uint64_t chunk_idx = 0U;
-        std::array<bool, 2> h2d_inflight{false, false};
-        for (;;) {
-            const auto tc0 = Clock::now();
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] {
-                    return slots[sidx]->ready;
-                });
-            }
-            if (!slots[sidx]->error.empty()) {
-                throw std::runtime_error("h3_bc_stream_next failed: " + slots[sidx]->error);
-            }
-            if (slots[sidx]->eof) {
-                break;
-            }
-            if (!h2d_inflight[sidx]) {
-                ctx.staging->enqueue_h2d(sidx, *slots[sidx]);
-                h2d_inflight[sidx] = true;
-            }
-            hydra3::cuda_check(
-                cudaStreamWaitEvent(ctx.stream, ctx.staging->h2d_done[sidx], 0U),
-                "bc wait h2d event"
-            );
-
-            // If the next host slot is already ready, overlap its H2D
-            // upload with the current chunk's GPU training epoch.
-            const std::size_t next_idx = sidx ^ 1U;
-            {
-                std::scoped_lock lk(mu);
-                if (!h2d_inflight[next_idx] && slots[next_idx]->ready && !slots[next_idx]->eof &&
-                    slots[next_idx]->error.empty()) {
-                    ctx.staging->enqueue_h2d(next_idx, *slots[next_idx]);
-                    h2d_inflight[next_idx] = true;
-                }
-            }
-
-            const H3BcChunkMeta cm = slots[sidx]->meta;
-            const int n_dec = static_cast<int>(cm.decisions);
-            std::iota(ctx.h_perm->data(), ctx.h_perm->data() + cm.decisions, 0U);
-            const std::uint64_t mb_seed =
-                hydra3::derive_seed(shuf_seed, "bc/chunk_shuffle", chunk_idx++);
-            fast_shuffle_u32(ctx.h_perm->data(), cm.decisions, mb_seed);
-
-            const auto st = ctx.mb_trainer->run_epoch_bf16(
-                *ctx.params,
-                *ctx.optim,
-                *ctx.trainer,
-                ctx.staging->gathers[sidx],
-                ctx.h_perm->data(),
-                n_dec,
-                *ctx.ppo_cfg,
-                *ctx.opt_cfg,
-                ctx.stream,
-                slots[sidx]->legal.data(),
-                /*include_tail=*/true
-            );
-            h2d_inflight[sidx] = false;
-            const auto tc1 = Clock::now();
-
-            const double ce_chunk = st.policy_loss * static_cast<double>(st.trainable_decisions);
-            const double ent_chunk = st.entropy * static_cast<double>(st.trainable_decisions);
-            const double val_chunk = st.value_loss * static_cast<double>(st.decisions_processed);
-            stats.sum_ce += ce_chunk;
-            stats.sum_ent += ent_chunk;
-            stats.sum_val += val_chunk;
-            stats.total_decisions += st.decisions_processed;
-            stats.total_trainable += st.trainable_decisions;
-            stats.total_updates += st.minibatches;
-            stats.total_skips += st.nonfinite_skips;
-            stats.win_ce_sum += ce_chunk;
-            stats.win_ent_sum += ent_chunk;
-            stats.win_val_sum += val_chunk;
-            stats.win_train_ms += elapsed_ms(tc0, tc1);
-            stats.win_decisions += st.decisions_processed;
-            stats.win_trainable += st.trainable_decisions;
-            stats.win_skips += st.nonfinite_skips;
-            stats.last_grad_norm = static_cast<double>(st.last_grad_norm);
-            stats.opt_step = st.opt_step;
-            stats.chunks_done += 1U;
-            *ctx.last_next_game = cm.next_game_cursor;
-            *ctx.last_next_dec = cm.next_decision_offset;
-
-            maybe_eval_and_save_bc_mjai(
-                ctx.manifest,
-                make_bc_eval_hook(
-                    opt,
-                    ctx.msum->val_count > 0U,
-                    ctx.base_updates,
-                    *ctx.last_next_game,
-                    *ctx.last_next_dec,
-                    false
-                ),
-                *ctx.params,
-                *ctx.optim,
-                *ctx.val_runner,
-                *ctx.opt_cfg,
-                ctx.stream,
-                stats
-            );
-
-            {
-                std::scoped_lock lk(mu);
-                slots[sidx]->ready = false;
-            }
-            cv.notify_all();
-            sidx = next_idx;
-            if (opt.max_chunks > 0U && stats.chunks_done >= opt.max_chunks) {
-                break;
-            }
-        }
-        hydra3::cuda_check(cudaStreamSynchronize(ctx.staging->h2d_stream), "bc drain h2d stream");
+    std::size_t sidx = 0U;
+    std::uint64_t chunk_idx = 0U;
+    std::array<bool, 2> h2d_inflight{false, false};
+    for (;;) {
+        const auto tc0 = Clock::now();
         {
-            std::scoped_lock lk(mu);
-            abort_prefetch = true;
+            std::unique_lock<std::mutex> lk(pf.mu);
+            pf.cv.wait(lk, [&] {
+                return slots[sidx]->ready;
+            });
         }
-        cv.notify_all();
-        h3_bc_stream_cancel(bc_stream);
-        prefetch.join();
-        h3_bc_stream_close(bc_stream);
-    } catch (...) {
+        if (!slots[sidx]->error.empty()) {
+            throw std::runtime_error("h3_bc_stream_next failed: " + slots[sidx]->error);
+        }
+        if (slots[sidx]->eof) {
+            break;
+        }
+        if (!h2d_inflight[sidx]) {
+            ctx.staging->enqueue_h2d(sidx, *slots[sidx]);
+            h2d_inflight[sidx] = true;
+        }
+        hydra3::cuda_check(
+            cudaStreamWaitEvent(ctx.stream, ctx.staging->h2d_done[sidx], 0U),
+            "bc wait h2d event"
+        );
+
+        // If the next host slot is already ready, overlap its H2D
+        // upload with the current chunk's GPU training epoch.
+        const std::size_t next_idx = sidx ^ 1U;
         {
-            std::scoped_lock lk(mu);
-            abort_prefetch = true;
+            std::scoped_lock lk(pf.mu);
+            if (!h2d_inflight[next_idx] && slots[next_idx]->ready && !slots[next_idx]->eof &&
+                slots[next_idx]->error.empty()) {
+                ctx.staging->enqueue_h2d(next_idx, *slots[next_idx]);
+                h2d_inflight[next_idx] = true;
+            }
         }
-        cv.notify_all();
-        h3_bc_stream_cancel(bc_stream);
-        if (prefetch.joinable()) {
-            prefetch.join();
+
+        const H3BcChunkMeta cm = slots[sidx]->meta;
+        const int n_dec = static_cast<int>(cm.decisions);
+        std::iota(ctx.h_perm->data(), ctx.h_perm->data() + cm.decisions, 0U);
+        const std::uint64_t mb_seed =
+            hydra3::derive_seed(shuf_seed, "bc/chunk_shuffle", chunk_idx++);
+        fast_shuffle_u32(ctx.h_perm->data(), cm.decisions, mb_seed);
+
+        const auto st = ctx.mb_trainer->run_epoch_bf16(
+            *ctx.params,
+            *ctx.optim,
+            *ctx.trainer,
+            ctx.staging->gathers[sidx],
+            ctx.h_perm->data(),
+            n_dec,
+            *ctx.ppo_cfg,
+            *ctx.opt_cfg,
+            ctx.stream,
+            slots[sidx]->legal.data(),
+            /*include_tail=*/true
+        );
+        h2d_inflight[sidx] = false;
+        const auto tc1 = Clock::now();
+
+        const double ce_chunk = st.policy_loss * static_cast<double>(st.trainable_decisions);
+        const double ent_chunk = st.entropy * static_cast<double>(st.trainable_decisions);
+        const double val_chunk = st.value_loss * static_cast<double>(st.decisions_processed);
+        stats.sum_ce += ce_chunk;
+        stats.sum_ent += ent_chunk;
+        stats.sum_val += val_chunk;
+        stats.total_decisions += st.decisions_processed;
+        stats.total_trainable += st.trainable_decisions;
+        stats.total_updates += st.minibatches;
+        stats.total_skips += st.nonfinite_skips;
+        stats.win_ce_sum += ce_chunk;
+        stats.win_ent_sum += ent_chunk;
+        stats.win_val_sum += val_chunk;
+        stats.win_train_ms += elapsed_ms(tc0, tc1);
+        stats.win_decisions += st.decisions_processed;
+        stats.win_trainable += st.trainable_decisions;
+        stats.win_skips += st.nonfinite_skips;
+        stats.last_grad_norm = static_cast<double>(st.last_grad_norm);
+        stats.opt_step = st.opt_step;
+        stats.chunks_done += 1U;
+        *ctx.last_next_game = cm.next_game_cursor;
+        *ctx.last_next_dec = cm.next_decision_offset;
+
+        maybe_eval_and_save_bc_mjai(
+            ctx.manifest,
+            make_bc_eval_hook(
+                opt,
+                ctx.msum->val_count > 0U,
+                ctx.base_updates,
+                *ctx.last_next_game,
+                *ctx.last_next_dec,
+                false
+            ),
+            *ctx.params,
+            *ctx.optim,
+            *ctx.val_runner,
+            *ctx.opt_cfg,
+            ctx.stream,
+            stats
+        );
+
+        {
+            std::scoped_lock lk(pf.mu);
+            slots[sidx]->ready = false;
         }
-        h3_bc_stream_close(bc_stream);
-        throw;
+        pf.cv.notify_all();
+        sidx = next_idx;
+        if (opt.max_chunks > 0U && stats.chunks_done >= opt.max_chunks) {
+            break;
+        }
     }
+    hydra3::cuda_check(cudaStreamSynchronize(ctx.staging->h2d_stream), "bc drain h2d stream");
 }
 
 void run_bc_mjai_dir(
@@ -551,7 +547,7 @@ void run_bc_mjai_dir(
     H3BcManifestSummary msum{};
     const std::string root_str = opt.source_path.string();
     const std::string man_str = opt.manifest_path.string();
-    H3BcManifest* manifest = h3_bc_index_corpus_filtered(
+    const BcManifestGuard manifest(h3_bc_index_corpus_filtered(
         root_str.c_str(),
         opt.seed,
         opt.val_games,
@@ -560,13 +556,13 @@ void run_bc_mjai_dir(
         opt.val_dirs_csv.empty() ? nullptr : opt.val_dirs_csv.c_str(),
         opt.tenhou_00a9_only ? 1 : 0,
         &msum
-    );
-    if (manifest == nullptr) {
+    ));
+    if (!manifest) {
         throw std::runtime_error(
             std::string("h3_bc_index_corpus_filtered failed: ") + h3_bc_last_error()
         );
     }
-    const ManifestGuard mguard{manifest};
+    H3BcManifest* const manifest_raw = manifest.get();
     stats.train_games_total = msum.train_count;
     if (!opt.snapshot_dir.empty()) {
         std::filesystem::create_directories(opt.snapshot_dir);
@@ -606,6 +602,7 @@ void run_bc_mjai_dir(
         staging.gathers[i].old_value = nullptr;
     }
 
+    const H2dGuard h2d_guard(&staging.h2d_stream, &staging.h2d_done);
     hydra3::cuda_check(
         cudaStreamCreateWithFlags(&staging.h2d_stream, cudaStreamNonBlocking),
         "bc h2d stream create"
@@ -616,7 +613,6 @@ void run_bc_mjai_dir(
             "bc h2d event create"
         );
     }
-    const H2dGuard h2d_guard(staging.h2d_stream, &staging.h2d_done);
 
     hydra3::PolicyRunner val_runner(32U * 1024U * 1024U, false, opt.use_fp8);
     PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
@@ -624,14 +620,14 @@ void run_bc_mjai_dir(
     std::size_t last_next_dec = opt.start_decision;
 
     BcEpochContext epoch_ctx{
-        manifest,     &msum,  &opt,     max_act_rows,    &slots,         &staging, &h_perm,
+        manifest_raw, &msum,  &opt,     max_act_rows,    &slots,         &staging, &h_perm,
         &params,      &optim, &trainer, &mb_trainer,     &val_runner,    &ppo_cfg, &opt_cfg,
         base_updates, stream, &stats,   &last_next_game, &last_next_dec,
     };
 
     if (opt.eval_at_start) {
         maybe_eval_and_save_bc_mjai(
-            manifest,
+            manifest_raw,
             make_bc_eval_hook(
                 opt,
                 msum.val_count > 0U,
@@ -659,7 +655,7 @@ void run_bc_mjai_dir(
     if (!stats.has_val || opt.eval_every_chunks == 0U ||
         (stats.chunks_done % opt.eval_every_chunks) != 0U) {
         maybe_eval_and_save_bc_mjai(
-            manifest,
+            manifest_raw,
             make_bc_eval_hook(
                 opt,
                 msum.val_count > 0U,

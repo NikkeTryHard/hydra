@@ -9,6 +9,7 @@ extern "C" {
 
 typedef struct H3BcManifest H3BcManifest;
 typedef struct H3BcStream H3BcStream;
+typedef struct H3MjaiSession H3MjaiSession;
 
 typedef struct H3BcManifestSummary {
     size_t train_count;
@@ -127,6 +128,31 @@ void h3_bc_replay_free(H3BcReplayResult* res);
 
 // 9. Thread-local last error message (NUL-terminated, valid until next h3_bc_* call on thread).
 const char* h3_bc_last_error(void);
+
+// 10. Stateful zero-leakage live MJAI session pool for `hydra3 mjai-serve`.
+//     Tracks only the focal `player_id`'s private hand plus public table state.
+H3MjaiSession* h3_mjai_session_new(void);
+void h3_mjai_session_free(H3MjaiSession* s);
+int h3_mjai_session_reset_game(H3MjaiSession* s, uint32_t slot, uint8_t player_id);
+int h3_mjai_session_encode(
+    H3MjaiSession* s,
+    uint32_t slot,
+    const char* events_json,
+    size_t events_len,
+    uint16_t* tokens_bf16_out,
+    int8_t* actions_i8_out,
+    size_t actions_cap_rows,
+    uint8_t* legal_count_out,
+    uint8_t* action_ids_out
+);
+int h3_mjai_session_format_action(
+    H3MjaiSession* s,
+    uint32_t slot,
+    uint8_t action_id,
+    char* json_buf_out,
+    size_t json_buf_cap,
+    size_t* json_len_out
+);
 
 #ifdef __cplusplus
 }

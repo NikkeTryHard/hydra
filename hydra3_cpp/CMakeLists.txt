@@ -74,15 +74,28 @@ else()
     set(HYDRA3_HAS_BC_RUST_LIB FALSE)
 endif()
 
+add_library(hydra3_build_info STATIC
+    ${HYDRA3_BUILD_INFO_GEN}
+)
+add_dependencies(hydra3_build_info hydra3_build_info_stamp)
+target_compile_features(hydra3_build_info PUBLIC cxx_std_20)
+target_compile_options(hydra3_build_info PRIVATE ${HYDRA3_CXX_WARNINGS})
+
 add_library(hydra3_host STATIC
     src/seed.cpp
     src/io_safetensors.cpp
     src/io_corpus.cpp
     src/telemetry.cpp
+    src/build_info.cpp
+    src/checkpoint_meta.cpp
+    src/cli_args.cpp
+    src/ppo_cli_parse.cpp
+    src/ppo_telemetry_json.cpp
 )
 target_include_directories(hydra3_host PUBLIC include)
+target_include_directories(hydra3_host SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/mahcu/include ${CUDAToolkit_INCLUDE_DIRS})
 target_compile_features(hydra3_host PUBLIC cxx_std_20)
-target_link_libraries(hydra3_host PUBLIC Threads::Threads)
+target_link_libraries(hydra3_host PUBLIC Threads::Threads hydra3_build_info)
 target_compile_options(hydra3_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
 add_library(hydra3_v8_kernels STATIC
@@ -206,6 +219,8 @@ target_compile_options(hydra3_nn PRIVATE
 
 add_executable(hydra3
     src/cli_common.cpp
+    src/cli_init_bench.cpp
+    src/cli_mjai.cpp
     src/bc_eval.cpp
     src/ppo_league.cpp
     src/ppo_diag.cpp
@@ -251,11 +266,28 @@ target_compile_definitions(hydra3_gtest_v8_host PRIVATE
 )
 target_compile_options(hydra3_gtest_v8_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
+add_executable(hydra3_gtest_v71_host
+    tests/gtest_v71_phase0_cpu.cpp
+)
+target_include_directories(hydra3_gtest_v71_host SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(hydra3_gtest_v71_host PRIVATE hydra3_host mahcu_rules GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_host PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+target_compile_options(hydra3_gtest_v71_host PRIVATE ${HYDRA3_CXX_WARNINGS})
+if(HYDRA3_HAS_BC_RUST_LIB)
+    target_compile_definitions(hydra3_gtest_v71_host PRIVATE HYDRA3_HAS_BC_RUST=1)
+    target_link_libraries(hydra3_gtest_v71_host PRIVATE hydra3_bc_rust m)
+endif()
+
 if(HYDRA3_HOST_ASAN)
+    target_compile_options(hydra3_build_info PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
+    )
     target_compile_options(hydra3_host PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
     )
-    foreach(_asan_target IN ITEMS hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host)
+    foreach(_asan_target IN ITEMS hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host hydra3_gtest_v71_host)
         target_compile_options(${_asan_target} PRIVATE
             "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>"
         )
@@ -350,6 +382,11 @@ gtest_discover_tests(hydra3_gtest_host
 gtest_discover_tests(hydra3_gtest_v8_host
     TEST_PREFIX "v8_host."
     PROPERTIES LABELS "cpu;unit;v8"
+)
+
+gtest_discover_tests(hydra3_gtest_v71_host
+    TEST_PREFIX "v71_host."
+    PROPERTIES LABELS "cpu;unit;v71"
 )
 
 add_test(NAME hydra3_selftest
@@ -687,6 +724,7 @@ add_custom_target(check-all
         hydra3_selftest
         hydra3_gtest_host
         hydra3_gtest_v8_host
+        hydra3_gtest_v71_host
         hydra3_gtest_v7
         hydra3_gtest_v7_rl
         hydra3_gtest_v7_rl_run5
@@ -739,7 +777,7 @@ if(HYDRA3_CLANG_TIDY)
             --build-dir ${CMAKE_BINARY_DIR}
             --cache-dir ${CMAKE_BINARY_DIR}/clang_tidy_cache
             -j ${HYDRA3_NPROC}
-            "/hydra3_cpp/src/(seed|io_safetensors|io_corpus|telemetry|checkpoint|evaluator|cli_common|cli_ppo|cli_bc|bc_eval|ppo_league|ppo_diag|ppo_weight_diag|cli_main)\\.cpp$"
+            "/hydra3_cpp/src/[A-Za-z0-9_]+\\.cpp$"
         COMMENT "clang-tidy on hydra3_cpp/src (${HYDRA3_NPROC} jobs, cached)"
         VERBATIM
     )

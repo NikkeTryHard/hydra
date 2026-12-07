@@ -1,0 +1,492 @@
+#include <cuda_bf16.h>
+
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+#include "cli_common.hpp"
+#include "hydra3/checkpoint.hpp"
+
+#ifdef HYDRA3_HAS_BC_RUST
+#include "hydra3/hydra3_bc.h"
+#endif
+
+namespace hydra3::cli {
+
+namespace {
+
+constexpr auto kTokElems =
+    static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
+constexpr std::size_t kActStride = static_cast<std::size_t>(kActionWidth);
+constexpr std::size_t kMaxCand = static_cast<std::size_t>(kMaxActions);
+constexpr std::uint8_t kUnsetSeat = 255U;
+constexpr std::uint32_t kUnsetSlot = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint64_t kMaxSlot = static_cast<std::uint64_t>(kUnsetSlot) - 1ULL;
+
+struct ServeOptions {
+    std::string ckpt_path;
+    bool use_fp32 = true;
+    bool use_fp8 = false;
+    int max_batch = 64;
+    float temperature = 0.0F;
+    std::uint64_t seed = 1ULL;
+};
+
+struct StateReq {
+    std::uint32_t slot = kUnsetSlot;
+    std::uint8_t player_id = kUnsetSeat;
+    std::string ev;
+};
+
+ServeOptions parse_serve_options(const std::vector<std::string>& args) {
+    ServeOptions opt{};
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--cand" || a == "--model") {
+            opt.ckpt_path = std::string(require_arg(args, i, "--cand"));
+        } else if (a == "--precision") {
+            const std::string_view p = require_arg(args, i, "--precision");
+            if (p != "fp32" && p != "tf32" && p != "bf16" && p != "fp8") {
+                throw std::invalid_argument("invalid --precision: " + std::string(p));
+            }
+            opt.use_fp32 = (p == "fp32" || p == "tf32");
+            opt.use_fp8 = (p == "fp8");
+        } else if (a == "--max-batch") {
+            opt.max_batch = parse_pos_int(require_arg(args, i, "--max-batch"), "--max-batch");
+        } else if (a == "--greedy") {
+            opt.temperature = 0.0F;
+        } else if (a == "--no-greedy") {
+            opt.temperature = (opt.temperature > 0.0F) ? opt.temperature : 1.0F;
+        } else if (a == "--temperature") {
+            opt.temperature = parse_nonneg_float(require_arg(args, i, "--temperature"), "--temp");
+        } else if (a == "--seed") {
+            opt.seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
+        } else if (!a.starts_with("--") && opt.ckpt_path.empty()) {
+            opt.ckpt_path = std::string(a);
+        } else {
+            throw std::invalid_argument("unknown mjai-serve flag: " + std::string(a));
+        }
+    }
+    if (opt.ckpt_path.empty()) {
+        throw std::invalid_argument("mjai-serve requires --cand <ckpt.safetensors>");
+    }
+    return opt;
+}
+
+struct JsonCursor {
+    std::string_view sv;
+    std::size_t pos = 0U;
+
+    void ws() noexcept {
+        while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos])) != 0) {
+            ++pos;
+        }
+    }
+
+    void expect(char ch) {
+        ws();
+        if (pos >= sv.size() || sv[pos] != ch) {
+            throw std::runtime_error(std::string("JSON expected '") + ch + "'");
+        }
+        ++pos;
+    }
+
+    std::string str() {
+        static constexpr std::string_view kEsc = "\"\\/bfnrt";
+        static constexpr std::string_view kOut = "\"\\/\b\f\n\r\t";
+        expect('"');
+        std::string out;
+        while (pos < sv.size()) {
+            const char ch = sv[pos++];
+            if (ch == '"') {
+                return out;
+            }
+            if (ch != '\\') {
+                out.push_back(ch);
+                continue;
+            }
+            if (pos < sv.size() && sv[pos] == 'u' && pos + 5U <= sv.size()) {
+                pos += 5U;
+                out.push_back('?');
+                continue;
+            }
+            const std::size_t k = (pos < sv.size()) ? kEsc.find(sv[pos++]) : std::string_view::npos;
+            if (k == std::string_view::npos) {
+                throw std::runtime_error("JSON unsupported escape");
+            }
+            out.push_back(kOut[k]);
+        }
+        throw std::runtime_error("JSON unterminated string");
+    }
+
+    std::uint64_t u64(std::uint64_t max_val) {
+        ws();
+        const std::size_t s = pos;
+        while (pos < sv.size() && std::isdigit(static_cast<unsigned char>(sv[pos])) != 0) {
+            ++pos;
+        }
+        std::uint64_t v = 0ULL;
+        const auto r = std::from_chars(sv.data() + s, sv.data() + pos, v);
+        if (pos == s || r.ec != std::errc{} || r.ptr != sv.data() + pos || v > max_val) {
+            throw std::runtime_error("JSON integer out of range");
+        }
+        return v;
+    }
+
+    template <typename Fn>
+    void list(char open, char close, const Fn& fn) {
+        expect(open);
+        for (ws(); pos < sv.size() && sv[pos] != close; ws()) {
+            fn();
+            if (ws(); pos < sv.size() && sv[pos] == ',') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+        expect(close);
+    }
+
+    std::string_view skip_val() {
+        ws();
+        if (pos >= sv.size()) {
+            throw std::runtime_error("JSON unexpected EOF");
+        }
+        const std::size_t s = pos;
+        if (sv[pos] == '"') {
+            (void)str();
+            return sv.substr(s, pos - s);
+        }
+        if (sv[pos] == '{' || sv[pos] == '[') {
+            int depth = 0;
+            while (pos < sv.size()) {
+                const char ch = sv[pos];
+                if (ch == '"') {
+                    (void)str();
+                    continue;
+                }
+                ++pos;
+                if (ch == '{' || ch == '[') {
+                    ++depth;
+                } else if (ch == '}' || ch == ']') {
+                    --depth;
+                    if (depth == 0) {
+                        return sv.substr(s, pos - s);
+                    }
+                }
+            }
+            throw std::runtime_error("JSON unterminated container");
+        }
+        while (pos < sv.size() && !std::string_view(",}] \t\r\n").contains(sv[pos])) {
+            ++pos;
+        }
+        if (pos == s) {
+            throw std::runtime_error("JSON empty value");
+        }
+        return sv.substr(s, pos - s);
+    }
+};
+
+StateReq parse_state(JsonCursor& c) {
+    StateReq st{};
+    c.list('{', '}', [&] {
+        const std::string sk = c.str();
+        c.expect(':');
+        c.ws();
+        if (sk == "game_index" || sk == "slot" || sk == "index") {
+            st.slot = static_cast<std::uint32_t>(c.u64(kMaxSlot));
+        } else if (sk == "player_id") {
+            st.player_id = static_cast<std::uint8_t>(c.u64(3ULL));
+        } else if (sk == "events" || sk == "events_delta") {
+            st.ev =
+                (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str() : std::string(c.skip_val());
+        } else {
+            (void)c.skip_val();
+        }
+    });
+    return st;
+}
+
+std::size_t pick_action(const float* lg, std::size_t n, const ServeOptions& o, std::uint64_t& rng) {
+    float mx = -std::numeric_limits<float>::infinity();
+    std::size_t best = 0U;
+    for (std::size_t i = 0U; i < n; ++i) {
+        if (!std::isfinite(lg[i])) {
+            throw std::runtime_error("mjai-serve non-finite policy logit");
+        }
+        if (lg[i] > mx) {
+            mx = lg[i];
+            best = i;
+        }
+    }
+    if (o.temperature <= 0.0F || n == 1U) {
+        return best;
+    }
+    const double inv_t = 1.0 / static_cast<double>(o.temperature);
+    double sum = 0.0;
+    std::array<double, kMaxCand> p{};
+    for (std::size_t i = 0U; i < n; ++i) {
+        p[i] = std::exp((static_cast<double>(lg[i]) - static_cast<double>(mx)) * inv_t);
+        sum += p[i];
+    }
+    rng += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t z = ((rng ^ (rng >> 30U)) * 0xBF58476D1CE4E5B9ULL);
+    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+    const double u = static_cast<double>((z ^ (z >> 31U)) >> 11U) * (sum / 9007199254740992.0);
+    for (std::size_t i = 0U; i < n; ++i) {
+        sum -= p[i];
+        if (sum <= u) {
+            return i;
+        }
+    }
+    return n - 1U;
+}
+
+#ifdef HYDRA3_HAS_BC_RUST
+
+struct SessionDel {
+    void operator()(H3MjaiSession* s) const noexcept {
+        h3_mjai_session_free(s);
+    }
+};
+
+template <typename D, typename S>
+void h2d(D* d, const S* s, std::size_t n) {
+    cuda_check(cudaMemcpyAsync(d, s, n * sizeof(D), cudaMemcpyHostToDevice, nullptr), "mjai H2D");
+}
+
+void write_line(std::string_view s) {
+    std::cout << s << '\n';
+    std::cout.flush();
+}
+
+struct MjaiServer {
+    ServeOptions opt;
+    std::unique_ptr<H3MjaiSession, SessionDel> session;
+    std::unique_ptr<PolicyParams> params;
+    PolicyForwardWorkspace ws;
+    PolicyRunner runner;
+    GpuArena arena;
+    float* d_tf = nullptr;
+    __nv_bfloat16* d_tb = nullptr;
+    std::int8_t* d_ds = nullptr;
+    std::uint32_t* d_of = nullptr;
+    std::uint8_t* d_lg = nullptr;
+    float* d_lo = nullptr;
+    std::vector<std::uint16_t> h_t16;
+    std::vector<float> h_t32;
+    std::vector<std::int8_t> h_ds;
+    std::vector<std::uint32_t> h_of;
+    std::vector<std::uint8_t> h_lg;
+    std::vector<float> h_lo;
+    std::vector<std::uint8_t> h_ai;
+    std::vector<std::uint8_t> slots;
+    std::uint64_t rng = 1ULL;
+
+    explicit MjaiServer(ServeOptions o);
+
+    void reset_slot(std::uint32_t slot, std::uint8_t pid) {
+        if (h3_mjai_session_reset_game(session.get(), slot, pid) != 0) {
+            throw std::runtime_error(h3_bc_last_error());
+        }
+        if (slot >= slots.size()) {
+            slots.resize(static_cast<std::size_t>(slot) + 1U, kUnsetSeat);
+        }
+        slots[slot] = pid;
+    }
+
+    void react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out);
+    bool handle_line(std::string_view line);
+};
+
+MjaiServer::MjaiServer(ServeOptions o)
+    : opt(std::move(o)),
+      session(h3_mjai_session_new()),
+      params(load_checkpoint_v2_new(opt.ckpt_path, nullptr, nullptr)),
+      ws(params->config(), opt.max_batch, opt.max_batch * kMaxActions, opt.use_fp32),
+      runner(32U * 1024U * 1024U, false, opt.use_fp8),
+      h_t16(static_cast<std::size_t>(opt.max_batch) * kTokElems),
+      h_t32(opt.use_fp32 ? h_t16.size() : 0U),
+      h_ds(static_cast<std::size_t>(opt.max_batch) * kMaxCand * kActStride),
+      h_of(static_cast<std::size_t>(opt.max_batch)),
+      h_lg(h_of.size()),
+      h_lo(h_of.size() * kMaxCand),
+      h_ai(h_lo.size()),
+      rng(opt.seed) {
+    if (!session) {
+        throw std::runtime_error("h3_mjai_session_new returned null");
+    }
+    if (opt.use_fp32) {
+        params->sync_fp32_derived(nullptr);
+    }
+    ArenaPlanner p;
+    const std::size_t ot = p.reserve<float>(h_t16.size(), 256U);
+    const std::size_t od = p.reserve<std::int8_t>(h_ds.size(), 256U);
+    const std::size_t oo = p.reserve<std::uint32_t>(h_of.size(), 64U);
+    const std::size_t ol = p.reserve<std::uint8_t>(h_lg.size(), 64U);
+    const std::size_t og = p.reserve<float>(h_lo.size(), 256U);
+    arena.allocate(p.total_bytes(256U));
+    d_tf = arena.at<float>(ot);
+    d_tb = arena.at<__nv_bfloat16>(ot);
+    d_ds = arena.at<std::int8_t>(od);
+    d_of = arena.at<std::uint32_t>(oo);
+    d_lg = arena.at<std::uint8_t>(ol);
+    d_lo = arena.at<float>(og);
+}
+
+void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out) {
+    H3MjaiSession* sess = session.get();
+    const std::size_t n = stv.size();
+    std::size_t rows = 0U;
+    for (std::size_t i = 0U; i < n; ++i) {
+        const StateReq& st = stv[i];
+        if (st.slot == kUnsetSlot || st.player_id >= 4U) {
+            throw std::runtime_error("react_batch state missing slot or player_id");
+        }
+        if (st.slot >= slots.size() || slots[st.slot] != st.player_id) {
+            reset_slot(st.slot, st.player_id);
+        }
+        std::uint8_t lc = 0U;
+        auto* tb = h_t16.data() + i * kTokElems;
+        auto* ds = h_ds.data() + rows * kActStride;
+        auto* ai = h_ai.data() + i * kMaxCand;
+        const std::string& e = st.ev;
+        int rc =
+            h3_mjai_session_encode(sess, st.slot, e.data(), e.size(), tb, ds, kMaxCand, &lc, ai);
+        if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > kMaxCand) {
+            throw std::runtime_error(rc != 0 ? h3_bc_last_error() : "invalid legal_count");
+        }
+        h_of[i] = static_cast<std::uint32_t>(rows);
+        h_lg[i] = lc;
+        rows += static_cast<std::size_t>(lc);
+        if (opt.use_fp32) {
+            float* tf = h_t32.data() + i * kTokElems;
+            for (std::size_t k = 0U; k < kTokElems; ++k) {
+                tf[k] = std::bit_cast<float>(static_cast<std::uint32_t>(tb[k]) << 16U);
+            }
+        }
+    }
+    cudaStream_t s = nullptr;
+    const int bi = static_cast<int>(n);
+    const int ri = static_cast<int>(rows);
+    h2d(d_ds, h_ds.data(), rows * kActStride);
+    h2d(d_of, h_of.data(), n);
+    h2d(d_lg, h_lg.data(), n);
+    if (opt.use_fp32) {
+        h2d(d_tf, h_t32.data(), n * kTokElems);
+        runner.forward_ragged_fp32(*params, ws, d_tf, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+    } else {
+        h2d(d_tb, h_t16.data(), n * kTokElems);
+        runner.forward_ragged_bf16(*params, ws, d_tb, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+    }
+    cuda_check(cudaMemcpy(h_lo.data(), d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+    std::array<char, 256U> buf{};
+    for (std::size_t i = 0U; i < n; ++i) {
+        const auto pick = pick_action(h_lo.data() + h_of[i], h_lg[i], opt, rng);
+        const std::uint8_t aid = h_ai[i * kMaxCand + pick];
+        std::size_t len = 0U;
+        if (h3_mjai_session_format_action(sess, stv[i].slot, aid, buf.data(), 256U, &len) != 0) {
+            throw std::runtime_error(h3_bc_last_error());
+        }
+        out +=
+            ((!first_chunk || i > 0U) ? "," : "") + json_escape(std::string_view(buf.data(), len));
+    }
+}
+
+bool MjaiServer::handle_line(std::string_view line) {
+    JsonCursor c{line, 0U};
+    std::string op;
+    std::uint32_t slot = kUnsetSlot;
+    std::uint8_t pid = kUnsetSeat;
+    std::vector<std::uint8_t> pids;
+    std::vector<StateReq> states;
+    c.list('{', '}', [&] {
+        const std::string k = c.str();
+        c.expect(':');
+        if (k == "op") {
+            op = c.str();
+        } else if (k == "index" || k == "slot" || k == "game_index") {
+            slot = static_cast<std::uint32_t>(c.u64(kMaxSlot));
+        } else if (k == "player_id") {
+            pid = static_cast<std::uint8_t>(c.u64(3ULL));
+        } else if (k == "player_ids") {
+            c.list('[', ']', [&] {
+                pids.push_back(static_cast<std::uint8_t>(c.u64(3ULL)));
+            });
+        } else if (k == "states") {
+            c.list('[', ']', [&] {
+                states.push_back(parse_state(c));
+            });
+        } else {
+            (void)c.skip_val();
+        }
+    });
+    if (op == "quit") {
+        return false;
+    }
+    if (op == "react_batch") {
+        std::string reply = R"({"reactions":[)";
+        const auto mb = static_cast<std::size_t>(opt.max_batch);
+        for (std::size_t off = 0U; off < states.size(); off += mb) {
+            const auto span = std::span(states).subspan(off, std::min(mb, states.size() - off));
+            react_chunk(span, off == 0U, reply);
+        }
+        write_line(reply + "]}");
+        return true;
+    }
+    if (op == "set_player_ids") {
+        slots.assign(pids.size(), kUnsetSeat);
+        for (std::size_t i = 0U; i < pids.size(); ++i) {
+            reset_slot(static_cast<std::uint32_t>(i), pids[i]);
+        }
+    } else if (op == "start_game" || op == "end_game") {
+        if (slot == kUnsetSlot) {
+            throw std::runtime_error(op + " requires slot/index");
+        }
+        if (pid == kUnsetSeat && static_cast<std::size_t>(slot) < slots.size()) {
+            pid = slots[static_cast<std::size_t>(slot)];
+        }
+        if (pid < 4U) {
+            reset_slot(slot, pid);
+        }
+    } else if (op != "end_kyoku") {
+        throw std::runtime_error("unknown mjai-serve op: " + op);
+    }
+    write_line("{\"ok\":true}");
+    return true;
+}
+
+#endif
+
+}  // namespace
+
+int cmd_mjai_serve(const std::vector<std::string>& args) {
+#ifndef HYDRA3_HAS_BC_RUST
+    (void)parse_serve_options(args);
+    throw std::runtime_error("hydra3 mjai-serve requires HYDRA3_HAS_BC_RUST");
+#else
+    MjaiServer srv(parse_serve_options(args));
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+            continue;
+        }
+        try {
+            if (!srv.handle_line(line)) {
+                return 0;
+            }
+        } catch (const std::exception& ex) {
+            write_line("{\"error\":" + json_escape(ex.what()) + "}");
+            return 1;
+        }
+    }
+    return 0;
+#endif
+}
+
+}  // namespace hydra3::cli

@@ -1,0 +1,556 @@
+//! Zero-leakage stateful live MJAI session adapter for `hydra3 mjai-serve`.
+//! Tracks only the focal `player_id`'s private hand plus public table state,
+//! accepts `"?"` masked opponent tiles, and matches `replay.rs` bit-for-bit.
+
+use riichienv_core::agari;
+use riichienv_core::hand_evaluator::HandEvaluator;
+use riichienv_core::types::{Conditions, Hand, Meld, MeldType, Wind};
+use serde::Deserialize;
+
+use super::mahjax_wire::{
+    ACTION_CHI_L, ACTION_CHI_L_RED, ACTION_CHI_M, ACTION_CHI_M_RED, ACTION_CHI_R, ACTION_CHI_R_RED,
+    ACTION_COUNT, ACTION_KYUUSHU, ACTION_OPEN_KAN, ACTION_PASS, ACTION_PON, ACTION_PON_RED,
+    ACTION_RIICHI, ACTION_RON, ACTION_TSUMO, ACTION_TSUMOGIRI, ACTION_WIDTH, KIND_ANKAN, KIND_CHI,
+    KIND_DAIMINKAN, KIND_KAKAN, KIND_PON, RiverTile, TILE_FACES, TILE_WITH_RED, TOKEN_ELEMS,
+    WireMeld, WireState, is_five_face, red_tile37_for_face, tile37_face, tile37_is_red,
+};
+use super::replay::parse_tile37;
+
+const TILE37_STR: [&str; TILE_WITH_RED] = ["1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "1p", "2p", "3p", "4p", "5p", "6p", "7p", "8p", "9p", "1s", "2s", "3s", "4s", "5s", "6s", "7s", "8s", "9s", "E", "S", "W", "N", "P", "F", "C", "5mr", "5pr", "5sr"];
+const CHI_OFF0: [i8; 6] = [1, 1, -1, -1, -2, -2];
+const CHI_OFF1: [i8; 6] = [2, 2, 1, 1, -1, -1];
+const CHI_RED: [bool; 6] = [false, true, false, true, false, true];
+fn t37_str(t: u8) -> Result<&'static str, String> { TILE37_STR.get(usize::from(t)).copied().ok_or_else(|| format!("invalid tile37: {t}")) }
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LiveEvent {
+    StartKyoku { bakaze: String, kyoku: u8, honba: u8, #[serde(alias = "kyotaku", default)] kyoutaku: u8, oya: u8, scores: Vec<i32>, dora_marker: String, tehais: Vec<Vec<String>> },
+    Tsumo { actor: usize, pai: String },
+    Dahai { actor: usize, pai: String, #[serde(default)] tsumogiri: bool },
+    Reach { actor: usize },
+    ReachAccepted { actor: usize },
+    Chi { actor: usize, target: usize, pai: String, consumed: Vec<String> },
+    Pon { actor: usize, target: usize, pai: String, consumed: Vec<String> },
+    #[serde(rename = "kan", alias = "daiminkan")]
+    Daiminkan { actor: usize, target: usize, pai: String, consumed: Vec<String> },
+    Ankan { actor: usize, consumed: Vec<String> },
+    Kakan { actor: usize, pai: String },
+    Dora { dora_marker: String },
+    Hora { actor: usize },
+    Ryukyoku, EndKyoku, EndGame,
+    #[serde(other)] Other,
+}
+
+fn tid136(t: u8, c: u8) -> u8 {
+    match t { 34 => 16, 35 => 52, 36 => 88, f if is_five_face(f) => f * 4 + 1 + (c % 3), f => f * 4 + (c % 4) }
+}
+fn eval_win(st: &WireState, seat: usize, win_t: u8, is_tsumo: bool, chankan: bool) -> bool {
+    let mut hc = st.hand_with_red[seat];
+    if is_tsumo && hc[usize::from(win_t)] > 0 { hc[usize::from(win_t)] -= 1; }
+    let mut tiles = Vec::with_capacity(14);
+    for (t, &n) in hc.iter().enumerate() { for c in 0..n { tiles.push(tid136(t as u8, c)); } }
+    let mut melds = Vec::with_capacity(st.meld_len[seat]);
+    for m in &st.melds[seat][..st.meld_len[seat]] {
+        let mtype = match i32::from(m.kind) {
+            KIND_CHI => MeldType::Chi, KIND_PON => MeldType::Pon, KIND_DAIMINKAN => MeldType::Daiminkan,
+            KIND_ANKAN => MeldType::Ankan, KIND_KAKAN => MeldType::Kakan, _ => continue,
+        };
+        let (mut mt, mut seen) = (Vec::with_capacity(usize::from(m.count)), [0u8; TILE_FACES]);
+        for s in 0..usize::from(m.count) {
+            let f = m.faces[s];
+            mt.push(if m.red[s] { f * 4 } else { let c = seen[usize::from(f)]; seen[usize::from(f)] = c + 1; tid136(f, c) });
+        }
+        melds.push(Meld { meld_type: mtype, tiles: mt, opened: m.kind != KIND_ANKAN as u8, from_who: -1, called_tile: None });
+    }
+    let dora: Vec<u8> = st.dora[..st.dora_len.min(5)].iter().filter(|&&d| d >= 0).map(|&d| tid136(d as u8, 0)).collect();
+    let cond = Conditions {
+        tsumo: is_tsumo, riichi: st.riichi_accepted[seat], double_riichi: st.double_riichi[seat],
+        ippatsu: st.ippatsu[seat], player_wind: Wind::from(st.seat_wind[seat]),
+        round_wind: Wind::from(st.round_index / 4), chankan,
+        haitei: is_tsumo && st.live_wall == 0 && !st.is_after_kan,
+        houtei: !is_tsumo && !chankan && st.live_wall == 0 && !st.is_after_kan,
+        rinshan: is_tsumo && st.is_after_kan,
+        tsumo_first_turn: is_tsumo && st.is_first_turn && st.river_len[seat] == 0 && !st.any_calls,
+        riichi_sticks: u32::from(st.kyotaku), honba: u32::from(st.honba), ..Default::default()
+    };
+    HandEvaluator::new(tiles, melds).calc(tid136(win_t, 0), dora, Vec::new(), Some(cond)).is_win
+}
+fn is_agari_with(h34: &[u8; TILE_FACES], extra: Option<u8>) -> bool {
+    let mut h = Hand { counts: *h34 };
+    if let Some(f) = extra { h.counts[usize::from(f)] += 1; }
+    agari::is_agari(&mut h)
+}
+fn waits_mask(h34: &[u8; TILE_FACES]) -> u64 {
+    let (mut h, mut mask) = (Hand { counts: *h34 }, 0u64);
+    for f in 0..TILE_FACES { if h.counts[f] < 4 { h.counts[f] += 1; if agari::is_agari(&mut h) { mask |= 1u64 << f; } h.counts[f] -= 1; } }
+    mask
+}
+fn riichi_disc_mask(st: &WireState, seat: usize) -> [bool; TILE_WITH_RED] {
+    let (mut valid, mut tp, mut h) = ([false; TILE_WITH_RED], [false; TILE_FACES], Hand { counts: st.hand34[seat] });
+    for (f, slot) in tp.iter_mut().enumerate() { if h.counts[f] > 0 { h.counts[f] -= 1; *slot = agari::is_tenpai(&mut h); h.counts[f] += 1; } }
+    for (t, v) in valid.iter_mut().enumerate() { *v = st.hand_with_red[seat][t] > 0 && tp[usize::from(tile37_face(t as u8))]; }
+    valid
+}
+fn non_forb_after(h34: &[u8; TILE_FACES], rem_fs: &[usize], forb: u64) -> bool {
+    let mut rem = *h34;
+    for &f in rem_fs { if rem[f] == 0 { return false; } rem[f] -= 1; }
+    rem.iter().enumerate().any(|(f, &c)| c > 0 && (forb & (1u64 << f)) == 0)
+}
+fn draw_legal_mask(st: &WireState, seat: usize) -> [bool; ACTION_COUNT] {
+    let (mut mask, hand, h34) = ([false; ACTION_COUNT], &st.hand_with_red[seat], &st.hand34[seat]);
+    let has_draw = st.last_draw >= 0 && (st.last_draw as usize) < TILE_WITH_RED;
+    if st.riichi_declared[seat] {
+        let rm = riichi_disc_mask(st, seat);
+        for t in 0..TILE_WITH_RED { if rm[t] { if has_draw && t == st.last_draw as usize { mask[ACTION_TSUMOGIRI] = true; mask[t] = hand[t] >= 2; } else { mask[t] = true; } } }
+        return mask;
+    }
+    if st.riichi_accepted[seat] {
+        if has_draw {
+            mask[ACTION_TSUMOGIRI] = true;
+            let dt = st.last_draw as u8;
+            if is_agari_with(h34, None) && eval_win(st, seat, dt, true, false) { mask[ACTION_TSUMO] = true; }
+            let df = usize::from(tile37_face(dt));
+            if h34[df] == 4 && st.live_wall > 0 && st.total_kans() < 4 {
+                let (mut pre, mut post) = (*h34, *h34);
+                pre[df] -= 1; post[df] = 0;
+                let wp = waits_mask(&pre);
+                if wp != 0 && (wp & (1u64 << df)) == 0 && wp == waits_mask(&post) { mask[TILE_WITH_RED + df] = true; }
+            }
+        }
+        return mask;
+    }
+    let forb = st.forbidden_discards[seat];
+    for t in 0..TILE_WITH_RED { if hand[t] > 0 && (forb & (1u64 << tile37_face(t as u8))) == 0 && (!has_draw || t != st.last_draw as usize || hand[t] >= 2) { mask[t] = true; } }
+    if has_draw {
+        mask[ACTION_TSUMOGIRI] = true;
+        let dt = st.last_draw as u8;
+        if is_agari_with(h34, None) && eval_win(st, seat, dt, true, false) { mask[ACTION_TSUMO] = true; }
+        if st.live_wall > 0 && st.total_kans() < 4 { for f in 0..TILE_FACES { if h34[f] == 4 || (h34[f] >= 1 && st.pon_count[seat][f] > 0) { mask[TILE_WITH_RED + f] = true; } } }
+        if st.is_concealed(seat) && st.live_wall >= 4 && st.scores[seat] >= 1000 && riichi_disc_mask(st, seat).iter().any(|&v| v) { mask[ACTION_RIICHI] = true; }
+        if st.is_first_turn && !st.any_calls && st.river_len[seat] == 0 {
+            const YAO: [usize; 13] = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+            if YAO.iter().filter(|&&f| h34[f] > 0).count() >= 9 { mask[ACTION_KYUUSHU] = true; }
+        }
+    }
+    mask
+}
+fn resp_legal_mask(st: &WireState, seat: usize, disc: usize, t37: u8, chankan: bool) -> [bool; ACTION_COUNT] {
+    let (mut mask, hand, h34) = ([false; ACTION_COUNT], &st.hand_with_red[seat], &st.hand34[seat]);
+    let (face, f_us, mut any) = (tile37_face(t37), usize::from(tile37_face(t37)), false);
+    if !st.furiten_by_discard[seat] && !st.furiten_by_pass[seat] && is_agari_with(h34, Some(face)) && eval_win(st, seat, t37, false, chankan) { mask[ACTION_RON] = true; any = true; }
+    if chankan || st.riichi_accepted[seat] || st.live_wall == 0 { mask[ACTION_PASS] = any; return mask; }
+    let (own_red, own_blk) = (red_tile37_for_face(face).map_or(0, |rt| hand[usize::from(rt)]), hand[f_us]);
+    if own_blk >= 2 && non_forb_after(h34, &[f_us, f_us], 1u64 << f_us) { mask[ACTION_PON] = true; any = true; }
+    if own_red >= 1 && own_blk >= 1 && non_forb_after(h34, &[f_us, f_us], 1u64 << f_us) { mask[ACTION_PON_RED] = true; any = true; }
+    if h34[f_us] >= 3 && st.total_kans() < 4 { mask[ACTION_OPEN_KAN] = true; any = true; }
+    if seat == (disc + 1) % 4 && f_us < 27 {
+        let rk = f_us % 9;
+        let mut chi = |c0: usize, c1: usize, ex: Option<usize>, norm: usize, red: usize| {
+            let forb = (1u64 << f_us) | ex.map_or(0, |e| 1u64 << e);
+            if h34[c0] == 0 || h34[c1] == 0 || !non_forb_after(h34, &[c0, c1], forb) { return; }
+            let r0 = red_tile37_for_face(c0 as u8).map_or(0, |rt| hand[usize::from(rt)]);
+            let r1 = red_tile37_for_face(c1 as u8).map_or(0, |rt| hand[usize::from(rt)]);
+            if hand[c0] >= 1 && hand[c1] >= 1 { mask[norm] = true; any = true; }
+            if (r0 >= 1 && h34[c1] >= 1) || (r1 >= 1 && h34[c0] >= 1) { mask[red] = true; any = true; }
+        };
+        if rk <= 6 { chi(f_us + 1, f_us + 2, (rk <= 5).then(|| f_us + 3), ACTION_CHI_L, ACTION_CHI_L_RED); }
+        if (1..=7).contains(&rk) { chi(f_us - 1, f_us + 1, None, ACTION_CHI_M, ACTION_CHI_M_RED); }
+        if rk >= 2 { chi(f_us - 2, f_us - 1, (rk >= 3).then(|| f_us - 3), ACTION_CHI_R, ACTION_CHI_R_RED); }
+    }
+    mask[ACTION_PASS] = any; mask
+}
+fn rem_flex5(st: &mut WireState, seat: usize, t: u8) -> Option<u8> {
+    if st.remove_tile(seat, t) { return Some(t); }
+    let f = tile37_face(t);
+    let alt = if tile37_is_red(t) { Some(f) } else { red_tile37_for_face(f) }?;
+    st.remove_tile(seat, alt).then_some(alt)
+}
+fn push_meld(st: &mut WireState, actor: usize, m: WireMeld, kan: bool) -> Result<(), String> {
+    let n = st.meld_len[actor];
+    if n >= 4 { return Err("meld overflow".to_owned()); }
+    let pos = m.call_pos;
+    st.melds[actor][n] = m; st.meld_len[actor] = n + 1; st.current_player = actor as u8;
+    st.last_draw = -1; st.last_public_pos[actor] = pos; st.last_call_pos[actor] = pos;
+    st.any_calls = true; st.is_first_turn = false; st.ippatsu = [false; 4];
+    if kan { st.n_kan[actor] += 1; st.is_after_kan = true; }
+    Ok(())
+}
+
+struct CallInfo { src: usize, called: u8, cs: Vec<u8>, exp: u16, drawn: bool, pos: u16 }
+fn consume_call(st: &mut WireState, actor: usize, focal: usize, target: usize, pai: &str, raw: &[String], exp_len: usize) -> Result<CallInfo, String> {
+    if actor >= 4 || target >= 4 || raw.len() != exp_len { return Err("bad call args".to_owned()); }
+    let src = if st.last_player >= 0 && st.last_player as usize != actor { st.last_player as usize } else { target };
+    let called = parse_tile37(pai).ok_or("bad call pai")?;
+    let mut cs = Vec::with_capacity(exp_len);
+    for s in raw {
+        let t = parse_tile37(s).ok_or("bad consumed tile")?;
+        cs.push(if actor == focal { rem_flex5(st, actor, t).ok_or("consumed tile missing")? } else { t });
+    }
+    let (exp, drawn) = if st.river_len[src] > 0 {
+        let last = &mut st.rivers[src][st.river_len[src] - 1];
+        last.gray = true; (last.history_pos, last.tsumogiri)
+    } else { (0, false) };
+    Ok(CallInfo { src, called, cs, exp, drawn, pos: st.next_history_pos() })
+}
+
+#[derive(Clone, Copy)]
+struct PendingResp { discarder: usize, tile37: u8, is_chankan: bool, can_ron: bool }
+pub(crate) struct EncodedDecision { pub tokens_bf16: [u16; TOKEN_ELEMS], pub actions_i8: Vec<i8>, pub legal_count: u8, pub action_ids: Vec<u8> }
+pub(crate) struct LiveGame { player_id: usize, game_init_wind: Option<[u8; 4]>, state: Option<WireState>, pending_resp: Option<PendingResp>, last_legal: [bool; ACTION_COUNT] }
+
+impl LiveGame {
+    pub(crate) fn new(player_id: u8) -> Result<Self, String> {
+        if player_id >= 4 { return Err(format!("invalid player_id {player_id}")); }
+        Ok(Self { player_id: usize::from(player_id), game_init_wind: None, state: None, pending_resp: None, last_legal: [false; ACTION_COUNT] })
+    }
+    fn settle_pass(&mut self, self_hora: bool) {
+        if let Some(pr) = self.pending_resp.take() && pr.can_ron && !self_hora && let Some(st) = self.state.as_mut() { st.furiten_by_pass[self.player_id] = true; }
+    }
+    fn apply_kakan(&mut self, actor: usize, t: u8) -> Result<(), String> {
+        let st = self.state.as_mut().ok_or("kakan before start_kyoku")?;
+        let face = tile37_face(t);
+        st.flush_pending_dora(); st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
+        let actual = if actor == self.player_id { rem_flex5(st, actor, t).ok_or("kakan missing")? } else { t };
+        let pos = st.next_history_pos();
+        for m in &mut st.melds[actor][..st.meld_len[actor]] {
+            if m.kind == KIND_PON as u8 && m.faces[0] == face {
+                m.kind = KIND_KAKAN as u8; m.faces[3] = face; m.count = 4; m.call_pos = pos;
+                if is_five_face(face) && (tile37_is_red(actual) || m.red[0] || m.red[1]) && !m.red[0] { m.red[1] = true; }
+                break;
+            }
+        }
+        st.pon_count[actor][usize::from(face)] = st.pon_count[actor][usize::from(face)].saturating_sub(1);
+        st.n_kan[actor] += 1; st.last_draw = -1; st.last_player = actor as i8; st.target_tile = actual as i8;
+        st.kan_declared = true; st.is_after_kan = true; st.last_public_pos[actor] = pos; st.last_call_pos[actor] = pos; st.ippatsu = [false; 4];
+        if actor != self.player_id {
+            let rm = resp_legal_mask(st, self.player_id, actor, actual, true);
+            self.pending_resp = Some(PendingResp { discarder: actor, tile37: actual, is_chankan: true, can_ron: rm[ACTION_RON] });
+        }
+        Ok(())
+    }
+    fn apply_event(&mut self, ev: LiveEvent) -> Result<(), String> {
+        match ev {
+            LiveEvent::Dora { dora_marker } => {
+                if let Some(st) = self.state.as_mut() && let Some(d) = parse_tile37(&dora_marker) {
+                    if st.reveal_kan_dora > 0 { st.reveal_kan_dora -= 1; if st.dora_len < 5 { st.dora[st.dora_len] = d as i8; st.dora_len += 1; } }
+                    else if st.defer_kan_dora > 0 { if st.pending_dora_len < 5 { st.pending_dora[st.pending_dora_len] = d as i8; st.pending_dora_len += 1; } st.defer_kan_dora -= 1; }
+                    else if st.dora_len < 5 { st.dora[st.dora_len] = d as i8; st.dora_len += 1; }
+                }
+                return Ok(());
+            }
+            LiveEvent::ReachAccepted { actor } => {
+                let st = self.state.as_mut().ok_or("reach_accepted before start_kyoku")?;
+                if actor >= 4 { return Err("bad reach_accepted actor".to_owned()); }
+                st.riichi_declared[actor] = false; st.riichi_accepted[actor] = true; st.ippatsu[actor] = true;
+                st.scores[actor] -= 1000; st.kyotaku = st.kyotaku.saturating_add(1);
+                return Ok(());
+            }
+            LiveEvent::Hora { actor } => { self.settle_pass(actor == self.player_id); return Ok(()); }
+            LiveEvent::Other => return Ok(()),
+            _ => {}
+        }
+        self.settle_pass(false); self.last_legal = [false; ACTION_COUNT];
+        match ev {
+            LiveEvent::StartKyoku { bakaze, kyoku, honba, kyoutaku, oya, scores, dora_marker, tehais } => {
+                if scores.len() != 4 || tehais.len() != 4 || oya >= 4 { return Err("non-4p start_kyoku".to_owned()); }
+                let rw = match bakaze.as_str() { "E" => 0, "S" => 1, "W" => 2, "N" => 3, _ => 0 };
+                let d0 = parse_tile37(&dora_marker).ok_or("bad dora_marker")?;
+                let iw = *self.game_init_wind.get_or_insert_with(|| std::array::from_fn(|s| ((s + 4 - usize::from(oya)) % 4) as u8));
+                let mut st = WireState::new_round(rw * 4 + kyoku.saturating_sub(1), oya, honba, kyoutaku, [scores[0], scores[1], scores[2], scores[3]], d0, iw);
+                let (mut oya14, mut draw14) = (false, None);
+                for (seat, hs) in tehais.iter().enumerate() {
+                    let is_14 = seat == usize::from(oya) && hs.len() == 14;
+                    if !is_14 && hs.len() != 13 { return Err(format!("bad hand len {} for seat {seat}", hs.len())); }
+                    oya14 |= is_14;
+                    if seat == self.player_id {
+                        for ts in &hs[..if is_14 { 13 } else { hs.len() }] { st.add_tile(seat, parse_tile37(ts).ok_or("bad focal tehai")?); }
+                        if is_14 { draw14 = Some(parse_tile37(&hs[13]).ok_or("bad focal 14th")?); }
+                    }
+                }
+                if oya14 { if let Some(d) = draw14 { st.add_tile(self.player_id, d); st.last_draw = d as i8; } st.current_player = oya; st.live_wall = st.live_wall.saturating_sub(1); }
+                self.state = Some(st);
+            }
+            LiveEvent::Tsumo { actor, pai } => {
+                let st = self.state.as_mut().ok_or("tsumo before start_kyoku")?;
+                if actor >= 4 { return Err("bad tsumo actor".to_owned()); }
+                if actor == self.player_id { let t = parse_tile37(&pai).ok_or("bad focal tsumo")?; st.add_tile(actor, t); st.last_draw = t as i8; } else { st.last_draw = -1; }
+                st.current_player = actor as u8; st.forbidden_discards[actor] = 0; st.kan_declared = false; st.live_wall = st.live_wall.saturating_sub(1);
+                if st.river_len[actor] > 0 { st.is_first_turn = false; }
+                if !st.riichi_accepted[actor] { st.furiten_by_pass[actor] = false; }
+            }
+            LiveEvent::Reach { actor } => {
+                let st = self.state.as_mut().ok_or("reach before start_kyoku")?;
+                if actor >= 4 { return Err("bad reach actor".to_owned()); }
+                let pos = st.next_history_pos();
+                st.riichi_declared[actor] = true; st.riichi_declared_pos[actor] = pos; st.last_public_pos[actor] = pos;
+                if st.is_first_turn && !st.any_calls && st.river_len[actor] == 0 { st.double_riichi[actor] = true; }
+            }
+            LiveEvent::Dahai { actor, pai, tsumogiri } => {
+                let st = self.state.as_mut().ok_or("dahai before start_kyoku")?;
+                if actor >= 4 { return Err("bad dahai actor".to_owned()); }
+                let (t, was_rd) = (parse_tile37(&pai).ok_or("bad dahai pai")?, st.riichi_declared[actor]);
+                let actual_tg = if actor == self.player_id {
+                    let lg = draw_legal_mask(st, actor);
+                    let tg = (tsumogiri && lg[ACTION_TSUMOGIRI]) || (st.last_draw == t as i8 && !lg[usize::from(t)] && lg[ACTION_TSUMOGIRI]);
+                    if !st.remove_tile(actor, t) { return Err("focal dahai tile not in hand".to_owned()); }
+                    tg
+                } else { tsumogiri };
+                let (pos, rlen) = (st.next_history_pos(), st.river_len[actor]);
+                if rlen >= 32 { return Err("river overflow".to_owned()); }
+                st.rivers[actor][rlen] = RiverTile { tile37: t, history_pos: pos, tsumogiri: actual_tg, riichi: was_rd, gray: false };
+                st.river_len[actor] = rlen + 1; st.last_public_pos[actor] = pos; st.last_discard_pos[actor] = pos;
+                st.last_player = actor as i8; st.target_tile = t as i8; st.last_draw = -1;
+                st.is_after_kan = false; st.kan_declared = false; st.forbidden_discards[actor] = 0; st.ippatsu[actor] = false;
+                if actor == self.player_id {
+                    let w = waits_mask(&st.hand34[actor]);
+                    st.furiten_by_discard[actor] = w != 0 && st.rivers[actor][..st.river_len[actor]].iter().any(|r| (w & (1u64 << tile37_face(r.tile37))) != 0);
+                }
+                st.flush_pending_dora();
+                if actor != self.player_id {
+                    let rm = resp_legal_mask(st, self.player_id, actor, t, false);
+                    if is_agari_with(&st.hand34[self.player_id], Some(tile37_face(t))) && !rm[ACTION_RON] { st.furiten_by_pass[self.player_id] = true; }
+                    self.pending_resp = Some(PendingResp { discarder: actor, tile37: t, is_chankan: false, can_ron: rm[ACTION_RON] });
+                }
+            }
+            LiveEvent::Chi { actor, target, pai, consumed } => {
+                let st = self.state.as_mut().ok_or("chi before start_kyoku")?;
+                let ci = consume_call(st, actor, self.player_id, target, &pai, &consumed, 2)?;
+                let mut tri = [(tile37_face(ci.called), tile37_is_red(ci.called), true), (tile37_face(ci.cs[0]), tile37_is_red(ci.cs[0]), false), (tile37_face(ci.cs[1]), tile37_is_red(ci.cs[1]), false)];
+                tri.sort_unstable_by_key(|x| x.0);
+                let (mut faces, mut red, mut cslot) = ([0u8; 4], [false; 4], 0i8);
+                for (i, &(f, r, ic)) in tri.iter().enumerate() { faces[i] = f; red[i] = r; if ic { cslot = i as i8; } }
+                push_meld(st, actor, WireMeld { kind: KIND_CHI as u8, faces, red, count: 3, called_slot: cslot, source_abs: ci.src as u8, call_pos: ci.pos, called_exposure: ci.exp, called_drawn: ci.drawn }, false)?;
+                let (cf, a, b) = (usize::from(tile37_face(ci.called)), usize::from(tile37_face(ci.cs[0])), usize::from(tile37_face(ci.cs[1])));
+                let (lo, hi, mut forb) = (a.min(b), a.max(b), 1u64 << cf);
+                if lo == cf + 1 && hi == cf + 2 && cf % 9 <= 5 { forb |= 1u64 << (cf + 3); }
+                else if cf >= 3 && hi + 1 == cf && lo + 2 == cf && cf % 9 >= 3 { forb |= 1u64 << (cf - 3); }
+                st.forbidden_discards[actor] = forb;
+            }
+            LiveEvent::Pon { actor, target, pai, consumed } => {
+                let st = self.state.as_mut().ok_or("pon before start_kyoku")?;
+                let ci = consume_call(st, actor, self.player_id, target, &pai, &consumed, 2)?;
+                let (face, mut red) = (tile37_face(ci.called), [false; 4]);
+                if tile37_is_red(ci.called) { red[0] = true; } else if tile37_is_red(ci.cs[0]) || tile37_is_red(ci.cs[1]) { red[1] = true; }
+                push_meld(st, actor, WireMeld { kind: KIND_PON as u8, faces: [face, face, face, 0], red, count: 3, called_slot: 0, source_abs: ci.src as u8, call_pos: ci.pos, called_exposure: ci.exp, called_drawn: ci.drawn }, false)?;
+                st.pon_count[actor][usize::from(face)] += 1; st.forbidden_discards[actor] = 1u64 << face;
+            }
+            LiveEvent::Daiminkan { actor, target, pai, consumed } => {
+                let st = self.state.as_mut().ok_or("daiminkan before start_kyoku")?;
+                let ci = consume_call(st, actor, self.player_id, target, &pai, &consumed, 3)?;
+                let (face, mut red) = (tile37_face(ci.called), [false; 4]);
+                if tile37_is_red(ci.called) || ci.cs.iter().any(|&c| tile37_is_red(c)) { red[usize::from(!tile37_is_red(ci.called))] = true; }
+                push_meld(st, actor, WireMeld { kind: KIND_DAIMINKAN as u8, faces: [face; 4], red, count: 4, called_slot: 0, source_abs: ci.src as u8, call_pos: ci.pos, called_exposure: ci.exp, called_drawn: ci.drawn }, true)?;
+                st.flush_pending_dora(); st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
+            }
+            LiveEvent::Ankan { actor, consumed } => {
+                if actor >= 4 || consumed.len() != 4 { return Err("bad ankan".to_owned()); }
+                let face = tile37_face(parse_tile37(&consumed[0]).ok_or("bad ankan tile")?);
+                if self.state.as_ref().ok_or("ankan before start_kyoku")?.pon_count[actor][usize::from(face)] > 0 {
+                    let kt = if let Some(rt) = red_tile37_for_face(face) && self.state.as_ref().is_some_and(|s| actor == self.player_id && s.hand_with_red[actor][usize::from(rt)] > 0) { rt }
+                        else if consumed.iter().any(|s| parse_tile37(s).is_some_and(tile37_is_red)) { red_tile37_for_face(face).unwrap_or(face) } else { face };
+                    return self.apply_kakan(actor, kt);
+                }
+                let st = self.state.as_mut().ok_or("ankan before start_kyoku")?;
+                st.flush_pending_dora();
+                let mut any_red = false;
+                for s in &consumed { let t = parse_tile37(s).ok_or("bad ankan tile")?; any_red |= tile37_is_red(if actor == self.player_id { rem_flex5(st, actor, t).ok_or("ankan missing")? } else { t }); }
+                let pos = st.next_history_pos();
+                push_meld(st, actor, WireMeld { kind: KIND_ANKAN as u8, faces: [face; 4], red: [any_red, false, false, false], count: 4, called_slot: -1, source_abs: 4, call_pos: pos, called_exposure: 0, called_drawn: false }, true)?;
+            }
+            LiveEvent::Kakan { actor, pai } => { if actor >= 4 { return Err("bad kakan actor".to_owned()); } self.apply_kakan(actor, parse_tile37(&pai).ok_or("bad kakan pai")?)?; }
+            LiveEvent::Ryukyoku | LiveEvent::EndKyoku => { self.state = None; }
+            LiveEvent::EndGame => { self.state = None; self.game_init_wind = None; }
+            LiveEvent::Dora { .. } | LiveEvent::ReachAccepted { .. } | LiveEvent::Hora { .. } | LiveEvent::Other => {}
+        }
+        Ok(())
+    }
+    pub(crate) fn feed_events(&mut self, events_json: &str) -> Result<(), String> {
+        let t = events_json.trim();
+        if t.is_empty() { return Ok(()); }
+        if t.starts_with('[') { for ev in serde_json::from_str::<Vec<LiveEvent>>(t).map_err(|e| format!("mjai array: {e}"))? { self.apply_event(ev)?; } }
+        else { for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) { self.apply_event(serde_json::from_str(l).map_err(|e| format!("mjai line: {e}"))?)?; } }
+        Ok(())
+    }
+    pub(crate) fn encode_current(&mut self) -> Result<EncodedDecision, String> {
+        let (me, st) = (self.player_id, self.state.as_mut().ok_or("no active kyoku state to encode")?);
+        for s in (0..4).filter(|&s| s != me) { debug_assert_eq!(st.hand34[s], [0u8; TILE_FACES]); debug_assert_eq!(st.hand_with_red[s], [0u8; TILE_WITH_RED]); }
+        let legal = if let Some(pr) = self.pending_resp {
+            st.current_player = me as u8;
+            let mut rm = resp_legal_mask(st, me, pr.discarder, pr.tile37, pr.is_chankan);
+            if !pr.is_chankan && st.is_first_turn && !st.any_calls && st.river_len == [1, 1, 1, 1] {
+                let f0 = tile37_face(st.rivers[0][0].tile37);
+                if (27..31).contains(&f0) && (1..4).all(|p| tile37_face(st.rivers[p][0].tile37) == f0) { for (a, slot) in rm.iter_mut().enumerate() { if a != ACTION_RON { *slot = false; } } }
+            }
+            if rm[ACTION_RON] { for (a, slot) in rm.iter_mut().enumerate() { if a != ACTION_RON && a != ACTION_PASS { *slot = false; } } }
+            rm[ACTION_PASS] = true; rm
+        } else {
+            if usize::from(st.current_player) != me { return Err(format!("seat {me} != current {}", st.current_player)); }
+            draw_legal_mask(st, me)
+        };
+        let first = legal.iter().position(|&v| v).ok_or_else(|| format!("zero legal actions for seat {me}"))?;
+        let (mut tokens_bf16, mut act_i32) = ([0u16; TOKEN_ELEMS], Vec::with_capacity(24 * ACTION_WIDTH));
+        st.encode_tokens(me as u8, &legal, &mut tokens_bf16);
+        let (lcnt, _, _) = st.encode_actions(me as u8, &legal, first, &mut act_i32).ok_or("encode_actions failed")?;
+        self.last_legal = legal;
+        Ok(EncodedDecision { tokens_bf16, actions_i8: act_i32.iter().map(|&v| v as i8).collect(), legal_count: lcnt as u8, action_ids: (0..lcnt).map(|r| act_i32[r * ACTION_WIDTH] as u8).collect() })
+    }
+    pub(crate) fn action_to_mjai_json(&mut self, action_id: u8) -> Result<String, String> {
+        let act = usize::from(action_id);
+        if act >= ACTION_COUNT || !self.last_legal[act] { return Err(format!("illegal action_id {action_id} for seat {}", self.player_id)); }
+        let (me, st) = (self.player_id, self.state.as_mut().ok_or("no active kyoku state")?);
+        let hand = &st.hand_with_red[me];
+        match act {
+            ACTION_PASS => { if self.last_legal[ACTION_RON] { st.furiten_by_pass[me] = true; if let Some(pr) = self.pending_resp.as_mut() { pr.can_ron = false; } } Ok(r#"{"type":"none"}"#.to_owned()) }
+            ACTION_KYUUSHU => Ok(r#"{"type":"ryukyoku"}"#.to_owned()),
+            ACTION_RIICHI => Ok(format!(r#"{{"type":"reach","actor":{me}}}"#)),
+            ACTION_TSUMO => Ok(format!(r#"{{"type":"hora","actor":{me},"target":{me},"pai":"{}"}}"#, t37_str(u8::try_from(st.last_draw).map_err(|_| "no draw")?)?)),
+            ACTION_RON => Ok(format!(r#"{{"type":"hora","actor":{me},"target":{},"pai":"{}"}}"#, u8::try_from(st.last_player).map_err(|_| "no disc")?, t37_str(u8::try_from(st.target_tile).map_err(|_| "no tgt")?)?)),
+            ACTION_TSUMOGIRI => Ok(format!(r#"{{"type":"dahai","actor":{me},"pai":"{}","tsumogiri":true}}"#, t37_str(u8::try_from(st.last_draw).map_err(|_| "no draw")?)?)),
+            0..TILE_WITH_RED => Ok(format!(r#"{{"type":"dahai","actor":{me},"pai":"{}","tsumogiri":false}}"#, t37_str(act as u8)?)),
+            TILE_WITH_RED..ACTION_TSUMOGIRI => {
+                let (face, red_opt) = ((act - TILE_WITH_RED) as u8, red_tile37_for_face((act - TILE_WITH_RED) as u8));
+                let blk = t37_str(face)?;
+                if st.pon_count[me][usize::from(face)] > 0 {
+                    let pt = match red_opt { Some(rt) if hand[usize::from(rt)] > 0 && hand[usize::from(face)] == 0 => rt, _ => face };
+                    let pred = st.melds[me][..st.meld_len[me]].iter().find(|m| m.kind == KIND_PON as u8 && m.faces[0] == face).is_some_and(|m| m.red[0] || m.red[1] || m.red[2]);
+                    let c0 = if pred && let Some(rt) = red_opt { t37_str(rt)? } else { blk };
+                    Ok(format!(r#"{{"type":"kakan","actor":{me},"pai":"{}","consumed":["{c0}","{blk}","{blk}"]}}"#, t37_str(pt)?))
+                } else {
+                    let c0 = if let Some(rt) = red_opt && hand[usize::from(rt)] > 0 { t37_str(rt)? } else { blk };
+                    Ok(format!(r#"{{"type":"ankan","actor":{me},"consumed":["{c0}","{blk}","{blk}","{blk}"]}}"#))
+                }
+            }
+            ACTION_PON | ACTION_PON_RED | ACTION_OPEN_KAN | ACTION_CHI_L..=ACTION_CHI_R_RED => {
+                let (tgt, tu) = (u8::try_from(st.last_player).map_err(|_| "no disc")?, u8::try_from(st.target_tile).map_err(|_| "no tgt")?);
+                let (pai, tf) = (t37_str(tu)?, tile37_face(tu));
+                let blk = t37_str(tf)?;
+                if act == ACTION_PON || act == ACTION_PON_RED {
+                    let c0 = if act == ACTION_PON_RED { t37_str(red_tile37_for_face(tf).ok_or("pon_red non-five")?)? } else { blk };
+                    Ok(format!(r#"{{"type":"pon","actor":{me},"target":{tgt},"pai":"{pai}","consumed":["{c0}","{blk}"]}}"#))
+                } else if act == ACTION_OPEN_KAN {
+                    let c0 = if let Some(rt) = red_tile37_for_face(tf) && hand[usize::from(rt)] > 0 { t37_str(rt)? } else { blk };
+                    Ok(format!(r#"{{"type":"daiminkan","actor":{me},"target":{tgt},"pai":"{pai}","consumed":["{c0}","{blk}","{blk}"]}}"#))
+                } else {
+                    let s = act - ACTION_CHI_L;
+                    let pick = |f: u8| -> Result<&'static str, String> { if CHI_RED[s] && let Some(rt) = red_tile37_for_face(f) && hand[usize::from(rt)] > 0 { return t37_str(rt); } t37_str(f) };
+                    Ok(format!(r#"{{"type":"chi","actor":{me},"target":{tgt},"pai":"{pai}","consumed":["{}","{}"]}}"#, pick((tf as i8 + CHI_OFF0[s]) as u8)?, pick((tf as i8 + CHI_OFF1[s]) as u8)?))
+                }
+            }
+            _ => Err(format!("unsupported action_id {action_id}")),
+        }
+    }
+}
+
+pub struct H3MjaiSession { slots: Vec<Option<LiveGame>> }
+impl H3MjaiSession {
+    pub(crate) fn new() -> Self { Self { slots: Vec::new() } }
+    pub(crate) fn reset_game(&mut self, slot: usize, pid: u8) -> Result<(), String> {
+        if slot >= self.slots.len() { self.slots.resize_with(slot + 1, || None); }
+        self.slots[slot] = Some(LiveGame::new(pid)?); Ok(())
+    }
+    pub(crate) fn encode(&mut self, slot: usize, evs: &str) -> Result<EncodedDecision, String> {
+        let g = self.slots.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| format!("slot {slot} uninitialized"))?;
+        g.feed_events(evs)?; g.encode_current()
+    }
+    pub(crate) fn format_action(&mut self, slot: usize, act: u8) -> Result<String, String> {
+        self.slots.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| format!("slot {slot} uninitialized"))?.action_to_mjai_json(act)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompress::read_mjai_file;
+    use crate::replay::replay_mjai_jsonl;
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn mask_ev(ev: &Value, seat: usize) -> Value {
+        let mut out = ev.clone();
+        if let Some(obj) = out.as_object_mut() {
+            match obj.get("type").and_then(Value::as_str) {
+                Some("start_kyoku") => if let Some(arr) = obj.get_mut("tehais").and_then(Value::as_array_mut) {
+                    for (_, h) in arr.iter_mut().enumerate().filter(|(p, _)| *p != seat) { if let Some(ts) = h.as_array_mut() { for t in ts { *t = Value::String("?".to_owned()); } } }
+                },
+                Some("tsumo") if obj.get("actor").and_then(Value::as_u64) != Some(seat as u64) => { obj.insert("pai".to_owned(), Value::String("?".to_owned())); }
+                _ => {}
+            }
+        }
+        out
+    }
+    fn check_replay_equiv(raw: &[u8]) -> usize {
+        let ref_g = replay_mjai_jsonl(raw).expect("ref replay ok");
+        let vals: Vec<Value> = std::str::from_utf8(raw).unwrap().lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+        let mut sess = H3MjaiSession::new();
+        for s in 0..4usize { sess.reset_game(s, s as u8).unwrap(); }
+        let (mut di, mut ao, mut idx) = (0usize, 0usize, 0usize);
+        let verify_one = |sess: &mut H3MjaiSession, di: &mut usize, ao: &mut usize| {
+            let (seat, lc) = (usize::from(ref_g.seats[*di]), usize::from(ref_g.legal[*di]));
+            let enc = sess.encode(seat, "").expect("live encode");
+            assert_eq!((usize::from(enc.legal_count), &enc.tokens_bf16[..]), (lc, &ref_g.tokens_bf16[*di * TOKEN_ELEMS..(*di + 1) * TOKEN_ELEMS]));
+            assert_eq!(enc.actions_i8, ref_g.actions_i32[*ao * ACTION_WIDTH..(*ao + lc) * ACTION_WIDTH].iter().map(|&v| v as i8).collect::<Vec<_>>());
+            let json = sess.format_action(seat, enc.action_ids[usize::from(ref_g.chosen_index[*di])]).expect("fmt");
+            assert!(serde_json::from_str::<Value>(&json).is_ok(), "bad json {json}");
+            *ao += lc; *di += 1;
+        };
+        while idx < vals.len() {
+            let ty = vals[idx].get("type").and_then(Value::as_str).unwrap_or("");
+            let is_draw = matches!(ty, "reach" | "dahai" | "ankan" | "kakan")
+                || (ty == "hora" && vals[idx].get("actor") == vals[idx].get("target"))
+                || (ty == "ryukyoku" && di < ref_g.legal.len() && usize::from(ref_g.chosen_index[di]) < usize::from(ref_g.legal[di]) && ref_g.actions_i32[(ao + usize::from(ref_g.chosen_index[di])) * ACTION_WIDTH] == ACTION_KYUUSHU as i32);
+            if is_draw && di < ref_g.legal.len() { verify_one(&mut sess, &mut di, &mut ao); }
+            let mut end = idx + 1;
+            if ty == "dahai" { while end < vals.len() && vals[end].get("type").and_then(Value::as_str) == Some("dora") { end += 1; } }
+            for ev in vals.iter().take(end).skip(idx) { for (s, slot) in sess.slots.iter_mut().enumerate().take(4) { slot.as_mut().unwrap().feed_events(&mask_ev(ev, s).to_string()).unwrap(); } }
+            if ty == "dahai" || ty == "kakan" {
+                while di < ref_g.legal.len() && (0..usize::from(ref_g.legal[di])).any(|r| ref_g.actions_i32[(ao + r) * ACTION_WIDTH] == ACTION_PASS as i32) { verify_one(&mut sess, &mut di, &mut ao); }
+            }
+            idx = end;
+        }
+        assert_eq!(di, ref_g.legal.len()); di
+    }
+    #[test]
+    fn live_session_zero_leakage_reactions_and_replay_parity() {
+        let mjai = concat!(
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyoutaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"E","tehais":[["1m","2m","3m","4m","5mr","6m","1s","2s","3s","7s","8s","4p","P"],["P","P","P","4p","4p","4p","1p","2p","3p","7m","8m","9m","F"],["1m","2m","3m","7m","8m","9m","1p","2p","3p","7p","8p","9p","E"],["4m","5m","6m","7m","8m","9m","4s","5sr","6s","7s","8s","9s","S"]]}"#, "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"9p"}"#, "\n", r#"{"type":"dahai","actor":0,"pai":"P","tsumogiri":false}"#, "\n", r#"{"type":"pon","actor":1,"target":0,"pai":"P","consumed":["P","P"]}"#, "\n", r#"{"type":"dahai","actor":1,"pai":"F","tsumogiri":false}"#, "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"N"}"#, "\n", r#"{"type":"dahai","actor":2,"pai":"N","tsumogiri":true}"#, "\n", r#"{"type":"tsumo","actor":3,"pai":"N"}"#, "\n", r#"{"type":"dahai","actor":3,"pai":"N","tsumogiri":true}"#, "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"W"}"#, "\n", r#"{"type":"dahai","actor":0,"pai":"4p","tsumogiri":false}"#, "\n", r#"{"type":"kan","actor":1,"target":0,"pai":"4p","consumed":["4p","4p","4p"]}"#, "\n", r#"{"type":"tsumo","actor":1,"pai":"5s"}"#, "\n",
+            r#"{"type":"kakan","actor":1,"pai":"P","consumed":["P","P","P"]}"#, "\n", r#"{"type":"dora","dora_marker":"8s"}"#, "\n", r#"{"type":"tsumo","actor":1,"pai":"5m"}"#, "\n", r#"{"type":"dora","dora_marker":"6p"}"#, "\n", r#"{"type":"dahai","actor":1,"pai":"5m","tsumogiri":true}"#, "\n", r#"{"type":"ryukyoku","reason":"fanpai"}"#, "\n", r#"{"type":"end_kyoku"}"#, "\n", r#"{"type":"end_game"}"#, "\n"
+        );
+        assert!(check_replay_equiv(mjai.as_bytes()) >= 8, "synthetic replay >= 8 decisions");
+        let (mut sm, mut sr) = (H3MjaiSession::new(), H3MjaiSession::new());
+        sm.reset_game(0, 1).unwrap(); sr.reset_game(0, 1).unwrap();
+        let raw_ev = r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"1m","tehais":[["1m","1m","1m","2m","3m","4m","5m","6m","7m","8m","9m","E","S"],["4m","5mr","5m","5m","6m","2p","3p","4p","7s","8s","9s","P","P"],["1p","2p","3p","4p","5p","6p","7p","8p","9p","1s","2s","3s","W"],["1s","2s","3s","4s","5s","6s","7s","8s","9s","E","S","W","N"]]},{"type":"tsumo","actor":0,"pai":"5m"},{"type":"dahai","actor":0,"pai":"5m","tsumogiri":true}]"#;
+        let arr: Vec<Value> = serde_json::from_str(raw_ev).unwrap();
+        let m_ev = serde_json::to_string(&arr.iter().map(|v| mask_ev(v, 1)).collect::<Vec<_>>()).unwrap();
+        let (e1, e2) = (sm.encode(0, &m_ev).unwrap(), sr.encode(0, raw_ev).unwrap());
+        assert_eq!((e1.tokens_bf16, e1.actions_i8), (e2.tokens_bf16, e2.actions_i8));
+        assert_eq!(sm.format_action(0, ACTION_PON_RED as u8).unwrap(), r#"{"type":"pon","actor":1,"target":0,"pai":"5m","consumed":["5mr","5m"]}"#);
+        assert_eq!(sm.format_action(0, ACTION_OPEN_KAN as u8).unwrap(), r#"{"type":"daiminkan","actor":1,"target":0,"pai":"5m","consumed":["5mr","5m","5m"]}"#);
+        assert_eq!(sm.format_action(0, ACTION_CHI_M as u8).unwrap(), r#"{"type":"chi","actor":1,"target":0,"pai":"5m","consumed":["4m","6m"]}"#);
+        assert_eq!(sm.format_action(0, ACTION_PASS as u8).unwrap(), r#"{"type":"none"}"#);
+        assert!(sm.format_action(0, ACTION_RIICHI as u8).is_err(), "illegal action must error");
+        sm.reset_game(1, 0).unwrap();
+        sm.encode(1, r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"1m","tehais":[["1m","2m","3m","5mr","5m","5m","1p","2p","3p","7s","8s","9s","E"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},{"type":"tsumo","actor":0,"pai":"5m"}]"#).unwrap();
+        assert_eq!(sm.format_action(1, (TILE_WITH_RED + 4) as u8).unwrap(), r#"{"type":"ankan","actor":0,"consumed":["5mr","5m","5m","5m"]}"#);
+        assert_eq!(sm.format_action(1, ACTION_RIICHI as u8).unwrap(), r#"{"type":"reach","actor":0}"#);
+        sm.encode(1, r#"[{"type":"reach","actor":0}]"#).unwrap();
+        assert_eq!(sm.format_action(1, ACTION_TSUMOGIRI as u8).unwrap(), r#"{"type":"dahai","actor":0,"pai":"5m","tsumogiri":true}"#);
+        sm.reset_game(2, 0).unwrap();
+        sm.encode(2, r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"1m","tehais":[["1m","9m","1p","9p","1s","9s","E","S","W","N","2m","3m","4m"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},{"type":"tsumo","actor":0,"pai":"P"}]"#).unwrap();
+        assert_eq!(sm.format_action(2, ACTION_KYUUSHU as u8).unwrap(), r#"{"type":"ryukyoku"}"#);
+        let houou = Path::new("/mnt/samsung_nvme/samsung/mahjong_dataset/tenhou-houou-2025");
+        if houou.is_dir() {
+            let mut n_ok = 0usize;
+            for ent in std::fs::read_dir(houou).unwrap().flatten() {
+                let p = ent.path();
+                if !p.to_str().is_some_and(|s| s.ends_with(".mjai.json.zst")) { continue; }
+                let raw = read_mjai_file(&p).unwrap();
+                if replay_mjai_jsonl(&raw).is_ok() { assert!(check_replay_equiv(&raw) > 50, "real Houou parity"); n_ok += 1; if n_ok >= 4 { break; } }
+            }
+            assert!(n_ok >= 1, "expected >= 1 real Houou game tested");
+        }
+    }
+}

@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "cli_common.hpp"
+#include "hydra3/build_info.hpp"
 
 int main(int argc, char** argv) {
     try {
@@ -31,6 +32,13 @@ int main(int argc, char** argv) {
         }
         if (cmd == "bench") {
             return hydra3::cli::cmd_bench(args);
+        }
+        if (cmd == "mjai-serve") {
+            return hydra3::cli::cmd_mjai_serve(args);
+        }
+        if (cmd == "version" || cmd == "--version") {
+            std::println("{}", hydra3::format_build_info_json());
+            return 0;
         }
         std::println(stderr, "Unknown command: {}", args[0]);
         hydra3::cli::print_usage();

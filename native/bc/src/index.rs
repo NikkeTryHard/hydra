@@ -7,7 +7,72 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
-const MANIFEST_HEADER: &str = "#hydra3.mjai.manifest.v1";
+const MANIFEST_HEADER_V1: &str = "#hydra3.mjai.manifest.v1";
+const MANIFEST_HEADER_V2: &str = "#hydra3.mjai.manifest.v2";
+const FILTER_SIG_PREFIX: &str = "# filter_sig=";
+
+fn fnv1a64_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn splitmix64_finalize(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn normalize_dir_list(dirs: Option<&[String]>) -> Vec<String> {
+    let Some(items) = dirs else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Deterministic, order-independent filter signature for manifest v2 cache validation.
+pub(crate) fn compute_filter_sig(
+    allow_dirs: Option<&[String]>,
+    val_dirs: Option<&[String]>,
+    tenhou_00a9_only: bool,
+    seed: u64,
+    val_games: usize,
+) -> String {
+    let allow = normalize_dir_list(allow_dirs);
+    let val = normalize_dir_list(val_dirs);
+    let evd = if val.is_empty() { "evd0" } else { "evd1" };
+
+    let mut payload = Vec::with_capacity(128);
+    payload.extend_from_slice(b"h3m2\0");
+    payload.extend_from_slice(&(allow.len() as u64).to_le_bytes());
+    for s in &allow {
+        payload.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        payload.extend_from_slice(s.as_bytes());
+    }
+    payload.push(0xFF);
+    payload.extend_from_slice(&(val.len() as u64).to_le_bytes());
+    for s in &val {
+        payload.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        payload.extend_from_slice(s.as_bytes());
+    }
+    payload.push(u8::from(tenhou_00a9_only));
+    payload.extend_from_slice(&seed.to_le_bytes());
+    payload.extend_from_slice(&(val_games as u64).to_le_bytes());
+
+    let h1 = splitmix64_finalize(fnv1a64_mix(0xCBF2_9CE4_8422_2325, &payload));
+    let h2 = splitmix64_finalize(fnv1a64_mix(0xAF63_DC4C_8601_EC8C, &payload));
+    format!("{evd}-{h1:016x}{h2:016x}")
+}
 
 pub(crate) struct CorpusManifest {
     pub train_paths: Vec<String>,
@@ -15,16 +80,25 @@ pub(crate) struct CorpusManifest {
     pub total_files: usize,
     pub skipped_non_mjai: usize,
     pub dupes_dropped: usize,
+    pub explicit_val_dirs: bool,
+    pub filter_sig: Option<String>,
 }
 
 impl CorpusManifest {
     /// Losslessly re-split the seed-shuffled pool (`val_paths ++ train_paths`) at `val_games`.
     ///
-    /// Because `build_manifest_filtered` splits `val_paths` from the head of the shuffled unique pool
-    /// without altering the permutation, concatenating `val_paths` and `train_paths` recovers
-    /// the exact pool and guarantees zero orphaned games when a cached manifest is reused with
-    /// a different `val_games` value.
+    /// Never merges an explicit `val_dirs` holdout (or an existing non-empty val split when
+    /// `val_games == 0`) back into `train_paths`.
     pub(crate) fn resplit(&mut self, val_games: usize) {
+        if self.explicit_val_dirs {
+            if val_games > 0 && self.val_paths.len() > val_games {
+                self.val_paths.truncate(val_games);
+            }
+            return;
+        }
+        if val_games == 0 && !self.val_paths.is_empty() {
+            return;
+        }
         let total = self.val_paths.len() + self.train_paths.len();
         if total == 0 {
             return;
@@ -268,6 +342,7 @@ pub(crate) fn build_manifest_filtered(
 
     let has_val_dirs = val_dirs.is_some_and(|v| !v.is_empty());
     let has_allow_dirs = allow_dirs.is_some_and(|v| !v.is_empty());
+    let filter_sig = compute_filter_sig(allow_dirs, val_dirs, tenhou_00a9_only, seed, val_games);
 
     let mut seen: FxHashSet<String> = FxHashSet::default();
     if has_val_dirs {
@@ -307,6 +382,8 @@ pub(crate) fn build_manifest_filtered(
             total_files: vt + tt,
             skipped_non_mjai: vs + ts,
             dupes_dropped: vd + td,
+            explicit_val_dirs: true,
+            filter_sig: Some(filter_sig),
         });
     }
 
@@ -339,6 +416,8 @@ pub(crate) fn build_manifest_filtered(
         total_files,
         skipped_non_mjai,
         dupes_dropped,
+        explicit_val_dirs: false,
+        filter_sig: Some(filter_sig),
     })
 }
 
@@ -356,7 +435,7 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
         let mut w = BufWriter::with_capacity(1 << 20, file);
         writeln!(
             w,
-            "{MANIFEST_HEADER} {} {} {} {} {}",
+            "{MANIFEST_HEADER_V2} {} {} {} {} {}",
             manifest.total_files,
             manifest.skipped_non_mjai,
             manifest.dupes_dropped,
@@ -364,6 +443,13 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
             manifest.train_paths.len()
         )
         .map_err(|e| format!("write header failed: {e}"))?;
+        let sig = manifest.filter_sig.as_deref().unwrap_or(if manifest.explicit_val_dirs {
+            "evd1-legacy"
+        } else {
+            "evd0-legacy"
+        });
+        writeln!(w, "{FILTER_SIG_PREFIX}{sig}")
+            .map_err(|e| format!("write filter_sig header failed: {e}"))?;
         for p in &manifest.val_paths {
             writeln!(w, "{p}").map_err(|e| format!("write val path failed: {e}"))?;
         }
@@ -376,7 +462,10 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
     Ok(())
 }
 
-pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
+pub(crate) fn load_manifest_checked(
+    path: &Path,
+    expected_filter_sig: Option<&str>,
+) -> Result<CorpusManifest, String> {
     let file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut header = String::new();
@@ -384,9 +473,10 @@ pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
         .read_line(&mut header)
         .map_err(|e| format!("read header failed: {e}"))?;
     let parts: Vec<&str> = header.split_whitespace().collect();
-    if parts.len() != 6 || parts[0] != MANIFEST_HEADER {
+    if parts.len() != 6 || (parts[0] != MANIFEST_HEADER_V1 && parts[0] != MANIFEST_HEADER_V2) {
         return Err(format!("invalid manifest header in {}", path.display()));
     }
+    let is_v2 = parts[0] == MANIFEST_HEADER_V2;
     let parse_usize = |s: &str| -> Result<usize, String> {
         s.parse::<usize>()
             .map_err(|e| format!("invalid manifest count {s:?}: {e}"))
@@ -397,19 +487,68 @@ pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
     let val_len = parse_usize(parts[4])?;
     let train_len = parse_usize(parts[5])?;
 
+    let mut filter_sig: Option<String> = None;
+    let mut first_path_line: Option<String> = None;
+    if is_v2 {
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("read v2 metadata line failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            while line.ends_with('\n') || line.ends_with('\r') {
+                line.pop();
+            }
+            if let Some(rest) = line.strip_prefix(FILTER_SIG_PREFIX) {
+                filter_sig = Some(rest.trim().to_owned());
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            first_path_line = Some(line);
+            break;
+        }
+        if let Some(expected) = expected_filter_sig {
+            match filter_sig.as_deref() {
+                Some(actual) if actual == expected => {}
+                Some(actual) => {
+                    return Err(format!(
+                        "manifest filter_sig mismatch in {}: manifest has '{actual}', requested '{expected}'",
+                        path.display()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "manifest v2 {} is missing required '# filter_sig=' metadata header",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let explicit_val_dirs = filter_sig.as_deref().is_some_and(|s| s.starts_with("evd1-"));
     let mut val_paths = Vec::with_capacity(val_len);
     let mut train_paths = Vec::with_capacity(train_len);
     for idx in 0..(val_len + train_len) {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read manifest line {idx} failed: {e}"))?;
-        if n == 0 {
-            return Err(format!("truncated manifest at entry {idx}"));
-        }
-        while line.ends_with('\n') || line.ends_with('\r') {
-            line.pop();
-        }
+        let line = if let Some(cached) = first_path_line.take() {
+            cached
+        } else {
+            let mut buf = String::new();
+            let n = reader
+                .read_line(&mut buf)
+                .map_err(|e| format!("read manifest line {idx} failed: {e}"))?;
+            if n == 0 {
+                return Err(format!("truncated manifest at entry {idx}"));
+            }
+            while buf.ends_with('\n') || buf.ends_with('\r') {
+                buf.pop();
+            }
+            buf
+        };
         if idx < val_len {
             val_paths.push(line);
         } else {
@@ -422,7 +561,14 @@ pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
         total_files,
         skipped_non_mjai,
         dupes_dropped,
+        explicit_val_dirs,
+        filter_sig,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn load_manifest(path: &Path) -> Result<CorpusManifest, String> {
+    load_manifest_checked(path, None)
 }
 
 #[cfg(test)]
@@ -474,6 +620,73 @@ mod tests {
             assert!(sym_m.train_paths[0].contains("gm-00a9-0000-dddddddd"));
             let _ = fs::remove_dir_all(&sym_src);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_v2_roundtrip_filter_mismatch_and_zero_val_leak() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_manifest_v2_unit");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tenhou-houou-2024")).unwrap();
+        fs::create_dir_all(base.join("tenhou-houou-2026")).unwrap();
+        File::create(base.join("tenhou-houou-2024/2024010100gm-00a9-0000-11111111.mjai.json.zst"))
+            .unwrap();
+        File::create(base.join("tenhou-houou-2026/2026010100gm-00a9-0000-22222222.mjai.json.zst"))
+            .unwrap();
+
+        let allow = vec!["tenhou-houou-2024".to_owned()];
+        let val = vec!["tenhou-houou-2026".to_owned()];
+        let m = build_manifest_filtered(&base, 42, 0, Some(&allow), Some(&val), true).unwrap();
+        assert!(m.explicit_val_dirs);
+        let sig = m.filter_sig.clone().expect("v2 filter_sig present");
+        assert!(sig.starts_with("evd1-"));
+
+        let man_path = base.join("corpus.manifest");
+        save_manifest(&man_path, &m).unwrap();
+        let raw = fs::read_to_string(&man_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert!(lines[0].starts_with("#hydra3.mjai.manifest.v2 "));
+        assert_eq!(lines[1], format!("# filter_sig={sig}"));
+
+        // Matching signature loads cleanly and resplit(0) never leaks 2026 into train.
+        let mut loaded = load_manifest_checked(&man_path, Some(&sig)).unwrap();
+        assert!(loaded.explicit_val_dirs);
+        loaded.resplit(0);
+        assert_eq!(loaded.val_paths.len(), 1);
+        assert_eq!(loaded.train_paths.len(), 1);
+        assert!(loaded.train_paths.iter().all(|p| !p.contains("tenhou-houou-2026")));
+        assert!(loaded.val_paths.iter().all(|p| p.contains("tenhou-houou-2026")));
+
+        // Mismatched filter args MUST fail explicitly.
+        let wrong_seed_sig = compute_filter_sig(Some(&allow), Some(&val), true, 99, 0);
+        let err = load_manifest_checked(&man_path, Some(&wrong_seed_sig))
+            .err()
+            .expect("wrong seed must be rejected");
+        assert!(err.contains("filter_sig mismatch"));
+
+        let wrong_val_sig = compute_filter_sig(Some(&allow), None, true, 42, 0);
+        assert!(load_manifest_checked(&man_path, Some(&wrong_val_sig)).is_err());
+
+        let wrong_00a9_sig = compute_filter_sig(Some(&allow), Some(&val), false, 42, 0);
+        assert!(load_manifest_checked(&man_path, Some(&wrong_00a9_sig)).is_err());
+
+        // Legacy v1 manifest stays readable and resplit(0) never merges its val into train.
+        let v1_path = base.join("legacy_v1.manifest");
+        fs::write(
+            &v1_path,
+            "#hydra3.mjai.manifest.v1 2 0 0 1 1\n/data/tenhou-houou-2026/a.mjai.json\n/data/tenhou-houou-2024/b.mjai.json\n",
+        )
+        .unwrap();
+        let mut v1 = load_manifest(&v1_path).unwrap();
+        v1.resplit(0);
+        assert_eq!(v1.val_paths.len(), 1);
+        assert_eq!(v1.train_paths.len(), 1);
+        assert!(v1.train_paths.iter().all(|p| !p.contains("2026")));
 
         let _ = fs::remove_dir_all(&base);
     }

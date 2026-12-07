@@ -4,8 +4,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "hydra3/config.hpp"
 #include "hydra3/model.hpp"
@@ -29,6 +31,16 @@ struct CheckpointMeta {
     bool has_ppo_best_eval_pt10 = false;
     double ppo_best_eval_pt10 = -1e30;
     std::string bc_state_json;
+    std::string provenance_json;
+    std::string lineage_json;
+    std::string run_id;
+    std::uint32_t phase_idx = 0U;
+    std::string parent_ckpt_path;
+    std::string parent_ckpt_sha256;
+    std::string anchor_ckpt_sha256;
+    std::string cli_argv_json;
+    std::string arch_version = "v7";
+    std::string precision = "fp32";
 };
 
 struct BcStateJson {
@@ -41,6 +53,27 @@ struct BcStateJson {
 
 [[nodiscard]] BcStateJson parse_bc_state_json(std::string_view json);
 [[nodiscard]] std::string format_bc_state_json(const BcStateJson& state);
+
+// Pure host metadata helpers (zero CUDA API calls; safe for CPU ASan targets).
+[[nodiscard]] std::map<std::string, std::string> build_checkpoint_metadata_map(
+    const ModelConfig& cfg,
+    std::size_t total_numel,
+    bool save_opt,
+    std::uint32_t step,
+    const CheckpointMeta& meta
+);
+
+[[nodiscard]] CheckpointMeta parse_checkpoint_metadata_map(
+    const std::map<std::string, std::string>& md,
+    const std::filesystem::path& path_for_err = {}
+);
+
+[[nodiscard]] std::string append_resume_lineage_json(
+    std::string_view prev_lineage_json,
+    std::uint32_t phase_idx,
+    std::uint64_t updates,
+    std::string_view parent_sha256
+);
 
 // Seeded initialization that matches PyTorch's distributions: Kaiming uniform for
 // Linear weights and biases, standard normal for embeddings, zeros for the null
