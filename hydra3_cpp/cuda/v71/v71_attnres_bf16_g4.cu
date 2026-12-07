@@ -143,7 +143,8 @@ __device__ __forceinline__ float4 f4_post_dx(float4 d, float4 g, float4 x, float
 // Fused 1-Pass Online-Softmax BF16 FlashAttnRes + RMSNorm Forward (FP32 accumulation).
 __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel(
     SublayerAttnResConfig cfg,
-    AttnResRmsNormBf16G4FwdViews v
+    AttnResRmsNormBf16G4FwdViews v,
+    int l2_pin
 ) {
     alignas(16) __shared__ float s_q[kFastWidth], s_g[kFastWidth];
     __shared__ float s_score[4][kMaxSources], s_rstd[4][kMaxSources], s_wgt[4][kMaxSources];
@@ -171,7 +172,7 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
         for (int k = 0; k < cfg.num_sources; ++k) {
             const bool hn = (k + 1 < cfg.num_sources);
             const auto* vpn = v.v_bank_bf16 + bank_off(hn ? k + 1 : k, row, r, w);
-            const U4x2 vn = ld_u4_sel(vpn, lane, w8, k + 1 >= kL2Pin, hn);
+            const U4x2 vn = ld_u4_sel(vpn, lane, w8, k + 1 >= l2_pin, hn);
             float sq_k = 0.0F, qd_k = 0.0F;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -296,13 +297,14 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
     SublayerAttnResConfig cfg,
     AttnResPullPostNormBf16G4BwdViews v,
     int total_q,
-    int smem_w
+    int smem_w,
+    int l2_pin
 ) {
     extern __shared__ float s_dq[];
     alignas(16) __shared__ float s_dg[kFast4 ? 4 : 1][kFastWidth];
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31, r = cfg.rows,
               w = cfg.width, src_k = v.src_index, q0 = (src_k > 0) ? src_k : 1,
-              n_cons = total_q - src_k, pin_q = total_q - kL2Pin, dg_w = min(w, kFastWidth);
+              n_cons = total_q - src_k, pin_q = total_q - l2_pin, dg_w = min(w, kFastWidth);
     const bool do_dq = !kWriteCoeff && v.dq_bank, dq_sm = do_dq && (smem_w > 0),
                do_dg = v.dgamma_post, dx = v.dx_f32_out || v.dx_bf16_out, post = do_dg || dx;
     for (int i = tid; !kWriteCoeff && dq_sm && i < n_cons * smem_w; i += 128) {
@@ -543,6 +545,20 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
     }
 }
 
+[[nodiscard]] int select_l2_pin_slices(int rows, int width) noexcept {
+    constexpr std::size_t kLargeL2Bytes = std::size_t{96U} * 1024U * 1024U;
+    const std::size_t l2_bytes = query_cur_l2_bytes();
+    if (l2_bytes >= kLargeL2Bytes) {
+        return kL2Pin;
+    }
+    const std::size_t slice_bytes = uz(rows) * uz(width) * sizeof(__nv_bfloat16);
+    if (slice_bytes == 0U || l2_bytes == 0U) {
+        return 1;
+    }
+    const std::size_t budget = (l2_bytes * 85U) / 100U;
+    return static_cast<int>(std::clamp<std::size_t>(budget / slice_bytes, 1U, uz(kL2Pin)));
+}
+
 }  // namespace
 
 void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
@@ -556,8 +572,9 @@ void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
     if (cfg.num_sources > kMaxSources || v.v_bank_bf16 == nullptr) {
         throw std::invalid_argument("attnres_rms_fwd_g4");
     }
+    const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + 3) / 4);
-    v71_attnres_rmsnorm_fwd_bf16_g4_kernel<<<blocks, 128U, 0U, s>>>(cfg, v);
+    v71_attnres_rmsnorm_fwd_bf16_g4_kernel<<<blocks, 128U, 0U, s>>>(cfg, v, l2_pin);
 }
 
 void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
@@ -594,7 +611,8 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
         const int sbi = static_cast<int>(sb);
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sbi);
     }
-    fn<<<static_cast<unsigned int>(nb), 128U, sb, s>>>(cfg, v, nq, sw);
+    const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
+    fn<<<static_cast<unsigned int>(nb), 128U, sb, s>>>(cfg, v, nq, sw, l2_pin);
 }
 
 }  // namespace hydra3::v71::kernels

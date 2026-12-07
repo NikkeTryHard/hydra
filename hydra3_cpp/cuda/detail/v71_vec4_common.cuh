@@ -24,6 +24,25 @@ namespace hydra3::v71::kernels::detail {
     return cached_sm;
 }
 
+[[nodiscard]] inline std::size_t query_cur_l2_bytes() noexcept {
+    static thread_local int cached_dev = -1;
+    static thread_local std::size_t cached_l2 = 0U;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return 0U;
+    }
+    if (dev != cached_dev) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0) {
+            cached_l2 = static_cast<std::size_t>(l2);
+        } else {
+            cached_l2 = 0U;
+        }
+        cached_dev = dev;
+    }
+    return cached_l2;
+}
+
 __device__ __forceinline__ bool is_aligned16(const void* p) {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
 }

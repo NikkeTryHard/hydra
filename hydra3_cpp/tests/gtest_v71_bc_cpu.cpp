@@ -356,6 +356,13 @@ TEST(V71BcCpu, ParseV71BcOptionsFlags) {
     );
     EXPECT_TRUE(rc.resume && rc.reset_cursor && rc.allow_cold_opt);
     EXPECT_EQ(rc.stable_steps, 500U);
+    EXPECT_EQ(rc.num_gpus, 1);
+
+    EXPECT_EQ(parse_v71_bc_options(split_ws("bc s i.st o.st --gpus 0")).num_gpus, 0);
+    EXPECT_EQ(parse_v71_bc_options(split_ws("bc s i.st o.st --gpus 4")).num_gpus, 4);
+    EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus -1")), std::exception);
+    EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus 65")), std::exception);
+    EXPECT_THROW((void)parse_v71_bc_options(split_ws("bc s i.st o.st --gpus two")), std::exception);
 }
 
 #ifdef HYDRA3_HAS_BC_RUST

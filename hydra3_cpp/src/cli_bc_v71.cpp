@@ -29,6 +29,7 @@
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
 #include "v71_bc_buffers.hpp"
+#include "v71_bc_ddp_state.hpp"
 
 namespace hydra3::v71 {
 
@@ -509,6 +510,24 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
             )
         );
     }
+    int visible_gpus = 0;
+    cuda_check(cudaGetDeviceCount(&visible_gpus), "v71 bc get device count");
+    if (visible_gpus <= 0) {
+        throw std::runtime_error("v7.1 BC requires at least 1 visible CUDA GPU");
+    }
+    if (opt.eval_only) {
+        opt.num_gpus = 1;
+    } else if (opt.num_gpus == 0) {
+        opt.num_gpus = visible_gpus;
+    } else if (opt.num_gpus > visible_gpus) {
+        throw std::invalid_argument(
+            std::format(
+                "--gpus {} requested, but only {} CUDA device(s) visible",
+                opt.num_gpus,
+                visible_gpus
+            )
+        );
+    }
     print_bc_start_json(opt, rs, optim.step(), msum);
 
     int lp = 0;
@@ -551,28 +570,38 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         run_and_record_eval(ctx);
     }
 
-    const int cand_cap = std::max(opt.minibatch * 16, 4096);
-    V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
-    V71PolicyTrainer trainer(cublas_ws, true);
-    MbGpuBufs mb{};
-    mb.init(init_meta.config, opt.chunk_decisions, opt.minibatch, cand_cap, train_st.s);
-    PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
-    PinnedBuffer<float> h_lring(static_cast<std::size_t>(opt.grad_accum) * 10U);
-    PinnedBuffer<float> h_gn_sq(1U);
-    PinnedBuffer<std::uint32_t> h_nf(1U);
-    PinnedBuffer<std::uint32_t> h_ov(1U);
-    ctx.tws = &tws;
-    ctx.trainer = &trainer;
-    ctx.mb = &mb;
-    ctx.h_perm = &h_perm;
-    ctx.h_lring = &h_lring;
-    ctx.h_gn_sq = &h_gn_sq;
-    ctx.h_nf = &h_nf;
-    ctx.h_ov = &h_ov;
-    V71BcGraphRunnerG4 graph_g4;
-    ctx.graph_g4 = (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) ? &graph_g4 : nullptr;
+    if (opt.num_gpus > 1) {
+        std::vector<int> device_ids;
+        device_ids.reserve(static_cast<std::size_t>(opt.num_gpus));
+        for (int dev = 0; dev < opt.num_gpus; ++dev) {
+            device_ids.push_back(dev);
+        }
+        run_bc_v71_ddp(opt, manifest.get(), params, optim, runner, rs, device_ids, has_val);
+    } else {
+        const int cand_cap = std::max(opt.minibatch * 16, 4096);
+        V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
+        V71PolicyTrainer trainer(cublas_ws, true);
+        MbGpuBufs mb{};
+        mb.init(init_meta.config, opt.chunk_decisions, opt.minibatch, cand_cap, train_st.s);
+        PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
+        PinnedBuffer<float> h_lring(static_cast<std::size_t>(opt.grad_accum) * 10U);
+        PinnedBuffer<float> h_gn_sq(1U);
+        PinnedBuffer<std::uint32_t> h_nf(1U);
+        PinnedBuffer<std::uint32_t> h_ov(1U);
+        ctx.tws = &tws;
+        ctx.trainer = &trainer;
+        ctx.mb = &mb;
+        ctx.h_perm = &h_perm;
+        ctx.h_lring = &h_lring;
+        ctx.h_gn_sq = &h_gn_sq;
+        ctx.h_nf = &h_nf;
+        ctx.h_ov = &h_ov;
+        V71BcGraphRunnerG4 graph_g4;
+        ctx.graph_g4 =
+            (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) ? &graph_g4 : nullptr;
 
-    run_bc_epochs_v71(ctx);
+        run_bc_epochs_v71(ctx);
+    }
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {
         run_and_record_eval(ctx);
     }

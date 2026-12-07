@@ -111,7 +111,7 @@ public:
                 cudaHostAlloc(
                     reinterpret_cast<void**>(&ptr_),
                     count_ * sizeof(T),
-                    cudaHostAllocDefault
+                    cudaHostAllocPortable
                 ),
                 "PinnedBuffer cudaHostAlloc"
             );

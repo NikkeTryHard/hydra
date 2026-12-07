@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -498,7 +499,9 @@ void V71PfspPool::load_stats_json(const Path& path) {
     if (!ifs.is_open()) {
         return;
     }
-    const std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string body = oss.str();
     const std::string_view sv(body);
     const sz ek = sv.find("\"entries\"");
     const sz arr = (ek == std::string_view::npos) ? ek : sv.find('[', ek);

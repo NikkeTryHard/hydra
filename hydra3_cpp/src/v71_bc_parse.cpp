@@ -264,6 +264,14 @@ template <typename T>
         opt.augment_mode = parse_augment_mode(need_val(args, idx, a));
         return true;
     }
+    if (a == "--gpus") {
+        const auto n = parse_uint_opt<std::uint32_t>(need_val(args, idx, a), a);
+        if (n > 64U) {
+            throw std::invalid_argument("--gpus must be in [0, 64]");
+        }
+        opt.num_gpus = static_cast<int>(n);
+        return true;
+    }
     if (a == "--dirs") {
         opt.dirs_csv = std::string(need_val(args, idx, a));
         return true;

@@ -9,6 +9,8 @@ namespace hydra3 {
 inline constexpr int kG4MinSmCount = 128;
 inline constexpr std::size_t kG4MinL2Bytes = std::size_t{96U} * 1024U * 1024U;
 inline constexpr std::size_t kG4LargeVramThresholdBytes = std::size_t{24U} * 1024U * 1024U * 1024U;
+inline constexpr int kDatacenterMinSmCount = 108;
+inline constexpr std::size_t kDatacenterMinVramBytes = std::size_t{48U} * 1024U * 1024U * 1024U;
 
 struct DeviceProfile {
     int sm_count = 48;
@@ -57,7 +59,9 @@ struct DeviceProfile {
     p.max_window_bytes = max_window_bytes;
     p.total_vram_bytes = total_vram_bytes;
     const bool large_l2 = (l2_bytes >= kG4MinL2Bytes);
-    const bool native_g4 = (p.sm_count >= kG4MinSmCount) && large_l2;
+    const bool native_datacenter =
+        (p.sm_count >= kDatacenterMinSmCount) && (total_vram_bytes >= kDatacenterMinVramBytes);
+    const bool native_g4 = ((p.sm_count >= kG4MinSmCount) && large_l2) || native_datacenter;
     p.is_g4 = native_g4 || force_g4_env;
     p.forced_g4_env = !native_g4 && force_g4_env;
     if (!p.is_g4) {

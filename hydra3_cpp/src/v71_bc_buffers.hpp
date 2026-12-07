@@ -367,7 +367,7 @@ inline void print_bc_start_json(
 ) {
     const BuildInfo& bi = get_build_info();
     std::print(
-        R"({{"event":"bc_start","arch":"v7.1","precision":"{}","eval_precision":"{}","optimizer":"{}","lr_schedule":"{}","init":{},"out":{},"resume":{},"eval_only":{},"opt_step":{},"epoch":{},"chunk_idx":{},"start_game":{},"start_decision":{},"train_files":{},"val_files":{},"minibatch":{},"grad_accum":{})",
+        R"({{"event":"bc_start","arch":"v7.1","precision":"{}","eval_precision":"{}","optimizer":"{}","lr_schedule":"{}","init":{},"out":{},"resume":{},"eval_only":{},"opt_step":{},"epoch":{},"chunk_idx":{},"start_game":{},"start_decision":{},"train_files":{},"val_files":{},"minibatch":{},"grad_accum":{},"num_gpus":{})",
         precision_mode_name(opt.precision),
         precision_mode_name(opt.eval_precision),
         opt_name(opt.optimizer),
@@ -384,7 +384,8 @@ inline void print_bc_start_json(
         msum.train_count,
         msum.val_count,
         opt.minibatch,
-        opt.grad_accum
+        opt.grad_accum,
+        opt.num_gpus
     );
     std::print(
         R"(,"lr":{:.8g},"min_lr":{:.8g},"beta1":{:.4f},"beta2":{:.4f},"eps":{:.3e},"weight_decay":{:.5f},"max_grad_norm":{:.3f},"cautious":{},"warmup_steps":{},"stable_steps":{},"total_steps":{},"snapshot_every_steps":{},"label_smoothing":{:.5f},"label_smoothing_end":{:.5f},"value_coef":{:.4f})",

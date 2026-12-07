@@ -518,14 +518,20 @@ void cast_if(const AttnG1Config& c, const float* src, Bf16* dst, cudaStream_t s)
 }
 
 void ensure_smem_carveout(cudaStream_t s) noexcept {
-    static std::atomic<bool> done{false};
+    static std::atomic<std::uint64_t> done_mask{0ULL};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (!done.load(std::memory_order_relaxed) && cudaStreamIsCapturing(s, &cap) == cudaSuccess &&
-        cap == cudaStreamCaptureStatusNone) {
+    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
+        cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
         constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
         (void)cudaFuncSetAttribute(v71_attn_g1_fwd_bf16_tc_g4_kernel, kAttr, 100);
         (void)cudaFuncSetAttribute(v71_attn_g1_bwd_bf16_tc_g4_kernel, kAttr, 100);
-        done.store(true, std::memory_order_relaxed);
+        done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
 

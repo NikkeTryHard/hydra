@@ -270,6 +270,7 @@ add_library(hydra3_nn STATIC
     cuda/v71/v71_bc_graph_g4.cu
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
+    src/v71_ddp_collective.cpp
     src/v71_grp_markov.cpp
     src/ppo_v71_critic.cpp
     src/evaluator.cpp
@@ -277,7 +278,7 @@ add_library(hydra3_nn STATIC
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_20)
-target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels hydra3_v71_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+target_link_libraries(hydra3_nn PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels hydra3_v71_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver ${CMAKE_DL_LIBS})
 set_target_properties(hydra3_nn PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_nn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -301,13 +302,14 @@ add_executable(hydra3
     src/ppo_v71_step.cpp
     src/cli_bc.cpp
     src/cli_bc_v71.cpp
+    src/v71_bc_ddp.cpp
     src/cli_main.cpp
 )
 target_link_libraries(hydra3 PRIVATE hydra3_v71_kernels hydra3_nn)
 target_compile_options(hydra3 PRIVATE ${HYDRA3_CXX_WARNINGS})
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3 PRIVATE HYDRA3_HAS_BC_RUST=1)
-    target_link_libraries(hydra3 PRIVATE hydra3_bc_rust m)
+    target_link_libraries(hydra3 PRIVATE hydra3_bc_rust m ${CMAKE_DL_LIBS})
 endif()
 
 add_executable(hydra3_selftest tests/test_host.cpp)
@@ -315,7 +317,7 @@ target_link_libraries(hydra3_selftest PRIVATE hydra3_host mahcu_rules)
 target_compile_options(hydra3_selftest PRIVATE ${HYDRA3_CXX_WARNINGS})
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3_selftest PRIVATE HYDRA3_HAS_BC_RUST=1)
-    target_link_libraries(hydra3_selftest PRIVATE hydra3_bc_rust m)
+    target_link_libraries(hydra3_selftest PRIVATE hydra3_bc_rust m ${CMAKE_DL_LIBS})
 endif()
 
 add_executable(hydra3_gtest_host tests/gtest_host_unit.cpp)
@@ -352,7 +354,7 @@ target_compile_definitions(hydra3_gtest_v71_host PRIVATE
 target_compile_options(hydra3_gtest_v71_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3_gtest_v71_host PRIVATE HYDRA3_HAS_BC_RUST=1)
-    target_link_libraries(hydra3_gtest_v71_host PRIVATE hydra3_bc_rust m)
+    target_link_libraries(hydra3_gtest_v71_host PRIVATE hydra3_bc_rust m ${CMAKE_DL_LIBS})
 endif()
 
 if(HYDRA3_HOST_ASAN)
@@ -428,7 +430,7 @@ target_compile_definitions(hydra3_gtest_v71_wire PRIVATE
 )
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3_gtest_v71_wire PRIVATE HYDRA3_HAS_BC_RUST=1)
-    target_link_libraries(hydra3_gtest_v71_wire PRIVATE hydra3_bc_rust m)
+    target_link_libraries(hydra3_gtest_v71_wire PRIVATE hydra3_bc_rust m ${CMAKE_DL_LIBS})
 endif()
 set_target_properties(hydra3_gtest_v71_wire PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v71_wire PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
@@ -578,6 +580,23 @@ set_tests_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES
     LABELS "gpu;unit;v71;g4"
     RESOURCE_GROUPS "gpu:1"
     COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_ddp tests/gtest_v71_ddp.cu)
+target_link_libraries(hydra3_gtest_v71_ddp PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_ddp PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_ddp PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_ddp PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_ddp
+    COMMAND hydra3_gtest_v71_ddp --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_ddp PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 12
     ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
 )
 

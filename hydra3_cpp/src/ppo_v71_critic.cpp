@@ -7,6 +7,7 @@
 #include <numbers>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
@@ -225,7 +226,9 @@ void read_rl_json(const Path& p, V71CrnEmaState* crn, V71AdaptiveEntropyState* e
     if (!ifs.is_open()) {
         return;
     }
-    const std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string body = oss.str();
     auto rd_ch = [&](std::string_view qk, V71CrnEmaChannel& ch) {
         if (const std::string_view sub = json_scope(body, qk, '{', '}'); !sub.empty()) {
             json_num(sub, "\"c_ema\"", ch.c_ema);

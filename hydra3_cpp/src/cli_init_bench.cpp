@@ -359,14 +359,14 @@ int cmd_bench(const std::vector<std::string>& args) {
         double w_lm = 0.0;
         std::uint64_t w_dec = 0U;
         std::uint32_t w_sk = 0U;
-        run_one(0ULL, w_rm, w_lm, w_dec, w_sk);
+        run_one(std::uint64_t{0U}, w_rm, w_lm, w_dec, w_sk);
 
         for (int g = 0; g < generations; ++g) {
             double rm = 0.0;
             double lm = 0.0;
             std::uint64_t dec = 0U;
             std::uint32_t sk = 0U;
-            run_one(static_cast<std::uint64_t>(g) + 1ULL, rm, lm, dec, sk);
+            run_one(static_cast<std::uint64_t>(g) + std::uint64_t{1U}, rm, lm, dec, sk);
             total_roll_ms += rm;
             total_learn_ms += lm;
             total_dec += dec;

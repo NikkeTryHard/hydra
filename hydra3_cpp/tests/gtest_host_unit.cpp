@@ -85,8 +85,10 @@ void write_safetensors_raw(
     std::string_view header_json,
     std::span<const std::byte> payload
 ) {
-    std::vector<std::byte> bytes;
-    bytes.resize(sizeof(header_len) + header_json.size() + payload.size());
+    std::vector<std::byte> bytes(sizeof(header_len) + header_json.size() + payload.size());
+    if (bytes.data() == nullptr) {
+        return;
+    }
     std::memcpy(bytes.data(), &header_len, sizeof(header_len));
     if (!header_json.empty()) {
         std::memcpy(bytes.data() + sizeof(header_len), header_json.data(), header_json.size());
@@ -601,7 +603,8 @@ TEST(HostUnit, MahcuCpuNeverNegativeTileCounts) {
     const mahcu::EngineConfig config{};
 
     for (int game = 0; game < 16; ++game) {
-        const mahcu::u64 seed = 0x9E3779B97F4A7C15ULL + static_cast<mahcu::u64>(game) * 1009ULL;
+        const mahcu::u64 seed =
+            mahcu::u64{0x9E3779B97F4A7C15ULL} + static_cast<mahcu::u64>(game) * mahcu::u64{1009U};
         mahcu::State state{};
         mahcu::u32 deal = 0U;
         mahcu::reset_with_seed(tables, state, seed, deal, config);
@@ -876,6 +879,16 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_TRUE(g4.use_wide_bucket_steps);
     EXPECT_EQ(g4.anchor_chunk_b, 2048);
     EXPECT_EQ(g4.anchor_cand_cap, 32768);
+
+    const auto h100 = make_device_profile(114, 50U * kM, 25U * kM, 128U * kM, 80U * kG, false);
+    EXPECT_TRUE(h100.is_g4);
+    EXPECT_FALSE(h100.forced_g4_env);
+    EXPECT_EQ(h100.sm_grid(6U), 684U);
+    EXPECT_EQ(h100.cublas_ws_bytes, 128U * kM);
+    EXPECT_TRUE(h100.cublas_use_g4_splitk_grid);
+    EXPECT_TRUE(h100.cublas_probe_inplace_dw);
+    EXPECT_FALSE(h100.enable_w512_attnres_l2_persist);
+    EXPECT_EQ(h100.anchor_chunk_b, 2048);
 
     const auto forced = make_device_profile(48, 48U * kM, 30U * kM, 128U * kM, 12U * kG, true);
     EXPECT_TRUE(forced.is_g4);

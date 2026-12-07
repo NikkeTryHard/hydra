@@ -298,6 +298,7 @@ struct V71BcOptions {
     int epochs = 1;
     int minibatch = 512;
     int grad_accum = 4;
+    int num_gpus = 1;  // 0 = auto all visible CUDA devices, >= 1 = explicit GPU count
     int augment_mode = 2;  // 0=none, 1=det m<->p, 2=50% seeded m<->p
     float lr = 4.0e-4F;
     float min_lr = 1.5e-5F;
