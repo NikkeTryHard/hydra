@@ -2526,17 +2526,85 @@
           "kl_vs_fp32": 1.88e-07
         }
       ],
+      "forward_bench_post_g4_merge": [
+        {
+          "batch": 64,
+          "fp32_ms": 9.922,
+          "fp32_dps": 6450.2,
+          "bf16_ms": 4.729,
+          "bf16_dps": 13532.3,
+          "bf16_graph_ms": 4.745,
+          "bf16_graph_dps": 13487.5,
+          "mxfp8_sm120a_ms": 4.671,
+          "mxfp8_sm120a_dps": 13700.8,
+          "mxfp8_sm120a_graph_ms": 4.64,
+          "mxfp8_sm120a_graph_dps": 13791.7,
+          "kl_vs_fp32": 1.973e-07
+        },
+        {
+          "batch": 256,
+          "fp32_ms": 39.599,
+          "fp32_dps": 6464.8,
+          "bf16_ms": 20.991,
+          "bf16_dps": 12195.5,
+          "bf16_graph_ms": 21.126,
+          "bf16_graph_dps": 12117.6,
+          "mxfp8_sm120a_ms": 21.31,
+          "mxfp8_sm120a_dps": 12013.2,
+          "mxfp8_sm120a_graph_ms": 21.316,
+          "mxfp8_sm120a_graph_dps": 12009.8,
+          "kl_vs_fp32": 1.895e-07
+        },
+        {
+          "batch": 512,
+          "fp32_ms": 81.688,
+          "fp32_dps": 6267.7,
+          "bf16_ms": 46.069,
+          "bf16_dps": 11113.7,
+          "bf16_graph_ms": 46.473,
+          "bf16_graph_dps": 11017.1,
+          "mxfp8_sm120a_ms": 46.318,
+          "mxfp8_sm120a_dps": 11053.9,
+          "mxfp8_sm120a_graph_ms": 46.297,
+          "mxfp8_sm120a_graph_dps": 11059.1,
+          "kl_vs_fp32": 1.88e-07
+        }
+      ],
       "kernel_resource_usage": {
         "v71_rmsnorm_quant_ue8m0_1x32_kernel": {"sm_120a_reg": 40, "sm_120_reg": 40, "sm_90a_reg": 36, "stack": 0, "shared_bytes": 1056},
         "v71_gelu_erff_quant_ue8m0_1x32_kernel": {"sm_120a_reg": 26, "sm_120_reg": 26, "sm_90a_reg": 22, "stack": 0, "shared_bytes": 0},
-        "v71_quant_f32_to_ue8m0_1x32_kernel": {"sm_120a_reg": 20, "sm_120_reg": 20, "sm_90a_reg": 19, "stack": 0, "shared_bytes": 0}
+        "v71_quant_f32_to_ue8m0_1x32_kernel": {"sm_120a_reg": 20, "sm_120_reg": 20, "sm_90a_reg": 19, "stack": 0, "shared_bytes": 0},
+        "v71_sublayer_attnres_bwd_kernel": {"sm_120a_reg": 56, "sm_120_reg": 56, "sm_90a_reg": 48, "stack": 0, "shared_bytes": 11264}
       },
       "verification_gates": {
-        "gtest_phase6": "5/5 passed (600 ms)",
-        "test_fast": "105/105 passed (MPS, incl. sm_120/sm_120a zero-spill)",
-        "lint_and_asan": "lint-cpp 0 diagnostics, asan 58/58 passed (0.28s)",
-        "compute_sanitizer": "4/4 tools (memcheck, initcheck, synccheck, racecheck) passed in 69.7s (0 hazards)",
-        "hopper_sm90a": "build + hydra3_v71_phase6_zero_spill passed (STACK: 0)"
+        "gtest_phase6": "5/5 passed (435 ms forced-G4, 1.15s MPS)",
+        "test_fast": "116/116 passed in 5.96s (MPS, incl. 21/21 sm_120/sm_120a zero-spill)",
+        "lint_and_asan": "lint-cpp 0 diagnostics (34/34 clang-tidy), asan 59/59 passed (0.30s), engine-parity 7/7",
+        "compute_sanitizer": "60/60 MPS jobs passed (incl. forced-G4 wave2-6 memcheck/initcheck/synccheck/racecheck + forced-G4 v71_rl initcheck)",
+        "hopper_sm90a": "10/10 hydra3_v71.*_zero_spill passed (STACK: 0)"
+      }
+    },
+    "v71_g4_wave6_merge": {
+      "date": "2026-12-07",
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell (188 SMs, 96 GB, sm_120)",
+      "live_bc_throughput_dec_per_s": 24898.0,
+      "bench_res2m_dec_per_s": 24882.3,
+      "nsys_gpu_union_busy_pct": 98.93,
+      "nsys_dual_stream_overlap": 1.24,
+      "nsys_ms_per_mb512": 20.738,
+      "power_w": 545,
+      "kernel_resource_usage": {
+        "v71_attn_g1_fwd_bf16_tc_g4_kernel": {"sm_120a_reg": 77, "sm_90a_reg": 64, "stack": 0, "shared_bytes": 11392},
+        "v71_attn_g1_bwd_bf16_tc_g4_kernel": {"sm_120a_reg": 96, "sm_90a_reg": 96, "stack": 0, "shared_bytes": 16384},
+        "v71_rmsnorm_fwd_bf16_g4_kernel": {"sm_120a_reg": "55..56", "sm_90a_reg": "48..52", "stack": 0, "shared_bytes": 0},
+        "v71_rmsnorm_bwd_bf16_g4_kernel": {"sm_120a_reg": "61..64", "sm_90a_reg": "59..60", "stack": 0, "shared_bytes": 19456},
+        "v71_gelu_erff_fwd_bf16_g4_kernel": {"sm_120a_reg": 43, "sm_90a_reg": 40, "stack": 0, "shared_bytes": 0},
+        "v71_gelu_erff_bwd_bf16_g4_kernel": {"sm_120a_reg": 62, "sm_90a_reg": 56, "stack": 0, "shared_bytes": 5120},
+        "v71_attnres_rmsnorm_fwd_bf16_g4_kernel": {"sm_120a_reg": 80, "sm_90a_reg": 80, "stack": 0, "shared_bytes": 6656},
+        "v71_attnres_pull_postnorm_bwd_bf16_g4_kernel": {"sm_120a_reg": "96..128", "sm_90a_reg": "94..119", "stack": 0, "shared_bytes": "3072..9216"},
+        "v71_attnres_dq_bf16_g4_fast_kernel": {"sm_120a_reg": "36..64", "sm_90a_reg": "40..63", "stack": 0, "shared_bytes": "1536..3200"},
+        "v71_qk_rmsnorm_fwd_bf16_g4_hd64_kernel": {"sm_120a_reg": 34, "sm_90a_reg": 32, "stack": 0, "shared_bytes": 1536},
+        "v71_qk_rmsnorm_bwd_bf16_g4_hd64_kernel": {"sm_120a_reg": 108, "sm_90a_reg": 72, "stack": 0, "shared_bytes": 2048}
       }
     }
   }

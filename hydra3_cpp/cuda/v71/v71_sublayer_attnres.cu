@@ -213,6 +213,7 @@ __global__ __launch_bounds__(
 
     const std::size_t rows_sz = static_cast<std::size_t>(cfg.rows);
     const std::size_t width_sz = static_cast<std::size_t>(cfg.width);
+    const std::size_t stride_k = rows_sz * width_sz;
     const std::size_t a_stride_sz = static_cast<std::size_t>(
         (cfg.total_queries > cfg.num_sources) ? cfg.total_queries : cfg.num_sources
     );
@@ -233,9 +234,9 @@ __global__ __launch_bounds__(
         __syncwarp();
 
         float mean_da = 0.0F;
+#pragma unroll 1
         for (int k = 0; k < cfg.num_sources; ++k) {
-            const float* v_k =
-                v.v_bank + (static_cast<std::size_t>(k) * rows_sz + row_sz) * width_sz;
+            const float* v_k = v.v_bank + static_cast<std::size_t>(k) * stride_k + row_off;
             float da_k = 0.0F;
             float qv_k = 0.0F;
             for (int col = lane; col < cfg.width; col += 32) {
@@ -270,10 +271,9 @@ __global__ __launch_bounds__(
             const float q_c =
                 (col < kMaxSmemWidth) ? s_q[col] : ((v.query != nullptr) ? v.query[col] : 0.0F);
             float dq_c = 0.0F;
-            for (int k = 0; k < cfg.num_sources; ++k) {
-                const std::size_t elem_off =
-                    (static_cast<std::size_t>(k) * rows_sz + row_sz) * width_sz +
-                    static_cast<std::size_t>(col);
+            std::size_t elem_off = row_off + static_cast<std::size_t>(col);
+#pragma unroll 1
+            for (int k = 0; k < cfg.num_sources; ++k, elem_off += stride_k) {
                 const float vk_c = v.v_bank[elem_off];
                 const float coeff_k = s_coeff[warp][k];
                 dq_c = fmaf(coeff_k, vk_c, dq_c);

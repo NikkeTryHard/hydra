@@ -140,6 +140,8 @@ struct BcV71LossViews {
     float* d_b3_cls = nullptr;  // [batch, b3_classes], optional
     float* d_losses_out =
         nullptr;  // [6]: actor_ce, actor_ent, val_ce, b3_cls, trainable_w, total_b
+    const float* d_label_smoothing =
+        nullptr;  // optional [1] device scalar override (avoids CUDA Graph cache thrash)
 };
 
 struct BcV71EvalViews {
@@ -245,6 +247,17 @@ struct V71BcEvalResult {
     double g1_min_head_mean = 0.0;
     double g1_max_head_mean = 0.0;
     int g1_dead_heads = 0;
+    double ln_gamma_min = 0.0;
+    double ln_gamma_max = 0.0;
+    double attnres_q_max_abs = 0.0;
+    double w2d_rms = 0.0;
+    double w2d_max_rms = 0.0;
+    double w2d_enc_l2 = 0.0;
+    double w2d_scorer_l2 = 0.0;
+    double w2d_critic_l2 = 0.0;
+    double w2d_belief_l2 = 0.0;
+    double b2_tenpai_auroc = 0.0;
+    double b3_hlgauss_ev = 0.0;
     double elapsed_ms = 0.0;
     std::uint64_t decisions = 0U;
     std::uint64_t trainable = 0U;
@@ -338,6 +351,12 @@ void print_v71_bc_val_json(
     std::size_t chunk_idx,
     std::uint64_t decisions_seen,
     bool is_best
+);
+
+void probe_v71_weight_canaries(
+    const V71PolicyParams& params,
+    cudaStream_t stream,
+    V71BcEvalResult& res
 );
 
 }  // namespace hydra3::v71

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "hydra3/arena.hpp"
@@ -124,6 +125,25 @@ struct V71BlockActs {
     float* ff_act = nullptr;  // [B*T, F]
     float* ff_out_pre = nullptr;  // [B*T, W]
     float* ff_post_rstd = nullptr;  // [B*T]
+
+    // Optional G4 Bf16Sr saved GEMM input activations (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* ln_attn_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_gated_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ln_ff_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ff_act_bf16 = nullptr;  // [B*T, F]
+
+    // Wave 4 G4 Bf16Sr saved encoder intermediates (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* qgkv_bf16 = nullptr;  // [B*T, 4W]
+    __nv_bfloat16* q_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* k_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_raw_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_out_pre_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ff_pre_bf16 = nullptr;  // [B*T, F]
+    __nv_bfloat16* ff_out_pre_bf16 = nullptr;  // [B*T, W]
+
+    // Wave 5 G4 Bf16Sr saved AttnRes inputs (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* x_attn_in_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* x_ff_in_bf16 = nullptr;  // [B*T, W]
 };
 
 struct V71TrainWorkspace {
@@ -208,9 +228,25 @@ struct V71TrainWorkspace {
     float* d_critic_w0 = nullptr;  // [B, W]
     float* d_critic_w1 = nullptr;  // [B, W]
 
-    // Optional BF16 GEMM input scratch (nullptr when precision != Bf16Sr!)
+    // Optional BF16 GEMM input scratch & G4 saved banks (nullptr when precision != Bf16Sr!)
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
+    __nv_bfloat16* bf16_dy_alt = nullptr;  // ping-pong dY BF16 buffer (G4 Bf16Sr only)
+    __nv_bfloat16* v_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* dy_sub_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* ar_coeff_bf16 = nullptr;  // [2*D + 1, B*T] (G4 Bf16Sr only)
+    __nv_bfloat16* ar_coeff_bf16_alt = nullptr;  // [2*D + 1, B*T] async dQ ping-pong (G4 Bf16Sr)
+    __nv_bfloat16* enc_pre_final_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* dx_tmp0_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* dff_tmp_bf16 = nullptr;  // [B*T, F] (G4 Bf16Sr only)
+    __nv_bfloat16* dx_tmp1_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    // Wave 6 G4 BF16 QK-grad & zero-cast Scorer activations (nullptr unless is_g4 && Bf16Sr):
+    __nv_bfloat16* dq_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* dk_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* edit_in_bf16 = nullptr;  // [max_cands, 6W]
+    __nv_bfloat16* desc_in_bf16 = nullptr;  // [max_cands, 4W]
+    __nv_bfloat16* edit_act_bf16 = nullptr;  // [max_cands, W]
+    __nv_bfloat16* score_n0_bf16 = nullptr;  // [max_cands, W]
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,
@@ -243,6 +279,12 @@ public:
         std::size_t cublas_ws_bytes = 32U * 1024U * 1024U,
         bool allow_inplace_reduction = false
     );
+    ~V71PolicyTrainer();
+
+    V71PolicyTrainer(const V71PolicyTrainer&) = delete;
+    V71PolicyTrainer& operator=(const V71PolicyTrainer&) = delete;
+    V71PolicyTrainer(V71PolicyTrainer&&) = delete;
+    V71PolicyTrainer& operator=(V71PolicyTrainer&&) = delete;
 
     [[nodiscard]] CublasLtContext& cublas() noexcept {
         return cublas_;
@@ -275,7 +317,15 @@ public:
     );
 
 private:
+    void release_aux_resources() noexcept;
+
     CublasLtContext cublas_;
+    std::unique_ptr<CublasLtContext> aux_cublas_;
+    cudaStream_t aux_stream_ = nullptr;
+    // Slots [0..1] synchronize dY/dW ping-pong buffers; slots [2..3] synchronize async dQ coeff
+    // ping-pong buffers (ar_coeff_bf16 / ar_coeff_bf16_alt) inside V71EncBwdW3Ctx.
+    cudaEvent_t ev_dy_ready_[4]{nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t ev_dw_free_[4]{nullptr, nullptr, nullptr, nullptr};
 };
 
 struct V71MinibatchStepStats {

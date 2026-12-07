@@ -150,6 +150,11 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_rmsnorm_gelu.cu
     cuda/v71/v71_gelu_erff.cu
     cuda/v71/v71_attn_g1_fp32.cu
+    cuda/v71/v71_attn_g1_tc_g4.cu
+    cuda/v71/v71_fused_bf16_g4.cu
+    cuda/v71/v71_attnres_bf16_g4.cu
+    cuda/v71/v71_attnres_dq_g4.cu
+    cuda/v71/v71_qk_rmsnorm_bwd_g4.cu
     cuda/v71/v71_sublayer_attnres.cu
     cuda/v71/v71_sublayer_attnres_bwd.cu
     cuda/v71/v71_scorer_softcap.cu
@@ -262,6 +267,7 @@ add_library(hydra3_nn STATIC
     cuda/v71/v71_trainer_fwd.cu
     cuda/v71/v71_trainer_bwd.cu
     cuda/v71/v71_trainer_loop.cu
+    cuda/v71/v71_bc_graph_g4.cu
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
     src/v71_grp_markov.cpp
@@ -489,6 +495,91 @@ add_test(NAME hydra3_gtest_v71_phase6_rtx5070
     COMMAND hydra3_gtest_v71_phase6_rtx5070 --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_phase6_rtx5070 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
+
+add_executable(hydra3_gtest_v71_g4_wave2 tests/gtest_v71_g4_wave2.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave2 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave2 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave2 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave2
+    COMMAND hydra3_gtest_v71_g4_wave2 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave2 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_g4_wave3 tests/gtest_v71_g4_wave3.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave3 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave3 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave3 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave3 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave3
+    COMMAND hydra3_gtest_v71_g4_wave3 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave3 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_g4_wave4 tests/gtest_v71_g4_wave4.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave4 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave4 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave4 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave4
+    COMMAND hydra3_gtest_v71_g4_wave4 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave4 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_g4_wave5 tests/gtest_v71_g4_wave5.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave5 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave5 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave5 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave5 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave5
+    COMMAND hydra3_gtest_v71_g4_wave5 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave5 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_g4_wave6 tests/gtest_v71_g4_wave6.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave6 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave6 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave6 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave6
+    COMMAND hydra3_gtest_v71_g4_wave6 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
 
 add_executable(hydra3_gradcheck_v71 tests/test_gradcheck_v71.cu)
 target_link_libraries(hydra3_gradcheck_v71 PRIVATE hydra3_nn)
@@ -950,6 +1041,58 @@ add_test(NAME hydra3_g4_wave6_zero_spill
 )
 set_tests_properties(hydra3_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;g4")
 
+add_test(NAME hydra3_v71_g4_wave2_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave2>
+        v71_attn_g1_fwd_bf16_tc_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+        v71_rmsnorm_fwd_bf16_g4_kernel
+        v71_rmsnorm_bwd_bf16_g4_kernel
+        v71_gelu_erff_fwd_bf16_g4_kernel
+        v71_gelu_erff_bwd_bf16_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave2_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave3_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave3>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_qk_rmsnorm_bwd_bf16_g4_hd64_kernel
+        v71_qk_rmsnorm_bwd_bf16_g4_generic_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave3_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave4_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave4>
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_qk_rmsnorm_fwd_bf16_g4_hd64_kernel
+        v71_qk_rmsnorm_fwd_bf16_g4_generic_kernel
+        v71_gelu_erff_bwd_bf16_g4_kernel
+        v71_attn_g1_fwd_bf16_tc_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave4_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave5_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave5>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_rmsnorm_bwd_bf16_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave6>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_attnres_dq_bf16_g4
+        v71_qk_rmsnorm_bwd_bf16_g4
+        v71_gelu_erff_fwd_bf16_g4
+        v71_gelu_erff_bwd_bf16_g4
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
 ProcessorCount(HYDRA3_NPROC)
@@ -989,6 +1132,11 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v71_rl
         hydra3_gtest_v71_phase5
         hydra3_gtest_v71_phase6_rtx5070
+        hydra3_gtest_v71_g4_wave2
+        hydra3_gtest_v71_g4_wave3
+        hydra3_gtest_v71_g4_wave4
+        hydra3_gtest_v71_g4_wave5
+        hydra3_gtest_v71_g4_wave6
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -1026,6 +1174,11 @@ add_custom_target(check-all
         hydra3_gtest_v71_rl
         hydra3_gtest_v71_phase5
         hydra3_gtest_v71_phase6_rtx5070
+        hydra3_gtest_v71_g4_wave2
+        hydra3_gtest_v71_g4_wave3
+        hydra3_gtest_v71_g4_wave4
+        hydra3_gtest_v71_g4_wave5
+        hydra3_gtest_v71_g4_wave6
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4

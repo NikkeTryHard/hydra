@@ -49,8 +49,19 @@ inline void cp_async(
 struct CudaStreamGuard {
     cudaStream_t s = nullptr;
 
+    CudaStreamGuard() = default;
+
     explicit CudaStreamGuard(int pri) {
-        cuda_check(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, pri), "v71 bc stream");
+        create(pri);
+    }
+
+    void create(int pri) {
+        if (s == nullptr) {
+            cuda_check(
+                cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, pri),
+                "v71 bc stream"
+            );
+        }
     }
 
     ~CudaStreamGuard() {
@@ -63,6 +74,27 @@ struct CudaStreamGuard {
     CudaStreamGuard& operator=(const CudaStreamGuard&) = delete;
     CudaStreamGuard(CudaStreamGuard&&) = delete;
     CudaStreamGuard& operator=(CudaStreamGuard&&) = delete;
+};
+
+struct StreamSyncGuard {
+    cudaStream_t primary = nullptr;
+    cudaStream_t secondary = nullptr;
+
+    StreamSyncGuard(cudaStream_t a, cudaStream_t b) noexcept : primary(a), secondary(b) {}
+
+    ~StreamSyncGuard() {
+        if (primary != nullptr) {
+            (void)cudaStreamSynchronize(primary);
+        }
+        if (secondary != nullptr && secondary != primary) {
+            (void)cudaStreamSynchronize(secondary);
+        }
+    }
+
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
 };
 
 struct CudaEventGuard {
@@ -215,28 +247,13 @@ struct GpuChunkSlot {
 
 struct MbGpuBufs {
     GpuArena arena;
-    std::uint32_t* perm = nullptr;
-    float* tok = nullptr;
+    std::uint32_t *perm = nullptr, *off = nullptr, *meta = nullptr;
     std::int8_t* desc = nullptr;
-    std::uint32_t* off = nullptr;
-    std::uint8_t* lc = nullptr;
-    std::uint8_t* ch = nullptr;
-    float* st4 = nullptr;
-    float* aw = nullptr;
-    std::uint8_t* b1 = nullptr;
-    std::uint8_t* b2a = nullptr;
+    std::uint8_t *lc = nullptr, *ch = nullptr, *b1 = nullptr, *b2a = nullptr, *b3c = nullptr;
     std::uint64_t* b2b = nullptr;
-    float* b3d = nullptr;
-    std::uint8_t* b3c = nullptr;
-    std::uint32_t* meta = nullptr;  // [0]=total_cands, [1]=overflow_cnt
-    float* d_logits = nullptr;
-    float* d_val4 = nullptr;
-    float* d_b1 = nullptr;
-    float* d_b2a = nullptr;
-    float* d_b2b = nullptr;
-    float* d_b3_hl = nullptr;
-    float* d_b3_cls = nullptr;
-    float* d_losses = nullptr;  // [0..5]=bc_loss, [6..8]=belief, [9]=hl_gauss
+    float *tok = nullptr, *st4 = nullptr, *aw = nullptr, *b3d = nullptr;
+    float *d_logits = nullptr, *d_val4 = nullptr, *d_b1 = nullptr, *d_b2a = nullptr;
+    float *d_b2b = nullptr, *d_b3_hl = nullptr, *d_b3_cls = nullptr, *d_losses = nullptr;
     bool has_belief = false;
 
     template <typename Fn>
@@ -289,21 +306,11 @@ struct MbGpuBufs {
 };
 
 struct ChunkMetrics {
-    double ce_sum = 0.0;
-    double ent_sum = 0.0;
-    double aw_sum = 0.0;
-    double val_sum = 0.0;
-    double b1_sum = 0.0;
-    double b2a_sum = 0.0;
-    double b2b_sum = 0.0;
-    double b3_hl_sum = 0.0;
-    double b3_cls_sum = 0.0;
-    double b_sum = 0.0;
-    double gn_sum = 0.0;
-    double last_lr = 0.0;
-    std::uint32_t steps = 0U;
-    std::uint32_t skips = 0U;
-    std::uint32_t overflows = 0U;
+    double ce_sum = 0.0, ent_sum = 0.0, aw_sum = 0.0, val_sum = 0.0;
+    double b1_sum = 0.0, b2a_sum = 0.0, b2b_sum = 0.0, b3_hl_sum = 0.0, b3_cls_sum = 0.0;
+    double b_sum = 0.0, gn_sum = 0.0, gn_max = 0.0, last_lr = 0.0;
+    std::uint32_t steps = 0U, clipped_steps = 0U, skips = 0U, overflows = 0U;
+    std::size_t games_skipped = 0U;
 };
 
 struct BcRunState {
@@ -311,13 +318,9 @@ struct BcRunState {
     V71BcStateJson cursor{};
     V71LrScheduleConfig lr_cfg{};
     V71OptimConfig opt_cfg{};
-    std::uint64_t total_steps = 0U;
-    std::uint64_t total_skips = 0U;
-    std::uint64_t total_overflows = 0U;
-    std::size_t chunks_this_run = 0U;
-    std::size_t last_eval_chunk = 0U;
-    bool has_eval = false;
-    bool hit_limit = false;
+    std::uint64_t total_steps = 0U, total_skips = 0U, total_overflows = 0U;
+    std::size_t chunks_this_run = 0U, last_eval_chunk = 0U;
+    bool has_eval = false, hit_limit = false;
 };
 
 [[nodiscard]] inline const char* opt_name(OptimizerKind k) noexcept {
@@ -363,16 +366,16 @@ inline void print_bc_start_json(
     const H3BcManifestSummary& msum
 ) {
     const BuildInfo& bi = get_build_info();
-    std::println(
-        R"({{"event":"bc_start","arch":"v7.1","precision":"{}","eval_precision":"{}","optimizer":"{}","lr_schedule":"{}","init":{},"out":{},"resume":{},"eval_only":{},"opt_step":{},"epoch":{},"chunk_idx":{},"start_game":{},"start_decision":{},"train_files":{},"val_files":{},"minibatch":{},"grad_accum":{},"lr":{:.8g},"min_lr":{:.8g},"warmup_steps":{},"stable_steps":{},"total_steps":{},"label_smoothing":{:.5f},"label_smoothing_end":{:.5f},"value_coef":{:.4f},"augment":{},"reservoir_decisions":{},"git_sha":{},"git_dirty":{},"binary_sha256":{},"parent_ckpt_sha256":{}}})",
+    std::print(
+        R"({{"event":"bc_start","arch":"v7.1","precision":"{}","eval_precision":"{}","optimizer":"{}","lr_schedule":"{}","init":{},"out":{},"resume":{},"eval_only":{},"opt_step":{},"epoch":{},"chunk_idx":{},"start_game":{},"start_decision":{},"train_files":{},"val_files":{},"minibatch":{},"grad_accum":{})",
         precision_mode_name(opt.precision),
         precision_mode_name(opt.eval_precision),
         opt_name(opt.optimizer),
         sched_name(opt.lr_schedule),
         cli::json_escape(opt.init_path.string()),
         cli::json_escape(opt.out_path.string()),
-        opt.resume ? "true" : "false",
-        opt.eval_only ? "true" : "false",
+        opt.resume,
+        opt.eval_only,
         opt_step,
         rs.cursor.epoch,
         rs.cursor.chunk_idx,
@@ -381,19 +384,40 @@ inline void print_bc_start_json(
         msum.train_count,
         msum.val_count,
         opt.minibatch,
-        opt.grad_accum,
+        opt.grad_accum
+    );
+    std::print(
+        R"(,"lr":{:.8g},"min_lr":{:.8g},"beta1":{:.4f},"beta2":{:.4f},"eps":{:.3e},"weight_decay":{:.5f},"max_grad_norm":{:.3f},"cautious":{},"warmup_steps":{},"stable_steps":{},"total_steps":{},"snapshot_every_steps":{},"label_smoothing":{:.5f},"label_smoothing_end":{:.5f},"value_coef":{:.4f})",
         opt.lr,
         opt.min_lr,
+        opt.beta1,
+        opt.beta2,
+        opt.eps,
+        opt.weight_decay,
+        opt.max_grad_norm,
+        opt.cautious,
         opt.warmup_steps,
         opt.stable_steps,
         rs.lr_cfg.total_steps,
+        opt.snapshot_every_steps,
         opt.label_smoothing,
         opt.label_smoothing_end,
-        opt.value_coef,
+        opt.value_coef
+    );
+    std::println(
+        R"(,"grp_lambda_mc":{:.3f},"actor_weight_min":{:.3f},"actor_weight_max":{:.3f},"w_b1":{:.3f},"w_b2a":{:.3f},"w_b2b":{:.3f},"w_b3_hl":{:.3f},"w_b3_cls":{:.3f},"augment":{},"reservoir_decisions":{},"git_sha":{},"git_dirty":{},"binary_sha256":{},"parent_ckpt_sha256":{}}})",
+        opt.grp_lambda_mc,
+        opt.actor_weight_min,
+        opt.actor_weight_max,
+        opt.w_b1,
+        opt.w_b2a,
+        opt.w_b2b,
+        opt.w_b3_hl,
+        opt.w_b3_cls,
         opt.augment_mode,
         opt.reservoir_decisions,
         cli::json_escape(bi.git_sha != nullptr ? bi.git_sha : "unknown"),
-        bi.git_dirty ? "true" : "false",
+        bi.git_dirty,
         cli::json_escape(compute_self_binary_sha256()),
         cli::json_escape(rs.base_meta.parent_ckpt_sha256)
     );
@@ -411,18 +435,22 @@ inline void print_bc_chunk_json(
         return (d > 0.0) ? (n / d) : 0.0;
     };
     const double dps = (ms > 0.0) ? (static_cast<double>(decs) / (ms * 1e-3)) : 0.0;
+    const auto st = static_cast<double>(m.steps);
     std::println(
-        R"({{"event":"bc_chunk","epoch":{},"chunk":{},"opt_step":{},"decisions":{},"decisions_seen":{},"steps":{},"skips":{},"overflows":{},"lr":{:.8g},"grad_norm":{:.5f},"ce":{:.6f},"entropy":{:.6f},"val_loss":{:.6f},"b1_loss":{:.6f},"b2a_loss":{:.6f},"b2b_loss":{:.6f},"b3_hl_loss":{:.6f},"b3_cls_loss":{:.6f},"chunk_ms":{:.2f},"dec_per_s":{:.0f}}})",
+        R"({{"event":"bc_chunk","epoch":{},"chunk":{},"opt_step":{},"decisions":{},"decisions_seen":{},"games_skipped":{},"steps":{},"skips":{},"overflows":{},"lr":{:.8g},"grad_norm":{:.5f},"grad_norm_max":{:.5f},"grad_clip_frac":{:.4f},"ce":{:.6f},"entropy":{:.6f},"val_loss":{:.6f},"b1_loss":{:.6f},"b2a_loss":{:.6f},"b2b_loss":{:.6f},"b3_hl_loss":{:.6f},"b3_cls_loss":{:.6f},"chunk_ms":{:.2f},"dec_per_s":{:.0f}}})",
         rs.cursor.epoch,
         rs.cursor.chunk_idx,
         opt_step,
         decs,
         rs.cursor.decisions_seen,
+        m.games_skipped,
         m.steps,
         m.skips,
         m.overflows,
         m.last_lr,
-        div(m.gn_sum, static_cast<double>(m.steps)),
+        div(m.gn_sum, st),
+        m.gn_max,
+        div(static_cast<double>(m.clipped_steps), st),
         div(m.ce_sum, m.aw_sum),
         div(m.ent_sum, m.aw_sum),
         div(m.val_sum, m.b_sum),
@@ -535,6 +563,7 @@ struct TrainCtx {
     cudaStream_t train_s = nullptr;
     cudaStream_t h2d_s = nullptr;
     bool has_val = false;
+    bool async_h2d_ring = false;
 };
 
 #endif

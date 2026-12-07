@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel GPU compute-sanitizer memcheck and racecheck runner under CUDA MPS."""
+"""Parallel GPU compute-sanitizer memcheck, racecheck, initcheck, and synccheck runner under CUDA MPS."""
 
 import argparse
 import hashlib
@@ -79,6 +79,19 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("racecheck", "hydra3_gtest_v71_kernels"),
         gt("racecheck", "hydra3_gtest_v71_rl", V71RL_RC),
         gt("racecheck", "hydra3_gtest_v71_wire"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave2", "", g4_env, " (forced-g4)"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
+        gt("initcheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
+        gt("synccheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave4", "", g4_env, " (forced-g4)"),
+        gt("initcheck", "hydra3_gtest_v71_g4_wave4", "", g4_env, " (forced-g4)"),
+        gt("synccheck", "hydra3_gtest_v71_g4_wave4", "", g4_env, " (forced-g4)"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave5", "", g4_env, " (forced-g4)"),
+        gt("initcheck", "hydra3_gtest_v71_g4_wave5", "", g4_env, " (forced-g4)"),
+        gt("synccheck", "hydra3_gtest_v71_g4_wave5", "", g4_env, " (forced-g4)"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave6", "", g4_env, " (forced-g4)"),
+        gt("initcheck", "hydra3_gtest_v71_g4_wave6", "", g4_env, " (forced-g4)"),
+        gt("synccheck", "hydra3_gtest_v71_g4_wave6", "", g4_env, " (forced-g4)"),
         ("memcheck", "mahcu_cuda_parity", mahcu, [assets], {}),
         gt("racecheck", "hydra3_gtest_g4_wave5"),
         gt("memcheck", "hydra3_gtest_g4_wave6"),
@@ -104,6 +117,41 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
     jobs += [
         gt("racecheck", "hydra3_gtest_g4_wave3", G4W3_RC),
         gt("racecheck", "hydra3_gtest_g4_wave4", G4W4_RC),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave2",
+            "-*BucketedBcGraphRunnerG4MatchesEager",
+            g4_env,
+            " (forced-g4)",
+        ),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave3",
+            "-*FullModelWave3GraphReplayParity",
+            g4_env,
+            " (forced-g4)",
+        ),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave4",
+            "-*FullModelWave4B8GraphReplayParity",
+            g4_env,
+            " (forced-g4)",
+        ),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave5",
+            "-*FullModelWave5B8GraphReplayParity",
+            g4_env,
+            " (forced-g4)",
+        ),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave6",
+            "-*GraphReplay*",
+            g4_env,
+            " (forced-g4)",
+        ),
         gt("racecheck", "hydra3_gtest_v7_rl", V7RL_RC),
         gt("racecheck", "hydra3_gtest_v7_rl_run5"),
     ]

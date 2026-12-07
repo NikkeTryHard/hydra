@@ -95,6 +95,7 @@ __device__ __forceinline__ void actor_row_bwd(
     int b,
     int lane,
     float inv_aw,
+    float ls_eff,
     float& a_ce,
     float& a_ent
 ) {
@@ -143,8 +144,7 @@ __device__ __forceinline__ void actor_row_bwd(
     const sz cr = static_cast<sz>(off) + static_cast<sz>(ch);
     const int kd =
         (v.desc_i8 != nullptr) ? static_cast<int>(v.desc_i8[cr * kActionWidth + 1U]) : -1;
-    const float eps =
-        (cfg.label_smoothing > 0.0F && lc > 2 && kd != 9 && kd != 10) ? cfg.label_smoothing : 0.0F;
+    const float eps = (ls_eff > 0.0F && lc > 2 && kd != 9 && kd != 10) ? ls_eff : 0.0F;
     const float eu = eps / static_cast<float>(lc);
     const float gsc = aw * inv_aw;
     for (int k = lane; k < lc; k += 32) {
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
     BcV71LossViews v
 ) {
     __shared__ float s_red[kLossWarps][4];
-    __shared__ float s_inv[2];
+    __shared__ float s_inv[3];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -204,11 +204,18 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
             v.d_losses_out[5] = static_cast<float>(cfg.batch);
         }
     }
+    if (warp == 0 && lane == 2) {
+        const float ls_raw = (has_act && v.d_logits != nullptr && v.d_label_smoothing != nullptr)
+            ? *v.d_label_smoothing
+            : cfg.label_smoothing;
+        s_inv[2] = (ls_raw > 0.0F) ? fminf(ls_raw, 1.0F) : 0.0F;
+    }
     __syncthreads();
 
     // Pass 2: actor BC, unconditional soft 4-class critic CE, and MEAN-reduced B3 outcome CE.
     const float inv_aw = s_inv[0];
     const float inv_b3 = s_inv[1];
+    const float ls_eff = s_inv[2];
     const float inv_b = (cfg.batch > 0) ? (1.0F / static_cast<float>(cfg.batch)) : 0.0F;
     float a_ce = 0.0F;
     float a_ent = 0.0F;
@@ -217,7 +224,7 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_bc_loss_bwd_kernel(
     const int stride = static_cast<int>(gridDim.x) * kLossWarps;
     for (int b = static_cast<int>(blockIdx.x) * kLossWarps + warp; b < cfg.batch; b += stride) {
         if (has_act) {
-            actor_row_bwd(cfg, v, b, lane, inv_aw, a_ce, a_ent);
+            actor_row_bwd(cfg, v, b, lane, inv_aw, ls_eff, a_ce, a_ent);
         }
         if (has_val && lane == 0) {
             const sz vb = static_cast<sz>(b) * 4U;

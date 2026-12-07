@@ -2,8 +2,10 @@
 #include <tuple>
 
 #include "cli_common.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl_state.hpp"
 
@@ -270,13 +272,31 @@ void probe_g1(Ctx& c, int lb) {
     const auto& cf = c.m[0]->config();
     const auto nh = static_cast<sz>(cf.heads);
     const sz tot = static_cast<sz>(cf.depth) * nh;
+    const bool g4_w3 = (c.m[0]->precision() == PrecisionMode::Bf16Sr) &&
+        hydra3::query_device_profile().is_g4 && ((cf.width % 8) == 0) && ((cf.ff % 8) == 0) &&
+        (c.tws->v_bank_bf16 != nullptr) && !c.tws->blocks.empty() &&
+        (c.tws->blocks[0].ln_attn_bf16 != nullptr);
+    const bool g4_w4_base = g4_w3 && (cf.head_dim() == 64);
     VF hg(tot * 4U);
     cuda_check(cudaMemsetAsync(c.d_g1, 0, tot * 16U, c.s), "ppo v71 zero g1");
     for (int l = 0; l < cf.depth; ++l) {
         const auto& bk = c.tws->blocks[static_cast<sz>(l)];
         float* dg = c.d_g1 + static_cast<sz>(l) * nh * 4U;
-        const AV av{bk.q_norm, bk.k_norm, bk.qgkv, c.tws->dx_tmp0, nullptr, nullptr, dg};
-        kernels::launch_v71_attn_g1_fwd({bp, 39, cf.heads, cf.head_dim(), true}, av, c.s);
+        __nv_bfloat16* out_bf16 =
+            (c.tws->dx_tmp0_bf16 != nullptr) ? c.tws->dx_tmp0_bf16 : bk.attn_gated_bf16;
+        if (g4_w4_base && bk.qgkv_bf16 != nullptr && bk.q_norm_bf16 != nullptr &&
+            bk.k_norm_bf16 != nullptr && out_bf16 != nullptr) {
+            kernels::AttnG1TcG4FwdViews av{};
+            av.out_gated_bf16 = out_bf16;
+            av.g1_head_stats = dg;
+            av.q_norm_bf16 = bk.q_norm_bf16;
+            av.k_norm_bf16 = bk.k_norm_bf16;
+            av.qgkv_bf16 = bk.qgkv_bf16;
+            kernels::launch_v71_attn_g1_fwd_tc_g4({bp, 39, cf.heads, cf.head_dim(), true}, av, c.s);
+        } else {
+            const AV av{bk.q_norm, bk.k_norm, bk.qgkv, c.tws->dx_tmp0, nullptr, nullptr, dg};
+            kernels::launch_v71_attn_g1_fwd({bp, 39, cf.heads, cf.head_dim(), true}, av, c.s);
+        }
     }
     c.cp(hg.data(), c.d_g1, tot * 16U, kD2H);
     cuda_check(cudaStreamSynchronize(c.s), "ppo v71 g1 sync");

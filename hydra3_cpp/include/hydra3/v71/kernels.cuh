@@ -221,6 +221,9 @@ struct ScorerEditV71FwdViews {
     const float* null_tile = nullptr;  // [W]
     float* edit_in_out = nullptr;  // [cand_cap, 6W] (padded rows strictly zeroed!)
     float* desc_in_out = nullptr;  // [cand_cap, 4W] (padded rows strictly zeroed!)
+    // Wave 6 optional direct BF16 outputs (eliminates standalone f32->bf16 cast on G4 Bf16Sr):
+    __nv_bfloat16* edit_in_bf16_out = nullptr;  // [cand_cap, 6W]
+    __nv_bfloat16* desc_in_bf16_out = nullptr;  // [cand_cap, 4W]
 };
 
 struct ScorerEditV71BwdViews {

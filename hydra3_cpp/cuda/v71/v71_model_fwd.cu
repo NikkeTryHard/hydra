@@ -6,6 +6,8 @@
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 
@@ -28,10 +30,21 @@ struct V71LinearFwdArgs {
     bool accumulate = false;
 };
 
+void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s);
+
 namespace {
 
 constexpr int kHelperThreads = 256;
 constexpr unsigned int kMaxHelperBlocks = 1024U;
+using Sz = std::size_t;
+
+__device__ __forceinline__ Sz g_tid() noexcept {
+    return static_cast<Sz>(blockIdx.x) * static_cast<Sz>(blockDim.x) + static_cast<Sz>(threadIdx.x);
+}
+
+__device__ __forceinline__ Sz g_stride() noexcept {
+    return static_cast<Sz>(gridDim.x) * static_cast<Sz>(blockDim.x);
+}
 
 __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_bias_f32_kernel(
     float* __restrict__ y,
@@ -39,14 +52,8 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_bias_f32_kernel(
     int rows,
     int cols
 ) {
-    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    const auto cols_sz = static_cast<std::size_t>(cols);
-    for (std::size_t i = tid; i < total; i += stride) {
+    const Sz cols_sz = static_cast<Sz>(cols), total = static_cast<Sz>(rows) * cols_sz;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
         y[i] += bias[i % cols_sz];
     }
 }
@@ -58,47 +65,106 @@ __global__ void __launch_bounds__(kHelperThreads, 4) v71_add_roles_f32_kernel(
     int seq_len,
     int width
 ) {
-    const std::size_t sw = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(width);
-    const std::size_t total = static_cast<std::size_t>(batch) * sw;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
+    const Sz sw = static_cast<Sz>(seq_len) * static_cast<Sz>(width);
+    const Sz total = static_cast<Sz>(batch) * sw;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
         stem[i] += roles[i % sw];
     }
 }
 
-__global__ void __launch_bounds__(kHelperThreads, 4) v71_add_inplace_f32_kernel(
-    float* __restrict__ dst,
-    const float* __restrict__ src,
-    std::size_t numel
-) {
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < numel; i += stride) {
+__global__ void __launch_bounds__(
+    kHelperThreads,
+    4
+) v71_add_inplace_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, Sz numel) {
+    for (Sz i = g_tid(), st = g_stride(); i < numel; i += st) {
         dst[i] += src[i];
     }
 }
 
-[[nodiscard]] unsigned int helper_grid(std::size_t total) noexcept {
-    const std::size_t need = (total + static_cast<std::size_t>(kHelperThreads) - 1U) /
-        static_cast<std::size_t>(kHelperThreads);
-    return static_cast<unsigned int>(std::min<std::size_t>(need, kMaxHelperBlocks));
+__global__ void __launch_bounds__(kHelperThreads, 4) v71_gather_token_slice_kernel(
+    const float* __restrict__ enc_h,
+    float* __restrict__ out,
+    int batch,
+    int start_tok,
+    int count,
+    int width
+) {
+    const Sz w_sz = static_cast<Sz>(width), cnt_sz = static_cast<Sz>(count);
+    const Sz total = static_cast<Sz>(batch) * cnt_sz * w_sz;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
+        const Sz col = i % w_sz, bt = i / w_sz, b = bt / cnt_sz, t = bt - b * cnt_sz;
+        const Sz src_idx =
+            (b * static_cast<Sz>(kTokenCount) + static_cast<Sz>(start_tok) + t) * w_sz + col;
+        out[i] = enc_h[src_idx];
+    }
+}
+
+__global__ void __launch_bounds__(kHelperThreads, 4) v71_gather_b3_pair_kernel(
+    const float* __restrict__ enc_h,
+    float* __restrict__ b3_in,
+    int batch,
+    int width
+) {
+    const Sz w_sz = static_cast<Sz>(width), two_w = 2U * w_sz;
+    const Sz total = static_cast<Sz>(batch) * two_w;
+    for (Sz i = g_tid(), st = g_stride(); i < total; i += st) {
+        const Sz b = i / two_w, off = i - b * two_w;
+        const Sz tok = static_cast<Sz>((off < w_sz) ? kSelfSeatToken : kMatchToken);
+        const Sz col = (off < w_sz) ? off : (off - w_sz);
+        b3_in[i] = enc_h[(b * static_cast<Sz>(kTokenCount) + tok) * w_sz + col];
+    }
+}
+
+[[nodiscard]] unsigned int helper_grid(Sz total) noexcept {
+    const Sz need =
+        (total + static_cast<Sz>(kHelperThreads) - 1U) / static_cast<Sz>(kHelperThreads);
+    return static_cast<unsigned int>(std::min<Sz>(need, kMaxHelperBlocks));
 }
 
 }  // namespace
+
+void v71_gather_token_slice(
+    const float* enc_h,
+    float* out,
+    int batch,
+    int start_tok,
+    int count,
+    int width,
+    cudaStream_t s
+) {
+    if (batch <= 0 || count <= 0 || width <= 0) {
+        return;
+    }
+    const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(count) * static_cast<Sz>(width);
+    v71_gather_token_slice_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
+        enc_h,
+        out,
+        batch,
+        start_tok,
+        count,
+        width
+    );
+}
+
+void v71_gather_b3_pair(const float* enc_h, float* b3_in, int batch, int width, cudaStream_t s) {
+    if (batch <= 0 || width <= 0) {
+        return;
+    }
+    const Sz n = static_cast<Sz>(batch) * 2U * static_cast<Sz>(width);
+    v71_gather_b3_pair_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
+        enc_h,
+        b3_in,
+        batch,
+        width
+    );
+}
 
 void v71_add_bias_f32(float* y, const float* bias, int rows, int cols, cudaStream_t s) {
     if (rows <= 0 || cols <= 0 || y == nullptr || bias == nullptr) {
         return;
     }
-    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-    v71_add_bias_f32_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(y, bias, rows, cols);
+    const Sz n = static_cast<Sz>(rows) * static_cast<Sz>(cols);
+    v71_add_bias_f32_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(y, bias, rows, cols);
 }
 
 void v71_add_roles_f32(
@@ -112,9 +178,8 @@ void v71_add_roles_f32(
     if (batch <= 0 || seq_len <= 0 || width <= 0 || stem == nullptr || roles == nullptr) {
         return;
     }
-    const std::size_t total = static_cast<std::size_t>(batch) * static_cast<std::size_t>(seq_len) *
-        static_cast<std::size_t>(width);
-    v71_add_roles_f32_kernel<<<helper_grid(total), kHelperThreads, 0U, s>>>(
+    const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(seq_len) * static_cast<Sz>(width);
+    v71_add_roles_f32_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
         stem,
         roles,
         batch,
@@ -123,7 +188,7 @@ void v71_add_roles_f32(
     );
 }
 
-void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s) {
+void v71_add_inplace_f32(float* dst, const float* src, Sz numel, cudaStream_t s) {
     if (numel == 0U || dst == nullptr || src == nullptr) {
         return;
     }
@@ -137,7 +202,7 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
     const bool can_bf16 = (a.precision == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
         (a.bf16_x != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (can_bf16) {
-        const std::size_t x_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.k);
+        const Sz x_elems = static_cast<Sz>(a.m) * static_cast<Sz>(a.k);
         kernels::launch_v71_cast_f32_to_bf16(a.x_f32, a.bf16_x, x_elems, false, 0ULL, 0U, s);
         const GemmKey key{
             a.m,
@@ -171,117 +236,6 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
 
 }  // namespace detail
 
-V71ForwardWorkspace::V71ForwardWorkspace(
-    V71ModelConfig cfg_in,
-    int max_batch_in,
-    int max_cands_in,
-    PrecisionMode precision_in
-)
-    : cfg(cfg_in), precision(precision_in), max_batch(max_batch_in), max_cands(max_cands_in) {
-    cfg.validate();
-    if (max_batch <= 0) {
-        throw std::invalid_argument("V71ForwardWorkspace max_batch must be positive");
-    }
-    if (max_cands < 0) {
-        throw std::invalid_argument("V71ForwardWorkspace max_cands must be non-negative");
-    }
-
-    const auto b = static_cast<std::size_t>(max_batch);
-    const auto bt = b * static_cast<std::size_t>(kTokenCount);
-    const auto w = static_cast<std::size_t>(cfg.width);
-    const auto h = static_cast<std::size_t>(cfg.heads);
-    const auto f = static_cast<std::size_t>(cfg.ff);
-    const auto q_ar = static_cast<std::size_t>(cfg.attnres_queries());
-    const auto mc = static_cast<std::size_t>(max_cands);
-    const auto ps = static_cast<std::size_t>(cfg.pma_seeds);
-
-    ArenaPlanner p;
-    const std::size_t o_vbank = p.reserve<float>(q_ar * bt * w, 64U);
-    const std::size_t o_xnorm = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_rstd = p.reserve<float>(bt, 64U);
-    const std::size_t o_qgkv = p.reserve<float>(bt * 4U * w, 64U);
-    const std::size_t o_qnorm = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_knorm = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_qrstd = p.reserve<float>(bt * h, 64U);
-    const std::size_t o_krstd = p.reserve<float>(bt * h, 64U);
-    const std::size_t o_agated = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_subout = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_ffpre = p.reserve<float>(bt * f, 64U);
-    const std::size_t o_ffact = p.reserve<float>(bt * f, 64U);
-    const std::size_t o_encfin = p.reserve<float>(bt * w, 64U);
-
-    const bool has_scorer = (!cfg.is_priv_critic && mc > 0U);
-    const std::size_t o_ein = has_scorer ? p.reserve<float>(mc * 6U * w, 64U) : 0U;
-    const std::size_t o_eh = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_eout = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_din = has_scorer ? p.reserve<float>(mc * 4U * w, 64U) : 0U;
-    const std::size_t o_dout = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sn0 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sh1 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_srstd = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
-    const std::size_t o_zraw = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
-
-    const std::size_t o_pmak = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_pmav = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_pmap = p.reserve<float>(b * ps * w, 64U);
-    const std::size_t o_ch0 = p.reserve<float>(b * w, 64U);
-    const std::size_t o_ch1 = p.reserve<float>(b * w, 64U);
-    const std::size_t o_cres = p.reserve<float>(b * w, 64U);
-    const std::size_t o_cout = p.reserve<float>(b * w, 64U);
-    const std::size_t o_priv = cfg.is_priv_critic ? p.reserve<float>(b * w, 64U) : 0U;
-
-    f32_arena.allocate(p.total_bytes(256U));
-    v_bank = f32_arena.at<float>(o_vbank);
-    x_norm = f32_arena.at<float>(o_xnorm);
-    rstd_tmp = f32_arena.at<float>(o_rstd);
-    qgkv = f32_arena.at<float>(o_qgkv);
-    q_norm = f32_arena.at<float>(o_qnorm);
-    k_norm = f32_arena.at<float>(o_knorm);
-    q_rstd = f32_arena.at<float>(o_qrstd);
-    k_rstd = f32_arena.at<float>(o_krstd);
-    attn_gated = f32_arena.at<float>(o_agated);
-    sub_out = f32_arena.at<float>(o_subout);
-    ff_pre = f32_arena.at<float>(o_ffpre);
-    ff_act = f32_arena.at<float>(o_ffact);
-    enc_final = f32_arena.at<float>(o_encfin);
-
-    if (has_scorer) {
-        edit_in = f32_arena.at<float>(o_ein);
-        edit_h = f32_arena.at<float>(o_eh);
-        edit_out = f32_arena.at<float>(o_eout);
-        desc_in = f32_arena.at<float>(o_din);
-        desc_out = f32_arena.at<float>(o_dout);
-        score_n0 = f32_arena.at<float>(o_sn0);
-        score_h1 = f32_arena.at<float>(o_sh1);
-        score_rstd = f32_arena.at<float>(o_srstd);
-        z_raw = f32_arena.at<float>(o_zraw);
-    }
-
-    pma_k = f32_arena.at<float>(o_pmak);
-    pma_v = f32_arena.at<float>(o_pmav);
-    pma_pool = f32_arena.at<float>(o_pmap);
-    critic_h0 = f32_arena.at<float>(o_ch0);
-    critic_h1 = f32_arena.at<float>(o_ch1);
-    critic_res = f32_arena.at<float>(o_cres);
-    critic_out = f32_arena.at<float>(o_cout);
-    priv_proj_out = cfg.is_priv_critic ? f32_arena.at<float>(o_priv) : nullptr;
-
-    if (precision == PrecisionMode::Bf16Sr) {
-        const auto tw = static_cast<std::size_t>(cfg.token_width);
-        const std::size_t enc_max = bt * std::max({tw, w, f});
-        const std::size_t sc_max = has_scorer ? (mc * 6U * w) : 0U;
-        const std::size_t need = std::max(enc_max, sc_max);
-        ArenaPlanner bp;
-        const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need, 64U);
-        bf16_arena.allocate(bp.total_bytes(256U));
-        bf16_act_a = bf16_arena.at<__nv_bfloat16>(o_ba);
-        bf16_act_b = nullptr;
-    } else {
-        bf16_act_a = nullptr;
-        bf16_act_b = nullptr;
-    }
-}
-
 V71PolicyRunner::V71PolicyRunner(std::size_t cublas_ws_bytes, bool allow_inplace_reduction)
     : cublas_(cublas_ws_bytes, allow_inplace_reduction) {}
 
@@ -308,110 +262,226 @@ void V71PolicyRunner::forward(
     const V71ModelConfig& cfg = params.config();
     const V71ParamIds& ids = params.ids();
     const PrecisionMode prec = params.precision();
-    const int B = in.batch;
-    const int BT = B * kTokenCount;
-    const int W = cfg.width;
-    const int H = cfg.heads;
-    const int HD = cfg.head_dim();
-    const int F = cfg.ff;
-    const int Q_ar = cfg.attnres_queries();
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
+    const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
+    const bool g4_w3 = g4_bf16 && ((W % 8) == 0) && ((F % 8) == 0) && (ws.v_bank_bf16 != nullptr);
+    const bool g4_w4 = g4_w3 && (HD == 64) && (ws.qgkv_bf16 != nullptr);
     const auto w_sz = static_cast<std::size_t>(W);
     const std::size_t bt_w = static_cast<std::size_t>(BT) * w_sz;
+    auto pw = [&](int id) noexcept {
+        return params.f32_ptr(id);
+    };
 
+    auto lin_impl = [&](bool precast,
+                        PrecisionMode mode,
+                        int m,
+                        int n,
+                        int k,
+                        const float* x,
+                        int w_id,
+                        int b_id,
+                        float* y) {
+        const bool is_bf = (mode == PrecisionMode::Bf16Sr);
+        const detail::V71LinearFwdArgs args{
+            &cublas_,
+            mode,
+            m,
+            n,
+            k,
+            x,
+            pw(w_id),
+            is_bf ? params.bf16_ptr(w_id) : nullptr,
+            (b_id >= 0) ? pw(b_id) : nullptr,
+            y,
+            is_bf ? ws.bf16_act_a : nullptr,
+            false
+        };
+        if (precast) {
+            detail::v71_linear_fwd_precast_bf16(args, stream);
+        } else {
+            detail::v71_linear_fwd(args, stream);
+        }
+    };
     auto lin =
         [&](PrecisionMode mode, int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
-            const detail::V71LinearFwdArgs args{
-                &cublas_,
-                mode,
-                m,
-                n,
-                k,
-                x,
-                params.f32_ptr(w_id),
-                (mode == PrecisionMode::Bf16Sr) ? params.bf16_ptr(w_id) : nullptr,
-                (b_id >= 0) ? params.f32_ptr(b_id) : nullptr,
-                y,
-                (mode == PrecisionMode::Bf16Sr) ? ws.bf16_act_a : nullptr,
-                false
-            };
-            detail::v71_linear_fwd(args, stream);
+            lin_impl(false, mode, m, n, k, x, w_id, b_id, y);
+        };
+    auto lin_pre = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin_impl(g4_bf16, prec, m, n, k, x, w_id, b_id, y);
+    };
+    auto lin_pre_bf16_out =
+        [&](int m, int n, int k, const __nv_bfloat16* x_bf, int w_id, __nv_bfloat16* y_bf) {
+            constexpr auto kDef = GemmEpilogue::Default;
+            const auto* wb = params.bf16_ptr(w_id);
+            cublas_.linear_bf16(m, n, k, x_bf, wb, nullptr, y_bf, kDef, nullptr, stream);
         };
     auto f32_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
         lin(PrecisionMode::Fp32, m, n, k, x, w_id, b_id, y);
     };
-    auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd) {
-        const float* g = (g_id >= 0) ? params.f32_ptr(g_id) : nullptr;
-        kernels::launch_v71_rmsnorm_fwd({rows, W, cfg.rms_eps, false}, {x, g, y, rstd}, stream);
+    auto hd_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin(head_prec, m, n, k, x, w_id, b_id, y);
     };
-    auto gelu = [&](int rows, int cols, const float* x, int b_id, float* y) {
-        const float* b = (b_id >= 0) ? params.f32_ptr(b_id) : nullptr;
-        kernels::launch_v71_gelu_erff_fwd(
-            {rows, cols, b != nullptr},
-            {x, b, y, nullptr, nullptr, nullptr},
-            stream
-        );
+    auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd, bool fuse = false) {
+        const float* g = (g_id >= 0) ? pw(g_id) : nullptr;
+        if (fuse && g4_bf16) {
+            kernels::launch_v71_rmsnorm_fwd_bf16_g4(
+                {rows, W, cfg.rms_eps, false},
+                {x, g, y, ws.bf16_act_a, rstd},
+                stream
+            );
+        } else {
+            kernels::launch_v71_rmsnorm_fwd({rows, W, cfg.rms_eps, false}, {x, g, y, rstd}, stream);
+        }
     };
-    const float* ar_q = params.f32_ptr(ids.attnres_q);
-    auto attnres = [&](int s) {
-        kernels::launch_v71_sublayer_attnres_fwd(
-            {BT, W, s + 1, Q_ar, cfg.rms_eps},
-            {ws.v_bank, ar_q + static_cast<std::size_t>(s) * w_sz, ws.sub_out, nullptr, nullptr},
-            stream
-        );
+    auto gelu = [&](int rows, int cols, const float* x, int b_id, float* y, bool fuse = false) {
+        const float* b = (b_id >= 0) ? pw(b_id) : nullptr;
+        if (fuse && g4_bf16) {
+            kernels::launch_v71_gelu_erff_fwd_bf16_g4(
+                {rows, cols, b != nullptr},
+                {x, b, y, ws.bf16_act_a, nullptr, nullptr, nullptr},
+                stream
+            );
+        } else {
+            kernels::launch_v71_gelu_erff_fwd(
+                {rows, cols, b != nullptr},
+                {x, b, y, nullptr, nullptr, nullptr},
+                stream
+            );
+        }
+    };
+    const float* ar_q = pw(ids.attnres_q);
+    auto attnres_rms = [&](int s_idx, int g_id, float* ln_f32, bool is_final) {
+        const auto su = static_cast<std::size_t>(s_idx);
+        const kernels::SublayerAttnResConfig ac{BT, W, s_idx + 1, Q_ar, cfg.rms_eps};
+        if (g4_w3) {
+            const kernels::AttnResRmsNormBf16G4FwdViews v{
+                ws.v_bank_bf16,
+                ar_q + su * w_sz,
+                pw(g_id),
+                nullptr,
+                is_final ? ln_f32 : nullptr,
+                is_final ? nullptr : ws.bf16_act_a
+            };
+            kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
+        } else {
+            kernels::launch_v71_sublayer_attnres_fwd(
+                ac,
+                {ws.v_bank, ar_q + su * w_sz, ws.sub_out, nullptr, nullptr},
+                stream
+            );
+            rms(BT, ws.sub_out, g_id, ln_f32, ws.rstd_tmp, !is_final);
+        }
+    };
+    auto post_norm = [&](const float* x, const __nv_bfloat16* x_bf, int g_id, int bank_idx) {
+        const std::size_t off = static_cast<std::size_t>(bank_idx) * bt_w;
+        if (g4_w3) {
+            kernels::launch_v71_rmsnorm_fwd_bf16_g4(
+                {BT, W, cfg.rms_eps, false},
+                {x, pw(g_id), nullptr, ws.v_bank_bf16 + off, nullptr, x_bf},
+                stream
+            );
+        } else {
+            rms(BT, x, g_id, ws.v_bank + off, ws.rstd_tmp);
+        }
     };
 
-    // 1. Stem: linear + roles + stem RMSNorm -> v_bank[0].
+    // 1. Stem: linear + roles + stem RMSNorm -> v_bank[0] (or v_bank_bf16[0]).
     lin(prec, BT, W, cfg.token_width, in.tokens_f32, ids.feat_w, ids.feat_b, ws.sub_out);
-    detail::v71_add_roles_f32(ws.sub_out, params.f32_ptr(ids.roles), B, kTokenCount, W, stream);
-    rms(BT, ws.sub_out, ids.stem_norm, ws.v_bank, ws.rstd_tmp);
+    detail::v71_add_roles_f32(ws.sub_out, pw(ids.roles), B, kTokenCount, W, stream);
+    post_norm(ws.sub_out, nullptr, ids.stem_norm, 0);
 
     // 2. Depth blocks: Full 16-sublayer AttnRes + Peri-LN + Post-Norm G1 + QK-RMSNorm + erff FFN.
+    const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
+    const kernels::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
     for (int l = 0; l < cfg.depth; ++l) {
         const auto& b_ids = ids.blocks[static_cast<std::size_t>(l)];
-        const int s_attn = 2 * l;
-        const int s_ff = 2 * l + 1;
+        const int s_attn = 2 * l, s_ff = 2 * l + 1;
 
-        attnres(s_attn);
-        rms(BT, ws.sub_out, b_ids.norm_attn, ws.x_norm, ws.rstd_tmp);
-        lin(prec, BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
-        kernels::launch_v71_qk_rmsnorm_fwd(
-            {BT, H, HD, 4 * W, cfg.rms_eps},
-            {ws.qgkv,
-             params.f32_ptr(b_ids.q_norm),
-             params.f32_ptr(b_ids.k_norm),
-             ws.q_norm,
-             ws.k_norm,
-             ws.q_rstd,
-             ws.k_rstd},
-            stream
-        );
-        kernels::launch_v71_attn_g1_fwd(
-            {B, kTokenCount, H, HD, false},
-            {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated, nullptr, nullptr, nullptr},
-            stream
-        );
-        lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
-        rms(BT,
-            ws.sub_out,
-            b_ids.post_attn_norm,
-            ws.v_bank + static_cast<std::size_t>(s_attn + 1) * bt_w,
-            ws.rstd_tmp);
+        attnres_rms(s_attn, b_ids.norm_attn, ws.x_norm, false);
+        if (g4_w4) {
+            lin_pre_bf16_out(BT, 4 * W, W, ws.bf16_act_a, b_ids.qgkv_w, ws.qgkv_bf16);
+            const kernels::QkRmsNormBf16G4FwdViews qv{
+                ws.qgkv_bf16,
+                pw(b_ids.q_norm),
+                pw(b_ids.k_norm),
+                ws.q_norm_bf16,
+                ws.k_norm_bf16
+            };
+            kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
+            kernels::AttnG1TcG4FwdViews av{};
+            av.out_gated_bf16 = ws.bf16_act_a;
+            av.q_norm_bf16 = ws.q_norm_bf16;
+            av.k_norm_bf16 = ws.k_norm_bf16;
+            av.qgkv_bf16 = ws.qgkv_bf16;
+            kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            lin_pre_bf16_out(BT, W, W, ws.bf16_act_a, b_ids.attn_out_w, ws.act_bf16_out);
+            post_norm(nullptr, ws.act_bf16_out, b_ids.post_attn_norm, s_attn + 1);
+        } else {
+            lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
+            const kernels::QkRmsNormFwdViews qv{
+                ws.qgkv,
+                pw(b_ids.q_norm),
+                pw(b_ids.k_norm),
+                ws.q_norm,
+                ws.k_norm,
+                ws.q_rstd,
+                ws.k_rstd
+            };
+            kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
+            if (g4_bf16) {
+                const bool precast_attn = (HD == 64), zero_f32 = g4_w3 && precast_attn;
+                const kernels::AttnG1TcG4FwdViews av{
+                    ws.q_norm,
+                    ws.k_norm,
+                    ws.qgkv,
+                    zero_f32 ? nullptr : ws.attn_gated,
+                    precast_attn ? ws.bf16_act_a : nullptr
+                };
+                kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+                lin_impl(
+                    precast_attn,
+                    prec,
+                    BT,
+                    W,
+                    W,
+                    ws.attn_gated,
+                    b_ids.attn_out_w,
+                    -1,
+                    ws.sub_out
+                );
+            } else {
+                kernels::launch_v71_attn_g1_fwd(
+                    acfg,
+                    {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated},
+                    stream
+                );
+                lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+            }
+            post_norm(ws.sub_out, nullptr, b_ids.post_attn_norm, s_attn + 1);
+        }
 
-        attnres(s_ff);
-        rms(BT, ws.sub_out, b_ids.norm_ff, ws.x_norm, ws.rstd_tmp);
-        lin(prec, BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
-        gelu(BT, F, ws.ff_pre, b_ids.ff0_b, ws.ff_act);
-        lin(prec, BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
-        rms(BT,
-            ws.sub_out,
-            b_ids.post_ff_norm,
-            ws.v_bank + static_cast<std::size_t>(s_ff + 1) * bt_w,
-            ws.rstd_tmp);
+        attnres_rms(s_ff, b_ids.norm_ff, ws.x_norm, false);
+        if (g4_w4) {
+            lin_pre_bf16_out(BT, F, W, ws.bf16_act_a, b_ids.ff0_w, ws.act_bf16_out);
+            kernels::GeluBf16G4Views gv{};
+            gv.bias = pw(b_ids.ff0_b);
+            gv.y_bf16_out = ws.bf16_act_a;
+            gv.x_bf16_in = ws.act_bf16_out;
+            kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT, F, true}, gv, stream);
+            lin_pre_bf16_out(BT, W, F, ws.bf16_act_a, b_ids.ff2_w, ws.act_bf16_out);
+            post_norm(nullptr, ws.act_bf16_out, b_ids.post_ff_norm, s_ff + 1);
+        } else {
+            lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
+            gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);
+            lin_pre(BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
+            post_norm(ws.sub_out, nullptr, b_ids.post_ff_norm, s_ff + 1);
+        }
     }
 
     // 3. Final encoder AttnRes + final RMSNorm.
-    attnres(cfg.sublayer_count());
-    rms(BT, ws.sub_out, ids.final_norm, ws.enc_final, ws.rstd_tmp);
+    attnres_rms(cfg.sublayer_count(), ids.final_norm, ws.enc_final, true);
     if (out.enc_final_out != nullptr && out.enc_final_out != ws.enc_final) {
         cuda_check(
             cudaMemcpyAsync(
@@ -442,8 +512,8 @@ void V71PolicyRunner::forward(
             stream
         );
         lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_out);
-        gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h);
-        lin(prec, eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
+        gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h, true);
+        lin_pre(eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
         detail::v71_add_inplace_f32(
             ws.desc_out,
@@ -451,8 +521,8 @@ void V71PolicyRunner::forward(
             static_cast<std::size_t>(eff_cap) * w_sz,
             stream
         );
-        rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd);
-        lin(prec, eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
+        rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd, true);
+        lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
         gelu(eff_cap, W, ws.edit_out, ids.score1_b, ws.score_h1);
         kernels::launch_v71_scorer_dot_softcap_fwd(
             {in.total_cands, eff_cap, W, cfg.logit_softcap, cfg.rms_eps},
@@ -464,24 +534,17 @@ void V71PolicyRunner::forward(
     // 5. PMA-4 + SimBaV2 + 4c/21-bin HL-Gauss Critic (+ optional C1 privileged residual),
     // strictly IEEE FP32 across all PrecisionModes.
     if (out.value_4c_out != nullptr || out.value_hl_out != nullptr) {
-        f32_lin(BT, W, W, ws.enc_final, ids.pma_k_w, -1, ws.pma_k);
-        f32_lin(BT, W, W, ws.enc_final, ids.pma_v_w, -1, ws.pma_v);
+        hd_lin(BT, W, W, ws.enc_final, ids.pma_k_w, -1, ws.pma_k);
+        hd_lin(BT, W, W, ws.enc_final, ids.pma_v_w, -1, ws.pma_v);
         kernels::launch_v71_pma4_fwd(
             {B, kTokenCount, cfg.pma_seeds, H, HD},
             {params.f32_ptr(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, nullptr},
             stream
         );
-        f32_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
+        hd_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
         if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-            f32_lin(
-                B,
-                W,
-                cfg.priv_feat_dim,
-                in.priv_feats_f32,
-                ids.priv_proj_w,
-                -1,
-                ws.priv_proj_out
-            );
+            const int pd = cfg.priv_feat_dim;
+            hd_lin(B, W, pd, in.priv_feats_f32, ids.priv_proj_w, -1, ws.priv_proj_out);
             detail::v71_add_inplace_f32(
                 ws.critic_h0,
                 ws.priv_proj_out,
@@ -489,49 +552,25 @@ void V71PolicyRunner::forward(
                 stream
             );
         }
-        f32_lin(B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_res);
+        hd_lin(B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_res);
         gelu(B, W, ws.critic_res, -1, ws.critic_h1);
-        f32_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
+        hd_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
         kernels::launch_v71_simbav2_fwd(
             {B, W, cfg.rms_eps},
-            {ws.critic_h0, ws.critic_res, params.f32_ptr(ids.simba_alpha), ws.critic_out, nullptr},
+            {ws.critic_h0, ws.critic_res, pw(ids.simba_alpha), ws.critic_out, nullptr},
             stream
         );
+        const int c4 = cfg.critic_classes, hb = cfg.hl_gauss_bins;
         if (out.value_4c_out != nullptr) {
-            f32_lin(
-                B,
-                cfg.critic_classes,
-                W,
-                ws.critic_out,
-                ids.critic_4c_w,
-                ids.critic_4c_b,
-                out.value_4c_out
-            );
+            f32_lin(B, c4, W, ws.critic_out, ids.critic_4c_w, ids.critic_4c_b, out.value_4c_out);
             if (cfg.is_priv_critic) {
-                f32_lin(
-                    B,
-                    cfg.critic_classes,
-                    W,
-                    ws.critic_out,
-                    ids.priv_delta_w,
-                    -1,
-                    ws.priv_proj_out
-                );
-                const auto v4_n =
-                    static_cast<std::size_t>(B) * static_cast<std::size_t>(cfg.critic_classes);
+                f32_lin(B, c4, W, ws.critic_out, ids.priv_delta_w, -1, ws.priv_proj_out);
+                const auto v4_n = static_cast<std::size_t>(B) * static_cast<std::size_t>(c4);
                 detail::v71_add_inplace_f32(out.value_4c_out, ws.priv_proj_out, v4_n, stream);
             }
         }
         if (out.value_hl_out != nullptr) {
-            f32_lin(
-                B,
-                cfg.hl_gauss_bins,
-                W,
-                ws.critic_out,
-                ids.critic_hl_w,
-                ids.critic_hl_b,
-                out.value_hl_out
-            );
+            f32_lin(B, hb, W, ws.critic_out, ids.critic_hl_w, ids.critic_hl_b, out.value_hl_out);
         }
     }
 }

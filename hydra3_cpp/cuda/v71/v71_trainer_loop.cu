@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -23,6 +24,7 @@ struct V71BwdLinearArgs {
     const float* dy = nullptr;
     const float* x_or_w_f32 = nullptr;
     const __nv_bfloat16* w_bf16 = nullptr;
+    const __nv_bfloat16* x_bf16 = nullptr;
     float* out_f32 = nullptr;
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
@@ -38,20 +40,12 @@ void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s) {
         (a.bf16_a != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (bf16) {
         if (!a.dy_already_bf16) {
-            const std::size_t dy_elems =
-                static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
-            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
+            const auto n_dy = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
+            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, n_dy, false, 0ULL, 0U, s);
         }
-        const GemmKey key{
-            a.m,
-            a.k,
-            a.n,
-            GemmDtype::BF16_OUT_FP32,
-            false,
-            false,
-            GemmEpilogue::Default,
-            a.accumulate
-        };
+        constexpr auto kDt = GemmDtype::BF16_OUT_FP32;
+        constexpr auto kEp = GemmEpilogue::Default;
+        const GemmKey key{a.m, a.k, a.n, kDt, false, false, kEp, a.accumulate};
         a.cublas->gemm(key, a.bf16_a, a.w_bf16, a.out_f32, nullptr, nullptr, s);
         return;
     }
@@ -66,17 +60,21 @@ void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s) {
     if (a.m <= 0 || a.n <= 0 || a.k <= 0) {
         return;
     }
-    const bool bf16 = (a.mode == PrecisionMode::Bf16Sr) && (a.bf16_a != nullptr) &&
-        (a.bf16_b != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
+    const bool has_x_bf16 = (a.x_bf16 != nullptr) || (a.bf16_b != nullptr);
+    const bool bf16 = (a.mode == PrecisionMode::Bf16Sr) && (a.bf16_a != nullptr) && has_x_bf16 &&
+        ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (bf16) {
         if (!a.dy_already_bf16) {
-            const std::size_t dy_elems =
-                static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
-            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
+            const auto n_dy = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
+            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, n_dy, false, 0ULL, 0U, s);
         }
-        const std::size_t x_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.k);
-        kernels::launch_v71_cast_f32_to_bf16(a.x_or_w_f32, a.bf16_b, x_elems, false, 0ULL, 0U, s);
-        a.cublas->linear_bwd_dw_bf16_f32(a.m, a.n, a.k, a.bf16_a, a.bf16_b, a.out_f32, true, s);
+        const __nv_bfloat16* x_ptr = a.x_bf16;
+        if (x_ptr == nullptr) {
+            const auto n_x = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.k);
+            kernels::launch_v71_cast_f32_to_bf16(a.x_or_w_f32, a.bf16_b, n_x, false, 0ULL, 0U, s);
+            x_ptr = a.bf16_b;
+        }
+        a.cublas->linear_bwd_dw_bf16_f32(a.m, a.n, a.k, a.bf16_a, x_ptr, a.out_f32, true, s);
         return;
     }
     if (a.mode == PrecisionMode::Tf32) {
@@ -86,84 +84,278 @@ void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s) {
     }
 }
 
-namespace {
+void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s);
+void v71_roles_bwd_accum(const float* d, float* r, int b, int t, int w, cudaStream_t s);
+void v71_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
 
-constexpr int kAuxGradThreads = 256;
+struct V71EncBwdW3Ctx {
+    CublasLtContext* cublas = nullptr;
+    CublasLtContext* aux_cublas = nullptr;
+    const V71PolicyParams* params = nullptr;
+    V71TrainWorkspace* ws = nullptr;
+    V71OptimState* opt = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    const cudaEvent_t* ev_dy_ready = nullptr;
+    const cudaEvent_t* ev_dw_free = nullptr;
+};
 
-__global__ void __launch_bounds__(kAuxGradThreads, 4) v71_bias_bwd_accum_kernel(
-    const float* __restrict__ dy,
-    float* __restrict__ dbias,
-    int rows,
-    int cols
-) {
-    const int col = static_cast<int>(blockIdx.x) * kAuxGradThreads + static_cast<int>(threadIdx.x);
-    if (col >= cols) {
-        return;
-    }
-    const auto cols_sz = static_cast<std::size_t>(cols);
-    const auto col_sz = static_cast<std::size_t>(col);
-    float acc = 0.0F;
-    for (int r = static_cast<int>(blockIdx.y); r < rows; r += static_cast<int>(gridDim.y)) {
-        acc += dy[static_cast<std::size_t>(r) * cols_sz + col_sz];
-    }
-    if (acc != 0.0F) {
-        atomicAdd(dbias + col, acc);
-    }
-}
+void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in) {
+    const V71PolicyParams& p = *ctx.params;
+    const V71ModelConfig& cfg = p.config();
+    const V71ParamIds& ids = p.ids();
+    const V71TrainWorkspace& ws = *ctx.ws;
+    V71OptimState& opt = *ctx.opt;
+    cudaStream_t s = ctx.stream;
+    const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
+    const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
+    const auto bt_sz = static_cast<std::size_t>(BT), w_sz = static_cast<std::size_t>(W);
+    const std::size_t bt_w = bt_sz * w_sz;
+    using Bf16 = __nv_bfloat16;
+    constexpr std::nullptr_t kN = nullptr;
+    const bool use_dual = (ctx.aux_cublas != kN) && (ctx.aux_stream != kN) &&
+        (ctx.ev_dy_ready != kN) && (ctx.ev_dw_free != kN) && (ws.bf16_dy_alt != kN);
+    const bool use_coeff_gemm = (ws.ar_coeff_bf16 != kN) && (W <= 512);
+    const cudaEvent_t* ev_cr = (ctx.ev_dy_ready != kN) ? (ctx.ev_dy_ready + 2) : kN;
+    const cudaEvent_t* ev_cf = (ctx.ev_dw_free != kN) ? (ctx.ev_dw_free + 2) : kN;
+    const bool use_async_dq = use_coeff_gemm && use_dual && (ws.ar_coeff_bf16_alt != kN) &&
+        (ev_cr != kN) && (ev_cf != kN) && (ev_cr[0] != kN) && (ev_cr[1] != kN) &&
+        (ev_cf[0] != kN) && (ev_cf[1] != kN);
+    const bool g4_w5 = (HD == 64) && (ws.enc_pre_final_bf16 != kN) && (ws.dx_tmp0_bf16 != kN) &&
+        !ws.blocks.empty() && (ws.blocks[0].x_attn_in_bf16 != kN) &&
+        (ws.blocks[0].x_ff_in_bf16 != kN) && (ws.blocks[0].qgkv_bf16 != kN);
+    auto w = [&](int id) noexcept {
+        return p.f32_ptr(id);
+    };
+    auto g = [&](int id) noexcept {
+        return opt.grad_ptr(p, id);
+    };
+    Bf16* dy_buf[2]{ws.bf16_a, use_dual ? ws.bf16_dy_alt : ws.bf16_a};
+    Bf16* coeff_buf[2]{ws.ar_coeff_bf16, use_async_dq ? ws.ar_coeff_bf16_alt : ws.ar_coeff_bf16};
+    bool slot_busy[2]{false, false}, coeff_busy[2]{false, false};
+    int cur_slot = 0, c_slot = 0;
 
-}  // namespace
+    auto wait_ev = [&](bool& busy, cudaEvent_t ev) {
+        if (busy) {
+            cuda_check(cudaStreamWaitEvent(s, ev, 0U), "v71 bwd wait aux_free");
+            busy = false;
+        }
+    };
+    auto take_slot = [&]() {
+        const int slot = cur_slot;
+        cur_slot ^= 1;
+        if (use_dual) {
+            wait_ev(slot_busy[slot], ctx.ev_dw_free[slot]);
+        }
+        return slot;
+    };
+    auto rms_sub = [&](const float* xf,
+                       const Bf16* xb,
+                       int gid,
+                       const float* rs,
+                       const float* df,
+                       const Bf16* db,
+                       int si) {
+        const auto su = static_cast<std::size_t>(si);
+        auto* dbf = ws.dy_sub_bank_bf16 + su * bt_w;
+        float* mda = ws.mean_da_bank + su * bt_sz;
+        const float *x_in = (xb != kN) ? kN : xf, *dy_in = (db != kN) ? kN : df;
+        const kernels::RmsNormConfig rc{BT, W, cfg.rms_eps, false};
+        const kernels::RmsNormBf16G4BwdViews
+            rv{x_in, w(gid), rs, dy_in, kN, dbf, g(gid), mda, xb, db};
+        kernels::launch_v71_rmsnorm_bwd_bf16_g4(rc, rv, s);
+    };
+    const kernels::SublayerAttnResConfig pull_cfg{BT, W, Q_ar, Q_ar, cfg.rms_eps};
+    auto pull_post = [&](int sk,
+                         const float* xp,
+                         const Bf16* xb,
+                         int gid,
+                         const float* rs,
+                         int sl,
+                         float* df = nullptr) {
+        const int q0 = (sk > 0) ? sk : 1, ndq = Q_ar - q0;
+        const bool do_dq = use_coeff_gemm && (ndq > 0), async_dq = do_dq && use_async_dq;
+        int cs = 0;
+        if (async_dq) {
+            cs = c_slot;
+            c_slot ^= 1;
+            wait_ev(coeff_busy[cs], ev_cf[cs]);
+        }
+        float* dqb = use_coeff_gemm ? kN : g(ids.attnres_q);
+        const float* pxf = (xb != kN) ? kN : xp;
+        auto* cbf = use_coeff_gemm ? coeff_buf[cs] : kN;
+        const kernels::AttnResPullPostNormBf16G4BwdViews v{
+            ws.v_bank_bf16,
+            w(ids.attnres_q),
+            ws.dy_sub_bank_bf16,
+            ws.alpha_bank,
+            ws.rstd_bank,
+            ws.mean_da_bank,
+            dqb,
+            sk,
+            Q_ar,
+            pxf,
+            w(gid),
+            rs,
+            df,
+            dy_buf[sl],
+            g(gid),
+            xb,
+            cbf
+        };
+        kernels::launch_v71_attnres_pull_postnorm_bwd_bf16_g4(pull_cfg, v, s);
+        if (do_dq) {
+            const auto* vbk = ws.v_bank_bf16 + static_cast<std::size_t>(sk) * bt_w;
+            float* dqd = g(ids.attnres_q) + static_cast<std::size_t>(q0) * w_sz;
+            const kernels::AttnResDqBf16G4Views dqv{cbf, vbk, dqd, ndq};
+            const kernels::SublayerAttnResConfig dq_cfg{BT, W, ndq, Q_ar, cfg.rms_eps};
+            if (async_dq) {
+                cuda_check(cudaEventRecord(ev_cr[cs], s), "v71 bwd rec coeff_ready");
+                cuda_check(cudaStreamWaitEvent(ctx.aux_stream, ev_cr[cs], 0U), "aux wait coeff");
+                kernels::launch_v71_attnres_dq_bf16_g4(dq_cfg, dqv, ctx.aux_stream);
+                cuda_check(cudaEventRecord(ev_cf[cs], ctx.aux_stream), "v71 bwd rec coeff_free");
+                coeff_busy[cs] = true;
+            } else {
+                kernels::launch_v71_attnres_dq_bf16_g4(dq_cfg, dqv, s);
+            }
+        }
+    };
+    constexpr auto kBf = PrecisionMode::Bf16Sr;
+    auto run_dw = [&](CublasLtContext* cb,
+                      cudaStream_t st,
+                      int r,
+                      int n,
+                      int k,
+                      const float* x_fb,
+                      const Bf16* x_bf,
+                      int id,
+                      Bf16* dy_bf) {
+        auto* bb = (x_bf == kN) ? ws.bf16_b : kN;
+        v71_linear_bwd_dw({cb, kBf, r, n, k, kN, x_fb, kN, x_bf, g(id), dy_bf, bb, true, true}, st);
+    };
+    auto enc_lin = [&](int n,
+                       int k,
+                       int sl,
+                       const Bf16* x_bf,
+                       const float* x_fb,
+                       int id,
+                       float* dx,
+                       Bf16* dx_bf = nullptr) {
+        Bf16* dy_bf = dy_buf[sl];
+        auto run_dx = [&]() {
+            if (dx_bf != kN) {
+                ctx.cublas->linear_bwd_dx_bf16(BT, n, k, dy_bf, p.bf16_ptr(id), dx_bf, false, s);
+                return;
+            }
+            const auto* wb = p.bf16_ptr(id);
+            v71_linear_bwd_dx(
+                {ctx.cublas, kBf, BT, n, k, kN, w(id), wb, kN, dx, dy_bf, kN, false, true},
+                s
+            );
+        };
+        if (use_dual && x_bf != nullptr) {
+            cuda_check(cudaEventRecord(ctx.ev_dy_ready[sl], s), "v71 bwd rec dy_ready");
+            run_dx();
+            cuda_check(cudaStreamWaitEvent(ctx.aux_stream, ctx.ev_dy_ready[sl], 0U), "aux wait dy");
+            run_dw(ctx.aux_cublas, ctx.aux_stream, BT, n, k, nullptr, x_bf, id, dy_bf);
+            cuda_check(cudaEventRecord(ctx.ev_dw_free[sl], ctx.aux_stream), "v71 bwd rec dw_free");
+            slot_busy[sl] = true;
+        } else {
+            run_dw(ctx.cublas, s, BT, n, k, x_fb, x_bf, id, dy_bf);
+            run_dx();
+        }
+    };
 
-void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s) {
-    if (rows <= 0 || cols <= 0 || dy == nullptr || dbias == nullptr) {
-        return;
+    const Bf16* epf_b = g4_w5 ? ws.enc_pre_final_bf16 : nullptr;
+    const int sc = cfg.sublayer_count();
+    rms_sub(ws.enc_pre_final, epf_b, ids.final_norm, ws.enc_final_rstd, ws.d_enc_h, nullptr, sc);
+    const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
+    const kernels::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
+    float* dx0_f = g4_w5 ? nullptr : ws.dx_tmp0;
+    Bf16* dx0_b = g4_w5 ? ws.dx_tmp0_bf16 : nullptr;
+
+    for (int l = cfg.depth - 1; l >= 0; --l) {
+        const auto lu = static_cast<std::size_t>(l);
+        const auto& b_ids = ids.blocks[lu];
+        const auto& ba = ws.blocks[lu];
+        const int s_ff = 2 * l + 1, s_attn = 2 * l;
+        const bool g4_w4 = (HD == 64) && (ba.qgkv_bf16 != nullptr);
+
+        const int s0 = take_slot();
+        auto* ffp_bf = g4_w4 ? ba.ff_out_pre_bf16 : nullptr;
+        float* dff_f = g4_w4 ? nullptr : ws.dff_tmp;
+        auto* dff_b = g4_w4 ? ws.dff_tmp_bf16 : nullptr;
+        pull_post(s_ff + 1, ba.ff_out_pre, ffp_bf, b_ids.post_ff_norm, ba.ff_post_rstd, s0);
+        enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
+        const int s1 = take_slot();
+        const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
+        const float* fb = g4_w4 ? w(b_ids.ff0_b) : kN;
+        const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
+        const kernels::GeluBf16G4Views
+            gv{fpre_f, fb, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
+        kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT, F, g4_w4}, gv, s);
+        enc_lin(F, W, s1, ba.ln_ff_bf16, ba.ln_ff, b_ids.ff0_w, dx0_f, dx0_b);
+        const Bf16* xff_b = g4_w5 ? ba.x_ff_in_bf16 : kN;
+        rms_sub(ba.x_ff_in, xff_b, b_ids.norm_ff, ba.ln_ff_rstd, dx0_f, dx0_b, s_ff);
+
+        const int s2 = take_slot();
+        auto* atp_bf = g4_w4 ? ba.attn_out_pre_bf16 : kN;
+        float* dx1_f = g4_w4 ? kN : ws.dx_tmp1;
+        auto* dx1_b = g4_w4 ? ws.dx_tmp1_bf16 : kN;
+        pull_post(s_attn + 1, ba.attn_out_pre, atp_bf, b_ids.post_attn_norm, ba.attn_post_rstd, s2);
+        const auto* ag_bf = (HD == 64) ? ba.attn_gated_bf16 : kN;
+        enc_lin(W, W, s2, ag_bf, ba.attn_gated, b_ids.attn_out_w, dx1_f, dx1_b);
+        const int s3_pre = g4_w4 ? take_slot() : -1;
+        const bool g4_w6_qk = g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
+        float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
+        Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN, *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
+        const float* ls = ba.attn_lse;
+        const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16, *qb = g4_w4 ? ba.qgkv_bf16 : kN;
+        kernels::AttnG1TcG4BwdViews av{};
+        if (g4_w4) {
+            const Bf16* rb = ba.attn_raw_bf16;
+            Bf16* dyg = dy_buf[s3_pre];
+            av = {kN, kN, kN, kN, ls, kN, dqn, dkn, kN, qn, kn, qb, rb, dx1_b, dyg, dqn_b, dkn_b};
+        } else {
+            av = {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_raw, ls, dx1_f, dqn, dkn, ws.dqgkv};
+        }
+        kernels::launch_v71_attn_g1_bwd_tc_g4(acfg, av, s);
+        const int s3 = g4_w4 ? s3_pre : take_slot();
+        const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
+        const float *qw = w(b_ids.q_norm), *kw = w(b_ids.k_norm);
+        float *dqg = g(b_ids.q_norm), *dkg = g(b_ids.k_norm);
+        kernels::QkRmsNormBf16G4BwdViews qkv{};
+        qkv = {qf, qw, kw, ba.q_rstd, ba.k_rstd, dqn, dkn, gv_in, kN, dy_buf[s3], dqg, dkg, qb};
+        qkv.dq_norm_bf16 = dqn_b;
+        qkv.dk_norm_bf16 = dkn_b;
+        kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
+        enc_lin(4 * W, W, s3, ba.ln_attn_bf16, ba.ln_attn, b_ids.qgkv_w, dx0_f, dx0_b);
+        const Bf16* xat_b = g4_w5 ? ba.x_attn_in_bf16 : kN;
+        rms_sub(ba.x_attn_in, xat_b, b_ids.norm_attn, ba.ln_attn_rstd, dx0_f, dx0_b, s_attn);
     }
-    const dim3 grid(
-        static_cast<unsigned int>((cols + kAuxGradThreads - 1) / kAuxGradThreads),
-        static_cast<unsigned int>(std::min(rows, 64))
-    );
-    v71_bias_bwd_accum_kernel<<<grid, kAuxGradThreads, 0U, s>>>(dy, dbias, rows, cols);
+
+    const int ss = take_slot();
+    pull_post(0, ws.stem_pre_norm, nullptr, ids.stem_norm, ws.stem_rstd, ss, ws.dx_tmp0);
+    v71_roles_bwd_accum(ws.dx_tmp0, g(ids.roles), B, kTokenCount, W, s);
+    v71_bias_bwd_accum(ws.dx_tmp0, g(ids.feat_b), BT, W, s);
+    run_dw(ctx.cublas, s, BT, W, cfg.token_width, in.tokens_f32, nullptr, ids.feat_w, dy_buf[ss]);
+    if (use_dual) {
+        wait_ev(slot_busy[0], ctx.ev_dw_free[0]);
+        wait_ev(slot_busy[1], ctx.ev_dw_free[1]);
+    }
+    if (use_async_dq) {
+        wait_ev(coeff_busy[0], ev_cf[0]);
+        wait_ev(coeff_busy[1], ev_cf[1]);
+    }
 }
 
 }  // namespace detail
 
 namespace {
 
-constexpr int kLoopThreads = 256;
-constexpr unsigned int kMaxLoopBlocks = 1024U;
-
-__global__ void __launch_bounds__(
-    kLoopThreads,
-    4
-) v71_scale_f32_kernel(float* __restrict__ data, std::size_t numel, float scale) {
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < numel; i += stride) {
-        data[i] *= scale;
-    }
-}
-
-void scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s) {
-    if (data == nullptr || numel == 0U || scale == 1.0F) {
-        return;
-    }
-    const std::size_t need = (numel + static_cast<std::size_t>(kLoopThreads) - 1U) /
-        static_cast<std::size_t>(kLoopThreads);
-    const unsigned int grid =
-        static_cast<unsigned int>(std::min<std::size_t>(need, kMaxLoopBlocks));
-    v71_scale_f32_kernel<<<grid, kLoopThreads, 0U, s>>>(data, numel, scale);
-}
-
 [[nodiscard]] float lr_for_group(const V71OptimConfig& cfg, LrGroup grp) noexcept {
-    if (grp == LrGroup::Encoder) {
-        return cfg.lr_enc;
-    }
-    if (grp == LrGroup::Scorer) {
-        return cfg.lr_scorer;
-    }
-    return cfg.lr_critic;
+    return (grp == LrGroup::Encoder) ? cfg.lr_enc
+                                     : ((grp == LrGroup::Scorer) ? cfg.lr_scorer : cfg.lr_critic);
 }
 
 void finalize_accumulated_step(
@@ -180,7 +372,7 @@ void finalize_accumulated_step(
         return;
     }
     if (accum_count > 1) {
-        scale_f32_inplace(
+        detail::v71_scale_f32_inplace(
             optim.grad_base(),
             params.total_numel(),
             1.0F / static_cast<float>(accum_count),
@@ -193,26 +385,11 @@ void finalize_accumulated_step(
 
     float h_norm_sq = 0.0F;
     std::uint32_t h_nonfinite = 0U;
-    cuda_check(
-        cudaMemcpyAsync(
-            &h_norm_sq,
-            optim.grad_norm_sq(),
-            sizeof(float),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "V71GraphedMinibatchTrainer read grad_norm_sq"
-    );
-    cuda_check(
-        cudaMemcpyAsync(
-            &h_nonfinite,
-            optim.nonfinite_flag(),
-            sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "V71GraphedMinibatchTrainer read nonfinite_flag"
-    );
+    constexpr auto kD2H = cudaMemcpyDeviceToHost;
+    auto* d_nsq = optim.grad_norm_sq();
+    auto* d_nf = optim.nonfinite_flag();
+    cuda_check(cudaMemcpyAsync(&h_norm_sq, d_nsq, sizeof(float), kD2H, stream), "nsq");
+    cuda_check(cudaMemcpyAsync(&h_nonfinite, d_nf, sizeof(std::uint32_t), kD2H, stream), "nf");
     cuda_check(cudaStreamSynchronize(stream), "V71GraphedMinibatchTrainer step sync");
 
     if (h_nonfinite != 0U || !std::isfinite(h_norm_sq)) {
@@ -372,18 +549,22 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
     stats.opt_step = optim_->step();
     const int target_accum = std::max(opt_cfg.grad_accum, 1);
 
+    auto finish = [&]() {
+        finalize_accumulated_step(
+            *trainer_,
+            params,
+            *optim_,
+            opt_cfg,
+            anchor_params,
+            accum_count_,
+            stats,
+            stream
+        );
+    };
+
     if (in.batch <= 0) {
         if (force_step && accum_count_ > 0) {
-            finalize_accumulated_step(
-                *trainer_,
-                params,
-                *optim_,
-                opt_cfg,
-                anchor_params,
-                accum_count_,
-                stats,
-                stream
-            );
+            finish();
         }
         return stats;
     }
@@ -395,16 +576,7 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
         const int over = cand_overflow ? std::max(1, in.total_cands - cap_limit) : 1;
         stats.cand_overflow_count = static_cast<std::uint32_t>(over);
         if (force_step && accum_count_ > 0) {
-            finalize_accumulated_step(
-                *trainer_,
-                params,
-                *optim_,
-                opt_cfg,
-                anchor_params,
-                accum_count_,
-                stats,
-                stream
-            );
+            finish();
         }
         return stats;
     }
@@ -420,16 +592,7 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
     ++accum_count_;
 
     if (accum_count_ >= target_accum || force_step) {
-        finalize_accumulated_step(
-            *trainer_,
-            params,
-            *optim_,
-            opt_cfg,
-            anchor_params,
-            accum_count_,
-            stats,
-            stream
-        );
+        finish();
     }
     return stats;
 }

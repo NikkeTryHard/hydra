@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/trainer.hpp"
 
 namespace hydra3::v71 {
@@ -53,32 +55,15 @@ void V71OptimState::zero_grad(cudaStream_t stream) {
 
 void V71OptimState::reset_moments(cudaStream_t stream) {
     step_ = 0U;
-    if (total_numel_ > 0U) {
-        if (d_m_ != nullptr) {
-            cuda_check(
-                cudaMemsetAsync(d_m_, 0, total_numel_ * sizeof(float), stream),
-                "V71OptimState::reset_moments m"
-            );
+    auto zero_buf = [&](void* ptr, std::size_t bytes, const char* tag) {
+        if (ptr != nullptr && bytes > 0U) {
+            cuda_check(cudaMemsetAsync(ptr, 0, bytes, stream), tag);
         }
-        if (d_v_ != nullptr) {
-            cuda_check(
-                cudaMemsetAsync(d_v_, 0, total_numel_ * sizeof(float), stream),
-                "V71OptimState::reset_moments v"
-            );
-        }
-    }
-    if (d_norm_sq_ != nullptr) {
-        cuda_check(
-            cudaMemsetAsync(d_norm_sq_, 0, sizeof(float), stream),
-            "V71OptimState::reset_moments norm_sq"
-        );
-    }
-    if (d_nonfinite_ != nullptr) {
-        cuda_check(
-            cudaMemsetAsync(d_nonfinite_, 0, sizeof(std::uint32_t), stream),
-            "V71OptimState::reset_moments nonfinite"
-        );
-    }
+    };
+    zero_buf(d_m_, total_numel_ * sizeof(float), "V71OptimState::reset_moments m");
+    zero_buf(d_v_, total_numel_ * sizeof(float), "V71OptimState::reset_moments v");
+    zero_buf(d_norm_sq_, sizeof(float), "V71OptimState::reset_moments norm_sq");
+    zero_buf(d_nonfinite_, sizeof(std::uint32_t), "V71OptimState::reset_moments nonfinite");
 }
 
 V71TrainWorkspace::V71TrainWorkspace(
@@ -119,14 +104,13 @@ V71TrainWorkspace::V71TrainWorkspace(
     const bool has_belief = (!cfg.is_priv_critic && cfg.enable_belief_heads);
 
     ArenaPlanner p;
-    const std::size_t o_stem_pre = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_stem_rstd = p.reserve<float>(bt, 64U);
-    const std::size_t o_vbank = p.reserve<float>(q_ar * bt * w, 64U);
-    const std::size_t o_abank = p.reserve<float>(q_ar * bt * q_ar, 64U);
-    const std::size_t o_rbank = p.reserve<float>(q_ar * bt * q_ar, 64U);
-    const std::size_t o_enc_pre = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_enc_rstd = p.reserve<float>(bt, 64U);
-    const std::size_t o_enc_fin = p.reserve<float>(bt * w, 64U);
+    auto res_f = [&](std::size_t n) {
+        return p.reserve<float>(n, 64U);
+    };
+    const std::size_t o_stem_pre = res_f(bt * w), o_stem_rstd = res_f(bt);
+    const std::size_t o_vbank = res_f(q_ar * bt * w), o_abank = res_f(q_ar * bt * q_ar);
+    const std::size_t o_rbank = res_f(q_ar * bt * q_ar), o_enc_pre = res_f(bt * w);
+    const std::size_t o_enc_rstd = res_f(bt), o_enc_fin = res_f(bt * w);
 
     struct BlkOffs {
         std::size_t x_ai, ln_a, ln_ar, qgkv, qn, kn, qr, kr, araw, alse, agat, aout, apr;
@@ -136,88 +120,73 @@ V71TrainWorkspace::V71TrainWorkspace(
     std::vector<BlkOffs> boffs(d);
     for (std::size_t l = 0U; l < d; ++l) {
         auto& o = boffs[l];
-        o.x_ai = p.reserve<float>(bt * w, 64U);
-        o.ln_a = p.reserve<float>(bt * w, 64U);
-        o.ln_ar = p.reserve<float>(bt, 64U);
-        o.qgkv = p.reserve<float>(bt * 4U * w, 64U);
-        o.qn = p.reserve<float>(bt * w, 64U);
-        o.kn = p.reserve<float>(bt * w, 64U);
-        o.qr = p.reserve<float>(bt * h, 64U);
-        o.kr = p.reserve<float>(bt * h, 64U);
-        o.araw = p.reserve<float>(bt * w, 64U);
-        o.alse = p.reserve<float>(b * h * t, 64U);
-        o.agat = p.reserve<float>(bt * w, 64U);
-        o.aout = p.reserve<float>(bt * w, 64U);
-        o.apr = p.reserve<float>(bt, 64U);
-
-        o.x_fi = p.reserve<float>(bt * w, 64U);
-        o.ln_f = p.reserve<float>(bt * w, 64U);
-        o.ln_fr = p.reserve<float>(bt, 64U);
-        o.ff_pre = p.reserve<float>(bt * f, 64U);
-        o.ff_act = p.reserve<float>(bt * f, 64U);
-        o.ff_out = p.reserve<float>(bt * w, 64U);
-        o.fpr = p.reserve<float>(bt, 64U);
+        o.x_ai = res_f(bt * w);
+        o.ln_a = res_f(bt * w);
+        o.ln_ar = res_f(bt);
+        o.qgkv = res_f(bt * 4U * w);
+        o.qn = res_f(bt * w);
+        o.kn = res_f(bt * w);
+        o.qr = res_f(bt * h);
+        o.kr = res_f(bt * h);
+        o.araw = res_f(bt * w);
+        o.alse = res_f(b * h * t);
+        o.agat = res_f(bt * w);
+        o.aout = res_f(bt * w);
+        o.apr = res_f(bt);
+        o.x_fi = res_f(bt * w);
+        o.ln_f = res_f(bt * w);
+        o.ln_fr = res_f(bt);
+        o.ff_pre = res_f(bt * f);
+        o.ff_act = res_f(bt * f);
+        o.ff_out = res_f(bt * w);
+        o.fpr = res_f(bt);
     }
 
-    const std::size_t o_ein = has_scorer ? p.reserve<float>(mc * 6U * w, 64U) : 0U;
-    const std::size_t o_epre = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_eact = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_din = has_scorer ? p.reserve<float>(mc * 4U * w, 64U) : 0U;
-    const std::size_t o_dout = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sn0 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sn0r = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
-    const std::size_t o_sh1p = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sh1 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_sh1r = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
-    const std::size_t o_zraw = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
-    const std::size_t o_logits = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
+    const std::size_t o_ein = has_scorer ? res_f(mc * 6U * w) : 0U;
+    const std::size_t o_epre = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_eact = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_din = has_scorer ? res_f(mc * 4U * w) : 0U;
+    const std::size_t o_dout = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_sn0 = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_sn0r = has_scorer ? res_f(mc) : 0U;
+    const std::size_t o_sh1p = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_sh1 = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_sh1r = has_scorer ? res_f(mc) : 0U;
+    const std::size_t o_zraw = has_scorer ? res_f(mc) : 0U;
+    const std::size_t o_logits = has_scorer ? res_f(mc) : 0U;
 
-    const std::size_t o_pmak = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_pmav = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_pmapr = p.reserve<float>(b * h * ps * t, 64U);
-    const std::size_t o_pmap = p.reserve<float>(b * ps * w, 64U);
-    const std::size_t o_ch0 = p.reserve<float>(b * w, 64U);
-    const std::size_t o_ch1p = p.reserve<float>(b * w, 64U);
-    const std::size_t o_ch1 = p.reserve<float>(b * w, 64U);
-    const std::size_t o_cres = p.reserve<float>(b * w, 64U);
-    const std::size_t o_cinv = p.reserve<float>(b, 64U);
-    const std::size_t o_cout = p.reserve<float>(b * w, 64U);
-    const std::size_t o_v4c = p.reserve<float>(b * c, 64U);
-    const std::size_t o_vhl = p.reserve<float>(b * hb, 64U);
+    const std::size_t o_pmak = res_f(bt * w), o_pmav = res_f(bt * w);
+    const std::size_t o_pmapr = res_f(b * h * ps * t), o_pmap = res_f(b * ps * w);
+    const std::size_t o_ch0 = res_f(b * w), o_ch1p = res_f(b * w), o_ch1 = res_f(b * w);
+    const std::size_t o_cres = res_f(b * w), o_cinv = res_f(b), o_cout = res_f(b * w);
+    const std::size_t o_v4c = res_f(b * c), o_vhl = res_f(b * hb);
 
-    const std::size_t o_b1t = has_belief ? p.reserve<float>(b * 34U * r, 64U) : 0U;
-    const std::size_t o_b1s = has_belief ? p.reserve<float>(b * 4U * r, 64U) : 0U;
-    const std::size_t o_b1l = has_belief ? p.reserve<float>(b * 34U * 4U, 64U) : 0U;
-    const std::size_t o_b2al = has_belief ? p.reserve<float>(b * 3U, 64U) : 0U;
-    const std::size_t o_b2bt = has_belief ? p.reserve<float>(b * 34U * r, 64U) : 0U;
-    const std::size_t o_b2bs = has_belief ? p.reserve<float>(b * 3U * r, 64U) : 0U;
-    const std::size_t o_b2bl = has_belief ? p.reserve<float>(b * 3U * 34U, 64U) : 0U;
-    const std::size_t o_b3in = has_belief ? p.reserve<float>(b * 2U * w, 64U) : 0U;
-    const std::size_t o_b3pre = has_belief ? p.reserve<float>(b * 256U, 64U) : 0U;
-    const std::size_t o_b3act = has_belief ? p.reserve<float>(b * 256U, 64U) : 0U;
-    const std::size_t o_b3hl = has_belief ? p.reserve<float>(b * hb, 64U) : 0U;
-    const std::size_t o_b3cls = has_belief ? p.reserve<float>(b * bo, 64U) : 0U;
+    const std::size_t o_b1t = has_belief ? res_f(b * 34U * r) : 0U;
+    const std::size_t o_b1s = has_belief ? res_f(b * 4U * r) : 0U;
+    const std::size_t o_b1l = has_belief ? res_f(b * 34U * 4U) : 0U;
+    const std::size_t o_b2al = has_belief ? res_f(b * 3U) : 0U;
+    const std::size_t o_b2bt = has_belief ? res_f(b * 34U * r) : 0U;
+    const std::size_t o_b2bs = has_belief ? res_f(b * 3U * r) : 0U;
+    const std::size_t o_b2bl = has_belief ? res_f(b * 3U * 34U) : 0U;
+    const std::size_t o_b3in = has_belief ? res_f(b * 2U * w) : 0U;
+    const std::size_t o_b3pre = has_belief ? res_f(b * 256U) : 0U;
+    const std::size_t o_b3act = has_belief ? res_f(b * 256U) : 0U;
+    const std::size_t o_b3hl = has_belief ? res_f(b * hb) : 0U;
+    const std::size_t o_b3cls = has_belief ? res_f(b * bo) : 0U;
 
     const std::size_t dx_tmp_elems = std::max(bt * w, b * 256U);
     const std::size_t dqgkv_elems =
         std::max(bt * 4U * w, has_belief ? (b * 75U * r) : std::size_t{0U});
-    const std::size_t o_dvbank = p.reserve<float>(q_ar * bt * w, 64U);
-    const std::size_t o_dysub = p.reserve<float>(q_ar * bt * w, 64U);
-    const std::size_t o_meanda = p.reserve<float>(q_ar * bt, 64U);
-    const std::size_t o_dx0 = p.reserve<float>(dx_tmp_elems, 64U);
-    const std::size_t o_dx1 = p.reserve<float>(dx_tmp_elems, 64U);
-    const std::size_t o_dqgkv = p.reserve<float>(dqgkv_elems, 64U);
-    const std::size_t o_dqn = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_dkn = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_dff = p.reserve<float>(bt * f, 64U);
-    const std::size_t o_dein = has_scorer ? p.reserve<float>(mc * 6U * w, 64U) : 0U;
-    const std::size_t o_ddin = has_scorer ? p.reserve<float>(mc * 4U * w, 64U) : 0U;
-    const std::size_t o_dcw0 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_dcw1 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
-    const std::size_t o_dench = p.reserve<float>(bt * w, 64U);
-    const std::size_t o_dpmap = p.reserve<float>(b * ps * w, 64U);
-    const std::size_t o_dcr0 = p.reserve<float>(b * w, 64U);
-    const std::size_t o_dcr1 = p.reserve<float>(b * w, 64U);
+    const std::size_t o_dvbank = res_f(q_ar * bt * w), o_dysub = res_f(q_ar * bt * w);
+    const std::size_t o_meanda = res_f(q_ar * bt), o_dx0 = res_f(dx_tmp_elems);
+    const std::size_t o_dx1 = res_f(dx_tmp_elems), o_dqgkv = res_f(dqgkv_elems);
+    const std::size_t o_dqn = res_f(bt * w), o_dkn = res_f(bt * w), o_dff = res_f(bt * f);
+    const std::size_t o_dein = has_scorer ? res_f(mc * 6U * w) : 0U;
+    const std::size_t o_ddin = has_scorer ? res_f(mc * 4U * w) : 0U;
+    const std::size_t o_dcw0 = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_dcw1 = has_scorer ? res_f(mc * w) : 0U;
+    const std::size_t o_dench = res_f(bt * w), o_dpmap = res_f(b * ps * w);
+    const std::size_t o_dcr0 = res_f(b * w), o_dcr1 = res_f(b * w);
 
     f32_arena.allocate(p.total_bytes(256U));
 
@@ -322,16 +291,166 @@ V71TrainWorkspace::V71TrainWorkspace(
         const std::size_t need_a = std::max(bt * std::max(4U * w, f), has_scorer ? (mc * w) : 0U);
         const std::size_t need_b =
             std::max(bt * std::max({tw, w, f}), has_scorer ? (mc * 6U * w) : 0U);
+        const bool is_g4 = hydra3::query_device_profile().is_g4;
         ArenaPlanner bp;
-        const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need_a, 64U);
-        const std::size_t o_bb = bp.reserve<__nv_bfloat16>(need_b, 64U);
+        auto res_bf = [&](std::size_t n) {
+            return bp.reserve<__nv_bfloat16>(n, 64U);
+        };
+        const std::size_t o_ba = res_bf(need_a);
+        const std::size_t o_bb = res_bf(need_b);
+
+        struct BlkBfOffs {
+            std::size_t ln_a = 0U, agat = 0U, ln_f = 0U, ff_act = 0U;
+            std::size_t qgkv = 0U, qn = 0U, kn = 0U, araw = 0U, aout = 0U, ff_pre = 0U, ff_out = 0U;
+            std::size_t x_ai = 0U, x_fi = 0U;
+        };
+
+        std::size_t o_dy_alt = 0U, o_vbf = 0U, o_dybf = 0U;
+        std::size_t o_arc = 0U, o_arc_alt = 0U, o_enc_pre_bf = 0U;
+        std::size_t o_dx0_bf = 0U, o_dff_bf = 0U, o_dx1_bf = 0U;
+        std::size_t o_dqn_bf = 0U, o_dkn_bf = 0U;
+        std::size_t o_ein_bf = 0U, o_din_bf = 0U, o_eact_bf = 0U, o_sn0_bf = 0U;
+        std::vector<BlkBfOffs> bbf_offs;
+        if (is_g4) {
+            o_dy_alt = res_bf(need_a);
+            o_vbf = res_bf(q_ar * bt * w);
+            o_dybf = res_bf(q_ar * bt * w);
+            o_arc = res_bf(q_ar * bt);
+            o_arc_alt = res_bf(q_ar * bt);
+            o_enc_pre_bf = res_bf(bt * w);
+            o_dx0_bf = res_bf(bt * w);
+            o_dff_bf = res_bf(bt * f);
+            o_dx1_bf = res_bf(bt * w);
+            o_dqn_bf = res_bf(bt * w);
+            o_dkn_bf = res_bf(bt * w);
+            if (has_scorer) {
+                o_ein_bf = res_bf(mc * 6U * w);
+                o_din_bf = res_bf(mc * 4U * w);
+                o_eact_bf = res_bf(mc * w);
+                o_sn0_bf = res_bf(mc * w);
+            }
+            bbf_offs.resize(d);
+            for (std::size_t l = 0U; l < d; ++l) {
+                auto& bfo = bbf_offs[l];
+                bfo.ln_a = res_bf(bt * w);
+                bfo.agat = res_bf(bt * w);
+                bfo.ln_f = res_bf(bt * w);
+                bfo.ff_act = res_bf(bt * f);
+                bfo.qgkv = res_bf(bt * 4U * w);
+                bfo.qn = res_bf(bt * w);
+                bfo.kn = res_bf(bt * w);
+                bfo.araw = res_bf(bt * w);
+                bfo.aout = res_bf(bt * w);
+                bfo.ff_pre = res_bf(bt * f);
+                bfo.ff_out = res_bf(bt * w);
+                bfo.x_ai = res_bf(bt * w);
+                bfo.x_fi = res_bf(bt * w);
+            }
+        }
         bf16_arena.allocate(bp.total_bytes(256U));
-        bf16_a = bf16_arena.at<__nv_bfloat16>(o_ba);
-        bf16_b = bf16_arena.at<__nv_bfloat16>(o_bb);
+        auto at_bf = [&](std::size_t off) noexcept {
+            return bf16_arena.at<__nv_bfloat16>(off);
+        };
+        bf16_a = at_bf(o_ba);
+        bf16_b = at_bf(o_bb);
+        if (is_g4) {
+            bf16_dy_alt = at_bf(o_dy_alt);
+            v_bank_bf16 = at_bf(o_vbf);
+            dy_sub_bank_bf16 = at_bf(o_dybf);
+            ar_coeff_bf16 = at_bf(o_arc);
+            ar_coeff_bf16_alt = at_bf(o_arc_alt);
+            enc_pre_final_bf16 = at_bf(o_enc_pre_bf);
+            dx_tmp0_bf16 = at_bf(o_dx0_bf);
+            dff_tmp_bf16 = at_bf(o_dff_bf);
+            dx_tmp1_bf16 = at_bf(o_dx1_bf);
+            dq_norm_bf16 = at_bf(o_dqn_bf);
+            dk_norm_bf16 = at_bf(o_dkn_bf);
+            if (has_scorer) {
+                edit_in_bf16 = at_bf(o_ein_bf);
+                desc_in_bf16 = at_bf(o_din_bf);
+                edit_act_bf16 = at_bf(o_eact_bf);
+                score_n0_bf16 = at_bf(o_sn0_bf);
+            }
+            for (std::size_t l = 0U; l < d; ++l) {
+                const auto& bfo = bbf_offs[l];
+                auto& ba = blocks[l];
+                ba.ln_attn_bf16 = at_bf(bfo.ln_a);
+                ba.attn_gated_bf16 = at_bf(bfo.agat);
+                ba.ln_ff_bf16 = at_bf(bfo.ln_f);
+                ba.ff_act_bf16 = at_bf(bfo.ff_act);
+                ba.qgkv_bf16 = at_bf(bfo.qgkv);
+                ba.q_norm_bf16 = at_bf(bfo.qn);
+                ba.k_norm_bf16 = at_bf(bfo.kn);
+                ba.attn_raw_bf16 = at_bf(bfo.araw);
+                ba.attn_out_pre_bf16 = at_bf(bfo.aout);
+                ba.ff_pre_bf16 = at_bf(bfo.ff_pre);
+                ba.ff_out_pre_bf16 = at_bf(bfo.ff_out);
+                ba.x_attn_in_bf16 = at_bf(bfo.x_ai);
+                ba.x_ff_in_bf16 = at_bf(bfo.x_fi);
+            }
+        }
     } else {
         bf16_a = nullptr;
         bf16_b = nullptr;
     }
+}
+
+void V71PolicyTrainer::release_aux_resources() noexcept {
+    for (int i = 0; i < 4; ++i) {
+        if (ev_dw_free_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_dw_free_[i]);
+            ev_dw_free_[i] = nullptr;
+        }
+        if (ev_dy_ready_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_dy_ready_[i]);
+            ev_dy_ready_[i] = nullptr;
+        }
+    }
+    if (aux_stream_ != nullptr) {
+        (void)cudaStreamDestroy(aux_stream_);
+        aux_stream_ = nullptr;
+    }
+    aux_cublas_.reset();
+}
+
+V71PolicyTrainer::V71PolicyTrainer(std::size_t cublas_ws_bytes, bool allow_inplace_reduction)
+    : cublas_(cublas_ws_bytes, allow_inplace_reduction) {
+    if (!hydra3::query_device_profile().is_g4) {
+        return;
+    }
+    try {
+        const std::size_t aux_ws =
+            std::min<std::size_t>(cublas_ws_bytes, std::size_t{64U} * 1024U * 1024U);
+        aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, allow_inplace_reduction);
+        int least_pri = 0;
+        int greatest_pri = 0;
+        cuda_check(
+            cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+            "V71PolicyTrainer stream priority range"
+        );
+        (void)least_pri;
+        cuda_check(
+            cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
+            "V71PolicyTrainer create aux_stream"
+        );
+        for (int i = 0; i < 4; ++i) {
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_dy_ready_[i], cudaEventDisableTiming),
+                "V71PolicyTrainer create ev_dy_ready"
+            );
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_dw_free_[i], cudaEventDisableTiming),
+                "V71PolicyTrainer create ev_dw_free"
+            );
+        }
+    } catch (...) {
+        release_aux_resources();
+        throw;
+    }
+}
+
+V71PolicyTrainer::~V71PolicyTrainer() {
+    release_aux_resources();
 }
 
 namespace detail {
@@ -341,6 +460,28 @@ namespace {
 constexpr int kAuxThreads = 256;
 constexpr unsigned int kMaxAuxBlocks = 1024U;
 
+template <bool kVec4>
+__device__ __forceinline__ void add_elem(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    std::size_t si,
+    std::size_t di
+) {
+    if constexpr (kVec4) {
+        const float4 a = reinterpret_cast<const float4*>(src)[si];
+        auto* d4 = reinterpret_cast<float4*>(dst);
+        float4 v = d4[di];
+        v.x += a.x;
+        v.y += a.y;
+        v.z += a.z;
+        v.w += a.w;
+        d4[di] = v;
+    } else {
+        dst[di] += src[si];
+    }
+}
+
+template <bool kVec4>
 __global__ void __launch_bounds__(kAuxThreads, 4) v71_scatter_add_token_slice_kernel(
     const float* __restrict__ d_slice,
     float* __restrict__ d_enc_h,
@@ -349,8 +490,8 @@ __global__ void __launch_bounds__(kAuxThreads, 4) v71_scatter_add_token_slice_ke
     int count,
     int width
 ) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t cnt_sz = static_cast<std::size_t>(count);
+    const auto w_sz = static_cast<std::size_t>(kVec4 ? (width >> 2) : width);
+    const auto cnt_sz = static_cast<std::size_t>(count);
     const std::size_t total = static_cast<std::size_t>(batch) * cnt_sz * w_sz;
     const std::size_t tid =
         static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
@@ -358,25 +499,23 @@ __global__ void __launch_bounds__(kAuxThreads, 4) v71_scatter_add_token_slice_ke
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
     for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t col = i % w_sz;
-        const std::size_t bt = i / w_sz;
-        const std::size_t b = bt / cnt_sz;
-        const std::size_t t = bt - b * cnt_sz;
+        const std::size_t col = i % w_sz, bt = i / w_sz, b = bt / cnt_sz, t = bt - b * cnt_sz;
         const std::size_t dst =
             (b * static_cast<std::size_t>(kTokenCount) + static_cast<std::size_t>(start_tok) + t) *
                 w_sz +
             col;
-        d_enc_h[dst] += d_slice[i];
+        add_elem<kVec4>(d_slice, d_enc_h, i, dst);
     }
 }
 
+template <bool kVec4>
 __global__ void __launch_bounds__(kAuxThreads, 4) v71_scatter_add_b3_pair_kernel(
     const float* __restrict__ d_b3_in,
     float* __restrict__ d_enc_h,
     int batch,
     int width
 ) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
+    const auto w_sz = static_cast<std::size_t>(kVec4 ? (width >> 2) : width);
     const std::size_t two_w = 2U * w_sz;
     const std::size_t total = static_cast<std::size_t>(batch) * two_w;
     const std::size_t tid =
@@ -385,13 +524,22 @@ __global__ void __launch_bounds__(kAuxThreads, 4) v71_scatter_add_b3_pair_kernel
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
     for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t b = i / two_w;
-        const std::size_t off = i - b * two_w;
+        const std::size_t b = i / two_w, off = i - b * two_w;
         const std::size_t tok = (off < w_sz) ? static_cast<std::size_t>(kSelfSeatToken)
                                              : static_cast<std::size_t>(kMatchToken);
         const std::size_t col = (off < w_sz) ? off : (off - w_sz);
-        d_enc_h[(b * static_cast<std::size_t>(kTokenCount) + tok) * w_sz + col] += d_b3_in[i];
+        add_elem<kVec4>(
+            d_b3_in,
+            d_enc_h,
+            i,
+            (b * static_cast<std::size_t>(kTokenCount) + tok) * w_sz + col
+        );
     }
+}
+
+[[nodiscard]] bool vec4_ok(const void* a, const void* b, int width) noexcept {
+    const auto pa = reinterpret_cast<std::uintptr_t>(a), pb = reinterpret_cast<std::uintptr_t>(b);
+    return ((width & 3) == 0) && (((pa | pb) & std::uintptr_t{15U}) == 0U);
 }
 
 [[nodiscard]] unsigned int aux_grid(std::size_t total) noexcept {
@@ -414,16 +562,12 @@ void v71_scatter_add_token_slice(
     if (batch <= 0 || count <= 0 || width <= 0) {
         return;
     }
+    const bool v4 = vec4_ok(d_slice, d_enc_h, width);
     const std::size_t total = static_cast<std::size_t>(batch) * static_cast<std::size_t>(count) *
-        static_cast<std::size_t>(width);
-    v71_scatter_add_token_slice_kernel<<<aux_grid(total), kAuxThreads, 0U, s>>>(
-        d_slice,
-        d_enc_h,
-        batch,
-        start_tok,
-        count,
-        width
-    );
+        static_cast<std::size_t>(v4 ? (width >> 2) : width);
+    auto* const fn =
+        v4 ? v71_scatter_add_token_slice_kernel<true> : v71_scatter_add_token_slice_kernel<false>;
+    fn<<<aux_grid(total), kAuxThreads, 0U, s>>>(d_slice, d_enc_h, batch, start_tok, count, width);
 }
 
 void v71_scatter_add_b3_pair(
@@ -436,14 +580,12 @@ void v71_scatter_add_b3_pair(
     if (batch <= 0 || width <= 0) {
         return;
     }
+    const bool v4 = vec4_ok(d_b3_in, d_enc_h, width);
     const std::size_t total =
-        static_cast<std::size_t>(batch) * 2U * static_cast<std::size_t>(width);
-    v71_scatter_add_b3_pair_kernel<<<aux_grid(total), kAuxThreads, 0U, s>>>(
-        d_b3_in,
-        d_enc_h,
-        batch,
-        width
-    );
+        static_cast<std::size_t>(batch) * 2U * static_cast<std::size_t>(v4 ? (width >> 2) : width);
+    auto* const fn =
+        v4 ? v71_scatter_add_b3_pair_kernel<true> : v71_scatter_add_b3_pair_kernel<false>;
+    fn<<<aux_grid(total), kAuxThreads, 0U, s>>>(d_b3_in, d_enc_h, batch, width);
 }
 
 }  // namespace detail

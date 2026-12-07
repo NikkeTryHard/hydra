@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -188,19 +189,30 @@ __global__ void __launch_bounds__(kGatherThreads, 4) v71_scorer_edit_gather_fwd_
         const DecodedDescV71 d =
             decode_desc_i8_row(v.desc_i8 + r_sz * static_cast<std::size_t>(kActionWidth));
 
-        if (v.desc_in_out != nullptr) {
-            const std::size_t db = r_sz * 4U * w_sz + col_sz;
-            v.desc_in_out[db + 0U * w_sz] =
-                v.kind_emb[static_cast<std::size_t>(d.kind) * w_sz + col_sz];
-            v.desc_in_out[db + 1U * w_sz] =
+        if (v.desc_in_out != nullptr || v.desc_in_bf16_out != nullptr) {
+            const float d0 = v.kind_emb[static_cast<std::size_t>(d.kind) * w_sz + col_sz];
+            const float d1 =
                 d.pri_ok ? v.enc_h[enc_b + static_cast<std::size_t>(d.pri_raw) * w_sz] : null_t;
-            v.desc_in_out[db + 2U * w_sz] = d.src_ok
+            const float d2 = d.src_ok
                 ? v.enc_h[enc_b + static_cast<std::size_t>(kSelfSeatToken + d.src_raw) * w_sz]
                 : 0.0F;
-            v.desc_in_out[db + 3U * w_sz] = h_match;
+            const float d3 = h_match;
+            const std::size_t db = r_sz * 4U * w_sz + col_sz;
+            if (v.desc_in_out != nullptr) {
+                v.desc_in_out[db + 0U * w_sz] = d0;
+                v.desc_in_out[db + 1U * w_sz] = d1;
+                v.desc_in_out[db + 2U * w_sz] = d2;
+                v.desc_in_out[db + 3U * w_sz] = d3;
+            }
+            if (v.desc_in_bf16_out != nullptr) {
+                v.desc_in_bf16_out[db + 0U * w_sz] = __float2bfloat16_rn(d0);
+                v.desc_in_bf16_out[db + 1U * w_sz] = __float2bfloat16_rn(d1);
+                v.desc_in_bf16_out[db + 2U * w_sz] = __float2bfloat16_rn(d2);
+                v.desc_in_bf16_out[db + 3U * w_sz] = __float2bfloat16_rn(d3);
+            }
         }
 
-        if (v.edit_in_out != nullptr) {
+        if (v.edit_in_out != nullptr || v.edit_in_bf16_out != nullptr) {
             float e0 = 0.0F;
             float e1 = 0.0F;
             float e2 = 0.0F;
@@ -225,13 +237,24 @@ __global__ void __launch_bounds__(kGatherThreads, 4) v71_scorer_edit_gather_fwd_
                                   ((d.scal_mask >> static_cast<unsigned int>(col)) & 1U) != 0U)
                 ? 1.0F
                 : 0.0F;
+            const float e5 = h_self + flag_v;
             const std::size_t eb = r_sz * 6U * w_sz + col_sz;
-            v.edit_in_out[eb + 0U * w_sz] = e0;
-            v.edit_in_out[eb + 1U * w_sz] = e1;
-            v.edit_in_out[eb + 2U * w_sz] = e2;
-            v.edit_in_out[eb + 3U * w_sz] = e3;
-            v.edit_in_out[eb + 4U * w_sz] = e4;
-            v.edit_in_out[eb + 5U * w_sz] = h_self + flag_v;
+            if (v.edit_in_out != nullptr) {
+                v.edit_in_out[eb + 0U * w_sz] = e0;
+                v.edit_in_out[eb + 1U * w_sz] = e1;
+                v.edit_in_out[eb + 2U * w_sz] = e2;
+                v.edit_in_out[eb + 3U * w_sz] = e3;
+                v.edit_in_out[eb + 4U * w_sz] = e4;
+                v.edit_in_out[eb + 5U * w_sz] = e5;
+            }
+            if (v.edit_in_bf16_out != nullptr) {
+                v.edit_in_bf16_out[eb + 0U * w_sz] = __float2bfloat16_rn(e0);
+                v.edit_in_bf16_out[eb + 1U * w_sz] = __float2bfloat16_rn(e1);
+                v.edit_in_bf16_out[eb + 2U * w_sz] = __float2bfloat16_rn(e2);
+                v.edit_in_bf16_out[eb + 3U * w_sz] = __float2bfloat16_rn(e3);
+                v.edit_in_bf16_out[eb + 4U * w_sz] = __float2bfloat16_rn(e4);
+                v.edit_in_bf16_out[eb + 5U * w_sz] = __float2bfloat16_rn(e5);
+            }
         }
     }
 }
@@ -449,9 +472,11 @@ void launch_v71_scorer_edit_gather_fwd(
         return;
     }
     const int eff_cap = (cfg.cand_cap >= cfg.total_cands) ? cfg.cand_cap : cfg.total_cands;
-    if (cfg.batch > 0 && cfg.total_cands > 0 && v.enc_h != nullptr && v.desc_i8 != nullptr &&
-        v.offsets != nullptr && v.legal_count != nullptr && v.kind_emb != nullptr &&
-        v.null_tile != nullptr) {
+    const bool has_out = (v.edit_in_out != nullptr) || (v.desc_in_out != nullptr) ||
+        (v.edit_in_bf16_out != nullptr) || (v.desc_in_bf16_out != nullptr);
+    if (cfg.batch > 0 && cfg.total_cands > 0 && has_out && v.enc_h != nullptr &&
+        v.desc_i8 != nullptr && v.offsets != nullptr && v.legal_count != nullptr &&
+        v.kind_emb != nullptr && v.null_tile != nullptr) {
         const dim3 grid(
             static_cast<unsigned int>(cfg.batch),
             static_cast<unsigned int>((cfg.width + kGatherThreads - 1) / kGatherThreads)
@@ -462,18 +487,20 @@ void launch_v71_scorer_edit_gather_fwd(
         const std::size_t r0 = static_cast<std::size_t>(cfg.total_cands > 0 ? cfg.total_cands : 0);
         const std::size_t n_pad = static_cast<std::size_t>(eff_cap) - r0;
         const std::size_t w_sz = static_cast<std::size_t>(cfg.width);
-        auto zero_tail = [&](float* dst, std::size_t mult) {
+        auto zero_tail = [&](auto* dst, std::size_t mult) {
             if (dst != nullptr) {
                 (void)cudaMemsetAsync(
                     dst + r0 * mult * w_sz,
                     0,
-                    n_pad * mult * w_sz * sizeof(float),
+                    n_pad * mult * w_sz * sizeof(*dst),
                     s
                 );
             }
         };
         zero_tail(v.edit_in_out, 6U);
         zero_tail(v.desc_in_out, 4U);
+        zero_tail(v.edit_in_bf16_out, 6U);
+        zero_tail(v.desc_in_bf16_out, 4U);
     }
 }
 

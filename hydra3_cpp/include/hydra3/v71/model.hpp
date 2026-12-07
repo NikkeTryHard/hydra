@@ -236,6 +236,11 @@ struct V71ForwardWorkspace {
     // Optional BF16 scratch for Bf16Sr GEMM inputs (nullptr in Fp32/Tf32!)
     __nv_bfloat16* bf16_act_a = nullptr;
     __nv_bfloat16* bf16_act_b = nullptr;
+    __nv_bfloat16* v_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* qgkv_bf16 = nullptr;  // [B*T, 4W] (G4 Bf16Sr only)
+    __nv_bfloat16* q_norm_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* k_norm_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* act_bf16_out = nullptr;  // [B*T, max(W, F)] (G4 Bf16Sr only)
 
     V71ForwardWorkspace(
         V71ModelConfig cfg_in,

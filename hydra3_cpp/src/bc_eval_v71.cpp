@@ -17,8 +17,10 @@
 
 #include "cli_common.hpp"
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -112,6 +114,9 @@ struct ProbeAccum {
     std::vector<double> g1_s2;
     std::size_t g1_n = 0U;
     std::size_t probed = 0U;
+    std::array<std::uint64_t, 256> b2_pos{};
+    std::array<std::uint64_t, 256> b2_neg{};
+    double b3_n = 0.0, b3_yt = 0.0, b3_yt2 = 0.0, b3_err = 0.0, b3_err2 = 0.0;
 };
 
 void compute_prf(double tp, double fp, double fn, double& pr, double& rc, double& f1) noexcept {
@@ -137,6 +142,11 @@ void probe_belief_and_g1(
     const std::size_t target = std::min(n_decs, kProbeMaxDecs - acc.probed);
     V71TrainWorkspace tws(cfg, kProbeB, 0, ep.precision());
     V71PolicyTrainer tr(16U * 1024U * 1024U, false);
+    const bool g4_w3 = (ep.precision() == PrecisionMode::Bf16Sr) &&
+        hydra3::query_device_profile().is_g4 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+        (tws.v_bank_bf16 != nullptr) && !tws.blocks.empty() &&
+        (tws.blocks[0].ln_attn_bf16 != nullptr);
+    const bool g4_w4_base = g4_w3 && (hd == 64);
     std::vector<float> hg1(dh * 4U);
 
     for (std::size_t pos = 0U; pos < target; pos += static_cast<std::size_t>(kProbeB)) {
@@ -153,11 +163,22 @@ void probe_belief_and_g1(
             for (int l = 0; l < cfg.depth; ++l) {
                 const auto& ba = tws.blocks[static_cast<std::size_t>(l)];
                 float* gl = g.d_g1 + static_cast<std::size_t>(l) * static_cast<std::size_t>(h) * 4U;
-                kernels::launch_v71_attn_g1_fwd(
-                    {np, kTokenCount, h, hd, true},
-                    {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_gated, nullptr, nullptr, gl},
-                    s
-                );
+                if (g4_w4_base && ba.qgkv_bf16 != nullptr && ba.q_norm_bf16 != nullptr &&
+                    ba.k_norm_bf16 != nullptr && ba.attn_gated_bf16 != nullptr) {
+                    kernels::AttnG1TcG4FwdViews av{};
+                    av.out_gated_bf16 = ba.attn_gated_bf16;
+                    av.g1_head_stats = gl;
+                    av.q_norm_bf16 = ba.q_norm_bf16;
+                    av.k_norm_bf16 = ba.k_norm_bf16;
+                    av.qgkv_bf16 = ba.qgkv_bf16;
+                    kernels::launch_v71_attn_g1_fwd_tc_g4({np, kTokenCount, h, hd, true}, av, s);
+                } else {
+                    kernels::launch_v71_attn_g1_fwd(
+                        {np, kTokenCount, h, hd, true},
+                        {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_gated, nullptr, nullptr, gl},
+                        s
+                    );
+                }
             }
             cp_async(hg1.data(), g.d_g1, dh * 16U, cudaMemcpyDeviceToHost, s);
             cuda_check(cudaStreamSynchronize(s), "val g1 sync");
@@ -199,7 +220,17 @@ void probe_belief_and_g1(
             kernels::launch_v71_bc_loss_bwd(lcfg, lv, s);
 
             std::array<float, 10> hp{};
+            const auto npu = static_cast<std::size_t>(np);
+            const auto bins = static_cast<std::size_t>(cfg.hl_gauss_bins);
+            std::vector<float> hb2l(npu * 3U);
+            std::vector<float> hb3l(npu * bins);
+            std::vector<float> hb3d(npu);
+            std::vector<std::uint8_t> hb2t(npu * 3U);
             cp_async(hp.data(), g.d_probe, 40U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb2l.data(), tws.b2a_logits, npu * 12U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb2t.data(), g.c.b2a + pos * 3U, npu * 3U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb3l.data(), tws.b3_hl_logits, npu * bins * 4U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb3d.data(), g.c.b3d + pos, npu * 4U, cudaMemcpyDeviceToHost, s);
             cuda_check(cudaStreamSynchronize(s), "val belief sync");
             const auto w = static_cast<double>(np);
             for (std::size_t i = 0U; i < 4U; ++i) {
@@ -207,6 +238,36 @@ void probe_belief_and_g1(
             }
             acc.bsum[4] += w * static_cast<double>(hp[7]);
             acc.bw += w;
+            for (std::size_t i = 0U; i < npu * 3U; ++i) {
+                if (hb2t[i] <= 1U) {
+                    const double p = 1.0 / (1.0 + std::exp(-static_cast<double>(hb2l[i])));
+                    const auto bin = static_cast<std::size_t>(
+                        std::clamp<long>(std::lround(p * 255.0), 0L, 255L)
+                    );
+                    ++(hb2t[i] == 1U ? acc.b2_pos[bin] : acc.b2_neg[bin]);
+                }
+            }
+            for (std::size_t i = 0U; i < npu && bins > 0U; ++i) {
+                const float* row = hb3l.data() + i * bins;
+                const float mx = *std::max_element(row, row + bins);
+                double se = 0.0;
+                double ev = 0.0;
+                for (std::size_t k = 0U; k < bins; ++k) {
+                    const double ex = std::exp(static_cast<double>(row[k] - mx));
+                    const double c =
+                        -1.0 + (2.0 * (static_cast<double>(k) + 0.5) / static_cast<double>(bins));
+                    se += ex;
+                    ev += ex * c;
+                }
+                const double pred = (se > 0.0) ? (ev / se) : 0.0;
+                const auto yt = static_cast<double>(hb3d[i]);
+                const double err = pred - yt;
+                acc.b3_n += 1.0;
+                acc.b3_yt += yt;
+                acc.b3_yt2 += yt * yt;
+                acc.b3_err += err;
+                acc.b3_err2 += err * err;
+            }
         }
         acc.probed += static_cast<std::size_t>(np);
     }
@@ -368,6 +429,30 @@ void finalize_eval(
         r.g1_max_head_mean = mx_mu;
         r.g1_dead_heads = dead;
     }
+    double tot_pos = 0.0;
+    double tot_neg = 0.0;
+    for (std::size_t b = 0U; b < 256U; ++b) {
+        tot_pos += static_cast<double>(acc.b2_pos[b]);
+        tot_neg += static_cast<double>(acc.b2_neg[b]);
+    }
+    if (tot_pos > 0.0 && tot_neg > 0.0) {
+        double cum_neg = 0.0;
+        double auc = 0.0;
+        for (std::size_t b = 0U; b < 256U; ++b) {
+            const auto p = static_cast<double>(acc.b2_pos[b]);
+            const auto n = static_cast<double>(acc.b2_neg[b]);
+            auc += p * (cum_neg + 0.5 * n);
+            cum_neg += n;
+        }
+        r.b2_tenpai_auroc = auc / (tot_pos * tot_neg);
+    }
+    if (acc.b3_n > 1.0) {
+        const double inv = 1.0 / acc.b3_n;
+        const double vt = std::max(acc.b3_yt2 * inv - (acc.b3_yt * inv) * (acc.b3_yt * inv), 1e-12);
+        const double ve =
+            std::max(acc.b3_err2 * inv - (acc.b3_err * inv) * (acc.b3_err * inv), 0.0);
+        r.b3_hlgauss_ev = 1.0 - ve / vt;
+    }
 }
 
 #endif
@@ -482,6 +567,7 @@ V71BcEvalResult run_v71_bc_validation_mjai(
     cp_async(h_acc.data(), g.d_acc, h_acc.size() * 8U, cudaMemcpyDeviceToHost, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 val sync");
     finalize_eval(h_acc, acc, ep->config(), res);
+    probe_v71_weight_canaries(*ep, stream, res);
     if (res.decisions == 0U) {
         throw std::runtime_error("run_v71_bc_validation_mjai produced 0 validation decisions");
     }

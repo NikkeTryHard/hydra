@@ -1,9 +1,12 @@
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -14,6 +17,7 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/io_safetensors.hpp"
+#include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -189,6 +193,76 @@ std::unique_ptr<V71PolicyParams> load_v71_checkpoint_new(
     auto params = std::make_unique<V71PolicyParams>(meta.config, precision);
     load_v71_checkpoint(path, *params, nullptr, meta_out, stream);
     return params;
+}
+
+void probe_v71_weight_canaries(
+    const V71PolicyParams& params,
+    cudaStream_t stream,
+    V71BcEvalResult& res
+) {
+    std::vector<float> hw;
+    params.copy_f32_to_host(hw, stream);
+    double g_min = std::numeric_limits<double>::infinity();
+    double g_max = -std::numeric_limits<double>::infinity();
+    double aq_max = 0.0;
+    double sq_all = 0.0;
+    double sq_enc = 0.0;
+    double sq_sc = 0.0;
+    double sq_cr = 0.0;
+    double sq_bel = 0.0;
+    double max_rms = 0.0;
+    std::size_t n_all = 0U;
+    for (const auto& sp : params.specs()) {
+        const bool is_ln =
+            (sp.name.contains("norm") || sp.name.contains("ln")) && sp.name.ends_with(".weight");
+        const bool is_aq =
+            (sp.name == "encoder.attn_res.query" || sp.name.contains("attn_res.query"));
+        if (!is_ln && !is_aq && !sp.apply_wd) {
+            continue;
+        }
+        double sq_t = 0.0;
+        for (std::size_t i = 0U; i < sp.numel; ++i) {
+            const auto v = static_cast<double>(hw[sp.offset_elems + i]);
+            if (is_ln) {
+                g_min = std::min(g_min, v);
+                g_max = std::max(g_max, v);
+            } else if (is_aq) {
+                aq_max = std::max(aq_max, std::fabs(v));
+            }
+            if (sp.apply_wd) {
+                sq_t += v * v;
+            }
+        }
+        if (sp.apply_wd && sp.numel > 0U) {
+            sq_all += sq_t;
+            n_all += sp.numel;
+            if (sp.shape.size() == 2U && sp.shape[0] >= 32U && sp.shape[1] >= 32U) {
+                max_rms = std::max(max_rms, std::sqrt(sq_t / static_cast<double>(sp.numel)));
+            }
+            if (sp.name.starts_with("belief.")) {
+                sq_bel += sq_t;
+            } else if (sp.lr_group == LrGroup::Encoder) {
+                sq_enc += sq_t;
+            } else if (sp.lr_group == LrGroup::Scorer) {
+                sq_sc += sq_t;
+            } else {
+                sq_cr += sq_t;
+            }
+        }
+    }
+    if (std::isfinite(g_min)) {
+        res.ln_gamma_min = g_min;
+        res.ln_gamma_max = g_max;
+    }
+    res.attnres_q_max_abs = aq_max;
+    if (n_all > 0U) {
+        res.w2d_rms = std::sqrt(sq_all / static_cast<double>(n_all));
+        res.w2d_max_rms = max_rms;
+        res.w2d_enc_l2 = std::sqrt(sq_enc);
+        res.w2d_scorer_l2 = std::sqrt(sq_sc);
+        res.w2d_critic_l2 = std::sqrt(sq_cr);
+        res.w2d_belief_l2 = std::sqrt(sq_bel);
+    }
 }
 
 }  // namespace hydra3::v71
