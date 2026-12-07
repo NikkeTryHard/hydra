@@ -25,16 +25,19 @@ cmake --build build/hydra3 --target test-fast
 ## Verification gates
 
 Run the narrowest gate that covers the change, then the full set before
-handing work back.
+handing work back. Prefer the `pixi` tasks / `scripts/` CUDA MPS parallel
+runners (`scripts/_mps.py`, `run_test_fast.py`, `run_gpu_sanitizers.py`,
+`run_check_all.py`) over serial `ctest` or bare `compute-sanitizer` — they
+saturate the GPU concurrently instead of crawling at ~50 W.
 
 ```sh
-cmake --build build/hydra3 --target test-fast
-cmake --build build/hydra3 --target hydra3_cppcheck
-cmake --build build/hydra3 --target hydra3_clang_tidy
-cmake --build build/hydra3 --target cppcheck
+pixi run test            # parallel CTests + GPU GTests under CUDA MPS
+pixi run lint-cpp        # hydra3_cppcheck, hydra3_clang_tidy, cppcheck
 pixi run engine-parity
-cmake --build build/hydra3 --target test-sanitizer
-cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host -j && ctest --preset asan-cpu
+pixi run sanitizer       # parallel compute-sanitizer (memcheck/racecheck) under CUDA MPS
+pixi run sanitizer-full  # adds forced-G4 sanitizer passes
+pixi run check-all       # static analysis || test-fast, then MPS sanitizers
+pixi run asan            # ASan CPU suite (includes hydra3_gtest_v71_host)
 ```
 
 ## Engineering invariants
@@ -59,3 +62,7 @@ cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest h
   `plain` scorer paths are frozen (regression-only).
 - A hand never holds a negative tile count. Illegal actions are applied and
   then penalised, so every count, table probe and SWAR field stays in range.
+- ClearML scalar charts: keep scalars with different units or orders of
+  magnitude on separate chart titles (never plot large values like throughput,
+  steps, VRAM, or power on the same chart as small values like CE, KL, Brier,
+  entropy, or LR, which flattens y-axis auto-scaling).
