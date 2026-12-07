@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel GPU compute-sanitizer memcheck and racecheck runner under CUDA MPS."""
+"""Parallel GPU compute-sanitizer memcheck, racecheck, initcheck, and synccheck runner under CUDA MPS."""
 
 import argparse
 import os
@@ -68,6 +68,9 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("memcheck", "hydra3_gtest_g4_wave5"),
         gt("memcheck", "hydra3_gtest_g4_wave6"),
         gt("memcheck", "hydra3_gtest_v71_g4_wave2", "", g4_env, " (forced-g4)"),
+        gt("memcheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
+        gt("initcheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
+        gt("synccheck", "hydra3_gtest_v71_g4_wave3", "", g4_env, " (forced-g4)"),
         gt("memcheck", "hydra3_gtest_v7_rl"),
         gt("memcheck", "hydra3_gtest_v7_rl_run5"),
         ("memcheck", "mahcu_cuda_parity", mahcu, [assets], {}),
@@ -97,6 +100,13 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
             "racecheck",
             "hydra3_gtest_v71_g4_wave2",
             "-*BucketedBcGraphRunnerG4MatchesEager",
+            g4_env,
+            " (forced-g4)",
+        ),
+        gt(
+            "racecheck",
+            "hydra3_gtest_v71_g4_wave3",
+            "-*FullModelWave3GraphReplayParity",
             g4_env,
             " (forced-g4)",
         ),
@@ -141,7 +151,7 @@ def run_job(idx: int, job: tuple, san: str, rc_w: int) -> tuple[str, int, float,
     tflags = (
         [*RC_KNS, "--racecheck-num-workers", str(rc_w)]
         if tool == "racecheck"
-        else ["--tool", "memcheck"]
+        else ["--tool", tool]
     )
     cmd = [san, "--port", str(49200 + idx * 32), *COMMON, *tflags, exe, *args]
     env = {**os.environ, **extra_env} if extra_env else None

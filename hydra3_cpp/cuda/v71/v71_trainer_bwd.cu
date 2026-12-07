@@ -23,12 +23,27 @@ struct V71BwdLinearArgs {
     const float* dy = nullptr;
     const float* x_or_w_f32 = nullptr;
     const __nv_bfloat16* w_bf16 = nullptr;
+    const __nv_bfloat16* x_bf16 = nullptr;
     float* out_f32 = nullptr;
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
     bool accumulate = false;
     bool dy_already_bf16 = false;
 };
+
+struct V71EncBwdW3Ctx {
+    CublasLtContext* cublas = nullptr;
+    CublasLtContext* aux_cublas = nullptr;
+    const V71PolicyParams* params = nullptr;
+    V71TrainWorkspace* ws = nullptr;
+    V71OptimState* opt = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    const cudaEvent_t* ev_dy_ready = nullptr;
+    const cudaEvent_t* ev_dw_free = nullptr;
+};
+
+void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in);
 
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
 void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s);
@@ -78,21 +93,14 @@ struct BwdCtx {
         bool acc,
         bool dy_already_bf16 = false
     ) const {
-        const detail::V71BwdLinearArgs a{
-            &cublas,
-            m,
-            rows,
-            n,
-            k,
-            dy,
-            w(id),
-            (m == PrecisionMode::Bf16Sr) ? p.bf16_ptr(id) : nullptr,
-            out,
-            (m == PrecisionMode::Bf16Sr) ? ws.bf16_a : nullptr,
-            nullptr,
-            acc,
-            dy_already_bf16
-        };
+        detail::V71BwdLinearArgs a{&cublas, m, rows, n, k, dy, w(id)};
+        if (m == PrecisionMode::Bf16Sr) {
+            a.w_bf16 = p.bf16_ptr(id);
+            a.bf16_a = ws.bf16_a;
+        }
+        a.out_f32 = out;
+        a.accumulate = acc;
+        a.dy_already_bf16 = dy_already_bf16;
         detail::v71_linear_bwd_dx(a, s);
     }
 
@@ -106,21 +114,14 @@ struct BwdCtx {
         int id,
         bool dy_already_bf16 = false
     ) const {
-        const detail::V71BwdLinearArgs a{
-            &cublas,
-            m,
-            rows,
-            n,
-            k,
-            dy,
-            x,
-            nullptr,
-            g(id),
-            (m == PrecisionMode::Bf16Sr) ? ws.bf16_a : nullptr,
-            (m == PrecisionMode::Bf16Sr) ? ws.bf16_b : nullptr,
-            true,
-            dy_already_bf16
-        };
+        detail::V71BwdLinearArgs a{&cublas, m, rows, n, k, dy, x};
+        if (m == PrecisionMode::Bf16Sr) {
+            a.bf16_a = ws.bf16_a;
+            a.bf16_b = ws.bf16_b;
+        }
+        a.out_f32 = g(id);
+        a.accumulate = true;
+        a.dy_already_bf16 = dy_already_bf16;
         detail::v71_linear_bwd_dw(a, s);
     }
 
@@ -145,57 +146,47 @@ struct BwdCtx {
     }
 
     void rms(
-        int rows,
+        int r,
         const float* x,
         int gid,
         const float* rs,
         const float* dy,
-        float* out,
+        float* o,
         float* dxx = nullptr
     ) const {
         const float* gw = (gid >= 0) ? w(gid) : nullptr;
         float* dg = (gid >= 0) ? g(gid) : nullptr;
-        kernels::launch_v71_rmsnorm_bwd(
-            {rows, p.config().width, p.config().rms_eps, false},
-            {x, gw, rs, dy, out, dg, dxx},
-            s
-        );
-    }
-
-    void rms_f(int r, const float* x, int gid, const float* rs, const float* dy, float* out) const {
-        if (!g4_bf16) {
-            rms(r, x, gid, rs, dy, out);
-            return;
+        const kernels::RmsNormConfig rc{r, p.config().width, p.config().rms_eps, false};
+        if (dxx == nullptr && g4_bf16) {
+            kernels::launch_v71_rmsnorm_bwd_bf16_g4(
+                rc,
+                {x, gw, rs, dy, o, ws.bf16_a, dg, nullptr},
+                s
+            );
+        } else {
+            kernels::launch_v71_rmsnorm_bwd(rc, {x, gw, rs, dy, o, dg, dxx}, s);
         }
-        const float* gw = (gid >= 0) ? w(gid) : nullptr;
-        float* dg = (gid >= 0) ? g(gid) : nullptr;
-        kernels::launch_v71_rmsnorm_bwd_bf16_g4(
-            {r, p.config().width, p.config().rms_eps, false},
-            {x, gw, rs, dy, out, ws.bf16_a, dg, nullptr},
-            s
-        );
     }
 
-    void gelu(int rows, int cols, const float* pre, const float* dy, float* out, int bid) const {
-        float* db = (bid >= 0) ? g(bid) : nullptr;
-        kernels::launch_v71_gelu_erff_bwd(
-            {rows, cols, false},
-            {pre, nullptr, out, nullptr, dy, db},
-            s
-        );
-    }
-
-    void gelu_f(int rows, int cols, const float* pre, const float* dy, float* out, int bid) const {
-        if (!g4_bf16) {
-            gelu(rows, cols, pre, dy, out, bid);
-            return;
+    void gelu(
+        int r,
+        int c,
+        const float* x,
+        const float* dy,
+        float* o,
+        int b,
+        bool f = false
+    ) const {
+        float* db = (b >= 0) ? g(b) : nullptr;
+        if (f && g4_bf16) {
+            kernels::launch_v71_gelu_erff_bwd_bf16_g4(
+                {r, c, false},
+                {x, nullptr, o, ws.bf16_a, nullptr, dy, db},
+                s
+            );
+        } else {
+            kernels::launch_v71_gelu_erff_bwd({r, c, false}, {x, nullptr, o, nullptr, dy, db}, s);
         }
-        float* db = (bid >= 0) ? g(bid) : nullptr;
-        kernels::launch_v71_gelu_erff_bwd_bf16_g4(
-            {rows, cols, false},
-            {pre, nullptr, out, ws.bf16_a, nullptr, dy, db},
-            s
-        );
     }
 
     void lin_bwd(
@@ -205,12 +196,12 @@ struct BwdCtx {
         const float* dy,
         const float* x,
         int id,
-        float* out,
+        float* o,
         bool f
     ) const {
         const PrecisionMode m = p.precision();
         dw(m, r, n, k, dy, x, id, f);
-        dx(m, r, n, k, dy, id, out, false, true);
+        dx(m, r, n, k, dy, id, o, false, true);
     }
 
     void slice_bwd(int batch, int start_tok, int count, int n, const float* dy, int w_id) const {
@@ -256,9 +247,9 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
         c.s
     );
     const auto& ws = c.ws;
-    c.gelu_f(cap, W, ws.score_h1_pre, ws.d_cand_w0, ws.d_cand_w1, ids.score1_b);
+    c.gelu(cap, W, ws.score_h1_pre, ws.d_cand_w0, ws.d_cand_w1, ids.score1_b, true);
     c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.score_n0, ids.score1_w, ws.d_cand_w0, c.g4_bf16);
-    c.rms_f(cap, ws.desc_out, -1, ws.score_n0_rstd, ws.d_cand_w0, ws.d_cand_w1);
+    c.rms(cap, ws.desc_out, -1, ws.score_n0_rstd, ws.d_cand_w0, ws.d_cand_w1);
 
     // Desc branch (d_desc_out == ws.d_cand_w1).
     c.bias(ws.d_cand_w1, ids.desc_b, cap, W);
@@ -266,7 +257,7 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
 
     // Edit branch (d_edit_out == ws.d_cand_w1; bf16_a still holds d_cand_w1 from score_n0/desc_w!).
     c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.edit_act, ids.edit2_w, ws.d_cand_w0, true);
-    c.gelu_f(cap, W, ws.edit_pre, ws.d_cand_w0, ws.d_cand_w1, ids.edit0_b);
+    c.gelu(cap, W, ws.edit_pre, ws.d_cand_w0, ws.d_cand_w1, ids.edit0_b, true);
     c.lin_bwd(cap, W, 6 * W, ws.d_cand_w1, ws.edit_in, ids.edit0_w, ws.d_edit_in, c.g4_bf16);
 
     kernels::launch_v71_scorer_edit_gather_bwd(
@@ -372,9 +363,7 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
         const bool do_b1 = (grads.d_b1_logits != nullptr);
         const bool do_b2b = (grads.d_b2b_logits != nullptr);
 
-        kernels::BeliefV71Config bcfg{};
-        bcfg.batch = B;
-        bcfg.rank = R;
+        const kernels::BeliefV71Config bcfg{B, R};
         kernels::launch_v71_belief_bilinear_bwd(
             bcfg,
             {c.ws.b1_tile,
@@ -479,16 +468,16 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
         // FFN sublayer backward.
         pull(s_ff + 1);
         const float* dv_f = dv_at(s_ff + 1);
-        c.rms_f(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_f, ws.dx_tmp0);
+        c.rms(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_f, ws.dx_tmp0);
         c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
-        c.gelu_f(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b);
+        c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
         c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
         rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
 
         // Attention sublayer backward (routes dG into post-Norm ln_attn, NOT raw x_attn_in).
         pull(s_attn + 1);
         const float* dv_a = dv_at(s_attn + 1);
-        c.rms_f(BT, ba.attn_out_pre, b_ids.post_attn_norm, ba.attn_post_rstd, dv_a, ws.dx_tmp0);
+        c.rms(BT, ba.attn_out_pre, b_ids.post_attn_norm, ba.attn_post_rstd, dv_a, ws.dx_tmp0);
         c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
         const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
         if (c.g4_bf16) {
@@ -524,7 +513,7 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
 
     // Stem backward (source 0 -> stem_norm -> roles + feat_b + feat_w).
     pull(0);
-    c.rms_f(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
+    c.rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
     detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s);
     c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
     c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
@@ -582,7 +571,25 @@ void V71PolicyTrainer::backward(
         has_enc_grad = true;
     }
     if (has_enc_grad) {
-        backward_encoder(ctx, in);
+        const bool g4_w3 = g4_bf16 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+            (ws.v_bank_bf16 != nullptr) && (ws.dy_sub_bank_bf16 != nullptr) && !ws.blocks.empty() &&
+            (ws.blocks[0].ln_attn_bf16 != nullptr);
+        if (g4_w3) {
+            const detail::V71EncBwdW3Ctx w3{
+                &cublas_,
+                aux_cublas_.get(),
+                &params,
+                &ws,
+                &optim,
+                stream,
+                aux_stream_,
+                ev_dy_ready_,
+                ev_dw_free_
+            };
+            detail::v71_backward_encoder_w3_g4(w3, in);
+        } else {
+            backward_encoder(ctx, in);
+        }
     }
 }
 

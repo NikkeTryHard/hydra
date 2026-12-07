@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
@@ -349,11 +351,127 @@ void V71PolicyParams::copy_f32_from_host(const std::vector<float>& src, cudaStre
     sync_bf16_from_f32(false, 0ULL, 0U, stream);
 }
 
+V71ForwardWorkspace::V71ForwardWorkspace(
+    V71ModelConfig cfg_in,
+    int max_batch_in,
+    int max_cands_in,
+    PrecisionMode precision_in
+)
+    : cfg(cfg_in), precision(precision_in), max_batch(max_batch_in), max_cands(max_cands_in) {
+    cfg.validate();
+    if (max_batch <= 0) {
+        throw std::invalid_argument("V71ForwardWorkspace max_batch must be positive");
+    }
+    if (max_cands < 0) {
+        throw std::invalid_argument("V71ForwardWorkspace max_cands must be non-negative");
+    }
+
+    const auto b = static_cast<std::size_t>(max_batch);
+    const auto bt = b * static_cast<std::size_t>(kTokenCount);
+    const auto w = static_cast<std::size_t>(cfg.width);
+    const auto h = static_cast<std::size_t>(cfg.heads);
+    const auto f = static_cast<std::size_t>(cfg.ff);
+    const auto q_ar = static_cast<std::size_t>(cfg.attnres_queries());
+    const auto mc = static_cast<std::size_t>(max_cands);
+    const auto ps = static_cast<std::size_t>(cfg.pma_seeds);
+
+    ArenaPlanner p;
+    const std::size_t o_vbank = p.reserve<float>(q_ar * bt * w, 64U);
+    const std::size_t o_xnorm = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_rstd = p.reserve<float>(bt, 64U);
+    const std::size_t o_qgkv = p.reserve<float>(bt * 4U * w, 64U);
+    const std::size_t o_qnorm = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_knorm = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_qrstd = p.reserve<float>(bt * h, 64U);
+    const std::size_t o_krstd = p.reserve<float>(bt * h, 64U);
+    const std::size_t o_agated = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_subout = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_ffpre = p.reserve<float>(bt * f, 64U);
+    const std::size_t o_ffact = p.reserve<float>(bt * f, 64U);
+    const std::size_t o_encfin = p.reserve<float>(bt * w, 64U);
+
+    const bool has_scorer = (!cfg.is_priv_critic && mc > 0U);
+    const std::size_t o_ein = has_scorer ? p.reserve<float>(mc * 6U * w, 64U) : 0U;
+    const std::size_t o_eh = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
+    const std::size_t o_eout = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
+    const std::size_t o_din = has_scorer ? p.reserve<float>(mc * 4U * w, 64U) : 0U;
+    const std::size_t o_dout = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
+    const std::size_t o_sn0 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
+    const std::size_t o_sh1 = has_scorer ? p.reserve<float>(mc * w, 64U) : 0U;
+    const std::size_t o_srstd = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
+    const std::size_t o_zraw = has_scorer ? p.reserve<float>(mc, 64U) : 0U;
+
+    const std::size_t o_pmak = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_pmav = p.reserve<float>(bt * w, 64U);
+    const std::size_t o_pmap = p.reserve<float>(b * ps * w, 64U);
+    const std::size_t o_ch0 = p.reserve<float>(b * w, 64U);
+    const std::size_t o_ch1 = p.reserve<float>(b * w, 64U);
+    const std::size_t o_cres = p.reserve<float>(b * w, 64U);
+    const std::size_t o_cout = p.reserve<float>(b * w, 64U);
+    const std::size_t o_priv = cfg.is_priv_critic ? p.reserve<float>(b * w, 64U) : 0U;
+
+    f32_arena.allocate(p.total_bytes(256U));
+    v_bank = f32_arena.at<float>(o_vbank);
+    x_norm = f32_arena.at<float>(o_xnorm);
+    rstd_tmp = f32_arena.at<float>(o_rstd);
+    qgkv = f32_arena.at<float>(o_qgkv);
+    q_norm = f32_arena.at<float>(o_qnorm);
+    k_norm = f32_arena.at<float>(o_knorm);
+    q_rstd = f32_arena.at<float>(o_qrstd);
+    k_rstd = f32_arena.at<float>(o_krstd);
+    attn_gated = f32_arena.at<float>(o_agated);
+    sub_out = f32_arena.at<float>(o_subout);
+    ff_pre = f32_arena.at<float>(o_ffpre);
+    ff_act = f32_arena.at<float>(o_ffact);
+    enc_final = f32_arena.at<float>(o_encfin);
+
+    if (has_scorer) {
+        edit_in = f32_arena.at<float>(o_ein);
+        edit_h = f32_arena.at<float>(o_eh);
+        edit_out = f32_arena.at<float>(o_eout);
+        desc_in = f32_arena.at<float>(o_din);
+        desc_out = f32_arena.at<float>(o_dout);
+        score_n0 = f32_arena.at<float>(o_sn0);
+        score_h1 = f32_arena.at<float>(o_sh1);
+        score_rstd = f32_arena.at<float>(o_srstd);
+        z_raw = f32_arena.at<float>(o_zraw);
+    }
+
+    pma_k = f32_arena.at<float>(o_pmak);
+    pma_v = f32_arena.at<float>(o_pmav);
+    pma_pool = f32_arena.at<float>(o_pmap);
+    critic_h0 = f32_arena.at<float>(o_ch0);
+    critic_h1 = f32_arena.at<float>(o_ch1);
+    critic_res = f32_arena.at<float>(o_cres);
+    critic_out = f32_arena.at<float>(o_cout);
+    priv_proj_out = cfg.is_priv_critic ? f32_arena.at<float>(o_priv) : nullptr;
+
+    if (precision == PrecisionMode::Bf16Sr) {
+        const auto tw = static_cast<std::size_t>(cfg.token_width);
+        const std::size_t enc_max = bt * std::max({tw, w, f});
+        const std::size_t sc_max = has_scorer ? (mc * 6U * w) : 0U;
+        const std::size_t need = std::max(enc_max, sc_max);
+        const bool is_g4 = hydra3::query_device_profile().is_g4;
+        ArenaPlanner bp;
+        const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need, 64U);
+        const std::size_t o_vbf = is_g4 ? bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U) : 0U;
+        bf16_arena.allocate(bp.total_bytes(256U));
+        bf16_act_a = bf16_arena.at<__nv_bfloat16>(o_ba);
+        bf16_act_b = nullptr;
+        v_bank_bf16 = is_g4 ? bf16_arena.at<__nv_bfloat16>(o_vbf) : nullptr;
+    } else {
+        bf16_act_a = nullptr;
+        bf16_act_b = nullptr;
+        v_bank_bf16 = nullptr;
+    }
+}
+
 namespace detail {
 
 namespace {
 
 constexpr int kRoleBwdThreads = 256;
+constexpr unsigned int kMaxScaleBlocks = 1024U;
 
 __global__ void __launch_bounds__(kRoleBwdThreads, 4) v71_roles_bwd_accum_kernel(
     const float* __restrict__ d_stem,
@@ -376,7 +494,64 @@ __global__ void __launch_bounds__(kRoleBwdThreads, 4) v71_roles_bwd_accum_kernel
     d_roles[idx] += acc;
 }
 
+__global__ void __launch_bounds__(kRoleBwdThreads, 4) v71_bias_bwd_accum_kernel(
+    const float* __restrict__ dy,
+    float* __restrict__ dbias,
+    int rows,
+    int cols
+) {
+    const int col = static_cast<int>(blockIdx.x) * kRoleBwdThreads + static_cast<int>(threadIdx.x);
+    if (col >= cols) {
+        return;
+    }
+    const auto cols_sz = static_cast<std::size_t>(cols);
+    const auto col_sz = static_cast<std::size_t>(col);
+    float acc = 0.0F;
+    for (int r = static_cast<int>(blockIdx.y); r < rows; r += static_cast<int>(gridDim.y)) {
+        acc += dy[static_cast<std::size_t>(r) * cols_sz + col_sz];
+    }
+    if (acc != 0.0F) {
+        atomicAdd(dbias + col, acc);
+    }
+}
+
+__global__ void __launch_bounds__(
+    kRoleBwdThreads,
+    4
+) v71_scale_f32_kernel(float* __restrict__ data, std::size_t numel, float scale) {
+    const std::size_t tid =
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride =
+        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
+    for (std::size_t i = tid; i < numel; i += stride) {
+        data[i] *= scale;
+    }
+}
+
 }  // namespace
+
+void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0 || dy == nullptr || dbias == nullptr) {
+        return;
+    }
+    const dim3 grid(
+        static_cast<unsigned int>((cols + kRoleBwdThreads - 1) / kRoleBwdThreads),
+        static_cast<unsigned int>(std::min(rows, 64))
+    );
+    v71_bias_bwd_accum_kernel<<<grid, kRoleBwdThreads, 0U, s>>>(dy, dbias, rows, cols);
+}
+
+void v71_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s) {
+    if (data == nullptr || numel == 0U || scale == 1.0F) {
+        return;
+    }
+    const std::size_t need = (numel + static_cast<std::size_t>(kRoleBwdThreads) - 1U) /
+        static_cast<std::size_t>(kRoleBwdThreads);
+    const unsigned int grid =
+        static_cast<unsigned int>(std::min<std::size_t>(need, kMaxScaleBlocks));
+    v71_scale_f32_kernel<<<grid, kRoleBwdThreads, 0U, s>>>(data, numel, scale);
+}
 
 void v71_roles_bwd_accum(
     const float* d_stem,

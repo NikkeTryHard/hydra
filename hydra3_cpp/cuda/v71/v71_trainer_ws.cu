@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/trainer.hpp"
 
 namespace hydra3::v71 {
@@ -322,16 +324,113 @@ V71TrainWorkspace::V71TrainWorkspace(
         const std::size_t need_a = std::max(bt * std::max(4U * w, f), has_scorer ? (mc * w) : 0U);
         const std::size_t need_b =
             std::max(bt * std::max({tw, w, f}), has_scorer ? (mc * 6U * w) : 0U);
+        const bool is_g4 = hydra3::query_device_profile().is_g4;
         ArenaPlanner bp;
         const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need_a, 64U);
         const std::size_t o_bb = bp.reserve<__nv_bfloat16>(need_b, 64U);
+
+        struct BlkBfOffs {
+            std::size_t ln_a = 0U;
+            std::size_t agat = 0U;
+            std::size_t ln_f = 0U;
+            std::size_t ff_act = 0U;
+        };
+
+        std::size_t o_dy_alt = 0U;
+        std::size_t o_vbf = 0U;
+        std::size_t o_dybf = 0U;
+        std::vector<BlkBfOffs> bbf_offs;
+        if (is_g4) {
+            o_dy_alt = bp.reserve<__nv_bfloat16>(need_a, 64U);
+            o_vbf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
+            o_dybf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
+            bbf_offs.resize(d);
+            for (std::size_t l = 0U; l < d; ++l) {
+                auto& bfo = bbf_offs[l];
+                bfo.ln_a = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.agat = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.ln_f = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.ff_act = bp.reserve<__nv_bfloat16>(bt * f, 64U);
+            }
+        }
         bf16_arena.allocate(bp.total_bytes(256U));
         bf16_a = bf16_arena.at<__nv_bfloat16>(o_ba);
         bf16_b = bf16_arena.at<__nv_bfloat16>(o_bb);
+        if (is_g4) {
+            bf16_dy_alt = bf16_arena.at<__nv_bfloat16>(o_dy_alt);
+            v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);
+            dy_sub_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_dybf);
+            for (std::size_t l = 0U; l < d; ++l) {
+                const auto& bfo = bbf_offs[l];
+                auto& ba = blocks[l];
+                ba.ln_attn_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ln_a);
+                ba.attn_gated_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.agat);
+                ba.ln_ff_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ln_f);
+                ba.ff_act_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_act);
+            }
+        }
     } else {
         bf16_a = nullptr;
         bf16_b = nullptr;
     }
+}
+
+void V71PolicyTrainer::release_aux_resources() noexcept {
+    for (int i = 0; i < 2; ++i) {
+        if (ev_dw_free_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_dw_free_[i]);
+            ev_dw_free_[i] = nullptr;
+        }
+        if (ev_dy_ready_[i] != nullptr) {
+            (void)cudaEventDestroy(ev_dy_ready_[i]);
+            ev_dy_ready_[i] = nullptr;
+        }
+    }
+    if (aux_stream_ != nullptr) {
+        (void)cudaStreamDestroy(aux_stream_);
+        aux_stream_ = nullptr;
+    }
+    aux_cublas_.reset();
+}
+
+V71PolicyTrainer::V71PolicyTrainer(std::size_t cublas_ws_bytes, bool allow_inplace_reduction)
+    : cublas_(cublas_ws_bytes, allow_inplace_reduction) {
+    if (!hydra3::query_device_profile().is_g4) {
+        return;
+    }
+    try {
+        const std::size_t aux_ws =
+            std::min<std::size_t>(cublas_ws_bytes, std::size_t{64U} * 1024U * 1024U);
+        aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, allow_inplace_reduction);
+        int least_pri = 0;
+        int greatest_pri = 0;
+        cuda_check(
+            cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+            "V71PolicyTrainer stream priority range"
+        );
+        (void)least_pri;
+        cuda_check(
+            cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
+            "V71PolicyTrainer create aux_stream"
+        );
+        for (int i = 0; i < 2; ++i) {
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_dy_ready_[i], cudaEventDisableTiming),
+                "V71PolicyTrainer create ev_dy_ready"
+            );
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_dw_free_[i], cudaEventDisableTiming),
+                "V71PolicyTrainer create ev_dw_free"
+            );
+        }
+    } catch (...) {
+        release_aux_resources();
+        throw;
+    }
+}
+
+V71PolicyTrainer::~V71PolicyTrainer() {
+    release_aux_resources();
 }
 
 namespace detail {

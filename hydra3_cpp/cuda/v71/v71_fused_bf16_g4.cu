@@ -121,7 +121,8 @@ __global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_fwd_bf16_g4_kern
         for (int row = row0; row < cfg.rows; row += row_stride) {
             const std::size_t roff = static_cast<std::size_t>(row) * width_sz;
             const auto* x4 = reinterpret_cast<const float4*>(v.x_in + roff);
-            auto* y4 = reinterpret_cast<float4*>(v.y_f32_out + roff);
+            auto* y4 =
+                (v.y_f32_out != nullptr) ? reinterpret_cast<float4*>(v.y_f32_out + roff) : nullptr;
             __nv_bfloat16* yb = (v.y_bf16_out != nullptr) ? (v.y_bf16_out + roff) : nullptr;
             uint2* yb4 = vec_bf16(yb);
             float4 x[4];
@@ -147,7 +148,9 @@ __global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_fwd_bf16_g4_kern
                         xk.z * rs * g.z,
                         xk.w * rs * g.w
                     };
-                    y4[i] = y;
+                    if (y4 != nullptr) {
+                        y4[i] = y;
+                    }
                     store_bf16x4(yb, yb4, static_cast<std::size_t>(i), y);
                 }
             }
@@ -158,7 +161,7 @@ __global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_fwd_bf16_g4_kern
     for (int row = row0; row < cfg.rows; row += row_stride) {
         const std::size_t roff = static_cast<std::size_t>(row) * width_sz;
         const float* xr = v.x_in + roff;
-        float* yr = v.y_f32_out + roff;
+        float* yr = (v.y_f32_out != nullptr) ? (v.y_f32_out + roff) : nullptr;
         __nv_bfloat16* ybr = (v.y_bf16_out != nullptr) ? (v.y_bf16_out + roff) : nullptr;
         const float rs = rms_rstd(xr, cfg.width, lane, inv_w, cfg.eps);
         if (lane == 0 && v.rstd_out != nullptr) {
@@ -197,8 +200,8 @@ __global__ __launch_bounds__(kG4RmsThreads, 2) void v71_rmsnorm_bwd_bf16_g4_kern
 
     const std::size_t width_sz = static_cast<std::size_t>(cfg.width);
     const float inv_w = 1.0F / static_cast<float>(cfg.width);
-    const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr);
     const bool wd = (v.dot_dx_x_out != nullptr);
+    const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr) || wd;
 
     if (fast4) {
         const int w4 = cfg.width >> 2;
@@ -349,7 +352,9 @@ __device__ __forceinline__ void gelu_erff_bf16_g4_impl(GeluErffConfig cfg, GeluB
                     reinterpret_cast<float4*>(v.pre_out)[idx] = x;
                 }
                 const float4 y{gelu_f(x.x), gelu_f(x.y), gelu_f(x.z), gelu_f(x.w)};
-                o4[idx] = y;
+                if (o4 != nullptr) {
+                    o4[idx] = y;
+                }
                 store_bf16x4(v.y_bf16_out, yb4, idx, y);
             } else {
                 const float4 dy = reinterpret_cast<const float4*>(v.dy)[idx];
@@ -469,7 +474,10 @@ void launch_v71_rmsnorm_fwd_bf16_g4(
     if (cfg.rows <= 0) {
         return;
     }
-    check_g4_arg(cfg.width > 0 && v.x_in != nullptr && v.y_f32_out != nullptr, "rmsnorm_fwd_g4");
+    check_g4_arg(
+        cfg.width > 0 && v.x_in != nullptr && (v.y_f32_out != nullptr || v.y_bf16_out != nullptr),
+        "rmsnorm_fwd_g4"
+    );
     v71_rmsnorm_fwd_bf16_g4_kernel<<<rms_g4_blocks(cfg.rows, 1), kG4RmsThreads, 0U, s>>>(cfg, v);
 }
 
@@ -493,7 +501,10 @@ void launch_v71_gelu_erff_fwd_bf16_g4(
     if (cfg.rows <= 0) {
         return;
     }
-    check_g4_arg(cfg.width > 0 && v.x_in != nullptr && v.y_f32_out != nullptr, "gelu_fwd_g4");
+    check_g4_arg(
+        cfg.width > 0 && v.x_in != nullptr && (v.y_f32_out != nullptr || v.y_bf16_out != nullptr),
+        "gelu_fwd_g4"
+    );
     const int cap = std::max(256, query_cur_sm_count() * 4);
     const auto d = make_gelu_dims(cfg, v.x_in, v.y_f32_out, v.pre_out, v.bias, cap);
     v71_gelu_erff_fwd_bf16_g4_kernel<<<d.grid, d.block, 0U, s>>>(cfg, v);

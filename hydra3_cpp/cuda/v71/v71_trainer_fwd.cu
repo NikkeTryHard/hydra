@@ -38,74 +38,34 @@ void v71_add_roles_f32(
     cudaStream_t s
 );
 void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s);
+void v71_add_bias_f32(float* y, const float* bias, int rows, int cols, cudaStream_t s);
 void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s);
-void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s);
 
-namespace {
-
-constexpr int kSliceThreads = 256;
-constexpr unsigned int kMaxSliceBlocks = 1024U;
-
-__global__ void __launch_bounds__(kSliceThreads, 4) v71_gather_token_slice_kernel(
-    const float* __restrict__ enc_h,
-    float* __restrict__ out,
-    int batch,
-    int start_tok,
-    int count,
-    int width
-) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t cnt_sz = static_cast<std::size_t>(count);
-    const std::size_t total = static_cast<std::size_t>(batch) * cnt_sz * w_sz;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t col = i % w_sz;
-        const std::size_t bt = i / w_sz;
-        const std::size_t b = bt / cnt_sz;
-        const std::size_t t = bt - b * cnt_sz;
-        const std::size_t src_idx =
-            (b * static_cast<std::size_t>(kTokenCount) + static_cast<std::size_t>(start_tok) + t) *
-                w_sz +
-            col;
-        out[i] = enc_h[src_idx];
+void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
+    if (a.m <= 0 || a.n <= 0 || a.k <= 0) {
+        return;
     }
-}
-
-__global__ void __launch_bounds__(kSliceThreads, 4) v71_gather_b3_pair_kernel(
-    const float* __restrict__ enc_h,
-    float* __restrict__ b3_in,
-    int batch,
-    int width
-) {
-    const std::size_t w_sz = static_cast<std::size_t>(width);
-    const std::size_t two_w = 2U * w_sz;
-    const std::size_t total = static_cast<std::size_t>(batch) * two_w;
-    const std::size_t tid =
-        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
-        static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride =
-        static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = tid; i < total; i += stride) {
-        const std::size_t b = i / two_w;
-        const std::size_t off = i - b * two_w;
-        const std::size_t tok = (off < w_sz) ? static_cast<std::size_t>(kSelfSeatToken)
-                                             : static_cast<std::size_t>(kMatchToken);
-        const std::size_t col = (off < w_sz) ? off : (off - w_sz);
-        b3_in[i] = enc_h[(b * static_cast<std::size_t>(kTokenCount) + tok) * w_sz + col];
+    const bool can_bf16 = (a.precision == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
+        (a.bf16_x != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
+    if (can_bf16) {
+        const GemmKey key{
+            a.m,
+            a.n,
+            a.k,
+            GemmDtype::BF16_OUT_FP32,
+            false,
+            true,
+            GemmEpilogue::Default,
+            a.accumulate
+        };
+        a.cublas->gemm(key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
+        if (a.bias_f32 != nullptr) {
+            v71_add_bias_f32(a.y_f32, a.bias_f32, a.m, a.n, s);
+        }
+        return;
     }
+    v71_linear_fwd(a, s);
 }
-
-[[nodiscard]] unsigned int slice_grid(std::size_t total) noexcept {
-    const std::size_t need = (total + static_cast<std::size_t>(kSliceThreads) - 1U) /
-        static_cast<std::size_t>(kSliceThreads);
-    return static_cast<unsigned int>(std::min<std::size_t>(need, kMaxSliceBlocks));
-}
-
-}  // namespace
 
 void v71_gather_token_slice(
     const float* enc_h,
@@ -115,40 +75,10 @@ void v71_gather_token_slice(
     int count,
     int width,
     cudaStream_t s
-) {
-    if (batch <= 0 || count <= 0 || width <= 0) {
-        return;
-    }
-    const std::size_t total = static_cast<std::size_t>(batch) * static_cast<std::size_t>(count) *
-        static_cast<std::size_t>(width);
-    v71_gather_token_slice_kernel<<<slice_grid(total), kSliceThreads, 0U, s>>>(
-        enc_h,
-        out,
-        batch,
-        start_tok,
-        count,
-        width
-    );
-}
-
-void v71_gather_b3_pair(const float* enc_h, float* b3_in, int batch, int width, cudaStream_t s) {
-    if (batch <= 0 || width <= 0) {
-        return;
-    }
-    const std::size_t total =
-        static_cast<std::size_t>(batch) * 2U * static_cast<std::size_t>(width);
-    v71_gather_b3_pair_kernel<<<slice_grid(total), kSliceThreads, 0U, s>>>(
-        enc_h,
-        b3_in,
-        batch,
-        width
-    );
-}
+);
+void v71_gather_b3_pair(const float* enc_h, float* b3_in, int batch, int width, cudaStream_t s);
 
 }  // namespace detail
-
-V71PolicyTrainer::V71PolicyTrainer(std::size_t cublas_ws_bytes, bool allow_inplace_reduction)
-    : cublas_(cublas_ws_bytes, allow_inplace_reduction) {}
 
 void V71PolicyTrainer::forward(
     const V71PolicyParams& params,
@@ -181,6 +111,8 @@ void V71PolicyTrainer::forward(
     const int HD = cfg.head_dim();
     const int F = cfg.ff;
     const int Q_ar = cfg.attnres_queries();
+    const bool g4_w3 = g4_bf16 && ((W % 8) == 0) && ((F % 8) == 0) && (ws.v_bank_bf16 != nullptr) &&
+        !ws.blocks.empty() && (ws.blocks[0].ln_attn_bf16 != nullptr);
     const auto w_sz = static_cast<std::size_t>(W);
     const std::size_t bt_w = static_cast<std::size_t>(BT) * w_sz;
     const std::size_t bt_q = static_cast<std::size_t>(BT) * static_cast<std::size_t>(Q_ar);
@@ -191,6 +123,7 @@ void V71PolicyTrainer::forward(
                         int n,
                         int k,
                         const float* x,
+                        __nv_bfloat16* x_bf16,
                         int w_id,
                         int b_id,
                         float* y) {
@@ -205,7 +138,7 @@ void V71PolicyTrainer::forward(
             (mode == PrecisionMode::Bf16Sr) ? params.bf16_ptr(w_id) : nullptr,
             (b_id >= 0) ? params.f32_ptr(b_id) : nullptr,
             y,
-            (mode == PrecisionMode::Bf16Sr) ? ws.bf16_b : nullptr,
+            (mode == PrecisionMode::Bf16Sr) ? x_bf16 : nullptr,
             false
         };
         if (precast) {
@@ -216,10 +149,20 @@ void V71PolicyTrainer::forward(
     };
     auto lin =
         [&](PrecisionMode mode, int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
-            lin_impl(false, mode, m, n, k, x, w_id, b_id, y);
+            lin_impl(false, mode, m, n, k, x, ws.bf16_b, w_id, b_id, y);
         };
     auto lin_pre = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
-        lin_impl(g4_bf16, prec, m, n, k, x, w_id, b_id, y);
+        lin_impl(g4_bf16, prec, m, n, k, x, ws.bf16_b, w_id, b_id, y);
+    };
+    auto lin_pre_bf = [&](int m,
+                          int n,
+                          int k,
+                          const float* x,
+                          __nv_bfloat16* x_bf,
+                          int w_id,
+                          int b_id,
+                          float* y) {
+        lin_impl(g4_bf16, prec, m, n, k, x, x_bf, w_id, b_id, y);
     };
     auto rms_impl = [&](bool fuse_bf16, int rows, const float* x, int g_id, float* y, float* rstd) {
         const float* g = (g_id >= 0) ? params.f32_ptr(g_id) : nullptr;
@@ -239,12 +182,18 @@ void V71PolicyTrainer::forward(
     auto rms_fused = [&](int rows, const float* x, int g_id, float* y, float* rstd) {
         rms_impl(true, rows, x, g_id, y, rstd);
     };
-    auto gelu_fused = [&](int rows, int cols, const float* x, int b_id, float* y, float* pre_out) {
+    auto gelu_fused = [&](int rows,
+                          int cols,
+                          const float* x,
+                          int b_id,
+                          float* y,
+                          __nv_bfloat16* y_bf16,
+                          float* pre_out) {
         const float* b = (b_id >= 0) ? params.f32_ptr(b_id) : nullptr;
         if (g4_bf16) {
             kernels::launch_v71_gelu_erff_fwd_bf16_g4(
                 {rows, cols, b != nullptr},
-                {x, b, y, ws.bf16_b, pre_out, nullptr, nullptr},
+                {x, b, y, y_bf16, pre_out, nullptr, nullptr},
                 stream
             );
         } else {
@@ -256,13 +205,52 @@ void V71PolicyTrainer::forward(
         }
     };
     const float* ar_q = params.f32_ptr(ids.attnres_q);
-    auto attnres = [&](int s_idx, float* out) {
+    auto attnres_rms = [&](int s_idx,
+                           int g_id,
+                           float* x_in_out,
+                           float* ln_f32,
+                           __nv_bfloat16* ln_bf16,
+                           float* ln_rstd,
+                           bool is_final) {
         const auto su = static_cast<std::size_t>(s_idx);
-        kernels::launch_v71_sublayer_attnres_fwd(
-            {BT, W, s_idx + 1, Q_ar, cfg.rms_eps},
-            {ws.v_bank, ar_q + su * w_sz, out, ws.alpha_bank + su * bt_q, ws.rstd_bank + su * bt_q},
-            stream
-        );
+        if (g4_w3) {
+            kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(
+                {BT, W, s_idx + 1, Q_ar, cfg.rms_eps},
+                {ws.v_bank_bf16,
+                 ar_q + su * w_sz,
+                 params.f32_ptr(g_id),
+                 x_in_out,
+                 is_final ? ln_f32 : nullptr,
+                 is_final ? nullptr : ln_bf16,
+                 ln_rstd,
+                 ws.alpha_bank + su * bt_q,
+                 ws.rstd_bank + su * bt_q},
+                stream
+            );
+        } else {
+            kernels::launch_v71_sublayer_attnres_fwd(
+                {BT, W, s_idx + 1, Q_ar, cfg.rms_eps},
+                {ws.v_bank,
+                 ar_q + su * w_sz,
+                 x_in_out,
+                 ws.alpha_bank + su * bt_q,
+                 ws.rstd_bank + su * bt_q},
+                stream
+            );
+            rms_impl(!is_final, BT, x_in_out, g_id, ln_f32, ln_rstd);
+        }
+    };
+    auto post_norm = [&](const float* x, int g_id, int bank_idx, float* rstd) {
+        const std::size_t off = static_cast<std::size_t>(bank_idx) * bt_w;
+        if (g4_w3) {
+            kernels::launch_v71_rmsnorm_fwd_bf16_g4(
+                {BT, W, cfg.rms_eps, false},
+                {x, params.f32_ptr(g_id), nullptr, ws.v_bank_bf16 + off, rstd},
+                stream
+            );
+        } else {
+            rms(BT, x, g_id, ws.v_bank + off, rstd);
+        }
     };
 
     // 1. Stem: identical sequence to V71PolicyRunner::forward.
@@ -275,7 +263,7 @@ void V71PolicyTrainer::forward(
         W,
         stream
     );
-    rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.v_bank, ws.stem_rstd);
+    post_norm(ws.stem_pre_norm, ids.stem_norm, 0, ws.stem_rstd);
 
     // 2. Depth blocks: Full 16-sublayer AttnRes + Peri-LN + Post-Norm G1 + QK-RMSNorm + erff FFN.
     for (int l = 0; l < cfg.depth; ++l) {
@@ -286,9 +274,25 @@ void V71PolicyTrainer::forward(
         const int s_ff = 2 * l + 1;
 
         // Attention sublayer
-        attnres(s_attn, ba.x_attn_in);
-        rms_fused(BT, ba.x_attn_in, b_ids.norm_attn, ba.ln_attn, ba.ln_attn_rstd);
-        lin_pre(BT, 4 * W, W, ba.ln_attn, b_ids.qgkv_w, -1, ba.qgkv);
+        attnres_rms(
+            s_attn,
+            b_ids.norm_attn,
+            ba.x_attn_in,
+            ba.ln_attn,
+            ba.ln_attn_bf16,
+            ba.ln_attn_rstd,
+            false
+        );
+        lin_pre_bf(
+            BT,
+            4 * W,
+            W,
+            ba.ln_attn,
+            g4_w3 ? ba.ln_attn_bf16 : ws.bf16_b,
+            b_ids.qgkv_w,
+            -1,
+            ba.qgkv
+        );
         kernels::launch_v71_qk_rmsnorm_fwd(
             {BT, H, HD, 4 * W, cfg.rms_eps},
             {ba.qgkv,
@@ -302,13 +306,16 @@ void V71PolicyTrainer::forward(
         );
         if (g4_bf16) {
             const bool precast_attn = (HD == 64);
+            const bool zero_f32 = g4_w3 && precast_attn;
+            __nv_bfloat16* ag_bf =
+                zero_f32 ? ba.attn_gated_bf16 : (precast_attn ? ws.bf16_b : nullptr);
             kernels::launch_v71_attn_g1_fwd_tc_g4(
                 {B, kTokenCount, H, HD, false},
                 {ba.q_norm,
                  ba.k_norm,
                  ba.qgkv,
-                 ba.attn_gated,
-                 precast_attn ? ws.bf16_b : nullptr,
+                 zero_f32 ? nullptr : ba.attn_gated,
+                 ag_bf,
                  ba.attn_lse,
                  ba.attn_raw,
                  nullptr},
@@ -321,6 +328,7 @@ void V71PolicyTrainer::forward(
                 W,
                 W,
                 ba.attn_gated,
+                zero_f32 ? ba.attn_gated_bf16 : ws.bf16_b,
                 b_ids.attn_out_w,
                 -1,
                 ba.attn_out_pre
@@ -333,28 +341,52 @@ void V71PolicyTrainer::forward(
             );
             lin(prec, BT, W, W, ba.attn_gated, b_ids.attn_out_w, -1, ba.attn_out_pre);
         }
-        rms(BT,
-            ba.attn_out_pre,
-            b_ids.post_attn_norm,
-            ws.v_bank + static_cast<std::size_t>(s_attn + 1) * bt_w,
-            ba.attn_post_rstd);
+        post_norm(ba.attn_out_pre, b_ids.post_attn_norm, s_attn + 1, ba.attn_post_rstd);
 
         // FFN sublayer
-        attnres(s_ff, ba.x_ff_in);
-        rms_fused(BT, ba.x_ff_in, b_ids.norm_ff, ba.ln_ff, ba.ln_ff_rstd);
-        lin_pre(BT, F, W, ba.ln_ff, b_ids.ff0_w, -1, ba.ff_pre);
-        gelu_fused(BT, F, ba.ff_pre, b_ids.ff0_b, ba.ff_act, ba.ff_pre);
-        lin_pre(BT, W, F, ba.ff_act, b_ids.ff2_w, -1, ba.ff_out_pre);
-        rms(BT,
-            ba.ff_out_pre,
-            b_ids.post_ff_norm,
-            ws.v_bank + static_cast<std::size_t>(s_ff + 1) * bt_w,
-            ba.ff_post_rstd);
+        attnres_rms(s_ff, b_ids.norm_ff, ba.x_ff_in, ba.ln_ff, ba.ln_ff_bf16, ba.ln_ff_rstd, false);
+        lin_pre_bf(
+            BT,
+            F,
+            W,
+            ba.ln_ff,
+            g4_w3 ? ba.ln_ff_bf16 : ws.bf16_b,
+            b_ids.ff0_w,
+            -1,
+            ba.ff_pre
+        );
+        gelu_fused(
+            BT,
+            F,
+            ba.ff_pre,
+            b_ids.ff0_b,
+            g4_w3 ? nullptr : ba.ff_act,
+            g4_w3 ? ba.ff_act_bf16 : ws.bf16_b,
+            ba.ff_pre
+        );
+        lin_pre_bf(
+            BT,
+            W,
+            F,
+            ba.ff_act,
+            g4_w3 ? ba.ff_act_bf16 : ws.bf16_b,
+            b_ids.ff2_w,
+            -1,
+            ba.ff_out_pre
+        );
+        post_norm(ba.ff_out_pre, b_ids.post_ff_norm, s_ff + 1, ba.ff_post_rstd);
     }
 
     // 3. Final encoder AttnRes + final RMSNorm.
-    attnres(cfg.sublayer_count(), ws.enc_pre_final);
-    rms(BT, ws.enc_pre_final, ids.final_norm, ws.enc_final, ws.enc_final_rstd);
+    attnres_rms(
+        cfg.sublayer_count(),
+        ids.final_norm,
+        ws.enc_pre_final,
+        ws.enc_final,
+        nullptr,
+        ws.enc_final_rstd,
+        true
+    );
 
     // 4. Cleaned v7.1 Edit Scorer + Gemma-2 Logit Soft-Cap.
     const int eff_cap = std::max(in.cand_cap, in.total_cands);
@@ -373,7 +405,7 @@ void V71PolicyTrainer::forward(
             stream
         );
         lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_pre);
-        gelu_fused(eff_cap, W, ws.edit_pre, ids.edit0_b, ws.edit_act, ws.edit_pre);
+        gelu_fused(eff_cap, W, ws.edit_pre, ids.edit0_b, ws.edit_act, ws.bf16_b, ws.edit_pre);
         lin_pre(eff_cap, W, W, ws.edit_act, ids.edit2_w, -1, ws.d_cand_w0);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
         detail::v71_add_inplace_f32(

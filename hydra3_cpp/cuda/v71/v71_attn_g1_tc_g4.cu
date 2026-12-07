@@ -314,7 +314,9 @@ __global__ __launch_bounds__(
         const float g0 = sigmoid_f32(gz.x);
         const float g1 = sigmoid_f32(gz.y);
         const float2 y = make_float2(o0 * g0, o1 * g1);
-        *reinterpret_cast<float2*>(v.out_gated + n_off) = y;
+        if (v.out_gated != nullptr) {
+            *reinterpret_cast<float2*>(v.out_gated + n_off) = y;
+        }
         if (do_health) {
             hs[0] += g0 + g1;
             hs[1] = fmaf(g0, g0, fmaf(g1, g1, hs[1]));
@@ -502,6 +504,11 @@ void launch_v71_attn_g1_fwd_tc_g4(
         return;
     }
     if (cfg.seq_len != kS || cfg.head_dim != kD) {
+        if (v.out_gated == nullptr) {
+            throw std::invalid_argument(
+                "v71_attn_g1_fwd_tc_g4: non-TC fallback requires non-null out_gated"
+            );
+        }
         const AttnG1FwdViews
             fv{v.q_norm, v.k_norm, v.qgkv, v.out_gated, v.lse_out, v.attn_raw_out, v.g1_head_stats};
         launch_v71_attn_g1_fwd(cfg, fv, s);
@@ -513,7 +520,7 @@ void launch_v71_attn_g1_fwd_tc_g4(
         return;
     }
     if (cfg.heads <= 0 || v.q_norm == nullptr || v.k_norm == nullptr || v.qgkv == nullptr ||
-        v.out_gated == nullptr) {
+        (v.out_gated == nullptr && v.out_gated_bf16 == nullptr)) {
         throw std::invalid_argument("v71_attn_g1_fwd_tc_g4: invalid heads or null required view");
     }
     const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);

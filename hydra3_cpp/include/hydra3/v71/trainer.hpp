@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "hydra3/arena.hpp"
@@ -124,6 +125,12 @@ struct V71BlockActs {
     float* ff_act = nullptr;  // [B*T, F]
     float* ff_out_pre = nullptr;  // [B*T, W]
     float* ff_post_rstd = nullptr;  // [B*T]
+
+    // Optional G4 Bf16Sr saved GEMM input activations (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* ln_attn_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* attn_gated_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ln_ff_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* ff_act_bf16 = nullptr;  // [B*T, F]
 };
 
 struct V71TrainWorkspace {
@@ -208,9 +215,12 @@ struct V71TrainWorkspace {
     float* d_critic_w0 = nullptr;  // [B, W]
     float* d_critic_w1 = nullptr;  // [B, W]
 
-    // Optional BF16 GEMM input scratch (nullptr when precision != Bf16Sr!)
+    // Optional BF16 GEMM input scratch & G4 saved banks (nullptr when precision != Bf16Sr!)
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
+    __nv_bfloat16* bf16_dy_alt = nullptr;  // ping-pong dY BF16 buffer (G4 Bf16Sr only)
+    __nv_bfloat16* v_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* dy_sub_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,
@@ -243,6 +253,12 @@ public:
         std::size_t cublas_ws_bytes = 32U * 1024U * 1024U,
         bool allow_inplace_reduction = false
     );
+    ~V71PolicyTrainer();
+
+    V71PolicyTrainer(const V71PolicyTrainer&) = delete;
+    V71PolicyTrainer& operator=(const V71PolicyTrainer&) = delete;
+    V71PolicyTrainer(V71PolicyTrainer&&) = delete;
+    V71PolicyTrainer& operator=(V71PolicyTrainer&&) = delete;
 
     [[nodiscard]] CublasLtContext& cublas() noexcept {
         return cublas_;
@@ -275,7 +291,13 @@ public:
     );
 
 private:
+    void release_aux_resources() noexcept;
+
     CublasLtContext cublas_;
+    std::unique_ptr<CublasLtContext> aux_cublas_;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t ev_dy_ready_[2]{nullptr, nullptr};
+    cudaEvent_t ev_dw_free_[2]{nullptr, nullptr};
 };
 
 struct V71MinibatchStepStats {

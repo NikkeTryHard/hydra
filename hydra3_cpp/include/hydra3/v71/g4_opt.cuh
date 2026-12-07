@@ -111,6 +111,72 @@ void launch_v71_gelu_erff_bwd_bf16_g4(
     cudaStream_t s
 );
 
+// ============================================================================
+// Wave 3 G4-Only Lossless Non-GEMM Fusion & BF16 Bank Kernels (RTX 5070 untouched)
+// ============================================================================
+struct AttnResRmsNormBf16G4FwdViews {
+    const __nv_bfloat16* v_bank_bf16 = nullptr;  // [num_sources, rows, width]
+    const float* query = nullptr;  // [width]
+    const float* norm_gamma = nullptr;  // [width], nullptr => 1.0
+    float* x_in_f32_out = nullptr;  // optional [rows, width]
+    float* ln_f32_out = nullptr;  // optional [rows, width]
+    __nv_bfloat16* ln_bf16_out = nullptr;  // optional [rows, width]
+    float* ln_rstd_out = nullptr;  // optional [rows]
+    float* alpha_out = nullptr;  // optional [rows, total_queries]
+    float* rstd_out = nullptr;  // optional [rows, total_queries]
+};
+
+struct AttnResPullPostNormBf16G4BwdViews {
+    const __nv_bfloat16* v_bank_bf16 = nullptr;  // [total_queries, rows, width]
+    const float* queries = nullptr;  // [total_queries, width]
+    const __nv_bfloat16* dy_bank_bf16 = nullptr;  // [total_queries, rows, width]
+    const float* alpha_bank = nullptr;  // [total_queries, rows, total_queries]
+    const float* rstd_bank = nullptr;  // [total_queries, rows, total_queries]
+    const float* mean_da_bank = nullptr;  // [total_queries, rows]
+    float* dq_bank = nullptr;  // [total_queries, width]
+    int src_index = 0;
+    int total_queries = 0;
+    const float* post_x_in = nullptr;  // [rows, width]
+    const float* post_gamma = nullptr;  // [width], nullptr => 1.0
+    const float* post_rstd = nullptr;  // [rows]
+    float* dx_f32_out = nullptr;  // optional [rows, width]
+    __nv_bfloat16* dx_bf16_out = nullptr;  // optional [rows, width]
+    float* dgamma_post = nullptr;  // optional [width]
+};
+
+struct QkRmsNormBf16G4BwdViews {
+    const float* qgkv = nullptr;  // [rows, 4W]
+    const float* q_gamma = nullptr;  // [W]
+    const float* k_gamma = nullptr;  // [W]
+    const float* q_rstd = nullptr;  // [rows, H]
+    const float* k_rstd = nullptr;  // [rows, H]
+    const float* dq_norm = nullptr;  // [rows, W]
+    const float* dk_norm = nullptr;  // [rows, W]
+    const float* dqgkv_gv_in = nullptr;  // [rows, 4W], reads G [W..2W) & V [3W..4W)
+    float* dqgkv_f32_out = nullptr;  // optional [rows, 4W]
+    __nv_bfloat16* dqgkv_bf16_out = nullptr;  // optional [rows, 4W]
+    float* dq_gamma = nullptr;  // optional [W]
+    float* dk_gamma = nullptr;  // optional [W]
+};
+
+void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
+    const SublayerAttnResConfig& cfg,
+    const AttnResRmsNormBf16G4FwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
+    const SublayerAttnResConfig& cfg,
+    const AttnResPullPostNormBf16G4BwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_qk_rmsnorm_bwd_bf16_g4(
+    const QkRmsNormConfig& cfg,
+    const QkRmsNormBf16G4BwdViews& v,
+    cudaStream_t s
+);
+
 }  // namespace hydra3::v71::kernels
 
 namespace hydra3::v71 {
