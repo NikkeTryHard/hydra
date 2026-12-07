@@ -15,6 +15,7 @@ constexpr unsigned int kFullMask = 0xFFFFFFFFU;
 constexpr int kOptThreads = 256;
 constexpr int kOptWarps = kOptThreads / 32;
 constexpr unsigned int kMaxOptBlocks = 256U;
+constexpr unsigned int kMaxCastBlocks = 2048U;
 constexpr std::size_t kMinElemsPerCta = 1024U;
 
 __device__ __forceinline__ double warp_sum_f64(double v) {
@@ -243,6 +244,28 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cast_f32_to_bf16_kernel(
         static_cast<std::size_t>(threadIdx.x);
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
+    const bool aligned4 = !stochastic_round &&
+        ((reinterpret_cast<std::uintptr_t>(src_f32) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(dst_bf16) & 7U) == 0U);
+    if (aligned4) {
+        const std::size_t n4 = numel >> 2U;
+        const auto* src4 = reinterpret_cast<const float4*>(src_f32);
+        auto* dst4 = reinterpret_cast<uint2*>(dst_bf16);
+        for (std::size_t i = tid; i < n4; i += stride) {
+            const float4 v = src4[i];
+            const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(v.x, v.y));
+            const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(v.z, v.w));
+            uint2 packed{};
+            packed.x = *reinterpret_cast<const unsigned int*>(&lo);
+            packed.y = *reinterpret_cast<const unsigned int*>(&hi);
+            dst4[i] = packed;
+        }
+        const std::size_t tail = n4 << 2U;
+        if (tail + tid < numel) {
+            dst_bf16[tail + tid] = __float2bfloat16(src_f32[tail + tid]);
+        }
+        return;
+    }
     for (std::size_t i = tid; i < numel; i += stride) {
         const float x = src_f32[i];
         if (stochastic_round) {
@@ -334,10 +357,11 @@ void launch_v71_cast_f32_to_bf16(
     if (numel == 0U || src_f32 == nullptr || dst_bf16 == nullptr) {
         return;
     }
-    const std::size_t need = (numel + static_cast<std::size_t>(kOptThreads) - 1U) /
-        static_cast<std::size_t>(kOptThreads);
+    const std::size_t work = stochastic_round ? numel : ((numel + 3U) >> 2U);
+    const std::size_t need =
+        (work + static_cast<std::size_t>(kOptThreads) - 1U) / static_cast<std::size_t>(kOptThreads);
     const unsigned int grid = static_cast<unsigned int>(
-        (need < static_cast<std::size_t>(kMaxOptBlocks)) ? need : kMaxOptBlocks
+        (need < static_cast<std::size_t>(kMaxCastBlocks)) ? need : kMaxCastBlocks
     );
     v71_cast_f32_to_bf16_kernel<<<grid, kOptThreads, 0, s>>>(
         src_f32,
@@ -361,7 +385,7 @@ void launch_v71_cast_bf16_to_f32(
     const std::size_t need = (numel + static_cast<std::size_t>(kOptThreads) - 1U) /
         static_cast<std::size_t>(kOptThreads);
     const unsigned int grid = static_cast<unsigned int>(
-        (need < static_cast<std::size_t>(kMaxOptBlocks)) ? need : kMaxOptBlocks
+        (need < static_cast<std::size_t>(kMaxCastBlocks)) ? need : kMaxCastBlocks
     );
     v71_cast_bf16_to_f32_kernel<<<grid, kOptThreads, 0, s>>>(src_bf16, dst_f32, numel);
 }

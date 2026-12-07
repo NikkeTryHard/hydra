@@ -26,6 +26,7 @@ struct V71BwdLinearArgs {
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
     bool accumulate = false;
+    bool dy_already_bf16 = false;
 };
 
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s) {
@@ -35,8 +36,11 @@ void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s) {
     const bool bf16 = (a.mode == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
         (a.bf16_a != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (bf16) {
-        const std::size_t dy_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
-        kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
+        if (!a.dy_already_bf16) {
+            const std::size_t dy_elems =
+                static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
+            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
+        }
         const GemmKey key{
             a.m,
             a.k,
@@ -64,9 +68,12 @@ void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s) {
     const bool bf16 = (a.mode == PrecisionMode::Bf16Sr) && (a.bf16_a != nullptr) &&
         (a.bf16_b != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (bf16) {
-        const std::size_t dy_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
+        if (!a.dy_already_bf16) {
+            const std::size_t dy_elems =
+                static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.n);
+            kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
+        }
         const std::size_t x_elems = static_cast<std::size_t>(a.m) * static_cast<std::size_t>(a.k);
-        kernels::launch_v71_cast_f32_to_bf16(a.dy, a.bf16_a, dy_elems, false, 0ULL, 0U, s);
         kernels::launch_v71_cast_f32_to_bf16(a.x_or_w_f32, a.bf16_b, x_elems, false, 0ULL, 0U, s);
         a.cublas->linear_bwd_dw_bf16_f32(a.m, a.n, a.k, a.bf16_a, a.bf16_b, a.out_f32, true, s);
         return;

@@ -203,6 +203,7 @@ V71TrainWorkspace::V71TrainWorkspace(
         std::max(bt * 4U * w, has_belief ? (b * 75U * r) : std::size_t{0U});
     const std::size_t o_dvbank = p.reserve<float>(q_ar * bt * w, 64U);
     const std::size_t o_dysub = p.reserve<float>(q_ar * bt * w, 64U);
+    const std::size_t o_meanda = p.reserve<float>(q_ar * bt, 64U);
     const std::size_t o_dx0 = p.reserve<float>(dx_tmp_elems, 64U);
     const std::size_t o_dx1 = p.reserve<float>(dx_tmp_elems, 64U);
     const std::size_t o_dqgkv = p.reserve<float>(dqgkv_elems, 64U);
@@ -304,6 +305,7 @@ V71TrainWorkspace::V71TrainWorkspace(
 
     dv_bank = f32_arena.at<float>(o_dvbank);
     dy_sub_bank = f32_arena.at<float>(o_dysub);
+    mean_da_bank = f32_arena.at<float>(o_meanda);
     dx_tmp0 = f32_arena.at<float>(o_dx0);
     dx_tmp1 = f32_arena.at<float>(o_dx1);
     dqgkv = f32_arena.at<float>(o_dqgkv);

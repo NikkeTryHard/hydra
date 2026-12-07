@@ -25,6 +25,7 @@ struct V71BwdLinearArgs {
     __nv_bfloat16* bf16_a = nullptr;
     __nv_bfloat16* bf16_b = nullptr;
     bool accumulate = false;
+    bool dy_already_bf16 = false;
 };
 
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
@@ -91,7 +92,8 @@ struct BwdCtx {
         const float* dy,
         int id,
         float* out,
-        bool acc
+        bool acc,
+        bool dy_already_bf16 = false
     ) const {
         const detail::V71BwdLinearArgs a{
             &cublas,
@@ -105,7 +107,8 @@ struct BwdCtx {
             out,
             (m == PrecisionMode::Bf16Sr) ? ws.bf16_a : nullptr,
             nullptr,
-            acc
+            acc,
+            dy_already_bf16
         };
         detail::v71_linear_bwd_dx(a, s);
     }
@@ -117,7 +120,8 @@ struct BwdCtx {
         int k,
         const float* dy,
         const float* x,
-        int id
+        int id,
+        bool dy_already_bf16 = false
     ) const {
         const detail::V71BwdLinearArgs a{
             &cublas,
@@ -131,7 +135,8 @@ struct BwdCtx {
             g(id),
             (m == PrecisionMode::Bf16Sr) ? ws.bf16_a : nullptr,
             (m == PrecisionMode::Bf16Sr) ? ws.bf16_b : nullptr,
-            true
+            true,
+            dy_already_bf16
         };
         detail::v71_linear_bwd_dw(a, s);
     }
@@ -154,13 +159,14 @@ struct BwdCtx {
         int g_id,
         const float* rstd,
         const float* dy,
-        float* out
+        float* out,
+        float* dot_dx_x_out = nullptr
     ) const {
         const float* gw = (g_id >= 0) ? w(g_id) : nullptr;
         float* dg = (g_id >= 0) ? g(g_id) : nullptr;
         kernels::launch_v71_rmsnorm_bwd(
             {rows, p.config().width, p.config().rms_eps, false},
-            {x, gw, rstd, dy, out, dg},
+            {x, gw, rstd, dy, out, dg, dot_dx_x_out},
             s
         );
     }
@@ -203,20 +209,20 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
     );
     c.gelu(cap, W, c.ws.score_h1_pre, c.ws.d_cand_w0, c.ws.d_cand_w1, ids.score1_b);
     c.dw(pr, cap, W, W, c.ws.d_cand_w1, c.ws.score_n0, ids.score1_w);
-    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.score1_w, c.ws.d_cand_w0, false);
+    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.score1_w, c.ws.d_cand_w0, false, true);
     c.rms(cap, c.ws.desc_out, -1, c.ws.score_n0_rstd, c.ws.d_cand_w0, c.ws.d_cand_w1);
 
     // Desc branch (d_desc_out == ws.d_cand_w1).
     c.bias(c.ws.d_cand_w1, ids.desc_b, cap, W);
     c.dw(pr, cap, W, 4 * W, c.ws.d_cand_w1, c.ws.desc_in, ids.desc_w);
-    c.dx(pr, cap, W, 4 * W, c.ws.d_cand_w1, ids.desc_w, c.ws.d_desc_in, false);
+    c.dx(pr, cap, W, 4 * W, c.ws.d_cand_w1, ids.desc_w, c.ws.d_desc_in, false, true);
 
-    // Edit branch (d_edit_out == ws.d_cand_w1).
-    c.dw(pr, cap, W, W, c.ws.d_cand_w1, c.ws.edit_act, ids.edit2_w);
-    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.edit2_w, c.ws.d_cand_w0, false);
+    // Edit branch (d_edit_out == ws.d_cand_w1; bf16_a still holds d_cand_w1 from desc_w!).
+    c.dw(pr, cap, W, W, c.ws.d_cand_w1, c.ws.edit_act, ids.edit2_w, true);
+    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.edit2_w, c.ws.d_cand_w0, false, true);
     c.gelu(cap, W, c.ws.edit_pre, c.ws.d_cand_w0, c.ws.d_cand_w1, ids.edit0_b);
     c.dw(pr, cap, W, 6 * W, c.ws.d_cand_w1, c.ws.edit_in, ids.edit0_w);
-    c.dx(pr, cap, W, 6 * W, c.ws.d_cand_w1, ids.edit0_w, c.ws.d_edit_in, false);
+    c.dx(pr, cap, W, 6 * W, c.ws.d_cand_w1, ids.edit0_w, c.ws.d_edit_in, false, true);
 
     kernels::launch_v71_scorer_edit_gather_bwd(
         {in.batch, in.total_cands, cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps},
@@ -385,7 +391,8 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
     const int HD = cfg.head_dim();
     const int F = cfg.ff;
     const int Q_ar = cfg.attnres_queries();
-    const std::size_t bt_w = static_cast<std::size_t>(BT) * static_cast<std::size_t>(W);
+    const std::size_t bt_sz = static_cast<std::size_t>(BT);
+    const std::size_t bt_w = bt_sz * static_cast<std::size_t>(W);
 
     c.rms(
         BT,
@@ -393,7 +400,8 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
         ids.final_norm,
         c.ws.enc_final_rstd,
         c.ws.d_enc_h,
-        c.ws.dy_sub_bank + static_cast<std::size_t>(cfg.sublayer_count()) * bt_w
+        c.ws.dy_sub_bank + static_cast<std::size_t>(cfg.sublayer_count()) * bt_w,
+        c.ws.mean_da_bank + static_cast<std::size_t>(cfg.sublayer_count()) * bt_sz
     );
 
     auto pull = [&](int src_k) {
@@ -408,7 +416,8 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
              c.g(ids.attnres_q),
              src_k,
              Q_ar,
-             false},
+             false,
+             c.ws.mean_da_bank},
             c.s
         );
     };
@@ -431,17 +440,18 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
             c.ws.dx_tmp0
         );
         c.dw(pr, BT, W, F, c.ws.dx_tmp0, ba.ff_act, b_ids.ff2_w);
-        c.dx(pr, BT, W, F, c.ws.dx_tmp0, b_ids.ff2_w, c.ws.dff_tmp, false);
+        c.dx(pr, BT, W, F, c.ws.dx_tmp0, b_ids.ff2_w, c.ws.dff_tmp, false, true);
         c.gelu(BT, F, ba.ff_pre, c.ws.dff_tmp, c.ws.dff_tmp, b_ids.ff0_b);
         c.dw(pr, BT, F, W, c.ws.dff_tmp, ba.ln_ff, b_ids.ff0_w);
-        c.dx(pr, BT, F, W, c.ws.dff_tmp, b_ids.ff0_w, c.ws.dx_tmp0, false);
+        c.dx(pr, BT, F, W, c.ws.dff_tmp, b_ids.ff0_w, c.ws.dx_tmp0, false, true);
         c.rms(
             BT,
             ba.x_ff_in,
             b_ids.norm_ff,
             ba.ln_ff_rstd,
             c.ws.dx_tmp0,
-            c.ws.dy_sub_bank + static_cast<std::size_t>(s_ff) * bt_w
+            c.ws.dy_sub_bank + static_cast<std::size_t>(s_ff) * bt_w,
+            c.ws.mean_da_bank + static_cast<std::size_t>(s_ff) * bt_sz
         );
 
         // Attention sublayer backward (routes dG into post-Norm ln_attn, NOT raw x_attn_in).
@@ -455,7 +465,7 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
             c.ws.dx_tmp0
         );
         c.dw(pr, BT, W, W, c.ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w);
-        c.dx(pr, BT, W, W, c.ws.dx_tmp0, b_ids.attn_out_w, c.ws.dx_tmp1, false);
+        c.dx(pr, BT, W, W, c.ws.dx_tmp0, b_ids.attn_out_w, c.ws.dx_tmp1, false, true);
         kernels::launch_v71_attn_g1_bwd(
             {B, kTokenCount, H, HD, false},
             {ba.q_norm,
@@ -484,14 +494,15 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
             c.s
         );
         c.dw(pr, BT, 4 * W, W, c.ws.dqgkv, ba.ln_attn, b_ids.qgkv_w);
-        c.dx(pr, BT, 4 * W, W, c.ws.dqgkv, b_ids.qgkv_w, c.ws.dx_tmp0, false);
+        c.dx(pr, BT, 4 * W, W, c.ws.dqgkv, b_ids.qgkv_w, c.ws.dx_tmp0, false, true);
         c.rms(
             BT,
             ba.x_attn_in,
             b_ids.norm_attn,
             ba.ln_attn_rstd,
             c.ws.dx_tmp0,
-            c.ws.dy_sub_bank + static_cast<std::size_t>(s_attn) * bt_w
+            c.ws.dy_sub_bank + static_cast<std::size_t>(s_attn) * bt_w,
+            c.ws.mean_da_bank + static_cast<std::size_t>(s_attn) * bt_sz
         );
     }
 

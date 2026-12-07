@@ -231,11 +231,11 @@ void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
     rs.opt_cfg.lr_critic = static_cast<float>(lr_now);
     ctx.trainer->optimizer_step(*ctx.params, *ctx.optim, rs.opt_cfg, nullptr, s);
 
-    float gn_sq = 0.0F;
-    std::uint32_t nf = 0U;
-    cp_async(&gn_sq, ctx.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
-    cp_async(&nf, ctx.optim->nonfinite_flag(), 4U, cudaMemcpyDeviceToHost, s);
+    cp_async(ctx.h_gn_sq->data(), ctx.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
+    cp_async(ctx.h_nf->data(), ctx.optim->nonfinite_flag(), 4U, cudaMemcpyDeviceToHost, s);
     cuda_check(cudaStreamSynchronize(s), "v71 bc step sync");
+    const float gn_sq = ctx.h_gn_sq->data()[0];
+    const std::uint32_t nf = ctx.h_nf->data()[0];
 
     if (nf != 0U || !std::isfinite(gn_sq)) {
         ctx.optim->set_step(prev_step);
@@ -310,8 +310,9 @@ void train_chunk_v71(
             break;
         }
     }
-    cp_async(&out.overflows, ctx.mb->meta + 1, 4U, cudaMemcpyDeviceToHost, s);
+    cp_async(ctx.h_ov->data(), ctx.mb->meta + 1, 4U, cudaMemcpyDeviceToHost, s);
     cuda_check(cudaStreamSynchronize(s), "v71 bc ov sync");
+    out.overflows = ctx.h_ov->data()[0];
     ctx.rs->total_overflows += out.overflows;
     if (out.overflows > 0U) {
         std::println(
@@ -534,16 +535,22 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
 
     const int cand_cap = std::max(opt.minibatch * 16, 4096);
     V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
-    V71PolicyTrainer trainer(cublas_ws, false);
+    V71PolicyTrainer trainer(cublas_ws, true);
     MbGpuBufs mb{};
     mb.init(init_meta.config, opt.chunk_decisions, opt.minibatch, cand_cap, train_st.s);
     PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
     PinnedBuffer<float> h_lring(static_cast<std::size_t>(opt.grad_accum) * 10U);
+    PinnedBuffer<float> h_gn_sq(1U);
+    PinnedBuffer<std::uint32_t> h_nf(1U);
+    PinnedBuffer<std::uint32_t> h_ov(1U);
     ctx.tws = &tws;
     ctx.trainer = &trainer;
     ctx.mb = &mb;
     ctx.h_perm = &h_perm;
     ctx.h_lring = &h_lring;
+    ctx.h_gn_sq = &h_gn_sq;
+    ctx.h_nf = &h_nf;
+    ctx.h_ov = &h_ov;
 
     run_bc_epochs_v71(ctx);
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {

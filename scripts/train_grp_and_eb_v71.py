@@ -727,8 +727,10 @@ def _train_and_eval_grp(
     model.load_state_dict(best_state)
     _export_grp_binary(model, out_grp_path)
 
-    # Verify exact PyTorch <-> Rust (`H3GRP1\\0\\0`) forward parity on real validation games.
-    model.eval()
+    # Verify exact PyTorch <-> Rust (`H3GRP1\0\0`) forward parity on real validation games.
+    # Run on CPU IEEE FP32 so CUDA/cuDNN TF32 tensor-core rounding (~1e-3) does not mask
+    # exact parity against the CPU IEEE FP32/FP64 Rust runtime implementation.
+    model_cpu = model.to(torch.device("cpu")).eval()
     max_abs_diff = 0.0
     check_games = min(8, val_ds.num_games)
     with torch.no_grad():
@@ -737,9 +739,8 @@ def _train_and_eval_grp(
             tlen = int(val_ds.lengths[gi])
             seq_np = val_ds.feats[s0 : s0 + tlen]
             pt_logits = (
-                model(torch.from_numpy(seq_np).unsqueeze(0).to(device))
+                model_cpu(torch.from_numpy(seq_np).unsqueeze(0))
                 .squeeze(0)
-                .cpu()
                 .numpy()
                 .astype(np.float64)
             )

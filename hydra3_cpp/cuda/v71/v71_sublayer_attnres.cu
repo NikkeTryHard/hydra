@@ -3,39 +3,38 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
 
 namespace {
 
+using detail::dot4_f32;
+using detail::f4_fma_s;
+using detail::f4_scale;
+using detail::f4_zero;
+using detail::is_aligned16;
+using detail::load_f4;
+using detail::warp_sum_f32;
+
 constexpr int kFastWidth = 512;
 constexpr int kMaxSmemWidth = 1024;
 constexpr int kMaxSources = 32;
-constexpr int kMaxPullDqSmemFloats = 10240;
-
-__device__ __forceinline__ float warp_sum_f32(float val) {
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 16);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 8);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 4);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 2);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 1);
-    return val;
-}
 
 // 1-Pass Online-Softmax FlashAttnRes Forward with 1/sqrt(W) query-key scaling.
-// For width <= 512 (covering both tiny W=64 gradcheck and production W=512), each source
-// row in v_bank is loaded from DRAM strictly once into SMEM and folded via online softmax.
-__global__ __launch_bounds__(
-    128
-) void v71_sublayer_attnres_fwd_kernel(SublayerAttnResConfig cfg, SublayerAttnResFwdViews v) {
+// For width <= 512 (aligned float4), each source row is loaded strictly once into registers.
+__global__ __launch_bounds__(128, 4) void v71_sublayer_attnres_fwd_kernel(
+    SublayerAttnResConfig cfg,
+    SublayerAttnResFwdViews v
+) {
     __shared__ float s_q[kFastWidth];
-    __shared__ float s_acc[4][kFastWidth];
-    __shared__ float s_vcur[4][kFastWidth];
     __shared__ float s_score[4][kMaxSources];
     __shared__ float s_rstd[4][kMaxSources];
+    __shared__ float s_wgt[4][kMaxSources];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -47,7 +46,6 @@ __global__ __launch_bounds__(
         s_q[col] = (v.query != nullptr) ? v.query[col] : 0.0F;
     }
     __syncthreads();
-
     if (row >= cfg.rows) {
         return;
     }
@@ -61,23 +59,37 @@ __global__ __launch_bounds__(
 
     float m_run = -INFINITY;
     float l_run = 0.0F;
+    const bool fast4 = (cfg.width <= kFastWidth) && ((cfg.width & 3) == 0) &&
+        is_aligned16(v.v_bank) && is_aligned16(v.out);
 
-    if (cfg.width <= kFastWidth) {
+    if (fast4) {
+        const int w4 = cfg.width >> 2;
+        const auto* sq4 = reinterpret_cast<const float4*>(s_q);
+        const float4 q0 = load_f4(sq4, lane, w4);
+        const float4 q1 = load_f4(sq4, lane + 32, w4);
+        const float4 q2 = load_f4(sq4, lane + 64, w4);
+        const float4 q3 = load_f4(sq4, lane + 96, w4);
+        float4 a0 = f4_zero();
+        float4 a1 = f4_zero();
+        float4 a2 = f4_zero();
+        float4 a3 = f4_zero();
+
         for (int k = 0; k < cfg.num_sources; ++k) {
-            const float* v_k =
-                v.v_bank + (static_cast<std::size_t>(k) * rows_sz + row_sz) * width_sz;
-            float sq_sum = 0.0F;
-            float qdot = 0.0F;
-            for (int col = lane; col < cfg.width; col += 32) {
-                const float vk = v_k[col];
-                s_vcur[warp][col] = vk;
-                sq_sum = fmaf(vk, vk, sq_sum);
-                qdot = fmaf(s_q[col], vk, qdot);
-            }
-            sq_sum = warp_sum_f32(sq_sum);
-            qdot = warp_sum_f32(qdot);
-            const float rstd_k = rsqrtf(sq_sum * inv_w + cfg.rms_eps);
-            const float score_k = (qdot * rstd_k) * inv_sqrt_w;
+            const auto* vk4 = reinterpret_cast<const float4*>(
+                v.v_bank + (static_cast<std::size_t>(k) * rows_sz + row_sz) * width_sz
+            );
+            const float4 v0 = load_f4(vk4, lane, w4);
+            const float4 v1 = load_f4(vk4, lane + 32, w4);
+            const float4 v2 = load_f4(vk4, lane + 64, w4);
+            const float4 v3 = load_f4(vk4, lane + 96, w4);
+            const float sq = warp_sum_f32(
+                dot4_f32(v0, v0) + dot4_f32(v1, v1) + dot4_f32(v2, v2) + dot4_f32(v3, v3)
+            );
+            const float qd = warp_sum_f32(
+                dot4_f32(q0, v0) + dot4_f32(q1, v1) + dot4_f32(q2, v2) + dot4_f32(q3, v3)
+            );
+            const float rstd_k = rsqrtf(sq * inv_w + cfg.rms_eps);
+            const float score_k = (qd * rstd_k) * inv_sqrt_w;
             if (lane == 0) {
                 s_rstd[warp][k] = rstd_k;
                 s_score[warp][k] = score_k;
@@ -88,20 +100,30 @@ __global__ __launch_bounds__(
             l_run = l_run * rescale + p_k;
             m_run = m_new;
             if (k == 0) {
-                for (int col = lane; col < cfg.width; col += 32) {
-                    s_acc[warp][col] = s_vcur[warp][col];
-                }
+                a0 = v0;
+                a1 = v1;
+                a2 = v2;
+                a3 = v3;
             } else {
-                for (int col = lane; col < cfg.width; col += 32) {
-                    s_acc[warp][col] = fmaf(p_k, s_vcur[warp][col], s_acc[warp][col] * rescale);
-                }
+                a0 = f4_fma_s(p_k, v0, f4_scale(a0, rescale));
+                a1 = f4_fma_s(p_k, v1, f4_scale(a1, rescale));
+                a2 = f4_fma_s(p_k, v2, f4_scale(a2, rescale));
+                a3 = f4_fma_s(p_k, v3, f4_scale(a3, rescale));
             }
         }
-        __syncwarp();
         const float inv_l = 1.0F / l_run;
-        float* out_row = v.out + row_off;
-        for (int col = lane; col < cfg.width; col += 32) {
-            out_row[col] = s_acc[warp][col] * inv_l;
+        auto* out4 = reinterpret_cast<float4*>(v.out + row_off);
+        if (lane < w4) {
+            out4[lane] = f4_scale(a0, inv_l);
+        }
+        if (lane + 32 < w4) {
+            out4[lane + 32] = f4_scale(a1, inv_l);
+        }
+        if (lane + 64 < w4) {
+            out4[lane + 64] = f4_scale(a2, inv_l);
+        }
+        if (lane + 96 < w4) {
+            out4[lane + 96] = f4_scale(a3, inv_l);
         }
     } else {
         for (int k = 0; k < cfg.num_sources; ++k) {
@@ -132,7 +154,7 @@ __global__ __launch_bounds__(
         __syncwarp();
         const float inv_l = 1.0F / l_run;
         if (lane < cfg.num_sources) {
-            s_vcur[warp][lane] = expf(s_score[warp][lane] - m_run) * inv_l;
+            s_wgt[warp][lane] = expf(s_score[warp][lane] - m_run) * inv_l;
         }
         __syncwarp();
         float* out_row = v.out + row_off;
@@ -141,7 +163,7 @@ __global__ __launch_bounds__(
             for (int k = 0; k < cfg.num_sources; ++k) {
                 const float* v_k =
                     v.v_bank + (static_cast<std::size_t>(k) * rows_sz + row_sz) * width_sz;
-                acc = fmaf(s_vcur[warp][k], v_k[col], acc);
+                acc = fmaf(s_wgt[warp][k], v_k[col], acc);
             }
             out_row[col] = acc;
         }
@@ -286,158 +308,6 @@ __global__ __launch_bounds__(
     }
 }
 
-// Atomic-free Exact-Pull backward for source `k = v.src_index`: pulls contributions from all
-// consumer queries q in [k .. total_q - 1] directly into dv_bank[k] with ZERO atomicAdds on
-// dv_bank, and accumulates source k's exact contribution into dq_bank[k .. total_q - 1].
-__global__ __launch_bounds__(128) void v71_sublayer_attnres_pull_bwd_kernel(
-    SublayerAttnResConfig cfg,
-    SublayerAttnResBwdViews v,
-    int total_q,
-    int max_src,
-    int smem_w
-) {
-    extern __shared__ float s_dq[];
-    __shared__ float s_alpha_q[4][kMaxSources];
-    __shared__ float s_coeff_q[4][kMaxSources];
-    __shared__ float s_srw_q[4][kMaxSources];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int src_k = v.src_index;
-    const int n_cons = total_q - src_k;
-    const bool do_dq = (v.dq_bank != nullptr);
-
-    if (do_dq && smem_w > 0) {
-        const int total_smem = n_cons * smem_w;
-        for (int idx = tid; idx < total_smem; idx += 128) {
-            s_dq[idx] = 0.0F;
-        }
-        __syncthreads();
-    }
-
-    const std::size_t rows_sz = static_cast<std::size_t>(cfg.rows);
-    const std::size_t width_sz = static_cast<std::size_t>(cfg.width);
-    const std::size_t max_src_sz = static_cast<std::size_t>(max_src);
-    const float inv_w = 1.0F / static_cast<float>(cfg.width);
-    const float inv_sqrt_w = rsqrtf(static_cast<float>(cfg.width));
-    const int row_stride = static_cast<int>(gridDim.x) * 4;
-
-    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < cfg.rows; row += row_stride) {
-        const std::size_t row_sz = static_cast<std::size_t>(row);
-
-        for (int q = src_k; q < total_q; ++q) {
-            if (q == 0) {
-                if (lane == 0) {
-                    s_alpha_q[warp][0] = 1.0F;
-                    s_coeff_q[warp][0] = 0.0F;
-                    s_srw_q[warp][0] = 0.0F;
-                }
-                continue;
-            }
-            const std::size_t q_sz = static_cast<std::size_t>(q);
-            const float* dy_q = v.dy_bank + (q_sz * rows_sz + row_sz) * width_sz;
-            const float* query_q = (v.queries != nullptr) ? (v.queries + q_sz * width_sz) : nullptr;
-            const std::size_t ab_q_off = (q_sz * rows_sz + row_sz) * max_src_sz;
-
-            float mean_da = 0.0F;
-            float da_k = 0.0F;
-            float qv_k = 0.0F;
-            for (int j = 0; j <= q; ++j) {
-                const float* v_j =
-                    v.v_bank + (static_cast<std::size_t>(j) * rows_sz + row_sz) * width_sz;
-                const float a_qj = v.alpha_bank[ab_q_off + static_cast<std::size_t>(j)];
-                float dot_dy = 0.0F;
-                if (j == src_k) {
-                    float dot_qv = 0.0F;
-                    for (int col = lane; col < cfg.width; col += 32) {
-                        const float vj_c = v_j[col];
-                        dot_dy = fmaf(dy_q[col], vj_c, dot_dy);
-                        if (query_q != nullptr) {
-                            dot_qv = fmaf(query_q[col], vj_c, dot_qv);
-                        }
-                    }
-                    dot_dy = warp_sum_f32(dot_dy);
-                    dot_qv = warp_sum_f32(dot_qv);
-                    da_k = dot_dy;
-                    qv_k = dot_qv;
-                } else {
-                    for (int col = lane; col < cfg.width; col += 32) {
-                        dot_dy = fmaf(dy_q[col], v_j[col], dot_dy);
-                    }
-                    dot_dy = warp_sum_f32(dot_dy);
-                }
-                mean_da = fmaf(a_qj, dot_dy, mean_da);
-            }
-
-            if (lane == 0) {
-                const float a_qk = v.alpha_bank[ab_q_off + static_cast<std::size_t>(src_k)];
-                const float r_qk = v.rstd_bank[ab_q_off + static_cast<std::size_t>(src_k)];
-                const float d_score = a_qk * (da_k - mean_da);
-                s_alpha_q[warp][q] = a_qk;
-                s_coeff_q[warp][q] = d_score * inv_sqrt_w * r_qk;
-                s_srw_q[warp][q] = qv_k * r_qk * r_qk * inv_w;
-            }
-        }
-        __syncwarp();
-
-        const std::size_t src_row_off =
-            (static_cast<std::size_t>(src_k) * rows_sz + row_sz) * width_sz;
-        const float* v_k = v.v_bank + src_row_off;
-        float* dv_k = (v.dv_bank != nullptr) ? (v.dv_bank + src_row_off) : nullptr;
-
-        for (int col = lane; col < cfg.width; col += 32) {
-            const float vk_c = v_k[col];
-            const std::size_t col_sz = static_cast<std::size_t>(col);
-            float dv_acc = 0.0F;
-            for (int q = src_k; q < total_q; ++q) {
-                const std::size_t q_sz = static_cast<std::size_t>(q);
-                const float a_qk = s_alpha_q[warp][q];
-                const float coeff_qk = s_coeff_q[warp][q];
-                const float srw_qk = s_srw_q[warp][q];
-                const float dy_qc = v.dy_bank[(q_sz * rows_sz + row_sz) * width_sz + col_sz];
-                const float q_qc =
-                    (v.queries != nullptr) ? v.queries[q_sz * width_sz + col_sz] : 0.0F;
-                dv_acc = fmaf(a_qk, dy_qc, dv_acc);
-                dv_acc = fmaf(coeff_qk, q_qc - srw_qk * vk_c, dv_acc);
-                const float dq_part = coeff_qk * vk_c;
-                if (do_dq && dq_part != 0.0F) {
-                    if (col < smem_w) {
-                        const std::size_t sm_idx =
-                            static_cast<std::size_t>(q - src_k) * static_cast<std::size_t>(smem_w) +
-                            col_sz;
-                        atomicAdd(s_dq + sm_idx, dq_part);
-                    } else {
-                        atomicAdd(v.dq_bank + q_sz * width_sz + col_sz, dq_part);
-                    }
-                }
-            }
-            if (dv_k != nullptr) {
-                if (v.accumulate_dv) {
-                    dv_k[col] += dv_acc;
-                } else {
-                    dv_k[col] = dv_acc;
-                }
-            }
-        }
-    }
-
-    if (do_dq && smem_w > 0) {
-        __syncthreads();
-        const int total_smem = n_cons * smem_w;
-        for (int idx = tid; idx < total_smem; idx += 128) {
-            const float total = s_dq[idx];
-            if (total != 0.0F) {
-                const int dq_off = idx / smem_w;
-                const int col = idx - dq_off * smem_w;
-                const std::size_t out_idx = static_cast<std::size_t>(src_k + dq_off) * width_sz +
-                    static_cast<std::size_t>(col);
-                atomicAdd(v.dq_bank + out_idx, total);
-            }
-        }
-    }
-}
-
 void validate_sublayer_common(int width, int num_sources) {
     if (width <= 0) {
         throw std::invalid_argument("v71_sublayer_attnres requires width > 0");
@@ -480,41 +350,6 @@ void launch_v71_sublayer_attnres_bwd(
     const int row_blocks = (cfg.rows + 3) / 4;
     const int capped = (v.dq_out != nullptr) ? std::min(row_blocks, 256) : row_blocks;
     v71_sublayer_attnres_bwd_kernel<<<static_cast<unsigned int>(capped), 128U, 0U, s>>>(cfg, v);
-}
-
-void launch_v71_sublayer_attnres_pull_bwd(
-    const SublayerAttnResConfig& cfg,
-    const SublayerAttnResBwdViews& v,
-    cudaStream_t s
-) {
-    if (cfg.rows <= 0) {
-        return;
-    }
-    const int total_q = (cfg.total_queries > 0) ? cfg.total_queries : cfg.num_sources;
-    validate_sublayer_common(cfg.width, total_q);
-    const int max_src = (v.max_sources > 0) ? v.max_sources : total_q;
-    if (v.src_index < 0 || v.src_index >= total_q) {
-        throw std::invalid_argument("v71_sublayer_attnres_pull_bwd src_index out of range");
-    }
-    if (max_src < total_q) {
-        throw std::invalid_argument("v71_sublayer_attnres_pull_bwd max_sources < total_queries");
-    }
-    if (v.v_bank == nullptr || v.dy_bank == nullptr || v.alpha_bank == nullptr ||
-        v.rstd_bank == nullptr) {
-        throw std::invalid_argument("v71_sublayer_attnres_pull_bwd requires non-null bank inputs");
-    }
-    const int n_cons = total_q - v.src_index;
-    const int smem_w =
-        (v.dq_bank != nullptr) ? std::min(cfg.width, kMaxPullDqSmemFloats / n_cons) : 0;
-    const std::size_t smem_bytes =
-        static_cast<std::size_t>(n_cons) * static_cast<std::size_t>(smem_w) * sizeof(float);
-    const int row_blocks = (cfg.rows + 3) / 4;
-    const int capped = (v.dq_bank != nullptr) ? std::min(row_blocks, 256) : row_blocks;
-    v71_sublayer_attnres_pull_bwd_kernel<<<
-        static_cast<unsigned int>(capped),
-        128U,
-        smem_bytes,
-        s>>>(cfg, v, total_q, max_src, smem_w);
 }
 
 }  // namespace hydra3::v71::kernels

@@ -131,8 +131,10 @@ target_compile_options(hydra3_v8_kernels PRIVATE
 
 add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_rmsnorm_gelu.cu
+    cuda/v71/v71_gelu_erff.cu
     cuda/v71/v71_attn_g1_fp32.cu
     cuda/v71/v71_sublayer_attnres.cu
+    cuda/v71/v71_sublayer_attnres_bwd.cu
     cuda/v71/v71_scorer_softcap.cu
     cuda/v71/v71_pma_simbav2_critic.cu
     cuda/v71/v71_belief_heads.cu
@@ -575,6 +577,7 @@ add_test(NAME hydra3_v71_zero_spill
         v71_sublayer_attnres_fwd_kernel
         v71_sublayer_attnres_bwd_kernel
         v71_sublayer_attnres_pull_bwd_kernel
+        v71_sublayer_attnres_pull_bwd_fast_kernel
         v71_scorer_edit_gather_fwd_kernel
         v71_scorer_edit_gather_bwd_kernel
         v71_scorer_dot_softcap_fwd_kernel

@@ -3,26 +3,68 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
 
 namespace {
 
+using detail::dot4_f32;
+using detail::f4_zero;
+using detail::flush_f4_smem;
+using detail::is_aligned16;
+using detail::load_f4;
+using detail::load_g4;
+using detail::query_cur_sm_count;
+using detail::warp_sum_f32;
+
+constexpr int kFastRmsWidth = 512;
 constexpr int kMaxRmsSmemWidth = 1024;
 constexpr int kMaxQkHeadDimSmem = 256;
-constexpr float kInvSqrt2 = 0.70710678118654752440F;
-constexpr float kInvSqrt2Pi = 0.39894228040143267794F;
 
-__device__ __forceinline__ float warp_sum_f32(float val) {
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 16);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 8);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 4);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 2);
-    val += __shfl_xor_sync(0xFFFFFFFFU, val, 1);
-    return val;
+__device__ __forceinline__ float f4_gx_dot(float4 d, float4 g, float4 x) {
+    return fmaf(d.x * g.x, x.x, fmaf(d.y * g.y, x.y, fmaf(d.z * g.z, x.z, (d.w * g.w) * x.w)));
+}
+
+__device__ __forceinline__ void f4_acc_dg(float4& dg, float4 d, float4 x, float rstd) {
+    dg.x = fmaf(d.x * x.x, rstd, dg.x);
+    dg.y = fmaf(d.y * x.y, rstd, dg.y);
+    dg.z = fmaf(d.z * x.z, rstd, dg.z);
+    dg.w = fmaf(d.w * x.w, rstd, dg.w);
+}
+
+__device__ __forceinline__ float f4_store_dx(
+    float4* dx4,
+    int idx,
+    int w4,
+    float4 d,
+    float4 g,
+    float4 x,
+    float rstd,
+    float coeff,
+    bool acc,
+    bool want_dot
+) {
+    if (idx >= w4) {
+        return 0.0F;
+    }
+    const float4 v = make_float4(
+        rstd * (d.x * g.x - x.x * coeff),
+        rstd * (d.y * g.y - x.y * coeff),
+        rstd * (d.z * g.z - x.z * coeff),
+        rstd * (d.w * g.w - x.w * coeff)
+    );
+    if (acc) {
+        const float4 p = dx4[idx];
+        dx4[idx] = make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w);
+    } else {
+        dx4[idx] = v;
+    }
+    return want_dot ? dot4_f32(v, x) : 0.0F;
 }
 
 __device__ __forceinline__ float warp_rmsnorm_rstd(
@@ -47,6 +89,7 @@ struct RmsBwdRowArgs {
     float* dx;
     float* dgamma;
     float* s_dg;
+    float* dot_dx_x_slot;
     int len;
     int smem_cap;
     int lane;
@@ -64,33 +107,37 @@ __device__ __forceinline__ void rmsnorm_bwd_row(const RmsBwdRowArgs& a) {
         dot_gx = fmaf(dyv * gv, xv, dot_gx);
         if (a.dgamma != nullptr) {
             const float dg_val = dyv * xv * a.rstd;
-            if (col < a.smem_cap) {
-                atomicAdd(&a.s_dg[col], dg_val);
-            } else {
-                atomicAdd(a.dgamma + col, dg_val);
-            }
+            atomicAdd((col < a.smem_cap) ? &a.s_dg[col] : (a.dgamma + col), dg_val);
         }
     }
     const float coeff = (warp_sum_f32(dot_gx) * a.inv_len) * a.rstd * a.rstd;
-    if (a.dx != nullptr) {
-        for (int col = a.lane; col < a.len; col += 32) {
-            const float gv = (a.gamma != nullptr) ? a.gamma[col] : 1.0F;
-            const float dx_val = a.rstd * (a.dy[col] * gv - a.x_in[col] * coeff);
-            if (a.accumulate_dx) {
-                a.dx[col] += dx_val;
-            } else {
-                a.dx[col] = dx_val;
-            }
+    if (a.dx == nullptr) {
+        return;
+    }
+    float dot_dxx = 0.0F;
+    for (int col = a.lane; col < a.len; col += 32) {
+        const float gv = (a.gamma != nullptr) ? a.gamma[col] : 1.0F;
+        const float xv = a.x_in[col];
+        const float dx_val = a.rstd * (a.dy[col] * gv - xv * coeff);
+        a.dx[col] = a.accumulate_dx ? (a.dx[col] + dx_val) : dx_val;
+        if (a.dot_dx_x_slot != nullptr) {
+            dot_dxx = fmaf(dx_val, xv, dot_dxx);
+        }
+    }
+    if (a.dot_dx_x_slot != nullptr) {
+        dot_dxx = warp_sum_f32(dot_dxx);
+        if (a.lane == 0) {
+            *a.dot_dx_x_slot = dot_dxx;
         }
     }
 }
 
-__global__ __launch_bounds__(
-    128
-) void v71_rmsnorm_fwd_kernel(RmsNormConfig cfg, RmsNormFwdViews v) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+__global__ __launch_bounds__(128, 4) void v71_rmsnorm_fwd_kernel(
+    RmsNormConfig cfg,
+    RmsNormFwdViews v
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 4 + warp;
     if (row >= cfg.rows) {
         return;
@@ -99,31 +146,75 @@ __global__ __launch_bounds__(
     const float* x_row = v.x_in + row_off;
     float* y_row = v.y_out + row_off;
     const float inv_w = 1.0F / static_cast<float>(cfg.width);
+
+    if (cfg.width <= kFastRmsWidth && (cfg.width & 3) == 0 && is_aligned16(x_row) &&
+        is_aligned16(y_row) && is_aligned16(v.gamma)) {
+        const int w4 = cfg.width >> 2;
+        const auto* x4 = reinterpret_cast<const float4*>(x_row);
+        auto* y4 = reinterpret_cast<float4*>(y_row);
+        const auto* g4 = reinterpret_cast<const float4*>(v.gamma);
+        const float4 x0 = load_f4(x4, lane, w4);
+        const float4 x1 = load_f4(x4, lane + 32, w4);
+        const float4 x2 = load_f4(x4, lane + 64, w4);
+        const float4 x3 = load_f4(x4, lane + 96, w4);
+        const float sq = dot4_f32(x0, x0) + dot4_f32(x1, x1) + dot4_f32(x2, x2) + dot4_f32(x3, x3);
+        const float rstd = rsqrtf(warp_sum_f32(sq) * inv_w + cfg.eps);
+        if (lane == 0 && v.rstd_out != nullptr) {
+            v.rstd_out[row] = rstd;
+        }
+        auto sy = [&](int i, float4 x) {
+            if (i < w4) {
+                const float4 g = load_g4(g4, i, w4);
+                y4[i] = make_float4(
+                    x.x * rstd * g.x,
+                    x.y * rstd * g.y,
+                    x.z * rstd * g.z,
+                    x.w * rstd * g.w
+                );
+            }
+        };
+        sy(lane, x0);
+        sy(lane + 32, x1);
+        sy(lane + 64, x2);
+        sy(lane + 96, x3);
+        return;
+    }
+
     const float rstd = warp_rmsnorm_rstd(x_row, cfg.width, lane, inv_w, cfg.eps);
     if (lane == 0 && v.rstd_out != nullptr) {
         v.rstd_out[row] = rstd;
     }
     for (int col = lane; col < cfg.width; col += 32) {
-        const float gv = (v.gamma != nullptr) ? v.gamma[col] : 1.0F;
-        y_row[col] = x_row[col] * rstd * gv;
+        y_row[col] = x_row[col] * rstd * ((v.gamma != nullptr) ? v.gamma[col] : 1.0F);
     }
 }
 
-__global__ __launch_bounds__(
-    128
-) void v71_rmsnorm_bwd_kernel(RmsNormConfig cfg, RmsNormBwdViews v) {
+__global__ __launch_bounds__(128, 4) void v71_rmsnorm_bwd_kernel(
+    RmsNormConfig cfg,
+    RmsNormBwdViews v
+) {
     __shared__ float s_dg[kMaxRmsSmemWidth];
+    __shared__ float s_g[kFastRmsWidth];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const bool do_dgamma = (v.dgamma != nullptr);
+    const bool do_dg = (v.dgamma != nullptr);
     const int smem_w = (cfg.width < kMaxRmsSmemWidth) ? cfg.width : kMaxRmsSmemWidth;
+    const bool fast4 = (cfg.width <= kFastRmsWidth) && ((cfg.width & 3) == 0) &&
+        is_aligned16(v.x_in) && is_aligned16(v.dy) && is_aligned16(v.dx) && is_aligned16(v.gamma);
 
-    if (do_dgamma) {
-        for (int col = tid; col < smem_w; col += 128) {
-            s_dg[col] = 0.0F;
+    if (do_dg) {
+        for (int c = tid; c < smem_w; c += 128) {
+            s_dg[c] = 0.0F;
         }
+    }
+    if (fast4) {
+        for (int c = tid; c < cfg.width; c += 128) {
+            s_g[c] = (v.gamma != nullptr) ? v.gamma[c] : 1.0F;
+        }
+    }
+    if (do_dg || fast4) {
         __syncthreads();
     }
 
@@ -131,88 +222,126 @@ __global__ __launch_bounds__(
     const float inv_w = 1.0F / static_cast<float>(cfg.width);
     const int row_stride = static_cast<int>(gridDim.x) * 4;
 
-    for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < cfg.rows; row += row_stride) {
-        const std::size_t row_off = static_cast<std::size_t>(row) * width_sz;
-        const float* x_row = v.x_in + row_off;
-        const float rstd = (v.rstd != nullptr)
-            ? v.rstd[row]
-            : warp_rmsnorm_rstd(x_row, cfg.width, lane, inv_w, cfg.eps);
-        const RmsBwdRowArgs args{
-            x_row,
-            v.dy + row_off,
-            v.gamma,
-            (v.dx != nullptr) ? (v.dx + row_off) : nullptr,
-            v.dgamma,
-            s_dg,
-            cfg.width,
-            kMaxRmsSmemWidth,
-            lane,
-            rstd,
-            inv_w,
-            cfg.accumulate_dx,
-        };
-        rmsnorm_bwd_row(args);
-    }
+    if (fast4) {
+        const int w4 = cfg.width >> 2;
+        const auto* sg4 = reinterpret_cast<const float4*>(s_g);
+        const float4 g0 = load_f4(sg4, lane, w4);
+        const float4 g1 = load_f4(sg4, lane + 32, w4);
+        const float4 g2 = load_f4(sg4, lane + 64, w4);
+        const float4 g3 = load_f4(sg4, lane + 96, w4);
+        float4 dg0 = f4_zero();
+        float4 dg1 = f4_zero();
+        float4 dg2 = f4_zero();
+        float4 dg3 = f4_zero();
+        const bool wd = (v.dot_dx_x_out != nullptr);
 
-    if (do_dgamma) {
-        __syncthreads();
-        for (int col = tid; col < smem_w; col += 128) {
-            const float total = s_dg[col];
-            if (total != 0.0F) {
-                atomicAdd(v.dgamma + col, total);
+        for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < cfg.rows; row += row_stride) {
+            const std::size_t roff = static_cast<std::size_t>(row) * width_sz;
+            const auto* x4 = reinterpret_cast<const float4*>(v.x_in + roff);
+            const auto* dy4 = reinterpret_cast<const float4*>(v.dy + roff);
+            const float4 x0 = load_f4(x4, lane, w4);
+            const float4 x1 = load_f4(x4, lane + 32, w4);
+            const float4 x2 = load_f4(x4, lane + 64, w4);
+            const float4 x3 = load_f4(x4, lane + 96, w4);
+            const float4 d0 = load_f4(dy4, lane, w4);
+            const float4 d1 = load_f4(dy4, lane + 32, w4);
+            const float4 d2 = load_f4(dy4, lane + 64, w4);
+            const float4 d3 = load_f4(dy4, lane + 96, w4);
+            const float rstd = (v.rstd != nullptr)
+                ? v.rstd[row]
+                : rsqrtf(
+                      warp_sum_f32(
+                          dot4_f32(x0, x0) + dot4_f32(x1, x1) + dot4_f32(x2, x2) + dot4_f32(x3, x3)
+                      ) * inv_w +
+                      cfg.eps
+                  );
+            const float coeff = (warp_sum_f32(
+                                     f4_gx_dot(d0, g0, x0) + f4_gx_dot(d1, g1, x1) +
+                                     f4_gx_dot(d2, g2, x2) + f4_gx_dot(d3, g3, x3)
+                                 ) *
+                                 inv_w) *
+                rstd * rstd;
+            if (do_dg) {
+                f4_acc_dg(dg0, d0, x0, rstd);
+                f4_acc_dg(dg1, d1, x1, rstd);
+                f4_acc_dg(dg2, d2, x2, rstd);
+                f4_acc_dg(dg3, d3, x3, rstd);
+            }
+            if (v.dx != nullptr) {
+                auto* dx4 = reinterpret_cast<float4*>(v.dx + roff);
+                float dxx =
+                    f4_store_dx(dx4, lane, w4, d0, g0, x0, rstd, coeff, cfg.accumulate_dx, wd) +
+                    f4_store_dx(
+                        dx4,
+                        lane + 32,
+                        w4,
+                        d1,
+                        g1,
+                        x1,
+                        rstd,
+                        coeff,
+                        cfg.accumulate_dx,
+                        wd
+                    ) +
+                    f4_store_dx(
+                        dx4,
+                        lane + 64,
+                        w4,
+                        d2,
+                        g2,
+                        x2,
+                        rstd,
+                        coeff,
+                        cfg.accumulate_dx,
+                        wd
+                    ) +
+                    f4_store_dx(dx4, lane + 96, w4, d3, g3, x3, rstd, coeff, cfg.accumulate_dx, wd);
+                if (wd) {
+                    dxx = warp_sum_f32(dxx);
+                    if (lane == 0) {
+                        v.dot_dx_x_out[row] = dxx;
+                    }
+                }
             }
         }
-    }
-}
-
-__global__ __launch_bounds__(
-    256
-) void v71_gelu_erff_fwd_kernel(GeluErffConfig cfg, GeluErffViews v) {
-    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (col >= cfg.width) {
-        return;
-    }
-    const float b_val = (cfg.has_bias && v.bias != nullptr) ? v.bias[col] : 0.0F;
-    const std::size_t width_sz = static_cast<std::size_t>(cfg.width);
-    const std::size_t col_sz = static_cast<std::size_t>(col);
-    const int row_stride = static_cast<int>(gridDim.y);
-
-    for (int row = static_cast<int>(blockIdx.y); row < cfg.rows; row += row_stride) {
-        const std::size_t idx = static_cast<std::size_t>(row) * width_sz + col_sz;
-        const float x = v.x_in[idx] + b_val;
-        if (v.pre_out != nullptr) {
-            v.pre_out[idx] = x;
+        if (do_dg) {
+            flush_f4_smem(s_dg, lane, w4, dg0);
+            flush_f4_smem(s_dg, lane + 32, w4, dg1);
+            flush_f4_smem(s_dg, lane + 64, w4, dg2);
+            flush_f4_smem(s_dg, lane + 96, w4, dg3);
         }
-        v.y_out[idx] = x * (0.5F * (1.0F + erff(x * kInvSqrt2)));
-    }
-}
-
-__global__ __launch_bounds__(
-    256
-) void v71_gelu_erff_bwd_kernel(GeluErffConfig cfg, GeluErffViews v) {
-    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (col >= cfg.width) {
-        return;
-    }
-    const float b_val = (cfg.has_bias && v.bias != nullptr) ? v.bias[col] : 0.0F;
-    const std::size_t width_sz = static_cast<std::size_t>(cfg.width);
-    const std::size_t col_sz = static_cast<std::size_t>(col);
-    const int row_stride = static_cast<int>(gridDim.y);
-
-    float db_acc = 0.0F;
-    for (int row = static_cast<int>(blockIdx.y); row < cfg.rows; row += row_stride) {
-        const std::size_t idx = static_cast<std::size_t>(row) * width_sz + col_sz;
-        const float x = v.x_in[idx] + b_val;
-        const float cdf = 0.5F * (1.0F + erff(x * kInvSqrt2));
-        const float pdf = kInvSqrt2Pi * expf(-0.5F * x * x);
-        const float dx = v.dy[idx] * (cdf + x * pdf);
-        if (v.y_out != nullptr) {
-            v.y_out[idx] = dx;
+    } else {
+        for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < cfg.rows; row += row_stride) {
+            const std::size_t roff = static_cast<std::size_t>(row) * width_sz;
+            const float* xr = v.x_in + roff;
+            const float rstd = (v.rstd != nullptr)
+                ? v.rstd[row]
+                : warp_rmsnorm_rstd(xr, cfg.width, lane, inv_w, cfg.eps);
+            rmsnorm_bwd_row(
+                {xr,
+                 v.dy + roff,
+                 v.gamma,
+                 (v.dx != nullptr) ? (v.dx + roff) : nullptr,
+                 v.dgamma,
+                 s_dg,
+                 (v.dot_dx_x_out != nullptr) ? (v.dot_dx_x_out + row) : nullptr,
+                 cfg.width,
+                 kMaxRmsSmemWidth,
+                 lane,
+                 rstd,
+                 inv_w,
+                 cfg.accumulate_dx}
+            );
         }
-        db_acc += dx;
     }
-    if (v.dbias != nullptr && db_acc != 0.0F) {
-        atomicAdd(v.dbias + col, db_acc);
+
+    if (do_dg) {
+        __syncthreads();
+        for (int c = tid; c < smem_w; c += 128) {
+            if (s_dg[c] != 0.0F) {
+                atomicAdd(v.dgamma + c, s_dg[c]);
+            }
+        }
     }
 }
 
@@ -318,6 +447,7 @@ __global__ __launch_bounds__(
                 (v.dqgkv_out != nullptr) ? (v.dqgkv_out + q_off) : nullptr,
                 dqg_ptr,
                 s_dqg,
+                nullptr,
                 cfg.head_dim,
                 kMaxQkHeadDimSmem,
                 lane,
@@ -341,6 +471,7 @@ __global__ __launch_bounds__(
                 (v.dqgkv_out != nullptr) ? (v.dqgkv_out + k_off) : nullptr,
                 dkg_ptr,
                 s_dkg,
+                nullptr,
                 cfg.head_dim,
                 kMaxQkHeadDimSmem,
                 lane,
@@ -389,33 +520,9 @@ void launch_v71_rmsnorm_bwd(const RmsNormConfig& cfg, const RmsNormBwdViews& v, 
     }
     check_or_throw(cfg.width > 0 && v.x_in != nullptr && v.dy != nullptr, "v71_rmsnorm_bwd");
     const int row_blocks = (cfg.rows + 3) / 4;
-    const int capped = (v.dgamma != nullptr) ? std::min(row_blocks, 256) : row_blocks;
+    const int cap = std::max(256, query_cur_sm_count() * 4);
+    const int capped = (v.dgamma != nullptr) ? std::min(row_blocks, cap) : row_blocks;
     v71_rmsnorm_bwd_kernel<<<static_cast<unsigned int>(capped), 128U, 0U, s>>>(cfg, v);
-}
-
-void launch_v71_gelu_erff_fwd(const GeluErffConfig& cfg, const GeluErffViews& v, cudaStream_t s) {
-    if (cfg.rows <= 0) {
-        return;
-    }
-    check_or_throw(cfg.width > 0 && v.x_in != nullptr && v.y_out != nullptr, "v71_gelu_erff_fwd");
-    const dim3 grid(
-        static_cast<unsigned int>((cfg.width + 255) / 256),
-        static_cast<unsigned int>(std::min(cfg.rows, 1024))
-    );
-    v71_gelu_erff_fwd_kernel<<<grid, 256U, 0U, s>>>(cfg, v);
-}
-
-void launch_v71_gelu_erff_bwd(const GeluErffConfig& cfg, const GeluErffViews& v, cudaStream_t s) {
-    if (cfg.rows <= 0) {
-        return;
-    }
-    check_or_throw(cfg.width > 0 && v.x_in != nullptr && v.dy != nullptr, "v71_gelu_erff_bwd");
-    const int max_row_blocks = (v.dbias != nullptr) ? 128 : 1024;
-    const dim3 grid(
-        static_cast<unsigned int>((cfg.width + 255) / 256),
-        static_cast<unsigned int>(std::min(cfg.rows, max_row_blocks))
-    );
-    v71_gelu_erff_bwd_kernel<<<grid, 256U, 0U, s>>>(cfg, v);
 }
 
 void launch_v71_qk_rmsnorm_fwd(
@@ -452,7 +559,8 @@ void launch_v71_qk_rmsnorm_bwd(
     );
     const int row_blocks = (cfg.rows + 3) / 4;
     const bool has_dgamma = (v.dq_gamma != nullptr) || (v.dk_gamma != nullptr);
-    const int capped = has_dgamma ? std::min(row_blocks, 128) : row_blocks;
+    const int cap = std::max(128, query_cur_sm_count() * 2);
+    const int capped = has_dgamma ? std::min(row_blocks, cap) : row_blocks;
     const dim3 grid(static_cast<unsigned int>(capped), static_cast<unsigned int>(cfg.heads));
     v71_qk_rmsnorm_bwd_kernel<<<grid, 128U, 0U, s>>>(cfg, v);
 }

@@ -32,6 +32,7 @@ struct RmsNormBwdViews {
     const float* dy = nullptr;
     float* dx = nullptr;
     float* dgamma = nullptr;  // nullptr when gamma == nullptr
+    float* dot_dx_x_out = nullptr;  // optional [rows]: writes dot(dx_row, x_in_row)
 };
 
 void launch_v71_rmsnorm_fwd(const RmsNormConfig& cfg, const RmsNormFwdViews& v, cudaStream_t s);
@@ -163,6 +164,7 @@ struct SublayerAttnResBwdViews {
     int src_index = 0;  // for single-query or Exact-Pull per-source dispatch
     int max_sources = 17;
     bool accumulate_dv = false;
+    const float* mean_da_bank = nullptr;  // optional [total_queries, rows]: dot(dy_q, y_q)
 };
 
 // Forward: 1-pass online-softmax FlashAttnRes with 1/sqrt(W) query-key scaling.

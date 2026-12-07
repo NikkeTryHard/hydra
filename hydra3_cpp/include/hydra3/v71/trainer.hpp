@@ -192,6 +192,7 @@ struct V71TrainWorkspace {
     // Backward scratch buffers (strict FP32)
     float* dv_bank = nullptr;  // [2*D + 1, B*T, W]
     float* dy_sub_bank = nullptr;  // [2*D + 1, B*T, W]
+    float* mean_da_bank = nullptr;  // [2*D + 1, B*T]: dot(dy_q, y_q) for O(D^2) AttnRes pull bwd
     float* dx_tmp0 = nullptr;  // [B*T, W]
     float* dx_tmp1 = nullptr;  // [B*T, W]
     float* dqgkv = nullptr;  // [B*T, 4W]

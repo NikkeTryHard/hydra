@@ -522,6 +522,9 @@ struct TrainCtx {
     const MbGpuBufs* mb = nullptr;
     cli::PinnedBuffer<std::uint32_t>* h_perm = nullptr;
     cli::PinnedBuffer<float>* h_lring = nullptr;
+    cli::PinnedBuffer<float>* h_gn_sq = nullptr;
+    cli::PinnedBuffer<std::uint32_t>* h_nf = nullptr;
+    cli::PinnedBuffer<std::uint32_t>* h_ov = nullptr;
     BcRunState* rs = nullptr;
     cudaStream_t train_s = nullptr;
     cudaStream_t h2d_s = nullptr;
