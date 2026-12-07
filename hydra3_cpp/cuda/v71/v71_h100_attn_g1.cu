@@ -139,6 +139,32 @@ DEV_INL void load_mat_smem(Bf16* dst, const float* fp, const Bf16* bp, Sz base, 
     }
 }
 
+DEV_INL void cp_async_cg_16_attn(void* smem_dst, const void* gmem_src, bool ok) {
+    const U32 s_addr = static_cast<U32>(__cvta_generic_to_shared(smem_dst));
+    const int src_bytes = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(s_addr), "l"(gmem_src), "r"(src_bytes)
+                 : "memory");
+}
+
+// Asynchronous BF16 tile copy straight into swizzled SMEM (bypasses L1, overlaps with Q/dG work).
+DEV_INL bool load_mat_smem_async(Bf16* dst, const float* fp, const Bf16* bp, Sz base, Sz st) {
+    if (bp == nullptr) {
+        load_mat_smem(dst, fp, bp, base, st);
+        return false;
+    }
+    auto* dv = reinterpret_cast<uint4*>(dst);
+#pragma unroll 1
+    for (int i = static_cast<int>(threadIdx.x); i < kSmemRows * kOTiles; i += kThreads) {
+        const int r = i >> 3;
+        const int c = i & 7;
+        const Sz off = base + sz(r) * st + sz(c * 8);
+        cp_async_cg_16_attn(dv + r * kOTiles + swiz_d(r, c), bp + off, r < kS);
+    }
+    return true;
+}
+
 DEV_INL void load_a_global(FragA& a, const float* fp, const Bf16* bp, Sz base, Sz st, int3 rc) {
 #pragma unroll
     for (int half = 0; half < kD / 32; ++half) {
@@ -297,10 +323,16 @@ __global__ __launch_bounds__(
     const HeadLayout hl = make_head_layout(cfg.heads);
     const Sz qs = 4U * hl.w;
 
-    load_mat_smem(smem.sk, v.k_norm, v.k_norm_bf16, hl.no, hl.w);
-    load_mat_smem(smem.sv, v.qgkv, v.qgkv_bf16, hl.vo, qs);
+    const bool ak = load_mat_smem_async(smem.sk, v.k_norm, v.k_norm_bf16, hl.no, hl.w);
+    const bool av = load_mat_smem_async(smem.sv, v.qgkv, v.qgkv_bf16, hl.vo, qs);
+    if (ak || av) {
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
     FragA qa;
     load_a_global(qa, v.q_norm, v.q_norm_bf16, hl.no, hl.w, make_int3(r0, r1, g_col));
+    if (ak || av) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
     __syncthreads();
 
     const float sc_l2 = scale * kLog2E;
@@ -478,13 +510,19 @@ __global__ __launch_bounds__(
     const int r0 = warp * 16 + (lane >> 2);
     const int r1 = r0 + 8;
 
+    // Hopper 8-CTA/SM (<=80-reg) BF16 TC G1 FlashAttention backward:
+    // overlaps K and V cp.async DMA into SMEM with dG + sdo + D_i + Q global loads, and
+    // recomputes head offsets per phase to keep register count <= 80 on sm_90a.
     float d_i0 = 0.0F;
     float d_i1 = 0.0F;
     {
         const HeadLayout hl = make_head_layout(cfg.heads);
         const Sz qs = 4U * hl.w;
-        load_mat_smem(smem.u_k_ds.mat, v.k_norm, v.k_norm_bf16, hl.no, hl.w);
-        load_mat_smem(smem.u_v_p_q.mat, v.qgkv, v.qgkv_bf16, hl.vo, qs);
+        const bool ak = load_mat_smem_async(smem.u_k_ds.mat, v.k_norm, v.k_norm_bf16, hl.no, hl.w);
+        const bool av = load_mat_smem_async(smem.u_v_p_q.mat, v.qgkv, v.qgkv_bf16, hl.vo, qs);
+        if (ak || av) {
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
 
         const int rg = lane >> 3;
         const int rc = lane & 7;
@@ -528,14 +566,21 @@ __global__ __launch_bounds__(
         }
     }
 
-    const HeadLayout hl = make_head_layout(cfg.heads);
     FragA fa;
-    load_a_global(fa, v.q_norm, v.q_norm_bf16, hl.no, hl.w, make_int3(r0, r1, g_col));
+    float lse0 = 0.0F;
+    float lse1 = 0.0F;
+    {
+        const HeadLayout hl = make_head_layout(cfg.heads);
+        load_a_global(fa, v.q_norm, v.q_norm_bf16, hl.no, hl.w, make_int3(r0, r1, g_col));
+        lse0 = (r0 < kS) ? (v.lse[hl.lo + sz(r0)] * kLog2E) : 0.0F;
+        lse1 = (r1 < kS) ? (v.lse[hl.lo + sz(r1)] * kLog2E) : 0.0F;
+    }
+    if (v.k_norm_bf16 != nullptr || v.qgkv_bf16 != nullptr) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
     __syncthreads();
 
     const float sc_l2 = scale * kLog2E;
-    const float lse0 = (r0 < kS) ? (v.lse[hl.lo + sz(r0)] * kLog2E) : 0.0F;
-    const float lse1 = (r1 < kS) ? (v.lse[hl.lo + sz(r1)] * kLog2E) : 0.0F;
     FragP pa;
     auto p_tile = [&](int t, U32& p0, U32& p1) {
         float s[4];
@@ -572,6 +617,7 @@ __global__ __launch_bounds__(
     ds_tile(4, pa[2].x, pa[2].y, dsa[2].x, dsa[2].y);
     dsa[2].z = dsa[2].w = 0U;
 
+    const HeadLayout hl = make_head_layout(cfg.heads);
     if (has_view(v.dq_norm, v.dq_norm_bf16)) {
         mma_store(smem.u_k_ds.mat, dsa, v.dq_norm, v.dq_norm_bf16, hl.no, hl.w);
     }
@@ -593,8 +639,14 @@ __global__ __launch_bounds__(
     }
     if (want_dk) {
         __syncthreads();
-        load_mat_smem(smem.u_v_p_q.mat, v.q_norm, v.q_norm_bf16, hl.no, hl.w);
+        const bool aq = load_mat_smem_async(smem.u_v_p_q.mat, v.q_norm, v.q_norm_bf16, hl.no, hl.w);
+        if (aq) {
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
         load_tr_p(a_tr, smem.u_k_ds.pmat);
+        if (aq) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
         __syncthreads();
         mma_store(smem.u_v_p_q.mat, a_tr, v.dk_norm, v.dk_norm_bf16, hl.no, hl.w);
     }

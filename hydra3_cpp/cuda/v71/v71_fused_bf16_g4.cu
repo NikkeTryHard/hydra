@@ -556,6 +556,9 @@ void launch_v71_rmsnorm_fwd_bf16_g4(const RmsCfg& c, const RmsFwdV& v, cudaStrea
     if (!g4_prep(c.rows, c.width, v.x_in || v.x_bf16_in, v.y_f32_out || v.y_bf16_out, "rms_f")) {
         return;
     }
+    if (query_cur_is_hopper() && try_launch_v71_rmsnorm_fwd_bf16_h100(c, v, s)) {
+        return;
+    }
     const bool f8 = v.x_bf16_in && (c.width <= kFastRmsW) && ((c.width & 7) == 0) &&
         is_al(v.x_bf16_in, 15U) && is_al(v.y_f32_out, 15U) && is_al(v.gamma, 15U);
     auto fn = f8 ? v71_rmsnorm_fwd_bf16_g4_kernel<true> : v71_rmsnorm_fwd_bf16_g4_kernel<false>;
@@ -564,6 +567,9 @@ void launch_v71_rmsnorm_fwd_bf16_g4(const RmsCfg& c, const RmsFwdV& v, cudaStrea
 
 void launch_v71_rmsnorm_bwd_bf16_g4(const RmsCfg& c, const RmsBwdV& v, cudaStream_t s) {
     if (!g4_prep(c.rows, c.width, v.x_in || v.x_bf16_in, v.dy || v.dy_bf16_in, "rms_b")) {
+        return;
+    }
+    if (query_cur_is_hopper() && try_launch_v71_rmsnorm_bwd_bf16_h100(c, v, s)) {
         return;
     }
     const bool f8 = v.x_bf16_in && v.dy_bf16_in && (c.width <= kFastRmsW) && ((c.width & 7) == 0) &&

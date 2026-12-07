@@ -158,6 +158,7 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_h100_fused.cu
     cuda/v71/v71_h100_attnres.cu
     cuda/v71/v71_h100_attn_g1.cu
+    cuda/v71/v71_h100_norm_opt.cu
     cuda/v71/v71_sublayer_attnres.cu
     cuda/v71/v71_sublayer_attnres_bwd.cu
     cuda/v71/v71_scorer_softcap.cu
@@ -1130,6 +1131,8 @@ set_tests_properties(hydra3_v71_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill
 
 add_test(NAME hydra3_v71_h100_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_h100>
+        v71_rmsnorm_fwd_bf16_h100_kernel
+        v71_rmsnorm_bwd_bf16_h100_kernel
         v71_gelu_erff_fwd_bf16_h100_f8_kernel
         v71_gelu_erff_bwd_bf16_h100_f8_kernel
         v71_qk_rmsnorm_bwd_bf16_h100_w512_hd64_kernel
@@ -1139,6 +1142,8 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_attnres_pull_postnorm_bwd_bf16_h100_kernel
         v71_attn_g1_fwd_bf16_tc_h100_kernel
         v71_attn_g1_bwd_bf16_tc_h100_kernel
+        v71_grad_norm_sq_h100_kernel
+        v71_cautious_adamw_step_h100_kernel
 )
 set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")
 

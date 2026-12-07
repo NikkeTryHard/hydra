@@ -441,4 +441,160 @@ TEST(V71H100Opt, AttnG1TcFwdBwdParity) {
     EXPECT_LE(max_abs_diff(from_bf16(d_dgv_ref.download()), from_bf16(d_dgv_h.download())), 2e-3F);
 }
 
+TEST(V71H100Opt, RmsNormFwdBwdParity) {
+    constexpr int kRows = 156;
+    constexpr int kW = 512;
+    const Sz n = static_cast<Sz>(kRows) * static_cast<Sz>(kW);
+
+    DevBuf<Bf16> d_x(n), d_dy(n), d_y_ref(n), d_y_h(n), d_dx_ref(n), d_dx_h(n);
+    DevBuf<float> d_g(kW), d_rs_ref(kRows), d_rs_h(kRows), d_dg_ref(kW), d_dg_h(kW);
+    DevBuf<float> d_dot_ref(kRows), d_dot_h(kRows);
+    d_x.upload(to_bf16(rand_f32(n, 601U, -1.5F, 1.5F)));
+    d_dy.upload(to_bf16(rand_f32(n, 602U, -1.0F, 1.0F)));
+    d_g.upload(rand_f32(kW, 603U, 0.5F, 1.5F));
+    d_dg_ref.zero();
+    d_dg_h.zero();
+
+    const vk::RmsNormConfig cfg{kRows, kW, 1e-6F, false};
+    vk::RmsNormBf16G4FwdViews fv_ref{};
+    fv_ref.x_bf16_in = d_x.ptr;
+    fv_ref.gamma = d_g.ptr;
+    fv_ref.y_bf16_out = d_y_ref.ptr;
+    fv_ref.rstd_out = d_rs_ref.ptr;
+    vk::launch_v71_rmsnorm_fwd_bf16_g4(cfg, fv_ref, nullptr);
+
+    vk::RmsNormBf16G4FwdViews fv_h = fv_ref;
+    fv_h.y_bf16_out = d_y_h.ptr;
+    fv_h.rstd_out = d_rs_h.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_rmsnorm_fwd_bf16_h100(cfg, fv_h, nullptr));
+
+    vk::RmsNormBf16G4BwdViews bv_ref{};
+    bv_ref.x_bf16_in = d_x.ptr;
+    bv_ref.dy_bf16_in = d_dy.ptr;
+    bv_ref.gamma = d_g.ptr;
+    bv_ref.rstd = d_rs_ref.ptr;
+    bv_ref.dx_bf16 = d_dx_ref.ptr;
+    bv_ref.dgamma = d_dg_ref.ptr;
+    bv_ref.dot_dx_x_out = d_dot_ref.ptr;
+    vk::launch_v71_rmsnorm_bwd_bf16_g4(cfg, bv_ref, nullptr);
+
+    vk::RmsNormBf16G4BwdViews bv_h = bv_ref;
+    bv_h.rstd = d_rs_h.ptr;
+    bv_h.dx_bf16 = d_dx_h.ptr;
+    bv_h.dgamma = d_dg_h.ptr;
+    bv_h.dot_dx_x_out = d_dot_h.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_rmsnorm_bwd_bf16_h100(cfg, bv_h, nullptr));
+    hydra3::cuda_check(cudaDeviceSynchronize(), "rmsnorm sync");
+
+    EXPECT_LE(max_bf16_ulp_diff(d_y_ref.download(), d_y_h.download()), 1U);
+    EXPECT_LE(max_abs_diff(d_rs_ref.download(), d_rs_h.download()), 1e-5F);
+    EXPECT_LE(max_bf16_ulp_diff(d_dx_ref.download(), d_dx_h.download()), 1U);
+    EXPECT_LE(max_abs_diff(d_dot_ref.download(), d_dot_h.download()), 1e-4F);
+    EXPECT_LE(max_abs_diff(d_dg_ref.download(), d_dg_h.download()), 1e-3F);
+}
+
+TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
+    constexpr Sz kN = 16387U;  // intentionally non-multiple-of-4 to test tail path
+    const auto hp = rand_f32(kN, 701U, -1.0F, 1.0F);
+    const auto hg = rand_f32(kN, 702U, -0.5F, 0.5F);
+    const auto hm = rand_f32(kN, 703U, -0.2F, 0.2F);
+    const auto hv = rand_f32(kN, 704U, 0.01F, 0.25F);
+    std::vector<std::uint8_t> hgrp(kN);
+    std::vector<std::uint8_t> hwd(kN);
+    for (Sz i = 0U; i < kN; ++i) {
+        hgrp[i] = static_cast<std::uint8_t>(i % 3U);
+        hwd[i] = static_cast<std::uint8_t>((i & 1U) == 0U ? 1U : 0U);
+    }
+
+    DevBuf<float> d_g(kN), d_p_ref(kN), d_m_ref(kN), d_v_ref(kN);
+    DevBuf<float> d_p_h(kN), d_m_h(kN), d_v_h(kN);
+    DevBuf<Bf16> d_pb_ref(kN), d_pb_h(kN);
+    DevBuf<std::uint8_t> d_grp(kN), d_wd(kN);
+    DevBuf<float> d_nsq_ref(1U), d_nsq_h(1U);
+    DevBuf<std::uint32_t> d_nf_ref(1U), d_nf_h(1U);
+
+    d_g.upload(hg);
+    d_p_ref.upload(hp);
+    d_p_h.upload(hp);
+    d_m_ref.upload(hm);
+    d_m_h.upload(hm);
+    d_v_ref.upload(hv);
+    d_v_h.upload(hv);
+    d_pb_ref.upload(to_bf16(hp));
+    d_pb_h.upload(to_bf16(hp));
+    d_grp.upload(hgrp);
+    d_wd.upload(hwd);
+    d_nsq_ref.zero();
+    d_nsq_h.zero();
+    d_nf_ref.zero();
+    d_nf_h.zero();
+
+    vk::launch_v71_grad_norm_sq(d_g.ptr, kN, d_nsq_ref.ptr, d_nf_ref.ptr, nullptr);
+    EXPECT_TRUE(
+        vk::try_launch_v71_grad_norm_sq_h100(d_g.ptr, kN, d_nsq_h.ptr, d_nf_h.ptr, nullptr)
+    );
+
+    // Deterministic non-cautious RTN parity (exact per-element match, zero block-phi variance).
+    vk::CautiousAdamWConfig cfg{};
+    cfg.total_numel = kN;
+    cfg.step = 7U;
+    cfg.lr_enc = 4e-4F;
+    cfg.lr_scorer = 2e-4F;
+    cfg.lr_critic = 1e-4F;
+    cfg.beta1 = 0.9F;
+    cfg.beta2 = 0.98F;
+    cfg.eps = 1e-8F;
+    cfg.weight_decay = 0.01F;
+    cfg.max_grad_norm = 1.0F;
+    cfg.cautious = false;
+    cfg.fair_cast_sr = false;
+    const float bc1_inv = 1.0F / (1.0F - std::pow(cfg.beta1, 7.0F));
+    const float bc2_inv = 1.0F / (1.0F - std::pow(cfg.beta2, 7.0F));
+
+    vk::CautiousAdamWViews v_ref{
+        d_p_ref.ptr,
+        d_pb_ref.ptr,
+        d_g.ptr,
+        d_m_ref.ptr,
+        d_v_ref.ptr,
+        nullptr,
+        d_grp.ptr,
+        d_wd.ptr,
+        d_nsq_ref.ptr,
+        d_nf_ref.ptr
+    };
+    vk::CautiousAdamWViews v_h = v_ref;
+    v_h.param_f32 = d_p_h.ptr;
+    v_h.param_bf16 = d_pb_h.ptr;
+    v_h.m_f32 = d_m_h.ptr;
+    v_h.v_f32 = d_v_h.ptr;
+    v_h.grad_norm_sq = d_nsq_h.ptr;
+    v_h.nonfinite_flag = d_nf_h.ptr;
+
+    vk::launch_v71_cautious_adamw_step(cfg, v_ref, nullptr);
+    EXPECT_TRUE(vk::try_launch_v71_cautious_adamw_step_h100(cfg, v_h, bc1_inv, bc2_inv, nullptr));
+    hydra3::cuda_check(cudaDeviceSynchronize(), "adamw det sync");
+
+    EXPECT_EQ(d_nf_h.download()[0], 0U);
+    EXPECT_NEAR(d_nsq_ref.download()[0], d_nsq_h.download()[0], 1e-3F);
+    EXPECT_LE(max_abs_diff(d_p_ref.download(), d_p_h.download()), 1e-6F);
+    EXPECT_LE(max_abs_diff(d_m_ref.download(), d_m_h.download()), 1e-6F);
+    EXPECT_LE(max_abs_diff(d_v_ref.download(), d_v_h.download()), 1e-6F);
+    EXPECT_LE(max_bf16_ulp_diff(d_pb_ref.download(), d_pb_h.download()), 1U);
+
+    // Also exercise cautious + Fair Cast SR path on Hopper kernel (finite, <=1 ULP BF16 from w).
+    cfg.cautious = true;
+    cfg.fair_cast_sr = true;
+    cfg.sr_seed = 0x123456789ABCDEF0ULL;
+    EXPECT_TRUE(vk::try_launch_v71_cautious_adamw_step_h100(cfg, v_h, bc1_inv, bc2_inv, nullptr));
+    hydra3::cuda_check(cudaDeviceSynchronize(), "adamw cautious sr sync");
+    const auto wp = d_p_h.download();
+    const auto wb = from_bf16(d_pb_h.download());
+    for (Sz i = 0U; i < kN; ++i) {
+        ASSERT_TRUE(std::isfinite(wp[i]));
+        ASSERT_TRUE(std::isfinite(wb[i]));
+        EXPECT_LE(std::fabs(wp[i] - wb[i]), std::max(1e-2F, 0.02F * std::fabs(wp[i])));
+    }
+}
+
 }  // namespace

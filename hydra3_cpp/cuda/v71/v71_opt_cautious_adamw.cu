@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_vec4_common.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
@@ -335,6 +337,16 @@ void launch_v71_grad_norm_sq(
         (d_norm_sq_out == nullptr && d_nonfinite_out == nullptr)) {
         return;
     }
+    if (detail::query_cur_is_hopper() &&
+        try_launch_v71_grad_norm_sq_h100(
+            grad_f32,
+            total_numel,
+            d_norm_sq_out,
+            d_nonfinite_out,
+            s
+        )) {
+        return;
+    }
     const std::size_t need = (total_numel + static_cast<std::size_t>(kOptThreads) - 1U) /
         static_cast<std::size_t>(kOptThreads);
     const unsigned int grid = static_cast<unsigned int>(
@@ -367,6 +379,10 @@ void launch_v71_cautious_adamw_step(
         1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(eff_step));
     const float bc1_inv = static_cast<float>(1.0 / ((bc1 > 1.0e-12) ? bc1 : 1.0e-12));
     const float bc2_inv = static_cast<float>(1.0 / ((bc2 > 1.0e-12) ? bc2 : 1.0e-12));
+    if (detail::query_cur_is_hopper() &&
+        try_launch_v71_cautious_adamw_step_h100(cfg, v, bc1_inv, bc2_inv, s)) {
+        return;
+    }
 
     const std::size_t need = (cfg.total_numel + kMinElemsPerCta - 1U) / kMinElemsPerCta;
     const unsigned int grid = static_cast<unsigned int>(

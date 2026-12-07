@@ -12,6 +12,18 @@ namespace hydra3::v71::kernels {
 // the launch, or false to fall through to the untouched G4 / RTX 5070 kernel.
 // Never overwrite tuned RTX 5070 or RTX PRO 6000 G4 kernels for Hopper changes.
 
+[[nodiscard]] bool try_launch_v71_rmsnorm_fwd_bf16_h100(
+    const RmsNormConfig& cfg,
+    const RmsNormBf16G4FwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_rmsnorm_bwd_bf16_h100(
+    const RmsNormConfig& cfg,
+    const RmsNormBf16G4BwdViews& v,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_gelu_erff_fwd_bf16_h100(
     const GeluErffConfig& cfg,
     const GeluBf16G4Views& v,
@@ -66,6 +78,22 @@ namespace hydra3::v71::kernels {
 [[nodiscard]] bool try_launch_v71_attn_g1_bwd_tc_h100(
     const AttnG1Config& cfg,
     const AttnG1TcG4BwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_grad_norm_sq_h100(
+    const float* grad_f32,
+    std::size_t total_numel,
+    float* d_norm_sq_out,
+    std::uint32_t* d_nonfinite_out,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_cautious_adamw_step_h100(
+    const CautiousAdamWConfig& cfg,
+    const CautiousAdamWViews& v,
+    float bc1_inv,
+    float bc2_inv,
     cudaStream_t stream
 );
 

@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,15 @@ __device__ __forceinline__ float4 u4_f4(const U4x2& r, int j) {
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
+__device__ __forceinline__ void unpack_u4_to_f4x2(uint4 u, float4& v0, float4& v1) {
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+    const float2 d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+    v0 = make_float4(a.x, a.y, b.x, b.y);
+    v1 = make_float4(c.x, c.y, d.x, d.y);
+}
+
 template <bool kStream>
 __device__ __forceinline__ U4x2 ld_u4(const void* ptr, int lane, int w8, bool on = true) {
     const auto* p = reinterpret_cast<const uint4*>(ptr);
@@ -73,6 +83,30 @@ __device__ __forceinline__ U4x2 ld_u4(const void* ptr, int lane, int w8, bool on
 
 __device__ __forceinline__ U4x2 ld_u4_sel(const void* p, int ln, int w8, bool cs, bool on = true) {
     return cs ? ld_u4<true>(p, ln, w8, on) : ld_u4<false>(p, ln, w8, on);
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src, bool ok) {
+    const std::uint32_t s_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const int src_bytes = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(s_addr), "l"(gmem_src), "r"(src_bytes)
+                 : "memory");
+}
+
+__device__ __forceinline__ void cp_async_dy_slice(
+    uint4* smem_warp_buf,
+    const Bf16* dy_row,
+    int lane,
+    int w8
+) {
+    const auto* p = reinterpret_cast<const uint4*>(dy_row);
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int i8 = lane + g * 32;
+        cp_async_cg_16(smem_warp_buf + i8, p + i8, i8 < w8);
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 
 __device__ __forceinline__ void ld_bf16_f4(const void* ptr, int ln, int w8, bool cs, float4 d[4]) {
@@ -124,12 +158,10 @@ __device__ __forceinline__ float4 f4_post_dx(float4 d, float4 g, float4 x, float
     );
 }
 
-// Hopper 8-CTA/SM (64-reg, 50% occupancy) fused online-softmax BF16 FlashAttnRes + RMSNorm fwd.
-// Peels k=0, reads query from SMEM to keep REG <= 64, unpacks vr once per source, and computes a
-// single warp-uniform __expf on lane 0 with zero redundant f4_scale when m_run does not grow.
+// Hopper 8-CTA/SM occupancy bounds (64 regs, 228 KiB SMEM -> 50% occupancy on H100 PCIe).
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
 constexpr int kH100ArFwdMinBlocks = 8;
-constexpr int kH100ArBwdMinBlocks = 5;
+constexpr int kH100ArBwdMinBlocks = 6;
 #else
 constexpr int kH100ArFwdMinBlocks = 6;
 constexpr int kH100ArBwdMinBlocks = 4;
@@ -289,9 +321,10 @@ __launch_bounds__(128, kH100ArFwdMinBlocks) void v71_attnres_rmsnorm_fwd_bf16_h1
     }
 }
 
-// Hopper 6-CTA/SM (<=80-reg, zero-spill) specialized BF16 pull + postnorm backward kernel for the
-// production kFast4=true, kWriteCoeff=true aligned path: collapses the -coeff*srw*vk term out of
-// the inner q loop (saving 16 FMAs + 16 BF16 unpacks per q) and drops non-coeff/unaligned branches.
+// Hopper Wave H2 8-CTA/SM (<=64-reg, 24 KiB SMEM, 50% occupancy) BF16 pull + postnorm backward:
+// unpacks vk ONCE per row into per-warp SMEM s_vk[4][512] (zero in-loop vk unpacks) and
+// double-buffers dy_bank via hardware cp.async.cg into s_dy[2][4][64] (zero cross-warp barriers
+// inside the q loop, freeing 24 live registers for 8 CTAs/SM on H100's 228 KiB SMEM).
 __global__
 __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_bf16_h100_kernel(
     SublayerAttnResConfig cfg,
@@ -300,6 +333,8 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
     int l2_pin
 ) {
     alignas(16) __shared__ float s_dg[4][kFastWidth];
+    alignas(16) __shared__ float s_vk[4][kFastWidth];
+    alignas(16) __shared__ uint4 s_dy[2][4][64];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -327,6 +362,7 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
     const float inv_sqrt_w = rsqrtf(wf);
     const int r0 = static_cast<int>(blockIdx.x) * 4 + warp;
     const int r_s = static_cast<int>(gridDim.x) * 4;
+    auto* svk4 = reinterpret_cast<float4*>(s_vk[warp]);
 
     for (int row = r0; row < r; row += r_s) {
         const Sz row_off = uz(row) * w_sz;
@@ -335,28 +371,47 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
             ld_bf16_f4(v.dy_bank_bf16 + row_off, lane, w8, 0 < pin_q, dv);
         }
         if (q0 < total_q) {
-            const U4x2 vk = ld_u4<false>(v.v_bank_bf16 + bank_off(src_k, row, r, w), lane, w8);
-            U4x2 d0 = ld_u4_sel(v.dy_bank_bf16 + bank_off(q0, row, r, w), lane, w8, q0 < pin_q);
+            // Issue async copy of first dy slice while unpacking loop-invariant vk into SMEM.
+            cp_async_dy_slice(s_dy[0][warp], v.dy_bank_bf16 + bank_off(q0, row, r, w), lane, w8);
+            const U4x2 vk_raw = ld_u4<false>(v.v_bank_bf16 + bank_off(src_k, row, r, w), lane, w8);
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int i8 = lane + g * 32;
+                float4 v0, v1;
+                unpack_u4_to_f4x2(vk_raw.v[g], v0, v1);
+                svk4[i8 * 2] = v0;
+                svk4[i8 * 2 + 1] = v1;
+            }
             float vk_coeff_sum = 0.0F;
             for (int q = q0; q < total_q; ++q) {
+                const int cur = (q - q0) & 1;
                 const bool hn = (q + 1 < total_q);
-                const int qn = hn ? (q + 1) : q;
-                const U4x2 d1 =
-                    ld_u4_sel(v.dy_bank_bf16 + bank_off(qn, row, r, w), lane, w8, qn < pin_q, hn);
+                if (hn) {
+                    cp_async_dy_slice(
+                        s_dy[cur ^ 1][warp],
+                        v.dy_bank_bf16 + bank_off(q + 1, row, r, w),
+                        lane,
+                        w8
+                    );
+                    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+                } else {
+                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                }
                 const auto* q4 = reinterpret_cast<const float4*>(row_ptr(v.queries, uz(q) * w_sz));
                 float da_loc = 0.0F;
                 float qv_loc = 0.0F;
 #pragma unroll
                 for (int g = 0; g < 2; ++g) {
-                    const int j = g * 2;
                     const int i8 = lane + g * 32;
                     const int i4 = i8 * 2;
-                    const float4 v0 = u4_f4(vk, j);
-                    const float4 v1 = u4_f4(vk, j + 1);
+                    const float4 v0 = svk4[i4];
+                    const float4 v1 = svk4[i4 + 1];
+                    float4 d0, d1;
+                    unpack_u4_to_f4x2(s_dy[cur][warp][i8], d0, d1);
                     if (q4 != nullptr && i8 < w8) {
                         qv_loc += dot4_f32(__ldg(q4 + i4), v0) + dot4_f32(__ldg(q4 + i4 + 1), v1);
                     }
-                    da_loc += dot4_f32(u4_f4(d0, j), v0) + dot4_f32(u4_f4(d0, j + 1), v1);
+                    da_loc += dot4_f32(d0, v0) + dot4_f32(d1, v1);
                 }
                 const float da_k = warp_sum_f32(da_loc);
                 const float qv_k = warp_sum_f32(qv_loc);
@@ -373,34 +428,58 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
 #pragma unroll
                 for (int g = 0; g < 2; ++g) {
                     const int j = g * 2;
-                    const int j1 = j + 1;
                     const int i8 = lane + g * 32;
                     const int i4 = i8 * 2;
                     const bool hq = (q4 != nullptr) && (i8 < w8);
+                    float4 d0, d1;
+                    unpack_u4_to_f4x2(s_dy[cur][warp][i8], d0, d1);
                     const float4 qv0 = hq ? __ldg(q4 + i4) : f4_zero();
-                    dv[j] = f4_fma_s(coeff, qv0, f4_fma_s(a_qk, u4_f4(d0, j), dv[j]));
+                    dv[j] = f4_fma_s(coeff, qv0, f4_fma_s(a_qk, d0, dv[j]));
                     const float4 qv1 = hq ? __ldg(q4 + i4 + 1) : f4_zero();
-                    dv[j1] = f4_fma_s(coeff, qv1, f4_fma_s(a_qk, u4_f4(d0, j1), dv[j1]));
+                    dv[j + 1] = f4_fma_s(coeff, qv1, f4_fma_s(a_qk, d1, dv[j + 1]));
                 }
-                d0 = d1;
             }
             const float neg_vcs = -vk_coeff_sum;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                dv[j] = f4_fma_s(neg_vcs, u4_f4(vk, j), dv[j]);
+            for (int g = 0; g < 2; ++g) {
+                const int j = g * 2;
+                const int i4 = (lane + g * 32) * 2;
+                dv[j] = f4_fma_s(neg_vcs, svk4[i4], dv[j]);
+                dv[j + 1] = f4_fma_s(neg_vcs, svk4[i4 + 1], dv[j + 1]);
             }
         }
         if (post) {
-            float4 x[4];
+            // Reuse s_vk[warp] to hold unpacked post_x without adding 16 live registers.
             if (v.post_x_bf16_in != nullptr) {
-                ld_bf16_f4(v.post_x_bf16_in + row_off, lane, w8, false, x);
+                const U4x2 px_raw = ld_u4<false>(v.post_x_bf16_in + row_off, lane, w8);
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const int i4 = (lane + g * 32) * 2;
+                    float4 x0, x1;
+                    unpack_u4_to_f4x2(px_raw.v[g], x0, x1);
+                    svk4[i4] = x0;
+                    svk4[i4 + 1] = x1;
+                }
             } else {
-                ld_f4_u8(v.post_x_in + row_off, lane, w8, x);
+                const auto* px4 = reinterpret_cast<const float4*>(v.post_x_in + row_off);
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const int i8 = lane + g * 32;
+                    const int i4 = i8 * 2;
+                    svk4[i4] = (i8 < w8) ? px4[i4] : f4_zero();
+                    svk4[i4 + 1] = (i8 < w8) ? px4[i4 + 1] : f4_zero();
+                }
             }
             float rs = (v.post_rstd != nullptr) ? __ldg(v.post_rstd + row) : 0.0F;
             if (v.post_rstd == nullptr) {
-                const float xx = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) +
-                    dot4_f32(x[2], x[2]) + dot4_f32(x[3], x[3]);
+                float xx = 0.0F;
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const int i4 = (lane + g * 32) * 2;
+                    const float4 x0 = svk4[i4];
+                    const float4 x1 = svk4[i4 + 1];
+                    xx += dot4_f32(x0, x0) + dot4_f32(x1, x1);
+                }
                 rs = rsqrtf(warp_sum_f32(xx) * inv_w + cfg.rms_eps);
             }
             const auto* pg4 = reinterpret_cast<const float4*>(v.post_gamma);
@@ -409,11 +488,12 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int i4 = ((lane + (j >> 1) * 32) << 1) | (j & 1);
+                const float4 xj = svk4[i4];
                 if (do_dg && i4 < w4) {
-                    wdg4[i4] = f4_add(wdg4[i4], f4_mul3(dv[j], rs, x[j]));
+                    wdg4[i4] = f4_add(wdg4[i4], f4_mul3(dv[j], rs, xj));
                 }
                 if (dx) {
-                    gx += dot4_f32(f4_mul3(dv[j], 1.0F, load_g4(pg4, i4, w4)), x[j]);
+                    gx += dot4_f32(f4_mul3(dv[j], 1.0F, load_g4(pg4, i4, w4)), xj);
                 }
             }
             if (dx) {
@@ -429,8 +509,8 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
                     if (i8 < w8) {
                         const float4 g0 = load_g4(pg4, i4, w4);
                         const float4 g1 = load_g4(pg4, i4 + 1, w4);
-                        const float4 o0 = f4_post_dx(dv[j], g0, x[j], rs, c);
-                        const float4 o1 = f4_post_dx(dv[j1], g1, x[j1], rs, c);
+                        const float4 o0 = f4_post_dx(dv[j], g0, svk4[i4], rs, c);
+                        const float4 o1 = f4_post_dx(dv[j1], g1, svk4[i4 + 1], rs, c);
                         st_aligned8(dxf, dxb, i8, o0, o1);
                     }
                 }
@@ -446,6 +526,23 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
                 atomicAdd(v.dgamma_post + c, sum);
             }
         }
+    }
+}
+
+void ensure_h100_ar_carveout(cudaStream_t s) noexcept {
+    static std::atomic<std::uint64_t> done_mask{0ULL};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
+        cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+        constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
+        (void)cudaFuncSetAttribute(v71_attnres_pull_postnorm_bwd_bf16_h100_kernel, kAttr, 100);
+        done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
 
@@ -490,9 +587,10 @@ bool try_launch_v71_attnres_pull_postnorm_bwd_bf16_h100(
     if (!ok) {
         return false;
     }
+    ensure_h100_ar_carveout(stream);
     const int sm = query_cur_sm_count();
     const int rb = (cfg.rows + 3) / 4;
-    const int nb = (v.dgamma_post != nullptr) ? std::min(rb, sm * 12) : rb;
+    const int nb = (v.dgamma_post != nullptr) ? std::min(rb, sm * 16) : rb;
     v71_attnres_pull_postnorm_bwd_bf16_h100_kernel<<<
         static_cast<unsigned int>(nb),
         128U,
