@@ -17,3 +17,4 @@ vendor/hydra2/
 /.jax-cache/
 /build/
 experiments/
+/v7.1/
