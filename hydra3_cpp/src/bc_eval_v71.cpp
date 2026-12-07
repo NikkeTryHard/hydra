@@ -112,6 +112,9 @@ struct ProbeAccum {
     std::vector<double> g1_s2;
     std::size_t g1_n = 0U;
     std::size_t probed = 0U;
+    std::array<std::uint64_t, 256> b2_pos{};
+    std::array<std::uint64_t, 256> b2_neg{};
+    double b3_n = 0.0, b3_yt = 0.0, b3_yt2 = 0.0, b3_err = 0.0, b3_err2 = 0.0;
 };
 
 void compute_prf(double tp, double fp, double fn, double& pr, double& rc, double& f1) noexcept {
@@ -199,7 +202,17 @@ void probe_belief_and_g1(
             kernels::launch_v71_bc_loss_bwd(lcfg, lv, s);
 
             std::array<float, 10> hp{};
+            const auto npu = static_cast<std::size_t>(np);
+            const auto bins = static_cast<std::size_t>(cfg.hl_gauss_bins);
+            std::vector<float> hb2l(npu * 3U);
+            std::vector<float> hb3l(npu * bins);
+            std::vector<float> hb3d(npu);
+            std::vector<std::uint8_t> hb2t(npu * 3U);
             cp_async(hp.data(), g.d_probe, 40U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb2l.data(), tws.b2a_logits, npu * 12U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb2t.data(), g.c.b2a + pos * 3U, npu * 3U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb3l.data(), tws.b3_hl_logits, npu * bins * 4U, cudaMemcpyDeviceToHost, s);
+            cp_async(hb3d.data(), g.c.b3d + pos, npu * 4U, cudaMemcpyDeviceToHost, s);
             cuda_check(cudaStreamSynchronize(s), "val belief sync");
             const auto w = static_cast<double>(np);
             for (std::size_t i = 0U; i < 4U; ++i) {
@@ -207,6 +220,36 @@ void probe_belief_and_g1(
             }
             acc.bsum[4] += w * static_cast<double>(hp[7]);
             acc.bw += w;
+            for (std::size_t i = 0U; i < npu * 3U; ++i) {
+                if (hb2t[i] <= 1U) {
+                    const double p = 1.0 / (1.0 + std::exp(-static_cast<double>(hb2l[i])));
+                    const auto bin = static_cast<std::size_t>(
+                        std::clamp<long>(std::lround(p * 255.0), 0L, 255L)
+                    );
+                    ++(hb2t[i] == 1U ? acc.b2_pos[bin] : acc.b2_neg[bin]);
+                }
+            }
+            for (std::size_t i = 0U; i < npu && bins > 0U; ++i) {
+                const float* row = hb3l.data() + i * bins;
+                const float mx = *std::max_element(row, row + bins);
+                double se = 0.0;
+                double ev = 0.0;
+                for (std::size_t k = 0U; k < bins; ++k) {
+                    const double ex = std::exp(static_cast<double>(row[k] - mx));
+                    const double c =
+                        -1.0 + (2.0 * (static_cast<double>(k) + 0.5) / static_cast<double>(bins));
+                    se += ex;
+                    ev += ex * c;
+                }
+                const double pred = (se > 0.0) ? (ev / se) : 0.0;
+                const auto yt = static_cast<double>(hb3d[i]);
+                const double err = pred - yt;
+                acc.b3_n += 1.0;
+                acc.b3_yt += yt;
+                acc.b3_yt2 += yt * yt;
+                acc.b3_err += err;
+                acc.b3_err2 += err * err;
+            }
         }
         acc.probed += static_cast<std::size_t>(np);
     }
@@ -368,6 +411,60 @@ void finalize_eval(
         r.g1_max_head_mean = mx_mu;
         r.g1_dead_heads = dead;
     }
+    double tot_pos = 0.0;
+    double tot_neg = 0.0;
+    for (std::size_t b = 0U; b < 256U; ++b) {
+        tot_pos += static_cast<double>(acc.b2_pos[b]);
+        tot_neg += static_cast<double>(acc.b2_neg[b]);
+    }
+    if (tot_pos > 0.0 && tot_neg > 0.0) {
+        double cum_neg = 0.0;
+        double auc = 0.0;
+        for (std::size_t b = 0U; b < 256U; ++b) {
+            const auto p = static_cast<double>(acc.b2_pos[b]);
+            const auto n = static_cast<double>(acc.b2_neg[b]);
+            auc += p * (cum_neg + 0.5 * n);
+            cum_neg += n;
+        }
+        r.b2_tenpai_auroc = auc / (tot_pos * tot_neg);
+    }
+    if (acc.b3_n > 1.0) {
+        const double inv = 1.0 / acc.b3_n;
+        const double vt = std::max(acc.b3_yt2 * inv - (acc.b3_yt * inv) * (acc.b3_yt * inv), 1e-12);
+        const double ve =
+            std::max(acc.b3_err2 * inv - (acc.b3_err * inv) * (acc.b3_err * inv), 0.0);
+        r.b3_hlgauss_ev = 1.0 - ve / vt;
+    }
+}
+
+void probe_weight_canaries(const V71PolicyParams& ep, cudaStream_t s, V71BcEvalResult& r) {
+    std::vector<float> hw;
+    ep.copy_f32_to_host(hw, s);
+    double g_min = std::numeric_limits<double>::infinity();
+    double g_max = -std::numeric_limits<double>::infinity();
+    double aq_max = 0.0;
+    for (const auto& sp : ep.specs()) {
+        const bool is_ln =
+            (sp.name.contains("norm") || sp.name.contains("ln")) && sp.name.ends_with(".weight");
+        const bool is_aq = sp.name.contains("attnres_q");
+        if (!is_ln && !is_aq) {
+            continue;
+        }
+        for (std::size_t i = 0U; i < sp.numel; ++i) {
+            const auto v = static_cast<double>(hw[sp.offset_elems + i]);
+            if (is_ln) {
+                g_min = std::min(g_min, v);
+                g_max = std::max(g_max, v);
+            } else {
+                aq_max = std::max(aq_max, std::fabs(v));
+            }
+        }
+    }
+    if (std::isfinite(g_min)) {
+        r.ln_gamma_min = g_min;
+        r.ln_gamma_max = g_max;
+    }
+    r.attnres_q_max_abs = aq_max;
 }
 
 #endif
@@ -482,6 +579,7 @@ V71BcEvalResult run_v71_bc_validation_mjai(
     cp_async(h_acc.data(), g.d_acc, h_acc.size() * 8U, cudaMemcpyDeviceToHost, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 val sync");
     finalize_eval(h_acc, acc, ep->config(), res);
+    probe_weight_canaries(*ep, stream, res);
     if (res.decisions == 0U) {
         throw std::runtime_error("run_v71_bc_validation_mjai produced 0 validation decisions");
     }

@@ -245,6 +245,11 @@ struct V71BcEvalResult {
     double g1_min_head_mean = 0.0;
     double g1_max_head_mean = 0.0;
     int g1_dead_heads = 0;
+    double ln_gamma_min = 0.0;
+    double ln_gamma_max = 0.0;
+    double attnres_q_max_abs = 0.0;
+    double b2_tenpai_auroc = 0.0;
+    double b3_hlgauss_ev = 0.0;
     double elapsed_ms = 0.0;
     std::uint64_t decisions = 0U;
     std::uint64_t trainable = 0U;

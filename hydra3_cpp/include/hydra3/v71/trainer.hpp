@@ -140,6 +140,10 @@ struct V71BlockActs {
     __nv_bfloat16* attn_out_pre_bf16 = nullptr;  // [B*T, W]
     __nv_bfloat16* ff_pre_bf16 = nullptr;  // [B*T, F]
     __nv_bfloat16* ff_out_pre_bf16 = nullptr;  // [B*T, W]
+
+    // Wave 5 G4 Bf16Sr saved AttnRes inputs (nullptr unless is_g4 && Bf16Sr)
+    __nv_bfloat16* x_attn_in_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* x_ff_in_bf16 = nullptr;  // [B*T, W]
 };
 
 struct V71TrainWorkspace {
@@ -231,6 +235,9 @@ struct V71TrainWorkspace {
     __nv_bfloat16* v_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
     __nv_bfloat16* dy_sub_bank_bf16 = nullptr;  // [2*D + 1, B*T, W] (G4 Bf16Sr only)
     __nv_bfloat16* ar_coeff_bf16 = nullptr;  // [2*D + 1, B*T] (G4 Bf16Sr only)
+    __nv_bfloat16* ar_coeff_bf16_alt = nullptr;  // [2*D + 1, B*T] async dQ ping-pong (G4 Bf16Sr)
+    __nv_bfloat16* enc_pre_final_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    __nv_bfloat16* dx_tmp0_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
     __nv_bfloat16* dff_tmp_bf16 = nullptr;  // [B*T, F] (G4 Bf16Sr only)
     __nv_bfloat16* dx_tmp1_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
 
@@ -308,8 +315,10 @@ private:
     CublasLtContext cublas_;
     std::unique_ptr<CublasLtContext> aux_cublas_;
     cudaStream_t aux_stream_ = nullptr;
-    cudaEvent_t ev_dy_ready_[2]{nullptr, nullptr};
-    cudaEvent_t ev_dw_free_[2]{nullptr, nullptr};
+    // Slots [0..1] synchronize dY/dW ping-pong buffers; slots [2..3] synchronize async dQ coeff
+    // ping-pong buffers (ar_coeff_bf16 / ar_coeff_bf16_alt) inside V71EncBwdW3Ctx.
+    cudaEvent_t ev_dy_ready_[4]{nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t ev_dw_free_[4]{nullptr, nullptr, nullptr, nullptr};
 };
 
 struct V71MinibatchStepStats {

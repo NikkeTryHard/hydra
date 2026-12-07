@@ -352,7 +352,7 @@ void print_v71_bc_val_json(
     bool is_best
 ) {
     std::println(
-        R"({{"event":"bc_val","opt_step":{},"chunk":{},"decisions_seen":{},"is_best":{},"val_decisions":{},"val_trainable":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_f1":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_logit_std":{:.6f},"val_logit_max_abs":{:.6f},"val_overconf":{:.6f},"val_b1_loss":{:.6f},"val_b2a_loss":{:.6f},"val_b2b_loss":{:.6f},"val_b3_hl_loss":{:.6f},"val_b3_cls_loss":{:.6f},"g1_min_head_std":{:.6f},"g1_min_head_mean":{:.6f},"g1_max_head_mean":{:.6f},"g1_dead_heads":{},"val_ms":{:.2f}}})",
+        R"({{"event":"bc_val","opt_step":{},"chunk":{},"decisions_seen":{},"is_best":{},"val_decisions":{},"val_trainable":{},"val_ce":{:.6f},"val_top1":{:.6f},"val_top3":{:.6f},"val_entropy":{:.6f},"val_discard_ce":{:.6f},"val_discard_top1":{:.6f},"val_discard_top3":{:.6f},"val_discard_n":{},"val_call_ce":{:.6f},"val_call_top1":{:.6f},"val_call_prec":{:.6f},"val_call_rec":{:.6f},"val_call_f1":{:.6f},"val_call_n":{},"val_riichi_ce":{:.6f},"val_riichi_top1":{:.6f},"val_riichi_prec":{:.6f},"val_riichi_rec":{:.6f},"val_riichi_f1":{:.6f},"val_riichi_n":{},"val_value_loss":{:.6f},"val_brier":{:.6f},"val_value_top1":{:.6f},"val_p_mean":[{:.5f},{:.5f},{:.5f},{:.5f}],"val_mean_conf":{:.6f},"val_logit_std":{:.6f},"val_logit_max_abs":{:.6f},"max_abs_logit":{:.6f},"val_overconf":{:.6f},"val_b1_loss":{:.6f},"val_b2a_loss":{:.6f},"val_b2b_loss":{:.6f},"val_b3_hl_loss":{:.6f},"val_b3_cls_loss":{:.6f},"b2_tenpai_auroc":{:.6f},"b3_hlgauss_ev":{:.6f},"ln_gamma_min":{:.6f},"ln_gamma_max":{:.6f},"attnres_q_max_abs":{:.6f},"g1_min_head_std":{:.6f},"g1_min_head_mean":{:.6f},"g1_max_head_mean":{:.6f},"g1_dead_heads":{},"val_ms":{:.2f}}})",
         opt_step,
         chunk_idx,
         decisions_seen,
@@ -389,12 +389,18 @@ void print_v71_bc_val_json(
         v.mean_conf,
         v.logit_std,
         v.logit_max_abs,
+        v.logit_max_abs,
         v.overconf,
         v.b1_loss,
         v.b2a_loss,
         v.b2b_loss,
         v.b3_hl_loss,
         v.b3_cls_loss,
+        v.b2_tenpai_auroc,
+        v.b3_hlgauss_ev,
+        v.ln_gamma_min,
+        v.ln_gamma_max,
+        v.attnres_q_max_abs,
         v.g1_min_head_std,
         v.g1_min_head_mean,
         v.g1_max_head_mean,

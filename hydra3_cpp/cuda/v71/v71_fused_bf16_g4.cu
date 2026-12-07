@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
@@ -17,6 +18,7 @@ namespace {
 using namespace detail;
 using Bf16 = __nv_bfloat16;
 using Sz = std::size_t;
+using Dims2 = std::pair<dim3, dim3>;
 
 constexpr int kFastRmsWidth = 512, kMaxRmsSmemWidth = 1024;
 constexpr int kG4RmsThreads = 256, kG4RmsWarps = kG4RmsThreads / 32;
@@ -26,19 +28,42 @@ __host__ __device__ __forceinline__ bool is_al(const void* p, std::uintptr_t mas
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & mask) == 0U);
 }
 
-__device__ __forceinline__ uint2* vec_bf16(Bf16* p) {
-    return (p != nullptr && is_al(p, 7U)) ? reinterpret_cast<uint2*>(p) : nullptr;
+__device__ __forceinline__ float ld_sc(const float* fp, const Bf16* bp, Sz i) {
+    return (bp != nullptr) ? __bfloat162float(bp[i]) : fp[i];
 }
 
-__device__ __forceinline__ float4 load_bf16x4_u2(const uint2* p, Sz idx) {
-    const uint2 raw = p[idx];
-    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+__device__ __forceinline__ float4 u2f4(unsigned a, unsigned b) {
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
-__device__ __forceinline__ float4 load_bf16x4(const uint2* p, int idx, int lim) {
-    return (idx < lim) ? load_bf16x4_u2(p, static_cast<Sz>(idx)) : f4_zero();
+__device__ __forceinline__ uint2 f4u2(float4 v) {
+    const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(v.x, v.y));
+    const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(v.z, v.w));
+    return {*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi)};
+}
+
+__device__ __forceinline__ float4 u4_half(const uint4 u[2], int k) {
+    const uint4& v = (k < 2) ? u[0] : u[1];
+    return ((k & 1) != 0) ? u2f4(v.z, v.w) : u2f4(v.x, v.y);
+}
+
+__device__ __forceinline__ float4 ld_p4(const float* fp, const Bf16* bp, Sz i) {
+    if (bp != nullptr) {
+        const uint2 r = reinterpret_cast<const uint2*>(bp)[i];
+        return u2f4(r.x, r.y);
+    }
+    return reinterpret_cast<const float4*>(fp)[i];
+}
+
+template <bool kF8>
+__device__ __forceinline__ float4
+rms_ld4(const float* f, const Bf16* b, Sz o, const uint4 u[2], int k, int i, int n) {
+    if constexpr (kF8) {
+        return u4_half(u, k);
+    }
+    return (i < n) ? ld_p4(f, b, (o >> 2U) + static_cast<Sz>(i)) : f4_zero();
 }
 
 __device__ __forceinline__ void atomic_add_nz(float* dst, float val) {
@@ -54,21 +79,36 @@ __device__ __forceinline__ void atomic_add_f4_nz(float* dst, int base, float4 v)
     atomic_add_nz(dst + base + 3, v.w);
 }
 
-__device__ __forceinline__ void store_bf16x4_u2(uint2* dst, Sz i, float4 v) {
-    const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(v.x, v.y));
-    const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(v.z, v.w));
-    dst[i] = {*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi)};
+__device__ __forceinline__ void st_bf_u2(Bf16* b, uint2* v4, Sz i, uint2 p) {
+    if (v4 != nullptr) {
+        v4[i] = p;
+        return;
+    }
+    const Sz s = i << 2U;
+    const auto lo = *reinterpret_cast<const __nv_bfloat162*>(&p.x);
+    const auto hi = *reinterpret_cast<const __nv_bfloat162*>(&p.y);
+    b[s + 0U] = lo.x;
+    b[s + 1U] = lo.y;
+    b[s + 2U] = hi.x;
+    b[s + 3U] = hi.y;
 }
 
-__device__ __forceinline__ void store_bf16x4(Bf16* b, uint2* v4, Sz i, float4 v) {
-    if (v4 != nullptr) {
-        store_bf16x4_u2(v4, i, v);
-    } else if (b != nullptr) {
-        const Sz s = i << 2U;
-        b[s + 0U] = __float2bfloat16_rn(v.x);
-        b[s + 1U] = __float2bfloat16_rn(v.y);
-        b[s + 2U] = __float2bfloat16_rn(v.z);
-        b[s + 3U] = __float2bfloat16_rn(v.w);
+template <bool kF8>
+__device__ void st_bf_k(Bf16* b, bool a16, bool a8, int k, int i, uint2& p0, float4 v) {
+    if (b == nullptr) {
+        return;
+    }
+    const uint2 p = f4u2(v);
+    uint2* b4 = a8 ? reinterpret_cast<uint2*>(b) : nullptr;
+    if constexpr (!kF8) {
+        st_bf_u2(b, b4, static_cast<Sz>(i), p);
+    } else if ((k & 1) == 0) {
+        p0 = p;
+    } else if (a16) {
+        reinterpret_cast<uint4*>(b)[i >> 1] = make_uint4(p0.x, p0.y, p.x, p.y);
+    } else {
+        st_bf_u2(b, b4, static_cast<Sz>(i - 1), p0);
+        st_bf_u2(b, b4, static_cast<Sz>(i), p);
     }
 }
 
@@ -88,31 +128,13 @@ __device__ __forceinline__ void store_wsum(float* dst, float val, int lane) {
     }
 }
 
-__device__ __forceinline__ float f4_gx_dot(float4 d, float4 g, float4 x) {
-    return fmaf(d.x * g.x, x.x, fmaf(d.y * g.y, x.y, fmaf(d.z * g.z, x.z, (d.w * g.w) * x.w)));
-}
-
-__device__ __forceinline__ void f4_acc_dg(float4& dg, float4 d, float4 x, float rs) {
-    dg.x = fmaf(d.x * x.x, rs, dg.x);
-    dg.y = fmaf(d.y * x.y, rs, dg.y);
-    dg.z = fmaf(d.z * x.z, rs, dg.z);
-    dg.w = fmaf(d.w * x.w, rs, dg.w);
-}
-
-__device__ __forceinline__ float rms_rstd(
-    const float* x,
-    const Bf16* xb,
-    int n,
-    int lane,
-    float inv_n,
-    float eps
-) {
+__device__ float rms_rstd(const float* x, const Bf16* xb, Sz o, int n, int l, float iv, float e) {
     float sq = 0.0F;
-    for (int col = lane; col < n; col += 32) {
-        const float xv = (xb != nullptr) ? __bfloat162float(xb[col]) : x[col];
+    for (int col = l; col < n; col += 32) {
+        const float xv = ld_sc(x, xb, o + static_cast<Sz>(col));
         sq = fmaf(xv, xv, sq);
     }
-    return rsqrtf(warp_sum_f32(sq) * inv_n + eps);
+    return rsqrtf(warp_sum_f32(sq) * iv + e);
 }
 
 __device__ __forceinline__ float gelu_f(float x) {
@@ -121,25 +143,17 @@ __device__ __forceinline__ float gelu_f(float x) {
 
 __device__ __forceinline__ float gelu_b(float x, float dy) {
     const float cdf = 0.5F * (1.0F + erff(x * kInvSqrt2));
-    const float pdf = kInvSqrt2Pi * expf(-0.5F * x * x);
-    return dy * (cdf + x * pdf);
+    return dy * (cdf + x * (kInvSqrt2Pi * expf(-0.5F * x * x)));
 }
 
-__device__ __forceinline__ float4 load_b4(const float* bias, bool has_bias, int col) {
-    return (has_bias && bias != nullptr) ? reinterpret_cast<const float4*>(bias)[col] : f4_zero();
-}
-
-__host__ __device__ __forceinline__ bool gelu_is_fast4(
-    const GeluErffConfig& cfg,
-    const GeluBf16G4Views& v,
-    bool is_bwd
-) noexcept {
+__host__ __device__ bool gelu_f4(const GeluErffConfig& c, const GeluBf16G4Views& v, bool b) {
     const bool x_ok = (v.x_bf16_in != nullptr) ? is_al(v.x_bf16_in, 7U) : is_al(v.x_in, 15U);
-    const bool ex_ok = is_bwd ? ((v.dy_bf16 != nullptr) ? is_al(v.dy_bf16, 7U) : is_al(v.dy, 15U))
-                              : (is_al(v.pre_out, 15U) && is_al(v.pre_bf16_out, 7U));
-    return ((cfg.width & 3) == 0) && x_ok && ex_ok && is_al(v.y_f32_out, 15U) && is_al(v.bias, 15U);
+    const bool ex_ok = b ? ((v.dy_bf16 != nullptr) ? is_al(v.dy_bf16, 7U) : is_al(v.dy, 15U))
+                         : (is_al(v.pre_out, 15U) && is_al(v.pre_bf16_out, 7U));
+    return ((c.width & 3) == 0) && x_ok && ex_ok && is_al(v.y_f32_out, 15U) && is_al(v.bias, 15U);
 }
 
+template <bool kFast8>
 __global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_fwd_bf16_g4_kernel(
     RmsNormConfig cfg,
     RmsNormBf16G4FwdViews v
@@ -149,158 +163,172 @@ __global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_fwd_bf16_g4_kern
     const int row_stride = static_cast<int>(gridDim.x) * kG4RmsWarps;
     const Sz width_sz = static_cast<Sz>(cfg.width);
     const float inv_w = 1.0F / static_cast<float>(cfg.width);
-    const bool use_bf16_x = (v.x_bf16_in != nullptr);
-    const bool x_ok = use_bf16_x ? is_al(v.x_bf16_in, 7U) : is_al(v.x_in, 15U);
-    const bool fast4 = (cfg.width <= kFastRmsWidth) && ((cfg.width & 3) == 0) && x_ok &&
-        is_al(v.y_f32_out, 15U) && is_al(v.gamma, 15U);
-
-    if (fast4) {
-        const int w4 = cfg.width >> 2;
-        const auto* g4 = reinterpret_cast<const float4*>(v.gamma);
+    const auto* g4 = reinterpret_cast<const float4*>(v.gamma);
+    const bool bx = kFast8 || (v.x_bf16_in != nullptr);
+    const bool fast = kFast8 ||
+        ((cfg.width <= kFastRmsWidth) && ((cfg.width & 3) == 0) &&
+         (bx ? is_al(v.x_bf16_in, 7U) : is_al(v.x_in, 15U)) && is_al(v.y_f32_out, 15U) &&
+         is_al(v.gamma, 15U));
+    if (fast) {
+        const int w8 = cfg.width >> 3, w4 = cfg.width >> 2;
+        const bool a16 = is_al(v.y_bf16_out, 15U), a8 = is_al(v.y_bf16_out, 7U);
         for (int row = row0; row < cfg.rows; row += row_stride) {
             const Sz roff = static_cast<Sz>(row) * width_sz;
-            const auto* x4 = use_bf16_x ? nullptr : reinterpret_cast<const float4*>(v.x_in + roff);
-            const auto* xb4 =
-                use_bf16_x ? reinterpret_cast<const uint2*>(v.x_bf16_in + roff) : nullptr;
-            auto* y4 =
-                (v.y_f32_out != nullptr) ? reinterpret_cast<float4*>(v.y_f32_out + roff) : nullptr;
-            Bf16* yb = (v.y_bf16_out != nullptr) ? (v.y_bf16_out + roff) : nullptr;
-            uint2* yb4 = vec_bf16(yb);
+            auto* y4 = v.y_f32_out ? reinterpret_cast<float4*>(v.y_f32_out + roff) : nullptr;
+            Bf16* yb = v.y_bf16_out ? (v.y_bf16_out + roff) : nullptr;
+            uint4 xb[2];
             float4 x[4];
+            float sq = 0.0F;
+            if constexpr (kFast8) {
+                const auto* xb8 = reinterpret_cast<const uint4*>(v.x_bf16_in + roff);
+                xb[0] = (lane < w8) ? xb8[lane] : uint4{};
+                xb[1] = (lane + 32 < w8) ? xb8[lane + 32] : uint4{};
+            }
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                x[k] = use_bf16_x ? load_bf16x4(xb4, lane + k * 32, w4)
-                                  : load_f4(x4, lane + k * 32, w4);
+                const float4 xk =
+                    rms_ld4<kFast8>(v.x_in, v.x_bf16_in, roff, xb, k, lane + k * 32, w4);
+                if constexpr (!kFast8) {
+                    x[k] = xk;
+                }
+                sq += dot4_f32(xk, xk);
             }
-            const float sq = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) + dot4_f32(x[2], x[2]) +
-                dot4_f32(x[3], x[3]);
             const float rs = rsqrtf(warp_sum_f32(sq) * inv_w + cfg.eps);
             if (lane == 0 && v.rstd_out != nullptr) {
                 v.rstd_out[row] = rs;
             }
+            uint2 p0{0U, 0U};
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const int i = lane + k * 32;
+                const int i = kFast8 ? ((lane + (k >> 1) * 32) * 2 + (k & 1)) : (lane + k * 32);
                 if (i < w4) {
-                    const float4 g = load_g4(g4, i, w4), xk = x[k];
-                    const float4 y{
-                        xk.x * rs * g.x,
-                        xk.y * rs * g.y,
-                        xk.z * rs * g.z,
-                        xk.w * rs * g.w
-                    };
+                    const float4 xk = kFast8 ? u4_half(xb, k) : x[k], g = load_g4(g4, i, w4);
+                    const float4 y = f4_scale({xk.x * g.x, xk.y * g.y, xk.z * g.z, xk.w * g.w}, rs);
                     if (y4 != nullptr) {
                         y4[i] = y;
                     }
-                    store_bf16x4(yb, yb4, static_cast<Sz>(i), y);
+                    st_bf_k<kFast8>(yb, a16, a8, k, i, p0, y);
                 }
             }
         }
         return;
     }
-
-    for (int row = row0; row < cfg.rows; row += row_stride) {
-        const Sz roff = static_cast<Sz>(row) * width_sz;
-        const float* xr = use_bf16_x ? nullptr : (v.x_in + roff);
-        const Bf16* xbr = use_bf16_x ? (v.x_bf16_in + roff) : nullptr;
-        float* yr = (v.y_f32_out != nullptr) ? (v.y_f32_out + roff) : nullptr;
-        Bf16* ybr = (v.y_bf16_out != nullptr) ? (v.y_bf16_out + roff) : nullptr;
-        const float rs = rms_rstd(xr, xbr, cfg.width, lane, inv_w, cfg.eps);
-        if (lane == 0 && v.rstd_out != nullptr) {
-            v.rstd_out[row] = rs;
-        }
-        for (int col = lane; col < cfg.width; col += 32) {
-            const float xv = use_bf16_x ? __bfloat162float(xbr[col]) : xr[col];
-            const float yv = xv * rs * ((v.gamma != nullptr) ? v.gamma[col] : 1.0F);
-            store_pair(yr, ybr, static_cast<Sz>(col), yv);
+    if constexpr (!kFast8) {
+        for (int row = row0; row < cfg.rows; row += row_stride) {
+            const Sz roff = static_cast<Sz>(row) * width_sz;
+            const float rs = rms_rstd(v.x_in, v.x_bf16_in, roff, cfg.width, lane, inv_w, cfg.eps);
+            if (lane == 0 && v.rstd_out != nullptr) {
+                v.rstd_out[row] = rs;
+            }
+            for (int c = lane; c < cfg.width; c += 32) {
+                const Sz idx = roff + static_cast<Sz>(c);
+                const float yv =
+                    ld_sc(v.x_in, v.x_bf16_in, idx) * rs * (v.gamma ? v.gamma[c] : 1.0F);
+                store_pair(v.y_f32_out, v.y_bf16_out, idx, yv);
+            }
         }
     }
 }
 
-__global__ __launch_bounds__(kG4RmsThreads, 2) void v71_rmsnorm_bwd_bf16_g4_kernel(
+template <bool kFast8>
+__global__ __launch_bounds__(kG4RmsThreads, 4) void v71_rmsnorm_bwd_bf16_g4_kernel(
     RmsNormConfig cfg,
     RmsNormBf16G4BwdViews v
 ) {
-    __shared__ float s_dg[kMaxRmsSmemWidth];
+    __shared__ alignas(16) float s_dg[kG4RmsWarps * kFastRmsWidth];
+    __shared__ alignas(16) float s_g[kFastRmsWidth];
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int row0 = static_cast<int>(blockIdx.x) * kG4RmsWarps + warp;
     const int row_stride = static_cast<int>(gridDim.x) * kG4RmsWarps;
-    const bool do_dg = (v.dgamma != nullptr);
+    const bool do_dg = (v.dgamma != nullptr), wd = (v.dot_dx_x_out != nullptr);
+    const bool bx = kFast8 || (v.x_bf16_in != nullptr), bd = kFast8 || (v.dy_bf16_in != nullptr);
+    const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr) || wd;
+    const bool fast = kFast8 ||
+        ((cfg.width <= kFastRmsWidth) && ((cfg.width & 3) == 0) &&
+         (bx ? is_al(v.x_bf16_in, 7U) : is_al(v.x_in, 15U)) &&
+         (bd ? is_al(v.dy_bf16_in, 7U) : is_al(v.dy, 15U)) && is_al(v.dx_f32, 15U));
     const int smem_w = (cfg.width < kMaxRmsSmemWidth) ? cfg.width : kMaxRmsSmemWidth;
-    const bool fast4 = (cfg.width <= kFastRmsWidth) && ((cfg.width & 3) == 0) &&
-        is_aligned16(v.x_in) && is_aligned16(v.dy) && is_aligned16(v.dx_f32) &&
-        is_aligned16(v.gamma);
-
     if (do_dg) {
-        for (int c = tid; c < smem_w; c += kG4RmsThreads) {
+        const int n_dg = fast ? (kG4RmsWarps * cfg.width) : smem_w;
+        for (int c = tid; c < n_dg; c += kG4RmsThreads) {
             s_dg[c] = 0.0F;
         }
+    }
+    if (fast) {
+        for (int c = tid; c < kFastRmsWidth; c += kG4RmsThreads) {
+            s_g[c] = (c < cfg.width && v.gamma != nullptr) ? v.gamma[c] : 1.0F;
+        }
+    }
+    if (do_dg || fast) {
         __syncthreads();
     }
-
     const Sz width_sz = static_cast<Sz>(cfg.width);
     const float inv_w = 1.0F / static_cast<float>(cfg.width);
-    const bool wd = (v.dot_dx_x_out != nullptr);
-    const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr) || wd;
-
-    if (fast4) {
-        const int w4 = cfg.width >> 2;
-        const auto* g4 = reinterpret_cast<const float4*>(v.gamma);
-        float4 g[4], dg[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            g[k] = load_g4(g4, lane + k * 32, w4);
-            dg[k] = f4_zero();
-        }
+    if (fast) {
+        const int w8 = cfg.width >> 3, w4 = cfg.width >> 2;
+        const bool a16 = is_al(v.dx_bf16, 15U), a8 = is_al(v.dx_bf16, 7U);
+        const auto* sg4 = reinterpret_cast<const float4*>(s_g);
+        auto* wdg4 = reinterpret_cast<float4*>(s_dg + warp * cfg.width);
         for (int row = row0; row < cfg.rows; row += row_stride) {
             const Sz roff = static_cast<Sz>(row) * width_sz;
-            const auto* x4 = reinterpret_cast<const float4*>(v.x_in + roff);
-            const auto* dy4 = reinterpret_cast<const float4*>(v.dy + roff);
-            float4 x[4], d[4];
+            uint4 xb[2], db[2];
+            if constexpr (kFast8) {
+                const auto* xb8 = reinterpret_cast<const uint4*>(v.x_bf16_in + roff);
+                const auto* db8 = reinterpret_cast<const uint4*>(v.dy_bf16_in + roff);
+                xb[0] = (lane < w8) ? xb8[lane] : uint4{};
+                db[0] = (lane < w8) ? db8[lane] : uint4{};
+                xb[1] = (lane + 32 < w8) ? xb8[lane + 32] : uint4{};
+                db[1] = (lane + 32 < w8) ? db8[lane + 32] : uint4{};
+            }
+            float rs = (v.rstd != nullptr) ? v.rstd[row] : 0.0F, gx = 0.0F;
+            if (v.rstd == nullptr) {
+                float sq = 0.0F;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float4 xk =
+                        rms_ld4<kFast8>(v.x_in, v.x_bf16_in, roff, xb, k, lane + k * 32, w4);
+                    sq += dot4_f32(xk, xk);
+                }
+                rs = rsqrtf(warp_sum_f32(sq) * inv_w + cfg.eps);
+            }
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                x[k] = load_f4(x4, lane + k * 32, w4);
-                d[k] = load_f4(dy4, lane + k * 32, w4);
-            }
-            const float sq = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) + dot4_f32(x[2], x[2]) +
-                dot4_f32(x[3], x[3]);
-            const float rs =
-                (v.rstd != nullptr) ? v.rstd[row] : rsqrtf(warp_sum_f32(sq) * inv_w + cfg.eps);
-            const float gx = f4_gx_dot(d[0], g[0], x[0]) + f4_gx_dot(d[1], g[1], x[1]) +
-                f4_gx_dot(d[2], g[2], x[2]) + f4_gx_dot(d[3], g[3], x[3]);
-            const float c = (warp_sum_f32(gx) * inv_w) * rs * rs;
-            if (do_dg) {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    f4_acc_dg(dg[k], d[k], x[k], rs);
+                const int i = kFast8 ? ((lane + (k >> 1) * 32) * 2 + (k & 1)) : (lane + k * 32);
+                if (i < w4) {
+                    const float4 xk = rms_ld4<kFast8>(v.x_in, v.x_bf16_in, roff, xb, k, i, w4);
+                    const float4 dk = rms_ld4<kFast8>(v.dy, v.dy_bf16_in, roff, db, k, i, w4);
+                    const float4 g = sg4[i];
+                    gx += dot4_f32({dk.x * g.x, dk.y * g.y, dk.z * g.z, dk.w * g.w}, xk);
+                    if (do_dg) {
+                        const float4 p{dk.x * xk.x, dk.y * xk.y, dk.z * xk.z, dk.w * xk.w};
+                        wdg4[i] = f4_fma_s(rs, p, wdg4[i]);
+                    }
                 }
             }
+            const float c = (warp_sum_f32(gx) * inv_w) * rs * rs;
             if (emit_dx) {
-                auto* dx4 =
-                    (v.dx_f32 != nullptr) ? reinterpret_cast<float4*>(v.dx_f32 + roff) : nullptr;
-                Bf16* dxb = (v.dx_bf16 != nullptr) ? (v.dx_bf16 + roff) : nullptr;
-                uint2* dxb4 = vec_bf16(dxb);
+                auto* dx4 = v.dx_f32 ? reinterpret_cast<float4*>(v.dx_f32 + roff) : nullptr;
+                Bf16* dxb = v.dx_bf16 ? (v.dx_bf16 + roff) : nullptr;
                 float dxx = 0.0F;
+                uint2 p0{0U, 0U};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const int i = lane + k * 32;
+                    const int i = kFast8 ? ((lane + (k >> 1) * 32) * 2 + (k & 1)) : (lane + k * 32);
                     if (i < w4) {
-                        const float4 dk = d[k], gk = g[k], xk = x[k];
-                        const float4 dv{
-                            rs * (dk.x * gk.x - xk.x * c),
-                            rs * (dk.y * gk.y - xk.y * c),
-                            rs * (dk.z * gk.z - xk.z * c),
-                            rs * (dk.w * gk.w - xk.w * c)
-                        };
+                        const float4 xk = rms_ld4<kFast8>(v.x_in, v.x_bf16_in, roff, xb, k, i, w4);
+                        const float4 dk = rms_ld4<kFast8>(v.dy, v.dy_bf16_in, roff, db, k, i, w4);
+                        const float4 g = sg4[i];
+                        const float4 dg{dk.x * g.x, dk.y * g.y, dk.z * g.z, dk.w * g.w};
+                        const float4 dv = f4_scale(f4_fma_s(-c, xk, dg), rs);
                         float4 ov = dv;
                         if (dx4 != nullptr) {
                             ov = cfg.accumulate_dx ? f4_add(dx4[i], dv) : dv;
                             dx4[i] = ov;
                         }
-                        store_bf16x4(dxb, dxb4, static_cast<Sz>(i), ov);
                         if (wd) {
                             dxx += dot4_f32(dv, xk);
                         }
+                        st_bf_k<kFast8>(dxb, a16, a8, k, i, p0, ov);
                     }
                 }
                 if (wd) {
@@ -308,45 +336,35 @@ __global__ __launch_bounds__(kG4RmsThreads, 2) void v71_rmsnorm_bwd_bf16_g4_kern
                 }
             }
         }
-        if (do_dg) {
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                flush_f4_smem(s_dg, lane + k * 32, w4, dg[k]);
-            }
-        }
-    } else {
+    } else if constexpr (!kFast8) {
         for (int row = row0; row < cfg.rows; row += row_stride) {
             const Sz roff = static_cast<Sz>(row) * width_sz;
-            const float *xr = v.x_in + roff, *dyr = v.dy + roff;
-            const float rs = (v.rstd != nullptr)
+            const float rs = v.rstd
                 ? v.rstd[row]
-                : rms_rstd(xr, nullptr, cfg.width, lane, inv_w, cfg.eps);
+                : rms_rstd(v.x_in, v.x_bf16_in, roff, cfg.width, lane, inv_w, cfg.eps);
             float dot_gx = 0.0F;
             for (int col = lane; col < cfg.width; col += 32) {
-                const float xv = xr[col], dyv = dyr[col];
-                const float gv = (v.gamma != nullptr) ? v.gamma[col] : 1.0F;
-                dot_gx = fmaf(dyv * gv, xv, dot_gx);
+                const Sz idx = roff + static_cast<Sz>(col);
+                const float x = ld_sc(v.x_in, v.x_bf16_in, idx), d = ld_sc(v.dy, v.dy_bf16_in, idx);
+                dot_gx = fmaf(d * (v.gamma ? v.gamma[col] : 1.0F), x, dot_gx);
                 if (do_dg) {
-                    atomicAdd(
-                        (col < kMaxRmsSmemWidth) ? &s_dg[col] : (v.dgamma + col),
-                        dyv * xv * rs
-                    );
+                    float* dst = (col < kMaxRmsSmemWidth) ? &s_dg[col] : (v.dgamma + col);
+                    atomicAdd(dst, d * x * rs);
                 }
             }
             const float c = (warp_sum_f32(dot_gx) * inv_w) * rs * rs;
             if (!emit_dx) {
                 continue;
             }
-            float* dxr = (v.dx_f32 != nullptr) ? (v.dx_f32 + roff) : nullptr;
-            Bf16* dxbr = (v.dx_bf16 != nullptr) ? (v.dx_bf16 + roff) : nullptr;
             float dxx = 0.0F;
             for (int col = lane; col < cfg.width; col += 32) {
-                const float gv = (v.gamma != nullptr) ? v.gamma[col] : 1.0F, xv = xr[col];
-                const float dxv = rs * (dyr[col] * gv - xv * c);
-                const float fv = (dxr != nullptr && cfg.accumulate_dx) ? (dxr[col] + dxv) : dxv;
-                store_pair(dxr, dxbr, static_cast<Sz>(col), fv);
+                const Sz idx = roff + static_cast<Sz>(col);
+                const float x = ld_sc(v.x_in, v.x_bf16_in, idx), d = ld_sc(v.dy, v.dy_bf16_in, idx);
+                const float dxv = rs * (d * (v.gamma ? v.gamma[col] : 1.0F) - x * c);
+                const float fv = (v.dx_f32 && cfg.accumulate_dx) ? (v.dx_f32[idx] + dxv) : dxv;
+                store_pair(v.dx_f32, v.dx_bf16, idx, fv);
                 if (wd) {
-                    dxx = fmaf(dxv, xv, dxx);
+                    dxx = fmaf(dxv, x, dxx);
                 }
             }
             if (wd) {
@@ -354,90 +372,91 @@ __global__ __launch_bounds__(kG4RmsThreads, 2) void v71_rmsnorm_bwd_bf16_g4_kern
             }
         }
     }
-
     if (do_dg) {
         __syncthreads();
         for (int c = tid; c < smem_w; c += kG4RmsThreads) {
-            atomic_add_nz(v.dgamma + c, s_dg[c]);
+            float sum = s_dg[c];
+            if (fast) {
+#pragma unroll
+                for (int w = 1; w < kG4RmsWarps; ++w) {
+                    sum += s_dg[w * cfg.width + c];
+                }
+            }
+            atomic_add_nz(v.dgamma + c, sum);
         }
     }
 }
 
+template <bool kVec4>
+__device__ __forceinline__ void flush_db(float* dbias, float4* s, int col, bool act, float4 db) {
+    if (dbias == nullptr) {
+        return;
+    }
+    if (blockDim.y > 1U) {
+        const unsigned int lx = threadIdx.x, ly = threadIdx.y, bx = blockDim.x;
+        s[ly * bx + lx] = db;
+        __syncthreads();
+        if (ly != 0U || !act) {
+            return;
+        }
+        for (unsigned int y = 1U; y < blockDim.y; ++y) {
+            db = f4_add(db, s[y * bx + lx]);
+        }
+    } else if (!act) {
+        return;
+    }
+    if constexpr (kVec4) {
+        atomic_add_f4_nz(dbias, col << 2, db);
+    } else {
+        atomic_add_nz(dbias + col, db.x);
+    }
+}
+
 template <bool kBwd>
-__device__ __forceinline__ void gelu_erff_bf16_g4_impl(
-    GeluErffConfig cfg,
-    GeluBf16G4Views v,
-    [[maybe_unused]] float4* s_db
-) {
+__device__ void gelu_g4_impl(GeluErffConfig cfg, GeluBf16G4Views v, [[maybe_unused]] float4* s_db) {
     const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int row0 = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
     const int row_stride = static_cast<int>(gridDim.y * blockDim.y);
-    const bool use_bf16_x = (v.x_bf16_in != nullptr);
-
-    if (gelu_is_fast4(cfg, v, kBwd)) {
+    if (gelu_f4(cfg, v, kBwd)) {
         const int w4 = cfg.width >> 2;
         const bool active = (col < w4);
         [[maybe_unused]] float4 db = f4_zero();
         if (active) {
-            const float4 bv = load_b4(v.bias, cfg.has_bias, col);
+            const auto* b4 = reinterpret_cast<const float4*>(v.bias);
+            const float4 bv = (cfg.has_bias && b4 != nullptr) ? b4[col] : f4_zero();
             const auto w4_sz = static_cast<Sz>(w4), col4 = static_cast<Sz>(col);
-            const auto* x4 = use_bf16_x ? nullptr : reinterpret_cast<const float4*>(v.x_in);
-            const auto* xb4 = use_bf16_x ? reinterpret_cast<const uint2*>(v.x_bf16_in) : nullptr;
             auto* o4 = reinterpret_cast<float4*>(v.y_f32_out);
-            uint2* yb4 = vec_bf16(v.y_bf16_out);
+            uint2* yb4 = is_al(v.y_bf16_out, 7U) ? reinterpret_cast<uint2*>(v.y_bf16_out) : nullptr;
             for (int row = row0; row < cfg.rows; row += row_stride) {
                 const Sz idx = static_cast<Sz>(row) * w4_sz + col4;
-                const float4 x = f4_add(use_bf16_x ? load_bf16x4_u2(xb4, idx) : x4[idx], bv);
+                const float4 x = f4_add(ld_p4(v.x_in, v.x_bf16_in, idx), bv);
+                float4 out;
                 if constexpr (!kBwd) {
                     if (v.pre_out != nullptr) {
                         reinterpret_cast<float4*>(v.pre_out)[idx] = x;
                     }
                     if (v.pre_bf16_out != nullptr) {
-                        store_bf16x4_u2(reinterpret_cast<uint2*>(v.pre_bf16_out), idx, x);
+                        reinterpret_cast<uint2*>(v.pre_bf16_out)[idx] = f4u2(x);
                     }
-                    const float4 y{gelu_f(x.x), gelu_f(x.y), gelu_f(x.z), gelu_f(x.w)};
-                    if (o4 != nullptr) {
-                        o4[idx] = y;
-                    }
-                    store_bf16x4(v.y_bf16_out, yb4, idx, y);
+                    out = {gelu_f(x.x), gelu_f(x.y), gelu_f(x.z), gelu_f(x.w)};
                 } else {
-                    const float4 dy = (v.dy_bf16 != nullptr)
-                        ? load_bf16x4_u2(reinterpret_cast<const uint2*>(v.dy_bf16), idx)
-                        : reinterpret_cast<const float4*>(v.dy)[idx];
-                    const float4 dx{
-                        gelu_b(x.x, dy.x),
-                        gelu_b(x.y, dy.y),
-                        gelu_b(x.z, dy.z),
-                        gelu_b(x.w, dy.w)
-                    };
-                    if (o4 != nullptr) {
-                        o4[idx] = dx;
-                    }
-                    store_bf16x4(v.y_bf16_out, yb4, idx, dx);
-                    db = f4_add(db, dx);
+                    const float4 d = ld_p4(v.dy, v.dy_bf16, idx);
+                    out = {gelu_b(x.x, d.x), gelu_b(x.y, d.y), gelu_b(x.z, d.z), gelu_b(x.w, d.w)};
+                    db = f4_add(db, out);
+                }
+                if (o4 != nullptr) {
+                    o4[idx] = out;
+                }
+                if (v.y_bf16_out != nullptr) {
+                    st_bf_u2(v.y_bf16_out, yb4, idx, f4u2(out));
                 }
             }
         }
         if constexpr (kBwd) {
-            if (v.dbias != nullptr) {
-                if (blockDim.y > 1U) {
-                    const unsigned int lx = threadIdx.x, ly = threadIdx.y, bx = blockDim.x;
-                    s_db[ly * bx + lx] = db;
-                    __syncthreads();
-                    if (ly == 0U && active) {
-                        for (unsigned int y = 1U; y < blockDim.y; ++y) {
-                            db = f4_add(db, s_db[y * bx + lx]);
-                        }
-                        atomic_add_f4_nz(v.dbias, col << 2, db);
-                    }
-                } else if (active) {
-                    atomic_add_f4_nz(v.dbias, col << 2, db);
-                }
-            }
+            flush_db<true>(v.dbias, s_db, col, active, db);
         }
         return;
     }
-
     const bool active = (col < cfg.width);
     [[maybe_unused]] float db_acc = 0.0F;
     if (active) {
@@ -445,35 +464,19 @@ __device__ __forceinline__ void gelu_erff_bf16_g4_impl(
         const auto w_sz = static_cast<Sz>(cfg.width), col_sz = static_cast<Sz>(col);
         for (int row = row0; row < cfg.rows; row += row_stride) {
             const Sz idx = static_cast<Sz>(row) * w_sz + col_sz;
-            const float x = (use_bf16_x ? __bfloat162float(v.x_bf16_in[idx]) : v.x_in[idx]) + b_val;
+            const float x = ld_sc(v.x_in, v.x_bf16_in, idx) + b_val;
             if constexpr (!kBwd) {
                 store_pair(v.pre_out, v.pre_bf16_out, idx, x);
                 store_pair(v.y_f32_out, v.y_bf16_out, idx, gelu_f(x));
             } else {
-                const float dyv =
-                    (v.dy_bf16 != nullptr) ? __bfloat162float(v.dy_bf16[idx]) : v.dy[idx];
-                const float dx = gelu_b(x, dyv);
+                const float dx = gelu_b(x, ld_sc(v.dy, v.dy_bf16, idx));
                 store_pair(v.y_f32_out, v.y_bf16_out, idx, dx);
                 db_acc += dx;
             }
         }
     }
     if constexpr (kBwd) {
-        if (v.dbias != nullptr) {
-            if (blockDim.y > 1U) {
-                const unsigned int lx = threadIdx.x, ly = threadIdx.y, bx = blockDim.x;
-                s_db[ly * bx + lx].x = db_acc;
-                __syncthreads();
-                if (ly == 0U && active) {
-                    for (unsigned int y = 1U; y < blockDim.y; ++y) {
-                        db_acc += s_db[y * bx + lx].x;
-                    }
-                    atomic_add_nz(v.dbias + col, db_acc);
-                }
-            } else if (active) {
-                atomic_add_nz(v.dbias + col, db_acc);
-            }
-        }
+        flush_db<false>(v.dbias, s_db, col, active, make_float4(db_acc, 0.0F, 0.0F, 0.0F));
     }
 }
 
@@ -481,7 +484,7 @@ __global__ __launch_bounds__(256, 4) void v71_gelu_erff_fwd_bf16_g4_kernel(
     GeluErffConfig cfg,
     GeluBf16G4Views v
 ) {
-    gelu_erff_bf16_g4_impl<false>(cfg, v, nullptr);
+    gelu_g4_impl<false>(cfg, v, nullptr);
 }
 
 __global__ __launch_bounds__(256, 4) void v71_gelu_erff_bwd_bf16_g4_kernel(
@@ -489,46 +492,37 @@ __global__ __launch_bounds__(256, 4) void v71_gelu_erff_bwd_bf16_g4_kernel(
     GeluBf16G4Views v
 ) {
     __shared__ float4 s_db[256];
-    gelu_erff_bf16_g4_impl<true>(cfg, v, s_db);
+    gelu_g4_impl<true>(cfg, v, s_db);
 }
 
-[[nodiscard]] unsigned int rms_g4_blocks(int rows, int min_cap) noexcept {
+unsigned int rms_g4_blocks(int rows, int min_cap, int mult) noexcept {
     const int rb = (rows + kG4RmsWarps - 1) / kG4RmsWarps;
-    return static_cast<unsigned int>(std::min(rb, std::max(min_cap, query_cur_sm_count() * 4)));
+    return static_cast<unsigned int>(std::min(rb, std::max(min_cap, query_cur_sm_count() * mult)));
 }
 
-struct GeluLaunchDims {
-    dim3 grid;
-    dim3 block;
-};
-
-[[nodiscard]] GeluLaunchDims make_gelu_dims(
-    const GeluErffConfig& cfg,
-    const GeluBf16G4Views& v,
-    bool is_bwd
-) noexcept {
-    const int x_elems = gelu_is_fast4(cfg, v, is_bwd) ? (cfg.width >> 2) : cfg.width;
+Dims2 make_gelu_dims(const GeluErffConfig& c, const GeluBf16G4Views& v, bool b) noexcept {
+    const int xe = gelu_f4(c, v, b) ? (c.width >> 2) : c.width;
     const int max_ctas = std::max(256, query_cur_sm_count() * 4);
-    dim3 block(256U, 1U, 1U);
-    if (x_elems <= 32) {
-        block = dim3(32U, 8U, 1U);
-    } else if (x_elems <= 64) {
-        block = dim3(64U, 4U, 1U);
-    } else if (x_elems <= 128) {
-        block = dim3(128U, 2U, 1U);
-    } else if ((x_elems % 256) != 0 && (x_elems % 32) == 0) {
-        block = ((x_elems % 64) == 0) ? dim3(64U, 4U, 1U) : dim3(32U, 8U, 1U);
-    }
-    const unsigned int gx = (static_cast<unsigned int>(x_elems) + block.x - 1U) / block.x;
-    const unsigned int rb = (static_cast<unsigned int>(cfg.rows) + block.y - 1U) / block.y;
+    const unsigned int bx = (xe <= 32)        ? 32U
+        : (xe <= 64)                          ? 64U
+        : (xe <= 128)                         ? 128U
+        : ((xe % 256) != 0 && (xe % 32) == 0) ? (((xe % 64) == 0) ? 64U : 32U)
+                                              : 256U;
+    const dim3 block(bx, 256U / bx, 1U);
+    const unsigned int gx = (static_cast<unsigned int>(xe) + bx - 1U) / bx;
+    const unsigned int rb = (static_cast<unsigned int>(c.rows) + block.y - 1U) / block.y;
     const unsigned int max_gy = std::max(1U, static_cast<unsigned int>(max_ctas) / gx);
     return {dim3(gx, std::min(rb, max_gy)), block};
 }
 
-void check_g4_arg(bool ok, const char* msg) {
-    if (!ok) {
-        throw std::invalid_argument(msg);
+bool g4_prep(int r, int w, bool ok, const char* m) {
+    if (r <= 0) {
+        return false;
     }
+    if (w <= 0 || !ok) {
+        throw std::invalid_argument(m);
+    }
+    return true;
 }
 
 }  // namespace
@@ -538,15 +532,18 @@ void launch_v71_rmsnorm_fwd_bf16_g4(
     const RmsNormBf16G4FwdViews& v,
     cudaStream_t s
 ) {
-    if (cfg.rows <= 0) {
+    const bool ok = (v.x_in || v.x_bf16_in) && (v.y_f32_out || v.y_bf16_out);
+    if (!g4_prep(cfg.rows, cfg.width, ok, "rmsnorm_fwd_g4")) {
         return;
     }
-    check_g4_arg(
-        cfg.width > 0 && (v.x_in != nullptr || v.x_bf16_in != nullptr) &&
-            (v.y_f32_out != nullptr || v.y_bf16_out != nullptr),
-        "rmsnorm_fwd_g4"
-    );
-    v71_rmsnorm_fwd_bf16_g4_kernel<<<rms_g4_blocks(cfg.rows, 1), kG4RmsThreads, 0U, s>>>(cfg, v);
+    const unsigned int grid = rms_g4_blocks(cfg.rows, 1, 6);
+    const bool f8 = v.x_bf16_in && (cfg.width <= kFastRmsWidth) && ((cfg.width & 7) == 0) &&
+        is_al(v.x_bf16_in, 15U) && is_al(v.y_f32_out, 15U) && is_al(v.gamma, 15U);
+    if (f8) {
+        v71_rmsnorm_fwd_bf16_g4_kernel<true><<<grid, kG4RmsThreads, 0U, s>>>(cfg, v);
+    } else {
+        v71_rmsnorm_fwd_bf16_g4_kernel<false><<<grid, kG4RmsThreads, 0U, s>>>(cfg, v);
+    }
 }
 
 void launch_v71_rmsnorm_bwd_bf16_g4(
@@ -554,11 +551,19 @@ void launch_v71_rmsnorm_bwd_bf16_g4(
     const RmsNormBf16G4BwdViews& v,
     cudaStream_t s
 ) {
-    if (cfg.rows <= 0) {
+    const bool ok = (v.x_in || v.x_bf16_in) && (v.dy || v.dy_bf16_in);
+    if (!g4_prep(cfg.rows, cfg.width, ok, "rmsnorm_bwd_g4")) {
         return;
     }
-    check_g4_arg(cfg.width > 0 && v.x_in != nullptr && v.dy != nullptr, "rmsnorm_bwd_g4");
-    v71_rmsnorm_bwd_bf16_g4_kernel<<<rms_g4_blocks(cfg.rows, 256), kG4RmsThreads, 0U, s>>>(cfg, v);
+    const unsigned int grid = rms_g4_blocks(cfg.rows, 256, 6);
+    const bool f8 = v.x_bf16_in && v.dy_bf16_in && (cfg.width <= kFastRmsWidth) &&
+        ((cfg.width & 7) == 0) && is_al(v.x_bf16_in, 15U) && is_al(v.dy_bf16_in, 15U) &&
+        is_al(v.dx_f32, 15U);
+    if (f8) {
+        v71_rmsnorm_bwd_bf16_g4_kernel<true><<<grid, kG4RmsThreads, 0U, s>>>(cfg, v);
+    } else {
+        v71_rmsnorm_bwd_bf16_g4_kernel<false><<<grid, kG4RmsThreads, 0U, s>>>(cfg, v);
+    }
 }
 
 void launch_v71_gelu_erff_fwd_bf16_g4(
@@ -566,16 +571,12 @@ void launch_v71_gelu_erff_fwd_bf16_g4(
     const GeluBf16G4Views& v,
     cudaStream_t s
 ) {
-    if (cfg.rows <= 0) {
+    const bool ok = (v.x_in || v.x_bf16_in) && (v.y_f32_out || v.y_bf16_out);
+    if (!g4_prep(cfg.rows, cfg.width, ok, "gelu_fwd_g4")) {
         return;
     }
-    check_g4_arg(
-        cfg.width > 0 && (v.x_in != nullptr || v.x_bf16_in != nullptr) &&
-            (v.y_f32_out != nullptr || v.y_bf16_out != nullptr),
-        "gelu_fwd_g4"
-    );
-    const auto d = make_gelu_dims(cfg, v, false);
-    v71_gelu_erff_fwd_bf16_g4_kernel<<<d.grid, d.block, 0U, s>>>(cfg, v);
+    const auto [g, b] = make_gelu_dims(cfg, v, false);
+    v71_gelu_erff_fwd_bf16_g4_kernel<<<g, b, 0U, s>>>(cfg, v);
 }
 
 void launch_v71_gelu_erff_bwd_bf16_g4(
@@ -583,16 +584,12 @@ void launch_v71_gelu_erff_bwd_bf16_g4(
     const GeluBf16G4Views& v,
     cudaStream_t s
 ) {
-    if (cfg.rows <= 0) {
+    const bool ok = (v.x_in || v.x_bf16_in) && (v.dy || v.dy_bf16);
+    if (!g4_prep(cfg.rows, cfg.width, ok, "gelu_bwd_g4")) {
         return;
     }
-    check_g4_arg(
-        cfg.width > 0 && (v.x_in != nullptr || v.x_bf16_in != nullptr) &&
-            (v.dy != nullptr || v.dy_bf16 != nullptr),
-        "gelu_bwd_g4"
-    );
-    const auto d = make_gelu_dims(cfg, v, true);
-    v71_gelu_erff_bwd_bf16_g4_kernel<<<d.grid, d.block, 0U, s>>>(cfg, v);
+    const auto [g, b] = make_gelu_dims(cfg, v, true);
+    v71_gelu_erff_bwd_bf16_g4_kernel<<<g, b, 0U, s>>>(cfg, v);
 }
 
 }  // namespace hydra3::v71::kernels

@@ -332,16 +332,21 @@ V71TrainWorkspace::V71TrainWorkspace(
         struct BlkBfOffs {
             std::size_t ln_a = 0U, agat = 0U, ln_f = 0U, ff_act = 0U;
             std::size_t qgkv = 0U, qn = 0U, kn = 0U, araw = 0U, aout = 0U, ff_pre = 0U, ff_out = 0U;
+            std::size_t x_ai = 0U, x_fi = 0U;
         };
 
         std::size_t o_dy_alt = 0U, o_vbf = 0U, o_dybf = 0U;
-        std::size_t o_arc = 0U, o_dff_bf = 0U, o_dx1_bf = 0U;
+        std::size_t o_arc = 0U, o_arc_alt = 0U, o_enc_pre_bf = 0U;
+        std::size_t o_dx0_bf = 0U, o_dff_bf = 0U, o_dx1_bf = 0U;
         std::vector<BlkBfOffs> bbf_offs;
         if (is_g4) {
             o_dy_alt = bp.reserve<__nv_bfloat16>(need_a, 64U);
             o_vbf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
             o_dybf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
             o_arc = bp.reserve<__nv_bfloat16>(q_ar * bt, 64U);
+            o_arc_alt = bp.reserve<__nv_bfloat16>(q_ar * bt, 64U);
+            o_enc_pre_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+            o_dx0_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
             o_dff_bf = bp.reserve<__nv_bfloat16>(bt * f, 64U);
             o_dx1_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
             bbf_offs.resize(d);
@@ -358,6 +363,8 @@ V71TrainWorkspace::V71TrainWorkspace(
                 bfo.aout = bp.reserve<__nv_bfloat16>(bt * w, 64U);
                 bfo.ff_pre = bp.reserve<__nv_bfloat16>(bt * f, 64U);
                 bfo.ff_out = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.x_ai = bp.reserve<__nv_bfloat16>(bt * w, 64U);
+                bfo.x_fi = bp.reserve<__nv_bfloat16>(bt * w, 64U);
             }
         }
         bf16_arena.allocate(bp.total_bytes(256U));
@@ -368,6 +375,9 @@ V71TrainWorkspace::V71TrainWorkspace(
             v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);
             dy_sub_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_dybf);
             ar_coeff_bf16 = bf16_arena.at<__nv_bfloat16>(o_arc);
+            ar_coeff_bf16_alt = bf16_arena.at<__nv_bfloat16>(o_arc_alt);
+            enc_pre_final_bf16 = bf16_arena.at<__nv_bfloat16>(o_enc_pre_bf);
+            dx_tmp0_bf16 = bf16_arena.at<__nv_bfloat16>(o_dx0_bf);
             dff_tmp_bf16 = bf16_arena.at<__nv_bfloat16>(o_dff_bf);
             dx_tmp1_bf16 = bf16_arena.at<__nv_bfloat16>(o_dx1_bf);
             for (std::size_t l = 0U; l < d; ++l) {
@@ -384,6 +394,8 @@ V71TrainWorkspace::V71TrainWorkspace(
                 ba.attn_out_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.aout);
                 ba.ff_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_pre);
                 ba.ff_out_pre_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.ff_out);
+                ba.x_attn_in_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.x_ai);
+                ba.x_ff_in_bf16 = bf16_arena.at<__nv_bfloat16>(bfo.x_fi);
             }
         }
     } else {
@@ -393,7 +405,7 @@ V71TrainWorkspace::V71TrainWorkspace(
 }
 
 void V71PolicyTrainer::release_aux_resources() noexcept {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (ev_dw_free_[i] != nullptr) {
             (void)cudaEventDestroy(ev_dw_free_[i]);
             ev_dw_free_[i] = nullptr;
@@ -430,7 +442,7 @@ V71PolicyTrainer::V71PolicyTrainer(std::size_t cublas_ws_bytes, bool allow_inpla
             cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
             "V71PolicyTrainer create aux_stream"
         );
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             cuda_check(
                 cudaEventCreateWithFlags(&ev_dy_ready_[i], cudaEventDisableTiming),
                 "V71PolicyTrainer create ev_dy_ready"

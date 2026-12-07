@@ -113,6 +113,9 @@ void V71PolicyTrainer::forward(
     const int Q_ar = cfg.attnres_queries();
     const bool g4_w3 = g4_bf16 && ((W % 8) == 0) && ((F % 8) == 0) && (ws.v_bank_bf16 != nullptr) &&
         !ws.blocks.empty() && (ws.blocks[0].ln_attn_bf16 != nullptr);
+    const bool g4_w5 = g4_w3 && (HD == 64) && (ws.enc_pre_final_bf16 != nullptr) &&
+        (ws.dx_tmp0_bf16 != nullptr) && (ws.blocks[0].x_attn_in_bf16 != nullptr) &&
+        (ws.blocks[0].x_ff_in_bf16 != nullptr) && (ws.blocks[0].qgkv_bf16 != nullptr);
     const auto w_sz = static_cast<std::size_t>(W);
     const std::size_t bt_w = static_cast<std::size_t>(BT) * w_sz;
     const std::size_t bt_q = static_cast<std::size_t>(BT) * static_cast<std::size_t>(Q_ar);
@@ -232,7 +235,8 @@ void V71PolicyTrainer::forward(
     const float* ar_q = pw(ids.attnres_q);
     auto attnres_rms = [&](int s_idx,
                            int g_id,
-                           float* x_in_out,
+                           float* x_in_f32,
+                           __nv_bfloat16* x_in_bf16,
                            float* ln_f32,
                            __nv_bfloat16* ln_bf16,
                            float* ln_rstd,
@@ -241,25 +245,27 @@ void V71PolicyTrainer::forward(
         const kernels::SublayerAttnResConfig ac{BT, W, s_idx + 1, Q_ar, cfg.rms_eps};
         float *ab = ws.alpha_bank + su * bt_q, *rb = ws.rstd_bank + su * bt_q;
         if (g4_w3) {
+            const bool bf_x = g4_w5 && (x_in_bf16 != nullptr);
             const kernels::AttnResRmsNormBf16G4FwdViews v{
                 ws.v_bank_bf16,
                 ar_q + su * w_sz,
                 pw(g_id),
-                x_in_out,
+                bf_x ? nullptr : x_in_f32,
                 is_final ? ln_f32 : nullptr,
                 is_final ? nullptr : ln_bf16,
                 ln_rstd,
                 ab,
-                rb
+                rb,
+                bf_x ? x_in_bf16 : nullptr
             };
             kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
         } else {
             kernels::launch_v71_sublayer_attnres_fwd(
                 ac,
-                {ws.v_bank, ar_q + su * w_sz, x_in_out, ab, rb},
+                {ws.v_bank, ar_q + su * w_sz, x_in_f32, ab, rb},
                 stream
             );
-            rms_impl(!is_final, BT, x_in_out, g_id, ln_f32, ln_rstd);
+            rms_impl(!is_final, BT, x_in_f32, g_id, ln_f32, ln_rstd);
         }
     };
     auto post_norm =
@@ -296,6 +302,7 @@ void V71PolicyTrainer::forward(
             s_attn,
             b_ids.norm_attn,
             ba.x_attn_in,
+            ba.x_attn_in_bf16,
             ba.ln_attn,
             ba.ln_attn_bf16,
             ba.ln_attn_rstd,
@@ -399,7 +406,16 @@ void V71PolicyTrainer::forward(
         }
 
         // FFN sublayer
-        attnres_rms(s_ff, b_ids.norm_ff, ba.x_ff_in, ba.ln_ff, ba.ln_ff_bf16, ba.ln_ff_rstd, false);
+        attnres_rms(
+            s_ff,
+            b_ids.norm_ff,
+            ba.x_ff_in,
+            ba.x_ff_in_bf16,
+            ba.ln_ff,
+            ba.ln_ff_bf16,
+            ba.ln_ff_rstd,
+            false
+        );
         if (g4_w4) {
             lin_pre_bf16_out(BT, F, W, ba.ln_ff_bf16, b_ids.ff0_w, ba.ff_pre_bf16);
             const kernels::GeluBf16G4Views gv{
@@ -440,6 +456,7 @@ void V71PolicyTrainer::forward(
         cfg.sublayer_count(),
         ids.final_norm,
         ws.enc_pre_final,
+        ws.enc_pre_final_bf16,
         ws.enc_final,
         nullptr,
         ws.enc_final_rstd,

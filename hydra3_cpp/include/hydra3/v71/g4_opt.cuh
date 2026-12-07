@@ -88,6 +88,9 @@ struct RmsNormBf16G4BwdViews {
     __nv_bfloat16* dx_bf16 = nullptr;  // optional fused BF16 cast of dx
     float* dgamma = nullptr;
     float* dot_dx_x_out = nullptr;
+    // Wave 5 optional BF16 inputs (halves HBM bandwidth on G4):
+    const __nv_bfloat16* x_bf16_in = nullptr;
+    const __nv_bfloat16* dy_bf16_in = nullptr;
 };
 
 struct GeluBf16G4Views {
@@ -141,6 +144,7 @@ struct AttnResRmsNormBf16G4FwdViews {
     float* ln_rstd_out = nullptr;  // optional [rows]
     float* alpha_out = nullptr;  // optional [rows, total_queries]
     float* rstd_out = nullptr;  // optional [rows, total_queries]
+    __nv_bfloat16* x_in_bf16_out = nullptr;  // Wave 5 optional BF16 x_in cache (halves write BW)
 };
 
 struct AttnResPullPostNormBf16G4BwdViews {

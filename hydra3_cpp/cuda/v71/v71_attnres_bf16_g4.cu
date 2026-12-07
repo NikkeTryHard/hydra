@@ -11,14 +11,16 @@
 #include "hydra3/v71/g4_opt.cuh"
 
 namespace hydra3::v71::kernels {
-
 namespace {
-
 using namespace detail;
 
 constexpr int kFastWidth = 512, kMaxSources = 32, kMaxFallbackDqFloats = 10240,
               kFallbackScratchFloats = 4 * 3 * kMaxSources;
 constexpr std::size_t kDefaultMaxSmemBytes = 49152U;
+
+struct U4x2 {
+    uint4 v[2];
+};
 
 [[nodiscard]] constexpr __host__ __device__ std::size_t uz(int x) noexcept {
     return static_cast<std::size_t>(x);
@@ -37,54 +39,52 @@ __device__ __forceinline__ std::size_t bank_off(int k, int r, int rows, int w) {
     return (uz(k) * uz(rows) + uz(r)) * uz(w);
 }
 
-template <typename T>
-__device__ __forceinline__ T* bptr(T* p, int k, int r, int rows, int w) {
-    return p + bank_off(k, r, rows, w);
-}
-
-__device__ __forceinline__ float4 unpack_bf16x4(uint2 raw) {
-    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+__device__ __forceinline__ float4 u4_f4(const U4x2& r, int j) {
+    const uint4 u = r.v[j >> 1];
+    const unsigned a = ((j & 1) != 0) ? u.z : u.x, b = ((j & 1) != 0) ? u.w : u.y;
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a)),
+                 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
-__device__ __forceinline__ void load_bf16_raw(const void* ptr, int lane, int w4, uint2 dst[4]) {
-    const auto* p = reinterpret_cast<const uint2*>(ptr);
+// Predicated 128-bit cache-streaming (.cs) load; safe under speculative scheduling.
+template <bool kStream>
+__device__ __forceinline__ U4x2 ld_u4(const void* ptr, int lane, int w8, bool on = true) {
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    U4x2 out;
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int i8 = lane + g * 32;
+        const bool ok = on && (i8 < w8);
+        if constexpr (kStream) {
+            out.v[g] = {0U, 0U, 0U, 0U};
+            asm("{\n\t.reg .pred p;\n\tsetp.ne.s32 p, %5, 0;\n\t"
+                "@p ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n\t}"
+                : "+r"(out.v[g].x), "+r"(out.v[g].y), "+r"(out.v[g].z), "+r"(out.v[g].w)
+                : "l"(p + i8), "r"(ok ? 1 : 0));
+        } else {
+            out.v[g] = ok ? p[i8] : make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+    return out;
+}
+
+template <bool kStream>
+__device__ __forceinline__ void ld_bf16_f4(const void* ptr, int lane, int w8, float4 dst[4]) {
+    const U4x2 r = ld_u4<kStream>(ptr, lane, w8);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        dst[j] = (lane + j * 32 < w4) ? p[lane + j * 32] : make_uint2(0U, 0U);
+        dst[j] = u4_f4(r, j);
     }
 }
 
-__device__ __forceinline__ void load_bf16_quad(const void* ptr, int lane, int w4, float4 dst[4]) {
-    const auto* p = reinterpret_cast<const uint2*>(ptr);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        dst[j] = unpack_bf16x4((lane + j * 32 < w4) ? p[lane + j * 32] : make_uint2(0U, 0U));
-    }
-}
-
-__device__ __forceinline__ void load_f4_quad(const float* ptr, int lane, int w4, float4 dst[4]) {
+__device__ __forceinline__ void ld_f4_u8(const float* ptr, int lane, int w8, float4 dst[4]) {
     const auto* p = reinterpret_cast<const float4*>(ptr);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        dst[j] = (p != nullptr) ? load_f4(p, lane + j * 32, w4) : f4_zero();
+        const int i8 = lane + (j >> 1) * 32;
+        dst[j] = (p != nullptr && i8 < w8) ? p[(i8 << 1) | (j & 1)] : f4_zero();
     }
-}
-
-struct RowOut4 {
-    float* f32;
-    float4* f4;
-    __nv_bfloat16* bf;
-    uint2* b4;
-};
-
-__device__ __forceinline__ RowOut4 make_out4(float* f, __nv_bfloat16* b, std::size_t off) {
-    float* fr = row_ptr(f, off);
-    __nv_bfloat16* br = row_ptr(b, off);
-    auto* f4 = is_al(fr, 15U) ? reinterpret_cast<float4*>(fr) : nullptr;
-    auto* b4 = is_al(br, 7U) ? reinterpret_cast<uint2*>(br) : nullptr;
-    return {fr, f4, br, b4};
 }
 
 __device__ __forceinline__ void store_pair(float* f32, __nv_bfloat16* bf, int col, float v) {
@@ -96,39 +96,38 @@ __device__ __forceinline__ void store_pair(float* f32, __nv_bfloat16* bf, int co
     }
 }
 
-__device__ __forceinline__ unsigned pack_bf2(float a, float b) {
-    const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(a, b));
-    return *reinterpret_cast<const unsigned*>(&h);
+__device__ __forceinline__ uint2 pack_bf4(float4 v) {
+    const __nv_bfloat162 a = __float22bfloat162_rn({v.x, v.y});
+    const __nv_bfloat162 b = __float22bfloat162_rn({v.z, v.w});
+    return {*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b)};
 }
 
-__device__ __forceinline__ void store_out4(const RowOut4& o, int i, float4 v) {
-    if (o.f4 != nullptr) {
-        o.f4[i] = v;
-    } else if (o.f32 != nullptr) {
-        float* p = o.f32 + (i << 2);
-        p[0] = v.x;
-        p[1] = v.y;
-        p[2] = v.z;
-        p[3] = v.w;
+__device__ __forceinline__ void st_s4(float* f, __nv_bfloat16* b, int o, float4 v) {
+    store_pair(f, b, o, v.x);
+    store_pair(f, b, o + 1, v.y);
+    store_pair(f, b, o + 2, v.z);
+    store_pair(f, b, o + 3, v.w);
+}
+
+__device__ __forceinline__ void st_out8(float* f, __nv_bfloat16* b, int i8, float4 v0, float4 v1) {
+    const int i4 = i8 * 2, c0 = i8 << 3;
+    if (f != nullptr && is_al(f, 15U)) {
+        reinterpret_cast<float4*>(f)[i4] = v0;
+        reinterpret_cast<float4*>(f)[i4 + 1] = v1;
+    } else if (f != nullptr) {
+        st_s4(f, nullptr, c0, v0);
+        st_s4(f, nullptr, c0 + 4, v1);
     }
-    if (o.b4 != nullptr) {
-        o.b4[i] = make_uint2(pack_bf2(v.x, v.y), pack_bf2(v.z, v.w));
-    } else if (o.bf != nullptr) {
-        __nv_bfloat16* p = o.bf + (i << 2);
-        p[0] = __float2bfloat16_rn(v.x);
-        p[1] = __float2bfloat16_rn(v.y);
-        p[2] = __float2bfloat16_rn(v.z);
-        p[3] = __float2bfloat16_rn(v.w);
+    if (b != nullptr && is_al(b, 15U)) {
+        const uint2 lo = pack_bf4(v0), hi = pack_bf4(v1);
+        reinterpret_cast<uint4*>(b)[i8] = {lo.x, lo.y, hi.x, hi.y};
+    } else if (b != nullptr && is_al(b, 7U)) {
+        reinterpret_cast<uint2*>(b)[i4] = pack_bf4(v0);
+        reinterpret_cast<uint2*>(b)[i4 + 1] = pack_bf4(v1);
+    } else if (b != nullptr) {
+        st_s4(nullptr, b, c0, v0);
+        st_s4(nullptr, b, c0 + 4, v1);
     }
-}
-
-__device__ __forceinline__ float dot4_quad(const float4 a[4], const float4 b[4]) {
-    return dot4_f32(a[0], b[0]) + dot4_f32(a[1], b[1]) + dot4_f32(a[2], b[2]) +
-        dot4_f32(a[3], b[3]);
-}
-
-__device__ __forceinline__ float f4_gx_dot(float4 d, float4 g, float4 x) {
-    return fmaf(d.x * g.x, x.x, fmaf(d.y * g.y, x.y, fmaf(d.z * g.z, x.z, (d.w * g.w) * x.w)));
 }
 
 __device__ __forceinline__ float4 f4_mul3(float4 x, float s, float4 g) {
@@ -141,66 +140,76 @@ __device__ __forceinline__ float4 f4_post_dx(float4 d, float4 g, float4 x, float
     return make_float4(x0, x1, x2, x3);
 }
 
-__device__ __forceinline__ float cached_or(const float* sm, const float* gm, int c, float def) {
-    return (c < kFastWidth) ? sm[c] : ((gm != nullptr) ? gm[c] : def);
-}
-
 // Fused 1-Pass Online-Softmax BF16 FlashAttnRes + RMSNorm Forward (FP32 accumulation).
-__global__ __launch_bounds__(128, 4) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel(
+__global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel(
     SublayerAttnResConfig cfg,
     AttnResRmsNormBf16G4FwdViews v
 ) {
     alignas(16) __shared__ float s_q[kFastWidth], s_g[kFastWidth];
     __shared__ float s_score[4][kMaxSources], s_rstd[4][kMaxSources], s_wgt[4][kMaxSources];
-    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
-    const int cache_w = (cfg.width < kFastWidth) ? cfg.width : kFastWidth;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31,
+              row = static_cast<int>(blockIdx.x) * 4 + warp, r = cfg.rows, w = cfg.width,
+              cache_w = (w < kFastWidth) ? w : kFastWidth;
     for (int col = tid; col < cache_w; col += 128) {
         s_q[col] = (v.query != nullptr) ? v.query[col] : 0.0F;
         s_g[col] = (v.norm_gamma != nullptr) ? v.norm_gamma[col] : 1.0F;
     }
     __syncthreads();
-    if (row >= cfg.rows) {
+    if (row >= r) {
         return;
     }
-    const std::size_t row_off = uz(row) * uz(cfg.width);
-    const float wf = static_cast<float>(cfg.width), inv_w = 1.0F / wf, inv_sqrt_w = rsqrtf(wf);
+    const std::size_t row_off = uz(row) * uz(w);
+    const float wf = static_cast<float>(w), inv_w = 1.0F / wf, inv_sqrt_w = rsqrtf(wf);
+    const bool emit_x = (v.x_in_f32_out != nullptr) || (v.x_in_bf16_out != nullptr);
     const bool emit_ln = (v.ln_f32_out != nullptr) || (v.ln_bf16_out != nullptr),
                need_ln = emit_ln || (v.ln_rstd_out != nullptr);
     float m_run = -INFINITY, l_run = 0.0F;
-
-    if ((cfg.width <= kFastWidth) && ((cfg.width & 3) == 0) && is_al(v.v_bank_bf16, 7U)) {
-        const int w4 = cfg.width >> 2;
+    if ((w <= kFastWidth) && ((w & 7) == 0) && is_al(v.v_bank_bf16, 15U)) {
+        const int w8 = w >> 3;
+        const auto* vbp = v.v_bank_bf16;
         float4 q[4], a[4] = {f4_zero(), f4_zero(), f4_zero(), f4_zero()};
-        load_f4_quad(s_q, lane, w4, q);
+        ld_f4_u8(s_q, lane, w8, q);
+        U4x2 vr = ld_u4<true>(vbp + bank_off(0, row, r, w), lane, w8);
         for (int k = 0; k < cfg.num_sources; ++k) {
-            float4 vv[4];
-            load_bf16_quad(v.v_bank_bf16 + bank_off(k, row, cfg.rows, cfg.width), lane, w4, vv);
-            const float rstd_k = rsqrtf(warp_sum_f32(dot4_quad(vv, vv)) * inv_w + cfg.rms_eps);
-            const float score_k = (warp_sum_f32(dot4_quad(q, vv)) * rstd_k) * inv_sqrt_w;
+            const bool hn = (k + 1 < cfg.num_sources);
+            const U4x2 vn = ld_u4<true>(vbp + bank_off(hn ? k + 1 : k, row, r, w), lane, w8, hn);
+            float sq_k = 0.0F, qd_k = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 vj = u4_f4(vr, j);
+                sq_k += dot4_f32(vj, vj);
+                qd_k += dot4_f32(q[j], vj);
+            }
+            const float rstd_k = rsqrtf(warp_sum_f32(sq_k) * inv_w + cfg.rms_eps),
+                        score_k = (warp_sum_f32(qd_k) * rstd_k) * inv_sqrt_w;
             if (lane == 0) {
                 s_rstd[warp][k] = rstd_k;
                 s_score[warp][k] = score_k;
             }
             const float m_new = (k == 0) ? score_k : fmaxf(m_run, score_k),
                         rescale = (k == 0) ? 0.0F : expf(m_run - m_new),
-                        p_k = expf(score_k - m_new);
+                        p_k = (k == 0) ? 1.0F : expf(score_k - m_new);
             l_run = l_run * rescale + p_k;
             m_run = m_new;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                a[j] = (k == 0) ? vv[j] : f4_fma_s(p_k, vv[j], f4_scale(a[j], rescale));
+                const float4 vj = u4_f4(vr, j);
+                a[j] = (k == 0) ? vj : f4_fma_s(p_k, vj, f4_scale(a[j], rescale));
             }
+            vr = vn;
         }
         const float inv_l = 1.0F / l_run;
-        const RowOut4 xo = make_out4(v.x_in_f32_out, nullptr, row_off);
+        float* xr = row_ptr(v.x_in_f32_out, row_off);
+        auto* xbr = row_ptr(v.x_in_bf16_out, row_off);
         float sq_x = 0.0F;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int g = 0; g < 2; ++g) {
+            const int j = g * 2, i8 = lane + g * 32;
             a[j] = f4_scale(a[j], inv_l);
-            sq_x += dot4_f32(a[j], a[j]);
-            if (v.x_in_f32_out != nullptr && lane + j * 32 < w4) {
-                store_out4(xo, lane + j * 32, a[j]);
+            a[j + 1] = f4_scale(a[j + 1], inv_l);
+            sq_x += dot4_f32(a[j], a[j]) + dot4_f32(a[j + 1], a[j + 1]);
+            if (emit_x && i8 < w8) {
+                st_out8(xr, xbr, i8, a[j], a[j + 1]);
             }
         }
         const float ln_rs = need_ln ? rsqrtf(warp_sum_f32(sq_x) * inv_w + cfg.rms_eps) : 0.0F;
@@ -209,25 +218,30 @@ __global__ __launch_bounds__(128, 4) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
         }
         if (emit_ln) {
             const auto* sg4 = reinterpret_cast<const float4*>(s_g);
-            const RowOut4 lo = make_out4(v.ln_f32_out, v.ln_bf16_out, row_off);
+            float* lr = row_ptr(v.ln_f32_out, row_off);
+            auto* lbr = row_ptr(v.ln_bf16_out, row_off);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (lane + j * 32 < w4) {
-                    store_out4(lo, lane + j * 32, f4_mul3(a[j], ln_rs, sg4[lane + j * 32]));
+            for (int g = 0; g < 2; ++g) {
+                const int j = g * 2, i8 = lane + g * 32;
+                if (i8 < w8) {
+                    const float4 y0 = f4_mul3(a[j], ln_rs, sg4[i8 * 2]),
+                                 y1 = f4_mul3(a[j + 1], ln_rs, sg4[i8 * 2 + 1]);
+                    st_out8(lr, lbr, i8, y0, y1);
                 }
             }
         }
     } else {
+        const float *qp = v.query, *gp = v.norm_gamma;
         for (int k = 0; k < cfg.num_sources; ++k) {
-            const __nv_bfloat16* v_k = v.v_bank_bf16 + bank_off(k, row, cfg.rows, cfg.width);
+            const __nv_bfloat16* v_k = v.v_bank_bf16 + bank_off(k, row, r, w);
             float sq_sum = 0.0F, qdot = 0.0F;
-            for (int col = lane; col < cfg.width; col += 32) {
-                const float vk = __bfloat162float(v_k[col]);
+            for (int col = lane; col < w; col += 32) {
+                const float vk = __bfloat162float(__ldcs(v_k + col));
                 sq_sum = fmaf(vk, vk, sq_sum);
-                qdot = fmaf(cached_or(s_q, v.query, col, 0.0F), vk, qdot);
+                qdot = fmaf((col < kFastWidth) ? s_q[col] : (qp ? qp[col] : 0.0F), vk, qdot);
             }
-            const float rstd_k = rsqrtf(warp_sum_f32(sq_sum) * inv_w + cfg.rms_eps);
-            const float score_k = (warp_sum_f32(qdot) * rstd_k) * inv_sqrt_w;
+            const float rstd_k = rsqrtf(warp_sum_f32(sq_sum) * inv_w + cfg.rms_eps),
+                        score_k = (warp_sum_f32(qdot) * rstd_k) * inv_sqrt_w;
             if (lane == 0) {
                 s_rstd[warp][k] = rstd_k;
                 s_score[warp][k] = score_k;
@@ -241,46 +255,41 @@ __global__ __launch_bounds__(128, 4) void v71_attnres_rmsnorm_fwd_bf16_g4_kernel
             s_wgt[warp][lane] = expf(s_score[warp][lane] - m_run) / l_run;
         }
         __syncwarp();
-        float* xr = row_ptr(v.x_in_f32_out, row_off);
+        float *xr = row_ptr(v.x_in_f32_out, row_off), *lr = row_ptr(v.ln_f32_out, row_off);
+        auto *xbr = row_ptr(v.x_in_bf16_out, row_off), *lbr = row_ptr(v.ln_bf16_out, row_off);
         auto mix = [&](int col) {
             float acc = 0.0F;
             for (int k = 0; k < cfg.num_sources; ++k) {
-                const auto* vk = v.v_bank_bf16 + bank_off(k, row, cfg.rows, cfg.width);
-                acc = fmaf(s_wgt[warp][k], __bfloat162float(vk[col]), acc);
+                const auto* vk = v.v_bank_bf16 + bank_off(k, row, r, w);
+                acc = fmaf(s_wgt[warp][k], __bfloat162float(__ldcs(vk + col)), acc);
             }
             return acc;
         };
         float sq_x = 0.0F;
-        for (int col = lane; (xr != nullptr || need_ln) && col < cfg.width; col += 32) {
+        for (int col = lane; (emit_x || need_ln) && col < w; col += 32) {
             const float xv = mix(col);
-            if (xr != nullptr) {
-                xr[col] = xv;
-            }
+            store_pair(xr, xbr, col, xv);
             sq_x = fmaf(xv, xv, sq_x);
         }
         const float ln_rs = need_ln ? rsqrtf(warp_sum_f32(sq_x) * inv_w + cfg.rms_eps) : 0.0F;
         if (need_ln && lane == 0 && v.ln_rstd_out != nullptr) {
             v.ln_rstd_out[row] = ln_rs;
         }
-        float* lr = row_ptr(v.ln_f32_out, row_off);
-        __nv_bfloat16* lbr = row_ptr(v.ln_bf16_out, row_off);
-        for (int col = lane; emit_ln && col < cfg.width; col += 32) {
-            const float xv = (xr != nullptr) ? xr[col] : mix(col);
-            store_pair(lr, lbr, col, xv * ln_rs * cached_or(s_g, v.norm_gamma, col, 1.0F));
+        for (int col = lane; emit_ln && col < w; col += 32) {
+            const float gv = (col < kFastWidth) ? s_g[col] : (gp ? gp[col] : 1.0F);
+            store_pair(lr, lbr, col, ((xr != nullptr) ? xr[col] : mix(col)) * ln_rs * gv);
         }
     }
-    if (v.alpha_out != nullptr || v.rstd_out != nullptr) {
-        __syncwarp();
-        const float inv_l = 1.0F / l_run;
-        const std::size_t a_off = uz(row) *
-            uz((cfg.total_queries > cfg.num_sources) ? cfg.total_queries : cfg.num_sources);
-        for (int k = lane; k < cfg.num_sources; k += 32) {
-            if (v.alpha_out != nullptr) {
-                v.alpha_out[a_off + uz(k)] = expf(s_score[warp][k] - m_run) * inv_l;
-            }
-            if (v.rstd_out != nullptr) {
-                v.rstd_out[a_off + uz(k)] = s_rstd[warp][k];
-            }
+    __syncwarp();
+    const float inv_l = 1.0F / l_run;
+    const std::size_t a_off = uz(row) * uz(max(cfg.total_queries, cfg.num_sources));
+    const bool wa = (v.alpha_out != nullptr), wr = (v.rstd_out != nullptr);
+    for (int k = lane; (wa || wr) && k < cfg.num_sources; k += 32) {
+        if (wa) {
+            v.alpha_out[a_off + uz(k)] = expf(s_score[warp][k] - m_run) * inv_l;
+        }
+        if (wr) {
+            v.rstd_out[a_off + uz(k)] = s_rstd[warp][k];
         }
     }
 }
@@ -296,14 +305,12 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
 ) {
     extern __shared__ float s_dq[];
     __shared__ float s_dg[kFastWidth];
-    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-    const int r = cfg.rows, w = cfg.width, src_k = v.src_index, q_start = (src_k > 0) ? src_k : 1;
-    const int n_cons = total_q - src_k, dg_w = (w < kFastWidth) ? w : kFastWidth;
-    const bool do_dq = !kWriteCoeff && (v.dq_bank != nullptr), do_dq_smem = do_dq && (smem_w > 0);
-    const bool do_dg = (v.dgamma_post != nullptr),
-               emit_dx = (v.dx_f32_out != nullptr) || (v.dx_bf16_out != nullptr),
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31, r = cfg.rows,
+              w = cfg.width, src_k = v.src_index, q_start = (src_k > 0) ? src_k : 1,
+              n_cons = total_q - src_k, dg_w = (w < kFastWidth) ? w : kFastWidth;
+    const bool do_dq = !kWriteCoeff && (v.dq_bank != nullptr), do_dq_smem = do_dq && (smem_w > 0),
+               do_dg = (v.dgamma_post != nullptr), emit_dx = v.dx_f32_out || v.dx_bf16_out,
                need_post = do_dg || emit_dx;
-
     for (int i = tid; !kWriteCoeff && do_dq_smem && i < n_cons * smem_w; i += 128) {
         s_dq[i] = 0.0F;
     }
@@ -313,92 +320,105 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
     if (do_dq_smem || do_dg) {
         __syncthreads();
     }
-
     const std::size_t w_sz = uz(w);
     const float wf = static_cast<float>(w), inv_w = 1.0F / wf, inv_sqrt_w = rsqrtf(wf);
     const int row0 = static_cast<int>(blockIdx.x) * 4 + warp,
               row_stride = static_cast<int>(gridDim.x) * 4;
-
     if constexpr (kFast4) {
-        const int w4 = w >> 2;
+        const int w8 = w >> 3, w4 = w >> 2;
         for (int row = row0; row < r; row += row_stride) {
             const std::size_t row_off = uz(row) * w_sz;
             float4 dv[4] = {f4_zero(), f4_zero(), f4_zero(), f4_zero()};
             if (src_k == 0) {
-                load_bf16_quad(v.dy_bank_bf16 + row_off, lane, w4, dv);
+                ld_bf16_f4<true>(v.dy_bank_bf16 + row_off, lane, w8, dv);
             }
             if (q_start < total_q) {
-                uint2 vk_r[4];
-                load_bf16_raw(bptr(v.v_bank_bf16, src_k, row, r, w), lane, w4, vk_r);
+                const U4x2 vk = ld_u4<false>(v.v_bank_bf16 + bank_off(src_k, row, r, w), lane, w8);
+                const auto* dy0 = v.dy_bank_bf16 + bank_off(q_start, row, r, w);
+                U4x2 d0 = kWriteCoeff ? ld_u4<true>(dy0, lane, w8) : U4x2{};
                 for (int q = q_start; q < total_q; ++q) {
-                    uint2 d_r[4];
-                    load_bf16_raw(bptr(v.dy_bank_bf16, q, row, r, w), lane, w4, d_r);
+                    const bool hn = (q + 1 < total_q);
+                    const int qn = kWriteCoeff ? (hn ? (q + 1) : q) : q;
+                    const auto* dqp = v.dy_bank_bf16 + bank_off(qn, row, r, w);
+                    const U4x2 d1 = kWriteCoeff ? ld_u4<true>(dqp, lane, w8, hn) : U4x2{};
+                    d0 = kWriteCoeff ? d0 : ld_u4<true>(dqp, lane, w8);
                     const auto* qp4 =
                         reinterpret_cast<const float4*>(row_ptr(v.queries, uz(q) * w_sz));
                     float da_loc = 0.0F, qv_loc = 0.0F;
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float4 vkj = unpack_bf16x4(vk_r[j]);
-                        const float4 qqj =
-                            (qp4 != nullptr) ? load_f4(qp4, lane + j * 32, w4) : f4_zero();
-                        da_loc += dot4_f32(unpack_bf16x4(d_r[j]), vkj);
-                        qv_loc += dot4_f32(qqj, vkj);
+                    for (int g = 0; g < 2; ++g) {
+                        const int j = g * 2, i8 = lane + g * 32;
+                        const float4 v0 = u4_f4(vk, j), v1 = u4_f4(vk, j + 1);
+                        if (qp4 != nullptr && i8 < w8) {
+                            qv_loc += dot4_f32(qp4[i8 * 2], v0) + dot4_f32(qp4[i8 * 2 + 1], v1);
+                        }
+                        da_loc += dot4_f32(u4_f4(d0, j), v0) + dot4_f32(u4_f4(d0, j + 1), v1);
                     }
                     const float da_k = warp_sum_f32(da_loc), qv_k = warp_sum_f32(qv_loc);
                     const std::size_t ab_idx = bank_off(q, row, r, total_q) + uz(src_k);
-                    const float a_qk = v.alpha_bank[ab_idx], r_qk = v.rstd_bank[ab_idx];
-                    const float mda = v.mean_da_bank[bank_off(q, row, r, 1)];
-                    const float coeff = a_qk * (da_k - mda) * inv_sqrt_w * r_qk;
-                    const float srw = qv_k * r_qk * r_qk * inv_w;
-                    if constexpr (kWriteCoeff) {
-                        if (lane == 0) {
-                            v.coeff_bf16_out[uz(q - q_start) * uz(r) + uz(row)] =
-                                __float2bfloat16_rn(coeff);
-                        }
+                    const float a_qk = __ldg(v.alpha_bank + ab_idx),
+                                r_qk = __ldg(v.rstd_bank + ab_idx);
+                    const float mda = __ldg(v.mean_da_bank + bank_off(q, row, r, 1));
+                    const float coeff = a_qk * (da_k - mda) * inv_sqrt_w * r_qk,
+                                srw = qv_k * r_qk * r_qk * inv_w;
+                    if (kWriteCoeff && lane == 0) {
+                        auto* co = v.coeff_bf16_out;
+                        co[uz(q - q_start) * uz(r) + uz(row)] = __float2bfloat16_rn(coeff);
                     }
                     float* s_row = kWriteCoeff ? nullptr : (s_dq + uz(q - src_k) * uz(smem_w));
                     float* g_row = kWriteCoeff ? nullptr : row_ptr(v.dq_bank, uz(q) * w_sz);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float4 vkj = unpack_bf16x4(vk_r[j]), dj = unpack_bf16x4(d_r[j]);
-                        const float4 qqj =
-                            (qp4 != nullptr) ? load_f4(qp4, lane + j * 32, w4) : f4_zero();
-                        dv[j] = f4_attnres_dv(dv[j], a_qk, dj, coeff, qqj, srw, vkj);
-                        if constexpr (!kWriteCoeff) {
-                            if (do_dq_smem && coeff != 0.0F) {
-                                flush_dq4(s_row, g_row, lane + j * 32, w4, smem_w, coeff, vkj);
-                            }
+                    for (int g = 0; g < 2; ++g) {
+                        const int j = g * 2, j1 = j + 1, i8 = lane + g * 32, i4 = i8 * 2;
+                        const bool hq = (qp4 != nullptr) && (i8 < w8);
+                        const float4 v0 = u4_f4(vk, j), v1 = u4_f4(vk, j1);
+                        const float4 q0 = hq ? qp4[i4] : f4_zero(),
+                                     q1 = hq ? qp4[i4 + 1] : f4_zero();
+                        dv[j] = f4_attnres_dv(dv[j], a_qk, u4_f4(d0, j), coeff, q0, srw, v0);
+                        dv[j1] = f4_attnres_dv(dv[j1], a_qk, u4_f4(d0, j1), coeff, q1, srw, v1);
+                        if (!kWriteCoeff && do_dq_smem && coeff != 0.0F) {
+                            flush_dq4(s_row, g_row, i4, w4, smem_w, coeff, v0);
+                            flush_dq4(s_row, g_row, i4 + 1, w4, smem_w, coeff, v1);
                         }
                     }
+                    d0 = kWriteCoeff ? d1 : d0;
                 }
             }
             if (need_post) {
                 float4 x[4];
                 if (v.post_x_bf16_in != nullptr) {
-                    load_bf16_quad(v.post_x_bf16_in + row_off, lane, w4, x);
+                    ld_bf16_f4<false>(v.post_x_bf16_in + row_off, lane, w8, x);
                 } else {
-                    load_f4_quad(v.post_x_in + row_off, lane, w4, x);
+                    ld_f4_u8(v.post_x_in + row_off, lane, w8, x);
                 }
-                const float rs = (v.post_rstd != nullptr)
-                    ? v.post_rstd[row]
-                    : rsqrtf(warp_sum_f32(dot4_quad(x, x)) * inv_w + cfg.rms_eps);
+                const float xx = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) +
+                    dot4_f32(x[2], x[2]) + dot4_f32(x[3], x[3]);
+                const float rs =
+                    v.post_rstd ? v.post_rstd[row] : rsqrtf(warp_sum_f32(xx) * inv_w + cfg.rms_eps);
                 const auto* pg4 = reinterpret_cast<const float4*>(v.post_gamma);
                 float gx = 0.0F;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
+                    const int i4 = ((lane + (j >> 1) * 32) << 1) | (j & 1);
                     if (do_dg) {
-                        flush_f4_smem(s_dg, lane + j * 32, w4, f4_mul3(dv[j], rs, x[j]));
+                        flush_f4_smem(s_dg, i4, w4, f4_mul3(dv[j], rs, x[j]));
                     }
-                    gx += emit_dx ? f4_gx_dot(dv[j], load_g4(pg4, lane + j * 32, w4), x[j]) : 0.0F;
+                    if (emit_dx) {
+                        gx += dot4_f32(f4_mul3(dv[j], 1.0F, load_g4(pg4, i4, w4)), x[j]);
+                    }
                 }
                 if (emit_dx) {
                     const float c = (warp_sum_f32(gx) * inv_w) * rs * rs;
-                    const RowOut4 o = make_out4(v.dx_f32_out, v.dx_bf16_out, row_off);
+                    float* dxf = row_ptr(v.dx_f32_out, row_off);
+                    auto* dxb = row_ptr(v.dx_bf16_out, row_off);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        if (lane + j * 32 < w4) {
-                            const float4 gj = load_g4(pg4, lane + j * 32, w4);
-                            store_out4(o, lane + j * 32, f4_post_dx(dv[j], gj, x[j], rs, c));
+                    for (int g = 0; g < 2; ++g) {
+                        const int j = g * 2, j1 = j + 1, i8 = lane + g * 32, i4 = i8 * 2;
+                        if (i8 < w8) {
+                            const float4 g0 = load_g4(pg4, i4, w4), g1 = load_g4(pg4, i4 + 1, w4);
+                            const float4 o0 = f4_post_dx(dv[j], g0, x[j], rs, c),
+                                         o1 = f4_post_dx(dv[j1], g1, x[j1], rs, c);
+                            st_out8(dxf, dxb, i8, o0, o1);
                         }
                     }
                 }
@@ -408,50 +428,43 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
         float* sa = s_dq + uz(n_cons) * uz(smem_w) + warp * 3 * kMaxSources;
         float *sc = sa + kMaxSources, *ss = sc + kMaxSources;
         const bool has_mda = (v.mean_da_bank != nullptr);
+        const float *ab = v.alpha_bank, *pg = v.post_gamma, *pr = v.post_rstd;
+        float* dg = v.dgamma_post;
+        auto* co = v.coeff_bf16_out;
         for (int row = row0; row < r; row += row_stride) {
             const std::size_t row_off = uz(row) * w_sz;
-            const __nv_bfloat16* v_k = bptr(v.v_bank_bf16, src_k, row, r, w);
-            for (int q = src_k; q < total_q; ++q) {
-                if (q == 0) {
-                    if (lane == 0) {
-                        sa[0] = 1.0F;
-                        sc[0] = ss[0] = 0.0F;
-                    }
-                    continue;
-                }
-                const __nv_bfloat16* dy_q = bptr(v.dy_bank_bf16, q, row, r, w);
+            const __nv_bfloat16* v_k = v.v_bank_bf16 + bank_off(src_k, row, r, w);
+            if (src_k == 0 && lane == 0) {
+                sa[0] = 1.0F;
+                sc[0] = ss[0] = 0.0F;
+            }
+            for (int q = q_start; q < total_q; ++q) {
+                const __nv_bfloat16* dy_q = v.dy_bank_bf16 + bank_off(q, row, r, w);
                 const float* qp = row_ptr(v.queries, uz(q) * w_sz);
                 const std::size_t ab_off = bank_off(q, row, r, total_q);
-                const int j0 = has_mda ? src_k : 0, j1 = has_mda ? src_k : q;
                 float mean_da = 0.0F, da_k = 0.0F, qv_k = 0.0F;
-                for (int j = j0; j <= j1; ++j) {
-                    const auto* v_j = bptr(v.v_bank_bf16, j, row, r, w);
+                for (int j = has_mda ? src_k : 0; j <= (has_mda ? src_k : q); ++j) {
+                    const auto* v_j = v.v_bank_bf16 + bank_off(j, row, r, w);
                     float dot_dy = 0.0F, dot_qv = 0.0F;
                     for (int col = lane; col < w; col += 32) {
                         const float vj = __bfloat162float(v_j[col]);
-                        dot_dy = fmaf(__bfloat162float(dy_q[col]), vj, dot_dy);
+                        dot_dy = fmaf(__bfloat162float(__ldcs(dy_q + col)), vj, dot_dy);
                         dot_qv = (j == src_k && qp != nullptr) ? fmaf(qp[col], vj, dot_qv) : dot_qv;
                     }
-                    dot_dy = warp_sum_f32(dot_dy);
-                    if (j == src_k) {
-                        da_k = dot_dy;
-                        qv_k = warp_sum_f32(dot_qv);
-                    }
-                    if (!has_mda) {
-                        mean_da = fmaf(v.alpha_bank[ab_off + uz(j)], dot_dy, mean_da);
-                    }
+                    const float dy_s = warp_sum_f32(dot_dy), qv_s = warp_sum_f32(dot_qv);
+                    da_k = (j == src_k) ? dy_s : da_k;
+                    qv_k = (j == src_k) ? qv_s : qv_k;
+                    mean_da = has_mda ? mean_da : fmaf(ab[ab_off + uz(j)], dy_s, mean_da);
                 }
                 mean_da = has_mda ? v.mean_da_bank[bank_off(q, row, r, 1)] : mean_da;
                 if (lane == 0) {
-                    const float a_qk = v.alpha_bank[ab_off + uz(src_k)],
-                                r_qk = v.rstd_bank[ab_off + uz(src_k)],
-                                c_qk = a_qk * (da_k - mean_da) * inv_sqrt_w * r_qk;
-                    sa[q] = a_qk;
-                    sc[q] = c_qk;
-                    ss[q] = qv_k * r_qk * r_qk * inv_w;
-                    if (v.coeff_bf16_out != nullptr) {
-                        auto* co = v.coeff_bf16_out;
-                        co[uz(q - q_start) * uz(r) + uz(row)] = __float2bfloat16_rn(c_qk);
+                    const float a = ab[ab_off + uz(src_k)], rk = v.rstd_bank[ab_off + uz(src_k)],
+                                ck = a * (da_k - mean_da) * inv_sqrt_w * rk;
+                    sa[q] = a;
+                    sc[q] = ck;
+                    ss[q] = qv_k * rk * rk * inv_w;
+                    if (co != nullptr) {
+                        co[uz(q - q_start) * uz(r) + uz(row)] = __float2bfloat16_rn(ck);
                     }
                 }
             }
@@ -460,54 +473,52 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
                 const float vk_c = __bfloat162float(v_k[col]);
                 float dv_acc = 0.0F;
                 for (int q = src_k; q < total_q; ++q) {
-                    const auto* dyr = bptr(v.dy_bank_bf16, q, row, r, w);
-                    dv_acc = fmaf(sa[q], __bfloat162float(dyr[col]), dv_acc);
+                    const auto* dyr = v.dy_bank_bf16 + bank_off(q, row, r, w);
+                    dv_acc = fmaf(sa[q], __bfloat162float(__ldcs(dyr + col)), dv_acc);
                     if (q > 0) {
                         const float coeff = sc[q], dqp = coeff * vk_c;
-                        const float qv =
-                            (v.queries != nullptr) ? v.queries[uz(q) * w_sz + uz(col)] : 0.0F;
+                        const std::size_t qoff = uz(q) * w_sz + uz(col);
+                        const float qv = (v.queries != nullptr) ? v.queries[qoff] : 0.0F;
                         dv_acc = fmaf(coeff, qv - ss[q] * vk_c, dv_acc);
                         if (accum_dq && dqp != 0.0F) {
-                            float* dst = (col < smem_w)
-                                ? (s_dq + uz(q - src_k) * uz(smem_w) + uz(col))
-                                : (v.dq_bank + uz(q) * w_sz + uz(col));
+                            float* dst = (col < smem_w) ? (s_dq + uz(q - src_k) * uz(smem_w) + col)
+                                                        : (v.dq_bank + qoff);
                             atomicAdd(dst, dqp);
                         }
                     }
                 }
                 return dv_acc;
             };
-            const __nv_bfloat16* pxb = need_post ? row_ptr(v.post_x_bf16_in, row_off) : nullptr;
+            const auto* pxb = need_post ? row_ptr(v.post_x_bf16_in, row_off) : nullptr;
             const float* pxr = need_post ? row_ptr(v.post_x_in, row_off) : nullptr;
+            auto pxv = [&](int c) {
+                return (pxb != nullptr) ? __bfloat162float(pxb[c]) : pxr[c];
+            };
             float sq = 0.0F;
-            const bool calc_rs = need_post && (v.post_rstd == nullptr);
-            for (int col = lane; calc_rs && col < w; col += 32) {
-                const float xv = (pxb != nullptr) ? __bfloat162float(pxb[col]) : pxr[col];
+            for (int col = lane; need_post && pr == nullptr && col < w; col += 32) {
+                const float xv = pxv(col);
                 sq = fmaf(xv, xv, sq);
             }
-            const float rs = need_post
-                ? (calc_rs ? rsqrtf(warp_sum_f32(sq) * inv_w + cfg.rms_eps) : v.post_rstd[row])
-                : 0.0F;
+            const float rs = !need_post
+                ? 0.0F
+                : ((pr != nullptr) ? pr[row] : rsqrtf(warp_sum_f32(sq) * inv_w + cfg.rms_eps));
             float dot_gx = 0.0F;
             for (int col = lane; (do_dq || need_post) && col < w; col += 32) {
                 const float dv_c = eval_dv(col, do_dq);
                 if (need_post) {
-                    const float xv = (pxb != nullptr) ? __bfloat162float(pxb[col]) : pxr[col];
-                    const float gv = (v.post_gamma != nullptr) ? v.post_gamma[col] : 1.0F;
+                    const float xv = pxv(col), gv = (pg != nullptr) ? pg[col] : 1.0F;
                     dot_gx = fmaf(dv_c * gv, xv, dot_gx);
                     if (do_dg) {
-                        float* dp = (col < kFastWidth) ? &s_dg[col] : (v.dgamma_post + col);
-                        atomicAdd(dp, dv_c * xv * rs);
+                        atomicAdd((col < kFastWidth) ? &s_dg[col] : (dg + col), dv_c * xv * rs);
                     }
                 }
             }
             const float c = emit_dx ? ((warp_sum_f32(dot_gx) * inv_w) * rs * rs) : 0.0F;
             float* dxr = row_ptr(v.dx_f32_out, row_off);
-            __nv_bfloat16* dxbr = row_ptr(v.dx_bf16_out, row_off);
+            auto* dxbr = row_ptr(v.dx_bf16_out, row_off);
             for (int col = lane; emit_dx && col < w; col += 32) {
-                const float xv = (pxb != nullptr) ? __bfloat162float(pxb[col]) : pxr[col];
-                const float gv = (v.post_gamma != nullptr) ? v.post_gamma[col] : 1.0F;
-                store_pair(dxr, dxbr, col, rs * (eval_dv(col, false) * gv - xv * c));
+                const float gv = (pg != nullptr) ? pg[col] : 1.0F;
+                store_pair(dxr, dxbr, col, rs * (eval_dv(col, false) * gv - pxv(col) * c));
             }
         }
     }
@@ -527,12 +538,6 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
     }
 }
 
-void check_arg(bool ok, const char* msg) {
-    if (!ok) {
-        throw std::invalid_argument(msg);
-    }
-}
-
 }  // namespace
 
 void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
@@ -543,7 +548,9 @@ void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
     if (cfg.rows <= 0 || cfg.width <= 0 || cfg.num_sources <= 0) {
         return;
     }
-    check_arg(cfg.num_sources <= kMaxSources && v.v_bank_bf16 != nullptr, "attnres_rms_fwd_g4");
+    if (cfg.num_sources > kMaxSources || v.v_bank_bf16 == nullptr) {
+        throw std::invalid_argument("attnres_rms_fwd_g4");
+    }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + 3) / 4);
     v71_attnres_rmsnorm_fwd_bf16_g4_kernel<<<blocks, 128U, 0U, s>>>(cfg, v);
 }
@@ -556,42 +563,35 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
     if (cfg.rows <= 0 || cfg.width <= 0) {
         return;
     }
-    const int tq = (v.total_queries > 0) ? v.total_queries : cfg.total_queries;
-    const int total_q = (tq > 0) ? tq : cfg.num_sources;
-    const int src_k = v.src_index, n_cons = total_q - src_k, rb = (cfg.rows + 3) / 4;
-    const bool need_post =
-        (v.dx_f32_out != nullptr) || (v.dx_bf16_out != nullptr) || (v.dgamma_post != nullptr);
-    check_arg(
-        total_q >= 1 && total_q <= kMaxSources && src_k >= 0 && src_k < total_q &&
-            v.v_bank_bf16 != nullptr && v.dy_bank_bf16 != nullptr &&
-            (!need_post || v.post_x_in != nullptr || v.post_x_bf16_in != nullptr) &&
-            (total_q == 1 || (v.alpha_bank != nullptr && v.rstd_bank != nullptr)),
-        "v71_attnres_pull_postnorm_bwd_bf16_g4 invalid args"
-    );
-    const bool use_fast = (cfg.width <= kFastWidth) && ((cfg.width & 3) == 0) &&
+    const int tq = (v.total_queries > 0) ? v.total_queries : cfg.total_queries,
+              total_q = (tq > 0) ? tq : cfg.num_sources, src_k = v.src_index,
+              n_cons = total_q - src_k, rb = (cfg.rows + 3) / 4;
+    const bool need_post = v.dx_f32_out || v.dx_bf16_out || v.dgamma_post;
+    const void* px = v.post_x_bf16_in ? static_cast<const void*>(v.post_x_bf16_in) : v.post_x_in;
+    if (total_q < 1 || total_q > kMaxSources || src_k < 0 || src_k >= total_q ||
+        v.v_bank_bf16 == nullptr || v.dy_bank_bf16 == nullptr || (need_post && px == nullptr) ||
+        (total_q > 1 && (v.alpha_bank == nullptr || v.rstd_bank == nullptr))) {
+        throw std::invalid_argument("v71_attnres_pull_postnorm_bwd_bf16_g4 invalid args");
+    }
+    const bool use_fast = (cfg.width <= kFastWidth) && ((cfg.width & 7) == 0) &&
         (v.mean_da_bank != nullptr) && !(v.dq_bank != nullptr && v.coeff_bf16_out != nullptr) &&
-        is_al(v.v_bank_bf16, 7U) && is_al(v.dy_bank_bf16, 7U) && is_al(v.queries, 15U) &&
-        is_al(v.post_gamma, 15U) &&
-        (!need_post ||
-         ((v.post_x_bf16_in != nullptr) ? is_al(v.post_x_bf16_in, 7U) : is_al(v.post_x_in, 15U)));
+        is_al(v.v_bank_bf16, 15U) && is_al(v.dy_bank_bf16, 15U) && is_al(v.queries, 15U) &&
+        is_al(v.post_gamma, 15U) && (!need_post || is_al(px, 15U));
     const bool use_coeff = use_fast && (v.coeff_bf16_out != nullptr) && (v.dq_bank == nullptr);
     const int sm = query_cur_sm_count(), cap = use_coeff ? (sm * 10) : std::max(256, sm * 4);
-    const unsigned int blocks = static_cast<unsigned int>(
-        (v.dq_bank != nullptr || v.dgamma_post != nullptr) ? std::min(rb, cap) : rb
-    );
-    const int smem_w = (v.dq_bank == nullptr)
-        ? 0
-        : (use_fast ? cfg.width : std::min(cfg.width, kMaxFallbackDqFloats / n_cons));
-    const std::size_t smem_bytes =
-        (uz(n_cons) * uz(smem_w) + uz(use_fast ? 0 : kFallbackScratchFloats)) * sizeof(float);
+    const int nb = (v.dq_bank != nullptr || v.dgamma_post != nullptr) ? std::min(rb, cap) : rb;
+    const int fb_w = std::min(cfg.width, kMaxFallbackDqFloats / n_cons),
+              smem_w = (v.dq_bank == nullptr) ? 0 : (use_fast ? cfg.width : fb_w);
+    const std::size_t sb =
+        (uz(n_cons) * uz(smem_w) + uz(use_fast ? 0 : kFallbackScratchFloats)) * 4U;
     auto* const fn = use_coeff ? v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<true, true>
         : use_fast             ? v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<true, false>
                                : v71_attnres_pull_postnorm_bwd_bf16_g4_kernel<false, false>;
-    if (use_fast && smem_bytes + uz(kFastWidth) * sizeof(float) > kDefaultMaxSmemBytes) {
-        const int sb = static_cast<int>(smem_bytes);
-        (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sb);
+    if (use_fast && sb + uz(kFastWidth) * sizeof(float) > kDefaultMaxSmemBytes) {
+        const int sbi = static_cast<int>(sb);
+        (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sbi);
     }
-    fn<<<blocks, 128U, smem_bytes, s>>>(cfg, v, total_q, smem_w);
+    fn<<<static_cast<unsigned int>(nb), 128U, sb, s>>>(cfg, v, total_q, smem_w);
 }
 
 }  // namespace hydra3::v71::kernels
