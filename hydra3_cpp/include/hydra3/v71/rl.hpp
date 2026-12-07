@@ -25,8 +25,11 @@ namespace hydra3::v71 {
 inline constexpr std::size_t kPackedTokenBytesV71 = 2080U;
 inline constexpr int kGrpInputDim = 7;
 inline constexpr int kGrpPermCount = 24;
-inline constexpr int kRlLossMetricCount = 28;
+inline constexpr int kRlLossMetricCount = 32;
 inline constexpr int kPfspMaxSubCohorts = 4;
+inline constexpr int kCrnKeyRounds = 16;
+inline constexpr int kCrnKeyHonba = 8;
+inline constexpr int kCrnKeyCount = kCrnKeyRounds * kCrnKeyHonba;  // 128
 
 // Slot layout of `d_metrics[kRlLossMetricCount]` from `v71_rl_dapo_cispo_kl_loss_kernel`:
 inline constexpr int kRlMetPolLoss = 0, kRlMetValLoss = 1, kRlMetExactAnchorKl = 2;
@@ -40,11 +43,14 @@ inline constexpr int kRlMetWinProbSum = 17, kRlMetWinChoiceCnt = 18;
 inline constexpr int kRlMetActorRows = 19, kRlMetCriticRows = 20, kRlMetChordLoss = 21;
 inline constexpr int kRlMetPredValSum = 22, kRlMetTgtValSum = 23, kRlMetValSqErr = 24;
 inline constexpr int kRlMetTgtSqSum = 25, kRlMetActiveWeight = 26, kRlMetCriticWeight = 27;
+inline constexpr int kRlMetEntKanSum = 28, kRlMetEntKanCnt = 29;
+inline constexpr int kRlMetAnchorKlFwd = 30, kRlMetAnchorKlJsd = 31;
 
-// Step flags (`step_flags[d]`) and action entropy categories:
+// Step flags (`step_flags[d]`) and 4-category action entropy buckets:
 inline constexpr std::uint8_t kStepFlagRoundStart = 1U << 0U, kStepFlagRiichiDeclared = 1U << 1U;
 inline constexpr std::uint8_t kStepFlagOppRiichi = 1U << 2U, kStepFlagIsLeague = 1U << 3U;
-inline constexpr std::uint8_t kEntCatDiscard = 0U, kEntCatCall = 1U, kEntCatRiichi = 2U;
+inline constexpr std::uint8_t kEntCatDiscard = 0U, kEntCatCall = 1U;
+inline constexpr std::uint8_t kEntCatRiichi = 2U, kEntCatKan = 3U;
 
 [[nodiscard]] constexpr int compute_safe_cand_cap(int max_batch) noexcept {
     return (max_batch > 0) ? (max_batch * kMaxLegalCandsV71) : kMaxLegalCandsV71;
@@ -57,47 +63,35 @@ struct V71SemiMdpArchive {
     std::uint32_t cap_act = 0U;
     int max_games = 0;
 
-    // Decision-level packed observation & metadata:
-    std::uint8_t* packed_tokens = nullptr;  // [cap_dec, 2080] lossless packed BF16
+    std::uint8_t *packed_tokens = nullptr, *legal_count = nullptr, *chosen_idx = nullptr;
+    std::uint8_t *seat = nullptr, *round_id = nullptr, *honba_id = nullptr;
+    std::uint8_t *step_flags = nullptr, *is_win_choice = nullptr, *ent_category = nullptr;
     std::int8_t* desc_i8 = nullptr;  // [cap_act, 16] compacted legal descriptors
     std::uint32_t* offsets = nullptr;  // [cap_dec] start row in desc_i8
-    std::uint8_t* legal_count = nullptr;  // [cap_dec] 1..40
-    std::uint8_t* chosen_idx = nullptr;  // [cap_dec] 0..lc-1
     std::uint16_t* slot = nullptr;  // [cap_dec] game lane index
-    std::uint8_t* seat = nullptr;  // [cap_dec] acting seat 0..3
-    std::uint8_t* round_id = nullptr;  // [cap_dec] round ordinal (0..15)
-    std::uint8_t* step_flags = nullptr;  // [cap_dec] kStepFlag* bitmask
-    std::uint8_t* is_win_choice = nullptr;  // [cap_dec] 1 if Ron/Tsumo legal
-    std::uint8_t* ent_category = nullptr;  // [cap_dec] 0=disc, 1=call, 2=riichi
 
-    // Behaviour-policy & critic rollout caches:
-    float* old_logp = nullptr;  // [cap_dec] behaviour log pi(a|s)
-    float* old_value4 = nullptr;  // [cap_dec, 4] behaviour/priv value4 probs
-    float* kyoku_term_p4 = nullptr;  // [cap_dec, 4] GRP target at kyoku end
+    // Behaviour-policy, critic, GRP & score-delta rollout caches:
+    float *old_logp = nullptr, *old_value4 = nullptr, *old_value4_logits = nullptr;
+    float *kyoku_start_p4 = nullptr, *kyoku_term_p4 = nullptr, *kyoku_score_delta = nullptr;
 
     // Privileged critic + live B1/B2 belief ground-truth targets:
     float* priv_f32 = nullptr;  // [cap_dec, 160] order-invariant priv feats
-    std::uint8_t* b1_owner_u8 = nullptr;  // [cap_dec, 34]
-    std::uint8_t* b2a_tenpai_u8 = nullptr;  // [cap_dec, 3]
+    std::uint8_t *b1_owner_u8 = nullptr, *b2a_tenpai_u8 = nullptr;
     std::uint64_t* b2b_waits_u64 = nullptr;  // [cap_dec, 3]
 
     // Trajectory linked-list & computed advantage/return/weight outputs:
-    std::int32_t* prev_dec = nullptr;  // [cap_dec] previous dec of same (slot, seat)
-    std::int32_t* traj_head = nullptr;  // [max_games * 4] tail dec per (slot, seat)
-    float* adv = nullptr;  // [cap_dec] final normalized advantage
-    float* ret_v4 = nullptr;  // [cap_dec, 4] critic soft-4-class target
-    float* actor_weight = nullptr;  // [cap_dec] 0 for lc==1, >0 for lc>1
-    float* critic_weight = nullptr;  // [cap_dec]
+    std::int32_t *prev_dec = nullptr, *traj_head = nullptr;
+    float *adv = nullptr, *ret_v4 = nullptr, *actor_weight = nullptr, *critic_weight = nullptr;
 
     // Dual-anchor per-candidate log-prob caches (exact full-support KL):
-    float* anchor_cand_logp = nullptr;  // [cap_act] log pi_bc(k|s)
-    float* ema_cand_logp = nullptr;  // [cap_act] log pi_ema(k|s)
+    float *anchor_cand_logp = nullptr, *ema_cand_logp = nullptr;
 
-    // Episode-level outcomes & device atomic cursors:
+    // Episode-level outcomes, cursors & all-4-seat CRN kyoku-residual caches:
     std::int32_t* d_scores4 = nullptr;  // [max_games, 4]
-    std::uint8_t* d_ranks4 = nullptr;  // [max_games, 4] 1-based {1..4} from MahCu
+    std::uint8_t *d_ranks4 = nullptr, *crn_opp_seen = nullptr;
     std::uint32_t* d_cursors = nullptr;  // [4]: dec_cur, act_cur, active, overflow
-    float* d_sigma_sp = nullptr;  // [2]: sum_sq_sp, count_sp -> sigma_sp
+    float *d_sigma_sp = nullptr, *crn_kyoku_z = nullptr;
+    float *crn_opp_v4_logits = nullptr, *d_crn_stats = nullptr;
 
     V71SemiMdpArchive() = default;
     V71SemiMdpArchive(std::uint32_t cap_dec_in, std::uint32_t cap_act_in, int max_games_in);
@@ -144,13 +138,26 @@ public:
         return total_samples_;
     }
 
+    // Blended doubly-stochastic (sum_r = sum_s = 1) offline+online placement matrix.
+    [[nodiscard]] std::array<std::array<float, 4>, 4> predict_blended_marginals(
+        const V71KyokuState& st
+    ) const;
+
     // Blended offline + online 4-class placement distribution for seat `s` (0..3).
     [[nodiscard]] std::array<float, 4> seat_placement_probs(
         const V71KyokuState& st,
         int seat
     ) const;
 
-    // Utility scalar u(p4, lambda) = 90*p0 + 45*p1 - 15*lambda*p3 (Tenhou 10d).
+    // Deterministic sigma_SP(lambda)-normalized centered utility w_tilde(lambda).
+    [[nodiscard]] static float sigma_sp(float ppo_lambda) noexcept;
+    [[nodiscard]] static std::array<float, 4> w_tilde(float ppo_lambda) noexcept;
+    [[nodiscard]] static float centered_utility(
+        const std::array<float, 4>& p4,
+        float ppo_lambda
+    ) noexcept;
+
+    // Legacy raw Tenhou 10d utility u(p4, lambda) = 90*p0 + 45*p1 - 15*lambda*p3.
     [[nodiscard]] static float placement_utility(
         const std::array<float, 4>& p4,
         float ppo_lambda
@@ -195,9 +202,17 @@ struct V71RlAdvConfig {
     int crn_group = 1;
     float gamma = 1.0F;
     float gae_lambda = 0.95F;
-    float ppo_lambda = 12.0F;
-    float grp_blend = 0.5F;  // blend weight of kyoku-end GRP vs game-end one-hot
+    float ppo_lambda = 9.0F;
+    float grp_blend = 1.0F;  // 1.0 = pure kyoku-truncated GRP on non-terminal kyokus
     float sigma_floor = 1.0e-4F;
+    float ppo_lambda_lg = -1.0F;  // < 0 => same as ppo_lambda; else league-specific lambda
+    bool use_sigma_sp_centered = true;  // deterministic sigma_SP(lambda) centered w_tilde
+    bool form_b_delta = true;  // Form B: Delta_V=(p-q_k).w_tilde, lc==1 => critic_weight=0
+    bool crn_use_ema_beta = false;  // true => cross-gen EMA beta_m (zero finite-sample bias)
+    std::array<float, 4> crn_beta_sp{};  // [1..3] = beta_hat_m for m=1,2,3 siblings (SP)
+    std::array<float, 4> crn_beta_lg{};  // [1..3] = beta_hat_m for m=1,2,3 siblings (LG)
+    float crn_mu_sp = 0.0F;
+    float crn_mu_lg = 0.0F;
 };
 
 struct V71RlAdvViews {
@@ -215,7 +230,12 @@ struct V71RlAdvViews {
     float* ret_v4_out = nullptr;  // [num_decs, 4]
     float* actor_weight_out = nullptr;  // [num_decs]
     float* critic_weight_out = nullptr;  // [num_decs]
-    float* sigma_sp_buf = nullptr;  // [2]: sum_sq_sp, count_sp
+    float* sigma_sp_buf = nullptr;  // [2]: diagnostic sum_sq_sp, count_sp
+    const std::uint8_t* honba_id = nullptr;  // optional [num_decs] for renchan resets
+    const float* kyoku_start_p4 = nullptr;  // optional [num_decs, 4] prior q_k
+    const float* old_value4_logits = nullptr;  // optional [num_decs, 4] raw delta_z_psi
+    float* crn_kyoku_z = nullptr;  // optional [num_games * 4 * kCrnKeyCount] residual E_j
+    float* crn_stats_out = nullptr;  // optional [16] sufficient stats for cross-gen EMA
 };
 
 void launch_v71_semi_mdp_gae_grp(
@@ -244,12 +264,17 @@ struct V71RlLossConfig {
     bool use_cispo = false;  // CISPO soft-IS mode
     float kl_bc_coef = 0.0F;
     float kl_ema_coef = 0.0F;
-    float ent_disc_coef = 0.005F;
-    float ent_call_coef = 0.005F;
-    float ent_riichi_coef = 0.005F;
+    float ent_disc_coef = 0.0008F;
+    float ent_call_coef = 0.0012F;
+    float ent_riichi_coef = 0.0015F;
     float value_coef = 0.5F;
-    float chord_coef = 0.0F;  // policy-only CHORD BC weight (0 by default)
+    float chord_coef = 0.0F;  // strictly off-policy CHORD BC weight (never on-policy)
     bool critic_only = false;  // critic warmup: zero actor d_logits
+    float dual_clip = 2.0F;  // DAPO dual-clip floor for adv < 0 (<=0 disables)
+    float ent_kan_coef = 0.0010F;  // 4th entropy category (Ankan/Kakan)
+    bool residual_critic = false;  // true => softmax(log(q_k + 1e-5) + value_4c)
+    float ppo_lambda = 9.0F;  // lambda for critic EV/bias metric projection
+    bool chord_off_policy = false;  // true on off-policy human BC minibatch: sg(p*(1-p))
 };
 
 struct V71RlLossViews {
@@ -258,7 +283,7 @@ struct V71RlLossViews {
     const std::uint8_t* legal_count = nullptr;  // [batch]
     const std::uint8_t* chosen_idx = nullptr;  // [batch]
     const std::uint8_t* is_win_choice = nullptr;  // [batch] 1 => mask entropy to 0
-    const std::uint8_t* ent_category = nullptr;  // [batch] 0/1/2
+    const std::uint8_t* ent_category = nullptr;  // [batch] 0/1/2/3
     const float* old_logp = nullptr;  // [batch]
     const float* adv = nullptr;  // [batch]
     const float* actor_weight = nullptr;  // [batch]
@@ -270,6 +295,7 @@ struct V71RlLossViews {
     float* d_logits = nullptr;  // [cand_cap]
     float* d_value_4c = nullptr;  // optional [batch, 4]
     float* d_metrics = nullptr;  // [kRlLossMetricCount]
+    const float* kyoku_start_p4 = nullptr;  // optional [batch, 4] prior q_k (residual critic)
 };
 
 void launch_v71_rl_dapo_cispo_kl_loss(
@@ -297,41 +323,24 @@ struct V71MbGatherViews {
     const std::uint8_t* src_packed_tok = nullptr;  // [cap_dec, 2080]
     const std::int8_t* src_desc = nullptr;  // [cap_act, 16]
     const std::uint32_t* src_off = nullptr;
-    const std::uint8_t* src_lc = nullptr;
-    const std::uint8_t* src_ch = nullptr;
-    const std::uint8_t* src_win = nullptr;
-    const std::uint8_t* src_cat = nullptr;
-    const float* src_old_logp = nullptr;
-    const float* src_adv = nullptr;
-    const float* src_aw = nullptr;
-    const float* src_cw = nullptr;
-    const float* src_ret_v4 = nullptr;
-    const float* src_anchor_lp = nullptr;  // optional [cap_act]
-    const float* src_ema_lp = nullptr;  // optional [cap_act]
+    const std::uint8_t *src_lc = nullptr, *src_ch = nullptr, *src_win = nullptr, *src_cat = nullptr;
+    const float *src_old_logp = nullptr, *src_adv = nullptr, *src_aw = nullptr, *src_cw = nullptr;
+    const float *src_ret_v4 = nullptr, *src_anchor_lp = nullptr, *src_ema_lp = nullptr;
     const float* src_priv = nullptr;  // optional [cap_dec, 160]
-    const std::uint8_t* src_b1 = nullptr;  // optional [cap_dec, 34]
-    const std::uint8_t* src_b2a = nullptr;  // optional [cap_dec, 3]
+    const std::uint8_t *src_b1 = nullptr, *src_b2a = nullptr;
     const std::uint64_t* src_b2b = nullptr;  // optional [cap_dec, 3]
     float* dst_tok_f32 = nullptr;  // [batch, 2496]
     std::int8_t* dst_desc = nullptr;  // [cand_cap, 16]
     std::uint32_t* dst_off = nullptr;  // [batch]
-    std::uint8_t* dst_lc = nullptr;  // [batch]
-    std::uint8_t* dst_ch = nullptr;  // [batch]
-    std::uint8_t* dst_win = nullptr;  // [batch]
-    std::uint8_t* dst_cat = nullptr;  // [batch]
-    float* dst_old_logp = nullptr;  // [batch]
-    float* dst_adv = nullptr;  // [batch]
-    float* dst_aw = nullptr;  // [batch]
-    float* dst_cw = nullptr;  // [batch]
-    float* dst_ret_v4 = nullptr;  // [batch, 4]
-    float* dst_anchor_lp = nullptr;  // optional [cand_cap]
-    float* dst_ema_lp = nullptr;  // optional [cand_cap]
+    std::uint8_t *dst_lc = nullptr, *dst_ch = nullptr, *dst_win = nullptr, *dst_cat = nullptr;
+    float *dst_old_logp = nullptr, *dst_adv = nullptr, *dst_aw = nullptr, *dst_cw = nullptr;
+    float *dst_ret_v4 = nullptr, *dst_anchor_lp = nullptr, *dst_ema_lp = nullptr;
     float* dst_priv = nullptr;  // optional [batch, 160]
-    std::uint8_t* dst_b1 = nullptr;  // optional [batch, 34]
-    std::uint8_t* dst_b2a = nullptr;  // optional [batch, 3]
+    std::uint8_t *dst_b1 = nullptr, *dst_b2a = nullptr;
     std::uint64_t* dst_b2b = nullptr;  // optional [batch, 3]
-    std::uint32_t* dst_total_cands = nullptr;  // [1]
-    std::uint32_t* dst_overflow_cnt = nullptr;  // [1]
+    std::uint32_t *dst_total_cands = nullptr, *dst_overflow_cnt = nullptr;
+    const float *src_kyoku_start_p4 = nullptr, *src_score_delta = nullptr;
+    float *dst_kyoku_start_p4 = nullptr, *dst_score_delta = nullptr;
 };
 
 void launch_v71_gather_unpack_mb(
@@ -423,8 +432,10 @@ public:
     V71LeagueRolloutCollector(V71LeagueRolloutCollector&&) = delete;
     V71LeagueRolloutCollector& operator=(V71LeagueRolloutCollector&&) = delete;
 
-    // Runs up to M=4 PFSP sub-cohorts with STRICT symmetric T_opp == T_cand and
-    // focal-seat-only archiving (zero opponent decisions written to archive).
+    void set_crn_group(int crn_group) noexcept;
+
+    // Runs up to M=4 PFSP sub-cohorts with STRICT symmetric T_opp == T_cand, CRN shared wall
+    // blocks, all-4-seat kyoku-start value logit capture, and focal-seat-only archiving.
     V71LeagueRolloutStats collect_pfsp_cohorts(
         const mahcu::Tables& tables,
         const V71PolicyParams& candidate,
@@ -443,12 +454,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// 5. 4-Tier PFSP League Pool & Two-Tier Fresh-Seed Evaluator
+// 5. 5-Tier PFSP League Pool & Two-Tier Fresh-Seed Evaluator
 enum class PfspTier : std::uint8_t {
     Anchor = 0,
     Recent = 1,
     Milestone = 2,
     HardPfsp = 3,
+    Exploiter = 4,
 };
 
 struct V71PfspEntry {
@@ -458,6 +470,7 @@ struct V71PfspEntry {
     std::uint64_t gen_added = 0U;
     double games_played = 0.0;
     double sum_focal_rank = 0.0;  // lower is better for candidate -> higher is harder opp
+    double ema_focal_rank = 2.5;  // EMA (beta = 0.25) persisted in league_stats.json
     std::unique_ptr<V71PolicyParams> cached;
 };
 
@@ -472,7 +485,10 @@ public:
 
     void register_anchor(const std::filesystem::path& path, const V71PolicyParams* already_loaded);
     void register_snapshot(const std::filesystem::path& path, std::uint64_t gen, bool is_milestone);
+    void register_exploiter(const std::filesystem::path& path, std::uint64_t gen);
     void scan_directory();
+    void save_stats_json(const std::filesystem::path& path) const;
+    void load_stats_json(const std::filesystem::path& path);
 
     // Selects up to M=4 diverse opponents (Anchor / Recent / Milestone / Hard-PFSP via Wilson-LCB).
     [[nodiscard]] std::vector<V71LeagueSubCohort> sample_sub_cohorts(
@@ -508,6 +524,8 @@ struct V71EvalResult {
     double d_houjuu = 0.0;
     double cand_opp_riichi_call_rate = 0.0;
     double ref_opp_riichi_call_rate = 0.0;
+    std::array<double, 4> cand_fuuro_by_round{};  // East1-2, East3-4, South1-2, South3-4+
+    std::array<double, 4> ref_fuuro_by_round{};
 };
 
 [[nodiscard]] V71EvalResult evaluate_v71_paired_gpu(
@@ -531,21 +549,27 @@ struct V71PpoOptions {
     PrecisionMode eval_precision = PrecisionMode::Fp32;
     OptimizerKind optimizer = OptimizerKind::CautiousAdamW;
     std::uint64_t seed = 1ULL;
-    int games = 1024, generations = 20, epochs = 1, minibatch = 1024, grad_accum = 2;
-    int crn_group = 4, critic_warmup_gens = 2, league_sub_cohorts = 4, grp_refresh_every = 10;
-    int snapshot_every = 10, save_every = 5, eval_every = 10;
+    int games = 2048, generations = 20, epochs = 1, minibatch = 1024, grad_accum = 32;
+    int warmup_steps = 100, crn_group = 4, critic_warmup_gens = 2, league_sub_cohorts = 4;
+    int grp_refresh_every = 10, snapshot_every = 10, save_every = 5, eval_every = 10;
     int eval_tier1_blocks = 256, eval_tier2_blocks = 1024, eval_tier2_every = 50;
-    int eval_cohort_blocks = 64;
-    float lr = 1.5e-4F, min_lr = 1.5e-5F, enc_lr_scale = 0.5F, critic_lr_scale = 2.0F;
-    float beta1 = 0.9F, beta2 = 0.95F, weight_decay = 0.01F, max_grad_norm = 1.0F;
-    float temperature = 1.0F, clip_lo = 0.20F, clip_hi = 0.28F, gamma = 1.0F, gae_lambda = 0.95F;
-    float ppo_lambda_p1 = 10.0F, ppo_lambda_p2 = 12.0F, ppo_lambda_p3 = 14.0F;
-    float grp_blend = 0.5F, league_frac = 0.45F, kl_bc_coef = 0.04F, kl_ema_coef = 0.02F;
-    float ema_decay = 0.995F, ent_disc_coef = 0.004F, ent_call_coef = 0.004F;
-    float ent_riichi_coef = 0.004F, value_coef = 0.5F;
-    float w_b1_rl = 0.05F, w_b2a_rl = 0.05F, w_b2b_rl = 0.05F, chord_coef = 0.0F;
+    int eval_cohort_blocks = 64, val_bc_every = 25;
+    int critic_replay_gens = 3, critic_steps_per_gen = 144;
+    float lr = 2.0e-5F, min_lr = 5.0e-6F, enc_lr_scale = 1.25F, critic_lr_scale = 6.0F;
+    float critic_lr = 1.2e-4F, critic_min_lr = 6.0e-5F, critic_beta2 = 0.98F, critic_wd = 0.01F;
+    float critic_ema_decay = 0.993F, w_hl21 = 0.35F;
+    float beta1 = 0.90F, beta2 = 0.95F, weight_decay = 0.005F, max_grad_norm = 0.5F;
+    float temperature = 1.0F, clip_lo = 0.20F, clip_hi = 0.28F, dual_clip = 2.0F;
+    float gamma = 1.0F, gae_lambda = 0.95F;
+    float ppo_lambda_p1 = 3.0F, ppo_lambda_p2 = 9.0F, ppo_lambda_p3 = 9.0F;
+    float ppo_lambda_lg_p3 = 11.0F;
+    float grp_blend = 1.0F, league_frac = 0.75F, kl_bc_coef = 0.0020F, kl_ema_coef = 0.020F;
+    float ema_decay = 0.94F;  // per-generation actor EMA decay (half-life 11.20 gens)
+    float ent_disc_coef = 0.0008F, ent_call_coef = 0.0012F;
+    float ent_riichi_coef = 0.0015F, ent_kan_coef = 0.0010F, value_coef = 1.0F;
+    float w_b1_rl = 0.04F, w_b2a_rl = 0.025F, w_b2b_rl = 0.025F, chord_coef = 0.0F;
     bool use_cispo = false, enable_priv_critic = true, reset_opt = false;
-    bool eval_at_start = false, telemetry = true;
+    bool eval_at_start = false, telemetry = true, adaptive_entropy = true, drop_small_tail = true;
     std::string run_id;
     std::uint32_t phase_idx = 0U;
     std::vector<std::string> raw_argv;

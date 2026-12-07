@@ -90,11 +90,11 @@ double softmax_ref(const T* z, int n, Vd& p) {
     for (double& x : p) {
         x /= se;
     }
-    return mx + std::log(se);
+    return mx + std::log(std::max(se, 1.0e-300));
 }
 
-double util_t(const float* p4, float lam) noexcept {
-    return 90.0 * double{p4[0]} + 45.0 * double{p4[1]} - 15.0 * double{lam} * double{p4[3]};
+double util_c(const float* p4, float lam) noexcept {
+    return double{V71GrpMarkovTable::centered_utility({p4[0], p4[1], p4[2], p4[3]}, lam)};
 }
 
 struct RmDir {
@@ -152,13 +152,19 @@ TEST(V71RlTest, SemiMdpLc1SkipAndGaeContraction) {
     h2d(a.d_ranks4, {1, 2, 3, 4, 1, 2, 3, 4});
     h2d(a.old_value4, ov);
     launch_v71_semi_mdp_gae_grp({2, 10, 1, 0.9F, 0.8F, 12.0F, 0.0F, 1e-4F}, adv_vw(a));
-    const Vf adv = d2h(a.adv, 10U), aw = d2h(a.actor_weight, 10U), ret = d2h(a.ret_v4, 40U);
+    const Vf adv = d2h(a.adv, 10U), aw = d2h(a.actor_weight, 10U);
+    const Vf cw = d2h(a.critic_weight, 10U), ret = d2h(a.ret_v4, 40U);
     for (int d = 0; d < 10; ++d) {
-        EXPECT_TRUE(lc[sz(d)] == 1U ? (aw[sz(d)] == 0 && adv[sz(d)] == 0) : (aw[sz(d)] > 0));
+        const bool forced = (lc[sz(d)] == 1U);
+        EXPECT_TRUE(
+            forced ? (aw[sz(d)] == 0 && cw[sz(d)] == 0 && adv[sz(d)] == 0)
+                   : (aw[sz(d)] > 0 && cw[sz(d)] > 0)
+        );
     }
     EXPECT_TRUE(near(adv[0], adv[7]) && near(adv[2], adv[8]) && near(adv[5], adv[9]));
-    const double u0 = util_t(ov.data(), 12), u1 = util_t(&ov[8], 12), u2 = util_t(&ov[20], 12);
-    const double a2 = 0.9 * 90.0 - u2, a1 = (0.9 * u2 - u1) + 0.72 * a2;
+    const auto wt12 = V71GrpMarkovTable::w_tilde(12.0F);
+    const double u0 = util_c(ov.data(), 12), u1 = util_c(&ov[8], 12), u2 = util_c(&ov[20], 12);
+    const double a2 = double{wt12[0]} - u2, a1 = (0.9 * u2 - u1) + 0.72 * a2;
     EXPECT_TRUE(near(ret[20], 1) && near(adv[5], a2, 1e-4) && near(adv[2], a1, 1e-4));
     EXPECT_TRUE(near(adv[0], 0.9 * u1 - u0 + 0.72 * a1, 1e-4));
 }
@@ -183,9 +189,9 @@ TEST(V71RlTest, KyokuTruncatedGrpAndH3Grp1Loader) {
     for (int c = 0; c < 4; ++c) {
         EXPECT_TRUE(near(ret[sz(c)], pb[c]) && near(ret[sz(4 + c)], pb[c]));
     }
-    const double u4 = util_t(&ov[4], 12), r1 = 0.9 * util_t(pb, 12) - u4;
+    const double u4 = util_c(&ov[4], 12), r1 = util_c(pb, 12) - u4;
     EXPECT_TRUE(near(adv[0], adv[4], 1e-6) && near(adv[1], adv[5], 1e-6) && near(adv[1], r1, 1e-4));
-    EXPECT_TRUE(near(adv[0], 0.9 * u4 - util_t(ov.data(), 12) + 0.765 * r1, 1e-4));
+    EXPECT_TRUE(near(adv[0], 0.9 * u4 - util_c(ov.data(), 12) + 0.765 * r1, 1e-4));
     EXPECT_TRUE(near(V71GrpMarkovTable::placement_utility({0.3F, 0.25F, 0.25F, 0.2F}, 12), 2.25));
     RmDir td{fs::temp_directory_path() / ("h3_v71_grp_" + std::to_string(::getpid()))};
     fs::create_directories(td.p);
@@ -254,7 +260,7 @@ TEST(V71RlTest, PerKyokuCrnLooOptimalShrinkageZeroBias) {
 }
 
 TEST(V71RlTest, DrGrpoSigmaSpInvarianceZeroMeanShift) {
-    auto run = [](Vf adv, const Vf& lg) {
+    auto run = [](Vf adv, const Vf& lg, bool centered) {
         const int n = 7 + static_cast<int>(lg.size());
         Arch a(static_cast<u32>(n), 64U, 1);
         Vu8 lc{4, 4, 4, 4, 4, 4, 1}, fl(7U, 0U);
@@ -267,22 +273,31 @@ TEST(V71RlTest, DrGrpoSigmaSpInvarianceZeroMeanShift) {
         h2d(a.step_flags, fl);
         h2d(a.adv, adv);
         h2d(a.actor_weight, aw);
-        launch_v71_dr_grpo_norm({1, n, 1, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F}, adv_vw(a));
+        V71RlAdvConfig cfg{1, n, 1, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F};
+        cfg.use_sigma_sp_centered = centered;
+        launch_v71_dr_grpo_norm(cfg, adv_vw(a));
         return d2h(a.adv, sz(n));
     };
     const Vf sp{2, 3, 4, 5, 6, -1}, lg1{1.5F, -2.5F, 3.5F, -0.5F}, lg2{100, -200, 300, -400, 500};
-    const Vf o1 = run({2, 3, 4, 5, 6, -1, 0}, lg1), o2 = run({2, 3, 4, 5, 6, -1, 50}, lg2);
+    const Vf o1 = run({2, 3, 4, 5, 6, -1, 0}, lg1, false);
+    const Vf o2 = run({2, 3, 4, 5, 6, -1, 50}, lg2, false);
+    const Vf c1 = run({2, 3, 4, 5, 6, -1, 0}, lg1, true);
+    const Vf c2 = run({2, 3, 4, 5, 6, -1, 50}, lg2, true);
     const double inv_s = 1.0 / std::sqrt(91.0 / 6.0);
-    EXPECT_TRUE(o1[6] == 0.0F && o2[6] == 0.0F);
-    auto chk = [&](const Vf& o, std::size_t off, const Vf& ref) {
+    EXPECT_TRUE(o1[6] == 0 && o2[6] == 0 && c1[6] == 0 && c2[6] == 0);
+    auto chk = [](const Vf& o, std::size_t off, const Vf& ref, double sc, const Vf* sp_cmp) {
         for (std::size_t i = 0U; i < ref.size(); ++i) {
-            const float x = o[off + i], r = ref[i];
-            EXPECT_TRUE(x * r > 0 && near(x / r, inv_s) && (off > 0 || near(x, o2[i], 1e-6)));
+            EXPECT_TRUE(
+                near(o[off + i], ref[i] * sc) && (!sp_cmp || near(o[i], (*sp_cmp)[i], 1e-6))
+            );
         }
     };
-    chk(o1, 0U, sp);
-    chk(o1, 7U, lg1);
-    chk(o2, 7U, lg2);
+    chk(o1, 0U, sp, inv_s, &o2);
+    chk(o1, 7U, lg1, inv_s, N);
+    chk(o2, 7U, lg2, inv_s, N);
+    chk(c1, 0U, sp, 1.0, &c2);
+    chk(c1, 7U, lg1, 1.0, N);
+    chk(c2, 7U, lg2, 1.0, N);
 }
 
 TEST(V71RlTest, DualAnchorEmaBcReverseKlGradcheck) {
@@ -306,7 +321,8 @@ TEST(V71RlTest, DualAnchorEmaBcReverseKlGradcheck) {
     Arch a = loss_arch(lc, ch, Vf(4U, 0.0F), {0, 1, 1, 1});
     h2d(a.anchor_cand_logp, lbc);
     h2d(a.ema_cand_logp, lem);
-    const V71RlLossConfig cfg{4, 16, 0.2F, 0.28F, false, 0.35F, 0.25F, 0, 0, 0, 0, 0, false};
+    V71RlLossConfig cfg{4, 16, 0.2F, 0.28F, false, 0.35F, 0.25F, 0, 0, 0, 0, 0, false};
+    cfg.ent_kan_coef = 0.0F;
     const auto [dl, met] = run_loss(cfg, a, dev_f(z).at<float>(0U), 3);
     EXPECT_TRUE(dl[0] == 0.0F && met[kRlMetExactAnchorKl] > 0.0F && met[kRlMetExactEmaKl] > 0.0F);
     auto eval = [&](int idx, double v) {
@@ -341,7 +357,11 @@ TEST(V71RlTest, DapoClipHigherAndCispoGradients) {
     h2d(a.adv, adv3);
     GpuArena dz = dev_f(z3);
     V71RlLossConfig cfg{3, 12, 0.20F, 0.28F, false, 0, 0, 0, 0, 0, 0, 0, false};
+    cfg.ent_kan_coef = 0.0F;
     const auto [dl, m] = run_loss(cfg, a, dz.at<float>(0U));
+    const double k3_ref = (1.25 - 1.0 - std::log(1.25)) + (1.32 - 1.0 - std::log(1.32)) +
+        (0.75 - 1.0 - std::log(0.75));
+    EXPECT_TRUE(near(m[kRlMetEp0InitKl], k3_ref, 1e-5));
     for (int k = 0; k < 4; ++k) {
         const double d = 0.5 * (p[sz(k)] - (k == 2));
         EXPECT_TRUE(near(dl[sz(k)], d) && dl[sz(4 + k)] == 0.0F && dl[sz(8 + k)] == 0.0F);
@@ -380,7 +400,7 @@ TEST(V71RlTest, WinMaskedPerCategoryEntropy) {
     EXPECT_TRUE(dl[12] == 0.0F && dl[13] == 0.0F && dl[14] == 0.0F && dl[15] == 0.0F);
     EXPECT_TRUE(near(dl[6] / dl[2], 2.0, 1e-4) && near(dl[10] / dl[2], 3.0, 1e-4));
     EXPECT_TRUE(m[kRlMetWinChoiceCnt] == 1 && m[kRlMetEntDiscCnt] == 2 && m[kRlMetEntCallCnt] == 1);
-    EXPECT_EQ(m[kRlMetEntRiiCnt], 1.0F);
+    EXPECT_TRUE(m[kRlMetEntRiiCnt] == 1.0F && near(m[kRlMetEp0InitKl], 0.0, 1e-7));
 }
 
 TEST(V71RlTest, SelfPlayAndM4PfspRolloutZeroEp0InitKl) {
@@ -416,7 +436,8 @@ TEST(V71RlTest, SelfPlayAndM4PfspRolloutZeroEp0InitKl) {
     const float* tp = tok.at<float>(0U);
     const int tc = static_cast<int>(cur[0]);
     tr.forward(actor, tws, {tp, md.desc_i8, md.offsets, md.legal_count, N, mb, tc, cap});
-    const V71RlLossConfig lcfg{mb, cap, 0.2F, 0.28F, false, 0.04F, 0, 0, 0, 0, 0, 0, false};
+    V71RlLossConfig lcfg{mb, cap, 0.2F, 0.28F, false, 0.04F, 0, 0, 0, 0, 0, 0, false};
+    lcfg.ent_kan_coef = 0.0F;
     const Vf m = run_loss(lcfg, md, tws.logits, 1).second;
     EXPECT_TRUE(m[kRlMetActorRows] > 0 && m[kRlMetEp0InitKl] < 1e-6F * m[kRlMetActorRows]);
     EXPECT_LT(m[kRlMetExactAnchorKl], 1e-6F * std::max(m[kRlMetActiveWeight], 1.0F));
@@ -502,11 +523,22 @@ TEST(V71RlTest, ChordPolicyOnlyIsolationAndEmaUpdate) {
         hd[sz(r * 16 + 1)] = 1;
     }
     h2d(a.desc_i8, hd);
-    const V71RlLossConfig cfg{2, 6, 0.2F, 0.28F, false, 0, 0, 0, 0, 0, 0.0F, 0.5F, false};
+    V71RlLossConfig cfg{2, 6, 0.2F, 0.28F, false, 0, 0, 0, 0, 0, 0.0F, 0.5F, false};
+    cfg.ent_kan_coef = 0.0F;
+    cfg.chord_off_policy = false;
+    const auto [dl_on, m_on] = run_loss(cfg, a, dev_f(hz).at<float>(0U));
+    EXPECT_TRUE(m_on[kRlMetChordLoss] == 0.0F && std::ranges::all_of(dl_on, [](float x) {
+                    return x == 0.0F;
+                }));
+    cfg.chord_off_policy = true;
     const auto [dl, m] = run_loss(cfg, a, dev_f(hz).at<float>(0U));
-    EXPECT_TRUE(m[kRlMetChordLoss] > 0 && near(dl[4], 0.125) && near(dl[5], -0.125));
+    const double phi0 = p0[1] * (1.0 - p0[1]);
+    const double loss_ref = 0.5 * (phi0 * (lse0 - double{hz[1]}) + 0.25 * std::numbers::ln2);
+    EXPECT_TRUE(
+        near(m[kRlMetChordLoss], loss_ref, 1e-5) && near(dl[4], 0.03125) && near(dl[5], -0.03125)
+    );
     for (int k = 0; k < 4; ++k) {
-        EXPECT_TRUE(near(dl[sz(k)], 0.25 * (p0[sz(k)] - (k == 1 ? 1.0 : 0.0))));
+        EXPECT_TRUE(near(dl[sz(k)], 0.25 * phi0 * (p0[sz(k)] - (k == 1 ? 1.0 : 0.0))));
     }
     V71PolicyParams params(V71ModelConfig::v71_tiny_test(), kFp32);
     params.init_seeded(0x710AULL);

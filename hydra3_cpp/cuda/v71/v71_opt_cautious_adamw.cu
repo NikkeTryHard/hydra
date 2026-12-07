@@ -198,9 +198,10 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
 
         const float m_hat = m_new * bc1_inv;
         const float v_hat = v_new * bc2_inv;
-        float upd = m_hat / (sqrtf(fmaxf(v_hat, 0.0F)) + cfg.eps);
+        const float u_raw = m_hat / (sqrtf(fmaxf(v_hat, 0.0F)) + cfg.eps);
+        float upd = u_raw;
         if (cfg.cautious) {
-            upd = (m_new * g > 0.0F) ? (upd * cautious_scale) : 0.0F;
+            upd = (m_new * g > 0.0F) ? (u_raw * cautious_scale) : 0.0F;
         }
 
         const std::uint8_t grp = (v.lr_group_id != nullptr) ? v.lr_group_id[i] : 0U;
@@ -210,9 +211,10 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
         const float w_old = v.param_f32[i];
         float w_new = w_old;
         if (do_wd) {
-            // Cautious Weight Decay (CWD, arXiv:2510.12402): apply decoupled WD only when
-            // aligned with the update direction (also halts zero-grad head decay during BC).
-            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (upd * w_old > 0.0F))) {
+            // Cautious Weight Decay (arXiv:2510.12402): gate on unmasked Adam step `u_raw`
+            // (avoiding 4x double-masking with Cautious-Adam; `u_raw == 0` when grad == 0,
+            // halting decay on unused heads such as critic.out_hl during BC).
+            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (u_raw * w_old > 0.0F))) {
                 w_new -= lr * cfg.weight_decay * w_old;
             }
             if (v.anchor_f32 != nullptr && cfg.anchor_wd > 0.0F) {

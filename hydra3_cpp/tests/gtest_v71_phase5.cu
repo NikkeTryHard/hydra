@@ -178,6 +178,10 @@ TEST(V71Phase5, VrpoExpectedSarsaZeroBiasAndLowerVariance) {
     Vu8 il(sz(kD), 1U), ic(sz(kD), 0U), ir(sz(kD), 0U), ik(sz(kT), 2U);
     Vf ilp, iqp, ov4(sz(kD) * 4U, 0.0F);
     std::mt19937_64 rng(0x7105ULL);
+    const auto wc12 = w_tilde4(kLam);
+    const auto u_cen = [&](double x) noexcept {
+        return (x / 90.0) * (wc12[0] - wc12[2]) + wc12[2];
+    };
     for (int t = 0; t < kT; ++t) {
         double v = 45.0;
         for (int s = 0; s < kS; ++s) {
@@ -186,7 +190,7 @@ TEST(V71Phase5, VrpoExpectedSarsaZeroBiasAndLowerVariance) {
             u2p4(F(v), kLam, &ov4[sz(d) * 4U]);
             if (s == 0) {
                 ilp.push_back(0.0F);
-                iqp.push_back(F(v));
+                iqp.push_back(F(u_cen(v)));
                 continue;
             }
             ip[sz(d)] = d - 1;
@@ -196,7 +200,7 @@ TEST(V71Phase5, VrpoExpectedSarsaZeroBiasAndLowerVariance) {
             for (int k = 0; k < 6; ++k) {
                 ch = (ch == 5 && u <= (acc += pi0[sz(k)])) ? k : ch;
                 ilp.push_back(lp0[sz(k)]);
-                iqp.push_back(F(v + (kRd[sz(k)] - mu)));
+                iqp.push_back(F(u_cen(v + (kRd[sz(k)] - mu))));
             }
             ic[sz(d)] = static_cast<u8>(ch);
             v += (kRd[sz(ch)] - mu);
@@ -206,7 +210,7 @@ TEST(V71Phase5, VrpoExpectedSarsaZeroBiasAndLowerVariance) {
         ik[sz(t)] = (v >= 45.0) ? ((ru * 45.0 < v - 45.0) ? 1U : 2U) : ((ru * 45.0 < v) ? 2U : 3U);
     }
     const VrpoIn in{ih, ip, io, il, ic, ir, ik, ilp, iqp};
-    const auto vr = run_vrpo({kG, kD, kNc, 1.0F, 0.95F, kLam, 0.0F, 1.0F, false}, in);
+    const auto vr = run_vrpo({kG, kD, kNc, 1.0F, 0.95F, kLam, 0.0F, 1.0F, true}, in);
     const DBuf hd(ih), pr(ip);
     const DBuf lc(il), rd(ir), rk(ik);
     const DBuf ov(ov4);

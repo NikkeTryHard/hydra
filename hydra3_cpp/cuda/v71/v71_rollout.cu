@@ -28,7 +28,12 @@ using MbV = kernels::V71MbGatherViews;
 using FIn = V71ForwardInputs;
 constexpr int kThr = 128;
 constexpr sz kTokE = pk::kUnpackedTokenElemsV71;
-static_assert(kEntCatDiscard == 0U && kEntCatCall == 1U && kEntCatRiichi == 2U);
+static_assert(kEntCatDiscard == 0U && kEntCatCall == 1U && kEntCatRiichi == 2U && kEntCatKan == 3U);
+
+__device__ __forceinline__ u8 decode_honba_bf16(u16 bits) {
+    const int h = __float2int_rn(__bfloat162float(__ushort_as_bfloat16(bits)) * 8.0F);
+    return static_cast<u8>(min(max(h, 0), 15));
+}
 
 void d2h(void* h, const void* d, sz n, cudaStream_t st) {
     cuda_check(cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, st), "v71_rollout d2h");
@@ -125,28 +130,28 @@ __global__ void __launch_bounds__(32, 1) v71_mb_off_k(MbCfg c, MbV v) {
 }
 
 struct SpIn {
-    mahcu::CompactArchiveViews t;
-    mahcu::PrivBeliefV71Views pb;
-    const float *lg, *v4;
-    int td;
-    u32 cap_d, cap_a, turn;
-    u64 seed;
-    float it;
+    mahcu::CompactArchiveViews t{};
+    mahcu::PrivBeliefV71Views pb{};
+    const float *lg = nullptr, *v4 = nullptr;
+    int td = 0;
+    u32 cap_d = 0U, cap_a = 0U, turn = 0U;
+    u64 seed = 0ULL;
+    float it = 1.0F;
 };
 
 struct SpOut {
-    mahcu::CompactArchiveViews a;
-    mahcu::PrivBeliefV71Views pb;
+    mahcu::CompactArchiveViews a{};
+    mahcu::PrivBeliefV71Views pb{};
 
     struct {
-        i32 *ext, *prev, *head;
-        u32* cur;
-        float *lp, *av4;
-    } o;
+        i32 *ext = nullptr, *prev = nullptr, *head = nullptr;
+        u32* cur = nullptr;
+        float *lp = nullptr, *av4 = nullptr, *av4_logits = nullptr;
+    } o{};
 
     struct {
-        u8 *ptok, *ch, *win, *cat;
-    } g;
+        u8 *ptok = nullptr, *ch = nullptr, *win = nullptr, *cat = nullptr, *honba = nullptr;
+    } g{};
 };
 
 __global__ void __launch_bounds__(128, 4) v71_gp_k(const float* s, const u16* sl, float* d, int n) {
@@ -172,7 +177,9 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
             const u32 r = off + static_cast<u32>(k);
             mx = fmaxf(mx, in.lg[r] * in.it);
             const int kd = out.o.ext ? in.t.desc_i8[static_cast<sz>(r) * 16U + 1U] : 0;
-            fl |= (kd == 9 || kd == 10) ? 1U : ((kd == 3) ? 2U : ((kd >= 4 && kd <= 8) ? 4U : 0U));
+            fl |= (kd == 9 || kd == 10)
+                ? 1U
+                : ((kd == 3) ? 2U : ((kd == 7 || kd == 8) ? 8U : ((kd >= 4 && kd <= 6) ? 4U : 0U)));
         }
         mx = wred<1>(mx);
         for (int k = tid; k < lc; k += 32) {
@@ -228,9 +235,15 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
                 out.a.slot[dst] = sl;
                 out.a.seat[dst] = st;
                 out.a.round_id[dst] = in.t.round_id[d];
+                if (out.g.honba != nullptr) {
+                    out.g.honba[dst] =
+                        decode_honba_bf16(in.t.tokens[static_cast<sz>(d) * kTokE + 2444U]);
+                }
                 out.a.step_flags[dst] = in.t.step_flags[d];
                 out.g.win[dst] = static_cast<u8>((fl & 1U) ? 1U : 0U);
-                out.g.cat[dst] = (fl & 2U) ? u8{2} : ((fl & 4U) ? u8{1} : u8{0});
+                out.g.cat[dst] = (fl & 2U)
+                    ? kEntCatRiichi
+                    : ((fl & 8U) ? kEntCatKan : ((fl & 4U) ? kEntCatCall : kEntCatDiscard));
                 out.o.lp[dst] = in.lg[cr] * in.it - lse;
                 const u32 key = static_cast<u32>(sl) * 4U + static_cast<u32>(st);
                 out.o.prev[dst] = out.o.head[key];
@@ -256,6 +269,9 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
         const float e = expf(z - fmaxf(vm, __shfl_xor_sync(0xFU, vm, 2)));
         const float sv = e + __shfl_xor_sync(0xFU, e, 1);
         out.o.av4[du * 4U + l] = e / fmaxf(sv + __shfl_xor_sync(0xFU, sv, 2), 1.0e-30F);
+        if (out.o.av4_logits != nullptr) {
+            out.o.av4_logits[du * 4U + l] = z;
+        }
     }
 }
 
@@ -306,6 +322,7 @@ __global__ void __launch_bounds__(kThr, 4) v71_gather_unpack_mb_kernel(MbCfg cfg
     ccp(v.dst_priv, v.src_priv, bu * 160ULL, su * 160ULL, 160);
     ccp(v.dst_b1, v.src_b1, bu * 34ULL, su * 34ULL, 34);
     ccp(v.dst_ret_v4, v.src_ret_v4, bu * 4ULL, su * 4ULL, 4);
+    ccp(v.dst_kyoku_start_p4, v.src_kyoku_start_p4, bu * 4ULL, su * 4ULL, 4);
     ccp(v.dst_b2a, v.src_b2a, bu * 3ULL, su * 3ULL, 3);
     ccp(v.dst_b2b, v.src_b2b, bu * 3ULL, su * 3ULL, 3);
     c1(v.dst_ch, v.src_ch, b, sd, u8{0});
@@ -315,6 +332,7 @@ __global__ void __launch_bounds__(kThr, 4) v71_gather_unpack_mb_kernel(MbCfg cfg
     c1(v.dst_adv, v.src_adv, b, sd, 0.0F);
     c1(v.dst_aw, v.src_aw, b, sd, 1.0F);
     c1(v.dst_cw, v.src_cw, b, sd, 1.0F);
+    c1(v.dst_score_delta, v.src_score_delta, b, sd, 0.0F);
 }
 
 void launch_v71_gather_unpack_mb(const MbCfg& c, const MbV& v, cudaStream_t s) {
@@ -335,19 +353,24 @@ V71SemiMdpArchive::V71SemiMdpArchive(u32 cap_dec_in, u32 cap_act_in, int max_gam
         throw std::invalid_argument("V71SemiMdpArchive capacities must be positive");
     }
     const sz cd = cap_dec, ca = cap_act, mg = static_cast<sz>(max_games);
+    const sz crn = mg * 4U * static_cast<sz>(kCrnKeyCount);
     ArenaPlanner p;
     for (bool c : {false, true}) {
         rp(p, arena, cd * kPackedTokenBytesV71, c, packed_tokens);
         rp(p, arena, ca * kActionWidth, c, desc_i8);
         rp(p, arena, cd, c, offsets, slot, prev_dec, old_logp, adv, actor_weight, critic_weight);
-        rp(p, arena, cd, c, legal_count, chosen_idx, seat, round_id, step_flags, is_win_choice);
-        rp(p, arena, cd, c, ent_category);
-        rp(p, arena, cd * 4U, c, old_value4, kyoku_term_p4, ret_v4);
+        rp(p, arena, cd, c, kyoku_score_delta, legal_count, chosen_idx, seat, round_id, honba_id);
+        rp(p, arena, cd, c, step_flags, is_win_choice, ent_category);
+        rp(p, arena, cd * 4U, c, old_value4, old_value4_logits, kyoku_start_p4, kyoku_term_p4);
+        rp(p, arena, cd * 4U, c, ret_v4);
         rp(p, arena, ca, c, anchor_cand_logp, ema_cand_logp);
         rp(p, arena, cd * kPrivFeatDim, c, priv_f32);
         rp(p, arena, cd * kTileFaces, c, b1_owner_u8);
         rp(p, arena, cd * 3U, c, b2a_tenpai_u8, b2b_waits_u64);
         rp(p, arena, mg * 4U, c, traj_head, d_scores4, d_ranks4);
+        rp(p, arena, crn, c, crn_kyoku_z, crn_opp_seen);
+        rp(p, arena, crn * 4U, c, crn_opp_v4_logits);
+        rp(p, arena, 16U, c, d_crn_stats);
         rp(p, arena, 4U, c, d_cursors, d_sigma_sp);
         if (!c) {
             arena.allocate(p.total_bytes(256U));
@@ -361,9 +384,13 @@ V71SemiMdpArchive::V71SemiMdpArchive(u32 cap_dec_in, u32 cap_act_in, int max_gam
 
 void V71SemiMdpArchive::reset_cursors(cudaStream_t s) {
     if (d_cursors != nullptr) {
+        const sz crn = static_cast<sz>(max_games) * 4U * static_cast<sz>(kCrnKeyCount);
         zm(d_cursors, 0, 16U, s);
         zm(traj_head, 0xFF, static_cast<sz>(max_games) * 16U, s);
         zm(d_sigma_sp, 0, 8U, s);
+        zm(crn_opp_seen, 0, crn, s);
+        zm(d_crn_stats, 0, 16U * sizeof(float), s);
+        zm(crn_kyoku_z, 0xFF, crn * sizeof(float), s);
     }
 }
 
@@ -463,8 +490,14 @@ V71RolloutStats V71RolloutCollector::collect_self_play(
     const SpOut so{
         {nullptr, a.desc_i8, a.offsets, a.legal_count, a.slot, a.seat, a.round_id, a.step_flags},
         {a.priv_f32, a.b1_owner_u8, a.b2a_tenpai_u8, a.b2b_waits_u64},
-        {m.ext, a.prev_dec, a.traj_head, a.d_cursors, a.old_logp, a.old_value4},
-        {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category}
+        {m.ext,
+         a.prev_dec,
+         a.traj_head,
+         a.d_cursors,
+         a.old_logp,
+         a.old_value4,
+         a.old_value4_logits},
+        {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category, a.honba_id}
     };
     const float it = 1.0F / temp;
     for (u32 turn = 0U; turn < 2048U; ++turn) {
@@ -529,8 +562,9 @@ void V71RolloutCollector::compute_ref_cand_logp(
         gv.dst_off = m.cv.offsets;
         gv.dst_lc = m.cv.legal_count;
         gv.dst_total_cands = m.cv.d_dec_cursor;
-        v71_mb_off_k<<<1U, 32U, 0U, s>>>({cb, ccap}, gv);
-        kernels::v71_gather_unpack_mb_kernel<<<static_cast<u32>(cb), kThr, 0U, s>>>({cb, ccap}, gv);
+        const MbCfg mc{cb, ccap};
+        v71_mb_off_k<<<1U, 32U, 0U, s>>>(mc, gv);
+        kernels::v71_gather_unpack_mb_kernel<<<static_cast<u32>(cb), kThr, 0U, s>>>(mc, gv);
         u32 cc = 0U;
         d2h(&cc, m.cv.d_dec_cursor, 4U, s);
         if (cc > 0U) {

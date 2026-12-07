@@ -1,14 +1,18 @@
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -20,210 +24,218 @@ namespace hydra3::v71 {
 
 namespace {
 
-constexpr std::size_t kMaxCachedOpponents = 8U;
-constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
+using sz = std::size_t;
+using u64 = std::uint64_t;
+using Path = std::filesystem::path;
+using VecSz = std::vector<sz>;
+using std::tie;
+using std::tuple;
+constexpr sz kMaxCachedOpponents = 8U;
+constexpr sz kNoIdx = std::numeric_limits<sz>::max();
 
-[[nodiscard]] bool is_anchor_filename(const std::filesystem::path& path) {
-    const std::string fname = path.filename().string();
-    return fname == "bc_anchor.safetensors" || fname.starts_with("anchor");
-}
-
-[[nodiscard]] bool is_milestone_filename(const std::filesystem::path& path) {
-    const std::string fname = path.filename().string();
-    return fname.contains("milestone") || fname.starts_with("ms_");
-}
-
-[[nodiscard]] std::uint64_t parse_stem_gen(
-    const std::filesystem::path& path,
-    std::uint64_t fallback
-) noexcept {
+u64 parse_stem_gen(const Path& path, u64 fb) noexcept {
     const std::string stem = path.stem().string();
-    std::uint64_t parsed = 0U;
-    bool found_digit = false;
+    u64 v = 0U;
+    bool hit = false;
     for (const char ch : stem) {
         if (ch >= '0' && ch <= '9') {
-            parsed = parsed * 10U + static_cast<std::uint64_t>(ch - '0');
-            found_digit = true;
-        } else if (found_digit) {
+            v = v * 10U + static_cast<u64>(ch - '0');
+            hit = true;
+        } else if (hit) {
             break;
         }
     }
-    return found_digit ? parsed : fallback;
+    return hit ? v : fb;
 }
 
-[[nodiscard]] std::uint64_t infer_snapshot_gen(
-    const std::filesystem::path& path,
-    std::uint64_t fallback
-) noexcept {
+u64 infer_snapshot_gen(const Path& path, u64 fb) noexcept {
     try {
-        const V71CheckpointMeta meta = read_v71_checkpoint_meta(path);
-        if (meta.updates > 0U) {
-            return meta.updates;
+        if (const V71CheckpointMeta m = read_v71_checkpoint_meta(path); m.updates > 0U) {
+            return m.updates;
         }
     } catch (...) {
-        return parse_stem_gen(path, fallback);
+        return parse_stem_gen(path, fb);
     }
-    return parse_stem_gen(path, fallback);
+    return parse_stem_gen(path, fb);
 }
 
-[[nodiscard]] bool contains_idx(const std::vector<std::size_t>& chosen, std::size_t idx) noexcept {
-    return std::ranges::find(chosen, idx) != chosen.end();
+bool has_idx(const VecSz& v, sz idx) noexcept {
+    return std::ranges::find(v, idx) != v.end();
 }
 
-[[nodiscard]] std::size_t pick_weighted_index(
-    const std::vector<std::size_t>& candidates,
-    const std::vector<double>& weights,
-    std::mt19937_64& rng
-) {
-    if (candidates.empty()) {
+sz pick_weighted(const VecSz& cands, const std::vector<double>& w, std::mt19937_64& rng) {
+    if (cands.empty()) {
         return kNoIdx;
     }
-    double total = 0.0;
-    for (const double w : weights) {
-        if (std::isfinite(w) && w > 0.0) {
-            total += w;
+    double tot = 0.0;
+    for (const double x : w) {
+        tot += (std::isfinite(x) && x > 0.0) ? x : 0.0;
+    }
+    if (!(tot > 0.0)) {
+        return cands[std::uniform_int_distribution<sz>(0U, cands.size() - 1U)(rng)];
+    }
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
+    for (sz i = 0U; i < cands.size(); ++i) {
+        const double x = (std::isfinite(w[i]) && w[i] > 0.0) ? w[i] : 0.0;
+        if (r <= x) {
+            return cands[i];
         }
+        r -= x;
     }
-    if (!(total > 0.0)) {
-        std::uniform_int_distribution<std::size_t> uid(0U, candidates.size() - 1U);
-        return candidates[uid(rng)];
-    }
-    std::uniform_real_distribution<double> udist(0.0, total);
-    double r = udist(rng);
-    for (std::size_t i = 0U; i < candidates.size(); ++i) {
-        const double w = (std::isfinite(weights[i]) && weights[i] > 0.0) ? weights[i] : 0.0;
-        if (r <= w) {
-            return candidates[i];
-        }
-        r -= w;
-    }
-    return candidates.back();
+    return cands.back();
 }
 
-[[nodiscard]] std::vector<std::size_t> collect_unused_by_tier(
-    const std::vector<V71PfspEntry>& entries,
-    const std::vector<std::size_t>& chosen,
-    PfspTier tier
-) {
-    std::vector<std::size_t> out;
-    for (std::size_t i = 0U; i < entries.size(); ++i) {
-        if (entries[i].tier == tier && !contains_idx(chosen, i)) {
+VecSz unused_by_tier(const std::vector<V71PfspEntry>& es, const VecSz& ch, PfspTier t) {
+    VecSz out;
+    for (sz i = 0U; i < es.size(); ++i) {
+        if (es[i].tier == t && !has_idx(ch, i)) {
             out.push_back(i);
         }
     }
     return out;
 }
 
-[[nodiscard]] std::vector<std::size_t> collect_all_unused(
-    const std::vector<V71PfspEntry>& entries,
-    const std::vector<std::size_t>& chosen
-) {
-    std::vector<std::size_t> out;
-    out.reserve(entries.size());
-    for (std::size_t i = 0U; i < entries.size(); ++i) {
-        if (!contains_idx(chosen, i)) {
+VecSz all_unused(const std::vector<V71PfspEntry>& es, const VecSz& ch) {
+    VecSz out;
+    out.reserve(es.size());
+    for (sz i = 0U; i < es.size(); ++i) {
+        if (!has_idx(ch, i)) {
             out.push_back(i);
         }
     }
     return out;
 }
 
-[[nodiscard]] std::size_t pick_recent_weighted(
-    const std::vector<V71PfspEntry>& entries,
-    const std::vector<std::size_t>& candidates,
-    std::mt19937_64& rng
-) {
-    if (candidates.empty()) {
+sz pick_recent(const std::vector<V71PfspEntry>& es, const VecSz& cands, std::mt19937_64& rng) {
+    if (cands.empty()) {
         return kNoIdx;
     }
-    std::vector<std::size_t> sorted = candidates;
-    std::ranges::sort(sorted, [&](std::size_t a, std::size_t b) {
-        if (entries[a].gen_added != entries[b].gen_added) {
-            return entries[a].gen_added < entries[b].gen_added;
-        }
-        return a < b;
+    VecSz s = cands;
+    std::ranges::sort(s, [&](sz a, sz b) {
+        return (es[a].gen_added != es[b].gen_added) ? (es[a].gen_added < es[b].gen_added) : (a < b);
     });
-    std::vector<double> weights(sorted.size(), 1.0);
-    for (std::size_t rank = 0U; rank < sorted.size(); ++rank) {
-        weights[rank] = 1.0 + 0.25 * static_cast<double>(rank);
+    std::vector<double> w(s.size(), 1.0);
+    for (sz rk = 0U; rk < s.size(); ++rk) {
+        w[rk] = 1.0 + 0.25 * static_cast<double>(rk);
     }
-    return pick_weighted_index(sorted, weights, rng);
+    return pick_weighted(s, w, rng);
 }
 
-[[nodiscard]] std::vector<int> split_cohort_games(int total_games, int num_slots) {
-    if (total_games <= 0 || num_slots <= 0) {
+// 4/16-aligned cohort splitting: prefers multiples of 16 when tot >= 16*n, else multiples of 4.
+std::vector<int> split_cohort_games(int tot, int slots) {
+    if (tot <= 0 || slots <= 0) {
         return {};
     }
-    const int n = std::min(num_slots, total_games);
-    std::vector<int> counts(static_cast<std::size_t>(n), 0);
-    if (total_games >= 4 * n) {
-        const int blocks = total_games / 4;
-        const int rem = total_games % 4;
-        const int base_b = blocks / n;
-        const int extra_b = blocks % n;
-        for (int i = 0; i < n; ++i) {
-            const int b = base_b + ((i < extra_b) ? 1 : 0);
-            counts[static_cast<std::size_t>(i)] = b * 4 + ((i < rem) ? 1 : 0);
-        }
-    } else {
-        const int base = total_games / n;
-        const int extra = total_games % n;
-        for (int i = 0; i < n; ++i) {
-            counts[static_cast<std::size_t>(i)] = base + ((i < extra) ? 1 : 0);
-        }
+    const int n = std::min(slots, tot);
+    const int blk = (tot >= 16 * n) ? 16 : ((tot >= 4 * n) ? 4 : 1);
+    const int nb = tot / blk;
+    const int base = nb / n;
+    const int ex = nb % n;
+    std::vector<int> c(static_cast<sz>(n), 0);
+    for (int i = 0; i < n; ++i) {
+        c[static_cast<sz>(i)] = (base + ((i < ex) ? 1 : 0)) * blk;
     }
-    return counts;
+    int rem = tot % blk;
+    const int r4 = rem / 4;
+    for (int i = 0; i < r4; ++i) {
+        c[static_cast<sz>((ex + i) % n)] += 4;
+    }
+    rem %= 4;
+    for (int i = 0; i < rem; ++i) {
+        c[static_cast<sz>((ex + r4 + i) % n)] += 1;
+    }
+    return c;
 }
 
-void prune_tier_oldest(std::vector<V71PfspEntry>& entries, PfspTier tier, int max_keep) {
+void prune_tier_oldest(std::vector<V71PfspEntry>& es, PfspTier t, int max_keep) {
     if (max_keep <= 0) {
         return;
     }
     for (;;) {
-        int count = 0;
-        std::size_t oldest_idx = kNoIdx;
-        for (std::size_t i = 0U; i < entries.size(); ++i) {
-            if (entries[i].tier != tier) {
+        int cnt = 0;
+        sz old_i = kNoIdx;
+        for (sz i = 0U; i < es.size(); ++i) {
+            if (es[i].tier != t) {
                 continue;
             }
-            ++count;
-            if (oldest_idx == kNoIdx || entries[i].gen_added < entries[oldest_idx].gen_added) {
-                oldest_idx = i;
+            ++cnt;
+            if (old_i == kNoIdx || es[i].gen_added < es[old_i].gen_added) {
+                old_i = i;
             }
         }
-        if (count <= max_keep || oldest_idx == kNoIdx) {
+        if (cnt <= max_keep || old_i == kNoIdx) {
             break;
         }
-        entries[oldest_idx].cached.reset();
-        entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(oldest_idx));
+        es[old_i].cached.reset();
+        es.erase(es.begin() + static_cast<std::ptrdiff_t>(old_i));
     }
 }
 
-void trim_gpu_cache_except(
-    std::vector<V71PfspEntry>& entries,
-    const std::vector<std::size_t>& keep_indices
-) noexcept {
-    std::size_t loaded = 0U;
-    for (const V71PfspEntry& e : entries) {
-        if (e.cached != nullptr) {
-            ++loaded;
+void trim_cache(std::vector<V71PfspEntry>& es, const VecSz& keep) noexcept {
+    sz n = 0U;
+    for (const V71PfspEntry& e : es) {
+        n += (e.cached != nullptr) ? 1U : 0U;
+    }
+    for (sz i = 0U; i < es.size() && n > kMaxCachedOpponents; ++i) {
+        if (es[i].cached != nullptr && !has_idx(keep, i)) {
+            es[i].cached.reset();
+            --n;
         }
     }
-    if (loaded <= kMaxCachedOpponents) {
-        return;
-    }
-    for (std::size_t i = 0U; i < entries.size() && loaded > kMaxCachedOpponents; ++i) {
-        if (entries[i].cached != nullptr && !contains_idx(keep_indices, i)) {
-            entries[i].cached.reset();
-            --loaded;
+}
+
+std::string esc_json(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4U);
+    for (const char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
         }
+        out.push_back(c);
     }
+    return out;
+}
+
+bool rd_json_str(std::string_view s, std::string_view qk, std::string& out) {
+    const sz k = s.find(qk);
+    const sz col = (k == std::string_view::npos) ? k : s.find(':', k + qk.size());
+    const sz q0 = (col == std::string_view::npos) ? col : s.find('"', col + 1U);
+    if (q0 == std::string_view::npos) {
+        return false;
+    }
+    out.clear();
+    for (sz i = q0 + 1U; i < s.size(); ++i) {
+        if (s[i] == '"') {
+            return true;
+        }
+        if (s[i] == '\\' && i + 1U < s.size()) {
+            ++i;
+        }
+        out.push_back(s[i]);
+    }
+    return false;
+}
+
+bool rd_json_dbl(std::string_view s, std::string_view qk, double& out) noexcept {
+    const sz k = s.find(qk);
+    const sz col = (k == std::string_view::npos) ? k : s.find(':', k + qk.size());
+    const sz st = (col == std::string_view::npos) ? col : s.find_first_not_of(" \t\n\r", col + 1U);
+    if (st == std::string_view::npos) {
+        return false;
+    }
+    double v = 0.0;
+    const auto [p, ec] = std::from_chars(s.data() + st, s.data() + s.size(), v);
+    if (ec != std::errc{} || p == s.data() + st || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
 }
 
 }  // namespace
 
 V71PfspPool::V71PfspPool(
-    std::filesystem::path league_dir,
+    Path league_dir,
     PrecisionMode precision,
     int max_recent,
     int max_milestone
@@ -235,37 +247,25 @@ V71PfspPool::V71PfspPool(
     scan_directory();
 }
 
-void V71PfspPool::register_anchor(
-    const std::filesystem::path& path,
-    const V71PolicyParams* already_loaded
-) {
+void V71PfspPool::register_anchor(const Path& path, const V71PolicyParams* already_loaded) {
     anchor_ptr_ = already_loaded;
     const std::string name =
         path.empty() ? std::string("bc_anchor.safetensors") : path.filename().string();
     for (V71PfspEntry& e : entries_) {
         if (e.tier == PfspTier::Anchor || (!path.empty() && e.path == path) || e.name == name) {
-            e.name = name;
-            e.path = path;
-            e.tier = PfspTier::Anchor;
+            tie(e.name, e.path, e.tier) = tuple{name, path, PfspTier::Anchor};
             if (already_loaded != nullptr) {
                 e.cached.reset();
             }
             return;
         }
     }
-    V71PfspEntry entry{};
-    entry.name = name;
-    entry.path = path;
-    entry.tier = PfspTier::Anchor;
-    entry.gen_added = 0U;
-    entries_.push_back(std::move(entry));
+    V71PfspEntry e{};
+    tie(e.name, e.path, e.tier, e.gen_added) = tuple{name, path, PfspTier::Anchor, u64{0U}};
+    entries_.push_back(std::move(e));
 }
 
-void V71PfspPool::register_snapshot(
-    const std::filesystem::path& path,
-    std::uint64_t gen,
-    bool is_milestone
-) {
+void V71PfspPool::register_snapshot(const Path& path, u64 gen, bool is_milestone) {
     if (path.empty()) {
         return;
     }
@@ -273,26 +273,40 @@ void V71PfspPool::register_snapshot(
     const PfspTier tier = is_milestone ? PfspTier::Milestone : PfspTier::Recent;
     for (V71PfspEntry& e : entries_) {
         if (e.path == path || e.name == name) {
-            if (e.tier != PfspTier::Anchor) {
-                e.path = path;
-                e.gen_added = std::max(e.gen_added, gen);
-                if (is_milestone) {
-                    e.tier = PfspTier::Milestone;
-                }
+            if (e.tier != PfspTier::Anchor && e.tier != PfspTier::Exploiter) {
+                tie(e.path, e.gen_added) = tuple{path, std::max(e.gen_added, gen)};
+                e.tier = is_milestone ? PfspTier::Milestone : e.tier;
                 e.cached.reset();
             }
             return;
         }
     }
-    V71PfspEntry entry{};
-    entry.name = name;
-    entry.path = path;
-    entry.tier = tier;
-    entry.gen_added = gen;
-    entries_.push_back(std::move(entry));
-
+    V71PfspEntry e{};
+    tie(e.name, e.path, e.tier, e.gen_added) = tuple{name, path, tier, gen};
+    entries_.push_back(std::move(e));
     prune_tier_oldest(entries_, PfspTier::Recent, max_recent_);
     prune_tier_oldest(entries_, PfspTier::Milestone, max_milestone_);
+}
+
+void V71PfspPool::register_exploiter(const Path& path, u64 gen) {
+    if (path.empty()) {
+        return;
+    }
+    const std::string name = path.filename().string();
+    for (V71PfspEntry& e : entries_) {
+        if (e.path == path || e.name == name) {
+            if (e.tier != PfspTier::Anchor) {
+                tie(e.path, e.tier, e.gen_added) =
+                    tuple{path, PfspTier::Exploiter, std::max(e.gen_added, gen)};
+                e.cached.reset();
+            }
+            return;
+        }
+    }
+    V71PfspEntry e{};
+    tie(e.name, e.path, e.tier, e.gen_added) = tuple{name, path, PfspTier::Exploiter, gen};
+    entries_.push_back(std::move(e));
+    prune_tier_oldest(entries_, PfspTier::Exploiter, std::max(max_milestone_, 16));
 }
 
 void V71PfspPool::scan_directory() {
@@ -300,7 +314,7 @@ void V71PfspPool::scan_directory() {
     if (league_dir_.empty() || !std::filesystem::is_directory(league_dir_, ec) || ec) {
         return;
     }
-    std::vector<std::filesystem::path> files;
+    std::vector<Path> files;
     for (const auto& de : std::filesystem::directory_iterator(league_dir_, ec)) {
         if (ec) {
             break;
@@ -309,31 +323,131 @@ void V71PfspPool::scan_directory() {
         if (!de.is_regular_file(fec) || fec) {
             continue;
         }
-        const std::filesystem::path& p = de.path();
-        if (p.extension() == ".safetensors") {
+        const Path& p = de.path();
+        const std::string fn = p.filename().string();
+        const bool comp = fn.ends_with(".ema.safetensors") || fn.ends_with(".priv.safetensors") ||
+            fn.ends_with(".priv_ema.safetensors");
+        if (p.extension() == ".safetensors" && !comp) {
             files.push_back(p);
         }
     }
     std::ranges::sort(files);
-    for (const std::filesystem::path& p : files) {
-        const std::string fname = p.filename().string();
-        bool exists = false;
-        for (const V71PfspEntry& e : entries_) {
-            if (e.path == p || e.name == fname) {
-                exists = true;
-                break;
-            }
-        }
+    for (const Path& p : files) {
+        const std::string fn = p.filename().string();
+        const bool exists = std::ranges::any_of(entries_, [&](const V71PfspEntry& e) {
+            return e.path == p || e.name == fn;
+        });
         if (exists || !is_v71_checkpoint(p)) {
             continue;
         }
-        if (is_anchor_filename(p)) {
+        if (fn == "bc_anchor.safetensors" || fn.starts_with("anchor")) {
             register_anchor(p, anchor_ptr_);
             continue;
         }
-        const std::uint64_t gen =
-            infer_snapshot_gen(p, static_cast<std::uint64_t>(entries_.size()));
-        register_snapshot(p, gen, is_milestone_filename(p));
+        const u64 gen = infer_snapshot_gen(p, static_cast<u64>(entries_.size()));
+        if (fn.starts_with("exploiter")) {
+            register_exploiter(p, gen);
+        } else {
+            register_snapshot(p, gen, fn.contains("milestone") || fn.starts_with("ms_"));
+        }
+    }
+}
+
+void V71PfspPool::save_stats_json(const Path& path) const {
+    if (path.empty()) {
+        return;
+    }
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    auto fin = [](double v, double fb) noexcept {
+        return std::isfinite(v) ? v : fb;
+    };
+    std::string out = R"({"version":1,"entries":[)";
+    constexpr std::string_view kE =
+        R"({{"name":"{}","tier":{},"gen_added":{},"games_played":{:.6f},"sum_focal_rank":{:.6f},"ema_focal_rank":{:.6f}}})";
+    for (sz i = 0U; i < entries_.size(); ++i) {
+        const V71PfspEntry& e = entries_[i];
+        if (i > 0U) {
+            out.push_back(',');
+        }
+        const auto ti = static_cast<unsigned int>(e.tier);
+        const double gp = fin(e.games_played, 0.0);
+        const double sr = fin(e.sum_focal_rank, 0.0);
+        out +=
+            std::format(kE, esc_json(e.name), ti, e.gen_added, gp, sr, fin(e.ema_focal_rank, 2.5));
+    }
+    out += "]}\n";
+    const Path tmp = path.string() + ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open() || !(ofs << out) || !ofs.flush().good()) {
+            throw std::runtime_error("failed to write PFSP stats temp file: " + tmp.string());
+        }
+    }
+    std::filesystem::rename(tmp, path);
+}
+
+void V71PfspPool::load_stats_json(const Path& path) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) {
+        return;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return;
+    }
+    const std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string_view sv(body);
+    const sz ek = sv.find("\"entries\"");
+    const sz arr = (ek == std::string_view::npos) ? ek : sv.find('[', ek);
+    if (arr == std::string_view::npos) {
+        return;
+    }
+    bool in_str = false;
+    bool esc = false;
+    int depth = 0;
+    sz obj_st = std::string_view::npos;
+    for (sz i = arr + 1U; i < sv.size(); ++i) {
+        const char c = sv[i];
+        if (in_str) {
+            in_str = esc || (c != '"');
+            esc = !esc && (c == '\\');
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            continue;
+        }
+        if (c == ']' && depth == 0) {
+            break;
+        }
+        if (c == '{') {
+            if (depth++ == 0) {
+                obj_st = i;
+            }
+        } else if (c == '}' && --depth == 0 && obj_st != std::string_view::npos) {
+            const std::string_view obj = sv.substr(obj_st + 1U, i - obj_st - 1U);
+            obj_st = std::string_view::npos;
+            std::string name;
+            if (!rd_json_str(obj, "\"name\"", name)) {
+                continue;
+            }
+            for (V71PfspEntry& e : entries_) {
+                if (e.name == name) {
+                    double v = 0.0;
+                    if (rd_json_dbl(obj, "\"games_played\"", v) && v >= 0.0) {
+                        e.games_played = v;
+                    }
+                    if (rd_json_dbl(obj, "\"sum_focal_rank\"", v) && v >= 0.0) {
+                        e.sum_focal_rank = v;
+                    }
+                    (void)rd_json_dbl(obj, "\"ema_focal_rank\"", e.ema_focal_rank);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -341,14 +455,10 @@ double V71PfspPool::wilson_lcb_hardness(double games, double sum_rank) noexcept 
     if (!(games > 0.0) || !std::isfinite(games) || !std::isfinite(sum_rank)) {
         return 0.5;
     }
-    const double mean_rank = sum_rank / games;
-    const double p = std::clamp((mean_rank - 1.0) / 3.0, 0.0, 1.0);
-    constexpr double kZ = 1.0;
-    constexpr double kZ2 = kZ * kZ;
-    const double denom = 1.0 + kZ2 / games;
-    const double center = p + kZ2 / (2.0 * games);
-    const double rad = kZ * std::sqrt(std::max(0.0, (p * (1.0 - p) + kZ2 / (4.0 * games)) / games));
-    return std::clamp((center - rad) / denom, 0.0, 1.0);
+    const double p = std::clamp((sum_rank / games - 1.0) / 3.0, 0.0, 1.0);
+    const double denom = 1.0 + 1.0 / games;
+    const double rad = std::sqrt(std::max(0.0, (p * (1.0 - p) + 0.25 / games) / games));
+    return std::clamp(((p + 0.5 / games) - rad) / denom, 0.0, 1.0);
 }
 
 const V71PolicyParams* V71PfspPool::ensure_loaded(V71PfspEntry& e, cudaStream_t stream) {
@@ -371,85 +481,69 @@ const V71PolicyParams* V71PfspPool::ensure_loaded(V71PfspEntry& e, cudaStream_t 
 std::vector<V71LeagueSubCohort> V71PfspPool::sample_sub_cohorts(
     int total_league_games,
     int num_cohorts,
-    std::uint64_t seed,
+    u64 seed,
     cudaStream_t stream
 ) {
     if (total_league_games <= 0 || entries_.empty()) {
         return {};
     }
     const int m = std::clamp(num_cohorts, 1, kPfspMaxSubCohorts);
-    const int target_slots = std::min({m, static_cast<int>(entries_.size()), total_league_games});
+    const int n_sl = std::min({m, static_cast<int>(entries_.size()), total_league_games});
     std::mt19937_64 rng(derive_seed(seed, "v71/pfsp/cohorts", 0ULL));
-
-    std::vector<std::size_t> chosen;
-    chosen.reserve(static_cast<std::size_t>(target_slots));
-
-    auto pick_uniform = [&](const std::vector<std::size_t>& cands) -> std::size_t {
-        if (cands.empty()) {
+    VecSz ch;
+    ch.reserve(static_cast<sz>(n_sl));
+    auto pick_u = [&](const VecSz& c) -> sz {
+        return c.empty() ? kNoIdx : c[std::uniform_int_distribution<sz>(0U, c.size() - 1U)(rng)];
+    };
+    auto pick_h = [&](const VecSz& c) -> sz {
+        if (c.empty()) {
             return kNoIdx;
         }
-        std::uniform_int_distribution<std::size_t> uid(0U, cands.size() - 1U);
-        return cands[uid(rng)];
+        std::vector<double> w(c.size(), 0.0);
+        for (sz i = 0U; i < c.size(); ++i) {
+            const V71PfspEntry& e = entries_[c[i]];
+            const double sr = (e.games_played > 0.0) ? (e.games_played * e.ema_focal_rank) : 0.0;
+            const double h = wilson_lcb_hardness(e.games_played, sr) + 0.05;
+            w[i] = h * h;
+        }
+        return pick_weighted(c, w, rng);
     };
-
-    for (int slot = 0; slot < target_slots; ++slot) {
-        std::size_t picked = kNoIdx;
-        if (slot == 0) {
-            picked = pick_uniform(collect_unused_by_tier(entries_, chosen, PfspTier::Anchor));
-        } else if (slot == 1) {
-            picked = pick_recent_weighted(
-                entries_,
-                collect_unused_by_tier(entries_, chosen, PfspTier::Recent),
-                rng
-            );
-            if (picked == kNoIdx) {
-                picked =
-                    pick_uniform(collect_unused_by_tier(entries_, chosen, PfspTier::Milestone));
-            }
-        } else if (slot == 2) {
-            picked = pick_uniform(collect_unused_by_tier(entries_, chosen, PfspTier::Milestone));
-            if (picked == kNoIdx) {
-                picked = pick_recent_weighted(
-                    entries_,
-                    collect_unused_by_tier(entries_, chosen, PfspTier::Recent),
-                    rng
-                );
-            }
+    for (int sl = 0; sl < n_sl; ++sl) {
+        sz pk = kNoIdx;
+        if (sl == 0) {
+            pk = pick_u(unused_by_tier(entries_, ch, PfspTier::Anchor));
+        } else if (
+            const VecSz ex = unused_by_tier(entries_, ch, PfspTier::Exploiter);
+            n_sl >= 2 && sl == n_sl - 1 && !ex.empty()
+        ) {
+            pk = pick_h(ex);
+        } else if (sl == 1) {
+            pk = pick_recent(entries_, unused_by_tier(entries_, ch, PfspTier::Recent), rng);
+            pk = (pk != kNoIdx) ? pk : pick_u(unused_by_tier(entries_, ch, PfspTier::Milestone));
+        } else if (sl == 2) {
+            pk = pick_u(unused_by_tier(entries_, ch, PfspTier::Milestone));
+            pk = (pk != kNoIdx)
+                ? pk
+                : pick_recent(entries_, unused_by_tier(entries_, ch, PfspTier::Recent), rng);
         } else {
-            const std::vector<std::size_t> pool = collect_all_unused(entries_, chosen);
-            std::vector<double> w(pool.size(), 0.0);
-            for (std::size_t i = 0U; i < pool.size(); ++i) {
-                const V71PfspEntry& e = entries_[pool[i]];
-                const double h = wilson_lcb_hardness(e.games_played, e.sum_focal_rank) + 0.05;
-                w[i] = h * h;
-            }
-            picked = pick_weighted_index(pool, w, rng);
+            pk = pick_h(all_unused(entries_, ch));
         }
-        if (picked == kNoIdx) {
-            picked = pick_uniform(collect_all_unused(entries_, chosen));
-        }
-        if (picked != kNoIdx) {
-            chosen.push_back(picked);
+        pk = (pk != kNoIdx) ? pk : pick_u(all_unused(entries_, ch));
+        if (pk != kNoIdx) {
+            ch.push_back(pk);
         }
     }
-
-    if (chosen.empty()) {
+    if (ch.empty()) {
         return {};
     }
-    trim_gpu_cache_except(entries_, chosen);
-
-    const std::vector<int> game_counts =
-        split_cohort_games(total_league_games, static_cast<int>(chosen.size()));
+    trim_cache(entries_, ch);
+    const std::vector<int> gcnt =
+        split_cohort_games(total_league_games, static_cast<int>(ch.size()));
     std::vector<V71LeagueSubCohort> out;
-    out.reserve(game_counts.size());
-    for (std::size_t i = 0U; i < game_counts.size(); ++i) {
-        V71PfspEntry& e = entries_[chosen[i]];
-        V71LeagueSubCohort sub{};
-        sub.opponent = ensure_loaded(e, stream);
-        sub.opp_name = e.name;
-        sub.games = game_counts[i];
-        sub.focal_seat_offset = 0;
-        out.push_back(std::move(sub));
+    out.reserve(gcnt.size());
+    for (sz i = 0U; i < gcnt.size(); ++i) {
+        V71PfspEntry& e = entries_[ch[i]];
+        out.push_back(V71LeagueSubCohort{ensure_loaded(e, stream), e.name, gcnt[i], 0});
     }
     return out;
 }
@@ -465,6 +559,9 @@ void V71PfspPool::record_cohort_result(
     for (V71PfspEntry& e : entries_) {
         if (e.name == opp_name) {
             const auto dg = static_cast<double>(games);
+            e.ema_focal_rank = (e.games_played <= 0.0)
+                ? focal_mean_rank
+                : (0.75 * e.ema_focal_rank + 0.25 * focal_mean_rank);
             e.games_played += dg;
             e.sum_focal_rank += dg * focal_mean_rank;
             return;

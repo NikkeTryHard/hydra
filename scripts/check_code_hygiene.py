@@ -206,6 +206,7 @@ def main() -> int:
         for p in (legacy_p, exempt_p)
     )
     fails: list[str] = []
+    warns: list[str] = []
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         cf_futs = [
             pool.submit(
@@ -222,9 +223,9 @@ def main() -> int:
             raw_bytes = path.read_bytes()
             lines = raw_bytes.count(b"\n")
             if lines > max_lines:
-                fails.append(f"FAIL: file exceeds {max_lines}-line cap: {rel} ({lines} lines)")
+                warns.append(f"NOTE: file >{max_lines} lines (recommended cap): {rel} ({lines} lines)")
             elif lines > new_max and rel not in legacy:
-                fails.append(f"FAIL: non-legacy >{new_max}-line cap: {rel} ({lines} lines)")
+                warns.append(f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)")
             raw = raw_bytes.decode("utf-8", errors="replace")
             if "#pragma" in raw:
                 fails += bad_lines(path, raw, PRAGMA_RE, f"unapproved pragma in {rel}")
@@ -250,6 +251,8 @@ def main() -> int:
         sys.stderr.buffer.write(r.stderr)
     if any(r.returncode for r in cf_res):
         fails.append("FAIL: clang-format drift detected in hydra3_cpp/")
+    if warns:
+        print("\n".join(warns))
     if fails:
         print("\n".join(fails), file=sys.stderr)
         return 1

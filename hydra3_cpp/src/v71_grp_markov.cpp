@@ -309,41 +309,120 @@ void V71GrpMarkovTable::refresh_online_table(float prior_strength) {
     online_ready_ = true;
 }
 
+std::array<std::array<float, 4>, 4> V71GrpMarkovTable::predict_blended_marginals(
+    const V71KyokuState& st
+) const {
+    const std::array<std::array<float, 4>, 4> p_off = predict_marginals(st);
+    if (!online_ready_) {
+        return p_off;
+    }
+
+    std::array<std::array<double, 4>, 4> m{};
+    bool any_blended = false;
+    const auto prior = static_cast<double>(online_prior_);
+    for (int s = 0; s < 4; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        const auto slot = static_cast<std::size_t>(bucket_index(st, s));
+        const double cnt = bucket_totals_[slot];
+        const double denom = cnt + prior;
+        if (cnt > 0.0 && denom > 0.0) {
+            any_blended = true;
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                m[su][r] = (cnt * static_cast<double>(cached_online_[slot][r]) +
+                            prior * static_cast<double>(p_off[su][r])) /
+                    denom;
+            }
+        } else {
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                m[su][r] = static_cast<double>(p_off[su][r]);
+            }
+        }
+    }
+    if (!any_blended) {
+        return p_off;
+    }
+
+    // Sinkhorn-Knopp projection onto the 4x4 Birkhoff polytope (sum_r = sum_s = 1).
+    for (std::size_t s = 0U; s < 4U; ++s) {
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            m[s][r] = std::max(m[s][r], 1.0e-9);
+        }
+    }
+    constexpr int kSinkhornIters = 64;
+    for (int iter = 0; iter < kSinkhornIters; ++iter) {
+        for (std::size_t s = 0U; s < 4U; ++s) {
+            const double rs = m[s][0] + m[s][1] + m[s][2] + m[s][3];
+            const double inv_r = (rs > 0.0) ? (1.0 / rs) : 0.25;
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                m[s][r] *= inv_r;
+            }
+        }
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            const double cs = m[0][r] + m[1][r] + m[2][r] + m[3][r];
+            const double inv_c = (cs > 0.0) ? (1.0 / cs) : 0.25;
+            for (std::size_t s = 0U; s < 4U; ++s) {
+                m[s][r] *= inv_c;
+            }
+        }
+        double max_err = 0.0;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            const double rs = m[i][0] + m[i][1] + m[i][2] + m[i][3];
+            const double cs = m[0][i] + m[1][i] + m[2][i] + m[3][i];
+            max_err = std::max({max_err, std::abs(rs - 1.0), std::abs(cs - 1.0)});
+        }
+        if (max_err < 1.0e-7) {
+            break;
+        }
+    }
+
+    std::array<std::array<float, 4>, 4> out{};
+    for (std::size_t s = 0U; s < 4U; ++s) {
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            out[s][r] = static_cast<float>(m[s][r]);
+        }
+    }
+    return out;
+}
+
 std::array<float, 4> V71GrpMarkovTable::seat_placement_probs(
     const V71KyokuState& st,
     int seat
 ) const {
     const int s = std::clamp(seat, 0, 3);
-    const std::array<std::array<float, 4>, 4> marg = predict_marginals(st);
-    const std::array<float, 4>& p_off = marg[static_cast<std::size_t>(s)];
-    if (!online_ready_) {
-        return p_off;
-    }
+    return predict_blended_marginals(st)[static_cast<std::size_t>(s)];
+}
 
-    const auto slot = static_cast<std::size_t>(bucket_index(st, s));
-    const double cnt = bucket_totals_[slot];
-    const auto prior = static_cast<double>(online_prior_);
-    const double denom = cnt + prior;
-    if (cnt <= 0.0 || denom <= 0.0) {
-        return p_off;
-    }
+float V71GrpMarkovTable::sigma_sp(float ppo_lambda) noexcept {
+    const double lam = std::isfinite(ppo_lambda) ? static_cast<double>(ppo_lambda) : 0.0;
+    const double var = (lam * lam + 6.0 * lam + 33.0) / 192.0;
+    const double sig = std::sqrt(std::max(var, 0.0));
+    return std::max(static_cast<float>(sig), 1.0e-6F);
+}
 
-    std::array<double, 4> blended{};
-    double sum = 0.0;
-    for (std::size_t r = 0U; r < 4U; ++r) {
-        const double val = (cnt * static_cast<double>(cached_online_[slot][r]) +
-                            prior * static_cast<double>(p_off[r])) /
-            denom;
-        blended[r] = val;
-        sum += val;
-    }
-    const double inv = (sum > 0.0) ? (1.0 / sum) : 0.25;
+std::array<float, 4> V71GrpMarkovTable::w_tilde(float ppo_lambda) noexcept {
+    const double lam = std::isfinite(ppo_lambda) ? static_cast<double>(ppo_lambda) : 0.0;
+    const double var = (lam * lam + 6.0 * lam + 33.0) / 192.0;
+    const double sig = std::max(std::sqrt(std::max(var, 0.0)), 1.0e-6);
+    const double inv_sig = 1.0 / sig;
+    const double w_bar = (9.0 - lam) / 24.0;
     return {
-        static_cast<float>(blended[0] * inv),
-        static_cast<float>(blended[1] * inv),
-        static_cast<float>(blended[2] * inv),
-        static_cast<float>(blended[3] * inv),
+        static_cast<float>((1.0 - w_bar) * inv_sig),
+        static_cast<float>((0.5 - w_bar) * inv_sig),
+        static_cast<float>((0.0 - w_bar) * inv_sig),
+        static_cast<float>((-lam / 6.0 - w_bar) * inv_sig),
     };
+}
+
+float V71GrpMarkovTable::centered_utility(
+    const std::array<float, 4>& p4,
+    float ppo_lambda
+) noexcept {
+    const std::array<float, 4> wt = w_tilde(ppo_lambda);
+    const double acc = static_cast<double>(p4[0]) * static_cast<double>(wt[0]) +
+        static_cast<double>(p4[1]) * static_cast<double>(wt[1]) +
+        static_cast<double>(p4[2]) * static_cast<double>(wt[2]) +
+        static_cast<double>(p4[3]) * static_cast<double>(wt[3]);
+    return static_cast<float>(acc);
 }
 
 float V71GrpMarkovTable::placement_utility(

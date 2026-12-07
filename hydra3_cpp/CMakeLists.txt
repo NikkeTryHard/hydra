@@ -246,6 +246,7 @@ add_library(hydra3_nn STATIC
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
     src/v71_grp_markov.cpp
+    src/ppo_v71_critic.cpp
     src/evaluator.cpp
     src/evaluator_v71.cpp
 )
@@ -413,7 +414,10 @@ set_tests_properties(hydra3_gtest_v71_wire PROPERTIES LABELS "gpu;unit;v71;parit
 
 add_executable(hydra3_gtest_v71_rl
     tests/gtest_v71_rl.cu
+    tests/gtest_v71_rl_remediation.cu
     src/ppo_league_pfsp.cpp
+    src/ppo_v71_step.cpp
+    src/cli_ppo_v71.cpp
 )
 target_link_libraries(hydra3_gtest_v71_rl PRIVATE hydra3_v71_kernels hydra3_nn mahcu_cuda GTest::gtest_main)
 target_compile_definitions(hydra3_gtest_v71_rl PRIVATE

@@ -44,6 +44,8 @@ struct SideCombat {
     std::uint64_t ron = 0U, tsumo = 0U, houjuu = 0U, rii_opp = 0U, rii_take = 0U;
     std::uint64_t call_opp = 0U, call_take = 0U, orii_opp = 0U, orii_take = 0U;
     std::uint64_t tedashi = 0U, tsumogiri = 0U;
+    std::array<std::uint64_t, 4> round_dec{};
+    std::array<std::uint64_t, 4> round_call{};
 };
 
 struct EvalState {
@@ -78,7 +80,7 @@ struct EvalState {
         const std::size_t o_u16 = p.reserve<std::uint16_t>(g * 2497U, 64U);
         const std::size_t o_i8 = p.reserve<std::int8_t>(a * 32U, 64U);
         const std::size_t o_u32 = p.reserve<std::uint32_t>(g * 3U + 6U, 64U);
-        const std::size_t o_u8 = p.reserve<std::uint8_t>(g * 4U, 64U);
+        const std::size_t o_u8 = p.reserve<std::uint8_t>(g * 5U, 64U);
         const std::size_t o_f32 = p.reserve<float>(g * 2496U + a, 64U);
         arena.allocate(p.total_bytes(256U));
         arena.zero_async(s);
@@ -97,6 +99,7 @@ struct EvalState {
         turn.legal_count = u8;
         turn.seat = u8 + g;
         turn.step_flags = u8 + g * 2U;
+        turn.round_id = u8 + g * 4U;
         d_idx = u32 + g;
         gv.row_idx = d_idx;
         gv.src_tok = turn.tokens;
@@ -111,7 +114,7 @@ struct EvalState {
         gv.dst_overflow_cnt = turn.d_dec_cursor + 5;
         d_logits = f32 + g * 2496U;
         h_slot.resize(g);
-        h_u8.resize(g * 3U);
+        h_u8.resize(g * 4U);
         h_off.resize(g);
         h_desc.resize(a * 16U);
         h_logits.resize(a);
@@ -144,6 +147,10 @@ void record_combat(EvalState& st, std::size_t du, int bk) {
     sc.tedashi += (ck == 1) ? 1U : 0U;
     sc.tsumogiri += (ck == 2) ? 1U : 0U;
     const std::uint64_t tc = (ck >= 4 && ck <= 6) ? 1U : 0U;
+    const auto rid = static_cast<std::size_t>(st.h_u8[3U * st.g_stride + du]);
+    const std::size_t rb = std::min<std::size_t>(rid / 2U, 3U);
+    ++sc.round_dec[rb];
+    sc.round_call[rb] += tc;
     if ((lf & 12U) == 12U) {
         ++sc.call_opp;
         sc.call_take += tc;
@@ -210,6 +217,7 @@ void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
         cp(st.h_u8.data(), st.turn.seat, nu, kD2H, s);
         cp(st.h_u8.data() + st.g_stride, st.turn.legal_count, nu, kD2H, s);
         cp(st.h_u8.data() + 2U * st.g_stride, st.turn.step_flags, nu, kD2H, s);
+        cp(st.h_u8.data() + 3U * st.g_stride, st.turn.round_id, nu, kD2H, s);
         cp(st.h_off.data(), st.turn.offsets, nu * 4U, kD2H, s);
         cp(st.h_desc.data(), st.turn.desc_i8, static_cast<std::size_t>(nc) * 16U, kD2H, s);
         cuda_check(cudaStreamSynchronize(s), "eval v71 meta sync");
@@ -289,6 +297,10 @@ void finalize_eval(V71EvalResult& out, const EvalState& st, int blocks, std::uin
     out.d_houjuu = c.cand_houjuu_per_game - c.ref_houjuu_per_game;
     out.cand_opp_riichi_call_rate = rt(s0.orii_take, s0.orii_opp);
     out.ref_opp_riichi_call_rate = rt(s1.orii_take, s1.orii_opp);
+    for (std::size_t b = 0U; b < 4U; ++b) {
+        out.cand_fuuro_by_round[b] = rt(s0.round_call[b], s0.round_dec[b]);
+        out.ref_fuuro_by_round[b] = rt(s1.round_call[b], s1.round_dec[b]);
+    }
 }
 
 }  // namespace
@@ -473,6 +485,20 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     std::print(R"(,"d_star":{:.6f},"delta_pt_10d":{:.6f})", r.d_star_phoenix, r.delta_pt_10d);
     std::print(R"(,"d_win":{:.6f},"d_houjuu":{:.6f})", ev.d_win, ev.d_houjuu);
     std::print(R"(,"riichi_rate":{:.6f},"call_rate":{:.6f})", r.cand_riichi_rate, r.cand_call_rate);
+    std::print(
+        R"(,"cand_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
+        ev.cand_fuuro_by_round[0],
+        ev.cand_fuuro_by_round[1],
+        ev.cand_fuuro_by_round[2],
+        ev.cand_fuuro_by_round[3]
+    );
+    std::print(
+        R"(,"ref_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
+        ev.ref_fuuro_by_round[0],
+        ev.ref_fuuro_by_round[1],
+        ev.ref_fuuro_by_round[2],
+        ev.ref_fuuro_by_round[3]
+    );
     std::println(R"(,"elapsed_ms":{:.2f}}})", r.elapsed_ms);
     (void)std::fflush(stdout);
     return 0;

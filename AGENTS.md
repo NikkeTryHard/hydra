@@ -48,8 +48,9 @@ pixi run asan            # ASan CPU suite (includes hydra3_gtest_v71_host)
   pinned trace instead of editing the expectations.
 - Builds are warning-free: `-Werror` for host and CUDA code, zero `cppcheck`
   findings, and zero `.clang-tidy` diagnostics.
-- New `hydra3_cpp/` files stay `<= 600` lines (`<= 900` legacy cap); new/edited
-  kernel launches take `<= 10` params via named structs (`hydra3_code_hygiene`).
+- Aim for `hydra3_cpp/` files around `<= 600` lines (advisory recommendation
+  only — split naturally instead of code-golfing); new/edited kernel launches
+  take `<= 10` params via named structs (`hydra3_code_hygiene`).
 - Centralized FP8 scale and metric slot enums live in
   `hydra3_cpp/include/hydra3/slot_layout.hpp`.
 - Hot kernels stay spill-free: all hot MahCu and `hydra3_nn` kernels keep

@@ -89,7 +89,12 @@ using Sub = kernels::PfspSubBuf;
 using ScV = kernels::PfspScatterViews;
 constexpr int kThr = 128;
 constexpr sz kTokE = pk::kUnpackedTokenElemsV71;
-static_assert(kEntCatDiscard == 0U && kEntCatCall == 1U && kEntCatRiichi == 2U);
+static_assert(kEntCatDiscard == 0U && kEntCatCall == 1U && kEntCatRiichi == 2U && kEntCatKan == 3U);
+
+__device__ __forceinline__ u8 decode_honba_bf16(u16 bits) {
+    const int h = __float2int_rn(__bfloat162float(__ushort_as_bfloat16(bits)) * 8.0F);
+    return static_cast<u8>(min(max(h, 0), 15));
+}
 
 void d2h(void* h, const void* d, sz n, cudaStream_t st) {
     cuda_check(cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, st), "v71_league d2h");
@@ -150,15 +155,15 @@ __device__ __forceinline__ void ccp(T* d, const T* s, u64 doff, u64 soff, int n)
 }
 
 struct PartCfg {
-    int max_rows, seat_off;
+    int max_rows = 0, seat_off = 0;
 };
 
 struct PartViews {
-    mahcu::CompactArchiveViews t;
-    u32* sub_cnt;
-    u8* row_is_f;
-    u32 *row_si, *row_so;
-    Sub f, o;
+    mahcu::CompactArchiveViews t{};
+    u32* sub_cnt = nullptr;
+    u8* row_is_f = nullptr;
+    u32 *row_si = nullptr, *row_so = nullptr;
+    Sub f{}, o{};
 };
 
 __global__ void __launch_bounds__(kThr, 4) v71_pfsp_part_k(PartCfg c, PartViews v) {
@@ -181,29 +186,30 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_part_k(PartCfg c, PartViews 
 }
 
 struct SampIn {
-    mahcu::CompactArchiveViews t;
-    mahcu::PrivBeliefV71Views pb;
-    Sub sb;
-    const float* v4;
-    int sub_n, slot_off;
-    u32 cap_d, cap_a, turn;
-    u64 seed;
-    float it;
+    mahcu::CompactArchiveViews t{};
+    mahcu::PrivBeliefV71Views pb{};
+    Sub sb{};
+    const float* v4 = nullptr;
+    int sub_n = 0, slot_off = 0;
+    u32 cap_d = 0U, cap_a = 0U, turn = 0U;
+    u64 seed = 0ULL;
+    float it = 1.0F;
 };
 
 struct SampOut {
-    mahcu::CompactArchiveViews a;
-    mahcu::PrivBeliefV71Views pb;
+    mahcu::CompactArchiveViews a{};
+    mahcu::PrivBeliefV71Views pb{};
 
     struct {
-        i32 *ext, *prev, *head;
-        u32* cur;
-        float *lp, *av4;
-    } o;
+        i32 *ext = nullptr, *prev = nullptr, *head = nullptr;
+        u32* cur = nullptr;
+        float *lp = nullptr, *av4 = nullptr, *av4_logits = nullptr, *opp_v4 = nullptr;
+    } o{};
 
     struct {
-        u8 *ptok, *ch, *win, *cat;
-    } g;
+        u8 *ptok = nullptr, *ch = nullptr, *win = nullptr, *cat = nullptr;
+        u8 *honba = nullptr, *opp_seen = nullptr;
+    } g{};
 };
 
 // Samples focal (cur != nullptr: archives ONLY focal rows with kStepFlagIsLeague) or opponent
@@ -224,7 +230,9 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
             const u32 r = off + static_cast<u32>(k);
             mx = fmaxf(mx, in.sb.lg[r] * in.it);
             const int kd = out.o.cur ? in.sb.desc[static_cast<sz>(r) * 16U + 1U] : 0;
-            fl |= (kd == 9 || kd == 10) ? 1U : ((kd == 3) ? 2U : ((kd >= 4 && kd <= 8) ? 4U : 0U));
+            fl |= (kd == 9 || kd == 10)
+                ? 1U
+                : ((kd == 3) ? 2U : ((kd == 7 || kd == 8) ? 8U : ((kd >= 4 && kd <= 6) ? 4U : 0U)));
         }
         mx = wred<1>(mx);
         for (int k = tid; k < lc; k += 32) {
@@ -248,6 +256,21 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
         if (out.o.cur == nullptr) {
             if (tid == 0) {
                 out.o.ext[sl] = static_cast<u8>(in.sb.desc[static_cast<sz>(cr) * 16U]);
+                if (in.v4 != nullptr && out.o.opp_v4 != nullptr && out.g.opp_seen != nullptr) {
+                    const u8 hb0 =
+                        decode_honba_bf16(in.t.tokens[static_cast<sz>(d) * kTokE + 2444U]);
+                    const u32 st = static_cast<u32>(in.t.seat[d]) & 3U;
+                    const u32 rid = min(static_cast<u32>(in.t.round_id[d]), u32{kCrnKeyRounds - 1});
+                    const u32 hb = min(static_cast<u32>(hb0), u32{kCrnKeyHonba - 1});
+                    const sz cidx = (static_cast<sz>(gsl) * 4U + st) * sz{kCrnKeyCount} +
+                        rid * u32{kCrnKeyHonba} + hb;
+                    if (out.g.opp_seen[cidx] == 0U) {
+                        for (sz l = 0U; l < 4U; ++l) {
+                            out.o.opp_v4[cidx * 4U + l] = in.v4[static_cast<sz>(si) * 4U + l];
+                        }
+                        out.g.opp_seen[cidx] = 1U;
+                    }
+                }
             }
             return;
         }
@@ -278,9 +301,15 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
                 out.a.slot[dst] = gsl;
                 out.a.seat[dst] = st;
                 out.a.round_id[dst] = in.t.round_id[d];
+                if (out.g.honba != nullptr) {
+                    out.g.honba[dst] =
+                        decode_honba_bf16(in.t.tokens[static_cast<sz>(d) * kTokE + 2444U]);
+                }
                 out.a.step_flags[dst] = static_cast<u8>(in.t.step_flags[d] | kStepFlagIsLeague);
                 out.g.win[dst] = static_cast<u8>((fl & 1U) ? 1U : 0U);
-                out.g.cat[dst] = (fl & 2U) ? u8{2} : ((fl & 4U) ? u8{1} : u8{0});
+                out.g.cat[dst] = (fl & 2U)
+                    ? kEntCatRiichi
+                    : ((fl & 8U) ? kEntCatKan : ((fl & 4U) ? kEntCatCall : kEntCatDiscard));
                 out.o.lp[dst] = in.sb.lg[cr] * in.it - (mx + logf(se));
                 const u32 key = static_cast<u32>(gsl) * 4U + static_cast<u32>(st);
                 out.o.prev[dst] = out.o.head[key];
@@ -306,19 +335,23 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
         const float e = expf(z - fmaxf(vm, __shfl_xor_sync(0xFU, vm, 2)));
         const float sv = e + __shfl_xor_sync(0xFU, e, 1);
         out.o.av4[du * 4U + l] = e / fmaxf(sv + __shfl_xor_sync(0xFU, sv, 2), 1.0e-30F);
+        if (out.o.av4_logits != nullptr) {
+            out.o.av4_logits[du * 4U + l] = z;
+        }
     }
 }
 
 struct BatchSlot {
     const u32* shanten = nullptr;
     int games = 0;
+    bool crn_wall = false;
     std::unique_ptr<mahcu::CudaBatch> bat;
 };
 
 }  // namespace
 
 struct V71LeagueRolloutCollector::Impl {
-    int mg = 0, cap = 0;
+    int mg = 0, cap = 0, crn_group = 4;
     WsPtr cws, ows, pws;
     GpuArena sc;
     mahcu::CompactArchiveViews cv{};
@@ -326,7 +359,7 @@ struct V71LeagueRolloutCollector::Impl {
     Sub foc{}, opp{};
     u32 *row_si = nullptr, *row_so = nullptr;
     u8* row_is_f = nullptr;
-    float *f_priv = nullptr, *f_v4 = nullptr;
+    float *f_priv = nullptr, *f_v4 = nullptr, *o_v4 = nullptr;
     i32* ext = nullptr;
     std::vector<BatchSlot> batches;
     std::vector<u64> h_seeds;
@@ -351,7 +384,7 @@ struct V71LeagueRolloutCollector::Impl {
             rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, f_priv);
             rp(p, sc, 8U, c, t.d_dec_cursor);
             rp(p, sc, cs, c, foc.lg, opp.lg);
-            rp(p, sc, n * 4U, c, f_v4);
+            rp(p, sc, n * 4U, c, f_v4, o_v4);
             rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
             rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
             if (!c) {
@@ -383,8 +416,9 @@ struct V71LeagueRolloutCollector::Impl {
     }
 
     mahcu::CudaBatch& batch_for(const mahcu::Tables& tb, int games) {
+        const bool crn_wall = (crn_group > 1);
         for (auto& e : batches) {
-            if (e.shanten == tb.shanten && e.games == games) {
+            if (e.shanten == tb.shanten && e.games == games && e.crn_wall == crn_wall) {
                 return *e.bat;
             }
         }
@@ -393,8 +427,9 @@ struct V71LeagueRolloutCollector::Impl {
         }
         mahcu::EngineConfig ecfg{};
         ecfg.fused_riichi = true;
+        ecfg.crn_round_wall_key = crn_wall;
         auto b = std::make_unique<mahcu::CudaBatch>(tb, ecfg, games, 1ULL, false);
-        batches.push_back({tb.shanten, games, std::move(b)});
+        batches.push_back({tb.shanten, games, crn_wall, std::move(b)});
         return *batches.back().bat;
     }
 };
@@ -408,6 +443,10 @@ V71LeagueRolloutCollector::V71LeagueRolloutCollector(
     : impl_(std::make_unique<Impl>(ac, mg, pr, pc)) {}
 
 V71LeagueRolloutCollector::~V71LeagueRolloutCollector() = default;
+
+void V71LeagueRolloutCollector::set_crn_group(int crn_group) noexcept {
+    impl_->crn_group = std::max(1, crn_group);
+}
 
 V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
     const mahcu::Tables& tables,
@@ -445,13 +484,20 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
     d2h(cur0, a.d_cursors, 16U, s);
     auto& cws = m.ws(m.cws, cand, m.mg, m.cap);
     auto* pws = pc ? &m.ws(m.pws, *pc, m.mg, 0) : nullptr;
+    float* vl = a.old_value4_logits;
     const SampOut f_out{
         {nullptr, a.desc_i8, a.offsets, a.legal_count, a.slot, a.seat, a.round_id, a.step_flags},
         {a.priv_f32, a.b1_owner_u8, a.b2a_tenpai_u8, a.b2b_waits_u64},
-        {m.ext, a.prev_dec, a.traj_head, a.d_cursors, a.old_logp, a.old_value4},
-        {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category}
+        {m.ext, a.prev_dec, a.traj_head, a.d_cursors, a.old_logp, a.old_value4, vl, nullptr},
+        {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category, a.honba_id, nullptr}
     };
-    const SampOut o_out{{}, {}, {m.ext, nullptr, nullptr, nullptr, nullptr, nullptr}, {}};
+    const SampOut o_out{
+        {},
+        {},
+        {m.ext, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, a.crn_opp_v4_logits},
+        {nullptr, nullptr, nullptr, nullptr, nullptr, a.crn_opp_seen}
+    };
+    const bool cap_opp_v4 = (a.crn_opp_v4_logits != nullptr) && (a.crn_opp_seen != nullptr);
     u32* sub_cnt = m.cv.d_dec_cursor + 4;
     const PartViews pv{m.cv, sub_cnt, m.row_is_f, m.row_si, m.row_so, m.foc, m.opp};
     float* fp = pc ? m.f_priv : nullptr;
@@ -466,20 +512,24 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
         }
         auto& bat = m.batch_for(tables, c.games);
         m.h_seeds.resize(static_cast<sz>(c.games));
+        const int cg_div = std::max(1, m.crn_group);
         for (int g = 0; g < c.games; ++g) {
-            const u64 idx = static_cast<u64>(sub) * u64{1000003U} + static_cast<u64>(g);
-            m.h_seeds[static_cast<sz>(g)] = derive_seed(sample_seed, "v71/pfsp", idx);
+            const u64 blk = static_cast<u64>(g / cg_div);
+            const u64 idx = static_cast<u64>(sub) * u64{1000003U} + blk;
+            m.h_seeds[static_cast<sz>(g)] = derive_seed(sample_seed, "v71/pfsp/crn", idx);
         }
         bat.reset_with_host_seeds(m.h_seeds.data());
         const int seat_off = ((c.focal_seat_offset % 4) + 4) & 3;
         const u64 aseed = derive_seed(sample_seed, "v71/pfsp/act", static_cast<u64>(sub));
         const u32 cg = static_cast<u32>(c.games), pgrid = (cg + u32{kThr - 1}) / u32{kThr};
+        const PartCfg pcfg{c.games, seat_off};
+        const kernels::PfspScatterCfg scfg{c.games};
         for (u32 turn = 0U; turn < 2048U; ++turn) {
             zm(m.cv.d_dec_cursor, 0, 32U, s);
             bat.encode_packet_v71_async(m.cv, s);
             bat.extract_v71_priv_and_belief_async(m.pv, s);
-            v71_pfsp_part_k<<<pgrid, kThr, 0U, s>>>({c.games, seat_off}, pv);
-            v71_league_pfsp_scatter_kernel<<<cg, kThr, 0U, s>>>({c.games}, sv);
+            v71_pfsp_part_k<<<pgrid, kThr, 0U, s>>>(pcfg, pv);
+            v71_league_pfsp_scatter_kernel<<<cg, kThr, 0U, s>>>(scfg, sv);
             d2h(sc, sub_cnt, 16U, s);
             const u32 fd = sc[0], fa = sc[1], od = sc[2], oa = sc[3];
             if (fd + od == 0U) {
@@ -506,8 +556,9 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
                     ? *m.cws
                     : m.ws(m.ows, *c.opponent, odi, oai);
                 FIn oi{m.opp.tok, m.opp.desc, m.opp.off, m.opp.lc, nullptr, odi, oai, oai};
-                run.forward(*c.opponent, ows, oi, {m.opp.lg, nullptr, nullptr, nullptr}, s);
-                SampIn osi{m.cv, {}, m.opp, nullptr, odi, soff, 0U, 0U, turn, aseed, it};
+                float* ov4 = cap_opp_v4 ? m.o_v4 : nullptr;
+                run.forward(*c.opponent, ows, oi, {m.opp.lg, ov4, nullptr, nullptr}, s);
+                SampIn osi{m.cv, {}, m.opp, ov4, odi, soff, 0U, 0U, turn, aseed, it};
                 v71_pfsp_sample_k<<<od, kThr, 0U, s>>>(osi, o_out);
             }
             cuda_check(cudaGetLastError(), "v71_pfsp_sample_k");

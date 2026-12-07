@@ -21,6 +21,7 @@ constexpr int kLossWarps = kLossThreads / 32;
 constexpr unsigned int kLossMaxCtas = 64U;
 constexpr int kEmaThreads = 256;
 constexpr float kRatioMinSentinel = 1.0e9F;
+static_assert(kRlLossMetricCount <= 32);
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -46,15 +47,26 @@ struct Softmax4 {
     float p3;
 };
 
-__device__ __forceinline__ Softmax4 softmax4(const float* z) {
-    const float m = fmaxf(fmaxf(z[0], z[1]), fmaxf(z[2], z[3]));
-    const float e0 = expf(z[0] - m);
-    const float e1 = expf(z[1] - m);
-    const float e2 = expf(z[2] - m);
-    const float e3 = expf(z[3] - m);
+__device__ __forceinline__ Softmax4 softmax4(float z0, float z1, float z2, float z3) {
+    const float m = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+    const float e0 = expf(z0 - m);
+    const float e1 = expf(z1 - m);
+    const float e2 = expf(z2 - m);
+    const float e3 = expf(z3 - m);
     const float se = fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
     const float inv = 1.0F / se;
     return {m + logf(se), e0 * inv, e1 * inv, e2 * inv, e3 * inv};
+}
+
+__device__ __forceinline__ float centered_util4(float p0, float p1, float p2, float p3, float lam) {
+    const float wbar = (9.0F - lam) * (1.0F / 24.0F);
+    const float inv_sig =
+        1.0F / sqrtf(fmaxf((lam * lam + 6.0F * lam + 33.0F) * (1.0F / 192.0F), 1.0e-12F));
+    const float w0 = (1.0F - wbar) * inv_sig;
+    const float w1 = (0.5F - wbar) * inv_sig;
+    const float w2 = -wbar * inv_sig;
+    const float w3 = (-lam * (1.0F / 6.0F) - wbar) * inv_sig;
+    return w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
 }
 
 __device__ __forceinline__ float safe_ref_logp(const float* buf, u32 idx) {
@@ -111,6 +123,33 @@ __device__ __forceinline__ void rl_actor_row_bwd(
     const float inv_se = 1.0F / se;
     const float lse_o = logf(se);
     const float lse = mx + lse_o;
+    const float logp_ch = z_ch - lse;
+
+    // A2-C8: True off-policy CHORD BC pass (sg(p*(1-p)) weighted NLL; no PPO/KL/entropy).
+    if (cfg.chord_off_policy) {
+        if (cfg.chord_coef <= 0.0F) {
+            return;
+        }
+        const float p_ch = expf(logp_ch);
+        const float phi = fmaxf(p_ch * (1.0F - p_ch), 0.0F);
+        const float scale = cfg.chord_coef * phi;
+        if (v.d_logits != nullptr) {
+            const float gsc = aw * inv_aw * scale;
+            for (int k = lane; k < lc; k += 32) {
+                const u32 idx = off + static_cast<u32>(k);
+                const float pk = expf(v.logits[idx] - mx) * inv_se;
+                const float ind = (k == ch) ? 1.0F : 0.0F;
+                v.d_logits[idx] = gsc * (pk - ind);
+            }
+        }
+        if (lane == 0 && s_row != nullptr) {
+            s_row[kRlMetChordLoss] += aw * scale * (-logp_ch);
+            s_row[kRlMetActiveWeight] += aw;
+            s_row[kRlMetActorRows] += 1.0F;
+        }
+        return;
+    }
+
     const float ent = lse_o - sedz * inv_se;
 
     const bool has_bc = (v.anchor_cand_logp != nullptr);
@@ -118,22 +157,35 @@ __device__ __forceinline__ void rl_actor_row_bwd(
     float kl_bc = 0.0F;
     float kl_ema = 0.0F;
     if (has_bc || has_ema) {
+        float kl_fwd = 0.0F;
+        float kl_jsd = 0.0F;
         for (int k = lane; k < lc; k += 32) {
             const u32 idx = off + static_cast<u32>(k);
-            const float lp = v.logits[idx] - lse;
-            const float pk = expf(v.logits[idx] - mx) * inv_se;
+            const float z_k = v.logits[idx];
+            const float lp = z_k - lse;
+            const float pk = expf(z_k - mx) * inv_se;
             if (has_bc) {
-                kl_bc += pk * (lp - safe_ref_logp(v.anchor_cand_logp, idx));
+                const float ref_lp = safe_ref_logp(v.anchor_cand_logp, idx);
+                const float qk = expf(ref_lp);
+                const float log_m = logf(fmaxf(0.5F * (pk + qk), 1.0e-30F));
+                kl_bc += pk * (lp - ref_lp);
+                kl_fwd += qk * (ref_lp - lp);
+                kl_jsd += 0.5F * (pk * (lp - log_m) + qk * (ref_lp - log_m));
             }
             if (has_ema) {
                 kl_ema += pk * (lp - safe_ref_logp(v.ema_cand_logp, idx));
             }
         }
         kl_bc = has_bc ? wsum(kl_bc) : 0.0F;
+        kl_fwd = has_bc ? wsum(kl_fwd) : 0.0F;
+        kl_jsd = has_bc ? wsum(kl_jsd) : 0.0F;
         kl_ema = has_ema ? wsum(kl_ema) : 0.0F;
+        if (lane == 0 && s_row != nullptr && has_bc) {
+            s_row[kRlMetAnchorKlFwd] += aw * fmaxf(kl_fwd, 0.0F);
+            s_row[kRlMetAnchorKlJsd] += aw * fmaxf(kl_jsd, 0.0F);
+        }
     }
 
-    const float logp_ch = z_ch - lse;
     const float old_lp = (v.old_logp != nullptr) ? v.old_logp[b] : logp_ch;
     const float adv = (v.adv != nullptr) ? v.adv[b] : 0.0F;
     const float raw_lr = logp_ch - old_lp;
@@ -154,10 +206,11 @@ __device__ __forceinline__ void rl_actor_row_bwd(
         clip_hi = (ratio > hi);
         clip_lo = (ratio < lo);
     } else {
-        const float surr1 = ratio * adv;
-        const float surr2 = r_clip * adv;
-        pol_loss = -fminf(surr1, surr2);
-        clip_hi = (adv > 0.0F) && (ratio > hi);
+        const float surr_base = fminf(ratio * adv, r_clip * adv);
+        const bool dual_clipped = (adv < 0.0F) && (cfg.dual_clip > 1.0F) && (ratio > cfg.dual_clip);
+        const float dual_floor = cfg.dual_clip * adv;
+        pol_loss = dual_clipped ? (-dual_floor) : (-surr_base);
+        clip_hi = ((adv > 0.0F) && (ratio > hi)) || dual_clipped;
         clip_lo = (adv < 0.0F) && (ratio < lo);
         const bool unclipped = (!clip_hi) && (!clip_lo) && (raw_lr > -20.0F) && (raw_lr < 20.0F);
         c_pol = unclipped ? (ratio * adv) : 0.0F;
@@ -167,21 +220,21 @@ __device__ __forceinline__ void rl_actor_row_bwd(
     const bool is_win = (v.is_win_choice != nullptr) && (v.is_win_choice[b] != 0U);
     const float base_ent = (cat == kEntCatCall)
         ? cfg.ent_call_coef
-        : ((cat == kEntCatRiichi) ? cfg.ent_riichi_coef : cfg.ent_disc_coef);
+        : ((cat == kEntCatRiichi) ? cfg.ent_riichi_coef
+                                  : ((cat == kEntCatKan) ? cfg.ent_kan_coef : cfg.ent_disc_coef));
     const float ent_coef = is_win ? 0.0F : base_ent;
-    const float chord_c = (cfg.chord_coef > 0.0F) ? cfg.chord_coef : 0.0F;
 
     if (v.d_logits != nullptr) {
-        const float c_pol_tot = c_pol + chord_c;
         const float kl_bc_c = (has_bc && cfg.kl_bc_coef > 0.0F) ? cfg.kl_bc_coef : 0.0F;
         const float kl_ema_c = (has_ema && cfg.kl_ema_coef > 0.0F) ? cfg.kl_ema_coef : 0.0F;
         const float gsc = aw * inv_aw;
         for (int k = lane; k < lc; k += 32) {
             const u32 idx = off + static_cast<u32>(k);
-            const float lp = v.logits[idx] - lse;
-            const float pk = expf(v.logits[idx] - mx) * inv_se;
+            const float z_k = v.logits[idx];
+            const float lp = z_k - lse;
+            const float pk = expf(z_k - mx) * inv_se;
             const float ind = (k == ch) ? 1.0F : 0.0F;
-            float g = c_pol_tot * (pk - ind) + ent_coef * pk * (lp + ent);
+            float g = c_pol * (pk - ind) + ent_coef * pk * (lp + ent);
             if (kl_bc_c > 0.0F) {
                 g += kl_bc_c * pk * ((lp - safe_ref_logp(v.anchor_cand_logp, idx)) - kl_bc);
             }
@@ -193,10 +246,12 @@ __device__ __forceinline__ void rl_actor_row_bwd(
     }
 
     if (lane == 0 && s_row != nullptr) {
+        const float k3_kl = (fabsf(log_ratio) < 1.0e-3F) ? (0.5F * log_ratio * log_ratio)
+                                                         : fmaxf((ratio - 1.0F) - log_ratio, 0.0F);
         s_row[kRlMetPolLoss] += aw * pol_loss;
         s_row[kRlMetActiveWeight] += aw;
         s_row[kRlMetActorRows] += 1.0F;
-        s_row[kRlMetEp0InitKl] += fabsf(raw_lr);
+        s_row[kRlMetEp0InitKl] += k3_kl;
         if (has_bc) {
             const float kl_bc_pos = fmaxf(kl_bc, 0.0F);
             s_row[kRlMetExactAnchorKl] += aw * kl_bc_pos;
@@ -216,6 +271,9 @@ __device__ __forceinline__ void rl_actor_row_bwd(
         } else if (cat == kEntCatRiichi) {
             s_row[kRlMetEntRiiSum] += ent;
             s_row[kRlMetEntRiiCnt] += 1.0F;
+        } else if (cat == kEntCatKan) {
+            s_row[kRlMetEntKanSum] += ent;
+            s_row[kRlMetEntKanCnt] += 1.0F;
         } else {
             s_row[kRlMetEntDiscSum] += ent;
             s_row[kRlMetEntDiscCnt] += 1.0F;
@@ -223,9 +281,6 @@ __device__ __forceinline__ void rl_actor_row_bwd(
         if (is_win) {
             s_row[kRlMetWinProbSum] += expf(logp_ch);
             s_row[kRlMetWinChoiceCnt] += 1.0F;
-        }
-        if (chord_c > 0.0F) {
-            s_row[kRlMetChordLoss] += aw * (-logp_ch);
         }
     }
 }
@@ -244,8 +299,20 @@ __device__ __forceinline__ void rl_critic_row_bwd(
     const sz vb = static_cast<sz>(b) * 4U;
     const float* z = v.value_4c + vb;
     const float* q = v.ret_v4 + vb;
-    const Softmax4 sm = softmax4(z);
-    const float ce = sm.lse - (q[0] * z[0] + q[1] * z[1] + q[2] * z[2] + q[3] * z[3]);
+    float z0 = z[0], z1 = z[1], z2 = z[2], z3 = z[3];
+    if (cfg.residual_critic && v.kyoku_start_p4 != nullptr) {
+        const float* qk = v.kyoku_start_p4 + vb;
+        const float q0 = qk[0], q1 = qk[1], q2 = qk[2], q3 = qk[3];
+        if (isfinite(q0) && isfinite(q1) && isfinite(q2) && isfinite(q3) &&
+            (q0 + q1 + q2 + q3) > 0.5F) {
+            z0 += logf(fmaxf(q0, 0.0F) + 1.0e-5F);
+            z1 += logf(fmaxf(q1, 0.0F) + 1.0e-5F);
+            z2 += logf(fmaxf(q2, 0.0F) + 1.0e-5F);
+            z3 += logf(fmaxf(q3, 0.0F) + 1.0e-5F);
+        }
+    }
+    const Softmax4 sm = softmax4(z0, z1, z2, z3);
+    const float ce = sm.lse - (q[0] * z0 + q[1] * z1 + q[2] * z2 + q[3] * z3);
 
     if (v.d_value_4c != nullptr) {
         const float sc = cfg.value_coef * cw * inv_cw;
@@ -256,8 +323,8 @@ __device__ __forceinline__ void rl_critic_row_bwd(
     }
 
     if (s_row != nullptr) {
-        const float pred_u = 0.9F * sm.p0 + 0.45F * sm.p1 - 1.8F * sm.p3;
-        const float tgt_u = 0.9F * q[0] + 0.45F * q[1] - 1.8F * q[3];
+        const float pred_u = centered_util4(sm.p0, sm.p1, sm.p2, sm.p3, cfg.ppo_lambda);
+        const float tgt_u = centered_util4(q[0], q[1], q[2], q[3], cfg.ppo_lambda);
         const float err = pred_u - tgt_u;
         s_row[kRlMetValLoss] += cw * ce;
         s_row[kRlMetCriticRows] += 1.0F;
@@ -281,10 +348,11 @@ __global__ void __launch_bounds__(kLossThreads, 4) v71_rl_dapo_cispo_kl_loss_ker
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const bool has_act = !cfg.critic_only && (v.logits != nullptr) && (v.offsets != nullptr) &&
-        (v.legal_count != nullptr) && (v.chosen_idx != nullptr) && (cfg.cand_cap > 0);
-    const bool has_val =
-        (v.value_4c != nullptr) && (v.ret_v4 != nullptr) && (cfg.value_coef > 0.0F);
+    const bool has_act = !cfg.critic_only && (!cfg.chord_off_policy || cfg.chord_coef > 0.0F) &&
+        (v.logits != nullptr) && (v.offsets != nullptr) && (v.legal_count != nullptr) &&
+        (v.chosen_idx != nullptr) && (cfg.cand_cap > 0);
+    const bool has_val = !cfg.chord_off_policy && (v.value_4c != nullptr) &&
+        (v.ret_v4 != nullptr) && (cfg.value_coef > 0.0F);
 
     // Pass 1: exact minibatch active actor/critic weight sums (zero host sync).
     float loc_aw = 0.0F;
