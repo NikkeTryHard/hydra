@@ -10,6 +10,7 @@
 
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 
@@ -575,6 +576,9 @@ void launch_v71_gelu_erff_fwd_bf16_g4(const GeluCfg& c, const GeluV& v, cudaStre
     if (!g4_prep(c.rows, c.width, v.x_in || v.x_bf16_in, v.y_f32_out || v.y_bf16_out, "gelu_f")) {
         return;
     }
+    if (query_cur_is_hopper() && try_launch_v71_gelu_erff_fwd_bf16_h100(c, v, s)) {
+        return;
+    }
     if (gelu_f8(c, v, false)) {
         const Sz nb = (static_cast<Sz>(c.rows) * static_cast<Sz>(c.width >> 3) + 255U) / 256U;
         const auto cap = static_cast<Sz>(std::max(256, query_cur_sm_count() * 12));
@@ -589,6 +593,9 @@ void launch_v71_gelu_erff_fwd_bf16_g4(const GeluCfg& c, const GeluV& v, cudaStre
 
 void launch_v71_gelu_erff_bwd_bf16_g4(const GeluCfg& c, const GeluV& v, cudaStream_t s) {
     if (!g4_prep(c.rows, c.width, v.x_in || v.x_bf16_in, v.dy || v.dy_bf16, "gelu_b")) {
+        return;
+    }
+    if (query_cur_is_hopper() && try_launch_v71_gelu_erff_bwd_bf16_h100(c, v, s)) {
         return;
     }
     const bool f8 = gelu_f8(c, v, true);

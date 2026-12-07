@@ -315,6 +315,12 @@ void sweep_splitk(
         const int n_sch = (try_inplace && ((rmask & kInplace) != 0U)) ? 2 : 1;
         for (const std::int32_t sk : grid) {
             for (int ri = 0; ri < n_sch; ++ri) {
+                const std::size_t ws_lim =
+                    (schemes[ri] ==
+                         static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE) &&
+                     prof.cublas_splitk_max_ws > 0U)
+                    ? std::min(in.max_ws, prof.cublas_splitk_max_ws)
+                    : in.max_ws;
                 cublasLtMatmulAlgo_t cand = base.algo;
                 cublasLtMatmulHeuristicResult_t chk{};
                 if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, sk) ||
@@ -330,7 +336,7 @@ void sweep_splitk(
                         &cand,
                         &chk
                     ) != CUBLAS_STATUS_SUCCESS ||
-                    chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > in.max_ws) {
+                    chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > ws_lim) {
                     continue;
                 }
                 float ms = 0.0F;

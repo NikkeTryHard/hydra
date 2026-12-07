@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_vec4_common.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
@@ -457,6 +459,9 @@ void launch_v71_pma4_fwd(const Pma4Config& cfg, const Pma4FwdViews& v, cudaStrea
         v.k_proj == nullptr || v.v_proj == nullptr || v.pooled_out == nullptr) {
         return;
     }
+    if (detail::query_cur_is_hopper() && try_launch_v71_pma4_fwd_h100(cfg, v, s)) {
+        return;
+    }
     const dim3 grid(static_cast<unsigned int>(cfg.batch), static_cast<unsigned int>(cfg.heads));
     v71_pma4_fwd_kernel<<<grid, kPmaThreads, 0, s>>>(cfg, v);
 }
@@ -466,6 +471,9 @@ void launch_v71_pma4_bwd(const Pma4Config& cfg, const Pma4BwdViews& v, cudaStrea
         cfg.seeds > kMaxPmaSeeds || cfg.heads <= 0 || cfg.head_dim <= 0 || v.seed_q == nullptr ||
         v.k_proj == nullptr || v.v_proj == nullptr || v.attn_probs == nullptr ||
         v.d_pooled == nullptr) {
+        return;
+    }
+    if (detail::query_cur_is_hopper() && try_launch_v71_pma4_bwd_h100(cfg, v, s)) {
         return;
     }
     const dim3 grid(static_cast<unsigned int>(cfg.batch), static_cast<unsigned int>(cfg.heads));

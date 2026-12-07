@@ -56,9 +56,11 @@ pixi run asan            # ASan CPU suite (includes hydra3_gtest_v71_host)
 - Hot kernels stay spill-free: all hot MahCu and `hydra3_nn` kernels keep
   `STACK: 0` in `cuobjdump --dump-resource-usage` (`*_zero_spill` CTests).
   Record register and occupancy changes in `mahcu/bench/rtx-5070-cuda.json`.
-- RTX 5070 preservation: never overwrite tuned RTX 5070 kernels for G4
-  (`188-SM / 128 MB L2 / 96 GB`); place G4 kernels/dispatch in separate `*_g4`
-  paths gated by a numerical parity test, `*_zero_spill`, and `test-sanitizer`.
+- Per-GPU kernel isolation: never overwrite tuned kernels for one GPU
+  architecture, variant, or hardware setup (RTX 5070, RTX PRO 6000 G4, H100
+  `sm_90a`, etc.) when optimizing another; place target-specific kernels and
+  dispatch in separate isolated paths (`*_g4`, `*_h100`, etc.) gated by a
+  numerical parity test, `*_zero_spill`, and `test-sanitizer`.
 - Legacy narrow 128-wide (`mxfp8_k128*`, `mxfp8_add_ln`, `mxfp8_k384*`) and
   `plain` scorer paths are frozen (regression-only).
 - A hand never holds a negative tile count. Illegal actions are applied and

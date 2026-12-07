@@ -7,7 +7,9 @@
 #include <stdexcept>
 
 #include "detail/attn_common.cuh"
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 
@@ -564,6 +566,9 @@ void launch_v71_attn_g1_fwd_tc_g4(
         !has_view(v.qgkv, v.qgkv_bf16) || !has_view(v.out_gated, v.out_gated_bf16)) {
         throw std::invalid_argument("v71_attn_g1_fwd_tc_g4: invalid heads or null required view");
     }
+    if (detail::query_cur_is_hopper() && try_launch_v71_attn_g1_fwd_tc_h100(c, v, s)) {
+        return;
+    }
     ensure_smem_carveout(s);
     const unsigned int blocks = static_cast<unsigned int>(c.batch * c.heads);
     v71_attn_g1_fwd_bf16_tc_g4_kernel<<<blocks, kThreads, 0, s>>>(c, v, kScale);
@@ -597,6 +602,9 @@ void launch_v71_attn_g1_bwd_tc_g4(
         v.lse == nullptr || !has_view(v.d_out_gated, v.d_out_gated_bf16) ||
         !has_view(v.dqgkv, v.dqgkv_gv_bf16_out)) {
         throw std::invalid_argument("v71_attn_g1_bwd_tc_g4: invalid heads or null required view");
+    }
+    if (detail::query_cur_is_hopper() && try_launch_v71_attn_g1_bwd_tc_h100(c, v, s)) {
+        return;
     }
     ensure_smem_carveout(s);
     const unsigned int blocks = static_cast<unsigned int>(c.batch * c.heads);

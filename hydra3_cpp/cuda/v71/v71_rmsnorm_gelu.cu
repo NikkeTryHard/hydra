@@ -98,7 +98,7 @@ struct RmsBwdRowArgs {
     bool accumulate_dx;
 };
 
-__device__ __forceinline__ void rmsnorm_bwd_row(const RmsBwdRowArgs& a) {
+__device__ __forceinline__ void rmsnorm_bwd_row(RmsBwdRowArgs a) {
     float dot_gx = 0.0F;
     for (int col = a.lane; col < a.len; col += 32) {
         const float xv = a.x_in[col];

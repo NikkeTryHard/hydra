@@ -43,6 +43,23 @@ namespace hydra3::v71::kernels::detail {
     return cached_l2;
 }
 
+[[nodiscard]] inline bool query_cur_is_hopper() noexcept {
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_hopper = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return false;
+    }
+    if (dev != cached_dev) {
+        int major = 0;
+        cached_hopper = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                         cudaSuccess) &&
+            (major == 9);
+        cached_dev = dev;
+    }
+    return cached_hopper;
+}
+
 __device__ __forceinline__ bool is_aligned16(const void* p) {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
 }

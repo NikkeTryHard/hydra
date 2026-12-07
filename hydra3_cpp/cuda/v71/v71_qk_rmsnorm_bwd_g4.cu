@@ -9,6 +9,7 @@
 
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 
@@ -543,6 +544,9 @@ void launch_v71_qk_rmsnorm_bwd_bf16_g4(
     if (cfg.heads <= 0 || cfg.head_dim <= 0 || (cfg.qgkv_stride != 0 && cfg.qgkv_stride < 4 * w) ||
         !has_view(v.qgkv, v.qgkv_bf16)) {
         throw std::invalid_argument("v71_qk_rmsnorm_bwd_bf16_g4");
+    }
+    if (query_cur_is_hopper() && try_launch_v71_qk_rmsnorm_bwd_bf16_h100(cfg, v, s)) {
+        return;
     }
     const int stride = (cfg.qgkv_stride > 0) ? cfg.qgkv_stride : (4 * w), sm = query_cur_sm_count();
     const bool has_q = has_view(v.dq_norm, v.dq_norm_bf16),

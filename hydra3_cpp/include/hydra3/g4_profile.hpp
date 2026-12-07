@@ -25,6 +25,7 @@ struct DeviceProfile {
     int enc_rollout_chunk_w512 = 128;
     unsigned int grid_scale_sm = 48U;
     std::size_t cublas_ws_bytes = std::size_t{32U} * 1024U * 1024U;
+    std::size_t cublas_splitk_max_ws = 0U;
     int cublas_splitk_sweep_lim = 4;
     int cublas_splitk_min_k = 4096;
     bool cublas_use_g4_splitk_grid = false;
@@ -73,6 +74,11 @@ struct DeviceProfile {
     p.grid_scale_sm = static_cast<unsigned int>(p.sm_count);
     p.cublas_ws_bytes =
         large_vram ? (std::size_t{128U} * 1024U * 1024U) : (std::size_t{32U} * 1024U * 1024U);
+    // Keep COMPUTE_TYPE split-K partials L2-resident on smaller-L2 datacenter GPUs (e.g. 50 MiB H100)
+    // so concurrent aux_stream dW reductions do not flush L2 or spend 5%+ in HBM splitKreduce.
+    p.cublas_splitk_max_ws = (!large_l2 && large_vram)
+        ? ((l2_bytes > 0U) ? (l2_bytes / 2U) : (std::size_t{24U} * 1024U * 1024U))
+        : 0U;
     p.cublas_splitk_sweep_lim = 8;
     p.cublas_splitk_min_k = 2048;
     p.cublas_use_g4_splitk_grid = true;

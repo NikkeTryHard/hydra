@@ -851,6 +851,7 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_EQ(rtx.sm_grid(6U), 288U);
     EXPECT_EQ(rtx.sm_grid_i(3), 144);
     EXPECT_EQ(rtx.cublas_ws_bytes, 32U * kM);
+    EXPECT_EQ(rtx.cublas_splitk_max_ws, 0U);
     EXPECT_EQ(rtx.cublas_splitk_sweep_lim, 4);
     EXPECT_EQ(rtx.cublas_splitk_min_k, 4096);
     EXPECT_FALSE(rtx.cublas_use_g4_splitk_grid);
@@ -870,6 +871,7 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_EQ(g4.sm_grid(6U), 1128U);
     EXPECT_EQ(g4.sm_grid_i(6), 1128);
     EXPECT_EQ(g4.cublas_ws_bytes, 128U * kM);
+    EXPECT_EQ(g4.cublas_splitk_max_ws, 0U);
     EXPECT_EQ(g4.cublas_splitk_sweep_lim, 8);
     EXPECT_EQ(g4.cublas_splitk_min_k, 2048);
     EXPECT_TRUE(g4.cublas_use_g4_splitk_grid);
@@ -885,6 +887,7 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_FALSE(h100.forced_g4_env);
     EXPECT_EQ(h100.sm_grid(6U), 684U);
     EXPECT_EQ(h100.cublas_ws_bytes, 128U * kM);
+    EXPECT_EQ(h100.cublas_splitk_max_ws, 25U * kM);
     EXPECT_TRUE(h100.cublas_use_g4_splitk_grid);
     EXPECT_TRUE(h100.cublas_probe_inplace_dw);
     EXPECT_FALSE(h100.enable_w512_attnres_l2_persist);

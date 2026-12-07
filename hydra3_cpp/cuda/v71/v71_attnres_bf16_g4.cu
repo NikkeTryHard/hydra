@@ -9,6 +9,7 @@
 
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 namespace {
@@ -573,6 +574,9 @@ void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
         throw std::invalid_argument("attnres_rms_fwd_g4");
     }
     const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
+    if (query_cur_is_hopper() && try_launch_v71_attnres_rmsnorm_fwd_bf16_h100(cfg, v, l2_pin, s)) {
+        return;
+    }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + 3) / 4);
     v71_attnres_rmsnorm_fwd_bf16_g4_kernel<<<blocks, 128U, 0U, s>>>(cfg, v, l2_pin);
 }
@@ -612,6 +616,10 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sbi);
     }
     const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
+    if (query_cur_is_hopper() &&
+        try_launch_v71_attnres_pull_postnorm_bwd_bf16_h100(cfg, v, nq, l2_pin, s)) {
+        return;
+    }
     fn<<<static_cast<unsigned int>(nb), 128U, sb, s>>>(cfg, v, nq, sw, l2_pin);
 }
 

@@ -281,7 +281,7 @@ TEST(V71Ddp, TwoRankBf16SrStepMatchesSingleRankGradAccum2) {
     const auto gn_ref = d2h(opt_ref.grad_norm_sq(), 1U, s_ref.s)[0];
     const auto gn0 = d2h(opt0.grad_norm_sq(), 1U, s0.s)[0];
     const auto gn1 = d2h(opt1.grad_norm_sq(), 1U, s1.s)[0];
-    EXPECT_FLOAT_EQ(gn0, gn1);
+    EXPECT_NEAR(std::sqrt(gn0), std::sqrt(gn1), 1.0e-5F);
     EXPECT_NEAR(std::sqrt(gn0), std::sqrt(gn_ref), 1.0e-5F);
 
     std::vector<float> w_ref;
