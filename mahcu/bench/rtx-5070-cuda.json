@@ -2471,6 +2471,73 @@
           "compute_sanitizer": "18/18 runs (wave3/wave4/wave5/wave6/g4 memcheck+racecheck+synccheck + initcheck on Mxfp8FfnFwdG4Parity, ScorerEditBwdW512G4Parity, Mxfp8DwTmaG4ParityAndAccumulate): 0 errors, 0 hazards"
         }
       }
+    },
+    "v71_phase6_rtx5070": {
+      "date": "2026-12-07",
+      "model": "v71_default_24m (W=512, D=8, H=8, F=1408, 27.92M actor / 24.32M priv critic)",
+      "mxfp8_sm120a_supported": true,
+      "vram_budget_gib": {
+        "rtx5070_ceiling": 7.5,
+        "roll1024_mb64_ga32_bf16sr": 6.98,
+        "roll512_mb128_ga16_bf16sr": 6.462,
+        "roll512_mb128_ga16_tf32": 5.915
+      },
+      "forward_bench_pre_g4_merge": [
+        {
+          "batch": 64,
+          "fp32_ms": 9.918,
+          "fp32_dps": 6453.0,
+          "bf16_ms": 4.704,
+          "bf16_dps": 13606.7,
+          "bf16_graph_ms": 4.77,
+          "bf16_graph_dps": 13416.4,
+          "mxfp8_sm120a_ms": 4.695,
+          "mxfp8_sm120a_dps": 13630.9,
+          "mxfp8_sm120a_graph_ms": 4.75,
+          "mxfp8_sm120a_graph_dps": 13473.9,
+          "kl_vs_fp32": 1.973e-07
+        },
+        {
+          "batch": 256,
+          "fp32_ms": 39.274,
+          "fp32_dps": 6518.3,
+          "bf16_ms": 20.805,
+          "bf16_dps": 12304.7,
+          "bf16_graph_ms": 21.086,
+          "bf16_graph_dps": 12141.0,
+          "mxfp8_sm120a_ms": 21.203,
+          "mxfp8_sm120a_dps": 12074.0,
+          "mxfp8_sm120a_graph_ms": 21.178,
+          "mxfp8_sm120a_graph_dps": 12087.8,
+          "kl_vs_fp32": 1.895e-07
+        },
+        {
+          "batch": 512,
+          "fp32_ms": 81.285,
+          "fp32_dps": 6298.8,
+          "bf16_ms": 45.842,
+          "bf16_dps": 11168.7,
+          "bf16_graph_ms": 46.331,
+          "bf16_graph_dps": 11050.9,
+          "mxfp8_sm120a_ms": 46.242,
+          "mxfp8_sm120a_dps": 11072.2,
+          "mxfp8_sm120a_graph_ms": 46.057,
+          "mxfp8_sm120a_graph_dps": 11116.7,
+          "kl_vs_fp32": 1.88e-07
+        }
+      ],
+      "kernel_resource_usage": {
+        "v71_rmsnorm_quant_ue8m0_1x32_kernel": {"sm_120a_reg": 40, "sm_120_reg": 40, "sm_90a_reg": 36, "stack": 0, "shared_bytes": 1056},
+        "v71_gelu_erff_quant_ue8m0_1x32_kernel": {"sm_120a_reg": 26, "sm_120_reg": 26, "sm_90a_reg": 22, "stack": 0, "shared_bytes": 0},
+        "v71_quant_f32_to_ue8m0_1x32_kernel": {"sm_120a_reg": 20, "sm_120_reg": 20, "sm_90a_reg": 19, "stack": 0, "shared_bytes": 0}
+      },
+      "verification_gates": {
+        "gtest_phase6": "5/5 passed (600 ms)",
+        "test_fast": "105/105 passed (MPS, incl. sm_120/sm_120a zero-spill)",
+        "lint_and_asan": "lint-cpp 0 diagnostics, asan 58/58 passed (0.28s)",
+        "compute_sanitizer": "4/4 tools (memcheck, initcheck, synccheck, racecheck) passed in 69.7s (0 hazards)",
+        "hopper_sm90a": "build + hydra3_v71_phase6_zero_spill passed (STACK: 0)"
+      }
     }
   }
 }

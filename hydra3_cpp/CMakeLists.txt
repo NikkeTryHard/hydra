@@ -256,6 +256,8 @@ add_library(hydra3_nn STATIC
     cuda/runtime/io_corpus_gpu.cu
     cuda/v71/v71_model_params.cu
     cuda/v71/v71_model_fwd.cu
+    cuda/v71/v71_rollout_graph.cu
+    cuda/v71/v71_mxfp8_enc_sm120a.cu
     cuda/v71/v71_trainer_ws.cu
     cuda/v71/v71_trainer_fwd.cu
     cuda/v71/v71_trainer_bwd.cu
@@ -470,6 +472,23 @@ add_test(NAME hydra3_gtest_v71_phase5
     COMMAND hydra3_gtest_v71_phase5 --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_phase5 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
+
+add_executable(hydra3_gtest_v71_phase6_rtx5070
+    tests/gtest_v71_phase6_rtx5070.cu
+)
+target_link_libraries(hydra3_gtest_v71_phase6_rtx5070 PRIVATE hydra3_v71_kernels hydra3_nn mahcu_cuda GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_phase6_rtx5070 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_phase6_rtx5070 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_phase6_rtx5070 PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+add_test(NAME hydra3_gtest_v71_phase6_rtx5070
+    COMMAND hydra3_gtest_v71_phase6_rtx5070 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_phase6_rtx5070 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
 
 add_executable(hydra3_gradcheck_v71 tests/test_gradcheck_v71.cu)
 target_link_libraries(hydra3_gradcheck_v71 PRIVATE hydra3_nn)
@@ -709,6 +728,14 @@ add_test(NAME hydra3_v71_phase5_zero_spill
         v71_all_last_pmcpa_kernel
 )
 set_tests_properties(hydra3_v71_phase5_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_phase6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase6_rtx5070>
+        v71_rmsnorm_quant_ue8m0_1x32_kernel
+        v71_gelu_erff_quant_ue8m0_1x32_kernel
+        v71_quant_f32_to_ue8m0_1x32_kernel
+)
+set_tests_properties(hydra3_v71_phase6_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
 add_test(NAME hydra3_nn_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
@@ -961,6 +988,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v71_wire
         hydra3_gtest_v71_rl
         hydra3_gtest_v71_phase5
+        hydra3_gtest_v71_phase6_rtx5070
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -997,6 +1025,7 @@ add_custom_target(check-all
         hydra3_gtest_v71_wire
         hydra3_gtest_v71_rl
         hydra3_gtest_v71_phase5
+        hydra3_gtest_v71_phase6_rtx5070
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
