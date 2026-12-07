@@ -45,17 +45,28 @@ void copy_h2d(void* dst, const void* src, std::size_t bytes, cudaStream_t s, con
 
 void load_v71_optimizer_moments(
     const SafeTensorsFile& st,
+    const std::filesystem::path& path,
     const V71PolicyParams& params,
     const V71CheckpointMeta& meta,
     V71OptimState& optim,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool require_optimizer
 ) {
     optim.reset_moments(stream);
-    if (!meta.has_optimizer || params.specs().empty()) {
+    if (params.specs().empty()) {
+        optim.set_step(meta.opt_step);
         return;
     }
     const std::string probe_key = "opt.m." + params.specs().front().name;
-    if (!st.has_tensor(probe_key)) {
+    if (!meta.has_optimizer || !st.has_tensor(probe_key)) {
+        if (require_optimizer) {
+            throw std::runtime_error(
+                "v7.1 checkpoint has no saved optimizer state (pass --allow-cold-opt to resume "
+                "with fresh moments): " +
+                path.string()
+            );
+        }
+        optim.set_step(meta.opt_step);
         return;
     }
     const std::size_t total = params.total_numel();
@@ -133,7 +144,8 @@ void load_v71_checkpoint(
     V71PolicyParams& params,
     V71OptimState* optim,
     V71CheckpointMeta* meta_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool require_optimizer
 ) {
     const SafeTensorsFile st(path);
     const V71CheckpointMeta meta = parse_v71_checkpoint_metadata_map(st.metadata(), path);
@@ -158,7 +170,7 @@ void load_v71_checkpoint(
 
     params.copy_f32_from_host(h_w, stream);
     if (optim != nullptr) {
-        load_v71_optimizer_moments(st, params, meta, *optim, stream);
+        load_v71_optimizer_moments(st, path, params, meta, *optim, stream, require_optimizer);
     }
     cuda_check(cudaStreamSynchronize(stream), "load_v71_checkpoint sync");
 

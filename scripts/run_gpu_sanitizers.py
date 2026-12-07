@@ -144,9 +144,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
 def run_job(idx: int, job: tuple, san: str, rc_w: int) -> tuple[str, int, float, str]:
     tool, label, exe, args, extra_env = job
     tflags = (
-        [*RC_KNS, "--racecheck-num-workers", str(rc_w)]
-        if tool == "racecheck"
-        else ["--tool", "memcheck"]
+        [*RC_KNS, "--racecheck-num-workers", str(rc_w)] if tool == "racecheck" else ["--tool", tool]
     )
     cmd = [san, "--port", str(49200 + idx * 32), *COMMON, *tflags, exe, *args]
     env = {**os.environ, **extra_env} if extra_env else None

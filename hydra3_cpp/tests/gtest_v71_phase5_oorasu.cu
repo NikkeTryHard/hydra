@@ -244,14 +244,14 @@ TEST(V71Phase5Oorasu, NonIdentityInitWindKamichaTieBreak) {
 
 TEST(V71Phase5Oorasu, South4Sub30kWest1AndKyotakuAsymmetry) {
     // Leader at 29,500 with kyotaku=1:
-    // (a) Ryukyoku (mask=0) does NOT add 1,000*kyotaku before best>=30000 -> West 1 -> ryukyoku_p4.
+    // (a) Ryukyoku (mask=0) does NOT add 1,000*kyotaku before best>=30000 -> West 1 -> cont_p4.
     // (b) Ron DOES add 1,000*kyotaku -> >=30,500 -> immediate game end -> terminal 1st (+90).
     // (c) Keiten (mask=1: ego tenpai +3000 -> 32,500 >= 30,000) -> immediate game end -> +90.
     constexpr std::array<float, 4> kWestP4{0.4F, 0.3F, 0.2F, 0.1F};
     constexpr float kWestU = 90.0F * 0.4F + 45.0F * 0.3F - 180.0F * 0.1F;  // 31.5F
     OorasuIn in;
     in.add_dec({29500, 24500, 23000, 22000}, 0U, 3U, 7U, 1U, 0U);
-    in.add_cand({0.0F, 0.0F, kW0, kNo, 0, 0.0F, kNo, 0, 0U, kWestP4, kWestP4});
+    in.add_cand({0.0F, 0.0F, kW0, kNo, 0, 0.0F, kNo, 0, 0U, kP3rd, kWestP4});
     in.add_cand({0.0F, 1.0F, kWRon, 2U, 1000, 0.0F, kNo, 0, kNo, kWestP4, kWestP4});
     in.add_cand({0.0F, 0.0F, kW0, kNo, 0, 0.0F, kNo, 0, 1U, kWestP4, kWestP4});
 
@@ -307,8 +307,8 @@ TEST(V71Phase5Oorasu, ControlledSashikomiDominance) {
     constexpr float kRiskyU = 90.0F * 0.05F + 45.0F * 0.55F - 180.0F * 0.15F;  // +2.25F
     OorasuIn in;
     in.add_dec({40000, 32000, 24000, 4000}, 1U, 3U, 7U, 0U, 0U);
-    // Cand 0: play on -> dealer tenpai renchan (mask=0b1000) -> risky continuation.
-    in.add_cand({1.0F, 0.0F, kW0, kNo, 0, 0.0F, kNo, 0, 8U, kRisky, kRisky});
+    // Cand 0: play on -> dealer tenpai renchan (mask=0b1000) -> risky continuation (cont_p4).
+    in.add_cand({1.0F, 0.0F, kW0, kNo, 0, 0.0F, kNo, 0, 8U, kP3rd, kRisky});
     // Cand 1: controlled Sashikomi (-1,000 to non-dealer seat 2) -> game ends, ego safe 2nd (+45).
     in.add_cand({-1.0F, 0.0F, kW0, kNo, 0, 1.0F, 2U, -1000, kNo, kRisky, kRisky});
     // Cand 2: reckless deal-in (-8,000 to seat 2) -> seat 2 overtakes ego (32k > 24k) -> 3rd (0).

@@ -223,6 +223,34 @@ TEST(V71RlTest, KyokuTruncatedGrpAndH3Grp1Loader) {
     if (const fs::path rp("/home/cachybtw/tmp/v71/ckpts/grp_eb/grp_v71.bin"); fs::exists(rp)) {
         bt.load_h3grp1(rp);
         chk(bt);
+        // P0 regression: init_wind seat-permutation equivariance + stateful multi-kyoku GRU.
+        const auto m_id = bt.predict_marginals(st);
+        const V71KyokuState st_rot{4U, 0U, 0U, {18000, 35000, 25000, 22000}, {3U, 0U, 1U, 2U}};
+        const auto m_rot = bt.predict_marginals(st_rot);
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            EXPECT_NEAR(m_rot[1][r], m_id[0][r], 1.0e-6F);
+            EXPECT_NEAR(m_rot[2][r], m_id[1][r], 1.0e-6F);
+            EXPECT_NEAR(m_rot[3][r], m_id[2][r], 1.0e-6F);
+            EXPECT_NEAR(m_rot[0][r], m_id[3][r], 1.0e-6F);
+        }
+        const V71KyokuState st0{0U, 0U, 0U, {25000, 25000, 25000, 25000}, {0U, 1U, 2U, 3U}};
+        const auto m_seq = bt.predict_marginals_seq({st0, st});
+        ASSERT_EQ(m_seq.size(), 2U);
+        const auto m_s0 = bt.predict_marginals(st0);
+        double seq_vs_stateless = 0.0;
+        for (std::size_t s = 0U; s < 4U; ++s) {
+            double rsum = 0.0;
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                EXPECT_NEAR(m_seq[0][s][r], m_s0[s][r], 1.0e-6F);
+                rsum += double{m_seq[1][s][r]};
+                seq_vs_stateless = std::max(
+                    seq_vs_stateless,
+                    std::fabs(double{m_seq[1][s][r]} - double{m_id[s][r]})
+                );
+            }
+            EXPECT_NEAR(rsum, 1.0, 1.0e-5);
+        }
+        EXPECT_GT(seq_vs_stateless, 1.0e-5);
     }
 }
 
@@ -399,7 +427,7 @@ TEST(V71RlTest, WinMaskedPerCategoryEntropy) {
     }
     EXPECT_TRUE(dl[12] == 0.0F && dl[13] == 0.0F && dl[14] == 0.0F && dl[15] == 0.0F);
     EXPECT_TRUE(near(dl[6] / dl[2], 2.0, 1e-4) && near(dl[10] / dl[2], 3.0, 1e-4));
-    EXPECT_TRUE(m[kRlMetWinChoiceCnt] == 1 && m[kRlMetEntDiscCnt] == 2 && m[kRlMetEntCallCnt] == 1);
+    EXPECT_TRUE(m[kRlMetWinChoiceCnt] == 1 && m[kRlMetEntDiscCnt] == 1 && m[kRlMetEntCallCnt] == 1);
     EXPECT_TRUE(m[kRlMetEntRiiCnt] == 1.0F && near(m[kRlMetEp0InitKl], 0.0, 1e-7));
 }
 

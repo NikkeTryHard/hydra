@@ -432,4 +432,25 @@ TEST(Phase0, IoCorpusMalformedFileNoDoubleClose) {
     }
 }
 
+TEST(Phase0, FillGenerationSeedsCrnGroupGeneral) {
+    std::vector<std::uint64_t> s1(8U), s2(8U), s4(8U);
+    hydra3::cli::fill_generation_seeds(s1, 42ULL, "test/crn", 1);
+    hydra3::cli::fill_generation_seeds(s2, 42ULL, "test/crn", 2);
+    hydra3::cli::fill_generation_seeds(s4, 42ULL, "test/crn", 4);
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        for (std::size_t j = i + 1U; j < 8U; ++j) {
+            EXPECT_NE(s1[i], s1[j]);
+        }
+    }
+    EXPECT_EQ(s2[0], s2[1]);
+    EXPECT_NE(s2[1], s2[2]);
+    EXPECT_EQ(s2[2], s2[3]);
+    EXPECT_EQ(s2[6], s2[7]);
+    EXPECT_EQ(s4[0], s4[1]);
+    EXPECT_EQ(s4[0], s4[2]);
+    EXPECT_EQ(s4[0], s4[3]);
+    EXPECT_NE(s4[3], s4[4]);
+    EXPECT_EQ(s4[4], s4[7]);
+}
+
 }  // namespace

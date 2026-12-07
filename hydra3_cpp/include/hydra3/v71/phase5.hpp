@@ -63,6 +63,7 @@ struct V71VrpoAdvViews {
     float* q_target_out = nullptr;  // [num_decs]
     float* actor_weight_out = nullptr;  // [num_decs]
     float* d_diag_out = nullptr;  // optional [4]: sum_adv, sum_adv_sq, sum_q_adv, count
+    const std::uint8_t* honba_id = nullptr;  // optional [num_decs] for renchan resets
 };
 
 void launch_v71_vrpo_expected_sarsa_adv(

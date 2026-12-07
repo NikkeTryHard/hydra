@@ -352,8 +352,8 @@ TEST(V71RlRemediation, LeagueCrnSharedWallsAllFourSeatsAndCrossGenEmaBeta) {
     }
     EXPECT_TRUE(near(st[0], 16.5, 1e-4) && near(st[1], 9, 1e-4) && near(st[2], 48.75, 1e-4));
     EXPECT_TRUE(st[4] > 0 && near(st[3] / st[4], 3.775, 1e-4) && near(st[5], 47.0 / 6, 1e-4));
-    EXPECT_TRUE(near(st[7], 9, 1e-4) && near(st[8], 14.3, 1e-4) && near(st[9], 9, 1e-4));
-    EXPECT_TRUE(near(st[10], 39.31, 1e-4) && st[12] > 0 && near(st[11] / st[12], 2.509, 1e-4));
+    EXPECT_TRUE(near(st[7], 9, 1e-4) && near(st[8], 14.1, 1e-4) && near(st[9], 6, 1e-4));
+    EXPECT_TRUE(near(st[10], 38.77, 1e-4) && st[12] > 0 && near(st[11] / st[12], 5.38, 1e-4));
     EXPECT_TRUE(near(st[13], 1.45, 1e-4) && near(st[15], 3, 1e-4));
     V71CrnEmaState ema2{};
     ema2.sp.update_from_stats(&st[0]);
@@ -396,8 +396,8 @@ TEST(V71RlRemediation, DapoDualClipKanEntropyOffPolicyChordAndKlMetrics) {
         EXPECT_TRUE(near(dl_e[uz(k)], 0.10 * gb) && near(dl_e[uz(4 + k)], 0.40 * gb));
         EXPECT_FLOAT_EQ(dl_e[uz(8 + k)], 0.0F);
     }
-    EXPECT_TRUE(m_e[kRlMetEntCallCnt] == 1 && m_e[kRlMetEntKanCnt] == 2);
-    EXPECT_TRUE(near(m_e[kRlMetEntKanSum], 2.0 * H1, 1e-4) && m_e[kRlMetWinChoiceCnt] == 1);
+    EXPECT_TRUE(m_e[kRlMetEntCallCnt] == 1 && m_e[kRlMetEntKanCnt] == 1);
+    EXPECT_TRUE(near(m_e[kRlMetEntKanSum], H1, 1e-4) && m_e[kRlMetWinChoiceCnt] == 1);
     EXPECT_TRUE(near(m_e[kRlMetEp0InitKl], 0.0, 1e-7));
 
     V71AdaptiveEntropyState aes{};

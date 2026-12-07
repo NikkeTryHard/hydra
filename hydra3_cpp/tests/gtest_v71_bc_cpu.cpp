@@ -347,6 +347,15 @@ TEST(V71BcCpu, ParseV71BcOptionsFlags) {
         (void)parse_v71_bc_options(split_ws("bc s i.st o.st --lr-schedule poly")),
         std::exception
     );
+    EXPECT_THROW(
+        (void)parse_v71_bc_options(split_ws("bc s i.st o.st --lr-schedule wsd --total-steps 1000")),
+        std::invalid_argument
+    );
+    const V71BcOptions rc = parse_v71_bc_options(
+        split_ws("bc s i.st o.st --resume --reset-cursor --allow-cold-opt --stable-steps 500")
+    );
+    EXPECT_TRUE(rc.resume && rc.reset_cursor && rc.allow_cold_opt);
+    EXPECT_EQ(rc.stable_steps, 500U);
 }
 
 #ifdef HYDRA3_HAS_BC_RUST

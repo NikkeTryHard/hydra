@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cli_common.hpp"
@@ -268,7 +269,7 @@ void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
     save_step_snapshot(ctx);
 }
 
-void train_chunk_v71(
+[[nodiscard]] std::size_t train_chunk_v71(
     const TrainCtx& ctx,
     const H3BcV71ChunkDst& host,
     const H3BcChunkMeta& cm,
@@ -289,6 +290,7 @@ void train_chunk_v71(
     cuda_check(cudaMemsetAsync(ctx.mb->meta + 1, 0, sizeof(std::uint32_t), s), "zero ov");
 
     int accum = 0;
+    std::size_t trained_decs = 0U;
     const auto mb_u = static_cast<std::size_t>(opt.minibatch);
     for (std::size_t pos = 0U; pos < n_dec; pos += mb_u) {
         const std::size_t b_sz = std::min(mb_u, n_dec - pos);
@@ -299,6 +301,7 @@ void train_chunk_v71(
         const int tc =
             static_cast<int>(std::min<std::size_t>(sum_a, static_cast<std::size_t>(cand_cap)));
         run_microbatch_v71(ctx, gpu, pos, static_cast<int>(b_sz), tc, accum);
+        trained_decs += b_sz;
         ++accum;
         if (accum < opt.grad_accum && (pos + b_sz) < n_dec) {
             continue;
@@ -324,6 +327,7 @@ void train_chunk_v71(
         );
         (void)std::fflush(stderr);
     }
+    return trained_decs;
 }
 
 void run_bc_epochs_v71(const TrainCtx& ctx) {
@@ -399,7 +403,8 @@ void run_bc_epochs_v71(const TrainCtx& ctx) {
             }
             cuda_check(cudaStreamWaitEvent(ctx.train_s, h2d_done[cur].ev, 0U), "wait h2d cur");
             ChunkMetrics cm_m{};
-            train_chunk_v71(ctx, h_chunks[cur].dst, cur_cm, g_chunks[cur], cm_m);
+            const std::size_t trained_decs =
+                train_chunk_v71(ctx, h_chunks[cur].dst, cur_cm, g_chunks[cur], cm_m);
             cuda_check(cudaEventRecord(gpu_done[cur].ev, ctx.train_s), "rec gpu cur");
             slot_used[cur] = true;
             if (pf.joinable()) {
@@ -407,14 +412,14 @@ void run_bc_epochs_v71(const TrainCtx& ctx) {
             }
             ++rs.cursor.chunk_idx;
             ++rs.chunks_this_run;
-            rs.cursor.decisions_seen += static_cast<std::uint64_t>(cur_cm.decisions);
+            rs.cursor.decisions_seen += static_cast<std::uint64_t>(trained_decs);
             rs.cursor.next_game_cursor = cur_cm.next_game_cursor;
             rs.cursor.next_decision_offset = cur_cm.next_decision_offset;
             print_bc_chunk_json(
                 rs,
                 cm_m,
                 ctx.optim->step(),
-                cur_cm.decisions,
+                trained_decs,
                 cli::elapsed_ms(ct0, Clock::now())
             );
             if (opt.max_chunks > 0U && rs.chunks_this_run >= opt.max_chunks) {
@@ -478,7 +483,14 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     V71PolicyParams params(init_meta.config, opt.precision);
     V71OptimState optim(params);
     V71CheckpointMeta loaded_meta{};
-    load_v71_checkpoint(opt.init_path, params, opt.resume ? &optim : nullptr, &loaded_meta);
+    load_v71_checkpoint(
+        opt.init_path,
+        params,
+        opt.resume ? &optim : nullptr,
+        &loaded_meta,
+        nullptr,
+        opt.resume && !opt.eval_only && !opt.allow_cold_opt
+    );
 
     BcRunState rs = init_bc_run_state(opt, args, loaded_meta);
 
@@ -497,6 +509,25 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     ));
     if (!manifest) {
         throw std::runtime_error(std::string("h3_bc_index_corpus_filtered: ") + h3_bc_last_error());
+    }
+    if (!opt.eval_only && std::cmp_greater_equal(rs.cursor.epoch, opt.epochs)) {
+        throw std::invalid_argument(
+            std::format(
+                "resumed epoch ({}) >= --epochs ({}); pass --reset-cursor for a new phase/corpus "
+                "or raise --epochs",
+                rs.cursor.epoch,
+                opt.epochs
+            )
+        );
+    }
+    if (!opt.eval_only && msum.train_count > 0U && opt.start_game >= msum.train_count) {
+        throw std::invalid_argument(
+            std::format(
+                "start_game ({}) >= train_count ({}); pass --reset-cursor to restart from game 0",
+                opt.start_game,
+                msum.train_count
+            )
+        );
     }
     print_bc_start_json(opt, rs, optim.step(), msum);
 

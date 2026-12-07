@@ -38,6 +38,45 @@ constexpr std::array<std::array<std::uint8_t, 4>, kGrpPermCount> kPerms24 = {{
     {3U, 1U, 0U, 2U}, {3U, 1U, 2U, 0U}, {3U, 2U, 0U, 1U}, {3U, 2U, 1U, 0U},
 }};
 
+[[nodiscard]] constexpr std::size_t perm4_to_index(
+    const std::array<std::uint8_t, 4>& perm
+) noexcept {
+    std::size_t c0 = 0U;
+    for (std::size_t j = 1U; j < 4U; ++j) {
+        c0 += (perm[j] < perm[0]) ? 1U : 0U;
+    }
+    std::size_t c1 = 0U;
+    for (std::size_t j = 2U; j < 4U; ++j) {
+        c1 += (perm[j] < perm[1]) ? 1U : 0U;
+    }
+    const std::size_t c2 = (perm[3] < perm[2]) ? 1U : 0U;
+    return c0 * 6U + c1 * 2U + c2;
+}
+
+[[nodiscard]] constexpr bool verify_perms24_indices() noexcept {
+    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
+        if (perm4_to_index(kPerms24[p]) != p) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(verify_perms24_indices());
+
+[[nodiscard]] std::array<std::uint8_t, 4> validate_or_identity_init_wind(
+    const std::array<std::uint8_t, 4>& iw
+) noexcept {
+    unsigned int mask = 0U;
+    for (const std::uint8_t w : iw) {
+        if (w >= 4U) {
+            return {0U, 1U, 2U, 3U};
+        }
+        mask |= (1U << w);
+    }
+    return (mask == 0xFU) ? iw : std::array<std::uint8_t, 4>{0U, 1U, 2U, 3U};
+}
+
 [[nodiscard]] double sigmoid_f64(double x) noexcept {
     if (x >= 0.0) {
         return 1.0 / (1.0 + std::exp(-x));
@@ -46,15 +85,22 @@ constexpr std::array<std::array<std::uint8_t, 4>, kGrpPermCount> kPerms24 = {{
     return e / (1.0 + e);
 }
 
-[[nodiscard]] std::array<double, kGrpInputDim> kyoku_features(const V71KyokuState& k) noexcept {
+[[nodiscard]] std::array<double, kGrpInputDim> kyoku_features_iw(
+    const V71KyokuState& k,
+    const std::array<std::uint8_t, 4>& iw
+) noexcept {
+    std::array<std::int32_t, 4> iw_scores{};
+    for (std::size_t phys = 0U; phys < 4U; ++phys) {
+        iw_scores[iw[phys]] = k.scores[phys];
+    }
     return {
         static_cast<double>(k.grand_kyoku) / 12.0,
         static_cast<double>(k.honba) / 8.0,
         static_cast<double>(k.kyotaku) / 4.0,
-        static_cast<double>(k.scores[0] - 25000) / 10000.0,
-        static_cast<double>(k.scores[1] - 25000) / 10000.0,
-        static_cast<double>(k.scores[2] - 25000) / 10000.0,
-        static_cast<double>(k.scores[3] - 25000) / 10000.0,
+        static_cast<double>(iw_scores[0] - 25000) / 10000.0,
+        static_cast<double>(iw_scores[1] - 25000) / 10000.0,
+        static_cast<double>(iw_scores[2] - 25000) / 10000.0,
+        static_cast<double>(iw_scores[3] - 25000) / 10000.0,
     };
 }
 
@@ -115,6 +161,102 @@ constexpr std::array<std::array<std::uint8_t, 4>, kGrpPermCount> kPerms24 = {{
         acc += row[i] * x[i];
     }
     return acc;
+}
+
+template <typename LayerT>
+void gru_step(
+    const std::vector<LayerT>& layers,
+    std::size_t h_dim,
+    std::vector<std::vector<double>>& h_states,
+    std::vector<double>& gi,
+    std::vector<double>& gh,
+    std::vector<double>& next_h,
+    std::vector<double>& layer_in,
+    const std::array<double, kGrpInputDim>& feats
+) noexcept {
+    const std::size_t gates = 3U * h_dim;
+    std::ranges::copy(feats, layer_in.begin());
+    for (std::size_t l = 0U; l < layers.size(); ++l) {
+        const auto& layer = layers[l];
+        const auto in_sz = static_cast<std::size_t>(layer.in_dim);
+        std::vector<double>& h = h_states[l];
+
+        for (std::size_t g = 0U; g < gates; ++g) {
+            gi[g] = layer.b_ih[g] + dot_row(&layer.w_ih[g * in_sz], layer_in.data(), in_sz);
+            gh[g] = layer.b_hh[g] + dot_row(&layer.w_hh[g * h_dim], h.data(), h_dim);
+        }
+        for (std::size_t i = 0U; i < h_dim; ++i) {
+            const double r = sigmoid_f64(gi[i] + gh[i]);
+            const double z = sigmoid_f64(gi[h_dim + i] + gh[h_dim + i]);
+            const double n = std::tanh(gi[2U * h_dim + i] + r * gh[2U * h_dim + i]);
+            next_h[i] = (1.0 - z) * n + z * h[i];
+        }
+        std::ranges::copy(next_h, h.begin());
+        std::ranges::copy(next_h, layer_in.begin());
+    }
+}
+
+[[nodiscard]] std::array<double, kGrpPermCount> head_softmax_24(
+    const std::vector<double>& head_w,
+    const std::vector<double>& head_b,
+    const double* h_top,
+    std::size_t h_dim
+) noexcept {
+    std::array<double, kGrpPermCount> logits{};
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
+        const double v = head_b[p] + dot_row(&head_w[p * h_dim], h_top, h_dim);
+        logits[p] = v;
+        max_l = std::max(max_l, v);
+    }
+
+    std::array<double, kGrpPermCount> probs{};
+    double sum = 0.0;
+    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
+        const double e = std::exp(logits[p] - max_l);
+        probs[p] = e;
+        sum += e;
+    }
+    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : (1.0 / static_cast<double>(kGrpPermCount));
+    for (double& pr : probs) {
+        pr *= inv_sum;
+    }
+    return probs;
+}
+
+void sinkhorn_project_4x4(std::array<std::array<double, 4>, 4>& m) noexcept {
+    // Sinkhorn-Knopp projection onto the 4x4 Birkhoff polytope (sum_r = sum_s = 1).
+    for (std::size_t s = 0U; s < 4U; ++s) {
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            m[s][r] = std::max(m[s][r], 1.0e-9);
+        }
+    }
+    constexpr int kSinkhornIters = 64;
+    for (int iter = 0; iter < kSinkhornIters; ++iter) {
+        for (std::size_t s = 0U; s < 4U; ++s) {
+            const double rs = m[s][0] + m[s][1] + m[s][2] + m[s][3];
+            const double inv_r = (rs > 0.0) ? (1.0 / rs) : 0.25;
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                m[s][r] *= inv_r;
+            }
+        }
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            const double cs = m[0][r] + m[1][r] + m[2][r] + m[3][r];
+            const double inv_c = (cs > 0.0) ? (1.0 / cs) : 0.25;
+            for (std::size_t s = 0U; s < 4U; ++s) {
+                m[s][r] *= inv_c;
+            }
+        }
+        double max_err = 0.0;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            const double rs = m[i][0] + m[i][1] + m[i][2] + m[i][3];
+            const double cs = m[0][i] + m[1][i] + m[2][i] + m[3][i];
+            max_err = std::max({max_err, std::abs(rs - 1.0), std::abs(cs - 1.0)});
+        }
+        if (max_err < 1.0e-7) {
+            break;
+        }
+    }
 }
 
 }  // namespace
@@ -197,48 +339,80 @@ std::array<float, kGrpPermCount> V71GrpMarkovTable::predict_perms_seq(
     std::vector<double> next_h(h_dim, 0.0);
     std::vector<double> layer_in(std::max(h_dim, static_cast<std::size_t>(kGrpInputDim)), 0.0);
 
+    std::array<std::uint8_t, 4> iw_last{0U, 1U, 2U, 3U};
     for (const V71KyokuState& st : seq) {
-        const std::array<double, kGrpInputDim> feats = kyoku_features(st);
-        std::ranges::copy(feats, layer_in.begin());
+        iw_last = validate_or_identity_init_wind(st.init_wind);
+        const std::array<double, kGrpInputDim> feats = kyoku_features_iw(st, iw_last);
+        gru_step(layers_, h_dim, h_states, gi, gh, next_h, layer_in, feats);
+    }
 
-        for (std::size_t l = 0U; l < layers_.size(); ++l) {
-            const GruLayer& layer = layers_[l];
-            const auto in_sz = static_cast<std::size_t>(layer.in_dim);
-            std::vector<double>& h = h_states[l];
+    const std::array<double, kGrpPermCount> probs_iw =
+        head_softmax_24(head_w_, head_b_, layer_in.data(), h_dim);
+    std::array<std::uint8_t, 4> inv_iw{};
+    for (std::size_t phys = 0U; phys < 4U; ++phys) {
+        inv_iw[iw_last[phys]] = static_cast<std::uint8_t>(phys);
+    }
+    for (std::size_t p_iw = 0U; p_iw < static_cast<std::size_t>(kGrpPermCount); ++p_iw) {
+        const std::array<std::uint8_t, 4> phys_perm{
+            inv_iw[kPerms24[p_iw][0]],
+            inv_iw[kPerms24[p_iw][1]],
+            inv_iw[kPerms24[p_iw][2]],
+            inv_iw[kPerms24[p_iw][3]],
+        };
+        out[perm4_to_index(phys_perm)] = static_cast<float>(probs_iw[p_iw]);
+    }
+    return out;
+}
 
-            for (std::size_t g = 0U; g < gates; ++g) {
-                gi[g] = layer.b_ih[g] + dot_row(&layer.w_ih[g * in_sz], layer_in.data(), in_sz);
-                gh[g] = layer.b_hh[g] + dot_row(&layer.w_hh[g * h_dim], h.data(), h_dim);
+std::vector<std::array<std::array<float, 4>, 4>> V71GrpMarkovTable::predict_marginals_seq(
+    const std::vector<V71KyokuState>& seq
+) const {
+    if (seq.empty()) {
+        return {};
+    }
+    constexpr std::array<std::array<float, 4>, 4> kUniform = {{
+        {0.25F, 0.25F, 0.25F, 0.25F},
+        {0.25F, 0.25F, 0.25F, 0.25F},
+        {0.25F, 0.25F, 0.25F, 0.25F},
+        {0.25F, 0.25F, 0.25F, 0.25F},
+    }};
+    if (!has_offline_model()) {
+        return std::vector<std::array<std::array<float, 4>, 4>>(seq.size(), kUniform);
+    }
+
+    const auto h_dim = static_cast<std::size_t>(hidden_);
+    const std::size_t gates = 3U * h_dim;
+    std::vector<std::vector<double>> h_states(layers_.size(), std::vector<double>(h_dim, 0.0));
+    std::vector<double> gi(gates, 0.0);
+    std::vector<double> gh(gates, 0.0);
+    std::vector<double> next_h(h_dim, 0.0);
+    std::vector<double> layer_in(std::max(h_dim, static_cast<std::size_t>(kGrpInputDim)), 0.0);
+
+    std::vector<std::array<std::array<float, 4>, 4>> out;
+    out.reserve(seq.size());
+    for (const V71KyokuState& st : seq) {
+        const std::array<std::uint8_t, 4> iw = validate_or_identity_init_wind(st.init_wind);
+        const std::array<double, kGrpInputDim> feats = kyoku_features_iw(st, iw);
+        gru_step(layers_, h_dim, h_states, gi, gh, next_h, layer_in, feats);
+
+        const std::array<double, kGrpPermCount> probs_iw =
+            head_softmax_24(head_w_, head_b_, layer_in.data(), h_dim);
+        std::array<std::array<double, 4>, 4> marg_iw{};
+        for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
+            const double pr = probs_iw[p];
+            for (std::size_t rank0 = 0U; rank0 < 4U; ++rank0) {
+                const auto iw_slot = static_cast<std::size_t>(kPerms24[p][rank0]);
+                marg_iw[iw_slot][rank0] += pr;
             }
-            for (std::size_t i = 0U; i < h_dim; ++i) {
-                const double r = sigmoid_f64(gi[i] + gh[i]);
-                const double z = sigmoid_f64(gi[h_dim + i] + gh[h_dim + i]);
-                const double n = std::tanh(gi[2U * h_dim + i] + r * gh[2U * h_dim + i]);
-                next_h[i] = (1.0 - z) * n + z * h[i];
-            }
-            std::ranges::copy(next_h, h.begin());
-            std::ranges::copy(next_h, layer_in.begin());
         }
-    }
-
-    std::array<double, kGrpPermCount> logits{};
-    double max_l = -std::numeric_limits<double>::infinity();
-    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
-        const double v = head_b_[p] + dot_row(&head_w_[p * h_dim], layer_in.data(), h_dim);
-        logits[p] = v;
-        max_l = std::max(max_l, v);
-    }
-
-    std::array<double, kGrpPermCount> exps{};
-    double sum = 0.0;
-    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
-        const double e = std::exp(logits[p] - max_l);
-        exps[p] = e;
-        sum += e;
-    }
-    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : (1.0 / static_cast<double>(kGrpPermCount));
-    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
-        out[p] = static_cast<float>(exps[p] * inv_sum);
+        std::array<std::array<float, 4>, 4> mat{};
+        for (std::size_t phys = 0U; phys < 4U; ++phys) {
+            const auto iw_slot = static_cast<std::size_t>(iw[phys]);
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                mat[phys][r] = static_cast<float>(marg_iw[iw_slot][r]);
+            }
+        }
+        out.push_back(mat);
     }
     return out;
 }
@@ -246,22 +420,7 @@ std::array<float, kGrpPermCount> V71GrpMarkovTable::predict_perms_seq(
 std::array<std::array<float, 4>, 4> V71GrpMarkovTable::predict_marginals(
     const V71KyokuState& st
 ) const {
-    const std::array<float, kGrpPermCount> perms = predict_perms_seq({st});
-    std::array<std::array<double, 4>, 4> marg{};
-    for (std::size_t p = 0U; p < static_cast<std::size_t>(kGrpPermCount); ++p) {
-        const auto pr = static_cast<double>(perms[p]);
-        for (std::size_t rank0 = 0U; rank0 < 4U; ++rank0) {
-            const auto seat = static_cast<std::size_t>(kPerms24[p][rank0]);
-            marg[seat][rank0] += pr;
-        }
-    }
-    std::array<std::array<float, 4>, 4> out{};
-    for (std::size_t s = 0U; s < 4U; ++s) {
-        for (std::size_t r = 0U; r < 4U; ++r) {
-            out[s][r] = static_cast<float>(marg[s][r]);
-        }
-    }
-    return out;
+    return predict_marginals_seq({st})[0];
 }
 
 int V71GrpMarkovTable::bucket_index(const V71KyokuState& st, int seat) noexcept {
@@ -309,79 +468,58 @@ void V71GrpMarkovTable::refresh_online_table(float prior_strength) {
     online_ready_ = true;
 }
 
-std::array<std::array<float, 4>, 4> V71GrpMarkovTable::predict_blended_marginals(
-    const V71KyokuState& st
+std::vector<std::array<std::array<float, 4>, 4>> V71GrpMarkovTable::predict_blended_marginals_seq(
+    const std::vector<V71KyokuState>& seq
 ) const {
-    const std::array<std::array<float, 4>, 4> p_off = predict_marginals(st);
+    if (seq.empty()) {
+        return {};
+    }
+    std::vector<std::array<std::array<float, 4>, 4>> out = predict_marginals_seq(seq);
     if (!online_ready_) {
-        return p_off;
+        return out;
     }
 
-    std::array<std::array<double, 4>, 4> m{};
-    bool any_blended = false;
     const auto prior = static_cast<double>(online_prior_);
-    for (int s = 0; s < 4; ++s) {
-        const auto su = static_cast<std::size_t>(s);
-        const auto slot = static_cast<std::size_t>(bucket_index(st, s));
-        const double cnt = bucket_totals_[slot];
-        const double denom = cnt + prior;
-        if (cnt > 0.0 && denom > 0.0) {
-            any_blended = true;
-            for (std::size_t r = 0U; r < 4U; ++r) {
-                m[su][r] = (cnt * static_cast<double>(cached_online_[slot][r]) +
-                            prior * static_cast<double>(p_off[su][r])) /
-                    denom;
-            }
-        } else {
-            for (std::size_t r = 0U; r < 4U; ++r) {
-                m[su][r] = static_cast<double>(p_off[su][r]);
+    for (std::size_t t = 0U; t < seq.size(); ++t) {
+        const V71KyokuState& st = seq[t];
+        const auto& p_off = out[t];
+        std::array<std::array<double, 4>, 4> m{};
+        bool any_blended = false;
+        for (int s = 0; s < 4; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            const auto slot = static_cast<std::size_t>(bucket_index(st, s));
+            const double cnt = bucket_totals_[slot];
+            const double denom = cnt + prior;
+            if (cnt > 0.0 && denom > 0.0) {
+                any_blended = true;
+                for (std::size_t r = 0U; r < 4U; ++r) {
+                    m[su][r] = (cnt * static_cast<double>(cached_online_[slot][r]) +
+                                prior * static_cast<double>(p_off[su][r])) /
+                        denom;
+                }
+            } else {
+                for (std::size_t r = 0U; r < 4U; ++r) {
+                    m[su][r] = static_cast<double>(p_off[su][r]);
+                }
             }
         }
-    }
-    if (!any_blended) {
-        return p_off;
-    }
-
-    // Sinkhorn-Knopp projection onto the 4x4 Birkhoff polytope (sum_r = sum_s = 1).
-    for (std::size_t s = 0U; s < 4U; ++s) {
-        for (std::size_t r = 0U; r < 4U; ++r) {
-            m[s][r] = std::max(m[s][r], 1.0e-9);
+        if (!any_blended) {
+            continue;
         }
-    }
-    constexpr int kSinkhornIters = 64;
-    for (int iter = 0; iter < kSinkhornIters; ++iter) {
+        sinkhorn_project_4x4(m);
         for (std::size_t s = 0U; s < 4U; ++s) {
-            const double rs = m[s][0] + m[s][1] + m[s][2] + m[s][3];
-            const double inv_r = (rs > 0.0) ? (1.0 / rs) : 0.25;
             for (std::size_t r = 0U; r < 4U; ++r) {
-                m[s][r] *= inv_r;
+                out[t][s][r] = static_cast<float>(m[s][r]);
             }
-        }
-        for (std::size_t r = 0U; r < 4U; ++r) {
-            const double cs = m[0][r] + m[1][r] + m[2][r] + m[3][r];
-            const double inv_c = (cs > 0.0) ? (1.0 / cs) : 0.25;
-            for (std::size_t s = 0U; s < 4U; ++s) {
-                m[s][r] *= inv_c;
-            }
-        }
-        double max_err = 0.0;
-        for (std::size_t i = 0U; i < 4U; ++i) {
-            const double rs = m[i][0] + m[i][1] + m[i][2] + m[i][3];
-            const double cs = m[0][i] + m[1][i] + m[2][i] + m[3][i];
-            max_err = std::max({max_err, std::abs(rs - 1.0), std::abs(cs - 1.0)});
-        }
-        if (max_err < 1.0e-7) {
-            break;
-        }
-    }
-
-    std::array<std::array<float, 4>, 4> out{};
-    for (std::size_t s = 0U; s < 4U; ++s) {
-        for (std::size_t r = 0U; r < 4U; ++r) {
-            out[s][r] = static_cast<float>(m[s][r]);
         }
     }
     return out;
+}
+
+std::array<std::array<float, 4>, 4> V71GrpMarkovTable::predict_blended_marginals(
+    const V71KyokuState& st
+) const {
+    return predict_blended_marginals_seq({st})[0];
 }
 
 std::array<float, 4> V71GrpMarkovTable::seat_placement_probs(

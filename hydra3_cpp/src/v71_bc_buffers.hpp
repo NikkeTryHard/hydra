@@ -480,11 +480,17 @@ inline void print_bc_done_json(
     );
     if (opt.resume && !loaded_meta.bc_state_json.empty()) {
         rs.cursor = parse_v71_bc_state_json(loaded_meta.bc_state_json);
-        if (!opt.start_game_set) {
-            opt.start_game = rs.cursor.next_game_cursor;
-        }
-        if (!opt.start_decision_set) {
-            opt.start_decision = rs.cursor.next_decision_offset;
+        if (opt.reset_cursor) {
+            rs.cursor.epoch = 0U;
+            rs.cursor.next_game_cursor = 0U;
+            rs.cursor.next_decision_offset = 0U;
+        } else {
+            if (!opt.start_game_set) {
+                opt.start_game = rs.cursor.next_game_cursor;
+            }
+            if (!opt.start_decision_set) {
+                opt.start_decision = rs.cursor.next_decision_offset;
+            }
         }
         if (opt.reset_best) {
             rs.cursor.has_best_val_ce = false;
@@ -534,8 +540,10 @@ struct TrainCtx {
 #endif
 
 [[nodiscard]] inline bool should_dispatch_v71_bc(const std::vector<std::string>& args) {
-    static constexpr std::array<std::string_view, 10U> kBool = {
+    static constexpr std::array<std::string_view, 12U> kBool = {
         "--resume",
+        "--reset-cursor",
+        "--allow-cold-opt",
         "--reset-best",
         "--eval-at-start",
         "--eval-only",

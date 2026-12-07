@@ -209,8 +209,10 @@ template <typename T>
             return true;
         }
     }
-    const std::array<std::pair<std::string_view, bool*>, 6U> bools = {{
+    const std::array<std::pair<std::string_view, bool*>, 8U> bools = {{
         {"--resume", &opt.resume},
+        {"--reset-cursor", &opt.reset_cursor},
+        {"--allow-cold-opt", &opt.allow_cold_opt},
         {"--reset-best", &opt.reset_best},
         {"--eval-at-start", &opt.eval_at_start},
         {"--eval-only", &opt.eval_only},
@@ -229,7 +231,8 @@ template <typename T>
 [[nodiscard]] bool parse_special_flags(
     const std::vector<std::string>& args,
     std::size_t& idx,
-    V71BcOptions& opt
+    V71BcOptions& opt,
+    bool& lr_schedule_explicit
 ) {
     const std::string_view a = args[idx];
     if (a == "--v71") {
@@ -249,6 +252,7 @@ template <typename T>
     }
     if (a == "--lr-schedule") {
         opt.lr_schedule = parse_v71_lr_schedule(need_val(args, idx, a));
+        lr_schedule_explicit = true;
         return true;
     }
     if (a == "--seed") {
@@ -293,7 +297,7 @@ template <typename T>
     return false;
 }
 
-void validate_v71_bc_options(const V71BcOptions& opt) {
+void validate_v71_bc_options(const V71BcOptions& opt, bool lr_schedule_explicit) {
     if (opt.source_path.empty() || opt.init_path.empty() ||
         (!opt.eval_only && opt.out_path.empty())) {
         throw std::invalid_argument(
@@ -315,15 +319,24 @@ void validate_v71_bc_options(const V71BcOptions& opt) {
     if (opt.label_smoothing > 0.5F || opt.label_smoothing_end > 0.5F) {
         throw std::invalid_argument("--label-smoothing and --label-smoothing-end must be <= 0.5");
     }
+    const std::uint32_t effective_total_steps =
+        (opt.total_steps > 0U) ? opt.total_steps : opt.max_steps;
+    if (opt.lr_schedule == LrScheduleKind::Wsd && !opt.eval_only && opt.stable_steps == 0U &&
+        (lr_schedule_explicit || effective_total_steps > 0U)) {
+        throw std::invalid_argument(
+            "--lr-schedule wsd requires --stable-steps > 0 (or use --lr-schedule cosine)"
+        );
+    }
 }
 
 }  // namespace
 
 V71BcOptions parse_v71_bc_options(const std::vector<std::string>& args) {
     V71BcOptions opt{};
+    bool lr_schedule_explicit = false;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         if (parse_table_flags(args, i, opt) || parse_numeric_and_bool_flags(args, i, opt) ||
-            parse_special_flags(args, i, opt)) {
+            parse_special_flags(args, i, opt, lr_schedule_explicit)) {
             continue;
         }
         const std::string_view a = args[i];
@@ -340,7 +353,7 @@ V71BcOptions parse_v71_bc_options(const std::vector<std::string>& args) {
             throw std::invalid_argument("unexpected positional argument: " + std::string(a));
         }
     }
-    validate_v71_bc_options(opt);
+    validate_v71_bc_options(opt, lr_schedule_explicit);
     return opt;
 }
 

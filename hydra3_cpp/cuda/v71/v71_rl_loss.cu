@@ -265,20 +265,21 @@ __device__ __forceinline__ void rl_actor_row_bwd(
         s_row[kRlMetClipFrac] += (clip_hi || clip_lo) ? 1.0F : 0.0F;
         s_row[kRlMetRatioMin] = fminf(s_row[kRlMetRatioMin], ratio);
         s_row[kRlMetRatioMax] = fmaxf(s_row[kRlMetRatioMax], ratio);
-        if (cat == kEntCatCall) {
-            s_row[kRlMetEntCallSum] += ent;
-            s_row[kRlMetEntCallCnt] += 1.0F;
-        } else if (cat == kEntCatRiichi) {
-            s_row[kRlMetEntRiiSum] += ent;
-            s_row[kRlMetEntRiiCnt] += 1.0F;
-        } else if (cat == kEntCatKan) {
-            s_row[kRlMetEntKanSum] += ent;
-            s_row[kRlMetEntKanCnt] += 1.0F;
+        if (!is_win) {
+            if (cat == kEntCatCall) {
+                s_row[kRlMetEntCallSum] += ent;
+                s_row[kRlMetEntCallCnt] += 1.0F;
+            } else if (cat == kEntCatRiichi) {
+                s_row[kRlMetEntRiiSum] += ent;
+                s_row[kRlMetEntRiiCnt] += 1.0F;
+            } else if (cat == kEntCatKan) {
+                s_row[kRlMetEntKanSum] += ent;
+                s_row[kRlMetEntKanCnt] += 1.0F;
+            } else {
+                s_row[kRlMetEntDiscSum] += ent;
+                s_row[kRlMetEntDiscCnt] += 1.0F;
+            }
         } else {
-            s_row[kRlMetEntDiscSum] += ent;
-            s_row[kRlMetEntDiscCnt] += 1.0F;
-        }
-        if (is_win) {
             s_row[kRlMetWinProbSum] += expf(logp_ch);
             s_row[kRlMetWinChoiceCnt] += 1.0F;
         }

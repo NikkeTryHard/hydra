@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <random>
@@ -550,6 +551,98 @@ TEST(V71Kernels, PrivCriticZeroInitInvariance) {
     h2d(p.f32_ptr(ids.priv_proj_w), mrand(ppn, -0.2F, 0.2F));
     h2d(p.f32_ptr(ids.priv_delta_w), mrand(pdn, -0.2F, 0.2F));
     EXPECT_GT(run2(), 1.0e-3F);
+}
+
+TEST(V71Kernels, OptimizerZeroGradAndFrozenCtaInvariance) {
+    // 1. CautiousAdamW: 960 zero-grad / frozen elements sharing a CTA with 64 active elements
+    // must NOT inflate cautious_scale (must match active-only run), and zero-grad/lr==0 params
+    // must remain bit-exact in both FP32 and BF16 (no CWD drift or BF16-SR jitter).
+    constexpr std::size_t kAct = 64U;
+    constexpr std::size_t kTot = 1024U;
+    Vf p_all(kTot, 0.75F), g_all(kTot, 0.0F), m_all(kTot, 0.25F), v_all(kTot, 0.05F);
+    std::vector<u8> grp_all(kTot, 0U);
+    for (std::size_t i = 0U; i < kAct; ++i) {
+        g_all[i] = (i < 32U) ? 0.4F : -0.4F;  // 32 aligned, 32 anti-aligned -> phi == 0.5
+        m_all[i] = 0.2F;
+        grp_all[i] = 2U;  // critic lr group
+    }
+    for (std::size_t i = 512U; i < kTot; ++i) {
+        g_all[i] = 0.5F;  // nonzero grad on frozen lr_enc == 0 group
+        grp_all[i] = 0U;
+    }
+    Df d_pa(p_all), d_ga(g_all), d_ma(m_all), d_va(v_all), d_nsqa(1U);
+    Dev<__nv_bfloat16> d_bfa(kTot);
+    Dev<u8> d_wda(std::vector<u8>(kTot, 1U)), d_grpa(grp_all);
+    Dev<u32> d_nfa(1U);
+    launch_v71_cast_f32_to_bf16(d_pa, d_bfa, kTot, false, 0ULL, 0U, nullptr);
+    sync_gpu();
+    const auto bf_before = d_bfa.host();
+
+    Vf p_ref(p_all.begin(), p_all.begin() + static_cast<std::ptrdiff_t>(kAct));
+    Vf g_ref(g_all.begin(), g_all.begin() + static_cast<std::ptrdiff_t>(kAct));
+    Vf m_ref(m_all.begin(), m_all.begin() + static_cast<std::ptrdiff_t>(kAct));
+    Vf v_ref(v_all.begin(), v_all.begin() + static_cast<std::ptrdiff_t>(kAct));
+    Df d_pr(p_ref), d_gr(g_ref), d_mr(m_ref), d_vr(v_ref), d_nsqr(1U);
+    Dev<__nv_bfloat16> d_bfr(kAct);
+    Dev<u8> d_wdr(std::vector<u8>(kAct, 1U)), d_grpr(std::vector<u8>(kAct, 2U));
+    Dev<u32> d_nfr(1U);
+
+    using CAW = CautiousAdamWConfig;
+    const CAW
+        ca{kTot, 5U, 0.0F, 0.0F, 0.01F, 0.9F, 0.98F, 1e-8F, 0.05F, 0.0F, 0.0F, true, true, 42ULL};
+    const CAW
+        cr{kAct, 5U, 0.0F, 0.0F, 0.01F, 0.9F, 0.98F, 1e-8F, 0.05F, 0.0F, 0.0F, true, true, 42ULL};
+    launch_v71_grad_norm_sq(d_ga, kTot, d_nsqa, d_nfa, nullptr);
+    launch_v71_grad_norm_sq(d_gr, kAct, d_nsqr, d_nfr, nullptr);
+    launch_v71_cautious_adamw_step(
+        ca,
+        {d_pa, d_bfa, d_ga, d_ma, d_va, nullptr, d_wda, d_grpa, d_nsqa, d_nfa},
+        nullptr
+    );
+    launch_v71_cautious_adamw_step(
+        cr,
+        {d_pr, d_bfr, d_gr, d_mr, d_vr, nullptr, d_wdr, d_grpr, d_nsqr, d_nfr},
+        nullptr
+    );
+    sync_gpu();
+    const Vf pa_after = d_pa.host(), pr_after = d_pr.host();
+    const Vf ma_after = d_ma.host(), va_after = d_va.host();
+    const auto bf_after = d_bfa.host();
+    for (std::size_t i = 0U; i < kAct; ++i) {
+        EXPECT_NEAR(pa_after[i], pr_after[i], 1.0e-6F) << "active idx=" << i;
+    }
+    for (std::size_t i = kAct; i < kTot; ++i) {
+        EXPECT_FLOAT_EQ(pa_after[i], p_all[i]) << "untouched idx=" << i;
+        EXPECT_EQ(std::memcmp(&bf_after[i], &bf_before[i], sizeof(__nv_bfloat16)), 0)
+            << "bf16 jitter idx=" << i;
+        if (i >= 512U) {
+            EXPECT_FLOAT_EQ(ma_after[i], m_all[i]) << "frozen m idx=" << i;
+            EXPECT_FLOAT_EQ(va_after[i], v_all[i]) << "frozen v idx=" << i;
+        }
+    }
+
+    // 2. MuonClipPion: zero-grad 2D matrix with nonzero momentum stays bit-exact in FP32 & BF16.
+    constexpr int kM = 16, kN = 32;
+    constexpr std::size_t kE = static_cast<std::size_t>(kM * kN);
+    const Vf w0 = mrand(kE, -0.5F, 0.5F), mom0 = mrand(kE, -0.3F, 0.3F), g0(kE, 0.0F);
+    for (const bool cautious : {true, false}) {
+        Df w(w0), g(g0), mom(mom0), scr(2U * kE + sz(kN * kN)), nsq(1U);
+        Dev<__nv_bfloat16> bf(kE);
+        Dev<u32> nf(1U);
+        launch_v71_cast_f32_to_bf16(w, bf, kE, false, 0ULL, 0U, nullptr);
+        sync_gpu();
+        const auto mbf0 = bf.host();
+        launch_v71_grad_norm_sq(g, kE, nsq, nf, nullptr);
+        const MuonPionConfig mc{kM, kN, 5, 1.0e-2F, 0.95F, 0.02F, 0.2F, cautious, true, 99ULL, 3U};
+        launch_v71_muon_pion_step(mc, {w, bf, g, mom, scr, nsq, 1.0e6F, nf}, nullptr);
+        sync_gpu();
+        EXPECT_EQ(max_diff(w0, w.host()), 0.0F) << "cautious=" << cautious;
+        const auto mbf1 = bf.host();
+        for (std::size_t i = 0U; i < kE; ++i) {
+            EXPECT_EQ(std::memcmp(&mbf1[i], &mbf0[i], sizeof(__nv_bfloat16)), 0)
+                << "muon bf16 jitter cautious=" << cautious << " i=" << i;
+        }
+    }
 }
 
 }  // namespace

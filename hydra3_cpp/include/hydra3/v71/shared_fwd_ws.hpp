@@ -226,6 +226,7 @@ public:
     );
 
     void invalidate_all();
+    void invalidate_params(const V71PolicyParams& params);
 
     [[nodiscard]] const V71RolloutGraphStats& stats() const noexcept {
         return stats_;
@@ -238,7 +239,11 @@ public:
 private:
     struct CacheKey {
         std::uintptr_t params_ptr = 0U;
+        std::uintptr_t params_bf16_ptr = 0U;
+        std::uintptr_t cublas_ptr = 0U;
         std::uintptr_t ws_ptr = 0U;
+        std::uintptr_t ws_tok_ptr = 0U;
+        std::uintptr_t ws_vbank_ptr = 0U;
         int tier = 0;
         std::uint8_t flags = 0U;  // bit0: is_priv_critic, bit1: want_hl, bit2: bf16
 
@@ -247,7 +252,11 @@ private:
 
     struct CacheKeyHash {
         std::size_t operator()(const CacheKey& k) const noexcept {
-            std::size_t h = k.params_ptr ^ (k.ws_ptr * 0x9E3779B97F4A7C15ULL);
+            std::size_t h = k.params_ptr ^ (k.params_bf16_ptr * 0x9E3779B97F4A7C15ULL);
+            h ^= (k.cublas_ptr * 0xBF58476D1CE4E5B9ULL);
+            h ^= (k.ws_ptr * 0x94D049BB133111EBULL);
+            h ^= (k.ws_tok_ptr * 0x517CC1B727220A95ULL);
+            h ^= (k.ws_vbank_ptr * 0x2545F4914F6CDD1DULL);
             h ^= (static_cast<std::size_t>(k.tier) << 1U) ^
                 (static_cast<std::size_t>(k.flags) << 8U);
             return h;

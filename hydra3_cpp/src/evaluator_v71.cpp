@@ -147,13 +147,13 @@ void record_combat(EvalState& st, std::size_t du, int bk) {
     sc.tedashi += (ck == 1) ? 1U : 0U;
     sc.tsumogiri += (ck == 2) ? 1U : 0U;
     const std::uint64_t tc = (ck >= 4 && ck <= 6) ? 1U : 0U;
-    const auto rid = static_cast<std::size_t>(st.h_u8[3U * st.g_stride + du]);
-    const std::size_t rb = std::min<std::size_t>(rid / 2U, 3U);
-    ++sc.round_dec[rb];
-    sc.round_call[rb] += tc;
     if ((lf & 12U) == 12U) {
         ++sc.call_opp;
         sc.call_take += tc;
+        const auto rid = static_cast<std::size_t>(st.h_u8[3U * st.g_stride + du]);
+        const std::size_t rb = std::min<std::size_t>(rid / 2U, 3U);
+        ++sc.round_dec[rb];
+        sc.round_call[rb] += tc;
         const bool orii = (st.h_u8[2U * st.g_stride + du] & kStepFlagOppRiichi) != 0U;
         sc.orii_opp += orii ? 1U : 0U;
         sc.orii_take += orii ? tc : 0U;

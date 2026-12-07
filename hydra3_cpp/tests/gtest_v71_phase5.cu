@@ -430,6 +430,12 @@ TEST(V71Phase5, ExploiterManagerHbrPsroAndPfspPromotion) {
     std::ofstream(mgr2.next_ckpt_path("exp_main", 40U), std::ios::binary) << "EXPLOITER_CKPT";
     EXPECT_TRUE(pool.size() == 1U && mgr2.promote_ready_to_pool(pool, 40U) == 1U);
     EXPECT_TRUE(pool.size() == 2U && s0.promoted && !mgr2.slots()[1].promoted);
+    const fs::path ls_path = lg / "league_stats.json";
+    pool.save_stats_json(ls_path);
+    std::ifstream lsf(ls_path);
+    const std::string ls_txt((std::istreambuf_iterator<char>(lsf)), {});
+    EXPECT_NE(ls_txt.find("\"tier\":4"), std::string::npos);
+    EXPECT_EQ(ls_txt.find("\"tier\":2"), std::string::npos);
     std::string anc_after;
     std::getline(std::ifstream(anc, std::ios::binary), anc_after);
     EXPECT_TRUE(mgr2.promote_ready_to_pool(pool, 41U) == 0U && anc_after == "ANCHOR_SENTINEL_V71");

@@ -223,7 +223,11 @@ __device__ __forceinline__ void crn_ema_mode_run(const CrnCtx& c, CrnSmem& sm) {
         float tz = 0.0F, tz2 = 0.0F;
         int nv = 0;
         for (int m = 0; m < c.g_size; ++m) {
-            const float zm = c.v.crn_kyoku_z[z_slot((c.base + m) * 4 + c.seat, c.tid)];
+            const int tr = (c.base + m) * 4 + c.seat;
+            if (sm.s_block_is_lg != 0 && c.v.traj_head[tr] >= 0) {
+                continue;
+            }
+            const float zm = c.v.crn_kyoku_z[z_slot(tr, c.tid)];
             if (isfinite(zm)) {
                 tz += zm;
                 tz2 += zm * zm;
@@ -326,7 +330,13 @@ __global__ void __launch_bounds__(kAdvThreads, 4) v71_semi_mdp_gae_grp_kernel(Ad
     const float blend = fminf(fmaxf(cfg.grp_blend, 0.0F), 1.0F), inv_b = 1.0F - blend;
     const float gae_disc = cfg.gamma * cfg.gae_lambda;
 
-    F4 t = g;
+    F4 kt0{};
+    const bool vgrp0 = (blend > 0.0F) && load_valid_p4(v.kyoku_term_p4, d, kt0);
+    F4 t = vgrp0 ? F4{inv_b * g.v0 + blend * kt0.v0,
+                      inv_b * g.v1 + blend * kt0.v1,
+                      inv_b * g.v2 + blend * kt0.v2,
+                      inv_b * g.v3 + blend * kt0.v3}
+                 : g;
     float v_next = cfg.form_b_delta ? 0.0F : utility_f4(t, eff_lambda(cfg, v, d), ctr);
     float gae = 0.0F, kyoku_r = cfg.form_b_delta ? 0.0F : v_next, earliest_dv = 0.0F;
     bool has_next = false, next_rstart = false;

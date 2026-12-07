@@ -468,9 +468,9 @@ __global__ void __launch_bounds__(kRerankThreads, 4) v71_all_last_pmcpa_kernel(
             const unsigned int mask = static_cast<unsigned int>(views.ryukyoku_tenpai_mask[idx]);
             const Scores4 s_ryu = apply_noten_transfer(base_s, mask);
             const bool dlr_ten = ((mask >> static_cast<unsigned int>(dlr)) & 1U) != 0U;
-            if (oorasu_is_game_end(cfg, s_ryu, winds, rnd, dlr, dlr_ten)) {
-                u_ryu = tenhou_10d_rank_util(rank_of_seat(s_ryu, winds, seat), cfg.ppo_lambda);
-            }
+            u_ryu = oorasu_is_game_end(cfg, s_ryu, winds, rnd, dlr, dlr_ten)
+                ? tenhou_10d_rank_util(rank_of_seat(s_ryu, winds, seat), cfg.ppo_lambda)
+                : u_cont;
         }
         s_util[tid] = p_win * u_win + p_di * u_di + p_ryu * u_ryu;
         if (use_prior) {

@@ -132,11 +132,24 @@ bool fill_grp(Ctx& c, sz nd, u64 g, const std::uint16_t* sl_a, const u8* rk4, co
             const float* tk = h_tok.data() + i * 2496U;
             const auto hb = static_cast<u8>(std::clamp<long>(std::lround(tk[2444] * 8.F), 0L, 15L));
             const auto ky = static_cast<u8>(std::clamp<long>(std::lround(tk[2445] * 4.F), 0L, 15L));
-            V71KyokuState st{std::min<u8>(sa[nd + r], 15U), hb, ky, {}};
+            V71KyokuState st{};
+            st.grand_kyoku = std::min<u8>(sa[nd + r], 15U);
+            st.honba = hb;
+            st.kyotaku = ky;
             std::array<u8, 4> fr{};
             for (sz q = 0U; q < 4U; ++q) {
-                const auto dv = static_cast<int>(std::lround(tk[(34U + q) * 64U + 13U] * 8192.F));
-                st.scores[(sz{sa[r]} + q) & 3U] = 25000 + dv;
+                const sz pseat = (sz{sa[r]} + q) & 3U;
+                const float* sr = tk + (34U + q) * 64U;
+                const auto dv = static_cast<int>(std::lround(sr[13U] * 8192.F));
+                st.scores[pseat] = 25000 + dv;
+                u8 iw = static_cast<u8>(pseat);
+                for (u8 w = 0U; w < 4U; ++w) {
+                    if (sr[8U + w] > 0.5F) {
+                        iw = w;
+                        break;
+                    }
+                }
+                st.init_wind[pseat] = iw;
                 fr[q] = static_cast<u8>(std::clamp<int>(rk4[sl * 4U + q], 1, 4) - 1);
             }
             ks[gk(r)] = st;
@@ -145,16 +158,13 @@ bool fill_grp(Ctx& c, sz nd, u64 g, const std::uint16_t* sl_a, const u8* rk4, co
             }
         }
     }
-    if (!tr.empty()) {
-        c.grp->record_transitions(tr);
-        const int rf = c.opt->grp_refresh_every;
-        if (!c.grp->has_offline_model() || (rf > 0 && ((g + 1U) % static_cast<u64>(rf) == 0U))) {
-            c.grp->refresh_online_table();
-        }
-    }
     const bool hg = c.grp->has_offline_model() || (c.grp->online_sample_count() > 0U);
     c.nky.assign(tg * kCrnK, std::int16_t{-1});
     c.kmarg.resize(hg ? (tg * kCrnK) : 0U);
+    std::vector<V71KyokuState> gseq;
+    std::vector<sz> gkeys;
+    gseq.reserve(32U);
+    gkeys.reserve(32U);
     for (sz sl = 0U; sl < tg; ++sl) {
         int nxt = -1;
         for (int ky = kCrnKeyCount - 1; ky >= 0; --ky) {
@@ -162,10 +172,32 @@ bool fill_grp(Ctx& c, sz nd, u64 g, const std::uint16_t* sl_a, const u8* rk4, co
             c.nky[k] = static_cast<std::int16_t>(nxt);
             if (c.kh[k] != 0U) {
                 nxt = ky;
-                if (hg) {
-                    c.kmarg[k] = c.grp->predict_blended_marginals(ks[k]);
+            }
+        }
+        if (hg) {
+            gseq.clear();
+            gkeys.clear();
+            for (int ky = 0; ky < kCrnKeyCount; ++ky) {
+                const sz k = sl * kCrnK + static_cast<sz>(ky);
+                if (c.kh[k] != 0U) {
+                    gseq.push_back(ks[k]);
+                    gkeys.push_back(k);
                 }
             }
+            if (!gseq.empty()) {
+                const auto seq_marg = c.grp->predict_blended_marginals_seq(gseq);
+                const sz sn = std::min(gkeys.size(), seq_marg.size());
+                for (sz t = 0U; t < sn; ++t) {
+                    c.kmarg[gkeys[t]] = seq_marg[t];
+                }
+            }
+        }
+    }
+    if (!tr.empty()) {
+        c.grp->record_transitions(tr);
+        const int rf = c.opt->grp_refresh_every;
+        if (!c.grp->has_offline_model() || (rf > 0 && ((g + 1U) % static_cast<u64>(rf) == 0U))) {
+            c.grp->refresh_online_table();
         }
     }
     c.h_qp4.assign(nd * 4U, 0.25F);
@@ -207,6 +239,8 @@ void fill_opp_crn_z(Ctx& c, bool hg, const u8* rk4, float lam) {
     c.cp(hs.data(), a.crn_opp_seen + off, cnt, kD2H);
     c.cp(hl.data(), a.crn_opp_v4_logits + off * 4U, cnt * 16U, kD2H);
     cuda_check(cudaStreamSynchronize(c.s), "ppo v71 opp crn d2h");
+    const float blend = std::clamp(c.opt->grp_blend, 0.0F, 1.0F);
+    const float inv_b = 1.0F - blend;
     for (sz li = 0U; li < cnt; ++li) {
         const sz sl = spu + li / (4U * kCrnK);
         const sz st = (li / kCrnK) & 3U;
@@ -214,7 +248,13 @@ void fill_opp_crn_z(Ctx& c, bool hg, const u8* rk4, float lam) {
         if (hs[li] != 0U && !std::isfinite(hz[li]) && c.kh[k] != 0U) {
             const int ny = c.nky[k];
             const sz nk = (ny >= 0) ? (sl * kCrnK + static_cast<sz>(ny)) : 0U;
-            const P4 qn = (ny >= 0) ? c.kmarg[nk][st] : rk_oh(rk4[sl * 4U + st]);
+            const P4 g_oh = rk_oh(rk4[sl * 4U + st]);
+            P4 qn = g_oh;
+            if (ny >= 0 && blend > 0.0F) {
+                for (sz r = 0U; r < 4U; ++r) {
+                    qn[r] = inv_b * g_oh[r] + blend * c.kmarg[nk][st][r];
+                }
+            }
             const P4 po = sm4_res(c.kmarg[k][st].data(), hl.data() + li * 4U);
             hz[li] = GM::centered_utility(qn, lam) - GM::centered_utility(po, lam);
         }
@@ -253,7 +293,7 @@ void probe_g1(Ctx& c, int lb) {
     c.f[50] = (mstd < 1.0e8) ? mstd : 0.0;
 }
 
-void finish_step(Ctx& c, u64 gs, float blr, int acc, int ep) {
+void finish_step(Ctx& c, u64 gs, float blr, int acc, int ep, bool co) {
     const auto& o = *c.opt;
     V71PolicyParams& p = *c.m[0];
     V71OptimState& op = *c.op[0];
@@ -262,9 +302,12 @@ void finish_step(Ctx& c, u64 gs, float blr, int acc, int ep) {
         (o.warmup_steps > 0) ? std::min(1.F, nxt / static_cast<float>(o.warmup_steps)) : 1.F;
     const float lr = blr * ws;
     c.f[37] = double{lr};
+    const float lr_enc = co ? 0.0F : (lr * o.enc_lr_scale);
+    const float lr_scr = co ? 0.0F : lr;
+    const float lr_crt = (c.m[3] != nullptr) ? 0.0F : (lr * o.critic_lr_scale);
     V71OptimConfig oc{};
     tie(oc.kind, oc.lr_enc, oc.lr_scorer, oc.lr_critic, oc.beta1, oc.beta2) =
-        tuple{o.optimizer, lr * o.enc_lr_scale, lr, lr * o.critic_lr_scale, o.beta1, o.beta2};
+        tuple{o.optimizer, lr_enc, lr_scr, lr_crt, o.beta1, o.beta2};
     tie(oc.weight_decay, oc.max_grad_norm, oc.grad_accum, oc.sr_seed) =
         tuple{o.weight_decay, o.max_grad_norm, o.grad_accum, derive_seed(gs, "v71/sr", 0U)};
     if (acc > 1) {
@@ -318,19 +361,27 @@ void run_epochs(Ctx& c, u32 nd32, u64 gs, float blr, const V71RlPhaseValues& ph,
     const P4 ea = (c.ent_state != nullptr)
         ? c.ent_state->alpha
         : P4{o.ent_disc_coef, o.ent_call_coef, o.ent_riichi_coef, o.ent_kan_coef};
+    const bool use_act_v = (c.m[3] == nullptr) && (o.value_coef > 0.0F);
     kernels::V71RlLossConfig lc{};  // A2-C8: chord_coef=0, chord_off_policy=false on PPO pass.
     tie(lc.cand_cap, lc.clip_lo, lc.clip_hi, lc.use_cispo, lc.kl_bc_coef, lc.kl_ema_coef) =
         tuple{c.ccap, o.clip_lo, o.clip_hi, o.use_cispo, ph.kl_bc, ph.kl_ema};
     tie(lc.ent_disc_coef, lc.ent_call_coef, lc.ent_riichi_coef, lc.ent_kan_coef) =
         tuple{ea[0], ea[1], ea[2], ea[3]};
     tie(lc.value_coef, lc.critic_only, lc.dual_clip, lc.residual_critic, lc.ppo_lambda) = tuple{
-        o.value_coef,
+        use_act_v ? o.value_coef : 0.0F,
         co,
         o.dual_clip,
         hg && (c.arch.kyoku_start_p4 != nullptr),
         ph.lambda_sp
     };
-    c.lv.kyoku_start_p4 = lc.residual_critic ? c.gv.dst_kyoku_start_p4 : nullptr;
+    kernels::V71RlLossViews lv = c.lv;
+    lv.kyoku_start_p4 = lc.residual_critic ? c.gv.dst_kyoku_start_p4 : nullptr;
+    if (!use_act_v) {
+        lv.d_value_4c = nullptr;
+    }
+    if (co) {
+        lv.d_logits = nullptr;
+    }
     tie(c.f[39], c.f[40]) = tuple{1.0e9, 0.0};
     const auto nd = static_cast<sz>(nd32);
     const u8* lc_a = c.h_u8.data() + nd * 3U;
@@ -353,18 +404,23 @@ void run_epochs(Ctx& c, u32 nd32, u64 gs, float blr, const V71RlPhaseValues& ph,
             for (int i = 0; i < b; ++i) {
                 suma += lc_a[hp[pos + static_cast<u32>(i)]];
             }
+            c.u[16] = std::max(c.u[16], static_cast<u64>(suma));
             const auto tc = static_cast<int>(std::min<sz>(suma, static_cast<sz>(c.ccap)));
             g.row_idx = c.perm + pos;
             kernels::launch_v71_gather_unpack_mb({b, c.ccap}, g, c.s);
             const FI fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, b, tc, c.ccap};
             c.trainer.forward(*c.m[0], *c.tws, fi, c.s);
             lc.batch = b;
-            kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, c.lv, c.s);
+            kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, lv, c.s);
             float* hm = c.h_met.data() + static_cast<sz>(acc) * kMetS;
-            c.cp(hm, c.lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2H);
+            c.cp(hm, lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2H);
             V71BackwardGrads bg{};
-            tie(bg.d_logits, bg.d_value_4c, bg.zero_grad_first, bg.detach_critic_enc) =
-                tuple{c.lv.d_logits, c.lv.d_value_4c, acc == 0, co && (c.m[3] != nullptr)};
+            tie(bg.d_logits, bg.d_value_4c, bg.zero_grad_first, bg.detach_critic_enc) = tuple{
+                co ? nullptr : lv.d_logits,
+                use_act_v ? lv.d_value_4c : nullptr,
+                acc == 0,
+                co
+            };
             if (c.bel) {
                 cuda_check(cudaMemsetAsync(c.bv.d_losses_out, 0, 12U, c.s), "ppo v71 zero bl");
                 const BC bc{b, cfg.belief_rank, ph.w_b1, ph.w_b2a, ph.w_b2b, 0.F, 0.F, 21, 4};
@@ -379,7 +435,7 @@ void run_epochs(Ctx& c, u32 nd32, u64 gs, float blr, const V71RlPhaseValues& ph,
                 if (end && o.drop_small_tail && ep_st > 0 && acc < min_tail) {
                     c.op[0]->zero_grad(c.s);
                 } else {
-                    finish_step(c, gs, blr, acc, ep);
+                    finish_step(c, gs, blr, acc, ep, co);
                     ++ep_st;
                 }
                 acc = 0;
@@ -427,11 +483,12 @@ extern "C" void* h3_v71_ppo_new(const void* op, const void* tb, void* s, int sp,
     }
     const auto& ac = c->m[0]->config();
     const V71ModelConfig* pc = (c->m[3] != nullptr) ? &c->m[3]->config() : nullptr;
-    c->sp_col = std::make_unique<V71RolloutCollector>(ac, std::max(1, sp), o.precision, pc);
+    const int sp_col_games = std::max({1, std::min(sp + lg, 512), sp});
+    c->sp_col = std::make_unique<V71RolloutCollector>(ac, sp_col_games, o.precision, pc);
     c->lg_col = std::make_unique<V71LeagueRolloutCollector>(ac, std::max(1, lg), o.precision, pc);
     c->lg_col->set_crn_group(o.crn_group);
     const int mb = o.minibatch;
-    c->ccap = std::max(compute_safe_cand_cap(std::min(mb, 256)), mb * 16);
+    c->ccap = std::max(compute_safe_cand_cap(std::min(mb, 256)), mb * 20);
     c->tws = std::make_unique<V71TrainWorkspace>(ac, mb, c->ccap, o.precision);
     const auto bu = static_cast<sz>(mb);
     const auto cu = static_cast<sz>(c->ccap);
@@ -497,12 +554,12 @@ extern "C" void h3_v71_ppo_run(void* p, int gi, const u64* gr, double* f, u64* u
     auto& c = *static_cast<Ctx*>(p);
     tie(c.f, c.u) = tuple{f, u};
     std::fill_n(f, 64U, 0.0);
-    std::fill_n(u, 16U, 0U);
+    std::fill_n(u, 17U, 0U);
     const auto& o = *c.opt;
     auto& a = c.arch;
-    auto& act = *c.m[0];
+    const auto& act = *c.m[0];
     auto& run = *c.runner;
-    const auto ph = compute_v71_rl_phase(o, gr[0], gi);
+    const auto ph = compute_v71_rl_phase(o, gr[0], gi, gr[1]);
     const auto cwg = static_cast<u64>(std::max(0, o.critic_warmup_gens));
     const bool co = (gr[0] < cwg);
     if (cwg > 0U && gr[0] == cwg) {
@@ -513,7 +570,7 @@ extern "C" void h3_v71_ppo_run(void* p, int gi, const u64* gr, double* f, u64* u
     tie(u[4], u[5], u[12]) = tuple{static_cast<u64>(c.sp_g), static_cast<u64>(c.lg_g), u64{co}};
     const u64 gs = derive_seed(o.seed, "v71/ppo/gen", gr[0]);
     const float tmp = o.temperature;
-    auto* pr_roll = (c.m[4] != nullptr) ? c.m[4] : c.m[3];  // A2-C7: out-of-sample priv_ema
+    const auto* pr_roll = (c.m[4] != nullptr) ? c.m[4] : c.m[3];  // A2-C7: out-of-sample priv_ema
     a.reset_cursors(c.s);
     if (c.sp_g > 0) {
         std::vector<u64> lsd(static_cast<sz>(c.sp_g));
@@ -543,13 +600,16 @@ extern "C" void h3_v71_ppo_run(void* p, int gi, const u64* gr, double* f, u64* u
     tie(u[6], u[10], u[15]) = tuple{n_dec, c.pool->size(), cur[3]};
     if (n_dec == 0U) {
         tie(f[39], f[40]) = tuple{1.0, 1.0};
+        u[9] = c.op[0]->step();
         return;
     }
-    if (ph.kl_bc > 0.0F) {
-        c.sp_col->compute_ref_cand_logp(*c.m[1], run, a, n_dec, a.anchor_cand_logp, c.s);
-    }
-    if (ph.kl_ema > 0.0F) {
-        c.sp_col->compute_ref_cand_logp(*c.m[2], run, a, n_dec, a.ema_cand_logp, c.s);
+    if (!co) {
+        if (ph.kl_bc > 0.0F) {
+            c.sp_col->compute_ref_cand_logp(*c.m[1], run, a, n_dec, a.anchor_cand_logp, c.s);
+        }
+        if (ph.kl_ema > 0.0F) {
+            c.sp_col->compute_ref_cand_logp(*c.m[2], run, a, n_dec, a.ema_cand_logp, c.s);
+        }
     }
     const auto nd = static_cast<sz>(n_dec);
     const int ng = c.sp_g + c.lg_g;
@@ -614,7 +674,12 @@ extern "C" void h3_v71_ppo_run(void* p, int gi, const u64* gr, double* f, u64* u
         }
     }
     h3_v71_critic_diag(c.h_f.data(), c.h_u8.data(), ni, ph.lambda_sp, f);
-    run_epochs(c, n_dec, gs, blr, ph, co, hg);
+    if (co && c.m[3] != nullptr) {
+        tie(f[39], f[40]) = tuple{1.0, 1.0};
+        u[9] = c.op[0]->step();
+    } else {
+        run_epochs(c, n_dec, gs, blr, ph, co, hg);
+    }
     if (o.adaptive_entropy && !co && c.ent_state != nullptr) {
         const std::array<double, 4> cnt{f[12], f[14], f[16], f[29]};
         std::array<double, 4> mn{f[11], f[13], f[15], f[28]};

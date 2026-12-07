@@ -108,6 +108,20 @@ __device__ __forceinline__ float vrpo_util4(
     return p0 * u.v0 + p1 * u.v1 + p2 * u.v2 + p3 * u.v3;
 }
 
+__device__ __forceinline__ bool load_valid_p4(const float* base, std::int32_t d, F4& out) {
+    if (base == nullptr) {
+        return false;
+    }
+    const sz o = static_cast<sz>(d) * 4U;
+    const F4 p{base[o], base[o + 1U], base[o + 2U], base[o + 3U]};
+    if (isfinite(p.v0) && isfinite(p.v1) && isfinite(p.v2) && isfinite(p.v3) &&
+        (p.v0 + p.v1 + p.v2 + p.v3) > 0.5F) {
+        out = p;
+        return true;
+    }
+    return false;
+}
+
 __device__ __forceinline__ Softmax4 softmax4_regs(F4 z) {
     const float m = fmaxf(fmaxf(z.v0, z.v1), fmaxf(z.v2, z.v3));
     const float e0 = expf(z.v0 - m), e1 = expf(z.v1 - m), e2 = expf(z.v2 - m), e3 = expf(z.v3 - m);
@@ -260,57 +274,67 @@ __global__ void __launch_bounds__(kVrpoAdvThreads, 4) v71_vrpo_expected_sarsa_ad
         const float blend = fminf(fmaxf(cfg.grp_blend, 0.0F), 1.0F), inv_b = 1.0F - blend;
         const float gae_disc = cfg.gamma * cfg.gae_lambda;
         const u64 cap_u64 = static_cast<u64>(cfg.cand_cap);
+        const float u_game = vrpo_util4(g0, g1, g2, g3, cfg.ppo_lambda, cfg.use_sigma_sp_centered);
 
-        bool has_next = false;
-        int next_round = -1, steps = 0;
-        float next_v_exp = 0.0F, td_acc = 0.0F;
+        bool has_next = false, next_rstart = false;
+        int next_key = -1, steps = 0;
+        float u_term = u_game, next_v_exp = 0.0F, td_acc = 0.0F;
         while (d >= 0 && d < cfg.num_decs && steps < cfg.num_decs) {
+            const int cr = (views.round_id != nullptr) ? static_cast<int>(views.round_id[d]) : 0;
+            const int cur_key = (views.honba_id != nullptr)
+                ? ((cr << 8) | static_cast<int>(views.honba_id[d]))
+                : cr;
+            if (next_key >= 0 && (cur_key != next_key || next_rstart)) {
+                F4 kt{};
+                if (blend > 0.0F && load_valid_p4(views.kyoku_term_p4, d, kt)) {
+                    u_term = vrpo_util4(
+                        inv_b * g0 + blend * kt.v0,
+                        inv_b * g1 + blend * kt.v1,
+                        inv_b * g2 + blend * kt.v2,
+                        inv_b * g3 + blend * kt.v3,
+                        cfg.ppo_lambda,
+                        cfg.use_sigma_sp_centered
+                    );
+                    has_next = false;
+                    next_v_exp = 0.0F;
+                    td_acc = 0.0F;
+                } else {
+                    u_term = u_game;
+                }
+            }
             const int lc = static_cast<int>(views.legal_count[d]);
             const u32 off = views.offsets[d];
             float v_exp = 0.0F, adv = 0.0F, q_tgt = 0.0F, aw = 0.0F;
             if (lc > 0 && static_cast<u64>(off) + static_cast<u64>(lc) <= cap_u64) {
                 const sz cbase = static_cast<sz>(off);
                 v_exp = v_exp_2pass(views.actor_cand_logp, views.q_priv_cand, cbase, lc);
-                const int ch_raw = static_cast<int>(views.chosen_idx[d]);
-                const float q_ch =
-                    views.q_priv_cand[cbase + static_cast<sz>((ch_raw < lc) ? ch_raw : (lc - 1))];
-                const int cur_round =
-                    (views.round_id != nullptr) ? static_cast<int>(views.round_id[d]) : 0;
-                if ((!has_next) || (cur_round != next_round)) {
-                    float p0 = g0, p1 = g1, p2 = g2, p3 = g3;
-                    if (views.kyoku_term_p4 != nullptr && blend > 0.0F) {
-                        const float* kp = views.kyoku_term_p4 + static_cast<sz>(d) * 4U;
-                        const float k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
-                        if (isfinite(k0 + k1 + k2 + k3) && (k0 + k1 + k2 + k3) > 0.5F) {
-                            p0 = blend * k0 + inv_b * g0;
-                            p1 = blend * k1 + inv_b * g1;
-                            p2 = blend * k2 + inv_b * g2;
-                            p3 = blend * k3 + inv_b * g3;
-                        }
-                    }
-                    td_acc = vrpo_util4(p0, p1, p2, p3, cfg.ppo_lambda, cfg.use_sigma_sp_centered) -
-                        q_ch;
-                } else {
-                    td_acc = (cfg.gamma * next_v_exp - q_ch) + gae_disc * td_acc;
-                }
-                const float q_adv = q_ch - v_exp;
-                q_tgt = q_ch + td_acc;
                 if (lc > 1) {
+                    const int ch_raw = static_cast<int>(views.chosen_idx[d]);
+                    const sz ch_off = static_cast<sz>((ch_raw < lc) ? ch_raw : (lc - 1));
+                    const float q_ch = views.q_priv_cand[cbase + ch_off];
+                    td_acc = (!has_next) ? (u_term - q_ch)
+                                         : ((cfg.gamma * next_v_exp - q_ch) + gae_disc * td_acc);
+                    const float q_adv = q_ch - v_exp;
+                    q_tgt = q_ch + td_acc;
                     aw = 1.0F;
                     adv = q_adv + cfg.td_scale * td_acc;
                     loc_adv += adv;
                     loc_sq += adv * adv;
                     loc_q += q_adv;
                     loc_cnt += 1.0F;
+                    has_next = true;
+                    next_v_exp = v_exp;
+                } else {
+                    q_tgt = has_next ? (cfg.gamma * next_v_exp + gae_disc * td_acc) : u_term;
                 }
-                has_next = true;
-                next_round = cur_round;
-                next_v_exp = v_exp;
             }
             put_opt(views.v_exp_out, d, v_exp);
             put_opt(views.adv_vrpo_out, d, adv);
             put_opt(views.q_target_out, d, q_tgt);
             put_opt(views.actor_weight_out, d, aw);
+            next_key = cur_key;
+            next_rstart = (views.step_flags != nullptr) &&
+                ((views.step_flags[d] & kStepFlagRoundStart) != 0U);
             d = views.prev_dec[d];
             ++steps;
         }

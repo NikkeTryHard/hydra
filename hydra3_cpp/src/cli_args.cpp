@@ -271,8 +271,9 @@ void fill_generation_seeds(
     const char* tag,
     int crn_group
 ) {
+    const std::size_t group = (crn_group > 1) ? static_cast<std::size_t>(crn_group) : 1U;
     for (std::size_t g = 0U; g < lane_seeds.size(); ++g) {
-        const std::uint64_t key_idx = (crn_group == 4) ? (g / 4U) : g;
+        const std::uint64_t key_idx = (group > 1U) ? (g / group) : g;
         lane_seeds[g] = hydra3::derive_seed(gen_seed, tag, key_idx);
     }
 }

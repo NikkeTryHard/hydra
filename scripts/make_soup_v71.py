@@ -357,10 +357,8 @@ def make_soup_v71(
             raise ValueError(f"{path}: model config mismatch vs {in_paths[0]}: {diffs}")
 
         if verify_lineage:
-            if rid := md.get("run_id", "").strip():
-                run_ids.add(rid)
-            if asha := md.get("anchor_ckpt_sha256", "").strip():
-                anchor_shas.add(asha)
+            run_ids.add(md.get("run_id", "").strip())
+            anchor_shas.add(md.get("anchor_ckpt_sha256", "").strip())
 
         model_only = {
             name: info for name, info in t_info.items() if not name.startswith(OPT_TENSOR_PREFIXES)
@@ -441,22 +439,25 @@ def make_soup_v71(
 
     max_pairwise_l2 = math.sqrt(max(pair_sq.values())) if pair_sq else 0.0
 
+    opt_steps = [_extract_opt_step(headers[idx][1]) for idx in range(n)]
     soup_sources = [
         {
             "path": str(path),
             "sha256": sha256_file(path),
             "weight": float(norm_w[idx]),
-            "opt_step": _extract_opt_step(headers[idx][1]),
+            "opt_step": opt_steps[idx],
         }
         for idx, path in enumerate(in_paths)
     ]
 
-    last_md = headers[-1][1]
-    out_md = dict(last_md)
+    max_step = max(opt_steps)
+    best_idx = max(idx for idx, step in enumerate(opt_steps) if step == max_step)
+    out_md = dict(headers[best_idx][1])
     out_md["format"] = FORMAT_V71
     out_md["arch_version"] = ARCH_VERSION_V71
     out_md["wire_version"] = WIRE_VERSION_V71
     out_md["has_optimizer"] = "false"
+    out_md["opt_step"] = str(max_step)
     out_md["precision"] = "fp32"
     out_md["dtype"] = "fp32"
     out_md["param_count"] = str(total_params)
@@ -685,7 +686,75 @@ def run_self_test() -> dict[str, Any]:
         )
         make_soup_v71([c1, diff_run], tmp / "x5_ok.safetensors", verify_lineage=False)
 
-    return {"self_test": "ok", "checks_passed": 9, "sample_max_pairwise_l2": exp_l2}
+        # Empty run_id / anchor_ckpt_sha256 must not bypass lineage check when mixed with tagged.
+        empty_run = tmp / "empty_run.safetensors"
+        write_safetensors_atomic(
+            empty_run,
+            {"encoder.features.weight": w2, "encoder.features.bias": b2},
+            _make_synthetic_v71_md(run_id=""),
+        )
+        _assert_raises_value_error(
+            lambda: make_soup_v71([c1, empty_run], tmp / "x6.safetensors", verify_lineage=True),
+            "mixed empty and non-empty run_id with verify_lineage=True",
+        )
+        empty_run2 = tmp / "empty_run2.safetensors"
+        write_safetensors_atomic(
+            empty_run2,
+            {"encoder.features.weight": w1, "encoder.features.bias": b1},
+            _make_synthetic_v71_md(run_id=""),
+        )
+        make_soup_v71([empty_run, empty_run2], tmp / "x6_ok.safetensors", verify_lineage=True)
+
+        tagged_anchor_md = _make_synthetic_v71_md(opt_step=30000)
+        tagged_anchor_md["anchor_ckpt_sha256"] = "a" * 64
+        tagged_anchor = tmp / "tagged_anchor.safetensors"
+        write_safetensors_atomic(
+            tagged_anchor,
+            {"encoder.features.weight": w1, "encoder.features.bias": b1},
+            tagged_anchor_md,
+        )
+        _assert_raises_value_error(
+            lambda: make_soup_v71([c1, tagged_anchor], tmp / "x7.safetensors", verify_lineage=True),
+            "mixed empty and non-empty anchor_ckpt_sha256 with verify_lineage=True",
+        )
+
+        # Metadata template must follow max opt_step (breaking ties by last input) and write opt_step.
+        c_max_opt_json_md = _make_synthetic_v71_md(opt_step=120000)
+        c_max_opt_json_md.pop("opt_step")
+        c_max_opt_json_md["opt"] = json.dumps({"step": 120000})
+        c_max_opt_json_md["bc_state_json"] = '{"epoch":1,"chunk_idx":999}'
+        c_max_opt_json = tmp / "opt_json_max.safetensors"
+        write_safetensors_atomic(
+            c_max_opt_json,
+            {"encoder.features.weight": w3, "encoder.features.bias": b3},
+            c_max_opt_json_md,
+        )
+        out_unordered = tmp / "soup_unordered.safetensors"
+        make_soup_v71([c_max_opt_json, c1, c2], out_unordered)
+        _, unordered_md, _ = read_safetensors_header(out_unordered)
+        assert unordered_md["opt_step"] == "120000"
+        assert unordered_md["opt"] == "null"
+        assert unordered_md["bc_state_json"] == '{"epoch":1,"chunk_idx":999}'
+
+        tie_a_md = _make_synthetic_v71_md(opt_step=50000)
+        tie_a_md["bc_state_json"] = '{"chunk_idx":1}'
+        tie_b_md = _make_synthetic_v71_md(opt_step=50000)
+        tie_b_md["bc_state_json"] = '{"chunk_idx":2}'
+        tie_a = tmp / "tie_a.safetensors"
+        tie_b = tmp / "tie_b.safetensors"
+        write_safetensors_atomic(
+            tie_a, {"encoder.features.weight": w1, "encoder.features.bias": b1}, tie_a_md
+        )
+        write_safetensors_atomic(
+            tie_b, {"encoder.features.weight": w2, "encoder.features.bias": b2}, tie_b_md
+        )
+        out_tie = tmp / "soup_tie.safetensors"
+        make_soup_v71([tie_a, tie_b], out_tie)
+        _, tie_md, _ = read_safetensors_header(out_tie)
+        assert tie_md["opt_step"] == "50000"
+        assert tie_md["bc_state_json"] == '{"chunk_idx":2}'
+
+    return {"self_test": "ok", "checks_passed": 13, "sample_max_pairwise_l2": exp_l2}
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

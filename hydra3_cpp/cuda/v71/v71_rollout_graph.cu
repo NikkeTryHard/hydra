@@ -330,17 +330,22 @@ struct StagingLayout {
     return (env != nullptr) && (std::string_view(env) == "1");
 }
 
+template <typename EntryT>
+void destroy_graph_entry(EntryT& entry) noexcept {
+    if (entry.exec != nullptr) {
+        (void)cudaGraphExecDestroy(entry.exec);
+        entry.exec = nullptr;
+    }
+    if (entry.graph != nullptr) {
+        (void)cudaGraphDestroy(entry.graph);
+        entry.graph = nullptr;
+    }
+}
+
 template <typename MapT>
 void destroy_graph_cache(MapT& cache) noexcept {
     for (auto& kv : cache) {
-        if (kv.second.exec != nullptr) {
-            (void)cudaGraphExecDestroy(kv.second.exec);
-            kv.second.exec = nullptr;
-        }
-        if (kv.second.graph != nullptr) {
-            (void)cudaGraphDestroy(kv.second.graph);
-            kv.second.graph = nullptr;
-        }
+        destroy_graph_entry(kv.second);
     }
     cache.clear();
 }
@@ -706,6 +711,22 @@ void V71RolloutGraphRunner::invalidate_all() {
     destroy_graph_cache(cache_);
 }
 
+void V71RolloutGraphRunner::invalidate_params(const V71PolicyParams& params) {
+    const auto f32_addr = reinterpret_cast<std::uintptr_t>(params.f32_base());
+    const auto bf16_addr = reinterpret_cast<std::uintptr_t>(params.bf16_base());
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        const CacheKey& k = it->first;
+        const bool f32_match = (f32_addr != 0U) && (k.params_ptr == f32_addr);
+        const bool bf16_match = (bf16_addr != 0U) && (k.params_bf16_ptr == bf16_addr);
+        if (f32_match || bf16_match) {
+            destroy_graph_entry(it->second);
+            it = cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void V71RolloutGraphRunner::forward(
     V71PolicyRunner& runner,
     const V71PolicyParams& params,
@@ -722,10 +743,13 @@ void V71RolloutGraphRunner::forward(
     const int bucket_b = rollout_graph_bucket_batch(tier);
     const int bucket_cands = is_priv ? 0 : rollout_graph_bucket_cands(tier);
 
+    const bool alias_cand_bufs = !is_priv &&
+        ((in.desc_i8 != nullptr && in.desc_i8 == shared_ws.stage_desc_i8()) ||
+         (out.logits_out != nullptr && out.logits_out == shared_ws.stage_logits_out()));
     const bool actor_cand_exceeded = !is_priv &&
         (bucket_cands > shared_ws.max_cands() || in.total_cands < 0 || in.cand_cap < 0 ||
          in.total_cands > in.cand_cap || in.total_cands > bucket_cands ||
-         in.cand_cap > shared_ws.max_cands() || in.offsets == nullptr ||
+         (alias_cand_bufs && in.cand_cap > shared_ws.max_cands()) || in.offsets == nullptr ||
          in.legal_count == nullptr || (in.total_cands > 0 && in.desc_i8 == nullptr));
 
     const bool fallback = !enable_graphs_ || stream == nullptr || stream == cudaStreamLegacy ||
@@ -748,7 +772,11 @@ void V71RolloutGraphRunner::forward(
     );
     const CacheKey key{
         reinterpret_cast<std::uintptr_t>(params.f32_base()),
+        reinterpret_cast<std::uintptr_t>(params.bf16_base()),
+        reinterpret_cast<std::uintptr_t>(&runner.cublas()),
         reinterpret_cast<std::uintptr_t>(&shared_ws),
+        reinterpret_cast<std::uintptr_t>(shared_ws.stage_tokens_f32()),
+        reinterpret_cast<std::uintptr_t>(shared_ws.workspace().v_bank),
         tier,
         flags
     };

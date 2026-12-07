@@ -835,6 +835,38 @@ TEST(V71Phase6Rtx5070, TwelveTierRolloutGraphMatchesEagerExactAndFallbacks) {
         EXPECT_EQ(graph_runner.stats().graph_replays, 8ULL) << tag;
         EXPECT_EQ(graph_runner.cached_graph_count(), 2U) << tag;
 
+        // invalidate_params(actor_params) evicts ONLY actor graphs, leaving priv cached.
+        graph_runner.invalidate_params(actor_params);
+        EXPECT_EQ(graph_runner.cached_graph_count(), 1U) << tag;
+        (void)
+            run_and_check_priv(priv_hb3a, priv_gb3a, stream.get(), "priv_3a_kept_after_actor_inv");
+        EXPECT_EQ(graph_runner.stats().graph_captures, 6ULL) << tag;
+        EXPECT_EQ(graph_runner.stats().graph_replays, 9ULL) << tag;
+
+        // Non-aliased cand_cap > shared_ws.max_cands() with total_cands <= bucket still replays graph.
+        {
+            const int big_cap = shared_ws.max_cands() + 64;
+            Df big_log(sz(big_cap));
+            Df big_v4(sz(actor_hb3a.batch * actor_cfg.critic_classes));
+            Df big_vhl(sz(actor_hb3a.batch * actor_cfg.hl_gauss_bins));
+            V71ForwardInputs big_in = actor_gb3a.in;
+            big_in.cand_cap = big_cap;
+            graph_runner.forward(
+                runner,
+                actor_params,
+                shared_ws,
+                big_in,
+                {big_log, big_v4, big_vhl, nullptr},
+                stream.get()
+            );
+            stream.sync();
+            EXPECT_EQ(graph_runner.stats().graph_captures, 7ULL) << tag;
+            EXPECT_EQ(graph_runner.stats().graph_replays, 10ULL) << tag;
+            EXPECT_EQ(graph_runner.stats().eager_fallbacks, 2ULL) << tag;
+            const Vf big_v4_h = d2h<float>(big_v4, big_v4.n);
+            EXPECT_LT(max_abs_diff(actor_v4_3a, big_v4_h), 1.0e-4F) << tag;
+        }
+
         stream.sync();
     }
 }

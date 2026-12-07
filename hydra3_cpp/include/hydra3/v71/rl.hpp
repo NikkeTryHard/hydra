@@ -105,6 +105,8 @@ struct V71KyokuState {
     std::uint8_t honba = 0U;
     std::uint8_t kyotaku = 0U;
     std::array<std::int32_t, 4> scores{25000, 25000, 25000, 25000};
+    // init_wind[phys_seat] = initial East-1 wind (0=E, 1=S, 2=W, 3=N) for H3GRP1 seat alignment.
+    std::array<std::uint8_t, 4> init_wind{0U, 1U, 2U, 3U};
 };
 
 struct V71KyokuTransition {
@@ -128,6 +130,9 @@ public:
     [[nodiscard]] std::array<std::array<float, 4>, 4> predict_marginals(
         const V71KyokuState& st
     ) const;
+    [[nodiscard]] std::vector<std::array<std::array<float, 4>, 4>> predict_marginals_seq(
+        const std::vector<V71KyokuState>& seq
+    ) const;
 
     // Accumulates self-play kyoku states + final ranks and updates online Markov
     // empirical bucket table (blended with offline GRU via shrinkage prior N0).
@@ -141,6 +146,9 @@ public:
     // Blended doubly-stochastic (sum_r = sum_s = 1) offline+online placement matrix.
     [[nodiscard]] std::array<std::array<float, 4>, 4> predict_blended_marginals(
         const V71KyokuState& st
+    ) const;
+    [[nodiscard]] std::vector<std::array<std::array<float, 4>, 4>> predict_blended_marginals_seq(
+        const std::vector<V71KyokuState>& seq
     ) const;
 
     // Blended offline + online 4-class placement distribution for seat `s` (0..3).
@@ -544,12 +552,14 @@ struct V71EvalResult {
 struct V71PpoOptions {
     std::filesystem::path init_path, out_path, best_out, anchor_ckpt, grp_path, league_dir;
     std::filesystem::path chord_bc_dir, chord_manifest, val_bc_dir, val_bc_manifest;
+    std::string val_bc_dirs_csv;
     std::string tables_dir = "mahcu/assets";
     PrecisionMode precision = PrecisionMode::Tf32;
     PrecisionMode eval_precision = PrecisionMode::Fp32;
     OptimizerKind optimizer = OptimizerKind::CautiousAdamW;
     std::uint64_t seed = 1ULL;
-    int games = 2048, generations = 20, epochs = 1, minibatch = 1024, grad_accum = 32;
+    int games = 2048, generations = 20, total_generations = 0, epochs = 1, minibatch = 1024;
+    int grad_accum = 32;
     int warmup_steps = 100, crn_group = 4, critic_warmup_gens = 2, league_sub_cohorts = 4;
     int grp_refresh_every = 10, snapshot_every = 10, save_every = 5, eval_every = 10;
     int eval_tier1_blocks = 256, eval_tier2_blocks = 1024, eval_tier2_every = 50;

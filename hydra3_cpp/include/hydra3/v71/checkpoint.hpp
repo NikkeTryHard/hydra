@@ -86,7 +86,8 @@ void load_v71_checkpoint(
     V71PolicyParams& params,
     V71OptimState* optim,
     V71CheckpointMeta* meta_out = nullptr,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool require_optimizer = false
 );
 
 [[nodiscard]] std::unique_ptr<V71PolicyParams> load_v71_checkpoint_new(

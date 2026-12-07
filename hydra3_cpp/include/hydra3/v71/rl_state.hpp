@@ -144,16 +144,23 @@ struct V71RlPhaseValues {
 [[nodiscard]] inline V71RlPhaseValues compute_v71_rl_phase(
     const V71PpoOptions& o,
     std::uint64_t done_gen,
-    int local_gi
+    int local_gi,
+    std::uint64_t total_gens = 0U
 ) noexcept {
+    (void)local_gi;
     V71RlPhaseValues v{};
-    const bool long_run = (o.generations >= 150 || done_gen >= 150U);
+    const std::uint64_t tg = (total_gens > 0U)
+        ? total_gens
+        : static_cast<std::uint64_t>(
+              std::max(1, (o.total_generations > 0) ? o.total_generations : o.generations)
+          );
+    const bool long_run = (tg >= 150U || done_gen >= 150U);
     if (!long_run) {
-        const float lam = (local_gi * 3 < o.generations)
+        const float lam = (done_gen * 3U < tg)
             ? o.ppo_lambda_p1
-            : ((local_gi * 3 < 2 * o.generations) ? o.ppo_lambda_p2 : o.ppo_lambda_p3);
-        const float lam_lg = (local_gi * 3 >= 2 * o.generations) ? o.ppo_lambda_lg_p3 : lam;
-        v.lambda_sp = lam;
+            : ((done_gen * 3U < 2U * tg) ? o.ppo_lambda_p2 : o.ppo_lambda_p3);
+        const float lam_lg = (done_gen * 3U >= 2U * tg) ? o.ppo_lambda_lg_p3 : lam;
+        v.lambda_sp = std::min(lam, 9.0F);
         v.lambda_lg = lam_lg;
         v.kl_ema = o.kl_ema_coef;
         v.kl_bc = o.kl_bc_coef;

@@ -32,11 +32,12 @@ struct PfspScatterViews {
     const std::uint8_t* row_is_f = nullptr;
     const std::uint32_t *row_si = nullptr, *row_so = nullptr;
     float* f_priv = nullptr;
+    float* o_priv = nullptr;
     PfspSubBuf f{}, o{};
 };
 
 // Exported zero-spill PFSP scatter kernel: splits active turn rows into contiguous focal and
-// opponent FP32 token + compacted descriptor sub-batches (plus focal priv features if enabled).
+// opponent FP32 token + compacted descriptor sub-batches (plus focal/opponent priv features).
 __global__ void __launch_bounds__(128, 4) v71_league_pfsp_scatter_kernel(
     PfspScatterCfg cfg,
     PfspScatterViews v
@@ -61,9 +62,10 @@ __global__ void __launch_bounds__(128, 4) v71_league_pfsp_scatter_kernel(
     for (int k = tid; k < lc * kActionWidth; k += kThr) {
         dd[k] = sd[k];
     }
-    if (focal && v.f_priv != nullptr && v.src_priv != nullptr) {
+    float* dp_base = focal ? v.f_priv : v.o_priv;
+    if (dp_base != nullptr && v.src_priv != nullptr) {
         const float* sp = v.src_priv + static_cast<std::size_t>(v.t.slot[d]) * kPrivFeatDim;
-        float* dp = v.f_priv + static_cast<std::size_t>(si) * kPrivFeatDim;
+        float* dp = dp_base + static_cast<std::size_t>(si) * kPrivFeatDim;
         for (int k = tid; k < kPrivFeatDim; k += kThr) {
             dp[k] = sp[k];
         }
@@ -359,7 +361,7 @@ struct V71LeagueRolloutCollector::Impl {
     Sub foc{}, opp{};
     u32 *row_si = nullptr, *row_so = nullptr;
     u8* row_is_f = nullptr;
-    float *f_priv = nullptr, *f_v4 = nullptr, *o_v4 = nullptr;
+    float *f_priv = nullptr, *o_priv = nullptr, *f_v4 = nullptr, *o_v4 = nullptr;
     i32* ext = nullptr;
     std::vector<BatchSlot> batches;
     std::vector<u64> h_seeds;
@@ -381,7 +383,7 @@ struct V71LeagueRolloutCollector::Impl {
             rp(p, sc, n, c, t.slot, t.offsets, ext, row_si, row_so, foc.src, foc.off);
             rp(p, sc, n, c, opp.src, opp.off, t.legal_count, t.seat, t.round_id, t.step_flags);
             rp(p, sc, n, c, row_is_f, foc.lc, opp.lc);
-            rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, f_priv);
+            rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, f_priv, o_priv);
             rp(p, sc, 8U, c, t.d_dec_cursor);
             rp(p, sc, cs, c, foc.lg, opp.lg);
             rp(p, sc, n * 4U, c, f_v4, o_v4);
@@ -500,8 +502,9 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
     const bool cap_opp_v4 = (a.crn_opp_v4_logits != nullptr) && (a.crn_opp_seen != nullptr);
     u32* sub_cnt = m.cv.d_dec_cursor + 4;
     const PartViews pv{m.cv, sub_cnt, m.row_is_f, m.row_si, m.row_so, m.foc, m.opp};
-    float* fp = pc ? m.f_priv : nullptr;
-    const ScV sv{m.cv, m.pv.priv_f32, m.row_is_f, m.row_si, m.row_so, fp, m.foc, m.opp};
+    float* fp = (pc != nullptr) ? m.f_priv : nullptr;
+    float* op = (cap_opp_v4 && pc != nullptr) ? m.o_priv : nullptr;
+    const ScV sv{m.cv, m.pv.priv_f32, m.row_is_f, m.row_si, m.row_so, fp, op, m.foc, m.opp};
     const float it = 1.0F / temp;
     const u32 cd = a.cap_dec, ca = a.cap_act;
     int soff = game_slot_offset;
@@ -556,8 +559,18 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
                     ? *m.cws
                     : m.ws(m.ows, *c.opponent, odi, oai);
                 FIn oi{m.opp.tok, m.opp.desc, m.opp.off, m.opp.lc, nullptr, odi, oai, oai};
-                float* ov4 = cap_opp_v4 ? m.o_v4 : nullptr;
-                run.forward(*c.opponent, ows, oi, {m.opp.lg, ov4, nullptr, nullptr}, s);
+                run.forward(*c.opponent, ows, oi, {m.opp.lg, nullptr, nullptr, nullptr}, s);
+                float* ov4 = nullptr;
+                if (cap_opp_v4) {
+                    ov4 = m.o_v4;
+                    if (pc != nullptr) {
+                        FIn opi{m.opp.tok, nullptr, nullptr, nullptr, m.o_priv, odi, 0, 0};
+                        run.forward(*pc, *pws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
+                    } else {
+                        FIn opi{m.opp.tok, nullptr, nullptr, nullptr, nullptr, odi, 0, 0};
+                        run.forward(cand, cws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
+                    }
+                }
                 SampIn osi{m.cv, {}, m.opp, ov4, odi, soff, 0U, 0U, turn, aseed, it};
                 v71_pfsp_sample_k<<<od, kThr, 0U, s>>>(osi, o_out);
             }

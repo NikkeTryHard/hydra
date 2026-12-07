@@ -140,14 +140,16 @@ V71OptimConfig critic_opt_cfg(const V71PpoOptions& o, u64 dg, u64 tg, u64 gs, in
         tuple{OptimizerKind::CautiousAdamW, o.beta1, o.critic_beta2, o.critic_wd, o.max_grad_norm};
     tie(oc.grad_accum, oc.lr_scorer, oc.sr_seed) =
         tuple{ga, 0.0F, derive_seed(gs, "v71/critic/sr", dg)};
-    det = (dg < 2U);
-    if (dg < 2U) {
+    const auto cwg = static_cast<u64>(std::max(0, o.critic_warmup_gens));
+    det = (dg < cwg);
+    if (det) {
         tie(oc.lr_enc, oc.lr_critic) = tuple{0.0F, 3.0e-4F};
-    } else if (dg == 2U) {
+    } else if (cwg > 0U && dg == cwg) {
         tie(oc.lr_enc, oc.lr_critic) = tuple{1.5e-4F * 0.30F, 1.5e-4F};
     } else {
-        const u64 dt = (tg > 3U) ? (tg - 3U) : 1U;
-        const auto d0 = static_cast<double>(dg - 3U);
+        const u64 ds = (cwg > 0U) ? (cwg + 1U) : 0U;
+        const u64 dt = (tg > ds) ? (tg - ds) : 1U;
+        const auto d0 = static_cast<double>(dg - ds);
         const double pr = (dt <= 1U) ? 0.0 : std::min(1.0, d0 / static_cast<double>(dt - 1U));
         const auto cw = static_cast<float>(0.5 * (1.0 + std::cos(std::numbers::pi * pr)));
         const float clr = o.critic_min_lr + (o.critic_lr - o.critic_min_lr) * cw;

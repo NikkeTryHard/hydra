@@ -57,6 +57,15 @@ __device__ __forceinline__ __nv_bfloat16 sr_cast_f32_to_bf16(float x, std::uint3
     return __ushort_as_bfloat16(static_cast<unsigned short>(rounded >> 16U));
 }
 
+__device__ __forceinline__ float resolve_group_lr(
+    const CautiousAdamWConfig& cfg,
+    const std::uint8_t* lr_group_id,
+    std::size_t idx
+) {
+    const std::uint8_t grp = (lr_group_id != nullptr) ? lr_group_id[idx] : 0U;
+    return (grp == 0U) ? cfg.lr_enc : ((grp == 1U) ? cfg.lr_scorer : cfg.lr_critic);
+}
+
 }  // namespace
 
 __global__ void __launch_bounds__(kOptThreads, 4) v71_grad_norm_sq_kernel(
@@ -156,33 +165,43 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
     const std::uint32_t eff_step = (cfg.step > 0U) ? cfg.step : 1U;
 
     __shared__ double s_align[kOptWarps];
+    __shared__ double s_active[kOptWarps];
     __shared__ float s_cautious_scale;
 
     float cautious_scale = 1.0F;
     if (cfg.cautious) {
         double loc_aligned = 0.0;
+        double loc_active = 0.0;
         for (std::size_t i = start + tid; i < end; i += bdim) {
+            const float lr = resolve_group_lr(cfg, v.lr_group_id, i);
             const float g = v.grad_f32[i] * clip_scale;
-            const float m_new = cfg.beta1 * v.m_f32[i] + one_m_b1 * g;
-            if (m_new * g > 0.0F) {
-                loc_aligned += 1.0;
+            if (lr > 0.0F && g != 0.0F) {
+                loc_active += 1.0;
+                const float m_new = cfg.beta1 * v.m_f32[i] + one_m_b1 * g;
+                if (m_new * g > 0.0F) {
+                    loc_aligned += 1.0;
+                }
             }
         }
         loc_aligned = warp_sum_f64(loc_aligned);
+        loc_active = warp_sum_f64(loc_active);
         const int warp = static_cast<int>(threadIdx.x) >> 5;
         const int lane = static_cast<int>(threadIdx.x) & 31;
         if (lane == 0) {
             s_align[warp] = loc_aligned;
+            s_active[warp] = loc_active;
         }
         __syncthreads();
         if (threadIdx.x == 0U) {
             double tot_aligned = 0.0;
+            double tot_active = 0.0;
 #pragma unroll
             for (int w = 0; w < kOptWarps; ++w) {
                 tot_aligned += s_align[w];
+                tot_active += s_active[w];
             }
-            const double tot_elems = static_cast<double>(end - start);
-            const float phi = static_cast<float>(tot_aligned / tot_elems);
+            const float phi =
+                (tot_active > 0.0) ? static_cast<float>(tot_aligned / tot_active) : 1.0F;
             s_cautious_scale = 1.0F / fmaxf(phi, 1.0e-3F);
         }
         __syncthreads();
@@ -190,6 +209,11 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
     }
 
     for (std::size_t i = start + tid; i < end; i += bdim) {
+        const float lr = resolve_group_lr(cfg, v.lr_group_id, i);
+        if (lr <= 0.0F) {
+            continue;
+        }
+
         const float g = v.grad_f32[i] * clip_scale;
         const float m_new = cfg.beta1 * v.m_f32[i] + one_m_b1 * g;
         const float v_new = cfg.beta2 * v.v_f32[i] + one_m_b2 * g * g;
@@ -204,17 +228,15 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
             upd = (m_new * g > 0.0F) ? (u_raw * cautious_scale) : 0.0F;
         }
 
-        const std::uint8_t grp = (v.lr_group_id != nullptr) ? v.lr_group_id[i] : 0U;
-        const float lr = (grp == 0U) ? cfg.lr_enc : ((grp == 1U) ? cfg.lr_scorer : cfg.lr_critic);
         const bool do_wd = (v.apply_wd_mask == nullptr) || (v.apply_wd_mask[i] != 0U);
 
         const float w_old = v.param_f32[i];
         float w_new = w_old;
         if (do_wd) {
             // Cautious Weight Decay (arXiv:2510.12402): gate on unmasked Adam step `u_raw`
-            // (avoiding 4x double-masking with Cautious-Adam; `u_raw == 0` when grad == 0,
-            // halting decay on unused heads such as critic.out_hl during BC).
-            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (u_raw * w_old > 0.0F))) {
+            // and require active gradient `g != 0` so zero-grad heads (even with residual
+            // momentum `m_old != 0`) do not decay.
+            if (cfg.weight_decay > 0.0F && (!cfg.cautious || (g != 0.0F && u_raw * w_old > 0.0F))) {
                 w_new -= lr * cfg.weight_decay * w_old;
             }
             if (v.anchor_f32 != nullptr && cfg.anchor_wd > 0.0F) {
@@ -222,14 +244,15 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
             }
         }
         w_new -= lr * upd;
-        v.param_f32[i] = w_new;
-
-        if (v.param_bf16 != nullptr) {
-            if (cfg.fair_cast_sr) {
-                const std::uint32_t r16 = splitmix64_rand16(cfg.sr_seed, eff_step, i);
-                v.param_bf16[i] = sr_cast_f32_to_bf16(w_new, r16);
-            } else {
-                v.param_bf16[i] = __float2bfloat16(w_new);
+        if (w_new != w_old) {
+            v.param_f32[i] = w_new;
+            if (v.param_bf16 != nullptr) {
+                if (cfg.fair_cast_sr) {
+                    const std::uint32_t r16 = splitmix64_rand16(cfg.sr_seed, eff_step, i);
+                    v.param_bf16[i] = sr_cast_f32_to_bf16(w_new, r16);
+                } else {
+                    v.param_bf16[i] = __float2bfloat16(w_new);
+                }
             }
         }
     }
@@ -332,6 +355,9 @@ void launch_v71_cautious_adamw_step(
 ) {
     if (cfg.total_numel == 0U || v.param_f32 == nullptr || v.grad_f32 == nullptr ||
         v.m_f32 == nullptr || v.v_f32 == nullptr) {
+        return;
+    }
+    if (cfg.lr_enc <= 0.0F && cfg.lr_scorer <= 0.0F && cfg.lr_critic <= 0.0F) {
         return;
     }
     const std::uint32_t eff_step = (cfg.step > 0U) ? cfg.step : 1U;

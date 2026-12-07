@@ -1332,6 +1332,7 @@ __global__ void self_play_cold_kernel(
         bool have_action = false;
         int act = -1;
         bool force_one = false;
+        bool rebuilt_round = false;
         // One slot for the whole game: `step_with_seed`/`reset_with_seed` each
         // built their own `WallSlot` (a 432 B local temporary) per call.
         WallSlot slot;
@@ -1381,7 +1382,14 @@ __global__ void self_play_cold_kernel(
                         next_round_wall_key(state, deal, config.crn_round_wall_key);
                     prepare_next_wall(tables, config.rules, seed, wall_key, slot);
                     ++deal;
-                    start_next_round_or_end_game<true>(tables, state, slot.round, config.rules);
+                    if (!start_next_round_or_end_game<true>(
+                            tables,
+                            state,
+                            slot.round,
+                            config.rules
+                        )) {
+                        rebuilt_round = true;
+                    }
                 }
                 if (state.terminated) {
                     const int current = state.current_player;
@@ -1413,6 +1421,7 @@ __global__ void self_play_cold_kernel(
                     prepare_next_wall(tables, config.rules, seed, wall_key, slot);
                     ++deal;
                     reset_with_dealer<true>(tables, state, dealer, slot.round, config);
+                    rebuilt_round = true;
                 }
                 act = choose_self_play_action(state, rng);
                 rng_dirty = true;
@@ -1420,7 +1429,13 @@ __global__ void self_play_cold_kernel(
             // Inlined `step_with_seed<true>`: start from "no wall prepared" so a
             // transition inside the step shuffles a fresh wall exactly as before.
             slot.ready = false;
+            const u32 pre_deal = deal;
+            const int pre_rstep = state.round.round_step;
             step_core<true>(tables, state, act, slot, seed, deal, config);
+            if (!state.round.terminated_round &&
+                (deal != pre_deal || state.round.round_step < pre_rstep)) {
+                rebuilt_round = true;
+            }
             ++dec_done;
             have_action = false;
             force_one = false;
@@ -1433,13 +1448,15 @@ __global__ void self_play_cold_kernel(
         }
         batch.hot[hidx(kDecDone)] = dec_done;
 
-        // `state.round.round_step` grows monotonically inside a round and
-        // `deal` only advances when a new wall is drawn. A game end consumes a
-        // deal without re-initialising the round, so the deck and the history
-        // of that state were never materialised by the partial unpack: only a
-        // real round transition may rewrite them.
+        // A natural game end consumes a deal without re-initialising the round
+        // (`terminated_round == 1`), so its deck and history were never
+        // materialised by the partial unpack. By contrast, a fresh reset or a
+        // round transition that subsequently terminates via an illegal action
+        // (`terminated_round == 0`) DID rebuild the entire round state and must
+        // rewrite deck, history, river masks, and melds.
         const bool round_changed = (deal != old_deal) || (state.round.round_step < old_rstep);
-        const bool rewrote_round = round_changed && !state.terminated && !state.truncated;
+        const bool rewrote_round =
+            rebuilt_round || (round_changed && !state.round.terminated_round);
         const int hist_start = rewrote_round
             ? 0
             : (old_rstep >= kActionHistoryLength ? kActionHistoryLength - 1 : old_rstep);
@@ -1453,9 +1470,9 @@ __global__ void self_play_cold_kernel(
             rewrote_round,
             hist_start,
             write_rm,
-            round_changed ? nullptr : old_dcnt,
-            round_changed ? nullptr : old_mcnt,
-            round_changed ? nullptr : old_nkan
+            rewrote_round ? nullptr : old_dcnt,
+            rewrote_round ? nullptr : old_mcnt,
+            rewrote_round ? nullptr : old_nkan
         );
     }
 }
@@ -1514,6 +1531,7 @@ __global__ void fast_cold_warp_kernel(
             const u64 seed = resolve_lane_seed(batch, base_seed, lane);
             u32 dec_done = batch.hot[hidx(kDecDone)];
             bool ran_step = false;
+            bool rebuilt_round = false;
             if constexpr (kExternalAction) {
                 if (mode != kColdResetOnly) {
                     // Same capture the single-lane kernel does right after
@@ -1530,6 +1548,7 @@ __global__ void fast_cold_warp_kernel(
                     prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                     ++sh.deal;
                     reset_with_dealer<true>(tables, sh.state, dealer, sh.slot.round, config);
+                    rebuilt_round = true;
                     const int act = ext_actions[lane];
                     step_core_external<true, kFusedRiichi>(
                         tables,
@@ -1573,12 +1592,14 @@ __global__ void fast_cold_warp_kernel(
                             next_round_wall_key(sh.state, sh.deal, config.crn_round_wall_key);
                         prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                         ++sh.deal;
-                        start_next_round_or_end_game<true>(
-                            tables,
-                            sh.state,
-                            sh.slot.round,
-                            config.rules
-                        );
+                        if (!start_next_round_or_end_game<true>(
+                                tables,
+                                sh.state,
+                                sh.slot.round,
+                                config.rules
+                            )) {
+                            rebuilt_round = true;
+                        }
                     }
                     if (sh.state.terminated) {
                         const int current = sh.state.current_player;
@@ -1621,12 +1642,14 @@ __global__ void fast_cold_warp_kernel(
                             next_round_wall_key(sh.state, sh.deal, config.crn_round_wall_key);
                         prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
                         ++sh.deal;
-                        start_next_round_or_end_game<true>(
-                            tables,
-                            sh.state,
-                            sh.slot.round,
-                            config.rules
-                        );
+                        if (!start_next_round_or_end_game<true>(
+                                tables,
+                                sh.state,
+                                sh.slot.round,
+                                config.rules
+                            )) {
+                            rebuilt_round = true;
+                        }
                     }
                     if (sh.state.terminated) {
                         const int current = sh.state.current_player;
@@ -1662,12 +1685,19 @@ __global__ void fast_cold_warp_kernel(
                                 sh.slot.round,
                                 config
                             );
+                            rebuilt_round = true;
                         }
                         act = choose_self_play_action(sh.state, rng);
                         rng_dirty = true;
                     }
                     sh.slot.ready = false;
+                    const u32 pre_deal = sh.deal;
+                    const int pre_rstep = sh.state.round.round_step;
                     step_core<true>(tables, sh.state, act, sh.slot, seed, sh.deal, config);
+                    if (!sh.state.round.terminated_round &&
+                        (sh.deal != pre_deal || sh.state.round.round_step < pre_rstep)) {
+                        rebuilt_round = true;
+                    }
                     ++dec_done;
                     have_action = false;
                     force_one = false;
@@ -1681,12 +1711,17 @@ __global__ void fast_cold_warp_kernel(
                 batch.hot[hidx(kDecDone)] = dec_done;
             }
 
-            // A game end consumes a deal without re-initialising the round, so
-            // its deck and history were never materialised by the partial
-            // unpack: only a real round transition may rewrite them.
+            // A natural game end consumes a deal without re-initialising the
+            // round (`terminated_round == 1`), so its deck and history were
+            // never materialised by the partial unpack. By contrast, a fresh
+            // reset or a round transition that subsequently terminates via an
+            // illegal action (`terminated_round == 0`) DID rebuild the entire
+            // round state and must overwrite deck, history, river masks, and
+            // melds.
             const bool round_changed =
                 (sh.deal != sh.old_deal) || (sh.state.round.round_step < sh.old_rstep);
-            const bool rewrote_round = round_changed && !sh.state.terminated && !sh.state.truncated;
+            const bool rewrote_round = (mode == kColdResetOnly) || rebuilt_round ||
+                (round_changed && !sh.state.round.terminated_round);
             sh.round_changed = rewrote_round ? 1 : 0;
             sh.hist_start = rewrote_round
                 ? 0

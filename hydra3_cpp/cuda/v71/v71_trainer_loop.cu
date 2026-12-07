@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/kernels.cuh"
@@ -243,6 +244,12 @@ void V71PolicyTrainer::optimizer_step(
     const std::size_t total = params.total_numel();
     if (total == 0U) {
         return;
+    }
+    if (opt_cfg.kind == OptimizerKind::MuonClipPion && opt_cfg.anchor_wd > 0.0F &&
+        anchor_params != nullptr) {
+        throw std::invalid_argument(
+            "MuonClipPion does not support anchor_wd > 0 (use CautiousAdamW or set anchor_wd = 0)"
+        );
     }
     kernels::launch_v71_grad_norm_sq(
         optim.grad_base(),

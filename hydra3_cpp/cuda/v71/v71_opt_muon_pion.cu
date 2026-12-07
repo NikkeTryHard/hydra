@@ -85,6 +85,7 @@ struct MuonPrepArgs {
     float* mom_f32;
     float* x_cur;
     float* d_frob_sq;
+    float* d_grad_sq;
     const float* grad_norm_sq;
     const std::uint32_t* nonfinite_flag;
     std::size_t numel;
@@ -125,6 +126,7 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_prep_kernel(MuonPrep
         return;
     }
     __shared__ double s_sq[kMuonWarps];
+    __shared__ double s_grad_sq[kMuonWarps];
 
     float clip_scale = 1.0F;
     if (a.grad_norm_sq != nullptr && a.max_grad_norm > 0.0F) {
@@ -142,8 +144,11 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_prep_kernel(MuonPrep
     const float one_m_b1 = 1.0F - a.beta1;
 
     double loc_sq = 0.0;
+    double loc_grad_sq = 0.0;
     for (std::size_t i = tid; i < a.numel; i += stride) {
         const float g = a.grad_f32[i] * clip_scale;
+        const double gd = static_cast<double>(g);
+        loc_grad_sq += gd * gd;
         const float m_new = a.beta1 * a.mom_f32[i] + one_m_b1 * g;
         a.mom_f32[i] = m_new;
         const float x0 = a.beta1 * m_new + one_m_b1 * g;
@@ -153,22 +158,30 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_prep_kernel(MuonPrep
     }
 
     loc_sq = warp_sum_f64(loc_sq);
+    loc_grad_sq = warp_sum_f64(loc_grad_sq);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if (lane == 0) {
         s_sq[warp] = loc_sq;
+        s_grad_sq[warp] = loc_grad_sq;
     }
     __syncthreads();
 
     if (threadIdx.x == 0U) {
         double tot = 0.0;
+        double tot_grad = 0.0;
 #pragma unroll
         for (int w = 0; w < kMuonWarps; ++w) {
             tot += s_sq[w];
+            tot_grad += s_grad_sq[w];
         }
         const float tot_f = static_cast<float>(tot);
         if (tot_f > 0.0F) {
             atomicAdd(a.d_frob_sq, tot_f);
+        }
+        if (a.d_grad_sq != nullptr && tot_grad > 0.0) {
+            const float tot_grad_f = fmaxf(static_cast<float>(tot_grad), 1.0e-30F);
+            atomicAdd(a.d_grad_sq, tot_grad_f);
         }
     }
 }
@@ -177,8 +190,10 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_frob_norm_kernel(Muo
     if (muon_should_skip(a.nonfinite_flag, a.grad_norm_sq)) {
         return;
     }
-    const float frob = sqrtf(fmaxf(*a.d_frob_sq, 0.0F));
-    const float inv_frob = (frob > 1.0e-12F) ? (1.0F / (a.frob_cushion * frob + 1.0e-7F)) : 0.0F;
+    const bool has_grad = (a.d_grad_sq == nullptr) || (*a.d_grad_sq > 0.0F);
+    const float frob = has_grad ? sqrtf(fmaxf(*a.d_frob_sq, 0.0F)) : 0.0F;
+    const float inv_frob =
+        (has_grad && frob > 1.0e-12F) ? (1.0F / (a.frob_cushion * frob + 1.0e-7F)) : 0.0F;
 
     const std::size_t tid =
         static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
@@ -186,7 +201,7 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_frob_norm_kernel(Muo
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
     for (std::size_t i = tid; i < a.numel; i += stride) {
-        a.x_cur[i] *= inv_frob;
+        a.x_cur[i] = (inv_frob > 0.0F) ? (a.x_cur[i] * inv_frob) : 0.0F;
     }
 }
 
@@ -344,26 +359,30 @@ __global__ void __launch_bounds__(
         const float w_old = v.weight_f32[i];
         float wd_term = 0.0F;
         if (cfg.weight_decay > 0.0F) {
-            const float gate = (!cfg.cautious || (u * w_old > 0.0F)) ? 1.0F : 0.0F;
-            wd_term = cfg.lr * cfg.weight_decay * gate * w_old;
+            const bool active_wd =
+                cfg.cautious ? (u * w_old > 0.0F) : ((u != 0.0F) || (v.grad_f32[i] != 0.0F));
+            if (active_wd) {
+                wd_term = cfg.lr * cfg.weight_decay * w_old;
+            }
         }
         const float w_new = w_old - cfg.lr * u - wd_term;
-        v.weight_f32[i] = w_new;
-
-        if (v.weight_bf16 != nullptr) {
-            if (cfg.fair_cast_sr) {
-                v.weight_bf16[i] =
-                    sr_cast_f32_to_bf16(w_new, splitmix64_rand16(cfg.sr_seed, eff_step, i));
-            } else {
-                v.weight_bf16[i] = __float2bfloat16(w_new);
+        if (w_new != w_old) {
+            v.weight_f32[i] = w_new;
+            if (v.weight_bf16 != nullptr) {
+                if (cfg.fair_cast_sr) {
+                    v.weight_bf16[i] =
+                        sr_cast_f32_to_bf16(w_new, splitmix64_rand16(cfg.sr_seed, eff_step, i));
+                } else {
+                    v.weight_bf16[i] = __float2bfloat16(w_new);
+                }
             }
         }
     }
 }
 
 void launch_v71_muon_pion_step(const MuonPionConfig& cfg, const MuonPionViews& v, cudaStream_t s) {
-    if (cfg.rows <= 0 || cfg.cols <= 0 || v.weight_f32 == nullptr || v.grad_f32 == nullptr ||
-        v.mom_f32 == nullptr || v.scratch_f32 == nullptr) {
+    if (cfg.rows <= 0 || cfg.cols <= 0 || cfg.lr <= 0.0F || v.weight_f32 == nullptr ||
+        v.grad_f32 == nullptr || v.mom_f32 == nullptr || v.scratch_f32 == nullptr) {
         return;
     }
 
@@ -386,12 +405,23 @@ void launch_v71_muon_pion_step(const MuonPionConfig& cfg, const MuonPionViews& v
     );
 
     // Phase 0 & 1: Nesterov momentum update + exact Frobenius normalization.
-    (void)cudaMemsetAsync(gram, 0, sizeof(float), s);
+    // Store d_frob_sq in gram[0] and d_grad_sq in gram[1] (or y_buf[0] for degenerate
+    // s_dim == 1 matrices where gram has only 1 float); both are consumed before Phase 2
+    // overwrites gram and y_buf.
+    float* const d_frob_sq = gram;
+    float* const d_grad_sq = (s_dim >= 2) ? (gram + 1) : y_buf;
+    if (s_dim >= 2) {
+        (void)cudaMemsetAsync(gram, 0, 2U * sizeof(float), s);
+    } else {
+        (void)cudaMemsetAsync(d_frob_sq, 0, sizeof(float), s);
+        (void)cudaMemsetAsync(d_grad_sq, 0, sizeof(float), s);
+    }
     const MuonPrepArgs prep_args{
         v.grad_f32,
         v.mom_f32,
         x_cur,
-        gram,
+        d_frob_sq,
+        d_grad_sq,
         v.grad_norm_sq,
         v.nonfinite_flag,
         numel,

@@ -311,6 +311,8 @@ struct V71BcOptions {
     bool start_game_set = false;
     bool start_decision_set = false;
     bool resume = false;
+    bool reset_cursor = false;
+    bool allow_cold_opt = false;
     bool reset_best = false;
     bool eval_at_start = false;
     bool eval_only = false;
