@@ -91,6 +91,8 @@ add_library(hydra3_host STATIC
     src/cli_args.cpp
     src/ppo_cli_parse.cpp
     src/ppo_telemetry_json.cpp
+    src/v71_checkpoint_meta.cpp
+    src/v71_bc_parse.cpp
 )
 target_include_directories(hydra3_host PUBLIC include)
 target_include_directories(hydra3_host SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/mahcu/include ${CUDAToolkit_INCLUDE_DIRS})
@@ -136,6 +138,8 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_belief_heads.cu
     cuda/v71/v71_opt_cautious_adamw.cu
     cuda/v71/v71_opt_muon_pion.cu
+    cuda/v71/v71_bc_loss.cu
+    cuda/v71/v71_bc_eval_gather.cu
 )
 target_include_directories(hydra3_v71_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_kernels PUBLIC cxx_std_20)
@@ -232,6 +236,7 @@ add_library(hydra3_nn STATIC
     cuda/v71/v71_trainer_bwd.cu
     cuda/v71/v71_trainer_loop.cu
     src/checkpoint.cpp
+    src/v71_checkpoint_io.cpp
     src/evaluator.cpp
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
@@ -248,11 +253,13 @@ add_executable(hydra3
     src/cli_init_bench.cpp
     src/cli_mjai.cpp
     src/bc_eval.cpp
+    src/bc_eval_v71.cpp
     src/ppo_league.cpp
     src/ppo_diag.cpp
     src/ppo_weight_diag.cpp
     src/cli_ppo.cpp
     src/cli_bc.cpp
+    src/cli_bc_v71.cpp
     src/cli_main.cpp
 )
 target_link_libraries(hydra3 PRIVATE hydra3_nn)
@@ -294,6 +301,7 @@ target_compile_options(hydra3_gtest_v8_host PRIVATE ${HYDRA3_CXX_WARNINGS})
 
 add_executable(hydra3_gtest_v71_host
     tests/gtest_v71_phase0_cpu.cpp
+    tests/gtest_v71_bc_cpu.cpp
 )
 target_include_directories(hydra3_gtest_v71_host SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(hydra3_gtest_v71_host PRIVATE hydra3_host mahcu_rules GTest::gtest_main)
@@ -347,6 +355,18 @@ add_test(NAME hydra3_gtest_v71_kernels
     COMMAND hydra3_gtest_v71_kernels --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_kernels PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 12)
+
+add_executable(hydra3_gtest_v71_bc_loss tests/gtest_v71_bc_loss.cu)
+target_link_libraries(hydra3_gtest_v71_bc_loss PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_bc_loss PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_bc_loss PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_bc_loss PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_bc_loss
+    COMMAND hydra3_gtest_v71_bc_loss --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_bc_loss PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 10)
 
 add_executable(hydra3_gtest_v71_fp32 tests/gtest_v71_fp32.cu)
 target_link_libraries(hydra3_gtest_v71_fp32 PRIVATE hydra3_nn GTest::gtest_main)
@@ -579,6 +599,15 @@ add_test(NAME hydra3_v71_zero_spill
         v71_muon_apply_kernel
 )
 set_tests_properties(hydra3_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_bc_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_bc_loss>
+        v71_bc_loss_bwd_kernel
+        v71_bc_eval_metrics_kernel
+        v71_bc_gather_offsets_kernel
+        v71_bc_gather_payload_kernel
+)
+set_tests_properties(hydra3_v71_bc_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
 add_test(NAME hydra3_nn_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
@@ -826,6 +855,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_mxfp8
         hydra3_gtest_v8_kernels
         hydra3_gtest_v71_kernels
+        hydra3_gtest_v71_bc_loss
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
         hydra3_gtest_g4
@@ -859,6 +889,7 @@ add_custom_target(check-all
         hydra3_gtest_mxfp8
         hydra3_gtest_v8_kernels
         hydra3_gtest_v71_kernels
+        hydra3_gtest_v71_bc_loss
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
         hydra3_gtest_g4

@@ -73,5 +73,6 @@ CheckOptions:
   - key: readability-function-size.NestingThreshold
     value: '6'
 HeaderFilterRegex: '(hydra3_cpp/include/hydra3|mahcu/include/mahcu)/.*'
+HeaderFileExtensions: ['h', 'hh', 'hpp', 'hxx', 'cuh']
 FormatStyle: file
 WarningsAsErrors: '*'

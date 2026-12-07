@@ -1,0 +1,351 @@
+//! Exact 2x `m <-> p` (Man <-> Pin) suit-swap symmetry augmentation for Hydra3 v7.1 decisions.
+//!
+//! Swapping Man (`0..9`, red `34`) and Pin (`9..18`, red `35`) while leaving Sou (`18..27`, red
+//! `36`) and Honors (`27..34`) fixed is 100% rule-invariant in Riichi Mahjong (including
+//! Ryuuiisou, which only involves Sou and Green Dragon, and dora indicator wraparound within
+//! each suit).
+
+use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES};
+use super::mahjax_wire_v71::{TOKEN_ELEMS_V71, TOKEN_WIDTH_V71};
+
+const SEAT_ROW_FIRST: usize = TILE_FACES; // rows 34..37
+const SEAT_COL_RIVER_MAN_RATIO: usize = 45;
+const SEAT_COL_RIVER_PIN_RATIO: usize = 46;
+
+#[inline]
+pub(crate) const fn swap_face_mp(face: i8) -> i8 {
+    if face >= 0 && face < 9 {
+        face + 9
+    } else if face >= 9 && face < 18 {
+        face - 9
+    } else {
+        face
+    }
+}
+
+#[inline]
+pub(crate) const fn swap_action_id_mp(action_id: i8) -> i8 {
+    match action_id {
+        // Hand discards: Man 0..9 <-> Pin 9..18, red 5m (34) <-> red 5p (35).
+        0..=8 => action_id + 9,
+        9..=17 => action_id - 9,
+        34 => 35,
+        35 => 34,
+        // Self-kan (Ankan / Kakan): 37 + face -> Man 37..46 <-> Pin 46..55.
+        37..=45 => action_id + 9,
+        46..=54 => action_id - 9,
+        // Fused single-step Riichi + Tedashi: 87 + t37 -> Man 87..96 <-> Pin 96..105,
+        // red 5m (87 + 34 = 121) <-> red 5p (87 + 35 = 122).
+        // 124 (kActionRiichiTsumogiri) and all other action IDs are suit-agnostic.
+        87..=95 => action_id + 9,
+        96..=104 => action_id - 9,
+        121 => 122,
+        122 => 121,
+        _ => action_id,
+    }
+}
+
+#[inline]
+pub(crate) const fn swap_waits_mask_mp(mask: u64) -> u64 {
+    let man = mask & 0x1FF;
+    let pin = (mask >> 9) & 0x1FF;
+    (mask & !0x3_FFFF) | (man << 9) | pin
+}
+
+/// Applies the exact `m <-> p` suit-swap involution in-place to a single v7.1 decision.
+///
+/// Candidate action rows are transformed in-place without reordering, so `chosen_u8` remains exact
+/// and permutation-invariant candidate scoring is preserved bit-for-bit.
+pub(crate) fn augment_decision_mp_swap(
+    tokens_bf16: &mut [u16; TOKEN_ELEMS_V71],
+    actions_i8: &mut [i8],
+    legal_count: usize,
+    b1_owner_u8: Option<&mut [u8; TILE_FACES]>,
+    b2b_waits_u64: Option<&mut [u64; 3]>,
+) {
+    debug_assert!(actions_i8.len() >= legal_count * ACTION_WIDTH);
+
+    // 1. Tile tokens: swap rows 0..9 (Man) with rows 9..18 (Pin), 64 BF16 values per row.
+    const SUIT_ELEMS: usize = 9 * TOKEN_WIDTH_V71;
+    let (man_rows, rest) = tokens_bf16.split_at_mut(SUIT_ELEMS);
+    let pin_rows = &mut rest[..SUIT_ELEMS];
+    man_rows.swap_with_slice(pin_rows);
+
+    // 2. Seat tokens (rows 34..37): swap river_suit_ratios col 45 (Man) <-> col 46 (Pin).
+    // All other seat columns and all match token columns (row 38) are invariant under m <-> p.
+    for rel in 0..4usize {
+        let base = (SEAT_ROW_FIRST + rel) * TOKEN_WIDTH_V71;
+        tokens_bf16.swap(base + SEAT_COL_RIVER_MAN_RATIO, base + SEAT_COL_RIVER_PIN_RATIO);
+    }
+
+    // 3. Candidate action descriptors [legal_count, 16].
+    for r in 0..legal_count {
+        let desc = &mut actions_i8[r * ACTION_WIDTH..(r + 1) * ACTION_WIDTH];
+        desc[0] = swap_action_id_mp(desc[0]);
+        desc[3] = swap_face_mp(desc[3]);
+        desc[7] = swap_face_mp(desc[7]);
+        desc[8] = swap_face_mp(desc[8]);
+        desc[9] = swap_face_mp(desc[9]);
+        desc[10] = swap_face_mp(desc[10]);
+    }
+
+    // 4. Optional belief targets.
+    if let Some(b1) = b1_owner_u8 {
+        for f in 0..9usize {
+            b1.swap(f, f + 9);
+        }
+    }
+    if let Some(b2b) = b2b_waits_u64 {
+        for w in b2b {
+            *w = swap_waits_mask_mp(*w);
+        }
+    }
+}
+
+/// Deterministic SplitMix64-based 50/50 coin flip for seeded `augment_mode == 2`.
+#[inline]
+pub(crate) const fn should_swap_seeded(seed: u64, game_idx: usize, dec_idx: usize) -> bool {
+    let mut z = seed
+        .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add((dec_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ 0xD1B5_4A32_D192_ED03;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) & 1) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::decompress::read_mjai_file;
+    use crate::replay_v71::replay_mjai_jsonl_v71;
+
+    fn swap_mjai_tile_str(s: &str) -> String {
+        let b = s.as_bytes();
+        if (b.len() == 2 || (b.len() == 3 && b[2] == b'r'))
+            && b[0].is_ascii_digit()
+            && (b[1] == b'm' || b[1] == b'p')
+        {
+            let mut out = b.to_vec();
+            out[1] = if b[1] == b'm' { b'p' } else { b'm' };
+            return String::from_utf8(out).unwrap();
+        }
+        s.to_owned()
+    }
+
+    fn swap_mjai_value_tiles(val: &mut Value) {
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        for key in ["pai", "dora_marker"] {
+            if let Some(Value::String(s)) = obj.get_mut(key) {
+                *s = swap_mjai_tile_str(s);
+            }
+        }
+        for key in ["consumed", "ura_markers", "uradora_markers"] {
+            if let Some(Value::Array(arr)) = obj.get_mut(key) {
+                for item in arr.iter_mut() {
+                    if let Value::String(s) = item {
+                        *s = swap_mjai_tile_str(s);
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(hands)) = obj.get_mut("tehais") {
+            for hand in hands.iter_mut() {
+                if let Value::Array(tiles) = hand {
+                    for item in tiles.iter_mut() {
+                        if let Value::String(s) = item {
+                            *s = swap_mjai_tile_str(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn swap_mjai_jsonl_bytes(raw: &[u8]) -> Vec<u8> {
+        let text = std::str::from_utf8(raw).expect("valid utf8 mjai");
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut v: Value = serde_json::from_str(trimmed).expect("valid json line");
+            swap_mjai_value_tiles(&mut v);
+            out.push_str(&serde_json::to_string(&v).unwrap());
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    fn assert_game_mp_involution_and_replay_equivalence(raw_mjai: &[u8], label: &str) {
+        let g_orig = replay_mjai_jsonl_v71(raw_mjai, None)
+            .unwrap_or_else(|e| panic!("{label}: orig replay failed: {e}"));
+        let raw_swapped = swap_mjai_jsonl_bytes(raw_mjai);
+        let g_raw_swap = replay_mjai_jsonl_v71(&raw_swapped, None)
+            .unwrap_or_else(|e| panic!("{label}: raw-swapped replay failed: {e}"));
+
+        let n_dec = g_orig.legal_u8.len();
+        assert_eq!(n_dec, g_raw_swap.legal_u8.len(), "{label}: decision count mismatch");
+        assert_eq!(g_orig.scores, g_raw_swap.scores, "{label}: final scores mismatch");
+        assert_eq!(g_orig.ranks, g_raw_swap.ranks, "{label}: final ranks mismatch");
+        assert_eq!(g_orig.seats_u8, g_raw_swap.seats_u8, "{label}: seats mismatch");
+        assert_eq!(g_orig.legal_u8, g_raw_swap.legal_u8, "{label}: legal counts mismatch");
+        assert_eq!(g_orig.b2a_tenpai_u8, g_raw_swap.b2a_tenpai_u8, "{label}: b2a mismatch");
+        assert_eq!(g_orig.b3_delta_f32, g_raw_swap.b3_delta_f32, "{label}: b3_delta mismatch");
+        assert_eq!(g_orig.b3_outcome_u8, g_raw_swap.b3_outcome_u8, "{label}: b3_outcome mismatch");
+
+        for d in 0..n_dec {
+            let lc = usize::from(g_orig.legal_u8[d]);
+            let off_a = g_orig.offsets_u32[d] as usize;
+            let off_b = g_raw_swap.offsets_u32[d] as usize;
+
+            let orig_tok: [u16; TOKEN_ELEMS_V71] = g_orig.tokens_bf16
+                [d * TOKEN_ELEMS_V71..(d + 1) * TOKEN_ELEMS_V71]
+                .try_into()
+                .unwrap();
+            let orig_acts =
+                g_orig.actions_i8[off_a * ACTION_WIDTH..(off_a + lc) * ACTION_WIDTH].to_vec();
+            let orig_b1: [u8; TILE_FACES] = g_orig.b1_owner_u8
+                [d * TILE_FACES..(d + 1) * TILE_FACES]
+                .try_into()
+                .unwrap();
+            let orig_b2b: [u64; 3] =
+                g_orig.b2b_waits_u64[d * 3..(d + 1) * 3].try_into().unwrap();
+
+            // 1. Apply swap once -> must match raw-swapped replay bit-for-bit.
+            let mut tok = orig_tok;
+            let mut acts = orig_acts.clone();
+            let mut b1 = orig_b1;
+            let mut b2b = orig_b2b;
+            augment_decision_mp_swap(&mut tok, &mut acts, lc, Some(&mut b1), Some(&mut b2b));
+
+            let ref_tok = &g_raw_swap.tokens_bf16[d * TOKEN_ELEMS_V71..(d + 1) * TOKEN_ELEMS_V71];
+            if tok.as_slice() != ref_tok {
+                for (i, (&got, &exp)) in tok.iter().zip(ref_tok.iter()).enumerate() {
+                    assert_eq!(
+                        got,
+                        exp,
+                        "{label} dec {d}: token mismatch at row={} col={}: got=0x{got:04X}, exp=0x{exp:04X}",
+                        i / TOKEN_WIDTH_V71,
+                        i % TOKEN_WIDTH_V71
+                    );
+                }
+            }
+            assert_eq!(
+                b1.as_slice(),
+                &g_raw_swap.b1_owner_u8[d * TILE_FACES..(d + 1) * TILE_FACES],
+                "{label} dec {d}: b1_owner mismatch"
+            );
+            assert_eq!(
+                b2b.as_slice(),
+                &g_raw_swap.b2b_waits_u64[d * 3..(d + 1) * 3],
+                "{label} dec {d}: b2b_waits mismatch"
+            );
+
+            // Chosen descriptor row must match bit-for-bit.
+            let c_orig = usize::from(g_orig.chosen_u8[d]);
+            let c_ref = usize::from(g_raw_swap.chosen_u8[d]);
+            let chosen_got = &acts[c_orig * ACTION_WIDTH..(c_orig + 1) * ACTION_WIDTH];
+            let chosen_ref = &g_raw_swap.actions_i8
+                [(off_b + c_ref) * ACTION_WIDTH..(off_b + c_ref + 1) * ACTION_WIDTH];
+            assert_eq!(chosen_got, chosen_ref, "{label} dec {d}: chosen descriptor mismatch");
+
+            // Full multiset of candidate rows (sorted by action_id) must match bit-for-bit.
+            let (rows_got_arr, rem_got) = acts.as_chunks::<ACTION_WIDTH>();
+            assert!(rem_got.is_empty(), "{label} dec {d}: unaligned acts");
+            let mut rows_got: Vec<[i8; ACTION_WIDTH]> = rows_got_arr.to_vec();
+            let (rows_ref_arr, rem_ref) = g_raw_swap.actions_i8
+                [off_b * ACTION_WIDTH..(off_b + lc) * ACTION_WIDTH]
+                .as_chunks::<ACTION_WIDTH>();
+            assert!(rem_ref.is_empty(), "{label} dec {d}: unaligned ref acts");
+            let mut rows_ref: Vec<[i8; ACTION_WIDTH]> = rows_ref_arr.to_vec();
+            rows_got.sort_unstable();
+            rows_ref.sort_unstable();
+            assert_eq!(rows_got, rows_ref, "{label} dec {d}: candidate descriptor set mismatch");
+
+            // 2. Apply swap a second time -> exact bit-for-bit involution including row order.
+            augment_decision_mp_swap(&mut tok, &mut acts, lc, Some(&mut b1), Some(&mut b2b));
+            assert_eq!(tok, orig_tok, "{label} dec {d}: token involution failed");
+            assert_eq!(acts, orig_acts, "{label} dec {d}: actions involution failed");
+            assert_eq!(b1, orig_b1, "{label} dec {d}: b1 involution failed");
+            assert_eq!(b2b, orig_b2b, "{label} dec {d}: b2b involution failed");
+        }
+    }
+
+    #[test]
+    fn mp_swap_exact_involution_and_raw_mjai_equivalence_synthetic_and_houou() {
+        // Synthetic game covering fused Riichi (tedashi + tsumogiri), red 5m/5p, Chi, Pon, Ankan, Kakan, Ron.
+        let synth = concat!(
+            r#"{"type":"start_game","names":["p0","p1","p2","p3"]}"#, "\n",
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"4m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","5p","5p","5pr","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","6p","7p","8p","9p","P","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}"#, "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"1m"}"#, "\n",
+            r#"{"type":"reach","actor":0}"#, "\n",
+            r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}"#, "\n",
+            r#"{"type":"reach_accepted","actor":0}"#, "\n",
+            r#"{"type":"pon","actor":1,"target":0,"pai":"1m","consumed":["1m","1m"]}"#, "\n",
+            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#, "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"5p"}"#, "\n",
+            r#"{"type":"dahai","actor":2,"pai":"5p","tsumogiri":true}"#, "\n",
+            r#"{"type":"tsumo","actor":3,"pai":"C"}"#, "\n",
+            r#"{"type":"dahai","actor":3,"pai":"C","tsumogiri":true}"#, "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"9p"}"#, "\n",
+            r#"{"type":"dahai","actor":0,"pai":"9p","tsumogiri":true}"#, "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"E"}"#, "\n",
+            r#"{"type":"dahai","actor":1,"pai":"E","tsumogiri":true}"#, "\n",
+            r#"{"type":"hora","actor":0,"target":1,"pai":"E","deltas":[12000,-12000,0,0]}"#, "\n",
+            r#"{"type":"end_kyoku"}"#, "\n",
+            r#"{"type":"end_game"}"#, "\n"
+        );
+        assert_game_mp_involution_and_replay_equivalence(synth.as_bytes(), "synthetic");
+
+        // Real Tenhou Houou 2025 games: prove zero missed Man/Pin columns across thousands of real decisions!
+        let houou = Path::new("/mnt/samsung_nvme/samsung/mahjong_dataset/tenhou-houou-2025");
+        if houou.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(houou)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".mjai.json.zst")))
+                .collect();
+            entries.sort();
+            let mut verified = 0usize;
+            for p in entries.into_iter().take(12) {
+                let Ok(raw) = read_mjai_file(&p) else {
+                    continue;
+                };
+                if replay_mjai_jsonl_v71(&raw, None).is_err() {
+                    continue;
+                }
+                assert_game_mp_involution_and_replay_equivalence(&raw, &p.display().to_string());
+                verified += 1;
+                if verified >= 5 {
+                    break;
+                }
+            }
+            assert!(verified >= 3, "expected >= 3 real Houou 2025 games verified");
+        }
+    }
+
+    #[test]
+    fn action_id_and_face_swap_tables_are_exact_involutions() {
+        for f in -1..=33i8 {
+            assert_eq!(swap_face_mp(swap_face_mp(f)), f, "face {f}");
+        }
+        for a in 0..=124i8 {
+            assert_eq!(swap_action_id_mp(swap_action_id_mp(a)), a, "action {a}");
+        }
+        assert_eq!(swap_action_id_mp(34), 35);
+        assert_eq!(swap_action_id_mp(121), 122);
+        assert_eq!(swap_action_id_mp(124), 124);
+        assert_eq!(swap_action_id_mp(71), 71);
+        assert_eq!(swap_waits_mask_mp(swap_waits_mask_mp(0x3_55AA_1234)), 0x3_55AA_1234);
+    }
+}

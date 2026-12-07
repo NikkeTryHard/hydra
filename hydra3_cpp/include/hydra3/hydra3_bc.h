@@ -9,6 +9,7 @@ extern "C" {
 
 typedef struct H3BcManifest H3BcManifest;
 typedef struct H3BcStream H3BcStream;
+typedef struct H3BcV71Stream H3BcV71Stream;
 typedef struct H3MjaiSession H3MjaiSession;
 
 typedef struct H3BcManifestSummary {
@@ -186,6 +187,77 @@ int h3_mjai_session_format_action(
     char* json_buf_out,
     size_t json_buf_cap,
     size_t* json_len_out
+);
+
+// 11. Hydra3 v7.1 BC streamer with rolling cross-game reservoir shuffle, exact m<->p
+//     symmetry augmentation, Rao-Blackwellized GRP 4-class soft targets, EB player
+//     weights, and B1/B2/B3 belief targets.
+typedef struct H3BcV71StreamOpts {
+    int use_val;
+    size_t chunk_decisions;
+    size_t max_action_rows;
+    size_t num_workers;
+    size_t start_game;
+    size_t start_decision;
+    int has_shuffle_seed;
+    uint64_t shuffle_seed;
+    size_t reservoir_decisions;
+    int augment_mode;
+    float grp_lambda_mc;
+    const char* assets_dir_or_null;
+    const char* grp_weights_path_or_null;
+    const char* player_weights_path_or_null;
+    float actor_weight_min;
+    float actor_weight_max;
+} H3BcV71StreamOpts;
+
+typedef struct H3BcV71ChunkDst {
+    uint16_t* tokens_bf16;
+    size_t tokens_cap_u16;
+    int8_t* actions_i8;
+    size_t actions_cap_i8;
+    uint32_t* offsets_u32;
+    size_t offsets_cap;
+    uint8_t* legal_u8;
+    size_t legal_cap;
+    uint8_t* chosen_u8;
+    size_t chosen_cap;
+    float* soft_target4_f32;
+    size_t soft_target4_cap;
+    uint8_t* final_rank_u8;
+    size_t final_rank_cap;
+    float* actor_weight_f32;
+    size_t actor_weight_cap;
+    uint8_t* forced_u8;
+    size_t forced_cap;
+    uint8_t* b1_owner_u8;
+    size_t b1_owner_cap;
+    uint8_t* b2a_tenpai_u8;
+    size_t b2a_tenpai_cap;
+    uint64_t* b2b_waits_u64;
+    size_t b2b_waits_cap;
+    float* b3_delta_f32;
+    size_t b3_delta_cap;
+    uint8_t* b3_outcome_u8;
+    size_t b3_outcome_cap;
+} H3BcV71ChunkDst;
+
+H3BcV71Stream* h3_bc_v71_stream_open(const H3BcManifest* manifest, const H3BcV71StreamOpts* opts);
+int h3_bc_v71_stream_next(
+    H3BcV71Stream* stream,
+    const H3BcV71ChunkDst* dst,
+    H3BcChunkMeta* meta_out
+);
+void h3_bc_v71_stream_cancel(H3BcV71Stream* stream);
+void h3_bc_v71_stream_close(H3BcV71Stream* stream);
+
+// Pure test hook: apply exact m<->p suit swap in-place to a single v7.1 decision.
+int h3_bc_v71_augment_mp_swap_test(
+    uint16_t* tokens_bf16,
+    int8_t* actions_i8,
+    size_t legal_count,
+    uint8_t* b1_owner_u8,
+    uint64_t* b2b_waits_u64
 );
 
 #ifdef __cplusplus

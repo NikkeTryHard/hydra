@@ -1,13 +1,16 @@
 //! PyO3-free C ABI static library for multi-core deduplicated MJAI corpus indexing,
 //! MahJax-wire replay, and double-buffered streaming into caller-owned pinned host buffers.
 
+mod augment;
 mod decompress;
+mod grp_eb;
 mod index;
 mod mahjax_wire;
 mod mahjax_wire_v71;
 mod mjai_serve;
 mod replay;
 mod replay_v71;
+mod reservoir;
 mod shanten_v71;
 
 use std::cell::RefCell;
@@ -21,15 +24,20 @@ use std::thread::{self, JoinHandle};
 use crossbeam_channel::{Receiver, bounded};
 use rayon::prelude::*;
 
+use self::augment::{augment_decision_mp_swap, should_swap_seeded};
 use self::decompress::{decompress_mjai_bytes, read_mjai_file};
+use self::grp_eb::{GrpModel, PlayerWeights, clamp_actor_weight, compute_game_soft_targets};
 use self::index::{
     CorpusManifest, build_manifest_filtered, compute_filter_sig, load_manifest_checked,
     save_manifest, shuffle_strings,
 };
 pub use self::mjai_serve::H3MjaiSession;
 use self::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TOKEN_ELEMS};
+use self::mahjax_wire_v71::TOKEN_ELEMS_V71;
 use self::replay::{EncodedGame, replay_mjai_jsonl};
 use self::replay_v71::replay_mjai_jsonl_v71;
+use self::reservoir::{EncodedV71Chunk, ReservoirDecisionMeta, ReservoirV71};
+use self::shanten_v71::shanten_table;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -1289,6 +1297,944 @@ pub unsafe extern "C" fn h3_mjai_session_format_action(
     0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct H3BcV71StreamOpts {
+    pub use_val: c_int,
+    pub chunk_decisions: usize,
+    pub max_action_rows: usize,
+    pub num_workers: usize,
+    pub start_game: usize,
+    pub start_decision: usize,
+    pub has_shuffle_seed: c_int,
+    pub shuffle_seed: u64,
+    pub reservoir_decisions: usize,
+    pub augment_mode: c_int,
+    pub grp_lambda_mc: f32,
+    pub assets_dir_or_null: *const c_char,
+    pub grp_weights_path_or_null: *const c_char,
+    pub player_weights_path_or_null: *const c_char,
+    pub actor_weight_min: f32,
+    pub actor_weight_max: f32,
+}
+
+#[repr(C)]
+pub struct H3BcV71ChunkDst {
+    pub tokens_bf16: *mut u16,
+    pub tokens_cap_u16: usize,
+    pub actions_i8: *mut i8,
+    pub actions_cap_i8: usize,
+    pub offsets_u32: *mut u32,
+    pub offsets_cap: usize,
+    pub legal_u8: *mut u8,
+    pub legal_cap: usize,
+    pub chosen_u8: *mut u8,
+    pub chosen_cap: usize,
+    pub soft_target4_f32: *mut f32,
+    pub soft_target4_cap: usize,
+    pub final_rank_u8: *mut u8,
+    pub final_rank_cap: usize,
+    pub actor_weight_f32: *mut f32,
+    pub actor_weight_cap: usize,
+    pub forced_u8: *mut u8,
+    pub forced_cap: usize,
+    pub b1_owner_u8: *mut u8,
+    pub b1_owner_cap: usize,
+    pub b2a_tenpai_u8: *mut u8,
+    pub b2a_tenpai_cap: usize,
+    pub b2b_waits_u64: *mut u64,
+    pub b2b_waits_cap: usize,
+    pub b3_delta_f32: *mut f32,
+    pub b3_delta_cap: usize,
+    pub b3_outcome_u8: *mut u8,
+    pub b3_outcome_cap: usize,
+}
+
+struct PendingV71Chunk {
+    chunk: EncodedV71Chunk,
+    dec_cursor: usize,
+    act_cursor: usize,
+}
+
+pub struct H3BcV71Stream {
+    rx: Receiver<Result<EncodedV71Chunk, String>>,
+    stop: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+    carryover: Mutex<Option<PendingV71Chunk>>,
+}
+
+impl H3BcV71Stream {
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        while self.rx.try_recv().is_ok() {}
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+        while self.rx.try_recv().is_ok() {}
+        if let Ok(mut co) = self.carryover.lock() {
+            *co = None;
+        }
+    }
+}
+
+impl Drop for H3BcV71Stream {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct PreparedGameV71 {
+    tokens_bf16: Vec<u16>,
+    actions_i8: Vec<i8>,
+    offsets_u32: Vec<u32>,
+    meta: Vec<ReservoirDecisionMeta>,
+}
+
+struct V71DecodeContext {
+    assets_dir: Option<std::path::PathBuf>,
+    grp: Option<Arc<GrpModel>>,
+    player_weights: Option<Arc<PlayerWeights>>,
+    grp_lambda_mc: f32,
+    actor_weight_min: f32,
+    actor_weight_max: f32,
+    augment_mode: c_int,
+    augment_seed: u64,
+}
+
+fn decode_and_prepare_v71_game(
+    path: &str,
+    game_idx: usize,
+    ctx: &V71DecodeContext,
+) -> Result<PreparedGameV71, ()> {
+    let raw = read_mjai_file(Path::new(path)).map_err(|_| ())?;
+    let mut game = replay_mjai_jsonl_v71(&raw, ctx.assets_dir.as_deref()).map_err(|_| ())?;
+    let n_dec = game.legal_u8.len();
+    if n_dec == 0 {
+        return Err(());
+    }
+    let soft_targets = compute_game_soft_targets(
+        ctx.grp.as_deref(),
+        &game.kyokus,
+        &game.kyoku_idx,
+        &game.seats_u8,
+        game.ranks,
+        ctx.grp_lambda_mc,
+    );
+    let seat_weights: [f32; 4] = std::array::from_fn(|s| match &ctx.player_weights {
+        Some(pw) => pw.weight_for(&game.names[s], ctx.actor_weight_min, ctx.actor_weight_max),
+        None => clamp_actor_weight(1.0, ctx.actor_weight_min, ctx.actor_weight_max),
+    });
+
+    let mut meta = Vec::with_capacity(n_dec);
+    for d in 0..n_dec {
+        let seat = usize::from(game.seats_u8[d]).min(3);
+        let lc_u8 = game.legal_u8[d];
+        let lc = usize::from(lc_u8);
+        let act_off = game.offsets_u32[d] as usize;
+        let mut b1: [u8; TILE_FACES] = [0u8; TILE_FACES];
+        b1.copy_from_slice(&game.b1_owner_u8[d * TILE_FACES..(d + 1) * TILE_FACES]);
+        let mut b2a = [0u8; 3];
+        b2a.copy_from_slice(&game.b2a_tenpai_u8[d * 3..(d + 1) * 3]);
+        let mut b2b = [0u64; 3];
+        b2b.copy_from_slice(&game.b2b_waits_u64[d * 3..(d + 1) * 3]);
+
+        let do_swap = match ctx.augment_mode {
+            1 => true,
+            2 => should_swap_seeded(ctx.augment_seed, game_idx, d),
+            _ => false,
+        };
+        if do_swap {
+            let tok_slice = &mut game.tokens_bf16[d * TOKEN_ELEMS_V71..(d + 1) * TOKEN_ELEMS_V71];
+            let tok_arr: &mut [u16; TOKEN_ELEMS_V71] =
+                tok_slice.try_into().map_err(|_| ())?;
+            let act_slice =
+                &mut game.actions_i8[act_off * ACTION_WIDTH..(act_off + lc) * ACTION_WIDTH];
+            augment_decision_mp_swap(tok_arr, act_slice, lc, Some(&mut b1), Some(&mut b2b));
+        }
+
+        meta.push(ReservoirDecisionMeta {
+            legal_u8: lc_u8,
+            chosen_u8: game.chosen_u8[d],
+            soft_target4: soft_targets[d],
+            final_rank_u8: game.ranks[seat].saturating_sub(1).min(3),
+            actor_weight_f32: seat_weights[seat],
+            forced_u8: u8::from(lc_u8 == 1),
+            b1_owner_u8: b1,
+            b2a_tenpai_u8: b2a,
+            b2b_waits_u64: b2b,
+            b3_delta_f32: game.b3_delta_f32[d],
+            b3_outcome_u8: game.b3_outcome_u8[d],
+            #[cfg(test)]
+            game_id: game_idx,
+        });
+    }
+
+    Ok(PreparedGameV71 {
+        tokens_bf16: game.tokens_bf16,
+        actions_i8: game.actions_i8,
+        offsets_u32: game.offsets_u32,
+        meta,
+    })
+}
+
+fn parse_opt_path(ptr_val: *const c_char, label: &str) -> Result<Option<std::path::PathBuf>, String> {
+    if ptr_val.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller passes a valid NUL-terminated UTF-8 path when non-null.
+    let s = unsafe { cstr_to_str(ptr_val, label) }?;
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(std::path::PathBuf::from(s)))
+    }
+}
+
+/// Opens a multi-core Hydra3 v7.1 BC stream with optional rolling cross-game reservoir shuffle,
+/// exact `m <-> p` suit-swap augmentation, Rao-Blackwellized GRP 4-class soft targets,
+/// Empirical-Bayes player-skill weights, and B1/B2/B3 belief targets.
+///
+/// # Safety
+/// `manifest` must be a valid non-null pointer from `h3_bc_index_corpus*`, and `opts` must be a
+/// valid non-null pointer to `H3BcV71StreamOpts` whose non-null path fields are valid
+/// NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_v71_stream_open(
+    manifest: *const H3BcManifest,
+    opts: *const H3BcV71StreamOpts,
+) -> *mut H3BcV71Stream {
+    clear_last_error();
+    if manifest.is_null() || opts.is_null() {
+        set_last_error("manifest and opts must not be null".to_owned());
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller passed valid pointers to `H3BcManifest` and `H3BcV71StreamOpts`.
+    let (m, o) = unsafe { (&*manifest, &*opts) };
+
+    if o.chunk_decisions == 0 || o.max_action_rows == 0 {
+        set_last_error("chunk_decisions and max_action_rows must be positive".to_owned());
+        return ptr::null_mut();
+    }
+    if !(0..=2).contains(&o.augment_mode) {
+        set_last_error(format!("invalid augment_mode {} (expected 0, 1, or 2)", o.augment_mode));
+        return ptr::null_mut();
+    }
+    if !o.grp_lambda_mc.is_finite() || !(0.0..=1.0).contains(&o.grp_lambda_mc) {
+        set_last_error(format!(
+            "grp_lambda_mc must be finite in [0, 1], got {}",
+            o.grp_lambda_mc
+        ));
+        return ptr::null_mut();
+    }
+    if !o.actor_weight_min.is_finite() || !o.actor_weight_max.is_finite() {
+        set_last_error("actor_weight_min and actor_weight_max must be finite".to_owned());
+        return ptr::null_mut();
+    }
+    let (actor_weight_min, actor_weight_max) = if o.actor_weight_min == 0.0 && o.actor_weight_max == 0.0 {
+        (0.5f32, 2.0f32)
+    } else {
+        if o.actor_weight_min < 0.0 || o.actor_weight_max <= 0.0 || o.actor_weight_min > o.actor_weight_max {
+            set_last_error(format!(
+                "invalid actor_weight bounds [{}, {}]",
+                o.actor_weight_min, o.actor_weight_max
+            ));
+            return ptr::null_mut();
+        }
+        (o.actor_weight_min, o.actor_weight_max)
+    };
+
+    let assets_dir = match parse_opt_path(o.assets_dir_or_null, "assets_dir") {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let grp_path = match parse_opt_path(o.grp_weights_path_or_null, "grp_weights_path") {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let eb_path = match parse_opt_path(o.player_weights_path_or_null, "player_weights_path") {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
+
+    // Eagerly validate shanten cache, GRP binary, and player-weights TSV before spawning workers.
+    if let Err(e) = shanten_table(assets_dir.as_deref()) {
+        set_last_error(e);
+        return ptr::null_mut();
+    }
+    let grp = match grp_path {
+        Some(p) => match GrpModel::load(&p) {
+            Ok(model) => Some(Arc::new(model)),
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        },
+        None => None,
+    };
+    let player_weights = match eb_path {
+        Some(p) => match PlayerWeights::load(&p) {
+            Ok(pw) => Some(Arc::new(pw)),
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        },
+        None => None,
+    };
+
+    let use_val = o.use_val != 0;
+    let chunk_decisions = o.chunk_decisions;
+    let max_action_rows = o.max_action_rows;
+    let start_game = o.start_game;
+    let start_decision = o.start_decision;
+    let has_shuffle_seed = o.has_shuffle_seed != 0;
+    let shuffle_seed = o.shuffle_seed;
+    let use_reservoir = !use_val && o.reservoir_decisions > 0;
+    let reservoir_cap = o.reservoir_decisions.max(chunk_decisions);
+    let augment_mode = o.augment_mode;
+    let grp_lambda_mc = o.grp_lambda_mc;
+
+    let mut paths = if use_val {
+        m.inner.val_paths.clone()
+    } else {
+        m.inner.train_paths.clone()
+    };
+    if has_shuffle_seed {
+        shuffle_strings(&mut paths, shuffle_seed);
+    }
+
+    let workers = if o.num_workers > 0 {
+        o.num_workers
+    } else {
+        let cpus = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        cpus.saturating_sub(2).clamp(1, 32)
+    };
+
+    let decode_ctx = V71DecodeContext {
+        assets_dir,
+        grp,
+        player_weights,
+        grp_lambda_mc,
+        actor_weight_min,
+        actor_weight_max,
+        augment_mode,
+        augment_seed: if has_shuffle_seed {
+            shuffle_seed ^ 0x6A09_E667_F3BC_C908
+        } else {
+            0x6A09_E667_F3BC_C908
+        },
+    };
+
+    let (tx, rx) = bounded::<Result<EncodedV71Chunk, String>>(2);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let spawn_res = thread::Builder::new()
+        .name("hydra3-v71-producer".to_owned())
+        .spawn(move || {
+            let pool = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("rayon pool init failed: {e}")));
+                    return;
+                }
+            };
+            let mut cursor = start_game.min(paths.len());
+            let mut pending_start_decision = start_decision;
+            let batch_games = (workers * 4).clamp(16, 128);
+            let mut games_consumed = 0usize;
+            let mut games_skipped = 0usize;
+
+            if use_reservoir {
+                let res_seed = if has_shuffle_seed {
+                    shuffle_seed ^ 0x517C_C1B7_2722_0A95
+                } else {
+                    0x9E37_79B9_7F4A_7C15
+                };
+                let mut reservoir = ReservoirV71::new(reservoir_cap, res_seed);
+
+                while cursor < paths.len() && !stop_bg.load(Ordering::Relaxed) {
+                    let end = (cursor + batch_games).min(paths.len());
+                    let slice = &paths[cursor..end];
+                    let decoded: Vec<Result<PreparedGameV71, ()>> = pool.install(|| {
+                        slice
+                            .par_iter()
+                            .enumerate()
+                            .map(|(off, p)| decode_and_prepare_v71_game(p, cursor + off, &decode_ctx))
+                            .collect()
+                    });
+
+                    for (off_in_batch, res) in decoded.into_iter().enumerate() {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let game_idx = cursor + off_in_batch;
+                        let game_cursor_after = game_idx + 1;
+                        let Ok(game) = res else {
+                            if pending_start_decision > 0 {
+                                let _ = tx.send(Err(format!(
+                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game failed to decode"
+                                )));
+                                return;
+                            }
+                            games_skipped += 1;
+                            continue;
+                        };
+                        let n_dec = game.meta.len();
+                        let dec_start = if pending_start_decision > 0 {
+                            if pending_start_decision >= n_dec {
+                                let _ = tx.send(Err(format!(
+                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game only has {n_dec} decisions"
+                                )));
+                                return;
+                            }
+                            let s = pending_start_decision;
+                            pending_start_decision = 0;
+                            s
+                        } else {
+                            0
+                        };
+
+                        for d in dec_start..n_dec {
+                            let m_d = game.meta[d];
+                            let act_off = game.offsets_u32[d] as usize;
+                            let lc = usize::from(m_d.legal_u8);
+                            reservoir.push(
+                                &game.tokens_bf16[d * TOKEN_ELEMS_V71..(d + 1) * TOKEN_ELEMS_V71],
+                                &game.actions_i8
+                                    [act_off * ACTION_WIDTH..(act_off + lc) * ACTION_WIDTH],
+                                m_d,
+                            );
+                        }
+                        games_consumed += 1;
+
+                        while reservoir.len() >= reservoir.capacity() {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match reservoir.pop_chunk(
+                                chunk_decisions,
+                                max_action_rows,
+                                games_consumed,
+                                games_skipped,
+                                game_cursor_after,
+                            ) {
+                                Ok(chunk) => {
+                                    games_consumed = 0;
+                                    games_skipped = 0;
+                                    if tx.send(Ok(chunk)).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    cursor = end;
+                }
+
+                // Drain all remaining buffered decisions at EOF in shuffled chunks.
+                while !reservoir.is_empty() && !stop_bg.load(Ordering::Relaxed) {
+                    match reservoir.pop_chunk(
+                        chunk_decisions,
+                        max_action_rows,
+                        games_consumed,
+                        games_skipped,
+                        cursor,
+                    ) {
+                        Ok(chunk) => {
+                            games_consumed = 0;
+                            games_skipped = 0;
+                            if tx.send(Ok(chunk)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                // Deterministic sequential mode (validation or reservoir_decisions == 0).
+                let mut cur_chunk = EncodedV71Chunk::with_capacity(
+                    chunk_decisions,
+                    max_action_rows.min(chunk_decisions * 16).max(16),
+                );
+                let flush_seq = |chunk: &mut EncodedV71Chunk,
+                                 games_consumed: &mut usize,
+                                 games_skipped: &mut usize,
+                                 next_cur: usize,
+                                 next_dec_off: usize|
+                 -> bool {
+                    if chunk.is_empty() {
+                        return true;
+                    }
+                    let mut out = std::mem::replace(
+                        chunk,
+                        EncodedV71Chunk::with_capacity(
+                            chunk_decisions,
+                            max_action_rows.min(chunk_decisions * 16).max(16),
+                        ),
+                    );
+                    out.games_consumed = *games_consumed;
+                    out.games_skipped = *games_skipped;
+                    out.next_game_cursor = next_cur;
+                    out.next_decision_offset = next_dec_off;
+                    *games_consumed = 0;
+                    *games_skipped = 0;
+                    tx.send(Ok(out)).is_ok()
+                };
+
+                while cursor < paths.len() && !stop_bg.load(Ordering::Relaxed) {
+                    let end = (cursor + batch_games).min(paths.len());
+                    let slice = &paths[cursor..end];
+                    let decoded: Vec<Result<PreparedGameV71, ()>> = pool.install(|| {
+                        slice
+                            .par_iter()
+                            .enumerate()
+                            .map(|(off, p)| decode_and_prepare_v71_game(p, cursor + off, &decode_ctx))
+                            .collect()
+                    });
+
+                    for (off_in_batch, res) in decoded.into_iter().enumerate() {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let game_idx = cursor + off_in_batch;
+                        let game_cursor_after = game_idx + 1;
+                        let Ok(game) = res else {
+                            if pending_start_decision > 0 {
+                                let _ = tx.send(Err(format!(
+                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game failed to decode"
+                                )));
+                                return;
+                            }
+                            games_skipped += 1;
+                            continue;
+                        };
+                        let n_dec = game.meta.len();
+                        let mut dec_off = if pending_start_decision > 0 {
+                            if pending_start_decision >= n_dec {
+                                let _ = tx.send(Err(format!(
+                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game only has {n_dec} decisions"
+                                )));
+                                return;
+                            }
+                            let s = pending_start_decision;
+                            pending_start_decision = 0;
+                            s
+                        } else {
+                            0
+                        };
+
+                        while dec_off < n_dec {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let m_d = game.meta[dec_off];
+                            let lc = usize::from(m_d.legal_u8);
+                            if cur_chunk.decisions() >= chunk_decisions
+                                || cur_chunk.action_rows() + lc > max_action_rows
+                            {
+                                if cur_chunk.is_empty() {
+                                    let _ = tx.send(Err(format!(
+                                        "single decision requires {lc} action rows, exceeds max_action_rows={max_action_rows}"
+                                    )));
+                                    return;
+                                }
+                                if !flush_seq(
+                                    &mut cur_chunk,
+                                    &mut games_consumed,
+                                    &mut games_skipped,
+                                    game_idx,
+                                    dec_off,
+                                ) {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let act_off = game.offsets_u32[dec_off] as usize;
+                            cur_chunk.push_decision(
+                                &game.tokens_bf16
+                                    [dec_off * TOKEN_ELEMS_V71..(dec_off + 1) * TOKEN_ELEMS_V71],
+                                &game.actions_i8
+                                    [act_off * ACTION_WIDTH..(act_off + lc) * ACTION_WIDTH],
+                                &m_d,
+                            );
+                            dec_off += 1;
+
+                            let completed = dec_off == n_dec;
+                            if completed {
+                                games_consumed += 1;
+                            }
+                            if cur_chunk.decisions() == chunk_decisions {
+                                let (nc, nd) = if completed {
+                                    (game_cursor_after, 0)
+                                } else {
+                                    (game_idx, dec_off)
+                                };
+                                if !flush_seq(
+                                    &mut cur_chunk,
+                                    &mut games_consumed,
+                                    &mut games_skipped,
+                                    nc,
+                                    nd,
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    cursor = end;
+                }
+
+                if !stop_bg.load(Ordering::Relaxed) {
+                    let _ = flush_seq(
+                        &mut cur_chunk,
+                        &mut games_consumed,
+                        &mut games_skipped,
+                        cursor,
+                        0,
+                    );
+                }
+            }
+        });
+
+    match spawn_res {
+        Ok(handle) => Box::into_raw(Box::new(H3BcV71Stream {
+            rx,
+            stop,
+            handle: Mutex::new(Some(handle)),
+            carryover: Mutex::new(None),
+        })),
+        Err(e) => {
+            set_last_error(format!("spawn v7.1 producer failed: {e}"));
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Receives the next Hydra3 v7.1 BC chunk into caller-owned staging buffers.
+///
+/// Optional/auxiliary destination pointers (`soft_target4_f32`, `final_rank_u8`,
+/// `actor_weight_f32`, `forced_u8`, `b1_owner_u8`, `b2a_tenpai_u8`, `b2b_waits_u64`,
+/// `b3_delta_f32`, `b3_outcome_u8`) may be NULL to opt out of copying that field.
+/// If caller `dst.actions_cap_i8` or decision capacity is tighter than the producer chunk,
+/// remaining decisions are held cleanly in stream carryover for the next call (never dropped).
+/// Returns `1` on chunk filled, `0` on clean EOF, `-1` on error.
+///
+/// # Safety
+/// `stream` must be a live handle from `h3_bc_v71_stream_open`. `dst` must point to a valid
+/// `H3BcV71ChunkDst` whose non-null pointers are writable for their declared capacities.
+/// `meta_out` must point to valid writable `H3BcChunkMeta`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_v71_stream_next(
+    stream: *mut H3BcV71Stream,
+    dst: *const H3BcV71ChunkDst,
+    meta_out: *mut H3BcChunkMeta,
+) -> c_int {
+    clear_last_error();
+    if stream.is_null() || dst.is_null() || meta_out.is_null() {
+        set_last_error("stream, dst, and meta_out must not be null".to_owned());
+        return -1;
+    }
+    // SAFETY: Caller passed valid pointers.
+    let (s, d) = unsafe { (&*stream, &*dst) };
+
+    let mut cap_dec = (d.tokens_cap_u16 / TOKEN_ELEMS_V71)
+        .min(d.offsets_cap)
+        .min(d.legal_cap)
+        .min(d.chosen_cap);
+    if !d.soft_target4_f32.is_null() {
+        cap_dec = cap_dec.min(d.soft_target4_cap / 4);
+    }
+    if !d.final_rank_u8.is_null() {
+        cap_dec = cap_dec.min(d.final_rank_cap);
+    }
+    if !d.actor_weight_f32.is_null() {
+        cap_dec = cap_dec.min(d.actor_weight_cap);
+    }
+    if !d.forced_u8.is_null() {
+        cap_dec = cap_dec.min(d.forced_cap);
+    }
+    if !d.b1_owner_u8.is_null() {
+        cap_dec = cap_dec.min(d.b1_owner_cap / TILE_FACES);
+    }
+    if !d.b2a_tenpai_u8.is_null() {
+        cap_dec = cap_dec.min(d.b2a_tenpai_cap / 3);
+    }
+    if !d.b2b_waits_u64.is_null() {
+        cap_dec = cap_dec.min(d.b2b_waits_cap / 3);
+    }
+    if !d.b3_delta_f32.is_null() {
+        cap_dec = cap_dec.min(d.b3_delta_cap);
+    }
+    if !d.b3_outcome_u8.is_null() {
+        cap_dec = cap_dec.min(d.b3_outcome_cap);
+    }
+    let cap_act_rows = d.actions_cap_i8 / ACTION_WIDTH;
+
+    let mut co_guard = match s.carryover.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            set_last_error("v7.1 stream carryover mutex poisoned".to_owned());
+            return -1;
+        }
+    };
+
+    if co_guard.is_none() {
+        let Ok(chunk_res) = s.rx.recv() else {
+            return 0;
+        };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
+        *co_guard = Some(PendingV71Chunk {
+            chunk,
+            dec_cursor: 0,
+            act_cursor: 0,
+        });
+    }
+
+    let Some(pending) = co_guard.as_mut() else {
+        return 0;
+    };
+
+    let d0 = pending.dec_cursor;
+    let a0 = pending.act_cursor;
+    let rem_dec = pending.chunk.decisions() - d0;
+    let max_dec = rem_dec.min(cap_dec);
+    let mut take_dec = 0usize;
+    let mut take_act = 0usize;
+    for &l_u8 in &pending.chunk.legal_u8[d0..d0 + max_dec] {
+        let l = usize::from(l_u8);
+        if take_act + l > cap_act_rows {
+            break;
+        }
+        take_dec += 1;
+        take_act += l;
+    }
+
+    if take_dec == 0 {
+        let next_lc = usize::from(pending.chunk.legal_u8[d0]);
+        set_last_error(format!(
+            "destination buffer too small for next decision (cap_dec={cap_dec}, cap_act_rows={cap_act_rows}, need_act_rows={next_lc})"
+        ));
+        return -1;
+    }
+
+    if d.tokens_bf16.is_null()
+        || d.offsets_u32.is_null()
+        || d.legal_u8.is_null()
+        || d.chosen_u8.is_null()
+        || (take_act > 0 && d.actions_i8.is_null())
+    {
+        set_last_error("required destination buffer pointer is null".to_owned());
+        return -1;
+    }
+
+    let c = &pending.chunk;
+    // SAFETY: Non-null pointers verified above and element counts strictly <= declared capacities.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            c.tokens_bf16.as_ptr().add(d0 * TOKEN_ELEMS_V71),
+            d.tokens_bf16,
+            take_dec * TOKEN_ELEMS_V71,
+        );
+        if take_act > 0 {
+            ptr::copy_nonoverlapping(
+                c.actions_i8.as_ptr().add(a0 * ACTION_WIDTH),
+                d.actions_i8,
+                take_act * ACTION_WIDTH,
+            );
+        }
+        if a0 == 0 {
+            ptr::copy_nonoverlapping(c.offsets_u32.as_ptr().add(d0), d.offsets_u32, take_dec);
+        } else {
+            let base_off = a0 as u32;
+            let dst_off = std::slice::from_raw_parts_mut(d.offsets_u32, take_dec);
+            for (dst_slot, &src_off) in dst_off.iter_mut().zip(&c.offsets_u32[d0..d0 + take_dec]) {
+                *dst_slot = src_off - base_off;
+            }
+        }
+        ptr::copy_nonoverlapping(c.legal_u8.as_ptr().add(d0), d.legal_u8, take_dec);
+        ptr::copy_nonoverlapping(c.chosen_u8.as_ptr().add(d0), d.chosen_u8, take_dec);
+
+        if !d.soft_target4_f32.is_null() {
+            ptr::copy_nonoverlapping(
+                c.soft_target4_f32.as_ptr().add(d0 * 4),
+                d.soft_target4_f32,
+                take_dec * 4,
+            );
+        }
+        if !d.final_rank_u8.is_null() {
+            ptr::copy_nonoverlapping(c.final_rank_u8.as_ptr().add(d0), d.final_rank_u8, take_dec);
+        }
+        if !d.actor_weight_f32.is_null() {
+            ptr::copy_nonoverlapping(
+                c.actor_weight_f32.as_ptr().add(d0),
+                d.actor_weight_f32,
+                take_dec,
+            );
+        }
+        if !d.forced_u8.is_null() {
+            ptr::copy_nonoverlapping(c.forced_u8.as_ptr().add(d0), d.forced_u8, take_dec);
+        }
+        if !d.b1_owner_u8.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b1_owner_u8.as_ptr().add(d0 * TILE_FACES),
+                d.b1_owner_u8,
+                take_dec * TILE_FACES,
+            );
+        }
+        if !d.b2a_tenpai_u8.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b2a_tenpai_u8.as_ptr().add(d0 * 3),
+                d.b2a_tenpai_u8,
+                take_dec * 3,
+            );
+        }
+        if !d.b2b_waits_u64.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b2b_waits_u64.as_ptr().add(d0 * 3),
+                d.b2b_waits_u64,
+                take_dec * 3,
+            );
+        }
+        if !d.b3_delta_f32.is_null() {
+            ptr::copy_nonoverlapping(c.b3_delta_f32.as_ptr().add(d0), d.b3_delta_f32, take_dec);
+        }
+        if !d.b3_outcome_u8.is_null() {
+            ptr::copy_nonoverlapping(c.b3_outcome_u8.as_ptr().add(d0), d.b3_outcome_u8, take_dec);
+        }
+    }
+
+    pending.dec_cursor += take_dec;
+    pending.act_cursor += take_act;
+    let finished = pending.dec_cursor == pending.chunk.decisions();
+    let (games_completed, games_skipped, next_game_cursor, next_decision_offset) = if finished {
+        (
+            pending.chunk.games_consumed,
+            pending.chunk.games_skipped,
+            pending.chunk.next_game_cursor,
+            pending.chunk.next_decision_offset,
+        )
+    } else {
+        (0, 0, pending.chunk.next_game_cursor, pending.chunk.next_decision_offset)
+    };
+    if finished {
+        *co_guard = None;
+    }
+
+    // SAFETY: Caller passed a valid writable pointer to `H3BcChunkMeta`.
+    unsafe {
+        *meta_out = H3BcChunkMeta {
+            decisions: take_dec,
+            action_rows: take_act,
+            games_completed,
+            games_skipped,
+            next_game_cursor,
+            next_decision_offset,
+            max_readout_tokens: 39,
+        };
+    }
+    1
+}
+
+/// Signals background v7.1 stream workers to stop producing further chunks.
+///
+/// # Safety
+/// `stream` must be null or a live pointer returned by `h3_bc_v71_stream_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_v71_stream_cancel(stream: *mut H3BcV71Stream) {
+    if !stream.is_null() {
+        // SAFETY: Valid `H3BcV71Stream` pointer.
+        unsafe {
+            (*stream).stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stops workers, joins the producer thread, frees carryover/reservoir memory, and frees stream.
+///
+/// # Safety
+/// `stream` must be null or a live pointer returned by `h3_bc_v71_stream_open` not yet closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_v71_stream_close(stream: *mut H3BcV71Stream) {
+    if !stream.is_null() {
+        // SAFETY: `stream` was allocated by `h3_bc_v71_stream_open`.
+        unsafe {
+            let s = Box::from_raw(stream);
+            s.shutdown();
+        }
+    }
+}
+
+/// Test hook applying the exact `m <-> p` suit-swap involution in-place to a single v7.1 decision.
+///
+/// # Safety
+/// `tokens_bf16` must point to `2496` writable `u16`s. When `legal_count > 0`, `actions_i8` must
+/// point to `legal_count * 16` writable `i8`s. When non-null, `b1_owner_u8` must point to `34`
+/// writable `u8`s and `b2b_waits_u64` must point to `3` writable `u64`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_bc_v71_augment_mp_swap_test(
+    tokens_bf16: *mut u16,
+    actions_i8: *mut i8,
+    legal_count: usize,
+    b1_owner_u8: *mut u8,
+    b2b_waits_u64: *mut u64,
+) -> c_int {
+    clear_last_error();
+    if tokens_bf16.is_null() {
+        set_last_error("tokens_bf16 must not be null".to_owned());
+        return -1;
+    }
+    if legal_count > 0 && actions_i8.is_null() {
+        set_last_error("actions_i8 must not be null when legal_count > 0".to_owned());
+        return -1;
+    }
+    // SAFETY: Caller guarantees valid non-overlapping mutable regions of the documented sizes.
+    unsafe {
+        let tok_arr = &mut *tokens_bf16.cast::<[u16; TOKEN_ELEMS_V71]>();
+        let act_slice = if legal_count > 0 {
+            std::slice::from_raw_parts_mut(actions_i8, legal_count * ACTION_WIDTH)
+        } else {
+            &mut []
+        };
+        let b1_opt = if b1_owner_u8.is_null() {
+            None
+        } else {
+            Some(&mut *b1_owner_u8.cast::<[u8; TILE_FACES]>())
+        };
+        let b2b_opt = if b2b_waits_u64.is_null() {
+            None
+        } else {
+            Some(&mut *b2b_waits_u64.cast::<[u64; 3]>())
+        };
+        augment_decision_mp_swap(tok_arr, act_slice, legal_count, b1_opt, b2b_opt);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1962,5 +2908,368 @@ mod tests {
             );
             h3_mjai_session_free(sess);
         }
+    }
+
+    #[test]
+    fn c_abi_v71_stream_end_to_end_reservoir_augment_grp_eb_and_tight_dst() {
+        use crate::grp_eb::{GRP_INPUT_DIM, GRP_MAGIC, GRP_OUT_DIM};
+        use crate::mahjax_wire::ACTION_RIICHI;
+
+        let houou = Path::new("/mnt/samsung_nvme/samsung/mahjong_dataset/tenhou-houou-2025");
+        if !houou.is_dir() {
+            return;
+        }
+        let mut src_files: Vec<PathBuf> = fs::read_dir(houou)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".mjai.json.zst")))
+            .collect();
+        src_files.sort();
+        let chosen_files: Vec<PathBuf> = src_files.into_iter().take(6).collect();
+        assert!(chosen_files.len() >= 4, "need >= 4 Houou 2025 files");
+
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_v71_stream_cabi_unit");
+        let _ = fs::remove_dir_all(&base);
+        let tr_dir = base.join("tenhou-houou-2025");
+        let va_dir = base.join("tenhou-houou-2026");
+        fs::create_dir_all(&tr_dir).unwrap();
+        fs::create_dir_all(&va_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            for (i, src) in chosen_files.iter().enumerate() {
+                let dst_dir = if i == 0 { &va_dir } else { &tr_dir };
+                let link = dst_dir.join(src.file_name().unwrap());
+                std::os::unix::fs::symlink(src, &link).unwrap();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for (i, src) in chosen_files.iter().enumerate() {
+                let dst_dir = if i == 0 { &va_dir } else { &tr_dir };
+                let dst = dst_dir.join(src.file_name().unwrap());
+                fs::copy(src, &dst).unwrap();
+            }
+        }
+
+        // Write a valid 2-layer H3GRP1 binary (input=7, hidden=8, layers=2, out=24).
+        let grp_path = base.join("grp_test.bin");
+        {
+            let hidden = 8usize;
+            let layers = 2usize;
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(GRP_MAGIC);
+            bytes.extend_from_slice(&(GRP_INPUT_DIM as u32).to_le_bytes());
+            bytes.extend_from_slice(&(hidden as u32).to_le_bytes());
+            bytes.extend_from_slice(&(layers as u32).to_le_bytes());
+            bytes.extend_from_slice(&(GRP_OUT_DIM as u32).to_le_bytes());
+            let mut k = 1u32;
+            let total_floats = (3 * hidden * GRP_INPUT_DIM + 3 * hidden * hidden + 6 * hidden)
+                + (3 * hidden * hidden + 3 * hidden * hidden + 6 * hidden)
+                + (GRP_OUT_DIM * hidden + GRP_OUT_DIM);
+            for _ in 0..total_floats {
+                k = k.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (((k >> 8) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.25;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            fs::write(&grp_path, &bytes).unwrap();
+        }
+
+        // Extract a real player name from one of the training games to test EB lookup + clamping.
+        let sample_raw = read_mjai_file(&chosen_files[1]).unwrap();
+        let sample_game = replay_mjai_jsonl_v71(&sample_raw, None).unwrap();
+        let real_name_hi = sample_game.names[0].clone();
+        let real_name_lo = sample_game.names[1].clone();
+        assert!(!real_name_hi.is_empty(), "real Houou 2025 game must carry player names");
+        assert!(sample_game.kyokus.len() >= 4, "real Houou game must have >= 4 kyokus");
+
+        let eb_path = base.join("eb_test.tsv");
+        fs::write(
+            &eb_path,
+            format!(
+                "# test eb weights\nplayer_name\tweight\tgames\tavg_rank\n{real_name_hi}\t3.50\t800\t2.25\n{real_name_lo}\t0.10\t400\t2.75\n"
+            ),
+        )
+        .unwrap();
+
+        let root_c = CString::new(base.to_str().unwrap()).unwrap();
+        let allow_c = CString::new("tenhou-houou-2025").unwrap();
+        let val_c = CString::new("tenhou-houou-2026").unwrap();
+        let grp_c = CString::new(grp_path.to_str().unwrap()).unwrap();
+        let eb_c = CString::new(eb_path.to_str().unwrap()).unwrap();
+        let mut summary = H3BcManifestSummary {
+            train_count: 0,
+            val_count: 0,
+            total_files: 0,
+            skipped_non_mjai: 0,
+            dupes_dropped: 0,
+        };
+        // SAFETY: All CString pointers and summary out-pointer are valid for this FFI call.
+        let manifest = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                123,
+                0,
+                ptr::null(),
+                allow_c.as_ptr(),
+                val_c.as_ptr(),
+                1,
+                &mut summary,
+            )
+        };
+        assert!(!manifest.is_null(), "manifest must not be null");
+        assert!(summary.train_count >= 3, "expected >= 3 train games");
+        assert_eq!(summary.val_count, 1);
+
+        struct DrainedStream {
+            toks: Vec<u16>,
+            acts: Vec<i8>,
+            leg: Vec<u8>,
+            ch: Vec<u8>,
+            st4: Vec<f32>,
+            aw: Vec<f32>,
+            chunks: usize,
+        }
+
+        let drain_stream = |opts: H3BcV71StreamOpts,
+                            dst_max_decs: usize,
+                            dst_max_act_rows: usize,
+                            nullable_beliefs: bool|
+         -> DrainedStream {
+            // SAFETY: `manifest` and `&opts` (and its CString pointers) are valid during `open`.
+            let st = unsafe { h3_bc_v71_stream_open(manifest, &opts) };
+            // SAFETY: `h3_bc_last_error` returns a valid NUL-terminated thread-local string.
+            assert!(!st.is_null(), "open failed: {:?}", unsafe {
+                CStr::from_ptr(h3_bc_last_error())
+            });
+            let mut toks_buf = vec![0u16; dst_max_decs * TOKEN_ELEMS_V71];
+            let mut acts_buf = vec![0i8; dst_max_act_rows * ACTION_WIDTH];
+            let mut offs_buf = vec![0u32; dst_max_decs];
+            let mut leg_buf = vec![0u8; dst_max_decs];
+            let mut ch_buf = vec![0u8; dst_max_decs];
+            let mut st4_buf = vec![0.0f32; dst_max_decs * 4];
+            let mut fr_buf = vec![0u8; dst_max_decs];
+            let mut aw_buf = vec![0.0f32; dst_max_decs];
+            let mut frc_buf = vec![0u8; dst_max_decs];
+            let mut b1_buf = vec![0u8; dst_max_decs * TILE_FACES];
+            let mut b2a_buf = vec![0u8; dst_max_decs * 3];
+            let mut b2b_buf = vec![0u64; dst_max_decs * 3];
+            let mut b3d_buf = vec![0.0f32; dst_max_decs];
+            let mut b3o_buf = vec![0u8; dst_max_decs];
+
+            let dst = H3BcV71ChunkDst {
+                tokens_bf16: toks_buf.as_mut_ptr(),
+                tokens_cap_u16: toks_buf.len(),
+                actions_i8: acts_buf.as_mut_ptr(),
+                actions_cap_i8: acts_buf.len(),
+                offsets_u32: offs_buf.as_mut_ptr(),
+                offsets_cap: offs_buf.len(),
+                legal_u8: leg_buf.as_mut_ptr(),
+                legal_cap: leg_buf.len(),
+                chosen_u8: ch_buf.as_mut_ptr(),
+                chosen_cap: ch_buf.len(),
+                soft_target4_f32: st4_buf.as_mut_ptr(),
+                soft_target4_cap: st4_buf.len(),
+                final_rank_u8: fr_buf.as_mut_ptr(),
+                final_rank_cap: fr_buf.len(),
+                actor_weight_f32: aw_buf.as_mut_ptr(),
+                actor_weight_cap: aw_buf.len(),
+                forced_u8: frc_buf.as_mut_ptr(),
+                forced_cap: frc_buf.len(),
+                b1_owner_u8: if nullable_beliefs { ptr::null_mut() } else { b1_buf.as_mut_ptr() },
+                b1_owner_cap: if nullable_beliefs { 0 } else { b1_buf.len() },
+                b2a_tenpai_u8: if nullable_beliefs { ptr::null_mut() } else { b2a_buf.as_mut_ptr() },
+                b2a_tenpai_cap: if nullable_beliefs { 0 } else { b2a_buf.len() },
+                b2b_waits_u64: if nullable_beliefs { ptr::null_mut() } else { b2b_buf.as_mut_ptr() },
+                b2b_waits_cap: if nullable_beliefs { 0 } else { b2b_buf.len() },
+                b3_delta_f32: if nullable_beliefs { ptr::null_mut() } else { b3d_buf.as_mut_ptr() },
+                b3_delta_cap: if nullable_beliefs { 0 } else { b3d_buf.len() },
+                b3_outcome_u8: if nullable_beliefs { ptr::null_mut() } else { b3o_buf.as_mut_ptr() },
+                b3_outcome_cap: if nullable_beliefs { 0 } else { b3o_buf.len() },
+            };
+
+            let mut all_toks = Vec::new();
+            let mut all_acts = Vec::new();
+            let mut all_leg = Vec::new();
+            let mut all_ch = Vec::new();
+            let mut all_st4 = Vec::new();
+            let mut all_fr = Vec::new();
+            let mut all_aw = Vec::new();
+            let mut chunks = 0usize;
+
+            loop {
+                let mut meta = H3BcChunkMeta {
+                    decisions: 0,
+                    action_rows: 0,
+                    games_completed: 0,
+                    games_skipped: 0,
+                    next_game_cursor: 0,
+                    next_decision_offset: 0,
+                    max_readout_tokens: 0,
+                };
+                // SAFETY: `st`, `&dst`, and `&mut meta` point to valid live buffers with matching capacities.
+                let rc = unsafe { h3_bc_v71_stream_next(st, &dst, &mut meta) };
+                if rc == 0 {
+                    break;
+                }
+                // SAFETY: `h3_bc_last_error` returns a valid NUL-terminated thread-local string.
+                assert_eq!(rc, 1, "stream_next failed: {:?}", unsafe {
+                    CStr::from_ptr(h3_bc_last_error())
+                });
+                chunks += 1;
+                assert!(meta.decisions > 0 && meta.decisions <= dst_max_decs);
+                assert!(meta.action_rows <= dst_max_act_rows);
+                assert_eq!(meta.max_readout_tokens, 39);
+                let mut exp_off = 0u32;
+                for i in 0..meta.decisions {
+                    assert_eq!(offs_buf[i], exp_off);
+                    let lc = leg_buf[i];
+                    assert!(lc >= 1);
+                    assert!(ch_buf[i] < lc);
+                    assert_eq!(frc_buf[i], u8::from(lc == 1));
+                    assert!(fr_buf[i] <= 3, "final_rank_u8 must be 0..=3");
+                    let s: f32 = st4_buf[i * 4..(i + 1) * 4].iter().sum();
+                    assert!((s - 1.0).abs() < 1e-4, "soft_target4 sum={s}");
+                    exp_off += u32::from(lc);
+                }
+                assert_eq!(exp_off as usize, meta.action_rows);
+                for r in 0..meta.action_rows {
+                    let aid = acts_buf[r * ACTION_WIDTH] as u8;
+                    assert_ne!(aid, ACTION_RIICHI as u8);
+                    assert!(aid < 125);
+                }
+                if !nullable_beliefs {
+                    assert!(b1_buf[..meta.decisions * TILE_FACES].iter().all(|&v| v <= 3 || v == 255));
+                    for i in 0..meta.decisions * 3 {
+                        assert_eq!(b2a_buf[i] != 0, b2b_buf[i] != 0);
+                    }
+                    assert!(b3d_buf[..meta.decisions].iter().all(|&v| (-1.0..=1.0).contains(&v)));
+                    assert!(b3o_buf[..meta.decisions].iter().all(|&v| v <= 3));
+                }
+
+                all_toks.extend_from_slice(&toks_buf[..meta.decisions * TOKEN_ELEMS_V71]);
+                all_acts.extend_from_slice(&acts_buf[..meta.action_rows * ACTION_WIDTH]);
+                all_leg.extend_from_slice(&leg_buf[..meta.decisions]);
+                all_ch.extend_from_slice(&ch_buf[..meta.decisions]);
+                all_st4.extend_from_slice(&st4_buf[..meta.decisions * 4]);
+                all_fr.extend_from_slice(&fr_buf[..meta.decisions]);
+                all_aw.extend_from_slice(&aw_buf[..meta.decisions]);
+            }
+            // SAFETY: `st` is a live handle returned by `h3_bc_v71_stream_open`.
+            unsafe { h3_bc_v71_stream_close(st) };
+            let _ = all_fr;
+            DrainedStream {
+                toks: all_toks,
+                acts: all_acts,
+                leg: all_leg,
+                ch: all_ch,
+                st4: all_st4,
+                aw: all_aw,
+                chunks,
+            }
+        };
+
+        let base_opts = H3BcV71StreamOpts {
+            use_val: 0,
+            chunk_decisions: 512,
+            max_action_rows: 512 * 16,
+            num_workers: 2,
+            start_game: 0,
+            start_decision: 0,
+            has_shuffle_seed: 1,
+            shuffle_seed: 99,
+            reservoir_decisions: 0,
+            augment_mode: 0,
+            grp_lambda_mc: 0.20,
+            assets_dir_or_null: ptr::null(),
+            grp_weights_path_or_null: grp_c.as_ptr(),
+            player_weights_path_or_null: eb_c.as_ptr(),
+            actor_weight_min: 0.5,
+            actor_weight_max: 2.0,
+        };
+
+        // 1. Sequential mode (augment=0) with GRP + EB.
+        let d0 = drain_stream(base_opts, 512, 512 * 16, false);
+        assert!(d0.leg.len() >= 1000, "expected >= 1000 train decisions, got {}", d0.leg.len());
+        // Verify GRP produced genuinely soft (non-one-hot) targets on non-final kyokus.
+        let soft_count = d0
+            .st4
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&p| p < 0.999))
+            .count();
+        assert!(soft_count > d0.leg.len() / 2, "expected majority soft GRP targets, got {soft_count}");
+        // Verify EB clamping applied both 2.0 (clamped from 3.50) and 0.5 (clamped from 0.10).
+        assert!(d0.aw.iter().all(|&w| (0.5..=2.0).contains(&w)));
+        assert!(d0.aw.iter().any(|&w| (w - 2.0).abs() < 1e-6), "expected clamped hi weight 2.0");
+        assert!(d0.aw.iter().any(|&w| (w - 0.5).abs() < 1e-6), "expected clamped lo weight 0.5");
+
+        // 2. Deterministic augment_mode=1 must match applying h3_bc_v71_augment_mp_swap_test to mode=0!
+        let mut opts_aug1 = base_opts;
+        opts_aug1.augment_mode = 1;
+        let d1 = drain_stream(opts_aug1, 512, 512 * 16, true);
+        assert_eq!(d0.leg, d1.leg);
+        assert_eq!(d0.ch, d1.ch);
+        let mut tok0_swapped = d0.toks.clone();
+        let mut act0_swapped = d0.acts.clone();
+        let mut row_cursor = 0usize;
+        for (d, &lc_u8) in d0.leg.iter().enumerate() {
+            let lc = usize::from(lc_u8);
+            // SAFETY: `tok0_swapped` and `act0_swapped` have sufficient writable elements at offsets.
+            let rc = unsafe {
+                h3_bc_v71_augment_mp_swap_test(
+                    tok0_swapped.as_mut_ptr().add(d * TOKEN_ELEMS_V71),
+                    act0_swapped.as_mut_ptr().add(row_cursor * ACTION_WIDTH),
+                    lc,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0);
+            row_cursor += lc;
+        }
+        assert_eq!(tok0_swapped, d1.toks, "augment_mode=1 tokens must match C ABI test hook bit-for-bit");
+        assert_eq!(act0_swapped, d1.acts, "augment_mode=1 actions must match C ABI test hook bit-for-bit");
+
+        // 3. Reservoir mode + tight dst.actions_cap_i8 carryover -> exact conservation, 0 drops!
+        let mut opts_res = base_opts;
+        opts_res.reservoir_decisions = 1024;
+        opts_res.augment_mode = 2;
+        let dr = drain_stream(opts_res, 512, 400, false);
+        assert_eq!(
+            dr.leg.len(),
+            d0.leg.len(),
+            "reservoir + tight dst carryover must conserve 100% of decisions"
+        );
+        assert!(dr.chunks >= 5, "tight dst_max_act_rows=400 must trigger carryover splits");
+
+        // 4. Validation mode (use_val=1) ignores reservoir_decisions > 0 and stays deterministic.
+        let mut opts_val = base_opts;
+        opts_val.use_val = 1;
+        opts_val.reservoir_decisions = 2048;
+        let dv1 = drain_stream(opts_val, 512, 512 * 16, true);
+        let dv2 = drain_stream(opts_val, 512, 512 * 16, true);
+        assert!(!dv1.leg.is_empty());
+        assert_eq!(dv1.leg, dv2.leg);
+        assert_eq!(dv1.toks, dv2.toks, "use_val=1 must be strictly deterministic");
+
+        // 5. Cancel + close exercises clean early shutdown.
+        // SAFETY: `manifest` and `&opts_res` are valid for `open`, `cancel`, and `close`.
+        unsafe {
+            let st_cancel = h3_bc_v71_stream_open(manifest, &opts_res);
+            assert!(!st_cancel.is_null(), "cancel-test open must succeed");
+            h3_bc_v71_stream_cancel(st_cancel);
+            h3_bc_v71_stream_close(st_cancel);
+        }
+
+        // SAFETY: `manifest` was allocated by `h3_bc_index_corpus_filtered`.
+        unsafe { h3_bc_manifest_free(manifest) };
+        let _ = fs::remove_dir_all(&base);
     }
 }

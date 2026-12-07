@@ -29,6 +29,8 @@
 #include "hydra3/seed.hpp"
 #include "hydra3/telemetry.hpp"
 #include "hydra3/trainer.hpp"
+#include "hydra3/v71/bc.hpp"
+#include "v71_bc_buffers.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -687,6 +689,9 @@ void run_bc_mjai_dir(
 }  // namespace
 
 int cmd_bc(const std::vector<std::string>& args) {
+    if (hydra3::v71::bc_detail::should_dispatch_v71_bc(args)) {
+        return hydra3::v71::cmd_bc_v71(args);
+    }
     const BcOptions raw_opt = parse_bc_options(args);
 
     const hydra3::CheckpointMeta init_meta = hydra3::read_checkpoint_meta(raw_opt.init_path);

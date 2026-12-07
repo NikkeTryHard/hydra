@@ -3,6 +3,9 @@
 
 use std::path::Path;
 
+use serde::Deserialize;
+
+use super::grp_eb::KyokuStartState;
 use super::mahjax_wire::{
     ACTION_COUNT, ACTION_KYUUSHU, ACTION_PASS, ACTION_RIICHI, ACTION_RON, ACTION_TSUMO,
     ACTION_TSUMOGIRI, ACTION_WIDTH, TILE_FACES, TILE_WITH_RED, WireState, red_tile37_for_face,
@@ -22,6 +25,20 @@ use super::replay::{
 };
 use super::shanten_v71::{ShantenTable, shanten_table};
 
+#[derive(Deserialize)]
+struct StartGamePlayerName {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StartGameNames {
+    #[serde(default)]
+    names: Option<Vec<String>>,
+    #[serde(default)]
+    players: Option<Vec<StartGamePlayerName>>,
+}
+
 pub(crate) struct EncodedGameV71 {
     pub tokens_bf16: Vec<u16>,
     pub actions_i8: Vec<i8>,
@@ -37,6 +54,9 @@ pub(crate) struct EncodedGameV71 {
     pub b3_outcome_u8: Vec<u8>,
     pub scores: [i32; 4],
     pub ranks: [u8; 4],
+    pub names: [String; 4],
+    pub kyokus: Vec<KyokuStartState>,
+    pub kyoku_idx: Vec<u16>,
 }
 
 struct ReplayV71Buffers {
@@ -46,6 +66,8 @@ struct ReplayV71Buffers {
     legal_u8: Vec<u8>,
     chosen_u8: Vec<u8>,
     seats_u8: Vec<u8>,
+    kyoku_idx: Vec<u16>,
+    current_kyoku_idx: u16,
     b1_owner_u8: Vec<u8>,
     b2a_tenpai_u8: Vec<u8>,
     b2b_waits_u64: Vec<u64>,
@@ -62,6 +84,8 @@ impl ReplayV71Buffers {
             legal_u8: Vec::with_capacity(512),
             chosen_u8: Vec::with_capacity(512),
             seats_u8: Vec::with_capacity(512),
+            kyoku_idx: Vec::with_capacity(512),
+            current_kyoku_idx: 0,
             b1_owner_u8: Vec::with_capacity(512 * TILE_FACES),
             b2a_tenpai_u8: Vec::with_capacity(512 * 3),
             b2b_waits_u64: Vec::with_capacity(512 * 3),
@@ -152,6 +176,7 @@ fn emit_decision_v71(
     bufs.legal_u8.push(lcnt as u8);
     bufs.chosen_u8.push(cidx as u8);
     bufs.seats_u8.push(actor);
+    bufs.kyoku_idx.push(bufs.current_kyoku_idx);
     bufs.b1_owner_u8.extend_from_slice(&b1);
     bufs.b2a_tenpai_u8.extend_from_slice(&b2a);
     bufs.b2b_waits_u64.extend_from_slice(&b2b);
@@ -271,10 +296,30 @@ pub(crate) fn replay_mjai_jsonl_v71(
     let rules = RuleFlagsV71::tenhou_hanchan();
     let text = std::str::from_utf8(data).map_err(|e| format!("invalid utf-8: {e}"))?;
     let mut events = Vec::with_capacity(1024);
+    let mut player_names: [String; 4] = std::array::from_fn(|_| String::new());
     for line in text.lines() {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            events.push(serde_json::from_str::<RawEvent>(trimmed).map_err(|e| format!("json parse: {e}"))?);
+            let ev = serde_json::from_str::<RawEvent>(trimmed)
+                .map_err(|e| format!("json parse: {e}"))?;
+            if matches!(ev, RawEvent::StartGame { .. })
+                && let Ok(meta) = serde_json::from_str::<StartGameNames>(trimmed)
+            {
+                if let Some(ns) = meta.names
+                    && ns.len() == 4
+                {
+                    player_names = ns.try_into().unwrap_or_else(|_| std::array::from_fn(|_| String::new()));
+                } else if let Some(ps) = meta.players
+                    && ps.len() == 4
+                {
+                    for (dst, p) in player_names.iter_mut().zip(ps) {
+                        if let Some(name) = p.name {
+                            *dst = name;
+                        }
+                    }
+                }
+            }
+            events.push(ev);
         }
     }
     if events.is_empty() { return Err("empty mjai stream".to_owned()); }
@@ -288,6 +333,7 @@ pub(crate) fn replay_mjai_jsonl_v71(
     }
 
     let mut bufs = ReplayV71Buffers::new();
+    let mut kyokus: Vec<KyokuStartState> = Vec::with_capacity(16);
     let mut state_opt: Option<WireState> = None;
     let mut game_init_wind: Option<[u8; 4]> = None;
     let mut pending_double_riichi = [false; 4];
@@ -301,6 +347,14 @@ pub(crate) fn replay_mjai_jsonl_v71(
                     bakaze, *k_num, *honba, *kyoutaku, *oya, scores, dora_marker, tehais, &mut game_init_wind,
                 )?;
                 if let Some(kt) = kyoku.as_mut() { kt.finalize(&mut bufs, Some(sc)); }
+                let k_idx = kyokus.len() as u16;
+                kyokus.push(KyokuStartState {
+                    grand_kyoku: st.round_index,
+                    honba: *honba,
+                    kyotaku: *kyoutaku,
+                    scores: sc,
+                });
+                bufs.current_kyoku_idx = k_idx;
                 pending_double_riichi = [false; 4];
                 kyoku = Some(KyokuTracker::new(bufs.seats_u8.len(), sc));
                 state_opt = Some(st);
@@ -500,5 +554,6 @@ pub(crate) fn replay_mjai_jsonl_v71(
         b1_owner_u8: bufs.b1_owner_u8, b2a_tenpai_u8: bufs.b2a_tenpai_u8,
         b2b_waits_u64: bufs.b2b_waits_u64, b3_delta_f32: bufs.b3_delta_f32,
         b3_outcome_u8: bufs.b3_outcome_u8, scores: final_scores, ranks,
+        names: player_names, kyokus, kyoku_idx: bufs.kyoku_idx,
     })
 }

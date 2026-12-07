@@ -54,7 +54,15 @@ public:
         return d_m_;
     }
 
+    [[nodiscard]] const float* m_base() const noexcept {
+        return d_m_;
+    }
+
     [[nodiscard]] float* v_base() noexcept {
+        return d_v_;
+    }
+
+    [[nodiscard]] const float* v_base() const noexcept {
         return d_v_;
     }
 
@@ -299,9 +307,9 @@ public:
     );
 
 private:
-    V71PolicyTrainer& trainer_;
-    V71TrainWorkspace& ws_;
-    V71OptimState& optim_;
+    V71PolicyTrainer* trainer_ = nullptr;
+    V71TrainWorkspace* ws_ = nullptr;
+    V71OptimState* optim_ = nullptr;
     int accum_count_ = 0;
 };
 

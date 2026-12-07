@@ -31,7 +31,7 @@ enum class PrecisionMode : std::uint8_t {
     Bf16Sr = 2,
 };
 
-[[nodiscard]] inline constexpr const char* precision_mode_name(PrecisionMode m) noexcept {
+[[nodiscard]] constexpr const char* precision_mode_name(PrecisionMode m) noexcept {
     switch (m) {
         case PrecisionMode::Fp32:
             return "fp32";

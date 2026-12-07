@@ -18,6 +18,8 @@
 #include "hydra3/kernels.cuh"
 #include "hydra3/model.hpp"
 #include "hydra3/seed.hpp"
+#include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/model.hpp"
 #include "mahcu/cuda_batch.hpp"
 
 namespace hydra3::cli {
@@ -85,9 +87,71 @@ BenchOptions parse_bench_options(const std::vector<std::string>& args) {
     return bopt;
 }
 
+int run_init_v71(const std::vector<std::string>& args) {
+    hydra3::v71::V71ModelConfig cfg{};
+    std::uint64_t seed = 1ULL;
+    std::filesystem::path output;
+
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--v71") {
+            continue;
+        }
+        if (a == "--width") {
+            cfg.width = parse_pos_int(require_arg(args, i, "--width"), "--width");
+        } else if (a == "--depth") {
+            cfg.depth = parse_pos_int(require_arg(args, i, "--depth"), "--depth");
+        } else if (a == "--heads") {
+            cfg.heads = parse_pos_int(require_arg(args, i, "--heads"), "--heads");
+        } else if (a == "--ff") {
+            cfg.ff = parse_pos_int(require_arg(args, i, "--ff"), "--ff");
+        } else if (a == "--belief-rank") {
+            cfg.belief_rank = parse_pos_int(require_arg(args, i, "--belief-rank"), "--belief-rank");
+        } else if (a == "--priv-critic") {
+            cfg.is_priv_critic = true;
+            cfg.enable_belief_heads = false;
+        } else if (a == "--no-belief-heads") {
+            cfg.enable_belief_heads = false;
+        } else if (a == "--seed") {
+            seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
+        } else if (a.starts_with('-')) {
+            throw std::invalid_argument("unknown v7.1 init option: " + std::string(a));
+        } else if (output.empty()) {
+            output = a;
+        } else {
+            throw std::invalid_argument("unexpected positional argument: " + std::string(a));
+        }
+    }
+    if (output.empty()) {
+        throw std::invalid_argument("init --v71 requires <out.safetensors>");
+    }
+
+    cfg.validate();
+    hydra3::v71::V71PolicyParams params(cfg, hydra3::v71::PrecisionMode::Fp32);
+    params.init_seeded(seed);
+    hydra3::v71::V71CheckpointMeta meta{};
+    meta.config = cfg;
+    meta.updates = 0U;
+    meta.opt_step = 0U;
+    meta.has_rng = true;
+    meta.rng_seed = seed;
+    meta.precision = "fp32";
+    hydra3::v71::save_v71_checkpoint(output, params, nullptr, meta);
+
+    std::println(
+        R"({{"checkpoint":{},"arch":"v7.1","trainable_parameters":{},"trained":false}})",
+        json_escape(output.string()),
+        params.total_numel()
+    );
+    return 0;
+}
+
 }  // namespace
 
 int cmd_init(const std::vector<std::string>& args) {
+    if (std::ranges::find(args, std::string_view("--v71")) != args.end()) {
+        return run_init_v71(args);
+    }
     hydra3::ModelConfig cfg{};
     std::uint64_t seed = 1ULL;
     std::filesystem::path output;

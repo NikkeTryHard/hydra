@@ -341,7 +341,7 @@ V71GraphedMinibatchTrainer::V71GraphedMinibatchTrainer(
     V71TrainWorkspace& ws,
     V71OptimState& optim
 )
-    : trainer_(trainer), ws_(ws), optim_(optim) {}
+    : trainer_(&trainer), ws_(&ws), optim_(&optim) {}
 
 V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
     V71PolicyParams& params,
@@ -355,15 +355,15 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
 ) {
     (void)micro_idx;
     V71MinibatchStepStats stats{};
-    stats.opt_step = optim_.step();
+    stats.opt_step = optim_->step();
     const int target_accum = std::max(opt_cfg.grad_accum, 1);
 
     if (in.batch <= 0) {
         if (force_step && accum_count_ > 0) {
             finalize_accumulated_step(
-                trainer_,
+                *trainer_,
                 params,
-                optim_,
+                *optim_,
                 opt_cfg,
                 anchor_params,
                 accum_count_,
@@ -374,17 +374,17 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
         return stats;
     }
 
-    const int cap_limit = std::min(in.cand_cap, ws_.max_cands);
-    const bool cand_overflow = (in.total_cands > cap_limit) || (in.cand_cap > ws_.max_cands);
-    const bool batch_overflow = (in.batch > ws_.max_batch);
+    const int cap_limit = std::min(in.cand_cap, ws_->max_cands);
+    const bool cand_overflow = (in.total_cands > cap_limit) || (in.cand_cap > ws_->max_cands);
+    const bool batch_overflow = (in.batch > ws_->max_batch);
     if (cand_overflow || batch_overflow) {
         const int over = cand_overflow ? std::max(1, in.total_cands - cap_limit) : 1;
         stats.cand_overflow_count = static_cast<std::uint32_t>(over);
         if (force_step && accum_count_ > 0) {
             finalize_accumulated_step(
-                trainer_,
+                *trainer_,
                 params,
-                optim_,
+                *optim_,
                 opt_cfg,
                 anchor_params,
                 accum_count_,
@@ -401,15 +401,15 @@ V71MinibatchStepStats V71GraphedMinibatchTrainer::run_microbatch(
     V71BackwardGrads mb_grads = grads;
     mb_grads.zero_grad_first = (accum_count_ == 0);
 
-    trainer_.forward(params, ws_, in, stream);
-    trainer_.backward(params, ws_, optim_, in, mb_grads, stream);
+    trainer_->forward(params, *ws_, in, stream);
+    trainer_->backward(params, *ws_, *optim_, in, mb_grads, stream);
     ++accum_count_;
 
     if (accum_count_ >= target_accum || force_step) {
         finalize_accumulated_step(
-            trainer_,
+            *trainer_,
             params,
-            optim_,
+            *optim_,
             opt_cfg,
             anchor_params,
             accum_count_,

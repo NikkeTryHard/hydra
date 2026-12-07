@@ -11,6 +11,8 @@
 
 #include "cli_common.hpp"
 #include "hydra3/checkpoint.hpp"
+#include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/model.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -20,16 +22,22 @@ namespace hydra3::cli {
 
 namespace {
 
-constexpr auto kTokElems =
+constexpr auto kTokElemsV7 =
     static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
+constexpr auto kTokElemsV71 =
+    static_cast<std::size_t>(v71::kTokenCount) * static_cast<std::size_t>(v71::kTokenWidth);
 constexpr std::size_t kActStride = static_cast<std::size_t>(kActionWidth);
-constexpr std::size_t kMaxCand = static_cast<std::size_t>(kMaxActions);
+constexpr std::size_t kMaxCandV7 = static_cast<std::size_t>(kMaxActions);
+constexpr std::size_t kMaxCandV71 = static_cast<std::size_t>(v71::kNumActionsV71);
+constexpr std::size_t kMaxCandBuf = (kMaxCandV71 > kMaxCandV7) ? kMaxCandV71 : kMaxCandV7;
 constexpr std::uint8_t kUnsetSeat = 255U;
 constexpr std::uint32_t kUnsetSlot = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint64_t kMaxSlot = static_cast<std::uint64_t>(kUnsetSlot) - 1ULL;
 
 struct ServeOptions {
     std::string ckpt_path;
+    std::string assets_dir = "mahcu/assets";
+    v71::PrecisionMode v71_prec = v71::PrecisionMode::Fp32;
     bool use_fp32 = true;
     bool use_fp8 = false;
     int max_batch = 64;
@@ -49,13 +57,22 @@ ServeOptions parse_serve_options(const std::vector<std::string>& args) {
         const std::string_view a = args[i];
         if (a == "--cand" || a == "--model") {
             opt.ckpt_path = std::string(require_arg(args, i, "--cand"));
+        } else if (a == "--assets") {
+            opt.assets_dir = std::string(require_arg(args, i, "--assets"));
         } else if (a == "--precision") {
             const std::string_view p = require_arg(args, i, "--precision");
-            if (p != "fp32" && p != "tf32" && p != "bf16" && p != "fp8") {
+            if (p != "fp32" && p != "tf32" && p != "bf16_sr" && p != "bf16" && p != "fp8") {
                 throw std::invalid_argument("invalid --precision: " + std::string(p));
             }
             opt.use_fp32 = (p == "fp32" || p == "tf32");
             opt.use_fp8 = (p == "fp8");
+            if (p == "tf32") {
+                opt.v71_prec = v71::PrecisionMode::Tf32;
+            } else if (p == "bf16_sr" || p == "bf16") {
+                opt.v71_prec = v71::PrecisionMode::Bf16Sr;
+            } else {
+                opt.v71_prec = v71::PrecisionMode::Fp32;
+            }
         } else if (a == "--max-batch") {
             opt.max_batch = parse_pos_int(require_arg(args, i, "--max-batch"), "--max-batch");
         } else if (a == "--greedy") {
@@ -228,8 +245,11 @@ std::size_t pick_action(const float* lg, std::size_t n, const ServeOptions& o, s
         return best;
     }
     const double inv_t = 1.0 / static_cast<double>(o.temperature);
+    if (n > kMaxCandBuf) {
+        throw std::runtime_error("mjai-serve candidate count exceeds buffer");
+    }
     double sum = 0.0;
-    std::array<double, kMaxCand> p{};
+    std::array<double, kMaxCandBuf> p{};
     for (std::size_t i = 0U; i < n; ++i) {
         p[i] = std::exp((static_cast<double>(lg[i]) - static_cast<double>(mx)) * inv_t);
         sum += p[i];
@@ -267,10 +287,16 @@ void write_line(std::string_view s) {
 
 struct MjaiServer {
     ServeOptions opt;
+    bool is_v71 = false;
+    std::size_t tok_elems = kTokElemsV7;
+    std::size_t max_cand = kMaxCandV7;
     std::unique_ptr<H3MjaiSession, SessionDel> session;
     std::unique_ptr<PolicyParams> params;
-    PolicyForwardWorkspace ws;
-    PolicyRunner runner;
+    std::unique_ptr<PolicyForwardWorkspace> ws;
+    std::unique_ptr<PolicyRunner> runner;
+    std::unique_ptr<v71::V71PolicyParams> v71_params;
+    std::unique_ptr<v71::V71ForwardWorkspace> v71_ws;
+    std::unique_ptr<v71::V71PolicyRunner> v71_runner;
     GpuArena arena;
     float* d_tf = nullptr;
     __nv_bfloat16* d_tb = nullptr;
@@ -306,23 +332,47 @@ struct MjaiServer {
 
 MjaiServer::MjaiServer(ServeOptions o)
     : opt(std::move(o)),
-      session(h3_mjai_session_new()),
-      params(load_checkpoint_v2_new(opt.ckpt_path, nullptr, nullptr)),
-      ws(params->config(), opt.max_batch, opt.max_batch * kMaxActions, opt.use_fp32),
-      runner(32U * 1024U * 1024U, false, opt.use_fp8),
-      h_t16(static_cast<std::size_t>(opt.max_batch) * kTokElems),
-      h_t32(opt.use_fp32 ? h_t16.size() : 0U),
-      h_ds(static_cast<std::size_t>(opt.max_batch) * kMaxCand * kActStride),
+      is_v71(v71::is_v71_checkpoint(opt.ckpt_path)),
+      tok_elems(is_v71 ? kTokElemsV71 : kTokElemsV7),
+      max_cand(is_v71 ? kMaxCandV71 : kMaxCandV7),
+      h_t16(static_cast<std::size_t>(opt.max_batch) * tok_elems),
+      h_t32((is_v71 || opt.use_fp32) ? h_t16.size() : 0U),
+      h_ds(static_cast<std::size_t>(opt.max_batch) * max_cand * kActStride),
       h_of(static_cast<std::size_t>(opt.max_batch)),
       h_lg(h_of.size()),
-      h_lo(h_of.size() * kMaxCand),
+      h_lo(h_of.size() * max_cand),
       h_ai(h_lo.size()),
       rng(opt.seed) {
+    if (is_v71) {
+        if (opt.use_fp8) {
+            throw std::invalid_argument("v7.1 mjai-serve requires fp32, tf32, or bf16_sr");
+        }
+        const char* assets = opt.assets_dir.empty() ? nullptr : opt.assets_dir.c_str();
+        session.reset(h3_mjai_session_new_v71(assets));
+        v71_params = v71::load_v71_checkpoint_new(opt.ckpt_path, opt.v71_prec, nullptr, nullptr);
+        v71_ws = std::make_unique<v71::V71ForwardWorkspace>(
+            v71_params->config(),
+            opt.max_batch,
+            opt.max_batch * v71::kNumActionsV71,
+            opt.v71_prec
+        );
+        v71_runner = std::make_unique<v71::V71PolicyRunner>(32U * 1024U * 1024U, false);
+    } else {
+        session.reset(h3_mjai_session_new());
+        params = load_checkpoint_v2_new(opt.ckpt_path, nullptr, nullptr);
+        ws = std::make_unique<PolicyForwardWorkspace>(
+            params->config(),
+            opt.max_batch,
+            opt.max_batch * kMaxActions,
+            opt.use_fp32
+        );
+        runner = std::make_unique<PolicyRunner>(32U * 1024U * 1024U, false, opt.use_fp8);
+        if (opt.use_fp32) {
+            params->sync_fp32_derived(nullptr);
+        }
+    }
     if (!session) {
         throw std::runtime_error("h3_mjai_session_new returned null");
-    }
-    if (opt.use_fp32) {
-        params->sync_fp32_derived(nullptr);
     }
     ArenaPlanner p;
     const std::size_t ot = p.reserve<float>(h_t16.size(), 256U);
@@ -342,6 +392,7 @@ MjaiServer::MjaiServer(ServeOptions o)
 void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out) {
     H3MjaiSession* sess = session.get();
     const std::size_t n = stv.size();
+    const bool need_f32 = (is_v71 || opt.use_fp32);
     std::size_t rows = 0U;
     for (std::size_t i = 0U; i < n; ++i) {
         const StateReq& st = stv[i];
@@ -352,21 +403,21 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
             reset_slot(st.slot, st.player_id);
         }
         std::uint8_t lc = 0U;
-        auto* tb = h_t16.data() + i * kTokElems;
+        auto* tb = h_t16.data() + i * tok_elems;
         auto* ds = h_ds.data() + rows * kActStride;
-        auto* ai = h_ai.data() + i * kMaxCand;
+        auto* ai = h_ai.data() + i * max_cand;
         const std::string& e = st.ev;
         int rc =
-            h3_mjai_session_encode(sess, st.slot, e.data(), e.size(), tb, ds, kMaxCand, &lc, ai);
-        if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > kMaxCand) {
+            h3_mjai_session_encode(sess, st.slot, e.data(), e.size(), tb, ds, max_cand, &lc, ai);
+        if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > max_cand) {
             throw std::runtime_error(rc != 0 ? h3_bc_last_error() : "invalid legal_count");
         }
         h_of[i] = static_cast<std::uint32_t>(rows);
         h_lg[i] = lc;
         rows += static_cast<std::size_t>(lc);
-        if (opt.use_fp32) {
-            float* tf = h_t32.data() + i * kTokElems;
-            for (std::size_t k = 0U; k < kTokElems; ++k) {
+        if (need_f32) {
+            float* tf = h_t32.data() + i * tok_elems;
+            for (std::size_t k = 0U; k < tok_elems; ++k) {
                 tf[k] = std::bit_cast<float>(static_cast<std::uint32_t>(tb[k]) << 16U);
             }
         }
@@ -377,18 +428,27 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
     h2d(d_ds, h_ds.data(), rows * kActStride);
     h2d(d_of, h_of.data(), n);
     h2d(d_lg, h_lg.data(), n);
-    if (opt.use_fp32) {
-        h2d(d_tf, h_t32.data(), n * kTokElems);
-        runner.forward_ragged_fp32(*params, ws, d_tf, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+    if (is_v71) {
+        h2d(d_tf, h_t32.data(), n * tok_elems);
+        v71_runner->forward(
+            *v71_params,
+            *v71_ws,
+            {d_tf, d_ds, d_of, d_lg, nullptr, bi, ri, ri},
+            {d_lo, nullptr, nullptr, nullptr},
+            s
+        );
+    } else if (opt.use_fp32) {
+        h2d(d_tf, h_t32.data(), n * tok_elems);
+        runner->forward_ragged_fp32(*params, *ws, d_tf, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
     } else {
-        h2d(d_tb, h_t16.data(), n * kTokElems);
-        runner.forward_ragged_bf16(*params, ws, d_tb, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+        h2d(d_tb, h_t16.data(), n * tok_elems);
+        runner->forward_ragged_bf16(*params, *ws, d_tb, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
     }
     cuda_check(cudaMemcpy(h_lo.data(), d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
     std::array<char, 256U> buf{};
     for (std::size_t i = 0U; i < n; ++i) {
         const auto pick = pick_action(h_lo.data() + h_of[i], h_lg[i], opt, rng);
-        const std::uint8_t aid = h_ai[i * kMaxCand + pick];
+        const std::uint8_t aid = h_ai[i * max_cand + pick];
         std::size_t len = 0U;
         if (h3_mjai_session_format_action(sess, stv[i].slot, aid, buf.data(), 256U, &len) != 0) {
             throw std::runtime_error(h3_bc_last_error());
