@@ -25,6 +25,7 @@ V7RL_RC = (
     "BcUpgradeTest.PpoRolloutDiagRichSplitAndDefense:"
     "BcUpgradeTest.ExactAnalyticAnchorKlLossAndGrad"
 )
+V71RL_RC = "-*SelfPlayAndM4PfspRolloutZeroEp0InitKl"
 COMMON = [
     "--target-processes",
     "application-only",
@@ -93,6 +94,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         gt("racecheck", "hydra3_gtest_g4_wave5"),
         gt("racecheck", "hydra3_gtest_g4_wave6"),
         gt("racecheck", "hydra3_gtest_v7_rl", V7RL_RC),
+        gt("racecheck", "hydra3_gtest_v71_rl", V71RL_RC),
         gt("racecheck", "hydra3_gtest_v7_rl_run5"),
     ]
     jobs.extend(
@@ -120,6 +122,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
             "hydra3_gtest_v71_bc_loss",
             "hydra3_gtest_v71_fp32",
             "hydra3_gtest_v71_wire",
+            "hydra3_gtest_v71_rl",
             "hydra3_gtest_ln",
             "hydra3_gtest_v7",
             "hydra3_gtest_scorer_opt",

@@ -142,6 +142,10 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_opt_muon_pion.cu
     cuda/v71/v71_bc_loss.cu
     cuda/v71/v71_bc_eval_gather.cu
+    cuda/v71/v71_rl_adv.cu
+    cuda/v71/v71_rl_loss.cu
+    cuda/v71/v71_rollout.cu
+    cuda/v71/v71_league_rollout.cu
 )
 target_include_directories(hydra3_v71_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_kernels PUBLIC cxx_std_20)
@@ -239,7 +243,9 @@ add_library(hydra3_nn STATIC
     cuda/v71/v71_trainer_loop.cu
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
+    src/v71_grp_markov.cpp
     src/evaluator.cpp
+    src/evaluator_v71.cpp
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_20)
@@ -257,14 +263,17 @@ add_executable(hydra3
     src/bc_eval.cpp
     src/bc_eval_v71.cpp
     src/ppo_league.cpp
+    src/ppo_league_pfsp.cpp
     src/ppo_diag.cpp
     src/ppo_weight_diag.cpp
     src/cli_ppo.cpp
+    src/cli_ppo_v71.cpp
+    src/ppo_v71_step.cpp
     src/cli_bc.cpp
     src/cli_bc_v71.cpp
     src/cli_main.cpp
 )
-target_link_libraries(hydra3 PRIVATE hydra3_nn)
+target_link_libraries(hydra3 PRIVATE hydra3_v71_kernels hydra3_nn)
 target_compile_options(hydra3 PRIVATE ${HYDRA3_CXX_WARNINGS})
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3 PRIVATE HYDRA3_HAS_BC_RUST=1)
@@ -397,6 +406,24 @@ add_test(NAME hydra3_gtest_v71_wire
     COMMAND hydra3_gtest_v71_wire --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_wire PROPERTIES LABELS "gpu;unit;v71;parity" RESOURCE_GROUPS "gpu:1" COST 16)
+
+add_executable(hydra3_gtest_v71_rl
+    tests/gtest_v71_rl.cu
+    src/ppo_league_pfsp.cpp
+)
+target_link_libraries(hydra3_gtest_v71_rl PRIVATE hydra3_v71_kernels hydra3_nn mahcu_cuda GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_rl PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_rl PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_rl PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+add_test(NAME hydra3_gtest_v71_rl
+    COMMAND hydra3_gtest_v71_rl --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_rl PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 18)
 
 add_executable(hydra3_gradcheck_v71 tests/test_gradcheck_v71.cu)
 target_link_libraries(hydra3_gradcheck_v71 PRIVATE hydra3_nn)
@@ -611,6 +638,20 @@ add_test(NAME hydra3_v71_bc_zero_spill
         v71_bc_gather_payload_kernel
 )
 set_tests_properties(hydra3_v71_bc_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_rl_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_rl>
+        v71_semi_mdp_gae_grp_kernel
+        v71_kyoku_crn_loo_shrink_kernel
+        v71_dr_grpo_norm_kernel
+        v71_rl_dapo_cispo_kl_loss_kernel
+        v71_ema_update_vec4_kernel
+        v71_gather_unpack_mb_kernel
+        v71_league_pfsp_scatter_kernel
+        v71_token_pack_64_kernel
+        v71_token_unpack_64_kernel
+)
+set_tests_properties(hydra3_v71_rl_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
 add_test(NAME hydra3_nn_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
@@ -861,6 +902,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v71_bc_loss
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
+        hydra3_gtest_v71_rl
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -895,6 +937,7 @@ add_custom_target(check-all
         hydra3_gtest_v71_bc_loss
         hydra3_gtest_v71_fp32
         hydra3_gtest_v71_wire
+        hydra3_gtest_v71_rl
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4

@@ -8,6 +8,7 @@
 
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
+#include "hydra3/v71/rl.hpp"
 
 int main(int argc, char** argv) {
     try {
@@ -22,9 +23,15 @@ int main(int argc, char** argv) {
             return hydra3::cli::cmd_init(args);
         }
         if (cmd == "eval") {
+            if (hydra3::v71::should_dispatch_v71_eval(args)) {
+                return hydra3::v71::cmd_eval_v71(args);
+            }
             return hydra3::cli::cmd_eval(args);
         }
         if (cmd == "ppo") {
+            if (hydra3::v71::should_dispatch_v71_ppo(args)) {
+                return hydra3::v71::cmd_ppo_v71(args);
+            }
             return hydra3::cli::cmd_ppo(args);
         }
         if (cmd == "bc") {

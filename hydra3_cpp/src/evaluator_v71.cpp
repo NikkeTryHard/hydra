@@ -1,0 +1,480 @@
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "hydra3/arena.hpp"
+#include "hydra3/evaluator.hpp"
+#include "hydra3/seed.hpp"
+#include "hydra3/v71/bc.hpp"
+#include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/rl.hpp"
+#include "mahcu/cuda_batch.hpp"
+#include "mahcu/tables_io.hpp"
+
+namespace hydra3::v71 {
+namespace {
+
+constexpr auto kD2H = cudaMemcpyDeviceToHost;
+constexpr auto kH2D = cudaMemcpyHostToDevice;
+constexpr auto kD2D = cudaMemcpyDeviceToDevice;
+constexpr std::array<unsigned int, 13> kKindBit{8U, 1U, 1U, 2U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U};
+
+void cp(void* d, const void* s, std::size_t n, cudaMemcpyKind k, cudaStream_t st) {
+    if (n > 0U) {
+        cuda_check(cudaMemcpyAsync(d, s, n, k, st), "eval v71 memcpy");
+    }
+}
+
+struct SideCombat {
+    std::uint64_t ron = 0U, tsumo = 0U, houjuu = 0U, rii_opp = 0U, rii_take = 0U;
+    std::uint64_t call_opp = 0U, call_take = 0U, orii_opp = 0U, orii_take = 0U;
+    std::uint64_t tedashi = 0U, tsumogiri = 0U;
+};
+
+struct EvalState {
+    GpuArena arena;
+    mahcu::CompactArchiveViews turn{};
+    kernels::BcV71GatherViews gv{};
+    std::uint32_t* d_idx = nullptr;
+    float* d_logits = nullptr;
+    int max_acts = 0;
+    const V71PolicyParams *cand_p = nullptr, *ref_p = nullptr;
+    V71PolicyRunner* runner = nullptr;
+    V71ForwardWorkspace *ws_cand = nullptr, *ws_ref = nullptr;
+    std::vector<std::uint16_t> h_slot;
+    std::vector<std::uint8_t> h_u8;
+    std::vector<std::uint32_t> h_off, cand_rows, ref_rows;
+    std::vector<std::int8_t> h_desc;
+    std::vector<float> h_logits;
+    std::vector<std::int32_t> h_act;
+    std::size_t g_stride = 0U;
+    std::vector<int> rank_sums;
+    std::vector<std::array<int, 4>> block_placements;
+    std::array<int, 4> seat_totals{}, placements{};
+    std::array<double, 2> score_sum{};
+    std::array<std::uint64_t, 2> busts{};
+    std::array<SideCombat, 2> side{};
+
+    EvalState(int g_cap, int a_cap, cudaStream_t s)
+        : max_acts(a_cap), g_stride(static_cast<std::size_t>(g_cap)) {
+        const auto g = g_stride;
+        const auto a = static_cast<std::size_t>(a_cap);
+        ArenaPlanner p;
+        const std::size_t o_u16 = p.reserve<std::uint16_t>(g * 2497U, 64U);
+        const std::size_t o_i8 = p.reserve<std::int8_t>(a * 32U, 64U);
+        const std::size_t o_u32 = p.reserve<std::uint32_t>(g * 3U + 6U, 64U);
+        const std::size_t o_u8 = p.reserve<std::uint8_t>(g * 4U, 64U);
+        const std::size_t o_f32 = p.reserve<float>(g * 2496U + a, 64U);
+        arena.allocate(p.total_bytes(256U));
+        arena.zero_async(s);
+        auto* u16 = arena.at<std::uint16_t>(o_u16);
+        auto* i8 = arena.at<std::int8_t>(o_i8);
+        auto* u32 = arena.at<std::uint32_t>(o_u32);
+        auto* u8 = arena.at<std::uint8_t>(o_u8);
+        auto* f32 = arena.at<float>(o_f32);
+        turn.tokens = u16;
+        turn.slot = u16 + g * 2496U;
+        turn.desc_i8 = i8;
+        turn.offsets = u32;
+        turn.d_dec_cursor = u32 + g * 3U;
+        turn.d_act_cursor = turn.d_dec_cursor + 1;
+        turn.d_turn_active = turn.d_dec_cursor + 2;
+        turn.legal_count = u8;
+        turn.seat = u8 + g;
+        turn.step_flags = u8 + g * 2U;
+        d_idx = u32 + g;
+        gv.row_idx = d_idx;
+        gv.src_tok = turn.tokens;
+        gv.src_desc = turn.desc_i8;
+        gv.src_off = turn.offsets;
+        gv.src_lc = turn.legal_count;
+        gv.dst_tok_f32 = f32;
+        gv.dst_desc = i8 + a * 16U;
+        gv.dst_off = u32 + g * 2U;
+        gv.dst_lc = u8 + g * 3U;
+        gv.dst_total_cands = turn.d_dec_cursor + 4;
+        gv.dst_overflow_cnt = turn.d_dec_cursor + 5;
+        d_logits = f32 + g * 2496U;
+        h_slot.resize(g);
+        h_u8.resize(g * 3U);
+        h_off.resize(g);
+        h_desc.resize(a * 16U);
+        h_logits.resize(a);
+        h_act.resize(g);
+    }
+};
+
+void record_combat(EvalState& st, std::size_t du, int bk) {
+    const int focal = static_cast<int>(st.h_slot[du]) & 3;
+    const auto seat = static_cast<int>(st.h_u8[du]);
+    const auto lc = static_cast<int>(st.h_u8[st.g_stride + du]);
+    const auto off = static_cast<std::size_t>(st.h_off[du]);
+    const auto cr = (off + static_cast<std::size_t>(bk)) * 16U;
+    const auto ck = static_cast<int>(st.h_desc[cr + 1U]);
+    const auto sr = static_cast<int>(st.h_desc[cr + 2U]);
+    SideCombat& sc = st.side[(seat == focal) ? 0U : 1U];
+    sc.ron += (ck == 9) ? 1U : 0U;
+    sc.tsumo += (ck == 10) ? 1U : 0U;
+    if (ck == 9 && sr >= 0 && sr < 4) {
+        ++st.side[(((seat + sr) & 3) == focal) ? 0U : 1U].houjuu;
+    }
+    if (lc <= 1) {
+        return;
+    }
+    unsigned int lf = 0U;
+    for (int k = 0; k < lc; ++k) {
+        const auto kd = static_cast<int>(st.h_desc[(off + static_cast<std::size_t>(k)) * 16U + 1U]);
+        lf |= (kd >= 0 && kd < 13) ? kKindBit[static_cast<std::size_t>(kd)] : 0U;
+    }
+    sc.tedashi += (ck == 1) ? 1U : 0U;
+    sc.tsumogiri += (ck == 2) ? 1U : 0U;
+    const std::uint64_t tc = (ck >= 4 && ck <= 6) ? 1U : 0U;
+    if ((lf & 12U) == 12U) {
+        ++sc.call_opp;
+        sc.call_take += tc;
+        const bool orii = (st.h_u8[2U * st.g_stride + du] & kStepFlagOppRiichi) != 0U;
+        sc.orii_opp += orii ? 1U : 0U;
+        sc.orii_take += orii ? tc : 0U;
+    }
+    if ((lf & 3U) == 3U) {
+        ++sc.rii_opp;
+        sc.rii_take += (ck == 3) ? 1U : 0U;
+    }
+}
+
+void eval_side(EvalState& st, bool ic, int ac, cudaStream_t s) {
+    const auto& rows = ic ? st.cand_rows : st.ref_rows;
+    if (rows.empty() || ac <= 0) {
+        return;
+    }
+    const int ns = static_cast<int>(rows.size());
+    cp(st.d_idx, rows.data(), rows.size() * 4U, kH2D, s);
+    kernels::launch_v71_bc_gather_minibatch({ns, 2496, st.max_acts}, st.gv, s);
+    const auto& g = st.gv;
+    const V71ForwardInputs fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, ns, ac, ac};
+    const V71ForwardOutputs fo{st.d_logits, nullptr, nullptr, nullptr};
+    st.runner->forward(ic ? *st.cand_p : *st.ref_p, ic ? *st.ws_cand : *st.ws_ref, fi, fo, s);
+    cp(st.h_logits.data(), st.d_logits, static_cast<std::size_t>(ac) * 4U, kD2H, s);
+    cuda_check(cudaStreamSynchronize(s), "eval v71 side sync");
+    std::size_t sub = 0U;
+    for (const std::uint32_t d : rows) {
+        const auto du = static_cast<std::size_t>(d);
+        const int lc = static_cast<int>(st.h_u8[st.g_stride + du]);
+        int bk = 0;
+        float bv = -std::numeric_limits<float>::infinity();
+        for (int k = 0; k < lc; ++k) {
+            const float z = st.h_logits[sub + static_cast<std::size_t>(k)];
+            if (std::isfinite(z) && z > bv) {
+                bv = z;
+                bk = k;
+            }
+        }
+        sub += static_cast<std::size_t>(lc);
+        const auto cr =
+            (static_cast<std::size_t>(st.h_off[du]) + static_cast<std::size_t>(bk)) * 16U;
+        st.h_act[st.h_slot[du]] = static_cast<std::uint8_t>(st.h_desc[cr]);
+        record_combat(st, du, bk);
+    }
+}
+
+void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
+    mahcu::DeviceViews views = batch.device_views();
+    std::array<std::uint32_t, 3> cur{};
+    for (int turn = 0; turn < 4096; ++turn) {
+        cuda_check(cudaMemsetAsync(st.turn.d_dec_cursor, 0, 12U, s), "eval v71 zero cur");
+        batch.encode_packet_v71_async(st.turn, s);
+        cp(cur.data(), st.turn.d_dec_cursor, 12U, kD2H, s);
+        cuda_check(cudaStreamSynchronize(s), "eval v71 cur sync");
+        const int na = static_cast<int>(std::min<std::uint32_t>(cur[0], st.turn.cap_dec));
+        const int nc = static_cast<int>(std::min<std::uint32_t>(cur[1], st.turn.cap_act));
+        if (na <= 0) {
+            break;
+        }
+        const auto nu = static_cast<std::size_t>(na);
+        cp(st.h_slot.data(), st.turn.slot, nu * 2U, kD2H, s);
+        cp(st.h_u8.data(), st.turn.seat, nu, kD2H, s);
+        cp(st.h_u8.data() + st.g_stride, st.turn.legal_count, nu, kD2H, s);
+        cp(st.h_u8.data() + 2U * st.g_stride, st.turn.step_flags, nu, kD2H, s);
+        cp(st.h_off.data(), st.turn.offsets, nu * 4U, kD2H, s);
+        cp(st.h_desc.data(), st.turn.desc_i8, static_cast<std::size_t>(nc) * 16U, kD2H, s);
+        cuda_check(cudaStreamSynchronize(s), "eval v71 meta sync");
+        std::fill_n(st.h_act.begin(), g, 0);
+        st.cand_rows.clear();
+        st.ref_rows.clear();
+        int ca = 0;
+        int ra = 0;
+        for (int d = 0; d < na; ++d) {
+            const auto du = static_cast<std::size_t>(d);
+            const auto lc = static_cast<int>(st.h_u8[st.g_stride + du]);
+            const auto sl = static_cast<int>(st.h_slot[du]);
+            if (lc == 1) {
+                const auto cr = static_cast<std::size_t>(st.h_off[du]) * 16U;
+                st.h_act[st.h_slot[du]] = static_cast<std::uint8_t>(st.h_desc[cr]);
+                record_combat(st, du, 0);
+            } else if (lc > 1) {
+                const bool ic = ((sl & 3) == static_cast<int>(st.h_u8[du]));
+                (ic ? st.cand_rows : st.ref_rows).push_back(static_cast<std::uint32_t>(d));
+                (ic ? ca : ra) += lc;
+            }
+        }
+        eval_side(st, true, ca, s);
+        eval_side(st, false, ra, s);
+        cp(views.ext_actions, st.h_act.data(), static_cast<std::size_t>(g) * 4U, kH2D, s);
+        batch.step_cohort_async(views.ext_actions, s, true);
+    }
+    cuda_check(cudaStreamSynchronize(s), "eval v71 chunk sync");
+}
+
+void finalize_eval(V71EvalResult& out, const EvalState& st, int blocks, std::uint64_t seed) {
+    EvalResult& c = out.core;
+    c.wall_blocks = blocks;
+    c.completed_hanchan = 4 * blocks;
+    const auto db = static_cast<double>(blocks);
+    const auto cg = static_cast<double>(c.completed_hanchan);
+    const double rg = cg * 3.0;
+    for (std::size_t f = 0U; f < 4U; ++f) {
+        c.rank_by_focal_seat[f] = static_cast<double>(st.seat_totals[f]) / db;
+    }
+    const int tr = st.seat_totals[0] + st.seat_totals[1] + st.seat_totals[2] + st.seat_totals[3];
+    c.candidate_mean_rank = static_cast<double>(tr) / cg;
+    c.placements_first_to_fourth = st.placements;
+    populate_phoenix_metrics(c, st.block_placements, seed);
+    c.rank_delta = (4.0 * c.candidate_mean_rank - 10.0) / 3.0;
+    if (blocks >= 2) {
+        const auto [lo, hi] = exact_contrast_ci_95(st.rank_sums);
+        c.has_ci = true;
+        c.ci_low = lo;
+        c.ci_high = hi;
+    }
+    auto rt = [](std::uint64_t n, std::uint64_t d) noexcept {
+        return (d > 0U) ? (static_cast<double>(n) / static_cast<double>(d)) : 0.0;
+    };
+    const SideCombat& s0 = st.side[0];
+    const SideCombat& s1 = st.side[1];
+    c.has_combat = true;
+    c.cand_mean_score = st.score_sum[0] / cg;
+    c.ref_mean_score = st.score_sum[1] / rg;
+    c.cand_bust_rate = static_cast<double>(st.busts[0]) / cg;
+    c.ref_bust_rate = static_cast<double>(st.busts[1]) / rg;
+    c.cand_ron_per_game = static_cast<double>(s0.ron) / cg;
+    c.ref_ron_per_game = static_cast<double>(s1.ron) / rg;
+    c.cand_tsumo_per_game = static_cast<double>(s0.tsumo) / cg;
+    c.ref_tsumo_per_game = static_cast<double>(s1.tsumo) / rg;
+    c.cand_houjuu_per_game = static_cast<double>(s0.houjuu) / cg;
+    c.ref_houjuu_per_game = static_cast<double>(s1.houjuu) / rg;
+    c.cand_riichi_rate = rt(s0.rii_take, s0.rii_opp);
+    c.ref_riichi_rate = rt(s1.rii_take, s1.rii_opp);
+    c.cand_call_rate = rt(s0.call_take, s0.call_opp);
+    c.ref_call_rate = rt(s1.call_take, s1.call_opp);
+    c.cand_tedashi_frac = rt(s0.tedashi, s0.tedashi + s0.tsumogiri);
+    c.ref_tedashi_frac = rt(s1.tedashi, s1.tedashi + s1.tsumogiri);
+    out.cand_win_per_game = c.cand_ron_per_game + c.cand_tsumo_per_game;
+    out.ref_win_per_game = c.ref_ron_per_game + c.ref_tsumo_per_game;
+    out.d_win = out.cand_win_per_game - out.ref_win_per_game;
+    out.d_houjuu = c.cand_houjuu_per_game - c.ref_houjuu_per_game;
+    out.cand_opp_riichi_call_rate = rt(s0.orii_take, s0.orii_opp);
+    out.ref_opp_riichi_call_rate = rt(s1.orii_take, s1.orii_opp);
+}
+
+}  // namespace
+
+V71EvalResult evaluate_v71_paired_gpu(
+    const mahcu::Tables& tables,
+    const V71PolicyParams& candidate,
+    const V71PolicyParams& reference,
+    V71PolicyRunner& runner,
+    int blocks,
+    std::uint64_t seed,
+    PrecisionMode eval_precision,
+    int cohort_blocks,
+    cudaStream_t stream
+) {
+    if (blocks <= 0 || cohort_blocks <= 0) {
+        throw std::invalid_argument("evaluate_v71_paired_gpu requires positive blocks and cohort");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_ptr<V71PolicyParams> cand_cp;
+    std::unique_ptr<V71PolicyParams> ref_cp;
+    auto ensure = [&](const V71PolicyParams& src, std::unique_ptr<V71PolicyParams>& own) {
+        if (src.precision() != eval_precision) {
+            own = std::make_unique<V71PolicyParams>(src.config(), eval_precision);
+            cp(own->f32_base(), src.f32_base(), src.total_numel() * 4U, kD2D, stream);
+            if (eval_precision == PrecisionMode::Bf16Sr) {
+                own->sync_bf16_from_f32(false, 0ULL, 0U, stream);
+            }
+        }
+        return own ? static_cast<const V71PolicyParams*>(own.get()) : &src;
+    };
+    const V71PolicyParams* cand_p = ensure(candidate, cand_cp);
+    const V71PolicyParams* ref_p = (&reference == &candidate) ? cand_p : ensure(reference, ref_cp);
+    const int max_g = std::min(blocks, cohort_blocks) * 4;
+    const int max_a = compute_safe_cand_cap(max_g);
+    EvalState st(max_g, max_a, stream);
+    V71ForwardWorkspace ws_cand(cand_p->config(), max_g, max_a, eval_precision);
+    const bool dif = cand_p->total_numel() != ref_p->total_numel() ||
+        cand_p->config().width != ref_p->config().width;
+    auto ws_ref_own = dif
+        ? std::make_unique<V71ForwardWorkspace>(ref_p->config(), max_g, max_a, eval_precision)
+        : nullptr;
+    if (stream == nullptr) {
+        cuda_check(cudaStreamSynchronize(nullptr), "eval v71 init sync");
+    }
+    st.cand_p = cand_p;
+    st.ref_p = ref_p;
+    st.runner = &runner;
+    st.ws_cand = &ws_cand;
+    st.ws_ref = ws_ref_own ? ws_ref_own.get() : &ws_cand;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    const auto mg = static_cast<std::size_t>(max_g);
+    std::vector<mahcu::u64> h_seeds(mg);
+    std::vector<mahcu::i32> h_sc(mg * 4U);
+    std::vector<mahcu::u8> h_rk(mg * 4U);
+    std::unique_ptr<mahcu::CudaBatch> batch;
+    int batch_g = 0;
+    for (int first = 0; first < blocks; first += cohort_blocks) {
+        const int cb = std::min(cohort_blocks, blocks - first);
+        const int games = cb * 4;
+        st.turn.cap_dec = static_cast<std::uint32_t>(games);
+        st.turn.cap_act = static_cast<std::uint32_t>(compute_safe_cand_cap(games));
+        for (int i = 0; i < cb; ++i) {
+            const auto bi = static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(i);
+            const auto w = derive_seed(seed, "v71/eval/wall", bi);
+            std::fill_n(&h_seeds[static_cast<std::size_t>(i) * 4U], 4, w);
+        }
+        if (batch == nullptr || batch_g != games) {
+            batch = std::make_unique<mahcu::CudaBatch>(tables, ecfg, games, seed);
+            batch_g = games;
+        }
+        batch->reset_with_host_seeds(h_seeds.data());
+        cudaStream_t rs =
+            (stream != nullptr) ? stream : static_cast<cudaStream_t>(batch->device_views().stream);
+        run_chunk(st, *batch, games, rs);
+        batch->download_outcomes(h_sc.data(), h_rk.data());
+        for (int i = 0; i < cb; ++i) {
+            int rsum = 0;
+            std::array<int, 4> bp{};
+            for (std::size_t f = 0U; f < 4U; ++f) {
+                const auto b4 = (static_cast<std::size_t>(i) * 4U + f) * 4U;
+                const int r = static_cast<int>(h_rk[b4 + f]);
+                rsum += r;
+                st.seat_totals[f] += r;
+                if (r >= 1 && r <= 4) {
+                    ++st.placements[static_cast<std::size_t>(r - 1)];
+                    ++bp[static_cast<std::size_t>(r - 1)];
+                }
+                for (std::size_t s = 0U; s < 4U; ++s) {
+                    const mahcu::i32 pts = h_sc[b4 + s];
+                    st.score_sum[(s == f) ? 0U : 1U] += static_cast<double>(pts);
+                    st.busts[(s == f) ? 0U : 1U] += (pts < 0) ? 1ULL : 0ULL;
+                }
+            }
+            st.rank_sums.push_back(rsum);
+            st.block_placements.push_back(bp);
+        }
+    }
+    V71EvalResult out{};
+    finalize_eval(out, st, blocks, seed);
+    const auto dt = std::chrono::steady_clock::now() - t0;
+    out.core.elapsed_ms = std::chrono::duration<double, std::milli>(dt).count();
+    return out;
+}
+
+bool should_dispatch_v71_eval(const std::vector<std::string>& args) {
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--v71" || a == "--arch=v7.1" ||
+            (a == "--arch" && i + 1U < args.size() && args[i + 1U] == "v7.1") ||
+            (!a.starts_with('-') && is_v71_checkpoint(a))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int cmd_eval_v71(const std::vector<std::string>& args) {
+    struct Opts {
+        std::filesystem::path cp, rp;
+        std::string td = "mahcu/assets";
+        PrecisionMode pr = PrecisionMode::Fp32;
+        int bl = 4, cb = 64;
+        std::uint64_t sd = 1ULL;
+    } o{};
+
+    auto ps = [&](std::size_t& i, std::string_view f) -> std::string_view {
+        return (i + 1U < args.size()) ? std::string_view(args[++i])
+                                      : throw std::invalid_argument("missing " + std::string(f));
+    };
+    auto pu = [&](std::size_t& i, std::string_view f) {
+        const std::string_view s = ps(i, f);
+        std::uint64_t v = 0ULL;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        return (!s.empty() && ec == std::errc{} && p == s.data() + s.size())
+            ? v
+            : throw std::invalid_argument("bad uint: " + std::string(f));
+    };
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--v71" || a == "--arch=v7.1" || (a == "--arch" && ps(i, a) == "v7.1")) {
+            continue;
+        }
+        if (a == "--candidate" || a == "--a" || a == "--ckpt" || a == "--reference" || a == "--b") {
+            ((a == "--reference" || a == "--b") ? o.rp : o.cp) = ps(i, a);
+        } else if (a == "--blocks" || a == "--cohort") {
+            (a == "--blocks" ? o.bl : o.cb) = static_cast<int>(pu(i, a));
+        } else if (a == "--seed") {
+            o.sd = pu(i, a);
+        } else if (a == "--precision") {
+            const std::string_view p = ps(i, a);
+            o.pr = (p == "fp32")                  ? PrecisionMode::Fp32
+                : (p == "tf32")                   ? PrecisionMode::Tf32
+                : (p == "bf16_sr" || p == "bf16") ? PrecisionMode::Bf16Sr
+                                                  : throw std::invalid_argument("bad --precision");
+        } else if (a == "--tables") {
+            o.td = std::string(ps(i, a));
+        } else if (!a.starts_with('-') && (o.cp.empty() || o.rp.empty())) {
+            (o.cp.empty() ? o.cp : o.rp) = a;
+        } else {
+            throw std::invalid_argument("invalid v7.1 eval argument: " + std::string(a));
+        }
+    }
+    if (o.cp.empty() || o.rp.empty()) {
+        throw std::invalid_argument("v7.1 eval requires --candidate and --reference checkpoints");
+    }
+    mahcu::TableSet tables{};
+    if (std::string err; !mahcu::load_tables(o.td, tables, err)) {
+        throw std::runtime_error("failed to load MahCu tables from " + o.td + ": " + err);
+    }
+    auto cand = load_v71_checkpoint_new(o.cp, o.pr);
+    auto ref = load_v71_checkpoint_new(o.rp, o.pr);
+    V71PolicyRunner runner;
+    const auto ev =
+        evaluate_v71_paired_gpu(tables.view, *cand, *ref, runner, o.bl, o.sd, o.pr, o.cb);
+    const EvalResult& r = ev.core;
+    std::print(R"({{"event":"eval_v71","arch":"v7.1","precision":"{}")", precision_mode_name(o.pr));
+    std::print(R"(,"wall_blocks":{},"completed_hanchan":{})", r.wall_blocks, r.completed_hanchan);
+    std::print(R"(,"mean_rank":{:.6f},"rank_delta":{:.6f})", r.candidate_mean_rank, r.rank_delta);
+    std::print(R"(,"ci_low":{:.6f},"ci_high":{:.6f})", r.ci_low, r.ci_high);
+    std::print(R"(,"d_star":{:.6f},"delta_pt_10d":{:.6f})", r.d_star_phoenix, r.delta_pt_10d);
+    std::print(R"(,"d_win":{:.6f},"d_houjuu":{:.6f})", ev.d_win, ev.d_houjuu);
+    std::print(R"(,"riichi_rate":{:.6f},"call_rate":{:.6f})", r.cand_riichi_rate, r.cand_call_rate);
+    std::println(R"(,"elapsed_ms":{:.2f}}})", r.elapsed_ms);
+    (void)std::fflush(stdout);
+    return 0;
+}
+}  // namespace hydra3::v71

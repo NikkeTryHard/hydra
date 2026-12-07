@@ -1,0 +1,550 @@
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <numbers>
+#include <numeric>
+#include <type_traits>
+
+#include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/rl.hpp"
+#include "mahcu/tables_io.hpp"
+
+#ifndef HYDRA3_TEST_ASSETS_DIR
+#define HYDRA3_TEST_ASSETS_DIR "mahcu/assets"
+#endif
+
+namespace {
+
+using hydra3::cuda_check;
+using hydra3::GpuArena;
+using namespace hydra3::v71;
+using namespace hydra3::v71::kernels;
+namespace fs = std::filesystem;
+using Arch = V71SemiMdpArchive;
+using i8 = std::int8_t;
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using Vf = std::vector<float>;
+using Vd = std::vector<double>;
+using Vu8 = std::vector<u8>;
+constexpr auto kFp32 = PrecisionMode::Fp32;
+constexpr std::nullptr_t N = nullptr;
+
+template <typename T>
+std::size_t sz(T n) noexcept {
+    return static_cast<std::size_t>(n);
+}
+
+float F(double x) noexcept {
+    return static_cast<float>(x);
+}
+
+bool near(double a, double b, double t = 1e-5) noexcept {
+    return std::fabs(a - b) < t;
+}
+
+template <typename T>
+void h2d(T* d, const std::type_identity_t<std::vector<T>>& s) {
+    cuda_check(cudaMemcpy(d, s.data(), s.size() * sizeof(T), cudaMemcpyHostToDevice), "h2d");
+}
+
+template <typename T>
+std::vector<T> d2h(const T* s, std::size_t n) {
+    cuda_check(cudaDeviceSynchronize(), "v71_rl sync");
+    std::vector<T> o(n);
+    cuda_check(cudaMemcpy(o.data(), s, n * sizeof(T), cudaMemcpyDeviceToHost), "d2h");
+    return o;
+}
+
+GpuArena dev_f(const Vf& h) {
+    GpuArena b(h.size() * 4U);
+    h2d(b.at<float>(0U), h);
+    return b;
+}
+
+Arch loss_arch(const Vu8& lc, const Vu8& ch, const Vf& olp, const Vf& aw) {
+    std::vector<u32> off(lc.size());
+    std::exclusive_scan(lc.begin(), lc.end(), off.begin(), 0U);
+    Arch a(static_cast<u32>(lc.size()), std::accumulate(lc.begin(), lc.end(), 0U), 1);
+    h2d(a.offsets, off);
+    h2d(a.legal_count, lc);
+    h2d(a.chosen_idx, ch);
+    h2d(a.old_logp, olp);
+    h2d(a.actor_weight, aw);
+    return a;
+}
+
+template <typename T>
+double softmax_ref(const T* z, int n, Vd& p) {
+    p.resize(sz(n));
+    const auto mx = static_cast<double>(*std::max_element(z, z + n));
+    double se = 0.0;
+    for (int k = 0; k < n; ++k) {
+        se += (p[sz(k)] = std::exp(static_cast<double>(z[k]) - mx));
+    }
+    for (double& x : p) {
+        x /= se;
+    }
+    return mx + std::log(se);
+}
+
+double util_t(const float* p4, float lam) noexcept {
+    return 90.0 * double{p4[0]} + 45.0 * double{p4[1]} - 15.0 * double{lam} * double{p4[3]};
+}
+
+struct RmDir {
+    fs::path p;
+
+    ~RmDir() {
+        std::error_code e;
+        fs::remove_all(p, e);
+    }
+};
+
+V71RlAdvViews adv_vw(const Arch& a, bool kg = false) noexcept {
+    const std::int32_t *h = a.traj_head, *p = a.prev_dec;
+    const u8 *l = a.legal_count, *r = a.round_id, *f = a.step_flags, *s = a.seat, *k = a.d_ranks4;
+    const float *ov = a.old_value4, *kp = kg ? a.kyoku_term_p4 : N;
+    float *v = a.adv, *t = a.ret_v4, *w = a.actor_weight, *c = a.critic_weight, *g = a.d_sigma_sp;
+    return {h, p, l, r, f, N, s, ov, kp, k, v, t, w, c, g};
+}
+
+std::pair<Vf, Vf> run_loss(const V71RlLossConfig& c, const Arch& a, const float* z, int f = 0) {
+    GpuArena dl = dev_f(Vf(sz(c.cand_cap), -99.0F)), m(sz(kRlLossMetricCount) * 4U);
+    const u32* o = a.offsets;
+    const u8 *l = a.legal_count, *ch = a.chosen_idx, *w = a.is_win_choice, *k = a.ent_category;
+    const float *ol = a.old_logp, *av = a.adv, *aw = a.actor_weight;
+    const float *ap = (f & 1) ? a.anchor_cand_logp : N, *ep = (f & 2) ? a.ema_cand_logp : N;
+    auto *dp = dl.at<float>(0U), *mp = m.at<float>(0U);
+    V71RlLossViews v{z, o, l, ch, w, k, ol, av, aw, ap, ep, N, N, N, dp, N, mp};
+    launch_v71_rl_dapo_cispo_kl_loss(c, v);
+    return {d2h(dp, sz(c.cand_cap)), d2h(mp, sz(kRlLossMetricCount))};
+}
+
+void run_gather(const Arch& s, const Arch& d, const u32* ix, float* dt, V71MbGatherConfig c) {
+    const u8 *sp = s.packed_tokens, *sl = s.legal_count, *sc = s.chosen_idx, *sw = s.is_win_choice;
+    const i8* sd = s.desc_i8;
+    const u32* so = s.offsets;
+    const float *ol = s.old_logp, *av = s.adv, *aw = s.actor_weight, *an = s.anchor_cand_logp;
+    float *o2 = d.old_logp, *a2 = d.adv, *w2 = d.actor_weight, *n2 = d.anchor_cand_logp;
+    u32 *df = d.offsets, *tc = d.d_cursors, *ov = d.d_cursors + 1;
+    u8 *dl = d.legal_count, *dc = d.chosen_idx, *dw = d.is_win_choice;
+    i8* dd = d.desc_i8;
+    V71MbGatherViews g{ix, sp, sd, so, sl, sc, sw, N,  ol, av, aw, N,  N, an, N, N, N, N,  N, dt,
+                       dd, df, dl, dc, dw, N,  o2, a2, w2, N,  N,  n2, N, N,  N, N, N, tc, ov};
+    launch_v71_gather_unpack_mb(c, g);
+}
+
+TEST(V71RlTest, SemiMdpLc1SkipAndGaeContraction) {
+    const Vf ov{0.4F, 0.3F, 0.2F, 0.1F, 0,    0,     0,     1,    0.2F, 0.45F, 0.25F, 0.1F, 1, 0,
+                0,    0,    0,    0,    0,    1,     0.1F,  0.2F, 0.3F, 0.4F,  1,     0,    0, 0,
+                0.4F, 0.3F, 0.2F, 0.1F, 0.2F, 0.45F, 0.25F, 0.1F, 0.1F, 0.2F,  0.3F,  0.4F};
+    const Vu8 lc{4, 1, 3, 1, 1, 5, 1, 4, 3, 5};
+    Arch a(10U, 64U, 2);
+    h2d(a.traj_head, {6, -1, -1, -1, 9, -1, -1, -1});
+    h2d(a.prev_dec, {-1, 0, 1, 2, 3, 4, 5, -1, 7, 8});
+    h2d(a.legal_count, lc);
+    h2d(a.d_ranks4, {1, 2, 3, 4, 1, 2, 3, 4});
+    h2d(a.old_value4, ov);
+    launch_v71_semi_mdp_gae_grp({2, 10, 1, 0.9F, 0.8F, 12.0F, 0.0F, 1e-4F}, adv_vw(a));
+    const Vf adv = d2h(a.adv, 10U), aw = d2h(a.actor_weight, 10U), ret = d2h(a.ret_v4, 40U);
+    for (int d = 0; d < 10; ++d) {
+        EXPECT_TRUE(lc[sz(d)] == 1U ? (aw[sz(d)] == 0 && adv[sz(d)] == 0) : (aw[sz(d)] > 0));
+    }
+    EXPECT_TRUE(near(adv[0], adv[7]) && near(adv[2], adv[8]) && near(adv[5], adv[9]));
+    const double u0 = util_t(ov.data(), 12), u1 = util_t(&ov[8], 12), u2 = util_t(&ov[20], 12);
+    const double a2 = 0.9 * 90.0 - u2, a1 = (0.9 * u2 - u1) + 0.72 * a2;
+    EXPECT_TRUE(near(ret[20], 1) && near(adv[5], a2, 1e-4) && near(adv[2], a1, 1e-4));
+    EXPECT_TRUE(near(adv[0], 0.9 * u1 - u0 + 0.72 * a1, 1e-4));
+}
+
+TEST(V71RlTest, KyokuTruncatedGrpAndH3Grp1Loader) {
+    const Vf ov{0.35F, 0.30F, 0.20F, 0.15F, 0.25F, 0.35F, 0.25F, 0.15F, 0.50F, 0.25F, 0.15F,
+                0.10F, 0.70F, 0.15F, 0.10F, 0.05F, 0.35F, 0.30F, 0.20F, 0.15F, 0.25F, 0.35F,
+                0.25F, 0.15F, 0.05F, 0.10F, 0.15F, 0.70F, 0.02F, 0.08F, 0.10F, 0.80F};
+    const Vf kg{0.1F, 0.2F, 0.3F, 0.4F, 0.1F, 0.2F, 0.3F, 0.4F, 1, 0, 0, 0, 1, 0, 0, 0,
+                0.1F, 0.2F, 0.3F, 0.4F, 0.1F, 0.2F, 0.3F, 0.4F, 1, 0, 0, 0, 1, 0, 0, 0};
+    Arch a(8U, 64U, 2);
+    h2d(a.traj_head, {3, -1, -1, -1, 7, -1, -1, -1});
+    h2d(a.prev_dec, {-1, 0, 1, 2, -1, 4, 5, 6});
+    h2d(a.legal_count, Vu8(8U, 4U));
+    h2d(a.round_id, {0, 0, 1, 1, 0, 0, 1, 1});
+    h2d(a.d_ranks4, {1, 2, 3, 4, 1, 2, 3, 4});
+    h2d(a.old_value4, ov);
+    h2d(a.kyoku_term_p4, kg);
+    launch_v71_semi_mdp_gae_grp({2, 8, 1, 0.9F, 0.85F, 12.0F, 0.6F, 1e-4F}, adv_vw(a, true));
+    const Vf adv = d2h(a.adv, 8U), ret = d2h(a.ret_v4, 32U);
+    const float pb[4] = {0.46F, 0.12F, 0.18F, 0.24F};
+    for (int c = 0; c < 4; ++c) {
+        EXPECT_TRUE(near(ret[sz(c)], pb[c]) && near(ret[sz(4 + c)], pb[c]));
+    }
+    const double u4 = util_t(&ov[4], 12), r1 = 0.9 * util_t(pb, 12) - u4;
+    EXPECT_TRUE(near(adv[0], adv[4], 1e-6) && near(adv[1], adv[5], 1e-6) && near(adv[1], r1, 1e-4));
+    EXPECT_TRUE(near(adv[0], 0.9 * u4 - util_t(ov.data(), 12) + 0.765 * r1, 1e-4));
+    EXPECT_TRUE(near(V71GrpMarkovTable::placement_utility({0.3F, 0.25F, 0.25F, 0.2F}, 12), 2.25));
+    RmDir td{fs::temp_directory_path() / ("h3_v71_grp_" + std::to_string(::getpid()))};
+    fs::create_directories(td.p);
+    const u32 hdr[4] = {u32{kGrpInputDim}, 4U, 2U, u32{kGrpPermCount}};
+    Vf w(396U, 0.05F);
+    w[372U] = 0.75F;
+    std::ofstream(td.p / "s.bin", std::ios::binary)
+        .write("H3GRP1\0\0", 8)
+        .write(reinterpret_cast<const char*>(hdr), 16)
+        .write(reinterpret_cast<const char*>(w.data()), 396 * 4);
+    std::ofstream(td.p / "b.bin", std::ios::binary).write("BADMAG\0\00123456789abcdef", 24);
+    V71GrpMarkovTable bt, tbl;
+    EXPECT_THROW(bt.load_h3grp1(td.p / "b.bin"), std::exception);
+    tbl.load_h3grp1(td.p / "s.bin");
+    const V71KyokuState st{4U, 0U, 0U, {35000, 25000, 22000, 18000}};
+    auto chk = [&](const V71GrpMarkovTable& t) {
+        const auto pm = t.predict_perms_seq({st});
+        EXPECT_TRUE(t.has_offline_model() && near(std::accumulate(pm.begin(), pm.end(), 0.0), 1));
+        for (const auto& r : t.predict_marginals(st)) {
+            EXPECT_TRUE(near(double{r[0]} + r[1] + r[2] + r[3], 1.0));
+        }
+    };
+    chk(tbl);
+    tbl.record_transitions(std::vector<V71KyokuTransition>(200U, {st, {0U, 1U, 2U, 3U}}));
+    tbl.refresh_online_table(16.0F);
+    const auto p0 = tbl.seat_placement_probs(st, 0);
+    const double sp0 = double{p0[0]} + p0[1] + p0[2] + p0[3];
+    EXPECT_TRUE(tbl.online_sample_count() == 800U && p0[0] > 0.70F && near(sp0, 1.0));
+    if (const fs::path rp("/home/cachybtw/tmp/v71/ckpts/grp_eb/grp_v71.bin"); fs::exists(rp)) {
+        bt.load_h3grp1(rp);
+        chk(bt);
+    }
+}
+
+TEST(V71RlTest, PerKyokuCrnLooOptimalShrinkageZeroBias) {
+    constexpr int kG = 8, kD = 128;
+    const float ws[2][4] = {{4.0F, -4.0F, 3.0F, -3.0F}, {-5.0F, 5.0F, -2.5F, 2.5F}};
+    const float eps[4] = {-0.30F, -0.10F, 0.10F, 0.30F};
+    std::vector<std::int32_t> hd(32U, -1), pr(sz(kD), -1);
+    Vu8 rd(sz(kD));
+    Vf a0(sz(kD));
+    for (int i = 0; i < kD; ++i) {
+        const int g = i / 16, s = (i / 4) & 3, r = i & 3;
+        rd[sz(i)] = static_cast<u8>(r);
+        pr[sz(i)] = (r == 0) ? -1 : (i - 1);
+        a0[sz(i)] = ws[g / 4][r] + eps[((s & 1) != 0) ? (3 - (g % 4)) : (g % 4)];
+        hd[sz(g * 4 + s)] = (r == 3) ? i : hd[sz(g * 4 + s)];
+    }
+    Arch a(static_cast<u32>(kD), 64U, kG);
+    h2d(a.traj_head, hd);
+    h2d(a.prev_dec, pr);
+    h2d(a.legal_count, Vu8(sz(kD), 4U));
+    h2d(a.round_id, rd);
+    h2d(a.adv, a0);
+    h2d(a.actor_weight, Vf(sz(kD), 1.0F));
+    launch_v71_kyoku_crn_loo_shrink({kG, kD, 4, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F}, adv_vw(a));
+    const Vf a1 = d2h(a.adv, sz(kD));
+    for (int g = 0; g < 2; ++g) {
+        const auto b0 = a0.cbegin() + g * 64, b1 = a1.cbegin() + g * 64;
+        const double m0 = std::accumulate(b0, b0 + 64, 0.0) / 64.0;
+        const double m1 = std::accumulate(b1, b1 + 64, 0.0) / 64.0;
+        const double q0 = std::inner_product(b0, b0 + 64, b0, 0.0) / 64.0;
+        const double q1 = std::inner_product(b1, b1 + 64, b1, 0.0) / 64.0;
+        EXPECT_TRUE(near(m0, 0, 1e-6) && near(m1, 0, 1e-5) && q1 - m1 * m1 < 0.25 * (q0 - m0 * m0));
+    }
+}
+
+TEST(V71RlTest, DrGrpoSigmaSpInvarianceZeroMeanShift) {
+    auto run = [](Vf adv, const Vf& lg) {
+        const int n = 7 + static_cast<int>(lg.size());
+        Arch a(static_cast<u32>(n), 64U, 1);
+        Vu8 lc{4, 4, 4, 4, 4, 4, 1}, fl(7U, 0U);
+        Vf aw{1, 1, 1, 1, 1, 1, 0};
+        lc.resize(sz(n), 4U);
+        fl.resize(sz(n), kStepFlagIsLeague);
+        aw.resize(sz(n), 1.0F);
+        adv.insert(adv.end(), lg.begin(), lg.end());
+        h2d(a.legal_count, lc);
+        h2d(a.step_flags, fl);
+        h2d(a.adv, adv);
+        h2d(a.actor_weight, aw);
+        launch_v71_dr_grpo_norm({1, n, 1, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F}, adv_vw(a));
+        return d2h(a.adv, sz(n));
+    };
+    const Vf sp{2, 3, 4, 5, 6, -1}, lg1{1.5F, -2.5F, 3.5F, -0.5F}, lg2{100, -200, 300, -400, 500};
+    const Vf o1 = run({2, 3, 4, 5, 6, -1, 0}, lg1), o2 = run({2, 3, 4, 5, 6, -1, 50}, lg2);
+    const double inv_s = 1.0 / std::sqrt(91.0 / 6.0);
+    EXPECT_TRUE(o1[6] == 0.0F && o2[6] == 0.0F);
+    auto chk = [&](const Vf& o, std::size_t off, const Vf& ref) {
+        for (std::size_t i = 0U; i < ref.size(); ++i) {
+            const float x = o[off + i], r = ref[i];
+            EXPECT_TRUE(x * r > 0 && near(x / r, inv_s) && (off > 0 || near(x, o2[i], 1e-6)));
+        }
+    };
+    chk(o1, 0U, sp);
+    chk(o1, 7U, lg1);
+    chk(o2, 7U, lg2);
+}
+
+TEST(V71RlTest, DualAnchorEmaBcReverseKlGradcheck) {
+    const Vu8 lc{1, 4, 5, 6}, ch{0, 2, 1, 3};
+    Vf z(16U), lbc(16U), lem(16U);
+    Vd zd(16U), tmp;
+    for (int i = 0; i < 16; ++i) {
+        const auto t = static_cast<float>(i + 1);
+        zd[sz(i)] = z[sz(i)] = 0.85F * std::sin(0.61F * t);
+        lbc[sz(i)] = 0.75F * std::cos(0.47F * (t + 1.0F));
+        lem[sz(i)] = 0.65F * std::sin(0.83F * (t + 2.0F));
+    }
+    for (int b = 0, o = 0; b < 4; o += lc[sz(b)], ++b) {
+        const int n = lc[sz(b)];
+        const double lb = softmax_ref(&lbc[sz(o)], n, tmp), le = softmax_ref(&lem[sz(o)], n, tmp);
+        for (int k = 0; k < n; ++k) {
+            lbc[sz(o + k)] = F(double{lbc[sz(o + k)]} - lb);
+            lem[sz(o + k)] = F(double{lem[sz(o + k)]} - le);
+        }
+    }
+    Arch a = loss_arch(lc, ch, Vf(4U, 0.0F), {0, 1, 1, 1});
+    h2d(a.anchor_cand_logp, lbc);
+    h2d(a.ema_cand_logp, lem);
+    const V71RlLossConfig cfg{4, 16, 0.2F, 0.28F, false, 0.35F, 0.25F, 0, 0, 0, 0, 0, false};
+    const auto [dl, met] = run_loss(cfg, a, dev_f(z).at<float>(0U), 3);
+    EXPECT_TRUE(dl[0] == 0.0F && met[kRlMetExactAnchorKl] > 0.0F && met[kRlMetExactEmaKl] > 0.0F);
+    auto eval = [&](int idx, double v) {
+        zd[sz(idx)] = v;
+        double tot = 0.0;
+        for (int b = 1, o = 1; b < 4; o += lc[sz(b)], ++b) {
+            const double lse = softmax_ref(&zd[sz(o)], lc[sz(b)], tmp);
+            for (int k = 0; k < static_cast<int>(lc[sz(b)]); ++k) {
+                const double lp = zd[sz(o + k)] - lse;
+                tot += tmp[sz(k)] * (0.35 * (lp - lbc[sz(o + k)]) + 0.25 * (lp - lem[sz(o + k)]));
+            }
+        }
+        return tot / 3.0;
+    };
+    double ma = 0.0, mr = 0.0;
+    for (int i = 1; i < 16; ++i) {
+        const double o = zd[sz(i)], fd = (eval(i, o + 1e-3) - eval(i, o - 1e-3)) / 2e-3;
+        zd[sz(i)] = o;
+        ma = std::max(ma, std::fabs(double{dl[sz(i)]} - fd));
+        mr = std::max(mr, std::fabs(fd));
+    }
+    EXPECT_TRUE(ma < 1e-4 && ma / std::max(mr, 1e-12) < 1e-3);
+}
+
+TEST(V71RlTest, DapoClipHigherAndCispoGradients) {
+    const Vf z3{-0.7F, 0.5F, 0.9F, -0.2F, -0.7F, 0.5F, 0.9F, -0.2F, -0.7F, 0.5F, 0.9F, -0.2F};
+    const Vf adv3{1.2F, 1.5F, -1.4F};
+    Vd p;
+    const double lpc = double{z3[2]} - softmax_ref(z3.data(), 4, p);
+    const Vf ol1{F(lpc - std::log(1.25)), F(lpc - std::log(1.32)), F(lpc - std::log(0.75))};
+    Arch a = loss_arch({4, 4, 4}, {2, 2, 2}, ol1, {1, 1, 1});
+    h2d(a.adv, adv3);
+    GpuArena dz = dev_f(z3);
+    V71RlLossConfig cfg{3, 12, 0.20F, 0.28F, false, 0, 0, 0, 0, 0, 0, 0, false};
+    const auto [dl, m] = run_loss(cfg, a, dz.at<float>(0U));
+    for (int k = 0; k < 4; ++k) {
+        const double d = 0.5 * (p[sz(k)] - (k == 2));
+        EXPECT_TRUE(near(dl[sz(k)], d) && dl[sz(4 + k)] == 0.0F && dl[sz(8 + k)] == 0.0F);
+    }
+    EXPECT_TRUE(std::fabs(dl[2]) > 0.1F && m[kRlMetClipHiFrac] == 1 && m[kRlMetClipLoFrac] == 1);
+    cfg.use_cispo = true;
+    h2d(a.old_logp, {F(lpc - std::log(1.25)), F(lpc - std::log(1.60)), F(lpc - std::log(0.55))});
+    const auto [dlc, mc] = run_loss(cfg, a, dz.at<float>(0U));
+    const double cr[3] = {1.25, 1.28, 0.80};
+    for (int i = 0; i < 12; ++i) {
+        const int b = i / 4, k = i & 3;
+        EXPECT_TRUE(near(dlc[sz(i)], (1.0 / 3.0) * cr[b] * adv3[sz(b)] * (p[sz(k)] - (k == 2))));
+    }
+    EXPECT_TRUE(std::fabs(dlc[6]) > 0.1F && mc[kRlMetActorRows] == 3.0F);
+}
+
+TEST(V71RlTest, WinMaskedPerCategoryEntropy) {
+    const Vf zr{-0.8F, 0.4F, 1.3F, -0.2F};
+    Vd p;
+    double H = 0.0, lse = softmax_ref(zr.data(), 4, p);
+    Vf z4(16U);
+    for (int i = 0; i < 16; ++i) {
+        z4[sz(i)] = zr[sz(i & 3)];
+        H -= (i < 4) ? (p[sz(i)] * (double{zr[sz(i)]} - lse)) : 0.0;
+    }
+    Arch a = loss_arch({4, 4, 4, 4}, {0, 0, 0, 0}, Vf(4U, F(zr[0] - lse)), {1, 1, 1, 1});
+    h2d(a.is_win_choice, {0, 0, 0, 1});
+    h2d(a.ent_category, {kEntCatDiscard, kEntCatCall, kEntCatRiichi, kEntCatDiscard});
+    const V71RlLossConfig cfg{4, 16, 0.2F, 0.28F, false, 0, 0, 0.1F, 0.2F, 0.3F, 0, 0, false};
+    const auto [dl, m] = run_loss(cfg, a, dev_f(z4).at<float>(0U));
+    const double coef[3] = {0.1, 0.2, 0.3};
+    for (int i = 0; i < 12; ++i) {
+        const int b = i / 4, k = i & 3;
+        EXPECT_TRUE(near(dl[sz(i)], 0.25 * coef[b] * p[sz(k)] * (double{zr[sz(k)]} - lse + H)));
+    }
+    EXPECT_TRUE(dl[12] == 0.0F && dl[13] == 0.0F && dl[14] == 0.0F && dl[15] == 0.0F);
+    EXPECT_TRUE(near(dl[6] / dl[2], 2.0, 1e-4) && near(dl[10] / dl[2], 3.0, 1e-4));
+    EXPECT_TRUE(m[kRlMetWinChoiceCnt] == 1 && m[kRlMetEntDiscCnt] == 2 && m[kRlMetEntCallCnt] == 1);
+    EXPECT_EQ(m[kRlMetEntRiiCnt], 1.0F);
+}
+
+TEST(V71RlTest, SelfPlayAndM4PfspRolloutZeroEp0InitKl) {
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+    const V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
+    V71PolicyParams actor(cfg, kFp32), opp(cfg, kFp32);
+    actor.init_seeded(0x7108ULL);
+    V71PolicyRunner runner(8U << 20U, false);
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = ecfg.crn_round_wall_key = true;
+    mahcu::CudaBatch sp_batch(ts.view, ecfg, 4, 0x71A0ULL);
+    Arch arch(16384U, 16384U * 20U, 20);
+    V71RolloutCollector sp_col(cfg, 4, kFp32);
+    const std::uint64_t seeds[4] = {0x101ULL, 0x102ULL, 0x103ULL, 0x104ULL};
+    const auto sp = sp_col.collect_self_play(sp_batch, actor, runner, arch, seeds, 0x2026ULL, 1.0F);
+    ASSERT_TRUE(sp.decisions > 0U && sp.cand_overflows == 0U && sp.games_completed == 4);
+    sp_col.compute_ref_cand_logp(actor, runner, arch, sp.decisions, arch.anchor_cand_logp);
+    const int n_sp = static_cast<int>(sp.decisions), mb = std::min(64, n_sp);
+    const int cap = compute_safe_cand_cap(mb);
+    launch_v71_semi_mdp_gae_grp({4, n_sp, 1, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F}, adv_vw(arch));
+    std::vector<u32> idx(sz(mb));
+    std::ranges::iota(idx, 0U);
+    GpuArena idx_b(sz(mb) * 4U), tok(sz(mb * kTokenCount * kTokenWidth) * 4U);
+    h2d(idx_b.at<u32>(0U), idx);
+    Arch md(static_cast<u32>(mb), static_cast<u32>(cap), 1);
+    run_gather(arch, md, idx_b.at<u32>(0U), tok.at<float>(0U), {mb, cap});
+    const auto cur = d2h(md.d_cursors, 2U);
+    ASSERT_TRUE(cur[1] == 0U && cur[0] > 0U);
+    V71PolicyTrainer tr(8U << 20U, false);
+    V71TrainWorkspace tws(cfg, mb, cap, kFp32);
+    const float* tp = tok.at<float>(0U);
+    const int tc = static_cast<int>(cur[0]);
+    tr.forward(actor, tws, {tp, md.desc_i8, md.offsets, md.legal_count, N, mb, tc, cap});
+    const V71RlLossConfig lcfg{mb, cap, 0.2F, 0.28F, false, 0.04F, 0, 0, 0, 0, 0, 0, false};
+    const Vf m = run_loss(lcfg, md, tws.logits, 1).second;
+    EXPECT_TRUE(m[kRlMetActorRows] > 0 && m[kRlMetEp0InitKl] < 1e-6F * m[kRlMetActorRows]);
+    EXPECT_LT(m[kRlMetExactAnchorKl], 1e-6F * std::max(m[kRlMetActiveWeight], 1.0F));
+    RmDir td{fs::temp_directory_path() / ("h3_v71_pfsp_" + std::to_string(::getpid()))};
+    fs::create_directories(td.p);
+    V71CheckpointMeta meta{};
+    meta.config = cfg;
+    V71PfspPool pool(td.p, kFp32);
+    const char* nms[3] = {"r.safetensors", "m.safetensors", "h.safetensors"};
+    pool.register_anchor(td.p / "a.safetensors", &actor);
+    for (int k = 0; k < 3; ++k) {
+        opp.init_seeded(std::uint64_t{0x7109U} + static_cast<std::uint64_t>(k));
+        save_v71_checkpoint(td.p / nms[k], opp, N, meta);
+        pool.register_snapshot(td.p / nms[k], static_cast<std::uint64_t>(k + 1) * 5U, k == 1);
+    }
+    pool.record_cohort_result("h.safetensors", 32, 3.4);
+    const auto cs = pool.sample_sub_cohorts(16, 4, 0x999ULL);
+    ASSERT_EQ(cs.size(), 4U);
+    V71LeagueRolloutCollector lc_col(cfg, 4, kFp32);
+    const auto lg = lc_col.collect_pfsp_cohorts(ts.view, actor, runner, arch, cs, 0x3030ULL, 1, 4);
+    ASSERT_TRUE(lg.total_games == 16 && lg.focal_decisions > 0U && lg.cand_overflows == 0U);
+    const std::size_t td_n = sz(sp.decisions) + sz(lg.focal_decisions);
+    const auto fl = d2h(arch.step_flags, td_n), st = d2h(arch.seat, td_n);
+    const auto sl = d2h(arch.slot, td_n);
+    std::array<u32, 16> sm{};
+    for (std::size_t d = 0U; d < sp.decisions; ++d) {
+        EXPECT_EQ(fl[d] & kStepFlagIsLeague, 0U);
+    }
+    for (std::size_t d = sp.decisions; d < td_n; ++d) {
+        EXPECT_TRUE((fl[d] & kStepFlagIsLeague) != 0U && sl[d] >= 4U && sl[d] < 20U);
+        sm[sz(sl[d] - 4U)] |= (1U << static_cast<u32>(st[d]));
+    }
+    for (u32 mk : sm) {
+        EXPECT_TRUE(mk != 0U && (mk & (mk - 1U)) == 0U);
+    }
+}
+
+TEST(V71RlTest, SafeCandCapOverflowAndStickyNanRecovery) {
+    auto sc = compute_safe_cand_cap;
+    EXPECT_TRUE(sc(0) == 40 && sc(1) == kMaxLegalCandsV71 && sc(64) == 64 * kMaxLegalCandsV71);
+    Arch src(5U, 24U, 1), md(5U, 26U, 1);
+    h2d(src.offsets, {0U, 4U, 9U, 15U, 18U});
+    h2d(src.legal_count, {4, 5, 6, 3, 5});
+    h2d(src.desc_i8, std::vector<i8>(sz(23 * kActionWidth), 7));
+    h2d(src.anchor_cand_logp, Vf(23U, -1.5F));
+    h2d(md.desc_i8, std::vector<i8>(sz(26 * kActionWidth), i8{0x5A}));
+    h2d(md.anchor_cand_logp, Vf(26U, -777.0F));
+    GpuArena rb(20U), tok(sz(5 * kTokenCount * kTokenWidth) * 4U);
+    h2d(rb.at<u32>(0U), {0U, 1U, 2U, 3U, 4U});
+    run_gather(src, md, rb.at<u32>(0U), tok.at<float>(0U), {5, 10});
+    const auto cur = d2h(md.d_cursors, 2U);
+    EXPECT_TRUE(cur[1] > 0U && cur[0] <= 10U);
+    const auto gd = d2h(md.desc_i8, sz(26 * kActionWidth));
+    const auto ga = d2h(md.anchor_cand_logp, 26U);
+    EXPECT_EQ(std::count(ga.begin() + 10, ga.end(), -777.0F), 16);
+    EXPECT_EQ(std::count(gd.begin() + 10 * kActionWidth, gd.end(), i8{0x5A}), 16 * kActionWidth);
+    V71PolicyParams params(V71ModelConfig::v71_tiny_test(), kFp32);
+    params.init_seeded(0x7109ULL);
+    Vf w0, w1, bg(params.total_numel(), 0.05F);
+    params.copy_f32_to_host(w0);
+    V71OptimState optim(params);
+    V71PolicyTrainer tr(8U << 20U, false);
+    auto step_g = [&](float g17) {
+        bg[17U] = g17;
+        h2d(optim.grad_base(), bg);
+        tr.optimizer_step(params, optim, V71OptimConfig{});
+        params.copy_f32_to_host(w1);
+        return d2h(optim.nonfinite_flag(), 1U)[0];
+    };
+    EXPECT_TRUE(step_g(std::numeric_limits<float>::quiet_NaN()) != 0U && w1 == w0);
+    EXPECT_TRUE(std::ranges::all_of(w1, static_cast<bool (*)(float)>(std::isfinite)));
+    EXPECT_TRUE(step_g(0.05F) == 0U && w1 != w0);
+}
+
+TEST(V71RlTest, ChordPolicyOnlyIsolationAndEmaUpdate) {
+    const Vf hz{-0.6F, 0.2F, 0.9F, -0.3F, 0.0F, 0.0F};
+    Vd p0;
+    const double lse0 = softmax_ref(hz.data(), 4, p0);
+    Arch a = loss_arch({4, 2}, {1, 1}, {F(hz[1] - lse0), F(-std::numbers::ln2)}, {1, 1});
+    std::vector<i8> hd(96U, 0);
+    for (int r = 0; r < 6; ++r) {
+        hd[sz(r * 16)] = hd[sz(r * 16 + 3)] = static_cast<i8>(r);
+        hd[sz(r * 16 + 1)] = 1;
+    }
+    h2d(a.desc_i8, hd);
+    const V71RlLossConfig cfg{2, 6, 0.2F, 0.28F, false, 0, 0, 0, 0, 0, 0.0F, 0.5F, false};
+    const auto [dl, m] = run_loss(cfg, a, dev_f(hz).at<float>(0U));
+    EXPECT_TRUE(m[kRlMetChordLoss] > 0 && near(dl[4], 0.125) && near(dl[5], -0.125));
+    for (int k = 0; k < 4; ++k) {
+        EXPECT_TRUE(near(dl[sz(k)], 0.25 * (p0[sz(k)] - (k == 1 ? 1.0 : 0.0))));
+    }
+    V71PolicyParams params(V71ModelConfig::v71_tiny_test(), kFp32);
+    params.init_seeded(0x710AULL);
+    Vf w0, w1;
+    params.copy_f32_to_host(w0);
+    GpuArena tok = dev_f(Vf(sz(2 * kTokenCount * kTokenWidth), 0.1F));
+    V71PolicyTrainer tr(8U << 20U, false);
+    V71TrainWorkspace tws(params.config(), 2, 6, kFp32);
+    V71OptimState optim(params);
+    const V71ForwardInputs fin{tok.at<float>(0U), a.desc_i8, a.offsets, a.legal_count, N, 2, 6, 6};
+    tr.forward(params, tws, fin);
+    GpuArena d_dl = dev_f(run_loss(cfg, a, tws.logits).first);
+    tr.backward(params, tws, optim, fin, {d_dl.at<float>(0U)});
+    V71OptimConfig ocfg{};
+    ocfg.weight_decay = 0.0F;
+    ocfg.cautious = false;
+    tr.optimizer_step(params, optim, ocfg);
+    params.copy_f32_to_host(w1);
+    float cd = 0.0F, sd = 0.0F;
+    for (const auto& sp : params.specs()) {
+        for (std::size_t k = 0U; k < sp.numel; ++k) {
+            const float df = std::fabs(w1[sp.offset_elems + k] - w0[sp.offset_elems + k]);
+            cd = (sp.lr_group == LrGroup::Critic) ? std::max(cd, df) : cd;
+            sd = (sp.lr_group == LrGroup::Scorer) ? std::max(sd, df) : sd;
+        }
+    }
+    EXPECT_TRUE(cd == 0.0F && sd > 1e-6F);
+    Vf ema0(1027U), src(1027U);
+    for (std::size_t i = 0U; i < 1027U; ++i) {
+        ema0[i] = std::sin(0.13F * static_cast<float>(i + 1U));
+        src[i] = std::cos(0.29F * static_cast<float>(i + 2U));
+    }
+    GpuArena de = dev_f(ema0), ds = dev_f(src);
+    launch_v71_ema_update(de.at<float>(0U), ds.at<float>(0U), 1027U, 0.995F);
+    const Vf ema1 = d2h(de.at<float>(0U), 1027U);
+    for (std::size_t i = 0U; i < 1027U; ++i) {
+        EXPECT_TRUE(near(ema1[i], 0.995F * ema0[i] + 0.005F * src[i], 1e-6));
+    }
+}
+
+}  // namespace
