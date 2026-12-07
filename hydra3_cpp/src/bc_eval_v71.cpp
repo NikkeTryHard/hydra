@@ -437,36 +437,6 @@ void finalize_eval(
     }
 }
 
-void probe_weight_canaries(const V71PolicyParams& ep, cudaStream_t s, V71BcEvalResult& r) {
-    std::vector<float> hw;
-    ep.copy_f32_to_host(hw, s);
-    double g_min = std::numeric_limits<double>::infinity();
-    double g_max = -std::numeric_limits<double>::infinity();
-    double aq_max = 0.0;
-    for (const auto& sp : ep.specs()) {
-        const bool is_ln =
-            (sp.name.contains("norm") || sp.name.contains("ln")) && sp.name.ends_with(".weight");
-        const bool is_aq = sp.name.contains("attnres_q");
-        if (!is_ln && !is_aq) {
-            continue;
-        }
-        for (std::size_t i = 0U; i < sp.numel; ++i) {
-            const auto v = static_cast<double>(hw[sp.offset_elems + i]);
-            if (is_ln) {
-                g_min = std::min(g_min, v);
-                g_max = std::max(g_max, v);
-            } else {
-                aq_max = std::max(aq_max, std::fabs(v));
-            }
-        }
-    }
-    if (std::isfinite(g_min)) {
-        r.ln_gamma_min = g_min;
-        r.ln_gamma_max = g_max;
-    }
-    r.attnres_q_max_abs = aq_max;
-}
-
 #endif
 
 }  // namespace
@@ -579,7 +549,7 @@ V71BcEvalResult run_v71_bc_validation_mjai(
     cp_async(h_acc.data(), g.d_acc, h_acc.size() * 8U, cudaMemcpyDeviceToHost, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 val sync");
     finalize_eval(h_acc, acc, ep->config(), res);
-    probe_weight_canaries(*ep, stream, res);
+    probe_v71_weight_canaries(*ep, stream, res);
     if (res.decisions == 0U) {
         throw std::runtime_error("run_v71_bc_validation_mjai produced 0 validation decisions");
     }

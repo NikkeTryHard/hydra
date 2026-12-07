@@ -136,6 +136,7 @@ add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_attn_g1_tc_g4.cu
     cuda/v71/v71_fused_bf16_g4.cu
     cuda/v71/v71_attnres_bf16_g4.cu
+    cuda/v71/v71_attnres_dq_g4.cu
     cuda/v71/v71_qk_rmsnorm_bwd_g4.cu
     cuda/v71/v71_sublayer_attnres.cu
     cuda/v71/v71_sublayer_attnres_bwd.cu
@@ -465,6 +466,23 @@ add_test(NAME hydra3_gtest_v71_g4_wave5
     COMMAND hydra3_gtest_v71_g4_wave5 --gtest_brief=1
 )
 set_tests_properties(hydra3_gtest_v71_g4_wave5 PROPERTIES
+    LABELS "gpu;unit;v71;g4"
+    RESOURCE_GROUPS "gpu:1"
+    COST 16
+    ENVIRONMENT "HYDRA3_FORCE_G4_PROFILE=1"
+)
+
+add_executable(hydra3_gtest_v71_g4_wave6 tests/gtest_v71_g4_wave6.cu)
+target_link_libraries(hydra3_gtest_v71_g4_wave6 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_compile_definitions(hydra3_gtest_v71_g4_wave6 PRIVATE
+    HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
+)
+set_target_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_gtest_v71_g4_wave6 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
+add_test(NAME hydra3_gtest_v71_g4_wave6
+    COMMAND hydra3_gtest_v71_g4_wave6 --gtest_brief=1
+)
+set_tests_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES
     LABELS "gpu;unit;v71;g4"
     RESOURCE_GROUPS "gpu:1"
     COST 16
@@ -938,6 +956,18 @@ add_test(NAME hydra3_v71_g4_wave5_zero_spill
 )
 set_tests_properties(hydra3_v71_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
 
+add_test(NAME hydra3_v71_g4_wave6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave6>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_attnres_dq_bf16_g4
+        v71_qk_rmsnorm_bwd_bf16_g4
+        v71_gelu_erff_fwd_bf16_g4
+        v71_gelu_erff_bwd_bf16_g4
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
 # Nextest-style parallel test runner target (full CPU parallelism + bounded GPU slots).
 include(ProcessorCount)
 ProcessorCount(HYDRA3_NPROC)
@@ -978,6 +1008,7 @@ add_custom_target(test-sanitizer
         hydra3_gtest_v71_g4_wave3
         hydra3_gtest_v71_g4_wave4
         hydra3_gtest_v71_g4_wave5
+        hydra3_gtest_v71_g4_wave6
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4
@@ -1016,6 +1047,7 @@ add_custom_target(check-all
         hydra3_gtest_v71_g4_wave3
         hydra3_gtest_v71_g4_wave4
         hydra3_gtest_v71_g4_wave5
+        hydra3_gtest_v71_g4_wave6
         hydra3_gtest_g4
         hydra3_gtest_g4_wave3
         hydra3_gtest_g4_wave4

@@ -53,6 +53,9 @@ struct AttnG1TcG4BwdViews {
     const __nv_bfloat16* attn_raw_bf16 = nullptr;
     const __nv_bfloat16* d_out_gated_bf16 = nullptr;
     __nv_bfloat16* dqgkv_gv_bf16_out = nullptr;  // writes G [W..2W) & V [3W..4W)
+    // Wave 6 optional BF16 dQ/dK norm outputs (halves HBM traffic into QK-RMSNorm bwd):
+    __nv_bfloat16* dq_norm_bf16 = nullptr;  // [B, 39, W]
+    __nv_bfloat16* dk_norm_bf16 = nullptr;  // [B, 39, W]
 };
 
 // BF16 Tensor Core (mma.sync.m16n8k16) FlashAttention G1 with exact FP32 softmax & accumulation.
@@ -192,7 +195,25 @@ struct QkRmsNormBf16G4BwdViews {
     float* dq_gamma = nullptr;  // optional [W]
     float* dk_gamma = nullptr;  // optional [W]
     const __nv_bfloat16* qgkv_bf16 = nullptr;  // Wave 4 optional BF16 qgkv input
+    // Wave 6 optional BF16 dQ/dK inputs (halves HBM read bandwidth from FlashAttn G1 bwd):
+    const __nv_bfloat16* dq_norm_bf16 = nullptr;  // [rows, W]
+    const __nv_bfloat16* dk_norm_bf16 = nullptr;  // [rows, W]
 };
+
+// Wave 6 custom zero-splitK vectorized BF16 AttnRes dQ reduction (replaces slow 32x32 WMMA):
+// Computes dq_out[q, c] += sum_{r=0..rows-1} coeff_bf16[q, r] * v_src_bf16[r, c] in FP32.
+struct AttnResDqBf16G4Views {
+    const __nv_bfloat16* coeff_bf16 = nullptr;  // [num_dq, rows]
+    const __nv_bfloat16* v_src_bf16 = nullptr;  // [rows, width]
+    float* dq_out = nullptr;  // [num_dq, width] (accumulated +=)
+    int num_dq = 0;
+};
+
+void launch_v71_attnres_dq_bf16_g4(
+    const SublayerAttnResConfig& cfg,
+    const AttnResDqBf16G4Views& v,
+    cudaStream_t s
+);
 
 void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
     const SublayerAttnResConfig& cfg,

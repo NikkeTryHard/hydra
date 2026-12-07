@@ -158,9 +158,6 @@ void V71PolicyTrainer::forward(
         [&](PrecisionMode mode, int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
             lin_impl(false, mode, m, n, k, x, ws.bf16_b, w_id, b_id, y);
         };
-    auto lin_pre = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
-        lin_impl(g4_bf16, prec, m, n, k, x, ws.bf16_b, w_id, b_id, y);
-    };
     auto lin_pre_bf = [&](int m,
                           int n,
                           int k,
@@ -192,12 +189,18 @@ void V71PolicyTrainer::forward(
     auto f32_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
         lin(PrecisionMode::Fp32, m, n, k, x, w_id, b_id, y);
     };
-    auto rms_impl = [&](bool fuse_bf16, int rows, const float* x, int g_id, float* y, float* rstd) {
+    auto rms_impl = [&](bool fuse_bf16,
+                        int rows,
+                        const float* x,
+                        int g_id,
+                        float* y,
+                        float* rstd,
+                        __nv_bfloat16* y_bf = nullptr) {
         const float* g = (g_id >= 0) ? pw(g_id) : nullptr;
         if (fuse_bf16 && g4_bf16) {
             kernels::launch_v71_rmsnorm_fwd_bf16_g4(
                 {rows, W, cfg.rms_eps, false},
-                {x, g, y, ws.bf16_b, rstd},
+                {x, g, y, (y_bf != nullptr) ? y_bf : ws.bf16_b, rstd},
                 stream
             );
         } else {
@@ -206,9 +209,6 @@ void V71PolicyTrainer::forward(
     };
     auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd) {
         rms_impl(false, rows, x, g_id, y, rstd);
-    };
-    auto rms_fused = [&](int rows, const float* x, int g_id, float* y, float* rstd) {
-        rms_impl(true, rows, x, g_id, y, rstd);
     };
     auto gelu_fused = [&](int rows,
                           int cols,
@@ -427,7 +427,7 @@ void V71PolicyTrainer::forward(
                 nullptr,
                 nullptr,
                 ba.ff_pre_bf16,
-                ba.ff_pre_bf16,
+                nullptr,
                 nullptr
             };
             kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT, F, true}, gv, stream);
@@ -465,45 +465,51 @@ void V71PolicyTrainer::forward(
 
     // 4. Cleaned v7.1 Edit Scorer + Gemma-2 Logit Soft-Cap.
     const int eff_cap = std::max(in.cand_cap, in.total_cands);
+    const bool sc = g4_bf16 && (ws.edit_in_bf16 != nullptr) && (ws.desc_in_bf16 != nullptr) &&
+        (ws.edit_act_bf16 != nullptr) && (ws.score_n0_bf16 != nullptr) && ((W % 8) == 0);
     if (!cfg.is_priv_critic && in.desc_i8 != nullptr && eff_cap > 0) {
-        kernels::launch_v71_scorer_edit_gather_fwd(
-            {B, in.total_cands, eff_cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps},
-            {in.tokens_f32,
-             ws.enc_final,
-             in.desc_i8,
-             in.offsets,
-             in.legal_count,
-             params.f32_ptr(ids.kind_emb),
-             params.f32_ptr(ids.null_tile),
-             ws.edit_in,
-             ws.desc_in},
-            stream
-        );
-        lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_pre);
-        gelu_fused(eff_cap, W, ws.edit_pre, ids.edit0_b, ws.edit_act, ws.bf16_b, ws.edit_pre);
-        lin_pre(eff_cap, W, W, ws.edit_act, ids.edit2_w, -1, ws.d_cand_w0);
-        lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
-        detail::v71_add_inplace_f32(
-            ws.desc_out,
-            ws.d_cand_w0,
-            static_cast<std::size_t>(eff_cap) * static_cast<std::size_t>(W),
-            stream
-        );
-        rms_fused(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_n0_rstd);
-        lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.score_h1_pre);
+        constexpr std::nullptr_t kN = nullptr;
+        auto* eb = sc ? ws.edit_in_bf16 : kN;
+        auto* db = sc ? ws.desc_in_bf16 : kN;
+        auto* eab = sc ? ws.edit_act_bf16 : ws.bf16_b;
+        auto* snb = sc ? ws.score_n0_bf16 : ws.bf16_b;
+        const float *ke = pw(ids.kind_emb), *nt = pw(ids.null_tile);
+        float *eio = sc ? kN : ws.edit_in, *dio = sc ? kN : ws.desc_in;
+        const kernels::ScorerEditV71Config
+            ecfg{B, in.total_cands, eff_cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps};
+        kernels::ScorerEditV71FwdViews ev{
+            in.tokens_f32,
+            ws.enc_final,
+            in.desc_i8,
+            in.offsets,
+            in.legal_count,
+            ke,
+            nt,
+            eio,
+            dio
+        };
+        ev.edit_in_bf16_out = eb;
+        ev.desc_in_bf16_out = db;
+        kernels::launch_v71_scorer_edit_gather_fwd(ecfg, ev, stream);
+        auto sc_lin = [&](int k, const float* x, __nv_bfloat16* xb, int wid, int bid, float* y) {
+            lin_impl(sc, prec, eff_cap, W, k, x, xb, wid, bid, y);
+        };
+        sc_lin(6 * W, eio, sc ? eb : ws.bf16_b, ids.edit0_w, -1, ws.edit_pre);
+        gelu_fused(eff_cap, W, ws.edit_pre, ids.edit0_b, sc ? kN : ws.edit_act, eab, ws.edit_pre);
+        lin_pre_bf(eff_cap, W, W, sc ? kN : ws.edit_act, eab, ids.edit2_w, -1, ws.d_cand_w0);
+        sc_lin(4 * W, dio, sc ? db : ws.bf16_b, ids.desc_w, ids.desc_b, ws.desc_out);
+        const std::size_t cw = static_cast<std::size_t>(eff_cap) * w_sz;
+        detail::v71_add_inplace_f32(ws.desc_out, ws.d_cand_w0, cw, stream);
+        rms_impl(true, eff_cap, ws.desc_out, -1, sc ? kN : ws.score_n0, ws.score_n0_rstd, snb);
+        lin_pre_bf(eff_cap, W, W, sc ? kN : ws.score_n0, snb, ids.score1_w, -1, ws.score_h1_pre);
         kernels::launch_v71_gelu_erff_fwd(
             {eff_cap, W, true},
-            {ws.score_h1_pre,
-             params.f32_ptr(ids.score1_b),
-             ws.score_h1,
-             ws.score_h1_pre,
-             nullptr,
-             nullptr},
+            {ws.score_h1_pre, pw(ids.score1_b), ws.score_h1, ws.score_h1_pre, kN, kN},
             stream
         );
         kernels::launch_v71_scorer_dot_softcap_fwd(
             {in.total_cands, eff_cap, W, cfg.logit_softcap, cfg.rms_eps},
-            {ws.score_h1, params.f32_ptr(ids.score3_w), ws.score_h1_rstd, ws.z_raw, ws.logits},
+            {ws.score_h1, pw(ids.score3_w), ws.score_h1_rstd, ws.z_raw, ws.logits},
             stream
         );
     }
@@ -513,7 +519,7 @@ void V71PolicyTrainer::forward(
     hd_lin(BT, W, W, ws.enc_final, ids.pma_v_w, -1, ws.pma_v);
     kernels::launch_v71_pma4_fwd(
         {B, kTokenCount, cfg.pma_seeds, H, HD},
-        {params.f32_ptr(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, ws.pma_probs},
+        {pw(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, ws.pma_probs},
         stream
     );
     hd_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
@@ -533,15 +539,9 @@ void V71PolicyTrainer::forward(
         stream
     );
     hd_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
-    kernels::launch_v71_simbav2_fwd(
-        {B, W, cfg.rms_eps},
-        {ws.critic_h0,
-         ws.critic_res,
-         params.f32_ptr(ids.simba_alpha),
-         ws.critic_out,
-         ws.critic_inv_norm},
-        stream
-    );
+    const kernels::SimBaV2V71FwdViews
+        sbv{ws.critic_h0, ws.critic_res, pw(ids.simba_alpha), ws.critic_out, ws.critic_inv_norm};
+    kernels::launch_v71_simbav2_fwd({B, W, cfg.rms_eps}, sbv, stream);
     f32_lin(B, cfg.critic_classes, W, ws.critic_out, ids.critic_4c_w, ids.critic_4c_b, ws.value_4c);
     if (cfg.is_priv_critic) {
         f32_lin(B, cfg.critic_classes, W, ws.critic_out, ids.priv_delta_w, -1, ws.d_critic_w0);
@@ -566,18 +566,15 @@ void V71PolicyTrainer::forward(
         f32_lin(B * 3, 1, W, ws.dx_tmp0, ids.b2a_w, ids.b2a_b, ws.b2a_logits);
         hd_lin(B * 3, R, W, ws.dx_tmp0, ids.b2b_seat_w, -1, ws.b2b_seat);
 
-        kernels::BeliefV71Config bcfg{};
-        bcfg.batch = B;
-        bcfg.rank = R;
-        bcfg.b3_bins = hb;
-        bcfg.b3_classes = bo;
+        const kernels::BeliefV71Config bcfg{B, R, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, hb, bo};
+        const float *b1b = pw(ids.b1_bias), *b2b = pw(ids.b2b_bias);
         const kernels::BeliefV71FwdViews bv{
             ws.b1_tile,
             ws.b1_seat,
-            pw(ids.b1_bias),
+            b1b,
             ws.b2b_tile,
             ws.b2b_seat,
-            pw(ids.b2b_bias),
+            b2b,
             ws.b1_logits,
             ws.b2b_logits
         };

@@ -240,6 +240,13 @@ struct V71TrainWorkspace {
     __nv_bfloat16* dx_tmp0_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
     __nv_bfloat16* dff_tmp_bf16 = nullptr;  // [B*T, F] (G4 Bf16Sr only)
     __nv_bfloat16* dx_tmp1_bf16 = nullptr;  // [B*T, W] (G4 Bf16Sr only)
+    // Wave 6 G4 BF16 QK-grad & zero-cast Scorer activations (nullptr unless is_g4 && Bf16Sr):
+    __nv_bfloat16* dq_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* dk_norm_bf16 = nullptr;  // [B*T, W]
+    __nv_bfloat16* edit_in_bf16 = nullptr;  // [max_cands, 6W]
+    __nv_bfloat16* desc_in_bf16 = nullptr;  // [max_cands, 4W]
+    __nv_bfloat16* edit_act_bf16 = nullptr;  // [max_cands, W]
+    __nv_bfloat16* score_n0_bf16 = nullptr;  // [max_cands, W]
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,

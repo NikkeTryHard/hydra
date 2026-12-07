@@ -248,6 +248,11 @@ struct V71BcEvalResult {
     double ln_gamma_min = 0.0;
     double ln_gamma_max = 0.0;
     double attnres_q_max_abs = 0.0;
+    double w2d_rms = 0.0;
+    double w2d_max_rms = 0.0;
+    double w2d_enc_l2 = 0.0;
+    double w2d_scorer_l2 = 0.0;
+    double w2d_critic_l2 = 0.0;
     double b2_tenpai_auroc = 0.0;
     double b3_hlgauss_ev = 0.0;
     double elapsed_ms = 0.0;
@@ -341,6 +346,12 @@ void print_v71_bc_val_json(
     std::size_t chunk_idx,
     std::uint64_t decisions_seen,
     bool is_best
+);
+
+void probe_v71_weight_canaries(
+    const V71PolicyParams& params,
+    cudaStream_t stream,
+    V71BcEvalResult& res
 );
 
 }  // namespace hydra3::v71

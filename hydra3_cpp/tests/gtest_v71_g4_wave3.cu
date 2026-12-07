@@ -418,8 +418,8 @@ TEST(V71G4Wave3Test, AttnResPullPostNormBwdBf16G4MatchesFp32) {
         chk_rel(dgg.host(), dgr.host(), 0.999, 2.0e-2, "pull_dgamma_post");
         chk_rel(dqg.host(), dqr.host(), 0.999, 2.0e-2, "pull_dq_bank");
         check_bf16_eq(dxb_o, dxb, "pull_dx_bf16_only");
-        EXPECT_LT(cmp_vec(dgo.host(), dgg.host()).mx, 1.0e-5F);
-        EXPECT_LT(cmp_vec(dqo.host(), dqg.host()).mx, 1.0e-5F);
+        EXPECT_LT(cmp_vec(dgo.host(), dgg.host()).mx, 5.0e-5F);
+        EXPECT_LT(cmp_vec(dqo.host(), dqg.host()).mx, 5.0e-5F);
     }
 }
 

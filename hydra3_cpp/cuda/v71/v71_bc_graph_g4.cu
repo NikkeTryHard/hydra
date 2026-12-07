@@ -311,6 +311,8 @@ struct V71BcGraphRunnerG4::Impl {
     std::uint64_t eager_fallbacks = 0U;
     const float* zeroed_edit_in = nullptr;
     const float* zeroed_desc_in = nullptr;
+    const __nv_bfloat16* zeroed_edit_in_bf16 = nullptr;
+    const __nv_bfloat16* zeroed_desc_in_bf16 = nullptr;
     int zeroed_max_cands = 0;
     bool capture_disabled = false;
 
@@ -323,6 +325,8 @@ struct V71BcGraphRunnerG4::Impl {
         }
         zeroed_edit_in = nullptr;
         zeroed_desc_in = nullptr;
+        zeroed_edit_in_bf16 = nullptr;
+        zeroed_desc_in_bf16 = nullptr;
         zeroed_max_cands = 0;
         capture_disabled = false;
     }
@@ -330,6 +334,7 @@ struct V71BcGraphRunnerG4::Impl {
     void ensure_scorer_zeroed(const V71BcGraphMicroArgs& args, cudaStream_t stream) {
         const V71TrainWorkspace& tws = *args.tws;
         if (tws.edit_in == zeroed_edit_in && tws.desc_in == zeroed_desc_in &&
+            tws.edit_in_bf16 == zeroed_edit_in_bf16 && tws.desc_in_bf16 == zeroed_desc_in_bf16 &&
             tws.max_cands == zeroed_max_cands) {
             return;
         }
@@ -347,8 +352,22 @@ struct V71BcGraphRunnerG4::Impl {
                 "v71_bc_graph_g4 zero desc_in"
             );
         }
+        if (tws.edit_in_bf16 != nullptr && mc > 0U) {
+            cuda_check(
+                cudaMemsetAsync(tws.edit_in_bf16, 0, mc * 6U * w * sizeof(__nv_bfloat16), stream),
+                "v71_bc_graph_g4 zero edit_in_bf16"
+            );
+        }
+        if (tws.desc_in_bf16 != nullptr && mc > 0U) {
+            cuda_check(
+                cudaMemsetAsync(tws.desc_in_bf16, 0, mc * 4U * w * sizeof(__nv_bfloat16), stream),
+                "v71_bc_graph_g4 zero desc_in_bf16"
+            );
+        }
         zeroed_edit_in = tws.edit_in;
         zeroed_desc_in = tws.desc_in;
+        zeroed_edit_in_bf16 = tws.edit_in_bf16;
+        zeroed_desc_in_bf16 = tws.desc_in_bf16;
         zeroed_max_cands = tws.max_cands;
     }
 

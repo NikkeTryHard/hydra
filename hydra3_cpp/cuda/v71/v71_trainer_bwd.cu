@@ -65,456 +65,428 @@ void v71_scatter_add_b3_pair(const float* d, float* e, int b, int w, cudaStream_
 
 namespace {
 
+namespace k = kernels;
+using Bf16 = __nv_bfloat16;
+using Cf = const float*;
+using PM = PrecisionMode;
+constexpr std::nullptr_t kN = nullptr;
+
 struct BwdCtx {
-    CublasLtContext& cublas;
-    const V71PolicyParams& p;
-    V71TrainWorkspace& ws;
-    V71OptimState& opt;
-    cudaStream_t s;
+    detail::V71EncBwdW3Ctx b;
     bool g4_bf16 = false;
-    PrecisionMode head_prec = PrecisionMode::Fp32;
+    PM head_prec = PM::Fp32;
+
+    [[nodiscard]] const V71PolicyParams& p() const noexcept {
+        return *b.params;
+    }
+
+    [[nodiscard]] V71TrainWorkspace& ws() const noexcept {
+        return *b.ws;
+    }
+
+    [[nodiscard]] cudaStream_t s() const noexcept {
+        return b.stream;
+    }
 
     [[nodiscard]] const float* w(int id) const noexcept {
-        return p.f32_ptr(id);
+        return b.params->f32_ptr(id);
     }
 
     [[nodiscard]] float* g(int id) const noexcept {
-        return opt.grad_ptr(p, id);
+        return b.opt->grad_ptr(*b.params, id);
     }
 
-    void dx(
-        PrecisionMode m,
-        int rows,
-        int n,
-        int k,
-        const float* dy,
-        int id,
-        float* out,
-        bool acc,
-        bool dy_already_bf16 = false
-    ) const {
-        detail::V71BwdLinearArgs a{&cublas, m, rows, n, k, dy, w(id)};
-        if (m == PrecisionMode::Bf16Sr) {
-            a.w_bf16 = p.bf16_ptr(id);
-            a.bf16_a = ws.bf16_a;
-        }
-        a.out_f32 = out;
-        a.accumulate = acc;
-        a.dy_already_bf16 = dy_already_bf16;
-        detail::v71_linear_bwd_dx(a, s);
+    [[nodiscard]] bool has_aux() const noexcept {
+        return g4_bf16 && (b.aux_cublas != kN) && (b.aux_stream != kN) && (b.ev_dy_ready != kN) &&
+            (b.ev_dw_free != kN) && (b.ws->bf16_dy_alt != kN);
+    }
+
+    void fork_aux(int sl) const {
+        cuda_check(cudaEventRecord(b.ev_dy_ready[sl], b.stream), "v71 bwd rec dy_ready");
+        cuda_check(cudaStreamWaitEvent(b.aux_stream, b.ev_dy_ready[sl], 0U), "v71 bwd aux wait dy");
+    }
+
+    void mark_aux_free(int sl) const {
+        cuda_check(cudaEventRecord(b.ev_dw_free[sl], b.aux_stream), "v71 bwd rec dw_free");
+    }
+
+    void join_aux(int sl) const {
+        cuda_check(cudaStreamWaitEvent(b.stream, b.ev_dw_free[sl], 0U), "v71 bwd wait dw_free");
+    }
+
+    void dx(PM m, int r, int n, int kd, Cf dy, int id, float* o, bool acc, bool f = false) const {
+        const bool bf = (m == PM::Bf16Sr);
+        const Bf16* wb = bf ? b.params->bf16_ptr(id) : kN;
+        Bf16* ba = bf ? b.ws->bf16_a : kN;
+        const detail::V71BwdLinearArgs
+            a{b.cublas, m, r, n, kd, dy, w(id), wb, kN, o, ba, kN, acc, f};
+        detail::v71_linear_bwd_dx(a, b.stream);
+    }
+
+    void dx_bf(int r, int n, int kd, Bf16* dy_b, int id, float* o) const {
+        const Bf16* wb = b.params->bf16_ptr(id);
+        const detail::V71BwdLinearArgs
+            a{b.cublas, PM::Bf16Sr, r, n, kd, kN, w(id), wb, kN, o, dy_b, kN, false, true};
+        detail::v71_linear_bwd_dx(a, b.stream);
     }
 
     void dw(
-        PrecisionMode m,
-        int rows,
+        PM m,
+        int r,
         int n,
-        int k,
-        const float* dy,
-        const float* x,
+        int kd,
+        Cf dy,
+        Cf x,
         int id,
-        bool dy_already_bf16 = false
+        bool f = false,
+        bool aux = false
     ) const {
-        detail::V71BwdLinearArgs a{&cublas, m, rows, n, k, dy, x};
-        if (m == PrecisionMode::Bf16Sr) {
-            a.bf16_a = ws.bf16_a;
-            a.bf16_b = ws.bf16_b;
-        }
-        a.out_f32 = g(id);
-        a.accumulate = true;
-        a.dy_already_bf16 = dy_already_bf16;
-        detail::v71_linear_bwd_dw(a, s);
+        const bool bf = (m == PM::Bf16Sr);
+        auto* cb = aux ? b.aux_cublas : b.cublas;
+        Bf16 *ba = bf ? b.ws->bf16_a : kN, *bb = bf ? b.ws->bf16_b : kN;
+        const detail::V71BwdLinearArgs a{cb, m, r, n, kd, dy, x, kN, kN, g(id), ba, bb, true, f};
+        detail::v71_linear_bwd_dw(a, aux ? b.aux_stream : b.stream);
     }
 
-    void hdx(int rows, int n, int k, const float* dy, int id, float* out, bool acc = false) const {
-        dx(head_prec, rows, n, k, dy, id, out, acc);
+    void dw_bf(bool aux, int r, int n, int kd, Bf16* dy_b, const Bf16* x_b, int id) const {
+        auto* cb = aux ? b.aux_cublas : b.cublas;
+        const detail::V71BwdLinearArgs
+            a{cb, PM::Bf16Sr, r, n, kd, kN, kN, kN, x_b, g(id), dy_b, kN, true, true};
+        detail::v71_linear_bwd_dw(a, aux ? b.aux_stream : b.stream);
     }
 
-    void hdw(int rows, int n, int k, const float* dy, const float* x, int id) const {
-        dw(head_prec, rows, n, k, dy, x, id);
+    void hlin(int r, int n, int kd, Cf dy, Cf x, int id, float* o, bool acc) const {
+        dw(head_prec, r, n, kd, dy, x, id);
+        dx(head_prec, r, n, kd, dy, id, o, acc);
     }
 
-    void fdx(int rows, int n, int k, const float* dy, int id, float* out, bool acc = false) const {
-        dx(PrecisionMode::Fp32, rows, n, k, dy, id, out, acc);
+    void flin(int r, int n, int kd, Cf dy, Cf x, int id, float* o, bool acc) const {
+        dw(PM::Fp32, r, n, kd, dy, x, id);
+        dx(PM::Fp32, r, n, kd, dy, id, o, acc);
     }
 
-    void fdw(int rows, int n, int k, const float* dy, const float* x, int id) const {
-        dw(PrecisionMode::Fp32, rows, n, k, dy, x, id);
+    void bias(Cf dy, int b_id, int r, int cols) const {
+        detail::v71_bias_bwd_accum(dy, g(b_id), r, cols, b.stream);
     }
 
-    void bias(const float* dy, int b_id, int rows, int cols) const {
-        detail::v71_bias_bwd_accum(dy, g(b_id), rows, cols, s);
-    }
-
-    void rms(
-        int r,
-        const float* x,
-        int gid,
-        const float* rs,
-        const float* dy,
-        float* o,
-        float* dxx = nullptr
-    ) const {
-        const float* gw = (gid >= 0) ? w(gid) : nullptr;
-        float* dg = (gid >= 0) ? g(gid) : nullptr;
-        const kernels::RmsNormConfig rc{r, p.config().width, p.config().rms_eps, false};
-        if (dxx == nullptr && g4_bf16) {
-            kernels::launch_v71_rmsnorm_bwd_bf16_g4(
-                rc,
-                {x, gw, rs, dy, o, ws.bf16_a, dg, nullptr},
-                s
-            );
+    void rms(int r, Cf x, int gid, Cf rs, Cf dy, float* o, float* dxx = kN) const {
+        const float* gw = (gid >= 0) ? w(gid) : kN;
+        float* dg = (gid >= 0) ? g(gid) : kN;
+        const k::RmsNormConfig rc{r, p().config().width, p().config().rms_eps, false};
+        if (dxx == kN && g4_bf16) {
+            k::launch_v71_rmsnorm_bwd_bf16_g4(rc, {x, gw, rs, dy, o, b.ws->bf16_a, dg, kN}, s());
         } else {
-            kernels::launch_v71_rmsnorm_bwd(rc, {x, gw, rs, dy, o, dg, dxx}, s);
+            k::launch_v71_rmsnorm_bwd(rc, {x, gw, rs, dy, o, dg, dxx}, s());
         }
     }
 
-    void gelu(
-        int r,
-        int c,
-        const float* x,
-        const float* dy,
-        float* o,
-        int b,
-        bool f = false
-    ) const {
-        float* db = (b >= 0) ? g(b) : nullptr;
+    void gelu(int r, int c, Cf x, Cf dy, float* o, int bid, bool f = false) const {
+        float* db = (bid >= 0) ? g(bid) : kN;
         if (f && g4_bf16) {
-            kernels::launch_v71_gelu_erff_bwd_bf16_g4(
-                {r, c, false},
-                {x, nullptr, o, ws.bf16_a, nullptr, dy, db},
-                s
-            );
+            const k::GeluBf16G4Views gv{x, kN, o, b.ws->bf16_a, kN, dy, db};
+            k::launch_v71_gelu_erff_bwd_bf16_g4({r, c, false}, gv, s());
         } else {
-            kernels::launch_v71_gelu_erff_bwd({r, c, false}, {x, nullptr, o, nullptr, dy, db}, s);
+            k::launch_v71_gelu_erff_bwd({r, c, false}, {x, kN, o, kN, dy, db}, s());
         }
     }
 
-    void lin_bwd(
-        int r,
-        int n,
-        int k,
-        const float* dy,
-        const float* x,
-        int id,
-        float* o,
-        bool f
-    ) const {
-        const PrecisionMode m = p.precision();
-        dw(m, r, n, k, dy, x, id, f);
-        dx(m, r, n, k, dy, id, o, false, true);
+    void lin_bwd(int r, int n, int kd, Cf dy, Cf x, int id, float* o, bool f) const {
+        const PM m = p().precision();
+        dw(m, r, n, kd, dy, x, id, f);
+        dx(m, r, n, kd, dy, id, o, false, true);
     }
 
-    void slice_bwd(int batch, int start_tok, int count, int n, const float* dy, int w_id) const {
-        const int W = p.config().width;
-        const PrecisionMode m = (n > 1) ? head_prec : PrecisionMode::Fp32;
-        detail::v71_gather_token_slice(ws.enc_final, ws.dx_tmp0, batch, start_tok, count, W, s);
-        dw(m, batch * count, n, W, dy, ws.dx_tmp0, w_id);
-        dx(m, batch * count, n, W, dy, w_id, ws.dx_tmp1, false);
-        detail::v71_scatter_add_token_slice(ws.dx_tmp1, ws.d_enc_h, batch, start_tok, count, W, s);
+    void slice_bwd(int batch, int st, int cnt, int n, const float* dy, int w_id) const {
+        const int W = p().config().width;
+        const PM m = (n > 1) ? head_prec : PM::Fp32;
+        detail::v71_gather_token_slice(b.ws->enc_final, b.ws->dx_tmp0, batch, st, cnt, W, s());
+        dw(m, batch * cnt, n, W, dy, b.ws->dx_tmp0, w_id);
+        dx(m, batch * cnt, n, W, dy, w_id, b.ws->dx_tmp1, false);
+        detail::v71_scatter_add_token_slice(b.ws->dx_tmp1, b.ws->d_enc_h, batch, st, cnt, W, s());
     }
 };
 
-template <typename ViewsT>
-ViewsT make_attn_bwd_views(const V71BlockActs& ba, const V71TrainWorkspace& ws) noexcept {
-    return {
-        ba.q_norm,
-        ba.k_norm,
-        ba.qgkv,
-        ba.attn_raw,
-        ba.attn_lse,
-        ws.dx_tmp1,
-        ws.dq_norm,
-        ws.dk_norm,
-        ws.dqgkv
-    };
+template <typename V>
+V mk_av(const V71BlockActs& b, const V71TrainWorkspace& w) noexcept {
+    const float *q = b.q_norm, *kn = b.k_norm, *g = b.qgkv, *ar = b.attn_raw, *l = b.attn_lse;
+    return {q, kn, g, ar, l, w.dx_tmp1, w.dq_norm, w.dk_norm, w.dqgkv};
 }
 
 void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d_logits) {
-    const V71ModelConfig& cfg = c.p.config();
-    const V71ParamIds& ids = c.p.ids();
-    const int cap = std::max(in.cand_cap, in.total_cands);
-    const int W = cfg.width;
+    const V71ModelConfig& cfg = c.p().config();
+    const V71ParamIds& ids = c.p().ids();
+    const int cap = std::max(in.cand_cap, in.total_cands), W = cfg.width;
+    const auto& ws = c.ws();
 
-    kernels::launch_v71_scorer_dot_softcap_bwd(
-        {in.total_cands, cap, W, cfg.logit_softcap, cfg.rms_eps},
-        {c.ws.score_h1,
-         c.w(ids.score3_w),
-         c.ws.score_h1_rstd,
-         c.ws.z_raw,
-         d_logits,
-         c.ws.d_cand_w0,
-         c.g(ids.score3_w)},
-        c.s
-    );
-    const auto& ws = c.ws;
-    c.gelu(cap, W, ws.score_h1_pre, ws.d_cand_w0, ws.d_cand_w1, ids.score1_b, true);
-    c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.score_n0, ids.score1_w, ws.d_cand_w0, c.g4_bf16);
-    c.rms(cap, ws.desc_out, -1, ws.score_n0_rstd, ws.d_cand_w0, ws.d_cand_w1);
-
-    // Desc branch (d_desc_out == ws.d_cand_w1).
-    c.bias(ws.d_cand_w1, ids.desc_b, cap, W);
-    c.lin_bwd(cap, W, 4 * W, ws.d_cand_w1, ws.desc_in, ids.desc_w, ws.d_desc_in, c.g4_bf16);
-
-    // Edit branch (d_edit_out == ws.d_cand_w1; bf16_a still holds d_cand_w1 from score_n0/desc_w!).
-    c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.edit_act, ids.edit2_w, ws.d_cand_w0, true);
-    c.gelu(cap, W, ws.edit_pre, ws.d_cand_w0, ws.d_cand_w1, ids.edit0_b, true);
-    c.lin_bwd(cap, W, 6 * W, ws.d_cand_w1, ws.edit_in, ids.edit0_w, ws.d_edit_in, c.g4_bf16);
-
-    kernels::launch_v71_scorer_edit_gather_bwd(
-        {in.batch, in.total_cands, cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps},
-        {in.tokens_f32,
-         c.ws.enc_final,
-         in.desc_i8,
-         in.offsets,
-         in.legal_count,
-         c.ws.d_edit_in,
-         c.ws.d_desc_in,
-         c.ws.d_enc_h,
-         c.g(ids.kind_emb),
-         c.g(ids.null_tile)},
-        c.s
-    );
+    const k::SoftCapConfig sc_cfg{in.total_cands, cap, W, cfg.logit_softcap, cfg.rms_eps};
+    const float *s3w = c.w(ids.score3_w), *rs = ws.score_h1_rstd;
+    float *w0 = ws.d_cand_w0, *ds3 = c.g(ids.score3_w);
+    const k::SoftCapBwdViews sc_v{ws.score_h1, s3w, rs, ws.z_raw, d_logits, w0, ds3};
+    k::launch_v71_scorer_dot_softcap_bwd(sc_cfg, sc_v, c.s());
+    const bool g4_w6_sc = c.g4_bf16 && (ws.edit_in_bf16 != kN) && (ws.desc_in_bf16 != kN) &&
+        (ws.edit_act_bf16 != kN) && (ws.score_n0_bf16 != kN) && ((W % 8) == 0);
+    const bool dual = g4_w6_sc && c.has_aux();
+    if (g4_w6_sc) {
+        Bf16* dy_b[2]{ws.bf16_a, dual ? ws.bf16_dy_alt : ws.bf16_a};
+        auto sc_lin = [&](int sl, int kdim, const Bf16* x_b, int id, float* dx_o) {
+            if (dual) {
+                c.fork_aux(sl);
+                c.dx_bf(cap, W, kdim, dy_b[sl], id, dx_o);
+                c.dw_bf(true, cap, W, kdim, dy_b[sl], x_b, id);
+                c.mark_aux_free(sl);
+            } else {
+                c.dw_bf(false, cap, W, kdim, dy_b[sl], x_b, id);
+                c.dx_bf(cap, W, kdim, dy_b[sl], id, dx_o);
+            }
+        };
+        const k::GeluBf16G4Views g0{ws.score_h1_pre, kN, kN, dy_b[0], kN, w0, c.g(ids.score1_b)};
+        k::launch_v71_gelu_erff_bwd_bf16_g4({cap, W, false}, g0, c.s());
+        sc_lin(0, W, ws.score_n0_bf16, ids.score1_w, w0);
+        const k::RmsNormBf16G4BwdViews
+            rv{ws.desc_out, kN, ws.score_n0_rstd, w0, ws.d_cand_w1, dy_b[1], kN, kN};
+        k::launch_v71_rmsnorm_bwd_bf16_g4({cap, W, cfg.rms_eps, false}, rv, c.s());
+        // desc_w and edit2_w share d_cand_w1 in dy_b[1]; sequence both dWs on aux_s before freeing.
+        if (dual) {
+            c.fork_aux(1);
+        }
+        c.dw_bf(dual, cap, W, 4 * W, dy_b[1], ws.desc_in_bf16, ids.desc_w);
+        c.dw_bf(dual, cap, W, W, dy_b[1], ws.edit_act_bf16, ids.edit2_w);
+        if (dual) {
+            c.mark_aux_free(1);
+        }
+        c.bias(ws.d_cand_w1, ids.desc_b, cap, W);
+        c.dx_bf(cap, W, 4 * W, dy_b[1], ids.desc_w, ws.d_desc_in);
+        c.dx_bf(cap, W, W, dy_b[1], ids.edit2_w, w0);
+        if (dual) {
+            c.join_aux(0);
+        }
+        const k::GeluBf16G4Views g1{ws.edit_pre, kN, kN, dy_b[0], kN, w0, c.g(ids.edit0_b)};
+        k::launch_v71_gelu_erff_bwd_bf16_g4({cap, W, false}, g1, c.s());
+        sc_lin(0, 6 * W, ws.edit_in_bf16, ids.edit0_w, ws.d_edit_in);
+    } else {
+        c.gelu(cap, W, ws.score_h1_pre, w0, ws.d_cand_w1, ids.score1_b, true);
+        c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.score_n0, ids.score1_w, w0, c.g4_bf16);
+        c.rms(cap, ws.desc_out, -1, ws.score_n0_rstd, w0, ws.d_cand_w1);
+        c.bias(ws.d_cand_w1, ids.desc_b, cap, W);
+        c.lin_bwd(cap, W, 4 * W, ws.d_cand_w1, ws.desc_in, ids.desc_w, ws.d_desc_in, c.g4_bf16);
+        c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.edit_act, ids.edit2_w, w0, true);
+        c.gelu(cap, W, ws.edit_pre, w0, ws.d_cand_w1, ids.edit0_b, true);
+        c.lin_bwd(cap, W, 6 * W, ws.d_cand_w1, ws.edit_in, ids.edit0_w, ws.d_edit_in, c.g4_bf16);
+    }
+    const k::ScorerEditV71Config
+        ecfg{in.batch, in.total_cands, cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps};
+    k::ScorerEditV71BwdViews
+        ev{in.tokens_f32, ws.enc_final, in.desc_i8, in.offsets, in.legal_count};
+    ev.d_edit_in = ws.d_edit_in;
+    ev.d_desc_in = ws.d_desc_in;
+    ev.d_enc_h = ws.d_enc_h;
+    ev.d_kind_emb = c.g(ids.kind_emb);
+    ev.d_null_tile = c.g(ids.null_tile);
+    k::launch_v71_scorer_edit_gather_bwd(ecfg, ev, c.s());
+    if (dual) {
+        c.join_aux(0);
+        c.join_aux(1);
+    }
 }
 
 void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71BackwardGrads& grads) {
-    const V71ModelConfig& cfg = c.p.config();
-    const V71ParamIds& ids = c.p.ids();
-    const int B = in.batch;
-    const int BT = B * kTokenCount;
-    const int W = cfg.width;
-
-    const auto& ws = c.ws;
-    const int C4 = cfg.critic_classes;
-    const int HB = cfg.hl_gauss_bins;
+    const V71ModelConfig& cfg = c.p().config();
+    const V71ParamIds& ids = c.p().ids();
+    const int B = in.batch, BT = B * kTokenCount, W = cfg.width;
+    const int C4 = cfg.critic_classes, HB = cfg.hl_gauss_bins;
+    const auto& ws = c.ws();
     bool has_dc = false;
-    if (grads.d_value_4c != nullptr) {
+    if (grads.d_value_4c != kN) {
         c.bias(grads.d_value_4c, ids.critic_4c_b, B, C4);
-        c.fdw(B, C4, W, grads.d_value_4c, ws.critic_out, ids.critic_4c_w);
-        c.fdx(B, C4, W, grads.d_value_4c, ids.critic_4c_w, ws.d_critic_w0, false);
+        c.flin(B, C4, W, grads.d_value_4c, ws.critic_out, ids.critic_4c_w, ws.d_critic_w0, false);
         has_dc = true;
         if (cfg.is_priv_critic) {
-            c.fdw(B, C4, W, grads.d_value_4c, ws.critic_out, ids.priv_delta_w);
-            c.fdx(B, C4, W, grads.d_value_4c, ids.priv_delta_w, ws.d_critic_w0, true);
+            auto* dv = grads.d_value_4c;
+            c.flin(B, C4, W, dv, ws.critic_out, ids.priv_delta_w, ws.d_critic_w0, true);
         }
     }
-    if (grads.d_value_hl != nullptr) {
+    if (grads.d_value_hl != kN) {
         c.bias(grads.d_value_hl, ids.critic_hl_b, B, HB);
-        c.fdw(B, HB, W, grads.d_value_hl, ws.critic_out, ids.critic_hl_w);
-        c.fdx(B, HB, W, grads.d_value_hl, ids.critic_hl_w, ws.d_critic_w0, has_dc);
+        c.flin(B, HB, W, grads.d_value_hl, ws.critic_out, ids.critic_hl_w, ws.d_critic_w0, has_dc);
     }
+    const float *sa = c.w(ids.simba_alpha), *inv = ws.critic_inv_norm;
+    float *c0 = ws.d_critic_w0, *c1 = ws.d_critic_w1, *dsa = c.g(ids.simba_alpha);
+    const k::SimBaV2V71BwdViews sv{ws.critic_h0, ws.critic_res, sa, inv, c0, c1, ws.dx_tmp0, dsa};
+    k::launch_v71_simbav2_bwd({B, W, cfg.rms_eps}, sv, c.s());
+    c.hlin(B, W, W, ws.dx_tmp0, ws.critic_h1, ids.simba_w2, c0, false);
+    c.gelu(B, W, ws.critic_h1_pre, c0, ws.dx_tmp0, -1);
+    c.hlin(B, W, W, ws.dx_tmp0, ws.critic_h0, ids.simba_w1, c1, true);
 
-    kernels::launch_v71_simbav2_bwd(
-        {B, W, cfg.rms_eps},
-        {ws.critic_h0,
-         ws.critic_res,
-         c.w(ids.simba_alpha),
-         ws.critic_inv_norm,
-         ws.d_critic_w0,
-         ws.d_critic_w1,
-         ws.dx_tmp0,
-         c.g(ids.simba_alpha)},
-        c.s
-    );
-    c.hdw(B, W, W, ws.dx_tmp0, ws.critic_h1, ids.simba_w2);
-    c.hdx(B, W, W, ws.dx_tmp0, ids.simba_w2, ws.d_critic_w0, false);
-    c.gelu(B, W, ws.critic_h1_pre, ws.d_critic_w0, ws.dx_tmp0, -1);
-    c.hdw(B, W, W, ws.dx_tmp0, ws.critic_h0, ids.simba_w1);
-    c.hdx(B, W, W, ws.dx_tmp0, ids.simba_w1, ws.d_critic_w1, true);
-
-    if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-        c.hdw(B, W, cfg.priv_feat_dim, ws.d_critic_w1, in.priv_feats_f32, ids.priv_proj_w);
+    if (cfg.is_priv_critic && in.priv_feats_f32 != kN) {
+        c.dw(c.head_prec, B, W, cfg.priv_feat_dim, c1, in.priv_feats_f32, ids.priv_proj_w);
     }
-    c.bias(ws.d_critic_w1, ids.pma_out_b, B, W);
-    c.hdw(B, W, cfg.pma_seeds * W, ws.d_critic_w1, ws.pma_pool, ids.pma_out_w);
-    c.hdx(B, W, cfg.pma_seeds * W, ws.d_critic_w1, ids.pma_out_w, ws.d_pma_pool, false);
-    kernels::launch_v71_pma4_bwd(
-        {B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()},
-        {c.w(ids.pma_q),
-         ws.pma_k,
-         ws.pma_v,
-         ws.pma_probs,
-         ws.d_pma_pool,
-         c.g(ids.pma_q),
-         ws.dx_tmp0,
-         ws.dx_tmp1},
-        c.s
-    );
-    c.hdw(BT, W, W, ws.dx_tmp0, ws.enc_final, ids.pma_k_w);
-    c.hdw(BT, W, W, ws.dx_tmp1, ws.enc_final, ids.pma_v_w);
+    c.bias(c1, ids.pma_out_b, B, W);
+    c.hlin(B, W, cfg.pma_seeds * W, c1, ws.pma_pool, ids.pma_out_w, ws.d_pma_pool, false);
+    const float* pq = c.w(ids.pma_q);
+    float* dpq = c.g(ids.pma_q);
+    const k::Pma4BwdViews
+        pv{pq, ws.pma_k, ws.pma_v, ws.pma_probs, ws.d_pma_pool, dpq, ws.dx_tmp0, ws.dx_tmp1};
+    k::launch_v71_pma4_bwd({B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()}, pv, c.s());
+    const bool dual = !grads.detach_critic_enc && c.has_aux();
+    if (dual) {
+        c.fork_aux(0);
+    }
+    c.dw(c.head_prec, BT, W, W, ws.dx_tmp0, ws.enc_final, ids.pma_k_w, false, dual);
+    c.dw(c.head_prec, BT, W, W, ws.dx_tmp1, ws.enc_final, ids.pma_v_w, false, dual);
+    if (dual) {
+        c.mark_aux_free(0);
+    }
     if (!grads.detach_critic_enc) {
-        c.hdx(BT, W, W, ws.dx_tmp0, ids.pma_k_w, ws.d_enc_h, true);
-        c.hdx(BT, W, W, ws.dx_tmp1, ids.pma_v_w, ws.d_enc_h, true);
+        c.dx(c.head_prec, BT, W, W, ws.dx_tmp0, ids.pma_k_w, ws.d_enc_h, true);
+        c.dx(c.head_prec, BT, W, W, ws.dx_tmp1, ids.pma_v_w, ws.d_enc_h, true);
+    }
+    if (dual) {
+        c.join_aux(0);
     }
 }
 
 void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71BackwardGrads& grads) {
-    const V71ModelConfig& cfg = c.p.config();
-    const V71ParamIds& ids = c.p.ids();
-    const int B = in.batch;
-    const int W = cfg.width;
-    const int R = cfg.belief_rank;
+    const V71ModelConfig& cfg = c.p().config();
+    const V71ParamIds& ids = c.p().ids();
+    const auto& ws = c.ws();
+    const int B = in.batch, W = cfg.width, R = cfg.belief_rank;
     const auto br = static_cast<std::size_t>(B) * static_cast<std::size_t>(R);
 
-    if (grads.d_b1_logits != nullptr || grads.d_b2b_logits != nullptr) {
-        float* db1_t = c.ws.dqgkv;
-        float* db1_s = db1_t + 34U * br;
-        float* db2b_t = db1_s + 4U * br;
-        float* db2b_s = db2b_t + 34U * br;
-        const bool do_b1 = (grads.d_b1_logits != nullptr);
-        const bool do_b2b = (grads.d_b2b_logits != nullptr);
-
-        const kernels::BeliefV71Config bcfg{B, R};
-        kernels::launch_v71_belief_bilinear_bwd(
-            bcfg,
-            {c.ws.b1_tile,
-             c.ws.b1_seat,
-             c.ws.b2b_tile,
-             c.ws.b2b_seat,
-             grads.d_b1_logits,
-             grads.d_b2b_logits,
-             do_b1 ? db1_t : nullptr,
-             do_b1 ? db1_s : nullptr,
-             do_b1 ? c.g(ids.b1_bias) : nullptr,
-             do_b2b ? db2b_t : nullptr,
-             do_b2b ? db2b_s : nullptr,
-             do_b2b ? c.g(ids.b2b_bias) : nullptr},
-            c.s
-        );
+    if (grads.d_b1_logits != kN || grads.d_b2b_logits != kN) {
+        float *db1_t = ws.dqgkv, *db1_s = db1_t + 34U * br;
+        float *db2b_t = db1_s + 4U * br, *db2b_s = db2b_t + 34U * br;
+        const bool do_b1 = (grads.d_b1_logits != kN), do_b2b = (grads.d_b2b_logits != kN);
+        k::BeliefV71BwdViews bv{ws.b1_tile, ws.b1_seat, ws.b2b_tile, ws.b2b_seat};
+        bv.db1_logits = grads.d_b1_logits;
+        bv.db2b_logits = grads.d_b2b_logits;
         if (do_b1) {
-            c.slice_bwd(B, 0, kTileFaces, R, db1_t, ids.b1_tile_w);
+            bv.db1_tile = db1_t;
+            bv.db1_seat = db1_s;
+            bv.db1_bias = c.g(ids.b1_bias);
+        }
+        if (do_b2b) {
+            bv.db2b_tile = db2b_t;
+            bv.db2b_seat = db2b_s;
+            bv.db2b_bias = c.g(ids.b2b_bias);
+        }
+        k::launch_v71_belief_bilinear_bwd({B, R}, bv, c.s());
+        const int bm = B * kTileFaces;
+        const PM tm = (R > 1) ? c.head_prec : PM::Fp32;
+        const bool dual = c.has_aux();
+        // Gather enc_final[0..33] once and scatter-add once for B1 + B2b tile projections.
+        detail::v71_gather_token_slice(ws.enc_final, ws.dx_tmp0, B, 0, kTileFaces, W, c.s());
+        if (dual) {
+            c.fork_aux(0);
+        }
+        if (do_b1) {
+            c.dw(tm, bm, R, W, db1_t, ws.dx_tmp0, ids.b1_tile_w, false, dual);
+        }
+        if (do_b2b) {
+            c.dw(tm, bm, R, W, db2b_t, ws.dx_tmp0, ids.b2b_tile_w, false, dual);
+        }
+        if (dual) {
+            c.mark_aux_free(0);
+        }
+        if (do_b1) {
+            c.dx(tm, bm, R, W, db1_t, ids.b1_tile_w, ws.dx_tmp1, false);
+        }
+        if (do_b2b) {
+            c.dx(tm, bm, R, W, db2b_t, ids.b2b_tile_w, ws.dx_tmp1, do_b1);
+        }
+        detail::v71_scatter_add_token_slice(ws.dx_tmp1, ws.d_enc_h, B, 0, kTileFaces, W, c.s());
+        if (dual) {
+            c.join_aux(0);
+        }
+        if (do_b1) {
             c.slice_bwd(B, kSelfSeatToken, kSeatTokens, R, db1_s, ids.b1_seat_w);
         }
         if (do_b2b) {
-            c.slice_bwd(B, 0, kTileFaces, R, db2b_t, ids.b2b_tile_w);
             c.slice_bwd(B, kSelfSeatToken + 1, 3, R, db2b_s, ids.b2b_seat_w);
         }
     }
-    if (grads.d_b2a_logits != nullptr) {
+    if (grads.d_b2a_logits != kN) {
         c.bias(grads.d_b2a_logits, ids.b2a_b, B * 3, 1);
         c.slice_bwd(B, kSelfSeatToken + 1, 3, 1, grads.d_b2a_logits, ids.b2a_w);
     }
-    if (grads.d_b3_hl != nullptr || grads.d_b3_cls != nullptr) {
-        const int HB = cfg.hl_gauss_bins;
-        const int BO = cfg.b3_outcome_classes;
+    if (grads.d_b3_hl != kN || grads.d_b3_cls != kN) {
+        const int HB = cfg.hl_gauss_bins, BO = cfg.b3_outcome_classes;
         bool has_b3 = false;
-        if (grads.d_b3_hl != nullptr) {
+        if (grads.d_b3_hl != kN) {
             c.bias(grads.d_b3_hl, ids.b3_hl_b, B, HB);
-            c.fdw(B, HB, 256, grads.d_b3_hl, c.ws.b3_act, ids.b3_hl_w);
-            c.fdx(B, HB, 256, grads.d_b3_hl, ids.b3_hl_w, c.ws.dx_tmp0, false);
+            c.flin(B, HB, 256, grads.d_b3_hl, ws.b3_act, ids.b3_hl_w, ws.dx_tmp0, false);
             has_b3 = true;
         }
-        if (grads.d_b3_cls != nullptr) {
+        if (grads.d_b3_cls != kN) {
             c.bias(grads.d_b3_cls, ids.b3_cls_b, B, BO);
-            c.fdw(B, BO, 256, grads.d_b3_cls, c.ws.b3_act, ids.b3_cls_w);
-            c.fdx(B, BO, 256, grads.d_b3_cls, ids.b3_cls_w, c.ws.dx_tmp0, has_b3);
+            c.flin(B, BO, 256, grads.d_b3_cls, ws.b3_act, ids.b3_cls_w, ws.dx_tmp0, has_b3);
         }
-        c.gelu(B, 256, c.ws.b3_pre, c.ws.dx_tmp0, c.ws.dx_tmp1, ids.b3_in_b);
-        c.hdw(B, 256, 2 * W, c.ws.dx_tmp1, c.ws.b3_in, ids.b3_in_w);
-        c.hdx(B, 256, 2 * W, c.ws.dx_tmp1, ids.b3_in_w, c.ws.dx_tmp0, false);
-        detail::v71_scatter_add_b3_pair(c.ws.dx_tmp0, c.ws.d_enc_h, B, W, c.s);
+        c.gelu(B, 256, ws.b3_pre, ws.dx_tmp0, ws.dx_tmp1, ids.b3_in_b);
+        c.hlin(B, 256, 2 * W, ws.dx_tmp1, ws.b3_in, ids.b3_in_w, ws.dx_tmp0, false);
+        detail::v71_scatter_add_b3_pair(ws.dx_tmp0, ws.d_enc_h, B, W, c.s());
     }
 }
 
 void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
-    const V71ModelConfig& cfg = c.p.config();
-    const V71ParamIds& ids = c.p.ids();
-    const PrecisionMode pr = c.p.precision();
-    const int B = in.batch;
-    const int BT = B * kTokenCount;
-    const int W = cfg.width;
-    const int H = cfg.heads;
-    const int HD = cfg.head_dim();
-    const int F = cfg.ff;
-    const int Q_ar = cfg.attnres_queries();
-    const std::size_t bt_sz = static_cast<std::size_t>(BT);
+    const V71ModelConfig& cfg = c.p().config();
+    const V71ParamIds& ids = c.p().ids();
+    const PM pr = c.p().precision();
+    const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
+    const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
+    const auto bt_sz = static_cast<std::size_t>(BT);
     const std::size_t bt_w = bt_sz * static_cast<std::size_t>(W);
-
-    const auto& ws = c.ws;
+    const auto& ws = c.ws();
     auto dv_at = [&](int idx) {
         return ws.dv_bank + static_cast<std::size_t>(idx) * bt_w;
     };
-    auto rms_sub = [&](const float* x, int g_id, const float* rstd, const float* dy, int s_idx) {
+    auto rms_sub = [&](const float* x, int g_id, const float* rs, const float* dy, int s_idx) {
         const auto su = static_cast<std::size_t>(s_idx);
-        c.rms(BT, x, g_id, rstd, dy, ws.dy_sub_bank + su * bt_w, ws.mean_da_bank + su * bt_sz);
+        c.rms(BT, x, g_id, rs, dy, ws.dy_sub_bank + su * bt_w, ws.mean_da_bank + su * bt_sz);
     };
-
     rms_sub(ws.enc_pre_final, ids.final_norm, ws.enc_final_rstd, ws.d_enc_h, cfg.sublayer_count());
-
     auto pull = [&](int src_k) {
-        kernels::launch_v71_sublayer_attnres_pull_bwd(
-            {BT, W, Q_ar, Q_ar, cfg.rms_eps},
-            {ws.v_bank,
-             c.w(ids.attnres_q),
-             ws.dy_sub_bank,
-             ws.alpha_bank,
-             ws.rstd_bank,
-             ws.dv_bank,
-             c.g(ids.attnres_q),
-             src_k,
-             Q_ar,
-             false,
-             ws.mean_da_bank},
-            c.s
-        );
+        const float* aq = c.w(ids.attnres_q);
+        float* daq = c.g(ids.attnres_q);
+        k::SublayerAttnResBwdViews
+            pv{ws.v_bank, aq, ws.dy_sub_bank, ws.alpha_bank, ws.rstd_bank, ws.dv_bank, daq};
+        pv.src_index = src_k;
+        pv.max_sources = Q_ar;
+        pv.mean_da_bank = ws.mean_da_bank;
+        k::launch_v71_sublayer_attnres_pull_bwd({BT, W, Q_ar, Q_ar, cfg.rms_eps}, pv, c.s());
     };
-
     for (int l = cfg.depth - 1; l >= 0; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b_ids = ids.blocks[lu];
         const auto& ba = ws.blocks[lu];
-        const int s_ff = 2 * l + 1;
-        const int s_attn = 2 * l;
+        const int s_ff = 2 * l + 1, s_attn = 2 * l;
 
-        // FFN sublayer backward.
         pull(s_ff + 1);
-        const float* dv_f = dv_at(s_ff + 1);
-        c.rms(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_f, ws.dx_tmp0);
+        c.rms(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_at(s_ff + 1), ws.dx_tmp0);
         c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
         c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
         c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
         rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
 
-        // Attention sublayer backward (routes dG into post-Norm ln_attn, NOT raw x_attn_in).
         pull(s_attn + 1);
         const float* dv_a = dv_at(s_attn + 1);
         c.rms(BT, ba.attn_out_pre, b_ids.post_attn_norm, ba.attn_post_rstd, dv_a, ws.dx_tmp0);
         c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
-        const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
+        const k::AttnG1Config acfg{B, kTokenCount, H, HD, false};
         if (c.g4_bf16) {
-            kernels::launch_v71_attn_g1_bwd_tc_g4(
-                acfg,
-                make_attn_bwd_views<kernels::AttnG1TcG4BwdViews>(ba, ws),
-                c.s
-            );
+            k::launch_v71_attn_g1_bwd_tc_g4(acfg, mk_av<k::AttnG1TcG4BwdViews>(ba, ws), c.s());
         } else {
-            kernels::launch_v71_attn_g1_bwd(
-                acfg,
-                make_attn_bwd_views<kernels::AttnG1BwdViews>(ba, ws),
-                c.s
-            );
+            k::launch_v71_attn_g1_bwd(acfg, mk_av<k::AttnG1BwdViews>(ba, ws), c.s());
         }
-        kernels::launch_v71_qk_rmsnorm_bwd(
-            {BT, H, HD, 4 * W, cfg.rms_eps},
-            {ba.qgkv,
-             c.w(b_ids.q_norm),
-             c.w(b_ids.k_norm),
-             ba.q_rstd,
-             ba.k_rstd,
-             ws.dq_norm,
-             ws.dk_norm,
-             ws.dqgkv,
-             c.g(b_ids.q_norm),
-             c.g(b_ids.k_norm)},
-            c.s
-        );
+        const float *qn = c.w(b_ids.q_norm), *kn = c.w(b_ids.k_norm);
+        float *dqn = c.g(b_ids.q_norm), *dkn = c.g(b_ids.k_norm);
+        const k::QkRmsNormBwdViews
+            qkv{ba.qgkv, qn, kn, ba.q_rstd, ba.k_rstd, ws.dq_norm, ws.dk_norm, ws.dqgkv, dqn, dkn};
+        k::launch_v71_qk_rmsnorm_bwd({BT, H, HD, 4 * W, cfg.rms_eps}, qkv, c.s());
         c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
         rms_sub(ba.x_attn_in, b_ids.norm_attn, ba.ln_attn_rstd, ws.dx_tmp0, s_attn);
     }
-
-    // Stem backward (source 0 -> stem_norm -> roles + feat_b + feat_w).
     pull(0);
     c.rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
-    detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s);
+    detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s());
     c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
     c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
 }
@@ -550,7 +522,10 @@ void V71PolicyTrainer::backward(
     const bool g4_bf16 =
         (params.precision() == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
     const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
-    const BwdCtx ctx{cublas_, params, ws, optim, stream, g4_bf16, head_prec};
+    auto* acb = aux_cublas_.get();
+    const detail::V71EncBwdW3Ctx
+        w3{&cublas_, acb, &params, &ws, &optim, stream, aux_stream_, ev_dy_ready_, ev_dw_free_};
+    const BwdCtx ctx{w3, g4_bf16, head_prec};
     bool has_enc_grad = false;
 
     const int eff_cap = std::max(in.cand_cap, in.total_cands);
@@ -575,17 +550,6 @@ void V71PolicyTrainer::backward(
             (ws.v_bank_bf16 != nullptr) && (ws.dy_sub_bank_bf16 != nullptr) && !ws.blocks.empty() &&
             (ws.blocks[0].ln_attn_bf16 != nullptr);
         if (g4_w3) {
-            const detail::V71EncBwdW3Ctx w3{
-                &cublas_,
-                aux_cublas_.get(),
-                &params,
-                &ws,
-                &optim,
-                stream,
-                aux_stream_,
-                ev_dy_ready_,
-                ev_dw_free_
-            };
             detail::v71_backward_encoder_w3_g4(w3, in);
         } else {
             backward_encoder(ctx, in);

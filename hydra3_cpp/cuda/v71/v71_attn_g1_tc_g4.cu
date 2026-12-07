@@ -52,6 +52,10 @@ __host__ __device__ __forceinline__ constexpr Sz sz(int x) noexcept {
     return static_cast<Sz>(x);
 }
 
+__host__ __device__ __forceinline__ constexpr bool has_view(const void* a, const void* b) noexcept {
+    return (a != nullptr) || (b != nullptr);
+}
+
 template <typename Dst, typename Val>
 DEV_INL void st_if(bool ok, Dst* base, Sz off, Val val) {
     if (ok) {
@@ -375,7 +379,7 @@ __global__ __launch_bounds__(
 // 16 KiB SMEM (3x 40x64 buffers, register-local D_i) + 80R zero-spill -> 6 CTAs/SM on sm_120.
 __global__ __launch_bounds__(
     kThreads,
-    8
+    6
 ) void v71_attn_g1_bwd_bf16_tc_g4_kernel(AttnG1Config cfg, AttnG1TcG4BwdViews v, float scale) {
     __shared__ AttnBwdSmem smem;
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
@@ -421,13 +425,9 @@ __global__ __launch_bounds__(
             }
             acc = shfl_sum<4>(acc);
             const float d_shuf = __shfl_sync(kFullMask, acc, (lane & 12) << 1);
-            if (it == 0 && lane < 16) {
+            if (it == (lane >> 4)) {
                 d_i0 = d_shuf;
-            } else if (it == 1 && lane >= 16) {
-                d_i0 = d_shuf;
-            } else if (it == 2 && lane < 16) {
-                d_i1 = d_shuf;
-            } else if (it == 3 && lane >= 16) {
+            } else if (it == 2 + (lane >> 4)) {
                 d_i1 = d_shuf;
             }
         }
@@ -479,15 +479,16 @@ __global__ __launch_bounds__(
     dsa[2].z = dsa[2].w = 0U;
 
     // 5-6. Compute dQ = dS @ K, then stage P and dS into SMEM for Phase 2 transposed loads.
-    if (v.dq_norm != nullptr) {
-        mma_store(smem.u_k_ds.mat, dsa, v.dq_norm, nullptr, hl.no, hl.w);
+    if (has_view(v.dq_norm, v.dq_norm_bf16)) {
+        mma_store(smem.u_k_ds.mat, dsa, v.dq_norm, v.dq_norm_bf16, hl.no, hl.w);
     }
     __syncthreads();  // Barrier 2: sk and sv reads done; alias buffers with sds and sp.
-    const bool want_dv = (v.dqgkv != nullptr) || (v.dqgkv_gv_bf16_out != nullptr);
+    const bool want_dv = has_view(v.dqgkv, v.dqgkv_gv_bf16_out),
+               want_dk = has_view(v.dk_norm, v.dk_norm_bf16);
     if (want_dv) {
         store_p(smem.u_v_p_q.pmat, pa);
     }
-    if (v.dk_norm != nullptr) {
+    if (want_dk) {
         store_p(smem.u_k_ds.pmat, dsa);
     }
     __syncthreads();  // Barrier 3: sp and sds ready for Phase 2.
@@ -498,19 +499,22 @@ __global__ __launch_bounds__(
         load_tr_p(a_tr, smem.u_v_p_q.pmat);
         mma_store(smem.sdo, a_tr, v.dqgkv, v.dqgkv_gv_bf16_out, hl.vo, 4U * hl.w);
     }
-    if (v.dk_norm != nullptr) {
+    if (want_dk) {
         __syncthreads();  // Barrier 4: sp reads done across CTA.
         load_mat_smem(smem.u_v_p_q.mat, v.q_norm, v.q_norm_bf16, hl.no, hl.w);
         load_tr_p(a_tr, smem.u_k_ds.pmat);
         __syncthreads();  // Barrier 5: sq ready in u_v_p_q.
-        mma_store(smem.u_v_p_q.mat, a_tr, v.dk_norm, nullptr, hl.no, hl.w);
+        mma_store(smem.u_v_p_q.mat, a_tr, v.dk_norm, v.dk_norm_bf16, hl.no, hl.w);
     }
 }
 
 #undef DEV_INL
 
-constexpr bool has_view(const void* a, const void* b) noexcept {
-    return (a != nullptr) || (b != nullptr);
+void cast_if(const AttnG1Config& c, const float* src, Bf16* dst, cudaStream_t s) {
+    if (dst != nullptr) {
+        const Sz n = sz(c.batch) * sz(c.seq_len) * sz(c.heads) * sz(c.head_dim);
+        launch_v71_cast_f32_to_bf16(src, dst, n, false, 0ULL, 0U, s);
+    }
 }
 
 void ensure_smem_carveout(cudaStream_t s) noexcept {
@@ -528,73 +532,69 @@ void ensure_smem_carveout(cudaStream_t s) noexcept {
 }  // namespace
 
 void launch_v71_attn_g1_fwd_tc_g4(
-    const AttnG1Config& cfg,
+    const AttnG1Config& c,
     const AttnG1TcG4FwdViews& v,
     cudaStream_t s
 ) {
-    if (cfg.batch <= 0) {
+    if (c.batch <= 0) {
         return;
     }
-    if (cfg.seq_len != kS || cfg.head_dim != kD) {
+    if (c.seq_len != kS || c.head_dim != kD) {
         if (v.q_norm == nullptr || v.k_norm == nullptr || v.qgkv == nullptr ||
             v.out_gated == nullptr ||
             (v.attn_raw_bf16_out != nullptr && v.attn_raw_out == nullptr)) {
             throw std::invalid_argument("v71_attn_g1_fwd_tc_g4: fallback requires FP32 views");
         }
         launch_v71_attn_g1_fwd(
-            cfg,
+            c,
             {v.q_norm, v.k_norm, v.qgkv, v.out_gated, v.lse_out, v.attn_raw_out, v.g1_head_stats},
             s
         );
-        const Sz n = sz(cfg.batch) * sz(cfg.seq_len) * sz(cfg.heads) * sz(cfg.head_dim);
-        if (v.out_gated_bf16 != nullptr) {
-            launch_v71_cast_f32_to_bf16(v.out_gated, v.out_gated_bf16, n, false, 0ULL, 0U, s);
-        }
-        if (v.attn_raw_bf16_out != nullptr) {
-            launch_v71_cast_f32_to_bf16(v.attn_raw_out, v.attn_raw_bf16_out, n, false, 0ULL, 0U, s);
-        }
+        cast_if(c, v.out_gated, v.out_gated_bf16, s);
+        cast_if(c, v.attn_raw_out, v.attn_raw_bf16_out, s);
         return;
     }
-    if (cfg.heads <= 0 || !has_view(v.q_norm, v.q_norm_bf16) ||
-        !has_view(v.k_norm, v.k_norm_bf16) || !has_view(v.qgkv, v.qgkv_bf16) ||
-        !has_view(v.out_gated, v.out_gated_bf16)) {
+    if (c.heads <= 0 || !has_view(v.q_norm, v.q_norm_bf16) || !has_view(v.k_norm, v.k_norm_bf16) ||
+        !has_view(v.qgkv, v.qgkv_bf16) || !has_view(v.out_gated, v.out_gated_bf16)) {
         throw std::invalid_argument("v71_attn_g1_fwd_tc_g4: invalid heads or null required view");
     }
     ensure_smem_carveout(s);
-    const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
-    v71_attn_g1_fwd_bf16_tc_g4_kernel<<<blocks, kThreads, 0, s>>>(cfg, v, kScale);
+    const unsigned int blocks = static_cast<unsigned int>(c.batch * c.heads);
+    v71_attn_g1_fwd_bf16_tc_g4_kernel<<<blocks, kThreads, 0, s>>>(c, v, kScale);
 }
 
 void launch_v71_attn_g1_bwd_tc_g4(
-    const AttnG1Config& cfg,
+    const AttnG1Config& c,
     const AttnG1TcG4BwdViews& v,
     cudaStream_t s
 ) {
-    if (cfg.batch <= 0) {
+    if (c.batch <= 0) {
         return;
     }
-    if (cfg.seq_len != kS || cfg.head_dim != kD) {
+    if (c.seq_len != kS || c.head_dim != kD) {
         if (v.q_norm == nullptr || v.k_norm == nullptr || v.qgkv == nullptr ||
             v.attn_raw == nullptr || v.lse == nullptr || v.d_out_gated == nullptr ||
-            v.dqgkv_gv_bf16_out != nullptr) {
+            v.dqgkv_gv_bf16_out != nullptr || (v.dq_norm_bf16 != nullptr && v.dq_norm == nullptr) ||
+            (v.dk_norm_bf16 != nullptr && v.dk_norm == nullptr)) {
             throw std::invalid_argument("v71_attn_g1_bwd_tc_g4: fallback requires FP32 views");
         }
-        AttnG1BwdViews bv{v.q_norm, v.k_norm, v.qgkv, v.attn_raw, v.lse, v.d_out_gated};
-        bv.dq_norm = v.dq_norm;
+        AttnG1BwdViews bv{v.q_norm, v.k_norm, v.qgkv, v.attn_raw, v.lse, v.d_out_gated, v.dq_norm};
         bv.dk_norm = v.dk_norm;
         bv.dqgkv = v.dqgkv;
-        launch_v71_attn_g1_bwd(cfg, bv, s);
+        launch_v71_attn_g1_bwd(c, bv, s);
+        cast_if(c, v.dq_norm, v.dq_norm_bf16, s);
+        cast_if(c, v.dk_norm, v.dk_norm_bf16, s);
         return;
     }
-    if (cfg.heads <= 0 || !has_view(v.q_norm, v.q_norm_bf16) ||
-        !has_view(v.k_norm, v.k_norm_bf16) || !has_view(v.qgkv, v.qgkv_bf16) ||
-        !has_view(v.attn_raw, v.attn_raw_bf16) || v.lse == nullptr ||
-        !has_view(v.d_out_gated, v.d_out_gated_bf16) || !has_view(v.dqgkv, v.dqgkv_gv_bf16_out)) {
+    if (c.heads <= 0 || !has_view(v.q_norm, v.q_norm_bf16) || !has_view(v.k_norm, v.k_norm_bf16) ||
+        !has_view(v.qgkv, v.qgkv_bf16) || !has_view(v.attn_raw, v.attn_raw_bf16) ||
+        v.lse == nullptr || !has_view(v.d_out_gated, v.d_out_gated_bf16) ||
+        !has_view(v.dqgkv, v.dqgkv_gv_bf16_out)) {
         throw std::invalid_argument("v71_attn_g1_bwd_tc_g4: invalid heads or null required view");
     }
     ensure_smem_carveout(s);
-    const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
-    v71_attn_g1_bwd_bf16_tc_g4_kernel<<<blocks, kThreads, 0, s>>>(cfg, v, kScale);
+    const unsigned int blocks = static_cast<unsigned int>(c.batch * c.heads);
+    v71_attn_g1_bwd_bf16_tc_g4_kernel<<<blocks, kThreads, 0, s>>>(c, v, kScale);
 }
 
 }  // namespace hydra3::v71::kernels

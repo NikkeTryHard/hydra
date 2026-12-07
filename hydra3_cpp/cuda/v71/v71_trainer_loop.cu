@@ -114,7 +114,7 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
     constexpr std::nullptr_t kN = nullptr;
     const bool use_dual = (ctx.aux_cublas != kN) && (ctx.aux_stream != kN) &&
         (ctx.ev_dy_ready != kN) && (ctx.ev_dw_free != kN) && (ws.bf16_dy_alt != kN);
-    const bool use_coeff_gemm = (ws.ar_coeff_bf16 != kN) && ((BT % 8) == 0);
+    const bool use_coeff_gemm = (ws.ar_coeff_bf16 != kN) && (W <= 512);
     const cudaEvent_t* ev_cr = (ctx.ev_dy_ready != kN) ? (ctx.ev_dy_ready + 2) : kN;
     const cudaEvent_t* ev_cf = (ctx.ev_dw_free != kN) ? (ctx.ev_dw_free + 2) : kN;
     const bool use_async_dq = use_coeff_gemm && use_dual && (ws.ar_coeff_bf16_alt != kN) &&
@@ -206,17 +206,16 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         if (do_dq) {
             const auto* vbk = ws.v_bank_bf16 + static_cast<std::size_t>(sk) * bt_w;
             float* dqd = g(ids.attnres_q) + static_cast<std::size_t>(q0) * w_sz;
-            constexpr auto kDt = GemmDtype::BF16_OUT_FP32;
-            constexpr auto kEp = GemmEpilogue::Default;
-            const GemmKey dk{ndq, W, BT, kDt, false, false, kEp, true};
+            const kernels::AttnResDqBf16G4Views dqv{cbf, vbk, dqd, ndq};
+            const kernels::SublayerAttnResConfig dq_cfg{BT, W, ndq, Q_ar, cfg.rms_eps};
             if (async_dq) {
                 cuda_check(cudaEventRecord(ev_cr[cs], s), "v71 bwd rec coeff_ready");
                 cuda_check(cudaStreamWaitEvent(ctx.aux_stream, ev_cr[cs], 0U), "aux wait coeff");
-                ctx.aux_cublas->gemm(dk, cbf, vbk, dqd, kN, kN, ctx.aux_stream);
+                kernels::launch_v71_attnres_dq_bf16_g4(dq_cfg, dqv, ctx.aux_stream);
                 cuda_check(cudaEventRecord(ev_cf[cs], ctx.aux_stream), "v71 bwd rec coeff_free");
                 coeff_busy[cs] = true;
             } else {
-                ctx.cublas->gemm(dk, cbf, vbk, dqd, kN, kN, s);
+                kernels::launch_v71_attnres_dq_bf16_g4(dq_cfg, dqv, s);
             }
         }
     };
@@ -289,10 +288,11 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
         const int s1 = take_slot();
         const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
+        const float* fb = g4_w4 ? w(b_ids.ff0_b) : kN;
         const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
         const kernels::GeluBf16G4Views
-            gv{fpre_f, kN, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
-        kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT, F, false}, gv, s);
+            gv{fpre_f, fb, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
+        kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT, F, g4_w4}, gv, s);
         enc_lin(F, W, s1, ba.ln_ff_bf16, ba.ln_ff, b_ids.ff0_w, dx0_f, dx0_b);
         const Bf16* xff_b = g4_w5 ? ba.x_ff_in_bf16 : kN;
         rms_sub(ba.x_ff_in, xff_b, b_ids.norm_ff, ba.ln_ff_rstd, dx0_f, dx0_b, s_ff);
@@ -305,14 +305,16 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         const auto* ag_bf = (HD == 64) ? ba.attn_gated_bf16 : kN;
         enc_lin(W, W, s2, ag_bf, ba.attn_gated, b_ids.attn_out_w, dx1_f, dx1_b);
         const int s3_pre = g4_w4 ? take_slot() : -1;
-        float *dqn = ws.dq_norm, *dkn = ws.dk_norm;
+        const bool g4_w6_qk = g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
+        float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
+        Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN, *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
         const float* ls = ba.attn_lse;
         const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16, *qb = g4_w4 ? ba.qgkv_bf16 : kN;
         kernels::AttnG1TcG4BwdViews av{};
         if (g4_w4) {
             const Bf16* rb = ba.attn_raw_bf16;
             Bf16* dyg = dy_buf[s3_pre];
-            av = {kN, kN, kN, kN, ls, kN, dqn, dkn, kN, qn, kn, qb, rb, dx1_b, dyg};
+            av = {kN, kN, kN, kN, ls, kN, dqn, dkn, kN, qn, kn, qb, rb, dx1_b, dyg, dqn_b, dkn_b};
         } else {
             av = {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_raw, ls, dx1_f, dqn, dkn, ws.dqgkv};
         }
@@ -321,8 +323,10 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
         const float *qw = w(b_ids.q_norm), *kw = w(b_ids.k_norm);
         float *dqg = g(b_ids.q_norm), *dkg = g(b_ids.k_norm);
-        const kernels::QkRmsNormBf16G4BwdViews
-            qkv{qf, qw, kw, ba.q_rstd, ba.k_rstd, dqn, dkn, gv_in, kN, dy_buf[s3], dqg, dkg, qb};
+        kernels::QkRmsNormBf16G4BwdViews qkv{};
+        qkv = {qf, qw, kw, ba.q_rstd, ba.k_rstd, dqn, dkn, gv_in, kN, dy_buf[s3], dqg, dkg, qb};
+        qkv.dq_norm_bf16 = dqn_b;
+        qkv.dk_norm_bf16 = dkn_b;
         kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
         enc_lin(4 * W, W, s3, ba.ln_attn_bf16, ba.ln_attn, b_ids.qgkv_w, dx0_f, dx0_b);
         const Bf16* xat_b = g4_w5 ? ba.x_attn_in_bf16 : kN;
