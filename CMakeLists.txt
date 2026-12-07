@@ -134,15 +134,5 @@ if(NOT _hydra3_build_info_rc EQUAL 0)
     message(FATAL_ERROR "scripts/gen_build_info.py failed with exit code ${_hydra3_build_info_rc}")
 endif()
 set_source_files_properties("${HYDRA3_BUILD_INFO_GEN}" PROPERTIES GENERATED TRUE)
-add_custom_target(hydra3_build_info_stamp ALL
-    COMMAND ${HYDRA3_PYTHON3} "${CMAKE_SOURCE_DIR}/scripts/gen_build_info.py"
-        --repo-dir "${CMAKE_SOURCE_DIR}"
-        --out "${HYDRA3_BUILD_INFO_GEN}"
-        --build-type "${CMAKE_BUILD_TYPE}"
-        --cuda-archs "${HYDRA3_BUILD_INFO_CUDA_ARCHS}"
-    BYPRODUCTS "${HYDRA3_BUILD_INFO_GEN}"
-    COMMENT "Checking Hydra3 build provenance"
-    VERBATIM
-)
 
 add_subdirectory(hydra3_cpp)

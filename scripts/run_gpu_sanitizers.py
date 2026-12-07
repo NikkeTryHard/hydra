@@ -2,12 +2,17 @@
 """Parallel GPU compute-sanitizer memcheck and racecheck runner under CUDA MPS."""
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
+from functools import cache
 
 from _mps import mps_session
 
@@ -59,30 +64,38 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         args = ["--gtest_brief=1", *([f"--gtest_filter={flt}"] if flt else [])]
         return (tool, f"{name}{suf}", f"{nn}/{name}", args, env or {})
 
-    # LPT order: heaviest racecheck and memcheck jobs first, smaller backfill at tail.
+    # True LPT order (profiled wall times desc) so long-tail jobs start at t=0
+    # and short jobs completely backfill behind them under CUDA MPS.
     jobs = [
-        gt("racecheck", "hydra3_gtest_attn"),
-        gt("racecheck", "hydra3_gtest_mxfp8"),
-        gt("racecheck", "hydra3_gtest_g4"),
+        gt("memcheck", "hydra3_gtest_v71_rl"),
+        gt("racecheck", "hydra3_gtest_v71_fp32"),
+        gt("memcheck", "hydra3_gtest_v7_rl"),
+        gt("racecheck", "hydra3_gtest_g4_wave6"),
         gt("memcheck", "hydra3_gtest_g4_wave3"),
         gt("memcheck", "hydra3_gtest_g4_wave4"),
-        gt("memcheck", "hydra3_gtest_g4_wave5"),
-        gt("memcheck", "hydra3_gtest_g4_wave6"),
-        gt("memcheck", "hydra3_gtest_v7_rl"),
-        gt("memcheck", "hydra3_gtest_v7_rl_run5"),
+        gt("racecheck", "hydra3_gtest_mxfp8"),
+        gt("racecheck", "hydra3_gtest_g4"),
+        gt("racecheck", "hydra3_gtest_attn"),
+        gt("racecheck", "hydra3_gtest_v71_kernels"),
+        gt("racecheck", "hydra3_gtest_v71_rl", V71RL_RC),
+        gt("racecheck", "hydra3_gtest_v71_wire"),
         ("memcheck", "mahcu_cuda_parity", mahcu, [assets], {}),
+        gt("racecheck", "hydra3_gtest_g4_wave5"),
+        gt("memcheck", "hydra3_gtest_g4_wave6"),
+        gt("memcheck", "hydra3_gtest_g4_wave5"),
+        gt("memcheck", "hydra3_gtest_v7_rl_run5"),
     ]
     if os.environ.get("HYDRA3_RACECHECK_MAHCU") == "1":
         jobs.append(("racecheck", "mahcu_cuda_parity", mahcu, [assets], {}))
     if full:
         jobs += [
+            gt("racecheck", "hydra3_gtest_g4_wave6", "", g4_env, " (forced-g4)"),
+            gt("memcheck", "hydra3_gtest_g4_wave3", "", g4_env, " (forced-g4)"),
+            gt("memcheck", "hydra3_gtest_g4_wave4", "", g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4", "", g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4_wave3", G4W3_RC, g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4_wave4", G4W4_RC, g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4_wave5", "", g4_env, " (forced-g4)"),
-            gt("racecheck", "hydra3_gtest_g4_wave6", "", g4_env, " (forced-g4)"),
-            gt("memcheck", "hydra3_gtest_g4_wave3", "", g4_env, " (forced-g4)"),
-            gt("memcheck", "hydra3_gtest_g4_wave4", "", g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4_wave5", "", g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4_wave6", "", g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4", "", g4_env, " (forced-g4)"),
@@ -91,20 +104,14 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
     jobs += [
         gt("racecheck", "hydra3_gtest_g4_wave3", G4W3_RC),
         gt("racecheck", "hydra3_gtest_g4_wave4", G4W4_RC),
-        gt("racecheck", "hydra3_gtest_g4_wave5"),
-        gt("racecheck", "hydra3_gtest_g4_wave6"),
         gt("racecheck", "hydra3_gtest_v7_rl", V7RL_RC),
-        gt("racecheck", "hydra3_gtest_v71_rl", V71RL_RC),
         gt("racecheck", "hydra3_gtest_v7_rl_run5"),
     ]
     jobs.extend(
         gt("racecheck", n)
         for n in (
             "hydra3_gtest_v8_kernels",
-            "hydra3_gtest_v71_kernels",
             "hydra3_gtest_v71_bc_loss",
-            "hydra3_gtest_v71_fp32",
-            "hydra3_gtest_v71_wire",
             "hydra3_gtest_v71_phase5",
             "hydra3_gtest_ln",
             "hydra3_gtest_v7",
@@ -123,7 +130,6 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
             "hydra3_gtest_v71_bc_loss",
             "hydra3_gtest_v71_fp32",
             "hydra3_gtest_v71_wire",
-            "hydra3_gtest_v71_rl",
             "hydra3_gtest_v71_phase5",
             "hydra3_gtest_ln",
             "hydra3_gtest_v7",
@@ -149,11 +155,63 @@ def run_job(idx: int, job: tuple, san: str, rc_w: int) -> tuple[str, int, float,
     return f"{tool}:{label}", p.returncode, time.monotonic() - t0, p.stdout
 
 
+@cache
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@cache
+def _san_env_sig(san: str, assets: str) -> str:
+    san_ver = subprocess.run([san, "--version"], capture_output=True, text=True, check=False).stdout
+    drv = subprocess.run(
+        ["nvidia-smi", "--query-gpu=driver_version,name", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    assets_sig = []
+    if os.path.isdir(assets):
+        for fn in sorted(os.listdir(assets)):
+            fp = os.path.join(assets, fn)
+            if os.path.isfile(fp):
+                st = os.stat(fp)
+                assets_sig.append((fn, st.st_size, st.st_mtime_ns))
+    raw = json.dumps(
+        [san_ver.strip(), drv.strip(), COMMON, RC_KNS, assets_sig], separators=(",", ":")
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _job_cache_key(job: tuple, env_sig: str) -> str:
+    tool, _label, exe, args, extra_env = job
+    payload = [1, tool, _file_sha256(exe), args, sorted(extra_env.items()), env_sig]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+
+def _write_cache_marker(path: str, meta: dict) -> None:
+    os.makedirs(parent := os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".tmp_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Parallel GPU compute-sanitizer gate.")
     ap.add_argument("build_dir")
     ap.add_argument("assets_dir")
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--filter", default="", help="Substring filter on '<tool>:<label>'")
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("HYDRA3_SANITIZER_JOBS", "4")))
     ap.add_argument("--serial", action="store_true")
     a = ap.parse_args()
@@ -166,6 +224,8 @@ def main() -> int:
     jobs = 1 if a.serial else max(1, a.jobs)
     rc_w = int(os.environ.get("HYDRA3_RACECHECK_WORKERS") or max(1, (os.cpu_count() or 8) // jobs))
     queue = build_jobs(a.build_dir, a.assets_dir, a.full)
+    if a.filter:
+        queue = [j for j in queue if a.filter in f"{j[0]}:{j[1]}"]
     missing = sorted(
         {j[2] for j in queue if not (os.path.isfile(j[2]) and os.access(j[2], os.X_OK))}
     )
@@ -173,24 +233,46 @@ def main() -> int:
         for m in missing:
             print(f"ERROR: executable not found: {m}", file=sys.stderr)
         return 2
+    use_cache = not (
+        a.no_cache
+        or os.environ.get("HYDRA3_SANITIZER_NO_CACHE", "").lower() in ("1", "true", "yes")
+    )
+    cache_dir = os.path.join(os.path.abspath(a.build_dir), "sanitizer_cache")
+    env_sig = _san_env_sig(san, a.assets_dir) if use_cache else ""
+    to_run: list[tuple[int, tuple, str]] = []
+    cached_n = 0
+    for i, j in enumerate(queue):
+        key = _job_cache_key(j, env_sig) if use_cache else ""
+        cpath = os.path.join(cache_dir, f"{key[:32]}.json") if use_cache else ""
+        if use_cache and os.path.isfile(cpath):
+            cached_n += 1
+        else:
+            to_run.append((i, j, cpath))
     t0 = time.monotonic()
     print(
-        f"[compute-sanitizer] running {len(queue)} jobs (jobs={jobs}, rc_workers={rc_w}, full={int(a.full)})",
+        f"[compute-sanitizer] running {len(to_run)}/{len(queue)} jobs "
+        f"({cached_n} cached, jobs={jobs}, rc_workers={rc_w}, full={int(a.full)})",
         flush=True,
     )
     failed = []
-    with mps_session(), ThreadPoolExecutor(max_workers=jobs) as pool:
-        for fut in as_completed(pool.submit(run_job, i, j, san, rc_w) for i, j in enumerate(queue)):
-            name, rc, dt, out = fut.result()
-            if rc == 0:
-                print(f"[PASS {dt:.1f}s] {name}", flush=True)
-            else:
-                failed.append(name)
-                print(
-                    f"=== BEGIN LOG: {name} ===\n{out.rstrip()}\n=== END LOG: {name} ===",
-                    file=sys.stderr,
-                )
-                print(f"[FAIL {dt:.1f}s] {name} (exit={rc})", file=sys.stderr, flush=True)
+    if to_run:
+        with mps_session(), ThreadPoolExecutor(max_workers=min(jobs, len(to_run))) as pool:
+            futs = {pool.submit(run_job, i, j, san, rc_w): cpath for i, j, cpath in to_run}
+            for fut in as_completed(futs):
+                name, rc, dt, out = fut.result()
+                cpath = futs[fut]
+                if rc == 0:
+                    if use_cache and cpath:
+                        with suppress(OSError):
+                            _write_cache_marker(cpath, {"job": name, "dt": round(dt, 2)})
+                    print(f"[PASS {dt:.1f}s] {name}", flush=True)
+                else:
+                    failed.append(name)
+                    print(
+                        f"=== BEGIN LOG: {name} ===\n{out.rstrip()}\n=== END LOG: {name} ===",
+                        file=sys.stderr,
+                    )
+                    print(f"[FAIL {dt:.1f}s] {name} (exit={rc})", file=sys.stderr, flush=True)
     dt = time.monotonic() - t0
     if failed:
         print(
@@ -199,7 +281,8 @@ def main() -> int:
         )
         return 1
     print(
-        f"OK: {len(queue)} GPU compute-sanitizer jobs passed in {dt:.1f}s (jobs={jobs}, rc_workers={rc_w})"
+        f"OK: {len(queue)} GPU compute-sanitizer jobs passed in {dt:.1f}s "
+        f"({cached_n} cached, {len(to_run)} ran, jobs={jobs}, rc_workers={rc_w})"
     )
     return 0
 

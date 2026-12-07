@@ -223,9 +223,13 @@ def main() -> int:
             raw_bytes = path.read_bytes()
             lines = raw_bytes.count(b"\n")
             if lines > max_lines:
-                warns.append(f"NOTE: file >{max_lines} lines (recommended cap): {rel} ({lines} lines)")
+                warns.append(
+                    f"NOTE: file >{max_lines} lines (recommended cap): {rel} ({lines} lines)"
+                )
             elif lines > new_max and rel not in legacy:
-                warns.append(f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)")
+                warns.append(
+                    f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)"
+                )
             raw = raw_bytes.decode("utf-8", errors="replace")
             if "#pragma" in raw:
                 fails += bad_lines(path, raw, PRAGMA_RE, f"unapproved pragma in {rel}")

@@ -74,10 +74,27 @@ else()
     set(HYDRA3_HAS_BC_RUST_LIB FALSE)
 endif()
 
+set(_hydra3_build_info_always "${CMAKE_BINARY_DIR}/generated/.build_info_always")
+set_source_files_properties("${_hydra3_build_info_always}" PROPERTIES SYMBOLIC TRUE)
+add_custom_command(
+    OUTPUT "${_hydra3_build_info_always}"
+    COMMAND ${CMAKE_COMMAND} -E true
+)
+add_custom_command(
+    OUTPUT "${HYDRA3_BUILD_INFO_GEN}"
+    DEPENDS "${_hydra3_build_info_always}"
+    COMMAND ${HYDRA3_PYTHON3} "${CMAKE_SOURCE_DIR}/scripts/gen_build_info.py"
+        --repo-dir "${CMAKE_SOURCE_DIR}"
+        --out "${HYDRA3_BUILD_INFO_GEN}"
+        --build-type "${CMAKE_BUILD_TYPE}"
+        --cuda-archs "${HYDRA3_BUILD_INFO_CUDA_ARCHS}"
+    COMMENT "Checking Hydra3 build provenance"
+    VERBATIM
+)
+
 add_library(hydra3_build_info STATIC
     ${HYDRA3_BUILD_INFO_GEN}
 )
-add_dependencies(hydra3_build_info hydra3_build_info_stamp)
 target_compile_features(hydra3_build_info PUBLIC cxx_std_20)
 target_compile_options(hydra3_build_info PRIVATE ${HYDRA3_CXX_WARNINGS})
 
@@ -1003,6 +1020,7 @@ if(HYDRA3_CPPCHECK)
             -j ${HYDRA3_NPROC}
             --cppcheck-build-dir=${HYDRA3_CPPCHECK_CACHE}
             --enable=warning,performance,portability
+            --check-level=normal
             --std=c++23
             --error-exitcode=1
             --inline-suppr
