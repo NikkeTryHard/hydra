@@ -23,6 +23,7 @@
 #include "hydra3/telemetry.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -41,6 +42,10 @@ namespace {
 using namespace bc_detail;
 using cli::Clock;
 using cli::PinnedBuffer;
+
+struct BcRunCtx : TrainCtx {
+    V71BcGraphRunnerG4* graph_g4 = nullptr;
+};
 
 void save_step_snapshot(const TrainCtx& ctx) {
     const V71BcOptions& opt = *ctx.opt;
@@ -92,7 +97,7 @@ void run_and_record_eval(const TrainCtx& ctx) {
 }
 
 void run_microbatch_v71(
-    const TrainCtx& ctx,
+    const BcRunCtx& ctx,
     const GpuChunkSlot& gpu,
     std::size_t pos,
     int b,
@@ -112,97 +117,110 @@ void run_microbatch_v71(
     };
     kernels::launch_v71_bc_gather_minibatch({b, static_cast<int>(kTokElemsV71), cand_cap}, gv, s);
 
-    const V71ForwardInputs fi{mb.tok, mb.desc, mb.off, mb.lc, nullptr, b, tc, cand_cap};
-    ctx.trainer->forward(*ctx.params, *ctx.tws, fi, s);
-
-    const std::uint32_t next_step = ctx.optim->step() + 1U;
-    const bool use_b12 = mb.has_belief && (opt.w_b1 > 0.0F || opt.w_b2a > 0.0F || opt.w_b2b > 0.0F);
-    const bool use_hl = mb.has_belief && (opt.w_b3_hl > 0.0F);
-    const bool use_b3c = mb.has_belief && (opt.w_b3_cls > 0.0F);
-
-    kernels::BcV71LossConfig lcfg{};
-    lcfg.batch = b;
-    lcfg.total_cands = tc;
-    lcfg.cand_cap = cand_cap;
-    lcfg.value_coef = opt.value_coef;
-    lcfg.label_smoothing = compute_v71_label_smoothing(
+    const float ls = compute_v71_label_smoothing(
         opt.label_smoothing,
         opt.label_smoothing_end,
-        next_step,
+        ctx.optim->step() + 1U,
         opt.warmup_steps,
         opt.stable_steps,
         ctx.rs->lr_cfg.total_steps
     );
-    lcfg.w_b3_cls = opt.w_b3_cls;
-    lcfg.b3_classes = cfg.b3_outcome_classes;
-    const kernels::BcV71LossViews lv{
-        ctx.tws->logits,
-        mb.desc,
-        mb.off,
-        mb.lc,
-        mb.ch,
-        mb.aw,
-        ctx.tws->value_4c,
-        mb.st4,
-        use_b3c ? ctx.tws->b3_cls_logits : nullptr,
-        use_b3c ? mb.b3c : nullptr,
-        mb.d_logits,
-        (opt.value_coef > 0.0F) ? mb.d_val4 : nullptr,
-        use_b3c ? mb.d_b3_cls : nullptr,
-        mb.d_losses
-    };
-    kernels::launch_v71_bc_loss_bwd(lcfg, lv, s);
-
-    if (use_b12) {
-        const kernels::BeliefV71Config bcfg{
-            b,
-            cfg.belief_rank,
-            opt.w_b1,
-            opt.w_b2a,
-            opt.w_b2b,
-            opt.w_b3_hl,
-            opt.w_b3_cls,
-            cfg.hl_gauss_bins,
-            cfg.b3_outcome_classes
+    if (ctx.graph_g4 != nullptr) {
+        const V71BcGraphMicroArgs ga{
+            ctx.params, ctx.trainer, ctx.tws,   ctx.optim,     mb.tok,      mb.desc,
+            mb.off,     mb.lc,       mb.ch,     mb.st4,        mb.aw,       mb.b1,
+            mb.b2a,     mb.b2b,      mb.b3d,    mb.b3c,        mb.d_logits, mb.d_val4,
+            mb.d_b1,    mb.d_b2a,    mb.d_b2b,  mb.d_b3_hl,    mb.d_b3_cls, mb.d_losses,
+            b,          tc,          cand_cap,  mb.has_belief, accum == 0,  opt.value_coef,
+            ls,         opt.w_b1,    opt.w_b2a, opt.w_b2b,     opt.w_b3_hl, opt.w_b3_cls
         };
-        const kernels::BeliefV71LossViews blv{
-            ctx.tws->b1_logits,
-            mb.b1,
-            ctx.tws->b2a_logits,
-            mb.b2a,
-            ctx.tws->b2b_logits,
-            mb.b2b,
-            nullptr,
-            (opt.w_b1 > 0.0F) ? mb.d_b1 : nullptr,
-            (opt.w_b2a > 0.0F) ? mb.d_b2a : nullptr,
-            (opt.w_b2b > 0.0F) ? mb.d_b2b : nullptr,
-            mb.d_losses + 6
-        };
-        kernels::launch_v71_belief_loss_bwd(bcfg, blv, s);
+        ctx.graph_g4->run_microbatch(ga, s);
     } else {
-        cuda_check(cudaMemsetAsync(mb.d_losses + 6, 0, 12U, s), "zero b12");
+        const V71ForwardInputs fi{mb.tok, mb.desc, mb.off, mb.lc, nullptr, b, tc, cand_cap};
+        ctx.trainer->forward(*ctx.params, *ctx.tws, fi, s);
+
+        const bool use_b12 =
+            mb.has_belief && (opt.w_b1 > 0.0F || opt.w_b2a > 0.0F || opt.w_b2b > 0.0F);
+        const bool use_hl = mb.has_belief && (opt.w_b3_hl > 0.0F);
+        const bool use_b3c = mb.has_belief && (opt.w_b3_cls > 0.0F);
+
+        kernels::BcV71LossConfig lcfg{};
+        lcfg.batch = b;
+        lcfg.total_cands = tc;
+        lcfg.cand_cap = cand_cap;
+        lcfg.value_coef = opt.value_coef;
+        lcfg.label_smoothing = ls;
+        lcfg.w_b3_cls = opt.w_b3_cls;
+        lcfg.b3_classes = cfg.b3_outcome_classes;
+        const kernels::BcV71LossViews lv{
+            ctx.tws->logits,
+            mb.desc,
+            mb.off,
+            mb.lc,
+            mb.ch,
+            mb.aw,
+            ctx.tws->value_4c,
+            mb.st4,
+            use_b3c ? ctx.tws->b3_cls_logits : nullptr,
+            use_b3c ? mb.b3c : nullptr,
+            mb.d_logits,
+            (opt.value_coef > 0.0F) ? mb.d_val4 : nullptr,
+            use_b3c ? mb.d_b3_cls : nullptr,
+            mb.d_losses
+        };
+        kernels::launch_v71_bc_loss_bwd(lcfg, lv, s);
+
+        if (use_b12) {
+            const kernels::BeliefV71Config bcfg{
+                b,
+                cfg.belief_rank,
+                opt.w_b1,
+                opt.w_b2a,
+                opt.w_b2b,
+                opt.w_b3_hl,
+                opt.w_b3_cls,
+                cfg.hl_gauss_bins,
+                cfg.b3_outcome_classes
+            };
+            const kernels::BeliefV71LossViews blv{
+                ctx.tws->b1_logits,
+                mb.b1,
+                ctx.tws->b2a_logits,
+                mb.b2a,
+                ctx.tws->b2b_logits,
+                mb.b2b,
+                nullptr,
+                (opt.w_b1 > 0.0F) ? mb.d_b1 : nullptr,
+                (opt.w_b2a > 0.0F) ? mb.d_b2a : nullptr,
+                (opt.w_b2b > 0.0F) ? mb.d_b2b : nullptr,
+                mb.d_losses + 6
+            };
+            kernels::launch_v71_belief_loss_bwd(bcfg, blv, s);
+        } else {
+            cuda_check(cudaMemsetAsync(mb.d_losses + 6, 0, 12U, s), "zero b12");
+        }
+        cuda_check(cudaMemsetAsync(mb.d_losses + 9, 0, 4U, s), "zero hl");
+        if (use_hl) {
+            kernels::launch_v71_hl_gauss_loss_bwd(
+                {b, cfg.hl_gauss_bins, -1.0F, 1.0F, 0.075F, opt.w_b3_hl},
+                {ctx.tws->b3_hl_logits, mb.b3d, nullptr, mb.d_b3_hl, mb.d_losses + 9, nullptr},
+                s
+            );
+        }
+        const V71BackwardGrads bg{
+            mb.d_logits,
+            (opt.value_coef > 0.0F) ? mb.d_val4 : nullptr,
+            nullptr,
+            (mb.has_belief && opt.w_b1 > 0.0F) ? mb.d_b1 : nullptr,
+            (mb.has_belief && opt.w_b2a > 0.0F) ? mb.d_b2a : nullptr,
+            (mb.has_belief && opt.w_b2b > 0.0F) ? mb.d_b2b : nullptr,
+            use_hl ? mb.d_b3_hl : nullptr,
+            use_b3c ? mb.d_b3_cls : nullptr,
+            false,
+            accum == 0
+        };
+        ctx.trainer->backward(*ctx.params, *ctx.tws, *ctx.optim, fi, bg, s);
     }
-    cuda_check(cudaMemsetAsync(mb.d_losses + 9, 0, 4U, s), "zero hl");
-    if (use_hl) {
-        kernels::launch_v71_hl_gauss_loss_bwd(
-            {b, cfg.hl_gauss_bins, -1.0F, 1.0F, 0.075F, opt.w_b3_hl},
-            {ctx.tws->b3_hl_logits, mb.b3d, nullptr, mb.d_b3_hl, mb.d_losses + 9, nullptr},
-            s
-        );
-    }
-    const V71BackwardGrads bg{
-        mb.d_logits,
-        (opt.value_coef > 0.0F) ? mb.d_val4 : nullptr,
-        nullptr,
-        (mb.has_belief && opt.w_b1 > 0.0F) ? mb.d_b1 : nullptr,
-        (mb.has_belief && opt.w_b2a > 0.0F) ? mb.d_b2a : nullptr,
-        (mb.has_belief && opt.w_b2b > 0.0F) ? mb.d_b2b : nullptr,
-        use_hl ? mb.d_b3_hl : nullptr,
-        use_b3c ? mb.d_b3_cls : nullptr,
-        false,
-        accum == 0
-    };
-    ctx.trainer->backward(*ctx.params, *ctx.tws, *ctx.optim, fi, bg, s);
     cp_async(
         ctx.h_lring->data() + static_cast<std::size_t>(accum) * 10U,
         mb.d_losses,
@@ -269,7 +287,7 @@ void finish_opt_step_v71(const TrainCtx& ctx, int accum, ChunkMetrics& out) {
 }
 
 void train_chunk_v71(
-    const TrainCtx& ctx,
+    const BcRunCtx& ctx,
     const H3BcV71ChunkDst& host,
     const H3BcChunkMeta& cm,
     const GpuChunkSlot& gpu,
@@ -326,7 +344,7 @@ void train_chunk_v71(
     }
 }
 
-void run_bc_epochs_v71(const TrainCtx& ctx) {
+void run_bc_epochs_v71(const BcRunCtx& ctx) {
     const V71BcOptions& opt = *ctx.opt;
     BcRunState& rs = *ctx.rs;
     const std::size_t cc = opt.chunk_decisions;
@@ -505,10 +523,11 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     cuda_check(cudaDeviceGetStreamPriorityRange(&lp, &gp), "v71 bc pri");
     const CudaStreamGuard train_st(main_train_stream_priority(lp, gp));
     const CudaStreamGuard h2d_st(lp);
-    const std::size_t cublas_ws = query_device_profile().cublas_ws_bytes;
+    const DeviceProfile& dev_prof = query_device_profile();
+    const std::size_t cublas_ws = dev_prof.cublas_ws_bytes;
     V71PolicyRunner runner(cublas_ws, false);
     const bool has_val = (msum.val_count > 0U && opt.val_decisions > 0U);
-    TrainCtx ctx{};
+    BcRunCtx ctx{};
     ctx.opt = &opt;
     ctx.manifest = manifest.get();
     ctx.params = &params;
@@ -551,6 +570,8 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     ctx.h_gn_sq = &h_gn_sq;
     ctx.h_nf = &h_nf;
     ctx.h_ov = &h_ov;
+    V71BcGraphRunnerG4 graph_g4;
+    ctx.graph_g4 = (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) ? &graph_g4 : nullptr;
 
     run_bc_epochs_v71(ctx);
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {

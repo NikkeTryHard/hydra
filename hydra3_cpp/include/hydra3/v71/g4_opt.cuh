@@ -1,0 +1,185 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "hydra3/v71/bc.hpp"
+#include "hydra3/v71/config.hpp"
+#include "hydra3/v71/kernels.cuh"
+#include "hydra3/v71/model.hpp"
+#include "hydra3/v71/trainer.hpp"
+
+namespace hydra3::v71::kernels {
+
+// ============================================================================
+// Wave 2 G4-Only High-Throughput Kernels (RTX 5070 path stays untouched!)
+// Gated at runtime by `hydra3::query_device_profile().is_g4`.
+// ============================================================================
+
+struct AttnG1TcG4FwdViews {
+    const float* q_norm = nullptr;  // [B, 39, W]
+    const float* k_norm = nullptr;  // [B, 39, W]
+    const float* qgkv = nullptr;  // [B, 39, 4W] (G at [W..2W), V at [3W..4W))
+    float* out_gated = nullptr;  // [B, 39, W] FP32 output
+    __nv_bfloat16* out_gated_bf16 = nullptr;  // optional [B, 39, W] fused BF16 output
+    float* lse_out = nullptr;  // optional [B, H, 39]
+    float* attn_raw_out = nullptr;  // optional [B, 39, W]
+    float* g1_head_stats = nullptr;  // optional [H * 4]
+};
+
+struct AttnG1TcG4BwdViews {
+    const float* q_norm = nullptr;  // [B, 39, W]
+    const float* k_norm = nullptr;  // [B, 39, W]
+    const float* qgkv = nullptr;  // [B, 39, 4W]
+    const float* attn_raw = nullptr;  // [B, 39, W]
+    const float* lse = nullptr;  // [B, H, 39]
+    const float* d_out_gated = nullptr;  // [B, 39, W]
+    float* dq_norm = nullptr;  // [B, 39, W]
+    float* dk_norm = nullptr;  // [B, 39, W]
+    float* dqgkv = nullptr;  // [B, 39, 4W] (writes G and V slices)
+};
+
+// BF16 Tensor Core (mma.sync.m16n8k16) FlashAttention G1 with exact FP32 softmax & accumulation.
+// Falls back cleanly to launch_v71_attn_g1_{fwd,bwd} if seq_len != 39 or head_dim != 64.
+void launch_v71_attn_g1_fwd_tc_g4(
+    const AttnG1Config& cfg,
+    const AttnG1TcG4FwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_attn_g1_bwd_tc_g4(
+    const AttnG1Config& cfg,
+    const AttnG1TcG4BwdViews& v,
+    cudaStream_t s
+);
+
+// Fused FP32 + BF16 secondary-output epilogues eliminating standalone v71_cast_f32_to_bf16 calls.
+struct RmsNormBf16G4FwdViews {
+    const float* x_in = nullptr;
+    const float* gamma = nullptr;  // nullptr => parameter-free RMSNorm
+    float* y_f32_out = nullptr;
+    __nv_bfloat16* y_bf16_out = nullptr;  // optional fused BF16 cast output
+    float* rstd_out = nullptr;  // optional [rows]
+};
+
+struct RmsNormBf16G4BwdViews {
+    const float* x_in = nullptr;
+    const float* gamma = nullptr;
+    const float* rstd = nullptr;
+    const float* dy = nullptr;
+    float* dx_f32 = nullptr;
+    __nv_bfloat16* dx_bf16 = nullptr;  // optional fused BF16 cast of dx
+    float* dgamma = nullptr;
+    float* dot_dx_x_out = nullptr;
+};
+
+struct GeluBf16G4Views {
+    const float* x_in = nullptr;
+    const float* bias = nullptr;
+    float* y_f32_out = nullptr;  // fwd y or bwd dx
+    __nv_bfloat16* y_bf16_out = nullptr;  // optional fused BF16 cast of y_f32_out
+    float* pre_out = nullptr;  // fwd optional post-bias pre-gelu cache
+    const float* dy = nullptr;  // bwd upstream grad
+    float* dbias = nullptr;  // bwd optional bias grad
+};
+
+void launch_v71_rmsnorm_fwd_bf16_g4(
+    const RmsNormConfig& cfg,
+    const RmsNormBf16G4FwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_rmsnorm_bwd_bf16_g4(
+    const RmsNormConfig& cfg,
+    const RmsNormBf16G4BwdViews& v,
+    cudaStream_t s
+);
+
+void launch_v71_gelu_erff_fwd_bf16_g4(
+    const GeluErffConfig& cfg,
+    const GeluBf16G4Views& v,
+    cudaStream_t s
+);
+
+void launch_v71_gelu_erff_bwd_bf16_g4(
+    const GeluErffConfig& cfg,
+    const GeluBf16G4Views& v,
+    cudaStream_t s
+);
+
+}  // namespace hydra3::v71::kernels
+
+namespace hydra3::v71 {
+
+// ============================================================================
+// Bucketed CUDA Graph Runner for Fixed-Shape v7.1 BC Microbatches (G4 only)
+// ============================================================================
+struct V71BcGraphMicroArgs {
+    const V71PolicyParams* params = nullptr;
+    V71PolicyTrainer* trainer = nullptr;
+    V71TrainWorkspace* tws = nullptr;
+    V71OptimState* optim = nullptr;
+
+    // Fixed device pointers from MbGpuBufs:
+    const float* tok = nullptr;
+    const std::int8_t* desc = nullptr;
+    const std::uint32_t* off = nullptr;
+    const std::uint8_t* lc = nullptr;
+    const std::uint8_t* ch = nullptr;
+    const float* st4 = nullptr;
+    const float* aw = nullptr;
+    const std::uint8_t* b1 = nullptr;
+    const std::uint8_t* b2a = nullptr;
+    const std::uint64_t* b2b = nullptr;
+    const float* b3d = nullptr;
+    const std::uint8_t* b3c = nullptr;
+    float* d_logits = nullptr;
+    float* d_val4 = nullptr;
+    float* d_b1 = nullptr;
+    float* d_b2a = nullptr;
+    float* d_b2b = nullptr;
+    float* d_b3_hl = nullptr;
+    float* d_b3_cls = nullptr;
+    float* d_losses = nullptr;
+
+    int batch = 0;
+    int actual_cands = 0;
+    int max_cands = 0;
+    bool has_belief = false;
+    bool zero_grad_first = false;
+    float value_coef = 0.5F;
+    float label_smoothing = 0.015F;
+    float w_b1 = 0.10F;
+    float w_b2a = 0.05F;
+    float w_b2b = 0.10F;
+    float w_b3_hl = 0.15F;
+    float w_b3_cls = 0.10F;
+};
+
+class V71BcGraphRunnerG4 {
+public:
+    V71BcGraphRunnerG4();
+    ~V71BcGraphRunnerG4();
+    V71BcGraphRunnerG4(const V71BcGraphRunnerG4&) = delete;
+    V71BcGraphRunnerG4& operator=(const V71BcGraphRunnerG4&) = delete;
+    V71BcGraphRunnerG4(V71BcGraphRunnerG4&&) = delete;
+    V71BcGraphRunnerG4& operator=(V71BcGraphRunnerG4&&) = delete;
+
+    // Executes forward -> BC/belief/HL losses -> backward, using bucketed CUDA Graphs
+    // when active (falls back cleanly to eager on warmup/overflow/capture failure).
+    void run_microbatch(const V71BcGraphMicroArgs& args, cudaStream_t stream);
+
+    void invalidate();
+    [[nodiscard]] std::uint64_t graph_replays() const noexcept;
+    [[nodiscard]] std::uint64_t eager_fallbacks() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace hydra3::v71

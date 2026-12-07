@@ -5,6 +5,8 @@
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -31,39 +33,18 @@ struct V71BwdLinearArgs {
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
 void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s);
 void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s);
-void v71_roles_bwd_accum(
-    const float* d_stem,
-    float* d_roles,
-    int batch,
-    int seq_len,
-    int width,
-    cudaStream_t s
-);
-void v71_gather_token_slice(
-    const float* enc_h,
-    float* out,
-    int batch,
-    int start_tok,
-    int count,
-    int width,
-    cudaStream_t s
-);
+void v71_roles_bwd_accum(const float* d, float* r, int b, int t, int w, cudaStream_t s);
+void v71_gather_token_slice(const float* e, float* o, int b, int st, int c, int w, cudaStream_t s);
 void v71_scatter_add_token_slice(
-    const float* d_slice,
-    float* d_enc_h,
-    int batch,
-    int start_tok,
-    int count,
-    int width,
+    const float* d,
+    float* e,
+    int b,
+    int st,
+    int c,
+    int w,
     cudaStream_t s
 );
-void v71_scatter_add_b3_pair(
-    const float* d_b3_in,
-    float* d_enc_h,
-    int batch,
-    int width,
-    cudaStream_t s
-);
+void v71_scatter_add_b3_pair(const float* d, float* e, int b, int w, cudaStream_t s);
 
 }  // namespace detail
 
@@ -75,6 +56,8 @@ struct BwdCtx {
     V71TrainWorkspace& ws;
     V71OptimState& opt;
     cudaStream_t s;
+    bool g4_bf16 = false;
+    PrecisionMode head_prec = PrecisionMode::Fp32;
 
     [[nodiscard]] const float* w(int id) const noexcept {
         return p.f32_ptr(id);
@@ -141,6 +124,14 @@ struct BwdCtx {
         detail::v71_linear_bwd_dw(a, s);
     }
 
+    void hdx(int rows, int n, int k, const float* dy, int id, float* out, bool acc = false) const {
+        dx(head_prec, rows, n, k, dy, id, out, acc);
+    }
+
+    void hdw(int rows, int n, int k, const float* dy, const float* x, int id) const {
+        dw(head_prec, rows, n, k, dy, x, id);
+    }
+
     void fdx(int rows, int n, int k, const float* dy, int id, float* out, bool acc = false) const {
         dx(PrecisionMode::Fp32, rows, n, k, dy, id, out, acc);
     }
@@ -156,23 +147,37 @@ struct BwdCtx {
     void rms(
         int rows,
         const float* x,
-        int g_id,
-        const float* rstd,
+        int gid,
+        const float* rs,
         const float* dy,
         float* out,
-        float* dot_dx_x_out = nullptr
+        float* dxx = nullptr
     ) const {
-        const float* gw = (g_id >= 0) ? w(g_id) : nullptr;
-        float* dg = (g_id >= 0) ? g(g_id) : nullptr;
+        const float* gw = (gid >= 0) ? w(gid) : nullptr;
+        float* dg = (gid >= 0) ? g(gid) : nullptr;
         kernels::launch_v71_rmsnorm_bwd(
             {rows, p.config().width, p.config().rms_eps, false},
-            {x, gw, rstd, dy, out, dg, dot_dx_x_out},
+            {x, gw, rs, dy, out, dg, dxx},
             s
         );
     }
 
-    void gelu(int rows, int cols, const float* pre, const float* dy, float* out, int b_id) const {
-        float* db = (b_id >= 0) ? g(b_id) : nullptr;
+    void rms_f(int r, const float* x, int gid, const float* rs, const float* dy, float* out) const {
+        if (!g4_bf16) {
+            rms(r, x, gid, rs, dy, out);
+            return;
+        }
+        const float* gw = (gid >= 0) ? w(gid) : nullptr;
+        float* dg = (gid >= 0) ? g(gid) : nullptr;
+        kernels::launch_v71_rmsnorm_bwd_bf16_g4(
+            {r, p.config().width, p.config().rms_eps, false},
+            {x, gw, rs, dy, out, ws.bf16_a, dg, nullptr},
+            s
+        );
+    }
+
+    void gelu(int rows, int cols, const float* pre, const float* dy, float* out, int bid) const {
+        float* db = (bid >= 0) ? g(bid) : nullptr;
         kernels::launch_v71_gelu_erff_bwd(
             {rows, cols, false},
             {pre, nullptr, out, nullptr, dy, db},
@@ -180,19 +185,62 @@ struct BwdCtx {
         );
     }
 
+    void gelu_f(int rows, int cols, const float* pre, const float* dy, float* out, int bid) const {
+        if (!g4_bf16) {
+            gelu(rows, cols, pre, dy, out, bid);
+            return;
+        }
+        float* db = (bid >= 0) ? g(bid) : nullptr;
+        kernels::launch_v71_gelu_erff_bwd_bf16_g4(
+            {rows, cols, false},
+            {pre, nullptr, out, ws.bf16_a, nullptr, dy, db},
+            s
+        );
+    }
+
+    void lin_bwd(
+        int r,
+        int n,
+        int k,
+        const float* dy,
+        const float* x,
+        int id,
+        float* out,
+        bool f
+    ) const {
+        const PrecisionMode m = p.precision();
+        dw(m, r, n, k, dy, x, id, f);
+        dx(m, r, n, k, dy, id, out, false, true);
+    }
+
     void slice_bwd(int batch, int start_tok, int count, int n, const float* dy, int w_id) const {
         const int W = p.config().width;
+        const PrecisionMode m = (n > 1) ? head_prec : PrecisionMode::Fp32;
         detail::v71_gather_token_slice(ws.enc_final, ws.dx_tmp0, batch, start_tok, count, W, s);
-        fdw(batch * count, n, W, dy, ws.dx_tmp0, w_id);
-        fdx(batch * count, n, W, dy, w_id, ws.dx_tmp1, false);
+        dw(m, batch * count, n, W, dy, ws.dx_tmp0, w_id);
+        dx(m, batch * count, n, W, dy, w_id, ws.dx_tmp1, false);
         detail::v71_scatter_add_token_slice(ws.dx_tmp1, ws.d_enc_h, batch, start_tok, count, W, s);
     }
 };
 
+template <typename ViewsT>
+ViewsT make_attn_bwd_views(const V71BlockActs& ba, const V71TrainWorkspace& ws) noexcept {
+    return {
+        ba.q_norm,
+        ba.k_norm,
+        ba.qgkv,
+        ba.attn_raw,
+        ba.attn_lse,
+        ws.dx_tmp1,
+        ws.dq_norm,
+        ws.dk_norm,
+        ws.dqgkv
+    };
+}
+
 void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d_logits) {
     const V71ModelConfig& cfg = c.p.config();
     const V71ParamIds& ids = c.p.ids();
-    const PrecisionMode pr = c.p.precision();
     const int cap = std::max(in.cand_cap, in.total_cands);
     const int W = cfg.width;
 
@@ -207,22 +255,19 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
          c.g(ids.score3_w)},
         c.s
     );
-    c.gelu(cap, W, c.ws.score_h1_pre, c.ws.d_cand_w0, c.ws.d_cand_w1, ids.score1_b);
-    c.dw(pr, cap, W, W, c.ws.d_cand_w1, c.ws.score_n0, ids.score1_w);
-    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.score1_w, c.ws.d_cand_w0, false, true);
-    c.rms(cap, c.ws.desc_out, -1, c.ws.score_n0_rstd, c.ws.d_cand_w0, c.ws.d_cand_w1);
+    const auto& ws = c.ws;
+    c.gelu_f(cap, W, ws.score_h1_pre, ws.d_cand_w0, ws.d_cand_w1, ids.score1_b);
+    c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.score_n0, ids.score1_w, ws.d_cand_w0, c.g4_bf16);
+    c.rms_f(cap, ws.desc_out, -1, ws.score_n0_rstd, ws.d_cand_w0, ws.d_cand_w1);
 
     // Desc branch (d_desc_out == ws.d_cand_w1).
-    c.bias(c.ws.d_cand_w1, ids.desc_b, cap, W);
-    c.dw(pr, cap, W, 4 * W, c.ws.d_cand_w1, c.ws.desc_in, ids.desc_w);
-    c.dx(pr, cap, W, 4 * W, c.ws.d_cand_w1, ids.desc_w, c.ws.d_desc_in, false, true);
+    c.bias(ws.d_cand_w1, ids.desc_b, cap, W);
+    c.lin_bwd(cap, W, 4 * W, ws.d_cand_w1, ws.desc_in, ids.desc_w, ws.d_desc_in, c.g4_bf16);
 
-    // Edit branch (d_edit_out == ws.d_cand_w1; bf16_a still holds d_cand_w1 from desc_w!).
-    c.dw(pr, cap, W, W, c.ws.d_cand_w1, c.ws.edit_act, ids.edit2_w, true);
-    c.dx(pr, cap, W, W, c.ws.d_cand_w1, ids.edit2_w, c.ws.d_cand_w0, false, true);
-    c.gelu(cap, W, c.ws.edit_pre, c.ws.d_cand_w0, c.ws.d_cand_w1, ids.edit0_b);
-    c.dw(pr, cap, W, 6 * W, c.ws.d_cand_w1, c.ws.edit_in, ids.edit0_w);
-    c.dx(pr, cap, W, 6 * W, c.ws.d_cand_w1, ids.edit0_w, c.ws.d_edit_in, false, true);
+    // Edit branch (d_edit_out == ws.d_cand_w1; bf16_a still holds d_cand_w1 from score_n0/desc_w!).
+    c.lin_bwd(cap, W, W, ws.d_cand_w1, ws.edit_act, ids.edit2_w, ws.d_cand_w0, true);
+    c.gelu_f(cap, W, ws.edit_pre, ws.d_cand_w0, ws.d_cand_w1, ids.edit0_b);
+    c.lin_bwd(cap, W, 6 * W, ws.d_cand_w1, ws.edit_in, ids.edit0_w, ws.d_edit_in, c.g4_bf16);
 
     kernels::launch_v71_scorer_edit_gather_bwd(
         {in.batch, in.total_cands, cap, W, cfg.token_width, cfg.logit_softcap, cfg.rms_eps},
@@ -247,66 +292,67 @@ void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
     const int BT = B * kTokenCount;
     const int W = cfg.width;
 
+    const auto& ws = c.ws;
     const int C4 = cfg.critic_classes;
     const int HB = cfg.hl_gauss_bins;
     bool has_dc = false;
     if (grads.d_value_4c != nullptr) {
         c.bias(grads.d_value_4c, ids.critic_4c_b, B, C4);
-        c.fdw(B, C4, W, grads.d_value_4c, c.ws.critic_out, ids.critic_4c_w);
-        c.fdx(B, C4, W, grads.d_value_4c, ids.critic_4c_w, c.ws.d_critic_w0, false);
+        c.fdw(B, C4, W, grads.d_value_4c, ws.critic_out, ids.critic_4c_w);
+        c.fdx(B, C4, W, grads.d_value_4c, ids.critic_4c_w, ws.d_critic_w0, false);
         has_dc = true;
         if (cfg.is_priv_critic) {
-            c.fdw(B, C4, W, grads.d_value_4c, c.ws.critic_out, ids.priv_delta_w);
-            c.fdx(B, C4, W, grads.d_value_4c, ids.priv_delta_w, c.ws.d_critic_w0, true);
+            c.fdw(B, C4, W, grads.d_value_4c, ws.critic_out, ids.priv_delta_w);
+            c.fdx(B, C4, W, grads.d_value_4c, ids.priv_delta_w, ws.d_critic_w0, true);
         }
     }
     if (grads.d_value_hl != nullptr) {
         c.bias(grads.d_value_hl, ids.critic_hl_b, B, HB);
-        c.fdw(B, HB, W, grads.d_value_hl, c.ws.critic_out, ids.critic_hl_w);
-        c.fdx(B, HB, W, grads.d_value_hl, ids.critic_hl_w, c.ws.d_critic_w0, has_dc);
+        c.fdw(B, HB, W, grads.d_value_hl, ws.critic_out, ids.critic_hl_w);
+        c.fdx(B, HB, W, grads.d_value_hl, ids.critic_hl_w, ws.d_critic_w0, has_dc);
     }
 
     kernels::launch_v71_simbav2_bwd(
         {B, W, cfg.rms_eps},
-        {c.ws.critic_h0,
-         c.ws.critic_res,
+        {ws.critic_h0,
+         ws.critic_res,
          c.w(ids.simba_alpha),
-         c.ws.critic_inv_norm,
-         c.ws.d_critic_w0,
-         c.ws.d_critic_w1,
-         c.ws.dx_tmp0,
+         ws.critic_inv_norm,
+         ws.d_critic_w0,
+         ws.d_critic_w1,
+         ws.dx_tmp0,
          c.g(ids.simba_alpha)},
         c.s
     );
-    c.fdw(B, W, W, c.ws.dx_tmp0, c.ws.critic_h1, ids.simba_w2);
-    c.fdx(B, W, W, c.ws.dx_tmp0, ids.simba_w2, c.ws.d_critic_w0, false);
-    c.gelu(B, W, c.ws.critic_h1_pre, c.ws.d_critic_w0, c.ws.dx_tmp0, -1);
-    c.fdw(B, W, W, c.ws.dx_tmp0, c.ws.critic_h0, ids.simba_w1);
-    c.fdx(B, W, W, c.ws.dx_tmp0, ids.simba_w1, c.ws.d_critic_w1, true);
+    c.hdw(B, W, W, ws.dx_tmp0, ws.critic_h1, ids.simba_w2);
+    c.hdx(B, W, W, ws.dx_tmp0, ids.simba_w2, ws.d_critic_w0, false);
+    c.gelu(B, W, ws.critic_h1_pre, ws.d_critic_w0, ws.dx_tmp0, -1);
+    c.hdw(B, W, W, ws.dx_tmp0, ws.critic_h0, ids.simba_w1);
+    c.hdx(B, W, W, ws.dx_tmp0, ids.simba_w1, ws.d_critic_w1, true);
 
     if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-        c.fdw(B, W, cfg.priv_feat_dim, c.ws.d_critic_w1, in.priv_feats_f32, ids.priv_proj_w);
+        c.hdw(B, W, cfg.priv_feat_dim, ws.d_critic_w1, in.priv_feats_f32, ids.priv_proj_w);
     }
-    c.bias(c.ws.d_critic_w1, ids.pma_out_b, B, W);
-    c.fdw(B, W, cfg.pma_seeds * W, c.ws.d_critic_w1, c.ws.pma_pool, ids.pma_out_w);
-    c.fdx(B, W, cfg.pma_seeds * W, c.ws.d_critic_w1, ids.pma_out_w, c.ws.d_pma_pool, false);
+    c.bias(ws.d_critic_w1, ids.pma_out_b, B, W);
+    c.hdw(B, W, cfg.pma_seeds * W, ws.d_critic_w1, ws.pma_pool, ids.pma_out_w);
+    c.hdx(B, W, cfg.pma_seeds * W, ws.d_critic_w1, ids.pma_out_w, ws.d_pma_pool, false);
     kernels::launch_v71_pma4_bwd(
         {B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()},
         {c.w(ids.pma_q),
-         c.ws.pma_k,
-         c.ws.pma_v,
-         c.ws.pma_probs,
-         c.ws.d_pma_pool,
+         ws.pma_k,
+         ws.pma_v,
+         ws.pma_probs,
+         ws.d_pma_pool,
          c.g(ids.pma_q),
-         c.ws.dx_tmp0,
-         c.ws.dx_tmp1},
+         ws.dx_tmp0,
+         ws.dx_tmp1},
         c.s
     );
-    c.fdw(BT, W, W, c.ws.dx_tmp0, c.ws.enc_final, ids.pma_k_w);
-    c.fdw(BT, W, W, c.ws.dx_tmp1, c.ws.enc_final, ids.pma_v_w);
+    c.hdw(BT, W, W, ws.dx_tmp0, ws.enc_final, ids.pma_k_w);
+    c.hdw(BT, W, W, ws.dx_tmp1, ws.enc_final, ids.pma_v_w);
     if (!grads.detach_critic_enc) {
-        c.fdx(BT, W, W, c.ws.dx_tmp0, ids.pma_k_w, c.ws.d_enc_h, true);
-        c.fdx(BT, W, W, c.ws.dx_tmp1, ids.pma_v_w, c.ws.d_enc_h, true);
+        c.hdx(BT, W, W, ws.dx_tmp0, ids.pma_k_w, ws.d_enc_h, true);
+        c.hdx(BT, W, W, ws.dx_tmp1, ids.pma_v_w, ws.d_enc_h, true);
     }
 }
 
@@ -374,8 +420,8 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
             c.fdx(B, BO, 256, grads.d_b3_cls, ids.b3_cls_w, c.ws.dx_tmp0, has_b3);
         }
         c.gelu(B, 256, c.ws.b3_pre, c.ws.dx_tmp0, c.ws.dx_tmp1, ids.b3_in_b);
-        c.fdw(B, 256, 2 * W, c.ws.dx_tmp1, c.ws.b3_in, ids.b3_in_w);
-        c.fdx(B, 256, 2 * W, c.ws.dx_tmp1, ids.b3_in_w, c.ws.dx_tmp0, false);
+        c.hdw(B, 256, 2 * W, c.ws.dx_tmp1, c.ws.b3_in, ids.b3_in_w);
+        c.hdx(B, 256, 2 * W, c.ws.dx_tmp1, ids.b3_in_w, c.ws.dx_tmp0, false);
         detail::v71_scatter_add_b3_pair(c.ws.dx_tmp0, c.ws.d_enc_h, B, W, c.s);
     }
 }
@@ -394,30 +440,31 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
     const std::size_t bt_sz = static_cast<std::size_t>(BT);
     const std::size_t bt_w = bt_sz * static_cast<std::size_t>(W);
 
-    c.rms(
-        BT,
-        c.ws.enc_pre_final,
-        ids.final_norm,
-        c.ws.enc_final_rstd,
-        c.ws.d_enc_h,
-        c.ws.dy_sub_bank + static_cast<std::size_t>(cfg.sublayer_count()) * bt_w,
-        c.ws.mean_da_bank + static_cast<std::size_t>(cfg.sublayer_count()) * bt_sz
-    );
+    const auto& ws = c.ws;
+    auto dv_at = [&](int idx) {
+        return ws.dv_bank + static_cast<std::size_t>(idx) * bt_w;
+    };
+    auto rms_sub = [&](const float* x, int g_id, const float* rstd, const float* dy, int s_idx) {
+        const auto su = static_cast<std::size_t>(s_idx);
+        c.rms(BT, x, g_id, rstd, dy, ws.dy_sub_bank + su * bt_w, ws.mean_da_bank + su * bt_sz);
+    };
+
+    rms_sub(ws.enc_pre_final, ids.final_norm, ws.enc_final_rstd, ws.d_enc_h, cfg.sublayer_count());
 
     auto pull = [&](int src_k) {
         kernels::launch_v71_sublayer_attnres_pull_bwd(
             {BT, W, Q_ar, Q_ar, cfg.rms_eps},
-            {c.ws.v_bank,
+            {ws.v_bank,
              c.w(ids.attnres_q),
-             c.ws.dy_sub_bank,
-             c.ws.alpha_bank,
-             c.ws.rstd_bank,
-             c.ws.dv_bank,
+             ws.dy_sub_bank,
+             ws.alpha_bank,
+             ws.rstd_bank,
+             ws.dv_bank,
              c.g(ids.attnres_q),
              src_k,
              Q_ar,
              false,
-             c.ws.mean_da_bank},
+             ws.mean_da_bank},
             c.s
         );
     };
@@ -425,60 +472,38 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
     for (int l = cfg.depth - 1; l >= 0; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b_ids = ids.blocks[lu];
-        const auto& ba = c.ws.blocks[lu];
+        const auto& ba = ws.blocks[lu];
         const int s_ff = 2 * l + 1;
         const int s_attn = 2 * l;
 
         // FFN sublayer backward.
         pull(s_ff + 1);
-        c.rms(
-            BT,
-            ba.ff_out_pre,
-            b_ids.post_ff_norm,
-            ba.ff_post_rstd,
-            c.ws.dv_bank + static_cast<std::size_t>(s_ff + 1) * bt_w,
-            c.ws.dx_tmp0
-        );
-        c.dw(pr, BT, W, F, c.ws.dx_tmp0, ba.ff_act, b_ids.ff2_w);
-        c.dx(pr, BT, W, F, c.ws.dx_tmp0, b_ids.ff2_w, c.ws.dff_tmp, false, true);
-        c.gelu(BT, F, ba.ff_pre, c.ws.dff_tmp, c.ws.dff_tmp, b_ids.ff0_b);
-        c.dw(pr, BT, F, W, c.ws.dff_tmp, ba.ln_ff, b_ids.ff0_w);
-        c.dx(pr, BT, F, W, c.ws.dff_tmp, b_ids.ff0_w, c.ws.dx_tmp0, false, true);
-        c.rms(
-            BT,
-            ba.x_ff_in,
-            b_ids.norm_ff,
-            ba.ln_ff_rstd,
-            c.ws.dx_tmp0,
-            c.ws.dy_sub_bank + static_cast<std::size_t>(s_ff) * bt_w,
-            c.ws.mean_da_bank + static_cast<std::size_t>(s_ff) * bt_sz
-        );
+        const float* dv_f = dv_at(s_ff + 1);
+        c.rms_f(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_f, ws.dx_tmp0);
+        c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
+        c.gelu_f(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b);
+        c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
+        rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
 
         // Attention sublayer backward (routes dG into post-Norm ln_attn, NOT raw x_attn_in).
         pull(s_attn + 1);
-        c.rms(
-            BT,
-            ba.attn_out_pre,
-            b_ids.post_attn_norm,
-            ba.attn_post_rstd,
-            c.ws.dv_bank + static_cast<std::size_t>(s_attn + 1) * bt_w,
-            c.ws.dx_tmp0
-        );
-        c.dw(pr, BT, W, W, c.ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w);
-        c.dx(pr, BT, W, W, c.ws.dx_tmp0, b_ids.attn_out_w, c.ws.dx_tmp1, false, true);
-        kernels::launch_v71_attn_g1_bwd(
-            {B, kTokenCount, H, HD, false},
-            {ba.q_norm,
-             ba.k_norm,
-             ba.qgkv,
-             ba.attn_raw,
-             ba.attn_lse,
-             c.ws.dx_tmp1,
-             c.ws.dq_norm,
-             c.ws.dk_norm,
-             c.ws.dqgkv},
-            c.s
-        );
+        const float* dv_a = dv_at(s_attn + 1);
+        c.rms_f(BT, ba.attn_out_pre, b_ids.post_attn_norm, ba.attn_post_rstd, dv_a, ws.dx_tmp0);
+        c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
+        const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
+        if (c.g4_bf16) {
+            kernels::launch_v71_attn_g1_bwd_tc_g4(
+                acfg,
+                make_attn_bwd_views<kernels::AttnG1TcG4BwdViews>(ba, ws),
+                c.s
+            );
+        } else {
+            kernels::launch_v71_attn_g1_bwd(
+                acfg,
+                make_attn_bwd_views<kernels::AttnG1BwdViews>(ba, ws),
+                c.s
+            );
+        }
         kernels::launch_v71_qk_rmsnorm_bwd(
             {BT, H, HD, 4 * W, cfg.rms_eps},
             {ba.qgkv,
@@ -486,32 +511,23 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
              c.w(b_ids.k_norm),
              ba.q_rstd,
              ba.k_rstd,
-             c.ws.dq_norm,
-             c.ws.dk_norm,
-             c.ws.dqgkv,
+             ws.dq_norm,
+             ws.dk_norm,
+             ws.dqgkv,
              c.g(b_ids.q_norm),
              c.g(b_ids.k_norm)},
             c.s
         );
-        c.dw(pr, BT, 4 * W, W, c.ws.dqgkv, ba.ln_attn, b_ids.qgkv_w);
-        c.dx(pr, BT, 4 * W, W, c.ws.dqgkv, b_ids.qgkv_w, c.ws.dx_tmp0, false, true);
-        c.rms(
-            BT,
-            ba.x_attn_in,
-            b_ids.norm_attn,
-            ba.ln_attn_rstd,
-            c.ws.dx_tmp0,
-            c.ws.dy_sub_bank + static_cast<std::size_t>(s_attn) * bt_w,
-            c.ws.mean_da_bank + static_cast<std::size_t>(s_attn) * bt_sz
-        );
+        c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
+        rms_sub(ba.x_attn_in, b_ids.norm_attn, ba.ln_attn_rstd, ws.dx_tmp0, s_attn);
     }
 
     // Stem backward (source 0 -> stem_norm -> roles + feat_b + feat_w).
     pull(0);
-    c.rms(BT, c.ws.stem_pre_norm, ids.stem_norm, c.ws.stem_rstd, c.ws.dv_bank, c.ws.dx_tmp0);
-    detail::v71_roles_bwd_accum(c.ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s);
-    c.bias(c.ws.dx_tmp0, ids.feat_b, BT, W);
-    c.dw(pr, BT, W, cfg.token_width, c.ws.dx_tmp0, in.tokens_f32, ids.feat_w);
+    c.rms_f(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
+    detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s);
+    c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
+    c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
 }
 
 }  // namespace
@@ -542,7 +558,10 @@ void V71PolicyTrainer::backward(
         "V71PolicyTrainer::backward zero d_enc_h"
     );
 
-    const BwdCtx ctx{cublas_, params, ws, optim, stream};
+    const bool g4_bf16 =
+        (params.precision() == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const BwdCtx ctx{cublas_, params, ws, optim, stream, g4_bf16, head_prec};
     bool has_enc_grad = false;
 
     const int eff_cap = std::max(in.cand_cap, in.total_cands);

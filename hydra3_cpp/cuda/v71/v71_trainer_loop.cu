@@ -13,6 +13,50 @@ namespace hydra3::v71 {
 
 namespace detail {
 
+struct V71LinearFwdArgs {
+    CublasLtContext* cublas = nullptr;
+    PrecisionMode precision = PrecisionMode::Fp32;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    const float* x_f32 = nullptr;
+    const float* w_f32 = nullptr;
+    const __nv_bfloat16* w_bf16 = nullptr;
+    const float* bias_f32 = nullptr;
+    float* y_f32 = nullptr;
+    __nv_bfloat16* bf16_x = nullptr;
+    bool accumulate = false;
+};
+
+void v71_add_bias_f32(float* y, const float* bias, int rows, int cols, cudaStream_t s);
+void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s);
+
+void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
+    if (a.m <= 0 || a.n <= 0 || a.k <= 0) {
+        return;
+    }
+    const bool can_bf16 = (a.precision == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
+        (a.bf16_x != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
+    if (can_bf16) {
+        const GemmKey key{
+            a.m,
+            a.n,
+            a.k,
+            GemmDtype::BF16_OUT_FP32,
+            false,
+            true,
+            GemmEpilogue::Default,
+            a.accumulate
+        };
+        a.cublas->gemm(key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
+        if (a.bias_f32 != nullptr) {
+            v71_add_bias_f32(a.y_f32, a.bias_f32, a.m, a.n, s);
+        }
+        return;
+    }
+    v71_linear_fwd(a, s);
+}
+
 struct V71BwdLinearArgs {
     CublasLtContext* cublas = nullptr;
     PrecisionMode mode = PrecisionMode::Fp32;

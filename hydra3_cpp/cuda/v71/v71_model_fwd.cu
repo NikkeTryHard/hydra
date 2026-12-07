@@ -6,6 +6,8 @@
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
+#include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 
@@ -27,6 +29,8 @@ struct V71LinearFwdArgs {
     __nv_bfloat16* bf16_x = nullptr;
     bool accumulate = false;
 };
+
+void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s);
 
 namespace {
 
@@ -308,6 +312,8 @@ void V71PolicyRunner::forward(
     const V71ModelConfig& cfg = params.config();
     const V71ParamIds& ids = params.ids();
     const PrecisionMode prec = params.precision();
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     const int B = in.batch;
     const int BT = B * kTokenCount;
     const int W = cfg.width;
@@ -318,38 +324,75 @@ void V71PolicyRunner::forward(
     const auto w_sz = static_cast<std::size_t>(W);
     const std::size_t bt_w = static_cast<std::size_t>(BT) * w_sz;
 
+    auto lin_impl = [&](bool precast,
+                        PrecisionMode mode,
+                        int m,
+                        int n,
+                        int k,
+                        const float* x,
+                        int w_id,
+                        int b_id,
+                        float* y) {
+        const detail::V71LinearFwdArgs args{
+            &cublas_,
+            mode,
+            m,
+            n,
+            k,
+            x,
+            params.f32_ptr(w_id),
+            (mode == PrecisionMode::Bf16Sr) ? params.bf16_ptr(w_id) : nullptr,
+            (b_id >= 0) ? params.f32_ptr(b_id) : nullptr,
+            y,
+            (mode == PrecisionMode::Bf16Sr) ? ws.bf16_act_a : nullptr,
+            false
+        };
+        if (precast) {
+            detail::v71_linear_fwd_precast_bf16(args, stream);
+        } else {
+            detail::v71_linear_fwd(args, stream);
+        }
+    };
     auto lin =
         [&](PrecisionMode mode, int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
-            const detail::V71LinearFwdArgs args{
-                &cublas_,
-                mode,
-                m,
-                n,
-                k,
-                x,
-                params.f32_ptr(w_id),
-                (mode == PrecisionMode::Bf16Sr) ? params.bf16_ptr(w_id) : nullptr,
-                (b_id >= 0) ? params.f32_ptr(b_id) : nullptr,
-                y,
-                (mode == PrecisionMode::Bf16Sr) ? ws.bf16_act_a : nullptr,
-                false
-            };
-            detail::v71_linear_fwd(args, stream);
+            lin_impl(false, mode, m, n, k, x, w_id, b_id, y);
         };
+    auto lin_pre = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin_impl(g4_bf16, prec, m, n, k, x, w_id, b_id, y);
+    };
     auto f32_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
         lin(PrecisionMode::Fp32, m, n, k, x, w_id, b_id, y);
     };
-    auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd) {
-        const float* g = (g_id >= 0) ? params.f32_ptr(g_id) : nullptr;
-        kernels::launch_v71_rmsnorm_fwd({rows, W, cfg.rms_eps, false}, {x, g, y, rstd}, stream);
+    auto hd_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin(head_prec, m, n, k, x, w_id, b_id, y);
     };
-    auto gelu = [&](int rows, int cols, const float* x, int b_id, float* y) {
+    auto rms = [&](int rows, const float* x, int g_id, float* y, float* rstd, bool fuse = false) {
+        const float* g = (g_id >= 0) ? params.f32_ptr(g_id) : nullptr;
+        if (fuse && g4_bf16) {
+            kernels::launch_v71_rmsnorm_fwd_bf16_g4(
+                {rows, W, cfg.rms_eps, false},
+                {x, g, y, ws.bf16_act_a, rstd},
+                stream
+            );
+        } else {
+            kernels::launch_v71_rmsnorm_fwd({rows, W, cfg.rms_eps, false}, {x, g, y, rstd}, stream);
+        }
+    };
+    auto gelu = [&](int rows, int cols, const float* x, int b_id, float* y, bool fuse = false) {
         const float* b = (b_id >= 0) ? params.f32_ptr(b_id) : nullptr;
-        kernels::launch_v71_gelu_erff_fwd(
-            {rows, cols, b != nullptr},
-            {x, b, y, nullptr, nullptr, nullptr},
-            stream
-        );
+        if (fuse && g4_bf16) {
+            kernels::launch_v71_gelu_erff_fwd_bf16_g4(
+                {rows, cols, b != nullptr},
+                {x, b, y, ws.bf16_act_a, nullptr, nullptr, nullptr},
+                stream
+            );
+        } else {
+            kernels::launch_v71_gelu_erff_fwd(
+                {rows, cols, b != nullptr},
+                {x, b, y, nullptr, nullptr, nullptr},
+                stream
+            );
+        }
     };
     const float* ar_q = params.f32_ptr(ids.attnres_q);
     auto attnres = [&](int s) {
@@ -372,8 +415,8 @@ void V71PolicyRunner::forward(
         const int s_ff = 2 * l + 1;
 
         attnres(s_attn);
-        rms(BT, ws.sub_out, b_ids.norm_attn, ws.x_norm, ws.rstd_tmp);
-        lin(prec, BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
+        rms(BT, ws.sub_out, b_ids.norm_attn, ws.x_norm, ws.rstd_tmp, true);
+        lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
         kernels::launch_v71_qk_rmsnorm_fwd(
             {BT, H, HD, 4 * W, cfg.rms_eps},
             {ws.qgkv,
@@ -385,12 +428,29 @@ void V71PolicyRunner::forward(
              ws.k_rstd},
             stream
         );
-        kernels::launch_v71_attn_g1_fwd(
-            {B, kTokenCount, H, HD, false},
-            {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated, nullptr, nullptr, nullptr},
-            stream
-        );
-        lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+        if (g4_bf16) {
+            const bool precast_attn = (HD == 64);
+            kernels::launch_v71_attn_g1_fwd_tc_g4(
+                {B, kTokenCount, H, HD, false},
+                {ws.q_norm,
+                 ws.k_norm,
+                 ws.qgkv,
+                 ws.attn_gated,
+                 precast_attn ? ws.bf16_act_a : nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr},
+                stream
+            );
+            lin_impl(precast_attn, prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+        } else {
+            kernels::launch_v71_attn_g1_fwd(
+                {B, kTokenCount, H, HD, false},
+                {ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated, nullptr, nullptr, nullptr},
+                stream
+            );
+            lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+        }
         rms(BT,
             ws.sub_out,
             b_ids.post_attn_norm,
@@ -398,10 +458,10 @@ void V71PolicyRunner::forward(
             ws.rstd_tmp);
 
         attnres(s_ff);
-        rms(BT, ws.sub_out, b_ids.norm_ff, ws.x_norm, ws.rstd_tmp);
-        lin(prec, BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
-        gelu(BT, F, ws.ff_pre, b_ids.ff0_b, ws.ff_act);
-        lin(prec, BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
+        rms(BT, ws.sub_out, b_ids.norm_ff, ws.x_norm, ws.rstd_tmp, true);
+        lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
+        gelu(BT, F, ws.ff_pre, b_ids.ff0_b, ws.ff_act, true);
+        lin_pre(BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
         rms(BT,
             ws.sub_out,
             b_ids.post_ff_norm,
@@ -442,8 +502,8 @@ void V71PolicyRunner::forward(
             stream
         );
         lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_out);
-        gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h);
-        lin(prec, eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
+        gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h, true);
+        lin_pre(eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
         detail::v71_add_inplace_f32(
             ws.desc_out,
@@ -451,8 +511,8 @@ void V71PolicyRunner::forward(
             static_cast<std::size_t>(eff_cap) * w_sz,
             stream
         );
-        rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd);
-        lin(prec, eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
+        rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd, true);
+        lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
         gelu(eff_cap, W, ws.edit_out, ids.score1_b, ws.score_h1);
         kernels::launch_v71_scorer_dot_softcap_fwd(
             {in.total_cands, eff_cap, W, cfg.logit_softcap, cfg.rms_eps},
@@ -464,16 +524,16 @@ void V71PolicyRunner::forward(
     // 5. PMA-4 + SimBaV2 + 4c/21-bin HL-Gauss Critic (+ optional C1 privileged residual),
     // strictly IEEE FP32 across all PrecisionModes.
     if (out.value_4c_out != nullptr || out.value_hl_out != nullptr) {
-        f32_lin(BT, W, W, ws.enc_final, ids.pma_k_w, -1, ws.pma_k);
-        f32_lin(BT, W, W, ws.enc_final, ids.pma_v_w, -1, ws.pma_v);
+        hd_lin(BT, W, W, ws.enc_final, ids.pma_k_w, -1, ws.pma_k);
+        hd_lin(BT, W, W, ws.enc_final, ids.pma_v_w, -1, ws.pma_v);
         kernels::launch_v71_pma4_fwd(
             {B, kTokenCount, cfg.pma_seeds, H, HD},
             {params.f32_ptr(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, nullptr},
             stream
         );
-        f32_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
+        hd_lin(B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
         if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-            f32_lin(
+            hd_lin(
                 B,
                 W,
                 cfg.priv_feat_dim,
@@ -489,9 +549,9 @@ void V71PolicyRunner::forward(
                 stream
             );
         }
-        f32_lin(B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_res);
+        hd_lin(B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_res);
         gelu(B, W, ws.critic_res, -1, ws.critic_h1);
-        f32_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
+        hd_lin(B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
         kernels::launch_v71_simbav2_fwd(
             {B, W, cfg.rms_eps},
             {ws.critic_h0, ws.critic_res, params.f32_ptr(ids.simba_alpha), ws.critic_out, nullptr},
