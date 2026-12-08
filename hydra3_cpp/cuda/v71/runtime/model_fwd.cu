@@ -699,8 +699,22 @@ void V71PolicyRunner::forward(
              ws.desc_in},
             stream
         );
-        lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_out);
-        gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h, true);
+        if (!(h100_fp32 &&
+              kernels::try_launch_v71_sgemm_tn_fp32_h100(
+                  {eff_cap,
+                   W,
+                   6 * W,
+                   ws.edit_in,
+                   pw(ids.edit0_w),
+                   pw(ids.edit0_b),
+                   ws.edit_h,
+                   nullptr},
+                  true,
+                  stream
+              ))) {
+            lin(prec, eff_cap, W, 6 * W, ws.edit_in, ids.edit0_w, -1, ws.edit_out);
+            gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h, true);
+        }
         lin_pre(eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
         bool fused_sc_n0 = false;
@@ -727,8 +741,22 @@ void V71PolicyRunner::forward(
             );
             rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd, true);
         }
-        lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
-        gelu(eff_cap, W, ws.edit_out, ids.score1_b, ws.score_h1);
+        if (!(h100_fp32 &&
+              kernels::try_launch_v71_sgemm_tn_fp32_h100(
+                  {eff_cap,
+                   W,
+                   W,
+                   ws.score_n0,
+                   pw(ids.score1_w),
+                   pw(ids.score1_b),
+                   ws.score_h1,
+                   nullptr},
+                  true,
+                  stream
+              ))) {
+            lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
+            gelu(eff_cap, W, ws.edit_out, ids.score1_b, ws.score_h1);
+        }
         kernels::launch_v71_scorer_dot_softcap_fwd(
             {in.total_cands, eff_cap, W, cfg.logit_softcap, cfg.rms_eps},
             {ws.score_h1, params.f32_ptr(ids.score3_w), ws.score_rstd, ws.z_raw, out.logits_out},

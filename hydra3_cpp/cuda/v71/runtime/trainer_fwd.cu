@@ -1130,4 +1130,122 @@ void V71PolicyTrainer::forward(
     }
 }
 
+void V71PolicyTrainer::forward_belief_from_enc(
+    const V71PolicyParams& params,
+    V71TrainWorkspace& ws,
+    const float* enc_final,
+    int batch,
+    cudaStream_t stream
+) {
+    if (batch <= 0) {
+        return;
+    }
+    if (params.precision() != ws.precision) {
+        throw std::invalid_argument("V71PolicyTrainer::forward_belief_from_enc precision mismatch");
+    }
+    if (batch > ws.max_batch || enc_final == nullptr) {
+        throw std::invalid_argument("V71PolicyTrainer::forward_belief_from_enc invalid inputs");
+    }
+    const V71ModelConfig& cfg = params.config();
+    if (cfg.is_priv_critic || !cfg.enable_belief_heads) {
+        return;
+    }
+    const V71ParamIds& ids = params.ids();
+    const PrecisionMode prec = params.precision();
+    const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool h100_tf32 = dev_prof.is_h100 && (prec == PrecisionMode::Tf32);
+    const bool h100_fp32 = dev_prof.is_h100 && (prec == PrecisionMode::Fp32);
+    const PrecisionMode head_prec =
+        (g4_bf16 || h100_tf32) ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const int W = cfg.width;
+    const int R = cfg.belief_rank;
+    const int hb = cfg.hl_gauss_bins;
+    const int bo = cfg.b3_outcome_classes;
+    auto pw = [&](int id) noexcept {
+        return params.f32_ptr(id);
+    };
+    auto lin =
+        [&](PrecisionMode mode, int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+            if (h100_tf32 && mode == PrecisionMode::Tf32 &&
+                kernels::try_launch_v71_tf32_gemm_tn_h100(
+                    {m, n, k, x, pw(w_id), (b_id >= 0) ? pw(b_id) : nullptr, y, false, nullptr, 0U},
+                    stream
+                )) {
+                return;
+            }
+            if (h100_fp32 && mode == PrecisionMode::Fp32 &&
+                kernels::try_launch_v71_sgemm_tn_fp32_h100(
+                    {m, n, k, x, pw(w_id), (b_id >= 0) ? pw(b_id) : nullptr, y, nullptr},
+                    false,
+                    stream
+                )) {
+                return;
+            }
+            const detail::V71LinearFwdArgs args{
+                &cublas_,
+                mode,
+                m,
+                n,
+                k,
+                x,
+                pw(w_id),
+                nullptr,
+                (b_id >= 0) ? pw(b_id) : nullptr,
+                y,
+                nullptr,
+                false
+            };
+            detail::v71_linear_fwd(args, stream);
+        };
+    auto hd_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin(head_prec, m, n, k, x, w_id, b_id, y);
+    };
+    auto f32_lin = [&](int m, int n, int k, const float* x, int w_id, int b_id, float* y) {
+        lin(PrecisionMode::Fp32, m, n, k, x, w_id, b_id, y);
+    };
+
+    auto gather_sl = [&](int start, int cnt) {
+        detail::v71_gather_token_slice(enc_final, ws.dx_tmp0, batch, start, cnt, W, stream);
+    };
+    gather_sl(0, kTileFaces);
+    hd_lin(batch * kTileFaces, R, W, ws.dx_tmp0, ids.b1_tile_w, -1, ws.b1_tile);
+    hd_lin(batch * kTileFaces, R, W, ws.dx_tmp0, ids.b2b_tile_w, -1, ws.b2b_tile);
+    gather_sl(kSelfSeatToken, kSeatTokens);
+    hd_lin(batch * kSeatTokens, R, W, ws.dx_tmp0, ids.b1_seat_w, -1, ws.b1_seat);
+    gather_sl(kSelfSeatToken + 1, 3);
+    f32_lin(batch * 3, 1, W, ws.dx_tmp0, ids.b2a_w, ids.b2a_b, ws.b2a_logits);
+    hd_lin(batch * 3, R, W, ws.dx_tmp0, ids.b2b_seat_w, -1, ws.b2b_seat);
+
+    const kernels::BeliefV71Config bcfg{batch, R, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, hb, bo};
+    const kernels::BeliefV71FwdViews bv{
+        ws.b1_tile,
+        ws.b1_seat,
+        pw(ids.b1_bias),
+        ws.b2b_tile,
+        ws.b2b_seat,
+        pw(ids.b2b_bias),
+        ws.b1_logits,
+        ws.b2b_logits
+    };
+    kernels::launch_v71_belief_bilinear_fwd(bcfg, bv, stream);
+
+    detail::v71_gather_b3_pair(enc_final, ws.b3_in, batch, W, stream);
+    hd_lin(batch, 256, 2 * W, ws.b3_in, ids.b3_in_w, -1, ws.b3_pre);
+    if (!(dev_prof.is_h100 && (h100_tf32 || h100_fp32) &&
+          kernels::try_launch_v71_gelu_erff_fwd_f32_h100(
+              {batch, 256, true},
+              {ws.b3_pre, pw(ids.b3_in_b), ws.b3_act, ws.b3_pre, nullptr, nullptr},
+              stream
+          ))) {
+        kernels::launch_v71_gelu_erff_fwd(
+            {batch, 256, true},
+            {ws.b3_pre, pw(ids.b3_in_b), ws.b3_act, ws.b3_pre, nullptr, nullptr},
+            stream
+        );
+    }
+    f32_lin(batch, hb, 256, ws.b3_act, ids.b3_hl_w, ids.b3_hl_b, ws.b3_hl_logits);
+    f32_lin(batch, bo, 256, ws.b3_act, ids.b3_cls_w, ids.b3_cls_b, ws.b3_cls_logits);
+}
+
 }  // namespace hydra3::v71

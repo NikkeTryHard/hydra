@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -515,6 +516,18 @@ V71BcEvalResult run_v71_bc_validation_mjai(
     V71BcEvalResult res{};
     if (manifest == nullptr || opt.val_decisions == 0U) {
         return res;
+    }
+    if (hydra3::query_device_profile().is_h100) {
+        const char* const env = std::getenv("HYDRA3_H100_BC_EVAL_FAST");
+        if (env == nullptr || env[0] != '0') {
+            return bc_detail::run_v71_bc_validation_mjai_h100(
+                manifest,
+                params,
+                runner,
+                opt,
+                stream
+            );
+        }
     }
     const auto t0 = Clock::now();
     std::unique_ptr<V71PolicyParams> eval_copy;

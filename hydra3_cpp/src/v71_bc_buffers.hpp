@@ -484,6 +484,14 @@ void run_bc_v71_ddp(
     bool has_val
 );
 
+[[nodiscard]] V71BcEvalResult run_v71_bc_validation_mjai_h100(
+    const H3BcManifest* manifest,
+    const V71PolicyParams& params,
+    V71PolicyRunner& runner,
+    const V71BcOptions& opt,
+    cudaStream_t stream
+);
+
 #endif
 
 [[nodiscard]] inline bool should_dispatch_v71_bc(const std::vector<std::string>& args) {

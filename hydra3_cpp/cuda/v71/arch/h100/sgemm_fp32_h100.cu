@@ -20,7 +20,9 @@ using h100_vec::is_al;
 constexpr int kBm = 128;
 constexpr int kBn = 128;
 constexpr int kBk = 8;
-constexpr int kSmemPad = 132;  // 128 + 4 -> row 4 offset = 528 (16 mod 32) -> 0 bank conflicts
+constexpr int kSmemK =
+    12;  // 8 + 4 pad (48B/row = 12 banks) -> 0 bank conflicts on LDS.128 & 16B aligned
+constexpr int kStages = 3;  // 3 * 2 * 128 * 12 * 4B = 36,864 B (< 48 KiB static limit -> 2 CTAs/SM)
 constexpr int kThreads = 256;  // 8 warps (4x2 grid) -> 2 CTAs/SM = 16 warps/SM = 4 warps/partition
 constexpr int kGroupM = 8;
 
@@ -28,89 +30,114 @@ __device__ __forceinline__ Sz sz(int x) noexcept {
     return static_cast<Sz>(x);
 }
 
-__device__ __forceinline__ void fma4_outer(
+__device__ __forceinline__ void cp_async_cg_16(
+    void* smem_ptr,
+    const void* gmem_ptr,
+    int src_bytes
+) noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
+                 : "memory");
+#else
+    float4 v = (src_bytes == 16) ? __ldg(reinterpret_cast<const float4*>(gmem_ptr))
+                                 : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    *reinterpret_cast<float4*>(smem_ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait() noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(kPending) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void fma4x4_k4(
     float (&c)[8][8],
     int r0,
     int c0,
-    const float4& a,
-    const float4& b
+    const float4 (&a)[4],
+    const float4 (&b)[4]
 ) noexcept {
-    c[r0 + 0][c0 + 0] = fmaf(a.x, b.x, c[r0 + 0][c0 + 0]);
-    c[r0 + 0][c0 + 1] = fmaf(a.x, b.y, c[r0 + 0][c0 + 1]);
-    c[r0 + 0][c0 + 2] = fmaf(a.x, b.z, c[r0 + 0][c0 + 2]);
-    c[r0 + 0][c0 + 3] = fmaf(a.x, b.w, c[r0 + 0][c0 + 3]);
-
-    c[r0 + 1][c0 + 0] = fmaf(a.y, b.x, c[r0 + 1][c0 + 0]);
-    c[r0 + 1][c0 + 1] = fmaf(a.y, b.y, c[r0 + 1][c0 + 1]);
-    c[r0 + 1][c0 + 2] = fmaf(a.y, b.z, c[r0 + 1][c0 + 2]);
-    c[r0 + 1][c0 + 3] = fmaf(a.y, b.w, c[r0 + 1][c0 + 3]);
-
-    c[r0 + 2][c0 + 0] = fmaf(a.z, b.x, c[r0 + 2][c0 + 0]);
-    c[r0 + 2][c0 + 1] = fmaf(a.z, b.y, c[r0 + 2][c0 + 1]);
-    c[r0 + 2][c0 + 2] = fmaf(a.z, b.z, c[r0 + 2][c0 + 2]);
-    c[r0 + 2][c0 + 3] = fmaf(a.z, b.w, c[r0 + 2][c0 + 3]);
-
-    c[r0 + 3][c0 + 0] = fmaf(a.w, b.x, c[r0 + 3][c0 + 0]);
-    c[r0 + 3][c0 + 1] = fmaf(a.w, b.y, c[r0 + 3][c0 + 1]);
-    c[r0 + 3][c0 + 2] = fmaf(a.w, b.z, c[r0 + 3][c0 + 2]);
-    c[r0 + 3][c0 + 3] = fmaf(a.w, b.w, c[r0 + 3][c0 + 3]);
-}
-
-// Double-buffered register pipeline across k=0..7 so every LDS.128 latency is hidden behind 64 FFMA.
-__device__ __forceinline__ void compute_bk8_stage_db(
-    const float (&s_a)[kBk][kSmemPad],
-    const float (&s_b)[kBk][kSmemPad],
-    int rm0,
-    int rn0,
-    float (&c)[8][8]
-) noexcept {
-    float4 a0_cur = *reinterpret_cast<const float4*>(&s_a[0][rm0]);
-    float4 a1_cur = *reinterpret_cast<const float4*>(&s_a[0][rm0 + 16]);
-    float4 b0_cur = *reinterpret_cast<const float4*>(&s_b[0][rn0]);
-    float4 b1_cur = *reinterpret_cast<const float4*>(&s_b[0][rn0 + 32]);
-
 #pragma unroll
-    for (int k = 0; k < kBk; ++k) {
-        float4 a0_nxt{};
-        float4 a1_nxt{};
-        float4 b0_nxt{};
-        float4 b1_nxt{};
-        if (k + 1 < kBk) {
-            a0_nxt = *reinterpret_cast<const float4*>(&s_a[k + 1][rm0]);
-            a1_nxt = *reinterpret_cast<const float4*>(&s_a[k + 1][rm0 + 16]);
-            b0_nxt = *reinterpret_cast<const float4*>(&s_b[k + 1][rn0]);
-            b1_nxt = *reinterpret_cast<const float4*>(&s_b[k + 1][rn0 + 32]);
-        }
-        fma4_outer(c, 0, 0, a0_cur, b0_cur);
-        fma4_outer(c, 0, 4, a0_cur, b1_cur);
-        fma4_outer(c, 4, 0, a1_cur, b0_cur);
-        fma4_outer(c, 4, 4, a1_cur, b1_cur);
-        if (k + 1 < kBk) {
-            a0_cur = a0_nxt;
-            a1_cur = a1_nxt;
-            b0_cur = b0_nxt;
-            b1_cur = b1_nxt;
-        }
+    for (int i = 0; i < 4; ++i) {
+        const float ax = a[i].x;
+        c[r0 + i][c0 + 0] = fmaf(ax, b[0].x, c[r0 + i][c0 + 0]);
+        c[r0 + i][c0 + 1] = fmaf(ax, b[1].x, c[r0 + i][c0 + 1]);
+        c[r0 + i][c0 + 2] = fmaf(ax, b[2].x, c[r0 + i][c0 + 2]);
+        c[r0 + i][c0 + 3] = fmaf(ax, b[3].x, c[r0 + i][c0 + 3]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float ay = a[i].y;
+        c[r0 + i][c0 + 0] = fmaf(ay, b[0].y, c[r0 + i][c0 + 0]);
+        c[r0 + i][c0 + 1] = fmaf(ay, b[1].y, c[r0 + i][c0 + 1]);
+        c[r0 + i][c0 + 2] = fmaf(ay, b[2].y, c[r0 + i][c0 + 2]);
+        c[r0 + i][c0 + 3] = fmaf(ay, b[3].y, c[r0 + i][c0 + 3]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float az = a[i].z;
+        c[r0 + i][c0 + 0] = fmaf(az, b[0].z, c[r0 + i][c0 + 0]);
+        c[r0 + i][c0 + 1] = fmaf(az, b[1].z, c[r0 + i][c0 + 1]);
+        c[r0 + i][c0 + 2] = fmaf(az, b[2].z, c[r0 + i][c0 + 2]);
+        c[r0 + i][c0 + 3] = fmaf(az, b[3].z, c[r0 + i][c0 + 3]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float aw = a[i].w;
+        c[r0 + i][c0 + 0] = fmaf(aw, b[0].w, c[r0 + i][c0 + 0]);
+        c[r0 + i][c0 + 1] = fmaf(aw, b[1].w, c[r0 + i][c0 + 1]);
+        c[r0 + i][c0 + 2] = fmaf(aw, b[2].w, c[r0 + i][c0 + 2]);
+        c[r0 + i][c0 + 3] = fmaf(aw, b[3].w, c[r0 + i][c0 + 3]);
     }
 }
 
-__device__ __forceinline__ void store_smem_tile(
-    float (&s_a)[kBk][kSmemPad],
-    float (&s_b)[kBk][kSmemPad],
-    int row0,
-    int k4,
-    const float4& ra,
-    const float4& rb
+// Computes one kBk=8 stage directly from non-transposed row-major SMEM [128][12] via zero-bank-conflict
+// LDS.128 loads (16 per k_sub in {0, 4}) and 512 FFMA with full .reuse operand caching and STACK: 0.
+__device__ __forceinline__ void compute_bk8_cpasync(
+    const float (&s_a)[kBm][kSmemK],
+    const float (&s_b)[kBn][kSmemK],
+    int r_base,
+    int c_base,
+    float (&c)[8][8]
 ) noexcept {
-    s_a[k4 + 0][row0] = ra.x;
-    s_a[k4 + 1][row0] = ra.y;
-    s_a[k4 + 2][row0] = ra.z;
-    s_a[k4 + 3][row0] = ra.w;
+#pragma unroll 1
+    for (int ks = 0; ks < kBk; ks += 4) {
+        float4 a[4];
+        float4 b0[4];
+        float4 b1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a[i] = *reinterpret_cast<const float4*>(&s_a[r_base + i * 4][ks]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            b0[j] = *reinterpret_cast<const float4*>(&s_b[c_base + j * 8][ks]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            b1[j] = *reinterpret_cast<const float4*>(&s_b[c_base + 32 + j * 8][ks]);
+        }
+        fma4x4_k4(c, 0, 0, a, b0);
+        fma4x4_k4(c, 0, 4, a, b1);
 
-    s_b[k4 + 0][row0] = rb.x;
-    s_b[k4 + 1][row0] = rb.y;
-    s_b[k4 + 2][row0] = rb.z;
-    s_b[k4 + 3][row0] = rb.w;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a[i] = *reinterpret_cast<const float4*>(&s_a[r_base + 16 + i * 4][ks]);
+        }
+        fma4x4_k4(c, 4, 0, a, b0);
+        fma4x4_k4(c, 4, 4, a, b1);
+    }
 }
 
 __device__ __forceinline__ void swizzled_tile_coords(
@@ -129,18 +156,18 @@ __device__ __forceinline__ void swizzled_tile_coords(
     tn = in_group / gm;
 }
 
-// Native Hopper Pure-IEEE-FP32 TN SGEMM (128x128x8, 256 threads, 8x8 FFMA tile, 2 CTAs/SM):
-//   - 32 FLOP/B tile arithmetic intensity (1.5x higher than 64x128), 16 warps/SM (4/partition),
-//     16.5 KiB 2-stage SMEM, zero bank conflicts on STS.32 & LDS.128, double-buffered register
-//     fragments hiding 100% of LDS.128 latency, L2-swizzled CTA grid, optional fused bias +
-//     exact-erff GELU epilogue (STACK: 0).
+// Native Hopper Pure-IEEE-FP32 TN SGEMM (128x128x8, 4-stage cp.async.cg.L2::128B, 256 threads):
+//   - Zero-register-traffic 16B async DMA directly into row-major [128][12] SMEM (3 tiles in flight,
+//     1 __syncthreads() per k-tile, hardware zero-fill on tail rows), zero bank conflicts on all
+//     LDS.128 across 4x8 warp lane grids, 2 CTAs/SM = 16 warps/SM (4 warps/partition), L2-swizzled
+//     CTA ordering, optional fused bias + exact-erff GELU epilogue (REG:128 STACK:0).
 template <bool kHasBias, bool kApplyGelu, bool kWritePre>
 __global__ __launch_bounds__(
     kThreads,
     2
 ) void v71_sgemm_tn_fp32_h100_kernel(H100Fp32GemmArgs args, int m_tiles, int n_tiles) {
-    alignas(16) __shared__ float s_a[2][kBk][kSmemPad];
-    alignas(16) __shared__ float s_b[2][kBk][kSmemPad];
+    alignas(16) __shared__ float s_a[kStages][kBm][kSmemK];
+    alignas(16) __shared__ float s_b[kStages][kBn][kSmemK];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int row0 = tid >> 1;  // 0..127
@@ -152,26 +179,28 @@ __global__ __launch_bounds__(
 
     const int gm_a = tm * kBm + row0;
     const int gn_b = tn * kBn + row0;
-    const unsigned int ok_mask = (gm_a < args.m ? 1U : 0U) | (gn_b < args.n ? 2U : 0U);
+    const int a_bytes = (gm_a < args.m) ? 16 : 0;
+    const int b_bytes = (gn_b < args.n) ? 16 : 0;
 
     const Sz k_sz = sz(args.k);
-    const float* a_ptr = ((ok_mask & 1U) != 0U) ? (args.a + sz(gm_a) * k_sz + sz(k4)) : args.a;
-    const float* b_ptr = ((ok_mask & 2U) != 0U) ? (args.b + sz(gn_b) * k_sz + sz(k4)) : args.b;
-    const float4 zero4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const float* a_ptr = (a_bytes != 0) ? (args.a + sz(gm_a) * k_sz + sz(k4)) : args.a;
+    const float* b_ptr = (b_bytes != 0) ? (args.b + sz(gn_b) * k_sz + sz(k4)) : args.b;
 
-    {
-        const float4 ra =
-            ((ok_mask & 1U) != 0U) ? __ldg(reinterpret_cast<const float4*>(a_ptr)) : zero4;
-        const float4 rb =
-            ((ok_mask & 2U) != 0U) ? __ldg(reinterpret_cast<const float4*>(b_ptr)) : zero4;
-        store_smem_tile(s_a[0], s_b[0], row0, k4, ra, rb);
+    // Prologue: enqueue first (kStages - 1) = 3 tiles into stages 0, 1, 2 (args.k >= 64 -> >= 8 tiles).
+#pragma unroll
+    for (int s = 0; s < kStages - 1; ++s) {
+        const Sz kt = sz(s * kBk);
+        cp_async_cg_16(&s_a[s][row0][k4], a_ptr + kt, a_bytes);
+        cp_async_cg_16(&s_b[s][row0][k4], b_ptr + kt, b_bytes);
+        cp_async_commit();
     }
-    __syncthreads();
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int rm0 = (warp >> 1) * 32 + (lane >> 3) * 4;
-    const int rn0 = (warp & 1) * 64 + (lane & 7) * 4;
+    const int r_base =
+        (warp >> 1) * 32 + (lane >> 3);  // 4 lanes strided by 1 row -> 0 bank conflicts
+    const int c_base =
+        (warp & 1) * 64 + (lane & 7);  // 8 lanes strided by 1 col -> 0 bank conflicts
 
     float c[8][8];
 #pragma unroll
@@ -182,79 +211,66 @@ __global__ __launch_bounds__(
         }
     }
 
-    int st = 0;
+    // Wait for stage 0 while stage 1 remains in flight; stage 2 is free to write.
+    cp_async_wait<kStages - 2>();
+    __syncthreads();
+
+    const int num_kt = args.k >> 3;
+    const int main_iters = num_kt - (kStages - 1);
+    int st_rd = 0;
+    int st_wr = kStages - 1;
 #pragma unroll 1
-    for (int kt = kBk; kt < args.k; kt += kBk) {
-        const float4 ra =
-            ((ok_mask & 1U) != 0U) ? __ldg(reinterpret_cast<const float4*>(a_ptr + sz(kt))) : zero4;
-        const float4 rb =
-            ((ok_mask & 2U) != 0U) ? __ldg(reinterpret_cast<const float4*>(b_ptr + sz(kt))) : zero4;
+    for (int t = 0; t < main_iters; ++t) {
+        const Sz kt_next = sz((t + (kStages - 1)) * kBk);
+        cp_async_cg_16(&s_a[st_wr][row0][k4], a_ptr + kt_next, a_bytes);
+        cp_async_cg_16(&s_b[st_wr][row0][k4], b_ptr + kt_next, b_bytes);
+        cp_async_commit();
 
-        compute_bk8_stage_db(s_a[st], s_b[st], rm0, rn0, c);
+        compute_bk8_cpasync(s_a[st_rd], s_b[st_rd], r_base, c_base, c);
 
-        const int nxt = st ^ 1;
-        store_smem_tile(s_a[nxt], s_b[nxt], row0, k4, ra, rb);
+        cp_async_wait<kStages - 2>();
         __syncthreads();
-        st = nxt;
+        st_wr = st_rd;
+        st_rd = (st_rd + 1 == kStages) ? 0 : (st_rd + 1);
     }
 
-    compute_bk8_stage_db(s_a[st], s_b[st], rm0, rn0, c);
+    // Drain final (kStages - 1) = 2 stages.
+    compute_bk8_cpasync(s_a[st_rd], s_b[st_rd], r_base, c_base, c);
+    cp_async_wait<0>();
+    __syncthreads();
+    st_rd = (st_rd + 1 == kStages) ? 0 : (st_rd + 1);
+
+    compute_bk8_cpasync(s_a[st_rd], s_b[st_rd], r_base, c_base, c);
 
     // Recompute tile base in epilogue to keep mainloop register count <= 128.
     swizzled_tile_coords(static_cast<int>(blockIdx.x), m_tiles, n_tiles, tm, tn);
     const int m0_cta = tm * kBm;
-    const int gn0 = tn * kBn + rn0;
-    const int gn1 = gn0 + 32;
-    const bool col0_ok = (gn0 < args.n);
-    const bool col1_ok = (gn1 < args.n);
-
-    float4 bias0 = zero4;
-    float4 bias1 = zero4;
-    if constexpr (kHasBias) {
-        if (col0_ok) {
-            bias0 = __ldg(reinterpret_cast<const float4*>(args.bias + gn0));
-        }
-        if (col1_ok) {
-            bias1 = __ldg(reinterpret_cast<const float4*>(args.bias + gn1));
-        }
-    }
-
+    const int n0_cta = tn * kBn + c_base;
     const Sz n_sz = sz(args.n);
-    auto emit_quad = [&](int row_idx, const float* row_c, int col_off, bool col_ok, float4 bv) {
-        if (!col_ok) {
-            return;
-        }
-        float4 v = make_float4(row_c[0], row_c[1], row_c[2], row_c[3]);
-        if constexpr (kHasBias) {
-            v.x += bv.x;
-            v.y += bv.y;
-            v.z += bv.z;
-            v.w += bv.w;
-        }
-        const Sz off = sz(row_idx) * n_sz + sz(col_off);
-        if constexpr (kWritePre) {
-            *reinterpret_cast<float4*>(args.pre_out + off) = v;
-        }
-        if constexpr (kApplyGelu) {
-            v.x = gelu_f_h100(v.x);
-            v.y = gelu_f_h100(v.y);
-            v.z = gelu_f_h100(v.z);
-            v.w = gelu_f_h100(v.w);
-        }
-        *reinterpret_cast<float4*>(args.c + off) = v;
-    };
 
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r0 = m0_cta + rm0 + i;
-        if (r0 < args.m) {
-            emit_quad(r0, &c[i][0], gn0, col0_ok, bias0);
-            emit_quad(r0, &c[i][4], gn1, col1_ok, bias1);
-        }
-        const int r1 = m0_cta + rm0 + 16 + i;
-        if (r1 < args.m) {
-            emit_quad(r1, &c[4 + i][0], gn0, col0_ok, bias0);
-            emit_quad(r1, &c[4 + i][4], gn1, col1_ok, bias1);
+    for (int i = 0; i < 8; ++i) {
+        const int gm = m0_cta + r_base + i * 4;
+        if (gm < args.m) {
+            const Sz row_off = sz(gm) * n_sz;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int gn = n0_cta + j * 8;
+                if (gn < args.n) {
+                    float v = c[i][j];
+                    if constexpr (kHasBias) {
+                        v += __ldg(args.bias + gn);
+                    }
+                    const Sz off = row_off + sz(gn);
+                    if constexpr (kWritePre) {
+                        args.pre_out[off] = v;
+                    }
+                    if constexpr (kApplyGelu) {
+                        v = gelu_f_h100(v);
+                    }
+                    args.c[off] = v;
+                }
+            }
         }
     }
 }

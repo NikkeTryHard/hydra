@@ -5,14 +5,18 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 
 #include "cli_common.hpp"
 #include "hydra3/checkpoint.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
+#include "hydra3/v71/shared_fwd_ws.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -276,8 +280,21 @@ struct SessionDel {
 };
 
 template <typename D, typename S>
-void h2d(D* d, const S* s, std::size_t n) {
-    cuda_check(cudaMemcpyAsync(d, s, n * sizeof(D), cudaMemcpyHostToDevice, nullptr), "mjai H2D");
+void h2d(D* d, const S* s, std::size_t n, cudaStream_t stream = nullptr) {
+    if (n > 0U) {
+        cuda_check(
+            cudaMemcpyAsync(d, s, n * sizeof(D), cudaMemcpyHostToDevice, stream),
+            "mjai H2D"
+        );
+    }
+}
+
+[[nodiscard]] bool mjai_h100_fast_enabled() noexcept {
+    if (!hydra3::query_device_profile().is_h100) {
+        return false;
+    }
+    const char* const env = std::getenv("HYDRA3_H100_MJAI_FAST");
+    return (env == nullptr || env[0] != '0');
 }
 
 void write_line(std::string_view s) {
@@ -288,6 +305,7 @@ void write_line(std::string_view s) {
 struct MjaiServer {
     ServeOptions opt;
     bool is_v71 = false;
+    bool h100_fast = false;
     std::size_t tok_elems = kTokElemsV7;
     std::size_t max_cand = kMaxCandV7;
     std::unique_ptr<H3MjaiSession, SessionDel> session;
@@ -296,7 +314,10 @@ struct MjaiServer {
     std::unique_ptr<PolicyRunner> runner;
     std::unique_ptr<v71::V71PolicyParams> v71_params;
     std::unique_ptr<v71::V71ForwardWorkspace> v71_ws;
+    std::unique_ptr<v71::V71SharedForwardWorkspace> v71_sh_ws;
+    std::unique_ptr<v71::V71RolloutGraphRunner> v71_gr_run;
     std::unique_ptr<v71::V71PolicyRunner> v71_runner;
+    cudaStream_t serve_stream = nullptr;
     GpuArena arena;
     float* d_tf = nullptr;
     __nv_bfloat16* d_tb = nullptr;
@@ -310,11 +331,30 @@ struct MjaiServer {
     std::vector<std::uint32_t> h_of;
     std::vector<std::uint8_t> h_lg;
     std::vector<float> h_lo;
+    std::unique_ptr<PinnedBuffer<std::uint16_t>> h_t16_pin;
+    std::unique_ptr<PinnedBuffer<std::int8_t>> h_ds_pin;
+    std::unique_ptr<PinnedBuffer<std::uint32_t>> h_of_pin;
+    std::unique_ptr<PinnedBuffer<std::uint8_t>> h_lg_pin;
+    std::unique_ptr<PinnedBuffer<float>> h_lo_pin;
     std::vector<std::uint8_t> h_ai;
     std::vector<std::uint8_t> slots;
     std::uint64_t rng = 1ULL;
 
     explicit MjaiServer(ServeOptions o);
+
+    ~MjaiServer() {
+        if (serve_stream != nullptr) {
+            (void)cudaStreamSynchronize(serve_stream);
+            v71_gr_run.reset();
+            (void)cudaStreamDestroy(serve_stream);
+            serve_stream = nullptr;
+        }
+    }
+
+    MjaiServer(const MjaiServer&) = delete;
+    MjaiServer& operator=(const MjaiServer&) = delete;
+    MjaiServer(MjaiServer&&) = delete;
+    MjaiServer& operator=(MjaiServer&&) = delete;
 
     void reset_slot(std::uint32_t slot, std::uint8_t pid) {
         if (h3_mjai_session_reset_game(session.get(), slot, pid) != 0) {
@@ -333,16 +373,18 @@ struct MjaiServer {
 MjaiServer::MjaiServer(ServeOptions o)
     : opt(std::move(o)),
       is_v71(v71::is_v71_checkpoint(opt.ckpt_path)),
+      h100_fast(is_v71 && mjai_h100_fast_enabled()),
       tok_elems(is_v71 ? kTokElemsV71 : kTokElemsV7),
       max_cand(is_v71 ? kMaxCandV71 : kMaxCandV7),
-      h_t16(static_cast<std::size_t>(opt.max_batch) * tok_elems),
-      h_t32((is_v71 || opt.use_fp32) ? h_t16.size() : 0U),
-      h_ds(static_cast<std::size_t>(opt.max_batch) * max_cand * kActStride),
-      h_of(static_cast<std::size_t>(opt.max_batch)),
-      h_lg(h_of.size()),
-      h_lo(h_of.size() * max_cand),
-      h_ai(h_lo.size()),
+      h_t16(h100_fast ? 0U : (static_cast<std::size_t>(opt.max_batch) * tok_elems)),
+      h_t32((!h100_fast && (is_v71 || opt.use_fp32)) ? h_t16.size() : 0U),
+      h_ds(h100_fast ? 0U : (static_cast<std::size_t>(opt.max_batch) * max_cand * kActStride)),
+      h_of(h100_fast ? 0U : static_cast<std::size_t>(opt.max_batch)),
+      h_lg(h100_fast ? 0U : static_cast<std::size_t>(opt.max_batch)),
+      h_lo(h100_fast ? 0U : (static_cast<std::size_t>(opt.max_batch) * max_cand)),
+      h_ai(static_cast<std::size_t>(opt.max_batch) * max_cand),
       rng(opt.seed) {
+    const auto mb_u = static_cast<std::size_t>(opt.max_batch);
     if (is_v71) {
         if (opt.use_fp8) {
             throw std::invalid_argument("v7.1 mjai-serve requires fp32, tf32, or bf16_sr");
@@ -350,13 +392,33 @@ MjaiServer::MjaiServer(ServeOptions o)
         const char* assets = opt.assets_dir.empty() ? nullptr : opt.assets_dir.c_str();
         session.reset(h3_mjai_session_new_v71(assets));
         v71_params = v71::load_v71_checkpoint_new(opt.ckpt_path, opt.v71_prec, nullptr, nullptr);
-        v71_ws = std::make_unique<v71::V71ForwardWorkspace>(
-            v71_params->config(),
-            opt.max_batch,
-            opt.max_batch * v71::kNumActionsV71,
-            opt.v71_prec
-        );
         v71_runner = std::make_unique<v71::V71PolicyRunner>(32U * 1024U * 1024U, false);
+        if (h100_fast) {
+            cuda_check(
+                cudaStreamCreateWithFlags(&serve_stream, cudaStreamNonBlocking),
+                "mjai h100 stream"
+            );
+            v71_sh_ws = std::make_unique<v71::V71SharedForwardWorkspace>(
+                v71_params->config(),
+                opt.max_batch,
+                opt.max_batch * v71::kNumActionsV71,
+                opt.v71_prec,
+                /*support_priv_critic=*/false
+            );
+            v71_gr_run = std::make_unique<v71::V71RolloutGraphRunner>(/*enable_graphs=*/true);
+            h_t16_pin = std::make_unique<PinnedBuffer<std::uint16_t>>(mb_u * tok_elems);
+            h_ds_pin = std::make_unique<PinnedBuffer<std::int8_t>>(mb_u * max_cand * kActStride);
+            h_of_pin = std::make_unique<PinnedBuffer<std::uint32_t>>(mb_u);
+            h_lg_pin = std::make_unique<PinnedBuffer<std::uint8_t>>(mb_u);
+            h_lo_pin = std::make_unique<PinnedBuffer<float>>(mb_u * max_cand);
+        } else {
+            v71_ws = std::make_unique<v71::V71ForwardWorkspace>(
+                v71_params->config(),
+                opt.max_batch,
+                opt.max_batch * v71::kNumActionsV71,
+                opt.v71_prec
+            );
+        }
     } else {
         session.reset(h3_mjai_session_new());
         params = load_checkpoint_v2_new(opt.ckpt_path, nullptr, nullptr);
@@ -375,24 +437,36 @@ MjaiServer::MjaiServer(ServeOptions o)
         throw std::runtime_error("h3_mjai_session_new returned null");
     }
     ArenaPlanner p;
-    const std::size_t ot = p.reserve<float>(h_t16.size(), 256U);
-    const std::size_t od = p.reserve<std::int8_t>(h_ds.size(), 256U);
-    const std::size_t oo = p.reserve<std::uint32_t>(h_of.size(), 64U);
-    const std::size_t ol = p.reserve<std::uint8_t>(h_lg.size(), 64U);
-    const std::size_t og = p.reserve<float>(h_lo.size(), 256U);
-    arena.allocate(p.total_bytes(256U));
-    d_tf = arena.at<float>(ot);
-    d_tb = arena.at<__nv_bfloat16>(ot);
-    d_ds = arena.at<std::int8_t>(od);
-    d_of = arena.at<std::uint32_t>(oo);
-    d_lg = arena.at<std::uint8_t>(ol);
-    d_lo = arena.at<float>(og);
+    if (h100_fast) {
+        const std::size_t ob = p.reserve<__nv_bfloat16>(mb_u * tok_elems, 256U);
+        arena.allocate(p.total_bytes(256U));
+        d_tb = arena.at<__nv_bfloat16>(ob);
+    } else {
+        const std::size_t ot = p.reserve<float>(h_t16.size(), 256U);
+        const std::size_t od = p.reserve<std::int8_t>(h_ds.size(), 256U);
+        const std::size_t oo = p.reserve<std::uint32_t>(h_of.size(), 64U);
+        const std::size_t ol = p.reserve<std::uint8_t>(h_lg.size(), 64U);
+        const std::size_t og = p.reserve<float>(h_lo.size(), 256U);
+        arena.allocate(p.total_bytes(256U));
+        d_tf = arena.at<float>(ot);
+        d_tb = arena.at<__nv_bfloat16>(ot);
+        d_ds = arena.at<std::int8_t>(od);
+        d_of = arena.at<std::uint32_t>(oo);
+        d_lg = arena.at<std::uint8_t>(ol);
+        d_lo = arena.at<float>(og);
+    }
 }
 
 void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out) {
     H3MjaiSession* sess = session.get();
     const std::size_t n = stv.size();
-    const bool need_f32 = (is_v71 || opt.use_fp32);
+    const bool need_f32 = (!h100_fast && (is_v71 || opt.use_fp32));
+    std::uint16_t* const t16_base = h100_fast ? h_t16_pin->data() : h_t16.data();
+    std::int8_t* const ds_base = h100_fast ? h_ds_pin->data() : h_ds.data();
+    std::uint32_t* const of_base = h100_fast ? h_of_pin->data() : h_of.data();
+    std::uint8_t* const lg_base = h100_fast ? h_lg_pin->data() : h_lg.data();
+    float* const lo_base = h100_fast ? h_lo_pin->data() : h_lo.data();
+
     std::size_t rows = 0U;
     for (std::size_t i = 0U; i < n; ++i) {
         const StateReq& st = stv[i];
@@ -403,8 +477,8 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
             reset_slot(st.slot, st.player_id);
         }
         std::uint8_t lc = 0U;
-        auto* tb = h_t16.data() + i * tok_elems;
-        auto* ds = h_ds.data() + rows * kActStride;
+        auto* tb = t16_base + i * tok_elems;
+        auto* ds = ds_base + rows * kActStride;
         auto* ai = h_ai.data() + i * max_cand;
         const std::string& e = st.ev;
         int rc =
@@ -412,8 +486,8 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
         if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > max_cand) {
             throw std::runtime_error(rc != 0 ? h3_bc_last_error() : "invalid legal_count");
         }
-        h_of[i] = static_cast<std::uint32_t>(rows);
-        h_lg[i] = lc;
+        of_base[i] = static_cast<std::uint32_t>(rows);
+        lg_base[i] = lc;
         rows += static_cast<std::size_t>(lc);
         if (need_f32) {
             float* tf = h_t32.data() + i * tok_elems;
@@ -422,32 +496,92 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
             }
         }
     }
-    cudaStream_t s = nullptr;
     const int bi = static_cast<int>(n);
     const int ri = static_cast<int>(rows);
-    h2d(d_ds, h_ds.data(), rows * kActStride);
-    h2d(d_of, h_of.data(), n);
-    h2d(d_lg, h_lg.data(), n);
-    if (is_v71) {
-        h2d(d_tf, h_t32.data(), n * tok_elems);
-        v71_runner->forward(
-            *v71_params,
-            *v71_ws,
-            {d_tf, d_ds, d_of, d_lg, nullptr, bi, ri, ri},
-            {d_lo, nullptr, nullptr, nullptr},
-            s
+    if (h100_fast) {
+        h2d(d_tb, t16_base, n * tok_elems, serve_stream);
+        h2d(v71_sh_ws->stage_desc_i8(), ds_base, rows * kActStride, serve_stream);
+        h2d(v71_sh_ws->stage_offsets(), of_base, n, serve_stream);
+        h2d(v71_sh_ws->stage_legal_count(), lg_base, n, serve_stream);
+        v71::kernels::launch_v71_cast_bf16_to_f32(
+            d_tb,
+            v71_sh_ws->stage_tokens_f32(),
+            n * tok_elems,
+            serve_stream
         );
-    } else if (opt.use_fp32) {
-        h2d(d_tf, h_t32.data(), n * tok_elems);
-        runner->forward_ragged_fp32(*params, *ws, d_tf, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+        v71::V71ForwardInputs fin{};
+        fin.tokens_f32 = v71_sh_ws->stage_tokens_f32();
+        fin.desc_i8 = v71_sh_ws->stage_desc_i8();
+        fin.offsets = v71_sh_ws->stage_offsets();
+        fin.legal_count = v71_sh_ws->stage_legal_count();
+        fin.batch = bi;
+        fin.total_cands = ri;
+        fin.cand_cap = ri;
+        fin.expect_backward = false;
+        v71::V71ForwardOutputs fout{};
+        fout.logits_out = v71_sh_ws->stage_logits_out();
+        v71_gr_run->forward(*v71_runner, *v71_params, *v71_sh_ws, fin, fout, serve_stream);
+        cuda_check(
+            cudaMemcpyAsync(
+                lo_base,
+                v71_sh_ws->stage_logits_out(),
+                rows * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                serve_stream
+            ),
+            "mjai H100 D2H"
+        );
+        cuda_check(cudaStreamSynchronize(serve_stream), "mjai H100 sync");
     } else {
-        h2d(d_tb, h_t16.data(), n * tok_elems);
-        runner->forward_ragged_bf16(*params, *ws, d_tb, d_ds, d_of, d_lg, bi, ri, d_lo, nullptr, s);
+        cudaStream_t s = nullptr;
+        h2d(d_ds, ds_base, rows * kActStride, s);
+        h2d(d_of, of_base, n, s);
+        h2d(d_lg, lg_base, n, s);
+        if (is_v71) {
+            h2d(d_tf, h_t32.data(), n * tok_elems, s);
+            v71_runner->forward(
+                *v71_params,
+                *v71_ws,
+                {d_tf, d_ds, d_of, d_lg, nullptr, bi, ri, ri},
+                {d_lo, nullptr, nullptr, nullptr},
+                s
+            );
+        } else if (opt.use_fp32) {
+            h2d(d_tf, h_t32.data(), n * tok_elems, s);
+            runner->forward_ragged_fp32(
+                *params,
+                *ws,
+                d_tf,
+                d_ds,
+                d_of,
+                d_lg,
+                bi,
+                ri,
+                d_lo,
+                nullptr,
+                s
+            );
+        } else {
+            h2d(d_tb, t16_base, n * tok_elems, s);
+            runner->forward_ragged_bf16(
+                *params,
+                *ws,
+                d_tb,
+                d_ds,
+                d_of,
+                d_lg,
+                bi,
+                ri,
+                d_lo,
+                nullptr,
+                s
+            );
+        }
+        cuda_check(cudaMemcpy(lo_base, d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
     }
-    cuda_check(cudaMemcpy(h_lo.data(), d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
     std::array<char, 256U> buf{};
     for (std::size_t i = 0U; i < n; ++i) {
-        const auto pick = pick_action(h_lo.data() + h_of[i], h_lg[i], opt, rng);
+        const auto pick = pick_action(lo_base + of_base[i], lg_base[i], opt, rng);
         const std::uint8_t aid = h_ai[i * max_cand + pick];
         std::size_t len = 0U;
         if (h3_mjai_session_format_action(sess, stv[i].slot, aid, buf.data(), 256U, &len) != 0) {

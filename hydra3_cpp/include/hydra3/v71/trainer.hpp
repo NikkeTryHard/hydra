@@ -352,6 +352,17 @@ public:
         cudaStream_t stream = nullptr
     );
 
+    // Evaluates only the optional B1/B2a/B2b/B3 belief heads from a precomputed [batch, 39, W]
+    // encoder output (reusing V71PolicyRunner's encoder output during validation without re-running
+    // the transformer stack).
+    void forward_belief_from_enc(
+        const V71PolicyParams& params,
+        V71TrainWorkspace& ws,
+        const float* enc_final,
+        int batch,
+        cudaStream_t stream = nullptr
+    );
+
     void backward(
         const V71PolicyParams& params,
         V71TrainWorkspace& ws,

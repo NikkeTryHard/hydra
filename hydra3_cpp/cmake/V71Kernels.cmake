@@ -229,6 +229,7 @@ function(hydra3_define_v71_rl_targets)
     add_library(hydra3_v71_rl_host STATIC
         src/cli_common.cpp
         src/bc_eval_v71.cpp
+        src/bc_eval_v71_h100.cpp
         src/ppo_v71_critic.cpp
         src/ppo_league_pfsp.cpp
         src/v71_ppo_parse.cpp
