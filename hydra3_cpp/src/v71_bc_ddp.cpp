@@ -494,11 +494,12 @@ void run_bc_v71_ddp(
 
     const int nccl_max_ctas = prof.is_h100 ? ((world >= 4U) ? 2 : 4) : 0;
     const int eff_nccl_ctas = parse_env_int_clamped("HYDRA3_NCCL_CTAS", 0, 32, nccl_max_ctas);
-    const int default_reserve_sms = (prof.is_h100 && eff_nccl_ctas > 0) ? eff_nccl_ctas : 0;
+    sh.coll.init(device_ids, {}, nccl_max_ctas);
+    const int default_reserve_sms =
+        (prof.is_h100 && sh.coll.uses_nccl() && eff_nccl_ctas > 0) ? eff_nccl_ctas : 0;
     const int reserve_sms =
         parse_env_int_clamped("HYDRA3_H100_DDP_RESERVE_SMS", 0, 32, default_reserve_sms);
     const ScopedH100DdpReservedSms ddp_sm_reserve_guard(reserve_sms);
-    sh.coll.init(device_ids, {}, nccl_max_ctas);
     print_ddp_init_json(sh.coll);
 
     std::vector<std::jthread> workers;

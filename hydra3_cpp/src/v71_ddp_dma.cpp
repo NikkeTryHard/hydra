@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 namespace hydra3::v71::ddp_detail {
 
 namespace {
+
+constexpr std::size_t kInlineRanks = 16U;
 
 struct ScopedDevRestore {
     int prev = 0;
@@ -45,12 +48,10 @@ struct ScopedDevRestore {
 void compute_ring_slices(
     std::size_t numel,
     std::size_t world,
-    std::vector<std::size_t>& off,
-    std::vector<std::size_t>& len,
+    std::size_t* off,
+    std::size_t* len,
     std::size_t& max_len
-) {
-    off.resize(world);
-    len.resize(world);
+) noexcept {
     max_len = 0U;
     const std::size_t q4 = numel / 4U;
     const bool align4 = (q4 >= world);
@@ -91,6 +92,17 @@ void DdpDmaBackend::cleanup() noexcept {
             (void)cudaFree(tmp_bufs_[r]);
             tmp_bufs_[r] = nullptr;
         }
+        for (std::size_t ps = 0U; ps < kPackSlots; ++ps) {
+            if (r < pack_bufs_[ps].size() && pack_bufs_[ps][r] != nullptr) {
+                (void)cudaFree(pack_bufs_[ps][r]);
+                pack_bufs_[ps][r] = nullptr;
+            }
+            const std::size_t pidx = ps * world_ + r;
+            if (world_ >= 2U && pidx < ev_pack.size() && ev_pack[pidx] != nullptr) {
+                (void)cudaEventDestroy(ev_pack[pidx]);
+                ev_pack[pidx] = nullptr;
+            }
+        }
         if (world_ >= 2U) {
             for (std::size_t slot = 0U; slot < kEventRing; ++slot) {
                 for (std::size_t h = 0U; h < max_tx_hops_; ++h) {
@@ -118,8 +130,15 @@ void DdpDmaBackend::cleanup() noexcept {
     ev_tx.clear();
     ev_add.clear();
     ev_bc.clear();
+    ev_pack.clear();
     tmp_bufs_.clear();
     tmp_cap_ = 0U;
+    for (auto& pb : pack_bufs_) {
+        pb.clear();
+    }
+    pack_cap_ = 0U;
+    pack_slot_used_.fill(false);
+    next_pack_slot_ = 0U;
     devs_.clear();
     world_ = 0U;
     max_tx_hops_ = 0U;
@@ -174,13 +193,26 @@ bool DdpDmaBackend::init(std::span<const int> device_ids, bool enable_peer_acces
     max_tx_hops_ = 2U * (w - 1U);
     tmp_bufs_.assign(w, nullptr);
     tmp_cap_ = 0U;
+    for (auto& pb : pack_bufs_) {
+        pb.assign(w, nullptr);
+    }
+    pack_cap_ = 0U;
+    pack_slot_used_.fill(false);
+    next_pack_slot_ = 0U;
     ev_tx.assign(kEventRing * w * max_tx_hops_, nullptr);
     ev_add.assign(kEventRing * w * (w - 1U), nullptr);
     ev_bc.assign(kEventRing * w, nullptr);
+    ev_pack.assign(kPackSlots * w, nullptr);
 
     try {
         for (std::size_t r = 0U; r < w; ++r) {
             cuda_check(cudaSetDevice(devs_[r]), "ddp dma init ev dev");
+            for (std::size_t ps = 0U; ps < kPackSlots; ++ps) {
+                cuda_check(
+                    cudaEventCreateWithFlags(&pack_ev(ps, r), cudaEventDisableTiming),
+                    "ddp dma create pack ev"
+                );
+            }
             for (std::size_t slot = 0U; slot < kEventRing; ++slot) {
                 for (std::size_t h = 0U; h < max_tx_hops_; ++h) {
                     cuda_check(
@@ -237,6 +269,33 @@ void DdpDmaBackend::ensure_tmp(std::size_t slice_elems) {
     has_prev_ar_ = false;
 }
 
+void DdpDmaBackend::ensure_pack(std::size_t total_elems) {
+    if (total_elems <= pack_cap_ && pack_bufs_[0].size() == world_) {
+        return;
+    }
+    for (std::size_t r = 0U; r < world_; ++r) {
+        cuda_check(cudaSetDevice(devs_[r]), "ddp dma pack realloc sync dev");
+        cuda_check(cudaDeviceSynchronize(), "ddp dma pack realloc sync");
+        for (std::size_t ps = 0U; ps < kPackSlots; ++ps) {
+            if (r < pack_bufs_[ps].size() && pack_bufs_[ps][r] != nullptr) {
+                cuda_check(cudaFree(pack_bufs_[ps][r]), "ddp dma free old pack");
+                pack_bufs_[ps][r] = nullptr;
+            }
+        }
+    }
+    pack_cap_ = 0U;
+    const std::size_t new_cap = std::max<std::size_t>(total_elems, 65536U);
+    const std::size_t bytes = new_cap * sizeof(float);
+    for (std::size_t r = 0U; r < world_; ++r) {
+        cuda_check(cudaSetDevice(devs_[r]), "ddp dma alloc pack dev");
+        for (std::size_t ps = 0U; ps < kPackSlots; ++ps) {
+            cuda_check(cudaMalloc(&pack_bufs_[ps][r], bytes), "ddp dma alloc pack");
+        }
+    }
+    pack_cap_ = new_cap;
+    pack_slot_used_.fill(false);
+}
+
 void DdpDmaBackend::allreduce_sum_f32(
     std::span<float* const> bufs,
     std::size_t numel,
@@ -246,8 +305,18 @@ void DdpDmaBackend::allreduce_sum_f32(
         return;
     }
     const ScopedDevRestore dev_guard;
-    std::vector<std::size_t> s_off;
-    std::vector<std::size_t> s_len;
+    std::array<std::size_t, kInlineRanks> off_arr{};
+    std::array<std::size_t, kInlineRanks> len_arr{};
+    std::vector<std::size_t> off_heap;
+    std::vector<std::size_t> len_heap;
+    std::size_t* s_off = off_arr.data();
+    std::size_t* s_len = len_arr.data();
+    if (world_ > kInlineRanks) {
+        off_heap.resize(world_);
+        len_heap.resize(world_);
+        s_off = off_heap.data();
+        s_len = len_heap.data();
+    }
     std::size_t max_len = 0U;
     compute_ring_slices(numel, world_, s_off, s_len, max_len);
     ensure_tmp(max_len);
@@ -365,6 +434,108 @@ void DdpDmaBackend::allreduce_sum_f32(
 
     has_prev_ar_ = true;
     prev_ring_ = cur;
+}
+
+void DdpDmaBackend::allreduce_bucket_sum_f32(
+    std::span<float* const> base_bufs,
+    std::span<const V71DdpBucketSpec> spans,
+    std::span<const cudaStream_t> streams
+) {
+    if (world_ < 2U || spans.empty()) {
+        return;
+    }
+    std::size_t nz_count = 0U;
+    std::size_t total_numel = 0U;
+    V71DdpBucketSpec single_sp{};
+    for (const V71DdpBucketSpec& sp : spans) {
+        if (sp.numel > 0U) {
+            ++nz_count;
+            total_numel += sp.numel;
+            single_sp = sp;
+        }
+    }
+    if (nz_count == 0U) {
+        return;
+    }
+    std::array<float*, kInlineRanks> slice_arr{};
+    std::vector<float*> slice_heap;
+    float** slice_ptrs = slice_arr.data();
+    if (world_ > kInlineRanks) {
+        slice_heap.resize(world_, nullptr);
+        slice_ptrs = slice_heap.data();
+    }
+    if (nz_count == 1U) {
+        for (std::size_t r = 0U; r < world_; ++r) {
+            slice_ptrs[r] = base_bufs[r] + single_sp.off_elems;
+        }
+        allreduce_sum_f32(std::span<float* const>(slice_ptrs, world_), single_sp.numel, streams);
+        return;
+    }
+    if (total_numel <= kCoalesceMaxElems) {
+        const ScopedDevRestore dev_guard;
+        ensure_pack(total_numel);
+        const std::size_t ps = next_pack_slot_;
+        next_pack_slot_ = (next_pack_slot_ + 1U) % kPackSlots;
+        for (std::size_t r = 0U; r < world_; ++r) {
+            cuda_check(cudaSetDevice(devs_[r]), "ddp dma pack dev");
+            if (pack_slot_used_[ps]) {
+                cuda_check(
+                    cudaStreamWaitEvent(streams[r], pack_ev(ps, r), 0U),
+                    "ddp dma wait pack slot"
+                );
+            }
+            std::size_t dst_off = 0U;
+            for (const V71DdpBucketSpec& sp : spans) {
+                if (sp.numel == 0U) {
+                    continue;
+                }
+                cuda_check(
+                    cudaMemcpyAsync(
+                        pack_bufs_[ps][r] + dst_off,
+                        base_bufs[r] + sp.off_elems,
+                        sp.numel * sizeof(float),
+                        cudaMemcpyDeviceToDevice,
+                        streams[r]
+                    ),
+                    "ddp dma pack span"
+                );
+                dst_off += sp.numel;
+            }
+        }
+        allreduce_sum_f32(pack_bufs_[ps], total_numel, streams);
+        for (std::size_t r = 0U; r < world_; ++r) {
+            cuda_check(cudaSetDevice(devs_[r]), "ddp dma unpack dev");
+            std::size_t src_off = 0U;
+            for (const V71DdpBucketSpec& sp : spans) {
+                if (sp.numel == 0U) {
+                    continue;
+                }
+                cuda_check(
+                    cudaMemcpyAsync(
+                        base_bufs[r] + sp.off_elems,
+                        pack_bufs_[ps][r] + src_off,
+                        sp.numel * sizeof(float),
+                        cudaMemcpyDeviceToDevice,
+                        streams[r]
+                    ),
+                    "ddp dma unpack span"
+                );
+                src_off += sp.numel;
+            }
+            cuda_check(cudaEventRecord(pack_ev(ps, r), streams[r]), "ddp dma rec pack done");
+        }
+        pack_slot_used_[ps] = true;
+        return;
+    }
+    for (const V71DdpBucketSpec& sp : spans) {
+        if (sp.numel == 0U) {
+            continue;
+        }
+        for (std::size_t r = 0U; r < world_; ++r) {
+            slice_ptrs[r] = base_bufs[r] + sp.off_elems;
+        }
+        allreduce_sum_f32(std::span<float* const>(slice_ptrs, world_), sp.numel, streams);
+    }
 }
 
 void DdpDmaBackend::broadcast_bytes(

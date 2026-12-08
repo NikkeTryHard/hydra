@@ -2,9 +2,12 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <vector>
+
+#include "hydra3/v71/bc_ddp.hpp"
 
 namespace hydra3::v71::ddp_detail {
 
@@ -15,6 +18,8 @@ namespace hydra3::v71::ddp_detail {
 class DdpDmaBackend {
 public:
     static constexpr std::size_t kEventRing = 32U;
+    static constexpr std::size_t kPackSlots = 2U;
+    static constexpr std::size_t kCoalesceMaxElems = 262144U;  // 1 MiB FP32 multi-span tail
 
     DdpDmaBackend() = default;
     ~DdpDmaBackend() noexcept;
@@ -36,6 +41,12 @@ public:
         std::span<const cudaStream_t> streams
     );
 
+    void allreduce_bucket_sum_f32(
+        std::span<float* const> base_bufs,
+        std::span<const V71DdpBucketSpec> spans,
+        std::span<const cudaStream_t> streams
+    );
+
     void broadcast_bytes(
         std::span<void* const> bufs,
         std::size_t bytes,
@@ -45,6 +56,7 @@ public:
 
 private:
     void ensure_tmp(std::size_t slice_elems);
+    void ensure_pack(std::size_t total_elems);
 
     [[nodiscard]] cudaEvent_t& tx_ev(std::size_t slot, std::size_t rank, std::size_t hop) noexcept {
         return ev_tx[(slot * world_ + rank) * max_tx_hops_ + hop];
@@ -62,14 +74,23 @@ private:
         return ev_bc[slot * world_ + rank];
     }
 
+    [[nodiscard]] cudaEvent_t& pack_ev(std::size_t slot, std::size_t rank) noexcept {
+        return ev_pack[slot * world_ + rank];
+    }
+
     std::vector<int> devs_;
     std::size_t world_ = 0U;
     std::size_t max_tx_hops_ = 0U;
     std::vector<float*> tmp_bufs_;
     std::size_t tmp_cap_ = 0U;
+    std::array<std::vector<float*>, kPackSlots> pack_bufs_{};
+    std::size_t pack_cap_ = 0U;
+    std::array<bool, kPackSlots> pack_slot_used_{};
+    std::size_t next_pack_slot_ = 0U;
     std::vector<cudaEvent_t> ev_tx;
     std::vector<cudaEvent_t> ev_add;
     std::vector<cudaEvent_t> ev_bc;
+    std::vector<cudaEvent_t> ev_pack;
     bool has_prev_ar_ = false;
     std::size_t prev_ring_ = 0U;
     std::size_t next_ring_ = 0U;

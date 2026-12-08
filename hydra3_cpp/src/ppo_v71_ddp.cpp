@@ -616,13 +616,15 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
 
     const bool is_h100 = query_device_profile().is_h100;
     const int nccl_ctas = parse_env_int("HYDRA3_NCCL_CTAS", is_h100 ? 2 : 0, 0, 32);
-    const int reserve_sms = is_h100 ? parse_env_int("HYDRA3_H100_DDP_RESERVE_SMS", 2, 0, 32) : 0;
-    const ReservedSmGuard sm_guard(reserve_sms);
     const char* nccl_lib_env = std::getenv("HYDRA3_NCCL_LIB");
     const std::string_view nccl_lib = (nccl_lib_env != nullptr) ? nccl_lib_env : std::string_view{};
 
     V71DdpCollective coll;
     coll.init(devs, nccl_lib, nccl_ctas);
+    const int default_reserve_sms = (is_h100 && coll.uses_nccl() && nccl_ctas > 0) ? nccl_ctas : 0;
+    const int reserve_sms =
+        is_h100 ? parse_env_int("HYDRA3_H100_DDP_RESERVE_SMS", default_reserve_sms, 0, 32) : 0;
+    const ReservedSmGuard sm_guard(reserve_sms);
 
     const mahcu::TableSet tb = cli::load_mahcu_tables(o.tables_dir);
     const V71CheckpointMeta imeta = read_v71_checkpoint_meta(o.init_path);

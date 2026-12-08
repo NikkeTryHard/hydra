@@ -501,6 +501,7 @@ void run_and_record_eval_r0(DdpShared& sh) {
                 if (!sh.ranks[r].eval_runner) {
                     cuda_check(cudaSetDevice(sh.ranks[r].dev_id), "v71 bc ddp eval runner dev");
                     sh.ranks[r].eval_runner = std::make_unique<V71PolicyRunner>(eval_ws, false);
+                    sh.ranks[r].eval_runner->cublas().copy_plan_cache_from(sh.r0_runner->cublas());
                 }
                 runners_vec.push_back(sh.ranks[r].eval_runner.get());
             }

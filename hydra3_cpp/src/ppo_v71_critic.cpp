@@ -18,6 +18,7 @@
 #include "hydra3/device_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl_state.hpp"
 #include "v71_ppo_graph_h100.hpp"
@@ -408,6 +409,7 @@ void read_rl_json(const Path& p, V71CrnEmaState* crn, V71AdaptiveEntropyState* e
 }
 
 struct CriticStepGraphKey {
+    int stage = -1;  // -1 = full step, -2 = split prefix [0..ga-2], 0..6 = split stage k
     int pb = 0;
     int ga = 0;
     int hlb = 0;
@@ -425,6 +427,7 @@ struct CriticStepGraphKey {
 };
 
 [[nodiscard]] CriticStepGraphKey make_critic_step_graph_key(
+    int stage,
     int pb,
     int ga,
     int hlb,
@@ -441,6 +444,7 @@ struct CriticStepGraphKey {
     cudaStream_t stream
 ) noexcept {
     CriticStepGraphKey gkey{};
+    gkey.stage = stage;
     gkey.pb = pb;
     gkey.ga = ga;
     gkey.hlb = hlb;
@@ -472,6 +476,206 @@ struct CriticStepGraphKey {
     return gkey;
 }
 
+struct CriticStepExecCtx {
+    int pb = 0;
+    int ga = 0;
+    int hlb = 0;
+    bool use_gpu = false;
+    bool det = false;
+    bool uhl = false;
+    bool is_ddp = false;
+    bool use_h100_graph = false;
+    bool has_split_hook = false;
+    bool use_split_bwd = false;
+    bool last_dw_ov = false;
+    sz tot = 0U;
+    sz nel = 0U;
+    sz met_floats = 0U;
+    float w_hl21 = 0.0F;
+    const std::deque<V71CriticGenSlice>* slices = nullptr;
+    CriticBatch* hb = nullptr;
+    std::mt19937_64* rng = nullptr;
+    CriticGpuStage* g = nullptr;
+    const kernels::V71CriticFifoSliceTable* slice_tbl = nullptr;
+    kernels::V71MbGatherViews gbv{};
+    kernels::V71RlLossConfig lc{};
+    kernels::V71RlLossViews lv{};
+    const PP* priv_params = nullptr;
+    OS* priv_opt = nullptr;
+    V71PolicyTrainer* trainer = nullptr;
+    V71TrainWorkspace* shared_tws = nullptr;
+    const V71CriticDdpHook* ddp_hook = nullptr;
+    cudaStream_t stream = nullptr;
+    CriticStepGraphKey base_gkey{};
+    ppo_detail::H100MicroGraphCache<CriticStepGraphKey, 32U>* step_graphs = nullptr;
+};
+
+[[nodiscard]] bool can_critic_last_dw_overwrite(
+    const PP& priv_params,
+    const V71TrainWorkspace& shared_tws,
+    int ga,
+    bool is_h100,
+    bool det
+) noexcept {
+    const V71ModelConfig& pcfg = priv_params.config();
+    return (ga == 1) && is_h100 && !det && (priv_params.precision() == PrecisionMode::Bf16Sr) &&
+        (shared_tws.h100_enc_strip_active == 0) && ((pcfg.width % 8) == 0) &&
+        ((pcfg.ff % 8) == 0) && (pcfg.head_dim() == 64) && (shared_tws.v_bank_bf16 != nullptr) &&
+        (shared_tws.dy_sub_bank_bf16 != nullptr) && !shared_tws.blocks.empty() &&
+        (shared_tws.blocks[0].ln_attn_bf16 != nullptr) &&
+        (shared_tws.enc_pre_final_bf16 != nullptr) && (shared_tws.dx_tmp0_bf16 != nullptr) &&
+        (shared_tws.blocks[0].x_attn_in_bf16 != nullptr) &&
+        (shared_tws.blocks[0].x_ff_in_bf16 != nullptr) &&
+        (shared_tws.blocks[0].qgkv_bf16 != nullptr);
+}
+
+void run_critic_mb_fwd_loss(
+    const CriticStepExecCtx& c,
+    int a,
+    V71ForwardInputs& fi,
+    V71BackwardGrads& bg
+) {
+    CriticGpuStage& g = *c.g;
+    const auto pbu = static_cast<sz>(c.pb);
+    if (a == 0) {
+        cuda_check(cudaMemsetAsync(g.f[10], 0, c.met_floats * 4U, c.stream), "critic zero met");
+    }
+    const auto au = static_cast<sz>(a) * 3U;
+    if (c.use_gpu) {
+        const kernels::V71CriticFifoGatherViews gv{
+            g.sample_keys + static_cast<sz>(a) * pbu,
+            g.f[0],
+            g.f[1],
+            g.f[2],
+            g.f[3],
+            g.f[4],
+            g.f[5]
+        };
+        kernels::launch_v71_critic_fifo_gather(*c.slice_tbl, gv, c.pb, c.stream);
+    } else {
+        c.hb->sample(*c.slices, c.tot, c.pb, *c.rng);
+        cp(g.ptok, c.hb->ptok.data(), pbu * kTokB, kH2D, c.stream);
+        const std::array<sz, 5> nb{pbu * kPrivD * 4U, pbu * 16U, pbu * 16U, pbu * 4U, pbu * 4U};
+        for (sz k = 0U; k < 5U; ++k) {
+            cp(g.f[k + 1U], c.hb->v[k].data(), nb[k], kH2D, c.stream);
+        }
+        kernels::launch_v71_gather_unpack_mb({c.pb, 0}, c.gbv, c.stream);
+    }
+    fi = V71ForwardInputs{g.f[0], nullptr, nullptr, nullptr, g.f[1], c.pb, 0, 0};
+    fi.run_critic = true;
+    fi.run_value_hl = c.uhl;
+    fi.run_belief_b12 = false;
+    fi.run_belief_b3 = false;
+    c.trainer->forward(*c.priv_params, *c.shared_tws, fi, c.stream);
+    kernels::launch_v71_rl_dapo_cispo_kl_loss(c.lc, c.lv, c.stream);
+    cp(g.f[10] + au, g.f[8] + kRlMetValLoss, 4U, kD2D, c.stream);
+    cp(g.f[10] + au + 1U, g.f[8] + kRlMetCriticWeight, 4U, kD2D, c.stream);
+    if (c.uhl) {
+        cuda_check(cudaMemsetAsync(g.f[9], 0, 4U, c.stream), "critic zero hl");
+        const kernels::HlGaussV71Config hc{c.pb, c.hlb, -1.0F, 1.0F, 0.075F, c.w_hl21};
+        using HV = kernels::HlGaussV71Views;
+        const HV hv{c.shared_tws->value_hl, g.f[4], g.f[5], g.f[7], g.f[9], nullptr};
+        kernels::launch_v71_hl_gauss_loss_bwd(hc, hv, c.stream);
+        cp(g.f[10] + au + 2U, g.f[9], 4U, kD2D, c.stream);
+    }
+    bg = V71BackwardGrads{};
+    tie(bg.d_value_4c, bg.d_value_hl, bg.detach_critic_enc, bg.zero_grad_first) =
+        tuple{g.f[6], c.uhl ? g.f[7] : nullptr, c.det, a == 0};
+}
+
+void run_critic_step_bwd_and_ar(const CriticStepExecCtx& c) {
+    auto stage_gkey = [&](int stage) noexcept {
+        CriticStepGraphKey k = c.base_gkey;
+        k.stage = stage;
+        return k;
+    };
+    if (c.use_split_bwd) {
+        if (c.ga > 1) {
+            auto run_prefix = [&] {
+                for (int a = 0; a + 1 < c.ga; ++a) {
+                    V71ForwardInputs fi{};
+                    V71BackwardGrads bg{};
+                    run_critic_mb_fwd_loss(c, a, fi, bg);
+                    c.trainer
+                        ->backward(*c.priv_params, *c.shared_tws, *c.priv_opt, fi, bg, c.stream);
+                }
+            };
+            if (c.use_h100_graph) {
+                c.step_graphs->run(stage_gkey(-2), c.stream, run_prefix);
+            } else {
+                run_prefix();
+            }
+        }
+        const int last_a = c.ga - 1;
+        auto run_s0 = [&] {
+            V71ForwardInputs fi{};
+            V71BackwardGrads bg{};
+            run_critic_mb_fwd_loss(c, last_a, fi, bg);
+            (void)c.trainer
+                ->backward_heads(*c.priv_params, *c.shared_tws, *c.priv_opt, fi, bg, c.stream);
+        };
+        if (c.use_h100_graph) {
+            c.step_graphs->run(stage_gkey(0), c.stream, run_s0);
+        } else {
+            run_s0();
+        }
+        cuda_check(cudaEventRecord(c.ddp_hook->ev_stage[0], c.stream), "critic split rec s0");
+        V71ForwardInputs fi_last{c.g->f[0], nullptr, nullptr, nullptr, c.g->f[1], c.pb, 0, 0};
+        fi_last.run_critic = true;
+        fi_last.run_value_hl = c.uhl;
+        const V71DdpStagePlan& plan = *c.ddp_hook->stage_plan;
+        for (int k = 1; k < plan.num_stages; ++k) {
+            const V71EncBwdRange rng_k = plan.enc_ranges[static_cast<sz>(k - 1)];
+            auto run_sk = [&] {
+                c.shared_tws->h100_dw_overwrite_active = c.last_dw_ov;
+                c.trainer->backward_encoder_range(
+                    *c.priv_params,
+                    *c.shared_tws,
+                    *c.priv_opt,
+                    fi_last,
+                    rng_k,
+                    c.stream
+                );
+            };
+            if (c.use_h100_graph) {
+                c.step_graphs->run(stage_gkey(k), c.stream, run_sk);
+            } else {
+                run_sk();
+            }
+            cuda_check(cudaEventRecord(c.ddp_hook->ev_stage[k], c.stream), "critic split rec sk");
+        }
+        c.shared_tws->h100_dw_overwrite_active = false;
+        c.ddp_hook->enqueue_split_allreduce(c.ddp_hook->ctx, false);
+        cuda_check(
+            cudaStreamWaitEvent(c.stream, c.ddp_hook->ev_ar_done, 0U),
+            "critic split wait ar_done"
+        );
+        return;
+    }
+    auto run_accum_step = [&] {
+        for (int a = 0; a < c.ga; ++a) {
+            V71ForwardInputs fi{};
+            V71BackwardGrads bg{};
+            run_critic_mb_fwd_loss(c, a, fi, bg);
+            c.trainer->backward(*c.priv_params, *c.shared_tws, *c.priv_opt, fi, bg, c.stream);
+        }
+        if (!c.is_ddp && c.ga > 1) {
+            const float inv = 1.0F / static_cast<float>(c.ga);
+            detail::v71_bc_scale_f32_inplace(c.priv_opt->grad_base(), c.nel, inv, c.stream);
+        }
+    };
+    if (c.use_h100_graph) {
+        c.step_graphs->run(c.base_gkey, c.stream, run_accum_step);
+    } else {
+        run_accum_step();
+    }
+    if (c.has_split_hook && c.det) {
+        c.ddp_hook->enqueue_split_allreduce(c.ddp_hook->ctx, true);
+    } else if (c.is_ddp && c.ddp_hook->allreduce_grads != nullptr) {
+        c.ddp_hook->allreduce_grads(c.ddp_hook->ctx, c.priv_opt->grad_base(), c.nel, c.stream);
+    }
+}
+
 }  // namespace
 
 struct V71CriticReplayFifo::GpuReplayState {
@@ -485,7 +689,7 @@ struct V71CriticReplayFifo::GpuReplayState {
     PinnedBuf<u32> h_push_idx;
     PinnedBuf<float> h_push_cw;
     // Declared last so CUDA graph execs are destroyed before stage/pool arenas.
-    ppo_detail::H100MicroGraphCache<CriticStepGraphKey, 16U> step_graphs;
+    ppo_detail::H100MicroGraphCache<CriticStepGraphKey, 32U> step_graphs;
 
     void ensure_push_scratch(u32 n, cudaStream_t s) {
         if (n > push_cap) {
@@ -715,7 +919,9 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         pb = std::min(pb, ddp_hook->forced_pb);
     }
     const auto pbu = static_cast<sz>(pb);
-    const int ga = (tot_eff < 4096U) ? 1 : std::max(1, 4096 / (world * pb));
+    const int ga = (is_ddp && ddp_hook->forced_ga > 0)
+        ? ddp_hook->forced_ga
+        : ((tot_eff < 4096U) ? 1 : std::max(1, 4096 / (world * pb)));
     const int tst = std::max(
         1,
         static_cast<int>(
@@ -768,76 +974,62 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         tuple{shared_tws.value_4c, g.f[2], g.f[5], g.f[6], g.f[8], g.f[3]};
     const sz met_floats = static_cast<sz>(ga) * 3U;
     const sz nel = priv_params.total_numel();
-    const bool use_h100_graph =
-        use_gpu && query_device_profile().is_h100 && ppo_detail::h100_ppo_graphs_enabled(stream);
-    const CriticStepGraphKey gkey = use_h100_graph ? make_critic_step_graph_key(
-                                                         pb,
-                                                         ga,
-                                                         hlb,
-                                                         priv_params,
-                                                         priv_opt,
-                                                         shared_tws,
-                                                         g,
-                                                         slice_tbl,
-                                                         gpu_state_->order.size(),
-                                                         ph,
-                                                         det,
-                                                         uhl,
-                                                         is_ddp,
-                                                         stream
-                                                     )
-                                                   : CriticStepGraphKey{};
-    auto run_accum_step = [&] {
-        cuda_check(cudaMemsetAsync(g.f[10], 0, met_floats * 4U, stream), "critic zero met stage");
-        for (int a = 0; a < ga; ++a) {
-            const auto au = static_cast<sz>(a) * 3U;
-            if (use_gpu) {
-                const kernels::V71CriticFifoGatherViews gv{
-                    g.sample_keys + static_cast<sz>(a) * pbu,
-                    g.f[0],
-                    g.f[1],
-                    g.f[2],
-                    g.f[3],
-                    g.f[4],
-                    g.f[5]
-                };
-                kernels::launch_v71_critic_fifo_gather(slice_tbl, gv, pb, stream);
-            } else {
-                hb->sample(slices_, tot, pb, rng);
-                cp(g.ptok, hb->ptok.data(), pbu * kTokB, kH2D, stream);
-                const std::array<sz, 5>
-                    nb{pbu * kPrivD * 4U, pbu * 16U, pbu * 16U, pbu * 4U, pbu * 4U};
-                for (sz k = 0U; k < 5U; ++k) {
-                    cp(g.f[k + 1U], hb->v[k].data(), nb[k], kH2D, stream);
-                }
-                kernels::launch_v71_gather_unpack_mb({pb, 0}, gbv, stream);
-            }
-            V71ForwardInputs fi{g.f[0], nullptr, nullptr, nullptr, g.f[1], pb, 0, 0};
-            fi.run_critic = true;
-            fi.run_value_hl = uhl;
-            fi.run_belief_b12 = false;
-            fi.run_belief_b3 = false;
-            trainer.forward(priv_params, shared_tws, fi, stream);
-            kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, lv, stream);
-            cp(g.f[10] + au, g.f[8] + kRlMetValLoss, 4U, kD2D, stream);
-            cp(g.f[10] + au + 1U, g.f[8] + kRlMetCriticWeight, 4U, kD2D, stream);
-            if (uhl) {
-                cuda_check(cudaMemsetAsync(g.f[9], 0, 4U, stream), "critic zero hl");
-                const kernels::HlGaussV71Config hc{pb, hlb, -1.0F, 1.0F, 0.075F, ph.w_hl21};
-                using HV = kernels::HlGaussV71Views;
-                const HV hv{shared_tws.value_hl, g.f[4], g.f[5], g.f[7], g.f[9], nullptr};
-                kernels::launch_v71_hl_gauss_loss_bwd(hc, hv, stream);
-                cp(g.f[10] + au + 2U, g.f[9], 4U, kD2D, stream);
-            }
-            V71BackwardGrads bg{};
-            tie(bg.d_value_4c, bg.d_value_hl, bg.detach_critic_enc, bg.zero_grad_first) =
-                tuple{g.f[6], uhl ? g.f[7] : nullptr, det, a == 0};
-            trainer.backward(priv_params, shared_tws, priv_opt, fi, bg, stream);
-        }
-        if (!is_ddp && ga > 1) {
-            const float inv = 1.0F / static_cast<float>(ga);
-            detail::v71_bc_scale_f32_inplace(priv_opt.grad_base(), nel, inv, stream);
-        }
+    const bool is_h100 = query_device_profile().is_h100;
+    const bool use_h100_graph = use_gpu && is_h100 && ppo_detail::h100_ppo_graphs_enabled(stream);
+    const bool has_split_hook = is_ddp && (ddp_hook->enqueue_split_allreduce != nullptr) &&
+        (ddp_hook->stage_plan != nullptr) && (ddp_hook->stage_plan->num_stages > 1);
+    const bool use_split_bwd = has_split_hook && !det && (ddp_hook->ev_stage != nullptr) &&
+        (ddp_hook->ev_ar_done != nullptr);
+    const CriticStepGraphKey base_gkey = use_h100_graph ? make_critic_step_graph_key(
+                                                              -1,
+                                                              pb,
+                                                              ga,
+                                                              hlb,
+                                                              priv_params,
+                                                              priv_opt,
+                                                              shared_tws,
+                                                              g,
+                                                              slice_tbl,
+                                                              gpu_state_->order.size(),
+                                                              ph,
+                                                              det,
+                                                              uhl,
+                                                              is_ddp,
+                                                              stream
+                                                          )
+                                                        : CriticStepGraphKey{};
+    const CriticStepExecCtx step_ctx{
+        pb,
+        ga,
+        hlb,
+        use_gpu,
+        det,
+        uhl,
+        is_ddp,
+        use_h100_graph,
+        has_split_hook,
+        use_split_bwd,
+        can_critic_last_dw_overwrite(priv_params, shared_tws, ga, is_h100, det),
+        tot,
+        nel,
+        met_floats,
+        ph.w_hl21,
+        &slices_,
+        hb.get(),
+        &rng,
+        &g,
+        &slice_tbl,
+        gbv,
+        lc,
+        lv,
+        &priv_params,
+        &priv_opt,
+        &trainer,
+        &shared_tws,
+        ddp_hook,
+        stream,
+        base_gkey,
+        &gpu_state_->step_graphs,
     };
     for (int st = 0; st < steps; ++st) {
         if (use_gpu) {
@@ -853,14 +1045,7 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
             }
             cp(g.sample_keys, g.h_keys_pin.ptr, static_cast<sz>(ga) * pbu * 4U, kH2D, stream);
         }
-        if (use_h100_graph) {
-            gpu_state_->step_graphs.run(gkey, stream, run_accum_step);
-        } else {
-            run_accum_step();
-        }
-        if (is_ddp && ddp_hook->allreduce_grads != nullptr) {
-            ddp_hook->allreduce_grads(ddp_hook->ctx, priv_opt.grad_base(), nel, stream);
-        }
+        run_critic_step_bwd_and_ar(step_ctx);
         const u32 prev = priv_opt.step();
         trainer.optimizer_step(priv_params, priv_opt, oc, nullptr, stream);
         StreamSyncGuard step_sync(stream);

@@ -1198,13 +1198,14 @@ TEST(V71DdpOpt, DmaRingAllReduceMultiBucketAndBroadcastParity) {
                 "dma bucket h2d"
             );
         }
-        // Running 3 full in-place sum AllReduces multiplies the initial sum by world^2!
-        for (int iter = 0; iter < 3; ++iter) {
+        // Running 5 full in-place sum AllReduces without host sync exercises both kEventRing
+        // and double-buffered kPackSlots wrap-around on the 2-span Stage-6 tail bucket.
+        for (int iter = 0; iter < 5; ++iter) {
             for (const auto& sp : kStages) {
                 coll.allreduce_bucket_sum_f32(b_ptrs, sp, streams);
             }
         }
-        const double mult = static_cast<double>(world * world);
+        const double mult = std::pow(static_cast<double>(world), 4.0);
         std::vector<std::vector<float>> b_outs(world, std::vector<float>(kTotal));
         for (std::size_t r = 0U; r < world; ++r) {
             cuda_check(

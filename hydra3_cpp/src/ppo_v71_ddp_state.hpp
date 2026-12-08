@@ -330,6 +330,7 @@ struct PpoDdpShared {
     V71CrnEmaState* crn_ema = nullptr;
     V71AdaptiveEntropyState* ent = nullptr;
     V71DdpStagePlan stage_plan{};
+    V71DdpStagePlan priv_stage_plan{};
     bool all_h100 = false;
 
     std::vector<int> devs;

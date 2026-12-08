@@ -650,6 +650,7 @@ EvalPartial run_eval_block_range(
                 "eval v71 cand event"
             );
             runner_cand = std::make_unique<V71PolicyRunner>(8U * 1024U * 1024U, false);
+            runner_cand->cublas().copy_plan_cache_from(runner.cublas());
             sh_ws_cand = std::make_unique<V71SharedForwardWorkspace>(
                 cand_p->config(),
                 sh_b,
@@ -743,6 +744,27 @@ EvalPartial run_eval_block_range(
     out.busts = st.busts;
     out.side = st.side;
     return out;
+}
+
+[[nodiscard]] bool same_eval_gpu_arch(int dev_a, int dev_b) noexcept {
+    int maj_a = 0;
+    int min_a = 0;
+    int sm_a = 0;
+    int maj_b = 0;
+    int min_b = 0;
+    int sm_b = 0;
+    const bool ok =
+        (cudaDeviceGetAttribute(&maj_a, cudaDevAttrComputeCapabilityMajor, dev_a) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&min_a, cudaDevAttrComputeCapabilityMinor, dev_a) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&sm_a, cudaDevAttrMultiProcessorCount, dev_a) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&maj_b, cudaDevAttrComputeCapabilityMajor, dev_b) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&min_b, cudaDevAttrComputeCapabilityMinor, dev_b) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&sm_b, cudaDevAttrMultiProcessorCount, dev_b) == cudaSuccess);
+    if (!ok) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return (maj_a == maj_b) && (min_a == min_b) && (sm_a == sm_b);
 }
 
 struct ScopedEvalDevice {
@@ -956,6 +978,15 @@ V71EvalResult evaluate_v71_paired_multi_gpu(
         );
     }
     const auto t0 = std::chrono::steady_clock::now();
+    {
+        const ScopedEvalDevice pre_copy_dev;
+        for (std::size_t r = 1U; r < world; ++r) {
+            if (same_eval_gpu_arch(device_ids[0], device_ids[r])) {
+                cuda_check(cudaSetDevice(device_ids[r]), "eval v71 multi copy plan dev");
+                runners[r]->cublas().copy_plan_cache_from(runners[0]->cublas());
+            }
+        }
+    }
     std::vector<EvalPartial> partials(world);
     std::vector<std::exception_ptr> errs(world);
     {

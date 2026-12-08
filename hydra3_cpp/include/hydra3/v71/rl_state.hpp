@@ -227,16 +227,23 @@ struct V71CriticTrainDiag {
     double last_grad_norm = 0.0;
 };
 
+struct V71DdpStagePlan;
+
 struct V71CriticDdpHook {
     int world_size = 1;
     int rank = 0;
     std::size_t global_total_samples = 0U;
     int forced_steps = -1;
     int forced_pb = -1;
+    int forced_ga = 0;
     void* ctx = nullptr;
     void (*allreduce_grads)(void* ctx, float* grad_base, std::size_t numel, cudaStream_t stream) =
         nullptr;
     bool (*any_nonfinite)(void* ctx, bool local_nf) = nullptr;
+    const V71DdpStagePlan* stage_plan = nullptr;
+    const cudaEvent_t* ev_stage = nullptr;
+    cudaEvent_t ev_ar_done = nullptr;
+    void (*enqueue_split_allreduce)(void* ctx, bool detached_only) = nullptr;
 };
 
 enum class V71CriticFifoMode : std::uint8_t {

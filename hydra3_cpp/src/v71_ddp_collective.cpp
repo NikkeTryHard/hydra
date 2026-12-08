@@ -738,6 +738,11 @@ void V71DdpCollective::allreduce_bucket_sum_f32(
         return;
     }
 
+    if (impl_->use_dma) {
+        impl_->dma.allreduce_bucket_sum_f32(base_bufs, spans, streams);
+        return;
+    }
+
     std::vector<float*> slice_bufs(world, nullptr);
     for (const V71DdpBucketSpec& sp : spans) {
         if (sp.numel == 0U) {

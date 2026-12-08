@@ -129,6 +129,56 @@ void critic_ddp_allreduce_cb(void* raw_ctx, float* /*grad_base*/, sz numel, cuda
     sh.bar->arrive_and_wait();
 }
 
+void critic_ddp_split_allreduce_cb(void* raw_ctx, bool detached_only) {
+    auto* hc = static_cast<CriticHookCtx*>(raw_ctx);
+    PpoDdpShared& sh = *hc->sh;
+    sh.bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return;
+    }
+    if (hc->rank_idx == 0U) {
+        const V71DdpStagePlan& plan = sh.priv_stage_plan;
+        if (detached_only) {
+            const V71DdpBucketSpan& sp = plan.buckets[0][0];
+            const std::array<V71DdpBucketSpec, 1U> spec{{{sp.off_elems, sp.numel}}};
+            sh.coll->allreduce_bucket_sum_f32(sh.priv_grad_ptrs, spec, sh.train_streams);
+            cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp priv det ar restore dev");
+        } else {
+            const sz world = sh.ranks.size();
+            for (int k = 0; k < plan.num_stages; ++k) {
+                const auto ku = static_cast<sz>(k);
+                for (sz r = 0U; r < world; ++r) {
+                    cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp priv split wait dev");
+                    cuda_check(
+                        cudaStreamWaitEvent(sh.nccl_streams[r], sh.ranks[r]->ev_stage[0][ku], 0U),
+                        "ppo ddp priv split wait stage"
+                    );
+                }
+                const int n_sp = plan.bucket_spans[ku];
+                std::array<V71DdpBucketSpec, 2U> specs{};
+                for (int j = 0; j < n_sp; ++j) {
+                    const auto ju = static_cast<sz>(j);
+                    specs[ju] = {plan.buckets[ku][ju].off_elems, plan.buckets[ku][ju].numel};
+                }
+                sh.coll->allreduce_bucket_sum_f32(
+                    sh.priv_grad_ptrs,
+                    std::span<const V71DdpBucketSpec>(specs.data(), static_cast<sz>(n_sp)),
+                    sh.nccl_streams
+                );
+            }
+            for (sz r = 0U; r < world; ++r) {
+                cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp priv split rec dev");
+                cuda_check(
+                    cudaEventRecord(sh.ranks[r]->ev_ar_done[0], sh.nccl_streams[r]),
+                    "ppo ddp priv split rec ar_done"
+                );
+            }
+            cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp priv split restore dev");
+        }
+    }
+    sh.bar->arrive_and_wait();
+}
+
 bool critic_ddp_any_nf_cb(void* raw_ctx, bool local_nf) {
     auto* hc = static_cast<CriticHookCtx*>(raw_ctx);
     PpoDdpShared& sh = *hc->sh;
@@ -915,15 +965,21 @@ void rank_phase_critic_fifo(PpoDdpShared& sh, sz r_idx) {
     }
 
     CriticHookCtx hctx{&sh, r_idx};
+    const bool use_priv_split = sh.all_h100 && (sh.priv_stage_plan.num_stages > 1);
     const V71CriticDdpHook hook{
         static_cast<int>(sh.ranks.size()),
         static_cast<int>(r_idx),
         sh.critic_global_samples,
         sh.critic_forced_steps,
         sh.critic_forced_pb,
+        0,
         &hctx,
         &critic_ddp_allreduce_cb,
-        &critic_ddp_any_nf_cb
+        &critic_ddp_any_nf_cb,
+        use_priv_split ? &sh.priv_stage_plan : nullptr,
+        use_priv_split ? me.ev_stage[0].data() : nullptr,
+        use_priv_split ? me.ev_ar_done[0] : nullptr,
+        use_priv_split ? &critic_ddp_split_allreduce_cb : nullptr
     };
     me.critic_diag = me.cfifo->train_generation(
         *sh.opt,
@@ -1197,6 +1253,9 @@ void setup_ppo_ddp_pointers_and_broadcast(
     }
     if (sh.all_h100) {
         sh.stage_plan = make_v71_ddp_stage_plan(*sh.ranks[0]->act);
+        if (has_priv) {
+            sh.priv_stage_plan = make_v71_ddp_stage_plan(*sh.ranks[0]->pr[0]);
+        }
     }
     const sz act_bytes = sh.ranks[0]->act->total_numel() * sizeof(float);
     sh.coll->broadcast_bytes(sh.act_f32_ptrs, act_bytes, 0, sh.train_streams);
