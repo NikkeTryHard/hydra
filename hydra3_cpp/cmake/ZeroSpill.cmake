@@ -80,6 +80,7 @@ add_test(NAME hydra3_v71_rl_zero_spill
         v71_gather_unpack_mb_kernel
         v71_extract_kyoku_summary_kernel
         v71_league_pfsp_scatter_kernel
+        v71_pfsp_unified_part_k
         v71_critic_fifo_pack_kernel
         v71_critic_fifo_gather_kernel
         v71_eval_partition_kernel
@@ -420,5 +421,11 @@ add_test(NAME hydra3_v71_h100_zero_spill
         sm_90a:V71H100Ff0GeluEvt
         sm_90a:V71H100Ff2DgeluEvt
         sm_90a:v71_ff2_dbias_finalize_h100_kernel
+        sm_90a:v71_transpose_f32_h100_kernel
+        sm_90a:V71H100Tf32Ff0GeluOp
+        sm_90a:V71H100Tf32Ff2DgeluOp
+        sm_90a:v71_ff2_dbias_finalize_f32_h100_kernel
+        sm_90a:v71_tf32_evt_transpose_w_kernel
+        sm_90a:MMA_64x128x8_F32TF32TF32
 )
 set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")

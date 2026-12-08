@@ -516,6 +516,12 @@ V71EvalResult evaluate_v71_paired_gpu(
         st.gr_run = gr_run.get();
         st.ws_cand = &sh_ws->workspace();
         st.ws_ref = &sh_ws->workspace();
+        // Zero-copy direct staging into V71SharedForwardWorkspace buffers on Hopper.
+        st.gv.dst_tok_f32 = sh_ws->stage_tokens_f32();
+        st.gv.dst_desc = sh_ws->stage_desc_i8();
+        st.gv.dst_off = sh_ws->stage_offsets();
+        st.gv.dst_lc = sh_ws->stage_legal_count();
+        st.d_logits = sh_ws->stage_logits_out();
     } else {
         ws_cand_own =
             std::make_unique<V71ForwardWorkspace>(cand_p->config(), max_g, max_a, eval_precision);

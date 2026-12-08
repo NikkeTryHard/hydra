@@ -38,7 +38,9 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         name="v71/common",
         prefixes=("hydra3_cpp/cuda/v71/common/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"v71/arch/|g4_opt|h100_opt|h100_ffn_evt|h100_ptx|h100_env"),
+        inc_pat=re.compile(
+            r"v71/arch/|g4_opt|h100_opt|h100_ffn_evt|h100_tf32_gemm|h100_ptx|h100_env"
+        ),
         code_pat=re.compile(
             r"\b(?:is_h100|query_cur_is_hopper|HopperH100|BlackwellG4"
             r"|try_launch_v71_[A-Za-z0-9_]*_h100(?:_[A-Za-z0-9_]*)?)\b"
@@ -77,6 +79,7 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
                 "hydra3_cpp/include/hydra3/v71/arch/h100_opt.cuh",
                 "hydra3_cpp/include/hydra3/v71/arch/h100_ffn_evt.cuh",
                 "hydra3_cpp/include/hydra3/v71/arch/h100_tf32.cuh",
+                "hydra3_cpp/include/hydra3/v71/arch/h100_tf32_gemm.cuh",
             }
         ),
         inc_pat=re.compile(r"arch/g4|g4_opt"),

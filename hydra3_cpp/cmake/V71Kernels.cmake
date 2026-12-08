@@ -23,6 +23,8 @@ endif()
 add_library(hydra3_v71_cutlass_sm90a STATIC
     cuda/v71/arch/h100/evt/ff0_gelu_evt.cu
     cuda/v71/arch/h100/evt/ff2_dgelu_evt.cu
+    cuda/v71/arch/h100/evt/tf32_gemm_h100.cu
+    cuda/v71/arch/h100/evt/tf32_ffn_evt_h100.cu
 )
 target_compile_features(hydra3_v71_cutlass_sm90a PUBLIC cxx_std_20)
 target_include_directories(hydra3_v71_cutlass_sm90a PRIVATE

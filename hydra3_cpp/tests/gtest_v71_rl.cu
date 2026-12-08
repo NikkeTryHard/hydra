@@ -1122,4 +1122,136 @@ TEST(V71RlTest, WaveRl3EvalGpuKernelsBitExactParity) {
     }
 }
 
+TEST(V71RlTest, WaveRl4UnifiedLeagueBitExactParity) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
+    cfg.enable_belief_heads = false;
+    V71ModelConfig pcfg = cfg;
+    pcfg.is_priv_critic = true;
+
+    V71PolicyParams cand(cfg, kFp32), opp0(cfg, kFp32), opp1(cfg, kFp32), priv(pcfg, kFp32);
+    cand.init_seeded(0x4B01ULL);
+    opp0.init_seeded(0x4B02ULL);
+    opp1.init_seeded(0x4B03ULL);
+    priv.init_seeded(0x4B04ULL);
+
+    V71PolicyRunner runner(8U << 20U, false);
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+    constexpr int kSubG = 4;
+    constexpr int kTotG = kSubG * 3;
+    constexpr int kSlotOff = 2;
+    const std::vector<V71LeagueSubCohort> cohorts{
+        {&opp0, "opp0_a", kSubG, 0},
+        {&opp1, "opp1", kSubG, 1},
+        {&opp0, "opp0_b", kSubG, 2},
+    };
+
+    Arch a_seq(16384U, 16384U * 16U, kSlotOff + kTotG);
+    Arch a_uni(16384U, 16384U * 16U, kSlotOff + kTotG);
+    a_seq.reset_cursors();
+    a_uni.reset_cursors();
+
+    V71LeagueRolloutCollector col_seq(cfg, kTotG, kFp32, &pcfg);
+    V71LeagueRolloutCollector col_uni(cfg, kTotG, kFp32, &pcfg);
+    col_seq.set_crn_group(2);
+    col_uni.set_crn_group(2);
+    col_seq.set_unified_cohorts(0);
+    col_uni.set_unified_cohorts(1);
+
+    const auto st_seq = col_seq.collect_pfsp_cohorts(
+        ts.view,
+        cand,
+        runner,
+        a_seq,
+        cohorts,
+        0x51A7ULL,
+        1.0F,
+        kSlotOff,
+        &priv
+    );
+    const auto st_uni = col_uni.collect_pfsp_cohorts(
+        ts.view,
+        cand,
+        runner,
+        a_uni,
+        cohorts,
+        0x51A7ULL,
+        1.0F,
+        kSlotOff,
+        &priv
+    );
+
+    EXPECT_EQ(st_uni.total_games, st_seq.total_games);
+    EXPECT_EQ(st_uni.focal_decisions, st_seq.focal_decisions);
+    EXPECT_EQ(st_uni.focal_candidates, st_seq.focal_candidates);
+    EXPECT_EQ(st_uni.cand_overflows, st_seq.cand_overflows);
+    for (std::size_t s = 0U; s < cohorts.size(); ++s) {
+        EXPECT_EQ(st_uni.sub_games[s], st_seq.sub_games[s]);
+        EXPECT_DOUBLE_EQ(st_uni.sub_focal_mean_rank[s], st_seq.sub_focal_mean_rank[s]);
+    }
+
+    const std::size_t n4 = sz(kSlotOff + kTotG) * 4U;
+    const auto sc_seq = d2h(a_seq.d_scores4, n4);
+    const auto sc_uni = d2h(a_uni.d_scores4, n4);
+    const auto rk_seq = d2h(a_seq.d_ranks4, n4);
+    const auto rk_uni = d2h(a_uni.d_ranks4, n4);
+    for (std::size_t i = sz(kSlotOff) * 4U; i < n4; ++i) {
+        EXPECT_EQ(sc_uni[i], sc_seq[i]) << "score idx=" << i;
+        EXPECT_EQ(rk_uni[i], rk_seq[i]) << "rank idx=" << i;
+    }
+
+    // Verify per-game focal trajectories match step-by-step via traj_head -> prev_dec.
+    const u32 nd = st_seq.focal_decisions;
+    ASSERT_GT(nd, 0U);
+    const auto head_seq = d2h(a_seq.traj_head, n4);
+    const auto head_uni = d2h(a_uni.traj_head, n4);
+    const auto prev_seq = d2h(a_seq.prev_dec, nd);
+    const auto prev_uni = d2h(a_uni.prev_dec, nd);
+    const auto ch_seq = d2h(a_seq.chosen_idx, nd);
+    const auto ch_uni = d2h(a_uni.chosen_idx, nd);
+    const auto lc_seq = d2h(a_seq.legal_count, nd);
+    const auto lc_uni = d2h(a_uni.legal_count, nd);
+    const auto lp_seq = d2h(a_seq.old_logp, nd);
+    const auto lp_uni = d2h(a_uni.old_logp, nd);
+    const auto v4_seq = d2h(a_seq.old_value4_logits, sz(nd) * 4U);
+    const auto v4_uni = d2h(a_uni.old_value4_logits, sz(nd) * 4U);
+    for (std::size_t key = sz(kSlotOff) * 4U; key < n4; ++key) {
+        std::int32_t p0 = head_seq[key];
+        std::int32_t p1 = head_uni[key];
+        while (p0 >= 0 && p1 >= 0) {
+            const auto i0 = static_cast<std::size_t>(p0);
+            const auto i1 = static_cast<std::size_t>(p1);
+            EXPECT_EQ(ch_uni[i1], ch_seq[i0]);
+            EXPECT_EQ(lc_uni[i1], lc_seq[i0]);
+            EXPECT_NEAR(lp_uni[i1], lp_seq[i0], 1.0e-5F);
+            for (std::size_t l = 0U; l < 4U; ++l) {
+                EXPECT_NEAR(v4_uni[i1 * 4U + l], v4_seq[i0 * 4U + l], 1.0e-5F);
+            }
+            p0 = prev_seq[i0];
+            p1 = prev_uni[i1];
+        }
+        EXPECT_EQ(p0, p1) << "trajectory length mismatch for key=" << key;
+    }
+
+    // Verify CRN opponent critic table matches across all slots/seats/keys.
+    const std::size_t c_base = sz(kSlotOff) * 4U * sz(kCrnKeyCount);
+    const std::size_t c_cnt = sz(kTotG) * 4U * sz(kCrnKeyCount);
+    const auto seen_seq = d2h(a_seq.crn_opp_seen + c_base, c_cnt);
+    const auto seen_uni = d2h(a_uni.crn_opp_seen + c_base, c_cnt);
+    const auto ov4_seq = d2h(a_seq.crn_opp_v4_logits + c_base * 4U, c_cnt * 4U);
+    const auto ov4_uni = d2h(a_uni.crn_opp_v4_logits + c_base * 4U, c_cnt * 4U);
+    int seen_n = 0;
+    for (std::size_t i = 0U; i < c_cnt; ++i) {
+        EXPECT_EQ(seen_uni[i], seen_seq[i]);
+        if (seen_seq[i] != 0U) {
+            ++seen_n;
+            for (std::size_t l = 0U; l < 4U; ++l) {
+                EXPECT_NEAR(ov4_uni[i * 4U + l], ov4_seq[i * 4U + l], 1.0e-5F);
+            }
+        }
+    }
+    EXPECT_GT(seen_n, 0);
+}
+
 }  // namespace

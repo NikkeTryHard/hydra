@@ -12,6 +12,7 @@
 #include "hydra3/v71/arch/h100_ffn_evt.cuh"
 #include "hydra3/v71/arch/h100_opt.cuh"
 #include "hydra3/v71/arch/h100_tf32.cuh"
+#include "hydra3/v71/arch/h100_tf32_gemm.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 
@@ -315,6 +316,13 @@ void V71PolicyRunner::forward(
                         int w_id,
                         int b_id,
                         float* y) {
+        if (h100_tf32 && mode == PrecisionMode::Tf32 &&
+            kernels::try_launch_v71_tf32_gemm_tn_h100(
+                {m, n, k, x, pw(w_id), (b_id >= 0) ? pw(b_id) : nullptr, y, false, nullptr, 0U},
+                stream
+            )) {
+            return;
+        }
         const bool is_bf = (mode == PrecisionMode::Bf16Sr);
         const detail::V71LinearFwdArgs args{
             &cublas_,
@@ -596,8 +604,16 @@ void V71PolicyRunner::forward(
                 post_norm(nullptr, ws.act_bf16_out, b_ids.post_ff_norm, s_ff + 1);
             }
         } else {
-            lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
-            gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);
+            const bool used_tf32_evt =
+                h100_tf32 &&
+                kernels::try_launch_v71_ff0_fwd_bias_gelu_tf32_h100(
+                    {BT, F, W, ws.x_norm, pw(b_ids.ff0_w), pw(b_ids.ff0_b), nullptr, ws.ff_act},
+                    stream
+                );
+            if (!used_tf32_evt) {
+                lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
+                gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);
+            }
             lin_pre(BT, W, F, ws.ff_act, b_ids.ff2_w, -1, ws.sub_out);
             post_norm(ws.sub_out, nullptr, b_ids.post_ff_norm, s_ff + 1);
         }

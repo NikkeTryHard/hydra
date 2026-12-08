@@ -521,23 +521,41 @@ struct V71RolloutCollector::Impl {
                 aws = std::make_unique<Ws>(ac, mg, cap, pr);
                 pws = pc ? std::make_unique<Ws>(*pc, mg, 0, pr) : nullptr;
             }
+            const bool alias_stage = use_h100_graphs && (sh_ws != nullptr);
             const sz n = static_cast<sz>(mg), cs = static_cast<sz>(cap);
             auto& t = cv;
             ArenaPlanner p;
             for (bool c : {false, true}) {
-                rp(p, sc, n * kTokE, c, t.tokens, tok_f32);
-                rp(p, sc, cs * kActionWidth, c, t.desc_i8);
-                rp(p, sc, n, c, t.slot, t.offsets, ext, t.legal_count, t.seat);
-                rp(p, sc, n, c, t.round_id, t.step_flags);
-                rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, priv_g);
+                rp(p, sc, n * kTokE, c, t.tokens);
+                if (!alias_stage) {
+                    rp(p, sc, n * kTokE, c, tok_f32);
+                    rp(p, sc, cs * kActionWidth, c, t.desc_i8);
+                    rp(p, sc, n, c, t.offsets, t.legal_count);
+                    rp(p, sc, cs, c, lg);
+                    rp(p, sc, n * 4U, c, v4);
+                }
+                rp(p, sc, n, c, t.slot, ext, t.seat, t.round_id, t.step_flags);
+                rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32);
+                if (!alias_stage || sh_ws->stage_priv_f32() == nullptr) {
+                    rp(p, sc, n * kPrivFeatDim, c, priv_g);
+                }
                 rp(p, sc, 4U, c, t.d_dec_cursor);
-                rp(p, sc, cs, c, lg);
-                rp(p, sc, n * 4U, c, v4);
                 rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
                 rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
                 if (!c) {
                     sc.allocate(p.total_bytes(256U));
                     p = ArenaPlanner{};
+                }
+            }
+            if (alias_stage) {
+                tok_f32 = sh_ws->stage_tokens_f32();
+                t.desc_i8 = sh_ws->stage_desc_i8();
+                t.offsets = sh_ws->stage_offsets();
+                t.legal_count = sh_ws->stage_legal_count();
+                lg = sh_ws->stage_logits_out();
+                v4 = sh_ws->stage_value_4c_out();
+                if (sh_ws->stage_priv_f32() != nullptr) {
+                    priv_g = sh_ws->stage_priv_f32();
                 }
             }
             t.d_act_cursor = t.d_dec_cursor + 1;

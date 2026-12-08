@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl_state.hpp"
+#include "v71_ppo_graph_h100.hpp"
 #include "v71_ppo_internal.hpp"
 
 namespace hydra3::v71 {
@@ -81,6 +83,42 @@ void reserve_or_bind(ArenaPlanner& p, GpuArena& a, sz n, bool bind, Ts*&... qs) 
     }
 }
 
+[[nodiscard]] int select_ppo_cand_bucket(int b, int tc, int ccap) noexcept {
+    const auto b64 = static_cast<std::int64_t>(b);
+    const auto cap64 = static_cast<std::int64_t>(ccap);
+    const std::array<int, 6U> kBuckets{
+        static_cast<int>(std::min<std::int64_t>(b64 * 7, cap64)),
+        static_cast<int>(std::min<std::int64_t>(b64 * 8, cap64)),
+        static_cast<int>(std::min<std::int64_t>(b64 * 9, cap64)),
+        static_cast<int>(std::min<std::int64_t>(b64 * 10, cap64)),
+        static_cast<int>(std::min<std::int64_t>(b64 * 12, cap64)),
+        static_cast<int>(std::min<std::int64_t>(b64 * 16, cap64)),
+    };
+    for (const int c : kBuckets) {
+        if (c >= tc && c > 0) {
+            return c;
+        }
+    }
+    return ccap;
+}
+
+struct PpoActorGraphKey {
+    int bucket_cap = 0;
+    int batch = 0;
+    int acc = 0;
+    int belief_rank = 0;
+    int prec = 0;
+    bool bel = false;
+    bool use_act_v = false;
+    bool co = false;
+    bool residual_critic = false;
+    bool use_cispo = false;
+    std::array<u32, 14U> fbits{};
+    std::array<const void*, 10U> ptrs{};
+
+    [[nodiscard]] bool operator==(const PpoActorGraphKey&) const noexcept = default;
+};
+
 }  // namespace
 
 struct V71PpoStepRunner::Impl {
@@ -107,13 +145,18 @@ struct V71PpoStepRunner::Impl {
     float* d_g1 = nullptr;
     float* d_met_stage = nullptr;
     u32* perm = nullptr;
+    u32* d_mb_idx = nullptr;
     u32* meta = nullptr;
+    bool is_h100 = false;
+    bool scorer_zeroed = false;
 
     V71PpoGrpScratch grp_scratch{};
     std::vector<u8> h_u8;
     VF h_f;
     PinnedStepBuf<float> h_met_pin;
     PinnedStepBuf<u32> h_u32_pin;
+    // Declared last so CUDA graph execs are destroyed before arena/tws/trainer.
+    H100MicroGraphCache<PpoActorGraphKey, 32U> actor_graphs;
 
     void cp(void* d, const void* src, sz n, cudaMemcpyKind k) const {
         if (n > 0U) {
@@ -257,6 +300,22 @@ void V71PpoStepRunner::Impl::run_epochs(
     const u8* lc_a = h_u8.data() + nd * 3U;
     std::vector<u32> hp(nd);
     cuda_check(cudaMemsetAsync(meta, 0, 8U, s), "ppo v71 zero meta");
+    if (is_h100 && !scorer_zeroed && tws) {
+        const auto w = static_cast<sz>(cfg.width);
+        const auto mc = static_cast<sz>(std::max(tws->max_cands, 0));
+        const std::array<std::pair<void*, sz>, 4U> sbufs{{
+            {tws->edit_in, mc * 6U * w * sizeof(float)},
+            {tws->desc_in, mc * 4U * w * sizeof(float)},
+            {tws->edit_in_bf16, mc * 6U * w * sizeof(__nv_bfloat16)},
+            {tws->desc_in_bf16, mc * 4U * w * sizeof(__nv_bfloat16)},
+        }};
+        for (const auto& [ptr, bytes] : sbufs) {
+            if (ptr != nullptr && bytes > 0U) {
+                cuda_check(cudaMemsetAsync(ptr, 0, bytes, s), "ppo v71 zero scorer");
+            }
+        }
+        scorer_zeroed = true;
+    }
     int last_b = 0;
     const int min_tail = std::max(1, o.grad_accum / 2);
     for (int ep = 0; ep < o.epochs; ++ep) {
@@ -275,34 +334,95 @@ void V71PpoStepRunner::Impl::run_epochs(
             }
             out.cand_cap_max_cands = std::max(out.cand_cap_max_cands, static_cast<u64>(suma));
             const auto tc = static_cast<int>(std::min<sz>(suma, static_cast<sz>(ccap)));
-            gv.row_idx = perm + pos;
-            kernels::launch_v71_gather_unpack_mb({b, ccap}, gv, s);
-            FI fi{gv.dst_tok_f32, gv.dst_desc, gv.dst_off, gv.dst_lc, nullptr, b, tc, ccap};
-            fi.run_critic = use_act_v;
-            fi.run_value_hl = false;
-            fi.run_belief_b12 = bel;
-            fi.run_belief_b3 = false;
-            trainer.forward(*refs.actor, *tws, fi, s);
-            lc.batch = b;
-            kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, cur_lv, s);
-            float* dm = d_met_stage + static_cast<sz>(acc) * kMetS;
-            cp(dm, cur_lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2D);
-            V71BackwardGrads bg{};
-            tie(bg.d_logits, bg.d_value_4c, bg.zero_grad_first, bg.detach_critic_enc) = tuple{
-                co ? nullptr : cur_lv.d_logits,
-                use_act_v ? cur_lv.d_value_4c : nullptr,
-                acc == 0,
-                co
+            auto exec_micro = [&](int fi_tc, int fi_cap) {
+                kernels::launch_v71_gather_unpack_mb({b, ccap}, gv, s);
+                FI fi{
+                    gv.dst_tok_f32,
+                    gv.dst_desc,
+                    gv.dst_off,
+                    gv.dst_lc,
+                    nullptr,
+                    b,
+                    fi_tc,
+                    fi_cap
+                };
+                fi.run_critic = use_act_v;
+                fi.run_value_hl = false;
+                fi.run_belief_b12 = bel;
+                fi.run_belief_b3 = false;
+                trainer.forward(*refs.actor, *tws, fi, s);
+                kernels::V71RlLossConfig lc_mb = lc;
+                lc_mb.batch = b;
+                lc_mb.cand_cap = fi_cap;
+                kernels::launch_v71_rl_dapo_cispo_kl_loss(lc_mb, cur_lv, s);
+                float* dm = d_met_stage + static_cast<sz>(acc) * kMetS;
+                cp(dm, cur_lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2D);
+                V71BackwardGrads bg{};
+                tie(bg.d_logits, bg.d_value_4c, bg.zero_grad_first, bg.detach_critic_enc) = tuple{
+                    co ? nullptr : cur_lv.d_logits,
+                    use_act_v ? cur_lv.d_value_4c : nullptr,
+                    acc == 0,
+                    co
+                };
+                if (bel) {
+                    cuda_check(cudaMemsetAsync(bv.d_losses_out, 0, 12U, s), "ppo v71 zero bl");
+                    const BC bc{b, cfg.belief_rank, ph.w_b1, ph.w_b2a, ph.w_b2b, 0.0F, 0.0F, 21, 4};
+                    kernels::launch_v71_belief_loss_bwd(bc, bv, s);
+                    cp(dm + kRlLossMetricCount, bv.d_losses_out, 12U, kD2D);
+                    tie(bg.d_b1_logits, bg.d_b2a_logits, bg.d_b2b_logits) =
+                        tie(bv.db1_logits, bv.db2a_logits, bv.db2b_logits);
+                }
+                trainer.backward(*refs.actor, *tws, *refs.actor_opt, fi, bg, s);
             };
-            if (bel) {
-                cuda_check(cudaMemsetAsync(bv.d_losses_out, 0, 12U, s), "ppo v71 zero bl");
-                const BC bc{b, cfg.belief_rank, ph.w_b1, ph.w_b2a, ph.w_b2b, 0.0F, 0.0F, 21, 4};
-                kernels::launch_v71_belief_loss_bwd(bc, bv, s);
-                cp(dm + kRlLossMetricCount, bv.d_losses_out, 12U, kD2D);
-                tie(bg.d_b1_logits, bg.d_b2a_logits, bg.d_b2b_logits) =
-                    tie(bv.db1_logits, bv.db2a_logits, bv.db2b_logits);
+            const bool use_graph =
+                is_h100 && (b == o.minibatch) && (tc > 0) && h100_ppo_graphs_enabled(s);
+            if (use_graph) {
+                const int bcap = select_ppo_cand_bucket(b, tc, ccap);
+                cp(d_mb_idx, perm + pos, static_cast<sz>(b) * 4U, kD2D);
+                gv.row_idx = d_mb_idx;
+                const PpoActorGraphKey key{
+                    bcap,
+                    b,
+                    acc,
+                    cfg.belief_rank,
+                    static_cast<int>(refs.actor->precision()),
+                    bel,
+                    use_act_v,
+                    co,
+                    lc.residual_critic,
+                    lc.use_cispo,
+                    {std::bit_cast<u32>(lc.clip_lo),
+                     std::bit_cast<u32>(lc.clip_hi),
+                     std::bit_cast<u32>(lc.kl_bc_coef),
+                     std::bit_cast<u32>(lc.kl_ema_coef),
+                     std::bit_cast<u32>(lc.ent_disc_coef),
+                     std::bit_cast<u32>(lc.ent_call_coef),
+                     std::bit_cast<u32>(lc.ent_riichi_coef),
+                     std::bit_cast<u32>(lc.ent_kan_coef),
+                     std::bit_cast<u32>(lc.value_coef),
+                     std::bit_cast<u32>(lc.dual_clip),
+                     std::bit_cast<u32>(lc.ppo_lambda),
+                     std::bit_cast<u32>(ph.w_b1),
+                     std::bit_cast<u32>(ph.w_b2a),
+                     std::bit_cast<u32>(ph.w_b2b)},
+                    {refs.actor->f32_base(),
+                     refs.actor->bf16_base(),
+                     refs.actor_opt->grad_base(),
+                     tws.get(),
+                     d_mb_idx,
+                     d_met_stage,
+                     cur_lv.d_logits,
+                     cur_lv.d_value_4c,
+                     cur_lv.kyoku_start_p4,
+                     s},
+                };
+                actor_graphs.run(key, s, [&] {
+                    exec_micro(bcap, bcap);
+                });
+            } else {
+                gv.row_idx = perm + pos;
+                exec_micro(tc, ccap);
             }
-            trainer.backward(*refs.actor, *tws, *refs.actor_opt, fi, bg, s);
             const bool end = (pos + static_cast<u32>(b)) >= nd32;
             if (++acc >= o.grad_accum || end) {
                 if (end && o.drop_small_tail && ep_st > 0 && acc < min_tail) {
@@ -353,6 +473,7 @@ V71PpoStepRunner::V71PpoStepRunner(
     c.refs = refs;
     c.sp_g = sp_games;
     c.lg_g = lg_games;
+    c.is_h100 = query_device_profile().is_h100;
 
     const auto cd = static_cast<u32>(std::max(4096, sp_games * 1024 + lg_games * 256));
     c.arch = V71SemiMdpArchive(cd, cd * 14U, std::max(1, sp_games + lg_games));
@@ -411,6 +532,7 @@ V71PpoStepRunner::V71PpoStepRunner(
         reserve_or_bind(ap, c.arena, g1n, bind, c.d_g1);
         reserve_or_bind(ap, c.arena, met_stage_n, bind, c.d_met_stage);
         reserve_or_bind(ap, c.arena, static_cast<sz>(cd), bind, c.perm);
+        reserve_or_bind(ap, c.arena, bu, bind, c.d_mb_idx);
         reserve_or_bind(ap, c.arena, 4U, bind, c.meta);
         if (!bind) {
             c.arena.allocate(ap.total_bytes(256U));

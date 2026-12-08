@@ -10,6 +10,7 @@
 #include "hydra3/v71/arch/g4_opt.cuh"
 #include "hydra3/v71/arch/h100_opt.cuh"
 #include "hydra3/v71/arch/h100_tf32.cuh"
+#include "hydra3/v71/arch/h100_tf32_gemm.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -73,6 +74,22 @@ struct BwdCtx {
     }
 
     void dx(PM m, int r, int n, int kd, Cf dy, int id, float* o, bool acc, bool f = false) const {
+        if (h100_tf32 && m == PM::Tf32 && !acc &&
+            k::try_launch_v71_tf32_gemm_nn_h100(
+                {r,
+                 kd,
+                 n,
+                 dy,
+                 w(id),
+                 kN,
+                 o,
+                 false,
+                 b.cublas->workspace(),
+                 b.cublas->workspace_bytes()},
+                b.stream
+            )) {
+            return;
+        }
         const bool bf = (m == PM::Bf16Sr);
         const Bf16* wb = bf ? b.params->bf16_ptr(id) : kN;
         Bf16* ba = bf ? b.ws->bf16_a : kN;
@@ -99,6 +116,13 @@ struct BwdCtx {
         bool f = false,
         bool aux = false
     ) const {
+        if (h100_tf32 && m == PM::Tf32 &&
+            k::try_launch_v71_tf32_gemm_nt_h100(
+                {n, kd, r, dy, x, kN, g(id), true, kN, 0U},
+                aux ? b.aux_stream : b.stream
+            )) {
+            return;
+        }
         const bool bf = (m == PM::Bf16Sr);
         auto* cb = aux ? b.aux_cublas : b.cublas;
         Bf16 *ba = bf ? b.ws->bf16_a : kN, *bb = bf ? b.ws->bf16_b : kN;
@@ -571,8 +595,23 @@ void backward_encoder_range_generic(
             c.fork_aux(0);
             c.dw(pr, BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, false, true);
             c.mark_aux_free(0);
-            c.dx(pr, BT, W, F, ws.dx_tmp0, b_ids.ff2_w, ws.dff_tmp, false, true);
-            c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+            if (!k::try_launch_v71_ff2_dx_dgelu_dbias_tf32_h100(
+                    {BT,
+                     F,
+                     W,
+                     ws.dx_tmp0,
+                     c.w(b_ids.ff2_w),
+                     ba.ff_pre,
+                     ws.dff_tmp,
+                     c.g(b_ids.ff0_b),
+                     c.b.cublas->workspace(),
+                     c.b.cublas->workspace_bytes(),
+                     true},
+                    c.s()
+                )) {
+                c.dx(pr, BT, W, F, ws.dx_tmp0, b_ids.ff2_w, ws.dff_tmp, false, true);
+                c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+            }
             c.join_aux(0);
 
             c.fork_aux(0);

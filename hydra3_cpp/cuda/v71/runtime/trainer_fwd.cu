@@ -16,6 +16,7 @@
 #include "hydra3/v71/arch/h100_ffn_evt.cuh"
 #include "hydra3/v71/arch/h100_opt.cuh"
 #include "hydra3/v71/arch/h100_tf32.cuh"
+#include "hydra3/v71/arch/h100_tf32_gemm.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -302,8 +303,9 @@ void V71PolicyTrainer::forward(
         h100_tf32 && !use_strip && (W <= 512) && ((W & 3) == 0) && (Q_ar <= 17);
 
     // Overlap d_enc_h zeroing on aux_stream with encoder forward on Hopper (joined in backward_heads).
-    const bool async_zero_dench = in.expect_backward && is_h100 && g4_w5 && !use_strip &&
-        (aux_stream_ != nullptr) && (ev_dy_ready_[3] != nullptr) && (ev_dw_free_[3] != nullptr);
+    const bool async_zero_dench = in.expect_backward && is_h100 && (g4_w5 || h100_tf32) &&
+        !use_strip && (aux_stream_ != nullptr) && (ev_dy_ready_[3] != nullptr) &&
+        (ev_dw_free_[3] != nullptr);
     if (async_zero_dench) {
         const std::size_t enc_elems =
             static_cast<std::size_t>(B) * static_cast<std::size_t>(kTokenCount) * w_sz;
@@ -333,6 +335,13 @@ void V71PolicyTrainer::forward(
                         int w_id,
                         int b_id,
                         float* y) {
+        if (h100_tf32 && mode == PrecisionMode::Tf32 &&
+            kernels::try_launch_v71_tf32_gemm_tn_h100(
+                {m, n, k, x, pw(w_id), (b_id >= 0) ? pw(b_id) : nullptr, y, false, nullptr, 0U},
+                stream
+            )) {
+            return;
+        }
         const bool is_bf = (mode == PrecisionMode::Bf16Sr);
         const detail::V71LinearFwdArgs args{
             &cublas_,
@@ -772,16 +781,30 @@ void V71PolicyTrainer::forward(
             } else {
                 auto* lnf_bf = g4_w3 ? ba.ln_ff_bf16 : ws.bf16_b;
                 auto* act_bf = g4_w3 ? ba.ff_act_bf16 : ws.bf16_b;
-                lin_pre_bf(BT_s, F, W, ba.ln_ff, lnf_bf, b_ids.ff0_w, -1, ba.ff_pre);
-                gelu_fused(
-                    BT_s,
-                    F,
-                    ba.ff_pre,
-                    b_ids.ff0_b,
-                    g4_w3 ? nullptr : ba.ff_act,
-                    act_bf,
-                    ba.ff_pre
-                );
+                const bool used_tf32_evt = h100_tf32 &&
+                    kernels::try_launch_v71_ff0_fwd_bias_gelu_tf32_h100(
+                                               {BT_s,
+                                                F,
+                                                W,
+                                                ba.ln_ff,
+                                                pw(b_ids.ff0_w),
+                                                pw(b_ids.ff0_b),
+                                                ba.ff_pre,
+                                                ba.ff_act},
+                                               stream
+                    );
+                if (!used_tf32_evt) {
+                    lin_pre_bf(BT_s, F, W, ba.ln_ff, lnf_bf, b_ids.ff0_w, -1, ba.ff_pre);
+                    gelu_fused(
+                        BT_s,
+                        F,
+                        ba.ff_pre,
+                        b_ids.ff0_b,
+                        g4_w3 ? nullptr : ba.ff_act,
+                        act_bf,
+                        ba.ff_pre
+                    );
+                }
                 lin_pre_bf(BT_s, W, F, ba.ff_act, act_bf, b_ids.ff2_w, -1, ba.ff_out_pre);
                 post_norm(ba.ff_out_pre, nullptr, b_ids.post_ff_norm, s_ff + 1, ba.ff_post_rstd);
             }

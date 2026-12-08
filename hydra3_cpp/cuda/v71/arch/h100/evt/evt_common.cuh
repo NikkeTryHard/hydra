@@ -241,11 +241,20 @@ template <class Gemm>
     constexpr bool kStatic1x1x1 =
         cute::is_static_v<typename GemmKernel::DispatchPolicy::ClusterShape> &&
         (cute::size(typename GemmKernel::DispatchPolicy::ClusterShape{}) == 1);
+    const dim3 block = GemmKernel::get_block_shape();
+    const dim3 grid = Gemm::get_grid_shape(params);
     if constexpr (kStatic1x1x1) {
-        return Gemm::run(params, stream) == cutlass::Status::kSuccess;
+        cutlass::device_kernel<GemmKernel>
+            <<<grid, block, static_cast<std::size_t>(GemmKernel::SharedStorageSize), stream>>>(
+                params
+            );
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
     } else {
-        const dim3 block = GemmKernel::get_block_shape();
-        const dim3 grid = Gemm::get_grid_shape(params);
         const dim3 cluster(
             cute::size<0>(typename GemmKernel::DispatchPolicy::ClusterShape{}),
             cute::size<1>(typename GemmKernel::DispatchPolicy::ClusterShape{}),

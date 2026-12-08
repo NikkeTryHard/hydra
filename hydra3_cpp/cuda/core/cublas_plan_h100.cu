@@ -65,7 +65,7 @@ H100DetPlanCache& h100_det_plan_cache() {
     const std::uint64_t m = static_cast<std::uint64_t>(std::max(key.m, 0));
     const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
     const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
-    return (m * n * k) >= 1000000000ULL;
+    return (m * n * k) >= 4000000000ULL;
 }
 
 [[nodiscard]] bool lookup_h100_det_plan(

@@ -9,7 +9,10 @@
 
 #include "gtest_v71_h100_common.cuh"
 #include "hydra3/arena.hpp"
+#include "hydra3/cublas_ctx.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/v71/arch/h100_tf32.cuh"
+#include "hydra3/v71/arch/h100_tf32_gemm.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace {
@@ -370,6 +373,154 @@ TEST(V71H100Tf32, AttnResFwdPullPostNormAndDqParity) {
         EXPECT_LE(max_abs_diff(d_dx_ref.download(), d_dx_h.download()), 3e-4F) << "src_k=" << src_k;
         EXPECT_LE(max_abs_diff(d_dg_ref.download(), d_dg_h.download()), 1e-3F) << "src_k=" << src_k;
         EXPECT_LE(max_abs_diff(d_dq_ref.download(), d_dq_h.download()), 1e-3F) << "src_k=" << src_k;
+    }
+}
+
+TEST(V71H100Tf32, CutlassWgmmaTf32GemmAndFfnEvtParity) {
+    constexpr int kW = 256;
+    constexpr int kF = 512;
+    hydra3::CublasLtContext cublas(16U << 20U, false);
+    const bool is_h100 = hydra3::query_device_profile().is_h100;
+
+    for (const int kM : {312, 2496}) {
+        const auto m_sz = static_cast<Sz>(kM);
+        const auto w_sz = static_cast<Sz>(kW);
+        const auto f_sz = static_cast<Sz>(kF);
+
+        DevBuf<float> d_x(m_sz * w_sz), d_w1(f_sz * w_sz), d_b1(f_sz);
+        DevBuf<float> d_w2(w_sz * f_sz), d_dout(m_sz * w_sz);
+        DevBuf<float> d_y_ref(m_sz * f_sz), d_y_cut(m_sz * f_sz);
+        DevBuf<float> d_pre_ref(m_sz * f_sz), d_pre_cut(m_sz * f_sz);
+        DevBuf<float> d_act_ref(m_sz * f_sz), d_act_cut(m_sz * f_sz);
+        DevBuf<float> d_dx_ref(m_sz * f_sz), d_dx_cut(m_sz * f_sz);
+        DevBuf<float> d_dpre_ref(m_sz * f_sz), d_dpre_cut(m_sz * f_sz);
+        DevBuf<float> d_db_ref(f_sz), d_db_cut(f_sz);
+        DevBuf<float> d_dw_ref(f_sz * w_sz), d_dw_cut(f_sz * w_sz);
+
+        d_x.upload(rand_f32(m_sz * w_sz, 3101U + static_cast<std::uint32_t>(kM), -0.5F, 0.5F));
+        d_w1.upload(rand_f32(f_sz * w_sz, 3102U + static_cast<std::uint32_t>(kM), -0.25F, 0.25F));
+        d_b1.upload(rand_f32(f_sz, 3103U + static_cast<std::uint32_t>(kM), -0.2F, 0.2F));
+        d_w2.upload(rand_f32(w_sz * f_sz, 3104U + static_cast<std::uint32_t>(kM), -0.25F, 0.25F));
+        d_dout.upload(rand_f32(m_sz * w_sz, 3105U + static_cast<std::uint32_t>(kM), -0.4F, 0.4F));
+        const auto init_db = rand_f32(f_sz, 3106U, -0.1F, 0.1F);
+        const auto init_dw = rand_f32(f_sz * w_sz, 3107U, -0.1F, 0.1F);
+        d_db_ref.upload(init_db);
+        d_db_cut.upload(init_db);
+        d_dw_ref.upload(init_dw);
+        d_dw_cut.upload(init_dw);
+
+        const bool ok_tn = vk::try_launch_v71_tf32_gemm_tn_h100(
+            {kM, kF, kW, d_x.ptr, d_w1.ptr, d_b1.ptr, d_y_cut.ptr, false, nullptr, 0U},
+            nullptr
+        );
+        if (!is_h100) {
+            EXPECT_FALSE(ok_tn);
+            return;
+        }
+        ASSERT_TRUE(ok_tn) << "M=" << kM;
+
+        // 1. TN (+ bias) vs cuBLASLt TF32
+        const hydra3::GemmKey tn_key{
+            kM,
+            kF,
+            kW,
+            hydra3::GemmDtype::TF32,
+            false,
+            true,
+            hydra3::GemmEpilogue::Bias,
+            false
+        };
+        cublas.gemm(tn_key, d_x.ptr, d_w1.ptr, d_y_ref.ptr, d_b1.ptr, nullptr, nullptr);
+
+        // 2. FF0 + bias + GELU EVT vs cuBLASLt TF32 + standalone GELU
+        const hydra3::GemmKey ff0_key{
+            kM,
+            kF,
+            kW,
+            hydra3::GemmDtype::TF32,
+            false,
+            true,
+            hydra3::GemmEpilogue::Default,
+            false
+        };
+        cublas.gemm(ff0_key, d_x.ptr, d_w1.ptr, d_pre_ref.ptr, nullptr, nullptr, nullptr);
+        vk::launch_v71_gelu_erff_fwd(
+            {kM, kF, true},
+            {d_pre_ref.ptr, d_b1.ptr, d_act_ref.ptr, d_pre_ref.ptr, nullptr, nullptr},
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_ff0_fwd_bias_gelu_tf32_h100(
+                {kM, kF, kW, d_x.ptr, d_w1.ptr, d_b1.ptr, d_pre_cut.ptr, d_act_cut.ptr},
+                nullptr
+            )
+        ) << "M="
+          << kM;
+
+        // 3. NN (dX) vs cuBLASLt TF32
+        cublas.linear_bwd_dx_tf32(kM, kW, kF, d_dout.ptr, d_w2.ptr, d_dx_ref.ptr, false, nullptr);
+        ASSERT_TRUE(
+            vk::try_launch_v71_tf32_gemm_nn_h100(
+                {kM,
+                 kF,
+                 kW,
+                 d_dout.ptr,
+                 d_w2.ptr,
+                 nullptr,
+                 d_dx_cut.ptr,
+                 false,
+                 cublas.workspace(),
+                 cublas.workspace_bytes()},
+                nullptr
+            )
+        ) << "M="
+          << kM;
+
+        // 4. FF2 dX + dGELU + dbias EVT vs cuBLASLt TF32 + standalone GELU bwd
+        vk::launch_v71_gelu_erff_bwd(
+            {kM, kF, false},
+            {d_pre_ref.ptr, nullptr, d_dpre_ref.ptr, nullptr, d_dx_ref.ptr, d_db_ref.ptr},
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_ff2_dx_dgelu_dbias_tf32_h100(
+                {kM,
+                 kF,
+                 kW,
+                 d_dout.ptr,
+                 d_w2.ptr,
+                 d_pre_ref.ptr,
+                 d_dpre_cut.ptr,
+                 d_db_cut.ptr,
+                 cublas.workspace(),
+                 cublas.workspace_bytes(),
+                 true},
+                nullptr
+            )
+        ) << "M="
+          << kM;
+
+        // 5. NT (dW accumulate) vs cuBLASLt TF32
+        cublas.linear_bwd_dw_tf32(kM, kF, kW, d_dpre_ref.ptr, d_x.ptr, d_dw_ref.ptr, true, nullptr);
+        ASSERT_TRUE(
+            vk::try_launch_v71_tf32_gemm_nt_h100(
+                {kF, kW, kM, d_dpre_ref.ptr, d_x.ptr, nullptr, d_dw_cut.ptr, true, nullptr, 0U},
+                nullptr
+            )
+        ) << "M="
+          << kM;
+
+        hydra3::cuda_check(cudaDeviceSynchronize(), "cutlass tf32 parity sync");
+        EXPECT_LE(max_abs_diff(d_y_ref.download(), d_y_cut.download()), 2e-3F) << "TN M=" << kM;
+        EXPECT_LE(max_abs_diff(d_pre_ref.download(), d_pre_cut.download()), 2e-3F)
+            << "PRE M=" << kM;
+        EXPECT_LE(max_abs_diff(d_act_ref.download(), d_act_cut.download()), 2e-3F)
+            << "ACT M=" << kM;
+        EXPECT_LE(max_abs_diff(d_dx_ref.download(), d_dx_cut.download()), 2e-3F) << "NN M=" << kM;
+        EXPECT_LE(max_abs_diff(d_dpre_ref.download(), d_dpre_cut.download()), 2e-3F)
+            << "DPRE M=" << kM;
+        EXPECT_LE(max_abs_diff(d_db_ref.download(), d_db_cut.download()), 2e-2F) << "DB M=" << kM;
+        EXPECT_LE(max_abs_diff(d_dw_ref.download(), d_dw_cut.download()), 5e-2F) << "NT M=" << kM;
     }
 }
 
