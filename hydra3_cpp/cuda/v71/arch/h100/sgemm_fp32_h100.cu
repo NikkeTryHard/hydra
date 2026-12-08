@@ -380,7 +380,13 @@ bool try_launch_v71_sgemm_tn_fp32_h100(
     }
     const int m_tiles = (args.m + kBm - 1) / kBm;
     const int n_tiles = (args.n + kBn - 1) / kBn;
-    const auto grid = static_cast<unsigned int>(m_tiles * n_tiles);
+    const int grid_ctas = m_tiles * n_tiles;
+    // Fall back to cuBLASLt split-K when CTA count severely under-fills Hopper's 114 SMs
+    // (e.g. B=64 scorer M=1024 N=512 -> 32 CTAs = 28% SM occupancy).
+    if (grid_ctas <= 32) {
+        return false;
+    }
+    const auto grid = static_cast<unsigned int>(grid_ctas);
     const bool has_bias = (args.bias != nullptr);
     const bool write_pre = apply_gelu && (args.pre_out != nullptr);
 

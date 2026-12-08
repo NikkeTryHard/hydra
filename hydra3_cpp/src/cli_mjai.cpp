@@ -1,14 +1,18 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 #include "cli_common.hpp"
 #include "hydra3/checkpoint.hpp"
@@ -297,6 +301,137 @@ void h2d(D* d, const S* s, std::size_t n, cudaStream_t stream = nullptr) {
     return (env == nullptr || env[0] != '0');
 }
 
+constexpr std::size_t kEncShards = 8U;
+
+// Persistent 8-shard MJAI CPU encoder pool for Hopper react_batch serving (zero per-batch thread
+// spawn, shard = slot % kEncShards guarantees per-slot ordering and zero data races).
+struct MjaiShardEncoderPool {
+    std::array<std::unique_ptr<H3MjaiSession, SessionDel>, kEncShards> sessions;
+    std::array<std::vector<std::size_t>, kEncShards> buckets;
+    std::array<std::string, kEncShards> errs;
+    std::array<std::jthread, kEncShards - 1U> workers;
+    std::atomic<std::uint64_t> gen{0ULL};
+    std::atomic<std::size_t> done{0U};
+    std::atomic<bool> stop{false};
+
+    // Active batch dispatch view (valid while workers execute current generation).
+    std::span<const StateReq> cur_stv;
+    std::uint16_t* cur_t16 = nullptr;
+    std::int8_t* cur_ds_scratch = nullptr;
+    std::uint8_t* cur_lg = nullptr;
+    std::uint8_t* cur_ai = nullptr;
+    std::size_t cur_tok_elems = 0U;
+    std::size_t cur_max_cand = 0U;
+
+    explicit MjaiShardEncoderPool(const char* assets) {
+        for (std::size_t w = 0U; w < kEncShards; ++w) {
+            sessions[w].reset(h3_mjai_session_new_v71(assets));
+            if (!sessions[w]) {
+                throw std::runtime_error("h3_mjai_session_new_v71 (shard) returned null");
+            }
+        }
+        for (std::size_t w = 1U; w < kEncShards; ++w) {
+            workers[w - 1U] = std::jthread([this, w] {
+                std::uint64_t seen = 0ULL;
+                while (true) {
+                    gen.wait(seen, std::memory_order_acquire);
+                    if (stop.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    seen = gen.load(std::memory_order_acquire);
+                    run_shard(w);
+                    if (done.fetch_add(1U, std::memory_order_release) + 1U == (kEncShards - 1U)) {
+                        done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~MjaiShardEncoderPool() {
+        stop.store(true, std::memory_order_release);
+        gen.fetch_add(1ULL, std::memory_order_release);
+        gen.notify_all();
+    }
+
+    MjaiShardEncoderPool(const MjaiShardEncoderPool&) = delete;
+    MjaiShardEncoderPool& operator=(const MjaiShardEncoderPool&) = delete;
+    MjaiShardEncoderPool(MjaiShardEncoderPool&&) = delete;
+    MjaiShardEncoderPool& operator=(MjaiShardEncoderPool&&) = delete;
+
+    [[nodiscard]] H3MjaiSession* shard_session(std::uint32_t slot) const noexcept {
+        return sessions[static_cast<std::size_t>(slot) % kEncShards].get();
+    }
+
+    void run_shard(std::size_t w) noexcept {
+        errs[w].clear();
+        H3MjaiSession* const sess = sessions[w].get();
+        for (const std::size_t i : buckets[w]) {
+            const StateReq& st = cur_stv[i];
+            std::uint8_t lc = 0U;
+            auto* tb = cur_t16 + i * cur_tok_elems;
+            auto* ds = cur_ds_scratch + i * cur_max_cand * kActStride;
+            auto* ai = cur_ai + i * cur_max_cand;
+            const int rc = h3_mjai_session_encode(
+                sess,
+                st.slot,
+                st.ev.data(),
+                st.ev.size(),
+                tb,
+                ds,
+                cur_max_cand,
+                &lc,
+                ai
+            );
+            if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > cur_max_cand) {
+                errs[w] = (rc != 0) ? std::string(h3_bc_last_error()) : "invalid legal_count";
+                return;
+            }
+            cur_lg[i] = lc;
+        }
+    }
+
+    void encode_parallel(
+        std::span<const StateReq> stv,
+        std::uint16_t* t16_base,
+        std::int8_t* ds_scratch,
+        std::uint8_t* lg_base,
+        std::uint8_t* ai_base,
+        std::size_t tok_elems,
+        std::size_t max_cand
+    ) {
+        for (auto& b : buckets) {
+            b.clear();
+        }
+        for (std::size_t i = 0U; i < stv.size(); ++i) {
+            buckets[static_cast<std::size_t>(stv[i].slot) % kEncShards].push_back(i);
+        }
+        cur_stv = stv;
+        cur_t16 = t16_base;
+        cur_ds_scratch = ds_scratch;
+        cur_lg = lg_base;
+        cur_ai = ai_base;
+        cur_tok_elems = tok_elems;
+        cur_max_cand = max_cand;
+        done.store(0U, std::memory_order_relaxed);
+        gen.fetch_add(1ULL, std::memory_order_release);
+        gen.notify_all();
+        run_shard(0U);
+        while (true) {
+            const std::size_t d = done.load(std::memory_order_acquire);
+            if (d >= (kEncShards - 1U)) {
+                break;
+            }
+            done.wait(d, std::memory_order_acquire);
+        }
+        for (std::size_t w = 0U; w < kEncShards; ++w) {
+            if (!errs[w].empty()) {
+                throw std::runtime_error(errs[w]);
+            }
+        }
+    }
+};
+
 void write_line(std::string_view s) {
     std::cout << s << '\n';
     std::cout.flush();
@@ -309,6 +444,7 @@ struct MjaiServer {
     std::size_t tok_elems = kTokElemsV7;
     std::size_t max_cand = kMaxCandV7;
     std::unique_ptr<H3MjaiSession, SessionDel> session;
+    std::unique_ptr<MjaiShardEncoderPool> enc_pool;
     std::unique_ptr<PolicyParams> params;
     std::unique_ptr<PolicyForwardWorkspace> ws;
     std::unique_ptr<PolicyRunner> runner;
@@ -328,6 +464,7 @@ struct MjaiServer {
     std::vector<std::uint16_t> h_t16;
     std::vector<float> h_t32;
     std::vector<std::int8_t> h_ds;
+    std::vector<std::int8_t> h_ds_scratch;
     std::vector<std::uint32_t> h_of;
     std::vector<std::uint8_t> h_lg;
     std::vector<float> h_lo;
@@ -356,8 +493,12 @@ struct MjaiServer {
     MjaiServer(MjaiServer&&) = delete;
     MjaiServer& operator=(MjaiServer&&) = delete;
 
+    [[nodiscard]] H3MjaiSession* slot_session(std::uint32_t slot) const noexcept {
+        return enc_pool ? enc_pool->shard_session(slot) : session.get();
+    }
+
     void reset_slot(std::uint32_t slot, std::uint8_t pid) {
-        if (h3_mjai_session_reset_game(session.get(), slot, pid) != 0) {
+        if (h3_mjai_session_reset_game(slot_session(slot), slot, pid) != 0) {
             throw std::runtime_error(h3_bc_last_error());
         }
         if (slot >= slots.size()) {
@@ -390,7 +531,12 @@ MjaiServer::MjaiServer(ServeOptions o)
             throw std::invalid_argument("v7.1 mjai-serve requires fp32, tf32, or bf16_sr");
         }
         const char* assets = opt.assets_dir.empty() ? nullptr : opt.assets_dir.c_str();
-        session.reset(h3_mjai_session_new_v71(assets));
+        if (h100_fast) {
+            enc_pool = std::make_unique<MjaiShardEncoderPool>(assets);
+            h_ds_scratch.resize(mb_u * max_cand * kActStride);
+        } else {
+            session.reset(h3_mjai_session_new_v71(assets));
+        }
         v71_params = v71::load_v71_checkpoint_new(opt.ckpt_path, opt.v71_prec, nullptr, nullptr);
         v71_runner = std::make_unique<v71::V71PolicyRunner>(32U * 1024U * 1024U, false);
         if (h100_fast) {
@@ -433,7 +579,7 @@ MjaiServer::MjaiServer(ServeOptions o)
             params->sync_fp32_derived(nullptr);
         }
     }
-    if (!session) {
+    if (!session && !enc_pool) {
         throw std::runtime_error("h3_mjai_session_new returned null");
     }
     ArenaPlanner p;
@@ -458,7 +604,6 @@ MjaiServer::MjaiServer(ServeOptions o)
 }
 
 void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out) {
-    H3MjaiSession* sess = session.get();
     const std::size_t n = stv.size();
     const bool need_f32 = (!h100_fast && (is_v71 || opt.use_fp32));
     std::uint16_t* const t16_base = h100_fast ? h_t16_pin->data() : h_t16.data();
@@ -467,7 +612,6 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
     std::uint8_t* const lg_base = h100_fast ? h_lg_pin->data() : h_lg.data();
     float* const lo_base = h100_fast ? h_lo_pin->data() : h_lo.data();
 
-    std::size_t rows = 0U;
     for (std::size_t i = 0U; i < n; ++i) {
         const StateReq& st = stv[i];
         if (st.slot == kUnsetSlot || st.player_id >= 4U) {
@@ -476,23 +620,59 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
         if (st.slot >= slots.size() || slots[st.slot] != st.player_id) {
             reset_slot(st.slot, st.player_id);
         }
-        std::uint8_t lc = 0U;
-        auto* tb = t16_base + i * tok_elems;
-        auto* ds = ds_base + rows * kActStride;
-        auto* ai = h_ai.data() + i * max_cand;
-        const std::string& e = st.ev;
-        int rc =
-            h3_mjai_session_encode(sess, st.slot, e.data(), e.size(), tb, ds, max_cand, &lc, ai);
-        if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > max_cand) {
-            throw std::runtime_error(rc != 0 ? h3_bc_last_error() : "invalid legal_count");
+    }
+
+    std::size_t rows = 0U;
+    if (enc_pool && n >= 4U) {
+        enc_pool->encode_parallel(
+            stv,
+            t16_base,
+            h_ds_scratch.data(),
+            lg_base,
+            h_ai.data(),
+            tok_elems,
+            max_cand
+        );
+        for (std::size_t i = 0U; i < n; ++i) {
+            const auto lc = static_cast<std::size_t>(lg_base[i]);
+            of_base[i] = static_cast<std::uint32_t>(rows);
+            std::memcpy(
+                ds_base + rows * kActStride,
+                h_ds_scratch.data() + i * max_cand * kActStride,
+                lc * kActStride
+            );
+            rows += lc;
         }
-        of_base[i] = static_cast<std::uint32_t>(rows);
-        lg_base[i] = lc;
-        rows += static_cast<std::size_t>(lc);
-        if (need_f32) {
-            float* tf = h_t32.data() + i * tok_elems;
-            for (std::size_t k = 0U; k < tok_elems; ++k) {
-                tf[k] = std::bit_cast<float>(static_cast<std::uint32_t>(tb[k]) << 16U);
+    } else {
+        for (std::size_t i = 0U; i < n; ++i) {
+            const StateReq& st = stv[i];
+            std::uint8_t lc = 0U;
+            auto* tb = t16_base + i * tok_elems;
+            auto* ds = ds_base + rows * kActStride;
+            auto* ai = h_ai.data() + i * max_cand;
+            const std::string& e = st.ev;
+            const int rc = h3_mjai_session_encode(
+                slot_session(st.slot),
+                st.slot,
+                e.data(),
+                e.size(),
+                tb,
+                ds,
+                max_cand,
+                &lc,
+                ai
+            );
+            if (rc != 0 || lc == 0U || static_cast<std::size_t>(lc) > max_cand) {
+                throw std::runtime_error(rc != 0 ? h3_bc_last_error() : "invalid legal_count");
+            }
+            of_base[i] = static_cast<std::uint32_t>(rows);
+            lg_base[i] = lc;
+            rows += static_cast<std::size_t>(lc);
+            if (need_f32) {
+                float* tf = h_t32.data() + i * tok_elems;
+                for (std::size_t k = 0U; k < tok_elems; ++k) {
+                    tf[k] = std::bit_cast<float>(static_cast<std::uint32_t>(tb[k]) << 16U);
+                }
             }
         }
     }
@@ -584,7 +764,14 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
         const auto pick = pick_action(lo_base + of_base[i], lg_base[i], opt, rng);
         const std::uint8_t aid = h_ai[i * max_cand + pick];
         std::size_t len = 0U;
-        if (h3_mjai_session_format_action(sess, stv[i].slot, aid, buf.data(), 256U, &len) != 0) {
+        if (h3_mjai_session_format_action(
+                slot_session(stv[i].slot),
+                stv[i].slot,
+                aid,
+                buf.data(),
+                256U,
+                &len
+            ) != 0) {
             throw std::runtime_error(h3_bc_last_error());
         }
         out +=
