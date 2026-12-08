@@ -698,8 +698,6 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         if (async_h2d_ring) {
             h2d_st.create(lp);
         }
-        ctx.train_s = train_st.s;
-        ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
         const int cand_cap = std::max(opt.minibatch * 16, 4096);
         V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
         V71PolicyTrainer trainer(cublas_ws, true);
@@ -711,6 +709,8 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         PinnedBuffer<std::uint32_t> h_nf(1U);
         PinnedBuffer<std::uint32_t> h_ov(1U);
         BcRunCtx train_ctx = ctx;
+        train_ctx.train_s = train_st.s;
+        train_ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
         train_ctx.tws = &tws;
         train_ctx.trainer = &trainer;
         train_ctx.mb = &mb;
@@ -743,6 +743,9 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
 
         run_bc_epochs_v71(train_ctx);
     }
+    const CudaStreamGuard post_st(main_train_stream_priority(lp, gp));
+    ctx.train_s = post_st.s;
+    ctx.h2d_s = post_st.s;
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {
         run_and_record_eval(ctx);
     }
