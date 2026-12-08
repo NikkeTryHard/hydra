@@ -737,6 +737,39 @@ void finalize_eval_h100(
     }
 }
 
+H3BcV71StreamOpts make_val_stream_opts(
+    const V71BcOptions& opt,
+    std::size_t cc,
+    std::size_t ac,
+    const std::string& assets_s
+) noexcept {
+    H3BcV71StreamOpts so{};
+    so.use_val = 1;
+    so.chunk_decisions = cc;
+    so.max_action_rows = ac;
+    so.num_workers = opt.num_workers;
+    so.has_shuffle_seed = 1;
+    so.shuffle_seed = derive_seed(opt.seed, "bc_v71/val", 0ULL);
+    so.grp_lambda_mc = 1.0F;
+    so.assets_dir_or_null = assets_s.empty() ? nullptr : assets_s.c_str();
+    so.actor_weight_min = 1.0F;
+    so.actor_weight_max = 1.0F;
+    so.critic_subsample_kyoku = 0;
+    return so;
+}
+
+void copy_weight_canaries(const V71BcEvalResult& src, V71BcEvalResult& dst) noexcept {
+    dst.ln_gamma_min = src.ln_gamma_min;
+    dst.ln_gamma_max = src.ln_gamma_max;
+    dst.attnres_q_max_abs = src.attnres_q_max_abs;
+    dst.w2d_rms = src.w2d_rms;
+    dst.w2d_max_rms = src.w2d_max_rms;
+    dst.w2d_enc_l2 = src.w2d_enc_l2;
+    dst.w2d_scorer_l2 = src.w2d_scorer_l2;
+    dst.w2d_critic_l2 = src.w2d_critic_l2;
+    dst.w2d_belief_l2 = src.w2d_belief_l2;
+}
+
 }  // namespace
 
 V71BcEvalResult run_v71_bc_validation_mjai_h100(
@@ -757,18 +790,7 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
     // Start Rust validation workers and chunk 0 prefetch FIRST so CPU game replay overlaps with
     // CUDA parameter copy, workspace allocation, and index setup.
     const std::string assets_s = opt.assets_dir.string();
-    H3BcV71StreamOpts so{};
-    so.use_val = 1;
-    so.chunk_decisions = cc;
-    so.max_action_rows = ac;
-    so.num_workers = opt.num_workers;
-    so.has_shuffle_seed = 1;
-    so.shuffle_seed = derive_seed(opt.seed, "bc_v71/val", 0ULL);
-    so.grp_lambda_mc = 1.0F;
-    so.assets_dir_or_null = assets_s.empty() ? nullptr : assets_s.c_str();
-    so.actor_weight_min = 1.0F;
-    so.actor_weight_max = 1.0F;
-    so.critic_subsample_kyoku = 0;
+    const H3BcV71StreamOpts so = make_val_stream_opts(opt, cc, ac, assets_s);
 
     std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(manifest, &so));
     if (!st) {
@@ -793,9 +815,12 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
         comp_s = own_compute_s.s;
     }
     CudaStreamGuard h2d_s(0);
+    CudaStreamGuard canary_s(0);
+    CudaEventGuard eval_copy_done{};
     std::array<CudaEventGuard, 2> h2d_done{};
     std::array<CudaEventGuard, 2> comp_done{};
     StreamSyncGuard exit_sync(comp_s, h2d_s.s);
+    StreamSyncGuard canary_exit_sync(canary_s.s, nullptr);
 
     std::unique_ptr<V71PolicyParams> eval_copy;
     const V71PolicyParams* ep = &params;
@@ -813,6 +838,23 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
         }
         ep = eval_copy.get();
     }
+    cuda_check(cudaEventRecord(eval_copy_done.ev, comp_s), "h100 val rec eval_copy");
+    cuda_check(cudaStreamWaitEvent(canary_s.s, eval_copy_done.ev, 0U), "h100 val canary wait");
+
+    // Overlap immutable weight canary scan (112 MB D2H + 28M-float CPU pass = ~165 ms) across
+    // the GPU validation chunks on a dedicated non-blocking stream and worker thread.
+    V71BcEvalResult canary_res{};
+    std::string canary_err;
+    int dev_id = 0;
+    cuda_check(cudaGetDevice(&dev_id), "h100 val get dev");
+    std::jthread canary_thr([&] {
+        try {
+            cuda_check(cudaSetDevice(dev_id), "h100 val canary set dev");
+            probe_v71_weight_canaries(*ep, canary_s.s, canary_res);
+        } catch (const std::exception& ex) {
+            canary_err = ex.what();
+        }
+    });
 
     V71SharedForwardWorkspace sh_ws(
         ep->config(),
@@ -934,7 +976,13 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
     std::array<double, kernels::kBcV71MetricsFloats> h_acc{};
     std::copy_n(h_acc_pin.data(), h_acc.size(), h_acc.begin());
     finalize_eval_h100(h_acc, acc, ep->config(), res);
-    probe_v71_weight_canaries(*ep, comp_s, res);
+    if (canary_thr.joinable()) {
+        canary_thr.join();
+    }
+    if (!canary_err.empty()) {
+        throw std::runtime_error("probe_v71_weight_canaries (h100): " + canary_err);
+    }
+    copy_weight_canaries(canary_res, res);
     if (res.decisions == 0U) {
         throw std::runtime_error("run_v71_bc_validation_mjai_h100 produced 0 validation decisions");
     }
