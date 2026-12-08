@@ -492,7 +492,7 @@ TEST(V71RlTest, SelfPlayAndM4PfspRolloutZeroEp0InitKl) {
     const auto sl = d2h(arch.slot, td_n);
     std::array<u32, 16> sm{};
     for (std::size_t d = 0U; d < sp.decisions; ++d) {
-        EXPECT_EQ(fl[d] & kStepFlagIsLeague, 0U);
+        EXPECT_EQ(fl[d] & kStepFlagIsLeague, 0);
     }
     for (std::size_t d = sp.decisions; d < td_n; ++d) {
         EXPECT_TRUE((fl[d] & kStepFlagIsLeague) != 0U && sl[d] >= 4U && sl[d] < 20U);
