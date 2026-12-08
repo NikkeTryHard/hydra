@@ -247,6 +247,17 @@ bool try_launch_v71_ff0_fwd_bias_gelu_h100(const H100Ff0GeluEvtArgs& args, cudaS
         return Ff0Coop128_1x1::run(args, dev, stream);
     }
     if (mode == 2 || mode == 4) {
+        static const bool kExplicitEvtEnv = []() noexcept {
+            const char* e0 = std::getenv("HYDRA3_H100_FFN_EVT");
+            const char* e1 = std::getenv("HYDRA3_H100_FFN_EVT_MODE");
+            return (e0 != nullptr && e0[0] != '\0') || (e1 != nullptr && e1[0] != '\0');
+        }();
+        // Inference/eval (pre_bf16_out == nullptr, B <= 256 / M < 12000): 128x128 1x1x1
+        // avoids 256x128 2x1x1 cluster wave quantization (-130ms on eval 64b, bit-identical)
+        // while keeping Stage-1A BC & Stage-2 RL training (pre_bf16_out != nullptr) untouched.
+        if (!kExplicitEvtEnv && mode == 2 && args.pre_bf16_out == nullptr && args.m < 12000) {
+            return Ff0Coop128_1x1::run(args, dev, stream);
+        }
         const int m_tiles_256 = (args.m + 255) / 256;
         if (mode == 2 && m_tiles_256 >= 2 && ((m_tiles_256 & 1) == 0)) {
             return Ff0Coop2x1::run(args, dev, stream);

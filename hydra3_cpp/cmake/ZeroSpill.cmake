@@ -418,6 +418,7 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_attn_g1_fused_qk_fwd_tf32_h100_kernel
         v71_attn_g1_fused_qk_bwd_tf32_h100_kernel
         v71_attn_g1_fused_qk_fwd_fp32_h100_kernel
+        v71_sgemm_tn_fp32_h100_kernel
         v71_rmsnorm_fwd_f32_h100_kernel
         v71_gelu_erff_fwd_f32_h100_kernel
         v71_qk_rmsnorm_fwd_f32_h100_w512_hd64_kernel

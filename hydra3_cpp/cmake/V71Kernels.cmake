@@ -149,6 +149,7 @@ add_library(hydra3_v71_h100_kernels STATIC
     cuda/v71/arch/h100/attn_g1_tf32_fused_qk_fwd.cu
     cuda/v71/arch/h100/attn_g1_tf32_fused_qk_bwd.cu
     cuda/v71/arch/h100/attn_g1_fp32_fused_qk_fwd.cu
+    cuda/v71/arch/h100/sgemm_fp32_h100.cu
     cuda/v71/arch/h100/norm_gelu_f32_h100.cu
     cuda/v71/arch/h100/attnres_f32_h100.cu
     cuda/v71/arch/h100/phase5_h100.cu

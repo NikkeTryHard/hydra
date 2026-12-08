@@ -71,6 +71,23 @@ struct AttnG1FusedQkFp32FwdViews {
     cudaStream_t stream
 );
 
+struct H100Fp32GemmArgs {
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    const float* a = nullptr;  // [M, K] row-major FP32
+    const float* b = nullptr;  // [N, K] row-major FP32 (transposed)
+    const float* bias = nullptr;  // optional [N] FP32
+    float* c = nullptr;  // [M, N] row-major FP32
+    float* pre_out = nullptr;  // optional [M, N] FP32 pre-GELU output
+};
+
+[[nodiscard]] bool try_launch_v71_sgemm_tn_fp32_h100(
+    const H100Fp32GemmArgs& args,
+    bool apply_gelu,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(
     const AttnG1FusedQkTf32Config& cfg,
     const AttnG1FusedQkTf32FwdViews& v,

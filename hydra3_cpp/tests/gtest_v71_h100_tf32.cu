@@ -863,4 +863,100 @@ TEST(V71H100Tf32, AttnResRmsNormFwdF32RowMajorRstdParity) {
     }
 }
 
+TEST(V71H100Tf32, SgemmFp32H100ParityAndFusedGelu) {
+    struct Shape {
+        int m;
+        int n;
+        int k;
+    };
+
+    const std::array<Shape, 4> kShapes{
+        {{1253, 512, 512}, {2496, 512, 512}, {2496, 1408, 512}, {2496, 512, 1408}}
+    };
+    hydra3::CublasLtContext cublas(32U * 1024U * 1024U, false);
+    for (const Shape& s : kShapes) {
+        const std::size_t ma = static_cast<std::size_t>(s.m) * static_cast<std::size_t>(s.k);
+        const std::size_t mb = static_cast<std::size_t>(s.n) * static_cast<std::size_t>(s.k);
+        const std::size_t mc = static_cast<std::size_t>(s.m) * static_cast<std::size_t>(s.n);
+        const auto seed = static_cast<std::uint32_t>(9300 + s.m + s.n);
+        const auto h_a = rand_f32(ma, seed, -0.35F, 0.35F);
+        const auto h_b = rand_f32(mb, seed + 1U, -0.35F, 0.35F);
+        const auto h_bias = rand_f32(static_cast<std::size_t>(s.n), seed + 2U, -0.25F, 0.25F);
+
+        DevBuf<float> d_a(ma), d_b(mb), d_bias(static_cast<std::size_t>(s.n));
+        d_a.upload(h_a);
+        d_b.upload(h_b);
+        d_bias.upload(h_bias);
+
+        DevBuf<float> d_ref(mc), d_gelu_ref(mc), d_out(mc), d_pre(mc);
+
+        // 1. Plain TN FP32 GEMM (no bias, no GELU).
+        cublas.linear_fp32(
+            s.m,
+            s.n,
+            s.k,
+            d_a.ptr,
+            d_b.ptr,
+            nullptr,
+            d_ref.ptr,
+            hydra3::GemmEpilogue::Default,
+            nullptr,
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_sgemm_tn_fp32_h100(
+                {s.m, s.n, s.k, d_a.ptr, d_b.ptr, nullptr, d_out.ptr, nullptr},
+                false,
+                nullptr
+            )
+        );
+        hydra3::cuda_check(cudaDeviceSynchronize(), "sgemm plain sync");
+        EXPECT_LE(max_abs_diff(d_ref.download(), d_out.download()), 3e-5F)
+            << "plain " << s.m << "x" << s.n << "x" << s.k;
+
+        // 2. Bias + exact-erff GELU + pre_out (train) & without pre_out (eval).
+        cublas.linear_fp32(
+            s.m,
+            s.n,
+            s.k,
+            d_a.ptr,
+            d_b.ptr,
+            d_bias.ptr,
+            d_ref.ptr,
+            hydra3::GemmEpilogue::Bias,
+            nullptr,
+            nullptr
+        );
+        vk::launch_v71_gelu_erff_fwd(
+            {s.m, s.n, false},
+            {d_ref.ptr, nullptr, d_gelu_ref.ptr, nullptr, nullptr, nullptr},
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_sgemm_tn_fp32_h100(
+                {s.m, s.n, s.k, d_a.ptr, d_b.ptr, d_bias.ptr, d_out.ptr, d_pre.ptr},
+                true,
+                nullptr
+            )
+        );
+        hydra3::cuda_check(cudaDeviceSynchronize(), "sgemm gelu+pre sync");
+        EXPECT_LE(max_abs_diff(d_ref.download(), d_pre.download()), 3e-5F)
+            << "pre " << s.m << "x" << s.n << "x" << s.k;
+        EXPECT_LE(max_abs_diff(d_gelu_ref.download(), d_out.download()), 3e-5F)
+            << "gelu_train " << s.m << "x" << s.n << "x" << s.k;
+
+        d_out.zero();
+        ASSERT_TRUE(
+            vk::try_launch_v71_sgemm_tn_fp32_h100(
+                {s.m, s.n, s.k, d_a.ptr, d_b.ptr, d_bias.ptr, d_out.ptr, nullptr},
+                true,
+                nullptr
+            )
+        );
+        hydra3::cuda_check(cudaDeviceSynchronize(), "sgemm gelu eval sync");
+        EXPECT_LE(max_abs_diff(d_gelu_ref.download(), d_out.download()), 3e-5F)
+            << "gelu_eval " << s.m << "x" << s.n << "x" << s.k;
+    }
+}
+
 }  // namespace
