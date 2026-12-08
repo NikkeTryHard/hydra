@@ -462,15 +462,14 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     if (h100_det_rl && lookup_h100_det_plan(in, out_algo, out_ws)) {
         return true;
     }
+    // In deterministic Stage-2 RL (allow_inplace == false), restrict timed tall-K dW autotuning
+    // to large encoder K >= 8192 so small scorer candidate buckets (K ~ 4096..6144) avoid
+    // mid-generation cudaEventSynchronize stalls while Stage-1A BC (allow_inplace == true) is
+    // 100% untouched.
+    const bool eff_tall_k_dw = h100_det_rl ? (tall_k_dw && (in.key->k >= 8192)) : tall_k_dw;
     const bool h100_det_timed =
-        h100_det_rl && !in.fast_probe && (tall_k_dw || is_h100_det_autotune_shape(*in.key));
-    // In deterministic mode (allow_inplace == false), non-Hopper forward and dX GEMMs
-    // pick the first valid deterministic heuristic so separate Runner and Trainer contexts
-    // always choose identical algorithms (ep0_init_kl == 0.0). On Hopper H100, hot TF32/BF16
-    // shapes run timed deterministic autotuning (discovering sm90_xmma WGMMA kernels over
-    // cutlass_80 fallbacks) and share the result via H100DetPlanCache so Runner and Trainer
-    // remain bit-identical.
-    if (in.fast_probe || (!in.allow_inplace && !tall_k_dw && !h100_det_timed)) {
+        h100_det_rl && !in.fast_probe && (eff_tall_k_dw || is_h100_det_autotune_shape(*in.key));
+    if (in.fast_probe || (!in.allow_inplace && !eff_tall_k_dw && !h100_det_timed)) {
         const bool ok =
             cublas_pick_fast_candidate(in, results, found, reject_streamk, out_algo, out_ws);
         if (ok && h100_det_rl) {
@@ -533,9 +532,12 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
 ) {
     const DeviceProfile& prof = query_device_profile();
     const bool tall_k_dw = is_tall_k_dw(*probe_in.key, prof);
-    const bool h100_det_large = prof.is_h100 && !probe_in.allow_inplace && !probe_in.fast_probe &&
-        is_h100_det_rl_dtype(probe_in.key->dtype) && is_h100_det_autotune_shape(*probe_in.key);
-    if (!prof.is_h100 || probe_in.fast_probe || (!tall_k_dw && !h100_det_large)) {
+    const bool h100_det_rl =
+        prof.is_h100 && !probe_in.allow_inplace && is_h100_det_rl_dtype(probe_in.key->dtype);
+    const bool eff_tall_k_dw = h100_det_rl ? (tall_k_dw && (probe_in.key->k >= 8192)) : tall_k_dw;
+    const bool h100_det_large =
+        h100_det_rl && !probe_in.fast_probe && is_h100_det_autotune_shape(*probe_in.key);
+    if (!prof.is_h100 || probe_in.fast_probe || (!eff_tall_k_dw && !h100_det_large)) {
         const int max_cand = probe_in.fast_probe ? 8 : 64;
         return cublas_query_heuristics(
             probe_in,

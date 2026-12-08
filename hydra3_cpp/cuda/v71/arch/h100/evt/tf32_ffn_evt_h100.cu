@@ -140,7 +140,6 @@ __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_f32_h100_kernel
 using TileTf32EvtPingpong = cute::Shape<cute::_128, cute::_128, cute::_32>;
 using TileTf32EvtCoop = cute::Shape<cute::_256, cute::_128, cute::_32>;
 using EpiTileTf32Pingpong = cute::Shape<cute::_64, cute::_32>;
-using EpiTileTf32Coop = cute::Shape<cute::_128, cute::_32>;
 
 // ============================================================================
 // FF0 Forward TF32 EVT: pre = X @ W1^T + b1 (opt), act = exact_erff_GELU(pre)
@@ -459,18 +458,12 @@ using Tf32Ff2Pingpong1x1 = Tf32Ff2DgeluEvtKernel<
     Cluster1x1x1,
     cutlass::gemm::KernelTmaWarpSpecializedPingpong,
     cutlass::epilogue::TmaWarpSpecialized>;
-using Tf32Ff2Coop2x1 = Tf32Ff2DgeluEvtKernel<
-    TileTf32EvtCoop,
-    EpiTileTf32Coop,
+using Tf32Ff2Pingpong2x1 = Tf32Ff2DgeluEvtKernel<
+    TileTf32EvtPingpong,
+    EpiTileTf32Pingpong,
     Cluster2x1x1,
-    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
-    cutlass::epilogue::TmaWarpSpecializedCooperative>;
-using Tf32Ff2Coop1x1 = Tf32Ff2DgeluEvtKernel<
-    TileTf32EvtCoop,
-    EpiTileTf32Coop,
-    Cluster1x1x1,
-    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
-    cutlass::epilogue::TmaWarpSpecializedCooperative>;
+    cutlass::gemm::KernelTmaWarpSpecializedPingpong,
+    cutlass::epilogue::TmaWarpSpecialized>;
 
 }  // namespace hydra3::v71::kernels::h100_ffn_evt_detail
 
@@ -540,12 +533,13 @@ bool try_launch_v71_ff2_dx_dgelu_dbias_tf32_h100(
         (void)cudaGetLastError();
         return false;
     }
-    if (args.m >= 2048 && args.n >= 256) {
-        const int m_tiles_256 = (args.m + 255) / 256;
-        if (m_tiles_256 >= 2 && ((m_tiles_256 & 1) == 0)) {
-            return Tf32Ff2Coop2x1::run(args, dev, stream);
+    // Always prefer 5-stage Pingpong (128x128x32 + Epi<64,32>): Coop 256x128x32 + Epi<128,32>
+    // starves the FP32 C+D epilogue to 2 mainloop stages (~596 us vs ~180 us on H100).
+    if (args.m >= 256 && args.n >= 256) {
+        const int m_tiles_128 = (args.m + 127) / 128;
+        if (m_tiles_128 >= 2 && ((m_tiles_128 & 1) == 0)) {
+            return Tf32Ff2Pingpong2x1::run(args, dev, stream);
         }
-        return Tf32Ff2Coop1x1::run(args, dev, stream);
     }
     return Tf32Ff2Pingpong1x1::run(args, dev, stream);
 }

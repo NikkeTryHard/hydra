@@ -86,10 +86,7 @@ void reserve_or_bind(ArenaPlanner& p, GpuArena& a, sz n, bool bind, Ts*&... qs) 
 [[nodiscard]] int select_ppo_cand_bucket(int b, int tc, int ccap) noexcept {
     const auto b64 = static_cast<std::int64_t>(b);
     const auto cap64 = static_cast<std::int64_t>(ccap);
-    const std::array<int, 6U> kBuckets{
-        static_cast<int>(std::min<std::int64_t>(b64 * 7, cap64)),
-        static_cast<int>(std::min<std::int64_t>(b64 * 8, cap64)),
-        static_cast<int>(std::min<std::int64_t>(b64 * 9, cap64)),
+    const std::array<int, 3U> kBuckets{
         static_cast<int>(std::min<std::int64_t>(b64 * 10, cap64)),
         static_cast<int>(std::min<std::int64_t>(b64 * 12, cap64)),
         static_cast<int>(std::min<std::int64_t>(b64 * 16, cap64)),

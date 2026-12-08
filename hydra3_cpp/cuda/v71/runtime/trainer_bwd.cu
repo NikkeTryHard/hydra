@@ -116,13 +116,6 @@ struct BwdCtx {
         bool f = false,
         bool aux = false
     ) const {
-        if (h100_tf32 && m == PM::Tf32 &&
-            k::try_launch_v71_tf32_gemm_nt_h100(
-                {n, kd, r, dy, x, kN, g(id), true, kN, 0U},
-                aux ? b.aux_stream : b.stream
-            )) {
-            return;
-        }
         const bool bf = (m == PM::Bf16Sr);
         auto* cb = aux ? b.aux_cublas : b.cublas;
         Bf16 *ba = bf ? b.ws->bf16_a : kN, *bb = bf ? b.ws->bf16_b : kN;
@@ -652,21 +645,51 @@ void backward_encoder_range_generic(
             c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
         }
         const k::AttnG1Config acfg{B, kTokenCount, H, HD, false};
-        if (c.g4_bf16) {
-            k::launch_v71_attn_g1_bwd_tc_g4(acfg, mk_av<k::AttnG1TcG4BwdViews>(ba, ws), c.s());
-        } else {
-            const auto av = mk_av<k::AttnG1BwdViews>(ba, ws);
-            if (!c.h100_tf32 || !k::try_launch_v71_attn_g1_bwd_tf32_h100(acfg, av, c.s())) {
-                k::launch_v71_attn_g1_bwd(acfg, av, c.s());
-            }
-        }
         const float *qn = c.w(b_ids.q_norm), *kn = c.w(b_ids.k_norm);
         float *dqn = c.g(b_ids.q_norm), *dkn = c.g(b_ids.k_norm);
-        const k::QkRmsNormBwdViews
-            qkv{ba.qgkv, qn, kn, ba.q_rstd, ba.k_rstd, ws.dq_norm, ws.dk_norm, ws.dqgkv, dqn, dkn};
-        const k::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
-        if (!c.h100_tf32 || !k::try_launch_v71_qk_rmsnorm_bwd_f32_h100(qk_cfg, qkv, c.s())) {
-            k::launch_v71_qk_rmsnorm_bwd(qk_cfg, qkv, c.s());
+        bool fused_tf32_qk = false;
+        if (c.h100_tf32) {
+            const k::AttnG1FusedQkTf32Config fq_cfg{B, kTokenCount, H, HD, cfg.rms_eps, false};
+            const k::AttnG1FusedQkTf32BwdViews fq_v{
+                ba.qgkv,
+                qn,
+                kn,
+                ba.q_rstd,
+                ba.k_rstd,
+                ba.attn_raw,
+                ba.attn_lse,
+                ws.dx_tmp1,
+                ws.dqgkv,
+                dqn,
+                dkn
+            };
+            fused_tf32_qk = k::try_launch_v71_attn_g1_fused_qk_bwd_tf32_h100(fq_cfg, fq_v, c.s());
+        }
+        if (!fused_tf32_qk) {
+            if (c.g4_bf16) {
+                k::launch_v71_attn_g1_bwd_tc_g4(acfg, mk_av<k::AttnG1TcG4BwdViews>(ba, ws), c.s());
+            } else {
+                const auto av = mk_av<k::AttnG1BwdViews>(ba, ws);
+                if (!c.h100_tf32 || !k::try_launch_v71_attn_g1_bwd_tf32_h100(acfg, av, c.s())) {
+                    k::launch_v71_attn_g1_bwd(acfg, av, c.s());
+                }
+            }
+            const k::QkRmsNormBwdViews qkv{
+                ba.qgkv,
+                qn,
+                kn,
+                ba.q_rstd,
+                ba.k_rstd,
+                ws.dq_norm,
+                ws.dk_norm,
+                ws.dqgkv,
+                dqn,
+                dkn
+            };
+            const k::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
+            if (!c.h100_tf32 || !k::try_launch_v71_qk_rmsnorm_bwd_f32_h100(qk_cfg, qkv, c.s())) {
+                k::launch_v71_qk_rmsnorm_bwd(qk_cfg, qkv, c.s());
+            }
         }
         if (dual_f32) {
             c.join_aux(1);

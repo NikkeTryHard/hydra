@@ -531,47 +531,69 @@ void V71PolicyRunner::forward(
             post_norm(nullptr, ws.act_bf16_out, b_ids.post_attn_norm, s_attn + 1);
         } else {
             lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
-            const kernels::QkRmsNormFwdViews qv{
-                ws.qgkv,
-                pw(b_ids.q_norm),
-                pw(b_ids.k_norm),
-                ws.q_norm,
-                ws.k_norm,
-                ws.q_rstd,
-                ws.k_rstd
-            };
-            if (!h100_tf32 ||
-                !kernels::try_launch_v71_qk_rmsnorm_fwd_f32_h100(qk_cfg, qv, stream)) {
-                kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
+            bool fused_tf32_qk = false;
+            if (h100_tf32) {
+                const kernels::AttnG1FusedQkTf32Config
+                    fq_cfg{B, kTokenCount, H, HD, cfg.rms_eps, false};
+                const kernels::AttnG1FusedQkTf32FwdViews fq_v{
+                    ws.qgkv,
+                    pw(b_ids.q_norm),
+                    pw(b_ids.k_norm),
+                    ws.attn_gated,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr
+                };
+                fused_tf32_qk =
+                    kernels::try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(fq_cfg, fq_v, stream);
             }
-            if (g4_bf16) {
-                const bool precast_attn = (HD == 64), zero_f32 = g4_w3 && precast_attn;
-                const kernels::AttnG1TcG4FwdViews av{
+            if (fused_tf32_qk) {
+                lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+            } else {
+                const kernels::QkRmsNormFwdViews qv{
+                    ws.qgkv,
+                    pw(b_ids.q_norm),
+                    pw(b_ids.k_norm),
                     ws.q_norm,
                     ws.k_norm,
-                    ws.qgkv,
-                    zero_f32 ? nullptr : ws.attn_gated,
-                    precast_attn ? ws.bf16_act_a : nullptr
+                    ws.q_rstd,
+                    ws.k_rstd
                 };
-                kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
-                lin_impl(
-                    precast_attn,
-                    prec,
-                    BT,
-                    W,
-                    W,
-                    ws.attn_gated,
-                    b_ids.attn_out_w,
-                    -1,
-                    ws.sub_out
-                );
-            } else {
-                const kernels::AttnG1FwdViews av{ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated};
                 if (!h100_tf32 ||
-                    !kernels::try_launch_v71_attn_g1_fwd_tf32_h100(acfg, av, stream)) {
-                    kernels::launch_v71_attn_g1_fwd(acfg, av, stream);
+                    !kernels::try_launch_v71_qk_rmsnorm_fwd_f32_h100(qk_cfg, qv, stream)) {
+                    kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
                 }
-                lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+                if (g4_bf16) {
+                    const bool precast_attn = (HD == 64), zero_f32 = g4_w3 && precast_attn;
+                    const kernels::AttnG1TcG4FwdViews av{
+                        ws.q_norm,
+                        ws.k_norm,
+                        ws.qgkv,
+                        zero_f32 ? nullptr : ws.attn_gated,
+                        precast_attn ? ws.bf16_act_a : nullptr
+                    };
+                    kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+                    lin_impl(
+                        precast_attn,
+                        prec,
+                        BT,
+                        W,
+                        W,
+                        ws.attn_gated,
+                        b_ids.attn_out_w,
+                        -1,
+                        ws.sub_out
+                    );
+                } else {
+                    const kernels::AttnG1FwdViews av{ws.q_norm, ws.k_norm, ws.qgkv, ws.attn_gated};
+                    if (!h100_tf32 ||
+                        !kernels::try_launch_v71_attn_g1_fwd_tf32_h100(acfg, av, stream)) {
+                        kernels::launch_v71_attn_g1_fwd(acfg, av, stream);
+                    }
+                    lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
+                }
             }
             post_norm(ws.sub_out, nullptr, b_ids.post_attn_norm, s_attn + 1);
         }

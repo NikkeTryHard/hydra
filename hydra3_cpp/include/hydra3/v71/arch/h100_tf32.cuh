@@ -16,6 +16,53 @@ namespace hydra3::v71::kernels {
 // ============================================================================
 // TF32 Tensor Core G1 FlashAttention (T=39, HD=64, pure FP32 I/O)
 // ============================================================================
+struct AttnG1FusedQkTf32Config {
+    int batch = 0;
+    int seq_len = 0;
+    int heads = 0;
+    int head_dim = 0;
+    float rms_eps = 1.0e-6F;
+    bool compute_health = false;
+};
+
+struct AttnG1FusedQkTf32FwdViews {
+    const float* qgkv = nullptr;  // [B*39, 4*W]
+    const float* q_gamma = nullptr;  // [W]
+    const float* k_gamma = nullptr;  // [W]
+    float* out_gated = nullptr;  // [B*39, W]
+    float* lse_out = nullptr;  // optional [B, H, 39]
+    float* attn_raw_out = nullptr;  // optional [B*39, W]
+    float* q_rstd_out = nullptr;  // optional [B*39, H]
+    float* k_rstd_out = nullptr;  // optional [B*39, H]
+    float* g1_head_stats = nullptr;  // optional [H, 4]
+};
+
+struct AttnG1FusedQkTf32BwdViews {
+    const float* qgkv = nullptr;  // [B*39, 4*W]
+    const float* q_gamma = nullptr;  // [W]
+    const float* k_gamma = nullptr;  // [W]
+    const float* q_rstd = nullptr;  // optional [B*39, H]
+    const float* k_rstd = nullptr;  // optional [B*39, H]
+    const float* attn_raw = nullptr;  // [B*39, W]
+    const float* lse = nullptr;  // [B, H, 39]
+    const float* dout_gated = nullptr;  // [B*39, W]
+    float* dqgkv = nullptr;  // [B*39, 4*W]
+    float* dq_gamma = nullptr;  // optional [W] (+=)
+    float* dk_gamma = nullptr;  // optional [W] (+=)
+};
+
+[[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(
+    const AttnG1FusedQkTf32Config& cfg,
+    const AttnG1FusedQkTf32FwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_bwd_tf32_h100(
+    const AttnG1FusedQkTf32Config& cfg,
+    const AttnG1FusedQkTf32BwdViews& v,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_attn_g1_fwd_tf32_h100(
     const AttnG1Config& cfg,
     const AttnG1FwdViews& v,

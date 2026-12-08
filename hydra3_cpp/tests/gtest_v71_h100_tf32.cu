@@ -524,4 +524,176 @@ TEST(V71H100Tf32, CutlassWgmmaTf32GemmAndFfnEvtParity) {
     }
 }
 
+TEST(V71H100Tf32, FusedQkAttnG1FwdBwdParity) {
+    constexpr int kS = 39;
+    constexpr int kH = 8;
+    constexpr int kD = 64;
+    constexpr int kW = kH * kD;
+    constexpr float kEps = 1.0e-6F;
+
+    for (const int b : {1, 12, 130}) {
+        const int rows = b * kS;
+        const Sz n_qk = static_cast<Sz>(rows) * static_cast<Sz>(kW);
+        const Sz n_qgkv = 4U * n_qk;
+        const Sz n_rstd = static_cast<Sz>(rows) * static_cast<Sz>(kH);
+        const Sz n_lse = static_cast<Sz>(b) * static_cast<Sz>(kH) * static_cast<Sz>(kS);
+        const Sz n_hs = static_cast<Sz>(kH) * 4U;
+
+        DevBuf<float> d_qgkv(n_qgkv), d_qg(kW), d_kg(kW), d_dout(n_qk);
+        DevBuf<float> d_qn_ref(n_qk), d_kn_ref(n_qk), d_qrs_ref(n_rstd), d_krs_ref(n_rstd);
+        DevBuf<float> d_og_ref(n_qk), d_raw_ref(n_qk), d_lse_ref(n_lse), d_hs_ref(n_hs);
+        DevBuf<float> d_dqn_ref(n_qk), d_dkn_ref(n_qk), d_dqgkv_ref(n_qgkv);
+        DevBuf<float> d_dqg_ref(kW), d_dkg_ref(kW);
+
+        DevBuf<float> d_og_f(n_qk), d_raw_f(n_qk), d_lse_f(n_lse), d_hs_f(n_hs);
+        DevBuf<float> d_qrs_f(n_rstd), d_krs_f(n_rstd);
+        DevBuf<float> d_dqgkv_f(n_qgkv), d_dqg_f(kW), d_dkg_f(kW);
+        DevBuf<float> d_dqgkv_nrs(n_qgkv), d_dqg_nrs(kW), d_dkg_nrs(kW);
+
+        const auto seed = static_cast<std::uint32_t>(b * 17);
+        d_qgkv.upload(rand_f32(n_qgkv, 5101U + seed, -1.2F, 1.2F));
+        d_qg.upload(rand_f32(kW, 5102U + seed, 0.5F, 1.5F));
+        d_kg.upload(rand_f32(kW, 5103U + seed, 0.5F, 1.5F));
+        d_dout.upload(rand_f32(n_qk, 5104U + seed, -0.5F, 0.5F));
+        d_hs_ref.zero();
+        d_hs_f.zero();
+        d_dqg_ref.zero();
+        d_dkg_ref.zero();
+        d_dqg_f.zero();
+        d_dkg_f.zero();
+        d_dqg_nrs.zero();
+        d_dkg_nrs.zero();
+
+        // Reference: unfused FP32 QK-RMSNorm + FP32 G1 Attention fwd & bwd.
+        const vk::QkRmsNormConfig qk_cfg{rows, kH, kD, 4 * kW, kEps};
+        vk::launch_v71_qk_rmsnorm_fwd(
+            qk_cfg,
+            {d_qgkv.ptr,
+             d_qg.ptr,
+             d_kg.ptr,
+             d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qrs_ref.ptr,
+             d_krs_ref.ptr},
+            nullptr
+        );
+        const vk::AttnG1Config acfg{b, kS, kH, kD, true};
+        vk::launch_v71_attn_g1_fwd(
+            acfg,
+            {d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qgkv.ptr,
+             d_og_ref.ptr,
+             d_lse_ref.ptr,
+             d_raw_ref.ptr,
+             d_hs_ref.ptr},
+            nullptr
+        );
+        vk::launch_v71_attn_g1_bwd(
+            {b, kS, kH, kD, false},
+            {d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qgkv.ptr,
+             d_raw_ref.ptr,
+             d_lse_ref.ptr,
+             d_dout.ptr,
+             d_dqn_ref.ptr,
+             d_dkn_ref.ptr,
+             d_dqgkv_ref.ptr},
+            nullptr
+        );
+        vk::launch_v71_qk_rmsnorm_bwd(
+            qk_cfg,
+            {d_qgkv.ptr,
+             d_qg.ptr,
+             d_kg.ptr,
+             d_qrs_ref.ptr,
+             d_krs_ref.ptr,
+             d_dqn_ref.ptr,
+             d_dkn_ref.ptr,
+             d_dqgkv_ref.ptr,
+             d_dqg_ref.ptr,
+             d_dkg_ref.ptr},
+            nullptr
+        );
+
+        // Fused TF32 QK-RMSNorm + G1 Attention fwd & bwd (both cached rstd & nullptr rstd).
+        const vk::AttnG1FusedQkTf32Config fcfg{b, kS, kH, kD, kEps, true};
+        ASSERT_TRUE(
+            vk::try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(
+                fcfg,
+                {d_qgkv.ptr,
+                 d_qg.ptr,
+                 d_kg.ptr,
+                 d_og_f.ptr,
+                 d_lse_f.ptr,
+                 d_raw_f.ptr,
+                 d_qrs_f.ptr,
+                 d_krs_f.ptr,
+                 d_hs_f.ptr},
+                nullptr
+            )
+        ) << "b="
+          << b;
+        ASSERT_TRUE(
+            vk::try_launch_v71_attn_g1_fused_qk_bwd_tf32_h100(
+                {b, kS, kH, kD, kEps, false},
+                {d_qgkv.ptr,
+                 d_qg.ptr,
+                 d_kg.ptr,
+                 d_qrs_f.ptr,
+                 d_krs_f.ptr,
+                 d_raw_f.ptr,
+                 d_lse_f.ptr,
+                 d_dout.ptr,
+                 d_dqgkv_f.ptr,
+                 d_dqg_f.ptr,
+                 d_dkg_f.ptr},
+                nullptr
+            )
+        ) << "b="
+          << b;
+        ASSERT_TRUE(
+            vk::try_launch_v71_attn_g1_fused_qk_bwd_tf32_h100(
+                {b, kS, kH, kD, kEps, false},
+                {d_qgkv.ptr,
+                 d_qg.ptr,
+                 d_kg.ptr,
+                 nullptr,
+                 nullptr,
+                 d_raw_f.ptr,
+                 d_lse_f.ptr,
+                 d_dout.ptr,
+                 d_dqgkv_nrs.ptr,
+                 d_dqg_nrs.ptr,
+                 d_dkg_nrs.ptr},
+                nullptr
+            )
+        ) << "b="
+          << b;
+
+        hydra3::cuda_check(cudaDeviceSynchronize(), "fused qk tf32 parity sync");
+        EXPECT_LE(max_abs_diff(d_qrs_ref.download(), d_qrs_f.download()), 1e-5F) << "qrs b=" << b;
+        EXPECT_LE(max_abs_diff(d_krs_ref.download(), d_krs_f.download()), 1e-5F) << "krs b=" << b;
+        EXPECT_LE(max_abs_diff(d_og_ref.download(), d_og_f.download()), 2e-3F) << "og b=" << b;
+        EXPECT_LE(max_abs_diff(d_raw_ref.download(), d_raw_f.download()), 2e-3F) << "raw b=" << b;
+        EXPECT_LE(max_abs_diff(d_lse_ref.download(), d_lse_f.download()), 2e-3F) << "lse b=" << b;
+        const float hs_tol = 1e-2F + 2e-3F * static_cast<float>(b);
+        EXPECT_LE(max_abs_diff(d_hs_ref.download(), d_hs_f.download()), hs_tol) << "hs b=" << b;
+        EXPECT_LE(max_abs_diff(d_dqgkv_ref.download(), d_dqgkv_f.download()), 3e-3F)
+            << "dqgkv b=" << b;
+        EXPECT_LE(max_abs_diff(d_dqgkv_ref.download(), d_dqgkv_nrs.download()), 3e-3F)
+            << "dqgkv_nrs b=" << b;
+        const float dgam_tol = 2e-2F * std::sqrt(static_cast<float>(b));
+        EXPECT_LE(max_abs_diff(d_dqg_ref.download(), d_dqg_f.download()), dgam_tol)
+            << "dqg b=" << b;
+        EXPECT_LE(max_abs_diff(d_dkg_ref.download(), d_dkg_f.download()), dgam_tol)
+            << "dkg b=" << b;
+        EXPECT_LE(max_abs_diff(d_dqg_ref.download(), d_dqg_nrs.download()), dgam_tol)
+            << "dqg_nrs b=" << b;
+        EXPECT_LE(max_abs_diff(d_dkg_ref.download(), d_dkg_nrs.download()), dgam_tol)
+            << "dkg_nrs b=" << b;
+    }
+}
+
 }  // namespace
