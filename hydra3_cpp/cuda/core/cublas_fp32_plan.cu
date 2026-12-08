@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "detail/cublas_internal.hpp"
 #include "hydra3/arena.hpp"
@@ -207,10 +208,13 @@ void make_f32_layout(
     return true;
 }
 
+// red_mask uses cublasLtReductionScheme_t bits: CUBLASLT_REDUCTION_SCHEME_MASK (0x7) keeps
+// cuBLASLt's default (all reduction schemes), CUBLASLT_REDUCTION_SCHEME_NONE (0) restricts to
+// single-pass non-reduction kernels, and CUBLASLT_REDUCTION_SCHEME_INPLACE (1) queries in-place.
 [[nodiscard]] int cublas_query_heuristics(
     const CublasProbeInput& in,
     std::size_t max_ws,
-    bool force_no_red,
+    std::uint32_t red_mask,
     int max_cand,
     cublasLtMatmulHeuristicResult_t* results
 ) {
@@ -225,8 +229,7 @@ void make_f32_layout(
         ),
         "set max ws"
     );
-    if (force_no_red) {
-        const std::uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+    if (red_mask != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_MASK)) {
         cublas_check(
             cublasLtMatmulPreferenceSetAttribute(
                 pref,
@@ -252,6 +255,32 @@ void make_f32_layout(
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
     return (hst == CUBLAS_STATUS_SUCCESS && found > 0) ? found : 0;
+}
+
+[[nodiscard]] int cublas_append_unique_heuristics(
+    cublasLtMatmulHeuristicResult_t* dst,
+    int dst_count,
+    int dst_cap,
+    const cublasLtMatmulHeuristicResult_t* src,
+    int src_count
+) noexcept {
+    for (int s = 0; s < src_count && dst_count < dst_cap; ++s) {
+        if (src[s].state != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        bool dup = false;
+        for (int d = 0; d < dst_count; ++d) {
+            if (dst[d].workspaceSize == src[s].workspaceSize &&
+                std::memcmp(&dst[d].algo, &src[s].algo, sizeof(cublasLtMatmulAlgo_t)) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            dst[dst_count++] = src[s];
+        }
+    }
+    return dst_count;
 }
 
 [[nodiscard]] bool cublas_pick_fast_candidate(

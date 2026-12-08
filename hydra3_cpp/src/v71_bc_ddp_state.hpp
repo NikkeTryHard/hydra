@@ -55,8 +55,8 @@ inline void spin_barrier_relax() noexcept {
 }
 
 // Hybrid spin-then-futex reusable phase barrier with deadlock-free arrive_and_drop().
-// Spins ~4000 pause iterations (~40 us) for sub-microsecond hot-step sync before falling
-// back to C++20 std::atomic<uint32_t>::wait during long pauses (eval / checkpointing).
+// Spins ~64000 pause iterations to avoid futex wakeup jitter during multi-stage Rank-0
+// NCCL enqueue loops before falling back to C++20 std::atomic<uint32_t>::wait.
 class SpinBarrier {
 public:
     explicit SpinBarrier(std::uint32_t expected) noexcept
@@ -95,7 +95,7 @@ public:
             phase_.notify_all();
             return;
         }
-        constexpr int kSpinIters = 4000;
+        constexpr int kSpinIters = 64000;
         for (int i = 0; i < kSpinIters; ++i) {
             if (phase_.load(std::memory_order_acquire) != my_phase) {
                 return;
@@ -196,6 +196,15 @@ struct DdpStepPlan {
     std::size_t step_decs = 0U;
 };
 
+struct RankPipeState {
+    bool has_prev = false;
+    bool prev_closes_chunk = false;
+    std::size_t prev_slot = 0U;
+    std::size_t next_slot = 0U;
+    double prev_lr = 0.0;
+    std::uint32_t prev_step_before = 0U;
+};
+
 struct RankState {
     int rank = 0;
     int dev_id = 0;
@@ -225,19 +234,22 @@ struct RankState {
     std::array<H3BcChunkMeta, 2U> rank_cm{};
     std::array<std::unique_ptr<CudaEventGuard>, 2U> ev_h2d_done{};
     std::array<std::unique_ptr<CudaEventGuard>, 2U> ev_chunk_done{};
-    std::array<std::array<std::unique_ptr<CudaEventGuard>, 5U>, 2U> ev_stage{};
+    std::array<std::array<std::unique_ptr<CudaEventGuard>, kMaxDdpSplitStages>, 2U> ev_stage{};
     std::array<std::unique_ptr<CudaEventGuard>, 2U> ev_ar_done{};
     std::array<std::unique_ptr<CudaEventGuard>, 2U> ev_step_done{};
 
     std::array<std::unique_ptr<cli::PinnedBuffer<float>>, 2U> h_lring{};
     std::array<std::unique_ptr<cli::PinnedBuffer<float>>, 2U> h_gn_sq{};
     std::array<std::unique_ptr<cli::PinnedBuffer<std::uint32_t>>, 2U> h_nf{};
-    std::unique_ptr<cli::PinnedBuffer<std::uint32_t>> h_ov;
+    std::array<std::unique_ptr<cli::PinnedBuffer<std::uint32_t>>, 2U> h_ov{};
 
     bool crit_compact_enabled = false;
     GpuArena crit_idx_arena;
     std::uint16_t* d_crit_idx = nullptr;
+    std::array<std::uint16_t*, 2U> d_chunk_crit_idx{nullptr, nullptr};
+    std::array<std::size_t, 2U> crit_idx_used{0U, 0U};
     std::array<std::unique_ptr<cli::PinnedBuffer<std::uint16_t>>, 2U> h_crit_idx{};
+    RankPipeState pipe{};
 
     void init(
         int rank_in,
@@ -298,9 +310,18 @@ struct RankState {
             (rank_chunk_decs > 0U);
         if (crit_compact_enabled) {
             const auto cap_u = static_cast<std::size_t>(tws->crit_compact_cap);
-            crit_idx_arena.allocate(align_up(cap_u * sizeof(std::uint16_t), 256U));
+            ArenaPlanner cp;
+            const std::size_t o_cur = cp.reserve<std::uint16_t>(cap_u, 64U);
+            const std::size_t o_c0 = cp.reserve<std::uint16_t>(rank_chunk_decs, 64U);
+            const std::size_t o_c1 =
+                async_h2d_ring ? cp.reserve<std::uint16_t>(rank_chunk_decs, 64U) : 0U;
+            crit_idx_arena.allocate(cp.total_bytes(256U));
             crit_idx_arena.zero_async(train_s);
-            d_crit_idx = crit_idx_arena.at<std::uint16_t>(0U);
+            d_crit_idx = crit_idx_arena.at<std::uint16_t>(o_cur);
+            d_chunk_crit_idx[0] = crit_idx_arena.at<std::uint16_t>(o_c0);
+            d_chunk_crit_idx[1] =
+                async_h2d_ring ? crit_idx_arena.at<std::uint16_t>(o_c1) : d_chunk_crit_idx[0];
+            crit_idx_used = {0U, 0U};
             h_crit_idx[0] = std::make_unique<cli::PinnedBuffer<std::uint16_t>>(rank_chunk_decs);
             h_crit_idx[1] = std::make_unique<cli::PinnedBuffer<std::uint16_t>>(rank_chunk_decs);
         }
@@ -331,14 +352,15 @@ struct RankState {
             ev_chunk_done[slot] = std::make_unique<CudaEventGuard>();
             ev_ar_done[slot] = std::make_unique<CudaEventGuard>();
             ev_step_done[slot] = std::make_unique<CudaEventGuard>();
-            for (std::size_t k = 0U; k < 5U; ++k) {
+            for (std::size_t k = 0U; k < kMaxDdpSplitStages; ++k) {
                 ev_stage[slot][k] = std::make_unique<CudaEventGuard>();
             }
             h_lring[slot] = std::make_unique<cli::PinnedBuffer<float>>(lring_elems);
             h_gn_sq[slot] = std::make_unique<cli::PinnedBuffer<float>>(1U);
             h_nf[slot] = std::make_unique<cli::PinnedBuffer<std::uint32_t>>(1U);
+            h_ov[slot] = std::make_unique<cli::PinnedBuffer<std::uint32_t>>(1U);
         }
-        h_ov = std::make_unique<cli::PinnedBuffer<std::uint32_t>>(1U);
+        pipe = RankPipeState{};
         cuda_check(cudaStreamSynchronize(train_s), "v71 bc ddp rank init sync");
     }
 
@@ -362,22 +384,25 @@ struct RankState {
             ev_chunk_done[slot].reset();
             ev_ar_done[slot].reset();
             ev_step_done[slot].reset();
-            for (std::size_t k = 0U; k < 5U; ++k) {
+            for (std::size_t k = 0U; k < kMaxDdpSplitStages; ++k) {
                 ev_stage[slot][k].reset();
             }
             h_lring[slot].reset();
             h_gn_sq[slot].reset();
             h_nf[slot].reset();
+            h_ov[slot].reset();
             h_rank_chunks[slot].reset();
             h_crit_idx[slot].reset();
         }
         crit_idx_arena = GpuArena{};
         d_crit_idx = nullptr;
+        d_chunk_crit_idx = {nullptr, nullptr};
+        crit_idx_used = {0U, 0U};
         crit_compact_enabled = false;
+        pipe = RankPipeState{};
         g_chunks[0] = GpuChunkSlot{};
         g_chunks[1] = GpuChunkSlot{};
         mb = MbGpuBufs{};
-        h_ov.reset();
         owned_optim.reset();
         owned_params.reset();
         params = nullptr;
@@ -404,11 +429,23 @@ struct DdpChunkPrep {
 
 struct DdpChunkWork {
     bool stop = false;
+    bool drain_only = false;
+    bool drain_at_end = false;
     bool need_upload_cur = false;
     std::size_t cur_slot = 0U;
     std::size_t n_dec = 0U;
     H3BcChunkMeta cm{};
     std::vector<DdpStepPlan> steps;
+    cli::Clock::time_point ct0{};
+};
+
+struct PendingChunkClose {
+    bool active = false;
+    std::size_t ov_slot = 0U;
+    H3BcChunkMeta cm{};
+    ChunkMetrics metrics{};
+    std::size_t trained_decs = 0U;
+    cli::Clock::time_point ct0{};
 };
 
 struct DdpStepDecision {
@@ -439,7 +476,6 @@ struct DdpShared {
     std::vector<cudaStream_t> nccl_streams;
     std::vector<float*> grad_ptrs;
     std::vector<void*> f32_ptrs;
-    std::vector<void*> bf16_ptrs;
     std::vector<void*> m_ptrs;
     std::vector<void*> v_ptrs;
 
@@ -453,6 +489,9 @@ struct DdpShared {
     DdpStepDecision step_dec{};
     ChunkMetrics chunk_metrics{};
     std::size_t chunk_trained_decs = 0U;
+    DdpStepPlan r0_prev_sp{};
+    PendingChunkClose r0_pending_chunk{};
+    std::size_t r0_closed_ov_slot = 0U;
 
     std::unique_ptr<SpinBarrier> spin_bar;
     std::atomic<bool> failed{false};
@@ -574,6 +613,7 @@ inline void fill_rank_crit_idx_unsharded(
     std::vector<DdpStepPlan>& steps
 ) noexcept {
     if (!r.crit_compact_enabled || r.h_crit_idx[slot] == nullptr) {
+        r.crit_idx_used[slot] = 0U;
         return;
     }
     const int crit_lim = r.tws->crit_compact_cap;
@@ -607,6 +647,7 @@ inline void fill_rank_crit_idx_unsharded(
             );
         }
     }
+    r.crit_idx_used[slot] = crit_cursor;
 }
 
 inline void pack_rank_chunk_slice(
@@ -709,6 +750,7 @@ inline void pack_rank_chunk_slice(
     rcm.decisions = dst_d;
     rcm.action_rows = dst_act;
     r.rank_cm[slot] = rcm;
+    r.crit_idx_used[slot] = crit_cursor;
 }
 
 [[nodiscard]] inline bool prepare_chunk_slot(
@@ -762,6 +804,16 @@ inline void pack_rank_chunk_slice(
                     );
                 }
                 r.g_chunks[slot].upload_async(r.h_rank_chunks[slot]->dst, r.rank_cm[slot], r.h2d_s);
+                if (r.crit_compact_enabled && r.crit_idx_used[slot] > 0U &&
+                    r.d_chunk_crit_idx[slot] != nullptr && r.h_crit_idx[slot] != nullptr) {
+                    cp_async(
+                        r.d_chunk_crit_idx[slot],
+                        r.h_crit_idx[slot]->data(),
+                        r.crit_idx_used[slot] * sizeof(std::uint16_t),
+                        cudaMemcpyHostToDevice,
+                        r.h2d_s
+                    );
+                }
                 cuda_check(
                     cudaEventRecord(r.ev_h2d_done[slot]->ev, r.h2d_s),
                     "v71 bc ddp rec sharded h2d"
@@ -799,6 +851,16 @@ inline void pack_rank_chunk_slice(
             );
         }
         r.g_chunks[slot].upload_async(full_dst, cm, r.h2d_s);
+        if (r.crit_compact_enabled && r.crit_idx_used[slot] > 0U &&
+            r.d_chunk_crit_idx[slot] != nullptr && r.h_crit_idx[slot] != nullptr) {
+            cp_async(
+                r.d_chunk_crit_idx[slot],
+                r.h_crit_idx[slot]->data(),
+                r.crit_idx_used[slot] * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice,
+                r.h2d_s
+            );
+        }
         cuda_check(cudaEventRecord(r.ev_h2d_done[slot]->ev, r.h2d_s), "v71 bc ddp rec h2d");
     }
     return true;
@@ -899,13 +961,17 @@ inline void run_and_record_eval_r0(DdpShared& sh) {
 inline void broadcast_model_state(DdpShared& sh, int root, bool include_moments) {
     const std::size_t numel = sh.ranks[0].params->total_numel();
     sh.coll.broadcast_bytes(sh.f32_ptrs, numel * sizeof(float), root, sh.train_streams);
-    if (sh.ranks[0].params->bf16_base() != nullptr) {
-        sh.coll
-            .broadcast_bytes(sh.bf16_ptrs, numel * sizeof(__nv_bfloat16), root, sh.train_streams);
-    }
     if (include_moments) {
         sh.coll.broadcast_bytes(sh.m_ptrs, numel * sizeof(float), root, sh.train_streams);
         sh.coll.broadcast_bytes(sh.v_ptrs, numel * sizeof(float), root, sh.train_streams);
+    }
+    // Derive BF16 shadow weights locally from synced FP32 (~40 us HBM vs 1.27 ms PCIe bcast).
+    if (sh.ranks[0].params->bf16_base() != nullptr) {
+        for (const RankState& r : sh.ranks) {
+            cuda_check(cudaSetDevice(r.dev_id), "ddp bcast sync bf16 set dev");
+            r.params->sync_bf16_from_f32(false, 0ULL, 0U, r.train_s);
+        }
+        cuda_check(cudaSetDevice(sh.ranks[0].dev_id), "ddp bcast sync bf16 restore dev");
     }
 }
 

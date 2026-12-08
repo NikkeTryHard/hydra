@@ -6,12 +6,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "hydra3/arena.hpp"
 #include "hydra3/cublas_ctx.hpp"
 #include "hydra3/v71/config.hpp"
 #include "hydra3/v71/model.hpp"
+
+namespace hydra3::v71::kernels {
+struct AdamWMetaSpan;
+}  // namespace hydra3::v71::kernels
 
 namespace hydra3::v71 {
 
@@ -41,6 +46,7 @@ public:
     explicit V71OptimState(const V71PolicyParams& params);
 
     void zero_grad(cudaStream_t stream = nullptr);
+    void zero_grad_non_gemm(cudaStream_t stream = nullptr);
     void reset_moments(cudaStream_t stream = nullptr);
 
     [[nodiscard]] float* grad_base() noexcept {
@@ -95,6 +101,14 @@ public:
         ++step_;
     }
 
+    [[nodiscard]] const kernels::AdamWMetaSpan* meta_spans() const noexcept {
+        return d_meta_spans_;
+    }
+
+    [[nodiscard]] int num_meta_spans() const noexcept {
+        return num_meta_spans_;
+    }
+
 private:
     std::size_t total_numel_ = 0U;
     std::uint32_t step_ = 0U;
@@ -105,6 +119,9 @@ private:
     float* d_norm_sq_ = nullptr;
     std::uint32_t* d_nonfinite_ = nullptr;
     float* d_muon_scratch_ = nullptr;
+    kernels::AdamWMetaSpan* d_meta_spans_ = nullptr;
+    int num_meta_spans_ = 0;
+    std::vector<std::pair<std::size_t, std::size_t>> non_gemm_grad_spans_;
 };
 
 struct V71BlockActs {
@@ -259,6 +276,10 @@ struct V71TrainWorkspace {
     float* d_val4_compact = nullptr;  // [crit_compact_cap, 4]
     int crit_compact_cap = 0;
     int h100_enc_strip_active = 0;  // 0 => unstriped; >0 => B_strip used by forward()
+    // Wave H6 Hopper dynamic work-stealing counter [2*H] & zero-memset state:
+    std::uint32_t* attn_work_ctr = nullptr;
+    bool d_enc_h_prezeroed = false;
+    bool h100_dw_overwrite_active = false;
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,
@@ -307,6 +328,16 @@ public:
 
     [[nodiscard]] CublasLtContext& cublas() noexcept {
         return cublas_;
+    }
+
+    void ensure_aux_ready();
+
+    [[nodiscard]] CublasLtContext* aux_cublas() noexcept {
+        return aux_cublas_.get();
+    }
+
+    [[nodiscard]] cudaStream_t aux_stream() const noexcept {
+        return aux_stream_;
     }
 
     // Shares exact same forward kernel sequence as V71PolicyRunner -> ep0_init_kl == 0.0!

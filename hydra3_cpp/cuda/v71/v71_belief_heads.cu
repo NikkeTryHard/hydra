@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_vec4_common.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
@@ -469,6 +471,9 @@ void launch_v71_belief_bilinear_fwd(
     const bool has_b2b =
         (v.b2b_tile != nullptr && v.b2b_seat != nullptr && v.b2b_logits_out != nullptr);
     if (!has_b1 && !has_b2b) {
+        return;
+    }
+    if (detail::query_cur_is_hopper() && try_launch_v71_belief_bilinear_fwd_h100(cfg, v, s)) {
         return;
     }
     v71_belief_bilinear_fwd_kernel<<<static_cast<unsigned int>(cfg.batch), kBeliefThreads, 0, s>>>(

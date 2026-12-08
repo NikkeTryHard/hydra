@@ -495,6 +495,13 @@ struct CautiousAdamWConfig {
     float grad_scale = 1.0F;  // fused gradient scale (eliminates separate grad-scale sweep)
 };
 
+struct AdamWMetaSpan {
+    std::uint32_t end_elem = 0U;  // exclusive upper bound in [0, total_numel]
+    std::uint8_t wd_mode = 0U;  // 0=none, 1=decay->0, 2=L2-Init decay->1
+    std::uint8_t lr_group = 0U;  // 0=enc, 1=scorer, 2=critic
+    std::uint16_t pad = 0U;
+};
+
 struct CautiousAdamWViews {
     float* param_f32 = nullptr;
     __nv_bfloat16* param_bf16 = nullptr;  // nullptr in Fp32/Tf32!
@@ -507,6 +514,9 @@ struct CautiousAdamWViews {
     const std::uint8_t* lr_group_id = nullptr;  // [total_numel] 0=enc, 1=scorer, 2=critic
     const float* grad_norm_sq = nullptr;  // [1] device global squared L2 norm
     std::uint32_t* nonfinite_flag = nullptr;  // [1] device non-finite skip guard
+    // Wave H6 optional piecewise-constant span table (replaces 55.8 MB mask/group HBM reads):
+    const AdamWMetaSpan* meta_spans = nullptr;
+    int num_meta_spans = 0;
 };
 
 void launch_v71_grad_norm_sq(

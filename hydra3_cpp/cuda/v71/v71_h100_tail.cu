@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -22,6 +23,11 @@ using Sz = std::size_t;
 constexpr int kHd64 = 64, kW512Heads = 8, kW512 = kW512Heads * kHd64;
 constexpr int kTailThreads = 256, kQkRowsPerCta = kTailThreads / 64, kScorerThreads = 64;
 constexpr int kSliceThreads = 128;
+constexpr int kRmsFwdWarps = kSliceThreads / 32;
+constexpr int kScBwdBatch = 32;
+constexpr int kBeliefSeatsB1 = 4;
+constexpr int kBeliefOpps = 3;
+constexpr int kBeliefMaxRank = 128;
 constexpr int kScalarFlagCount = 14;
 constexpr float kInvHd64 = 1.0F / static_cast<float>(kHd64);
 constexpr float kMaxOwnCountF = 4.0F, kInvMaxOwnCount = 0.25F;
@@ -31,6 +37,22 @@ static_assert(kActionWidth == 16, "v71_h100_tail assumes 16-byte action descript
 
 __host__ __device__ __forceinline__ bool is_al(const void* p, std::uintptr_t mask) noexcept {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & mask) == 0U);
+}
+
+__device__ __forceinline__ float4 ld_global_cs_f4(const float4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    float4 r;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(ptr));
+    return r;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float4 f4_mul(float4 a, float4 b) {
+    return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
 }
 
 __device__ __forceinline__ float2 u2f2(unsigned int a) {
@@ -807,6 +829,355 @@ __global__ __launch_bounds__(kTailThreads, 4) void v71_critic_compact_gather_dva
     }
 }
 
+// 15. Hopper coalesced single-read belief bilinear forward (rank <= 128, multiple of 4):
+// 1 CTA (256 threads = 8 warps) per batch row; stages b1_seat[4,R] + b2b_seat[3,R] + biases into
+// SMEM in one parallel wave, then each warp reads b1_tile / b2b_tile ONCE via coalesced float4
+// and dots against all seats in registers.
+__global__ __launch_bounds__(kTailThreads, 4) void v71_belief_bilinear_fwd_h100_kernel(
+    BeliefV71Config cfg,
+    BeliefV71FwdViews v
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= cfg.batch) {
+        return;
+    }
+    alignas(16) __shared__ float4 s_b1_seat[kBeliefSeatsB1][kBeliefMaxRank / 4];
+    alignas(16) __shared__ float4 s_b2b_seat[kBeliefOpps][kBeliefMaxRank / 4];
+    __shared__ float s_b1_bias[kBeliefSeatsB1];
+    __shared__ float s_b2b_bias;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r4 = cfg.rank >> 2;
+    const Sz r4_sz = static_cast<Sz>(r4);
+    const float inv_sqrt_r = rsqrtf(static_cast<float>(cfg.rank));
+    const bool do_b1 = (v.b1_tile != nullptr && v.b1_seat != nullptr && v.b1_logits_out != nullptr);
+    const bool do_b2b =
+        (v.b2b_tile != nullptr && v.b2b_seat != nullptr && v.b2b_logits_out != nullptr);
+
+    if (warp < kBeliefSeatsB1) {
+        float4 sv = f4_zero();
+        if (do_b1 && lane < r4) {
+            const auto* s4 = reinterpret_cast<const float4*>(v.b1_seat) +
+                (static_cast<Sz>(b) * static_cast<Sz>(kBeliefSeatsB1) + static_cast<Sz>(warp)) *
+                    r4_sz;
+            sv = __ldg(s4 + lane);
+        }
+        s_b1_seat[warp][lane] = sv;
+    } else if (warp < kBeliefSeatsB1 + kBeliefOpps) {
+        const int o = warp - kBeliefSeatsB1;
+        float4 sv = f4_zero();
+        if (do_b2b && lane < r4) {
+            const auto* s4 = reinterpret_cast<const float4*>(v.b2b_seat) +
+                (static_cast<Sz>(b) * static_cast<Sz>(kBeliefOpps) + static_cast<Sz>(o)) * r4_sz;
+            sv = __ldg(s4 + lane);
+        }
+        s_b2b_seat[o][lane] = sv;
+    } else {
+        if (lane < kBeliefSeatsB1) {
+            s_b1_bias[lane] = (v.b1_bias != nullptr) ? v.b1_bias[lane] : 0.0F;
+        } else if (lane == kBeliefSeatsB1) {
+            s_b2b_bias = (v.b2b_bias != nullptr) ? v.b2b_bias[0] : 0.0F;
+        }
+    }
+    __syncthreads();
+
+    if (do_b1) {
+        const float4 bs0 = s_b1_seat[0][lane];
+        const float4 bs1 = s_b1_seat[1][lane];
+        const float4 bs2 = s_b1_seat[2][lane];
+        const float4 bs3 = s_b1_seat[3][lane];
+        const float bb0 = s_b1_bias[0];
+        const float bb1 = s_b1_bias[1];
+        const float bb2 = s_b1_bias[2];
+        const float bb3 = s_b1_bias[3];
+        const auto* t4 = reinterpret_cast<const float4*>(v.b1_tile) +
+            static_cast<Sz>(b) * static_cast<Sz>(kTileFaces) * r4_sz;
+        const bool out_al16 = is_al(v.b1_logits_out, 15U);
+        const Sz b1_row_base = static_cast<Sz>(b) * static_cast<Sz>(kTileFaces);
+        for (int t = warp; t < kTileFaces; t += (kTailThreads / 32)) {
+            const float4 tv =
+                (lane < r4) ? ld_global_cs_f4(t4 + static_cast<Sz>(t) * r4_sz + lane) : f4_zero();
+            const float d0 = warp_sum_f32(dot4_f32(tv, bs0));
+            const float d1 = warp_sum_f32(dot4_f32(tv, bs1));
+            const float d2 = warp_sum_f32(dot4_f32(tv, bs2));
+            const float d3 = warp_sum_f32(dot4_f32(tv, bs3));
+            if (lane == 0) {
+                const float z0 = fmaf(d0, inv_sqrt_r, bb0);
+                const float z1 = fmaf(d1, inv_sqrt_r, bb1);
+                const float z2 = fmaf(d2, inv_sqrt_r, bb2);
+                const float z3 = fmaf(d3, inv_sqrt_r, bb3);
+                const Sz o_t = b1_row_base + static_cast<Sz>(t);
+                if (out_al16) {
+                    reinterpret_cast<float4*>(v.b1_logits_out)[o_t] = make_float4(z0, z1, z2, z3);
+                } else {
+                    float* dst = v.b1_logits_out + (o_t << 2U);
+                    dst[0] = z0;
+                    dst[1] = z1;
+                    dst[2] = z2;
+                    dst[3] = z3;
+                }
+            }
+        }
+    }
+
+    if (do_b2b) {
+        const float4 os0 = s_b2b_seat[0][lane];
+        const float4 os1 = s_b2b_seat[1][lane];
+        const float4 os2 = s_b2b_seat[2][lane];
+        const float b2b_b = s_b2b_bias;
+        const auto* t4 = reinterpret_cast<const float4*>(v.b2b_tile) +
+            static_cast<Sz>(b) * static_cast<Sz>(kTileFaces) * r4_sz;
+        const Sz b2b_base =
+            static_cast<Sz>(b) * static_cast<Sz>(kBeliefOpps) * static_cast<Sz>(kTileFaces);
+        for (int t = warp; t < kTileFaces; t += (kTailThreads / 32)) {
+            const float4 tv =
+                (lane < r4) ? ld_global_cs_f4(t4 + static_cast<Sz>(t) * r4_sz + lane) : f4_zero();
+            const float d0 = warp_sum_f32(dot4_f32(tv, os0));
+            const float d1 = warp_sum_f32(dot4_f32(tv, os1));
+            const float d2 = warp_sum_f32(dot4_f32(tv, os2));
+            if (lane == 0) {
+                const Sz t_sz = static_cast<Sz>(t);
+                v.b2b_logits_out[b2b_base + 0U * static_cast<Sz>(kTileFaces) + t_sz] =
+                    fmaf(d0, inv_sqrt_r, b2b_b);
+                v.b2b_logits_out[b2b_base + 1U * static_cast<Sz>(kTileFaces) + t_sz] =
+                    fmaf(d1, inv_sqrt_r, b2b_b);
+                v.b2b_logits_out[b2b_base + 2U * static_cast<Sz>(kTileFaces) + t_sz] =
+                    fmaf(d2, inv_sqrt_r, b2b_b);
+            }
+        }
+    }
+}
+
+// 16. Hopper vectorized scorer dot+softcap backward (width <= 512, multiple of 4):
+// 128 threads/CTA (each owns 1 float4 = 4 cols, covering W=512 in 1 pass), persistent 1-wave grid
+// (sm*8) with balanced <=1-row-imbalance contiguous slices, warp-0 computes 32 tanhf() per batch
+// in parallel (512x fewer tanhf calls), w3 cached in regs, and red.global.v4.f32.add for dw3.
+__global__ __launch_bounds__(kSliceThreads, 8) void v71_scorer_dot_softcap_bwd_h100_kernel(
+    SoftCapConfig cfg,
+    SoftCapBwdViews v
+) {
+    __shared__ float s_dz_rstd[kScBwdBatch];
+    __shared__ float s_z_rstd_iw[kScBwdBatch];
+
+    const int eff_cap = (cfg.cand_cap >= cfg.total_cands) ? cfg.cand_cap : cfg.total_cands;
+    const int bid = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+    const int q = eff_cap / n_ctas;
+    const int rem = eff_cap - q * n_ctas;
+    const int row_beg = bid * q + ((bid < rem) ? bid : rem);
+    const int row_end = row_beg + q + ((bid < rem) ? 1 : 0);
+    if (row_beg >= row_end) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w4 = cfg.width >> 2;
+    const Sz w4_sz = static_cast<Sz>(w4);
+    const bool act = (tid < w4);
+    const float inv_w = 1.0F / static_cast<float>(cfg.width);
+    const bool use_cap = (cfg.softcap > 0.0F);
+    const float inv_cap = use_cap ? (1.0F / cfg.softcap) : 0.0F;
+
+    const float4 wv =
+        (act && v.w3 != nullptr) ? __ldg(reinterpret_cast<const float4*>(v.w3) + tid) : f4_zero();
+    const auto* h1_4 = (v.h1 != nullptr) ? reinterpret_cast<const float4*>(v.h1) : nullptr;
+    auto* dh1_4 = (v.dh1_out != nullptr) ? reinterpret_cast<float4*>(v.dh1_out) : nullptr;
+    float4 acc_dw3 = f4_zero();
+
+    for (int r0 = row_beg; r0 < row_end; r0 += kScBwdBatch) {
+        const int n_batch = (row_end - r0 < kScBwdBatch) ? (row_end - r0) : kScBwdBatch;
+        const int n_valid = (r0 < cfg.total_cands)
+            ? ((cfg.total_cands - r0 < n_batch) ? (cfg.total_cands - r0) : n_batch)
+            : 0;
+        if (n_valid > 0) {
+            if (tid < n_valid) {
+                const int r = r0 + tid;
+                const float z = v.z_raw[r];
+                const float rstd = v.h1_rstd[r];
+                const float th = use_cap ? tanhf(z * inv_cap) : 0.0F;
+                const float dz = use_cap ? (v.d_logits[r] * (1.0F - th * th)) : v.d_logits[r];
+                s_dz_rstd[tid] = dz * rstd;
+                s_z_rstd_iw[tid] = z * rstd * inv_w;
+            }
+            __syncthreads();
+            if (act) {
+                for (int k = 0; k < n_valid; ++k) {
+                    const float a = s_dz_rstd[k];
+                    const float b = s_z_rstd_iw[k];
+                    const Sz off4 = static_cast<Sz>(r0 + k) * w4_sz + static_cast<Sz>(tid);
+                    const float4 hv = ld_global_cs_f4(h1_4 + off4);
+                    if (dh1_4 != nullptr) {
+                        dh1_4[off4] = f4_scale(f4_fma_s(-b, hv, wv), a);
+                    }
+                    acc_dw3 = f4_fma_s(a, hv, acc_dw3);
+                }
+            }
+            if (r0 + kScBwdBatch < row_end) {
+                __syncthreads();
+            }
+        }
+        if (dh1_4 != nullptr && act) {
+            const float4 zero4 = f4_zero();
+            for (int k = n_valid; k < n_batch; ++k) {
+                dh1_4[static_cast<Sz>(r0 + k) * w4_sz + static_cast<Sz>(tid)] = zero4;
+            }
+        }
+    }
+
+    if (v.dw3_out != nullptr && act) {
+        float* dst = v.dw3_out + (static_cast<Sz>(tid) << 2U);
+        if (is_al(v.dw3_out, 15U)) {
+            red_v4_nz(dst, acc_dw3);
+        } else {
+            if (acc_dw3.x != 0.0F) {
+                atomicAdd(dst + 0, acc_dw3.x);
+            }
+            if (acc_dw3.y != 0.0F) {
+                atomicAdd(dst + 1, acc_dw3.y);
+            }
+            if (acc_dw3.z != 0.0F) {
+                atomicAdd(dst + 2, acc_dw3.z);
+            }
+            if (acc_dw3.w != 0.0F) {
+                atomicAdd(dst + 3, acc_dw3.w);
+            }
+        }
+    }
+}
+
+// 17. Hopper fused stem roles add + post-norm RMSNorm forward (width <= 512, multiple of 4):
+// Eliminates 81.8 MB intermediate RMW + 1 launch by updating stem_pre += roles[t] and emitting
+// stem_rstd + v_bank0_bf16 in a single 4-warp-per-CTA pass.
+__global__ __launch_bounds__(kSliceThreads, 8) void v71_stem_roles_rmsnorm_fwd_h100_kernel(
+    StemRolesNormH100Views v
+) {
+    alignas(16) __shared__ float4 s_g[kW512 / 4];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int w4 = v.width >> 2;
+    const Sz w4_sz = static_cast<Sz>(w4);
+    if (v.norm_gamma != nullptr) {
+        s_g[tid] = (tid < w4) ? __ldg(reinterpret_cast<const float4*>(v.norm_gamma) + tid)
+                              : make_float4(1.0F, 1.0F, 1.0F, 1.0F);
+        __syncthreads();
+    }
+
+    const int total_rows = v.batch * v.seq_len;
+    const int row0 = static_cast<int>(blockIdx.x) * kRmsFwdWarps + warp;
+    const int r_str = static_cast<int>(gridDim.x) * kRmsFwdWarps;
+    const float inv_w = 1.0F / static_cast<float>(v.width);
+    const auto* roles4 = reinterpret_cast<const float4*>(v.roles);
+    const bool has_g = (v.norm_gamma != nullptr);
+
+    int t = (v.seq_len > 0) ? (row0 % v.seq_len) : 0;
+    const int t_step = (v.seq_len > 0) ? (r_str % v.seq_len) : 0;
+
+    for (int row = row0; row < total_rows; row += r_str) {
+        const Sz r_off4 = static_cast<Sz>(row) * w4_sz;
+        const Sz t_off4 = static_cast<Sz>(t) * w4_sz;
+        auto* stem4 = reinterpret_cast<float4*>(v.stem_pre) + r_off4;
+        const auto* r4_row = roles4 + t_off4;
+        auto* out2 = reinterpret_cast<uint2*>(v.v_bank0_bf16) + r_off4;
+        float4 x[4];
+        float sq = 0.0F;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            if (i4 < w4) {
+                const float4 xv = f4_add(stem4[i4], __ldg(r4_row + i4));
+                x[k] = xv;
+                stem4[i4] = xv;
+                sq += dot4_f32(xv, xv);
+            } else {
+                x[k] = f4_zero();
+            }
+        }
+        const float rs = rsqrtf(warp_sum_f32(sq) * inv_w + v.rms_eps);
+        if (lane == 0 && v.stem_rstd != nullptr) {
+            v.stem_rstd[row] = rs;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            if (i4 < w4) {
+                const float4 y = has_g ? f4_scale(f4_mul(x[k], s_g[i4]), rs) : f4_scale(x[k], rs);
+                out2[i4] = make_uint2(f2u(y.x, y.y), f2u(y.z, y.w));
+            }
+        }
+        t += t_step;
+        if (t >= v.seq_len) {
+            t -= v.seq_len;
+        }
+    }
+}
+
+// 18. Hopper fused scorer residual add + RMSNorm forward (width <= 512, multiple of 4):
+// Fuses add_inplace_f32(desc_out, edit_act) + score_n0 RMSNorm into one pass.
+__global__ __launch_bounds__(kSliceThreads, 8) void v71_scorer_add_rmsnorm_fwd_h100_kernel(
+    ScorerAddNormH100Views v
+) {
+    alignas(16) __shared__ float4 s_g[kW512 / 4];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int w4 = v.width >> 2;
+    const Sz w4_sz = static_cast<Sz>(w4);
+    const bool has_g = (v.norm_gamma != nullptr);
+    if (has_g) {
+        s_g[tid] = (tid < w4) ? __ldg(reinterpret_cast<const float4*>(v.norm_gamma) + tid)
+                              : make_float4(1.0F, 1.0F, 1.0F, 1.0F);
+        __syncthreads();
+    }
+
+    const int row0 = static_cast<int>(blockIdx.x) * kRmsFwdWarps + warp;
+    const int r_str = static_cast<int>(gridDim.x) * kRmsFwdWarps;
+    const float inv_w = 1.0F / static_cast<float>(v.width);
+
+    for (int row = row0; row < v.rows; row += r_str) {
+        const Sz r_off4 = static_cast<Sz>(row) * w4_sz;
+        auto* dst4 = reinterpret_cast<float4*>(v.dst_in_out) + r_off4;
+        const auto* add4 = reinterpret_cast<const float4*>(v.add_in) + r_off4;
+        auto* yf4 =
+            (v.y_f32_out != nullptr) ? (reinterpret_cast<float4*>(v.y_f32_out) + r_off4) : nullptr;
+        auto* yb2 =
+            (v.y_bf16_out != nullptr) ? (reinterpret_cast<uint2*>(v.y_bf16_out) + r_off4) : nullptr;
+        float4 x[4];
+        float sq = 0.0F;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            if (i4 < w4) {
+                const float4 xv = f4_add(dst4[i4], ld_global_cs_f4(add4 + i4));
+                x[k] = xv;
+                dst4[i4] = xv;
+                sq += dot4_f32(xv, xv);
+            } else {
+                x[k] = f4_zero();
+            }
+        }
+        const float rs = rsqrtf(warp_sum_f32(sq) * inv_w + v.rms_eps);
+        if (lane == 0 && v.rstd_out != nullptr) {
+            v.rstd_out[row] = rs;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            if (i4 < w4) {
+                const float4 y = has_g ? f4_scale(f4_mul(x[k], s_g[i4]), rs) : f4_scale(x[k], rs);
+                if (yf4 != nullptr) {
+                    yf4[i4] = y;
+                }
+                if (yb2 != nullptr) {
+                    yb2[i4] = make_uint2(f2u(y.x, y.y), f2u(y.z, y.w));
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool try_launch_v71_qk_rmsnorm_fwd_bf16_h100(
@@ -1126,6 +1497,89 @@ bool try_launch_v71_critic_compact_gather_dval4_h100(
         crit_cap,
         batch
     );
+    return true;
+}
+
+bool try_launch_v71_belief_bilinear_fwd_h100(
+    const BeliefV71Config& cfg,
+    const BeliefV71FwdViews& v,
+    cudaStream_t stream
+) {
+    const bool has_b1 =
+        (v.b1_tile != nullptr && v.b1_seat != nullptr && v.b1_logits_out != nullptr);
+    const bool has_b2b =
+        (v.b2b_tile != nullptr && v.b2b_seat != nullptr && v.b2b_logits_out != nullptr);
+    const bool b1_ok = !has_b1 || (is_al(v.b1_tile, 15U) && is_al(v.b1_seat, 15U));
+    const bool b2b_ok = !has_b2b || (is_al(v.b2b_tile, 15U) && is_al(v.b2b_seat, 15U));
+    const bool ok = (cfg.batch > 0) && (cfg.rank > 0) && (cfg.rank <= kBeliefMaxRank) &&
+        ((cfg.rank & 3) == 0) && (has_b1 || has_b2b) && b1_ok && b2b_ok;
+    if (!ok) {
+        return false;
+    }
+    v71_belief_bilinear_fwd_h100_kernel<<<
+        static_cast<unsigned int>(cfg.batch),
+        kTailThreads,
+        0U,
+        stream>>>(cfg, v);
+    return true;
+}
+
+bool try_launch_v71_scorer_dot_softcap_bwd_h100(
+    const SoftCapConfig& cfg,
+    const SoftCapBwdViews& v,
+    cudaStream_t stream
+) {
+    const int eff_cap = (cfg.cand_cap >= cfg.total_cands) ? cfg.cand_cap : cfg.total_cands;
+    const bool active_ok = (cfg.total_cands <= 0) ||
+        (v.w3 != nullptr && v.h1 != nullptr && v.h1_rstd != nullptr && v.z_raw != nullptr &&
+         v.d_logits != nullptr);
+    const bool ok = (eff_cap > 0) && (cfg.width > 0) && (cfg.width <= kW512) &&
+        ((cfg.width & 3) == 0) && active_ok && is_al(v.h1, 15U) && is_al(v.w3, 15U) &&
+        is_al(v.dh1_out, 15U);
+    if (!ok) {
+        return false;
+    }
+    const int cap = std::max(1, query_cur_sm_count() * 8);
+    const unsigned int grid = static_cast<unsigned int>(std::min(eff_cap, cap));
+    v71_scorer_dot_softcap_bwd_h100_kernel<<<grid, kSliceThreads, 0U, stream>>>(cfg, v);
+    return true;
+}
+
+bool try_launch_v71_stem_roles_rmsnorm_fwd_h100(
+    const StemRolesNormH100Views& v,
+    cudaStream_t stream
+) {
+    const bool ok = (v.batch > 0) && (v.seq_len > 0) && (v.width > 0) && (v.width <= kW512) &&
+        ((v.width & 3) == 0) && (v.stem_pre != nullptr) && (v.roles != nullptr) &&
+        (v.v_bank0_bf16 != nullptr) && is_al(v.stem_pre, 15U) && is_al(v.roles, 15U) &&
+        is_al(v.norm_gamma, 15U) && is_al(v.v_bank0_bf16, 7U);
+    if (!ok) {
+        return false;
+    }
+    const int total_rows = v.batch * v.seq_len;
+    const int rb = (total_rows + kRmsFwdWarps - 1) / kRmsFwdWarps;
+    const int cap = std::max(1, query_cur_sm_count() * 8);
+    const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
+    v71_stem_roles_rmsnorm_fwd_h100_kernel<<<grid, kSliceThreads, 0U, stream>>>(v);
+    return true;
+}
+
+bool try_launch_v71_scorer_add_rmsnorm_fwd_h100(
+    const ScorerAddNormH100Views& v,
+    cudaStream_t stream
+) {
+    const bool ok = (v.rows > 0) && (v.width > 0) && (v.width <= kW512) && ((v.width & 3) == 0) &&
+        (v.dst_in_out != nullptr) && (v.add_in != nullptr) &&
+        ((v.y_f32_out != nullptr) || (v.y_bf16_out != nullptr)) && is_al(v.dst_in_out, 15U) &&
+        is_al(v.add_in, 15U) && is_al(v.norm_gamma, 15U) && is_al(v.y_f32_out, 15U) &&
+        is_al(v.y_bf16_out, 7U);
+    if (!ok) {
+        return false;
+    }
+    const int rb = (v.rows + kRmsFwdWarps - 1) / kRmsFwdWarps;
+    const int cap = std::max(1, query_cur_sm_count() * 8);
+    const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
+    v71_scorer_add_rmsnorm_fwd_h100_kernel<<<grid, kSliceThreads, 0U, stream>>>(v);
     return true;
 }
 

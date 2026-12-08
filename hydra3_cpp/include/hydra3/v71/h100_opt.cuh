@@ -54,6 +54,7 @@ struct AttnG1FusedQkBwdViews {
     __nv_bfloat16* dqgkv_bf16_out = nullptr;  // [BT, 4W] (writes dQ, dG, dK, dV)
     float* dq_gamma_out = nullptr;  // [H, 64] FP32
     float* dk_gamma_out = nullptr;  // [H, 64] FP32
+    std::uint32_t* work_ctr = nullptr;  // Wave H6 optional [2*H] self-resetting dynamic work ctr
 };
 
 [[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_h100(
@@ -319,23 +320,74 @@ struct CriticCompactScatterViews {
     cudaStream_t stream
 );
 
+// ============================================================================
+// Wave H6 Hopper Head/Tail Fast-Path Kernels (Belief, SoftCap, Stem/Scorer Fusion)
+// ============================================================================
+struct StemRolesNormH100Views {
+    float* stem_pre = nullptr;  // [B*T, W] updated in-place: stem_pre += roles[t]
+    const float* roles = nullptr;  // [T, W]
+    const float* norm_gamma = nullptr;  // [W]
+    __nv_bfloat16* v_bank0_bf16 = nullptr;  // [B*T, W] output of post-norm
+    float* stem_rstd = nullptr;  // [B*T]
+    int batch = 0;
+    int seq_len = 39;
+    int width = 512;
+    float rms_eps = 1.0e-6F;
+};
+
+struct ScorerAddNormH100Views {
+    float* dst_in_out = nullptr;  // [rows, W]: dst_in_out += add_in
+    const float* add_in = nullptr;  // [rows, W]
+    const float* norm_gamma = nullptr;  // [W]
+    float* y_f32_out = nullptr;  // optional [rows, W]
+    __nv_bfloat16* y_bf16_out = nullptr;  // optional [rows, W]
+    float* rstd_out = nullptr;  // [rows]
+    int rows = 0;
+    int width = 512;
+    float rms_eps = 1.0e-6F;
+};
+
+[[nodiscard]] bool try_launch_v71_belief_bilinear_fwd_h100(
+    const BeliefV71Config& cfg,
+    const BeliefV71FwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_scorer_dot_softcap_bwd_h100(
+    const SoftCapConfig& cfg,
+    const SoftCapBwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_stem_roles_rmsnorm_fwd_h100(
+    const StemRolesNormH100Views& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_scorer_add_rmsnorm_fwd_h100(
+    const ScorerAddNormH100Views& v,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::v71::kernels
 
 namespace hydra3::v71 {
 
 // ============================================================================
-// Hopper Split-Stage CUDA Graph Runner (5-Bucket Overlapped DDP + Tight Buckets)
+// Hopper Split-Stage CUDA Graph Runner (Tail-Weighted 7-Bucket Overlapped DDP)
 // ============================================================================
+inline constexpr std::size_t kMaxDdpSplitStages = 7U;
+
 struct V71DdpBucketSpan {
     std::size_t off_elems = 0U;
     std::size_t numel = 0U;
 };
 
 struct V71DdpStagePlan {
-    int num_stages = 0;  // 5 for depth=8; 3 for depth=2; 2 for depth=1
-    std::array<V71EncBwdRange, 4> enc_ranges{};  // stages 1 .. num_stages-1
-    std::array<std::array<V71DdpBucketSpan, 2>, 5> buckets{};
-    std::array<int, 5> bucket_spans{};  // 1 for stages 0..n-2, 2 for final stage (4a + 4b)
+    int num_stages = 0;  // 7 for depth=8; 3 for depth=2; 2 for depth=1
+    std::array<V71EncBwdRange, kMaxDdpSplitStages - 1U> enc_ranges{};  // stages 1 .. num_stages-1
+    std::array<std::array<V71DdpBucketSpan, 2>, kMaxDdpSplitStages> buckets{};
+    std::array<int, kMaxDdpSplitStages> bucket_spans{};  // 1 for 0..n-2, 2 for final stage
 };
 
 [[nodiscard]] V71DdpStagePlan make_v71_ddp_stage_plan(const V71PolicyParams& params);

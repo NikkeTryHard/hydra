@@ -1163,6 +1163,11 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_add_roles_f32_h100_kernel
         v71_critic_compact_gather_h100_kernel
         v71_critic_compact_scatter_h100_kernel
+        v71_gelu_erff_bwd_f32_h100_kernel
+        v71_belief_bilinear_fwd_h100_kernel
+        v71_scorer_dot_softcap_bwd_h100_kernel
+        v71_stem_roles_rmsnorm_fwd_h100_kernel
+        v71_scorer_add_rmsnorm_fwd_h100_kernel
 )
 set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")
 

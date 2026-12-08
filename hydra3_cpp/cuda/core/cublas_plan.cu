@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -64,10 +65,17 @@ struct CublasProbeInput {
 [[nodiscard]] int cublas_query_heuristics(
     const CublasProbeInput& in,
     std::size_t max_ws,
-    bool force_no_red,
+    std::uint32_t red_mask,
     int max_cand,
     cublasLtMatmulHeuristicResult_t* results
 );
+[[nodiscard]] int cublas_append_unique_heuristics(
+    cublasLtMatmulHeuristicResult_t* dst,
+    int dst_count,
+    int dst_cap,
+    const cublasLtMatmulHeuristicResult_t* src,
+    int src_count
+) noexcept;
 [[nodiscard]] bool cublas_pick_fast_candidate(
     const CublasProbeInput& in,
     const cublasLtMatmulHeuristicResult_t* results,
@@ -248,12 +256,19 @@ template <typename T>
         CUBLAS_STATUS_SUCCESS;
 }
 
+constexpr std::uint32_t kRedNone = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+constexpr std::uint32_t kRedInplace = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE);
 constexpr std::uint32_t kRedComputeType =
     static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
-constexpr std::uint32_t kRedInplace = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE);
+constexpr std::uint32_t kRedMaskAll = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_MASK);
+
+[[nodiscard]] bool is_tall_k_dw(const GemmKey& key, const DeviceProfile& prof) noexcept {
+    return key.trans_a && !key.trans_b && key.k >= prof.cublas_splitk_min_k && key.m <= 2048 &&
+        key.n <= 2048;
+}
 
 [[nodiscard]] std::uint32_t get_algo_reduction_scheme(const cublasLtMatmulAlgo_t& algo) noexcept {
-    std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+    std::uint32_t red = kRedNone;
     (void)get_algo_cfg(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, red);
     return red;
 }
@@ -296,7 +311,7 @@ constexpr float kProbeTimedReps = 8.0F;
 
 [[nodiscard]] float h100_splitk_ws_penalty_gbps() noexcept {
     static const float kGbps = []() noexcept -> float {
-        constexpr float kDefaultGbps = 1500.0F;
+        constexpr float kDefaultGbps = 600.0F;
         float parsed = 0.0F;
         if (!parse_env_number("HYDRA3_H100_SPLITK_WS_PENALTY_GBPS", parsed) ||
             !std::isfinite(parsed)) {
@@ -316,11 +331,15 @@ struct ProbeSweepState {
     int found = 0;
     int best_idx = -1;
     bool reject_streamk = false;
+    bool enforce_cap = true;
     float best_score_ms = std::numeric_limits<float>::infinity();
     cublasLtMatmulAlgo_t best_algo{};
     std::size_t best_ws = 0U;
 
     [[nodiscard]] std::size_t ws_limit(std::uint32_t scheme) const noexcept {
+        if (!enforce_cap) {
+            return in.max_ws;
+        }
         const std::size_t cap = (scheme == kRedComputeType) ? splitk_compute_type_ws_cap(prof) : 0U;
         return (cap > 0U) ? std::min(in.max_ws, cap) : in.max_ws;
     }
@@ -427,6 +446,25 @@ void sweep_splitk(ProbeSweepState& st) {
         if (try_inplace) {
             (void)get_algo_cap(base.algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK, rmask);
         }
+        if (prof.is_h100) {
+            // REDUCTION_SCHEME_NONE is 0 (not a bit in ALGO_CAP_REDUCTION_SCHEME_MASK);
+            // probe sk=1 with NONE via cublasLtMatmulAlgoCheck for split-K bases.
+            std::int32_t base_sk = 1;
+            (void)get_algo_cfg(base.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, base_sk);
+            if (base_sk > 1 || get_algo_reduction_scheme(base.algo) != kRedNone) {
+                cublasLtMatmulAlgo_t cand = base.algo;
+                cublasLtMatmulHeuristicResult_t chk{};
+                const std::size_t ws_lim = st.ws_limit(kRedNone);
+                if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, std::int32_t{1}) &&
+                    set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, kRedNone) &&
+                    detail::cublas_algo_allowed(cand, st.in.allow_inplace) &&
+                    st.check_algo(cand, chk) && chk.workspaceSize <= ws_lim &&
+                    !(st.reject_streamk &&
+                      detail::cublas_algo_is_streamk(cand, chk.workspaceSize))) {
+                    (void)st.try_score(cand, chk.workspaceSize, kRedNone);
+                }
+            }
+        }
         const int n_sch = (try_inplace && ((rmask & kRedInplace) != 0U)) ? 2 : 1;
         for (const std::int32_t sk : grid) {
             for (int ri = 0; ri < n_sch; ++ri) {
@@ -458,7 +496,13 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
         static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x2x1),
         static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1),
         static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x4x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x2x1),
     };
+    // Probe clusters on the post-splitK winner first, then unique top heuristic bases.
+    cublasLtMatmulAlgo_t bases[6]{};
+    int n_bases = 0;
+    bases[n_bases++] = st.best_algo;
     int idx_list[5]{};
     const int n_sweep = st.build_sweep_indices(4, idx_list);
     for (int si = 0; si < n_sweep; ++si) {
@@ -466,15 +510,28 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
         if (!st.allowed(base, st.in.max_ws)) {
             continue;
         }
+        bool dup = false;
+        for (int bi = 0; bi < n_bases; ++bi) {
+            if (std::memcmp(&base.algo, &bases[bi], sizeof(cublasLtMatmulAlgo_t)) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && n_bases < 6) {
+            bases[n_bases++] = base.algo;
+        }
+    }
+    for (int bi = 0; bi < n_bases; ++bi) {
+        const cublasLtMatmulAlgo_t& base_algo = bases[bi];
         std::uint16_t orig_cluster = 0U;
-        (void)get_algo_cfg(base.algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, orig_cluster);
-        const std::uint32_t base_red = get_algo_reduction_scheme(base.algo);
+        (void)get_algo_cfg(base_algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, orig_cluster);
+        const std::uint32_t base_red = get_algo_reduction_scheme(base_algo);
         const std::size_t ws_lim = st.ws_limit(base_red);
         for (const std::uint16_t cs : kClusters) {
             if (cs == orig_cluster) {
                 continue;
             }
-            cublasLtMatmulAlgo_t cand = base.algo;
+            cublasLtMatmulAlgo_t cand = base_algo;
             cublasLtMatmulHeuristicResult_t chk{};
             if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cs) ||
                 !st.check_algo(cand, chk) || chk.workspaceSize > ws_lim ||
@@ -489,6 +546,31 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
 #endif
 }
 
+void probe_hopper_cta_swizzle(ProbeSweepState& st) {
+    if (!st.prof.is_h100 || st.best_idx < 0) {
+        return;
+    }
+    std::uint32_t swiz_sup = 0U;
+    if (!get_algo_cap(st.best_algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, swiz_sup) ||
+        swiz_sup == 0U) {
+        return;
+    }
+    std::uint32_t orig_swiz = 0U;
+    (void)get_algo_cfg(st.best_algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, orig_swiz);
+    const std::uint32_t flipped_swiz = (orig_swiz == 0U) ? 1U : 0U;
+    cublasLtMatmulAlgo_t cand = st.best_algo;
+    cublasLtMatmulHeuristicResult_t chk{};
+    const std::uint32_t scheme = get_algo_reduction_scheme(cand);
+    const std::size_t ws_lim = st.ws_limit(scheme);
+    if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, flipped_swiz) ||
+        !detail::cublas_algo_allowed(cand, st.in.allow_inplace) || !st.check_algo(cand, chk) ||
+        chk.workspaceSize > ws_lim ||
+        (st.reject_streamk && detail::cublas_algo_is_streamk(cand, chk.workspaceSize))) {
+        return;
+    }
+    (void)st.try_score(cand, chk.workspaceSize, scheme);
+}
+
 [[nodiscard]] bool select_candidate(
     const detail::CublasProbeInput& in,
     const cublasLtMatmulHeuristicResult_t* results,
@@ -498,8 +580,7 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
     std::size_t& out_ws
 ) {
     const DeviceProfile& prof = query_device_profile();
-    const bool tall_k_dw = in.key->trans_a && !in.key->trans_b &&
-        in.key->k >= prof.cublas_splitk_min_k && in.key->m <= 2048 && in.key->n <= 2048;
+    const bool tall_k_dw = is_tall_k_dw(*in.key, prof);
     // In deterministic mode (allow_inplace == false), forward and dX GEMMs pick the
     // first valid deterministic heuristic so separate Runner and Trainer contexts
     // always choose identical algorithms (ep0_init_kl == 0.0), while tall-K dW GEMMs
@@ -527,18 +608,20 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
     cuda_check(cudaEventCreate(&ev0), "probe event create 0");
     cuda_check(cudaEventCreate(&ev1), "probe event create 1");
     ProbeSweepState st{in, prof, ev0, ev1, results, found, -1, reject_streamk};
-    bool enforce_h100_cap = false;
     if (prof.is_h100 && splitk_compute_type_ws_cap(prof) > 0U) {
+        bool any_under_cap = false;
         for (int i = 0; i < found; ++i) {
             if (st.allowed(results[i], st.ws_limit(get_algo_reduction_scheme(results[i].algo)))) {
-                enforce_h100_cap = true;
+                any_under_cap = true;
                 break;
             }
         }
+        st.enforce_cap = any_under_cap;
     }
     for (int i = 0; i < found; ++i) {
-        const std::uint32_t red = prof.is_h100 ? get_algo_reduction_scheme(results[i].algo) : 0U;
-        const std::size_t ws_lim = enforce_h100_cap ? st.ws_limit(red) : in.max_ws;
+        const std::uint32_t red =
+            prof.is_h100 ? get_algo_reduction_scheme(results[i].algo) : kRedNone;
+        const std::size_t ws_lim = st.ws_limit(red);
         if (st.allowed(results[i], ws_lim) &&
             st.try_score(results[i].algo, results[i].workspaceSize, red)) {
             st.best_idx = i;
@@ -547,11 +630,53 @@ void sweep_hopper_clusters(ProbeSweepState& st) {
     if (st.best_idx < 0) {
         return false;
     }
-    sweep_hopper_clusters(st);
     sweep_splitk(st);
+    sweep_hopper_clusters(st);
+    probe_hopper_cta_swizzle(st);
     out_algo = st.best_algo;
     out_ws = st.best_ws;
     return true;
+}
+
+[[nodiscard]] int query_plan_heuristics(
+    const detail::CublasProbeInput& probe_in,
+    cudaDataType_t out_dt,
+    cublasLtMatmulHeuristicResult_t* results,
+    int max_results
+) {
+    const DeviceProfile& prof = query_device_profile();
+    if (!prof.is_h100 || probe_in.fast_probe || !is_tall_k_dw(*probe_in.key, prof)) {
+        const int max_cand = probe_in.fast_probe ? 8 : 64;
+        return detail::cublas_query_heuristics(
+            probe_in,
+            probe_in.max_ws,
+            kRedMaskAll,
+            std::min(max_cand, max_results),
+            results
+        );
+    }
+    // Query A: default reduction mask (0x7) discovers COMPUTE_TYPE split-K & Stream-K.
+    int found = detail::cublas_query_heuristics(
+        probe_in,
+        probe_in.max_ws,
+        kRedMaskAll,
+        std::min(64, max_results),
+        results
+    );
+    // Query B: zero-workspace NONE discovers fine-tile single-pass (_badd_/_bz_) kernels.
+    cublasLtMatmulHeuristicResult_t extra_b[32]{};
+    const int found_b = detail::cublas_query_heuristics(probe_in, 0U, kRedNone, 32, extra_b);
+    found = detail::cublas_append_unique_heuristics(results, found, max_results, extra_b, found_b);
+    // Query C: explicit INPLACE discovery for FP32-output dW when in-place reduction is allowed.
+    if (probe_in.allow_inplace && prof.cublas_probe_inplace_dw && out_dt == CUDA_R_32F) {
+        cublasLtMatmulHeuristicResult_t extra_c[16]{};
+        const std::size_t inplace_ws = std::min(probe_in.max_ws, std::size_t{4U} * 1024U * 1024U);
+        const int found_c =
+            detail::cublas_query_heuristics(probe_in, inplace_ws, kRedInplace, 16, extra_c);
+        found =
+            detail::cublas_append_unique_heuristics(results, found, max_results, extra_c, found_c);
+    }
+    return found;
 }
 
 [[nodiscard]] std::string gemm_shape_str(const GemmKey& key) {
@@ -724,14 +849,14 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         fast_probe,
         stream,
     };
-    const int max_cand = fast_probe ? 8 : 64;
-    cublasLtMatmulHeuristicResult_t results[64]{};
-    int found =
-        detail::cublas_query_heuristics(probe_in, workspace_bytes, false, max_cand, results);
+    constexpr int kMaxHeuristics = 112;
+    cublasLtMatmulHeuristicResult_t results[kMaxHeuristics]{};
+    int found = query_plan_heuristics(probe_in, out_dt, results, kMaxHeuristics);
     bool picked = (found > 0) &&
         select_candidate(probe_in, results, found, !allow_inplace, out.algo, out.workspace_bytes);
     if (!picked && !allow_inplace) {
-        found = detail::cublas_query_heuristics(probe_in, 0U, true, max_cand, results);
+        const int fallback_cand = fast_probe ? 8 : 64;
+        found = detail::cublas_query_heuristics(probe_in, 0U, kRedNone, fallback_cand, results);
         picked = (found > 0) &&
             select_candidate(probe_in, results, found, false, out.algo, out.workspace_bytes);
     }

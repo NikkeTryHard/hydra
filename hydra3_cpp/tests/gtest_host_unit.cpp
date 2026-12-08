@@ -891,13 +891,13 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_FALSE(h100.forced_g4_env);
     EXPECT_EQ(h100.sm_grid(6U), 684U);
     EXPECT_EQ(h100.cublas_ws_bytes, 128U * kM);
-    EXPECT_EQ(h100.cublas_splitk_max_ws, 8U * kM);
+    EXPECT_EQ(h100.cublas_splitk_max_ws, 16U * kM);
     EXPECT_FALSE(h100.cublas_use_g4_splitk_grid);
     EXPECT_TRUE(h100.cublas_use_h100_splitk_grid);
     EXPECT_TRUE(h100.cublas_probe_hopper_clusters);
     EXPECT_TRUE(h100.cublas_probe_inplace_dw);
-    EXPECT_EQ(h100.h100_enc_strip_batch, 128);
-    EXPECT_TRUE(h100.enable_w512_attnres_l2_persist);
+    EXPECT_EQ(h100.h100_enc_strip_batch, 0);
+    EXPECT_FALSE(h100.enable_w512_attnres_l2_persist);
     EXPECT_EQ(h100.anchor_chunk_b, 2048);
 
     const auto forced =

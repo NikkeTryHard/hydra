@@ -22,7 +22,7 @@ namespace hydra3::v71 {
 namespace {
 
 constexpr std::size_t kMaxCachedGraphsH100 = 24U;
-constexpr int kMaxSplitStages = 5;
+constexpr int kMaxSplitStages = static_cast<int>(kMaxDdpSplitStages);
 
 __global__ void v71_set_scalar_f32_kernel(float* dst, float val) {
     *dst = val;
@@ -68,7 +68,7 @@ struct GraphKey {
     int crit_batch_cap = 0;
     bool is_split = false;
     int num_stages = 1;
-    std::array<EncRangeKey, 4U> enc_ranges{};
+    std::array<EncRangeKey, kMaxDdpSplitStages - 1U> enc_ranges{};
     bool zero_grad_first = false;
     bool has_belief = false;
     bool detach_critic_enc = false;
@@ -92,9 +92,9 @@ struct GraphKey {
     const bool use_crit = (a.crit_batch_cap > 0) && (a.crit_active_idx != nullptr);
     const int eff_crit_cap = use_crit ? a.crit_batch_cap : 0;
     const void* const eff_crit_idx = use_crit ? a.crit_active_idx : nullptr;
-    std::array<EncRangeKey, 4U> rngs{};
+    std::array<EncRangeKey, kMaxDdpSplitStages - 1U> rngs{};
     if (is_split) {
-        const int n_enc = std::clamp(plan->num_stages - 1, 0, 4);
+        const int n_enc = std::clamp(plan->num_stages - 1, 0, kMaxSplitStages - 1);
         for (int i = 0; i < n_enc; ++i) {
             const auto iu = static_cast<std::size_t>(i);
             const V71EncBwdRange& r = plan->enc_ranges[iu];
@@ -373,7 +373,7 @@ enum class CaptureStatus : std::uint8_t {
     FailedMidwayRecovered = 2,
 };
 
-void destroy_exec_array(std::array<cudaGraphExec_t, 5U>& execs) noexcept {
+void destroy_exec_array(std::array<cudaGraphExec_t, kMaxDdpSplitStages>& execs) noexcept {
     for (cudaGraphExec_t& ex : execs) {
         if (ex != nullptr) {
             (void)cudaGraphExecDestroy(ex);
@@ -389,7 +389,7 @@ void destroy_exec_array(std::array<cudaGraphExec_t, 5U>& execs) noexcept {
     const float* d_label_smoothing,
     const cudaEvent_t* stage_evs,
     cudaStream_t stream,
-    std::array<cudaGraphExec_t, 5U>& out_execs,
+    std::array<cudaGraphExec_t, kMaxDdpSplitStages>& out_execs,
     bool& out_has_enc_grad
 ) {
     out_execs.fill(nullptr);
@@ -471,7 +471,7 @@ void destroy_exec_array(std::array<cudaGraphExec_t, 5U>& execs) noexcept {
 }
 
 void verify_stage_plan_partition(const V71DdpStagePlan& plan, std::size_t total_numel) {
-    std::array<V71DdpBucketSpan, 10U> spans{};
+    std::array<V71DdpBucketSpan, kMaxDdpSplitStages * 2U> spans{};
     std::size_t count = 0U;
     for (int k = 0; k < plan.num_stages; ++k) {
         const auto ku = static_cast<std::size_t>(k);
@@ -548,14 +548,20 @@ V71DdpStagePlan make_v71_ddp_stage_plan(const V71PolicyParams& params) {
     };
 
     if (depth == 8) {
-        const std::size_t off_b5 = off_of(ids.blocks[5U].norm_attn);
+        const std::size_t off_b6 = off_of(ids.blocks[6U].norm_attn);
+        const std::size_t off_b4 = off_of(ids.blocks[4U].norm_attn);
         const std::size_t off_b2 = off_of(ids.blocks[2U].norm_attn);
         const std::size_t off_b1 = off_of(ids.blocks[1U].norm_attn);
-        plan.num_stages = 5;
-        set_stage(1, V71EncBwdRange{7, 5, true, false}, off_b5, off_ar);
-        set_stage(2, V71EncBwdRange{4, 2, false, false}, off_b2, off_b5);
-        set_stage(3, V71EncBwdRange{1, 1, false, false}, off_b1, off_b2);
-        set_final(4, V71EncBwdRange{0, 0, false, true}, off_b1);
+        const std::size_t off_b0 = off_of(ids.blocks[0U].norm_attn);
+        plan.num_stages = 7;
+        set_stage(1, V71EncBwdRange{7, 6, true, false}, off_b6, off_ar);
+        set_stage(2, V71EncBwdRange{5, 4, false, false}, off_b4, off_b6);
+        set_stage(3, V71EncBwdRange{3, 2, false, false}, off_b2, off_b4);
+        set_stage(4, V71EncBwdRange{1, 1, false, false}, off_b1, off_b2);
+        set_stage(5, V71EncBwdRange{0, 0, false, false}, off_b0, off_b1);
+        // block_hi = 0, block_lo = 1 skips the block loop (block_hi < 0 maps to depth - 1)
+        // and runs only the Stem + AttnRes/final_norm tail bucket (251.9 KB).
+        set_final(6, V71EncBwdRange{0, 1, false, true}, off_b0);
     } else if (depth >= 2) {
         const std::size_t off_b1 = off_of(ids.blocks[1U].norm_attn);
         plan.num_stages = 3;
@@ -573,7 +579,7 @@ V71DdpStagePlan make_v71_ddp_stage_plan(const V71PolicyParams& params) {
 struct V71BcGraphRunnerH100::Impl {
     struct Entry {
         GraphKey key{};
-        std::array<cudaGraphExec_t, 5U> execs{};
+        std::array<cudaGraphExec_t, kMaxDdpSplitStages> execs{};
         int num_stages = 1;
         bool has_enc_grad = true;
         std::uint64_t last_used = 0U;
@@ -813,7 +819,7 @@ struct V71BcGraphRunnerH100::Impl {
         }
 
         if (hit != nullptr && hit->warmed_up) {
-            std::array<cudaGraphExec_t, 5U> execs{};
+            std::array<cudaGraphExec_t, kMaxDdpSplitStages> execs{};
             bool has_enc_grad = false;
             const CaptureStatus st = try_capture_and_launch_any(
                 args,

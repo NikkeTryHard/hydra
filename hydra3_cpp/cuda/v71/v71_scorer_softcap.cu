@@ -558,6 +558,9 @@ void launch_v71_scorer_dot_softcap_bwd(
          v.d_logits == nullptr)) {
         return;
     }
+    if (detail::query_cur_is_hopper() && try_launch_v71_scorer_dot_softcap_bwd_h100(cfg, v, s)) {
+        return;
+    }
     const unsigned int need_x =
         static_cast<unsigned int>((eff_cap + kSoftCapBwdRowsPerCta - 1) / kSoftCapBwdRowsPerCta);
     const dim3 grid(

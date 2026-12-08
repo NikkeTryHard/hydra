@@ -352,7 +352,7 @@ TEST(V71Ddp, SplitStagePlanAndBucketedAllReduceMatchesUnified) {
     // Verify stage plan covers [0, total_numel) disjointly with zero gaps/overlaps.
     const V71DdpStagePlan plan = make_v71_ddp_stage_plan(p0);
     ASSERT_GE(plan.num_stages, 2);
-    ASSERT_LE(plan.num_stages, 5);
+    ASSERT_LE(plan.num_stages, static_cast<int>(kMaxDdpSplitStages));
     std::vector<std::pair<std::size_t, std::size_t>> intervals;
     for (int k = 0; k < plan.num_stages; ++k) {
         ASSERT_GE(plan.bucket_spans[static_cast<std::size_t>(k)], 1);
@@ -555,7 +555,7 @@ TEST(V71Ddp, H100GraphRunnerUnifiedAndSplitParity) {
     V71BcGraphRunnerH100 runner_uni;
     V71BcGraphRunnerH100 runner_split;
     const V71DdpStagePlan plan = make_v71_ddp_stage_plan(params);
-    std::array<cudaEvent_t, 5> evs{};
+    std::array<cudaEvent_t, kMaxDdpSplitStages> evs{};
     for (auto& ev : evs) {
         cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "split test ev");
     }
@@ -887,6 +887,41 @@ TEST(V71Ddp, EncoderStripTilingParityAndSplitStage) {
     }
     EXPECT_LT(max_rs, 2.0e-3F);
     EXPECT_LT(max_sp, 2.0e-3F);
+}
+
+TEST(V71DdpOpt, Depth8TailWeighted7BucketPlanPartition) {
+    V71ModelConfig cfg = V71ModelConfig::v71_default_24m();
+    V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
+    const V71DdpStagePlan plan = make_v71_ddp_stage_plan(params);
+    ASSERT_EQ(plan.num_stages, 7);
+    // Stage 6 must be stem-only (block_hi=0, block_lo=1 so 0 block iterations run).
+    EXPECT_EQ(plan.enc_ranges[5].block_hi, 0);
+    EXPECT_EQ(plan.enc_ranges[5].block_lo, 1);
+    EXPECT_FALSE(plan.enc_ranges[5].run_final_norm);
+    EXPECT_TRUE(plan.enc_ranges[5].run_stem);
+    ASSERT_EQ(plan.bucket_spans[6], 2);
+    const std::size_t tail_bytes = (plan.buckets[6][0].numel + plan.buckets[6][1].numel) * 4U;
+    EXPECT_LT(tail_bytes, std::size_t{300U} * 1024U);
+
+    std::vector<std::pair<std::size_t, std::size_t>> intervals;
+    for (int k = 0; k < plan.num_stages; ++k) {
+        const auto ku = static_cast<std::size_t>(k);
+        ASSERT_GE(plan.bucket_spans[ku], 1);
+        ASSERT_LE(plan.bucket_spans[ku], 2);
+        for (int j = 0; j < plan.bucket_spans[ku]; ++j) {
+            const auto& sp = plan.buckets[ku][static_cast<std::size_t>(j)];
+            if (sp.numel > 0U) {
+                intervals.emplace_back(sp.off_elems, sp.off_elems + sp.numel);
+            }
+        }
+    }
+    std::sort(intervals.begin(), intervals.end());
+    ASSERT_FALSE(intervals.empty());
+    EXPECT_EQ(intervals.front().first, 0U);
+    for (std::size_t i = 1U; i < intervals.size(); ++i) {
+        EXPECT_EQ(intervals[i - 1U].second, intervals[i].first);
+    }
+    EXPECT_EQ(intervals.back().second, params.total_numel());
 }
 
 }  // namespace

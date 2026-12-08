@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -27,6 +28,69 @@ V71OptimState::V71OptimState(const V71PolicyParams& params) : total_numel_(param
         }
     }
 
+    // Build merged piecewise-constant (wd_mode, lr_group) span table matching V71PolicyParams.
+    std::vector<kernels::AdamWMetaSpan> h_spans;
+    bool spans_valid = (total_numel_ > 0U) &&
+        (total_numel_ <= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()));
+    std::size_t span_cursor = 0U;
+    if (spans_valid) {
+        for (const auto& sp : params.specs()) {
+            if (sp.numel == 0U) {
+                continue;
+            }
+            if (sp.offset_elems != span_cursor) {
+                spans_valid = false;
+                break;
+            }
+            span_cursor += sp.numel;
+            const std::uint8_t wd_val = sp.wd_mode;
+            const auto lr_val = static_cast<std::uint8_t>(sp.lr_group);
+            const auto end_u32 = static_cast<std::uint32_t>(span_cursor);
+            if (!h_spans.empty() && h_spans.back().wd_mode == wd_val &&
+                h_spans.back().lr_group == lr_val) {
+                h_spans.back().end_elem = end_u32;
+            } else {
+                h_spans.push_back(kernels::AdamWMetaSpan{end_u32, wd_val, lr_val, 0U});
+            }
+        }
+        if (span_cursor != total_numel_ || h_spans.empty() || h_spans.size() > 256U) {
+            spans_valid = false;
+        }
+    }
+
+    // Build merged non-GEMM grad spans excluding the 32 encoder block 2D weights
+    // (blocks[l].{qgkv_w, attn_out_w, ff0_w, ff2_w}), which overwrite with beta = 0.0F.
+    const V71ParamIds& ids = params.ids();
+    std::vector<bool> skip_zero(params.specs().size(), false);
+    auto mark_skip = [&](int id) noexcept {
+        if (id >= 0 && static_cast<std::size_t>(id) < skip_zero.size()) {
+            skip_zero[static_cast<std::size_t>(id)] = true;
+        }
+    };
+    for (const auto& blk : ids.blocks) {
+        mark_skip(blk.qgkv_w);
+        mark_skip(blk.attn_out_w);
+        mark_skip(blk.ff0_w);
+        mark_skip(blk.ff2_w);
+    }
+    non_gemm_grad_spans_.clear();
+    for (std::size_t i = 0U; i < params.specs().size(); ++i) {
+        if (skip_zero[i]) {
+            continue;
+        }
+        const auto& sp = params.specs()[i];
+        if (sp.numel == 0U) {
+            continue;
+        }
+        if (!non_gemm_grad_spans_.empty() &&
+            (non_gemm_grad_spans_.back().first + non_gemm_grad_spans_.back().second) ==
+                sp.offset_elems) {
+            non_gemm_grad_spans_.back().second += sp.numel;
+        } else {
+            non_gemm_grad_spans_.emplace_back(sp.offset_elems, sp.numel);
+        }
+    }
+
     ArenaPlanner p;
     const std::size_t o_grad = p.reserve<float>(total_numel_, 64U);
     const std::size_t o_m = p.reserve<float>(total_numel_, 64U);
@@ -34,6 +98,8 @@ V71OptimState::V71OptimState(const V71PolicyParams& params) : total_numel_(param
     const std::size_t o_norm = p.reserve<float>(1U, 64U);
     const std::size_t o_nf = p.reserve<std::uint32_t>(1U, 64U);
     const std::size_t o_muon = p.reserve<float>(muon_scratch_elems, 64U);
+    const std::size_t o_meta =
+        spans_valid ? p.reserve<kernels::AdamWMetaSpan>(h_spans.size(), 64U) : 0U;
 
     arena_.allocate(p.total_bytes(256U));
     arena_.zero_async(nullptr);
@@ -44,6 +110,19 @@ V71OptimState::V71OptimState(const V71PolicyParams& params) : total_numel_(param
     d_norm_sq_ = arena_.at<float>(o_norm);
     d_nonfinite_ = arena_.at<std::uint32_t>(o_nf);
     d_muon_scratch_ = arena_.at<float>(o_muon);
+    if (spans_valid) {
+        d_meta_spans_ = arena_.at<kernels::AdamWMetaSpan>(o_meta);
+        num_meta_spans_ = static_cast<int>(h_spans.size());
+        cuda_check(
+            cudaMemcpy(
+                d_meta_spans_,
+                h_spans.data(),
+                h_spans.size() * sizeof(kernels::AdamWMetaSpan),
+                cudaMemcpyHostToDevice
+            ),
+            "V71OptimState copy meta_spans"
+        );
+    }
 }
 
 void V71OptimState::zero_grad(cudaStream_t stream) {
@@ -52,6 +131,24 @@ void V71OptimState::zero_grad(cudaStream_t stream) {
             cudaMemsetAsync(d_grad_, 0, total_numel_ * sizeof(float), stream),
             "V71OptimState::zero_grad"
         );
+    }
+}
+
+void V71OptimState::zero_grad_non_gemm(cudaStream_t stream) {
+    if (d_grad_ == nullptr || total_numel_ == 0U) {
+        return;
+    }
+    if (non_gemm_grad_spans_.empty()) {
+        zero_grad(stream);
+        return;
+    }
+    for (const auto& [off, count] : non_gemm_grad_spans_) {
+        if (count > 0U) {
+            cuda_check(
+                cudaMemsetAsync(d_grad_ + off, 0, count * sizeof(float), stream),
+                "V71OptimState::zero_grad_non_gemm"
+            );
+        }
     }
 }
 
@@ -198,6 +295,8 @@ V71TrainWorkspace::V71TrainWorkspace(
     const std::size_t o_denc_cc = (crit_compact_cap > 0) ? res_f(cc * t * w) : 0U;
     const std::size_t o_v4_cc = (crit_compact_cap > 0) ? res_f(cc * c) : 0U;
     const std::size_t o_dv4_cc = (crit_compact_cap > 0) ? res_f(cc * c) : 0U;
+    const std::size_t attn_ctr_elems = std::max<std::size_t>(16U, 2U * h);
+    const std::size_t o_attn_ctr = p.reserve<std::uint32_t>(attn_ctr_elems, 64U);
 
     f32_arena.allocate(p.total_bytes(256U));
 
@@ -302,6 +401,11 @@ V71TrainWorkspace::V71TrainWorkspace(
         value_4c_compact = f32_arena.at<float>(o_v4_cc);
         d_val4_compact = f32_arena.at<float>(o_dv4_cc);
     }
+    attn_work_ctr = f32_arena.at<std::uint32_t>(o_attn_ctr);
+    cuda_check(
+        cudaMemset(attn_work_ctr, 0, attn_ctr_elems * sizeof(std::uint32_t)),
+        "V71TrainWorkspace zero attn_work_ctr"
+    );
 
     if (precision == PrecisionMode::Bf16Sr) {
         const auto tw = static_cast<std::size_t>(cfg.token_width);

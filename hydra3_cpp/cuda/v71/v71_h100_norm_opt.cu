@@ -23,10 +23,67 @@ constexpr int kRmsThreads = 128;
 constexpr int kRmsWarps = kRmsThreads / 32;
 constexpr int kOptThreads = 256;
 constexpr int kOptWarps = kOptThreads / 32;
+constexpr int kMaxMetaSpans = 256;
 constexpr unsigned int kFullMask = 0xFFFFFFFFU;
 
 __host__ __device__ __forceinline__ bool is_al(const void* p, std::uintptr_t mask) noexcept {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & mask) == 0U);
+}
+
+__device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr));
+    return r;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_global_cs_u2(const uint2* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint2 r;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float4 ld_global_cs_f4(const float4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    float4 r;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(ptr));
+    return r;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ void st_global_cs_f4(float4* ptr, float4 val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n" ::"l"(ptr),
+                 "f"(val.x),
+                 "f"(val.y),
+                 "f"(val.z),
+                 "f"(val.w)
+                 : "memory");
+#else
+    *ptr = val;
+#endif
+}
+
+__device__ __forceinline__ void st_global_cs_u2(uint2* ptr, uint2 val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n" ::"l"(ptr), "r"(val.x), "r"(val.y)
+                 : "memory");
+#else
+    *ptr = val;
+#endif
 }
 
 __device__ __forceinline__ float2 u2f2(unsigned int a) {
@@ -45,6 +102,12 @@ __device__ __forceinline__ void unpack_u4_f4x2(uint4 u, float4& v0, float4& v1) 
     const float2 d = u2f2(u.w);
     v0 = make_float4(a.x, a.y, b.x, b.y);
     v1 = make_float4(c.x, c.y, d.x, d.y);
+}
+
+__device__ __forceinline__ float4 unpack_u2_f4(uint2 u) {
+    const float2 a = u2f2(u.x);
+    const float2 b = u2f2(u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
 }
 
 __device__ __forceinline__ float4 f4_mul(float4 a, float4 b) {
@@ -173,31 +236,19 @@ __global__ __launch_bounds__(kRmsThreads, 8) void v71_rmsnorm_fwd_bf16_h100_kern
     }
 }
 
-__device__ __forceinline__ float4 unpack_u4_k(uint4 u0, uint4 u1, int k) {
-    const uint4& u = (k < 2) ? u0 : u1;
-    const unsigned int lo = ((k & 1) != 0) ? u.z : u.x;
-    const unsigned int hi = ((k & 1) != 0) ? u.w : u.y;
-    const float2 a = u2f2(lo);
-    const float2 b = u2f2(hi);
-    return make_float4(a.x, a.y, b.x, b.y);
-}
-
-// Hopper 8-CTA/SM BF16 RMSNorm backward (width <= 512, 16B aligned).
-// Keeps packed uint4 x/dy in 16 regs (<= 64 regs -> 8 CTAs/SM = zero wave-2 tail with grid=sm*8),
-// eliminates 8-way SMEM bank conflicts via unit-stride [4][4][32] lane layout for both s_g and s_dg,
-// and emits fire-and-forget red.global.v4.f32.add for 16B-aligned dgamma.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
-constexpr int kRmsBwdH100MinBlocks = 8;
-#else
+// Hopper 4-CTA/SM zero-SMEM register-resident mixed-dtype RMSNorm backward (width <= 512).
+// Holds gamma[4], dgamma[4], and single-unpacked x[4]/dy[4] 100% in registers (0 SMEM ops in the
+// row loop), uses streaming ld.global.cs on dead-after-read x and dy, reduces dgamma once in the
+// CTA epilogue across 4 warps, and emits fire-and-forget red.global.v4.f32.add.
 constexpr int kRmsBwdH100MinBlocks = 4;
-#endif
 
+template <bool kXbf, bool kDybf>
 __global__ __launch_bounds__(
     kRmsThreads,
     kRmsBwdH100MinBlocks
 ) void v71_rmsnorm_bwd_bf16_h100_kernel(RmsNormConfig c, RmsNormBf16G4BwdViews v) {
     __shared__ float s_dg[kRmsWarps][4][4][32];
-    __shared__ float s_g[4][4][32];
+    constexpr bool kPack8 = kXbf && kDybf;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -210,76 +261,88 @@ __global__ __launch_bounds__(
     const bool do_dg = (v.dgamma != nullptr);
     const bool wd = (v.dot_dx_x_out != nullptr);
     const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr) || wd;
+    const bool g_al16 = is_al(v.gamma, 15U);
 
-    // Thread (warp, lane) bijectively covers all 128 float4 chunks of width <= 512 with 0 conflicts.
-    {
-        const int i4_init = ((lane + (warp >> 1) * 32) << 1) | (warp & 1);
-        float4 gv = make_float4(1.0F, 1.0F, 1.0F, 1.0F);
-        if (v.gamma != nullptr && i4_init < w4) {
-            if (is_al(v.gamma, 15U)) {
-                gv = reinterpret_cast<const float4*>(v.gamma)[i4_init];
+    auto col_i4 = [lane](int k) -> int {
+        if constexpr (kPack8) {
+            return ((lane + (k >> 1) * 32) << 1) | (k & 1);
+        } else {
+            return lane + k * 32;
+        }
+    };
+
+    float4 g[4];
+    float4 dg[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i4 = col_i4(k);
+        if (v.gamma != nullptr && i4 < w4) {
+            if (g_al16) {
+                g[k] = __ldg(reinterpret_cast<const float4*>(v.gamma) + i4);
             } else {
-                const int col0 = i4_init << 2;
-                gv = make_float4(
+                const int col0 = i4 << 2;
+                g[k] = make_float4(
                     v.gamma[col0 + 0],
                     v.gamma[col0 + 1],
                     v.gamma[col0 + 2],
                     v.gamma[col0 + 3]
                 );
             }
+        } else {
+            g[k] = make_float4(1.0F, 1.0F, 1.0F, 1.0F);
         }
-        s_g[warp][0][lane] = gv.x;
-        s_g[warp][1][lane] = gv.y;
-        s_g[warp][2][lane] = gv.z;
-        s_g[warp][3][lane] = gv.w;
+        dg[k] = f4_zero();
     }
-    if (do_dg) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            s_dg[warp][k][0][lane] = 0.0F;
-            s_dg[warp][k][1][lane] = 0.0F;
-            s_dg[warp][k][2][lane] = 0.0F;
-            s_dg[warp][k][3][lane] = 0.0F;
-        }
-    }
-    __syncthreads();
 
     for (int row = row0; row < c.rows; row += r_str) {
         const Sz roff = static_cast<Sz>(row) * w_sz;
-        const auto* x8 = reinterpret_cast<const uint4*>(v.x_bf16_in + roff);
-        const auto* d8 = reinterpret_cast<const uint4*>(v.dy_bf16_in + roff);
-        const uint4 xu0 = (lane < w8) ? x8[lane] : uint4{};
-        const uint4 xu1 = (lane + 32 < w8) ? x8[lane + 32] : uint4{};
-        const uint4 du0 = (lane < w8) ? d8[lane] : uint4{};
-        const uint4 du1 = (lane + 32 < w8) ? d8[lane + 32] : uint4{};
+        float4 x[4];
+        float4 d[4];
+        if constexpr (kPack8) {
+            const auto* x8 = reinterpret_cast<const uint4*>(v.x_bf16_in + roff);
+            const auto* d8 = reinterpret_cast<const uint4*>(v.dy_bf16_in + roff);
+            const uint4 xu0 = (lane < w8) ? ld_global_cs_u4(x8 + lane) : uint4{};
+            const uint4 xu1 = (lane + 32 < w8) ? ld_global_cs_u4(x8 + lane + 32) : uint4{};
+            const uint4 du0 = (lane < w8) ? ld_global_cs_u4(d8 + lane) : uint4{};
+            const uint4 du1 = (lane + 32 < w8) ? ld_global_cs_u4(d8 + lane + 32) : uint4{};
+            unpack_u4_f4x2(xu0, x[0], x[1]);
+            unpack_u4_f4x2(xu1, x[2], x[3]);
+            unpack_u4_f4x2(du0, d[0], d[1]);
+            unpack_u4_f4x2(du1, d[2], d[3]);
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i4 = lane + k * 32;
+                if constexpr (kXbf) {
+                    const auto* x2 = reinterpret_cast<const uint2*>(v.x_bf16_in + roff);
+                    x[k] = (i4 < w4) ? unpack_u2_f4(ld_global_cs_u2(x2 + i4)) : f4_zero();
+                } else {
+                    const auto* x4 = reinterpret_cast<const float4*>(v.x_in + roff);
+                    x[k] = (i4 < w4) ? ld_global_cs_f4(x4 + i4) : f4_zero();
+                }
+                if constexpr (kDybf) {
+                    const auto* d2 = reinterpret_cast<const uint2*>(v.dy_bf16_in + roff);
+                    d[k] = (i4 < w4) ? unpack_u2_f4(ld_global_cs_u2(d2 + i4)) : f4_zero();
+                } else {
+                    const auto* d4 = reinterpret_cast<const float4*>(v.dy + roff);
+                    d[k] = (i4 < w4) ? ld_global_cs_f4(d4 + i4) : f4_zero();
+                }
+            }
+        }
 
         float rs = (v.rstd != nullptr) ? __ldg(v.rstd + row) : 0.0F;
         if (v.rstd == nullptr) {
-            float sq = 0.0F;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float4 xk = unpack_u4_k(xu0, xu1, k);
-                sq += dot4_f32(xk, xk);
-            }
+            const float sq = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) + dot4_f32(x[2], x[2]) +
+                dot4_f32(x[3], x[3]);
             rs = rsqrtf(warp_sum_f32(sq) * iw + c.eps);
         }
 
         float gx = 0.0F;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int i4 = ((lane + (k >> 1) * 32) << 1) | (k & 1);
-            if (i4 < w4) {
-                const float4 xk = unpack_u4_k(xu0, xu1, k);
-                const float4 dk = unpack_u4_k(du0, du1, k);
-                if (do_dg) {
-                    s_dg[warp][k][0][lane] = fmaf(rs, dk.x * xk.x, s_dg[warp][k][0][lane]);
-                    s_dg[warp][k][1][lane] = fmaf(rs, dk.y * xk.y, s_dg[warp][k][1][lane]);
-                    s_dg[warp][k][2][lane] = fmaf(rs, dk.z * xk.z, s_dg[warp][k][2][lane]);
-                    s_dg[warp][k][3][lane] = fmaf(rs, dk.w * xk.w, s_dg[warp][k][3][lane]);
-                }
-                const float4 gk =
-                    make_float4(s_g[k][0][lane], s_g[k][1][lane], s_g[k][2][lane], s_g[k][3][lane]);
-                gx += dot4_f32(f4_mul(dk, gk), xk);
+            gx += dot4_f32(f4_mul(d[k], g[k]), x[k]);
+            if (do_dg) {
+                dg[k] = f4_fma_s(rs, f4_mul(d[k], x[k]), dg[k]);
             }
         }
         const float cc = (warp_sum_f32(gx) * iw) * rs * rs;
@@ -287,48 +350,57 @@ __global__ __launch_bounds__(
         if (emit_dx) {
             auto* dx4 =
                 (v.dx_f32 != nullptr) ? reinterpret_cast<float4*>(v.dx_f32 + roff) : nullptr;
-            auto* dx8 =
-                (v.dx_bf16 != nullptr) ? reinterpret_cast<uint4*>(v.dx_bf16 + roff) : nullptr;
             float dxx = 0.0F;
+            if constexpr (kPack8) {
+                auto* dx8 =
+                    (v.dx_bf16 != nullptr) ? reinterpret_cast<uint4*>(v.dx_bf16 + roff) : nullptr;
 #pragma unroll
-            for (int grp = 0; grp < 2; ++grp) {
-                const int i8 = lane + grp * 32;
-                if (i8 < w8) {
-                    const int j = grp * 2;
-                    const float4 x0 = unpack_u4_k(xu0, xu1, j);
-                    const float4 d0 = unpack_u4_k(du0, du1, j);
-                    const float4 g0 = make_float4(
-                        s_g[j][0][lane],
-                        s_g[j][1][lane],
-                        s_g[j][2][lane],
-                        s_g[j][3][lane]
-                    );
-                    float4 o0 = f4_scale(f4_fma_s(-cc, x0, f4_mul(d0, g0)), rs);
-                    if (wd) {
-                        dxx += dot4_f32(o0, x0);
-                    }
-                    const float4 x1 = unpack_u4_k(xu0, xu1, j + 1);
-                    const float4 d1 = unpack_u4_k(du0, du1, j + 1);
-                    const float4 g1 = make_float4(
-                        s_g[j + 1][0][lane],
-                        s_g[j + 1][1][lane],
-                        s_g[j + 1][2][lane],
-                        s_g[j + 1][3][lane]
-                    );
-                    float4 o1 = f4_scale(f4_fma_s(-cc, x1, f4_mul(d1, g1)), rs);
-                    if (wd) {
-                        dxx += dot4_f32(o1, x1);
-                    }
-                    if (dx4 != nullptr) {
-                        if (c.accumulate_dx) {
-                            o0 = f4_add(dx4[i8 * 2], o0);
-                            o1 = f4_add(dx4[i8 * 2 + 1], o1);
+                for (int grp = 0; grp < 2; ++grp) {
+                    const int i8 = lane + grp * 32;
+                    if (i8 < w8) {
+                        const int j = grp * 2;
+                        const float4 dv0 = f4_scale(f4_fma_s(-cc, x[j], f4_mul(d[j], g[j])), rs);
+                        const float4 dv1 =
+                            f4_scale(f4_fma_s(-cc, x[j + 1], f4_mul(d[j + 1], g[j + 1])), rs);
+                        if (wd) {
+                            dxx += dot4_f32(dv0, x[j]) + dot4_f32(dv1, x[j + 1]);
                         }
-                        dx4[i8 * 2] = o0;
-                        dx4[i8 * 2 + 1] = o1;
+                        float4 o0 = dv0;
+                        float4 o1 = dv1;
+                        if (dx4 != nullptr) {
+                            if (c.accumulate_dx) {
+                                o0 = f4_add(dx4[i8 * 2], o0);
+                                o1 = f4_add(dx4[i8 * 2 + 1], o1);
+                            }
+                            dx4[i8 * 2] = o0;
+                            dx4[i8 * 2 + 1] = o1;
+                        }
+                        if (dx8 != nullptr) {
+                            dx8[i8] = pack_f4x2_u4(o0, o1);
+                        }
                     }
-                    if (dx8 != nullptr) {
-                        dx8[i8] = pack_f4x2_u4(o0, o1);
+                }
+            } else {
+                auto* dx2 =
+                    (v.dx_bf16 != nullptr) ? reinterpret_cast<uint2*>(v.dx_bf16 + roff) : nullptr;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int i4 = lane + k * 32;
+                    if (i4 < w4) {
+                        const float4 dv = f4_scale(f4_fma_s(-cc, x[k], f4_mul(d[k], g[k])), rs);
+                        if (wd) {
+                            dxx += dot4_f32(dv, x[k]);
+                        }
+                        float4 ov = dv;
+                        if (dx4 != nullptr) {
+                            if (c.accumulate_dx) {
+                                ov = f4_add(dx4[i4], ov);
+                            }
+                            dx4[i4] = ov;
+                        }
+                        if (dx2 != nullptr) {
+                            dx2[i4] = make_uint2(f2u(ov.x, ov.y), f2u(ov.z, ov.w));
+                        }
                     }
                 }
             }
@@ -342,8 +414,15 @@ __global__ __launch_bounds__(
     }
 
     if (do_dg) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            s_dg[warp][k][0][lane] = dg[k].x;
+            s_dg[warp][k][1][lane] = dg[k].y;
+            s_dg[warp][k][2][lane] = dg[k].z;
+            s_dg[warp][k][3][lane] = dg[k].w;
+        }
         __syncthreads();
-        const int i4_ep = ((lane + (warp >> 1) * 32) << 1) | (warp & 1);
+        const int i4_ep = col_i4(warp);
         if (i4_ep < w4) {
             const float s0 = s_dg[0][warp][0][lane] + s_dg[1][warp][0][lane] +
                 s_dg[2][warp][0][lane] + s_dg[3][warp][0][lane];
@@ -450,9 +529,9 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_grad_norm_sq_h100_kernel(
 }
 
 // Hopper L2-resident float4 Cautious AdamW + 4-way Fair Cast SR kernel:
-// uses sm*32 blocks (~29 MiB active wave < 50 MiB H100 L2) so Pass 2 reads grad and m from L2,
-// float4 128B loads/stores + uint2 BF16 stores, uint32 alignment counters (zero FP64), and one
-// SplitMix64 hash per float4 (4x fewer 64-bit multiplies).
+// uses sm*64 blocks (~33.3 MiB active wave < 50 MiB H100 L2) so Pass-1 grad+m stays L2-resident
+// into Pass 2, streaming ld.global.cs/st.global.cs on Pass-2 traffic, optional SMEM-staged
+// AdamWMetaSpan table eliminating 55.8 MB lr_group/wd_mask HBM reads, and one SplitMix64 per f4.
 __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_kernel(
     CautiousAdamWConfig cfg,
     CautiousAdamWViews v,
@@ -510,6 +589,79 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
     __shared__ std::uint32_t s_align[kOptWarps];
     __shared__ std::uint32_t s_active[kOptWarps];
     __shared__ float s_cautious_scale;
+    __shared__ AdamWMetaSpan s_spans[kMaxMetaSpans];
+
+    const bool use_spans = (v.meta_spans != nullptr) && (v.num_meta_spans > 0) &&
+        (v.num_meta_spans <= kMaxMetaSpans) && (cfg.total_numel <= static_cast<Sz>(0xFFFFFFFFU));
+    const int last_sp = use_spans ? (v.num_meta_spans - 1) : 0;
+    if (use_spans) {
+        if (static_cast<int>(tid) < v.num_meta_spans) {
+            s_spans[tid] = v.meta_spans[tid];
+        }
+        __syncthreads();
+    }
+
+    auto find_span = [&](Sz elem) -> int {
+        int lo = 0;
+        int hi = last_sp;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (elem < static_cast<Sz>(s_spans[mid].end_elem)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return lo;
+    };
+
+    auto span_at = [&](Sz ek, int& lsp) -> AdamWMetaSpan {
+        while (lsp < last_sp && ek >= static_cast<Sz>(s_spans[lsp].end_elem)) {
+            ++lsp;
+        }
+        return s_spans[lsp];
+    };
+
+    auto lookup_grp4 = [&](Sz i4, int& sp) -> uchar4 {
+        const Sz e0 = i4 << 2U;
+        while (sp < last_sp && e0 >= static_cast<Sz>(s_spans[sp].end_elem)) {
+            ++sp;
+        }
+        const AdamWMetaSpan cur = s_spans[sp];
+        if (e0 + 3U < static_cast<Sz>(cur.end_elem) || sp == last_sp) {
+            return make_uchar4(cur.lr_group, cur.lr_group, cur.lr_group, cur.lr_group);
+        }
+        int lsp = sp;
+        const std::uint8_t g0 = span_at(e0 + 0U, lsp).lr_group;
+        const std::uint8_t g1 = span_at(e0 + 1U, lsp).lr_group;
+        const std::uint8_t g2 = span_at(e0 + 2U, lsp).lr_group;
+        const std::uint8_t g3 = span_at(e0 + 3U, lsp).lr_group;
+        sp = lsp;
+        return make_uchar4(g0, g1, g2, g3);
+    };
+
+    auto lookup_meta4 = [&](Sz i4, int& sp, uchar4& gp, uchar4& wd) {
+        const Sz e0 = i4 << 2U;
+        while (sp < last_sp && e0 >= static_cast<Sz>(s_spans[sp].end_elem)) {
+            ++sp;
+        }
+        const AdamWMetaSpan cur = s_spans[sp];
+        if (e0 + 3U < static_cast<Sz>(cur.end_elem) || sp == last_sp) {
+            gp = make_uchar4(cur.lr_group, cur.lr_group, cur.lr_group, cur.lr_group);
+            wd = make_uchar4(cur.wd_mode, cur.wd_mode, cur.wd_mode, cur.wd_mode);
+            return;
+        }
+        int lsp = sp;
+        const AdamWMetaSpan s0 = span_at(e0 + 0U, lsp);
+        const AdamWMetaSpan s1 = span_at(e0 + 1U, lsp);
+        const AdamWMetaSpan s2 = span_at(e0 + 2U, lsp);
+        const AdamWMetaSpan s3 = span_at(e0 + 3U, lsp);
+        sp = lsp;
+        gp = make_uchar4(s0.lr_group, s1.lr_group, s2.lr_group, s3.lr_group);
+        wd = make_uchar4(s0.wd_mode, s1.wd_mode, s2.wd_mode, s3.wd_mode);
+    };
+
+    const int sp0 = (use_spans && start4 + tid < end4) ? find_span((start4 + tid) << 2U) : 0;
 
     float cautious_scale = 1.0F;
     if (cfg.cautious) {
@@ -526,10 +678,13 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
                 }
             }
         };
+        int sp = sp0;
         for (Sz i4 = start4 + tid; i4 < end4; i4 += bdim) {
             const float4 gv = grad4[i4];
             const float4 mv = m4[i4];
-            const uchar4 gp = (grp4 != nullptr) ? grp4[i4] : make_uchar4(0U, 0U, 0U, 0U);
+            const uchar4 gp = use_spans
+                ? lookup_grp4(i4, sp)
+                : ((grp4 != nullptr) ? grp4[i4] : make_uchar4(0U, 0U, 0U, 0U));
             tally(gv.x, mv.x, gp.x);
             tally(gv.y, mv.y, gp.y);
             tally(gv.z, mv.z, gp.z);
@@ -537,7 +692,9 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         }
         if (handle_tail && tail_start + tid < cfg.total_numel) {
             const Sz idx = tail_start + tid;
-            const std::uint8_t gp = (v.lr_group_id != nullptr) ? v.lr_group_id[idx] : 0U;
+            const std::uint8_t gp = use_spans
+                ? s_spans[find_span(idx)].lr_group
+                : ((v.lr_group_id != nullptr) ? v.lr_group_id[idx] : 0U);
             tally(v.grad_f32[idx], v.m_f32[idx], gp);
         }
         loc_aligned = warp_sum_u32(loc_aligned);
@@ -607,14 +764,21 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         return fmaf(-lr, upd, w_new);
     };
 
+    int sp = sp0;
     for (Sz i4 = start4 + tid; i4 < end4; i4 += bdim) {
-        const float4 gv = grad4[i4];
-        float4 mv = m4[i4];
-        float4 vv = v4[i4];
-        const float4 wv = p4[i4];
-        const float4 av = (anc4 != nullptr) ? anc4[i4] : f4_zero();
-        const uchar4 gp = (grp4 != nullptr) ? grp4[i4] : make_uchar4(0U, 0U, 0U, 0U);
-        const uchar4 wd = (wd4 != nullptr) ? wd4[i4] : make_uchar4(1U, 1U, 1U, 1U);
+        const float4 gv = ld_global_cs_f4(grad4 + i4);
+        float4 mv = ld_global_cs_f4(m4 + i4);
+        float4 vv = ld_global_cs_f4(v4 + i4);
+        const float4 wv = ld_global_cs_f4(p4 + i4);
+        const float4 av = (anc4 != nullptr) ? ld_global_cs_f4(anc4 + i4) : f4_zero();
+        uchar4 gp{};
+        uchar4 wd{};
+        if (use_spans) {
+            lookup_meta4(i4, sp, gp, wd);
+        } else {
+            gp = (grp4 != nullptr) ? grp4[i4] : make_uchar4(0U, 0U, 0U, 0U);
+            wd = (wd4 != nullptr) ? wd4[i4] : make_uchar4(1U, 1U, 1U, 1U);
+        }
 
         const float4 wn{
             step_one(wv.x, gv.x, mv.x, vv.x, av.x, gp.x, wd.x),
@@ -622,10 +786,10 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
             step_one(wv.z, gv.z, mv.z, vv.z, av.z, gp.z, wd.z),
             step_one(wv.w, gv.w, mv.w, vv.w, av.w, gp.w, wd.w),
         };
-        m4[i4] = mv;
-        v4[i4] = vv;
+        st_global_cs_f4(m4 + i4, mv);
+        st_global_cs_f4(v4 + i4, vv);
         if (wn.x != wv.x || wn.y != wv.y || wn.z != wv.z || wn.w != wv.w) {
-            p4[i4] = wn;
+            st_global_cs_f4(p4 + i4, wn);
             if (pb4 != nullptr) {
                 if (cfg.fair_cast_sr) {
                     const std::uint64_t r64 = splitmix64_vec4(cfg.sr_seed, eff_step, i4);
@@ -639,12 +803,15 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
                         sr_cast_f32_to_bf16(wn.w, static_cast<std::uint32_t>(r64 >> 48U));
                     const __nv_bfloat162 lo{b0, b1};
                     const __nv_bfloat162 hi{b2, b3};
-                    pb4[i4] = make_uint2(
-                        *reinterpret_cast<const unsigned int*>(&lo),
-                        *reinterpret_cast<const unsigned int*>(&hi)
+                    st_global_cs_u2(
+                        pb4 + i4,
+                        make_uint2(
+                            *reinterpret_cast<const unsigned int*>(&lo),
+                            *reinterpret_cast<const unsigned int*>(&hi)
+                        )
                     );
                 } else {
-                    pb4[i4] = make_uint2(f2u(wn.x, wn.y), f2u(wn.z, wn.w));
+                    st_global_cs_u2(pb4 + i4, make_uint2(f2u(wn.x, wn.y), f2u(wn.z, wn.w)));
                 }
             }
         }
@@ -656,8 +823,16 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         float v_val = v.v_f32[idx];
         const float w_old = v.param_f32[idx];
         const float anc_val = (v.anchor_f32 != nullptr) ? v.anchor_f32[idx] : 0.0F;
-        const std::uint8_t gp = (v.lr_group_id != nullptr) ? v.lr_group_id[idx] : 0U;
-        const std::uint8_t wd = (v.apply_wd_mask != nullptr) ? v.apply_wd_mask[idx] : 1U;
+        std::uint8_t gp = 0U;
+        std::uint8_t wd = 1U;
+        if (use_spans) {
+            const AdamWMetaSpan ms = s_spans[find_span(idx)];
+            gp = ms.lr_group;
+            wd = ms.wd_mode;
+        } else {
+            gp = (v.lr_group_id != nullptr) ? v.lr_group_id[idx] : 0U;
+            wd = (v.apply_wd_mask != nullptr) ? v.apply_wd_mask[idx] : 1U;
+        }
         const float w_new = step_one(w_old, v.grad_f32[idx], m_val, v_val, anc_val, gp, wd);
         v.m_f32[idx] = m_val;
         v.v_f32[idx] = v_val;
@@ -757,17 +932,32 @@ bool try_launch_v71_rmsnorm_bwd_bf16_h100(
     const RmsNormBf16G4BwdViews& v,
     cudaStream_t stream
 ) {
-    const bool ok = (cfg.rows > 0) && (cfg.width > 0) && (cfg.width <= kFastRmsW) &&
-        ((cfg.width & 7) == 0) && (v.x_bf16_in != nullptr) && (v.dy_bf16_in != nullptr) &&
-        is_al(v.x_bf16_in, 15U) && is_al(v.dy_bf16_in, 15U) && is_al(v.dx_f32, 15U) &&
-        is_al(v.dx_bf16, 15U);
+    const bool x_bf = (v.x_bf16_in != nullptr);
+    const bool dy_bf = (v.dy_bf16_in != nullptr);
+    const bool has_x = x_bf || (v.x_in != nullptr);
+    const bool has_dy = dy_bf || (v.dy != nullptr);
+    const bool pack8 = x_bf && dy_bf;
+    const bool w_ok = pack8 ? ((cfg.width & 7) == 0) : ((cfg.width & 3) == 0);
+    const bool x_ok = x_bf ? is_al(v.x_bf16_in, pack8 ? 15U : 7U) : is_al(v.x_in, 15U);
+    const bool dy_ok = dy_bf ? is_al(v.dy_bf16_in, pack8 ? 15U : 7U) : is_al(v.dy, 15U);
+    const bool dx_bf_ok = is_al(v.dx_bf16, pack8 ? 15U : 7U);
+    const bool ok = (cfg.rows > 0) && (cfg.width > 0) && (cfg.width <= kFastRmsW) && w_ok &&
+        has_x && has_dy && x_ok && dy_ok && is_al(v.dx_f32, 15U) && dx_bf_ok;
     if (!ok) {
         return false;
     }
     const int rb = (cfg.rows + kRmsWarps - 1) / kRmsWarps;
-    const int cap = std::max(1, query_cur_sm_count() * 8);
+    const int cap = std::max(1, query_cur_sm_count() * 4);
     const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
-    v71_rmsnorm_bwd_bf16_h100_kernel<<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
+    if (x_bf && dy_bf) {
+        v71_rmsnorm_bwd_bf16_h100_kernel<true, true><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
+    } else if (x_bf) {
+        v71_rmsnorm_bwd_bf16_h100_kernel<true, false><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
+    } else if (dy_bf) {
+        v71_rmsnorm_bwd_bf16_h100_kernel<false, true><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
+    } else {
+        v71_rmsnorm_bwd_bf16_h100_kernel<false, false><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
+    }
     return true;
 }
 
@@ -804,19 +994,21 @@ bool try_launch_v71_cautious_adamw_step_h100(
     float bc2_inv,
     cudaStream_t stream
 ) {
+    const bool use_spans = (v.meta_spans != nullptr) && (v.num_meta_spans > 0) &&
+        (v.num_meta_spans <= kMaxMetaSpans) && (cfg.total_numel <= static_cast<Sz>(0xFFFFFFFFU));
+    const bool meta_ok = use_spans || (is_al(v.lr_group_id, 3U) && is_al(v.apply_wd_mask, 3U));
     const bool ok = (cfg.total_numel > 0U) && (v.param_f32 != nullptr) && (v.grad_f32 != nullptr) &&
         (v.m_f32 != nullptr) && (v.v_f32 != nullptr) && is_al(v.param_f32, 15U) &&
         is_al(v.grad_f32, 15U) && is_al(v.m_f32, 15U) && is_al(v.v_f32, 15U) &&
-        is_al(v.anchor_f32, 15U) && is_al(v.param_bf16, 7U) && is_al(v.lr_group_id, 3U) &&
-        is_al(v.apply_wd_mask, 3U);
+        is_al(v.anchor_f32, 15U) && is_al(v.param_bf16, 7U) && meta_ok;
     if (!ok) {
         return false;
     }
     const Sz n4 = (cfg.total_numel + 3U) >> 2U;
     const Sz need = (n4 + 255U) / 256U;
-    // Target ~8,000 params/CTA (sm*32 blocks on 114-SM H100) so concurrent Pass-1 grad+m stays
-    // inside H100's 50 MiB L2 cache and Pass 2 hits L2 instead of re-reading 233 MiB from HBM.
-    const Sz cap = static_cast<Sz>(std::max(256, query_cur_sm_count() * 32));
+    // Target ~3,828 params/CTA (sm*64 blocks on 114-SM H100) so concurrent Pass-1 grad+m stays
+    // ~33.3 MiB < 50 MiB H100 L2 cache and Pass 2 hits L2 instead of re-reading from HBM.
+    const Sz cap = static_cast<Sz>(std::max(256, query_cur_sm_count() * 64));
     const unsigned int grid = static_cast<unsigned int>(std::max<Sz>(1U, std::min(need, cap)));
     v71_cautious_adamw_step_h100_kernel<<<grid, kOptThreads, 0U, stream>>>(
         cfg,

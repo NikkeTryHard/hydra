@@ -222,7 +222,7 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
     if (can_bf16) {
         const Sz x_elems = static_cast<Sz>(a.m) * static_cast<Sz>(a.k);
         kernels::launch_v71_cast_f32_to_bf16(a.x_f32, a.bf16_x, x_elems, false, 0ULL, 0U, s);
-        const GemmKey key{
+        const GemmKey def_key{
             a.m,
             a.n,
             a.k,
@@ -232,7 +232,32 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
             GemmEpilogue::Default,
             a.accumulate
         };
-        a.cublas->gemm(key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
+        if (a.bias_f32 != nullptr && !a.accumulate) {
+            const GemmKey bias_key{
+                a.m,
+                a.n,
+                a.k,
+                GemmDtype::BF16_OUT_FP32,
+                false,
+                true,
+                GemmEpilogue::Bias,
+                false
+            };
+            bool use_bias_ep = a.cublas->is_prepared(bias_key);
+            if (!use_bias_ep && !a.cublas->is_prepared(def_key)) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess) &&
+                    (cap != cudaStreamCaptureStatusNone);
+                if (!capturing) {
+                    use_bias_ep = a.cublas->try_prepare(bias_key, s);
+                }
+            }
+            if (use_bias_ep) {
+                a.cublas->gemm(bias_key, a.bf16_x, a.w_bf16, a.y_f32, a.bias_f32, nullptr, s);
+                return;
+            }
+        }
+        a.cublas->gemm(def_key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
         if (a.bias_f32 != nullptr) {
             v71_add_bias_f32(a.y_f32, a.bias_f32, a.m, a.n, s);
         }

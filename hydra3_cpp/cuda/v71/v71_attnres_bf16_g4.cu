@@ -558,6 +558,9 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
     if (slice_bytes == 0U || l2_bytes == 0U) {
         return 1;
     }
+    if (is_hopper && (slice_bytes * 4U > l2_bytes)) {
+        return 0;
+    }
     const int max_pin = is_hopper ? kL2PinH100 : kL2Pin;
     const std::size_t budget = (l2_bytes * 85U) / 100U;
     return static_cast<int>(std::clamp<std::size_t>(budget / slice_bytes, 1U, uz(max_pin)));
@@ -597,7 +600,15 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
     const bool need_post = v.dx_f32_out || v.dx_bf16_out || v.dgamma_post;
     const void* px = v.post_x_bf16_in ? static_cast<const void*>(v.post_x_bf16_in) : v.post_x_in;
     if (nq < 1 || nq > kMaxSources || sk < 0 || sk >= nq || !v.v_bank_bf16 || !v.dy_bank_bf16 ||
-        (need_post && !px) || (nq > 1 && (!v.alpha_bank || !v.rstd_bank))) {
+        (need_post && !px) || (nq > 1 && !v.alpha_bank)) {
+        throw std::invalid_argument("v71_attnres_pull_postnorm_bwd_bf16_g4 invalid args");
+    }
+    const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
+    if (query_cur_is_hopper() &&
+        try_launch_v71_attnres_pull_postnorm_bwd_bf16_h100(cfg, v, nq, l2_pin, s)) {
+        return;
+    }
+    if (nq > 1 && !v.rstd_bank) {
         throw std::invalid_argument("v71_attnres_pull_postnorm_bwd_bf16_g4 invalid args");
     }
     const bool fast = (cfg.width <= kFastWidth) && ((cfg.width & 7) == 0) && v.mean_da_bank &&
@@ -617,11 +628,6 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
         cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
         const int sbi = static_cast<int>(sb);
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sbi);
-    }
-    const int l2_pin = select_l2_pin_slices(cfg.rows, cfg.width);
-    if (query_cur_is_hopper() &&
-        try_launch_v71_attnres_pull_postnorm_bwd_bf16_h100(cfg, v, nq, l2_pin, s)) {
-        return;
     }
     fn<<<static_cast<unsigned int>(nb), 128U, sb, s>>>(cfg, v, nq, sw, l2_pin);
 }

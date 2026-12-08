@@ -579,20 +579,56 @@ bool V71PolicyTrainer::backward_heads(
     if (params.precision() != ws.precision) {
         throw std::invalid_argument("V71PolicyTrainer::backward precision mismatch");
     }
+    const V71ModelConfig& cfg = params.config();
+    const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool is_h100 = dev_prof.is_h100;
+    const bool g4_bf16 = (params.precision() == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool g4_w3 = g4_bf16 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+        (ws.v_bank_bf16 != nullptr) && (ws.dy_sub_bank_bf16 != nullptr) && !ws.blocks.empty() &&
+        (ws.blocks[0].ln_attn_bf16 != nullptr);
+    const bool g4_w5 = g4_w3 && (cfg.head_dim() == 64) && (ws.enc_pre_final_bf16 != nullptr) &&
+        (ws.dx_tmp0_bf16 != nullptr) && (ws.blocks[0].x_attn_in_bf16 != nullptr) &&
+        (ws.blocks[0].x_ff_in_bf16 != nullptr) && (ws.blocks[0].qgkv_bf16 != nullptr);
+
+    const int eff_cap = std::max(in.cand_cap, in.total_cands);
+    const bool run_scorer =
+        !cfg.is_priv_critic && in.desc_i8 != nullptr && grads.d_logits != nullptr && eff_cap > 0;
+    const bool run_critic = (grads.d_value_4c != nullptr || grads.d_value_hl != nullptr);
+    const bool run_belief = !cfg.is_priv_critic && cfg.enable_belief_heads &&
+        (grads.d_b1_logits != nullptr || grads.d_b2a_logits != nullptr ||
+         grads.d_b2b_logits != nullptr || grads.d_b3_hl != nullptr || grads.d_b3_cls != nullptr);
+    const bool will_run_enc = run_scorer || (run_critic && !grads.detach_critic_enc) || run_belief;
+
     if (grads.zero_grad_first) {
-        optim.zero_grad(stream);
+        const bool use_dw_overwrite = is_h100 && g4_w5 && will_run_enc &&
+            (ws.h100_enc_strip_active == 0) && (params.precision() == PrecisionMode::Bf16Sr);
+        if (use_dw_overwrite) {
+            optim.zero_grad_non_gemm(stream);
+            ws.h100_dw_overwrite_active = true;
+        } else {
+            optim.zero_grad(stream);
+            ws.h100_dw_overwrite_active = false;
+        }
+    } else {
+        ws.h100_dw_overwrite_active = false;
     }
 
-    const V71ModelConfig& cfg = params.config();
-    const std::size_t enc_elems = static_cast<std::size_t>(in.batch) *
-        static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(cfg.width);
-    cuda_check(
-        cudaMemsetAsync(ws.d_enc_h, 0, enc_elems * sizeof(float), stream),
-        "V71PolicyTrainer::backward zero d_enc_h"
-    );
+    if (ws.d_enc_h_prezeroed && aux_stream_ != nullptr && ev_dw_free_[3] != nullptr) {
+        cuda_check(
+            cudaStreamWaitEvent(stream, ev_dw_free_[3], 0U),
+            "V71PolicyTrainer::backward wait prezeroed d_enc_h"
+        );
+        ws.d_enc_h_prezeroed = false;
+    } else {
+        ws.d_enc_h_prezeroed = false;
+        const std::size_t enc_elems = static_cast<std::size_t>(in.batch) *
+            static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(cfg.width);
+        cuda_check(
+            cudaMemsetAsync(ws.d_enc_h, 0, enc_elems * sizeof(float), stream),
+            "V71PolicyTrainer::backward zero d_enc_h"
+        );
+    }
 
-    const bool g4_bf16 =
-        (params.precision() == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
     const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     auto* acb = aux_cublas_.get();
     const detail::V71EncBwdW3Ctx
@@ -600,20 +636,17 @@ bool V71PolicyTrainer::backward_heads(
     const BwdCtx ctx{w3, g4_bf16, head_prec};
     bool has_enc_grad = false;
 
-    const int eff_cap = std::max(in.cand_cap, in.total_cands);
-    if (!cfg.is_priv_critic && in.desc_i8 != nullptr && grads.d_logits != nullptr && eff_cap > 0) {
+    if (run_scorer) {
         backward_scorer(ctx, in, grads.d_logits);
         has_enc_grad = true;
     }
-    if (grads.d_value_4c != nullptr || grads.d_value_hl != nullptr) {
+    if (run_critic) {
         backward_critic(ctx, in, grads);
         if (!grads.detach_critic_enc) {
             has_enc_grad = true;
         }
     }
-    if (!cfg.is_priv_critic && cfg.enable_belief_heads &&
-        (grads.d_b1_logits != nullptr || grads.d_b2a_logits != nullptr ||
-         grads.d_b2b_logits != nullptr || grads.d_b3_hl != nullptr || grads.d_b3_cls != nullptr)) {
+    if (run_belief) {
         backward_belief(ctx, in, grads);
         has_enc_grad = true;
     }

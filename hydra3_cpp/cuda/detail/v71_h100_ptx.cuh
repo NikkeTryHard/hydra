@@ -89,6 +89,51 @@ __device__ __forceinline__ void red_global_add_v4_f32(
 #endif
 }
 
+// Forced 128-bit vector global store (prevents ptxas scalarization into 4x STG.E.32).
+// Requires 16B alignment on dst.
+__device__ __forceinline__ void st_global_v4_u32(void* dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"l"(dst),
+                 "r"(v.x),
+                 "r"(v.y),
+                 "r"(v.z),
+                 "r"(v.w)
+                 : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+
+// Non-blocking L1 sector prefetch (0 registers consumed; compiles to CCTL.E.PF1 on sm_90+).
+__device__ __forceinline__ void prefetch_global_l1(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("prefetch.global.L1 [%0];\n" ::"l"(ptr));
+#else
+    (void)ptr;
+#endif
+}
+
+// Hopper warp-level 2x (8x8) BF16 shared-memory matrix store (lanes 0..7 -> mat0, 8..15 -> mat1).
+__device__ __forceinline__ void stmatrix_x2(void* smem_ptr, std::uint32_t r0, std::uint32_t r1) {
+    const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("stmatrix.sync.aligned.m8n8.x2.shared::cta.b16 [%0], {%1, %2};\n" ::"r"(addr),
+                 "r"(r0),
+                 "r"(r1)
+                 : "memory");
+#else
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int group = lane >> 2;
+    const std::uint32_t word_off = static_cast<std::uint32_t>(lane & 3) * 4U;
+    auto store_mat = [&](int src_base, std::uint32_t val) {
+        const std::uint32_t row_addr = __shfl_sync(0xFFFFFFFFU, addr, src_base + group);
+        asm volatile("st.shared.u32 [%0], %1;\n" ::"r"(row_addr + word_off), "r"(val) : "memory");
+    };
+    store_mat(0, r0);
+    store_mat(8, r1);
+#endif
+}
+
 // Hopper Programmatic Dependent Launch (PDL) barriers (sm_90+ / CUDA 12.0+).
 __device__ __forceinline__ void pdl_wait_prior_grid() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)

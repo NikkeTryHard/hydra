@@ -148,6 +148,7 @@ struct AttnResRmsNormBf16G4FwdViews {
     float* alpha_out = nullptr;  // optional [rows, total_queries]
     float* rstd_out = nullptr;  // optional [rows, total_queries]
     __nv_bfloat16* x_in_bf16_out = nullptr;  // Wave 5 optional BF16 x_in cache (halves write BW)
+    bool alpha_src_major = false;  // Wave H6: store alpha as [num_sources, rows] coalesced
 };
 
 struct AttnResPullPostNormBf16G4BwdViews {
@@ -169,6 +170,7 @@ struct AttnResPullPostNormBf16G4BwdViews {
     // Wave 4 zero-atomic coeff output [n_dq, rows] & BF16 post_x input:
     const __nv_bfloat16* post_x_bf16_in = nullptr;
     __nv_bfloat16* coeff_bf16_out = nullptr;
+    bool alpha_src_major = false;  // Wave H6: read alpha as [total_queries, total_queries, rows]
 };
 
 struct QkRmsNormBf16G4FwdViews {

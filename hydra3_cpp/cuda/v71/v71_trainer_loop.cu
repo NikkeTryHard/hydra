@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
@@ -76,13 +77,14 @@ void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s) {
             kernels::launch_v71_cast_f32_to_bf16(a.x_or_w_f32, a.bf16_b, n_x, false, 0ULL, 0U, s);
             x_ptr = a.bf16_b;
         }
-        a.cublas->linear_bwd_dw_bf16_f32(a.m, a.n, a.k, a.bf16_a, x_ptr, a.out_f32, true, s);
+        a.cublas
+            ->linear_bwd_dw_bf16_f32(a.m, a.n, a.k, a.bf16_a, x_ptr, a.out_f32, a.accumulate, s);
         return;
     }
     if (a.mode == PrecisionMode::Tf32) {
-        a.cublas->linear_bwd_dw_tf32(a.m, a.n, a.k, a.dy, a.x_or_w_f32, a.out_f32, true, s);
+        a.cublas->linear_bwd_dw_tf32(a.m, a.n, a.k, a.dy, a.x_or_w_f32, a.out_f32, a.accumulate, s);
     } else {
-        a.cublas->linear_bwd_dw_fp32(a.m, a.n, a.k, a.dy, a.x_or_w_f32, a.out_f32, true, s);
+        a.cublas->linear_bwd_dw_fp32(a.m, a.n, a.k, a.dy, a.x_or_w_f32, a.out_f32, a.accumulate, s);
     }
 }
 
@@ -124,7 +126,7 @@ void v71_backward_encoder_w3_g4_range(
     const V71PolicyParams& p = *ctx.params;
     const V71ModelConfig& cfg = p.config();
     const V71ParamIds& ids = p.ids();
-    const V71TrainWorkspace& ws = *ctx.ws;
+    V71TrainWorkspace& ws = *ctx.ws;
     V71OptimState& opt = *ctx.opt;
     cudaStream_t s = ctx.stream;
     const bool is_h100 = hydra3::query_device_profile().is_h100;
@@ -151,6 +153,9 @@ void v71_backward_encoder_w3_g4_range(
     const bool g4_w5 = (HD == 64) && (ws.enc_pre_final_bf16 != kN) && (ws.dx_tmp0_bf16 != kN) &&
         !ws.blocks.empty() && (ws.blocks[0].x_attn_in_bf16 != kN) &&
         (ws.blocks[0].x_ff_in_bf16 != kN) && (ws.blocks[0].qgkv_bf16 != kN);
+    const bool dw_overwrite = ws.h100_dw_overwrite_active && !use_strip;
+    const bool h100_ar_fast =
+        is_h100 && g4_w5 && !use_strip && (W <= 512) && (Q_ar <= 17) && (ws.ar_coeff_bf16 != kN);
     auto w = [&](int id) noexcept {
         return p.f32_ptr(id);
     };
@@ -188,9 +193,13 @@ void v71_backward_encoder_w3_g4_range(
                       const float* x_fb,
                       const Bf16* x_bf,
                       int id,
-                      Bf16* dy_bf) {
+                      Bf16* dy_bf,
+                      bool accumulate) {
         auto* bb = (x_bf == kN) ? ws.bf16_b : kN;
-        v71_linear_bwd_dw({cb, kBf, r, n, k, kN, x_fb, kN, x_bf, g(id), dy_bf, bb, true, true}, st);
+        v71_linear_bwd_dw(
+            {cb, kBf, r, n, k, kN, x_fb, kN, x_bf, g(id), dy_bf, bb, accumulate, true},
+            st
+        );
     };
     auto enc_lin = [&](int n,
                        int k,
@@ -201,6 +210,7 @@ void v71_backward_encoder_w3_g4_range(
                        float* dx,
                        Bf16* dx_bf = nullptr) {
         Bf16* dy_bf = dy_buf[sl];
+        const bool acc_dw = !dw_overwrite;
         auto run_dx = [&]() {
             if (dx_bf != kN) {
                 ctx.cublas->linear_bwd_dx_bf16(BT_s, n, k, dy_bf, p.bf16_ptr(id), dx_bf, false, s);
@@ -216,11 +226,11 @@ void v71_backward_encoder_w3_g4_range(
             cuda_check(cudaEventRecord(ctx.ev_dy_ready[sl], s), "v71 bwd rec dy_ready");
             run_dx();
             cuda_check(cudaStreamWaitEvent(ctx.aux_stream, ctx.ev_dy_ready[sl], 0U), "aux wait dy");
-            run_dw(ctx.aux_cublas, ctx.aux_stream, BT_s, n, k, nullptr, x_bf, id, dy_bf);
+            run_dw(ctx.aux_cublas, ctx.aux_stream, BT_s, n, k, nullptr, x_bf, id, dy_bf, acc_dw);
             cuda_check(cudaEventRecord(ctx.ev_dw_free[sl], ctx.aux_stream), "v71 bwd rec dw_free");
             slot_busy[sl] = true;
         } else {
-            run_dw(ctx.cublas, s, BT_s, n, k, x_fb, x_bf, id, dy_bf);
+            run_dw(ctx.cublas, s, BT_s, n, k, x_fb, x_bf, id, dy_bf, acc_dw);
             run_dx();
         }
     };
@@ -305,7 +315,7 @@ void v71_backward_encoder_w3_g4_range(
                 w(ids.attnres_q),
                 dy_sub_bf_s,
                 alpha_bank_s,
-                rstd_bank_s,
+                h100_ar_fast ? kN : rstd_bank_s,
                 mean_da_bank_s,
                 dqb,
                 sk,
@@ -317,7 +327,8 @@ void v71_backward_encoder_w3_g4_range(
                 dy_buf[sl],
                 g(gid),
                 xb,
-                cbf
+                cbf,
+                h100_ar_fast
             };
             kernels::launch_v71_attnres_pull_postnorm_bwd_bf16_g4(pull_cfg, v, s);
             if (do_dq) {
@@ -405,7 +416,8 @@ void v71_backward_encoder_w3_g4_range(
                     ba.attn_lse,
                     dy_buf[s3_pre],
                     dqg,
-                    dkg
+                    dkg,
+                    (is_h100 && !use_strip) ? ws.attn_work_ctr : nullptr
                 };
                 fused_qk_bwd = kernels::try_launch_v71_attn_g1_fused_qk_bwd_h100(fq_cfg, fq_v, s);
             }
@@ -495,8 +507,22 @@ void v71_backward_encoder_w3_g4_range(
                 v71_roles_bwd_accum(ws.dx_tmp0, g(ids.roles), B_s, kTokenCount, W, s);
                 v71_bias_bwd_accum(ws.dx_tmp0, g(ids.feat_b), BT_s, W, s);
             }
-            run_dw(ctx.cublas, s, BT_s, W, cfg.token_width, tok_s, nullptr, ids.feat_w, dy_buf[ss]);
+            run_dw(
+                ctx.cublas,
+                s,
+                BT_s,
+                W,
+                cfg.token_width,
+                tok_s,
+                nullptr,
+                ids.feat_w,
+                dy_buf[ss],
+                true
+            );
         }
+    }
+    if (range.run_stem) {
+        ws.h100_dw_overwrite_active = false;
     }
     if (use_strip) {
         v71_pin_h100_l2_window(s, nullptr, 0U, is_h100);
@@ -583,6 +609,50 @@ void finalize_accumulated_step(
 
 }  // namespace
 
+void V71PolicyTrainer::ensure_aux_ready() {
+    const hydra3::DeviceProfile& prof = hydra3::query_device_profile();
+    if (!prof.is_g4) {
+        return;
+    }
+    try {
+        if (!aux_cublas_) {
+            const std::size_t aux_ws =
+                std::min<std::size_t>(prof.cublas_ws_bytes, std::size_t{64U} * 1024U * 1024U);
+            aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, true);
+        }
+        if (aux_stream_ == nullptr) {
+            int least_pri = 0;
+            int greatest_pri = 0;
+            cuda_check(
+                cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+                "V71PolicyTrainer::ensure_aux_ready stream priority range"
+            );
+            (void)least_pri;
+            cuda_check(
+                cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
+                "V71PolicyTrainer::ensure_aux_ready create aux_stream"
+            );
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (ev_dy_ready_[i] == nullptr) {
+                cuda_check(
+                    cudaEventCreateWithFlags(&ev_dy_ready_[i], cudaEventDisableTiming),
+                    "V71PolicyTrainer::ensure_aux_ready create ev_dy_ready"
+                );
+            }
+            if (ev_dw_free_[i] == nullptr) {
+                cuda_check(
+                    cudaEventCreateWithFlags(&ev_dw_free_[i], cudaEventDisableTiming),
+                    "V71PolicyTrainer::ensure_aux_ready create ev_dw_free"
+                );
+            }
+        }
+    } catch (...) {
+        release_aux_resources();
+        throw;
+    }
+}
+
 void V71PolicyTrainer::optimizer_step(
     V71PolicyParams& params,
     V71OptimState& optim,
@@ -637,6 +707,8 @@ void V71PolicyTrainer::optimizer_step(
             opt_cfg.cautious_wd,
             opt_cfg.grad_scale
         };
+        const bool use_meta_spans = (off == 0U) && (count == total) &&
+            (optim.meta_spans() != nullptr) && (optim.num_meta_spans() > 0);
         const kernels::CautiousAdamWViews av{
             params.f32_base() + off,
             (params.bf16_base() != nullptr) ? (params.bf16_base() + off) : nullptr,
@@ -647,7 +719,9 @@ void V71PolicyTrainer::optimizer_step(
             params.apply_wd_mask() + off,
             params.lr_group_id() + off,
             optim.grad_norm_sq(),
-            optim.nonfinite_flag()
+            optim.nonfinite_flag(),
+            use_meta_spans ? optim.meta_spans() : nullptr,
+            use_meta_spans ? optim.num_meta_spans() : 0
         };
         kernels::launch_v71_cautious_adamw_step(acfg, av, stream);
     };

@@ -54,7 +54,7 @@ void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
     const bool can_bf16 = (a.precision == PrecisionMode::Bf16Sr) && (a.w_bf16 != nullptr) &&
         (a.bf16_x != nullptr) && ((a.n % 8) == 0) && ((a.k % 8) == 0);
     if (can_bf16) {
-        const GemmKey key{
+        const GemmKey def_key{
             a.m,
             a.n,
             a.k,
@@ -64,7 +64,32 @@ void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
             GemmEpilogue::Default,
             a.accumulate
         };
-        a.cublas->gemm(key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
+        if (a.bias_f32 != nullptr && !a.accumulate) {
+            const GemmKey bias_key{
+                a.m,
+                a.n,
+                a.k,
+                GemmDtype::BF16_OUT_FP32,
+                false,
+                true,
+                GemmEpilogue::Bias,
+                false
+            };
+            bool use_bias_ep = a.cublas->is_prepared(bias_key);
+            if (!use_bias_ep && !a.cublas->is_prepared(def_key)) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess) &&
+                    (cap != cudaStreamCaptureStatusNone);
+                if (!capturing) {
+                    use_bias_ep = a.cublas->try_prepare(bias_key, s);
+                }
+            }
+            if (use_bias_ep) {
+                a.cublas->gemm(bias_key, a.bf16_x, a.w_bf16, a.y_f32, a.bias_f32, nullptr, s);
+                return;
+            }
+        }
+        a.cublas->gemm(def_key, a.bf16_x, a.w_bf16, a.y_f32, nullptr, nullptr, s);
         if (a.bias_f32 != nullptr) {
             v71_add_bias_f32(a.y_f32, a.bias_f32, a.m, a.n, s);
         }
@@ -292,6 +317,27 @@ void V71PolicyTrainer::forward(
     const auto bt_s_sz = static_cast<std::size_t>(BT_s);
     const std::size_t bt_w_s = bt_s_sz * w_sz;
     const std::size_t bt_q_s = bt_s_sz * static_cast<std::size_t>(Q_ar);
+    const bool h100_ar_fast = is_h100 && g4_w5 && !use_strip && (W <= 512) && (Q_ar <= 17) &&
+        (ws.ar_coeff_bf16 != nullptr);
+
+    // Overlap d_enc_h zeroing on aux_stream with encoder forward on Hopper (joined in backward_heads).
+    const bool async_zero_dench = is_h100 && g4_w5 && !use_strip && (aux_stream_ != nullptr) &&
+        (ev_dy_ready_[3] != nullptr) && (ev_dw_free_[3] != nullptr);
+    if (async_zero_dench) {
+        const std::size_t enc_elems =
+            static_cast<std::size_t>(B) * static_cast<std::size_t>(kTokenCount) * w_sz;
+        cuda_check(cudaEventRecord(ev_dy_ready_[3], stream), "v71 fwd rec d_enc_h fork");
+        cuda_check(cudaStreamWaitEvent(aux_stream_, ev_dy_ready_[3], 0U), "v71 fwd aux wait fork");
+        cuda_check(
+            cudaMemsetAsync(ws.d_enc_h, 0, enc_elems * sizeof(float), aux_stream_),
+            "v71 fwd async zero d_enc_h"
+        );
+        cuda_check(cudaEventRecord(ev_dw_free_[3], aux_stream_), "v71 fwd rec d_enc_h done");
+        ws.d_enc_h_prezeroed = true;
+    } else {
+        ws.d_enc_h_prezeroed = false;
+    }
+
     auto pw = [&](int id) noexcept {
         return params.f32_ptr(id);
     };
@@ -456,8 +502,9 @@ void V71PolicyTrainer::forward(
                     is_final ? nullptr : ln_bf16,
                     ln_rstd,
                     ab,
-                    rb,
-                    bf_x ? x_in_bf16 : nullptr
+                    h100_ar_fast ? nullptr : rb,
+                    bf_x ? x_in_bf16 : nullptr,
+                    h100_ar_fast
                 };
                 kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
             } else {
@@ -485,8 +532,25 @@ void V71PolicyTrainer::forward(
 
         // 1. Stem: identical sequence to V71PolicyRunner::forward.
         lin(prec, BT_s, W, cfg.token_width, tok_s, ids.feat_w, ids.feat_b, stem_pre_s);
-        detail::v71_add_roles_f32(stem_pre_s, pw(ids.roles), B_s, kTokenCount, W, stream);
-        post_norm(stem_pre_s, nullptr, ids.stem_norm, 0, stem_rstd_s);
+        bool fused_stem = false;
+        if (is_h100 && g4_w5 && !use_strip) {
+            const kernels::StemRolesNormH100Views sv{
+                stem_pre_s,
+                pw(ids.roles),
+                pw(ids.stem_norm),
+                v_bank_bf_s,
+                stem_rstd_s,
+                B_s,
+                kTokenCount,
+                W,
+                cfg.rms_eps
+            };
+            fused_stem = kernels::try_launch_v71_stem_roles_rmsnorm_fwd_h100(sv, stream);
+        }
+        if (!fused_stem) {
+            detail::v71_add_roles_f32(stem_pre_s, pw(ids.roles), B_s, kTokenCount, W, stream);
+            post_norm(stem_pre_s, nullptr, ids.stem_norm, 0, stem_rstd_s);
+        }
 
         // 2. Depth blocks: Full 16-sublayer AttnRes + Peri-LN + Post-Norm G1 + QK-RMSNorm + erff FFN.
         const kernels::AttnG1Config acfg{B_s, kTokenCount, H, HD, false};
@@ -736,9 +800,26 @@ void V71PolicyTrainer::forward(
         gelu_fused(eff_cap, W, ws.edit_pre, ids.edit0_b, sc ? kN : ws.edit_act, eab, ws.edit_pre);
         lin_pre_bf(eff_cap, W, W, sc ? kN : ws.edit_act, eab, ids.edit2_w, -1, ws.d_cand_w0);
         sc_lin(4 * W, dio, sc ? db : ws.bf16_b, ids.desc_w, ids.desc_b, ws.desc_out);
-        const std::size_t cw = static_cast<std::size_t>(eff_cap) * w_sz;
-        detail::v71_add_inplace_f32(ws.desc_out, ws.d_cand_w0, cw, stream);
-        rms_impl(true, eff_cap, ws.desc_out, -1, sc ? kN : ws.score_n0, ws.score_n0_rstd, snb);
+        bool fused_sc_norm = false;
+        if (is_h100 && g4_w5 && !use_strip) {
+            const kernels::ScorerAddNormH100Views anv{
+                ws.desc_out,
+                ws.d_cand_w0,
+                nullptr,
+                sc ? kN : ws.score_n0,
+                snb,
+                ws.score_n0_rstd,
+                eff_cap,
+                W,
+                cfg.rms_eps
+            };
+            fused_sc_norm = kernels::try_launch_v71_scorer_add_rmsnorm_fwd_h100(anv, stream);
+        }
+        if (!fused_sc_norm) {
+            const std::size_t cw = static_cast<std::size_t>(eff_cap) * w_sz;
+            detail::v71_add_inplace_f32(ws.desc_out, ws.d_cand_w0, cw, stream);
+            rms_impl(true, eff_cap, ws.desc_out, -1, sc ? kN : ws.score_n0, ws.score_n0_rstd, snb);
+        }
         lin_pre_bf(eff_cap, W, W, sc ? kN : ws.score_n0, snb, ids.score1_w, -1, ws.score_h1_pre);
         kernels::launch_v71_gelu_erff_fwd(
             {eff_cap, W, true},
