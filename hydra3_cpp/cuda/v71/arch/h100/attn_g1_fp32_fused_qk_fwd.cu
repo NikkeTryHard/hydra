@@ -51,7 +51,8 @@ __device__ __forceinline__ float half_warp_sum_f32(float v, unsigned int mask) n
 //   - 100% float4 (LDG.128 / LDS.128 / STG.128) across QK-RMSNorm, Q@K^T (10-row single pass,
 //     6.7 FMA/LDS), P@V (SMEM s_p[40][40] + half-warp float4, ZERO SHFL, 8.9 FMA/LDS), and G1 gate.
 template <bool kWriteTrain, bool kComputeHealth>
-__global__ __launch_bounds__(kThreads, 8) void v71_attn_g1_fused_qk_fwd_fp32_h100_kernel(
+__global__
+__launch_bounds__(kThreads, kWriteTrain ? 6 : 8) void v71_attn_g1_fused_qk_fwd_fp32_h100_kernel(
     AttnG1FusedQkTf32Config cfg,
     AttnG1FusedQkFp32FwdViews v
 ) {
