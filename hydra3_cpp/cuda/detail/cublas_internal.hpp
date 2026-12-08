@@ -38,6 +38,19 @@ struct GemmKeyHash {
     }
 };
 
+struct PlanCacheKey {
+    GemmKey gemm{};
+    std::int32_t sm_count_target = 0;
+
+    [[nodiscard]] bool operator==(const PlanCacheKey&) const noexcept = default;
+};
+
+struct PlanCacheKeyHash {
+    [[nodiscard]] std::size_t operator()(const PlanCacheKey& k) const noexcept {
+        return GemmKeyHash{}(k.gemm) * 1315423911U ^ static_cast<std::size_t>(k.sm_count_target);
+    }
+};
+
 struct CachedPlan {
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t a_layout = nullptr;  // cuBLASLt operand A = row-major B
@@ -46,6 +59,7 @@ struct CachedPlan {
     cublasLtMatrixLayout_t d_layout = nullptr;
     cublasLtMatmulAlgo_t algo{};
     std::size_t workspace_bytes = 0U;
+    std::int32_t sm_count_target = 0;
     GemmEpilogue effective_epilogue = GemmEpilogue::Default;
     bool split_gelu = false;  // true if GELU runs via standalone exact-erf kernel after BIAS GEMM
     bool fp8_tn_transpose_a = false;
@@ -234,8 +248,10 @@ struct CublasProbeInput {
     cudaStream_t stream = nullptr;
     int dev_id = 0;
     GemmEpilogue ep_try = GemmEpilogue::Default;
+    std::int32_t sm_count_target = 0;
 };
 
+[[nodiscard]] std::int32_t active_h100_cublas_sm_count_target() noexcept;
 [[nodiscard]] bool is_fp32_or_tf32_dtype(GemmDtype dt) noexcept;
 [[nodiscard]] bool cublas_algo_allowed(
     const cublasLtMatmulAlgo_t& algo,
@@ -248,6 +264,7 @@ struct CublasProbeInput {
 [[nodiscard]] bool build_fp32_tf32_descriptors(
     const GemmKey& key,
     GemmEpilogue ep_try,
+    std::int32_t sm_count_target,
     CachedPlan& out
 );
 [[nodiscard]] bool cublas_time_probe_candidate(
@@ -306,7 +323,7 @@ struct CublasLtContext::Impl {
     std::size_t fp8_transpose_bytes = 0U;
     bool allow_inplace = false;
     bool fast_probe = false;
-    std::unordered_map<GemmKey, detail::CachedPlan, detail::GemmKeyHash> plans;
+    std::unordered_map<detail::PlanCacheKey, detail::CachedPlan, detail::PlanCacheKeyHash> plans;
 
     explicit Impl(std::size_t ws_bytes, bool allow_inplace_red);
     ~Impl();
@@ -315,12 +332,14 @@ struct CublasLtContext::Impl {
     bool build_and_probe_plan(
         const GemmKey& key,
         GemmEpilogue ep_try,
+        std::int32_t sm_count_target,
         detail::CachedPlan& out,
         cudaStream_t stream
     );
     bool try_build_with_fp8_tn_fallback(
         const GemmKey& key,
         GemmEpilogue ep_try,
+        std::int32_t sm_count_target,
         detail::CachedPlan& out,
         cudaStream_t stream
     );

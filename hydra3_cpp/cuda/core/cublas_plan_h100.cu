@@ -29,6 +29,7 @@ struct H100DetPlanKey {
     int dev_id = 0;
     GemmKey gemm{};
     GemmEpilogue ep_try = GemmEpilogue::Default;
+    std::int32_t sm_count_target = 0;
 
     [[nodiscard]] bool operator==(const H100DetPlanKey&) const noexcept = default;
 };
@@ -38,6 +39,7 @@ struct H100DetPlanKeyHash {
         std::size_t h = GemmKeyHash{}(k.gemm);
         h = h * 1315423911U ^ static_cast<std::size_t>(k.dev_id);
         h = h * 1315423911U ^ static_cast<std::size_t>(k.ep_try);
+        h = h * 1315423911U ^ static_cast<std::size_t>(k.sm_count_target);
         return h;
     }
 };
@@ -126,7 +128,7 @@ H100DetPlanCache& h100_det_plan_cache() {
     cublasLtMatmulAlgo_t& out_algo,
     std::size_t& out_ws
 ) {
-    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try};
+    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try, in.sm_count_target};
     auto& cache = h100_det_plan_cache();
     std::lock_guard<std::mutex> lock(cache.mu);
     const auto it = cache.entries.find(cache_key);
@@ -143,7 +145,7 @@ void store_h100_det_plan(
     const cublasLtMatmulAlgo_t& algo,
     std::size_t ws_bytes
 ) {
-    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try};
+    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try, in.sm_count_target};
     auto& cache = h100_det_plan_cache();
     std::lock_guard<std::mutex> lock(cache.mu);
     cache.entries.emplace(cache_key, H100DetPlanVal{algo, ws_bytes});
@@ -499,6 +501,37 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
 }
 
 }  // namespace
+
+[[nodiscard]] std::int32_t active_h100_cublas_sm_count_target() noexcept {
+    // Opt-in Hopper SM-count cap for cuBLASLt plans so 4x H100 DDP can A/B test
+    // CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET (e.g. 112/110 vs 114) without touching
+    // default 1x H100, Generic (RTX 5070), or BlackwellG4 behavior.
+    //   0 / unset: disabled (default 100% no-op)
+    //   1:         prof.sm_count - query_h100_ddp_reserved_sms() when reserved > 0
+    //   N >= 2:    explicit Hopper SM target clamped to [1, prof.sm_count]
+    static const int kMode = []() noexcept -> int {
+        int parsed = 0;
+        if (!parse_env_number("HYDRA3_H100_CUBLAS_SM_TARGET", parsed) || parsed <= 0) {
+            return 0;
+        }
+        return parsed;
+    }();
+    if (kMode <= 0) {
+        return 0;
+    }
+    const DeviceProfile& prof = query_device_profile();
+    if (!prof.is_h100) {
+        return 0;
+    }
+    if (kMode == 1) {
+        const int reserved = query_h100_ddp_reserved_sms();
+        if (reserved <= 0) {
+            return 0;
+        }
+        return static_cast<std::int32_t>(std::max(1, prof.sm_count - reserved));
+    }
+    return static_cast<std::int32_t>(std::clamp(kMode, 1, prof.sm_count));
+}
 
 [[nodiscard]] bool cublas_select_plan_candidate(
     const CublasProbeInput& in,

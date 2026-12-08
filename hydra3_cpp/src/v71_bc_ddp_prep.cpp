@@ -492,10 +492,20 @@ void run_and_record_eval_r0(DdpShared& sh) {
         std::vector<V71PolicyRunner*> runners_vec;
         params_vec.reserve(sh.ranks.size());
         runners_vec.reserve(sh.ranks.size());
+        const std::size_t eval_ws = sh.dev_prof->cublas_ws_bytes;
         for (std::size_t r = 0U; r < sh.ranks.size(); ++r) {
             params_vec.push_back(sh.ranks[r].params);
-            runners_vec.push_back((r == 0U) ? sh.r0_runner : nullptr);
+            if (r == 0U) {
+                runners_vec.push_back(sh.r0_runner);
+            } else {
+                if (!sh.ranks[r].eval_runner) {
+                    cuda_check(cudaSetDevice(sh.ranks[r].dev_id), "v71 bc ddp eval runner dev");
+                    sh.ranks[r].eval_runner = std::make_unique<V71PolicyRunner>(eval_ws, false);
+                }
+                runners_vec.push_back(sh.ranks[r].eval_runner.get());
+            }
         }
+        cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval restore r0 pre");
         val = run_v71_bc_validation_mjai_h100_multi_gpu(
             sh.manifest,
             params_vec,

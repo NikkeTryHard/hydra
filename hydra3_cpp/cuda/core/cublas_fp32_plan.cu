@@ -107,6 +107,7 @@ struct ScopedMatmulPref {
 [[nodiscard]] bool build_fp32_tf32_descriptors(
     const GemmKey& key,
     GemmEpilogue ep_try,
+    std::int32_t sm_count_target,
     CachedPlan& out
 ) {
     // v7.1 never uses cuBLASLt's approximate tanh GELU epilogue on FP32/TF32;
@@ -122,6 +123,18 @@ struct ScopedMatmulPref {
     const cublasOperation_t op_b = key.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
     set_attr(out.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, op_a, "set FP32/TF32 TRANSA");
     set_attr(out.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, op_b, "set FP32/TF32 TRANSB");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (sm_count_target > 0) {
+        set_attr(
+            out.op_desc,
+            CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
+            sm_count_target,
+            "set FP32/TF32 SM_COUNT_TARGET"
+        );
+    }
+#else
+    (void)sm_count_target;
+#endif
     set_attr(
         out.op_desc,
         CUBLASLT_MATMUL_DESC_EPILOGUE,

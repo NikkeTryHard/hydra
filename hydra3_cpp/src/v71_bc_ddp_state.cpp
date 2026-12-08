@@ -262,6 +262,7 @@ void RankState::teardown() noexcept {
     }
     graph_h100.reset();
     graph_g4.reset();
+    eval_runner.reset();
     trainer.reset();
     tws.reset();
     for (std::size_t slot = 0U; slot < 2U; ++slot) {

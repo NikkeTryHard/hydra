@@ -102,10 +102,11 @@ void set_desc_attr(
 [[nodiscard]] bool build_plan_descriptors(
     const GemmKey& key,
     GemmEpilogue ep_try,
+    std::int32_t sm_count_target,
     detail::CachedPlan& out
 ) {
     if (detail::is_fp32_or_tf32_dtype(key.dtype)) {
-        return detail::build_fp32_tf32_descriptors(key, ep_try, out);
+        return detail::build_fp32_tf32_descriptors(key, ep_try, sm_count_target, out);
     }
     const bool fp8 = detail::is_fp8_dtype(key.dtype);
     const bool fp8_out = detail::is_fp8_out_dtype(key.dtype);
@@ -125,6 +126,13 @@ void set_desc_attr(
     };
     set_d(CUBLASLT_MATMUL_DESC_TRANSA, key.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, "set TRANSA");
     set_d(CUBLASLT_MATMUL_DESC_TRANSB, key.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N, "set TRANSB");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (sm_count_target > 0) {
+        set_d(CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET, sm_count_target, "set SM_COUNT_TARGET");
+    }
+#else
+    (void)sm_count_target;
+#endif
     if (fp8) {
         set_d(CUBLASLT_MATMUL_DESC_FAST_ACCUM, std::int8_t{0}, "set FAST_ACCUM");
     }
@@ -229,6 +237,7 @@ void CublasLtContext::Impl::ensure_fp8_transpose_scratch(std::size_t need_bytes)
 bool CublasLtContext::Impl::build_and_probe_plan(
     const GemmKey& key,
     GemmEpilogue ep_try,
+    std::int32_t sm_count_target,
     detail::CachedPlan& out,
     cudaStream_t stream
 ) {
@@ -263,7 +272,7 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         }
 #endif
     }
-    if (!build_plan_descriptors(key, ep_try, out)) {
+    if (!build_plan_descriptors(key, ep_try, sm_count_target, out)) {
         return false;
     }
 
@@ -357,6 +366,7 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         stream,
         dev_id,
         ep_try,
+        sm_count_target,
     };
     constexpr int kMaxHeuristics = 112;
     cublasLtMatmulHeuristicResult_t results[kMaxHeuristics]{};
@@ -392,6 +402,7 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     if (!picked) {
         return false;
     }
+    out.sm_count_target = sm_count_target;
     out.effective_epilogue = ep_try;
     out.split_gelu = false;
     plan_guard.active = false;
@@ -401,10 +412,11 @@ bool CublasLtContext::Impl::build_and_probe_plan(
 bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
     const GemmKey& key,
     GemmEpilogue ep_try,
+    std::int32_t sm_count_target,
     detail::CachedPlan& out,
     cudaStream_t stream
 ) {
-    if (build_and_probe_plan(key, ep_try, out, stream)) {
+    if (build_and_probe_plan(key, ep_try, sm_count_target, out, stream)) {
         return true;
     }
     if (!detail::is_fp8_dtype(key.dtype) || (!key.trans_a && key.trans_b)) {
@@ -413,7 +425,7 @@ bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
     GemmKey tn = key;
     tn.trans_a = false;
     tn.trans_b = true;
-    if (!build_and_probe_plan(tn, ep_try, out, stream)) {
+    if (!build_and_probe_plan(tn, ep_try, sm_count_target, out, stream)) {
         return false;
     }
     detail::ScopeGuard cleanup{[&out]() noexcept {
@@ -429,7 +441,9 @@ bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
 }
 
 detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cudaStream_t stream) {
-    auto it = plans.find(key);
+    const std::int32_t sm_target = detail::active_h100_cublas_sm_count_target();
+    const detail::PlanCacheKey cache_key{key, sm_target};
+    auto it = plans.find(cache_key);
     if (it != plans.end()) {
         return it->second;
     }
@@ -456,13 +470,13 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
         );
     }
     if (want_gelu && key.dtype == GemmDtype::FP32) {
-        if (!build_and_probe_plan(key, GemmEpilogue::Bias, plan, stream)) {
+        if (!build_and_probe_plan(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
             throw std::runtime_error("cuBLASLt FP32 BIAS probe failed for " + gemm_shape_str(key));
         }
         plan.split_gelu = true;
-    } else if (!try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
+    } else if (!try_build_with_fp8_tn_fallback(key, key.epilogue, sm_target, plan, stream)) {
         if (want_gelu && !detail::is_fp8_out_dtype(key.dtype) &&
-            try_build_with_fp8_tn_fallback(key, GemmEpilogue::Bias, plan, stream)) {
+            try_build_with_fp8_tn_fallback(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
             plan.split_gelu = true;
         } else {
             throw std::runtime_error(
@@ -470,7 +484,7 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             );
         }
     }
-    auto [ins, inserted] = plans.emplace(key, plan);
+    auto [ins, inserted] = plans.emplace(cache_key, plan);
     if (inserted) {
         plan_guard.active = false;
     }
@@ -489,7 +503,9 @@ void CublasLtContext::prepare(const GemmKey& key, cudaStream_t stream) {
 }
 
 bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
-    if (impl_->plans.find(key) != impl_->plans.end()) {
+    const std::int32_t sm_target = detail::active_h100_cublas_sm_count_target();
+    const detail::PlanCacheKey cache_key{key, sm_target};
+    if (impl_->plans.find(cache_key) != impl_->plans.end()) {
         return true;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -504,10 +520,10 @@ bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
     detail::ScopeGuard plan_guard{[&plan]() noexcept {
         plan.destroy();
     }};
-    if (!impl_->try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
+    if (!impl_->try_build_with_fp8_tn_fallback(key, key.epilogue, sm_target, plan, stream)) {
         return false;
     }
-    auto [ins, inserted] = impl_->plans.emplace(key, plan);
+    auto [ins, inserted] = impl_->plans.emplace(cache_key, plan);
     (void)ins;
     if (inserted) {
         plan_guard.active = false;
@@ -516,7 +532,8 @@ bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
 }
 
 bool CublasLtContext::is_prepared(const GemmKey& key) const noexcept {
-    return impl_->plans.find(key) != impl_->plans.end();
+    const detail::PlanCacheKey cache_key{key, detail::active_h100_cublas_sm_count_target()};
+    return impl_->plans.find(cache_key) != impl_->plans.end();
 }
 
 void CublasLtContext::set_fast_probe(bool fast) noexcept {
@@ -529,8 +546,8 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
     }
     const ScopedCudaDevice dev_guard(impl_->dev_id);
     const std::size_t max_ws = impl_->workspace_bytes;
-    for (const auto& [key, src] : other.impl_->plans) {
-        if (impl_->plans.find(key) != impl_->plans.end()) {
+    for (const auto& [cache_key, src] : other.impl_->plans) {
+        if (impl_->plans.find(cache_key) != impl_->plans.end()) {
             continue;
         }
         if (src.workspace_bytes > max_ws ||
@@ -543,16 +560,18 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
         detail::ScopeGuard dst_guard{[&dst]() noexcept {
             dst.destroy();
         }};
+        const GemmKey& key = cache_key.gemm;
         GemmKey eff = key;
         if (src.fp8_tn_transpose_a || src.fp8_tn_transpose_b) {
             eff.trans_a = false;
             eff.trans_b = true;
         }
-        if (!build_plan_descriptors(eff, src.effective_epilogue, dst)) {
+        if (!build_plan_descriptors(eff, src.effective_epilogue, cache_key.sm_count_target, dst)) {
             continue;
         }
         dst.algo = src.algo;
         dst.workspace_bytes = src.workspace_bytes;
+        dst.sm_count_target = cache_key.sm_count_target;
         dst.effective_epilogue = src.effective_epilogue;
         dst.split_gelu = src.split_gelu;
         dst.fp8_tn_transpose_a = src.fp8_tn_transpose_a;
@@ -562,7 +581,7 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
                 detail::fp8_tn_scratch_bytes(key, dst.fp8_tn_transpose_a, dst.fp8_tn_transpose_b)
             );
         }
-        auto [ins, inserted] = impl_->plans.emplace(key, dst);
+        auto [ins, inserted] = impl_->plans.emplace(cache_key, dst);
         (void)ins;
         if (inserted) {
             dst_guard.active = false;

@@ -170,6 +170,17 @@ struct PpoPfspCohortObs {
     double mean_rank = 2.5;
 };
 
+struct PpoDdpPipeState {
+    bool has_prev = false;
+    std::size_t prev_slot = 0U;
+    std::size_t next_slot = 0U;
+    int prev_acc = 0;
+    int prev_ep = 0;
+    bool prev_bel = false;
+    float prev_lr = 0.0F;
+    std::uint32_t prev_step_before = 0U;
+};
+
 struct PpoDdpRankState {
     int rank = 0;
     int dev_id = 0;
@@ -183,8 +194,9 @@ struct PpoDdpRankState {
 
     cudaStream_t train_s = nullptr;
     cudaStream_t nccl_s = nullptr;
-    std::array<cudaEvent_t, kMaxDdpSplitStages> ev_stage{};
-    cudaEvent_t ev_ar_done = nullptr;
+    std::array<std::array<cudaEvent_t, kMaxDdpSplitStages>, 2U> ev_stage{};
+    std::array<cudaEvent_t, 2U> ev_ar_done{};
+    std::array<cudaEvent_t, 2U> ev_step_done{};
 
     std::unique_ptr<V71PolicyParams> act;
     std::unique_ptr<V71PolicyParams> anc;
@@ -217,8 +229,9 @@ struct PpoDdpRankState {
     V71PpoGrpScratch grp_scratch{};
     std::vector<std::uint8_t> h_u8;
     std::vector<float> h_f;
-    std::unique_ptr<cli::PinnedBuffer<float>> h_met_pin;
-    std::unique_ptr<cli::PinnedBuffer<std::uint32_t>> h_u32_pin;
+    std::array<std::unique_ptr<cli::PinnedBuffer<float>>, 2U> h_met_pin{};
+    std::array<std::unique_ptr<cli::PinnedBuffer<std::uint32_t>>, 2U> h_u32_pin{};
+    std::unique_ptr<cli::PinnedBuffer<std::uint8_t>> h_lc_pin;
 
     // Per-generation scratch exchanged across barriers.
     std::uint32_t gen_n_dec = 0U;
@@ -279,17 +292,24 @@ struct PpoDdpRankState {
         anc.reset();
         ao.reset();
         act.reset();
-        h_met_pin.reset();
-        h_u32_pin.reset();
-        for (cudaEvent_t& ev : ev_stage) {
-            if (ev != nullptr) {
-                (void)cudaEventDestroy(ev);
-                ev = nullptr;
+        h_lc_pin.reset();
+        for (std::size_t slot = 0U; slot < 2U; ++slot) {
+            h_met_pin[slot].reset();
+            h_u32_pin[slot].reset();
+            for (cudaEvent_t& ev : ev_stage[slot]) {
+                if (ev != nullptr) {
+                    (void)cudaEventDestroy(ev);
+                    ev = nullptr;
+                }
             }
-        }
-        if (ev_ar_done != nullptr) {
-            (void)cudaEventDestroy(ev_ar_done);
-            ev_ar_done = nullptr;
+            if (ev_ar_done[slot] != nullptr) {
+                (void)cudaEventDestroy(ev_ar_done[slot]);
+                ev_ar_done[slot] = nullptr;
+            }
+            if (ev_step_done[slot] != nullptr) {
+                (void)cudaEventDestroy(ev_step_done[slot]);
+                ev_step_done[slot] = nullptr;
+            }
         }
         if (nccl_s != nullptr) {
             (void)cudaStreamDestroy(nccl_s);

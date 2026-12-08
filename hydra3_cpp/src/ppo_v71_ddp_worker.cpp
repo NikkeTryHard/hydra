@@ -67,7 +67,7 @@ void cp_s(void* d, const void* src, sz n, cudaMemcpyKind k, cudaStream_t s) {
     return ccap;
 }
 
-void enqueue_actor_allreduce(PpoDdpShared& sh, bool use_split) {
+void enqueue_actor_allreduce(PpoDdpShared& sh, sz slot, bool use_split) {
     const sz world = sh.ranks.size();
     if (!use_split) {
         sh.coll->allreduce_sum_f32(
@@ -84,7 +84,7 @@ void enqueue_actor_allreduce(PpoDdpShared& sh, bool use_split) {
         for (sz r = 0U; r < world; ++r) {
             cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp split wait dev");
             cuda_check(
-                cudaStreamWaitEvent(sh.nccl_streams[r], sh.ranks[r]->ev_stage[ku], 0U),
+                cudaStreamWaitEvent(sh.nccl_streams[r], sh.ranks[r]->ev_stage[slot][ku], 0U),
                 "ppo ddp split wait stage"
             );
         }
@@ -103,7 +103,7 @@ void enqueue_actor_allreduce(PpoDdpShared& sh, bool use_split) {
     for (sz r = 0U; r < world; ++r) {
         cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp split rec dev");
         cuda_check(
-            cudaEventRecord(sh.ranks[r]->ev_ar_done, sh.nccl_streams[r]),
+            cudaEventRecord(sh.ranks[r]->ev_ar_done[slot], sh.nccl_streams[r]),
             "ppo ddp split rec ar_done"
         );
     }
@@ -196,10 +196,79 @@ void rank_phase_rollout_and_ref_kl(PpoDdpShared& sh, sz r_idx) {
             }
         }
     }
-    cp_s(me.h_u32_pin->data(), me.arch.d_cursors, 16U, kD2H, me.train_s);
+    cp_s(me.h_u32_pin[0]->data(), me.arch.d_cursors, 16U, kD2H, me.train_s);
     cuda_check(cudaStreamSynchronize(me.train_s), "ppo ddp cur sync");
-    me.gen_n_dec = std::min(me.h_u32_pin->data()[0], me.arch.cap_dec);
-    me.gen_arch_ov = me.h_u32_pin->data()[3];
+    me.gen_n_dec = std::min(me.h_u32_pin[0]->data()[0], me.arch.cap_dec);
+    me.gen_arch_ov = me.h_u32_pin[0]->data()[3];
+
+    // Overlap faster ranks' ref-logp and GRP advantage compute with the slowest rank's rollout
+    // tail (neither reads sh.common_n_dec or mutates shared GRP/CRN/PFSP state).
+    if (me.gen_n_dec > 0U) {
+        const auto nd = static_cast<sz>(me.gen_n_dec);
+        if (!sh.critic_only && (sh.ph.kl_bc > 0.0F || sh.ph.kl_ema > 0.0F)) {
+            u8* const h_lc = me.h_lc_pin->data();
+            cp_s(h_lc, me.arch.legal_count, nd, kD2H, me.train_s);
+            cuda_check(cudaStreamSynchronize(me.train_s), "ppo ddp ref lc sync");
+            if (sh.ph.kl_bc > 0.0F && sh.ph.kl_ema > 0.0F) {
+                me.sp_col->compute_ref_cand_logp_pair(
+                    *me.anc,
+                    me.arch.anchor_cand_logp,
+                    *me.ema,
+                    me.arch.ema_cand_logp,
+                    *me.runner,
+                    me.arch,
+                    me.gen_n_dec,
+                    me.train_s,
+                    h_lc
+                );
+            } else if (sh.ph.kl_bc > 0.0F) {
+                me.sp_col->compute_ref_cand_logp(
+                    *me.anc,
+                    *me.runner,
+                    me.arch,
+                    me.gen_n_dec,
+                    me.arch.anchor_cand_logp,
+                    me.train_s,
+                    h_lc
+                );
+            } else {
+                me.sp_col->compute_ref_cand_logp(
+                    *me.ema,
+                    *me.runner,
+                    me.arch,
+                    me.gen_n_dec,
+                    me.arch.ema_cand_logp,
+                    me.train_s,
+                    h_lc
+                );
+            }
+        }
+        const V71PpoGrpContext gctx{
+            sh.opt,
+            sh.grp,
+            &me.arch,
+            &me.gv,
+            me.perm,
+            &me.grp_scratch,
+            me.train_s,
+            me.sp_g,
+            me.lg_g,
+            me.ccap
+        };
+        me.gen_has_grp = run_ppo_adv_and_critic_diag_rank(
+            gctx,
+            nd,
+            sh.done_gen,
+            sh.ph,
+            sh.crn_ema,
+            me.h_u8,
+            me.h_f,
+            me.adv_stats
+        );
+    } else {
+        me.gen_has_grp = false;
+        me.adv_stats = {};
+    }
 
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
@@ -222,125 +291,172 @@ void rank_phase_rollout_and_ref_kl(PpoDdpShared& sh, sz r_idx) {
         out.pfsp_pool_size = sh.ranks[0]->pool->size();
         sh.common_n_dec = (min_dec == std::numeric_limits<u32>::max()) ? 0U : min_dec;
         sh.gen_skip_empty = (sh.common_n_dec == 0U);
-    }
-    sh.bar->arrive_and_wait();
-    if (sh.has_failed() || sh.gen_skip_empty) {
-        return;
-    }
-
-    const auto nd = static_cast<sz>(me.gen_n_dec);
-    if (!sh.critic_only && (sh.ph.kl_bc > 0.0F || sh.ph.kl_ema > 0.0F)) {
-        u8* const h_lc = me.h_u8.data() + nd * 3U;
-        cp_s(h_lc, me.arch.legal_count, nd, kD2H, me.train_s);
-        cuda_check(cudaStreamSynchronize(me.train_s), "ppo ddp ref lc sync");
-        if (sh.ph.kl_bc > 0.0F && sh.ph.kl_ema > 0.0F) {
-            me.sp_col->compute_ref_cand_logp_pair(
-                *me.anc,
-                me.arch.anchor_cand_logp,
-                *me.ema,
-                me.arch.ema_cand_logp,
-                *me.runner,
-                me.arch,
-                me.gen_n_dec,
-                me.train_s,
-                h_lc
-            );
-        } else if (sh.ph.kl_bc > 0.0F) {
-            me.sp_col->compute_ref_cand_logp(
-                *me.anc,
-                *me.runner,
-                me.arch,
-                me.gen_n_dec,
-                me.arch.anchor_cand_logp,
-                me.train_s,
-                h_lc
-            );
-        } else {
-            me.sp_col->compute_ref_cand_logp(
-                *me.ema,
-                *me.runner,
-                me.arch,
-                me.gen_n_dec,
-                me.arch.ema_cand_logp,
-                me.train_s,
-                h_lc
+        if (!sh.gen_skip_empty) {
+            std::vector<V71PpoAdvRankStats> all_stats;
+            all_stats.reserve(sh.ranks.size());
+            bool hg_all = true;
+            for (const auto& rp : sh.ranks) {
+                all_stats.push_back(rp->adv_stats);
+                hg_all = hg_all && rp->gen_has_grp;
+            }
+            sh.gen_has_grp = hg_all;
+            finalize_ppo_adv_ddp_stats(
+                *sh.grp,
+                sh.done_gen,
+                o.grp_refresh_every,
+                sh.crn_ema,
+                all_stats,
+                out
             );
         }
     }
-    const V71PpoGrpContext gctx{
-        sh.opt,
-        sh.grp,
-        &me.arch,
-        &me.gv,
-        me.perm,
-        &me.grp_scratch,
-        me.train_s,
-        me.sp_g,
-        me.lg_g,
-        me.ccap
-    };
-    me.gen_has_grp = run_ppo_adv_and_critic_diag_rank(
-        gctx,
-        nd,
-        sh.done_gen,
-        sh.ph,
-        sh.crn_ema,
-        me.h_u8,
-        me.h_f,
-        me.adv_stats
-    );
+    sh.bar->arrive_and_wait();
+}
 
+struct ActorStepDesc {
+    int acc = 0;
+    int ep = 0;
+    bool bel = false;
+    bool use_split = false;
+    u64 step_salt = 0U;
+};
+
+void retire_actor_slot_r0(PpoDdpShared& sh, sz slot, int acc, int ep, bool bel, float lr) {
+    const V71PpoOptions& o = *sh.opt;
+    const sz world = sh.ranks.size();
+    V71PpoGenMetrics& out = *sh.cur_metrics;
+    out.eff_lr = double{lr};
+    bool any_nf = false;
+    for (const auto& rp : sh.ranks) {
+        any_nf = any_nf || rp->step_local_nf;
+    }
+    sh.step_any_nf = any_nf;
+    if (!sh.ep0_recorded && out.updates == 0U && ep == 0 && acc > 0) {
+        double kl_sum = 0.0;
+        double row_sum = 0.0;
+        for (const auto& rp : sh.ranks) {
+            for (int a = 0; a < rp->step_acc; ++a) {
+                const float* hm =
+                    rp->h_met_pin[slot]->data() + static_cast<sz>(a) * kPpoDdpMetStride;
+                kl_sum += double{hm[kRlMetEp0InitKl]};
+                row_sum += double{hm[kRlMetActorRows]};
+            }
+        }
+        if (row_sum > 0.0) {
+            out.ep0_init_kl = kl_sum / row_sum;
+        }
+        sh.ep0_recorded = true;
+    }
+    if (any_nf) {
+        ++out.nonfinite_skips;
+        sh.gen_had_nf_skip = true;
+        return;
+    }
+    const double gn = std::sqrt(std::max(0.0, double{sh.ranks[0]->step_local_gnsq}));
+    out.grad_norm_last = gn;
+    out.grad_norm_sum += gn;
+    out.grad_norm_max = std::max(out.grad_norm_max, gn);
+    out.grad_clipped_steps += (o.max_grad_norm > 0.0F && gn > double{o.max_grad_norm}) ? 1U : 0U;
+    out.belief_mbs += bel ? static_cast<u64>(world * static_cast<sz>(acc)) : 0U;
+    ++out.updates;
+    for (const auto& rp : sh.ranks) {
+        for (int a = 0; a < rp->step_acc; ++a) {
+            const float* hm = rp->h_met_pin[slot]->data() + static_cast<sz>(a) * kPpoDdpMetStride;
+            for (sz k = 0U; k < static_cast<sz>(kRlLossMetricCount); ++k) {
+                out.rl_loss[k] += double{hm[k]};
+            }
+            if (bel) {
+                out.b1_loss_sum += double{hm[kRlLossMetricCount]};
+                out.b2a_loss_sum += double{hm[kRlLossMetricCount + 1]};
+                out.b2b_loss_sum += double{hm[kRlLossMetricCount + 2]};
+            }
+            const float r0 = hm[kRlMetRatioMin];
+            if (r0 > 0.0F && r0 < 1.0e8F) {
+                out.ratio_min = std::min(out.ratio_min, double{r0});
+            }
+            out.ratio_max = std::max(out.ratio_max, double{hm[kRlMetRatioMax]});
+        }
+    }
+}
+
+void sync_and_retire_actor_slot(
+    PpoDdpShared& sh,
+    PpoDdpRankState& me,
+    sz r_idx,
+    sz slot,
+    int acc,
+    int ep,
+    bool bel,
+    float lr
+) {
+    cuda_check(cudaEventSynchronize(me.ev_step_done[slot]), "ppo ddp opt sync");
+    const sz met_n = static_cast<sz>(acc) * kPpoDdpMetStride;
+    me.step_local_gnsq = me.h_met_pin[slot]->data()[met_n];
+    me.step_local_nf = (me.h_u32_pin[slot]->data()[0] != 0U) || !std::isfinite(me.step_local_gnsq);
+    me.step_acc = acc;
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
         return;
     }
     if (r_idx == 0U) {
-        std::vector<V71PpoAdvRankStats> all_stats;
-        all_stats.reserve(sh.ranks.size());
-        bool hg_all = true;
-        for (const auto& rp : sh.ranks) {
-            all_stats.push_back(rp->adv_stats);
-            hg_all = hg_all && rp->gen_has_grp;
-        }
-        sh.gen_has_grp = hg_all;
-        finalize_ppo_adv_ddp_stats(
-            *sh.grp,
-            sh.done_gen,
-            o.grp_refresh_every,
-            sh.crn_ema,
-            all_stats,
-            *sh.cur_metrics
-        );
+        retire_actor_slot_r0(sh, slot, acc, ep, bel, lr);
     }
     sh.bar->arrive_and_wait();
+}
+
+void rank_drain_pending_actor_step(
+    PpoDdpShared& sh,
+    PpoDdpRankState& me,
+    sz r_idx,
+    PpoDdpPipeState& pipe
+) {
+    if (!pipe.has_prev) {
+        return;
+    }
+    sync_and_retire_actor_slot(
+        sh,
+        me,
+        r_idx,
+        pipe.prev_slot,
+        pipe.prev_acc,
+        pipe.prev_ep,
+        pipe.prev_bel,
+        pipe.prev_lr
+    );
+    if (sh.has_failed()) {
+        return;
+    }
+    if (sh.step_any_nf) {
+        me.ao->set_step(pipe.prev_step_before);
+        me.ao->zero_grad(me.train_s);
+    }
+    pipe.has_prev = false;
 }
 
 void rank_finish_actor_step(
     PpoDdpShared& sh,
     PpoDdpRankState& me,
     sz r_idx,
-    int acc,
-    int ep,
-    bool bel,
-    bool use_split,
-    u64 step_salt
+    PpoDdpPipeState& pipe,
+    const ActorStepDesc& sd
 ) {
     const V71PpoOptions& o = *sh.opt;
     const sz world = sh.ranks.size();
     cudaStream_t s = me.train_s;
+    const sz cur = pipe.next_slot;
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
         return;
     }
     if (r_idx == 0U) {
-        enqueue_actor_allreduce(sh, use_split);
+        enqueue_actor_allreduce(sh, cur, sd.use_split);
     }
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
         return;
     }
-    if (use_split) {
-        cuda_check(cudaStreamWaitEvent(s, me.ev_ar_done, 0U), "ppo ddp wait ar_done");
+    if (sd.use_split) {
+        cuda_check(cudaStreamWaitEvent(s, me.ev_ar_done[cur], 0U), "ppo ddp wait ar_done");
     }
     const auto nxt = static_cast<float>(static_cast<u64>(me.ao->step()) + 1U);
     const float ws =
@@ -356,89 +472,57 @@ void rank_finish_actor_step(
         o.weight_decay,
         o.max_grad_norm,
         o.grad_accum,
-        derive_seed(sh.gen_seed, "v71/sr", step_salt)
+        derive_seed(sh.gen_seed, "v71/sr", sd.step_salt)
     };
-    oc.grad_scale = 1.0F / static_cast<float>(world * static_cast<sz>(acc));
+    oc.grad_scale = 1.0F / static_cast<float>(world * static_cast<sz>(sd.acc));
 
-    const u32 prev = me.ao->step();
+    const u32 step_before = me.ao->step();
     me.trainer->optimizer_step(*me.act, *me.ao, oc, me.anc.get(), s);
-    const sz met_n = static_cast<sz>(acc) * kPpoDdpMetStride;
-    cp_s(me.h_met_pin->data(), me.d_met_stage, met_n * 4U, kD2H, s);
-    cp_s(me.h_met_pin->data() + met_n, me.ao->grad_norm_sq(), 4U, kD2H, s);
-    cp_s(me.h_u32_pin->data(), me.ao->nonfinite_flag(), 4U, kD2H, s);
-    cuda_check(cudaStreamSynchronize(s), "ppo ddp opt sync");
+    const sz met_n = static_cast<sz>(sd.acc) * kPpoDdpMetStride;
+    cp_s(me.h_met_pin[cur]->data(), me.d_met_stage, met_n * 4U, kD2H, s);
+    cp_s(me.h_met_pin[cur]->data() + met_n, me.ao->grad_norm_sq(), 4U, kD2H, s);
+    cp_s(me.h_u32_pin[cur]->data(), me.ao->nonfinite_flag(), 4U, kD2H, s);
+    cuda_check(cudaEventRecord(me.ev_step_done[cur], s), "ppo ddp rec step_done");
+    pipe.next_slot = 1U - cur;
 
-    me.step_local_gnsq = me.h_met_pin->data()[met_n];
-    me.step_local_nf = (me.h_u32_pin->data()[0] != 0U) || !std::isfinite(me.step_local_gnsq);
-    me.step_acc = acc;
-
-    sh.bar->arrive_and_wait();
-    if (sh.has_failed()) {
-        return;
-    }
-    if (r_idx == 0U) {
-        V71PpoGenMetrics& out = *sh.cur_metrics;
-        out.eff_lr = double{lr};
-        bool any_nf = false;
-        for (const auto& rp : sh.ranks) {
-            any_nf = any_nf || rp->step_local_nf;
+    // 1-step host pipelining: retire `prev_slot` while `cur` executes on GPU.
+    if (pipe.has_prev) {
+        sync_and_retire_actor_slot(
+            sh,
+            me,
+            r_idx,
+            pipe.prev_slot,
+            pipe.prev_acc,
+            pipe.prev_ep,
+            pipe.prev_bel,
+            pipe.prev_lr
+        );
+        if (sh.has_failed()) {
+            return;
         }
-        sh.step_any_nf = any_nf;
-        if (!sh.ep0_recorded && out.updates == 0U && ep == 0 && acc > 0) {
-            double kl_sum = 0.0;
-            double row_sum = 0.0;
-            for (const auto& rp : sh.ranks) {
-                for (int a = 0; a < rp->step_acc; ++a) {
-                    const float* hm = rp->h_met_pin->data() + static_cast<sz>(a) * kPpoDdpMetStride;
-                    kl_sum += double{hm[kRlMetEp0InitKl]};
-                    row_sum += double{hm[kRlMetActorRows]};
-                }
+        if (sh.step_any_nf) {
+            // Rare nonfinite on `prev`: drain already-enqueued `cur` before aligning step state.
+            sync_and_retire_actor_slot(sh, me, r_idx, cur, sd.acc, sd.ep, sd.bel, lr);
+            if (sh.has_failed()) {
+                return;
             }
-            if (row_sum > 0.0) {
-                out.ep0_init_kl = kl_sum / row_sum;
+            if (sh.step_any_nf) {
+                me.ao->set_step(pipe.prev_step_before);
+                me.ao->zero_grad(s);
+            } else {
+                me.ao->set_step(pipe.prev_step_before + 1U);
             }
-            sh.ep0_recorded = true;
-        }
-        if (any_nf) {
-            ++out.nonfinite_skips;
-            sh.gen_had_nf_skip = true;
-        } else {
-            const double gn = std::sqrt(std::max(0.0, double{sh.ranks[0]->step_local_gnsq}));
-            out.grad_norm_last = gn;
-            out.grad_norm_sum += gn;
-            out.grad_norm_max = std::max(out.grad_norm_max, gn);
-            out.grad_clipped_steps +=
-                (o.max_grad_norm > 0.0F && gn > double{o.max_grad_norm}) ? 1U : 0U;
-            out.belief_mbs += bel ? static_cast<u64>(world * static_cast<sz>(acc)) : 0U;
-            ++out.updates;
-            for (const auto& rp : sh.ranks) {
-                for (int a = 0; a < rp->step_acc; ++a) {
-                    const float* hm = rp->h_met_pin->data() + static_cast<sz>(a) * kPpoDdpMetStride;
-                    for (sz k = 0U; k < static_cast<sz>(kRlLossMetricCount); ++k) {
-                        out.rl_loss[k] += double{hm[k]};
-                    }
-                    if (bel) {
-                        out.b1_loss_sum += double{hm[kRlLossMetricCount]};
-                        out.b2a_loss_sum += double{hm[kRlLossMetricCount + 1]};
-                        out.b2b_loss_sum += double{hm[kRlLossMetricCount + 2]};
-                    }
-                    const float r0 = hm[kRlMetRatioMin];
-                    if (r0 > 0.0F && r0 < 1.0e8F) {
-                        out.ratio_min = std::min(out.ratio_min, double{r0});
-                    }
-                    out.ratio_max = std::max(out.ratio_max, double{hm[kRlMetRatioMax]});
-                }
-            }
+            pipe.has_prev = false;
+            return;
         }
     }
-    sh.bar->arrive_and_wait();
-    if (sh.has_failed()) {
-        return;
-    }
-    if (sh.step_any_nf) {
-        me.ao->set_step(prev);
-        me.ao->zero_grad(s);
-    }
+    pipe.has_prev = true;
+    pipe.prev_slot = cur;
+    pipe.prev_acc = sd.acc;
+    pipe.prev_ep = sd.ep;
+    pipe.prev_bel = sd.bel;
+    pipe.prev_lr = lr;
+    pipe.prev_step_before = step_before;
 }
 
 struct ActorMicroCtx {
@@ -539,7 +623,8 @@ void exec_actor_microbatch(
     int tc,
     int acc,
     bool use_graph,
-    bool use_split
+    bool use_split,
+    sz pipe_slot
 ) {
     PpoDdpRankState& me = *ctx.me;
     const PpoDdpShared& sh = *ctx.sh;
@@ -597,7 +682,7 @@ void exec_actor_microbatch(
         } else {
             run_s0();
         }
-        cuda_check(cudaEventRecord(me.ev_stage[0], s), "ppo ddp rec stage0");
+        cuda_check(cudaEventRecord(me.ev_stage[pipe_slot][0], s), "ppo ddp rec stage0");
         for (int k = 1; k < sh.stage_plan.num_stages; ++k) {
             const auto ku = static_cast<sz>(k);
             const V71EncBwdRange rng_k = sh.stage_plan.enc_ranges[ku - 1U];
@@ -610,7 +695,7 @@ void exec_actor_microbatch(
             } else {
                 run_sk();
             }
-            cuda_check(cudaEventRecord(me.ev_stage[ku], s), "ppo ddp rec stagek");
+            cuda_check(cudaEventRecord(me.ev_stage[pipe_slot][ku], s), "ppo ddp rec stagek");
         }
         me.tws->h100_dw_overwrite_active = false;
         return;
@@ -694,6 +779,7 @@ void rank_phase_actor_epochs(PpoDdpShared& sh, sz r_idx) {
     const int min_tail = std::max(1, o.grad_accum / 2);
     const bool can_split = sh.all_h100 && !co && (sh.stage_plan.num_stages > 1);
     u64 step_salt = 0U;
+    PpoDdpPipeState pipe{};
     me.gen_max_cands = 0U;
     me.gen_last_b = 0;
 
@@ -728,13 +814,14 @@ void rank_phase_actor_epochs(PpoDdpShared& sh, sz r_idx) {
                 me.is_h100 && (b == o.minibatch) && (tc > 0) && h100_ppo_graphs_enabled(s);
             const bool use_split = can_split && will_step && !drop_tail && (b == o.minibatch);
 
-            exec_actor_microbatch(mctx, pos, b, tc, acc, use_graph, use_split);
+            exec_actor_microbatch(mctx, pos, b, tc, acc, use_graph, use_split, pipe.next_slot);
             ++acc;
             if (will_step) {
                 if (drop_tail) {
                     me.ao->zero_grad(s);
                 } else {
-                    rank_finish_actor_step(sh, me, r_idx, acc, ep, bel, use_split, step_salt++);
+                    const ActorStepDesc sd{acc, ep, bel, use_split, step_salt++};
+                    rank_finish_actor_step(sh, me, r_idx, pipe, sd);
                     if (sh.has_failed()) {
                         return;
                     }
@@ -744,6 +831,10 @@ void rank_phase_actor_epochs(PpoDdpShared& sh, sz r_idx) {
             }
         }
     }
+    rank_drain_pending_actor_step(sh, me, r_idx, pipe);
+    if (sh.has_failed()) {
+        return;
+    }
 
     if (!co && sh.cur_metrics->updates > 0U && me.ema != nullptr) {
         const sz n = me.act->total_numel();
@@ -752,9 +843,9 @@ void rank_phase_actor_epochs(PpoDdpShared& sh, sz r_idx) {
             me.ema->sync_bf16_from_f32(false, 0ULL, me.ao->step(), s);
         }
     }
-    cp_s(me.h_u32_pin->data(), me.meta + 1, 4U, kD2H, s);
+    cp_s(me.h_u32_pin[0]->data(), me.meta + 1, 4U, kD2H, s);
     cuda_check(cudaStreamSynchronize(s), "ppo ddp ov sync");
-    me.gen_cand_ov = me.h_u32_pin->data()[0];
+    me.gen_cand_ov = me.h_u32_pin[0]->data()[0];
 
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
@@ -935,10 +1026,19 @@ void init_ppo_ddp_rank(
         cudaStreamCreateWithPriority(&c.nccl_s, cudaStreamNonBlocking, gp),
         "ppo ddp nccl stream"
     );
-    for (cudaEvent_t& ev : c.ev_stage) {
-        cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ppo ddp stage ev");
+    for (sz slot = 0U; slot < 2U; ++slot) {
+        for (cudaEvent_t& ev : c.ev_stage[slot]) {
+            cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ppo ddp stage ev");
+        }
+        cuda_check(
+            cudaEventCreateWithFlags(&c.ev_ar_done[slot], cudaEventDisableTiming),
+            "ppo ddp ar ev"
+        );
+        cuda_check(
+            cudaEventCreateWithFlags(&c.ev_step_done[slot], cudaEventDisableTiming),
+            "ppo ddp step ev"
+        );
     }
-    cuda_check(cudaEventCreateWithFlags(&c.ev_ar_done, cudaEventDisableTiming), "ppo ddp ar ev");
 
     c.act = std::make_unique<V71PolicyParams>(act_cfg, o.precision);
     c.anc = std::make_unique<V71PolicyParams>(act_cfg, o.precision);
@@ -1041,10 +1141,12 @@ void init_ppo_ddp_rank(
         tie(g.dst_anchor_lp, g.dst_ema_lp, w.value_4c, g.dst_ret_v4, g.dst_cw);
     c.h_u8.resize(static_cast<sz>(cd) * 5U);
     c.h_f.resize(static_cast<sz>(cd) * 9U);
-    c.h_met_pin = std::make_unique<cli::PinnedBuffer<float>>(
-        static_cast<sz>(std::max(1, o.grad_accum)) * kPpoDdpMetStride + 1U
-    );
-    c.h_u32_pin = std::make_unique<cli::PinnedBuffer<u32>>(8U);
+    const sz met_pin_elems = static_cast<sz>(std::max(1, o.grad_accum)) * kPpoDdpMetStride + 1U;
+    for (sz slot = 0U; slot < 2U; ++slot) {
+        c.h_met_pin[slot] = std::make_unique<cli::PinnedBuffer<float>>(met_pin_elems);
+        c.h_u32_pin[slot] = std::make_unique<cli::PinnedBuffer<u32>>(8U);
+    }
+    c.h_lc_pin = std::make_unique<cli::PinnedBuffer<u8>>(static_cast<sz>(cd));
     cuda_check(cudaStreamSynchronize(c.train_s), "ppo ddp rank init sync");
 }
 

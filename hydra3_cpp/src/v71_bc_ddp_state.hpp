@@ -112,6 +112,7 @@ struct RankState {
 
     std::unique_ptr<V71TrainWorkspace> tws;
     std::unique_ptr<V71PolicyTrainer> trainer;
+    std::unique_ptr<V71PolicyRunner> eval_runner;
     std::unique_ptr<V71BcGraphRunnerG4> graph_g4;
     std::unique_ptr<V71BcGraphRunnerH100> graph_h100;
     MbGpuBufs mb;
