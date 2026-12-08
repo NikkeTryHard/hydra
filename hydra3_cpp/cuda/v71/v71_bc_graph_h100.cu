@@ -354,7 +354,13 @@ template <typename Fn>
         return false;
     }
     cudaGraphExec_t exec = nullptr;
-    const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0ULL);
+    cudaError_t inst_err =
+        cudaGraphInstantiate(&exec, graph, cudaGraphInstantiateFlagUseNodePriority);
+    if (inst_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        exec = nullptr;
+        inst_err = cudaGraphInstantiate(&exec, graph, 0ULL);
+    }
     (void)cudaGraphDestroy(graph);
     if (inst_err != cudaSuccess || exec == nullptr) {
         if (exec != nullptr) {

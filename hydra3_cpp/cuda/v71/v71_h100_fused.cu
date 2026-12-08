@@ -744,7 +744,7 @@ bool try_launch_v71_gelu_erff_bwd_bf16_h100(
             (static_cast<unsigned int>(cfg.rows) + static_cast<unsigned int>(kGeluF8By) - 1U) /
             static_cast<unsigned int>(kGeluF8By);
         const unsigned int max_ctas =
-            static_cast<unsigned int>(std::max(1, query_cur_sm_count() * 5));
+            static_cast<unsigned int>(std::max(1, detail::query_cur_bwd_sm_count() * 5));
         const unsigned int gy = std::min(rb, std::max(1U, max_ctas / gx));
         const dim3 grid(gx, gy);
         const dim3 block(
@@ -762,7 +762,7 @@ bool try_launch_v71_gelu_erff_bwd_bf16_h100(
             (static_cast<unsigned int>(cfg.rows) + static_cast<unsigned int>(kGeluF32By) - 1U) /
             static_cast<unsigned int>(kGeluF32By);
         const unsigned int max_ctas =
-            static_cast<unsigned int>(std::max(1, query_cur_sm_count() * 5));
+            static_cast<unsigned int>(std::max(1, detail::query_cur_bwd_sm_count() * 5));
         const unsigned int gy = std::min(rb, std::max(1U, max_ctas / gx));
         const dim3 grid(gx, gy);
         const dim3 block(

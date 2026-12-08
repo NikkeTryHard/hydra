@@ -10,6 +10,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_ffn_evt.cuh"
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
@@ -97,6 +98,7 @@ void v71_pin_h100_l2_window(
     std::size_t num_bytes,
     bool is_h100
 ) noexcept;
+[[nodiscard]] bool h100_attn_store_raw() noexcept;
 [[nodiscard]] V71BlockActs v71_slice_block_acts(
     const V71BlockActs& src,
     int strip_idx,
@@ -372,14 +374,81 @@ void v71_backward_encoder_w3_g4_range(
             float* dff_f = g4_w4 ? nullptr : ws.dff_tmp;
             auto* dff_b = g4_w4 ? ws.dff_tmp_bf16 : nullptr;
             pull_post(s_ff + 1, ba.ff_out_pre, ffp_bf, b_ids.post_ff_norm, ba.ff_post_rstd, s0);
-            enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
-            const int s1 = take_slot();
-            const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
-            const float* fb = g4_w4 ? w(b_ids.ff0_b) : kN;
-            const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
-            const kernels::GeluBf16G4Views
-                gv{fpre_f, fb, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
-            kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT_s, F, g4_w4}, gv, s);
+            bool used_ff2_evt = false;
+            int s1 = -1;
+            if (g4_w4 && is_h100 && ws.h100_ff_pre_has_bias && (dy_buf[0] != dy_buf[1])) {
+                s1 = take_slot();
+                const bool dual_ff2 = use_dual && (ba.ff_act_bf16 != nullptr);
+                if (dual_ff2) {
+                    cuda_check(cudaEventRecord(ctx.ev_dy_ready[s0], s), "v71 bwd rec ff2 dy_ready");
+                }
+                const kernels::H100Ff2DgeluEvtArgs ff2_args{
+                    BT_s,
+                    F,
+                    W,
+                    dy_buf[s0],
+                    p.bf16_ptr(b_ids.ff2_w),
+                    ba.ff_pre_bf16,
+                    dy_buf[s1],
+                    g(b_ids.ff0_b),
+                    ctx.cublas->workspace(),
+                    ctx.cublas->workspace_bytes(),
+                    true
+                };
+                used_ff2_evt = kernels::try_launch_v71_ff2_dx_dgelu_dbias_h100(ff2_args, s);
+                if (used_ff2_evt) {
+                    const bool acc_dw = !dw_overwrite;
+                    if (dual_ff2) {
+                        cuda_check(
+                            cudaStreamWaitEvent(ctx.aux_stream, ctx.ev_dy_ready[s0], 0U),
+                            "aux wait ff2 dy"
+                        );
+                        run_dw(
+                            ctx.aux_cublas,
+                            ctx.aux_stream,
+                            BT_s,
+                            W,
+                            F,
+                            nullptr,
+                            ba.ff_act_bf16,
+                            b_ids.ff2_w,
+                            dy_buf[s0],
+                            acc_dw
+                        );
+                        cuda_check(
+                            cudaEventRecord(ctx.ev_dw_free[s0], ctx.aux_stream),
+                            "v71 bwd rec ff2 dw_free"
+                        );
+                        slot_busy[s0] = true;
+                    } else {
+                        run_dw(
+                            ctx.cublas,
+                            s,
+                            BT_s,
+                            W,
+                            F,
+                            ba.ff_act,
+                            ba.ff_act_bf16,
+                            b_ids.ff2_w,
+                            dy_buf[s0],
+                            acc_dw
+                        );
+                    }
+                }
+            }
+            if (!used_ff2_evt) {
+                enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
+                if (s1 < 0) {
+                    s1 = take_slot();
+                }
+                const bool need_bias = g4_w4 && !ws.h100_ff_pre_has_bias;
+                const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
+                const float* fb = need_bias ? w(b_ids.ff0_b) : kN;
+                const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
+                const kernels::GeluBf16G4Views
+                    gv{fpre_f, fb, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
+                kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT_s, F, need_bias}, gv, s);
+            }
             enc_lin(F, W, s1, ba.ln_ff_bf16, ba.ln_ff, b_ids.ff0_w, dx0_f, dx0_b);
             const Bf16* xff_b = g4_w5 ? ba.x_ff_in_bf16 : kN;
             rms_sub(ba.x_ff_in, xff_b, b_ids.norm_ff, ba.ln_ff_rstd, dx0_f, dx0_b, s_ff);
@@ -407,7 +476,7 @@ void v71_backward_encoder_w3_g4_range(
                     fq_cfg{B_s, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
                 const kernels::AttnG1FusedQkBwdViews fq_v{
                     ba.qgkv_bf16,
-                    nullptr,  // DF1b: recomputes attn_raw = P @ V in-register
+                    h100_attn_store_raw() ? ba.attn_raw_bf16 : nullptr,
                     dx1_b,
                     qw,
                     kw,
@@ -627,9 +696,9 @@ void V71PolicyTrainer::ensure_aux_ready() {
                 cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
                 "V71PolicyTrainer::ensure_aux_ready stream priority range"
             );
-            (void)least_pri;
+            const int aux_pri = aux_train_stream_priority(least_pri, greatest_pri);
             cuda_check(
-                cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
+                cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_pri),
                 "V71PolicyTrainer::ensure_aux_ready create aux_stream"
             );
         }

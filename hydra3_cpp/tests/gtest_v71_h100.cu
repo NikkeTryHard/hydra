@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/cublas_ctx.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_ffn_evt.cuh"
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
@@ -2100,6 +2102,203 @@ TEST(V71H100Opt, WaveH6HopperKernelsParity) {
                 EXPECT_NEAR(out_syf[r * static_cast<Sz>(kW) + c], x * rs * h_sg[c], 1e-4F);
             }
         }
+    }
+}
+
+TEST(V71H100Opt, BeliefBilinearBwdH100Parity) {
+    for (int rank : {128, 196}) {
+        constexpr int kB = 12;
+        const Sz n_t = static_cast<Sz>(kB) * 34U * static_cast<Sz>(rank);
+        const Sz n_s1 = static_cast<Sz>(kB) * 4U * static_cast<Sz>(rank);
+        const Sz n_s2 = static_cast<Sz>(kB) * 3U * static_cast<Sz>(rank);
+        const Sz n_l1 = static_cast<Sz>(kB) * 34U * 4U;
+        const Sz n_l2 = static_cast<Sz>(kB) * 3U * 34U;
+        const auto h_b1t = rand_f32(n_t, static_cast<std::uint32_t>(1800 + rank), -0.8F, 0.8F);
+        const auto h_b1s = rand_f32(n_s1, static_cast<std::uint32_t>(1801 + rank), -0.8F, 0.8F);
+        const auto h_b2t = rand_f32(n_t, static_cast<std::uint32_t>(1802 + rank), -0.8F, 0.8F);
+        const auto h_b2s = rand_f32(n_s2, static_cast<std::uint32_t>(1803 + rank), -0.8F, 0.8F);
+        const auto h_dl1 = rand_f32(n_l1, static_cast<std::uint32_t>(1804 + rank), -0.5F, 0.5F);
+        const auto h_dl2 = rand_f32(n_l2, static_cast<std::uint32_t>(1805 + rank), -0.5F, 0.5F);
+        const std::vector<float> h_b1b_init = {0.25F, -0.5F, 0.125F, 0.75F};
+        const std::vector<float> h_b2b_init = {-0.375F};
+
+        DevBuf<float> d_b1t(n_t), d_b1s(n_s1), d_b2t(n_t), d_b2s(n_s2), d_dl1(n_l1), d_dl2(n_l2);
+        DevBuf<float> d_db1t(n_t), d_db1s(n_s1), d_db1b(4U), d_db2t(n_t), d_db2s(n_s2), d_db2b(1U);
+        d_b1t.upload(h_b1t);
+        d_b1s.upload(h_b1s);
+        d_b2t.upload(h_b2t);
+        d_b2s.upload(h_b2s);
+        d_dl1.upload(h_dl1);
+        d_dl2.upload(h_dl2);
+        d_db1b.upload(h_b1b_init);
+        d_db2b.upload(h_b2b_init);
+
+        const vk::BeliefV71Config cfg{kB, rank};
+        const vk::BeliefV71BwdViews v{
+            .b1_tile = d_b1t.ptr,
+            .b1_seat = d_b1s.ptr,
+            .b2b_tile = d_b2t.ptr,
+            .b2b_seat = d_b2s.ptr,
+            .db1_logits = d_dl1.ptr,
+            .db2b_logits = d_dl2.ptr,
+            .db1_tile = d_db1t.ptr,
+            .db1_seat = d_db1s.ptr,
+            .db1_bias = d_db1b.ptr,
+            .db2b_tile = d_db2t.ptr,
+            .db2b_seat = d_db2s.ptr,
+            .db2b_bias = d_db2b.ptr,
+        };
+        EXPECT_TRUE(vk::try_launch_v71_belief_bilinear_bwd_h100(cfg, v, nullptr));
+        hydra3::cuda_check(cudaDeviceSynchronize(), "h6b belief bwd sync");
+
+        const float inv_sr = 1.0F / std::sqrt(static_cast<float>(rank));
+        std::vector<float> ref_db1t(n_t, 0.0F), ref_db1s(n_s1, 0.0F);
+        std::vector<float> ref_db2t(n_t, 0.0F), ref_db2s(n_s2, 0.0F);
+        std::vector<float> ref_db1b = h_b1b_init;
+        std::vector<float> ref_db2b = h_b2b_init;
+        for (Sz b = 0U; b < static_cast<Sz>(kB); ++b) {
+            for (Sz t = 0U; t < 34U; ++t) {
+                for (Sz s = 0U; s < 4U; ++s) {
+                    const float dl = h_dl1[(b * 34U + t) * 4U + s];
+                    ref_db1b[s] += dl;
+                    const float g = dl * inv_sr;
+                    for (Sz r = 0U; r < static_cast<Sz>(rank); ++r) {
+                        ref_db1t[(b * 34U + t) * static_cast<Sz>(rank) + r] +=
+                            g * h_b1s[(b * 4U + s) * static_cast<Sz>(rank) + r];
+                        ref_db1s[(b * 4U + s) * static_cast<Sz>(rank) + r] +=
+                            g * h_b1t[(b * 34U + t) * static_cast<Sz>(rank) + r];
+                    }
+                }
+                for (Sz s = 0U; s < 3U; ++s) {
+                    const float dl = h_dl2[(b * 3U + s) * 34U + t];
+                    ref_db2b[0] += dl;
+                    const float g = dl * inv_sr;
+                    for (Sz r = 0U; r < static_cast<Sz>(rank); ++r) {
+                        ref_db2t[(b * 34U + t) * static_cast<Sz>(rank) + r] +=
+                            g * h_b2s[(b * 3U + s) * static_cast<Sz>(rank) + r];
+                        ref_db2s[(b * 3U + s) * static_cast<Sz>(rank) + r] +=
+                            g * h_b2t[(b * 34U + t) * static_cast<Sz>(rank) + r];
+                    }
+                }
+            }
+        }
+        EXPECT_LE(max_abs_diff(ref_db1t, d_db1t.download()), 1e-4F);
+        EXPECT_LE(max_abs_diff(ref_db1s, d_db1s.download()), 2e-4F);
+        EXPECT_LE(max_abs_diff(ref_db1b, d_db1b.download()), 5e-4F);
+        EXPECT_LE(max_abs_diff(ref_db2t, d_db2t.download()), 1e-4F);
+        EXPECT_LE(max_abs_diff(ref_db2s, d_db2s.download()), 2e-4F);
+        EXPECT_LE(max_abs_diff(ref_db2b, d_db2b.download()), 5e-4F);
+    }
+}
+
+TEST(V71H100Opt, CutlassFfnEvtParityAndAccum) {
+    constexpr int kW = 512;
+    constexpr int kF = 1408;
+    constexpr float kInvSqrt2 = 0.70710678118654752440F;
+    constexpr float kInvSqrt2Pi = 0.39894228040143267794F;
+    hydra3::CublasLtContext cublas(32U * 1024U * 1024U);
+
+    // Test both odd M-tiles (BT=312 -> exact B=8 gtest_v71_g4_wave6 shape) and even M-tiles (BT=512).
+    for (int bt : {312, 512}) {
+        const Sz n_x = static_cast<Sz>(bt) * kW;
+        const Sz n_w1 = static_cast<Sz>(kF) * kW;
+        const Sz n_w2 = static_cast<Sz>(kW) * kF;
+        const Sz n_h = static_cast<Sz>(bt) * kF;
+
+        const auto h_x = to_bf16(rand_f32(n_x, static_cast<std::uint32_t>(2100 + bt), -0.5F, 0.5F));
+        const auto h_w1 =
+            to_bf16(rand_f32(n_w1, static_cast<std::uint32_t>(2101 + bt), -0.15F, 0.15F));
+        const auto h_b1 = rand_f32(kF, static_cast<std::uint32_t>(2102 + bt), -0.3F, 0.3F);
+        const auto h_dout =
+            to_bf16(rand_f32(n_x, static_cast<std::uint32_t>(2103 + bt), -0.5F, 0.5F));
+        const auto h_w2 =
+            to_bf16(rand_f32(n_w2, static_cast<std::uint32_t>(2104 + bt), -0.15F, 0.15F));
+
+        DevBuf<Bf16> d_x(n_x), d_w1(n_w1), d_pre(n_h), d_act_tr(n_h), d_act_rn(n_h);
+        DevBuf<Bf16> d_dout(n_x), d_w2(n_w2), d_dpre(n_h);
+        DevBuf<float> d_b1(kF), d_db1(kF);
+        d_x.upload(h_x);
+        d_w1.upload(h_w1);
+        d_b1.upload(h_b1);
+        d_dout.upload(h_dout);
+        d_w2.upload(h_w2);
+
+        const vk::H100Ff0GeluEvtArgs
+            ff0_tr{bt, kF, kW, d_x.ptr, d_w1.ptr, d_b1.ptr, d_pre.ptr, d_act_tr.ptr};
+        if (!vk::try_launch_v71_ff0_fwd_bias_gelu_h100(ff0_tr, nullptr)) {
+            GTEST_SKIP() << "CUTLASS sm_90a FFN EVT unavailable on this build/device";
+        }
+        const vk::H100Ff0GeluEvtArgs
+            ff0_rn{bt, kF, kW, d_x.ptr, d_w1.ptr, d_b1.ptr, nullptr, d_act_rn.ptr};
+        ASSERT_TRUE(vk::try_launch_v71_ff0_fwd_bias_gelu_h100(ff0_rn, nullptr));
+
+        // Seed db1 with a non-zero initial vector and run twice to verify accumulate_dbias (+=).
+        const auto h_db1_init = rand_f32(kF, static_cast<std::uint32_t>(2105 + bt), -0.5F, 0.5F);
+        d_db1.upload(h_db1_init);
+        const vk::H100Ff2DgeluEvtArgs ff2_bwd{
+            bt,
+            kF,
+            kW,
+            d_dout.ptr,
+            d_w2.ptr,
+            d_pre.ptr,
+            d_dpre.ptr,
+            d_db1.ptr,
+            cublas.workspace(),
+            cublas.workspace_bytes(),
+            true
+        };
+        ASSERT_TRUE(vk::try_launch_v71_ff2_dx_dgelu_dbias_h100(ff2_bwd, nullptr));
+        ASSERT_TRUE(vk::try_launch_v71_ff2_dx_dgelu_dbias_h100(ff2_bwd, nullptr));
+        hydra3::cuda_check(cudaDeviceSynchronize(), "h6b cutlass ffn evt sync");
+
+        // 1. Runner vs Trainer bit-exact 0.0F parity when pre_bf16_out == nullptr.
+        const auto out_act_tr = from_bf16(d_act_tr.download());
+        const auto out_act_rn = from_bf16(d_act_rn.download());
+        EXPECT_FLOAT_EQ(max_abs_diff(out_act_tr, out_act_rn), 0.0F);
+
+        // 2. Compare against cuBLASLt + exact CPU GELU/dGELU reference.
+        DevBuf<Bf16> d_ref_pre(n_h), d_ref_dh(n_h);
+        cublas.linear_bf16(
+            bt,
+            kF,
+            kW,
+            d_x.ptr,
+            d_w1.ptr,
+            nullptr,
+            d_ref_pre.ptr,
+            hydra3::GemmEpilogue::Default,
+            nullptr,
+            nullptr
+        );
+        cublas.linear_bwd_dx_bf16(bt, kW, kF, d_dout.ptr, d_w2.ptr, d_ref_dh.ptr, false, nullptr);
+        hydra3::cuda_check(cudaDeviceSynchronize(), "h6b cutlass ref cublas sync");
+
+        const auto ref_pre_raw = from_bf16(d_ref_pre.download());
+        const auto ref_dh = from_bf16(d_ref_dh.download());
+        const auto out_pre = from_bf16(d_pre.download());
+        const auto out_dpre = from_bf16(d_dpre.download());
+        const auto out_db1 = d_db1.download();
+
+        std::vector<float> ref_pre(n_h), ref_act(n_h), ref_dpre(n_h);
+        std::vector<float> ref_db1 = h_db1_init;
+        for (Sz r = 0U; r < static_cast<Sz>(bt); ++r) {
+            for (Sz c = 0U; c < static_cast<Sz>(kF); ++c) {
+                const Sz idx = r * kF + c;
+                const float z = __bfloat162float(__float2bfloat16_rn(ref_pre_raw[idx] + h_b1[c]));
+                ref_pre[idx] = z;
+                const float cdf = 0.5F * (1.0F + std::erff(z * kInvSqrt2));
+                const float pdf = kInvSqrt2Pi * std::expf(-0.5F * z * z);
+                ref_act[idx] = z * cdf;
+                const float dp = ref_dh[idx] * (cdf + z * pdf);
+                ref_dpre[idx] = dp;
+                ref_db1[c] += 2.0F * dp;
+            }
+        }
+        EXPECT_LE(max_abs_diff(ref_pre, out_pre), 2.5e-2F);
+        EXPECT_LE(max_abs_diff(ref_act, out_act_tr), 2.5e-2F);
+        EXPECT_LE(max_abs_diff(ref_dpre, out_dpre), 3.0e-2F);
+        EXPECT_LE(max_abs_diff(ref_db1, out_db1), 0.35F);
     }
 }
 

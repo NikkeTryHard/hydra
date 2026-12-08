@@ -110,13 +110,43 @@ struct DeviceProfile {
 
 [[nodiscard]] const DeviceProfile& query_device_profile() noexcept;
 
-/// Returns the main training stream priority: on G4 (`is_g4`), yields one step
-/// below `greatest_pri` so `aux_stream_` weight-gradient kernels break SMEM starvation.
+/// Reserve SMs on Hopper DDP (`world > 1`) for concurrent NCCL CTAs so persistent
+/// backward kernels do not spill into a 2nd wave (`sm_eff = sm_count - reserved`).
+void set_h100_ddp_reserved_sms(int count) noexcept;
+[[nodiscard]] int query_h100_ddp_reserved_sms() noexcept;
+
+struct ScopedH100DdpReservedSms {
+    int prev = 0;
+
+    explicit ScopedH100DdpReservedSms(int count) noexcept : prev(query_h100_ddp_reserved_sms()) {
+        set_h100_ddp_reserved_sms(count);
+    }
+
+    ~ScopedH100DdpReservedSms() noexcept {
+        set_h100_ddp_reserved_sms(prev);
+    }
+
+    ScopedH100DdpReservedSms(const ScopedH100DdpReservedSms&) = delete;
+    ScopedH100DdpReservedSms& operator=(const ScopedH100DdpReservedSms&) = delete;
+    ScopedH100DdpReservedSms(ScopedH100DdpReservedSms&&) = delete;
+    ScopedH100DdpReservedSms& operator=(ScopedH100DdpReservedSms&&) = delete;
+};
+
+/// Returns the main training stream priority:
+/// - Non-G4: `greatest_pri`
+/// - G4 (non-H100): one step below `greatest_pri` so `aux_stream_` (`greatest_pri`) outranks main
+/// - H100: two steps below `greatest_pri` so 3-tier `nccl_s (-5) > aux_stream_ (-4) > train_s (-3)`
 [[nodiscard]] inline int main_train_stream_priority(int least_pri, int greatest_pri) noexcept {
-    if (!query_device_profile().is_g4) {
+    const DeviceProfile& p = query_device_profile();
+    if (!p.is_g4) {
         return greatest_pri;
     }
-    return std::min(least_pri, greatest_pri + 1);
+    return std::min(least_pri, greatest_pri + (p.is_h100 ? 2 : 1));
+}
+
+[[nodiscard]] inline int aux_train_stream_priority(int least_pri, int greatest_pri) noexcept {
+    const DeviceProfile& p = query_device_profile();
+    return p.is_h100 ? std::min(least_pri, greatest_pri + 1) : greatest_pri;
 }
 
 }  // namespace hydra3

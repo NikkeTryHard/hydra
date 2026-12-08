@@ -490,6 +490,9 @@ void launch_v71_belief_bilinear_bwd(
     if (cfg.batch <= 0 || cfg.rank <= 0) {
         return;
     }
+    if (detail::query_cur_is_hopper() && try_launch_v71_belief_bilinear_bwd_h100(cfg, v, s)) {
+        return;
+    }
     v71_belief_bilinear_bwd_kernel<<<static_cast<unsigned int>(cfg.batch), kBeliefThreads, 0, s>>>(
         cfg,
         v

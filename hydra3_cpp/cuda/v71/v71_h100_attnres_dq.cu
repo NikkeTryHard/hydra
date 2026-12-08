@@ -323,7 +323,7 @@ bool try_launch_v71_attnres_dq_bf16_h100(
     if (!ok) {
         return false;
     }
-    const int sm = std::max(1, detail::query_cur_sm_count());
+    const int sm = std::max(1, detail::query_cur_bwd_sm_count());
     const int tot_tiles = (cfg.rows + kTileK - 1) / kTileK;
     const int split_k = std::max(1, std::min(tot_tiles, sm));
     const dim3 grid(static_cast<unsigned int>(kWidth / kTileN), static_cast<unsigned int>(split_k));

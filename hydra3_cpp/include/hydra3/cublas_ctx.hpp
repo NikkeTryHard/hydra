@@ -441,6 +441,9 @@ public:
 
     [[nodiscard]] std::size_t cached_plan_count() const noexcept;
 
+    [[nodiscard]] void* workspace() noexcept;
+    [[nodiscard]] std::size_t workspace_bytes() const noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

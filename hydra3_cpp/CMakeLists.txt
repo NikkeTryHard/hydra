@@ -146,6 +146,71 @@ target_compile_options(hydra3_v8_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
 )
 
+set(HYDRA3_CUTLASS_INCLUDE_DIR "" CACHE PATH "Optional path to CUTLASS include/ directory for sm_90a FFN EVT")
+if("${HYDRA3_CUTLASS_INCLUDE_DIR}" STREQUAL "" AND ("sm_90a" IN_LIST HYDRA3_SPILL_REQUIRED_ARCHS))
+    set(_hydra3_cutlass_tar "${CMAKE_SOURCE_DIR}/vendor/cutlass-v4.9.0-headers.tar.xz")
+    set(_hydra3_cutlass_deps "${CMAKE_BINARY_DIR}/_deps")
+    set(_hydra3_cutlass_inc "${_hydra3_cutlass_deps}/cutlass-v4.9.0/include")
+    if(EXISTS "${_hydra3_cutlass_tar}")
+        if(NOT EXISTS "${_hydra3_cutlass_inc}/cutlass/cutlass.h")
+            file(MAKE_DIRECTORY "${_hydra3_cutlass_deps}")
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E tar xf "${_hydra3_cutlass_tar}"
+                WORKING_DIRECTORY "${_hydra3_cutlass_deps}"
+                RESULT_VARIABLE _hydra3_cutlass_tar_rc
+            )
+            if(NOT _hydra3_cutlass_tar_rc EQUAL 0)
+                message(FATAL_ERROR "Failed to extract ${_hydra3_cutlass_tar} (exit ${_hydra3_cutlass_tar_rc})")
+            endif()
+        endif()
+        set(HYDRA3_CUTLASS_INCLUDE_DIR "${_hydra3_cutlass_inc}")
+    endif()
+endif()
+
+add_library(hydra3_v71_cutlass_sm90a STATIC
+    cuda/v71/v71_h100_ffn_evt.cu
+)
+target_compile_features(hydra3_v71_cutlass_sm90a PUBLIC cxx_std_20)
+target_include_directories(hydra3_v71_cutlass_sm90a PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
+)
+target_link_libraries(hydra3_v71_cutlass_sm90a PRIVATE CUDA::cudart CUDA::cuda_driver)
+if(("sm_90a" IN_LIST HYDRA3_SPILL_REQUIRED_ARCHS) AND EXISTS "${HYDRA3_CUTLASS_INCLUDE_DIR}/cutlass/cutlass.h")
+    set(HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${HYDRA3_CUDA_FLAGS})
+    list(FIND HYDRA3_CUTLASS_SM90A_CUDA_FLAGS "arch=compute_120a,code=sm_120a" _hydra3_120a_idx)
+    if(NOT _hydra3_120a_idx EQUAL -1)
+        list(REMOVE_AT HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_idx})
+        if(_hydra3_120a_idx GREATER 0)
+            math(EXPR _hydra3_120a_prev "${_hydra3_120a_idx} - 1")
+            list(GET HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_prev} _hydra3_prev_tok)
+            if("${_hydra3_prev_tok}" STREQUAL "-gencode")
+                list(REMOVE_AT HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_prev})
+            endif()
+        endif()
+    endif()
+    set_target_properties(hydra3_v71_cutlass_sm90a PROPERTIES
+        CUDA_ARCHITECTURES "90a-real"
+        CUDA_SEPARABLE_COMPILATION OFF
+    )
+    target_include_directories(hydra3_v71_cutlass_sm90a SYSTEM PRIVATE "${HYDRA3_CUTLASS_INCLUDE_DIR}")
+    target_compile_definitions(hydra3_v71_cutlass_sm90a PRIVATE HYDRA3_ENABLE_H100_CUTLASS_EVT=1)
+    target_compile_options(hydra3_v71_cutlass_sm90a PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+        $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUTLASS_SM90A_CUDA_FLAGS}>
+    )
+else()
+    set_target_properties(hydra3_v71_cutlass_sm90a PROPERTIES
+        CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}"
+        CUDA_SEPARABLE_COMPILATION OFF
+    )
+    target_compile_definitions(hydra3_v71_cutlass_sm90a PRIVATE HYDRA3_ENABLE_H100_CUTLASS_EVT=0)
+    target_compile_options(hydra3_v71_cutlass_sm90a PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+        $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+    )
+endif()
+
 add_library(hydra3_v71_kernels STATIC
     cuda/v71/v71_rmsnorm_gelu.cu
     cuda/v71/v71_gelu_erff.cu
@@ -180,7 +245,7 @@ add_library(hydra3_v71_kernels STATIC
 )
 target_include_directories(hydra3_v71_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_kernels PUBLIC cxx_std_20)
-target_link_libraries(hydra3_v71_kernels PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
+target_link_libraries(hydra3_v71_kernels PUBLIC hydra3_host mahcu_cuda hydra3_v8_kernels hydra3_v71_cutlass_sm90a CUDA::cudart CUDA::cublasLt CUDA::cuda_driver)
 set_target_properties(hydra3_v71_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_v71_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -592,7 +657,7 @@ set_tests_properties(hydra3_gtest_v71_g4_wave6 PROPERTIES
 )
 
 add_executable(hydra3_gtest_v71_h100 tests/gtest_v71_h100.cu)
-target_link_libraries(hydra3_gtest_v71_h100 PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v71_h100 PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,hydra3_v71_cutlass_sm90a> hydra3_v71_kernels hydra3_nn GTest::gtest_main)
 set_target_properties(hydra3_gtest_v71_h100 PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v71_h100 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>)
 add_test(NAME hydra3_gtest_v71_h100
@@ -1165,9 +1230,13 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_critic_compact_scatter_h100_kernel
         v71_gelu_erff_bwd_f32_h100_kernel
         v71_belief_bilinear_fwd_h100_kernel
+        v71_belief_bilinear_bwd_h100_kernel
         v71_scorer_dot_softcap_bwd_h100_kernel
         v71_stem_roles_rmsnorm_fwd_h100_kernel
         v71_scorer_add_rmsnorm_fwd_h100_kernel
+        sm_90a:V71H100Ff0GeluEvt
+        sm_90a:V71H100Ff2DgeluEvt
+        sm_90a:v71_ff2_dbias_finalize_h100_kernel
 )
 set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")
 

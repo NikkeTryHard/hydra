@@ -2,7 +2,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
+
+#include "hydra3/g4_profile.hpp"
 
 namespace hydra3::v71::kernels::detail {
 
@@ -22,6 +25,12 @@ namespace hydra3::v71::kernels::detail {
         cached_dev = dev;
     }
     return cached_sm;
+}
+
+[[nodiscard]] inline int query_cur_bwd_sm_count() noexcept {
+    const int sm = query_cur_sm_count();
+    const int res = hydra3::query_h100_ddp_reserved_sms();
+    return std::max(1, sm - res);
 }
 
 [[nodiscard]] inline std::size_t query_cur_l2_bytes() noexcept {

@@ -9,6 +9,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_ffn_evt.cuh"
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
@@ -542,14 +543,31 @@ void V71PolicyRunner::forward(
 
         attnres_rms(s_ff, b_ids.norm_ff, ws.x_norm, false);
         if (g4_w4) {
-            lin_pre_bf16_out(BT, F, W, ws.bf16_act_a, b_ids.ff0_w, ws.act_bf16_out);
-            kernels::GeluBf16G4Views gv{};
-            gv.bias = pw(b_ids.ff0_b);
-            gv.y_bf16_out = ws.bf16_act_a;
-            gv.x_bf16_in = ws.act_bf16_out;
-            kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT, F, true}, gv, stream);
-            lin_pre_bf16_out(BT, W, F, ws.bf16_act_a, b_ids.ff2_w, ws.act_bf16_out);
-            post_norm(nullptr, ws.act_bf16_out, b_ids.post_ff_norm, s_ff + 1);
+            const bool used_evt = is_h100 &&
+                kernels::try_launch_v71_ff0_fwd_bias_gelu_h100(
+                                      {BT,
+                                       F,
+                                       W,
+                                       ws.bf16_act_a,
+                                       params.bf16_ptr(b_ids.ff0_w),
+                                       pw(b_ids.ff0_b),
+                                       nullptr,
+                                       ws.act_bf16_out},
+                                      stream
+                );
+            if (used_evt) {
+                lin_pre_bf16_out(BT, W, F, ws.act_bf16_out, b_ids.ff2_w, ws.bf16_act_a);
+                post_norm(nullptr, ws.bf16_act_a, b_ids.post_ff_norm, s_ff + 1);
+            } else {
+                lin_pre_bf16_out(BT, F, W, ws.bf16_act_a, b_ids.ff0_w, ws.act_bf16_out);
+                kernels::GeluBf16G4Views gv{};
+                gv.bias = pw(b_ids.ff0_b);
+                gv.y_bf16_out = ws.bf16_act_a;
+                gv.x_bf16_in = ws.act_bf16_out;
+                kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT, F, true}, gv, stream);
+                lin_pre_bf16_out(BT, W, F, ws.bf16_act_a, b_ids.ff2_w, ws.act_bf16_out);
+                post_norm(nullptr, ws.act_bf16_out, b_ids.post_ff_norm, s_ff + 1);
+            }
         } else {
             lin_pre(BT, F, W, ws.x_norm, b_ids.ff0_w, -1, ws.ff_pre);
             gelu(BT, F, ws.ff_pre, b_ids.ff0_b, g4_w3 ? nullptr : ws.ff_act, true);

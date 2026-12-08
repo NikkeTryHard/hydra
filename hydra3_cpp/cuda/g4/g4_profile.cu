@@ -1,11 +1,25 @@
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 
 #include "hydra3/g4_profile.hpp"
 
 namespace hydra3 {
+
+namespace {
+std::atomic<int> g_h100_ddp_reserved_sms{0};
+}  // namespace
+
+void set_h100_ddp_reserved_sms(int count) noexcept {
+    g_h100_ddp_reserved_sms.store(std::clamp(count, 0, 32), std::memory_order_release);
+}
+
+int query_h100_ddp_reserved_sms() noexcept {
+    return g_h100_ddp_reserved_sms.load(std::memory_order_acquire);
+}
 
 const DeviceProfile& query_device_profile() noexcept {
     static const DeviceProfile kProfile = []() noexcept {

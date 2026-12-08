@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <print>
@@ -1173,7 +1176,24 @@ void run_bc_v71_ddp(
     sh.h_perm[0] = std::make_unique<PinnedBuffer<std::uint32_t>>(sh.chunk_decs);
     sh.h_perm[1] = std::make_unique<PinnedBuffer<std::uint32_t>>(sh.chunk_decs);
 
-    const int nccl_max_ctas = prof.is_h100 ? 4 : 0;
+    const auto parse_env_int = [](const char* name, int lo, int hi, int fallback) noexcept -> int {
+        const char* const val = std::getenv(name);
+        if (val == nullptr || val[0] == '\0') {
+            return fallback;
+        }
+        int parsed = fallback;
+        const char* const end = val + std::strlen(val);
+        const auto [ptr, ec] = std::from_chars(val, end, parsed);
+        if (ec == std::errc{} && ptr == end && parsed >= lo && parsed <= hi) {
+            return parsed;
+        }
+        return fallback;
+    };
+    const int nccl_max_ctas = prof.is_h100 ? ((world >= 4U) ? 2 : 4) : 0;
+    const int eff_nccl_ctas = parse_env_int("HYDRA3_NCCL_CTAS", 1, 32, nccl_max_ctas);
+    const int reserve_sms =
+        parse_env_int("HYDRA3_H100_DDP_RESERVE_SMS", 0, 32, prof.is_h100 ? eff_nccl_ctas : 0);
+    const ScopedH100DdpReservedSms ddp_sm_reserve_guard(reserve_sms);
     sh.coll.init(device_ids, {}, nccl_max_ctas);
     print_ddp_init_json(sh.coll);
 

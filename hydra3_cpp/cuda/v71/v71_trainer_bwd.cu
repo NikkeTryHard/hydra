@@ -295,7 +295,12 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
     }
 }
 
-void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71BackwardGrads& grads) {
+[[nodiscard]] bool backward_critic(
+    const BwdCtx& c,
+    const V71ForwardInputs& in,
+    const V71BackwardGrads& grads,
+    bool overlap_belief
+) {
     const V71ModelConfig& cfg = c.p().config();
     const V71ParamIds& ids = c.p().ids();
     const int B = in.batch, W = cfg.width;
@@ -356,28 +361,38 @@ void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
     }
     c.bias(c1, ids.pma_out_b, crit_B, W);
     c.hlin(crit_B, W, cfg.pma_seeds * W, c1, ws.pma_pool, ids.pma_out_w, ws.d_pma_pool, false);
+    // When critic encoder grads are detached and belief backward runs next, route PMA K/V grads
+    // into dead [B*T, W] scratch (dq_norm/dk_norm) and overlap pma_k_w/pma_v_w dW on aux_stream
+    // (slot 1) with backward_belief on main_stream. Caller joins slot 1 before returning so DDP
+    // Bucket 0 AllReduce and encoder backward see completed grads and free scratch.
+    const bool dual_dx = !grads.detach_critic_enc && c.has_aux();
+    const bool defer_dw = grads.detach_critic_enc && overlap_belief && c.has_aux() &&
+        (ws.dq_norm != kN) && (ws.dk_norm != kN);
+    float* const dk_buf = defer_dw ? ws.dq_norm : ws.dx_tmp0;
+    float* const dv_buf = defer_dw ? ws.dk_norm : ws.dx_tmp1;
     const float* pq = c.w(ids.pma_q);
     float* dpq = c.g(ids.pma_q);
     const k::Pma4BwdViews
-        pv{pq, ws.pma_k, ws.pma_v, ws.pma_probs, ws.d_pma_pool, dpq, ws.dx_tmp0, ws.dx_tmp1};
+        pv{pq, ws.pma_k, ws.pma_v, ws.pma_probs, ws.d_pma_pool, dpq, dk_buf, dv_buf};
     k::launch_v71_pma4_bwd(
         {crit_B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()},
         pv,
         c.s()
     );
-    const bool dual = !grads.detach_critic_enc && c.has_aux();
-    if (dual) {
-        c.fork_aux(0);
+    const bool use_aux = dual_dx || defer_dw;
+    const int aux_slot = defer_dw ? 1 : 0;
+    if (use_aux) {
+        c.fork_aux(aux_slot);
     }
-    c.dw(c.head_prec, crit_BT, W, W, ws.dx_tmp0, crit_enc_in, ids.pma_k_w, false, dual);
-    c.dw(c.head_prec, crit_BT, W, W, ws.dx_tmp1, crit_enc_in, ids.pma_v_w, false, dual);
-    if (dual) {
-        c.mark_aux_free(0);
+    c.dw(c.head_prec, crit_BT, W, W, dk_buf, crit_enc_in, ids.pma_k_w, false, use_aux);
+    c.dw(c.head_prec, crit_BT, W, W, dv_buf, crit_enc_in, ids.pma_v_w, false, use_aux);
+    if (use_aux) {
+        c.mark_aux_free(aux_slot);
     }
     if (!grads.detach_critic_enc) {
         float* crit_denc_out = compact_crit ? ws.d_enc_crit_compact : ws.d_enc_h;
-        c.dx(c.head_prec, crit_BT, W, W, ws.dx_tmp0, ids.pma_k_w, crit_denc_out, !compact_crit);
-        c.dx(c.head_prec, crit_BT, W, W, ws.dx_tmp1, ids.pma_v_w, crit_denc_out, true);
+        c.dx(c.head_prec, crit_BT, W, W, dk_buf, ids.pma_k_w, crit_denc_out, !compact_crit);
+        c.dx(c.head_prec, crit_BT, W, W, dv_buf, ids.pma_v_w, crit_denc_out, true);
         if (compact_crit) {
             const k::CriticCompactScatterViews scv{
                 ws.d_enc_crit_compact,
@@ -395,9 +410,10 @@ void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
             }
         }
     }
-    if (dual) {
+    if (dual_dx) {
         c.join_aux(0);
     }
+    return defer_dw;
 }
 
 void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71BackwardGrads& grads) {
@@ -406,11 +422,14 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
     const auto& ws = c.ws();
     const int B = in.batch, W = cfg.width, R = cfg.belief_rank;
     const auto br = static_cast<std::size_t>(B) * static_cast<std::size_t>(R);
+    const bool do_b1 = (grads.d_b1_logits != kN);
+    const bool do_b2b = (grads.d_b2b_logits != kN);
+    float* const db1_t = (do_b1 || do_b2b) ? ws.dqgkv : kN;
+    float* const db1_s = (do_b1 || do_b2b) ? (db1_t + 34U * br) : kN;
+    float* const db2b_t = (do_b1 || do_b2b) ? (db1_s + 4U * br) : kN;
+    float* const db2b_s = (do_b1 || do_b2b) ? (db2b_t + 34U * br) : kN;
 
-    if (grads.d_b1_logits != kN || grads.d_b2b_logits != kN) {
-        float *db1_t = ws.dqgkv, *db1_s = db1_t + 34U * br;
-        float *db2b_t = db1_s + 4U * br, *db2b_s = db2b_t + 34U * br;
-        const bool do_b1 = (grads.d_b1_logits != kN), do_b2b = (grads.d_b2b_logits != kN);
+    if (do_b1 || do_b2b) {
         k::BeliefV71BwdViews bv{ws.b1_tile, ws.b1_seat, ws.b2b_tile, ws.b2b_seat};
         bv.db1_logits = grads.d_b1_logits;
         bv.db2b_logits = grads.d_b2b_logits;
@@ -425,6 +444,37 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
             bv.db2b_bias = c.g(ids.b2b_bias);
         }
         k::launch_v71_belief_bilinear_bwd({B, R}, bv, c.s());
+        // Run seat slices + B2a + B3 before B1/B2b tile projections fork aux_stream (slot 0) so
+        // deferred detached-critic PMA K/V dW on aux_stream (slot 1) finishes fully overlapped.
+        // Tokens 34..38 preserve exact scatter-add order; tokens 0..33 are disjoint from 34..38.
+        if (do_b1) {
+            c.slice_bwd(B, kSelfSeatToken, kSeatTokens, R, db1_s, ids.b1_seat_w);
+        }
+        if (do_b2b) {
+            c.slice_bwd(B, kSelfSeatToken + 1, 3, R, db2b_s, ids.b2b_seat_w);
+        }
+    }
+    if (grads.d_b2a_logits != kN) {
+        c.bias(grads.d_b2a_logits, ids.b2a_b, B * 3, 1);
+        c.slice_bwd(B, kSelfSeatToken + 1, 3, 1, grads.d_b2a_logits, ids.b2a_w);
+    }
+    if (grads.d_b3_hl != kN || grads.d_b3_cls != kN) {
+        const int HB = cfg.hl_gauss_bins, BO = cfg.b3_outcome_classes;
+        bool has_b3 = false;
+        if (grads.d_b3_hl != kN) {
+            c.bias(grads.d_b3_hl, ids.b3_hl_b, B, HB);
+            c.flin(B, HB, 256, grads.d_b3_hl, ws.b3_act, ids.b3_hl_w, ws.dx_tmp0, false);
+            has_b3 = true;
+        }
+        if (grads.d_b3_cls != kN) {
+            c.bias(grads.d_b3_cls, ids.b3_cls_b, B, BO);
+            c.flin(B, BO, 256, grads.d_b3_cls, ws.b3_act, ids.b3_cls_w, ws.dx_tmp0, has_b3);
+        }
+        c.gelu(B, 256, ws.b3_pre, ws.dx_tmp0, ws.dx_tmp1, ids.b3_in_b);
+        c.hlin(B, 256, 2 * W, ws.dx_tmp1, ws.b3_in, ids.b3_in_w, ws.dx_tmp0, false);
+        detail::v71_scatter_add_b3_pair(ws.dx_tmp0, ws.d_enc_h, B, W, c.s());
+    }
+    if (do_b1 || do_b2b) {
         const int bm = B * kTileFaces;
         const PM tm = (R > 1) ? c.head_prec : PM::Fp32;
         const bool dual = c.has_aux();
@@ -452,32 +502,6 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
         if (dual) {
             c.join_aux(0);
         }
-        if (do_b1) {
-            c.slice_bwd(B, kSelfSeatToken, kSeatTokens, R, db1_s, ids.b1_seat_w);
-        }
-        if (do_b2b) {
-            c.slice_bwd(B, kSelfSeatToken + 1, 3, R, db2b_s, ids.b2b_seat_w);
-        }
-    }
-    if (grads.d_b2a_logits != kN) {
-        c.bias(grads.d_b2a_logits, ids.b2a_b, B * 3, 1);
-        c.slice_bwd(B, kSelfSeatToken + 1, 3, 1, grads.d_b2a_logits, ids.b2a_w);
-    }
-    if (grads.d_b3_hl != kN || grads.d_b3_cls != kN) {
-        const int HB = cfg.hl_gauss_bins, BO = cfg.b3_outcome_classes;
-        bool has_b3 = false;
-        if (grads.d_b3_hl != kN) {
-            c.bias(grads.d_b3_hl, ids.b3_hl_b, B, HB);
-            c.flin(B, HB, 256, grads.d_b3_hl, ws.b3_act, ids.b3_hl_w, ws.dx_tmp0, false);
-            has_b3 = true;
-        }
-        if (grads.d_b3_cls != kN) {
-            c.bias(grads.d_b3_cls, ids.b3_cls_b, B, BO);
-            c.flin(B, BO, 256, grads.d_b3_cls, ws.b3_act, ids.b3_cls_w, ws.dx_tmp0, has_b3);
-        }
-        c.gelu(B, 256, ws.b3_pre, ws.dx_tmp0, ws.dx_tmp1, ids.b3_in_b);
-        c.hlin(B, 256, 2 * W, ws.dx_tmp1, ws.b3_in, ids.b3_in_w, ws.dx_tmp0, false);
-        detail::v71_scatter_add_b3_pair(ws.dx_tmp0, ws.d_enc_h, B, W, c.s());
     }
 }
 
@@ -640,8 +664,9 @@ bool V71PolicyTrainer::backward_heads(
         backward_scorer(ctx, in, grads.d_logits);
         has_enc_grad = true;
     }
+    bool crit_dw_pending = false;
     if (run_critic) {
-        backward_critic(ctx, in, grads);
+        crit_dw_pending = backward_critic(ctx, in, grads, run_belief);
         if (!grads.detach_critic_enc) {
             has_enc_grad = true;
         }
@@ -649,6 +674,9 @@ bool V71PolicyTrainer::backward_heads(
     if (run_belief) {
         backward_belief(ctx, in, grads);
         has_enc_grad = true;
+    }
+    if (crit_dw_pending) {
+        ctx.join_aux(1);
     }
     return has_enc_grad;
 }

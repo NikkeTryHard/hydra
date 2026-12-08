@@ -649,11 +649,6 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     const DeviceProfile& dev_prof = query_device_profile();
     const bool async_h2d_ring =
         dev_prof.is_g4 && (dev_prof.total_vram_bytes >= (std::size_t{32U} << 30U));
-    const CudaStreamGuard train_st(main_train_stream_priority(lp, gp));
-    CudaStreamGuard h2d_st;
-    if (async_h2d_ring) {
-        h2d_st.create(lp);
-    }
     const std::size_t cublas_ws = dev_prof.cublas_ws_bytes;
     V71PolicyRunner runner(cublas_ws, false);
     const bool has_val = (msum.val_count > 0U && opt.val_decisions > 0U);
@@ -664,8 +659,6 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     ctx.optim = &optim;
     ctx.runner = &runner;
     ctx.rs = &rs;
-    ctx.train_s = train_st.s;
-    ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
     ctx.has_val = has_val;
     ctx.async_h2d_ring = async_h2d_ring;
     ctx.is_h100 = dev_prof.is_h100;
@@ -674,6 +667,9 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         if (!has_val) {
             throw std::runtime_error("--eval-only requires non-empty validation split");
         }
+        const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
+        ctx.train_s = eval_st.s;
+        ctx.h2d_s = eval_st.s;
         run_and_record_eval(ctx);
         return 0;
     }
@@ -681,7 +677,12 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     const auto t0 = Clock::now();
     HardwareSampler hw_sampler(loaded_meta.updates, opt.verbose);
     if (opt.eval_at_start && has_val) {
+        const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
+        ctx.train_s = eval_st.s;
+        ctx.h2d_s = eval_st.s;
         run_and_record_eval(ctx);
+        ctx.train_s = nullptr;
+        ctx.h2d_s = nullptr;
     }
 
     if (opt.num_gpus > 1) {
@@ -692,6 +693,13 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         }
         run_bc_v71_ddp(opt, manifest.get(), params, optim, runner, rs, device_ids, has_val);
     } else {
+        const CudaStreamGuard train_st(main_train_stream_priority(lp, gp));
+        CudaStreamGuard h2d_st;
+        if (async_h2d_ring) {
+            h2d_st.create(lp);
+        }
+        ctx.train_s = train_st.s;
+        ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
         const int cand_cap = std::max(opt.minibatch * 16, 4096);
         V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
         V71PolicyTrainer trainer(cublas_ws, true);

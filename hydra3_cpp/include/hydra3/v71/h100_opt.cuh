@@ -353,6 +353,12 @@ struct ScorerAddNormH100Views {
     cudaStream_t stream
 );
 
+[[nodiscard]] bool try_launch_v71_belief_bilinear_bwd_h100(
+    const BeliefV71Config& cfg,
+    const BeliefV71BwdViews& v,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_scorer_dot_softcap_bwd_h100(
     const SoftCapConfig& cfg,
     const SoftCapBwdViews& v,

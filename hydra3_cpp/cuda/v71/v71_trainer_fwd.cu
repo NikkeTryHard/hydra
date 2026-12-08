@@ -12,6 +12,7 @@
 
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_ffn_evt.cuh"
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
@@ -185,6 +186,14 @@ void v71_pin_h100_l2_window(
     }
 }
 
+[[nodiscard]] bool h100_attn_store_raw() noexcept {
+    static const bool kEnabled = []() noexcept -> bool {
+        const char* const env = std::getenv("HYDRA3_H100_ATTN_STORE_RAW");
+        return (env != nullptr) && (env[0] == '1') && (env[1] == '\0');
+    }();
+    return kEnabled;
+}
+
 [[nodiscard]] V71BlockActs v71_slice_block_acts(
     const V71BlockActs& src,
     int strip_idx,
@@ -310,6 +319,9 @@ void V71PolicyTrainer::forward(
     const int enc_strip = g4_w5 ? resolve_h100_enc_strip(B, dev_prof) : 0;
     const bool use_strip = (enc_strip > 0);
     ws.h100_enc_strip_active = enc_strip;
+    ws.h100_ff_pre_has_bias = false;
+    bool first_ff_sublayer = true;
+    const bool store_attn_raw = is_h100 && detail::h100_attn_store_raw();
     const int num_strips = use_strip ? (B / enc_strip) : 1;
     const int B_s = use_strip ? enc_strip : B;
     const int BT_s = B_s * kTokenCount;
@@ -583,7 +595,7 @@ void V71PolicyTrainer::forward(
                     pw(b_ids.q_norm),
                     pw(b_ids.k_norm),
                     ba.attn_gated_bf16,
-                    nullptr,  // DF1b: fused Hopper bwd recomputes attn_raw = P @ V in-register
+                    store_attn_raw ? ba.attn_raw_bf16 : nullptr,
                     ba.attn_lse,
                     ba.q_rstd,
                     ba.k_rstd,
@@ -706,20 +718,40 @@ void V71PolicyTrainer::forward(
                 false
             );
             if (g4_w4) {
-                lin_pre_bf16_out(BT_s, F, W, ba.ln_ff_bf16, b_ids.ff0_w, ba.ff_pre_bf16);
-                const kernels::GeluBf16G4Views gv{
-                    nullptr,
-                    pw(b_ids.ff0_b),
-                    nullptr,
-                    ba.ff_act_bf16,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    ba.ff_pre_bf16,
-                    nullptr,
-                    nullptr
-                };
-                kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT_s, F, true}, gv, stream);
+                bool used_evt = false;
+                if (is_h100 && (first_ff_sublayer || ws.h100_ff_pre_has_bias)) {
+                    const kernels::H100Ff0GeluEvtArgs ff0_args{
+                        BT_s,
+                        F,
+                        W,
+                        ba.ln_ff_bf16,
+                        params.bf16_ptr(b_ids.ff0_w),
+                        pw(b_ids.ff0_b),
+                        ba.ff_pre_bf16,
+                        ba.ff_act_bf16
+                    };
+                    used_evt = kernels::try_launch_v71_ff0_fwd_bias_gelu_h100(ff0_args, stream);
+                }
+                if (first_ff_sublayer) {
+                    ws.h100_ff_pre_has_bias = used_evt;
+                    first_ff_sublayer = false;
+                }
+                if (!used_evt) {
+                    lin_pre_bf16_out(BT_s, F, W, ba.ln_ff_bf16, b_ids.ff0_w, ba.ff_pre_bf16);
+                    const kernels::GeluBf16G4Views gv{
+                        nullptr,
+                        pw(b_ids.ff0_b),
+                        nullptr,
+                        ba.ff_act_bf16,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        ba.ff_pre_bf16,
+                        nullptr,
+                        nullptr
+                    };
+                    kernels::launch_v71_gelu_erff_fwd_bf16_g4({BT_s, F, true}, gv, stream);
+                }
                 lin_pre_bf16_out(BT_s, W, F, ba.ff_act_bf16, b_ids.ff2_w, ba.ff_out_pre_bf16);
                 post_norm(
                     nullptr,

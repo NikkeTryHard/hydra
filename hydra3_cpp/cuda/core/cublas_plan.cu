@@ -1020,4 +1020,12 @@ std::size_t CublasLtContext::cached_plan_count() const noexcept {
     return impl_->plans.size();
 }
 
+void* CublasLtContext::workspace() noexcept {
+    return impl_ ? impl_->workspace : nullptr;
+}
+
+std::size_t CublasLtContext::workspace_bytes() const noexcept {
+    return impl_ ? impl_->workspace_bytes : 0U;
+}
+
 }  // namespace hydra3

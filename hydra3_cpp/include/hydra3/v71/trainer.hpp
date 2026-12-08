@@ -280,6 +280,7 @@ struct V71TrainWorkspace {
     std::uint32_t* attn_work_ctr = nullptr;
     bool d_enc_h_prezeroed = false;
     bool h100_dw_overwrite_active = false;
+    bool h100_ff_pre_has_bias = false;
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,

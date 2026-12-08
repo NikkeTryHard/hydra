@@ -947,7 +947,7 @@ bool try_launch_v71_rmsnorm_bwd_bf16_h100(
         return false;
     }
     const int rb = (cfg.rows + kRmsWarps - 1) / kRmsWarps;
-    const int cap = std::max(1, query_cur_sm_count() * 4);
+    const int cap = std::max(1, detail::query_cur_bwd_sm_count() * 4);
     const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
     if (x_bf && dy_bf) {
         v71_rmsnorm_bwd_bf16_h100_kernel<true, true><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
