@@ -239,6 +239,86 @@ struct SimBaV2DualProjViews {
     cudaStream_t stream
 );
 
+// ============================================================================
+// Wave H5 Hopper Vectorized Slice / Roles & Active-Row Critic Compaction Kernels
+// ============================================================================
+[[nodiscard]] bool try_launch_v71_gather_token_slice_h100(
+    const float* enc_h,
+    float* out,
+    int batch,
+    int start_tok,
+    int count,
+    int width,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_scatter_add_token_slice_h100(
+    const float* d_slice,
+    float* d_enc_h,
+    int batch,
+    int start_tok,
+    int count,
+    int width,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_add_roles_f32_h100(
+    float* x,
+    const float* roles,
+    int batch,
+    int seq_len,
+    int width,
+    cudaStream_t stream
+);
+
+struct CriticCompactEncViews {
+    const float* enc_src = nullptr;  // [batch, seq_len, width]
+    const std::uint16_t* active_idx = nullptr;  // [crit_cap], 0xFFFFU = pad
+    float* enc_compact = nullptr;  // [crit_cap, seq_len, width]
+    int batch = 0;
+    int crit_cap = 0;
+    int seq_len = 39;
+    int width = 512;
+};
+
+struct CriticCompactScatterViews {
+    const float* d_enc_compact = nullptr;  // [crit_cap, seq_len, width]
+    const std::uint16_t* active_idx = nullptr;  // [crit_cap], 0xFFFFU = pad
+    float* d_enc_dst = nullptr;  // [batch, seq_len, width] (+=)
+    int batch = 0;
+    int crit_cap = 0;
+    int seq_len = 39;
+    int width = 512;
+};
+
+[[nodiscard]] bool try_launch_v71_critic_compact_gather_h100(
+    const CriticCompactEncViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_critic_compact_scatter_h100(
+    const CriticCompactScatterViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_critic_compact_scatter_val4_h100(
+    const float* val4_compact,
+    const std::uint16_t* active_idx,
+    float* val4_full,
+    int crit_cap,
+    int batch,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_critic_compact_gather_dval4_h100(
+    const float* d_val4_full,
+    const std::uint16_t* active_idx,
+    float* d_val4_compact,
+    int crit_cap,
+    int batch,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::v71::kernels
 
 namespace hydra3::v71 {

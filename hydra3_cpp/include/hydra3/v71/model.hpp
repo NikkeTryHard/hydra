@@ -267,6 +267,11 @@ struct V71ForwardInputs {
     bool run_value_hl = true;
     bool run_belief_b12 = true;
     bool run_belief_b3 = true;
+    // Optional active-row critic compaction (Hopper DF5b under --critic-subsample-kyoku):
+    // crit_active_idx[0..crit_batch_cap-1] holds source batch indices in [0, batch) or 0xFFFFU pad.
+    const std::uint16_t* crit_active_idx = nullptr;
+    int crit_active_count = 0;
+    int crit_batch_cap = 0;  // 0 => uncompacted full batch
 };
 
 struct V71ForwardOutputs {

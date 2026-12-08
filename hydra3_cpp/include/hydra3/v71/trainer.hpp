@@ -252,6 +252,14 @@ struct V71TrainWorkspace {
     __nv_bfloat16* edit_act_bf16 = nullptr;  // [max_cands, W]
     __nv_bfloat16* score_n0_bf16 = nullptr;  // [max_cands, W]
 
+    // Wave H5 Hopper active-row critic compaction & encoder strip-tiling state (0 / nullptr on non-H100):
+    float* enc_crit_compact = nullptr;  // [crit_compact_cap * T, W]
+    float* d_enc_crit_compact = nullptr;  // [crit_compact_cap * T, W]
+    float* value_4c_compact = nullptr;  // [crit_compact_cap, 4]
+    float* d_val4_compact = nullptr;  // [crit_compact_cap, 4]
+    int crit_compact_cap = 0;
+    int h100_enc_strip_active = 0;  // 0 => unstriped; >0 => B_strip used by forward()
+
     V71TrainWorkspace(
         V71ModelConfig cfg_in,
         int max_batch_in,

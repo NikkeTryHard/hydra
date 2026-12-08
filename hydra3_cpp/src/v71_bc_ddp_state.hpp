@@ -161,10 +161,33 @@ struct SpinBarrierDropGuard {
     SpinBarrierDropGuard& operator=(SpinBarrierDropGuard&&) = delete;
 };
 
+inline constexpr int kMaxCritBucketH100 = 256;
+
+[[nodiscard]] inline int select_crit_bucket_h100(
+    int n_active,
+    int batch,
+    int compact_cap
+) noexcept {
+    if (batch <= 0 || batch > 65535 || compact_cap <= 0) {
+        return 0;
+    }
+    const int need = std::max(1, n_active);
+    constexpr std::array<int, 3U> kBuckets{64, 128, 256};
+    for (const int b : kBuckets) {
+        if (b >= need && b < batch && b <= compact_cap) {
+            return b;
+        }
+    }
+    return 0;
+}
+
 struct MicroSlice {
     std::size_t pos = 0U;
     int batch = 0;
     int total_cands = 0;
+    std::size_t crit_idx_off = 0U;
+    int crit_active_count = 0;
+    int crit_batch_cap = 0;
 };
 
 struct DdpStepPlan {
@@ -210,6 +233,11 @@ struct RankState {
     std::array<std::unique_ptr<cli::PinnedBuffer<float>>, 2U> h_gn_sq{};
     std::array<std::unique_ptr<cli::PinnedBuffer<std::uint32_t>>, 2U> h_nf{};
     std::unique_ptr<cli::PinnedBuffer<std::uint32_t>> h_ov;
+
+    bool crit_compact_enabled = false;
+    GpuArena crit_idx_arena;
+    std::uint16_t* d_crit_idx = nullptr;
+    std::array<std::unique_ptr<cli::PinnedBuffer<std::uint16_t>>, 2U> h_crit_idx{};
 
     void init(
         int rank_in,
@@ -263,6 +291,18 @@ struct RankState {
             graph_h100 = std::make_unique<V71BcGraphRunnerH100>();
         } else if (prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) {
             graph_g4 = std::make_unique<V71BcGraphRunnerG4>();
+        }
+
+        crit_compact_enabled = prof.is_h100 && (graph_h100 != nullptr) &&
+            opt.critic_subsample_kyoku && !cfg.is_priv_critic && (tws->crit_compact_cap > 0) &&
+            (rank_chunk_decs > 0U);
+        if (crit_compact_enabled) {
+            const auto cap_u = static_cast<std::size_t>(tws->crit_compact_cap);
+            crit_idx_arena.allocate(align_up(cap_u * sizeof(std::uint16_t), 256U));
+            crit_idx_arena.zero_async(train_s);
+            d_crit_idx = crit_idx_arena.at<std::uint16_t>(0U);
+            h_crit_idx[0] = std::make_unique<cli::PinnedBuffer<std::uint16_t>>(rank_chunk_decs);
+            h_crit_idx[1] = std::make_unique<cli::PinnedBuffer<std::uint16_t>>(rank_chunk_decs);
         }
 
         mb.init(cfg, rank_chunk_decs, opt.minibatch, cand_cap, train_s);
@@ -329,7 +369,11 @@ struct RankState {
             h_gn_sq[slot].reset();
             h_nf[slot].reset();
             h_rank_chunks[slot].reset();
+            h_crit_idx[slot].reset();
         }
+        crit_idx_arena = GpuArena{};
+        d_crit_idx = nullptr;
+        crit_compact_enabled = false;
         g_chunks[0] = GpuChunkSlot{};
         g_chunks[1] = GpuChunkSlot{};
         mb = MbGpuBufs{};
@@ -462,7 +506,7 @@ inline void build_chunk_step_plan(
                 const std::size_t r_base = step_pos + r * ga_u * mb_u;
                 for (std::size_t a = 0U; a < ga_u; ++a) {
                     const std::size_t p = r_base + a * mb_u;
-                    sp.per_rank[r].push_back({p, sh.opt->minibatch, sum_cands(p, mb_u)});
+                    sp.per_rank[r].push_back({p, sh.opt->minibatch, sum_cands(p, mb_u), 0U, 0, 0});
                 }
             }
             sp.total_mbs = static_cast<int>(world * ga_u);
@@ -474,7 +518,9 @@ inline void build_chunk_step_plan(
                 std::size_t left = base + ((r < extra) ? 1U : 0U);
                 while (left > 0U) {
                     const std::size_t b = std::min(mb_u, left);
-                    sp.per_rank[r].push_back({cursor, static_cast<int>(b), sum_cands(cursor, b)});
+                    sp.per_rank[r].push_back(
+                        {cursor, static_cast<int>(b), sum_cands(cursor, b), 0U, 0, 0}
+                    );
                     ++sp.total_mbs;
                     cursor += b;
                     left -= b;
@@ -482,6 +528,84 @@ inline void build_chunk_step_plan(
             }
         }
         out_steps.push_back(std::move(sp));
+    }
+}
+
+inline void store_crit_compact_slice(
+    const std::array<std::uint16_t, static_cast<std::size_t>(kMaxCritBucketH100)>& tmp_idx,
+    int crit_active,
+    int crit_lim,
+    std::uint16_t* crit_buf,
+    std::size_t crit_buf_cap,
+    std::size_t& crit_cursor,
+    MicroSlice& sl
+) noexcept {
+    const int cap =
+        (crit_buf != nullptr) ? select_crit_bucket_h100(crit_active, sl.batch, crit_lim) : 0;
+    if (cap <= 0 || (crit_cursor + static_cast<std::size_t>(cap)) > crit_buf_cap) {
+        sl.crit_idx_off = 0U;
+        sl.crit_active_count = 0;
+        sl.crit_batch_cap = 0;
+        return;
+    }
+    std::uint16_t* const out_idx = crit_buf + crit_cursor;
+    if (crit_active > 0) {
+        std::memcpy(
+            out_idx,
+            tmp_idx.data(),
+            static_cast<std::size_t>(crit_active) * sizeof(std::uint16_t)
+        );
+    }
+    for (int j = crit_active; j < cap; ++j) {
+        out_idx[static_cast<std::size_t>(j)] = 0xFFFFU;
+    }
+    sl.crit_idx_off = crit_cursor;
+    sl.crit_active_count = crit_active;
+    sl.crit_batch_cap = cap;
+    crit_cursor += static_cast<std::size_t>(cap);
+}
+
+inline void fill_rank_crit_idx_unsharded(
+    RankState& r,
+    std::size_t r_idx,
+    const H3BcV71ChunkDst& src,
+    const std::uint32_t* perm,
+    std::size_t slot,
+    std::vector<DdpStepPlan>& steps
+) noexcept {
+    if (!r.crit_compact_enabled || r.h_crit_idx[slot] == nullptr) {
+        return;
+    }
+    const int crit_lim = r.tws->crit_compact_cap;
+    std::uint16_t* const crit_buf = r.h_crit_idx[slot]->data();
+    const std::size_t crit_buf_cap = r.h_crit_idx[slot]->size();
+    std::size_t crit_cursor = 0U;
+    std::array<std::uint16_t, static_cast<std::size_t>(kMaxCritBucketH100)> tmp_idx{};
+
+    for (DdpStepPlan& sp : steps) {
+        for (MicroSlice& sl : sp.per_rank[r_idx]) {
+            int crit_active = 0;
+            for (int i = 0; i < sl.batch; ++i) {
+                const auto sd =
+                    static_cast<std::size_t>(perm[sl.pos + static_cast<std::size_t>(i)]);
+                if (src.soft_target4_f32[sd * 4U] >= 0.0F) {
+                    if (crit_active < kMaxCritBucketH100) {
+                        tmp_idx[static_cast<std::size_t>(crit_active)] =
+                            static_cast<std::uint16_t>(i);
+                    }
+                    ++crit_active;
+                }
+            }
+            store_crit_compact_slice(
+                tmp_idx,
+                crit_active,
+                crit_lim,
+                crit_buf,
+                crit_buf_cap,
+                crit_cursor,
+                sl
+            );
+        }
     }
 }
 
@@ -496,6 +620,13 @@ inline void pack_rank_chunk_slice(
 ) {
     H3BcV71ChunkDst& dst = r.h_rank_chunks[slot]->dst;
     const bool has_belief = r.mb.has_belief;
+    const bool do_crit = r.crit_compact_enabled && (r.h_crit_idx[slot] != nullptr);
+    const int crit_lim = do_crit ? r.tws->crit_compact_cap : 0;
+    std::uint16_t* const crit_buf = do_crit ? r.h_crit_idx[slot]->data() : nullptr;
+    const std::size_t crit_buf_cap = do_crit ? r.h_crit_idx[slot]->size() : 0U;
+    std::size_t crit_cursor = 0U;
+    std::array<std::uint16_t, static_cast<std::size_t>(kMaxCritBucketH100)> tmp_idx{};
+
     const std::size_t max_decs = dst.legal_cap;
     const std::size_t max_acts = dst.actions_cap_i8 / static_cast<std::size_t>(kActionWidth);
     std::size_t dst_d = 0U;
@@ -504,12 +635,20 @@ inline void pack_rank_chunk_slice(
     for (DdpStepPlan& sp : steps) {
         for (MicroSlice& sl : sp.per_rank[r_idx]) {
             const std::size_t new_pos = dst_d;
+            int crit_active = 0;
             for (int i = 0; i < sl.batch; ++i) {
                 const auto sd =
                     static_cast<std::size_t>(perm[sl.pos + static_cast<std::size_t>(i)]);
                 const auto lc = static_cast<std::size_t>(src.legal_u8[sd]);
                 if (dst_d >= max_decs || (dst_act + lc) > max_acts) {
                     throw std::runtime_error("v71 bc ddp sharded H2D slice capacity exceeded");
+                }
+                if (do_crit && src.soft_target4_f32[sd * 4U] >= 0.0F) {
+                    if (crit_active < kMaxCritBucketH100) {
+                        tmp_idx[static_cast<std::size_t>(crit_active)] =
+                            static_cast<std::uint16_t>(i);
+                    }
+                    ++crit_active;
                 }
                 std::memcpy(
                     dst.tokens_bf16 + dst_d * kTokElemsV71,
@@ -554,6 +693,15 @@ inline void pack_rank_chunk_slice(
                 ++dst_d;
             }
             sl.pos = new_pos;
+            store_crit_compact_slice(
+                tmp_idx,
+                crit_active,
+                crit_lim,
+                crit_buf,
+                crit_buf_cap,
+                crit_cursor,
+                sl
+            );
         }
     }
 
@@ -584,6 +732,18 @@ inline void pack_rank_chunk_slice(
     sh.prep[slot].ready = true;
 
     if (!do_h2d || n_dec == 0U) {
+        if (n_dec > 0U) {
+            for (std::size_t r_idx = 0U; r_idx < sh.ranks.size(); ++r_idx) {
+                fill_rank_crit_idx_unsharded(
+                    sh.ranks[r_idx],
+                    r_idx,
+                    full_dst,
+                    perm,
+                    slot,
+                    sh.prep[slot].steps
+                );
+            }
+        }
         return false;
     }
 
@@ -628,7 +788,9 @@ inline void pack_rank_chunk_slice(
         return true;
     }
 
-    for (const RankState& r : sh.ranks) {
+    for (std::size_t r_idx = 0U; r_idx < sh.ranks.size(); ++r_idx) {
+        RankState& r = sh.ranks[r_idx];
+        fill_rank_crit_idx_unsharded(r, r_idx, full_dst, perm, slot, sh.prep[slot].steps);
         cuda_check(cudaSetDevice(r.dev_id), "v71 bc ddp h2d set dev");
         if (wait_gpu_done) {
             cuda_check(

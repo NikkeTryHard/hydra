@@ -7,6 +7,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -297,17 +298,45 @@ void backward_scorer(const BwdCtx& c, const V71ForwardInputs& in, const float* d
 void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71BackwardGrads& grads) {
     const V71ModelConfig& cfg = c.p().config();
     const V71ParamIds& ids = c.p().ids();
-    const int B = in.batch, BT = B * kTokenCount, W = cfg.width;
+    const int B = in.batch, W = cfg.width;
     const int C4 = cfg.critic_classes, HB = cfg.hl_gauss_bins;
     const auto& ws = c.ws();
+    bool compact_crit = (in.crit_active_idx != kN) && (in.crit_batch_cap > 0) &&
+        (in.crit_batch_cap < B) && (in.crit_batch_cap <= ws.crit_compact_cap) &&
+        (ws.enc_crit_compact != kN) && (ws.d_enc_crit_compact != kN) && (ws.d_val4_compact != kN) &&
+        !in.run_value_hl && (grads.d_value_hl == kN) && (grads.d_value_4c != kN) &&
+        ((W & 3) == 0) && !(cfg.is_priv_critic && in.priv_feats_f32 != kN);
+    if (compact_crit) {
+        compact_crit = k::try_launch_v71_critic_compact_gather_dval4_h100(
+            grads.d_value_4c,
+            in.crit_active_idx,
+            ws.d_val4_compact,
+            in.crit_batch_cap,
+            B,
+            c.s()
+        );
+    }
+    const int crit_B = compact_crit ? in.crit_batch_cap : B;
+    const int crit_BT = crit_B * kTokenCount;
+    const float* crit_dval4 = compact_crit ? ws.d_val4_compact : grads.d_value_4c;
+    const float* crit_enc_in = compact_crit ? ws.enc_crit_compact : ws.enc_final;
+
     bool has_dc = false;
     if (grads.d_value_4c != kN) {
-        c.bias(grads.d_value_4c, ids.critic_4c_b, B, C4);
-        c.flin(B, C4, W, grads.d_value_4c, ws.critic_out, ids.critic_4c_w, ws.d_critic_w0, false);
+        c.bias(crit_dval4, ids.critic_4c_b, crit_B, C4);
+        c.flin(crit_B, C4, W, crit_dval4, ws.critic_out, ids.critic_4c_w, ws.d_critic_w0, false);
         has_dc = true;
         if (cfg.is_priv_critic) {
-            auto* dv = grads.d_value_4c;
-            c.flin(B, C4, W, dv, ws.critic_out, ids.priv_delta_w, ws.d_critic_w0, true);
+            c.flin(
+                crit_B,
+                C4,
+                W,
+                crit_dval4,
+                ws.critic_out,
+                ids.priv_delta_w,
+                ws.d_critic_w0,
+                true
+            );
         }
     }
     if (grads.d_value_hl != kN) {
@@ -317,33 +346,54 @@ void backward_critic(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
     const float *sa = c.w(ids.simba_alpha), *inv = ws.critic_inv_norm;
     float *c0 = ws.d_critic_w0, *c1 = ws.d_critic_w1, *dsa = c.g(ids.simba_alpha);
     const k::SimBaV2V71BwdViews sv{ws.critic_h0, ws.critic_res, sa, inv, c0, c1, ws.dx_tmp0, dsa};
-    k::launch_v71_simbav2_bwd({B, W, cfg.rms_eps}, sv, c.s());
-    c.hlin(B, W, W, ws.dx_tmp0, ws.critic_h1, ids.simba_w2, c0, false);
-    c.gelu(B, W, ws.critic_h1_pre, c0, ws.dx_tmp0, -1);
-    c.hlin(B, W, W, ws.dx_tmp0, ws.critic_h0, ids.simba_w1, c1, true);
+    k::launch_v71_simbav2_bwd({crit_B, W, cfg.rms_eps}, sv, c.s());
+    c.hlin(crit_B, W, W, ws.dx_tmp0, ws.critic_h1, ids.simba_w2, c0, false);
+    c.gelu(crit_B, W, ws.critic_h1_pre, c0, ws.dx_tmp0, -1);
+    c.hlin(crit_B, W, W, ws.dx_tmp0, ws.critic_h0, ids.simba_w1, c1, true);
 
     if (cfg.is_priv_critic && in.priv_feats_f32 != kN) {
         c.dw(c.head_prec, B, W, cfg.priv_feat_dim, c1, in.priv_feats_f32, ids.priv_proj_w);
     }
-    c.bias(c1, ids.pma_out_b, B, W);
-    c.hlin(B, W, cfg.pma_seeds * W, c1, ws.pma_pool, ids.pma_out_w, ws.d_pma_pool, false);
+    c.bias(c1, ids.pma_out_b, crit_B, W);
+    c.hlin(crit_B, W, cfg.pma_seeds * W, c1, ws.pma_pool, ids.pma_out_w, ws.d_pma_pool, false);
     const float* pq = c.w(ids.pma_q);
     float* dpq = c.g(ids.pma_q);
     const k::Pma4BwdViews
         pv{pq, ws.pma_k, ws.pma_v, ws.pma_probs, ws.d_pma_pool, dpq, ws.dx_tmp0, ws.dx_tmp1};
-    k::launch_v71_pma4_bwd({B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()}, pv, c.s());
+    k::launch_v71_pma4_bwd(
+        {crit_B, kTokenCount, cfg.pma_seeds, cfg.heads, cfg.head_dim()},
+        pv,
+        c.s()
+    );
     const bool dual = !grads.detach_critic_enc && c.has_aux();
     if (dual) {
         c.fork_aux(0);
     }
-    c.dw(c.head_prec, BT, W, W, ws.dx_tmp0, ws.enc_final, ids.pma_k_w, false, dual);
-    c.dw(c.head_prec, BT, W, W, ws.dx_tmp1, ws.enc_final, ids.pma_v_w, false, dual);
+    c.dw(c.head_prec, crit_BT, W, W, ws.dx_tmp0, crit_enc_in, ids.pma_k_w, false, dual);
+    c.dw(c.head_prec, crit_BT, W, W, ws.dx_tmp1, crit_enc_in, ids.pma_v_w, false, dual);
     if (dual) {
         c.mark_aux_free(0);
     }
     if (!grads.detach_critic_enc) {
-        c.dx(c.head_prec, BT, W, W, ws.dx_tmp0, ids.pma_k_w, ws.d_enc_h, true);
-        c.dx(c.head_prec, BT, W, W, ws.dx_tmp1, ids.pma_v_w, ws.d_enc_h, true);
+        float* crit_denc_out = compact_crit ? ws.d_enc_crit_compact : ws.d_enc_h;
+        c.dx(c.head_prec, crit_BT, W, W, ws.dx_tmp0, ids.pma_k_w, crit_denc_out, !compact_crit);
+        c.dx(c.head_prec, crit_BT, W, W, ws.dx_tmp1, ids.pma_v_w, crit_denc_out, true);
+        if (compact_crit) {
+            const k::CriticCompactScatterViews scv{
+                ws.d_enc_crit_compact,
+                in.crit_active_idx,
+                ws.d_enc_h,
+                B,
+                crit_B,
+                kTokenCount,
+                W
+            };
+            if (!k::try_launch_v71_critic_compact_scatter_h100(scv, c.s())) {
+                throw std::runtime_error(
+                    "V71PolicyTrainer::backward_critic compact scatter failed"
+                );
+            }
+        }
     }
     if (dual) {
         c.join_aux(0);

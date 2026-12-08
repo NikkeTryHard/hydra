@@ -7,8 +7,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/trainer.hpp"
 
 namespace hydra3::v71 {
@@ -102,6 +104,11 @@ V71TrainWorkspace::V71TrainWorkspace(
 
     const bool has_scorer = (!cfg.is_priv_critic && mc > 0U);
     const bool has_belief = (!cfg.is_priv_critic && cfg.enable_belief_heads);
+    const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool alloc_crit_compact = dev_prof.is_h100 || (max_batch_in <= 64);
+    crit_compact_cap =
+        alloc_crit_compact ? ((max_batch_in >= 128) ? (max_batch_in / 2) : max_batch_in) : 0;
+    const auto cc = static_cast<std::size_t>(crit_compact_cap);
 
     ArenaPlanner p;
     auto res_f = [&](std::size_t n) {
@@ -187,6 +194,10 @@ V71TrainWorkspace::V71TrainWorkspace(
     const std::size_t o_dcw1 = has_scorer ? res_f(mc * w) : 0U;
     const std::size_t o_dench = res_f(bt * w), o_dpmap = res_f(b * ps * w);
     const std::size_t o_dcr0 = res_f(b * w), o_dcr1 = res_f(b * w);
+    const std::size_t o_enc_cc = (crit_compact_cap > 0) ? res_f(cc * t * w) : 0U;
+    const std::size_t o_denc_cc = (crit_compact_cap > 0) ? res_f(cc * t * w) : 0U;
+    const std::size_t o_v4_cc = (crit_compact_cap > 0) ? res_f(cc * c) : 0U;
+    const std::size_t o_dv4_cc = (crit_compact_cap > 0) ? res_f(cc * c) : 0U;
 
     f32_arena.allocate(p.total_bytes(256U));
 
@@ -285,13 +296,19 @@ V71TrainWorkspace::V71TrainWorkspace(
     d_pma_pool = f32_arena.at<float>(o_dpmap);
     d_critic_w0 = f32_arena.at<float>(o_dcr0);
     d_critic_w1 = f32_arena.at<float>(o_dcr1);
+    if (crit_compact_cap > 0) {
+        enc_crit_compact = f32_arena.at<float>(o_enc_cc);
+        d_enc_crit_compact = f32_arena.at<float>(o_denc_cc);
+        value_4c_compact = f32_arena.at<float>(o_v4_cc);
+        d_val4_compact = f32_arena.at<float>(o_dv4_cc);
+    }
 
     if (precision == PrecisionMode::Bf16Sr) {
         const auto tw = static_cast<std::size_t>(cfg.token_width);
         const std::size_t need_a = std::max(bt * std::max(4U * w, f), has_scorer ? (mc * w) : 0U);
         const std::size_t need_b =
             std::max(bt * std::max({tw, w, f}), has_scorer ? (mc * 6U * w) : 0U);
-        const bool is_g4 = hydra3::query_device_profile().is_g4;
+        const bool is_g4 = dev_prof.is_g4;
         ArenaPlanner bp;
         auto res_bf = [&](std::size_t n) {
             return bp.reserve<__nv_bfloat16>(n, 64U);
@@ -560,6 +577,18 @@ void v71_scatter_add_token_slice(
     cudaStream_t s
 ) {
     if (batch <= 0 || count <= 0 || width <= 0) {
+        return;
+    }
+    if (kernels::detail::query_cur_is_hopper() &&
+        kernels::try_launch_v71_scatter_add_token_slice_h100(
+            d_slice,
+            d_enc_h,
+            batch,
+            start_tok,
+            count,
+            width,
+            s
+        )) {
         return;
     }
     const bool v4 = vec4_ok(d_slice, d_enc_h, width);

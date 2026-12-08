@@ -35,6 +35,7 @@ struct DeviceProfile {
     bool cublas_use_h100_splitk_grid = false;
     bool cublas_probe_hopper_clusters = false;
     bool cublas_probe_inplace_dw = false;
+    int h100_enc_strip_batch = 0;
     std::size_t init_perm_cap = std::size_t{2U} * 1024U * 1024U;
     bool enable_w512_attnres_l2_persist = false;
     bool use_wide_bucket_steps = false;
@@ -85,19 +86,22 @@ struct DeviceProfile {
     p.cublas_ws_bytes =
         large_vram ? (std::size_t{128U} * 1024U * 1024U) : (std::size_t{32U} * 1024U * 1024U);
     // Keep COMPUTE_TYPE split-K partials L2-resident on smaller-L2 datacenter GPUs (e.g. 50 MiB H100)
-    // so concurrent aux_stream dW reductions do not flush L2 or spend 5%+ in HBM splitKreduce.
-    p.cublas_splitk_max_ws = (!large_l2 && large_vram)
-        ? ((l2_bytes > 0U) ? (l2_bytes / 2U) : (std::size_t{24U} * 1024U * 1024U))
-        : 0U;
+    // so concurrent aux_stream dW reductions do not flush L2 or spend ~9% in HBM splitKreduce.
+    p.cublas_splitk_max_ws = p.is_h100
+        ? (std::size_t{8U} * 1024U * 1024U)
+        : ((!large_l2 && large_vram)
+               ? ((l2_bytes > 0U) ? (l2_bytes / 2U) : (std::size_t{24U} * 1024U * 1024U))
+               : 0U);
     p.cublas_splitk_sweep_lim = 8;
     p.cublas_splitk_min_k = 2048;
     p.cublas_use_g4_splitk_grid = !p.is_h100;
     p.cublas_use_h100_splitk_grid = p.is_h100;
     p.cublas_probe_hopper_clusters = p.is_h100;
     p.cublas_probe_inplace_dw = true;
+    p.h100_enc_strip_batch = p.is_h100 ? 128 : 0;
     p.init_perm_cap =
         large_vram ? (std::size_t{8U} * 1024U * 1024U) : (std::size_t{2U} * 1024U * 1024U);
-    p.enable_w512_attnres_l2_persist = large_l2;
+    p.enable_w512_attnres_l2_persist = (large_l2 || p.is_h100);
     p.use_wide_bucket_steps = true;
     p.anchor_chunk_b = large_vram ? 2048 : 1024;
     p.anchor_cand_cap = large_vram ? 32768 : 16384;

@@ -287,6 +287,10 @@ struct V71BcGraphMicroArgs {
     float w_b3_hl = 0.15F;
     float w_b3_cls = 0.10F;
     bool detach_critic_enc = false;
+    // Optional Wave H5 Hopper active-row critic compaction (nullptr / 0 => full batch):
+    const std::uint16_t* crit_active_idx = nullptr;
+    int crit_active_count = 0;
+    int crit_batch_cap = 0;
 };
 
 class V71BcGraphRunnerG4 {

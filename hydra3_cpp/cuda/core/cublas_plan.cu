@@ -1,15 +1,20 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include "detail/cublas_internal.hpp"
 #include "hydra3/arena.hpp"
@@ -48,11 +53,6 @@ struct CublasProbeInput {
     GemmEpilogue ep_try,
     CachedPlan& out
 );
-[[nodiscard]] bool cublas_run_probe_once(
-    const CublasProbeInput& in,
-    const cublasLtMatmulAlgo_t& algo,
-    std::size_t ws_bytes
-) noexcept;
 [[nodiscard]] bool cublas_time_probe_candidate(
     const CublasProbeInput& in,
     cudaEvent_t ev0,
@@ -81,50 +81,21 @@ struct CublasProbeInput {
 
 namespace {
 
-struct ScopedCudaEvent {
-    cudaEvent_t ev = nullptr;
-    ScopedCudaEvent() = default;
+template <typename Fn>
+struct ScopeGuard {
+    Fn fn;
+    bool active = true;
 
-    ~ScopedCudaEvent() {
-        if (ev != nullptr) {
-            (void)cudaEventDestroy(ev);
+    explicit ScopeGuard(Fn f) noexcept : fn(std::move(f)) {}
+
+    ~ScopeGuard() {
+        if (active) {
+            fn();
         }
     }
 
-    ScopedCudaEvent(const ScopedCudaEvent&) = delete;
-    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
-};
-
-struct ScopedStreamSync {
-    cudaStream_t stream = nullptr;
-
-    explicit ScopedStreamSync(cudaStream_t s) noexcept : stream(s) {}
-
-    ~ScopedStreamSync() {
-        (void)cudaStreamSynchronize(stream);
-    }
-
-    ScopedStreamSync(const ScopedStreamSync&) = delete;
-    ScopedStreamSync& operator=(const ScopedStreamSync&) = delete;
-};
-
-struct ScopedPlanCleanup {
-    detail::CachedPlan* plan = nullptr;
-
-    explicit ScopedPlanCleanup(detail::CachedPlan* p) noexcept : plan(p) {}
-
-    ~ScopedPlanCleanup() {
-        if (plan != nullptr) {
-            plan->destroy();
-        }
-    }
-
-    ScopedPlanCleanup(const ScopedPlanCleanup&) = delete;
-    ScopedPlanCleanup& operator=(const ScopedPlanCleanup&) = delete;
-
-    void release() noexcept {
-        plan = nullptr;
-    }
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
 };
 
 // Persistent per-Impl probe scratch arena keyed by Impl* and erased in ~Impl().
@@ -150,6 +121,17 @@ void release_probe_arena(const void* owner) noexcept {
     auto& reg = probe_arena_registry();
     std::lock_guard<std::mutex> lock(reg.mu);
     reg.arenas.erase(owner);
+}
+
+[[nodiscard]] constexpr bool epilogue_uses_aux(GemmEpilogue ep) noexcept {
+    return ep == GemmEpilogue::GeluAuxBias || ep == GemmEpilogue::DgeluBgrad;
+}
+
+void free_cuda_ptr(void*& ptr) noexcept {
+    if (ptr != nullptr) {
+        (void)cudaFree(ptr);
+        ptr = nullptr;
+    }
 }
 
 template <typename T>
@@ -186,32 +168,27 @@ void set_desc_attr(
     auto set_d = [&](cublasLtMatmulDescAttributes_t a, const auto& v, const char* w) {
         set_desc_attr(out.op_desc, a, v, w);
     };
-    const cublasOperation_t op_a = key.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    const cublasOperation_t op_b = key.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
-    set_d(CUBLASLT_MATMUL_DESC_TRANSA, op_a, "set TRANSA");
-    set_d(CUBLASLT_MATMUL_DESC_TRANSB, op_b, "set TRANSB");
+    set_d(CUBLASLT_MATMUL_DESC_TRANSA, key.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, "set TRANSA");
+    set_d(CUBLASLT_MATMUL_DESC_TRANSB, key.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N, "set TRANSB");
     if (fp8) {
-        const std::int8_t fast_accum = 0;
-        set_d(CUBLASLT_MATMUL_DESC_FAST_ACCUM, fast_accum, "set FAST_ACCUM");
+        set_d(CUBLASLT_MATMUL_DESC_FAST_ACCUM, std::int8_t{0}, "set FAST_ACCUM");
     }
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     if (nvfp4) {
-        const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        set_d(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sm, "set NVFP4 A_SCALE_MODE");
-        set_d(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sm, "set NVFP4 B_SCALE_MODE");
+        constexpr cublasLtMatmulMatrixScale_t kSm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        set_d(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, kSm, "set NVFP4 A_SCALE_MODE");
+        set_d(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, kSm, "set NVFP4 B_SCALE_MODE");
     }
 #else
     (void)nvfp4;
 #endif
-    const cublasLtEpilogue_t ep = detail::to_cublas_epilogue(ep_try);
-    set_d(CUBLASLT_MATMUL_DESC_EPILOGUE, ep, "set EPILOGUE");
+    set_d(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::to_cublas_epilogue(ep_try), "set EPILOGUE");
     if (ep_try != GemmEpilogue::Default) {
         set_d(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, c_bias_dt, "set BIAS_DATA_TYPE");
     }
-    if (ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad) {
+    if (epilogue_uses_aux(ep_try)) {
         set_d(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE, c_bias_dt, "set AUX_DATA_TYPE");
-        const std::int64_t aux_ld = static_cast<std::int64_t>(key.n);
-        set_d(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, aux_ld, "set AUX_LD");
+        set_d(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, static_cast<std::int64_t>(key.n), "set AUX_LD");
     }
 
     // Physical col-major dimensions of row-major B (cuBLASLt A) and row-major A (cuBLASLt B):
@@ -260,20 +237,168 @@ template <typename T>
         CUBLAS_STATUS_SUCCESS;
 }
 
-void sweep_splitk(
-    const detail::CublasProbeInput& in,
-    cudaEvent_t ev0,
-    cudaEvent_t ev1,
-    const cublasLtMatmulHeuristicResult_t* results,
-    int found,
-    int best_idx,
-    float& best_ms,
-    cublasLtMatmulAlgo_t& best_algo,
-    std::size_t& best_ws
-) {
-    const DeviceProfile& prof = query_device_profile();
-    const GemmKey& key = *in.key;
-    if (best_idx < 0 || key.k < prof.cublas_splitk_min_k || key.m > 2048 || key.n > 2048) {
+template <typename T>
+[[nodiscard]] bool get_algo_cfg(
+    const cublasLtMatmulAlgo_t& algo,
+    cublasLtMatmulAlgoConfigAttributes_t attr,
+    T& val
+) noexcept {
+    std::size_t wsz = 0U;
+    return cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &val, sizeof(val), &wsz) ==
+        CUBLAS_STATUS_SUCCESS;
+}
+
+constexpr std::uint32_t kRedComputeType =
+    static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+constexpr std::uint32_t kRedInplace = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE);
+
+[[nodiscard]] std::uint32_t get_algo_reduction_scheme(const cublasLtMatmulAlgo_t& algo) noexcept {
+    std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+    (void)get_algo_cfg(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, red);
+    return red;
+}
+
+template <typename T>
+[[nodiscard]] bool parse_env_number(const char* name, T& out) noexcept {
+    const char* const env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return false;
+    }
+    const std::string_view sv(env);
+    T parsed{};
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec != std::errc{} || ptr != (sv.data() + sv.size())) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+// Matches the 8 timed launches in cublas_time_probe_candidate (cublas_fp32_plan.cu).
+constexpr float kProbeTimedReps = 8.0F;
+
+[[nodiscard]] std::size_t splitk_compute_type_ws_cap(const DeviceProfile& prof) noexcept {
+    if (!prof.is_h100) {
+        return prof.cublas_splitk_max_ws;
+    }
+    constexpr std::size_t kUnset = std::numeric_limits<std::size_t>::max();
+    static const std::size_t kOverrideBytes = []() noexcept -> std::size_t {
+        std::size_t mb = 0U;
+        constexpr std::size_t kMiB = std::size_t{1024U} * 1024U;
+        if (!parse_env_number("HYDRA3_H100_SPLITK_MAX_WS_MB", mb) ||
+            mb > (std::numeric_limits<std::size_t>::max() / kMiB)) {
+            return kUnset;
+        }
+        return mb * kMiB;
+    }();
+    return (kOverrideBytes != kUnset) ? kOverrideBytes : prof.cublas_splitk_max_ws;
+}
+
+[[nodiscard]] float h100_splitk_ws_penalty_gbps() noexcept {
+    static const float kGbps = []() noexcept -> float {
+        constexpr float kDefaultGbps = 1500.0F;
+        float parsed = 0.0F;
+        if (!parse_env_number("HYDRA3_H100_SPLITK_WS_PENALTY_GBPS", parsed) ||
+            !std::isfinite(parsed)) {
+            return kDefaultGbps;
+        }
+        return (parsed > 0.0F) ? parsed : 0.0F;
+    }();
+    return kGbps;
+}
+
+struct ProbeSweepState {
+    const detail::CublasProbeInput& in;
+    const DeviceProfile& prof;
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    const cublasLtMatmulHeuristicResult_t* results = nullptr;
+    int found = 0;
+    int best_idx = -1;
+    bool reject_streamk = false;
+    float best_score_ms = std::numeric_limits<float>::infinity();
+    cublasLtMatmulAlgo_t best_algo{};
+    std::size_t best_ws = 0U;
+
+    [[nodiscard]] std::size_t ws_limit(std::uint32_t scheme) const noexcept {
+        const std::size_t cap = (scheme == kRedComputeType) ? splitk_compute_type_ws_cap(prof) : 0U;
+        return (cap > 0U) ? std::min(in.max_ws, cap) : in.max_ws;
+    }
+
+    // Hopper concurrent-HBM / L2-eviction cost model for COMPUTE_TYPE split-K workspaces
+    // (written by the GEMM and read back by splitKreduce_kernel while main_stream runs).
+    [[nodiscard]] float ws_penalty_ms(std::uint32_t scheme, std::size_t ws_bytes) const noexcept {
+        if (!prof.is_h100 || ws_bytes == 0U || scheme != kRedComputeType) {
+            return 0.0F;
+        }
+        const float gbps = h100_splitk_ws_penalty_gbps();
+        return (gbps > 0.0F)
+            ? (kProbeTimedReps * (2.0F * static_cast<float>(ws_bytes)) / (gbps * 1.0e6F))
+            : 0.0F;
+    }
+
+    [[nodiscard]] bool check_algo(
+        const cublasLtMatmulAlgo_t& cand,
+        cublasLtMatmulHeuristicResult_t& chk
+    ) const noexcept {
+        const auto* p = in.plan;
+        return cublasLtMatmulAlgoCheck(
+                   in.handle,
+                   p->op_desc,
+                   p->a_layout,
+                   p->b_layout,
+                   p->c_layout,
+                   p->d_layout,
+                   &cand,
+                   &chk
+               ) == CUBLAS_STATUS_SUCCESS &&
+            chk.state == CUBLAS_STATUS_SUCCESS;
+    }
+
+    [[nodiscard]] bool allowed(
+        const cublasLtMatmulHeuristicResult_t& r,
+        std::size_t ws_lim
+    ) const noexcept {
+        return r.state == CUBLAS_STATUS_SUCCESS && r.workspaceSize <= ws_lim &&
+            detail::cublas_algo_allowed(r.algo, in.allow_inplace) &&
+            !(reject_streamk && detail::cublas_algo_is_streamk(r.algo, r.workspaceSize));
+    }
+
+    [[nodiscard]] bool try_score(
+        const cublasLtMatmulAlgo_t& cand,
+        std::size_t ws_bytes,
+        std::uint32_t scheme
+    ) {
+        float ms = 0.0F;
+        if (detail::cublas_time_probe_candidate(in, ev0, ev1, cand, ws_bytes, ms)) {
+            const float score_ms = ms + ws_penalty_ms(scheme, ws_bytes);
+            if (score_ms < best_score_ms) {
+                best_score_ms = score_ms;
+                best_algo = cand;
+                best_ws = ws_bytes;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] int build_sweep_indices(int max_lim, int* out) const noexcept {
+        const int lim = std::min(found, max_lim);
+        int n_sweep = 0;
+        for (int i = 0; i < lim; ++i) {
+            out[n_sweep++] = i;
+        }
+        if (best_idx >= lim) {
+            out[n_sweep++] = best_idx;
+        }
+        return n_sweep;
+    }
+};
+
+void sweep_splitk(ProbeSweepState& st) {
+    const DeviceProfile& prof = st.prof;
+    const GemmKey& key = *st.in.key;
+    if (st.best_idx < 0 || key.k < prof.cublas_splitk_min_k || key.m > 2048 || key.n > 2048) {
         return;
     }
     constexpr std::int32_t kGridDef[] = {2, 3, 4, 6, 8, 12, 16, 24};
@@ -287,24 +412,12 @@ void sweep_splitk(
     const bool is_f32_dw =
         (key.dtype == GemmDtype::FP8_E5M2_E4M3_FP32 || key.dtype == GemmDtype::BF16_OUT_FP32 ||
          key.dtype == GemmDtype::FP32 || key.dtype == GemmDtype::TF32);
-    const bool try_inplace = prof.cublas_probe_inplace_dw && in.allow_inplace && is_f32_dw;
-    const int lim = std::min(found, std::min(prof.cublas_splitk_sweep_lim, 8));
+    const bool try_inplace = prof.cublas_probe_inplace_dw && st.in.allow_inplace && is_f32_dw;
     int idx_list[9]{};
-    int n_sweep = 0;
-    for (int i = 0; i < lim; ++i) {
-        idx_list[n_sweep++] = i;
-    }
-    if (best_idx >= lim) {
-        idx_list[n_sweep++] = best_idx;
-    }
-    constexpr std::uint32_t kInplace =
-        static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE);
-    const std::uint32_t schemes[2] = {
-        static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE),
-        kInplace,
-    };
+    const int n_sweep = st.build_sweep_indices(std::min(prof.cublas_splitk_sweep_lim, 8), idx_list);
+    constexpr std::uint32_t kSchemes[2] = {kRedComputeType, kRedInplace};
     for (int si = 0; si < n_sweep; ++si) {
-        const auto& base = results[idx_list[si]];
+        const auto& base = st.results[idx_list[si]];
         std::int32_t sk_sup = 0;
         if (base.state != CUBLAS_STATUS_SUCCESS ||
             !get_algo_cap(base.algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, sk_sup) || sk_sup == 0) {
@@ -314,67 +427,27 @@ void sweep_splitk(
         if (try_inplace) {
             (void)get_algo_cap(base.algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK, rmask);
         }
-        const int n_sch = (try_inplace && ((rmask & kInplace) != 0U)) ? 2 : 1;
+        const int n_sch = (try_inplace && ((rmask & kRedInplace) != 0U)) ? 2 : 1;
         for (const std::int32_t sk : grid) {
             for (int ri = 0; ri < n_sch; ++ri) {
-                const std::size_t ws_lim =
-                    (schemes[ri] ==
-                         static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE) &&
-                     prof.cublas_splitk_max_ws > 0U)
-                    ? std::min(in.max_ws, prof.cublas_splitk_max_ws)
-                    : in.max_ws;
+                const std::size_t ws_lim = st.ws_limit(kSchemes[ri]);
                 cublasLtMatmulAlgo_t cand = base.algo;
                 cublasLtMatmulHeuristicResult_t chk{};
                 if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, sk) ||
-                    !set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, schemes[ri]) ||
-                    !detail::cublas_algo_allowed(cand, in.allow_inplace) ||
-                    cublasLtMatmulAlgoCheck(
-                        in.handle,
-                        in.plan->op_desc,
-                        in.plan->a_layout,
-                        in.plan->b_layout,
-                        in.plan->c_layout,
-                        in.plan->d_layout,
-                        &cand,
-                        &chk
-                    ) != CUBLAS_STATUS_SUCCESS ||
-                    chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > ws_lim) {
+                    !set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, kSchemes[ri]) ||
+                    !detail::cublas_algo_allowed(cand, st.in.allow_inplace) ||
+                    !st.check_algo(cand, chk) || chk.workspaceSize > ws_lim) {
                     continue;
                 }
-                float ms = 0.0F;
-                if (detail::cublas_time_probe_candidate(
-                        in,
-                        ev0,
-                        ev1,
-                        cand,
-                        chk.workspaceSize,
-                        ms
-                    ) &&
-                    ms < best_ms) {
-                    best_ms = ms;
-                    best_algo = cand;
-                    best_ws = chk.workspaceSize;
-                }
+                (void)st.try_score(cand, chk.workspaceSize, kSchemes[ri]);
             }
         }
     }
 }
 
-void sweep_hopper_clusters(
-    const detail::CublasProbeInput& in,
-    cudaEvent_t ev0,
-    cudaEvent_t ev1,
-    const cublasLtMatmulHeuristicResult_t* results,
-    int found,
-    int best_idx,
-    bool reject_streamk,
-    float& best_ms,
-    cublasLtMatmulAlgo_t& best_algo,
-    std::size_t& best_ws
-) {
+void sweep_hopper_clusters(ProbeSweepState& st) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-    const DeviceProfile& prof = query_device_profile();
-    if (!prof.cublas_probe_hopper_clusters || best_idx < 0) {
+    if (!st.prof.cublas_probe_hopper_clusters || st.best_idx < 0) {
         return;
     }
     // Curated sm_90a cluster shapes (uint16_t REQUIRED by cublasLt.h).
@@ -386,31 +459,17 @@ void sweep_hopper_clusters(
         static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1),
         static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1),
     };
-    const int lim = std::min(found, 4);
     int idx_list[5]{};
-    int n_sweep = 0;
-    for (int i = 0; i < lim; ++i) {
-        idx_list[n_sweep++] = i;
-    }
-    if (best_idx >= lim) {
-        idx_list[n_sweep++] = best_idx;
-    }
+    const int n_sweep = st.build_sweep_indices(4, idx_list);
     for (int si = 0; si < n_sweep; ++si) {
-        const auto& base = results[idx_list[si]];
-        if (base.state != CUBLAS_STATUS_SUCCESS ||
-            !detail::cublas_algo_allowed(base.algo, in.allow_inplace) ||
-            (reject_streamk && detail::cublas_algo_is_streamk(base.algo, base.workspaceSize))) {
+        const auto& base = st.results[idx_list[si]];
+        if (!st.allowed(base, st.in.max_ws)) {
             continue;
         }
         std::uint16_t orig_cluster = 0U;
-        std::size_t wsz = 0U;
-        (void)cublasLtMatmulAlgoConfigGetAttribute(
-            &base.algo,
-            CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
-            &orig_cluster,
-            sizeof(orig_cluster),
-            &wsz
-        );
+        (void)get_algo_cfg(base.algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, orig_cluster);
+        const std::uint32_t base_red = get_algo_reduction_scheme(base.algo);
+        const std::size_t ws_lim = st.ws_limit(base_red);
         for (const std::uint16_t cs : kClusters) {
             if (cs == orig_cluster) {
                 continue;
@@ -418,40 +477,15 @@ void sweep_hopper_clusters(
             cublasLtMatmulAlgo_t cand = base.algo;
             cublasLtMatmulHeuristicResult_t chk{};
             if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cs) ||
-                cublasLtMatmulAlgoCheck(
-                    in.handle,
-                    in.plan->op_desc,
-                    in.plan->a_layout,
-                    in.plan->b_layout,
-                    in.plan->c_layout,
-                    in.plan->d_layout,
-                    &cand,
-                    &chk
-                ) != CUBLAS_STATUS_SUCCESS ||
-                chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > in.max_ws ||
-                (reject_streamk && detail::cublas_algo_is_streamk(cand, chk.workspaceSize))) {
+                !st.check_algo(cand, chk) || chk.workspaceSize > ws_lim ||
+                (st.reject_streamk && detail::cublas_algo_is_streamk(cand, chk.workspaceSize))) {
                 continue;
             }
-            float ms = 0.0F;
-            if (detail::cublas_time_probe_candidate(in, ev0, ev1, cand, chk.workspaceSize, ms) &&
-                ms < best_ms) {
-                best_ms = ms;
-                best_algo = cand;
-                best_ws = chk.workspaceSize;
-            }
+            (void)st.try_score(cand, chk.workspaceSize, base_red);
         }
     }
 #else
-    (void)in;
-    (void)ev0;
-    (void)ev1;
-    (void)results;
-    (void)found;
-    (void)best_idx;
-    (void)reject_streamk;
-    (void)best_ms;
-    (void)best_algo;
-    (void)best_ws;
+    (void)st;
 #endif
 }
 
@@ -480,52 +514,48 @@ void sweep_hopper_clusters(
             out_ws
         );
     }
-    ScopedCudaEvent ev0{};
-    ScopedCudaEvent ev1{};
-    cuda_check(cudaEventCreate(&ev0.ev), "probe event create 0");
-    cuda_check(cudaEventCreate(&ev1.ev), "probe event create 1");
-    float best_ms = std::numeric_limits<float>::infinity();
-    int best_idx = -1;
-    for (int i = 0; i < found; ++i) {
-        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > in.max_ws ||
-            !detail::cublas_algo_allowed(results[i].algo, in.allow_inplace) ||
-            (reject_streamk &&
-             detail::cublas_algo_is_streamk(results[i].algo, results[i].workspaceSize))) {
-            continue;
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    ScopeGuard ev_guard{[&]() noexcept {
+        if (ev1 != nullptr) {
+            (void)cudaEventDestroy(ev1);
         }
-        float ms = 0.0F;
-        if (detail::cublas_time_probe_candidate(
-                in,
-                ev0.ev,
-                ev1.ev,
-                results[i].algo,
-                results[i].workspaceSize,
-                ms
-            ) &&
-            ms < best_ms) {
-            best_ms = ms;
-            best_idx = i;
+        if (ev0 != nullptr) {
+            (void)cudaEventDestroy(ev0);
+        }
+    }};
+    cuda_check(cudaEventCreate(&ev0), "probe event create 0");
+    cuda_check(cudaEventCreate(&ev1), "probe event create 1");
+    ProbeSweepState st{in, prof, ev0, ev1, results, found, -1, reject_streamk};
+    bool enforce_h100_cap = false;
+    if (prof.is_h100 && splitk_compute_type_ws_cap(prof) > 0U) {
+        for (int i = 0; i < found; ++i) {
+            if (st.allowed(results[i], st.ws_limit(get_algo_reduction_scheme(results[i].algo)))) {
+                enforce_h100_cap = true;
+                break;
+            }
         }
     }
-    if (best_idx < 0) {
+    for (int i = 0; i < found; ++i) {
+        const std::uint32_t red = prof.is_h100 ? get_algo_reduction_scheme(results[i].algo) : 0U;
+        const std::size_t ws_lim = enforce_h100_cap ? st.ws_limit(red) : in.max_ws;
+        if (st.allowed(results[i], ws_lim) &&
+            st.try_score(results[i].algo, results[i].workspaceSize, red)) {
+            st.best_idx = i;
+        }
+    }
+    if (st.best_idx < 0) {
         return false;
     }
-    out_algo = results[best_idx].algo;
-    out_ws = results[best_idx].workspaceSize;
-    sweep_hopper_clusters(
-        in,
-        ev0.ev,
-        ev1.ev,
-        results,
-        found,
-        best_idx,
-        reject_streamk,
-        best_ms,
-        out_algo,
-        out_ws
-    );
-    sweep_splitk(in, ev0.ev, ev1.ev, results, found, best_idx, best_ms, out_algo, out_ws);
+    sweep_hopper_clusters(st);
+    sweep_splitk(st);
+    out_algo = st.best_algo;
+    out_ws = st.best_ws;
     return true;
+}
+
+[[nodiscard]] std::string gemm_shape_str(const GemmKey& key) {
+    return std::to_string(key.m) + "x" + std::to_string(key.n) + "x" + std::to_string(key.k);
 }
 
 }  // namespace
@@ -545,15 +575,9 @@ CublasLtContext::Impl::~Impl() {
     }
     plans.clear();
     release_probe_arena(this);
-    if (fp8_transpose_scratch != nullptr) {
-        (void)cudaFree(fp8_transpose_scratch);
-        fp8_transpose_scratch = nullptr;
-        fp8_transpose_bytes = 0U;
-    }
-    if (workspace != nullptr) {
-        (void)cudaFree(workspace);
-        workspace = nullptr;
-    }
+    free_cuda_ptr(fp8_transpose_scratch);
+    fp8_transpose_bytes = 0U;
+    free_cuda_ptr(workspace);
     if (handle != nullptr) {
         (void)cublasLtDestroy(handle);
         handle = nullptr;
@@ -564,11 +588,8 @@ void CublasLtContext::Impl::ensure_fp8_transpose_scratch(std::size_t need_bytes)
     if (need_bytes <= fp8_transpose_bytes) {
         return;
     }
-    if (fp8_transpose_scratch != nullptr) {
-        (void)cudaFree(fp8_transpose_scratch);
-        fp8_transpose_scratch = nullptr;
-        fp8_transpose_bytes = 0U;
-    }
+    free_cuda_ptr(fp8_transpose_scratch);
+    fp8_transpose_bytes = 0U;
     cuda_check(
         cudaMalloc(&fp8_transpose_scratch, need_bytes),
         "cublasLt fp8 transpose scratch cudaMalloc"
@@ -583,13 +604,14 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     cudaStream_t stream
 ) {
     out.destroy();
-    ScopedPlanCleanup plan_guard{&out};
+    ScopeGuard plan_guard{[&out]() noexcept {
+        out.destroy();
+    }};
     const bool fp8 = detail::is_fp8_dtype(key.dtype);
     const bool fp8_out = detail::is_fp8_out_dtype(key.dtype);
     const bool nvfp4 = detail::is_nvfp4_dtype(key.dtype);
     if (nvfp4) {
-        if (key.epilogue == GemmEpilogue::GeluAuxBias || key.epilogue == GemmEpilogue::DgeluBgrad ||
-            ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad) {
+        if (epilogue_uses_aux(key.epilogue) || epilogue_uses_aux(ep_try)) {
             return false;
         }
 #if !defined(CUDART_VERSION) || (CUDART_VERSION < 12080)
@@ -609,15 +631,6 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         }
 #endif
     }
-    const cudaDataType_t rm_a_dt = detail::row_major_a_dtype(key.dtype);
-    const cudaDataType_t rm_b_dt = detail::row_major_b_dtype(key.dtype);
-    const cudaDataType_t out_dt = detail::output_dtype(key.dtype);
-    const cudaDataType_t c_bias_dt = fp8_out ? CUDA_R_16BF : out_dt;
-    const std::size_t rm_a_bytes = nvfp4 ? 0U : detail::dtype_bytes(rm_a_dt);
-    const std::size_t rm_b_bytes = nvfp4 ? 0U : detail::dtype_bytes(rm_b_dt);
-    const std::size_t out_elem_bytes = detail::dtype_bytes(out_dt);
-    const std::size_t c_bias_elem_bytes = detail::dtype_bytes(c_bias_dt);
-
     if (!build_plan_descriptors(key, ep_try, out)) {
         return false;
     }
@@ -625,27 +638,27 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     // Allocate/reuse persistent zeroed probe buffers BEFORE heuristic query so
     // D_SCALE_POINTER, AMAX_D_POINTER, and BIAS_POINTER are present when
     // cuBLASLt filters candidate algorithms (required for FP8 D + AMAX_D).
-    const std::size_t a_bytes = nvfp4
-        ? ((static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k)) / 2U)
-        : (static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.k) * rm_a_bytes);
-    const std::size_t b_bytes = nvfp4
-        ? ((static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n)) / 2U)
-        : (static_cast<std::size_t>(key.k) * static_cast<std::size_t>(key.n) * rm_b_bytes);
-    const std::size_t d_bytes =
-        static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.n) * out_elem_bytes;
-    const std::size_t c_bytes =
-        static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.n) * c_bias_elem_bytes;
-    const std::size_t bias_bytes = static_cast<std::size_t>(key.n) * c_bias_elem_bytes;
+    const cudaDataType_t out_dt = detail::output_dtype(key.dtype);
+    const std::size_t m = static_cast<std::size_t>(key.m);
+    const std::size_t n = static_cast<std::size_t>(key.n);
+    const std::size_t k = static_cast<std::size_t>(key.k);
+    const std::size_t rm_a_b =
+        nvfp4 ? 0U : detail::dtype_bytes(detail::row_major_a_dtype(key.dtype));
+    const std::size_t rm_b_b =
+        nvfp4 ? 0U : detail::dtype_bytes(detail::row_major_b_dtype(key.dtype));
+    const std::size_t c_elem_b = detail::dtype_bytes(fp8_out ? CUDA_R_16BF : out_dt);
+    const std::size_t c_bytes = m * n * c_elem_b;
+    const bool has_aux = epilogue_uses_aux(ep_try);
 
     ArenaPlanner planner;
-    const std::size_t off_a = planner.reserve<std::byte>(a_bytes, 256U);
-    const std::size_t off_b = planner.reserve<std::byte>(b_bytes, 256U);
-    const std::size_t off_d = planner.reserve<std::byte>(std::max(d_bytes, c_bytes), 256U);
-    const std::size_t off_bias = planner.reserve<std::byte>(bias_bytes, 256U);
-    const std::size_t off_aux =
-        (ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad)
-        ? planner.reserve<std::byte>(c_bytes, 256U)
-        : 0U;
+    const std::size_t off_a =
+        planner.reserve<std::byte>(nvfp4 ? ((m * k) / 2U) : (m * k * rm_a_b), 256U);
+    const std::size_t off_b =
+        planner.reserve<std::byte>(nvfp4 ? ((k * n) / 2U) : (k * n * rm_b_b), 256U);
+    const std::size_t off_d =
+        planner.reserve<std::byte>(std::max(m * n * detail::dtype_bytes(out_dt), c_bytes), 256U);
+    const std::size_t off_bias = planner.reserve<std::byte>(n * c_elem_b, 256U);
+    const std::size_t off_aux = has_aux ? planner.reserve<std::byte>(c_bytes, 256U) : 0U;
     const std::size_t off_scales = fp8 ? planner.reserve<float>(4U, 64U) : 0U;
     const std::size_t off_sf_a = nvfp4
         ? planner.reserve<std::uint8_t>(detail::nvfp4_scale_tensor_bytes(key.m, key.k), 256U)
@@ -658,24 +671,20 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     if (probe_bytes > scratch.bytes()) {
         scratch.allocate(probe_bytes);
     }
-    ScopedStreamSync scratch_sync_guard(stream);
+    ScopeGuard sync_guard{[stream]() noexcept {
+        (void)cudaStreamSynchronize(stream);
+    }};
     if (probe_bytes > 0U) {
         cuda_check(cudaMemsetAsync(scratch.raw(), 0, probe_bytes, stream), "zero probe arena");
     }
 
-    const void* probe_a = scratch.at<std::byte>(off_a);
-    const void* probe_b = scratch.at<std::byte>(off_b);
     void* probe_d = scratch.at<std::byte>(off_d);
-    const void* probe_bias = scratch.at<std::byte>(off_bias);
-    void* probe_aux = (ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad)
-        ? scratch.at<std::byte>(off_aux)
-        : nullptr;
     auto set_p = [&](cublasLtMatmulDescAttributes_t a, const auto& v, const char* w) {
         set_desc_attr(out.op_desc, a, v, w);
     };
     if (nvfp4) {
-        const std::uint8_t* sf_a = scratch.at<std::uint8_t>(off_sf_a);
-        const std::uint8_t* sf_b = scratch.at<std::uint8_t>(off_sf_b);
+        const auto* sf_a = scratch.at<std::uint8_t>(off_sf_a);
+        const auto* sf_b = scratch.at<std::uint8_t>(off_sf_b);
         set_p(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sf_b, "probe NVFP4 A_SCALE");
         set_p(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sf_a, "probe NVFP4 B_SCALE");
     }
@@ -686,30 +695,27 @@ bool CublasLtContext::Impl::build_and_probe_plan(
             cudaMemcpyAsync(ps, ones, sizeof(ones), cudaMemcpyHostToDevice, stream),
             "init probe FP8 scales"
         );
-        const float* sa_p = ps + 0;
-        const float* sb_p = ps + 1;
-        set_p(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sb_p, "probe A_SCALE");
-        set_p(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sa_p, "probe B_SCALE");
+        set_p(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ps + 1, "probe A_SCALE");
+        set_p(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ps + 0, "probe B_SCALE");
         if (fp8_out) {
-            const float* sd_p = ps + 2;
-            float* amax_p = ps + 3;
-            set_p(CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, sd_p, "probe D_SCALE");
-            set_p(CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, amax_p, "probe AMAX_D");
+            set_p(CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, ps + 2, "probe D_SCALE");
+            set_p(CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, ps + 3, "probe AMAX_D");
         }
     }
     if (ep_try != GemmEpilogue::Default) {
-        set_p(CUBLASLT_MATMUL_DESC_BIAS_POINTER, probe_bias, "probe BIAS");
+        set_p(CUBLASLT_MATMUL_DESC_BIAS_POINTER, scratch.at<std::byte>(off_bias), "probe BIAS");
     }
-    if (ep_try == GemmEpilogue::GeluAuxBias || ep_try == GemmEpilogue::DgeluBgrad) {
-        set_p(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, probe_aux, "probe AUX");
+    if (has_aux) {
+        auto* aux_p = scratch.at<std::byte>(off_aux);
+        set_p(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, aux_p, "probe AUX");
     }
 
     const detail::CublasProbeInput probe_in{
         handle,
         &key,
         &out,
-        probe_a,
-        probe_b,
+        scratch.at<std::byte>(off_a),
+        scratch.at<std::byte>(off_b),
         fp8_out ? nullptr : probe_d,
         probe_d,
         workspace,
@@ -734,7 +740,7 @@ bool CublasLtContext::Impl::build_and_probe_plan(
     }
     out.effective_epilogue = ep_try;
     out.split_gelu = false;
-    plan_guard.release();
+    plan_guard.active = false;
     return true;
 }
 
@@ -756,13 +762,15 @@ bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
     if (!build_and_probe_plan(tn, ep_try, out, stream)) {
         return false;
     }
-    ScopedPlanCleanup cleanup{&out};
+    ScopeGuard cleanup{[&out]() noexcept {
+        out.destroy();
+    }};
     out.fp8_tn_transpose_a = key.trans_a;
     out.fp8_tn_transpose_b = !key.trans_b;
     ensure_fp8_transpose_scratch(
         detail::fp8_tn_scratch_bytes(key, out.fp8_tn_transpose_a, out.fp8_tn_transpose_b)
     );
-    cleanup.release();
+    cleanup.active = false;
     return true;
 }
 
@@ -774,8 +782,8 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         throw std::runtime_error(
-            "CublasLtContext::gemm called with unprepared GemmKey (" + std::to_string(key.m) + "x" +
-            std::to_string(key.n) + "x" + std::to_string(key.k) + ") during CUDA Graph capture"
+            "CublasLtContext::gemm called with unprepared GemmKey (" + gemm_shape_str(key) +
+            ") during CUDA Graph capture"
         );
     }
     detail::CachedPlan plan{};
@@ -792,10 +800,7 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
     }
     if (want_gelu && key.dtype == GemmDtype::FP32) {
         if (!build_and_probe_plan(key, GemmEpilogue::Bias, plan, stream)) {
-            throw std::runtime_error(
-                "cuBLASLt FP32 BIAS probe failed for " + std::to_string(key.m) + "x" +
-                std::to_string(key.n) + "x" + std::to_string(key.k)
-            );
+            throw std::runtime_error("cuBLASLt FP32 BIAS probe failed for " + gemm_shape_str(key));
         }
         plan.split_gelu = true;
     } else if (!try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
@@ -804,8 +809,7 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             plan.split_gelu = true;
         } else {
             throw std::runtime_error(
-                "cuBLASLt found no valid algorithm for " + std::to_string(key.m) + "x" +
-                std::to_string(key.n) + "x" + std::to_string(key.k)
+                "cuBLASLt found no valid algorithm for " + gemm_shape_str(key)
             );
         }
     }
@@ -860,7 +864,9 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
             continue;
         }
         detail::CachedPlan dst{};
-        ScopedPlanCleanup dst_guard{&dst};
+        ScopeGuard dst_guard{[&dst]() noexcept {
+            dst.destroy();
+        }};
         GemmKey eff = key;
         if (src.fp8_tn_transpose_a || src.fp8_tn_transpose_b) {
             eff.trans_a = false;
@@ -881,7 +887,7 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
             );
         }
         impl_->plans.emplace(key, dst);
-        dst_guard.release();
+        dst_guard.active = false;
     }
 }
 

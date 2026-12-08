@@ -50,8 +50,52 @@ using cli::PinnedBuffer;
 struct BcRunCtx : TrainCtx {
     V71BcGraphRunnerG4* graph_g4 = nullptr;
     V71BcGraphRunnerH100* graph_h100 = nullptr;
+    PinnedBuffer<std::uint16_t>* h_crit_idx = nullptr;
+    std::uint16_t* d_crit_idx = nullptr;
+    int crit_idx_stride = 0;
     bool is_h100 = false;
+    bool use_crit_compact = false;
 };
+
+struct CritCompactSlice {
+    const std::uint16_t* h_idx = nullptr;
+    int active_count = 0;
+    int batch_cap = 0;
+};
+
+[[nodiscard]] CritCompactSlice prepare_crit_compact_mb(
+    const BcRunCtx& ctx,
+    const H3BcV71ChunkDst& host,
+    const std::uint32_t* perm,
+    int b,
+    int accum
+) noexcept {
+    if (!ctx.use_crit_compact || ctx.h_crit_idx == nullptr || ctx.d_crit_idx == nullptr ||
+        ctx.crit_idx_stride <= 0) {
+        return {};
+    }
+    const int lim = ctx.crit_idx_stride;
+    std::uint16_t* const dst =
+        ctx.h_crit_idx->data() + static_cast<std::size_t>(accum) * static_cast<std::size_t>(lim);
+    int n_active = 0;
+    for (int i = 0; i < b; ++i) {
+        const auto row = static_cast<std::size_t>(perm[static_cast<std::size_t>(i)]);
+        if (host.soft_target4_f32[row * 4U] >= 0.0F) {
+            if (n_active < lim) {
+                dst[static_cast<std::size_t>(n_active)] = static_cast<std::uint16_t>(i);
+            }
+            ++n_active;
+        }
+    }
+    const int cap = select_crit_bucket_h100(n_active, b, lim);
+    if (cap <= 0) {
+        return {};
+    }
+    for (int j = n_active; j < cap; ++j) {
+        dst[static_cast<std::size_t>(j)] = 0xFFFFU;
+    }
+    return {dst, n_active, cap};
+}
 
 void save_ckpt(const TrainCtx& ctx, const std::filesystem::path& path, bool with_opt) {
     V71OptimState* opt_arg = with_opt ? ctx.optim : nullptr;
@@ -95,7 +139,8 @@ void run_microbatch_v71(
     std::size_t pos,
     int b,
     int tc,
-    int accum
+    int accum,
+    const CritCompactSlice& crit
 ) {
     const V71BcOptions& opt = *ctx.opt;
     const MbGpuBufs& mb = *ctx.mb;
@@ -108,6 +153,18 @@ void run_microbatch_v71(
         mb.st4,        mb.aw,   mb.b1,   mb.b2a,  mb.b2b, mb.b3d,  mb.b3c,  mb.meta, mb.meta + 1
     };
     kernels::launch_v71_bc_gather_minibatch({b, static_cast<int>(kTokElemsV71), cand_cap}, gv, s);
+
+    const bool use_crit =
+        (crit.batch_cap > 0) && (crit.h_idx != nullptr) && (ctx.d_crit_idx != nullptr);
+    if (use_crit) {
+        cp_async(
+            ctx.d_crit_idx,
+            crit.h_idx,
+            static_cast<std::size_t>(crit.batch_cap) * sizeof(std::uint16_t),
+            cudaMemcpyHostToDevice,
+            s
+        );
+    }
 
     const float ls = compute_v71_label_smoothing(
         opt.label_smoothing,
@@ -155,6 +212,9 @@ void run_microbatch_v71(
         opt.w_b3_hl,
         opt.w_b3_cls,
         opt.detach_critic_enc,
+        use_crit ? ctx.d_crit_idx : nullptr,
+        use_crit ? crit.active_count : 0,
+        use_crit ? crit.batch_cap : 0,
     };
     if (ctx.graph_h100 != nullptr) {
         ctx.graph_h100->run_microbatch(ga, s);
@@ -261,13 +321,16 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     const auto mb_u = static_cast<std::size_t>(opt.minibatch);
     for (std::size_t pos = 0U; pos < n_dec; pos += mb_u) {
         const std::size_t b_sz = std::min(mb_u, n_dec - pos);
+        const int b_i = static_cast<int>(b_sz);
+        const std::uint32_t* const perm_slice = ctx.h_perm->data() + pos;
         std::size_t sum_a = 0U;
         for (std::size_t i = 0U; i < b_sz; ++i) {
-            sum_a += static_cast<std::size_t>(host.legal_u8[ctx.h_perm->data()[pos + i]]);
+            sum_a += static_cast<std::size_t>(host.legal_u8[perm_slice[i]]);
         }
         const int tc =
             static_cast<int>(std::min<std::size_t>(sum_a, static_cast<std::size_t>(cand_cap)));
-        run_microbatch_v71(ctx, gpu, pos, static_cast<int>(b_sz), tc, accum);
+        const CritCompactSlice crit = prepare_crit_compact_mb(ctx, host, perm_slice, b_i, accum);
+        run_microbatch_v71(ctx, gpu, pos, b_i, tc, accum, crit);
         trained_decs += b_sz;
         ++accum;
         if (accum < opt.grad_accum && (pos + b_sz) < n_dec) {
@@ -650,8 +713,22 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         train_ctx.h_ov = &h_ov;
         V71BcGraphRunnerG4 graph_g4;
         V71BcGraphRunnerH100 graph_h100;
+        GpuArena crit_idx_arena;
+        std::unique_ptr<PinnedBuffer<std::uint16_t>> h_crit_idx;
         if (dev_prof.is_h100 && opt.precision == PrecisionMode::Bf16Sr) {
             train_ctx.graph_h100 = &graph_h100;
+            if (opt.critic_subsample_kyoku && !init_meta.config.is_priv_critic &&
+                tws.crit_compact_cap > 0) {
+                const auto cap_u = static_cast<std::size_t>(tws.crit_compact_cap);
+                const auto ga_u = static_cast<std::size_t>(std::max(opt.grad_accum, 1));
+                crit_idx_arena.allocate(align_up(cap_u * sizeof(std::uint16_t), 256U));
+                crit_idx_arena.zero_async(train_st.s);
+                h_crit_idx = std::make_unique<PinnedBuffer<std::uint16_t>>(ga_u * cap_u);
+                train_ctx.h_crit_idx = h_crit_idx.get();
+                train_ctx.d_crit_idx = crit_idx_arena.at<std::uint16_t>(0U);
+                train_ctx.crit_idx_stride = tws.crit_compact_cap;
+                train_ctx.use_crit_compact = true;
+            }
         } else if (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) {
             train_ctx.graph_g4 = &graph_g4;
         }

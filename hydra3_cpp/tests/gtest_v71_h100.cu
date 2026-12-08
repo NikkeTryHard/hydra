@@ -1300,4 +1300,252 @@ TEST(V71H100Opt, TailKernelsParity) {
     EXPECT_LE(max_abs_diff(ref_bias_bf16, d_bias_b.download()), 1e-4F);
 }
 
+TEST(V71H100Opt, FusedQkAttnG1RecomputeAttnRawParity) {
+    constexpr int kB = 8;
+    constexpr int kS = 39;
+    constexpr int kH = 8;
+    constexpr int kD = 64;
+    constexpr int kW = kH * kD;
+    constexpr int kRows = kB * kS;
+    const Sz n_qk = static_cast<Sz>(kRows) * static_cast<Sz>(kW);
+    const Sz n_qgkv = 4U * n_qk;
+    const Sz n_lse = static_cast<Sz>(kB) * static_cast<Sz>(kH) * static_cast<Sz>(kS);
+    const Sz n_rs = static_cast<Sz>(kRows) * static_cast<Sz>(kH);
+
+    DevBuf<Bf16> d_qgkv(n_qgkv), d_do(n_qk);
+    DevBuf<Bf16> d_og_ref(n_qk), d_raw_ref(n_qk), d_og_h(n_qk);
+    DevBuf<Bf16> d_dqgkv_ref(n_qgkv), d_dqgkv_h(n_qgkv);
+    DevBuf<float> d_qg(kW), d_kg(kW);
+    DevBuf<float> d_qrs_ref(n_rs), d_krs_ref(n_rs), d_qrs_h(n_rs), d_krs_h(n_rs);
+    DevBuf<float> d_lse_ref(n_lse), d_lse_h(n_lse);
+    DevBuf<float> d_dqg_ref(kW), d_dkg_ref(kW), d_dqg_h(kW), d_dkg_h(kW);
+
+    d_qgkv.upload(to_bf16(rand_f32(n_qgkv, 1401U, -1.2F, 1.2F)));
+    d_do.upload(to_bf16(rand_f32(n_qk, 1402U, -0.5F, 0.5F)));
+    d_qg.upload(rand_f32(kW, 1403U, 0.6F, 1.4F));
+    d_kg.upload(rand_f32(kW, 1404U, 0.6F, 1.4F));
+    d_dqgkv_ref.zero();
+    d_dqgkv_h.zero();
+    d_dqg_ref.zero();
+    d_dkg_ref.zero();
+    d_dqg_h.zero();
+    d_dkg_h.zero();
+
+    const vk::AttnG1FusedQkConfig cfg{kB, kS, kH, kD, 0.125F, 1e-6F, false};
+    vk::AttnG1FusedQkFwdViews fv_ref{};
+    fv_ref.qgkv_bf16 = d_qgkv.ptr;
+    fv_ref.q_gamma = d_qg.ptr;
+    fv_ref.k_gamma = d_kg.ptr;
+    fv_ref.out_gated_bf16 = d_og_ref.ptr;
+    fv_ref.attn_raw_bf16_out = d_raw_ref.ptr;
+    fv_ref.lse_out = d_lse_ref.ptr;
+    fv_ref.q_rstd_out = d_qrs_ref.ptr;
+    fv_ref.k_rstd_out = d_krs_ref.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_attn_g1_fused_qk_fwd_h100(cfg, fv_ref, nullptr));
+
+    vk::AttnG1FusedQkBwdViews bv_ref{};
+    bv_ref.qgkv_bf16 = d_qgkv.ptr;
+    bv_ref.attn_raw_bf16 = d_raw_ref.ptr;
+    bv_ref.d_out_gated_bf16 = d_do.ptr;
+    bv_ref.q_gamma = d_qg.ptr;
+    bv_ref.k_gamma = d_kg.ptr;
+    bv_ref.q_rstd = d_qrs_ref.ptr;
+    bv_ref.k_rstd = d_krs_ref.ptr;
+    bv_ref.lse = d_lse_ref.ptr;
+    bv_ref.dqgkv_bf16_out = d_dqgkv_ref.ptr;
+    bv_ref.dq_gamma_out = d_dqg_ref.ptr;
+    bv_ref.dk_gamma_out = d_dkg_ref.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_attn_g1_fused_qk_bwd_h100(cfg, bv_ref, nullptr));
+
+    // DF1b zero-HBM recomputed attn_raw = P @ V path (attn_raw_bf16_out = nullptr, attn_raw_bf16 = nullptr)
+    vk::AttnG1FusedQkFwdViews fv_h = fv_ref;
+    fv_h.out_gated_bf16 = d_og_h.ptr;
+    fv_h.attn_raw_bf16_out = nullptr;
+    fv_h.lse_out = d_lse_h.ptr;
+    fv_h.q_rstd_out = d_qrs_h.ptr;
+    fv_h.k_rstd_out = d_krs_h.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_attn_g1_fused_qk_fwd_h100(cfg, fv_h, nullptr));
+
+    vk::AttnG1FusedQkBwdViews bv_h = bv_ref;
+    bv_h.attn_raw_bf16 = nullptr;
+    bv_h.q_rstd = d_qrs_h.ptr;
+    bv_h.k_rstd = d_krs_h.ptr;
+    bv_h.lse = d_lse_h.ptr;
+    bv_h.dqgkv_bf16_out = d_dqgkv_h.ptr;
+    bv_h.dq_gamma_out = d_dqg_h.ptr;
+    bv_h.dk_gamma_out = d_dkg_h.ptr;
+    EXPECT_TRUE(vk::try_launch_v71_attn_g1_fused_qk_bwd_h100(cfg, bv_h, nullptr));
+    hydra3::cuda_check(cudaDeviceSynchronize(), "df1b recompute sync");
+
+    EXPECT_EQ(max_bf16_ulp_diff(d_og_ref.download(), d_og_h.download()), 0U);
+    EXPECT_LE(max_abs_diff(d_lse_ref.download(), d_lse_h.download()), 1e-6F);
+    EXPECT_LE(
+        max_abs_diff(from_bf16(d_dqgkv_ref.download()), from_bf16(d_dqgkv_h.download())),
+        1.5e-2F
+    );
+    EXPECT_LE(max_abs_diff(d_dqg_ref.download(), d_dqg_h.download()), 2e-2F);
+    EXPECT_LE(max_abs_diff(d_dkg_ref.download(), d_dkg_h.download()), 2e-2F);
+}
+
+TEST(V71H100Opt, WaveH5SliceRolesAndCriticCompactParity) {
+    constexpr int kB = 12;
+    constexpr int kT = 39;
+    constexpr int kW = 512;
+    constexpr int kStartTok = 34;
+    constexpr int kSliceCnt = 4;
+    constexpr int kCritCap = 8;
+    const Sz n_enc = static_cast<Sz>(kB) * static_cast<Sz>(kT) * static_cast<Sz>(kW);
+    const Sz n_sl = static_cast<Sz>(kB) * static_cast<Sz>(kSliceCnt) * static_cast<Sz>(kW);
+    const Sz n_roles = static_cast<Sz>(kT) * static_cast<Sz>(kW);
+    const Sz n_cc = static_cast<Sz>(kCritCap) * static_cast<Sz>(kT) * static_cast<Sz>(kW);
+
+    const auto h_enc = rand_f32(n_enc, 1501U, -1.5F, 1.5F);
+    const auto h_dslice = rand_f32(n_sl, 1502U, -0.5F, 0.5F);
+    const auto h_roles = rand_f32(n_roles, 1503U, -0.5F, 0.5F);
+    const auto h_denc_init = rand_f32(n_enc, 1504U, -0.3F, 0.3F);
+
+    // 1. Gather & scatter-add token slice + add_roles_f32
+    std::vector<float> ref_sl(n_sl, 0.0F);
+    std::vector<float> ref_denc = h_denc_init;
+    std::vector<float> ref_roles_added = h_enc;
+    for (int b = 0; b < kB; ++b) {
+        for (int t = 0; t < kSliceCnt; ++t) {
+            for (int c = 0; c < kW; ++c) {
+                const Sz si =
+                    (static_cast<Sz>(b) * kSliceCnt + static_cast<Sz>(t)) * kW + static_cast<Sz>(c);
+                const Sz ei = (static_cast<Sz>(b) * kT + static_cast<Sz>(kStartTok + t)) * kW +
+                    static_cast<Sz>(c);
+                ref_sl[si] = h_enc[ei];
+                ref_denc[ei] += h_dslice[si];
+            }
+        }
+        for (int t = 0; t < kT; ++t) {
+            for (int c = 0; c < kW; ++c) {
+                const Sz ei =
+                    (static_cast<Sz>(b) * kT + static_cast<Sz>(t)) * kW + static_cast<Sz>(c);
+                const Sz ri = static_cast<Sz>(t) * kW + static_cast<Sz>(c);
+                ref_roles_added[ei] += h_roles[ri];
+            }
+        }
+    }
+
+    DevBuf<float> d_enc(n_enc), d_sl(n_sl), d_dslice(n_sl), d_denc(n_enc), d_roles(n_roles);
+    d_enc.upload(h_enc);
+    d_dslice.upload(h_dslice);
+    d_denc.upload(h_denc_init);
+    d_roles.upload(h_roles);
+    d_sl.zero();
+
+    EXPECT_TRUE(
+        vk::try_launch_v71_gather_token_slice_h100(
+            d_enc.ptr,
+            d_sl.ptr,
+            kB,
+            kStartTok,
+            kSliceCnt,
+            kW,
+            nullptr
+        )
+    );
+    EXPECT_TRUE(
+        vk::try_launch_v71_scatter_add_token_slice_h100(
+            d_dslice.ptr,
+            d_denc.ptr,
+            kB,
+            kStartTok,
+            kSliceCnt,
+            kW,
+            nullptr
+        )
+    );
+    EXPECT_TRUE(vk::try_launch_v71_add_roles_f32_h100(d_enc.ptr, d_roles.ptr, kB, kT, kW, nullptr));
+
+    // 2. Critic compaction gather/scatter (enc + val4/dval4) with padded 0xFFFFU entries
+    const std::vector<std::uint16_t> h_idx{1U, 4U, 7U, 10U, 11U, 0xFFFFU, 0xFFFFU, 0xFFFFU};
+    const auto h_vc = rand_f32(static_cast<Sz>(kCritCap) * 4U, 1505U, -2.0F, 2.0F);
+    const auto h_dv_full = rand_f32(static_cast<Sz>(kB) * 4U, 1506U, -1.0F, 1.0F);
+    const auto h_denc_cc = rand_f32(n_cc, 1507U, -0.4F, 0.4F);
+
+    DevBuf<std::uint16_t> d_idx(kCritCap);
+    DevBuf<float> d_enc_orig(n_enc), d_enc_cc(n_cc), d_denc_cc(n_cc), d_denc_sc(n_enc);
+    DevBuf<float> d_vc(static_cast<Sz>(kCritCap) * 4U), d_vfull(static_cast<Sz>(kB) * 4U);
+    DevBuf<float> d_dvfull(static_cast<Sz>(kB) * 4U), d_dvc(static_cast<Sz>(kCritCap) * 4U);
+    d_idx.upload(h_idx);
+    d_enc_orig.upload(h_enc);
+    d_denc_cc.upload(h_denc_cc);
+    d_denc_sc.upload(h_denc_init);
+    d_vc.upload(h_vc);
+    d_vfull.zero();
+    d_dvfull.upload(h_dv_full);
+    d_dvc.zero();
+
+    EXPECT_TRUE(
+        vk::try_launch_v71_critic_compact_gather_h100(
+            {d_enc_orig.ptr, d_idx.ptr, d_enc_cc.ptr, kB, kCritCap, kT, kW},
+            nullptr
+        )
+    );
+    EXPECT_TRUE(
+        vk::try_launch_v71_critic_compact_scatter_h100(
+            {d_denc_cc.ptr, d_idx.ptr, d_denc_sc.ptr, kB, kCritCap, kT, kW},
+            nullptr
+        )
+    );
+    EXPECT_TRUE(
+        vk::try_launch_v71_critic_compact_scatter_val4_h100(
+            d_vc.ptr,
+            d_idx.ptr,
+            d_vfull.ptr,
+            kCritCap,
+            kB,
+            nullptr
+        )
+    );
+    EXPECT_TRUE(
+        vk::try_launch_v71_critic_compact_gather_dval4_h100(
+            d_dvfull.ptr,
+            d_idx.ptr,
+            d_dvc.ptr,
+            kCritCap,
+            kB,
+            nullptr
+        )
+    );
+    hydra3::cuda_check(cudaDeviceSynchronize(), "wave h5 tail sync");
+
+    EXPECT_EQ(ref_sl, d_sl.download());
+    EXPECT_LE(max_abs_diff(ref_denc, d_denc.download()), 1e-6F);
+    EXPECT_LE(max_abs_diff(ref_roles_added, d_enc.download()), 1e-6F);
+
+    const auto out_cc = d_enc_cc.download();
+    const auto out_sc = d_denc_sc.download();
+    const auto out_vf = d_vfull.download();
+    const auto out_dvc = d_dvc.download();
+    std::vector<float> ref_sc = h_denc_init;
+    for (int i = 0; i < kCritCap; ++i) {
+        const std::uint16_t src = h_idx[static_cast<Sz>(i)];
+        for (int tc = 0; tc < kT * kW; ++tc) {
+            const Sz ci = static_cast<Sz>(i) * static_cast<Sz>(kT * kW) + static_cast<Sz>(tc);
+            if (src < static_cast<std::uint16_t>(kB)) {
+                const Sz si = static_cast<Sz>(src) * static_cast<Sz>(kT * kW) + static_cast<Sz>(tc);
+                EXPECT_FLOAT_EQ(out_cc[ci], h_enc[si]);
+                ref_sc[si] += h_denc_cc[ci];
+            } else {
+                EXPECT_FLOAT_EQ(out_cc[ci], 0.0F);
+            }
+        }
+        for (int j = 0; j < 4; ++j) {
+            const Sz ci4 = static_cast<Sz>(i) * 4U + static_cast<Sz>(j);
+            if (src < static_cast<std::uint16_t>(kB)) {
+                const Sz si4 = static_cast<Sz>(src) * 4U + static_cast<Sz>(j);
+                EXPECT_FLOAT_EQ(out_vf[si4], h_vc[ci4]);
+                EXPECT_FLOAT_EQ(out_dvc[ci4], h_dv_full[si4]);
+            } else {
+                EXPECT_FLOAT_EQ(out_dvc[ci4], 0.0F);
+            }
+        }
+    }
+    EXPECT_LE(max_abs_diff(ref_sc, out_sc), 1e-6F);
+}
+
 }  // namespace

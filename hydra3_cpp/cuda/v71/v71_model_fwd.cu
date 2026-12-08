@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 
@@ -135,6 +137,18 @@ void v71_gather_token_slice(
     if (batch <= 0 || count <= 0 || width <= 0) {
         return;
     }
+    if (kernels::detail::query_cur_is_hopper() &&
+        kernels::try_launch_v71_gather_token_slice_h100(
+            enc_h,
+            out,
+            batch,
+            start_tok,
+            count,
+            width,
+            s
+        )) {
+        return;
+    }
     const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(count) * static_cast<Sz>(width);
     v71_gather_token_slice_kernel<<<helper_grid(n), kHelperThreads, 0U, s>>>(
         enc_h,
@@ -176,6 +190,10 @@ void v71_add_roles_f32(
     cudaStream_t s
 ) {
     if (batch <= 0 || seq_len <= 0 || width <= 0 || stem == nullptr || roles == nullptr) {
+        return;
+    }
+    if (kernels::detail::query_cur_is_hopper() &&
+        kernels::try_launch_v71_add_roles_f32_h100(stem, roles, batch, seq_len, width, s)) {
         return;
     }
     const Sz n = static_cast<Sz>(batch) * static_cast<Sz>(seq_len) * static_cast<Sz>(width);

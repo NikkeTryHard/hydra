@@ -85,6 +85,20 @@ void run_rank_microbatch(
         s
     );
 
+    const bool use_crit = rs_dev.crit_compact_enabled && (sl.crit_batch_cap > 0) &&
+        (rs_dev.d_crit_idx != nullptr) && (rs_dev.h_crit_idx[sh.work.cur_slot] != nullptr);
+    if (use_crit) {
+        const std::uint16_t* const h_crit =
+            rs_dev.h_crit_idx[sh.work.cur_slot]->data() + sl.crit_idx_off;
+        cp_async(
+            rs_dev.d_crit_idx,
+            h_crit,
+            static_cast<std::size_t>(sl.crit_batch_cap) * sizeof(std::uint16_t),
+            cudaMemcpyHostToDevice,
+            s
+        );
+    }
+
     const float ls = compute_v71_label_smoothing(
         opt.label_smoothing,
         opt.label_smoothing_end,
@@ -131,6 +145,9 @@ void run_rank_microbatch(
         opt.w_b3_hl,
         opt.w_b3_cls,
         opt.detach_critic_enc,
+        use_crit ? rs_dev.d_crit_idx : nullptr,
+        use_crit ? sl.crit_active_count : 0,
+        use_crit ? sl.crit_batch_cap : 0,
     };
     if (split_evs != nullptr && rs_dev.graph_h100 != nullptr) {
         rs_dev.graph_h100->run_microbatch_split(ga, sh.stage_plan, split_evs, s);

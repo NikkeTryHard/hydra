@@ -65,6 +65,7 @@ struct GraphKey {
     int bucket_idx = 0;
     int bucket_cap = 0;
     int batch = 0;
+    int crit_batch_cap = 0;
     bool is_split = false;
     int num_stages = 1;
     std::array<EncRangeKey, 4U> enc_ranges{};
@@ -77,7 +78,7 @@ struct GraphKey {
     std::uint32_t w_b2b_bits = 0U;
     std::uint32_t w_b3_hl_bits = 0U;
     std::uint32_t w_b3_cls_bits = 0U;
-    std::array<const void*, 24U> ptrs{};
+    std::array<const void*, 25U> ptrs{};
 
     [[nodiscard]] bool operator==(const GraphKey&) const noexcept = default;
 };
@@ -88,6 +89,9 @@ struct GraphKey {
     const V71DdpStagePlan* plan
 ) noexcept {
     const bool is_split = (plan != nullptr);
+    const bool use_crit = (a.crit_batch_cap > 0) && (a.crit_active_idx != nullptr);
+    const int eff_crit_cap = use_crit ? a.crit_batch_cap : 0;
+    const void* const eff_crit_idx = use_crit ? a.crit_active_idx : nullptr;
     std::array<EncRangeKey, 4U> rngs{};
     if (is_split) {
         const int n_enc = std::clamp(plan->num_stages - 1, 0, 4);
@@ -101,6 +105,7 @@ struct GraphKey {
         bucket.idx,
         bucket.cap,
         a.batch,
+        eff_crit_cap,
         is_split,
         is_split ? plan->num_stages : 1,
         rngs,
@@ -113,9 +118,10 @@ struct GraphKey {
         std::bit_cast<std::uint32_t>(a.w_b2b),
         std::bit_cast<std::uint32_t>(a.w_b3_hl),
         std::bit_cast<std::uint32_t>(a.w_b3_cls),
-        {a.params,   a.trainer, a.tws,  a.optim, a.tok,   a.desc,    a.off,      a.lc,
-         a.ch,       a.st4,     a.aw,   a.b1,    a.b2a,   a.b2b,     a.b3d,      a.b3c,
-         a.d_logits, a.d_val4,  a.d_b1, a.d_b2a, a.d_b2b, a.d_b3_hl, a.d_b3_cls, a.d_losses},
+        {a.params,  a.trainer,  a.tws,      a.optim,     a.tok,  a.desc,  a.off,
+         a.lc,      a.ch,       a.st4,      a.aw,        a.b1,   a.b2a,   a.b2b,
+         a.b3d,     a.b3c,      a.d_logits, a.d_val4,    a.d_b1, a.d_b2a, a.d_b2b,
+         a.d_b3_hl, a.d_b3_cls, a.d_losses, eff_crit_idx},
     };
 }
 
@@ -129,6 +135,7 @@ struct GraphKey {
     const bool use_b12 = eff_belief && (args.w_b1 > 0.0F || args.w_b2a > 0.0F || args.w_b2b > 0.0F);
     const bool use_hl = eff_belief && (args.w_b3_hl > 0.0F) && (args.b3d != nullptr);
     const bool use_b3c = eff_belief && (args.w_b3_cls > 0.0F) && (args.b3c != nullptr);
+    const bool use_crit = (args.crit_batch_cap > 0) && (args.crit_active_idx != nullptr);
 
     // Dead-forward-head gating: BC never uses value_hl; skip unused belief heads too.
     return V71ForwardInputs{
@@ -143,6 +150,9 @@ struct GraphKey {
         false,
         use_b12,
         use_hl || use_b3c,
+        use_crit ? args.crit_active_idx : nullptr,
+        use_crit ? args.crit_active_count : 0,
+        use_crit ? args.crit_batch_cap : 0,
     };
 }
 

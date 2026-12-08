@@ -653,4 +653,240 @@ TEST(V71Ddp, H100GraphRunnerUnifiedAndSplitParity) {
     }
 }
 
+TEST(V71Ddp, ActiveRowCriticCompactionBitExactParity) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test(false);
+    cfg.enable_belief_heads = false;
+
+    StreamGuard s_ref;
+    StreamGuard s_cmp;
+    constexpr int kB = 8;
+    constexpr int kCandCap = 64;
+    constexpr int kTotalCands = 48;
+    constexpr int kCritCap = 4;
+
+    const auto bt = static_cast<std::size_t>(kB) * static_cast<std::size_t>(kTokenCount);
+    const auto tw = static_cast<std::size_t>(cfg.token_width);
+    GpuArena tok(bt * tw * sizeof(float));
+    GpuArena desc(static_cast<std::size_t>(kCandCap) * static_cast<std::size_t>(kActionWidth));
+    GpuArena off(static_cast<std::size_t>(kB) * sizeof(std::uint32_t));
+    GpuArena lc(static_cast<std::size_t>(kB));
+    GpuArena d_logits(static_cast<std::size_t>(kCandCap) * sizeof(float));
+    GpuArena d_val4(static_cast<std::size_t>(kB) * 4U * sizeof(float));
+    GpuArena d_crit_idx(static_cast<std::size_t>(kCritCap) * sizeof(std::uint16_t));
+
+    std::mt19937_64 rng(707ULL);
+    std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+    std::vector<float> h_tok(bt * tw);
+    for (float& x : h_tok) {
+        x = dist(rng);
+    }
+    std::vector<std::int8_t> h_desc(
+        static_cast<std::size_t>(kCandCap) * static_cast<std::size_t>(kActionWidth),
+        0
+    );
+    for (int i = 0; i < kTotalCands; ++i) {
+        const auto base = static_cast<std::size_t>(i) * static_cast<std::size_t>(kActionWidth);
+        h_desc[base + 0U] = static_cast<std::int8_t>(i % 34);
+        h_desc[base + 1U] = 1;
+        h_desc[base + 2U] = 4;
+        h_desc[base + 3U] = static_cast<std::int8_t>(i % 34);
+        h_desc[base + 7U] = static_cast<std::int8_t>(i % 34);
+        h_desc[base + 8U] = -1;
+        h_desc[base + 9U] = -1;
+        h_desc[base + 10U] = -1;
+    }
+    std::vector<std::uint32_t> h_off(kB);
+    std::vector<std::uint8_t> h_lc(kB, 6U);
+    for (int b = 0; b < kB; ++b) {
+        h_off[static_cast<std::size_t>(b)] = static_cast<std::uint32_t>(b * 6);
+    }
+    std::vector<float> h_dl(kCandCap, 0.0F);
+    for (int i = 0; i < kTotalCands; ++i) {
+        h_dl[static_cast<std::size_t>(i)] = dist(rng) * 0.2F;
+    }
+    // Only rows {1, 4, 7} are active critic rows; rows {0, 2, 3, 5, 6} have exact 0 grad!
+    const std::vector<std::uint16_t> h_cidx{1U, 4U, 7U, 0xFFFFU};
+    std::vector<float> h_dv(static_cast<std::size_t>(kB) * 4U, 0.0F);
+    for (int b : {1, 4, 7}) {
+        for (int j = 0; j < 4; ++j) {
+            h_dv[static_cast<std::size_t>(b) * 4U + static_cast<std::size_t>(j)] = dist(rng) * 0.3F;
+        }
+    }
+    h2d(tok.at<float>(0U), h_tok, s_ref.s);
+    h2d(desc.at<std::int8_t>(0U), h_desc, s_ref.s);
+    h2d(off.at<std::uint32_t>(0U), h_off, s_ref.s);
+    h2d(lc.at<std::uint8_t>(0U), h_lc, s_ref.s);
+    h2d(d_logits.at<float>(0U), h_dl, s_ref.s);
+    h2d(d_val4.at<float>(0U), h_dv, s_ref.s);
+    h2d(d_crit_idx.at<std::uint16_t>(0U), h_cidx, s_ref.s);
+
+    V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
+    params.init_seeded(2026ULL, s_ref.s);
+    params.sync_bf16_from_f32(false, 0ULL, 0U, s_ref.s);
+
+    V71TrainWorkspace ws_ref(cfg, kB, kCandCap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_cmp(cfg, kB, kCandCap, PrecisionMode::Bf16Sr);
+    ASSERT_GE(ws_cmp.crit_compact_cap, kCritCap);
+    V71OptimState opt_ref(params);
+    V71OptimState opt_cmp(params);
+    V71PolicyTrainer tr_ref(32U << 20U, false);
+    V71PolicyTrainer tr_cmp(32U << 20U, false);
+
+    for (const bool detach : {true, false}) {
+        V71ForwardInputs in_ref{};
+        in_ref.tokens_f32 = tok.at<float>(0U);
+        in_ref.desc_i8 = desc.at<std::int8_t>(0U);
+        in_ref.offsets = off.at<std::uint32_t>(0U);
+        in_ref.legal_count = lc.at<std::uint8_t>(0U);
+        in_ref.batch = kB;
+        in_ref.total_cands = kTotalCands;
+        in_ref.cand_cap = kCandCap;
+        in_ref.run_value_hl = false;
+
+        V71ForwardInputs in_cmp = in_ref;
+        in_cmp.crit_active_idx = d_crit_idx.at<std::uint16_t>(0U);
+        in_cmp.crit_active_count = 3;
+        in_cmp.crit_batch_cap = kCritCap;
+
+        V71BackwardGrads bg{};
+        bg.d_logits = d_logits.at<float>(0U);
+        bg.d_value_4c = d_val4.at<float>(0U);
+        bg.detach_critic_enc = detach;
+        bg.zero_grad_first = true;
+
+        tr_ref.forward(params, ws_ref, in_ref, s_ref.s);
+        tr_ref.backward(params, ws_ref, opt_ref, in_ref, bg, s_ref.s);
+        cuda_check(
+            cudaMemsetAsync(
+                ws_cmp.value_4c,
+                0,
+                static_cast<std::size_t>(kB) * 4U * sizeof(float),
+                s_cmp.s
+            ),
+            "zero ws_cmp.value_4c"
+        );
+        tr_cmp.forward(params, ws_cmp, in_cmp, s_cmp.s);
+        tr_cmp.backward(params, ws_cmp, opt_cmp, in_cmp, bg, s_cmp.s);
+        cuda_check(cudaStreamSynchronize(s_ref.s), "cc ref sync");
+        cuda_check(cudaStreamSynchronize(s_cmp.s), "cc cmp sync");
+
+        const auto v_ref = d2h(ws_ref.value_4c, static_cast<std::size_t>(kB) * 4U, s_ref.s);
+        const auto v_cmp = d2h(ws_cmp.value_4c, static_cast<std::size_t>(kB) * 4U, s_cmp.s);
+        for (int b : {1, 4, 7}) {
+            for (int j = 0; j < 4; ++j) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(b) * 4U + static_cast<std::size_t>(j);
+                EXPECT_NEAR(v_ref[idx], v_cmp[idx], 1.0e-4F) << "detach=" << detach << " b=" << b;
+            }
+        }
+        const auto g_ref = d2h(opt_ref.grad_base(), params.total_numel(), s_ref.s);
+        const auto g_cmp = d2h(opt_cmp.grad_base(), params.total_numel(), s_cmp.s);
+        float max_g = 0.0F;
+        for (std::size_t i = 0U; i < g_ref.size(); ++i) {
+            max_g = std::max(max_g, std::fabs(g_ref[i] - g_cmp[i]));
+        }
+        EXPECT_LT(max_g, 5.0e-4F) << "detach=" << detach;
+    }
+}
+
+TEST(V71Ddp, EncoderStripTilingParityAndSplitStage) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test(false);
+    cfg.enable_belief_heads = false;
+
+    StreamGuard s_ref;
+    StreamGuard s_strip;
+    StreamGuard s_split;
+    const SyntheticMicrobatch mb(cfg, 808ULL, s_ref.s);
+
+    V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
+    params.init_seeded(3033ULL, s_ref.s);
+    params.sync_bf16_from_f32(false, 0ULL, 0U, s_ref.s);
+
+    V71TrainWorkspace ws_ref(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_strip(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_split(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71OptimState opt_ref(params);
+    V71OptimState opt_strip(params);
+    V71OptimState opt_split(params);
+    V71PolicyTrainer tr_ref(32U << 20U, false);
+    V71PolicyTrainer tr_strip(32U << 20U, false);
+    V71PolicyTrainer tr_split(32U << 20U, false);
+
+    struct StripEnvGuard {
+        std::string prev;
+        bool had_prev = false;
+
+        StripEnvGuard() {
+            if (const char* p = std::getenv("HYDRA3_H100_ENC_STRIP"); p != nullptr) {
+                prev = p;
+                had_prev = true;
+            }
+        }
+
+        ~StripEnvGuard() {
+            if (had_prev) {
+                (void)setenv("HYDRA3_H100_ENC_STRIP", prev.c_str(), 1);
+            } else {
+                (void)unsetenv("HYDRA3_H100_ENC_STRIP");
+            }
+        }
+    } env_guard;
+
+    // Reference: unstriped (B = 4)
+    (void)setenv("HYDRA3_H100_ENC_STRIP", "0", 1);
+    tr_ref.forward(params, ws_ref, mb.fwd_in(), s_ref.s);
+    EXPECT_EQ(ws_ref.h100_enc_strip_active, 0);
+    tr_ref.backward(params, ws_ref, opt_ref, mb.fwd_in(), mb.bwd_grads(true), s_ref.s);
+
+    // Strip-tiled unified (B = 4 -> 2 strips of B_strip = 2)
+    (void)setenv("HYDRA3_H100_ENC_STRIP", "2", 1);
+    tr_strip.forward(params, ws_strip, mb.fwd_in(), s_strip.s);
+    tr_strip.backward(params, ws_strip, opt_strip, mb.fwd_in(), mb.bwd_grads(true), s_strip.s);
+
+    // Strip-tiled stage-outer / strip-inner split backward (DDP 5-bucket path)
+    const V71DdpStagePlan plan = make_v71_ddp_stage_plan(params);
+    tr_split.forward(params, ws_split, mb.fwd_in(), s_split.s);
+    const bool has_enc = tr_split.backward_heads(
+        params,
+        ws_split,
+        opt_split,
+        mb.fwd_in(),
+        mb.bwd_grads(true),
+        s_split.s
+    );
+    EXPECT_TRUE(has_enc);
+    for (int st = 1; st < plan.num_stages; ++st) {
+        tr_split.backward_encoder_range(
+            params,
+            ws_split,
+            opt_split,
+            mb.fwd_in(),
+            plan.enc_ranges[static_cast<std::size_t>(st - 1)],
+            s_split.s
+        );
+    }
+
+    cuda_check(cudaStreamSynchronize(s_ref.s), "strip ref sync");
+    cuda_check(cudaStreamSynchronize(s_strip.s), "strip uni sync");
+    cuda_check(cudaStreamSynchronize(s_split.s), "strip split sync");
+
+    const auto l_ref = d2h(ws_ref.logits, static_cast<std::size_t>(mb.total_cands), s_ref.s);
+    const auto l_str = d2h(ws_strip.logits, static_cast<std::size_t>(mb.total_cands), s_strip.s);
+    for (std::size_t i = 0U; i < l_ref.size(); ++i) {
+        EXPECT_NEAR(l_ref[i], l_str[i], 2.0e-3F) << "logit i=" << i;
+    }
+
+    const auto g_ref = d2h(opt_ref.grad_base(), params.total_numel(), s_ref.s);
+    const auto g_str = d2h(opt_strip.grad_base(), params.total_numel(), s_strip.s);
+    const auto g_spl = d2h(opt_split.grad_base(), params.total_numel(), s_split.s);
+    float max_rs = 0.0F;
+    float max_sp = 0.0F;
+    for (std::size_t i = 0U; i < g_ref.size(); ++i) {
+        max_rs = std::max(max_rs, std::fabs(g_ref[i] - g_str[i]));
+        max_sp = std::max(max_sp, std::fabs(g_ref[i] - g_spl[i]));
+    }
+    EXPECT_LT(max_rs, 2.0e-3F);
+    EXPECT_LT(max_sp, 2.0e-3F);
+}
+
 }  // namespace

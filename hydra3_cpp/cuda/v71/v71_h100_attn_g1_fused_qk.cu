@@ -29,7 +29,7 @@ constexpr float kInvD = 1.0F / static_cast<float>(kD);
 constexpr float kLog2E = 1.4426950408889634074F, kLn2 = 0.69314718055994530942F;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
-constexpr int kFwdMinBlocks = 8, kBwdMinBlocks = 6;
+constexpr int kFwdMinBlocks = 8, kBwdMinBlocks = 8;
 #else
 constexpr int kFwdMinBlocks = 6, kBwdMinBlocks = 4;
 #endif
@@ -52,37 +52,49 @@ struct alignas(128) AttnFwdFusedQkSmem {
     float s_qg[kD], s_kg[kD], s_health[kWarps][4];
 };
 
-// Conflict-free phase-aliased backward SMEM (33,152 B -> 6 CTAs/SM inside Hopper 228 KiB SMEM):
-//   dq_epilog.s_dnorm overlays [s_pad5k | u_v_p_qn] (keeps u_k_ds = K_norm intact)
-//   dk_epilog.s_dnorm overlays [u_k_ds  | s_pad5k]  (keeps u_v_p_qn = Q_norm intact)
+// Conflict-free 5-slot phase-aliased backward SMEM (27,008 B user -> 28,032 B incl. 1 KiB
+// Hopper reserve <= 28,672 B -> full 8 CTAs/SM inside Hopper 228 KiB SMEM):
+//   B0 = s_k_raw (pinned for the whole batch)
+//   B1..B4 in work union (20,480 B = 4 x 5,120 B):
+//     mat:       B1=s_q_raw | B2=u_v_p (V->P) | B3=s_do_qn (dO_raw->Q_norm) | B4=u_kn_ds (K_norm->dS)
+//     dq_epilog: B1=keep_q_raw | B2..B3=FP32 s_dnorm (10,240 B) | B4=keep_kn_ds (K_norm -> dS)
+//     dk_epilog: B1..B2=FP32 s_dnorm (10,240 B) | B3=keep_qn (Q_norm) | B4=unused
 struct alignas(128) AttnBwdFusedQkSmem {
-    Bf16 s_q_raw[kSmemRows * kD], s_k_raw[kSmemRows * kD], s_do[kSmemRows * kD];
+    Bf16 s_k_raw[kSmemRows * kD];
 
     union {
         struct {
-            Bf16Alias u_k_ds;
-            Bf16 s_pad5k[kSmemRows * kD];
-            Bf16Alias u_v_p_qn;
+            Bf16 s_q_raw[kSmemRows * kD];
+            Bf16Alias u_v_p;
+            Bf16 s_do_qn[kSmemRows * kD];
+            Bf16Alias u_kn_ds;
         } mat;
 
         struct {
-            Bf16Alias keep_k;
+            Bf16 keep_q_raw[kSmemRows * kD];
             float s_dnorm[kSmemRows * kD];
+            Bf16Alias keep_kn_ds;
         } dq_epilog;
 
         struct {
             float s_dnorm[kSmemRows * kD];
-            Bf16Alias keep_qn;
+            Bf16 keep_qn[kSmemRows * kD];
+            Bf16Alias unused_b4;
         } dk_epilog;
     } work;
 
     float s_qg[kD], s_kg[kD], s_q_rstd[kSmemRows], s_k_rstd[kSmemRows];
-    float s_dqg[kWarps][kD], s_dkg[kWarps][kD];
+    float s_dqg[kD], s_dkg[kD];
 };
 
 static_assert(sizeof(Bf16Alias) == static_cast<Sz>(kSmemRows * kD) * sizeof(Bf16));
 static_assert(sizeof(AttnFwdFusedQkSmem) <= 22528U);
-static_assert(sizeof(AttnBwdFusedQkSmem) <= 33280U);
+static_assert(sizeof(AttnBwdFusedQkSmem) <= 27648U);
+static_assert(
+    sizeof(AttnBwdFusedQkSmem::work.mat) == 4U * static_cast<Sz>(kSmemRows * kD) * sizeof(Bf16)
+);
+static_assert(sizeof(AttnBwdFusedQkSmem::work.dq_epilog) == sizeof(AttnBwdFusedQkSmem::work.mat));
+static_assert(sizeof(AttnBwdFusedQkSmem::work.dk_epilog) == sizeof(AttnBwdFusedQkSmem::work.mat));
 
 __host__ __device__ __forceinline__ constexpr Sz sz(int x) noexcept {
     return static_cast<Sz>(x);
@@ -449,24 +461,104 @@ DEV_INL void bwd_gate(
     }
 }
 
+// DF1b zero-HBM backward gate: recomputes attn_raw = P @ V in registers (4 floats per tile
+// to stay spill-free at 80 regs / 8 CTAs/SM on Hopper), writes coalesced dG to dqgkv_bf16_out,
+// writes swizzled dO_raw (with row 39 zeroed) to s_do, and accumulates D_i in registers.
+DEV_INL void bwd_recompute_gate(
+    Bf16* s_do,
+    const Bf16* s_v,
+    const FragP& pa,
+    const AttnG1FusedQkBwdViews& v,
+    const BatchLayout& hl,
+    float& di0,
+    float& di1
+) {
+    const int tid = static_cast<int>(threadIdx.x), ln = tid & 31, gc = ln & 3;
+    const int r0 = (tid >> 5) * 16 + (ln >> 2), r1 = r0 + 8;
+    auto* sdo_v = reinterpret_cast<uint4*>(s_do);
+    float acc0 = 0.0F, acc1 = 0.0F;
+
+    auto step_pair = [](int r, float o0, float o1, U32& du, U32& gu, float& acc) {
+        if (r >= kS) {
+            du = 0U;
+            gu = 0U;
+            return;
+        }
+        const float2 fd = u2f2(du), fg = u2f2(gu);
+        const float s0 = fsig(fg.x), s1 = fsig(fg.y);
+        const float dr0 = fd.x * s0, dr1 = fd.y * s1;
+        const float p0 = dr0 * o0, p1 = dr1 * o1;
+        acc += p0 + p1;
+        du = pack_bf16x2(dr0, dr1);
+        gu = pack_bf16x2(p0 * (1.0F - s0), p1 * (1.0F - s1));
+    };
+
+#pragma unroll 1
+    for (int half = 0; half < kOTiles / 4; ++half) {
+        const int cb = half * 4 + gc;
+        const Sz co = sz(cb * 8);
+        const Sz g0_off = hl.go + sz(r0) * hl.qs + co, g1_off = hl.go + sz(r1) * hl.qs + co;
+        const uint4 gv0 =
+            (r0 < kS) ? *reinterpret_cast<const uint4*>(v.qgkv_bf16 + g0_off) : uint4{};
+        const uint4 gv1 =
+            (r1 < kS) ? *reinterpret_cast<const uint4*>(v.qgkv_bf16 + g1_off) : uint4{};
+        const uint4 dv0 = (r0 < kS)
+            ? *reinterpret_cast<const uint4*>(v.d_out_gated_bf16 + hl.no + sz(r0) * hl.w + co)
+            : uint4{};
+        const uint4 dv1 = (r1 < kS)
+            ? *reinterpret_cast<const uint4*>(v.d_out_gated_bf16 + hl.no + sz(r1) * hl.w + co)
+            : uint4{};
+
+        U32 g0_u[4] = {gv0.x, gv0.y, gv0.z, gv0.w}, g1_u[4] = {gv1.x, gv1.y, gv1.z, gv1.w};
+        U32 d0_u[4] = {dv0.x, dv0.y, dv0.z, dv0.w}, d1_u[4] = {dv1.x, dv1.y, dv1.z, dv1.w};
+        transpose_4x4_u32_quad(gc, g0_u[0], g0_u[1], g0_u[2], g0_u[3]);
+        transpose_4x4_u32_quad(gc, g1_u[0], g1_u[1], g1_u[2], g1_u[3]);
+        transpose_4x4_u32_quad(gc, d0_u[0], d0_u[1], d0_u[2], d0_u[3]);
+        transpose_4x4_u32_quad(gc, d1_u[0], d1_u[1], d1_u[2], d1_u[3]);
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float o[4];
+            gemm_pv(o, pa, s_v, half * 4 + j);
+            step_pair(r0, o[0], o[1], d0_u[j], g0_u[j], acc0);
+            step_pair(r1, o[2], o[3], d1_u[j], g1_u[j], acc1);
+        }
+
+        st_quad(v.dqgkv_bf16_out, g0_off, g1_off, make_int3(r0, r1, gc), g0_u, g1_u);
+        transpose_4x4_u32_quad(gc, d0_u[0], d0_u[1], d0_u[2], d0_u[3]);
+        transpose_4x4_u32_quad(gc, d1_u[0], d1_u[1], d1_u[2], d1_u[3]);
+        if (r0 < kSmemRows) {
+            sdo_v[r0 * kOTiles + swiz_d(r0, cb)] = uint4{d0_u[0], d0_u[1], d0_u[2], d0_u[3]};
+        }
+        if (r1 < kSmemRows) {
+            sdo_v[r1 * kOTiles + swiz_d(r1, cb)] = uint4{d1_u[0], d1_u[1], d1_u[2], d1_u[3]};
+        }
+    }
+    di0 = shfl_sum<2>(acc0);
+    di1 = shfl_sum<2>(acc1);
+}
+
 // 8-lane QK-RMSNorm backward over exact FP32 s_dnorm + raw SMEM input.
-// Zeroes a0/a1 for padded row r >= 39 so row 39 never writes global memory or pollutes dgamma.
+// Accumulates dgamma in registers across rows, then emits one warp reduction + SMEM atomicAdd.
 DEV_INL void bwd_qk_norm(
     AttnBwdFusedQkSmem& smem,
     Bf16* out,
-    float* sdg_w,
+    bool do_gamma,
     Sz off,
     Sz qs,
     bool is_k
 ) {
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, ln = tid & 31;
     const int rg = ln >> 3, rc = ln & 7;
-    const auto* xv = reinterpret_cast<const uint4*>(is_k ? smem.s_k_raw : smem.s_q_raw);
+    const auto* xv =
+        reinterpret_cast<const uint4*>(is_k ? smem.s_k_raw : smem.work.dq_epilog.keep_q_raw);
     const float* s_dn = is_k ? smem.work.dk_epilog.s_dnorm : smem.work.dq_epilog.s_dnorm;
     const float* s_rs = is_k ? smem.s_k_rstd : smem.s_q_rstd;
     const float* s_g = is_k ? smem.s_kg : smem.s_qg;
+    float* sdg = do_gamma ? (is_k ? smem.s_dkg : smem.s_dqg) : nullptr;
     const float4 g0 = reinterpret_cast<const float4*>(s_g)[rc * 2];
     const float4 g1 = reinterpret_cast<const float4*>(s_g)[rc * 2 + 1];
+    float4 acc0 = f4_zero(), acc1 = f4_zero();
 #pragma unroll 1
     for (int it = 0; it < 4; ++it) {
         if (warp * 16 + it * 4 >= kS) {
@@ -489,36 +581,47 @@ DEV_INL void bwd_qk_norm(
             const float4 dx0 = f4_scale(f4_fma_s(-cc, x0, dg0), rs);
             const float4 dx1 = f4_scale(f4_fma_s(-cc, x1, dg1), rs);
             *reinterpret_cast<uint4*>(out + off + sz(r) * qs + sz(rc * 8)) = pack_u4(dx0, dx1);
-        }
-        if (sdg_w != nullptr) {
-            float4 a0 = (r < kS) ? f4_scale(f4_mul(dn0, x0), rs) : f4_zero();
-            float4 a1 = (r < kS) ? f4_scale(f4_mul(dn1, x1), rs) : f4_zero();
-            a0 = f4_add(a0, shfl_f4_xor(a0, 8));
-            a0 = f4_add(a0, shfl_f4_xor(a0, 16));
-            a1 = f4_add(a1, shfl_f4_xor(a1, 8));
-            a1 = f4_add(a1, shfl_f4_xor(a1, 16));
-            if (rg == 0) {
-                auto* s4 = reinterpret_cast<float4*>(sdg_w);
-                s4[rc * 2] = f4_add(s4[rc * 2], a0);
-                s4[rc * 2 + 1] = f4_add(s4[rc * 2 + 1], a1);
+            if (sdg != nullptr) {
+                acc0 = f4_fma_s(rs, f4_mul(dn0, x0), acc0);
+                acc1 = f4_fma_s(rs, f4_mul(dn1, x1), acc1);
             }
+        }
+    }
+    if (sdg != nullptr) {
+        acc0 = f4_add(acc0, shfl_f4_xor(acc0, 8));
+        acc0 = f4_add(acc0, shfl_f4_xor(acc0, 16));
+        acc1 = f4_add(acc1, shfl_f4_xor(acc1, 8));
+        acc1 = f4_add(acc1, shfl_f4_xor(acc1, 16));
+        if (rg == 0) {
+            const int c0 = rc * 8;
+            atomicAdd(sdg + c0 + 0, acc0.x);
+            atomicAdd(sdg + c0 + 1, acc0.y);
+            atomicAdd(sdg + c0 + 2, acc0.z);
+            atomicAdd(sdg + c0 + 3, acc0.w);
+            atomicAdd(sdg + c0 + 4, acc1.x);
+            atomicAdd(sdg + c0 + 5, acc1.y);
+            atomicAdd(sdg + c0 + 6, acc1.z);
+            atomicAdd(sdg + c0 + 7, acc1.w);
         }
     }
 }
 
-DEV_INL void flush_gamma_v4(float* dst, const float s_dg[kWarps][kD], Sz ho, int tid) {
-    if (dst != nullptr && tid < kD / 4) {
-        const float4 a = reinterpret_cast<const float4*>(s_dg[0])[tid];
-        const float4 b = reinterpret_cast<const float4*>(s_dg[1])[tid];
-        const float4 c = reinterpret_cast<const float4*>(s_dg[2])[tid];
-        const float4 t = f4_add(f4_add(a, b), c);
-        h100_ptx::red_global_add_v4_f32(dst + ho + sz(tid * 4), t.x, t.y, t.z, t.w);
+DEV_INL void flush_gamma_v4(float* dst, const float* s_dg) {
+    // Use warp-2 upper half-warp (tids 80..95) so ptxas never hoists/CSEs (ho + tid*4) from
+    // pre-loop load_gamma_smem (tids 0..15) across the persistent batch loop.
+    const int i = static_cast<int>(threadIdx.x) - (kThreads - kD / 4);
+    if (dst != nullptr && i >= 0) {
+        const Sz ho = sz(static_cast<int>(blockIdx.y)) * sz(kD);
+        const float4 t = reinterpret_cast<const float4*>(s_dg)[i];
+        h100_ptx::red_global_add_v4_f32(dst + ho + sz(i * 4), t.x, t.y, t.z, t.w);
     }
 }
 
 // Persistent Hopper fused QK-RMSNorm + FlashAttn-G1 forward (T=39, HD=64):
 // eliminates q_norm/k_norm HBM traffic via in-register Q norm, in-SMEM K norm,
 // 2-stage inter-batch cp.async.cg.L2::256B prefetch, and 1-step gemm_pv || fsig pipelining.
+// kWriteRaw=false (DF1b hot path) eliminates raw0/raw1 registers, BF16 packing, and HBM writes.
+template <bool kWriteRaw>
 __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_fwd_h100_kernel(
     AttnG1FusedQkConfig cfg,
     AttnG1FusedQkFwdViews v
@@ -539,7 +642,6 @@ __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_
     __syncthreads();
 
     const float sc_l2 = cfg.scale * kLog2E;
-    const bool write_raw = (v.attn_raw_bf16_out != nullptr);
     const bool do_health = cfg.compute_health && (v.g1_head_stats != nullptr);
     float hs[4]{};
 
@@ -611,10 +713,14 @@ __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_
 
         auto apply_row = [&](int r, float o0, float o1, U32 gp, U32& raw_u) -> U32 {
             if (r >= kS) {
-                raw_u = 0U;
+                if constexpr (kWriteRaw) {
+                    raw_u = 0U;
+                }
                 return 0U;
             }
-            raw_u = write_raw ? pack_bf16x2(o0, o1) : 0U;
+            if constexpr (kWriteRaw) {
+                raw_u = pack_bf16x2(o0, o1);
+            }
             const float2 gz = u2f2(gp);
             const float g0 = fsig(gz.x), g1 = fsig(gz.y);
             if (do_health) {
@@ -639,7 +745,7 @@ __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_
             transpose_4x4_u32_quad(g_col, g0_u[0], g0_u[1], g0_u[2], g0_u[3]);
             transpose_4x4_u32_quad(g_col, g1_u[0], g1_u[1], g1_u[2], g1_u[3]);
 
-            U32 bf0[4], bf1[4], raw0[4], raw1[4];
+            U32 bf0[4], bf1[4], raw0[4]{}, raw1[4]{};
             float o_cur[4];
             gemm_pv(o_cur, pa, sv_cur, half * 4);
 #pragma unroll
@@ -659,8 +765,11 @@ __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_
             }
             const Sz nr0 = hl.no + sz(r0) * hl.w + co, nr1 = hl.no + sz(r1) * hl.w + co;
             const int3 rc = make_int3(r0, r1, g_col);
-            if (write_raw) {
+            if constexpr (kWriteRaw) {
                 st_quad(v.attn_raw_bf16_out, nr0, nr1, rc, raw0, raw1);
+            } else {
+                (void)raw0;
+                (void)raw1;
             }
             st_quad(v.out_gated_bf16, nr0, nr1, rc, bf0, bf1);
         }
@@ -683,36 +792,39 @@ __global__ __launch_bounds__(kThreads, kFwdMinBlocks) void v71_attn_g1_fused_qk_
 }
 
 // Persistent Hopper fused QK-RMSNorm + FlashAttn-G1 backward (T=39, HD=64):
-// reads Q_raw/K_raw once, stages exact FP32 dQ_norm/dK_norm over conflict-free aliased SMEM,
-// writes coalesced dQ/dG/dK/dV directly to dqgkv_bf16_out, and emits one vector red.v4 per CTA.
+// 5-slot phase-aliased SMEM (28,032 B incl. 1 KiB reserve -> 8 CTAs/SM on Hopper),
+// 2-group cp.async (V overlaps QK norm + P), optional DF1b on-the-fly attn_raw = P @ V
+// recomputation (kRecomputeAttnRaw=true, zero attn_raw HBM traffic), dV-before-dQ scheduling
+// so pa/dsa never stay live across bwd_qk_norm, and one vector red.v4 per CTA.
+template <bool kRecomputeAttnRaw>
 __global__ __launch_bounds__(kThreads, kBwdMinBlocks) void v71_attn_g1_fused_qk_bwd_h100_kernel(
     AttnG1FusedQkConfig cfg,
     AttnG1FusedQkBwdViews v
 ) {
     __shared__ AttnBwdFusedQkSmem smem;
-    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-    const int g_col = lane & 3, r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
-    const int h = static_cast<int>(blockIdx.y);
-    const Sz ho = sz(h) * sz(kD);
-
-    load_gamma_smem(smem.s_qg, smem.s_kg, v.q_gamma, v.k_gamma, ho);
-    if (tid < (kWarps * kD) / 4) {
-        reinterpret_cast<float4*>(smem.s_dqg)[tid] = f4_zero();
-        reinterpret_cast<float4*>(smem.s_dkg)[tid] = f4_zero();
+    {
+        const int tid = static_cast<int>(threadIdx.x);
+        const Sz ho = sz(static_cast<int>(blockIdx.y)) * sz(kD);
+        load_gamma_smem(smem.s_qg, smem.s_kg, v.q_gamma, v.k_gamma, ho);
+        if (tid < kD / 4) {
+            reinterpret_cast<float4*>(smem.s_dqg)[tid] = f4_zero();
+            reinterpret_cast<float4*>(smem.s_dkg)[tid] = f4_zero();
+        }
     }
     __syncthreads();
 
-    const float sc = cfg.scale, sc_l2 = sc * kLog2E;
-    float* s_dqg_w = (v.dq_gamma_out != nullptr) ? smem.s_dqg[warp] : nullptr;
-    float* s_dkg_w = (v.dk_gamma_out != nullptr) ? smem.s_dkg[warp] : nullptr;
-
     for (int b = static_cast<int>(blockIdx.x); b < cfg.batch; b += static_cast<int>(gridDim.x)) {
+        const int h = static_cast<int>(blockIdx.y);
         float d_i0 = 0.0F, d_i1 = 0.0F, lse0 = 0.0F, lse1 = 0.0F;
         {
+            const int tid = static_cast<int>(threadIdx.x), lane = tid & 31;
+            const int r0 = (tid >> 5) * 16 + (lane >> 2), r1 = r0 + 8;
             const BatchLayout hl = make_layout(b, h, cfg.heads);
-            load_mat_async(smem.s_q_raw, v.qgkv_bf16, hl.qo, hl.qs);
+            // Group 0: K_raw (B0), Q_raw (B1); Group 1: V (B2) overlaps Phase 1a + 1b.
             load_mat_async(smem.s_k_raw, v.qgkv_bf16, hl.ko, hl.qs);
-            load_mat_async(smem.work.mat.u_v_p_qn.mat, v.qgkv_bf16, hl.vo, hl.qs);
+            load_mat_async(smem.work.mat.s_q_raw, v.qgkv_bf16, hl.qo, hl.qs);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            load_mat_async(smem.work.mat.u_v_p.mat, v.qgkv_bf16, hl.vo, hl.qs);
             asm volatile("cp.async.commit_group;\n" ::: "memory");
 
             if (tid < kS) {
@@ -729,26 +841,40 @@ __global__ __launch_bounds__(kThreads, kBwdMinBlocks) void v71_attn_g1_fused_qk_
             }
             lse0 = (r0 < kS) ? (v.lse[hl.lo + sz(r0)] * kLog2E) : 0.0F;
             lse1 = (r1 < kS) ? (v.lse[hl.lo + sz(r1)] * kLog2E) : 0.0F;
-            bwd_gate(smem.s_do, v, hl, d_i0, d_i1);
+            if constexpr (!kRecomputeAttnRaw) {
+                bwd_gate(smem.work.mat.s_do_qn, v, hl, d_i0, d_i1);
+            }
         }
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         __syncthreads();
 
+        // Phase 1a: normalize K_raw -> K_norm (B4) and Q_raw -> FragA fa.
         const RstdOut kro{smem.s_k_rstd, nullptr, 0U, 0, 1};
         const RstdOut qro{smem.s_q_rstd, nullptr, 0U, 0, 1};
-        Bf16* s_kn = smem.work.mat.u_k_ds.mat;
-        Bf16* s_vn = smem.work.mat.u_v_p_qn.mat;
+        Bf16* s_kn = smem.work.mat.u_kn_ds.mat;
+        Bf16* s_vn = smem.work.mat.u_v_p.mat;
         norm_smem<true, true>(smem.s_k_raw, s_kn, kro, smem.s_kg, v.k_rstd != nullptr, cfg.rms_eps);
         if (v.q_rstd == nullptr) {
-            norm_smem<false, false>(smem.s_q_raw, nullptr, qro, nullptr, false, cfg.rms_eps);
+            norm_smem<false, false>(
+                smem.work.mat.s_q_raw,
+                nullptr,
+                qro,
+                nullptr,
+                false,
+                cfg.rms_eps
+            );
             __syncwarp();
         }
         FragA fa;
-        load_q_norm_smem(fa, smem.s_q_raw, smem.s_q_rstd, smem.s_qg);
+        load_q_norm_smem(fa, smem.work.mat.s_q_raw, smem.s_q_rstd, smem.s_qg);
         __syncthreads();
 
+        // Phase 1b: P = exp2(Q_norm @ K_norm^T * scale - lse) -> FragP pa.
         FragP pa{};
         {
+            const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, g_col = lane & 3;
+            const int r0 = (tid >> 5) * 16 + (lane >> 2), r1 = r0 + 8;
+            const float sc_l2 = cfg.scale * kLog2E;
             auto pack_p = [&](int t, const float s[4], U32& p0, U32& p1) {
                 const int c0 = t * 8 + g_col * 2;
                 const float q0 = (r0 < kS && c0 < kS) ? fast_exp2f(s[0] * sc_l2 - lse0) : 0.0F;
@@ -771,9 +897,22 @@ __global__ __launch_bounds__(kThreads, kBwdMinBlocks) void v71_attn_g1_fused_qk_
             pack_p(4, s_cur, pa[2].x, pa[2].y);
         }
 
-        load_a_frags(fa, smem.s_do);
+        // Wait for V (group 1) in B2 before reading V.
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        // Phase 1c (DF1b): recompute attn_raw = P @ V -> dG global, D_i regs, dO_raw -> B3.
+        if constexpr (kRecomputeAttnRaw) {
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            bwd_recompute_gate(smem.work.mat.s_do_qn, s_vn, pa, v, hl, d_i0, d_i1);
+            __syncthreads();
+        }
+
+        // Phase 2: dP = dO_raw (B3) @ V^T (B2) -> dS = P * (dP - D_i) * scale -> FragP dsa.
+        load_a_frags(fa, smem.work.mat.s_do_qn);
         FragP dsa{};
         {
+            const float sc = cfg.scale;
             auto ds_tile = [&](int t, U32 p0, U32 p1, U32& ds0, U32& ds1) {
                 float dp[4];
                 gemm_nt(dp, fa, s_vn, t);
@@ -788,43 +927,52 @@ __global__ __launch_bounds__(kThreads, kBwdMinBlocks) void v71_attn_g1_fused_qk_
             ds_tile(4, pa[2].x, pa[2].y, dsa[2].x, dsa[2].y);
         }
 
-        // Phase 2: dQ_norm -> FP32 dq_epilog.s_dnorm -> QK-RMSNorm backward -> dQ_raw + s_dqg.
+        // Phase 3: V (B2) is dead -> stage P into B2 (pa dies!) -> dV = P^T @ dO_raw (B3) -> global.
         __syncthreads();
-        mma_store_smem_f32(smem.work.dq_epilog.keep_k.mat, dsa, smem.work.dq_epilog.s_dnorm);
-        __syncthreads();
-        {
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
-            bwd_qk_norm(smem, v.dqgkv_bf16_out, s_dqg_w, hl.qo, hl.qs, false);
-        }
-
-        // Phases 3-4: store P & dS -> dV = P^T @ dO_raw.
-        __syncthreads();
-        store_p(smem.work.mat.u_v_p_qn.pmat, pa);
-        store_p(smem.work.mat.u_k_ds.pmat, dsa);
+        store_p(smem.work.mat.u_v_p.pmat, pa);
         __syncthreads();
         FragP a_tr;
-        load_tr_p(a_tr, smem.work.mat.u_v_p_qn.pmat);
+        load_tr_p(a_tr, smem.work.mat.u_v_p.pmat);
         {
             const BatchLayout hl = make_layout(b, h, cfg.heads);
-            mma_store_bf16(smem.s_do, a_tr, v.dqgkv_bf16_out, hl.vo, hl.qs);
+            mma_store_bf16(smem.work.mat.s_do_qn, a_tr, v.dqgkv_bf16_out, hl.vo, hl.qs);
         }
 
-        // Phase 5: dK_norm = dS^T @ Q_norm -> FP32 dk_epilog.s_dnorm -> dK_raw + s_dkg.
+        // Phase 4: P (B2) & dO_raw (B3) are dead -> dQ_norm = dS @ K_norm (B4) into FP32 B2..B3,
+        // then K_norm (B4) is dead -> store dS into B4 (dsa dies!) and run QK-RMSNorm bwd for dQ.
         __syncthreads();
-        load_tr_p(a_tr, smem.work.mat.u_k_ds.pmat);
-        norm_smem<true, true>(smem.s_q_raw, s_vn, qro, smem.s_qg, true, cfg.rms_eps);
+        mma_store_smem_f32(smem.work.dq_epilog.keep_kn_ds.mat, dsa, smem.work.dq_epilog.s_dnorm);
         __syncthreads();
-        mma_store_smem_f32(smem.work.dk_epilog.keep_qn.mat, a_tr, smem.work.dk_epilog.s_dnorm);
+        store_p(smem.work.dq_epilog.keep_kn_ds.pmat, dsa);
+        {
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            bwd_qk_norm(smem, v.dqgkv_bf16_out, v.dq_gamma_out != nullptr, hl.qo, hl.qs, false);
+        }
+
+        // Phase 5: load dS^T from B4 & reconstruct Q_norm (B1 -> B3), then dK_norm into FP32 B1..B2
+        // -> QK-RMSNorm bwd for dK_raw + s_dkg.
+        __syncthreads();
+        load_tr_p(a_tr, smem.work.mat.u_kn_ds.pmat);
+        norm_smem<true, true>(
+            smem.work.mat.s_q_raw,
+            smem.work.mat.s_do_qn,
+            qro,
+            smem.s_qg,
+            true,
+            cfg.rms_eps
+        );
+        __syncthreads();
+        mma_store_smem_f32(smem.work.dk_epilog.keep_qn, a_tr, smem.work.dk_epilog.s_dnorm);
         __syncthreads();
         {
             const BatchLayout hl = make_layout(b, h, cfg.heads);
-            bwd_qk_norm(smem, v.dqgkv_bf16_out, s_dkg_w, hl.ko, hl.qs, true);
+            bwd_qk_norm(smem, v.dqgkv_bf16_out, v.dk_gamma_out != nullptr, hl.ko, hl.qs, true);
         }
         __syncthreads();
     }
 
-    flush_gamma_v4(v.dq_gamma_out, smem.s_dqg, ho, tid);
-    flush_gamma_v4(v.dk_gamma_out, smem.s_dkg, ho, tid);
+    flush_gamma_v4(v.dq_gamma_out, smem.s_dqg);
+    flush_gamma_v4(v.dk_gamma_out, smem.s_dkg);
 }
 
 #undef DEV_INL
@@ -841,8 +989,10 @@ void ensure_h100_fused_qk_smem_carveout(cudaStream_t s) noexcept {
     if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
         cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
         constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
-        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_fwd_h100_kernel, kAttr, 100);
-        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_bwd_h100_kernel, kAttr, 100);
+        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_fwd_h100_kernel<false>, kAttr, 100);
+        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_fwd_h100_kernel<true>, kAttr, 100);
+        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_bwd_h100_kernel<false>, kAttr, 100);
+        (void)cudaFuncSetAttribute(v71_attn_g1_fused_qk_bwd_h100_kernel<true>, kAttr, 100);
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -867,7 +1017,11 @@ bool try_launch_v71_attn_g1_fused_qk_fwd_h100(
     }
     ensure_h100_fused_qk_smem_carveout(stream);
     const dim3 grid = make_persistent_grid(cfg.batch, cfg.heads, 8);
-    v71_attn_g1_fused_qk_fwd_h100_kernel<<<grid, kThreads, 0U, stream>>>(cfg, v);
+    if (v.attn_raw_bf16_out != nullptr) {
+        v71_attn_g1_fused_qk_fwd_h100_kernel<true><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    } else {
+        v71_attn_g1_fused_qk_fwd_h100_kernel<false><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    }
     return true;
 }
 
@@ -877,15 +1031,19 @@ bool try_launch_v71_attn_g1_fused_qk_bwd_h100(
     cudaStream_t stream
 ) {
     if (cfg.batch <= 0 || cfg.seq_len != kS || cfg.head_dim != kD || cfg.heads <= 0 ||
-        v.qgkv_bf16 == nullptr || v.attn_raw_bf16 == nullptr || v.d_out_gated_bf16 == nullptr ||
-        v.lse == nullptr || v.dqgkv_bf16_out == nullptr || !al16(v.qgkv_bf16) ||
-        !al16(v.attn_raw_bf16) || !al16(v.d_out_gated_bf16) || !al16(v.dqgkv_bf16_out) ||
-        !al16(v.q_gamma) || !al16(v.k_gamma) || !al16(v.dq_gamma_out) || !al16(v.dk_gamma_out)) {
+        v.qgkv_bf16 == nullptr || v.d_out_gated_bf16 == nullptr || v.lse == nullptr ||
+        v.dqgkv_bf16_out == nullptr || !al16(v.qgkv_bf16) || !al16(v.attn_raw_bf16) ||
+        !al16(v.d_out_gated_bf16) || !al16(v.dqgkv_bf16_out) || !al16(v.q_gamma) ||
+        !al16(v.k_gamma) || !al16(v.dq_gamma_out) || !al16(v.dk_gamma_out)) {
         return false;
     }
     ensure_h100_fused_qk_smem_carveout(stream);
-    const dim3 grid = make_persistent_grid(cfg.batch, cfg.heads, 6);
-    v71_attn_g1_fused_qk_bwd_h100_kernel<<<grid, kThreads, 0U, stream>>>(cfg, v);
+    const dim3 grid = make_persistent_grid(cfg.batch, cfg.heads, 8);
+    if (v.attn_raw_bf16 == nullptr) {
+        v71_attn_g1_fused_qk_bwd_h100_kernel<true><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    } else {
+        v71_attn_g1_fused_qk_bwd_h100_kernel<false><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    }
     return true;
 }
 
