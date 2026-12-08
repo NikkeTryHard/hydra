@@ -488,11 +488,13 @@ void run_and_record_eval_r0(DdpShared& sh) {
             cuda_check(cudaStreamSynchronize(r.train_s), "v71 bc ddp eval sync");
         }
         cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval restore r0");
-        std::vector<const V71PolicyParams*> params_vec(sh.ranks.size());
-        std::vector<V71PolicyRunner*> runners_vec(sh.ranks.size(), nullptr);
-        runners_vec[0] = sh.r0_runner;
+        std::vector<const V71PolicyParams*> params_vec;
+        std::vector<V71PolicyRunner*> runners_vec;
+        params_vec.reserve(sh.ranks.size());
+        runners_vec.reserve(sh.ranks.size());
         for (std::size_t r = 0U; r < sh.ranks.size(); ++r) {
-            params_vec[r] = sh.ranks[r].params;
+            params_vec.push_back(sh.ranks[r].params);
+            runners_vec.push_back((r == 0U) ? sh.r0_runner : nullptr);
         }
         val = run_v71_bc_validation_mjai_h100_multi_gpu(
             sh.manifest,

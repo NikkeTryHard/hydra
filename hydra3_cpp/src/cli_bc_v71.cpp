@@ -511,10 +511,12 @@ void run_bc_eval_maybe_multi_h100(const BcRunCtx& ctx) {
     cuda_check(cudaSetDevice(guard.devs[0]), "v71 bc multi eval dev 0");
     ctx.params->copy_f32_to_host(h_f32, ctx.train_s);
 
-    std::vector<const V71PolicyParams*> param_ptrs(world, nullptr);
-    std::vector<V71PolicyRunner*> runner_ptrs(world, nullptr);
-    param_ptrs[0] = ctx.params;
-    runner_ptrs[0] = ctx.runner;
+    std::vector<const V71PolicyParams*> param_ptrs;
+    std::vector<V71PolicyRunner*> runner_ptrs;
+    param_ptrs.reserve(world);
+    runner_ptrs.reserve(world);
+    param_ptrs.push_back(ctx.params);
+    runner_ptrs.push_back(ctx.runner);
     for (std::size_t r = 1U; r < world; ++r) {
         cuda_check(cudaSetDevice(guard.devs[r]), "v71 bc multi eval replica dev");
         guard.owned[r] =
@@ -524,7 +526,8 @@ void run_bc_eval_maybe_multi_h100(const BcRunCtx& ctx) {
             guard.owned[r]->sync_bf16_from_f32(false, 0ULL, 0U, nullptr);
         }
         cuda_check(cudaDeviceSynchronize(), "v71 bc multi eval replica sync");
-        param_ptrs[r] = guard.owned[r].get();
+        param_ptrs.push_back(guard.owned[r].get());
+        runner_ptrs.push_back(nullptr);
     }
     cuda_check(cudaSetDevice(guard.devs[0]), "v71 bc multi eval restore dev 0");
     const V71BcEvalResult val = run_v71_bc_validation_mjai_h100_multi_gpu(

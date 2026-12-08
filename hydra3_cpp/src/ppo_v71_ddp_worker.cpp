@@ -582,6 +582,16 @@ void exec_actor_microbatch(
             exec_actor_fwd_loss(ctx, fi, b, acc, bcap, bg);
             (void)me.trainer->backward_heads(*me.act, *me.tws, *me.ao, fi, bg, s);
         };
+        const V71ModelConfig& cfg = me.act->config();
+        const bool dw_ov = (acc == 0) && me.is_h100 && !ctx.co &&
+            (me.act->precision() == PrecisionMode::Bf16Sr) &&
+            (me.tws->h100_enc_strip_active == 0) && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+            (cfg.head_dim() == 64) && (me.tws->v_bank_bf16 != nullptr) &&
+            (me.tws->dy_sub_bank_bf16 != nullptr) && !me.tws->blocks.empty() &&
+            (me.tws->blocks[0].ln_attn_bf16 != nullptr) &&
+            (me.tws->enc_pre_final_bf16 != nullptr) && (me.tws->dx_tmp0_bf16 != nullptr) &&
+            (me.tws->blocks[0].x_attn_in_bf16 != nullptr) &&
+            (me.tws->blocks[0].x_ff_in_bf16 != nullptr) && (me.tws->blocks[0].qgkv_bf16 != nullptr);
         if (use_graph) {
             me.actor_graphs.run(make_ppo_ddp_graph_key(ctx, 0, bcap, b, acc), s, run_s0);
         } else {
@@ -592,6 +602,7 @@ void exec_actor_microbatch(
             const auto ku = static_cast<sz>(k);
             const V71EncBwdRange rng_k = sh.stage_plan.enc_ranges[ku - 1U];
             auto run_sk = [&] {
+                me.tws->h100_dw_overwrite_active = dw_ov;
                 me.trainer->backward_encoder_range(*me.act, *me.tws, *me.ao, fi, rng_k, s);
             };
             if (use_graph) {
@@ -601,6 +612,7 @@ void exec_actor_microbatch(
             }
             cuda_check(cudaEventRecord(me.ev_stage[ku], s), "ppo ddp rec stagek");
         }
+        me.tws->h100_dw_overwrite_active = false;
         return;
     }
     if (use_graph) {
