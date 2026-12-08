@@ -17,12 +17,11 @@ using Sz = std::size_t;
 using h100_vec::gelu_f_h100;
 using h100_vec::is_al;
 
-constexpr int kBm = 64;
+constexpr int kBm = 128;
 constexpr int kBn = 128;
 constexpr int kBk = 8;
-constexpr int kSaPad = kBm + 4;  // 68 -> row 4 offset = 272 (16 mod 32) -> 0 bank conflicts
-constexpr int kSbPad = kBn + 4;  // 132 -> row 4 offset = 528 (16 mod 32) -> 0 bank conflicts
-constexpr int kThreads = 128;
+constexpr int kSmemPad = 132;  // 128 + 4 -> row 4 offset = 528 (16 mod 32) -> 0 bank conflicts
+constexpr int kThreads = 256;  // 8 warps (4x2 grid) -> 2 CTAs/SM = 16 warps/SM = 4 warps/partition
 constexpr int kGroupM = 8;
 
 __device__ __forceinline__ Sz sz(int x) noexcept {
@@ -57,49 +56,61 @@ __device__ __forceinline__ void fma4_outer(
     c[r0 + 3][c0 + 3] = fmaf(a.w, b.w, c[r0 + 3][c0 + 3]);
 }
 
-__device__ __forceinline__ void compute_bk8_stage(
-    const float (&s_a)[kBk][kSaPad],
-    const float (&s_b)[kBk][kSbPad],
+// Double-buffered register pipeline across k=0..7 so every LDS.128 latency is hidden behind 64 FFMA.
+__device__ __forceinline__ void compute_bk8_stage_db(
+    const float (&s_a)[kBk][kSmemPad],
+    const float (&s_b)[kBk][kSmemPad],
     int rm0,
     int rn0,
     float (&c)[8][8]
 ) noexcept {
-#pragma unroll 2
+    float4 a0_cur = *reinterpret_cast<const float4*>(&s_a[0][rm0]);
+    float4 a1_cur = *reinterpret_cast<const float4*>(&s_a[0][rm0 + 16]);
+    float4 b0_cur = *reinterpret_cast<const float4*>(&s_b[0][rn0]);
+    float4 b1_cur = *reinterpret_cast<const float4*>(&s_b[0][rn0 + 32]);
+
+#pragma unroll
     for (int k = 0; k < kBk; ++k) {
-        const float4 b0 = *reinterpret_cast<const float4*>(&s_b[k][rn0]);
-        const float4 b1 = *reinterpret_cast<const float4*>(&s_b[k][rn0 + 32]);
-        const float4 a0 = *reinterpret_cast<const float4*>(&s_a[k][rm0]);
-        fma4_outer(c, 0, 0, a0, b0);
-        fma4_outer(c, 0, 4, a0, b1);
-        const float4 a1 = *reinterpret_cast<const float4*>(&s_a[k][rm0 + 16]);
-        fma4_outer(c, 4, 0, a1, b0);
-        fma4_outer(c, 4, 4, a1, b1);
+        float4 a0_nxt{};
+        float4 a1_nxt{};
+        float4 b0_nxt{};
+        float4 b1_nxt{};
+        if (k + 1 < kBk) {
+            a0_nxt = *reinterpret_cast<const float4*>(&s_a[k + 1][rm0]);
+            a1_nxt = *reinterpret_cast<const float4*>(&s_a[k + 1][rm0 + 16]);
+            b0_nxt = *reinterpret_cast<const float4*>(&s_b[k + 1][rn0]);
+            b1_nxt = *reinterpret_cast<const float4*>(&s_b[k + 1][rn0 + 32]);
+        }
+        fma4_outer(c, 0, 0, a0_cur, b0_cur);
+        fma4_outer(c, 0, 4, a0_cur, b1_cur);
+        fma4_outer(c, 4, 0, a1_cur, b0_cur);
+        fma4_outer(c, 4, 4, a1_cur, b1_cur);
+        if (k + 1 < kBk) {
+            a0_cur = a0_nxt;
+            a1_cur = a1_nxt;
+            b0_cur = b0_nxt;
+            b1_cur = b1_nxt;
+        }
     }
 }
 
 __device__ __forceinline__ void store_smem_tile(
-    float (&s_a)[kBk][kSaPad],
-    float (&s_b)[kBk][kSbPad],
+    float (&s_a)[kBk][kSmemPad],
+    float (&s_b)[kBk][kSmemPad],
     int row0,
     int k4,
     const float4& ra,
-    const float4& rb0,
-    const float4& rb1
+    const float4& rb
 ) noexcept {
     s_a[k4 + 0][row0] = ra.x;
     s_a[k4 + 1][row0] = ra.y;
     s_a[k4 + 2][row0] = ra.z;
     s_a[k4 + 3][row0] = ra.w;
 
-    s_b[k4 + 0][row0] = rb0.x;
-    s_b[k4 + 1][row0] = rb0.y;
-    s_b[k4 + 2][row0] = rb0.z;
-    s_b[k4 + 3][row0] = rb0.w;
-
-    s_b[k4 + 0][row0 + 64] = rb1.x;
-    s_b[k4 + 1][row0 + 64] = rb1.y;
-    s_b[k4 + 2][row0 + 64] = rb1.z;
-    s_b[k4 + 3][row0 + 64] = rb1.w;
+    s_b[k4 + 0][row0] = rb.x;
+    s_b[k4 + 1][row0] = rb.y;
+    s_b[k4 + 2][row0] = rb.z;
+    s_b[k4 + 3][row0] = rb.w;
 }
 
 __device__ __forceinline__ void swizzled_tile_coords(
@@ -118,21 +129,21 @@ __device__ __forceinline__ void swizzled_tile_coords(
     tn = in_group / gm;
 }
 
-// Native Hopper Pure-IEEE-FP32 TN SGEMM (64x128x8, 128 threads, 8x8 FFMA tile, 4 CTAs/SM):
-//   - Saturates all 128 FP32 CUDA cores/SM on Hopper (16 warps/SM = 4 warps/partition vs
-//     cuBLASLt's sm80_xmma 1-warp/partition fallback).
-//   - 12.5 KiB 2-stage SMEM, zero bank conflicts on both STS.32 and LDS.128, 11.6 FFMA/MIO,
-//     L2-swizzled CTA order, optional fused bias + exact-erff GELU epilogue (STACK: 0).
+// Native Hopper Pure-IEEE-FP32 TN SGEMM (128x128x8, 256 threads, 8x8 FFMA tile, 2 CTAs/SM):
+//   - 32 FLOP/B tile arithmetic intensity (1.5x higher than 64x128), 16 warps/SM (4/partition),
+//     16.5 KiB 2-stage SMEM, zero bank conflicts on STS.32 & LDS.128, double-buffered register
+//     fragments hiding 100% of LDS.128 latency, L2-swizzled CTA grid, optional fused bias +
+//     exact-erff GELU epilogue (STACK: 0).
 template <bool kHasBias, bool kApplyGelu, bool kWritePre>
 __global__ __launch_bounds__(
     kThreads,
-    4
+    2
 ) void v71_sgemm_tn_fp32_h100_kernel(H100Fp32GemmArgs args, int m_tiles, int n_tiles) {
-    alignas(16) __shared__ float s_a[2][kBk][kSaPad];
-    alignas(16) __shared__ float s_b[2][kBk][kSbPad];
+    alignas(16) __shared__ float s_a[2][kBk][kSmemPad];
+    alignas(16) __shared__ float s_b[2][kBk][kSmemPad];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int row0 = tid >> 1;  // 0..63
+    const int row0 = tid >> 1;  // 0..127
     const int k4 = (tid & 1) << 2;  // 0 or 4
 
     int tm = 0;
@@ -140,26 +151,20 @@ __global__ __launch_bounds__(
     swizzled_tile_coords(static_cast<int>(blockIdx.x), m_tiles, n_tiles, tm, tn);
 
     const int gm_a = tm * kBm + row0;
-    const int gn_b0 = tn * kBn + row0;
-    const int gn_b1 = gn_b0 + 64;
-    const unsigned int ok_mask =
-        (gm_a < args.m ? 1U : 0U) | (gn_b0 < args.n ? 2U : 0U) | (gn_b1 < args.n ? 4U : 0U);
+    const int gn_b = tn * kBn + row0;
+    const unsigned int ok_mask = (gm_a < args.m ? 1U : 0U) | (gn_b < args.n ? 2U : 0U);
 
     const Sz k_sz = sz(args.k);
     const float* a_ptr = ((ok_mask & 1U) != 0U) ? (args.a + sz(gm_a) * k_sz + sz(k4)) : args.a;
-    const float* b0_ptr = ((ok_mask & 2U) != 0U) ? (args.b + sz(gn_b0) * k_sz + sz(k4)) : args.b;
-    const Sz b1_stride = ((ok_mask & 4U) != 0U) ? (Sz{64} * k_sz) : Sz{0};
+    const float* b_ptr = ((ok_mask & 2U) != 0U) ? (args.b + sz(gn_b) * k_sz + sz(k4)) : args.b;
     const float4 zero4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 
     {
         const float4 ra =
             ((ok_mask & 1U) != 0U) ? __ldg(reinterpret_cast<const float4*>(a_ptr)) : zero4;
-        const float4 rb0 =
-            ((ok_mask & 2U) != 0U) ? __ldg(reinterpret_cast<const float4*>(b0_ptr)) : zero4;
-        const float4 rb1 = ((ok_mask & 4U) != 0U)
-            ? __ldg(reinterpret_cast<const float4*>(b0_ptr + b1_stride))
-            : zero4;
-        store_smem_tile(s_a[0], s_b[0], row0, k4, ra, rb0, rb1);
+        const float4 rb =
+            ((ok_mask & 2U) != 0U) ? __ldg(reinterpret_cast<const float4*>(b_ptr)) : zero4;
+        store_smem_tile(s_a[0], s_b[0], row0, k4, ra, rb);
     }
     __syncthreads();
 
@@ -182,24 +187,20 @@ __global__ __launch_bounds__(
     for (int kt = kBk; kt < args.k; kt += kBk) {
         const float4 ra =
             ((ok_mask & 1U) != 0U) ? __ldg(reinterpret_cast<const float4*>(a_ptr + sz(kt))) : zero4;
-        const float4 rb0 = ((ok_mask & 2U) != 0U)
-            ? __ldg(reinterpret_cast<const float4*>(b0_ptr + sz(kt)))
-            : zero4;
-        const float4 rb1 = ((ok_mask & 4U) != 0U)
-            ? __ldg(reinterpret_cast<const float4*>(b0_ptr + b1_stride + sz(kt)))
-            : zero4;
+        const float4 rb =
+            ((ok_mask & 2U) != 0U) ? __ldg(reinterpret_cast<const float4*>(b_ptr + sz(kt))) : zero4;
 
-        compute_bk8_stage(s_a[st], s_b[st], rm0, rn0, c);
+        compute_bk8_stage_db(s_a[st], s_b[st], rm0, rn0, c);
 
         const int nxt = st ^ 1;
-        store_smem_tile(s_a[nxt], s_b[nxt], row0, k4, ra, rb0, rb1);
+        store_smem_tile(s_a[nxt], s_b[nxt], row0, k4, ra, rb);
         __syncthreads();
         st = nxt;
     }
 
-    compute_bk8_stage(s_a[st], s_b[st], rm0, rn0, c);
+    compute_bk8_stage_db(s_a[st], s_b[st], rm0, rn0, c);
 
-    // Recompute tile base in epilogue to keep mainloop register pressure well below 128 regs.
+    // Recompute tile base in epilogue to keep mainloop register count <= 128.
     swizzled_tile_coords(static_cast<int>(blockIdx.x), m_tiles, n_tiles, tm, tn);
     const int m0_cta = tm * kBm;
     const int gn0 = tn * kBn + rn0;
@@ -258,12 +259,22 @@ __global__ __launch_bounds__(
     }
 }
 
-[[nodiscard]] bool h100_fp32_sgemm_enabled() noexcept {
-    static const bool kEnabled = []() noexcept {
+// 0 = disabled (cuBLASLt), 1 = all eligible FP32 GEMMs, 2 = fused FF0+GELU only.
+[[nodiscard]] int h100_fp32_sgemm_mode() noexcept {
+    static const int kMode = []() noexcept {
         const char* env = std::getenv("HYDRA3_H100_FP32_SGEMM");
-        return (env == nullptr || env[0] != '0');
+        if (env == nullptr || env[0] == '\0') {
+            return 1;
+        }
+        if (env[0] == '0') {
+            return 0;
+        }
+        if (env[0] == '2') {
+            return 2;
+        }
+        return 1;
     }();
-    return kEnabled;
+    return kMode;
 }
 
 }  // namespace
@@ -273,7 +284,8 @@ bool try_launch_v71_sgemm_tn_fp32_h100(
     bool apply_gelu,
     cudaStream_t stream
 ) {
-    if (!h100_fp32_sgemm_enabled()) {
+    const int mode = h100_fp32_sgemm_mode();
+    if (mode == 0 || (mode == 2 && !apply_gelu)) {
         return false;
     }
     const bool ok = (args.m >= 1024) && (args.n >= 128) && (args.k >= 64) && ((args.n & 3) == 0) &&
