@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -335,10 +336,10 @@ void run_chunk_gpu(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s
         const int ra = static_cast<int>(st.h_eval_pin[7]);
         if (dual_lane && cn > 0 && rn > 0) {
             // Overlap smaller candidate forward (~1/4 of games) on s_cand with reference forward
-            // (~3/4 of games) on s; ext_actions slots are disjoint and d_combat_u64 uses atomics.
+            // (~3/4 of games) on s; launch ref first so the larger batch hits the GPU immediately.
+            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
             run_eval_side_gpu(st, ev, true, cn, ca, st.s_cand, true);
             cuda_check(cudaEventRecord(st.ev_cand_done, st.s_cand), "eval v71 cand done");
-            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
             cuda_check(cudaStreamWaitEvent(s, st.ev_cand_done, 0U), "eval v71 wait cand");
         } else {
             run_eval_side_gpu(st, ev, true, cn, ca, s, false);
@@ -591,34 +592,38 @@ V71EvalResult evaluate_v71_paired_gpu(
         st.d_logits = sh_ws->stage_logits_out();
 
         // Dedicated secondary Hopper stream & runner so candidate (~1/4 games) executes
-        // concurrently with reference (~3/4 games) on every eval turn.
-        cuda_check(
-            cudaStreamCreateWithFlags(&dual_guard.stream, cudaStreamNonBlocking),
-            "eval v71 cand stream"
-        );
-        cuda_check(
-            cudaEventCreateWithFlags(&dual_guard.ev, cudaEventDisableTiming),
-            "eval v71 cand event"
-        );
-        runner_cand = std::make_unique<V71PolicyRunner>(8U * 1024U * 1024U, false);
-        sh_ws_cand = std::make_unique<V71SharedForwardWorkspace>(
-            cand_p->config(),
-            sh_b,
-            sh_c,
-            eval_precision,
-            false
-        );
-        gr_run_cand = std::make_unique<V71RolloutGraphRunner>(true);
-        st.s_cand = dual_guard.stream;
-        st.ev_cand_done = dual_guard.ev;
-        st.runner_cand = runner_cand.get();
-        st.sh_ws_cand = sh_ws_cand.get();
-        st.gr_run_cand = gr_run_cand.get();
-        st.gv_cand.dst_tok_f32 = sh_ws_cand->stage_tokens_f32();
-        st.gv_cand.dst_desc = sh_ws_cand->stage_desc_i8();
-        st.gv_cand.dst_off = sh_ws_cand->stage_offsets();
-        st.gv_cand.dst_lc = sh_ws_cand->stage_legal_count();
-        st.d_logits_cand = sh_ws_cand->stage_logits_out();
+        // concurrently with reference (~3/4 games) on every eval turn (overrideable via env).
+        const char* dual_env = std::getenv("HYDRA3_H100_EVAL_DUAL_LANE");
+        const bool enable_dual = (dual_env == nullptr || dual_env[0] != '0');
+        if (enable_dual) {
+            cuda_check(
+                cudaStreamCreateWithFlags(&dual_guard.stream, cudaStreamNonBlocking),
+                "eval v71 cand stream"
+            );
+            cuda_check(
+                cudaEventCreateWithFlags(&dual_guard.ev, cudaEventDisableTiming),
+                "eval v71 cand event"
+            );
+            runner_cand = std::make_unique<V71PolicyRunner>(8U * 1024U * 1024U, false);
+            sh_ws_cand = std::make_unique<V71SharedForwardWorkspace>(
+                cand_p->config(),
+                sh_b,
+                sh_c,
+                eval_precision,
+                false
+            );
+            gr_run_cand = std::make_unique<V71RolloutGraphRunner>(true);
+            st.s_cand = dual_guard.stream;
+            st.ev_cand_done = dual_guard.ev;
+            st.runner_cand = runner_cand.get();
+            st.sh_ws_cand = sh_ws_cand.get();
+            st.gr_run_cand = gr_run_cand.get();
+            st.gv_cand.dst_tok_f32 = sh_ws_cand->stage_tokens_f32();
+            st.gv_cand.dst_desc = sh_ws_cand->stage_desc_i8();
+            st.gv_cand.dst_off = sh_ws_cand->stage_offsets();
+            st.gv_cand.dst_lc = sh_ws_cand->stage_legal_count();
+            st.d_logits_cand = sh_ws_cand->stage_logits_out();
+        }
     } else {
         ws_cand_own =
             std::make_unique<V71ForwardWorkspace>(cand_p->config(), max_g, max_a, eval_precision);

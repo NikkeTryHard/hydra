@@ -68,10 +68,11 @@ H100DetPlanCache& h100_det_plan_cache() {
     const std::uint64_t m = static_cast<std::uint64_t>(std::max(key.m, 0));
     const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
     const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
-    if ((m * n * k) < 2000000000ULL) {
+    if ((m * n * k) < 400000000ULL) {
         return false;
     }
     switch (key.m) {
+        case 48 * 39:
         case 64 * 39:
         case 96 * 39:
         case 128 * 39:
@@ -108,6 +109,13 @@ H100DetPlanCache& h100_det_plan_cache() {
     const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
     const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
     if ((m * n * k) < 4000000000ULL) {
+        return false;
+    }
+    // For Hopper BF16 deterministic inference (B <= 256, !dW), CUDA 13.1 top-1 heuristics
+    // already select optimal nvjet_sm90 WGMMA tiles without paying ~280ms of cuLibraryLoadData
+    // stalls across 96+ candidates; keep full autotune on B >= 512 training and TF32 shapes.
+    if ((key.dtype == GemmDtype::BF16 || key.dtype == GemmDtype::BF16_OUT_FP32) &&
+        key.m < 512 * 39 && key.k < 512 * 39) {
         return false;
     }
     return is_h100_det_rl_hot_batch_dim(key.m) || is_h100_det_rl_hot_batch_dim(key.k);
@@ -563,8 +571,10 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     if (st.best_idx < 0) {
         return false;
     }
-    sweep_splitk(st);
-    sweep_hopper_clusters(st);
+    if (!h100_det_fp32) {
+        sweep_splitk(st);
+        sweep_hopper_clusters(st);
+    }
     probe_hopper_cta_swizzle(st);
     out_algo = st.best_algo;
     out_ws = st.best_ws;
@@ -589,8 +599,19 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     const bool eff_tall_k_dw = h100_det_rl
         ? (tall_k_dw && (probe_in.key->k >= 8192) && is_h100_det_rl_hot_batch_dim(probe_in.key->k))
         : tall_k_dw;
-    const bool h100_det_large = !probe_in.fast_probe &&
-        ((h100_det_rl && is_h100_det_autotune_shape(*probe_in.key)) || h100_det_fp32);
+    if (h100_det_fp32 && !probe_in.fast_probe) {
+        // Pure-FP32 sm80_xmma_gemm_f32f32 exposes all distinct FFMA tile families within the
+        // top 16 heuristics; capping avoids ~520ms of redundant timed probing during eval.
+        return cublas_query_heuristics(
+            probe_in,
+            probe_in.max_ws,
+            kRedMaskAll,
+            std::min(16, max_results),
+            results
+        );
+    }
+    const bool h100_det_large =
+        !probe_in.fast_probe && (h100_det_rl && is_h100_det_autotune_shape(*probe_in.key));
     if (!prof.is_h100 || probe_in.fast_probe || (!eff_tall_k_dw && !h100_det_large)) {
         const int max_cand = probe_in.fast_probe ? 8 : 64;
         return cublas_query_heuristics(
