@@ -91,16 +91,20 @@ V71DdpStagePlan make_v71_ddp_stage_plan(const V71PolicyParams& params) {
         const std::size_t off_b4 = off_of(ids.blocks[4U].norm_attn);
         const std::size_t off_b2 = off_of(ids.blocks[2U].norm_attn);
         const std::size_t off_b1 = off_of(ids.blocks[1U].norm_attn);
+        const std::size_t off_b0_ff = off_of(ids.blocks[0U].norm_ff);
         const std::size_t off_b0 = off_of(ids.blocks[0U].norm_attn);
-        plan.num_stages = 7;
-        set_stage(1, V71EncBwdRange{7, 6, true, false}, off_b6, off_ar);
-        set_stage(2, V71EncBwdRange{5, 4, false, false}, off_b4, off_b6);
-        set_stage(3, V71EncBwdRange{3, 2, false, false}, off_b2, off_b4);
-        set_stage(4, V71EncBwdRange{1, 1, false, false}, off_b1, off_b2);
-        set_stage(5, V71EncBwdRange{0, 0, false, false}, off_b0, off_b1);
+        plan.num_stages = 8;
+        set_stage(1, V71EncBwdRange{7, 6, true, false, true, true}, off_b6, off_ar);
+        set_stage(2, V71EncBwdRange{5, 4, false, false, true, true}, off_b4, off_b6);
+        set_stage(3, V71EncBwdRange{3, 2, false, false, true, true}, off_b2, off_b4);
+        set_stage(4, V71EncBwdRange{1, 1, false, false, true, true}, off_b1, off_b2);
+        // Split Block 0 into FFN (~58% of block 0 params, hidden behind Block 0 Attn bwd)
+        // and Attn (~42%), halving the non-overlapped critical AllReduce tail before stem.
+        set_stage(5, V71EncBwdRange{0, 0, false, false, true, false}, off_b0_ff, off_b1);
+        set_stage(6, V71EncBwdRange{0, 0, false, false, false, true}, off_b0, off_b0_ff);
         // block_hi = 0, block_lo = 1 skips the block loop (block_hi < 0 maps to depth - 1)
         // and runs only the Stem + AttnRes/final_norm tail bucket (251.9 KB).
-        set_final(6, V71EncBwdRange{0, 1, false, true}, off_b0);
+        set_final(7, V71EncBwdRange{0, 1, false, true, true, true}, off_b0);
     } else if (depth >= 2) {
         const std::size_t off_b1 = off_of(ids.blocks[1U].norm_attn);
         plan.num_stages = 3;

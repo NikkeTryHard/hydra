@@ -190,68 +190,115 @@ void copy_param_d2d(PP& dst, const PP& src, cudaStream_t s) {
 }
 
 void fill_weight_health_ddp(const PP& p, const float* ep, V71PpoWeightDiag& out) noexcept {
-    double ln_min = std::numeric_limits<double>::infinity();
-    double ln_max = -std::numeric_limits<double>::infinity();
-    bool has_ln = false;
-    double ar_max = 0.0;
-    double tot_sq = 0.0;
-    sz tot_n = 0U;
-    double max_rms = 0.0;
-    double enc_sq = 0.0;
-    double scr_sq = 0.0;
-    double crt_sq = 0.0;
-    double bel_sq = 0.0;
-    for (const auto& sp : p.specs()) {
-        const float* ptr = ep + sp.offset_elems;
-        if ((sp.name.contains("norm") || sp.name.contains("ln")) && sp.name.ends_with(".weight")) {
-            for (sz i = 0U; i < sp.numel; ++i) {
-                const auto v = double{ptr[i]};
-                ln_min = std::min(ln_min, v);
-                ln_max = std::max(ln_max, v);
-                has_ln = true;
+    const auto& specs = p.specs();
+    const sz n_specs = specs.size();
+    const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+    const sz n_th = (p.total_numel() >= 1048576U) ? std::min<sz>(static_cast<sz>(hw), 8U) : 1U;
+
+    struct Part {
+        double ln_min = std::numeric_limits<double>::infinity();
+        double ln_max = -std::numeric_limits<double>::infinity();
+        bool has_ln = false;
+        double ar_max = 0.0;
+        double tot_sq = 0.0;
+        sz tot_n = 0U;
+        double max_rms = 0.0;
+        double enc_sq = 0.0;
+        double scr_sq = 0.0;
+        double crt_sq = 0.0;
+        double bel_sq = 0.0;
+    };
+
+    auto eval_range = [&](sz b, sz e, Part& pt) noexcept {
+        for (sz si = b; si < e; ++si) {
+            const auto& sp = specs[si];
+            const float* ptr = ep + sp.offset_elems;
+            if ((sp.name.contains("norm") || sp.name.contains("ln")) &&
+                sp.name.ends_with(".weight")) {
+                for (sz i = 0U; i < sp.numel; ++i) {
+                    const auto v = double{ptr[i]};
+                    pt.ln_min = std::min(pt.ln_min, v);
+                    pt.ln_max = std::max(pt.ln_max, v);
+                    pt.has_ln = true;
+                }
+            }
+            if (sp.name == "encoder.attn_res.query" || sp.name.contains("attn_res.query")) {
+                for (sz i = 0U; i < sp.numel; ++i) {
+                    pt.ar_max = std::max(pt.ar_max, std::fabs(double{ptr[i]}));
+                }
+            }
+            if (sp.apply_wd && sp.shape.size() == 2U && sp.shape[0] >= 32U && sp.shape[1] >= 32U) {
+                double sq = 0.0;
+                for (sz i = 0U; i < sp.numel; ++i) {
+                    const auto v = double{ptr[i]};
+                    sq += v * v;
+                }
+                pt.tot_sq += sq;
+                pt.tot_n += sp.numel;
+                if (sp.numel > 0U) {
+                    pt.max_rms =
+                        std::max(pt.max_rms, std::sqrt(sq / static_cast<double>(sp.numel)));
+                }
+                if (sp.name.starts_with("belief.")) {
+                    pt.bel_sq += sq;
+                } else if (sp.lr_group == LrGroup::Encoder) {
+                    pt.enc_sq += sq;
+                } else if (sp.lr_group == LrGroup::Scorer) {
+                    pt.scr_sq += sq;
+                } else {
+                    pt.crt_sq += sq;
+                }
             }
         }
-        if (sp.name == "encoder.attn_res.query" || sp.name.contains("attn_res.query")) {
-            for (sz i = 0U; i < sp.numel; ++i) {
-                ar_max = std::max(ar_max, std::fabs(double{ptr[i]}));
+    };
+    Part agg{};
+    if (n_th <= 1U || n_specs < n_th) {
+        eval_range(0U, n_specs, agg);
+    } else {
+        std::vector<Part> parts(n_th);
+        {
+            std::vector<std::jthread> pool;
+            pool.reserve(n_th - 1U);
+            for (sz t = 1U; t < n_th; ++t) {
+                const sz b = (t * n_specs) / n_th;
+                const sz e = ((t + 1U) * n_specs) / n_th;
+                pool.emplace_back([&, b, e, t] {
+                    eval_range(b, e, parts[t]);
+                });
             }
+            eval_range(0U, n_specs / n_th, parts[0]);
         }
-        if (sp.apply_wd && sp.shape.size() == 2U && sp.shape[0] >= 32U && sp.shape[1] >= 32U) {
-            double sq = 0.0;
-            for (sz i = 0U; i < sp.numel; ++i) {
-                const auto v = double{ptr[i]};
-                sq += v * v;
+        for (const Part& pt : parts) {
+            if (pt.has_ln) {
+                agg.ln_min = std::min(agg.ln_min, pt.ln_min);
+                agg.ln_max = std::max(agg.ln_max, pt.ln_max);
+                agg.has_ln = true;
             }
-            tot_sq += sq;
-            tot_n += sp.numel;
-            if (sp.numel > 0U) {
-                max_rms = std::max(max_rms, std::sqrt(sq / static_cast<double>(sp.numel)));
-            }
-            if (sp.name.starts_with("belief.")) {
-                bel_sq += sq;
-            } else if (sp.lr_group == LrGroup::Encoder) {
-                enc_sq += sq;
-            } else if (sp.lr_group == LrGroup::Scorer) {
-                scr_sq += sq;
-            } else {
-                crt_sq += sq;
-            }
+            agg.ar_max = std::max(agg.ar_max, pt.ar_max);
+            agg.tot_sq += pt.tot_sq;
+            agg.tot_n += pt.tot_n;
+            agg.max_rms = std::max(agg.max_rms, pt.max_rms);
+            agg.enc_sq += pt.enc_sq;
+            agg.scr_sq += pt.scr_sq;
+            agg.crt_sq += pt.crt_sq;
+            agg.bel_sq += pt.bel_sq;
         }
     }
-    out.ln_gamma_min = has_ln ? ln_min : 0.0;
-    out.ln_gamma_max = has_ln ? ln_max : 0.0;
-    out.attnres_q_max_abs = ar_max;
-    out.w2d_rms = (tot_n > 0U) ? std::sqrt(tot_sq / static_cast<double>(tot_n)) : 0.0;
-    out.w2d_max_rms = max_rms;
-    out.w2d_enc_l2 = std::sqrt(enc_sq);
-    out.w2d_scorer_l2 = std::sqrt(scr_sq);
-    out.w2d_critic_l2 = std::sqrt(crt_sq);
-    out.w2d_belief_l2 = std::sqrt(bel_sq);
+    out.ln_gamma_min = agg.has_ln ? agg.ln_min : 0.0;
+    out.ln_gamma_max = agg.has_ln ? agg.ln_max : 0.0;
+    out.attnres_q_max_abs = agg.ar_max;
+    out.w2d_rms = (agg.tot_n > 0U) ? std::sqrt(agg.tot_sq / static_cast<double>(agg.tot_n)) : 0.0;
+    out.w2d_max_rms = agg.max_rms;
+    out.w2d_enc_l2 = std::sqrt(agg.enc_sq);
+    out.w2d_scorer_l2 = std::sqrt(agg.scr_sq);
+    out.w2d_critic_l2 = std::sqrt(agg.crt_sq);
+    out.w2d_belief_l2 = std::sqrt(agg.bel_sq);
 }
 
 struct DdpWeightDyn {
     sz en = 0U, so = 0U, sn = 0U, s3o = 0U, s3n = 0U;
-    std::vector<float> e0, sprev, ped, psd, h;
+    std::vector<float> e0, sprev, ped, psd;
+    std::unique_ptr<cli::PinnedBuffer<float>> h_pin;
     std::deque<std::vector<float>> eh;
     std::deque<double> snorm;
     double e0n = 1.0;
@@ -278,6 +325,25 @@ struct DdpWeightDyn {
         return (a[1] * a[2] > 1.0e-36) ? (a[0] / std::sqrt(a[1] * a[2])) : 0.0;
     }
 
+    const float* copy_weights_pinned(const PP& p, cudaStream_t s) {
+        const sz n = p.total_numel();
+        if (!h_pin || h_pin->size() < n) {
+            h_pin = std::make_unique<cli::PinnedBuffer<float>>(n);
+        }
+        cuda_check(
+            cudaMemcpyAsync(
+                h_pin->data(),
+                p.f32_base(),
+                n * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                s
+            ),
+            "ppo ddp wdyn d2h"
+        );
+        cuda_check(cudaStreamSynchronize(s), "ppo ddp wdyn sync");
+        return h_pin->data();
+    }
+
     double init(const PP& p, cudaStream_t s) {
         const auto& sp = p.specs();
         const auto& id = p.ids();
@@ -289,20 +355,68 @@ struct DdpWeightDyn {
             tie(so, sn) = tuple{s1.offset_elems, s3.offset_elems + s3.numel - s1.offset_elems};
             tie(s3o, s3n) = tuple{s3.offset_elems, s3.numel};
         }
-        p.copy_f32_to_host(h, s);
-        e0.assign(h.data(), h.data() + en);
-        sprev.assign(h.data() + so, h.data() + so + sn);
+        const float* ep = copy_weights_pinned(p, s);
+        e0.assign(ep, ep + en);
+        sprev.assign(ep + so, ep + so + sn);
         e0n = std::max(l2(e0.data(), nullptr, en), 1.0e-12);
         eh.push_back(e0);
-        return l2(h.data() + s3o, nullptr, s3n);
+        return l2(ep + s3o, nullptr, s3n);
     }
 
     V71PpoWeightDiag update(const PP& p, cudaStream_t s) {
-        p.copy_f32_to_host(h, s);
-        const float* ep = h.data();
+        const float* ep = copy_weights_pinned(p, s);
+        ped.resize(en, 0.0F);
+        const float* prev_e = eh.back().data();
+        const float* win0_e = eh.front().data();
+        const float* e0_ptr = e0.data();
+        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const sz n_th = (en >= 262144U) ? std::min<sz>(static_cast<sz>(hw), 8U) : 1U;
+        std::vector<std::array<double, 5>> accs(n_th);
+        auto enc_worker = [&](sz b, sz e, sz t) noexcept {
+            double a0 = 0.0;
+            double a1 = 0.0;
+            double a2 = 0.0;
+            double d0_sq = 0.0;
+            double dw_sq = 0.0;
+            for (sz i = b; i < e; ++i) {
+                const auto ci = double{ep[i]};
+                const double d = ci - double{prev_e[i]};
+                const auto y = double{ped[i]};
+                ped[i] = static_cast<float>(d);
+                a0 += d * y;
+                a1 += d * d;
+                a2 += y * y;
+                const double de0 = ci - double{e0_ptr[i]};
+                const double dew = ci - double{win0_e[i]};
+                d0_sq += de0 * de0;
+                dw_sq += dew * dew;
+            }
+            accs[t] = {a0, a1, a2, d0_sq, dw_sq};
+        };
+        if (n_th <= 1U) {
+            enc_worker(0U, en, 0U);
+        } else {
+            std::vector<std::jthread> pool;
+            pool.reserve(n_th - 1U);
+            const sz chunk = (en + n_th - 1U) / n_th;
+            for (sz t = 1U; t < n_th; ++t) {
+                const sz b = std::min(t * chunk, en);
+                const sz e = std::min(b + chunk, en);
+                if (b < e) {
+                    pool.emplace_back(enc_worker, b, e, t);
+                }
+            }
+            enc_worker(0U, std::min(chunk, en), 0U);
+        }
+        std::array<double, 5> tot{};
+        for (const auto& a : accs) {
+            for (sz k = 0U; k < 5U; ++k) {
+                tot[k] += a[k];
+            }
+        }
+        const double c0 = (tot[1] * tot[2] > 1.0e-36) ? (tot[0] / std::sqrt(tot[1] * tot[2])) : 0.0;
+        snorm.push_back(std::sqrt(tot[1]));
         double s2 = 0.0;
-        const double c0 = scos(ep, eh.back().data(), ped, en, s2);
-        snorm.push_back(std::sqrt(s2));
         const double c1 = scos(ep + so, sprev.data(), psd, sn, s2);
         sprev.assign(ep + so, ep + so + sn);
         eh.emplace_back(ep, ep + en);
@@ -311,11 +425,11 @@ struct DdpWeightDyn {
             snorm.pop_front();
         }
         const double pt = std::accumulate(snorm.begin(), snorm.end(), 0.0);
-        const double w0 = (pt > 1e-12) ? (l2(ep, eh.front().data(), en) / pt) : 1.0;
+        const double w0 = (pt > 1e-12) ? (std::sqrt(tot[4]) / pt) : 1.0;
         V71PpoWeightDiag out{};
         out.enc_l2_snr = w0;
         out.enc_win_cos = c0;
-        out.enc_rel_drift = l2(ep, e0.data(), en) / e0n;
+        out.enc_rel_drift = std::sqrt(tot[3]) / e0n;
         out.enc_win_step = snorm.back();
         out.score_net_win_cos = c1;
         out.score3_w_norm = l2(ep + s3o, nullptr, s3n);

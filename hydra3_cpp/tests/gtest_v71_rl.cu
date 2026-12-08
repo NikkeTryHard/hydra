@@ -1395,7 +1395,7 @@ TEST(V71RlTest, PrivCriticSplitBackwardAllReduceParity) {
 
     const V71PolicyParams probe_params(cfg, PrecisionMode::Fp32);
     const V71DdpStagePlan plan = make_v71_ddp_stage_plan(probe_params);
-    ASSERT_EQ(plan.num_stages, 7);
+    ASSERT_EQ(plan.num_stages, 8);
 
     static constexpr std::size_t kWorld = 2U;
     constexpr u32 kN = 32U;
@@ -1715,6 +1715,39 @@ TEST(V71RlTest, PrivCriticSplitBackwardAllReduceParity) {
         EXPECT_LE(max_rank_diff, 1.0e-6F) << "done_gen=" << cc.done_gen << " pb=" << cc.pb;
         EXPECT_LT(max_ema_diff, 1.0e-5F) << "done_gen=" << cc.done_gen << " pb=" << cc.pb;
     }
+
+    // Also verify GPU compute_v71_adamw_momentum_snr matches exact FP64 CPU reference (w/ NaN/neg v).
+    V71OptimState snr_opt(init_p);
+    const std::size_t fn_id = static_cast<std::size_t>(init_p.ids().final_norm);
+    const std::size_t en = init_p.specs()[fn_id].offset_elems + init_p.specs()[fn_id].numel;
+    Vf hm(en);
+    Vf hv(en);
+    double ref_s0 = 0.0;
+    double ref_s1 = 0.0;
+    for (std::size_t i = 0U; i < en; ++i) {
+        hm[i] = (i % 101U == 0U) ? std::numeric_limits<float>::quiet_NaN()
+                                 : (0.01F * static_cast<float>((static_cast<int>(i) % 19) - 9));
+        hv[i] = (i % 131U == 0U) ? std::numeric_limits<float>::infinity()
+                                 : ((i % 7U == 0U) ? -0.5F : (0.02F * static_cast<float>(i % 23U)));
+        if (std::isfinite(hm[i]) && std::isfinite(hv[i])) {
+            ref_s0 += static_cast<double>(hm[i]) * static_cast<double>(hm[i]);
+            ref_s1 += std::max(0.0, static_cast<double>(hv[i]));
+        }
+    }
+    cudaStream_t snr_st = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&snr_st, cudaStreamNonBlocking), "snr st");
+    cuda_check(
+        cudaMemcpyAsync(snr_opt.m_base(), hm.data(), en * 4U, cudaMemcpyHostToDevice, snr_st),
+        "snr h2d m"
+    );
+    cuda_check(
+        cudaMemcpyAsync(snr_opt.v_base(), hv.data(), en * 4U, cudaMemcpyHostToDevice, snr_st),
+        "snr h2d v"
+    );
+    const double got_snr = compute_v71_adamw_momentum_snr(init_p, snr_opt, snr_st);
+    const double ref_snr = std::sqrt(ref_s0) / std::sqrt(ref_s1 + 1.0e-12);
+    EXPECT_NEAR(got_snr, ref_snr, 1.0e-12);
+    (void)cudaStreamDestroy(snr_st);
 }
 
 }  // namespace

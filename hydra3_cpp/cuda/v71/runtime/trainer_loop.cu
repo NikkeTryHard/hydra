@@ -322,189 +322,225 @@ void v71_backward_encoder_w3_g4_range(
             const int s_ff = 2 * l + 1, s_attn = 2 * l;
             const bool g4_w4 = (HD == 64) && (ba.qgkv_bf16 != nullptr);
 
-            const int s0 = take_slot();
-            auto* ffp_bf = g4_w4 ? ba.ff_out_pre_bf16 : nullptr;
-            float* dff_f = g4_w4 ? nullptr : ws.dff_tmp;
-            auto* dff_b = g4_w4 ? ws.dff_tmp_bf16 : nullptr;
-            pull_post(s_ff + 1, ba.ff_out_pre, ffp_bf, b_ids.post_ff_norm, ba.ff_post_rstd, s0);
-            bool used_ff2_evt = false;
-            int s1 = -1;
-            if (g4_w4 && is_h100 && ba.h100_ff_pre_has_bias && (dy_buf[0] != dy_buf[1])) {
-                s1 = take_slot();
-                const bool dual_ff2 = use_dual && (ba.ff_act_bf16 != nullptr);
-                if (dual_ff2) {
-                    cuda_check(cudaEventRecord(ctx.ev_dy_ready[s0], s), "v71 bwd rec ff2 dy_ready");
-                }
-                const kernels::H100Ff2DgeluEvtArgs ff2_args{
-                    BT_s,
-                    F,
-                    W,
-                    dy_buf[s0],
-                    p.bf16_ptr(b_ids.ff2_w),
-                    ba.ff_pre_bf16,
-                    dy_buf[s1],
-                    g(b_ids.ff0_b),
-                    ctx.cublas->workspace(),
-                    ctx.cublas->workspace_bytes(),
-                    true
-                };
-                used_ff2_evt = kernels::try_launch_v71_ff2_dx_dgelu_dbias_h100(ff2_args, s);
-                if (used_ff2_evt) {
-                    const bool acc_dw = !dw_overwrite;
+            if (range.run_ffn) {
+                const int s0 = take_slot();
+                auto* ffp_bf = g4_w4 ? ba.ff_out_pre_bf16 : nullptr;
+                float* dff_f = g4_w4 ? nullptr : ws.dff_tmp;
+                auto* dff_b = g4_w4 ? ws.dff_tmp_bf16 : nullptr;
+                pull_post(s_ff + 1, ba.ff_out_pre, ffp_bf, b_ids.post_ff_norm, ba.ff_post_rstd, s0);
+                bool used_ff2_evt = false;
+                int s1 = -1;
+                if (g4_w4 && is_h100 && ba.h100_ff_pre_has_bias && (dy_buf[0] != dy_buf[1])) {
+                    s1 = take_slot();
+                    const bool dual_ff2 = use_dual && (ba.ff_act_bf16 != nullptr);
                     if (dual_ff2) {
                         cuda_check(
-                            cudaStreamWaitEvent(ctx.aux_stream, ctx.ev_dy_ready[s0], 0U),
-                            "aux wait ff2 dy"
-                        );
-                        run_dw(
-                            ctx.aux_cublas,
-                            ctx.aux_stream,
-                            BT_s,
-                            W,
-                            F,
-                            nullptr,
-                            ba.ff_act_bf16,
-                            b_ids.ff2_w,
-                            dy_buf[s0],
-                            acc_dw
-                        );
-                        cuda_check(
-                            cudaEventRecord(ctx.ev_dw_free[s0], ctx.aux_stream),
-                            "v71 bwd rec ff2 dw_free"
-                        );
-                        slot_busy[s0] = true;
-                    } else {
-                        run_dw(
-                            ctx.cublas,
-                            s,
-                            BT_s,
-                            W,
-                            F,
-                            ba.ff_act,
-                            ba.ff_act_bf16,
-                            b_ids.ff2_w,
-                            dy_buf[s0],
-                            acc_dw
+                            cudaEventRecord(ctx.ev_dy_ready[s0], s),
+                            "v71 bwd rec ff2 dy_ready"
                         );
                     }
+                    const kernels::H100Ff2DgeluEvtArgs ff2_args{
+                        BT_s,
+                        F,
+                        W,
+                        dy_buf[s0],
+                        p.bf16_ptr(b_ids.ff2_w),
+                        ba.ff_pre_bf16,
+                        dy_buf[s1],
+                        g(b_ids.ff0_b),
+                        ctx.cublas->workspace(),
+                        ctx.cublas->workspace_bytes(),
+                        true
+                    };
+                    used_ff2_evt = kernels::try_launch_v71_ff2_dx_dgelu_dbias_h100(ff2_args, s);
+                    if (used_ff2_evt) {
+                        const bool acc_dw = !dw_overwrite;
+                        if (dual_ff2) {
+                            cuda_check(
+                                cudaStreamWaitEvent(ctx.aux_stream, ctx.ev_dy_ready[s0], 0U),
+                                "aux wait ff2 dy"
+                            );
+                            run_dw(
+                                ctx.aux_cublas,
+                                ctx.aux_stream,
+                                BT_s,
+                                W,
+                                F,
+                                nullptr,
+                                ba.ff_act_bf16,
+                                b_ids.ff2_w,
+                                dy_buf[s0],
+                                acc_dw
+                            );
+                            cuda_check(
+                                cudaEventRecord(ctx.ev_dw_free[s0], ctx.aux_stream),
+                                "v71 bwd rec ff2 dw_free"
+                            );
+                            slot_busy[s0] = true;
+                        } else {
+                            run_dw(
+                                ctx.cublas,
+                                s,
+                                BT_s,
+                                W,
+                                F,
+                                ba.ff_act,
+                                ba.ff_act_bf16,
+                                b_ids.ff2_w,
+                                dy_buf[s0],
+                                acc_dw
+                            );
+                        }
+                    }
                 }
-            }
-            if (!used_ff2_evt) {
-                enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
-                if (s1 < 0) {
-                    s1 = take_slot();
+                if (!used_ff2_evt) {
+                    enc_lin(W, F, s0, ba.ff_act_bf16, ba.ff_act, b_ids.ff2_w, dff_f, dff_b);
+                    if (s1 < 0) {
+                        s1 = take_slot();
+                    }
+                    const bool need_bias = g4_w4 && !ba.h100_ff_pre_has_bias;
+                    const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
+                    const float* fb = need_bias ? w(b_ids.ff0_b) : kN;
+                    const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
+                    const kernels::GeluBf16G4Views gv{
+                        fpre_f,
+                        fb,
+                        kN,
+                        dy_buf[s1],
+                        kN,
+                        dff_f,
+                        g(b_ids.ff0_b),
+                        fpre_b,
+                        kN,
+                        dff_b
+                    };
+                    kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT_s, F, need_bias}, gv, s);
                 }
-                const bool need_bias = g4_w4 && !ba.h100_ff_pre_has_bias;
-                const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
-                const float* fb = need_bias ? w(b_ids.ff0_b) : kN;
-                const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
-                const kernels::GeluBf16G4Views
-                    gv{fpre_f, fb, kN, dy_buf[s1], kN, dff_f, g(b_ids.ff0_b), fpre_b, kN, dff_b};
-                kernels::launch_v71_gelu_erff_bwd_bf16_g4({BT_s, F, need_bias}, gv, s);
+                enc_lin(F, W, s1, ba.ln_ff_bf16, ba.ln_ff, b_ids.ff0_w, dx0_f, dx0_b);
+                const Bf16* xff_b = g4_w5 ? ba.x_ff_in_bf16 : kN;
+                rms_sub(ba.x_ff_in, xff_b, b_ids.norm_ff, ba.ln_ff_rstd, dx0_f, dx0_b, s_ff);
             }
-            enc_lin(F, W, s1, ba.ln_ff_bf16, ba.ln_ff, b_ids.ff0_w, dx0_f, dx0_b);
-            const Bf16* xff_b = g4_w5 ? ba.x_ff_in_bf16 : kN;
-            rms_sub(ba.x_ff_in, xff_b, b_ids.norm_ff, ba.ln_ff_rstd, dx0_f, dx0_b, s_ff);
 
-            const int s2 = take_slot();
-            auto* atp_bf = g4_w4 ? ba.attn_out_pre_bf16 : kN;
-            float* dx1_f = g4_w4 ? kN : ws.dx_tmp1;
-            auto* dx1_b = g4_w4 ? ws.dx_tmp1_bf16 : kN;
-            pull_post(
-                s_attn + 1,
-                ba.attn_out_pre,
-                atp_bf,
-                b_ids.post_attn_norm,
-                ba.attn_post_rstd,
-                s2
-            );
-            const auto* ag_bf = (HD == 64) ? ba.attn_gated_bf16 : kN;
-            enc_lin(W, W, s2, ag_bf, ba.attn_gated, b_ids.attn_out_w, dx1_f, dx1_b);
-            const int s3_pre = g4_w4 ? take_slot() : -1;
-            const float *qw = w(b_ids.q_norm), *kw = w(b_ids.k_norm);
-            float *dqg = g(b_ids.q_norm), *dkg = g(b_ids.k_norm);
-            bool fused_qk_bwd = false;
-            if (g4_w4 && is_h100) {
-                const kernels::AttnG1FusedQkConfig
-                    fq_cfg{B_s, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
-                const kernels::AttnG1FusedQkBwdViews fq_v{
-                    ba.qgkv_bf16,
-                    h100_attn_store_raw() ? ba.attn_raw_bf16 : nullptr,
-                    dx1_b,
-                    qw,
-                    kw,
-                    ba.q_rstd,
-                    ba.k_rstd,
-                    ba.attn_lse,
-                    dy_buf[s3_pre],
-                    dqg,
-                    dkg,
-                    (is_h100 && !use_strip) ? ws.attn_work_ctr : nullptr
-                };
-                fused_qk_bwd = kernels::try_launch_v71_attn_g1_fused_qk_bwd_h100(fq_cfg, fq_v, s);
-            }
-            int s3 = s3_pre;
-            if (!fused_qk_bwd) {
-                const bool g4_w6_qk = g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
-                float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
-                Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN,
-                     *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
-                const float* ls = ba.attn_lse;
-                const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16,
-                           *qb = g4_w4 ? ba.qgkv_bf16 : kN;
-                kernels::AttnG1TcG4BwdViews av{};
-                if (g4_w4) {
-                    const Bf16* rb = ba.attn_raw_bf16;
-                    Bf16* dyg = dy_buf[s3_pre];
-                    av = {
-                        kN,
-                        kN,
-                        kN,
-                        kN,
-                        ls,
-                        kN,
+            if (range.run_attn) {
+                const int s2 = take_slot();
+                auto* atp_bf = g4_w4 ? ba.attn_out_pre_bf16 : kN;
+                float* dx1_f = g4_w4 ? kN : ws.dx_tmp1;
+                auto* dx1_b = g4_w4 ? ws.dx_tmp1_bf16 : kN;
+                pull_post(
+                    s_attn + 1,
+                    ba.attn_out_pre,
+                    atp_bf,
+                    b_ids.post_attn_norm,
+                    ba.attn_post_rstd,
+                    s2
+                );
+                const auto* ag_bf = (HD == 64) ? ba.attn_gated_bf16 : kN;
+                enc_lin(W, W, s2, ag_bf, ba.attn_gated, b_ids.attn_out_w, dx1_f, dx1_b);
+                const int s3_pre = g4_w4 ? take_slot() : -1;
+                const float *qw = w(b_ids.q_norm), *kw = w(b_ids.k_norm);
+                float *dqg = g(b_ids.q_norm), *dkg = g(b_ids.k_norm);
+                bool fused_qk_bwd = false;
+                if (g4_w4 && is_h100) {
+                    const kernels::AttnG1FusedQkConfig
+                        fq_cfg{B_s, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
+                    const kernels::AttnG1FusedQkBwdViews fq_v{
+                        ba.qgkv_bf16,
+                        h100_attn_store_raw() ? ba.attn_raw_bf16 : nullptr,
+                        dx1_b,
+                        qw,
+                        kw,
+                        ba.q_rstd,
+                        ba.k_rstd,
+                        ba.attn_lse,
+                        dy_buf[s3_pre],
+                        dqg,
+                        dkg,
+                        (is_h100 && !use_strip) ? ws.attn_work_ctr : nullptr
+                    };
+                    fused_qk_bwd =
+                        kernels::try_launch_v71_attn_g1_fused_qk_bwd_h100(fq_cfg, fq_v, s);
+                }
+                int s3 = s3_pre;
+                if (!fused_qk_bwd) {
+                    const bool g4_w6_qk =
+                        g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
+                    float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
+                    Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN,
+                         *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
+                    const float* ls = ba.attn_lse;
+                    const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16,
+                               *qb = g4_w4 ? ba.qgkv_bf16 : kN;
+                    kernels::AttnG1TcG4BwdViews av{};
+                    if (g4_w4) {
+                        const Bf16* rb = ba.attn_raw_bf16;
+                        Bf16* dyg = dy_buf[s3_pre];
+                        av = {
+                            kN,
+                            kN,
+                            kN,
+                            kN,
+                            ls,
+                            kN,
+                            dqn,
+                            dkn,
+                            kN,
+                            qn,
+                            kn,
+                            qb,
+                            rb,
+                            dx1_b,
+                            dyg,
+                            dqn_b,
+                            dkn_b
+                        };
+                    } else {
+                        av = {
+                            ba.q_norm,
+                            ba.k_norm,
+                            ba.qgkv,
+                            ba.attn_raw,
+                            ls,
+                            dx1_f,
+                            dqn,
+                            dkn,
+                            ws.dqgkv
+                        };
+                    }
+                    kernels::launch_v71_attn_g1_bwd_tc_g4(acfg, av, s);
+                    s3 = g4_w4 ? s3_pre : take_slot();
+                    const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
+                    kernels::QkRmsNormBf16G4BwdViews qkv{};
+                    qkv = {
+                        qf,
+                        qw,
+                        kw,
+                        ba.q_rstd,
+                        ba.k_rstd,
                         dqn,
                         dkn,
+                        gv_in,
                         kN,
-                        qn,
-                        kn,
-                        qb,
-                        rb,
-                        dx1_b,
-                        dyg,
-                        dqn_b,
-                        dkn_b
+                        dy_buf[s3],
+                        dqg,
+                        dkg,
+                        qb
                     };
-                } else {
-                    av =
-                        {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_raw, ls, dx1_f, dqn, dkn, ws.dqgkv};
+                    qkv.dq_norm_bf16 = dqn_b;
+                    qkv.dk_norm_bf16 = dkn_b;
+                    kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
                 }
-                kernels::launch_v71_attn_g1_bwd_tc_g4(acfg, av, s);
-                s3 = g4_w4 ? s3_pre : take_slot();
-                const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
-                kernels::QkRmsNormBf16G4BwdViews qkv{};
-                qkv = {
-                    qf,
-                    qw,
-                    kw,
-                    ba.q_rstd,
-                    ba.k_rstd,
-                    dqn,
-                    dkn,
-                    gv_in,
-                    kN,
-                    dy_buf[s3],
-                    dqg,
-                    dkg,
-                    qb
-                };
-                qkv.dq_norm_bf16 = dqn_b;
-                qkv.dk_norm_bf16 = dkn_b;
-                kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
+                enc_lin(4 * W, W, s3, ba.ln_attn_bf16, ba.ln_attn, b_ids.qgkv_w, dx0_f, dx0_b);
+                const Bf16* xat_b = g4_w5 ? ba.x_attn_in_bf16 : kN;
+                rms_sub(
+                    ba.x_attn_in,
+                    xat_b,
+                    b_ids.norm_attn,
+                    ba.ln_attn_rstd,
+                    dx0_f,
+                    dx0_b,
+                    s_attn
+                );
             }
-            enc_lin(4 * W, W, s3, ba.ln_attn_bf16, ba.ln_attn, b_ids.qgkv_w, dx0_f, dx0_b);
-            const Bf16* xat_b = g4_w5 ? ba.x_attn_in_bf16 : kN;
-            rms_sub(ba.x_attn_in, xat_b, b_ids.norm_attn, ba.ln_attn_rstd, dx0_f, dx0_b, s_attn);
         }
 
         if (range.run_stem) {

@@ -380,9 +380,9 @@ struct ScorerAddNormH100Views {
 namespace hydra3::v71 {
 
 // ============================================================================
-// Hopper Split-Stage CUDA Graph Runner (Tail-Weighted 7-Bucket Overlapped DDP)
+// Hopper Split-Stage CUDA Graph Runner (Tail-Weighted 8-Bucket Overlapped DDP)
 // ============================================================================
-inline constexpr std::size_t kMaxDdpSplitStages = 7U;
+inline constexpr std::size_t kMaxDdpSplitStages = 8U;
 
 struct V71DdpBucketSpan {
     std::size_t off_elems = 0U;
@@ -390,7 +390,7 @@ struct V71DdpBucketSpan {
 };
 
 struct V71DdpStagePlan {
-    int num_stages = 0;  // 7 for depth=8; 3 for depth=2; 2 for depth=1
+    int num_stages = 0;  // 8 for depth=8; 3 for depth=2; 2 for depth=1
     std::array<V71EncBwdRange, kMaxDdpSplitStages - 1U> enc_ranges{};  // stages 1 .. num_stages-1
     std::array<std::array<V71DdpBucketSpan, 2>, kMaxDdpSplitStages> buckets{};
     std::array<int, kMaxDdpSplitStages> bucket_spans{};  // 1 for 0..n-2, 2 for final stage

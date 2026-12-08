@@ -75,6 +75,57 @@ __global__ __launch_bounds__(256) void v71_ddp_add_f32_inplace_scalar_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void v71_adamw_momentum_snr_accum_kernel(
+    const float* __restrict__ m,
+    const float* __restrict__ v,
+    std::size_t numel,
+    double* __restrict__ out_sum2
+) {
+    const std::size_t tid =
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride =
+        static_cast<std::size_t>(blockDim.x) * static_cast<std::size_t>(gridDim.x);
+    double s0 = 0.0;
+    double s1 = 0.0;
+    for (std::size_t i = tid; i < numel; i += stride) {
+        const float mi = m[i];
+        const float vi = v[i];
+        if (isfinite(mi) && isfinite(vi)) {
+            const auto dm = static_cast<double>(mi);
+            const auto dv = static_cast<double>(vi);
+            s0 += dm * dm;
+            s1 += (dv > 0.0) ? dv : 0.0;
+        }
+    }
+    constexpr unsigned int kMask = 0xFFFFFFFFU;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s0 += __shfl_down_sync(kMask, s0, offset);
+        s1 += __shfl_down_sync(kMask, s1, offset);
+    }
+    __shared__ double sm0[8];
+    __shared__ double sm1[8];
+    const unsigned int lane = threadIdx.x & 31U;
+    const unsigned int warp = threadIdx.x >> 5U;
+    if (lane == 0U) {
+        sm0[warp] = s0;
+        sm1[warp] = s1;
+    }
+    __syncthreads();
+    if (warp == 0U) {
+        double b0 = (lane < 8U) ? sm0[lane] : 0.0;
+        double b1 = (lane < 8U) ? sm1[lane] : 0.0;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            b0 += __shfl_down_sync(kMask, b0, offset);
+            b1 += __shfl_down_sync(kMask, b1, offset);
+        }
+        if (lane == 0U) {
+            atomicAdd(&out_sum2[0], b0);
+            atomicAdd(&out_sum2[1], b1);
+        }
+    }
+}
+
 }  // namespace
 
 void launch_v71_ddp_add_f32_inplace(
@@ -102,6 +153,24 @@ void launch_v71_ddp_add_f32_inplace(
         v71_ddp_add_f32_inplace_scalar_kernel<<<blocks, kThreads, 0U, stream>>>(dst, src, numel);
     }
     cuda_check(cudaGetLastError(), "v71_ddp_add_f32_inplace launch");
+}
+
+void launch_v71_adamw_momentum_snr_accum(
+    const float* m,
+    const float* v,
+    std::size_t numel,
+    double* out_sum2,
+    cudaStream_t stream
+) {
+    if (numel == 0U || m == nullptr || v == nullptr || out_sum2 == nullptr) {
+        return;
+    }
+    constexpr unsigned int kThreads = 256U;
+    constexpr unsigned int kMaxBlocks = 256U;
+    const std::size_t need = std::max<std::size_t>(1U, (numel + 1023U) / 1024U);
+    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(need, kMaxBlocks));
+    v71_adamw_momentum_snr_accum_kernel<<<blocks, kThreads, 0U, stream>>>(m, v, numel, out_sum2);
+    cuda_check(cudaGetLastError(), "v71_adamw_momentum_snr_accum launch");
 }
 
 }  // namespace hydra3::v71::ddp_detail

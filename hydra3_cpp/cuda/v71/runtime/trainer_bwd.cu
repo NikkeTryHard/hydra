@@ -583,44 +583,66 @@ void backward_encoder_range_generic(
         const auto& ba = ws.blocks[lu];
         const int s_ff = 2 * l + 1, s_attn = 2 * l;
 
-        pull_postnorm(s_ff + 1, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, ws.dx_tmp0);
-        if (dual_f32) {
-            c.fork_aux(0);
-            c.dw(pr, BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, false, true);
-            c.mark_aux_free(0);
-            if (!k::try_launch_v71_ff2_dx_dgelu_dbias_tf32_h100(
-                    {BT,
-                     F,
-                     W,
-                     ws.dx_tmp0,
-                     c.w(b_ids.ff2_w),
-                     ba.ff_pre,
-                     ws.dff_tmp,
-                     c.g(b_ids.ff0_b),
-                     c.b.cublas->workspace(),
-                     c.b.cublas->workspace_bytes(),
-                     true},
-                    c.s()
-                )) {
-                c.dx(pr, BT, W, F, ws.dx_tmp0, b_ids.ff2_w, ws.dff_tmp, false, true);
+        if (range.run_ffn) {
+            pull_postnorm(s_ff + 1, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, ws.dx_tmp0);
+            if (dual_f32) {
+                c.fork_aux(0);
+                c.dw(pr, BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, false, true);
+                c.mark_aux_free(0);
+                if (!k::try_launch_v71_ff2_dx_dgelu_dbias_tf32_h100(
+                        {BT,
+                         F,
+                         W,
+                         ws.dx_tmp0,
+                         c.w(b_ids.ff2_w),
+                         ba.ff_pre,
+                         ws.dff_tmp,
+                         c.g(b_ids.ff0_b),
+                         c.b.cublas->workspace(),
+                         c.b.cublas->workspace_bytes(),
+                         true},
+                        c.s()
+                    )) {
+                    c.dx(pr, BT, W, F, ws.dx_tmp0, b_ids.ff2_w, ws.dff_tmp, false, true);
+                    c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+                }
+                c.join_aux(0);
+
+                c.fork_aux(0);
+                c.dw(pr, BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, false, true);
+                c.mark_aux_free(0);
+                c.dx(pr, BT, F, W, ws.dff_tmp, b_ids.ff0_w, ws.dx_tmp0, false, true);
+                rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
+                if (range.run_attn) {
+                    pull_postnorm(
+                        s_attn + 1,
+                        ba.attn_out_pre,
+                        b_ids.post_attn_norm,
+                        ba.attn_post_rstd,
+                        ws.dx_tmp0
+                    );
+                }
+                c.join_aux(0);
+            } else {
+                c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
                 c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+                c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
+                rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
             }
-            c.join_aux(0);
-
-            c.fork_aux(0);
-            c.dw(pr, BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, false, true);
-            c.mark_aux_free(0);
-            c.dx(pr, BT, F, W, ws.dff_tmp, b_ids.ff0_w, ws.dx_tmp0, false, true);
-            rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
-            pull_postnorm(
-                s_attn + 1,
-                ba.attn_out_pre,
-                b_ids.post_attn_norm,
-                ba.attn_post_rstd,
-                ws.dx_tmp0
-            );
-            c.join_aux(0);
-
+        }
+        if (!range.run_attn) {
+            continue;
+        }
+        if (dual_f32) {
+            if (!range.run_ffn) {
+                pull_postnorm(
+                    s_attn + 1,
+                    ba.attn_out_pre,
+                    b_ids.post_attn_norm,
+                    ba.attn_post_rstd,
+                    ws.dx_tmp0
+                );
+            }
             c.fork_aux(1);
             c.dw(pr, BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, false, true);
             c.mark_aux_free(1);
@@ -630,11 +652,6 @@ void backward_encoder_range_generic(
                 qkv_dw_pending = false;
             }
         } else {
-            c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
-            c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
-            c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
-            rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
-
             pull_postnorm(
                 s_attn + 1,
                 ba.attn_out_pre,

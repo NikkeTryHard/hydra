@@ -96,7 +96,14 @@ GraphKey make_graph_key(
         for (int i = 0; i < n_enc; ++i) {
             const auto iu = static_cast<std::size_t>(i);
             const V71EncBwdRange& r = plan->enc_ranges[iu];
-            rngs[iu] = EncRangeKey{r.block_hi, r.block_lo, r.run_final_norm, r.run_stem};
+            rngs[iu] = EncRangeKey{
+                r.block_hi,
+                r.block_lo,
+                r.run_final_norm,
+                r.run_stem,
+                r.run_ffn,
+                r.run_attn
+            };
         }
     }
     return GraphKey{

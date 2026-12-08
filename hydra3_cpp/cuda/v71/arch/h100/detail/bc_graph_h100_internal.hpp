@@ -30,6 +30,8 @@ struct EncRangeKey {
     int block_lo = 0;
     bool run_final_norm = true;
     bool run_stem = true;
+    bool run_ffn = true;
+    bool run_attn = true;
 
     [[nodiscard]] bool operator==(const EncRangeKey&) const noexcept = default;
 };

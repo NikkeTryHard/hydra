@@ -315,6 +315,8 @@ struct V71EncBwdRange {
     int block_lo = 0;  // inclusive; if block_lo > block_hi, block loop is skipped
     bool run_final_norm = true;
     bool run_stem = true;
+    bool run_ffn = true;
+    bool run_attn = true;
 };
 
 class V71PolicyTrainer {

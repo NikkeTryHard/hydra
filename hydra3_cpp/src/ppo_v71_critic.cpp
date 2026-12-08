@@ -25,6 +25,16 @@
 
 namespace hydra3::v71 {
 
+namespace ddp_detail {
+void launch_v71_adamw_momentum_snr_accum(
+    const float* m,
+    const float* v,
+    std::size_t numel,
+    double* out_sum2,
+    cudaStream_t stream
+);
+}  // namespace ddp_detail
+
 namespace detail {
 void v71_bc_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
 }  // namespace detail
@@ -1172,19 +1182,20 @@ double compute_v71_adamw_momentum_snr(const PP& params, const OS& opt, cudaStrea
     if (en == 0U || opt.m_base() == nullptr || opt.v_base() == nullptr) {
         return 0.0;
     }
-    std::array<VF, 2> hv{VF(en), VF(en)};
+    GpuArena d_sum(2U * sizeof(double));
+    d_sum.zero_async(stream);
+    ddp_detail::launch_v71_adamw_momentum_snr_accum(
+        opt.m_base(),
+        opt.v_base(),
+        en,
+        d_sum.at<double>(0U),
+        stream
+    );
+    std::array<double, 2> sm{};
     StreamSyncGuard snr_sync(stream);
-    cp(hv[0].data(), opt.m_base(), en * 4U, kD2H, stream);
-    cp(hv[1].data(), opt.v_base(), en * 4U, kD2H, stream);
+    cp(sm.data(), d_sum.at<double>(0U), sizeof(sm), kD2H, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 adamw snr sync");
     snr_sync.disarm();
-    std::array<double, 2> sm{};
-    for (sz i = 0U; i < en; ++i) {
-        if (std::isfinite(hv[0][i]) && std::isfinite(hv[1][i])) {
-            sm[0] += double{hv[0][i]} * double{hv[0][i]};
-            sm[1] += std::max(0.0, double{hv[1][i]});
-        }
-    }
     return std::sqrt(sm[0]) / std::sqrt(sm[1] + 1.0e-12);
 }
 

@@ -901,14 +901,26 @@ TEST(V71DdpOpt, Depth8TailWeighted7BucketPlanPartition) {
     V71ModelConfig cfg = V71ModelConfig::v71_default_24m();
     V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
     const V71DdpStagePlan plan = make_v71_ddp_stage_plan(params);
-    ASSERT_EQ(plan.num_stages, 7);
-    // Stage 6 must be stem-only (block_hi=0, block_lo=1 so 0 block iterations run).
+    ASSERT_EQ(plan.num_stages, 8);
+    // Stage 5: Block 0 FFN-only (7.34 MB, overlapped behind Block 0 Attn bwd).
+    EXPECT_EQ(plan.enc_ranges[4].block_hi, 0);
+    EXPECT_EQ(plan.enc_ranges[4].block_lo, 0);
+    EXPECT_TRUE(plan.enc_ranges[4].run_ffn);
+    EXPECT_FALSE(plan.enc_ranges[4].run_attn);
+    EXPECT_FALSE(plan.enc_ranges[4].run_stem);
+    // Stage 6: Block 0 Attn-only (5.24 MB).
     EXPECT_EQ(plan.enc_ranges[5].block_hi, 0);
-    EXPECT_EQ(plan.enc_ranges[5].block_lo, 1);
-    EXPECT_FALSE(plan.enc_ranges[5].run_final_norm);
-    EXPECT_TRUE(plan.enc_ranges[5].run_stem);
-    ASSERT_EQ(plan.bucket_spans[6], 2);
-    const std::size_t tail_bytes = (plan.buckets[6][0].numel + plan.buckets[6][1].numel) * 4U;
+    EXPECT_EQ(plan.enc_ranges[5].block_lo, 0);
+    EXPECT_FALSE(plan.enc_ranges[5].run_ffn);
+    EXPECT_TRUE(plan.enc_ranges[5].run_attn);
+    EXPECT_FALSE(plan.enc_ranges[5].run_stem);
+    // Stage 7 must be stem-only (block_hi=0, block_lo=1 so 0 block iterations run).
+    EXPECT_EQ(plan.enc_ranges[6].block_hi, 0);
+    EXPECT_EQ(plan.enc_ranges[6].block_lo, 1);
+    EXPECT_FALSE(plan.enc_ranges[6].run_final_norm);
+    EXPECT_TRUE(plan.enc_ranges[6].run_stem);
+    ASSERT_EQ(plan.bucket_spans[7], 2);
+    const std::size_t tail_bytes = (plan.buckets[7][0].numel + plan.buckets[7][1].numel) * 4U;
     EXPECT_LT(tail_bytes, std::size_t{300U} * 1024U);
 
     std::vector<std::pair<std::size_t, std::size_t>> intervals;
