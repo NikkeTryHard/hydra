@@ -452,7 +452,7 @@ TEST(V71RlTest, SelfPlayAndM4PfspRolloutZeroEp0InitKl) {
     const int cap = compute_safe_cand_cap(mb);
     launch_v71_semi_mdp_gae_grp({4, n_sp, 1, 1.0F, 0.95F, 12.0F, 0.0F, 1e-4F}, adv_vw(arch));
     std::vector<u32> idx(sz(mb));
-    std::ranges::iota(idx, 0U);
+    std::iota(idx.begin(), idx.end(), 0U);
     GpuArena idx_b(sz(mb) * 4U), tok(sz(mb * kTokenCount * kTokenWidth) * 4U);
     h2d(idx_b.at<u32>(0U), idx);
     Arch md(static_cast<u32>(mb), static_cast<u32>(cap), 1);
