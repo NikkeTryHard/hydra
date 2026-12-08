@@ -785,8 +785,8 @@ TEST(V71RlTest, WaveRl3GpuCriticFifoBitExactParity) {
     );
     V71OptimState o_cpu(p_cpu), o_gpu(p_gpu);
 
-    V71CriticReplayFifo f_cpu(3, false);
-    V71CriticReplayFifo f_gpu(3, true);
+    V71CriticReplayFifo f_cpu(3, V71CriticFifoMode::Cpu);
+    V71CriticReplayFifo f_gpu(3, V71CriticFifoMode::Gpu);
     ASSERT_FALSE(f_cpu.is_gpu_resident());
     ASSERT_TRUE(f_gpu.is_gpu_resident());
 

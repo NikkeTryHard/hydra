@@ -437,10 +437,11 @@ struct V71CriticReplayFifo::GpuReplayState {
     }
 };
 
-V71CriticReplayFifo::V71CriticReplayFifo(int max_gens, bool force_gpu_resident)
+V71CriticReplayFifo::V71CriticReplayFifo(int max_gens, V71CriticFifoMode mode)
     : max_gens_(std::max(1, max_gens)),
       gpu_resident_(
-          (force_gpu_resident || query_device_profile().is_h100) &&
+          (mode == V71CriticFifoMode::Gpu ||
+           (mode == V71CriticFifoMode::Auto && query_device_profile().is_h100)) &&
           (max_gens_ <= kernels::kMaxGpuCriticSlices)
       ),
       gpu_state_(std::make_unique<GpuReplayState>()) {}

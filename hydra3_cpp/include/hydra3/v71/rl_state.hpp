@@ -227,9 +227,18 @@ struct V71CriticTrainDiag {
     double last_grad_norm = 0.0;
 };
 
+enum class V71CriticFifoMode : std::uint8_t {
+    Auto = 0U,
+    Cpu = 1U,
+    Gpu = 2U,
+};
+
 class V71CriticReplayFifo {
 public:
-    explicit V71CriticReplayFifo(int max_gens = 3, bool force_gpu_resident = false);
+    explicit V71CriticReplayFifo(
+        int max_gens = 3,
+        V71CriticFifoMode mode = V71CriticFifoMode::Auto
+    );
     ~V71CriticReplayFifo() noexcept;
     V71CriticReplayFifo(const V71CriticReplayFifo&) = delete;
     V71CriticReplayFifo& operator=(const V71CriticReplayFifo&) = delete;
