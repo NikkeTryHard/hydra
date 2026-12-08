@@ -335,7 +335,7 @@ struct StagingLayout {
 // Hopper-only finer batch & candidate tiers eliminate padding waste on Stage-2 RL
 // self-play (164 -> 168), PFSP sub-cohorts (23 -> 24), and B=512 ref scoring (3800 -> 4096).
 [[nodiscard]] constexpr int h100_rollout_tier_for_batch(int batch) noexcept {
-    constexpr std::array<int, 18> kTiers = {
+    constexpr std::array<int, 17> kTiers = {
         1,
         2,
         4,
@@ -350,7 +350,6 @@ struct StagingLayout {
         168,
         192,
         256,
-        384,
         512,
         768,
         1024,
@@ -367,7 +366,7 @@ struct StagingLayout {
 }
 
 [[nodiscard]] constexpr int h100_rollout_bucket_batch(int tier) noexcept {
-    constexpr std::array<int, 18> kTiers = {
+    constexpr std::array<int, 17> kTiers = {
         1,
         2,
         4,
@@ -382,7 +381,6 @@ struct StagingLayout {
         168,
         192,
         256,
-        384,
         512,
         768,
         1024,
@@ -402,7 +400,7 @@ struct StagingLayout {
         1536,
         2048,
         3072,
-        4096,
+        5120,
         6144,
         8192,
         10240,

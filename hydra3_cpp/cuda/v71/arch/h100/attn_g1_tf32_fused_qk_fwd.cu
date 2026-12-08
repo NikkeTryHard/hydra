@@ -7,6 +7,7 @@
 
 #include "hydra3/v71/arch/h100_tf32.cuh"
 #include "v71/arch/h100/detail/attn_g1_tf32_common.cuh"
+#include "v71/arch/h100/detail/h100_env.cuh"
 #include "v71/arch/h100/detail/h100_vec_helpers.cuh"
 
 namespace hydra3::v71::kernels {
@@ -395,7 +396,8 @@ bool try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(
     if (!ok) {
         return false;
     }
-    const int b_ctas = std::min(cfg.batch, 85);
+    const int max_wave_ctas = std::max(1, detail::query_cur_sm_count() * 6);
+    const int b_ctas = std::min(cfg.batch, std::max(1, max_wave_ctas / cfg.heads));
     const dim3 grid(static_cast<unsigned int>(b_ctas), static_cast<unsigned int>(cfg.heads), 1U);
     if (cfg.compute_health && v.g1_head_stats != nullptr) {
         v71_attn_g1_fused_qk_fwd_tf32_h100_kernel<true>

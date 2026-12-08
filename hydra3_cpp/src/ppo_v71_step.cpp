@@ -323,6 +323,12 @@ void V71PpoStepRunner::Impl::run_epochs(
         int ep_st = 0;
         const auto mbu = static_cast<u32>(o.minibatch);
         for (u32 pos = 0U; pos < nd32; pos += mbu) {
+            if (acc == 0 && o.drop_small_tail && ep_st > 0) {
+                const u32 rem_mbs = (nd32 - pos + mbu - 1U) / mbu;
+                if (std::cmp_less(rem_mbs, min_tail)) {
+                    break;
+                }
+            }
             const auto b = static_cast<int>(std::min(mbu, nd32 - pos));
             last_b = b;
             sz suma = 0U;

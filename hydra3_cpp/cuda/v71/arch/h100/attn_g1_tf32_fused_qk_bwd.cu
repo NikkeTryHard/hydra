@@ -7,6 +7,7 @@
 
 #include "hydra3/v71/arch/h100_tf32.cuh"
 #include "v71/arch/h100/detail/attn_g1_tf32_common.cuh"
+#include "v71/arch/h100/detail/h100_env.cuh"
 #include "v71/arch/h100/detail/h100_vec_helpers.cuh"
 
 namespace hydra3::v71::kernels {
@@ -665,7 +666,10 @@ bool try_launch_v71_attn_g1_fused_qk_bwd_tf32_h100(
     if (!ok) {
         return false;
     }
-    const int b_ctas = std::min(cfg.batch, 85);
+    // Launch exactly 1 full resident wave (5 CTAs/SM -> 570 CTAs on 114-SM H100 PCIe ->
+    // 71 * 8 = 568 CTAs) so persistent bwd never spills into a 19%-occupied 2nd wave!
+    const int max_wave_ctas = std::max(1, detail::query_cur_bwd_sm_count() * 5);
+    const int b_ctas = std::min(cfg.batch, std::max(1, max_wave_ctas / cfg.heads));
     const dim3 grid(static_cast<unsigned int>(b_ctas), static_cast<unsigned int>(cfg.heads), 1U);
     if (v.q_rstd != nullptr && v.k_rstd != nullptr) {
         v71_attn_g1_fused_qk_bwd_tf32_h100_kernel<true>

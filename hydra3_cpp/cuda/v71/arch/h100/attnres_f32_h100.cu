@@ -19,16 +19,56 @@ __device__ __forceinline__ void cp_async_f32_slice_h100(
     float4* smem_warp_buf,
     const float* row_f32,
     int lane,
-    int w4
+    int w4,
+    bool evict_first
 ) {
     const auto* p = reinterpret_cast<const float4*>(row_f32);
+    if (evict_first) {
+        const std::uint64_t pol = h100_ptx::make_evict_first_policy();
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int i4 = lane + k * 32;
-        const bool ok = (i4 < w4);
-        h100_ptx::cp_async_cg_16_l2_256b<false>(smem_warp_buf + i4, ok ? (p + i4) : p, ok);
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            const bool ok = (i4 < w4);
+            h100_ptx::cp_async_cg_16_l2_256b<true>(smem_warp_buf + i4, ok ? (p + i4) : p, ok, pol);
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i4 = lane + k * 32;
+            const bool ok = (i4 < w4);
+            h100_ptx::cp_async_cg_16_l2_256b<false>(smem_warp_buf + i4, ok ? (p + i4) : p, ok);
+        }
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void st_f32_cs_f4(float4* ptr, float4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" ::"l"(ptr),
+                 "f"(v.x),
+                 "f"(v.y),
+                 "f"(v.z),
+                 "f"(v.w)
+                 : "memory");
+#else
+    *ptr = v;
+#endif
+}
+
+[[nodiscard]] int select_h100_l2_pin_f32_slices(int rows, int width) noexcept {
+    const std::size_t l2_bytes = hydra3::query_device_profile().l2_bytes;
+    const std::size_t slice_bytes = static_cast<std::size_t>(static_cast<std::uint32_t>(rows)) *
+        static_cast<std::size_t>(static_cast<std::uint32_t>(width)) * sizeof(float);
+    if (slice_bytes == 0U || l2_bytes == 0U) {
+        return 1;
+    }
+    const std::size_t budget = (l2_bytes * 85U) / 100U;
+    if (slice_bytes > budget) {
+        return 0;
+    }
+    return static_cast<int>(
+        std::clamp<std::size_t>(budget / slice_bytes, 1U, static_cast<std::size_t>(kMaxSources))
+    );
 }
 
 __device__ __forceinline__ float4 ld_f32_cg_l2_256b(const float4* ptr) {
@@ -50,7 +90,8 @@ __device__ __forceinline__ float4 ld_f32_cg_l2_256b(const float4* ptr) {
 template <bool kAlphaSrcMajor>
 __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_f32_h100_kernel(
     SublayerAttnResConfig cfg,
-    AttnResRmsNormF32H100Views v
+    AttnResRmsNormF32H100Views v,
+    int l2_pin
 ) {
     alignas(16) __shared__ float4 s_v[2][4][128];
     alignas(16) __shared__ float4 s_q4[4][32];
@@ -86,10 +127,22 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_f32_h100_kerne
         float m_run = -INFINITY;
         float l_run = 1.0F;
 
-        cp_async_f32_slice_h100(s_v[0][warp], v.v_bank + bank_off(0, row, r, w), lane, w4);
+        cp_async_f32_slice_h100(
+            s_v[0][warp],
+            v.v_bank + bank_off(0, row, r, w),
+            lane,
+            w4,
+            0 >= l2_pin
+        );
         {
             if (1 < cfg.num_sources) {
-                cp_async_f32_slice_h100(s_v[1][warp], v.v_bank + bank_off(1, row, r, w), lane, w4);
+                cp_async_f32_slice_h100(
+                    s_v[1][warp],
+                    v.v_bank + bank_off(1, row, r, w),
+                    lane,
+                    w4,
+                    1 >= l2_pin
+                );
                 asm volatile("cp.async.wait_group 1;\n" ::: "memory");
             } else {
                 asm volatile("cp.async.wait_group 0;\n" ::: "memory");
@@ -122,7 +175,8 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_f32_h100_kerne
                     s_v[cur ^ 1][warp],
                     v.v_bank + bank_off(src + 1, row, r, w),
                     lane,
-                    w4
+                    w4,
+                    (src + 1) >= l2_pin
                 );
                 asm volatile("cp.async.wait_group 1;\n" ::: "memory");
             } else {
@@ -176,7 +230,7 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_rmsnorm_fwd_f32_h100_kerne
             a[k] = f4_scale(a[k], inv_l);
             sq_x += dot4_f32(a[k], a[k]);
             if (x4_out != nullptr && i4 < w4) {
-                x4_out[i4] = a[k];
+                st_f32_cs_f4(x4_out + i4, a[k]);
             }
         }
         const float ln_rs = rsqrtf(warp_sum_f32(sq_x) * inv_w + cfg.rms_eps);
@@ -221,7 +275,8 @@ template <bool kAlphaSrcMajor>
 __global__ __launch_bounds__(128, 6) void v71_attnres_pull_postnorm_bwd_f32_h100_kernel(
     SublayerAttnResConfig cfg,
     AttnResPullPostNormF32H100Views v,
-    int total_q
+    int total_q,
+    int l2_pin
 ) {
     alignas(16) __shared__ float4 s_dy[2][4][128];
     alignas(16) __shared__ float4 s_dg[4][4][32];
@@ -246,6 +301,7 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_pull_postnorm_bwd_f32_h100
     const int src_k = v.src_index;
     const int q0 = (src_k > 0) ? src_k : 1;
     const int ndq = max(0, total_q - q0);
+    const int pin_lo = total_q - l2_pin;
     const int row_stride = static_cast<int>(gridDim.x) * 4;
 
     for (int row = static_cast<int>(blockIdx.x) * 4 + warp; row < r; row += row_stride) {
@@ -254,7 +310,8 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_pull_postnorm_bwd_f32_h100
                 s_dy[0][warp],
                 v.dy_sub_bank + bank_off(q0, row, r, w),
                 lane,
-                w4
+                w4,
+                q0 < pin_lo
             );
         }
 
@@ -308,7 +365,8 @@ __global__ __launch_bounds__(128, 6) void v71_attnres_pull_postnorm_bwd_f32_h100
                         s_dy[cur ^ 1][warp],
                         v.dy_sub_bank + bank_off(q0 + dq + 1, row, r, w),
                         lane,
-                        w4
+                        w4,
+                        (q0 + dq + 1) < pin_lo
                     );
                     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
                 } else {
@@ -521,10 +579,11 @@ bool try_launch_v71_attnres_rmsnorm_fwd_f32_h100(
     // 114-SM PCIe); launching sm * 6 avoids the 1.33-wave tail cliff of sm * 8.
     const auto gx =
         static_cast<unsigned int>(std::min(rb, std::max(192, detail::query_cur_sm_count() * 6)));
+    const int l2_pin = select_h100_l2_pin_f32_slices(cfg.rows, cfg.width);
     if (v.alpha_src_major) {
-        v71_attnres_rmsnorm_fwd_f32_h100_kernel<true><<<gx, 128U, 0U, stream>>>(cfg, v);
+        v71_attnres_rmsnorm_fwd_f32_h100_kernel<true><<<gx, 128U, 0U, stream>>>(cfg, v, l2_pin);
     } else {
-        v71_attnres_rmsnorm_fwd_f32_h100_kernel<false><<<gx, 128U, 0U, stream>>>(cfg, v);
+        v71_attnres_rmsnorm_fwd_f32_h100_kernel<false><<<gx, 128U, 0U, stream>>>(cfg, v, l2_pin);
     }
     return true;
 }
@@ -551,12 +610,13 @@ bool try_launch_v71_attnres_pull_postnorm_bwd_f32_h100(
     const auto gx = static_cast<unsigned int>(
         std::min(rb, std::max(192, detail::query_cur_bwd_sm_count() * 6))
     );
+    const int l2_pin = select_h100_l2_pin_f32_slices(cfg.rows, cfg.width);
     if (v.alpha_src_major) {
         v71_attnres_pull_postnorm_bwd_f32_h100_kernel<true>
-            <<<gx, 128U, 0U, stream>>>(cfg, v, total_q);
+            <<<gx, 128U, 0U, stream>>>(cfg, v, total_q, l2_pin);
     } else {
         v71_attnres_pull_postnorm_bwd_f32_h100_kernel<false>
-            <<<gx, 128U, 0U, stream>>>(cfg, v, total_q);
+            <<<gx, 128U, 0U, stream>>>(cfg, v, total_q, l2_pin);
     }
     return true;
 }

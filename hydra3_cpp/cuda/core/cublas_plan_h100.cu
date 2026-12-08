@@ -61,11 +61,32 @@ H100DetPlanCache& h100_det_plan_cache() {
     return dt == GemmDtype::TF32 || dt == GemmDtype::BF16 || dt == GemmDtype::BF16_OUT_FP32;
 }
 
+[[nodiscard]] bool is_h100_det_rl_hot_batch_dim(int dim) noexcept {
+    // Only run expensive timed Hopper autotuning on canonical steady-state RL batch sizes
+    // (B in {128, 168, 192, 256, 512, 768, 1024} x T=39 tokens) so random per-generation
+    // tail microbatches (e.g. b_tail = n_dec % 512) never trigger mid-run autotune stalls.
+    switch (dim) {
+        case 128 * 39:
+        case 168 * 39:
+        case 192 * 39:
+        case 256 * 39:
+        case 512 * 39:
+        case 768 * 39:
+        case 1024 * 39:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] bool is_h100_det_autotune_shape(const GemmKey& key) noexcept {
     const std::uint64_t m = static_cast<std::uint64_t>(std::max(key.m, 0));
     const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
     const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
-    return (m * n * k) >= 4000000000ULL;
+    if ((m * n * k) < 4000000000ULL) {
+        return false;
+    }
+    return is_h100_det_rl_hot_batch_dim(key.m) || is_h100_det_rl_hot_batch_dim(key.k);
 }
 
 [[nodiscard]] bool lookup_h100_det_plan(
@@ -463,10 +484,12 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
         return true;
     }
     // In deterministic Stage-2 RL (allow_inplace == false), restrict timed tall-K dW autotuning
-    // to large encoder K >= 8192 so small scorer candidate buckets (K ~ 4096..6144) avoid
-    // mid-generation cudaEventSynchronize stalls while Stage-1A BC (allow_inplace == true) is
-    // 100% untouched.
-    const bool eff_tall_k_dw = h100_det_rl ? (tall_k_dw && (in.key->k >= 8192)) : tall_k_dw;
+    // to canonical steady-state encoder K >= 8192 (e.g. B=256/512/1024 x 39) so small scorer
+    // buckets and one-off tail microbatches (b_tail = n_dec % 512) avoid mid-gen stalls while
+    // Stage-1A BC (allow_inplace == true) is 100% untouched.
+    const bool eff_tall_k_dw = h100_det_rl
+        ? (tall_k_dw && (in.key->k >= 8192) && is_h100_det_rl_hot_batch_dim(in.key->k))
+        : tall_k_dw;
     const bool h100_det_timed =
         h100_det_rl && !in.fast_probe && (eff_tall_k_dw || is_h100_det_autotune_shape(*in.key));
     if (in.fast_probe || (!in.allow_inplace && !eff_tall_k_dw && !h100_det_timed)) {
@@ -534,7 +557,9 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     const bool tall_k_dw = is_tall_k_dw(*probe_in.key, prof);
     const bool h100_det_rl =
         prof.is_h100 && !probe_in.allow_inplace && is_h100_det_rl_dtype(probe_in.key->dtype);
-    const bool eff_tall_k_dw = h100_det_rl ? (tall_k_dw && (probe_in.key->k >= 8192)) : tall_k_dw;
+    const bool eff_tall_k_dw = h100_det_rl
+        ? (tall_k_dw && (probe_in.key->k >= 8192) && is_h100_det_rl_hot_batch_dim(probe_in.key->k))
+        : tall_k_dw;
     const bool h100_det_large =
         h100_det_rl && !probe_in.fast_probe && is_h100_det_autotune_shape(*probe_in.key);
     if (!prof.is_h100 || probe_in.fast_probe || (!eff_tall_k_dw && !h100_det_large)) {
