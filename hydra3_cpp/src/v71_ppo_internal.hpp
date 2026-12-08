@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -109,6 +110,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct V71PpoAdvRankStats {
+    std::vector<V71KyokuTransition> grp_transitions;
+    std::array<float, 16> crn_stats{};
+    std::array<std::array<double, 5>, 6> critic_diag_acc{};
+    bool has_crn_stats = false;
+};
+
 // GRP kyoku extraction, CRN LOO shrinkage, critic diagnostics, G1 probe, and eval JSON
 // (v71_ppo_grp.cpp).
 [[nodiscard]] bool run_ppo_adv_and_critic_diag(
@@ -121,6 +129,30 @@ private:
     std::vector<float>& h_f,
     V71PpoGenMetrics& out
 );
+
+// Thread-safe read-only rank-local variant for multi-GPU DDP: reads `ctx.grp` and `crn_ema_ro`
+// without mutating them, returning additive transitions, CRN sufficient stats, and critic diag.
+[[nodiscard]] bool run_ppo_adv_and_critic_diag_rank(
+    const V71PpoGrpContext& ctx,
+    std::size_t num_decs,
+    std::uint64_t done_gen,
+    const V71RlPhaseValues& ph,
+    const V71CrnEmaState* crn_ema_ro,
+    std::vector<std::uint8_t>& h_u8,
+    std::vector<float>& h_f,
+    V71PpoAdvRankStats& stats_out
+);
+
+void finalize_ppo_adv_ddp_stats(
+    V71GrpMarkovTable& grp,
+    std::uint64_t done_gen,
+    int grp_refresh_every,
+    V71CrnEmaState* crn_ema,
+    std::span<const V71PpoAdvRankStats> rank_stats,
+    V71PpoGenMetrics& out
+);
+
+[[nodiscard]] int cmd_ppo_v71_ddp(const V71PpoOptions& opt);
 
 void probe_v71_g1_heads(
     const V71PolicyParams& actor,

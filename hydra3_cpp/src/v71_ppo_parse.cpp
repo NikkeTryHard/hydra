@@ -65,7 +65,8 @@ constexpr std::array<PathOptSpec, 11U> kPathOpts{{
     {"--val-bc-manifest", &O::val_bc_manifest, "val_bc_manifest"},
 }};
 
-constexpr std::array<IntOptSpec, 20U> kIntOpts{{
+constexpr std::array<IntOptSpec, 21U> kIntOpts{{
+    {"--gpus", &O::num_gpus, "num_gpus"},
     {"--games", &O::games, "games"},
     {"--generations", &O::generations, "generations"},
     {"--epochs", &O::epochs, "epochs"},

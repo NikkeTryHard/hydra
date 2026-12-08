@@ -227,6 +227,18 @@ struct V71CriticTrainDiag {
     double last_grad_norm = 0.0;
 };
 
+struct V71CriticDdpHook {
+    int world_size = 1;
+    int rank = 0;
+    std::size_t global_total_samples = 0U;
+    int forced_steps = -1;
+    int forced_pb = -1;
+    void* ctx = nullptr;
+    void (*allreduce_grads)(void* ctx, float* grad_base, std::size_t numel, cudaStream_t stream) =
+        nullptr;
+    bool (*any_nonfinite)(void* ctx, bool local_nf) = nullptr;
+};
+
 enum class V71CriticFifoMode : std::uint8_t {
     Auto = 0U,
     Cpu = 1U,
@@ -271,7 +283,8 @@ public:
         V71OptimState& priv_opt,
         V71PolicyTrainer& trainer,
         V71TrainWorkspace& shared_tws,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const V71CriticDdpHook* ddp_hook = nullptr
     );
 
 private:

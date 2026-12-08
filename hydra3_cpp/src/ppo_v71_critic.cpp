@@ -414,6 +414,7 @@ struct CriticStepGraphKey {
     int prec = 0;
     bool det = false;
     bool uhl = false;
+    bool ddp_no_scale = false;
     u32 w_hl21_bits = 0U;
     u32 lambda_sp_bits = 0U;
     sz num_slices = 0U;
@@ -422,6 +423,54 @@ struct CriticStepGraphKey {
 
     [[nodiscard]] bool operator==(const CriticStepGraphKey&) const noexcept = default;
 };
+
+[[nodiscard]] CriticStepGraphKey make_critic_step_graph_key(
+    int pb,
+    int ga,
+    int hlb,
+    const PP& priv_params,
+    const OS& priv_opt,
+    const V71TrainWorkspace& shared_tws,
+    const CriticGpuStage& g,
+    const kernels::V71CriticFifoSliceTable& slice_tbl,
+    sz num_slices,
+    const V71RlPhaseValues& ph,
+    bool det,
+    bool uhl,
+    bool is_ddp,
+    cudaStream_t stream
+) noexcept {
+    CriticStepGraphKey gkey{};
+    gkey.pb = pb;
+    gkey.ga = ga;
+    gkey.hlb = hlb;
+    gkey.prec = static_cast<int>(priv_params.precision());
+    gkey.det = det;
+    gkey.uhl = uhl;
+    gkey.ddp_no_scale = is_ddp;
+    gkey.w_hl21_bits = std::bit_cast<u32>(ph.w_hl21);
+    gkey.lambda_sp_bits = std::bit_cast<u32>(ph.lambda_sp);
+    gkey.num_slices = num_slices;
+    for (sz k = 0U; k < num_slices; ++k) {
+        gkey.slice_ptrs[k * 6U + 0U] = slice_tbl.packed_tok[k];
+        gkey.slice_ptrs[k * 6U + 1U] = slice_tbl.priv_f32[k];
+        gkey.slice_ptrs[k * 6U + 2U] = slice_tbl.ret_v4[k];
+        gkey.slice_ptrs[k * 6U + 3U] = slice_tbl.kyoku_start_p4[k];
+        gkey.slice_ptrs[k * 6U + 4U] = slice_tbl.score_delta[k];
+        gkey.slice_ptrs[k * 6U + 5U] = slice_tbl.weight[k];
+    }
+    gkey.ptrs = {
+        priv_params.f32_base(),
+        priv_params.bf16_base(),
+        priv_opt.grad_base(),
+        &shared_tws,
+        g.sample_keys,
+        g.f[0],
+        g.f[10],
+        stream,
+    };
+    return gkey;
+}
 
 }  // namespace
 
@@ -645,7 +694,8 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
     OS& priv_opt,
     V71PolicyTrainer& trainer,
     V71TrainWorkspace& shared_tws,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const V71CriticDdpHook* ddp_hook
 ) {
     V71CriticTrainDiag diag{};
     const sz tot = total_samples();
@@ -654,16 +704,34 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         opt.critic_steps_per_gen <= 0) {
         return diag;
     }
+    const bool is_ddp = (ddp_hook != nullptr) && (ddp_hook->world_size > 1);
+    const int world = is_ddp ? ddp_hook->world_size : 1;
+    const sz tot_eff =
+        (is_ddp && ddp_hook->global_total_samples > 0U) ? ddp_hook->global_total_samples : tot;
     const int pref = (shared_tws.max_batch >= 512 && opt.minibatch >= 512) ? 512 : 256;
     const int cap = std::min({std::max(1, opt.minibatch), shared_tws.max_batch, pref});
-    const auto pb = static_cast<int>(std::min<sz>(static_cast<sz>(cap), tot));
+    int pb = static_cast<int>(std::min<sz>(static_cast<sz>(cap), tot));
+    if (is_ddp && ddp_hook->forced_pb > 0) {
+        pb = std::min(pb, ddp_hook->forced_pb);
+    }
     const auto pbu = static_cast<sz>(pb);
-    const int ga = (tot < 4096U) ? 1 : std::max(1, 4096 / pb);
-    const int tst = std::max(1, static_cast<int>((tot + pbu - 1U) / pbu));
-    const int steps =
-        (tot < 4096U) ? std::min(opt.critic_steps_per_gen, tst) : opt.critic_steps_per_gen;
+    const int ga = (tot_eff < 4096U) ? 1 : std::max(1, 4096 / (world * pb));
+    const int tst = std::max(
+        1,
+        static_cast<int>(
+            (tot_eff + pbu * static_cast<sz>(world) - 1U) / (pbu * static_cast<sz>(world))
+        )
+    );
+    int steps =
+        (tot_eff < 4096U) ? std::min(opt.critic_steps_per_gen, tst) : opt.critic_steps_per_gen;
+    if (is_ddp && ddp_hook->forced_steps >= 0) {
+        steps = ddp_hook->forced_steps;
+    }
     bool det = false;
-    const V71OptimConfig oc = critic_opt_cfg(opt, done_gen, total_gens, gen_seed, ga, det);
+    V71OptimConfig oc = critic_opt_cfg(opt, done_gen, total_gens, gen_seed, ga, det);
+    if (is_ddp) {
+        oc.grad_scale = 1.0F / static_cast<float>(world * ga);
+    }
     const int hlb = priv_params.config().hl_gauss_bins;
     const bool uhl = (ph.w_hl21 > 0.0F && shared_tws.value_hl != nullptr && hlb > 0);
     const double hl_sc = uhl ? (static_cast<double>(pb) / double{ph.w_hl21}) : 0.0;
@@ -685,7 +753,9 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
             slice_tbl.weight[k] = sl.wt;
         }
     }
-    std::mt19937_64 rng(derive_seed(gen_seed, "v71/critic/replay", done_gen));
+    const u64 sample_salt =
+        is_ddp ? (done_gen ^ (static_cast<u64>(ddp_hook->rank) << 32U)) : done_gen;
+    std::mt19937_64 rng(derive_seed(gen_seed, "v71/critic/replay", sample_salt));
     StreamSyncGuard gen_sync(stream);
     std::array<double, 3> sums{};
     kernels::V71MbGatherViews gbv{};
@@ -700,36 +770,23 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
     const sz nel = priv_params.total_numel();
     const bool use_h100_graph =
         use_gpu && query_device_profile().is_h100 && ppo_detail::h100_ppo_graphs_enabled(stream);
-    CriticStepGraphKey gkey{};
-    if (use_h100_graph) {
-        gkey.pb = pb;
-        gkey.ga = ga;
-        gkey.hlb = hlb;
-        gkey.prec = static_cast<int>(priv_params.precision());
-        gkey.det = det;
-        gkey.uhl = uhl;
-        gkey.w_hl21_bits = std::bit_cast<u32>(ph.w_hl21);
-        gkey.lambda_sp_bits = std::bit_cast<u32>(ph.lambda_sp);
-        gkey.num_slices = gpu_state_->order.size();
-        for (sz k = 0U; k < gpu_state_->order.size(); ++k) {
-            gkey.slice_ptrs[k * 6U + 0U] = slice_tbl.packed_tok[k];
-            gkey.slice_ptrs[k * 6U + 1U] = slice_tbl.priv_f32[k];
-            gkey.slice_ptrs[k * 6U + 2U] = slice_tbl.ret_v4[k];
-            gkey.slice_ptrs[k * 6U + 3U] = slice_tbl.kyoku_start_p4[k];
-            gkey.slice_ptrs[k * 6U + 4U] = slice_tbl.score_delta[k];
-            gkey.slice_ptrs[k * 6U + 5U] = slice_tbl.weight[k];
-        }
-        gkey.ptrs = {
-            priv_params.f32_base(),
-            priv_params.bf16_base(),
-            priv_opt.grad_base(),
-            &shared_tws,
-            g.sample_keys,
-            g.f[0],
-            g.f[10],
-            stream,
-        };
-    }
+    const CriticStepGraphKey gkey = use_h100_graph ? make_critic_step_graph_key(
+                                                         pb,
+                                                         ga,
+                                                         hlb,
+                                                         priv_params,
+                                                         priv_opt,
+                                                         shared_tws,
+                                                         g,
+                                                         slice_tbl,
+                                                         gpu_state_->order.size(),
+                                                         ph,
+                                                         det,
+                                                         uhl,
+                                                         is_ddp,
+                                                         stream
+                                                     )
+                                                   : CriticStepGraphKey{};
     auto run_accum_step = [&] {
         cuda_check(cudaMemsetAsync(g.f[10], 0, met_floats * 4U, stream), "critic zero met stage");
         for (int a = 0; a < ga; ++a) {
@@ -777,7 +834,7 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
                 tuple{g.f[6], uhl ? g.f[7] : nullptr, det, a == 0};
             trainer.backward(priv_params, shared_tws, priv_opt, fi, bg, stream);
         }
-        if (ga > 1) {
+        if (!is_ddp && ga > 1) {
             const float inv = 1.0F / static_cast<float>(ga);
             detail::v71_bc_scale_f32_inplace(priv_opt.grad_base(), nel, inv, stream);
         }
@@ -801,6 +858,9 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         } else {
             run_accum_step();
         }
+        if (is_ddp && ddp_hook->allreduce_grads != nullptr) {
+            ddp_hook->allreduce_grads(ddp_hook->ctx, priv_opt.grad_base(), nel, stream);
+        }
         const u32 prev = priv_opt.step();
         trainer.optimizer_step(priv_params, priv_opt, oc, nullptr, stream);
         StreamSyncGuard step_sync(stream);
@@ -811,7 +871,11 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         step_sync.disarm();
         const float gnsq = g.h_met_pin.ptr[met_floats];
         const u32 nf = g.h_nf_pin.ptr[0];
-        if (nf != 0U || !std::isfinite(gnsq)) {
+        bool is_nf = (nf != 0U || !std::isfinite(gnsq));
+        if (is_ddp && ddp_hook->any_nonfinite != nullptr) {
+            is_nf = ddp_hook->any_nonfinite(ddp_hook->ctx, is_nf);
+        }
+        if (is_nf) {
             priv_opt.set_step(prev);
             priv_opt.zero_grad(stream);
             ++diag.nonfinite_skips;

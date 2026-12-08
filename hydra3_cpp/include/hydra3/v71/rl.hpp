@@ -726,4 +726,22 @@ struct V71PpoOptions {
 [[nodiscard]] int cmd_ppo_v71(const std::vector<std::string>& args);
 [[nodiscard]] int cmd_eval_v71(const std::vector<std::string>& args);
 
+struct V71PpoDdpTestSummary {
+    std::uint64_t decisions = 0U;
+    std::uint64_t updates = 0U;
+    std::uint64_t critic_steps = 0U;
+    float max_actor_weight_diff = 0.0F;
+    float max_ema_weight_diff = 0.0F;
+    float max_priv_weight_diff = 0.0F;
+    float max_priv_ema_weight_diff = 0.0F;
+};
+
+[[nodiscard]] V71PpoDdpTestSummary run_v71_ppo_ddp_test_generation(
+    const V71PpoOptions& opt,
+    const mahcu::Tables& tables,
+    const V71ModelConfig& cfg,
+    int world_size,
+    bool use_host_only_comm = true
+);
+
 }  // namespace hydra3::v71

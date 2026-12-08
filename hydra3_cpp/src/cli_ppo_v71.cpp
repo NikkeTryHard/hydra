@@ -335,6 +335,9 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
             "--chord-coef > 0 is not yet implemented in v7.1 PPO (would be a silent no-op)"
         );
     }
+    if (o.num_gpus > 1) {
+        return ppo_detail::cmd_ppo_v71_ddp(o);
+    }
     const mahcu::TableSet tb = cli::load_mahcu_tables(o.tables_dir);
     cudaStream_t raw_s = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&raw_s, cudaStreamNonBlocking), "ppo stream");

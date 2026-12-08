@@ -72,7 +72,8 @@ void cp_ppo(void* dst, const void* src, std::size_t bytes, cudaMemcpyKind k, cud
     const std::uint8_t* h_meta_u8,
     const std::uint16_t* h_slot,
     const std::uint8_t* h_ranks4,
-    const int* h_scores4
+    const int* h_scores4,
+    std::vector<V71KyokuTransition>* deferred_tr = nullptr
 ) {
     V71PpoGrpScratch& sc = *ctx.scratch;
     V71SemiMdpArchive& arch = *ctx.arch;
@@ -185,11 +186,15 @@ void cp_ppo(void* dst, const void* src, std::size_t bytes, cudaMemcpyKind k, cud
     }
 
     if (!tr.empty()) {
-        ctx.grp->record_transitions(tr);
-        const int rf = ctx.opt->grp_refresh_every;
-        if (!ctx.grp->has_offline_model() ||
-            (rf > 0 && ((done_gen + 1U) % static_cast<std::uint64_t>(rf) == 0U))) {
-            ctx.grp->refresh_online_table();
+        if (deferred_tr != nullptr) {
+            *deferred_tr = std::move(tr);
+        } else {
+            ctx.grp->record_transitions(tr);
+            const int rf = ctx.opt->grp_refresh_every;
+            if (!ctx.grp->has_offline_model() ||
+                (rf > 0 && ((done_gen + 1U) % static_cast<std::uint64_t>(rf) == 0U))) {
+                ctx.grp->refresh_online_table();
+            }
         }
     }
 
@@ -288,22 +293,22 @@ void fill_opp_crn_residuals(
     cp_ppo(a.crn_kyoku_z + off, hz.data(), cnt * 4U, kH2D, ctx.stream);
 }
 
-void compute_critic_diag(
+[[nodiscard]] std::array<std::array<double, 5>, 6> accumulate_critic_diag(
     const float* ov,
     const std::uint8_t* u8p,
     int n,
     float lam,
-    V71PpoGenMetrics& out
+    float lam_lg
 ) noexcept {
     const auto nd = static_cast<std::size_t>(n);
     std::array<std::array<double, 5>, 6> a{};
-    const float lam_lg = (out.lambda_lg > 0.0) ? static_cast<float>(out.lambda_lg) : lam;
+    const float eff_lg = (lam_lg > 0.0F) ? lam_lg : lam;
     for (std::size_t d = 0U; d < nd; ++d) {
         if (const auto wt = double{ov[nd * 8U + d]}; wt > 0.0) {
             const float* po = ov + d * 4U;
             const float* pr = ov + (nd + d) * 4U;
             const bool is_lg = (u8p[nd * 2U + d] & kStepFlagIsLeague) != 0U;
-            const float ld = is_lg ? lam_lg : lam;
+            const float ld = is_lg ? eff_lg : lam;
             const double t = double{GM::centered_utility({pr[0], pr[1], pr[2], pr[3]}, ld)};
             const double e = double{GM::centered_utility({po[0], po[1], po[2], po[3]}, ld)} - t;
             const std::array<double, 5> dv{wt, wt * t, wt * t * t, wt * e, wt * e * e};
@@ -316,6 +321,13 @@ void compute_critic_diag(
             }
         }
     }
+    return a;
+}
+
+void apply_critic_diag_acc(
+    const std::array<std::array<double, 5>, 6>& a,
+    V71PpoGenMetrics& out
+) noexcept {
     const auto calc_ev = [](const std::array<double, 5>& row) noexcept {
         const double w = row[0];
         if (w <= 1.0e-9) {
@@ -335,17 +347,15 @@ void compute_critic_diag(
     out.lg_critic_bias = calc_bias(a[4]);
 }
 
-}  // namespace
-
-bool run_ppo_adv_and_critic_diag(
+[[nodiscard]] bool run_ppo_adv_core(
     const V71PpoGrpContext& ctx,
     std::size_t num_decs,
     std::uint64_t done_gen,
     const V71RlPhaseValues& ph,
-    V71CrnEmaState* crn_ema,
+    const V71CrnEmaState* crn_ema_ro,
     std::vector<std::uint8_t>& h_u8,
     std::vector<float>& h_f,
-    V71PpoGenMetrics& out
+    V71PpoAdvRankStats* deferred_stats
 ) {
     const std::size_t nd = num_decs;
     const V71PpoOptions& o = *ctx.opt;
@@ -373,18 +383,18 @@ bool run_ppo_adv_and_critic_diag(
         h_u8.data(),
         h_sl.data(),
         h_rk4.data(),
-        h_sc4.data()
+        h_sc4.data(),
+        (deferred_stats != nullptr) ? &deferred_stats->grp_transitions : nullptr
     );
-    out.grp_samples = ctx.grp->online_sample_count();
     const auto ni = static_cast<int>(nd);
     const float gb = hg ? o.grp_blend : 0.0F;
     kernels::V71RlAdvConfig ac{ng, ni, o.crn_group, o.gamma, o.gae_lambda, ph.lambda_sp, gb};
     ac.ppo_lambda_lg = ph.lambda_lg;
-    if (crn_ema != nullptr) {
+    if (crn_ema_ro != nullptr) {
         tie(ac.crn_use_ema_beta, ac.crn_beta_sp, ac.crn_beta_lg) =
-            tuple{true, crn_ema->sp.beta_weights(), crn_ema->lg.beta_weights()};
-        ac.crn_mu_sp = static_cast<float>(crn_ema->sp.mu_ema);
-        ac.crn_mu_lg = static_cast<float>(crn_ema->lg.mu_ema);
+            tuple{true, crn_ema_ro->sp.beta_weights(), crn_ema_ro->lg.beta_weights()};
+        ac.crn_mu_sp = static_cast<float>(crn_ema_ro->sp.mu_ema);
+        ac.crn_mu_lg = static_cast<float>(crn_ema_ro->lg.mu_ema);
     }
     kernels::V71RlAdvViews av{};
     tie(av.traj_head, av.prev_dec, av.legal_count, av.round_id, av.step_flags, av.slot, av.seat) =
@@ -403,18 +413,12 @@ bool run_ppo_adv_and_critic_diag(
     const bool r_ov = hg && (a.old_value4_logits != nullptr);
     std::vector<float> h_ovl(r_ov ? (nd * 4U) : 0U);
     std::array<float, 16> h_crn{};
-    const bool u_crn = (crn_ema != nullptr) && (a.d_crn_stats != nullptr);
+    const bool u_crn = (crn_ema_ro != nullptr) && (a.d_crn_stats != nullptr);
     cp_ppo(h_ovl.data(), a.old_value4_logits, r_ov ? nd * 16U : 0U, kD2H, ctx.stream);
     cp_ppo(h_f.data() + nd * 4U, a.ret_v4, nd * 16U, kD2H, ctx.stream);
     cp_ppo(h_f.data() + nd * 8U, a.critic_weight, nd * 4U, kD2H, ctx.stream);
     cp_ppo(h_crn.data(), a.d_crn_stats, u_crn ? sizeof(h_crn) : 0U, kD2H, ctx.stream);
     cuda_check(cudaStreamSynchronize(ctx.stream), "ppo v71 adv sync");
-    if (u_crn) {
-        crn_ema->sp.update_from_stats(h_crn.data());
-        crn_ema->lg.update_from_stats(h_crn.data() + 8U);
-        out.crn_beta_sp = double{crn_ema->sp.beta_weights()[1]};
-        out.crn_beta_lg = double{crn_ema->lg.beta_weights()[1]};
-    }
     if (r_ov) {
         const float* qp4 = ctx.scratch->h_kyoku_start_p4.data();
         for (std::size_t d = 0U; d < nd; ++d) {
@@ -422,8 +426,105 @@ bool run_ppo_adv_and_critic_diag(
             std::copy_n(p4.begin(), 4U, h_f.data() + d * 4U);
         }
     }
-    compute_critic_diag(h_f.data(), h_u8.data(), ni, ph.lambda_sp, out);
+    if (deferred_stats != nullptr) {
+        deferred_stats->has_crn_stats = u_crn;
+        std::ranges::copy(h_crn, deferred_stats->crn_stats.begin());
+        deferred_stats->critic_diag_acc =
+            accumulate_critic_diag(h_f.data(), h_u8.data(), ni, ph.lambda_sp, ph.lambda_lg);
+    }
     return hg;
+}
+
+}  // namespace
+
+bool run_ppo_adv_and_critic_diag(
+    const V71PpoGrpContext& ctx,
+    std::size_t num_decs,
+    std::uint64_t done_gen,
+    const V71RlPhaseValues& ph,
+    V71CrnEmaState* crn_ema,
+    std::vector<std::uint8_t>& h_u8,
+    std::vector<float>& h_f,
+    V71PpoGenMetrics& out
+) {
+    V71PpoAdvRankStats stats{};
+    const bool hg = run_ppo_adv_core(ctx, num_decs, done_gen, ph, crn_ema, h_u8, h_f, &stats);
+    if (!stats.grp_transitions.empty()) {
+        ctx.grp->record_transitions(stats.grp_transitions);
+        const int rf = ctx.opt->grp_refresh_every;
+        if (!ctx.grp->has_offline_model() ||
+            (rf > 0 && ((done_gen + 1U) % static_cast<std::uint64_t>(rf) == 0U))) {
+            ctx.grp->refresh_online_table();
+        }
+    }
+    out.grp_samples = ctx.grp->online_sample_count();
+    if (stats.has_crn_stats && crn_ema != nullptr) {
+        crn_ema->sp.update_from_stats(stats.crn_stats.data());
+        crn_ema->lg.update_from_stats(stats.crn_stats.data() + 8U);
+        out.crn_beta_sp = double{crn_ema->sp.beta_weights()[1]};
+        out.crn_beta_lg = double{crn_ema->lg.beta_weights()[1]};
+    }
+    apply_critic_diag_acc(stats.critic_diag_acc, out);
+    return hg;
+}
+
+bool run_ppo_adv_and_critic_diag_rank(
+    const V71PpoGrpContext& ctx,
+    std::size_t num_decs,
+    std::uint64_t done_gen,
+    const V71RlPhaseValues& ph,
+    const V71CrnEmaState* crn_ema_ro,
+    std::vector<std::uint8_t>& h_u8,
+    std::vector<float>& h_f,
+    V71PpoAdvRankStats& stats_out
+) {
+    stats_out = V71PpoAdvRankStats{};
+    return run_ppo_adv_core(ctx, num_decs, done_gen, ph, crn_ema_ro, h_u8, h_f, &stats_out);
+}
+
+void finalize_ppo_adv_ddp_stats(
+    V71GrpMarkovTable& grp,
+    std::uint64_t done_gen,
+    int grp_refresh_every,
+    V71CrnEmaState* crn_ema,
+    std::span<const V71PpoAdvRankStats> rank_stats,
+    V71PpoGenMetrics& out
+) {
+    bool any_tr = false;
+    bool any_crn = false;
+    std::array<float, 16> crn_sum{};
+    std::array<std::array<double, 5>, 6> diag_sum{};
+    for (const auto& rs : rank_stats) {
+        if (!rs.grp_transitions.empty()) {
+            grp.record_transitions(rs.grp_transitions);
+            any_tr = true;
+        }
+        if (rs.has_crn_stats) {
+            any_crn = true;
+            for (std::size_t k = 0U; k < 16U; ++k) {
+                crn_sum[k] += rs.crn_stats[k];
+            }
+        }
+        for (std::size_t i = 0U; i < 6U; ++i) {
+            for (std::size_t k = 0U; k < 5U; ++k) {
+                diag_sum[i][k] += rs.critic_diag_acc[i][k];
+            }
+        }
+    }
+    if (any_tr &&
+        (!grp.has_offline_model() ||
+         (grp_refresh_every > 0 &&
+          ((done_gen + 1U) % static_cast<std::uint64_t>(grp_refresh_every) == 0U)))) {
+        grp.refresh_online_table();
+    }
+    out.grp_samples = grp.online_sample_count();
+    if (any_crn && crn_ema != nullptr) {
+        crn_ema->sp.update_from_stats(crn_sum.data());
+        crn_ema->lg.update_from_stats(crn_sum.data() + 8U);
+        out.crn_beta_sp = double{crn_ema->sp.beta_weights()[1]};
+        out.crn_beta_lg = double{crn_ema->lg.beta_weights()[1]};
+    }
+    apply_critic_diag_acc(diag_sum, out);
 }
 
 void probe_v71_g1_heads(

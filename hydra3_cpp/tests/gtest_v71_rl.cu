@@ -1330,4 +1330,40 @@ TEST(V71RlTest, V71EvalMultiGpuBitExactParity) {
     }
 }
 
+TEST(V71RlTest, V71PpoDdpTwoRankSyncParity) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+
+    for (const PrecisionMode prec : {PrecisionMode::Fp32, PrecisionMode::Bf16Sr}) {
+        V71PpoOptions opt{};
+        opt.precision = prec;
+        opt.seed = (prec == PrecisionMode::Fp32) ? 0xD101ULL : 0xD102ULL;
+        opt.games = 8;
+        opt.league_frac = 0.5F;
+        opt.crn_group = 2;
+        opt.league_sub_cohorts = 2;
+        opt.epochs = 1;
+        opt.minibatch = 32;
+        opt.grad_accum = 2;
+        opt.critic_warmup_gens = 0;
+        opt.enable_priv_critic = true;
+        opt.critic_steps_per_gen = 2;
+        opt.kl_bc_coef = 0.01F;
+        opt.kl_ema_coef = 0.02F;
+        opt.num_gpus = 2;
+
+        const V71PpoDdpTestSummary res =
+            run_v71_ppo_ddp_test_generation(opt, ts.view, cfg, 2, /*use_host_only_comm=*/true);
+        EXPECT_GT(res.decisions, 0U);
+        EXPECT_GT(res.updates, 0U);
+        EXPECT_GT(res.critic_steps, 0U);
+        EXPECT_LE(res.max_actor_weight_diff, 1.0e-6F);
+        EXPECT_LE(res.max_ema_weight_diff, 1.0e-6F);
+        EXPECT_LE(res.max_priv_weight_diff, 1.0e-6F);
+        EXPECT_LE(res.max_priv_ema_weight_diff, 1.0e-6F);
+    }
+}
+
 }  // namespace

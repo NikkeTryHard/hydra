@@ -235,6 +235,8 @@ function(hydra3_define_v71_rl_targets)
         src/v71_ppo_parse.cpp
         src/v71_ppo_grp.cpp
         src/ppo_v71_step.cpp
+        src/ppo_v71_ddp_worker.cpp
+        src/ppo_v71_ddp.cpp
         src/cli_ppo_v71.cpp
         src/ppo_exploiters.cpp
         src/ppo_exploiters_psro.cpp
