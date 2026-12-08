@@ -1397,7 +1397,7 @@ TEST(V71RlTest, PrivCriticSplitBackwardAllReduceParity) {
     const V71DdpStagePlan plan = make_v71_ddp_stage_plan(probe_params);
     ASSERT_EQ(plan.num_stages, 7);
 
-    constexpr std::size_t kWorld = 2U;
+    static constexpr std::size_t kWorld = 2U;
     constexpr u32 kN = 32U;
     Arch arch(kN, kN * 4U, 4);
     cudaStream_t setup_st = nullptr;
@@ -1639,6 +1639,7 @@ TEST(V71RlTest, PrivCriticSplitBackwardAllReduceParity) {
             for (std::size_t r = 0U; r < kWorld; ++r) {
                 ths.emplace_back([&, r] {
                     RankCtx rc{&sh, r};
+                    const auto split_fn = static_cast<void (*)(void*, bool)>(split_cb);
                     const V71CriticDdpHook hook{
                         static_cast<int>(kWorld),
                         static_cast<int>(r),
@@ -1652,7 +1653,7 @@ TEST(V71RlTest, PrivCriticSplitBackwardAllReduceParity) {
                         use_split ? &plan : nullptr,
                         use_split ? ev_stage[r].data() : nullptr,
                         use_split ? ev_ar_done[r] : nullptr,
-                        use_split ? split_cb : nullptr
+                        use_split ? split_fn : nullptr
                     };
                     diags[r] = fifo[r]->train_generation(
                         opt,
