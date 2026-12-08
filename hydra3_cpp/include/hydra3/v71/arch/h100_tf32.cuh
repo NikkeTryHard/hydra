@@ -51,6 +51,26 @@ struct AttnG1FusedQkTf32BwdViews {
     float* dk_gamma = nullptr;  // optional [W] (+=)
 };
 
+struct AttnG1FusedQkFp32FwdViews {
+    const float* qgkv = nullptr;  // [B*39, 4*W]
+    const float* q_gamma = nullptr;  // [W]
+    const float* k_gamma = nullptr;  // [W]
+    float* out_gated = nullptr;  // [B*39, W]
+    float* q_norm_out = nullptr;  // optional [B*39, W]
+    float* k_norm_out = nullptr;  // optional [B*39, W]
+    float* lse_out = nullptr;  // optional [B, H, 39]
+    float* attn_raw_out = nullptr;  // optional [B*39, W]
+    float* q_rstd_out = nullptr;  // optional [B*39, H]
+    float* k_rstd_out = nullptr;  // optional [B*39, H]
+    float* g1_head_stats = nullptr;  // optional [H, 4]
+};
+
+[[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_fp32_h100(
+    const AttnG1FusedQkTf32Config& cfg,
+    const AttnG1FusedQkFp32FwdViews& v,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(
     const AttnG1FusedQkTf32Config& cfg,
     const AttnG1FusedQkTf32FwdViews& v,

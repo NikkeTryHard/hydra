@@ -295,6 +295,8 @@ void V71PolicyRunner::forward(
     const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
     const bool is_h100 = dev_prof.is_h100;
     const bool h100_tf32 = is_h100 && (prec == PrecisionMode::Tf32);
+    const bool h100_fp32 = is_h100 && (prec == PrecisionMode::Fp32);
+    const bool h100_f32_ops = h100_tf32 || h100_fp32;
     const PrecisionMode head_prec =
         (g4_bf16 || h100_tf32) ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
@@ -372,7 +374,7 @@ void V71PolicyRunner::forward(
                 stream
             );
         } else if (
-            h100_tf32 &&
+            h100_f32_ops &&
             kernels::try_launch_v71_rmsnorm_fwd_f32_h100(
                 {rows, W, cfg.rms_eps, false},
                 {x, g, y, rstd},
@@ -393,7 +395,7 @@ void V71PolicyRunner::forward(
                 stream
             );
         } else if (
-            h100_tf32 &&
+            h100_f32_ops &&
             kernels::try_launch_v71_gelu_erff_fwd_f32_h100(
                 {rows, cols, b != nullptr},
                 {x, b, y, nullptr, nullptr, nullptr},
@@ -423,7 +425,7 @@ void V71PolicyRunner::forward(
                 is_final ? nullptr : ws.bf16_act_a
             };
             kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
-        } else if (h100_tf32) {
+        } else if (h100_f32_ops) {
             const kernels::AttnResRmsNormF32H100Views v{
                 ws.v_bank,
                 ar_q + su * w_sz,
@@ -531,7 +533,7 @@ void V71PolicyRunner::forward(
             post_norm(nullptr, ws.act_bf16_out, b_ids.post_attn_norm, s_attn + 1);
         } else {
             lin_pre(BT, 4 * W, W, ws.x_norm, b_ids.qgkv_w, -1, ws.qgkv);
-            bool fused_tf32_qk = false;
+            bool fused_f32_qk = false;
             if (h100_tf32) {
                 const kernels::AttnG1FusedQkTf32Config
                     fq_cfg{B, kTokenCount, H, HD, cfg.rms_eps, false};
@@ -546,10 +548,21 @@ void V71PolicyRunner::forward(
                     nullptr,
                     nullptr
                 };
-                fused_tf32_qk =
+                fused_f32_qk =
                     kernels::try_launch_v71_attn_g1_fused_qk_fwd_tf32_h100(fq_cfg, fq_v, stream);
+            } else if (h100_fp32) {
+                const kernels::AttnG1FusedQkTf32Config
+                    fq_cfg{B, kTokenCount, H, HD, cfg.rms_eps, false};
+                const kernels::AttnG1FusedQkFp32FwdViews fq_v{
+                    ws.qgkv,
+                    pw(b_ids.q_norm),
+                    pw(b_ids.k_norm),
+                    ws.attn_gated
+                };
+                fused_f32_qk =
+                    kernels::try_launch_v71_attn_g1_fused_qk_fwd_fp32_h100(fq_cfg, fq_v, stream);
             }
-            if (fused_tf32_qk) {
+            if (fused_f32_qk) {
                 lin(prec, BT, W, W, ws.attn_gated, b_ids.attn_out_w, -1, ws.sub_out);
             } else {
                 const kernels::QkRmsNormFwdViews qv{
@@ -561,7 +574,7 @@ void V71PolicyRunner::forward(
                     ws.q_rstd,
                     ws.k_rstd
                 };
-                if (!h100_tf32 ||
+                if (!h100_f32_ops ||
                     !kernels::try_launch_v71_qk_rmsnorm_fwd_f32_h100(qk_cfg, qv, stream)) {
                     kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
                 }
@@ -677,7 +690,7 @@ void V71PolicyRunner::forward(
         lin_pre(eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
         bool fused_sc_n0 = false;
-        if (is_h100 && (g4_bf16 || h100_tf32)) {
+        if (is_h100 && (g4_bf16 || h100_f32_ops)) {
             const kernels::ScorerAddNormH100Views scv{
                 ws.desc_out,
                 ws.edit_out,

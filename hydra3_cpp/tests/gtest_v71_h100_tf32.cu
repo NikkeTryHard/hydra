@@ -696,4 +696,99 @@ TEST(V71H100Tf32, FusedQkAttnG1FwdBwdParity) {
     }
 }
 
+TEST(V71H100Tf32, FusedQkG1AttnFwdFp32Parity) {
+    constexpr int kS = 39;
+    constexpr int kH = 8;
+    constexpr int kD = 64;
+    constexpr int kW = kH * kD;
+    constexpr float kEps = 1.0e-6F;
+    for (const int b : {1, 8, 64, 130}) {
+        const std::size_t bt = static_cast<std::size_t>(b) * kS;
+        const auto h_qgkv =
+            rand_f32(bt * 4U * kW, 7079U + static_cast<std::uint32_t>(b), -0.45F, 0.45F);
+        const auto h_qg = rand_f32(kW, 7179U + static_cast<std::uint32_t>(b), 0.5F, 1.5F);
+        const auto h_kg = rand_f32(kW, 7279U + static_cast<std::uint32_t>(b), 0.5F, 1.5F);
+
+        DevBuf<float> d_qgkv(bt * 4U * kW), d_qg(kW), d_kg(kW);
+        d_qgkv.upload(h_qgkv);
+        d_qg.upload(h_qg);
+        d_kg.upload(h_kg);
+
+        DevBuf<float> d_qn_ref(bt * kW), d_kn_ref(bt * kW), d_qrs_ref(bt * kH), d_krs_ref(bt * kH);
+        DevBuf<float> d_og_ref(bt * kW), d_raw_ref(bt * kW), d_lse_ref(bt * kH), d_hs_ref(kH * 4U);
+        DevBuf<float> d_qn_f(bt * kW), d_kn_f(bt * kW), d_qrs_f(bt * kH), d_krs_f(bt * kH);
+        DevBuf<float> d_og_f(bt * kW), d_raw_f(bt * kW), d_lse_f(bt * kH), d_hs_f(kH * 4U);
+        DevBuf<float> d_og_eval(bt * kW);
+        d_hs_ref.zero();
+        d_hs_f.zero();
+
+        // Reference: unfused pure IEEE FP32 QK-RMSNorm + G1 Attention.
+        const vk::QkRmsNormConfig qk_cfg{static_cast<int>(bt), kH, kD, 4 * kW, kEps};
+        vk::launch_v71_qk_rmsnorm_fwd(
+            qk_cfg,
+            {d_qgkv.ptr,
+             d_qg.ptr,
+             d_kg.ptr,
+             d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qrs_ref.ptr,
+             d_krs_ref.ptr},
+            nullptr
+        );
+        vk::launch_v71_attn_g1_fwd(
+            {b, kS, kH, kD, true},
+            {d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qgkv.ptr,
+             d_og_ref.ptr,
+             d_lse_ref.ptr,
+             d_raw_ref.ptr,
+             d_hs_ref.ptr},
+            nullptr
+        );
+
+        // Hopper pure-IEEE-FP32 fused QK-RMSNorm + G1 Attention (train+health AND eval-only).
+        const vk::AttnG1FusedQkTf32Config fcfg{b, kS, kH, kD, kEps, true};
+        ASSERT_TRUE(
+            vk::try_launch_v71_attn_g1_fused_qk_fwd_fp32_h100(
+                fcfg,
+                {d_qgkv.ptr,
+                 d_qg.ptr,
+                 d_kg.ptr,
+                 d_og_f.ptr,
+                 d_qn_f.ptr,
+                 d_kn_f.ptr,
+                 d_lse_f.ptr,
+                 d_raw_f.ptr,
+                 d_qrs_f.ptr,
+                 d_krs_f.ptr,
+                 d_hs_f.ptr},
+                nullptr
+            )
+        ) << "b="
+          << b;
+        ASSERT_TRUE(
+            vk::try_launch_v71_attn_g1_fused_qk_fwd_fp32_h100(
+                {b, kS, kH, kD, kEps, false},
+                {d_qgkv.ptr, d_qg.ptr, d_kg.ptr, d_og_eval.ptr},
+                nullptr
+            )
+        ) << "eval b="
+          << b;
+
+        hydra3::cuda_check(cudaDeviceSynchronize(), "fused qk fp32 parity sync");
+        EXPECT_LE(max_abs_diff(d_qn_ref.download(), d_qn_f.download()), 1e-5F) << "qn b=" << b;
+        EXPECT_LE(max_abs_diff(d_kn_ref.download(), d_kn_f.download()), 1e-5F) << "kn b=" << b;
+        EXPECT_LE(max_abs_diff(d_qrs_ref.download(), d_qrs_f.download()), 1e-5F) << "qrs b=" << b;
+        EXPECT_LE(max_abs_diff(d_krs_ref.download(), d_krs_f.download()), 1e-5F) << "krs b=" << b;
+        EXPECT_LE(max_abs_diff(d_og_ref.download(), d_og_f.download()), 2e-5F) << "og b=" << b;
+        EXPECT_LE(max_abs_diff(d_og_ref.download(), d_og_eval.download()), 2e-5F)
+            << "og_eval b=" << b;
+        EXPECT_LE(max_abs_diff(d_raw_ref.download(), d_raw_f.download()), 2e-5F) << "raw b=" << b;
+        EXPECT_LE(max_abs_diff(d_lse_ref.download(), d_lse_f.download()), 2e-5F) << "lse b=" << b;
+        const float hs_tol = 1e-2F + 2e-3F * static_cast<float>(b);
+        EXPECT_LE(max_abs_diff(d_hs_ref.download(), d_hs_f.download()), hs_tol) << "hs b=" << b;
+    }
+}
+
 }  // namespace

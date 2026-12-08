@@ -98,6 +98,10 @@ add_test(NAME hydra3_v71_phase5_zero_spill
         v71_vrpo_recompute_v_exp_kernel
         v71_pikl_rerank_kernel
         v71_all_last_pmcpa_kernel
+        v71_pikl_rerank_h100_kernel
+        v71_all_last_pmcpa_h100_kernel
+        v71_vrpo_q_head_fwd_h100_kernel
+        v71_vrpo_q_head_bwd_h100_kernel
 )
 set_tests_properties(hydra3_v71_phase5_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
@@ -413,6 +417,7 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_attn_g1_bwd_tf32_tc_h100_kernel
         v71_attn_g1_fused_qk_fwd_tf32_h100_kernel
         v71_attn_g1_fused_qk_bwd_tf32_h100_kernel
+        v71_attn_g1_fused_qk_fwd_fp32_h100_kernel
         v71_rmsnorm_fwd_f32_h100_kernel
         v71_gelu_erff_fwd_f32_h100_kernel
         v71_qk_rmsnorm_fwd_f32_h100_w512_hd64_kernel

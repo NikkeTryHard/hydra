@@ -1,13 +1,16 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <random>
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/v71/arch/h100_phase5.cuh"
 #include "hydra3/v71/phase5.hpp"
 
 namespace hydra3::v71::test_p5_oorasu_detail {
@@ -340,6 +343,219 @@ TEST(V71Phase5Oorasu, MinogashiDeclining4thPlaceWin) {
     EXPECT_NEAR(out.util[0], -180.0F, 1.0e-4F);
     EXPECT_NEAR(out.util[1], -135.0F, 1.0e-4F);
     EXPECT_EQ(out.chosen[0], 1U);
+}
+
+TEST(V71Phase5Oorasu, HopperPhase5ParityAndBwdSmemAccum) {
+    std::mt19937 rng(9123U);
+    auto rvec = [&](std::size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> dist(lo, hi);
+        std::vector<float> v(n);
+        for (float& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        EXPECT_EQ(a.size(), b.size());
+        float mx = 0.0F;
+        for (std::size_t i = 0U; i < a.size(); ++i) {
+            mx = std::max(mx, std::fabs(a[i] - b[i]));
+        }
+        return mx;
+    };
+
+    // 1. piKL rerank Hopper warp-parallel parity (top_k, mask, gift_margin, risk_var_coef).
+    constexpr int kB = 256;
+    std::vector<std::uint32_t> off_h(kB);
+    std::vector<std::uint8_t> lc_h(kB), ch_h(kB);
+    std::uint32_t cap = 0U;
+    for (int b = 0; b < kB; ++b) {
+        off_h[static_cast<std::size_t>(b)] = cap;
+        const int lc = 1 + (b * 13) % 42;
+        lc_h[static_cast<std::size_t>(b)] = static_cast<std::uint8_t>(lc);
+        ch_h[static_cast<std::size_t>(b)] = static_cast<std::uint8_t>((b * 7) % lc);
+        cap += static_cast<std::uint32_t>(lc);
+    }
+    const auto prior_h = rvec(cap, -4.0F, 4.0F);
+    std::vector<float> q4_h(cap * 4U);
+    for (std::uint32_t i = 0U; i < cap; ++i) {
+        float s = 0.0F;
+        std::array<float, 4> p{};
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            p[r] = std::uniform_real_distribution<float>(0.05F, 1.0F)(rng);
+            s += p[r];
+        }
+        for (std::size_t r = 0U; r < 4U; ++r) {
+            q4_h[static_cast<std::size_t>(i) * 4U + r] = p[r] / s;
+        }
+    }
+    std::vector<std::uint8_t> mask_h(cap, 1U);
+    for (std::uint32_t i = 0U; i < cap; i += 5U) {
+        mask_h[i] = 0U;
+    }
+    const auto tau_h = rvec(kB, 0.5F, 8.0F);
+    const auto gift_h = rvec(kB, 0.0F, 5.0F);
+    const DBuf<std::uint32_t> d_off(off_h);
+    const DBuf<std::uint8_t> d_lc(lc_h), d_ch(ch_h), d_mask(mask_h);
+    const DBuf<float> d_pr(prior_h), d_q4(q4_h), d_tau(tau_h), d_gift(gift_h);
+    const DBuf<float> pl_ref(cap), pp_ref(cap), ev_ref(kB), kl_ref(kB);
+    const DBuf<float> pl_h(cap), pp_h(cap), ev_h(kB), kl_h(kB);
+    const DBuf<std::uint8_t> ch_ref(kB), ch_h100(kB);
+    const V71PiklRerankConfig pcfg{kB, static_cast<int>(cap), 4.0F, kLam, 8, 0.25F, 0.5F, 0.002F};
+    launch_v71_pikl_rerank(
+        pcfg,
+        {d_pr, d_q4, d_off, d_lc, d_mask, d_tau, d_gift, pl_ref, pp_ref, ch_ref, ev_ref, kl_ref}
+    );
+    ASSERT_TRUE(try_launch_v71_pikl_rerank_h100(
+        pcfg,
+        {d_pr, d_q4, d_off, d_lc, d_mask, d_tau, d_gift, pl_h, pp_h, ch_h100, ev_h, kl_h},
+        nullptr
+    ));
+    EXPECT_EQ(ch_ref.host(), ch_h100.host());
+    EXPECT_LE(max_diff(pl_ref.host(), pl_h.host()), 1.0e-4F);
+    EXPECT_LE(max_diff(pp_ref.host(), pp_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(ev_ref.host(), ev_h.host()), 1.0e-3F);
+    EXPECT_LE(max_diff(kl_ref.host(), kl_h.host()), 1.0e-4F);
+
+    // 2. All-Last pMCPA Hopper warp-parallel parity.
+    std::vector<std::int32_t> sc_h(kB * 4U), wd_h(cap), dd_h(cap);
+    std::vector<std::uint8_t> seat_h(kB), dlr_h(kB), rnd_h(kB), wk_h(cap), wt_h(cap), diw_h(cap);
+    std::vector<std::uint8_t> ten_h(cap);
+    for (int b = 0; b < kB; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        sc_h[bu * 4U + 0U] = 32000 - (b % 7) * 1000;
+        sc_h[bu * 4U + 1U] = 26000 + (b % 5) * 800;
+        sc_h[bu * 4U + 2U] = 22000;
+        sc_h[bu * 4U + 3U] = 20000;
+        seat_h[bu] = static_cast<std::uint8_t>(b & 3);
+        dlr_h[bu] = static_cast<std::uint8_t>((b + 1) & 3);
+        rnd_h[bu] = static_cast<std::uint8_t>(7 + (b % 3));
+    }
+    for (std::uint32_t i = 0U; i < cap; ++i) {
+        wd_h[i] = 2000 * static_cast<std::int32_t>(1U + (i % 6U));
+        dd_h[i] = -2000 * static_cast<std::int32_t>(1U + (i % 4U));
+        wk_h[i] = static_cast<std::uint8_t>(i % 3U);
+        wt_h[i] = static_cast<std::uint8_t>((i + 1U) & 3U);
+        diw_h[i] = (i % 3U == 0U) ? kNo : static_cast<std::uint8_t>((i + 2U) & 3U);
+        ten_h[i] = (i % 2U == 0U) ? static_cast<std::uint8_t>(i & 15U) : kNo;
+    }
+    const auto wp_h = rvec(cap, 0.0F, 0.45F), dp_h = rvec(cap, 0.0F, 0.35F);
+    const DBuf<std::int32_t> d_sc(sc_h), d_wd(wd_h), d_dd(dd_h);
+    const DBuf<std::uint8_t> d_st(seat_h), d_dlr(dlr_h), d_rnd(rnd_h), d_wk(wk_h), d_wt(wt_h);
+    const DBuf<std::uint8_t> d_diw(diw_h), d_ten(ten_h);
+    const DBuf<float> d_wp(wp_h), d_dp(dp_h);
+    const DBuf<float> au_ref(cap), al_ref(cap), au_h(cap), al_h(cap);
+    const DBuf<std::uint8_t> ac_ref(kB), ac_h(kB);
+    V71AllLastPmcpaConfig acfg{};
+    acfg.batch = kB;
+    acfg.cand_cap = static_cast<int>(cap);
+    acfg.ppo_lambda = kLam;
+    acfg.tau_al = 2.0F;
+    V71AllLastPmcpaViews av_ref{};
+    av_ref.scores4 = d_sc;
+    av_ref.seat = d_st;
+    av_ref.offsets = d_off;
+    av_ref.legal_count = d_lc;
+    av_ref.prior_logits = d_pr;
+    av_ref.win_prob = d_wp;
+    av_ref.win_delta_pts = d_wd;
+    av_ref.deal_in_prob = d_dp;
+    av_ref.deal_in_delta_pts = d_dd;
+    av_ref.ryukyoku_p4 = d_q4;
+    av_ref.dealer = d_dlr;
+    av_ref.round_num = d_rnd;
+    av_ref.win_kind = d_wk;
+    av_ref.win_target_seat = d_wt;
+    av_ref.deal_in_winner_seat = d_diw;
+    av_ref.ryukyoku_tenpai_mask = d_ten;
+    av_ref.cont_p4 = d_q4;
+    av_ref.pmcpa_util_out = au_ref;
+    av_ref.pmcpa_logits_out = al_ref;
+    av_ref.chosen_idx_out = ac_ref;
+    V71AllLastPmcpaViews av_h = av_ref;
+    av_h.pmcpa_util_out = au_h;
+    av_h.pmcpa_logits_out = al_h;
+    av_h.chosen_idx_out = ac_h;
+    launch_v71_all_last_pmcpa(acfg, av_ref);
+    ASSERT_TRUE(try_launch_v71_all_last_pmcpa_h100(acfg, av_h, nullptr));
+    EXPECT_EQ(ac_ref.host(), ac_h.host());
+    EXPECT_LE(max_diff(au_ref.host(), au_h.host()), 1.0e-4F);
+    EXPECT_LE(max_diff(al_ref.host(), al_h.host()), 1.0e-4F);
+
+    // 3. VRPO Q-Head Fwd & Persistent Dynamic-SMEM Bwd parity at canonical v7.1 dims (160, 16, 32).
+    constexpr int kPd = kPrivFeatDim;  // 160
+    constexpr int kAd = kActionWidth;  // 16
+    constexpr int kRk = 32;
+    const auto priv_h = rvec(static_cast<std::size_t>(kB) * kPd, -0.5F, 0.5F);
+    std::vector<std::int8_t> desc_h(static_cast<std::size_t>(cap) * kAd);
+    for (auto& x : desc_h) {
+        x = static_cast<std::int8_t>(std::uniform_int_distribution<int>(-64, 64)(rng));
+    }
+    const auto wpriv_h = rvec(4U * kPd, -0.15F, 0.15F);
+    const auto wact_h = rvec(4U * kAd, -0.15F, 0.15F);
+    const auto upriv_h = rvec(4U * kRk * kPd, -0.12F, 0.12F);
+    const auto uact_h = rvec(4U * kRk * kAd, -0.12F, 0.12F);
+    const auto bias_h = rvec(4U, -0.2F, 0.2F);
+    const auto qt_h = rvec(kB, -1.0F, 1.0F);
+    const auto wt_v = rvec(kB, 0.25F, 1.5F);
+    const DBuf<float> d_priv(priv_h), d_wpv(wpriv_h), d_wac(wact_h), d_up(upriv_h), d_ua(uact_h);
+    const DBuf<float> d_bi(bias_h), d_qt(qt_h), d_wtv(wt_v);
+    const DBuf<std::int8_t> d_desc(desc_h);
+    const DBuf<float> ql_ref(cap * 4U), qp_ref(cap * 4U), qs_ref(cap);
+    const DBuf<float> ql_h(cap * 4U), qp_h(cap * 4U), qs_h(cap);
+    const DBuf<float> dwp_r(4U * kPd), dwa_r(4U * kAd), dup_r(4U * kRk * kPd),
+        dua_r(4U * kRk * kAd);
+    const DBuf<float> dbi_r(4U), dl_r(1U);
+    const DBuf<float> dwp_h(4U * kPd), dwa_h(4U * kAd), dup_h(4U * kRk * kPd),
+        dua_h(4U * kRk * kAd);
+    const DBuf<float> dbi_h(4U), dl_h(1U);
+    const V71VrpoQHeadConfig
+        qcfg{kB, static_cast<int>(cap), kPd, kAd, kRk, kLam, 2.0F, 1.0F / kB, true};
+    V71VrpoQHeadViews qv_r{};
+    qv_r.priv_f32 = d_priv;
+    qv_r.desc_i8 = d_desc;
+    qv_r.offsets = d_off;
+    qv_r.legal_count = d_lc;
+    qv_r.chosen_idx = d_ch;
+    qv_r.w_priv = d_wpv;
+    qv_r.w_act = d_wac;
+    qv_r.u_priv = d_up;
+    qv_r.u_act = d_ua;
+    qv_r.bias = d_bi;
+    qv_r.q_target = d_qt;
+    qv_r.weight = d_wtv;
+    qv_r.q_logits_v4_out = ql_ref;
+    qv_r.q_probs_v4_out = qp_ref;
+    qv_r.q_pred_out = qs_ref;
+    qv_r.d_w_priv = dwp_r;
+    qv_r.d_w_act = dwa_r;
+    qv_r.d_u_priv = dup_r;
+    qv_r.d_u_act = dua_r;
+    qv_r.d_bias = dbi_r;
+    qv_r.d_loss_out = dl_r;
+    V71VrpoQHeadViews qv_h = qv_r;
+    qv_h.q_logits_v4_out = ql_h;
+    qv_h.q_probs_v4_out = qp_h;
+    qv_h.q_pred_out = qs_h;
+    qv_h.d_w_priv = dwp_h;
+    qv_h.d_w_act = dwa_h;
+    qv_h.d_u_priv = dup_h;
+    qv_h.d_u_act = dua_h;
+    qv_h.d_bias = dbi_h;
+    qv_h.d_loss_out = dl_h;
+    launch_v71_vrpo_q_head_fwd(qcfg, qv_r);
+    ASSERT_TRUE(try_launch_v71_vrpo_q_head_fwd_h100(qcfg, qv_h, nullptr));
+    launch_v71_vrpo_q_head_bwd(qcfg, qv_r);
+    ASSERT_TRUE(try_launch_v71_vrpo_q_head_bwd_h100(qcfg, qv_h, nullptr));
+    EXPECT_LE(max_diff(ql_ref.host(), ql_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(qp_ref.host(), qp_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(qs_ref.host(), qs_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dl_r.host(), dl_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dbi_r.host(), dbi_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dwp_r.host(), dwp_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dwa_r.host(), dwa_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dup_r.host(), dup_h.host()), 1.0e-5F);
+    EXPECT_LE(max_diff(dua_r.host(), dua_h.host()), 1.0e-5F);
 }
 
 }  // namespace

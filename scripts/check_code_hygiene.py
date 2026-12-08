@@ -80,6 +80,7 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
                 "hydra3_cpp/include/hydra3/v71/arch/h100_ffn_evt.cuh",
                 "hydra3_cpp/include/hydra3/v71/arch/h100_tf32.cuh",
                 "hydra3_cpp/include/hydra3/v71/arch/h100_tf32_gemm.cuh",
+                "hydra3_cpp/include/hydra3/v71/arch/h100_phase5.cuh",
             }
         ),
         inc_pat=re.compile(r"arch/g4|g4_opt"),

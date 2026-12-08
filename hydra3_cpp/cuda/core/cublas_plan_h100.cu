@@ -61,6 +61,30 @@ H100DetPlanCache& h100_det_plan_cache() {
     return dt == GemmDtype::TF32 || dt == GemmDtype::BF16 || dt == GemmDtype::BF16_OUT_FP32;
 }
 
+[[nodiscard]] bool is_h100_det_fp32_eval_shape(const GemmKey& key) noexcept {
+    if (key.dtype != GemmDtype::FP32 || key.trans_a || !key.trans_b || key.accumulate) {
+        return false;
+    }
+    const std::uint64_t m = static_cast<std::uint64_t>(std::max(key.m, 0));
+    const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
+    const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
+    if ((m * n * k) < 2000000000ULL) {
+        return false;
+    }
+    switch (key.m) {
+        case 64 * 39:
+        case 96 * 39:
+        case 128 * 39:
+        case 168 * 39:
+        case 192 * 39:
+        case 256 * 39:
+        case 512 * 39:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] bool is_h100_det_rl_hot_batch_dim(int dim) noexcept {
     // Only run expensive timed Hopper autotuning on canonical steady-state RL batch sizes
     // (B in {128, 168, 192, 256, 512, 768, 1024} x T=39 tokens) so random per-generation
@@ -480,7 +504,10 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     const bool tall_k_dw = is_tall_k_dw(*in.key, prof);
     const bool h100_det_rl =
         prof.is_h100 && !in.allow_inplace && is_h100_det_rl_dtype(in.key->dtype);
-    if (h100_det_rl && lookup_h100_det_plan(in, out_algo, out_ws)) {
+    const bool h100_det_fp32 =
+        prof.is_h100 && !in.allow_inplace && is_h100_det_fp32_eval_shape(*in.key);
+    const bool h100_det_cached = h100_det_rl || h100_det_fp32;
+    if (h100_det_cached && lookup_h100_det_plan(in, out_algo, out_ws)) {
         return true;
     }
     // In deterministic Stage-2 RL (allow_inplace == false), restrict timed tall-K dW autotuning
@@ -490,12 +517,12 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     const bool eff_tall_k_dw = h100_det_rl
         ? (tall_k_dw && (in.key->k >= 8192) && is_h100_det_rl_hot_batch_dim(in.key->k))
         : tall_k_dw;
-    const bool h100_det_timed =
-        h100_det_rl && !in.fast_probe && (eff_tall_k_dw || is_h100_det_autotune_shape(*in.key));
+    const bool h100_det_timed = !in.fast_probe &&
+        ((h100_det_rl && (eff_tall_k_dw || is_h100_det_autotune_shape(*in.key))) || h100_det_fp32);
     if (in.fast_probe || (!in.allow_inplace && !eff_tall_k_dw && !h100_det_timed)) {
         const bool ok =
             cublas_pick_fast_candidate(in, results, found, reject_streamk, out_algo, out_ws);
-        if (ok && h100_det_rl) {
+        if (ok && h100_det_cached) {
             store_h100_det_plan(in, out_algo, out_ws);
         }
         return ok;
@@ -541,7 +568,7 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     probe_hopper_cta_swizzle(st);
     out_algo = st.best_algo;
     out_ws = st.best_ws;
-    if (h100_det_rl) {
+    if (h100_det_cached) {
         store_h100_det_plan(in, out_algo, out_ws);
     }
     return true;
@@ -557,11 +584,13 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     const bool tall_k_dw = is_tall_k_dw(*probe_in.key, prof);
     const bool h100_det_rl =
         prof.is_h100 && !probe_in.allow_inplace && is_h100_det_rl_dtype(probe_in.key->dtype);
+    const bool h100_det_fp32 =
+        prof.is_h100 && !probe_in.allow_inplace && is_h100_det_fp32_eval_shape(*probe_in.key);
     const bool eff_tall_k_dw = h100_det_rl
         ? (tall_k_dw && (probe_in.key->k >= 8192) && is_h100_det_rl_hot_batch_dim(probe_in.key->k))
         : tall_k_dw;
-    const bool h100_det_large =
-        h100_det_rl && !probe_in.fast_probe && is_h100_det_autotune_shape(*probe_in.key);
+    const bool h100_det_large = !probe_in.fast_probe &&
+        ((h100_det_rl && is_h100_det_autotune_shape(*probe_in.key)) || h100_det_fp32);
     if (!prof.is_h100 || probe_in.fast_probe || (!eff_tall_k_dw && !h100_det_large)) {
         const int max_cand = probe_in.fast_probe ? 8 : 64;
         return cublas_query_heuristics(

@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "hydra3/device_profile.hpp"
+#include "hydra3/v71/arch/h100_phase5.cuh"
 #include "hydra3/v71/phase5.hpp"
 
 namespace hydra3::v71::kernels {
@@ -425,6 +427,10 @@ void launch_v71_vrpo_q_head_fwd(
          views.q_probs_v4_out == nullptr)) {
         return;
     }
+    if (hydra3::query_device_profile().arch_tier == hydra3::GpuArchTier::HopperH100 &&
+        try_launch_v71_vrpo_q_head_fwd_h100(cfg, views, stream)) {
+        return;
+    }
     const auto grid = static_cast<unsigned int>(cfg.batch);
     v71_vrpo_q_head_fwd_kernel<<<grid, kQHeadThreads, 0U, stream>>>(cfg, views);
 }
@@ -556,6 +562,10 @@ void launch_v71_vrpo_q_head_bwd(
     zero_opt_f32(views.d_loss_out, 1U, stream);
     if (!q_head_valid_common(cfg, views) || views.chosen_idx == nullptr ||
         (views.q_target_v4 == nullptr && views.q_target == nullptr)) {
+        return;
+    }
+    if (hydra3::query_device_profile().arch_tier == hydra3::GpuArchTier::HopperH100 &&
+        try_launch_v71_vrpo_q_head_bwd_h100(cfg, views, stream)) {
         return;
     }
     const auto grid = static_cast<unsigned int>(cfg.batch);

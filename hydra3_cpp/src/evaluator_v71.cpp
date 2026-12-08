@@ -64,6 +64,7 @@ struct EvalState {
     GpuArena arena;
     mahcu::CompactArchiveViews turn{};
     kernels::BcV71GatherViews gv{};
+    kernels::BcV71GatherViews gv_cand{};
     std::uint32_t* d_idx = nullptr;
     std::uint32_t* d_cand_rows = nullptr;
     std::uint32_t* d_ref_rows = nullptr;
@@ -71,13 +72,19 @@ struct EvalState {
     unsigned long long* d_combat_u64 = nullptr;
     std::uint32_t* h_eval_pin = nullptr;
     float* d_logits = nullptr;
+    float* d_logits_cand = nullptr;
     int max_acts = 0;
     bool use_gpu_eval = false;
     const V71PolicyParams *cand_p = nullptr, *ref_p = nullptr;
     V71PolicyRunner* runner = nullptr;
+    V71PolicyRunner* runner_cand = nullptr;
     V71ForwardWorkspace *ws_cand = nullptr, *ws_ref = nullptr;
     V71SharedForwardWorkspace* sh_ws = nullptr;
+    V71SharedForwardWorkspace* sh_ws_cand = nullptr;
     V71RolloutGraphRunner* gr_run = nullptr;
+    V71RolloutGraphRunner* gr_run_cand = nullptr;
+    cudaStream_t s_cand = nullptr;
+    cudaEvent_t ev_cand_done = nullptr;
     std::vector<std::uint16_t> h_slot;
     std::vector<std::uint8_t> h_u8;
     std::vector<std::uint32_t> h_off, cand_rows, ref_rows;
@@ -136,13 +143,18 @@ struct EvalState {
         gv.dst_desc = i8 + a * 16U;
         gv.dst_off = u32 + g * 2U;
         gv.dst_lc = u8 + g * 3U;
-        gv.dst_total_cands = turn.d_dec_cursor + 4;
-        gv.dst_overflow_cnt = turn.d_dec_cursor + 5;
+        gv.dst_total_cands = turn.d_dec_cursor + 8;
+        gv.dst_overflow_cnt = turn.d_dec_cursor + 9;
         d_logits = f32 + g * 2496U;
         if (gpu_eval) {
-            d_eval_counts = turn.d_dec_cursor + 6;
+            // Contiguous 32B header: [0..2]=dec/act/active cursors, [3]=pad, [4..7]=cn/ca/rn/ra
+            // so each turn needs only ONE 32B cudaMemsetAsync and ONE 32B D2H cudaMemcpyAsync.
+            d_eval_counts = turn.d_dec_cursor + 4;
             d_cand_rows = turn.d_dec_cursor + 12;
             d_ref_rows = d_cand_rows + g;
+            gv_cand = gv;
+            gv_cand.dst_total_cands = turn.d_dec_cursor + 10;
+            gv_cand.dst_overflow_cnt = turn.d_dec_cursor + 11;
             d_combat_u64 = arena.at<unsigned long long>(o_u64);
             cuda_check(
                 cudaHostAlloc(&h_eval_pin, 16U * sizeof(std::uint32_t), cudaHostAllocDefault),
@@ -253,25 +265,29 @@ void run_eval_side_gpu(
     bool is_cand,
     int ns,
     int ac,
-    cudaStream_t s
+    cudaStream_t s,
+    bool use_cand_lane
 ) {
     if (ns <= 0 || ac <= 0) {
         return;
     }
     const std::uint32_t* const rows = is_cand ? st.d_cand_rows : st.d_ref_rows;
-    kernels::BcV71GatherViews g = st.gv;
+    kernels::BcV71GatherViews g = use_cand_lane ? st.gv_cand : st.gv;
     g.row_idx = rows;
     kernels::launch_v71_bc_gather_minibatch({ns, 2496, st.max_acts}, g, s);
+    float* const logits_buf = use_cand_lane ? st.d_logits_cand : st.d_logits;
     const V71ForwardInputs fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, ns, ac, ac};
-    const V71ForwardOutputs fo{st.d_logits, nullptr, nullptr, nullptr};
+    const V71ForwardOutputs fo{logits_buf, nullptr, nullptr, nullptr};
     const V71PolicyParams& pr = is_cand ? *st.cand_p : *st.ref_p;
-    if (st.sh_ws != nullptr && st.gr_run != nullptr && ns <= st.sh_ws->max_batch() &&
-        ac <= st.sh_ws->max_cands()) {
-        st.gr_run->forward(*st.runner, pr, *st.sh_ws, fi, fo, s);
+    V71PolicyRunner* const run = use_cand_lane ? st.runner_cand : st.runner;
+    V71SharedForwardWorkspace* const sh = use_cand_lane ? st.sh_ws_cand : st.sh_ws;
+    V71RolloutGraphRunner* const gr = use_cand_lane ? st.gr_run_cand : st.gr_run;
+    if (sh != nullptr && gr != nullptr && ns <= sh->max_batch() && ac <= sh->max_cands()) {
+        gr->forward(*run, pr, *sh, fi, fo, s);
     } else {
-        st.runner->forward(pr, is_cand ? *st.ws_cand : *st.ws_ref, fi, fo, s);
+        run->forward(pr, is_cand ? *st.ws_cand : *st.ws_ref, fi, fo, s);
     }
-    kernels::launch_v71_eval_argmax_combat(ev, rows, g.dst_off, g.dst_lc, st.d_logits, ns, s);
+    kernels::launch_v71_eval_argmax_combat(ev, rows, g.dst_off, g.dst_lc, logits_buf, ns, s);
 }
 
 void run_chunk_gpu(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
@@ -297,28 +313,37 @@ void run_chunk_gpu(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s
         st.d_eval_counts,
         st.d_combat_u64
     };
+    const bool dual_lane = (st.s_cand != nullptr) && (st.ev_cand_done != nullptr) &&
+        (st.runner_cand != nullptr) && (st.sh_ws_cand != nullptr) && (st.gr_run_cand != nullptr);
     for (int turn = 0; turn < 4096; ++turn) {
-        cuda_check(cudaMemsetAsync(st.turn.d_dec_cursor, 0, 12U, s), "eval v71 zero cur");
-        cuda_check(cudaMemsetAsync(st.d_eval_counts, 0, 16U, s), "eval v71 zero cnt");
+        cuda_check(cudaMemsetAsync(st.turn.d_dec_cursor, 0, 32U, s), "eval v71 zero hdr");
         cuda_check(
             cudaMemsetAsync(views.ext_actions, 0, static_cast<std::size_t>(g) * 4U, s),
             "eval v71 zero ext"
         );
         batch.encode_packet_v71_async(st.turn, s);
         kernels::launch_v71_eval_partition(ev, g, s);
-        cp(st.h_eval_pin, st.turn.d_dec_cursor, 4U, kD2H, s);
-        cp(st.h_eval_pin + 1, st.d_eval_counts, 16U, kD2H, s);
+        cp(st.h_eval_pin, st.turn.d_dec_cursor, 32U, kD2H, s);
         cuda_check(cudaStreamSynchronize(s), "eval v71 gpu turn sync");
         const int na = static_cast<int>(std::min<std::uint32_t>(st.h_eval_pin[0], st.turn.cap_dec));
         if (na <= 0) {
             break;
         }
-        const int cn = static_cast<int>(st.h_eval_pin[1]);
-        const int ca = static_cast<int>(st.h_eval_pin[2]);
-        const int rn = static_cast<int>(st.h_eval_pin[3]);
-        const int ra = static_cast<int>(st.h_eval_pin[4]);
-        run_eval_side_gpu(st, ev, true, cn, ca, s);
-        run_eval_side_gpu(st, ev, false, rn, ra, s);
+        const int cn = static_cast<int>(st.h_eval_pin[4]);
+        const int ca = static_cast<int>(st.h_eval_pin[5]);
+        const int rn = static_cast<int>(st.h_eval_pin[6]);
+        const int ra = static_cast<int>(st.h_eval_pin[7]);
+        if (dual_lane && cn > 0 && rn > 0) {
+            // Overlap smaller candidate forward (~1/4 of games) on s_cand with reference forward
+            // (~3/4 of games) on s; ext_actions slots are disjoint and d_combat_u64 uses atomics.
+            run_eval_side_gpu(st, ev, true, cn, ca, st.s_cand, true);
+            cuda_check(cudaEventRecord(st.ev_cand_done, st.s_cand), "eval v71 cand done");
+            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
+            cuda_check(cudaStreamWaitEvent(s, st.ev_cand_done, 0U), "eval v71 wait cand");
+        } else {
+            run_eval_side_gpu(st, ev, true, cn, ca, s, false);
+            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
+        }
         batch.step_cohort_async(views.ext_actions, s, true);
     }
     std::array<unsigned long long, kCombatElems> h_c{};
@@ -489,13 +514,55 @@ V71EvalResult evaluate_v71_paired_gpu(
     const bool use_gpu_eval = query_device_profile().is_h100;
     EvalState st(max_g, max_a, stream, use_gpu_eval);
     const bool dif = !workspace_configs_match(cand_p->config(), ref_p->config());
+
+    struct DualLaneGuard {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ev = nullptr;
+
+        DualLaneGuard() = default;
+        DualLaneGuard(const DualLaneGuard&) = delete;
+        DualLaneGuard& operator=(const DualLaneGuard&) = delete;
+        DualLaneGuard(DualLaneGuard&&) = delete;
+        DualLaneGuard& operator=(DualLaneGuard&&) = delete;
+
+        ~DualLaneGuard() noexcept {
+            if (ev != nullptr) {
+                (void)cudaEventDestroy(ev);
+            }
+            if (stream != nullptr) {
+                (void)cudaStreamDestroy(stream);
+            }
+        }
+    } dual_guard;
+
+    std::unique_ptr<V71PolicyRunner> runner_cand;
     std::unique_ptr<V71SharedForwardWorkspace> sh_ws;
+    std::unique_ptr<V71SharedForwardWorkspace> sh_ws_cand;
     std::unique_ptr<V71RolloutGraphRunner> gr_run;
+    std::unique_ptr<V71RolloutGraphRunner> gr_run_cand;
     std::unique_ptr<V71ForwardWorkspace> ws_cand_own;
     std::unique_ptr<V71ForwardWorkspace> ws_ref_own;
+
+    struct CandSyncGuard {
+        const DualLaneGuard* owner = nullptr;
+
+        explicit CandSyncGuard(const DualLaneGuard* p) noexcept : owner(p) {}
+
+        CandSyncGuard(const CandSyncGuard&) = delete;
+        CandSyncGuard& operator=(const CandSyncGuard&) = delete;
+        CandSyncGuard(CandSyncGuard&&) = delete;
+        CandSyncGuard& operator=(CandSyncGuard&&) = delete;
+
+        ~CandSyncGuard() noexcept {
+            if (owner != nullptr && owner->stream != nullptr) {
+                (void)cudaStreamSynchronize(owner->stream);
+            }
+        }
+    } const cand_sync{&dual_guard};
+
     if (use_gpu_eval && !dif) {
-        constexpr std::array<int, 18>
-            kH100Tiers{1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 168, 192, 256, 384, 512, 768, 1024};
+        constexpr std::array<int, 17>
+            kH100Tiers{1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 168, 192, 256, 512, 768, 1024};
         int sh_b = std::max(max_g, 32);
         for (const int t : kH100Tiers) {
             if (t >= sh_b) {
@@ -522,6 +589,36 @@ V71EvalResult evaluate_v71_paired_gpu(
         st.gv.dst_off = sh_ws->stage_offsets();
         st.gv.dst_lc = sh_ws->stage_legal_count();
         st.d_logits = sh_ws->stage_logits_out();
+
+        // Dedicated secondary Hopper stream & runner so candidate (~1/4 games) executes
+        // concurrently with reference (~3/4 games) on every eval turn.
+        cuda_check(
+            cudaStreamCreateWithFlags(&dual_guard.stream, cudaStreamNonBlocking),
+            "eval v71 cand stream"
+        );
+        cuda_check(
+            cudaEventCreateWithFlags(&dual_guard.ev, cudaEventDisableTiming),
+            "eval v71 cand event"
+        );
+        runner_cand = std::make_unique<V71PolicyRunner>(8U * 1024U * 1024U, false);
+        sh_ws_cand = std::make_unique<V71SharedForwardWorkspace>(
+            cand_p->config(),
+            sh_b,
+            sh_c,
+            eval_precision,
+            false
+        );
+        gr_run_cand = std::make_unique<V71RolloutGraphRunner>(true);
+        st.s_cand = dual_guard.stream;
+        st.ev_cand_done = dual_guard.ev;
+        st.runner_cand = runner_cand.get();
+        st.sh_ws_cand = sh_ws_cand.get();
+        st.gr_run_cand = gr_run_cand.get();
+        st.gv_cand.dst_tok_f32 = sh_ws_cand->stage_tokens_f32();
+        st.gv_cand.dst_desc = sh_ws_cand->stage_desc_i8();
+        st.gv_cand.dst_off = sh_ws_cand->stage_offsets();
+        st.gv_cand.dst_lc = sh_ws_cand->stage_legal_count();
+        st.d_logits_cand = sh_ws_cand->stage_logits_out();
     } else {
         ws_cand_own =
             std::make_unique<V71ForwardWorkspace>(cand_p->config(), max_g, max_a, eval_precision);
