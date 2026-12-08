@@ -29,12 +29,6 @@ struct U4x2 {
     return static_cast<Sz>(static_cast<std::uint32_t>(x));
 }
 
-// Local 32->64 zero-extension preventing cicc from keeping a 64-bit (row, 0) pair live across loops.
-__device__ __forceinline__ Sz uz_local(int x) {
-    asm volatile("" : "+r"(x));
-    return uz(x);
-}
-
 [[nodiscard]] inline __host__ __device__ bool is_al(const void* p, std::uintptr_t m) noexcept {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & m) == 0U);
 }
@@ -855,16 +849,6 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
                         (dq + 1) < (ndq - l2_pin)
                     );
                     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-                } else if (
-                    kBf16PostX &&
-                    ((v.dgamma_post != nullptr) || (v.dx_f32_out != nullptr) ||
-                     (v.dx_bf16_out != nullptr))
-                ) {
-                    const uint4* const px_u4 =
-                        reinterpret_cast<const uint4*>(v.post_x_bf16_in + uz_local(row) * uz(w)) +
-                        (kWidth512 ? lane : 0);
-                    cp_async_slice_addr_h100<kWidth512>(s_nxt_addr, px_u4, lane, w8, true);
-                    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
                 } else {
                     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
                 }
@@ -927,19 +911,19 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
                 float qv_loc = 0.0F;
                 if constexpr (kWidth512) {
                     {
-                        const float4 q0 = __ldg(q_lane_ptr);
-                        const float4 q1 = __ldg(q_lane_ptr + 1);
-                        qv_loc += dot4_f32(q0, vk_f[0]) + dot4_f32(q1, vk_f[1]);
-                        dv[0] = f4_fma_s(coeff, q0, dv[0]);
-                        dv[1] = f4_fma_s(coeff, q1, dv[1]);
+                        const float4 q0v = __ldg(q_lane_ptr);
+                        const float4 q1v = __ldg(q_lane_ptr + 1);
+                        qv_loc += dot4_f32(q0v, vk_f[0]) + dot4_f32(q1v, vk_f[1]);
+                        dv[0] = f4_fma_s(coeff, q0v, dv[0]);
+                        dv[1] = f4_fma_s(coeff, q1v, dv[1]);
                     }
                     asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");
                     {
-                        const float4 q2 = __ldg(q_lane_ptr + 64);
-                        const float4 q3 = __ldg(q_lane_ptr + 65);
-                        qv_loc += dot4_f32(q2, vk_f[2]) + dot4_f32(q3, vk_f[3]);
-                        dv[2] = f4_fma_s(coeff, q2, dv[2]);
-                        dv[3] = f4_fma_s(coeff, q3, dv[3]);
+                        const float4 q2v = __ldg(q_lane_ptr + 64);
+                        const float4 q3v = __ldg(q_lane_ptr + 65);
+                        qv_loc += dot4_f32(q2v, vk_f[2]) + dot4_f32(q3v, vk_f[3]);
+                        dv[2] = f4_fma_s(coeff, q2v, dv[2]);
+                        dv[3] = f4_fma_s(coeff, q3v, dv[3]);
                     }
                     q_lane_ptr += 128;
                 } else {
@@ -966,8 +950,7 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
                 vk_coeff_sum = fmaf(coeff, srw, vk_coeff_sum);
             }
             if (lane < ndq) {
-                const Sz row_z = kBf16PostX ? uz_local(row) : uz(row);
-                v.coeff_bf16_out[uz(lane) * uz(r) + row_z] = __float2bfloat16_rn(my_mda);
+                v.coeff_bf16_out[uz(lane) * uz(r) + uz(row)] = __float2bfloat16_rn(my_mda);
             }
             const float neg_vcs = -vk_coeff_sum;
             if constexpr (kWidth512) {
@@ -995,25 +978,15 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
         const bool do_dg = (v.dgamma_post != nullptr);
         const bool dx = (v.dx_f32_out != nullptr) || (v.dx_bf16_out != nullptr);
         if (do_dg || dx) {
-            const Sz row_off = (kBf16PostX ? uz_local(row) : uz(row)) * uz(w);
+            const Sz row_off = uz(row) * uz(w);
             const float inv_w_post = kWidth512 ? (1.0F / 512.0F) : __frcp_rn(static_cast<float>(w));
             uint4 px0 = make_uint4(0U, 0U, 0U, 0U);
             uint4 px1 = make_uint4(0U, 0U, 0U, 0U);
             if constexpr (kBf16PostX) {
-                const int q0_p = (v.src_index > 0) ? v.src_index : 1;
-                if (total_q <= q0_p) {
-                    const U4x2 px_raw =
-                        ld_u4_cg_l2_256b<kWidth512>(v.post_x_bf16_in + row_off, lane, w8);
-                    px0 = px_raw.v[0];
-                    px1 = px_raw.v[1];
-                } else {
-                    const std::uint32_t s_px_addr = static_cast<std::uint32_t>(
-                        __cvta_generic_to_shared(&s_dy[(total_q - q0_p) & 1][warp][lane])
-                    );
-                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-                    px0 = ld_shared_u4<0>(s_px_addr);
-                    px1 = ld_shared_u4<512>(s_px_addr);
-                }
+                const U4x2 px_raw =
+                    ld_u4_cg_l2_256b<kWidth512>(v.post_x_bf16_in + row_off, lane, w8);
+                px0 = px_raw.v[0];
+                px1 = px_raw.v[1];
             }
             const float* const px_f32_row = kBf16PostX ? nullptr : (v.post_x_in + row_off);
             const float4* const px_f32_lane = (!kBf16PostX && kWidth512)
@@ -1161,7 +1134,10 @@ __launch_bounds__(128, kH100ArBwdMinBlocks) void v71_attnres_pull_postnorm_bwd_b
 
     if (v.dgamma_post != nullptr) {
         __syncthreads();
-        flush_dgamma_post_h100(s_dg, v.dgamma_post, static_cast<int>(threadIdx.x), w, w4);
+        // Re-read %tid.x after the row loop so ptxas never keeps entry tid live (or spills it).
+        int end_tid = 0;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(end_tid));
+        flush_dgamma_post_h100(s_dg, v.dgamma_post, end_tid, w, w4);
     }
 }
 
