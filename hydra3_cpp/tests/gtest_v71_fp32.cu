@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/v71/config.hpp"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
@@ -321,6 +322,7 @@ TEST(V71Fp32, GradAccumInvariance) {
         return out;
     };
     Vf gs_h;
+    float single_grad_norm = 0.0F;
     V71PolicyTrainer tr;
     {
         const GpuBatch gb(full);
@@ -332,6 +334,7 @@ TEST(V71Fp32, GradAccumInvariance) {
         const auto st = loop.run_microbatch(ps, gb.in, make_grads(dl, dv), oc, 0, false);
         EXPECT_TRUE(st.stepped);
         EXPECT_EQ(st.opt_step, 1U);
+        single_grad_norm = st.grad_norm;
         gs_h = d2h(opt.grad_base(), ps.total_numel());
     }
     oc.grad_accum = kAcc;
@@ -341,6 +344,7 @@ TEST(V71Fp32, GradAccumInvariance) {
     const std::size_t ts = sz(kTokenCount * cfg.token_width);
     const auto tb = full.tokens.begin();
     const auto db = full.desc_i8.begin();
+    float acc_grad_norm = 0.0F;
     for (int m = 0; m < kAcc; ++m) {
         const int b0 = m * kMb;
         const std::size_t c0 = full.offsets[sz(b0)];
@@ -363,15 +367,24 @@ TEST(V71Fp32, GradAccumInvariance) {
         const GpuBatch gb(mb);
         Df dl(scl(rdl, c0, sz(mc), static_cast<float>(kMb)));
         Df dv(scl(rdv, sz(b0 * 4), sz(kMb * 4), static_cast<float>(kMb)));
-        EXPECT_EQ(
-            loopa.run_microbatch(pa, gb.in, make_grads(dl, dv), oc, m, false).stepped,
-            m == kAcc - 1
-        );
+        const auto sta = loopa.run_microbatch(pa, gb.in, make_grads(dl, dv), oc, m, false);
+        EXPECT_EQ(sta.stepped, m == kAcc - 1);
+        if (sta.stepped) {
+            acc_grad_norm = sta.grad_norm;
+        }
     }
     sync_gpu();
-    const Vf ga_h = d2h(opta.grad_base(), pa.total_numel());
+    Vf ga_h = d2h(opta.grad_base(), pa.total_numel());
+    // On Hopper, finalize_accumulated_step fuses 1/grad_accum into step_cfg.grad_scale inside
+    // grad_norm_sq and the optimizer step rather than rewriting grad_base() in-place.
+    if (hydra3::query_device_profile().is_h100) {
+        for (float& g : ga_h) {
+            g /= static_cast<float>(kAcc);
+        }
+    }
     ps.copy_f32_to_host(ws_h, nullptr);
     pa.copy_f32_to_host(wa_h, nullptr);
+    EXPECT_NEAR(single_grad_norm, acc_grad_norm, 1.0e-5F);
     EXPECT_LT(max_abs_diff(gs_h, ga_h), 1.0e-5F);
     EXPECT_GT(max_abs_diff(ws_h, w0), 1.0e-5F);
     EXPECT_LT(max_abs_diff(ws_h, wa_h), 1.0e-5F);
