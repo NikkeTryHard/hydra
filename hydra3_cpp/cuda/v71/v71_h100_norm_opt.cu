@@ -788,9 +788,12 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         };
         st_global_cs_f4(m4 + i4, mv);
         st_global_cs_f4(v4 + i4, vv);
-        if (wn.x != wv.x || wn.y != wv.y || wn.z != wv.z || wn.w != wv.w) {
+        const std::uint32_t chg_mask = ((wn.x != wv.x) ? 1U : 0U) | ((wn.y != wv.y) ? 2U : 0U) |
+            ((wn.z != wv.z) ? 4U : 0U) | ((wn.w != wv.w) ? 8U : 0U);
+        if (chg_mask != 0U) {
             st_global_cs_f4(p4 + i4, wn);
             if (pb4 != nullptr) {
+                uint2 out_b{};
                 if (cfg.fair_cast_sr) {
                     const std::uint64_t r64 = splitmix64_vec4(cfg.sr_seed, eff_step, i4);
                     const __nv_bfloat16 b0 =
@@ -803,15 +806,33 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
                         sr_cast_f32_to_bf16(wn.w, static_cast<std::uint32_t>(r64 >> 48U));
                     const __nv_bfloat162 lo{b0, b1};
                     const __nv_bfloat162 hi{b2, b3};
-                    st_global_cs_u2(
-                        pb4 + i4,
-                        make_uint2(
-                            *reinterpret_cast<const unsigned int*>(&lo),
-                            *reinterpret_cast<const unsigned int*>(&hi)
-                        )
+                    out_b = make_uint2(
+                        *reinterpret_cast<const unsigned int*>(&lo),
+                        *reinterpret_cast<const unsigned int*>(&hi)
                     );
                 } else {
-                    st_global_cs_u2(pb4 + i4, make_uint2(f2u(wn.x, wn.y), f2u(wn.z, wn.w)));
+                    out_b = make_uint2(f2u(wn.x, wn.y), f2u(wn.z, wn.w));
+                }
+                if (chg_mask == 0xFU) {
+                    st_global_cs_u2(pb4 + i4, out_b);
+                } else {
+                    // Write only changed lanes so frozen/zero-grad siblings stay bit-exact without
+                    // reading potentially uninitialized BF16 shadow buffers.
+                    const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&out_b.x);
+                    const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&out_b.y);
+                    __nv_bfloat16* const pb_lane = v.param_bf16 + (i4 * 4U);
+                    if ((chg_mask & 1U) != 0U) {
+                        pb_lane[0] = lo.x;
+                    }
+                    if ((chg_mask & 2U) != 0U) {
+                        pb_lane[1] = lo.y;
+                    }
+                    if ((chg_mask & 4U) != 0U) {
+                        pb_lane[2] = hi.x;
+                    }
+                    if ((chg_mask & 8U) != 0U) {
+                        pb_lane[3] = hi.y;
+                    }
                 }
             }
         }
@@ -924,7 +945,7 @@ bool try_launch_v71_rmsnorm_fwd_bf16_h100(
     const int cap = std::max(1, query_cur_sm_count() * 8);
     const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
     v71_rmsnorm_fwd_bf16_h100_kernel<<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool try_launch_v71_rmsnorm_bwd_bf16_h100(
@@ -958,7 +979,7 @@ bool try_launch_v71_rmsnorm_bwd_bf16_h100(
     } else {
         v71_rmsnorm_bwd_bf16_h100_kernel<false, false><<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
     }
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool try_launch_v71_grad_norm_sq_h100(
@@ -984,7 +1005,7 @@ bool try_launch_v71_grad_norm_sq_h100(
         d_nonfinite_out,
         grad_scale
     );
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool try_launch_v71_cautious_adamw_step_h100(
@@ -1016,7 +1037,7 @@ bool try_launch_v71_cautious_adamw_step_h100(
         bc1_inv,
         bc2_inv
     );
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool try_launch_v71_simbav2_weight_l2_proj_dual_h100(
@@ -1053,7 +1074,7 @@ bool try_launch_v71_simbav2_weight_l2_proj_dual_h100(
     }
 #endif
     v71_simbav2_weight_l2_proj_dual_h100_kernel<<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 }  // namespace hydra3::v71::kernels

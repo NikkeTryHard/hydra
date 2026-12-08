@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/h100_ffn_evt.cuh"
@@ -20,33 +21,6 @@
 namespace hydra3::v71 {
 
 namespace detail {
-
-struct V71LinearFwdArgs {
-    CublasLtContext* cublas = nullptr;
-    PrecisionMode precision = PrecisionMode::Fp32;
-    int m = 0;
-    int n = 0;
-    int k = 0;
-    const float* x_f32 = nullptr;
-    const float* w_f32 = nullptr;
-    const __nv_bfloat16* w_bf16 = nullptr;
-    const float* bias_f32 = nullptr;
-    float* y_f32 = nullptr;
-    __nv_bfloat16* bf16_x = nullptr;
-    bool accumulate = false;
-};
-
-void v71_add_roles_f32(
-    float* stem,
-    const float* roles,
-    int batch,
-    int seq_len,
-    int width,
-    cudaStream_t s
-);
-void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s);
-void v71_add_bias_f32(float* y, const float* bias, int rows, int cols, cudaStream_t s);
-void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s);
 
 void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
     if (a.m <= 0 || a.n <= 0 || a.k <= 0) {
@@ -65,7 +39,7 @@ void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
             GemmEpilogue::Default,
             a.accumulate
         };
-        if (a.bias_f32 != nullptr && !a.accumulate) {
+        if (a.bias_f32 != nullptr && !a.accumulate && hydra3::query_device_profile().is_h100) {
             const GemmKey bias_key{
                 a.m,
                 a.n,
@@ -98,17 +72,6 @@ void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s) {
     }
     v71_linear_fwd(a, s);
 }
-
-void v71_gather_token_slice(
-    const float* enc_h,
-    float* out,
-    int batch,
-    int start_tok,
-    int count,
-    int width,
-    cudaStream_t s
-);
-void v71_gather_b3_pair(const float* enc_h, float* b3_in, int batch, int width, cudaStream_t s);
 
 void v71_pin_h100_l2_window(
     cudaStream_t stream,
@@ -319,8 +282,9 @@ void V71PolicyTrainer::forward(
     const int enc_strip = g4_w5 ? resolve_h100_enc_strip(B, dev_prof) : 0;
     const bool use_strip = (enc_strip > 0);
     ws.h100_enc_strip_active = enc_strip;
-    ws.h100_ff_pre_has_bias = false;
-    bool first_ff_sublayer = true;
+    for (V71BlockActs& blk : ws.blocks) {
+        blk.h100_ff_pre_has_bias = false;
+    }
     const bool store_attn_raw = is_h100 && detail::h100_attn_store_raw();
     const int num_strips = use_strip ? (B / enc_strip) : 1;
     const int B_s = use_strip ? enc_strip : B;
@@ -333,8 +297,8 @@ void V71PolicyTrainer::forward(
         (ws.ar_coeff_bf16 != nullptr);
 
     // Overlap d_enc_h zeroing on aux_stream with encoder forward on Hopper (joined in backward_heads).
-    const bool async_zero_dench = is_h100 && g4_w5 && !use_strip && (aux_stream_ != nullptr) &&
-        (ev_dy_ready_[3] != nullptr) && (ev_dw_free_[3] != nullptr);
+    const bool async_zero_dench = in.expect_backward && is_h100 && g4_w5 && !use_strip &&
+        (aux_stream_ != nullptr) && (ev_dy_ready_[3] != nullptr) && (ev_dw_free_[3] != nullptr);
     if (async_zero_dench) {
         const std::size_t enc_elems =
             static_cast<std::size_t>(B) * static_cast<std::size_t>(kTokenCount) * w_sz;
@@ -719,7 +683,7 @@ void V71PolicyTrainer::forward(
             );
             if (g4_w4) {
                 bool used_evt = false;
-                if (is_h100 && (first_ff_sublayer || ws.h100_ff_pre_has_bias)) {
+                if (is_h100 && (strip_i == 0 || ws.blocks[lu].h100_ff_pre_has_bias)) {
                     const kernels::H100Ff0GeluEvtArgs ff0_args{
                         BT_s,
                         F,
@@ -732,9 +696,8 @@ void V71PolicyTrainer::forward(
                     };
                     used_evt = kernels::try_launch_v71_ff0_fwd_bias_gelu_h100(ff0_args, stream);
                 }
-                if (first_ff_sublayer) {
-                    ws.h100_ff_pre_has_bias = used_evt;
-                    first_ff_sublayer = false;
+                if (strip_i == 0) {
+                    ws.blocks[lu].h100_ff_pre_has_bias = used_evt;
                 }
                 if (!used_evt) {
                     lin_pre_bf16_out(BT_s, F, W, ba.ln_ff_bf16, b_ids.ff0_w, ba.ff_pre_bf16);

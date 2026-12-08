@@ -725,7 +725,7 @@ TEST(V71Ddp, ActiveRowCriticCompactionBitExactParity) {
     params.sync_bf16_from_f32(false, 0ULL, 0U, s_ref.s);
 
     V71TrainWorkspace ws_ref(cfg, kB, kCandCap, PrecisionMode::Bf16Sr);
-    V71TrainWorkspace ws_cmp(cfg, kB, kCandCap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_cmp(cfg, kB, kCandCap, PrecisionMode::Bf16Sr, /*force_crit_compact=*/true);
     ASSERT_GE(ws_cmp.crit_compact_cap, kCritCap);
     V71OptimState opt_ref(params);
     V71OptimState opt_cmp(params);

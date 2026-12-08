@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
@@ -17,23 +18,6 @@
 namespace hydra3::v71 {
 
 namespace detail {
-
-struct V71LinearFwdArgs {
-    CublasLtContext* cublas = nullptr;
-    PrecisionMode precision = PrecisionMode::Fp32;
-    int m = 0;
-    int n = 0;
-    int k = 0;
-    const float* x_f32 = nullptr;
-    const float* w_f32 = nullptr;
-    const __nv_bfloat16* w_bf16 = nullptr;
-    const float* bias_f32 = nullptr;
-    float* y_f32 = nullptr;
-    __nv_bfloat16* bf16_x = nullptr;
-    bool accumulate = false;
-};
-
-void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s);
 
 namespace {
 
@@ -233,7 +217,7 @@ void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s) {
             GemmEpilogue::Default,
             a.accumulate
         };
-        if (a.bias_f32 != nullptr && !a.accumulate) {
+        if (a.bias_f32 != nullptr && !a.accumulate && hydra3::query_device_profile().is_h100) {
             const GemmKey bias_key{
                 a.m,
                 a.n,

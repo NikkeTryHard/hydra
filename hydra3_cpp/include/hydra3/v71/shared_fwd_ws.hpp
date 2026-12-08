@@ -244,7 +244,10 @@ private:
         std::uintptr_t ws_ptr = 0U;
         std::uintptr_t ws_tok_ptr = 0U;
         std::uintptr_t ws_vbank_ptr = 0U;
+        int device_id = 0;
         int tier = 0;
+        std::uint32_t logit_softcap_bits = 0U;
+        std::uint32_t rms_eps_bits = 0U;
         std::uint8_t flags = 0U;  // bit0: is_priv_critic, bit1: want_hl, bit2: bf16
 
         bool operator==(const CacheKey& o) const noexcept = default;
@@ -252,19 +255,25 @@ private:
 
     struct CacheKeyHash {
         std::size_t operator()(const CacheKey& k) const noexcept {
-            std::size_t h = k.params_ptr ^ (k.params_bf16_ptr * 0x9E3779B97F4A7C15ULL);
-            h ^= (k.cublas_ptr * 0xBF58476D1CE4E5B9ULL);
-            h ^= (k.ws_ptr * 0x94D049BB133111EBULL);
-            h ^= (k.ws_tok_ptr * 0x517CC1B727220A95ULL);
-            h ^= (k.ws_vbank_ptr * 0x2545F4914F6CDD1DULL);
-            h ^= (static_cast<std::size_t>(k.tier) << 1U) ^
+            std::size_t h = k.params_ptr ^ (k.params_bf16_ptr * std::size_t{0x9E3779B97F4A7C15ULL});
+            h ^= (k.cublas_ptr * std::size_t{0xBF58476D1CE4E5B9ULL});
+            h ^= (k.ws_ptr * std::size_t{0x94D049BB133111EBULL});
+            h ^= (k.ws_tok_ptr * std::size_t{0x517CC1B727220A95ULL});
+            h ^= (k.ws_vbank_ptr * std::size_t{0x2545F4914F6CDD1DULL});
+            h ^=
+                (static_cast<std::size_t>(static_cast<std::uint32_t>(k.device_id)) *
+                 std::size_t{0xD6E8FEB86659FD93ULL});
+            h ^=
+                (static_cast<std::size_t>(k.logit_softcap_bits) *
+                 std::size_t{0xA0761D6478BD642FULL});
+            h ^= (static_cast<std::size_t>(k.rms_eps_bits) * std::size_t{0xE7037ED1A0B428DBULL});
+            h ^= (static_cast<std::size_t>(static_cast<std::uint32_t>(k.tier)) << 1U) ^
                 (static_cast<std::size_t>(k.flags) << 8U);
             return h;
         }
     };
 
     struct GraphEntry {
-        cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
 

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
@@ -169,7 +170,8 @@ V71TrainWorkspace::V71TrainWorkspace(
     V71ModelConfig cfg_in,
     int max_batch_in,
     int max_cands_in,
-    PrecisionMode precision_in
+    PrecisionMode precision_in,
+    bool force_crit_compact
 )
     : cfg(cfg_in),
       precision(precision_in),
@@ -202,7 +204,7 @@ V71TrainWorkspace::V71TrainWorkspace(
     const bool has_scorer = (!cfg.is_priv_critic && mc > 0U);
     const bool has_belief = (!cfg.is_priv_critic && cfg.enable_belief_heads);
     const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
-    const bool alloc_crit_compact = dev_prof.is_h100 || (max_batch_in <= 64);
+    const bool alloc_crit_compact = dev_prof.is_h100 || force_crit_compact;
     crit_compact_cap =
         alloc_crit_compact ? ((max_batch_in >= 128) ? (max_batch_in / 2) : max_batch_in) : 0;
     const auto cc = static_cast<std::size_t>(crit_compact_cap);
@@ -517,6 +519,9 @@ V71TrainWorkspace::V71TrainWorkspace(
 }
 
 void V71PolicyTrainer::release_aux_resources() noexcept {
+    if (aux_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(aux_stream_);
+    }
     for (int i = 0; i < 4; ++i) {
         if (ev_dw_free_[i] != nullptr) {
             (void)cudaEventDestroy(ev_dw_free_[i]);
@@ -535,23 +540,24 @@ void V71PolicyTrainer::release_aux_resources() noexcept {
 }
 
 V71PolicyTrainer::V71PolicyTrainer(std::size_t cublas_ws_bytes, bool allow_inplace_reduction)
-    : cublas_(cublas_ws_bytes, allow_inplace_reduction) {
+    : cublas_(cublas_ws_bytes, allow_inplace_reduction),
+      allow_inplace_reduction_(allow_inplace_reduction) {
     if (!hydra3::query_device_profile().is_g4) {
         return;
     }
     try {
         const std::size_t aux_ws =
             std::min<std::size_t>(cublas_ws_bytes, std::size_t{64U} * 1024U * 1024U);
-        aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, allow_inplace_reduction);
+        aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, allow_inplace_reduction_);
         int least_pri = 0;
         int greatest_pri = 0;
         cuda_check(
             cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
             "V71PolicyTrainer stream priority range"
         );
-        (void)least_pri;
+        const int aux_pri = aux_train_stream_priority(least_pri, greatest_pri);
         cuda_check(
-            cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, greatest_pri),
+            cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_pri),
             "V71PolicyTrainer create aux_stream"
         );
         for (int i = 0; i < 4; ++i) {

@@ -412,7 +412,9 @@ struct V71LeagueRolloutCollector::Impl {
 
     Ws& ws(WsPtr& s, const V71PolicyParams& pr, int nb, int nc) {
         if (!fits(s, pr, nb, nc)) {
-            s = std::make_unique<Ws>(pr.config(), mg, nc > 0 ? cap : 0, pr.precision());
+            const int alloc_b = std::max(mg, nb);
+            const int alloc_c = (nc > 0) ? std::max(cap, nc) : 0;
+            s = std::make_unique<Ws>(pr.config(), alloc_b, alloc_c, pr.precision());
         }
         return *s;
     }

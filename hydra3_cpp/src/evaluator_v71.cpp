@@ -40,6 +40,16 @@ void cp(void* d, const void* s, std::size_t n, cudaMemcpyKind k, cudaStream_t st
     }
 }
 
+[[nodiscard]] bool workspace_configs_match(
+    const V71ModelConfig& a,
+    const V71ModelConfig& b
+) noexcept {
+    return a.depth == b.depth && a.width == b.width && a.heads == b.heads && a.ff == b.ff &&
+        a.token_width == b.token_width && a.pma_seeds == b.pma_seeds &&
+        a.critic_classes == b.critic_classes && a.hl_gauss_bins == b.hl_gauss_bins &&
+        a.is_priv_critic == b.is_priv_critic && a.enable_belief_heads == b.enable_belief_heads;
+}
+
 struct SideCombat {
     std::uint64_t ron = 0U, tsumo = 0U, houjuu = 0U, rii_opp = 0U, rii_take = 0U;
     std::uint64_t call_opp = 0U, call_take = 0U, orii_opp = 0U, orii_take = 0U;
@@ -338,8 +348,7 @@ V71EvalResult evaluate_v71_paired_gpu(
     const int max_a = compute_safe_cand_cap(max_g);
     EvalState st(max_g, max_a, stream);
     V71ForwardWorkspace ws_cand(cand_p->config(), max_g, max_a, eval_precision);
-    const bool dif = cand_p->total_numel() != ref_p->total_numel() ||
-        cand_p->config().width != ref_p->config().width;
+    const bool dif = !workspace_configs_match(cand_p->config(), ref_p->config());
     auto ws_ref_own = dif
         ? std::make_unique<V71ForwardWorkspace>(ref_p->config(), max_g, max_a, eval_precision)
         : nullptr;
@@ -442,7 +451,16 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     };
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string_view a = args[i];
-        if (a == "--v71" || a == "--arch=v7.1" || (a == "--arch" && ps(i, a) == "v7.1")) {
+        if (a == "--arch") {
+            const std::string_view val = ps(i, a);
+            if (val != "v7.1") {
+                throw std::invalid_argument(
+                    "unsupported --arch for v7.1 eval (expected v7.1): " + std::string(val)
+                );
+            }
+            continue;
+        }
+        if (a == "--v71" || a == "--arch=v7.1") {
             continue;
         }
         if (a == "--candidate" || a == "--a" || a == "--ckpt" || a == "--reference" || a == "--b") {

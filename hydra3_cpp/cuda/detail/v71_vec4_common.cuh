@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 #include "hydra3/g4_profile.hpp"
@@ -14,14 +15,19 @@ namespace hydra3::v71::kernels::detail {
     static thread_local int cached_sm = 48;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return 48;
     }
     if (dev != cached_dev) {
-        int sm = 48;
-        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-            sm > 0) {
-            cached_sm = sm;
+        int sm = 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 48;
         }
+        if (sm <= 0) {
+            return 48;
+        }
+        cached_sm = sm;
         cached_dev = dev;
     }
     return cached_sm;
@@ -38,15 +44,16 @@ namespace hydra3::v71::kernels::detail {
     static thread_local std::size_t cached_l2 = 0U;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return 0U;
     }
     if (dev != cached_dev) {
         int l2 = 0;
-        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0) {
-            cached_l2 = static_cast<std::size_t>(l2);
-        } else {
-            cached_l2 = 0U;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0U;
         }
+        cached_l2 = (l2 > 0) ? static_cast<std::size_t>(l2) : 0U;
         cached_dev = dev;
     }
     return cached_l2;
@@ -57,13 +64,16 @@ namespace hydra3::v71::kernels::detail {
     static thread_local bool cached_hopper = false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return false;
     }
     if (dev != cached_dev) {
         int major = 0;
-        cached_hopper = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
-                         cudaSuccess) &&
-            (major == 9);
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        cached_hopper = (major == 9);
         cached_dev = dev;
     }
     return cached_hopper;

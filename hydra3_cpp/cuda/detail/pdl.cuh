@@ -2,7 +2,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 
 namespace hydra3::kernels::detail {
@@ -20,15 +22,41 @@ __device__ __forceinline__ void pdl_wait() noexcept {
 }
 
 inline bool pdl_supported() noexcept {
-    static const bool supported = []() noexcept {
-        int dev = 0;
-        int major = 0;
-        return (cudaGetDevice(&dev) == cudaSuccess) &&
-            (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
-             cudaSuccess) &&
-            (major >= 9);
-    }();
-    return supported;
+    static constexpr int kMaxDevices = 64;
+
+    struct PdlCache {
+        std::atomic<std::int8_t> cached[kMaxDevices];
+
+        PdlCache() noexcept {
+            for (auto& slot : cached) {
+                slot.store(std::int8_t{-1}, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    static PdlCache cache;
+
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (dev >= 0 && dev < kMaxDevices) {
+        const std::int8_t v = cache.cached[dev].load(std::memory_order_relaxed);
+        if (v >= 0) {
+            return v != 0;
+        }
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const bool sup = (major >= 9);
+    if (dev >= 0 && dev < kMaxDevices) {
+        cache.cached[dev].store(sup ? std::int8_t{1} : std::int8_t{0}, std::memory_order_relaxed);
+    }
+    return sup;
 }
 
 inline cudaLaunchConfig_t launch_config_pdl(

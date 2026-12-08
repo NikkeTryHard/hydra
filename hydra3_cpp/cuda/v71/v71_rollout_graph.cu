@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -335,10 +336,6 @@ void destroy_graph_entry(EntryT& entry) noexcept {
     if (entry.exec != nullptr) {
         (void)cudaGraphExecDestroy(entry.exec);
         entry.exec = nullptr;
-    }
-    if (entry.graph != nullptr) {
-        (void)cudaGraphDestroy(entry.graph);
-        entry.graph = nullptr;
     }
 }
 
@@ -765,6 +762,8 @@ void V71RolloutGraphRunner::forward(
 
     stage_rollout_inputs(shared_ws, cfg, in, bucket_b, is_priv, stream);
 
+    int device_id = 0;
+    cuda_check(cudaGetDevice(&device_id), "V71RolloutGraphRunner get device");
     const bool want_hl = (out.value_hl_out != nullptr);
     const auto flags = static_cast<std::uint8_t>(
         (is_priv ? 1U : 0U) | (want_hl ? 2U : 0U) |
@@ -777,7 +776,10 @@ void V71RolloutGraphRunner::forward(
         reinterpret_cast<std::uintptr_t>(&shared_ws),
         reinterpret_cast<std::uintptr_t>(shared_ws.stage_tokens_f32()),
         reinterpret_cast<std::uintptr_t>(shared_ws.workspace().v_bank),
+        device_id,
         tier,
+        std::bit_cast<std::uint32_t>(cfg.logit_softcap),
+        std::bit_cast<std::uint32_t>(cfg.rms_eps),
         flags
     };
 
@@ -827,10 +829,12 @@ void V71RolloutGraphRunner::forward(
             cudaGraphInstantiate(&guard.exec, guard.graph, 0),
             "V71RolloutGraphRunner instantiate"
         );
-
-        const GraphEntry entry{guard.graph, guard.exec};
-        cache_.emplace(key, entry);
+        // Destroy raw cudaGraph_t immediately; only cudaGraphExec_t is needed for replay.
+        (void)cudaGraphDestroy(guard.graph);
         guard.graph = nullptr;
+
+        const GraphEntry entry{guard.exec};
+        cache_.emplace(key, entry);
         guard.exec = nullptr;
         exec = entry.exec;
         ++stats_.graph_captures;

@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -253,17 +254,43 @@ __device__ __forceinline__ void unpack_64b_row_quad(uint4 v, int q_id, std::uint
 #endif  // HYDRA3_SM120A_MXFP8
 
 inline int query_sm_count() noexcept {
-    static int sm_count = []() {
-        int dev = 0;
-        int n_sms = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-            n_sms > 0) {
-            return n_sms;
+    static constexpr int kMaxDevices = 64;
+
+    struct SmCountCache {
+        std::atomic<int> cached[kMaxDevices];
+
+        SmCountCache() noexcept {
+            for (auto& slot : cached) {
+                slot.store(0, std::memory_order_relaxed);
+            }
         }
+    };
+
+    static SmCountCache cache;
+
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return 48;
-    }();
-    return sm_count;
+    }
+    if (dev >= 0 && dev < kMaxDevices) {
+        const int v = cache.cached[dev].load(std::memory_order_relaxed);
+        if (v > 0) {
+            return v;
+        }
+    }
+    int n_sms = 0;
+    if (cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 48;
+    }
+    if (n_sms <= 0) {
+        return 48;
+    }
+    if (dev >= 0 && dev < kMaxDevices) {
+        cache.cached[dev].store(n_sms, std::memory_order_relaxed);
+    }
+    return n_sms;
 }
 
 inline bool stream_is_capturing(cudaStream_t stream) noexcept {

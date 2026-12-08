@@ -137,6 +137,28 @@ void del_stream(cudaStream_t s) noexcept {
     (void)cudaStreamDestroy(s);
 }
 
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+
+    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
+
+    ~StreamSyncGuard() noexcept {
+        if (armed) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    void disarm() noexcept {
+        armed = false;
+    }
+
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
+};
+
 struct WeightDiagOut {
     double enc_l2_snr = 1.0;
     double enc_win_cos = 0.0;
@@ -353,10 +375,12 @@ void run_val_bc(const H3BcManifest* m, const O& o, const PP& a, Run& r, U3 g, cu
 
 std::unique_ptr<PP> clone_p(const PP& x, cudaStream_t s) {
     auto p = std::make_unique<PP>(x.config(), x.precision());
+    StreamSyncGuard unwind_sync(s);
     cuda_check(cudaMemcpyAsync(p->f32_base(), x.f32_base(), x.total_numel() * 4U, kD2D, s), "cp");
     if (p->precision() == PrecisionMode::Bf16Sr) {
         p->sync_bf16_from_f32(false, 0ULL, 0U, s);
     }
+    unwind_sync.disarm();
     return p;
 }
 
@@ -577,8 +601,16 @@ V71PpoOptions parse_v71_ppo_options(const std::vector<std::string>& args) {
     o.raw_argv = args;
     for (sz i = 1U; i < args.size(); ++i) {
         const std::string_view a = args[i];
-        if (a == "--v71" || a == "--arch=v7.1" || (a == "--arch" && req(args, i, a) == "v7.1") ||
-            match_opt(args, i, o)) {
+        if (a == "--arch") {
+            const auto val = req(args, i, a);
+            if (val != "v7.1") {
+                throw std::invalid_argument(
+                    "unsupported --arch for v7.1 ppo (expected v7.1): " + std::string(val)
+                );
+            }
+            continue;
+        }
+        if (a == "--v71" || a == "--arch=v7.1" || match_opt(args, i, o)) {
             continue;
         }
         if (a == "--tables" || a == "--run-id") {
@@ -618,6 +650,11 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     if (o.init_path.empty() || o.out_path.empty()) {
         throw std::invalid_argument("v7.1 ppo requires --init and --out checkpoints");
     }
+    if (o.chord_coef > 0.0F) {
+        throw std::invalid_argument(
+            "--chord-coef > 0 is not yet implemented in v7.1 PPO (would be a silent no-op)"
+        );
+    }
     const mahcu::TableSet tb = cli::load_mahcu_tables(o.tables_dir);
     cudaStream_t raw_s = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&raw_s, cudaStreamNonBlocking), "ppo stream");
@@ -644,6 +681,8 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         pr[1] = clone_p(*pr[0], raw_s);
         po = std::make_unique<V71OptimState>(*pr[0]);
     }
+    // Syncs `raw_s` before po/pr/ema/anc/ao/act destroy if setup throws before `final_sync`.
+    const StreamSyncGuard setup_sync(raw_s);
     V71CrnEmaState crn_ema{};
     V71AdaptiveEntropyState ent{};
     ent.init_from_options(o);
@@ -691,28 +730,39 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
             pl.save_stats_json(lstats);
         }
     };
-    auto pbest = ld(o.best_out, !o.best_out.empty() && is_v71_checkpoint(o.best_out));
+    const bool loaded_best = !o.best_out.empty() && is_v71_checkpoint(o.best_out);
+    auto pbest = ld(o.best_out, loaded_best);
+    // Declared AFTER all device-owning objects so `raw_s` ALWAYS syncs before any GpuArena /
+    // CublasLtContext destructor runs on normal return or exception unwind.
+    const StreamSyncGuard final_sync(raw_s);
     double best_pt = -1.0e30;
-    bool has_best = false;
+    bool has_best = loaded_best;
+    bool best_pt_ready = !loaded_best;
     auto do_eval = [&](std::string_view tr, int en, int blk, int g1, u64 dg, const char* tag) {
         if (blk > 0 && en > 0 && g1 % en == 0) {
             const auto ep = o.eval_precision;
             const int cb = o.eval_cohort_blocks;
-            auto evf = [&](const PP& ref, const char* tg2, u64 k) {
+            auto evf = [&](const PP& cand, const PP& ref, const char* tg2, u64 k) {
                 const u64 sd = derive_seed(o.seed, tg2, k);
-                return evaluate_v71_paired_gpu(tb.view, act, ref, run, blk, sd, ep, cb, raw_s);
+                return evaluate_v71_paired_gpu(tb.view, cand, ref, run, blk, sd, ep, cb, raw_s);
             };
-            const auto ev = evf(*anc, tag, dg);
+            if (has_best && !best_pt_ready) {
+                best_pt = evf(*pbest, *anc, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
+                best_pt_ready = true;
+            }
+            const auto ev = evf(act, *anc, tag, dg);
             std::array<double, 3> m3{has_best ? best_pt : 0.0, 0.0, 0.0};
             if (tr == "tier2_audit") {
-                m3[1] = evf(*pbest, "v71/eval/prev_best", dg).core.delta_pt_10d;
-                m3[2] = evf(*anc, "v71/eval/fixed", 0U).core.delta_pt_10d - ev.core.delta_pt_10d;
+                m3[1] = evf(act, *pbest, "v71/eval/prev_best", dg).core.delta_pt_10d;
+                m3[2] =
+                    evf(act, *anc, "v71/eval/fixed", 0U).core.delta_pt_10d - ev.core.delta_pt_10d;
             }
             const bool sig = ev.core.has_ci ? (ev.core.ci_high < 0.0) : (ev.core.rank_delta < 0.0);
             // ci_high < 0 => cand > anchor
             const bool ib = sig && (!has_best || ev.core.delta_pt_10d > best_pt);
             if (ib) {
                 has_best = true;
+                best_pt_ready = true;
                 tie(best_pt, m3[0]) = tuple{ev.core.delta_pt_10d, ev.core.delta_pt_10d};
                 pbest = clone_p(act, raw_s);
                 if (!o.best_out.empty()) {

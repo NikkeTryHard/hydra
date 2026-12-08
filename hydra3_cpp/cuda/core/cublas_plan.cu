@@ -23,71 +23,45 @@
 
 namespace hydra3 {
 
-namespace detail {
-
-struct CublasProbeInput {
-    cublasLtHandle_t handle = nullptr;
-    const GemmKey* key = nullptr;
-    const CachedPlan* plan = nullptr;
-    const void* probe_a = nullptr;
-    const void* probe_b = nullptr;
-    const void* probe_c = nullptr;
-    void* probe_d = nullptr;
-    void* workspace = nullptr;
-    std::size_t max_ws = 0U;
-    bool allow_inplace = false;
-    bool fast_probe = false;
-    cudaStream_t stream = nullptr;
-};
-
-[[nodiscard]] bool is_fp32_or_tf32_dtype(GemmDtype dt) noexcept;
-[[nodiscard]] bool cublas_algo_allowed(
-    const cublasLtMatmulAlgo_t& algo,
-    bool allow_inplace
-) noexcept;
-[[nodiscard]] bool cublas_algo_is_streamk(
-    const cublasLtMatmulAlgo_t& algo,
-    std::size_t ws_bytes
-) noexcept;
-[[nodiscard]] bool build_fp32_tf32_descriptors(
-    const GemmKey& key,
-    GemmEpilogue ep_try,
-    CachedPlan& out
-);
-[[nodiscard]] bool cublas_time_probe_candidate(
-    const CublasProbeInput& in,
-    cudaEvent_t ev0,
-    cudaEvent_t ev1,
-    const cublasLtMatmulAlgo_t& algo,
-    std::size_t ws_bytes,
-    float& out_ms
-);
-[[nodiscard]] int cublas_query_heuristics(
-    const CublasProbeInput& in,
-    std::size_t max_ws,
-    std::uint32_t red_mask,
-    int max_cand,
-    cublasLtMatmulHeuristicResult_t* results
-);
-[[nodiscard]] int cublas_append_unique_heuristics(
-    cublasLtMatmulHeuristicResult_t* dst,
-    int dst_count,
-    int dst_cap,
-    const cublasLtMatmulHeuristicResult_t* src,
-    int src_count
-) noexcept;
-[[nodiscard]] bool cublas_pick_fast_candidate(
-    const CublasProbeInput& in,
-    const cublasLtMatmulHeuristicResult_t* results,
-    int found,
-    bool reject_streamk,
-    cublasLtMatmulAlgo_t& out_algo,
-    std::size_t& out_ws
-) noexcept;
-
-}  // namespace detail
-
 namespace {
+
+struct ScopedCudaDevice {
+    int prev_dev = -1;
+    bool restore = false;
+
+    explicit ScopedCudaDevice(int target_dev) noexcept {
+        if (target_dev < 0) {
+            return;
+        }
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess) {
+            if (cur == target_dev) {
+                return;
+            }
+            prev_dev = cur;
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (cudaSetDevice(target_dev) == cudaSuccess) {
+            restore = (prev_dev >= 0);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (restore && prev_dev >= 0) {
+            if (cudaSetDevice(prev_dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice(ScopedCudaDevice&&) = delete;
+    ScopedCudaDevice& operator=(ScopedCudaDevice&&) = delete;
+};
 
 template <typename Fn>
 struct ScopeGuard {
@@ -608,7 +582,8 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     cuda_check(cudaEventCreate(&ev0), "probe event create 0");
     cuda_check(cudaEventCreate(&ev1), "probe event create 1");
     ProbeSweepState st{in, prof, ev0, ev1, results, found, -1, reject_streamk};
-    if (prof.is_h100 && splitk_compute_type_ws_cap(prof) > 0U) {
+    const bool use_ws_cap = (splitk_compute_type_ws_cap(prof) > 0U);
+    if (use_ws_cap) {
         bool any_under_cap = false;
         for (int i = 0; i < found; ++i) {
             if (st.allowed(results[i], st.ws_limit(get_algo_reduction_scheme(results[i].algo)))) {
@@ -620,7 +595,7 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     }
     for (int i = 0; i < found; ++i) {
         const std::uint32_t red =
-            prof.is_h100 ? get_algo_reduction_scheme(results[i].algo) : kRedNone;
+            (prof.is_h100 || use_ws_cap) ? get_algo_reduction_scheme(results[i].algo) : kRedNone;
         const std::size_t ws_lim = st.ws_limit(red);
         if (st.allowed(results[i], ws_lim) &&
             st.try_score(results[i].algo, results[i].workspaceSize, red)) {
@@ -688,13 +663,25 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
 CublasLtContext::Impl::Impl(std::size_t ws_bytes, bool allow_inplace_red)
     : workspace_bytes(ws_bytes), allow_inplace(allow_inplace_red) {
     (void)probe_arena_registry();
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        dev_id = -1;
+    }
     detail::cublas_check(cublasLtCreate(&handle), "cublasLtCreate");
+    ScopeGuard handle_guard{[this]() noexcept {
+        if (handle != nullptr) {
+            (void)cublasLtDestroy(handle);
+            handle = nullptr;
+        }
+    }};
     if (workspace_bytes > 0U) {
         cuda_check(cudaMalloc(&workspace, workspace_bytes), "cublasLt workspace cudaMalloc");
     }
+    handle_guard.active = false;
 }
 
 CublasLtContext::Impl::~Impl() {
+    const ScopedCudaDevice dev_guard(dev_id);
     for (auto& [k, p] : plans) {
         p.destroy();
     }
@@ -750,8 +737,11 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         int cc_major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) !=
-                cudaSuccess ||
-            cc_major < 12) {
+                cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cc_major < 12) {
             return false;
         }
 #endif
@@ -912,6 +902,9 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
         );
     }
     detail::CachedPlan plan{};
+    ScopeGuard plan_guard{[&plan]() noexcept {
+        plan.destroy();
+    }};
     // FP32 parity and gradient checks always split the GELU, so they use the
     // exact erff() instead of cuBLASLt's tanh approximation. BF16 uses the
     // fused GELU_BIAS or GELU_AUX_BIAS epilogue unless cuBLASLt rejects it on
@@ -938,7 +931,10 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             );
         }
     }
-    auto [ins, _] = plans.emplace(key, plan);
+    auto [ins, inserted] = plans.emplace(key, plan);
+    if (inserted) {
+        plan_guard.active = false;
+    }
     return ins->second;
 }
 
@@ -957,11 +953,26 @@ bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
     if (impl_->plans.find(key) != impl_->plans.end()) {
         return true;
     }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
     detail::CachedPlan plan{};
+    ScopeGuard plan_guard{[&plan]() noexcept {
+        plan.destroy();
+    }};
     if (!impl_->try_build_with_fp8_tn_fallback(key, key.epilogue, plan, stream)) {
         return false;
     }
-    impl_->plans.emplace(key, plan);
+    auto [ins, inserted] = impl_->plans.emplace(key, plan);
+    (void)ins;
+    if (inserted) {
+        plan_guard.active = false;
+    }
     return true;
 }
 
@@ -977,6 +988,7 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
     if (this == &other || !impl_ || !other.impl_) {
         return;
     }
+    const ScopedCudaDevice dev_guard(impl_->dev_id);
     const std::size_t max_ws = impl_->workspace_bytes;
     for (const auto& [key, src] : other.impl_->plans) {
         if (impl_->plans.find(key) != impl_->plans.end()) {
@@ -1011,8 +1023,11 @@ void CublasLtContext::copy_plan_cache_from(const CublasLtContext& other) {
                 detail::fp8_tn_scratch_bytes(key, dst.fp8_tn_transpose_a, dst.fp8_tn_transpose_b)
             );
         }
-        impl_->plans.emplace(key, dst);
-        dst_guard.active = false;
+        auto [ins, inserted] = impl_->plans.emplace(key, dst);
+        (void)ins;
+        if (inserted) {
+            dst_guard.active = false;
+        }
     }
 }
 

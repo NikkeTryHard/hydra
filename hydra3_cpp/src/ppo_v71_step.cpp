@@ -6,6 +6,7 @@
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl_state.hpp"
 
@@ -269,21 +270,42 @@ void probe_g1(Ctx& c, int lb) {
     if (bp <= 0) {
         return;
     }
-    const auto& cf = c.m[0]->config();
+    const auto& p = *c.m[0];
+    const auto& cf = p.config();
     const auto nh = static_cast<sz>(cf.heads);
     const sz tot = static_cast<sz>(cf.depth) * nh;
-    const bool g4_w3 = (c.m[0]->precision() == PrecisionMode::Bf16Sr) &&
-        hydra3::query_device_profile().is_g4 && ((cf.width % 8) == 0) && ((cf.ff % 8) == 0) &&
-        (c.tws->v_bank_bf16 != nullptr) && !c.tws->blocks.empty() &&
-        (c.tws->blocks[0].ln_attn_bf16 != nullptr);
+    const DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool g4_w3 = (p.precision() == PrecisionMode::Bf16Sr) && dev_prof.is_g4 &&
+        ((cf.width % 8) == 0) && ((cf.ff % 8) == 0) && (c.tws->v_bank_bf16 != nullptr) &&
+        !c.tws->blocks.empty() && (c.tws->blocks[0].ln_attn_bf16 != nullptr);
     const bool g4_w4_base = g4_w3 && (cf.head_dim() == 64);
     VF hg(tot * 4U);
     cuda_check(cudaMemsetAsync(c.d_g1, 0, tot * 16U, c.s), "ppo v71 zero g1");
     for (int l = 0; l < cf.depth; ++l) {
-        const auto& bk = c.tws->blocks[static_cast<sz>(l)];
-        float* dg = c.d_g1 + static_cast<sz>(l) * nh * 4U;
+        const auto lu = static_cast<sz>(l);
+        const auto& bk = c.tws->blocks[lu];
+        const auto& b_ids = p.ids().blocks[lu];
+        float* dg = c.d_g1 + lu * nh * 4U;
         __nv_bfloat16* out_bf16 =
             (c.tws->dx_tmp0_bf16 != nullptr) ? c.tws->dx_tmp0_bf16 : bk.attn_gated_bf16;
+        if (dev_prof.is_h100 && g4_w4_base && bk.qgkv_bf16 != nullptr && out_bf16 != nullptr) {
+            const kernels::AttnG1FusedQkConfig
+                fq_cfg{bp, kTokenCount, cf.heads, cf.head_dim(), 0.125F, cf.rms_eps, true};
+            const kernels::AttnG1FusedQkFwdViews fq_v{
+                bk.qgkv_bf16,
+                p.f32_ptr(b_ids.q_norm),
+                p.f32_ptr(b_ids.k_norm),
+                out_bf16,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                dg
+            };
+            if (kernels::try_launch_v71_attn_g1_fused_qk_fwd_h100(fq_cfg, fq_v, c.s)) {
+                continue;
+            }
+        }
         if (g4_w4_base && bk.qgkv_bf16 != nullptr && bk.q_norm_bf16 != nullptr &&
             bk.k_norm_bf16 != nullptr && out_bf16 != nullptr) {
             kernels::AttnG1TcG4FwdViews av{};

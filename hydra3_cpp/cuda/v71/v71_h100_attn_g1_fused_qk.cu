@@ -1254,9 +1254,9 @@ void ensure_h100_fused_qk_smem_carveout(cudaStream_t s) noexcept {
     }
 }
 
-dim3 make_balanced_persistent_grid(int batch, int heads, int occ) noexcept {
-    const int sm_count = detail::query_cur_sm_count();
-    const int max_bph = std::min(batch, std::max(1, (sm_count * occ) / heads));
+dim3 make_balanced_persistent_grid(int batch, int heads, int occ, int sm_count) noexcept {
+    const int eff_sm = std::max(1, sm_count);
+    const int max_bph = std::min(batch, std::max(1, (eff_sm * occ) / heads));
     const int iters = (batch + max_bph - 1) / max_bph;
     const int opt_bph = (batch + iters - 1) / iters;
     return dim3(static_cast<unsigned int>(opt_bph), static_cast<unsigned int>(heads));
@@ -1277,7 +1277,8 @@ bool try_launch_v71_attn_g1_fused_qk_fwd_h100(
     }
     ensure_h100_fused_qk_smem_carveout(stream);
     const int occ = detail::query_cur_is_hopper() ? 9 : 6;
-    const dim3 grid = make_balanced_persistent_grid(cfg.batch, cfg.heads, occ);
+    const dim3 grid =
+        make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, detail::query_cur_sm_count());
     const bool write_raw = (v.attn_raw_bf16_out != nullptr);
     const bool health = cfg.compute_health && (v.g1_head_stats != nullptr);
     if (write_raw) {
@@ -1297,7 +1298,7 @@ bool try_launch_v71_attn_g1_fused_qk_fwd_h100(
                 <<<grid, kThreads, 0U, stream>>>(cfg, v);
         }
     }
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool try_launch_v71_attn_g1_fused_qk_bwd_h100(
@@ -1314,13 +1315,14 @@ bool try_launch_v71_attn_g1_fused_qk_bwd_h100(
     }
     ensure_h100_fused_qk_smem_carveout(stream);
     const int occ = detail::query_cur_is_hopper() ? 6 : 4;
-    const dim3 grid = make_balanced_persistent_grid(cfg.batch, cfg.heads, occ);
+    const dim3 grid =
+        make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, detail::query_cur_bwd_sm_count());
     if (v.attn_raw_bf16 == nullptr) {
         v71_attn_g1_fused_qk_bwd_h100_kernel<true><<<grid, kThreads, 0U, stream>>>(cfg, v);
     } else {
         v71_attn_g1_fused_qk_bwd_h100_kernel<false><<<grid, kThreads, 0U, stream>>>(cfg, v);
     }
-    return true;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 }  // namespace hydra3::v71::kernels

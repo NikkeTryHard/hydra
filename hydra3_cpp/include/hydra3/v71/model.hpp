@@ -272,6 +272,7 @@ struct V71ForwardInputs {
     const std::uint16_t* crit_active_idx = nullptr;
     int crit_active_count = 0;
     int crit_batch_cap = 0;  // 0 => uncompacted full batch
+    bool expect_backward = true;
 };
 
 struct V71ForwardOutputs {

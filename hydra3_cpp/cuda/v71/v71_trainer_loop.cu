@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
@@ -18,23 +19,6 @@
 namespace hydra3::v71 {
 
 namespace detail {
-
-struct V71BwdLinearArgs {
-    CublasLtContext* cublas = nullptr;
-    PrecisionMode mode = PrecisionMode::Fp32;
-    int m = 0;
-    int n = 0;
-    int k = 0;
-    const float* dy = nullptr;
-    const float* x_or_w_f32 = nullptr;
-    const __nv_bfloat16* w_bf16 = nullptr;
-    const __nv_bfloat16* x_bf16 = nullptr;
-    float* out_f32 = nullptr;
-    __nv_bfloat16* bf16_a = nullptr;
-    __nv_bfloat16* bf16_b = nullptr;
-    bool accumulate = false;
-    bool dy_already_bf16 = false;
-};
 
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s) {
     if (a.m <= 0 || a.n <= 0 || a.k <= 0) {
@@ -88,37 +72,6 @@ void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s) {
         a.cublas->linear_bwd_dw_fp32(a.m, a.n, a.k, a.dy, a.x_or_w_f32, a.out_f32, a.accumulate, s);
     }
 }
-
-void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s);
-void v71_roles_bwd_accum(const float* d, float* r, int b, int t, int w, cudaStream_t s);
-void v71_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
-void v71_pin_h100_l2_window(
-    cudaStream_t stream,
-    void* base_ptr,
-    std::size_t num_bytes,
-    bool is_h100
-) noexcept;
-[[nodiscard]] bool h100_attn_store_raw() noexcept;
-[[nodiscard]] V71BlockActs v71_slice_block_acts(
-    const V71BlockActs& src,
-    int strip_idx,
-    int strip_b,
-    int width,
-    int heads,
-    int ff
-) noexcept;
-
-struct V71EncBwdW3Ctx {
-    CublasLtContext* cublas = nullptr;
-    CublasLtContext* aux_cublas = nullptr;
-    const V71PolicyParams* params = nullptr;
-    V71TrainWorkspace* ws = nullptr;
-    V71OptimState* opt = nullptr;
-    cudaStream_t stream = nullptr;
-    cudaStream_t aux_stream = nullptr;
-    const cudaEvent_t* ev_dy_ready = nullptr;
-    const cudaEvent_t* ev_dw_free = nullptr;
-};
 
 void v71_backward_encoder_w3_g4_range(
     const V71EncBwdW3Ctx& ctx,
@@ -376,7 +329,7 @@ void v71_backward_encoder_w3_g4_range(
             pull_post(s_ff + 1, ba.ff_out_pre, ffp_bf, b_ids.post_ff_norm, ba.ff_post_rstd, s0);
             bool used_ff2_evt = false;
             int s1 = -1;
-            if (g4_w4 && is_h100 && ws.h100_ff_pre_has_bias && (dy_buf[0] != dy_buf[1])) {
+            if (g4_w4 && is_h100 && ba.h100_ff_pre_has_bias && (dy_buf[0] != dy_buf[1])) {
                 s1 = take_slot();
                 const bool dual_ff2 = use_dual && (ba.ff_act_bf16 != nullptr);
                 if (dual_ff2) {
@@ -441,7 +394,7 @@ void v71_backward_encoder_w3_g4_range(
                 if (s1 < 0) {
                     s1 = take_slot();
                 }
-                const bool need_bias = g4_w4 && !ws.h100_ff_pre_has_bias;
+                const bool need_bias = g4_w4 && !ba.h100_ff_pre_has_bias;
                 const float* fpre_f = g4_w4 ? kN : ba.ff_pre;
                 const float* fb = need_bias ? w(b_ids.ff0_b) : kN;
                 const Bf16* fpre_b = g4_w4 ? ba.ff_pre_bf16 : kN;
@@ -687,7 +640,7 @@ void V71PolicyTrainer::ensure_aux_ready() {
         if (!aux_cublas_) {
             const std::size_t aux_ws =
                 std::min<std::size_t>(prof.cublas_ws_bytes, std::size_t{64U} * 1024U * 1024U);
-            aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, true);
+            aux_cublas_ = std::make_unique<CublasLtContext>(aux_ws, allow_inplace_reduction_);
         }
         if (aux_stream_ == nullptr) {
             int least_pri = 0;

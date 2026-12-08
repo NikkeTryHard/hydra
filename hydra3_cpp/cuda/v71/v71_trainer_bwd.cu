@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <stdexcept>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
@@ -12,62 +13,6 @@
 #include "hydra3/v71/trainer.hpp"
 
 namespace hydra3::v71 {
-
-namespace detail {
-
-struct V71BwdLinearArgs {
-    CublasLtContext* cublas = nullptr;
-    PrecisionMode mode = PrecisionMode::Fp32;
-    int m = 0;
-    int n = 0;
-    int k = 0;
-    const float* dy = nullptr;
-    const float* x_or_w_f32 = nullptr;
-    const __nv_bfloat16* w_bf16 = nullptr;
-    const __nv_bfloat16* x_bf16 = nullptr;
-    float* out_f32 = nullptr;
-    __nv_bfloat16* bf16_a = nullptr;
-    __nv_bfloat16* bf16_b = nullptr;
-    bool accumulate = false;
-    bool dy_already_bf16 = false;
-};
-
-struct V71EncBwdW3Ctx {
-    CublasLtContext* cublas = nullptr;
-    CublasLtContext* aux_cublas = nullptr;
-    const V71PolicyParams* params = nullptr;
-    V71TrainWorkspace* ws = nullptr;
-    V71OptimState* opt = nullptr;
-    cudaStream_t stream = nullptr;
-    cudaStream_t aux_stream = nullptr;
-    const cudaEvent_t* ev_dy_ready = nullptr;
-    const cudaEvent_t* ev_dw_free = nullptr;
-};
-
-void v71_backward_encoder_w3_g4_range(
-    const V71EncBwdW3Ctx& ctx,
-    const V71ForwardInputs& in,
-    V71EncBwdRange range
-);
-void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in);
-
-void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
-void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s);
-void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaStream_t s);
-void v71_roles_bwd_accum(const float* d, float* r, int b, int t, int w, cudaStream_t s);
-void v71_gather_token_slice(const float* e, float* o, int b, int st, int c, int w, cudaStream_t s);
-void v71_scatter_add_token_slice(
-    const float* d,
-    float* e,
-    int b,
-    int st,
-    int c,
-    int w,
-    cudaStream_t s
-);
-void v71_scatter_add_b3_pair(const float* d, float* e, int b, int w, cudaStream_t s);
-
-}  // namespace detail
 
 namespace {
 

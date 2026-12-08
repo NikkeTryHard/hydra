@@ -80,6 +80,7 @@ using FnGetUniqueId = int (*)(NcclUniqueId*);
 using FnCommInitAll = int (*)(ncclComm_t*, int, const int*);
 using FnCommInitRankConfig = int (*)(ncclComm_t*, int, NcclUniqueId, int, NcclConfigV229*);
 using FnCommDestroy = int (*)(ncclComm_t);
+using FnCommAbort = int (*)(ncclComm_t);
 using FnGetErrorString = const char* (*)(int);
 using FnAllReduce = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, cudaStream_t);
 using FnBroadcast = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, cudaStream_t);
@@ -117,6 +118,7 @@ struct NcclApi {
     FnCommInitAll comm_init_all = nullptr;
     FnCommInitRankConfig comm_init_rank_config = nullptr;
     FnCommDestroy comm_destroy = nullptr;
+    FnCommAbort comm_abort = nullptr;
     FnGetErrorString get_error_string = nullptr;
     FnAllReduce all_reduce = nullptr;
     FnBroadcast broadcast = nullptr;
@@ -175,9 +177,10 @@ struct NcclApi {
             close();
             return "loaded NCCL library is missing required NCCL 2.x symbols";
         }
-        // Optional NCCL >= 2.14 symbols for communicator CTA bounding; fall back cleanly if absent.
+        // Optional NCCL >= 2.14 symbols for communicator CTA bounding / abort; fall back cleanly.
         (void)load_sym("ncclGetUniqueId", get_unique_id);
         (void)load_sym("ncclCommInitRankConfig", comm_init_rank_config);
+        (void)load_sym("ncclCommAbort", comm_abort);
         return {};
     }
 
@@ -191,6 +194,7 @@ struct NcclApi {
         comm_init_all = nullptr;
         comm_init_rank_config = nullptr;
         comm_destroy = nullptr;
+        comm_abort = nullptr;
         get_error_string = nullptr;
         all_reduce = nullptr;
         broadcast = nullptr;
@@ -213,7 +217,33 @@ struct NcclApi {
     return max_ctas;
 }
 
-[[nodiscard]] bool try_init_comms_with_config(
+enum class ConfigInitStatus : std::uint8_t {
+    Succeeded = 0,
+    FallbackToInitAll = 1,
+    FailedPartialGroup = 2,
+};
+
+void abort_or_destroy_comms(
+    const NcclApi& api,
+    std::span<const int> devs,
+    std::vector<ncclComm_t>& comms
+) noexcept {
+    for (std::size_t r = 0U; r < comms.size(); ++r) {
+        if (comms[r] != nullptr) {
+            if (r < devs.size()) {
+                (void)cudaSetDevice(devs[r]);
+            }
+            if (api.comm_abort != nullptr) {
+                (void)api.comm_abort(comms[r]);
+            } else if (api.comm_destroy != nullptr) {
+                (void)api.comm_destroy(comms[r]);
+            }
+            comms[r] = nullptr;
+        }
+    }
+}
+
+[[nodiscard]] ConfigInitStatus try_init_comms_with_config(
     const NcclApi& api,
     int nccl_ver,
     std::span<const int> devs,
@@ -222,11 +252,17 @@ struct NcclApi {
 ) noexcept {
     if (ctas <= 0 || nccl_ver < kNcclMinConfigVersion || api.get_unique_id == nullptr ||
         api.comm_init_rank_config == nullptr) {
-        return false;
+        return ConfigInitStatus::FallbackToInitAll;
+    }
+    for (const int dev : devs) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return ConfigInitStatus::FallbackToInitAll;
+        }
     }
     NcclUniqueId uid{};
     if (api.get_unique_id(&uid) != kNcclSuccess) {
-        return false;
+        return ConfigInitStatus::FallbackToInitAll;
     }
     NcclConfigV229 cfg{};
     cfg.version =
@@ -235,10 +271,11 @@ struct NcclApi {
     cfg.max_ctas = ctas;
 
     if (api.group_start() != kNcclSuccess) {
-        return false;
+        return ConfigInitStatus::FallbackToInitAll;
     }
     const int n_ranks = static_cast<int>(devs.size());
     int rank_rc = kNcclSuccess;
+    int queued_ranks = 0;
     for (int r = 0; r < n_ranks; ++r) {
         const auto ru = static_cast<std::size_t>(r);
         if (cudaSetDevice(devs[ru]) != cudaSuccess) {
@@ -250,21 +287,25 @@ struct NcclApi {
         if (rank_rc != kNcclSuccess) {
             break;
         }
+        ++queued_ranks;
+    }
+    if (rank_rc != kNcclSuccess) {
+        // Calling ncclGroupEnd() after queuing 1..n_ranks-1 ranks can hang NCCL bootstrap
+        // waiting indefinitely for the missing peers. Only close an empty group (r == 0).
+        if (queued_ranks == 0) {
+            (void)api.group_end();
+            abort_or_destroy_comms(api, devs, comms);
+            return ConfigInitStatus::FallbackToInitAll;
+        }
+        abort_or_destroy_comms(api, devs, comms);
+        return ConfigInitStatus::FailedPartialGroup;
     }
     const int end_rc = api.group_end();
-    if (rank_rc == kNcclSuccess && end_rc == kNcclSuccess) {
-        return true;
+    if (end_rc == kNcclSuccess) {
+        return ConfigInitStatus::Succeeded;
     }
-    for (std::size_t r = 0U; r < comms.size(); ++r) {
-        if (comms[r] != nullptr) {
-            if (r < devs.size()) {
-                (void)cudaSetDevice(devs[r]);
-            }
-            (void)api.comm_destroy(comms[r]);
-            comms[r] = nullptr;
-        }
-    }
-    return false;
+    abort_or_destroy_comms(api, devs, comms);
+    return ConfigInitStatus::FallbackToInitAll;
 }
 
 void nccl_check(const NcclApi& api, int rc, const char* what) {
@@ -454,14 +495,21 @@ void V71DdpCollective::init(
     }
     impl_->comms.assign(impl_->devs.size(), nullptr);
     const int eff_ctas = resolve_nccl_ctas(max_ctas);
-    const bool ok_cfg = try_init_comms_with_config(
+    const ConfigInitStatus cfg_status = try_init_comms_with_config(
         impl_->nccl,
         impl_->nccl_ver,
         impl_->devs,
         eff_ctas,
         impl_->comms
     );
-    if (!ok_cfg) {
+    if (cfg_status == ConfigInitStatus::FailedPartialGroup) {
+        impl_->cleanup();
+        throw std::runtime_error(
+            "multi-GPU DDP requires NCCL: ncclCommInitRankConfig failed mid-group "
+            "(aborted partial group without calling ncclGroupEnd)"
+        );
+    }
+    if (cfg_status == ConfigInitStatus::FallbackToInitAll) {
         const int rc = impl_->nccl.comm_init_all(
             impl_->comms.data(),
             static_cast<int>(impl_->devs.size()),
@@ -533,6 +581,7 @@ void V71DdpCollective::allreduce_sum_f32(
         return;
     }
 
+    const ScopedCudaDevice dev_guard;
     if (impl_->use_nccl) {
         nccl_check(impl_->nccl, impl_->nccl.group_start(), "ncclGroupStart(AllReduce)");
         for (std::size_t r = 0U; r < world; ++r) {
@@ -554,7 +603,6 @@ void V71DdpCollective::allreduce_sum_f32(
         return;
     }
 
-    const ScopedCudaDevice dev_guard;
     impl_->ensure_host_f32(numel);
     const std::size_t bytes = numel * sizeof(float);
     for (std::size_t r = 0U; r < world; ++r) {
@@ -678,6 +726,7 @@ void V71DdpCollective::broadcast_bytes(
         return;
     }
 
+    const ScopedCudaDevice dev_guard;
     if (impl_->use_nccl) {
         nccl_check(impl_->nccl, impl_->nccl.group_start(), "ncclGroupStart(Broadcast)");
         for (std::size_t r = 0U; r < world; ++r) {
@@ -699,7 +748,6 @@ void V71DdpCollective::broadcast_bytes(
         return;
     }
 
-    const ScopedCudaDevice dev_guard;
     impl_->ensure_host_bcast(bytes);
     const auto r0 = static_cast<std::size_t>(root);
     cuda_check(cudaSetDevice(impl_->devs[r0]), "ddp test bcast set dev root");

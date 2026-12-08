@@ -51,6 +51,28 @@ void cp(void* d, const void* s, sz n, cudaMemcpyKind k, cudaStream_t st) {
     }
 }
 
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+
+    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
+
+    ~StreamSyncGuard() noexcept {
+        if (armed) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    void disarm() noexcept {
+        armed = false;
+    }
+
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
+};
+
 template <class... Ts>
 void rp(ArenaPlanner& p, GpuArena& a, sz n, bool ok, Ts*&... qs) {
     if (n > 0U) {
@@ -89,6 +111,7 @@ struct CriticGpuStage {
         }
         std::vector<u32> idx(pbu);
         std::ranges::iota(idx, 0U);
+        const StreamSyncGuard idx_sync(s);
         cp(seq_idx, idx.data(), pbu * 4U, kH2D, s);
     }
 };
@@ -305,6 +328,7 @@ void V71CriticReplayFifo::push_from_archive(
     VF tr(cs * 4U);
     VF tq(hq ? (cs * 4U) : 0U);
     VF ts(hs ? cs : 0U);
+    StreamSyncGuard d2h_sync(s);
     sz oi = 0U;
     for (u32 base = 0U; base < nd; base += ch) {
         const u32 len = std::min(ch, nd - base);
@@ -348,6 +372,7 @@ void V71CriticReplayFifo::push_from_archive(
             }
         }
     }
+    d2h_sync.disarm();
     slices_.push_back(std::move(sl));
     while (slices_.size() > static_cast<sz>(max_gens_)) {
         slices_.pop_front();
@@ -399,6 +424,7 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
     CriticBatch hb(pbu);
     std::mt19937_64 rng(derive_seed(gen_seed, "v71/critic/replay", done_gen));
     VF sb(static_cast<sz>(ga) * 3U, 0.0F);
+    StreamSyncGuard gen_sync(stream);
     std::array<double, 3> sums{};
     kernels::V71MbGatherViews gbv{};
     tie(gbv.row_idx, gbv.src_packed_tok, gbv.dst_tok_f32) = tuple{g.seq_idx, g.ptok, g.f[0]};
@@ -445,9 +471,11 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         trainer.optimizer_step(priv_params, priv_opt, oc, nullptr, stream);
         float gnsq = 0.0F;
         u32 nf = 0U;
+        StreamSyncGuard step_sync(stream);
         cp(&gnsq, priv_opt.grad_norm_sq(), 4U, kD2H, stream);
         cp(&nf, priv_opt.nonfinite_flag(), 4U, kD2H, stream);
         cuda_check(cudaStreamSynchronize(stream), "v71 critic step sync");
+        step_sync.disarm();
         if (nf != 0U || !std::isfinite(gnsq)) {
             priv_opt.set_step(prev);
             priv_opt.zero_grad(stream);
@@ -472,6 +500,7 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         }
     }
     cuda_check(cudaStreamSynchronize(stream), "v71 critic gen sync");
+    gen_sync.disarm();
     diag.mean_ce_loss = (sums[1] > 0.0) ? (sums[0] / sums[1]) : 0.0;
     diag.mean_hl_loss = (uhl && sums[1] > 0.0) ? (sums[2] / sums[1]) : 0.0;
     return diag;
@@ -560,9 +589,11 @@ double compute_v71_adamw_momentum_snr(const PP& params, const OS& opt, cudaStrea
         return 0.0;
     }
     std::array<VF, 2> hv{VF(en), VF(en)};
+    StreamSyncGuard snr_sync(stream);
     cp(hv[0].data(), opt.m_base(), en * 4U, kD2H, stream);
     cp(hv[1].data(), opt.v_base(), en * 4U, kD2H, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 adamw snr sync");
+    snr_sync.disarm();
     std::array<double, 2> sm{};
     for (sz i = 0U; i < en; ++i) {
         if (std::isfinite(hv[0][i]) && std::isfinite(hv[1][i])) {

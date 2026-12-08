@@ -21,6 +21,7 @@
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -150,10 +151,10 @@ void probe_belief_and_g1(
     const std::size_t slack = n_decs - chunk_budget;
     V71TrainWorkspace tws(cfg, kProbeB, 0, ep.precision());
     V71PolicyTrainer tr(16U * 1024U * 1024U, false);
-    const bool g4_w3 = (ep.precision() == PrecisionMode::Bf16Sr) &&
-        hydra3::query_device_profile().is_g4 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
-        (tws.v_bank_bf16 != nullptr) && !tws.blocks.empty() &&
-        (tws.blocks[0].ln_attn_bf16 != nullptr);
+    const DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool g4_w3 = (ep.precision() == PrecisionMode::Bf16Sr) && dev_prof.is_g4 &&
+        ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) && (tws.v_bank_bf16 != nullptr) &&
+        !tws.blocks.empty() && (tws.blocks[0].ln_attn_bf16 != nullptr);
     const bool g4_w4_base = g4_w3 && (hd == 64);
     std::vector<float> hg1(dh * 4U);
 
@@ -168,13 +169,38 @@ void probe_belief_and_g1(
         gv.src_tok = g.c.tok;
         gv.dst_tok_f32 = g.mb_tok;
         kernels::launch_v71_bc_gather_minibatch({np, static_cast<int>(kTokElemsV71), 0}, gv, s);
-        tr.forward(ep, tws, {g.mb_tok, nullptr, nullptr, nullptr, nullptr, np, 0, 0}, s);
+        V71ForwardInputs fi{};
+        fi.tokens_f32 = g.mb_tok;
+        fi.batch = np;
+        fi.expect_backward = false;
+        tr.forward(ep, tws, fi, s);
 
         if (acc.g1_n < kG1MaxDecs) {
             cuda_check(cudaMemsetAsync(g.d_g1, 0, dh * 16U, s), "val zero g1");
             for (int l = 0; l < cfg.depth; ++l) {
-                const auto& ba = tws.blocks[static_cast<std::size_t>(l)];
-                float* gl = g.d_g1 + static_cast<std::size_t>(l) * static_cast<std::size_t>(h) * 4U;
+                const auto lu = static_cast<std::size_t>(l);
+                const auto& ba = tws.blocks[lu];
+                const auto& b_ids = ep.ids().blocks[lu];
+                float* gl = g.d_g1 + lu * static_cast<std::size_t>(h) * 4U;
+                if (dev_prof.is_h100 && g4_w4_base && ba.qgkv_bf16 != nullptr &&
+                    ba.attn_gated_bf16 != nullptr) {
+                    const kernels::AttnG1FusedQkConfig
+                        fq_cfg{np, kTokenCount, h, hd, 0.125F, cfg.rms_eps, true};
+                    const kernels::AttnG1FusedQkFwdViews fq_v{
+                        ba.qgkv_bf16,
+                        ep.f32_ptr(b_ids.q_norm),
+                        ep.f32_ptr(b_ids.k_norm),
+                        ba.attn_gated_bf16,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        gl
+                    };
+                    if (kernels::try_launch_v71_attn_g1_fused_qk_fwd_h100(fq_cfg, fq_v, s)) {
+                        continue;
+                    }
+                }
                 if (g4_w4_base && ba.qgkv_bf16 != nullptr && ba.q_norm_bf16 != nullptr &&
                     ba.k_norm_bf16 != nullptr && ba.attn_gated_bf16 != nullptr) {
                     kernels::AttnG1TcG4FwdViews av{};

@@ -12,6 +12,13 @@ inline constexpr std::size_t kG4LargeVramThresholdBytes = std::size_t{24U} * 102
 inline constexpr int kDatacenterMinSmCount = 108;
 inline constexpr std::size_t kDatacenterMinVramBytes = std::size_t{48U} * 1024U * 1024U * 1024U;
 
+enum class GpuArchTier : std::uint8_t {
+    Generic = 0,  // RTX 5070 / consumer sm_120 / fallback
+    // RTX PRO 6000 G4 (sm_120a, >=128 SMs, >=96 MiB L2) or HYDRA3_FORCE_G4_PROFILE=1
+    BlackwellG4 = 1,
+    HopperH100 = 2,  // Hopper H100 (sm_90a, cc_major == 9)
+};
+
 struct DeviceProfile {
     int sm_count = 48;
     int cc_major = 0;
@@ -20,6 +27,9 @@ struct DeviceProfile {
     std::size_t max_persist_l2_bytes = 0U;
     std::size_t max_window_bytes = 0U;
     std::size_t total_vram_bytes = 0U;
+    GpuArchTier arch_tier = GpuArchTier::Generic;
+    bool has_large_l2 = false;
+    bool has_large_vram = false;
     bool is_g4 = false;
     bool is_h100 = false;
     bool forced_g4_env = false;
@@ -71,15 +81,24 @@ struct DeviceProfile {
     p.total_vram_bytes = total_vram_bytes;
     p.is_h100 = (cc_major == 9);
     const bool large_l2 = (l2_bytes >= kG4MinL2Bytes);
+    const bool large_vram = (total_vram_bytes >= kG4LargeVramThresholdBytes);
+    p.has_large_l2 = large_l2;
+    p.has_large_vram = large_vram;
     const bool native_datacenter =
         (p.sm_count >= kDatacenterMinSmCount) && (total_vram_bytes >= kDatacenterMinVramBytes);
     const bool native_g4 = ((p.sm_count >= kG4MinSmCount) && large_l2) || native_datacenter;
     p.is_g4 = native_g4 || force_g4_env;
     p.forced_g4_env = !native_g4 && force_g4_env;
+    if (p.is_h100) {
+        p.arch_tier = GpuArchTier::HopperH100;
+    } else if (p.is_g4) {
+        p.arch_tier = GpuArchTier::BlackwellG4;
+    } else {
+        p.arch_tier = GpuArchTier::Generic;
+    }
     if (!p.is_g4) {
         return p;
     }
-    const bool large_vram = (total_vram_bytes >= kG4LargeVramThresholdBytes);
     p.enc_train_chunk_w512 = (large_l2 && large_vram) ? 1024 : (large_l2 ? 512 : 256);
     p.enc_rollout_chunk_w512 = large_l2 ? 256 : 128;
     p.grid_scale_sm = static_cast<unsigned int>(p.sm_count);

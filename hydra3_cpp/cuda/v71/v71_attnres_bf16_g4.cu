@@ -583,6 +583,11 @@ void launch_v71_attnres_rmsnorm_fwd_bf16_g4(
     if (query_cur_is_hopper() && try_launch_v71_attnres_rmsnorm_fwd_bf16_h100(cfg, v, l2_pin, s)) {
         return;
     }
+    if (v.alpha_src_major) {
+        throw std::invalid_argument(
+            "launch_v71_attnres_rmsnorm_fwd_bf16_g4: alpha_src_major requires Hopper kernel"
+        );
+    }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + 3) / 4);
     v71_attnres_rmsnorm_fwd_bf16_g4_kernel<<<blocks, 128U, 0U, s>>>(cfg, v, l2_pin);
 }
@@ -607,6 +612,11 @@ void launch_v71_attnres_pull_postnorm_bwd_bf16_g4(
     if (query_cur_is_hopper() &&
         try_launch_v71_attnres_pull_postnorm_bwd_bf16_h100(cfg, v, nq, l2_pin, s)) {
         return;
+    }
+    if (v.alpha_src_major) {
+        throw std::invalid_argument(
+            "launch_v71_attnres_pull_postnorm_bwd_bf16_g4: alpha_src_major requires Hopper kernel"
+        );
     }
     if (nq > 1 && !v.rstd_bank) {
         throw std::invalid_argument("v71_attnres_pull_postnorm_bwd_bf16_g4 invalid args");

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -330,10 +331,14 @@ template <typename Fn>
 [[nodiscard]] bool try_capture_single_stage(
     cudaStream_t stream,
     Fn&& body,
-    cudaGraphExec_t& out_exec
+    cudaGraphExec_t& out_exec,
+    cudaError_t& out_err
 ) {
     out_exec = nullptr;
-    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    out_err = cudaSuccess;
+    const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    if (begin_err != cudaSuccess) {
+        out_err = begin_err;
         (void)cudaGetLastError();
         return false;
     }
@@ -350,6 +355,9 @@ template <typename Fn>
         if (graph != nullptr) {
             (void)cudaGraphDestroy(graph);
         }
+        out_err = (sticky_err != cudaSuccess)
+            ? sticky_err
+            : ((end_err != cudaSuccess) ? end_err : cudaErrorUnknown);
         (void)cudaGetLastError();
         return false;
     }
@@ -366,6 +374,7 @@ template <typename Fn>
         if (exec != nullptr) {
             (void)cudaGraphExecDestroy(exec);
         }
+        out_err = (inst_err != cudaSuccess) ? inst_err : cudaErrorUnknown;
         (void)cudaGetLastError();
         return false;
     }
@@ -379,6 +388,14 @@ enum class CaptureStatus : std::uint8_t {
     FailedMidwayRecovered = 2,
 };
 
+struct CaptureResult {
+    CaptureStatus status = CaptureStatus::FailedBeforeLaunch;
+    bool has_enc_grad = false;
+    bool dw_overwrite_active = false;
+    cudaError_t err = cudaSuccess;
+    int fail_stage = 0;
+};
+
 void destroy_exec_array(std::array<cudaGraphExec_t, kMaxDdpSplitStages>& execs) noexcept {
     for (cudaGraphExec_t& ex : execs) {
         if (ex != nullptr) {
@@ -388,18 +405,17 @@ void destroy_exec_array(std::array<cudaGraphExec_t, kMaxDdpSplitStages>& execs) 
     }
 }
 
-[[nodiscard]] CaptureStatus try_capture_and_launch_any(
+[[nodiscard]] CaptureResult try_capture_and_launch_any(
     const V71BcGraphMicroArgs& args,
     const V71DdpStagePlan* plan,
     int bucket_cap,
     const float* d_label_smoothing,
     const cudaEvent_t* stage_evs,
     cudaStream_t stream,
-    std::array<cudaGraphExec_t, kMaxDdpSplitStages>& out_execs,
-    bool& out_has_enc_grad
+    std::array<cudaGraphExec_t, kMaxDdpSplitStages>& out_execs
 ) {
     out_execs.fill(nullptr);
-    out_has_enc_grad = false;
+    CaptureResult res{};
 
     if (plan == nullptr) {
         const bool ok = try_capture_single_stage(
@@ -415,30 +431,46 @@ void destroy_exec_array(std::array<cudaGraphExec_t, kMaxDdpSplitStages>& execs) 
                     stream
                 );
             },
-            out_execs[0]
+            out_execs[0],
+            res.err
         );
-        if (!ok || cudaGraphLaunch(out_execs[0], stream) != cudaSuccess) {
+        const cudaError_t launch_err = ok ? cudaGraphLaunch(out_execs[0], stream) : res.err;
+        if (!ok || launch_err != cudaSuccess) {
+            if (ok) {
+                res.err = launch_err;
+            }
+            res.fail_stage = 0;
             destroy_exec_array(out_execs);
             (void)cudaGetLastError();
-            return CaptureStatus::FailedBeforeLaunch;
+            res.status = CaptureStatus::FailedBeforeLaunch;
+            return res;
         }
-        return CaptureStatus::Succeeded;
+        res.status = CaptureStatus::Succeeded;
+        return res;
     }
 
     const V71ForwardInputs fi = make_fwd_inputs(args, bucket_cap, bucket_cap);
     bool has_enc_grad = false;
-    if (!try_capture_single_stage(
-            stream,
-            [&]() {
-                has_enc_grad = execute_stage0_heads(args, fi, d_label_smoothing, stream);
-            },
-            out_execs[0]
-        ) ||
-        cudaGraphLaunch(out_execs[0], stream) != cudaSuccess) {
+    const bool cap0_ok = try_capture_single_stage(
+        stream,
+        [&]() {
+            has_enc_grad = execute_stage0_heads(args, fi, d_label_smoothing, stream);
+        },
+        out_execs[0],
+        res.err
+    );
+    const cudaError_t launch0_err = cap0_ok ? cudaGraphLaunch(out_execs[0], stream) : res.err;
+    if (!cap0_ok || launch0_err != cudaSuccess) {
+        if (cap0_ok) {
+            res.err = launch0_err;
+        }
+        res.fail_stage = 0;
         destroy_exec_array(out_execs);
         (void)cudaGetLastError();
-        return CaptureStatus::FailedBeforeLaunch;
+        res.status = CaptureStatus::FailedBeforeLaunch;
+        return res;
     }
+    const bool dw_overwrite_active = args.tws->h100_dw_overwrite_active;
     record_stage_event(stage_evs, 0, stream);
 
     for (int k = 1; k < plan->num_stages; ++k) {
@@ -460,20 +492,30 @@ void destroy_exec_array(std::array<cudaGraphExec_t, kMaxDdpSplitStages>& execs) 
                     stream
                 );
             },
-            out_execs[ku]
+            out_execs[ku],
+            res.err
         );
-        if (!cap_ok || cudaGraphLaunch(out_execs[ku], stream) != cudaSuccess) {
+        const cudaError_t launch_err = cap_ok ? cudaGraphLaunch(out_execs[ku], stream) : res.err;
+        if (!cap_ok || launch_err != cudaSuccess) {
+            if (cap_ok) {
+                res.err = launch_err;
+            }
+            res.fail_stage = k;
             (void)cudaGetLastError();
             (void)cudaStreamSynchronize(stream);
             destroy_exec_array(out_execs);
+            args.tws->h100_dw_overwrite_active = dw_overwrite_active;
             finish_split_remaining_eager(args, *plan, fi, k, has_enc_grad, stage_evs, stream);
-            return CaptureStatus::FailedMidwayRecovered;
+            res.status = CaptureStatus::FailedMidwayRecovered;
+            return res;
         }
         record_stage_event(stage_evs, k, stream);
     }
 
-    out_has_enc_grad = has_enc_grad;
-    return CaptureStatus::Succeeded;
+    res.status = CaptureStatus::Succeeded;
+    res.has_enc_grad = has_enc_grad;
+    res.dw_overwrite_active = dw_overwrite_active;
+    return res;
 }
 
 void verify_stage_plan_partition(const V71DdpStagePlan& plan, std::size_t total_numel) {
@@ -588,6 +630,7 @@ struct V71BcGraphRunnerH100::Impl {
         std::array<cudaGraphExec_t, kMaxDdpSplitStages> execs{};
         int num_stages = 1;
         bool has_enc_grad = true;
+        bool dw_overwrite_active = false;
         std::uint64_t last_used = 0U;
         bool occupied = false;
         bool warmed_up = false;
@@ -716,6 +759,22 @@ struct V71BcGraphRunnerH100::Impl {
         return slot;
     }
 
+    void disable_capture(const char* phase, int stage, int total_stages, cudaError_t err) noexcept {
+        if (!capture_disabled) {
+            std::fprintf(
+                stderr,
+                "[hydra3] V71BcGraphRunnerH100 disabling CUDA graph capture: "
+                "%s failed at stage %d/%d (%d: %s)\n",
+                phase,
+                stage,
+                total_stages,
+                static_cast<int>(err),
+                cudaGetErrorString(err)
+            );
+            capture_disabled = true;
+        }
+    }
+
     [[nodiscard]] bool can_capture_on_stream(cudaStream_t stream) const noexcept {
         if (capture_disabled || stream == nullptr) {
             return false;
@@ -783,14 +842,18 @@ struct V71BcGraphRunnerH100::Impl {
             hit->last_used = ++tick;
             for (int k = 0; k < hit->num_stages; ++k) {
                 cudaGraphExec_t ex = hit->execs[static_cast<std::size_t>(k)];
-                if (ex != nullptr && cudaGraphLaunch(ex, stream) != cudaSuccess) {
+                const cudaError_t launch_err =
+                    (ex != nullptr) ? cudaGraphLaunch(ex, stream) : cudaSuccess;
+                if (launch_err != cudaSuccess) {
                     (void)cudaGetLastError();
                     (void)cudaStreamSynchronize(stream);
                     const bool had_enc = hit->has_enc_grad;
+                    const bool had_dw_overwrite = hit->dw_overwrite_active;
+                    const int total_stages = hit->num_stages;
                     destroy_exec_array(hit->execs);
                     hit->has_captured = false;
                     hit->occupied = false;
-                    capture_disabled = true;
+                    disable_capture("replay launch", k, total_stages, launch_err);
                     if (k == 0 || plan == nullptr) {
                         execute_eager_any(
                             args,
@@ -802,6 +865,7 @@ struct V71BcGraphRunnerH100::Impl {
                             stream
                         );
                     } else {
+                        args.tws->h100_dw_overwrite_active = had_dw_overwrite;
                         const V71ForwardInputs fi = make_fwd_inputs(args, bucket.cap, bucket.cap);
                         finish_split_remaining_eager(
                             args,
@@ -826,28 +890,32 @@ struct V71BcGraphRunnerH100::Impl {
 
         if (hit != nullptr && hit->warmed_up) {
             std::array<cudaGraphExec_t, kMaxDdpSplitStages> execs{};
-            bool has_enc_grad = false;
-            const CaptureStatus st = try_capture_and_launch_any(
+            const CaptureResult cap_res = try_capture_and_launch_any(
                 args,
                 plan,
                 bucket.cap,
                 d_label_smoothing,
                 stage_evs,
                 stream,
-                execs,
-                has_enc_grad
+                execs
             );
-            if (st == CaptureStatus::Succeeded) {
+            if (cap_res.status == CaptureStatus::Succeeded) {
                 hit->execs = execs;
                 hit->num_stages = (plan != nullptr) ? plan->num_stages : 1;
-                hit->has_enc_grad = has_enc_grad;
+                hit->has_enc_grad = cap_res.has_enc_grad;
+                hit->dw_overwrite_active = cap_res.dw_overwrite_active;
                 hit->has_captured = true;
                 hit->last_used = ++tick;
                 ++graph_replays;
                 return;
             }
-            capture_disabled = true;
-            if (st == CaptureStatus::FailedBeforeLaunch) {
+            disable_capture(
+                "capture/launch",
+                cap_res.fail_stage,
+                (plan != nullptr) ? plan->num_stages : 1,
+                cap_res.err
+            );
+            if (cap_res.status == CaptureStatus::FailedBeforeLaunch) {
                 execute_eager_any(
                     args,
                     plan,

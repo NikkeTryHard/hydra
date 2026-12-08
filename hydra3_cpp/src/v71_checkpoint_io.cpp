@@ -26,14 +26,45 @@ namespace hydra3::v71 {
 
 namespace {
 
+[[nodiscard]] bool float_close(float a, float b) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+        return false;
+    }
+    const float tol = std::min(1.0e-6F, 1.0e-5F * std::max(std::fabs(a), std::fabs(b)));
+    return std::fabs(a - b) <= tol;
+}
+
 [[nodiscard]] bool configs_match(const V71ModelConfig& a, const V71ModelConfig& b) noexcept {
     return a.width == b.width && a.depth == b.depth && a.heads == b.heads && a.ff == b.ff &&
         a.token_width == b.token_width && a.num_actions == b.num_actions &&
         a.critic_classes == b.critic_classes && a.pma_seeds == b.pma_seeds &&
         a.hl_gauss_bins == b.hl_gauss_bins && a.belief_rank == b.belief_rank &&
         a.b3_outcome_classes == b.b3_outcome_classes && a.priv_feat_dim == b.priv_feat_dim &&
+        float_close(a.logit_softcap, b.logit_softcap) && float_close(a.rms_eps, b.rms_eps) &&
         a.enable_belief_heads == b.enable_belief_heads && a.is_priv_critic == b.is_priv_critic;
 }
+
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+
+    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
+
+    ~StreamSyncGuard() noexcept {
+        if (armed) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    void disarm() noexcept {
+        armed = false;
+    }
+
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
+};
 
 void copy_d2h(void* dst, const void* src, std::size_t bytes, cudaStream_t s, const char* what) {
     if (bytes > 0U) {
@@ -86,10 +117,12 @@ void load_v71_optimizer_moments(
         std::memcpy(h_v.data() + spec.offset_elems, vv.data(), spec.numel * sizeof(float));
     }
     const std::size_t bytes = total * sizeof(float);
+    StreamSyncGuard sync_guard(stream);
     copy_h2d(optim.m_base(), h_m.data(), bytes, stream, "v71 load opt.m H2D");
     copy_h2d(optim.v_base(), h_v.data(), bytes, stream, "v71 load opt.v H2D");
     optim.set_step(meta.opt_step);
     cuda_check(cudaStreamSynchronize(stream), "v71 load opt sync");
+    sync_guard.disarm();
 }
 
 }  // namespace
@@ -103,21 +136,25 @@ void save_v71_checkpoint(
 ) {
     const std::size_t total = params.total_numel();
     const std::size_t bytes = total * sizeof(float);
-    std::vector<float> h_w(total, 0.0F);
-    copy_d2h(h_w.data(), params.f32_base(), bytes, stream, "save_v71_checkpoint weights D2H");
-
     const bool save_opt = (optim != nullptr);
+    std::vector<float> h_w(total, 0.0F);
     std::vector<float> h_m;
     std::vector<float> h_v;
-    std::uint32_t step = meta.opt_step;
     if (save_opt) {
         h_m.resize(total, 0.0F);
         h_v.resize(total, 0.0F);
+    }
+    StreamSyncGuard sync_guard(stream);
+    copy_d2h(h_w.data(), params.f32_base(), bytes, stream, "save_v71_checkpoint weights D2H");
+
+    std::uint32_t step = meta.opt_step;
+    if (save_opt) {
         copy_d2h(h_m.data(), optim->m_base(), bytes, stream, "save_v71_checkpoint opt.m D2H");
         copy_d2h(h_v.data(), optim->v_base(), bytes, stream, "save_v71_checkpoint opt.v D2H");
         step = optim->step();
     }
     cuda_check(cudaStreamSynchronize(stream), "save_v71_checkpoint sync");
+    sync_guard.disarm();
 
     std::vector<StWriteTensor> items;
     items.reserve(params.specs().size() * (save_opt ? 3U : 1U));

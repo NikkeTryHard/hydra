@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "detail/v71_trainer_internal.hpp"
 #include "hydra3/arena.hpp"
 #include "hydra3/kernels/v8_arch_dispatch.cuh"
 #include "hydra3/kernels/v8_ffn_moe.cuh"
@@ -17,36 +18,6 @@
 #include "hydra3/v71/mxfp8_sm120a.cuh"
 
 namespace hydra3::v71 {
-
-namespace detail {
-
-struct V71LinearFwdArgs {
-    CublasLtContext* cublas = nullptr;
-    PrecisionMode precision = PrecisionMode::Fp32;
-    int m = 0;
-    int n = 0;
-    int k = 0;
-    const float* x_f32 = nullptr;
-    const float* w_f32 = nullptr;
-    const __nv_bfloat16* w_bf16 = nullptr;
-    const float* bias_f32 = nullptr;
-    float* y_f32 = nullptr;
-    __nv_bfloat16* bf16_x = nullptr;
-    bool accumulate = false;
-};
-
-void v71_add_roles_f32(
-    float* stem,
-    const float* roles,
-    int batch,
-    int seq_len,
-    int width,
-    cudaStream_t s
-);
-void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s);
-void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s);
-
-}  // namespace detail
 
 namespace {
 

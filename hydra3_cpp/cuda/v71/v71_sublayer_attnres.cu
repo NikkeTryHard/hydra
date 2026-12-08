@@ -125,6 +125,8 @@ __global__ __launch_bounds__(128, 4) void v71_sublayer_attnres_fwd_kernel(
         if (lane + 96 < w4) {
             out4[lane + 96] = f4_scale(a3, inv_l);
         }
+        // Synchronize warp before lanes > 0 read s_score/s_rstd written by lane 0 under Volta+ ITS.
+        __syncwarp();
     } else {
         for (int k = 0; k < cfg.num_sources; ++k) {
             const float* v_k =

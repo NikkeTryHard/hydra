@@ -427,14 +427,16 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
         return x.empty() ? nullptr : x.c_str();
     };
 
-    for (std::size_t ep = rs.cursor.epoch; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
+    const std::size_t start_ep = rs.cursor.epoch;
+    for (std::size_t ep = start_ep; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
         rs.cursor.epoch = ep;
+        const bool is_resume_ep = (ep == start_ep);
         H3BcV71StreamOpts so{};
         so.chunk_decisions = cc;
         so.max_action_rows = ac;
         so.num_workers = opt.num_workers;
-        so.start_game = (rs.chunks_this_run == 0U) ? opt.start_game : 0U;
-        so.start_decision = (rs.chunks_this_run == 0U) ? opt.start_decision : 0U;
+        so.start_game = is_resume_ep ? opt.start_game : 0U;
+        so.start_decision = is_resume_ep ? opt.start_decision : 0U;
         so.has_shuffle_seed = 1;
         so.shuffle_seed = derive_seed(opt.seed, "bc_v71/epoch", static_cast<std::uint64_t>(ep));
         so.reservoir_decisions = opt.reservoir_decisions;

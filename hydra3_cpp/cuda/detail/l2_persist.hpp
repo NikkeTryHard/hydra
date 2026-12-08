@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -22,6 +23,7 @@ inline void apply_l2_persist_window(
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return;
     }
     int persist_max = 0;
@@ -30,6 +32,7 @@ inline void apply_l2_persist_window(
             cudaSuccess ||
         cudaDeviceGetAttribute(&window_max, cudaDevAttrMaxAccessPolicyWindowSize, dev) !=
             cudaSuccess) {
+        (void)cudaGetLastError();
         return;
     }
     if (persist_max <= 0 || window_max <= 0) {
@@ -43,17 +46,39 @@ inline void apply_l2_persist_window(
     }
 
     std::size_t cur_limit = 0U;
-    if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) != cudaSuccess ||
-        cur_limit < persist_bytes) {
-        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_bytes);
+    const cudaError_t get_lim_err = cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize);
+    if (get_lim_err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (get_lim_err != cudaSuccess || cur_limit < persist_bytes) {
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 
     std::size_t num_nodes = 0U;
-    if (cudaGraphGetNodes(graph, nullptr, &num_nodes) != cudaSuccess || num_nodes == 0U) {
+    if (cudaGraphGetNodes(graph, nullptr, &num_nodes) != cudaSuccess) {
+        (void)cudaGetLastError();
         return;
     }
-    std::vector<cudaGraphNode_t> nodes(num_nodes);
-    if (cudaGraphGetNodes(graph, nodes.data(), &num_nodes) != cudaSuccess) {
+    if (num_nodes == 0U) {
+        return;
+    }
+
+    constexpr std::size_t kStackNodes = 64U;
+    std::array<cudaGraphNode_t, kStackNodes> stack_nodes{};
+    std::vector<cudaGraphNode_t> heap_nodes;
+    cudaGraphNode_t* node_buf = stack_nodes.data();
+    if (num_nodes > kStackNodes) {
+        try {
+            heap_nodes.resize(num_nodes);
+        } catch (...) {
+            return;
+        }
+        node_buf = heap_nodes.data();
+    }
+    if (cudaGraphGetNodes(graph, node_buf, &num_nodes) != cudaSuccess) {
+        (void)cudaGetLastError();
         return;
     }
 
@@ -68,13 +93,18 @@ inline void apply_l2_persist_window(
 
     for (std::size_t i = 0U; i < num_nodes; ++i) {
         cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
-        if (cudaGraphNodeGetType(nodes[i], &ntype) == cudaSuccess &&
-            ntype == cudaGraphNodeTypeKernel) {
-            (void)cudaGraphKernelNodeSetAttribute(
-                nodes[i],
-                cudaKernelNodeAttributeAccessPolicyWindow,
-                &attr
-            );
+        if (cudaGraphNodeGetType(node_buf[i], &ntype) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        if (ntype == cudaGraphNodeTypeKernel) {
+            if (cudaGraphKernelNodeSetAttribute(
+                    node_buf[i],
+                    cudaKernelNodeAttributeAccessPolicyWindow,
+                    &attr
+                ) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
         }
     }
 }
@@ -82,16 +112,24 @@ inline void apply_l2_persist_window(
 // Release persisting L2 lines and clear the persisting L2 partition limit so
 // subsequent phases (e.g. Anchor KL, League rollout) get full normal L2 capacity.
 inline void reset_l2_persist() noexcept {
-    (void)cudaCtxResetPersistingL2Cache();
+    if (cudaCtxResetPersistingL2Cache() != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
         return;
     }
     int persist_max = 0;
-    if (cudaDeviceGetAttribute(&persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev) ==
-            cudaSuccess &&
-        persist_max > 0) {
-        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0U);
+    if (cudaDeviceGetAttribute(&persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (persist_max > 0) {
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0U) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 }
 

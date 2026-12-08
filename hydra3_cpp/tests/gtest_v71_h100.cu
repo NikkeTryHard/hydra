@@ -652,6 +652,124 @@ TEST(V71H100Opt, GradNormAndCautiousAdamWParity) {
     }
 }
 
+TEST(V71H100Opt, CautiousAdamWPartialLaneFrozenZeroGradNoSrDrift) {
+    // 64 float4 vectors = 256 params covering all 16 4-lane active/unchanged masks (0..15)
+    // across both frozen (lr == 0) and zero-grad (grad == 0 under cautious) unchanged lanes.
+    constexpr Sz kN = 256U;
+    std::vector<float> hp(kN);
+    std::vector<float> hg(kN, 0.0F);
+    std::vector<float> hm(kN, 0.0F);
+    std::vector<float> hv(kN, 0.01F);
+    std::vector<std::uint8_t> hgrp(kN, 0U);
+    std::vector<std::uint8_t> hwd(kN, 1U);
+    std::vector<bool> expect_unchanged(kN, false);
+
+    for (Sz v4 = 0U; v4 < (kN / 4U); ++v4) {
+        const unsigned int mask = static_cast<unsigned int>(v4 & 15U);
+        const bool use_frozen = ((v4 & 16U) != 0U);
+        for (unsigned int lane = 0U; lane < 4U; ++lane) {
+            const Sz idx = v4 * 4U + static_cast<Sz>(lane);
+            // Midpoint between two BF16 values (1.0 + 0.5 ULP_bf16) maximizes SR drift probability.
+            hp[idx] = 1.0F + 0.00390625F + static_cast<float>(lane) * 0.015625F;
+            const bool active = ((mask & (1U << lane)) != 0U);
+            if (active) {
+                hgrp[idx] = 0U;
+                hg[idx] = 0.25F;
+                hm[idx] = 0.05F;
+                expect_unchanged[idx] = false;
+            } else if (use_frozen) {
+                hgrp[idx] = 2U;  // lr_critic == 0.0F -> frozen even with non-zero grad
+                hg[idx] = 0.75F;
+                hm[idx] = 0.1F;
+                expect_unchanged[idx] = true;
+            } else {
+                hgrp[idx] = 0U;
+                hg[idx] = 0.0F;  // zero grad under cautious -> w_new == w_old
+                hm[idx] = 0.05F;
+                expect_unchanged[idx] = true;
+            }
+        }
+    }
+    const auto hpb_init = to_bf16(hp);
+
+    DevBuf<float> d_p(kN), d_g(kN), d_m(kN), d_v(kN);
+    DevBuf<Bf16> d_pb(kN);
+    DevBuf<std::uint8_t> d_grp(kN), d_wd(kN);
+    DevBuf<float> d_nsq(1U);
+    DevBuf<std::uint32_t> d_nf(1U);
+
+    d_p.upload(hp);
+    d_g.upload(hg);
+    d_m.upload(hm);
+    d_v.upload(hv);
+    d_pb.upload(hpb_init);
+    d_grp.upload(hgrp);
+    d_wd.upload(hwd);
+    d_nsq.zero();
+    d_nf.zero();
+    EXPECT_TRUE(vk::try_launch_v71_grad_norm_sq_h100(d_g.ptr, kN, d_nsq.ptr, d_nf.ptr, nullptr));
+
+    vk::CautiousAdamWConfig cfg{};
+    cfg.total_numel = kN;
+    cfg.lr_enc = 1.0e-2F;
+    cfg.lr_scorer = 1.0e-2F;
+    cfg.lr_critic = 0.0F;
+    cfg.beta1 = 0.9F;
+    cfg.beta2 = 0.98F;
+    cfg.eps = 1.0e-8F;
+    cfg.weight_decay = 0.01F;
+    cfg.max_grad_norm = 10.0F;
+    cfg.cautious = true;
+    cfg.cautious_wd = false;
+    cfg.fair_cast_sr = true;
+    cfg.sr_seed = 0xCAFEBABE12345678ULL;
+
+    vk::CautiousAdamWViews v{};
+    v.param_f32 = d_p.ptr;
+    v.param_bf16 = d_pb.ptr;
+    v.grad_f32 = d_g.ptr;
+    v.m_f32 = d_m.ptr;
+    v.v_f32 = d_v.ptr;
+    v.apply_wd_mask = d_wd.ptr;
+    v.lr_group_id = d_grp.ptr;
+    v.grad_norm_sq = d_nsq.ptr;
+    v.nonfinite_flag = d_nf.ptr;
+
+    for (std::uint32_t step = 1U; step <= 50U; ++step) {
+        cfg.step = step;
+        const double bc1 =
+            1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(step));
+        const double bc2 =
+            1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(step));
+        ASSERT_TRUE(
+            vk::try_launch_v71_cautious_adamw_step_h100(
+                cfg,
+                v,
+                static_cast<float>(1.0 / bc1),
+                static_cast<float>(1.0 / bc2),
+                nullptr
+            )
+        );
+    }
+    hydra3::cuda_check(cudaDeviceSynchronize(), "adamw partial-lane sr drift sync");
+
+    const auto p_out = d_p.download();
+    const auto pb_out = d_pb.download();
+    std::size_t active_changed = 0U;
+    for (Sz i = 0U; i < kN; ++i) {
+        if (expect_unchanged[i]) {
+            EXPECT_FLOAT_EQ(p_out[i], hp[i]) << "unchanged f32 idx=" << i;
+            EXPECT_EQ(__bfloat16_as_ushort(pb_out[i]), __bfloat16_as_ushort(hpb_init[i]))
+                << "unchanged bf16 drifted idx=" << i;
+        } else {
+            if (p_out[i] != hp[i]) {
+                ++active_changed;
+            }
+        }
+    }
+    EXPECT_GT(active_changed, 0U);
+}
+
 TEST(V71H100Opt, GradScaleFusedOptimParity) {
     constexpr Sz kN = 16387U;
     constexpr float kGradScale = 0.25F;

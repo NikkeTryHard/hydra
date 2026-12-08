@@ -9,21 +9,6 @@
 
 namespace hydra3::detail {
 
-struct CublasProbeInput {
-    cublasLtHandle_t handle = nullptr;
-    const GemmKey* key = nullptr;
-    const CachedPlan* plan = nullptr;
-    const void* probe_a = nullptr;
-    const void* probe_b = nullptr;
-    const void* probe_c = nullptr;
-    void* probe_d = nullptr;
-    void* workspace = nullptr;
-    std::size_t max_ws = 0U;
-    bool allow_inplace = false;
-    bool fast_probe = false;
-    cudaStream_t stream = nullptr;
-};
-
 [[nodiscard]] bool is_fp32_or_tf32_dtype(GemmDtype dt) noexcept {
     return dt == GemmDtype::FP32 || dt == GemmDtype::TF32;
 }
@@ -99,6 +84,23 @@ void make_f32_layout(
         what
     );
 }
+
+struct ScopedMatmulPref {
+    cublasLtMatmulPreference_t pref = nullptr;
+
+    ScopedMatmulPref() = default;
+
+    ~ScopedMatmulPref() noexcept {
+        if (pref != nullptr) {
+            (void)cublasLtMatmulPreferenceDestroy(pref);
+        }
+    }
+
+    ScopedMatmulPref(const ScopedMatmulPref&) = delete;
+    ScopedMatmulPref& operator=(const ScopedMatmulPref&) = delete;
+    ScopedMatmulPref(ScopedMatmulPref&&) = delete;
+    ScopedMatmulPref& operator=(ScopedMatmulPref&&) = delete;
+};
 
 }  // namespace
 
@@ -218,11 +220,11 @@ void make_f32_layout(
     int max_cand,
     cublasLtMatmulHeuristicResult_t* results
 ) {
-    cublasLtMatmulPreference_t pref = nullptr;
-    cublas_check(cublasLtMatmulPreferenceCreate(&pref), "create pref");
+    ScopedMatmulPref pref_guard;
+    cublas_check(cublasLtMatmulPreferenceCreate(&pref_guard.pref), "create pref");
     cublas_check(
         cublasLtMatmulPreferenceSetAttribute(
-            pref,
+            pref_guard.pref,
             CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &max_ws,
             sizeof(max_ws)
@@ -232,7 +234,7 @@ void make_f32_layout(
     if (red_mask != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_MASK)) {
         cublas_check(
             cublasLtMatmulPreferenceSetAttribute(
-                pref,
+                pref_guard.pref,
                 CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                 &red_mask,
                 sizeof(red_mask)
@@ -248,12 +250,11 @@ void make_f32_layout(
         in.plan->b_layout,
         in.plan->c_layout,
         in.plan->d_layout,
-        pref,
+        pref_guard.pref,
         max_cand,
         results,
         &found
     );
-    (void)cublasLtMatmulPreferenceDestroy(pref);
     return (hst == CUBLAS_STATUS_SUCCESS && found > 0) ? found : 0;
 }
 

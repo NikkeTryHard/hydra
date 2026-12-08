@@ -245,6 +245,8 @@ TEST(V71BcCpu, CheckpointMetadataMapRoundtripAndValidation) {
     EXPECT_EQ(p.config.pma_seeds, actor_cfg.pma_seeds);
     EXPECT_EQ(p.config.hl_gauss_bins, actor_cfg.hl_gauss_bins);
     EXPECT_EQ(p.config.belief_rank, actor_cfg.belief_rank);
+    EXPECT_FLOAT_EQ(p.config.logit_softcap, actor_cfg.logit_softcap);
+    EXPECT_FLOAT_EQ(p.config.rms_eps, actor_cfg.rms_eps);
     EXPECT_TRUE(p.config.enable_belief_heads && !p.config.is_priv_critic);
     EXPECT_EQ(p.updates, meta.updates);
     EXPECT_EQ(p.opt_step, meta.opt_step);

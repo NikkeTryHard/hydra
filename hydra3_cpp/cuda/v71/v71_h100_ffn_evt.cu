@@ -18,6 +18,7 @@ bool try_launch_v71_ff2_dx_dgelu_dbias_h100(const H100Ff2DgeluEvtArgs&, cudaStre
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -49,6 +50,7 @@ bool try_launch_v71_ff2_dx_dgelu_dbias_h100(const H100Ff2DgeluEvtArgs&, cudaStre
 #include "cutlass/layout/matrix.h"
 #include "cutlass/numeric_conversion.h"
 #include "detail/v71_vec4_common.cuh"
+#include "hydra3/g4_profile.hpp"
 
 namespace hydra3::v71::kernels::h100_ffn_evt_detail {
 
@@ -188,35 +190,49 @@ __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_h100_kernel(
 }
 
 [[nodiscard]] inline int resolve_evt_mode() noexcept {
-    const char* env = std::getenv("HYDRA3_H100_FFN_EVT");
-    if (env == nullptr || env[0] == '\0') {
-        env = std::getenv("HYDRA3_H100_FFN_EVT_MODE");
-    }
-    if (env == nullptr || env[0] == '\0') {
-        return 2;
-    }
-    const std::string_view sv(env);
-    int parsed = 2;
-    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
-    if (ec != std::errc{} || ptr != (sv.data() + sv.size())) {
-        return 2;
-    }
-    return (parsed >= 0 && parsed <= 6) ? parsed : 2;
+    static const int kMode = []() noexcept -> int {
+        const char* env = std::getenv("HYDRA3_H100_FFN_EVT");
+        if (env == nullptr || env[0] == '\0') {
+            env = std::getenv("HYDRA3_H100_FFN_EVT_MODE");
+        }
+        if (env == nullptr || env[0] == '\0') {
+            return 2;
+        }
+        const std::string_view sv(env);
+        int parsed = 2;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+        if (ec != std::errc{} || ptr != (sv.data() + sv.size())) {
+            return 2;
+        }
+        return (parsed >= 0 && parsed <= 6) ? parsed : 2;
+    }();
+    return kMode;
 }
 
 [[nodiscard]] inline int resolve_evt_mask() noexcept {
-    return parse_env_int("HYDRA3_H100_FFN_EVT_MASK", 3, 0, 3);
+    static const int kMask = parse_env_int("HYDRA3_H100_FFN_EVT_MASK", 3, 0, 3);
+    return kMask;
+}
+
+[[nodiscard]] inline int resolve_evt_raster() noexcept {
+    static const int kRaster = parse_env_int("HYDRA3_H100_FFN_EVT_RASTER", 1, 0, 2);
+    return kRaster;
+}
+
+[[nodiscard]] inline int resolve_evt_swizzle() noexcept {
+    static const int kSwizzle = parse_env_int("HYDRA3_H100_FFN_EVT_SWIZZLE", 1, 1, 16);
+    return kSwizzle;
 }
 
 template <class SchedulerArgs>
 [[nodiscard]] inline SchedulerArgs make_scheduler_args() noexcept {
     using RasterOpts = decltype(SchedulerArgs::raster_order);
     SchedulerArgs sargs{};
-    const int raster = parse_env_int("HYDRA3_H100_FFN_EVT_RASTER", 1, 0, 2);
+    const int raster = resolve_evt_raster();
     sargs.raster_order = (raster == 1)
         ? RasterOpts::AlongN
         : ((raster == 2) ? RasterOpts::AlongM : RasterOpts::Heuristic);
-    sargs.max_swizzle_size = parse_env_int("HYDRA3_H100_FFN_EVT_SWIZZLE", 1, 1, 16);
+    sargs.max_swizzle_size = resolve_evt_swizzle();
     return sargs;
 }
 
@@ -908,6 +924,16 @@ struct Ff2DgeluEvtKernel {
         cutlass::KernelHardwareInfo hw{};
         if (!ensure_kernel_ready<GemmKernel>(dev, stream, hw)) {
             return false;
+        }
+        const int reserved_sms = hydra3::query_h100_ddp_reserved_sms();
+        if (reserved_sms > 0) {
+            constexpr int kClusterSize =
+                static_cast<int>(cute::size(typename GemmKernel::DispatchPolicy::ClusterShape{}));
+            hw.sm_count = std::max(kClusterSize, hw.sm_count - reserved_sms);
+            if (hw.max_active_clusters > 0) {
+                hw.max_active_clusters =
+                    std::min(hw.max_active_clusters, std::max(1, hw.sm_count / kClusterSize));
+            }
         }
         using StrideA = typename GemmKernel::StrideA;
         using StrideB = typename GemmKernel::StrideB;

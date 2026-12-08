@@ -165,6 +165,9 @@ struct V71BlockActs {
     // Wave 5 G4 Bf16Sr saved AttnRes inputs (nullptr unless is_g4 && Bf16Sr)
     __nv_bfloat16* x_attn_in_bf16 = nullptr;  // [B*T, W]
     __nv_bfloat16* x_ff_in_bf16 = nullptr;  // [B*T, W]
+
+    // Per-block flag recording whether ff_pre_bf16 already includes ff0_b (H100 FF0 EVT).
+    bool h100_ff_pre_has_bias = false;
 };
 
 struct V71TrainWorkspace {
@@ -280,13 +283,13 @@ struct V71TrainWorkspace {
     std::uint32_t* attn_work_ctr = nullptr;
     bool d_enc_h_prezeroed = false;
     bool h100_dw_overwrite_active = false;
-    bool h100_ff_pre_has_bias = false;
 
     V71TrainWorkspace(
         V71ModelConfig cfg_in,
         int max_batch_in,
         int max_cands_in,
-        PrecisionMode precision_in = PrecisionMode::Fp32
+        PrecisionMode precision_in = PrecisionMode::Fp32,
+        bool force_crit_compact = false
     );
 
     [[nodiscard]] std::size_t bf16_arena_bytes() const noexcept {
@@ -392,6 +395,7 @@ private:
     void release_aux_resources() noexcept;
 
     CublasLtContext cublas_;
+    bool allow_inplace_reduction_ = false;
     std::unique_ptr<CublasLtContext> aux_cublas_;
     cudaStream_t aux_stream_ = nullptr;
     // Slots [0..1] synchronize dY/dW ping-pong buffers; slots [2..3] synchronize async dQ coeff

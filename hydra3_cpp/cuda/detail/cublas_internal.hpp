@@ -199,9 +199,70 @@ inline std::size_t fp8_tn_scratch_bytes(const GemmKey& key, bool ta, bool tb) no
     return bytes;
 }
 
+struct CublasProbeInput {
+    cublasLtHandle_t handle = nullptr;
+    const GemmKey* key = nullptr;
+    const CachedPlan* plan = nullptr;
+    const void* probe_a = nullptr;
+    const void* probe_b = nullptr;
+    const void* probe_c = nullptr;
+    void* probe_d = nullptr;
+    void* workspace = nullptr;
+    std::size_t max_ws = 0U;
+    bool allow_inplace = false;
+    bool fast_probe = false;
+    cudaStream_t stream = nullptr;
+};
+
+[[nodiscard]] bool is_fp32_or_tf32_dtype(GemmDtype dt) noexcept;
+[[nodiscard]] bool cublas_algo_allowed(
+    const cublasLtMatmulAlgo_t& algo,
+    bool allow_inplace
+) noexcept;
+[[nodiscard]] bool cublas_algo_is_streamk(
+    const cublasLtMatmulAlgo_t& algo,
+    std::size_t ws_bytes
+) noexcept;
+[[nodiscard]] bool build_fp32_tf32_descriptors(
+    const GemmKey& key,
+    GemmEpilogue ep_try,
+    CachedPlan& out
+);
+[[nodiscard]] bool cublas_time_probe_candidate(
+    const CublasProbeInput& in,
+    cudaEvent_t ev0,
+    cudaEvent_t ev1,
+    const cublasLtMatmulAlgo_t& algo,
+    std::size_t ws_bytes,
+    float& out_ms
+);
+[[nodiscard]] int cublas_query_heuristics(
+    const CublasProbeInput& in,
+    std::size_t max_ws,
+    std::uint32_t red_mask,
+    int max_cand,
+    cublasLtMatmulHeuristicResult_t* results
+);
+[[nodiscard]] int cublas_append_unique_heuristics(
+    cublasLtMatmulHeuristicResult_t* dst,
+    int dst_count,
+    int dst_cap,
+    const cublasLtMatmulHeuristicResult_t* src,
+    int src_count
+) noexcept;
+[[nodiscard]] bool cublas_pick_fast_candidate(
+    const CublasProbeInput& in,
+    const cublasLtMatmulHeuristicResult_t* results,
+    int found,
+    bool reject_streamk,
+    cublasLtMatmulAlgo_t& out_algo,
+    std::size_t& out_ws
+) noexcept;
+
 }  // namespace detail
 
 struct CublasLtContext::Impl {
+    int dev_id = -1;
     cublasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0U;

@@ -424,6 +424,32 @@ void finalize_chunk_r0(
     }
 }
 
+[[nodiscard]] bool rank_applied_slot(const DdpShared& sh, int rk, std::size_t slot) noexcept {
+    const auto rku = static_cast<std::size_t>(rk);
+    const float gsq = sh.ranks[rku].h_gn_sq[slot]->data()[0];
+    const std::uint32_t nf = sh.ranks[rku].h_nf[slot]->data()[0];
+    return (nf == 0U) && std::isfinite(gsq);
+}
+
+void record_applied_step_stats(
+    const DdpShared& sh,
+    int stats_rank,
+    std::size_t slot,
+    double lr_now,
+    ChunkMetrics& target_metrics
+) noexcept {
+    const auto rku = static_cast<std::size_t>(stats_rank);
+    const double gn =
+        std::sqrt(std::max(0.0, static_cast<double>(sh.ranks[rku].h_gn_sq[slot]->data()[0])));
+    const auto mg = static_cast<double>(sh.opt->max_grad_norm);
+    target_metrics.gn_sum += gn;
+    target_metrics.gn_max = std::max(target_metrics.gn_max, gn);
+    target_metrics.clipped_steps += (mg > 0.0 && gn > mg) ? 1U : 0U;
+    target_metrics.last_lr = lr_now;
+    ++target_metrics.steps;
+    ++sh.rs->total_steps;
+}
+
 void finish_step_coordinator_slot(
     DdpShared& sh,
     const DdpStepPlan& sp,
@@ -441,9 +467,7 @@ void finish_step_coordinator_slot(
     bool any_ok = false;
     int clean_root = -1;
     for (std::size_t rk = 0U; rk < sh.ranks.size(); ++rk) {
-        const float gsq = sh.ranks[rk].h_gn_sq[slot]->data()[0];
-        const std::uint32_t nf = sh.ranks[rk].h_nf[slot]->data()[0];
-        if ((nf != 0U) || !std::isfinite(gsq)) {
+        if (!rank_applied_slot(sh, static_cast<int>(rk), slot)) {
             any_nf = true;
         } else {
             any_ok = true;
@@ -457,23 +481,31 @@ void finish_step_coordinator_slot(
     sh.step_dec.clean_root = any_ok ? clean_root : -1;
     target_decs += sp.step_decs;
     if (any_nf) {
-        if (!defer_nf_bcast && any_ok && clean_root >= 0) {
-            broadcast_model_state(sh, clean_root, true);
-            cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after nf bcast");
+        if (any_ok && clean_root >= 0) {
+            if (!defer_nf_bcast) {
+                broadcast_model_state(sh, clean_root, true);
+                cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after nf bcast");
+            }
+            // `clean_root` applied `retired_step` on GPU and its weights/moments are broadcast to
+            // all ranks (now, or after draining the pipelined `cur_slot`), so this step is applied
+            // on the surviving model state rather than skipped.
+            record_applied_step_stats(sh, clean_root, slot, lr_now, target_metrics);
+            if (!defer_nf_bcast) {
+                sh.ranks[0].optim->set_step(retired_step);
+                save_step_snapshot_r0(sh, retired_step);
+                if (opt.max_steps > 0U && retired_step >= opt.max_steps) {
+                    sh.rs->hit_limit = true;
+                    sh.step_dec.stop_chunk = true;
+                }
+            }
+            return;
         }
         ++target_metrics.skips;
         ++sh.rs->total_skips;
         return;
     }
 
-    const double gn = std::sqrt(std::max(0.0, static_cast<double>(r0.h_gn_sq[slot]->data()[0])));
-    const auto mg = static_cast<double>(opt.max_grad_norm);
-    target_metrics.gn_sum += gn;
-    target_metrics.gn_max = std::max(target_metrics.gn_max, gn);
-    target_metrics.clipped_steps += (mg > 0.0 && gn > mg) ? 1U : 0U;
-    target_metrics.last_lr = lr_now;
-    ++target_metrics.steps;
-    ++sh.rs->total_steps;
+    record_applied_step_stats(sh, 0, slot, lr_now, target_metrics);
     for (std::size_t rk = 0U; rk < sh.ranks.size(); ++rk) {
         const std::size_t n_mb = sp.per_rank[rk].size();
         for (std::size_t k = 0U; k < n_mb; ++k) {
@@ -497,6 +529,9 @@ void finish_step_coordinator_slot(
     if ((retired_step % kWeightSyncEverySteps) == 0U) {
         broadcast_model_state(sh, 0, (retired_step % kMomentSyncEverySteps) == 0U);
         cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after sync");
+    }
+    if (!defer_nf_bcast) {
+        sh.ranks[0].optim->set_step(retired_step);
     }
     save_step_snapshot_r0(sh, retired_step);
     if (opt.max_steps > 0U && retired_step >= opt.max_steps) {
@@ -522,6 +557,17 @@ void handle_pipelined_nonfinite_recovery(
         return;
     }
     if (sh.step_dec.clean_root >= 0) {
+        // Invariant: `clean_root` had finite grads on `prev_slot` and applied step
+        // `prev_step_before + 1` on GPU. Because `cur_slot` was already pipelined before retiring
+        // `prev_slot`, syncing `ev_step_done[cur_slot]` means `clean_root`'s GPU weights and AdamW
+        // moments are now at:
+        //   - `prev_step_before + 2` (matching `clean_root`'s current `optim->step()`) when
+        //     `clean_root` also had finite grads on `cur_slot`, or
+        //   - `prev_step_before + 1` when `clean_root`'s GPU optimizer skipped `cur_slot`.
+        // Broadcast `clean_root`'s state and align every rank's `optim->step()` to that exact step
+        // so AdamW bias correction, LR schedule, and weights remain consistent across all ranks.
+        const bool root_applied_cur = rank_applied_slot(sh, sh.step_dec.clean_root, cur_slot);
+        const std::uint32_t aligned_step = prev_step_before + (root_applied_cur ? 2U : 1U);
         if (r_idx == 0U) {
             broadcast_model_state(sh, sh.step_dec.clean_root, true);
             for (const RankState& r : sh.ranks) {
@@ -530,15 +576,31 @@ void handle_pipelined_nonfinite_recovery(
             }
             cuda_check(cudaSetDevice(me.dev_id), "ddp r0 restore dev after nf recovery");
             sh.chunk_trained_decs += cur_sp.step_decs;
-            ++sh.chunk_metrics.skips;
-            ++sh.rs->total_skips;
+            if (root_applied_cur) {
+                record_applied_step_stats(
+                    sh,
+                    sh.step_dec.clean_root,
+                    cur_slot,
+                    cur_lr,
+                    sh.chunk_metrics
+                );
+                me.optim->set_step(aligned_step);
+                save_step_snapshot_r0(sh, aligned_step);
+            } else {
+                ++sh.chunk_metrics.skips;
+                ++sh.rs->total_skips;
+            }
             sh.step_dec.stop_chunk = false;
+            if (sh.opt->max_steps > 0U && aligned_step >= sh.opt->max_steps) {
+                sh.rs->hit_limit = true;
+                sh.step_dec.stop_chunk = true;
+            }
         }
         sh.spin_bar->arrive_and_wait();
         if (sh.has_failed()) {
             return;
         }
-        reset_rank_after_nonfinite(me, prev_step_before);
+        reset_rank_after_nonfinite(me, aligned_step);
         return;
     }
 
@@ -563,7 +625,9 @@ void handle_pipelined_nonfinite_recovery(
         return;
     }
     if (sh.step_dec.any_nf) {
-        reset_rank_after_nonfinite(me, prev_step_before);
+        const std::uint32_t aligned_step =
+            (sh.step_dec.clean_root >= 0) ? cur_effective_step : prev_step_before;
+        reset_rank_after_nonfinite(me, aligned_step);
     } else {
         me.optim->set_step(cur_effective_step);
     }
@@ -595,8 +659,9 @@ void rank_drain_pending_step(DdpShared& sh, std::size_t r_idx) {
             closes ? sh.r0_pending_chunk.trained_decs : sh.chunk_trained_decs
         );
         if (closes) {
-            const std::uint32_t chunk_opt_step =
-                sh.step_dec.any_nf ? me.pipe.prev_step_before : (me.pipe.prev_step_before + 1U);
+            const std::uint32_t chunk_opt_step = (sh.step_dec.any_nf && sh.step_dec.clean_root < 0)
+                ? me.pipe.prev_step_before
+                : (me.pipe.prev_step_before + 1U);
             finalize_chunk_r0(
                 sh,
                 sh.r0_pending_chunk.metrics,
@@ -614,7 +679,10 @@ void rank_drain_pending_step(DdpShared& sh, std::size_t r_idx) {
         return;
     }
     if (sh.step_dec.any_nf) {
-        reset_rank_after_nonfinite(me, me.pipe.prev_step_before);
+        const std::uint32_t aligned_step = (sh.step_dec.clean_root >= 0)
+            ? (me.pipe.prev_step_before + 1U)
+            : me.pipe.prev_step_before;
+        reset_rank_after_nonfinite(me, aligned_step);
     }
     me.pipe.has_prev = false;
     me.pipe.prev_closes_chunk = false;
@@ -656,8 +724,9 @@ enum class PrevStepOutcome : std::uint8_t {
             closes ? sh.r0_pending_chunk.trained_decs : sh.chunk_trained_decs
         );
         if (closes) {
-            const std::uint32_t chunk_opt_step =
-                sh.step_dec.any_nf ? me.pipe.prev_step_before : (me.pipe.prev_step_before + 1U);
+            const std::uint32_t chunk_opt_step = (sh.step_dec.any_nf && sh.step_dec.clean_root < 0)
+                ? me.pipe.prev_step_before
+                : (me.pipe.prev_step_before + 1U);
             finalize_chunk_r0(
                 sh,
                 sh.r0_pending_chunk.metrics,
@@ -854,7 +923,9 @@ void rank_execute_chunk(DdpShared& sh, std::size_t r_idx) {
                 return;
             }
             if (sh.step_dec.any_nf) {
-                reset_rank_after_nonfinite(me, step_before);
+                const std::uint32_t aligned_step =
+                    (sh.step_dec.clean_root >= 0) ? next_step_num : step_before;
+                reset_rank_after_nonfinite(me, aligned_step);
             }
             me.pipe.has_prev = false;
             me.pipe.prev_closes_chunk = false;
@@ -955,14 +1026,16 @@ void run_rank0_epochs(DdpShared& sh) {
     std::size_t dispatched_chunk_idx = rs.cursor.chunk_idx;
     std::size_t dispatched_chunks_this_run = rs.chunks_this_run;
 
-    for (std::size_t ep = rs.cursor.epoch; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
+    const std::size_t start_ep = rs.cursor.epoch;
+    for (std::size_t ep = start_ep; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
         rs.cursor.epoch = ep;
+        const bool is_resume_ep = (ep == start_ep);
         H3BcV71StreamOpts so{};
         so.chunk_decisions = sh.chunk_decs;
         so.max_action_rows = sh.act_cap;
         so.num_workers = opt.num_workers;
-        so.start_game = (rs.chunks_this_run == 0U) ? opt.start_game : 0U;
-        so.start_decision = (rs.chunks_this_run == 0U) ? opt.start_decision : 0U;
+        so.start_game = is_resume_ep ? opt.start_game : 0U;
+        so.start_decision = is_resume_ep ? opt.start_decision : 0U;
         so.has_shuffle_seed = 1;
         so.shuffle_seed = derive_seed(opt.seed, "bc_v71/epoch", static_cast<std::uint64_t>(ep));
         so.reservoir_decisions = opt.reservoir_decisions;
@@ -1190,9 +1263,10 @@ void run_bc_v71_ddp(
         return fallback;
     };
     const int nccl_max_ctas = prof.is_h100 ? ((world >= 4U) ? 2 : 4) : 0;
-    const int eff_nccl_ctas = parse_env_int("HYDRA3_NCCL_CTAS", 1, 32, nccl_max_ctas);
+    const int eff_nccl_ctas = parse_env_int("HYDRA3_NCCL_CTAS", 0, 32, nccl_max_ctas);
+    const int default_reserve_sms = (prof.is_h100 && eff_nccl_ctas > 0) ? eff_nccl_ctas : 0;
     const int reserve_sms =
-        parse_env_int("HYDRA3_H100_DDP_RESERVE_SMS", 0, 32, prof.is_h100 ? eff_nccl_ctas : 0);
+        parse_env_int("HYDRA3_H100_DDP_RESERVE_SMS", 0, 32, default_reserve_sms);
     const ScopedH100DdpReservedSms ddp_sm_reserve_guard(reserve_sms);
     sh.coll.init(device_ids, {}, nccl_max_ctas);
     print_ddp_init_json(sh.coll);
