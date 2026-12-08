@@ -1,12 +1,23 @@
-#include <charconv>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <filesystem>
 #include <format>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <print>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <tuple>
+#include <vector>
 
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
@@ -16,6 +27,7 @@
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/rl_state.hpp"
+#include "v71_ppo_internal.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -23,17 +35,10 @@
 
 namespace hydra3::v71 {
 
-extern "C" {
-void* h3_v71_ppo_new(const void* o, const void* t, void* s, int sp, int lg, void** p);
-void h3_v71_ppo_del(void* ctx) noexcept;
-void h3_v71_ppo_run(void* c, int gi, const std::uint64_t* g, double* f, std::uint64_t* u);
-}
-
 namespace {
 
 using O = V71PpoOptions;
 using PP = V71PolicyParams;
-using ER = V71EvalResult;
 using Run = V71PolicyRunner;
 using GM = V71GrpMarkovTable;
 using sz = std::size_t;
@@ -41,54 +46,16 @@ using u64 = std::uint64_t;
 using U3 = std::array<u64, 3>;
 using Path = std::filesystem::path;
 using cli::json_escape;
+using ppo_detail::V71PpoGenMetrics;
+using ppo_detail::V71PpoStepRefs;
+using ppo_detail::V71PpoStepRunner;
+using ppo_detail::V71PpoWeightDiag;
 using std::tie;
 using std::tuple;
+
 constexpr auto kD2D = cudaMemcpyDeviceToDevice;
 
-constexpr std::string_view kF =
-    " --init --out --best-out --anchor --anchor-ckpt --grp --league-dir --chord-bc-dir"
-    " --chord-manifest --val-bc-dir --val-bc-manifest --games --generations --epochs --minibatch"
-    " --grad-accum --warmup-steps --crn-group --critic-warmup --league-sub-cohorts"
-    " --grp-refresh-every --snapshot-every --save-every --eval-every --eval-tier1-blocks"
-    " --eval-tier2-blocks --eval-tier2-every --eval-cohort-blocks --val-bc-every"
-    " --critic-replay-gens --critic-steps --lr --min-lr --enc-lr-scale --critic-lr-scale"
-    " --critic-lr --critic-min-lr --critic-beta2 --critic-wd --critic-ema-decay --w-hl21 --beta1"
-    " --beta2 --wd --max-grad-norm --temp --clip-lo --clip-hi --dual-clip --gamma --gae-lambda"
-    " --lambda-p1 --lambda-p2 --lambda-p3 --grp-blend --w-b1 --lambda-lg-p3 --league-frac --kl-bc"
-    " --kl-ema --ema-decay --ent-disc --ent-call --ent-kan --w-b2a --w-b2b --ent-riichi "
-    "--value-coef"
-    " --chord-coef --cispo --reset-opt --eval-at-start --telemetry --adaptive-entropy"
-    " --drop-small-tail --no-priv-critic --no-telemetry --no-adaptive-entropy "
-    "--no-drop-small-tail ";
-constexpr std::array<std::array<Path O::*, 4>, 3> kPM{
-    {{&O::init_path, &O::out_path, &O::best_out, &O::anchor_ckpt},
-     {&O::anchor_ckpt, &O::grp_path, &O::league_dir, &O::chord_bc_dir},
-     {&O::chord_manifest, &O::val_bc_dir, &O::val_bc_manifest, nullptr}}
-};
-constexpr std::array<std::array<int O::*, 4>, 5> kIM{
-    {{&O::games, &O::generations, &O::epochs, &O::minibatch},
-     {&O::grad_accum, &O::warmup_steps, &O::crn_group, &O::critic_warmup_gens},
-     {&O::league_sub_cohorts, &O::grp_refresh_every, &O::snapshot_every, &O::save_every},
-     {&O::eval_every, &O::eval_tier1_blocks, &O::eval_tier2_blocks, &O::eval_tier2_every},
-     {&O::eval_cohort_blocks, &O::val_bc_every, &O::critic_replay_gens, &O::critic_steps_per_gen}}
-};
-constexpr std::array<std::array<float O::*, 5>, 8> kFM{
-    {{&O::lr, &O::min_lr, &O::enc_lr_scale, &O::critic_lr_scale, &O::critic_lr},
-     {&O::critic_min_lr, &O::critic_beta2, &O::critic_wd, &O::critic_ema_decay, &O::w_hl21},
-     {&O::beta1, &O::beta2, &O::weight_decay, &O::max_grad_norm, &O::temperature},
-     {&O::clip_lo, &O::clip_hi, &O::dual_clip, &O::gamma, &O::gae_lambda},
-     {&O::ppo_lambda_p1, &O::ppo_lambda_p2, &O::ppo_lambda_p3, &O::grp_blend, &O::w_b1_rl},
-     {&O::ppo_lambda_lg_p3, &O::league_frac, &O::kl_bc_coef, &O::kl_ema_coef, &O::ema_decay},
-     {&O::ent_disc_coef, &O::ent_call_coef, &O::ent_kan_coef, &O::w_b2a_rl, &O::w_b2b_rl},
-     {&O::ent_riichi_coef, &O::value_coef, &O::chord_coef, nullptr, nullptr}}
-};
-constexpr std::array<std::array<bool O::*, 4>, 3> kBM{
-    {{&O::use_cispo, &O::reset_opt, &O::eval_at_start, &O::telemetry},
-     {&O::adaptive_entropy, &O::drop_small_tail, &O::enable_priv_critic, &O::telemetry},
-     {&O::adaptive_entropy, &O::drop_small_tail, nullptr, nullptr}}
-};
-static_assert(std::ranges::count(kF, ' ') == 80);
-
+#ifdef HYDRA3_HAS_BC_RUST
 template <class... Ts>
 void jf(const char* k, double v, Ts... r) {
     std::print(R"(,"{}":{:.6f})", k, v);
@@ -96,41 +63,7 @@ void jf(const char* k, double v, Ts... r) {
         jf(r...);
     }
 }
-
-std::string_view req(const std::vector<std::string>& a, sz& i, std::string_view f) {
-    return (i + 1U < a.size()) ? std::string_view(a[++i])
-                               : throw std::invalid_argument("missing " + std::string(f));
-}
-
-template <typename T>
-T pnum(std::string_view s, std::string_view f) {
-    T v{};
-    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    return (!s.empty() && ec == std::errc{} && p == s.data() + s.size())
-        ? v
-        : throw std::invalid_argument("invalid number for " + std::string(f));
-}
-
-bool match_opt(const std::vector<std::string>& a, sz& i, O& o) {
-    const std::string_view fl = a[i];
-    const sz pos = (!fl.starts_with("--") || fl.contains(' '))
-        ? std::string_view::npos
-        : kF.find(" " + std::string(fl) + " ");
-    if (pos == std::string_view::npos) {
-        return false;
-    }
-    const auto k = static_cast<sz>(std::ranges::count(kF.substr(0U, pos), ' '));
-    if (k < 11U) {
-        o.*kPM[k / 4U][k % 4U] = Path(req(a, i, fl));
-    } else if (k < 31U) {
-        o.*kIM[(k - 11U) / 4U][(k - 11U) % 4U] = pnum<int>(req(a, i, fl), fl);
-    } else if (k < 69U) {
-        o.*kFM[(k - 31U) / 5U][(k - 31U) % 5U] = pnum<float>(req(a, i, fl), fl);
-    } else {
-        o.*kBM[(k - 69U) / 4U][(k - 69U) % 4U] = (k < 75U);
-    }
-    return true;
-}
+#endif
 
 void del_stream(cudaStream_t s) noexcept {
     (void)cudaStreamSynchronize(s);
@@ -159,25 +92,7 @@ struct StreamSyncGuard {
     StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
 };
 
-struct WeightDiagOut {
-    double enc_l2_snr = 1.0;
-    double enc_win_cos = 0.0;
-    double enc_rel_drift = 0.0;
-    double enc_win_step = 0.0;
-    double score_net_win_cos = 0.0;
-    double score3_w_norm = 0.0;
-    double ln_gamma_min = 0.0;
-    double ln_gamma_max = 0.0;
-    double attnres_q_max_abs = 0.0;
-    double w2d_rms = 0.0;
-    double w2d_max_rms = 0.0;
-    double w2d_enc_l2 = 0.0;
-    double w2d_scorer_l2 = 0.0;
-    double w2d_critic_l2 = 0.0;
-    double w2d_belief_l2 = 0.0;
-};
-
-void fill_weight_health(const PP& p, const float* ep, WeightDiagOut& out) noexcept {
+void fill_weight_health(const PP& p, const float* ep, V71PpoWeightDiag& out) noexcept {
     double ln_min = std::numeric_limits<double>::infinity();
     double ln_max = -std::numeric_limits<double>::infinity();
     bool has_ln = false;
@@ -285,7 +200,7 @@ struct WeightDyn {
         return l2(h.data() + s3o, nullptr, s3n);
     }
 
-    WeightDiagOut update(const PP& p, cudaStream_t s) {
+    V71PpoWeightDiag update(const PP& p, cudaStream_t s) {
         p.copy_f32_to_host(h, s);
         const float* ep = h.data();
         double s2 = 0.0;
@@ -300,7 +215,7 @@ struct WeightDyn {
         }
         const double pt = std::accumulate(snorm.begin(), snorm.end(), 0.0);
         const double w0 = (pt > 1e-12) ? (l2(ep, eh.front().data(), en) / pt) : 1.0;
-        WeightDiagOut out{};
+        V71PpoWeightDiag out{};
         out.enc_l2_snr = w0;
         out.enc_win_cos = c0;
         out.enc_rel_drift = l2(ep, e0.data(), en) / e0n;
@@ -407,243 +322,7 @@ void warm_priv(const PP& act, PP& pr, u64 sd, cudaStream_t s) {
     }
 }
 
-void emit_start(const O& o, const V71CheckpointMeta& m, sz np, double s3i, u64 sg, u64 os) {
-    const auto& bi = get_build_info();
-    const char* onm = (o.optimizer == OptimizerKind::MuonClipPion) ? "muon" : "adamw";
-    const char* ep = precision_mode_name(o.eval_precision);
-    const char* gsha = (bi.git_sha != nullptr) ? bi.git_sha : "unknown";
-    const int ccap = std::max(compute_safe_cand_cap(std::min(o.minibatch, 256)), o.minibatch * 20);
-    std::print(R"({{"event":"ppo_start","arch":"v7.1","git_dirty":{})", bi.git_dirty);
-    std::print(R"(,"git_sha":{},"precision":"{}")", json_escape(gsha), m.precision);
-    std::print(R"(,"optimizer":"{}","binary_sha256":"{}")", onm, compute_self_binary_sha256());
-    std::print(R"(,"init_ckpt":{},"phase_idx":{})", json_escape(m.parent_ckpt_path), o.phase_idx);
-    std::print(R"(,"init_ckpt_sha256":"{}","eval_precision":"{}")", m.parent_ckpt_sha256, ep);
-    std::print(R"(,"anchor_ckpt_sha256":"{}","param_count":{})", m.anchor_ckpt_sha256, np);
-    std::print(R"(,"seed":{},"start_gen":{},"start_opt_step":{})", o.seed, sg, os);
-    std::print(R"(,"priv_critic":{},"score3_w_norm_init":{:.6f})", o.enable_priv_critic, s3i);
-    sz i = 0U;
-    for (sz p = kF.find("--"); p != std::string_view::npos; p = kF.find("--", p + 2U), ++i) {
-        std::string k(kF.substr(p + 2U, kF.find(' ', p) - p - 2U));
-        std::ranges::replace(k, '-', '_');
-        if (i < 11U && i != 0U && i != 3U && i != 4U) {
-            std::print(R"(,"{}":{})", k, json_escape((o.*kPM[i / 4U][i % 4U]).string()));
-        } else if (i >= 11U && i < 31U) {
-            std::print(R"(,"{}":{})", k, o.*kIM[(i - 11U) / 4U][(i - 11U) % 4U]);
-        } else if (i >= 31U && i < 69U) {
-            std::print(R"(,"{}":{:.6f})", k, double{o.*kFM[(i - 31U) / 5U][(i - 31U) % 5U]});
-        } else if (i >= 69U && i < 75U) {
-            const bool bv = o.*kBM[(i - 69U) / 4U][(i - 69U) % 4U];
-            std::print(R"(,"{}":{})", (i == 69U) ? "use_cispo" : k, bv);
-        }
-    }
-    std::print(
-        R"(,"total_generations":{},"val_bc_dirs":{},"crn_round_wall_key":{},"cand_cap":{})",
-        o.total_generations,
-        json_escape(o.val_bc_dirs_csv),
-        o.crn_group > 1,
-        ccap
-    );
-    std::println(R"(,"run_id":{},"raw_argv":{}}})", json_escape(o.run_id), m.cli_argv_json);
-    (void)std::fflush(stdout);
-}
-
-void emit_gen(const double* f, const u64* u, const WeightDiagOut& w, u64 dg, bool sv) {
-    auto dv = [](double a, double d) noexcept {
-        return (d > 0.0) ? (a / d) : 0.0;
-    };
-    const double aw = f[kRlMetActiveWeight];
-    const double ar = f[kRlMetActorRows];
-    const double cw = f[kRlMetCriticWeight];
-    const auto sd = static_cast<double>(u[2]);
-    const auto bd = static_cast<double>(u[1]);
-    std::print(R"({{"event":"ppo_gen","arch":"v7.1","generation":{},"updates":{})", dg, u[2]);
-    std::print(R"(,"done_generations":{},"eff_lr":{:.8g},"saved_ckpt":{})", dg, f[37], sv);
-    std::print(R"(,"lambda":{:.3f},"lambda_sp":{:.3f},"lambda_lg":{:.3f})", f[35], f[35], f[36]);
-    std::print(R"(,"ep0_init_kl":{:.6e},"ep0_pre_opt_kl":{:.6e})", f[38], f[38]);
-    jf("policy_loss", dv(f[0], aw), "value_loss", dv(f[1], cw), "exact_anchor_kl", dv(f[2], aw));
-    jf("anchor_kl_rev", dv(f[2], aw), "anchor_kl_fwd", dv(f[30], aw));
-    jf("anchor_kl_jsd", dv(f[31], aw), "adamw_l2_snr", f[55]);
-    jf("exact_ema_kl", dv(f[4], aw), "exact_anchor_kl_gt05", dv(f[3], ar), "grad_norm", f[41]);
-    jf("clip_fraction", dv(f[6], ar), "clip_hi_frac", dv(f[7], ar), "clip_lo_frac", dv(f[8], ar));
-    jf("ent_disc", dv(f[11], f[12]), "ent_call", dv(f[13], f[14]), "ent_riichi", dv(f[15], f[16]));
-    jf("ent_kan", dv(f[28], f[29]), "ent_alpha_disc", f[57], "ent_alpha_call", f[58]);
-    jf("ent_alpha_riichi", f[59], "grad_clip_frac", dv(static_cast<double>(u[0]), sd));
-    jf("critic_ev", f[44], "critic_ev_east", f[45], "critic_ev_s4", f[46], "critic_bias", f[47]);
-    jf("score_net_win_cos", w.score_net_win_cos, "crn_beta_sp1", f[53], "crn_beta_lg1", f[54]);
-    jf("crn_beta_sp", f[53], "crn_beta_lg", f[54], "ratio_min", f[39]);
-    jf("ratio_max", f[40], "grad_norm_max", f[43], "g1_min_head_std", f[50], "elapsed_ms", f[56]);
-    jf("sp_critic_bias", f[48], "lg_critic_bias", f[49], "critic_ce_loss", f[51]);
-    jf("b1_loss", dv(f[32], bd), "b2a_loss", dv(f[33], bd), "b2b_loss", dv(f[34], bd));
-    jf("enc_win_cos", w.enc_win_cos, "ent_alpha_kan", f[60], "score3_w_norm", w.score3_w_norm);
-    jf("critic_hl_loss", f[52], "grad_norm_mean", dv(f[42], sd));
-    jf("win_choice_prob", dv(f[17], f[18]), "enc_l2_snr", w.enc_l2_snr);
-    std::print(R"(,"g1_dead_heads":{},"nonfinite_skips":{},"sp_games":{})", u[3], u[7], u[4]);
-    std::print(R"(,"cand_cap_overflow_dec":{},"cand_cap_max_cands":{})", u[8], u[16]);
-    std::print(R"(,"decisions":{},"lg_games":{})", u[6], u[5]);
-    std::print(R"(,"opt_step":{},"archive_overflow":{},"grp_samples":{})", u[9], u[15], u[11]);
-    std::print(R"(,"critic_steps":{},"critic_skips":{},"pfsp_pool_size":{})", u[13], u[14], u[10]);
-    std::println(R"(,"critic_only":{}}})", u[12] != 0U);
-    std::print(
-        R"({{"event":"ppo_weight_diag","arch":"v7.1","generation":{},"done_generations":{},"opt_step":{})",
-        dg,
-        dg,
-        u[9]
-    );
-    jf("enc_l2_snr", w.enc_l2_snr, "enc_win_cos", w.enc_win_cos, "enc_rel_drift", w.enc_rel_drift);
-    jf("enc_win_step", w.enc_win_step, "score_net_win_cos", w.score_net_win_cos);
-    jf("score3_w_norm", w.score3_w_norm, "ln_gamma_min", w.ln_gamma_min);
-    jf("ln_gamma_max", w.ln_gamma_max, "attnres_q_max_abs", w.attnres_q_max_abs);
-    jf("w2d_rms", w.w2d_rms, "w2d_max_rms", w.w2d_max_rms, "w2d_enc_l2", w.w2d_enc_l2);
-    jf("w2d_scorer_l2", w.w2d_scorer_l2, "w2d_critic_l2", w.w2d_critic_l2);
-    jf("w2d_belief_l2", w.w2d_belief_l2);
-    std::println(R"(,"adamw_l2_snr":{:.6f}}})", f[55]);
-    (void)std::fflush(stdout);
-}
-
-void emit_eval(
-    std::string_view t,
-    u64 dg,
-    u64 os,
-    const ER& ev,
-    bool ib,
-    bool has_best,
-    const double* m3
-) {
-    const EvalResult& c = ev.core;
-    const double orc = ev.cand_opp_riichi_call_rate;
-    const double ro = ev.ref_opp_riichi_call_rate;
-    auto ja4 = [](const char* k, const std::array<double, 4>& v) {
-        std::print(R"(,"{}":[{:.6f},{:.6f},{:.6f},{:.6f}])", k, v[0], v[1], v[2], v[3]);
-    };
-    std::print(
-        R"({{"event":"ppo_eval","arch":"v7.1","tier":"{}","generation":{},"done_generations":{})",
-        t,
-        dg,
-        dg
-    );
-    std::print(R"(,"wall_blocks":{},"completed_hanchan":{})", c.wall_blocks, c.completed_hanchan);
-    std::print(R"(,"opt_step":{},"ci_95":[{:.6f},{:.6f}])", os, c.ci_low, c.ci_high);
-    std::print(
-        R"(,"pt10_ci_95":[{:.6f},{:.6f}],"is_best":{},"promoted":{})",
-        c.pt10_ci_low,
-        c.pt10_ci_high,
-        ib,
-        ib
-    );
-    jf("rank_delta", c.rank_delta, "d_star_phoenix", c.d_star_phoenix, "dWin", ev.d_win);
-    jf("delta_pt_7d", c.delta_pt_7d, "delta_pt_9d", c.delta_pt_9d, "dHoujuu", ev.d_houjuu);
-    jf("candidate_mean_rank", c.candidate_mean_rank, "delta_pt_10d", c.delta_pt_10d);
-    jf("prev_best_delta_pt_10d", m3[1], "fixed_vs_rotated_gap", m3[2]);
-    if (has_best) {
-        jf("best_delta_pt_10d", m3[0]);
-    } else {
-        std::print(R"(,"best_delta_pt_10d":null)");
-    }
-    ja4("cand_fuuro_by_round", ev.cand_fuuro_by_round);
-    ja4("ref_fuuro_by_round", ev.ref_fuuro_by_round);
-    std::print(R"(,"combat":{{"cand_win_per_game":{:.6f})", ev.cand_win_per_game);
-    jf("ref_win_per_game", ev.ref_win_per_game, "cand_houjuu_per_game", c.cand_houjuu_per_game);
-    jf("ref_houjuu_per_game", c.ref_houjuu_per_game, "cand_riichi_rate", c.cand_riichi_rate);
-    jf("cand_call_rate", c.cand_call_rate, "cand_opp_riichi_call_rate", orc);
-    std::println(R"(,"ref_opp_riichi_call_rate":{:.6f}}},"elapsed_ms":{:.2f}}})", ro, c.elapsed_ms);
-    (void)std::fflush(stdout);
-}
-
 }  // namespace
-
-extern "C" void h3_v71_critic_diag(const float* ov, const void* up, int n, float lam, double* f) {
-    const auto nd = static_cast<sz>(n);
-    const auto* u8p = static_cast<const std::uint8_t*>(up);
-    std::array<std::array<double, 5>, 6> a{};
-    const float lam_lg = (f[36] > 0.0) ? static_cast<float>(f[36]) : lam;
-    for (sz d = 0U; d < nd; ++d) {
-        if (const auto wt = double{ov[nd * 8U + d]}; wt > 0.0) {
-            const float* po = ov + d * 4U;
-            const float* pr = ov + (nd + d) * 4U;
-            const bool is_lg = (u8p[nd * 2U + d] & kStepFlagIsLeague) != 0U;
-            const float ld = is_lg ? lam_lg : lam;
-            const double t = double{GM::centered_utility({pr[0], pr[1], pr[2], pr[3]}, ld)};
-            const double e = double{GM::centered_utility({po[0], po[1], po[2], po[3]}, ld)} - t;
-            const std::array<double, 5> dv{wt, wt * t, wt * t * t, wt * e, wt * e * e};
-            const sz rb = (u8p[nd + d] < 4U) ? 1U : ((u8p[nd + d] >= 7U) ? 2U : 5U);
-            for (const sz i : {sz{0U}, is_lg ? sz{4U} : sz{3U}, rb}) {
-                for (sz k = 0U; k < 5U; ++k) {
-                    a[i][k] += dv[k];
-                }
-            }
-        }
-    }
-    for (sz i = 0U; i < 3U; ++i) {
-        if (const double w = a[i][0]; w > 1.0e-9) {
-            const double vt = std::max(a[i][2] / w - (a[i][1] / w) * (a[i][1] / w), 1.0e-12);
-            f[44U + i] = 1.0 - std::max(a[i][4] / w - (a[i][3] / w) * (a[i][3] / w), 0.0) / vt;
-        }
-        const auto& b = a[(i == 0U) ? 0U : (i + 2U)];
-        f[47U + i] = (b[0] > 0.0) ? (b[3] / b[0]) : 0.0;
-    }
-}
-
-bool should_dispatch_v71_ppo(const std::vector<std::string>& args) {
-    for (sz i = 1U; i < args.size(); ++i) {
-        const std::string_view a = args[i];
-        if (a == "--v71" || a == "--arch=v7.1" ||
-            (a == "--arch" && i + 1U < args.size() && args[i + 1U] == "v7.1") ||
-            (a == "--init" && i + 1U < args.size() && is_v71_checkpoint(args[i + 1U])) ||
-            (!a.starts_with('-') && is_v71_checkpoint(a))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-V71PpoOptions parse_v71_ppo_options(const std::vector<std::string>& args) {
-    V71PpoOptions o{};
-    o.raw_argv = args;
-    for (sz i = 1U; i < args.size(); ++i) {
-        const std::string_view a = args[i];
-        if (a == "--arch") {
-            const auto val = req(args, i, a);
-            if (val != "v7.1") {
-                throw std::invalid_argument(
-                    "unsupported --arch for v7.1 ppo (expected v7.1): " + std::string(val)
-                );
-            }
-            continue;
-        }
-        if (a == "--v71" || a == "--arch=v7.1" || match_opt(args, i, o)) {
-            continue;
-        }
-        if (a == "--tables" || a == "--run-id") {
-            (a == "--tables" ? o.tables_dir : o.run_id) = std::string(req(args, i, a));
-        } else if (a == "--val-bc-dirs") {
-            o.val_bc_dirs_csv = std::string(req(args, i, a));
-        } else if (a == "--total-generations") {
-            o.total_generations = pnum<int>(req(args, i, a), a);
-        } else if (a == "--seed") {
-            o.seed = pnum<u64>(req(args, i, a), a);
-        } else if (a == "--phase-idx") {
-            o.phase_idx = pnum<std::uint32_t>(req(args, i, a), a);
-        } else if (a == "--precision" || a == "--eval-precision") {
-            const auto v = req(args, i, a);
-            auto& dst = (a == "--precision") ? o.precision : o.eval_precision;
-            dst = (v == "fp32")                   ? PrecisionMode::Fp32
-                : (v == "tf32")                   ? PrecisionMode::Tf32
-                : (v == "bf16_sr" || v == "bf16") ? PrecisionMode::Bf16Sr
-                                                  : throw std::invalid_argument("bad precision");
-        } else if (a == "--optimizer") {
-            const auto v = req(args, i, a);
-            o.optimizer = (v == "muon" || v == "muon_clip" || v == "muon_pion")
-                ? OptimizerKind::MuonClipPion
-                : (v == "adamw" || v == "cautious_adamw") ? OptimizerKind::CautiousAdamW
-                                                          : throw std::invalid_argument("bad opt");
-        } else if (!a.starts_with('-') && (o.init_path.empty() || o.out_path.empty())) {
-            (o.init_path.empty() ? o.init_path : o.out_path) = a;
-        } else {
-            throw std::invalid_argument("unknown v7.1 ppo option: " + std::string(a));
-        }
-    }
-    return o;
-}
 
 int cmd_ppo_v71(const std::vector<std::string>& args) {
     const V71PpoOptions o = parse_v71_ppo_options(args);
@@ -705,11 +384,23 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         (rem >= crn) ? ((rem / crn) * crn) : ((o.league_frac < 1.0F && o.games >= crn) ? crn : 0);
     lg = o.games - sp;
     Run run;
-    std::array<void*, 13> pt{&act, anc.get(), ema.get(), pr[0].get(), pr[1].get(), &ao, po.get()};
-    tie(pt[7], pt[8], pt[9], pt[10], pt[11], pt[12]) =
-        tuple{&grp, &pl, &run, &crn_ema, &ent, &cfifo};
-    using CtxP = std::unique_ptr<void, decltype(&h3_v71_ppo_del)>;
-    const CtxP ctx(h3_v71_ppo_new(&o, &tb.view, raw_s, sp, lg, pt.data()), &h3_v71_ppo_del);
+    const V71PpoStepRefs step_refs{
+        &act,
+        anc.get(),
+        ema.get(),
+        pr[0].get(),
+        pr[1].get(),
+        &ao,
+        po.get(),
+        &grp,
+        &pl,
+        &run,
+        &crn_ema,
+        &ent,
+        &cfifo,
+    };
+    V71PpoStepRunner step_runner(o, tb.view, raw_s, sp, lg, step_refs);
+
     std::string avj = "[";
     for (sz i = 0U; i < o.raw_argv.size(); ++i) {
         avj += (i > 0U ? "," : "") + json_escape(o.raw_argv[i]);
@@ -721,7 +412,14 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     tie(bm.parent_ckpt_path, bm.parent_ckpt_sha256) = tuple{o.init_path.string(), isha};
     tie(bm.anchor_ckpt_sha256, bm.precision) = tuple{asha, precision_mode_name(o.precision)};
     WeightDyn wdyn;
-    emit_start(o, bm, act.total_numel(), wdyn.init(act, raw_s), sgen, ao.step());
+    ppo_detail::emit_ppo_start_json(
+        o,
+        bm,
+        act.total_numel(),
+        wdyn.init(act, raw_s),
+        sgen,
+        ao.step()
+    );
     auto save_m = [&](const Path& p, u64 dg, bool ho) {
         tie(bm.updates, bm.opt_step, bm.has_optimizer) = tuple{dg, ao.step(), ho};
         save_v71_checkpoint(p, act, ho ? &ao : nullptr, bm, raw_s);
@@ -769,7 +467,7 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
                     save_m(o.best_out, dg, true);
                 }
             }
-            emit_eval(tr, dg, ao.step(), ev, ib, has_best, m3.data());
+            ppo_detail::emit_ppo_eval_json(tr, dg, ao.step(), ev, ib, has_best, m3);
         }
     };
 #ifdef HYDRA3_HAS_BC_RUST
@@ -781,20 +479,21 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         sgen + static_cast<u64>(std::max(1, o.generations)),
         static_cast<u64>(std::max(0, o.total_generations))
     );
-    std::array<double, 64> f64{};
-    std::array<u64, 17> u64v{};
     for (int gi = 0; gi < o.generations; ++gi) {
         const int g1 = gi + 1;
-        const std::array<u64, 2> gr{sgen + static_cast<u64>(gi), tg};
-        const u64 dg = gr[0] + 1U;
+        const u64 cur_gen = sgen + static_cast<u64>(gi);
+        const u64 dg = cur_gen + 1U;
         const auto t0 = cli::Clock::now();
         HardwareSampler hw(dg, o.telemetry);
-        h3_v71_ppo_run(ctx.get(), gi, gr.data(), f64.data(), u64v.data());
+        V71PpoGenMetrics metrics{};
+        step_runner.run_generation(gi, cur_gen, tg, metrics);
         hw.stop();
-        const auto ws = wdyn.update(act, raw_s);
-        f64[55] = compute_v71_adamw_momentum_snr(act, ao, raw_s);
-        f64[56] = cli::elapsed_ms(t0, cli::Clock::now());
-        std::copy_n(ent.alpha.begin(), 4U, f64.data() + 57U);
+        const V71PpoWeightDiag ws = wdyn.update(act, raw_s);
+        metrics.adamw_l2_snr = compute_v71_adamw_momentum_snr(act, ao, raw_s);
+        metrics.elapsed_ms = cli::elapsed_ms(t0, cli::Clock::now());
+        for (sz k = 0U; k < 4U; ++k) {
+            metrics.ent_alpha[k] = double{ent.alpha[k]};
+        }
         const bool sv = (g1 == o.generations) || (o.save_every > 0 && g1 % o.save_every == 0);
         if (sv) {
             save_m(o.out_path, dg, true);
@@ -809,7 +508,7 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
             pl.register_snapshot(spp, dg, is_ms);
             pl.save_stats_json(lstats);
         }
-        emit_gen(f64.data(), u64v.data(), ws, dg, sv);
+        ppo_detail::emit_ppo_gen_json(metrics, ws, dg, sv);
 #ifdef HYDRA3_HAS_BC_RUST
         run_val_bc(vm.get(), o, act, run, {dg, ao.step(), static_cast<u64>(g1)}, raw_s);
 #endif

@@ -176,7 +176,8 @@ add_test(NAME hydra3_gtest_v71_phase5
 set_tests_properties(hydra3_gtest_v71_phase5 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
 
 add_executable(hydra3_gtest_v71_phase6_rtx5070
-    tests/gtest_v71_phase6_rtx5070.cu
+    tests/gtest_v71_phase6_rollout.cu
+    tests/gtest_v71_phase6_mxfp8.cu
 )
 target_link_libraries(hydra3_gtest_v71_phase6_rtx5070 PRIVATE hydra3_v71_kernels hydra3_nn mahcu_cuda GTest::gtest_main)
 target_compile_definitions(hydra3_gtest_v71_phase6_rtx5070 PRIVATE
@@ -212,7 +213,14 @@ foreach(_v71_g4_wave IN ITEMS 2 3 4 5 6)
     )
 endforeach()
 
-add_executable(hydra3_gtest_v71_h100 tests/gtest_v71_h100.cu)
+add_executable(hydra3_gtest_v71_h100
+    tests/gtest_v71_h100_core.cu
+    tests/gtest_v71_h100_opt.cu
+    tests/gtest_v71_h100_attn.cu
+    tests/gtest_v71_h100_tail.cu
+    tests/gtest_v71_h100_wave6.cu
+    tests/gtest_v71_h100_evt.cu
+)
 target_link_libraries(hydra3_gtest_v71_h100 PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,hydra3_v71_cutlass_sm90a>
     hydra3_v71_kernels

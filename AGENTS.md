@@ -62,11 +62,20 @@ pixi run asan            # ASan CPU suite (includes hydra3_gtest_v71_host)
 - Hot kernels stay spill-free: all hot MahCu and `hydra3_nn` kernels keep
   `STACK: 0` in `cuobjdump --dump-resource-usage` (`*_zero_spill` CTests).
   Record register and occupancy changes in `mahcu/bench/rtx-5070-cuda.json`.
-- Per-GPU kernel isolation: never overwrite tuned kernels for one GPU
-  architecture, variant, or hardware setup (RTX 5070, RTX PRO 6000 G4, H100
-  `sm_90a`, etc.) when optimizing another; place target-specific kernels and
-  dispatch in separate isolated paths (`*_g4`, `*_h100`, etc.) gated by a
-  numerical parity test, `*_zero_spill`, and `test-sanitizer`.
+- **Per-GPU and per-precision isolation (NEVER overwrite):** NEVER change
+  behavior, math, workspace layout, dispatch, or performance characteristics for
+  another GPU architecture, hardware tier (RTX 5070 / `Generic`, RTX PRO 6000
+  `BlackwellG4`, H100 `HopperH100` `sm_90a`, A100 `sm_80`, etc.), or another
+  precision mode (`fp32`, `tf32`, `bf16_sr`, `fp8`, `mxfp8`) when working on or
+  optimizing one. Never overwrite an existing GPU's or precision mode's tuned
+  path in place; isolate target-specific v7.1 kernels under
+  `hydra3_cpp/cuda/v71/arch/{g4,h100,sm120a_mxfp8}/` (with matching public
+  headers under `hydra3_cpp/include/hydra3/v71/arch/`), keep `cuda/v71/common/`
+  strictly architecture-neutral, and route dispatch exclusively through
+  `GpuArchTier` and `V71KernelOps` (`cuda/v71/runtime/kernel_dispatch.cu`).
+  Cross-GPU boundary leaks are automatically blocked by
+  `scripts/check_code_hygiene.py`, and every target-specific change must pass
+  numerical parity tests, `*_zero_spill`, and `pixi run sanitizer-full`.
 - Legacy narrow 128-wide (`mxfp8_k128*`, `mxfp8_add_ln`, `mxfp8_k384*`) and
   `plain` scorer paths are frozen (regression-only).
 - A hand never holds a negative tile count. Illegal actions are applied and

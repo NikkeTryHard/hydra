@@ -59,19 +59,16 @@ void h100_bc_gather_minibatch(
     }
     const bool has_payload_dst =
         (v.dst_tok_f32 != nullptr) || (v.dst_desc != nullptr) || (v.dst_b1 != nullptr);
+    if (!has_payload_dst) {
+        common_impl::launch_v71_bc_gather_offsets_common(cfg, v, s);
+        return;
+    }
     const bool tok_ok =
         (cfg.token_elems == 0) || ((cfg.token_elems > 0) && ((cfg.token_elems & 7) == 0));
-    const bool h100_payload_ok = has_payload_dst && tok_ok && is_aligned16(v.src_tok) &&
-        is_aligned16(v.dst_tok_f32) && is_aligned16(v.src_desc) && is_aligned16(v.dst_desc);
+    const bool h100_payload_ok = tok_ok && is_aligned16(v.src_tok) && is_aligned16(v.dst_tok_f32) &&
+        is_aligned16(v.src_desc) && is_aligned16(v.dst_desc);
     if (h100_payload_ok) {
-        // Compute dst_off / dst_lc / scalar metadata first via common offsets pass (payload dsts
-        // nulled so only offsets and scalar targets are written), then launch the vectorized
-        // Hopper payload kernel.
-        BcV71GatherViews offsets_only = v;
-        offsets_only.dst_tok_f32 = nullptr;
-        offsets_only.dst_desc = nullptr;
-        offsets_only.dst_b1 = nullptr;
-        common_impl::launch_v71_bc_gather_minibatch_common(cfg, offsets_only, s);
+        common_impl::launch_v71_bc_gather_offsets_common(cfg, v, s);
         if (try_launch_v71_bc_gather_payload_h100(cfg, v, s)) {
             return;
         }

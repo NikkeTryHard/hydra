@@ -12,6 +12,7 @@ add_library(hydra3_nn STATIC
     cuda/g4/trainer_attnres_defer_g4.cu
     cuda/g4/trainer_bf16_bwd_enc_g4.cu
     cuda/core/cublas_plan.cu
+    cuda/core/cublas_plan_h100.cu
     cuda/core/cublas_fp32_plan.cu
     cuda/core/cublas_exec.cu
     cuda/core/fp8.cu
@@ -79,13 +80,18 @@ add_library(hydra3_nn STATIC
     cuda/v71/runtime/model_params.cu
     cuda/v71/runtime/model_fwd.cu
     cuda/v71/rl/rollout_graph.cu
-    cuda/v71/arch/sm120a_mxfp8/mxfp8_enc.cu
+    cuda/v71/arch/sm120a_mxfp8/quant_kernels.cu
+    cuda/v71/arch/sm120a_mxfp8/probe_sm120a.cu
+    cuda/v71/arch/sm120a_mxfp8/weight_pack.cu
+    cuda/v71/arch/sm120a_mxfp8/mxfp8_fwd.cu
     cuda/v71/runtime/trainer_ws.cu
     cuda/v71/runtime/trainer_fwd.cu
     cuda/v71/runtime/trainer_bwd.cu
     cuda/v71/runtime/trainer_loop.cu
+    cuda/v71/runtime/ddp_stage_plan.cu
     cuda/v71/arch/g4/bc_graph_g4.cu
     cuda/v71/arch/h100/bc_graph_h100.cu
+    cuda/v71/arch/h100/bc_graph_h100_split.cu
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
     src/v71_ddp_collective.cpp

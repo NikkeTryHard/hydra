@@ -19,6 +19,12 @@ namespace hydra3::v71::kernels {
 // ============================================================================
 namespace common_impl {
 
+void launch_v71_bc_gather_offsets_common(
+    const BcV71GatherConfig& cfg,
+    const BcV71GatherViews& v,
+    cudaStream_t stream
+);
+
 void launch_v71_bc_gather_minibatch_common(
     const BcV71GatherConfig& cfg,
     const BcV71GatherViews& v,

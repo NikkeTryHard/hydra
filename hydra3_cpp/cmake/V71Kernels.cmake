@@ -21,7 +21,8 @@ endif()
 
 # CUTLASS sm_90a FFN EVT is the ONLY 90a-real-exclusive CUDA target.
 add_library(hydra3_v71_cutlass_sm90a STATIC
-    cuda/v71/arch/h100/ffn_evt.cu
+    cuda/v71/arch/h100/evt/ff0_gelu_evt.cu
+    cuda/v71/arch/h100/evt/ff2_dgelu_evt.cu
 )
 target_compile_features(hydra3_v71_cutlass_sm90a PUBLIC cxx_std_20)
 target_include_directories(hydra3_v71_cutlass_sm90a PRIVATE
@@ -122,16 +123,25 @@ target_compile_options(hydra3_v71_g4_kernels PRIVATE
 )
 
 # Isolated non-CUTLASS Hopper H100 v7.1 kernels compiled for HYDRA3_EFFECTIVE_CUDA_ARCHS
-# so local RTX 5070 tests, zero-spill checks, and sanitizers keep running (bc_graph_h100.cu
+# so local RTX 5070 tests, zero-spill checks, and sanitizers keep running (bc_graph_h100*.cu
 # remains in hydra3_nn).
 add_library(hydra3_v71_h100_kernels STATIC
-    cuda/v71/arch/h100/fused.cu
-    cuda/v71/arch/h100/attnres.cu
+    cuda/v71/arch/h100/attn_g1_fwd.cu
+    cuda/v71/arch/h100/attn_g1_bwd.cu
+    cuda/v71/arch/h100/attn_g1_fused_qk_fwd.cu
+    cuda/v71/arch/h100/attn_g1_fused_qk_bwd.cu
+    cuda/v71/arch/h100/attnres_fwd.cu
+    cuda/v71/arch/h100/attnres_bwd.cu
     cuda/v71/arch/h100/attnres_dq.cu
-    cuda/v71/arch/h100/attn_g1.cu
-    cuda/v71/arch/h100/attn_g1_fused_qk.cu
-    cuda/v71/arch/h100/norm_opt.cu
-    cuda/v71/arch/h100/tail.cu
+    cuda/v71/arch/h100/rmsnorm.cu
+    cuda/v71/arch/h100/opt_adamw_simba.cu
+    cuda/v71/arch/h100/gelu.cu
+    cuda/v71/arch/h100/qk_rmsnorm.cu
+    cuda/v71/arch/h100/pma4.cu
+    cuda/v71/arch/h100/scorer_kernels.cu
+    cuda/v71/arch/h100/belief_kernels.cu
+    cuda/v71/arch/h100/critic_compact.cu
+    cuda/v71/arch/h100/stem_slice_kernels.cu
 )
 target_include_directories(hydra3_v71_h100_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_h100_kernels PUBLIC cxx_std_20)
@@ -209,6 +219,8 @@ function(hydra3_define_v71_rl_targets)
         src/bc_eval_v71.cpp
         src/ppo_v71_critic.cpp
         src/ppo_league_pfsp.cpp
+        src/v71_ppo_parse.cpp
+        src/v71_ppo_grp.cpp
         src/ppo_v71_step.cpp
         src/cli_ppo_v71.cpp
         src/ppo_exploiters.cpp

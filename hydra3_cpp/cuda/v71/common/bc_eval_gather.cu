@@ -417,7 +417,7 @@ void launch_v71_bc_eval_metrics(int batch, int cand_cap, const BcV71EvalViews& v
 
 namespace common_impl {
 
-void launch_v71_bc_gather_minibatch_common(
+void launch_v71_bc_gather_offsets_common(
     const BcV71GatherConfig& cfg,
     const BcV71GatherViews& v,
     cudaStream_t s
@@ -429,6 +429,17 @@ void launch_v71_bc_gather_minibatch_common(
         return;
     }
     v71_bc_gather_offsets_kernel<<<1U, kGatherThreads, 0U, s>>>(cfg, v);
+}
+
+void launch_v71_bc_gather_minibatch_common(
+    const BcV71GatherConfig& cfg,
+    const BcV71GatherViews& v,
+    cudaStream_t s
+) {
+    launch_v71_bc_gather_offsets_common(cfg, v, s);
+    if (cfg.batch <= 0 || v.row_idx == nullptr) {
+        return;
+    }
     const auto grid = static_cast<unsigned int>(cfg.batch);
     v71_bc_gather_payload_kernel<<<grid, kGatherThreads, 0U, s>>>(cfg, v);
 }

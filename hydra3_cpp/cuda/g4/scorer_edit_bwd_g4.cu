@@ -181,6 +181,10 @@ __global__ void __launch_bounds__(128, 3) fused_desc_edit_bwd_bf16_w512_g4_kerne
     bool any_shg_dirty = false;
     float cta_lmax = 0.0f;
     [[maybe_unused]] float2 g_wc = zf2, g_wr = zf2, g_be = zf2;
+    // Launched with cudaLaunchAttributeProgrammaticStreamSerialization; wait for any
+    // PDL-emitting predecessor (e.g. cuBLASLt scorer MLP dX GEMM) before reading
+    // d_desc_hidden / d_delta_hidden while overlapping s_shg zeroing and weight preloads.
+    detail::pdl_wait();
 
     for (int b = static_cast<int>(blockIdx.x); b < a.batch; b += static_cast<int>(gridDim.x)) {
         const int lc = static_cast<int>(a.legal_count[b]);

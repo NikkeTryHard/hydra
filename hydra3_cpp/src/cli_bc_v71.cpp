@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <memory>
 #include <numeric>
 #include <print>
@@ -30,7 +29,7 @@
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
 #include "v71_bc_buffers.hpp"
-#include "v71_bc_ddp_state.hpp"
+#include "v71_bc_crit_bucket.hpp"
 
 namespace hydra3::v71 {
 
@@ -97,42 +96,6 @@ struct CritCompactSlice {
     return {dst, n_active, cap};
 }
 
-void save_ckpt(const TrainCtx& ctx, const std::filesystem::path& path, bool with_opt) {
-    V71OptimState* opt_arg = with_opt ? ctx.optim : nullptr;
-    const V71CheckpointMeta meta = make_save_meta(*ctx.rs, *ctx.params, ctx.optim, with_opt);
-    save_v71_checkpoint(path, *ctx.params, opt_arg, meta, ctx.train_s);
-}
-
-void save_step_snapshot(const TrainCtx& ctx) {
-    const V71BcOptions& opt = *ctx.opt;
-    const std::uint32_t step = ctx.optim->step();
-    if (opt.snapshot_every_steps == 0U || opt.snapshot_dir.empty() || step == 0U ||
-        (step % opt.snapshot_every_steps) != 0U) {
-        return;
-    }
-    std::filesystem::create_directories(opt.snapshot_dir);
-    save_ckpt(ctx, opt.snapshot_dir / std::format("step_{:06d}.safetensors", step), false);
-}
-
-void run_and_record_eval(const TrainCtx& ctx) {
-    const V71BcOptions& opt = *ctx.opt;
-    BcRunState& rs = *ctx.rs;
-    const V71BcEvalResult val =
-        run_v71_bc_validation_mjai(ctx.manifest, *ctx.params, *ctx.runner, opt, ctx.train_s);
-    const bool is_best = (!rs.cursor.has_best_val_ce || val.ce_loss < rs.cursor.best_val_ce);
-    if (is_best) {
-        rs.cursor.best_val_ce = val.ce_loss;
-        rs.cursor.has_best_val_ce = true;
-    }
-    rs.has_eval = true;
-    rs.last_eval_chunk = rs.cursor.chunk_idx;
-    const std::uint32_t step = ctx.optim->step();
-    print_v71_bc_val_json(val, step, rs.cursor.chunk_idx, rs.cursor.decisions_seen, is_best);
-    if (is_best && !opt.best_out_path.empty()) {
-        save_ckpt(ctx, opt.best_out_path, true);
-    }
-}
-
 void run_microbatch_v71(
     const BcRunCtx& ctx,
     const GpuChunkSlot& gpu,
@@ -147,11 +110,7 @@ void run_microbatch_v71(
     const int cand_cap = ctx.tws->max_cands;
     cudaStream_t s = ctx.train_s;
 
-    const kernels::BcV71GatherViews gv{
-        mb.perm + pos, gpu.tok, gpu.act, gpu.off, gpu.lc, gpu.ch,  gpu.st4, gpu.aw,  gpu.b1,
-        gpu.b2a,       gpu.b2b, gpu.b3d, gpu.b3c, mb.tok, mb.desc, mb.off,  mb.lc,   mb.ch,
-        mb.st4,        mb.aw,   mb.b1,   mb.b2a,  mb.b2b, mb.b3d,  mb.b3c,  mb.meta, mb.meta + 1
-    };
+    const kernels::BcV71GatherViews gv = make_bc_gather_views(mb, gpu, pos);
     kernels::launch_v71_bc_gather_minibatch({b, static_cast<int>(kTokElemsV71), cand_cap}, gv, s);
 
     const bool use_crit =
@@ -174,48 +133,18 @@ void run_microbatch_v71(
         opt.stable_steps,
         ctx.rs->lr_cfg.total_steps
     );
-    const V71BcGraphMicroArgs ga{
-        ctx.params,
-        ctx.trainer,
-        ctx.tws,
-        ctx.optim,
-        mb.tok,
-        mb.desc,
-        mb.off,
-        mb.lc,
-        mb.ch,
-        mb.st4,
-        mb.aw,
-        mb.b1,
-        mb.b2a,
-        mb.b2b,
-        mb.b3d,
-        mb.b3c,
-        mb.d_logits,
-        mb.d_val4,
-        mb.d_b1,
-        mb.d_b2a,
-        mb.d_b2b,
-        mb.d_b3_hl,
-        mb.d_b3_cls,
-        mb.d_losses,
+    const BcMicroStepMeta step_meta{
         b,
         tc,
         cand_cap,
-        mb.has_belief,
-        accum == 0,
-        opt.value_coef,
         ls,
-        opt.w_b1,
-        opt.w_b2a,
-        opt.w_b2b,
-        opt.w_b3_hl,
-        opt.w_b3_cls,
-        opt.detach_critic_enc,
+        accum == 0,
         use_crit ? ctx.d_crit_idx : nullptr,
         use_crit ? crit.active_count : 0,
         use_crit ? crit.batch_cap : 0,
     };
+    const V71BcGraphMicroArgs ga =
+        make_bc_graph_micro_args(ctx.params, ctx.trainer, ctx.tws, ctx.optim, mb, opt, step_meta);
     if (ctx.graph_h100 != nullptr) {
         ctx.graph_h100->run_microbatch(ga, s);
     } else if (ctx.graph_g4 != nullptr) {
@@ -295,7 +224,7 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
         }
         out.b_sum += bw;
     }
-    save_step_snapshot(ctx);
+    save_bc_step_snapshot(ctx);
 }
 
 [[nodiscard]] std::size_t train_chunk_v71(
@@ -357,49 +286,6 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     return trained_decs;
 }
 
-struct PrefetchOutcome {
-    H3BcChunkMeta cm{};
-    int rc = 0;
-    bool uploaded = false;
-    bool cuda_err = false;
-    std::string err;
-};
-
-void run_prefetch_and_h2d(
-    H3BcV71Stream* st,
-    H3BcV71ChunkDst* h_dst,
-    const GpuChunkSlot* g_slot,
-    cudaStream_t h2d_s,
-    cudaEvent_t wait_chunk_done,
-    cudaEvent_t rec_h2d_done,
-    int dev_id,
-    PrefetchOutcome& out
-) noexcept {
-    out.rc = h3_bc_v71_stream_next(st, h_dst, &out.cm);
-    if (out.rc < 0) {
-        out.err = h3_bc_last_error();
-        return;
-    }
-    if (g_slot == nullptr || out.rc == 0 || out.cm.decisions == 0U) {
-        return;
-    }
-    try {
-        cuda_check(cudaSetDevice(dev_id), "v71 bc h2d set device");
-        if (wait_chunk_done != nullptr) {
-            cuda_check(cudaStreamWaitEvent(h2d_s, wait_chunk_done, 0U), "wait chunk nxt");
-        }
-        g_slot->upload_async(*h_dst, out.cm, h2d_s);
-        cuda_check(cudaEventRecord(rec_h2d_done, h2d_s), "rec h2d nxt");
-        out.uploaded = true;
-    } catch (const std::exception& e) {
-        out.err = e.what();
-        out.cuda_err = true;
-    } catch (...) {
-        out.err = "unknown async h2d error";
-        out.cuda_err = true;
-    }
-}
-
 void run_bc_epochs_v71(const BcRunCtx& ctx) {
     const V71BcOptions& opt = *ctx.opt;
     BcRunState& rs = *ctx.rs;
@@ -420,35 +306,12 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
     std::array<bool, 2> h2d_pending{false, false};
     std::array<bool, 2> gpu_pending{false, false};
 
-    const std::string assets_s = opt.assets_dir.string();
-    const std::string grp_s = opt.grp_weights_path.string();
-    const std::string pw_s = opt.player_weights_path.string();
-    const auto cstr = [](const std::string& x) noexcept {
-        return x.empty() ? nullptr : x.c_str();
-    };
-
+    const BcStreamStrings stream_strs(opt);
     const std::size_t start_ep = rs.cursor.epoch;
     for (std::size_t ep = start_ep; std::cmp_less(ep, opt.epochs) && !rs.hit_limit; ++ep) {
         rs.cursor.epoch = ep;
-        const bool is_resume_ep = (ep == start_ep);
-        H3BcV71StreamOpts so{};
-        so.chunk_decisions = cc;
-        so.max_action_rows = ac;
-        so.num_workers = opt.num_workers;
-        so.start_game = is_resume_ep ? opt.start_game : 0U;
-        so.start_decision = is_resume_ep ? opt.start_decision : 0U;
-        so.has_shuffle_seed = 1;
-        so.shuffle_seed = derive_seed(opt.seed, "bc_v71/epoch", static_cast<std::uint64_t>(ep));
-        so.reservoir_decisions = opt.reservoir_decisions;
-        so.augment_mode = opt.augment_mode;
-        so.grp_lambda_mc = opt.grp_lambda_mc;
-        so.assets_dir_or_null = cstr(assets_s);
-        so.grp_weights_path_or_null = cstr(grp_s);
-        so.player_weights_path_or_null = cstr(pw_s);
-        so.actor_weight_min = opt.actor_weight_min;
-        so.actor_weight_max = opt.actor_weight_max;
-        so.critic_subsample_kyoku = opt.critic_subsample_kyoku ? 1 : 0;
-
+        const H3BcV71StreamOpts so =
+            make_bc_v71_stream_opts(opt, stream_strs, cc, ac, ep, ep == start_ep);
         std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(ctx.manifest, &so));
         if (!st) {
             throw std::runtime_error(std::string("h3_bc_v71_stream_open: ") + h3_bc_last_error());
@@ -529,10 +392,10 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
             }
             if (ctx.has_val && opt.eval_every_chunks > 0U &&
                 (rs.cursor.chunk_idx % opt.eval_every_chunks) == 0U) {
-                run_and_record_eval(ctx);
+                run_and_record_bc_eval(ctx);
             }
             if (opt.save_every_chunks > 0U && (rs.cursor.chunk_idx % opt.save_every_chunks) == 0U) {
-                save_ckpt(ctx, opt.out_path, true);
+                save_bc_ckpt(ctx, opt.out_path, true);
             }
             cur = nxt;
             cur_cm = nxt_out.cm;
@@ -549,6 +412,64 @@ void run_bc_epochs_v71(const BcRunCtx& ctx) {
             rs.cursor.next_decision_offset = 0U;
         }
     }
+}
+
+void run_single_gpu_bc_v71(
+    const BcRunCtx& base_ctx,
+    const V71ModelConfig& cfg,
+    const DeviceProfile& dev_prof,
+    int lp,
+    int gp
+) {
+    const V71BcOptions& opt = *base_ctx.opt;
+    const CudaStreamGuard train_st(main_train_stream_priority(lp, gp));
+    CudaStreamGuard h2d_st;
+    if (base_ctx.async_h2d_ring) {
+        h2d_st.create(lp);
+    }
+    const int cand_cap = std::max(opt.minibatch * 16, 4096);
+    V71TrainWorkspace tws(cfg, opt.minibatch, cand_cap, opt.precision);
+    V71PolicyTrainer trainer(dev_prof.cublas_ws_bytes, true);
+    MbGpuBufs mb{};
+    mb.init(cfg, opt.chunk_decisions, opt.minibatch, cand_cap, train_st.s);
+    PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
+    PinnedBuffer<float> h_lring(static_cast<std::size_t>(opt.grad_accum) * 10U);
+    PinnedBuffer<float> h_gn_sq(1U);
+    PinnedBuffer<std::uint32_t> h_nf(1U);
+    PinnedBuffer<std::uint32_t> h_ov(1U);
+    BcRunCtx train_ctx = base_ctx;
+    train_ctx.train_s = train_st.s;
+    train_ctx.h2d_s = base_ctx.async_h2d_ring ? h2d_st.s : train_st.s;
+    train_ctx.tws = &tws;
+    train_ctx.trainer = &trainer;
+    train_ctx.mb = &mb;
+    train_ctx.h_perm = &h_perm;
+    train_ctx.h_lring = &h_lring;
+    train_ctx.h_gn_sq = &h_gn_sq;
+    train_ctx.h_nf = &h_nf;
+    train_ctx.h_ov = &h_ov;
+    V71BcGraphRunnerG4 graph_g4;
+    V71BcGraphRunnerH100 graph_h100;
+    GpuArena crit_idx_arena;
+    std::unique_ptr<PinnedBuffer<std::uint16_t>> h_crit_idx;
+    if (dev_prof.is_h100 && opt.precision == PrecisionMode::Bf16Sr) {
+        train_ctx.graph_h100 = &graph_h100;
+        if (opt.critic_subsample_kyoku && !cfg.is_priv_critic && tws.crit_compact_cap > 0) {
+            const auto cap_u = static_cast<std::size_t>(tws.crit_compact_cap);
+            const auto ga_u = static_cast<std::size_t>(std::max(opt.grad_accum, 1));
+            crit_idx_arena.allocate(align_up(cap_u * sizeof(std::uint16_t), 256U));
+            crit_idx_arena.zero_async(train_st.s);
+            h_crit_idx = std::make_unique<PinnedBuffer<std::uint16_t>>(ga_u * cap_u);
+            train_ctx.h_crit_idx = h_crit_idx.get();
+            train_ctx.d_crit_idx = crit_idx_arena.at<std::uint16_t>(0U);
+            train_ctx.crit_idx_stride = tws.crit_compact_cap;
+            train_ctx.use_crit_compact = true;
+        }
+    } else if (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) {
+        train_ctx.graph_g4 = &graph_g4;
+    }
+
+    run_bc_epochs_v71(train_ctx);
 }
 
 #endif
@@ -587,62 +508,8 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         opt.start_decision = opt.start_decision_set ? opt.start_decision : 0U;
     }
 
-    const std::string src_s = opt.source_path.string();
-    const std::string man_s = opt.manifest_path.string();
-    const auto cstr = [](const std::string& x) noexcept {
-        return x.empty() ? nullptr : x.c_str();
-    };
     H3BcManifestSummary msum{};
-    std::unique_ptr<H3BcManifest, ManifestDel> manifest(h3_bc_index_corpus_filtered(
-        src_s.c_str(),
-        opt.seed,
-        opt.val_games,
-        cstr(man_s),
-        cstr(opt.dirs_csv),
-        cstr(opt.val_dirs_csv),
-        opt.tenhou_00a9_only ? 1 : 0,
-        &msum
-    ));
-    if (!manifest) {
-        throw std::runtime_error(std::string("h3_bc_index_corpus_filtered: ") + h3_bc_last_error());
-    }
-    if (!opt.eval_only && std::cmp_greater_equal(rs.cursor.epoch, opt.epochs)) {
-        throw std::invalid_argument(
-            std::format(
-                "resumed epoch ({}) >= --epochs ({}); pass --reset-cursor for a new phase/corpus "
-                "or raise --epochs",
-                rs.cursor.epoch,
-                opt.epochs
-            )
-        );
-    }
-    if (!opt.eval_only && msum.train_count > 0U && opt.start_game >= msum.train_count) {
-        throw std::invalid_argument(
-            std::format(
-                "start_game ({}) >= train_count ({}); pass --reset-cursor to restart from game 0",
-                opt.start_game,
-                msum.train_count
-            )
-        );
-    }
-    int visible_gpus = 0;
-    cuda_check(cudaGetDeviceCount(&visible_gpus), "v71 bc get device count");
-    if (visible_gpus <= 0) {
-        throw std::runtime_error("v7.1 BC requires at least 1 visible CUDA GPU");
-    }
-    if (opt.eval_only) {
-        opt.num_gpus = 1;
-    } else if (opt.num_gpus == 0) {
-        opt.num_gpus = visible_gpus;
-    } else if (opt.num_gpus > visible_gpus) {
-        throw std::invalid_argument(
-            std::format(
-                "--gpus {} requested, but only {} CUDA device(s) visible",
-                opt.num_gpus,
-                visible_gpus
-            )
-        );
-    }
+    const auto manifest = open_bc_manifest_and_validate(opt, rs, msum);
     print_bc_start_json(opt, rs, optim.step(), msum);
 
     int lp = 0;
@@ -651,8 +518,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     const DeviceProfile& dev_prof = query_device_profile();
     const bool async_h2d_ring =
         dev_prof.is_g4 && (dev_prof.total_vram_bytes >= (std::size_t{32U} << 30U));
-    const std::size_t cublas_ws = dev_prof.cublas_ws_bytes;
-    V71PolicyRunner runner(cublas_ws, false);
+    V71PolicyRunner runner(dev_prof.cublas_ws_bytes, false);
     const bool has_val = (msum.val_count > 0U && opt.val_decisions > 0U);
     BcRunCtx ctx{};
     ctx.opt = &opt;
@@ -672,7 +538,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
         ctx.train_s = eval_st.s;
         ctx.h2d_s = eval_st.s;
-        run_and_record_eval(ctx);
+        run_and_record_bc_eval(ctx);
         return 0;
     }
 
@@ -682,7 +548,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
         ctx.train_s = eval_st.s;
         ctx.h2d_s = eval_st.s;
-        run_and_record_eval(ctx);
+        run_and_record_bc_eval(ctx);
         ctx.train_s = nullptr;
         ctx.h2d_s = nullptr;
     }
@@ -695,63 +561,15 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         }
         run_bc_v71_ddp(opt, manifest.get(), params, optim, runner, rs, device_ids, has_val);
     } else {
-        const CudaStreamGuard train_st(main_train_stream_priority(lp, gp));
-        CudaStreamGuard h2d_st;
-        if (async_h2d_ring) {
-            h2d_st.create(lp);
-        }
-        const int cand_cap = std::max(opt.minibatch * 16, 4096);
-        V71TrainWorkspace tws(init_meta.config, opt.minibatch, cand_cap, opt.precision);
-        V71PolicyTrainer trainer(cublas_ws, true);
-        MbGpuBufs mb{};
-        mb.init(init_meta.config, opt.chunk_decisions, opt.minibatch, cand_cap, train_st.s);
-        PinnedBuffer<std::uint32_t> h_perm(opt.chunk_decisions);
-        PinnedBuffer<float> h_lring(static_cast<std::size_t>(opt.grad_accum) * 10U);
-        PinnedBuffer<float> h_gn_sq(1U);
-        PinnedBuffer<std::uint32_t> h_nf(1U);
-        PinnedBuffer<std::uint32_t> h_ov(1U);
-        BcRunCtx train_ctx = ctx;
-        train_ctx.train_s = train_st.s;
-        train_ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
-        train_ctx.tws = &tws;
-        train_ctx.trainer = &trainer;
-        train_ctx.mb = &mb;
-        train_ctx.h_perm = &h_perm;
-        train_ctx.h_lring = &h_lring;
-        train_ctx.h_gn_sq = &h_gn_sq;
-        train_ctx.h_nf = &h_nf;
-        train_ctx.h_ov = &h_ov;
-        V71BcGraphRunnerG4 graph_g4;
-        V71BcGraphRunnerH100 graph_h100;
-        GpuArena crit_idx_arena;
-        std::unique_ptr<PinnedBuffer<std::uint16_t>> h_crit_idx;
-        if (dev_prof.is_h100 && opt.precision == PrecisionMode::Bf16Sr) {
-            train_ctx.graph_h100 = &graph_h100;
-            if (opt.critic_subsample_kyoku && !init_meta.config.is_priv_critic &&
-                tws.crit_compact_cap > 0) {
-                const auto cap_u = static_cast<std::size_t>(tws.crit_compact_cap);
-                const auto ga_u = static_cast<std::size_t>(std::max(opt.grad_accum, 1));
-                crit_idx_arena.allocate(align_up(cap_u * sizeof(std::uint16_t), 256U));
-                crit_idx_arena.zero_async(train_st.s);
-                h_crit_idx = std::make_unique<PinnedBuffer<std::uint16_t>>(ga_u * cap_u);
-                train_ctx.h_crit_idx = h_crit_idx.get();
-                train_ctx.d_crit_idx = crit_idx_arena.at<std::uint16_t>(0U);
-                train_ctx.crit_idx_stride = tws.crit_compact_cap;
-                train_ctx.use_crit_compact = true;
-            }
-        } else if (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) {
-            train_ctx.graph_g4 = &graph_g4;
-        }
-
-        run_bc_epochs_v71(train_ctx);
+        run_single_gpu_bc_v71(ctx, init_meta.config, dev_prof, lp, gp);
     }
     const CudaStreamGuard post_st(main_train_stream_priority(lp, gp));
     ctx.train_s = post_st.s;
     ctx.h2d_s = post_st.s;
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {
-        run_and_record_eval(ctx);
+        run_and_record_bc_eval(ctx);
     }
-    save_ckpt(ctx, opt.out_path, true);
+    save_bc_ckpt(ctx, opt.out_path, true);
     hw_sampler.stop();
     print_bc_done_json(opt, rs, optim.step(), cli::elapsed_ms(t0, Clock::now()));
     return 0;

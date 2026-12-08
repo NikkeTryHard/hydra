@@ -43,7 +43,11 @@ add_executable(hydra3
     src/ppo_weight_diag.cpp
     src/cli_ppo.cpp
     src/cli_bc.cpp
+    src/v71_bc_cli_helpers.cpp
     src/cli_bc_v71.cpp
+    src/v71_bc_ddp_state.cpp
+    src/v71_bc_ddp_prep.cpp
+    src/v71_bc_ddp_recovery.cpp
     src/v71_bc_ddp.cpp
     src/cli_main.cpp
 )

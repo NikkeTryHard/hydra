@@ -3,7 +3,6 @@
 hydra3_cpp/cuda/core/attn_bwd_bf16.cu
 hydra3_cpp/cuda/core/attn_bwd_fp8.cu
 hydra3_cpp/cuda/core/attn_fwd_bf16.cu
-hydra3_cpp/cuda/core/cublas_plan.cu
 hydra3_cpp/cuda/core/elementwise_bwd.cu
 hydra3_cpp/cuda/core/fp8.cu
 hydra3_cpp/cuda/core/ln_bwd_gather_role.cu

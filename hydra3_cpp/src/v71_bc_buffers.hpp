@@ -6,9 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <filesystem>
 #include <memory>
-#include <print>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -16,9 +15,6 @@
 
 #include "cli_common.hpp"
 #include "hydra3/arena.hpp"
-#include "hydra3/build_info.hpp"
-#include "hydra3/checkpoint.hpp"
-#include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/config.hpp"
@@ -29,7 +25,11 @@
 #include "hydra3/hydra3_bc.h"
 #endif
 
-namespace hydra3::v71::bc_detail {
+namespace hydra3::v71 {
+
+struct V71BcGraphMicroArgs;
+
+namespace bc_detail {
 
 inline constexpr std::size_t kTokElemsV71 =
     static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(kTokenWidth);
@@ -140,7 +140,7 @@ struct V71PinnedChunk {
     H3BcV71ChunkDst dst{};
 
     template <typename Fn>
-    void visit(std::size_t d, std::size_t a, Fn&& f) {
+    void visit(std::size_t d, std::size_t a, const Fn& f) {
         f(dst.tokens_bf16, dst.tokens_cap_u16, d * kTokElemsV71);
         f(dst.actions_i8, dst.actions_cap_i8, a * kActionWidth);
         f(dst.offsets_u32, dst.offsets_cap, d);
@@ -192,7 +192,7 @@ struct GpuChunkSlot {
     bool has_belief = false;
 
     template <typename Fn>
-    void visit(std::size_t d, std::size_t a, Fn&& f) {
+    void visit(std::size_t d, std::size_t a, const Fn& f) {
         const bool hb = has_belief;
         f(tok, d * kTokElemsV71, true);
         f(act, a * kActionWidth, true);
@@ -257,7 +257,7 @@ struct MbGpuBufs {
     bool has_belief = false;
 
     template <typename Fn>
-    void visit(const V71ModelConfig& cfg, std::size_t cc, int mb_i, int mc_i, Fn&& f) {
+    void visit(const V71ModelConfig& cfg, std::size_t cc, int mb_i, int mc_i, const Fn& f) {
         const auto mb = static_cast<std::size_t>(mb_i);
         const auto mc = static_cast<std::size_t>(mc_i);
         const bool hb = has_belief;
@@ -323,241 +323,6 @@ struct BcRunState {
     bool has_eval = false, hit_limit = false;
 };
 
-[[nodiscard]] inline const char* opt_name(OptimizerKind k) noexcept {
-    return (k == OptimizerKind::MuonClipPion) ? "muon" : "adamw";
-}
-
-[[nodiscard]] inline const char* sched_name(LrScheduleKind k) noexcept {
-    return (k == LrScheduleKind::Cosine) ? "cosine" : "wsd";
-}
-
-[[nodiscard]] inline std::string format_argv_json(const std::vector<std::string>& args) {
-    std::string out = "[";
-    for (std::size_t i = 0U; i < args.size(); ++i) {
-        if (i > 0U) {
-            out.push_back(',');
-        }
-        out += cli::json_escape(args[i]);
-    }
-    out.push_back(']');
-    return out;
-}
-
-[[nodiscard]] inline V71CheckpointMeta make_save_meta(
-    const BcRunState& rs,
-    const V71PolicyParams& params,
-    const V71OptimState* optim,
-    bool save_opt
-) {
-    V71CheckpointMeta m = rs.base_meta;
-    m.config = params.config();
-    m.updates =
-        (optim != nullptr) ? static_cast<std::uint64_t>(optim->step()) : rs.base_meta.updates;
-    m.opt_step = (optim != nullptr) ? optim->step() : rs.base_meta.opt_step;
-    m.has_optimizer = save_opt;
-    m.bc_state_json = format_v71_bc_state_json(rs.cursor);
-    return m;
-}
-
-inline void print_bc_start_json(
-    const V71BcOptions& opt,
-    const BcRunState& rs,
-    std::uint32_t opt_step,
-    const H3BcManifestSummary& msum
-) {
-    const BuildInfo& bi = get_build_info();
-    std::print(
-        R"({{"event":"bc_start","arch":"v7.1","precision":"{}","eval_precision":"{}","optimizer":"{}","lr_schedule":"{}","init":{},"out":{},"resume":{},"eval_only":{},"opt_step":{},"epoch":{},"chunk_idx":{},"start_game":{},"start_decision":{},"train_files":{},"val_files":{},"minibatch":{},"grad_accum":{},"num_gpus":{})",
-        precision_mode_name(opt.precision),
-        precision_mode_name(opt.eval_precision),
-        opt_name(opt.optimizer),
-        sched_name(opt.lr_schedule),
-        cli::json_escape(opt.init_path.string()),
-        cli::json_escape(opt.out_path.string()),
-        opt.resume,
-        opt.eval_only,
-        opt_step,
-        rs.cursor.epoch,
-        rs.cursor.chunk_idx,
-        opt.start_game,
-        opt.start_decision,
-        msum.train_count,
-        msum.val_count,
-        opt.minibatch,
-        opt.grad_accum,
-        opt.num_gpus
-    );
-    std::print(
-        R"(,"lr":{:.8g},"min_lr":{:.8g},"beta1":{:.4f},"beta2":{:.4f},"eps":{:.3e},"weight_decay":{:.5f},"max_grad_norm":{:.3f},"cautious":{},"warmup_steps":{},"stable_steps":{},"total_steps":{},"snapshot_every_steps":{},"label_smoothing":{:.5f},"label_smoothing_end":{:.5f},"value_coef":{:.4f})",
-        opt.lr,
-        opt.min_lr,
-        opt.beta1,
-        opt.beta2,
-        opt.eps,
-        opt.weight_decay,
-        opt.max_grad_norm,
-        opt.cautious,
-        opt.warmup_steps,
-        opt.stable_steps,
-        rs.lr_cfg.total_steps,
-        opt.snapshot_every_steps,
-        opt.label_smoothing,
-        opt.label_smoothing_end,
-        opt.value_coef
-    );
-    std::print(
-        R"(,"critic_lr_scale":{:.4f},"critic_wd":{:.5f},"norm_wd":{:.5f},"cautious_wd":{},"detach_critic_enc":{},"critic_subsample_kyoku":{})",
-        opt.critic_lr_scale,
-        opt.critic_wd,
-        opt.norm_wd,
-        opt.cautious_wd,
-        opt.detach_critic_enc,
-        opt.critic_subsample_kyoku
-    );
-    std::println(
-        R"(,"grp_lambda_mc":{:.3f},"actor_weight_min":{:.3f},"actor_weight_max":{:.3f},"w_b1":{:.3f},"w_b2a":{:.3f},"w_b2b":{:.3f},"w_b3_hl":{:.3f},"w_b3_cls":{:.3f},"augment":{},"reservoir_decisions":{},"git_sha":{},"git_dirty":{},"binary_sha256":{},"parent_ckpt_sha256":{}}})",
-        opt.grp_lambda_mc,
-        opt.actor_weight_min,
-        opt.actor_weight_max,
-        opt.w_b1,
-        opt.w_b2a,
-        opt.w_b2b,
-        opt.w_b3_hl,
-        opt.w_b3_cls,
-        opt.augment_mode,
-        opt.reservoir_decisions,
-        cli::json_escape(bi.git_sha != nullptr ? bi.git_sha : "unknown"),
-        bi.git_dirty,
-        cli::json_escape(compute_self_binary_sha256()),
-        cli::json_escape(rs.base_meta.parent_ckpt_sha256)
-    );
-    (void)std::fflush(stdout);
-}
-
-inline void print_bc_chunk_json(
-    const BcRunState& rs,
-    const ChunkMetrics& m,
-    std::uint32_t opt_step,
-    std::size_t decs,
-    double ms
-) {
-    const auto div = [](double n, double d) {
-        return (d > 0.0) ? (n / d) : 0.0;
-    };
-    const double dps = (ms > 0.0) ? (static_cast<double>(decs) / (ms * 1e-3)) : 0.0;
-    const auto st = static_cast<double>(m.steps);
-    std::println(
-        R"({{"event":"bc_chunk","epoch":{},"chunk":{},"opt_step":{},"decisions":{},"decisions_seen":{},"games_skipped":{},"steps":{},"skips":{},"overflows":{},"lr":{:.8g},"grad_norm":{:.5f},"grad_norm_max":{:.5f},"grad_clip_frac":{:.4f},"ce":{:.6f},"entropy":{:.6f},"val_loss":{:.6f},"b1_loss":{:.6f},"b2a_loss":{:.6f},"b2b_loss":{:.6f},"b3_hl_loss":{:.6f},"b3_cls_loss":{:.6f},"chunk_ms":{:.2f},"dec_per_s":{:.0f}}})",
-        rs.cursor.epoch,
-        rs.cursor.chunk_idx,
-        opt_step,
-        decs,
-        rs.cursor.decisions_seen,
-        m.games_skipped,
-        m.steps,
-        m.skips,
-        m.overflows,
-        m.last_lr,
-        div(m.gn_sum, st),
-        m.gn_max,
-        div(static_cast<double>(m.clipped_steps), st),
-        div(m.ce_sum, m.aw_sum),
-        div(m.ent_sum, m.aw_sum),
-        div(m.val_sum, m.b_sum),
-        div(m.b1_sum, m.b_sum),
-        div(m.b2a_sum, m.b_sum),
-        div(m.b2b_sum, m.b_sum),
-        div(m.b3_hl_sum, m.b_sum),
-        div(m.b3_cls_sum, m.b_sum),
-        ms,
-        dps
-    );
-    (void)std::fflush(stdout);
-}
-
-inline void print_bc_done_json(
-    const V71BcOptions& opt,
-    const BcRunState& rs,
-    std::uint32_t opt_step,
-    double ms
-) {
-    std::println(
-        R"({{"event":"bc_done","checkpoint":{},"opt_step":{},"chunks":{},"decisions_seen":{},"steps_this_run":{},"skips":{},"overflows":{},"best_val_ce":{:.6f},"elapsed_ms":{:.2f}}})",
-        cli::json_escape(opt.out_path.string()),
-        opt_step,
-        rs.cursor.chunk_idx,
-        rs.cursor.decisions_seen,
-        rs.total_steps,
-        rs.total_skips,
-        rs.total_overflows,
-        rs.cursor.has_best_val_ce ? rs.cursor.best_val_ce : 0.0,
-        ms
-    );
-    (void)std::fflush(stdout);
-}
-
-[[nodiscard]] inline BcRunState init_bc_run_state(
-    V71BcOptions& opt,
-    const std::vector<std::string>& args,
-    const V71CheckpointMeta& loaded_meta
-) {
-    BcRunState rs{};
-    rs.base_meta = loaded_meta;
-    rs.base_meta.has_rng = true;
-    rs.base_meta.rng_seed = opt.seed;
-    rs.base_meta.precision = precision_mode_name(opt.precision);
-    rs.base_meta.parent_ckpt_path = opt.init_path.string();
-    rs.base_meta.parent_ckpt_sha256 = compute_file_sha256(opt.init_path);
-    rs.base_meta.cli_argv_json = format_argv_json(args);
-    rs.base_meta.phase_idx = opt.resume ? (loaded_meta.phase_idx + 1U) : 0U;
-    rs.base_meta.lineage_json = append_resume_lineage_json(
-        loaded_meta.lineage_json,
-        rs.base_meta.phase_idx,
-        loaded_meta.updates,
-        rs.base_meta.parent_ckpt_sha256
-    );
-    if (opt.resume && !loaded_meta.bc_state_json.empty()) {
-        rs.cursor = parse_v71_bc_state_json(loaded_meta.bc_state_json);
-        if (opt.reset_cursor) {
-            rs.cursor.epoch = 0U;
-            rs.cursor.next_game_cursor = 0U;
-            rs.cursor.next_decision_offset = 0U;
-        } else {
-            if (!opt.start_game_set) {
-                opt.start_game = rs.cursor.next_game_cursor;
-            }
-            if (!opt.start_decision_set) {
-                opt.start_decision = rs.cursor.next_decision_offset;
-            }
-        }
-        if (opt.reset_best) {
-            rs.cursor.has_best_val_ce = false;
-            rs.cursor.best_val_ce = 1e30;
-        }
-    }
-    rs.lr_cfg = {
-        opt.lr_schedule,
-        opt.lr,
-        opt.min_lr,
-        opt.warmup_steps,
-        opt.stable_steps,
-        (opt.total_steps > 0U) ? opt.total_steps : opt.max_steps
-    };
-    rs.opt_cfg.kind = opt.optimizer;
-    rs.opt_cfg.beta1 = opt.beta1;
-    rs.opt_cfg.beta2 = opt.beta2;
-    rs.opt_cfg.eps = opt.eps;
-    rs.opt_cfg.weight_decay = opt.weight_decay;
-    rs.opt_cfg.weight_decay_critic = opt.critic_wd;
-    rs.opt_cfg.norm_wd = opt.norm_wd;
-    rs.opt_cfg.max_grad_norm = opt.max_grad_norm;
-    rs.opt_cfg.grad_accum = opt.grad_accum;
-    rs.opt_cfg.cautious = opt.cautious;
-    rs.opt_cfg.cautious_wd = opt.cautious_wd;
-    rs.opt_cfg.sr_seed = derive_seed(opt.seed, "bc_v71/sr", 0ULL);
-    return rs;
-}
-
 struct TrainCtx {
     const V71BcOptions* opt = nullptr;
     const H3BcManifest* manifest = nullptr;
@@ -578,6 +343,146 @@ struct TrainCtx {
     bool has_val = false;
     bool async_h2d_ring = false;
 };
+
+struct BcStreamStrings {
+    std::string assets;
+    std::string grp;
+    std::string player_weights;
+
+    explicit BcStreamStrings(const V71BcOptions& opt)
+        : assets(opt.assets_dir.string()),
+          grp(opt.grp_weights_path.string()),
+          player_weights(opt.player_weights_path.string()) {}
+};
+
+struct BcMicroStepMeta {
+    int batch = 0;
+    int total_cands = 0;
+    int cand_cap = 0;
+    float label_smoothing = 0.0F;
+    bool zero_grad_first = false;
+    const std::uint16_t* d_crit_idx = nullptr;
+    int crit_active_count = 0;
+    int crit_batch_cap = 0;
+};
+
+struct PrefetchOutcome {
+    H3BcChunkMeta cm{};
+    int rc = 0;
+    bool uploaded = false;
+    bool cuda_err = false;
+    std::string err;
+};
+
+[[nodiscard]] inline const char* opt_name(OptimizerKind k) noexcept {
+    return (k == OptimizerKind::MuonClipPion) ? "muon" : "adamw";
+}
+
+[[nodiscard]] inline const char* sched_name(LrScheduleKind k) noexcept {
+    return (k == LrScheduleKind::Cosine) ? "cosine" : "wsd";
+}
+
+[[nodiscard]] inline kernels::BcV71GatherViews make_bc_gather_views(
+    const MbGpuBufs& mb,
+    const GpuChunkSlot& gpu,
+    std::size_t pos
+) noexcept {
+    return kernels::BcV71GatherViews{mb.perm + pos, gpu.tok, gpu.act,    gpu.off, gpu.lc,  gpu.ch,
+                                     gpu.st4,       gpu.aw,  gpu.b1,     gpu.b2a, gpu.b2b, gpu.b3d,
+                                     gpu.b3c,       mb.tok,  mb.desc,    mb.off,  mb.lc,   mb.ch,
+                                     mb.st4,        mb.aw,   mb.b1,      mb.b2a,  mb.b2b,  mb.b3d,
+                                     mb.b3c,        mb.meta, mb.meta + 1};
+}
+
+[[nodiscard]] std::string format_argv_json(const std::vector<std::string>& args);
+
+[[nodiscard]] V71CheckpointMeta make_save_meta(
+    const BcRunState& rs,
+    const V71PolicyParams& params,
+    const V71OptimState* optim,
+    bool save_opt
+);
+
+[[nodiscard]] BcRunState init_bc_run_state(
+    V71BcOptions& opt,
+    const std::vector<std::string>& args,
+    const V71CheckpointMeta& loaded_meta
+);
+
+[[nodiscard]] std::unique_ptr<H3BcManifest, ManifestDel> open_bc_manifest_and_validate(
+    V71BcOptions& opt,
+    const BcRunState& rs,
+    H3BcManifestSummary& msum
+);
+
+[[nodiscard]] H3BcV71StreamOpts make_bc_v71_stream_opts(
+    const V71BcOptions& opt,
+    const BcStreamStrings& strs,
+    std::size_t chunk_decs,
+    std::size_t act_cap,
+    std::size_t ep,
+    bool is_resume_ep
+) noexcept;
+
+[[nodiscard]] V71BcGraphMicroArgs make_bc_graph_micro_args(
+    V71PolicyParams* params,
+    V71PolicyTrainer* trainer,
+    V71TrainWorkspace* tws,
+    V71OptimState* optim,
+    const MbGpuBufs& mb,
+    const V71BcOptions& opt,
+    const BcMicroStepMeta& meta
+) noexcept;
+
+void print_bc_start_json(
+    const V71BcOptions& opt,
+    const BcRunState& rs,
+    std::uint32_t opt_step,
+    const H3BcManifestSummary& msum
+);
+
+void print_bc_chunk_json(
+    const BcRunState& rs,
+    const ChunkMetrics& m,
+    std::uint32_t opt_step,
+    std::size_t decs,
+    double ms
+);
+
+void print_bc_done_json(
+    const V71BcOptions& opt,
+    const BcRunState& rs,
+    std::uint32_t opt_step,
+    double ms
+);
+
+void save_bc_ckpt(const TrainCtx& ctx, const std::filesystem::path& path, bool with_opt);
+void save_bc_step_snapshot(const TrainCtx& ctx);
+void run_and_record_bc_eval(const TrainCtx& ctx);
+
+void run_prefetch_and_h2d(
+    H3BcV71Stream* st,
+    H3BcV71ChunkDst* h_dst,
+    const GpuChunkSlot* g_slot,
+    cudaStream_t h2d_s,
+    cudaEvent_t wait_chunk_done,
+    cudaEvent_t rec_h2d_done,
+    int dev_id,
+    PrefetchOutcome& out
+) noexcept;
+
+[[nodiscard]] int parse_env_int_clamped(const char* name, int lo, int hi, int fallback) noexcept;
+
+void run_bc_v71_ddp(
+    const V71BcOptions& opt,
+    const H3BcManifest* manifest,
+    V71PolicyParams& rank0_params,
+    V71OptimState& rank0_optim,
+    V71PolicyRunner& rank0_runner,
+    BcRunState& rs,
+    const std::vector<int>& device_ids,
+    bool has_val
+);
 
 #endif
 
@@ -615,4 +520,5 @@ struct TrainCtx {
     return false;
 }
 
-}  // namespace hydra3::v71::bc_detail
+}  // namespace bc_detail
+}  // namespace hydra3::v71

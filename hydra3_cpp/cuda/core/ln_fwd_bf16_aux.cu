@@ -225,6 +225,12 @@ __global__ __launch_bounds__(128, 6) void add_role_ln_attnres1_fwd_bf16_w512_ker
     __shared__ float s_max[4U];
     const float inv_scale = kFp8Out ? *a.d_inv_scale : 0.0f;
     float local_max = 0.0f;
+    // Launched with cudaLaunchAttributeProgrammaticStreamSerialization when kCacheFp8 is true;
+    // must synchronize with any PDL-emitting predecessor (e.g. CUDA 13.5 cuBLASLt features GEMM)
+    // before reading a.x_proj.
+    if constexpr (kCacheFp8) {
+        detail::pdl_wait();
+    }
 
     if (row < a.total_rows) {
         const std::size_t off = static_cast<std::size_t>(row) * 512U + col;

@@ -22,6 +22,10 @@ G4W4_RC = (
     "G4Wave4.Mxfp8DwTmaG4ParityAndAccumulate:G4Wave4.LinearBwdDxFp8WtParity:"
     "G4Wave4.CublasFp8NonTnFallbackParity"
 )
+# TrainerV7FullStepWave6G4ParityAndGraphCapture runs 11 full 8-layer steps + graph replay
+# under forced-G4, ballooning racecheck host trace memory past 37 GiB (OOM SIGKILL);
+# full memcheck covers that test while forced-G4 racecheck covers all deferred/flush kernels.
+G4W6_RC = "G4Wave6.ExactDeferredAttnRes7LayerUncorrelatedAndCorrelatedParity"
 V7RL_RC = (
     "V7RlTest.TokenPackRoundTripV7:V7RlTest.GaeEasyPpoAtaraxosAndAnchorKl:"
     "V7RlTest.ChordParabolicAndBcEvalMetrics:"
@@ -109,7 +113,7 @@ def build_jobs(bdir: str, assets: str, full: bool) -> list[tuple[str, str, str, 
         jobs.append(("racecheck", "mahcu_cuda_parity", mahcu, [assets], {}))
     if full:
         jobs += [
-            gt("racecheck", "hydra3_gtest_g4_wave6", "", g4_env, " (forced-g4)"),
+            gt("racecheck", "hydra3_gtest_g4_wave6", G4W6_RC, g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4_wave3", "", g4_env, " (forced-g4)"),
             gt("memcheck", "hydra3_gtest_g4_wave4", "", g4_env, " (forced-g4)"),
             gt("racecheck", "hydra3_gtest_g4", "", g4_env, " (forced-g4)"),

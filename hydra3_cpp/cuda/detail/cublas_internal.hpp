@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "hydra3/cublas_ctx.hpp"
 
@@ -199,6 +200,25 @@ inline std::size_t fp8_tn_scratch_bytes(const GemmKey& key, bool ta, bool tb) no
     return bytes;
 }
 
+template <typename Fn>
+struct ScopeGuard {
+    Fn fn;
+    bool active = true;
+
+    explicit ScopeGuard(Fn f) noexcept : fn(std::move(f)) {}
+
+    ~ScopeGuard() {
+        if (active) {
+            fn();
+        }
+    }
+
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(ScopeGuard&&) = delete;
+    ScopeGuard& operator=(ScopeGuard&&) = delete;
+};
+
 struct CublasProbeInput {
     cublasLtHandle_t handle = nullptr;
     const GemmKey* key = nullptr;
@@ -258,6 +278,20 @@ struct CublasProbeInput {
     cublasLtMatmulAlgo_t& out_algo,
     std::size_t& out_ws
 ) noexcept;
+[[nodiscard]] int cublas_query_plan_heuristics(
+    const CublasProbeInput& probe_in,
+    cudaDataType_t out_dt,
+    cublasLtMatmulHeuristicResult_t* results,
+    int max_results
+);
+[[nodiscard]] bool cublas_select_plan_candidate(
+    const CublasProbeInput& in,
+    const cublasLtMatmulHeuristicResult_t* results,
+    int found,
+    bool reject_streamk,
+    cublasLtMatmulAlgo_t& out_algo,
+    std::size_t& out_ws
+);
 
 }  // namespace detail
 
