@@ -16,7 +16,7 @@ namespace {
 
 [[nodiscard]] unsigned int resolve_dma_add_max_blocks() noexcept {
     static const unsigned int kCached = []() noexcept -> unsigned int {
-        constexpr unsigned int kDefaultBlocks = 24U;
+        constexpr unsigned int kDefaultBlocks = 64U;
         const char* const raw = std::getenv("HYDRA3_DMA_ADD_BLOCKS");
         if (raw == nullptr || raw[0] == '\0') {
             return kDefaultBlocks;
