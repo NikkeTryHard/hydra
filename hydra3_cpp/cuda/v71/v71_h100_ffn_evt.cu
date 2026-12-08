@@ -133,8 +133,9 @@ struct V71H100Ff2DgeluEvtOp<cutlass::Array<T, N>> {
     }
 };
 
-// Deterministic FP32 reduction across tile-row partials produced by Sm90RowReduction
-// (FinalReduction = false) with 4x unrolled ILP and 128-thread exact-divisor CTAs for F=1408.
+// Deterministic FP32 reduction across tile-row partials produced by V71Sm90SubtileRowReduction.
+// Uses 16 columns x 8-way M-split per 128-thread CTA (88 CTAs for F=1408 -> ~80% H100 SM fill)
+// with coalesced 64B reads and deterministic tree sum in SMEM (~2.5 us vs 20 us for 11 CTAs).
 __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_h100_kernel(
     const float* __restrict__ partials,
     float* __restrict__ dbias_f32,
@@ -143,33 +144,47 @@ __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_h100_kernel(
     int n,
     bool accumulate
 ) {
-    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (col >= n) {
-        return;
+    constexpr int kColsPerBlock = 16;
+    constexpr int kMSplits = 8;
+    __shared__ float s_sum[kMSplits][kColsPerBlock];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int c_loc = tid & (kColsPerBlock - 1);
+    const int m_lane = tid >> 4;
+    const int col = static_cast<int>(blockIdx.x) * kColsPerBlock + c_loc;
+    float acc = 0.0F;
+    if (col < n) {
+        const std::size_t stride = static_cast<std::size_t>(n_pad);
+        const float* p = partials + col;
+        for (int mt = m_lane; mt < m_tiles; mt += kMSplits) {
+            acc += p[static_cast<std::size_t>(mt) * stride];
+        }
     }
-    const std::size_t stride = static_cast<std::size_t>(n_pad);
-    const float* p = partials + col;
-    float a0 = 0.0F;
-    float a1 = 0.0F;
-    float a2 = 0.0F;
-    float a3 = 0.0F;
-    int mt = 0;
-    for (; mt + 3 < m_tiles; mt += 4) {
-        const std::size_t b = static_cast<std::size_t>(mt) * stride;
-        a0 += p[b];
-        a1 += p[b + stride];
-        a2 += p[b + 2U * stride];
-        a3 += p[b + 3U * stride];
+    s_sum[m_lane][c_loc] = acc;
+    __syncthreads();
+    if (m_lane == 0 && col < n) {
+        const float s0 = (s_sum[0][c_loc] + s_sum[1][c_loc]) + (s_sum[2][c_loc] + s_sum[3][c_loc]);
+        const float s1 = (s_sum[4][c_loc] + s_sum[5][c_loc]) + (s_sum[6][c_loc] + s_sum[7][c_loc]);
+        const float sum = s0 + s1;
+        dbias_f32[col] = accumulate ? (dbias_f32[col] + sum) : sum;
     }
-    float sum = (a0 + a1) + (a2 + a3);
-    for (; mt < m_tiles; ++mt) {
-        sum += p[static_cast<std::size_t>(mt) * stride];
-    }
-    dbias_f32[col] = accumulate ? (dbias_f32[col] + sum) : sum;
 }
 
 [[nodiscard]] inline bool is_al16(const void* p) noexcept {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & std::uintptr_t{15U}) == 0U);
+}
+
+[[nodiscard]] inline int parse_env_int(const char* name, int def_val, int lo, int hi) noexcept {
+    const char* env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return def_val;
+    }
+    const std::string_view sv(env);
+    int parsed = def_val;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec != std::errc{} || ptr != (sv.data() + sv.size())) {
+        return def_val;
+    }
+    return (parsed >= lo && parsed <= hi) ? parsed : def_val;
 }
 
 [[nodiscard]] inline int resolve_evt_mode() noexcept {
@@ -178,15 +193,31 @@ __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_h100_kernel(
         env = std::getenv("HYDRA3_H100_FFN_EVT_MODE");
     }
     if (env == nullptr || env[0] == '\0') {
-        return 1;
+        return 2;
     }
     const std::string_view sv(env);
-    int parsed = 1;
+    int parsed = 2;
     const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
     if (ec != std::errc{} || ptr != (sv.data() + sv.size())) {
-        return 1;
+        return 2;
     }
-    return (parsed >= 0 && parsed <= 4) ? parsed : 1;
+    return (parsed >= 0 && parsed <= 6) ? parsed : 2;
+}
+
+[[nodiscard]] inline int resolve_evt_mask() noexcept {
+    return parse_env_int("HYDRA3_H100_FFN_EVT_MASK", 3, 0, 3);
+}
+
+template <class SchedulerArgs>
+[[nodiscard]] inline SchedulerArgs make_scheduler_args() noexcept {
+    using RasterOpts = decltype(SchedulerArgs::raster_order);
+    SchedulerArgs sargs{};
+    const int raster = parse_env_int("HYDRA3_H100_FFN_EVT_RASTER", 1, 0, 2);
+    sargs.raster_order = (raster == 1)
+        ? RasterOpts::AlongN
+        : ((raster == 2) ? RasterOpts::AlongM : RasterOpts::Heuristic);
+    sargs.max_swizzle_size = parse_env_int("HYDRA3_H100_FFN_EVT_SWIZZLE", 1, 1, 16);
+    return sargs;
 }
 
 template <class GemmKernel>
@@ -448,7 +479,7 @@ struct Ff0GeluEvtKernel {
              dB},
             {evt_args, nullptr, dC, reinterpret_cast<cutlass::bfloat16_t*>(a.act_bf16_out), dD},
             hw,
-            {}
+            make_scheduler_args<typename GemmKernel::TileSchedulerArguments>()
         };
         return launch_gemm_zero_ws<Gemm>(gemm_args, stream);
     }
@@ -465,14 +496,17 @@ struct V71Sm90SubtileRowReduction {
     static constexpr int kEpiM = cute::size<0>(EpilogueTileMN{});
     static constexpr int kEpiN = cute::size<1>(EpilogueTileMN{});
     static constexpr int kNumEpiM = kTileM / kEpiM;
+    static constexpr int kNumEpiN = kTileN / kEpiN;
     static constexpr int kNumWarps = kEpiM / 16;
 
     static_assert(kEpiN == 32, "V71Sm90SubtileRowReduction requires EpilogueTile N == 32");
     static_assert(kTileM % kEpiM == 0 && kTileN % kEpiN == 0 && kEpiM % 16 == 0);
     static_assert(kTileM <= 511 && kTileN <= 255 && kNumWarps * 32 <= 256);
 
+    // Per-epi_n dedicated scratch eliminates smem_buffer aliasing and cuts BAR.SYNCs 6x (24 -> 4).
     struct SharedStorage {
-        alignas(16) float s_col[static_cast<std::size_t>(kEpiN)];
+        alignas(16) float s_red
+            [static_cast<std::size_t>(kNumEpiN) * static_cast<std::size_t>(kNumWarps * kEpiN)];
     };
 
     struct Arguments {
@@ -518,10 +552,10 @@ struct V71Sm90SubtileRowReduction {
         Params const& p,
         SharedStorage const& smem_storage
     )
-        : params(p), s_col_ptr(const_cast<float*>(smem_storage.s_col)) {}
+        : params(p), s_red_ptr(const_cast<float*>(smem_storage.s_red)) {}
 
     Params params;
-    float* s_col_ptr = nullptr;
+    float* s_red_ptr = nullptr;
 
     CUTLASS_DEVICE bool is_producer_load_needed() const {
         return false;
@@ -540,7 +574,7 @@ struct V71Sm90SubtileRowReduction {
 
     struct ConsumerStoreCallbacks : cutlass::epilogue::fusion::EmptyConsumerStoreCallbacks {
         float* partials_row;
-        float* s_col;
+        float* s_red_base;
         std::uint32_t packed_meta;  // bits 0..8: rem_m, bits 9..16: rem_n, bits 17..24: tid
         float a0;
         float a1;
@@ -551,9 +585,9 @@ struct V71Sm90SubtileRowReduction {
         float a6;
         float a7;
 
-        CUTLASS_DEVICE ConsumerStoreCallbacks(float* p_row, float* sc, std::uint32_t meta)
+        CUTLASS_DEVICE ConsumerStoreCallbacks(float* p_row, float* sr, std::uint32_t meta)
             : partials_row(p_row),
-              s_col(sc),
+              s_red_base(sr),
               packed_meta(meta),
               a0(0.0F),
               a1(0.0F),
@@ -563,6 +597,10 @@ struct V71Sm90SubtileRowReduction {
               a5(0.0F),
               a6(0.0F),
               a7(0.0F) {}
+
+        CUTLASS_DEVICE bool begin_sync_needed() const {
+            return true;
+        }
 
         template <typename ElementAccumulator, int FragmentSize>
         CUTLASS_DEVICE cutlass::Array<float, FragmentSize> visit(
@@ -590,34 +628,40 @@ struct V71Sm90SubtileRowReduction {
                 const float v1 = m1_ok ? frg_in[i1] : 0.0F;
                 return v0 + v1;
             };
-            a0 = pair_sum(0, 2, 0);
-            a1 = pair_sum(1, 3, 1);
-            a2 = pair_sum(4, 6, 8);
-            a3 = pair_sum(5, 7, 9);
-            a4 = pair_sum(8, 10, 16);
-            a5 = pair_sum(9, 11, 17);
-            a6 = pair_sum(12, 14, 24);
-            a7 = pair_sum(13, 15, 25);
+            // CollectiveEpilogue nests epi_m inside epi_n: accumulate across epi_m in registers
+            // so warp/SMEM reduction runs once per epi_n instead of every subtile.
+            if (epi_m == 0) {
+                a0 = pair_sum(0, 2, 0);
+                a1 = pair_sum(1, 3, 1);
+                a2 = pair_sum(4, 6, 8);
+                a3 = pair_sum(5, 7, 9);
+                a4 = pair_sum(8, 10, 16);
+                a5 = pair_sum(9, 11, 17);
+                a6 = pair_sum(12, 14, 24);
+                a7 = pair_sum(13, 15, 25);
+            } else {
+                a0 += pair_sum(0, 2, 0);
+                a1 += pair_sum(1, 3, 1);
+                a2 += pair_sum(4, 6, 8);
+                a3 += pair_sum(5, 7, 9);
+                a4 += pair_sum(8, 10, 16);
+                a5 += pair_sum(9, 11, 17);
+                a6 += pair_sum(12, 14, 24);
+                a7 += pair_sum(13, 15, 25);
+            }
             return frg_in;
         }
 
         template <class STensor, class SyncFn, class VTensor>
         CUTLASS_DEVICE void reduce(
-            STensor&& smem_buffer,
+            STensor&& /*smem_buffer*/,
             SyncFn const& sync_fn,
             int epi_m,
             int epi_n,
             bool /*is_last_iteration*/,
             VTensor /*visit_results*/
         ) {
-            using SmemElem = typename cute::remove_cvref_t<STensor>::value_type;
-            static_assert(
-                static_cast<std::size_t>(kNumWarps * kEpiN) * sizeof(float) <=
-                    static_cast<std::size_t>(decltype(cute::cosize(smem_buffer.layout()))::value) *
-                        sizeof(SmemElem),
-                "Epilogue smem buffer too small for subtile row reduction"
-            );
-            if (partials_row == nullptr) {
+            if (partials_row == nullptr || epi_m != (kNumEpiM - 1)) {
                 return;
             }
             auto warp_red_m = [](float v) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -635,8 +679,7 @@ struct V71Sm90SubtileRowReduction {
             const float r6 = warp_red_m(a6);
             const float r7 = warp_red_m(a7);
 
-            sync_fn();
-            auto* s_red = reinterpret_cast<float*>(cute::raw_pointer_cast(smem_buffer.data()));
+            float* const s_red = s_red_base + epi_n * (kNumWarps * kEpiN);
             const int tid = static_cast<int>((packed_meta >> 17U) & 0xFFU);
             const int warp = tid >> 5;
             const int lane = tid & 31;
@@ -659,17 +702,8 @@ struct V71Sm90SubtileRowReduction {
                 for (int w = 1; w < kNumWarps; ++w) {
                     sum += s_red[w * kEpiN + tid];
                 }
-                if constexpr (kNumEpiM == 1) {
-                    partials_row[epi_n * kEpiN + tid] = sum;
-                } else if (epi_m == 0) {
-                    s_col[tid] = sum;
-                } else if (epi_m == (kNumEpiM - 1)) {
-                    partials_row[epi_n * kEpiN + tid] = s_col[tid] + sum;
-                } else {
-                    s_col[tid] += sum;
-                }
+                partials_row[epi_n * kEpiN + tid] = sum;
             }
-            sync_fn();
         }
     };
 
@@ -772,7 +806,7 @@ struct V71Sm90SubtileRowReduction {
         const std::uint32_t meta = static_cast<std::uint32_t>(cl_rm) |
             (static_cast<std::uint32_t>(cl_rn) << 9U) |
             (static_cast<std::uint32_t>(args.thread_idx) << 17U);
-        return ConsumerStoreCallbacks(partials_row, s_col_ptr, meta);
+        return ConsumerStoreCallbacks(partials_row, s_red_ptr, meta);
     }
 };
 
@@ -903,14 +937,16 @@ struct Ff2DgeluEvtKernel {
              reinterpret_cast<cutlass::bfloat16_t*>(a.d_pre_bf16_out),
              dD},
             hw,
-            {}
+            make_scheduler_args<typename GemmKernel::TileSchedulerArguments>()
         };
         if (!launch_gemm_zero_ws<Gemm>(gemm_args, stream)) {
             return false;
         }
         if (a.dbias_f32 != nullptr) {
             constexpr unsigned int kThreads = 128U;
-            const unsigned int blocks = (static_cast<unsigned int>(a.n) + kThreads - 1U) / kThreads;
+            constexpr unsigned int kColsPerBlock = 16U;
+            const unsigned int blocks =
+                (static_cast<unsigned int>(a.n) + kColsPerBlock - 1U) / kColsPerBlock;
             v71_ff2_dbias_finalize_h100_kernel<<<blocks, kThreads, 0U, stream>>>(
                 partials,
                 a.dbias_f32,
@@ -929,6 +965,7 @@ struct Ff2DgeluEvtKernel {
 
 using TilePingpong = cute::Shape<cute::_128, cute::_128, cute::_64>;
 using TileCoop = cute::Shape<cute::_256, cute::_128, cute::_64>;
+using TileCoop128 = cute::Shape<cute::_128, cute::_128, cute::_64>;
 using Cluster2x1x1 = cute::Shape<cute::_2, cute::_1, cute::_1>;
 using Cluster1x1x1 = cute::Shape<cute::_1, cute::_1, cute::_1>;
 
@@ -949,6 +986,16 @@ using Ff0Coop2x1 = Ff0GeluEvtKernel<
     cutlass::epilogue::TmaWarpSpecializedCooperative>;
 using Ff0Coop1x1 = Ff0GeluEvtKernel<
     TileCoop,
+    Cluster1x1x1,
+    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+    cutlass::epilogue::TmaWarpSpecializedCooperative>;
+using Ff0Coop128_2x1 = Ff0GeluEvtKernel<
+    TileCoop128,
+    Cluster2x1x1,
+    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+    cutlass::epilogue::TmaWarpSpecializedCooperative>;
+using Ff0Coop128_1x1 = Ff0GeluEvtKernel<
+    TileCoop128,
     Cluster1x1x1,
     cutlass::gemm::KernelTmaWarpSpecializedCooperative,
     cutlass::epilogue::TmaWarpSpecializedCooperative>;
@@ -973,6 +1020,16 @@ using Ff2Coop1x1 = Ff2DgeluEvtKernel<
     Cluster1x1x1,
     cutlass::gemm::KernelTmaWarpSpecializedCooperative,
     cutlass::epilogue::TmaWarpSpecializedCooperative>;
+using Ff2Coop128_2x1 = Ff2DgeluEvtKernel<
+    TileCoop128,
+    Cluster2x1x1,
+    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+    cutlass::epilogue::TmaWarpSpecializedCooperative>;
+using Ff2Coop128_1x1 = Ff2DgeluEvtKernel<
+    TileCoop128,
+    Cluster1x1x1,
+    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+    cutlass::epilogue::TmaWarpSpecializedCooperative>;
 
 }  // namespace hydra3::v71::kernels::h100_ffn_evt_detail
 
@@ -984,7 +1041,7 @@ bool try_launch_v71_ff0_fwd_bias_gelu_h100(const H100Ff0GeluEvtArgs& args, cudaS
         return false;
     }
     const int mode = resolve_evt_mode();
-    if (mode == 0) {
+    if (mode == 0 || ((resolve_evt_mask() & 1) == 0)) {
         return false;
     }
     if (args.m <= 0 || args.n <= 0 || args.k <= 0 || ((args.n & 7) != 0) || ((args.k & 7) != 0)) {
@@ -1006,6 +1063,13 @@ bool try_launch_v71_ff0_fwd_bias_gelu_h100(const H100Ff0GeluEvtArgs& args, cudaS
         (void)cudaGetLastError();
         return false;
     }
+    if (mode == 5 || mode == 6) {
+        const int m_tiles_128 = (args.m + 127) / 128;
+        if (mode == 5 && m_tiles_128 >= 2 && ((m_tiles_128 & 1) == 0)) {
+            return Ff0Coop128_2x1::run(args, dev, stream);
+        }
+        return Ff0Coop128_1x1::run(args, dev, stream);
+    }
     if (mode == 2 || mode == 4) {
         const int m_tiles_256 = (args.m + 255) / 256;
         if (mode == 2 && m_tiles_256 >= 2 && ((m_tiles_256 & 1) == 0)) {
@@ -1026,7 +1090,7 @@ bool try_launch_v71_ff2_dx_dgelu_dbias_h100(const H100Ff2DgeluEvtArgs& args, cud
         return false;
     }
     const int mode = resolve_evt_mode();
-    if (mode == 0) {
+    if (mode == 0 || ((resolve_evt_mask() & 2) == 0)) {
         return false;
     }
     if (args.m <= 0 || args.n <= 0 || args.k <= 0 || ((args.n & 7) != 0) || ((args.k & 7) != 0)) {
@@ -1047,6 +1111,13 @@ bool try_launch_v71_ff2_dx_dgelu_dbias_h100(const H100Ff2DgeluEvtArgs& args, cud
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
+    }
+    if (mode == 5 || mode == 6) {
+        const int m_tiles_128 = (args.m + 127) / 128;
+        if (mode == 5 && m_tiles_128 >= 2 && ((m_tiles_128 & 1) == 0)) {
+            return Ff2Coop128_2x1::run(args, dev, stream);
+        }
+        return Ff2Coop128_1x1::run(args, dev, stream);
     }
     if (mode == 2 || mode == 4) {
         const int m_tiles_256 = (args.m + 255) / 256;
