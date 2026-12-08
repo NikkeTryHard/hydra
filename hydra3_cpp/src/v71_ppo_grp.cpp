@@ -95,23 +95,38 @@ void cp_ppo(void* dst, const void* src, std::size_t bytes, cudaMemcpyKind k, cud
 
     std::vector<V71KyokuState> ks(tg * kCrnK);
     std::vector<V71KyokuTransition> tr;
-    const auto chunk = static_cast<std::size_t>(ctx.opt->minibatch);
-    std::vector<float> h_tok(chunk * 2496U);
-    gv.row_idx = ctx.d_perm;
-    for (std::size_t pos = 0U; pos < unique_rows.size(); pos += chunk) {
-        const std::size_t n = std::min(chunk, unique_rows.size() - pos);
+    const std::size_t tok_bytes = static_cast<std::size_t>(ctx.opt->minibatch) * 2496U * 4U;
+    const std::size_t cap_sum = std::max<std::size_t>(
+        1U,
+        std::min<std::size_t>(
+            tok_bytes / sizeof(kernels::V71KyokuTokenSummary),
+            static_cast<std::size_t>(arch.cap_dec)
+        )
+    );
+    auto* d_sum = reinterpret_cast<kernels::V71KyokuTokenSummary*>(gv.dst_tok_f32);
+    std::vector<kernels::V71KyokuTokenSummary> h_sum(std::min(cap_sum, unique_rows.size()));
+    for (std::size_t pos = 0U; pos < unique_rows.size(); pos += cap_sum) {
+        const std::size_t n = std::min(cap_sum, unique_rows.size() - pos);
         cp_ppo(ctx.d_perm, unique_rows.data() + pos, n * 4U, kH2D, ctx.stream);
-        kernels::launch_v71_gather_unpack_mb({static_cast<int>(n), ctx.cand_cap}, gv, ctx.stream);
-        cp_ppo(h_tok.data(), gv.dst_tok_f32, n * 2496U * 4U, kD2H, ctx.stream);
-        cuda_check(cudaStreamSynchronize(ctx.stream), "ppo v71 grp unpack");
+        kernels::launch_v71_extract_kyoku_summary(
+            arch.packed_tokens,
+            ctx.d_perm,
+            d_sum,
+            static_cast<int>(n),
+            ctx.stream
+        );
+        cp_ppo(h_sum.data(), d_sum, n * sizeof(kernels::V71KyokuTokenSummary), kD2H, ctx.stream);
+        cuda_check(cudaStreamSynchronize(ctx.stream), "ppo v71 grp kyoku summary");
         for (std::size_t i = 0U; i < n; ++i) {
             const std::size_t r = unique_rows[pos + i];
             const std::size_t sl = h_slot[r];
-            const float* tk = h_tok.data() + i * 2496U;
-            const auto hb =
-                static_cast<std::uint8_t>(std::clamp<long>(std::lround(tk[2444] * 8.0F), 0L, 15L));
-            const auto ky =
-                static_cast<std::uint8_t>(std::clamp<long>(std::lround(tk[2445] * 4.0F), 0L, 15L));
+            const auto& sm = h_sum[i];
+            const auto hb = static_cast<std::uint8_t>(
+                std::clamp<long>(std::lround(sm.honba_raw * 8.0F), 0L, 15L)
+            );
+            const auto ky = static_cast<std::uint8_t>(
+                std::clamp<long>(std::lround(sm.kyotaku_raw * 4.0F), 0L, 15L)
+            );
             V71KyokuState st{};
             st.grand_kyoku = std::min<std::uint8_t>(h_meta_u8[nd + r], 15U);
             st.honba = hb;
@@ -119,17 +134,11 @@ void cp_ppo(void* dst, const void* src, std::size_t bytes, cudaMemcpyKind k, cud
             std::array<std::uint8_t, 4> fr{};
             for (std::size_t q = 0U; q < 4U; ++q) {
                 const std::size_t pseat = (std::size_t{h_meta_u8[r]} + q) & 3U;
-                const float* sr = tk + (34U + q) * 64U;
-                const auto dv = static_cast<int>(std::lround(sr[13U] * 8192.0F));
+                const auto dv = static_cast<int>(std::lround(sm.score_raw[q] * 8192.0F));
                 st.scores[pseat] = 25000 + dv;
-                auto iw = static_cast<std::uint8_t>(pseat);
-                for (std::uint8_t w = 0U; w < 4U; ++w) {
-                    if (sr[8U + w] > 0.5F) {
-                        iw = w;
-                        break;
-                    }
-                }
-                st.init_wind[pseat] = iw;
+                st.init_wind[pseat] = (sm.init_wind_code[q] < 4U)
+                    ? sm.init_wind_code[q]
+                    : static_cast<std::uint8_t>(pseat);
                 fr[q] = static_cast<std::uint8_t>(std::clamp<int>(h_ranks4[sl * 4U + q], 1, 4) - 1);
             }
             ks[gk(r)] = st;

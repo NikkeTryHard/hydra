@@ -486,7 +486,7 @@ TEST(V71RlRemediation, CanonicalPpoDefaultsSchedulePfspExploiterAndCompanions) {
     o.ppo_lambda_p3 = 12.0F;
     EXPECT_LE(compute_v71_rl_phase(o, 500U, 500).lambda_sp, 9.0F);
 
-    RmDir td{fs::path("/home/cachybtw/tmp") / ("h3_v71_p4r_" + std::to_string(::getpid()))};
+    RmDir td{fs::temp_directory_path() / ("h3_v71_p4r_" + std::to_string(::getpid()))};
     const fs::path cdir = td.p / "ckpts", ldir = td.p / "league";
     fs::create_directories(cdir);
     fs::create_directories(ldir);

@@ -444,7 +444,11 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
                 cp(g.f[k + 1U], hb.v[k].data(), nb[k], kH2D, stream);
             }
             kernels::launch_v71_gather_unpack_mb({pb, 0}, gbv, stream);
-            const V71ForwardInputs fi{g.f[0], nullptr, nullptr, nullptr, g.f[1], pb, 0, 0};
+            V71ForwardInputs fi{g.f[0], nullptr, nullptr, nullptr, g.f[1], pb, 0, 0};
+            fi.run_critic = true;
+            fi.run_value_hl = uhl;
+            fi.run_belief_b12 = false;
+            fi.run_belief_b3 = false;
             trainer.forward(priv_params, shared_tws, fi, stream);
             kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, lv, stream);
             cp(&sb[au], g.f[8] + kRlMetValLoss, 4U, kD2H, stream);

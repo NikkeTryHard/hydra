@@ -607,4 +607,123 @@ TEST(V71RlTest, ChordPolicyOnlyIsolationAndEmaUpdate) {
     }
 }
 
+TEST(V71RlTest, WaveRl1KyokuSummaryRefPairAndSkipCriticParity) {
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+    mahcu::EngineConfig ec{};
+    ec.fused_riichi = true;
+    mahcu::CudaBatch sp_batch(ts.view, ec, 4, 0x9101ULL);
+    const auto cfg = V71ModelConfig::v71_tiny_test();
+    V71PolicyParams actor(cfg, kFp32), ema(cfg, kFp32);
+    actor.init_seeded(0x9102ULL);
+    ema.init_seeded(0x9103ULL);
+    V71PolicyRunner runner(8U << 20U, false);
+    Arch arch(8192U, 8192U * 20U, 8);
+    V71RolloutCollector sp_col(cfg, 4, kFp32);
+    const std::uint64_t seeds[4] = {0x501ULL, 0x502ULL, 0x503ULL, 0x504ULL};
+    const auto sp = sp_col.collect_self_play(sp_batch, actor, runner, arch, seeds, 0x9104ULL, 1.0F);
+    ASSERT_GT(sp.decisions, 16U);
+
+    // 1. Bit-exact parity: launch_v71_extract_kyoku_summary vs full gather_unpack_mb.
+    const int n_chk = std::min(32, static_cast<int>(sp.decisions));
+    const int cap = compute_safe_cand_cap(n_chk);
+    std::vector<u32> idx(sz(n_chk));
+    std::iota(idx.begin(), idx.end(), 0U);
+    GpuArena idx_b(sz(n_chk) * 4U), tok_b(sz(n_chk * kTokenCount * kTokenWidth) * 4U);
+    GpuArena sum_b(sz(n_chk) * sizeof(V71KyokuTokenSummary));
+    h2d(idx_b.at<u32>(0U), idx);
+    Arch md(static_cast<u32>(n_chk), static_cast<u32>(cap), 1);
+    run_gather(arch, md, idx_b.at<u32>(0U), tok_b.at<float>(0U), {n_chk, cap});
+    launch_v71_extract_kyoku_summary(
+        arch.packed_tokens,
+        idx_b.at<u32>(0U),
+        sum_b.at<V71KyokuTokenSummary>(0U),
+        n_chk
+    );
+    const Vf h_tok = d2h(tok_b.at<float>(0U), sz(n_chk * kTokenCount * kTokenWidth));
+    const auto h_sum = d2h(sum_b.at<V71KyokuTokenSummary>(0U), sz(n_chk));
+    for (int i = 0; i < n_chk; ++i) {
+        const float* tk = h_tok.data() + sz(i) * 2496U;
+        const auto& sm = h_sum[sz(i)];
+        EXPECT_FLOAT_EQ(sm.honba_raw, tk[2444]);
+        EXPECT_FLOAT_EQ(sm.kyotaku_raw, tk[2445]);
+        for (int q = 0; q < 4; ++q) {
+            const float* sr = tk + sz(34 + q) * 64U;
+            EXPECT_FLOAT_EQ(sm.score_raw[q], sr[13]);
+            u8 ref_w = 4U;
+            for (u8 w = 0U; w < 4U; ++w) {
+                if (sr[8 + w] > 0.5F) {
+                    ref_w = w;
+                    break;
+                }
+            }
+            EXPECT_EQ(sm.init_wind_code[q], ref_w);
+        }
+    }
+
+    // 2. Bit-exact parity: compute_ref_cand_logp_pair vs two compute_ref_cand_logp calls.
+    GpuArena lp0_ref(sz(sp.candidates) * 4U), lp1_ref(sz(sp.candidates) * 4U);
+    sp_col.compute_ref_cand_logp(actor, runner, arch, sp.decisions, lp0_ref.at<float>(0U));
+    sp_col.compute_ref_cand_logp(ema, runner, arch, sp.decisions, lp1_ref.at<float>(0U));
+    sp_col.compute_ref_cand_logp_pair(
+        actor,
+        arch.anchor_cand_logp,
+        ema,
+        arch.ema_cand_logp,
+        runner,
+        arch,
+        sp.decisions
+    );
+    const Vf r0 = d2h(lp0_ref.at<float>(0U), sp.candidates);
+    const Vf r1 = d2h(lp1_ref.at<float>(0U), sp.candidates);
+    const Vf p0 = d2h(arch.anchor_cand_logp, sp.candidates);
+    const Vf p1 = d2h(arch.ema_cand_logp, sp.candidates);
+    for (std::size_t k = 0U; k < sp.candidates; ++k) {
+        EXPECT_FLOAT_EQ(p0[k], r0[k]);
+        EXPECT_FLOAT_EQ(p1[k], r1[k]);
+    }
+
+    // 3. Bit-exact logits parity when run_critic=false vs run_critic=true.
+    const auto cur = d2h(md.d_cursors, 2U);
+    const int tc = static_cast<int>(cur[0]);
+    ASSERT_GT(tc, 0);
+    V71PolicyTrainer tr(8U << 20U, false);
+    V71TrainWorkspace tws(cfg, n_chk, cap, kFp32);
+    V71ForwardInputs
+        fi{tok_b.at<float>(0U), md.desc_i8, md.offsets, md.legal_count, N, n_chk, tc, cap};
+    fi.run_critic = true;
+    tr.forward(actor, tws, fi);
+    const Vf lg_full = d2h(tws.logits, sz(tc));
+    fi.run_critic = false;
+    fi.run_value_hl = false;
+    fi.run_belief_b12 = false;
+    fi.run_belief_b3 = false;
+    tr.forward(actor, tws, fi);
+    const Vf lg_skip = d2h(tws.logits, sz(tc));
+    for (int k = 0; k < tc; ++k) {
+        EXPECT_FLOAT_EQ(lg_skip[sz(k)], lg_full[sz(k)]);
+    }
+
+    // 4. Compacted opponent critic in collect_pfsp_cohorts populates seen & finite logits.
+    V71LeagueRolloutCollector lc_col(cfg, 4, kFp32);
+    const std::vector<V71LeagueSubCohort> cs{{&ema, "ema", 4, 0}};
+    const auto lg = lc_col.collect_pfsp_cohorts(ts.view, actor, runner, arch, cs, 0x9105ULL, 1, 4);
+    ASSERT_GT(lg.focal_decisions, 0U);
+    const std::size_t base_cidx = sz(4) * 4U * sz(kCrnKeyCount);
+    const std::size_t opp_cnt = sz(4) * 4U * sz(kCrnKeyCount);
+    const auto seen = d2h(arch.crn_opp_seen + base_cidx, opp_cnt);
+    const Vf ov4 = d2h(arch.crn_opp_v4_logits + base_cidx * 4U, opp_cnt * 4U);
+    int seen_n = 0;
+    for (std::size_t i = 0U; i < opp_cnt; ++i) {
+        if (seen[i] != 0U) {
+            ++seen_n;
+            for (std::size_t l = 0U; l < 4U; ++l) {
+                EXPECT_TRUE(std::isfinite(ov4[i * 4U + l]));
+            }
+        }
+    }
+    EXPECT_GT(seen_n, 0);
+}
+
 }  // namespace

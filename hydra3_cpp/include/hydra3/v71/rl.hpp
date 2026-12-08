@@ -357,6 +357,23 @@ void launch_v71_gather_unpack_mb(
     cudaStream_t stream = nullptr
 );
 
+// Compact 28-byte kyoku summary extracted directly from raw tail BF16 bytes (offset 1440)
+// inside packed 2080-byte v7.1 tokens — avoids unpacking full [39, 64] tiles for GRP.
+struct V71KyokuTokenSummary {
+    float honba_raw = 0.0F;
+    float kyotaku_raw = 0.0F;
+    float score_raw[4] = {};
+    std::uint8_t init_wind_code[4] = {4U, 4U, 4U, 4U};  // 0..3 if matched, 4 => fallback to pseat
+};
+
+void launch_v71_extract_kyoku_summary(
+    const std::uint8_t* d_src_packed_tok,
+    const std::uint32_t* d_row_idx,
+    V71KyokuTokenSummary* d_dst_summary,
+    int count,
+    cudaStream_t stream = nullptr
+);
+
 }  // namespace kernels
 
 // 4. Self-Play & M=4 PFSP Multi-Opponent Rollout Collectors
@@ -401,6 +418,19 @@ public:
         const V71SemiMdpArchive& archive,
         std::uint32_t num_decs,
         float* d_out_cand_logp,
+        cudaStream_t stream = nullptr
+    );
+
+    // Dual-reference overload: unpacks each archive chunk once and evaluates both anchor and EMA
+    // policies over the shared unpacked token/descriptor chunk (bit-exact with two single calls).
+    void compute_ref_cand_logp_pair(
+        const V71PolicyParams& ref0,
+        float* d_out_cand_logp0,
+        const V71PolicyParams& ref1,
+        float* d_out_cand_logp1,
+        V71PolicyRunner& runner,
+        const V71SemiMdpArchive& archive,
+        std::uint32_t num_decs,
         cudaStream_t stream = nullptr
     );
 

@@ -78,6 +78,7 @@ add_test(NAME hydra3_v71_rl_zero_spill
         v71_rl_dapo_cispo_kl_loss_kernel
         v71_ema_update_vec4_kernel
         v71_gather_unpack_mb_kernel
+        v71_extract_kyoku_summary_kernel
         v71_league_pfsp_scatter_kernel
         v71_token_pack_64_kernel
         v71_token_unpack_64_kernel

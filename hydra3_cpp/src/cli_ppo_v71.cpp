@@ -22,6 +22,7 @@
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
 #include "hydra3/checkpoint.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/telemetry.hpp"
 #include "hydra3/v71/bc.hpp"
@@ -383,7 +384,7 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     const int sp =
         (rem >= crn) ? ((rem / crn) * crn) : ((o.league_frac < 1.0F && o.games >= crn) ? crn : 0);
     lg = o.games - sp;
-    Run run;
+    Run run(query_device_profile().cublas_ws_bytes);
     const V71PpoStepRefs step_refs{
         &act,
         anc.get(),

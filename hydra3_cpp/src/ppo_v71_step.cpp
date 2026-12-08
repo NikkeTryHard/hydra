@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cli_common.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/kernels.cuh"
@@ -65,7 +66,7 @@ struct V71PpoStepRunner::Impl {
     std::unique_ptr<mahcu::CudaBatch> sp_b;
     std::unique_ptr<V71RolloutCollector> sp_col;
     std::unique_ptr<V71LeagueRolloutCollector> lg_col;
-    V71PolicyTrainer trainer;
+    V71PolicyTrainer trainer{query_device_profile().cublas_ws_bytes, false};
     std::unique_ptr<V71TrainWorkspace> tws;
     GpuArena arena;
     kernels::V71MbGatherViews gv{};
@@ -240,7 +241,11 @@ void V71PpoStepRunner::Impl::run_epochs(
             const auto tc = static_cast<int>(std::min<sz>(suma, static_cast<sz>(ccap)));
             gv.row_idx = perm + pos;
             kernels::launch_v71_gather_unpack_mb({b, ccap}, gv, s);
-            const FI fi{gv.dst_tok_f32, gv.dst_desc, gv.dst_off, gv.dst_lc, nullptr, b, tc, ccap};
+            FI fi{gv.dst_tok_f32, gv.dst_desc, gv.dst_off, gv.dst_lc, nullptr, b, tc, ccap};
+            fi.run_critic = use_act_v;
+            fi.run_value_hl = false;
+            fi.run_belief_b12 = bel;
+            fi.run_belief_b3 = false;
             trainer.forward(*refs.actor, *tws, fi, s);
             lc.batch = b;
             kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, cur_lv, s);
@@ -470,10 +475,20 @@ void V71PpoStepRunner::run_generation(
         return;
     }
     if (!co) {
-        if (ph.kl_bc > 0.0F) {
+        if (ph.kl_bc > 0.0F && ph.kl_ema > 0.0F) {
+            c.sp_col->compute_ref_cand_logp_pair(
+                *c.refs.anchor,
+                a.anchor_cand_logp,
+                *c.refs.actor_ema,
+                a.ema_cand_logp,
+                run,
+                a,
+                n_dec,
+                c.s
+            );
+        } else if (ph.kl_bc > 0.0F) {
             c.sp_col->compute_ref_cand_logp(*c.refs.anchor, run, a, n_dec, a.anchor_cand_logp, c.s);
-        }
-        if (ph.kl_ema > 0.0F) {
+        } else if (ph.kl_ema > 0.0F) {
             c.sp_col->compute_ref_cand_logp(*c.refs.actor_ema, run, a, n_dec, a.ema_cand_logp, c.s);
         }
     }

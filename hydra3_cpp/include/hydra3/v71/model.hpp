@@ -273,6 +273,7 @@ struct V71ForwardInputs {
     int crit_active_count = 0;
     int crit_batch_cap = 0;  // 0 => uncompacted full batch
     bool expect_backward = true;
+    bool run_critic = true;
 };
 
 struct V71ForwardOutputs {

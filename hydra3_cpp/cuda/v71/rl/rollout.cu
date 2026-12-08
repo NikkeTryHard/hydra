@@ -345,6 +345,62 @@ void launch_v71_gather_unpack_mb(const MbCfg& c, const MbV& v, cudaStream_t s) {
     }
 }
 
+__global__ void __launch_bounds__(256, 4) v71_extract_kyoku_summary_kernel(
+    const u8* __restrict__ src_packed_tok,
+    const u32* __restrict__ row_idx,
+    V71KyokuTokenSummary* __restrict__ dst,
+    int count
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= count) {
+        return;
+    }
+    const sz r = static_cast<sz>(row_idx[i]);
+    const auto* tail = reinterpret_cast<const u16*>(
+        src_packed_tok + r * pk::kPackedTokenBytesV71 + pk::kPackedV71TailRawOffset
+    );
+    V71KyokuTokenSummary out{};
+    out.honba_raw = __bfloat162float(__ushort_as_bfloat16(tail[4U * 64U + 12U]));
+    out.kyotaku_raw = __bfloat162float(__ushort_as_bfloat16(tail[4U * 64U + 13U]));
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const u16* sr = tail + static_cast<sz>(q) * 64U;
+        out.score_raw[q] = __bfloat162float(__ushort_as_bfloat16(sr[13U]));
+        u8 iw = 4U;
+#pragma unroll
+        for (u8 w = 0U; w < 4U; ++w) {
+            if (iw == 4U && __bfloat162float(__ushort_as_bfloat16(sr[8U + w])) > 0.5F) {
+                iw = w;
+            }
+        }
+        out.init_wind_code[q] = iw;
+    }
+    dst[i] = out;
+}
+
+void launch_v71_extract_kyoku_summary(
+    const std::uint8_t* d_src_packed_tok,
+    const std::uint32_t* d_row_idx,
+    V71KyokuTokenSummary* d_dst_summary,
+    int count,
+    cudaStream_t stream
+) {
+    if (count <= 0) {
+        return;
+    }
+    if (d_src_packed_tok == nullptr || d_row_idx == nullptr || d_dst_summary == nullptr) {
+        throw std::invalid_argument("launch_v71_extract_kyoku_summary null pointer");
+    }
+    const u32 grid = static_cast<u32>((count + 255) / 256);
+    v71_extract_kyoku_summary_kernel<<<grid, 256U, 0U, stream>>>(
+        d_src_packed_tok,
+        d_row_idx,
+        d_dst_summary,
+        count
+    );
+    cuda_check(cudaGetLastError(), "v71_extract_kyoku_summary_kernel");
+}
+
 }  // namespace kernels
 
 V71SemiMdpArchive::V71SemiMdpArchive(u32 cap_dec_in, u32 cap_act_in, int max_games_in)
@@ -578,6 +634,59 @@ void V71RolloutCollector::compute_ref_cand_logp(
             ro.o.lp = out_lp;
             v71_sp_sample_k<<<static_cast<u32>(cb), kThr, 0U, s>>>(ri, ro);
             cuda_check(cudaGetLastError(), "v71_sp_sample_k ref");
+        }
+    }
+}
+
+void V71RolloutCollector::compute_ref_cand_logp_pair(
+    const V71PolicyParams& ref0,
+    float* out_lp0,
+    const V71PolicyParams& ref1,
+    float* out_lp1,
+    V71PolicyRunner& run,
+    const V71SemiMdpArchive& a,
+    u32 nd,
+    cudaStream_t s
+) {
+    if (nd == 0U) {
+        return;
+    }
+    if (out_lp0 == nullptr || out_lp1 == nullptr || nd > a.cap_dec) {
+        throw std::invalid_argument("compute_ref_cand_logp_pair invalid arguments");
+    }
+    auto& m = *impl_;
+    const int cmax = std::min(m.mg, 512), ccap = compute_safe_cand_cap(cmax);
+    auto& ws0 = Impl::fits(m.aws, ref0, cmax, ccap) ? *m.aws : m.ws(m.rws, ref0, cmax, ccap);
+    for (u32 st = 0U; st < nd; st += static_cast<u32>(cmax)) {
+        const auto cb = static_cast<int>(std::min<u32>(static_cast<u32>(cmax), nd - st));
+        const u8* pt = a.packed_tokens + static_cast<sz>(st) * kPackedTokenBytesV71;
+        MbV gv{nullptr, pt, a.desc_i8, a.offsets + st, a.legal_count + st};
+        gv.dst_tok_f32 = m.tok_f32;
+        gv.dst_desc = m.cv.desc_i8;
+        gv.dst_off = m.cv.offsets;
+        gv.dst_lc = m.cv.legal_count;
+        gv.dst_total_cands = m.cv.d_dec_cursor;
+        const MbCfg mc{cb, ccap};
+        v71_mb_off_k<<<1U, 32U, 0U, s>>>(mc, gv);
+        kernels::v71_gather_unpack_mb_kernel<<<static_cast<u32>(cb), kThr, 0U, s>>>(mc, gv);
+        u32 cc = 0U;
+        d2h(&cc, m.cv.d_dec_cursor, 4U, s);
+        if (cc > 0U) {
+            const int cci = static_cast<int>(cc);
+            FIn fi{m.tok_f32, m.cv.desc_i8, m.cv.offsets, m.cv.legal_count, nullptr, cb, cci, cci};
+            SpIn ri{m.cv, {}, m.lg, nullptr, cb, 0U, a.cap_act, 0U, 0ULL, 1.0F};
+            SpOut ro{{nullptr, nullptr, a.offsets + st}, {}, {}, {}};
+
+            run.forward(ref0, ws0, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            ro.o.lp = out_lp0;
+            v71_sp_sample_k<<<static_cast<u32>(cb), kThr, 0U, s>>>(ri, ro);
+
+            auto& ws1 =
+                Impl::fits(m.aws, ref1, cmax, ccap) ? *m.aws : m.ws(m.rws, ref1, cmax, ccap);
+            run.forward(ref1, ws1, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            ro.o.lp = out_lp1;
+            v71_sp_sample_k<<<static_cast<u32>(cb), kThr, 0U, s>>>(ri, ro);
+            cuda_check(cudaGetLastError(), "v71_sp_sample_k ref pair");
         }
     }
 }

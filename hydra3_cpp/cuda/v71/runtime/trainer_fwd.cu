@@ -829,93 +829,117 @@ void V71PolicyTrainer::forward(
     }
 
     // 5. PMA-4 + SimBaV2 + 4c/21-bin HL-Gauss Critic (+ optional C1 privileged residual).
-    bool compact_crit = (in.crit_active_idx != nullptr) && (in.crit_batch_cap > 0) &&
-        (in.crit_batch_cap < B) && (in.crit_batch_cap <= ws.crit_compact_cap) &&
-        (ws.enc_crit_compact != nullptr) && (ws.value_4c_compact != nullptr) && !in.run_value_hl &&
-        ((W & 3) == 0) && !(cfg.is_priv_critic && in.priv_feats_f32 != nullptr);
-    if (compact_crit) {
-        const kernels::CriticCompactEncViews cv{
-            ws.enc_final,
-            in.crit_active_idx,
-            ws.enc_crit_compact,
-            B,
-            in.crit_batch_cap,
-            kTokenCount,
-            W
-        };
-        compact_crit = kernels::try_launch_v71_critic_compact_gather_h100(cv, stream);
-    }
-    const int crit_B = compact_crit ? in.crit_batch_cap : B;
-    const int crit_BT = crit_B * kTokenCount;
-    const float* crit_enc_in = compact_crit ? ws.enc_crit_compact : ws.enc_final;
-    float* crit_val4_out = compact_crit ? ws.value_4c_compact : ws.value_4c;
+    if (in.run_critic) {
+        bool compact_crit = (in.crit_active_idx != nullptr) && (in.crit_batch_cap > 0) &&
+            (in.crit_batch_cap < B) && (in.crit_batch_cap <= ws.crit_compact_cap) &&
+            (ws.enc_crit_compact != nullptr) && (ws.value_4c_compact != nullptr) &&
+            !in.run_value_hl && ((W & 3) == 0) &&
+            !(cfg.is_priv_critic && in.priv_feats_f32 != nullptr);
+        if (compact_crit) {
+            const kernels::CriticCompactEncViews cv{
+                ws.enc_final,
+                in.crit_active_idx,
+                ws.enc_crit_compact,
+                B,
+                in.crit_batch_cap,
+                kTokenCount,
+                W
+            };
+            compact_crit = kernels::try_launch_v71_critic_compact_gather_h100(cv, stream);
+        }
+        const int crit_B = compact_crit ? in.crit_batch_cap : B;
+        const int crit_BT = crit_B * kTokenCount;
+        const float* crit_enc_in = compact_crit ? ws.enc_crit_compact : ws.enc_final;
+        float* crit_val4_out = compact_crit ? ws.value_4c_compact : ws.value_4c;
 
-    hd_lin(crit_BT, W, W, crit_enc_in, ids.pma_k_w, -1, ws.pma_k);
-    hd_lin(crit_BT, W, W, crit_enc_in, ids.pma_v_w, -1, ws.pma_v);
-    kernels::launch_v71_pma4_fwd(
-        {crit_B, kTokenCount, cfg.pma_seeds, H, HD},
-        {pw(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, ws.pma_probs},
-        stream
-    );
-    hd_lin(crit_B, W, cfg.pma_seeds * W, ws.pma_pool, ids.pma_out_w, ids.pma_out_b, ws.critic_h0);
-    if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
-        hd_lin(B, W, cfg.priv_feat_dim, in.priv_feats_f32, ids.priv_proj_w, -1, ws.d_critic_w0);
-        detail::v71_add_inplace_f32(
-            ws.critic_h0,
-            ws.d_critic_w0,
-            static_cast<std::size_t>(B) * w_sz,
+        hd_lin(crit_BT, W, W, crit_enc_in, ids.pma_k_w, -1, ws.pma_k);
+        hd_lin(crit_BT, W, W, crit_enc_in, ids.pma_v_w, -1, ws.pma_v);
+        kernels::launch_v71_pma4_fwd(
+            {crit_B, kTokenCount, cfg.pma_seeds, H, HD},
+            {pw(ids.pma_q), ws.pma_k, ws.pma_v, ws.pma_pool, ws.pma_probs},
             stream
         );
-    }
-    hd_lin(crit_B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_h1_pre);
-    kernels::launch_v71_gelu_erff_fwd(
-        {crit_B, W, false},
-        {ws.critic_h1_pre, nullptr, ws.critic_h1, nullptr, nullptr, nullptr},
-        stream
-    );
-    hd_lin(crit_B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
-    const kernels::SimBaV2V71FwdViews
-        sbv{ws.critic_h0, ws.critic_res, pw(ids.simba_alpha), ws.critic_out, ws.critic_inv_norm};
-    kernels::launch_v71_simbav2_fwd({crit_B, W, cfg.rms_eps}, sbv, stream);
-    f32_lin(
-        crit_B,
-        cfg.critic_classes,
-        W,
-        ws.critic_out,
-        ids.critic_4c_w,
-        ids.critic_4c_b,
-        crit_val4_out
-    );
-    if (cfg.is_priv_critic) {
-        f32_lin(crit_B, cfg.critic_classes, W, ws.critic_out, ids.priv_delta_w, -1, ws.d_critic_w0);
-        const auto v4_n =
-            static_cast<std::size_t>(crit_B) * static_cast<std::size_t>(cfg.critic_classes);
-        detail::v71_add_inplace_f32(crit_val4_out, ws.d_critic_w0, v4_n, stream);
-    }
-    if (compact_crit) {
-        if (!kernels::try_launch_v71_critic_compact_scatter_val4_h100(
-                ws.value_4c_compact,
-                in.crit_active_idx,
-                ws.value_4c,
-                crit_B,
-                B,
+        hd_lin(
+            crit_B,
+            W,
+            cfg.pma_seeds * W,
+            ws.pma_pool,
+            ids.pma_out_w,
+            ids.pma_out_b,
+            ws.critic_h0
+        );
+        if (cfg.is_priv_critic && in.priv_feats_f32 != nullptr) {
+            hd_lin(B, W, cfg.priv_feat_dim, in.priv_feats_f32, ids.priv_proj_w, -1, ws.d_critic_w0);
+            detail::v71_add_inplace_f32(
+                ws.critic_h0,
+                ws.d_critic_w0,
+                static_cast<std::size_t>(B) * w_sz,
                 stream
-            )) {
-            throw std::runtime_error(
-                "V71PolicyTrainer::forward critic compact scatter_val4 failed"
             );
         }
-    }
-    if (in.run_value_hl) {
+        hd_lin(crit_B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_h1_pre);
+        kernels::launch_v71_gelu_erff_fwd(
+            {crit_B, W, false},
+            {ws.critic_h1_pre, nullptr, ws.critic_h1, nullptr, nullptr, nullptr},
+            stream
+        );
+        hd_lin(crit_B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
+        const kernels::SimBaV2V71FwdViews sbv{
+            ws.critic_h0,
+            ws.critic_res,
+            pw(ids.simba_alpha),
+            ws.critic_out,
+            ws.critic_inv_norm
+        };
+        kernels::launch_v71_simbav2_fwd({crit_B, W, cfg.rms_eps}, sbv, stream);
         f32_lin(
-            B,
-            cfg.hl_gauss_bins,
+            crit_B,
+            cfg.critic_classes,
             W,
             ws.critic_out,
-            ids.critic_hl_w,
-            ids.critic_hl_b,
-            ws.value_hl
+            ids.critic_4c_w,
+            ids.critic_4c_b,
+            crit_val4_out
         );
+        if (cfg.is_priv_critic) {
+            f32_lin(
+                crit_B,
+                cfg.critic_classes,
+                W,
+                ws.critic_out,
+                ids.priv_delta_w,
+                -1,
+                ws.d_critic_w0
+            );
+            const auto v4_n =
+                static_cast<std::size_t>(crit_B) * static_cast<std::size_t>(cfg.critic_classes);
+            detail::v71_add_inplace_f32(crit_val4_out, ws.d_critic_w0, v4_n, stream);
+        }
+        if (compact_crit) {
+            if (!kernels::try_launch_v71_critic_compact_scatter_val4_h100(
+                    ws.value_4c_compact,
+                    in.crit_active_idx,
+                    ws.value_4c,
+                    crit_B,
+                    B,
+                    stream
+                )) {
+                throw std::runtime_error(
+                    "V71PolicyTrainer::forward critic compact scatter_val4 failed"
+                );
+            }
+        }
+        if (in.run_value_hl) {
+            f32_lin(
+                B,
+                cfg.hl_gauss_bins,
+                W,
+                ws.critic_out,
+                ids.critic_hl_w,
+                ids.critic_hl_b,
+                ws.value_hl
+            );
+        }
     }
 
     // 6. Separate-Bilinear Belief Heads (B1, B2a, B2b, B3).
