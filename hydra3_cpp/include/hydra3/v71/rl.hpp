@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -667,6 +668,21 @@ struct V71EvalResult {
     cudaStream_t stream = nullptr
 );
 
+// Bit-exact multi-GPU paired evaluation: shards wall blocks [0, blocks) contiguously across
+// `device_ids` (one thread per GPU) and merges partial results in exact block order.
+[[nodiscard]] V71EvalResult evaluate_v71_paired_multi_gpu(
+    const mahcu::Tables& tables,
+    std::span<const V71PolicyParams* const> candidates,
+    std::span<const V71PolicyParams* const> references,
+    std::span<V71PolicyRunner* const> runners,
+    std::span<const int> device_ids,
+    int blocks,
+    std::uint64_t seed,
+    PrecisionMode eval_precision = PrecisionMode::Fp32,
+    int cohort_blocks = 64,
+    std::span<const cudaStream_t> streams = {}
+);
+
 // 6. Stage-2 PPO v7.1 CLI Options & Entry Points
 struct V71PpoOptions {
     std::filesystem::path init_path, out_path, best_out, anchor_ckpt, grp_path, league_dir;
@@ -678,7 +694,7 @@ struct V71PpoOptions {
     OptimizerKind optimizer = OptimizerKind::CautiousAdamW;
     std::uint64_t seed = 1ULL;
     int games = 2048, generations = 20, total_generations = 0, epochs = 1, minibatch = 1024;
-    int grad_accum = 32;
+    int grad_accum = 32, num_gpus = 1;
     int warmup_steps = 100, crn_group = 4, critic_warmup_gens = 2, league_sub_cohorts = 4;
     int grp_refresh_every = 10, snapshot_every = 10, save_every = 5, eval_every = 10;
     int eval_tier1_blocks = 256, eval_tier2_blocks = 1024, eval_tier2_every = 50;

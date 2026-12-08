@@ -9,13 +9,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <print>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "hydra3/arena.hpp"
@@ -424,7 +427,51 @@ void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
     cuda_check(cudaStreamSynchronize(s), "eval v71 chunk sync");
 }
 
-void finalize_eval(V71EvalResult& out, const EvalState& st, int blocks, std::uint64_t seed) {
+struct EvalPartial {
+    std::vector<int> rank_sums;
+    std::vector<std::array<int, 4>> block_placements;
+    std::array<int, 4> seat_totals{};
+    std::array<int, 4> placements{};
+    std::array<double, 2> score_sum{};
+    std::array<std::uint64_t, 2> busts{};
+    std::array<SideCombat, 2> side{};
+
+    void merge_from(const EvalPartial& other) {
+        rank_sums.insert(rank_sums.end(), other.rank_sums.begin(), other.rank_sums.end());
+        block_placements.insert(
+            block_placements.end(),
+            other.block_placements.begin(),
+            other.block_placements.end()
+        );
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            seat_totals[i] += other.seat_totals[i];
+            placements[i] += other.placements[i];
+        }
+        for (std::size_t s = 0U; s < 2U; ++s) {
+            score_sum[s] += other.score_sum[s];
+            busts[s] += other.busts[s];
+            const SideCombat& src = other.side[s];
+            SideCombat& dst = side[s];
+            dst.ron += src.ron;
+            dst.tsumo += src.tsumo;
+            dst.houjuu += src.houjuu;
+            dst.rii_opp += src.rii_opp;
+            dst.rii_take += src.rii_take;
+            dst.call_opp += src.call_opp;
+            dst.call_take += src.call_take;
+            dst.orii_opp += src.orii_opp;
+            dst.orii_take += src.orii_take;
+            dst.tedashi += src.tedashi;
+            dst.tsumogiri += src.tsumogiri;
+            for (std::size_t r = 0U; r < 4U; ++r) {
+                dst.round_dec[r] += src.round_dec[r];
+                dst.round_call[r] += src.round_call[r];
+            }
+        }
+    }
+};
+
+void finalize_eval(V71EvalResult& out, const EvalPartial& st, int blocks, std::uint64_t seed) {
     EvalResult& c = out.core;
     c.wall_blocks = blocks;
     c.completed_hanchan = 4 * blocks;
@@ -479,23 +526,21 @@ void finalize_eval(V71EvalResult& out, const EvalState& st, int blocks, std::uin
     }
 }
 
-}  // namespace
-
-V71EvalResult evaluate_v71_paired_gpu(
+EvalPartial run_eval_block_range(
     const mahcu::Tables& tables,
     const V71PolicyParams& candidate,
     const V71PolicyParams& reference,
     V71PolicyRunner& runner,
-    int blocks,
+    int first_block,
+    int block_count,
     std::uint64_t seed,
     PrecisionMode eval_precision,
     int cohort_blocks,
     cudaStream_t stream
 ) {
-    if (blocks <= 0 || cohort_blocks <= 0) {
-        throw std::invalid_argument("evaluate_v71_paired_gpu requires positive blocks and cohort");
+    if (block_count <= 0) {
+        return {};
     }
-    const auto t0 = std::chrono::steady_clock::now();
     std::unique_ptr<V71PolicyParams> cand_cp;
     std::unique_ptr<V71PolicyParams> ref_cp;
     auto ensure = [&](const V71PolicyParams& src, std::unique_ptr<V71PolicyParams>& own) {
@@ -510,7 +555,7 @@ V71EvalResult evaluate_v71_paired_gpu(
     };
     const V71PolicyParams* cand_p = ensure(candidate, cand_cp);
     const V71PolicyParams* ref_p = (&reference == &candidate) ? cand_p : ensure(reference, ref_cp);
-    const int max_g = std::min(blocks, cohort_blocks) * 4;
+    const int max_g = std::min(block_count, cohort_blocks) * 4;
     const int max_a = compute_safe_cand_cap(max_g);
     const bool use_gpu_eval = query_device_profile().is_h100;
     EvalState st(max_g, max_a, stream, use_gpu_eval);
@@ -647,13 +692,14 @@ V71EvalResult evaluate_v71_paired_gpu(
     std::vector<mahcu::u8> h_rk(mg * 4U);
     std::unique_ptr<mahcu::CudaBatch> batch;
     int batch_g = 0;
-    for (int first = 0; first < blocks; first += cohort_blocks) {
-        const int cb = std::min(cohort_blocks, blocks - first);
+    for (int off = 0; off < block_count; off += cohort_blocks) {
+        const int cb = std::min(cohort_blocks, block_count - off);
         const int games = cb * 4;
         st.turn.cap_dec = static_cast<std::uint32_t>(games);
         st.turn.cap_act = static_cast<std::uint32_t>(compute_safe_cand_cap(games));
         for (int i = 0; i < cb; ++i) {
-            const auto bi = static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(i);
+            const auto bi = static_cast<std::uint64_t>(first_block) +
+                static_cast<std::uint64_t>(off) + static_cast<std::uint64_t>(i);
             const auto w = derive_seed(seed, "v71/eval/wall", bi);
             std::fill_n(&h_seeds[static_cast<std::size_t>(i) * 4U], 4, w);
         }
@@ -688,8 +734,276 @@ V71EvalResult evaluate_v71_paired_gpu(
             st.block_placements.push_back(bp);
         }
     }
+    EvalPartial out{};
+    out.rank_sums = std::move(st.rank_sums);
+    out.block_placements = std::move(st.block_placements);
+    out.seat_totals = st.seat_totals;
+    out.placements = st.placements;
+    out.score_sum = st.score_sum;
+    out.busts = st.busts;
+    out.side = st.side;
+    return out;
+}
+
+struct ScopedEvalDevice {
+    int prev = 0;
+    bool active = false;
+
+    ScopedEvalDevice() noexcept {
+        if (cudaGetDevice(&prev) == cudaSuccess) {
+            active = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    ~ScopedEvalDevice() noexcept {
+        if (active) {
+            (void)cudaSetDevice(prev);
+        }
+    }
+
+    ScopedEvalDevice(const ScopedEvalDevice&) = delete;
+    ScopedEvalDevice& operator=(const ScopedEvalDevice&) = delete;
+    ScopedEvalDevice(ScopedEvalDevice&&) = delete;
+    ScopedEvalDevice& operator=(ScopedEvalDevice&&) = delete;
+};
+
+struct MultiEvalGpuContext {
+    std::vector<int> dev_ids;
+    std::vector<cudaStream_t> streams;
+    std::vector<std::unique_ptr<V71PolicyRunner>> runners;
+    std::vector<std::unique_ptr<V71PolicyParams>> refs;
+    std::vector<std::unique_ptr<V71PolicyParams>> cands;
+
+    explicit MultiEvalGpuContext(std::size_t wg)
+        : dev_ids(wg), streams(wg, nullptr), runners(wg), refs(wg), cands(wg) {}
+
+    ~MultiEvalGpuContext() noexcept {
+        for (std::size_t r = 0U; r < dev_ids.size(); ++r) {
+            if (cudaSetDevice(dev_ids[r]) == cudaSuccess) {
+                if (streams[r] != nullptr) {
+                    (void)cudaStreamSynchronize(streams[r]);
+                    (void)cudaStreamDestroy(streams[r]);
+                    streams[r] = nullptr;
+                }
+                runners[r].reset();
+                refs[r].reset();
+                cands[r].reset();
+            }
+        }
+    }
+
+    MultiEvalGpuContext(const MultiEvalGpuContext&) = delete;
+    MultiEvalGpuContext& operator=(const MultiEvalGpuContext&) = delete;
+    MultiEvalGpuContext(MultiEvalGpuContext&&) = delete;
+    MultiEvalGpuContext& operator=(MultiEvalGpuContext&&) = delete;
+};
+
+V71EvalResult run_cmd_eval_v71_multi_gpu(
+    const mahcu::Tables& tables,
+    const std::filesystem::path& cand_path,
+    const std::filesystem::path& ref_path,
+    PrecisionMode prec,
+    int gpus,
+    int blocks,
+    int cohort_blocks,
+    std::uint64_t seed
+) {
+    int dev_count = 0;
+    cuda_check(cudaGetDeviceCount(&dev_count), "eval v71 device count");
+    if (gpus > dev_count) {
+        throw std::invalid_argument(
+            "v7.1 eval --gpus " + std::to_string(gpus) + " exceeds visible CUDA devices (" +
+            std::to_string(dev_count) + ")"
+        );
+    }
+    const ScopedEvalDevice restore_dev;
+    const auto wg = static_cast<std::size_t>(gpus);
+    const bool same_ckpt = (ref_path == cand_path);
+    MultiEvalGpuContext ctx(wg);
+    std::vector<std::exception_ptr> init_errs(wg);
+    {
+        std::vector<std::jthread> init_threads;
+        init_threads.reserve(wg);
+        for (std::size_t r = 0U; r < wg; ++r) {
+            ctx.dev_ids[r] = static_cast<int>(r);
+            init_threads.emplace_back([&, r] {
+                try {
+                    cuda_check(cudaSetDevice(ctx.dev_ids[r]), "eval v71 multi init set dev");
+                    cuda_check(
+                        cudaStreamCreateWithFlags(&ctx.streams[r], cudaStreamNonBlocking),
+                        "eval v71 multi stream"
+                    );
+                    ctx.cands[r] =
+                        load_v71_checkpoint_new(cand_path, prec, nullptr, ctx.streams[r]);
+                    if (!same_ckpt) {
+                        ctx.refs[r] =
+                            load_v71_checkpoint_new(ref_path, prec, nullptr, ctx.streams[r]);
+                    }
+                    ctx.runners[r] =
+                        std::make_unique<V71PolicyRunner>(query_device_profile().cublas_ws_bytes);
+                    cuda_check(cudaStreamSynchronize(ctx.streams[r]), "eval v71 multi init sync");
+                } catch (...) {
+                    init_errs[r] = std::current_exception();
+                }
+            });
+        }
+    }
+    for (const auto& ep : init_errs) {
+        if (ep) {
+            std::rethrow_exception(ep);
+        }
+    }
+    std::vector<const V71PolicyParams*> cand_ptrs(wg);
+    std::vector<const V71PolicyParams*> ref_ptrs(wg);
+    std::vector<V71PolicyRunner*> run_ptrs(wg);
+    for (std::size_t r = 0U; r < wg; ++r) {
+        cand_ptrs[r] = ctx.cands[r].get();
+        ref_ptrs[r] = same_ckpt ? ctx.cands[r].get() : ctx.refs[r].get();
+        run_ptrs[r] = ctx.runners[r].get();
+    }
+    return evaluate_v71_paired_multi_gpu(
+        tables,
+        cand_ptrs,
+        ref_ptrs,
+        run_ptrs,
+        ctx.dev_ids,
+        blocks,
+        seed,
+        prec,
+        cohort_blocks,
+        ctx.streams
+    );
+}
+
+}  // namespace
+
+V71EvalResult evaluate_v71_paired_gpu(
+    const mahcu::Tables& tables,
+    const V71PolicyParams& candidate,
+    const V71PolicyParams& reference,
+    V71PolicyRunner& runner,
+    int blocks,
+    std::uint64_t seed,
+    PrecisionMode eval_precision,
+    int cohort_blocks,
+    cudaStream_t stream
+) {
+    if (blocks <= 0 || cohort_blocks <= 0) {
+        throw std::invalid_argument("evaluate_v71_paired_gpu requires positive blocks and cohort");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const EvalPartial partial = run_eval_block_range(
+        tables,
+        candidate,
+        reference,
+        runner,
+        0,
+        blocks,
+        seed,
+        eval_precision,
+        cohort_blocks,
+        stream
+    );
     V71EvalResult out{};
-    finalize_eval(out, st, blocks, seed);
+    finalize_eval(out, partial, blocks, seed);
+    const auto dt = std::chrono::steady_clock::now() - t0;
+    out.core.elapsed_ms = std::chrono::duration<double, std::milli>(dt).count();
+    return out;
+}
+
+V71EvalResult evaluate_v71_paired_multi_gpu(
+    const mahcu::Tables& tables,
+    std::span<const V71PolicyParams* const> candidates,
+    std::span<const V71PolicyParams* const> references,
+    std::span<V71PolicyRunner* const> runners,
+    std::span<const int> device_ids,
+    int blocks,
+    std::uint64_t seed,
+    PrecisionMode eval_precision,
+    int cohort_blocks,
+    std::span<const cudaStream_t> streams
+) {
+    if (blocks <= 0 || cohort_blocks <= 0) {
+        throw std::invalid_argument(
+            "evaluate_v71_paired_multi_gpu requires positive blocks and cohort"
+        );
+    }
+    const std::size_t world = device_ids.size();
+    if (world == 0U || candidates.size() != world || references.size() != world ||
+        runners.size() != world || (!streams.empty() && streams.size() != world)) {
+        throw std::invalid_argument("evaluate_v71_paired_multi_gpu mismatched rank span sizes");
+    }
+    for (std::size_t r = 0U; r < world; ++r) {
+        if (candidates[r] == nullptr || references[r] == nullptr || runners[r] == nullptr) {
+            throw std::invalid_argument("evaluate_v71_paired_multi_gpu null rank dependency");
+        }
+    }
+    if (world == 1U) {
+        const ScopedEvalDevice dev_guard;
+        cuda_check(cudaSetDevice(device_ids[0]), "eval v71 multi set dev 0");
+        return evaluate_v71_paired_gpu(
+            tables,
+            *candidates[0],
+            *references[0],
+            *runners[0],
+            blocks,
+            seed,
+            eval_precision,
+            cohort_blocks,
+            streams.empty() ? nullptr : streams[0]
+        );
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<EvalPartial> partials(world);
+    std::vector<std::exception_ptr> errs(world);
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(world);
+        for (std::size_t r = 0U; r < world; ++r) {
+            const auto bu = static_cast<std::size_t>(blocks);
+            const int start_b = static_cast<int>((bu * r) / world);
+            const int end_b = static_cast<int>((bu * (r + 1U)) / world);
+            const int cnt_b = end_b - start_b;
+            if (cnt_b <= 0) {
+                continue;
+            }
+            cudaStream_t st = streams.empty() ? nullptr : streams[r];
+            threads.emplace_back([&, r, start_b, cnt_b, st] {
+                try {
+                    cuda_check(cudaSetDevice(device_ids[r]), "eval v71 multi set dev");
+                    partials[r] = run_eval_block_range(
+                        tables,
+                        *candidates[r],
+                        *references[r],
+                        *runners[r],
+                        start_b,
+                        cnt_b,
+                        seed,
+                        eval_precision,
+                        cohort_blocks,
+                        st
+                    );
+                } catch (...) {
+                    errs[r] = std::current_exception();
+                }
+            });
+        }
+    }
+    for (const auto& ep : errs) {
+        if (ep) {
+            std::rethrow_exception(ep);
+        }
+    }
+    EvalPartial merged{};
+    merged.rank_sums.reserve(static_cast<std::size_t>(blocks));
+    merged.block_placements.reserve(static_cast<std::size_t>(blocks));
+    for (const auto& part : partials) {
+        merged.merge_from(part);
+    }
+    V71EvalResult out{};
+    finalize_eval(out, merged, blocks, seed);
     const auto dt = std::chrono::steady_clock::now() - t0;
     out.core.elapsed_ms = std::chrono::duration<double, std::milli>(dt).count();
     return out;
@@ -712,7 +1026,7 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         std::filesystem::path cp, rp;
         std::string td = "mahcu/assets";
         PrecisionMode pr = PrecisionMode::Fp32;
-        int bl = 4, cb = 64;
+        int bl = 4, cb = 64, gpus = 1;
         std::uint64_t sd = 1ULL;
     } o{};
 
@@ -746,6 +1060,11 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             ((a == "--reference" || a == "--b") ? o.rp : o.cp) = ps(i, a);
         } else if (a == "--blocks" || a == "--cohort") {
             (a == "--blocks" ? o.bl : o.cb) = static_cast<int>(pu(i, a));
+        } else if (a == "--gpus") {
+            o.gpus = static_cast<int>(pu(i, a));
+            if (o.gpus < 1) {
+                throw std::invalid_argument("--gpus must be >= 1");
+            }
         } else if (a == "--seed") {
             o.sd = pu(i, a);
         } else if (a == "--precision") {
@@ -769,11 +1088,24 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     if (std::string err; !mahcu::load_tables(o.td, tables, err)) {
         throw std::runtime_error("failed to load MahCu tables from " + o.td + ": " + err);
     }
-    auto cand = load_v71_checkpoint_new(o.cp, o.pr);
-    auto ref = load_v71_checkpoint_new(o.rp, o.pr);
-    V71PolicyRunner runner;
-    const auto ev =
-        evaluate_v71_paired_gpu(tables.view, *cand, *ref, runner, o.bl, o.sd, o.pr, o.cb);
+    V71EvalResult ev{};
+    if (o.gpus <= 1) {
+        auto cand = load_v71_checkpoint_new(o.cp, o.pr);
+        auto ref = (o.rp == o.cp) ? nullptr : load_v71_checkpoint_new(o.rp, o.pr);
+        V71PolicyRunner runner;
+        ev = evaluate_v71_paired_gpu(
+            tables.view,
+            *cand,
+            ref ? *ref : *cand,
+            runner,
+            o.bl,
+            o.sd,
+            o.pr,
+            o.cb
+        );
+    } else {
+        ev = run_cmd_eval_v71_multi_gpu(tables.view, o.cp, o.rp, o.pr, o.gpus, o.bl, o.cb, o.sd);
+    }
     const EvalResult& r = ev.core;
     std::print(R"({{"event":"eval_v71","arch":"v7.1","precision":"{}")", precision_mode_name(o.pr));
     std::print(R"(,"wall_blocks":{},"completed_hanchan":{})", r.wall_blocks, r.completed_hanchan);

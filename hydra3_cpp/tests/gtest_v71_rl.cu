@@ -1254,4 +1254,80 @@ TEST(V71RlTest, WaveRl4UnifiedLeagueBitExactParity) {
     EXPECT_GT(seen_n, 0);
 }
 
+TEST(V71RlTest, V71EvalMultiGpuBitExactParity) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
+    cfg.enable_belief_heads = false;
+
+    V71PolicyParams cand(cfg, kFp32);
+    V71PolicyParams ref(cfg, kFp32);
+    cand.init_seeded(0x7101ULL);
+    ref.init_seeded(0x7102ULL);
+    cuda_check(cudaDeviceSynchronize(), "eval multi init sync");
+
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+
+    V71PolicyRunner r0(8U << 20U, false);
+    V71PolicyRunner r1(8U << 20U, false);
+    cudaStream_t s0 = nullptr;
+    cudaStream_t s1 = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking), "eval multi s0");
+    cuda_check(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking), "eval multi s1");
+
+    struct StreamClean {
+        cudaStream_t a = nullptr;
+        cudaStream_t b = nullptr;
+
+        ~StreamClean() noexcept {
+            if (a != nullptr) {
+                (void)cudaStreamSynchronize(a);
+                (void)cudaStreamDestroy(a);
+            }
+            if (b != nullptr) {
+                (void)cudaStreamSynchronize(b);
+                (void)cudaStreamDestroy(b);
+            }
+        }
+    } const sc{s0, s1};
+
+    for (const int blocks : {3, 4}) {
+        const std::uint64_t seed = std::uint64_t{0x5A00U} + static_cast<std::uint64_t>(blocks);
+        const V71EvalResult single =
+            evaluate_v71_paired_gpu(ts.view, cand, ref, r0, blocks, seed, kFp32, 2, s0);
+        const std::array<const V71PolicyParams*, 2U> cands{&cand, &cand};
+        const std::array<const V71PolicyParams*, 2U> refs{&ref, &ref};
+        const std::array<V71PolicyRunner*, 2U> runners{&r0, &r1};
+        const std::array<int, 2U> devs{0, 0};
+        const std::array<cudaStream_t, 2U> streams{s0, s1};
+        const V71EvalResult multi = evaluate_v71_paired_multi_gpu(
+            ts.view,
+            cands,
+            refs,
+            runners,
+            devs,
+            blocks,
+            seed,
+            kFp32,
+            2,
+            streams
+        );
+        EXPECT_EQ(multi.core.wall_blocks, single.core.wall_blocks);
+        EXPECT_EQ(multi.core.completed_hanchan, single.core.completed_hanchan);
+        EXPECT_DOUBLE_EQ(multi.core.candidate_mean_rank, single.core.candidate_mean_rank);
+        EXPECT_DOUBLE_EQ(multi.core.rank_delta, single.core.rank_delta);
+        EXPECT_DOUBLE_EQ(multi.core.ci_low, single.core.ci_low);
+        EXPECT_DOUBLE_EQ(multi.core.ci_high, single.core.ci_high);
+        EXPECT_DOUBLE_EQ(multi.core.delta_pt_10d, single.core.delta_pt_10d);
+        EXPECT_DOUBLE_EQ(multi.core.cand_riichi_rate, single.core.cand_riichi_rate);
+        EXPECT_DOUBLE_EQ(multi.core.cand_call_rate, single.core.cand_call_rate);
+        EXPECT_DOUBLE_EQ(multi.d_win, single.d_win);
+        EXPECT_DOUBLE_EQ(multi.d_houjuu, single.d_houjuu);
+        for (std::size_t b = 0U; b < 4U; ++b) {
+            EXPECT_DOUBLE_EQ(multi.cand_fuuro_by_round[b], single.cand_fuuro_by_round[b]);
+            EXPECT_DOUBLE_EQ(multi.ref_fuuro_by_round[b], single.ref_fuuro_by_round[b]);
+        }
+    }
+}
+
 }  // namespace
