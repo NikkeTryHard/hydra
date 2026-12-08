@@ -2,15 +2,20 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,7 +26,7 @@ namespace hydra3::v71 {
 
 namespace {
 
-// Stable NCCL 2.x C ABI definitions (verified against NCCL 2.29.2 nccl.h).
+// Stable NCCL 2.x C ABI definitions (verified against NVIDIA/nccl v2.29.2-1 src/nccl.h.in).
 struct ncclComm;
 using ncclComm_t = ncclComm*;
 
@@ -30,8 +35,50 @@ constexpr int kNcclRedSum = 0;
 constexpr int kNcclUint8 = 1;
 constexpr int kNcclFloat32 = 7;
 
+constexpr std::size_t kNcclUniqueIdBytes = 128U;
+constexpr unsigned int kNcclApiMagic = 0xCAFEBEEFU;
+constexpr int kNcclMinConfigVersion = 21400;
+constexpr unsigned int kNcclStructMaxVersion = 22902U;
+constexpr int kNcclConfigUndefInt = std::numeric_limits<int>::min();
+constexpr const char* kNcclConfigUndefPtr = nullptr;
+
+struct NcclUniqueId {
+    char internal[kNcclUniqueIdBytes];
+};
+
+static_assert(sizeof(NcclUniqueId) == kNcclUniqueIdBytes);
+static_assert(std::is_trivially_copyable_v<NcclUniqueId>);
+
+// Exact C ABI layout of `struct ncclConfig_v22800` (`ncclConfig_t`) in NCCL v2.29.2-1.
+struct NcclConfigV229 {
+    std::size_t size = sizeof(NcclConfigV229);
+    unsigned int magic = kNcclApiMagic;
+    unsigned int version = 0U;
+    int blocking = kNcclConfigUndefInt;
+    int cga_cluster_size = kNcclConfigUndefInt;
+    int min_ctas = kNcclConfigUndefInt;
+    int max_ctas = kNcclConfigUndefInt;
+    const char* net_name = kNcclConfigUndefPtr;
+    int split_share = kNcclConfigUndefInt;
+    int traffic_class = kNcclConfigUndefInt;
+    const char* comm_name = kNcclConfigUndefPtr;
+    int collnet_enable = kNcclConfigUndefInt;
+    int cta_policy = kNcclConfigUndefInt;
+    int shrink_share = kNcclConfigUndefInt;
+    int nvls_ctas = kNcclConfigUndefInt;
+    int n_channels_per_net_peer = kNcclConfigUndefInt;
+    int nvlink_centric_sched = kNcclConfigUndefInt;
+    int graph_usage_mode = kNcclConfigUndefInt;
+    int num_rma_ctx = kNcclConfigUndefInt;
+};
+
+static_assert(sizeof(NcclConfigV229) == 88U);
+static_assert(std::is_standard_layout_v<NcclConfigV229>);
+
 using FnGetVersion = int (*)(int*);
+using FnGetUniqueId = int (*)(NcclUniqueId*);
 using FnCommInitAll = int (*)(ncclComm_t*, int, const int*);
+using FnCommInitRankConfig = int (*)(ncclComm_t*, int, NcclUniqueId, int, NcclConfigV229*);
 using FnCommDestroy = int (*)(ncclComm_t);
 using FnGetErrorString = const char* (*)(int);
 using FnAllReduce = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, cudaStream_t);
@@ -66,7 +113,9 @@ struct ScopedCudaDevice {
 struct NcclApi {
     void* lib = nullptr;
     FnGetVersion get_version = nullptr;
+    FnGetUniqueId get_unique_id = nullptr;
     FnCommInitAll comm_init_all = nullptr;
+    FnCommInitRankConfig comm_init_rank_config = nullptr;
     FnCommDestroy comm_destroy = nullptr;
     FnGetErrorString get_error_string = nullptr;
     FnAllReduce all_reduce = nullptr;
@@ -126,6 +175,9 @@ struct NcclApi {
             close();
             return "loaded NCCL library is missing required NCCL 2.x symbols";
         }
+        // Optional NCCL >= 2.14 symbols for communicator CTA bounding; fall back cleanly if absent.
+        (void)load_sym("ncclGetUniqueId", get_unique_id);
+        (void)load_sym("ncclCommInitRankConfig", comm_init_rank_config);
         return {};
     }
 
@@ -135,7 +187,9 @@ struct NcclApi {
             lib = nullptr;
         }
         get_version = nullptr;
+        get_unique_id = nullptr;
         comm_init_all = nullptr;
+        comm_init_rank_config = nullptr;
         comm_destroy = nullptr;
         get_error_string = nullptr;
         all_reduce = nullptr;
@@ -144,6 +198,74 @@ struct NcclApi {
         group_end = nullptr;
     }
 };
+
+[[nodiscard]] int resolve_nccl_ctas(int max_ctas) noexcept {
+    const char* const env = std::getenv("HYDRA3_NCCL_CTAS");
+    if (env == nullptr || env[0] == '\0') {
+        return max_ctas;
+    }
+    const std::string_view sv(env);
+    int parsed = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec == std::errc{} && ptr == (sv.data() + sv.size()) && parsed >= 0) {
+        return parsed;
+    }
+    return max_ctas;
+}
+
+[[nodiscard]] bool try_init_comms_with_config(
+    const NcclApi& api,
+    int nccl_ver,
+    std::span<const int> devs,
+    int ctas,
+    std::vector<ncclComm_t>& comms
+) noexcept {
+    if (ctas <= 0 || nccl_ver < kNcclMinConfigVersion || api.get_unique_id == nullptr ||
+        api.comm_init_rank_config == nullptr) {
+        return false;
+    }
+    NcclUniqueId uid{};
+    if (api.get_unique_id(&uid) != kNcclSuccess) {
+        return false;
+    }
+    NcclConfigV229 cfg{};
+    cfg.version =
+        std::min<unsigned int>(static_cast<unsigned int>(nccl_ver), kNcclStructMaxVersion);
+    cfg.min_ctas = ctas;
+    cfg.max_ctas = ctas;
+
+    if (api.group_start() != kNcclSuccess) {
+        return false;
+    }
+    const int n_ranks = static_cast<int>(devs.size());
+    int rank_rc = kNcclSuccess;
+    for (int r = 0; r < n_ranks; ++r) {
+        const auto ru = static_cast<std::size_t>(r);
+        if (cudaSetDevice(devs[ru]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            rank_rc = 1;
+            break;
+        }
+        rank_rc = api.comm_init_rank_config(&comms[ru], n_ranks, uid, r, &cfg);
+        if (rank_rc != kNcclSuccess) {
+            break;
+        }
+    }
+    const int end_rc = api.group_end();
+    if (rank_rc == kNcclSuccess && end_rc == kNcclSuccess) {
+        return true;
+    }
+    for (std::size_t r = 0U; r < comms.size(); ++r) {
+        if (comms[r] != nullptr) {
+            if (r < devs.size()) {
+                (void)cudaSetDevice(devs[r]);
+            }
+            (void)api.comm_destroy(comms[r]);
+            comms[r] = nullptr;
+        }
+    }
+    return false;
+}
 
 void nccl_check(const NcclApi& api, int rc, const char* what) {
     if (rc != kNcclSuccess) {
@@ -228,10 +350,13 @@ struct V71DdpCollective::Impl {
 
     void cleanup() noexcept {
         const ScopedCudaDevice dev_guard;
-        for (ncclComm_t& c : comms) {
-            if (c != nullptr && nccl.comm_destroy != nullptr) {
-                (void)nccl.comm_destroy(c);
-                c = nullptr;
+        for (std::size_t r = 0U; r < comms.size(); ++r) {
+            if (comms[r] != nullptr && nccl.comm_destroy != nullptr) {
+                if (r < devs.size()) {
+                    (void)cudaSetDevice(devs[r]);
+                }
+                (void)nccl.comm_destroy(comms[r]);
+                comms[r] = nullptr;
             }
         }
         comms.clear();
@@ -304,7 +429,11 @@ V71DdpCollective::~V71DdpCollective() = default;
 V71DdpCollective::V71DdpCollective(V71DdpCollective&&) noexcept = default;
 V71DdpCollective& V71DdpCollective::operator=(V71DdpCollective&&) noexcept = default;
 
-void V71DdpCollective::init(std::span<const int> device_ids, std::string_view explicit_nccl_lib) {
+void V71DdpCollective::init(
+    std::span<const int> device_ids,
+    std::string_view explicit_nccl_lib,
+    int max_ctas
+) {
     impl_->cleanup();
     if (device_ids.size() < 2U) {
         throw std::invalid_argument("V71DdpCollective::init requires >= 2 distinct GPUs");
@@ -324,18 +453,28 @@ void V71DdpCollective::init(std::span<const int> device_ids, std::string_view ex
         impl_->nccl_ver = ver;
     }
     impl_->comms.assign(impl_->devs.size(), nullptr);
-    const int rc = impl_->nccl.comm_init_all(
-        impl_->comms.data(),
-        static_cast<int>(impl_->devs.size()),
-        impl_->devs.data()
+    const int eff_ctas = resolve_nccl_ctas(max_ctas);
+    const bool ok_cfg = try_init_comms_with_config(
+        impl_->nccl,
+        impl_->nccl_ver,
+        impl_->devs,
+        eff_ctas,
+        impl_->comms
     );
-    if (rc != kNcclSuccess) {
-        const char* const emsg =
-            (impl_->nccl.get_error_string != nullptr) ? impl_->nccl.get_error_string(rc) : "";
-        const std::string msg = "ncclCommInitAll failed (rc=" + std::to_string(rc) +
-            "): " + (emsg != nullptr ? emsg : "unknown");
-        impl_->cleanup();
-        throw std::runtime_error("multi-GPU DDP requires NCCL: " + msg);
+    if (!ok_cfg) {
+        const int rc = impl_->nccl.comm_init_all(
+            impl_->comms.data(),
+            static_cast<int>(impl_->devs.size()),
+            impl_->devs.data()
+        );
+        if (rc != kNcclSuccess) {
+            const char* const emsg =
+                (impl_->nccl.get_error_string != nullptr) ? impl_->nccl.get_error_string(rc) : "";
+            const std::string msg = "ncclCommInitAll failed (rc=" + std::to_string(rc) +
+                "): " + (emsg != nullptr ? emsg : "unknown");
+            impl_->cleanup();
+            throw std::runtime_error("multi-GPU DDP requires NCCL: " + msg);
+        }
     }
     impl_->use_nccl = true;
     impl_->initialized = true;
@@ -452,6 +591,72 @@ void V71DdpCollective::allreduce_sum_f32(
     for (std::size_t r = 0U; r < world; ++r) {
         cuda_check(cudaSetDevice(impl_->devs[r]), "ddp test ar set dev sync1");
         cuda_check(cudaStreamSynchronize(streams[r]), "ddp test ar sync h2d");
+    }
+}
+
+void V71DdpCollective::allreduce_bucket_sum_f32(
+    std::span<float* const> base_bufs,
+    std::span<const V71DdpBucketSpec> spans,
+    std::span<const cudaStream_t> streams
+) {
+    if (!impl_ || !impl_->initialized) {
+        throw std::logic_error("V71DdpCollective::allreduce_bucket_sum_f32 called before init");
+    }
+    const std::size_t world = impl_->devs.size();
+    if (base_bufs.size() != world || streams.size() != world) {
+        throw std::invalid_argument("V71DdpCollective::allreduce_bucket_sum_f32 size mismatch");
+    }
+    if (world <= 1U || spans.empty()) {
+        return;
+    }
+
+    if (impl_->use_nccl) {
+        bool any_nonzero = false;
+        for (const V71DdpBucketSpec& sp : spans) {
+            if (sp.numel > 0U) {
+                any_nonzero = true;
+                break;
+            }
+        }
+        if (!any_nonzero) {
+            return;
+        }
+        const ScopedCudaDevice dev_guard;
+        nccl_check(impl_->nccl, impl_->nccl.group_start(), "ncclGroupStart(BucketAllReduce)");
+        for (const V71DdpBucketSpec& sp : spans) {
+            if (sp.numel == 0U) {
+                continue;
+            }
+            for (std::size_t r = 0U; r < world; ++r) {
+                float* const ptr = base_bufs[r] + sp.off_elems;
+                const int rc = impl_->nccl.all_reduce(
+                    ptr,
+                    ptr,
+                    sp.numel,
+                    kNcclFloat32,
+                    kNcclRedSum,
+                    impl_->comms[r],
+                    streams[r]
+                );
+                if (rc != kNcclSuccess) {
+                    (void)impl_->nccl.group_end();
+                    nccl_check(impl_->nccl, rc, "ncclAllReduce(Bucket)");
+                }
+            }
+        }
+        nccl_check(impl_->nccl, impl_->nccl.group_end(), "ncclGroupEnd(BucketAllReduce)");
+        return;
+    }
+
+    std::vector<float*> slice_bufs(world, nullptr);
+    for (const V71DdpBucketSpec& sp : spans) {
+        if (sp.numel == 0U) {
+            continue;
+        }
+        for (std::size_t r = 0U; r < world; ++r) {
+            slice_bufs[r] = base_bufs[r] + sp.off_elems;
+        }
+        allreduce_sum_f32(slice_bufs, sp.numel, streams);
     }
 }
 

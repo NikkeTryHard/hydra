@@ -517,6 +517,9 @@ void launch_v71_qk_rmsnorm_fwd_bf16_g4(
         v.qgkv_bf16 == nullptr || v.q_norm_bf16 == nullptr || v.k_norm_bf16 == nullptr) {
         throw std::invalid_argument("v71_qk_rmsnorm_fwd_bf16_g4");
     }
+    if (query_cur_is_hopper() && try_launch_v71_qk_rmsnorm_fwd_bf16_h100(cfg, v, s)) {
+        return;
+    }
     const int stride = (cfg.qgkv_stride > 0) ? cfg.qgkv_stride : (4 * w);
     const bool fast_hd64 = (cfg.head_dim == kHd64) && ((stride & 3) == 0) &&
         ptr_aligned(v.qgkv_bf16, 7U) && ptr_aligned(v.q_norm_bf16, 7U) &&

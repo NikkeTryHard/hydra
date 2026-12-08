@@ -10,9 +10,11 @@
 #include <utility>
 #include <vector>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/arena.hpp"
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 
@@ -567,6 +569,10 @@ void v71_bias_bwd_accum(const float* dy, float* dbias, int rows, int cols, cudaS
     if (rows <= 0 || cols <= 0 || dy == nullptr || dbias == nullptr) {
         return;
     }
+    if (kernels::detail::query_cur_is_hopper() &&
+        kernels::try_launch_v71_bias_bwd_accum_h100(dy, dbias, rows, cols, s)) {
+        return;
+    }
     const dim3 grid(
         static_cast<unsigned int>((cols + kRoleBwdThreads - 1) / kRoleBwdThreads),
         static_cast<unsigned int>(std::min(rows, 64))
@@ -594,6 +600,10 @@ void v71_roles_bwd_accum(
     cudaStream_t s
 ) {
     if (batch <= 0 || seq_len <= 0 || width <= 0) {
+        return;
+    }
+    if (kernels::detail::query_cur_is_hopper() &&
+        kernels::try_launch_v71_roles_bwd_accum_h100(d_stem, d_roles, batch, seq_len, width, s)) {
         return;
     }
     const std::size_t sw = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(width);

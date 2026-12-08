@@ -882,19 +882,28 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_EQ(g4.anchor_chunk_b, 2048);
     EXPECT_EQ(g4.anchor_cand_cap, 32768);
 
-    const auto h100 = make_device_profile(114, 50U * kM, 25U * kM, 128U * kM, 80U * kG, false);
+    const auto h100 =
+        make_device_profile(114, 50U * kM, 25U * kM, 128U * kM, 80U * kG, false, 9, 0);
     EXPECT_TRUE(h100.is_g4);
+    EXPECT_TRUE(h100.is_h100);
+    EXPECT_EQ(h100.cc_major, 9);
+    EXPECT_EQ(h100.cc_minor, 0);
     EXPECT_FALSE(h100.forced_g4_env);
     EXPECT_EQ(h100.sm_grid(6U), 684U);
     EXPECT_EQ(h100.cublas_ws_bytes, 128U * kM);
     EXPECT_EQ(h100.cublas_splitk_max_ws, 25U * kM);
-    EXPECT_TRUE(h100.cublas_use_g4_splitk_grid);
+    EXPECT_FALSE(h100.cublas_use_g4_splitk_grid);
+    EXPECT_TRUE(h100.cublas_use_h100_splitk_grid);
+    EXPECT_TRUE(h100.cublas_probe_hopper_clusters);
     EXPECT_TRUE(h100.cublas_probe_inplace_dw);
     EXPECT_FALSE(h100.enable_w512_attnres_l2_persist);
     EXPECT_EQ(h100.anchor_chunk_b, 2048);
 
-    const auto forced = make_device_profile(48, 48U * kM, 30U * kM, 128U * kM, 12U * kG, true);
+    const auto forced =
+        make_device_profile(48, 48U * kM, 30U * kM, 128U * kM, 12U * kG, true, 12, 0);
     EXPECT_TRUE(forced.is_g4);
+    EXPECT_FALSE(forced.is_h100);
+    EXPECT_EQ(forced.cc_major, 12);
     EXPECT_TRUE(forced.forced_g4_env);
     EXPECT_EQ(forced.enc_train_chunk_w512, 256);
     EXPECT_EQ(forced.enc_rollout_chunk_w512, 128);

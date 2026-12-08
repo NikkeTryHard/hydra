@@ -1,15 +1,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
-#include <filesystem>
-#include <format>
 #include <memory>
-#include <numeric>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -22,8 +20,9 @@
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
-#include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/bc_ddp.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -33,7 +32,6 @@
 namespace hydra3::v71 {
 
 namespace detail {
-void v71_bc_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
 void run_v71_bc_microbatch_eager(const V71BcGraphMicroArgs& args, cudaStream_t s);
 }  // namespace detail
 
@@ -49,139 +47,16 @@ using cli::PinnedBuffer;
 constexpr std::uint32_t kWeightSyncEverySteps = 128U;
 constexpr std::uint32_t kMomentSyncEverySteps = 512U;
 
-void print_ddp_init_json(const V71DdpCollective& coll) {
-    std::string dev_json = "[";
-    const auto ids = coll.device_ids();
-    for (std::size_t i = 0U; i < ids.size(); ++i) {
-        if (i > 0U) {
-            dev_json.push_back(',');
+[[nodiscard]] bool all_ranks_nonempty(const DdpStepPlan& sp) noexcept {
+    if (sp.per_rank.empty()) {
+        return false;
+    }
+    for (const auto& mbs : sp.per_rank) {
+        if (mbs.empty()) {
+            return false;
         }
-        dev_json += std::to_string(ids[i]);
     }
-    dev_json.push_back(']');
-    std::println(
-        R"({{"event":"bc_ddp_init","world_size":{},"backend":"{}","nccl_version":{},"devices":{}}})",
-        coll.world_size(),
-        coll.backend_name(),
-        coll.nccl_version(),
-        dev_json
-    );
-    (void)std::fflush(stdout);
-}
-
-void save_ckpt_r0(const DdpShared& sh, const std::filesystem::path& path, bool with_opt) {
-    const RankState& r0 = sh.ranks[0];
-    cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp save set dev");
-    V71OptimState* opt_arg = with_opt ? r0.optim : nullptr;
-    const V71CheckpointMeta meta = make_save_meta(*sh.rs, *r0.params, r0.optim, with_opt);
-    save_v71_checkpoint(path, *r0.params, opt_arg, meta, r0.train_s);
-}
-
-void save_step_snapshot_r0(const DdpShared& sh) {
-    const V71BcOptions& opt = *sh.opt;
-    const std::uint32_t step = sh.ranks[0].optim->step();
-    if (opt.snapshot_every_steps == 0U || opt.snapshot_dir.empty() || step == 0U ||
-        (step % opt.snapshot_every_steps) != 0U) {
-        return;
-    }
-    std::filesystem::create_directories(opt.snapshot_dir);
-    save_ckpt_r0(sh, opt.snapshot_dir / std::format("step_{:06d}.safetensors", step), false);
-}
-
-void run_and_record_eval_r0(DdpShared& sh) {
-    const V71BcOptions& opt = *sh.opt;
-    const RankState& r0 = sh.ranks[0];
-    BcRunState& rs = *sh.rs;
-    cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval set dev");
-    const V71BcEvalResult val =
-        run_v71_bc_validation_mjai(sh.manifest, *r0.params, *sh.r0_runner, opt, r0.train_s);
-    const bool is_best = (!rs.cursor.has_best_val_ce || val.ce_loss < rs.cursor.best_val_ce);
-    if (is_best) {
-        rs.cursor.best_val_ce = val.ce_loss;
-        rs.cursor.has_best_val_ce = true;
-    }
-    rs.has_eval = true;
-    rs.last_eval_chunk = rs.cursor.chunk_idx;
-    print_v71_bc_val_json(
-        val,
-        r0.optim->step(),
-        rs.cursor.chunk_idx,
-        rs.cursor.decisions_seen,
-        is_best
-    );
-    if (is_best && !opt.best_out_path.empty()) {
-        save_ckpt_r0(sh, opt.best_out_path, true);
-    }
-}
-
-void broadcast_model_state(DdpShared& sh, int root, bool include_moments) {
-    const std::size_t numel = sh.ranks[0].params->total_numel();
-    sh.coll.broadcast_bytes(sh.f32_ptrs, numel * sizeof(float), root, sh.train_streams);
-    if (sh.ranks[0].params->bf16_base() != nullptr) {
-        sh.coll
-            .broadcast_bytes(sh.bf16_ptrs, numel * sizeof(__nv_bfloat16), root, sh.train_streams);
-    }
-    if (include_moments) {
-        sh.coll.broadcast_bytes(sh.m_ptrs, numel * sizeof(float), root, sh.train_streams);
-        sh.coll.broadcast_bytes(sh.v_ptrs, numel * sizeof(float), root, sh.train_streams);
-    }
-}
-
-void build_chunk_step_plan(
-    const DdpShared& sh,
-    const H3BcV71ChunkDst& host,
-    std::size_t n_dec,
-    std::vector<DdpStepPlan>& out_steps
-) {
-    out_steps.clear();
-    const std::size_t world = sh.ranks.size();
-    const auto mb_u = static_cast<std::size_t>(sh.opt->minibatch);
-    const auto ga_u = static_cast<std::size_t>(sh.opt->grad_accum);
-    const std::size_t step_stride = world * mb_u * ga_u;
-    const std::uint32_t* const perm = sh.h_perm->data();
-    const auto cap_u = static_cast<std::size_t>(sh.cand_cap);
-
-    auto sum_cands = [&](std::size_t pos, std::size_t cnt) noexcept -> int {
-        std::size_t s = 0U;
-        for (std::size_t i = 0U; i < cnt; ++i) {
-            s += static_cast<std::size_t>(host.legal_u8[perm[pos + i]]);
-        }
-        return static_cast<int>(std::min<std::size_t>(s, cap_u));
-    };
-
-    for (std::size_t step_pos = 0U; step_pos < n_dec; step_pos += step_stride) {
-        const std::size_t rem = std::min(step_stride, n_dec - step_pos);
-        DdpStepPlan sp{};
-        sp.per_rank.resize(world);
-        sp.step_decs = rem;
-
-        if (rem == step_stride) {
-            for (std::size_t r = 0U; r < world; ++r) {
-                sp.per_rank[r].reserve(ga_u);
-                const std::size_t r_base = step_pos + r * ga_u * mb_u;
-                for (std::size_t a = 0U; a < ga_u; ++a) {
-                    const std::size_t p = r_base + a * mb_u;
-                    sp.per_rank[r].push_back({p, sh.opt->minibatch, sum_cands(p, mb_u)});
-                }
-            }
-            sp.total_mbs = static_cast<int>(world * ga_u);
-        } else {
-            const std::size_t base = rem / world;
-            const std::size_t extra = rem % world;
-            std::size_t cursor = step_pos;
-            for (std::size_t r = 0U; r < world; ++r) {
-                std::size_t left = base + ((r < extra) ? 1U : 0U);
-                while (left > 0U) {
-                    const std::size_t b = std::min(mb_u, left);
-                    sp.per_rank[r].push_back({cursor, static_cast<int>(b), sum_cands(cursor, b)});
-                    ++sp.total_mbs;
-                    cursor += b;
-                    left -= b;
-                }
-            }
-        }
-        out_steps.push_back(std::move(sp));
-    }
+    return true;
 }
 
 void run_rank_microbatch(
@@ -189,7 +64,9 @@ void run_rank_microbatch(
     const DdpShared& sh,
     const GpuChunkSlot& gpu,
     const MicroSlice& sl,
-    int accum
+    int accum,
+    std::size_t slot,
+    const cudaEvent_t* split_evs
 ) {
     const V71BcOptions& opt = *sh.opt;
     const MbGpuBufs& mb = rs_dev.mb;
@@ -255,62 +132,36 @@ void run_rank_microbatch(
         opt.w_b3_cls,
         opt.detach_critic_enc,
     };
-    if (rs_dev.graph_g4 != nullptr) {
+    if (split_evs != nullptr && rs_dev.graph_h100 != nullptr) {
+        rs_dev.graph_h100->run_microbatch_split(ga, sh.stage_plan, split_evs, s);
+    } else if (rs_dev.graph_h100 != nullptr) {
+        rs_dev.graph_h100->run_microbatch(ga, s);
+    } else if (rs_dev.graph_g4 != nullptr) {
         rs_dev.graph_g4->run_microbatch(ga, s);
     } else {
         detail::run_v71_bc_microbatch_eager(ga, s);
     }
-    float* ldst = rs_dev.h_lring->data() + static_cast<std::size_t>(accum) * 10U;
+    float* ldst = rs_dev.h_lring[slot]->data() + static_cast<std::size_t>(accum) * 10U;
     cp_async(ldst, mb.d_losses, 40U, cudaMemcpyDeviceToHost, s);
 }
 
-void run_prefetch_all_ranks(
-    H3BcV71Stream* st,
-    H3BcV71ChunkDst* h_dst,
-    const DdpShared& sh,
-    std::size_t nxt,
-    bool wait_gpu_done,
-    DdpPrefetchOutcome& out
-) noexcept {
-    out.rc = h3_bc_v71_stream_next(st, h_dst, &out.cm);
-    if (out.rc < 0) {
-        out.err = h3_bc_last_error();
-        return;
-    }
-    if (!sh.async_h2d_ring || out.rc == 0 || out.cm.decisions == 0U) {
-        return;
-    }
-    try {
-        for (const RankState& r : sh.ranks) {
-            cuda_check(cudaSetDevice(r.dev_id), "v71 bc ddp h2d set dev");
-            if (wait_gpu_done) {
-                cuda_check(
-                    cudaStreamWaitEvent(r.h2d_s, r.ev_chunk_done[nxt]->ev, 0U),
-                    "v71 bc ddp wait chunk nxt"
-                );
-            }
-            r.g_chunks[nxt].upload_async(*h_dst, out.cm, r.h2d_s);
-            cuda_check(cudaEventRecord(r.ev_h2d_done[nxt]->ev, r.h2d_s), "v71 bc ddp rec h2d");
-        }
-        out.uploaded = true;
-    } catch (const std::exception& e) {
-        out.err = e.what();
-        out.cuda_err = true;
-    } catch (...) {
-        out.err = "unknown ddp async h2d error";
-        out.cuda_err = true;
-    }
-}
-
-void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now, bool use_hl) {
+void finish_step_coordinator_slot(
+    DdpShared& sh,
+    const DdpStepPlan& sp,
+    std::size_t slot,
+    double lr_now,
+    std::uint32_t retired_step,
+    bool use_hl,
+    bool defer_nf_bcast
+) {
     const V71BcOptions& opt = *sh.opt;
     const RankState& r0 = sh.ranks[0];
     bool any_nf = false;
     bool any_ok = false;
     int clean_root = -1;
     for (std::size_t rk = 0U; rk < sh.ranks.size(); ++rk) {
-        const float gsq = sh.ranks[rk].h_gn_sq->data()[0];
-        const std::uint32_t nf = sh.ranks[rk].h_nf->data()[0];
+        const float gsq = sh.ranks[rk].h_gn_sq[slot]->data()[0];
+        const std::uint32_t nf = sh.ranks[rk].h_nf[slot]->data()[0];
         if ((nf != 0U) || !std::isfinite(gsq)) {
             any_nf = true;
         } else {
@@ -322,9 +173,10 @@ void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now
     }
     sh.step_dec.any_nf = any_nf;
     sh.step_dec.stop_chunk = false;
+    sh.step_dec.clean_root = any_ok ? clean_root : -1;
     sh.chunk_trained_decs += sp.step_decs;
     if (any_nf) {
-        if (any_ok && clean_root >= 0) {
+        if (!defer_nf_bcast && any_ok && clean_root >= 0) {
             broadcast_model_state(sh, clean_root, true);
             cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after nf bcast");
         }
@@ -333,7 +185,7 @@ void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now
         return;
     }
 
-    const double gn = std::sqrt(std::max(0.0, static_cast<double>(r0.h_gn_sq->data()[0])));
+    const double gn = std::sqrt(std::max(0.0, static_cast<double>(r0.h_gn_sq[slot]->data()[0])));
     const auto mg = static_cast<double>(opt.max_grad_norm);
     sh.chunk_metrics.gn_sum += gn;
     sh.chunk_metrics.gn_max = std::max(sh.chunk_metrics.gn_max, gn);
@@ -344,7 +196,7 @@ void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now
     for (std::size_t rk = 0U; rk < sh.ranks.size(); ++rk) {
         const std::size_t n_mb = sp.per_rank[rk].size();
         for (std::size_t k = 0U; k < n_mb; ++k) {
-            const float* row = sh.ranks[rk].h_lring->data() + k * 10U;
+            const float* row = sh.ranks[rk].h_lring[slot]->data() + k * 10U;
             const auto bw = static_cast<double>(row[5]);
             sh.chunk_metrics.ce_sum += static_cast<double>(row[0]);
             sh.chunk_metrics.ent_sum += static_cast<double>(row[1]);
@@ -361,15 +213,76 @@ void finish_step_coordinator(DdpShared& sh, const DdpStepPlan& sp, double lr_now
             sh.chunk_metrics.b_sum += bw;
         }
     }
-    const std::uint32_t cur_step = r0.optim->step();
-    if ((cur_step % kWeightSyncEverySteps) == 0U) {
-        broadcast_model_state(sh, 0, (cur_step % kMomentSyncEverySteps) == 0U);
+    if ((retired_step % kWeightSyncEverySteps) == 0U) {
+        broadcast_model_state(sh, 0, (retired_step % kMomentSyncEverySteps) == 0U);
         cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after sync");
     }
-    save_step_snapshot_r0(sh);
-    if (opt.max_steps > 0U && cur_step >= opt.max_steps) {
+    save_step_snapshot_r0(sh, retired_step);
+    if (opt.max_steps > 0U && retired_step >= opt.max_steps) {
         sh.rs->hit_limit = true;
         sh.step_dec.stop_chunk = true;
+    }
+}
+
+void handle_pipelined_nonfinite_recovery(
+    DdpShared& sh,
+    RankState& me,
+    std::size_t r_idx,
+    const DdpStepPlan& cur_sp,
+    std::size_t cur_slot,
+    double cur_lr,
+    std::uint32_t prev_step_before,
+    bool use_hl
+) {
+    // Drain the already-enqueued `cur` step before touching model state or step counters.
+    cuda_check(cudaEventSynchronize(me.ev_step_done[cur_slot]->ev), "ddp nf drain cur");
+    sh.spin_bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return;
+    }
+    if (sh.step_dec.clean_root >= 0) {
+        if (r_idx == 0U) {
+            broadcast_model_state(sh, sh.step_dec.clean_root, true);
+            for (const RankState& r : sh.ranks) {
+                cuda_check(cudaSetDevice(r.dev_id), "ddp nf bcast sync dev");
+                cuda_check(cudaStreamSynchronize(r.train_s), "ddp nf bcast sync");
+            }
+            cuda_check(cudaSetDevice(me.dev_id), "ddp r0 restore dev after nf recovery");
+            sh.chunk_trained_decs += cur_sp.step_decs;
+            ++sh.chunk_metrics.skips;
+            ++sh.rs->total_skips;
+            sh.step_dec.stop_chunk = false;
+        }
+        sh.spin_bar->arrive_and_wait();
+        if (sh.has_failed()) {
+            return;
+        }
+        reset_rank_after_nonfinite(me, prev_step_before);
+        return;
+    }
+
+    // All ranks saw non-finite grads on `prev_slot` -> GPU skipped `prev_slot` updates and
+    // executed `cur_slot` on the clean pre-`prev_slot` weights. Retire `cur_slot` cleanly.
+    const std::uint32_t cur_effective_step = prev_step_before + 1U;
+    if (r_idx == 0U) {
+        finish_step_coordinator_slot(
+            sh,
+            cur_sp,
+            cur_slot,
+            cur_lr,
+            cur_effective_step,
+            use_hl,
+            false
+        );
+    }
+    sh.spin_bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return;
+    }
+    if (sh.step_dec.any_nf) {
+        reset_rank_after_nonfinite(me, prev_step_before);
+    } else {
+        me.optim->set_step(cur_effective_step);
     }
 }
 
@@ -386,86 +299,186 @@ void rank_execute_chunk(DdpShared& sh, std::size_t r_idx) {
     } else if (sh.async_h2d_ring) {
         cuda_check(cudaStreamWaitEvent(s, me.ev_h2d_done[w.cur_slot]->ev, 0U), "ddp wait h2d");
     }
-    cp_async(me.mb.perm, sh.h_perm->data(), w.n_dec * 4U, cudaMemcpyHostToDevice, s);
+    if (!sh.sharded_h2d) {
+        cp_async(
+            me.mb.perm,
+            sh.h_perm[w.cur_slot]->data(),
+            w.n_dec * 4U,
+            cudaMemcpyHostToDevice,
+            s
+        );
+    }
     cuda_check(cudaMemsetAsync(me.mb.meta + 1, 0, sizeof(std::uint32_t), s), "ddp zero ov");
 
     V71OptimConfig local_opt = sh.rs->opt_cfg;
-    const std::size_t total_numel = me.params->total_numel();
     const bool use_hl = me.mb.has_belief && (sh.opt->w_b3_hl > 0.0F);
+    const bool can_split = (me.graph_h100 != nullptr) && (sh.stage_plan.num_stages > 1);
 
-    for (const DdpStepPlan& sp : w.steps) {
+    bool has_prev = false;
+    bool ov_synced = false;
+    std::size_t prev_slot = 0U;
+    std::size_t prev_step_idx = 0U;
+    double prev_lr = 0.0;
+    std::uint32_t prev_step_before = 0U;
+
+    for (std::size_t si = 0U; si < w.steps.size(); ++si) {
+        const DdpStepPlan& sp = w.steps[si];
+        const std::size_t cur = si & 1U;
+        const bool is_last_step = (si + 1U) == w.steps.size();
+        const std::uint32_t step_before = me.optim->step();
+        const double lr_now = compute_v71_lr(sh.rs->lr_cfg, step_before + 1U);
         const auto& my_mbs = sp.per_rank[r_idx];
+        const bool use_split = can_split && all_ranks_nonempty(sp);
+
         if (my_mbs.empty()) {
             me.optim->zero_grad(s);
         } else {
+            std::array<cudaEvent_t, 5U> stage_evs{};
+            if (use_split) {
+                for (int k = 0; k < sh.stage_plan.num_stages; ++k) {
+                    const auto ku = static_cast<std::size_t>(k);
+                    stage_evs[ku] = me.ev_stage[cur][ku]->ev;
+                }
+            }
+            const std::size_t last_a = my_mbs.size() - 1U;
             for (std::size_t a = 0U; a < my_mbs.size(); ++a) {
-                run_rank_microbatch(me, sh, gpu, my_mbs[a], static_cast<int>(a));
+                const cudaEvent_t* evs = (use_split && a == last_a) ? stage_evs.data() : nullptr;
+                run_rank_microbatch(me, sh, gpu, my_mbs[a], static_cast<int>(a), cur, evs);
             }
         }
 
-        sh.bar->arrive_and_wait();
+        sh.spin_bar->arrive_and_wait();
         if (sh.has_failed()) {
             return;
         }
         if (r_idx == 0U) {
-            sh.coll.allreduce_sum_f32(sh.grad_ptrs, total_numel, sh.train_streams);
-            cuda_check(cudaSetDevice(me.dev_id), "ddp r0 restore dev after ar");
+            enqueue_overlapped_allreduce_all_ranks(sh, cur, use_split);
         }
 
-        sh.bar->arrive_and_wait();
+        sh.spin_bar->arrive_and_wait();
         if (sh.has_failed()) {
             return;
         }
-        if (sp.total_mbs > 1) {
-            const float inv = 1.0F / static_cast<float>(sp.total_mbs);
-            detail::v71_bc_scale_f32_inplace(me.optim->grad_base(), total_numel, inv, s);
+        if (use_split) {
+            cuda_check(cudaStreamWaitEvent(s, me.ev_ar_done[cur]->ev, 0U), "ddp wait ar_done");
         }
-        const std::uint32_t prev_step = me.optim->step();
-        const double lr_now = compute_v71_lr(sh.rs->lr_cfg, prev_step + 1U);
+        local_opt.grad_scale =
+            (sp.total_mbs > 1) ? (1.0F / static_cast<float>(sp.total_mbs)) : 1.0F;
         local_opt.lr_enc = static_cast<float>(lr_now);
         local_opt.lr_scorer = static_cast<float>(lr_now);
         local_opt.lr_critic =
             static_cast<float>(lr_now * static_cast<double>(sh.opt->critic_lr_scale));
         me.trainer->optimizer_step(*me.params, *me.optim, local_opt, nullptr, s);
 
-        cp_async(me.h_gn_sq->data(), me.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
-        cp_async(me.h_nf->data(), me.optim->nonfinite_flag(), 4U, cudaMemcpyDeviceToHost, s);
-        cuda_check(cudaStreamSynchronize(s), "v71 bc ddp step sync");
-
-        sh.bar->arrive_and_wait();
-        if (sh.has_failed()) {
-            return;
-        }
-        if (r_idx == 0U) {
-            finish_step_coordinator(sh, sp, lr_now, use_hl);
-        }
-
-        sh.bar->arrive_and_wait();
-        if (sh.has_failed()) {
-            return;
-        }
-        if (sh.step_dec.any_nf) {
-            me.optim->set_step(prev_step);
-            me.optim->zero_grad(s);
-            if (me.graph_g4 != nullptr) {
-                me.graph_g4->reset_scorer_zeroed();
+        cp_async(me.h_gn_sq[cur]->data(), me.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
+        cp_async(me.h_nf[cur]->data(), me.optim->nonfinite_flag(), 4U, cudaMemcpyDeviceToHost, s);
+        if (is_last_step) {
+            cp_async(me.h_ov->data(), me.mb.meta + 1, 4U, cudaMemcpyDeviceToHost, s);
+            if (sh.async_h2d_ring) {
+                cuda_check(
+                    cudaEventRecord(me.ev_chunk_done[w.cur_slot]->ev, s),
+                    "ddp rec chunk done"
+                );
             }
         }
-        if (sh.step_dec.stop_chunk) {
-            break;
+        cuda_check(cudaEventRecord(me.ev_step_done[cur]->ev, s), "ddp rec step_done");
+
+        // Retire previous step while the GPUs execute step `si` (zero GPU drain bubble).
+        if (has_prev) {
+            cuda_check(cudaEventSynchronize(me.ev_step_done[prev_slot]->ev), "ddp sync prev step");
+            sh.spin_bar->arrive_and_wait();
+            if (sh.has_failed()) {
+                return;
+            }
+            if (r_idx == 0U) {
+                finish_step_coordinator_slot(
+                    sh,
+                    w.steps[prev_step_idx],
+                    prev_slot,
+                    prev_lr,
+                    prev_step_before + 1U,
+                    use_hl,
+                    true
+                );
+            }
+            sh.spin_bar->arrive_and_wait();
+            if (sh.has_failed()) {
+                return;
+            }
+            if (sh.step_dec.any_nf) {
+                handle_pipelined_nonfinite_recovery(
+                    sh,
+                    me,
+                    r_idx,
+                    sp,
+                    cur,
+                    lr_now,
+                    prev_step_before,
+                    use_hl
+                );
+                if (sh.has_failed()) {
+                    return;
+                }
+                has_prev = false;
+                ov_synced = is_last_step;
+                if (sh.step_dec.stop_chunk) {
+                    break;
+                }
+                continue;
+            }
+            if (sh.step_dec.stop_chunk) {
+                break;
+            }
+        }
+
+        const std::uint32_t next_step_num = step_before + 1U;
+        const bool need_sync_now = is_last_step ||
+            ((next_step_num % kWeightSyncEverySteps) == 0U) ||
+            (sh.opt->snapshot_every_steps > 0U &&
+             (next_step_num % sh.opt->snapshot_every_steps) == 0U) ||
+            (sh.opt->max_steps > 0U && next_step_num >= sh.opt->max_steps);
+        if (need_sync_now) {
+            cuda_check(cudaEventSynchronize(me.ev_step_done[cur]->ev), "ddp sync boundary step");
+            sh.spin_bar->arrive_and_wait();
+            if (sh.has_failed()) {
+                return;
+            }
+            if (r_idx == 0U) {
+                finish_step_coordinator_slot(sh, sp, cur, lr_now, next_step_num, use_hl, false);
+            }
+            sh.spin_bar->arrive_and_wait();
+            if (sh.has_failed()) {
+                return;
+            }
+            if (sh.step_dec.any_nf) {
+                reset_rank_after_nonfinite(me, step_before);
+            }
+            has_prev = false;
+            ov_synced = is_last_step;
+            if (sh.step_dec.stop_chunk) {
+                break;
+            }
+        } else {
+            has_prev = true;
+            prev_slot = cur;
+            prev_step_idx = si;
+            prev_lr = lr_now;
+            prev_step_before = step_before;
         }
     }
 
-    if (sh.async_h2d_ring) {
-        cuda_check(cudaEventRecord(me.ev_chunk_done[w.cur_slot]->ev, s), "ddp rec chunk done");
+    if (!ov_synced) {
+        if (sh.async_h2d_ring) {
+            cuda_check(cudaEventRecord(me.ev_chunk_done[w.cur_slot]->ev, s), "ddp rec chunk done");
+        }
+        cp_async(me.h_ov->data(), me.mb.meta + 1, 4U, cudaMemcpyDeviceToHost, s);
+        cuda_check(cudaStreamSynchronize(s), "v71 bc ddp chunk ov sync");
+        sh.spin_bar->arrive_and_wait();
     }
-    cp_async(me.h_ov->data(), me.mb.meta + 1, 4U, cudaMemcpyDeviceToHost, s);
-    cuda_check(cudaStreamSynchronize(s), "v71 bc ddp chunk ov sync");
-    sh.bar->arrive_and_wait();
 }
 
 void worker_rank_main(DdpShared& sh, std::size_t r_idx, const V71ModelConfig& cfg) {
-    BarrierDropGuard drop_guard(*sh.bar);
+    SpinBarrierDropGuard drop_guard(*sh.spin_bar);
     try {
         sh.ranks[r_idx].init(
             static_cast<int>(r_idx),
@@ -474,22 +487,23 @@ void worker_rank_main(DdpShared& sh, std::size_t r_idx, const V71ModelConfig& cf
             *sh.opt,
             *sh.dev_prof,
             sh.async_h2d_ring,
+            sh.sharded_h2d,
             sh.cand_cap,
-            sh.chunk_decs,
+            sh.rank_chunk_decs,
             sh.act_cap,
             nullptr,
             nullptr
         );
-        sh.bar->arrive_and_wait();
+        sh.spin_bar->arrive_and_wait();
         if (sh.has_failed()) {
             return;
         }
-        sh.bar->arrive_and_wait();
+        sh.spin_bar->arrive_and_wait();
         if (sh.has_failed()) {
             return;
         }
         for (;;) {
-            sh.bar->arrive_and_wait();
+            sh.spin_bar->arrive_and_wait();
             if (sh.has_failed() || sh.work.stop) {
                 break;
             }
@@ -546,6 +560,12 @@ void run_rank0_epochs(DdpShared& sh) {
         }
         sh.h2d_pending = {false, false};
         sh.gpu_pending = {false, false};
+        if (cur_rc > 0 && cur_cm.decisions > 0U) {
+            const bool up0 =
+                prepare_chunk_slot(sh, cur, rs.cursor.chunk_idx, cur_cm, false, sh.async_h2d_ring);
+            sh.h2d_pending[cur] = up0;
+            cuda_check(cudaSetDevice(sh.ranks[0].dev_id), "ddp r0 restore dev after prep0");
+        }
 
         while (cur_rc > 0 && cur_cm.decisions > 0U && !rs.hit_limit) {
             const auto ct0 = Clock::now();
@@ -562,38 +582,34 @@ void run_rank0_epochs(DdpShared& sh) {
                     }
                     sh.h2d_pending[nxt] = false;
                 }
+                if (!sh.sharded_h2d && sh.async_h2d_ring && sh.gpu_pending[nxt]) {
+                    for (const RankState& r : sh.ranks) {
+                        cuda_check(cudaSetDevice(r.dev_id), "ddp wait chunk nxt dev");
+                        cuda_check(
+                            cudaEventSynchronize(r.ev_chunk_done[nxt]->ev),
+                            "ddp wait chunk nxt perm"
+                        );
+                    }
+                }
+                cuda_check(cudaSetDevice(sh.ranks[0].dev_id), "ddp r0 restore dev before pf");
                 const bool wait_gpu = sh.async_h2d_ring && sh.gpu_pending[nxt];
-                pf = std::jthread([&, nxt, wait_gpu] {
-                    run_prefetch_all_ranks(
-                        st.get(),
-                        &sh.h_chunks[nxt]->dst,
-                        sh,
-                        nxt,
-                        wait_gpu,
-                        nxt_out
-                    );
+                const std::size_t nxt_chunk_idx = rs.cursor.chunk_idx + 1U;
+                pf = std::jthread([&, nxt, nxt_chunk_idx, wait_gpu] {
+                    run_prefetch_all_ranks(st.get(), sh, nxt, nxt_chunk_idx, wait_gpu, nxt_out);
                 });
             }
 
-            const std::size_t n_dec = cur_cm.decisions;
-            std::iota(sh.h_perm->data(), sh.h_perm->data() + n_dec, 0U);
-            const std::uint64_t pseed = derive_seed(
-                opt.seed,
-                "bc_v71/perm",
-                static_cast<std::uint64_t>(rs.cursor.chunk_idx)
-            );
-            cli::fast_shuffle_u32(sh.h_perm->data(), n_dec, pseed);
-
             sh.work.stop = false;
             sh.work.cur_slot = cur;
-            sh.work.n_dec = n_dec;
+            sh.work.n_dec = cur_cm.decisions;
             sh.work.cm = cur_cm;
             sh.work.need_upload_cur = !sh.async_h2d_ring || !sh.h2d_pending[cur];
-            build_chunk_step_plan(sh, sh.h_chunks[cur]->dst, n_dec, sh.work.steps);
+            sh.work.steps.swap(sh.prep[cur].steps);
+            sh.prep[cur].ready = false;
             sh.chunk_metrics = ChunkMetrics{};
             sh.chunk_trained_decs = 0U;
 
-            sh.bar->arrive_and_wait();
+            sh.spin_bar->arrive_and_wait();
             if (sh.has_failed()) {
                 return;
             }
@@ -668,6 +684,7 @@ void run_rank0_epochs(DdpShared& sh) {
                 cuda_check(cudaSetDevice(r.dev_id), "ddp epoch h2d sync dev");
                 cuda_check(cudaStreamSynchronize(r.h2d_s), "ddp epoch h2d sync");
             }
+            cuda_check(cudaSetDevice(sh.ranks[0].dev_id), "ddp epoch restore dev");
         }
         if (!rs.hit_limit) {
             rs.cursor.epoch = ep + 1U;
@@ -708,14 +725,24 @@ void run_bc_v71_ddp(
     sh.act_cap = sh.chunk_decs * 16U;
     sh.has_val = has_val;
     sh.async_h2d_ring = prof.is_g4 && (prof.total_vram_bytes >= (std::size_t{32U} << 30U));
+    sh.sharded_h2d = sh.async_h2d_ring && prof.is_h100;
+    sh.rank_chunk_decs = sh.sharded_h2d
+        ? std::min(
+              sh.chunk_decs,
+              (sh.chunk_decs + world - 1U) / world + static_cast<std::size_t>(opt.minibatch)
+          )
+        : sh.chunk_decs;
+    sh.stage_plan = make_v71_ddp_stage_plan(rank0_params);
     sh.ranks.resize(world);
-    sh.bar = std::make_unique<std::barrier<>>(static_cast<std::ptrdiff_t>(world));
+    sh.spin_bar = std::make_unique<SpinBarrier>(static_cast<std::uint32_t>(world));
 
     sh.h_chunks[0] = std::make_unique<V71PinnedChunk>(sh.chunk_decs, sh.act_cap);
     sh.h_chunks[1] = std::make_unique<V71PinnedChunk>(sh.chunk_decs, sh.act_cap);
-    sh.h_perm = std::make_unique<PinnedBuffer<std::uint32_t>>(sh.chunk_decs);
+    sh.h_perm[0] = std::make_unique<PinnedBuffer<std::uint32_t>>(sh.chunk_decs);
+    sh.h_perm[1] = std::make_unique<PinnedBuffer<std::uint32_t>>(sh.chunk_decs);
 
-    sh.coll.init(device_ids);
+    const int nccl_max_ctas = prof.is_h100 ? 2 : 0;
+    sh.coll.init(device_ids, {}, nccl_max_ctas);
     print_ddp_init_json(sh.coll);
 
     std::vector<std::jthread> workers;
@@ -725,7 +752,7 @@ void run_bc_v71_ddp(
     }
 
     {
-        BarrierDropGuard drop_guard(*sh.bar);
+        SpinBarrierDropGuard drop_guard(*sh.spin_bar);
         try {
             sh.ranks[0].init(
                 0,
@@ -734,15 +761,17 @@ void run_bc_v71_ddp(
                 opt,
                 prof,
                 sh.async_h2d_ring,
+                sh.sharded_h2d,
                 sh.cand_cap,
-                sh.chunk_decs,
+                sh.rank_chunk_decs,
                 sh.act_cap,
                 &rank0_params,
                 &rank0_optim
             );
-            sh.bar->arrive_and_wait();
+            sh.spin_bar->arrive_and_wait();
             if (!sh.has_failed()) {
                 sh.train_streams.resize(world);
+                sh.nccl_streams.resize(world);
                 sh.grad_ptrs.resize(world);
                 sh.f32_ptrs.resize(world);
                 sh.bf16_ptrs.resize(world);
@@ -750,6 +779,7 @@ void run_bc_v71_ddp(
                 sh.v_ptrs.resize(world);
                 for (std::size_t r = 0U; r < world; ++r) {
                     sh.train_streams[r] = sh.ranks[r].train_s;
+                    sh.nccl_streams[r] = sh.ranks[r].nccl_s;
                     sh.grad_ptrs[r] = sh.ranks[r].optim->grad_base();
                     sh.f32_ptrs[r] = sh.ranks[r].params->f32_base();
                     sh.bf16_ptrs[r] = sh.ranks[r].params->bf16_base();
@@ -765,14 +795,14 @@ void run_bc_v71_ddp(
                     cuda_check(cudaStreamSynchronize(sh.ranks[r].train_s), "ddp init bcast sync");
                 }
                 cuda_check(cudaSetDevice(device_ids[0]), "ddp r0 restore dev");
-                sh.bar->arrive_and_wait();
+                sh.spin_bar->arrive_and_wait();
             }
             if (!sh.has_failed()) {
                 run_rank0_epochs(sh);
             }
             if (!sh.has_failed()) {
                 sh.work.stop = true;
-                sh.bar->arrive_and_wait();
+                sh.spin_bar->arrive_and_wait();
                 drop_guard.disarm();
             }
         } catch (...) {

@@ -74,7 +74,8 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_grad_norm_sq_kernel(
     const float* __restrict__ grad_f32,
     std::size_t total_numel,
     float* __restrict__ d_norm_sq_out,
-    std::uint32_t* __restrict__ d_nonfinite_out
+    std::uint32_t* __restrict__ d_nonfinite_out,
+    float grad_scale
 ) {
     __shared__ double s_sq[kOptWarps];
     __shared__ std::uint32_t s_bad[kOptWarps];
@@ -116,8 +117,10 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_grad_norm_sq_kernel(
             tot_sq += s_sq[w];
             any_bad |= s_bad[w];
         }
+        const double gs = static_cast<double>(grad_scale);
+        tot_sq *= gs * gs;
         const float tot_f32 = static_cast<float>(tot_sq);
-        if (any_bad != 0U || !isfinite(tot_f32)) {
+        if (any_bad != 0U || !isfinite(grad_scale) || !isfinite(tot_f32)) {
             if (d_nonfinite_out != nullptr) {
                 atomicOr(d_nonfinite_out, 1U);
             }
@@ -153,6 +156,8 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
         }
     }
 
+    const float eff_scale = clip_scale * cfg.grad_scale;
+
     const std::size_t grid = static_cast<std::size_t>(gridDim.x);
     const std::size_t chunk = (cfg.total_numel + grid - 1U) / grid;
     const std::size_t start = static_cast<std::size_t>(blockIdx.x) * chunk;
@@ -176,7 +181,7 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
         double loc_active = 0.0;
         for (std::size_t i = start + tid; i < end; i += bdim) {
             const float lr = resolve_group_lr(cfg, v.lr_group_id, i);
-            const float g = v.grad_f32[i] * clip_scale;
+            const float g = v.grad_f32[i] * eff_scale;
             if (lr > 0.0F && g != 0.0F) {
                 loc_active += 1.0;
                 const float m_new = cfg.beta1 * v.m_f32[i] + one_m_b1 * g;
@@ -217,7 +222,7 @@ __global__ void __launch_bounds__(kOptThreads, 4) v71_cautious_adamw_step_kernel
             continue;
         }
 
-        const float g = v.grad_f32[i] * clip_scale;
+        const float g = v.grad_f32[i] * eff_scale;
         const float m_new = cfg.beta1 * v.m_f32[i] + one_m_b1 * g;
         const float v_new = cfg.beta2 * v.v_f32[i] + one_m_b2 * g * g;
         v.m_f32[i] = m_new;
@@ -336,7 +341,8 @@ void launch_v71_grad_norm_sq(
     std::size_t total_numel,
     float* d_norm_sq_out,
     std::uint32_t* d_nonfinite_out,
-    cudaStream_t s
+    cudaStream_t s,
+    float grad_scale
 ) {
     if (d_norm_sq_out != nullptr) {
         (void)cudaMemsetAsync(d_norm_sq_out, 0, sizeof(float), s);
@@ -354,7 +360,8 @@ void launch_v71_grad_norm_sq(
             total_numel,
             d_norm_sq_out,
             d_nonfinite_out,
-            s
+            s,
+            grad_scale
         )) {
         return;
     }
@@ -367,7 +374,8 @@ void launch_v71_grad_norm_sq(
         grad_f32,
         total_numel,
         d_norm_sq_out,
-        d_nonfinite_out
+        d_nonfinite_out,
+        grad_scale
     );
 }
 

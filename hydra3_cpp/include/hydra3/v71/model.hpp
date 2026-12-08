@@ -264,6 +264,9 @@ struct V71ForwardInputs {
     int batch = 0;
     int total_cands = 0;
     int cand_cap = 0;
+    bool run_value_hl = true;
+    bool run_belief_b12 = true;
+    bool run_belief_b3 = true;
 };
 
 struct V71ForwardOutputs {

@@ -279,9 +279,11 @@ void sweep_splitk(
     constexpr std::int32_t kGridDef[] = {2, 3, 4, 6, 8, 12, 16, 24};
     constexpr std::int32_t kGridG4[] =
         {2, 3, 4, 6, 7, 8, 11, 12, 15, 16, 17, 19, 23, 24, 31, 32, 35, 47, 48};
-    const std::span<const std::int32_t> grid = prof.cublas_use_g4_splitk_grid
-        ? std::span<const std::int32_t>(kGridG4)
-        : std::span<const std::int32_t>(kGridDef);
+    constexpr std::int32_t kGridH100[] = {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 19, 24, 28, 32, 38};
+    const std::span<const std::int32_t> grid = prof.cublas_use_h100_splitk_grid
+        ? std::span<const std::int32_t>(kGridH100)
+        : (prof.cublas_use_g4_splitk_grid ? std::span<const std::int32_t>(kGridG4)
+                                          : std::span<const std::int32_t>(kGridDef));
     const bool is_f32_dw =
         (key.dtype == GemmDtype::FP8_E5M2_E4M3_FP32 || key.dtype == GemmDtype::BF16_OUT_FP32 ||
          key.dtype == GemmDtype::FP32 || key.dtype == GemmDtype::TF32);
@@ -358,6 +360,101 @@ void sweep_splitk(
     }
 }
 
+void sweep_hopper_clusters(
+    const detail::CublasProbeInput& in,
+    cudaEvent_t ev0,
+    cudaEvent_t ev1,
+    const cublasLtMatmulHeuristicResult_t* results,
+    int found,
+    int best_idx,
+    bool reject_streamk,
+    float& best_ms,
+    cublasLtMatmulAlgo_t& best_algo,
+    std::size_t& best_ws
+) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    const DeviceProfile& prof = query_device_profile();
+    if (!prof.cublas_probe_hopper_clusters || best_idx < 0) {
+        return;
+    }
+    // Curated sm_90a cluster shapes (uint16_t REQUIRED by cublasLt.h).
+    constexpr std::uint16_t kClusters[] = {
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x1x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x1x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x2x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x2x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1),
+        static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1),
+    };
+    const int lim = std::min(found, 4);
+    int idx_list[5]{};
+    int n_sweep = 0;
+    for (int i = 0; i < lim; ++i) {
+        idx_list[n_sweep++] = i;
+    }
+    if (best_idx >= lim) {
+        idx_list[n_sweep++] = best_idx;
+    }
+    for (int si = 0; si < n_sweep; ++si) {
+        const auto& base = results[idx_list[si]];
+        if (base.state != CUBLAS_STATUS_SUCCESS ||
+            !detail::cublas_algo_allowed(base.algo, in.allow_inplace) ||
+            (reject_streamk && detail::cublas_algo_is_streamk(base.algo, base.workspaceSize))) {
+            continue;
+        }
+        std::uint16_t orig_cluster = 0U;
+        std::size_t wsz = 0U;
+        (void)cublasLtMatmulAlgoConfigGetAttribute(
+            &base.algo,
+            CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
+            &orig_cluster,
+            sizeof(orig_cluster),
+            &wsz
+        );
+        for (const std::uint16_t cs : kClusters) {
+            if (cs == orig_cluster) {
+                continue;
+            }
+            cublasLtMatmulAlgo_t cand = base.algo;
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (!set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cs) ||
+                cublasLtMatmulAlgoCheck(
+                    in.handle,
+                    in.plan->op_desc,
+                    in.plan->a_layout,
+                    in.plan->b_layout,
+                    in.plan->c_layout,
+                    in.plan->d_layout,
+                    &cand,
+                    &chk
+                ) != CUBLAS_STATUS_SUCCESS ||
+                chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > in.max_ws ||
+                (reject_streamk && detail::cublas_algo_is_streamk(cand, chk.workspaceSize))) {
+                continue;
+            }
+            float ms = 0.0F;
+            if (detail::cublas_time_probe_candidate(in, ev0, ev1, cand, chk.workspaceSize, ms) &&
+                ms < best_ms) {
+                best_ms = ms;
+                best_algo = cand;
+                best_ws = chk.workspaceSize;
+            }
+        }
+    }
+#else
+    (void)in;
+    (void)ev0;
+    (void)ev1;
+    (void)results;
+    (void)found;
+    (void)best_idx;
+    (void)reject_streamk;
+    (void)best_ms;
+    (void)best_algo;
+    (void)best_ws;
+#endif
+}
+
 [[nodiscard]] bool select_candidate(
     const detail::CublasProbeInput& in,
     const cublasLtMatmulHeuristicResult_t* results,
@@ -415,6 +512,18 @@ void sweep_splitk(
     }
     out_algo = results[best_idx].algo;
     out_ws = results[best_idx].workspaceSize;
+    sweep_hopper_clusters(
+        in,
+        ev0.ev,
+        ev1.ev,
+        results,
+        found,
+        best_idx,
+        reject_streamk,
+        best_ms,
+        out_algo,
+        out_ws
+    );
     sweep_splitk(in, ev0.ev, ev1.ev, results, found, best_idx, best_ms, out_algo, out_ws);
     return true;
 }

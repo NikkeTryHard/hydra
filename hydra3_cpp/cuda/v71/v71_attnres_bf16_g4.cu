@@ -548,16 +548,19 @@ __launch_bounds__(128, kWriteCoeff ? 5 : 4) void v71_attnres_pull_postnorm_bwd_b
 
 [[nodiscard]] int select_l2_pin_slices(int rows, int width) noexcept {
     constexpr std::size_t kLargeL2Bytes = std::size_t{96U} * 1024U * 1024U;
+    constexpr int kL2PinH100 = 16;
+    const bool is_hopper = query_cur_is_hopper();
     const std::size_t l2_bytes = query_cur_l2_bytes();
-    if (l2_bytes >= kLargeL2Bytes) {
+    if (!is_hopper && l2_bytes >= kLargeL2Bytes) {
         return kL2Pin;
     }
     const std::size_t slice_bytes = uz(rows) * uz(width) * sizeof(__nv_bfloat16);
     if (slice_bytes == 0U || l2_bytes == 0U) {
         return 1;
     }
+    const int max_pin = is_hopper ? kL2PinH100 : kL2Pin;
     const std::size_t budget = (l2_bytes * 85U) / 100U;
-    return static_cast<int>(std::clamp<std::size_t>(budget / slice_bytes, 1U, uz(kL2Pin)));
+    return static_cast<int>(std::clamp<std::size_t>(budget / slice_bytes, 1U, uz(max_pin)));
 }
 
 }  // namespace

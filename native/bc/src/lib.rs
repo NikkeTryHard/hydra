@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::prelude::*;
 
 use self::augment::{augment_decision_mp_swap, should_swap_seeded};
@@ -36,7 +36,9 @@ use self::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TOKEN_ELEMS};
 use self::mahjax_wire_v71::TOKEN_ELEMS_V71;
 use self::replay::{EncodedGame, replay_mjai_jsonl};
 use self::replay_v71::replay_mjai_jsonl_v71;
-use self::reservoir::{EncodedV71Chunk, ReservoirDecisionMeta, ReservoirV71};
+use self::reservoir::{
+    EncodedV71Chunk, PreparedGameV71, PushGameSlice, ReservoirDecisionMeta, ReservoirV71,
+};
 use self::shanten_v71::shanten_table;
 
 thread_local! {
@@ -1357,25 +1359,49 @@ struct PendingV71Chunk {
     act_cursor: usize,
 }
 
-pub struct H3BcV71Stream {
+struct V71StreamState {
     rx: Receiver<Result<EncodedV71Chunk, String>>,
+    carryover: Option<PendingV71Chunk>,
+}
+
+struct DecodedBatchV71 {
+    start_game_idx: usize,
+    games: Vec<Result<PreparedGameV71, ()>>,
+}
+
+/// Minimum decision count to fan out the `tokens_bf16` host copy across `gather_pool`.
+const V71_NEXT_PAR_COPY_MIN_DECS: usize = 4096;
+
+pub struct H3BcV71Stream {
+    state: Mutex<Option<V71StreamState>>,
+    recycle_tx: Mutex<Option<Sender<EncodedV71Chunk>>>,
+    gather_pool: Arc<rayon::ThreadPool>,
     stop: Arc<AtomicBool>,
-    handle: Mutex<Option<JoinHandle<()>>>,
-    carryover: Mutex<Option<PendingV71Chunk>>,
+    reservoir_handle: Mutex<Option<JoinHandle<()>>>,
+    decoder_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl H3BcV71Stream {
     fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        while self.rx.try_recv().is_ok() {}
-        if let Ok(mut guard) = self.handle.lock()
+        self.stop.store(true, Ordering::Release);
+        // Drop `rx` first so Stage B unblocks immediately if parked inside `tx.send(...)`.
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.recycle_tx.lock() {
+            *guard = None;
+        }
+        // Join Stage B (reservoir) before Stage A (decoder): Stage B exiting drops `batch_rx`,
+        // immediately unblocking Stage A if parked inside `batch_tx.send(...)`.
+        if let Ok(mut guard) = self.reservoir_handle.lock()
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
         }
-        while self.rx.try_recv().is_ok() {}
-        if let Ok(mut co) = self.carryover.lock() {
-            *co = None;
+        if let Ok(mut guard) = self.decoder_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -1384,13 +1410,6 @@ impl Drop for H3BcV71Stream {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-struct PreparedGameV71 {
-    tokens_bf16: Vec<u16>,
-    actions_i8: Vec<i8>,
-    offsets_u32: Vec<u32>,
-    meta: Vec<ReservoirDecisionMeta>,
 }
 
 struct V71DecodeContext {
@@ -1686,25 +1705,98 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
         critic_subsample_kyoku: (o.critic_subsample_kyoku != 0) && !use_val,
     };
 
-    let (tx, rx) = bounded::<Result<EncodedV71Chunk, String>>(2);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
+    let decode_pool = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(format!("v7.1 decode rayon pool init failed: {e}"));
+            return ptr::null_mut();
+        }
+    };
+    let gather_threads = workers.clamp(1, 8);
+    let gather_pool = match rayon::ThreadPoolBuilder::new().num_threads(gather_threads).build() {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            set_last_error(format!("v7.1 gather rayon pool init failed: {e}"));
+            return ptr::null_mut();
+        }
+    };
 
-    let spawn_res = thread::Builder::new()
-        .name("hydra3-v71-producer".to_owned())
+    let (tx, rx) = bounded::<Result<EncodedV71Chunk, String>>(4);
+    let (recycle_tx, recycle_rx) = bounded::<EncodedV71Chunk>(6);
+    let (batch_tx, batch_rx) = bounded::<DecodedBatchV71>(3);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_dec = Arc::clone(&stop);
+    let stop_res = Arc::clone(&stop);
+    let gather_pool_res = Arc::clone(&gather_pool);
+
+    let paths_len = paths.len();
+    let batch_games = (workers * 4).clamp(64, 256);
+
+    // Stage A: dedicated decoder thread driving the `workers`-thread Rayon pool into `bounded(3)`.
+    let dec_spawn = thread::Builder::new()
+        .name("hydra3-v71-decoder".to_owned())
         .spawn(move || {
-            let pool = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("rayon pool init failed: {e}")));
+            let mut cursor = start_game.min(paths.len());
+            while cursor < paths.len() && !stop_dec.load(Ordering::Acquire) {
+                let end = (cursor + batch_games).min(paths.len());
+                let slice = &paths[cursor..end];
+                let games: Vec<Result<PreparedGameV71, ()>> = decode_pool.install(|| {
+                    slice
+                        .par_iter()
+                        .enumerate()
+                        .map(|(off, p)| {
+                            if stop_dec.load(Ordering::Relaxed) {
+                                return Err(());
+                            }
+                            decode_and_prepare_v71_game(p, cursor + off, &decode_ctx)
+                        })
+                        .collect()
+                });
+                if stop_dec.load(Ordering::Acquire) {
                     return;
                 }
-            };
-            let mut cursor = start_game.min(paths.len());
+                if batch_tx
+                    .send(DecodedBatchV71 {
+                        start_game_idx: cursor,
+                        games,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cursor = end;
+            }
+        });
+
+    let decoder_handle = match dec_spawn {
+        Ok(h) => h,
+        Err(e) => {
+            set_last_error(format!("spawn v7.1 decoder failed: {e}"));
+            return ptr::null_mut();
+        }
+    };
+
+    // Stage B: reservoir / chunk-packing thread consuming decoded batches and emitting chunks
+    // into lazily-created recycled buffers (zero steady-state `mmap`/`munmap`).
+    let res_spawn = thread::Builder::new()
+        .name("hydra3-v71-reservoir".to_owned())
+        .spawn(move || {
+            let mut last_cursor = start_game.min(paths_len);
             let mut pending_start_decision = start_decision;
-            let batch_games = (workers * 4).clamp(16, 128);
             let mut games_consumed = 0usize;
             let mut games_skipped = 0usize;
+
+            let acquire_chunk = |r_rx: &Receiver<EncodedV71Chunk>| -> EncodedV71Chunk {
+                if let Ok(mut recycled) = r_rx.try_recv() {
+                    recycled.clear_reuse();
+                    recycled
+                } else {
+                    EncodedV71Chunk::with_capacity(
+                        chunk_decisions,
+                        max_action_rows.min(chunk_decisions * 16).max(16),
+                    )
+                }
+            };
 
             if use_reservoir {
                 let res_seed = if has_shuffle_seed {
@@ -1714,76 +1806,87 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                 };
                 let mut reservoir = ReservoirV71::new(reservoir_cap, res_seed);
 
-                while cursor < paths.len() && !stop_bg.load(Ordering::Relaxed) {
-                    let end = (cursor + batch_games).min(paths.len());
-                    let slice = &paths[cursor..end];
-                    let decoded: Vec<Result<PreparedGameV71, ()>> = pool.install(|| {
-                        slice
-                            .par_iter()
-                            .enumerate()
-                            .map(|(off, p)| decode_and_prepare_v71_game(p, cursor + off, &decode_ctx))
-                            .collect()
-                    });
+                while let Ok(batch) = batch_rx.recv() {
+                    if stop_res.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let batch_len = batch.games.len();
+                    let mut idx = 0usize;
 
-                    for (off_in_batch, res) in decoded.into_iter().enumerate() {
-                        if stop_bg.load(Ordering::Relaxed) {
+                    while idx < batch_len {
+                        if stop_res.load(Ordering::Acquire) {
                             return;
                         }
-                        let game_idx = cursor + off_in_batch;
-                        let game_cursor_after = game_idx + 1;
-                        let Ok(game) = res else {
-                            if pending_start_decision > 0 {
-                                let _ = tx.send(Err(format!(
-                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game failed to decode"
-                                )));
-                                return;
-                            }
-                            games_skipped += 1;
-                            continue;
-                        };
-                        let n_dec = game.meta.len();
-                        let dec_start = if pending_start_decision > 0 {
-                            if pending_start_decision >= n_dec {
-                                let _ = tx.send(Err(format!(
-                                    "cannot resume at game {game_idx} decision {pending_start_decision}: game only has {n_dec} decisions"
-                                )));
-                                return;
-                            }
-                            let s = pending_start_decision;
-                            pending_start_decision = 0;
-                            s
-                        } else {
-                            0
-                        };
+                        // Collect maximal push run up to the exact game boundary where the
+                        // reservoir first reaches capacity (preserves 100% RNG determinism and
+                        // identical `games_consumed`/`games_skipped`/`next_game_cursor`).
+                        let mut push_slices: Vec<PushGameSlice<'_>> = Vec::new();
+                        let mut pending_decs = 0usize;
+                        let mut pop_game_cursor = batch.start_game_idx + idx;
 
-                        for d in dec_start..n_dec {
-                            let m_d = game.meta[d];
-                            let act_off = game.offsets_u32[d] as usize;
-                            let lc = usize::from(m_d.legal_u8);
-                            reservoir.push(
-                                &game.tokens_bf16[d * TOKEN_ELEMS_V71..(d + 1) * TOKEN_ELEMS_V71],
-                                &game.actions_i8
-                                    [act_off * ACTION_WIDTH..(act_off + lc) * ACTION_WIDTH],
-                                m_d,
-                            );
+                        while idx < batch_len {
+                            let game_idx = batch.start_game_idx + idx;
+                            let game_cursor_after = game_idx + 1;
+                            idx += 1;
+
+                            let Ok(game) = &batch.games[idx - 1] else {
+                                if pending_start_decision > 0 {
+                                    let _ = tx.send(Err(format!(
+                                        "cannot resume at game {game_idx} decision {pending_start_decision}: game failed to decode"
+                                    )));
+                                    return;
+                                }
+                                games_skipped += 1;
+                                continue;
+                            };
+                            let n_dec = game.meta.len();
+                            let dec_start = if pending_start_decision > 0 {
+                                if pending_start_decision >= n_dec {
+                                    let _ = tx.send(Err(format!(
+                                        "cannot resume at game {game_idx} decision {pending_start_decision}: game only has {n_dec} decisions"
+                                    )));
+                                    return;
+                                }
+                                let s = pending_start_decision;
+                                pending_start_decision = 0;
+                                s
+                            } else {
+                                0
+                            };
+
+                            push_slices.push(PushGameSlice { game, dec_start });
+                            pending_decs += n_dec - dec_start;
+                            games_consumed += 1;
+                            pop_game_cursor = game_cursor_after;
+
+                            if reservoir.len() + pending_decs >= reservoir.capacity() {
+                                break;
+                            }
                         }
-                        games_consumed += 1;
+
+                        if !push_slices.is_empty() {
+                            reservoir.push_batch(&push_slices, Some(&gather_pool_res));
+                        }
 
                         while reservoir.len() >= reservoir.capacity() {
-                            if stop_bg.load(Ordering::Relaxed) {
+                            if stop_res.load(Ordering::Acquire) {
                                 return;
                             }
-                            match reservoir.pop_chunk(
+                            let mut chunk = acquire_chunk(&recycle_rx);
+                            match reservoir.pop_chunk_into(
+                                &mut chunk,
                                 chunk_decisions,
                                 max_action_rows,
                                 games_consumed,
                                 games_skipped,
-                                game_cursor_after,
+                                pop_game_cursor,
+                                Some(&gather_pool_res),
                             ) {
-                                Ok(chunk) => {
+                                Ok(()) => {
                                     games_consumed = 0;
                                     games_skipped = 0;
-                                    if tx.send(Ok(chunk)).is_err() {
+                                    if stop_res.load(Ordering::Acquire) || tx.send(Ok(chunk)).is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -1794,22 +1897,25 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                             }
                         }
                     }
-                    cursor = end;
+                    last_cursor = batch.start_game_idx + batch_len;
                 }
 
                 // Drain all remaining buffered decisions at EOF in shuffled chunks.
-                while !reservoir.is_empty() && !stop_bg.load(Ordering::Relaxed) {
-                    match reservoir.pop_chunk(
+                while !reservoir.is_empty() && !stop_res.load(Ordering::Acquire) {
+                    let mut chunk = acquire_chunk(&recycle_rx);
+                    match reservoir.pop_chunk_into(
+                        &mut chunk,
                         chunk_decisions,
                         max_action_rows,
                         games_consumed,
                         games_skipped,
-                        cursor,
+                        last_cursor,
+                        Some(&gather_pool_res),
                     ) {
-                        Ok(chunk) => {
+                        Ok(()) => {
                             games_consumed = 0;
                             games_skipped = 0;
-                            if tx.send(Ok(chunk)).is_err() {
+                            if stop_res.load(Ordering::Acquire) || tx.send(Ok(chunk)).is_err() {
                                 return;
                             }
                         }
@@ -1821,10 +1927,7 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                 }
             } else {
                 // Deterministic sequential mode (validation or reservoir_decisions == 0).
-                let mut cur_chunk = EncodedV71Chunk::with_capacity(
-                    chunk_decisions,
-                    max_action_rows.min(chunk_decisions * 16).max(16),
-                );
+                let mut cur_chunk = acquire_chunk(&recycle_rx);
                 let flush_seq = |chunk: &mut EncodedV71Chunk,
                                  games_consumed: &mut usize,
                                  games_skipped: &mut usize,
@@ -1834,13 +1937,10 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                     if chunk.is_empty() {
                         return true;
                     }
-                    let mut out = std::mem::replace(
-                        chunk,
-                        EncodedV71Chunk::with_capacity(
-                            chunk_decisions,
-                            max_action_rows.min(chunk_decisions * 16).max(16),
-                        ),
-                    );
+                    if stop_res.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    let mut out = std::mem::replace(chunk, acquire_chunk(&recycle_rx));
                     out.games_consumed = *games_consumed;
                     out.games_skipped = *games_skipped;
                     out.next_game_cursor = next_cur;
@@ -1850,22 +1950,16 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                     tx.send(Ok(out)).is_ok()
                 };
 
-                while cursor < paths.len() && !stop_bg.load(Ordering::Relaxed) {
-                    let end = (cursor + batch_games).min(paths.len());
-                    let slice = &paths[cursor..end];
-                    let decoded: Vec<Result<PreparedGameV71, ()>> = pool.install(|| {
-                        slice
-                            .par_iter()
-                            .enumerate()
-                            .map(|(off, p)| decode_and_prepare_v71_game(p, cursor + off, &decode_ctx))
-                            .collect()
-                    });
-
-                    for (off_in_batch, res) in decoded.into_iter().enumerate() {
-                        if stop_bg.load(Ordering::Relaxed) {
+                while let Ok(batch) = batch_rx.recv() {
+                    if stop_res.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let batch_len = batch.games.len();
+                    for (off_in_batch, res) in batch.games.into_iter().enumerate() {
+                        if stop_res.load(Ordering::Acquire) {
                             return;
                         }
-                        let game_idx = cursor + off_in_batch;
+                        let game_idx = batch.start_game_idx + off_in_batch;
                         let game_cursor_after = game_idx + 1;
                         let Ok(game) = res else {
                             if pending_start_decision > 0 {
@@ -1893,7 +1987,7 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                         };
 
                         while dec_off < n_dec {
-                            if stop_bg.load(Ordering::Relaxed) {
+                            if stop_res.load(Ordering::Acquire) {
                                 return;
                             }
                             let m_d = game.meta[dec_off];
@@ -1950,31 +2044,116 @@ pub unsafe extern "C" fn h3_bc_v71_stream_open(
                             }
                         }
                     }
-                    cursor = end;
+                    last_cursor = batch.start_game_idx + batch_len;
                 }
 
-                if !stop_bg.load(Ordering::Relaxed) {
+                if !stop_res.load(Ordering::Acquire) {
                     let _ = flush_seq(
                         &mut cur_chunk,
                         &mut games_consumed,
                         &mut games_skipped,
-                        cursor,
+                        last_cursor,
                         0,
                     );
                 }
             }
         });
 
-    match spawn_res {
-        Ok(handle) => Box::into_raw(Box::new(H3BcV71Stream {
-            rx,
+    match res_spawn {
+        Ok(reservoir_handle) => Box::into_raw(Box::new(H3BcV71Stream {
+            state: Mutex::new(Some(V71StreamState {
+                rx,
+                carryover: None,
+            })),
+            recycle_tx: Mutex::new(Some(recycle_tx)),
+            gather_pool,
             stop,
-            handle: Mutex::new(Some(handle)),
-            carryover: Mutex::new(None),
+            reservoir_handle: Mutex::new(Some(reservoir_handle)),
+            decoder_handle: Mutex::new(Some(decoder_handle)),
         })),
         Err(e) => {
-            set_last_error(format!("spawn v7.1 producer failed: {e}"));
+            // Stage B failed to spawn: cancel and join Stage A cleanly with zero thread leak.
+            stop.store(true, Ordering::Release);
+            let _ = decoder_handle.join();
+            set_last_error(format!("spawn v7.1 reservoir failed: {e}"));
             ptr::null_mut()
+        }
+    }
+}
+
+/// Copies offsets and per-decision metadata fields of a v7.1 chunk slice `[d0..d0 + take_dec)`
+/// into caller-owned staging pointers (tokens and actions are copied separately).
+///
+/// # Safety
+/// All required metadata pointers in `d` must be non-null and writable for `take_dec`, optional
+/// pointers must be either null or writable for their counts, and none may overlap with `c`.
+unsafe fn copy_v71_metadata_fields(
+    c: &EncodedV71Chunk,
+    d: &H3BcV71ChunkDst,
+    d0: usize,
+    a0: usize,
+    take_dec: usize,
+) {
+    // SAFETY: Caller verified all pointer validity, non-overlap, and capacity bounds.
+    unsafe {
+        if a0 == 0 {
+            ptr::copy_nonoverlapping(c.offsets_u32.as_ptr().add(d0), d.offsets_u32, take_dec);
+        } else {
+            let base_off = a0 as u32;
+            let dst_off = std::slice::from_raw_parts_mut(d.offsets_u32, take_dec);
+            for (dst_slot, &src_off) in dst_off.iter_mut().zip(&c.offsets_u32[d0..d0 + take_dec]) {
+                *dst_slot = src_off - base_off;
+            }
+        }
+        ptr::copy_nonoverlapping(c.legal_u8.as_ptr().add(d0), d.legal_u8, take_dec);
+        ptr::copy_nonoverlapping(c.chosen_u8.as_ptr().add(d0), d.chosen_u8, take_dec);
+
+        if !d.soft_target4_f32.is_null() {
+            ptr::copy_nonoverlapping(
+                c.soft_target4_f32.as_ptr().add(d0 * 4),
+                d.soft_target4_f32,
+                take_dec * 4,
+            );
+        }
+        if !d.final_rank_u8.is_null() {
+            ptr::copy_nonoverlapping(c.final_rank_u8.as_ptr().add(d0), d.final_rank_u8, take_dec);
+        }
+        if !d.actor_weight_f32.is_null() {
+            ptr::copy_nonoverlapping(
+                c.actor_weight_f32.as_ptr().add(d0),
+                d.actor_weight_f32,
+                take_dec,
+            );
+        }
+        if !d.forced_u8.is_null() {
+            ptr::copy_nonoverlapping(c.forced_u8.as_ptr().add(d0), d.forced_u8, take_dec);
+        }
+        if !d.b1_owner_u8.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b1_owner_u8.as_ptr().add(d0 * TILE_FACES),
+                d.b1_owner_u8,
+                take_dec * TILE_FACES,
+            );
+        }
+        if !d.b2a_tenpai_u8.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b2a_tenpai_u8.as_ptr().add(d0 * 3),
+                d.b2a_tenpai_u8,
+                take_dec * 3,
+            );
+        }
+        if !d.b2b_waits_u64.is_null() {
+            ptr::copy_nonoverlapping(
+                c.b2b_waits_u64.as_ptr().add(d0 * 3),
+                d.b2b_waits_u64,
+                take_dec * 3,
+            );
+        }
+        if !d.b3_delta_f32.is_null() {
+            ptr::copy_nonoverlapping(c.b3_delta_f32.as_ptr().add(d0), d.b3_delta_f32, take_dec);
+        }
+        if !d.b3_outcome_u8.is_null() {
+            ptr::copy_nonoverlapping(c.b3_outcome_u8.as_ptr().add(d0), d.b3_outcome_u8, take_dec);
         }
     }
 }
@@ -2039,16 +2218,19 @@ pub unsafe extern "C" fn h3_bc_v71_stream_next(
     }
     let cap_act_rows = d.actions_cap_i8 / ACTION_WIDTH;
 
-    let mut co_guard = match s.carryover.lock() {
+    let mut state_guard = match s.state.lock() {
         Ok(g) => g,
         Err(_) => {
-            set_last_error("v7.1 stream carryover mutex poisoned".to_owned());
+            set_last_error("v7.1 stream state mutex poisoned".to_owned());
             return -1;
         }
     };
+    let Some(inner) = state_guard.as_mut() else {
+        return 0;
+    };
 
-    if co_guard.is_none() {
-        let Ok(chunk_res) = s.rx.recv() else {
+    if inner.carryover.is_none() {
+        let Ok(chunk_res) = inner.rx.recv() else {
             return 0;
         };
         let chunk = match chunk_res {
@@ -2058,14 +2240,14 @@ pub unsafe extern "C" fn h3_bc_v71_stream_next(
                 return -1;
             }
         };
-        *co_guard = Some(PendingV71Chunk {
+        inner.carryover = Some(PendingV71Chunk {
             chunk,
             dec_cursor: 0,
             act_cursor: 0,
         });
     }
 
-    let Some(pending) = co_guard.as_mut() else {
+    let Some(pending) = inner.carryover.as_mut() else {
         return 0;
     };
 
@@ -2103,78 +2285,57 @@ pub unsafe extern "C" fn h3_bc_v71_stream_next(
     }
 
     let c = &pending.chunk;
-    // SAFETY: Non-null pointers verified above and element counts strictly <= declared capacities.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            c.tokens_bf16.as_ptr().add(d0 * TOKEN_ELEMS_V71),
-            d.tokens_bf16,
-            take_dec * TOKEN_ELEMS_V71,
-        );
-        if take_act > 0 {
-            ptr::copy_nonoverlapping(
-                c.actions_i8.as_ptr().add(a0 * ACTION_WIDTH),
-                d.actions_i8,
-                take_act * ACTION_WIDTH,
-            );
-        }
-        if a0 == 0 {
-            ptr::copy_nonoverlapping(c.offsets_u32.as_ptr().add(d0), d.offsets_u32, take_dec);
+    let tok_elems = take_dec * TOKEN_ELEMS_V71;
+    let act_elems = take_act * ACTION_WIDTH;
+    if take_dec >= V71_NEXT_PAR_COPY_MIN_DECS && s.gather_pool.current_num_threads() > 1 {
+        let src_tok = &c.tokens_bf16[d0 * TOKEN_ELEMS_V71..d0 * TOKEN_ELEMS_V71 + tok_elems];
+        // SAFETY: `d.tokens_bf16` is verified non-null, writable for `tok_elems` u16s, and
+        // non-overlapping with `c.tokens_bf16`.
+        let dst_tok = unsafe { std::slice::from_raw_parts_mut(d.tokens_bf16, tok_elems) };
+        let act_pair = if act_elems > 0 {
+            let src_act = &c.actions_i8[a0 * ACTION_WIDTH..a0 * ACTION_WIDTH + act_elems];
+            // SAFETY: `d.actions_i8` is verified non-null, writable for `act_elems` i8s, and
+            // non-overlapping with `c.actions_i8`.
+            let dst_act = unsafe { std::slice::from_raw_parts_mut(d.actions_i8, act_elems) };
+            Some((dst_act, src_act))
         } else {
-            let base_off = a0 as u32;
-            let dst_off = std::slice::from_raw_parts_mut(d.offsets_u32, take_dec);
-            for (dst_slot, &src_off) in dst_off.iter_mut().zip(&c.offsets_u32[d0..d0 + take_dec]) {
-                *dst_slot = src_off - base_off;
+            None
+        };
+        let groups = s.gather_pool.current_num_threads().min(8);
+        let chunk_elems = tok_elems.div_ceil(groups);
+        s.gather_pool.scope(|scope| {
+            for (dst_part, src_part) in dst_tok.chunks_mut(chunk_elems).zip(src_tok.chunks(chunk_elems))
+            {
+                scope.spawn(move |_| {
+                    dst_part.copy_from_slice(src_part);
+                });
             }
+            if let Some((dst_act, src_act)) = act_pair {
+                scope.spawn(move |_| {
+                    dst_act.copy_from_slice(src_act);
+                });
+            }
+        });
+        // SAFETY: Required and non-null optional destination pointers are verified above.
+        unsafe {
+            copy_v71_metadata_fields(c, d, d0, a0, take_dec);
         }
-        ptr::copy_nonoverlapping(c.legal_u8.as_ptr().add(d0), d.legal_u8, take_dec);
-        ptr::copy_nonoverlapping(c.chosen_u8.as_ptr().add(d0), d.chosen_u8, take_dec);
-
-        if !d.soft_target4_f32.is_null() {
+    } else {
+        // SAFETY: Non-null pointers verified above and element counts strictly <= declared capacities.
+        unsafe {
             ptr::copy_nonoverlapping(
-                c.soft_target4_f32.as_ptr().add(d0 * 4),
-                d.soft_target4_f32,
-                take_dec * 4,
+                c.tokens_bf16.as_ptr().add(d0 * TOKEN_ELEMS_V71),
+                d.tokens_bf16,
+                tok_elems,
             );
-        }
-        if !d.final_rank_u8.is_null() {
-            ptr::copy_nonoverlapping(c.final_rank_u8.as_ptr().add(d0), d.final_rank_u8, take_dec);
-        }
-        if !d.actor_weight_f32.is_null() {
-            ptr::copy_nonoverlapping(
-                c.actor_weight_f32.as_ptr().add(d0),
-                d.actor_weight_f32,
-                take_dec,
-            );
-        }
-        if !d.forced_u8.is_null() {
-            ptr::copy_nonoverlapping(c.forced_u8.as_ptr().add(d0), d.forced_u8, take_dec);
-        }
-        if !d.b1_owner_u8.is_null() {
-            ptr::copy_nonoverlapping(
-                c.b1_owner_u8.as_ptr().add(d0 * TILE_FACES),
-                d.b1_owner_u8,
-                take_dec * TILE_FACES,
-            );
-        }
-        if !d.b2a_tenpai_u8.is_null() {
-            ptr::copy_nonoverlapping(
-                c.b2a_tenpai_u8.as_ptr().add(d0 * 3),
-                d.b2a_tenpai_u8,
-                take_dec * 3,
-            );
-        }
-        if !d.b2b_waits_u64.is_null() {
-            ptr::copy_nonoverlapping(
-                c.b2b_waits_u64.as_ptr().add(d0 * 3),
-                d.b2b_waits_u64,
-                take_dec * 3,
-            );
-        }
-        if !d.b3_delta_f32.is_null() {
-            ptr::copy_nonoverlapping(c.b3_delta_f32.as_ptr().add(d0), d.b3_delta_f32, take_dec);
-        }
-        if !d.b3_outcome_u8.is_null() {
-            ptr::copy_nonoverlapping(c.b3_outcome_u8.as_ptr().add(d0), d.b3_outcome_u8, take_dec);
+            if act_elems > 0 {
+                ptr::copy_nonoverlapping(
+                    c.actions_i8.as_ptr().add(a0 * ACTION_WIDTH),
+                    d.actions_i8,
+                    act_elems,
+                );
+            }
+            copy_v71_metadata_fields(c, d, d0, a0, take_dec);
         }
     }
 
@@ -2191,8 +2352,13 @@ pub unsafe extern "C" fn h3_bc_v71_stream_next(
     } else {
         (0, 0, pending.chunk.next_game_cursor, pending.chunk.next_decision_offset)
     };
-    if finished {
-        *co_guard = None;
+    if finished && let Some(mut done) = inner.carryover.take() {
+        done.chunk.clear_reuse();
+        if let Ok(rtx_guard) = s.recycle_tx.lock()
+            && let Some(rtx) = rtx_guard.as_ref()
+        {
+            let _ = rtx.try_send(done.chunk);
+        }
     }
 
     // SAFETY: Caller passed a valid writable pointer to `H3BcChunkMeta`.
@@ -2219,7 +2385,7 @@ pub unsafe extern "C" fn h3_bc_v71_stream_cancel(stream: *mut H3BcV71Stream) {
     if !stream.is_null() {
         // SAFETY: Valid `H3BcV71Stream` pointer.
         unsafe {
-            (*stream).stop.store(true, Ordering::Relaxed);
+            (*stream).stop.store(true, Ordering::Release);
         }
     }
 }
@@ -3671,6 +3837,355 @@ mod tests {
 
         // SAFETY: `manifest` was allocated by `h3_bc_index_corpus_filtered`.
         unsafe { h3_bc_manifest_free(manifest) };
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c_abi_v71_stream_parallel_pipeline_recycle_and_worker_count_determinism() {
+        // Exercises the full Tier-1 loader end-to-end across > 5 chunks of 4096 decisions:
+        // - Stage A decoupled decoder -> bounded(3) -> Stage B reservoir thread -> bounded(4),
+        // - Parallel `push_batch` & `pop_chunk_into` (>= 2048 decisions),
+        // - Parallel `tokens_bf16` copy in `h3_bc_v71_stream_next` (>= 4096 decisions),
+        // - Lazy chunk recycling (zero realloc/munmap after chunk 5),
+        // - Bit-for-bit determinism between `num_workers = 1` and `num_workers = 4`,
+        //   plus `start_decision > 0` mid-game resume and early cancel shutdown.
+        let build_synth_game = |game_seed: usize, kyokus: usize| -> String {
+            let mut s = String::with_capacity(kyokus * 900);
+            for k_i in 0..kyokus {
+                let kyoku_num = (k_i % 4) + 1;
+                let bakaze = if k_i < 4 { "E" } else { "S" };
+                let oya = k_i % 4;
+                let base_sc = 25_000i32 + ((game_seed % 7) as i32) * 100 - (k_i as i32) * 100;
+                let s0 = base_sc;
+                let s1 = 50_000 - base_sc;
+                s.push_str(&format!(
+                    concat!(
+                        r#"{{"type":"start_kyoku","bakaze":"{bakaze}","kyoku":{kyoku_num},"honba":0,"kyoutaku":0,"oya":{oya},"scores":[{s0},{s1},25000,25000],"dora_marker":"1m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","P","P","P","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","5p","6p","7p","8p","9p","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}}"#,
+                        "\n"
+                    ),
+                    bakaze = bakaze,
+                    kyoku_num = kyoku_num,
+                    oya = oya,
+                    s0 = s0,
+                    s1 = s1,
+                ));
+                s.push_str(concat!(
+                    r#"{"type":"tsumo","actor":0,"pai":"1m"}"#, "\n",
+                    r#"{"type":"reach","actor":0}"#, "\n",
+                    r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}"#, "\n",
+                    r#"{"type":"reach_accepted","actor":0}"#, "\n",
+                    r#"{"type":"pon","actor":1,"target":0,"pai":"1m","consumed":["1m","1m"]}"#, "\n",
+                    r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#, "\n",
+                    r#"{"type":"tsumo","actor":2,"pai":"W"}"#, "\n",
+                    r#"{"type":"dahai","actor":2,"pai":"W","tsumogiri":true}"#, "\n",
+                    r#"{"type":"tsumo","actor":3,"pai":"C"}"#, "\n",
+                    r#"{"type":"dahai","actor":3,"pai":"C","tsumogiri":true}"#, "\n",
+                    r#"{"type":"tsumo","actor":0,"pai":"9p"}"#, "\n",
+                    r#"{"type":"dahai","actor":0,"pai":"9p","tsumogiri":true}"#, "\n",
+                    r#"{"type":"tsumo","actor":1,"pai":"8p"}"#, "\n",
+                    r#"{"type":"ankan","actor":1,"consumed":["P","P","P","P"]}"#, "\n",
+                    r#"{"type":"dora","dora_marker":"9s"}"#, "\n",
+                    r#"{"type":"tsumo","actor":1,"pai":"E"}"#, "\n",
+                    r#"{"type":"dahai","actor":1,"pai":"E","tsumogiri":true}"#, "\n",
+                    r#"{"type":"hora","actor":0,"target":1,"pai":"E","deltas":[4000,-4000,0,0]}"#, "\n",
+                    r#"{"type":"end_kyoku"}"#, "\n",
+                ));
+            }
+            s.push_str("{\"type\":\"end_game\"}\n");
+            s
+        };
+
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_v71_parallel_pipeline_unit");
+        let _ = fs::remove_dir_all(&base);
+        let tr_dir = base.join("tenhou-houou-2025");
+        let va_dir = base.join("tenhou-houou-2026");
+        fs::create_dir_all(&tr_dir).unwrap();
+        fs::create_dir_all(&va_dir).unwrap();
+
+        // 160 games * 16 kyokus (~160 decisions/game) ≈ 25,600 decisions -> >= 6 chunks of 4,096!
+        const NUM_GAMES: usize = 160;
+        let templates: Vec<String> = (0..7).map(|t| build_synth_game(t, 16)).collect();
+        for g in 0..NUM_GAMES {
+            fs::write(
+                tr_dir.join(format!("2025010100gm-00a9-0000-{g:08x}.mjai.json")),
+                &templates[g % templates.len()],
+            )
+            .unwrap();
+        }
+        // Include one corrupt file to exercise `games_skipped` accounting across Stage A/B.
+        fs::write(tr_dir.join("2025010100gm-00a9-0000-ffffffff.mjai.json"), b"{bad json\n")
+            .unwrap();
+        fs::write(va_dir.join("2026010100gm-00a9-0000-00000001.mjai.json"), &templates[0])
+            .unwrap();
+
+        let root_c = CString::new(base.to_str().unwrap()).unwrap();
+        let allow_c = CString::new("tenhou-houou-2025").unwrap();
+        let val_c = CString::new("tenhou-houou-2026").unwrap();
+        let mut summary = H3BcManifestSummary {
+            train_count: 0,
+            val_count: 0,
+            total_files: 0,
+            skipped_non_mjai: 0,
+            dupes_dropped: 0,
+        };
+        // SAFETY: Valid CString and summary pointers for manifest creation.
+        let manifest = unsafe {
+            h3_bc_index_corpus_filtered(
+                root_c.as_ptr(),
+                42,
+                0,
+                ptr::null(),
+                allow_c.as_ptr(),
+                val_c.as_ptr(),
+                1,
+                &mut summary,
+            )
+        };
+        assert!(!manifest.is_null(), "manifest build failed");
+        assert_eq!(summary.train_count, NUM_GAMES + 1);
+
+        #[derive(PartialEq, Debug)]
+        struct StreamDigest {
+            chunk_metas: Vec<(usize, usize, usize, usize, usize, usize)>,
+            tok_hash: u64,
+            act_hash: u64,
+            off_hash: u64,
+            leg_hash: u64,
+            ch_hash: u64,
+            st4_bits_hash: u64,
+            b1_hash: u64,
+            b2_hash: u64,
+            b3_hash: u64,
+            total_decisions: usize,
+        }
+
+        let fnv1a_bytes = |mut h: u64, bytes: &[u8]| -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            h
+        };
+        let mix_u16s = |mut h: u64, vals: &[u16]| -> u64 {
+            let (quads, tail) = vals.as_chunks::<4>();
+            for &[a, b, c, d] in quads {
+                let w = u64::from(a)
+                    | (u64::from(b) << 16)
+                    | (u64::from(c) << 32)
+                    | (u64::from(d) << 48);
+                h ^= w;
+                h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+            }
+            for &v in tail {
+                h ^= u64::from(v);
+                h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(13);
+            }
+            h
+        };
+
+        let drain_digest = |opts: H3BcV71StreamOpts| -> StreamDigest {
+            const CAP_DEC: usize = 4096;
+            const CAP_ACT: usize = CAP_DEC * 16;
+            // SAFETY: Valid manifest and opts pointers.
+            let st = unsafe { h3_bc_v71_stream_open(manifest, &opts) };
+            // SAFETY: `h3_bc_last_error` returns a valid NUL-terminated thread-local C string.
+            assert!(!st.is_null(), "open failed: {:?}", unsafe {
+                CStr::from_ptr(h3_bc_last_error())
+            });
+
+            let mut toks_buf = vec![0u16; CAP_DEC * TOKEN_ELEMS_V71];
+            let mut acts_buf = vec![0i8; CAP_ACT * ACTION_WIDTH];
+            let mut offs_buf = vec![0u32; CAP_DEC];
+            let mut leg_buf = vec![0u8; CAP_DEC];
+            let mut ch_buf = vec![0u8; CAP_DEC];
+            let mut st4_buf = vec![0.0f32; CAP_DEC * 4];
+            let mut fr_buf = vec![0u8; CAP_DEC];
+            let mut aw_buf = vec![0.0f32; CAP_DEC];
+            let mut frc_buf = vec![0u8; CAP_DEC];
+            let mut b1_buf = vec![0u8; CAP_DEC * TILE_FACES];
+            let mut b2a_buf = vec![0u8; CAP_DEC * 3];
+            let mut b2b_buf = vec![0u64; CAP_DEC * 3];
+            let mut b3d_buf = vec![0.0f32; CAP_DEC];
+            let mut b3o_buf = vec![0u8; CAP_DEC];
+
+            let dst = H3BcV71ChunkDst {
+                tokens_bf16: toks_buf.as_mut_ptr(),
+                tokens_cap_u16: toks_buf.len(),
+                actions_i8: acts_buf.as_mut_ptr(),
+                actions_cap_i8: acts_buf.len(),
+                offsets_u32: offs_buf.as_mut_ptr(),
+                offsets_cap: offs_buf.len(),
+                legal_u8: leg_buf.as_mut_ptr(),
+                legal_cap: leg_buf.len(),
+                chosen_u8: ch_buf.as_mut_ptr(),
+                chosen_cap: ch_buf.len(),
+                soft_target4_f32: st4_buf.as_mut_ptr(),
+                soft_target4_cap: st4_buf.len(),
+                final_rank_u8: fr_buf.as_mut_ptr(),
+                final_rank_cap: fr_buf.len(),
+                actor_weight_f32: aw_buf.as_mut_ptr(),
+                actor_weight_cap: aw_buf.len(),
+                forced_u8: frc_buf.as_mut_ptr(),
+                forced_cap: frc_buf.len(),
+                b1_owner_u8: b1_buf.as_mut_ptr(),
+                b1_owner_cap: b1_buf.len(),
+                b2a_tenpai_u8: b2a_buf.as_mut_ptr(),
+                b2a_tenpai_cap: b2a_buf.len(),
+                b2b_waits_u64: b2b_buf.as_mut_ptr(),
+                b2b_waits_cap: b2b_buf.len(),
+                b3_delta_f32: b3d_buf.as_mut_ptr(),
+                b3_delta_cap: b3d_buf.len(),
+                b3_outcome_u8: b3o_buf.as_mut_ptr(),
+                b3_outcome_cap: b3o_buf.len(),
+            };
+
+            const FNV_INIT: u64 = 0xCBF2_9CE4_8422_2325;
+            let mut chunk_metas = Vec::new();
+            let mut tok_hash = FNV_INIT;
+            let mut act_hash = FNV_INIT;
+            let mut off_hash = FNV_INIT;
+            let mut leg_hash = FNV_INIT;
+            let mut ch_hash = FNV_INIT;
+            let mut st4_bits_hash = FNV_INIT;
+            let mut b1_hash = FNV_INIT;
+            let mut b2_hash = FNV_INIT;
+            let mut b3_hash = FNV_INIT;
+            let mut total_decisions = 0usize;
+
+            loop {
+                let mut meta = H3BcChunkMeta {
+                    decisions: 0,
+                    action_rows: 0,
+                    games_completed: 0,
+                    games_skipped: 0,
+                    next_game_cursor: 0,
+                    next_decision_offset: 0,
+                    max_readout_tokens: 0,
+                };
+                // SAFETY: Valid live stream, destination buffers, and meta pointer.
+                let rc = unsafe { h3_bc_v71_stream_next(st, &dst, &mut meta) };
+                if rc == 0 {
+                    break;
+                }
+                assert_eq!(rc, 1, "stream_next failed");
+                let n = meta.decisions;
+                let a = meta.action_rows;
+                total_decisions += n;
+                chunk_metas.push((
+                    n,
+                    a,
+                    meta.games_completed,
+                    meta.games_skipped,
+                    meta.next_game_cursor,
+                    meta.next_decision_offset,
+                ));
+                tok_hash = mix_u16s(tok_hash, &toks_buf[..n * TOKEN_ELEMS_V71]);
+                for &v in &acts_buf[..a * ACTION_WIDTH] {
+                    act_hash = fnv1a_bytes(act_hash, &[v as u8]);
+                }
+                for &v in &offs_buf[..n] {
+                    off_hash = fnv1a_bytes(off_hash, &v.to_le_bytes());
+                }
+                leg_hash = fnv1a_bytes(leg_hash, &leg_buf[..n]);
+                ch_hash = fnv1a_bytes(ch_hash, &ch_buf[..n]);
+                for &v in &st4_buf[..n * 4] {
+                    st4_bits_hash = fnv1a_bytes(st4_bits_hash, &v.to_bits().to_le_bytes());
+                }
+                st4_bits_hash = fnv1a_bytes(st4_bits_hash, &fr_buf[..n]);
+                for &v in &aw_buf[..n] {
+                    st4_bits_hash = fnv1a_bytes(st4_bits_hash, &v.to_bits().to_le_bytes());
+                }
+                st4_bits_hash = fnv1a_bytes(st4_bits_hash, &frc_buf[..n]);
+                b1_hash = fnv1a_bytes(b1_hash, &b1_buf[..n * TILE_FACES]);
+                b2_hash = fnv1a_bytes(b2_hash, &b2a_buf[..n * 3]);
+                for &v in &b2b_buf[..n * 3] {
+                    b2_hash = fnv1a_bytes(b2_hash, &v.to_le_bytes());
+                }
+                for &v in &b3d_buf[..n] {
+                    b3_hash = fnv1a_bytes(b3_hash, &v.to_bits().to_le_bytes());
+                }
+                b3_hash = fnv1a_bytes(b3_hash, &b3o_buf[..n]);
+            }
+
+            // SAFETY: `st` was created by `h3_bc_v71_stream_open`.
+            unsafe { h3_bc_v71_stream_close(st) };
+
+            StreamDigest {
+                chunk_metas,
+                tok_hash,
+                act_hash,
+                off_hash,
+                leg_hash,
+                ch_hash,
+                st4_bits_hash,
+                b1_hash,
+                b2_hash,
+                b3_hash,
+                total_decisions,
+            }
+        };
+
+        let opts_w1 = H3BcV71StreamOpts {
+            use_val: 0,
+            chunk_decisions: 4096,
+            max_action_rows: 4096 * 16,
+            num_workers: 1,
+            start_game: 0,
+            start_decision: 0,
+            has_shuffle_seed: 1,
+            shuffle_seed: 42,
+            reservoir_decisions: 6000,
+            augment_mode: 2,
+            grp_lambda_mc: 0.2,
+            assets_dir_or_null: ptr::null(),
+            grp_weights_path_or_null: ptr::null(),
+            player_weights_path_or_null: ptr::null(),
+            actor_weight_min: 0.5,
+            actor_weight_max: 2.0,
+            critic_subsample_kyoku: 1,
+        };
+        let mut opts_w4 = opts_w1;
+        opts_w4.num_workers = 4;
+
+        let d_w1 = drain_digest(opts_w1);
+        let d_w4 = drain_digest(opts_w4);
+
+        assert!(
+            d_w4.chunk_metas.len() >= 6,
+            "expected >= 6 chunks to exercise chunk recycling, got {}",
+            d_w4.chunk_metas.len()
+        );
+        assert_eq!(d_w1, d_w4, "num_workers=4 parallel pipeline must match num_workers=1 bit-for-bit");
+        let total_games_completed: usize = d_w4.chunk_metas.iter().map(|m| m.2).sum();
+        let total_games_skipped: usize = d_w4.chunk_metas.iter().map(|m| m.3).sum();
+        assert_eq!(total_games_completed, NUM_GAMES);
+        assert_eq!(total_games_skipped, 1);
+
+        // Mid-game resume (`start_decision = 5`) must also match bit-for-bit across worker counts.
+        let mut opts_resume_w1 = opts_w1;
+        opts_resume_w1.start_game = 1;
+        opts_resume_w1.start_decision = 5;
+        let mut opts_resume_w4 = opts_resume_w1;
+        opts_resume_w4.num_workers = 4;
+        assert_eq!(
+            drain_digest(opts_resume_w1),
+            drain_digest(opts_resume_w4),
+            "mid-game resume must stay bit-for-bit deterministic across worker counts"
+        );
+
+        // Early cancel + close while Stage A and Stage B are actively running (must never deadlock).
+        // SAFETY: Valid manifest and opts pointers.
+        unsafe {
+            let st_early = h3_bc_v71_stream_open(manifest, &opts_w4);
+            assert!(!st_early.is_null());
+            h3_bc_v71_stream_cancel(st_early);
+            h3_bc_v71_stream_close(st_early);
+            h3_bc_manifest_free(manifest);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

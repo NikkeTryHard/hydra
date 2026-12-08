@@ -23,6 +23,8 @@ const DeviceProfile& query_device_profile() noexcept {
             return value;
         };
         const int sm_count = query_attr(cudaDevAttrMultiProcessorCount, 48);
+        const int cc_major = query_attr(cudaDevAttrComputeCapabilityMajor, 0);
+        const int cc_minor = query_attr(cudaDevAttrComputeCapabilityMinor, 0);
         const int l2_raw = query_attr(cudaDevAttrL2CacheSize, 0);
         const int persist_raw = query_attr(cudaDevAttrMaxPersistingL2CacheSize, 0);
         const int window_raw = query_attr(cudaDevAttrMaxAccessPolicyWindowSize, 0);
@@ -48,7 +50,9 @@ const DeviceProfile& query_device_profile() noexcept {
             max_persist_l2,
             max_window,
             total_bytes,
-            force_g4
+            force_g4,
+            cc_major,
+            cc_minor
         );
     }();
     return kProfile;

@@ -492,6 +492,7 @@ struct CautiousAdamWConfig {
     float weight_decay_critic = -1.0F;  // < 0 inherits weight_decay for LrGroup::Critic
     float norm_wd = 0.0F;  // L2-Init decay toward 1.0 for apply_wd_mask == 2
     bool cautious_wd = false;  // false = standard decoupled WD (g != 0 guard when cautious)
+    float grad_scale = 1.0F;  // fused gradient scale (eliminates separate grad-scale sweep)
 };
 
 struct CautiousAdamWViews {
@@ -513,7 +514,8 @@ void launch_v71_grad_norm_sq(
     std::size_t total_numel,
     float* d_norm_sq_out,
     std::uint32_t* d_nonfinite_out,
-    cudaStream_t s
+    cudaStream_t s,
+    float grad_scale = 1.0F
 );
 
 void launch_v71_cautious_adamw_step(
@@ -552,6 +554,7 @@ struct MuonPionConfig {
     bool fair_cast_sr = false;
     std::uint64_t sr_seed = 0ULL;
     std::uint32_t step = 1U;
+    float grad_scale = 1.0F;
 };
 
 struct MuonPionViews {

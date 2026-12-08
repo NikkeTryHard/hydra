@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_h100_ptx.cuh"
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/h100_opt.cuh"
 
@@ -172,11 +173,21 @@ __global__ __launch_bounds__(kRmsThreads, 8) void v71_rmsnorm_fwd_bf16_h100_kern
     }
 }
 
-// Hopper 6-CTA/SM single-unpack BF16 RMSNorm backward (width <= 512, 16B aligned).
-// Hoists gamma in SMEM (2 KiB) + 4-warp s_dg (8 KiB), unpacks x and dy ONCE per row and caches
-// dy*gamma in registers so pass 2 avoids both re-unpacking and re-multiplying by gamma.
+__device__ __forceinline__ float4 unpack_u4_k(uint4 u0, uint4 u1, int k) {
+    const uint4& u = (k < 2) ? u0 : u1;
+    const unsigned int lo = ((k & 1) != 0) ? u.z : u.x;
+    const unsigned int hi = ((k & 1) != 0) ? u.w : u.y;
+    const float2 a = u2f2(lo);
+    const float2 b = u2f2(hi);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+// Hopper 8-CTA/SM BF16 RMSNorm backward (width <= 512, 16B aligned).
+// Keeps packed uint4 x/dy in 16 regs (<= 64 regs -> 8 CTAs/SM = zero wave-2 tail with grid=sm*8),
+// eliminates 8-way SMEM bank conflicts via unit-stride [4][4][32] lane layout for both s_g and s_dg,
+// and emits fire-and-forget red.global.v4.f32.add for 16B-aligned dgamma.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
-constexpr int kRmsBwdH100MinBlocks = 6;
+constexpr int kRmsBwdH100MinBlocks = 8;
 #else
 constexpr int kRmsBwdH100MinBlocks = 4;
 #endif
@@ -185,8 +196,8 @@ __global__ __launch_bounds__(
     kRmsThreads,
     kRmsBwdH100MinBlocks
 ) void v71_rmsnorm_bwd_bf16_h100_kernel(RmsNormConfig c, RmsNormBf16G4BwdViews v) {
-    alignas(16) __shared__ float s_dg[kRmsWarps][kFastRmsW];
-    alignas(16) __shared__ float s_g[kFastRmsW];
+    __shared__ float s_dg[kRmsWarps][4][4][32];
+    __shared__ float s_g[4][4][32];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -200,18 +211,38 @@ __global__ __launch_bounds__(
     const bool wd = (v.dot_dx_x_out != nullptr);
     const bool emit_dx = (v.dx_f32 != nullptr) || (v.dx_bf16 != nullptr) || wd;
 
-    for (int col = tid; col < c.width; col += kRmsThreads) {
-        s_g[col] = (v.gamma != nullptr) ? v.gamma[col] : 1.0F;
+    // Thread (warp, lane) bijectively covers all 128 float4 chunks of width <= 512 with 0 conflicts.
+    {
+        const int i4_init = ((lane + (warp >> 1) * 32) << 1) | (warp & 1);
+        float4 gv = make_float4(1.0F, 1.0F, 1.0F, 1.0F);
+        if (v.gamma != nullptr && i4_init < w4) {
+            if (is_al(v.gamma, 15U)) {
+                gv = reinterpret_cast<const float4*>(v.gamma)[i4_init];
+            } else {
+                const int col0 = i4_init << 2;
+                gv = make_float4(
+                    v.gamma[col0 + 0],
+                    v.gamma[col0 + 1],
+                    v.gamma[col0 + 2],
+                    v.gamma[col0 + 3]
+                );
+            }
+        }
+        s_g[warp][0][lane] = gv.x;
+        s_g[warp][1][lane] = gv.y;
+        s_g[warp][2][lane] = gv.z;
+        s_g[warp][3][lane] = gv.w;
     }
     if (do_dg) {
-        for (int i4 = lane; i4 < w4; i4 += 32) {
-            reinterpret_cast<float4*>(s_dg[warp])[i4] = f4_zero();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            s_dg[warp][k][0][lane] = 0.0F;
+            s_dg[warp][k][1][lane] = 0.0F;
+            s_dg[warp][k][2][lane] = 0.0F;
+            s_dg[warp][k][3][lane] = 0.0F;
         }
     }
     __syncthreads();
-
-    const auto* sg4 = reinterpret_cast<const float4*>(s_g);
-    auto* wdg4 = reinterpret_cast<float4*>(s_dg[warp]);
 
     for (int row = row0; row < c.rows; row += r_str) {
         const Sz roff = static_cast<Sz>(row) * w_sz;
@@ -221,17 +252,15 @@ __global__ __launch_bounds__(
         const uint4 xu1 = (lane + 32 < w8) ? x8[lane + 32] : uint4{};
         const uint4 du0 = (lane < w8) ? d8[lane] : uint4{};
         const uint4 du1 = (lane + 32 < w8) ? d8[lane + 32] : uint4{};
-        float4 x[4];
-        float4 dg_v[4];
-        unpack_u4_f4x2(xu0, x[0], x[1]);
-        unpack_u4_f4x2(xu1, x[2], x[3]);
-        unpack_u4_f4x2(du0, dg_v[0], dg_v[1]);
-        unpack_u4_f4x2(du1, dg_v[2], dg_v[3]);
 
         float rs = (v.rstd != nullptr) ? __ldg(v.rstd + row) : 0.0F;
         if (v.rstd == nullptr) {
-            const float sq = dot4_f32(x[0], x[0]) + dot4_f32(x[1], x[1]) + dot4_f32(x[2], x[2]) +
-                dot4_f32(x[3], x[3]);
+            float sq = 0.0F;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float4 xk = unpack_u4_k(xu0, xu1, k);
+                sq += dot4_f32(xk, xk);
+            }
             rs = rsqrtf(warp_sum_f32(sq) * iw + c.eps);
         }
 
@@ -240,11 +269,17 @@ __global__ __launch_bounds__(
         for (int k = 0; k < 4; ++k) {
             const int i4 = ((lane + (k >> 1) * 32) << 1) | (k & 1);
             if (i4 < w4) {
+                const float4 xk = unpack_u4_k(xu0, xu1, k);
+                const float4 dk = unpack_u4_k(du0, du1, k);
                 if (do_dg) {
-                    wdg4[i4] = f4_fma_s(rs, f4_mul(dg_v[k], x[k]), wdg4[i4]);
+                    s_dg[warp][k][0][lane] = fmaf(rs, dk.x * xk.x, s_dg[warp][k][0][lane]);
+                    s_dg[warp][k][1][lane] = fmaf(rs, dk.y * xk.y, s_dg[warp][k][1][lane]);
+                    s_dg[warp][k][2][lane] = fmaf(rs, dk.z * xk.z, s_dg[warp][k][2][lane]);
+                    s_dg[warp][k][3][lane] = fmaf(rs, dk.w * xk.w, s_dg[warp][k][3][lane]);
                 }
-                dg_v[k] = f4_mul(dg_v[k], sg4[i4]);
-                gx += dot4_f32(dg_v[k], x[k]);
+                const float4 gk =
+                    make_float4(s_g[k][0][lane], s_g[k][1][lane], s_g[k][2][lane], s_g[k][3][lane]);
+                gx += dot4_f32(f4_mul(dk, gk), xk);
             }
         }
         const float cc = (warp_sum_f32(gx) * iw) * rs * rs;
@@ -260,10 +295,29 @@ __global__ __launch_bounds__(
                 const int i8 = lane + grp * 32;
                 if (i8 < w8) {
                     const int j = grp * 2;
-                    float4 o0 = f4_scale(f4_fma_s(-cc, x[j], dg_v[j]), rs);
-                    float4 o1 = f4_scale(f4_fma_s(-cc, x[j + 1], dg_v[j + 1]), rs);
+                    const float4 x0 = unpack_u4_k(xu0, xu1, j);
+                    const float4 d0 = unpack_u4_k(du0, du1, j);
+                    const float4 g0 = make_float4(
+                        s_g[j][0][lane],
+                        s_g[j][1][lane],
+                        s_g[j][2][lane],
+                        s_g[j][3][lane]
+                    );
+                    float4 o0 = f4_scale(f4_fma_s(-cc, x0, f4_mul(d0, g0)), rs);
                     if (wd) {
-                        dxx += dot4_f32(o0, x[j]) + dot4_f32(o1, x[j + 1]);
+                        dxx += dot4_f32(o0, x0);
+                    }
+                    const float4 x1 = unpack_u4_k(xu0, xu1, j + 1);
+                    const float4 d1 = unpack_u4_k(du0, du1, j + 1);
+                    const float4 g1 = make_float4(
+                        s_g[j + 1][0][lane],
+                        s_g[j + 1][1][lane],
+                        s_g[j + 1][2][lane],
+                        s_g[j + 1][3][lane]
+                    );
+                    float4 o1 = f4_scale(f4_fma_s(-cc, x1, f4_mul(d1, g1)), rs);
+                    if (wd) {
+                        dxx += dot4_f32(o1, x1);
                     }
                     if (dx4 != nullptr) {
                         if (c.accumulate_dx) {
@@ -289,21 +343,46 @@ __global__ __launch_bounds__(
 
     if (do_dg) {
         __syncthreads();
-        for (int col = tid; col < c.width; col += kRmsThreads) {
-            const float sum = s_dg[0][col] + s_dg[1][col] + s_dg[2][col] + s_dg[3][col];
-            if (sum != 0.0F) {
-                atomicAdd(v.dgamma + col, sum);
+        const int i4_ep = ((lane + (warp >> 1) * 32) << 1) | (warp & 1);
+        if (i4_ep < w4) {
+            const float s0 = s_dg[0][warp][0][lane] + s_dg[1][warp][0][lane] +
+                s_dg[2][warp][0][lane] + s_dg[3][warp][0][lane];
+            const float s1 = s_dg[0][warp][1][lane] + s_dg[1][warp][1][lane] +
+                s_dg[2][warp][1][lane] + s_dg[3][warp][1][lane];
+            const float s2 = s_dg[0][warp][2][lane] + s_dg[1][warp][2][lane] +
+                s_dg[2][warp][2][lane] + s_dg[3][warp][2][lane];
+            const float s3 = s_dg[0][warp][3][lane] + s_dg[1][warp][3][lane] +
+                s_dg[2][warp][3][lane] + s_dg[3][warp][3][lane];
+            if (s0 != 0.0F || s1 != 0.0F || s2 != 0.0F || s3 != 0.0F) {
+                float* dst = v.dgamma + (i4_ep << 2);
+                if (is_al(v.dgamma, 15U)) {
+                    h100_ptx::red_global_add_v4_f32(dst, s0, s1, s2, s3);
+                } else {
+                    if (s0 != 0.0F) {
+                        atomicAdd(dst + 0, s0);
+                    }
+                    if (s1 != 0.0F) {
+                        atomicAdd(dst + 1, s1);
+                    }
+                    if (s2 != 0.0F) {
+                        atomicAdd(dst + 2, s2);
+                    }
+                    if (s3 != 0.0F) {
+                        atomicAdd(dst + 3, s3);
+                    }
+                }
             }
         }
     }
 }
 
-// Hopper vectorized float4 gradient norm squared + non-finite detector (sm*6 wave fill).
+// Hopper vectorized float4 gradient norm squared + non-finite detector with fused FP64 grad_scale.
 __global__ __launch_bounds__(kOptThreads, 4) void v71_grad_norm_sq_h100_kernel(
     const float* __restrict__ grad_f32,
     Sz total_numel,
     float* __restrict__ d_norm_sq_out,
-    std::uint32_t* __restrict__ d_nonfinite_out
+    std::uint32_t* __restrict__ d_nonfinite_out,
+    float grad_scale
 ) {
     __shared__ double s_sq[kOptWarps];
     __shared__ std::uint32_t s_bad[kOptWarps];
@@ -354,8 +433,10 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_grad_norm_sq_h100_kernel(
             tot_sq += s_sq[w];
             any_bad |= s_bad[w];
         }
+        const double gs = static_cast<double>(grad_scale);
+        tot_sq *= gs * gs;
         const float tot_f32 = static_cast<float>(tot_sq);
-        if (any_bad != 0U || !isfinite(tot_f32)) {
+        if (any_bad != 0U || !isfinite(grad_scale) || !isfinite(tot_f32)) {
             if (d_nonfinite_out != nullptr) {
                 atomicOr(d_nonfinite_out, 1U);
             }
@@ -394,6 +475,8 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
             }
         }
     }
+
+    const float eff_scale = clip_scale * cfg.grad_scale;
 
     const Sz n4 = cfg.total_numel >> 2U;
     const Sz grid = static_cast<Sz>(gridDim.x);
@@ -434,7 +517,7 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         std::uint32_t loc_active = 0U;
         auto tally = [&](float g_raw, float m_old, std::uint8_t grp) {
             const float lr = lr_from_grp(cfg, grp);
-            const float g = g_raw * clip_scale;
+            const float g = g_raw * eff_scale;
             if (lr > 0.0F && g != 0.0F) {
                 ++loc_active;
                 const float m_new = fmaf(cfg.beta1, m_old, one_m_b1 * g);
@@ -494,7 +577,7 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
         if (lr <= 0.0F) {
             return w_old;
         }
-        const float g = g_raw * clip_scale;
+        const float g = g_raw * eff_scale;
         const float m_new = fmaf(cfg.beta1, m_val, one_m_b1 * g);
         const float v_new = fmaf(cfg.beta2, v_val, one_m_b2 * g * g);
         m_val = m_new;
@@ -590,6 +673,63 @@ __global__ __launch_bounds__(kOptThreads, 4) void v71_cautious_adamw_step_h100_k
             }
         }
     }
+    h100_ptx::pdl_launch_dependents();
+}
+
+// Hopper dual-matrix warp-per-row SimBaV2 unit-L2 projection (cols == 512) with PDL overlap.
+// Holds each 512-wide row in 16 regs (4x float4), zero __syncthreads(), bit-exact skip guard,
+// and coalesced uint2 BF16 stores.
+__global__ __launch_bounds__(kRmsThreads, 8) void v71_simbav2_weight_l2_proj_dual_h100_kernel(
+    SimBaV2DualProjConfig cfg,
+    SimBaV2DualProjViews v
+) {
+    h100_ptx::pdl_wait_prior_grid();
+    if (v.nonfinite_flag != nullptr && *v.nonfinite_flag != 0U) {
+        return;
+    }
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_g = static_cast<int>(blockIdx.x) * kRmsWarps + warp;
+    const int mat_idx = (row_g >= cfg.rows) ? 1 : 0;
+    const int r = (mat_idx == 0) ? row_g : (row_g - cfg.rows);
+    float* wf = (mat_idx == 0) ? v.w1_f32 : v.w2_f32;
+    Bf16* wb = (mat_idx == 0) ? v.w1_bf16 : v.w2_bf16;
+    const float* gf = (mat_idx == 0) ? v.g1_f32 : v.g2_f32;
+    if (wf == nullptr || r >= cfg.rows) {
+        return;
+    }
+
+    const Sz off4 = static_cast<Sz>(r) * 128U;
+    auto* w4 = reinterpret_cast<float4*>(wf) + off4;
+    const auto* g4 = (gf != nullptr) ? (reinterpret_cast<const float4*>(gf) + off4) : nullptr;
+    float4 wv[4];
+    float sq = 0.0F;
+    bool g_nz = false;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = lane + k * 32;
+        wv[k] = w4[i];
+        sq += dot4_f32(wv[k], wv[k]);
+        if (g4 != nullptr) {
+            const float4 gv = g4[i];
+            g_nz = g_nz || (gv.x != 0.0F || gv.y != 0.0F || gv.z != 0.0F || gv.w != 0.0F);
+        }
+    }
+    const float tot_sq = warp_sum_f32(sq);
+    if (g4 != nullptr && (__any_sync(kFullMask, g_nz) == 0) && fabsf(tot_sq - 1.0F) <= 1.0e-5F) {
+        return;
+    }
+    const float inv_norm = __frcp_rn(fmaxf(sqrtf(fmaxf(tot_sq, 0.0F)), fmaxf(cfg.eps, 1.0e-12F)));
+    auto* wb2 = (wb != nullptr) ? (reinterpret_cast<uint2*>(wb) + off4) : nullptr;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = lane + k * 32;
+        const float4 p = f4_scale(wv[k], inv_norm);
+        w4[i] = p;
+        if (wb2 != nullptr) {
+            wb2[i] = make_uint2(f2u(p.x, p.y), f2u(p.z, p.w));
+        }
+    }
 }
 
 }  // namespace
@@ -625,7 +765,7 @@ bool try_launch_v71_rmsnorm_bwd_bf16_h100(
         return false;
     }
     const int rb = (cfg.rows + kRmsWarps - 1) / kRmsWarps;
-    const int cap = std::max(256, query_cur_sm_count() * 8);
+    const int cap = std::max(1, query_cur_sm_count() * 8);
     const unsigned int grid = static_cast<unsigned int>(std::min(rb, cap));
     v71_rmsnorm_bwd_bf16_h100_kernel<<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
     return true;
@@ -636,7 +776,8 @@ bool try_launch_v71_grad_norm_sq_h100(
     Sz total_numel,
     float* d_norm_sq_out,
     std::uint32_t* d_nonfinite_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float grad_scale
 ) {
     if (total_numel == 0U || grad_f32 == nullptr || !is_al(grad_f32, 15U) ||
         (d_norm_sq_out == nullptr && d_nonfinite_out == nullptr)) {
@@ -650,7 +791,8 @@ bool try_launch_v71_grad_norm_sq_h100(
         grad_f32,
         total_numel,
         d_norm_sq_out,
-        d_nonfinite_out
+        d_nonfinite_out,
+        grad_scale
     );
     return true;
 }
@@ -682,6 +824,43 @@ bool try_launch_v71_cautious_adamw_step_h100(
         bc1_inv,
         bc2_inv
     );
+    return true;
+}
+
+bool try_launch_v71_simbav2_weight_l2_proj_dual_h100(
+    const SimBaV2DualProjConfig& cfg,
+    const SimBaV2DualProjViews& v,
+    cudaStream_t stream
+) {
+    const bool ok = (cfg.rows > 0) && (cfg.cols == kFastRmsW) &&
+        ((v.w1_f32 != nullptr) || (v.w2_f32 != nullptr)) && is_al(v.w1_f32, 15U) &&
+        is_al(v.w2_f32, 15U) && is_al(v.g1_f32, 15U) && is_al(v.g2_f32, 15U) &&
+        is_al(v.w1_bf16, 7U) && is_al(v.w2_bf16, 7U);
+    if (!ok) {
+        return false;
+    }
+    const int total_rows = (v.w2_f32 != nullptr) ? (2 * cfg.rows) : cfg.rows;
+    const unsigned int grid = static_cast<unsigned int>((total_rows + kRmsWarps - 1) / kRmsWarps);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (query_cur_is_hopper()) {
+        cudaLaunchConfig_t lcfg{};
+        lcfg.gridDim = dim3(grid, 1U, 1U);
+        lcfg.blockDim = dim3(static_cast<unsigned int>(kRmsThreads), 1U, 1U);
+        lcfg.dynamicSmemBytes = 0U;
+        lcfg.stream = stream;
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        lcfg.attrs = &attr;
+        lcfg.numAttrs = 1U;
+        if (cudaLaunchKernelEx(&lcfg, v71_simbav2_weight_l2_proj_dual_h100_kernel, cfg, v) ==
+            cudaSuccess) {
+            return true;
+        }
+        (void)cudaGetLastError();
+    }
+#endif
+    v71_simbav2_weight_l2_proj_dual_h100_kernel<<<grid, kRmsThreads, 0U, stream>>>(cfg, v);
     return true;
 }
 

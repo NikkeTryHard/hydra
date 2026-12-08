@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/config.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
 namespace hydra3::v71::kernels {
@@ -477,11 +479,14 @@ void launch_v71_scorer_edit_gather_fwd(
     if (cfg.batch > 0 && cfg.total_cands > 0 && has_out && v.enc_h != nullptr &&
         v.desc_i8 != nullptr && v.offsets != nullptr && v.legal_count != nullptr &&
         v.kind_emb != nullptr && v.null_tile != nullptr) {
-        const dim3 grid(
-            static_cast<unsigned int>(cfg.batch),
-            static_cast<unsigned int>((cfg.width + kGatherThreads - 1) / kGatherThreads)
-        );
-        v71_scorer_edit_gather_fwd_kernel<<<grid, kGatherThreads, 0, s>>>(cfg, v);
+        if (!(detail::query_cur_is_hopper() &&
+              try_launch_v71_scorer_edit_gather_fwd_h100(cfg, v, s))) {
+            const dim3 grid(
+                static_cast<unsigned int>(cfg.batch),
+                static_cast<unsigned int>((cfg.width + kGatherThreads - 1) / kGatherThreads)
+            );
+            v71_scorer_edit_gather_fwd_kernel<<<grid, kGatherThreads, 0, s>>>(cfg, v);
+        }
     }
     if (eff_cap > cfg.total_cands) {
         const std::size_t r0 = static_cast<std::size_t>(cfg.total_cands > 0 ? cfg.total_cands : 0);
@@ -512,6 +517,9 @@ void launch_v71_scorer_edit_gather_bwd(
     if (cfg.batch <= 0 || cfg.width <= 0 || cfg.total_cands <= 0 || v.desc_i8 == nullptr ||
         v.offsets == nullptr || v.legal_count == nullptr ||
         (v.d_edit_in == nullptr && v.d_desc_in == nullptr)) {
+        return;
+    }
+    if (detail::query_cur_is_hopper() && try_launch_v71_scorer_edit_gather_bwd_h100(cfg, v, s)) {
         return;
     }
     const dim3 grid(

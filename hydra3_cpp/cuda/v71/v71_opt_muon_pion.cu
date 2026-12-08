@@ -92,6 +92,7 @@ struct MuonPrepArgs {
     float beta1;
     float max_grad_norm;
     float frob_cushion;
+    float grad_scale;
 };
 
 struct MuonGramArgs {
@@ -135,6 +136,7 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_prep_kernel(MuonPrep
             clip_scale = a.max_grad_norm / gn;
         }
     }
+    const float eff_scale = clip_scale * a.grad_scale;
 
     const std::size_t tid =
         static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
@@ -146,7 +148,7 @@ __global__ void __launch_bounds__(kMuonThreads, 4) v71_muon_prep_kernel(MuonPrep
     double loc_sq = 0.0;
     double loc_grad_sq = 0.0;
     for (std::size_t i = tid; i < a.numel; i += stride) {
-        const float g = a.grad_f32[i] * clip_scale;
+        const float g = a.grad_f32[i] * eff_scale;
         const double gd = static_cast<double>(g);
         loc_grad_sq += gd * gd;
         const float m_new = a.beta1 * a.mom_f32[i] + one_m_b1 * g;
@@ -359,8 +361,9 @@ __global__ void __launch_bounds__(
         const float w_old = v.weight_f32[i];
         float wd_term = 0.0F;
         if (cfg.weight_decay > 0.0F) {
-            const bool active_wd =
-                cfg.cautious ? (u * w_old > 0.0F) : ((u != 0.0F) || (v.grad_f32[i] != 0.0F));
+            const bool active_wd = cfg.cautious
+                ? (u * w_old > 0.0F)
+                : ((u != 0.0F) || (cfg.grad_scale != 0.0F && v.grad_f32[i] != 0.0F));
             if (active_wd) {
                 wd_term = cfg.lr * cfg.weight_decay * w_old;
             }
@@ -427,7 +430,8 @@ void launch_v71_muon_pion_step(const MuonPionConfig& cfg, const MuonPionViews& v
         numel,
         cfg.beta1,
         v.max_grad_norm,
-        use_polar_express ? 1.01F : 1.0F
+        use_polar_express ? 1.01F : 1.0F,
+        cfg.grad_scale
     };
     v71_muon_prep_kernel<<<grid_1d, kMuonThreads, 0, s>>>(prep_args);
     v71_muon_frob_norm_kernel<<<grid_1d, kMuonThreads, 0, s>>>(prep_args);

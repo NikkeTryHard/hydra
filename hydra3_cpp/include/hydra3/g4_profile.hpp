@@ -14,11 +14,14 @@ inline constexpr std::size_t kDatacenterMinVramBytes = std::size_t{48U} * 1024U 
 
 struct DeviceProfile {
     int sm_count = 48;
+    int cc_major = 0;
+    int cc_minor = 0;
     std::size_t l2_bytes = std::size_t{48U} * 1024U * 1024U;
     std::size_t max_persist_l2_bytes = 0U;
     std::size_t max_window_bytes = 0U;
     std::size_t total_vram_bytes = 0U;
     bool is_g4 = false;
+    bool is_h100 = false;
     bool forced_g4_env = false;
 
     int enc_train_chunk_w512 = 256;
@@ -29,6 +32,8 @@ struct DeviceProfile {
     int cublas_splitk_sweep_lim = 4;
     int cublas_splitk_min_k = 4096;
     bool cublas_use_g4_splitk_grid = false;
+    bool cublas_use_h100_splitk_grid = false;
+    bool cublas_probe_hopper_clusters = false;
     bool cublas_probe_inplace_dw = false;
     std::size_t init_perm_cap = std::size_t{2U} * 1024U * 1024U;
     bool enable_w512_attnres_l2_persist = false;
@@ -51,14 +56,19 @@ struct DeviceProfile {
     std::size_t max_persist_l2_bytes,
     std::size_t max_window_bytes,
     std::size_t total_vram_bytes,
-    bool force_g4_env = false
+    bool force_g4_env = false,
+    int cc_major = 0,
+    int cc_minor = 0
 ) noexcept {
     DeviceProfile p{};
     p.sm_count = (sm_count > 0) ? sm_count : 48;
+    p.cc_major = cc_major;
+    p.cc_minor = cc_minor;
     p.l2_bytes = l2_bytes;
     p.max_persist_l2_bytes = max_persist_l2_bytes;
     p.max_window_bytes = max_window_bytes;
     p.total_vram_bytes = total_vram_bytes;
+    p.is_h100 = (cc_major == 9);
     const bool large_l2 = (l2_bytes >= kG4MinL2Bytes);
     const bool native_datacenter =
         (p.sm_count >= kDatacenterMinSmCount) && (total_vram_bytes >= kDatacenterMinVramBytes);
@@ -81,7 +91,9 @@ struct DeviceProfile {
         : 0U;
     p.cublas_splitk_sweep_lim = 8;
     p.cublas_splitk_min_k = 2048;
-    p.cublas_use_g4_splitk_grid = true;
+    p.cublas_use_g4_splitk_grid = !p.is_h100;
+    p.cublas_use_h100_splitk_grid = p.is_h100;
+    p.cublas_probe_hopper_clusters = p.is_h100;
     p.cublas_probe_inplace_dw = true;
     p.init_perm_cap =
         large_vram ? (std::size_t{8U} * 1024U * 1024U) : (std::size_t{2U} * 1024U * 1024U);

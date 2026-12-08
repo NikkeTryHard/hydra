@@ -33,6 +33,7 @@ struct V71OptimConfig {
     float weight_decay_critic = -1.0F;
     float norm_wd = 0.0F;
     bool cautious_wd = false;
+    float grad_scale = 1.0F;
 };
 
 class V71OptimState {
@@ -276,6 +277,13 @@ struct V71BackwardGrads {
     bool zero_grad_first = false;
 };
 
+struct V71EncBwdRange {
+    int block_hi = -1;  // inclusive; < 0 => cfg.depth - 1
+    int block_lo = 0;  // inclusive; if block_lo > block_hi, block loop is skipped
+    bool run_final_norm = true;
+    bool run_stem = true;
+};
+
 class V71PolicyTrainer {
 public:
     explicit V71PolicyTrainer(
@@ -307,6 +315,27 @@ public:
         V71OptimState& optim,
         const V71ForwardInputs& in,
         const V71BackwardGrads& grads,
+        cudaStream_t stream = nullptr
+    );
+
+    // Split backward entrypoints for overlapped bucketed DDP AllReduce (zero behavioral change
+    // vs backward() when followed by contiguous backward_encoder_range calls).
+    // Returns true if encoder gradients were produced (i.e. backward_encoder_range should run).
+    [[nodiscard]] bool backward_heads(
+        const V71PolicyParams& params,
+        V71TrainWorkspace& ws,
+        V71OptimState& optim,
+        const V71ForwardInputs& in,
+        const V71BackwardGrads& grads,
+        cudaStream_t stream = nullptr
+    );
+
+    void backward_encoder_range(
+        const V71PolicyParams& params,
+        V71TrainWorkspace& ws,
+        V71OptimState& optim,
+        const V71ForwardInputs& in,
+        V71EncBwdRange range,
         cudaStream_t stream = nullptr
     );
 

@@ -7,7 +7,9 @@
 #include <stdexcept>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -100,13 +102,18 @@ struct V71EncBwdW3Ctx {
     const cudaEvent_t* ev_dw_free = nullptr;
 };
 
-void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in) {
+void v71_backward_encoder_w3_g4_range(
+    const V71EncBwdW3Ctx& ctx,
+    const V71ForwardInputs& in,
+    V71EncBwdRange range
+) {
     const V71PolicyParams& p = *ctx.params;
     const V71ModelConfig& cfg = p.config();
     const V71ParamIds& ids = p.ids();
     const V71TrainWorkspace& ws = *ctx.ws;
     V71OptimState& opt = *ctx.opt;
     cudaStream_t s = ctx.stream;
+    const bool is_h100 = hydra3::query_device_profile().is_h100;
     const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
     const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
     const auto bt_sz = static_cast<std::size_t>(BT), w_sz = static_cast<std::size_t>(W);
@@ -266,15 +273,28 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         }
     };
 
-    const Bf16* epf_b = g4_w5 ? ws.enc_pre_final_bf16 : nullptr;
-    const int sc = cfg.sublayer_count();
-    rms_sub(ws.enc_pre_final, epf_b, ids.final_norm, ws.enc_final_rstd, ws.d_enc_h, nullptr, sc);
+    if (range.run_final_norm) {
+        const Bf16* epf_b = g4_w5 ? ws.enc_pre_final_bf16 : nullptr;
+        const int sc = cfg.sublayer_count();
+        rms_sub(
+            ws.enc_pre_final,
+            epf_b,
+            ids.final_norm,
+            ws.enc_final_rstd,
+            ws.d_enc_h,
+            nullptr,
+            sc
+        );
+    }
     const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
     const kernels::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
     float* dx0_f = g4_w5 ? nullptr : ws.dx_tmp0;
     Bf16* dx0_b = g4_w5 ? ws.dx_tmp0_bf16 : nullptr;
 
-    for (int l = cfg.depth - 1; l >= 0; --l) {
+    const int l_hi =
+        (range.block_hi < 0 || range.block_hi >= cfg.depth) ? (cfg.depth - 1) : range.block_hi;
+    const int l_lo = std::max(0, range.block_lo);
+    for (int l = l_hi; l >= l_lo; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b_ids = ids.blocks[lu];
         const auto& ba = ws.blocks[lu];
@@ -306,39 +326,108 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         const auto* ag_bf = (HD == 64) ? ba.attn_gated_bf16 : kN;
         enc_lin(W, W, s2, ag_bf, ba.attn_gated, b_ids.attn_out_w, dx1_f, dx1_b);
         const int s3_pre = g4_w4 ? take_slot() : -1;
-        const bool g4_w6_qk = g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
-        float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
-        Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN, *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
-        const float* ls = ba.attn_lse;
-        const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16, *qb = g4_w4 ? ba.qgkv_bf16 : kN;
-        kernels::AttnG1TcG4BwdViews av{};
-        if (g4_w4) {
-            const Bf16* rb = ba.attn_raw_bf16;
-            Bf16* dyg = dy_buf[s3_pre];
-            av = {kN, kN, kN, kN, ls, kN, dqn, dkn, kN, qn, kn, qb, rb, dx1_b, dyg, dqn_b, dkn_b};
-        } else {
-            av = {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_raw, ls, dx1_f, dqn, dkn, ws.dqgkv};
-        }
-        kernels::launch_v71_attn_g1_bwd_tc_g4(acfg, av, s);
-        const int s3 = g4_w4 ? s3_pre : take_slot();
-        const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
         const float *qw = w(b_ids.q_norm), *kw = w(b_ids.k_norm);
         float *dqg = g(b_ids.q_norm), *dkg = g(b_ids.k_norm);
-        kernels::QkRmsNormBf16G4BwdViews qkv{};
-        qkv = {qf, qw, kw, ba.q_rstd, ba.k_rstd, dqn, dkn, gv_in, kN, dy_buf[s3], dqg, dkg, qb};
-        qkv.dq_norm_bf16 = dqn_b;
-        qkv.dk_norm_bf16 = dkn_b;
-        kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
+        bool fused_qk_bwd = false;
+        if (g4_w4 && is_h100) {
+            const kernels::AttnG1FusedQkConfig
+                fq_cfg{B, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
+            const kernels::AttnG1FusedQkBwdViews fq_v{
+                ba.qgkv_bf16,
+                ba.attn_raw_bf16,
+                dx1_b,
+                qw,
+                kw,
+                ba.q_rstd,
+                ba.k_rstd,
+                ba.attn_lse,
+                dy_buf[s3_pre],
+                dqg,
+                dkg
+            };
+            fused_qk_bwd = kernels::try_launch_v71_attn_g1_fused_qk_bwd_h100(fq_cfg, fq_v, s);
+        }
+        int s3 = s3_pre;
+        if (!fused_qk_bwd) {
+            const bool g4_w6_qk = g4_w4 && (ws.dq_norm_bf16 != kN) && (ws.dk_norm_bf16 != kN);
+            float *dqn = g4_w6_qk ? kN : ws.dq_norm, *dkn = g4_w6_qk ? kN : ws.dk_norm;
+            Bf16 *dqn_b = g4_w6_qk ? ws.dq_norm_bf16 : kN, *dkn_b = g4_w6_qk ? ws.dk_norm_bf16 : kN;
+            const float* ls = ba.attn_lse;
+            const Bf16 *qn = ba.q_norm_bf16, *kn = ba.k_norm_bf16, *qb = g4_w4 ? ba.qgkv_bf16 : kN;
+            kernels::AttnG1TcG4BwdViews av{};
+            if (g4_w4) {
+                const Bf16* rb = ba.attn_raw_bf16;
+                Bf16* dyg = dy_buf[s3_pre];
+                av = {
+                    kN,
+                    kN,
+                    kN,
+                    kN,
+                    ls,
+                    kN,
+                    dqn,
+                    dkn,
+                    kN,
+                    qn,
+                    kn,
+                    qb,
+                    rb,
+                    dx1_b,
+                    dyg,
+                    dqn_b,
+                    dkn_b
+                };
+            } else {
+                av = {ba.q_norm, ba.k_norm, ba.qgkv, ba.attn_raw, ls, dx1_f, dqn, dkn, ws.dqgkv};
+            }
+            kernels::launch_v71_attn_g1_bwd_tc_g4(acfg, av, s);
+            s3 = g4_w4 ? s3_pre : take_slot();
+            const float *qf = g4_w4 ? kN : ba.qgkv, *gv_in = g4_w4 ? kN : ws.dqgkv;
+            kernels::QkRmsNormBf16G4BwdViews qkv{};
+            qkv = {qf, qw, kw, ba.q_rstd, ba.k_rstd, dqn, dkn, gv_in, kN, dy_buf[s3], dqg, dkg, qb};
+            qkv.dq_norm_bf16 = dqn_b;
+            qkv.dk_norm_bf16 = dkn_b;
+            kernels::launch_v71_qk_rmsnorm_bwd_bf16_g4(qk_cfg, qkv, s);
+        }
         enc_lin(4 * W, W, s3, ba.ln_attn_bf16, ba.ln_attn, b_ids.qgkv_w, dx0_f, dx0_b);
         const Bf16* xat_b = g4_w5 ? ba.x_attn_in_bf16 : kN;
         rms_sub(ba.x_attn_in, xat_b, b_ids.norm_attn, ba.ln_attn_rstd, dx0_f, dx0_b, s_attn);
     }
 
-    const int ss = take_slot();
-    pull_post(0, ws.stem_pre_norm, nullptr, ids.stem_norm, ws.stem_rstd, ss, ws.dx_tmp0);
-    v71_roles_bwd_accum(ws.dx_tmp0, g(ids.roles), B, kTokenCount, W, s);
-    v71_bias_bwd_accum(ws.dx_tmp0, g(ids.feat_b), BT, W, s);
-    run_dw(ctx.cublas, s, BT, W, cfg.token_width, in.tokens_f32, nullptr, ids.feat_w, dy_buf[ss]);
+    if (range.run_stem) {
+        const int ss = take_slot();
+        if (is_h100 && ((W % 8) == 0)) {
+            pull_post(0, ws.stem_pre_norm, nullptr, ids.stem_norm, ws.stem_rstd, ss, nullptr);
+            if (!kernels::try_launch_v71_roles_and_bias_bwd_accum_bf16_h100(
+                    dy_buf[ss],
+                    g(ids.roles),
+                    g(ids.feat_b),
+                    B,
+                    kTokenCount,
+                    W,
+                    s
+                )) {
+                kernels::launch_v71_cast_bf16_to_f32(dy_buf[ss], ws.dx_tmp0, bt_w, s);
+                v71_roles_bwd_accum(ws.dx_tmp0, g(ids.roles), B, kTokenCount, W, s);
+                v71_bias_bwd_accum(ws.dx_tmp0, g(ids.feat_b), BT, W, s);
+            }
+        } else {
+            pull_post(0, ws.stem_pre_norm, nullptr, ids.stem_norm, ws.stem_rstd, ss, ws.dx_tmp0);
+            v71_roles_bwd_accum(ws.dx_tmp0, g(ids.roles), B, kTokenCount, W, s);
+            v71_bias_bwd_accum(ws.dx_tmp0, g(ids.feat_b), BT, W, s);
+        }
+        run_dw(
+            ctx.cublas,
+            s,
+            BT,
+            W,
+            cfg.token_width,
+            in.tokens_f32,
+            nullptr,
+            ids.feat_w,
+            dy_buf[ss]
+        );
+    }
     if (use_dual) {
         wait_ev(slot_busy[0], ctx.ev_dw_free[0]);
         wait_ev(slot_busy[1], ctx.ev_dw_free[1]);
@@ -347,6 +436,10 @@ void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInput
         wait_ev(coeff_busy[0], ev_cf[0]);
         wait_ev(coeff_busy[1], ev_cf[1]);
     }
+}
+
+void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in) {
+    v71_backward_encoder_w3_g4_range(ctx, in, V71EncBwdRange{-1, 0, true, true});
 }
 
 }  // namespace detail
@@ -371,17 +464,23 @@ void finalize_accumulated_step(
     if (accum_count <= 0) {
         return;
     }
+    V71OptimConfig step_cfg = opt_cfg;
     if (accum_count > 1) {
-        detail::v71_scale_f32_inplace(
-            optim.grad_base(),
-            params.total_numel(),
-            1.0F / static_cast<float>(accum_count),
-            stream
-        );
+        const float inv_accum = 1.0F / static_cast<float>(accum_count);
+        if (hydra3::query_device_profile().is_h100) {
+            step_cfg.grad_scale = opt_cfg.grad_scale * inv_accum;
+        } else {
+            detail::v71_scale_f32_inplace(
+                optim.grad_base(),
+                params.total_numel(),
+                inv_accum,
+                stream
+            );
+        }
     }
 
     const std::uint32_t prev_step = optim.step();
-    trainer.optimizer_step(params, optim, opt_cfg, anchor_params, stream);
+    trainer.optimizer_step(params, optim, step_cfg, anchor_params, stream);
 
     float h_norm_sq = 0.0F;
     std::uint32_t h_nonfinite = 0U;
@@ -433,7 +532,8 @@ void V71PolicyTrainer::optimizer_step(
         total,
         optim.grad_norm_sq(),
         optim.nonfinite_flag(),
-        stream
+        stream,
+        opt_cfg.grad_scale
     );
     optim.inc_step();
 
@@ -461,7 +561,8 @@ void V71PolicyTrainer::optimizer_step(
             opt_cfg.sr_seed ^ static_cast<std::uint64_t>(off),
             opt_cfg.weight_decay_critic,
             opt_cfg.norm_wd,
-            opt_cfg.cautious_wd
+            opt_cfg.cautious_wd,
+            opt_cfg.grad_scale
         };
         const kernels::CautiousAdamWViews av{
             params.f32_base() + off,
@@ -513,7 +614,8 @@ void V71PolicyTrainer::optimizer_step(
                 opt_cfg.cautious,
                 fair_sr,
                 opt_cfg.sr_seed ^ static_cast<std::uint64_t>(i),
-                optim.step()
+                optim.step(),
+                opt_cfg.grad_scale
             };
             const kernels::MuonPionViews mv{
                 params.f32_ptr(id),
@@ -535,17 +637,32 @@ void V71PolicyTrainer::optimizer_step(
     // Post-step unit-L2 row projection for SimBaV2 weight matrices (both AdamW and Muon).
     if (opt_cfg.lr_critic > 0.0F) {
         const int w_dim = params.config().width;
-        const kernels::SimBaV2WeightProjConfig pcfg{w_dim, w_dim, 1.0e-8F};
         const auto& ids = params.ids();
-        for (const int id : {ids.simba_w1, ids.simba_w2}) {
-            if (id >= 0) {
-                const kernels::SimBaV2WeightProjViews pv{
-                    params.f32_ptr(id),
-                    params.bf16_ptr(id),
-                    optim.nonfinite_flag(),
-                    optim.grad_ptr(params, id)
-                };
-                kernels::launch_v71_simbav2_weight_l2_proj(pcfg, pv, stream);
+        const bool dual_h100 = hydra3::query_device_profile().is_h100 && (ids.simba_w1 >= 0) &&
+            (ids.simba_w2 >= 0) &&
+            kernels::try_launch_v71_simbav2_weight_l2_proj_dual_h100(
+                                   {w_dim, w_dim, 1.0e-8F},
+                                   {params.f32_ptr(ids.simba_w1),
+                                    params.bf16_ptr(ids.simba_w1),
+                                    optim.grad_ptr(params, ids.simba_w1),
+                                    params.f32_ptr(ids.simba_w2),
+                                    params.bf16_ptr(ids.simba_w2),
+                                    optim.grad_ptr(params, ids.simba_w2),
+                                    optim.nonfinite_flag()},
+                                   stream
+            );
+        if (!dual_h100) {
+            const kernels::SimBaV2WeightProjConfig pcfg{w_dim, w_dim, 1.0e-8F};
+            for (const int id : {ids.simba_w1, ids.simba_w2}) {
+                if (id >= 0) {
+                    const kernels::SimBaV2WeightProjViews pv{
+                        params.f32_ptr(id),
+                        params.bf16_ptr(id),
+                        optim.nonfinite_flag(),
+                        optim.grad_ptr(params, id)
+                    };
+                    kernels::launch_v71_simbav2_weight_l2_proj(pcfg, pv, stream);
+                }
             }
         }
     }

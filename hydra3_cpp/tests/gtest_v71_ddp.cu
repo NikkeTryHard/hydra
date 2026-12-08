@@ -16,6 +16,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/bc_ddp.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
 
@@ -323,6 +324,332 @@ TEST(V71Ddp, TwoRankBf16SrStepMatchesSingleRankGradAccum2) {
     const auto bf1_synced = d2h(p1.bf16_base(), p1.total_numel(), s1.s);
     for (std::size_t i = 0U; i < bf0.size(); ++i) {
         EXPECT_EQ(__bfloat16_as_ushort(bf0[i]), __bfloat16_as_ushort(bf1_synced[i]));
+    }
+}
+
+TEST(V71Ddp, SplitStagePlanAndBucketedAllReduceMatchesUnified) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test(false);
+    cfg.enable_belief_heads = false;
+
+    StreamGuard s_ref;
+    StreamGuard s0;
+    StreamGuard s1;
+    const SyntheticMicrobatch mb0(cfg, 303ULL, s_ref.s);
+    const SyntheticMicrobatch mb1(cfg, 404ULL, s_ref.s);
+
+    V71PolicyParams p_ref(cfg, PrecisionMode::Bf16Sr);
+    V71PolicyParams p0(cfg, PrecisionMode::Bf16Sr);
+    V71PolicyParams p1(cfg, PrecisionMode::Bf16Sr);
+    p_ref.init_seeded(999ULL, s_ref.s);
+    p_ref.sync_bf16_from_f32(false, 0ULL, 0U, s_ref.s);
+    std::vector<float> init_w;
+    p_ref.copy_f32_to_host(init_w, s_ref.s);
+    p0.copy_f32_from_host(init_w, s0.s);
+    p1.copy_f32_from_host(init_w, s1.s);
+    p0.sync_bf16_from_f32(false, 0ULL, 0U, s0.s);
+    p1.sync_bf16_from_f32(false, 0ULL, 0U, s1.s);
+
+    // Verify stage plan covers [0, total_numel) disjointly with zero gaps/overlaps.
+    const V71DdpStagePlan plan = make_v71_ddp_stage_plan(p0);
+    ASSERT_GE(plan.num_stages, 2);
+    ASSERT_LE(plan.num_stages, 5);
+    std::vector<std::pair<std::size_t, std::size_t>> intervals;
+    for (int k = 0; k < plan.num_stages; ++k) {
+        ASSERT_GE(plan.bucket_spans[static_cast<std::size_t>(k)], 1);
+        ASSERT_LE(plan.bucket_spans[static_cast<std::size_t>(k)], 2);
+        for (int j = 0; j < plan.bucket_spans[static_cast<std::size_t>(k)]; ++j) {
+            const auto& sp = plan.buckets[static_cast<std::size_t>(k)][static_cast<std::size_t>(j)];
+            if (sp.numel > 0U) {
+                intervals.emplace_back(sp.off_elems, sp.off_elems + sp.numel);
+            }
+        }
+    }
+    std::sort(intervals.begin(), intervals.end());
+    ASSERT_FALSE(intervals.empty());
+    EXPECT_EQ(intervals.front().first, 0U);
+    for (std::size_t i = 1U; i < intervals.size(); ++i) {
+        EXPECT_EQ(intervals[i - 1U].second, intervals[i].first);
+    }
+    EXPECT_EQ(intervals.back().second, p0.total_numel());
+
+    V71OptimState opt_ref(p_ref);
+    V71OptimState opt0(p0);
+    V71OptimState opt1(p1);
+    V71TrainWorkspace ws_ref(cfg, mb0.batch, mb0.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws0(cfg, mb0.batch, mb0.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws1(cfg, mb0.batch, mb0.cand_cap, PrecisionMode::Bf16Sr);
+    V71PolicyTrainer tr_ref(32U << 20U, false);
+    V71PolicyTrainer tr0(32U << 20U, false);
+    V71PolicyTrainer tr1(32U << 20U, false);
+
+    V71OptimConfig ocfg{};
+    ocfg.kind = OptimizerKind::CautiousAdamW;
+    ocfg.lr_enc = 3.0e-4F;
+    ocfg.lr_scorer = 3.0e-4F;
+    ocfg.lr_critic = 3.0e-4F;
+    ocfg.sr_seed = 0x123456789ABCDEFULL;
+    ocfg.grad_scale = 0.5F;
+
+    // 1-rank unified reference with fused grad_scale = 0.5F.
+    tr_ref.forward(p_ref, ws_ref, mb0.fwd_in(), s_ref.s);
+    tr_ref.backward(p_ref, ws_ref, opt_ref, mb0.fwd_in(), mb0.bwd_grads(true), s_ref.s);
+    tr_ref.forward(p_ref, ws_ref, mb1.fwd_in(), s_ref.s);
+    tr_ref.backward(p_ref, ws_ref, opt_ref, mb1.fwd_in(), mb1.bwd_grads(false), s_ref.s);
+    tr_ref.optimizer_step(p_ref, opt_ref, ocfg, nullptr, s_ref.s);
+    cuda_check(cudaStreamSynchronize(s_ref.s), "split ref sync");
+
+    // 2-rank split-stage backward + bucketed AllReduce + fused grad_scale = 0.5F.
+    V71DdpCollective coll;
+    const std::array<int, 2> devs{0, 0};
+    coll.init_test_host_only(devs);
+    const std::array<float*, 2> gbufs{opt0.grad_base(), opt1.grad_base()};
+    const std::array<cudaStream_t, 2> streams{s0.s, s1.s};
+
+    tr0.forward(p0, ws0, mb0.fwd_in(), s0.s);
+    tr1.forward(p1, ws1, mb1.fwd_in(), s1.s);
+    const bool enc0 = tr0.backward_heads(p0, ws0, opt0, mb0.fwd_in(), mb0.bwd_grads(true), s0.s);
+    const bool enc1 = tr1.backward_heads(p1, ws1, opt1, mb1.fwd_in(), mb1.bwd_grads(true), s1.s);
+    EXPECT_TRUE(enc0);
+    EXPECT_TRUE(enc1);
+
+    auto launch_bucket = [&](int stage) {
+        std::array<V71DdpBucketSpec, 2> specs{};
+        const int nsp = plan.bucket_spans[static_cast<std::size_t>(stage)];
+        for (int j = 0; j < nsp; ++j) {
+            const auto& sp =
+                plan.buckets[static_cast<std::size_t>(stage)][static_cast<std::size_t>(j)];
+            specs[static_cast<std::size_t>(j)] = {sp.off_elems, sp.numel};
+        }
+        coll.allreduce_bucket_sum_f32(
+            gbufs,
+            std::span<const V71DdpBucketSpec>(specs.data(), static_cast<std::size_t>(nsp)),
+            streams
+        );
+    };
+
+    launch_bucket(0);
+    for (int st = 1; st < plan.num_stages; ++st) {
+        const auto& rng = plan.enc_ranges[static_cast<std::size_t>(st - 1)];
+        tr0.backward_encoder_range(p0, ws0, opt0, mb0.fwd_in(), rng, s0.s);
+        tr1.backward_encoder_range(p1, ws1, opt1, mb1.fwd_in(), rng, s1.s);
+        launch_bucket(st);
+    }
+
+    tr0.optimizer_step(p0, opt0, ocfg, nullptr, s0.s);
+    tr1.optimizer_step(p1, opt1, ocfg, nullptr, s1.s);
+    cuda_check(cudaStreamSynchronize(s0.s), "split r0 sync");
+    cuda_check(cudaStreamSynchronize(s1.s), "split r1 sync");
+
+    std::vector<float> w_ref, w0, w1;
+    p_ref.copy_f32_to_host(w_ref, s_ref.s);
+    p0.copy_f32_to_host(w0, s0.s);
+    p1.copy_f32_to_host(w1, s1.s);
+    float max_r01 = 0.0F;
+    float max_ref = 0.0F;
+    for (std::size_t i = 0U; i < w_ref.size(); ++i) {
+        max_r01 = std::max(max_r01, std::fabs(w0[i] - w1[i]));
+        max_ref = std::max(max_ref, std::fabs(w0[i] - w_ref[i]));
+    }
+    EXPECT_LT(max_r01, 1.0e-6F);
+    EXPECT_LT(max_ref, 1.0e-6F);
+}
+
+TEST(V71Ddp, H100GraphRunnerUnifiedAndSplitParity) {
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test(false);
+    cfg.enable_belief_heads = false;
+
+    StreamGuard s_eager;
+    StreamGuard s_uni;
+    StreamGuard s_split;
+    const SyntheticMicrobatch mb(cfg, 505ULL, s_eager.s);
+
+    V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
+    params.init_seeded(1234ULL, s_eager.s);
+    params.sync_bf16_from_f32(false, 0ULL, 0U, s_eager.s);
+
+    V71OptimState opt_eager(params);
+    V71OptimState opt_uni(params);
+    V71OptimState opt_split(params);
+    V71TrainWorkspace ws_eager(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_uni(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71TrainWorkspace ws_split(cfg, mb.batch, mb.cand_cap, PrecisionMode::Bf16Sr);
+    V71PolicyTrainer tr_eager(32U << 20U, false);
+    V71PolicyTrainer tr_uni(32U << 20U, false);
+    V71PolicyTrainer tr_split(32U << 20U, false);
+
+    // Device targets for BC loss inside graph runner.
+    GpuArena d_ch(static_cast<std::size_t>(mb.batch));
+    GpuArena d_st4(static_cast<std::size_t>(mb.batch) * 4U * sizeof(float));
+    GpuArena d_aw(static_cast<std::size_t>(mb.batch) * sizeof(float));
+    GpuArena d_dl_e(static_cast<std::size_t>(mb.cand_cap) * sizeof(float));
+    GpuArena d_dv_e(static_cast<std::size_t>(mb.batch) * 4U * sizeof(float));
+    GpuArena d_ls_e(16U * sizeof(float));
+    GpuArena d_dl_u(static_cast<std::size_t>(mb.cand_cap) * sizeof(float));
+    GpuArena d_dv_u(static_cast<std::size_t>(mb.batch) * 4U * sizeof(float));
+    GpuArena d_ls_u(16U * sizeof(float));
+    GpuArena d_dl_s(static_cast<std::size_t>(mb.cand_cap) * sizeof(float));
+    GpuArena d_dv_s(static_cast<std::size_t>(mb.batch) * 4U * sizeof(float));
+    GpuArena d_ls_s(16U * sizeof(float));
+
+    const std::vector<std::uint8_t> h_ch{0U, 2U, 1U, 3U};
+    const std::vector<float> h_st4{
+        0.5F,
+        0.25F,
+        0.15F,
+        0.10F,
+        0.10F,
+        0.60F,
+        0.20F,
+        0.10F,
+        0.25F,
+        0.25F,
+        0.25F,
+        0.25F,
+        0.05F,
+        0.15F,
+        0.30F,
+        0.50F
+    };
+    const std::vector<float> h_aw{1.0F, 1.25F, 0.75F, 1.0F};
+    h2d(d_ch.at<std::uint8_t>(0U), h_ch, s_eager.s);
+    h2d(d_st4.at<float>(0U), h_st4, s_eager.s);
+    h2d(d_aw.at<float>(0U), h_aw, s_eager.s);
+
+    auto make_args = [&](V71PolicyTrainer& tr,
+                         V71TrainWorkspace& ws,
+                         V71OptimState& opt,
+                         float* dl,
+                         float* dv,
+                         float* ls,
+                         float label_sm) {
+        V71BcGraphMicroArgs a{};
+        a.params = &params;
+        a.trainer = &tr;
+        a.tws = &ws;
+        a.optim = &opt;
+        a.tok = mb.tok.at<float>(0U);
+        a.desc = mb.desc.at<std::int8_t>(0U);
+        a.off = mb.off.at<std::uint32_t>(0U);
+        a.lc = mb.lc.at<std::uint8_t>(0U);
+        a.ch = d_ch.at<std::uint8_t>(0U);
+        a.st4 = d_st4.at<float>(0U);
+        a.aw = d_aw.at<float>(0U);
+        a.d_logits = dl;
+        a.d_val4 = dv;
+        a.d_losses = ls;
+        a.batch = mb.batch;
+        a.actual_cands = mb.total_cands;
+        a.max_cands = mb.cand_cap;
+        a.has_belief = false;
+        a.zero_grad_first = true;
+        a.value_coef = 0.5F;
+        a.label_smoothing = label_sm;
+        a.w_b1 = 0.0F;
+        a.w_b2a = 0.0F;
+        a.w_b2b = 0.0F;
+        a.w_b3_hl = 0.0F;
+        a.w_b3_cls = 0.0F;
+        return a;
+    };
+
+    V71BcGraphRunnerH100 runner_uni;
+    V71BcGraphRunnerH100 runner_split;
+    const V71DdpStagePlan plan = make_v71_ddp_stage_plan(params);
+    std::array<cudaEvent_t, 5> evs{};
+    for (auto& ev : evs) {
+        cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "split test ev");
+    }
+
+    // Run 5 iterations (warmup + capture + dynamic label_smoothing replays) and compare gradients.
+    const std::array<float, 5> lsm_seq{0.015F, 0.015F, 0.015F, 0.010F, 0.005F};
+    for (const float lsm : lsm_seq) {
+        // Eager reference
+        cuda_check(cudaMemsetAsync(d_ls_e.raw(), 0, 16U * sizeof(float), s_eager.s), "ls_e");
+        cuda_check(
+            cudaMemsetAsync(
+                d_dl_e.raw(),
+                0,
+                static_cast<std::size_t>(mb.cand_cap) * sizeof(float),
+                s_eager.s
+            ),
+            "dl_e"
+        );
+        tr_eager.forward(params, ws_eager, mb.fwd_in(), s_eager.s);
+        kernels::BcV71LossConfig lcfg{};
+        lcfg.batch = mb.batch;
+        lcfg.total_cands = mb.total_cands;
+        lcfg.cand_cap = mb.cand_cap;
+        lcfg.value_coef = 0.5F;
+        lcfg.label_smoothing = lsm;
+        lcfg.w_b1 = 0.0F;
+        lcfg.w_b2a = 0.0F;
+        lcfg.w_b2b = 0.0F;
+        lcfg.w_b3_hl = 0.0F;
+        lcfg.w_b3_cls = 0.0F;
+        kernels::BcV71LossViews lv{};
+        lv.logits = ws_eager.logits;
+        lv.desc_i8 = mb.desc.at<std::int8_t>(0U);
+        lv.offsets = mb.off.at<std::uint32_t>(0U);
+        lv.legal_cnt = mb.lc.at<std::uint8_t>(0U);
+        lv.chosen = d_ch.at<std::uint8_t>(0U);
+        lv.actor_weight = d_aw.at<float>(0U);
+        lv.value_4c = ws_eager.value_4c;
+        lv.soft_target4 = d_st4.at<float>(0U);
+        lv.d_logits = d_dl_e.at<float>(0U);
+        lv.d_value_4c = d_dv_e.at<float>(0U);
+        lv.d_losses_out = d_ls_e.at<float>(0U);
+        kernels::launch_v71_bc_loss_bwd(lcfg, lv, s_eager.s);
+        V71BackwardGrads bg{};
+        bg.d_logits = d_dl_e.at<float>(0U);
+        bg.d_value_4c = d_dv_e.at<float>(0U);
+        bg.zero_grad_first = true;
+        tr_eager.backward(params, ws_eager, opt_eager, mb.fwd_in(), bg, s_eager.s);
+
+        // Unified H100 graph runner
+        const auto au = make_args(
+            tr_uni,
+            ws_uni,
+            opt_uni,
+            d_dl_u.at<float>(0U),
+            d_dv_u.at<float>(0U),
+            d_ls_u.at<float>(0U),
+            lsm
+        );
+        runner_uni.run_microbatch(au, s_uni.s);
+
+        // Split H100 graph runner
+        const auto as = make_args(
+            tr_split,
+            ws_split,
+            opt_split,
+            d_dl_s.at<float>(0U),
+            d_dv_s.at<float>(0U),
+            d_ls_s.at<float>(0U),
+            lsm
+        );
+        runner_split.run_microbatch_split(as, plan, evs.data(), s_split.s);
+
+        cuda_check(cudaStreamSynchronize(s_eager.s), "eager graph test sync");
+        cuda_check(cudaStreamSynchronize(s_uni.s), "uni graph test sync");
+        cuda_check(cudaStreamSynchronize(s_split.s), "split graph test sync");
+
+        const auto ge = d2h(opt_eager.grad_base(), params.total_numel(), s_eager.s);
+        const auto gu = d2h(opt_uni.grad_base(), params.total_numel(), s_uni.s);
+        const auto gs = d2h(opt_split.grad_base(), params.total_numel(), s_split.s);
+        float max_eu = 0.0F;
+        float max_es = 0.0F;
+        for (std::size_t i = 0U; i < ge.size(); ++i) {
+            max_eu = std::max(max_eu, std::fabs(ge[i] - gu[i]));
+            max_es = std::max(max_es, std::fabs(ge[i] - gs[i]));
+        }
+        EXPECT_LT(max_eu, 1.0e-4F) << "lsm=" << lsm;
+        EXPECT_LT(max_es, 1.0e-4F) << "lsm=" << lsm;
+    }
+
+    EXPECT_GE(runner_uni.graph_replays(), 1U);
+    EXPECT_GE(runner_split.graph_replays(), 1U);
+    for (auto ev : evs) {
+        (void)cudaEventDestroy(ev);
     }
 }
 

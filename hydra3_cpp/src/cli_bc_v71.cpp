@@ -25,6 +25,7 @@
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
@@ -48,6 +49,8 @@ using cli::PinnedBuffer;
 
 struct BcRunCtx : TrainCtx {
     V71BcGraphRunnerG4* graph_g4 = nullptr;
+    V71BcGraphRunnerH100* graph_h100 = nullptr;
+    bool is_h100 = false;
 };
 
 void save_ckpt(const TrainCtx& ctx, const std::filesystem::path& path, bool with_opt) {
@@ -153,7 +156,9 @@ void run_microbatch_v71(
         opt.w_b3_cls,
         opt.detach_critic_enc,
     };
-    if (ctx.graph_g4 != nullptr) {
+    if (ctx.graph_h100 != nullptr) {
+        ctx.graph_h100->run_microbatch(ga, s);
+    } else if (ctx.graph_g4 != nullptr) {
         ctx.graph_g4->run_microbatch(ga, s);
     } else {
         detail::run_v71_bc_microbatch_eager(ga, s);
@@ -166,16 +171,27 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     const V71BcOptions& opt = *ctx.opt;
     BcRunState& rs = *ctx.rs;
     cudaStream_t s = ctx.train_s;
-    if (accum > 1) {
-        const float inv = 1.0F / static_cast<float>(accum);
-        detail::v71_bc_scale_f32_inplace(ctx.optim->grad_base(), ctx.params->total_numel(), inv, s);
+    V71OptimConfig local_opt = rs.opt_cfg;
+    if (ctx.is_h100) {
+        local_opt.grad_scale = (accum > 1) ? (1.0F / static_cast<float>(accum)) : 1.0F;
+    } else {
+        local_opt.grad_scale = 1.0F;
+        if (accum > 1) {
+            const float inv = 1.0F / static_cast<float>(accum);
+            detail::v71_bc_scale_f32_inplace(
+                ctx.optim->grad_base(),
+                ctx.params->total_numel(),
+                inv,
+                s
+            );
+        }
     }
     const std::uint32_t prev_step = ctx.optim->step();
     const double lr_now = compute_v71_lr(rs.lr_cfg, prev_step + 1U);
-    rs.opt_cfg.lr_enc = static_cast<float>(lr_now);
-    rs.opt_cfg.lr_scorer = static_cast<float>(lr_now);
-    rs.opt_cfg.lr_critic = static_cast<float>(lr_now * static_cast<double>(opt.critic_lr_scale));
-    ctx.trainer->optimizer_step(*ctx.params, *ctx.optim, rs.opt_cfg, nullptr, s);
+    local_opt.lr_enc = static_cast<float>(lr_now);
+    local_opt.lr_scorer = static_cast<float>(lr_now);
+    local_opt.lr_critic = static_cast<float>(lr_now * static_cast<double>(opt.critic_lr_scale));
+    ctx.trainer->optimizer_step(*ctx.params, *ctx.optim, local_opt, nullptr, s);
 
     cp_async(ctx.h_gn_sq->data(), ctx.optim->grad_norm_sq(), 4U, cudaMemcpyDeviceToHost, s);
     cp_async(ctx.h_nf->data(), ctx.optim->nonfinite_flag(), 4U, cudaMemcpyDeviceToHost, s);
@@ -185,7 +201,9 @@ void finish_opt_step_v71(const BcRunCtx& ctx, int accum, ChunkMetrics& out) {
     if (nf != 0U || !std::isfinite(gn_sq)) {
         ctx.optim->set_step(prev_step);
         ctx.optim->zero_grad(s);
-        if (ctx.graph_g4 != nullptr) {
+        if (ctx.graph_h100 != nullptr) {
+            ctx.graph_h100->reset_scorer_zeroed();
+        } else if (ctx.graph_g4 != nullptr) {
             ctx.graph_g4->reset_scorer_zeroed();
         }
         ++out.skips;
@@ -587,6 +605,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     ctx.h2d_s = async_h2d_ring ? h2d_st.s : train_st.s;
     ctx.has_val = has_val;
     ctx.async_h2d_ring = async_h2d_ring;
+    ctx.is_h100 = dev_prof.is_h100;
 
     if (opt.eval_only) {
         if (!has_val) {
@@ -620,19 +639,24 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         PinnedBuffer<float> h_gn_sq(1U);
         PinnedBuffer<std::uint32_t> h_nf(1U);
         PinnedBuffer<std::uint32_t> h_ov(1U);
-        ctx.tws = &tws;
-        ctx.trainer = &trainer;
-        ctx.mb = &mb;
-        ctx.h_perm = &h_perm;
-        ctx.h_lring = &h_lring;
-        ctx.h_gn_sq = &h_gn_sq;
-        ctx.h_nf = &h_nf;
-        ctx.h_ov = &h_ov;
+        BcRunCtx train_ctx = ctx;
+        train_ctx.tws = &tws;
+        train_ctx.trainer = &trainer;
+        train_ctx.mb = &mb;
+        train_ctx.h_perm = &h_perm;
+        train_ctx.h_lring = &h_lring;
+        train_ctx.h_gn_sq = &h_gn_sq;
+        train_ctx.h_nf = &h_nf;
+        train_ctx.h_ov = &h_ov;
         V71BcGraphRunnerG4 graph_g4;
-        ctx.graph_g4 =
-            (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) ? &graph_g4 : nullptr;
+        V71BcGraphRunnerH100 graph_h100;
+        if (dev_prof.is_h100 && opt.precision == PrecisionMode::Bf16Sr) {
+            train_ctx.graph_h100 = &graph_h100;
+        } else if (dev_prof.is_g4 && opt.precision == PrecisionMode::Bf16Sr) {
+            train_ctx.graph_g4 = &graph_g4;
+        }
 
-        run_bc_epochs_v71(ctx);
+        run_bc_epochs_v71(train_ctx);
     }
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {
         run_and_record_eval(ctx);

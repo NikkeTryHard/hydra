@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/config.hpp"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 
@@ -426,6 +428,9 @@ void launch_v71_bc_gather_minibatch(
         return;
     }
     v71_bc_gather_offsets_kernel<<<1U, kGatherThreads, 0U, s>>>(cfg, v);
+    if (detail::query_cur_is_hopper() && try_launch_v71_bc_gather_payload_h100(cfg, v, s)) {
+        return;
+    }
     const auto grid = static_cast<unsigned int>(cfg.batch);
     v71_bc_gather_payload_kernel<<<grid, kGatherThreads, 0U, s>>>(cfg, v);
 }

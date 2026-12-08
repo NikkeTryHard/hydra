@@ -43,6 +43,11 @@ struct V71EncBwdW3Ctx {
     const cudaEvent_t* ev_dw_free = nullptr;
 };
 
+void v71_backward_encoder_w3_g4_range(
+    const V71EncBwdW3Ctx& ctx,
+    const V71ForwardInputs& in,
+    V71EncBwdRange range
+);
 void v71_backward_encoder_w3_g4(const V71EncBwdW3Ctx& ctx, const V71ForwardInputs& in);
 
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
@@ -426,7 +431,11 @@ void backward_belief(const BwdCtx& c, const V71ForwardInputs& in, const V71Backw
     }
 }
 
-void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
+void backward_encoder_range_generic(
+    const BwdCtx& c,
+    const V71ForwardInputs& in,
+    V71EncBwdRange range
+) {
     const V71ModelConfig& cfg = c.p().config();
     const V71ParamIds& ids = c.p().ids();
     const PM pr = c.p().precision();
@@ -442,7 +451,15 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
         const auto su = static_cast<std::size_t>(s_idx);
         c.rms(BT, x, g_id, rs, dy, ws.dy_sub_bank + su * bt_w, ws.mean_da_bank + su * bt_sz);
     };
-    rms_sub(ws.enc_pre_final, ids.final_norm, ws.enc_final_rstd, ws.d_enc_h, cfg.sublayer_count());
+    if (range.run_final_norm) {
+        rms_sub(
+            ws.enc_pre_final,
+            ids.final_norm,
+            ws.enc_final_rstd,
+            ws.d_enc_h,
+            cfg.sublayer_count()
+        );
+    }
     auto pull = [&](int src_k) {
         const float* aq = c.w(ids.attnres_q);
         float* daq = c.g(ids.attnres_q);
@@ -453,7 +470,10 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
         pv.mean_da_bank = ws.mean_da_bank;
         k::launch_v71_sublayer_attnres_pull_bwd({BT, W, Q_ar, Q_ar, cfg.rms_eps}, pv, c.s());
     };
-    for (int l = cfg.depth - 1; l >= 0; --l) {
+    const int l_hi =
+        (range.block_hi < 0 || range.block_hi >= cfg.depth) ? (cfg.depth - 1) : range.block_hi;
+    const int l_lo = std::max(0, range.block_lo);
+    for (int l = l_hi; l >= l_lo; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b_ids = ids.blocks[lu];
         const auto& ba = ws.blocks[lu];
@@ -484,16 +504,18 @@ void backward_encoder(const BwdCtx& c, const V71ForwardInputs& in) {
         c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
         rms_sub(ba.x_attn_in, b_ids.norm_attn, ba.ln_attn_rstd, ws.dx_tmp0, s_attn);
     }
-    pull(0);
-    c.rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
-    detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s());
-    c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
-    c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
+    if (range.run_stem) {
+        pull(0);
+        c.rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
+        detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s());
+        c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
+        c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
+    }
 }
 
 }  // namespace
 
-void V71PolicyTrainer::backward(
+bool V71PolicyTrainer::backward_heads(
     const V71PolicyParams& params,
     V71TrainWorkspace& ws,
     V71OptimState& optim,
@@ -502,7 +524,7 @@ void V71PolicyTrainer::backward(
     cudaStream_t stream
 ) {
     if (in.batch <= 0) {
-        return;
+        return false;
     }
     if (params.precision() != ws.precision) {
         throw std::invalid_argument("V71PolicyTrainer::backward precision mismatch");
@@ -545,15 +567,51 @@ void V71PolicyTrainer::backward(
         backward_belief(ctx, in, grads);
         has_enc_grad = true;
     }
-    if (has_enc_grad) {
-        const bool g4_w3 = g4_bf16 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
-            (ws.v_bank_bf16 != nullptr) && (ws.dy_sub_bank_bf16 != nullptr) && !ws.blocks.empty() &&
-            (ws.blocks[0].ln_attn_bf16 != nullptr);
-        if (g4_w3) {
-            detail::v71_backward_encoder_w3_g4(w3, in);
-        } else {
-            backward_encoder(ctx, in);
-        }
+    return has_enc_grad;
+}
+
+void V71PolicyTrainer::backward_encoder_range(
+    const V71PolicyParams& params,
+    V71TrainWorkspace& ws,
+    V71OptimState& optim,
+    const V71ForwardInputs& in,
+    V71EncBwdRange range,
+    cudaStream_t stream
+) {
+    if (in.batch <= 0) {
+        return;
+    }
+    if (params.precision() != ws.precision) {
+        throw std::invalid_argument("V71PolicyTrainer::backward precision mismatch");
+    }
+    const V71ModelConfig& cfg = params.config();
+    const bool g4_bf16 =
+        (params.precision() == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    auto* acb = aux_cublas_.get();
+    const detail::V71EncBwdW3Ctx
+        w3{&cublas_, acb, &params, &ws, &optim, stream, aux_stream_, ev_dy_ready_, ev_dw_free_};
+    const bool g4_w3 = g4_bf16 && ((cfg.width % 8) == 0) && ((cfg.ff % 8) == 0) &&
+        (ws.v_bank_bf16 != nullptr) && (ws.dy_sub_bank_bf16 != nullptr) && !ws.blocks.empty() &&
+        (ws.blocks[0].ln_attn_bf16 != nullptr);
+    if (g4_w3) {
+        detail::v71_backward_encoder_w3_g4_range(w3, in, range);
+    } else {
+        const BwdCtx ctx{w3, g4_bf16, head_prec};
+        backward_encoder_range_generic(ctx, in, range);
+    }
+}
+
+void V71PolicyTrainer::backward(
+    const V71PolicyParams& params,
+    V71TrainWorkspace& ws,
+    V71OptimState& optim,
+    const V71ForwardInputs& in,
+    const V71BackwardGrads& grads,
+    cudaStream_t stream
+) {
+    if (backward_heads(params, ws, optim, in, grads, stream)) {
+        backward_encoder_range(params, ws, optim, in, V71EncBwdRange{-1, 0, true, true}, stream);
     }
 }
 

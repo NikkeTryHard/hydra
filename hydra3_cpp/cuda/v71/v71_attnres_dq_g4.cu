@@ -8,6 +8,7 @@
 
 #include "detail/v71_vec4_common.cuh"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 
 namespace hydra3::v71::kernels {
 namespace {
@@ -168,6 +169,9 @@ void launch_v71_attnres_dq_bf16_g4(
     }
     if (v.coeff_bf16 == nullptr || v.v_src_bf16 == nullptr || v.dq_out == nullptr) {
         throw std::invalid_argument("v71_attnres_dq_bf16_g4 invalid args");
+    }
+    if (detail::query_cur_is_hopper() && try_launch_v71_attnres_dq_bf16_h100(cfg, v, s)) {
+        return;
     }
 
     const bool use_fast = (cfg.width == kFastWidth) && (v.num_dq <= kMaxFastQ) &&

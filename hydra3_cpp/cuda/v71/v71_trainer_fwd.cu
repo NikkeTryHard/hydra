@@ -7,6 +7,7 @@
 
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/v71/g4_opt.cuh"
+#include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -102,7 +103,9 @@ void V71PolicyTrainer::forward(
     const V71ModelConfig& cfg = params.config();
     const V71ParamIds& ids = params.ids();
     const PrecisionMode prec = params.precision();
-    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool is_h100 = dev_prof.is_h100;
     const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     const int B = in.batch;
     const int BT = B * kTokenCount;
@@ -310,31 +313,47 @@ void V71PolicyTrainer::forward(
         );
         if (g4_w4) {
             lin_pre_bf16_out(BT, 4 * W, W, ba.ln_attn_bf16, b_ids.qgkv_w, ba.qgkv_bf16);
-            const kernels::QkRmsNormBf16G4FwdViews qv{
+            const kernels::AttnG1FusedQkConfig
+                fq_cfg{B, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
+            const kernels::AttnG1FusedQkFwdViews fq_v{
                 ba.qgkv_bf16,
                 pw(b_ids.q_norm),
                 pw(b_ids.k_norm),
-                ba.q_norm_bf16,
-                ba.k_norm_bf16,
-                ba.q_rstd,
-                ba.k_rstd
-            };
-            kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
-            const kernels::AttnG1TcG4FwdViews av{
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
                 ba.attn_gated_bf16,
+                ba.attn_raw_bf16,
                 ba.attn_lse,
-                nullptr,
-                nullptr,
-                ba.q_norm_bf16,
-                ba.k_norm_bf16,
-                ba.qgkv_bf16,
-                ba.attn_raw_bf16
+                ba.q_rstd,
+                ba.k_rstd,
+                nullptr
             };
-            kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            if (!is_h100 ||
+                !kernels::try_launch_v71_attn_g1_fused_qk_fwd_h100(fq_cfg, fq_v, stream)) {
+                const kernels::QkRmsNormBf16G4FwdViews qv{
+                    ba.qgkv_bf16,
+                    pw(b_ids.q_norm),
+                    pw(b_ids.k_norm),
+                    ba.q_norm_bf16,
+                    ba.k_norm_bf16,
+                    ba.q_rstd,
+                    ba.k_rstd
+                };
+                kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
+                const kernels::AttnG1TcG4FwdViews av{
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    ba.attn_gated_bf16,
+                    ba.attn_lse,
+                    nullptr,
+                    nullptr,
+                    ba.q_norm_bf16,
+                    ba.k_norm_bf16,
+                    ba.qgkv_bf16,
+                    ba.attn_raw_bf16
+                };
+                kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            }
             lin_pre_bf16_out(BT, W, W, ba.attn_gated_bf16, b_ids.attn_out_w, ba.attn_out_pre_bf16);
             post_norm(
                 nullptr,
@@ -549,46 +568,61 @@ void V71PolicyTrainer::forward(
             static_cast<std::size_t>(B) * static_cast<std::size_t>(cfg.critic_classes);
         detail::v71_add_inplace_f32(ws.value_4c, ws.d_critic_w0, v4_n, stream);
     }
-    f32_lin(B, cfg.hl_gauss_bins, W, ws.critic_out, ids.critic_hl_w, ids.critic_hl_b, ws.value_hl);
+    if (in.run_value_hl) {
+        f32_lin(
+            B,
+            cfg.hl_gauss_bins,
+            W,
+            ws.critic_out,
+            ids.critic_hl_w,
+            ids.critic_hl_b,
+            ws.value_hl
+        );
+    }
 
     // 6. Separate-Bilinear Belief Heads (B1, B2a, B2b, B3).
     if (!cfg.is_priv_critic && cfg.enable_belief_heads) {
-        const int R = cfg.belief_rank, hb = cfg.hl_gauss_bins, bo = cfg.b3_outcome_classes;
-        auto gather_sl = [&](int start, int cnt) {
-            detail::v71_gather_token_slice(ws.enc_final, ws.dx_tmp0, B, start, cnt, W, stream);
-        };
-        gather_sl(0, kTileFaces);
-        hd_lin(B * kTileFaces, R, W, ws.dx_tmp0, ids.b1_tile_w, -1, ws.b1_tile);
-        hd_lin(B * kTileFaces, R, W, ws.dx_tmp0, ids.b2b_tile_w, -1, ws.b2b_tile);
-        gather_sl(kSelfSeatToken, kSeatTokens);
-        hd_lin(B * kSeatTokens, R, W, ws.dx_tmp0, ids.b1_seat_w, -1, ws.b1_seat);
-        gather_sl(kSelfSeatToken + 1, 3);
-        f32_lin(B * 3, 1, W, ws.dx_tmp0, ids.b2a_w, ids.b2a_b, ws.b2a_logits);
-        hd_lin(B * 3, R, W, ws.dx_tmp0, ids.b2b_seat_w, -1, ws.b2b_seat);
+        const int hb = cfg.hl_gauss_bins, bo = cfg.b3_outcome_classes;
+        if (in.run_belief_b12) {
+            const int R = cfg.belief_rank;
+            auto gather_sl = [&](int start, int cnt) {
+                detail::v71_gather_token_slice(ws.enc_final, ws.dx_tmp0, B, start, cnt, W, stream);
+            };
+            gather_sl(0, kTileFaces);
+            hd_lin(B * kTileFaces, R, W, ws.dx_tmp0, ids.b1_tile_w, -1, ws.b1_tile);
+            hd_lin(B * kTileFaces, R, W, ws.dx_tmp0, ids.b2b_tile_w, -1, ws.b2b_tile);
+            gather_sl(kSelfSeatToken, kSeatTokens);
+            hd_lin(B * kSeatTokens, R, W, ws.dx_tmp0, ids.b1_seat_w, -1, ws.b1_seat);
+            gather_sl(kSelfSeatToken + 1, 3);
+            f32_lin(B * 3, 1, W, ws.dx_tmp0, ids.b2a_w, ids.b2a_b, ws.b2a_logits);
+            hd_lin(B * 3, R, W, ws.dx_tmp0, ids.b2b_seat_w, -1, ws.b2b_seat);
 
-        const kernels::BeliefV71Config bcfg{B, R, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, hb, bo};
-        const float *b1b = pw(ids.b1_bias), *b2b = pw(ids.b2b_bias);
-        const kernels::BeliefV71FwdViews bv{
-            ws.b1_tile,
-            ws.b1_seat,
-            b1b,
-            ws.b2b_tile,
-            ws.b2b_seat,
-            b2b,
-            ws.b1_logits,
-            ws.b2b_logits
-        };
-        kernels::launch_v71_belief_bilinear_fwd(bcfg, bv, stream);
+            const kernels::BeliefV71Config bcfg{B, R, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, hb, bo};
+            const float *b1b = pw(ids.b1_bias), *b2b = pw(ids.b2b_bias);
+            const kernels::BeliefV71FwdViews bv{
+                ws.b1_tile,
+                ws.b1_seat,
+                b1b,
+                ws.b2b_tile,
+                ws.b2b_seat,
+                b2b,
+                ws.b1_logits,
+                ws.b2b_logits
+            };
+            kernels::launch_v71_belief_bilinear_fwd(bcfg, bv, stream);
+        }
 
-        detail::v71_gather_b3_pair(ws.enc_final, ws.b3_in, B, W, stream);
-        hd_lin(B, 256, 2 * W, ws.b3_in, ids.b3_in_w, -1, ws.b3_pre);
-        kernels::launch_v71_gelu_erff_fwd(
-            {B, 256, true},
-            {ws.b3_pre, pw(ids.b3_in_b), ws.b3_act, ws.b3_pre, nullptr, nullptr},
-            stream
-        );
-        f32_lin(B, hb, 256, ws.b3_act, ids.b3_hl_w, ids.b3_hl_b, ws.b3_hl_logits);
-        f32_lin(B, bo, 256, ws.b3_act, ids.b3_cls_w, ids.b3_cls_b, ws.b3_cls_logits);
+        if (in.run_belief_b3) {
+            detail::v71_gather_b3_pair(ws.enc_final, ws.b3_in, B, W, stream);
+            hd_lin(B, 256, 2 * W, ws.b3_in, ids.b3_in_w, -1, ws.b3_pre);
+            kernels::launch_v71_gelu_erff_fwd(
+                {B, 256, true},
+                {ws.b3_pre, pw(ids.b3_in_b), ws.b3_act, ws.b3_pre, nullptr, nullptr},
+                stream
+            );
+            f32_lin(B, hb, 256, ws.b3_act, ids.b3_hl_w, ids.b3_hl_b, ws.b3_hl_logits);
+            f32_lin(B, bo, 256, ws.b3_act, ids.b3_cls_w, ids.b3_cls_b, ws.b3_cls_logits);
+        }
     }
 }
 

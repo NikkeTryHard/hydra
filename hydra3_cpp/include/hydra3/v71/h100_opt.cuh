@@ -2,6 +2,11 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
 #include "hydra3/v71/g4_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 
@@ -12,6 +17,60 @@ namespace hydra3::v71::kernels {
 // the launch, or false to fall through to the untouched G4 / RTX 5070 kernel.
 // Never overwrite tuned RTX 5070 or RTX PRO 6000 G4 kernels for Hopper changes.
 
+// ============================================================================
+// Deep Kernel 1: Fused QK-RMSNorm + FlashAttn-G1 (T=39, H=8, HD=64)
+// ============================================================================
+struct AttnG1FusedQkConfig {
+    int batch = 0;
+    int seq_len = 39;
+    int heads = 8;
+    int head_dim = 64;
+    float scale = 0.125F;
+    float rms_eps = 1.0e-6F;
+    bool compute_health = false;
+};
+
+struct AttnG1FusedQkFwdViews {
+    const __nv_bfloat16* qgkv_bf16 = nullptr;  // [BT, 4W] (Q | G | K | V)
+    const float* q_gamma = nullptr;  // [H, 64] FP32
+    const float* k_gamma = nullptr;  // [H, 64] FP32
+    __nv_bfloat16* out_gated_bf16 = nullptr;  // [BT, W]
+    __nv_bfloat16* attn_raw_bf16_out = nullptr;  // [BT, W]
+    float* lse_out = nullptr;  // [B, H, 39]
+    float* q_rstd_out = nullptr;  // [BT, H]
+    float* k_rstd_out = nullptr;  // [BT, H]
+    float* g1_head_stats = nullptr;  // optional [H, 4]
+};
+
+struct AttnG1FusedQkBwdViews {
+    const __nv_bfloat16* qgkv_bf16 = nullptr;  // [BT, 4W]
+    const __nv_bfloat16* attn_raw_bf16 = nullptr;  // [BT, W]
+    const __nv_bfloat16* d_out_gated_bf16 = nullptr;  // [BT, W]
+    const float* q_gamma = nullptr;  // [H, 64]
+    const float* k_gamma = nullptr;  // [H, 64]
+    const float* q_rstd = nullptr;  // [BT, H]
+    const float* k_rstd = nullptr;  // [BT, H]
+    const float* lse = nullptr;  // [B, H, 39]
+    __nv_bfloat16* dqgkv_bf16_out = nullptr;  // [BT, 4W] (writes dQ, dG, dK, dV)
+    float* dq_gamma_out = nullptr;  // [H, 64] FP32
+    float* dk_gamma_out = nullptr;  // [H, 64] FP32
+};
+
+[[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_fwd_h100(
+    const AttnG1FusedQkConfig& cfg,
+    const AttnG1FusedQkFwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_attn_g1_fused_qk_bwd_h100(
+    const AttnG1FusedQkConfig& cfg,
+    const AttnG1FusedQkBwdViews& v,
+    cudaStream_t stream
+);
+
+// ============================================================================
+// Core Hopper Norm / GELU / QK-Norm / PMA4 / AttnRes / Attn-G1 / Optimizer
+// ============================================================================
 [[nodiscard]] bool try_launch_v71_rmsnorm_fwd_bf16_h100(
     const RmsNormConfig& cfg,
     const RmsNormBf16G4FwdViews& v,
@@ -33,6 +92,12 @@ namespace hydra3::v71::kernels {
 [[nodiscard]] bool try_launch_v71_gelu_erff_bwd_bf16_h100(
     const GeluErffConfig& cfg,
     const GeluBf16G4Views& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_qk_rmsnorm_fwd_bf16_h100(
+    const QkRmsNormConfig& cfg,
+    const QkRmsNormBf16G4FwdViews& v,
     cudaStream_t stream
 );
 
@@ -69,6 +134,12 @@ namespace hydra3::v71::kernels {
     cudaStream_t stream
 );
 
+[[nodiscard]] bool try_launch_v71_attnres_dq_bf16_h100(
+    const SublayerAttnResConfig& cfg,
+    const AttnResDqBf16G4Views& v,
+    cudaStream_t stream
+);
+
 [[nodiscard]] bool try_launch_v71_attn_g1_fwd_tc_h100(
     const AttnG1Config& cfg,
     const AttnG1TcG4FwdViews& v,
@@ -86,7 +157,8 @@ namespace hydra3::v71::kernels {
     std::size_t total_numel,
     float* d_norm_sq_out,
     std::uint32_t* d_nonfinite_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float grad_scale = 1.0F
 );
 
 [[nodiscard]] bool try_launch_v71_cautious_adamw_step_h100(
@@ -97,4 +169,128 @@ namespace hydra3::v71::kernels {
     cudaStream_t stream
 );
 
+// ============================================================================
+// Deep Kernel 4: Dual-Matrix SimBaV2 Projection (PDL) & Vectorized Tail Kernels
+// ============================================================================
+struct SimBaV2DualProjConfig {
+    int rows = 512;
+    int cols = 512;
+    float eps = 1.0e-6F;
+};
+
+struct SimBaV2DualProjViews {
+    float* w1_f32 = nullptr;
+    __nv_bfloat16* w1_bf16 = nullptr;
+    const float* g1_f32 = nullptr;
+    float* w2_f32 = nullptr;
+    __nv_bfloat16* w2_bf16 = nullptr;
+    const float* g2_f32 = nullptr;
+    const std::uint32_t* nonfinite_flag = nullptr;
+};
+
+[[nodiscard]] bool try_launch_v71_simbav2_weight_l2_proj_dual_h100(
+    const SimBaV2DualProjConfig& cfg,
+    const SimBaV2DualProjViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_scorer_edit_gather_fwd_h100(
+    const ScorerEditV71Config& cfg,
+    const ScorerEditV71FwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_scorer_edit_gather_bwd_h100(
+    const ScorerEditV71Config& cfg,
+    const ScorerEditV71BwdViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_bc_gather_payload_h100(
+    const BcV71GatherConfig& cfg,
+    const BcV71GatherViews& v,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_roles_bwd_accum_h100(
+    const float* d_stem,
+    float* d_roles,
+    int batch,
+    int seq_len,
+    int width,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_bias_bwd_accum_h100(
+    const float* dy,
+    float* dbias,
+    int rows,
+    int cols,
+    cudaStream_t stream
+);
+
+[[nodiscard]] bool try_launch_v71_roles_and_bias_bwd_accum_bf16_h100(
+    const __nv_bfloat16* d_stem_bf16,
+    float* d_roles,
+    float* d_bias,
+    int batch,
+    int seq_len,
+    int width,
+    cudaStream_t stream
+);
+
 }  // namespace hydra3::v71::kernels
+
+namespace hydra3::v71 {
+
+// ============================================================================
+// Hopper Split-Stage CUDA Graph Runner (5-Bucket Overlapped DDP + Tight Buckets)
+// ============================================================================
+struct V71DdpBucketSpan {
+    std::size_t off_elems = 0U;
+    std::size_t numel = 0U;
+};
+
+struct V71DdpStagePlan {
+    int num_stages = 0;  // 5 for depth=8; 3 for depth=2; 2 for depth=1
+    std::array<V71EncBwdRange, 4> enc_ranges{};  // stages 1 .. num_stages-1
+    std::array<std::array<V71DdpBucketSpan, 2>, 5> buckets{};
+    std::array<int, 5> bucket_spans{};  // 1 for stages 0..n-2, 2 for final stage (4a + 4b)
+};
+
+[[nodiscard]] V71DdpStagePlan make_v71_ddp_stage_plan(const V71PolicyParams& params);
+
+class V71BcGraphRunnerH100 {
+public:
+    V71BcGraphRunnerH100();
+    ~V71BcGraphRunnerH100();
+    V71BcGraphRunnerH100(const V71BcGraphRunnerH100&) = delete;
+    V71BcGraphRunnerH100& operator=(const V71BcGraphRunnerH100&) = delete;
+    V71BcGraphRunnerH100(V71BcGraphRunnerH100&&) = delete;
+    V71BcGraphRunnerH100& operator=(V71BcGraphRunnerH100&&) = delete;
+
+    // Unified single-graph execution with tighter Hopper [8B, 10B, 12B, 16B] buckets,
+    // zero-sync async label_smoothing update, and dead-forward-head gating.
+    void run_microbatch(const V71BcGraphMicroArgs& args, cudaStream_t stream);
+
+    // Multi-stage split-graph execution for overlapped bucketed DDP AllReduce.
+    // Records stage_evs[k] on `stream` immediately after stage k finishes (including
+    // internal aux_stream join), for k = 0 .. plan.num_stages - 1.
+    void run_microbatch_split(
+        const V71BcGraphMicroArgs& args,
+        const V71DdpStagePlan& plan,
+        const cudaEvent_t* stage_evs,
+        cudaStream_t stream
+    );
+
+    void invalidate();
+    void reset_scorer_zeroed() noexcept;
+    [[nodiscard]] std::uint64_t graph_replays() const noexcept;
+    [[nodiscard]] std::uint64_t eager_fallbacks() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace hydra3::v71
