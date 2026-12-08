@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hygiene gate for hydra3_cpp/: line caps, clang-format, pragmas, tcgen05, params, FP8 slots."""
+"""Hygiene gate for hydra3_cpp/: line caps, format, pragmas, tcgen05, params, FP8, GPU isolation."""
 
 import os
 import re
@@ -8,14 +8,84 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 PRAGMA_RE = re.compile(
     r"#pragma[ \t]+(?:(?:GCC|clang)[ \t]+diagnostic[ \t]+ignored|nv_diag_suppress)"
 )
 TCGEN05_RE = re.compile(r"\btcgen05\b", re.ASCII)
 COMMENT_STR_RE = re.compile(
-    r'R"([^\s()\\]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+    r'R"([^\s()\\]{0,16})\(.*?\)\1"'
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])*'"
+    r"|//[^\n]*"
+    r"|/\*.*?\*/",
     re.DOTALL,
+)
+INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^">]+)[">]', re.MULTILINE)
+
+
+class IsolationRule(NamedTuple):
+    name: str
+    prefixes: tuple[str, ...]
+    exact: frozenset[str]
+    inc_pat: re.Pattern[str]
+    code_pat: re.Pattern[str] | None = None
+
+
+GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
+    IsolationRule(
+        name="v71/common",
+        prefixes=("hydra3_cpp/cuda/v71/common/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"v71/arch/|g4_opt|h100_opt|h100_ffn_evt|h100_ptx|h100_env"),
+        code_pat=re.compile(
+            r"\b(?:is_h100|query_cur_is_hopper|HopperH100|BlackwellG4"
+            r"|try_launch_v71_[A-Za-z0-9_]*_h100(?:_[A-Za-z0-9_]*)?)\b"
+            r"|\bg4_impl\s*::",
+            re.ASCII,
+        ),
+    ),
+    IsolationRule(
+        name="v71/arch/g4",
+        prefixes=("hydra3_cpp/cuda/v71/arch/g4/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"arch/h100|h100"),
+        code_pat=re.compile(
+            r"\b(?:is_h100|query_cur_is_hopper|HopperH100"
+            r"|try_launch_v71_[A-Za-z0-9_]*_h100(?:_[A-Za-z0-9_]*)?"
+            r"|query_cur_bwd_sm_count)\b",
+            re.ASCII,
+        ),
+    ),
+    IsolationRule(
+        name="v71/arch/h100",
+        prefixes=("hydra3_cpp/cuda/v71/arch/h100/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"arch/g4|g4_opt"),
+        code_pat=re.compile(
+            r"\bg4_impl\s*::"
+            r"|\b(?:launch_v71_[A-Za-z0-9_]*_g4(?:_[A-Za-z0-9_]*)?|BlackwellG4)\b",
+            re.ASCII,
+        ),
+    ),
+    IsolationRule(
+        name="v71/arch/h100 header",
+        prefixes=(),
+        exact=frozenset(
+            {
+                "hydra3_cpp/include/hydra3/v71/arch/h100_opt.cuh",
+                "hydra3_cpp/include/hydra3/v71/arch/h100_ffn_evt.cuh",
+            }
+        ),
+        inc_pat=re.compile(r"arch/g4|g4_opt"),
+    ),
+    IsolationRule(
+        name="v71/arch/g4 header",
+        prefixes=(),
+        exact=frozenset({"hydra3_cpp/include/hydra3/v71/arch/g4_opt.cuh"}),
+        inc_pat=re.compile(r"arch/h100|h100"),
+    ),
 )
 GLOBAL_RE, LAUNCH_RE = re.compile(r"__global__"), re.compile(r"launch_[A-Za-z0-9_]+")
 IDENT_RE, WS_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII), re.compile(r"\s*")
@@ -159,6 +229,40 @@ def find_signatures(clean: str) -> list[tuple[str, str, int, int]]:
     return out
 
 
+def strip_comments(raw: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        return (" " + "\n" * s.count("\n") + " ") if s.startswith(("//", "/*")) else s
+
+    return COMMENT_STR_RE.sub(_repl, raw)
+
+
+def check_gpu_isolation(rel: str, raw: str, clean: str) -> list[str]:
+    out: list[str] = []
+    no_comments: str | None = None
+    for rule in GPU_ISOLATION_RULES:
+        if rel not in rule.exact and not any(rel.startswith(p) for p in rule.prefixes):
+            continue
+        if no_comments is None:
+            no_comments = strip_comments(raw)
+        for m in INCLUDE_RE.finditer(no_comments):
+            hdr = m.group(1)
+            if rule.inc_pat.search(hdr):
+                ln = no_comments.count("\n", 0, m.start()) + 1
+                out.append(
+                    f"FAIL: GPU isolation violation ({rule.name}): {rel}:{ln}: "
+                    f"forbidden #include '{hdr}'"
+                )
+        if rule.code_pat is not None:
+            for m in rule.code_pat.finditer(clean):
+                ln = clean.count("\n", 0, m.start()) + 1
+                out.append(
+                    f"FAIL: GPU isolation violation ({rule.name}): {rel}:{ln}: "
+                    f"forbidden reference '{m.group(0)}'"
+                )
+    return out
+
+
 def bad_lines(path: Path, raw: str, pat: re.Pattern[str], msg: str) -> list[str]:
     hits = (
         [f"{path}:{n}:{ln}" for n, ln in enumerate(raw.split("\n"), 1) if pat.search(ln)]
@@ -249,6 +353,7 @@ def main() -> int:
                     for m in pat.finditer(clean)
                     if not (wb and m.start() and clean[m.start() - 1] in WORD_CH)
                 ]
+            fails += check_gpu_isolation(rel, raw, clean)
         cf_res = [f.result() for f in cf_futs]
     for r in cf_res:
         sys.stdout.buffer.write(r.stdout)

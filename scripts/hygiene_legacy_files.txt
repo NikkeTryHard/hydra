@@ -61,14 +61,10 @@ hydra3_cpp/cuda/v8/v8_smoldiff_fwd.cu
 hydra3_cpp/cuda/v8/v8_swiglu_quant_moe.cu
 hydra3_cpp/include/hydra3/trainer.hpp
 hydra3_cpp/src/bc_eval.cpp
-hydra3_cpp/src/checkpoint.cpp
 hydra3_cpp/src/cli_bc.cpp
-hydra3_cpp/src/cli_common.cpp
-hydra3_cpp/src/cli_common.hpp
 hydra3_cpp/src/cli_ppo.cpp
 hydra3_cpp/src/evaluator.cpp
 hydra3_cpp/src/io_safetensors.cpp
-hydra3_cpp/src/ppo_diag.cpp
 hydra3_cpp/src/ppo_league.cpp
 hydra3_cpp/tests/gtest_attn.cu
 hydra3_cpp/tests/gtest_bc_upgrade.cu

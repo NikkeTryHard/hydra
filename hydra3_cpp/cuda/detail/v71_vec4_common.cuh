@@ -2,11 +2,8 @@
 
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-
-#include "hydra3/g4_profile.hpp"
 
 namespace hydra3::v71::kernels::detail {
 
@@ -33,12 +30,6 @@ namespace hydra3::v71::kernels::detail {
     return cached_sm;
 }
 
-[[nodiscard]] inline int query_cur_bwd_sm_count() noexcept {
-    const int sm = query_cur_sm_count();
-    const int res = hydra3::query_h100_ddp_reserved_sms();
-    return std::max(1, sm - res);
-}
-
 [[nodiscard]] inline std::size_t query_cur_l2_bytes() noexcept {
     static thread_local int cached_dev = -1;
     static thread_local std::size_t cached_l2 = 0U;
@@ -57,26 +48,6 @@ namespace hydra3::v71::kernels::detail {
         cached_dev = dev;
     }
     return cached_l2;
-}
-
-[[nodiscard]] inline bool query_cur_is_hopper() noexcept {
-    static thread_local int cached_dev = -1;
-    static thread_local bool cached_hopper = false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (dev != cached_dev) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        cached_hopper = (major == 9);
-        cached_dev = dev;
-    }
-    return cached_hopper;
 }
 
 __device__ __forceinline__ bool is_aligned16(const void* p) {

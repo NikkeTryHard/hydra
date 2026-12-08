@@ -1,0 +1,410 @@
+string(JOIN "," _mahcu_req_csv ${MAHCU_SPILL_REQUIRED_ARCHS})
+string(JOIN "," _hydra3_req_csv ${HYDRA3_SPILL_REQUIRED_ARCHS})
+string(JOIN "," _forbid_csv ${HYDRA3_SPILL_FORBID_ARCHS})
+set(_mahcu_spill_flags "--require-archs=${_mahcu_req_csv}")
+set(_hydra3_spill_flags "--require-archs=${_hydra3_req_csv}")
+if(NOT "${_forbid_csv}" STREQUAL "")
+    list(APPEND _mahcu_spill_flags "--forbid-archs=${_forbid_csv}")
+    list(APPEND _hydra3_spill_flags "--forbid-archs=${_forbid_csv}")
+endif()
+
+add_test(NAME mahcu_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
+)
+set_tests_properties(mahcu_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME mahcu_v71_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_wire>
+        packet_v71_shanten_kernel
+        packet_v71_core_kernel
+        extract_v71_priv_and_belief_kernel
+)
+set_tests_properties(mahcu_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_kernels>
+        v71_rmsnorm_fwd_kernel
+        v71_rmsnorm_bwd_kernel
+        v71_gelu_erff_fwd_kernel
+        v71_gelu_erff_bwd_kernel
+        v71_qk_rmsnorm_fwd_kernel
+        v71_qk_rmsnorm_bwd_kernel
+        v71_attn_g1_fwd_fp32_kernel
+        v71_attn_g1_bwd_fp32_kernel
+        v71_sublayer_attnres_fwd_kernel
+        v71_sublayer_attnres_bwd_kernel
+        v71_sublayer_attnres_pull_bwd_kernel
+        v71_sublayer_attnres_pull_bwd_fast_kernel
+        v71_scorer_edit_gather_fwd_kernel
+        v71_scorer_edit_gather_bwd_kernel
+        v71_scorer_dot_softcap_fwd_kernel
+        v71_scorer_dot_softcap_bwd_kernel
+        v71_pma4_fwd_kernel
+        v71_pma4_bwd_kernel
+        v71_simbav2_fwd_kernel
+        v71_simbav2_bwd_kernel
+        v71_simbav2_weight_l2_proj_kernel
+        v71_hl_gauss_loss_bwd_kernel
+        v71_belief_bilinear_fwd_kernel
+        v71_belief_bilinear_bwd_kernel
+        v71_belief_loss_bwd_kernel
+        v71_grad_norm_sq_kernel
+        v71_cautious_adamw_step_kernel
+        v71_cast_f32_to_bf16_kernel
+        v71_cast_bf16_to_f32_kernel
+        v71_muon_prep_kernel
+        v71_muon_frob_norm_kernel
+        v71_muon_gram_kernel
+        v71_muon_ax_kernel
+        v71_muon_ns_combine_kernel
+        v71_muon_apply_kernel
+)
+set_tests_properties(hydra3_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_bc_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_bc_loss>
+        v71_bc_loss_bwd_kernel
+        v71_bc_eval_metrics_kernel
+        v71_bc_gather_offsets_kernel
+        v71_bc_gather_payload_kernel
+)
+set_tests_properties(hydra3_v71_bc_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_rl_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_rl>
+        v71_semi_mdp_gae_grp_kernel
+        v71_kyoku_crn_loo_shrink_kernel
+        v71_dr_grpo_norm_kernel
+        v71_rl_dapo_cispo_kl_loss_kernel
+        v71_ema_update_vec4_kernel
+        v71_gather_unpack_mb_kernel
+        v71_league_pfsp_scatter_kernel
+        v71_token_pack_64_kernel
+        v71_token_unpack_64_kernel
+)
+set_tests_properties(hydra3_v71_rl_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_phase5_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase5>
+        v71_vrpo_expected_sarsa_adv_kernel
+        v71_vrpo_q_head_fwd_kernel
+        v71_vrpo_q_head_bwd_kernel
+        v71_vrpo_recompute_v_exp_kernel
+        v71_pikl_rerank_kernel
+        v71_all_last_pmcpa_kernel
+)
+set_tests_properties(hydra3_v71_phase5_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_v71_phase6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase6_rtx5070>
+        v71_rmsnorm_quant_ue8m0_1x32_kernel
+        v71_gelu_erff_quant_ue8m0_1x32_kernel
+        v71_quant_f32_to_ue8m0_1x32_kernel
+)
+set_tests_properties(hydra3_v71_phase6_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
+add_test(NAME hydra3_nn_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_parity_test>
+        attn_fwd_qkv_bf16_kernel
+        attn_bwd_qkv_bf16_kernel
+        attn_fwd_qkv_fp8_d32_h4_kernel
+        attn_bwd_qkv_fp8_d32_h4_kernel
+        ln_fwd_bf16_d128_kernel
+        ln_fwd_bf16_to_fp8_d128_kernel
+        embed_ln_bf16_kernel
+        ln_bwd_bf16_d128_kernel
+        ln_bwd_bf16_d128_stage1_kernel
+        ln_bwd_bf16_d128_stage1_t32_kernel
+        add_ln_fwd_bf16_d128_kernel
+        add_ln_fwd_bf16_to_fp8_d128_kernel
+        add_ln_fwd_bf16_kernel
+        ln_fwd_bf16_to_fp8_wide_kernel
+        add_ln_fwd_bf16_to_fp8_w_kernel
+        add_ln_fwd_bf16_to_fp8_wide_kernel
+        ln_bwd_bf16_to_fp8_wide_kernel
+        ln_bwd_bf16_w_kernel
+        cat2_ln_fwd_bf16_kernel
+        dgelu_bgrad_kernel
+        dgelu_bgrad_bf16_to_fp8_e5m2_vec4_kernel
+        dgelu_bgrad_i8_to_fp8_e5m2_vec8_kernel
+        fused_desc_edit_fwd_kernel
+        fused_desc_edit_bwd_kernel
+        fused_desc_edit_bwd_bf16_d128_kernel
+        scorer_edit_mlp_fwd_bf16_kernel
+        scorer_edit_mlp_bwd_bf16_kernel
+        bf16_dw_splitk_kernel
+        critic_fwd_bf16_kernel
+        g1_attn_gate_fwd_bf16_kernel
+        g1_attn_gate_fwd_bf16_vec8_kernel
+        g1_attn_gate_bwd_kernel
+        g1_attn_gate_bwd_bf16_hd64_kernel
+        g1_gate_proj_dx_kernel
+        g1_gate_proj_dx_bf16_vec8_kernel
+        g1_gate_proj_dw_kernel
+        g1_gate_proj_dw_bf16_vec4_kernel
+        g1_gate_proj_dw_bf16_vec_kernel
+        block_attnres_fwd_kernel
+        block_attnres_fwd_ln_bf16_w_kernel
+        block_attnres_delta_fwd_ln_bf16_w_kernel
+        block_attnres_bwd_kernel
+        block_attnres_bwd_bf16_w_kernel
+        accum_block_delta_kernel
+        accum_block_delta_bf16_vec8_kernel
+        bf16_add_inplace_vec8_kernel
+        bf16_to_fp8_e5m2_bgrad_kernel
+        critic_head_c_fwd_kernel
+        critic_head_c_bwd_dx_kernel
+        extract_tiles_fp8_and_seats_bf16_vec4_kernel
+        reduce_fp8_weight_amax_kernel
+        quantize_fp8_weights_kernel
+        reduce_amax_bf16_vec8_kernel
+        bf16_to_fp8_vec8_kernel
+        gelu_bf16_to_fp8_vec8_kernel
+        gelu_bf16_to_fp8_delayed_vec8_kernel
+        gelu_bf16_to_fp8_delayed_vec16_kernel
+        bf16_to_fp8_e4m3_delayed_vec8_kernel
+        bf16_to_fp8_e4m3_delayed_vec16_kernel
+        bf16_to_fp8_e5m2_delayed_vec8_kernel
+        bf16_to_fp8_e5m2_delayed_vec16_kernel
+        fp8_update_delayed_scales_kernel
+        mxfp8_k128_persistent_kernel
+        mxfp8_k128_bf16_persistent_kernel
+        mxfp8_n128_persist_add_ln_fp8_kernel
+        mxfp8_n128_k384_add_ln_kernel
+        mxfp8_n128_k384_dx_ln_bwd_kernel
+        mxfp8_n128_k384_dx_bf16_kernel
+        mxfp8_dw_splitk_kernel
+        mxfp8_dw_tma_splitk_kernel
+        mxfp8_ffn_ws288_fwd_kernel
+        mxfp8_ffn_ws288_ff2_dx_kernel
+        attn_fwd_qkv_fp8_d64_h8_kernel
+        attn_bwd_qkv_fp8_g1_kernel
+        ln_bwd_attnres_bwd_bf16_w_kernel
+        add_role_ln_attnres1_fwd_bf16_w512_kernel
+        fused_desc_edit_fwd_bf16_w512_kernel
+        fused_desc_edit_bwd_bf16_w512_kernel
+        ragged_sample_or_argmax_f32_kernel
+        ppo_or_bc_loss_bwd_kernel
+        adamw_vec4_kernel
+)
+set_tests_properties(hydra3_nn_zero_spill PROPERTIES LABELS "cpu;spill" COST 12)
+
+add_test(NAME hydra3_mxfp8_ffn_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_mxfp8>
+        mxfp8_ffn_ws288_fwd_kernel
+        mxfp8_ffn_ws288_ff2_dx_kernel
+)
+set_tests_properties(hydra3_mxfp8_ffn_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME hydra3_v7_rl_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v7_rl>
+        compute_gae_and_stats_kernel
+        compute_easyppo_crn_weights_kernel
+        normalize_easyppo_crn_weights_kernel
+        build_abs_adv_hist_kernel
+        finalize_adv_and_weights_kernel
+        bc_eval_metrics_kernel
+        bc_eval_metrics_rich_kernel
+        compute_anchor_logp_kernel
+        league_sample_and_append_kernel
+        league_append_cand_to_archive_kernel
+        league_sample_scatter_kernel
+        quantize_bf16_to_nvfp4_swizzled_kernel
+        quantize_nvfp4_weights_batch_kernel
+        ppo_rollout_diag_dec_kernel
+        ppo_rollout_diag_game_kernel
+        compute_regime_adv_stats_kernel
+        apply_regime_adv_norm_kernel
+)
+set_tests_properties(hydra3_v7_rl_zero_spill PROPERTIES LABELS "cpu;spill")
+
+add_test(NAME hydra3_v8_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v8_kernels>
+        v8_smolgen_bias_fwd_kernel
+        v8_smolgen_bias_bwd_kernel
+        v8_graph_smoldiff_g1_fwd_kernel
+        v8_graph_smoldiff_g1_bwd_kernel
+        v8_qk_clip_scale_kernel
+        v8_block_attnres_rmsnorm_fwd_kernel
+        v8_block_attnres_rmsnorm_bwd_kernel
+        v8_swiglu_act_quant_fwd_kernel
+        v8_swiglu_act_bwd_kernel
+        v8_quant_row_ue8m0_1x128_kernel
+        v8_quant_row_ue8m0_1x32_kernel
+        v8_quant_dual_row_col_ue8m0_kernel
+        v8_transpose_fp8_w_128x128_kernel
+        v8_det_phasemoe_route_gather_kernel
+        v8_det_phasemoe_combine_ramp_fwd_kernel
+        v8_det_phasemoe_combine_ramp_bwd_kernel
+        sm_120a:v8_mxfp8_gemm_1x32_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_dx_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_smallm_sm120a_kernel
+        sm_120a:v8_mxfp8_m_grouped_gemm_1x32_sm120a_kernel
+        sm_120a:v8_mxfp8_gemm_dw_splitk_sm120a_kernel
+        sm_120a:v8_mxfp8_k_grouped_gemm_dw_sm120a_kernel
+        sm_90a:v8_fp8_gemm_1d2d_sm90a_kernel
+        sm_90a:v8_fp8_m_grouped_gemm_1d2d_sm90a_kernel
+        sm_90a:v8_fp8_gemm_1d1d_dw_sm90a_kernel
+        sm_90a:v8_fp8_k_grouped_gemm_1d1d_dw_sm90a_kernel
+        v8_cd1_bregman_dykstra_4x37_fwd_kernel
+        v8_cd1_schur_4x4_vjp_bwd_kernel
+        v8_rblsmc_quiet_update_kernel
+        v8_smc_seatwise_resample_rsmc_kernel
+        v8_mbgfn_easy_first_step_kernel
+        v8_mbgfn_remdm_cross_seat_mh_kernel
+        v8_warp_slab_gumbel_pikl_kernel
+        v8_warp_slab_mel_rollout_hot_kernel
+        v8_warp_slab_mel_cold_score_kernel
+        v8_ponder_vector_js_blend_kernel
+        v8_sh_opmmd_vr_noswap_ce_kernel
+        v8_blahut_arimoto_mi_pool_kernel
+        v8_simbav2_block_fwd_kernel
+        v8_simbav2_block_bwd_kernel
+        v8_simbav2_weight_l2_proj_kernel
+        v8_hl_gauss_loss_bwd_kernel
+        v8_belief_b1_b4_fwd_kernel
+        v8_belief_b1_b4_bwd_kernel
+        v8_deltanet_m2_16x16_step_kernel
+        v8_muon_momentum_prep_kernel
+        v8_muonclip_apply_vec4_kernel
+        v8_cautious_adamw_vec4_kernel
+        v8_pcgrad_precond_dot_kernel
+        v8_component_gradnorm3_kernel
+        v8_b2b_rb_gsmd_target_kernel
+        v8_jackknife_snr_rl_loss_kernel
+        v8_cd6_per_priority_update_kernel
+)
+set_tests_properties(hydra3_v8_zero_spill PROPERTIES LABELS "cpu;spill;v8")
+
+add_test(NAME hydra3_g4_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4>
+        mxfp8_ffn_ws288_ff2_dx_g4_kernel
+        ln_bwd_attnres_bwd_w512_g4_kernel
+        block_attnres_delta_fwd_ln_w512_g4_kernel
+        ln_bwd_bf16_w512_g4_kernel
+        add_ln_fwd_bf16_to_fp8_w512_g4_kernel
+        g1_gate_proj_dw_g4_kernel
+)
+set_tests_properties(hydra3_g4_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
+add_test(NAME hydra3_g4_wave3_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave3>
+        attn_bwd_qkv_fp8_g1_g4_kernel
+        fused_desc_edit_bwd_bf16_w512_g4_kernel
+)
+set_tests_properties(hydra3_g4_wave3_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
+add_test(NAME hydra3_g4_wave4_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave4>
+        mxfp8_dw_tma_splitk_g4_kernel
+        fp8_transpose_u8_smem_kernel
+)
+set_tests_properties(hydra3_g4_wave4_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
+add_test(NAME hydra3_g4_wave5_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave5>
+        mxfp8_gemm_tma_g4_kernel
+        g1_gate_proj_dw_g4_kernel
+        mxfp8_ffn_ws288_fwd_g4_kernel
+)
+set_tests_properties(hydra3_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
+add_test(NAME hydra3_g4_wave6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_g4_wave6>
+        attnres_bwd_exact_defer_g4_kernel
+        attnres_bwd_exact_flush_g4_kernel
+)
+set_tests_properties(hydra3_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;g4")
+
+add_test(NAME hydra3_v71_g4_wave2_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave2>
+        v71_attn_g1_fwd_bf16_tc_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+        v71_rmsnorm_fwd_bf16_g4_kernel
+        v71_rmsnorm_bwd_bf16_g4_kernel
+        v71_gelu_erff_fwd_bf16_g4_kernel
+        v71_gelu_erff_bwd_bf16_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave2_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave3_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave3>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_qk_rmsnorm_bwd_bf16_g4_hd64_kernel
+        v71_qk_rmsnorm_bwd_bf16_g4_generic_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave3_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave4_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave4>
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_qk_rmsnorm_fwd_bf16_g4_hd64_kernel
+        v71_qk_rmsnorm_fwd_bf16_g4_generic_kernel
+        v71_gelu_erff_bwd_bf16_g4_kernel
+        v71_attn_g1_fwd_bf16_tc_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave4_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave5_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave5>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_rmsnorm_bwd_bf16_g4_kernel
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave5_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_g4_wave6_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_g4_wave6>
+        v71_attnres_rmsnorm_fwd_bf16_g4_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_g4_kernel
+        v71_attnres_dq_bf16_g4
+        v71_qk_rmsnorm_bwd_bf16_g4
+        v71_gelu_erff_fwd_bf16_g4
+        v71_gelu_erff_bwd_bf16_g4
+        v71_attn_g1_bwd_bf16_tc_g4_kernel
+)
+set_tests_properties(hydra3_v71_g4_wave6_zero_spill PROPERTIES LABELS "cpu;spill;v71;g4")
+
+add_test(NAME hydra3_v71_h100_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_h100>
+        v71_rmsnorm_fwd_bf16_h100_kernel
+        v71_rmsnorm_bwd_bf16_h100_kernel
+        v71_gelu_erff_fwd_bf16_h100_f8_kernel
+        v71_gelu_erff_bwd_bf16_h100_f8_kernel
+        v71_qk_rmsnorm_fwd_bf16_h100_w512_hd64_kernel
+        v71_qk_rmsnorm_bwd_bf16_h100_w512_hd64_kernel
+        v71_pma4_fwd_h100_kernel
+        v71_pma4_bwd_h100_kernel
+        v71_attnres_rmsnorm_fwd_bf16_h100_kernel
+        v71_attnres_pull_postnorm_bwd_bf16_h100_kernel
+        v71_attnres_dq_bf16_h100_kernel
+        v71_attn_g1_fwd_bf16_tc_h100_kernel
+        v71_attn_g1_bwd_bf16_tc_h100_kernel
+        v71_attn_g1_fused_qk_fwd_h100_kernel
+        v71_attn_g1_fused_qk_bwd_h100_kernel
+        v71_grad_norm_sq_h100_kernel
+        v71_cautious_adamw_step_h100_kernel
+        v71_simbav2_weight_l2_proj_dual_h100_kernel
+        v71_scorer_edit_gather_fwd_h100_kernel
+        v71_scorer_edit_gather_bwd_h100_kernel
+        v71_bc_gather_payload_h100_kernel
+        v71_roles_and_bias_bwd_accum_bf16_h100_kernel
+        v71_gather_token_slice_h100_kernel
+        v71_scatter_add_token_slice_h100_kernel
+        v71_add_roles_f32_h100_kernel
+        v71_critic_compact_gather_h100_kernel
+        v71_critic_compact_scatter_h100_kernel
+        v71_gelu_erff_bwd_f32_h100_kernel
+        v71_belief_bilinear_fwd_h100_kernel
+        v71_belief_bilinear_bwd_h100_kernel
+        v71_scorer_dot_softcap_bwd_h100_kernel
+        v71_stem_roles_rmsnorm_fwd_h100_kernel
+        v71_scorer_add_rmsnorm_fwd_h100_kernel
+        sm_90a:V71H100Ff0GeluEvt
+        sm_90a:V71H100Ff2DgeluEvt
+        sm_90a:v71_ff2_dbias_finalize_h100_kernel
+)
+set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")
