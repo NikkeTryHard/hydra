@@ -1254,7 +1254,7 @@ TEST(V71RlTest, WaveRl4UnifiedLeagueBitExactParity) {
     EXPECT_GT(seen_n, 0);
 }
 
-TEST(V71RlTest, V71EvalMultiGpuBitExactParity) {
+void verify_v71_eval_multi_gpu_parity(int blocks) {
     V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
     cfg.enable_belief_heads = false;
 
@@ -1291,79 +1291,91 @@ TEST(V71RlTest, V71EvalMultiGpuBitExactParity) {
         }
     } const sc{s0, s1};
 
-    for (const int blocks : {3, 4}) {
-        const std::uint64_t seed = std::uint64_t{0x5A00U} + static_cast<std::uint64_t>(blocks);
-        const V71EvalResult single =
-            evaluate_v71_paired_gpu(ts.view, cand, ref, r0, blocks, seed, kFp32, 2, s0);
-        const std::array<const V71PolicyParams*, 2U> cands{&cand, &cand};
-        const std::array<const V71PolicyParams*, 2U> refs{&ref, &ref};
-        const std::array<V71PolicyRunner*, 2U> runners{&r0, &r1};
-        const std::array<int, 2U> devs{0, 0};
-        const std::array<cudaStream_t, 2U> streams{s0, s1};
-        const V71EvalResult multi = evaluate_v71_paired_multi_gpu(
-            ts.view,
-            cands,
-            refs,
-            runners,
-            devs,
-            blocks,
-            seed,
-            kFp32,
-            2,
-            streams
-        );
-        EXPECT_EQ(multi.core.wall_blocks, single.core.wall_blocks);
-        EXPECT_EQ(multi.core.completed_hanchan, single.core.completed_hanchan);
-        EXPECT_DOUBLE_EQ(multi.core.candidate_mean_rank, single.core.candidate_mean_rank);
-        EXPECT_DOUBLE_EQ(multi.core.rank_delta, single.core.rank_delta);
-        EXPECT_DOUBLE_EQ(multi.core.ci_low, single.core.ci_low);
-        EXPECT_DOUBLE_EQ(multi.core.ci_high, single.core.ci_high);
-        EXPECT_DOUBLE_EQ(multi.core.delta_pt_10d, single.core.delta_pt_10d);
-        EXPECT_DOUBLE_EQ(multi.core.cand_riichi_rate, single.core.cand_riichi_rate);
-        EXPECT_DOUBLE_EQ(multi.core.cand_call_rate, single.core.cand_call_rate);
-        EXPECT_DOUBLE_EQ(multi.d_win, single.d_win);
-        EXPECT_DOUBLE_EQ(multi.d_houjuu, single.d_houjuu);
-        for (std::size_t b = 0U; b < 4U; ++b) {
-            EXPECT_DOUBLE_EQ(multi.cand_fuuro_by_round[b], single.cand_fuuro_by_round[b]);
-            EXPECT_DOUBLE_EQ(multi.ref_fuuro_by_round[b], single.ref_fuuro_by_round[b]);
-        }
+    const std::uint64_t seed = std::uint64_t{0x5A00U} + static_cast<std::uint64_t>(blocks);
+    const V71EvalResult single =
+        evaluate_v71_paired_gpu(ts.view, cand, ref, r0, blocks, seed, kFp32, 2, s0);
+    const std::array<const V71PolicyParams*, 2U> cands{&cand, &cand};
+    const std::array<const V71PolicyParams*, 2U> refs{&ref, &ref};
+    const std::array<V71PolicyRunner*, 2U> runners{&r0, &r1};
+    const std::array<int, 2U> devs{0, 0};
+    const std::array<cudaStream_t, 2U> streams{s0, s1};
+    const V71EvalResult multi = evaluate_v71_paired_multi_gpu(
+        ts.view,
+        cands,
+        refs,
+        runners,
+        devs,
+        blocks,
+        seed,
+        kFp32,
+        2,
+        streams
+    );
+    EXPECT_EQ(multi.core.wall_blocks, single.core.wall_blocks);
+    EXPECT_EQ(multi.core.completed_hanchan, single.core.completed_hanchan);
+    EXPECT_DOUBLE_EQ(multi.core.candidate_mean_rank, single.core.candidate_mean_rank);
+    EXPECT_DOUBLE_EQ(multi.core.rank_delta, single.core.rank_delta);
+    EXPECT_DOUBLE_EQ(multi.core.ci_low, single.core.ci_low);
+    EXPECT_DOUBLE_EQ(multi.core.ci_high, single.core.ci_high);
+    EXPECT_DOUBLE_EQ(multi.core.delta_pt_10d, single.core.delta_pt_10d);
+    EXPECT_DOUBLE_EQ(multi.core.cand_riichi_rate, single.core.cand_riichi_rate);
+    EXPECT_DOUBLE_EQ(multi.core.cand_call_rate, single.core.cand_call_rate);
+    EXPECT_DOUBLE_EQ(multi.d_win, single.d_win);
+    EXPECT_DOUBLE_EQ(multi.d_houjuu, single.d_houjuu);
+    for (std::size_t b = 0U; b < 4U; ++b) {
+        EXPECT_DOUBLE_EQ(multi.cand_fuuro_by_round[b], single.cand_fuuro_by_round[b]);
+        EXPECT_DOUBLE_EQ(multi.ref_fuuro_by_round[b], single.ref_fuuro_by_round[b]);
     }
 }
 
-TEST(V71RlTest, V71PpoDdpTwoRankSyncParity) {
+void verify_v71_ppo_ddp_two_rank_parity(PrecisionMode prec, std::uint64_t seed) {
     V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
     mahcu::TableSet ts{};
     std::string err;
     ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
 
-    for (const PrecisionMode prec : {PrecisionMode::Fp32, PrecisionMode::Bf16Sr}) {
-        V71PpoOptions opt{};
-        opt.precision = prec;
-        opt.seed = (prec == PrecisionMode::Fp32) ? 0xD101ULL : 0xD102ULL;
-        opt.games = 8;
-        opt.league_frac = 0.5F;
-        opt.crn_group = 2;
-        opt.league_sub_cohorts = 2;
-        opt.epochs = 1;
-        opt.minibatch = 32;
-        opt.grad_accum = 2;
-        opt.critic_warmup_gens = 0;
-        opt.enable_priv_critic = true;
-        opt.critic_steps_per_gen = 2;
-        opt.kl_bc_coef = 0.01F;
-        opt.kl_ema_coef = 0.02F;
-        opt.num_gpus = 2;
+    V71PpoOptions opt{};
+    opt.precision = prec;
+    opt.seed = seed;
+    opt.games = 8;
+    opt.league_frac = 0.5F;
+    opt.crn_group = 2;
+    opt.league_sub_cohorts = 2;
+    opt.epochs = 1;
+    opt.minibatch = 32;
+    opt.grad_accum = 2;
+    opt.critic_warmup_gens = 0;
+    opt.enable_priv_critic = true;
+    opt.critic_steps_per_gen = 2;
+    opt.kl_bc_coef = 0.01F;
+    opt.kl_ema_coef = 0.02F;
+    opt.num_gpus = 2;
 
-        const V71PpoDdpTestSummary res =
-            run_v71_ppo_ddp_test_generation(opt, ts.view, cfg, 2, /*use_host_only_comm=*/true);
-        EXPECT_GT(res.decisions, 0U);
-        EXPECT_GT(res.updates, 0U);
-        EXPECT_GT(res.critic_steps, 0U);
-        EXPECT_LE(res.max_actor_weight_diff, 1.0e-6F);
-        EXPECT_LE(res.max_ema_weight_diff, 1.0e-6F);
-        EXPECT_LE(res.max_priv_weight_diff, 1.0e-6F);
-        EXPECT_LE(res.max_priv_ema_weight_diff, 1.0e-6F);
-    }
+    const V71PpoDdpTestSummary res =
+        run_v71_ppo_ddp_test_generation(opt, ts.view, cfg, 2, /*use_host_only_comm=*/true);
+    EXPECT_GT(res.decisions, 0U);
+    EXPECT_GT(res.updates, 0U);
+    EXPECT_GT(res.critic_steps, 0U);
+    EXPECT_LE(res.max_actor_weight_diff, 1.0e-6F);
+    EXPECT_LE(res.max_ema_weight_diff, 1.0e-6F);
+    EXPECT_LE(res.max_priv_weight_diff, 1.0e-6F);
+    EXPECT_LE(res.max_priv_ema_weight_diff, 1.0e-6F);
+}
+
+TEST(V71RlTest, V71EvalMultiGpuBitExactParityEvenBlocks) {
+    verify_v71_eval_multi_gpu_parity(2);
+}
+
+TEST(V71RlTest, V71EvalMultiGpuBitExactParityUnevenBlocks) {
+    verify_v71_eval_multi_gpu_parity(3);
+}
+
+TEST(V71RlTest, V71PpoDdpTwoRankSyncParityFp32) {
+    verify_v71_ppo_ddp_two_rank_parity(PrecisionMode::Fp32, 0xD101ULL);
+}
+
+TEST(V71RlTest, V71PpoDdpTwoRankSyncParityBf16Sr) {
+    verify_v71_ppo_ddp_two_rank_parity(PrecisionMode::Bf16Sr, 0xD102ULL);
 }
 
 }  // namespace

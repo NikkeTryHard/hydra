@@ -8,8 +8,6 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from _mps import mps_session
-
 
 def run_captured(cmd: list[str]) -> tuple[int, float, str]:
     t0 = time.monotonic()
@@ -51,20 +49,19 @@ def main() -> int:
     ]
 
     t0 = time.monotonic()
-    with mps_session():
-        print("[check-all] Phase 1: static analysis || test-fast", flush=True)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_static = pool.submit(run_captured, static_cmd)
-            f_fast = pool.submit(run_captured, fast_cmd)
-            rc_fast, dt_fast, out_fast = f_fast.result()
-            report("test-fast", rc_fast, dt_fast)
-            print("[check-all] Phase 2: GPU compute-sanitizer gate", flush=True)
-            t_san = time.monotonic()
-            rc_san = subprocess.run(san_cmd, check=False).returncode
-            dt_san = time.monotonic() - t_san
-            report("gpu-sanitizers", rc_san, dt_san)
-            rc_static, dt_static, out_static = f_static.result()
-            report("static-analysis", rc_static, dt_static)
+    print("[check-all] Phase 1: static analysis || test-fast", flush=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_static = pool.submit(run_captured, static_cmd)
+        f_fast = pool.submit(run_captured, fast_cmd)
+        rc_fast, dt_fast, out_fast = f_fast.result()
+        report("test-fast", rc_fast, dt_fast)
+        print("[check-all] Phase 2: GPU compute-sanitizer gate", flush=True)
+        t_san = time.monotonic()
+        rc_san = subprocess.run(san_cmd, check=False).returncode
+        dt_san = time.monotonic() - t_san
+        report("gpu-sanitizers", rc_san, dt_san)
+        rc_static, dt_static, out_static = f_static.result()
+        report("static-analysis", rc_static, dt_static)
 
     for name, rc, out in (
         ("static-analysis", rc_static, out_static),

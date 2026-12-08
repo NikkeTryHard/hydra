@@ -145,10 +145,12 @@ target_compile_options(hydra3_gtest_v71_rl PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
 )
-add_test(NAME hydra3_gtest_v71_rl
-    COMMAND hydra3_gtest_v71_rl --gtest_brief=1
+gtest_discover_tests(hydra3_gtest_v71_rl
+    TEST_PREFIX "v71_rl."
+    EXTRA_ARGS --gtest_brief=1
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 24
 )
-set_tests_properties(hydra3_gtest_v71_rl PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 18)
 
 add_executable(hydra3_gtest_v71_phase5
     tests/gtest_v71_phase5.cu
