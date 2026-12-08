@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <numbers>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -350,6 +351,15 @@ struct V71BcOptions {
     V71PolicyRunner& runner,
     const V71BcOptions& opt,
     cudaStream_t stream
+);
+
+[[nodiscard]] V71BcEvalResult run_v71_bc_validation_mjai_h100_multi_gpu(
+    const H3BcManifest* manifest,
+    std::span<const V71PolicyParams* const> params_per_rank,
+    std::span<V71PolicyRunner* const> runners_per_rank,
+    std::span<const int> device_ids,
+    const V71BcOptions& opt,
+    std::span<const cudaStream_t> streams = {}
 );
 
 void print_v71_bc_val_json(

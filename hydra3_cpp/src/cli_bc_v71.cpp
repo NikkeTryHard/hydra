@@ -472,6 +472,88 @@ void run_single_gpu_bc_v71(
     run_bc_epochs_v71(train_ctx);
 }
 
+struct ReplicaParamsGuard {
+    std::vector<int> devs;
+    std::vector<std::unique_ptr<V71PolicyParams>> owned;
+
+    ~ReplicaParamsGuard() noexcept {
+        for (std::size_t r = 1U; r < owned.size() && r < devs.size(); ++r) {
+            if (owned[r] != nullptr) {
+                (void)cudaSetDevice(devs[r]);
+                owned[r].reset();
+            }
+        }
+        if (!devs.empty()) {
+            (void)cudaSetDevice(devs[0]);
+        }
+    }
+
+    ReplicaParamsGuard() = default;
+    ReplicaParamsGuard(const ReplicaParamsGuard&) = delete;
+    ReplicaParamsGuard& operator=(const ReplicaParamsGuard&) = delete;
+    ReplicaParamsGuard(ReplicaParamsGuard&&) = delete;
+    ReplicaParamsGuard& operator=(ReplicaParamsGuard&&) = delete;
+};
+
+void run_bc_eval_maybe_multi_h100(const BcRunCtx& ctx) {
+    const V71BcOptions& opt = *ctx.opt;
+    if (opt.num_gpus <= 1 || !ctx.is_h100 || !h100_bc_eval_fast_enabled()) {
+        run_and_record_bc_eval(ctx);
+        return;
+    }
+    const auto world = static_cast<std::size_t>(opt.num_gpus);
+    ReplicaParamsGuard guard;
+    guard.devs.resize(world);
+    std::ranges::iota(guard.devs, 0);
+    guard.owned.resize(world);
+
+    std::vector<float> h_f32;
+    cuda_check(cudaSetDevice(guard.devs[0]), "v71 bc multi eval dev 0");
+    ctx.params->copy_f32_to_host(h_f32, ctx.train_s);
+
+    std::vector<const V71PolicyParams*> param_ptrs(world, nullptr);
+    std::vector<V71PolicyRunner*> runner_ptrs(world, nullptr);
+    param_ptrs[0] = ctx.params;
+    runner_ptrs[0] = ctx.runner;
+    for (std::size_t r = 1U; r < world; ++r) {
+        cuda_check(cudaSetDevice(guard.devs[r]), "v71 bc multi eval replica dev");
+        guard.owned[r] =
+            std::make_unique<V71PolicyParams>(ctx.params->config(), opt.eval_precision);
+        guard.owned[r]->copy_f32_from_host(h_f32, nullptr);
+        if (opt.eval_precision == PrecisionMode::Bf16Sr) {
+            guard.owned[r]->sync_bf16_from_f32(false, 0ULL, 0U, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize(), "v71 bc multi eval replica sync");
+        param_ptrs[r] = guard.owned[r].get();
+    }
+    cuda_check(cudaSetDevice(guard.devs[0]), "v71 bc multi eval restore dev 0");
+    const V71BcEvalResult val = run_v71_bc_validation_mjai_h100_multi_gpu(
+        ctx.manifest,
+        param_ptrs,
+        runner_ptrs,
+        guard.devs,
+        opt
+    );
+    BcRunState& rs = *ctx.rs;
+    const bool is_best = (!rs.cursor.has_best_val_ce || val.ce_loss < rs.cursor.best_val_ce);
+    if (is_best) {
+        rs.cursor.best_val_ce = val.ce_loss;
+        rs.cursor.has_best_val_ce = true;
+    }
+    rs.has_eval = true;
+    rs.last_eval_chunk = rs.cursor.chunk_idx;
+    print_v71_bc_val_json(
+        val,
+        ctx.optim->step(),
+        rs.cursor.chunk_idx,
+        rs.cursor.decisions_seen,
+        is_best
+    );
+    if (is_best && !opt.best_out_path.empty()) {
+        save_bc_ckpt(ctx, opt.best_out_path, true);
+    }
+}
+
 #endif
 
 }  // namespace
@@ -538,7 +620,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
         ctx.train_s = eval_st.s;
         ctx.h2d_s = eval_st.s;
-        run_and_record_bc_eval(ctx);
+        run_bc_eval_maybe_multi_h100(ctx);
         return 0;
     }
 
@@ -548,7 +630,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
         const CudaStreamGuard eval_st(main_train_stream_priority(lp, gp));
         ctx.train_s = eval_st.s;
         ctx.h2d_s = eval_st.s;
-        run_and_record_bc_eval(ctx);
+        run_bc_eval_maybe_multi_h100(ctx);
         ctx.train_s = nullptr;
         ctx.h2d_s = nullptr;
     }
@@ -567,7 +649,7 @@ int cmd_bc_v71(const std::vector<std::string>& args) {
     ctx.train_s = post_st.s;
     ctx.h2d_s = post_st.s;
     if (has_val && (!rs.has_eval || rs.last_eval_chunk != rs.cursor.chunk_idx)) {
-        run_and_record_bc_eval(ctx);
+        run_bc_eval_maybe_multi_h100(ctx);
     }
     save_bc_ckpt(ctx, opt.out_path, true);
     hw_sampler.stop();

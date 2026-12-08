@@ -366,10 +366,8 @@ std::unique_ptr<H3BcManifest, decltype(&h3_bc_manifest_free)> open_val_bc_ddp(co
 void run_val_bc_ddp(
     const H3BcManifest* m,
     const O& o,
-    const PP& a,
-    V71PolicyRunner& r,
-    std::array<u64, 3> g,
-    cudaStream_t s
+    const PpoDdpShared& sh,
+    std::array<u64, 3> g
 ) {
     const bool ev = o.val_bc_every > 0 && g[2] % static_cast<u64>(o.val_bc_every) == 0U;
     if (m == nullptr || !(g[2] == 0U ? o.eval_at_start : ev)) {
@@ -378,7 +376,44 @@ void run_val_bc_ddp(
     V71BcOptions vo{};
     tie(vo.assets_dir, vo.eval_precision, vo.seed, vo.val_decisions) =
         tuple{o.tables_dir, o.eval_precision, o.seed, 65536U};
-    const auto vr = run_v71_bc_validation_mjai(m, a, r, vo, s);
+    const char* const fast_env = std::getenv("HYDRA3_H100_BC_EVAL_FAST");
+    const bool use_multi_h100 =
+        sh.all_h100 && (sh.ranks.size() > 1U) && (fast_env == nullptr || fast_env[0] != '0');
+    V71BcEvalResult vr{};
+    if (use_multi_h100) {
+        const sz world = sh.ranks.size();
+        const sz numel = sh.ranks[0]->act->total_numel();
+        sh.coll->broadcast_bytes(sh.act_f32_ptrs, numel * sizeof(float), 0, sh.train_streams);
+        std::vector<const PP*> act_ptrs(world);
+        std::vector<V71PolicyRunner*> runners(world);
+        for (sz r = 0U; r < world; ++r) {
+            cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp val_bc sync dev");
+            if (sh.ranks[r]->act->bf16_base() != nullptr) {
+                sh.ranks[r]->act->sync_bf16_from_f32(false, 0ULL, 0U, sh.ranks[r]->train_s);
+            }
+            cuda_check(cudaStreamSynchronize(sh.ranks[r]->train_s), "ppo ddp val_bc sync");
+            act_ptrs[r] = sh.ranks[r]->act.get();
+            runners[r] = sh.ranks[r]->runner.get();
+        }
+        cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp val_bc restore r0");
+        vr = run_v71_bc_validation_mjai_h100_multi_gpu(
+            m,
+            act_ptrs,
+            runners,
+            sh.devs,
+            vo,
+            sh.train_streams
+        );
+        cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp val_bc restore r0 post");
+    } else {
+        vr = run_v71_bc_validation_mjai(
+            m,
+            *sh.ranks[0]->act,
+            *sh.ranks[0]->runner,
+            vo,
+            sh.ranks[0]->train_s
+        );
+    }
     std::print(
         R"({{"event":"ppo_val_bc","arch":"v7.1","generation":{},"done_generations":{})",
         g[0],
@@ -714,7 +749,7 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
 
 #ifdef HYDRA3_HAS_BC_RUST
     const auto vm = open_val_bc_ddp(o);
-    run_val_bc_ddp(vm.get(), o, *r0.act, *r0.runner, {sgen, r0.ao->step(), 0U}, s0);
+    run_val_bc_ddp(vm.get(), o, sh, {sgen, r0.ao->step(), 0U});
 #endif
     do_eval("tier1_anchor", o.eval_at_start ? 1 : 0, o.eval_tier1_blocks, 0, sgen, "v71/eval/t1");
 
@@ -755,14 +790,7 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
         }
         emit_ppo_gen_json(metrics, ws, dg, sv);
 #ifdef HYDRA3_HAS_BC_RUST
-        run_val_bc_ddp(
-            vm.get(),
-            o,
-            *r0.act,
-            *r0.runner,
-            {dg, r0.ao->step(), static_cast<u64>(g1)},
-            s0
-        );
+        run_val_bc_ddp(vm.get(), o, sh, {dg, r0.ao->step(), static_cast<u64>(g1)});
 #endif
         do_eval("tier1_anchor", o.eval_every, o.eval_tier1_blocks, g1, dg, "v71/eval/t1");
         do_eval("tier2_audit", o.eval_tier2_every, o.eval_tier2_blocks, g1, dg, "v71/eval/t2");

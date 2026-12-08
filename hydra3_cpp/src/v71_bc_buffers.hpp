@@ -6,8 +6,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -483,6 +485,11 @@ void run_bc_v71_ddp(
     const std::vector<int>& device_ids,
     bool has_val
 );
+
+[[nodiscard]] inline bool h100_bc_eval_fast_enabled() noexcept {
+    const char* const env = std::getenv("HYDRA3_H100_BC_EVAL_FAST");
+    return (env == nullptr) || (env[0] != '0');
+}
 
 [[nodiscard]] V71BcEvalResult run_v71_bc_validation_mjai_h100(
     const H3BcManifest* manifest,

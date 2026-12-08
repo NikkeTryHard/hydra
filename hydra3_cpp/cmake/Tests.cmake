@@ -240,7 +240,10 @@ set_tests_properties(hydra3_gtest_v71_h100 PROPERTIES
 )
 
 add_executable(hydra3_gtest_v71_ddp tests/gtest_v71_ddp.cu)
-target_link_libraries(hydra3_gtest_v71_ddp PRIVATE hydra3_v71_kernels hydra3_nn GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v71_ddp PRIVATE hydra3_v71_kernels hydra3_v71_rl_host hydra3_nn GTest::gtest_main)
+if(HYDRA3_HAS_BC_RUST_LIB)
+    target_compile_definitions(hydra3_gtest_v71_ddp PRIVATE HYDRA3_HAS_BC_RUST=1)
+endif()
 target_compile_definitions(hydra3_gtest_v71_ddp PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )

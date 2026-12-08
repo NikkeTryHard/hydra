@@ -4,12 +4,17 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,12 +34,13 @@
 #include "hydra3/v71/trainer.hpp"
 #include "v71_bc_buffers.hpp"
 
-namespace hydra3::v71::bc_detail {
+namespace hydra3::v71 {
 
 #ifdef HYDRA3_HAS_BC_RUST
 
 namespace {
 
+using namespace bc_detail;
 using cli::Clock;
 
 constexpr int kValB = 512;
@@ -182,10 +188,14 @@ struct H100ValContext {
 void run_g1_probe_h100(
     const H100ValContext& ctx,
     const GpuChunkSlot& slot,
-    const std::vector<ProbeSpan>& spans
+    const std::vector<ProbeSpan>& spans,
+    std::size_t g1_start_override = std::numeric_limits<std::size_t>::max()
 ) {
     ProbeAccumH100& acc = *ctx.acc;
-    if (acc.g1_n >= kG1MaxDecs || spans.empty()) {
+    const std::size_t init_g1_n = (g1_start_override != std::numeric_limits<std::size_t>::max())
+        ? g1_start_override
+        : acc.g1_n;
+    if (init_g1_n >= kG1MaxDecs || spans.empty()) {
         return;
     }
     const V71PolicyParams& ep = *ctx.ep;
@@ -198,12 +208,12 @@ void run_g1_probe_h100(
     // Preserve exact span boundary count of bc_eval_v71.cpp (g1 runs on every span started while
     // acc.g1_n < kG1MaxDecs).
     std::size_t g1_rows = 0U;
-    std::size_t sim_n = acc.g1_n;
+    std::size_t sim_n = init_g1_n;
     for (const ProbeSpan& sp : spans) {
         if (sim_n >= kG1MaxDecs) {
             break;
         }
-        for (std::size_t k = 0U; k < sp.np && g1_rows < kG1MaxDecs; ++k) {
+        for (std::size_t k = 0U; k < sp.np && (init_g1_n + g1_rows) < kG1MaxDecs; ++k) {
             ctx.h_g1_idx->data()[g1_rows++] = static_cast<std::uint32_t>(sp.src_pos + k);
         }
         sim_n += sp.np;
@@ -495,16 +505,22 @@ void eval_chunk_v71_h100(
     std::size_t slot_idx,
     std::size_t max_decs,
     const H100ValContext& ctx,
-    std::size_t& seen
+    std::size_t& seen,
+    const std::vector<ProbeSpan>* prebuilt_spans = nullptr,
+    std::size_t explicit_use_n = 0U,
+    std::size_t g1_start_override = std::numeric_limits<std::size_t>::max()
 ) {
     const H100EvalGpuBufs& g = *ctx.g;
     const GpuChunkSlot& slot = g.slots[slot_idx];
     cudaStream_t s = ctx.s;
-    const std::size_t use_n = std::min(cm.decisions, max_decs - seen);
+    const std::size_t use_n =
+        (explicit_use_n > 0U) ? explicit_use_n : std::min(cm.decisions, max_decs - seen);
     const auto tok_w =
         static_cast<std::size_t>(kTokenCount) * static_cast<std::size_t>(ctx.ep->config().width);
 
-    std::vector<ProbeSpan> spans = build_probe_spans(use_n, max_decs, ctx.acc->probed);
+    std::vector<ProbeSpan> spans = (prebuilt_spans != nullptr)
+        ? *prebuilt_spans
+        : build_probe_spans(use_n, max_decs, ctx.acc->probed);
     std::size_t span_cursor = 0U;
     std::size_t next_alloc_span = 0U;
     std::size_t pending_start = 0U;
@@ -627,7 +643,7 @@ void eval_chunk_v71_h100(
         flush_belief_spans_h100(ctx, slot, host, spans, pending_start, ready_end);
     }
     if (!spans.empty()) {
-        run_g1_probe_h100(ctx, slot, spans);
+        run_g1_probe_h100(ctx, slot, spans, g1_start_override);
         for (const ProbeSpan& sp : spans) {
             ctx.acc->probed += sp.np;
         }
@@ -772,6 +788,8 @@ void copy_weight_canaries(const V71BcEvalResult& src, V71BcEvalResult& dst) noex
 
 }  // namespace
 
+namespace bc_detail {
+
 V71BcEvalResult run_v71_bc_validation_mjai_h100(
     const H3BcManifest* manifest,
     const V71PolicyParams& params,
@@ -784,7 +802,9 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
         return res;
     }
     const auto t0 = Clock::now();
-    const std::size_t cc = std::min<std::size_t>(opt.val_decisions, 16384U);
+    const std::size_t cc_cap =
+        (opt.chunk_decisions > 0U && opt.chunk_decisions < 16384U) ? opt.chunk_decisions : 16384U;
+    const std::size_t cc = std::min<std::size_t>(opt.val_decisions, cc_cap);
     const std::size_t ac = cc * 16U;
 
     // Start Rust validation workers and chunk 0 prefetch FIRST so CPU game replay overlaps with
@@ -990,7 +1010,465 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
     return res;
 }
 
+}  // namespace bc_detail
+
+namespace {
+
+struct MultiValChunkJob {
+    H3BcChunkMeta cm{};
+    std::size_t use_n = 0U;
+    std::vector<ProbeSpan> spans;
+    std::size_t g1_start = std::numeric_limits<std::size_t>::max();
+};
+
+struct MultiValRankQueue {
+    std::array<V71PinnedChunk, 2> h_chunks;
+    std::array<MultiValChunkJob, 2> jobs{};
+    std::array<bool, 2> slot_busy{false, false};
+    std::deque<std::size_t> ready_slots;
+    bool producer_done = false;
+    bool aborted = false;
+    std::mutex mu;
+    std::condition_variable cv;
+
+    MultiValRankQueue(std::size_t cc, std::size_t ac)
+        : h_chunks{V71PinnedChunk(cc, ac), V71PinnedChunk(cc, ac)} {}
+};
+
+struct MultiValRankResult {
+    std::array<double, kernels::kBcV71MetricsFloats> h_acc{};
+    ProbeAccumH100 probe{};
+    V71BcEvalResult canary{};
+    std::exception_ptr err;
+};
+
+void merge_probe_accum(ProbeAccumH100& dst, const ProbeAccumH100& src) noexcept {
+    for (std::size_t i = 0U; i < dst.bsum.size(); ++i) {
+        dst.bsum[i] += src.bsum[i];
+    }
+    dst.bw += src.bw;
+    for (std::size_t i = 0U; i < dst.g1_s.size() && i < src.g1_s.size(); ++i) {
+        dst.g1_s[i] += src.g1_s[i];
+        dst.g1_s2[i] += src.g1_s2[i];
+    }
+    dst.g1_n += src.g1_n;
+    dst.probed += src.probed;
+    for (std::size_t b = 0U; b < 256U; ++b) {
+        dst.b2_pos[b] += src.b2_pos[b];
+        dst.b2_neg[b] += src.b2_neg[b];
+    }
+    dst.b3_n += src.b3_n;
+    dst.b3_yt += src.b3_yt;
+    dst.b3_yt2 += src.b3_yt2;
+    dst.b3_err += src.b3_err;
+    dst.b3_err2 += src.b3_err2;
+}
+
+void run_multi_val_worker(
+    std::size_t r_idx,
+    int dev_id,
+    const V71PolicyParams& params,
+    V71PolicyRunner* external_runner,
+    const V71BcOptions& opt,
+    std::size_t cc,
+    std::size_t ac,
+    cudaStream_t ext_stream,
+    MultiValRankQueue& q,
+    MultiValRankResult& out
+) {
+    try {
+        cuda_check(cudaSetDevice(dev_id), "h100 multi val set dev");
+        CudaStreamGuard own_compute_s;
+        cudaStream_t comp_s = ext_stream;
+        if (comp_s == nullptr || comp_s == cudaStreamLegacy) {
+            own_compute_s.create(0);
+            comp_s = own_compute_s.s;
+        }
+        CudaStreamGuard h2d_s(0);
+        CudaStreamGuard canary_s(0);
+        CudaEventGuard eval_copy_done{};
+        std::array<CudaEventGuard, 2> h2d_done{};
+        std::array<CudaEventGuard, 2> comp_done{};
+        StreamSyncGuard exit_sync(comp_s, h2d_s.s);
+        StreamSyncGuard canary_exit_sync(canary_s.s, nullptr);
+
+        std::unique_ptr<V71PolicyParams> eval_copy;
+        const V71PolicyParams* ep = &params;
+        if (params.precision() != opt.eval_precision) {
+            eval_copy = std::make_unique<V71PolicyParams>(params.config(), opt.eval_precision);
+            cp_async(
+                eval_copy->f32_base(),
+                params.f32_base(),
+                params.total_numel() * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                comp_s
+            );
+            if (opt.eval_precision == PrecisionMode::Bf16Sr) {
+                eval_copy->sync_bf16_from_f32(false, 0ULL, 0U, comp_s);
+            }
+            ep = eval_copy.get();
+        }
+        std::string canary_err;
+        std::jthread canary_thr;
+        if (r_idx == 0U) {
+            cuda_check(cudaEventRecord(eval_copy_done.ev, comp_s), "h100 mval rec copy");
+            cuda_check(cudaStreamWaitEvent(canary_s.s, eval_copy_done.ev, 0U), "h100 mval canary");
+            canary_thr = std::jthread([&, dev_id, ep] {
+                try {
+                    cuda_check(cudaSetDevice(dev_id), "h100 mval canary dev");
+                    probe_v71_weight_canaries(*ep, canary_s.s, out.canary);
+                } catch (const std::exception& ex) {
+                    canary_err = ex.what();
+                }
+            });
+        }
+
+        std::unique_ptr<V71PolicyRunner> own_runner;
+        V71PolicyRunner* run_ptr = external_runner;
+        if (run_ptr == nullptr) {
+            own_runner =
+                std::make_unique<V71PolicyRunner>(query_device_profile().cublas_ws_bytes, false);
+            run_ptr = own_runner.get();
+        }
+        V71SharedForwardWorkspace sh_ws(
+            ep->config(),
+            kValB,
+            kValCandCap,
+            ep->precision(),
+            /*support_priv_critic=*/false
+        );
+        V71RolloutGraphRunner gr_run(/*enable_graphs=*/true);
+        V71TrainWorkspace tws(ep->config(), kProbeH100B, 0, ep->precision());
+        V71PolicyTrainer tr(16U * 1024U * 1024U, false);
+        H100EvalGpuBufs g{};
+        g.init(ep->config(), cc, ac, comp_s);
+
+        const auto dh = static_cast<std::size_t>(ep->config().depth) *
+            static_cast<std::size_t>(ep->config().heads);
+        const auto bins = static_cast<std::size_t>(std::max(ep->config().hl_gauss_bins, 1));
+        cli::PinnedBuffer<std::uint32_t> h_g1_idx(kG1MaxDecs);
+        cli::PinnedBuffer<float> h_g1(dh * 4U);
+        cli::PinnedBuffer<float> h_probe_all(kMaxFlushSpans * 10U);
+        cli::PinnedBuffer<float> h_b2l(kProbeBufCap * 3U);
+        cli::PinnedBuffer<float> h_b3l(kProbeBufCap * bins);
+        out.probe = ProbeAccumH100{
+            {},
+            0.0,
+            std::vector<double>(dh, 0.0),
+            std::vector<double>(dh, 0.0),
+            0U,
+            0U
+        };
+        const H100ValContext ctx{
+            ep,
+            run_ptr,
+            &sh_ws,
+            &gr_run,
+            &tws,
+            &tr,
+            &g,
+            &out.probe,
+            &h_g1_idx,
+            &h_g1,
+            &h_probe_all,
+            &h_b2l,
+            &h_b3l,
+            comp_s
+        };
+
+        std::array<bool, 2> slot_used{false, false};
+        std::size_t local_seen = 0U;
+        for (;;) {
+            std::size_t s_idx = 0U;
+            {
+                std::unique_lock lk(q.mu);
+                q.cv.wait(lk, [&] {
+                    return q.aborted || !q.ready_slots.empty() || q.producer_done;
+                });
+                if (q.aborted || (q.ready_slots.empty() && q.producer_done)) {
+                    break;
+                }
+                s_idx = q.ready_slots.front();
+                q.ready_slots.pop_front();
+            }
+            const MultiValChunkJob& job = q.jobs[s_idx];
+            const H3BcV71ChunkDst& dst = q.h_chunks[s_idx].dst;
+            if (slot_used[s_idx]) {
+                cuda_check(
+                    cudaStreamWaitEvent(h2d_s.s, comp_done[s_idx].ev, 0U),
+                    "h100 mval wait comp"
+                );
+            }
+            g.slots[s_idx].upload_async(dst, job.cm, h2d_s.s);
+            cp_async(
+                g.c_rank[s_idx],
+                dst.final_rank_u8,
+                job.cm.decisions,
+                cudaMemcpyHostToDevice,
+                h2d_s.s
+            );
+            cuda_check(cudaEventRecord(h2d_done[s_idx].ev, h2d_s.s), "h100 mval rec h2d");
+            cuda_check(
+                cudaStreamWaitEvent(comp_s, h2d_done[s_idx].ev, 0U),
+                "h100 mval comp wait h2d"
+            );
+            eval_chunk_v71_h100(
+                dst,
+                job.cm,
+                s_idx,
+                opt.val_decisions,
+                ctx,
+                local_seen,
+                &job.spans,
+                job.use_n,
+                job.g1_start
+            );
+            cuda_check(cudaEventRecord(comp_done[s_idx].ev, comp_s), "h100 mval rec comp");
+            cuda_check(cudaEventSynchronize(h2d_done[s_idx].ev), "h100 mval h2d host sync");
+            slot_used[s_idx] = true;
+            {
+                const std::scoped_lock lk(q.mu);
+                q.slot_busy[s_idx] = false;
+            }
+            q.cv.notify_all();
+        }
+
+        cli::PinnedBuffer<double> h_acc_pin(kernels::kBcV71MetricsFloats);
+        cp_async(
+            h_acc_pin.data(),
+            g.d_acc,
+            kernels::kBcV71MetricsFloats * sizeof(double),
+            cudaMemcpyDeviceToHost,
+            comp_s
+        );
+        cuda_check(cudaStreamSynchronize(comp_s), "h100 mval comp sync");
+        std::copy_n(h_acc_pin.data(), out.h_acc.size(), out.h_acc.begin());
+        if (canary_thr.joinable()) {
+            canary_thr.join();
+        }
+        if (!canary_err.empty()) {
+            throw std::runtime_error("probe_v71_weight_canaries (h100 multi): " + canary_err);
+        }
+    } catch (...) {
+        out.err = std::current_exception();
+        {
+            const std::scoped_lock lk(q.mu);
+            q.aborted = true;
+        }
+        q.cv.notify_all();
+    }
+}
+
+void abort_all_multi_val_queues(
+    const std::vector<std::unique_ptr<MultiValRankQueue>>& queues
+) noexcept {
+    for (const auto& qp : queues) {
+        const std::scoped_lock lk(qp->mu);
+        qp->aborted = true;
+        qp->cv.notify_all();
+    }
+}
+
+void produce_multi_val_chunks(
+    H3BcV71Stream* st,
+    const V71BcOptions& opt,
+    const std::vector<std::unique_ptr<MultiValRankQueue>>& queues
+) {
+    const std::size_t world = queues.size();
+    std::size_t total_seen = 0U;
+    std::size_t total_probed = 0U;
+    std::size_t total_g1 = 0U;
+    std::size_t chunk_idx = 0U;
+    while (total_seen < opt.val_decisions) {
+        const std::size_t r = chunk_idx % world;
+        MultiValRankQueue& q = *queues[r];
+        std::size_t s_idx = 0U;
+        {
+            std::unique_lock lk(q.mu);
+            q.cv.wait(lk, [&] {
+                return q.aborted || !q.slot_busy[0] || !q.slot_busy[1];
+            });
+            if (q.aborted) {
+                abort_all_multi_val_queues(queues);
+                break;
+            }
+            s_idx = q.slot_busy[0] ? 1U : 0U;
+        }
+        H3BcChunkMeta cm{};
+        const int rc = h3_bc_v71_stream_next(st, &q.h_chunks[s_idx].dst, &cm);
+        if (rc < 0) {
+            throw std::runtime_error(
+                std::string("h3_bc_v71_stream_next (multi val): ") + h3_bc_last_error()
+            );
+        }
+        if (rc == 0 || cm.decisions == 0U) {
+            break;
+        }
+        const std::size_t use_n = std::min(cm.decisions, opt.val_decisions - total_seen);
+        std::vector<ProbeSpan> spans = build_probe_spans(use_n, opt.val_decisions, total_probed);
+        const std::size_t g1_start = total_g1;
+        std::size_t span_rows = 0U;
+        std::size_t sim_g1 = g1_start;
+        for (const ProbeSpan& sp : spans) {
+            span_rows += sp.np;
+            if (sim_g1 < kG1MaxDecs) {
+                const std::size_t take = std::min(sp.np, kG1MaxDecs - sim_g1);
+                total_g1 += take;
+                sim_g1 += sp.np;
+            }
+        }
+        total_seen += use_n;
+        total_probed += span_rows;
+        q.jobs[s_idx] = MultiValChunkJob{cm, use_n, std::move(spans), g1_start};
+        {
+            const std::scoped_lock lk(q.mu);
+            q.slot_busy[s_idx] = true;
+            q.ready_slots.push_back(s_idx);
+        }
+        q.cv.notify_all();
+        ++chunk_idx;
+    }
+}
+
+void merge_multi_val_results(
+    const std::vector<MultiValRankResult>& results,
+    const V71ModelConfig& cfg,
+    V71BcEvalResult& res
+) {
+    const auto dh = static_cast<std::size_t>(cfg.depth) * static_cast<std::size_t>(cfg.heads);
+    std::array<double, kernels::kBcV71MetricsFloats> merged_acc{};
+    ProbeAccumH100
+        merged_probe{{}, 0.0, std::vector<double>(dh, 0.0), std::vector<double>(dh, 0.0), 0U, 0U};
+    for (const auto& rr : results) {
+        for (std::size_t k = 0U; k + 1U < merged_acc.size(); ++k) {
+            merged_acc[k] += rr.h_acc[k];
+        }
+        merged_acc.back() = std::max(merged_acc.back(), rr.h_acc.back());
+        merge_probe_accum(merged_probe, rr.probe);
+    }
+    finalize_eval_h100(merged_acc, merged_probe, cfg, res);
+    copy_weight_canaries(results[0].canary, res);
+    if (res.decisions == 0U) {
+        throw std::runtime_error(
+            "run_v71_bc_validation_mjai_h100_multi_gpu produced 0 validation decisions"
+        );
+    }
+}
+
+}  // namespace
+
+V71BcEvalResult run_v71_bc_validation_mjai_h100_multi_gpu(
+    const H3BcManifest* manifest,
+    std::span<const V71PolicyParams* const> params_per_rank,
+    std::span<V71PolicyRunner* const> runners_per_rank,
+    std::span<const int> device_ids,
+    const V71BcOptions& opt,
+    std::span<const cudaStream_t> streams
+) {
+    V71BcEvalResult res{};
+    if (manifest == nullptr || opt.val_decisions == 0U) {
+        return res;
+    }
+    const std::size_t world = device_ids.size();
+    if (world == 0U || params_per_rank.size() != world ||
+        (!runners_per_rank.empty() && runners_per_rank.size() != world) ||
+        (!streams.empty() && streams.size() != world)) {
+        throw std::invalid_argument("run_v71_bc_validation_mjai_h100_multi_gpu bad span sizes");
+    }
+    if (world == 1U) {
+        V71PolicyRunner local_run(query_device_profile().cublas_ws_bytes, false);
+        V71PolicyRunner* r0 = (!runners_per_rank.empty() && runners_per_rank[0] != nullptr)
+            ? runners_per_rank[0]
+            : &local_run;
+        return bc_detail::run_v71_bc_validation_mjai_h100(
+            manifest,
+            *params_per_rank[0],
+            *r0,
+            opt,
+            streams.empty() ? nullptr : streams[0]
+        );
+    }
+
+    const auto t0 = Clock::now();
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!has_prev) {
+        (void)cudaGetLastError();
+    }
+    const std::size_t cc_cap =
+        (opt.chunk_decisions > 0U && opt.chunk_decisions < 16384U) ? opt.chunk_decisions : 16384U;
+    const std::size_t cc = std::min<std::size_t>(opt.val_decisions, cc_cap);
+    const std::size_t ac = cc * 16U;
+    const std::string assets_s = opt.assets_dir.string();
+    const H3BcV71StreamOpts so = make_val_stream_opts(opt, cc, ac, assets_s);
+    std::unique_ptr<H3BcV71Stream, StreamDel> st(h3_bc_v71_stream_open(manifest, &so));
+    if (!st) {
+        throw std::runtime_error(
+            std::string("h3_bc_v71_stream_open (multi val): ") + h3_bc_last_error()
+        );
+    }
+
+    std::vector<std::unique_ptr<MultiValRankQueue>> queues;
+    queues.reserve(world);
+    for (std::size_t r = 0U; r < world; ++r) {
+        queues.push_back(std::make_unique<MultiValRankQueue>(cc, ac));
+    }
+    std::vector<MultiValRankResult> results(world);
+    std::exception_ptr prod_err;
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(world);
+        for (std::size_t r = 0U; r < world; ++r) {
+            cudaStream_t st_r = streams.empty() ? nullptr : streams[r];
+            V71PolicyRunner* run_r = runners_per_rank.empty() ? nullptr : runners_per_rank[r];
+            workers.emplace_back([&, r, st_r, run_r] {
+                run_multi_val_worker(
+                    r,
+                    device_ids[r],
+                    *params_per_rank[r],
+                    run_r,
+                    opt,
+                    cc,
+                    ac,
+                    st_r,
+                    *queues[r],
+                    results[r]
+                );
+            });
+        }
+
+        try {
+            produce_multi_val_chunks(st.get(), opt, queues);
+        } catch (...) {
+            prod_err = std::current_exception();
+            abort_all_multi_val_queues(queues);
+        }
+        for (const auto& qp : queues) {
+            const std::scoped_lock lk(qp->mu);
+            qp->producer_done = true;
+            qp->cv.notify_all();
+        }
+    }
+    if (has_prev) {
+        (void)cudaSetDevice(prev_dev);
+    }
+    if (prod_err) {
+        std::rethrow_exception(prod_err);
+    }
+    for (const auto& rr : results) {
+        if (rr.err) {
+            std::rethrow_exception(rr.err);
+        }
+    }
+
+    merge_multi_val_results(results, params_per_rank[0]->config(), res);
+    res.elapsed_ms = cli::elapsed_ms(t0, Clock::now());
+    return res;
+}
+
 #else
+
+namespace bc_detail {
 
 V71BcEvalResult run_v71_bc_validation_mjai_h100(
     const H3BcManifest* manifest,
@@ -1007,6 +1485,27 @@ V71BcEvalResult run_v71_bc_validation_mjai_h100(
     throw std::runtime_error("run_v71_bc_validation_mjai_h100 requires HYDRA3_HAS_BC_RUST=1");
 }
 
+}  // namespace bc_detail
+
+V71BcEvalResult run_v71_bc_validation_mjai_h100_multi_gpu(
+    const H3BcManifest* manifest,
+    std::span<const V71PolicyParams* const> params_per_rank,
+    std::span<V71PolicyRunner* const> runners_per_rank,
+    std::span<const int> device_ids,
+    const V71BcOptions& opt,
+    std::span<const cudaStream_t> streams
+) {
+    (void)manifest;
+    (void)params_per_rank;
+    (void)runners_per_rank;
+    (void)device_ids;
+    (void)opt;
+    (void)streams;
+    throw std::runtime_error(
+        "run_v71_bc_validation_mjai_h100_multi_gpu requires HYDRA3_HAS_BC_RUST=1"
+    );
+}
+
 #endif
 
-}  // namespace hydra3::v71::bc_detail
+}  // namespace hydra3::v71

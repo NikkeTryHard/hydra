@@ -473,8 +473,39 @@ void run_and_record_eval_r0(DdpShared& sh) {
     const RankState& r0 = sh.ranks[0];
     BcRunState& rs = *sh.rs;
     cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval set dev");
-    const V71BcEvalResult val =
-        run_v71_bc_validation_mjai(sh.manifest, *r0.params, *sh.r0_runner, opt, r0.train_s);
+    bool use_multi_h100 = (sh.dev_prof != nullptr) && sh.dev_prof->is_h100 &&
+        (sh.ranks.size() > 1U) && h100_bc_eval_fast_enabled();
+    for (std::size_t r = 1U; use_multi_h100 && r < sh.ranks.size(); ++r) {
+        if (!same_gpu_arch(r0.dev_id, sh.ranks[r].dev_id)) {
+            use_multi_h100 = false;
+        }
+    }
+    V71BcEvalResult val{};
+    if (use_multi_h100) {
+        broadcast_model_state(sh, 0, false);
+        for (const RankState& r : sh.ranks) {
+            cuda_check(cudaSetDevice(r.dev_id), "v71 bc ddp eval sync dev");
+            cuda_check(cudaStreamSynchronize(r.train_s), "v71 bc ddp eval sync");
+        }
+        cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval restore r0");
+        std::vector<const V71PolicyParams*> params_vec(sh.ranks.size());
+        std::vector<V71PolicyRunner*> runners_vec(sh.ranks.size(), nullptr);
+        runners_vec[0] = sh.r0_runner;
+        for (std::size_t r = 0U; r < sh.ranks.size(); ++r) {
+            params_vec[r] = sh.ranks[r].params;
+        }
+        val = run_v71_bc_validation_mjai_h100_multi_gpu(
+            sh.manifest,
+            params_vec,
+            runners_vec,
+            sh.devs,
+            opt,
+            sh.train_streams
+        );
+        cuda_check(cudaSetDevice(r0.dev_id), "v71 bc ddp eval restore r0 post");
+    } else {
+        val = run_v71_bc_validation_mjai(sh.manifest, *r0.params, *sh.r0_runner, opt, r0.train_s);
+    }
     const bool is_best = (!rs.cursor.has_best_val_ce || val.ce_loss < rs.cursor.best_val_ce);
     if (is_best) {
         rs.cursor.best_val_ce = val.ce_loss;

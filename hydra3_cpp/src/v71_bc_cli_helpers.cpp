@@ -19,6 +19,7 @@
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
 #include "hydra3/checkpoint.hpp"
+#include "hydra3/g4_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
@@ -173,7 +174,8 @@ std::unique_ptr<H3BcManifest, ManifestDel> open_bc_manifest_and_validate(
     if (visible_gpus <= 0) {
         throw std::runtime_error("v7.1 BC requires at least 1 visible CUDA GPU");
     }
-    if (opt.eval_only) {
+    const bool allow_multi_eval = opt.eval_only && query_device_profile().is_h100;
+    if (opt.eval_only && !allow_multi_eval) {
         opt.num_gpus = 1;
     } else if (opt.num_gpus == 0) {
         opt.num_gpus = visible_gpus;

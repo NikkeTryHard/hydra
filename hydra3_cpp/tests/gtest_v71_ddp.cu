@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +23,10 @@
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
+
+#ifdef HYDRA3_HAS_BC_RUST
+#include "hydra3/hydra3_bc.h"
+#endif
 
 namespace hydra3::v71::detail {
 void v71_bc_scale_f32_inplace(float* data, std::size_t numel, float scale, cudaStream_t s);
@@ -923,5 +931,160 @@ TEST(V71DdpOpt, Depth8TailWeighted7BucketPlanPartition) {
     }
     EXPECT_EQ(intervals.back().second, params.total_numel());
 }
+
+#ifdef HYDRA3_HAS_BC_RUST
+TEST(V71DdpOpt, BcEvalH100MultiGpuTwoRankBitExactParity) {
+    struct TempDirGuard {
+        std::filesystem::path dir;
+
+        ~TempDirGuard() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+
+    const TempDirGuard td{
+        std::filesystem::temp_directory_path() /
+        ("hydra3_v71_multi_bc_val_parity_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))
+    };
+    std::error_code ec;
+    std::filesystem::remove_all(td.dir, ec);
+    std::filesystem::create_directories(td.dir / "tenhou-houou-2024");
+    for (int g = 0; g < 17; ++g) {
+        const std::string mjai =
+            "{\"type\":\"start_game\"}\n"
+            "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"kyoku\":1,\"honba\":" +
+            std::to_string(g % 4) +
+            ",\"kyotaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"1m\","
+            "\"tehais\":["
+            "[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"2p\",\"3p\",\"4p\","
+            "\"5m\"],"
+            "[\"1p\",\"2p\",\"3p\",\"4p\",\"5p\",\"6p\",\"7p\",\"8p\",\"9p\",\"1s\",\"2s\",\"3s\","
+            "\"E\"],"
+            "[\"9s\",\"9s\",\"1s\",\"2s\",\"3s\",\"4s\",\"5s\",\"6s\",\"7s\",\"8s\",\"E\",\"S\","
+            "\"W\"],"
+            "[\"1m\",\"2m\",\"3m\",\"4p\",\"5p\",\"6p\",\"7s\",\"8s\",\"9s\",\"N\",\"P\",\"F\","
+            "\"C\"]"
+            "]}\n"
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"9s\"}\n"
+            "{\"type\":\"reach\",\"actor\":0}\n"
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"9s\",\"tsumogiri\":true}\n"
+            "{\"type\":\"reach_accepted\",\"actor\":0}\n"
+            "{\"type\":\"pon\",\"actor\":2,\"target\":0,\"pai\":\"9s\",\"consumed\":[\"9s\",\"9s\"]"
+            "}\n"
+            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"W\",\"tsumogiri\":false}\n"
+            "{\"type\":\"tsumo\",\"actor\":3,\"pai\":\"5m\"}\n"
+            "{\"type\":\"dahai\",\"actor\":3,\"pai\":\"5m\",\"tsumogiri\":true}\n"
+            "{\"type\":\"hora\",\"actor\":0,\"target\":3,\"pai\":\"5m\",\"deltas\":[3000,0,0,-2000]"
+            "}\n"
+            "{\"type\":\"end_kyoku\"}\n"
+            "{\"type\":\"end_game\"}\n";
+        std::ofstream f(
+            td.dir / "tenhou-houou-2024" / ("game_" + std::to_string(g) + ".mjai.json"),
+            std::ios::binary
+        );
+        f.write(mjai.data(), static_cast<std::streamsize>(mjai.size()));
+    }
+
+    H3BcManifestSummary msum{};
+    const std::string dir_s = td.dir.string();
+    std::unique_ptr<H3BcManifest, decltype(&h3_bc_manifest_free)> man(
+        h3_bc_index_corpus(dir_s.c_str(), 42ULL, 16U, nullptr, &msum),
+        h3_bc_manifest_free
+    );
+    ASSERT_NE(man.get(), nullptr) << h3_bc_last_error();
+    ASSERT_EQ(msum.val_count, 16U);
+
+    V71ModelConfig cfg{};
+    cfg.width = 128;
+    cfg.depth = 2;
+    cfg.heads = 2;
+    cfg.ff = 256;
+    cfg.enable_belief_heads = true;
+
+    StreamGuard st0;
+    StreamGuard st1;
+    V71PolicyParams params(cfg, PrecisionMode::Bf16Sr);
+    params.init_seeded(777ULL, st0.s);
+    cuda_check(cudaStreamSynchronize(st0.s), "mval test init sync");
+
+    V71PolicyRunner run0(16U * 1024U * 1024U, false);
+    V71PolicyRunner run1(16U * 1024U * 1024U, false);
+
+    for (const PrecisionMode eval_prec : {PrecisionMode::Fp32, PrecisionMode::Bf16Sr}) {
+        V71BcOptions opt{};
+        opt.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+        opt.eval_precision = eval_prec;
+        opt.seed = 1234ULL;
+        opt.chunk_decisions = 16U;  // forces 3 chunks across 2 ranks
+        opt.val_decisions = 48U;
+        opt.num_workers = 1U;
+
+        const std::array<const V71PolicyParams*, 1U> p1{&params};
+        const std::array<V71PolicyRunner*, 1U> r1{&run0};
+        const std::array<int, 1U> d1{0};
+        const std::array<cudaStream_t, 1U> s1{st0.s};
+        const V71BcEvalResult ref =
+            run_v71_bc_validation_mjai_h100_multi_gpu(man.get(), p1, r1, d1, opt, s1);
+
+        const std::array<const V71PolicyParams*, 2U> p2{&params, &params};
+        const std::array<V71PolicyRunner*, 2U> r2{&run0, &run1};
+        const std::array<int, 2U> d2{0, 0};
+        const std::array<cudaStream_t, 2U> s2{st0.s, st1.s};
+        const V71BcEvalResult got =
+            run_v71_bc_validation_mjai_h100_multi_gpu(man.get(), p2, r2, d2, opt, s2);
+
+        ASSERT_EQ(ref.decisions, 48U);
+        EXPECT_EQ(got.decisions, ref.decisions);
+        EXPECT_EQ(got.trainable, ref.trainable);
+        EXPECT_EQ(got.discard_n, ref.discard_n);
+        EXPECT_EQ(got.call_n, ref.call_n);
+        EXPECT_EQ(got.riichi_n, ref.riichi_n);
+        EXPECT_EQ(got.g1_dead_heads, ref.g1_dead_heads);
+
+        constexpr double kTol = 1.0e-6;
+        EXPECT_NEAR(got.ce_loss, ref.ce_loss, kTol);
+        EXPECT_NEAR(got.top1_acc, ref.top1_acc, kTol);
+        EXPECT_NEAR(got.top3_acc, ref.top3_acc, kTol);
+        EXPECT_NEAR(got.entropy, ref.entropy, kTol);
+        EXPECT_NEAR(got.discard_ce, ref.discard_ce, kTol);
+        EXPECT_NEAR(got.discard_top1, ref.discard_top1, kTol);
+        EXPECT_NEAR(got.call_ce, ref.call_ce, kTol);
+        EXPECT_NEAR(got.call_f1, ref.call_f1, kTol);
+        EXPECT_NEAR(got.riichi_ce, ref.riichi_ce, kTol);
+        EXPECT_NEAR(got.riichi_f1, ref.riichi_f1, kTol);
+        EXPECT_NEAR(got.value_loss, ref.value_loss, kTol);
+        EXPECT_NEAR(got.value_brier, ref.value_brier, kTol);
+        EXPECT_NEAR(got.value_top1, ref.value_top1, kTol);
+        for (std::size_t c = 0U; c < 4U; ++c) {
+            EXPECT_NEAR(got.value_p_mean[c], ref.value_p_mean[c], kTol);
+        }
+        EXPECT_NEAR(got.mean_conf, ref.mean_conf, kTol);
+        EXPECT_NEAR(got.logit_std, ref.logit_std, kTol);
+        EXPECT_NEAR(got.logit_max_abs, ref.logit_max_abs, kTol);
+        EXPECT_NEAR(got.overconf, ref.overconf, kTol);
+        EXPECT_NEAR(got.b1_loss, ref.b1_loss, kTol);
+        EXPECT_NEAR(got.b2a_loss, ref.b2a_loss, kTol);
+        EXPECT_NEAR(got.b2b_loss, ref.b2b_loss, kTol);
+        EXPECT_NEAR(got.b3_hl_loss, ref.b3_hl_loss, kTol);
+        EXPECT_NEAR(got.b3_cls_loss, ref.b3_cls_loss, kTol);
+        EXPECT_NEAR(got.b2_tenpai_auroc, ref.b2_tenpai_auroc, kTol);
+        EXPECT_NEAR(got.b3_hlgauss_ev, ref.b3_hlgauss_ev, kTol);
+        EXPECT_NEAR(got.g1_min_head_std, ref.g1_min_head_std, kTol);
+        EXPECT_NEAR(got.g1_min_head_mean, ref.g1_min_head_mean, kTol);
+        EXPECT_NEAR(got.g1_max_head_mean, ref.g1_max_head_mean, kTol);
+        EXPECT_NEAR(got.ln_gamma_min, ref.ln_gamma_min, kTol);
+        EXPECT_NEAR(got.ln_gamma_max, ref.ln_gamma_max, kTol);
+        EXPECT_NEAR(got.attnres_q_max_abs, ref.attnres_q_max_abs, kTol);
+        EXPECT_NEAR(got.w2d_rms, ref.w2d_rms, kTol);
+        EXPECT_NEAR(got.w2d_max_rms, ref.w2d_max_rms, kTol);
+        EXPECT_NEAR(got.w2d_enc_l2, ref.w2d_enc_l2, kTol);
+        EXPECT_NEAR(got.w2d_scorer_l2, ref.w2d_scorer_l2, kTol);
+        EXPECT_NEAR(got.w2d_critic_l2, ref.w2d_critic_l2, kTol);
+        EXPECT_NEAR(got.w2d_belief_l2, ref.w2d_belief_l2, kTol);
+    }
+}
+#endif
 
 }  // namespace
