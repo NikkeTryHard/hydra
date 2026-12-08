@@ -43,8 +43,12 @@ public:
     // Explicit test-only init for single-GPU multi-rank parity unit tests.
     void init_test_host_only(std::span<const int> device_ids);
 
+    // Explicit test-only init for Zero-SM DMA Ring AllReduce & Broadcast on a single GPU.
+    void init_test_dma_same_device(std::span<const int> device_ids);
+
     [[nodiscard]] bool is_initialized() const noexcept;
     [[nodiscard]] bool uses_nccl() const noexcept;
+    [[nodiscard]] bool uses_dma() const noexcept;
     [[nodiscard]] int nccl_version() const noexcept;
     [[nodiscard]] const char* backend_name() const noexcept;
     [[nodiscard]] int world_size() const noexcept;

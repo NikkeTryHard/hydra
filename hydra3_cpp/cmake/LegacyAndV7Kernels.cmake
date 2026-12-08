@@ -90,12 +90,14 @@ add_library(hydra3_nn STATIC
     cuda/v71/runtime/trainer_bwd.cu
     cuda/v71/runtime/trainer_loop.cu
     cuda/v71/runtime/ddp_stage_plan.cu
+    cuda/v71/runtime/ddp_dma_kernels.cu
     cuda/v71/arch/g4/bc_graph_g4.cu
     cuda/v71/arch/h100/bc_graph_h100.cu
     cuda/v71/arch/h100/bc_graph_h100_split.cu
     src/checkpoint.cpp
     src/v71_checkpoint_io.cpp
     src/v71_ddp_collective.cpp
+    src/v71_ddp_dma.cpp
     src/v71_grp_markov.cpp
     src/evaluator.cpp
     src/evaluator_v71.cpp

@@ -21,6 +21,7 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/bc_ddp.hpp"
+#include "v71_ddp_dma.hpp"
 
 namespace hydra3::v71 {
 
@@ -370,9 +371,11 @@ struct V71DdpCollective::Impl {
     std::vector<int> devs;
     NcclApi nccl{};
     std::vector<ncclComm_t> comms;
+    ddp_detail::DdpDmaBackend dma;
     int nccl_ver = 0;
     bool initialized = false;
     bool use_nccl = false;
+    bool use_dma = false;
 
     std::vector<float*> host_f32_slots;
     std::size_t host_f32_cap = 0U;
@@ -402,6 +405,7 @@ struct V71DdpCollective::Impl {
         }
         comms.clear();
         nccl.close();
+        dma.cleanup();
         for (float*& p : host_f32_slots) {
             if (p != nullptr) {
                 (void)cudaFreeHost(p);
@@ -418,6 +422,7 @@ struct V71DdpCollective::Impl {
         devs.clear();
         nccl_ver = 0;
         use_nccl = false;
+        use_dma = false;
         initialized = false;
     }
 
@@ -482,6 +487,14 @@ void V71DdpCollective::init(
     if (!all_distinct(device_ids)) {
         throw std::invalid_argument("V71DdpCollective::init requires distinct CUDA device IDs");
     }
+    if (ddp_detail::env_requests_dma_backend() && impl_->dma.init(device_ids, true)) {
+        impl_->devs.assign(device_ids.begin(), device_ids.end());
+        impl_->use_dma = true;
+        impl_->use_nccl = false;
+        impl_->nccl_ver = 0;
+        impl_->initialized = true;
+        return;
+    }
     const std::string load_err = impl_->nccl.load_or_error(explicit_nccl_lib);
     if (!load_err.empty()) {
         throw std::runtime_error("multi-GPU DDP requires NCCL: " + load_err);
@@ -535,6 +548,24 @@ void V71DdpCollective::init_test_host_only(std::span<const int> device_ids) {
     }
     impl_->devs.assign(device_ids.begin(), device_ids.end());
     impl_->use_nccl = false;
+    impl_->use_dma = false;
+    impl_->initialized = true;
+}
+
+void V71DdpCollective::init_test_dma_same_device(std::span<const int> device_ids) {
+    impl_->cleanup();
+    if (device_ids.size() < 2U) {
+        throw std::invalid_argument(
+            "V71DdpCollective::init_test_dma_same_device requires >= 2 ranks"
+        );
+    }
+    if (!impl_->dma.init(device_ids, false)) {
+        throw std::runtime_error("V71DdpCollective::init_test_dma_same_device failed");
+    }
+    impl_->devs.assign(device_ids.begin(), device_ids.end());
+    impl_->use_dma = true;
+    impl_->use_nccl = false;
+    impl_->nccl_ver = 0;
     impl_->initialized = true;
 }
 
@@ -546,11 +577,18 @@ bool V71DdpCollective::uses_nccl() const noexcept {
     return impl_ && impl_->use_nccl;
 }
 
+bool V71DdpCollective::uses_dma() const noexcept {
+    return impl_ && impl_->use_dma;
+}
+
 int V71DdpCollective::nccl_version() const noexcept {
     return impl_ ? impl_->nccl_ver : 0;
 }
 
 const char* V71DdpCollective::backend_name() const noexcept {
+    if (uses_dma()) {
+        return "dma_p2p";
+    }
     return uses_nccl() ? "nccl" : "test_host";
 }
 
@@ -582,6 +620,10 @@ void V71DdpCollective::allreduce_sum_f32(
     }
 
     const ScopedCudaDevice dev_guard;
+    if (impl_->use_dma) {
+        impl_->dma.allreduce_sum_f32(bufs, numel, streams);
+        return;
+    }
     if (impl_->use_nccl) {
         nccl_check(impl_->nccl, impl_->nccl.group_start(), "ncclGroupStart(AllReduce)");
         for (std::size_t r = 0U; r < world; ++r) {
@@ -727,6 +769,10 @@ void V71DdpCollective::broadcast_bytes(
     }
 
     const ScopedCudaDevice dev_guard;
+    if (impl_->use_dma) {
+        impl_->dma.broadcast_bytes(bufs, bytes, root, streams);
+        return;
+    }
     if (impl_->use_nccl) {
         nccl_check(impl_->nccl, impl_->nccl.group_start(), "ncclGroupStart(Broadcast)");
         for (std::size_t r = 0U; r < world; ++r) {

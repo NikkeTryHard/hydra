@@ -1087,4 +1087,188 @@ TEST(V71DdpOpt, BcEvalH100MultiGpuTwoRankBitExactParity) {
 }
 #endif
 
+TEST(V71DdpOpt, DmaRingAllReduceMultiBucketAndBroadcastParity) {
+    for (const std::size_t world : {std::size_t{2U}, std::size_t{3U}, std::size_t{4U}}) {
+        std::vector<int> devs(world, 0);
+        V71DdpCollective coll;
+        coll.init_test_dma_same_device(devs);
+        ASSERT_TRUE(coll.is_initialized());
+        ASSERT_TRUE(coll.uses_dma());
+        ASSERT_FALSE(coll.uses_nccl());
+        EXPECT_STREQ(coll.backend_name(), "dma_p2p");
+        EXPECT_EQ(coll.world_size(), static_cast<int>(world));
+
+        std::vector<StreamGuard> st_guards(world);
+        std::vector<cudaStream_t> streams(world);
+        for (std::size_t r = 0U; r < world; ++r) {
+            streams[r] = st_guards[r].s;
+        }
+
+        // 1. Single-buffer AllReduce across edge sizes (< world, prime, unaligned, large).
+        for (const std::size_t numel :
+             {std::size_t{1U},
+              std::size_t{3U},
+              std::size_t{7U},
+              std::size_t{13U},
+              std::size_t{64U},
+              std::size_t{1025U},
+              std::size_t{65539U}}) {
+            std::vector<GpuArena> arenas(world);
+            std::vector<float*> ptrs(world, nullptr);
+            std::vector<double> expected(numel, 0.0);
+            for (std::size_t r = 0U; r < world; ++r) {
+                arenas[r].allocate(numel * sizeof(float));
+                ptrs[r] = arenas[r].at<float>(0U);
+                std::vector<float> host(numel);
+                for (std::size_t i = 0U; i < numel; ++i) {
+                    const float v = static_cast<float>(r + 1U) * 0.25F +
+                        static_cast<float>((i * 13U + r * 7U) % 97U) * 0.03125F - 1.0F;
+                    host[i] = v;
+                    expected[i] += static_cast<double>(v);
+                }
+                cuda_check(
+                    cudaMemcpyAsync(
+                        ptrs[r],
+                        host.data(),
+                        numel * sizeof(float),
+                        cudaMemcpyHostToDevice,
+                        streams[r]
+                    ),
+                    "dma test h2d"
+                );
+            }
+            coll.allreduce_sum_f32(ptrs, numel, streams);
+            std::vector<std::vector<float>> outs(world, std::vector<float>(numel));
+            for (std::size_t r = 0U; r < world; ++r) {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        outs[r].data(),
+                        ptrs[r],
+                        numel * sizeof(float),
+                        cudaMemcpyDeviceToHost,
+                        streams[r]
+                    ),
+                    "dma test d2h"
+                );
+                cuda_check(cudaStreamSynchronize(streams[r]), "dma test sync");
+            }
+            for (std::size_t i = 0U; i < numel; ++i) {
+                const float ref0 = outs[0][i];
+                EXPECT_NEAR(static_cast<double>(ref0), expected[i], 1.0e-5)
+                    << "world=" << world << " numel=" << numel << " i=" << i;
+                for (std::size_t r = 1U; r < world; ++r) {
+                    EXPECT_EQ(outs[r][i], ref0)
+                        << "rank mismatch world=" << world << " r=" << r << " i=" << i;
+                }
+            }
+        }
+
+        // 2. Back-to-back 7-stage multi-bucket AllReduce across 3 pipelined calls (no host sync).
+        constexpr std::size_t kTotal = 65539U;
+        const std::array<std::vector<V71DdpBucketSpec>, 7U> kStages{{
+            {{55000U, kTotal - 55000U}},
+            {{45000U, 10000U}},
+            {{35000U, 10000U}},
+            {{25000U, 10000U}},
+            {{15000U, 10000U}},
+            {{5000U, 10000U}},
+            {{0U, 3001U}, {3001U, 1999U}},
+        }};
+        std::vector<GpuArena> b_arenas(world);
+        std::vector<float*> b_ptrs(world, nullptr);
+        std::vector<double> b_exp(kTotal, 0.0);
+        for (std::size_t r = 0U; r < world; ++r) {
+            b_arenas[r].allocate(kTotal * sizeof(float));
+            b_ptrs[r] = b_arenas[r].at<float>(0U);
+            std::vector<float> host(kTotal);
+            for (std::size_t i = 0U; i < kTotal; ++i) {
+                const float v = static_cast<float>(r + 1U) * 0.125F +
+                    static_cast<float>((i + r * 3U) % 19U) * 0.0625F;
+                host[i] = v;
+                b_exp[i] += static_cast<double>(v);
+            }
+            cuda_check(
+                cudaMemcpyAsync(
+                    b_ptrs[r],
+                    host.data(),
+                    kTotal * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    streams[r]
+                ),
+                "dma bucket h2d"
+            );
+        }
+        // Running 3 full in-place sum AllReduces multiplies the initial sum by world^2!
+        for (int iter = 0; iter < 3; ++iter) {
+            for (const auto& sp : kStages) {
+                coll.allreduce_bucket_sum_f32(b_ptrs, sp, streams);
+            }
+        }
+        const double mult = static_cast<double>(world * world);
+        std::vector<std::vector<float>> b_outs(world, std::vector<float>(kTotal));
+        for (std::size_t r = 0U; r < world; ++r) {
+            cuda_check(
+                cudaMemcpyAsync(
+                    b_outs[r].data(),
+                    b_ptrs[r],
+                    kTotal * sizeof(float),
+                    cudaMemcpyDeviceToHost,
+                    streams[r]
+                ),
+                "dma bucket d2h"
+            );
+            cuda_check(cudaStreamSynchronize(streams[r]), "dma bucket sync");
+        }
+        for (std::size_t i = 0U; i < kTotal; ++i) {
+            const float ref0 = b_outs[0][i];
+            EXPECT_NEAR(static_cast<double>(ref0), b_exp[i] * mult, 1.0e-3)
+                << "bucket world=" << world << " i=" << i;
+            for (std::size_t r = 1U; r < world; ++r) {
+                EXPECT_EQ(b_outs[r][i], ref0)
+                    << "bucket rank mismatch world=" << world << " r=" << r << " i=" << i;
+            }
+        }
+
+        // 3. P2P Broadcast from root=0 and root=world-1.
+        std::vector<void*> v_ptrs(world, nullptr);
+        for (std::size_t r = 0U; r < world; ++r) {
+            v_ptrs[r] = b_ptrs[r];
+        }
+        for (const int root : {0, static_cast<int>(world - 1U)}) {
+            std::vector<float> src(kTotal);
+            for (std::size_t i = 0U; i < kTotal; ++i) {
+                src[i] = static_cast<float>(root + 1) * 1.5F + static_cast<float>(i % 251U) * 0.25F;
+            }
+            const auto ru = static_cast<std::size_t>(root);
+            cuda_check(
+                cudaMemcpyAsync(
+                    b_ptrs[ru],
+                    src.data(),
+                    kTotal * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    streams[ru]
+                ),
+                "dma bc h2d"
+            );
+            coll.broadcast_bytes(v_ptrs, kTotal * sizeof(float), root, streams);
+            for (std::size_t r = 0U; r < world; ++r) {
+                std::vector<float> got(kTotal, 0.0F);
+                cuda_check(
+                    cudaMemcpyAsync(
+                        got.data(),
+                        b_ptrs[r],
+                        kTotal * sizeof(float),
+                        cudaMemcpyDeviceToHost,
+                        streams[r]
+                    ),
+                    "dma bc d2h"
+                );
+                cuda_check(cudaStreamSynchronize(streams[r]), "dma bc sync");
+                EXPECT_EQ(got, src)
+                    << "bcast mismatch world=" << world << " root=" << root << " r=" << r;
+            }
+        }
+    }
+}
+
 }  // namespace
