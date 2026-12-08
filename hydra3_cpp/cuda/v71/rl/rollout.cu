@@ -7,8 +7,10 @@
 #include <stdexcept>
 
 #include "detail/token_pack_v71.cuh"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl.hpp"
+#include "hydra3/v71/shared_fwd_ws.hpp"
 
 namespace hydra3::v71 {
 namespace {
@@ -453,45 +455,114 @@ void V71SemiMdpArchive::reset_cursors(cudaStream_t s) {
 struct V71RolloutCollector::Impl {
     int mg = 0, cap = 0;
     WsPtr aws, pws, rws;
+    std::unique_ptr<V71SharedForwardWorkspace> sh_ws;
+    V71RolloutGraphRunner gr_run{true};
+    bool use_h100_graphs = false;
     GpuArena sc;
     mahcu::CompactArchiveViews cv{};
     mahcu::PrivBeliefV71Views pv{};
     float *tok_f32 = nullptr, *lg = nullptr, *v4 = nullptr, *priv_g = nullptr;
     i32* ext = nullptr;
+    u32* h_pin = nullptr;
+
+    static int h100_round_batch(int b) noexcept {
+        constexpr std::array<int, 18> kT = {
+            1,
+            2,
+            4,
+            8,
+            16,
+            24,
+            32,
+            48,
+            64,
+            96,
+            128,
+            168,
+            192,
+            256,
+            384,
+            512,
+            768,
+            1024,
+        };
+        for (const int t : kT) {
+            if (b <= t) {
+                return t;
+            }
+        }
+        return b;
+    }
 
     Impl(V71ModelConfig ac, int max_g, PrecisionMode pr, const V71ModelConfig* pc)
-        : mg(max_g), cap(compute_safe_cand_cap(max_g)) {
+        : mg(max_g),
+          cap(compute_safe_cand_cap(max_g)),
+          use_h100_graphs(query_device_profile().is_h100) {
         if (mg <= 0) {
             throw std::invalid_argument("V71RolloutCollector max_games must be positive");
         }
-        aws = std::make_unique<Ws>(ac, mg, cap, pr);
-        pws = pc ? std::make_unique<Ws>(*pc, mg, 0, pr) : nullptr;
-        const sz n = static_cast<sz>(mg), cs = static_cast<sz>(cap);
-        auto& t = cv;
-        ArenaPlanner p;
-        for (bool c : {false, true}) {
-            rp(p, sc, n * kTokE, c, t.tokens, tok_f32);
-            rp(p, sc, cs * kActionWidth, c, t.desc_i8);
-            rp(p, sc, n, c, t.slot, t.offsets, ext, t.legal_count, t.seat);
-            rp(p, sc, n, c, t.round_id, t.step_flags);
-            rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, priv_g);
-            rp(p, sc, 4U, c, t.d_dec_cursor);
-            rp(p, sc, cs, c, lg);
-            rp(p, sc, n * 4U, c, v4);
-            rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
-            rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
-            if (!c) {
-                sc.allocate(p.total_bytes(256U));
-                p = ArenaPlanner{};
+        cuda_check(cudaHostAlloc(&h_pin, 16U * sizeof(u32), cudaHostAllocDefault), "rollout pin");
+        try {
+            if (use_h100_graphs) {
+                V71ModelConfig scfg = ac;
+                if (pc != nullptr) {
+                    scfg.priv_feat_dim = pc->priv_feat_dim;
+                }
+                const int sh_b = std::max(mg, h100_round_batch(mg));
+                const int sh_c = std::max(cap, compute_safe_cand_cap(sh_b));
+                sh_ws = std::make_unique<V71SharedForwardWorkspace>(
+                    scfg,
+                    sh_b,
+                    sh_c,
+                    pr,
+                    pc != nullptr
+                );
+            } else {
+                aws = std::make_unique<Ws>(ac, mg, cap, pr);
+                pws = pc ? std::make_unique<Ws>(*pc, mg, 0, pr) : nullptr;
             }
+            const sz n = static_cast<sz>(mg), cs = static_cast<sz>(cap);
+            auto& t = cv;
+            ArenaPlanner p;
+            for (bool c : {false, true}) {
+                rp(p, sc, n * kTokE, c, t.tokens, tok_f32);
+                rp(p, sc, cs * kActionWidth, c, t.desc_i8);
+                rp(p, sc, n, c, t.slot, t.offsets, ext, t.legal_count, t.seat);
+                rp(p, sc, n, c, t.round_id, t.step_flags);
+                rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, priv_g);
+                rp(p, sc, 4U, c, t.d_dec_cursor);
+                rp(p, sc, cs, c, lg);
+                rp(p, sc, n * 4U, c, v4);
+                rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
+                rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
+                if (!c) {
+                    sc.allocate(p.total_bytes(256U));
+                    p = ArenaPlanner{};
+                }
+            }
+            t.d_act_cursor = t.d_dec_cursor + 1;
+            t.d_turn_active = t.d_dec_cursor + 2;
+            t.cap_dec = static_cast<u32>(mg);
+            t.cap_act = static_cast<u32>(cap);
+            sc.zero_async(nullptr);
+            cuda_check(cudaStreamSynchronize(nullptr), "V71RolloutCollector init sync");
+        } catch (...) {
+            (void)cudaFreeHost(h_pin);
+            h_pin = nullptr;
+            throw;
         }
-        t.d_act_cursor = t.d_dec_cursor + 1;
-        t.d_turn_active = t.d_dec_cursor + 2;
-        t.cap_dec = static_cast<u32>(mg);
-        t.cap_act = static_cast<u32>(cap);
-        sc.zero_async(nullptr);
-        cuda_check(cudaStreamSynchronize(nullptr), "V71RolloutCollector init sync");
     }
+
+    ~Impl() noexcept {
+        if (h_pin != nullptr) {
+            (void)cudaFreeHost(h_pin);
+        }
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
 
     static bool fits(const WsPtr& s, const V71PolicyParams& pr, int nb, int nc) {
         const auto& y = pr.config();
@@ -508,6 +579,37 @@ struct V71RolloutCollector::Impl {
             s = std::make_unique<Ws>(pr.config(), alloc_b, alloc_c, pr.precision());
         }
         return *s;
+    }
+
+    bool can_graph(const V71PolicyParams& pr, int nb, int nc) const noexcept {
+        if (!use_h100_graphs || !sh_ws) {
+            return false;
+        }
+        const auto& a = sh_ws->config();
+        const auto& y = pr.config();
+        return sh_ws->precision() == pr.precision() && sh_ws->max_batch() >= nb &&
+            sh_ws->max_cands() >= nc && a.width == y.width && a.depth == y.depth &&
+            a.heads == y.heads && a.ff == y.ff && a.token_width == y.token_width &&
+            a.pma_seeds == y.pma_seeds && a.critic_classes == y.critic_classes &&
+            a.hl_gauss_bins == y.hl_gauss_bins &&
+            (!y.is_priv_critic ||
+             (sh_ws->stage_priv_f32() != nullptr && a.priv_feat_dim == y.priv_feat_dim));
+    }
+
+    void run_fwd(
+        V71PolicyRunner& run,
+        const V71PolicyParams& pr,
+        WsPtr& fallback_slot,
+        const FIn& fi,
+        const V71ForwardOutputs& fo,
+        cudaStream_t s
+    ) {
+        if (can_graph(pr, fi.batch, fi.cand_cap)) {
+            gr_run.forward(run, pr, *sh_ws, fi, fo, s);
+            return;
+        }
+        auto& w = ws(fallback_slot, pr, fi.batch, fi.cand_cap);
+        run.forward(pr, w, fi, fo, s);
     }
 };
 
@@ -539,10 +641,15 @@ V71RolloutStats V71RolloutCollector::collect_self_play(
         !std::isfinite(temp)) {
         throw std::invalid_argument("collect_self_play invalid arguments");
     }
-    auto& aws = m.ws(m.aws, actor, games, m.cap);
-    auto* pws = pc ? &m.ws(m.pws, *pc, games, 0) : nullptr;
+    if (!m.use_h100_graphs) {
+        (void)m.ws(m.aws, actor, games, m.cap);
+        if (pc != nullptr) {
+            (void)m.ws(m.pws, *pc, games, 0);
+        }
+    }
     bat.reset_with_host_seeds(seeds);
-    u32 cur0[4] = {}, cur1[4] = {};
+    u32* const cur0 = m.h_pin;
+    u32* const cur1 = m.h_pin + 4;
     d2h(cur0, a.d_cursors, 16U, s);
     u32 last_a = static_cast<u32>(games);
     const SpOut so{
@@ -574,11 +681,11 @@ V71RolloutStats V71RolloutCollector::collect_self_play(
         kernels::launch_v71_cast_bf16_to_f32(bf, m.tok_f32, static_cast<sz>(td) * kTokE, s);
         const int tdi = static_cast<int>(td), tai = static_cast<int>(ta);
         FIn fi{m.tok_f32, m.cv.desc_i8, m.cv.offsets, m.cv.legal_count, nullptr, tdi, tai, tai};
-        run.forward(actor, aws, fi, {m.lg, pc ? nullptr : m.v4, nullptr, nullptr}, s);
+        m.run_fwd(run, actor, m.aws, fi, {m.lg, pc ? nullptr : m.v4, nullptr, nullptr}, s);
         if (pc != nullptr) {
             v71_gp_k<<<td, kThr, 0U, s>>>(m.pv.priv_f32, m.cv.slot, m.priv_g, tdi);
             FIn pi{m.tok_f32, nullptr, nullptr, nullptr, m.priv_g, tdi, 0, 0};
-            run.forward(*pc, *pws, pi, {nullptr, m.v4, nullptr, nullptr}, s);
+            m.run_fwd(run, *pc, m.pws, pi, {nullptr, m.v4, nullptr, nullptr}, s);
         }
         zm(m.ext, 0xFF, static_cast<sz>(games) * sizeof(i32), s);
         SpIn si{m.cv, m.pv, m.lg, m.v4, tdi, a.cap_dec, a.cap_act, turn, seed, it};
@@ -600,7 +707,8 @@ void V71RolloutCollector::compute_ref_cand_logp(
     const V71SemiMdpArchive& a,
     u32 nd,
     float* out_lp,
-    cudaStream_t s
+    cudaStream_t s,
+    const u8* h_lc
 ) {
     if (nd == 0U) {
         return;
@@ -610,7 +718,6 @@ void V71RolloutCollector::compute_ref_cand_logp(
     }
     auto& m = *impl_;
     const int cmax = std::min(m.mg, 512), ccap = compute_safe_cand_cap(cmax);
-    auto& ws = Impl::fits(m.aws, ref, cmax, ccap) ? *m.aws : m.ws(m.rws, ref, cmax, ccap);
     for (u32 st = 0U; st < nd; st += static_cast<u32>(cmax)) {
         const auto cb = static_cast<int>(std::min<u32>(static_cast<u32>(cmax), nd - st));
         const u8* pt = a.packed_tokens + static_cast<sz>(st) * kPackedTokenBytesV71;
@@ -624,11 +731,31 @@ void V71RolloutCollector::compute_ref_cand_logp(
         v71_mb_off_k<<<1U, 32U, 0U, s>>>(mc, gv);
         kernels::v71_gather_unpack_mb_kernel<<<static_cast<u32>(cb), kThr, 0U, s>>>(mc, gv);
         u32 cc = 0U;
-        d2h(&cc, m.cv.d_dec_cursor, 4U, s);
+        if (h_lc != nullptr) {
+            u32 run_c = 0U;
+            const auto cap64 = static_cast<u64>(ccap);
+            for (int i = 0; i < cb; ++i) {
+                const u32 lcu = h_lc[st + static_cast<u32>(i)];
+                const u32 off = run_c;
+                run_c += lcu;
+                if (lcu > 0U && static_cast<u64>(off) + lcu <= cap64) {
+                    cc = std::max(cc, off + lcu);
+                }
+            }
+        } else {
+            d2h(m.h_pin, m.cv.d_dec_cursor, 4U, s);
+            cc = m.h_pin[0];
+        }
         if (cc > 0U) {
             const int cci = static_cast<int>(cc);
             FIn fi{m.tok_f32, m.cv.desc_i8, m.cv.offsets, m.cv.legal_count, nullptr, cb, cci, cci};
-            run.forward(ref, ws, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            if (m.can_graph(ref, cb, cci)) {
+                m.gr_run.forward(run, ref, *m.sh_ws, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            } else {
+                auto& ws =
+                    Impl::fits(m.aws, ref, cmax, ccap) ? *m.aws : m.ws(m.rws, ref, cmax, ccap);
+                run.forward(ref, ws, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            }
             SpIn ri{m.cv, {}, m.lg, nullptr, cb, 0U, a.cap_act, 0U, 0ULL, 1.0F};
             SpOut ro{{nullptr, nullptr, a.offsets + st}, {}, {}, {}};
             ro.o.lp = out_lp;
@@ -646,7 +773,8 @@ void V71RolloutCollector::compute_ref_cand_logp_pair(
     V71PolicyRunner& run,
     const V71SemiMdpArchive& a,
     u32 nd,
-    cudaStream_t s
+    cudaStream_t s,
+    const u8* h_lc
 ) {
     if (nd == 0U) {
         return;
@@ -656,7 +784,6 @@ void V71RolloutCollector::compute_ref_cand_logp_pair(
     }
     auto& m = *impl_;
     const int cmax = std::min(m.mg, 512), ccap = compute_safe_cand_cap(cmax);
-    auto& ws0 = Impl::fits(m.aws, ref0, cmax, ccap) ? *m.aws : m.ws(m.rws, ref0, cmax, ccap);
     for (u32 st = 0U; st < nd; st += static_cast<u32>(cmax)) {
         const auto cb = static_cast<int>(std::min<u32>(static_cast<u32>(cmax), nd - st));
         const u8* pt = a.packed_tokens + static_cast<sz>(st) * kPackedTokenBytesV71;
@@ -670,20 +797,44 @@ void V71RolloutCollector::compute_ref_cand_logp_pair(
         v71_mb_off_k<<<1U, 32U, 0U, s>>>(mc, gv);
         kernels::v71_gather_unpack_mb_kernel<<<static_cast<u32>(cb), kThr, 0U, s>>>(mc, gv);
         u32 cc = 0U;
-        d2h(&cc, m.cv.d_dec_cursor, 4U, s);
+        if (h_lc != nullptr) {
+            u32 run_c = 0U;
+            const auto cap64 = static_cast<u64>(ccap);
+            for (int i = 0; i < cb; ++i) {
+                const u32 lcu = h_lc[st + static_cast<u32>(i)];
+                const u32 off = run_c;
+                run_c += lcu;
+                if (lcu > 0U && static_cast<u64>(off) + lcu <= cap64) {
+                    cc = std::max(cc, off + lcu);
+                }
+            }
+        } else {
+            d2h(m.h_pin, m.cv.d_dec_cursor, 4U, s);
+            cc = m.h_pin[0];
+        }
         if (cc > 0U) {
             const int cci = static_cast<int>(cc);
             FIn fi{m.tok_f32, m.cv.desc_i8, m.cv.offsets, m.cv.legal_count, nullptr, cb, cci, cci};
             SpIn ri{m.cv, {}, m.lg, nullptr, cb, 0U, a.cap_act, 0U, 0ULL, 1.0F};
             SpOut ro{{nullptr, nullptr, a.offsets + st}, {}, {}, {}};
 
-            run.forward(ref0, ws0, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            if (m.can_graph(ref0, cb, cci)) {
+                m.gr_run.forward(run, ref0, *m.sh_ws, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            } else {
+                auto& ws0 =
+                    Impl::fits(m.aws, ref0, cmax, ccap) ? *m.aws : m.ws(m.rws, ref0, cmax, ccap);
+                run.forward(ref0, ws0, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            }
             ro.o.lp = out_lp0;
             v71_sp_sample_k<<<static_cast<u32>(cb), kThr, 0U, s>>>(ri, ro);
 
-            auto& ws1 =
-                Impl::fits(m.aws, ref1, cmax, ccap) ? *m.aws : m.ws(m.rws, ref1, cmax, ccap);
-            run.forward(ref1, ws1, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            if (m.can_graph(ref1, cb, cci)) {
+                m.gr_run.forward(run, ref1, *m.sh_ws, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            } else {
+                auto& ws1 =
+                    Impl::fits(m.aws, ref1, cmax, ccap) ? *m.aws : m.ws(m.rws, ref1, cmax, ccap);
+                run.forward(ref1, ws1, fi, {m.lg, nullptr, nullptr, nullptr}, s);
+            }
             ro.o.lp = out_lp1;
             v71_sp_sample_k<<<static_cast<u32>(cb), kThr, 0U, s>>>(ri, ro);
             cuda_check(cudaGetLastError(), "v71_sp_sample_k ref pair");

@@ -80,6 +80,10 @@ add_test(NAME hydra3_v71_rl_zero_spill
         v71_gather_unpack_mb_kernel
         v71_extract_kyoku_summary_kernel
         v71_league_pfsp_scatter_kernel
+        v71_critic_fifo_pack_kernel
+        v71_critic_fifo_gather_kernel
+        v71_eval_partition_kernel
+        v71_eval_argmax_combat_kernel
         v71_token_pack_64_kernel
         v71_token_unpack_64_kernel
 )

@@ -232,6 +232,8 @@ struct CublasProbeInput {
     bool allow_inplace = false;
     bool fast_probe = false;
     cudaStream_t stream = nullptr;
+    int dev_id = 0;
+    GemmEpilogue ep_try = GemmEpilogue::Default;
 };
 
 [[nodiscard]] bool is_fp32_or_tf32_dtype(GemmDtype dt) noexcept;

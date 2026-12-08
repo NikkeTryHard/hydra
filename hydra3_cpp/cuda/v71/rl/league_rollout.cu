@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "detail/token_pack_v71.cuh"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "hydra3/v71/shared_fwd_ws.hpp"
 
 namespace hydra3::v71 {
 
@@ -408,41 +410,110 @@ struct V71LeagueRolloutCollector::Impl {
     std::vector<BatchSlot> batches;
     std::vector<u64> h_seeds;
     std::vector<u8> h_ranks;
+    std::unique_ptr<V71SharedForwardWorkspace> sh_ws;
+    V71RolloutGraphRunner gr_run{true};
+    bool use_h100_graphs = false;
+    u32* h_pin = nullptr;
+
+    static int h100_round_batch(int b) noexcept {
+        constexpr std::array<int, 18> kT = {
+            1,
+            2,
+            4,
+            8,
+            16,
+            24,
+            32,
+            48,
+            64,
+            96,
+            128,
+            168,
+            192,
+            256,
+            384,
+            512,
+            768,
+            1024,
+        };
+        for (const int t : kT) {
+            if (b <= t) {
+                return t;
+            }
+        }
+        return b;
+    }
 
     Impl(V71ModelConfig ac, int max_g, PrecisionMode pr, const V71ModelConfig* pc)
-        : mg(max_g), cap(compute_safe_cand_cap(max_g)) {
+        : mg(max_g),
+          cap(compute_safe_cand_cap(max_g)),
+          use_h100_graphs(query_device_profile().is_h100) {
         if (mg <= 0) {
             throw std::invalid_argument("V71LeagueRolloutCollector max_games must be positive");
         }
-        cws = std::make_unique<Ws>(ac, mg, cap, pr);
-        pws = pc ? std::make_unique<Ws>(*pc, mg, 0, pr) : nullptr;
-        const sz n = static_cast<sz>(mg), cs = static_cast<sz>(cap);
-        auto& t = cv;
-        ArenaPlanner p;
-        for (bool c : {false, true}) {
-            rp(p, sc, n * kTokE, c, t.tokens, foc.tok, opp.tok, o_crit_tok);
-            rp(p, sc, cs * kActionWidth, c, t.desc_i8, foc.desc, opp.desc);
-            rp(p, sc, n, c, t.slot, t.offsets, ext, row_si, row_so, row_oci, opp_ci, foc.src);
-            rp(p, sc, n, c, foc.off, opp.src, opp.off, t.legal_count, t.seat, t.round_id);
-            rp(p, sc, n, c, t.step_flags, row_is_f, foc.lc, opp.lc);
-            rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, f_priv, o_priv);
-            rp(p, sc, 12U, c, t.d_dec_cursor);
-            rp(p, sc, cs, c, foc.lg, opp.lg);
-            rp(p, sc, n * 4U, c, f_v4, o_v4);
-            rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
-            rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
-            if (!c) {
-                sc.allocate(p.total_bytes(256U));
-                p = ArenaPlanner{};
+        cuda_check(cudaHostAlloc(&h_pin, 16U * sizeof(u32), cudaHostAllocDefault), "lg pin");
+        try {
+            if (use_h100_graphs) {
+                V71ModelConfig scfg = ac;
+                if (pc != nullptr) {
+                    scfg.priv_feat_dim = pc->priv_feat_dim;
+                }
+                const int sh_b = std::max(mg, h100_round_batch(mg));
+                const int sh_c = std::max(cap, compute_safe_cand_cap(sh_b));
+                sh_ws = std::make_unique<V71SharedForwardWorkspace>(
+                    scfg,
+                    sh_b,
+                    sh_c,
+                    pr,
+                    pc != nullptr
+                );
+            } else {
+                cws = std::make_unique<Ws>(ac, mg, cap, pr);
+                pws = pc ? std::make_unique<Ws>(*pc, mg, 0, pr) : nullptr;
             }
+            const sz n = static_cast<sz>(mg), cs = static_cast<sz>(cap);
+            auto& t = cv;
+            ArenaPlanner p;
+            for (bool c : {false, true}) {
+                rp(p, sc, n * kTokE, c, t.tokens, foc.tok, opp.tok, o_crit_tok);
+                rp(p, sc, cs * kActionWidth, c, t.desc_i8, foc.desc, opp.desc);
+                rp(p, sc, n, c, t.slot, t.offsets, ext, row_si, row_so, row_oci, opp_ci, foc.src);
+                rp(p, sc, n, c, foc.off, opp.src, opp.off, t.legal_count, t.seat, t.round_id);
+                rp(p, sc, n, c, t.step_flags, row_is_f, foc.lc, opp.lc);
+                rp(p, sc, n * kPrivFeatDim, c, pv.priv_f32, f_priv, o_priv);
+                rp(p, sc, 12U, c, t.d_dec_cursor);
+                rp(p, sc, cs, c, foc.lg, opp.lg);
+                rp(p, sc, n * 4U, c, f_v4, o_v4);
+                rp(p, sc, n * kTileFaces, c, pv.b1_owner_u8);
+                rp(p, sc, n * 3U, c, pv.b2a_tenpai_u8, pv.b2b_waits_u64);
+                if (!c) {
+                    sc.allocate(p.total_bytes(256U));
+                    p = ArenaPlanner{};
+                }
+            }
+            t.d_act_cursor = t.d_dec_cursor + 1;
+            t.d_turn_active = t.d_dec_cursor + 2;
+            t.cap_dec = static_cast<u32>(mg);
+            t.cap_act = static_cast<u32>(cap);
+            sc.zero_async(nullptr);
+            cuda_check(cudaStreamSynchronize(nullptr), "V71LeagueRolloutCollector init sync");
+        } catch (...) {
+            (void)cudaFreeHost(h_pin);
+            h_pin = nullptr;
+            throw;
         }
-        t.d_act_cursor = t.d_dec_cursor + 1;
-        t.d_turn_active = t.d_dec_cursor + 2;
-        t.cap_dec = static_cast<u32>(mg);
-        t.cap_act = static_cast<u32>(cap);
-        sc.zero_async(nullptr);
-        cuda_check(cudaStreamSynchronize(nullptr), "V71LeagueRolloutCollector init sync");
     }
+
+    ~Impl() noexcept {
+        if (h_pin != nullptr) {
+            (void)cudaFreeHost(h_pin);
+        }
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
 
     static bool fits(const WsPtr& s, const V71PolicyParams& pr, int nb, int nc) {
         const auto& y = pr.config();
@@ -459,6 +530,37 @@ struct V71LeagueRolloutCollector::Impl {
             s = std::make_unique<Ws>(pr.config(), alloc_b, alloc_c, pr.precision());
         }
         return *s;
+    }
+
+    bool can_graph(const V71PolicyParams& pr, int nb, int nc) const noexcept {
+        if (!use_h100_graphs || !sh_ws) {
+            return false;
+        }
+        const auto& a = sh_ws->config();
+        const auto& y = pr.config();
+        return sh_ws->precision() == pr.precision() && sh_ws->max_batch() >= nb &&
+            sh_ws->max_cands() >= nc && a.width == y.width && a.depth == y.depth &&
+            a.heads == y.heads && a.ff == y.ff && a.token_width == y.token_width &&
+            a.pma_seeds == y.pma_seeds && a.critic_classes == y.critic_classes &&
+            a.hl_gauss_bins == y.hl_gauss_bins &&
+            (!y.is_priv_critic ||
+             (sh_ws->stage_priv_f32() != nullptr && a.priv_feat_dim == y.priv_feat_dim));
+    }
+
+    void run_fwd(
+        V71PolicyRunner& run,
+        const V71PolicyParams& pr,
+        WsPtr& fallback_slot,
+        const FIn& fi,
+        const V71ForwardOutputs& fo,
+        cudaStream_t s
+    ) {
+        if (can_graph(pr, fi.batch, fi.cand_cap)) {
+            gr_run.forward(run, pr, *sh_ws, fi, fo, s);
+            return;
+        }
+        auto& w = ws(fallback_slot, pr, fi.batch, fi.cand_cap);
+        run.forward(pr, w, fi, fo, s);
     }
 
     mahcu::CudaBatch& batch_for(const mahcu::Tables& tb, int games) {
@@ -526,10 +628,16 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
         throw std::invalid_argument("collect_pfsp_cohorts exceeds archive.max_games");
     }
     V71LeagueRolloutStats stats{};
-    u32 cur0[4] = {}, cur1[4] = {}, sc[5] = {};
+    u32* const cur0 = m.h_pin;
+    u32* const cur1 = m.h_pin + 4;
+    u32* const sc = m.h_pin + 8;
     d2h(cur0, a.d_cursors, 16U, s);
-    auto& cws = m.ws(m.cws, cand, m.mg, m.cap);
-    auto* pws = pc ? &m.ws(m.pws, *pc, m.mg, 0) : nullptr;
+    if (!m.use_h100_graphs) {
+        (void)m.ws(m.cws, cand, m.mg, m.cap);
+        if (pc != nullptr) {
+            (void)m.ws(m.pws, *pc, m.mg, 0);
+        }
+    }
     float* vl = a.old_value4_logits;
     const SampOut f_out{
         {nullptr, a.desc_i8, a.offsets, a.legal_count, a.slot, a.seat, a.round_id, a.step_flags},
@@ -612,31 +720,49 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
             if (fd > 0U) {
                 const int fdi = static_cast<int>(fd), fai = static_cast<int>(fa);
                 FIn fi{m.foc.tok, m.foc.desc, m.foc.off, m.foc.lc, nullptr, fdi, fai, fai};
-                run.forward(cand, cws, fi, {m.foc.lg, pc ? nullptr : m.f_v4, nullptr, nullptr}, s);
+                m.run_fwd(
+                    run,
+                    cand,
+                    m.cws,
+                    fi,
+                    {m.foc.lg, pc ? nullptr : m.f_v4, nullptr, nullptr},
+                    s
+                );
                 if (pc != nullptr) {
                     FIn pi{m.foc.tok, nullptr, nullptr, nullptr, m.f_priv, fdi, 0, 0};
-                    run.forward(*pc, *pws, pi, {nullptr, m.f_v4, nullptr, nullptr}, s);
+                    m.run_fwd(run, *pc, m.pws, pi, {nullptr, m.f_v4, nullptr, nullptr}, s);
                 }
                 SampIn fsi{m.cv, m.pv, m.foc, m.f_v4, fdi, soff, cd, ca, turn, aseed, it, nullptr};
                 v71_pfsp_sample_k<<<fd, kThr, 0U, s>>>(fsi, f_out);
             }
             if (od > 0U) {
                 const int odi = static_cast<int>(od), oai = static_cast<int>(oa);
-                auto& ows = Impl::fits(m.cws, *c.opponent, odi, oai)
-                    ? *m.cws
-                    : m.ws(m.ows, *c.opponent, odi, oai);
                 FIn oi{m.opp.tok, m.opp.desc, m.opp.off, m.opp.lc, nullptr, odi, oai, oai};
-                run.forward(*c.opponent, ows, oi, {m.opp.lg, nullptr, nullptr, nullptr}, s);
+                if (m.can_graph(*c.opponent, odi, oai)) {
+                    m.gr_run.forward(
+                        run,
+                        *c.opponent,
+                        *m.sh_ws,
+                        oi,
+                        {m.opp.lg, nullptr, nullptr, nullptr},
+                        s
+                    );
+                } else {
+                    auto& ows = Impl::fits(m.cws, *c.opponent, odi, oai)
+                        ? *m.cws
+                        : m.ws(m.ows, *c.opponent, odi, oai);
+                    run.forward(*c.opponent, ows, oi, {m.opp.lg, nullptr, nullptr, nullptr}, s);
+                }
                 float* ov4 = nullptr;
                 if (cap_opp_v4 && oc > 0U) {
                     const int oci_n = static_cast<int>(oc);
                     ov4 = m.o_v4;
                     if (pc != nullptr) {
                         FIn opi{m.o_crit_tok, nullptr, nullptr, nullptr, m.o_priv, oci_n, 0, 0};
-                        run.forward(*pc, *pws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
+                        m.run_fwd(run, *pc, m.pws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
                     } else {
                         FIn opi{m.o_crit_tok, nullptr, nullptr, nullptr, nullptr, oci_n, 0, 0};
-                        run.forward(cand, cws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
+                        m.run_fwd(run, cand, m.cws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
                     }
                 }
                 SampIn osi{m.cv, {}, m.opp, ov4, odi, soff, 0U, 0U, turn, aseed, it, m.opp_ci};

@@ -40,7 +40,39 @@ using std::tuple;
 
 constexpr auto kD2H = cudaMemcpyDeviceToHost;
 constexpr auto kH2D = cudaMemcpyHostToDevice;
+constexpr auto kD2D = cudaMemcpyDeviceToDevice;
 constexpr sz kMetS = static_cast<sz>(kRlLossMetricCount) + 3U;
+
+template <typename T>
+struct PinnedStepBuf {
+    T* ptr = nullptr;
+    sz cap = 0U;
+
+    PinnedStepBuf() = default;
+
+    ~PinnedStepBuf() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaFreeHost(ptr);
+        }
+    }
+
+    PinnedStepBuf(const PinnedStepBuf&) = delete;
+    PinnedStepBuf& operator=(const PinnedStepBuf&) = delete;
+    PinnedStepBuf(PinnedStepBuf&&) = delete;
+    PinnedStepBuf& operator=(PinnedStepBuf&&) = delete;
+
+    void alloc(sz n) {
+        if (ptr != nullptr) {
+            (void)cudaFreeHost(ptr);
+            ptr = nullptr;
+            cap = 0U;
+        }
+        if (n > 0U) {
+            cuda_check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocDefault), "ppo pin alloc");
+            cap = n;
+        }
+    }
+};
 
 template <class... Ts>
 void reserve_or_bind(ArenaPlanner& p, GpuArena& a, sz n, bool bind, Ts*&... qs) {
@@ -73,13 +105,15 @@ struct V71PpoStepRunner::Impl {
     kernels::V71RlLossViews lv{};
     kernels::BeliefV71LossViews bv{};
     float* d_g1 = nullptr;
+    float* d_met_stage = nullptr;
     u32* perm = nullptr;
     u32* meta = nullptr;
 
     V71PpoGrpScratch grp_scratch{};
     std::vector<u8> h_u8;
     VF h_f;
-    VF h_met;
+    PinnedStepBuf<float> h_met_pin;
+    PinnedStepBuf<u32> h_u32_pin;
 
     void cp(void* d, const void* src, sz n, cudaMemcpyKind k) const {
         if (n > 0U) {
@@ -129,16 +163,18 @@ void V71PpoStepRunner::Impl::finish_step(
     }
     const u32 prev = op.step();
     trainer.optimizer_step(p, op, oc, refs.anchor, s);
-    float gnsq = 0.0F;
-    u32 nf = 0U;
-    cp(&gnsq, op.grad_norm_sq(), 4U, kD2H);
-    cp(&nf, op.nonfinite_flag(), 4U, kD2H);
+    const sz met_n = static_cast<sz>(acc) * kMetS;
+    cp(h_met_pin.ptr, d_met_stage, met_n * 4U, kD2H);
+    cp(h_met_pin.ptr + met_n, op.grad_norm_sq(), 4U, kD2H);
+    cp(h_u32_pin.ptr, op.nonfinite_flag(), 4U, kD2H);
     cuda_check(cudaStreamSynchronize(s), "ppo v71 opt sync");
+    const float gnsq = h_met_pin.ptr[met_n];
+    const u32 nf = h_u32_pin.ptr[0];
     if (!ep0 && out.updates == 0U && ep == 0 && acc > 0) {
         double kl_sum = 0.0;
         double row_sum = 0.0;
         for (int a = 0; a < acc; ++a) {
-            const float* hm = h_met.data() + static_cast<sz>(a) * kMetS;
+            const float* hm = h_met_pin.ptr + static_cast<sz>(a) * kMetS;
             kl_sum += double{hm[kRlMetEp0InitKl]};
             row_sum += double{hm[kRlMetActorRows]};
         }
@@ -161,7 +197,7 @@ void V71PpoStepRunner::Impl::finish_step(
     out.belief_mbs += bel ? static_cast<u64>(acc) : 0U;
     ++out.updates;
     for (int a = 0; a < acc; ++a) {
-        const float* hm = h_met.data() + static_cast<sz>(a) * kMetS;
+        const float* hm = h_met_pin.ptr + static_cast<sz>(a) * kMetS;
         for (sz k = 0U; k < static_cast<sz>(kRlLossMetricCount); ++k) {
             out.rl_loss[k] += double{hm[k]};
         }
@@ -249,8 +285,8 @@ void V71PpoStepRunner::Impl::run_epochs(
             trainer.forward(*refs.actor, *tws, fi, s);
             lc.batch = b;
             kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, cur_lv, s);
-            float* hm = h_met.data() + static_cast<sz>(acc) * kMetS;
-            cp(hm, cur_lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2H);
+            float* dm = d_met_stage + static_cast<sz>(acc) * kMetS;
+            cp(dm, cur_lv.d_metrics, static_cast<sz>(kRlLossMetricCount) * 4U, kD2D);
             V71BackwardGrads bg{};
             tie(bg.d_logits, bg.d_value_4c, bg.zero_grad_first, bg.detach_critic_enc) = tuple{
                 co ? nullptr : cur_lv.d_logits,
@@ -262,7 +298,7 @@ void V71PpoStepRunner::Impl::run_epochs(
                 cuda_check(cudaMemsetAsync(bv.d_losses_out, 0, 12U, s), "ppo v71 zero bl");
                 const BC bc{b, cfg.belief_rank, ph.w_b1, ph.w_b2a, ph.w_b2b, 0.0F, 0.0F, 21, 4};
                 kernels::launch_v71_belief_loss_bwd(bc, bv, s);
-                cp(hm + kRlLossMetricCount, bv.d_losses_out, 12U, kD2H);
+                cp(dm + kRlLossMetricCount, bv.d_losses_out, 12U, kD2D);
                 tie(bg.d_b1_logits, bg.d_b2a_logits, bg.d_b2b_logits) =
                     tie(bv.db1_logits, bv.db2a_logits, bv.db2b_logits);
             }
@@ -292,10 +328,9 @@ void V71PpoStepRunner::Impl::run_epochs(
             refs.actor_ema->sync_bf16_from_f32(false, 0ULL, refs.actor_opt->step(), s);
         }
     }
-    u32 ov = 0U;
-    cp(&ov, meta + 1, 4U, kD2H);
+    cp(h_u32_pin.ptr, meta + 1, 4U, kD2H);
     cuda_check(cudaStreamSynchronize(s), "ppo v71 ov sync");
-    out.cand_cap_overflow_dec += ov;
+    out.cand_cap_overflow_dec += h_u32_pin.ptr[0];
     out.opt_step = refs.actor_opt->step();
     out.ratio_min = (out.ratio_min < 1.0e8) ? out.ratio_min : 1.0;
     out.ratio_max = (out.ratio_max > 0.0) ? out.ratio_max : 1.0;
@@ -329,7 +364,9 @@ V71PpoStepRunner::V71PpoStepRunner(
     const V71ModelConfig& ac = c.refs.actor->config();
     const V71ModelConfig* pc =
         (c.refs.priv_critic != nullptr) ? &c.refs.priv_critic->config() : nullptr;
-    const int sp_col_games = std::max({1, std::min(sp_games + lg_games, 512), sp_games});
+    const int h100_ref_min = query_device_profile().is_h100 ? 512 : 1;
+    const int sp_col_games =
+        std::max({1, h100_ref_min, std::min(sp_games + lg_games, 512), sp_games});
     c.sp_col = std::make_unique<V71RolloutCollector>(ac, sp_col_games, opt.precision, pc);
     c.lg_col =
         std::make_unique<V71LeagueRolloutCollector>(ac, std::max(1, lg_games), opt.precision, pc);
@@ -370,7 +407,9 @@ V71PpoStepRunner::V71PpoStepRunner(
         reserve_or_bind(ap, c.arena, bel ? 3U : 0U, bind, bv.d_losses_out);
         reserve_or_bind(ap, c.arena, static_cast<sz>(kRlLossMetricCount), bind, lv.d_metrics);
         const sz g1n = std::max<sz>(static_cast<sz>(ac.depth) * static_cast<sz>(ac.heads) * 4U, 4U);
+        const sz met_stage_n = static_cast<sz>(std::max(1, opt.grad_accum)) * kMetS;
         reserve_or_bind(ap, c.arena, g1n, bind, c.d_g1);
+        reserve_or_bind(ap, c.arena, met_stage_n, bind, c.d_met_stage);
         reserve_or_bind(ap, c.arena, static_cast<sz>(cd), bind, c.perm);
         reserve_or_bind(ap, c.arena, 4U, bind, c.meta);
         if (!bind) {
@@ -398,7 +437,8 @@ V71PpoStepRunner::V71PpoStepRunner(
         tie(g.dst_anchor_lp, g.dst_ema_lp, w.value_4c, g.dst_ret_v4, g.dst_cw);
     c.h_u8.resize(static_cast<sz>(cd) * 5U);
     c.h_f.resize(static_cast<sz>(cd) * 9U);
-    c.h_met.resize(static_cast<sz>(std::max(1, opt.grad_accum)) * kMetS);
+    c.h_met_pin.alloc(static_cast<sz>(std::max(1, opt.grad_accum)) * kMetS + 1U);
+    c.h_u32_pin.alloc(8U);
 }
 
 V71PpoStepRunner::~V71PpoStepRunner() noexcept = default;
@@ -461,20 +501,23 @@ void V71PpoStepRunner::run_generation(
             }
         }
     }
-    std::array<u32, 4> cur{};
-    c.cp(cur.data(), a.d_cursors, 16U, kD2H);
+    c.cp(c.h_u32_pin.ptr, a.d_cursors, 16U, kD2H);
     cuda_check(cudaStreamSynchronize(c.s), "ppo v71 cur sync");
-    const u32 n_dec = std::min(cur[0], a.cap_dec);
+    const u32 n_dec = std::min(c.h_u32_pin.ptr[0], a.cap_dec);
     out.decisions = n_dec;
     out.pfsp_pool_size = c.refs.pool->size();
-    out.archive_overflow = cur[3];
+    out.archive_overflow = c.h_u32_pin.ptr[3];
     if (n_dec == 0U) {
         out.ratio_min = 1.0;
         out.ratio_max = 1.0;
         out.opt_step = c.refs.actor_opt->step();
         return;
     }
-    if (!co) {
+    const auto nd = static_cast<sz>(n_dec);
+    if (!co && (ph.kl_bc > 0.0F || ph.kl_ema > 0.0F)) {
+        u8* const h_lc = c.h_u8.data() + nd * 3U;
+        c.cp(h_lc, a.legal_count, nd, kD2H);
+        cuda_check(cudaStreamSynchronize(c.s), "ppo v71 ref lc sync");
         if (ph.kl_bc > 0.0F && ph.kl_ema > 0.0F) {
             c.sp_col->compute_ref_cand_logp_pair(
                 *c.refs.anchor,
@@ -484,15 +527,31 @@ void V71PpoStepRunner::run_generation(
                 run,
                 a,
                 n_dec,
-                c.s
+                c.s,
+                h_lc
             );
         } else if (ph.kl_bc > 0.0F) {
-            c.sp_col->compute_ref_cand_logp(*c.refs.anchor, run, a, n_dec, a.anchor_cand_logp, c.s);
+            c.sp_col->compute_ref_cand_logp(
+                *c.refs.anchor,
+                run,
+                a,
+                n_dec,
+                a.anchor_cand_logp,
+                c.s,
+                h_lc
+            );
         } else if (ph.kl_ema > 0.0F) {
-            c.sp_col->compute_ref_cand_logp(*c.refs.actor_ema, run, a, n_dec, a.ema_cand_logp, c.s);
+            c.sp_col->compute_ref_cand_logp(
+                *c.refs.actor_ema,
+                run,
+                a,
+                n_dec,
+                a.ema_cand_logp,
+                c.s,
+                h_lc
+            );
         }
     }
-    const auto nd = static_cast<sz>(n_dec);
     const V71PpoGrpContext grp_ctx{
         c.opt,
         c.refs.grp,

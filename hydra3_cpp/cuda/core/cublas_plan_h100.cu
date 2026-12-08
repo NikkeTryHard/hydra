@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 
 #include "detail/cublas_internal.hpp"
 #include "hydra3/arena.hpp"
@@ -18,6 +20,81 @@
 namespace hydra3::detail {
 
 namespace {
+
+// Process-wide Hopper-only deterministic plan cache shared across separate
+// CublasLtContext instances (e.g. V71PolicyRunner and V71PolicyTrainer in Stage-2 RL)
+// so timed Hopper WGMMA autotuning still guarantees bit-identical forward selection
+// (ep0_init_kl == 0.0) without altering Generic/BlackwellG4/FP32/BC paths.
+struct H100DetPlanKey {
+    int dev_id = 0;
+    GemmKey gemm{};
+    GemmEpilogue ep_try = GemmEpilogue::Default;
+
+    [[nodiscard]] bool operator==(const H100DetPlanKey&) const noexcept = default;
+};
+
+struct H100DetPlanKeyHash {
+    [[nodiscard]] std::size_t operator()(const H100DetPlanKey& k) const noexcept {
+        std::size_t h = GemmKeyHash{}(k.gemm);
+        h = h * 1315423911U ^ static_cast<std::size_t>(k.dev_id);
+        h = h * 1315423911U ^ static_cast<std::size_t>(k.ep_try);
+        return h;
+    }
+};
+
+struct H100DetPlanVal {
+    cublasLtMatmulAlgo_t algo{};
+    std::size_t ws_bytes = 0U;
+};
+
+struct H100DetPlanCache {
+    std::mutex mu;
+    std::unordered_map<H100DetPlanKey, H100DetPlanVal, H100DetPlanKeyHash> entries;
+};
+
+H100DetPlanCache& h100_det_plan_cache() {
+    static H100DetPlanCache cache;
+    return cache;
+}
+
+[[nodiscard]] bool is_h100_det_rl_dtype(GemmDtype dt) noexcept {
+    return dt == GemmDtype::TF32 || dt == GemmDtype::BF16 || dt == GemmDtype::BF16_OUT_FP32;
+}
+
+[[nodiscard]] bool is_h100_det_autotune_shape(const GemmKey& key) noexcept {
+    const std::uint64_t m = static_cast<std::uint64_t>(std::max(key.m, 0));
+    const std::uint64_t n = static_cast<std::uint64_t>(std::max(key.n, 0));
+    const std::uint64_t k = static_cast<std::uint64_t>(std::max(key.k, 0));
+    return (m * n * k) >= 1000000000ULL;
+}
+
+[[nodiscard]] bool lookup_h100_det_plan(
+    const CublasProbeInput& in,
+    cublasLtMatmulAlgo_t& out_algo,
+    std::size_t& out_ws
+) {
+    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try};
+    auto& cache = h100_det_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const auto it = cache.entries.find(cache_key);
+    if (it == cache.entries.end() || it->second.ws_bytes > in.max_ws) {
+        return false;
+    }
+    out_algo = it->second.algo;
+    out_ws = it->second.ws_bytes;
+    return true;
+}
+
+void store_h100_det_plan(
+    const CublasProbeInput& in,
+    const cublasLtMatmulAlgo_t& algo,
+    std::size_t ws_bytes
+) {
+    const H100DetPlanKey cache_key{in.dev_id, *in.key, in.ep_try};
+    auto& cache = h100_det_plan_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.entries.emplace(cache_key, H100DetPlanVal{algo, ws_bytes});
+}
 
 template <typename T>
 [[nodiscard]] bool set_algo_cfg(
@@ -227,8 +304,11 @@ void sweep_splitk(ProbeSweepState& st) {
         (key.dtype == GemmDtype::FP8_E5M2_E4M3_FP32 || key.dtype == GemmDtype::BF16_OUT_FP32 ||
          key.dtype == GemmDtype::FP32 || key.dtype == GemmDtype::TF32);
     const bool try_inplace = prof.cublas_probe_inplace_dw && st.in.allow_inplace && is_f32_dw;
-    int idx_list[9]{};
-    const int n_sweep = st.build_sweep_indices(std::min(prof.cublas_splitk_sweep_lim, 8), idx_list);
+    int idx_list[13]{};
+    const int lim = (prof.is_h100 && key.dtype == GemmDtype::TF32)
+        ? 12
+        : std::min(prof.cublas_splitk_sweep_lim, 8);
+    const int n_sweep = st.build_sweep_indices(lim, idx_list);
     constexpr std::uint32_t kSchemes[2] = {kRedComputeType, kRedInplace};
     for (int si = 0; si < n_sweep; ++si) {
         const auto& base = st.results[idx_list[si]];
@@ -377,12 +457,26 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
 ) {
     const DeviceProfile& prof = query_device_profile();
     const bool tall_k_dw = is_tall_k_dw(*in.key, prof);
-    // In deterministic mode (allow_inplace == false), forward and dX GEMMs pick the
-    // first valid deterministic heuristic so separate Runner and Trainer contexts
-    // always choose identical algorithms (ep0_init_kl == 0.0), while tall-K dW GEMMs
-    // still sweep deterministic workspace split-K (REDUCTION_SCHEME_COMPUTE_TYPE).
-    if (in.fast_probe || (!in.allow_inplace && !tall_k_dw)) {
-        return cublas_pick_fast_candidate(in, results, found, reject_streamk, out_algo, out_ws);
+    const bool h100_det_rl =
+        prof.is_h100 && !in.allow_inplace && is_h100_det_rl_dtype(in.key->dtype);
+    if (h100_det_rl && lookup_h100_det_plan(in, out_algo, out_ws)) {
+        return true;
+    }
+    const bool h100_det_timed =
+        h100_det_rl && !in.fast_probe && (tall_k_dw || is_h100_det_autotune_shape(*in.key));
+    // In deterministic mode (allow_inplace == false), non-Hopper forward and dX GEMMs
+    // pick the first valid deterministic heuristic so separate Runner and Trainer contexts
+    // always choose identical algorithms (ep0_init_kl == 0.0). On Hopper H100, hot TF32/BF16
+    // shapes run timed deterministic autotuning (discovering sm90_xmma WGMMA kernels over
+    // cutlass_80 fallbacks) and share the result via H100DetPlanCache so Runner and Trainer
+    // remain bit-identical.
+    if (in.fast_probe || (!in.allow_inplace && !tall_k_dw && !h100_det_timed)) {
+        const bool ok =
+            cublas_pick_fast_candidate(in, results, found, reject_streamk, out_algo, out_ws);
+        if (ok && h100_det_rl) {
+            store_h100_det_plan(in, out_algo, out_ws);
+        }
+        return ok;
     }
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -425,6 +519,9 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     probe_hopper_cta_swizzle(st);
     out_algo = st.best_algo;
     out_ws = st.best_ws;
+    if (h100_det_rl) {
+        store_h100_det_plan(in, out_algo, out_ws);
+    }
     return true;
 }
 
@@ -435,7 +532,10 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
     int max_results
 ) {
     const DeviceProfile& prof = query_device_profile();
-    if (!prof.is_h100 || probe_in.fast_probe || !is_tall_k_dw(*probe_in.key, prof)) {
+    const bool tall_k_dw = is_tall_k_dw(*probe_in.key, prof);
+    const bool h100_det_large = prof.is_h100 && !probe_in.allow_inplace && !probe_in.fast_probe &&
+        is_h100_det_rl_dtype(probe_in.key->dtype) && is_h100_det_autotune_shape(*probe_in.key);
+    if (!prof.is_h100 || probe_in.fast_probe || (!tall_k_dw && !h100_det_large)) {
         const int max_cand = probe_in.fast_probe ? 8 : 64;
         return cublas_query_heuristics(
             probe_in,
@@ -453,12 +553,13 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
         std::min(64, max_results),
         results
     );
-    // Query B: zero-workspace NONE discovers fine-tile single-pass (_badd_/_bz_) kernels.
+    // Query B: zero-workspace NONE discovers Hopper sm90_xmma WGMMA and fine-tile kernels.
     cublasLtMatmulHeuristicResult_t extra_b[32]{};
     const int found_b = cublas_query_heuristics(probe_in, 0U, kRedNone, 32, extra_b);
     found = cublas_append_unique_heuristics(results, found, max_results, extra_b, found_b);
     // Query C: explicit INPLACE discovery for FP32-output dW when in-place reduction is allowed.
-    if (probe_in.allow_inplace && prof.cublas_probe_inplace_dw && out_dt == CUDA_R_32F) {
+    if (tall_k_dw && probe_in.allow_inplace && prof.cublas_probe_inplace_dw &&
+        out_dt == CUDA_R_32F) {
         cublasLtMatmulHeuristicResult_t extra_c[16]{};
         const std::size_t inplace_ws = std::min(probe_in.max_ws, std::size_t{4U} * 1024U * 1024U);
         const int found_c = cublas_query_heuristics(probe_in, inplace_ws, kRedInplace, 16, extra_c);

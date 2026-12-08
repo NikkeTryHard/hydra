@@ -517,8 +517,10 @@ bool try_launch_v71_attnres_rmsnorm_fwd_f32_h100(
         return false;
     }
     const int rb = (cfg.rows + 3) / 4;
+    // __launch_bounds__(128, 6) gives 6 resident CTAs/SM on Hopper (REG:72 -> 684 CTAs on
+    // 114-SM PCIe); launching sm * 6 avoids the 1.33-wave tail cliff of sm * 8.
     const auto gx =
-        static_cast<unsigned int>(std::min(rb, std::max(256, detail::query_cur_sm_count() * 8)));
+        static_cast<unsigned int>(std::min(rb, std::max(192, detail::query_cur_sm_count() * 6)));
     if (v.alpha_src_major) {
         v71_attnres_rmsnorm_fwd_f32_h100_kernel<true><<<gx, 128U, 0U, stream>>>(cfg, v);
     } else {
@@ -544,8 +546,10 @@ bool try_launch_v71_attnres_pull_postnorm_bwd_f32_h100(
         return false;
     }
     const int rb = (cfg.rows + 3) / 4;
+    // __launch_bounds__(128, 6) gives 6 resident CTAs/SM on Hopper (REG:80 -> 684 CTAs on
+    // 114-SM PCIe); launching sm * 6 eliminates the 1.33-wave tail cliff.
     const auto gx = static_cast<unsigned int>(
-        std::min(rb, std::max(256, detail::query_cur_bwd_sm_count() * 8))
+        std::min(rb, std::max(192, detail::query_cur_bwd_sm_count() * 6))
     );
     if (v.alpha_src_major) {
         v71_attnres_pull_postnorm_bwd_f32_h100_kernel<true>

@@ -80,6 +80,7 @@ add_library(hydra3_nn STATIC
     cuda/v71/runtime/model_params.cu
     cuda/v71/runtime/model_fwd.cu
     cuda/v71/rl/rollout_graph.cu
+    cuda/v71/rl/eval_gpu.cu
     cuda/v71/arch/sm120a_mxfp8/quant_kernels.cu
     cuda/v71/arch/sm120a_mxfp8/probe_sm120a.cu
     cuda/v71/arch/sm120a_mxfp8/weight_pack.cu

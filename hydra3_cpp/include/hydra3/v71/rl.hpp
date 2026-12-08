@@ -374,6 +374,90 @@ void launch_v71_extract_kyoku_summary(
     cudaStream_t stream = nullptr
 );
 
+inline constexpr int kMaxGpuCriticSlices = 8;
+
+struct V71CriticFifoPackViews {
+    const std::uint32_t* active_idx = nullptr;
+    const float* active_weight = nullptr;
+    const std::uint8_t* src_packed_tok = nullptr;
+    const float* src_priv_f32 = nullptr;
+    const float* src_ret_v4 = nullptr;
+    const float* src_kyoku_start_p4 = nullptr;
+    const float* src_score_delta = nullptr;
+    std::uint8_t* dst_packed_tok = nullptr;
+    float* dst_priv_f32 = nullptr;
+    float* dst_ret_v4 = nullptr;
+    float* dst_kyoku_start_p4 = nullptr;
+    float* dst_score_delta = nullptr;
+    float* dst_weight = nullptr;
+};
+
+struct V71CriticFifoSliceTable {
+    const std::uint8_t* packed_tok[kMaxGpuCriticSlices]{};
+    const float* priv_f32[kMaxGpuCriticSlices]{};
+    const float* ret_v4[kMaxGpuCriticSlices]{};
+    const float* kyoku_start_p4[kMaxGpuCriticSlices]{};
+    const float* score_delta[kMaxGpuCriticSlices]{};
+    const float* weight[kMaxGpuCriticSlices]{};
+};
+
+struct V71CriticFifoGatherViews {
+    const std::uint32_t* sample_keys = nullptr;  // (slice_idx << 29) | row_idx
+    float* dst_tok_f32 = nullptr;
+    float* dst_priv_f32 = nullptr;
+    float* dst_ret_v4 = nullptr;
+    float* dst_kyoku_start_p4 = nullptr;
+    float* dst_score_delta = nullptr;
+    float* dst_weight = nullptr;
+};
+
+void launch_v71_critic_fifo_pack(
+    const V71CriticFifoPackViews& views,
+    int count,
+    cudaStream_t stream = nullptr
+);
+
+void launch_v71_critic_fifo_gather(
+    const V71CriticFifoSliceTable& slices,
+    const V71CriticFifoGatherViews& dst,
+    int batch,
+    cudaStream_t stream = nullptr
+);
+
+inline constexpr int kEvalSideCombatSlots = 19;
+
+struct V71EvalGpuViews {
+    const std::uint32_t* d_dec_cursor = nullptr;
+    const std::uint16_t* slot = nullptr;
+    const std::uint8_t* seat = nullptr;
+    const std::uint8_t* legal_count = nullptr;
+    const std::uint8_t* step_flags = nullptr;
+    const std::uint8_t* round_id = nullptr;
+    const std::uint32_t* offsets = nullptr;
+    const std::int8_t* desc_i8 = nullptr;
+    std::int32_t* ext_actions = nullptr;
+    std::uint32_t* d_cand_rows = nullptr;
+    std::uint32_t* d_ref_rows = nullptr;
+    std::uint32_t* d_counts = nullptr;  // [4]: cand_cnt, cand_acts, ref_cnt, ref_acts
+    unsigned long long* d_combat_u64 = nullptr;  // [2 * kEvalSideCombatSlots]
+};
+
+void launch_v71_eval_partition(
+    const V71EvalGpuViews& v,
+    int cap_dec,
+    cudaStream_t stream = nullptr
+);
+
+void launch_v71_eval_argmax_combat(
+    const V71EvalGpuViews& v,
+    const std::uint32_t* rows,
+    const std::uint32_t* sub_off,
+    const std::uint8_t* sub_lc,
+    const float* logits,
+    int ns,
+    cudaStream_t stream = nullptr
+);
+
 }  // namespace kernels
 
 // 4. Self-Play & M=4 PFSP Multi-Opponent Rollout Collectors
@@ -412,13 +496,15 @@ public:
     );
 
     // Populates per-candidate log-probs for an anchor/EMA policy over archived decisions.
+    // Optional `h_legal_count` (length >= num_decs) avoids per-chunk GPU->host candidate syncs.
     void compute_ref_cand_logp(
         const V71PolicyParams& ref_params,
         V71PolicyRunner& runner,
         const V71SemiMdpArchive& archive,
         std::uint32_t num_decs,
         float* d_out_cand_logp,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        const std::uint8_t* h_legal_count = nullptr
     );
 
     // Dual-reference overload: unpacks each archive chunk once and evaluates both anchor and EMA
@@ -431,7 +517,8 @@ public:
         V71PolicyRunner& runner,
         const V71SemiMdpArchive& archive,
         std::uint32_t num_decs,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        const std::uint8_t* h_legal_count = nullptr
     );
 
 private:

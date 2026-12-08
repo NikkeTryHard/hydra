@@ -246,9 +246,10 @@ private:
         std::uintptr_t ws_vbank_ptr = 0U;
         int device_id = 0;
         int tier = 0;
+        int cand_bucket = 0;
         std::uint32_t logit_softcap_bits = 0U;
         std::uint32_t rms_eps_bits = 0U;
-        std::uint8_t flags = 0U;  // bit0: is_priv_critic, bit1: want_hl, bit2: bf16
+        std::uint8_t flags = 0U;  // bit0: is_priv, bit1: want_hl, bit2: want_v4, bits3..5: prec
 
         bool operator==(const CacheKey& o) const noexcept = default;
     };
@@ -268,6 +269,7 @@ private:
                  std::size_t{0xA0761D6478BD642FULL});
             h ^= (static_cast<std::size_t>(k.rms_eps_bits) * std::size_t{0xE7037ED1A0B428DBULL});
             h ^= (static_cast<std::size_t>(static_cast<std::uint32_t>(k.tier)) << 1U) ^
+                (static_cast<std::size_t>(static_cast<std::uint32_t>(k.cand_bucket)) << 16U) ^
                 (static_cast<std::size_t>(k.flags) << 8U);
             return h;
         }

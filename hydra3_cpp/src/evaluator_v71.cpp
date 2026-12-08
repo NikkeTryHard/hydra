@@ -18,11 +18,13 @@
 #include <vector>
 
 #include "hydra3/arena.hpp"
+#include "hydra3/device_profile.hpp"
 #include "hydra3/evaluator.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "hydra3/v71/shared_fwd_ws.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
 
@@ -63,11 +65,19 @@ struct EvalState {
     mahcu::CompactArchiveViews turn{};
     kernels::BcV71GatherViews gv{};
     std::uint32_t* d_idx = nullptr;
+    std::uint32_t* d_cand_rows = nullptr;
+    std::uint32_t* d_ref_rows = nullptr;
+    std::uint32_t* d_eval_counts = nullptr;
+    unsigned long long* d_combat_u64 = nullptr;
+    std::uint32_t* h_eval_pin = nullptr;
     float* d_logits = nullptr;
     int max_acts = 0;
+    bool use_gpu_eval = false;
     const V71PolicyParams *cand_p = nullptr, *ref_p = nullptr;
     V71PolicyRunner* runner = nullptr;
     V71ForwardWorkspace *ws_cand = nullptr, *ws_ref = nullptr;
+    V71SharedForwardWorkspace* sh_ws = nullptr;
+    V71RolloutGraphRunner* gr_run = nullptr;
     std::vector<std::uint16_t> h_slot;
     std::vector<std::uint8_t> h_u8;
     std::vector<std::uint32_t> h_off, cand_rows, ref_rows;
@@ -82,16 +92,22 @@ struct EvalState {
     std::array<std::uint64_t, 2> busts{};
     std::array<SideCombat, 2> side{};
 
-    EvalState(int g_cap, int a_cap, cudaStream_t s)
-        : max_acts(a_cap), g_stride(static_cast<std::size_t>(g_cap)) {
+    EvalState(int g_cap, int a_cap, cudaStream_t s, bool gpu_eval)
+        : max_acts(a_cap), use_gpu_eval(gpu_eval), g_stride(static_cast<std::size_t>(g_cap)) {
         const auto g = g_stride;
         const auto a = static_cast<std::size_t>(a_cap);
         ArenaPlanner p;
         const std::size_t o_u16 = p.reserve<std::uint16_t>(g * 2497U, 64U);
         const std::size_t o_i8 = p.reserve<std::int8_t>(a * 32U, 64U);
-        const std::size_t o_u32 = p.reserve<std::uint32_t>(g * 3U + 6U, 64U);
+        const std::size_t o_u32 = p.reserve<std::uint32_t>(g * (gpu_eval ? 5U : 3U) + 12U, 64U);
         const std::size_t o_u8 = p.reserve<std::uint8_t>(g * 5U, 64U);
         const std::size_t o_f32 = p.reserve<float>(g * 2496U + a, 64U);
+        const std::size_t o_u64 = gpu_eval
+            ? p.reserve<unsigned long long>(
+                  2U * static_cast<std::size_t>(kernels::kEvalSideCombatSlots),
+                  64U
+              )
+            : 0U;
         arena.allocate(p.total_bytes(256U));
         arena.zero_async(s);
         auto* u16 = arena.at<std::uint16_t>(o_u16);
@@ -123,13 +139,35 @@ struct EvalState {
         gv.dst_total_cands = turn.d_dec_cursor + 4;
         gv.dst_overflow_cnt = turn.d_dec_cursor + 5;
         d_logits = f32 + g * 2496U;
-        h_slot.resize(g);
-        h_u8.resize(g * 4U);
-        h_off.resize(g);
-        h_desc.resize(a * 16U);
-        h_logits.resize(a);
-        h_act.resize(g);
+        if (gpu_eval) {
+            d_eval_counts = turn.d_dec_cursor + 6;
+            d_cand_rows = turn.d_dec_cursor + 12;
+            d_ref_rows = d_cand_rows + g;
+            d_combat_u64 = arena.at<unsigned long long>(o_u64);
+            cuda_check(
+                cudaHostAlloc(&h_eval_pin, 16U * sizeof(std::uint32_t), cudaHostAllocDefault),
+                "eval v71 pin alloc"
+            );
+        } else {
+            h_slot.resize(g);
+            h_u8.resize(g * 4U);
+            h_off.resize(g);
+            h_desc.resize(a * 16U);
+            h_logits.resize(a);
+            h_act.resize(g);
+        }
     }
+
+    ~EvalState() noexcept {
+        if (h_eval_pin != nullptr) {
+            (void)cudaFreeHost(h_eval_pin);
+        }
+    }
+
+    EvalState(const EvalState&) = delete;
+    EvalState& operator=(const EvalState&) = delete;
+    EvalState(EvalState&&) = delete;
+    EvalState& operator=(EvalState&&) = delete;
 };
 
 void record_combat(EvalState& st, std::size_t du, int bk) {
@@ -209,7 +247,109 @@ void eval_side(EvalState& st, bool ic, int ac, cudaStream_t s) {
     }
 }
 
+void run_eval_side_gpu(
+    EvalState& st,
+    const kernels::V71EvalGpuViews& ev,
+    bool is_cand,
+    int ns,
+    int ac,
+    cudaStream_t s
+) {
+    if (ns <= 0 || ac <= 0) {
+        return;
+    }
+    const std::uint32_t* const rows = is_cand ? st.d_cand_rows : st.d_ref_rows;
+    kernels::BcV71GatherViews g = st.gv;
+    g.row_idx = rows;
+    kernels::launch_v71_bc_gather_minibatch({ns, 2496, st.max_acts}, g, s);
+    const V71ForwardInputs fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, ns, ac, ac};
+    const V71ForwardOutputs fo{st.d_logits, nullptr, nullptr, nullptr};
+    const V71PolicyParams& pr = is_cand ? *st.cand_p : *st.ref_p;
+    if (st.sh_ws != nullptr && st.gr_run != nullptr && ns <= st.sh_ws->max_batch() &&
+        ac <= st.sh_ws->max_cands()) {
+        st.gr_run->forward(*st.runner, pr, *st.sh_ws, fi, fo, s);
+    } else {
+        st.runner->forward(pr, is_cand ? *st.ws_cand : *st.ws_ref, fi, fo, s);
+    }
+    kernels::launch_v71_eval_argmax_combat(ev, rows, g.dst_off, g.dst_lc, st.d_logits, ns, s);
+}
+
+void run_chunk_gpu(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
+    mahcu::DeviceViews views = batch.device_views();
+    constexpr std::size_t kCombatElems =
+        2U * static_cast<std::size_t>(kernels::kEvalSideCombatSlots);
+    cuda_check(
+        cudaMemsetAsync(st.d_combat_u64, 0, kCombatElems * sizeof(unsigned long long), s),
+        "eval v71 zero combat"
+    );
+    const kernels::V71EvalGpuViews ev{
+        st.turn.d_dec_cursor,
+        st.turn.slot,
+        st.turn.seat,
+        st.turn.legal_count,
+        st.turn.step_flags,
+        st.turn.round_id,
+        st.turn.offsets,
+        st.turn.desc_i8,
+        views.ext_actions,
+        st.d_cand_rows,
+        st.d_ref_rows,
+        st.d_eval_counts,
+        st.d_combat_u64
+    };
+    for (int turn = 0; turn < 4096; ++turn) {
+        cuda_check(cudaMemsetAsync(st.turn.d_dec_cursor, 0, 12U, s), "eval v71 zero cur");
+        cuda_check(cudaMemsetAsync(st.d_eval_counts, 0, 16U, s), "eval v71 zero cnt");
+        cuda_check(
+            cudaMemsetAsync(views.ext_actions, 0, static_cast<std::size_t>(g) * 4U, s),
+            "eval v71 zero ext"
+        );
+        batch.encode_packet_v71_async(st.turn, s);
+        kernels::launch_v71_eval_partition(ev, g, s);
+        cp(st.h_eval_pin, st.turn.d_dec_cursor, 4U, kD2H, s);
+        cp(st.h_eval_pin + 1, st.d_eval_counts, 16U, kD2H, s);
+        cuda_check(cudaStreamSynchronize(s), "eval v71 gpu turn sync");
+        const int na = static_cast<int>(std::min<std::uint32_t>(st.h_eval_pin[0], st.turn.cap_dec));
+        if (na <= 0) {
+            break;
+        }
+        const int cn = static_cast<int>(st.h_eval_pin[1]);
+        const int ca = static_cast<int>(st.h_eval_pin[2]);
+        const int rn = static_cast<int>(st.h_eval_pin[3]);
+        const int ra = static_cast<int>(st.h_eval_pin[4]);
+        run_eval_side_gpu(st, ev, true, cn, ca, s);
+        run_eval_side_gpu(st, ev, false, rn, ra, s);
+        batch.step_cohort_async(views.ext_actions, s, true);
+    }
+    std::array<unsigned long long, kCombatElems> h_c{};
+    cp(h_c.data(), st.d_combat_u64, kCombatElems * sizeof(unsigned long long), kD2H, s);
+    cuda_check(cudaStreamSynchronize(s), "eval v71 gpu chunk sync");
+    for (std::size_t si = 0U; si < 2U; ++si) {
+        const unsigned long long* const c = h_c.data() + si * kernels::kEvalSideCombatSlots;
+        SideCombat& dst = st.side[si];
+        dst.ron += c[0];
+        dst.tsumo += c[1];
+        dst.houjuu += c[2];
+        dst.rii_opp += c[3];
+        dst.rii_take += c[4];
+        dst.call_opp += c[5];
+        dst.call_take += c[6];
+        dst.orii_opp += c[7];
+        dst.orii_take += c[8];
+        dst.tedashi += c[9];
+        dst.tsumogiri += c[10];
+        for (std::size_t rb = 0U; rb < 4U; ++rb) {
+            dst.round_dec[rb] += c[11U + rb];
+            dst.round_call[rb] += c[15U + rb];
+        }
+    }
+}
+
 void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
+    if (st.use_gpu_eval) {
+        run_chunk_gpu(st, batch, g, s);
+        return;
+    }
     mahcu::DeviceViews views = batch.device_views();
     std::array<std::uint32_t, 3> cur{};
     for (int turn = 0; turn < 4096; ++turn) {
@@ -346,20 +486,51 @@ V71EvalResult evaluate_v71_paired_gpu(
     const V71PolicyParams* ref_p = (&reference == &candidate) ? cand_p : ensure(reference, ref_cp);
     const int max_g = std::min(blocks, cohort_blocks) * 4;
     const int max_a = compute_safe_cand_cap(max_g);
-    EvalState st(max_g, max_a, stream);
-    V71ForwardWorkspace ws_cand(cand_p->config(), max_g, max_a, eval_precision);
+    const bool use_gpu_eval = query_device_profile().is_h100;
+    EvalState st(max_g, max_a, stream, use_gpu_eval);
     const bool dif = !workspace_configs_match(cand_p->config(), ref_p->config());
-    auto ws_ref_own = dif
-        ? std::make_unique<V71ForwardWorkspace>(ref_p->config(), max_g, max_a, eval_precision)
-        : nullptr;
+    std::unique_ptr<V71SharedForwardWorkspace> sh_ws;
+    std::unique_ptr<V71RolloutGraphRunner> gr_run;
+    std::unique_ptr<V71ForwardWorkspace> ws_cand_own;
+    std::unique_ptr<V71ForwardWorkspace> ws_ref_own;
+    if (use_gpu_eval && !dif) {
+        constexpr std::array<int, 18>
+            kH100Tiers{1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 168, 192, 256, 384, 512, 768, 1024};
+        int sh_b = std::max(max_g, 32);
+        for (const int t : kH100Tiers) {
+            if (t >= sh_b) {
+                sh_b = t;
+                break;
+            }
+        }
+        const int sh_c = std::max(max_a, compute_safe_cand_cap(sh_b));
+        sh_ws = std::make_unique<V71SharedForwardWorkspace>(
+            cand_p->config(),
+            sh_b,
+            sh_c,
+            eval_precision,
+            false
+        );
+        gr_run = std::make_unique<V71RolloutGraphRunner>(true);
+        st.sh_ws = sh_ws.get();
+        st.gr_run = gr_run.get();
+        st.ws_cand = &sh_ws->workspace();
+        st.ws_ref = &sh_ws->workspace();
+    } else {
+        ws_cand_own =
+            std::make_unique<V71ForwardWorkspace>(cand_p->config(), max_g, max_a, eval_precision);
+        ws_ref_own = dif
+            ? std::make_unique<V71ForwardWorkspace>(ref_p->config(), max_g, max_a, eval_precision)
+            : nullptr;
+        st.ws_cand = ws_cand_own.get();
+        st.ws_ref = ws_ref_own ? ws_ref_own.get() : ws_cand_own.get();
+    }
     if (stream == nullptr) {
         cuda_check(cudaStreamSynchronize(nullptr), "eval v71 init sync");
     }
     st.cand_p = cand_p;
     st.ref_p = ref_p;
     st.runner = &runner;
-    st.ws_cand = &ws_cand;
-    st.ws_ref = ws_ref_own ? ws_ref_own.get() : &ws_cand;
     mahcu::EngineConfig ecfg{};
     ecfg.fused_riichi = true;
     const auto mg = static_cast<std::size_t>(max_g);

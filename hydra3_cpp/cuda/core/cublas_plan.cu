@@ -355,6 +355,8 @@ bool CublasLtContext::Impl::build_and_probe_plan(
         allow_inplace,
         fast_probe,
         stream,
+        dev_id,
+        ep_try,
     };
     constexpr int kMaxHeuristics = 112;
     cublasLtMatmulHeuristicResult_t results[kMaxHeuristics]{};

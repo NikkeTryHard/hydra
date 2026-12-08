@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "hydra3/device_profile.hpp"
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/kernels.cuh"
@@ -41,6 +42,7 @@ using std::tie;
 using std::tuple;
 constexpr auto kD2H = cudaMemcpyDeviceToHost;
 constexpr auto kH2D = cudaMemcpyHostToDevice;
+constexpr auto kD2D = cudaMemcpyDeviceToDevice;
 constexpr sz kTokB = kPackedTokenBytesV71;
 constexpr sz kPrivD = static_cast<sz>(kPrivFeatDim);
 constexpr sz kTokE = static_cast<sz>(kTokenCount) * static_cast<sz>(kTokenWidth);
@@ -50,6 +52,38 @@ void cp(void* d, const void* s, sz n, cudaMemcpyKind k, cudaStream_t st) {
         cuda_check(cudaMemcpyAsync(d, s, n, k, st), "v71 critic memcpy");
     }
 }
+
+template <typename T>
+struct PinnedBuf {
+    T* ptr = nullptr;
+    sz cap = 0U;
+
+    PinnedBuf() = default;
+
+    ~PinnedBuf() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaFreeHost(ptr);
+        }
+    }
+
+    PinnedBuf(const PinnedBuf&) = delete;
+    PinnedBuf& operator=(const PinnedBuf&) = delete;
+    PinnedBuf(PinnedBuf&&) = delete;
+    PinnedBuf& operator=(PinnedBuf&&) = delete;
+
+    void ensure(sz n) {
+        if (n <= cap) {
+            return;
+        }
+        if (ptr != nullptr) {
+            (void)cudaFreeHost(ptr);
+            ptr = nullptr;
+            cap = 0U;
+        }
+        cuda_check(cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocDefault), "critic pinned alloc");
+        cap = n;
+    }
+};
 
 struct StreamSyncGuard {
     cudaStream_t stream = nullptr;
@@ -86,35 +120,122 @@ Path comp_path(const Path& base, std::string_view suf) {
 
 struct CriticGpuStage {
     GpuArena arena;
+    int cap_pb = 0;
+    int cap_hlb = 0;
+    int cap_ga = 0;
     u32* seq_idx = nullptr;
+    u32* sample_keys = nullptr;
     u8* ptok = nullptr;
-    // 0=tok, 1=priv, 2=ret, 3=qp4, 4=sd, 5=wt, 6=dv4, 7=dhl, 8=met, 9=hll
-    std::array<float*, 10> f{};
+    // 0=tok, 1=priv, 2=ret, 3=qp4, 4=sd, 5=wt, 6=dv4, 7=dhl, 8=met, 9=hll, 10=met_stage
+    std::array<float*, 11> f{};
+    PinnedBuf<float> h_met_pin;
+    PinnedBuf<u32> h_nf_pin;
+    PinnedBuf<u32> h_keys_pin;
 
-    void init(int pb, int hl_bins, cudaStream_t s) {
-        const auto pbu = static_cast<sz>(pb);
-        const auto hbu = static_cast<sz>(std::max(1, hl_bins));
+    void ensure(int pb, int hl_bins, int ga, bool need_keys, cudaStream_t s) {
+        const int hlb = std::max(1, hl_bins);
+        const int gaa = std::max(1, ga);
+        const bool need_alloc = (pb > cap_pb) || (hlb > cap_hlb) || (gaa > cap_ga) ||
+            (need_keys && sample_keys == nullptr);
+        if (need_alloc) {
+            cap_pb = std::max(cap_pb, pb);
+            cap_hlb = std::max(cap_hlb, hlb);
+            cap_ga = std::max(cap_ga, gaa);
+            const auto pbu = static_cast<sz>(cap_pb);
+            const auto hbu = static_cast<sz>(cap_hlb);
+            const auto gau = static_cast<sz>(cap_ga);
+            for (bool ok : {false, true}) {
+                ArenaPlanner ap;
+                rp(ap, arena, pbu, ok, seq_idx, f[4], f[5]);
+                rp(ap, arena, gau * pbu, ok, sample_keys);
+                rp(ap, arena, pbu * kTokB, ok, ptok);
+                rp(ap, arena, pbu * kTokE, ok, f[0]);
+                rp(ap, arena, pbu * kPrivD, ok, f[1]);
+                rp(ap, arena, pbu * 4U, ok, f[2], f[3], f[6]);
+                rp(ap, arena, pbu * hbu, ok, f[7]);
+                rp(ap, arena, static_cast<sz>(kRlLossMetricCount), ok, f[8]);
+                rp(ap, arena, 1U, ok, f[9]);
+                rp(ap, arena, gau * 3U, ok, f[10]);
+                if (!ok) {
+                    arena.allocate(ap.total_bytes(256U));
+                    arena.zero_async(s);
+                }
+            }
+            std::vector<u32> idx(pbu);
+            std::ranges::iota(idx, 0U);
+            const StreamSyncGuard idx_sync(s);
+            cp(seq_idx, idx.data(), pbu * 4U, kH2D, s);
+        }
+        h_met_pin.ensure(static_cast<sz>(gaa) * 3U + 1U);
+        h_nf_pin.ensure(1U);
+        if (need_keys) {
+            h_keys_pin.ensure(static_cast<sz>(gaa) * static_cast<sz>(pb));
+        }
+    }
+};
+
+struct GpuCriticSlice {
+    GpuArena arena;
+    u32 cap = 0U;
+    u32 count = 0U;
+    u8* ptok = nullptr;
+    float* priv = nullptr;
+    float* ret4 = nullptr;
+    float* qp4 = nullptr;
+    float* sd = nullptr;
+    float* wt = nullptr;
+
+    void ensure(u32 n, cudaStream_t s) {
+        if (n <= cap) {
+            return;
+        }
+        const auto nu = static_cast<sz>(n);
         for (bool ok : {false, true}) {
             ArenaPlanner ap;
-            rp(ap, arena, pbu, ok, seq_idx, f[4], f[5]);
-            rp(ap, arena, pbu * kTokB, ok, ptok);
-            rp(ap, arena, pbu * kTokE, ok, f[0]);
-            rp(ap, arena, pbu * kPrivD, ok, f[1]);
-            rp(ap, arena, pbu * 4U, ok, f[2], f[3], f[6]);
-            rp(ap, arena, pbu * hbu, ok, f[7]);
-            rp(ap, arena, static_cast<sz>(kRlLossMetricCount), ok, f[8]);
-            rp(ap, arena, 1U, ok, f[9]);
+            rp(ap, arena, nu * kTokB, ok, ptok);
+            rp(ap, arena, nu * kPrivD, ok, priv);
+            rp(ap, arena, nu * 4U, ok, ret4, qp4);
+            rp(ap, arena, nu, ok, sd, wt);
             if (!ok) {
                 arena.allocate(ap.total_bytes(256U));
                 arena.zero_async(s);
             }
         }
-        std::vector<u32> idx(pbu);
-        std::ranges::iota(idx, 0U);
-        const StreamSyncGuard idx_sync(s);
-        cp(seq_idx, idx.data(), pbu * 4U, kH2D, s);
+        cap = n;
     }
 };
+
+void fill_gpu_sample_keys(
+    const std::deque<sz>& order,
+    const std::vector<GpuCriticSlice>& pool,
+    sz tot,
+    int pb,
+    std::mt19937_64& rng,
+    u32* dst_keys
+) {
+    const auto cur_k = static_cast<u32>(order.size() - 1U);
+    const sz cn = static_cast<sz>(pool[order.back()].count);
+    const sz on = (order.size() > 1U && tot > cn) ? (tot - cn) : 0U;
+    const int nc = (on > 0U) ? ((pb + 1) / 2) : pb;
+    std::uniform_int_distribution<sz> dc(0U, cn - 1U);
+    for (int i = 0; i < nc; ++i) {
+        dst_keys[i] = (cur_k << 29U) | static_cast<u32>(dc(rng));
+    }
+    if (nc < pb && on > 0U) {
+        std::uniform_int_distribution<sz> od(0U, on - 1U);
+        for (int i = nc; i < pb; ++i) {
+            sz r = od(rng);
+            for (sz k = 0U; k + 1U < order.size(); ++k) {
+                const sz c = static_cast<sz>(pool[order[k]].count);
+                if (r < c) {
+                    dst_keys[i] = (static_cast<u32>(k) << 29U) | static_cast<u32>(r);
+                    break;
+                }
+                r -= c;
+            }
+        }
+    }
+}
 
 struct CriticBatch {
     std::vector<u8> ptok;
@@ -286,6 +407,59 @@ void read_rl_json(const Path& p, V71CrnEmaState* crn, V71AdaptiveEntropyState* e
 
 }  // namespace
 
+struct V71CriticReplayFifo::GpuReplayState {
+    CriticGpuStage stage;
+    std::vector<GpuCriticSlice> pool;
+    std::deque<sz> order;
+    GpuArena push_arena;
+    u32 push_cap = 0U;
+    u32* d_push_idx = nullptr;
+    float* d_push_cw = nullptr;
+    PinnedBuf<u32> h_push_idx;
+    PinnedBuf<float> h_push_cw;
+
+    void ensure_push_scratch(u32 n, cudaStream_t s) {
+        if (n > push_cap) {
+            const auto nu = static_cast<sz>(n);
+            for (bool ok : {false, true}) {
+                ArenaPlanner ap;
+                rp(ap, push_arena, nu, ok, d_push_idx);
+                rp(ap, push_arena, nu, ok, d_push_cw);
+                if (!ok) {
+                    push_arena.allocate(ap.total_bytes(256U));
+                    push_arena.zero_async(s);
+                }
+            }
+            push_cap = n;
+        }
+        h_push_idx.ensure(static_cast<sz>(n));
+        h_push_cw.ensure(static_cast<sz>(n));
+    }
+};
+
+V71CriticReplayFifo::V71CriticReplayFifo(int max_gens, bool force_gpu_resident)
+    : max_gens_(std::max(1, max_gens)),
+      gpu_resident_(
+          (force_gpu_resident || query_device_profile().is_h100) &&
+          (max_gens_ <= kernels::kMaxGpuCriticSlices)
+      ),
+      gpu_state_(std::make_unique<GpuReplayState>()) {}
+
+V71CriticReplayFifo::~V71CriticReplayFifo() noexcept = default;
+V71CriticReplayFifo::V71CriticReplayFifo(V71CriticReplayFifo&&) noexcept = default;
+V71CriticReplayFifo& V71CriticReplayFifo::operator=(V71CriticReplayFifo&&) noexcept = default;
+
+sz V71CriticReplayFifo::num_slices() const noexcept {
+    if (gpu_resident_ && gpu_state_) {
+        return gpu_state_->order.size();
+    }
+    return slices_.size();
+}
+
+bool V71CriticReplayFifo::is_gpu_resident() const noexcept {
+    return gpu_resident_;
+}
+
 void V71CriticReplayFifo::push_from_archive(
     const V71SemiMdpArchive& arch,
     u32 num_decs,
@@ -307,6 +481,52 @@ void V71CriticReplayFifo::push_from_archive(
         n_act += act(d) ? 1U : 0U;
     }
     if (n_act == 0U) {
+        return;
+    }
+    if (gpu_resident_ && gpu_state_) {
+        auto& gs = *gpu_state_;
+        gs.ensure_push_scratch(n_act, s);
+        u32 oi = 0U;
+        for (u32 d = 0U; d < nd; ++d) {
+            if (act(d)) {
+                gs.h_push_idx.ptr[oi] = d;
+                gs.h_push_cw.ptr[oi] = h_cw[d];
+                ++oi;
+            }
+        }
+        sz slot = 0U;
+        if (gs.order.size() < static_cast<sz>(max_gens_)) {
+            slot = gs.pool.size();
+            gs.pool.emplace_back();
+        } else {
+            slot = gs.order.front();
+            gs.order.pop_front();
+        }
+        GpuCriticSlice& dst = gs.pool[slot];
+        dst.ensure(n_act, s);
+        dst.count = n_act;
+        StreamSyncGuard push_sync(s);
+        cp(gs.d_push_idx, gs.h_push_idx.ptr, static_cast<sz>(n_act) * 4U, kH2D, s);
+        cp(gs.d_push_cw, gs.h_push_cw.ptr, static_cast<sz>(n_act) * 4U, kH2D, s);
+        const kernels::V71CriticFifoPackViews pv{
+            gs.d_push_idx,
+            gs.d_push_cw,
+            arch.packed_tokens,
+            arch.priv_f32,
+            arch.ret_v4,
+            arch.kyoku_start_p4,
+            arch.kyoku_score_delta,
+            dst.ptok,
+            dst.priv,
+            dst.ret4,
+            dst.qp4,
+            dst.sd,
+            dst.wt
+        };
+        kernels::launch_v71_critic_fifo_pack(pv, static_cast<int>(n_act), s);
+        cuda_check(cudaStreamSynchronize(s), "v71 critic gpu push sync");
+        push_sync.disarm();
+        gs.order.push_back(slot);
         return;
     }
     const auto na = static_cast<sz>(n_act);
@@ -381,6 +601,12 @@ void V71CriticReplayFifo::push_from_archive(
 
 sz V71CriticReplayFifo::total_samples() const noexcept {
     sz tot = 0U;
+    if (gpu_resident_ && gpu_state_) {
+        for (const sz idx : gpu_state_->order) {
+            tot += static_cast<sz>(gpu_state_->pool[idx].count);
+        }
+        return tot;
+    }
     for (const V71CriticGenSlice& sl : slices_) {
         tot += static_cast<sz>(sl.count);
     }
@@ -402,7 +628,8 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
 ) {
     V71CriticTrainDiag diag{};
     const sz tot = total_samples();
-    if (tot == 0U || slices_.empty() || shared_tws.max_batch <= 0 ||
+    const bool use_gpu = gpu_resident_ && gpu_state_ && !gpu_state_->order.empty();
+    if (tot == 0U || (!use_gpu && slices_.empty()) || shared_tws.max_batch <= 0 ||
         opt.critic_steps_per_gen <= 0) {
         return diag;
     }
@@ -419,11 +646,25 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
     const int hlb = priv_params.config().hl_gauss_bins;
     const bool uhl = (ph.w_hl21 > 0.0F && shared_tws.value_hl != nullptr && hlb > 0);
     const double hl_sc = uhl ? (static_cast<double>(pb) / double{ph.w_hl21}) : 0.0;
-    CriticGpuStage g{};
-    g.init(pb, hlb, stream);
-    CriticBatch hb(pbu);
+    if (!gpu_state_) {
+        gpu_state_ = std::make_unique<GpuReplayState>();
+    }
+    CriticGpuStage& g = gpu_state_->stage;
+    g.ensure(pb, hlb, ga, use_gpu, stream);
+    std::unique_ptr<CriticBatch> hb = use_gpu ? nullptr : std::make_unique<CriticBatch>(pbu);
+    kernels::V71CriticFifoSliceTable slice_tbl{};
+    if (use_gpu) {
+        for (sz k = 0U; k < gpu_state_->order.size(); ++k) {
+            const GpuCriticSlice& sl = gpu_state_->pool[gpu_state_->order[k]];
+            slice_tbl.packed_tok[k] = sl.ptok;
+            slice_tbl.priv_f32[k] = sl.priv;
+            slice_tbl.ret_v4[k] = sl.ret4;
+            slice_tbl.kyoku_start_p4[k] = sl.qp4;
+            slice_tbl.score_delta[k] = sl.sd;
+            slice_tbl.weight[k] = sl.wt;
+        }
+    }
     std::mt19937_64 rng(derive_seed(gen_seed, "v71/critic/replay", done_gen));
-    VF sb(static_cast<sz>(ga) * 3U, 0.0F);
     StreamSyncGuard gen_sync(stream);
     std::array<double, 3> sums{};
     kernels::V71MbGatherViews gbv{};
@@ -434,16 +675,45 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
     kernels::V71RlLossViews lv{};
     tie(lv.value_4c, lv.ret_v4, lv.critic_weight, lv.d_value_4c, lv.d_metrics, lv.kyoku_start_p4) =
         tuple{shared_tws.value_4c, g.f[2], g.f[5], g.f[6], g.f[8], g.f[3]};
+    const sz met_floats = static_cast<sz>(ga) * 3U;
     for (int st = 0; st < steps; ++st) {
+        cuda_check(cudaMemsetAsync(g.f[10], 0, met_floats * 4U, stream), "critic zero met stage");
+        if (use_gpu) {
+            for (int a = 0; a < ga; ++a) {
+                fill_gpu_sample_keys(
+                    gpu_state_->order,
+                    gpu_state_->pool,
+                    tot,
+                    pb,
+                    rng,
+                    g.h_keys_pin.ptr + static_cast<sz>(a) * pbu
+                );
+            }
+            cp(g.sample_keys, g.h_keys_pin.ptr, static_cast<sz>(ga) * pbu * 4U, kH2D, stream);
+        }
         for (int a = 0; a < ga; ++a) {
             const auto au = static_cast<sz>(a) * 3U;
-            hb.sample(slices_, tot, pb, rng);
-            cp(g.ptok, hb.ptok.data(), pbu * kTokB, kH2D, stream);
-            const std::array<sz, 5> nb{pbu * kPrivD * 4U, pbu * 16U, pbu * 16U, pbu * 4U, pbu * 4U};
-            for (sz k = 0U; k < 5U; ++k) {
-                cp(g.f[k + 1U], hb.v[k].data(), nb[k], kH2D, stream);
+            if (use_gpu) {
+                const kernels::V71CriticFifoGatherViews gv{
+                    g.sample_keys + static_cast<sz>(a) * pbu,
+                    g.f[0],
+                    g.f[1],
+                    g.f[2],
+                    g.f[3],
+                    g.f[4],
+                    g.f[5]
+                };
+                kernels::launch_v71_critic_fifo_gather(slice_tbl, gv, pb, stream);
+            } else {
+                hb->sample(slices_, tot, pb, rng);
+                cp(g.ptok, hb->ptok.data(), pbu * kTokB, kH2D, stream);
+                const std::array<sz, 5>
+                    nb{pbu * kPrivD * 4U, pbu * 16U, pbu * 16U, pbu * 4U, pbu * 4U};
+                for (sz k = 0U; k < 5U; ++k) {
+                    cp(g.f[k + 1U], hb->v[k].data(), nb[k], kH2D, stream);
+                }
+                kernels::launch_v71_gather_unpack_mb({pb, 0}, gbv, stream);
             }
-            kernels::launch_v71_gather_unpack_mb({pb, 0}, gbv, stream);
             V71ForwardInputs fi{g.f[0], nullptr, nullptr, nullptr, g.f[1], pb, 0, 0};
             fi.run_critic = true;
             fi.run_value_hl = uhl;
@@ -451,15 +721,15 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
             fi.run_belief_b3 = false;
             trainer.forward(priv_params, shared_tws, fi, stream);
             kernels::launch_v71_rl_dapo_cispo_kl_loss(lc, lv, stream);
-            cp(&sb[au], g.f[8] + kRlMetValLoss, 4U, kD2H, stream);
-            cp(&sb[au + 1U], g.f[8] + kRlMetCriticWeight, 4U, kD2H, stream);
+            cp(g.f[10] + au, g.f[8] + kRlMetValLoss, 4U, kD2D, stream);
+            cp(g.f[10] + au + 1U, g.f[8] + kRlMetCriticWeight, 4U, kD2D, stream);
             if (uhl) {
                 cuda_check(cudaMemsetAsync(g.f[9], 0, 4U, stream), "critic zero hl");
                 const kernels::HlGaussV71Config hc{pb, hlb, -1.0F, 1.0F, 0.075F, ph.w_hl21};
                 using HV = kernels::HlGaussV71Views;
                 const HV hv{shared_tws.value_hl, g.f[4], g.f[5], g.f[7], g.f[9], nullptr};
                 kernels::launch_v71_hl_gauss_loss_bwd(hc, hv, stream);
-                cp(&sb[au + 2U], g.f[9], 4U, kD2H, stream);
+                cp(g.f[10] + au + 2U, g.f[9], 4U, kD2D, stream);
             }
             V71BackwardGrads bg{};
             tie(bg.d_value_4c, bg.d_value_hl, bg.detach_critic_enc, bg.zero_grad_first) =
@@ -473,13 +743,14 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         }
         const u32 prev = priv_opt.step();
         trainer.optimizer_step(priv_params, priv_opt, oc, nullptr, stream);
-        float gnsq = 0.0F;
-        u32 nf = 0U;
         StreamSyncGuard step_sync(stream);
-        cp(&gnsq, priv_opt.grad_norm_sq(), 4U, kD2H, stream);
-        cp(&nf, priv_opt.nonfinite_flag(), 4U, kD2H, stream);
+        cp(g.h_met_pin.ptr, g.f[10], met_floats * 4U, kD2H, stream);
+        cp(g.h_met_pin.ptr + met_floats, priv_opt.grad_norm_sq(), 4U, kD2H, stream);
+        cp(g.h_nf_pin.ptr, priv_opt.nonfinite_flag(), 4U, kD2H, stream);
         cuda_check(cudaStreamSynchronize(stream), "v71 critic step sync");
         step_sync.disarm();
+        const float gnsq = g.h_met_pin.ptr[met_floats];
+        const u32 nf = g.h_nf_pin.ptr[0];
         if (nf != 0U || !std::isfinite(gnsq)) {
             priv_opt.set_step(prev);
             priv_opt.zero_grad(stream);
@@ -491,9 +762,9 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         for (int a = 0; a < ga; ++a) {
             const auto au = static_cast<sz>(a) * 3U;
             tie(sums[0], sums[1], sums[2]) = tuple{
-                sums[0] + double{sb[au]},
-                sums[1] + double{sb[au + 1U]},
-                sums[2] + double{sb[au + 2U]} * hl_sc
+                sums[0] + double{g.h_met_pin.ptr[au]},
+                sums[1] + double{g.h_met_pin.ptr[au + 1U]},
+                sums[2] + double{g.h_met_pin.ptr[au + 2U]} * hl_sc
             };
         }
         auto* ef = priv_ema.f32_base();

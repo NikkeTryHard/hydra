@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 #include "hydra3/v71/checkpoint.hpp"
@@ -228,7 +229,12 @@ struct V71CriticTrainDiag {
 
 class V71CriticReplayFifo {
 public:
-    explicit V71CriticReplayFifo(int max_gens = 3) : max_gens_(std::max(1, max_gens)) {}
+    explicit V71CriticReplayFifo(int max_gens = 3, bool force_gpu_resident = false);
+    ~V71CriticReplayFifo() noexcept;
+    V71CriticReplayFifo(const V71CriticReplayFifo&) = delete;
+    V71CriticReplayFifo& operator=(const V71CriticReplayFifo&) = delete;
+    V71CriticReplayFifo(V71CriticReplayFifo&&) noexcept;
+    V71CriticReplayFifo& operator=(V71CriticReplayFifo&&) noexcept;
 
     void push_from_archive(
         const V71SemiMdpArchive& arch,
@@ -238,11 +244,9 @@ public:
         cudaStream_t stream
     );
 
-    [[nodiscard]] std::size_t num_slices() const noexcept {
-        return slices_.size();
-    }
-
+    [[nodiscard]] std::size_t num_slices() const noexcept;
     [[nodiscard]] std::size_t total_samples() const noexcept;
+    [[nodiscard]] bool is_gpu_resident() const noexcept;
 
     // Runs C1 privileged critic updates reusing the actor `tws` sequentially,
     // supporting 2-stage warmup (g 0-1 frozen encoder, g 2 unfrozen), residual Form B CE,
@@ -262,8 +266,11 @@ public:
     );
 
 private:
+    struct GpuReplayState;
     int max_gens_ = 3;
+    bool gpu_resident_ = false;
     std::deque<V71CriticGenSlice> slices_;
+    std::unique_ptr<GpuReplayState> gpu_state_;
 };
 
 // Companion checkpoint save/load for Stage-2 RL resume fidelity (EMA, priv critic,

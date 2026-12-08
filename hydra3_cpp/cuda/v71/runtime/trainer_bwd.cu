@@ -54,6 +54,11 @@ struct BwdCtx {
             (b.ev_dw_free != kN) && (b.ws->bf16_dy_alt != kN);
     }
 
+    [[nodiscard]] bool has_aux_f32() const noexcept {
+        return h100_tf32 && (b.aux_cublas != kN) && (b.aux_stream != kN) && (b.ev_dy_ready != kN) &&
+            (b.ev_dw_free != kN);
+    }
+
     void fork_aux(int sl) const {
         cuda_check(cudaEventRecord(b.ev_dy_ready[sl], b.stream), "v71 bwd rec dy_ready");
         cuda_check(cudaStreamWaitEvent(b.aux_stream, b.ev_dy_ready[sl], 0U), "v71 bwd aux wait dy");
@@ -553,6 +558,8 @@ void backward_encoder_range_generic(
     const int l_hi =
         (range.block_hi < 0 || range.block_hi >= cfg.depth) ? (cfg.depth - 1) : range.block_hi;
     const int l_lo = std::max(0, range.block_lo);
+    const bool dual_f32 = c.has_aux_f32();
+    bool qkv_dw_pending = false;
     for (int l = l_hi; l >= l_lo; --l) {
         const auto lu = static_cast<std::size_t>(l);
         const auto& b_ids = ids.blocks[lu];
@@ -560,19 +567,51 @@ void backward_encoder_range_generic(
         const int s_ff = 2 * l + 1, s_attn = 2 * l;
 
         pull_postnorm(s_ff + 1, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, ws.dx_tmp0);
-        c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
-        c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
-        c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
-        rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
+        if (dual_f32) {
+            c.fork_aux(0);
+            c.dw(pr, BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, false, true);
+            c.mark_aux_free(0);
+            c.dx(pr, BT, W, F, ws.dx_tmp0, b_ids.ff2_w, ws.dff_tmp, false, true);
+            c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+            c.join_aux(0);
 
-        pull_postnorm(
-            s_attn + 1,
-            ba.attn_out_pre,
-            b_ids.post_attn_norm,
-            ba.attn_post_rstd,
-            ws.dx_tmp0
-        );
-        c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
+            c.fork_aux(0);
+            c.dw(pr, BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, false, true);
+            c.mark_aux_free(0);
+            c.dx(pr, BT, F, W, ws.dff_tmp, b_ids.ff0_w, ws.dx_tmp0, false, true);
+            rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
+            pull_postnorm(
+                s_attn + 1,
+                ba.attn_out_pre,
+                b_ids.post_attn_norm,
+                ba.attn_post_rstd,
+                ws.dx_tmp0
+            );
+            c.join_aux(0);
+
+            c.fork_aux(1);
+            c.dw(pr, BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, false, true);
+            c.mark_aux_free(1);
+            c.dx(pr, BT, W, W, ws.dx_tmp0, b_ids.attn_out_w, ws.dx_tmp1, false, true);
+            if (qkv_dw_pending) {
+                c.join_aux(2);
+                qkv_dw_pending = false;
+            }
+        } else {
+            c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
+            c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
+            c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
+            rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
+
+            pull_postnorm(
+                s_attn + 1,
+                ba.attn_out_pre,
+                b_ids.post_attn_norm,
+                ba.attn_post_rstd,
+                ws.dx_tmp0
+            );
+            c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
+        }
         const k::AttnG1Config acfg{B, kTokenCount, H, HD, false};
         if (c.g4_bf16) {
             k::launch_v71_attn_g1_bwd_tc_g4(acfg, mk_av<k::AttnG1TcG4BwdViews>(ba, ws), c.s());
@@ -590,8 +629,21 @@ void backward_encoder_range_generic(
         if (!c.h100_tf32 || !k::try_launch_v71_qk_rmsnorm_bwd_f32_h100(qk_cfg, qkv, c.s())) {
             k::launch_v71_qk_rmsnorm_bwd(qk_cfg, qkv, c.s());
         }
-        c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
+        if (dual_f32) {
+            c.join_aux(1);
+            c.fork_aux(2);
+            c.dw(pr, BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, false, true);
+            c.mark_aux_free(2);
+            qkv_dw_pending = true;
+            c.dx(pr, BT, 4 * W, W, ws.dqgkv, b_ids.qgkv_w, ws.dx_tmp0, false, true);
+        } else {
+            c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
+        }
         rms_sub(ba.x_attn_in, b_ids.norm_attn, ba.ln_attn_rstd, ws.dx_tmp0, s_attn);
+    }
+    if (qkv_dw_pending) {
+        c.join_aux(2);
+        qkv_dw_pending = false;
     }
     if (range.run_stem) {
         pull_postnorm(0, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dx_tmp0);

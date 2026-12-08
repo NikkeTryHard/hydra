@@ -199,6 +199,7 @@ function(hydra3_define_v71_rl_targets)
         cuda/v71/rl/rl_loss.cu
         cuda/v71/rl/rollout.cu
         cuda/v71/rl/league_rollout.cu
+        cuda/v71/rl/critic_fifo.cu
         cuda/v71/phase5/vrpo_qboost.cu
         cuda/v71/phase5/pikl_rerank.cu
     )
