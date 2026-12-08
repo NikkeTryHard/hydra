@@ -15,6 +15,7 @@
 #include "hydra3/v71/arch/g4_opt.cuh"
 #include "hydra3/v71/arch/h100_ffn_evt.cuh"
 #include "hydra3/v71/arch/h100_opt.cuh"
+#include "hydra3/v71/arch/h100_tf32.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -267,7 +268,9 @@ void V71PolicyTrainer::forward(
     const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
     const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
     const bool is_h100 = dev_prof.is_h100;
-    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const bool h100_tf32 = is_h100 && (prec == PrecisionMode::Tf32);
+    const PrecisionMode head_prec =
+        (g4_bf16 || h100_tf32) ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     const int B = in.batch;
     const int W = cfg.width;
     const int H = cfg.heads;
@@ -295,6 +298,8 @@ void V71PolicyTrainer::forward(
     const std::size_t bt_q_s = bt_s_sz * static_cast<std::size_t>(Q_ar);
     const bool h100_ar_fast = is_h100 && g4_w5 && !use_strip && (W <= 512) && (Q_ar <= 17) &&
         (ws.ar_coeff_bf16 != nullptr);
+    const bool h100_tf32_ar =
+        h100_tf32 && !use_strip && (W <= 512) && ((W & 3) == 0) && (Q_ar <= 17);
 
     // Overlap d_enc_h zeroing on aux_stream with encoder forward on Hopper (joined in backward_heads).
     const bool async_zero_dench = in.expect_backward && is_h100 && g4_w5 && !use_strip &&
@@ -398,6 +403,15 @@ void V71PolicyTrainer::forward(
                 {x, g, y, (y_bf != nullptr) ? y_bf : ws.bf16_b, rstd},
                 stream
             );
+        } else if (
+            h100_tf32 &&
+            kernels::try_launch_v71_rmsnorm_fwd_f32_h100(
+                {rows, W, cfg.rms_eps, false},
+                {x, g, y, rstd},
+                stream
+            )
+        ) {
+            return;
         } else {
             kernels::launch_v71_rmsnorm_fwd({rows, W, cfg.rms_eps, false}, {x, g, y, rstd}, stream);
         }
@@ -419,6 +433,15 @@ void V71PolicyTrainer::forward(
                 {x, b, y, y_bf16, pre_out, nullptr, nullptr},
                 stream
             );
+        } else if (
+            h100_tf32 &&
+            kernels::try_launch_v71_gelu_erff_fwd_f32_h100(
+                {rows, cols, b != nullptr},
+                {x, b, y, pre_out, nullptr, nullptr},
+                stream
+            )
+        ) {
+            return;
         } else {
             kernels::launch_v71_gelu_erff_fwd(
                 {rows, cols, b != nullptr},
@@ -483,6 +506,23 @@ void V71PolicyTrainer::forward(
                     h100_ar_fast
                 };
                 kernels::launch_v71_attnres_rmsnorm_fwd_bf16_g4(ac, v, stream);
+            } else if (h100_tf32_ar) {
+                const kernels::AttnResRmsNormF32H100Views v{
+                    ws.v_bank,
+                    ar_q + su * w_sz,
+                    pw(g_id),
+                    x_in_f32,
+                    ln_f32,
+                    ln_rstd,
+                    ab,
+                    nullptr,
+                    true
+                };
+                if (!kernels::try_launch_v71_attnres_rmsnorm_fwd_f32_h100(ac, v, stream)) {
+                    throw std::runtime_error(
+                        "V71PolicyTrainer::forward h100_tf32 attnres_rmsnorm_fwd failed"
+                    );
+                }
             } else {
                 kernels::launch_v71_sublayer_attnres_fwd(
                     ac,
@@ -620,7 +660,10 @@ void V71PolicyTrainer::forward(
                     ba.q_rstd,
                     ba.k_rstd
                 };
-                kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
+                if (!h100_tf32 ||
+                    !kernels::try_launch_v71_qk_rmsnorm_fwd_f32_h100(qk_cfg, qv, stream)) {
+                    kernels::launch_v71_qk_rmsnorm_fwd(qk_cfg, qv, stream);
+                }
                 if (g4_bf16) {
                     const bool precast_attn = (HD == 64), zero_f32 = g4_w3 && precast_attn;
                     __nv_bfloat16* ag_bf =
@@ -658,7 +701,10 @@ void V71PolicyTrainer::forward(
                         ba.attn_raw,
                         nullptr
                     };
-                    kernels::launch_v71_attn_g1_fwd(acfg, av, stream);
+                    if (!h100_tf32 ||
+                        !kernels::try_launch_v71_attn_g1_fwd_tf32_h100(acfg, av, stream)) {
+                        kernels::launch_v71_attn_g1_fwd(acfg, av, stream);
+                    }
                     lin(prec, BT_s, W, W, ba.attn_gated, b_ids.attn_out_w, -1, ba.attn_out_pre);
                 }
                 post_norm(
@@ -796,13 +842,13 @@ void V71PolicyTrainer::forward(
         lin_pre_bf(eff_cap, W, W, sc ? kN : ws.edit_act, eab, ids.edit2_w, -1, ws.d_cand_w0);
         sc_lin(4 * W, dio, sc ? db : ws.bf16_b, ids.desc_w, ids.desc_b, ws.desc_out);
         bool fused_sc_norm = false;
-        if (is_h100 && g4_w5 && !use_strip) {
+        if (is_h100 && ((g4_w5 && !use_strip) || h100_tf32)) {
             const kernels::ScorerAddNormH100Views anv{
                 ws.desc_out,
                 ws.d_cand_w0,
                 nullptr,
                 sc ? kN : ws.score_n0,
-                snb,
+                h100_tf32 ? kN : snb,
                 ws.score_n0_rstd,
                 eff_cap,
                 W,
@@ -816,11 +862,12 @@ void V71PolicyTrainer::forward(
             rms_impl(true, eff_cap, ws.desc_out, -1, sc ? kN : ws.score_n0, ws.score_n0_rstd, snb);
         }
         lin_pre_bf(eff_cap, W, W, sc ? kN : ws.score_n0, snb, ids.score1_w, -1, ws.score_h1_pre);
-        kernels::launch_v71_gelu_erff_fwd(
-            {eff_cap, W, true},
-            {ws.score_h1_pre, pw(ids.score1_b), ws.score_h1, ws.score_h1_pre, kN, kN},
-            stream
-        );
+        const kernels::GeluErffViews
+            sc_gv{ws.score_h1_pre, pw(ids.score1_b), ws.score_h1, ws.score_h1_pre, kN, kN};
+        if (!h100_tf32 ||
+            !kernels::try_launch_v71_gelu_erff_fwd_f32_h100({eff_cap, W, true}, sc_gv, stream)) {
+            kernels::launch_v71_gelu_erff_fwd({eff_cap, W, true}, sc_gv, stream);
+        }
         kernels::launch_v71_scorer_dot_softcap_fwd(
             {in.total_cands, eff_cap, W, cfg.logit_softcap, cfg.rms_eps},
             {ws.score_h1, pw(ids.score3_w), ws.score_h1_rstd, ws.z_raw, ws.logits},
@@ -878,11 +925,12 @@ void V71PolicyTrainer::forward(
             );
         }
         hd_lin(crit_B, W, W, ws.critic_h0, ids.simba_w1, -1, ws.critic_h1_pre);
-        kernels::launch_v71_gelu_erff_fwd(
-            {crit_B, W, false},
-            {ws.critic_h1_pre, nullptr, ws.critic_h1, nullptr, nullptr, nullptr},
-            stream
-        );
+        const kernels::GeluErffViews
+            crit_gv{ws.critic_h1_pre, nullptr, ws.critic_h1, nullptr, nullptr, nullptr};
+        if (!h100_tf32 ||
+            !kernels::try_launch_v71_gelu_erff_fwd_f32_h100({crit_B, W, false}, crit_gv, stream)) {
+            kernels::launch_v71_gelu_erff_fwd({crit_B, W, false}, crit_gv, stream);
+        }
         hd_lin(crit_B, W, W, ws.critic_h1, ids.simba_w2, -1, ws.critic_res);
         const kernels::SimBaV2V71FwdViews sbv{
             ws.critic_h0,

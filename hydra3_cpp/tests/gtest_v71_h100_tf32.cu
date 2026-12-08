@@ -1,0 +1,376 @@
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "gtest_v71_h100_common.cuh"
+#include "hydra3/arena.hpp"
+#include "hydra3/v71/arch/h100_tf32.cuh"
+#include "hydra3/v71/kernels.cuh"
+
+namespace {
+
+namespace vk = hydra3::v71::kernels;
+using namespace hydra3::v71::test_h100;
+
+TEST(V71H100Tf32, AttnG1FwdBwdParity) {
+    for (const int b : {1, 8}) {
+        constexpr int kS = 39;
+        constexpr int kH = 8;
+        constexpr int kD = 64;
+        constexpr int kW = kH * kD;
+        const int rows = b * kS;
+        const Sz n_qk = static_cast<Sz>(rows) * static_cast<Sz>(kW);
+        const Sz n_qgkv = 4U * n_qk;
+        const Sz n_lse = static_cast<Sz>(b) * static_cast<Sz>(kH) * static_cast<Sz>(kS);
+        const Sz n_hs = static_cast<Sz>(kH) * 4U;
+
+        DevBuf<float> d_qn(n_qk), d_kn(n_qk), d_qgkv(n_qgkv), d_dout(n_qk);
+        DevBuf<float> d_og_ref(n_qk), d_raw_ref(n_qk), d_lse_ref(n_lse), d_hs_ref(n_hs);
+        DevBuf<float> d_og_h(n_qk), d_raw_h(n_qk), d_lse_h(n_lse), d_hs_h(n_hs);
+        DevBuf<float> d_dq_ref(n_qk), d_dk_ref(n_qk), d_dqgkv_ref(n_qgkv);
+        DevBuf<float> d_dq_h(n_qk), d_dk_h(n_qk), d_dqgkv_h(n_qgkv);
+
+        d_qn.upload(rand_f32(n_qk, 2101U + static_cast<std::uint32_t>(b), -1.0F, 1.0F));
+        d_kn.upload(rand_f32(n_qk, 2102U + static_cast<std::uint32_t>(b), -1.0F, 1.0F));
+        d_qgkv.upload(rand_f32(n_qgkv, 2103U + static_cast<std::uint32_t>(b), -1.2F, 1.2F));
+        d_dout.upload(rand_f32(n_qk, 2104U + static_cast<std::uint32_t>(b), -0.5F, 0.5F));
+        d_hs_ref.zero();
+        d_hs_h.zero();
+        d_dqgkv_ref.zero();
+        d_dqgkv_h.zero();
+
+        const vk::AttnG1Config fcfg{b, kS, kH, kD, true};
+        const vk::AttnG1FwdViews fv_ref{
+            d_qn.ptr,
+            d_kn.ptr,
+            d_qgkv.ptr,
+            d_og_ref.ptr,
+            d_lse_ref.ptr,
+            d_raw_ref.ptr,
+            d_hs_ref.ptr
+        };
+        const vk::AttnG1FwdViews
+            fv_h{d_qn.ptr, d_kn.ptr, d_qgkv.ptr, d_og_h.ptr, d_lse_h.ptr, d_raw_h.ptr, d_hs_h.ptr};
+        vk::launch_v71_attn_g1_fwd(fcfg, fv_ref, nullptr);
+        ASSERT_TRUE(vk::try_launch_v71_attn_g1_fwd_tf32_h100(fcfg, fv_h, nullptr));
+
+        const vk::AttnG1Config bcfg{b, kS, kH, kD, false};
+        const vk::AttnG1BwdViews bv_ref{
+            d_qn.ptr,
+            d_kn.ptr,
+            d_qgkv.ptr,
+            d_raw_ref.ptr,
+            d_lse_ref.ptr,
+            d_dout.ptr,
+            d_dq_ref.ptr,
+            d_dk_ref.ptr,
+            d_dqgkv_ref.ptr
+        };
+        const vk::AttnG1BwdViews bv_h{
+            d_qn.ptr,
+            d_kn.ptr,
+            d_qgkv.ptr,
+            d_raw_h.ptr,
+            d_lse_h.ptr,
+            d_dout.ptr,
+            d_dq_h.ptr,
+            d_dk_h.ptr,
+            d_dqgkv_h.ptr
+        };
+        vk::launch_v71_attn_g1_bwd(bcfg, bv_ref, nullptr);
+        ASSERT_TRUE(vk::try_launch_v71_attn_g1_bwd_tf32_h100(bcfg, bv_h, nullptr));
+        hydra3::cuda_check(cudaDeviceSynchronize(), "tf32 attn parity sync");
+
+        EXPECT_LE(max_abs_diff(d_og_ref.download(), d_og_h.download()), 3e-3F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_raw_ref.download(), d_raw_h.download()), 3e-3F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_lse_ref.download(), d_lse_h.download()), 3e-3F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_hs_ref.download(), d_hs_h.download()), 1e-2F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_dq_ref.download(), d_dq_h.download()), 5e-3F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_dk_ref.download(), d_dk_h.download()), 5e-3F) << "b=" << b;
+        EXPECT_LE(max_abs_diff(d_dqgkv_ref.download(), d_dqgkv_h.download()), 5e-3F) << "b=" << b;
+    }
+}
+
+TEST(V71H100Tf32, NormGeluQkRmsNormParity) {
+    constexpr int kRows = 156;
+    constexpr int kH = 8;
+    constexpr int kD = 64;
+    constexpr int kW = kH * kD;
+    constexpr int kF = 1408;
+    const Sz nw = static_cast<Sz>(kRows) * static_cast<Sz>(kW);
+    const Sz nf = static_cast<Sz>(kRows) * static_cast<Sz>(kF);
+    const Sz n_qgkv = 4U * nw;
+    const Sz n_rs = static_cast<Sz>(kRows) * static_cast<Sz>(kH);
+
+    // 1. RMSNorm forward (with and without gamma)
+    {
+        DevBuf<float> d_x(nw), d_g(kW);
+        DevBuf<float> d_y_ref(nw), d_r_ref(kRows), d_y_h(nw), d_r_h(kRows);
+        d_x.upload(rand_f32(nw, 2201U, -2.0F, 2.0F));
+        d_g.upload(rand_f32(kW, 2202U, 0.5F, 1.5F));
+        const vk::RmsNormConfig rc{kRows, kW, 1e-6F, false};
+        for (const bool use_g : {true, false}) {
+            const float* g = use_g ? d_g.ptr : nullptr;
+            vk::launch_v71_rmsnorm_fwd(rc, {d_x.ptr, g, d_y_ref.ptr, d_r_ref.ptr}, nullptr);
+            ASSERT_TRUE(
+                vk::try_launch_v71_rmsnorm_fwd_f32_h100(
+                    rc,
+                    {d_x.ptr, g, d_y_h.ptr, d_r_h.ptr},
+                    nullptr
+                )
+            );
+            hydra3::cuda_check(cudaDeviceSynchronize(), "f32 rmsnorm fwd sync");
+            EXPECT_LE(max_abs_diff(d_y_ref.download(), d_y_h.download()), 1e-5F);
+            EXPECT_LE(max_abs_diff(d_r_ref.download(), d_r_h.download()), 1e-5F);
+        }
+    }
+
+    // 2. GELU forward (with bias+pre_out and without)
+    {
+        DevBuf<float> d_x(nf), d_b(kF);
+        DevBuf<float> d_y_ref(nf), d_p_ref(nf), d_y_h(nf), d_p_h(nf);
+        d_x.upload(rand_f32(nf, 2203U, -4.0F, 4.0F));
+        d_b.upload(rand_f32(kF, 2204U, -0.5F, 0.5F));
+        for (const bool with_bp : {true, false}) {
+            const vk::GeluErffConfig gc{kRows, kF, with_bp};
+            const float* b = with_bp ? d_b.ptr : nullptr;
+            vk::launch_v71_gelu_erff_fwd(
+                gc,
+                {d_x.ptr, b, d_y_ref.ptr, with_bp ? d_p_ref.ptr : nullptr, nullptr, nullptr},
+                nullptr
+            );
+            ASSERT_TRUE(
+                vk::try_launch_v71_gelu_erff_fwd_f32_h100(
+                    gc,
+                    {d_x.ptr, b, d_y_h.ptr, with_bp ? d_p_h.ptr : nullptr, nullptr, nullptr},
+                    nullptr
+                )
+            );
+            hydra3::cuda_check(cudaDeviceSynchronize(), "f32 gelu fwd sync");
+            EXPECT_LE(max_abs_diff(d_y_ref.download(), d_y_h.download()), 1e-5F);
+            if (with_bp) {
+                EXPECT_LE(max_abs_diff(d_p_ref.download(), d_p_h.download()), 1e-6F);
+            }
+        }
+    }
+
+    // 3. QK-RMSNorm forward + backward
+    {
+        DevBuf<float> d_qgkv(n_qgkv), d_qg(kW), d_kg(kW), d_dqn(nw), d_dkn(nw);
+        DevBuf<float> d_qn_ref(nw), d_kn_ref(nw), d_qrs_ref(n_rs), d_krs_ref(n_rs);
+        DevBuf<float> d_qn_h(nw), d_kn_h(nw), d_qrs_h(n_rs), d_krs_h(n_rs);
+        DevBuf<float> d_dqgkv_ref(n_qgkv), d_dqg_ref(kW), d_dkg_ref(kW);
+        DevBuf<float> d_dqgkv_h(n_qgkv), d_dqg_h(kW), d_dkg_h(kW);
+
+        d_qgkv.upload(rand_f32(n_qgkv, 2205U, -1.5F, 1.5F));
+        d_qg.upload(rand_f32(kW, 2206U, 0.5F, 1.5F));
+        d_kg.upload(rand_f32(kW, 2207U, 0.5F, 1.5F));
+        d_dqn.upload(rand_f32(nw, 2208U, -0.5F, 0.5F));
+        d_dkn.upload(rand_f32(nw, 2209U, -0.5F, 0.5F));
+        d_dqgkv_ref.zero();
+        d_dqgkv_h.zero();
+        d_dqg_ref.zero();
+        d_dkg_ref.zero();
+        d_dqg_h.zero();
+        d_dkg_h.zero();
+
+        const vk::QkRmsNormConfig qkc{kRows, kH, kD, 4 * kW, 1e-6F};
+        vk::launch_v71_qk_rmsnorm_fwd(
+            qkc,
+            {d_qgkv.ptr,
+             d_qg.ptr,
+             d_kg.ptr,
+             d_qn_ref.ptr,
+             d_kn_ref.ptr,
+             d_qrs_ref.ptr,
+             d_krs_ref.ptr},
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_qk_rmsnorm_fwd_f32_h100(
+                qkc,
+                {d_qgkv.ptr, d_qg.ptr, d_kg.ptr, d_qn_h.ptr, d_kn_h.ptr, d_qrs_h.ptr, d_krs_h.ptr},
+                nullptr
+            )
+        );
+        vk::launch_v71_qk_rmsnorm_bwd(
+            qkc,
+            {d_qgkv.ptr,
+             d_qg.ptr,
+             d_kg.ptr,
+             d_qrs_ref.ptr,
+             d_krs_ref.ptr,
+             d_dqn.ptr,
+             d_dkn.ptr,
+             d_dqgkv_ref.ptr,
+             d_dqg_ref.ptr,
+             d_dkg_ref.ptr},
+            nullptr
+        );
+        ASSERT_TRUE(
+            vk::try_launch_v71_qk_rmsnorm_bwd_f32_h100(
+                qkc,
+                {d_qgkv.ptr,
+                 d_qg.ptr,
+                 d_kg.ptr,
+                 d_qrs_h.ptr,
+                 d_krs_h.ptr,
+                 d_dqn.ptr,
+                 d_dkn.ptr,
+                 d_dqgkv_h.ptr,
+                 d_dqg_h.ptr,
+                 d_dkg_h.ptr},
+                nullptr
+            )
+        );
+        hydra3::cuda_check(cudaDeviceSynchronize(), "f32 qk rmsnorm sync");
+
+        EXPECT_LE(max_abs_diff(d_qn_ref.download(), d_qn_h.download()), 1e-5F);
+        EXPECT_LE(max_abs_diff(d_kn_ref.download(), d_kn_h.download()), 1e-5F);
+        EXPECT_LE(max_abs_diff(d_qrs_ref.download(), d_qrs_h.download()), 1e-5F);
+        EXPECT_LE(max_abs_diff(d_krs_ref.download(), d_krs_h.download()), 1e-5F);
+        EXPECT_LE(max_abs_diff(d_dqgkv_ref.download(), d_dqgkv_h.download()), 2e-5F);
+        EXPECT_LE(max_abs_diff(d_dqg_ref.download(), d_dqg_h.download()), 5e-4F);
+        EXPECT_LE(max_abs_diff(d_dkg_ref.download(), d_dkg_h.download()), 5e-4F);
+    }
+}
+
+TEST(V71H100Tf32, AttnResFwdPullPostNormAndDqParity) {
+    constexpr int kRows = 195;
+    constexpr int kW = 512;
+    constexpr int kQ = 17;
+    const Sz rw = static_cast<Sz>(kRows) * static_cast<Sz>(kW);
+    const Sz q_rw = static_cast<Sz>(kQ) * rw;
+    const Sz q_w = static_cast<Sz>(kQ) * static_cast<Sz>(kW);
+    const Sz a_sz = static_cast<Sz>(kQ) * static_cast<Sz>(kRows) * static_cast<Sz>(kQ);
+    const Sz mda_sz = static_cast<Sz>(kQ) * static_cast<Sz>(kRows);
+
+    DevBuf<float> d_vbank(q_rw), d_queries(q_w), d_gamma(kW), d_dy_bank(q_rw), d_mda(mda_sz);
+    DevBuf<float> d_alpha_ref(a_sz), d_rstd_ref(a_sz), d_alpha_h(a_sz);
+    DevBuf<float> d_xin_ref(rw), d_ln_ref(rw), d_lnr_ref(kRows);
+    DevBuf<float> d_xin_h(rw), d_ln_h(rw), d_lnr_h(kRows);
+
+    d_vbank.upload(rand_f32(q_rw, 2301U, -1.5F, 1.5F));
+    d_queries.upload(rand_f32(q_w, 2302U, -0.4F, 0.4F));
+    d_gamma.upload(rand_f32(kW, 2303U, 0.5F, 1.5F));
+    d_dy_bank.upload(rand_f32(q_rw, 2304U, -0.5F, 0.5F));
+    d_mda.upload(rand_f32(mda_sz, 2305U, -0.3F, 0.3F));
+    d_alpha_ref.zero();
+    d_rstd_ref.zero();
+    d_alpha_h.zero();
+
+    for (int qi = 0; qi < kQ; ++qi) {
+        const vk::SublayerAttnResConfig ac{kRows, kW, qi + 1, kQ, 1e-6F};
+        const Sz a_off = static_cast<Sz>(qi) * static_cast<Sz>(kRows) * static_cast<Sz>(kQ);
+        const float* q_ptr = d_queries.ptr + static_cast<Sz>(qi) * static_cast<Sz>(kW);
+        vk::launch_v71_sublayer_attnres_fwd(
+            ac,
+            {d_vbank.ptr, q_ptr, d_xin_ref.ptr, d_alpha_ref.ptr + a_off, d_rstd_ref.ptr + a_off},
+            nullptr
+        );
+        vk::launch_v71_rmsnorm_fwd(
+            {kRows, kW, 1e-6F, false},
+            {d_xin_ref.ptr, d_gamma.ptr, d_ln_ref.ptr, d_lnr_ref.ptr},
+            nullptr
+        );
+        const vk::AttnResRmsNormF32H100Views hv{
+            d_vbank.ptr,
+            q_ptr,
+            d_gamma.ptr,
+            d_xin_h.ptr,
+            d_ln_h.ptr,
+            d_lnr_h.ptr,
+            d_alpha_h.ptr + a_off,
+            nullptr,
+            true
+        };
+        ASSERT_TRUE(vk::try_launch_v71_attnres_rmsnorm_fwd_f32_h100(ac, hv, nullptr));
+        hydra3::cuda_check(cudaDeviceSynchronize(), "f32 attnres fwd sync");
+        EXPECT_LE(max_abs_diff(d_xin_ref.download(), d_xin_h.download()), 1e-4F) << "qi=" << qi;
+        EXPECT_LE(max_abs_diff(d_ln_ref.download(), d_ln_h.download()), 1e-4F) << "qi=" << qi;
+        EXPECT_LE(max_abs_diff(d_lnr_ref.download(), d_lnr_h.download()), 1e-5F) << "qi=" << qi;
+    }
+
+    DevBuf<float> d_xpost(rw), d_gpost(kW), d_rpost(kRows), d_dv_ref(q_rw);
+    DevBuf<float> d_dx_ref(rw), d_dg_ref(kW), d_dq_ref(q_w);
+    DevBuf<float> d_dx_h(rw), d_dg_h(kW), d_dq_h(q_w), d_coeff(static_cast<Sz>(kQ) * kRows);
+    d_xpost.upload(rand_f32(rw, 2306U, -1.5F, 1.5F));
+    d_gpost.upload(rand_f32(kW, 2307U, 0.5F, 1.5F));
+    vk::launch_v71_rmsnorm_fwd(
+        {kRows, kW, 1e-6F, false},
+        {d_xpost.ptr, d_gpost.ptr, d_ln_ref.ptr, d_rpost.ptr},
+        nullptr
+    );
+
+    for (const int src_k : {0, 5, 16}) {
+        d_dg_ref.zero();
+        d_dg_h.zero();
+        d_dq_ref.zero();
+        d_dq_h.zero();
+        d_dv_ref.zero();
+
+        const vk::SublayerAttnResConfig ac{kRows, kW, kQ, kQ, 1e-6F};
+        vk::SublayerAttnResBwdViews rv{
+            d_vbank.ptr,
+            d_queries.ptr,
+            d_dy_bank.ptr,
+            d_alpha_ref.ptr,
+            d_rstd_ref.ptr,
+            d_dv_ref.ptr,
+            d_dq_ref.ptr
+        };
+        rv.src_index = src_k;
+        rv.max_sources = kQ;
+        rv.mean_da_bank = d_mda.ptr;
+        vk::launch_v71_sublayer_attnres_pull_bwd(ac, rv, nullptr);
+        vk::launch_v71_rmsnorm_bwd(
+            {kRows, kW, 1e-6F, false},
+            {d_xpost.ptr,
+             d_gpost.ptr,
+             d_rpost.ptr,
+             d_dv_ref.ptr + static_cast<Sz>(src_k) * rw,
+             d_dx_ref.ptr,
+             d_dg_ref.ptr,
+             nullptr},
+            nullptr
+        );
+
+        const int q0 = (src_k > 0) ? src_k : 1;
+        const int ndq = kQ - q0;
+        const vk::AttnResPullPostNormF32H100Views pv{
+            d_vbank.ptr,
+            d_queries.ptr,
+            d_dy_bank.ptr,
+            d_alpha_h.ptr,
+            d_mda.ptr,
+            d_xpost.ptr,
+            d_gpost.ptr,
+            d_rpost.ptr,
+            d_dx_h.ptr,
+            d_dg_h.ptr,
+            d_coeff.ptr,
+            src_k,
+            true
+        };
+        ASSERT_TRUE(vk::try_launch_v71_attnres_pull_postnorm_bwd_f32_h100(ac, pv, kQ, nullptr));
+        const vk::AttnResDqF32H100Views dqv{
+            d_coeff.ptr,
+            d_vbank.ptr + static_cast<Sz>(src_k) * rw,
+            d_dq_h.ptr + static_cast<Sz>(q0) * static_cast<Sz>(kW),
+            ndq
+        };
+        ASSERT_TRUE(vk::try_launch_v71_attnres_dq_f32_h100(ac, dqv, nullptr));
+        hydra3::cuda_check(cudaDeviceSynchronize(), "f32 attnres bwd sync");
+
+        EXPECT_LE(max_abs_diff(d_dx_ref.download(), d_dx_h.download()), 3e-4F) << "src_k=" << src_k;
+        EXPECT_LE(max_abs_diff(d_dg_ref.download(), d_dg_h.download()), 1e-3F) << "src_k=" << src_k;
+        EXPECT_LE(max_abs_diff(d_dq_ref.download(), d_dq_h.download()), 1e-3F) << "src_k=" << src_k;
+    }
+}
+
+}  // namespace

@@ -9,6 +9,7 @@
 #include "hydra3/device_profile.hpp"
 #include "hydra3/v71/arch/g4_opt.cuh"
 #include "hydra3/v71/arch/h100_opt.cuh"
+#include "hydra3/v71/arch/h100_tf32.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/trainer.hpp"
 
@@ -25,6 +26,7 @@ constexpr std::nullptr_t kN = nullptr;
 struct BwdCtx {
     detail::V71EncBwdW3Ctx b;
     bool g4_bf16 = false;
+    bool h100_tf32 = false;
     PM head_prec = PM::Fp32;
 
     [[nodiscard]] const V71PolicyParams& p() const noexcept {
@@ -126,6 +128,15 @@ struct BwdCtx {
         const k::RmsNormConfig rc{r, p().config().width, p().config().rms_eps, false};
         if (dxx == kN && g4_bf16) {
             k::launch_v71_rmsnorm_bwd_bf16_g4(rc, {x, gw, rs, dy, o, b.ws->bf16_a, dg, kN}, s());
+        } else if (
+            h100_tf32 &&
+            k::try_launch_v71_rmsnorm_bwd_bf16_h100(
+                rc,
+                {x, gw, rs, dy, o, kN, dg, dxx, kN, kN},
+                s()
+            )
+        ) {
+            return;
         } else {
             k::launch_v71_rmsnorm_bwd(rc, {x, gw, rs, dy, o, dg, dxx}, s());
         }
@@ -136,6 +147,11 @@ struct BwdCtx {
         if (f && g4_bf16) {
             const k::GeluBf16G4Views gv{x, kN, o, b.ws->bf16_a, kN, dy, db};
             k::launch_v71_gelu_erff_bwd_bf16_g4({r, c, false}, gv, s());
+        } else if (h100_tf32) {
+            const k::GeluBf16G4Views gv{x, kN, o, kN, kN, dy, db};
+            if (!k::try_launch_v71_gelu_erff_bwd_bf16_h100({r, c, false}, gv, s())) {
+                k::launch_v71_gelu_erff_bwd({r, c, false}, {x, kN, o, kN, dy, db}, s());
+            }
         } else {
             k::launch_v71_gelu_erff_bwd({r, c, false}, {x, kN, o, kN, dy, db}, s());
         }
@@ -479,7 +495,51 @@ void backward_encoder_range_generic(
             cfg.sublayer_count()
         );
     }
-    auto pull = [&](int src_k) {
+    const bool h100_tf32_ar = c.h100_tf32 && (W <= 512) && ((W & 3) == 0) && (Q_ar <= 17);
+    auto pull_postnorm = [&](int src_k,
+                             const float* x_post,
+                             int g_id,
+                             const float* rstd_post,
+                             float* dx_out) {
+        if (h100_tf32_ar) {
+            const int q0 = (src_k > 0) ? src_k : 1;
+            const int ndq = Q_ar - q0;
+            const k::SublayerAttnResConfig ar_cfg{BT, W, Q_ar, Q_ar, cfg.rms_eps};
+            const k::AttnResPullPostNormF32H100Views pv{
+                ws.v_bank,
+                c.w(ids.attnres_q),
+                ws.dy_sub_bank,
+                ws.alpha_bank,
+                ws.mean_da_bank,
+                x_post,
+                (g_id >= 0) ? c.w(g_id) : kN,
+                rstd_post,
+                dx_out,
+                (g_id >= 0) ? c.g(g_id) : kN,
+                (ndq > 0) ? ws.dv_bank : kN,
+                src_k,
+                true
+            };
+            if (!k::try_launch_v71_attnres_pull_postnorm_bwd_f32_h100(ar_cfg, pv, Q_ar, c.s())) {
+                throw std::runtime_error(
+                    "V71PolicyTrainer::backward h100_tf32 attnres_pull_postnorm_bwd failed"
+                );
+            }
+            if (ndq > 0) {
+                const k::AttnResDqF32H100Views dqv{
+                    ws.dv_bank,
+                    ws.v_bank + static_cast<std::size_t>(src_k) * bt_w,
+                    c.g(ids.attnres_q) + static_cast<std::size_t>(q0) * static_cast<std::size_t>(W),
+                    ndq
+                };
+                if (!k::try_launch_v71_attnres_dq_f32_h100(ar_cfg, dqv, c.s())) {
+                    throw std::runtime_error(
+                        "V71PolicyTrainer::backward h100_tf32 attnres_dq_f32 failed"
+                    );
+                }
+            }
+            return;
+        }
         const float* aq = c.w(ids.attnres_q);
         float* daq = c.g(ids.attnres_q);
         k::SublayerAttnResBwdViews
@@ -488,6 +548,7 @@ void backward_encoder_range_generic(
         pv.max_sources = Q_ar;
         pv.mean_da_bank = ws.mean_da_bank;
         k::launch_v71_sublayer_attnres_pull_bwd({BT, W, Q_ar, Q_ar, cfg.rms_eps}, pv, c.s());
+        c.rms(BT, x_post, g_id, rstd_post, dv_at(src_k), dx_out);
     };
     const int l_hi =
         (range.block_hi < 0 || range.block_hi >= cfg.depth) ? (cfg.depth - 1) : range.block_hi;
@@ -498,34 +559,42 @@ void backward_encoder_range_generic(
         const auto& ba = ws.blocks[lu];
         const int s_ff = 2 * l + 1, s_attn = 2 * l;
 
-        pull(s_ff + 1);
-        c.rms(BT, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, dv_at(s_ff + 1), ws.dx_tmp0);
+        pull_postnorm(s_ff + 1, ba.ff_out_pre, b_ids.post_ff_norm, ba.ff_post_rstd, ws.dx_tmp0);
         c.lin_bwd(BT, W, F, ws.dx_tmp0, ba.ff_act, b_ids.ff2_w, ws.dff_tmp, c.g4_bf16);
         c.gelu(BT, F, ba.ff_pre, ws.dff_tmp, ws.dff_tmp, b_ids.ff0_b, true);
         c.lin_bwd(BT, F, W, ws.dff_tmp, ba.ln_ff, b_ids.ff0_w, ws.dx_tmp0, c.g4_bf16);
         rms_sub(ba.x_ff_in, b_ids.norm_ff, ba.ln_ff_rstd, ws.dx_tmp0, s_ff);
 
-        pull(s_attn + 1);
-        const float* dv_a = dv_at(s_attn + 1);
-        c.rms(BT, ba.attn_out_pre, b_ids.post_attn_norm, ba.attn_post_rstd, dv_a, ws.dx_tmp0);
+        pull_postnorm(
+            s_attn + 1,
+            ba.attn_out_pre,
+            b_ids.post_attn_norm,
+            ba.attn_post_rstd,
+            ws.dx_tmp0
+        );
         c.lin_bwd(BT, W, W, ws.dx_tmp0, ba.attn_gated, b_ids.attn_out_w, ws.dx_tmp1, c.g4_bf16);
         const k::AttnG1Config acfg{B, kTokenCount, H, HD, false};
         if (c.g4_bf16) {
             k::launch_v71_attn_g1_bwd_tc_g4(acfg, mk_av<k::AttnG1TcG4BwdViews>(ba, ws), c.s());
         } else {
-            k::launch_v71_attn_g1_bwd(acfg, mk_av<k::AttnG1BwdViews>(ba, ws), c.s());
+            const auto av = mk_av<k::AttnG1BwdViews>(ba, ws);
+            if (!c.h100_tf32 || !k::try_launch_v71_attn_g1_bwd_tf32_h100(acfg, av, c.s())) {
+                k::launch_v71_attn_g1_bwd(acfg, av, c.s());
+            }
         }
         const float *qn = c.w(b_ids.q_norm), *kn = c.w(b_ids.k_norm);
         float *dqn = c.g(b_ids.q_norm), *dkn = c.g(b_ids.k_norm);
         const k::QkRmsNormBwdViews
             qkv{ba.qgkv, qn, kn, ba.q_rstd, ba.k_rstd, ws.dq_norm, ws.dk_norm, ws.dqgkv, dqn, dkn};
-        k::launch_v71_qk_rmsnorm_bwd({BT, H, HD, 4 * W, cfg.rms_eps}, qkv, c.s());
+        const k::QkRmsNormConfig qk_cfg{BT, H, HD, 4 * W, cfg.rms_eps};
+        if (!c.h100_tf32 || !k::try_launch_v71_qk_rmsnorm_bwd_f32_h100(qk_cfg, qkv, c.s())) {
+            k::launch_v71_qk_rmsnorm_bwd(qk_cfg, qkv, c.s());
+        }
         c.lin_bwd(BT, 4 * W, W, ws.dqgkv, ba.ln_attn, b_ids.qgkv_w, ws.dx_tmp0, false);
         rms_sub(ba.x_attn_in, b_ids.norm_attn, ba.ln_attn_rstd, ws.dx_tmp0, s_attn);
     }
     if (range.run_stem) {
-        pull(0);
-        c.rms(BT, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dv_bank, ws.dx_tmp0);
+        pull_postnorm(0, ws.stem_pre_norm, ids.stem_norm, ws.stem_rstd, ws.dx_tmp0);
         detail::v71_roles_bwd_accum(ws.dx_tmp0, c.g(ids.roles), B, kTokenCount, W, c.s());
         c.bias(ws.dx_tmp0, ids.feat_b, BT, W);
         c.dw(pr, BT, W, cfg.token_width, ws.dx_tmp0, in.tokens_f32, ids.feat_w, c.g4_bf16);
@@ -598,11 +667,13 @@ bool V71PolicyTrainer::backward_heads(
         );
     }
 
-    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const bool h100_tf32 = is_h100 && (params.precision() == PrecisionMode::Tf32);
+    const PrecisionMode head_prec =
+        (g4_bf16 || h100_tf32) ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     auto* acb = aux_cublas_.get();
     const detail::V71EncBwdW3Ctx
         w3{&cublas_, acb, &params, &ws, &optim, stream, aux_stream_, ev_dy_ready_, ev_dw_free_};
-    const BwdCtx ctx{w3, g4_bf16, head_prec};
+    const BwdCtx ctx{w3, g4_bf16, h100_tf32, head_prec};
     bool has_enc_grad = false;
 
     if (run_scorer) {
@@ -641,9 +712,11 @@ void V71PolicyTrainer::backward_encoder_range(
         throw std::invalid_argument("V71PolicyTrainer::backward precision mismatch");
     }
     const V71ModelConfig& cfg = params.config();
-    const bool g4_bf16 =
-        (params.precision() == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
-    const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
+    const hydra3::DeviceProfile& dev_prof = hydra3::query_device_profile();
+    const bool g4_bf16 = (params.precision() == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool h100_tf32 = dev_prof.is_h100 && (params.precision() == PrecisionMode::Tf32);
+    const PrecisionMode head_prec =
+        (g4_bf16 || h100_tf32) ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     auto* acb = aux_cublas_.get();
     const detail::V71EncBwdW3Ctx
         w3{&cublas_, acb, &params, &ws, &optim, stream, aux_stream_, ev_dy_ready_, ev_dw_free_};
@@ -653,7 +726,7 @@ void V71PolicyTrainer::backward_encoder_range(
     if (g4_w3) {
         detail::v71_backward_encoder_w3_g4_range(w3, in, range);
     } else {
-        const BwdCtx ctx{w3, g4_bf16, head_prec};
+        const BwdCtx ctx{w3, g4_bf16, h100_tf32, head_prec};
         backward_encoder_range_generic(ctx, in, range);
     }
 }

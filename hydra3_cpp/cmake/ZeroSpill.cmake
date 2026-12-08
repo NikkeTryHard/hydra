@@ -404,6 +404,15 @@ add_test(NAME hydra3_v71_h100_zero_spill
         v71_scorer_dot_softcap_bwd_h100_kernel
         v71_stem_roles_rmsnorm_fwd_h100_kernel
         v71_scorer_add_rmsnorm_fwd_h100_kernel
+        v71_attn_g1_fwd_tf32_tc_h100_kernel
+        v71_attn_g1_bwd_tf32_tc_h100_kernel
+        v71_rmsnorm_fwd_f32_h100_kernel
+        v71_gelu_erff_fwd_f32_h100_kernel
+        v71_qk_rmsnorm_fwd_f32_h100_w512_hd64_kernel
+        v71_qk_rmsnorm_bwd_f32_h100_w512_hd64_kernel
+        v71_attnres_rmsnorm_fwd_f32_h100_kernel
+        v71_attnres_pull_postnorm_bwd_f32_h100_kernel
+        v71_attnres_dq_f32_h100_kernel
         sm_90a:V71H100Ff0GeluEvt
         sm_90a:V71H100Ff2DgeluEvt
         sm_90a:v71_ff2_dbias_finalize_h100_kernel

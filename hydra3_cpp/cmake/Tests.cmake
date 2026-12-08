@@ -220,6 +220,7 @@ add_executable(hydra3_gtest_v71_h100
     tests/gtest_v71_h100_tail.cu
     tests/gtest_v71_h100_wave6.cu
     tests/gtest_v71_h100_evt.cu
+    tests/gtest_v71_h100_tf32.cu
 )
 target_link_libraries(hydra3_gtest_v71_h100 PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,hydra3_v71_cutlass_sm90a>
