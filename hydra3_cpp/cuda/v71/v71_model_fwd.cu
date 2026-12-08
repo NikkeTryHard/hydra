@@ -305,7 +305,9 @@ void V71PolicyRunner::forward(
     const V71ModelConfig& cfg = params.config();
     const V71ParamIds& ids = params.ids();
     const PrecisionMode prec = params.precision();
-    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && hydra3::query_device_profile().is_g4;
+    const auto& dev_prof = hydra3::query_device_profile();
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool is_h100 = dev_prof.is_h100;
     const PrecisionMode head_prec = g4_bf16 ? PrecisionMode::Tf32 : PrecisionMode::Fp32;
     const int B = in.batch, BT = B * kTokenCount, W = cfg.width, H = cfg.heads;
     const int HD = cfg.head_dim(), F = cfg.ff, Q_ar = cfg.attnres_queries();
@@ -432,8 +434,25 @@ void V71PolicyRunner::forward(
 
     // 1. Stem: linear + roles + stem RMSNorm -> v_bank[0] (or v_bank_bf16[0]).
     lin(prec, BT, W, cfg.token_width, in.tokens_f32, ids.feat_w, ids.feat_b, ws.sub_out);
-    detail::v71_add_roles_f32(ws.sub_out, pw(ids.roles), B, kTokenCount, W, stream);
-    post_norm(ws.sub_out, nullptr, ids.stem_norm, 0);
+    bool fused_stem = false;
+    if (is_h100 && g4_w3) {
+        const kernels::StemRolesNormH100Views sv{
+            ws.sub_out,
+            pw(ids.roles),
+            pw(ids.stem_norm),
+            ws.v_bank_bf16,
+            nullptr,
+            B,
+            kTokenCount,
+            W,
+            cfg.rms_eps
+        };
+        fused_stem = kernels::try_launch_v71_stem_roles_rmsnorm_fwd_h100(sv, stream);
+    }
+    if (!fused_stem) {
+        detail::v71_add_roles_f32(ws.sub_out, pw(ids.roles), B, kTokenCount, W, stream);
+        post_norm(ws.sub_out, nullptr, ids.stem_norm, 0);
+    }
 
     // 2. Depth blocks: Full 16-sublayer AttnRes + Peri-LN + Post-Norm G1 + QK-RMSNorm + erff FFN.
     const kernels::AttnG1Config acfg{B, kTokenCount, H, HD, false};
@@ -445,20 +464,36 @@ void V71PolicyRunner::forward(
         attnres_rms(s_attn, b_ids.norm_attn, ws.x_norm, false);
         if (g4_w4) {
             lin_pre_bf16_out(BT, 4 * W, W, ws.bf16_act_a, b_ids.qgkv_w, ws.qgkv_bf16);
-            const kernels::QkRmsNormBf16G4FwdViews qv{
+            const kernels::AttnG1FusedQkConfig
+                fq_cfg{B, kTokenCount, H, HD, 0.125F, cfg.rms_eps, false};
+            const kernels::AttnG1FusedQkFwdViews fq_v{
                 ws.qgkv_bf16,
                 pw(b_ids.q_norm),
                 pw(b_ids.k_norm),
-                ws.q_norm_bf16,
-                ws.k_norm_bf16
+                ws.bf16_act_a,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr
             };
-            kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
-            kernels::AttnG1TcG4FwdViews av{};
-            av.out_gated_bf16 = ws.bf16_act_a;
-            av.q_norm_bf16 = ws.q_norm_bf16;
-            av.k_norm_bf16 = ws.k_norm_bf16;
-            av.qgkv_bf16 = ws.qgkv_bf16;
-            kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            if (!is_h100 ||
+                !kernels::try_launch_v71_attn_g1_fused_qk_fwd_h100(fq_cfg, fq_v, stream)) {
+                const kernels::QkRmsNormBf16G4FwdViews qv{
+                    ws.qgkv_bf16,
+                    pw(b_ids.q_norm),
+                    pw(b_ids.k_norm),
+                    ws.q_norm_bf16,
+                    ws.k_norm_bf16
+                };
+                kernels::launch_v71_qk_rmsnorm_fwd_bf16_g4(qk_cfg, qv, stream);
+                kernels::AttnG1TcG4FwdViews av{};
+                av.out_gated_bf16 = ws.bf16_act_a;
+                av.q_norm_bf16 = ws.q_norm_bf16;
+                av.k_norm_bf16 = ws.k_norm_bf16;
+                av.qgkv_bf16 = ws.qgkv_bf16;
+                kernels::launch_v71_attn_g1_fwd_tc_g4(acfg, av, stream);
+            }
             lin_pre_bf16_out(BT, W, W, ws.bf16_act_a, b_ids.attn_out_w, ws.act_bf16_out);
             post_norm(nullptr, ws.act_bf16_out, b_ids.post_attn_norm, s_attn + 1);
         } else {
@@ -558,13 +593,30 @@ void V71PolicyRunner::forward(
         gelu(eff_cap, W, ws.edit_out, ids.edit0_b, ws.edit_h, true);
         lin_pre(eff_cap, W, W, ws.edit_h, ids.edit2_w, -1, ws.edit_out);
         lin(prec, eff_cap, W, 4 * W, ws.desc_in, ids.desc_w, ids.desc_b, ws.desc_out);
-        detail::v71_add_inplace_f32(
-            ws.desc_out,
-            ws.edit_out,
-            static_cast<std::size_t>(eff_cap) * w_sz,
-            stream
-        );
-        rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd, true);
+        bool fused_sc_n0 = false;
+        if (is_h100 && g4_bf16) {
+            const kernels::ScorerAddNormH100Views scv{
+                ws.desc_out,
+                ws.edit_out,
+                nullptr,
+                ws.score_n0,
+                ws.bf16_act_a,
+                ws.score_rstd,
+                eff_cap,
+                W,
+                cfg.rms_eps
+            };
+            fused_sc_n0 = kernels::try_launch_v71_scorer_add_rmsnorm_fwd_h100(scv, stream);
+        }
+        if (!fused_sc_n0) {
+            detail::v71_add_inplace_f32(
+                ws.desc_out,
+                ws.edit_out,
+                static_cast<std::size_t>(eff_cap) * w_sz,
+                stream
+            );
+            rms(eff_cap, ws.desc_out, -1, ws.score_n0, ws.score_rstd, true);
+        }
         lin_pre(eff_cap, W, W, ws.score_n0, ids.score1_w, -1, ws.edit_out);
         gelu(eff_cap, W, ws.edit_out, ids.score1_b, ws.score_h1);
         kernels::launch_v71_scorer_dot_softcap_fwd(
