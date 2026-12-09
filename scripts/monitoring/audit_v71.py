@@ -1331,9 +1331,17 @@ def evaluate_log(
             _extract_combat_deltas(prev_ev) if prev_ev is not None else (None, None, None)
         )
         if dwin is not None:
-            if dwin < -0.095 or (prev_dwin is not None and dwin < -0.055 and prev_dwin < -0.055):
+            # SOTA defensive Riichi play (e.g. Epsilon-Prism vs Mortal: dWin ~ -0.17,
+            # dHoujuu ~ -0.26, net +0.09, rank 2.45) legitimately trades marginal wins
+            # for much larger deal-in reductions. True turtle collapse is either
+            # catastrophic win loss (dWin < -0.22) or an uncompensated win drop where
+            # net combat (dWin - dHoujuu) turns negative or rank degrades past 2.52.
+            uncomp_red = net_comb is None or net_comb < -0.02 or (cand_rk is not None and cand_rk > 2.52)
+            uncomp_yel = net_comb is None or net_comb < 0.06 or (cand_rk is not None and cand_rk > 2.48)
+            two_step_dip = prev_dwin is not None and dwin < -0.055 and prev_dwin < -0.055
+            if dwin < -0.22 or ((dwin < -0.095 or two_step_dip) and uncomp_red):
                 red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f})")
-            elif dwin < -0.060 or (prev_dwin is not None and dwin < -0.035 and prev_dwin < -0.035):
+            elif dwin < -0.14 or ((dwin < -0.085 or two_step_dip) and uncomp_yel):
                 yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f})")
         if net_comb is not None:
             if net_comb < -0.095:
