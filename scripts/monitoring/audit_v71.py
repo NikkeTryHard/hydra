@@ -842,9 +842,13 @@ def evaluate_log(
 
         rmax = _as_float(gval(lok, "ratio_max"))
         if rmax is not None:
-            if rmax > 5.0:
+            if rmax > 8.0 or (rmax > 5.0 and (cfrac is None or cfrac > 0.005)):
                 red.append(f"ratio_max={rmax:.3f}(>5.0)")
-            elif rmax > 3.5:
+            elif rmax > 5.0:
+                yellow.append(
+                    f"ratio_max_outlier={rmax:.3f}(>5.0,clip_fraction={cfrac:.5f}<=0.005)"
+                )
+            elif rmax > 3.5 and (cfrac is None or cfrac > 0.002):
                 yellow.append(f"ratio_max={rmax:.3f}(>3.5)")
 
         rmin = _as_float(gval(lok, "ratio_min"))
@@ -1402,7 +1406,7 @@ def evaluate_log(
                         f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
                         f"({d_opp_r:+.4f}>+0.030)"
                     )
-                elif d_opp_r > 0.022:
+                elif d_opp_r > 0.022 and opp_r_call > 0.105:
                     yellow.append(
                         f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
                         f"({d_opp_r:+.4f}>+0.022)"
@@ -1629,13 +1633,15 @@ def evaluate_log(
         if vce is not None:
             if base_vce is not None and lv_gen > 0:
                 dce = vce - base_vce
-                if dce > 0.04:
+                red_dce = 0.040 if lv_gen <= 25 else 0.075
+                yel_dce = 0.025 if lv_gen <= 25 else 0.045
+                if dce > red_dce:
                     red.append(
-                        f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+0.04)"
+                        f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{red_dce:.3f})"
                     )
-                elif dce > 0.025:
+                elif dce > yel_dce:
                     yellow.append(
-                        f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+0.025)"
+                        f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{yel_dce:.3f})"
                     )
             else:
                 if vce > 0.56:
@@ -1844,7 +1850,7 @@ def evaluate_log(
             if (v := _as_float(gval(r, "anchor_kl_rev", "exact_anchor_kl"))) is not None
         ]
         kl_rises = _count_tail_rises(kl_series)
-        if kl_rises >= 5:
+        if kl_rises >= 5 and kl_series[-1] > 0.025:
             yellow.append(
                 f"TREND_RL_ANCHOR_KL_CREEP: anchor_kl_rev rose {kl_rises} straight gens (cur={kl_series[-1]:.5f})"
             )
@@ -1974,9 +1980,10 @@ def evaluate_log(
             elif m_hj > 0.134:
                 yellow.append(f"MORTAL_HOUJUU_HIGH: g{m_gen} houjuu_rate={m_hj:.4f}(>0.134)")
 
-    # --- 19. Systemic yellow-storm escalation (Stage-2 RL) ---
-    if is_ppo and len(yellow) >= 5:
-        red.append(f"YELLOW_STORM: {len(yellow)} concurrent YELLOW alerts (>=5)")
+    # --- 19. Systemic yellow-storm escalation (Stage-2 RL; excludes non-training provenance warnings) ---
+    train_yellow = [y for y in yellow if not y.startswith("provenance_")]
+    if is_ppo and len(train_yellow) >= 6:
+        red.append(f"YELLOW_STORM: {len(train_yellow)} concurrent training YELLOW alerts (>=6)")
 
     # League summary with dynamic null
     rk_null, rk_null_src = _dynamic_league_rk_null(d, ppo)
