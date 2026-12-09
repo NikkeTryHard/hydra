@@ -36,7 +36,8 @@ LAMBDA_P1="${LAMBDA_P1:-3.0}"
 LAMBDA_P2="${LAMBDA_P2:-8.0}"
 LAMBDA_P3="${LAMBDA_P3:-8.0}"
 LAMBDA_LG_P3="${LAMBDA_LG_P3:-8.0}"
-export TOTAL_GENS LAMBDA_P1 LAMBDA_P2 LAMBDA_P3 LAMBDA_LG_P3
+GRP_REFRESH_EVERY="${GRP_REFRESH_EVERY:-0}"
+export TOTAL_GENS LAMBDA_P1 LAMBDA_P2 LAMBDA_P3 LAMBDA_LG_P3 GRP_REFRESH_EVERY
 if [[ -z "${GENS:-}" ]]; then
     if [[ -f "${CKPT_DIR}/latest.safetensors" ]]; then
         DONE_GENS="$(python3 - "${CKPT_DIR}/latest.safetensors" <<'PY'
@@ -86,7 +87,7 @@ export HYDRA3_H100_FFN_EVT_RASTER="${HYDRA3_H100_FFN_EVT_RASTER:-1}"
 export HYDRA3_H100_SPLITK_WS_PENALTY_GBPS="${HYDRA3_H100_SPLITK_WS_PENALTY_GBPS:-0}"
 export HYDRA3_H100_CUBLAS_SM_TARGET="${HYDRA3_H100_CUBLAS_SM_TARGET:-0}"
 
-echo "=== STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} gens=${GENS}/${TOTAL_GENS} lambda=${LAMBDA_P1}->${LAMBDA_P2}->${LAMBDA_P3}/${LAMBDA_LG_P3} backend=${HYDRA3_DDP_BACKEND}) ==="
+echo "=== STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} gens=${GENS}/${TOTAL_GENS} lambda=${LAMBDA_P1}->${LAMBDA_P2}->${LAMBDA_P3}/${LAMBDA_LG_P3} grp_refresh=${GRP_REFRESH_EVERY} backend=${HYDRA3_DDP_BACKEND}) ==="
 nvidia-smi --query-gpu=index,name,memory.total,power.limit,clocks.max.sm,pcie.link.gen.current,pcie.link.width.current --format=csv
 
 # Ensure 2026 holdout exists in ${WORK}/data for periodic val_bc drift monitoring.
@@ -131,6 +132,7 @@ meta = {
     "lambda_p2": os.environ.get("LAMBDA_P2", "8.0"),
     "lambda_p3": os.environ.get("LAMBDA_P3", "8.0"),
     "lambda_lg_p3": os.environ.get("LAMBDA_LG_P3", "8.0"),
+    "grp_refresh_every": os.environ.get("GRP_REFRESH_EVERY", "0"),
     "gpus": gpus,
     "topo": topo,
     "slurm_out": f"{os.path.dirname(meta_path)}/slurm.{job_id}.stage2.out",
@@ -336,7 +338,7 @@ TELEM_PID=$!
     --crn-group 4 \
     --league-frac 0.75 \
     --league-sub-cohorts 4 \
-    --grp-refresh-every 10 \
+    --grp-refresh-every "${GRP_REFRESH_EVERY}" \
     --snapshot-every 10 \
     --save-every 5 \
     --eval-every 10 \
