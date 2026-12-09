@@ -1,0 +1,166 @@
+#pragma once
+
+#include <cuda_runtime_api.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "hydra3/v71/config.hpp"
+#include "hydra3/v71/model.hpp"
+#include "hydra3/v71/oorasu_pmcpa.hpp"
+#include "hydra3/v71/rl.hpp"
+#include "mahcu/search_primitives.hpp"
+#include "mahcu/state.hpp"
+#include "mahcu/tables.hpp"
+
+namespace hydra3::v71 {
+
+// Rung-1 Hydra-Search configuration (test-time compute on existing v7.1.1 checkpoints).
+// Disabled by default so all existing eval/serving paths remain bit-identical.
+struct V71Rung1SearchConfig {
+    bool enabled = false;
+    int num_worlds = 64;  // K paired CRN worlds (64 fast / 128 deep)
+    int max_candidates = 4;  // top-m actions expanded in 1-orbit rollout (<= 1 => Oorasu-only)
+    int max_orbit_plies = 6;  // safety cap on blind opponent steps (1 4-seat orbit + calls)
+    float voi_z_thresh = 1.2F;  // Tier-0 VoI early exit logit gap on non-tactical turns
+    float voi_tactical_z_thresh = 2.5F;  // early exit on >92% confident tactical/call turns
+    float tau_search = 12.0F;  // God-Equation variational temperature (Tenhou 10d pts)
+    float sparta_margin_pt = 1.5F;  // minimum paired CRN advantage (pt) to override prior top-1
+    float sparta_z = 1.5F;  // paired SE multiplier for SPARTA safety guard
+    float ppo_lambda = 8.5F;  // Tenhou 10d utility weight: [90, 45, 0, -15 * lambda]
+    float oorasu_tau = 2.0F;  // South-4 Oorasu pMCPA temperature for exact Ron/Tsumo win choices
+    float oorasu_sashikomi_tau = 20.0F;  // conservative South-4 discard Sashikomi temperature
+    bool enable_oorasu_sashikomi = true;
+    bool enable_1orbit_rollout = true;
+    bool include_safest_discard = true;  // include min deal-in discard in top-m under opp threat
+    bool prefer_bf16_vbank = true;  // RTX 5070 inference-only fused BF16 opt-in
+    PrecisionMode precision = PrecisionMode::Bf16Sr;
+    std::string grp_path;  // optional grp_v71.bin for calibrated GRP + residual priv_ema
+};
+
+struct V71Rung1SearchStats {
+    std::uint64_t total_turns = 0U;
+    std::uint64_t voi_early_exits = 0U;
+    std::uint64_t oorasu_win_turns = 0U;
+    std::uint64_t oorasu_sashikomi_turns = 0U;
+    std::uint64_t rollout_turns = 0U;
+    std::uint64_t sparta_overrides = 0U;
+    std::uint64_t sparta_vetoes = 0U;
+    double total_ms = 0.0;
+    double world_sample_ms = 0.0;
+    double dealin_ms = 0.0;
+    double rollout_ms = 0.0;
+};
+
+// Host buffers for K sampled hidden worlds satisfying exact 136-tile Mahjong conservation.
+struct V71BeliefSampleResult {
+    int num_worlds = 0;
+    std::vector<std::uint8_t> opp_hands_3x34;  // [K, 3, 34]
+    std::vector<std::uint8_t> opp_aka_3x3;  // [K, 3, 3]
+    std::vector<std::uint8_t> wall_bag_34;  // [K, 34]
+    std::vector<std::uint8_t> wall_aka_3;  // [K, 3]
+    std::vector<std::uint64_t> world_seeds;  // [K]
+    std::array<std::uint32_t, 3> tenpai_worlds{};
+};
+
+// Samples K tile-conserved hidden opponent hands + unseen wall bags conditioned on
+// v7.1.1 belief heads:
+//   - b1_logits_34x4 [34, 4]: class 0=wall, 1=shimo, 2=toimen, 3=kami (optional; nullptr => uniform)
+//   - b2a_logits_3 [3]:       tenpai logit per relative opp (optional; nullptr => riichi-only)
+//   - b2b_logits_3x34 [3,34]: conditional wait logit P(wait f | tenpai) (optional)
+// Uses constructive tenpai hand assembly (for Riichi / B2a-tenpai opponents) followed by
+// 6-iteration Bregman/Sinkhorn projection and exact capacity-preserving discrete sampling.
+void sample_v71_belief_worlds_host(
+    const mahcu::State& root,
+    int hero_seat,
+    const float* b1_logits_34x4,
+    const float* b2a_logits_3,
+    const float* b2b_logits_3x34,
+    int num_worlds,
+    std::uint64_t seed,
+    V71BeliefSampleResult& out
+);
+
+// Pure-host conservation verifier for world `world_idx` in `worlds`.
+// Asserts:
+//   - total tiles across hero + 3 opps + melds + uncalled rivers + omote dora + wall_bag == 136
+//   - exactly 4 copies of every face 0..33
+//   - exactly 1 copy of each red-5 {0m, 0p, 0s} and red-5 ownership implies face-5 count >= 1
+//   - every opponent r has concealed count == 13 - 3 * meld_counts[opp]
+//   - wall_bag sum == (next_deck_ix + 1) - n_visible_dora - total_kans
+[[nodiscard]] bool verify_v71_belief_world_conservation(
+    const mahcu::State& root,
+    int hero_seat,
+    const V71BeliefSampleResult& worlds,
+    int world_idx,
+    std::string* err_out = nullptr
+);
+
+// Maps a v7.1 fused-Riichi action ID (0..124) to its discarded tile37 (0..36), or 255 if non-discard.
+[[nodiscard]] std::uint8_t v71_action_to_discard_tile37(
+    int action_id,
+    const mahcu::State& root
+) noexcept;
+
+// Test-time Rung-1 Hydra-Search runner over existing v7.1.1 actor (+ optional priv_ema critic).
+class V71Rung1SearchRunner {
+public:
+    V71Rung1SearchRunner(
+        const mahcu::Tables& tables,
+        const V71PolicyParams& actor,
+        const V71PolicyParams* priv_critic,
+        V71Rung1SearchConfig cfg,
+        cudaStream_t stream = nullptr
+    );
+    ~V71Rung1SearchRunner();
+
+    V71Rung1SearchRunner(const V71Rung1SearchRunner&) = delete;
+    V71Rung1SearchRunner& operator=(const V71Rung1SearchRunner&) = delete;
+    V71Rung1SearchRunner(V71Rung1SearchRunner&&) = delete;
+    V71Rung1SearchRunner& operator=(V71Rung1SearchRunner&&) = delete;
+
+    // Selects a legal v7.1 fused-Riichi action (0..124) for `root.current_player`.
+    [[nodiscard]] int select_action(
+        const mahcu::State& root,
+        std::uint64_t turn_seed,
+        mahcu::DealInTable34* dealin_out = nullptr
+    );
+
+    [[nodiscard]] const V71Rung1SearchConfig& config() const noexcept {
+        return cfg_;
+    }
+
+    [[nodiscard]] const V71Rung1SearchStats& stats() const noexcept {
+        return stats_;
+    }
+
+    void reset_stats() noexcept {
+        stats_ = {};
+    }
+
+private:
+    struct Impl;
+    V71Rung1SearchConfig cfg_{};
+    V71Rung1SearchStats stats_{};
+    std::unique_ptr<Impl> impl_;
+};
+
+// Paired 4-seat duplicate evaluation: focal seat plays V71Rung1SearchRunner while the other
+// 3 seats play batched 0-ply `reference`. Uses identical duplicate wall seeds as evaluate_v71_paired_gpu.
+[[nodiscard]] V71EvalResult evaluate_v71_rung1_paired(
+    const mahcu::Tables& tables,
+    const V71PolicyParams& candidate,
+    const V71PolicyParams* cand_priv_critic,
+    const V71PolicyParams& reference,
+    const V71Rung1SearchConfig& search_cfg,
+    int blocks,
+    std::uint64_t seed,
+    int cohort_blocks = 16,
+    cudaStream_t stream = nullptr,
+    V71Rung1SearchStats* search_stats_out = nullptr
+);
+
+}  // namespace hydra3::v71

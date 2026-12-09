@@ -380,9 +380,14 @@ V71ForwardWorkspace::V71ForwardWorkspace(
     V71ModelConfig cfg_in,
     int max_batch_in,
     int max_cands_in,
-    PrecisionMode precision_in
+    PrecisionMode precision_in,
+    bool prefer_bf16_vbank_inference_in
 )
-    : cfg(cfg_in), precision(precision_in), max_batch(max_batch_in), max_cands(max_cands_in) {
+    : cfg(cfg_in),
+      precision(precision_in),
+      max_batch(max_batch_in),
+      max_cands(max_cands_in),
+      prefer_bf16_vbank_inference(prefer_bf16_vbank_inference_in) {
     cfg.validate();
     if (max_batch <= 0) {
         throw std::invalid_argument("V71ForwardWorkspace max_batch must be positive");
@@ -476,11 +481,13 @@ V71ForwardWorkspace::V71ForwardWorkspace(
         const std::size_t enc_max = bt * std::max({tw, w, f});
         const std::size_t sc_max = has_scorer ? (mc * 6U * w) : 0U;
         const std::size_t need = std::max(enc_max, sc_max);
-        const bool is_g4 = hydra3::query_device_profile().is_g4;
+        const auto& dev_prof = hydra3::query_device_profile();
+        const bool use_bf16_vbank =
+            dev_prof.is_g4 || (prefer_bf16_vbank_inference && dev_prof.cc_major >= 9);
         ArenaPlanner bp;
         const std::size_t o_ba = bp.reserve<__nv_bfloat16>(need, 64U);
         std::size_t o_vbf = 0U, o_qgkv_bf = 0U, o_qn_bf = 0U, o_kn_bf = 0U, o_act_bf = 0U;
-        if (is_g4) {
+        if (use_bf16_vbank) {
             o_vbf = bp.reserve<__nv_bfloat16>(q_ar * bt * w, 64U);
             o_qgkv_bf = bp.reserve<__nv_bfloat16>(bt * 4U * w, 64U);
             o_qn_bf = bp.reserve<__nv_bfloat16>(bt * w, 64U);
@@ -489,7 +496,7 @@ V71ForwardWorkspace::V71ForwardWorkspace(
         }
         bf16_arena.allocate(bp.total_bytes(256U));
         bf16_act_a = bf16_arena.at<__nv_bfloat16>(o_ba);
-        if (is_g4) {
+        if (use_bf16_vbank) {
             v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);
             qgkv_bf16 = bf16_arena.at<__nv_bfloat16>(o_qgkv_bf);
             q_norm_bf16 = bf16_arena.at<__nv_bfloat16>(o_qn_bf);

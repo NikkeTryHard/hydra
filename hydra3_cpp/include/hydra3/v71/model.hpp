@@ -195,6 +195,7 @@ struct V71ForwardWorkspace {
     PrecisionMode precision = PrecisionMode::Fp32;
     int max_batch = 0;
     int max_cands = 0;
+    bool prefer_bf16_vbank_inference = false;
     GpuArena f32_arena;
     GpuArena bf16_arena;  // 0 bytes when precision != Bf16Sr!
 
@@ -247,7 +248,8 @@ struct V71ForwardWorkspace {
         V71ModelConfig cfg_in,
         int max_batch_in,
         int max_cands_in,
-        PrecisionMode precision_in = PrecisionMode::Fp32
+        PrecisionMode precision_in = PrecisionMode::Fp32,
+        bool prefer_bf16_vbank_inference_in = false
     );
 
     [[nodiscard]] std::size_t bf16_arena_bytes() const noexcept {
@@ -281,6 +283,9 @@ struct V71ForwardOutputs {
     float* value_4c_out = nullptr;  // [B, 4]
     float* value_hl_out = nullptr;  // [B, 21] optional
     float* enc_final_out = nullptr;  // [B, 39, W] optional
+    float* b1_logits_out = nullptr;  // [B, 34, 4] optional (enable_belief_heads)
+    float* b2a_logits_out = nullptr;  // [B, 3] optional (enable_belief_heads)
+    float* b2b_logits_out = nullptr;  // [B, 3, 34] optional (enable_belief_heads)
 };
 
 class V71PolicyRunner {

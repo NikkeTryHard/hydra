@@ -368,7 +368,6 @@ void run_ppo_eval_tier(
     const PP& eval_ref,
     const V71OptimState& ao,
     Run& run,
-    u64 sgen,
     cudaStream_t raw_s,
     PpoEvalTracker& trk,
     const SaveFn& save_m,
@@ -392,11 +391,16 @@ void run_ppo_eval_tier(
             raw_s
         );
     };
+    const auto ev = evf(act, eval_ref, sp.tag, sp.dg);
     if (trk.has_best && !trk.best_pt_ready) {
-        trk.best_pt = evf(*trk.pbest, eval_ref, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
+        // Evaluate the resumed best checkpoint on the exact same wall set as `act` (and also on
+        // the fixed anchor walls) so a single unlucky fresh-wall roll cannot artificially lower
+        // the promotion bar and let a weaker post-resume checkpoint overwrite best.safetensors.
+        const double same_pt = evf(*trk.pbest, eval_ref, sp.tag, sp.dg).core.delta_pt_10d;
+        const double fixed_pt = evf(*trk.pbest, eval_ref, "v71/eval/fixed", 0U).core.delta_pt_10d;
+        trk.best_pt = std::max(same_pt, fixed_pt);
         trk.best_pt_ready = true;
     }
-    const auto ev = evf(act, eval_ref, sp.tag, sp.dg);
     std::array<double, 3> m3{trk.has_best ? trk.best_pt : 0.0, 0.0, 0.0};
     if (sp.tier == "tier2_audit") {
         m3[1] = evf(act, *trk.pbest, "v71/eval/prev_best", sp.dg).core.delta_pt_10d;
@@ -598,7 +602,6 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
                 eval_ref,
                 ao,
                 run,
-                sgen,
                 raw_s,
                 ev_trk,
                 save_m,

@@ -704,7 +704,8 @@ V71SharedForwardWorkspace::V71SharedForwardWorkspace(
     int max_batch,
     int max_cands,
     PrecisionMode precision,
-    bool support_priv_critic
+    bool support_priv_critic,
+    bool prefer_bf16_vbank_inference
 )
     : cfg_(cfg),
       precision_(precision),
@@ -724,7 +725,13 @@ V71SharedForwardWorkspace::V71SharedForwardWorkspace(
 
     V71ModelConfig actor_cfg = cfg_;
     actor_cfg.is_priv_critic = false;
-    ws_ = std::make_unique<V71ForwardWorkspace>(actor_cfg, max_batch_, max_cands_, precision_);
+    ws_ = std::make_unique<V71ForwardWorkspace>(
+        actor_cfg,
+        max_batch_,
+        max_cands_,
+        precision_,
+        prefer_bf16_vbank_inference
+    );
 
     if (support_priv_critic_) {
         priv_proj_arena_.allocate(plan_priv_proj_bytes(cfg_, max_batch_, true));

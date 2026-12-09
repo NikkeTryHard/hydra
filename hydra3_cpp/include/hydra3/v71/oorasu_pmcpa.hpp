@@ -20,6 +20,7 @@ namespace hydra3::v71 {
 struct V71OorasuOptions {
     bool enabled = false;
     float tau_al = 2.0F;
+    float sashikomi_tau = 0.0F;  // <= 0 falls back to tau_al; higher temp softens noisy deal-in
     float ppo_lambda = 8.0F;
     std::string grp_path;
 };

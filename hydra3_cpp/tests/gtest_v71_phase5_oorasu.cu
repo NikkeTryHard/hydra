@@ -13,6 +13,7 @@
 #include "hydra3/v71/arch/h100_phase5.cuh"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/phase5.hpp"
+#include "hydra3/v71/rung1_search.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/search_primitives.hpp"
@@ -838,6 +839,162 @@ TEST(V71Phase5Oorasu, MahcuSearchPrimitivesInjectTileAndAnalyticalDealIn) {
         EXPECT_NEAR(dt.expected_ron_pts[f], dt_t.expected_ron_pts[f], 1.0e-2F) << "face=" << f;
     }
     (void)kami;
+}
+
+TEST(V71Phase5Oorasu, Rung1BeliefSamplerConservation10000States) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+
+    mahcu::EngineConfig cfg{};
+    cfg.fused_riichi = true;
+    std::mt19937_64 rng(0xC05E7A710BULL);
+    std::uniform_real_distribution<float> u_logit(-2.5F, 2.5F);
+    std::array<float, 34U * 4U> b1{};
+    std::array<float, 3U> b2a{};
+    std::array<float, 3U * 34U> b2b{};
+    for (float& v : b1) {
+        v = u_logit(rng);
+    }
+    for (float& v : b2a) {
+        v = u_logit(rng);
+    }
+    for (float& v : b2b) {
+        v = u_logit(rng);
+    }
+
+    int checked_states = 0;
+    int riichi_opp_checks = 0;
+    int riichi_tenpai_hits = 0;
+    int total_worlds_checked = 0;
+    V71BeliefSampleResult res{};
+    mahcu::State st{};
+    mahcu::u32 deal = 0U;
+    std::uint64_t game_seed = 9001ULL;
+    mahcu::reset_with_seed(tables, st, game_seed, deal, cfg);
+
+    while (checked_states < 10000) {
+        if (st.terminated || st.truncated) {
+            ++game_seed;
+            deal = 0U;
+            mahcu::reset_with_seed(tables, st, game_seed, deal, cfg);
+            continue;
+        }
+        const int hero = static_cast<int>(st.current_player) & 3;
+        constexpr int kWorldsPerState = 4;
+        sample_v71_belief_worlds_host(
+            st,
+            hero,
+            b1.data(),
+            b2a.data(),
+            b2b.data(),
+            kWorldsPerState,
+            static_cast<std::uint64_t>(checked_states) * std::uint64_t{1315423911U} +
+                std::uint64_t{7U},
+            res
+        );
+        for (int w = 0; w < kWorldsPerState; ++w) {
+            std::string err;
+            ASSERT_TRUE(verify_v71_belief_world_conservation(st, hero, res, w, &err))
+                << "state=" << checked_states << " w=" << w << " err=" << err;
+            ++total_worlds_checked;
+        }
+        for (int r = 0; r < 3; ++r) {
+            const int opp = (hero + 1 + r) & 3;
+            if (st.players.riichi[opp] != 0) {
+                riichi_opp_checks += kWorldsPerState;
+                riichi_tenpai_hits +=
+                    static_cast<int>(res.tenpai_worlds[static_cast<std::size_t>(r)]);
+            }
+        }
+        ++checked_states;
+
+        // Collect all legal actions (including fused riichi discards when legal) and step randomly.
+        std::vector<int> legal;
+        legal.reserve(40U);
+        for (int a = 0; a < mahcu::kMaxActions; ++a) {
+            if (st.legal_action_mask[a] != 0 && a != mahcu::kActionRiichi) {
+                legal.push_back(a);
+            }
+        }
+        if (st.legal_action_mask[mahcu::kActionRiichi] != 0) {
+            // Also exercise Riichi transitions cleanly by taking kActionRiichi directly occasionally.
+            legal.push_back(mahcu::kActionRiichi);
+        }
+        ASSERT_FALSE(legal.empty());
+        const int act = legal[static_cast<std::size_t>(rng() % legal.size())];
+        mahcu::step_with_seed(tables, st, act, game_seed, deal, cfg);
+    }
+    EXPECT_EQ(checked_states, 10000);
+    EXPECT_EQ(total_worlds_checked, 40000);
+    if (riichi_opp_checks > 0) {
+        const double rate =
+            static_cast<double>(riichi_tenpai_hits) / static_cast<double>(riichi_opp_checks);
+        EXPECT_GT(rate, 0.80) << "Riichi constructive tenpai rate too low: " << rate;
+    }
+}
+
+TEST(V71Phase5Oorasu, Rung1BeliefForwardAndEndToEndSearchSmoke) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+
+    V71ModelConfig actor_cfg{};
+    actor_cfg.width = 128;
+    actor_cfg.depth = 2;
+    actor_cfg.heads = 2;
+    actor_cfg.ff = 256;
+    actor_cfg.belief_rank = 32;
+    actor_cfg.enable_belief_heads = true;
+    actor_cfg.is_priv_critic = false;
+
+    V71ModelConfig priv_cfg = actor_cfg;
+    priv_cfg.is_priv_critic = true;
+    priv_cfg.enable_belief_heads = false;
+
+    V71PolicyParams actor(actor_cfg, PrecisionMode::Bf16Sr);
+    actor.init_seeded(101ULL);
+    actor.sync_bf16_from_f32(false, 0ULL, 0U);
+    V71PolicyParams priv(priv_cfg, PrecisionMode::Bf16Sr);
+    priv.init_seeded(202ULL);
+    priv.sync_bf16_from_f32(false, 0ULL, 0U);
+
+    V71Rung1SearchConfig scfg{};
+    scfg.enabled = true;
+    scfg.num_worlds = 16;
+    scfg.max_candidates = 3;
+    scfg.voi_z_thresh = 0.0F;  // force full search on every turn for smoke coverage
+    scfg.precision = PrecisionMode::Bf16Sr;
+    scfg.prefer_bf16_vbank = true;
+
+    V71Rung1SearchRunner searcher(tables, actor, &priv, scfg);
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::State st{};
+    mahcu::u32 deal = 0U;
+    mahcu::reset_with_seed(tables, st, 4242ULL, deal, ecfg);
+
+    // Step 8 turns with Rung-1 search (including forcing one South-4 turn), verifying legality & stats.
+    for (int t = 0; t < 8 && !st.terminated; ++t) {
+        if (t == 5) {
+            st.round.round = st.round.round_limit;  // exercise South-4 Sashikomi + 1-orbit search
+        }
+        mahcu::DealInTable34 dt{};
+        const int act =
+            searcher.select_action(st, std::uint64_t{9000U} + static_cast<std::uint64_t>(t), &dt);
+        ASSERT_GE(act, 0);
+        ASSERT_LT(act, mahcu::kNumActionsV71);
+        if (mahcu::is_fused_riichi_action(act)) {
+            EXPECT_NE(st.legal_action_mask[mahcu::kActionRiichi], 0U);
+        } else {
+            EXPECT_NE(st.legal_action_mask[act], 0U) << "illegal action=" << act;
+        }
+        mahcu::step_with_seed(tables, st, act, 4242ULL, deal, ecfg);
+    }
+    EXPECT_GE(searcher.stats().rollout_turns, 4U);
+    EXPECT_GT(searcher.stats().total_ms, 0.0);
 }
 
 }  // namespace

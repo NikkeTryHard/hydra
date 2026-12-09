@@ -531,7 +531,8 @@ bool V71OorasuPmcpaRunner::apply_host_discard_sashikomi_logits(
     const int seat = static_cast<int>(std::min<std::uint8_t>(m.seat, 3U));
     const int dlr = static_cast<int>(std::min<std::uint8_t>(m.dealer, 3U));
     const float lam = opt_.ppo_lambda;
-    const float tau = std::max(opt_.tau_al, 1.0e-3F);
+    const float raw_tau = (opt_.sashikomi_tau > 0.0F) ? opt_.sashikomi_tau : opt_.tau_al;
+    const float tau = std::max(raw_tau, 1.0e-3F);
     auto rank_util = [lam](int rk) noexcept -> float {
         return (rk == 0) ? 90.0F : ((rk == 1) ? 45.0F : ((rk == 2) ? 0.0F : (-15.0F * lam)));
     };

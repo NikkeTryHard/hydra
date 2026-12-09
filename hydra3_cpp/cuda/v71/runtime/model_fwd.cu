@@ -292,7 +292,8 @@ void V71PolicyRunner::forward(
     const V71ParamIds& ids = params.ids();
     const PrecisionMode prec = params.precision();
     const auto& dev_prof = hydra3::query_device_profile();
-    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) && dev_prof.is_g4;
+    const bool g4_bf16 = (prec == PrecisionMode::Bf16Sr) &&
+        (dev_prof.is_g4 || (ws.prefer_bf16_vbank_inference && dev_prof.cc_major >= 9));
     const bool is_h100 = dev_prof.is_h100;
     const bool h100_tf32 = is_h100 && (prec == PrecisionMode::Tf32);
     const bool h100_fp32 = is_h100 && (prec == PrecisionMode::Fp32);
@@ -804,6 +805,72 @@ void V71PolicyRunner::forward(
         }
         if (out.value_hl_out != nullptr) {
             f32_lin(B, hb, W, ws.critic_out, ids.critic_hl_w, ids.critic_hl_b, out.value_hl_out);
+        }
+    }
+
+    // 6. Optional Separate-Bilinear Belief Heads (B1, B2a, B2b) for test-time search.
+    // Reuses finished encoder/critic workspace buffers (x_norm, pma_k, pma_v, sub_out) -> 0 extra VRAM.
+    const bool want_b1 = (out.b1_logits_out != nullptr);
+    const bool want_b2a = (out.b2a_logits_out != nullptr);
+    const bool want_b2b = (out.b2b_logits_out != nullptr);
+    if ((want_b1 || want_b2a || want_b2b) && cfg.enable_belief_heads && !cfg.is_priv_critic) {
+        const int R = cfg.belief_rank;
+        if (R > 0 && (kTileFaces * R) <= (kTokenCount * W)) {
+            auto gather_sl = [&](int start, int cnt) {
+                detail::v71_gather_token_slice(ws.enc_final, ws.x_norm, B, start, cnt, W, stream);
+            };
+            float* b1_tile = ws.pma_k;
+            float* b2b_tile = ws.pma_v;
+            float* b1_seat = ws.sub_out;
+            float* b2b_seat = ws.sub_out +
+                static_cast<std::size_t>(B) * static_cast<std::size_t>(kSeatTokens) *
+                    static_cast<std::size_t>(R);
+            if (want_b1 || want_b2b) {
+                gather_sl(0, kTileFaces);
+                if (want_b1) {
+                    hd_lin(B * kTileFaces, R, W, ws.x_norm, ids.b1_tile_w, -1, b1_tile);
+                }
+                if (want_b2b) {
+                    hd_lin(B * kTileFaces, R, W, ws.x_norm, ids.b2b_tile_w, -1, b2b_tile);
+                }
+            }
+            if (want_b1) {
+                gather_sl(kSelfSeatToken, kSeatTokens);
+                hd_lin(B * kSeatTokens, R, W, ws.x_norm, ids.b1_seat_w, -1, b1_seat);
+            }
+            if (want_b2a || want_b2b) {
+                gather_sl(kSelfSeatToken + 1, 3);
+                if (want_b2a) {
+                    f32_lin(B * 3, 1, W, ws.x_norm, ids.b2a_w, ids.b2a_b, out.b2a_logits_out);
+                }
+                if (want_b2b) {
+                    hd_lin(B * 3, R, W, ws.x_norm, ids.b2b_seat_w, -1, b2b_seat);
+                }
+            }
+            if (want_b1 || want_b2b) {
+                const kernels::BeliefV71Config bcfg{
+                    B,
+                    R,
+                    0.0F,
+                    0.0F,
+                    0.0F,
+                    0.0F,
+                    0.0F,
+                    cfg.hl_gauss_bins,
+                    cfg.b3_outcome_classes
+                };
+                const kernels::BeliefV71FwdViews bv{
+                    want_b1 ? b1_tile : nullptr,
+                    want_b1 ? b1_seat : nullptr,
+                    want_b1 ? pw(ids.b1_bias) : nullptr,
+                    want_b2b ? b2b_tile : nullptr,
+                    want_b2b ? b2b_seat : nullptr,
+                    want_b2b ? pw(ids.b2b_bias) : nullptr,
+                    out.b1_logits_out,
+                    out.b2b_logits_out
+                };
+                kernels::launch_v71_belief_bilinear_fwd(bcfg, bv, stream);
+            }
         }
     }
 }

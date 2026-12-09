@@ -101,7 +101,8 @@ public:
         int max_batch,
         int max_cands,
         PrecisionMode precision = PrecisionMode::Fp32,
-        bool support_priv_critic = true
+        bool support_priv_critic = true,
+        bool prefer_bf16_vbank_inference = false
     );
 
     [[nodiscard]] const V71ModelConfig& config() const noexcept {

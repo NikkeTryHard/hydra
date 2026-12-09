@@ -29,6 +29,7 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "hydra3/v71/rung1_search.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
@@ -1196,12 +1197,13 @@ bool should_dispatch_v71_eval(const std::vector<std::string>& args) {
 
 int cmd_eval_v71(const std::vector<std::string>& args) {
     struct Opts {
-        std::filesystem::path cp, rp;
+        std::filesystem::path cp, rp, priv_cp;
         std::string td = "mahcu/assets";
         PrecisionMode pr = PrecisionMode::Fp32;
         int bl = 4, cb = 64, gpus = 1;
         std::uint64_t sd = 1ULL;
         V71OorasuOptions oorasu{};
+        V71Rung1SearchConfig rung1{};
     } o{};
 
     auto ps = [&](std::size_t& i, std::string_view f) -> std::string_view {
@@ -1267,6 +1269,27 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             o.oorasu.ppo_lambda = pf(i, a);
         } else if (a == "--oorasu-grp") {
             o.oorasu.grp_path = std::string(ps(i, a));
+            o.rung1.grp_path = o.oorasu.grp_path;
+        } else if (a == "--rung1-search") {
+            o.rung1.enabled = true;
+        } else if (a == "--priv-ckpt") {
+            o.priv_cp = ps(i, a);
+        } else if (a == "--search-worlds") {
+            o.rung1.num_worlds = static_cast<int>(pu(i, a));
+        } else if (a == "--search-cands") {
+            o.rung1.max_candidates = static_cast<int>(pu(i, a));
+        } else if (a == "--search-voi") {
+            o.rung1.voi_z_thresh = pf(i, a);
+        } else if (a == "--search-tau") {
+            o.rung1.tau_search = pf(i, a);
+        } else if (a == "--search-margin") {
+            o.rung1.sparta_margin_pt = pf(i, a);
+        } else if (a == "--search-z") {
+            o.rung1.sparta_z = pf(i, a);
+        } else if (a == "--search-no-rollout") {
+            o.rung1.enable_1orbit_rollout = false;
+        } else if (a == "--search-no-sashikomi") {
+            o.rung1.enable_oorasu_sashikomi = false;
         } else if (!a.starts_with('-') && (o.cp.empty() || o.rp.empty())) {
             (o.cp.empty() ? o.cp : o.rp) = a;
         } else {
@@ -1281,8 +1304,28 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         throw std::runtime_error("failed to load MahCu tables from " + o.td + ": " + err);
     }
     V71EvalResult ev{};
+    V71Rung1SearchStats r1_stats{};
     const V71OorasuOptions* oorasu_ptr = o.oorasu.enabled ? &o.oorasu : nullptr;
-    if (o.gpus <= 1) {
+    if (o.rung1.enabled) {
+        o.rung1.precision = o.pr;
+        o.rung1.ppo_lambda = o.oorasu.ppo_lambda;
+        o.rung1.oorasu_tau = o.oorasu.tau_al;
+        auto cand = load_v71_checkpoint_new(o.cp, o.pr);
+        auto ref = (o.rp == o.cp) ? nullptr : load_v71_checkpoint_new(o.rp, o.pr);
+        auto priv = o.priv_cp.empty() ? nullptr : load_v71_checkpoint_new(o.priv_cp, o.pr);
+        ev = evaluate_v71_rung1_paired(
+            tables.view,
+            *cand,
+            priv.get(),
+            ref ? *ref : *cand,
+            o.rung1,
+            o.bl,
+            o.sd,
+            o.cb,
+            nullptr,
+            &r1_stats
+        );
+    } else if (o.gpus <= 1) {
         auto cand = load_v71_checkpoint_new(o.cp, o.pr);
         auto ref = (o.rp == o.cp) ? nullptr : load_v71_checkpoint_new(o.rp, o.pr);
         V71PolicyRunner runner;
@@ -1333,6 +1376,22 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         ev.ref_fuuro_by_round[2],
         ev.ref_fuuro_by_round[3]
     );
+    if (o.rung1.enabled) {
+        std::print(
+            R"(,"rung1_turns":{},"rung1_voi_exits":{},"rung1_oorasu_win":{},"rung1_sashikomi":{})",
+            r1_stats.total_turns,
+            r1_stats.voi_early_exits,
+            r1_stats.oorasu_win_turns,
+            r1_stats.oorasu_sashikomi_turns
+        );
+        std::print(
+            R"(,"rung1_rollouts":{},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
+            r1_stats.rollout_turns,
+            r1_stats.sparta_overrides,
+            r1_stats.sparta_vetoes,
+            r1_stats.total_ms
+        );
+    }
     std::println(R"(,"elapsed_ms":{:.2f}}})", r.elapsed_ms);
     (void)std::fflush(stdout);
     return 0;
