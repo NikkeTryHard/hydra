@@ -479,7 +479,7 @@ V71PpoStepRunner::V71PpoStepRunner(
     c.is_h100 = query_device_profile().is_h100;
 
     const auto cd = static_cast<u32>(std::max(4096, sp_games * 1024 + lg_games * 256));
-    c.arch = V71SemiMdpArchive(cd, cd * 14U, std::max(1, sp_games + lg_games));
+    c.arch = V71SemiMdpArchive(cd, cd * 14U, std::max(1, sp_games + lg_games), opt.enable_vrpo);
     if (sp_games > 0) {
         mahcu::EngineConfig ec{};
         tie(ec.fused_riichi, ec.crn_round_wall_key) = tuple{true, opt.crn_group > 1};
@@ -691,6 +691,11 @@ void V71PpoStepRunner::run_generation(
     };
     const bool hg =
         run_ppo_adv_and_critic_diag(grp_ctx, nd, done_gen, ph, c.refs.crn_ema, c.h_u8, c.h_f, out);
+    V71VrpoGenDiag vrpo_diag{};
+    if (o.enable_vrpo && c.refs.vrpo != nullptr) {
+        const float bw = compute_vrpo_blend_weight(o, done_gen, co);
+        c.refs.vrpo->compute_adv_and_blend(a, n_dec, c.sp_g + c.lg_g, o, ph, bw, vrpo_diag, c.s);
+    }
     if (co && c.refs.priv_critic != nullptr) {
         out.ratio_min = 1.0;
         out.ratio_max = 1.0;
@@ -738,6 +743,16 @@ void V71PpoStepRunner::run_generation(
         out.critic_skips = static_cast<u64>(cd.nonfinite_skips);
         out.critic_ce_loss = cd.mean_ce_loss;
         out.critic_hl_loss = cd.mean_hl_loss;
+    }
+    if (o.enable_vrpo && c.refs.vrpo != nullptr) {
+        c.refs.vrpo->train_gen(a, n_dec, o, ph, gs, nullptr, vrpo_diag, c.s);
+        out.vrpo_enabled = true;
+        out.vrpo_q_loss = vrpo_diag.q_loss;
+        out.vrpo_q_grad_norm = vrpo_diag.q_grad_norm;
+        out.vrpo_blend = vrpo_diag.blend_weight;
+        out.vrpo_adv_std = vrpo_diag.adv_std;
+        out.vrpo_q_adv_mean = vrpo_diag.q_adv_mean;
+        out.vrpo_q_steps = vrpo_diag.q_steps;
     }
 }
 

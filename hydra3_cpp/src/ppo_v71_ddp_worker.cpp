@@ -193,6 +193,20 @@ bool critic_ddp_any_nf_cb(void* raw_ctx, bool local_nf) {
     return sh.critic_step_any_nf;
 }
 
+void vrpo_ddp_allreduce_cb(void* raw_ctx, float* /*grad_base*/, sz numel, cudaStream_t /*s*/) {
+    auto* hc = static_cast<CriticHookCtx*>(raw_ctx);
+    PpoDdpShared& sh = *hc->sh;
+    sh.bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return;
+    }
+    if (hc->rank_idx == 0U) {
+        sh.coll->allreduce_sum_f32(sh.vrpo_grad_ptrs, numel, sh.train_streams);
+        cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp vrpo ar restore dev");
+    }
+    sh.bar->arrive_and_wait();
+}
+
 void rank_phase_rollout_and_ref_kl(PpoDdpShared& sh, sz r_idx) {
     PpoDdpRankState& me = *sh.ranks[r_idx];
     const V71PpoOptions& o = *sh.opt;
@@ -315,9 +329,23 @@ void rank_phase_rollout_and_ref_kl(PpoDdpShared& sh, sz r_idx) {
             me.h_f,
             me.adv_stats
         );
+        if (o.enable_vrpo && me.vrpo != nullptr) {
+            const float bw = compute_vrpo_blend_weight(o, sh.done_gen, sh.critic_only);
+            me.vrpo->compute_adv_and_blend(
+                me.arch,
+                me.gen_n_dec,
+                me.sp_g + me.lg_g,
+                o,
+                sh.ph,
+                bw,
+                me.vrpo_diag,
+                me.train_s
+            );
+        }
     } else {
         me.gen_has_grp = false;
         me.adv_stats = {};
+        me.vrpo_diag = {};
     }
 
     sh.bar->arrive_and_wait();
@@ -1017,6 +1045,49 @@ void rank_phase_critic_fifo(PpoDdpShared& sh, sz r_idx) {
     sh.bar->arrive_and_wait();
 }
 
+void rank_phase_vrpo_train(PpoDdpShared& sh, sz r_idx) {
+    PpoDdpRankState& me = *sh.ranks[r_idx];
+    const V71PpoOptions& o = *sh.opt;
+    if (!o.enable_vrpo || me.vrpo == nullptr) {
+        return;
+    }
+    CriticHookCtx hctx{&sh, r_idx};
+    const V71VrpoDdpHook hook{
+        &hctx,
+        &vrpo_ddp_allreduce_cb,
+        &critic_ddp_any_nf_cb,
+        static_cast<int>(sh.ranks.size()),
+    };
+    me.vrpo
+        ->train_gen(me.arch, me.gen_n_dec, o, sh.ph, sh.gen_seed, &hook, me.vrpo_diag, me.train_s);
+    sh.bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return;
+    }
+    if (r_idx == 0U) {
+        V71PpoGenMetrics& out = *sh.cur_metrics;
+        out.vrpo_enabled = true;
+        out.vrpo_blend = me.vrpo_diag.blend_weight;
+        out.vrpo_q_steps = me.vrpo_diag.q_steps;
+        double ls = 0.0;
+        double gn = 0.0;
+        double ast = 0.0;
+        double qam = 0.0;
+        for (const auto& rp : sh.ranks) {
+            ls += rp->vrpo_diag.q_loss;
+            gn += rp->vrpo_diag.q_grad_norm;
+            ast += rp->vrpo_diag.adv_std;
+            qam += rp->vrpo_diag.q_adv_mean;
+        }
+        const auto wd = static_cast<double>(sh.ranks.size());
+        out.vrpo_q_loss = ls / wd;
+        out.vrpo_q_grad_norm = gn / wd;
+        out.vrpo_adv_std = ast / wd;
+        out.vrpo_q_adv_mean = qam / wd;
+    }
+    sh.bar->arrive_and_wait();
+}
+
 void run_ppo_ddp_worker_body(PpoDdpShared& sh, sz r, u64 cwg, u64 done_gen) {
     PpoBarrierDropGuard drop_guard(*sh.bar);
     try {
@@ -1042,6 +1113,11 @@ void run_ppo_ddp_worker_body(PpoDdpShared& sh, sz r, u64 cwg, u64 done_gen) {
             sh.cur_metrics->opt_step = me.ao->step();
         }
         rank_phase_critic_fifo(sh, r);
+        if (sh.has_failed()) {
+            drop_guard.disarm();
+            return;
+        }
+        rank_phase_vrpo_train(sh, r);
         cuda_check(cudaStreamSynchronize(me.train_s), "ppo ddp worker end sync");
     } catch (...) {
         sh.record_exception(std::current_exception());
@@ -1112,7 +1188,16 @@ void init_ppo_ddp_rank(
     c.trainer->ensure_aux_ready();
 
     const auto cd = static_cast<u32>(std::max(4096, sp_g * 1024 + lg_g * 256));
-    c.arch = V71SemiMdpArchive(cd, cd * 14U, std::max(1, sp_g + lg_g));
+    c.arch = V71SemiMdpArchive(cd, cd * 14U, std::max(1, sp_g + lg_g), o.enable_vrpo);
+    if (o.enable_vrpo) {
+        c.vrpo = std::make_unique<V71VrpoQHeadTrainer>(
+            o.vrpo_rank,
+            cd,
+            cd * 14U,
+            derive_seed(o.seed, "v71/vrpo", 0U),
+            c.train_s
+        );
+    }
     if (sp_g > 0) {
         mahcu::EngineConfig ec{};
         tie(ec.fused_riichi, ec.crn_round_wall_key) = tuple{true, o.crn_group > 1};
@@ -1222,13 +1307,22 @@ void setup_ppo_ddp_pointers_and_broadcast(
     std::vector<void*> ao_m(world);
     std::vector<void*> ao_v(world);
     const bool has_priv = (sh.ranks[0]->pr[0] != nullptr);
+    const bool has_vrpo = (sh.ranks[0]->vrpo != nullptr);
     if (has_priv) {
         sh.priv_grad_ptrs.resize(world);
         sh.priv_f32_ptrs.resize(world);
         sh.priv_ema_f32_ptrs.resize(world);
     }
+    if (has_vrpo) {
+        sh.vrpo_grad_ptrs.resize(world);
+        sh.vrpo_param_ptrs.resize(world);
+        sh.vrpo_ema_ptrs.resize(world);
+    }
     std::vector<void*> po_m(has_priv ? world : 0U);
     std::vector<void*> po_v(has_priv ? world : 0U);
+    std::vector<void*> vr_m(has_vrpo ? world : 0U);
+    std::vector<void*> vr_v(has_vrpo ? world : 0U);
+    const u32 vrpo_step = has_vrpo ? sh.ranks[0]->vrpo->opt_step() : 0U;
     sh.all_h100 = true;
     for (sz r = 0U; r < world; ++r) {
         PpoDdpRankState& c = *sh.ranks[r];
@@ -1250,6 +1344,14 @@ void setup_ppo_ddp_pointers_and_broadcast(
             po_v[r] = c.po->v_base();
             c.po->set_step(priv_step);
         }
+        if (has_vrpo) {
+            sh.vrpo_grad_ptrs[r] = c.vrpo->grad_base();
+            sh.vrpo_param_ptrs[r] = c.vrpo->param_base();
+            sh.vrpo_ema_ptrs[r] = c.vrpo->ema_base();
+            vr_m[r] = c.vrpo->opt_m_base();
+            vr_v[r] = c.vrpo->opt_v_base();
+            c.vrpo->set_opt_step(vrpo_step);
+        }
     }
     if (sh.all_h100) {
         sh.stage_plan = make_v71_ddp_stage_plan(*sh.ranks[0]->act);
@@ -1269,6 +1371,13 @@ void setup_ppo_ddp_pointers_and_broadcast(
         sh.coll->broadcast_bytes(sh.priv_ema_f32_ptrs, pb, 0, sh.train_streams);
         sh.coll->broadcast_bytes(po_m, pb, 0, sh.train_streams);
         sh.coll->broadcast_bytes(po_v, pb, 0, sh.train_streams);
+    }
+    if (has_vrpo) {
+        const sz vb = sh.ranks[0]->vrpo->total_numel() * sizeof(float);
+        sh.coll->broadcast_bytes(sh.vrpo_param_ptrs, vb, 0, sh.train_streams);
+        sh.coll->broadcast_bytes(sh.vrpo_ema_ptrs, vb, 0, sh.train_streams);
+        sh.coll->broadcast_bytes(vr_m, vb, 0, sh.train_streams);
+        sh.coll->broadcast_bytes(vr_v, vb, 0, sh.train_streams);
     }
     for (sz r = 0U; r < world; ++r) {
         PpoDdpRankState& c = *sh.ranks[r];
@@ -1296,6 +1405,11 @@ void broadcast_ppo_actor_and_ema(PpoDdpShared& sh, int root) {
         const sz priv_bytes = sh.ranks[0]->pr[0]->total_numel() * sizeof(float);
         sh.coll->broadcast_bytes(sh.priv_f32_ptrs, priv_bytes, root, sh.train_streams);
         sh.coll->broadcast_bytes(sh.priv_ema_f32_ptrs, priv_bytes, root, sh.train_streams);
+    }
+    if (sh.ranks[0]->vrpo != nullptr) {
+        const sz vr_bytes = sh.ranks[0]->vrpo->total_numel() * sizeof(float);
+        sh.coll->broadcast_bytes(sh.vrpo_param_ptrs, vr_bytes, root, sh.train_streams);
+        sh.coll->broadcast_bytes(sh.vrpo_ema_ptrs, vr_bytes, root, sh.train_streams);
     }
     for (const auto& rp : sh.ranks) {
         cuda_check(cudaSetDevice(rp->dev_id), "ppo ddp sync parity dev");

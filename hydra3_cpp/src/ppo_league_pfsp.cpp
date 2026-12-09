@@ -421,7 +421,7 @@ void V71PfspPool::scan_directory() {
         const Path& p = de.path();
         const std::string fn = p.filename().string();
         const bool comp = fn.ends_with(".ema.safetensors") || fn.ends_with(".priv.safetensors") ||
-            fn.ends_with(".priv_ema.safetensors");
+            fn.ends_with(".priv_ema.safetensors") || fn.ends_with(".vrpo_q.safetensors");
         if (p.extension() == ".safetensors" && !comp) {
             files.push_back(p);
         }
@@ -541,6 +541,78 @@ void V71PfspPool::load_stats_json(const Path& path) {
     prune_tier_oldest(entries_, PfspTier::Exploiter, std::max(max_milestone_, 16));
 }
 
+void V71PfspPool::set_opponent_weights(std::vector<std::pair<std::string, double>> weights) {
+    custom_weights_.clear();
+    for (auto& [k, w] : weights) {
+        if (!k.empty() && std::isfinite(w) && w > 0.0) {
+            custom_weights_.emplace_back(std::move(k), w);
+        }
+    }
+}
+
+void V71PfspPool::load_opponent_weights_json(const Path& path) {
+    if (path.empty()) {
+        return;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        throw std::runtime_error("failed to read opponent weights JSON: " + path.string());
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string body = oss.str();
+    std::string_view sv(body);
+    if (const sz wk = sv.find("\"weights\""); wk != std::string_view::npos) {
+        const sz lb = sv.find('{', wk);
+        if (lb != std::string_view::npos) {
+            int depth = 0;
+            for (sz i = lb; i < sv.size(); ++i) {
+                depth += (sv[i] == '{') ? 1 : ((sv[i] == '}') ? -1 : 0);
+                if (depth == 0) {
+                    sv = sv.substr(lb + 1U, i - lb - 1U);
+                    break;
+                }
+            }
+        }
+    }
+    std::vector<std::pair<std::string, double>> parsed;
+    sz pos = 0U;
+    while (pos < sv.size()) {
+        const sz q0 = sv.find('"', pos);
+        if (q0 == std::string_view::npos) {
+            break;
+        }
+        std::string key;
+        sz i = q0 + 1U;
+        for (; i < sv.size() && sv[i] != '"'; ++i) {
+            if (sv[i] == '\\' && i + 1U < sv.size()) {
+                ++i;
+            }
+            key.push_back(sv[i]);
+        }
+        if (i >= sv.size()) {
+            break;
+        }
+        const sz col = sv.find(':', i + 1U);
+        if (col == std::string_view::npos) {
+            break;
+        }
+        const sz st = sv.find_first_not_of(" \t\n\r", col + 1U);
+        if (st == std::string_view::npos) {
+            break;
+        }
+        double val = 0.0;
+        const auto [ep, ec] = std::from_chars(sv.data() + st, sv.data() + sv.size(), val);
+        if (ec == std::errc{} && ep != sv.data() + st && std::isfinite(val) && val > 0.0) {
+            parsed.emplace_back(std::move(key), val);
+            pos = static_cast<sz>(ep - sv.data());
+        } else {
+            pos = st + 1U;
+        }
+    }
+    set_opponent_weights(std::move(parsed));
+}
+
 double V71PfspPool::wilson_lcb_hardness(double games, double sum_rank) noexcept {
     if (!(games > 0.0) || !std::isfinite(games) || !std::isfinite(sum_rank)) {
         return 0.5;
@@ -582,6 +654,64 @@ std::vector<V71LeagueSubCohort> V71PfspPool::sample_sub_cohorts(
     std::mt19937_64 rng(derive_seed(seed, "v71/pfsp/cohorts", 0ULL));
     VecSz ch;
     ch.reserve(static_cast<sz>(n_sl));
+
+    if (!custom_weights_.empty()) {
+        std::vector<std::pair<sz, double>> matched;
+        for (sz i = 0U; i < entries_.size(); ++i) {
+            for (const auto& [nm, w] : custom_weights_) {
+                if (entries_[i].name == nm && std::isfinite(w) && w > 0.0) {
+                    matched.emplace_back(i, w);
+                    break;
+                }
+            }
+        }
+        if (!matched.empty()) {
+            std::ranges::sort(matched, [](const auto& a, const auto& b) {
+                return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+            });
+            const sz take = std::min<sz>(static_cast<sz>(n_sl), matched.size());
+            std::vector<double> wts(take, 0.0);
+            double wsum = 0.0;
+            for (sz i = 0U; i < take; ++i) {
+                ch.push_back(matched[i].first);
+                wts[i] = matched[i].second;
+                wsum += wts[i];
+            }
+            trim_cache(entries_, ch);
+            const int blk = (total_league_games >= 4 * static_cast<int>(take)) ? 4 : 1;
+            const int nb = total_league_games / blk;
+            std::vector<int> gcnt(take, 0);
+            int used_b = 0;
+            for (sz i = 0U; i < take; ++i) {
+                const int b = (wsum > 0.0)
+                    ? static_cast<int>(std::floor(static_cast<double>(nb) * (wts[i] / wsum)))
+                    : (nb / static_cast<int>(take));
+                gcnt[i] = b * blk;
+                used_b += b;
+            }
+            int rem_b = nb - used_b;
+            for (sz i = 0U; rem_b > 0; ++i, --rem_b) {
+                gcnt[i % take] += blk;
+            }
+            const int rem_g = total_league_games - nb * blk;
+            if (rem_g > 0) {
+                gcnt[0] += rem_g;
+            }
+            std::vector<V71LeagueSubCohort> out;
+            out.reserve(take);
+            for (sz i = 0U; i < take; ++i) {
+                if (gcnt[i] > 0) {
+                    V71PfspEntry& e = entries_[ch[i]];
+                    out.push_back(V71LeagueSubCohort{ensure_loaded(e, stream), e.name, gcnt[i], 0});
+                }
+            }
+            if (!out.empty()) {
+                return out;
+            }
+            ch.clear();
+        }
+    }
+
     auto pick_u = [&](const VecSz& c) -> sz {
         return c.empty() ? kNoIdx : c[std::uniform_int_distribution<sz>(0U, c.size() - 1U)(rng)];
     };
@@ -598,16 +728,29 @@ std::vector<V71LeagueSubCohort> V71PfspPool::sample_sub_cohorts(
         }
         return pick_weighted(c, w, rng);
     };
+    auto all_unused_eff = [&] -> VecSz {
+        VecSz out = all_unused(entries_, ch);
+        if (!no_anchor_slot_) {
+            return out;
+        }
+        VecSz non_anc;
+        for (const sz idx : out) {
+            if (entries_[idx].tier != PfspTier::Anchor) {
+                non_anc.push_back(idx);
+            }
+        }
+        return non_anc.empty() ? out : non_anc;
+    };
     for (int sl = 0; sl < n_sl; ++sl) {
         sz pk = kNoIdx;
-        if (sl == 0) {
+        if (sl == 0 && !no_anchor_slot_) {
             pk = pick_u(unused_by_tier(entries_, ch, PfspTier::Anchor));
         } else if (
             const VecSz ex = unused_by_tier(entries_, ch, PfspTier::Exploiter);
             n_sl >= 2 && sl == n_sl - 1 && !ex.empty()
         ) {
             pk = pick_h(ex);
-        } else if (sl == 1) {
+        } else if (sl == 1 || (sl == 0 && no_anchor_slot_)) {
             pk = pick_recent(entries_, unused_by_tier(entries_, ch, PfspTier::Recent), rng);
             pk = (pk != kNoIdx) ? pk : pick_u(unused_by_tier(entries_, ch, PfspTier::Milestone));
         } else if (sl == 2) {
@@ -616,9 +759,9 @@ std::vector<V71LeagueSubCohort> V71PfspPool::sample_sub_cohorts(
                 ? pk
                 : pick_recent(entries_, unused_by_tier(entries_, ch, PfspTier::Recent), rng);
         } else {
-            pk = pick_h(all_unused(entries_, ch));
+            pk = pick_h(all_unused_eff());
         }
-        pk = (pk != kNoIdx) ? pk : pick_u(all_unused(entries_, ch));
+        pk = (pk != kNoIdx) ? pk : pick_u(all_unused_eff());
         if (pk != kNoIdx) {
             ch.push_back(pk);
         }

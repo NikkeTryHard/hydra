@@ -100,7 +100,6 @@ add_library(hydra3_nn STATIC
     src/v71_ddp_dma.cpp
     src/v71_grp_markov.cpp
     src/evaluator.cpp
-    src/evaluator_v71.cpp
 )
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_20)

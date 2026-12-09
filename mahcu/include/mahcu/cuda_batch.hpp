@@ -63,6 +63,32 @@ struct MahcuV8Sideband {
     bool rule_vec_broadcast = false;  // share [12]/[5] rule vec across all games
 };
 
+// Read-only Phase-5C All-Last (Oorasu) decision metadata extracted from MahCu fast state.
+struct MahcuOorasuMeta {
+    std::uint8_t valid = 0U;
+    std::uint8_t is_all_last = 0U;
+    std::uint8_t seat = 0U;
+    std::uint8_t dealer = 3U;
+    std::uint8_t round_num = 0U;
+    std::uint8_t kyotaku = 0U;
+    std::uint8_t honba = 0U;
+    std::uint8_t live_wall = 0U;
+    std::uint8_t riichi_accepted = 0U;
+    std::uint8_t can_ron = 0U;
+    std::uint8_t can_tsumo = 0U;
+    std::uint8_t ron_target_seat = 255U;
+    std::uint8_t init_wind4[4] = {0U, 1U, 2U, 3U};
+    std::int32_t scores4[4] = {25000, 25000, 25000, 25000};
+    std::int32_t ron_pts = 0;
+    std::int32_t ron_pts_ura1 = 0;
+    std::int32_t tsumo_basic_pts = 0;
+    std::int32_t tsumo_basic_ura1 = 0;
+    std::uint8_t win_han = 0U;
+    std::uint8_t win_fu = 0U;
+    std::uint8_t win_yakuman = 0U;
+    std::uint8_t pad0 = 0U;
+};
+
 // Raw device pointers exposed for zero-copy integration with the CUDA policy and
 // trainer.
 struct DeviceViews {
@@ -175,6 +201,15 @@ public:
         void* cuda_stream = nullptr
     );
     void extract_outcomes_async(i32* d_scores4, u8* d_ranks4, void* cuda_stream = nullptr);
+    void extract_v71_oorasu_meta_async(
+        const std::uint32_t* d_rows,
+        const std::uint16_t* d_slot,
+        const std::uint8_t* d_seat,
+        int n_rows,
+        MahcuOorasuMeta* d_out,
+        std::uint32_t* d_any_active,
+        void* cuda_stream = nullptr
+    );
     void download_outcomes(i32* h_scores4, u8* h_ranks4);
     void synchronize();
 

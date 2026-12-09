@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include "hydra3/build_info.hpp"
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/phase5.hpp"
 #include "hydra3/v71/rl.hpp"
 #include "v71_ppo_internal.hpp"
 
@@ -51,21 +53,23 @@ struct BoolOptSpec {
     std::string_view json_key;
 };
 
-constexpr std::array<PathOptSpec, 11U> kPathOpts{{
+constexpr std::array<PathOptSpec, 13U> kPathOpts{{
     {"--init", &O::init_path, ""},
     {"--out", &O::out_path, "out"},
     {"--best-out", &O::best_out, "best_out"},
     {"--anchor", &O::anchor_ckpt, ""},
     {"--anchor-ckpt", &O::anchor_ckpt, ""},
+    {"--eval-ref", &O::eval_ref_ckpt, "eval_ref"},
     {"--grp", &O::grp_path, "grp"},
     {"--league-dir", &O::league_dir, "league_dir"},
+    {"--opponent-weights-json", &O::opponent_weights_json, "opponent_weights_json"},
     {"--chord-bc-dir", &O::chord_bc_dir, "chord_bc_dir"},
     {"--chord-manifest", &O::chord_manifest, "chord_manifest"},
     {"--val-bc-dir", &O::val_bc_dir, "val_bc_dir"},
     {"--val-bc-manifest", &O::val_bc_manifest, "val_bc_manifest"},
 }};
 
-constexpr std::array<IntOptSpec, 23U> kIntOpts{{
+constexpr std::array<IntOptSpec, 27U> kIntOpts{{
     {"--gpus", &O::num_gpus, "num_gpus"},
     {"--games", &O::games, "games"},
     {"--generations", &O::generations, "generations"},
@@ -89,9 +93,13 @@ constexpr std::array<IntOptSpec, 23U> kIntOpts{{
     {"--critic-steps", &O::critic_steps_per_gen, "critic_steps"},
     {"--phase-a-gens", &O::phase_a_gens, "phase_a_gens"},
     {"--phase-b-gens", &O::phase_b_gens, "phase_b_gens"},
+    {"--vrpo-rank", &O::vrpo_rank, "vrpo_rank"},
+    {"--vrpo-warmup-gens", &O::vrpo_warmup_gens, "vrpo_warmup_gens"},
+    {"--vrpo-steps", &O::vrpo_steps_per_gen, "vrpo_steps"},
+    {"--league-rescan-every", &O::league_rescan_every, "league_rescan_every"},
 }};
 
-constexpr std::array<FloatOptSpec, 38U> kFloatOpts{{
+constexpr std::array<FloatOptSpec, 46U> kFloatOpts{{
     {"--lr", &O::lr, "lr"},
     {"--min-lr", &O::min_lr, "min_lr"},
     {"--enc-lr-scale", &O::enc_lr_scale, "enc_lr_scale"},
@@ -130,9 +138,17 @@ constexpr std::array<FloatOptSpec, 38U> kFloatOpts{{
     {"--ent-riichi", &O::ent_riichi_coef, "ent_riichi"},
     {"--value-coef", &O::value_coef, "value_coef"},
     {"--chord-coef", &O::chord_coef, "chord_coef"},
+    {"--vrpo-blend", &O::vrpo_blend, "vrpo_blend"},
+    {"--vrpo-lr", &O::vrpo_lr, "vrpo_lr"},
+    {"--vrpo-huber-delta", &O::vrpo_huber_delta, "vrpo_huber_delta"},
+    {"--style-call-bonus", &O::style_call_bonus, "style_call_bonus"},
+    {"--style-riichi-bonus", &O::style_riichi_bonus, "style_riichi_bonus"},
+    {"--style-opp-riichi-call-pen", &O::style_opp_riichi_call_penalty, "style_opp_riichi_call_pen"},
+    {"--style-deal-in-pen", &O::style_deal_in_penalty, "style_deal_in_pen"},
+    {"--style-clip", &O::style_clip_abs, "style_clip"},
 }};
 
-constexpr std::array<BoolOptSpec, 10U> kBoolOpts{{
+constexpr std::array<BoolOptSpec, 15U> kBoolOpts{{
     {"--cispo", &O::use_cispo, true, "use_cispo"},
     {"--reset-opt", &O::reset_opt, true, "reset_opt"},
     {"--eval-at-start", &O::eval_at_start, true, "eval_at_start"},
@@ -143,7 +159,24 @@ constexpr std::array<BoolOptSpec, 10U> kBoolOpts{{
     {"--no-telemetry", &O::telemetry, false, ""},
     {"--no-adaptive-entropy", &O::adaptive_entropy, false, ""},
     {"--no-drop-small-tail", &O::drop_small_tail, false, ""},
+    {"--vrpo", &O::enable_vrpo, true, "enable_vrpo"},
+    {"--vrpo-use-huber", &O::vrpo_use_huber, true, "vrpo_use_huber"},
+    {"--no-lambda-sp-cap", &O::no_lambda_sp_cap, true, "no_lambda_sp_cap"},
+    {"--league-readonly", &O::league_readonly, true, "league_readonly"},
+    {"--pfsp-no-anchor-slot", &O::pfsp_no_anchor_slot, true, "pfsp_no_anchor_slot"},
 }};
+
+volatile std::sig_atomic_t& ppo_stop_signal_slot() noexcept {
+    static volatile std::sig_atomic_t slot = 0;
+    return slot;
+}
+
+extern "C" void handle_v71_ppo_signal(int sig) noexcept {
+    volatile std::sig_atomic_t& slot = ppo_stop_signal_slot();
+    if (slot == 0) {
+        slot = sig;
+    }
+}
 
 template <class... Ts>
 void jf(const char* k, double v, Ts... r) {
@@ -265,6 +298,9 @@ void emit_ppo_start_json(
         o.crn_group > 1,
         ccap
     );
+    if (!o.exploiter_role.empty()) {
+        std::print(R"(,"exploiter_role":{})", json_escape(o.exploiter_role));
+    }
     std::println(R"(,"run_id":{},"raw_argv":{}}})", json_escape(o.run_id), m.cli_argv_json);
     (void)std::fflush(stdout);
 }
@@ -351,6 +387,12 @@ void emit_ppo_gen_json(
         m.critic_skips,
         m.pfsp_pool_size
     );
+    if (m.vrpo_enabled) {
+        jf("vrpo_q_loss", m.vrpo_q_loss, "vrpo_q_grad_norm", m.vrpo_q_grad_norm);
+        jf("vrpo_blend", m.vrpo_blend, "vrpo_adv_std", m.vrpo_adv_std);
+        jf("vrpo_q_adv_mean", m.vrpo_q_adv_mean);
+        std::print(R"(,"vrpo_q_steps":{})", m.vrpo_q_steps);
+    }
     std::println(R"(,"critic_only":{}}})", m.critic_only);
 
     std::print(
@@ -367,6 +409,45 @@ void emit_ppo_gen_json(
     jf("w2d_scorer_l2", w.w2d_scorer_l2, "w2d_critic_l2", w.w2d_critic_l2);
     jf("w2d_belief_l2", w.w2d_belief_l2);
     std::println(R"(,"adamw_l2_snr":{:.6f}}})", m.adamw_l2_snr);
+    (void)std::fflush(stdout);
+}
+
+void install_v71_ppo_signal_handlers() noexcept {
+    struct sigaction sa{};
+    sa.sa_handler = &handle_v71_ppo_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGTERM, &sa, nullptr);
+    (void)sigaction(SIGINT, &sa, nullptr);
+    (void)sigaction(SIGUSR1, &sa, nullptr);
+}
+
+void reset_v71_ppo_stop_flag() noexcept {
+    ppo_stop_signal_slot() = 0;
+}
+
+bool v71_ppo_stop_requested() noexcept {
+    return ppo_stop_signal_slot() != 0;
+}
+
+int v71_ppo_stop_signal() noexcept {
+    return static_cast<int>(ppo_stop_signal_slot());
+}
+
+void emit_ppo_done_json(
+    std::uint64_t done_gen,
+    std::uint64_t opt_step,
+    std::string_view reason,
+    int signal_num
+) {
+    std::println(
+        R"({{"event":"ppo_done","arch":"v7.1","generation":{},"done_generations":{},"opt_step":{},"reason":{},"signal":{}}})",
+        done_gen,
+        done_gen,
+        opt_step,
+        json_escape(reason),
+        signal_num
+    );
     (void)std::fflush(stdout);
 }
 
@@ -388,6 +469,7 @@ bool should_dispatch_v71_ppo(const std::vector<std::string>& args) {
 V71PpoOptions parse_v71_ppo_options(const std::vector<std::string>& args) {
     V71PpoOptions o{};
     o.raw_argv = args;
+    std::array<bool, 5U> style_override{};
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string_view a = args[i];
         if (a == "--arch") {
@@ -399,11 +481,24 @@ V71PpoOptions parse_v71_ppo_options(const std::vector<std::string>& args) {
             }
             continue;
         }
+        if (a == "--style-call-bonus") {
+            style_override[0] = true;
+        } else if (a == "--style-riichi-bonus") {
+            style_override[1] = true;
+        } else if (a == "--style-opp-riichi-call-pen") {
+            style_override[2] = true;
+        } else if (a == "--style-deal-in-pen") {
+            style_override[3] = true;
+        } else if (a == "--style-clip") {
+            style_override[4] = true;
+        }
         if (a == "--v71" || a == "--arch=v7.1" || match_table_opt(args, i, o)) {
             continue;
         }
         if (a == "--tables" || a == "--run-id") {
             (a == "--tables" ? o.tables_dir : o.run_id) = std::string(req(args, i, a));
+        } else if (a == "--exploiter-role") {
+            o.exploiter_role = std::string(req(args, i, a));
         } else if (a == "--val-bc-dirs") {
             o.val_bc_dirs_csv = std::string(req(args, i, a));
         } else if (a == "--total-generations") {
@@ -437,6 +532,37 @@ V71PpoOptions parse_v71_ppo_options(const std::vector<std::string>& args) {
             (o.init_path.empty() ? o.init_path : o.out_path) = a;
         } else {
             throw std::invalid_argument("unknown v7.1 ppo option: " + std::string(a));
+        }
+    }
+    if (!o.exploiter_role.empty()) {
+        bool matched = false;
+        ExploiterRole role = ExploiterRole::MainExploiter;
+        for (std::uint8_t idx = 0U; idx < 4U; ++idx) {
+            const auto cand = static_cast<ExploiterRole>(idx);
+            if (o.exploiter_role == exploiter_role_name(cand)) {
+                role = cand;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            throw std::invalid_argument("unknown --exploiter-role: " + o.exploiter_role);
+        }
+        const V71StyleShapingConfig sc = canonical_style_shaping(role);
+        if (!style_override[0]) {
+            o.style_call_bonus = sc.call_bonus;
+        }
+        if (!style_override[1]) {
+            o.style_riichi_bonus = sc.riichi_bonus;
+        }
+        if (!style_override[2]) {
+            o.style_opp_riichi_call_penalty = sc.opp_riichi_call_penalty;
+        }
+        if (!style_override[3]) {
+            o.style_deal_in_penalty = sc.deal_in_penalty;
+        }
+        if (!style_override[4]) {
+            o.style_clip_abs = sc.clip_abs;
         }
     }
     return o;

@@ -16,6 +16,8 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/phase5.hpp"
+#include "hydra3/v71/rl_state.hpp"
+#include "hydra3/v71/vrpo_trainer.hpp"
 
 namespace hydra3::v71::test_p5_detail {
 template <typename T>
@@ -539,6 +541,235 @@ TEST(V71Phase5, PiklRerankLegalityDeterminismKlBoundAndGiftMargin) {
     for (int j = 0; j < kCd1Faces37; ++j) {
         EXPECT_NEAR(ca[sz(j)], cs[sz(j)], 1.0e-3F);
     }
+}
+
+TEST(V71Phase5, VrpoBaseLogitsAndTrainerStepSaveLoad) {
+    constexpr std::uint32_t kG = 4U, kD = 16U, kA = 64U;
+    V71SemiMdpArchive arch(kD, kA, static_cast<int>(kG), /*alloc_vrpo_cand_logp=*/true);
+    ASSERT_NE(arch.actor_cand_logp, nullptr);
+    Vi32 h_hd(kG * 4U, -1), h_pr(kD, -1);
+    Vu32 h_off(kD, 0U);
+    Vu8 h_lc(kD, 4U), h_ch(kD, 0U), h_rd(kD, 0U), h_rk(kG * 4U, 1U), h_fl(kD, 0U);
+    Vf h_lp(kA, -std::log(4.0F)), h_qk(kD * 4U, 0.25F), h_vl(kD * 4U, 0.0F);
+    Vf h_ret(kD * 4U, 0.0F), h_adv(kD, 0.5F), h_priv(kD * sz(kPrivFeatDim), 0.0F);
+    std::vector<std::int8_t> h_desc(kA * sz(hydra3::v71::kActionWidth), 0);
+    for (std::uint32_t d = 0U; d < kD; ++d) {
+        h_hd[d] = static_cast<std::int32_t>(d);
+        h_off[d] = d * 4U;
+        h_ch[d] = static_cast<u8>(d % 4U);
+        h_rk[d] = static_cast<u8>((d % 4U) + 1U);
+        h_ret[d * 4U + (d % 4U)] = 1.0F;
+        h_vl[d * 4U + (d % 4U)] = 0.6F;
+        h_priv[d * sz(kPrivFeatDim) + (d % 8U)] = 0.4F;
+        for (std::uint32_t k = 0U; k < 4U; ++k) {
+            const std::size_t row = (d * 4U + k) * sz(hydra3::v71::kActionWidth);
+            h_desc[row + 1U] = static_cast<std::int8_t>(k);
+            h_desc[row + 3U] = static_cast<std::int8_t>(8U * (k + 1U));
+        }
+    }
+    auto put = [](void* dst, const void* src, std::size_t bytes) {
+        cuda_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "vrpo test h2d");
+    };
+    put(arch.traj_head, h_hd.data(), h_hd.size() * sizeof(std::int32_t));
+    put(arch.prev_dec, h_pr.data(), h_pr.size() * sizeof(std::int32_t));
+    put(arch.offsets, h_off.data(), h_off.size() * sizeof(std::uint32_t));
+    put(arch.legal_count, h_lc.data(), h_lc.size());
+    put(arch.chosen_idx, h_ch.data(), h_ch.size());
+    put(arch.round_id, h_rd.data(), h_rd.size());
+    put(arch.d_ranks4, h_rk.data(), h_rk.size());
+    put(arch.step_flags, h_fl.data(), h_fl.size());
+    put(arch.actor_cand_logp, h_lp.data(), h_lp.size() * sizeof(float));
+    put(arch.kyoku_start_p4, h_qk.data(), h_qk.size() * sizeof(float));
+    put(arch.old_value4_logits, h_vl.data(), h_vl.size() * sizeof(float));
+    put(arch.ret_v4, h_ret.data(), h_ret.size() * sizeof(float));
+    put(arch.adv, h_adv.data(), h_adv.size() * sizeof(float));
+    put(arch.priv_f32, h_priv.data(), h_priv.size() * sizeof(float));
+    put(arch.desc_i8, h_desc.data(), h_desc.size());
+
+    V71PpoOptions opt{};
+    opt.enable_vrpo = true;
+    opt.vrpo_rank = 8;
+    opt.vrpo_steps_per_gen = 2;
+    opt.vrpo_lr = 1.0e-3F;
+    opt.grp_blend = 0.0F;
+    V71RlPhaseValues ph{};
+    ph.lambda_sp = 8.0F;
+    ph.lambda_lg = 8.0F;
+    V71VrpoQHeadTrainer tr(opt.vrpo_rank, kD, kA, 12345ULL, nullptr);
+    V71VrpoGenDiag dg0{};
+    // Step 0 saddle-free zero-residual init -> Q(s, a) == V_priv_ema(s) -> q_adv_mean == 0.
+    tr.compute_adv_and_blend(arch, kD, static_cast<int>(kG), opt, ph, 0.0F, dg0, nullptr);
+    EXPECT_NEAR(dg0.q_adv_mean, 0.0, 1.0e-5);
+    Vf adv_unblended(kD);
+    cuda_check(
+        cudaMemcpy(adv_unblended.data(), arch.adv, kD * sizeof(float), cudaMemcpyDeviceToHost),
+        "vrpo adv d2h"
+    );
+    EXPECT_FLOAT_EQ(adv_unblended[0], 0.5F);
+
+    V71VrpoGenDiag dg1{};
+    tr.compute_adv_and_blend(arch, kD, static_cast<int>(kG), opt, ph, 0.5F, dg1, nullptr);
+    tr.train_gen(arch, kD, opt, ph, 77ULL, nullptr, dg1, nullptr);
+    EXPECT_EQ(dg1.q_steps, 2U);
+    EXPECT_EQ(tr.opt_step(), 2U);
+    EXPECT_GT(dg1.q_loss, 0.0);
+    EXPECT_TRUE(std::isfinite(dg1.q_loss) && std::isfinite(dg1.q_grad_norm));
+    Vf adv_blended(kD);
+    cuda_check(
+        cudaMemcpy(adv_blended.data(), arch.adv, kD * sizeof(float), cudaMemcpyDeviceToHost),
+        "vrpo adv blend d2h"
+    );
+    EXPECT_NE(adv_blended[0], 0.5F);
+
+    const fs::path sp = fs::temp_directory_path() /
+        ("h3_v71_vrpo_test_" + std::to_string(::getpid()) + ".vrpo_q.safetensors");
+    tr.save_safetensors(sp, 42U, nullptr);
+    V71VrpoQHeadTrainer tr2(opt.vrpo_rank, kD, kA, 99999ULL, nullptr);
+    EXPECT_TRUE(tr2.load_safetensors(sp, /*reset_opt=*/false, nullptr));
+    EXPECT_EQ(tr2.opt_step(), 2U);
+    Vf p1(tr.total_numel()), p2(tr2.total_numel());
+    cuda_check(
+        cudaMemcpy(p1.data(), tr.param_base(), p1.size() * sizeof(float), cudaMemcpyDeviceToHost),
+        "vrpo p1"
+    );
+    cuda_check(
+        cudaMemcpy(p2.data(), tr2.param_base(), p2.size() * sizeof(float), cudaMemcpyDeviceToHost),
+        "vrpo p2"
+    );
+    EXPECT_EQ(p1, p2);
+    EXPECT_TRUE(tr2.load_safetensors(sp, /*reset_opt=*/true, nullptr));
+    EXPECT_EQ(tr2.opt_step(), 0U);
+    fs::remove(sp);
+}
+
+TEST(V71Phase5, StyleShapingChosenKindAndActorOnlyGae) {
+    const auto agg = canonical_style_shaping(ExploiterRole::StyleAggro);
+    const auto men = canonical_style_shaping(ExploiterRole::StyleMenzen);
+    const auto def = canonical_style_shaping(ExploiterRole::StyleDefense);
+    // Passing a call (ck=2) gets 0 even if call was legal; calling Pon (ck=5) gets call_bonus.
+    EXPECT_FLOAT_EQ(compute_style_shaping_for_action_kind(agg, 2, 0U, false), 0.0F);
+    EXPECT_FLOAT_EQ(compute_style_shaping_for_action_kind(agg, 5, 0U, false), agg.call_bonus);
+    EXPECT_FLOAT_EQ(compute_style_shaping_for_action_kind(men, 3, 0U, false), men.riichi_bonus);
+    // Normal discard (ck=0) while kStepFlagRiichiDeclared is set must NOT re-grant riichi_bonus.
+    EXPECT_FLOAT_EQ(
+        compute_style_shaping_for_action_kind(men, 0, kStepFlagRiichiDeclared, false),
+        0.0F
+    );
+    EXPECT_FLOAT_EQ(
+        compute_style_shaping_for_action_kind(def, 0, kStepFlagDealtIn, false),
+        def.deal_in_penalty
+    );
+
+    // 2-step trajectory: dec 0 (lc=2, chose Riichi ck=3) -> dec 1 (lc=1, forced post-riichi
+    // tsumogiri that dealt in via kStepFlagDealtIn).
+    const Vi32 hd{1, -1, -1, -1}, pr{-1, 0};
+    const Vu8 lc{2U, 1U}, ch{1U, 0U}, rd{0U, 0U}, rk{3U, 1U, 2U, 4U};
+    const Vu8 fl{0U, kStepFlagDealtIn};
+    const Vu32 off{0U, 2U};
+    std::vector<std::int8_t> desc(3U * 16U, 0);
+    desc[1U * 16U + 1U] = 3;  // dec 0 chosen candidate 1 = kKindRiichiDiscard
+    desc[2U * 16U + 1U] = 1;  // dec 1 forced candidate 0 = kKindTsumogiri
+    const Vf ov4(8U, 0.25F);
+    const DBuf d_hd(hd), d_pr(pr);
+    const DBuf d_lc(lc), d_ch(ch), d_rd(rd), d_rk(rk), d_fl(fl);
+    const DBuf d_off(off);
+    const DBuf d_desc(desc);
+    const DBuf d_ov(ov4);
+    DBuf<float> adv0(2U), adv1(2U), ret0(8U), ret1(8U), z0(4U * sz(kCrnKeyCount)),
+        z1(4U * sz(kCrnKeyCount));
+
+    V71RlAdvConfig cfg_base{1, 2, 1, 1.0F, 0.95F, 8.0F, 0.0F, 1.0e-4F};
+    cfg_base.form_b_delta = false;
+    V71RlAdvViews vw0{d_hd, d_pr, d_lc, d_rd, d_fl, N, N, d_ov, N, d_rk, adv0, ret0, N, N, N};
+    vw0.crn_kyoku_z = z0;
+    vw0.offsets = d_off;
+    vw0.desc_i8 = d_desc;
+    vw0.chosen_idx = d_ch;
+    launch_v71_semi_mdp_gae_grp(cfg_base, vw0);
+
+    V71RlAdvConfig cfg_sty = cfg_base;
+    cfg_sty.style_riichi_bonus = 0.08F;
+    cfg_sty.style_deal_in_penalty = -0.12F;
+    cfg_sty.style_clip_abs = 0.25F;
+    V71RlAdvViews vw1 = vw0;
+    vw1.adv_out = adv1;
+    vw1.ret_v4_out = ret1;
+    vw1.crn_kyoku_z = z1;
+    launch_v71_semi_mdp_gae_grp(cfg_sty, vw1);
+
+    const Vf a0 = adv0.host(), a1 = adv1.host();
+    EXPECT_EQ(ret0.host(), ret1.host());
+    EXPECT_EQ(z0.host(), z1.host());
+    EXPECT_FLOAT_EQ(a1[1], 0.0F);
+    EXPECT_NEAR(a1[0] - a0[0], 0.08F + 0.95F * (-0.12F), 1.0e-5F);
+}
+
+TEST(V71Phase5, Phase5bCliNoLambdaCapPfspWeightsAndAtomicPromote) {
+    const auto opt = parse_v71_ppo_options({
+        "hydra3",
+        "--v71",
+        "--init",
+        "in.safetensors",
+        "--out",
+        "out.safetensors",
+        "--eval-ref",
+        "main.safetensors",
+        "--vrpo",
+        "--vrpo-blend",
+        "0.4",
+        "--vrpo-rank",
+        "16",
+        "--exploiter-role",
+        "style_defense",
+        "--style-deal-in-pen",
+        "-0.15",
+        "--lambda-p1",
+        "15.0",
+        "--lambda-p2",
+        "15.0",
+        "--lambda-p3",
+        "15.0",
+        "--no-lambda-sp-cap",
+        "--league-readonly",
+        "--pfsp-no-anchor-slot",
+        "--league-rescan-every",
+        "5",
+    });
+    EXPECT_TRUE(opt.enable_vrpo && opt.no_lambda_sp_cap && opt.league_readonly);
+    EXPECT_TRUE(opt.pfsp_no_anchor_slot && opt.league_rescan_every == 5);
+    EXPECT_FLOAT_EQ(opt.vrpo_blend, 0.4F);
+    EXPECT_EQ(opt.vrpo_rank, 16);
+    EXPECT_FLOAT_EQ(opt.style_call_bonus, -0.03F);
+    EXPECT_FLOAT_EQ(opt.style_deal_in_penalty, -0.15F);
+    EXPECT_EQ(opt.eval_ref_ckpt, fs::path("main.safetensors"));
+
+    V71PpoOptions capped = opt;
+    capped.no_lambda_sp_cap = false;
+    EXPECT_FLOAT_EQ(compute_v71_rl_phase(capped, 400U, 0, 500U).lambda_sp, 9.0F);
+    EXPECT_FLOAT_EQ(compute_v71_rl_phase(opt, 400U, 0, 500U).lambda_sp, 15.0F);
+
+    const fs::path td = fs::temp_directory_path() / ("h3_v71_p5b_" + std::to_string(::getpid()));
+    const fs::path exp = td / "exp", lg = td / "league";
+    const fs::path anc = td / "anc.safetensors", mb = td / "main.safetensors";
+    fs::create_directories(exp);
+    fs::create_directories(lg);
+    std::ofstream(anc, std::ios::binary) << "ANC";
+    std::ofstream(mb, std::ios::binary) << "MAIN";
+    V71ExploiterManager mgr(exp, anc, mb, 10U, -1.0);
+    mgr.register_slot("def_a", ExploiterRole::StyleDefense);
+    mgr.register_slot("def_b", ExploiterRole::StyleDefense);
+    mgr.record_step("def_a", 0.5);
+    mgr.record_anchor_eval("def_a", -20.0);  // fails anchor floor gate
+    mgr.record_step("def_b", 0.5);
+    mgr.record_anchor_eval("def_b", -4.0);  // passes anchor floor gate
+    std::ofstream(mgr.next_ckpt_path("def_a", 25U), std::ios::binary) << "CKPT_A";
+    std::ofstream(mgr.next_ckpt_path("def_b", 25U), std::ios::binary) << "CKPT_B";
+    V71PfspPool pool(lg, PrecisionMode::Fp32);
+    EXPECT_EQ(mgr.promote_ready_to_pool(pool, 25U, lg, -12.0), 1U);
+    EXPECT_TRUE(fs::is_regular_file(lg / "exploiter_def_b_c0_g25.safetensors"));
+    EXPECT_FALSE(fs::exists(lg / "exploiter_def_a_c0_g25.safetensors"));
+    EXPECT_FALSE(fs::exists(lg / "exploiter_def_b_c0_g25.safetensors.tmp"));
+    fs::remove_all(td);
 }
 
 }  // namespace

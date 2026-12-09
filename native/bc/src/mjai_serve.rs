@@ -52,7 +52,44 @@ enum LiveEvent {
 fn tid136(t: u8, c: u8) -> u8 {
     match t { 34 => 16, 35 => 52, 36 => 88, f if is_five_face(f) => f * 4 + 1 + (c % 3), f => f * 4 + (c % 4) }
 }
-fn eval_win(st: &WireState, seat: usize, win_t: u8, is_tsumo: bool, chankan: bool) -> bool {
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H3MjaiOorasuMeta {
+    pub valid: u8,
+    pub is_all_last: u8,
+    pub seat: u8,
+    pub dealer: u8,
+    pub round_num: u8,
+    pub kyotaku: u8,
+    pub honba: u8,
+    pub live_wall: u8,
+    pub riichi_accepted: u8,
+    pub can_ron: u8,
+    pub can_tsumo: u8,
+    pub ron_target_seat: u8,
+    pub init_wind4: [u8; 4],
+    pub scores4: [i32; 4],
+    pub ron_pts: i32,
+    pub ron_pts_ura1: i32,
+    pub tsumo_basic_pts: i32,
+    pub tsumo_basic_ura1: i32,
+    pub win_han: u8,
+    pub win_fu: u8,
+    pub win_yakuman: u8,
+    pub pad0: u8,
+}
+
+fn basic_pts_han_fu(han: u32, fu: u32) -> i32 {
+    if han >= 13 { return 8000; }
+    if han >= 11 { return 6000; }
+    if han >= 8 { return 4000; }
+    if han >= 6 { return 3000; }
+    if han >= 5 { return 2000; }
+    ((fu as i32) * (1i32 << (han.min(4) + 2))).min(2000)
+}
+fn ceil100(v: i32) -> i32 { ((v + 99) / 100) * 100 }
+
+fn eval_win_result(st: &WireState, seat: usize, win_t: u8, is_tsumo: bool, chankan: bool) -> riichienv_core::types::WinResult {
     let mut hc = st.hand_with_red[seat];
     if is_tsumo && hc[usize::from(win_t)] > 0 { hc[usize::from(win_t)] -= 1; }
     let mut tiles = Vec::with_capacity(14);
@@ -79,9 +116,12 @@ fn eval_win(st: &WireState, seat: usize, win_t: u8, is_tsumo: bool, chankan: boo
         houtei: !is_tsumo && !chankan && st.live_wall == 0 && !st.is_after_kan,
         rinshan: is_tsumo && st.is_after_kan,
         tsumo_first_turn: is_tsumo && st.is_first_turn && st.river_len[seat] == 0 && !st.any_calls,
-        riichi_sticks: u32::from(st.kyotaku), honba: u32::from(st.honba), ..Default::default()
+        riichi_sticks: 0, honba: 0, ..Default::default()
     };
-    HandEvaluator::new(tiles, melds).calc(tid136(win_t, 0), dora, Vec::new(), Some(cond)).is_win
+    HandEvaluator::new(tiles, melds).calc(tid136(win_t, 0), dora, Vec::new(), Some(cond))
+}
+fn eval_win(st: &WireState, seat: usize, win_t: u8, is_tsumo: bool, chankan: bool) -> bool {
+    eval_win_result(st, seat, win_t, is_tsumo, chankan).is_win
 }
 fn is_agari_with(h34: &[u8; TILE_FACES], extra: Option<u8>) -> bool {
     let mut h = Hand { counts: *h34 };
@@ -482,6 +522,75 @@ impl LiveGame {
         self.last_legal = legal;
         Ok(EncodedDecision { tokens_bf16, actions_i8: act_i32.iter().map(|&v| v as i8).collect(), legal_count: lcnt as u8, action_ids: (0..lcnt).map(|r| act_i32[r * ACTION_WIDTH] as u8).collect() })
     }
+    pub(crate) fn oorasu_meta(&self) -> H3MjaiOorasuMeta {
+        let Some(st) = self.state.as_ref() else {
+            return H3MjaiOorasuMeta { ron_target_seat: 255, ..Default::default() };
+        };
+        let me = self.player_id;
+        let is_dlr = me == usize::from(st.dealer);
+        let can_ron = self.last_legal[ACTION_RON] && self.pending_resp.is_some();
+        let can_tsumo = self.last_legal[ACTION_TSUMO] && st.last_draw >= 0;
+        let mut out = H3MjaiOorasuMeta {
+            valid: 1,
+            is_all_last: u8::from(st.round_index >= 7),
+            seat: me as u8,
+            dealer: st.dealer,
+            round_num: st.round_index,
+            kyotaku: st.kyotaku,
+            honba: st.honba,
+            live_wall: st.live_wall,
+            riichi_accepted: u8::from(st.riichi_accepted[me]),
+            can_ron: u8::from(can_ron),
+            can_tsumo: u8::from(can_tsumo),
+            ron_target_seat: self.pending_resp.map_or(255, |pr| pr.discarder as u8),
+            init_wind4: st.init_wind,
+            scores4: st.scores,
+            ron_pts: 0,
+            ron_pts_ura1: 0,
+            tsumo_basic_pts: 0,
+            tsumo_basic_ura1: 0,
+            win_han: 0,
+            win_fu: 0,
+            win_yakuman: 0,
+            pad0: 0,
+        };
+        if out.is_all_last == 0 || (!can_ron && !can_tsumo) {
+            return out;
+        }
+        if can_ron && let Some(pr) = self.pending_resp {
+            let res = eval_win_result(st, me, pr.tile37, false, pr.is_chankan);
+            if res.is_win {
+                let ron0 = res.ron_agari as i32;
+                let ron1 = if res.yakuman {
+                    ron0
+                } else {
+                    let b1 = basic_pts_han_fu(res.han + 1, res.fu);
+                    ceil100(b1 * if is_dlr { 6 } else { 4 }).max(ron0)
+                };
+                out.ron_pts = ron0;
+                out.ron_pts_ura1 = ron1;
+                out.win_han = res.han.min(255) as u8;
+                out.win_fu = res.fu.min(255) as u8;
+                out.win_yakuman = u8::from(res.yakuman);
+            }
+        } else if can_tsumo && st.last_draw >= 0 {
+            let res = eval_win_result(st, me, st.last_draw as u8, true, false);
+            if res.is_win {
+                let b0 = if is_dlr {
+                    (res.tsumo_agari_ko as i32) / 2
+                } else {
+                    (res.tsumo_agari_oya as i32) / 2
+                };
+                let b1 = if res.yakuman { b0 } else { basic_pts_han_fu(res.han + 1, res.fu).max(b0) };
+                out.tsumo_basic_pts = b0;
+                out.tsumo_basic_ura1 = b1;
+                out.win_han = res.han.min(255) as u8;
+                out.win_fu = res.fu.min(255) as u8;
+                out.win_yakuman = u8::from(res.yakuman);
+            }
+        }
+        out
+    }
     pub(crate) fn action_to_mjai_json(&mut self, action_id: u8) -> Result<String, String> {
         let act = usize::from(action_id);
         let is_v71 = self.v71_table.is_some();
@@ -564,6 +673,9 @@ impl H3MjaiSession {
     }
     pub(crate) fn format_action(&mut self, slot: usize, act: u8) -> Result<String, String> {
         self.slots.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| format!("slot {slot} uninitialized"))?.action_to_mjai_json(act)
+    }
+    pub(crate) fn oorasu_meta(&self, slot: usize) -> Result<H3MjaiOorasuMeta, String> {
+        Ok(self.slots.get(slot).and_then(Option::as_ref).ok_or_else(|| format!("slot {slot} uninitialized"))?.oorasu_meta())
     }
 }
 
@@ -852,5 +964,59 @@ mod tests {
             assert!(n_ok >= 1, "expected >= 1 real Houou game tested in v7.1");
             assert!(total_riichi >= 1, "expected >= 1 fused Riichi turn tested in real Houou games");
         }
+    }
+
+    #[test]
+    fn live_session_v71_oorasu_meta_ron_and_tsumo_exact_scores() {
+        let mut s = H3MjaiSession::new_v71(None).expect("v71 session");
+        s.reset_game(0, 1).unwrap();
+        // South 4 (round_index=7), seat 1 non-dealer with open tanyao/pinfu/dora Ron (30fu 2han = 2000).
+        let evs = concat!(
+            r#"[{"type":"start_kyoku","bakaze":"S","kyoku":4,"honba":1,"kyoutaku":1,"oya":3,"#,
+            r#""scores":[31900,28000,20100,20000],"dora_marker":"1m","#,
+            r#""tehais":[["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["2m","3m","4m","2p","3p","4p","6p","7p","8p","2s","3s","5s","5s"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},"#,
+            r#"{"type":"tsumo","actor":0,"pai":"?"},{"type":"dahai","actor":0,"pai":"4s","tsumogiri":true}]"#
+        );
+        let enc = s.encode(0, evs).unwrap();
+        assert!(enc.action_ids.contains(&(ACTION_RON as u8)));
+        let m = s.oorasu_meta(0).unwrap();
+        assert_eq!(m.valid, 1);
+        assert_eq!(m.is_all_last, 1);
+        assert_eq!(m.round_num, 7);
+        assert_eq!(m.seat, 1);
+        assert_eq!(m.dealer, 3);
+        assert_eq!(m.honba, 1);
+        assert_eq!(m.kyotaku, 1);
+        assert_eq!(m.can_ron, 1);
+        assert_eq!(m.can_tsumo, 0);
+        assert_eq!(m.ron_target_seat, 0);
+        // Tanyao (1) + Pinfu (1) + Sanshoku (2) + Dora 2m (1) = 5 han (Mangan) = 8000 pts (excl. honba/kyotaku); +1 ura -> Haneman = 12000!
+        assert_eq!(m.ron_pts, 8000);
+        assert_eq!(m.ron_pts_ura1, 12000);
+        assert_eq!(m.scores4, [31900, 28000, 20100, 20000]);
+
+        // Tsumo exact basic_pts test (after seat 1's first discard so Chihou does not fire):
+        // Menzen Tsumo (1) + Tanyao (1) + Pinfu (1) + Sanshoku (2) + Dora 2m (1) = 6 han -> Haneman (basic=3000 -> 3000/6000).
+        s.reset_game(1, 1).unwrap();
+        let evs_tsumo = concat!(
+            r#"[{"type":"start_kyoku","bakaze":"S","kyoku":4,"honba":1,"kyoutaku":0,"oya":3,"#,
+            r#""scores":[31900,28000,20100,20000],"dora_marker":"1m","#,
+            r#""tehais":[["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["2m","3m","4m","2p","3p","4p","6p","7p","8p","2s","3s","5s","5s"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},"#,
+            r#"{"type":"tsumo","actor":1,"pai":"9p"},{"type":"dahai","actor":1,"pai":"9p","tsumogiri":true},"#,
+            r#"{"type":"tsumo","actor":1,"pai":"4s"}]"#
+        );
+        let enc_t = s.encode(1, evs_tsumo).unwrap();
+        assert!(enc_t.action_ids.contains(&(ACTION_TSUMO as u8)));
+        let mt = s.oorasu_meta(1).unwrap();
+        assert_eq!(mt.can_tsumo, 1);
+        assert_eq!(mt.win_yakuman, 0);
+        assert_eq!(mt.tsumo_basic_pts, 3000);
+        assert_eq!(mt.tsumo_basic_ura1, 3000);
     }
 }

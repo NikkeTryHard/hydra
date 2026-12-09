@@ -31,7 +31,7 @@ use self::index::{
     CorpusManifest, build_manifest_filtered, compute_filter_sig, load_manifest_checked,
     save_manifest, shuffle_strings,
 };
-pub use self::mjai_serve::H3MjaiSession;
+pub use self::mjai_serve::{H3MjaiOorasuMeta, H3MjaiSession};
 use self::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TOKEN_ELEMS};
 use self::mahjax_wire_v71::TOKEN_ELEMS_V71;
 use self::replay::{EncodedGame, replay_mjai_jsonl};
@@ -1297,6 +1297,38 @@ pub unsafe extern "C" fn h3_mjai_session_format_action(
         *json_len_out = bytes.len();
     }
     0
+}
+
+/// Reads exact All-Last (Oorasu) metadata & deterministic Ron/Tsumo win scores for `slot`.
+///
+/// # Safety
+/// `s` and `meta_out` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_oorasu_meta(
+    s: *const H3MjaiSession,
+    slot: u32,
+    meta_out: *mut H3MjaiOorasuMeta,
+) -> c_int {
+    clear_last_error();
+    if s.is_null() || meta_out.is_null() {
+        set_last_error("session and meta_out must not be null".to_owned());
+        return -1;
+    }
+    // SAFETY: Caller passed a valid live `H3MjaiSession` pointer.
+    let sess = unsafe { &*s };
+    match sess.oorasu_meta(slot as usize) {
+        Ok(m) => {
+            // SAFETY: Caller provided valid writable `meta_out`.
+            unsafe {
+                *meta_out = m;
+            }
+            0
+        }
+        Err(e) => {
+            set_last_error(e);
+            -1
+        }
+    }
 }
 
 #[repr(C)]

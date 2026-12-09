@@ -151,6 +151,7 @@ class Hydra3MjaiLogEngine:
         temperature: float = 0.0,
         seed: int = 42,
         name: str = "hydra3_v71",
+        extra_args: list[str] | None = None,
     ) -> None:
         self.engine_type = "mjai-log"
         self.name = name
@@ -177,6 +178,8 @@ class Hydra3MjaiLogEngine:
             cmd.append("--greedy")
         else:
             cmd.extend(["--no-greedy", "--temperature", str(temperature)])
+        if extra_args:
+            cmd.extend(extra_args)
 
         self.proc = subprocess.Popen(
             cmd,
@@ -373,6 +376,15 @@ def _run_single_shard(args: argparse.Namespace) -> dict[str, Any]:
     eng_mortal = MortalV4Engine(
         brain, dqn, device, f"mortal_{mortal_label}", enable_amp=args.mortal_amp
     )
+    hydra_extra: list[str] = []
+    if getattr(args, "oorasu_pmcpa", False):
+        hydra_extra.append("--oorasu-pmcpa")
+        if getattr(args, "oorasu_tau", None) is not None:
+            hydra_extra.extend(["--oorasu-tau", str(args.oorasu_tau)])
+        if getattr(args, "oorasu_lambda", None) is not None:
+            hydra_extra.extend(["--oorasu-lambda", str(args.oorasu_lambda)])
+        if getattr(args, "oorasu_grp", ""):
+            hydra_extra.extend(["--oorasu-grp", str(args.oorasu_grp)])
     eng_hydra = Hydra3MjaiLogEngine(
         hydra3_bin=args.hydra_bin,
         ckpt_path=args.hydra_ckpt,
@@ -382,6 +394,7 @@ def _run_single_shard(args: argparse.Namespace) -> dict[str, Any]:
         temperature=0.0,
         seed=args.seed_start,
         name="hydra3_v71",
+        extra_args=hydra_extra,
     )
 
     tmp_base = args.tmp_dir or None
@@ -513,6 +526,14 @@ def main() -> int:
     ap.add_argument("--seed-start", type=int, default=90000)
     ap.add_argument("--seed-key", type=int, default=0x51A7)
     ap.add_argument("--max-batch", type=int, default=128)
+    ap.add_argument(
+        "--oorasu-pmcpa",
+        action="store_true",
+        help="Enable Phase-5C exact All-Last Oorasu pMCPA override in hydra3 mjai-serve",
+    )
+    ap.add_argument("--oorasu-tau", type=float, default=None)
+    ap.add_argument("--oorasu-lambda", type=float, default=None)
+    ap.add_argument("--oorasu-grp", default="")
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--shard-out", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -561,6 +582,9 @@ def main() -> int:
 
                 def _run_worker(spec: tuple[int, int, int]) -> dict[str, Any]:
                     wid, s_start, n_blk = spec
+                    # Stagger worker CUDA context & cuBLAS handle init to prevent sm_120 MPS storms.
+                    if wid > 0:
+                        time.sleep(0.5 * wid)
                     out_p = os.path.join(tmp_dir, f"shard_{wid}.json")
                     cmd = [
                         sys.executable,
@@ -596,12 +620,43 @@ def main() -> int:
                     ]
                     if args.mortal_amp:
                         cmd.append("--mortal-amp")
-                    p = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                    if p.returncode != 0:
+                    if args.oorasu_pmcpa:
+                        cmd.append("--oorasu-pmcpa")
+                        if args.oorasu_tau is not None:
+                            cmd.extend(["--oorasu-tau", str(args.oorasu_tau)])
+                        if args.oorasu_lambda is not None:
+                            cmd.extend(["--oorasu-lambda", str(args.oorasu_lambda)])
+                        if args.oorasu_grp:
+                            cmd.extend(["--oorasu-grp", str(args.oorasu_grp)])
+                    transient_markers = (
+                        "CUBLAS_STATUS_INTERNAL_ERROR",
+                        "CUDNN_STATUS_INTERNAL_ERROR",
+                        "CUDA error",
+                        "out of memory",
+                    )
+                    max_attempts = 3
+                    last_p: subprocess.CompletedProcess[str] | None = None
+                    for attempt in range(1, max_attempts + 1):
+                        p = subprocess.run(
+                            cmd, env=env, capture_output=True, text=True, check=False
+                        )
+                        last_p = p
+                        if p.returncode == 0:
+                            break
+                        combined = (p.stderr or "") + "\n" + (p.stdout or "")
+                        if attempt < max_attempts and any(m in combined for m in transient_markers):
+                            print(
+                                f"  [worker {wid}] transient CUDA error on attempt {attempt}/{max_attempts}; "
+                                f"retrying in {3 * attempt}s...",
+                                flush=True,
+                            )
+                            time.sleep(3.0 * attempt)
+                            continue
                         raise RuntimeError(
-                            f"Worker {wid} failed (rc={p.returncode}):\n"
+                            f"Worker {wid} failed (rc={p.returncode}, attempt={attempt}):\n"
                             f"STDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
                         )
+                    assert last_p is not None and last_p.returncode == 0
                     d = json.loads(Path(out_p).read_text(encoding="utf-8"))
                     print(
                         f"  [worker {wid}] done: {4 * n_blk} hanchans in {d['wall_sec']:.1f}s "

@@ -2,11 +2,13 @@
 
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <numbers>
 #include <numeric>
+#include <print>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -21,6 +23,7 @@
 #include "hydra3/v71/h100_opt.cuh"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl_state.hpp"
+#include "hydra3/v71/vrpo_trainer.hpp"
 #include "v71_ppo_graph_h100.hpp"
 
 namespace hydra3::v71 {
@@ -1118,6 +1121,13 @@ void save_v71_ppo_companions(
         sv(".ema.safetensors", refs.actor_ema, nullptr);
         sv(".priv.safetensors", refs.priv_critic, refs.priv_opt);
         sv(".priv_ema.safetensors", refs.priv_ema, nullptr);
+        if (refs.vrpo != nullptr) {
+            refs.vrpo->save_safetensors(
+                comp_path(main_ckpt_path, ".vrpo_q.safetensors"),
+                base_meta.updates,
+                stream
+            );
+        }
         if (refs.crn_ema != nullptr || refs.ent_state != nullptr) {
             write_rl_json(
                 comp_path(main_ckpt_path, ".rl_state.json"),
@@ -1132,7 +1142,8 @@ bool load_v71_ppo_companions(
     const Path& init_ckpt_path,
     const CR& refs,
     bool reset_opt,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::uint64_t expected_updates
 ) {
     if (init_ckpt_path.empty()) {
         return false;
@@ -1143,7 +1154,17 @@ bool load_v71_ppo_companions(
         if (pp == nullptr || !std::filesystem::is_regular_file(p, ec) || ec) {
             return false;
         }
-        load_v71_checkpoint(p, *pp, op, nullptr, stream);
+        CM cm{};
+        load_v71_checkpoint(p, *pp, op, &cm, stream);
+        if (expected_updates > 0U && cm.updates != expected_updates) {
+            std::println(
+                stderr,
+                "[v71 ppo warn] companion {} updates={} != main updates={}",
+                p.filename().string(),
+                cm.updates,
+                expected_updates
+            );
+        }
         return true;
     };
     const bool ok0 = ld(".ema.safetensors", refs.actor_ema, nullptr);
@@ -1162,14 +1183,25 @@ bool load_v71_ppo_companions(
         }
         cuda_check(cudaStreamSynchronize(stream), "v71 priv_ema fallback sync");
     }
+    bool ok_vrpo = false;
+    if (refs.vrpo != nullptr) {
+        ok_vrpo = refs.vrpo->load_safetensors(
+            comp_path(init_ckpt_path, ".vrpo_q.safetensors"),
+            reset_opt,
+            stream
+        );
+    }
+    if (reset_opt && refs.crn_ema != nullptr) {
+        *refs.crn_ema = V71CrnEmaState{};
+    }
     const Path stp = comp_path(init_ckpt_path, ".rl_state.json");
     std::error_code ec;
-    const bool ok3 = (refs.crn_ema != nullptr || refs.ent_state != nullptr) &&
+    const bool ok3 = !reset_opt && (refs.crn_ema != nullptr || refs.ent_state != nullptr) &&
         std::filesystem::is_regular_file(stp, ec) && !ec;
     if (ok3) {
         read_rl_json(stp, refs.crn_ema, refs.ent_state);
     }
-    return ok0 || ok1 || ok2 || ok3;
+    return ok0 || ok1 || ok2 || ok3 || ok_vrpo;
 }
 
 double compute_v71_adamw_momentum_snr(const PP& params, const OS& opt, cudaStream_t stream) {

@@ -164,7 +164,7 @@ struct V71RlPhaseValues {
             ? o.ppo_lambda_p1
             : ((done_gen * 3U < 2U * tg) ? o.ppo_lambda_p2 : o.ppo_lambda_p3);
         const float lam_lg = (done_gen * 3U >= 2U * tg) ? o.ppo_lambda_lg_p3 : lam;
-        v.lambda_sp = std::min(lam, 9.0F);
+        v.lambda_sp = o.no_lambda_sp_cap ? lam : std::min(lam, 9.0F);
         v.lambda_lg = lam_lg;
         v.kl_ema = o.kl_ema_coef;
         v.kl_bc = o.kl_bc_coef;
@@ -198,7 +198,7 @@ struct V71RlPhaseValues {
         v.critic_ema_decay = std::min(0.995F, o.critic_ema_decay + 0.002F * t);
     } else {
         const float t = std::min(1.0F, static_cast<float>(done_gen - p_end_b) / 150.0F);
-        v.lambda_sp = std::min(o.ppo_lambda_p3, 9.0F);
+        v.lambda_sp = o.no_lambda_sp_cap ? o.ppo_lambda_p3 : std::min(o.ppo_lambda_p3, 9.0F);
         v.lambda_lg = o.ppo_lambda_p2 + t * (o.ppo_lambda_lg_p3 - o.ppo_lambda_p2);
         v.kl_ema = o.kl_ema_coef * 1.25F;
         v.kl_bc = o.kl_bc_coef * (0.40F - 0.15F * t);
@@ -305,8 +305,10 @@ private:
     std::unique_ptr<GpuReplayState> gpu_state_;
 };
 
+class V71VrpoQHeadTrainer;
+
 // Companion checkpoint save/load for Stage-2 RL resume fidelity (EMA, priv critic,
-// priv Polyak EMA, CRN EMAs, adaptive entropy state).
+// priv Polyak EMA, optional Phase-5A VRPO Q-head, CRN EMAs, adaptive entropy state).
 struct V71PpoCompanionRefs {
     V71PolicyParams* actor_ema = nullptr;
     V71PolicyParams* priv_critic = nullptr;
@@ -314,6 +316,7 @@ struct V71PpoCompanionRefs {
     V71OptimState* priv_opt = nullptr;
     V71CrnEmaState* crn_ema = nullptr;
     V71AdaptiveEntropyState* ent_state = nullptr;
+    V71VrpoQHeadTrainer* vrpo = nullptr;
 };
 
 void save_v71_ppo_companions(
@@ -327,7 +330,8 @@ bool load_v71_ppo_companions(
     const std::filesystem::path& init_ckpt_path,
     const V71PpoCompanionRefs& refs,
     bool reset_opt,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::uint64_t expected_updates = 0U
 );
 
 // Computes AdamW momentum L2 SNR = ||m||_2 / sqrt(sum(v) + 1e-12) over encoder params.

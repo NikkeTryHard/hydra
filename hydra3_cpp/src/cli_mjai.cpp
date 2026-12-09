@@ -20,6 +20,7 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/model.hpp"
+#include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
@@ -51,6 +52,7 @@ struct ServeOptions {
     int max_batch = 64;
     float temperature = 0.0F;
     std::uint64_t seed = 1ULL;
+    v71::V71OorasuOptions oorasu{};
 };
 
 struct StateReq {
@@ -91,6 +93,15 @@ ServeOptions parse_serve_options(const std::vector<std::string>& args) {
             opt.temperature = parse_nonneg_float(require_arg(args, i, "--temperature"), "--temp");
         } else if (a == "--seed") {
             opt.seed = parse_u64(require_arg(args, i, "--seed"), "--seed");
+        } else if (a == "--oorasu-pmcpa") {
+            opt.oorasu.enabled = true;
+        } else if (a == "--oorasu-tau") {
+            opt.oorasu.tau_al = parse_nonneg_float(require_arg(args, i, "--oorasu-tau"), "--tau");
+        } else if (a == "--oorasu-lambda") {
+            opt.oorasu.ppo_lambda =
+                parse_nonneg_float(require_arg(args, i, "--oorasu-lambda"), "--oorasu-lambda");
+        } else if (a == "--oorasu-grp") {
+            opt.oorasu.grp_path = std::string(require_arg(args, i, "--oorasu-grp"));
         } else if (!a.starts_with("--") && opt.ckpt_path.empty()) {
             opt.ckpt_path = std::string(a);
         } else {
@@ -453,6 +464,7 @@ struct MjaiServer {
     std::unique_ptr<v71::V71SharedForwardWorkspace> v71_sh_ws;
     std::unique_ptr<v71::V71RolloutGraphRunner> v71_gr_run;
     std::unique_ptr<v71::V71PolicyRunner> v71_runner;
+    std::unique_ptr<v71::V71OorasuPmcpaRunner> oorasu_runner;
     cudaStream_t serve_stream = nullptr;
     GpuArena arena;
     float* d_tf = nullptr;
@@ -474,6 +486,7 @@ struct MjaiServer {
     std::unique_ptr<PinnedBuffer<std::uint8_t>> h_lg_pin;
     std::unique_ptr<PinnedBuffer<float>> h_lo_pin;
     std::vector<std::uint8_t> h_ai;
+    std::vector<v71::V71OorasuDecisionMeta> h_oorasu;
     std::vector<std::uint8_t> slots;
     std::uint64_t rng = 1ULL;
 
@@ -539,6 +552,10 @@ MjaiServer::MjaiServer(ServeOptions o)
         }
         v71_params = v71::load_v71_checkpoint_new(opt.ckpt_path, opt.v71_prec, nullptr, nullptr);
         v71_runner = std::make_unique<v71::V71PolicyRunner>(32U * 1024U * 1024U, false);
+        if (opt.oorasu.enabled) {
+            oorasu_runner = std::make_unique<v71::V71OorasuPmcpaRunner>(opt.oorasu, opt.max_batch);
+            h_oorasu.resize(mb_u);
+        }
         if (h100_fast) {
             cuda_check(
                 cudaStreamCreateWithFlags(&serve_stream, cudaStreamNonBlocking),
@@ -758,6 +775,49 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
             );
         }
         cuda_check(cudaMemcpy(lo_base, d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+    }
+    if (oorasu_runner && oorasu_runner->enabled()) {
+        for (std::size_t i = 0U; i < n; ++i) {
+            H3MjaiOorasuMeta raw{};
+            v71::V71OorasuDecisionMeta m{};
+            if (lg_base[i] >= 2U &&
+                h3_mjai_session_oorasu_meta(slot_session(stv[i].slot), stv[i].slot, &raw) == 0) {
+                m.valid = raw.valid;
+                m.is_all_last = raw.is_all_last;
+                m.seat = raw.seat;
+                m.dealer = raw.dealer;
+                m.round_num = raw.round_num;
+                m.kyotaku = raw.kyotaku;
+                m.honba = raw.honba;
+                m.live_wall = raw.live_wall;
+                m.riichi_accepted = raw.riichi_accepted;
+                m.can_ron = raw.can_ron;
+                m.can_tsumo = raw.can_tsumo;
+                m.ron_target_seat = raw.ron_target_seat;
+                for (std::size_t p = 0U; p < 4U; ++p) {
+                    m.init_wind4[p] = raw.init_wind4[p];
+                    m.scores4[p] = raw.scores4[p];
+                }
+                m.ron_pts = raw.ron_pts;
+                m.ron_pts_ura1 = raw.ron_pts_ura1;
+                m.tsumo_basic_pts = raw.tsumo_basic_pts;
+                m.tsumo_basic_ura1 = raw.tsumo_basic_ura1;
+                m.win_han = raw.win_han;
+                m.win_fu = raw.win_fu;
+                m.win_yakuman = raw.win_yakuman;
+            }
+            h_oorasu[i] = m;
+        }
+        (void)oorasu_runner->apply_host_logits(
+            std::span<const v71::V71OorasuDecisionMeta>(h_oorasu.data(), n),
+            std::span<const std::uint32_t>(of_base, n),
+            std::span<const std::uint8_t>(lg_base, n),
+            std::span<const std::uint8_t>(h_ai.data(), n * max_cand),
+            /*is_action_kind=*/false,
+            max_cand,
+            lo_base,
+            h100_fast ? serve_stream : nullptr
+        );
     }
     std::array<char, 256U> buf{};
     for (std::size_t i = 0U; i < n; ++i) {

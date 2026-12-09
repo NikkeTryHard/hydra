@@ -37,6 +37,16 @@ __device__ __forceinline__ u8 decode_honba_bf16(u16 bits) {
     return static_cast<u8>(min(max(h, 0), 15));
 }
 
+__device__ __forceinline__ void atomic_or_u8(u8* base, u32 idx, u8 mask) {
+    if (base == nullptr || mask == 0U) {
+        return;
+    }
+    const auto addr = reinterpret_cast<std::uintptr_t>(base + idx);
+    auto* word = reinterpret_cast<u32*>(addr & ~std::uintptr_t{3U});
+    const u32 shift = static_cast<u32>(addr & 3U) * 8U;
+    atomicOr(word, static_cast<u32>(mask) << shift);
+}
+
 void d2h(void* h, const void* d, sz n, cudaStream_t st) {
     cuda_check(cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, st), "v71_rollout d2h");
     cuda_check(cudaStreamSynchronize(st), "v71_rollout sync");
@@ -148,7 +158,7 @@ struct SpOut {
     struct {
         i32 *ext = nullptr, *prev = nullptr, *head = nullptr;
         u32* cur = nullptr;
-        float *lp = nullptr, *av4 = nullptr, *av4_logits = nullptr;
+        float *lp = nullptr, *av4 = nullptr, *av4_logits = nullptr, *cand_lp = nullptr;
     } o{};
 
     struct {
@@ -165,6 +175,7 @@ __global__ void __launch_bounds__(128, 4) v71_gp_k(const float* s, const u16* sl
 // 1 CTA/decision: samples, reserves archive via atomicCAS, packs tokens, or writes ref log_softmax.
 __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
     __shared__ u32 s_da[2];
+    __shared__ float s_lse;
     const int d = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
     const int lc = (d < in.td) ? static_cast<int>(in.t.legal_count[d]) : 0;
     if (lc <= 0 || (out.o.ext == nullptr && tid >= 32)) {
@@ -212,8 +223,22 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
         }
         fl = __reduce_or_sync(0xFFFFFFFFU, fl);
         if (tid == 0) {
+            s_lse = lse;
             const u32 cr = off + static_cast<u32>(ch), lcu = static_cast<u32>(lc);
             out.o.ext[sl] = static_cast<u8>(in.t.desc_i8[static_cast<sz>(cr) * 16U]);
+            if (in.t.desc_i8[static_cast<sz>(cr) * 16U + 1U] == 9 && out.o.head != nullptr &&
+                out.a.step_flags != nullptr && out.a.round_id != nullptr) {
+                const int src_rel = static_cast<int>(in.t.desc_i8[static_cast<sz>(cr) * 16U + 2U]);
+                if (src_rel >= 1 && src_rel <= 3) {
+                    const u32 ls =
+                        (static_cast<u32>(in.t.seat[d]) + static_cast<u32>(src_rel)) & 3U;
+                    const i32 ld = out.o.head[static_cast<u32>(sl) * 4U + ls];
+                    if (ld >= 0 && static_cast<u32>(ld) < in.cap_d &&
+                        out.a.round_id[ld] == in.t.round_id[d]) {
+                        atomic_or_u8(out.a.step_flags, static_cast<u32>(ld), kStepFlagDealtIn);
+                    }
+                }
+            }
             auto* cur64 = reinterpret_cast<ull*>(out.o.cur);
             s_da[0] = 0xFFFFFFFFU;
             for (ull old = atomicAdd(cur64, 0ULL), got = 0ULL;; old = got) {
@@ -241,7 +266,7 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
                     out.g.honba[dst] =
                         decode_honba_bf16(in.t.tokens[static_cast<sz>(d) * kTokE + 2444U]);
                 }
-                out.a.step_flags[dst] = in.t.step_flags[d];
+                atomic_or_u8(out.a.step_flags, dst, in.t.step_flags[d]);
                 out.g.win[dst] = static_cast<u8>((fl & 1U) ? 1U : 0U);
                 out.g.cat[dst] = (fl & 2U)
                     ? kEntCatRiichi
@@ -261,6 +286,12 @@ __global__ void __launch_bounds__(kThr, 4) v71_sp_sample_k(SpIn in, SpOut out) {
     const u64 du = dst, su = sl, ds = static_cast<u64>(d);
     pk::pack_token_block_v71_bf16(in.t.tokens + ds * kTokE, out.g.ptok + du * 2080U);
     ccp(out.a.desc_i8, in.t.desc_i8, dact * 16ULL, off * 16ULL, lc * 16);
+    if (out.o.cand_lp != nullptr) {
+        for (int k = tid; k < lc; k += kThr) {
+            out.o.cand_lp[dact + static_cast<u32>(k)] =
+                in.lg[off + static_cast<u32>(k)] * in.it - s_lse;
+        }
+    }
     ccp(out.pb.priv_f32, in.pb.priv_f32, du * 160ULL, su * 160ULL, 160);
     ccp(out.pb.b1_owner_u8, in.pb.b1_owner_u8, du * 34ULL, su * 34ULL, 34);
     ccp(out.pb.b2a_tenpai_u8, in.pb.b2a_tenpai_u8, du * 3ULL, su * 3ULL, 3);
@@ -405,7 +436,12 @@ void launch_v71_extract_kyoku_summary(
 
 }  // namespace kernels
 
-V71SemiMdpArchive::V71SemiMdpArchive(u32 cap_dec_in, u32 cap_act_in, int max_games_in)
+V71SemiMdpArchive::V71SemiMdpArchive(
+    u32 cap_dec_in,
+    u32 cap_act_in,
+    int max_games_in,
+    bool alloc_vrpo_cand_logp
+)
     : cap_dec(cap_dec_in), cap_act(cap_act_in), max_games(max_games_in) {
     if (cap_dec == 0U || cap_act == 0U || max_games <= 0) {
         throw std::invalid_argument("V71SemiMdpArchive capacities must be positive");
@@ -422,6 +458,9 @@ V71SemiMdpArchive::V71SemiMdpArchive(u32 cap_dec_in, u32 cap_act_in, int max_gam
         rp(p, arena, cd * 4U, c, old_value4, old_value4_logits, kyoku_start_p4, kyoku_term_p4);
         rp(p, arena, cd * 4U, c, ret_v4);
         rp(p, arena, ca, c, anchor_cand_logp, ema_cand_logp);
+        if (alloc_vrpo_cand_logp) {
+            rp(p, arena, ca, c, actor_cand_logp);
+        }
         rp(p, arena, cd * kPrivFeatDim, c, priv_f32);
         rp(p, arena, cd * kTileFaces, c, b1_owner_u8);
         rp(p, arena, cd * 3U, c, b2a_tenpai_u8, b2b_waits_u64);
@@ -445,6 +484,7 @@ void V71SemiMdpArchive::reset_cursors(cudaStream_t s) {
         const sz crn = static_cast<sz>(max_games) * 4U * static_cast<sz>(kCrnKeyCount);
         zm(d_cursors, 0, 16U, s);
         zm(traj_head, 0xFF, static_cast<sz>(max_games) * 16U, s);
+        zm(step_flags, 0, static_cast<sz>(cap_dec), s);
         zm(d_sigma_sp, 0, 8U, s);
         zm(crn_opp_seen, 0, crn, s);
         zm(d_crn_stats, 0, 16U * sizeof(float), s);
@@ -679,7 +719,8 @@ V71RolloutStats V71RolloutCollector::collect_self_play(
          a.d_cursors,
          a.old_logp,
          a.old_value4,
-         a.old_value4_logits},
+         a.old_value4_logits,
+         a.actor_cand_logp},
         {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category, a.honba_id}
     };
     const float it = 1.0F / temp;

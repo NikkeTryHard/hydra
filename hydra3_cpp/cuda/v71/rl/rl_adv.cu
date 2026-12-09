@@ -130,6 +130,29 @@ __device__ __forceinline__ F4 load_p_ema(const AdvVw& v, i32 d, F4 qk) {
     return (v.old_value4 != nullptr) ? load_f4(v.old_value4, d) : F4{0.25F, 0.25F, 0.25F, 0.25F};
 }
 
+__device__ __forceinline__ float style_shaping_step(const AdvCfg& cfg, const AdvVw& v, i32 d) {
+    int ck = -1;
+    if (v.offsets != nullptr && v.desc_i8 != nullptr && v.chosen_idx != nullptr) {
+        const u32 lc = v.legal_count[d];
+        const u32 ch = v.chosen_idx[d];
+        if (lc > 0U && ch < lc) {
+            const sz row = static_cast<sz>(v.offsets[d]) + static_cast<sz>(ch);
+            ck = static_cast<int>(v.desc_i8[row * 16U + 1U]);
+        }
+    }
+    const u8 fl = (v.step_flags != nullptr) ? v.step_flags[d] : u8{0U};
+    const bool is_call = (ck == 4 || ck == 5 || ck == 6);  // Chi / Pon / Daiminkan
+    const bool is_riichi = (ck == 3);  // RiichiDiscard (strictly chosen action)
+    const bool opp_r = is_call && ((fl & kStepFlagOppRiichi) != 0U);
+    const bool dealt_in = ((fl & kStepFlagDealtIn) != 0U);
+    const float raw = (is_call ? cfg.style_call_bonus : 0.0F) +
+        (is_riichi ? cfg.style_riichi_bonus : 0.0F) +
+        (opp_r ? cfg.style_opp_riichi_call_penalty : 0.0F) +
+        (dealt_in ? cfg.style_deal_in_penalty : 0.0F);
+    const float bnd = fmaxf(cfg.style_clip_abs, 0.0F);
+    return isfinite(raw) ? fminf(fmaxf(raw, -bnd), bnd) : 0.0F;
+}
+
 __device__ __forceinline__ float select_beta(const std::array<float, 4>& b, int m) {
     return (m >= 3) ? b[3] : ((m == 2) ? b[2] : ((m == 1) ? b[1] : 0.0F));
 }
@@ -337,8 +360,12 @@ __global__ void __launch_bounds__(kAdvThreads, 4) v71_semi_mdp_gae_grp_kernel(Ad
                       inv_b * g.v2 + blend * kt0.v2,
                       inv_b * g.v3 + blend * kt0.v3}
                  : g;
+    const bool has_style = (cfg.style_clip_abs > 0.0F) &&
+        (cfg.style_call_bonus != 0.0F || cfg.style_riichi_bonus != 0.0F ||
+         cfg.style_opp_riichi_call_penalty != 0.0F || cfg.style_deal_in_penalty != 0.0F);
     float v_next = cfg.form_b_delta ? 0.0F : utility_f4(t, eff_lambda(cfg, v, d), ctr);
-    float gae = 0.0F, kyoku_r = cfg.form_b_delta ? 0.0F : v_next, earliest_dv = 0.0F;
+    float gae = 0.0F, style_gae = 0.0F, kyoku_r = cfg.form_b_delta ? 0.0F : v_next;
+    float earliest_dv = 0.0F;
     bool has_next = false, next_rstart = false;
     int next_key = -1, cur_key_crn = crn_key(v, d);
 
@@ -360,13 +387,14 @@ __global__ void __launch_bounds__(kAdvThreads, 4) v71_semi_mdp_gae_grp_kernel(Ad
                           inv_b * g.v3 + blend * kt.v3}
                      : g;
             if (cfg.form_b_delta) {
-                v_next = gae = kyoku_r = 0.0F;
+                v_next = gae = style_gae = kyoku_r = 0.0F;
             } else {
                 const float u_t = utility_f4(t, lam, ctr);
                 if (vgrp) {
                     gae = 0.0F;
                     v_next = u_t;
                 }
+                style_gae = 0.0F;
                 kyoku_r = u_t;
             }
             earliest_dv = 0.0F;
@@ -379,6 +407,10 @@ __global__ void __launch_bounds__(kAdvThreads, 4) v71_semi_mdp_gae_grp_kernel(Ad
             v.ret_v4_out[rb + 1U] = t.v1;
             v.ret_v4_out[rb + 2U] = t.v2;
             v.ret_v4_out[rb + 3U] = t.v3;
+        }
+
+        if (has_style) {
+            style_gae = style_shaping_step(cfg, v, d) + gae_disc * style_gae;
         }
 
         if (v.legal_count[d] <= 1U) {
@@ -403,7 +435,7 @@ __global__ void __launch_bounds__(kAdvThreads, 4) v71_semi_mdp_gae_grp_kernel(Ad
                                                   : 0.0F;
                 gae = (cfg.gamma * v_next - cur_v) + gae_disc * gae;
             }
-            v.adv_out[d] = gae;
+            v.adv_out[d] = has_style ? (gae + style_gae) : gae;
             put_opt(v.actor_weight_out, d, 1.0F);
             put_opt(v.critic_weight_out, d, 1.0F);
             v_next = cur_v;

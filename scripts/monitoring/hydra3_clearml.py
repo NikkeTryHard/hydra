@@ -2137,6 +2137,17 @@ def _report_ppo_gen_event(task: Any, rec: dict[str, Any], state: dict[str, Any])
     if "pfsp_pool_size" in rec:
         rep("PPO/PFSP Pool Size", "pfsp_pool_size", rec.get("pfsp_pool_size"), "pfsp_pool_size")
 
+    # 8b. Phase-5A VRPO / Q-Boosting & Phase-5B Style/Exploiter scalars (scale-separated).
+    for key in ("vrpo_q_loss", "vrpo_q_grad_norm"):
+        if key in rec:
+            rep("PPO/VRPO Q Head", key, rec.get(key), key)
+    for key in ("vrpo_blend", "vrpo_adv_std", "vrpo_q_adv_mean"):
+        if key in rec:
+            rep("PPO/VRPO Advantage", key, rec.get(key), key)
+    for key in ("style_reward_mean", "style_dealt_in_rate"):
+        if key in rec:
+            rep("PPO/Style Shaping", key, rec.get(key), key)
+
     # 9. Throughput & Timing (from nested `telemetry` or top-level `rec`)
     for key in ("e2e_wall_dec_per_s", "e2e_dec_per_s", "learner_dec_per_s", "rollout_dec_per_s"):
         if key in telem:

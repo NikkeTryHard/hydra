@@ -116,6 +116,38 @@ __device__ __forceinline__ u8 decode_honba_bf16(u16 bits) {
     return static_cast<u8>(min(max(h, 0), 15));
 }
 
+__device__ __forceinline__ void atomic_or_u8(u8* base, u32 idx, u8 mask) {
+    if (base == nullptr || mask == 0U) {
+        return;
+    }
+    const auto addr = reinterpret_cast<std::uintptr_t>(base + idx);
+    auto* word = reinterpret_cast<u32*>(addr & ~std::uintptr_t{3U});
+    const u32 shift = static_cast<u32>(addr & 3U) * 8U;
+    atomicOr(word, static_cast<u32>(mask) << shift);
+}
+
+__device__ __forceinline__ void mark_ron_loser_dev(
+    const std::int8_t* desc_row,
+    u8 actor_seat,
+    u8 cur_round,
+    u16 gsl,
+    u32 cap_d,
+    const i32* traj_head,
+    const u8* round_id,
+    u8* step_flags
+) {
+    if (desc_row[1] == 9 && traj_head != nullptr && step_flags != nullptr && round_id != nullptr) {
+        const int src_rel = static_cast<int>(desc_row[2]);
+        if (src_rel >= 1 && src_rel <= 3) {
+            const u32 ls = (static_cast<u32>(actor_seat) + static_cast<u32>(src_rel)) & 3U;
+            const i32 ld = traj_head[static_cast<u32>(gsl) * 4U + ls];
+            if (ld >= 0 && static_cast<u32>(ld) < cap_d && round_id[ld] == cur_round) {
+                atomic_or_u8(step_flags, static_cast<u32>(ld), kStepFlagDealtIn);
+            }
+        }
+    }
+}
+
 void d2h(void* h, const void* d, sz n, cudaStream_t st) {
     cuda_check(cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, st), "v71_league d2h");
     cuda_check(cudaStreamSynchronize(st), "v71_league sync");
@@ -367,6 +399,7 @@ struct SampOut {
         i32 *ext = nullptr, *prev = nullptr, *head = nullptr;
         u32* cur = nullptr;
         float *lp = nullptr, *av4 = nullptr, *av4_logits = nullptr, *opp_v4 = nullptr;
+        float* cand_lp = nullptr;
     } o{};
 
     struct {
@@ -379,6 +412,7 @@ struct SampOut {
 // (cur == nullptr: writes ONLY ext[sl] at identical temperature, zero archive writes).
 __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut out) {
     __shared__ u32 s_da[2];
+    __shared__ float s_lse;
     const int si = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
     const int lc = (si < in.sub_n) ? static_cast<int>(in.sb.lc[si]) : 0;
     if (lc <= 0 || (out.o.cur == nullptr && tid >= 32)) {
@@ -419,9 +453,20 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
             pfx += __shfl_sync(0xFFFFFFFFU, cdf, 31);
         }
         const u32 cr = off + static_cast<u32>(ch);
+        const std::int8_t* cr_desc = in.sb.desc + static_cast<sz>(cr) * 16U;
         if (out.o.cur == nullptr) {
             if (tid == 0) {
-                out.o.ext[sl] = static_cast<u8>(in.sb.desc[static_cast<sz>(cr) * 16U]);
+                out.o.ext[sl] = static_cast<u8>(cr_desc[0]);
+                mark_ron_loser_dev(
+                    cr_desc,
+                    in.t.seat[d],
+                    in.t.round_id[d],
+                    gsl,
+                    in.cap_d,
+                    out.o.head,
+                    out.a.round_id,
+                    out.a.step_flags
+                );
                 const u32 oci = (in.opp_ci != nullptr) ? in.opp_ci[si] : static_cast<u32>(si);
                 if (oci != 0xFFFFFFFFU && in.v4 != nullptr && out.o.opp_v4 != nullptr &&
                     out.g.opp_seen != nullptr) {
@@ -444,7 +489,19 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
         }
         fl = __reduce_or_sync(0xFFFFFFFFU, fl);
         if (tid == 0) {
-            out.o.ext[sl] = static_cast<u8>(in.sb.desc[static_cast<sz>(cr) * 16U]);
+            const float lse = mx + logf(se);
+            s_lse = lse;
+            out.o.ext[sl] = static_cast<u8>(cr_desc[0]);
+            mark_ron_loser_dev(
+                cr_desc,
+                in.t.seat[d],
+                in.t.round_id[d],
+                gsl,
+                in.cap_d,
+                out.o.head,
+                out.a.round_id,
+                out.a.step_flags
+            );
             auto* cur64 = reinterpret_cast<ull*>(out.o.cur);
             const u32 lcu = static_cast<u32>(lc);
             s_da[0] = 0xFFFFFFFFU;
@@ -473,12 +530,16 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
                     out.g.honba[dst] =
                         decode_honba_bf16(in.t.tokens[static_cast<sz>(d) * kTokE + 2444U]);
                 }
-                out.a.step_flags[dst] = static_cast<u8>(in.t.step_flags[d] | kStepFlagIsLeague);
+                atomic_or_u8(
+                    out.a.step_flags,
+                    dst,
+                    static_cast<u8>(in.t.step_flags[d] | kStepFlagIsLeague)
+                );
                 out.g.win[dst] = static_cast<u8>((fl & 1U) ? 1U : 0U);
                 out.g.cat[dst] = (fl & 2U)
                     ? kEntCatRiichi
                     : ((fl & 8U) ? kEntCatKan : ((fl & 4U) ? kEntCatCall : kEntCatDiscard));
-                out.o.lp[dst] = in.sb.lg[cr] * in.it - (mx + logf(se));
+                out.o.lp[dst] = in.sb.lg[cr] * in.it - lse;
                 const u32 key = static_cast<u32>(gsl) * 4U + static_cast<u32>(st);
                 out.o.prev[dst] = out.o.head[key];
                 out.o.head[key] = static_cast<i32>(dst);
@@ -493,6 +554,12 @@ __global__ void __launch_bounds__(kThr, 4) v71_pfsp_sample_k(SampIn in, SampOut 
     const u64 du = dst, su = sl, ds = d, ss = static_cast<u64>(si);
     pk::pack_token_block_v71_bf16(in.t.tokens + ds * kTokE, out.g.ptok + du * 2080U);
     ccp(out.a.desc_i8, in.sb.desc, dact * 16ULL, off * 16ULL, lc * 16);
+    if (out.o.cand_lp != nullptr) {
+        for (int k = tid; k < lc; k += kThr) {
+            out.o.cand_lp[dact + static_cast<u32>(k)] =
+                in.sb.lg[off + static_cast<u32>(k)] * in.it - s_lse;
+        }
+    }
     ccp(out.pb.priv_f32, in.pb.priv_f32, du * 160ULL, su * 160ULL, 160);
     ccp(out.pb.b1_owner_u8, in.pb.b1_owner_u8, du * 34ULL, su * 34ULL, 34);
     ccp(out.pb.b2a_tenpai_u8, in.pb.b2a_tenpai_u8, du * 3ULL, su * 3ULL, 3);
@@ -796,13 +863,29 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
     const SampOut f_out{
         {nullptr, a.desc_i8, a.offsets, a.legal_count, a.slot, a.seat, a.round_id, a.step_flags},
         {a.priv_f32, a.b1_owner_u8, a.b2a_tenpai_u8, a.b2b_waits_u64},
-        {m.ext, a.prev_dec, a.traj_head, a.d_cursors, a.old_logp, a.old_value4, vl, nullptr},
+        {m.ext,
+         a.prev_dec,
+         a.traj_head,
+         a.d_cursors,
+         a.old_logp,
+         a.old_value4,
+         vl,
+         nullptr,
+         a.actor_cand_logp},
         {a.packed_tokens, a.chosen_idx, a.is_win_choice, a.ent_category, a.honba_id, nullptr}
     };
     const SampOut o_out{
+        {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, a.round_id, a.step_flags},
         {},
-        {},
-        {m.ext, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, a.crn_opp_v4_logits},
+        {m.ext,
+         nullptr,
+         a.traj_head,
+         nullptr,
+         nullptr,
+         nullptr,
+         nullptr,
+         a.crn_opp_v4_logits,
+         nullptr},
         {nullptr, nullptr, nullptr, nullptr, nullptr, a.crn_opp_seen}
     };
     const bool cap_opp_v4 = (a.crn_opp_v4_logits != nullptr) && (a.crn_opp_seen != nullptr);
@@ -1045,7 +1128,7 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
                             ov4,
                             odi,
                             game_slot_offset,
-                            0U,
+                            cd,
                             0U,
                             turn,
                             0ULL,
@@ -1178,7 +1261,7 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
                         m.run_fwd(run, cand, m.cws, opi, {nullptr, m.o_v4, nullptr, nullptr}, s);
                     }
                 }
-                SampIn osi{m.cv, {}, m.opp, ov4, odi, soff, 0U, 0U, turn, aseed, it, m.opp_ci};
+                SampIn osi{m.cv, {}, m.opp, ov4, odi, soff, cd, 0U, turn, aseed, it, m.opp_ci};
                 v71_pfsp_sample_k<<<od, kThr, 0U, s>>>(osi, o_out);
             }
             cuda_check(cudaGetLastError(), "v71_pfsp_sample_k");

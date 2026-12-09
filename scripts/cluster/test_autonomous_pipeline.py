@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/cluster/autonomous_pipeline_driver.py."""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CLUSTER_DIR = Path(__file__).resolve().parent
+if str(CLUSTER_DIR) not in sys.path:
+    sys.path.insert(0, str(CLUSTER_DIR))
+
+import autonomous_pipeline_driver as apd  # noqa: E402
+
+
+def _write_fake_safetensors(path: Path, updates: int) -> None:
+    hdr = json.dumps({"__metadata__": {"updates": str(updates)}}).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+
+
+class AutonomousPipelineTests(unittest.TestCase):
+    def test_companion_verification_and_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src" / "latest.safetensors"
+            _write_fake_safetensors(src, 420)
+            _write_fake_safetensors(root / "src" / "latest.ema.safetensors", 420)
+            _write_fake_safetensors(root / "src" / "latest.priv_critic.safetensors", 420)
+            ok, u, msg = apd.verify_checkpoint_and_companions(src)
+            self.assertTrue(ok, msg)
+            self.assertEqual(u, 420)
+
+            # Corrupt companion mismatch must be caught.
+            _write_fake_safetensors(root / "src" / "latest.ema.safetensors", 415)
+            ok2, _, msg2 = apd.verify_checkpoint_and_companions(src)
+            self.assertFalse(ok2)
+            self.assertIn("mismatch", msg2)
+
+            # Fix and test atomic companion copy.
+            _write_fake_safetensors(root / "src" / "latest.ema.safetensors", 420)
+            dst = root / "dst" / "copied.safetensors"
+            apd.copy_ckpt_with_companions(src, dst)
+            self.assertTrue((root / "dst" / "copied.ema.safetensors").exists())
+            ok3, u3, _ = apd.verify_checkpoint_and_companions(dst)
+            self.assertTrue(ok3)
+            self.assertEqual(u3, 420)
+
+    def test_sha_verification_mismatch_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "hydra3"
+            fake_bin.write_bytes(b"ELF_FAKE_BINARY")
+            good_sha = apd.sha256_file(fake_bin)
+            out_bin, _ = apd.stage_nvme_assets(
+                fake_bin, good_sha, root / "missing.tar", root / "work", dry_run=True
+            )
+            self.assertEqual(out_bin, fake_bin)
+            with self.assertRaises(RuntimeError):
+                apd.stage_nvme_assets(
+                    fake_bin, "0" * 64, root / "missing.tar", root / "work", dry_run=True
+                )
+
+    def test_active_lock_stale_cleanup_and_handoff_detect(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            s2 = root / "s2"
+            pr.mkdir()
+            s2.mkdir()
+            (pr / ".active_job.lock").write_text(json.dumps({"job_id": "999999"}), encoding="utf-8")
+            with mock.patch.object(apd, "slurm_job_is_active", return_value=False):
+                lk = apd.ActiveJobLock(pr, s2, "100001")
+                lk.acquire()
+                self.assertTrue((pr / ".active_job.lock").exists())
+                self.assertIsNone(lk.handoff_requested_by_other())
+                apd._atomic_write_json(
+                    pr / ".handoff_request.json", {"requested_by": "100002", "ts_unix": 1.0}
+                )
+                with mock.patch.object(apd, "slurm_job_is_active", return_value=True):
+                    self.assertEqual(lk.handoff_requested_by_other(), "100002")
+                lk.release()
+                self.assertFalse((pr / ".active_job.lock").exists())
+
+    def test_red_circuit_breaker_halts_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["auto_chain_sbatch"] = False
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+
+            s2_dir = Path(plan["stage2"]["run_dir"])
+            (s2_dir / "ckpts").mkdir(parents=True)
+            _write_fake_safetensors(s2_dir / "ckpts" / "bc_anchor.safetensors", 0)
+            (s2_dir / "metrics.jsonl").write_text(
+                '{"event":"ppo_gen","generation":1}\n', encoding="utf-8"
+            )
+
+            with mock.patch.object(apd, "run_audit_check", return_value=("RED", ["NAN_LOSS"], [])):
+                drv = apd.AutonomousPipelineDriver(
+                    plan_p, pr, root / "work", "200001", dry_run=True
+                )
+                rc = drv.run()
+            self.assertEqual(rc, 2)
+            self.assertTrue((pr / "PIPELINE_HALTED_RED.json").exists())
+
+            # Second job must refuse to run while RED sentinel exists.
+            drv2 = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "200002", dry_run=True)
+            self.assertEqual(drv2.run(), 2)
+
+    def test_dry_run_full_stage_progression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["auto_chain_sbatch"] = False
+            plan["phase5b"]["cycles"] = 1
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+
+            s2_dir = Path(plan["stage2"]["run_dir"])
+            (s2_dir / "ckpts").mkdir(parents=True)
+            _write_fake_safetensors(s2_dir / "ckpts" / "bc_anchor.safetensors", 0)
+
+            with (
+                mock.patch.object(apd, "run_audit_check", return_value=("HEALTHY", [], [])),
+                mock.patch.object(
+                    apd.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+                ),
+            ):
+                drv = apd.AutonomousPipelineDriver(
+                    plan_p, pr, root / "work", "300001", dry_run=True
+                )
+                rc = drv.run()
+            self.assertEqual(rc, 0)
+            st = json.loads((pr / "pipeline_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["stage"], "completed")
+            self.assertTrue((pr / "FINAL_CHAMPION_REPORT.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

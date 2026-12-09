@@ -50,6 +50,7 @@ inline constexpr int kRlMetAnchorKlFwd = 30, kRlMetAnchorKlJsd = 31;
 // Step flags (`step_flags[d]`) and 4-category action entropy buckets:
 inline constexpr std::uint8_t kStepFlagRoundStart = 1U << 0U, kStepFlagRiichiDeclared = 1U << 1U;
 inline constexpr std::uint8_t kStepFlagOppRiichi = 1U << 2U, kStepFlagIsLeague = 1U << 3U;
+inline constexpr std::uint8_t kStepFlagDealtIn = 1U << 4U;
 inline constexpr std::uint8_t kEntCatDiscard = 0U, kEntCatCall = 1U;
 inline constexpr std::uint8_t kEntCatRiichi = 2U, kEntCatKan = 3U;
 
@@ -84,8 +85,9 @@ struct V71SemiMdpArchive {
     std::int32_t *prev_dec = nullptr, *traj_head = nullptr;
     float *adv = nullptr, *ret_v4 = nullptr, *actor_weight = nullptr, *critic_weight = nullptr;
 
-    // Dual-anchor per-candidate log-prob caches (exact full-support KL):
-    float *anchor_cand_logp = nullptr, *ema_cand_logp = nullptr;
+    // Dual-anchor per-candidate log-prob caches (exact full-support KL) & optional Phase-5A VRPO
+    // behaviour-policy per-candidate log-probs (allocated only when alloc_vrpo_cand_logp=true):
+    float *anchor_cand_logp = nullptr, *ema_cand_logp = nullptr, *actor_cand_logp = nullptr;
 
     // Episode-level outcomes, cursors & all-4-seat CRN kyoku-residual caches:
     std::int32_t* d_scores4 = nullptr;  // [max_games, 4]
@@ -95,7 +97,12 @@ struct V71SemiMdpArchive {
     float *crn_opp_v4_logits = nullptr, *d_crn_stats = nullptr;
 
     V71SemiMdpArchive() = default;
-    V71SemiMdpArchive(std::uint32_t cap_dec_in, std::uint32_t cap_act_in, int max_games_in);
+    V71SemiMdpArchive(
+        std::uint32_t cap_dec_in,
+        std::uint32_t cap_act_in,
+        int max_games_in,
+        bool alloc_vrpo_cand_logp = false
+    );
 
     void reset_cursors(cudaStream_t stream = nullptr);
 };
@@ -222,6 +229,12 @@ struct V71RlAdvConfig {
     std::array<float, 4> crn_beta_lg{};  // [1..3] = beta_hat_m for m=1,2,3 siblings (LG)
     float crn_mu_sp = 0.0F;
     float crn_mu_lg = 0.0F;
+    // Optional Phase-5B actor-only style shaping (never alters ret_v4_out or crn_kyoku_z):
+    float style_call_bonus = 0.0F;
+    float style_riichi_bonus = 0.0F;
+    float style_opp_riichi_call_penalty = 0.0F;
+    float style_deal_in_penalty = 0.0F;
+    float style_clip_abs = 0.25F;
 };
 
 struct V71RlAdvViews {
@@ -245,6 +258,9 @@ struct V71RlAdvViews {
     const float* old_value4_logits = nullptr;  // optional [num_decs, 4] raw delta_z_psi
     float* crn_kyoku_z = nullptr;  // optional [num_games * 4 * kCrnKeyCount] residual E_j
     float* crn_stats_out = nullptr;  // optional [16] sufficient stats for cross-gen EMA
+    const std::uint32_t* offsets = nullptr;  // optional [num_decs] for Phase-5B style shaping
+    const std::int8_t* desc_i8 = nullptr;  // optional [cand_cap, 16] for Phase-5B style shaping
+    const std::uint8_t* chosen_idx = nullptr;  // optional [num_decs] for Phase-5B style shaping
 };
 
 void launch_v71_semi_mdp_gae_grp(
@@ -618,6 +634,13 @@ public:
     void save_stats_json(const std::filesystem::path& path) const;
     void load_stats_json(const std::filesystem::path& path);
 
+    void set_no_anchor_slot(bool v) noexcept {
+        no_anchor_slot_ = v;
+    }
+
+    void set_opponent_weights(std::vector<std::pair<std::string, double>> weights);
+    void load_opponent_weights_json(const std::filesystem::path& path);
+
     // Selects up to M=4 diverse opponents (Anchor / Recent / Milestone / Hard-PFSP via Wilson-LCB).
     [[nodiscard]] std::vector<V71LeagueSubCohort> sample_sub_cohorts(
         int total_league_games,
@@ -638,6 +661,8 @@ private:
     int max_recent_ = 12;
     int max_milestone_ = 16;
     const V71PolicyParams* anchor_ptr_ = nullptr;
+    bool no_anchor_slot_ = false;
+    std::vector<std::pair<std::string, double>> custom_weights_;
     std::vector<V71PfspEntry> entries_;
 
     [[nodiscard]] const V71PolicyParams* ensure_loaded(V71PfspEntry& e, cudaStream_t stream);
@@ -656,6 +681,8 @@ struct V71EvalResult {
     std::array<double, 4> ref_fuuro_by_round{};
 };
 
+struct V71OorasuOptions;
+
 [[nodiscard]] V71EvalResult evaluate_v71_paired_gpu(
     const mahcu::Tables& tables,
     const V71PolicyParams& candidate,
@@ -665,7 +692,8 @@ struct V71EvalResult {
     std::uint64_t seed,
     PrecisionMode eval_precision = PrecisionMode::Fp32,
     int cohort_blocks = 64,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const V71OorasuOptions* cand_oorasu = nullptr
 );
 
 // Bit-exact multi-GPU paired evaluation: shards wall blocks [0, blocks) contiguously across
@@ -680,7 +708,8 @@ struct V71EvalResult {
     std::uint64_t seed,
     PrecisionMode eval_precision = PrecisionMode::Fp32,
     int cohort_blocks = 64,
-    std::span<const cudaStream_t> streams = {}
+    std::span<const cudaStream_t> streams = {},
+    const V71OorasuOptions* cand_oorasu = nullptr
 );
 
 // 6. Stage-2 PPO v7.1 CLI Options & Entry Points
@@ -716,6 +745,18 @@ struct V71PpoOptions {
     float w_b1_rl = 0.04F, w_b2a_rl = 0.025F, w_b2b_rl = 0.025F, chord_coef = 0.0F;
     bool use_cispo = false, enable_priv_critic = true, reset_opt = false;
     bool eval_at_start = false, telemetry = true, adaptive_entropy = true, drop_small_tail = true;
+    // Phase-5A VRPO / Q-Boosting options (off by default):
+    bool enable_vrpo = false, vrpo_use_huber = false;
+    int vrpo_rank = 32, vrpo_warmup_gens = 10, vrpo_steps_per_gen = 4;
+    float vrpo_blend = 0.5F, vrpo_lr = 3.0e-4F, vrpo_huber_delta = 2.0F;
+    // Phase-5B HBR-PSRO Style Specialists & Exploiters options (off by default):
+    std::filesystem::path eval_ref_ckpt, opponent_weights_json;
+    std::string exploiter_role;
+    float style_call_bonus = 0.0F, style_riichi_bonus = 0.0F;
+    float style_opp_riichi_call_penalty = 0.0F, style_deal_in_penalty = 0.0F;
+    float style_clip_abs = 0.25F;
+    bool no_lambda_sp_cap = false, league_readonly = false, pfsp_no_anchor_slot = false;
+    int league_rescan_every = 0;
     std::string run_id;
     std::uint32_t phase_idx = 0U;
     std::vector<std::string> raw_argv;

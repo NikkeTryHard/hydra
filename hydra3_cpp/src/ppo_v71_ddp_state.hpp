@@ -200,6 +200,7 @@ struct PpoDdpRankState {
 
     std::unique_ptr<V71PolicyParams> act;
     std::unique_ptr<V71PolicyParams> anc;
+    std::unique_ptr<V71PolicyParams> eval_ref;
     std::unique_ptr<V71PolicyParams> ema;
     std::unique_ptr<V71PolicyParams> pbest;
     std::array<std::unique_ptr<V71PolicyParams>, 2U> pr{};
@@ -210,6 +211,7 @@ struct PpoDdpRankState {
     std::unique_ptr<V71PolicyTrainer> trainer;
     std::unique_ptr<V71TrainWorkspace> tws;
     std::unique_ptr<V71CriticReplayFifo> cfifo;
+    std::unique_ptr<V71VrpoQHeadTrainer> vrpo;
 
     V71SemiMdpArchive arch;
     std::unique_ptr<mahcu::CudaBatch> sp_b;
@@ -246,6 +248,7 @@ struct PpoDdpRankState {
     std::vector<PpoPfspCohortObs> lg_obs;
     V71PpoAdvRankStats adv_stats{};
     V71CriticTrainDiag critic_diag{};
+    V71VrpoGenDiag vrpo_diag{};
     std::size_t fifo_samples = 0U;
 
     // Declared last so CUDA graphs destroy before arena/tws/trainer/params.
@@ -274,6 +277,7 @@ struct PpoDdpRankState {
             (void)cudaStreamSynchronize(nccl_s);
         }
         actor_graphs.clear();
+        vrpo.reset();
         cfifo.reset();
         sp_col.reset();
         lg_col.reset();
@@ -289,6 +293,7 @@ struct PpoDdpRankState {
         pr[0].reset();
         pbest.reset();
         ema.reset();
+        eval_ref.reset();
         anc.reset();
         ao.reset();
         act.reset();
@@ -339,10 +344,13 @@ struct PpoDdpShared {
     std::vector<cudaStream_t> nccl_streams;
     std::vector<float*> act_grad_ptrs;
     std::vector<float*> priv_grad_ptrs;
+    std::vector<float*> vrpo_grad_ptrs;
     std::vector<void*> act_f32_ptrs;
     std::vector<void*> ema_f32_ptrs;
     std::vector<void*> priv_f32_ptrs;
     std::vector<void*> priv_ema_f32_ptrs;
+    std::vector<void*> vrpo_param_ptrs;
+    std::vector<void*> vrpo_ema_ptrs;
 
     // Generation-scoped broadcast state written by rank 0 between barriers.
     int local_gen_idx = 0;

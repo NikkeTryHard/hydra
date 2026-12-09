@@ -240,6 +240,9 @@ function(hydra3_define_v71_rl_targets)
         src/cli_ppo_v71.cpp
         src/ppo_exploiters.cpp
         src/ppo_exploiters_psro.cpp
+        src/v71_vrpo_trainer.cpp
+        src/v71_oorasu_pmcpa.cpp
+        src/evaluator_v71.cpp
     )
     target_include_directories(hydra3_v71_rl_host PUBLIC include PRIVATE src)
     target_compile_features(hydra3_v71_rl_host PUBLIC cxx_std_20)

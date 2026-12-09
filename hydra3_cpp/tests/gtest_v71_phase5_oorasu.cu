@@ -11,6 +11,7 @@
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/arch/h100_phase5.cuh"
+#include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/phase5.hpp"
 
 namespace hydra3::v71::test_p5_oorasu_detail {
@@ -556,6 +557,97 @@ TEST(V71Phase5Oorasu, HopperPhase5ParityAndBwdSmemAccum) {
     EXPECT_LE(max_diff(dwa_r.host(), dwa_h.host()), 1.0e-5F);
     EXPECT_LE(max_diff(dup_r.host(), dup_h.host()), 1.0e-5F);
     EXPECT_LE(max_diff(dua_r.host(), dua_h.host()), 1.0e-5F);
+}
+
+TEST(V71Phase5Oorasu, RunnerEndToEndChokugekiMinogashiAndRiichiUraGuard) {
+    V71OorasuOptions opt{};
+    opt.enabled = true;
+    opt.tau_al = 2.0F;
+    opt.ppo_lambda = 8.0F;
+    V71OorasuPmcpaRunner runner(opt, 16);
+
+    // 5 decisions packed at stride 2:
+    //  0: East-4 non-All-Last (must NOT be modified)
+    //  1: South-4 Chokugeki Ron (2,000 on seat 0 flips 2nd->1st +90; prior favors Pass)
+    //  2: South-4 Non-Riichi Minogashi (1,000 Ron locks 4th -120; prior favors Ron)
+    //  3: South-4 Riichi +1 ura guard (2,000 stays 4th, +1 ura 3,900 jumps to 3rd -> take Ron!)
+    //  4: South-4 Riichi true Minogashi (even +1 ura 3,900 stays 4th -> Pass!)
+    std::vector<V71OorasuDecisionMeta> metas(5U);
+    // Dec 0: East 4 (not All-Last)
+    metas[0].valid = 1U;
+    metas[0].is_all_last = 0U;
+    metas[0].round_num = 3U;
+    metas[0].can_ron = 1U;
+    metas[0].ron_pts = 1000;
+    // Dec 1: South 4 Chokugeki
+    metas[1].valid = 1U;
+    metas[1].is_all_last = 1U;
+    metas[1].seat = 1U;
+    metas[1].dealer = 3U;
+    metas[1].round_num = 7U;
+    metas[1].live_wall = 20U;
+    metas[1].can_ron = 1U;
+    metas[1].ron_target_seat = 0U;
+    metas[1].scores4 = {31900, 28000, 20100, 20000};
+    metas[1].ron_pts = 2000;
+    metas[1].ron_pts_ura1 = 3900;
+    // Dec 2: South 4 Non-Riichi Minogashi
+    metas[2].valid = 1U;
+    metas[2].is_all_last = 1U;
+    metas[2].seat = 2U;
+    metas[2].dealer = 3U;
+    metas[2].round_num = 7U;
+    metas[2].live_wall = 24U;
+    metas[2].can_ron = 1U;
+    metas[2].ron_target_seat = 0U;
+    metas[2].scores4 = {36000, 27000, 15000, 22000};
+    metas[2].ron_pts = 1000;
+    metas[2].ron_pts_ura1 = 2000;
+    // Dec 3: South 4 Riichi where +1 ura escapes 4th (21,000 + 3,900 = 24,900 > 23,500)
+    metas[3] = metas[2];
+    metas[3].riichi_accepted = 1U;
+    metas[3].scores4 = {32000, 23500, 21000, 23500};
+    metas[3].ron_pts = 2000;
+    metas[3].ron_pts_ura1 = 3900;
+    // Dec 4: South 4 Riichi where EVEN +1 ura stays 4th (15,000 + 3,900 = 18,900 < 22,000)
+    metas[4] = metas[2];
+    metas[4].riichi_accepted = 1U;
+    metas[4].ron_pts = 2000;
+    metas[4].ron_pts_ura1 = 3900;
+
+    const std::vector<std::uint32_t> offsets{0U, 2U, 4U, 6U, 8U};
+    const std::vector<std::uint8_t> lc{2U, 2U, 2U, 2U, 2U};
+    // MJAI action IDs: [Ron=74, Pass=84] per decision
+    const std::vector<std::uint8_t> codes{74U, 84U, 74U, 84U, 74U, 84U, 74U, 84U, 74U, 84U};
+    std::vector<float> logits{
+        0.5F,
+        -0.5F,  // dec 0 (unchanged)
+        -1.0F,
+        1.5F,  // dec 1 (prior favors Pass -> must flip to Ron!)
+        2.0F,
+        -1.0F,  // dec 2 (prior favors Ron -> must flip to Pass Minogashi!)
+        1.0F,
+        -1.0F,  // dec 3 (Riichi +1 ura escapes 4th -> must stay Ron!)
+        2.0F,
+        -1.0F,  // dec 4 (Riichi even +1 ura locks 4th -> must flip to Pass!)
+    };
+    const std::size_t n_reranked = runner.apply_host_logits(
+        metas,
+        offsets,
+        lc,
+        codes,
+        /*is_action_kind=*/false,
+        /*cand_stride=*/2U,
+        logits.data(),
+        nullptr
+    );
+    EXPECT_EQ(n_reranked, 4U);
+    EXPECT_FLOAT_EQ(logits[0], 0.5F);
+    EXPECT_FLOAT_EQ(logits[1], -0.5F);
+    EXPECT_GT(logits[2], logits[3]);  // Chokugeki Ron beats Pass
+    EXPECT_LT(logits[4], logits[5]);  // Non-Riichi 4th-lock Minogashi beats Ron
+    EXPECT_GT(logits[6], logits[7]);  // Riichi +1 ura guard preserves Ron
+    EXPECT_LT(logits[8], logits[9]);  // Riichi hopeless 4th-lock still Minogashi
 }
 
 }  // namespace

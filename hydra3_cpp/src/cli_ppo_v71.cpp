@@ -323,6 +323,141 @@ void warm_priv(const PP& act, PP& pr, u64 sd, cudaStream_t s) {
     }
 }
 
+[[nodiscard]] V71CheckpointMeta build_ppo_base_meta(
+    const V71PpoOptions& o,
+    const V71CheckpointMeta& imeta,
+    const V71ModelConfig& cfg,
+    u64 sgen,
+    const std::string& isha,
+    const std::string& asha
+) {
+    std::string avj = "[";
+    for (sz i = 0U; i < o.raw_argv.size(); ++i) {
+        avj += (i > 0U ? "," : "") + json_escape(o.raw_argv[i]);
+    }
+    V71CheckpointMeta bm{};
+    tie(bm.config, bm.has_rng, bm.rng_seed) = tuple{cfg, true, o.seed};
+    tie(bm.run_id, bm.phase_idx, bm.cli_argv_json) = tuple{o.run_id, o.phase_idx, avj + ']'};
+    bm.lineage_json = append_resume_lineage_json(imeta.lineage_json, o.phase_idx, sgen, isha);
+    tie(bm.parent_ckpt_path, bm.parent_ckpt_sha256) = tuple{o.init_path.string(), isha};
+    tie(bm.anchor_ckpt_sha256, bm.precision) = tuple{asha, precision_mode_name(o.precision)};
+    return bm;
+}
+
+struct PpoEvalTracker {
+    double best_pt = -1.0e30;
+    bool has_best = false;
+    bool best_pt_ready = true;
+    std::unique_ptr<PP> pbest;
+};
+
+struct PpoEvalTierSpec {
+    std::string_view tier;
+    int every = 0;
+    int blocks = 0;
+    bool is_start = false;
+    u64 dg = 0ULL;
+    const char* tag = "";
+};
+
+template <class SaveFn>
+void run_ppo_eval_tier(
+    const V71PpoOptions& o,
+    const mahcu::Tables& tbv,
+    const PP& act,
+    const PP& eval_ref,
+    const V71OptimState& ao,
+    Run& run,
+    u64 sgen,
+    cudaStream_t raw_s,
+    PpoEvalTracker& trk,
+    const SaveFn& save_m,
+    const PpoEvalTierSpec& sp
+) {
+    const bool due =
+        sp.is_start ? (sp.every > 0) : (sp.every > 0 && (sp.dg % static_cast<u64>(sp.every) == 0U));
+    if (sp.blocks <= 0 || !due) {
+        return;
+    }
+    auto evf = [&](const PP& cand, const PP& ref, const char* tg2, u64 k) {
+        return evaluate_v71_paired_gpu(
+            tbv,
+            cand,
+            ref,
+            run,
+            sp.blocks,
+            derive_seed(o.seed, tg2, k),
+            o.eval_precision,
+            o.eval_cohort_blocks,
+            raw_s
+        );
+    };
+    if (trk.has_best && !trk.best_pt_ready) {
+        trk.best_pt = evf(*trk.pbest, eval_ref, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
+        trk.best_pt_ready = true;
+    }
+    const auto ev = evf(act, eval_ref, sp.tag, sp.dg);
+    std::array<double, 3> m3{trk.has_best ? trk.best_pt : 0.0, 0.0, 0.0};
+    if (sp.tier == "tier2_audit") {
+        m3[1] = evf(act, *trk.pbest, "v71/eval/prev_best", sp.dg).core.delta_pt_10d;
+        m3[2] = evf(act, eval_ref, "v71/eval/fixed", 0U).core.delta_pt_10d - ev.core.delta_pt_10d;
+    }
+    const bool sig = ev.core.has_ci ? (ev.core.ci_high < 0.0) : (ev.core.rank_delta < 0.0);
+    const bool ib = sig && (!trk.has_best || ev.core.delta_pt_10d > trk.best_pt);
+    if (ib) {
+        trk.has_best = true;
+        trk.best_pt_ready = true;
+        tie(trk.best_pt, m3[0]) = tuple{ev.core.delta_pt_10d, ev.core.delta_pt_10d};
+        trk.pbest = clone_p(act, raw_s);
+        if (!o.best_out.empty()) {
+            save_m(o.best_out, sp.dg, true);
+        }
+    }
+    ppo_detail::emit_ppo_eval_json(sp.tier, sp.dg, ao.step(), ev, ib, trk.has_best, m3);
+}
+
+void init_ppo_league_pool(
+    V71PfspPool& pl,
+    const V71PpoOptions& o,
+    const PP* anc,
+    const Path& lstats
+) {
+    pl.set_no_anchor_slot(o.pfsp_no_anchor_slot);
+    if (!o.pfsp_no_anchor_slot) {
+        pl.register_anchor(o.anchor_ckpt.empty() ? o.init_path : o.anchor_ckpt, anc);
+    }
+    pl.scan_directory();
+    if (!o.opponent_weights_json.empty()) {
+        pl.load_opponent_weights_json(o.opponent_weights_json);
+    }
+    pl.load_stats_json(lstats);
+}
+
+template <class SaveFn>
+void maybe_update_ppo_league(
+    const V71PpoOptions& o,
+    V71PfspPool& pl,
+    const Path& lstats,
+    u64 dg,
+    const SaveFn& save_m
+) {
+    if (!o.league_readonly && !o.league_dir.empty() && o.snapshot_every > 0 &&
+        dg % static_cast<u64>(o.snapshot_every) == 0U) {
+        std::filesystem::create_directories(o.league_dir);
+        const bool is_ms = (dg % 50U == 0U) || (dg % static_cast<u64>(o.snapshot_every * 5) == 0U);
+        const auto fname = is_ms ? std::format("ms_gen_{:05d}.safetensors", dg)
+                                 : std::format("gen_{:05d}.safetensors", dg);
+        const auto spp = o.league_dir / fname;
+        save_m(spp, dg, false);
+        pl.register_snapshot(spp, dg, is_ms);
+        pl.save_stats_json(lstats);
+    }
+    if (!o.league_dir.empty() && o.league_rescan_every > 0 &&
+        dg % static_cast<u64>(o.league_rescan_every) == 0U) {
+        pl.scan_directory();
+    }
+}
+
 }  // namespace
 
 int cmd_ppo_v71(const std::vector<std::string>& args) {
@@ -338,6 +473,8 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     if (o.num_gpus > 1) {
         return ppo_detail::cmd_ppo_v71_ddp(o);
     }
+    ppo_detail::reset_v71_ppo_stop_flag();
+    ppo_detail::install_v71_ppo_signal_handlers();
     const mahcu::TableSet tb = cli::load_mahcu_tables(o.tables_dir);
     cudaStream_t raw_s = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&raw_s, cudaStreamNonBlocking), "ppo stream");
@@ -353,6 +490,9 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         return ok ? load_v71_checkpoint_new(p, o.precision, nullptr, raw_s) : clone_p(act, raw_s);
     };
     auto anc = ld(o.anchor_ckpt, !o.anchor_ckpt.empty());
+    auto eval_ref_own =
+        !o.eval_ref_ckpt.empty() ? ld(o.eval_ref_ckpt, true) : std::unique_ptr<PP>{};
+    const PP& eval_ref = eval_ref_own ? *eval_ref_own : *anc;
     auto ema = clone_p(act, raw_s);
     std::array<std::unique_ptr<PP>, 2> pr{};
     std::unique_ptr<V71OptimState> po;
@@ -363,6 +503,23 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         warm_priv(act, *pr[0], derive_seed(o.seed, "v71/priv", 0U), raw_s);
         pr[1] = clone_p(*pr[0], raw_s);
         po = std::make_unique<V71OptimState>(*pr[0]);
+    }
+    const int crn = std::max(1, o.crn_group);
+    int lg = std::clamp(static_cast<int>(std::lround(double{o.league_frac} * o.games)), 0, o.games);
+    const int rem = o.games - lg;
+    const int sp =
+        (rem >= crn) ? ((rem / crn) * crn) : ((o.league_frac < 1.0F && o.games >= crn) ? crn : 0);
+    lg = o.games - sp;
+    std::unique_ptr<V71VrpoQHeadTrainer> vrpo;
+    if (o.enable_vrpo) {
+        const auto cd_vrpo = static_cast<std::uint32_t>(std::max(4096, sp * 1024 + lg * 256));
+        vrpo = std::make_unique<V71VrpoQHeadTrainer>(
+            o.vrpo_rank,
+            cd_vrpo,
+            cd_vrpo * 14U,
+            derive_seed(o.seed, "v71/vrpo", 0U),
+            raw_s
+        );
     }
     // Syncs `raw_s` before po/pr/ema/anc/ao/act destroy if setup throws before `final_sync`.
     const StreamSyncGuard setup_sync(raw_s);
@@ -377,23 +534,16 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         po.get(),
         &crn_ema,
         o.adaptive_entropy ? &ent : nullptr,
+        vrpo.get(),
     };
-    (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, raw_s);
+    (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, raw_s, imeta.updates);
     GM grp;
     if (!o.grp_path.empty()) {
         grp.load_h3grp1(o.grp_path);
     }
     const Path lstats = o.league_dir.empty() ? Path{} : (o.league_dir / "league_stats.json");
     V71PfspPool pl(o.league_dir, o.precision);
-    pl.register_anchor(o.anchor_ckpt.empty() ? o.init_path : o.anchor_ckpt, anc.get());
-    pl.scan_directory();
-    pl.load_stats_json(lstats);
-    const int crn = std::max(1, o.crn_group);
-    int lg = std::clamp(static_cast<int>(std::lround(double{o.league_frac} * o.games)), 0, o.games);
-    const int rem = o.games - lg;
-    const int sp =
-        (rem >= crn) ? ((rem / crn) * crn) : ((o.league_frac < 1.0F && o.games >= crn) ? crn : 0);
-    lg = o.games - sp;
+    init_ppo_league_pool(pl, o, anc.get(), lstats);
     Run run(query_device_profile().cublas_ws_bytes);
     const V71PpoStepRefs step_refs{
         &act,
@@ -409,19 +559,11 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         &crn_ema,
         &ent,
         &cfifo,
+        vrpo.get(),
     };
     V71PpoStepRunner step_runner(o, tb.view, raw_s, sp, lg, step_refs);
 
-    std::string avj = "[";
-    for (sz i = 0U; i < o.raw_argv.size(); ++i) {
-        avj += (i > 0U ? "," : "") + json_escape(o.raw_argv[i]);
-    }
-    V71CheckpointMeta bm{};
-    tie(bm.config, bm.has_rng, bm.rng_seed) = tuple{act.config(), true, o.seed};
-    tie(bm.run_id, bm.phase_idx, bm.cli_argv_json) = tuple{o.run_id, o.phase_idx, avj + ']'};
-    bm.lineage_json = append_resume_lineage_json(imeta.lineage_json, o.phase_idx, sgen, isha);
-    tie(bm.parent_ckpt_path, bm.parent_ckpt_sha256) = tuple{o.init_path.string(), isha};
-    tie(bm.anchor_ckpt_sha256, bm.precision) = tuple{asha, precision_mode_name(o.precision)};
+    V71CheckpointMeta bm = build_ppo_base_meta(o, imeta, act.config(), sgen, isha, asha);
     WeightDyn wdyn;
     ppo_detail::emit_ppo_start_json(
         o,
@@ -433,67 +575,69 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     );
     auto save_m = [&](const Path& p, u64 dg, bool ho) {
         tie(bm.updates, bm.opt_step, bm.has_optimizer) = tuple{dg, ao.step(), ho};
-        save_v71_checkpoint(p, act, ho ? &ao : nullptr, bm, raw_s);
+        // Commit companions FIRST and main checkpoint LAST so latest.safetensors is an atomic barrier.
         if (ho) {
             save_v71_ppo_companions(p, crefs, bm, raw_s);
-            pl.save_stats_json(lstats);
+            if (!o.league_readonly) {
+                pl.save_stats_json(lstats);
+            }
         }
+        save_v71_checkpoint(p, act, ho ? &ao : nullptr, bm, raw_s);
     };
     const bool loaded_best = !o.best_out.empty() && is_v71_checkpoint(o.best_out);
-    auto pbest = ld(o.best_out, loaded_best);
+    PpoEvalTracker ev_trk{-1.0e30, loaded_best, !loaded_best, ld(o.best_out, loaded_best)};
     // Declared AFTER all device-owning objects so `raw_s` ALWAYS syncs before any GpuArena /
     // CublasLtContext destructor runs on normal return or exception unwind.
     const StreamSyncGuard final_sync(raw_s);
-    double best_pt = -1.0e30;
-    bool has_best = loaded_best;
-    bool best_pt_ready = !loaded_best;
-    auto do_eval = [&](std::string_view tr, int en, int blk, int g1, u64 dg, const char* tag) {
-        if (blk > 0 && en > 0 && g1 % en == 0) {
-            const auto ep = o.eval_precision;
-            const int cb = o.eval_cohort_blocks;
-            auto evf = [&](const PP& cand, const PP& ref, const char* tg2, u64 k) {
-                const u64 sd = derive_seed(o.seed, tg2, k);
-                return evaluate_v71_paired_gpu(tb.view, cand, ref, run, blk, sd, ep, cb, raw_s);
-            };
-            if (has_best && !best_pt_ready) {
-                best_pt = evf(*pbest, *anc, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
-                best_pt_ready = true;
-            }
-            const auto ev = evf(act, *anc, tag, dg);
-            std::array<double, 3> m3{has_best ? best_pt : 0.0, 0.0, 0.0};
-            if (tr == "tier2_audit") {
-                m3[1] = evf(act, *pbest, "v71/eval/prev_best", dg).core.delta_pt_10d;
-                m3[2] =
-                    evf(act, *anc, "v71/eval/fixed", 0U).core.delta_pt_10d - ev.core.delta_pt_10d;
-            }
-            const bool sig = ev.core.has_ci ? (ev.core.ci_high < 0.0) : (ev.core.rank_delta < 0.0);
-            // ci_high < 0 => cand > anchor
-            const bool ib = sig && (!has_best || ev.core.delta_pt_10d > best_pt);
-            if (ib) {
-                has_best = true;
-                best_pt_ready = true;
-                tie(best_pt, m3[0]) = tuple{ev.core.delta_pt_10d, ev.core.delta_pt_10d};
-                pbest = clone_p(act, raw_s);
-                if (!o.best_out.empty()) {
-                    save_m(o.best_out, dg, true);
-                }
-            }
-            ppo_detail::emit_ppo_eval_json(tr, dg, ao.step(), ev, ib, has_best, m3);
-        }
-    };
+    auto do_eval =
+        [&](std::string_view tr, int en, int blk, bool is_start, u64 dg, const char* tag) {
+            run_ppo_eval_tier(
+                o,
+                tb.view,
+                act,
+                eval_ref,
+                ao,
+                run,
+                sgen,
+                raw_s,
+                ev_trk,
+                save_m,
+                {tr, en, blk, is_start, dg, tag}
+            );
+        };
 #ifdef HYDRA3_HAS_BC_RUST
     const auto vm = open_val_bc_manifest(o);
     run_val_bc(vm.get(), o, act, run, {sgen, ao.step(), 0U}, raw_s);
 #endif
-    do_eval("tier1_anchor", o.eval_at_start ? 1 : 0, o.eval_tier1_blocks, 0, sgen, "v71/eval/t1");
+    do_eval(
+        "tier1_anchor",
+        o.eval_at_start ? 1 : 0,
+        o.eval_tier1_blocks,
+        true,
+        sgen,
+        "v71/eval/t1"
+    );
     const u64 tg = std::max(
         sgen + static_cast<u64>(std::max(1, o.generations)),
         static_cast<u64>(std::max(0, o.total_generations))
     );
+    u64 last_dg = sgen;
+    bool stopped_by_signal = false;
     for (int gi = 0; gi < o.generations; ++gi) {
+        if (ppo_detail::v71_ppo_stop_requested()) {
+            stopped_by_signal = true;
+            ppo_detail::emit_ppo_done_json(
+                last_dg,
+                ao.step(),
+                "signal",
+                ppo_detail::v71_ppo_stop_signal()
+            );
+            break;
+        }
         const int g1 = gi + 1;
         const u64 cur_gen = sgen + static_cast<u64>(gi);
         const u64 dg = cur_gen + 1U;
+        last_dg = dg;
         const auto t0 = cli::Clock::now();
         HardwareSampler hw(dg, o.telemetry);
         V71PpoGenMetrics metrics{};
@@ -505,26 +649,32 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
         for (sz k = 0U; k < 4U; ++k) {
             metrics.ent_alpha[k] = double{ent.alpha[k]};
         }
-        const bool sv = (g1 == o.generations) || (o.save_every > 0 && g1 % o.save_every == 0);
+        const bool stop_now = ppo_detail::v71_ppo_stop_requested();
+        const bool sv = stop_now || (g1 == o.generations) ||
+            (o.save_every > 0 && dg % static_cast<u64>(o.save_every) == 0U);
         if (sv) {
             save_m(o.out_path, dg, true);
         }
-        if (!o.league_dir.empty() && o.snapshot_every > 0 && g1 % o.snapshot_every == 0) {
-            std::filesystem::create_directories(o.league_dir);
-            const bool is_ms = (dg % 50U == 0U) || (g1 % (o.snapshot_every * 5) == 0);
-            const auto fname = is_ms ? std::format("ms_gen_{:05d}.safetensors", dg)
-                                     : std::format("gen_{:05d}.safetensors", dg);
-            const auto spp = o.league_dir / fname;
-            save_m(spp, dg, false);
-            pl.register_snapshot(spp, dg, is_ms);
-            pl.save_stats_json(lstats);
-        }
+        maybe_update_ppo_league(o, pl, lstats, dg, save_m);
         ppo_detail::emit_ppo_gen_json(metrics, ws, dg, sv);
+        if (stop_now) {
+            stopped_by_signal = true;
+            ppo_detail::emit_ppo_done_json(
+                dg,
+                ao.step(),
+                "signal",
+                ppo_detail::v71_ppo_stop_signal()
+            );
+            break;
+        }
 #ifdef HYDRA3_HAS_BC_RUST
-        run_val_bc(vm.get(), o, act, run, {dg, ao.step(), static_cast<u64>(g1)}, raw_s);
+        run_val_bc(vm.get(), o, act, run, {dg, ao.step(), dg}, raw_s);
 #endif
-        do_eval("tier1_anchor", o.eval_every, o.eval_tier1_blocks, g1, dg, "v71/eval/t1");
-        do_eval("tier2_audit", o.eval_tier2_every, o.eval_tier2_blocks, g1, dg, "v71/eval/t2");
+        do_eval("tier1_anchor", o.eval_every, o.eval_tier1_blocks, false, dg, "v71/eval/t1");
+        do_eval("tier2_audit", o.eval_tier2_every, o.eval_tier2_blocks, false, dg, "v71/eval/t2");
+    }
+    if (!stopped_by_signal) {
+        ppo_detail::emit_ppo_done_json(last_dg, ao.step(), "completed", 0);
     }
     return 0;
 }

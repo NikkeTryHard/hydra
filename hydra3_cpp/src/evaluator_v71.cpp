@@ -27,6 +27,7 @@
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/checkpoint.hpp"
+#include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/rl.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
 #include "mahcu/cuda_batch.hpp"
@@ -95,6 +96,17 @@ struct EvalState {
     std::vector<std::int8_t> h_desc;
     std::vector<float> h_logits;
     std::vector<std::int32_t> h_act;
+    std::unique_ptr<V71OorasuPmcpaRunner> oorasu;
+    GpuArena oorasu_dev_arena;
+    mahcu::MahcuOorasuMeta* d_oorasu_meta = nullptr;
+    std::uint32_t* d_oorasu_any = nullptr;
+    std::vector<mahcu::MahcuOorasuMeta> h_mahcu_oorasu;
+    std::vector<V71OorasuDecisionMeta> h_oorasu_meta;
+    std::vector<std::uint8_t> h_oorasu_kind;
+    std::vector<std::uint32_t> h_oorasu_off;
+    std::vector<std::uint8_t> h_oorasu_lc;
+    std::vector<std::int8_t> h_oorasu_desc;
+    std::vector<float> h_oorasu_logits;
     std::size_t g_stride = 0U;
     std::vector<int> rank_sums;
     std::vector<std::array<int, 4>> block_placements;
@@ -228,7 +240,121 @@ void record_combat(EvalState& st, std::size_t du, int bk) {
     }
 }
 
-void eval_side(EvalState& st, bool ic, int ac, cudaStream_t s) {
+void init_eval_oorasu(EvalState& st, const V71OorasuOptions* opt, cudaStream_t s) {
+    if (opt == nullptr || !opt->enabled) {
+        return;
+    }
+    const auto g = static_cast<int>(st.g_stride);
+    st.oorasu = std::make_unique<V71OorasuPmcpaRunner>(*opt, g);
+    ArenaPlanner p;
+    const std::size_t om = p.reserve<mahcu::MahcuOorasuMeta>(st.g_stride, 64U);
+    const std::size_t oa = p.reserve<std::uint32_t>(1U, 64U);
+    st.oorasu_dev_arena.allocate(p.total_bytes(256U));
+    st.oorasu_dev_arena.zero_async(s);
+    st.d_oorasu_meta = st.oorasu_dev_arena.at<mahcu::MahcuOorasuMeta>(om);
+    st.d_oorasu_any = st.oorasu_dev_arena.at<std::uint32_t>(oa);
+    st.h_mahcu_oorasu.resize(st.g_stride);
+    st.h_oorasu_meta.resize(st.g_stride);
+    st.h_oorasu_off.resize(st.g_stride);
+    st.h_oorasu_lc.resize(st.g_stride);
+    st.h_oorasu_kind.resize(static_cast<std::size_t>(st.max_acts));
+    st.h_oorasu_desc.resize(static_cast<std::size_t>(st.max_acts) * 16U);
+    st.h_oorasu_logits.resize(static_cast<std::size_t>(st.max_acts));
+}
+
+void copy_mahcu_oorasu_meta(
+    std::span<const mahcu::MahcuOorasuMeta> src,
+    std::span<V71OorasuDecisionMeta> dst
+) noexcept {
+    for (std::size_t i = 0U; i < src.size(); ++i) {
+        const auto& r = src[i];
+        V71OorasuDecisionMeta m{};
+        m.valid = r.valid;
+        m.is_all_last = r.is_all_last;
+        m.seat = r.seat;
+        m.dealer = r.dealer;
+        m.round_num = r.round_num;
+        m.kyotaku = r.kyotaku;
+        m.honba = r.honba;
+        m.live_wall = r.live_wall;
+        m.riichi_accepted = r.riichi_accepted;
+        m.can_ron = r.can_ron;
+        m.can_tsumo = r.can_tsumo;
+        m.ron_target_seat = r.ron_target_seat;
+        for (std::size_t p = 0U; p < 4U; ++p) {
+            m.init_wind4[p] = r.init_wind4[p];
+            m.scores4[p] = r.scores4[p];
+        }
+        m.ron_pts = r.ron_pts;
+        m.ron_pts_ura1 = r.ron_pts_ura1;
+        m.tsumo_basic_pts = r.tsumo_basic_pts;
+        m.tsumo_basic_ura1 = r.tsumo_basic_ura1;
+        m.win_han = r.win_han;
+        m.win_fu = r.win_fu;
+        m.win_yakuman = r.win_yakuman;
+        dst[i] = m;
+    }
+}
+
+void apply_eval_oorasu_device_logits(
+    EvalState& st,
+    mahcu::CudaBatch& batch,
+    const std::uint32_t* d_rows,
+    const kernels::BcV71GatherViews& g,
+    float* d_logits_buf,
+    int ns,
+    int ac,
+    cudaStream_t s
+) {
+    if (!st.oorasu || !st.oorasu->enabled() || ns <= 0 || ac <= 0) {
+        return;
+    }
+    batch.extract_v71_oorasu_meta_async(
+        d_rows,
+        st.turn.slot,
+        st.turn.seat,
+        ns,
+        st.d_oorasu_meta,
+        st.d_oorasu_any,
+        s
+    );
+    std::uint32_t any_al = 0U;
+    cp(&any_al, st.d_oorasu_any, sizeof(std::uint32_t), kD2H, s);
+    cuda_check(cudaStreamSynchronize(s), "eval v71 oorasu flag sync");
+    if (any_al == 0U) {
+        return;
+    }
+    const auto nsu = static_cast<std::size_t>(ns);
+    const auto acu = static_cast<std::size_t>(ac);
+    cp(st.h_mahcu_oorasu.data(), st.d_oorasu_meta, nsu * sizeof(mahcu::MahcuOorasuMeta), kD2H, s);
+    cp(st.h_oorasu_off.data(), g.dst_off, nsu * sizeof(std::uint32_t), kD2H, s);
+    cp(st.h_oorasu_lc.data(), g.dst_lc, nsu * sizeof(std::uint8_t), kD2H, s);
+    cp(st.h_oorasu_desc.data(), g.dst_desc, acu * 16U, kD2H, s);
+    cp(st.h_oorasu_logits.data(), d_logits_buf, acu * sizeof(float), kD2H, s);
+    cuda_check(cudaStreamSynchronize(s), "eval v71 oorasu D2H sync");
+    copy_mahcu_oorasu_meta(
+        std::span<const mahcu::MahcuOorasuMeta>(st.h_mahcu_oorasu.data(), nsu),
+        std::span<V71OorasuDecisionMeta>(st.h_oorasu_meta.data(), nsu)
+    );
+    for (std::size_t k = 0U; k < acu; ++k) {
+        st.h_oorasu_kind[k] = static_cast<std::uint8_t>(st.h_oorasu_desc[k * 16U + 1U]);
+    }
+    const std::size_t n_reranked = st.oorasu->apply_host_logits(
+        std::span<const V71OorasuDecisionMeta>(st.h_oorasu_meta.data(), nsu),
+        std::span<const std::uint32_t>(st.h_oorasu_off.data(), nsu),
+        std::span<const std::uint8_t>(st.h_oorasu_lc.data(), nsu),
+        std::span<const std::uint8_t>(st.h_oorasu_kind.data(), acu),
+        /*is_action_kind=*/true,
+        0U,
+        st.h_oorasu_logits.data(),
+        s
+    );
+    if (n_reranked > 0U) {
+        cp(d_logits_buf, st.h_oorasu_logits.data(), acu * sizeof(float), kH2D, s);
+    }
+}
+
+void eval_side(EvalState& st, mahcu::CudaBatch& batch, bool ic, int ac, cudaStream_t s) {
     const auto& rows = ic ? st.cand_rows : st.ref_rows;
     if (rows.empty() || ac <= 0) {
         return;
@@ -240,6 +366,9 @@ void eval_side(EvalState& st, bool ic, int ac, cudaStream_t s) {
     const V71ForwardInputs fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, ns, ac, ac};
     const V71ForwardOutputs fo{st.d_logits, nullptr, nullptr, nullptr};
     st.runner->forward(ic ? *st.cand_p : *st.ref_p, ic ? *st.ws_cand : *st.ws_ref, fi, fo, s);
+    if (ic && st.oorasu && st.oorasu->enabled()) {
+        apply_eval_oorasu_device_logits(st, batch, st.d_idx, g, st.d_logits, ns, ac, s);
+    }
     cp(st.h_logits.data(), st.d_logits, static_cast<std::size_t>(ac) * 4U, kD2H, s);
     cuda_check(cudaStreamSynchronize(s), "eval v71 side sync");
     std::size_t sub = 0U;
@@ -265,6 +394,7 @@ void eval_side(EvalState& st, bool ic, int ac, cudaStream_t s) {
 
 void run_eval_side_gpu(
     EvalState& st,
+    mahcu::CudaBatch& batch,
     const kernels::V71EvalGpuViews& ev,
     bool is_cand,
     int ns,
@@ -290,6 +420,9 @@ void run_eval_side_gpu(
         gr->forward(*run, pr, *sh, fi, fo, s);
     } else {
         run->forward(pr, is_cand ? *st.ws_cand : *st.ws_ref, fi, fo, s);
+    }
+    if (is_cand && st.oorasu && st.oorasu->enabled()) {
+        apply_eval_oorasu_device_logits(st, batch, rows, g, logits_buf, ns, ac, s);
     }
     kernels::launch_v71_eval_argmax_combat(ev, rows, g.dst_off, g.dst_lc, logits_buf, ns, s);
 }
@@ -340,13 +473,13 @@ void run_chunk_gpu(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s
         if (dual_lane && cn > 0 && rn > 0) {
             // Overlap smaller candidate forward (~1/4 of games) on s_cand with reference forward
             // (~3/4 of games) on s; launch ref first so the larger batch hits the GPU immediately.
-            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
-            run_eval_side_gpu(st, ev, true, cn, ca, st.s_cand, true);
+            run_eval_side_gpu(st, batch, ev, false, rn, ra, s, false);
+            run_eval_side_gpu(st, batch, ev, true, cn, ca, st.s_cand, true);
             cuda_check(cudaEventRecord(st.ev_cand_done, st.s_cand), "eval v71 cand done");
             cuda_check(cudaStreamWaitEvent(s, st.ev_cand_done, 0U), "eval v71 wait cand");
         } else {
-            run_eval_side_gpu(st, ev, true, cn, ca, s, false);
-            run_eval_side_gpu(st, ev, false, rn, ra, s, false);
+            run_eval_side_gpu(st, batch, ev, true, cn, ca, s, false);
+            run_eval_side_gpu(st, batch, ev, false, rn, ra, s, false);
         }
         batch.step_cohort_async(views.ext_actions, s, true);
     }
@@ -419,8 +552,8 @@ void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
                 (ic ? ca : ra) += lc;
             }
         }
-        eval_side(st, true, ca, s);
-        eval_side(st, false, ra, s);
+        eval_side(st, batch, true, ca, s);
+        eval_side(st, batch, false, ra, s);
         cp(views.ext_actions, st.h_act.data(), static_cast<std::size_t>(g) * 4U, kH2D, s);
         batch.step_cohort_async(views.ext_actions, s, true);
     }
@@ -536,7 +669,8 @@ EvalPartial run_eval_block_range(
     std::uint64_t seed,
     PrecisionMode eval_precision,
     int cohort_blocks,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const V71OorasuOptions* cand_oorasu = nullptr
 ) {
     if (block_count <= 0) {
         return {};
@@ -559,6 +693,7 @@ EvalPartial run_eval_block_range(
     const int max_a = compute_safe_cand_cap(max_g);
     const bool use_gpu_eval = query_device_profile().is_h100;
     EvalState st(max_g, max_a, stream, use_gpu_eval);
+    init_eval_oorasu(st, cand_oorasu, stream);
     const bool dif = !workspace_configs_match(cand_p->config(), ref_p->config());
 
     struct DualLaneGuard {
@@ -830,7 +965,8 @@ V71EvalResult run_cmd_eval_v71_multi_gpu(
     int gpus,
     int blocks,
     int cohort_blocks,
-    std::uint64_t seed
+    std::uint64_t seed,
+    const V71OorasuOptions* cand_oorasu
 ) {
     int dev_count = 0;
     cuda_check(cudaGetDeviceCount(&dev_count), "eval v71 device count");
@@ -895,7 +1031,8 @@ V71EvalResult run_cmd_eval_v71_multi_gpu(
         seed,
         prec,
         cohort_blocks,
-        ctx.streams
+        ctx.streams,
+        cand_oorasu
     );
 }
 
@@ -910,7 +1047,8 @@ V71EvalResult evaluate_v71_paired_gpu(
     std::uint64_t seed,
     PrecisionMode eval_precision,
     int cohort_blocks,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const V71OorasuOptions* cand_oorasu
 ) {
     if (blocks <= 0 || cohort_blocks <= 0) {
         throw std::invalid_argument("evaluate_v71_paired_gpu requires positive blocks and cohort");
@@ -926,7 +1064,8 @@ V71EvalResult evaluate_v71_paired_gpu(
         seed,
         eval_precision,
         cohort_blocks,
-        stream
+        stream,
+        cand_oorasu
     );
     V71EvalResult out{};
     finalize_eval(out, partial, blocks, seed);
@@ -945,7 +1084,8 @@ V71EvalResult evaluate_v71_paired_multi_gpu(
     std::uint64_t seed,
     PrecisionMode eval_precision,
     int cohort_blocks,
-    std::span<const cudaStream_t> streams
+    std::span<const cudaStream_t> streams,
+    const V71OorasuOptions* cand_oorasu
 ) {
     if (blocks <= 0 || cohort_blocks <= 0) {
         throw std::invalid_argument(
@@ -974,7 +1114,8 @@ V71EvalResult evaluate_v71_paired_multi_gpu(
             seed,
             eval_precision,
             cohort_blocks,
-            streams.empty() ? nullptr : streams[0]
+            streams.empty() ? nullptr : streams[0],
+            cand_oorasu
         );
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1014,7 +1155,8 @@ V71EvalResult evaluate_v71_paired_multi_gpu(
                         seed,
                         eval_precision,
                         cohort_blocks,
-                        st
+                        st,
+                        cand_oorasu
                     );
                 } catch (...) {
                     errs[r] = std::current_exception();
@@ -1059,11 +1201,22 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         PrecisionMode pr = PrecisionMode::Fp32;
         int bl = 4, cb = 64, gpus = 1;
         std::uint64_t sd = 1ULL;
+        V71OorasuOptions oorasu{};
     } o{};
 
     auto ps = [&](std::size_t& i, std::string_view f) -> std::string_view {
         return (i + 1U < args.size()) ? std::string_view(args[++i])
                                       : throw std::invalid_argument("missing " + std::string(f));
+    };
+    auto pf = [&](std::size_t& i, std::string_view f) {
+        const std::string_view s = ps(i, f);
+        float v = 0.0F;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (s.empty() || ec != std::errc{} || p != s.data() + s.size() || !std::isfinite(v) ||
+            v < 0.0F) {
+            throw std::invalid_argument("bad float: " + std::string(f));
+        }
+        return v;
     };
     auto pu = [&](std::size_t& i, std::string_view f) {
         const std::string_view s = ps(i, f);
@@ -1106,6 +1259,14 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
                                                   : throw std::invalid_argument("bad --precision");
         } else if (a == "--tables") {
             o.td = std::string(ps(i, a));
+        } else if (a == "--oorasu-pmcpa") {
+            o.oorasu.enabled = true;
+        } else if (a == "--oorasu-tau") {
+            o.oorasu.tau_al = pf(i, a);
+        } else if (a == "--oorasu-lambda") {
+            o.oorasu.ppo_lambda = pf(i, a);
+        } else if (a == "--oorasu-grp") {
+            o.oorasu.grp_path = std::string(ps(i, a));
         } else if (!a.starts_with('-') && (o.cp.empty() || o.rp.empty())) {
             (o.cp.empty() ? o.cp : o.rp) = a;
         } else {
@@ -1120,6 +1281,7 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         throw std::runtime_error("failed to load MahCu tables from " + o.td + ": " + err);
     }
     V71EvalResult ev{};
+    const V71OorasuOptions* oorasu_ptr = o.oorasu.enabled ? &o.oorasu : nullptr;
     if (o.gpus <= 1) {
         auto cand = load_v71_checkpoint_new(o.cp, o.pr);
         auto ref = (o.rp == o.cp) ? nullptr : load_v71_checkpoint_new(o.rp, o.pr);
@@ -1132,10 +1294,22 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             o.bl,
             o.sd,
             o.pr,
-            o.cb
+            o.cb,
+            nullptr,
+            oorasu_ptr
         );
     } else {
-        ev = run_cmd_eval_v71_multi_gpu(tables.view, o.cp, o.rp, o.pr, o.gpus, o.bl, o.cb, o.sd);
+        ev = run_cmd_eval_v71_multi_gpu(
+            tables.view,
+            o.cp,
+            o.rp,
+            o.pr,
+            o.gpus,
+            o.bl,
+            o.cb,
+            o.sd,
+            oorasu_ptr
+        );
     }
     const EvalResult& r = ev.core;
     std::print(R"({{"event":"eval_v71","arch":"v7.1","precision":"{}")", precision_mode_name(o.pr));

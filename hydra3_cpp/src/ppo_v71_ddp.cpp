@@ -667,7 +667,8 @@ void load_r0_and_init_ddp_state(
     PpoDdpShared& sh,
     V71CrnEmaState& crn_ema,
     V71AdaptiveEntropyState& ent,
-    const Path& lstats
+    const Path& lstats,
+    u64 expected_updates
 ) {
     const sz world = sh.ranks.size();
     PpoDdpRankState& r0 = *sh.ranks[0];
@@ -690,8 +691,9 @@ void load_r0_and_init_ddp_state(
         r0.po.get(),
         &crn_ema,
         o.adaptive_entropy ? &ent : nullptr,
+        r0.vrpo.get(),
     };
-    (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, s0);
+    (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, s0, expected_updates);
     cuda_check(cudaStreamSynchronize(s0), "ppo ddp r0 load sync");
     setup_ppo_ddp_pointers_and_broadcast(
         sh,
@@ -703,9 +705,23 @@ void load_r0_and_init_ddp_state(
     const bool loaded_best = !o.best_out.empty() && is_v71_checkpoint(o.best_out);
     for (sz r = 0U; r < world; ++r) {
         cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp pool/best dev");
-        sh.ranks[r]->pool->register_anchor(anc_path, sh.ranks[r]->anc.get());
+        sh.ranks[r]->pool->set_no_anchor_slot(o.pfsp_no_anchor_slot);
+        if (!o.pfsp_no_anchor_slot) {
+            sh.ranks[r]->pool->register_anchor(anc_path, sh.ranks[r]->anc.get());
+        }
         sh.ranks[r]->pool->scan_directory();
+        if (!o.opponent_weights_json.empty()) {
+            sh.ranks[r]->pool->load_opponent_weights_json(o.opponent_weights_json);
+        }
         sh.ranks[r]->pool->load_stats_json(lstats);
+        if (!o.eval_ref_ckpt.empty()) {
+            sh.ranks[r]->eval_ref = load_v71_checkpoint_new(
+                o.eval_ref_ckpt,
+                o.precision,
+                nullptr,
+                sh.ranks[r]->train_s
+            );
+        }
         sh.ranks[r]->pbest = loaded_best
             ? load_v71_checkpoint_new(o.best_out, o.precision, nullptr, sh.ranks[r]->train_s)
             : std::make_unique<PP>(r0.act->config(), o.precision);
@@ -717,9 +733,109 @@ void load_r0_and_init_ddp_state(
     cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp pool restore r0");
 }
 
+[[nodiscard]] V71CheckpointMeta build_ddp_base_meta(
+    const V71PpoOptions& o,
+    const V71CheckpointMeta& imeta,
+    const V71ModelConfig& cfg,
+    u64 sgen,
+    const std::string& isha,
+    const std::string& asha
+) {
+    std::string avj = "[";
+    for (sz i = 0U; i < o.raw_argv.size(); ++i) {
+        avj += (i > 0U ? "," : "") + json_escape(o.raw_argv[i]);
+    }
+    V71CheckpointMeta bm{};
+    tie(bm.config, bm.has_rng, bm.rng_seed) = tuple{cfg, true, o.seed};
+    tie(bm.run_id, bm.phase_idx, bm.cli_argv_json) = tuple{o.run_id, o.phase_idx, avj + ']'};
+    bm.lineage_json = append_resume_lineage_json(imeta.lineage_json, o.phase_idx, sgen, isha);
+    tie(bm.parent_ckpt_path, bm.parent_ckpt_sha256) = tuple{o.init_path.string(), isha};
+    tie(bm.anchor_ckpt_sha256, bm.precision) = tuple{asha, precision_mode_name(o.precision)};
+    return bm;
+}
+
+struct DdpEvalState {
+    double best_pt = -1.0e30;
+    bool has_best = false;
+    bool best_pt_ready = true;
+    std::vector<const PP*> act_ptrs;
+    std::vector<const PP*> ref_ptrs;
+    std::vector<const PP*> best_ptrs;
+};
+
+struct DdpEvalTierSpec {
+    std::string_view tier;
+    int every = 0;
+    int blocks = 0;
+    bool is_start = false;
+    u64 dg = 0ULL;
+    const char* tag = "";
+};
+
+template <class SaveFn>
+void run_ddp_eval_tier(
+    const V71PpoOptions& o,
+    PpoDdpShared& sh,
+    u64 sgen,
+    DdpEvalState& evs,
+    const SaveFn& save_m,
+    const DdpEvalTierSpec& sp
+) {
+    const bool due =
+        sp.is_start ? (sp.every > 0) : (sp.every > 0 && (sp.dg % static_cast<u64>(sp.every) == 0U));
+    if (sp.blocks <= 0 || !due) {
+        return;
+    }
+    auto evf = [&](const std::vector<const PP*>& c,
+                   const std::vector<const PP*>& r,
+                   const char* tg2,
+                   u64 k) {
+        return run_ddp_paired_eval(
+            sh,
+            c,
+            r,
+            sp.blocks,
+            derive_seed(o.seed, tg2, k),
+            o.eval_precision,
+            o.eval_cohort_blocks
+        );
+    };
+    if (evs.has_best && !evs.best_pt_ready) {
+        evs.best_pt =
+            evf(evs.best_ptrs, evs.ref_ptrs, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
+        evs.best_pt_ready = true;
+    }
+    const auto ev = evf(evs.act_ptrs, evs.ref_ptrs, sp.tag, sp.dg);
+    std::array<double, 3> m3{evs.has_best ? evs.best_pt : 0.0, 0.0, 0.0};
+    if (sp.tier == "tier2_audit") {
+        m3[1] = evf(evs.act_ptrs, evs.best_ptrs, "v71/eval/prev_best", sp.dg).core.delta_pt_10d;
+        m3[2] = evf(evs.act_ptrs, evs.ref_ptrs, "v71/eval/fixed", 0U).core.delta_pt_10d -
+            ev.core.delta_pt_10d;
+    }
+    const bool sig = ev.core.has_ci ? (ev.core.ci_high < 0.0) : (ev.core.rank_delta < 0.0);
+    const bool ib = sig && (!evs.has_best || ev.core.delta_pt_10d > evs.best_pt);
+    if (ib) {
+        evs.has_best = true;
+        evs.best_pt_ready = true;
+        tie(evs.best_pt, m3[0]) = tuple{ev.core.delta_pt_10d, ev.core.delta_pt_10d};
+        for (sz r = 0U; r < sh.devs.size(); ++r) {
+            cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp promote best dev");
+            copy_param_d2d(*sh.ranks[r]->pbest, *sh.ranks[r]->act, sh.ranks[r]->train_s);
+            cuda_check(cudaStreamSynchronize(sh.ranks[r]->train_s), "ppo ddp best sync");
+        }
+        cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp promote restore r0");
+        if (!o.best_out.empty()) {
+            save_m(o.best_out, sp.dg, true);
+        }
+    }
+    emit_ppo_eval_json(sp.tier, sp.dg, sh.ranks[0]->ao->step(), ev, ib, evs.has_best, m3);
+}
+
 }  // namespace
 
 int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
+    reset_v71_ppo_stop_flag();
+    install_v71_ppo_signal_handlers();
     int dev_count = 0;
     cuda_check(cudaGetDeviceCount(&dev_count), "ppo ddp dev count");
     if (o.num_gpus < 2 || o.num_gpus > dev_count) {
@@ -779,110 +895,81 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
     init_all_ranks_parallel(sh, imeta.config, priv_cfg_ptr, sp_g, lg_g);
 
     const Path lstats = o.league_dir.empty() ? Path{} : (o.league_dir / "league_stats.json");
-    load_r0_and_init_ddp_state(o, sh, crn_ema, ent, lstats);
+    load_r0_and_init_ddp_state(o, sh, crn_ema, ent, lstats, imeta.updates);
     PpoDdpRankState& r0 = *sh.ranks[0];
     cudaStream_t s0 = r0.train_s;
-    const V71PpoCompanionRefs
-        crefs{r0.ema.get(), r0.pr[0].get(), r0.pr[1].get(), r0.po.get(), &crn_ema, &ent};
+    const V71PpoCompanionRefs crefs{
+        r0.ema.get(),
+        r0.pr[0].get(),
+        r0.pr[1].get(),
+        r0.po.get(),
+        &crn_ema,
+        &ent,
+        r0.vrpo.get(),
+    };
     print_ppo_ddp_init_json(coll, sp_g, lg_g, sh.stage_plan.num_stages);
 
-    std::string avj = "[";
-    for (sz i = 0U; i < o.raw_argv.size(); ++i) {
-        avj += (i > 0U ? "," : "") + json_escape(o.raw_argv[i]);
-    }
-    V71CheckpointMeta bm{};
-    tie(bm.config, bm.has_rng, bm.rng_seed) = tuple{r0.act->config(), true, o.seed};
-    tie(bm.run_id, bm.phase_idx, bm.cli_argv_json) = tuple{o.run_id, o.phase_idx, avj + ']'};
-    bm.lineage_json = append_resume_lineage_json(imeta.lineage_json, o.phase_idx, sgen, isha);
-    tie(bm.parent_ckpt_path, bm.parent_ckpt_sha256) = tuple{o.init_path.string(), isha};
-    tie(bm.anchor_ckpt_sha256, bm.precision) = tuple{asha, precision_mode_name(o.precision)};
-
+    V71CheckpointMeta bm = build_ddp_base_meta(o, imeta, r0.act->config(), sgen, isha, asha);
     DdpWeightDyn wdyn;
     emit_ppo_start_json(o, bm, r0.act->total_numel(), wdyn.init(*r0.act, s0), sgen, r0.ao->step());
     const bool loaded_best = !o.best_out.empty() && is_v71_checkpoint(o.best_out);
 
     auto save_m = [&](const Path& p, u64 dg, bool ho) {
         tie(bm.updates, bm.opt_step, bm.has_optimizer) = tuple{dg, r0.ao->step(), ho};
-        save_v71_checkpoint(p, *r0.act, ho ? r0.ao.get() : nullptr, bm, s0);
+        // Commit companions FIRST and main checkpoint LAST so latest.safetensors is an atomic barrier.
         if (ho) {
             save_v71_ppo_companions(p, crefs, bm, s0);
-            r0.pool->save_stats_json(lstats);
+            if (!o.league_readonly) {
+                r0.pool->save_stats_json(lstats);
+            }
         }
+        save_v71_checkpoint(p, *r0.act, ho ? r0.ao.get() : nullptr, bm, s0);
     };
 
-    std::vector<const PP*> act_ptrs(world);
-    std::vector<const PP*> anc_ptrs(world);
-    std::vector<const PP*> best_ptrs(world);
+    DdpEvalState ev_st{-1.0e30, loaded_best, !loaded_best, {}, {}, {}};
+    ev_st.act_ptrs.resize(world);
+    ev_st.ref_ptrs.resize(world);
+    ev_st.best_ptrs.resize(world);
     for (sz r = 0U; r < world; ++r) {
-        act_ptrs[r] = sh.ranks[r]->act.get();
-        anc_ptrs[r] = sh.ranks[r]->anc.get();
-        best_ptrs[r] = sh.ranks[r]->pbest.get();
+        ev_st.act_ptrs[r] = sh.ranks[r]->act.get();
+        ev_st.ref_ptrs[r] = (sh.ranks[r]->eval_ref != nullptr) ? sh.ranks[r]->eval_ref.get()
+                                                               : sh.ranks[r]->anc.get();
+        ev_st.best_ptrs[r] = sh.ranks[r]->pbest.get();
     }
-
-    double best_pt = -1.0e30;
-    bool has_best = loaded_best;
-    bool best_pt_ready = !loaded_best;
-    auto do_eval = [&](std::string_view tr, int en, int blk, int g1, u64 dg, const char* tag) {
-        if (blk > 0 && en > 0 && g1 % en == 0) {
-            auto evf = [&](const std::vector<const PP*>& c,
-                           const std::vector<const PP*>& r,
-                           const char* tg2,
-                           u64 k) {
-                return run_ddp_paired_eval(
-                    sh,
-                    c,
-                    r,
-                    blk,
-                    derive_seed(o.seed, tg2, k),
-                    o.eval_precision,
-                    o.eval_cohort_blocks
-                );
-            };
-            if (has_best && !best_pt_ready) {
-                best_pt = evf(best_ptrs, anc_ptrs, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
-                best_pt_ready = true;
-            }
-            const auto ev = evf(act_ptrs, anc_ptrs, tag, dg);
-            std::array<double, 3> m3{has_best ? best_pt : 0.0, 0.0, 0.0};
-            if (tr == "tier2_audit") {
-                m3[1] = evf(act_ptrs, best_ptrs, "v71/eval/prev_best", dg).core.delta_pt_10d;
-                m3[2] = evf(act_ptrs, anc_ptrs, "v71/eval/fixed", 0U).core.delta_pt_10d -
-                    ev.core.delta_pt_10d;
-            }
-            const bool sig = ev.core.has_ci ? (ev.core.ci_high < 0.0) : (ev.core.rank_delta < 0.0);
-            const bool ib = sig && (!has_best || ev.core.delta_pt_10d > best_pt);
-            if (ib) {
-                has_best = true;
-                best_pt_ready = true;
-                tie(best_pt, m3[0]) = tuple{ev.core.delta_pt_10d, ev.core.delta_pt_10d};
-                for (sz r = 0U; r < world; ++r) {
-                    cuda_check(cudaSetDevice(sh.devs[r]), "ppo ddp promote best dev");
-                    copy_param_d2d(*sh.ranks[r]->pbest, *sh.ranks[r]->act, sh.ranks[r]->train_s);
-                    cuda_check(cudaStreamSynchronize(sh.ranks[r]->train_s), "ppo ddp best sync");
-                }
-                cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp promote restore r0");
-                if (!o.best_out.empty()) {
-                    save_m(o.best_out, dg, true);
-                }
-            }
-            emit_ppo_eval_json(tr, dg, r0.ao->step(), ev, ib, has_best, m3);
-        }
-    };
+    auto do_eval =
+        [&](std::string_view tr, int en, int blk, bool is_start, u64 dg, const char* tag) {
+            run_ddp_eval_tier(o, sh, sgen, ev_st, save_m, {tr, en, blk, is_start, dg, tag});
+        };
 
 #ifdef HYDRA3_HAS_BC_RUST
     const auto vm = open_val_bc_ddp(o);
     run_val_bc_ddp(vm.get(), o, sh, {sgen, r0.ao->step(), 0U});
 #endif
-    do_eval("tier1_anchor", o.eval_at_start ? 1 : 0, o.eval_tier1_blocks, 0, sgen, "v71/eval/t1");
+    do_eval(
+        "tier1_anchor",
+        o.eval_at_start ? 1 : 0,
+        o.eval_tier1_blocks,
+        true,
+        sgen,
+        "v71/eval/t1"
+    );
 
     const u64 tg = std::max(
         sgen + static_cast<u64>(std::max(1, o.generations)),
         static_cast<u64>(std::max(0, o.total_generations))
     );
+    u64 last_dg = sgen;
+    bool stopped_by_signal = false;
     for (int gi = 0; gi < o.generations; ++gi) {
+        if (v71_ppo_stop_requested()) {
+            stopped_by_signal = true;
+            emit_ppo_done_json(last_dg, r0.ao->step(), "signal", v71_ppo_stop_signal());
+            break;
+        }
         const int g1 = gi + 1;
         const u64 cur_gen = sgen + static_cast<u64>(gi);
         const u64 dg = cur_gen + 1U;
+        last_dg = dg;
         const auto t0 = cli::Clock::now();
         HardwareSampler hw(dg, o.telemetry);
         V71PpoGenMetrics metrics{};
@@ -894,13 +981,17 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
         for (sz k = 0U; k < 4U; ++k) {
             metrics.ent_alpha[k] = double{ent.alpha[k]};
         }
-        const bool sv = (g1 == o.generations) || (o.save_every > 0 && g1 % o.save_every == 0);
+        const bool stop_now = v71_ppo_stop_requested();
+        const bool sv = stop_now || (g1 == o.generations) ||
+            (o.save_every > 0 && dg % static_cast<u64>(o.save_every) == 0U);
         if (sv) {
             save_m(o.out_path, dg, true);
         }
-        if (!o.league_dir.empty() && o.snapshot_every > 0 && g1 % o.snapshot_every == 0) {
+        if (!o.league_readonly && !o.league_dir.empty() && o.snapshot_every > 0 &&
+            dg % static_cast<u64>(o.snapshot_every) == 0U) {
             std::filesystem::create_directories(o.league_dir);
-            const bool is_ms = (dg % 50U == 0U) || (g1 % (o.snapshot_every * 5) == 0);
+            const bool is_ms =
+                (dg % 50U == 0U) || (dg % static_cast<u64>(o.snapshot_every * 5) == 0U);
             const auto fname = is_ms ? std::format("ms_gen_{:05d}.safetensors", dg)
                                      : std::format("gen_{:05d}.safetensors", dg);
             const auto spp = o.league_dir / fname;
@@ -910,12 +1001,26 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
             }
             r0.pool->save_stats_json(lstats);
         }
+        if (!o.league_dir.empty() && o.league_rescan_every > 0 &&
+            dg % static_cast<u64>(o.league_rescan_every) == 0U) {
+            for (const auto& rp : sh.ranks) {
+                rp->pool->scan_directory();
+            }
+        }
         emit_ppo_gen_json(metrics, ws, dg, sv);
+        if (stop_now) {
+            stopped_by_signal = true;
+            emit_ppo_done_json(dg, r0.ao->step(), "signal", v71_ppo_stop_signal());
+            break;
+        }
 #ifdef HYDRA3_HAS_BC_RUST
-        run_val_bc_ddp(vm.get(), o, sh, {dg, r0.ao->step(), static_cast<u64>(g1)});
+        run_val_bc_ddp(vm.get(), o, sh, {dg, r0.ao->step(), dg});
 #endif
-        do_eval("tier1_anchor", o.eval_every, o.eval_tier1_blocks, g1, dg, "v71/eval/t1");
-        do_eval("tier2_audit", o.eval_tier2_every, o.eval_tier2_blocks, g1, dg, "v71/eval/t2");
+        do_eval("tier1_anchor", o.eval_every, o.eval_tier1_blocks, false, dg, "v71/eval/t1");
+        do_eval("tier2_audit", o.eval_tier2_every, o.eval_tier2_blocks, false, dg, "v71/eval/t2");
+    }
+    if (!stopped_by_signal) {
+        emit_ppo_done_json(last_dg, r0.ao->step(), "completed", 0);
     }
     return 0;
 }

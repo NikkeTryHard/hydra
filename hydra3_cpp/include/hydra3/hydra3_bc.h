@@ -180,6 +180,32 @@ int h3_mjai_session_encode(
     uint8_t* legal_count_out,
     uint8_t* action_ids_out
 );
+
+typedef struct H3MjaiOorasuMeta {
+    uint8_t valid;
+    uint8_t is_all_last;
+    uint8_t seat;
+    uint8_t dealer;
+    uint8_t round_num;
+    uint8_t kyotaku;
+    uint8_t honba;
+    uint8_t live_wall;
+    uint8_t riichi_accepted;
+    uint8_t can_ron;
+    uint8_t can_tsumo;
+    uint8_t ron_target_seat;
+    uint8_t init_wind4[4];
+    int32_t scores4[4];
+    int32_t ron_pts;
+    int32_t ron_pts_ura1;
+    int32_t tsumo_basic_pts;
+    int32_t tsumo_basic_ura1;
+    uint8_t win_han;
+    uint8_t win_fu;
+    uint8_t win_yakuman;
+    uint8_t pad0;
+} H3MjaiOorasuMeta;
+
 int h3_mjai_session_format_action(
     H3MjaiSession* s,
     uint32_t slot,
@@ -188,6 +214,7 @@ int h3_mjai_session_format_action(
     size_t json_buf_cap,
     size_t* json_len_out
 );
+int h3_mjai_session_oorasu_meta(const H3MjaiSession* s, uint32_t slot, H3MjaiOorasuMeta* meta_out);
 
 // 11. Hydra3 v7.1 BC streamer with rolling cross-game reservoir shuffle, exact m<->p
 //     symmetry augmentation, Rao-Blackwellized GRP 4-class soft targets, EB player

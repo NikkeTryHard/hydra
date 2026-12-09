@@ -44,6 +44,7 @@ struct V71VrpoAdvConfig {
     float grp_blend = 0.5F;
     float td_scale = 1.0F;
     bool use_sigma_sp_centered = true;  // true: unit-SP-std w_tilde(lambda); false: raw Tenhou 10d
+    float ppo_lambda_lg = -1.0F;  // >= 0 overrides ppo_lambda when kStepFlagIsLeague is set
 };
 
 struct V71VrpoAdvViews {
@@ -82,6 +83,7 @@ struct V71VrpoQHeadConfig {
     float huber_delta = 10.0F;
     float loss_scale = 1.0F;
     bool use_sigma_sp_centered = true;  // true: w_tilde(lambda); false: raw Tenhou 10d
+    float ppo_lambda_lg = -1.0F;  // >= 0 overrides ppo_lambda when kStepFlagIsLeague is set
 };
 
 // Bilinear low-rank 4-rank privileged action-value head:
@@ -111,6 +113,8 @@ struct V71VrpoQHeadViews {
     float* d_u_act = nullptr;  // optional [4, rank, act_dim]
     float* d_bias = nullptr;  // [4]
     float* d_loss_out = nullptr;  // optional [1]
+    const float* base_logits_v4 = nullptr;  // optional [batch, 4] state residual base logits
+    const std::uint8_t* step_flags = nullptr;  // optional [batch] for ppo_lambda_lg dispatch
 };
 
 void launch_v71_vrpo_q_head_fwd(
@@ -143,6 +147,24 @@ struct V71VrpoRecomputeViews {
 void launch_v71_vrpo_recompute_v_exp(
     const V71VrpoRecomputeConfig& cfg,
     const V71VrpoRecomputeViews& views,
+    cudaStream_t stream = nullptr
+);
+
+void launch_v71_vrpo_build_base_logits(
+    const float* kyoku_start_p4,
+    const float* old_value4_logits,
+    const float* old_value4,
+    float* base_logits_out,
+    int batch,
+    cudaStream_t stream = nullptr
+);
+
+void launch_v71_vrpo_blend_adv(
+    float* adv_io,
+    const float* adv_vrpo,
+    const std::uint8_t* legal_count,
+    float blend_weight,
+    int batch,
     cudaStream_t stream = nullptr
 );
 
@@ -285,6 +307,13 @@ struct V71HbrPsroConfig {
     bool dealt_in
 ) noexcept;
 
+[[nodiscard]] float compute_style_shaping_for_action_kind(
+    const V71StyleShapingConfig& cfg,
+    std::int8_t chosen_kind,
+    std::uint8_t step_flags,
+    bool dealt_in
+) noexcept;
+
 struct V71ExploiterSlot {
     std::string id;
     ExploiterRole role = ExploiterRole::MainExploiter;
@@ -326,8 +355,14 @@ public:
     [[nodiscard]] bool should_reset(std::string_view id) const;
 
     void record_step(std::string_view id, double eval_delta_pt);
+    void record_anchor_eval(std::string_view id, double eval_delta_pt_vs_anchor);
 
-    std::size_t promote_ready_to_pool(V71PfspPool& pool, std::uint64_t gen);
+    std::size_t promote_ready_to_pool(
+        V71PfspPool& pool,
+        std::uint64_t gen,
+        const std::filesystem::path& copy_to_league_dir = {},
+        double min_vs_anchor_delta_pt = -1.0e30
+    );
 
     void reset_slot(std::string_view id);
 

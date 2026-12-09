@@ -16,6 +16,7 @@ Emits structured `mortal_v4_eval` JSONL records to:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -74,12 +75,18 @@ def _expected_sha(ckpt_path: Path) -> str | None:
 def _atomic_append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
-    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        os.write(fd, raw)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    lock_p = path.parent / f".{path.name}.lock"
+    with lock_p.open("a+b") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def _load_evaluated_gens(archive_jsonl: Path) -> set[int]:
@@ -176,7 +183,10 @@ def main() -> int:
     ap.add_argument(
         "--blocks", type=int, default=512, help="Duplicate-wall blocks (hanchans = 4 * blocks)"
     )
-    ap.add_argument("--workers", type=int, default=5, help="Parallel CUDA MPS workers on local GPU")
+    ap.add_argument("--workers", type=int, default=4, help="Parallel CUDA MPS workers on local GPU")
+    ap.add_argument(
+        "--max-retries", type=int, default=2, help="Max retries per checkpoint snapshot on failure"
+    )
     ap.add_argument("--max-batch", type=int, default=128)
     ap.add_argument("--hydra-precision", default="fp32", choices=("fp32", "tf32", "bf16_sr"))
     ap.add_argument("--seed-start", type=int, default=90000)
@@ -221,10 +231,31 @@ def main() -> int:
     eval_dir.mkdir(parents=True, exist_ok=True)
 
     done_gens = _load_evaluated_gens(archive_jsonl)
+    failed_gens: set[int] = set()
+    retry_counts: dict[int, int] = {}
+    pending_snaps: dict[int, tuple[Path, int, str]] = {}
+
+    # Clean stale temp shards from any prior interrupted run and recover saved snapshots.
+    tmp_eval_dir = eval_dir / "tmp"
+    if tmp_eval_dir.exists():
+        for stale in tmp_eval_dir.glob("h3_vs_mortal_*"):
+            shutil.rmtree(stale, ignore_errors=True)
+    if snap_dir.exists():
+        for sp in sorted(snap_dir.glob("gen_*.safetensors")):
+            try:
+                m = _read_ckpt_meta(sp)
+                sg = int(m.get("updates") or 0)
+                sopt = int(m.get("opt_step") or 0)
+                if sg > 0 and sg not in done_gens:
+                    pending_snaps[sg] = (sp, sopt, _sha256_file(sp))
+            except _READ_ERRS:
+                continue
+
     _log(
         f"Started automatic Mortal-v4 daemon: run_root={run_root} every={args.every_gens}g "
         f"blocks={args.blocks} ({4 * args.blocks} hanchans) workers={args.workers} "
-        f"already_evaluated={sorted(done_gens)}"
+        f"max_retries={args.max_retries} already_evaluated={sorted(done_gens)} "
+        f"recovered_pending={sorted(pending_snaps)}"
     )
 
     # Optional Gen-0 backfill from already-completed BC anchor gauntlet.
@@ -255,6 +286,7 @@ def main() -> int:
 
     while not _STOP:
         try:
+            # 1. Immediately snapshot any new target generation before latest.safetensors rotates.
             if latest_ckpt.exists():
                 try:
                     meta = _read_ckpt_meta(latest_ckpt)
@@ -262,80 +294,112 @@ def main() -> int:
                 except _READ_ERRS:
                     cur_gen = 0
 
-                if _should_eval(cur_gen, done_gens, args.every_gens, args.eval_first_seen):
+                if (
+                    cur_gen not in pending_snaps
+                    and cur_gen not in failed_gens
+                    and _should_eval(cur_gen, done_gens, args.every_gens, args.eval_first_seen)
+                ):
                     snap = _snapshot_verified_ckpt(latest_ckpt, snap_dir)
                     if snap is not None:
                         snap_path, gen, opt_step, sha = snap
-                        if _should_eval(gen, done_gens, args.every_gens, args.eval_first_seen):
-                            out_json = (
-                                eval_dir / f"gen_{gen:04d}_vs_mortal_v4_{4 * args.blocks}g.json"
-                            )
-                            _log(
-                                f"Running {4 * args.blocks}-hanchan Mortal-v4 Best gauntlet on "
-                                f"Gen {gen} (opt_step={opt_step}, sha={sha[:12]})..."
-                            )
-                            cmd = [
-                                args.python_bin,
-                                "-u",
-                                str(EVAL_SCRIPT),
-                                "--hydra-ckpt",
-                                str(snap_path),
-                                "--hydra-bin",
-                                args.hydra_bin,
-                                "--assets",
-                                args.assets,
-                                "--mortal-ckpt",
-                                args.mortal_ckpt,
-                                "--mortal-pylib",
-                                args.mortal_pylib,
-                                "--mortal-repo",
-                                args.mortal_repo,
-                                "--tmp-dir",
-                                str(eval_dir / "tmp"),
-                                "--hydra-precision",
-                                args.hydra_precision,
-                                "--blocks",
-                                str(args.blocks),
-                                "--workers",
-                                str(args.workers),
-                                "--max-batch",
-                                str(args.max_batch),
-                                "--seed-start",
-                                str(args.seed_start),
-                                "--seed-key",
-                                str(args.seed_key),
-                                "--out-json",
-                                str(out_json),
-                            ]
-                            proc = subprocess.run(cmd, check=False, text=True, capture_output=True)
-                            if proc.returncode == 0 and out_json.exists():
-                                metrics = json.loads(out_json.read_text(encoding="utf-8"))
-                                _emit_eval_record(
-                                    gen=gen,
-                                    opt_step=opt_step,
-                                    ckpt_sha=sha,
-                                    metrics=metrics,
-                                    archive_jsonl=archive_jsonl,
-                                    metrics_jsonl=metrics_jsonl,
-                                )
-                                done_gens.add(gen)
-                                _log(
-                                    f"Gen {gen} DONE in {metrics.get('wall_sec')}s: "
-                                    f"mean_rank={metrics.get('mean_rank')} "
-                                    f"CI95={metrics.get('mean_rank_ci95')} "
-                                    f"D*={metrics.get('stable_rank_phoenix')}d "
-                                    f"agari={100.0 * float(metrics.get('agari_rate') or 0):.2f}% "
-                                    f"houjuu={100.0 * float(metrics.get('houjuu_rate') or 0):.2f}%"
-                                )
-                                if not args.keep_snap_ckpts:
-                                    snap_path.unlink(missing_ok=True)
-                            else:
-                                _log(
-                                    f"Gen {gen} eval failed (rc={proc.returncode}): "
-                                    f"{(proc.stderr or proc.stdout)[-400:]}"
-                                )
-                                if not args.keep_snap_ckpts:
-                                    snap_path.unlink(missing_ok=True)
+                        if (
+                            gen not in pending_snaps
+                            and gen not in failed_gens
+                            and _should_eval(gen, done_gens, args.every_gens, args.eval_first_seen)
+                        ):
+                            pending_snaps[gen] = (snap_path, opt_step, sha)
+                            _log(f"Captured verified snapshot for Gen {gen} (sha={sha[:12]})")
+
+            # 2. Evaluate the oldest pending snapshot with bounded retry & worker backoff.
+            if pending_snaps:
+                gen = min(pending_snaps)
+                snap_path, opt_step, sha = pending_snaps[gen]
+                if not snap_path.exists():
+                    pending_snaps.pop(gen, None)
+                else:
+                    attempt = retry_counts.get(gen, 0) + 1
+                    eff_workers = (
+                        max(2, args.workers - (attempt - 1)) if attempt > 1 else args.workers
+                    )
+                    out_json = eval_dir / f"gen_{gen:04d}_vs_mortal_v4_{4 * args.blocks}g.json"
+                    _log(
+                        f"Running {4 * args.blocks}-hanchan Mortal-v4 Best gauntlet on "
+                        f"Gen {gen} (opt_step={opt_step}, sha={sha[:12]}, "
+                        f"attempt={attempt}/{args.max_retries + 1}, workers={eff_workers})..."
+                    )
+                    cmd = [
+                        args.python_bin,
+                        "-u",
+                        str(EVAL_SCRIPT),
+                        "--hydra-ckpt",
+                        str(snap_path),
+                        "--hydra-bin",
+                        args.hydra_bin,
+                        "--assets",
+                        args.assets,
+                        "--mortal-ckpt",
+                        args.mortal_ckpt,
+                        "--mortal-pylib",
+                        args.mortal_pylib,
+                        "--mortal-repo",
+                        args.mortal_repo,
+                        "--tmp-dir",
+                        str(eval_dir / "tmp"),
+                        "--hydra-precision",
+                        args.hydra_precision,
+                        "--blocks",
+                        str(args.blocks),
+                        "--workers",
+                        str(eff_workers),
+                        "--max-batch",
+                        str(args.max_batch),
+                        "--seed-start",
+                        str(args.seed_start),
+                        "--seed-key",
+                        str(args.seed_key),
+                        "--out-json",
+                        str(out_json),
+                    ]
+                    proc = subprocess.run(cmd, check=False, text=True, capture_output=True)
+                    if proc.returncode == 0 and out_json.exists():
+                        metrics = json.loads(out_json.read_text(encoding="utf-8"))
+                        _emit_eval_record(
+                            gen=gen,
+                            opt_step=opt_step,
+                            ckpt_sha=sha,
+                            metrics=metrics,
+                            archive_jsonl=archive_jsonl,
+                            metrics_jsonl=metrics_jsonl,
+                        )
+                        done_gens.add(gen)
+                        pending_snaps.pop(gen, None)
+                        retry_counts.pop(gen, None)
+                        _log(
+                            f"Gen {gen} DONE in {metrics.get('wall_sec')}s: "
+                            f"mean_rank={metrics.get('mean_rank')} "
+                            f"CI95={metrics.get('mean_rank_ci95')} "
+                            f"D*={metrics.get('stable_rank_phoenix')}d "
+                            f"agari={100.0 * float(metrics.get('agari_rate') or 0):.2f}% "
+                            f"houjuu={100.0 * float(metrics.get('houjuu_rate') or 0):.2f}%"
+                        )
+                        if not args.keep_snap_ckpts:
+                            snap_path.unlink(missing_ok=True)
+                    else:
+                        retry_counts[gen] = attempt
+                        _log(
+                            f"Gen {gen} eval failed (attempt {attempt}/{args.max_retries + 1}, "
+                            f"rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}"
+                        )
+                        if attempt > args.max_retries:
+                            failed_gens.add(gen)
+                            pending_snaps.pop(gen, None)
+                            _log(f"Gen {gen} exhausted retries; giving up on snapshot.")
+                            if not args.keep_snap_ckpts:
+                                snap_path.unlink(missing_ok=True)
+                        else:
+                            # Keep snap_path intact and back off briefly before retrying.
+                            time.sleep(10.0)
+                            continue
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             _log(f"Transient error in eval loop: {exc}")
 

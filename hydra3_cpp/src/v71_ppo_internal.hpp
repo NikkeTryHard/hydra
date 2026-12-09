@@ -14,6 +14,7 @@
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl.hpp"
 #include "hydra3/v71/rl_state.hpp"
+#include "hydra3/v71/vrpo_trainer.hpp"
 
 namespace hydra3::v71::ppo_detail {
 
@@ -31,6 +32,7 @@ struct V71PpoStepRefs {
     V71CrnEmaState* crn_ema = nullptr;
     V71AdaptiveEntropyState* ent_state = nullptr;
     V71CriticReplayFifo* critic_fifo = nullptr;
+    V71VrpoQHeadTrainer* vrpo = nullptr;
 };
 
 struct V71PpoGenMetrics {
@@ -53,6 +55,10 @@ struct V71PpoGenMetrics {
     std::uint64_t opt_step = 0U, pfsp_pool_size = 0U, grp_samples = 0U;
     std::uint64_t critic_steps = 0U, critic_skips = 0U, archive_overflow = 0U;
     bool critic_only = false;
+    bool vrpo_enabled = false;
+    double vrpo_q_loss = 0.0, vrpo_q_grad_norm = 0.0, vrpo_blend = 0.0;
+    double vrpo_adv_std = 0.0, vrpo_q_adv_mean = 0.0;
+    std::uint64_t vrpo_q_steps = 0U;
 };
 
 struct V71PpoWeightDiag {
@@ -189,5 +195,41 @@ void emit_ppo_gen_json(
     std::uint64_t done_gen,
     bool saved_ckpt
 );
+
+void install_v71_ppo_signal_handlers() noexcept;
+void reset_v71_ppo_stop_flag() noexcept;
+[[nodiscard]] bool v71_ppo_stop_requested() noexcept;
+[[nodiscard]] int v71_ppo_stop_signal() noexcept;
+
+void emit_ppo_done_json(
+    std::uint64_t done_gen,
+    std::uint64_t opt_step,
+    std::string_view reason,
+    int signal_num
+);
+
+[[nodiscard]] inline float compute_vrpo_blend_weight(
+    const V71PpoOptions& opt,
+    std::uint64_t done_gen,
+    bool critic_only
+) noexcept {
+    if (!opt.enable_vrpo || critic_only || opt.vrpo_blend <= 0.0F) {
+        return 0.0F;
+    }
+    const auto warm = static_cast<std::uint64_t>(std::max(0, opt.vrpo_warmup_gens));
+    if (done_gen < warm) {
+        return 0.0F;
+    }
+    const float target = std::clamp(opt.vrpo_blend, 0.0F, 1.0F);
+    if (warm == 0U) {
+        return target;
+    }
+    const std::uint64_t past = done_gen - warm;
+    constexpr std::uint64_t kRampGens = 5U;
+    if (past + 1U < kRampGens) {
+        return target * (static_cast<float>(past + 1U) / static_cast<float>(kRampGens));
+    }
+    return target;
+}
 
 }  // namespace hydra3::v71::ppo_detail

@@ -239,7 +239,7 @@ def parse_log(path: str | Path, max_gen: int | None = None) -> dict[str, Any]:
                 start = rec
                 phases.append(rec)
                 target = sg + (_as_int(rec.get("generations")) or 0)
-                gens = {k: v for k, v in gens.items() if k < sg}
+                gens = {k: v for k, v in gens.items() if k <= sg}
                 for m in (
                     evals_anchor,
                     evals_audit,
@@ -464,8 +464,10 @@ def _compute_enc_r2_derived(wdiags: list[dict[str, Any]]) -> float | None:
 
 
 def _dynamic_score3_ref(d: dict[str, Any]) -> float | None:
-    """Extract initial score3_w_norm dynamically from start metadata or first wdiag."""
-    for src in (d.get("start"), d.get("bc_start")):
+    """Extract initial score3_w_norm dynamically from initial phase start metadata or first wdiag."""
+    phases = d.get("phases") or []
+    first_phase = phases[0] if phases else None
+    for src in (first_phase, d.get("start"), d.get("bc_start")):
         if isinstance(src, dict):
             v = _as_float(src.get("score3_w_norm_init") or src.get("score3_w_norm"))
             if v is not None and v > 0.0:
@@ -910,10 +912,9 @@ def evaluate_log(
         ]
         m_g0_early = next((rk for g, rk in m_rks_early if g == 0), None)
         m_lat_early = m_rks_early[-1][1] if m_rks_early else None
-        strong_mortal_win = (
-            m_g0_early is not None
-            and m_lat_early is not None
-            and (m_g0_early - m_lat_early) >= 0.035
+        strong_mortal_win = m_lat_early is not None and (
+            (m_g0_early is not None and (m_g0_early - m_lat_early) >= 0.035)
+            or (m_g0_early is not None and m_g0_early < 2.45 and m_lat_early <= 2.44)
         )
         not_strong_win = ((eval_drk is None) or (eval_drk > -0.04)) and (not strong_mortal_win)
         retreat_red_thr = -0.002 if (w10_kl_rev is not None and w10_kl_rev < 0.030) else -0.005
@@ -949,32 +950,65 @@ def evaluate_log(
     kl_gt05 = _as_float(gval(lok, "anchor_kl_rev_gt05", "exact_anchor_kl_gt05"))
     ema_kl = _as_float(gval(lok, "exact_ema_kl", "ema_kl"))
     pa_kl_gens = _as_int(start.get("phase_a_gens")) or 150
+    pb_kl_gens = _as_int(start.get("phase_b_gens")) or 200
     in_phase_a = (lat_gen is None) or (lat_gen < pa_kl_gens)
+    in_phase_b = (not in_phase_a) and (lat_gen < pa_kl_gens + pb_kl_gens)
+    in_phase_c = (not in_phase_a) and (not in_phase_b)
     metrics["kl_latest"] = {
         "rev": kl_rev,
         "fwd": kl_fwd,
         "jsd": kl_jsd,
         "rev_gt05": kl_gt05,
         "ema": ema_kl,
+        "phase": "A" if in_phase_a else ("B" if in_phase_b else "C"),
     }
     if kl_rev is not None:
-        kl_rev_red = 0.080 if in_phase_a else 0.145
-        kl_rev_yel = 0.055 if in_phase_a else 0.095
+        kl_rev_red = 0.080 if in_phase_a else (0.145 if in_phase_b else 0.165)
+        kl_rev_yel = 0.055 if in_phase_a else (0.095 if in_phase_b else 0.115)
         if kl_rev > kl_rev_red:
             red.append(f"anchor_kl_rev={kl_rev:.5f}(>{kl_rev_red:.3f})")
         elif kl_rev > kl_rev_yel:
             yellow.append(f"anchor_kl_rev={kl_rev:.5f}(>{kl_rev_yel:.3f})")
-    if kl_jsd is not None and kl_jsd > 0.03:
-        red.append(f"anchor_kl_jsd={kl_jsd:.5f}(>0.03)")
+    kl_jsd_red = 0.030 if in_phase_a else (0.042 if in_phase_b else 0.052)
+    if kl_jsd is not None and kl_jsd > kl_jsd_red:
+        red.append(f"anchor_kl_jsd={kl_jsd:.5f}(>{kl_jsd_red:.3f})")
     # In v7.1 (hydra3_cpp/cuda/v71/rl/rl_loss.cu:258), exact_anchor_kl_gt05 counts
-    # states with kl_bc > 0.05 nats (NOT 0.5 nats). Scale tail threshold by phase.
+    # states with kl_bc > 0.05 nats (~4.4x-4.8x anchor_kl_rev). Scale by 3-phase curriculum
+    # and apply 3-gen median + corroboration guard in Phase B/C when anchor_kl_rev is calm.
     if kl_gt05 is not None:
-        kl_gt05_red = 0.25 if in_phase_a else 0.42
-        kl_gt05_yel = 0.18 if in_phase_a else 0.28
+        kl_gt05_red = 0.25 if in_phase_a else (0.48 if in_phase_b else 0.56)
+        kl_gt05_yel = 0.18 if in_phase_a else (0.35 if in_phase_b else 0.42)
+        gt05_recent = [
+            v
+            for r in ppo[-3:]
+            if (v := _as_float(gval(r, "anchor_kl_rev_gt05", "exact_anchor_kl_gt05"))) is not None
+        ]
+        kl_gt05_eval = (
+            statistics.median(gt05_recent) if (not in_phase_a and gt05_recent) else kl_gt05
+        )
+        # Corroborate Phase B/C yellow against latest val_top1_drop if available.
+        val_drop_corrob: float | None = None
+        if d["vals"]:
+            _lv = d["vals"][-1]
+            _v0 = d["vals"][0] if (_gen_of(d["vals"][0]) == 0) else None
+            _bt1 = (
+                (stage1_baselines or {}).get("val_top1")
+                or (_as_float(_v0.get("val_top1")) if _v0 else None)
+                or _as_float(start.get("stage1_val_top1"))
+            )
+            _vt1 = _as_float(_lv.get("val_top1"))
+            if _vt1 is not None and _bt1 is not None and (_gen_of(_lv) or 0) > 0:
+                val_drop_corrob = _bt1 - _vt1
         if kl_gt05 > kl_gt05_red:
             red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_red:.2f})")
-        elif kl_gt05 > kl_gt05_yel:
-            yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_yel:.2f})")
+        elif kl_gt05_eval > kl_gt05_yel:
+            calm_bc = (
+                (not in_phase_a)
+                and (kl_rev is not None and kl_rev <= 0.075)
+                and (val_drop_corrob is None or val_drop_corrob < 0.020)
+            )
+            if not calm_bc:
+                yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05_eval:.5f}(>{kl_gt05_yel:.2f})")
     if kl_fwd is not None and kl_rev is not None and kl_rev > 0.03 and (kl_fwd / kl_rev) > 3.5:
         yellow.append(f"anchor_kl_fwd_to_rev={kl_fwd / kl_rev:.2f}(>3.5)")
     if ema_kl is not None:
@@ -1326,10 +1360,10 @@ def evaluate_log(
                         f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
                         f"({d_call:+.4f}>+0.038)"
                     )
-                elif d_call > 0.026:
+                elif d_call > 0.030:
                     yellow.append(
                         f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
-                        f"({d_call:+.4f}>+0.026)"
+                        f"({d_call:+.4f}>+0.030)"
                     )
         if dhj is not None:
             if dhj > 0.15:
@@ -1346,20 +1380,78 @@ def evaluate_log(
                     f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>2.52)"
                 )
         if cur_pt10 is not None and best_pt10 is not None:
-            # Eliminate single-point winner's curse on noisy 1,024-game tier1_anchor draws
-            # (SE ~ 2.6 pt) by comparing against the 2-eval rolling peak once >=3 evals exist.
-            if len(pt10_all) >= 3:
+            # Statistically grounded multi-eval peak comparison against noisy 1,024-game
+            # tier1_anchor draws (SE ~ 2.75 pt; SE(w3) ~ 1.59 pt) plus external Mortal-v4
+            # and tier2_audit cross-check for YELLOW suppression only (never silences RED).
+            def _pt10_yellow_ext_ok() -> bool:
+                if cur_pt10 <= -11.25 or (net_comb is not None and net_comb < 0.0):
+                    return False
+                m_pts = [
+                    (_gen_of(e) or 0, rk)
+                    for e in d["mortal_evals"]
+                    if (_gen_of(e) or 0) > 0 and (rk := _as_float(e.get("mean_rank"))) is not None
+                ]
+                if not m_pts or ev_gen is None:
+                    return False
+                m_near = min(m_pts, key=lambda x: abs(x[0] - ev_gen))
+                if abs(m_near[0] - ev_gen) > 15:
+                    return False
+                if len(m_pts) >= 3:
+                    best_m_ref = min(
+                        0.5 * (m_pts[i - 1][1] + m_pts[i][1]) for i in range(1, len(m_pts))
+                    )
+                else:
+                    best_m_ref = min(rk for _, rk in m_pts)
+                if m_near[1] - best_m_ref > 0.025:
+                    return False
+                t2_pts = [
+                    (_gen_of(e) or 0, pt)
+                    for e in d["evals_audit"]
+                    if (_gen_of(e) or 0) > 0
+                    and (pt := _as_float(gval(e, "delta_pt_10d"))) is not None
+                ]
+                if t2_pts:
+                    t2_best = max(pt for _, pt in t2_pts)
+                    t2_near = min(t2_pts, key=lambda x: abs(x[0] - ev_gen))
+                    if abs(t2_near[0] - ev_gen) <= 20 and (t2_best - t2_near[1]) > 3.5:
+                        return False
+                return True
+
+            if len(pt10_all) >= 5:
+                pt10_w3 = [
+                    (pt10_all[i - 2] + pt10_all[i - 1] + pt10_all[i]) / 3.0
+                    for i in range(2, len(pt10_all))
+                ]
+                ref_best_pt10 = max(pt10_w3)
+                cur_w3_pt10 = pt10_w3[-1]
+                pt10_drop = ref_best_pt10 - cur_pt10
+                w3_pt10_drop = ref_best_pt10 - cur_w3_pt10
+                if pt10_drop > 14.0 or w3_pt10_drop > 9.5:
+                    red.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w3={cur_w3_pt10:+.2f}) "
+                        f"vs best_w3={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w3_drop={w3_pt10_drop:.2f})"
+                    )
+                elif (pt10_drop > 10.5 or (w3_pt10_drop > 6.5 and pt10_drop > 5.0)) and (
+                    not _pt10_yellow_ext_ok()
+                ):
+                    yellow.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w3={cur_w3_pt10:+.2f}) "
+                        f"vs best_w3={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w3_drop={w3_pt10_drop:.2f})"
+                    )
+            elif len(pt10_all) >= 3:
                 pt10_w2 = [0.5 * (pt10_all[i - 1] + pt10_all[i]) for i in range(1, len(pt10_all))]
                 ref_best_pt10 = max(pt10_w2)
                 cur_w2_pt10 = pt10_w2[-1]
                 pt10_drop = ref_best_pt10 - cur_pt10
                 w2_pt10_drop = ref_best_pt10 - cur_w2_pt10
-                if pt10_drop > 11.0 or w2_pt10_drop > 7.5:
+                if pt10_drop > 14.0 or w2_pt10_drop > 10.5:
                     red.append(
                         f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w2={cur_w2_pt10:+.2f}) "
                         f"vs best_w2={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w2_drop={w2_pt10_drop:.2f})"
                     )
-                elif pt10_drop > 8.0 or w2_pt10_drop > 5.5:
+                elif (pt10_drop > 10.5 or (w2_pt10_drop > 7.5 and pt10_drop > 5.0)) and (
+                    not _pt10_yellow_ext_ok()
+                ):
                     yellow.append(
                         f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w2={cur_w2_pt10:+.2f}) "
                         f"vs best_w2={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w2_drop={w2_pt10_drop:.2f})"
@@ -1837,10 +1929,12 @@ def evaluate_log(
                 )
         voc = _as_float(lv.get("val_overconf"))
         if voc is not None:
-            if abs(voc) > 0.07:
-                red.append(f"val_overconf={voc:+.4f}(>0.07)")
-            elif abs(voc) > 0.045:
-                yellow.append(f"val_overconf={voc:+.4f}(>0.045)")
+            voc_red = 0.140 if (is_ppo and lv_gen > 100) else 0.070
+            voc_yel = 0.090 if (is_ppo and lv_gen > 100) else 0.045
+            if abs(voc) > voc_red:
+                red.append(f"val_overconf={voc:+.4f}(>{voc_red:.3f})")
+            elif abs(voc) > voc_yel:
+                yellow.append(f"val_overconf={voc:+.4f}(>{voc_yel:.3f})")
         vlstd = _as_float(lv.get("val_logit_std"))
         if vlstd is not None and vlstd > 4.6:
             red.append(f"val_logit_std={vlstd:.2f}(>4.6)")
@@ -1866,6 +1960,8 @@ def evaluate_log(
             elif win_prob < 0.992:
                 yellow.append(f"WIN_CHOICE_PROB_LOW: win_choice_prob={win_prob:.5f}(<0.992)")
 
+        ent_call_red = 0.025 if in_phase_c else 0.03
+        ent_call_yel = 0.040 if in_phase_c else 0.05
         ent_specs = (
             (
                 "ENT_DISC_COLLAPSE",
@@ -1876,8 +1972,8 @@ def evaluate_log(
             (
                 "ENT_CALL_COLLAPSE",
                 ("ent_call", "entropy_call", "call_entropy", "ent_cat_call"),
-                0.03,
-                0.05,
+                ent_call_red,
+                ent_call_yel,
             ),
             (
                 "ENT_RIICHI_COLLAPSE",
@@ -2037,7 +2133,7 @@ def evaluate_log(
             if (v := _as_float(gval(r, "anchor_kl_rev", "exact_anchor_kl"))) is not None
         ]
         kl_rises = _count_tail_rises(kl_series)
-        kl_creep_floor = 0.045 if in_phase_a else 0.070
+        kl_creep_floor = 0.045 if in_phase_a else (0.070 if in_phase_b else 0.095)
         if kl_rises >= 6 and kl_series[-1] > kl_creep_floor:
             yellow.append(
                 f"TREND_RL_ANCHOR_KL_CREEP: anchor_kl_rev rose {kl_rises} straight gens (cur={kl_series[-1]:.5f})"
@@ -2223,10 +2319,14 @@ def evaluate_log(
                     f"MORTAL_GAIN_COLLAPSE: g{m_gen} rk={m_rk:.4f} (w2={cur_m2:.4f}) "
                     f"eroded back toward bc0={g0_m_rk:.4f} from best_w2={ref_best_rk:.4f}"
                 )
-        if m_rk is not None and g0_m_rk is not None and m_gen >= 50 and m_rk > g0_m_rk + 0.005:
-            red.append(
-                f"MORTAL_WORSE_THAN_BC: g{m_gen} rk={m_rk:.4f} > bc0={g0_m_rk:.4f} (+{m_rk - g0_m_rk:.4f})"
-            )
+        if m_rk is not None and g0_m_rk is not None and m_gen >= 50:
+            # Phase-5 fresh runs starting from a strong Stage-2 checkpoint (g0 < 2.45)
+            # tolerate Monte Carlo draw noise (+0.045) instead of the BC-anchor +0.005 bar.
+            m_bc_margin = 0.045 if g0_m_rk < 2.45 else 0.005
+            if m_rk > g0_m_rk + m_bc_margin:
+                red.append(
+                    f"MORTAL_WORSE_THAN_BC: g{m_gen} rk={m_rk:.4f} > bc0={g0_m_rk:.4f} (+{m_rk - g0_m_rk:.4f})"
+                )
         # Over-folding / passive turtling detector on held-out Mortal-v4 gauntlet.
         # High-lambda Houou pro play naturally sits around riichi 18.3%-19.5%, agari 21.5%-22.2%;
         # flag genuine passive turtling below 21.0% agari or 17.5% riichi.

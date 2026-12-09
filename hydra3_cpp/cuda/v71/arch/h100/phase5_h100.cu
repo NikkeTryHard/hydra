@@ -553,6 +553,18 @@ __global__ void __launch_bounds__(kRerankThreads, 8) v71_all_last_pmcpa_h100_ker
 // ============================================================================
 // 3. Hopper Vectorized VRPO Bilinear Q-Head Forward & Persistent SMEM Backward
 // ============================================================================
+__device__ __forceinline__ float vrpo_eff_lambda_h100(
+    float lam_sp,
+    float lam_lg,
+    const u8* flags,
+    int idx
+) noexcept {
+    if (lam_lg >= 0.0F && flags != nullptr && ((flags[idx] & kStepFlagIsLeague) != 0U)) {
+        return lam_lg;
+    }
+    return lam_sp;
+}
+
 __device__ __forceinline__ F4 vrpo_util_weights4(float lam, bool centered) noexcept {
     if (!centered) {
         return {90.0F, 45.0F, 0.0F, -15.0F * lam};
@@ -667,11 +679,16 @@ __global__ void __launch_bounds__(kQHeadFwdThreads, 6) v71_vrpo_q_head_fwd_h100_
     __syncthreads();
     if (tid < 4) {
         const float b_r = (views.bias != nullptr) ? views.bias[tid] : 0.0F;
-        s_base[tid] = b_r + s_warp[tid][0] + s_warp[tid][1];
+        const float bl_r = (views.base_logits_v4 != nullptr)
+            ? views.base_logits_v4[static_cast<sz>(b) * 4U + static_cast<sz>(tid)]
+            : 0.0F;
+        s_base[tid] = (isfinite(bl_r) ? bl_r : 0.0F) + b_r + s_warp[tid][0] + s_warp[tid][1];
     }
     __syncthreads();
 
-    const F4 uw = vrpo_util_weights4(cfg.ppo_lambda, cfg.use_sigma_sp_centered);
+    const float eff_lam =
+        vrpo_eff_lambda_h100(cfg.ppo_lambda, cfg.ppo_lambda_lg, views.step_flags, b);
+    const F4 uw = vrpo_util_weights4(eff_lam, cfg.use_sigma_sp_centered);
     const sz r_sz = static_cast<sz>(cfg.rank);
     for (int k = tid; k < lc; k += kQHeadFwdThreads) {
         const sz cidx = static_cast<sz>(off) + static_cast<sz>(k);
@@ -769,7 +786,6 @@ __global__ void __launch_bounds__(
     __syncthreads();
 
     const bool has_wp = pd > 0 && views.priv_f32 != nullptr && views.w_priv != nullptr;
-    const F4 uw = vrpo_util_weights4(cfg.ppo_lambda, cfg.use_sigma_sp_centered);
 
     for (int b = static_cast<int>(blockIdx.x); b < cfg.batch; b += static_cast<int>(gridDim.x)) {
         const int lc = static_cast<int>(views.legal_count[b]);
@@ -813,7 +829,10 @@ __global__ void __launch_bounds__(
             const float ws = warp_sum_f32(d);
             if (lane == 0) {
                 const float br = (views.bias != nullptr) ? views.bias[warp] : 0.0F;
-                s_base[warp] = br + ws;
+                const float bl = (views.base_logits_v4 != nullptr)
+                    ? views.base_logits_v4[static_cast<sz>(b) * 4U + static_cast<sz>(warp)]
+                    : 0.0F;
+                s_base[warp] = (isfinite(bl) ? bl : 0.0F) + br + ws;
             }
         }
 
@@ -874,6 +893,9 @@ __global__ void __launch_bounds__(
                     scale * (p.v3 - t3)
                 };
             } else {
+                const float eff_lam =
+                    vrpo_eff_lambda_h100(cfg.ppo_lambda, cfg.ppo_lambda_lg, views.step_flags, b);
+                const F4 uw = vrpo_util_weights4(eff_lam, cfg.use_sigma_sp_centered);
                 const float qp = p.v0 * uw.v0 + p.v1 * uw.v1 + p.v2 * uw.v2 + p.v3 * uw.v3;
                 const float err = qp - views.q_target[b];
                 const float ae = fabsf(err);

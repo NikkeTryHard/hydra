@@ -20,22 +20,36 @@ from pathlib import Path
 from typing import Any
 
 
-def _tail_jsonl(path: Path, max_lines: int = 200) -> list[dict[str, Any]]:
+def _scan_progress(path: Path, mode: str) -> tuple[int, list[dict[str, Any]]]:
+    """Scan full metrics.jsonl for latest progress & done events (immune to 15s telemetry noise)."""
+    cur = 0
+    done_evs: list[dict[str, Any]] = []
     if not path.exists():
-        return []
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-    out: list[dict[str, Any]] = []
-    for ln in lines:
-        ln = ln.strip()
-        if not ln.startswith("{"):
-            continue
-        try:
-            d = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(d, dict):
-            out.append(d)
-    return out
+        return cur, done_evs
+    target_ev = "bc_chunk" if mode == "bc" else "ppo_gen"
+    done_ev = "bc_done" if mode == "bc" else "ppo_done"
+    key = "opt_step" if mode == "bc" else "generation"
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            if target_ev not in ln and done_ev not in ln:
+                continue
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                d = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            ev = d.get("event")
+            if ev == target_ev:
+                v = d.get(key)
+                if isinstance(v, (int, float)):
+                    cur = int(v)
+            elif ev == done_ev:
+                done_evs.append(d)
+    return cur, done_evs
 
 
 def main() -> int:
@@ -57,22 +71,32 @@ def main() -> int:
     seen_alive = False
 
     while True:
-        recs = _tail_jsonl(metrics_p, 400)
-        telem = _tail_jsonl(telem_p, 10)
+        cur_prog, done_evs = _scan_progress(metrics_p, args.mode)
+        telem: list[dict[str, Any]] = []
+        if telem_p.exists():
+            for ln in telem_p.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]:
+                ln = ln.strip()
+                if ln.startswith("{"):
+                    try:
+                        d = json.loads(ln)
+                        if isinstance(d, dict):
+                            telem.append(d)
+                    except json.JSONDecodeError:
+                        pass
         last_t = telem[-1] if telem else {}
         pid_alive = int(last_t.get("pid_alive") or 0) if last_t else 1
         t_ts = float(last_t.get("ts_unix") or 0.0) if last_t else 0.0
+        now_ts = time.time()
+        telem_stale = bool(seen_alive and t_ts > 0.0 and (now_ts - t_ts) > 300.0)
         if t_ts >= start_ts - 30.0:
-            if pid_alive == 1:
+            if pid_alive == 1 and not telem_stale:
                 seen_alive = True
                 dead_streak = 0
             elif seen_alive:
                 dead_streak += 1
 
         if args.mode == "bc":
-            done_evs = [r for r in recs if r.get("event") == "bc_done"]
-            chunks = [r for r in recs if r.get("event") == "bc_chunk"]
-            cur_step = int(chunks[-1].get("opt_step") or 0) if chunks else 0
+            cur_step = cur_prog
             for d in reversed(done_evs):
                 d_step = int(d.get("opt_step") or cur_step)
                 if args.target_step <= 0 or d_step >= args.target_step:
@@ -112,6 +136,7 @@ def main() -> int:
                             "mode": "bc",
                             "opt_step": cur_step,
                             "target_step": args.target_step,
+                            "telem_stale": telem_stale,
                             "last_telem": last_t,
                         },
                         indent=2,
@@ -120,10 +145,25 @@ def main() -> int:
                 )
                 return 3
         else:
-            done_evs = [r for r in recs if r.get("event") == "ppo_done"]
-            gens = [r for r in recs if r.get("event") == "ppo_gen"]
-            cur_gen = int(gens[-1].get("generation") or 0) if gens else 0
-            if done_evs or (args.target_gen > 0 and cur_gen >= args.target_gen):
+            cur_gen = cur_prog
+            for d in reversed(done_evs):
+                d_gen = int(d.get("generation") or cur_gen)
+                if args.target_gen <= 0 or d_gen >= args.target_gen:
+                    print(
+                        json.dumps(
+                            {
+                                "status": "STAGE_COMPLETE",
+                                "mode": "ppo",
+                                "generation": d_gen,
+                                "target_gen": args.target_gen,
+                                "done_event": d,
+                            },
+                            indent=2,
+                        ),
+                        flush=True,
+                    )
+                    return 0
+            if args.target_gen > 0 and cur_gen >= args.target_gen:
                 print(
                     json.dumps(
                         {
@@ -145,6 +185,7 @@ def main() -> int:
                             "mode": "ppo",
                             "generation": cur_gen,
                             "target_gen": args.target_gen,
+                            "telem_stale": telem_stale,
                             "last_telem": last_t,
                         },
                         indent=2,

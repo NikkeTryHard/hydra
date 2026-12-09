@@ -98,6 +98,18 @@ __device__ __forceinline__ F4 vrpo_util_weights4(float lam, bool centered) {
     return {u0, u1, -wb * inv_s, (-lam / 6.0F - wb) * inv_s};
 }
 
+__device__ __forceinline__ float vrpo_eff_lambda(
+    float lam_sp,
+    float lam_lg,
+    const std::uint8_t* flags,
+    int idx
+) {
+    if (lam_lg >= 0.0F && flags != nullptr && ((flags[idx] & kStepFlagIsLeague) != 0U)) {
+        return lam_lg;
+    }
+    return lam_sp;
+}
+
 __device__ __forceinline__ float vrpo_util4(
     float p0,
     float p1,
@@ -210,7 +222,10 @@ __device__ __forceinline__ void load_smem(const QHeadState& s, int b, QHeadPrivS
     __syncthreads();
     if (tid < 4) {
         const float b_r = (s.v.bias != nullptr) ? s.v.bias[tid] : 0.0F;
-        m.base[tid] = b_r + m.warp[tid][0] + m.warp[tid][1];
+        const float bl_r = (s.v.base_logits_v4 != nullptr)
+            ? s.v.base_logits_v4[static_cast<sz>(b) * 4U + static_cast<sz>(tid)]
+            : 0.0F;
+        m.base[tid] = (isfinite(bl_r) ? bl_r : 0.0F) + b_r + m.warp[tid][0] + m.warp[tid][1];
     }
     __syncthreads();
 }
@@ -276,7 +291,9 @@ __global__ void __launch_bounds__(kVrpoAdvThreads, 4) v71_vrpo_expected_sarsa_ad
         const float blend = fminf(fmaxf(cfg.grp_blend, 0.0F), 1.0F), inv_b = 1.0F - blend;
         const float gae_disc = cfg.gamma * cfg.gae_lambda;
         const u64 cap_u64 = static_cast<u64>(cfg.cand_cap);
-        const float u_game = vrpo_util4(g0, g1, g2, g3, cfg.ppo_lambda, cfg.use_sigma_sp_centered);
+        const float eff_lam =
+            vrpo_eff_lambda(cfg.ppo_lambda, cfg.ppo_lambda_lg, views.step_flags, d);
+        const float u_game = vrpo_util4(g0, g1, g2, g3, eff_lam, cfg.use_sigma_sp_centered);
 
         bool has_next = false, next_rstart = false;
         int next_key = -1, steps = 0;
@@ -294,7 +311,7 @@ __global__ void __launch_bounds__(kVrpoAdvThreads, 4) v71_vrpo_expected_sarsa_ad
                         inv_b * g1 + blend * kt.v1,
                         inv_b * g2 + blend * kt.v2,
                         inv_b * g3 + blend * kt.v3,
-                        cfg.ppo_lambda,
+                        eff_lam,
                         cfg.use_sigma_sp_centered
                     );
                     has_next = false;
@@ -411,8 +428,10 @@ __global__ void __launch_bounds__(kQHeadThreads, 4) v71_vrpo_q_head_fwd_kernel(
         }
         if (views.q_pred_out != nullptr) {
             const F4& p = sm.p;
+            const float eff_lam =
+                vrpo_eff_lambda(cfg.ppo_lambda, cfg.ppo_lambda_lg, views.step_flags, b);
             views.q_pred_out[cidx] =
-                vrpo_util4(p.v0, p.v1, p.v2, p.v3, cfg.ppo_lambda, cfg.use_sigma_sp_centered);
+                vrpo_util4(p.v0, p.v1, p.v2, p.v3, eff_lam, cfg.use_sigma_sp_centered);
         }
     }
 }
@@ -480,7 +499,9 @@ __global__ void __launch_bounds__(kQHeadThreads, 4) v71_vrpo_q_head_bwd_kernel(
             const float g2 = scale * (p.v2 - t2), g3 = scale * (p.v3 - t3);
             dz = {g0, g1, g2, g3};
         } else {
-            const F4 u = vrpo_util_weights4(cfg.ppo_lambda, cfg.use_sigma_sp_centered);
+            const float eff_lam =
+                vrpo_eff_lambda(cfg.ppo_lambda, cfg.ppo_lambda_lg, views.step_flags, b);
+            const F4 u = vrpo_util_weights4(eff_lam, cfg.use_sigma_sp_centered);
             const float qp = p.v0 * u.v0 + p.v1 * u.v1 + p.v2 * u.v2 + p.v3 * u.v3;
             const float err = qp - views.q_target[b], ae = fabsf(err);
             const float dlt = fmaxf(cfg.huber_delta, kMinHuberDelta);
@@ -604,6 +625,106 @@ void launch_v71_vrpo_recompute_v_exp(
     const auto grid =
         static_cast<unsigned int>((cfg.batch + kVrpoAdvThreads - 1) / kVrpoAdvThreads);
     v71_vrpo_recompute_v_exp_kernel<<<grid, kVrpoAdvThreads, 0U, stream>>>(cfg, views);
+}
+
+__global__ void __launch_bounds__(256, 4) v71_vrpo_build_base_logits_kernel(
+    const float* kyoku_start_p4,
+    const float* old_value4_logits,
+    const float* old_value4,
+    float* base_logits_out,
+    int batch
+) {
+    const int b = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (b >= batch) {
+        return;
+    }
+    F4 qk{};
+    const bool valid_qk = load_valid_p4(kyoku_start_p4, b, qk);
+    const sz o = static_cast<sz>(b) * 4U;
+    F4 z{0.0F, 0.0F, 0.0F, 0.0F};
+    if (old_value4_logits != nullptr) {
+        const float d0 = old_value4_logits[o], d1 = old_value4_logits[o + 1U];
+        const float d2 = old_value4_logits[o + 2U], d3 = old_value4_logits[o + 3U];
+        if (valid_qk) {
+            z.v0 = logf(fmaxf(qk.v0, 0.0F) + 1.0e-5F) + (isfinite(d0) ? d0 : 0.0F);
+            z.v1 = logf(fmaxf(qk.v1, 0.0F) + 1.0e-5F) + (isfinite(d1) ? d1 : 0.0F);
+            z.v2 = logf(fmaxf(qk.v2, 0.0F) + 1.0e-5F) + (isfinite(d2) ? d2 : 0.0F);
+            z.v3 = logf(fmaxf(qk.v3, 0.0F) + 1.0e-5F) + (isfinite(d3) ? d3 : 0.0F);
+        } else {
+            z.v0 = isfinite(d0) ? d0 : 0.0F;
+            z.v1 = isfinite(d1) ? d1 : 0.0F;
+            z.v2 = isfinite(d2) ? d2 : 0.0F;
+            z.v3 = isfinite(d3) ? d3 : 0.0F;
+        }
+    } else if (old_value4 != nullptr) {
+        const float p0 = old_value4[o], p1 = old_value4[o + 1U];
+        const float p2 = old_value4[o + 2U], p3 = old_value4[o + 3U];
+        z.v0 = logf(fmaxf(isfinite(p0) ? p0 : 0.25F, 0.0F) + 1.0e-5F);
+        z.v1 = logf(fmaxf(isfinite(p1) ? p1 : 0.25F, 0.0F) + 1.0e-5F);
+        z.v2 = logf(fmaxf(isfinite(p2) ? p2 : 0.25F, 0.0F) + 1.0e-5F);
+        z.v3 = logf(fmaxf(isfinite(p3) ? p3 : 0.25F, 0.0F) + 1.0e-5F);
+    }
+    store_f4(base_logits_out + o, z);
+}
+
+void launch_v71_vrpo_build_base_logits(
+    const float* kyoku_start_p4,
+    const float* old_value4_logits,
+    const float* old_value4,
+    float* base_logits_out,
+    int batch,
+    cudaStream_t stream
+) {
+    if (batch <= 0 || base_logits_out == nullptr) {
+        return;
+    }
+    const auto grid = static_cast<unsigned int>((batch + 255) / 256);
+    v71_vrpo_build_base_logits_kernel<<<grid, 256U, 0U, stream>>>(
+        kyoku_start_p4,
+        old_value4_logits,
+        old_value4,
+        base_logits_out,
+        batch
+    );
+}
+
+__global__ void __launch_bounds__(256, 4) v71_vrpo_blend_adv_kernel(
+    float* adv_io,
+    const float* adv_vrpo,
+    const std::uint8_t* legal_count,
+    float blend_weight,
+    int batch
+) {
+    const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (d >= batch) {
+        return;
+    }
+    if (legal_count != nullptr && legal_count[d] <= 1U) {
+        adv_io[d] = 0.0F;
+        return;
+    }
+    const float a0 = isfinite(adv_io[d]) ? adv_io[d] : 0.0F;
+    const float a1 = isfinite(adv_vrpo[d]) ? adv_vrpo[d] : a0;
+    adv_io[d] = (1.0F - blend_weight) * a0 + blend_weight * a1;
+}
+
+void launch_v71_vrpo_blend_adv(
+    float* adv_io,
+    const float* adv_vrpo,
+    const std::uint8_t* legal_count,
+    float blend_weight,
+    int batch,
+    cudaStream_t stream
+) {
+    if (batch <= 0 || adv_io == nullptr || adv_vrpo == nullptr) {
+        return;
+    }
+    const float w = (blend_weight < 0.0F) ? 0.0F : ((blend_weight > 1.0F) ? 1.0F : blend_weight);
+    if (w <= 0.0F) {
+        return;
+    }
+    const auto grid = static_cast<unsigned int>((batch + 255) / 256);
+    v71_vrpo_blend_adv_kernel<<<grid, 256U, 0U, stream>>>(adv_io, adv_vrpo, legal_count, w, batch);
 }
 
 }  // namespace hydra3::v71::kernels

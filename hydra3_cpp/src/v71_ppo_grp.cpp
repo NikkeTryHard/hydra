@@ -390,6 +390,11 @@ void apply_critic_diag_acc(
     const float gb = hg ? o.grp_blend : 0.0F;
     kernels::V71RlAdvConfig ac{ng, ni, o.crn_group, o.gamma, o.gae_lambda, ph.lambda_sp, gb};
     ac.ppo_lambda_lg = ph.lambda_lg;
+    ac.style_call_bonus = o.style_call_bonus;
+    ac.style_riichi_bonus = o.style_riichi_bonus;
+    ac.style_opp_riichi_call_penalty = o.style_opp_riichi_call_penalty;
+    ac.style_deal_in_penalty = o.style_deal_in_penalty;
+    ac.style_clip_abs = o.style_clip_abs;
     if (crn_ema_ro != nullptr) {
         tie(ac.crn_use_ema_beta, ac.crn_beta_sp, ac.crn_beta_lg) =
             tuple{true, crn_ema_ro->sp.beta_weights(), crn_ema_ro->lg.beta_weights()};
@@ -405,6 +410,9 @@ void apply_critic_diag_acc(
         tie(a.actor_weight, a.critic_weight, a.d_sigma_sp, a.honba_id);
     tie(av.kyoku_start_p4, av.old_value4_logits, av.crn_kyoku_z, av.crn_stats_out) =
         tuple{hg ? a.kyoku_start_p4 : nullptr, a.old_value4_logits, a.crn_kyoku_z, a.d_crn_stats};
+    av.offsets = a.offsets;
+    av.desc_i8 = a.desc_i8;
+    av.chosen_idx = a.chosen_idx;
     kernels::launch_v71_semi_mdp_gae_grp(ac, av, ctx.stream);
     fill_opp_crn_residuals(ctx, hg, h_rk4.data(), ph.lambda_lg);
     kernels::launch_v71_kyoku_crn_loo_shrink(ac, av, ctx.stream);
