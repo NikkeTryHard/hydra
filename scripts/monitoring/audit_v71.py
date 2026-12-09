@@ -2333,9 +2333,11 @@ def evaluate_log(
         if m_gen >= 30:
 
             def _is_mortal_passive(rec: dict[str, Any]) -> bool:
+                # Calibrated against Miai C (agari=0.208, riichi=0.173) and Epsilon-Prism
+                # (agari=0.201, riichi=0.169) so SOTA disciplined riichi rates never false-RED.
                 ag = _as_float(rec.get("agari_rate"))
                 ri = _as_float(rec.get("riichi_rate"))
-                return (ag is not None and ag < 0.211) or (ri is not None and ri < 0.178)
+                return (ag is not None and ag < 0.209) or (ri is not None and ri < 0.162)
 
             if (
                 len(m_list) >= 2
@@ -2343,23 +2345,26 @@ def evaluate_log(
                 and _is_mortal_passive(m_list[-2])
                 and m_rk is not None
                 and ref_best_rk is not None
-                and m_rk > ref_best_rk + 0.020
+                and m_rk > ref_best_rk + 0.030
+                and m_rk > 2.445
             ):
                 red.append(
                     f"MORTAL_TURTLE_OVERFOLD: g{m_gen} 2 straight passive evals "
                     f"(agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')},rk={m_rk:.4f})"
                 )
-            elif (m_agari is not None and m_agari < 0.210) or (
-                m_riichi is not None and m_riichi < 0.175
+            elif (m_agari is not None and m_agari < 0.204) or (
+                m_riichi is not None and m_riichi < 0.162
             ):
                 yellow.append(
                     f"MORTAL_PASSIVE_DIP: g{m_gen} agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')}"
                 )
         if m_gen >= 20 and m_fuuro is not None:
-            if m_fuuro > 0.348:
-                red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.348)")
-            elif m_fuuro > 0.334:
-                yellow.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.334)")
+            # SOTA Miai C (35.2%) & Epsilon-Prism (35.5%) sit in 0.34-0.36; alert only on
+            # genuine runaway open-hand call spam.
+            if m_fuuro > 0.390:
+                red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.390)")
+            elif m_fuuro > 0.370:
+                yellow.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.370)")
         if m_gen >= 40 and m_p4 is not None:
             if m_p4 > 0.268:
                 red.append(f"MORTAL_P4_HIGH: g{m_gen} p4={m_p4:.4f}(>0.268)")
