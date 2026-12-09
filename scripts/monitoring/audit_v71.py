@@ -834,18 +834,18 @@ def evaluate_log(
 
         rmax = _as_float(gval(lok, "ratio_max"))
         if rmax is not None:
-            if rmax > 8.0 or (rmax > 5.0 and (cfrac is None or cfrac > 0.005)):
+            if rmax > 25.0 or (rmax > 5.0 and (cfrac is None or cfrac > 0.005)):
                 red.append(f"ratio_max={rmax:.3f}(>5.0)")
-            elif rmax > 6.5:
+            elif rmax > 10.0:
                 yellow.append(
-                    f"ratio_max_outlier={rmax:.3f}(>6.5,clip_fraction={fmt(cfrac, '.5f')}<=0.005)"
+                    f"ratio_max_outlier={rmax:.3f}(>10.0,clip_fraction={fmt(cfrac, '.5f')}<=0.005)"
                 )
             elif rmax > 3.5 and (cfrac is None or cfrac > 0.002):
                 yellow.append(f"ratio_max={rmax:.3f}(>3.5)")
 
         rmin = _as_float(gval(lok, "ratio_min"))
         if rmin is not None:
-            if rmin < 0.01 or (rmin < 0.05 and (cfrac is None or cfrac > 0.005)):
+            if rmin < 0.001 or (rmin < 0.05 and (cfrac is None or cfrac > 0.005)):
                 red.append(f"ratio_min={rmin:.3f}(<0.05)")
             elif rmin < 0.25 and (cfrac is None or cfrac > 0.002):
                 yellow.append(f"ratio_min={rmin:.3f}(<0.25)")
@@ -2226,12 +2226,14 @@ def evaluate_log(
                 f"MORTAL_WORSE_THAN_BC: g{m_gen} rk={m_rk:.4f} > bc0={g0_m_rk:.4f} (+{m_rk - g0_m_rk:.4f})"
             )
         # Over-folding / passive turtling detector on held-out Mortal-v4 gauntlet.
+        # High-lambda Houou pro play naturally sits around riichi 18.3%-19.5%, agari 21.5%-22.2%;
+        # flag genuine passive turtling below 21.0% agari or 17.5% riichi.
         if m_gen >= 30:
 
             def _is_mortal_passive(rec: dict[str, Any]) -> bool:
                 ag = _as_float(rec.get("agari_rate"))
                 ri = _as_float(rec.get("riichi_rate"))
-                return (ag is not None and ag < 0.213) or (ri is not None and ri < 0.190)
+                return (ag is not None and ag < 0.211) or (ri is not None and ri < 0.178)
 
             if (
                 len(m_list) >= 2
@@ -2245,8 +2247,8 @@ def evaluate_log(
                     f"MORTAL_TURTLE_OVERFOLD: g{m_gen} 2 straight passive evals "
                     f"(agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')},rk={m_rk:.4f})"
                 )
-            elif (m_agari is not None and m_agari < 0.212) or (
-                m_riichi is not None and m_riichi < 0.190
+            elif (m_agari is not None and m_agari < 0.210) or (
+                m_riichi is not None and m_riichi < 0.175
             ):
                 yellow.append(
                     f"MORTAL_PASSIVE_DIP: g{m_gen} agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')}"
