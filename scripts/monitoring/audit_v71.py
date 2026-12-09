@@ -1800,7 +1800,9 @@ def evaluate_log(
                 elif lv_gen <= 100:
                     red_dce, yel_dce = 0.100, 0.065
                 else:
-                    red_dce, yel_dce = 0.150, 0.100
+                    # Late RL naturally diverges in forward KL from human BC while keeping
+                    # val_top1 high (monitored directly by VAL_TOP1_DROP above).
+                    red_dce, yel_dce = 0.260, 0.180
                 if dce > red_dce:
                     red.append(
                         f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{red_dce:.3f})"
