@@ -59,6 +59,38 @@ def _atomic_copy(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Instant zero-copy hardlink for immutable snapshots with cross-FS atomic copy fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+        return
+    except OSError:
+        if tmp.exists():
+            tmp.unlink()
+    _atomic_copy(src, dst)
+
+
+def seed_league_dir_fast(src_dir: Path, dst_dir: Path) -> None:
+    """Seed a new stage's league dir instantaneously via hardlinks for immutable *.safetensors
+    snapshots while making independent copies of mutable metadata (*.json)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        target = dst_dir / entry.name
+        if target.exists():
+            continue
+        if entry.suffix == ".safetensors":
+            _link_or_copy(entry, target)
+        else:
+            _atomic_copy(entry, target)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -709,7 +741,9 @@ class AutonomousPipelineDriver:
         blocks: int,
         seed: int,
         extra_args: list[str] | None = None,
+        eval_precision: str | None = None,
     ) -> dict[str, Any]:
+        prec = eval_precision or str(self.plan.get("eval_precision", "fp32"))
         cmd = [
             str(local_bin),
             "eval",
@@ -721,7 +755,7 @@ class AutonomousPipelineDriver:
             "--tables",
             str(self.plan["tables_dir"]),
             "--precision",
-            "fp32",
+            prec,
             "--gpus",
             str(self.plan["ngpus"]),
             "--blocks",
@@ -874,7 +908,7 @@ class AutonomousPipelineDriver:
             "--precision",
             str(cfg["precision"]),
             "--eval-precision",
-            "fp32",
+            str(cfg.get("eval_precision", self.plan.get("eval_precision", "fp32"))),
             "--optimizer",
             "cautious_adamw",
             "--games",
@@ -1072,7 +1106,7 @@ class AutonomousPipelineDriver:
         league_dir = run_dir / "league"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         if not league_dir.exists() and (s2_dir / "league").exists() and not self.dry_run:
-            shutil.copytree(s2_dir / "league", league_dir, dirs_exist_ok=True)
+            seed_league_dir_fast(s2_dir / "league", league_dir)
         latest = ckpt_dir / "latest.safetensors"
         best = ckpt_dir / "best.safetensors"
         base_has_opt = (
@@ -1124,9 +1158,9 @@ class AutonomousPipelineDriver:
                 "--val-bc-every",
                 "25",
                 "--precision",
-                "tf32",
+                str(cfg.get("precision", s2_cfg["precision"])),
                 "--eval-precision",
-                "fp32",
+                str(cfg.get("eval_precision", self.plan.get("eval_precision", "fp32"))),
                 "--optimizer",
                 "cautious_adamw",
                 "--games",
@@ -1136,9 +1170,9 @@ class AutonomousPipelineDriver:
                 "--total-generations",
                 str(target_u),
                 "--phase-a-gens",
-                str(s2_cfg["phase_a_gens"]),
+                "1",
                 "--phase-b-gens",
-                str(s2_cfg["phase_b_gens"]),
+                "1",
                 "--lambda-p1",
                 str(lam),
                 "--lambda-p2",
@@ -1217,6 +1251,15 @@ class AutonomousPipelineDriver:
                 "phase5a_vrpo_v711",
                 "--telemetry",
             ]
+            p5a_lr = cfg.get("lr", "8.0e-6")
+            p5a_min_lr = cfg.get("min_lr", s2_cfg.get("min_lr", "2.0e-6"))
+            p5a_kl_bc = cfg.get("kl_bc", s2_cfg.get("kl_bc"))
+            if p5a_lr is not None:
+                cmd.extend(["--lr", str(p5a_lr)])
+            if p5a_min_lr is not None:
+                cmd.extend(["--min-lr", str(p5a_min_lr)])
+            if p5a_kl_bc is not None:
+                cmd.extend(["--kl-bc", str(p5a_kl_bc)])
             if reset_opt_on_start:
                 cmd.append("--reset-opt")
             rc, progressed, halted_red = self._run_ppo_monitored(
@@ -1265,7 +1308,7 @@ class AutonomousPipelineDriver:
         main_league = main_dir / "league"
         main_ckpts.mkdir(parents=True, exist_ok=True)
         if not main_league.exists() and (s2_dir / "league").exists() and not self.dry_run:
-            shutil.copytree(s2_dir / "league", main_league, dirs_exist_ok=True)
+            seed_league_dir_fast(s2_dir / "league", main_league)
 
         champ = Path(self.state["champion_ckpt"])
         cycles = int(cfg.get("cycles", 2))
@@ -1292,6 +1335,10 @@ class AutonomousPipelineDriver:
                 str(work_dir / "exploiters"),
                 "--gpus",
                 str(self.plan["ngpus"]),
+                "--precision",
+                str(cfg.get("exploiter_precision", cfg.get("precision", s2_cfg["precision"]))),
+                "--eval-precision",
+                str(cfg.get("eval_precision", self.plan.get("eval_precision", "fp32"))),
                 "--gens-per-role",
                 str(cfg.get("gens_per_role", 25)),
                 "--eval-blocks",
@@ -1356,9 +1403,9 @@ class AutonomousPipelineDriver:
                 "--val-bc-every",
                 "25",
                 "--precision",
-                "tf32",
+                str(cfg.get("precision", s2_cfg["precision"])),
                 "--eval-precision",
-                "fp32",
+                str(cfg.get("eval_precision", self.plan.get("eval_precision", "fp32"))),
                 "--optimizer",
                 "cautious_adamw",
                 "--games",
@@ -1367,6 +1414,10 @@ class AutonomousPipelineDriver:
                 str(rem_h),
                 "--total-generations",
                 str(target_u),
+                "--phase-a-gens",
+                "1",
+                "--phase-b-gens",
+                "1",
                 "--lambda-p1",
                 str(lam),
                 "--lambda-p2",
@@ -1434,6 +1485,15 @@ class AutonomousPipelineDriver:
                 f"phase5b_harden_c{done_cycles}",
                 "--telemetry",
             ]
+            h_lr = cfg.get("lr", "8.0e-6")
+            h_min_lr = cfg.get("min_lr", s2_cfg.get("min_lr", "2.0e-6"))
+            h_kl_bc = cfg.get("kl_bc", s2_cfg.get("kl_bc"))
+            if h_lr is not None:
+                h_cmd.extend(["--lr", str(h_lr)])
+            if h_min_lr is not None:
+                h_cmd.extend(["--min-lr", str(h_min_lr)])
+            if h_kl_bc is not None:
+                h_cmd.extend(["--kl-bc", str(h_kl_bc)])
             if h_reset_opt:
                 h_cmd.append("--reset-opt")
             p5a_cfg = self.plan.get("phase5a", {})

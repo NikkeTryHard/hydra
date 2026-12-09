@@ -63,11 +63,29 @@ V71VrpoQHeadTrainer::V71VrpoQHeadTrainer(
     const sz o_qt = p.reserve<float>(cd, 256U);
     const sz o_aw = p.reserve<float>(cd, 256U);
     const sz o_dg = p.reserve<float>(static_cast<sz>(kVrpoDiagCount), 64U);
-    const sz o_lo = p.reserve<float>(1U, 64U);
-    const sz o_gn = p.reserve<float>(1U, 64U);
-    const sz o_nf = p.reserve<std::uint32_t>(1U, 64U);
+    const sz o_lo = p.reserve<float>(kHistChunk, 64U);
+    const sz o_gn = p.reserve<float>(kHistChunk, 64U);
+    const sz o_nf = p.reserve<std::uint32_t>(kHistChunk, 64U);
     arena_.allocate(p.total_bytes(256U));
     arena_.zero_async(stream);
+    cuda_check(
+        cudaHostAlloc(
+            &h_diag_pin_,
+            (static_cast<sz>(kVrpoDiagCount) + 2U * kHistChunk) * sizeof(float),
+            cudaHostAllocDefault
+        ),
+        "v71 vrpo pinned diag alloc"
+    );
+    try {
+        cuda_check(
+            cudaHostAlloc(&h_nf_pin_, kHistChunk * sizeof(std::uint32_t), cudaHostAllocDefault),
+            "v71 vrpo pinned nf alloc"
+        );
+    } catch (...) {
+        (void)cudaFreeHost(h_diag_pin_);
+        h_diag_pin_ = nullptr;
+        throw;
+    }
 
     d_param_ = arena_.at<float>(o_p);
     d_ema_ = arena_.at<float>(o_e);
@@ -107,6 +125,17 @@ V71VrpoQHeadTrainer::V71VrpoQHeadTrainer(
     cp_vrpo(d_wd_mask_, h_wd.data(), total_numel_, kH2D, stream);
     cp_vrpo(d_lr_grp_, h_lg.data(), total_numel_, kH2D, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 vrpo init sync");
+}
+
+V71VrpoQHeadTrainer::~V71VrpoQHeadTrainer() noexcept {
+    if (h_diag_pin_ != nullptr) {
+        (void)cudaFreeHost(h_diag_pin_);
+        h_diag_pin_ = nullptr;
+    }
+    if (h_nf_pin_ != nullptr) {
+        (void)cudaFreeHost(h_nf_pin_);
+        h_nf_pin_ = nullptr;
+    }
 }
 
 kernels::V71VrpoQHeadViews V71VrpoQHeadTrainer::make_views(
@@ -221,15 +250,15 @@ void V71VrpoQHeadTrainer::compute_adv_and_blend(
         );
     }
 
-    std::array<float, 4> hd{};
-    cp_vrpo(hd.data(), d_diag_, hd.size() * sizeof(float), kD2H, stream);
+    cp_vrpo(h_diag_pin_, d_diag_, static_cast<sz>(kVrpoDiagCount) * sizeof(float), kD2H, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 vrpo adv diag sync");
-    const auto cnt = double{hd[kVrpoDiagCountIdx]};
+    const auto cnt = double{h_diag_pin_[kVrpoDiagCountIdx]};
     if (cnt > 0.0) {
-        const double mean = double{hd[kVrpoDiagSumAdv]} / cnt;
-        const double var = std::max(0.0, double{hd[kVrpoDiagSumAdvSq]} / cnt - mean * mean);
+        const double mean = double{h_diag_pin_[kVrpoDiagSumAdv]} / cnt;
+        const double var =
+            std::max(0.0, double{h_diag_pin_[kVrpoDiagSumAdvSq]} / cnt - mean * mean);
         diag_out.adv_std = std::sqrt(var);
-        diag_out.q_adv_mean = double{hd[kVrpoDiagSumQAdv]} / cnt;
+        diag_out.q_adv_mean = double{h_diag_pin_[kVrpoDiagSumQAdv]} / cnt;
     }
 }
 
@@ -256,92 +285,117 @@ void V71VrpoQHeadTrainer::train_gen(
     double loss_sum = 0.0;
     double gn_sum = 0.0;
     std::uint64_t done_steps = 0U;
+    float* const h_loss_buf = h_diag_pin_ + static_cast<sz>(kVrpoDiagCount);
+    float* const h_gnsq_buf = h_loss_buf + kHistChunk;
 
-    for (int st = 0; st < steps; ++st) {
-        const int off_d = (nd > eff_slice) ? ((st * eff_slice) % span) : 0;
-        const int b = std::min(eff_slice, nd - off_d);
-        cuda_check(
-            cudaMemsetAsync(d_grad_, 0, total_numel_ * sizeof(float), stream),
-            "v71 vrpo zero grad"
-        );
-        kernels::V71VrpoQHeadConfig qcfg{};
-        qcfg.batch = b;
-        qcfg.cand_cap = ca;
-        qcfg.priv_dim = kPrivFeatDim;
-        qcfg.act_dim = kActionWidth;
-        qcfg.rank = rank_;
-        qcfg.ppo_lambda = ph.lambda_sp;
-        qcfg.ppo_lambda_lg = ph.lambda_lg;
-        qcfg.huber_delta = std::max(opt.vrpo_huber_delta, 1.0e-3F);
-        qcfg.loss_scale = 1.0F / static_cast<float>(b * world);
-        qcfg.use_sigma_sp_centered = true;
+    // Enqueue VRPO steps in chunks of up to kHistChunk (64) with ZERO mid-chunk host syncs:
+    // after DDP gradient allreduce, d_grad_ (and thus d_gn_sq_/d_nf_) is identical across ranks,
+    // and launch_v71_cautious_adamw_step guards on *d_nf_ != 0 || !isfinite(*d_gn_sq_) on-device.
+    for (int base_st = 0; base_st < steps; base_st += static_cast<int>(kHistChunk)) {
+        const int chunk_n = std::min(static_cast<int>(kHistChunk), steps - base_st);
+        const std::uint32_t step_before_chunk = opt_step_;
+        for (int loc = 0; loc < chunk_n; ++loc) {
+            const int st = base_st + loc;
+            const auto lu = static_cast<sz>(loc);
+            const int off_d = (nd > eff_slice) ? ((st * eff_slice) % span) : 0;
+            const int b = std::min(eff_slice, nd - off_d);
+            cuda_check(
+                cudaMemsetAsync(d_grad_, 0, total_numel_ * sizeof(float), stream),
+                "v71 vrpo zero grad"
+            );
+            kernels::V71VrpoQHeadConfig qcfg{};
+            qcfg.batch = b;
+            qcfg.cand_cap = ca;
+            qcfg.priv_dim = kPrivFeatDim;
+            qcfg.act_dim = kActionWidth;
+            qcfg.rank = rank_;
+            qcfg.ppo_lambda = ph.lambda_sp;
+            qcfg.ppo_lambda_lg = ph.lambda_lg;
+            qcfg.huber_delta = std::max(opt.vrpo_huber_delta, 1.0e-3F);
+            qcfg.loss_scale = 1.0F / static_cast<float>(b * world);
+            qcfg.use_sigma_sp_centered = true;
 
-        kernels::V71VrpoQHeadViews qv = make_views(d_param_, d_grad_);
-        qv.priv_f32 = arch.priv_f32 + static_cast<sz>(off_d) * static_cast<sz>(kPrivFeatDim);
-        qv.desc_i8 = arch.desc_i8;
-        qv.offsets = arch.offsets + static_cast<sz>(off_d);
-        qv.legal_count = arch.legal_count + static_cast<sz>(off_d);
-        qv.chosen_idx = arch.chosen_idx + static_cast<sz>(off_d);
-        qv.base_logits_v4 = d_base_logits_ + static_cast<sz>(off_d) * 4U;
-        qv.step_flags = arch.step_flags + static_cast<sz>(off_d);
-        if (opt.vrpo_use_huber) {
-            qv.q_target = d_q_target_ + static_cast<sz>(off_d);
-        } else {
-            qv.q_target_v4 = arch.ret_v4 + static_cast<sz>(off_d) * 4U;
+            kernels::V71VrpoQHeadViews qv = make_views(d_param_, d_grad_);
+            qv.priv_f32 = arch.priv_f32 + static_cast<sz>(off_d) * static_cast<sz>(kPrivFeatDim);
+            qv.desc_i8 = arch.desc_i8;
+            qv.offsets = arch.offsets + static_cast<sz>(off_d);
+            qv.legal_count = arch.legal_count + static_cast<sz>(off_d);
+            qv.chosen_idx = arch.chosen_idx + static_cast<sz>(off_d);
+            qv.base_logits_v4 = d_base_logits_ + static_cast<sz>(off_d) * 4U;
+            qv.step_flags = arch.step_flags + static_cast<sz>(off_d);
+            if (opt.vrpo_use_huber) {
+                qv.q_target = d_q_target_ + static_cast<sz>(off_d);
+            } else {
+                qv.q_target_v4 = arch.ret_v4 + static_cast<sz>(off_d) * 4U;
+            }
+            qv.weight = d_vrpo_aw_ + static_cast<sz>(off_d);
+            qv.d_loss_out = d_loss_ + lu;
+            kernels::launch_v71_vrpo_q_head_bwd(qcfg, qv, stream);
+
+            if (ddp != nullptr && ddp->allreduce_sum_f32 != nullptr && world > 1) {
+                ddp->allreduce_sum_f32(ddp->ctx, d_grad_, total_numel_, stream);
+            }
+            kernels::launch_v71_grad_norm_sq(
+                d_grad_,
+                total_numel_,
+                d_gn_sq_ + lu,
+                d_nf_ + lu,
+                stream
+            );
+
+            ++opt_step_;
+            kernels::CautiousAdamWConfig ac{};
+            ac.total_numel = total_numel_;
+            ac.step = opt_step_;
+            ac.lr_enc = opt.vrpo_lr;
+            ac.lr_scorer = opt.vrpo_lr;
+            ac.lr_critic = opt.vrpo_lr;
+            ac.beta1 = opt.beta1;
+            ac.beta2 = opt.critic_beta2;
+            ac.weight_decay = opt.critic_wd;
+            ac.max_grad_norm = 1.0F;
+            ac.cautious = true;
+            kernels::CautiousAdamWViews av{};
+            av.param_f32 = d_param_;
+            av.grad_f32 = d_grad_;
+            av.m_f32 = d_m_;
+            av.v_f32 = d_v_;
+            av.apply_wd_mask = d_wd_mask_;
+            av.lr_group_id = d_lr_grp_;
+            av.grad_norm_sq = d_gn_sq_ + lu;
+            av.nonfinite_flag = d_nf_ + lu;
+            kernels::launch_v71_cautious_adamw_step(ac, av, stream);
+            kernels::launch_v71_ema_update(
+                d_ema_,
+                d_param_,
+                total_numel_,
+                ph.critic_ema_decay,
+                stream
+            );
         }
-        qv.weight = d_vrpo_aw_ + static_cast<sz>(off_d);
-        qv.d_loss_out = d_loss_;
-        kernels::launch_v71_vrpo_q_head_bwd(qcfg, qv, stream);
 
-        if (ddp != nullptr && ddp->allreduce_sum_f32 != nullptr && world > 1) {
-            ddp->allreduce_sum_f32(ddp->ctx, d_grad_, total_numel_, stream);
+        const auto cn = static_cast<sz>(chunk_n);
+        cp_vrpo(h_loss_buf, d_loss_, cn * sizeof(float), kD2H, stream);
+        cp_vrpo(h_gnsq_buf, d_gn_sq_, cn * sizeof(float), kD2H, stream);
+        cp_vrpo(h_nf_pin_, d_nf_, cn * sizeof(std::uint32_t), kD2H, stream);
+        cuda_check(cudaStreamSynchronize(stream), "v71 vrpo chunk sync");
+
+        std::uint32_t chunk_done = 0U;
+        for (int loc = 0; loc < chunk_n; ++loc) {
+            const auto lu = static_cast<sz>(loc);
+            const float hl = h_loss_buf[lu];
+            const float hg = h_gnsq_buf[lu];
+            const bool nf = (h_nf_pin_[lu] != 0U) || !std::isfinite(hg) || !std::isfinite(hl);
+            if (nf) {
+                continue;
+            }
+            loss_sum += double{hl} * static_cast<double>(world);
+            gn_sum += std::sqrt(std::max(0.0, double{hg}));
+            ++chunk_done;
         }
-        kernels::launch_v71_grad_norm_sq(d_grad_, total_numel_, d_gn_sq_, d_nf_, stream);
-        float h_loss = 0.0F;
-        float h_gnsq = 0.0F;
-        std::uint32_t h_nf = 0U;
-        cp_vrpo(&h_loss, d_loss_, sizeof(float), kD2H, stream);
-        cp_vrpo(&h_gnsq, d_gn_sq_, sizeof(float), kD2H, stream);
-        cp_vrpo(&h_nf, d_nf_, sizeof(std::uint32_t), kD2H, stream);
-        cuda_check(cudaStreamSynchronize(stream), "v71 vrpo bwd sync");
-
-        const bool loc_nf = (h_nf != 0U) || !std::isfinite(h_gnsq) || !std::isfinite(h_loss);
-        const bool any_nf = (ddp != nullptr && ddp->any_nonfinite != nullptr)
-            ? ddp->any_nonfinite(ddp->ctx, loc_nf)
-            : loc_nf;
-        if (any_nf) {
-            continue;
-        }
-
-        ++opt_step_;
-        kernels::CautiousAdamWConfig ac{};
-        ac.total_numel = total_numel_;
-        ac.step = opt_step_;
-        ac.lr_enc = opt.vrpo_lr;
-        ac.lr_scorer = opt.vrpo_lr;
-        ac.lr_critic = opt.vrpo_lr;
-        ac.beta1 = opt.beta1;
-        ac.beta2 = opt.critic_beta2;
-        ac.weight_decay = opt.critic_wd;
-        ac.max_grad_norm = 1.0F;
-        ac.cautious = true;
-        kernels::CautiousAdamWViews av{};
-        av.param_f32 = d_param_;
-        av.grad_f32 = d_grad_;
-        av.m_f32 = d_m_;
-        av.v_f32 = d_v_;
-        av.apply_wd_mask = d_wd_mask_;
-        av.lr_group_id = d_lr_grp_;
-        av.grad_norm_sq = d_gn_sq_;
-        av.nonfinite_flag = d_nf_;
-        kernels::launch_v71_cautious_adamw_step(ac, av, stream);
-        kernels::launch_v71_ema_update(d_ema_, d_param_, total_numel_, ph.critic_ema_decay, stream);
-
-        loss_sum += double{h_loss} * static_cast<double>(world);
-        gn_sum += std::sqrt(std::max(0.0, double{h_gnsq}));
-        ++done_steps;
+        opt_step_ = step_before_chunk + chunk_done;
+        done_steps += static_cast<std::uint64_t>(chunk_done);
     }
-    cuda_check(cudaStreamSynchronize(stream), "v71 vrpo train sync");
     diag_out.q_steps = done_steps;
     if (done_steps > 0U) {
         diag_out.q_loss = loss_sum / static_cast<double>(done_steps);

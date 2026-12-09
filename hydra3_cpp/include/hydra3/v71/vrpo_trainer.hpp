@@ -42,6 +42,11 @@ public:
         std::uint64_t init_seed,
         cudaStream_t stream = nullptr
     );
+    ~V71VrpoQHeadTrainer() noexcept;
+    V71VrpoQHeadTrainer(const V71VrpoQHeadTrainer&) = delete;
+    V71VrpoQHeadTrainer& operator=(const V71VrpoQHeadTrainer&) = delete;
+    V71VrpoQHeadTrainer(V71VrpoQHeadTrainer&&) = delete;
+    V71VrpoQHeadTrainer& operator=(V71VrpoQHeadTrainer&&) = delete;
 
     [[nodiscard]] std::size_t total_numel() const noexcept {
         return total_numel_;
@@ -143,10 +148,14 @@ private:
     float* d_adv_vrpo_ = nullptr;  // [cap_dec]
     float* d_q_target_ = nullptr;  // [cap_dec]
     float* d_vrpo_aw_ = nullptr;  // [cap_dec]
+    static constexpr std::size_t kHistChunk = 64U;
+
     float* d_diag_ = nullptr;  // [4]
-    float* d_loss_ = nullptr;  // [1]
-    float* d_gn_sq_ = nullptr;  // [1]
-    std::uint32_t* d_nf_ = nullptr;  // [1]
+    float* d_loss_ = nullptr;  // [kHistChunk]
+    float* d_gn_sq_ = nullptr;  // [kHistChunk]
+    std::uint32_t* d_nf_ = nullptr;  // [kHistChunk]
+    float* h_diag_pin_ = nullptr;  // pinned [4 + 2 * kHistChunk]
+    std::uint32_t* h_nf_pin_ = nullptr;  // pinned [kHistChunk]
 
     [[nodiscard]] kernels::V71VrpoQHeadViews make_views(
         const float* base_p,

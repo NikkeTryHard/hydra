@@ -16,6 +16,7 @@ if str(CLUSTER_DIR) not in sys.path:
     sys.path.insert(0, str(CLUSTER_DIR))
 
 import autonomous_pipeline_driver as apd  # noqa: E402
+import run_phase5b_exploiters as p5b  # noqa: E402
 
 
 def _write_fake_safetensors(path: Path, updates: int) -> None:
@@ -163,6 +164,44 @@ class AutonomousPipelineTests(unittest.TestCase):
         self.assertFalse(apd.h2h_promotes({"delta_pt_10d": -10.50, "mean_rank": 2.52}))
         # Regression below -11.25 must be rejected.
         self.assertFalse(apd.h2h_promotes({"delta_pt_10d": -12.50, "mean_rank": 2.515}))
+
+    def test_phase5b_exploiter_promotes_uses_true_neutral_baseline(self) -> None:
+        # Equal-strength exploiter vs 1500-gen champion scores raw -11.25 (edge 0.0 -> MUST promote!)
+        ok, em, ea = p5b.exploiter_promotes(
+            {"delta_pt_10d": -11.25}, {"delta_pt_10d": -3.0}
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(em, 0.0, places=6)
+        self.assertAlmostEqual(ea, 8.25, places=6)
+        # Exploiter within -1.0 pt of champion (-12.25 raw) also promotes; -2.0 pt (-13.25 raw) does not.
+        ok2, em2, _ = p5b.exploiter_promotes({"delta_pt_10d": -12.25}, {"delta_pt_10d": -5.0})
+        self.assertTrue(ok2)
+        self.assertAlmostEqual(em2, -1.0, places=6)
+        ok3, _, _ = p5b.exploiter_promotes({"delta_pt_10d": -13.25}, {"delta_pt_10d": -5.0})
+        self.assertFalse(ok3)
+        # Garbage exploiter that loses heavily to BC anchor (-13.0 raw = -1.75 edge) is rejected.
+        ok4, _, _ = p5b.exploiter_promotes({"delta_pt_10d": -10.0}, {"delta_pt_10d": -13.0})
+        self.assertFalse(ok4)
+
+    def test_seed_league_dir_fast_hardlinks_ckpts_and_copies_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src_league"
+            dst = root / "dst_league"
+            src.mkdir()
+            ckpt = src / "ms_gen_00500.safetensors"
+            stats = src / "league_stats.json"
+            _write_fake_safetensors(ckpt, 500)
+            stats.write_text('{"a": 1}\n', encoding="utf-8")
+            apd.seed_league_dir_fast(src, dst)
+            dst_ckpt = dst / "ms_gen_00500.safetensors"
+            dst_stats = dst / "league_stats.json"
+            self.assertTrue(dst_ckpt.exists() and dst_stats.exists())
+            # Immutable checkpoint shares inode (0-copy hardlink); mutable stats JSON is independent.
+            self.assertEqual(ckpt.stat().st_ino, dst_ckpt.stat().st_ino)
+            self.assertNotEqual(stats.stat().st_ino, dst_stats.stat().st_ino)
+            dst_stats.write_text('{"a": 2}\n', encoding="utf-8")
+            self.assertEqual(stats.read_text(encoding="utf-8"), '{"a": 1}\n')
 
 
 if __name__ == "__main__":
