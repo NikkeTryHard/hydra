@@ -567,7 +567,7 @@ def default_plan(root: Path, hydra_bin: Path, binary_sha256: str = "") -> dict[s
             "w_hl21": "0.15",
             "seed": 42,
             "audit_check_interval_s": 300,
-            "eval_blocks_final": 1024,
+            "eval_blocks_final": 4096,
         },
         "phase5a": {
             "enabled": True,
@@ -581,7 +581,7 @@ def default_plan(root: Path, hydra_bin: Path, binary_sha256: str = "") -> dict[s
             "vrpo_blend_max": 0.50,
             "vrpo_lr": "3.0e-4",
             "vrpo_steps": 48,
-            "eval_blocks": 1024,
+            "eval_blocks": 4096,
             "seed": 50042,
         },
         "phase5b": {
@@ -591,12 +591,12 @@ def default_plan(root: Path, hydra_bin: Path, binary_sha256: str = "") -> dict[s
             "gens_per_role": 25,
             "hardening_gens": 80,
             "eval_blocks_role": 256,
-            "eval_blocks_final": 1024,
+            "eval_blocks_final": 4096,
             "seed": 55001,
         },
         "phase5c": {
             "enabled": True,
-            "eval_blocks": 1024,
+            "eval_blocks": 4096,
             "oorasu_tau": 0.05,
             "seed": 59001,
         },
