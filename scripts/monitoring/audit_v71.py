@@ -1005,7 +1005,7 @@ def evaluate_log(
             "score3_w_norm": _as_float(gval(wd, "score3_w_norm")),
         }
 
-        if has_prev_win:
+        if has_prev_win and ppo:
             is_brownian_red = (
                 enc_cos is not None
                 and enc_cos < 0.05
