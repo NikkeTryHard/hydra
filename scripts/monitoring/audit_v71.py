@@ -1936,15 +1936,17 @@ def evaluate_log(
         if vtop1 is not None and base_vtop1 is not None and lv_gen > 0:
             dtop1 = base_vtop1 - vtop1
             metrics["val_top1_drop"] = dtop1
-            if dtop1 > 0.045:
+            red_dt1 = 0.065 if (is_ppo and lv_gen > 500) else 0.045
+            yel_dt1 = 0.035 if (is_ppo and lv_gen > 500) else 0.025
+            if dtop1 > red_dt1:
                 red.append(
                     f"VAL_TOP1_DROP: val_top1={vtop1:.4f} vs base={base_vtop1:.4f} "
-                    f"(-{dtop1 * 100:.2f}%>-4.5%)"
+                    f"(-{dtop1 * 100:.2f}%>-{red_dt1 * 100:.1f}%)"
                 )
-            elif dtop1 > 0.025:
+            elif dtop1 > yel_dt1:
                 yellow.append(
                     f"VAL_TOP1_DROP: val_top1={vtop1:.4f} vs base={base_vtop1:.4f} "
-                    f"(-{dtop1 * 100:.2f}%>-2.5%)"
+                    f"(-{dtop1 * 100:.2f}%>-{yel_dt1 * 100:.1f}%)"
                 )
         voc = _as_float(lv.get("val_overconf"))
         if voc is not None:

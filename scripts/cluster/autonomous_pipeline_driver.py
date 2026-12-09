@@ -954,6 +954,10 @@ class AutonomousPipelineDriver:
             str(cfg["seed"]),
             "--telemetry",
         ]
+        if cfg.get("lr") is not None:
+            cmd.extend(["--lr", str(cfg["lr"])])
+        if cfg.get("min_lr") is not None:
+            cmd.extend(["--min-lr", str(cfg["min_lr"])])
         if cfg.get("kl_bc") is not None:
             cmd.extend(["--kl-bc", str(cfg["kl_bc"])])
         if not latest.exists():
