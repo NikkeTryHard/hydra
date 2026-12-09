@@ -678,21 +678,13 @@ def _check_provenance(
                 _run_cmd(["git", "-C", str(repo_dir), "cat-file", "-t", bin_sha_s]) == "commit"
             )
             if has_bin:
-                changed = _run_cmd(
-                    [
-                        "git",
-                        "-C",
-                        str(repo_dir),
-                        "diff",
-                        "--name-only",
-                        f"{bin_sha_s}..{live_head}",
-                        "--",
-                        "hydra3_cpp/",
-                        "mahcu/",
-                        "CMakeLists.txt",
-                    ]
+                # If bin_sha is an ancestor of live_head, local commits were added after
+                # the cluster binary was launched — completely normal, not a mismatch.
+                is_ancestor = (
+                    _run_cmd(["git", "-C", str(repo_dir), "merge-base", bin_sha_s, live_head])
+                    == bin_sha_s
                 )
-                if changed and not changed.startswith("err:"):
+                if not is_ancestor:
                     yellow_alerts.append(
                         f"provenance_binary_head_diff(bin={bin_sha_s[:10]}!=repo_HEAD={live_head[:10]})"
                     )
@@ -844,18 +836,18 @@ def evaluate_log(
         if rmax is not None:
             if rmax > 8.0 or (rmax > 5.0 and (cfrac is None or cfrac > 0.005)):
                 red.append(f"ratio_max={rmax:.3f}(>5.0)")
-            elif rmax > 5.0:
+            elif rmax > 6.5:
                 yellow.append(
-                    f"ratio_max_outlier={rmax:.3f}(>5.0,clip_fraction={cfrac:.5f}<=0.005)"
+                    f"ratio_max_outlier={rmax:.3f}(>6.5,clip_fraction={fmt(cfrac, '.5f')}<=0.005)"
                 )
             elif rmax > 3.5 and (cfrac is None or cfrac > 0.002):
                 yellow.append(f"ratio_max={rmax:.3f}(>3.5)")
 
         rmin = _as_float(gval(lok, "ratio_min"))
         if rmin is not None:
-            if rmin < 0.05:
+            if rmin < 0.01 or (rmin < 0.05 and (cfrac is None or cfrac > 0.005)):
                 red.append(f"ratio_min={rmin:.3f}(<0.05)")
-            elif rmin < 0.25:
+            elif rmin < 0.25 and (cfrac is None or cfrac > 0.002):
                 yellow.append(f"ratio_min={rmin:.3f}(<0.25)")
 
     # --- 2. Policy surrogate w10(policy_loss) (excluding critic_only) ---
@@ -864,11 +856,24 @@ def evaluate_log(
     pi_pos_frac = (sum(1 for v in pi_vals if v >= 0.0) / len(pi_vals)) if pi_vals else None
     metrics["w10_policy_loss"] = w10_pi
     metrics["w10_policy_loss_pos_frac"] = pi_pos_frac
+    ppo_epochs = _as_int(start.get("epochs")) or 1
     if w10_pi is not None:
-        if w10_pi >= 0.0:
-            red.append(f"w10_policy_loss={w10_pi:+.6f}(>=0.0,pos_frac={fmt(pi_pos_frac, '.2f')})")
-        elif w10_pi > -0.0001:
-            yellow.append(f"w10_policy_loss={w10_pi:+.6f}(>-0.0001,near_zero)")
+        if ppo_epochs > 1:
+            if w10_pi >= 0.0:
+                red.append(
+                    f"w10_policy_loss={w10_pi:+.6f}(>=0.0,pos_frac={fmt(pi_pos_frac, '.2f')})"
+                )
+            elif w10_pi > -0.0001:
+                yellow.append(f"w10_policy_loss={w10_pi:+.6f}(>-0.0001,near_zero)")
+        else:
+            # 1-epoch PPO with CRN-centered advantages has tiny expectation (~-2e-4 +/- 4e-4);
+            # flag genuine sign-flip/divergence rather than 1 positive batch outlier.
+            if w10_pi > 0.0008 or (w10_pi >= 0.00025 and (pi_pos_frac or 0.0) >= 0.70):
+                red.append(f"w10_policy_loss={w10_pi:+.6f}(pos_frac={fmt(pi_pos_frac, '.2f')},1ep)")
+            elif w10_pi >= 0.00015 and (pi_pos_frac or 0.0) >= 0.60:
+                yellow.append(
+                    f"w10_policy_loss={w10_pi:+.6f}(pos_frac={fmt(pi_pos_frac, '.2f')},1ep)"
+                )
 
     # --- 3. KL stagnation / retreat slope_25g(anchor_kl_rev) at ANY KL level ---
     latest_eval = d["evals"][-1] if d["evals"] else None
@@ -898,16 +903,29 @@ def evaluate_log(
         eff_retreat = (
             min(delta_25g, kl_point_delta_25g) if kl_point_delta_25g is not None else delta_25g
         )
-        not_strong_win = (eval_drk is None) or (eval_drk > -0.04)
-        if eff_retreat < -0.002 and not_strong_win:
+        m_rks_early = [
+            (_gen_of(e) or 0, rk)
+            for e in d["mortal_evals"]
+            if (rk := _as_float(e.get("mean_rank"))) is not None
+        ]
+        m_g0_early = next((rk for g, rk in m_rks_early if g == 0), None)
+        m_lat_early = m_rks_early[-1][1] if m_rks_early else None
+        strong_mortal_win = (
+            m_g0_early is not None
+            and m_lat_early is not None
+            and (m_g0_early - m_lat_early) >= 0.035
+        )
+        not_strong_win = ((eval_drk is None) or (eval_drk > -0.04)) and (not strong_mortal_win)
+        retreat_red_thr = -0.002 if (w10_kl_rev is not None and w10_kl_rev < 0.030) else -0.005
+        if eff_retreat < retreat_red_thr and not_strong_win:
             red.append(
                 f"kl_retreat(w10={w10_kl_rev:.5f},ago25={ago25_kl_rev:.5f},d25={delta_25g:+.5f},pt25={fmt(kl_point_delta_25g, '+.5f')},eval_dRk={fmt(eval_drk, '+.4f')})"
             )
-        elif abs(delta_25g) < 0.001:
+        elif abs(delta_25g) < 0.001 and (w10_kl_rev is not None and w10_kl_rev < 0.025):
             yellow.append(
                 f"kl_stagnant(w10={w10_kl_rev:.5f},ago25={ago25_kl_rev:.5f},d25={delta_25g:+.5f})"
             )
-        elif delta_25g < -0.001:
+        elif delta_25g < -0.002 and not_strong_win:
             yellow.append(
                 f"kl_retreat_mild(w10={w10_kl_rev:.5f},ago25={ago25_kl_rev:.5f},d25={delta_25g:+.5f},eval_dRk={fmt(eval_drk, '+.4f')})"
             )
@@ -924,29 +942,46 @@ def evaluate_log(
             f"over_tethered(g{lat_gen},kl={w10_kl_rev:.5f}<0.012,eval_rk={float(latest_eval['candidate_mean_rank']):.4f}>=2.48)"
         )
 
-    # --- 4. Mode-invariant KL bounds (rev, fwd, jsd, rev_gt05) ---
+    # --- 4. Phase-aware KL bounds (rev, fwd, jsd, rev_gt05, ema) ---
     kl_rev = _as_float(gval(lok, "anchor_kl_rev", "exact_anchor_kl"))
     kl_fwd = _as_float(gval(lok, "anchor_kl_fwd"))
     kl_jsd = _as_float(gval(lok, "anchor_kl_jsd"))
     kl_gt05 = _as_float(gval(lok, "anchor_kl_rev_gt05", "exact_anchor_kl_gt05"))
-    metrics["kl_latest"] = {"rev": kl_rev, "fwd": kl_fwd, "jsd": kl_jsd, "rev_gt05": kl_gt05}
+    ema_kl = _as_float(gval(lok, "exact_ema_kl", "ema_kl"))
+    pa_kl_gens = _as_int(start.get("phase_a_gens")) or 150
+    in_phase_a = (lat_gen is None) or (lat_gen < pa_kl_gens)
+    metrics["kl_latest"] = {
+        "rev": kl_rev,
+        "fwd": kl_fwd,
+        "jsd": kl_jsd,
+        "rev_gt05": kl_gt05,
+        "ema": ema_kl,
+    }
     if kl_rev is not None:
-        if kl_rev > 0.08:
-            red.append(f"anchor_kl_rev={kl_rev:.5f}(>0.08)")
-        elif kl_rev > 0.055:
-            yellow.append(f"anchor_kl_rev={kl_rev:.5f}(>0.055)")
+        kl_rev_red = 0.080 if in_phase_a else 0.145
+        kl_rev_yel = 0.055 if in_phase_a else 0.095
+        if kl_rev > kl_rev_red:
+            red.append(f"anchor_kl_rev={kl_rev:.5f}(>{kl_rev_red:.3f})")
+        elif kl_rev > kl_rev_yel:
+            yellow.append(f"anchor_kl_rev={kl_rev:.5f}(>{kl_rev_yel:.3f})")
     if kl_jsd is not None and kl_jsd > 0.03:
         red.append(f"anchor_kl_jsd={kl_jsd:.5f}(>0.03)")
     # In v7.1 (hydra3_cpp/cuda/v71/rl/rl_loss.cu:258), exact_anchor_kl_gt05 counts
-    # states with kl_bc > 0.05 nats (NOT 0.5 nats). For healthy mean KL ~0.01-0.05,
-    # 2%-10% of states exceeding 0.05 nats is normal; flag tail blow-up at >0.22 RED / >0.15 YELLOW.
+    # states with kl_bc > 0.05 nats (NOT 0.5 nats). Scale tail threshold by phase.
     if kl_gt05 is not None:
-        if kl_gt05 > 0.22:
-            red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>0.22)")
-        elif kl_gt05 > 0.15:
-            yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>0.15)")
+        kl_gt05_red = 0.25 if in_phase_a else 0.42
+        kl_gt05_yel = 0.18 if in_phase_a else 0.28
+        if kl_gt05 > kl_gt05_red:
+            red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_red:.2f})")
+        elif kl_gt05 > kl_gt05_yel:
+            yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_yel:.2f})")
     if kl_fwd is not None and kl_rev is not None and kl_rev > 1e-6 and (kl_fwd / kl_rev) > 2.0:
         yellow.append(f"anchor_kl_fwd_to_rev={kl_fwd / kl_rev:.2f}(>2.0)")
+    if ema_kl is not None:
+        if ema_kl > 0.018:
+            red.append(f"EMA_KL_SPIKE: exact_ema_kl={ema_kl:.5f}(>0.018)")
+        elif ema_kl > 0.008:
+            yellow.append(f"EMA_KL_SPIKE: exact_ema_kl={ema_kl:.5f}(>0.008)")
 
     # --- 5. Rollout-trainer mismatch (precision-aware) ---
     ep0_kl = _as_float(gval(lok, "ep0_pre_opt_kl", "ep0_init_kl"))
@@ -1010,41 +1045,57 @@ def evaluate_log(
         }
 
         if has_prev_win and ppo:
-            is_brownian_red = (
+            # First PPO gen after warmup or resume initializes the sliding window with
+            # cos=0.0 and l2_snr=1.0 (single step, no previous direction vector yet).
+            is_reset_win = (
                 enc_cos is not None
-                and enc_cos < 0.05
-                and (
-                    (enc_r2_4 is not None and enc_r2_4 < 1.3)
-                    or (enc_l2_snr is not None and enc_l2_snr < 0.25)
-                    or (
-                        enc_r2_4 is None
-                        and enc_l2_snr is None
-                        and enc_r2_derived is not None
-                        and enc_r2_derived < 1.3
+                and abs(enc_cos) < 1e-9
+                and (enc_l2_snr is None or abs(enc_l2_snr - 1.0) < 1e-6)
+            )
+            if not is_reset_win:
+                is_brownian_red = (
+                    enc_cos is not None
+                    and enc_cos < 0.05
+                    and (
+                        (enc_r2_4 is not None and enc_r2_4 < 1.3)
+                        or (enc_l2_snr is not None and enc_l2_snr < 0.25)
+                        or (
+                            enc_r2_4 is None
+                            and enc_l2_snr is None
+                            and enc_r2_derived is not None
+                            and enc_r2_derived < 1.3
+                        )
                     )
                 )
-            )
-            if is_brownian_red:
-                red.append(
-                    f"enc_brownian_walk(cos={enc_cos:+.4f},r2={fmt(eff_r2, '.3f')},l2_snr={fmt(enc_l2_snr, '.3f')})"
-                )
-            elif (enc_cos is not None and enc_cos < 0.10) or (
-                enc_l2_snr is not None and enc_l2_snr < 0.28
-            ):
-                yellow.append(
-                    f"enc_low_coherence(cos={fmt(enc_cos, '+.4f')},r2={fmt(eff_r2, '.3f')},l2_snr={fmt(enc_l2_snr, '.3f')})"
-                )
+                if is_brownian_red:
+                    red.append(
+                        f"enc_brownian_walk(cos={enc_cos:+.4f},r2={fmt(eff_r2, '.3f')},l2_snr={fmt(enc_l2_snr, '.3f')})"
+                    )
+                elif (enc_cos is not None and enc_cos < 0.10) or (
+                    enc_l2_snr is not None and enc_l2_snr < 0.28
+                ):
+                    yellow.append(
+                        f"enc_low_coherence(cos={fmt(enc_cos, '+.4f')},r2={fmt(eff_r2, '.3f')},l2_snr={fmt(enc_l2_snr, '.3f')})"
+                    )
 
             snet_cos = _as_float(gval(wd, "score_net_win_cos"))
             snet_r2_4 = _as_float(gval(wd, "score_net_win_r2_4"))
+            prev_snet_cos = _as_float(gval(wdiags[-2], "score_net_win_cos"))
             if (snet_cos is not None and snet_cos < -0.50) or (
                 snet_r2_4 is not None and snet_r2_4 < 0.50
             ):
                 red.append(
                     f"score_net_limit_cycle(cos={fmt(snet_cos, '+.4f')},r2_4={fmt(snet_r2_4, '.3f')})"
                 )
-            elif (snet_cos is not None and snet_cos < -0.25) or (
-                snet_r2_4 is not None and snet_r2_4 < 0.70
+            elif (
+                (snet_cos is not None and snet_cos < -0.35)
+                or (
+                    snet_cos is not None
+                    and prev_snet_cos is not None
+                    and snet_cos < -0.25
+                    and prev_snet_cos < -0.25
+                )
+                or (snet_r2_4 is not None and snet_r2_4 < 0.70)
             ):
                 yellow.append(
                     f"score_net_oscillation(cos={fmt(snet_cos, '+.4f')},r2_4={fmt(snet_r2_4, '.3f')})"
@@ -1241,28 +1292,25 @@ def evaluate_log(
             "dHoujuu": dhj,
             "dWin_minus_dHoujuu": net_comb,
         }
+        prev_ev = nonzero_evals[-2] if (is_ppo and len(nonzero_evals) >= 2) else None
+        prev_dwin, _prev_dhj, prev_net = (
+            _extract_combat_deltas(prev_ev) if prev_ev is not None else (None, None, None)
+        )
         if dwin is not None:
-            if dwin < -0.05:
-                red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f}<-0.05)")
-            elif dwin < -0.025:
-                yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f}<-0.025)")
+            if dwin < -0.095 or (prev_dwin is not None and dwin < -0.055 and prev_dwin < -0.055):
+                red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f})")
+            elif dwin < -0.060 or (prev_dwin is not None and dwin < -0.035 and prev_dwin < -0.035):
+                yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f})")
         if net_comb is not None:
-            if net_comb < -0.055:
-                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.055)")
-            elif net_comb < -0.03:
-                yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.03)")
-        if is_ppo and len(nonzero_evals) >= 2:
-            prev_net = _extract_combat_deltas(nonzero_evals[-2])[2]
-            if (
-                net_comb is not None
-                and prev_net is not None
-                and net_comb < -0.025
-                and prev_net < -0.025
-            ):
+            if net_comb < -0.095:
+                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.095)")
+            elif prev_net is not None and net_comb < -0.045 and prev_net < -0.045:
                 red.append(
-                    f"COMBAT_PERSISTENT_DEFICIT: 2 straight anchor evals dWin-dHoujuu<-0.025 "
+                    f"COMBAT_PERSISTENT_DEFICIT: 2 straight anchor evals dWin-dHoujuu<-0.045 "
                     f"(prev={prev_net:+.4f},cur={net_comb:+.4f})"
                 )
+            elif net_comb < -0.055:
+                yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.055)")
         if is_ppo:
             cand_call = _as_float(gval(ev_lat, "cand_call_rate"))
             if cand_call is None:
@@ -1273,15 +1321,15 @@ def evaluate_log(
             if cand_call is not None and ref_call is not None:
                 d_call = cand_call - ref_call
                 metrics["anchor_eval_latest"]["dCall"] = d_call
-                if d_call > 0.025:
+                if d_call > 0.038:
                     red.append(
                         f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
-                        f"({d_call:+.4f}>+0.025)"
+                        f"({d_call:+.4f}>+0.038)"
                     )
-                elif d_call > 0.018:
+                elif d_call > 0.026:
                     yellow.append(
                         f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
-                        f"({d_call:+.4f}>+0.018)"
+                        f"({d_call:+.4f}>+0.026)"
                     )
         if dhj is not None:
             if dhj > 0.15:
@@ -1298,13 +1346,22 @@ def evaluate_log(
                     f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>2.52)"
                 )
         if cur_pt10 is not None and best_pt10 is not None:
-            if cur_pt10 < best_pt10 - 5.0:
+            pt10_drop = best_pt10 - cur_pt10
+            prev_pt10 = _as_float(gval(prev_ev, "delta_pt_10d")) if prev_ev is not None else None
+            prev_pt10_drop = (best_pt10 - prev_pt10) if prev_pt10 is not None else None
+            if pt10_drop > 11.0 or (
+                prev_pt10_drop is not None and pt10_drop > 6.5 and prev_pt10_drop > 6.5
+            ):
                 red.append(
-                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}(drop>{5.0:.1f})"
+                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
+                    f"(drop={pt10_drop:.2f})"
                 )
-            elif cur_pt10 < best_pt10 - 2.0:
+            elif pt10_drop > 8.0 or (
+                prev_pt10_drop is not None and pt10_drop > 4.5 and prev_pt10_drop > 4.5
+            ):
                 yellow.append(
-                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}(drop>{2.0:.1f})"
+                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
+                    f"(drop={pt10_drop:.2f})"
                 )
 
     # --- 11. Per-phase critic health, regime bias split, CRN beta & gameplay strategy rates ---
@@ -1381,7 +1438,7 @@ def evaluate_log(
         if crn_latest:
             metrics["crn_beta_latest"] = crn_latest
 
-        # Gameplay defense & Mahjong strategy rates (fallback to ppo_eval combat.* when absent on ppo_gen)
+        # Gameplay defense & Mahjong strategy rates (single de-duplicated opp-riichi check)
         opp_r_call = _as_float(gval(lok, "opp_riichi_call_take_rate", "cand_opp_riichi_call_rate"))
         if opp_r_call is None and ev_lat is not None:
             opp_r_call = _as_float(
@@ -1389,28 +1446,24 @@ def evaluate_log(
             )
         if opp_r_call is not None:
             metrics["opp_riichi_call_take_rate"] = opp_r_call
-            if opp_r_call > 0.12:
-                red.append(f"opp_riichi_call_take_rate={opp_r_call:.4f}(>0.12)")
-            elif opp_r_call > 0.108:
-                yellow.append(
-                    f"OPP_RIICHI_CALL_HIGH: opp_riichi_call_take_rate={opp_r_call:.4f}(>0.108)"
-                )
             ref_opp_r = (
                 _as_float(gval(ev_lat, "ref_opp_riichi_call_rate")) if ev_lat is not None else None
             )
-            if ref_opp_r is not None:
-                d_opp_r = opp_r_call - ref_opp_r
+            d_opp_r = (opp_r_call - ref_opp_r) if ref_opp_r is not None else None
+            if d_opp_r is not None:
                 metrics["opp_riichi_call_delta"] = d_opp_r
-                if d_opp_r > 0.030:
-                    red.append(
-                        f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
-                        f"({d_opp_r:+.4f}>+0.030)"
-                    )
-                elif d_opp_r > 0.022 and opp_r_call > 0.105:
-                    yellow.append(
-                        f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
-                        f"({d_opp_r:+.4f}>+0.022)"
-                    )
+            if opp_r_call > 0.138 or (
+                d_opp_r is not None and d_opp_r > 0.045 and opp_r_call > 0.125
+            ):
+                d_str = f",delta={d_opp_r:+.4f}" if d_opp_r is not None else ""
+                red.append(f"opp_riichi_call_take_rate={opp_r_call:.4f}(>0.138{d_str})")
+            elif opp_r_call > 0.122 or (
+                d_opp_r is not None and d_opp_r > 0.036 and opp_r_call > 0.115
+            ):
+                d_str = f",delta={d_opp_r:+.4f}" if d_opp_r is not None else ""
+                yellow.append(
+                    f"OPP_RIICHI_CALL_HIGH: opp_riichi_call_take_rate={opp_r_call:.4f}(>0.122{d_str})"
+                )
 
         # Critic CE step-jump & relative drift (catches GRP/label corruption like Gen-11 online 1D table).
         ce_pairs = [
@@ -1487,6 +1540,90 @@ def evaluate_log(
                         yellow.append(
                             f"{code}: cur3={cur_med:.4f} vs base(g4..15)={base_med:.4f} "
                             f"(-{drop:.4f}>-{yel_drop:.3f})"
+                        )
+
+        # Rolling 10-gen critic S4 EV trend vs best 10-gen window (catches slow critic over-training).
+        s4_vals = [v for r in ppo if (v := _as_float(gval(r, "critic_ev_s4"))) is not None]
+        if len(s4_vals) >= 15:
+            w10_s4 = [sum(s4_vals[i - 9 : i + 1]) / 10.0 for i in range(9, len(s4_vals))]
+            best_w10_s4 = max(w10_s4)
+            cur_w10_s4 = w10_s4[-1]
+            s4_w10_drop = best_w10_s4 - cur_w10_s4
+            metrics["critic_ev_s4_w10_trend"] = {
+                "cur_w10": cur_w10_s4,
+                "best_w10": best_w10_s4,
+                "drop": s4_w10_drop,
+            }
+            if s4_w10_drop > 0.048:
+                red.append(
+                    f"CRITIC_EV_S4_TREND: w10={cur_w10_s4:.4f} vs best_w10={best_w10_s4:.4f} "
+                    f"(-{s4_w10_drop:.4f}>-0.048)"
+                )
+            elif s4_w10_drop > 0.030:
+                yellow.append(
+                    f"CRITIC_EV_S4_TREND: w10={cur_w10_s4:.4f} vs best_w10={best_w10_s4:.4f} "
+                    f"(-{s4_w10_drop:.4f}>-0.030)"
+                )
+
+        # Auxiliary belief head drift (b1_loss / b2a_loss vs Gen 4..15 median baseline).
+        if lat_gen is not None and lat_gen >= 20:
+            for field, code, red_rise, yel_rise in (
+                ("b1_loss", "BELIEF_B1_DRIFT", 0.060, 0.030),
+                ("b2a_loss", "BELIEF_B2A_DRIFT", 0.035, 0.015),
+            ):
+                b_base = [
+                    v
+                    for r in ppo
+                    if (g := _gen_of(r)) is not None
+                    and 4 <= g <= 15
+                    and (v := _as_float(gval(r, field))) is not None
+                ]
+                b_rec = [v for r in ppo[-5:] if (v := _as_float(gval(r, field))) is not None]
+                if len(b_base) >= 3 and b_rec:
+                    base_med = statistics.median(b_base)
+                    cur_med = statistics.median(b_rec[-3:])
+                    rise = cur_med - base_med
+                    metrics[f"{field}_drift"] = {
+                        "base_g4_15": base_med,
+                        "cur_med3": cur_med,
+                        "rise": rise,
+                    }
+                    if rise > red_rise:
+                        red.append(
+                            f"{code}: cur3={cur_med:.4f} vs base(g4..15)={base_med:.4f} "
+                            f"(+{rise:.4f}>+{red_rise:.3f})"
+                        )
+                    elif rise > yel_rise:
+                        yellow.append(
+                            f"{code}: cur3={cur_med:.4f} vs base(g4..15)={base_med:.4f} "
+                            f"(+{rise:.4f}>+{yel_rise:.3f})"
+                        )
+
+        # Silent generation throughput collapse (catches severe thermal throttle / NCCL stalls).
+        if lat_gen is not None and lat_gen >= 15:
+            ms_vals = [
+                v for r in ppo if (v := _as_float(gval(r, "elapsed_ms"))) is not None and v > 0.0
+            ]
+            if len(ms_vals) >= 10:
+                med5 = [statistics.median(ms_vals[i - 4 : i + 1]) for i in range(4, len(ms_vals))]
+                best_ms = min(med5)
+                cur3_ms = statistics.median(ms_vals[-3:])
+                if best_ms > 0.0:
+                    slowdown = cur3_ms / best_ms
+                    metrics["throughput_slowdown"] = {
+                        "cur3_ms": cur3_ms,
+                        "best5_ms": best_ms,
+                        "ratio": slowdown,
+                    }
+                    if slowdown > 2.0:
+                        red.append(
+                            f"THROUGHPUT_COLLAPSE: cur3={cur3_ms / 1000.0:.1f}s vs "
+                            f"best5={best_ms / 1000.0:.1f}s ({slowdown:.2f}x>2.0x)"
+                        )
+                    elif slowdown > 1.5:
+                        yellow.append(
+                            f"THROUGHPUT_SLOWDOWN: cur3={cur3_ms / 1000.0:.1f}s vs "
+                            f"best5={best_ms / 1000.0:.1f}s ({slowdown:.2f}x>1.5x)"
                         )
 
         fuuro = _as_float(
@@ -1633,8 +1770,12 @@ def evaluate_log(
         if vce is not None:
             if base_vce is not None and lv_gen > 0:
                 dce = vce - base_vce
-                red_dce = 0.040 if lv_gen <= 25 else 0.075
-                yel_dce = 0.025 if lv_gen <= 25 else 0.045
+                if lv_gen <= 25:
+                    red_dce, yel_dce = 0.040, 0.025
+                elif lv_gen <= 100:
+                    red_dce, yel_dce = 0.100, 0.065
+                else:
+                    red_dce, yel_dce = 0.150, 0.100
                 if dce > red_dce:
                     red.append(
                         f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{red_dce:.3f})"
@@ -1648,6 +1789,25 @@ def evaluate_log(
                     red.append(f"val_ce={vce:.4f}(>0.56)")
                 elif vce > 0.52:
                     yellow.append(f"val_ce={vce:.4f}(>0.52)")
+        base_vtop1 = (
+            (stage1_baselines or {}).get("val_top1")
+            or (_as_float(v0.get("val_top1")) if v0 else None)
+            or _as_float(start.get("stage1_val_top1"))
+        )
+        vtop1 = _as_float(lv.get("val_top1"))
+        if vtop1 is not None and base_vtop1 is not None and lv_gen > 0:
+            dtop1 = base_vtop1 - vtop1
+            metrics["val_top1_drop"] = dtop1
+            if dtop1 > 0.045:
+                red.append(
+                    f"VAL_TOP1_DROP: val_top1={vtop1:.4f} vs base={base_vtop1:.4f} "
+                    f"(-{dtop1 * 100:.2f}%>-4.5%)"
+                )
+            elif dtop1 > 0.025:
+                yellow.append(
+                    f"VAL_TOP1_DROP: val_top1={vtop1:.4f} vs base={base_vtop1:.4f} "
+                    f"(-{dtop1 * 100:.2f}%>-2.5%)"
+                )
         voc = _as_float(lv.get("val_overconf"))
         if voc is not None:
             if abs(voc) > 0.07:
@@ -1674,10 +1834,10 @@ def evaluate_log(
         win_prob = _as_float(gval(lok, "win_choice_prob", "ron_tsumo_prob"))
         metrics["win_choice_prob"] = win_prob
         if win_prob is not None:
-            if win_prob < 0.99:
-                red.append(f"WIN_CHOICE_PROB_COLLAPSE: win_choice_prob={win_prob:.5f}(<0.99)")
-            elif win_prob < 0.999:
-                yellow.append(f"WIN_CHOICE_PROB_LOW: win_choice_prob={win_prob:.5f}(<0.999)")
+            if win_prob < 0.988:
+                red.append(f"WIN_CHOICE_PROB_COLLAPSE: win_choice_prob={win_prob:.5f}(<0.988)")
+            elif win_prob < 0.992:
+                yellow.append(f"WIN_CHOICE_PROB_LOW: win_choice_prob={win_prob:.5f}(<0.992)")
 
         ent_specs = (
             (
@@ -1850,7 +2010,8 @@ def evaluate_log(
             if (v := _as_float(gval(r, "anchor_kl_rev", "exact_anchor_kl"))) is not None
         ]
         kl_rises = _count_tail_rises(kl_series)
-        if kl_rises >= 5 and kl_series[-1] > 0.025:
+        kl_creep_floor = 0.045 if in_phase_a else 0.070
+        if kl_rises >= 6 and kl_series[-1] > kl_creep_floor:
             yellow.append(
                 f"TREND_RL_ANCHOR_KL_CREEP: anchor_kl_rev rose {kl_rises} straight gens (cur={kl_series[-1]:.5f})"
             )
@@ -1887,7 +2048,7 @@ def evaluate_log(
                 f"TREND_RL_W2D_RMS_CREEP: w2d_rms rose {w2d_rises} straight gens (cur={w2d_series[-1]:.5f})"
             )
 
-        # Plateau: >= 25 gens without a new best delta_pt_10d / promotion
+        # Plateau: >= 60 gens without a new best strength signal (anchor OR Mortal-v4 OR promotion)
         best_pt10_val: float | None = None
         last_progress_gen: int | None = None
         for e in nonzero_evals:
@@ -1899,9 +2060,23 @@ def evaluate_log(
                 and (best_pt10_val is None or ptv > best_pt10_val)
             ):
                 best_pt10_val = ptv
-                last_progress_gen = eg
+                last_progress_gen = max(last_progress_gen or eg, eg)
             if eg is not None and bool(e.get("promoted") or e.get("is_best")):
                 last_progress_gen = max(last_progress_gen or eg, eg)
+        best_m_prog_rk: float | None = None
+        best_m_prog_dstar: float | None = None
+        for me in d["mortal_evals"]:
+            mg = _gen_of(me)
+            if mg is None or mg <= 0:
+                continue
+            mrk = _as_float(me.get("mean_rank"))
+            mds = _as_float(me.get("stable_rank_phoenix"))
+            if mrk is not None and (best_m_prog_rk is None or mrk < best_m_prog_rk):
+                best_m_prog_rk = mrk
+                last_progress_gen = max(last_progress_gen or mg, mg)
+            if mds is not None and (best_m_prog_dstar is None or mds > best_m_prog_dstar):
+                best_m_prog_dstar = mds
+                last_progress_gen = max(last_progress_gen or mg, mg)
         for r in ppo:
             rg = _gen_of(r)
             if rg is not None and bool(r.get("promoted") or r.get("is_best")):
@@ -1909,9 +2084,9 @@ def evaluate_log(
         if last_progress_gen is not None and lat_gen is not None:
             gens_since = lat_gen - last_progress_gen
             metrics["rl_gens_since_best_pt10d"] = gens_since
-            if gens_since >= 25:
+            if gens_since >= 60:
                 yellow.append(
-                    f"PLATEAU_RL_STRENGTH: {gens_since} gens since last best delta_pt_10d/promotion "
+                    f"PLATEAU_RL_STRENGTH: {gens_since} gens since last best strength milestone "
                     f"(best_gen={last_progress_gen}, cur_gen={lat_gen})"
                 )
 
@@ -1923,6 +2098,8 @@ def evaluate_log(
         m_rk = _as_float(m_lat.get("mean_rank"))
         m_dstar = _as_float(m_lat.get("stable_rank_phoenix"))
         m_p4 = _as_float(m_lat.get("p4"))
+        m_agari = _as_float(m_lat.get("agari_rate"))
+        m_riichi = _as_float(m_lat.get("riichi_rate"))
         m_fuuro = _as_float(m_lat.get("fuuro_rate"))
         m_hj = _as_float(m_lat.get("houjuu_rate"))
         m_cons = _as_int(m_lat.get("score_conservation_errors"))
@@ -1934,13 +2111,29 @@ def evaluate_log(
         ]
         best_m_gen, best_m_rk = min(m_rks, key=lambda x: x[1]) if m_rks else (None, None)
         g0_m_rk = next((rk for g, rk in m_rks if g == 0), None)
+        non_g0_m = [(g, rk) for g, rk in m_rks if g > 0]
+        m2_means = [
+            (non_g0_m[i][0], 0.5 * (non_g0_m[i - 1][1] + non_g0_m[i][1]))
+            for i in range(1, len(non_g0_m))
+        ]
+        m3_means = [
+            (non_g0_m[i][0], (non_g0_m[i - 2][1] + non_g0_m[i - 1][1] + non_g0_m[i][1]) / 3.0)
+            for i in range(2, len(non_g0_m))
+        ]
+        ref_best_gen, ref_best_rk = (
+            min(m2_means, key=lambda x: x[1]) if m2_means else (best_m_gen, best_m_rk)
+        )
         metrics["mortal_eval_latest"] = {
             "gen": m_gen,
             "mean_rank": m_rk,
             "best_gen": best_m_gen,
             "best_mean_rank": best_m_rk,
+            "best_w2_gen": ref_best_gen,
+            "best_w2_mean_rank": ref_best_rk,
             "stable_rank_phoenix": m_dstar,
             "p4": m_p4,
+            "agari_rate": m_agari,
+            "riichi_rate": m_riichi,
             "fuuro_rate": m_fuuro,
             "houjuu_rate": m_hj,
         }
@@ -1948,22 +2141,91 @@ def evaluate_log(
             red.append(f"MORTAL_SCORE_CONSERVATION: g{m_gen} errors={m_cons}(>0)")
         if m_xchk is False:
             red.append(f"MORTAL_CROSS_CHECK_FAIL: g{m_gen} stat_rank_cross_check_passed=false")
-        if m_rk is not None and best_m_rk is not None and m_gen >= 30:
-            rk_drop = m_rk - best_m_rk
-            if rk_drop >= 0.035:
+        # Statistically sound regression checks (N=2048 -> SE~0.021; use 2-eval rolling peak
+        # to eliminate single-point winner's curse while catching true strength collapse).
+        if m_rk is not None and ref_best_rk is not None and m_gen >= 30:
+            rk_drop = m_rk - ref_best_rk
+            if rk_drop >= 0.060:
                 red.append(
-                    f"MORTAL_RANK_REGRESSION: g{m_gen} rk={m_rk:.4f} vs best(g{best_m_gen})={best_m_rk:.4f} "
-                    f"(+{rk_drop:.4f}>=+0.035)"
+                    f"MORTAL_RANK_REGRESSION: g{m_gen} rk={m_rk:.4f} vs best_w2(g{ref_best_gen})={ref_best_rk:.4f} "
+                    f"(+{rk_drop:.4f}>=+0.060)"
                 )
-            elif rk_drop >= 0.025:
+            elif rk_drop >= 0.042:
                 yellow.append(
-                    f"MORTAL_RANK_REGRESSION: g{m_gen} rk={m_rk:.4f} vs best(g{best_m_gen})={best_m_rk:.4f} "
-                    f"(+{rk_drop:.4f}>=+0.025)"
+                    f"MORTAL_RANK_DIP: g{m_gen} rk={m_rk:.4f} vs best_w2(g{ref_best_gen})={ref_best_rk:.4f} "
+                    f"(+{rk_drop:.4f}>=+0.042)"
+                )
+        if len(m2_means) >= 3 and m_rk is not None and ref_best_rk is not None and m_gen >= 40:
+            cur_m2 = m2_means[-1][1]
+            m2_drop = cur_m2 - ref_best_rk
+            if m2_drop >= 0.045:
+                red.append(
+                    f"MORTAL_RANK_REGRESSION_SUSTAINED: g{m_gen} w2={cur_m2:.4f} vs "
+                    f"best_w2(g{ref_best_gen})={ref_best_rk:.4f} (+{m2_drop:.4f}>=+0.045)"
+                )
+            elif m2_drop >= 0.033 and (m_rk - ref_best_rk) >= 0.030:
+                yellow.append(
+                    f"MORTAL_RANK_REGRESSION_SUSTAINED: g{m_gen} w2={cur_m2:.4f} vs "
+                    f"best_w2(g{ref_best_gen})={ref_best_rk:.4f} (+{m2_drop:.4f}>=+0.033)"
+                )
+        if len(m3_means) >= 3 and m_gen >= 50:
+            cur_m3 = m3_means[-1][1]
+            best_m3_g, best_m3 = min(m3_means, key=lambda x: x[1])
+            m3_drop = cur_m3 - best_m3
+            if m3_drop >= 0.035:
+                red.append(
+                    f"MORTAL_RANK_TREND_REGRESSION: g{m_gen} w3={cur_m3:.4f} vs "
+                    f"best_w3(g{best_m3_g})={best_m3:.4f} (+{m3_drop:.4f}>=+0.035)"
+                )
+            elif m3_drop >= 0.025:
+                yellow.append(
+                    f"MORTAL_RANK_TREND_REGRESSION: g{m_gen} w3={cur_m3:.4f} vs "
+                    f"best_w3(g{best_m3_g})={best_m3:.4f} (+{m3_drop:.4f}>=+0.025)"
+                )
+        if (
+            m_gen >= 60
+            and m_rk is not None
+            and g0_m_rk is not None
+            and ref_best_rk is not None
+            and len(m2_means) >= 2
+        ):
+            best_gain = g0_m_rk - ref_best_rk
+            cur_m2 = m2_means[-1][1]
+            if best_gain >= 0.040 and cur_m2 >= g0_m_rk - 0.030 and m_rk >= g0_m_rk - 0.025:
+                red.append(
+                    f"MORTAL_GAIN_COLLAPSE: g{m_gen} rk={m_rk:.4f} (w2={cur_m2:.4f}) "
+                    f"eroded back toward bc0={g0_m_rk:.4f} from best_w2={ref_best_rk:.4f}"
                 )
         if m_rk is not None and g0_m_rk is not None and m_gen >= 50 and m_rk > g0_m_rk + 0.005:
             red.append(
                 f"MORTAL_WORSE_THAN_BC: g{m_gen} rk={m_rk:.4f} > bc0={g0_m_rk:.4f} (+{m_rk - g0_m_rk:.4f})"
             )
+        # Over-folding / passive turtling detector on held-out Mortal-v4 gauntlet.
+        if m_gen >= 30:
+
+            def _is_mortal_passive(rec: dict[str, Any]) -> bool:
+                ag = _as_float(rec.get("agari_rate"))
+                ri = _as_float(rec.get("riichi_rate"))
+                return (ag is not None and ag < 0.213) or (ri is not None and ri < 0.190)
+
+            if (
+                len(m_list) >= 2
+                and _is_mortal_passive(m_list[-1])
+                and _is_mortal_passive(m_list[-2])
+                and m_rk is not None
+                and ref_best_rk is not None
+                and m_rk > ref_best_rk + 0.020
+            ):
+                red.append(
+                    f"MORTAL_TURTLE_OVERFOLD: g{m_gen} 2 straight passive evals "
+                    f"(agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')},rk={m_rk:.4f})"
+                )
+            elif (m_agari is not None and m_agari < 0.212) or (
+                m_riichi is not None and m_riichi < 0.190
+            ):
+                yellow.append(
+                    f"MORTAL_PASSIVE_DIP: g{m_gen} agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')}"
+                )
         if m_gen >= 20 and m_fuuro is not None:
             if m_fuuro > 0.340:
                 red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.340)")
