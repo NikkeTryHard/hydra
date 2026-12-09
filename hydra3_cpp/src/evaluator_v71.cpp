@@ -1265,8 +1265,10 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             o.oorasu.enabled = true;
         } else if (a == "--oorasu-tau") {
             o.oorasu.tau_al = pf(i, a);
+            o.rung1.oorasu_tau = o.oorasu.tau_al;
         } else if (a == "--oorasu-lambda") {
             o.oorasu.ppo_lambda = pf(i, a);
+            o.rung1.ppo_lambda = o.oorasu.ppo_lambda;
         } else if (a == "--oorasu-grp") {
             o.oorasu.grp_path = std::string(ps(i, a));
             o.rung1.grp_path = o.oorasu.grp_path;
@@ -1307,9 +1309,13 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     V71Rung1SearchStats r1_stats{};
     const V71OorasuOptions* oorasu_ptr = o.oorasu.enabled ? &o.oorasu : nullptr;
     if (o.rung1.enabled) {
+        if (o.rung1.enable_1orbit_rollout && !o.priv_cp.empty() && o.rung1.grp_path.empty()) {
+            throw std::invalid_argument(
+                "v7.1 eval --rung1-search --priv-ckpt requires --oorasu-grp for residual critic "
+                "kyoku_start_p4 calibration"
+            );
+        }
         o.rung1.precision = o.pr;
-        o.rung1.ppo_lambda = o.oorasu.ppo_lambda;
-        o.rung1.oorasu_tau = o.oorasu.tau_al;
         auto cand = load_v71_checkpoint_new(o.cp, o.pr);
         auto ref = (o.rp == o.cp) ? nullptr : load_v71_checkpoint_new(o.rp, o.pr);
         auto priv = o.priv_cp.empty() ? nullptr : load_v71_checkpoint_new(o.priv_cp, o.pr);

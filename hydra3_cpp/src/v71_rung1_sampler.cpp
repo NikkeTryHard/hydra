@@ -126,9 +126,40 @@ struct PublicTileCounts {
         if (p != hero) {
             const int rel = (p - hero + 4) & 3;
             c.opp_river_mask[static_cast<std::size_t>(rel - 1)] = rmask;
-            c.opp_need[static_cast<std::size_t>(rel - 1)] = std::max(0, 13 - 3 * mc);
+            const bool opp_has_drawn =
+                (p == static_cast<int>(root.current_player) && root.round.target < 0);
+            c.opp_need[static_cast<std::size_t>(rel - 1)] =
+                std::max(0, (opp_has_drawn ? 14 : 13) - 3 * mc);
         }
         c.total_kans += std::clamp<int>(root.players.n_kan[p], 0, mahcu::kMaxKansPerRound);
+    }
+
+    // 2b. Public post-Riichi table-wide genbutsu: once an opponent declares Riichi, every discard
+    //     by any seat afterward is public permanent genbutsu for that opponent (unless they Ron).
+    const int n_hist = std::clamp<int>(root.round.round_step, 0, mahcu::kActionHistoryLength);
+    std::array<bool, 4> seen_riichi{};
+    for (int s = 0; s < n_hist; ++s) {
+        const int pl = static_cast<int>(root.round.action_history[0][s]);
+        const int act = static_cast<int>(root.round.action_history[1][s]);
+        if (pl < 0 || pl >= 4 || act < 0) {
+            continue;
+        }
+        if (act == mahcu::kActionRiichi) {
+            seen_riichi[static_cast<std::size_t>(pl)] = true;
+            continue;
+        }
+        if (act < 37) {
+            const int f = mahcu::to_tile_type(act);
+            if (f >= 0 && f < kFaces) {
+                const std::uint64_t bit = 1ULL << static_cast<unsigned int>(f);
+                for (int r = 0; r < 3; ++r) {
+                    const int opp = (hero + 1 + r) & 3;
+                    if (seen_riichi[static_cast<std::size_t>(opp)]) {
+                        c.opp_river_mask[static_cast<std::size_t>(r)] |= bit;
+                    }
+                }
+            }
+        }
     }
 
     // 3. Revealed omote dora indicators.

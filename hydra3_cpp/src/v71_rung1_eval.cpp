@@ -331,7 +331,7 @@ void collect_cohort_outcomes(int cur_b, const Rung1EvalScratch& sc, Rung1EvalAcc
         c.ci_low = lo;
         c.ci_high = hi;
     }
-    c.has_combat = true;
+    c.has_combat = false;
     c.cand_mean_score = acc.cand_score_sum / cg;
     c.ref_mean_score = acc.ref_score_sum / rg;
     c.cand_bust_rate = static_cast<double>(acc.cand_busts) / cg;
@@ -372,13 +372,28 @@ V71EvalResult evaluate_v71_rung1_paired(
     ec.fused_riichi = true;
     mahcu::CudaBatch env(tables, ec, g_cap, seed ^ 0x4556414CULL);
     V71PolicyRunner batch_runner;
-    V71ForwardWorkspace batch_ws(
+    const auto cfg_match = [](const V71ModelConfig& a, const V71ModelConfig& b) noexcept -> bool {
+        return a.width == b.width && a.depth == b.depth && a.ff == b.ff && a.heads == b.heads &&
+            a.pma_seeds == b.pma_seeds;
+    };
+    V71ForwardWorkspace ref_ws(
         reference.config(),
         g_cap,
         a_cap,
         search_cfg.precision,
         search_cfg.prefer_bf16_vbank
     );
+    std::unique_ptr<V71ForwardWorkspace> cand_ws_owned;
+    if (!cfg_match(candidate.config(), reference.config())) {
+        cand_ws_owned = std::make_unique<V71ForwardWorkspace>(
+            candidate.config(),
+            g_cap,
+            a_cap,
+            search_cfg.precision,
+            search_cfg.prefer_bf16_vbank
+        );
+    }
+    V71ForwardWorkspace& cand_ws = (cand_ws_owned != nullptr) ? *cand_ws_owned : ref_ws;
     Rung1EvalScratch sc(g_cap, a_cap, stream);
     Rung1EvalAccum acc{};
     acc.rank_sums.reserve(static_cast<std::size_t>(blocks));
@@ -461,22 +476,22 @@ V71EvalResult evaluate_v71_rung1_paired(
             }
 
             std::ranges::fill(sc.h_act, static_cast<mahcu::i32>(mahcu::kActionPass));
-            run_batched_policy_rows(reference, batch_runner, batch_ws, sc.ref_rows, sc, stream);
+            run_batched_policy_rows(reference, batch_runner, ref_ws, sc.ref_rows, sc, stream);
             run_batched_policy_rows(
                 candidate,
                 batch_runner,
-                batch_ws,
+                cand_ws,
                 sc.cand_fast_rows,
                 sc,
                 stream
             );
             if (!sc.cand_search_lanes.empty()) {
-                env.download_states(sc.h_states.data());
+                env.download_states_on_stream(sc.h_states.data(), stream);
                 for (int sl : sc.cand_search_lanes) {
                     const std::uint64_t tseed = derive_seed(
                         seed,
                         "v71/rung1/turn",
-                        ++acc.turn_counter ^ static_cast<std::uint64_t>(sl)
+                        (++acc.turn_counter << 16U) | static_cast<std::uint64_t>(sl)
                     );
                     sc.h_act[static_cast<std::size_t>(sl)] = static_cast<mahcu::i32>(
                         searcher.select_action(sc.h_states[static_cast<std::size_t>(sl)], tseed)
@@ -493,7 +508,7 @@ V71EvalResult evaluate_v71_rung1_paired(
             env.step_cohort_async(sc.d_act, stream, /*fused_riichi=*/true);
         }
 
-        env.download_states(sc.h_states.data());
+        env.download_states_on_stream(sc.h_states.data(), stream);
         collect_cohort_outcomes(cur_b, sc, acc);
     }
 

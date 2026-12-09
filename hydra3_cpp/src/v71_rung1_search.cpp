@@ -803,7 +803,9 @@ struct V71Rung1SearchRunner::Impl {
         const int root_round = static_cast<int>(root.round.round);
         const int root_honba = static_cast<int>(root.round.honba);
         const std::array<float, 4> qk_start =
-            oorasu.lookup_p4(kyoku_start_state_from_mahcu(root), hero);
+            (!cfg.grp_path.empty() || root_round >= static_cast<int>(root.round.round_limit))
+            ? oorasu.lookup_p4(kyoku_start_state_from_mahcu(root), hero)
+            : std::array<float, 4>{0.25F, 0.25F, 0.25F, 0.25F};
 
         std::vector<std::uint8_t> lane_scored(static_cast<std::size_t>(total_b), 0U);
         std::vector<float> lane_util(static_cast<std::size_t>(total_b), 0.0F);
@@ -812,7 +814,7 @@ struct V71Rung1SearchRunner::Impl {
         int unscored = total_b;
 
         for (int ply = 1; ply <= cfg.max_orbit_plies && unscored > 0; ++ply) {
-            tiled_batch.download_states(h_states.data());
+            tiled_batch.download_states_on_stream(h_states.data(), stream);
             std::vector<int> ready_this_ply;
             for (int l = 0; l < total_b; ++l) {
                 const auto ul = static_cast<std::size_t>(l);

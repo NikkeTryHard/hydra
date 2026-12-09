@@ -833,10 +833,11 @@ struct CudaBatch::Impl {
         );
     }
 
-    void ensure_fast() {
+    void ensure_fast(cudaStream_t init_stream = nullptr) {
         if (fast_allocated) {
             return;
         }
+        cudaStream_t s_init = (init_stream != nullptr) ? init_stream : stream;
         const std::size_t num_warps = (static_cast<std::size_t>(games) + 31U) / 32U;
         const std::size_t padded = num_warps * 32U;
         auto alloc_dev = [](auto& ptr, std::size_t bytes, const char* label) {
@@ -846,26 +847,30 @@ struct CudaBatch::Impl {
         };
         const std::size_t hot_bytes =
             padded * static_cast<std::size_t>(fast::kHotWords) * sizeof(u32);
+        const std::size_t pmask_bytes = padded * 12U * sizeof(u32);
+        const std::size_t deck_bytes =
+            padded * static_cast<std::size_t>(fast::kDeckStride) * sizeof(u8);
+        const std::size_t river_bytes = padded * 96U * sizeof(u16);
+        const std::size_t hist_bytes = padded * kActionHistoryLength * sizeof(u16);
+        const std::size_t melds_bytes = padded * 16U * sizeof(u16);
+        const std::size_t cold_bytes = static_cast<std::size_t>(games) * sizeof(fast::ColdMeta);
         alloc_dev(fast_batch.hot, hot_bytes, "cudaMalloc fast.hot");
-        check(cudaMemsetAsync(fast_batch.hot, 0, hot_bytes, stream), "cudaMemset fast.hot");
-        alloc_dev(fast_batch.pmask, padded * 12U * sizeof(u32), "cudaMalloc fast.pmask");
-        alloc_dev(
-            fast_batch.deck,
-            padded * static_cast<std::size_t>(fast::kDeckStride) * sizeof(u8),
-            "cudaMalloc fast.deck"
+        check(cudaMemsetAsync(fast_batch.hot, 0, hot_bytes, s_init), "cudaMemset fast.hot");
+        alloc_dev(fast_batch.pmask, pmask_bytes, "cudaMalloc fast.pmask");
+        check(cudaMemsetAsync(fast_batch.pmask, 0, pmask_bytes, s_init), "cudaMemset fast.pmask");
+        alloc_dev(fast_batch.deck, deck_bytes, "cudaMalloc fast.deck");
+        check(cudaMemsetAsync(fast_batch.deck, 0, deck_bytes, s_init), "cudaMemset fast.deck");
+        alloc_dev(fast_batch.river, river_bytes, "cudaMalloc fast.river");
+        check(cudaMemsetAsync(fast_batch.river, 0, river_bytes, s_init), "cudaMemset fast.river");
+        alloc_dev(fast_batch.history, hist_bytes, "cudaMalloc fast.history");
+        check(
+            cudaMemsetAsync(fast_batch.history, 0, hist_bytes, s_init),
+            "cudaMemset fast.history"
         );
-        alloc_dev(fast_batch.river, padded * 96U * sizeof(u16), "cudaMalloc fast.river");
-        alloc_dev(
-            fast_batch.history,
-            padded * kActionHistoryLength * sizeof(u16),
-            "cudaMalloc fast.history"
-        );
-        alloc_dev(fast_batch.melds, padded * 16U * sizeof(u16), "cudaMalloc fast.melds");
-        alloc_dev(
-            fast_batch.cold,
-            static_cast<std::size_t>(games) * sizeof(fast::ColdMeta),
-            "cudaMalloc fast.cold"
-        );
+        alloc_dev(fast_batch.melds, melds_bytes, "cudaMalloc fast.melds");
+        check(cudaMemsetAsync(fast_batch.melds, 0, melds_bytes, s_init), "cudaMemset fast.melds");
+        alloc_dev(fast_batch.cold, cold_bytes, "cudaMalloc fast.cold");
+        check(cudaMemsetAsync(fast_batch.cold, 0, cold_bytes, s_init), "cudaMemset fast.cold");
         alloc_dev(
             fast_batch.cold_queue,
             static_cast<std::size_t>(games) * sizeof(int),
@@ -1793,6 +1798,36 @@ void CudaBatch::download_states(State* out) {
     check(cudaStreamSynchronize(impl.stream), "state sync");
 }
 
+void CudaBatch::download_states_on_stream(State* out, void* cuda_stream) {
+    Impl& impl = *impl_;
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    impl.ensure_states();
+    if (impl.fast_valid && impl.fast_dirty) {
+        fast::launch_unpack_states(
+            impl.fast_batch,
+            impl.states,
+            impl.deals,
+            impl.tables,
+            impl.config,
+            s
+        );
+        check(cudaGetLastError(), "unpack_states_on_stream");
+        impl.fast_dirty = false;
+    }
+    check(
+        cudaMemcpyAsync(
+            out,
+            impl.states,
+            static_cast<std::size_t>(impl.games) * sizeof(State),
+            cudaMemcpyDeviceToHost,
+            s
+        ),
+        "copy states on stream"
+    );
+    check(cudaStreamSynchronize(s), "state sync on stream");
+}
+
 void CudaBatch::lookahead() {
     Impl& impl = *impl_;
     impl.ensure_states_synced();
@@ -2354,7 +2389,7 @@ void CudaBatch::upload_state_broadcast_async(
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     impl.ensure_states();
-    impl.ensure_fast();
+    impl.ensure_fast(s);
     const u32 zero_deal = 0U;
     check(
         cudaMemcpyAsync(impl.states, &host_state, sizeof(State), cudaMemcpyHostToDevice, s),
@@ -2368,7 +2403,7 @@ void CudaBatch::upload_state_broadcast_async(
     one_lane.games = 1;
     fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, one_lane, s);
     check(cudaGetLastError(), "upload_state_broadcast pack");
-    if (num_lanes > 1) {
+    if (num_lanes > 1 || num_lanes < impl.games) {
         cuda_detail::launch_tile_worlds_for_actions(impl.fast_batch, impl.fast_batch, 1, num_lanes, s);
         check(cudaGetLastError(), "upload_state_broadcast tile");
     }
@@ -2393,7 +2428,7 @@ void CudaBatch::tile_worlds_from_async(
     }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
-    dst_impl.ensure_fast();
+    dst_impl.ensure_fast(s);
     cuda_detail::launch_tile_worlds_for_actions(
         src_impl.fast_batch,
         dst_impl.fast_batch,

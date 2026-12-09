@@ -150,6 +150,7 @@ public:
 
     // Full state download, for parity and debugging.
     void download_states(State* out);
+    void download_states_on_stream(State* out, void* cuda_stream = nullptr);
 
     // Timing helper: reset, warm up, then time `decisions` self-play actions
     // per lane. Returns seconds and the decision count actually executed.

@@ -776,7 +776,6 @@ template <class SaveFn>
 void run_ddp_eval_tier(
     const V71PpoOptions& o,
     PpoDdpShared& sh,
-    u64 sgen,
     DdpEvalState& evs,
     const SaveFn& save_m,
     const DdpEvalTierSpec& sp
@@ -800,12 +799,17 @@ void run_ddp_eval_tier(
             o.eval_cohort_blocks
         );
     };
+    const auto ev = evf(evs.act_ptrs, evs.ref_ptrs, sp.tag, sp.dg);
     if (evs.has_best && !evs.best_pt_ready) {
-        evs.best_pt =
-            evf(evs.best_ptrs, evs.ref_ptrs, "v71/eval/resumed_best", sgen).core.delta_pt_10d;
+        // Evaluate resumed best checkpoint on the same wall set as `act` and fixed anchor walls
+        // so a single unlucky roll after resume cannot lower the promotion bar.
+        const double same_pt = evf(evs.best_ptrs, evs.ref_ptrs, sp.tag, sp.dg).core.delta_pt_10d;
+        const double fixed_pt = (std::string_view(sp.tag) == "v71/eval/fixed")
+            ? same_pt
+            : evf(evs.best_ptrs, evs.ref_ptrs, "v71/eval/fixed", 0U).core.delta_pt_10d;
+        evs.best_pt = std::max(same_pt, fixed_pt);
         evs.best_pt_ready = true;
     }
-    const auto ev = evf(evs.act_ptrs, evs.ref_ptrs, sp.tag, sp.dg);
     std::array<double, 3> m3{evs.has_best ? evs.best_pt : 0.0, 0.0, 0.0};
     if (sp.tier == "tier2_audit") {
         m3[1] = evf(evs.act_ptrs, evs.best_ptrs, "v71/eval/prev_best", sp.dg).core.delta_pt_10d;
@@ -938,7 +942,7 @@ int cmd_ppo_v71_ddp(const V71PpoOptions& o) {
     }
     auto do_eval =
         [&](std::string_view tr, int en, int blk, bool is_start, u64 dg, const char* tag) {
-            run_ddp_eval_tier(o, sh, sgen, ev_st, save_m, {tr, en, blk, is_start, dg, tag});
+            run_ddp_eval_tier(o, sh, ev_st, save_m, {tr, en, blk, is_start, dg, tag});
         };
 
 #ifdef HYDRA3_HAS_BC_RUST

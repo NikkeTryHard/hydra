@@ -627,11 +627,14 @@ bool V71OorasuPmcpaRunner::apply_host_discard_sashikomi_logits(
     const auto mean_u = static_cast<float>(u_mean / static_cast<double>(lc));
 
     // Exact God-Equation log-prior tilt: log_softmax(prior)[k] + (u_cand[k] - mean_u) / tau.
-    float max_z = logits[0];
-    for (std::size_t k = 1U; k < lc; ++k) {
+    float max_z = -std::numeric_limits<float>::infinity();
+    for (std::size_t k = 0U; k < lc; ++k) {
         if (std::isfinite(logits[k])) {
             max_z = std::max(max_z, logits[k]);
         }
+    }
+    if (!std::isfinite(max_z)) {
+        return false;
     }
     double sum_e = 0.0;
     for (std::size_t k = 0U; k < lc; ++k) {

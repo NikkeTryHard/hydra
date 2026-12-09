@@ -129,13 +129,86 @@ __device__ __forceinline__ void expand_hand37_local(i8* out, u32 hm, u32 hp, u32
     out[22] = static_cast<i8>(out[22] - rs);
 }
 
+__device__ __forceinline__ u32 compute_chi_claims_word(u32 suit_w, u32 hz, int tgroup, int tidx) {
+    auto fcnt = [suit_w](int r) -> u32 {
+        return (suit_w >> static_cast<u32>(r * 3)) & 7U;
+    };
+    const u32 has_red = (hz >> static_cast<u32>(21 + tgroup)) & 1U;
+    auto blk_cnt = [&](int r) -> u32 {
+        const u32 f = fcnt(r);
+        return (r == 4) ? (f - has_red) : f;
+    };
+    u32 c = 0U;
+    if (tidx >= 2) {
+        const u32 f1 = fcnt(tidx - 2);
+        const u32 f2 = fcnt(tidx - 1);
+        if (f1 > 0U && f2 > 0U) {
+            const bool red_pos = (tidx == 5 || tidx == 6);
+            if (!red_pos || has_red == 0U) {
+                c |= 1U << 4U;
+            } else {
+                if ((tidx == 5 && blk_cnt(4) > 0U) || (tidx == 6 && blk_cnt(4) > 0U)) {
+                    c |= 1U << 4U;
+                }
+                c |= 1U << 7U;
+            }
+        }
+    }
+    if (tidx >= 1 && tidx <= 7) {
+        const u32 f1 = fcnt(tidx - 1);
+        const u32 f2 = fcnt(tidx + 1);
+        if (f1 > 0U && f2 > 0U) {
+            const bool red_pos = (tidx == 3 || tidx == 5);
+            if (!red_pos || has_red == 0U) {
+                c |= 1U << 5U;
+            } else {
+                if (blk_cnt(4) > 0U) {
+                    c |= 1U << 5U;
+                }
+                c |= 1U << 8U;
+            }
+        }
+    }
+    if (tidx <= 6) {
+        const u32 f1 = fcnt(tidx + 1);
+        const u32 f2 = fcnt(tidx + 2);
+        if (f1 > 0U && f2 > 0U) {
+            const bool red_pos = (tidx == 2 || tidx == 3);
+            if (!red_pos || has_red == 0U) {
+                c |= 1U << 6U;
+            } else {
+                if (blk_cnt(4) > 0U) {
+                    c |= 1U << 6U;
+                }
+                c |= 1U << 9U;
+            }
+        }
+    }
+    return c;
+}
+
 __global__ void __launch_bounds__(
     128,
     4
 ) tile_worlds_for_actions_kernel(fast::DeviceBatch src, fast::DeviceBatch dst, TileArgs args) {
     const int dst_lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (dst_lane >= dst.games || args.src_k <= 0) {
+        return;
+    }
     const int total = args.src_k * args.m_actions;
-    if (dst_lane >= total || dst_lane >= dst.games || args.src_k <= 0) {
+    if (dst_lane >= total) {
+        // Mark inactive tail lanes cleanly terminated so step_cohort_async / encode never
+        // unpack uninitialized or stale zombie game state when m < max_m.
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kRoundPack)] = (1U << 28U);
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimLo)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimHi)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask0)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask1)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask2)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kColdAction)] = 0U;
+        for (int f = 0; f < 12; ++f) {
+            dst.pmask[fast::aosoa_idx(dst_lane, 12, f)] = 0U;
+        }
         return;
     }
     const int src_lane = dst_lane % args.src_k;
@@ -180,9 +253,11 @@ __global__ void __launch_bounds__(
     const int hero = args.v.hero_seat & 3;
     u32 hi_word = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)];
     u32 flags0 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)];
+    u32 cold_act = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kColdAction)];
 
     // 1. Overwrite each opponent's 4 SWAR hand words (preserving meld_count & n_kan in bits 24..29),
-    //    recompute exact 34-bit wait mask, and sync river-based furiten_by_discard.
+    //    recompute exact 34-bit wait mask, sync kColdAction tenpai_bits[opp], sync river-based
+    //    furiten_by_discard, and clear leaked ground-truth furiten_by_pass.
 #pragma unroll 1
     for (int rel = 1; rel <= 3; ++rel) {
         const int opp = (hero + rel) & 3;
@@ -236,7 +311,16 @@ __global__ void __launch_bounds__(
         hi_word =
             (hi_word & ~(3U << static_cast<u32>(opp * 2))) | (cw_hi << static_cast<u32>(opp * 2));
 
-        // Sync river-based furiten_by_discard (bit 16 + opp) with the new wait mask.
+        // Sync kColdAction tenpai bit (16 + opp) so fast_hot cw_has_bit and Haitei noten/renchan
+        // reflect the injected world rather than root's hidden opponent hands.
+        if (cw != 0ULL) {
+            cold_act |= 1U << static_cast<u32>(16 + opp);
+        } else {
+            cold_act &= ~(1U << static_cast<u32>(16 + opp));
+        }
+
+        // Sync river-based furiten_by_discard (bit 16 + opp) and clear hidden root furiten_by_pass
+        // (bit 20 + opp) so ground-truth pass-furiten never leaks across sampled worlds.
         const u32 rm_lo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRiverMaskLo0 + opp)];
         const u32 rm_hi = (hi_word >> static_cast<u32>(8 + opp * 2)) & 3U;
         const u64 rmask = static_cast<u64>(rm_lo) | (static_cast<u64>(rm_hi) << 32U);
@@ -246,9 +330,67 @@ __global__ void __launch_bounds__(
         } else {
             flags0 &= ~(1U << static_cast<u32>(16 + opp));
         }
+        flags0 &= ~(1U << static_cast<u32>(20 + opp));
     }
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)] = hi_word;
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)] = flags0;
+    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kColdAction)] = cold_act;
+
+    // 1b. On Hero claim/chankan turns (target >= 0), clear stale opponent claim masks and hidden
+    //     ColdMeta yaku from root so Pass never activates a Pon/Chi on missing tiles (SWAR
+    //     underflow) or leaks root's hidden Ron fan/fu. When Hero holds Pon/OpenKan (no Ron),
+    //     recompute Shimocha's lower-priority Chi claim strictly from the newly injected hand.
+    const u32 flags1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
+    const int tgt = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
+    if (tgt >= 0 && tgt < 37) {
+        u32 clo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)];
+        u32 chi = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)];
+        const u32 hero_claim = fast::get_claim(clo, chi, hero);
+        fast::ColdMeta& cm_c = batch.cold[k];
+#pragma unroll
+        for (int rel = 1; rel <= 3; ++rel) {
+            const int opp = (hero + rel) & 3;
+            fast::set_claim(clo, chi, opp, 0U);
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 0)] = 0U;
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 1)] = 0U;
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 2)] = 0U;
+            cm_c.has_yaku[opp][0] = 0U;
+            cm_c.has_yaku[opp][1] = 0U;
+            cm_c.fan[opp][0] = 0;
+            cm_c.fan[opp][1] = 0;
+            cm_c.fu[opp][0] = 0;
+            cm_c.fu[opp][1] = 0;
+        }
+        const bool kan_decl = ((flags1 >> 28U) & 1U) != 0U;
+        const bool post_ron = ((flags1 >> 4U) & 0xFU) != 0U;
+        const int last_p = static_cast<int>((flags1 >> 12U) & 7U) - 1;
+        const u32 rp_c = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
+        const int next_ix_c = static_cast<int>(static_cast<i8>(rp_c & 0xFFU));
+        const int last_ix_c = static_cast<int>(static_cast<i8>((rp_c >> 8U) & 0xFFU));
+        if (!kan_decl && !post_ron && last_p >= 0 && last_p < 4 && next_ix_c >= last_ix_c &&
+            (hero_claim & fast::kClaimRonBit) == 0U &&
+            (hero_claim & fast::kClaimPonKanBits) != 0U) {
+            const int left = (last_p + 1) & 3;
+            const int ttype = to_tile_type(tgt);
+            const bool left_riichi = ((flags0 >> static_cast<u32>(left)) & 1U) != 0U;
+            if (left != hero && !left_riichi && ttype >= 0 && ttype < 27) {
+                const int tgroup = ttype / 9;
+                const int tidx = ttype - tgroup * 9;
+                const int h_field = (tgroup == 0)
+                    ? (fast::kHandM0 + left)
+                    : ((tgroup == 1) ? (fast::kHandP0 + left) : (fast::kHandS0 + left));
+                const u32 sw = batch.hot[fast::aosoa_idx(k, fast::kHotWords, h_field)];
+                const u32 lhz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + left)];
+                const u32 lchi = compute_chi_claims_word(sw, lhz, tgroup, tidx);
+                if (lchi != 0U) {
+                    fast::set_claim(clo, chi, left, lchi);
+                    batch.pmask[fast::aosoa_idx(k, 12, left * 3 + 2)] = lchi << 10U;
+                }
+            }
+        }
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)] = clo;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)] = chi;
+    }
 
     // Mark yaku_stale so subsequent rollouts recompute yaku cleanly.
     u32 dm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kDiscAndMeta)];
@@ -539,11 +681,10 @@ void launch_tile_worlds_for_actions(
     int m_actions,
     cudaStream_t stream
 ) {
-    const int total = src_k * m_actions;
-    if (total <= 0) {
+    if (src_k <= 0 || m_actions <= 0 || dst.games <= 0) {
         return;
     }
-    const unsigned int blocks = static_cast<unsigned int>((total + 127) / 128);
+    const unsigned int blocks = static_cast<unsigned int>((dst.games + 127) / 128);
     tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(src, dst, {src_k, m_actions});
 }
 

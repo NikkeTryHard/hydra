@@ -397,7 +397,9 @@ void run_ppo_eval_tier(
         // the fixed anchor walls) so a single unlucky fresh-wall roll cannot artificially lower
         // the promotion bar and let a weaker post-resume checkpoint overwrite best.safetensors.
         const double same_pt = evf(*trk.pbest, eval_ref, sp.tag, sp.dg).core.delta_pt_10d;
-        const double fixed_pt = evf(*trk.pbest, eval_ref, "v71/eval/fixed", 0U).core.delta_pt_10d;
+        const double fixed_pt = (std::string_view(sp.tag) == "v71/eval/fixed")
+            ? same_pt
+            : evf(*trk.pbest, eval_ref, "v71/eval/fixed", 0U).core.delta_pt_10d;
         trk.best_pt = std::max(same_pt, fixed_pt);
         trk.best_pt_ready = true;
     }
