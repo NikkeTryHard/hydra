@@ -10,6 +10,7 @@
 #include "mahcu/common.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/observation.hpp"
+#include "mahcu/search_primitives.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
 
@@ -208,6 +209,28 @@ public:
         int n_rows,
         MahcuOorasuMeta* d_out,
         std::uint32_t* d_any_active,
+        void* cuda_stream = nullptr
+    );
+    // Zero-sync GPU search primitives (Phase 2B / Rung-1 Hydra-Search).
+    void upload_state_broadcast_async(
+        const State& host_state,
+        int num_lanes,
+        void* cuda_stream = nullptr
+    );
+    void tile_worlds_from_async(
+        const CudaBatch& src,
+        int src_k,
+        int m_actions,
+        void* cuda_stream = nullptr
+    );
+    void inject_belief_worlds_async(
+        const BeliefWorldInjectViews& views,
+        void* cuda_stream = nullptr
+    );
+    void compute_analytical_dealin_table_async(
+        int hero_seat,
+        int num_worlds,
+        DealInTable34* d_out,
         void* cuda_stream = nullptr
     );
     void download_outcomes(i32* h_scores4, u8* h_ranks4);

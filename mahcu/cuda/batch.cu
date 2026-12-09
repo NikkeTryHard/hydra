@@ -30,6 +30,31 @@
 #include "observe.hpp"
 #include "packet.hpp"
 
+namespace mahcu::cuda_detail {
+void launch_tile_worlds_for_actions(
+    const fast::DeviceBatch& src,
+    const fast::DeviceBatch& dst,
+    int src_k,
+    int m_actions,
+    cudaStream_t stream
+);
+void launch_inject_belief_worlds(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const BeliefWorldInjectViews& views,
+    cudaStream_t stream
+);
+void launch_compute_analytical_dealin_table(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    int hero_seat,
+    int num_worlds,
+    const RuleConfig& rules,
+    DealInTable34* d_out,
+    cudaStream_t stream
+);
+}  // namespace mahcu::cuda_detail
+
 namespace mahcu {
 namespace {
 
@@ -2312,6 +2337,122 @@ void CudaBatch::extract_v71_oorasu_meta_async(
     };
     extract_v71_oorasu_meta_kernel<<<blocks, 256U, 0U, s>>>(impl.fast_batch, args);
     check(cudaGetLastError(), "extract_v71_oorasu_meta_kernel");
+}
+
+void CudaBatch::upload_state_broadcast_async(
+    const State& host_state,
+    int num_lanes,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible()) {
+        throw std::runtime_error("upload_state_broadcast_async requires fast-eligible CudaBatch");
+    }
+    if (num_lanes <= 0 || num_lanes > impl.games) {
+        throw std::invalid_argument("upload_state_broadcast_async num_lanes out of range");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    impl.ensure_states();
+    impl.ensure_fast();
+    const u32 zero_deal = 0U;
+    check(
+        cudaMemcpyAsync(impl.states, &host_state, sizeof(State), cudaMemcpyHostToDevice, s),
+        "upload_state_broadcast h2d state"
+    );
+    check(
+        cudaMemcpyAsync(impl.deals, &zero_deal, sizeof(u32), cudaMemcpyHostToDevice, s),
+        "upload_state_broadcast h2d deal"
+    );
+    fast::DeviceBatch one_lane = impl.fast_batch;
+    one_lane.games = 1;
+    fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, one_lane, s);
+    check(cudaGetLastError(), "upload_state_broadcast pack");
+    if (num_lanes > 1) {
+        cuda_detail::launch_tile_worlds_for_actions(impl.fast_batch, impl.fast_batch, 1, num_lanes, s);
+        check(cudaGetLastError(), "upload_state_broadcast tile");
+    }
+    impl.fast_valid = true;
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::tile_worlds_from_async(
+    const CudaBatch& src,
+    int src_k,
+    int m_actions,
+    void* cuda_stream
+) {
+    Impl& dst_impl = *impl_;
+    const Impl& src_impl = *src.impl_;
+    if (!dst_impl.fast_eligible() || !src_impl.fast_eligible() || !src_impl.fast_valid) {
+        throw std::runtime_error("tile_worlds_from_async requires initialized fast-eligible batches");
+    }
+    if (src_k <= 0 || m_actions <= 0 || src_k > src_impl.games ||
+        src_k * m_actions > dst_impl.games) {
+        throw std::invalid_argument("tile_worlds_from_async dimensions out of range");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
+    dst_impl.ensure_fast();
+    cuda_detail::launch_tile_worlds_for_actions(
+        src_impl.fast_batch,
+        dst_impl.fast_batch,
+        src_k,
+        m_actions,
+        s
+    );
+    check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
+    dst_impl.fast_valid = true;
+    dst_impl.fast_dirty = true;
+}
+
+void CudaBatch::inject_belief_worlds_async(
+    const BeliefWorldInjectViews& views,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "inject_belief_worlds_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    if (views.num_worlds <= 0 || views.num_worlds > impl.games) {
+        throw std::invalid_argument("inject_belief_worlds_async num_worlds out of range");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    cuda_detail::launch_inject_belief_worlds(impl.fast_batch, impl.tables, views, s);
+    check(cudaGetLastError(), "inject_belief_worlds_kernel");
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::compute_analytical_dealin_table_async(
+    int hero_seat,
+    int num_worlds,
+    DealInTable34* d_out,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "compute_analytical_dealin_table_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    if (num_worlds <= 0 || num_worlds > impl.games || d_out == nullptr) {
+        throw std::invalid_argument("compute_analytical_dealin_table_async invalid arguments");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    cuda_detail::launch_compute_analytical_dealin_table(
+        impl.fast_batch,
+        impl.tables,
+        hero_seat,
+        num_worlds,
+        impl.config.rules,
+        d_out,
+        s
+    );
+    check(cudaGetLastError(), "compute_analytical_dealin_table_kernel");
 }
 
 void CudaBatch::download_outcomes(i32* h_scores4, u8* h_ranks4) {

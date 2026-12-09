@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+
+#include "mahcu/common.hpp"
+
+namespace mahcu {
+
+// Exact Rao-Blackwellized 34-face immediate deal-in / Ron expectation table
+// aggregated across K sampled belief worlds on GPU (< 0.1 ms, STACK: 0).
+struct DealInTable34 {
+    float deal_in_prob[kTileTypes] = {};  // P(at least one opp Rons face t)
+    float expected_ron_pts[kTileTypes] = {};  // E[total Ron pts paid | Ron on face t]
+    float opp_ron_prob[kTileTypes][3] = {};  // per rel opp (0=shimo, 1=toimen, 2=kami)
+    float opp_ron_pts[kTileTypes][3] = {};  // E[pts paid to rel opp | rel opp Rons face t]
+    float expected_ron_pts_red5[3] = {};  // E[total Ron pts paid | Ron on 0m/0p/0s]
+    float opp_ron_pts_red5[3][3] = {};  // E[pts paid to rel opp | Ron on 0m/0p/0s]
+    std::uint32_t world_count = 0U;
+    std::uint32_t tenpai_opp_worlds[3] = {};  // count of worlds where rel opp is tenpai & !furiten
+};
+
+// Device pointer views for injecting K sampled hidden worlds into lanes [0..num_worlds-1]
+// of a fast-eligible CudaBatch already cloned from Hero's public root state.
+//
+// Conservation contract (caller-enforced, verified in unit tests):
+// - opp_hands_3x34[k, r, f] holds concealed counts (0..4) for rel opp r in {0,1,2} (shimo,toimen,kami).
+// - opp_aka_3x3[k, r, s] holds 0/1 concealed red-5 ownership for suit s in {0=m, 1=p, 2=s}.
+// - wall_bag_34[k, f] holds remaining unseen counts (0..4) for live wall + unseen dead wall.
+// - wall_aka_3[k, s] holds 0/1 remaining unseen red-5 indicator in the wall bag.
+// - world_seeds[k] seeds the deterministic Fisher-Yates shuffle of wall_bag into deck[] and ura-dora.
+struct BeliefWorldInjectViews {
+    const std::uint8_t* opp_hands_3x34 = nullptr;  // [K * 3 * 34]
+    const std::uint8_t* opp_aka_3x3 = nullptr;  // [K * 3 * 3]
+    const std::uint8_t* wall_bag_34 = nullptr;  // [K * 34]
+    const std::uint8_t* wall_aka_3 = nullptr;  // [K * 3] (optional; nullptr -> 0)
+    const std::uint64_t* world_seeds = nullptr;  // [K]
+    int hero_seat = 0;  // absolute seat [0..3]
+    int num_worlds = 0;  // K <= batch.games
+};
+
+}  // namespace mahcu

@@ -21,6 +21,15 @@ add_test(NAME mahcu_v71_zero_spill
 )
 set_tests_properties(mahcu_v71_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
+add_test(NAME mahcu_search_primitives_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase5>
+        tile_worlds_for_actions_kernel
+        inject_belief_worlds_kernel
+        compute_analytical_dealin_table_kernel
+        finalize_dealin_table_kernel
+)
+set_tests_properties(mahcu_search_primitives_zero_spill PROPERTIES LABELS "cpu;spill;v71")
+
 add_test(NAME hydra3_v71_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_kernels>
         v71_rmsnorm_fwd_kernel

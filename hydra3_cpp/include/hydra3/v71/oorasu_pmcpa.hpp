@@ -11,6 +11,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/phase5.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "mahcu/search_primitives.hpp"
 
 namespace hydra3::v71 {
 
@@ -103,6 +104,18 @@ public:
         float* h_logits,
         cudaStream_t stream = nullptr
     );
+
+    // Reranks host logits in-place for an All-Last (South-4 / West-4) discard decision using
+    // the exact 3-opponent-weighted DealInTable34 (enabling both Sashikomi — intentionally
+    // dealing into a cheap opponent to lock 1st/2nd — and lethal deal-in avoidance).
+    // `cand_tiles37[k]` holds tile37 in [0..36] for discard/riichi-discard actions, or >= 37
+    // for non-discard actions (Pass/Tsumo/Kan). Returns true if reranked.
+    bool apply_host_discard_sashikomi_logits(
+        const V71OorasuDecisionMeta& meta,
+        std::span<const std::uint8_t> cand_tiles37,
+        const mahcu::DealInTable34& dealin,
+        std::span<float> logits
+    ) const noexcept;
 
     [[nodiscard]] std::array<float, 4> lookup_p4(const V71KyokuState& st, int seat) const noexcept;
 

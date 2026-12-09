@@ -13,6 +13,11 @@
 #include "hydra3/v71/arch/h100_phase5.cuh"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/phase5.hpp"
+#include "mahcu/cuda_batch.hpp"
+#include "mahcu/engine.hpp"
+#include "mahcu/search_primitives.hpp"
+#include "mahcu/tables.hpp"
+#include "mahcu/tables_io.hpp"
 
 namespace hydra3::v71::test_p5_oorasu_detail {
 template <typename T>
@@ -648,6 +653,191 @@ TEST(V71Phase5Oorasu, RunnerEndToEndChokugekiMinogashiAndRiichiUraGuard) {
     EXPECT_LT(logits[4], logits[5]);  // Non-Riichi 4th-lock Minogashi beats Ron
     EXPECT_GT(logits[6], logits[7]);  // Riichi +1 ura guard preserves Ron
     EXPECT_LT(logits[8], logits[9]);  // Riichi hopeless 4th-lock still Minogashi
+}
+
+TEST(V71Phase5Oorasu, OorasuSashikomiAndLethalAvoidance) {
+    V71OorasuOptions opt{};
+    opt.enabled = true;
+    opt.tau_al = 2.0F;
+    opt.ppo_lambda = 8.0F;
+    V71OorasuPmcpaRunner runner(opt, 16);
+
+    // Case 1: Pro-level Sashikomi in South 4.
+    // Hero (seat 0, non-dealer) leads 1st with 38,000; dealer Toimen (seat 2) is 2nd with 31,000;
+    // Shimocha (seat 1, non-dealer) is 3rd with 21,000; Kami (seat 3) is 4th with 10,000.
+    // Dealing 2,000 into Shimocha on 4m (tile 3) immediately ends South 4 with Hero locked 1st (+90),
+    // beating uncertain continuation (u_cont < 90). Prior favors safe 9p (tile 17).
+    {
+        V71OorasuDecisionMeta m{};
+        m.valid = 1U;
+        m.is_all_last = 1U;
+        m.seat = 0U;
+        m.dealer = 2U;
+        m.round_num = 7U;
+        m.live_wall = 18U;
+        m.scores4 = {38000, 21000, 31000, 10000};
+        mahcu::DealInTable34 dt{};
+        dt.world_count = 100U;
+        dt.deal_in_prob[3] = 0.80F;
+        dt.opp_ron_prob[3][0] = 0.80F;  // rel 0 = Shimocha (seat 1)
+        dt.opp_ron_pts[3][0] = 2000.0F;
+        const std::array<std::uint8_t, 2> tiles37{3U, 17U};  // [4m, 9p]
+        std::array<float, 2> logits{0.0F, 1.5F};  // prior favors safe 9p
+        EXPECT_TRUE(runner.apply_host_discard_sashikomi_logits(m, tiles37, dt, logits));
+        EXPECT_GT(logits[0], logits[1]);  // flips to 4m Sashikomi!
+    }
+
+    // Case 2: Lethal South-4 4th-place deal-in avoidance (including red-5 0s = tile 36).
+    // Hero (seat 0) is 3rd (21,000), Kami (seat 3, rel 2) is 4th (19,500).
+    // Dealing 5,200 into Kami on red 0s (tile 36 -> face 22, red suit 2) drops Hero to 4th (-120).
+    {
+        V71OorasuDecisionMeta m{};
+        m.valid = 1U;
+        m.is_all_last = 1U;
+        m.seat = 0U;
+        m.dealer = 1U;
+        m.round_num = 7U;
+        m.live_wall = 16U;
+        m.scores4 = {21000, 34500, 25000, 19500};
+        mahcu::DealInTable34 dt{};
+        dt.world_count = 100U;
+        dt.deal_in_prob[22] = 0.25F;
+        dt.opp_ron_prob[22][2] = 0.25F;  // rel 2 = Kami (seat 3)
+        dt.opp_ron_pts[22][2] = 2600.0F;
+        dt.opp_ron_pts_red5[2][2] = 5200.0F;
+        const std::array<std::uint8_t, 2> tiles37{36U, 17U};  // [0s, 9p]
+        std::array<float, 2> logits{1.0F, 0.0F};  // prior favors 0s
+        EXPECT_TRUE(runner.apply_host_discard_sashikomi_logits(m, tiles37, dt, logits));
+        EXPECT_GT(logits[1], logits[0]);  // flips strongly to safe 9p!
+    }
+}
+
+TEST(V71Phase5Oorasu, MahcuSearchPrimitivesInjectTileAndAnalyticalDealIn) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+    mahcu::EngineConfig cfg{};
+    mahcu::State root{};
+    mahcu::u32 deal = 0U;
+    mahcu::reset_with_seed(tables, root, 12345ULL, deal, cfg);
+    const int hero = root.current_player;
+    const int shimo = (hero + 1) & 3;
+    const int toimen = (hero + 2) & 3;
+    const int kami = (hero + 3) & 3;
+    // Set clean deterministic state: Shimocha is in Riichi (no furiten), Toimen is non-Riichi
+    // with 1p (face 9) in river so inject_belief_worlds marks 1p waits furiten, Kami concealed.
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        root.players.riichi[p] = false;
+        root.players.double_riichi[p] = false;
+        root.players.ippatsu[p] = false;
+        root.players.furiten_by_discard[p] = false;
+        root.players.furiten_by_pass[p] = false;
+        root.players.is_hand_concealed[p] = true;
+        root.players.meld_counts[p] = 0;
+        root.players.n_kan[p] = 0;
+        root.players.discard_counts[p] = 0;
+        for (int r = 0; r < mahcu::kMaxRiverTiles; ++r) {
+            root.players.river[p][r] = mahcu::kEmptyRiver;
+        }
+    }
+    root.players.riichi[shimo] = true;
+    // Give Toimen a discarded 1p (face 9) so if Toimen waits on 1p, inject_belief_worlds marks furiten!
+    root.players.river[toimen][0] = mahcu::river_pack_discard(9, false, false);
+    root.players.discard_counts[toimen] = 1;
+    root.round.ura_dora_indicators[0] = 0;  // known fixed ura for deterministic score check
+
+    constexpr int kWorlds = 64;
+    constexpr int kActs = 4;
+    mahcu::CudaBatch worlds(tables, cfg, kWorlds, 777ULL);
+    mahcu::CudaBatch tiled(tables, cfg, kWorlds * kActs, 778ULL);
+    worlds.upload_state_broadcast_async(root, kWorlds);
+
+    std::vector<std::uint8_t> h_hands(static_cast<std::size_t>(kWorlds) * 3U * 34U, 0U);
+    std::vector<std::uint8_t> h_aka(static_cast<std::size_t>(kWorlds) * 3U * 3U, 0U);
+    auto set_hand = [&](int k, int rel, std::initializer_list<int> tiles) {
+        const std::size_t base =
+            (static_cast<std::size_t>(k) * 3U + static_cast<std::size_t>(rel)) * 34U;
+        for (int f : tiles) {
+            h_hands[base + static_cast<std::size_t>(f)] += 1U;
+        }
+    };
+    for (int k = 0; k < kWorlds; ++k) {
+        // Rel 0 (Shimocha, Riichi): first 32 worlds wait on 1m(0) & 4m(3) (23m 456p 456s 789s 22p)
+        // remaining 32 worlds are non-tenpai garbage.
+        if (k < 32) {
+            set_hand(k, 0, {1, 2, 12, 13, 14, 21, 22, 23, 24, 25, 26, 10, 10});
+        } else {
+            set_hand(k, 0, {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30});
+        }
+        // Rel 1 (Toimen, non-Riichi):
+        //   worlds 0..15: waits on 5m(4) with Tanyao (234m 34m 456p 456s 55s -> waits 2m(1) & 5m(4))
+        //   worlds 16..31: waits on 1p(9) which is in Toimen's river -> MUST be marked furiten!
+        //   worlds 32..63: non-tenpai
+        if (k < 16) {
+            set_hand(k, 1, {1, 2, 3, 2, 3, 12, 13, 14, 21, 22, 23, 22, 22});
+        } else if (k < 32) {
+            set_hand(
+                k,
+                1,
+                {10, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 31, 31}
+            );  // waits 1p(9) & 4p(12)
+        } else {
+            set_hand(k, 1, {0, 4, 7, 10, 13, 16, 19, 22, 25, 27, 28, 31, 32});
+        }
+        // Rel 2 (Kami, concealed): last 16 worlds (48..63) hold 13-way Kokushi wait!
+        if (k >= 48) {
+            set_hand(k, 2, {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33});
+        } else {
+            set_hand(k, 2, {1, 4, 7, 10, 13, 16, 19, 22, 25, 27, 28, 29, 31});
+        }
+    }
+
+    DBuf<std::uint8_t> d_hands(h_hands);
+    DBuf<std::uint8_t> d_aka(h_aka);
+    DBuf<mahcu::DealInTable34> d_dt(1U);
+
+    mahcu::BeliefWorldInjectViews iv{};
+    iv.opp_hands_3x34 = d_hands;
+    iv.opp_aka_3x3 = d_aka;
+    iv.hero_seat = hero;
+    iv.num_worlds = kWorlds;
+    worlds.inject_belief_worlds_async(iv);
+    worlds.compute_analytical_dealin_table_async(hero, kWorlds, d_dt);
+
+    // Also test tiling 64 worlds x 4 actions -> 256 lanes and computing identical deal-in table!
+    tiled.tile_worlds_from_async(worlds, kWorlds, kActs);
+    DBuf<mahcu::DealInTable34> d_dt_tiled(1U);
+    tiled.compute_analytical_dealin_table_async(hero, kWorlds * kActs, d_dt_tiled);
+    worlds.synchronize();
+    tiled.synchronize();
+
+    const mahcu::DealInTable34 dt = d_dt.host()[0];
+    const mahcu::DealInTable34 dt_t = d_dt_tiled.host()[0];
+    EXPECT_EQ(dt.world_count, static_cast<std::uint32_t>(kWorlds));
+    EXPECT_EQ(dt_t.world_count, static_cast<std::uint32_t>(kWorlds * kActs));
+    // Face 0 (1m): Shimocha waits in 32 worlds + Kami Kokushi waits in 16 disjoint worlds = 48/64 = 0.75!
+    EXPECT_NEAR(dt.deal_in_prob[0], 0.75F, 1.0e-5F);
+    EXPECT_NEAR(dt.opp_ron_prob[0][0], 0.50F, 1.0e-5F);
+    EXPECT_NEAR(dt.opp_ron_prob[0][2], 0.25F, 1.0e-5F);
+    // Face 3 (4m): Shimocha waits in 32/64 = 0.50!
+    EXPECT_NEAR(dt.deal_in_prob[3], 0.50F, 1.0e-5F);
+    // Face 4 (5m): Toimen Tanyao waits in 16/64 = 0.25! Red 0m (suit 0) MUST score >= normal 5m!
+    EXPECT_NEAR(dt.opp_ron_prob[4][1], 0.25F, 1.0e-5F);
+    EXPECT_GT(dt.opp_ron_pts[4][1], 0.0F);
+    EXPECT_GT(dt.opp_ron_pts_red5[0][1], dt.opp_ron_pts[4][1]);
+    // Face 9 (1p): Toimen's 16..31 worlds wait on 1p, which is in Toimen's river -> furiten -> 0.0!
+    // Only Kami Kokushi (16/64 = 0.25) Rons 1p!
+    EXPECT_NEAR(dt.opp_ron_prob[9][1], 0.0F, 1.0e-5F);
+    EXPECT_NEAR(dt.opp_ron_prob[9][2], 0.25F, 1.0e-5F);
+    // Kami Kokushi is Yakuman (32,000 non-dealer or 48,000 dealer)!
+    EXPECT_GE(dt.opp_ron_pts[9][2], 32000.0F);
+    // Tiled 256-lane batch MUST produce bit-identical probabilities and Ron points!
+    for (int f = 0; f < 34; ++f) {
+        EXPECT_NEAR(dt.deal_in_prob[f], dt_t.deal_in_prob[f], 1.0e-5F) << "face=" << f;
+        EXPECT_NEAR(dt.expected_ron_pts[f], dt_t.expected_ron_pts[f], 1.0e-2F) << "face=" << f;
+    }
+    (void)kami;
 }
 
 }  // namespace

@@ -517,4 +517,134 @@ std::size_t V71OorasuPmcpaRunner::apply_host_logits(
     return b.kept.size();
 }
 
+bool V71OorasuPmcpaRunner::apply_host_discard_sashikomi_logits(
+    const V71OorasuDecisionMeta& m,
+    std::span<const std::uint8_t> cand_tiles37,
+    const mahcu::DealInTable34& dealin,
+    std::span<float> logits
+) const noexcept {
+    const std::size_t lc = logits.size();
+    if (!opt_.enabled || m.valid == 0U || m.is_all_last == 0U || lc < 2U ||
+        cand_tiles37.size() != lc) {
+        return false;
+    }
+    const int seat = static_cast<int>(std::min<std::uint8_t>(m.seat, 3U));
+    const int dlr = static_cast<int>(std::min<std::uint8_t>(m.dealer, 3U));
+    const float lam = opt_.ppo_lambda;
+    const float tau = std::max(opt_.tau_al, 1.0e-3F);
+    auto rank_util = [lam](int rk) noexcept -> float {
+        return (rk == 0) ? 90.0F : ((rk == 1) ? 45.0F : ((rk == 2) ? 0.0F : (-15.0F * lam)));
+    };
+    auto p4_util = [&rank_util](const std::array<float, 4>& p4) noexcept -> float {
+        return p4[0] * rank_util(0) + p4[1] * rank_util(1) + p4[2] * rank_util(2) +
+            p4[3] * rank_util(3);
+    };
+
+    V71KyokuState st_cur{};
+    st_cur.grand_kyoku = std::min<std::uint8_t>(m.round_num, 15U);
+    st_cur.honba = m.honba;
+    st_cur.kyotaku = m.kyotaku;
+    st_cur.scores = m.scores4;
+    st_cur.init_wind = m.init_wind4;
+    const float u_cont = p4_util(lookup_p4(st_cur, seat));
+
+    kernels::V71AllLastPmcpaConfig cfg{};
+    cfg.ppo_lambda = lam;
+    cfg.tau_al = tau;
+
+    std::array<float, kMaxCandPerDec> u_cand{};
+    if (lc > u_cand.size()) {
+        return false;
+    }
+    bool any_nonzero_di = false;
+    double u_mean = 0.0;
+    for (std::size_t k = 0U; k < lc; ++k) {
+        const std::uint8_t t37 = cand_tiles37[k];
+        if (t37 >= 37U) {
+            u_cand[k] = u_cont;
+            u_mean += double{u_cand[k]};
+            continue;
+        }
+        const int face = (t37 < 34U) ? int{t37} : ((t37 == 34U) ? 4 : ((t37 == 35U) ? 13 : 22));
+        const bool is_red = (t37 >= 34U);
+        const int red_s = is_red ? (int{t37} - 34) : 0;
+        const float p_any = std::clamp(dealin.deal_in_prob[face], 0.0F, 1.0F);
+        if (p_any <= 0.0F) {
+            u_cand[k] = u_cont;
+            u_mean += double{u_cand[k]};
+            continue;
+        }
+        any_nonzero_di = true;
+        float p_sum = 0.0F;
+        float u_di_acc = 0.0F;
+        for (int rel = 0; rel < 3; ++rel) {
+            const float pr = std::clamp(dealin.opp_ron_prob[face][rel], 0.0F, 1.0F);
+            if (pr <= 0.0F) {
+                continue;
+            }
+            const int di_w = (seat + rel + 1) & 3;
+            const float raw_pts =
+                is_red ? dealin.opp_ron_pts_red5[red_s][rel] : dealin.opp_ron_pts[face][rel];
+            const auto pay = static_cast<std::int64_t>(std::llround(raw_pts)) +
+                300 * static_cast<std::int64_t>(m.honba);
+            std::array<std::int32_t, 4> s_di = m.scores4;
+            s_di[static_cast<std::size_t>(seat)] =
+                static_cast<std::int32_t>(std::int64_t{s_di[static_cast<std::size_t>(seat)]} - pay);
+            s_di[static_cast<std::size_t>(di_w)] = static_cast<std::int32_t>(
+                std::int64_t{s_di[static_cast<std::size_t>(di_w)]} + pay +
+                1000 * static_cast<std::int64_t>(m.kyotaku)
+            );
+            const bool di_ends =
+                oorasu_game_ends(cfg, s_di, m.init_wind4, int{m.round_num}, dlr, di_w == dlr);
+            float u_di_r = 0.0F;
+            if (di_ends) {
+                u_di_r = rank_util(oorasu_rank_of_seat(s_di, m.init_wind4, seat));
+            } else {
+                V71KyokuState st_di = st_cur;
+                st_di.scores = s_di;
+                st_di.kyotaku = 0U;
+                if (di_w == dlr) {
+                    st_di.honba = static_cast<std::uint8_t>(std::min<int>(255, int{m.honba} + 1));
+                } else {
+                    st_di.grand_kyoku = static_cast<std::uint8_t>(
+                        std::min<int>(15, static_cast<int>(m.round_num) + 1)
+                    );
+                    st_di.honba = 0U;
+                }
+                u_di_r = p4_util(lookup_p4(st_di, seat));
+            }
+            p_sum += pr;
+            u_di_acc += pr * u_di_r;
+        }
+        const float u_di_avg = (p_sum > 0.0F) ? (u_di_acc / p_sum) : u_cont;
+        u_cand[k] = p_any * u_di_avg + (1.0F - p_any) * u_cont;
+        u_mean += double{u_cand[k]};
+    }
+    if (!any_nonzero_di) {
+        return false;
+    }
+    const auto mean_u = static_cast<float>(u_mean / static_cast<double>(lc));
+
+    // Exact God-Equation log-prior tilt: log_softmax(prior)[k] + (u_cand[k] - mean_u) / tau.
+    float max_z = logits[0];
+    for (std::size_t k = 1U; k < lc; ++k) {
+        if (std::isfinite(logits[k])) {
+            max_z = std::max(max_z, logits[k]);
+        }
+    }
+    double sum_e = 0.0;
+    for (std::size_t k = 0U; k < lc; ++k) {
+        if (std::isfinite(logits[k])) {
+            sum_e += std::exp(double{logits[k] - max_z});
+        }
+    }
+    const float lse = max_z + static_cast<float>(std::log(std::max(sum_e, 1.0e-30)));
+    for (std::size_t k = 0U; k < lc; ++k) {
+        if (std::isfinite(logits[k])) {
+            logits[k] = (logits[k] - lse) + (u_cand[k] - mean_u) / tau;
+        }
+    }
+    return true;
+}
+
 }  // namespace hydra3::v71

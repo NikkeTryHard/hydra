@@ -1,0 +1,595 @@
+// Zero-spill GPU search primitives over `mahcu::fast::DeviceBatch`:
+//   1. `tile_worlds_for_actions`: AoSoA-32 clone of K base worlds x m_actions into [m_actions * K].
+//   2. `inject_belief_worlds`: injects K sampled opponent hands + unordered wall bags into lanes
+//      [0..K-1], recomputing exact 34-bit wait masks (standard + chiitoitsu + kokushi) and
+//      river-based furiten flags with zero host synchronization.
+//   3. `compute_analytical_dealin_table`: exact 34-face (+ red-5) immediate deal-in probability and
+//      conditional Ron point expectation across K worlds using `mahcu`'s exact zero-spill
+//      `yaku_evaluate` + `yaku_score` + `win_score` (STACK: 0).
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "fast_state.hpp"
+#include "mahcu/engine.hpp"
+#include "mahcu/search_primitives.hpp"
+#include "mahcu/yaku.hpp"
+
+namespace mahcu::cuda_detail {
+namespace {
+
+constexpr int kSearchBlock = 64;
+constexpr int kHand37Stride = 40;
+
+struct TileArgs {
+    int src_k = 0;
+    int m_actions = 0;
+};
+
+struct InjectArgs {
+    BeliefWorldInjectViews v{};
+};
+
+struct DealInArgs {
+    int hero_seat = 0;
+    int num_worlds = 0;
+    bool enable_kiriage_mangan = false;
+    bool use_red_fives = true;
+    bool enable_ura_dora = true;
+    bool enable_single_double_yakuman = false;
+    DealInTable34* out = nullptr;
+};
+
+struct DealInShared {
+    i8 dora[kSearchBlock][2][kTileTypes];
+    i8 hand37[kSearchBlock][kHand37Stride];
+    u16 melds[kSearchBlock][kMaxMelds];
+};
+
+__device__ __forceinline__ int suit_of_red5_face(int f) {
+    return (f == 4) ? 0 : ((f == 13) ? 1 : ((f == 22) ? 2 : -1));
+}
+
+__device__ __forceinline__ u64 kokushi_wait_mask_swar(u32 hm, u32 hp, u32 hs, u32 hz) {
+    if (!swar::fast_kokushi_candidate(hm, hp, hs)) {
+        return 0ULL;
+    }
+    const u32 c0 = hm & 7U;
+    const u32 c8 = (hm >> 24U) & 7U;
+    const u32 c9 = hp & 7U;
+    const u32 c17 = (hp >> 24U) & 7U;
+    const u32 c18 = hs & 7U;
+    const u32 c26 = (hs >> 24U) & 7U;
+    u32 counts[13] = {
+        c0,
+        c8,
+        c9,
+        c17,
+        c18,
+        c26,
+        hz & 7U,
+        (hz >> 3U) & 7U,
+        (hz >> 6U) & 7U,
+        (hz >> 9U) & 7U,
+        (hz >> 12U) & 7U,
+        (hz >> 15U) & 7U,
+        (hz >> 18U) & 7U,
+    };
+    const int faces[13] = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33};
+    int present = 0;
+    int pairs = 0;
+    int total = 0;
+    int missing_face = -1;
+#pragma unroll
+    for (int i = 0; i < 13; ++i) {
+        const int c = static_cast<int>(counts[i]);
+        total += c;
+        if (c > 0) {
+            ++present;
+            if (c == 2) {
+                ++pairs;
+            }
+        } else {
+            missing_face = faces[i];
+        }
+    }
+    if (total != 13) {
+        return 0ULL;
+    }
+    if (present == 13) {
+        return (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) | (1ULL << 18U) |
+            (1ULL << 26U) | (0x7FULL << 27U);
+    }
+    if (present == 12 && pairs == 1 && missing_face >= 0) {
+        return 1ULL << static_cast<u32>(missing_face);
+    }
+    return 0ULL;
+}
+
+__device__ __forceinline__ void expand_hand37_local(i8* out, u32 hm, u32 hp, u32 hs, u32 hz) {
+#pragma unroll
+    for (int r = 0; r < 9; ++r) {
+        const u32 shift = static_cast<u32>(r * 3);
+        out[r] = static_cast<i8>((hm >> shift) & 7U);
+        out[9 + r] = static_cast<i8>((hp >> shift) & 7U);
+        out[18 + r] = static_cast<i8>((hs >> shift) & 7U);
+    }
+#pragma unroll
+    for (int h = 0; h < 7; ++h) {
+        out[27 + h] = static_cast<i8>((hz >> static_cast<u32>(h * 3)) & 7U);
+    }
+    const i8 rm = static_cast<i8>((hz >> 21U) & 1U);
+    const i8 rp = static_cast<i8>((hz >> 22U) & 1U);
+    const i8 rs = static_cast<i8>((hz >> 23U) & 1U);
+    out[34] = rm;
+    out[35] = rp;
+    out[36] = rs;
+    out[4] = static_cast<i8>(out[4] - rm);
+    out[13] = static_cast<i8>(out[13] - rp);
+    out[22] = static_cast<i8>(out[22] - rs);
+}
+
+__global__ void __launch_bounds__(
+    128,
+    4
+) tile_worlds_for_actions_kernel(fast::DeviceBatch src, fast::DeviceBatch dst, TileArgs args) {
+    const int dst_lane = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int total = args.src_k * args.m_actions;
+    if (dst_lane >= total || dst_lane >= dst.games || args.src_k <= 0) {
+        return;
+    }
+    const int src_lane = dst_lane % args.src_k;
+    if (src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
+        return;
+    }
+
+    for (int f = 0; f < fast::kHotWords; ++f) {
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, f)] =
+            src.hot[fast::aosoa_idx(src_lane, fast::kHotWords, f)];
+    }
+    for (int f = 0; f < 12; ++f) {
+        dst.pmask[fast::aosoa_idx(dst_lane, 12, f)] = src.pmask[fast::aosoa_idx(src_lane, 12, f)];
+    }
+    for (int f = 0; f < 96; ++f) {
+        dst.river[fast::aosoa_idx(dst_lane, 96, f)] = src.river[fast::aosoa_idx(src_lane, 96, f)];
+    }
+    for (int f = 0; f < 200; ++f) {
+        dst.history[fast::aosoa_idx(dst_lane, 200, f)] =
+            src.history[fast::aosoa_idx(src_lane, 200, f)];
+    }
+    for (int f = 0; f < 16; ++f) {
+        dst.melds[fast::aosoa_idx(dst_lane, 16, f)] = src.melds[fast::aosoa_idx(src_lane, 16, f)];
+    }
+    const u8* const sd = src.deck + static_cast<std::size_t>(src_lane) * fast::kDeckStride;
+    u8* const dd = dst.deck + static_cast<std::size_t>(dst_lane) * fast::kDeckStride;
+    for (int i = 0; i < fast::kDeckStride; ++i) {
+        dd[i] = sd[i];
+    }
+    dst.cold[dst_lane] = src.cold[src_lane];
+}
+
+__global__ void __launch_bounds__(
+    64,
+    4
+) inject_belief_worlds_kernel(fast::DeviceBatch batch, Tables tables, InjectArgs args) {
+    const int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (k >= args.v.num_worlds || k >= batch.games) {
+        return;
+    }
+
+    const int hero = args.v.hero_seat & 3;
+    u32 hi_word = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)];
+    u32 flags0 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)];
+
+    // 1. Overwrite each opponent's 4 SWAR hand words (preserving meld_count & n_kan in bits 24..29),
+    //    recompute exact 34-bit wait mask, and sync river-based furiten_by_discard.
+#pragma unroll 1
+    for (int rel = 1; rel <= 3; ++rel) {
+        const int opp = (hero + rel) & 3;
+        const std::size_t h_off =
+            (static_cast<std::size_t>(k) * 3U + static_cast<std::size_t>(rel - 1)) * 34U;
+        const std::size_t a_off =
+            (static_cast<std::size_t>(k) * 3U + static_cast<std::size_t>(rel - 1)) * 3U;
+        const std::uint8_t* const cnt = args.v.opp_hands_3x34 + h_off;
+        const std::uint8_t* const aka = args.v.opp_aka_3x3 + a_off;
+
+        u32 hm = 0U, hp = 0U, hs = 0U, hz = 0U;
+        u32 sm = 0U, sp = 0U, ss = 0U;
+#pragma unroll
+        for (int r = 0; r < 9; ++r) {
+            const u32 cm = static_cast<u32>(cnt[r]) & 7U;
+            const u32 cp = static_cast<u32>(cnt[9 + r]) & 7U;
+            const u32 cs = static_cast<u32>(cnt[18 + r]) & 7U;
+            hm |= cm << static_cast<u32>(r * 3);
+            hp |= cp << static_cast<u32>(r * 3);
+            hs |= cs << static_cast<u32>(r * 3);
+            sm += cm;
+            sp += cp;
+            ss += cs;
+        }
+        hm |= (sm & 31U) << 27U;
+        hp |= (sp & 31U) << 27U;
+        hs |= (ss & 31U) << 27U;
+#pragma unroll
+        for (int h = 0; h < 7; ++h) {
+            hz |= (static_cast<u32>(cnt[27 + h]) & 7U) << static_cast<u32>(h * 3);
+        }
+        const u32 old_hz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + opp)];
+        const u32 keep_melds = old_hz & (0x3FU << 24U);  // bits 24..26 meld_count, 27..29 n_kan
+        const u32 aka_bits = ((static_cast<u32>(aka[0]) & 1U) << 21U) |
+            ((static_cast<u32>(aka[1]) & 1U) << 22U) | ((static_cast<u32>(aka[2]) & 1U) << 23U);
+        hz |= aka_bits | keep_melds;
+
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + opp)] = hm;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + opp)] = hp;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + opp)] = hs;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + opp)] = hz;
+
+        u64 cw = swar::fast_can_win_mask(tables, hm, hp, hs, hz);
+        const u32 n_meld = (keep_melds >> 24U) & 7U;
+        if (n_meld == 0U) {
+            cw |= kokushi_wait_mask_swar(hm, hp, hs, hz);
+        }
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + opp)] =
+            static_cast<u32>(cw & 0xFFFFFFFFULL);
+        const u32 cw_hi = static_cast<u32>((cw >> 32U) & 3U);
+        hi_word =
+            (hi_word & ~(3U << static_cast<u32>(opp * 2))) | (cw_hi << static_cast<u32>(opp * 2));
+
+        // Sync river-based furiten_by_discard (bit 16 + opp) with the new wait mask.
+        const u32 rm_lo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRiverMaskLo0 + opp)];
+        const u32 rm_hi = (hi_word >> static_cast<u32>(8 + opp * 2)) & 3U;
+        const u64 rmask = static_cast<u64>(rm_lo) | (static_cast<u64>(rm_hi) << 32U);
+        const bool is_furiten_disc = (cw & rmask) != 0ULL;
+        if (is_furiten_disc) {
+            flags0 |= 1U << static_cast<u32>(16 + opp);
+        } else {
+            flags0 &= ~(1U << static_cast<u32>(16 + opp));
+        }
+    }
+    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)] = hi_word;
+    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)] = flags0;
+
+    // Mark yaku_stale so subsequent rollouts recompute yaku cleanly.
+    u32 dm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kDiscAndMeta)];
+    dm |= (1U << 28U);
+    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kDiscAndMeta)] = dm;
+
+    // 2. Deterministically shuffle unseen wall bag 1-to-1 into all unseen slots of
+    //    deck[0..next_deck_ix] (live wall + un-drawn dead wall + remaining rinshan + ura-dora),
+    //    strictly preserving revealed omote dora indicators deck[9 - 2*i] and drawn rinshan
+    //    deck[10..10+total_kans-1]. Zero local arrays (STACK: 0).
+    if (args.v.wall_bag_34 != nullptr) {
+        const u32 rp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
+        const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+        const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
+        const int n_ind =
+            (n_kan_doras + 1 < kMaxDoraIndicators) ? (n_kan_doras + 1) : kMaxDoraIndicators;
+        int total_kans = 0;
+#pragma unroll
+        for (int p = 0; p < kPlayers; ++p) {
+            const u32 hz_p = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + p)];
+            total_kans += static_cast<int>((hz_p >> 27U) & 7U);
+        }
+        if (total_kans > kMaxKansPerRound) {
+            total_kans = kMaxKansPerRound;
+        }
+        auto is_skipped = [&](int d) -> bool {
+            if ((d & 1) == 1 && d <= kFirstDoraIndicatorIndex &&
+                d >= kFirstDoraIndicatorIndex - 2 * (n_ind - 1)) {
+                return true;
+            }
+            return d >= kRinshanIndex && d < kRinshanIndex + total_kans;
+        };
+        const int skip_cnt = n_ind + total_kans;
+        const int unseen_dead = kDeadWallTiles - skip_cnt;
+        auto logical_to_deck = [&](int pos) -> int {
+            if (pos >= unseen_dead) {
+                return pos + skip_cnt;
+            }
+            int seen = 0;
+            for (int d = 0; d < kDeadWallTiles; ++d) {
+                if (!is_skipped(d)) {
+                    if (seen == pos) {
+                        return d;
+                    }
+                    ++seen;
+                }
+            }
+            return kDeadWallTiles;
+        };
+
+        const int max_slots = (next_ix >= kDeadWallTiles - 1 && next_ix < kPhysicalTiles)
+            ? ((next_ix + 1) - skip_cnt)
+            : 0;
+        u8* const deck = batch.deck + static_cast<std::size_t>(k) * fast::kDeckStride;
+        const std::uint8_t* const bag = args.v.wall_bag_34 + static_cast<std::size_t>(k) * 34U;
+        const std::uint8_t* const waka = (args.v.wall_aka_3 != nullptr)
+            ? (args.v.wall_aka_3 + static_cast<std::size_t>(k) * 3U)
+            : nullptr;
+
+        int written = 0;
+        for (int f = 0; f < kTileTypes && written < max_slots; ++f) {
+            const int c = static_cast<int>(bag[f]);
+            int aka_c = 0;
+            const int s_red = suit_of_red5_face(f);
+            if (s_red >= 0 && waka != nullptr && waka[s_red] != 0U && c > 0) {
+                aka_c = 1;
+            }
+            for (int j = 0; j < c && written < max_slots; ++j) {
+                const u8 tile = static_cast<u8>((j < aka_c) ? (34 + s_red) : f);
+                const int d_idx = logical_to_deck(written);
+                if (d_idx <= next_ix && d_idx < kPhysicalTiles) {
+                    deck[d_idx] = tile;
+                }
+                ++written;
+            }
+        }
+        // In-place uniform Fisher-Yates across all `written` unseen wall + dead-wall slots.
+        const u64 seed =
+            (args.v.world_seeds != nullptr) ? args.v.world_seeds[k] : lane_seed(0x574F524C44ULL, k);
+        WallRng rng{seed ^ (static_cast<u64>(k) * 0x9E3779B97F4A7C15ULL)};
+        for (int idx = written - 1; idx > 0; --idx) {
+            const int other = static_cast<int>(rng_below(rng, static_cast<u32>(idx + 1)));
+            const int da = logical_to_deck(idx);
+            const int db = logical_to_deck(other);
+            if (da <= next_ix && db <= next_ix) {
+                const u8 tmp = deck[da];
+                deck[da] = deck[db];
+                deck[db] = tmp;
+            }
+        }
+        // Sync ura_dora_indicators in ColdMeta from shuffled deck[8 - 2*i].
+        fast::ColdMeta& cm = batch.cold[k];
+        for (int i = 0; i < n_ind && i < kMaxDoraIndicators; ++i) {
+            const int ura_idx = kFirstDoraIndicatorIndex - 1 - 2 * i;
+            if (ura_idx >= 0 && ura_idx <= next_ix) {
+                cm.ura_dora_indicators[i] = static_cast<i8>(deck[ura_idx]);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(
+    kSearchBlock,
+    4
+) compute_analytical_dealin_table_kernel(fast::DeviceBatch batch, Tables tables, DealInArgs args) {
+    __shared__ DealInShared sh;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (k >= args.num_worlds || k >= batch.games) {
+        return;
+    }
+
+    const int hero = args.hero_seat & 3;
+    const fast::ColdMeta& cm = batch.cold[k];
+    const u32 f0 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)];
+    const u32 f1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
+    const u32 hi_word = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)];
+    const int dealer = static_cast<int>((f1 >> 10U) & 3U);
+    const bool is_haitei = ((f1 >> 30U) & 1U) != 0U;
+    const int prev_wind = static_cast<int>(cm.round) / kPlayers;
+
+    // Build omote (slot 0) and omote+ura (slot 1) dora tables in shared memory.
+    i8* const dora0 = sh.dora[tid][0];
+    i8* const dora1 = sh.dora[tid][1];
+#pragma unroll
+    for (int t = 0; t < kTileTypes; ++t) {
+        dora0[t] = 0;
+        dora1[t] = 0;
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxDoraIndicators; ++i) {
+        const int ind = static_cast<int>(cm.dora_indicators[i]);
+        if (ind >= 0) {
+            dora0[dora_of_indicator(to_tile_type(ind))] += 1;
+        }
+        const int ura = static_cast<int>(cm.ura_dora_indicators[i]);
+        if (ura >= 0 && args.enable_ura_dora) {
+            dora1[dora_of_indicator(to_tile_type(ura))] += 1;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kTileTypes; ++t) {
+        dora1[t] = static_cast<i8>(dora1[t] + dora0[t]);
+    }
+
+    // Track per-face multi-ron mask across all 3 opponents in registers (ZERO local array!).
+    u64 any_ron_mask = 0ULL;
+    DealInTable34* const out = args.out;
+
+    // Evaluate each relative opponent (1=shimo, 2=toimen, 3=kami).
+#pragma unroll 1
+    for (int rel = 1; rel <= 3; ++rel) {
+        const int opp = (hero + rel) & 3;
+        const bool furiten =
+            (((f0 >> static_cast<u32>(16 + opp)) | (f0 >> static_cast<u32>(20 + opp))) & 1U) != 0U;
+        if (furiten) {
+            continue;
+        }
+        const u32 cw_lo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + opp)];
+        const u32 cw_hi = (hi_word >> static_cast<u32>(opp * 2)) & 3U;
+        u64 cw = static_cast<u64>(cw_lo) | (static_cast<u64>(cw_hi) << 32U);
+        if (cw == 0ULL) {
+            continue;
+        }
+        atomicAdd(&out->tenpai_opp_worlds[rel - 1], 1U);
+
+        const u32 hm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + opp)];
+        const u32 hp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + opp)];
+        const u32 hs = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + opp)];
+        const u32 hz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + opp)];
+        const int n_meld = static_cast<int>((hz >> 24U) & 7U);
+        const bool rii = ((f0 >> static_cast<u32>(opp)) & 1U) != 0U;
+        const bool dbl_rii = ((f0 >> static_cast<u32>(8 + opp)) & 1U) != 0U;
+        const bool ippatsu = (((f0 >> static_cast<u32>(12 + opp)) & 1U) != 0U) && rii;
+        const int opp_wind = static_cast<int>(cm.seat_wind[opp]);
+        const bool opp_is_dlr = (opp == dealer);
+
+        i8* const h37 = sh.hand37[tid];
+        expand_hand37_local(h37, hm, hp, hs, hz);
+        u16* const melds = sh.melds[tid];
+#pragma unroll
+        for (int m = 0; m < kMaxMelds; ++m) {
+            melds[m] = batch.melds[fast::aosoa_idx(k, 16, opp * kMaxMelds + m)];
+        }
+
+        // Loop strictly over active wait bits (typically 1..3 bits!).
+        u64 rest = cw;
+        while (rest != 0ULL) {
+            const int t = __ffsll(static_cast<long long>(rest)) - 1;
+            rest &= rest - 1ULL;
+            if (t < 0 || t >= kTileTypes) {
+                continue;
+            }
+            const YakuValue yv = yaku_evaluate(
+                tables,
+                h37,
+                melds,
+                n_meld,
+                t,
+                rii,
+                /*is_ron=*/true,
+                prev_wind,
+                opp_wind,
+                rii ? dora1 : dora0,
+                args.use_red_fives,
+                nullptr,
+                args.enable_single_double_yakuman
+            );
+            const bool has_yaku = yv.has_yaku || is_haitei;
+            if (!has_yaku) {
+                continue;
+            }
+            const bool is_yak = (yv.has_yaku && yv.fu == 0);
+            i32 fan = yv.fan;
+            const i32 fu = is_yak ? 0 : ((yv.fu > 0) ? yv.fu : 30);
+            if (!is_yak) {
+                fan += (ippatsu ? 1 : 0) + (dbl_rii ? 1 : 0) + (is_haitei ? 1 : 0);
+            }
+            const float pts = static_cast<float>(
+                win_score(yaku_score(fan, fu, args.enable_kiriage_mangan), opp_is_dlr) * 100
+            );
+            any_ron_mask |= (1ULL << static_cast<u32>(t));
+            atomicAdd(&out->opp_ron_prob[t][rel - 1], 1.0F);
+            atomicAdd(&out->opp_ron_pts[t][rel - 1], pts);
+            atomicAdd(&out->expected_ron_pts[t], pts);
+
+            const int s_red = suit_of_red5_face(t);
+            if (s_red >= 0) {
+                const i32 fan_red = is_yak ? fan : (fan + (args.use_red_fives ? 1 : 0));
+                const float pts_red = static_cast<float>(
+                    win_score(yaku_score(fan_red, fu, args.enable_kiriage_mangan), opp_is_dlr) * 100
+                );
+                atomicAdd(&out->opp_ron_pts_red5[s_red][rel - 1], pts_red);
+                atomicAdd(&out->expected_ron_pts_red5[s_red], pts_red);
+            }
+        }
+    }
+
+    // Record P(at least one opponent Rons face t) — avoids double-counting multi-ron in probability!
+    u64 hit = any_ron_mask;
+    while (hit != 0ULL) {
+        const int t = __ffsll(static_cast<long long>(hit)) - 1;
+        hit &= hit - 1ULL;
+        if (t >= 0 && t < kTileTypes) {
+            atomicAdd(&out->deal_in_prob[t], 1.0F);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(64, 1) finalize_dealin_table_kernel(
+    DealInTable34* out,
+    int num_worlds
+) {
+    const int t = static_cast<int>(threadIdx.x);
+    if (t == 0) {
+        out->world_count = static_cast<std::uint32_t>(num_worlds > 0 ? num_worlds : 0);
+    }
+    if (t >= kTileTypes || num_worlds <= 0) {
+        return;
+    }
+    const float inv_k = 1.0F / static_cast<float>(num_worlds);
+    const float any_hits = out->deal_in_prob[t];
+    out->deal_in_prob[t] = any_hits * inv_k;
+    out->expected_ron_pts[t] = (any_hits > 0.0F) ? (out->expected_ron_pts[t] / any_hits) : 0.0F;
+    const int s_red = suit_of_red5_face(t);
+    if (s_red >= 0) {
+        out->expected_ron_pts_red5[s_red] =
+            (any_hits > 0.0F) ? (out->expected_ron_pts_red5[s_red] / any_hits) : 0.0F;
+    }
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const float opp_hits = out->opp_ron_prob[t][r];
+        out->opp_ron_prob[t][r] = opp_hits * inv_k;
+        out->opp_ron_pts[t][r] = (opp_hits > 0.0F) ? (out->opp_ron_pts[t][r] / opp_hits) : 0.0F;
+        if (s_red >= 0) {
+            out->opp_ron_pts_red5[s_red][r] =
+                (opp_hits > 0.0F) ? (out->opp_ron_pts_red5[s_red][r] / opp_hits) : 0.0F;
+        }
+    }
+}
+
+}  // namespace
+
+void launch_tile_worlds_for_actions(
+    const fast::DeviceBatch& src,
+    const fast::DeviceBatch& dst,
+    int src_k,
+    int m_actions,
+    cudaStream_t stream
+) {
+    const int total = src_k * m_actions;
+    if (total <= 0) {
+        return;
+    }
+    const unsigned int blocks = static_cast<unsigned int>((total + 127) / 128);
+    tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(src, dst, {src_k, m_actions});
+}
+
+void launch_inject_belief_worlds(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const BeliefWorldInjectViews& views,
+    cudaStream_t stream
+) {
+    if (views.num_worlds <= 0) {
+        return;
+    }
+    const unsigned int blocks = static_cast<unsigned int>((views.num_worlds + 63) / 64);
+    inject_belief_worlds_kernel<<<blocks, 64U, 0U, stream>>>(batch, tables, {views});
+}
+
+void launch_compute_analytical_dealin_table(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    int hero_seat,
+    int num_worlds,
+    const RuleConfig& rules,
+    DealInTable34* d_out,
+    cudaStream_t stream
+) {
+    if (num_worlds <= 0 || d_out == nullptr) {
+        return;
+    }
+    (void)cudaMemsetAsync(d_out, 0, sizeof(DealInTable34), stream);
+    const unsigned int blocks =
+        static_cast<unsigned int>((num_worlds + kSearchBlock - 1) / kSearchBlock);
+    const DealInArgs args{
+        hero_seat,
+        num_worlds,
+        rules.enable_kiriage_mangan,
+        rules.use_red_fives,
+        rules.enable_ura_dora,
+        rules.enable_single_double_yakuman,
+        d_out
+    };
+    compute_analytical_dealin_table_kernel<<<
+        blocks,
+        static_cast<unsigned int>(kSearchBlock),
+        0U,
+        stream>>>(batch, tables, args);
+    finalize_dealin_table_kernel<<<1U, 64U, 0U, stream>>>(d_out, num_worlds);
+}
+
+}  // namespace mahcu::cuda_detail
