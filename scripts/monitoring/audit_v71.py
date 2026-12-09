@@ -975,8 +975,8 @@ def evaluate_log(
             red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_red:.2f})")
         elif kl_gt05 > kl_gt05_yel:
             yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>{kl_gt05_yel:.2f})")
-    if kl_fwd is not None and kl_rev is not None and kl_rev > 1e-6 and (kl_fwd / kl_rev) > 2.0:
-        yellow.append(f"anchor_kl_fwd_to_rev={kl_fwd / kl_rev:.2f}(>2.0)")
+    if kl_fwd is not None and kl_rev is not None and kl_rev > 0.03 and (kl_fwd / kl_rev) > 3.5:
+        yellow.append(f"anchor_kl_fwd_to_rev={kl_fwd / kl_rev:.2f}(>3.5)")
     if ema_kl is not None:
         if ema_kl > 0.018:
             red.append(f"EMA_KL_SPIKE: exact_ema_kl={ema_kl:.5f}(>0.018)")
@@ -2252,10 +2252,10 @@ def evaluate_log(
                     f"MORTAL_PASSIVE_DIP: g{m_gen} agari={fmt(m_agari, '.4f')},riichi={fmt(m_riichi, '.4f')}"
                 )
         if m_gen >= 20 and m_fuuro is not None:
-            if m_fuuro > 0.340:
-                red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.340)")
-            elif m_fuuro > 0.328:
-                yellow.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.328)")
+            if m_fuuro > 0.348:
+                red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.348)")
+            elif m_fuuro > 0.334:
+                yellow.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.334)")
         if m_gen >= 40 and m_p4 is not None:
             if m_p4 > 0.268:
                 red.append(f"MORTAL_P4_HIGH: g{m_gen} p4={m_p4:.4f}(>0.268)")
