@@ -2400,6 +2400,113 @@ def _report_checkpoint_synced_event(task: Any, rec: dict[str, Any], state: dict[
     return True
 
 
+def _report_mortal_v4_eval_event(task: Any, rec: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Report external held-out 1v3 rotated duplicate-wall Mortal-v4 gauntlet metrics."""
+    gen = _as_int(rec.get("generation"))
+    if gen is None:
+        gen = int(state.get("current_iter") or 0)
+    if not _event_dedup_check(state, "mortal_v4_eval", str(gen)):
+        return False
+
+    logger = task.get_logger()
+    nh = _as_int(rec.get("n_hanchans")) or _as_int(rec.get("hanchans")) or 2048
+    tag = f"Eval Mortal-v4 ({nh}g)"
+
+    def rep(title: str, series: str, val: Any, scale: float = 1.0) -> None:
+        fv = _as_float(val)
+        if fv is not None:
+            logger.report_scalar(title, series, fv * scale, iteration=gen)
+
+    # Strictly unit-separated charts so y-axes stay crisp.
+    rep(f"{tag}/Mean Rank", "mean_rank", rec.get("mean_rank"))
+    mr_ci = rec.get("mean_rank_ci95")
+    if isinstance(mr_ci, list) and len(mr_ci) == 2:
+        rep(f"{tag}/Mean Rank", "ci95_lo", mr_ci[0])
+        rep(f"{tag}/Mean Rank", "ci95_hi", mr_ci[1])
+    rep(f"{tag}/Mean Rank", "parity_2.50", 2.50)
+
+    rep(f"{tag}/Phoenix D* (Dan)", "d_star_phoenix", rec.get("stable_rank_phoenix"))
+    d_ci = rec.get("d_star_ci95")
+    if isinstance(d_ci, list) and len(d_ci) == 2:
+        rep(f"{tag}/Phoenix D* (Dan)", "ci95_lo", d_ci[0])
+        rep(f"{tag}/Phoenix D* (Dan)", "ci95_hi", d_ci[1])
+    rep(f"{tag}/Phoenix D* (Dan)", "parity_7.0d", 7.0)
+
+    rep(f"{tag}/Delta Pt (7d 9d 10d)", "delta_pt_7d", rec.get("delta_pt_7d"))
+    rep(f"{tag}/Delta Pt (7d 9d 10d)", "delta_pt_9d", rec.get("delta_pt_9d"))
+    rep(f"{tag}/Delta Pt (7d 9d 10d)", "delta_pt_10d", rec.get("delta_pt_10d"))
+
+    rep(f"{tag}/Rank Distribution (%)", "p1_pct", rec.get("p1"), 100.0)
+    rep(f"{tag}/Rank Distribution (%)", "p2_pct", rec.get("p2"), 100.0)
+    rep(f"{tag}/Rank Distribution (%)", "p3_pct", rec.get("p3"), 100.0)
+    rep(f"{tag}/Rank Distribution (%)", "p4_pct", rec.get("p4"), 100.0)
+
+    rep(f"{tag}/Style Rates (%)", "agari_pct", rec.get("agari_rate"), 100.0)
+    rep(f"{tag}/Style Rates (%)", "houjuu_pct", rec.get("houjuu_rate"), 100.0)
+    rep(f"{tag}/Style Rates (%)", "riichi_pct", rec.get("riichi_rate"), 100.0)
+    rep(f"{tag}/Style Rates (%)", "fuuro_pct", rec.get("fuuro_rate"), 100.0)
+    rep(f"{tag}/Style Rates (%)", "dama_agari_pct", rec.get("dama_agari_rate"), 100.0)
+    rep(f"{tag}/Style Rates (%)", "ryukyoku_pct", rec.get("ryukyoku_rate"), 100.0)
+
+    rep(f"{tag}/Wall Time (s)", "wall_sec", rec.get("wall_sec"))
+
+    hist = state.setdefault("mortal_v4_eval_history", [])
+    if isinstance(hist, list):
+        hist.append(
+            {
+                "gen": gen,
+                "mean_rank": _as_float(rec.get("mean_rank")),
+                "d_star": _as_float(rec.get("stable_rank_phoenix")),
+                "pt7": _as_float(rec.get("delta_pt_7d")),
+                "pt10": _as_float(rec.get("delta_pt_10d")),
+                "p1": _as_float(rec.get("p1")),
+                "p4": _as_float(rec.get("p4")),
+                "agari": _as_float(rec.get("agari_rate")),
+                "houjuu": _as_float(rec.get("houjuu_rate")),
+                "riichi": _as_float(rec.get("riichi_rate")),
+                "fuuro": _as_float(rec.get("fuuro_rate")),
+            }
+        )
+        rows = [
+            [
+                "Gen",
+                "Mean Rank",
+                "D* (Dan)",
+                "7d Pt",
+                "10d Pt",
+                "1st %",
+                "4th %",
+                "Agari %",
+                "Houjuu %",
+                "Riichi %",
+                "Fuuro %",
+            ]
+        ]
+        for h in hist[-40:]:
+            rows.append(
+                [
+                    str(h["gen"]),
+                    f"{h['mean_rank']:.4f}" if h["mean_rank"] is not None else "n/a",
+                    f"{h['d_star']:.3f}" if h["d_star"] is not None else "n/a",
+                    f"{h['pt7']:+.2f}" if h["pt7"] is not None else "n/a",
+                    f"{h['pt10']:+.2f}" if h["pt10"] is not None else "n/a",
+                    f"{100.0 * h['p1']:.2f}" if h["p1"] is not None else "n/a",
+                    f"{100.0 * h['p4']:.2f}" if h["p4"] is not None else "n/a",
+                    f"{100.0 * h['agari']:.2f}" if h["agari"] is not None else "n/a",
+                    f"{100.0 * h['houjuu']:.2f}" if h["houjuu"] is not None else "n/a",
+                    f"{100.0 * h['riichi']:.2f}" if h["riichi"] is not None else "n/a",
+                    f"{100.0 * h['fuuro']:.2f}" if h["fuuro"] is not None else "n/a",
+                ]
+            )
+        logger.report_table(
+            title=f"{tag}/Scoreboard",
+            series="vs_3x_mortal_v4_best",
+            iteration=gen,
+            table_plot=rows,
+        )
+    return True
+
+
 def _poll_system_metrics(
     task: Any, iteration: int, elapsed_s: float, *, include_local_gpu: bool = True
 ) -> None:
@@ -2571,6 +2678,8 @@ def _consume_log(
                 dirty |= _report_g4_gpu_stats_event(task, rec, state)
             elif ev == "checkpoint_synced":
                 dirty |= _report_checkpoint_synced_event(task, rec, state)
+            elif ev == "mortal_v4_eval":
+                dirty |= _report_mortal_v4_eval_event(task, rec, state)
             elif ev == "ppo_gen" or (ev is None and "generation" in rec and "decisions" in rec):
                 dirty |= _report_ppo_gen_event(task, rec, state)
             elif isinstance(ev, str) and ev:
