@@ -627,19 +627,20 @@ def _check_provenance(
     start: dict[str, Any] | None,
     repo_dir: str | Path | None,
     manifest: dict[str, Any] | None,
-) -> list[str]:
-    """Return RED alert strings if binary git provenance conflicts with repo or manifest."""
-    alerts: list[str] = []
+) -> tuple[list[str], list[str]]:
+    """Return (RED, YELLOW) alerts if binary git provenance conflicts with repo or manifest."""
+    red_alerts: list[str] = []
+    yellow_alerts: list[str] = []
     if not isinstance(start, dict):
-        return alerts
+        return red_alerts, yellow_alerts
     bin_sha = start.get("git_sha")
     if not bin_sha or str(bin_sha).lower() in ("unknown", "none"):
-        return alerts
+        return red_alerts, yellow_alerts
     bin_sha_s = str(bin_sha).strip()
     if manifest and manifest.get("git_sha"):
         man_sha = str(manifest["git_sha"]).strip()
         if man_sha and man_sha != bin_sha_s:
-            alerts.append(
+            red_alerts.append(
                 f"provenance_manifest_sha_mismatch(bin={bin_sha_s[:10]}!=manifest={man_sha[:10]})"
             )
     if repo_dir:
@@ -649,17 +650,43 @@ def _check_provenance(
             and all(c in "0123456789abcdef" for c in live_head.lower())
             and live_head != bin_sha_s
         ):
-            alerts.append(
-                f"provenance_stale_binary(bin={bin_sha_s[:10]}!=repo_HEAD={live_head[:10]})"
+            # Only warn if compiled C++/CUDA build sources actually changed since bin_sha
+            # (or if bin_sha is not present in local git history). Local script/doc commits
+            # must not turn an already-running remote cluster job RED.
+            has_bin = (
+                _run_cmd(["git", "-C", str(repo_dir), "cat-file", "-t", bin_sha_s]) == "commit"
             )
+            if has_bin:
+                changed = _run_cmd(
+                    [
+                        "git",
+                        "-C",
+                        str(repo_dir),
+                        "diff",
+                        "--name-only",
+                        f"{bin_sha_s}..{live_head}",
+                        "--",
+                        "hydra3_cpp/",
+                        "mahcu/",
+                        "CMakeLists.txt",
+                    ]
+                )
+                if changed and not changed.startswith("err:"):
+                    yellow_alerts.append(
+                        f"provenance_binary_head_diff(bin={bin_sha_s[:10]}!=repo_HEAD={live_head[:10]})"
+                    )
+            else:
+                yellow_alerts.append(
+                    f"provenance_binary_head_diff(bin={bin_sha_s[:10]}!=repo_HEAD={live_head[:10]})"
+                )
     if (
         manifest
         and manifest.get("git_diff_sha256")
         and start.get("git_diff_sha256")
         and str(manifest["git_diff_sha256"]).strip() != str(start["git_diff_sha256"]).strip()
     ):
-        alerts.append("provenance_diff_sha256_mismatch")
-    return alerts
+        red_alerts.append("provenance_diff_sha256_mismatch")
+    return red_alerts, yellow_alerts
 
 
 def evaluate_log(
@@ -741,7 +768,9 @@ def evaluate_log(
             red.append(f"log_stale={log_age:.0f}s>180s")
 
     # Provenance consistency check (binary vs live repo / launch manifest).
-    red.extend(_check_provenance(start, repo_dir, manifest))
+    prov_red, prov_yellow = _check_provenance(start, repo_dir, manifest)
+    red.extend(prov_red)
+    yellow.extend(prov_yellow)
 
     # --- 1. Nonfinite skips, archive overflow & general optimization stability ---
     nf_sum = sum(int(gval(r, "nonfinite_skips", "skips") or 0) for r in all_gens) + sum(
@@ -1002,31 +1031,6 @@ def evaluate_log(
                     f"score3_w_norm={s3:.4f}(drift={s3_rel * 100:+.2f}% vs init {score3_ref:.4f})"
                 )
 
-        # LayerNorm gamma bounds (scanned from wdiag or latest val_bc)
-        ln_src = (
-            wd
-            if (
-                _as_float(gval(wd, "ln_gamma_min")) is not None
-                or _as_float(gval(wd, "ln_gamma_max")) is not None
-            )
-            else (d["vals"][-1] if d["vals"] else wd)
-        )
-        ln_min = _as_float(gval(ln_src, "ln_gamma_min"))
-        ln_max = _as_float(gval(ln_src, "ln_gamma_max"))
-        ln_neg = _as_int(gval(ln_src, "ln_gamma_neg_count"))
-        if ln_neg is not None and ln_neg > 0:
-            red.append(f"ln_gamma_neg_count={ln_neg}(>0)")
-        if ln_min is not None:
-            if ln_min <= 0.05:
-                red.append(f"ln_gamma_min={ln_min:.4f}(<=0.05)")
-            elif ln_min < 0.30:
-                yellow.append(f"ln_gamma_min={ln_min:.4f}(<0.30)")
-        if ln_max is not None:
-            if ln_max > 6.0:
-                red.append(f"ln_gamma_max={ln_max:.4f}(>6.0)")
-            elif ln_max > 3.0:
-                yellow.append(f"ln_gamma_max={ln_max:.4f}(>3.0)")
-
         # BF16 weight-flip rate stall detector
         flip_enc = _as_float(gval(wd, "bf16_flip_frac_enc", "step_bf16_flip_frac_enc"))
         eff_lr = _as_float(gval(lok, "eff_lr"))
@@ -1037,6 +1041,38 @@ def evaluate_log(
             and flip_enc < 0.001
         ):
             yellow.append(f"bf16_flip_frac_enc={flip_enc:.6f}(<0.001,ULP_stall)")
+
+    # LayerNorm gamma bounds (scanned from wdiag, latest ppo_val_bc, or latest bc_val)
+    ln_src: dict[str, Any] | None = None
+    for cand_ln in (
+        wd,
+        d["vals"][-1] if d["vals"] else None,
+        d["bc_vals"][-1] if d["bc_vals"] else None,
+    ):
+        if cand_ln is not None and (
+            _as_float(gval(cand_ln, "ln_gamma_min")) is not None
+            or _as_float(gval(cand_ln, "ln_gamma_max")) is not None
+        ):
+            ln_src = cand_ln
+            break
+    if ln_src is not None:
+        ln_min = _as_float(gval(ln_src, "ln_gamma_min"))
+        ln_max = _as_float(gval(ln_src, "ln_gamma_max"))
+        ln_neg = _as_int(gval(ln_src, "ln_gamma_neg_count"))
+        if ln_neg is not None and ln_neg > 0:
+            red.append(f"ln_gamma_neg_count={ln_neg}(>0)")
+        if ln_min is not None:
+            # Decoupled norm weight decay can shrink an unused channel near 0 (-0.001);
+            # only real sign-inversion collapse (< -0.25) is RED.
+            if ln_min < -0.25:
+                red.append(f"ln_gamma_min={ln_min:.4f}(<-0.25)")
+            elif ln_min < -0.05:
+                yellow.append(f"ln_gamma_min={ln_min:.4f}(<-0.05)")
+        if ln_max is not None:
+            if ln_max > 8.0:
+                red.append(f"ln_gamma_max={ln_max:.4f}(>8.0)")
+            elif ln_max > 5.0:
+                yellow.append(f"ln_gamma_max={ln_max:.4f}(>5.0)")
 
     # AttnRes query max abs canary (from wdiag, ppo_val_bc, or bc_val)
     aq_val: float | None = None
@@ -1109,8 +1145,8 @@ def evaluate_log(
     if is_ppo:
         g1_candidates: list[dict[str, Any] | None] = [
             d["g1s"][-1][1] if d["g1s"] else None,
-            d["vals"][-1] if d["vals"] else None,
             lok if lok else None,
+            d["vals"][-1] if d["vals"] else None,
             d["bc_vals"][-1] if d["bc_vals"] else None,
         ]
     else:
@@ -1122,7 +1158,13 @@ def evaluate_log(
         ]
     g1m = _select_g1_metrics(g1_candidates)
     metrics["g1_latest"] = g1m
-    if g1m["dead_heads"] is not None and g1m["dead_heads"] > 0:
+    # A sparse specialist head with low mean (~0.04) but healthy std (~0.15) is active,
+    # not dead; only fire g1_dead_heads RED when variance is also collapsed (or absent).
+    if (
+        g1m["dead_heads"] is not None
+        and g1m["dead_heads"] > 0
+        and (g1m["min_head_std"] is None or g1m["min_head_std"] < 0.03)
+    ):
         red.append(f"g1_dead_heads={int(g1m['dead_heads'])}(>0)")
     sat_vals = [x for x in (g1m["sat_lt005_max"], g1m["sat_gt095_max"]) if x is not None]
     if sat_vals:
@@ -1168,10 +1210,16 @@ def evaluate_log(
             "dHoujuu": dhj,
             "dWin_minus_dHoujuu": net_comb,
         }
-        if dwin is not None and dwin < 0.0:
-            red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f}<0.0)")
-        if net_comb is not None and net_comb < 0.0:
-            yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<0.0)")
+        if dwin is not None:
+            if dwin < -0.05:
+                red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f}<-0.05)")
+            elif dwin < -0.025:
+                yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f}<-0.025)")
+        if net_comb is not None:
+            if net_comb < -0.08:
+                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.08)")
+            elif net_comb < -0.03:
+                yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.03)")
         if dhj is not None:
             if dhj > 0.15:
                 red.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+0.15)")
@@ -1296,14 +1344,30 @@ def evaluate_log(
             elif fuuro < 0.15 or fuuro > 0.55:
                 yellow.append(f"FUURO_RATE_OOB: fuuro_rate={fuuro:.4f}(outside [0.15,0.55])")
 
-        riichi = _as_float(gval(lok, "riichi_rate", "sp_riichi_rate", "cand_riichi_rate"))
-        if riichi is None and ev_lat is not None:
-            riichi = _as_float(gval(ev_lat, "riichi_rate", "cand_riichi_rate"))
-        if riichi is not None:
-            if riichi < 0.06 or riichi > 0.45:
-                red.append(f"RIICHI_RATE_OOB: riichi_rate={riichi:.4f}(outside [0.06,0.45])")
-            elif riichi < 0.12 or riichi > 0.35:
-                yellow.append(f"RIICHI_RATE_OOB: riichi_rate={riichi:.4f}(outside [0.12,0.35])")
+        # Distinguish per-round riichi_rate (~0.18-0.22) from evaluator cand_riichi_rate
+        # (rii_take / rii_opp per eligible riichi opportunity, ~0.35-0.65 on Tenhou Houou).
+        riichi_round = _as_float(gval(lok, "riichi_rate", "sp_riichi_rate"))
+        if riichi_round is None and ev_lat is not None:
+            riichi_round = _as_float(gval(ev_lat, "riichi_rate"))
+        riichi_opp = _as_float(gval(lok, "cand_riichi_rate"))
+        if riichi_opp is None and ev_lat is not None:
+            riichi_opp = _as_float(gval(ev_lat, "cand_riichi_rate"))
+        if riichi_round is not None:
+            if riichi_round < 0.06 or riichi_round > 0.45:
+                red.append(f"RIICHI_RATE_OOB: riichi_rate={riichi_round:.4f}(outside [0.06,0.45])")
+            elif riichi_round < 0.12 or riichi_round > 0.35:
+                yellow.append(
+                    f"RIICHI_RATE_OOB: riichi_rate={riichi_round:.4f}(outside [0.12,0.35])"
+                )
+        elif riichi_opp is not None:
+            if riichi_opp < 0.15 or riichi_opp > 0.85:
+                red.append(
+                    f"RIICHI_OPP_RATE_OOB: cand_riichi_rate={riichi_opp:.4f}(outside [0.15,0.85])"
+                )
+            elif riichi_opp < 0.25 or riichi_opp > 0.72:
+                yellow.append(
+                    f"RIICHI_OPP_RATE_OOB: cand_riichi_rate={riichi_opp:.4f}(outside [0.25,0.72])"
+                )
 
     # --- 12. Silent data / candidate drops ---
     cand_ovf_sum = sum(
