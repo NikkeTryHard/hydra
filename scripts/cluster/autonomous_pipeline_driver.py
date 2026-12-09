@@ -62,16 +62,23 @@ def _atomic_copy(src: Path, dst: Path) -> None:
 def _link_or_copy(src: Path, dst: Path) -> None:
     """Instant zero-copy hardlink for immutable snapshots with cross-FS atomic copy fallback."""
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        try:
+            if os.path.samefile(src, dst):
+                return
+        except OSError:
+            pass
     tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
     try:
-        if tmp.exists():
-            tmp.unlink()
+        tmp.unlink(missing_ok=True)
         os.link(src, tmp)
         os.replace(tmp, dst)
         return
     except OSError:
-        if tmp.exists():
-            tmp.unlink()
+        pass
+    finally:
+        # POSIX rename(2) is a no-op if tmp and dst already refer to the same inode.
+        tmp.unlink(missing_ok=True)
     _atomic_copy(src, dst)
 
 
@@ -80,7 +87,7 @@ def seed_league_dir_fast(src_dir: Path, dst_dir: Path) -> None:
     snapshots while making independent copies of mutable metadata (*.json)."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     for entry in sorted(src_dir.iterdir()):
-        if not entry.is_file():
+        if not entry.is_file() or entry.name == ".seeded":
             continue
         target = dst_dir / entry.name
         if target.exists():
@@ -89,6 +96,7 @@ def seed_league_dir_fast(src_dir: Path, dst_dir: Path) -> None:
             _link_or_copy(entry, target)
         else:
             _atomic_copy(entry, target)
+    (dst_dir / ".seeded").write_text("ok\n", encoding="utf-8")
 
 
 def sha256_file(path: Path) -> str:
@@ -1055,25 +1063,36 @@ class AutonomousPipelineDriver:
             has_soup = proc.returncode == 0 and soup_p.exists()
 
         blocks = int(cfg.get("eval_blocks_final", 1024))
+        ev_prec = cfg.get("eval_precision")
         # Use a single paired seed (92001) across all anchor evals for zero deal-variance,
         # and decide promotion via direct head-to-head so weak-anchor non-transitivity
         # (ADR-030) cannot select an earlier looser checkpoint over a stronger late model.
-        ev_best = self._run_eval_v71(local_bin, cand_best, anchor, blocks, 92001)
+        ev_best = self._run_eval_v71(
+            local_bin, cand_best, anchor, blocks, 92001, eval_precision=ev_prec
+        )
         winner = cand_best
         eval_report: dict[str, Any] = {"stage2_best_vs_anchor": ev_best}
 
         if stage2_final.exists() and stage2_final != cand_best:
-            ev_fin = self._run_eval_v71(local_bin, stage2_final, anchor, blocks, 92001)
+            ev_fin = self._run_eval_v71(
+                local_bin, stage2_final, anchor, blocks, 92001, eval_precision=ev_prec
+            )
             eval_report["stage2_final_vs_anchor"] = ev_fin
-            ev_h2h_fin = self._run_eval_v71(local_bin, stage2_final, cand_best, blocks, 92101)
+            ev_h2h_fin = self._run_eval_v71(
+                local_bin, stage2_final, cand_best, blocks, 92101, eval_precision=ev_prec
+            )
             eval_report["stage2_final_vs_best_h2h"] = ev_h2h_fin
             if h2h_promotes(ev_h2h_fin, min_edge=0.0):
                 winner = stage2_final
 
         if has_soup:
-            ev_soup = self._run_eval_v71(local_bin, soup_p, anchor, blocks, 92001)
+            ev_soup = self._run_eval_v71(
+                local_bin, soup_p, anchor, blocks, 92001, eval_precision=ev_prec
+            )
             eval_report["stage2_swa3_vs_anchor"] = ev_soup
-            ev_h2h_soup = self._run_eval_v71(local_bin, soup_p, winner, blocks, 92102)
+            ev_h2h_soup = self._run_eval_v71(
+                local_bin, soup_p, winner, blocks, 92102, eval_precision=ev_prec
+            )
             eval_report["stage2_swa3_vs_winner_h2h"] = ev_h2h_soup
             if h2h_promotes(ev_h2h_soup, min_edge=0.25):
                 winner = soup_p
@@ -1105,7 +1124,7 @@ class AutonomousPipelineDriver:
         ckpt_dir = run_dir / "ckpts"
         league_dir = run_dir / "league"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        if not league_dir.exists() and (s2_dir / "league").exists() and not self.dry_run:
+        if not (league_dir / ".seeded").exists() and (s2_dir / "league").exists() and not self.dry_run:
             seed_league_dir_fast(s2_dir / "league", league_dir)
         latest = ckpt_dir / "latest.safetensors"
         best = ckpt_dir / "best.safetensors"
@@ -1252,7 +1271,12 @@ class AutonomousPipelineDriver:
                 "--telemetry",
             ]
             p5a_lr = cfg.get("lr", "8.0e-6")
-            p5a_min_lr = cfg.get("min_lr", s2_cfg.get("min_lr", "2.0e-6"))
+            # Non-SWA resumes enter cosine_decay_scalar at prog ~0.88..0.95; keep an active
+            # fine-tuning floor (4.0e-6) unless explicitly overridden in plan.
+            p5a_min_lr = cfg.get(
+                "min_lr",
+                "4.0e-6" if base_has_opt else s2_cfg.get("min_lr", "2.0e-6"),
+            )
             p5a_kl_bc = cfg.get("kl_bc", s2_cfg.get("kl_bc"))
             if p5a_lr is not None:
                 cmd.extend(["--lr", str(p5a_lr)])
@@ -1280,7 +1304,12 @@ class AutonomousPipelineDriver:
 
         cand = best if best.exists() else latest
         ev_base = self._run_eval_v71(
-            local_bin, cand, base_ckpt, int(cfg.get("eval_blocks", 1024)), 93001
+            local_bin,
+            cand,
+            base_ckpt,
+            int(cfg.get("eval_blocks", 1024)),
+            93001,
+            eval_precision=cfg.get("eval_precision"),
         )
         _atomic_write_json(self.pipeline_root / "artifacts" / "phase5a_eval.json", ev_base)
         if h2h_promotes(ev_base, min_edge=0.5):
@@ -1307,7 +1336,7 @@ class AutonomousPipelineDriver:
         main_ckpts = main_dir / "ckpts"
         main_league = main_dir / "league"
         main_ckpts.mkdir(parents=True, exist_ok=True)
-        if not main_league.exists() and (s2_dir / "league").exists() and not self.dry_run:
+        if not (main_league / ".seeded").exists() and (s2_dir / "league").exists() and not self.dry_run:
             seed_league_dir_fast(s2_dir / "league", main_league)
 
         champ = Path(self.state["champion_ckpt"])
@@ -1486,7 +1515,10 @@ class AutonomousPipelineDriver:
                 "--telemetry",
             ]
             h_lr = cfg.get("lr", "8.0e-6")
-            h_min_lr = cfg.get("min_lr", s2_cfg.get("min_lr", "2.0e-6"))
+            h_min_lr = cfg.get(
+                "min_lr",
+                "4.0e-6" if in_has_opt else s2_cfg.get("min_lr", "2.0e-6"),
+            )
             h_kl_bc = cfg.get("kl_bc", s2_cfg.get("kl_bc"))
             if h_lr is not None:
                 h_cmd.extend(["--lr", str(h_lr)])
@@ -1524,7 +1556,12 @@ class AutonomousPipelineDriver:
                 raise RuntimeError(f"Phase 5B hardening failed rc={rc}")
             cand = h_best if h_best.exists() else h_latest
             ev = self._run_eval_v71(
-                local_bin, cand, champ, int(cfg.get("eval_blocks_final", 1024)), 94001 + done_cycles
+                local_bin,
+                cand,
+                champ,
+                int(cfg.get("eval_blocks_final", 1024)),
+                94001 + done_cycles,
+                eval_precision=cfg.get("eval_precision"),
             )
             _atomic_write_json(
                 self.pipeline_root / "artifacts" / f"phase5b_c{done_cycles}_eval.json", ev
@@ -1556,12 +1593,14 @@ class AutonomousPipelineDriver:
         seed = int(cfg.get("seed", 59001))
 
         # Direct paired head-to-head: Champion+Oorasu pMCPA vs Champion (pure neural).
+        ev_prec_5c = cfg.get("eval_precision")
         ev_ab = self._run_eval_v71(
             local_bin,
             champ,
             champ,
             blocks,
             seed,
+            eval_precision=ev_prec_5c,
             extra_args=[
                 "--oorasu-pmcpa",
                 "--oorasu-grp",
@@ -1578,6 +1617,7 @@ class AutonomousPipelineDriver:
             anchor,
             blocks,
             seed + 1,
+            eval_precision=ev_prec_5c,
             extra_args=[
                 "--oorasu-pmcpa",
                 "--oorasu-grp",

@@ -14,7 +14,7 @@ if [[ -n "${NCCL_LIB_DIR}" ]]; then
 fi
 
 ROOT="${HYDRA3_CLUSTER_ROOT:?Set HYDRA3_CLUSTER_ROOT to your cluster scratch root}"
-BIN="${ROOT}/repos/hydra3/build/h100/hydra3_cpp/hydra3"
+BIN="${BIN:-${ROOT}/repos/hydra3/build/h100/hydra3_cpp/hydra3}"
 RUN_DIR="${RUN_DIR:-${ROOT}/runs/stage2_rl_v711}"
 CKPT_DIR="${RUN_DIR}/ckpts"
 LEAGUE_DIR="${RUN_DIR}/league"
@@ -70,6 +70,11 @@ PY
     fi
 fi
 PRECISION="${PRECISION:-tf32}"
+EVAL_PRECISION="${EVAL_PRECISION:-fp32}"
+LR="${LR:-}"
+MIN_LR="${MIN_LR:-}"
+KL_BC="${KL_BC:-}"
+export PRECISION EVAL_PRECISION LR MIN_LR KL_BC BIN
 SEED="${SEED:-42}"
 TELEMETRY_SECS="${TELEMETRY_SECS:-15}"
 JOB_ID="${SLURM_JOB_ID:-${SESS_JOBID:-${SESS_4G_JOBID:-manual}}}"
@@ -137,6 +142,11 @@ meta = {
     "grad_accum": int(ga),
     "global_batch": int(ngpus) * int(mb) * int(ga),
     "precision": os.environ.get("PRECISION", "tf32"),
+    "eval_precision": os.environ.get("EVAL_PRECISION", "fp32"),
+    "lr": os.environ.get("LR", ""),
+    "min_lr": os.environ.get("MIN_LR", ""),
+    "kl_bc": os.environ.get("KL_BC", ""),
+    "hydra_bin": os.environ.get("BIN", ""),
     "start_ts": int(start_ts),
     "ddp_backend": os.environ.get("HYDRA3_DDP_BACKEND", ""),
     "dma_add_blocks": os.environ.get("HYDRA3_DMA_ADD_BLOCKS", ""),
@@ -345,6 +355,17 @@ fi
 # 75% 4-cohort PFSP league, Form-B kyoku-truncated doubly-stochastic neural GRP (--grp-refresh-every 0, ADR-025),
 # Dual-Anchor reverse KL, DAPO Clip-Higher [0.20, 0.28] + Dual-Clip 2.0, fixed low 4-cat win-masked entropy (ADR-026),
 # C1 8-layer Privileged Critic (2-stage warmup, 3-gen FIFO replay, 144 steps/gen, Polyak EMA).
+EXTRA_OPT_ARGS=()
+if [[ -n "${LR}" ]]; then
+    EXTRA_OPT_ARGS+=(--lr "${LR}")
+fi
+if [[ -n "${MIN_LR}" ]]; then
+    EXTRA_OPT_ARGS+=(--min-lr "${MIN_LR}")
+fi
+if [[ -n "${KL_BC}" ]]; then
+    EXTRA_OPT_ARGS+=(--kl-bc "${KL_BC}")
+fi
+
 "${BIN}" ppo --v71 "${IN_CKPT}" "${CKPT_DIR}/latest.safetensors" \
     --gpus "${NGPUS}" \
     --anchor-ckpt "${ANCHOR_CKPT}" \
@@ -357,7 +378,8 @@ fi
     --val-bc-manifest "${WORK}/manifest_val2026.tsv" \
     --val-bc-every 25 \
     --precision "${PRECISION}" \
-    --eval-precision fp32 \
+    --eval-precision "${EVAL_PRECISION}" \
+    "${EXTRA_OPT_ARGS[@]}" \
     --optimizer cautious_adamw \
     --games "${GAMES}" \
     --generations "${GENS}" \

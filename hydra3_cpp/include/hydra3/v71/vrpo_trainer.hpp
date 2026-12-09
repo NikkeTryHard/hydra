@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/phase5.hpp"
@@ -42,7 +43,7 @@ public:
         std::uint64_t init_seed,
         cudaStream_t stream = nullptr
     );
-    ~V71VrpoQHeadTrainer() noexcept;
+    ~V71VrpoQHeadTrainer() noexcept = default;
     V71VrpoQHeadTrainer(const V71VrpoQHeadTrainer&) = delete;
     V71VrpoQHeadTrainer& operator=(const V71VrpoQHeadTrainer&) = delete;
     V71VrpoQHeadTrainer(V71VrpoQHeadTrainer&&) = delete;
@@ -150,12 +151,20 @@ private:
     float* d_vrpo_aw_ = nullptr;  // [cap_dec]
     static constexpr std::size_t kHistChunk = 64U;
 
+    struct PinnedHostDeleter {
+        void operator()(void* ptr) const noexcept {
+            if (ptr != nullptr) {
+                (void)cudaFreeHost(ptr);
+            }
+        }
+    };
+
     float* d_diag_ = nullptr;  // [4]
     float* d_loss_ = nullptr;  // [kHistChunk]
     float* d_gn_sq_ = nullptr;  // [kHistChunk]
     std::uint32_t* d_nf_ = nullptr;  // [kHistChunk]
-    float* h_diag_pin_ = nullptr;  // pinned [4 + 2 * kHistChunk]
-    std::uint32_t* h_nf_pin_ = nullptr;  // pinned [kHistChunk]
+    std::unique_ptr<float, PinnedHostDeleter> h_diag_pin_;  // pinned [4 + 2 * kHistChunk]
+    std::unique_ptr<std::uint32_t, PinnedHostDeleter> h_nf_pin_;  // pinned [kHistChunk]
 
     [[nodiscard]] kernels::V71VrpoQHeadViews make_views(
         const float* base_p,

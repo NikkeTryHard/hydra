@@ -68,24 +68,22 @@ V71VrpoQHeadTrainer::V71VrpoQHeadTrainer(
     const sz o_nf = p.reserve<std::uint32_t>(kHistChunk, 64U);
     arena_.allocate(p.total_bytes(256U));
     arena_.zero_async(stream);
+    float* raw_diag_pin = nullptr;
     cuda_check(
         cudaHostAlloc(
-            &h_diag_pin_,
+            &raw_diag_pin,
             (static_cast<sz>(kVrpoDiagCount) + 2U * kHistChunk) * sizeof(float),
             cudaHostAllocDefault
         ),
         "v71 vrpo pinned diag alloc"
     );
-    try {
-        cuda_check(
-            cudaHostAlloc(&h_nf_pin_, kHistChunk * sizeof(std::uint32_t), cudaHostAllocDefault),
-            "v71 vrpo pinned nf alloc"
-        );
-    } catch (...) {
-        (void)cudaFreeHost(h_diag_pin_);
-        h_diag_pin_ = nullptr;
-        throw;
-    }
+    h_diag_pin_.reset(raw_diag_pin);
+    std::uint32_t* raw_nf_pin = nullptr;
+    cuda_check(
+        cudaHostAlloc(&raw_nf_pin, kHistChunk * sizeof(std::uint32_t), cudaHostAllocDefault),
+        "v71 vrpo pinned nf alloc"
+    );
+    h_nf_pin_.reset(raw_nf_pin);
 
     d_param_ = arena_.at<float>(o_p);
     d_ema_ = arena_.at<float>(o_e);
@@ -125,17 +123,6 @@ V71VrpoQHeadTrainer::V71VrpoQHeadTrainer(
     cp_vrpo(d_wd_mask_, h_wd.data(), total_numel_, kH2D, stream);
     cp_vrpo(d_lr_grp_, h_lg.data(), total_numel_, kH2D, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 vrpo init sync");
-}
-
-V71VrpoQHeadTrainer::~V71VrpoQHeadTrainer() noexcept {
-    if (h_diag_pin_ != nullptr) {
-        (void)cudaFreeHost(h_diag_pin_);
-        h_diag_pin_ = nullptr;
-    }
-    if (h_nf_pin_ != nullptr) {
-        (void)cudaFreeHost(h_nf_pin_);
-        h_nf_pin_ = nullptr;
-    }
 }
 
 kernels::V71VrpoQHeadViews V71VrpoQHeadTrainer::make_views(
@@ -250,15 +237,15 @@ void V71VrpoQHeadTrainer::compute_adv_and_blend(
         );
     }
 
-    cp_vrpo(h_diag_pin_, d_diag_, static_cast<sz>(kVrpoDiagCount) * sizeof(float), kD2H, stream);
+    float* const h_diag = h_diag_pin_.get();
+    cp_vrpo(h_diag, d_diag_, static_cast<sz>(kVrpoDiagCount) * sizeof(float), kD2H, stream);
     cuda_check(cudaStreamSynchronize(stream), "v71 vrpo adv diag sync");
-    const auto cnt = double{h_diag_pin_[kVrpoDiagCountIdx]};
+    const auto cnt = double{h_diag[kVrpoDiagCountIdx]};
     if (cnt > 0.0) {
-        const double mean = double{h_diag_pin_[kVrpoDiagSumAdv]} / cnt;
-        const double var =
-            std::max(0.0, double{h_diag_pin_[kVrpoDiagSumAdvSq]} / cnt - mean * mean);
+        const double mean = double{h_diag[kVrpoDiagSumAdv]} / cnt;
+        const double var = std::max(0.0, double{h_diag[kVrpoDiagSumAdvSq]} / cnt - mean * mean);
         diag_out.adv_std = std::sqrt(var);
-        diag_out.q_adv_mean = double{h_diag_pin_[kVrpoDiagSumQAdv]} / cnt;
+        diag_out.q_adv_mean = double{h_diag[kVrpoDiagSumQAdv]} / cnt;
     }
 }
 
@@ -283,10 +270,12 @@ void V71VrpoQHeadTrainer::train_gen(
     const int span = std::max(1, nd - eff_slice + 1);
 
     double loss_sum = 0.0;
+    std::uint64_t loss_cnt = 0U;
     double gn_sum = 0.0;
     std::uint64_t done_steps = 0U;
-    float* const h_loss_buf = h_diag_pin_ + static_cast<sz>(kVrpoDiagCount);
+    float* const h_loss_buf = h_diag_pin_.get() + static_cast<sz>(kVrpoDiagCount);
     float* const h_gnsq_buf = h_loss_buf + kHistChunk;
+    std::uint32_t* const h_nf_buf = h_nf_pin_.get();
 
     // Enqueue VRPO steps in chunks of up to kHistChunk (64) with ZERO mid-chunk host syncs:
     // after DDP gradient allreduce, d_grad_ (and thus d_gn_sq_/d_nf_) is identical across ranks,
@@ -377,19 +366,24 @@ void V71VrpoQHeadTrainer::train_gen(
         const auto cn = static_cast<sz>(chunk_n);
         cp_vrpo(h_loss_buf, d_loss_, cn * sizeof(float), kD2H, stream);
         cp_vrpo(h_gnsq_buf, d_gn_sq_, cn * sizeof(float), kD2H, stream);
-        cp_vrpo(h_nf_pin_, d_nf_, cn * sizeof(std::uint32_t), kD2H, stream);
+        cp_vrpo(h_nf_buf, d_nf_, cn * sizeof(std::uint32_t), kD2H, stream);
         cuda_check(cudaStreamSynchronize(stream), "v71 vrpo chunk sync");
 
+        // Gate opt_step_ strictly on the post-allreduce GPU gradient guard (d_nf_/d_gn_sq_),
+        // never on rank-local d_loss_, so DDP ranks stay bit-locked on opt_step_.
         std::uint32_t chunk_done = 0U;
         for (int loc = 0; loc < chunk_n; ++loc) {
             const auto lu = static_cast<sz>(loc);
             const float hl = h_loss_buf[lu];
             const float hg = h_gnsq_buf[lu];
-            const bool nf = (h_nf_pin_[lu] != 0U) || !std::isfinite(hg) || !std::isfinite(hl);
-            if (nf) {
+            const bool grad_nf = (h_nf_buf[lu] != 0U) || !std::isfinite(hg);
+            if (grad_nf) {
                 continue;
             }
-            loss_sum += double{hl} * static_cast<double>(world);
+            if (std::isfinite(hl)) {
+                loss_sum += double{hl} * static_cast<double>(world);
+                ++loss_cnt;
+            }
             gn_sum += std::sqrt(std::max(0.0, double{hg}));
             ++chunk_done;
         }
@@ -397,8 +391,10 @@ void V71VrpoQHeadTrainer::train_gen(
         done_steps += static_cast<std::uint64_t>(chunk_done);
     }
     diag_out.q_steps = done_steps;
+    if (loss_cnt > 0U) {
+        diag_out.q_loss = loss_sum / static_cast<double>(loss_cnt);
+    }
     if (done_steps > 0U) {
-        diag_out.q_loss = loss_sum / static_cast<double>(done_steps);
         diag_out.q_grad_norm = gn_sum / static_cast<double>(done_steps);
     }
 }

@@ -202,6 +202,45 @@ class AutonomousPipelineTests(unittest.TestCase):
             self.assertNotEqual(stats.stat().st_ino, dst_stats.stat().st_ino)
             dst_stats.write_text('{"a": 2}\n', encoding="utf-8")
             self.assertEqual(stats.read_text(encoding="utf-8"), '{"a": 1}\n')
+            self.assertTrue((dst / ".seeded").exists())
+
+    def test_link_or_copy_same_inode_rerun_leaves_no_tmp_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src.safetensors"
+            dst = root / "dst.safetensors"
+            _write_fake_safetensors(src, 10)
+            for mod in (apd, p5b):
+                mod._link_or_copy(src, dst)
+                mod._link_or_copy(src, dst)
+                self.assertEqual(src.stat().st_ino, dst.stat().st_ino)
+                tmps = list(root.glob("*.tmp"))
+                self.assertEqual(tmps, [])
+
+    def test_per_stage_eval_precision_propagates_to_run_eval(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["eval_precision"] = "fp32"
+            plan["stage2"]["eval_precision"] = "tf32"
+            plan["phase5c"]["eval_precision"] = "bf16_sr"
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+            seen_precs: list[str | None] = []
+            drv = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "400001", dry_run=True)
+
+            def _fake_eval(*args, **kwargs):
+                seen_precs.append(kwargs.get("eval_precision"))
+                return {"delta_pt_10d": -9.0, "mean_rank": 2.45}
+
+            drv._run_eval_v71 = _fake_eval  # type: ignore[method-assign]
+            drv.state["champion_ckpt"] = str(root / "dummy.safetensors")
+            drv._run_phase5c_oorasu_ab(fake_bin)
+            self.assertEqual(seen_precs, ["bf16_sr", "bf16_sr"])
 
 
 if __name__ == "__main__":
