@@ -153,6 +153,17 @@ class AutonomousPipelineTests(unittest.TestCase):
             self.assertEqual(st["stage"], "completed")
             self.assertTrue((pr / "FINAL_CHAMPION_REPORT.json").exists())
 
+    def test_h2h_pt10_neutral_baseline_promotion(self) -> None:
+        # 50/50 equal strength has delta_pt_10d = -11.25 (NOT 0.0).
+        self.assertAlmostEqual(apd.h2h_pt10_edge({"delta_pt_10d": -11.25}), 0.0, places=6)
+        self.assertFalse(apd.h2h_promotes({"delta_pt_10d": -11.25, "mean_rank": 2.50}))
+        # Genuine +2.0 pt gain over equal-strength champion must promote!
+        self.assertTrue(apd.h2h_promotes({"delta_pt_10d": -9.25, "mean_rank": 2.475}))
+        # Rank regression (>2.505) must not promote even on noisy pt10d.
+        self.assertFalse(apd.h2h_promotes({"delta_pt_10d": -10.50, "mean_rank": 2.52}))
+        # Regression below -11.25 must be rejected.
+        self.assertFalse(apd.h2h_promotes({"delta_pt_10d": -12.50, "mean_rank": 2.515}))
+
 
 if __name__ == "__main__":
     unittest.main()

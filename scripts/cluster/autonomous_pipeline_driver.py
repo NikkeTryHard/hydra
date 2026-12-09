@@ -219,6 +219,19 @@ def wait_for_legacy_safe_boundary(
     return False
 
 
+H2H_PT10_NEUTRAL = -11.25  # Exact 50/50 Tenhou 10d baseline: (90 + 45 + 0 - 180) / 4
+
+
+def h2h_pt10_edge(ev: dict[str, Any]) -> float:
+    """Head-to-head Tenhou 10d point gain above the 50/50 equal-strength baseline (-11.25)."""
+    return float(ev.get("delta_pt_10d", -999.0)) - H2H_PT10_NEUTRAL
+
+
+def h2h_promotes(ev: dict[str, Any], min_edge: float = 0.5, max_rank: float = 2.505) -> bool:
+    """True when candidate beats reference in direct H2H by >= min_edge 10d-pt without rank loss."""
+    return h2h_pt10_edge(ev) > min_edge and float(ev.get("mean_rank", 9.9)) <= max_rank
+
+
 class ActiveJobLock:
     """Distributed Slurm-aware lock with graceful handoff support."""
 
@@ -941,6 +954,8 @@ class AutonomousPipelineDriver:
             str(cfg["seed"]),
             "--telemetry",
         ]
+        if cfg.get("kl_bc") is not None:
+            cmd.extend(["--kl-bc", str(cfg["kl_bc"])])
         if not latest.exists():
             cmd.extend(["--reset-opt", "--eval-at-start"])
 
@@ -1002,24 +1017,28 @@ class AutonomousPipelineDriver:
             has_soup = proc.returncode == 0 and soup_p.exists()
 
         blocks = int(cfg.get("eval_blocks_final", 1024))
+        # Use a single paired seed (92001) across all anchor evals for zero deal-variance,
+        # and decide promotion via direct head-to-head so weak-anchor non-transitivity
+        # (ADR-030) cannot select an earlier looser checkpoint over a stronger late model.
         ev_best = self._run_eval_v71(local_bin, cand_best, anchor, blocks, 92001)
         winner = cand_best
-        winner_pt = float(ev_best.get("delta_pt_10d", -999.0))
         eval_report: dict[str, Any] = {"stage2_best_vs_anchor": ev_best}
 
         if stage2_final.exists() and stage2_final != cand_best:
-            ev_fin = self._run_eval_v71(local_bin, stage2_final, anchor, blocks, 92002)
+            ev_fin = self._run_eval_v71(local_bin, stage2_final, anchor, blocks, 92001)
             eval_report["stage2_final_vs_anchor"] = ev_fin
-            if float(ev_fin.get("delta_pt_10d", -999.0)) > winner_pt:
+            ev_h2h_fin = self._run_eval_v71(local_bin, stage2_final, cand_best, blocks, 92101)
+            eval_report["stage2_final_vs_best_h2h"] = ev_h2h_fin
+            if h2h_promotes(ev_h2h_fin, min_edge=0.0):
                 winner = stage2_final
-                winner_pt = float(ev_fin["delta_pt_10d"])
 
         if has_soup:
-            ev_soup = self._run_eval_v71(local_bin, soup_p, anchor, blocks, 92003)
+            ev_soup = self._run_eval_v71(local_bin, soup_p, anchor, blocks, 92001)
             eval_report["stage2_swa3_vs_anchor"] = ev_soup
-            if float(ev_soup.get("delta_pt_10d", -999.0)) > winner_pt + 0.5:
+            ev_h2h_soup = self._run_eval_v71(local_bin, soup_p, winner, blocks, 92102)
+            eval_report["stage2_swa3_vs_winner_h2h"] = ev_h2h_soup
+            if h2h_promotes(ev_h2h_soup, min_edge=0.25):
                 winner = soup_p
-                winner_pt = float(ev_soup["delta_pt_10d"])
 
         base_copy = art_dir / "phase5_base.safetensors"
         if not self.dry_run and winner.exists():
@@ -1217,7 +1236,7 @@ class AutonomousPipelineDriver:
             local_bin, cand, base_ckpt, int(cfg.get("eval_blocks", 1024)), 93001
         )
         _atomic_write_json(self.pipeline_root / "artifacts" / "phase5a_eval.json", ev_base)
-        if float(ev_base.get("delta_pt_10d", -999.0)) > 0.0:
+        if h2h_promotes(ev_base, min_edge=0.5):
             self.state["phase5a_best_ckpt"] = str(cand)
             self.state["champion_ckpt"] = str(cand)
         else:
@@ -1446,7 +1465,7 @@ class AutonomousPipelineDriver:
             _atomic_write_json(
                 self.pipeline_root / "artifacts" / f"phase5b_c{done_cycles}_eval.json", ev
             )
-            if float(ev.get("delta_pt_10d", -999.0)) > 0.0:
+            if h2h_promotes(ev, min_edge=0.5):
                 champ = cand
                 self.state["phase5b_best_ckpt"] = str(cand)
                 self.state["champion_ckpt"] = str(cand)
