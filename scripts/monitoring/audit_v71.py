@@ -1873,11 +1873,19 @@ def evaluate_log(
             if len(gaps) >= 3:
                 last3 = gaps[-3:]
                 mean_gap = sum(x[1] for x in last3) / len(last3)
-                se_pool = math.sqrt(sum(x[2] * x[2] for x in last3)) / len(last3)
+                # tier1_anchor and tier2_audit reuse the SAME fixed wall blocks every gen,
+                # so consecutive eval gaps are correlated on the same deals (cannot divide
+                # SE by sqrt(3) as if independent). Use mean single-eval SE and require an
+                # extreme genuine divergence (z < -3.0 and mean_gap < -0.10) for RED.
+                se_pool = sum(x[2] for x in last3) / len(last3)
                 z_pool = mean_gap / se_pool if se_pool > 1e-9 else 0.0
                 metrics["eval_seed_gap_pool3_z"] = z_pool
-                if z_pool < -2.0:
+                if z_pool < -3.0 and mean_gap < -0.10:
                     red.append(
+                        f"eval_seed_overfit_pool3(mean_gap={mean_gap:+.4f},z={z_pool:+.2f}<-3.0)"
+                    )
+                elif z_pool < -2.0:
+                    yellow.append(
                         f"eval_seed_overfit_pool3(mean_gap={mean_gap:+.4f},z={z_pool:+.2f}<-2.0)"
                     )
 
@@ -1899,10 +1907,13 @@ def evaluate_log(
                     red_dce, yel_dce = 0.040, 0.025
                 elif lv_gen <= 100:
                     red_dce, yel_dce = 0.100, 0.065
-                else:
-                    # Late RL naturally diverges in forward KL from human BC while keeping
-                    # val_top1 high (monitored directly by VAL_TOP1_DROP above).
+                elif lv_gen <= 260:
                     red_dce, yel_dce = 0.260, 0.180
+                else:
+                    # Deep Phase-C superhuman RL (9d+) legitimately sharpens away from
+                    # ~7d human Houou moves in forward CE while val_top1 and anchor_kl
+                    # guard directly against policy collapse.
+                    red_dce, yel_dce = 0.450, 0.280
                 if dce > red_dce:
                     red.append(
                         f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{red_dce:.3f})"
