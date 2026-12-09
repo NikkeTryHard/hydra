@@ -32,7 +32,29 @@ if (( NGPUS * MB * GA != B_EFF )); then
     exit 2
 fi
 TOTAL_GENS="${TOTAL_GENS:-1000}"
-GENS="${GENS:-${TOTAL_GENS}}"
+LAMBDA_P1="${LAMBDA_P1:-3.0}"
+LAMBDA_P2="${LAMBDA_P2:-8.0}"
+LAMBDA_P3="${LAMBDA_P3:-8.0}"
+LAMBDA_LG_P3="${LAMBDA_LG_P3:-8.0}"
+export TOTAL_GENS LAMBDA_P1 LAMBDA_P2 LAMBDA_P3 LAMBDA_LG_P3
+if [[ -z "${GENS:-}" ]]; then
+    if [[ -f "${CKPT_DIR}/latest.safetensors" ]]; then
+        DONE_GENS="$(python3 - "${CKPT_DIR}/latest.safetensors" <<'PY'
+import json, struct, sys
+with open(sys.argv[1], "rb") as fh:
+    hdr = json.loads(fh.read(struct.unpack("<Q", fh.read(8))[0]))
+print(int(hdr.get("__metadata__", {}).get("updates", 0)))
+PY
+)"
+        GENS=$(( TOTAL_GENS - DONE_GENS ))
+        if (( GENS < 1 )); then
+            echo "Stage-2 RL already reached DONE_GENS=${DONE_GENS} >= TOTAL_GENS=${TOTAL_GENS}"
+            exit 0
+        fi
+    else
+        GENS="${TOTAL_GENS}"
+    fi
+fi
 PRECISION="${PRECISION:-tf32}"
 SEED="${SEED:-42}"
 TELEMETRY_SECS="${TELEMETRY_SECS:-15}"
@@ -64,7 +86,7 @@ export HYDRA3_H100_FFN_EVT_RASTER="${HYDRA3_H100_FFN_EVT_RASTER:-1}"
 export HYDRA3_H100_SPLITK_WS_PENALTY_GBPS="${HYDRA3_H100_SPLITK_WS_PENALTY_GBPS:-0}"
 export HYDRA3_H100_CUBLAS_SM_TARGET="${HYDRA3_H100_CUBLAS_SM_TARGET:-0}"
 
-echo "=== ACES STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} total_gens=${TOTAL_GENS} backend=${HYDRA3_DDP_BACKEND}) ==="
+echo "=== STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} gens=${GENS}/${TOTAL_GENS} lambda=${LAMBDA_P1}->${LAMBDA_P2}->${LAMBDA_P3}/${LAMBDA_LG_P3} backend=${HYDRA3_DDP_BACKEND}) ==="
 nvidia-smi --query-gpu=index,name,memory.total,power.limit,clocks.max.sm,pcie.link.gen.current,pcie.link.width.current --format=csv
 
 # Ensure 2026 holdout exists in ${WORK}/data for periodic val_bc drift monitoring.
@@ -105,6 +127,10 @@ meta = {
     "ddp_backend": os.environ.get("HYDRA3_DDP_BACKEND", ""),
     "dma_add_blocks": os.environ.get("HYDRA3_DMA_ADD_BLOCKS", ""),
     "total_gens": os.environ.get("TOTAL_GENS", ""),
+    "lambda_p1": os.environ.get("LAMBDA_P1", "3.0"),
+    "lambda_p2": os.environ.get("LAMBDA_P2", "8.0"),
+    "lambda_p3": os.environ.get("LAMBDA_P3", "8.0"),
+    "lambda_lg_p3": os.environ.get("LAMBDA_LG_P3", "8.0"),
     "gpus": gpus,
     "topo": topo,
     "slurm_out": f"{os.path.dirname(meta_path)}/slurm.{job_id}.stage2.out",
@@ -273,10 +299,10 @@ while True:
 PY
 TELEM_PID=$!
 
-# Canonical Stage-2 Frontier RL defaults (v71-master-plan.md §4 + V71PpoOptions):
+# Canonical Stage-2 Frontier RL defaults (v71-master-plan.md §4 + ADR-024):
 # TF32 training / FP32 eval, Cautious-AdamW (enc_lr=2.5e-5, scorer_lr=2.0e-5, beta2=0.95, wd=0.005),
-# 3-phase lambda curriculum (3.0 -> 9.0 -> 9.0 SP / 11.0 LG), 75% 4-cohort PFSP league,
-# Form-B kyoku-truncated doubly-stochastic GRP + CRN LOO EMA shrinkage, Dual-Anchor reverse KL,
+# 3-phase lambda curriculum (ADR-024: 3.0 -> 8.0 -> 8.0 SP / 8.0 LG, aligned to riichi.dev 7.4 & Majsoul Throne 8.6-9.7),
+# 75% 4-cohort PFSP league, Form-B kyoku-truncated doubly-stochastic GRP + CRN LOO EMA shrinkage, Dual-Anchor reverse KL,
 # DAPO Clip-Higher [0.20, 0.28] + Dual-Clip 2.0, 4-cat win-masked adaptive dual entropy,
 # C1 8-layer Privileged Critic (2-stage warmup, 3-gen FIFO replay, 144 steps/gen, Polyak EMA).
 "${BIN}" ppo --v71 "${IN_CKPT}" "${CKPT_DIR}/latest.safetensors" \
@@ -296,6 +322,10 @@ TELEM_PID=$!
     --games "${GAMES}" \
     --generations "${GENS}" \
     --total-generations "${TOTAL_GENS}" \
+    --lambda-p1 "${LAMBDA_P1}" \
+    --lambda-p2 "${LAMBDA_P2}" \
+    --lambda-p3 "${LAMBDA_P3}" \
+    --lambda-lg-p3 "${LAMBDA_LG_P3}" \
     --epochs 1 \
     --minibatch "${MB}" \
     --grad-accum "${GA}" \
