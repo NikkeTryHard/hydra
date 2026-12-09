@@ -2723,6 +2723,10 @@ def _cmd_tail(args: argparse.Namespace) -> int:
         state_path=state_path,
         task_type="training",
     )
+    # Re-install AFTER Task.init() so ClearML SDK's SIGTERM abort hook does not
+    # hijack local tailer reloads and mark a live remote cluster run as Aborted.
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
     run_start_epoch = float(state.get("run_start_epoch") or time.time())
 
     try:
@@ -2801,8 +2805,12 @@ def _cmd_tail(args: argparse.Namespace) -> int:
             )
             _save_state(state_path, state)
             task.flush(wait_for_uploads=True)
-            task.close()
+            if args.once:
+                task.close()
 
+    if not args.once and _STOP:
+        # Leave ClearML task status in_progress across local tailer reloads.
+        os._exit(0)
     return 0
 
 
