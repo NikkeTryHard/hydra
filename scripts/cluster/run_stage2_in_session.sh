@@ -32,12 +32,19 @@ if (( NGPUS * MB * GA != B_EFF )); then
     exit 2
 fi
 TOTAL_GENS="${TOTAL_GENS:-1000}"
+PHASE_A_GENS="${PHASE_A_GENS:-60}"
+PHASE_B_GENS="${PHASE_B_GENS:-200}"
 LAMBDA_P1="${LAMBDA_P1:-3.0}"
 LAMBDA_P2="${LAMBDA_P2:-8.0}"
 LAMBDA_P3="${LAMBDA_P3:-8.0}"
 LAMBDA_LG_P3="${LAMBDA_LG_P3:-8.0}"
 GRP_REFRESH_EVERY="${GRP_REFRESH_EVERY:-0}"
-export TOTAL_GENS LAMBDA_P1 LAMBDA_P2 LAMBDA_P3 LAMBDA_LG_P3 GRP_REFRESH_EVERY
+ADAPTIVE_ENTROPY="${ADAPTIVE_ENTROPY:-0}"
+ENT_DISC="${ENT_DISC:-0.0004}"
+ENT_CALL="${ENT_CALL:-0.0004}"
+ENT_RIICHI="${ENT_RIICHI:-0.0006}"
+ENT_KAN="${ENT_KAN:-0.0002}"
+export TOTAL_GENS PHASE_A_GENS PHASE_B_GENS LAMBDA_P1 LAMBDA_P2 LAMBDA_P3 LAMBDA_LG_P3 GRP_REFRESH_EVERY ADAPTIVE_ENTROPY ENT_DISC ENT_CALL ENT_RIICHI ENT_KAN
 if [[ -z "${GENS:-}" ]]; then
     if [[ -f "${CKPT_DIR}/latest.safetensors" ]]; then
         DONE_GENS="$(python3 - "${CKPT_DIR}/latest.safetensors" <<'PY'
@@ -87,7 +94,7 @@ export HYDRA3_H100_FFN_EVT_RASTER="${HYDRA3_H100_FFN_EVT_RASTER:-1}"
 export HYDRA3_H100_SPLITK_WS_PENALTY_GBPS="${HYDRA3_H100_SPLITK_WS_PENALTY_GBPS:-0}"
 export HYDRA3_H100_CUBLAS_SM_TARGET="${HYDRA3_H100_CUBLAS_SM_TARGET:-0}"
 
-echo "=== STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} gens=${GENS}/${TOTAL_GENS} lambda=${LAMBDA_P1}->${LAMBDA_P2}->${LAMBDA_P3}/${LAMBDA_LG_P3} grp_refresh=${GRP_REFRESH_EVERY} backend=${HYDRA3_DDP_BACKEND}) ==="
+echo "=== STAGE-2 RL PPO v7.1.1 START (job=${JOB_ID} host=$(hostname) gpus=${NGPUS} prec=${PRECISION} games=${GAMES} mb=${MB} ga=${GA} Beff=${B_EFF} gens=${GENS}/${TOTAL_GENS} phaseAB=${PHASE_A_GENS}/${PHASE_B_GENS} lambda=${LAMBDA_P1}->${LAMBDA_P2}->${LAMBDA_P3}/${LAMBDA_LG_P3} grp_refresh=${GRP_REFRESH_EVERY} adapt_ent=${ADAPTIVE_ENTROPY} ent=${ENT_DISC}/${ENT_CALL}/${ENT_RIICHI}/${ENT_KAN} backend=${HYDRA3_DDP_BACKEND}) ==="
 nvidia-smi --query-gpu=index,name,memory.total,power.limit,clocks.max.sm,pcie.link.gen.current,pcie.link.width.current --format=csv
 
 # Ensure 2026 holdout exists in ${WORK}/data for periodic val_bc drift monitoring.
@@ -128,11 +135,18 @@ meta = {
     "ddp_backend": os.environ.get("HYDRA3_DDP_BACKEND", ""),
     "dma_add_blocks": os.environ.get("HYDRA3_DMA_ADD_BLOCKS", ""),
     "total_gens": os.environ.get("TOTAL_GENS", ""),
+    "phase_a_gens": os.environ.get("PHASE_A_GENS", "60"),
+    "phase_b_gens": os.environ.get("PHASE_B_GENS", "200"),
     "lambda_p1": os.environ.get("LAMBDA_P1", "3.0"),
     "lambda_p2": os.environ.get("LAMBDA_P2", "8.0"),
     "lambda_p3": os.environ.get("LAMBDA_P3", "8.0"),
     "lambda_lg_p3": os.environ.get("LAMBDA_LG_P3", "8.0"),
     "grp_refresh_every": os.environ.get("GRP_REFRESH_EVERY", "0"),
+    "adaptive_entropy": os.environ.get("ADAPTIVE_ENTROPY", "0"),
+    "ent_disc": os.environ.get("ENT_DISC", "0.0004"),
+    "ent_call": os.environ.get("ENT_CALL", "0.0004"),
+    "ent_riichi": os.environ.get("ENT_RIICHI", "0.0006"),
+    "ent_kan": os.environ.get("ENT_KAN", "0.0002"),
     "gpus": gpus,
     "topo": topo,
     "slurm_out": f"{os.path.dirname(meta_path)}/slurm.{job_id}.stage2.out",
@@ -301,11 +315,23 @@ while True:
 PY
 TELEM_PID=$!
 
-# Canonical Stage-2 Frontier RL defaults (v71-master-plan.md §4 + ADR-024):
+ENT_ARGS=(
+    --ent-disc "${ENT_DISC}"
+    --ent-call "${ENT_CALL}"
+    --ent-riichi "${ENT_RIICHI}"
+    --ent-kan "${ENT_KAN}"
+)
+if [[ "${ADAPTIVE_ENTROPY}" == "0" ]]; then
+    ENT_ARGS+=(--no-adaptive-entropy)
+else
+    ENT_ARGS+=(--adaptive-entropy)
+fi
+
+# Canonical Stage-2 Frontier RL defaults (v71-master-plan.md §4 + ADR-024/025/026):
 # TF32 training / FP32 eval, Cautious-AdamW (enc_lr=2.5e-5, scorer_lr=2.0e-5, beta2=0.95, wd=0.005),
-# 3-phase lambda curriculum (ADR-024: 3.0 -> 8.0 -> 8.0 SP / 8.0 LG, aligned to riichi.dev 7.4 & Majsoul Throne 8.6-9.7),
-# 75% 4-cohort PFSP league, Form-B kyoku-truncated doubly-stochastic GRP + CRN LOO EMA shrinkage, Dual-Anchor reverse KL,
-# DAPO Clip-Higher [0.20, 0.28] + Dual-Clip 2.0, 4-cat win-masked adaptive dual entropy,
+# 3-phase lambda curriculum (ADR-024/026: Phase A 0..59 @ 3.0, Phase B 60..259 ramp 3.0->8.0, Phase C 260..1000 @ 8.0),
+# 75% 4-cohort PFSP league, Form-B kyoku-truncated doubly-stochastic neural GRP (--grp-refresh-every 0, ADR-025),
+# Dual-Anchor reverse KL, DAPO Clip-Higher [0.20, 0.28] + Dual-Clip 2.0, fixed low 4-cat win-masked entropy (ADR-026),
 # C1 8-layer Privileged Critic (2-stage warmup, 3-gen FIFO replay, 144 steps/gen, Polyak EMA).
 "${BIN}" ppo --v71 "${IN_CKPT}" "${CKPT_DIR}/latest.safetensors" \
     --gpus "${NGPUS}" \
@@ -324,10 +350,13 @@ TELEM_PID=$!
     --games "${GAMES}" \
     --generations "${GENS}" \
     --total-generations "${TOTAL_GENS}" \
+    --phase-a-gens "${PHASE_A_GENS}" \
+    --phase-b-gens "${PHASE_B_GENS}" \
     --lambda-p1 "${LAMBDA_P1}" \
     --lambda-p2 "${LAMBDA_P2}" \
     --lambda-p3 "${LAMBDA_P3}" \
     --lambda-lg-p3 "${LAMBDA_LG_P3}" \
+    "${ENT_ARGS[@]}" \
     --epochs 1 \
     --minibatch "${MB}" \
     --grad-accum "${GA}" \

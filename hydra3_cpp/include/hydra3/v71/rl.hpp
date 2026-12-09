@@ -700,6 +700,7 @@ struct V71PpoOptions {
     int eval_tier1_blocks = 256, eval_tier2_blocks = 1024, eval_tier2_every = 50;
     int eval_cohort_blocks = 64, val_bc_every = 25;
     int critic_replay_gens = 3, critic_steps_per_gen = 144;
+    int phase_a_gens = 150, phase_b_gens = 200;
     float lr = 2.0e-5F, min_lr = 5.0e-6F, enc_lr_scale = 1.25F, critic_lr_scale = 6.0F;
     float critic_lr = 1.2e-4F, critic_min_lr = 6.0e-5F, critic_beta2 = 0.98F, critic_wd = 0.01F;
     float critic_ema_decay = 0.993F, w_hl21 = 0.35F;

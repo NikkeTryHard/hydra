@@ -370,7 +370,14 @@ int cmd_ppo_v71(const std::vector<std::string>& args) {
     V71AdaptiveEntropyState ent{};
     ent.init_from_options(o);
     V71CriticReplayFifo cfifo(o.critic_replay_gens);
-    const V71PpoCompanionRefs crefs{ema.get(), pr[0].get(), pr[1].get(), po.get(), &crn_ema, &ent};
+    const V71PpoCompanionRefs crefs{
+        ema.get(),
+        pr[0].get(),
+        pr[1].get(),
+        po.get(),
+        &crn_ema,
+        o.adaptive_entropy ? &ent : nullptr,
+    };
     (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, raw_s);
     GM grp;
     if (!o.grp_path.empty()) {

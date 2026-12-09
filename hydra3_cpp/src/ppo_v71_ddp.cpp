@@ -683,8 +683,14 @@ void load_r0_and_init_ddp_state(
         warm_priv_ddp(*r0.act, *r0.pr[0], derive_seed(o.seed, "v71/priv", 0U), s0);
         copy_param_d2d(*r0.pr[1], *r0.pr[0], s0);
     }
-    const V71PpoCompanionRefs
-        crefs{r0.ema.get(), r0.pr[0].get(), r0.pr[1].get(), r0.po.get(), &crn_ema, &ent};
+    const V71PpoCompanionRefs crefs{
+        r0.ema.get(),
+        r0.pr[0].get(),
+        r0.pr[1].get(),
+        r0.po.get(),
+        &crn_ema,
+        o.adaptive_entropy ? &ent : nullptr,
+    };
     (void)load_v71_ppo_companions(o.init_path, crefs, o.reset_opt, s0);
     cuda_check(cudaStreamSynchronize(s0), "ppo ddp r0 load sync");
     setup_ppo_ddp_pointers_and_broadcast(

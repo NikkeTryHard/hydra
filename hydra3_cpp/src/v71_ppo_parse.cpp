@@ -65,7 +65,7 @@ constexpr std::array<PathOptSpec, 11U> kPathOpts{{
     {"--val-bc-manifest", &O::val_bc_manifest, "val_bc_manifest"},
 }};
 
-constexpr std::array<IntOptSpec, 21U> kIntOpts{{
+constexpr std::array<IntOptSpec, 23U> kIntOpts{{
     {"--gpus", &O::num_gpus, "num_gpus"},
     {"--games", &O::games, "games"},
     {"--generations", &O::generations, "generations"},
@@ -87,6 +87,8 @@ constexpr std::array<IntOptSpec, 21U> kIntOpts{{
     {"--val-bc-every", &O::val_bc_every, "val_bc_every"},
     {"--critic-replay-gens", &O::critic_replay_gens, "critic_replay_gens"},
     {"--critic-steps", &O::critic_steps_per_gen, "critic_steps"},
+    {"--phase-a-gens", &O::phase_a_gens, "phase_a_gens"},
+    {"--phase-b-gens", &O::phase_b_gens, "phase_b_gens"},
 }};
 
 constexpr std::array<FloatOptSpec, 38U> kFloatOpts{{

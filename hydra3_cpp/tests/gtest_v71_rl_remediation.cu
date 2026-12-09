@@ -485,6 +485,32 @@ TEST(V71RlRemediation, CanonicalPpoDefaultsSchedulePfspExploiterAndCompanions) {
     EXPECT_TRUE(near(pc.lambda_sp, 9) && near(pc.lambda_lg, 11) && near(pc.kl_ema, 0.025));
     o.ppo_lambda_p3 = 12.0F;
     EXPECT_LE(compute_v71_rl_phase(o, 500U, 500).lambda_sp, 9.0F);
+    V71PpoOptions os = parse_v71_ppo_options(
+        {"hydra3",
+         "ppo",
+         "--v71",
+         "--phase-a-gens",
+         "60",
+         "--phase-b-gens",
+         "200",
+         "--lambda-p1",
+         "3.0",
+         "--lambda-p2",
+         "8.0",
+         "--lambda-p3",
+         "8.0",
+         "--lambda-lg-p3",
+         "8.0",
+         "--no-adaptive-entropy"}
+    );
+    os.total_generations = 1000;
+    EXPECT_TRUE(!os.adaptive_entropy && os.phase_a_gens == 60 && os.phase_b_gens == 200);
+    EXPECT_TRUE(near(compute_v71_rl_phase(os, 59U, 59, 1000U).lambda_sp, 3.0));
+    EXPECT_TRUE(near(compute_v71_rl_phase(os, 160U, 160, 1000U).lambda_sp, 5.5));
+    EXPECT_TRUE(near(compute_v71_rl_phase(os, 260U, 260, 1000U).lambda_sp, 8.0));
+    EXPECT_TRUE(near(compute_v71_rl_phase(os, 500U, 500, 1000U).lambda_lg, 8.0));
+    EXPECT_LE(V71AdaptiveEntropyState::caps_for_gen(10U)[1], 0.0026F);
+    EXPECT_LE(V71AdaptiveEntropyState::caps_for_gen(10U)[2], 0.0031F);
 
     RmDir td{fs::temp_directory_path() / ("h3_v71_p4r_" + std::to_string(::getpid()))};
     const fs::path cdir = td.p / "ckpts", ldir = td.p / "league";

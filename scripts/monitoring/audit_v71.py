@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import json
 import math
+import statistics
 import subprocess
 import sys
 import time
@@ -200,6 +201,7 @@ def parse_log(path: str | Path, max_gen: int | None = None) -> dict[str, Any]:
     evals_audit: dict[int, dict[str, Any]] = {}
     evals_prev_best: dict[int, dict[str, Any]] = {}
     evals_holdout: dict[int, dict[str, Any]] = {}
+    mortal_evals_map: dict[int, dict[str, Any]] = {}
     vals: dict[int, dict[str, Any]] = {}
     wdiags: dict[int, dict[str, Any]] = {}
     fp8_map: dict[int, dict[str, Any]] = {}
@@ -243,6 +245,7 @@ def parse_log(path: str | Path, max_gen: int | None = None) -> dict[str, Any]:
                     evals_audit,
                     evals_prev_best,
                     evals_holdout,
+                    mortal_evals_map,
                     vals,
                     wdiags,
                     fp8_map,
@@ -327,6 +330,9 @@ def parse_log(path: str | Path, max_gen: int | None = None) -> dict[str, Any]:
             elif ev == "ppo_val_bc":
                 if g is not None and g >= 0:
                     vals[g] = rec
+            elif ev == "mortal_v4_eval":
+                if g is not None and g >= 0:
+                    mortal_evals_map[g] = rec
             elif ev == "ppo_weight_diag":
                 if g is not None and g >= 0:
                     wdiags[g] = rec
@@ -372,6 +378,7 @@ def parse_log(path: str | Path, max_gen: int | None = None) -> dict[str, Any]:
         "evals_audit": [evals_audit[k] for k in sorted(evals_audit)],
         "evals_prev_best": [evals_prev_best[k] for k in sorted(evals_prev_best)],
         "evals_holdout": [evals_holdout[k] for k in sorted(evals_holdout)],
+        "mortal_evals": [mortal_evals_map[k] for k in sorted(mortal_evals_map)],
         "vals": [vals[k] for k in sorted(vals)],
         "wdiags": [wdiags[k] for k in sorted(wdiags)],
         "fp8_list": [(k, fp8_map[k]) for k in sorted(fp8_map)],
@@ -611,16 +618,30 @@ def _select_g1_metrics(candidates: list[dict[str, Any] | None]) -> dict[str, flo
     return merged
 
 
+def _mean_float_list(val: Any) -> float | None:
+    if not isinstance(val, list) or not val:
+        return None
+    nums = [fv for x in val if (fv := _as_float(x)) is not None]
+    return (sum(nums) / len(nums)) if nums else None
+
+
 # Exact mirror of V71AdaptiveEntropyState::alpha_min and caps_for_gen(gen) in rl_state.hpp.
 ENT_ALPHA_FLOOR = 1.0e-4
 
 
-def _ent_alpha_cap_for_gen(cat_idx: int, gen: int) -> float:
-    if gen < 150:
-        return (0.008, 0.012, 0.015, 0.010)[cat_idx]
-    if gen < 350:
-        return (0.006, 0.010, 0.012, 0.008)[cat_idx]
-    return (0.004, 0.008, 0.010, 0.006)[cat_idx]
+def _ent_alpha_cap_for_gen(
+    cat_idx: int,
+    gen: int,
+    phase_a_gens: int = 150,
+    phase_b_gens: int = 200,
+) -> float:
+    pa = max(1, phase_a_gens)
+    pb = max(1, phase_b_gens)
+    if gen < pa:
+        return (0.0025, 0.0025, 0.0030, 0.0020)[cat_idx]
+    if gen < pa + pb:
+        return (0.0020, 0.0020, 0.0025, 0.0015)[cat_idx]
+    return (0.0015, 0.0015, 0.0020, 0.0010)[cat_idx]
 
 
 def _check_provenance(
@@ -914,10 +935,10 @@ def evaluate_log(
         red.append(f"anchor_kl_jsd={kl_jsd:.5f}(>0.03)")
     # In v7.1 (hydra3_cpp/cuda/v71/rl/rl_loss.cu:258), exact_anchor_kl_gt05 counts
     # states with kl_bc > 0.05 nats (NOT 0.5 nats). For healthy mean KL ~0.01-0.05,
-    # 2%-10% of states exceeding 0.05 nats is normal; flag tail blow-up at >0.25 RED / >0.15 YELLOW.
+    # 2%-10% of states exceeding 0.05 nats is normal; flag tail blow-up at >0.22 RED / >0.15 YELLOW.
     if kl_gt05 is not None:
-        if kl_gt05 > 0.25:
-            red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>0.25)")
+        if kl_gt05 > 0.22:
+            red.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>0.22)")
         elif kl_gt05 > 0.15:
             yellow.append(f"anchor_kl_rev_gt0p05={kl_gt05:.5f}(>0.15)")
     if kl_fwd is not None and kl_rev is not None and kl_rev > 1e-6 and (kl_fwd / kl_rev) > 2.0:
@@ -1222,10 +1243,42 @@ def evaluate_log(
             elif dwin < -0.025:
                 yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f}<-0.025)")
         if net_comb is not None:
-            if net_comb < -0.08:
-                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.08)")
+            if net_comb < -0.055:
+                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.055)")
             elif net_comb < -0.03:
                 yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.03)")
+        if is_ppo and len(nonzero_evals) >= 2:
+            prev_net = _extract_combat_deltas(nonzero_evals[-2])[2]
+            if (
+                net_comb is not None
+                and prev_net is not None
+                and net_comb < -0.025
+                and prev_net < -0.025
+            ):
+                red.append(
+                    f"COMBAT_PERSISTENT_DEFICIT: 2 straight anchor evals dWin-dHoujuu<-0.025 "
+                    f"(prev={prev_net:+.4f},cur={net_comb:+.4f})"
+                )
+        if is_ppo:
+            cand_call = _as_float(gval(ev_lat, "cand_call_rate"))
+            if cand_call is None:
+                cand_call = _mean_float_list(gval(ev_lat, "cand_fuuro_by_round"))
+            ref_call = _as_float(gval(ev_lat, "ref_call_rate"))
+            if ref_call is None:
+                ref_call = _mean_float_list(gval(ev_lat, "ref_fuuro_by_round"))
+            if cand_call is not None and ref_call is not None:
+                d_call = cand_call - ref_call
+                metrics["anchor_eval_latest"]["dCall"] = d_call
+                if d_call > 0.025:
+                    red.append(
+                        f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
+                        f"({d_call:+.4f}>+0.025)"
+                    )
+                elif d_call > 0.018:
+                    yellow.append(
+                        f"OVER_CALLING_DRIFT: g{ev_gen} call={cand_call:.4f} vs ref={ref_call:.4f} "
+                        f"({d_call:+.4f}>+0.018)"
+                    )
         if dhj is not None:
             if dhj > 0.15:
                 red.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+0.15)")
@@ -1332,8 +1385,105 @@ def evaluate_log(
             )
         if opp_r_call is not None:
             metrics["opp_riichi_call_take_rate"] = opp_r_call
-            if opp_r_call > 0.13:
-                red.append(f"opp_riichi_call_take_rate={opp_r_call:.4f}(>0.13)")
+            if opp_r_call > 0.12:
+                red.append(f"opp_riichi_call_take_rate={opp_r_call:.4f}(>0.12)")
+            elif opp_r_call > 0.108:
+                yellow.append(
+                    f"OPP_RIICHI_CALL_HIGH: opp_riichi_call_take_rate={opp_r_call:.4f}(>0.108)"
+                )
+            ref_opp_r = (
+                _as_float(gval(ev_lat, "ref_opp_riichi_call_rate")) if ev_lat is not None else None
+            )
+            if ref_opp_r is not None:
+                d_opp_r = opp_r_call - ref_opp_r
+                metrics["opp_riichi_call_delta"] = d_opp_r
+                if d_opp_r > 0.030:
+                    red.append(
+                        f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
+                        f"({d_opp_r:+.4f}>+0.030)"
+                    )
+                elif d_opp_r > 0.022:
+                    yellow.append(
+                        f"OPP_RIICHI_CALL_DRIFT: cand={opp_r_call:.4f} vs ref={ref_opp_r:.4f} "
+                        f"({d_opp_r:+.4f}>+0.022)"
+                    )
+
+        # Critic CE step-jump & relative drift (catches GRP/label corruption like Gen-11 online 1D table).
+        ce_pairs = [
+            (g, v)
+            for r in ppo
+            if (g := _gen_of(r)) is not None
+            and g >= 4
+            and (v := _as_float(gval(r, "critic_ce_loss"))) is not None
+        ]
+        if len(ce_pairs) >= 2:
+            cur_ce_g, cur_ce = ce_pairs[-1]
+            prev_ce_g, prev_ce = ce_pairs[-2]
+            min_ce = min(v for _, v in ce_pairs)
+            ce_step = cur_ce - prev_ce
+            ce_above_min = cur_ce - min_ce
+            metrics["critic_ce_diag"] = {
+                "gen": cur_ce_g,
+                "cur": cur_ce,
+                "min_post_warmup": min_ce,
+                "step_delta": ce_step,
+                "above_min": ce_above_min,
+            }
+            if cur_ce_g - prev_ce_g <= 2:
+                if ce_step > 0.022:
+                    red.append(
+                        f"CRITIC_CE_STEP_JUMP: g{prev_ce_g}->g{cur_ce_g} {prev_ce:.4f}->{cur_ce:.4f} "
+                        f"({ce_step:+.4f}>+0.022)"
+                    )
+                elif ce_step > 0.015:
+                    yellow.append(
+                        f"CRITIC_CE_STEP_JUMP: g{prev_ce_g}->g{cur_ce_g} {prev_ce:.4f}->{cur_ce:.4f} "
+                        f"({ce_step:+.4f}>+0.015)"
+                    )
+            if ce_above_min > 0.035:
+                red.append(
+                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur={cur_ce:.4f} vs post-warmup min={min_ce:.4f} "
+                    f"({ce_above_min:+.4f}>+0.035)"
+                )
+            elif ce_above_min > 0.020:
+                yellow.append(
+                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur={cur_ce:.4f} vs post-warmup min={min_ce:.4f} "
+                    f"({ce_above_min:+.4f}>+0.020)"
+                )
+
+        # Critic South-4 & East EV drift vs Gen 4..15 baseline (catches late-game/endgame value degradation).
+        if lat_gen is not None and lat_gen >= 20:
+            for field, code, red_drop, yel_drop in (
+                ("critic_ev_s4", "CRITIC_EV_S4_DRIFT", 0.055, 0.038),
+                ("critic_ev_east", "CRITIC_EV_EAST_DRIFT", 0.060, 0.040),
+            ):
+                base_vals = [
+                    v
+                    for r in ppo
+                    if (g := _gen_of(r)) is not None
+                    and 4 <= g <= 15
+                    and (v := _as_float(gval(r, field))) is not None
+                ]
+                recent_vals = [v for r in ppo[-5:] if (v := _as_float(gval(r, field))) is not None]
+                if len(base_vals) >= 3 and recent_vals:
+                    base_med = statistics.median(base_vals)
+                    cur_med = statistics.median(recent_vals[-3:])
+                    drop = base_med - cur_med
+                    metrics[f"{field}_drift"] = {
+                        "base_g4_15": base_med,
+                        "cur_med3": cur_med,
+                        "drop": drop,
+                    }
+                    if drop > red_drop:
+                        red.append(
+                            f"{code}: cur3={cur_med:.4f} vs base(g4..15)={base_med:.4f} "
+                            f"(-{drop:.4f}>-{red_drop:.3f})"
+                        )
+                    elif drop > yel_drop:
+                        yellow.append(
+                            f"{code}: cur3={cur_med:.4f} vs base(g4..15)={base_med:.4f} "
+                            f"(-{drop:.4f}>-{yel_drop:.3f})"
+                        )
 
         fuuro = _as_float(
             gval(
@@ -1560,7 +1710,60 @@ def evaluate_log(
                     yellow.append(f"{code}: {keys[0]}={ev_val:.4f}(<{yel_thr})")
         metrics["entropy_4cat"] = ent_latest
 
+        # High-entropy overshoot (post-warmup g>=15) & adaptive alpha windup / loss-term dominance.
+        if lat_gen is not None and lat_gen >= 15:
+            ec = ent_latest.get("ent_call")
+            er = ent_latest.get("ent_riichi")
+            if ec is not None:
+                if ec > 0.140:
+                    red.append(f"ENT_CALL_OVERSHOOT: ent_call={ec:.4f}(>0.140)")
+                elif ec > 0.128:
+                    yellow.append(f"ENT_CALL_OVERSHOOT: ent_call={ec:.4f}(>0.128)")
+            if er is not None:
+                if er > 0.480:
+                    red.append(f"ENT_RIICHI_OVERSHOOT: ent_riichi={er:.4f}(>0.480)")
+                elif er > 0.450:
+                    yellow.append(f"ENT_RIICHI_OVERSHOOT: ent_riichi={er:.4f}(>0.450)")
+
+        alpha_latest: dict[str, float | None] = {}
+        for code, a_keys, red_thr, yel_thr in (
+            ("ENT_WINDUP_DISC", ("ent_alpha_disc", "alpha_disc"), 0.0050, 0.0025),
+            ("ENT_WINDUP_CALL", ("ent_alpha_call", "alpha_call"), 0.0045, 0.0025),
+            ("ENT_WINDUP_RIICHI", ("ent_alpha_riichi", "alpha_riichi"), 0.0070, 0.0035),
+            ("ENT_WINDUP_KAN", ("ent_alpha_kan", "alpha_kan"), 0.0045, 0.0025),
+        ):
+            av = _as_float(gval(lok, *a_keys))
+            alpha_latest[a_keys[0]] = av
+            if av is not None:
+                if av > red_thr:
+                    red.append(f"{code}: {a_keys[0]}={av:.5f}(>{red_thr:.4f})")
+                elif av > yel_thr:
+                    yellow.append(f"{code}: {a_keys[0]}={av:.5f}(>{yel_thr:.4f})")
+        metrics["ent_alpha_latest"] = alpha_latest
+
+        ac_v = alpha_latest.get("ent_alpha_call")
+        hc_v = ent_latest.get("ent_call")
+        if ac_v is not None and hc_v is not None:
+            term_c = ac_v * hc_v
+            metrics["ent_term_call"] = term_c
+            if term_c > 0.00055:
+                red.append(f"ENT_TERM_DOMINANCE_CALL: aC*hC={term_c:.5f}(>0.00055)")
+            elif term_c > 0.00030:
+                yellow.append(f"ENT_TERM_DOMINANCE_CALL: aC*hC={term_c:.5f}(>0.00030)")
+
+        ar_v = alpha_latest.get("ent_alpha_riichi")
+        hr_v = ent_latest.get("ent_riichi")
+        if ar_v is not None and hr_v is not None:
+            term_r = ar_v * hr_v
+            metrics["ent_term_riichi"] = term_r
+            if term_r > 0.0030:
+                red.append(f"ENT_TERM_DOMINANCE_RIICHI: aR*hR={term_r:.5f}(>0.0030)")
+            elif term_r > 0.0016:
+                yellow.append(f"ENT_TERM_DOMINANCE_RIICHI: aR*hR={term_r:.5f}(>0.0016)")
+
         if start.get("adaptive_entropy") is not False:
+            pa_gens = _as_int(start.get("phase_a_gens")) or 150
+            pb_gens = _as_int(start.get("phase_b_gens")) or 200
             for cat_idx, (alpha_lbl, alpha_keys) in enumerate(
                 (
                     ("alpha_disc", ("alpha_disc", "ent_alpha_disc")),
@@ -1581,8 +1784,11 @@ def evaluate_log(
                             f"ENT_ALPHA_PINNED: {alpha_lbl} pinned at lower rail "
                             f"({tail5[-1][1]:.2e}, floor={ENT_ALPHA_FLOOR:.1e}) for >=5 gens"
                         )
-                    elif all(v >= _ent_alpha_cap_for_gen(cat_idx, g) * 0.98 for g, v in tail5):
-                        cap_now = _ent_alpha_cap_for_gen(cat_idx, tail5[-1][0])
+                    elif all(
+                        v >= _ent_alpha_cap_for_gen(cat_idx, g, pa_gens, pb_gens) * 0.98
+                        for g, v in tail5
+                    ):
+                        cap_now = _ent_alpha_cap_for_gen(cat_idx, tail5[-1][0], pa_gens, pb_gens)
                         yellow.append(
                             f"ENT_ALPHA_PINNED: {alpha_lbl} pinned at upper rail "
                             f"({tail5[-1][1]:.4f}, cap={cap_now:.4f}) for >=5 gens"
@@ -1703,6 +1909,75 @@ def evaluate_log(
                     f"(best_gen={last_progress_gen}, cur_gen={lat_gen})"
                 )
 
+    # --- 18. External held-out Mortal-v4 gauntlet strength & style alerts (Stage-2 RL) ---
+    if is_ppo and d["mortal_evals"]:
+        m_list = d["mortal_evals"]
+        m_lat = m_list[-1]
+        m_gen = _gen_of(m_lat) or 0
+        m_rk = _as_float(m_lat.get("mean_rank"))
+        m_dstar = _as_float(m_lat.get("stable_rank_phoenix"))
+        m_p4 = _as_float(m_lat.get("p4"))
+        m_fuuro = _as_float(m_lat.get("fuuro_rate"))
+        m_hj = _as_float(m_lat.get("houjuu_rate"))
+        m_cons = _as_int(m_lat.get("score_conservation_errors"))
+        m_xchk = m_lat.get("stat_rank_cross_check_passed")
+        m_rks = [
+            (_gen_of(e) or 0, rk)
+            for e in m_list
+            if (rk := _as_float(e.get("mean_rank"))) is not None
+        ]
+        best_m_gen, best_m_rk = min(m_rks, key=lambda x: x[1]) if m_rks else (None, None)
+        g0_m_rk = next((rk for g, rk in m_rks if g == 0), None)
+        metrics["mortal_eval_latest"] = {
+            "gen": m_gen,
+            "mean_rank": m_rk,
+            "best_gen": best_m_gen,
+            "best_mean_rank": best_m_rk,
+            "stable_rank_phoenix": m_dstar,
+            "p4": m_p4,
+            "fuuro_rate": m_fuuro,
+            "houjuu_rate": m_hj,
+        }
+        if m_cons is not None and m_cons > 0:
+            red.append(f"MORTAL_SCORE_CONSERVATION: g{m_gen} errors={m_cons}(>0)")
+        if m_xchk is False:
+            red.append(f"MORTAL_CROSS_CHECK_FAIL: g{m_gen} stat_rank_cross_check_passed=false")
+        if m_rk is not None and best_m_rk is not None and m_gen >= 30:
+            rk_drop = m_rk - best_m_rk
+            if rk_drop >= 0.035:
+                red.append(
+                    f"MORTAL_RANK_REGRESSION: g{m_gen} rk={m_rk:.4f} vs best(g{best_m_gen})={best_m_rk:.4f} "
+                    f"(+{rk_drop:.4f}>=+0.035)"
+                )
+            elif rk_drop >= 0.025:
+                yellow.append(
+                    f"MORTAL_RANK_REGRESSION: g{m_gen} rk={m_rk:.4f} vs best(g{best_m_gen})={best_m_rk:.4f} "
+                    f"(+{rk_drop:.4f}>=+0.025)"
+                )
+        if m_rk is not None and g0_m_rk is not None and m_gen >= 50 and m_rk > g0_m_rk + 0.005:
+            red.append(
+                f"MORTAL_WORSE_THAN_BC: g{m_gen} rk={m_rk:.4f} > bc0={g0_m_rk:.4f} (+{m_rk - g0_m_rk:.4f})"
+            )
+        if m_gen >= 20 and m_fuuro is not None:
+            if m_fuuro > 0.340:
+                red.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.340)")
+            elif m_fuuro > 0.328:
+                yellow.append(f"MORTAL_FUURO_HIGH: g{m_gen} fuuro_rate={m_fuuro:.4f}(>0.328)")
+        if m_gen >= 40 and m_p4 is not None:
+            if m_p4 > 0.268:
+                red.append(f"MORTAL_P4_HIGH: g{m_gen} p4={m_p4:.4f}(>0.268)")
+            elif m_p4 > 0.258:
+                yellow.append(f"MORTAL_P4_HIGH: g{m_gen} p4={m_p4:.4f}(>0.258)")
+        if m_gen >= 40 and m_hj is not None:
+            if m_hj > 0.140:
+                red.append(f"MORTAL_HOUJUU_HIGH: g{m_gen} houjuu_rate={m_hj:.4f}(>0.140)")
+            elif m_hj > 0.134:
+                yellow.append(f"MORTAL_HOUJUU_HIGH: g{m_gen} houjuu_rate={m_hj:.4f}(>0.134)")
+
+    # --- 19. Systemic yellow-storm escalation (Stage-2 RL) ---
+    if is_ppo and len(yellow) >= 5:
+        red.append(f"YELLOW_STORM: {len(yellow)} concurrent YELLOW alerts (>=5)")
+
     # League summary with dynamic null
     rk_null, rk_null_src = _dynamic_league_rk_null(d, ppo)
     metrics["league_rk_null"] = rk_null
@@ -1722,6 +1997,7 @@ def evaluate_log(
             "evals_audit": len(d["evals_audit"]),
             "evals_prev_best": len(d["evals_prev_best"]),
             "eval_v71s": len(d["eval_v71s"]),
+            "mortal_evals": len(d["mortal_evals"]),
             "vals": len(d["vals"]),
             "wdiags": len(d["wdiags"]),
             "bc_chunks": len(d["bc_chunks"]),
@@ -2787,7 +3063,12 @@ def format_audit_report(result: dict[str, Any], gate_result: dict[str, Any] | No
     ae = m.get("anchor_eval_latest")
     if isinstance(ae, dict):
         lines.append(
-            f"eval[g{ae.get('gen')}]: dRk={fmt(ae.get('rank_delta'), '+.4f')} D*={fmt(ae.get('d_star_phoenix'), '.2f')} dWin={fmt(ae.get('dWin'), '+.4f')} dHoujuu={fmt(ae.get('dHoujuu'), '+.4f')} dW-dH={fmt(ae.get('dWin_minus_dHoujuu'), '+.4f')}"
+            f"eval[g{ae.get('gen')}]: dRk={fmt(ae.get('rank_delta'), '+.4f')} D*={fmt(ae.get('d_star_phoenix'), '.2f')} dWin={fmt(ae.get('dWin'), '+.4f')} dHoujuu={fmt(ae.get('dHoujuu'), '+.4f')} dW-dH={fmt(ae.get('dWin_minus_dHoujuu'), '+.4f')} dCall={fmt(ae.get('dCall'), '+.4f')}"
+        )
+    me = m.get("mortal_eval_latest")
+    if isinstance(me, dict):
+        lines.append(
+            f"mortal[g{me.get('gen')}]: rk={fmt(me.get('mean_rank'), '.4f')} (best=g{me.get('best_gen')} {fmt(me.get('best_mean_rank'), '.4f')}) D*={fmt(me.get('stable_rank_phoenix'), '.2f')} p4={fmt(me.get('p4'), '.4f')} fuuro={fmt(me.get('fuuro_rate'), '.4f')} hj={fmt(me.get('houjuu_rate'), '.4f')}"
         )
     lines.append(
         f"  RED ({result['red_count']}): " + (", ".join(result["red"]) if result["red"] else "none")

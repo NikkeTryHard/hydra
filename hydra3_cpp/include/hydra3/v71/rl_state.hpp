@@ -95,22 +95,22 @@ struct V71AdaptiveEntropyState {
 
     [[nodiscard]] static std::array<float, 4> targets_for_gen(std::uint64_t gen) noexcept {
         if (gen < 150U) {
-            return {0.50F, 0.13F, 0.44F, 0.18F};
+            return {0.46F, 0.100F, 0.36F, 0.18F};
         }
         if (gen < 350U) {
-            return {0.42F, 0.11F, 0.36F, 0.14F};
+            return {0.40F, 0.090F, 0.32F, 0.14F};
         }
-        return {0.34F, 0.085F, 0.28F, 0.10F};
+        return {0.34F, 0.080F, 0.28F, 0.10F};
     }
 
     [[nodiscard]] static std::array<float, 4> caps_for_gen(std::uint64_t gen) noexcept {
         if (gen < 150U) {
-            return {0.008F, 0.012F, 0.015F, 0.010F};
+            return {0.0025F, 0.0025F, 0.0030F, 0.0020F};
         }
         if (gen < 350U) {
-            return {0.006F, 0.010F, 0.012F, 0.008F};
+            return {0.0020F, 0.0020F, 0.0025F, 0.0015F};
         }
-        return {0.004F, 0.008F, 0.010F, 0.006F};
+        return {0.0015F, 0.0015F, 0.0020F, 0.0010F};
     }
 
     void update_after_gen(
@@ -155,7 +155,10 @@ struct V71RlPhaseValues {
         : static_cast<std::uint64_t>(
               std::max(1, (o.total_generations > 0) ? o.total_generations : o.generations)
           );
-    const bool long_run = (tg >= 150U || done_gen >= 150U);
+    const auto pa = static_cast<std::uint64_t>(std::max(1, o.phase_a_gens));
+    const auto pb = static_cast<std::uint64_t>(std::max(1, o.phase_b_gens));
+    const std::uint64_t p_end_b = pa + pb;
+    const bool long_run = (tg >= pa || done_gen >= pa);
     if (!long_run) {
         const float lam = (done_gen * 3U < tg)
             ? o.ppo_lambda_p1
@@ -172,7 +175,7 @@ struct V71RlPhaseValues {
         v.critic_ema_decay = o.critic_ema_decay;
         return v;
     }
-    if (done_gen < 150U) {
+    if (done_gen < pa) {
         v.lambda_sp = o.ppo_lambda_p1;
         v.lambda_lg = o.ppo_lambda_p1;
         v.kl_ema = o.kl_ema_coef;
@@ -182,8 +185,8 @@ struct V71RlPhaseValues {
         v.w_b2b = o.w_b2b_rl;
         v.w_hl21 = o.w_hl21;
         v.critic_ema_decay = o.critic_ema_decay;
-    } else if (done_gen < 350U) {
-        const float t = static_cast<float>(done_gen - 150U) / 200.0F;
+    } else if (done_gen < p_end_b) {
+        const float t = static_cast<float>(done_gen - pa) / static_cast<float>(pb);
         v.lambda_sp = o.ppo_lambda_p1 + t * (o.ppo_lambda_p2 - o.ppo_lambda_p1);
         v.lambda_lg = v.lambda_sp;
         v.kl_ema = o.kl_ema_coef;
@@ -194,7 +197,7 @@ struct V71RlPhaseValues {
         v.w_hl21 = o.w_hl21 * (1.0F - 0.15F * t);
         v.critic_ema_decay = std::min(0.995F, o.critic_ema_decay + 0.002F * t);
     } else {
-        const float t = std::min(1.0F, static_cast<float>(done_gen - 350U) / 150.0F);
+        const float t = std::min(1.0F, static_cast<float>(done_gen - p_end_b) / 150.0F);
         v.lambda_sp = std::min(o.ppo_lambda_p3, 9.0F);
         v.lambda_lg = o.ppo_lambda_p2 + t * (o.ppo_lambda_lg_p3 - o.ppo_lambda_p2);
         v.kl_ema = o.kl_ema_coef * 1.25F;
