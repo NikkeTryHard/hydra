@@ -31,7 +31,8 @@ class AutonomousPipelineTests(unittest.TestCase):
             src = root / "src" / "latest.safetensors"
             _write_fake_safetensors(src, 420)
             _write_fake_safetensors(root / "src" / "latest.ema.safetensors", 420)
-            _write_fake_safetensors(root / "src" / "latest.priv_critic.safetensors", 420)
+            _write_fake_safetensors(root / "src" / "latest.priv.safetensors", 420)
+            _write_fake_safetensors(root / "src" / "latest.priv_ema.safetensors", 420)
             ok, u, msg = apd.verify_checkpoint_and_companions(src)
             self.assertTrue(ok, msg)
             self.assertEqual(u, 420)

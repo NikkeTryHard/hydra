@@ -93,7 +93,7 @@ def verify_checkpoint_and_companions(ckpt_path: Path) -> tuple[bool, int, str]:
     except (OSError, ValueError, struct.error, json.JSONDecodeError) as exc:
         return False, 0, f"unreadable main: {exc}"
     stem = ckpt_path.with_suffix("")
-    for suffix in (".ema.safetensors", ".priv_critic.safetensors", ".priv_critic_ema.safetensors"):
+    for suffix in (".ema.safetensors", ".priv.safetensors", ".priv_ema.safetensors"):
         comp = Path(str(stem) + suffix)
         if comp.exists():
             try:
@@ -111,8 +111,8 @@ def copy_ckpt_with_companions(src: Path, dst: Path) -> None:
     dst_stem = dst.with_suffix("")
     for suffix in (
         ".ema.safetensors",
-        ".priv_critic.safetensors",
-        ".priv_critic_ema.safetensors",
+        ".priv.safetensors",
+        ".priv_ema.safetensors",
         ".vrpo_q.safetensors",
         ".rl_state.json",
     ):
