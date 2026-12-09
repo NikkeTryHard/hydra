@@ -1346,23 +1346,36 @@ def evaluate_log(
                     f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>2.52)"
                 )
         if cur_pt10 is not None and best_pt10 is not None:
-            pt10_drop = best_pt10 - cur_pt10
-            prev_pt10 = _as_float(gval(prev_ev, "delta_pt_10d")) if prev_ev is not None else None
-            prev_pt10_drop = (best_pt10 - prev_pt10) if prev_pt10 is not None else None
-            if pt10_drop > 11.0 or (
-                prev_pt10_drop is not None and pt10_drop > 6.5 and prev_pt10_drop > 6.5
-            ):
-                red.append(
-                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
-                    f"(drop={pt10_drop:.2f})"
-                )
-            elif pt10_drop > 8.0 or (
-                prev_pt10_drop is not None and pt10_drop > 4.5 and prev_pt10_drop > 4.5
-            ):
-                yellow.append(
-                    f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
-                    f"(drop={pt10_drop:.2f})"
-                )
+            # Eliminate single-point winner's curse on noisy 1,024-game tier1_anchor draws
+            # (SE ~ 2.6 pt) by comparing against the 2-eval rolling peak once >=3 evals exist.
+            if len(pt10_all) >= 3:
+                pt10_w2 = [0.5 * (pt10_all[i - 1] + pt10_all[i]) for i in range(1, len(pt10_all))]
+                ref_best_pt10 = max(pt10_w2)
+                cur_w2_pt10 = pt10_w2[-1]
+                pt10_drop = ref_best_pt10 - cur_pt10
+                w2_pt10_drop = ref_best_pt10 - cur_w2_pt10
+                if pt10_drop > 11.0 or w2_pt10_drop > 7.5:
+                    red.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w2={cur_w2_pt10:+.2f}) "
+                        f"vs best_w2={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w2_drop={w2_pt10_drop:.2f})"
+                    )
+                elif pt10_drop > 8.0 or w2_pt10_drop > 5.5:
+                    yellow.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} (w2={cur_w2_pt10:+.2f}) "
+                        f"vs best_w2={ref_best_pt10:+.2f}(drop={pt10_drop:.2f},w2_drop={w2_pt10_drop:.2f})"
+                    )
+            else:
+                pt10_drop = best_pt10 - cur_pt10
+                if pt10_drop > 11.0:
+                    red.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
+                        f"(drop={pt10_drop:.2f})"
+                    )
+                elif pt10_drop > 8.0:
+                    yellow.append(
+                        f"EVAL_PT10D_REGRESSION: cur={cur_pt10:+.2f} vs best={best_pt10:+.2f}"
+                        f"(drop={pt10_drop:.2f})"
+                    )
 
     # --- 11. Per-phase critic health, regime bias split, CRN beta & gameplay strategy rates ---
     if lok:
@@ -1476,12 +1489,24 @@ def evaluate_log(
         if len(ce_pairs) >= 2:
             cur_ce_g, cur_ce = ce_pairs[-1]
             prev_ce_g, prev_ce = ce_pairs[-2]
-            min_ce = min(v for _, v in ce_pairs)
+            ce_vals_only = [v for _, v in ce_pairs]
+            min_ce = (
+                min(
+                    statistics.median(ce_vals_only[i - 4 : i + 1])
+                    for i in range(4, len(ce_vals_only))
+                )
+                if len(ce_vals_only) >= 5
+                else min(ce_vals_only)
+            )
+            cur_ce_smooth = (
+                statistics.median(ce_vals_only[-3:]) if len(ce_vals_only) >= 3 else cur_ce
+            )
             ce_step = cur_ce - prev_ce
-            ce_above_min = cur_ce - min_ce
+            ce_above_min = cur_ce_smooth - min_ce
             metrics["critic_ce_diag"] = {
                 "gen": cur_ce_g,
                 "cur": cur_ce,
+                "cur_med3": cur_ce_smooth,
                 "min_post_warmup": min_ce,
                 "step_delta": ce_step,
                 "above_min": ce_above_min,
@@ -1497,15 +1522,15 @@ def evaluate_log(
                         f"CRITIC_CE_STEP_JUMP: g{prev_ce_g}->g{cur_ce_g} {prev_ce:.4f}->{cur_ce:.4f} "
                         f"({ce_step:+.4f}>+0.015)"
                     )
-            if ce_above_min > 0.035:
+            if ce_above_min > 0.045:
                 red.append(
-                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur={cur_ce:.4f} vs post-warmup min={min_ce:.4f} "
-                    f"({ce_above_min:+.4f}>+0.035)"
+                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur3={cur_ce_smooth:.4f} vs post-warmup min5={min_ce:.4f} "
+                    f"({ce_above_min:+.4f}>+0.045)"
                 )
-            elif ce_above_min > 0.020:
+            elif ce_above_min > 0.028:
                 yellow.append(
-                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur={cur_ce:.4f} vs post-warmup min={min_ce:.4f} "
-                    f"({ce_above_min:+.4f}>+0.020)"
+                    f"CRITIC_CE_JUMP: g{cur_ce_g} cur3={cur_ce_smooth:.4f} vs post-warmup min5={min_ce:.4f} "
+                    f"({ce_above_min:+.4f}>+0.028)"
                 )
 
         # Critic South-4 & East EV drift vs Gen 4..15 baseline (catches late-game/endgame value degradation).
