@@ -868,11 +868,12 @@ def evaluate_log(
             elif w10_pi > -0.0001:
                 yellow.append(f"w10_policy_loss={w10_pi:+.6f}(>-0.0001,near_zero)")
         else:
-            # 1-epoch PPO with CRN-centered advantages has tiny expectation (~-2e-4 +/- 4e-4);
-            # flag genuine sign-flip/divergence rather than 1 positive batch outlier.
-            if w10_pi > 0.0008 or (w10_pi >= 0.00025 and (pi_pos_frac or 0.0) >= 0.70):
+            # 1-epoch PPO with CRN-centered / VRPO advantages at fine-tune LR (~4e-6) has tiny
+            # expectation (~-5e-5) and sample std ~6e-4 (w10 SE ~1.9e-4), so +2.5e-4 is only 1.3σ.
+            # Require >=5σ sustained positive surrogate (>1.0e-3 at >=80% pos, or >2.0e-3) for RED.
+            if w10_pi > 0.0020 or (w10_pi >= 0.0010 and (pi_pos_frac or 0.0) >= 0.80):
                 red.append(f"w10_policy_loss={w10_pi:+.6f}(pos_frac={fmt(pi_pos_frac, '.2f')},1ep)")
-            elif w10_pi >= 0.00015 and (pi_pos_frac or 0.0) >= 0.60:
+            elif w10_pi >= 0.0006 and (pi_pos_frac or 0.0) >= 0.70:
                 yellow.append(
                     f"w10_policy_loss={w10_pi:+.6f}(pos_frac={fmt(pi_pos_frac, '.2f')},1ep)"
                 )
