@@ -1345,4 +1345,70 @@ TEST(V71Phase5Oorasu, Rung1RingSwapConservation10000Moves) {
     EXPECT_EQ(total_moves, 10000);
 }
 
+TEST(V71Phase5Oorasu, Rung1PonderAdaptExactConservation) {
+    mahcu::TableSet table_set{};
+    std::string load_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, load_err)) << load_err;
+    const mahcu::Tables& tables = table_set.view;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::State st{};
+    mahcu::u32 deal = 0U;
+    mahcu::reset_with_seed(tables, st, 0xCAFEBABE1234ULL, deal, ecfg);
+
+    // Advance until Hero (seat 0) has a 14-tile draw state, then synthesize the exact pre-draw
+    // 13-tile public state (as seen right before Hero's draw during opponent think time).
+    int hero = static_cast<int>(st.current_player) & 3;
+    mahcu::State pre = st;
+    int drawn_t37 = static_cast<int>(st.round.last_draw);
+    ASSERT_GE(drawn_t37, 0);
+    ASSERT_LT(drawn_t37, mahcu::kTileTypesWithRed);
+    ASSERT_GT(pre.players.hand_with_red[hero][drawn_t37], 0);
+    --pre.players.hand_with_red[hero][drawn_t37];
+    mahcu::set_hand34(pre.players, hero);
+    ++pre.round.next_deck_ix;
+
+    constexpr int kWorlds = 64;
+    V71BeliefSampleResult prev_worlds{};
+    sample_v71_belief_worlds_host(
+        pre,
+        hero,
+        nullptr,
+        nullptr,
+        nullptr,
+        kWorlds,
+        0x11223344ULL,
+        prev_worlds
+    );
+    const V71PonderSlotKey prev_key = make_v71_ponder_key(pre, hero);
+
+    // 1. Exact same state (claim-turn / pre-draw reuse) => 100% survival & exact conservation.
+    V71BeliefSampleResult same_out{};
+    const int surv_same =
+        adapt_v71_pondered_worlds(pre, hero, prev_key, prev_worlds, 0x55AAULL, same_out);
+    EXPECT_EQ(surv_same, kWorlds);
+    for (int k = 0; k < kWorlds; ++k) {
+        std::string err;
+        ASSERT_TRUE(verify_v71_belief_world_conservation(pre, hero, same_out, k, &err))
+            << "same k=" << k << " err=" << err;
+    }
+
+    // 2. Hero draw transition => exact wall-bag subtraction + SMC resample & 100% conservation.
+    V71BeliefSampleResult draw_out{};
+    const int surv_draw =
+        adapt_v71_pondered_worlds(st, hero, prev_key, prev_worlds, 0x998877ULL, draw_out);
+    EXPECT_GE(surv_draw, kWorlds / 4);
+    for (int k = 0; k < kWorlds; ++k) {
+        std::string err;
+        ASSERT_TRUE(verify_v71_belief_world_conservation(st, hero, draw_out, k, &err))
+            << "draw k=" << k << " err=" << err;
+    }
+
+    // 3. Incompatible state (different round) => clean -1 fallback.
+    mahcu::State bad = st;
+    bad.round.round = static_cast<mahcu::i8>(bad.round.round + 1);
+    V71BeliefSampleResult bad_out{};
+    EXPECT_EQ(adapt_v71_pondered_worlds(bad, hero, prev_key, prev_worlds, 0x1ULL, bad_out), -1);
+}
+
 }  // namespace

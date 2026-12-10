@@ -12,6 +12,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -340,6 +341,15 @@ struct V71Rung1SearchRunner::Impl {
 
     std::unique_ptr<V71PolicyParams> magnet_model;
     std::vector<std::unique_ptr<V71PolicyParams>> opp_models;
+
+    struct PonderSlotState {
+        V71PonderSlotKey key{};
+        V71BeliefSampleResult worlds{};
+        int sweeps = 0;
+        bool valid = false;
+    };
+
+    std::unordered_map<std::uint32_t, PonderSlotState> ponder_slots;
 
     V71BeliefSampleResult sampled{};
     PinnedBuf<std::uint32_t> h_bcur_pin;
@@ -2426,6 +2436,7 @@ struct V71Rung1SearchRunner::Impl {
         int live_wall,
         std::uint64_t base_seed,
         bool want_vrpo,
+        bool r0_ponder_preloaded,
         std::chrono::steady_clock::time_point t_start,
         const V71Rung1SearchConfig& cfg,
         V71Rung1SearchStats& stats
@@ -2449,7 +2460,9 @@ struct V71Rung1SearchRunner::Impl {
                 static_cast<void>(sample_inject_and_dealin(root, hero, re, r_seed, max_k, stats));
             }
             std::vector<float> sw(k_sz, 1.0F / static_cast<float>(max_k));
-            if (cfg.mcmc_steps > 0) {
+            if (r == 0 && r0_ponder_preloaded) {
+                // Worlds already converged via deep opponent-turn MCMC pondering.
+            } else if (cfg.mcmc_steps > 0) {
                 refine_worlds_mcmc(root, hero, re, r_seed, max_k, cfg, stats);
             } else {
                 sw = compute_sir_riichi_weights(root, hero, max_k, cfg, stats);
@@ -2688,6 +2701,95 @@ struct V71Rung1SearchRunner::Impl {
         );
     }
 
+    bool try_load_pondered_worlds(
+        std::uint32_t ponder_slot,
+        const mahcu::State& root,
+        int hero,
+        std::uint64_t seed,
+        V71Rung1SearchStats& stats
+    ) {
+        if (ponder_slot == V71Rung1SearchRunner::kUnsetPonderSlot) {
+            return false;
+        }
+        const auto it = ponder_slots.find(ponder_slot);
+        if (it == ponder_slots.end() || !it->second.valid ||
+            it->second.worlds.num_worlds != max_k) {
+            return false;
+        }
+        V71BeliefSampleResult adapted{};
+        const int surv =
+            adapt_v71_pondered_worlds(root, hero, it->second.key, it->second.worlds, seed, adapted);
+        it->second.valid = false;
+        if (surv < 0) {
+            return false;
+        }
+        sampled = std::move(adapted);
+        upload_and_inject_sampled_worlds(root, hero, max_k);
+        ++stats.ponder_hits;
+        return true;
+    }
+
+    int run_ponder_step(
+        std::uint32_t slot,
+        const mahcu::State& pub_state,
+        int mcmc_steps,
+        std::uint64_t seed,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        if (max_k < 4 || mcmc_steps <= 0 || tables_ptr == nullptr) {
+            return 0;
+        }
+        const int hero = static_cast<int>(pub_state.current_player) & 3;
+        mahcu::State probe = pub_state;
+        bool any_legal = false;
+        for (int a = 0; a < mahcu::kMaxActions; ++a) {
+            if (probe.legal_action_mask[a] != 0) {
+                any_legal = true;
+                break;
+            }
+        }
+        if (!any_legal) {
+            probe.legal_action_mask[mahcu::kActionPass] = 1;
+            probe.players.legal_action_mask[hero][mahcu::kActionPass] = 1;
+        }
+        const RootEvalOut re = eval_root_with_beliefs(probe, hero, /*is_all_last=*/false);
+        const V71PonderSlotKey cur_key = make_v71_ponder_key(pub_state, hero);
+        PonderSlotState& ps = ponder_slots[slot];
+        const bool same_state = ps.valid && ps.worlds.num_worlds == max_k &&
+            ps.key.hero_seat == cur_key.hero_seat && ps.key.round == cur_key.round &&
+            ps.key.honba == cur_key.honba && ps.key.live_wall == cur_key.live_wall &&
+            ps.key.total_discards == cur_key.total_discards &&
+            ps.key.total_melds == cur_key.total_melds && ps.key.dora_len == cur_key.dora_len &&
+            ps.key.hero_hand37 == cur_key.hero_hand37;
+        if (same_state) {
+            sampled = ps.worlds;
+        } else {
+            sample_v71_belief_worlds_host(
+                pub_state,
+                hero,
+                re.has_beliefs ? re.b1.data() : nullptr,
+                re.has_beliefs ? re.b2a.data() : nullptr,
+                re.has_beliefs ? re.b2b.data() : nullptr,
+                max_k,
+                seed,
+                sampled
+            );
+            ps.sweeps = 0;
+        }
+        V71Rung1SearchConfig pcfg = cfg;
+        pcfg.mcmc_steps = mcmc_steps;
+        pcfg.mcmc_tedashi = true;
+        pcfg.mcmc_anchor_frac = std::clamp(cfg.mcmc_anchor_frac, 0.0F, 0.5F);
+        refine_worlds_mcmc(pub_state, hero, re, seed, max_k, pcfg, stats);
+        ps.key = cur_key;
+        ps.worlds = sampled;
+        ps.sweeps += mcmc_steps;
+        ps.valid = true;
+        ++stats.ponder_steps;
+        return ps.sweeps;
+    }
+
     int select_with_root(
         const mahcu::State& root,
         int hero,
@@ -2695,6 +2797,7 @@ struct V71Rung1SearchRunner::Impl {
         const RootEvalOut& re,
         std::uint64_t turn_seed,
         mahcu::DealInTable34* dealin_out,
+        std::uint32_t ponder_slot,
         std::chrono::steady_clock::time_point t_start,
         const V71Rung1SearchConfig& cfg,
         V71Rung1SearchStats& stats
@@ -2778,8 +2881,16 @@ struct V71Rung1SearchRunner::Impl {
         const bool use_sh = want_rollout && !want_vrpo && cfg.stage1_worlds > 0 &&
             cfg.stage1_worlds < max_k && re.lc >= 2;
         const int init_k = use_sh ? std::clamp(cfg.stage1_worlds, 2, max_k) : max_k;
-        const mahcu::DealInTable34 h_dealin =
-            sample_inject_and_dealin(root, hero, re, turn_seed, init_k, stats);
+        bool r0_ponder_preloaded = false;
+        mahcu::DealInTable34 h_dealin{};
+        if (!use_sh && try_load_pondered_worlds(ponder_slot, root, hero, turn_seed, stats)) {
+            r0_ponder_preloaded = true;
+            worlds_batch.compute_analytical_dealin_table_async(hero, max_k, d_dealin, stream);
+            cp_async(&h_dealin, d_dealin, sizeof(h_dealin), cudaMemcpyDeviceToHost, stream);
+            cuda_check(cudaStreamSynchronize(stream), "r1 ponder dealin sync");
+        } else {
+            h_dealin = sample_inject_and_dealin(root, hero, re, turn_seed, init_k, stats);
+        }
         if (dealin_out != nullptr) {
             *dealin_out = h_dealin;
         }
@@ -2856,14 +2967,24 @@ struct V71Rung1SearchRunner::Impl {
                     std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
                 return finish_return(re.top1);
             }
-            static_cast<void>(sample_inject_and_dealin(
-                root,
-                hero,
-                re,
-                turn_seed ^ 0x9E3779B97F4A7C15ULL,
-                max_k,
-                stats
-            ));
+            if (try_load_pondered_worlds(
+                    ponder_slot,
+                    root,
+                    hero,
+                    turn_seed ^ 0x9E3779B97F4A7C15ULL,
+                    stats
+                )) {
+                r0_ponder_preloaded = true;
+            } else {
+                static_cast<void>(sample_inject_and_dealin(
+                    root,
+                    hero,
+                    re,
+                    turn_seed ^ 0x9E3779B97F4A7C15ULL,
+                    max_k,
+                    stats
+                ));
+            }
         } else {
             top_cands = build_cands(max_m, 0.0F);
         }
@@ -2876,6 +2997,7 @@ struct V71Rung1SearchRunner::Impl {
             live_wall,
             turn_seed ^ 0x9E3779B97F4A7C15ULL,
             want_vrpo,
+            r0_ponder_preloaded,
             t_start,
             cfg,
             stats
@@ -2900,7 +3022,8 @@ V71Rung1SearchRunner::~V71Rung1SearchRunner() = default;
 int V71Rung1SearchRunner::select_action(
     const mahcu::State& root,
     std::uint64_t turn_seed,
-    mahcu::DealInTable34* dealin_out
+    mahcu::DealInTable34* dealin_out,
+    std::uint32_t ponder_slot
 ) {
     const auto t_start = std::chrono::steady_clock::now();
     ++stats_.total_turns;
@@ -2914,6 +3037,7 @@ int V71Rung1SearchRunner::select_action(
         re,
         turn_seed,
         dealin_out,
+        ponder_slot,
         t_start,
         cfg_,
         stats_
@@ -2924,7 +3048,8 @@ int V71Rung1SearchRunner::select_action_precomputed(
     const mahcu::State& root,
     const V71PrecomputedRoot& pre,
     std::uint64_t turn_seed,
-    mahcu::DealInTable34* dealin_out
+    mahcu::DealInTable34* dealin_out,
+    std::uint32_t ponder_slot
 ) {
     const auto t_start = std::chrono::steady_clock::now();
     ++stats_.total_turns;
@@ -2940,10 +3065,24 @@ int V71Rung1SearchRunner::select_action_precomputed(
         re,
         turn_seed,
         dealin_out,
+        ponder_slot,
         t_start,
         cfg_,
         stats_
     );
+}
+
+int V71Rung1SearchRunner::ponder_step(
+    std::uint32_t slot,
+    const mahcu::State& pub_state,
+    int mcmc_steps,
+    std::uint64_t seed
+) {
+    return impl_->run_ponder_step(slot, pub_state, mcmc_steps, seed, cfg_, stats_);
+}
+
+void V71Rung1SearchRunner::clear_ponder_slot(std::uint32_t slot) noexcept {
+    impl_->ponder_slots.erase(slot);
 }
 
 }  // namespace hydra3::v71

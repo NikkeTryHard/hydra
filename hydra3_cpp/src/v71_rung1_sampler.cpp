@@ -1042,4 +1042,161 @@ float propose_v71_ringswap_world(
     return (log_b1(fx, v) + log_b1(fy, u)) - (log_b1(fx, u) + log_b1(fy, v));
 }
 
+V71PonderSlotKey make_v71_ponder_key(const mahcu::State& st, int hero_seat) noexcept {
+    V71PonderSlotKey k{};
+    const int hero = hero_seat & 3;
+    k.hero_seat = hero;
+    k.round = static_cast<int>(st.round.round);
+    k.honba = static_cast<int>(st.round.honba);
+    k.live_wall =
+        std::clamp<int>(st.round.next_deck_ix - static_cast<int>(st.round.last_deck_ix) + 1, 0, 70);
+    int disc = 0;
+    int melds = 0;
+    for (int p = 0; p < 4; ++p) {
+        disc += std::clamp<int>(st.players.discard_counts[p], 0, mahcu::kMaxRiverTiles);
+        melds += std::clamp<int>(st.players.meld_counts[p], 0, mahcu::kMaxMelds);
+    }
+    k.total_discards = disc;
+    k.total_melds = melds;
+    int dlen = 0;
+    for (int i = 0; i < mahcu::kMaxDoraIndicators; ++i) {
+        if (st.round.dora_indicators[i] >= 0) {
+            ++dlen;
+        }
+    }
+    k.dora_len = dlen;
+    for (int t = 0; t < mahcu::kTileTypesWithRed; ++t) {
+        k.hero_hand37[static_cast<std::size_t>(t)] = st.players.hand_with_red[hero][t];
+    }
+    return k;
+}
+
+int adapt_v71_pondered_worlds(
+    const mahcu::State& root,
+    int hero_seat,
+    const V71PonderSlotKey& prev_key,
+    const V71BeliefSampleResult& prev_worlds,
+    std::uint64_t resample_seed,
+    V71BeliefSampleResult& out_worlds
+) {
+    const int k_n = prev_worlds.num_worlds;
+    if (k_n <= 0 || prev_key.hero_seat < 0) {
+        return -1;
+    }
+    const int hero = hero_seat & 3;
+    const V71PonderSlotKey cur = make_v71_ponder_key(root, hero);
+    if (cur.hero_seat != prev_key.hero_seat || cur.round != prev_key.round ||
+        cur.honba != prev_key.honba || cur.total_discards != prev_key.total_discards ||
+        cur.total_melds != prev_key.total_melds || cur.dora_len != prev_key.dora_len) {
+        return -1;
+    }
+
+    int added_t37 = -1;
+    int total_diff = 0;
+    bool ok_diff = true;
+    for (int t = 0; t < mahcu::kTileTypesWithRed; ++t) {
+        const auto ut = static_cast<std::size_t>(t);
+        const int d =
+            static_cast<int>(cur.hero_hand37[ut]) - static_cast<int>(prev_key.hero_hand37[ut]);
+        if (d < 0 || d > 1) {
+            ok_diff = false;
+            break;
+        }
+        if (d == 1) {
+            added_t37 = t;
+            ++total_diff;
+        }
+    }
+    if (!ok_diff || total_diff > 1) {
+        return -1;
+    }
+
+    if (total_diff == 0) {
+        if (cur.live_wall != prev_key.live_wall) {
+            return -1;
+        }
+        out_worlds = prev_worlds;
+        if (!verify_v71_belief_world_conservation(root, hero, out_worlds, 0)) {
+            return -1;
+        }
+        return k_n;
+    }
+
+    // Hero drew exactly 1 tile `added_t37` from the live wall.
+    if (cur.live_wall != prev_key.live_wall - 1 || added_t37 < 0) {
+        return -1;
+    }
+    const int df = mahcu::to_tile_type(added_t37);
+    const bool is_red = mahcu::is_red_tile(added_t37);
+    int rsuit = -1;
+    for (int s = 0; s < 3; ++s) {
+        if (df == kRed5Face[static_cast<std::size_t>(s)]) {
+            rsuit = s;
+        }
+    }
+
+    out_worlds = prev_worlds;
+    std::vector<int> survivors;
+    survivors.reserve(static_cast<std::size_t>(k_n));
+    for (int k = 0; k < k_n; ++k) {
+        const auto ku = static_cast<std::size_t>(k);
+        std::uint8_t& wc = out_worlds.wall_bag_34[ku * kFaces + static_cast<std::size_t>(df)];
+        const std::uint8_t wa =
+            (rsuit >= 0) ? out_worlds.wall_aka_3[ku * 3U + static_cast<std::size_t>(rsuit)] : 0U;
+        const bool ok = is_red ? (wc >= 1U && wa >= 1U) : (wc >= 1U && (rsuit < 0 || wc > wa));
+        if (ok) {
+            --wc;
+            if (is_red && rsuit >= 0) {
+                out_worlds.wall_aka_3[ku * 3U + static_cast<std::size_t>(rsuit)] = 0U;
+            }
+            survivors.push_back(k);
+        }
+    }
+
+    const int n_surv = static_cast<int>(survivors.size());
+    if (n_surv < std::max(1, k_n / 4)) {
+        return -1;
+    }
+
+    std::vector<std::uint8_t> is_surv(static_cast<std::size_t>(k_n), 0U);
+    for (int s : survivors) {
+        is_surv[static_cast<std::size_t>(s)] = 1U;
+    }
+    FastRng rng{resample_seed ^ 0xD1B54A32D192ED03ULL};
+    for (int k = 0; k < k_n; ++k) {
+        const auto ku = static_cast<std::size_t>(k);
+        if (is_surv[ku] != 0U) {
+            continue;
+        }
+        const auto src_k = static_cast<std::size_t>(
+            survivors[static_cast<std::size_t>(rng.next_u64() % static_cast<std::uint64_t>(n_surv))]
+        );
+        std::copy_n(
+            out_worlds.opp_hands_3x34.data() + src_k * 3U * kFaces,
+            3U * kFaces,
+            out_worlds.opp_hands_3x34.data() + ku * 3U * kFaces
+        );
+        std::copy_n(
+            out_worlds.opp_aka_3x3.data() + src_k * 3U * 3U,
+            3U * 3U,
+            out_worlds.opp_aka_3x3.data() + ku * 3U * 3U
+        );
+        std::copy_n(
+            out_worlds.wall_bag_34.data() + src_k * kFaces,
+            kFaces,
+            out_worlds.wall_bag_34.data() + ku * kFaces
+        );
+        std::copy_n(
+            out_worlds.wall_aka_3.data() + src_k * 3U,
+            3U,
+            out_worlds.wall_aka_3.data() + ku * 3U
+        );
+        out_worlds.world_seeds[ku] = rng.next_u64();
+    }
+    if (!verify_v71_belief_world_conservation(root, hero, out_worlds, 0)) {
+        return -1;
+    }
+    return n_surv;
+}
+
 }  // namespace hydra3::v71

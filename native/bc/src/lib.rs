@@ -1331,6 +1331,51 @@ pub unsafe extern "C" fn h3_mjai_session_oorasu_meta(
     }
 }
 
+/// Feeds incremental MJAI JSON events into `slot` without encoding a Hero decision (for pondering).
+///
+/// # Safety
+/// `s` must be a valid non-null `H3MjaiSession`. If `events_len > 0`, `events_json` must point to
+/// `events_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn h3_mjai_session_feed(
+    s: *mut H3MjaiSession,
+    slot: u32,
+    events_json: *const c_char,
+    events_len: usize,
+) -> c_int {
+    clear_last_error();
+    if s.is_null() {
+        set_last_error("session must not be null".to_owned());
+        return -1;
+    }
+    let evs = if events_len == 0 {
+        ""
+    } else {
+        if events_json.is_null() {
+            set_last_error("events_json null with non-zero length".to_owned());
+            return -1;
+        }
+        // SAFETY: Caller guaranteed `events_json` points to `events_len` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(events_json.cast::<u8>(), events_len) };
+        match std::str::from_utf8(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("events_json invalid utf-8: {e}"));
+                return -1;
+            }
+        }
+    };
+    // SAFETY: Caller passed a valid live mutable `H3MjaiSession` pointer.
+    let sess = unsafe { &mut *s };
+    match sess.feed(slot as usize, evs) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(e);
+            -1
+        }
+    }
+}
+
 /// Reads zero-leakage public table state + focal Hero hand for `slot` (used by Rung-1 search).
 ///
 /// # Safety

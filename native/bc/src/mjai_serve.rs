@@ -821,6 +821,10 @@ impl H3MjaiSession {
         if slot >= self.slots.len() { self.slots.resize_with(slot + 1, || None); }
         self.slots[slot] = Some(LiveGame::new(pid, self.v71_table)?); Ok(())
     }
+    pub(crate) fn feed(&mut self, slot: usize, evs: &str) -> Result<(), String> {
+        let g = self.slots.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| format!("slot {slot} uninitialized"))?;
+        g.feed_events(evs)
+    }
     pub(crate) fn encode(&mut self, slot: usize, evs: &str) -> Result<EncodedDecision, String> {
         let g = self.slots.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| format!("slot {slot} uninitialized"))?;
         g.feed_events(evs)?; g.encode_current()

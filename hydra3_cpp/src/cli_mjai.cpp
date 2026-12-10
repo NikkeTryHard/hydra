@@ -539,6 +539,9 @@ struct MjaiServer {
         if (h3_mjai_session_reset_game(slot_session(slot), slot, pid) != 0) {
             throw std::runtime_error(h3_bc_last_error());
         }
+        if (rung1_searcher) {
+            rung1_searcher->clear_ponder_slot(slot);
+        }
         if (slot >= slots.size()) {
             slots.resize(static_cast<std::size_t>(slot) + 1U, kUnsetSeat);
         }
@@ -773,7 +776,7 @@ std::uint8_t MjaiServer::maybe_rung1_override(
     }
     const std::uint64_t tseed = opt.seed ^ ((++rung1_turn_seq) * 0x9E3779B97F4A7C15ULL) ^
         (static_cast<std::uint64_t>(slot) << 32U);
-    const int chosen = rung1_searcher->select_action_precomputed(mst, pre, tseed);
+    const int chosen = rung1_searcher->select_action_precomputed(mst, pre, tseed, nullptr, slot);
     for (std::size_t k = 0U; k < dlc; ++k) {
         if (std::cmp_equal(h_ai[i * max_cand + k], chosen)) {
             return static_cast<std::uint8_t>(chosen);
@@ -1000,6 +1003,8 @@ bool MjaiServer::handle_line(std::string_view line) {
     std::string op;
     std::uint32_t slot = kUnsetSlot;
     std::uint8_t pid = kUnsetSeat;
+    std::string ev;
+    int mcmc_steps = 8;
     std::vector<std::uint8_t> pids;
     std::vector<StateReq> states;
     c.list('{', '}', [&] {
@@ -1011,6 +1016,11 @@ bool MjaiServer::handle_line(std::string_view line) {
             slot = static_cast<std::uint32_t>(c.u64(kMaxSlot));
         } else if (k == "player_id") {
             pid = static_cast<std::uint8_t>(c.u64(3ULL));
+        } else if (k == "events" || k == "events_delta") {
+            c.ws();
+            ev = (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str() : std::string(c.skip_val());
+        } else if (k == "mcmc_steps") {
+            mcmc_steps = static_cast<int>(c.u64(64ULL));
         } else if (k == "player_ids") {
             c.list('[', ']', [&] {
                 pids.push_back(static_cast<std::uint8_t>(c.u64(3ULL)));
@@ -1025,6 +1035,32 @@ bool MjaiServer::handle_line(std::string_view line) {
     });
     if (op == "quit") {
         return false;
+    }
+    if (op == "feed" || op == "ponder") {
+        if (slot == kUnsetSlot) {
+            throw std::runtime_error(op + " requires slot/index");
+        }
+        if (pid < 4U && (slot >= slots.size() || slots[slot] != pid)) {
+            reset_slot(slot, pid);
+        }
+        if (!ev.empty() &&
+            h3_mjai_session_feed(slot_session(slot), slot, ev.data(), ev.size()) != 0) {
+            throw std::runtime_error(h3_bc_last_error());
+        }
+        int sweeps = 0;
+        if (op == "ponder" && rung1_searcher) {
+            H3MjaiPublicState pub{};
+            if (h3_mjai_session_public_state(slot_session(slot), slot, &pub) == 0 &&
+                pub.valid != 0U) {
+                const mahcu::State mst = v71::mahcu_state_from_mjai_public(pub, rung1_tables.view);
+                const std::uint64_t pseed = opt.seed ^
+                    ((++rung1_turn_seq) * 0xBF58476D1CE4E5B9ULL) ^
+                    (static_cast<std::uint64_t>(slot) << 32U);
+                sweeps = rung1_searcher->ponder_step(slot, mst, mcmc_steps, pseed);
+            }
+        }
+        write_line(R"({"ok":true,"sweeps":)" + std::to_string(sweeps) + "}");
+        return true;
     }
     if (op == "react_batch") {
         std::string reply = R"({"reactions":[)";

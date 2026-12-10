@@ -88,6 +88,8 @@ struct V71Rung1SearchStats {
     std::uint64_t mcmc_turns = 0U;
     std::uint64_t mcmc_proposals = 0U;
     std::uint64_t mcmc_accepts = 0U;
+    std::uint64_t ponder_steps = 0U;
+    std::uint64_t ponder_hits = 0U;
     std::uint64_t sparta_overrides = 0U;
     std::uint64_t sparta_vetoes = 0U;
     double total_ms = 0.0;
@@ -163,6 +165,33 @@ void sample_v71_belief_worlds_host(
     std::uint8_t* dst_wall_aka_3
 ) noexcept;
 
+// Key identifying the public table state + Hero hand of a pondered K-world belief bank.
+struct V71PonderSlotKey {
+    int hero_seat = -1;
+    int round = -1;
+    int honba = -1;
+    int live_wall = -1;
+    int total_discards = -1;
+    int total_melds = -1;
+    int dora_len = -1;
+    std::array<std::int8_t, mahcu::kTileTypesWithRed> hero_hand37{};
+};
+
+[[nodiscard]] V71PonderSlotKey make_v71_ponder_key(const mahcu::State& st, int hero_seat) noexcept;
+
+// Adapts a pondered K-world belief bank from `prev_key` (opponent turn / pre-draw) to `root`
+// (Hero claim or draw turn), preserving 100% exact 136-tile & red-5 conservation via exact
+// wall-draw subtraction + SMC resampling of non-surviving particles.
+// Returns surviving particle count (>= 0) on success, or -1 if incompatible / <25% survival.
+[[nodiscard]] int adapt_v71_pondered_worlds(
+    const mahcu::State& root,
+    int hero_seat,
+    const V71PonderSlotKey& prev_key,
+    const V71BeliefSampleResult& prev_worlds,
+    std::uint64_t resample_seed,
+    V71BeliefSampleResult& out_worlds
+);
+
 // Precomputed root actor + belief forward outputs supplied by batched multi-game evaluators
 // to bypass redundant batch=1 root inference inside V71Rung1SearchRunner.
 struct V71PrecomputedRoot {
@@ -192,11 +221,14 @@ public:
     V71Rung1SearchRunner(V71Rung1SearchRunner&&) = delete;
     V71Rung1SearchRunner& operator=(V71Rung1SearchRunner&&) = delete;
 
+    static constexpr std::uint32_t kUnsetPonderSlot = 0xFFFFFFFFU;
+
     // Selects a legal v7.1 fused-Riichi action (0..124) for `root.current_player`.
     [[nodiscard]] int select_action(
         const mahcu::State& root,
         std::uint64_t turn_seed,
-        mahcu::DealInTable34* dealin_out = nullptr
+        mahcu::DealInTable34* dealin_out = nullptr,
+        std::uint32_t ponder_slot = kUnsetPonderSlot
     );
 
     // Same as select_action, reusing batched root actor+belief outputs to skip batch=1 root fwd.
@@ -204,8 +236,21 @@ public:
         const mahcu::State& root,
         const V71PrecomputedRoot& pre,
         std::uint64_t turn_seed,
-        mahcu::DealInTable34* dealin_out = nullptr
+        mahcu::DealInTable34* dealin_out = nullptr,
+        std::uint32_t ponder_slot = kUnsetPonderSlot
     );
+
+    // Opponent-turn persistent SMC + RingSwap MCMC belief pondering for `slot`.
+    // Runs `mcmc_steps` sweeps on `pub_state` during opponent think time and caches converged
+    // worlds for instant zero-latency reuse when Hero's turn arrives. Returns total sweeps cached.
+    [[nodiscard]] int ponder_step(
+        std::uint32_t slot,
+        const mahcu::State& pub_state,
+        int mcmc_steps,
+        std::uint64_t seed
+    );
+
+    void clear_ponder_slot(std::uint32_t slot) noexcept;
 
     [[nodiscard]] const V71Rung1SearchConfig& config() const noexcept {
         return cfg_;

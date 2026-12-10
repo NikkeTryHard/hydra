@@ -258,6 +258,12 @@ typedef struct H3MjaiPublicState {
     uint8_t legal_mask[87];
 } H3MjaiPublicState;
 
+int h3_mjai_session_feed(
+    H3MjaiSession* s,
+    uint32_t slot,
+    const char* events_json,
+    size_t events_len
+);
 int h3_mjai_session_public_state(
     const H3MjaiSession* s,
     uint32_t slot,
