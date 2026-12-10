@@ -94,6 +94,9 @@ struct EvalState {
     std::vector<std::uint16_t> h_slot;
     std::vector<std::uint8_t> h_u8;
     std::vector<std::uint32_t> h_off, cand_rows, ref_rows;
+    std::array<const V71PolicyParams*, 3> mixed_ref_p{nullptr, nullptr, nullptr};
+    std::array<std::vector<std::uint32_t>, 3> mixed_rows;
+    int mixed_block_base = 0;
     std::vector<std::int8_t> h_desc;
     std::vector<float> h_logits;
     std::vector<std::int32_t> h_act;
@@ -355,8 +358,16 @@ void apply_eval_oorasu_device_logits(
     }
 }
 
-void eval_side(EvalState& st, mahcu::CudaBatch& batch, bool ic, int ac, cudaStream_t s) {
-    const auto& rows = ic ? st.cand_rows : st.ref_rows;
+void eval_side_with_model(
+    EvalState& st,
+    mahcu::CudaBatch& batch,
+    const std::vector<std::uint32_t>& rows,
+    const V71PolicyParams& model_p,
+    V71ForwardWorkspace& ws,
+    bool apply_oorasu,
+    int ac,
+    cudaStream_t s
+) {
     if (rows.empty() || ac <= 0) {
         return;
     }
@@ -366,8 +377,8 @@ void eval_side(EvalState& st, mahcu::CudaBatch& batch, bool ic, int ac, cudaStre
     const auto& g = st.gv;
     const V71ForwardInputs fi{g.dst_tok_f32, g.dst_desc, g.dst_off, g.dst_lc, nullptr, ns, ac, ac};
     const V71ForwardOutputs fo{st.d_logits, nullptr, nullptr, nullptr};
-    st.runner->forward(ic ? *st.cand_p : *st.ref_p, ic ? *st.ws_cand : *st.ws_ref, fi, fo, s);
-    if (ic && st.oorasu && st.oorasu->enabled()) {
+    st.runner->forward(model_p, ws, fi, fo, s);
+    if (apply_oorasu && st.oorasu && st.oorasu->enabled()) {
         apply_eval_oorasu_device_logits(st, batch, st.d_idx, g, st.d_logits, ns, ac, s);
     }
     cp(st.h_logits.data(), st.d_logits, static_cast<std::size_t>(ac) * 4U, kD2H, s);
@@ -391,6 +402,19 @@ void eval_side(EvalState& st, mahcu::CudaBatch& batch, bool ic, int ac, cudaStre
         st.h_act[st.h_slot[du]] = static_cast<std::uint8_t>(st.h_desc[cr]);
         record_combat(st, du, bk);
     }
+}
+
+void eval_side(EvalState& st, mahcu::CudaBatch& batch, bool ic, int ac, cudaStream_t s) {
+    eval_side_with_model(
+        st,
+        batch,
+        ic ? st.cand_rows : st.ref_rows,
+        ic ? *st.cand_p : *st.ref_p,
+        ic ? *st.ws_cand : *st.ws_ref,
+        ic,
+        ac,
+        s
+    );
 }
 
 void run_eval_side_gpu(
@@ -537,8 +561,15 @@ void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
         std::fill_n(st.h_act.begin(), g, 0);
         st.cand_rows.clear();
         st.ref_rows.clear();
+        const bool is_mixed = (st.mixed_ref_p[0] != nullptr);
+        if (is_mixed) {
+            for (auto& mr : st.mixed_rows) {
+                mr.clear();
+            }
+        }
         int ca = 0;
         int ra = 0;
+        std::array<int, 3> ma{0, 0, 0};
         for (int d = 0; d < na; ++d) {
             const auto du = static_cast<std::size_t>(d);
             const auto lc = static_cast<int>(st.h_u8[st.g_stride + du]);
@@ -548,13 +579,40 @@ void run_chunk(EvalState& st, mahcu::CudaBatch& batch, int g, cudaStream_t s) {
                 st.h_act[st.h_slot[du]] = static_cast<std::uint8_t>(st.h_desc[cr]);
                 record_combat(st, du, 0);
             } else if (lc > 1) {
-                const bool ic = ((sl & 3) == static_cast<int>(st.h_u8[du]));
-                (ic ? st.cand_rows : st.ref_rows).push_back(static_cast<std::uint32_t>(d));
-                (ic ? ca : ra) += lc;
+                const int seat = static_cast<int>(st.h_u8[du]);
+                const bool ic = ((sl & 3) == seat);
+                if (ic) {
+                    st.cand_rows.push_back(static_cast<std::uint32_t>(d));
+                    ca += lc;
+                } else if (is_mixed) {
+                    const int rel = (seat - (sl & 3) + 4) & 3;
+                    const int blk = st.mixed_block_base + (sl >> 2);
+                    const auto oi = static_cast<std::size_t>(((rel - 1) + blk) % 3);
+                    st.mixed_rows[oi].push_back(static_cast<std::uint32_t>(d));
+                    ma[oi] += lc;
+                } else {
+                    st.ref_rows.push_back(static_cast<std::uint32_t>(d));
+                    ra += lc;
+                }
             }
         }
         eval_side(st, batch, true, ca, s);
-        eval_side(st, batch, false, ra, s);
+        if (is_mixed) {
+            for (std::size_t oi = 0U; oi < 3U; ++oi) {
+                eval_side_with_model(
+                    st,
+                    batch,
+                    st.mixed_rows[oi],
+                    *st.mixed_ref_p[oi],
+                    *st.ws_ref,
+                    false,
+                    ma[oi],
+                    s
+                );
+            }
+        } else {
+            eval_side(st, batch, false, ra, s);
+        }
         cp(views.ext_actions, st.h_act.data(), static_cast<std::size_t>(g) * 4U, kH2D, s);
         batch.step_cohort_async(views.ext_actions, s, true);
     }
@@ -660,6 +718,35 @@ void finalize_eval(V71EvalResult& out, const EvalPartial& st, int blocks, std::u
     }
 }
 
+void init_mixed_refs(
+    EvalState& st,
+    const V71PolicyParams& cand_p,
+    const std::array<const V71PolicyParams*, 3>& mixed_refs,
+    PrecisionMode eval_precision,
+    cudaStream_t stream,
+    std::array<std::unique_ptr<V71PolicyParams>, 3>& mixed_cp
+) {
+    for (std::size_t oi = 0U; oi < 3U; ++oi) {
+        const V71PolicyParams* src = mixed_refs[oi];
+        if (src == nullptr) {
+            throw std::invalid_argument("mixed_refs requires 3 non-null opponent models");
+        }
+        if (!workspace_configs_match(cand_p.config(), src->config())) {
+            throw std::invalid_argument("mixed_refs opponent config must match candidate");
+        }
+        if (src->precision() != eval_precision) {
+            mixed_cp[oi] = std::make_unique<V71PolicyParams>(src->config(), eval_precision);
+            cp(mixed_cp[oi]->f32_base(), src->f32_base(), src->total_numel() * 4U, kD2D, stream);
+            if (eval_precision == PrecisionMode::Bf16Sr) {
+                mixed_cp[oi]->sync_bf16_from_f32(false, 0ULL, 0U, stream);
+            }
+            st.mixed_ref_p[oi] = mixed_cp[oi].get();
+        } else {
+            st.mixed_ref_p[oi] = src;
+        }
+    }
+}
+
 EvalPartial run_eval_block_range(
     const mahcu::Tables& tables,
     const V71PolicyParams& candidate,
@@ -671,13 +758,15 @@ EvalPartial run_eval_block_range(
     PrecisionMode eval_precision,
     int cohort_blocks,
     cudaStream_t stream,
-    const V71OorasuOptions* cand_oorasu = nullptr
+    const V71OorasuOptions* cand_oorasu = nullptr,
+    const std::array<const V71PolicyParams*, 3>* mixed_refs = nullptr
 ) {
     if (block_count <= 0) {
         return {};
     }
     std::unique_ptr<V71PolicyParams> cand_cp;
     std::unique_ptr<V71PolicyParams> ref_cp;
+    std::array<std::unique_ptr<V71PolicyParams>, 3> mixed_cp;
     auto ensure = [&](const V71PolicyParams& src, std::unique_ptr<V71PolicyParams>& own) {
         if (src.precision() != eval_precision) {
             own = std::make_unique<V71PolicyParams>(src.config(), eval_precision);
@@ -690,10 +779,14 @@ EvalPartial run_eval_block_range(
     };
     const V71PolicyParams* cand_p = ensure(candidate, cand_cp);
     const V71PolicyParams* ref_p = (&reference == &candidate) ? cand_p : ensure(reference, ref_cp);
+    const bool has_mixed = (mixed_refs != nullptr && (*mixed_refs)[0] != nullptr);
     const int max_g = std::min(block_count, cohort_blocks) * 4;
     const int max_a = compute_safe_cand_cap(max_g);
-    const bool use_gpu_eval = query_device_profile().is_h100;
+    const bool use_gpu_eval = query_device_profile().is_h100 && !has_mixed;
     EvalState st(max_g, max_a, stream, use_gpu_eval);
+    if (has_mixed) {
+        init_mixed_refs(st, *cand_p, *mixed_refs, eval_precision, stream, mixed_cp);
+    }
     init_eval_oorasu(st, cand_oorasu, stream);
     const bool dif = !workspace_configs_match(cand_p->config(), ref_p->config());
 
@@ -847,6 +940,7 @@ EvalPartial run_eval_block_range(
         batch->reset_with_host_seeds(h_seeds.data());
         cudaStream_t rs =
             (stream != nullptr) ? stream : static_cast<cudaStream_t>(batch->device_views().stream);
+        st.mixed_block_base = first_block + off;
         run_chunk(st, *batch, games, rs);
         batch->download_outcomes(h_sc.data(), h_rk.data());
         for (int i = 0; i < cb; ++i) {
@@ -1342,11 +1436,111 @@ bool try_parse_rung1_eval_flag(
     return true;
 }
 
+V71EvalResult run_cmd_eval_v71_mixed(
+    const mahcu::Tables& tables,
+    const std::filesystem::path& cand_path,
+    const std::vector<std::string>& mixed_paths,
+    PrecisionMode pr,
+    int blocks,
+    int cohort_blocks,
+    std::uint64_t seed,
+    const V71OorasuOptions* cand_oorasu
+) {
+    if (mixed_paths.size() != 3U) {
+        throw std::invalid_argument("--mixed-opps requires exactly 3 comma-separated checkpoints");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cand = load_v71_checkpoint_new(cand_path, pr);
+    std::array<std::unique_ptr<V71PolicyParams>, 3> opps;
+    std::array<const V71PolicyParams*, 3> opp_ptrs{};
+    for (std::size_t i = 0U; i < 3U; ++i) {
+        opps[i] = load_v71_checkpoint_new(mixed_paths[i], pr);
+        opp_ptrs[i] = opps[i].get();
+    }
+    V71PolicyRunner runner;
+    const EvalPartial partial = run_eval_block_range(
+        tables,
+        *cand,
+        *opps[0],
+        runner,
+        0,
+        blocks,
+        seed,
+        pr,
+        cohort_blocks,
+        nullptr,
+        cand_oorasu,
+        &opp_ptrs
+    );
+    V71EvalResult out{};
+    finalize_eval(out, partial, blocks, seed);
+    const auto dt = std::chrono::steady_clock::now() - t0;
+    out.core.elapsed_ms = std::chrono::duration<double, std::milli>(dt).count();
+    return out;
+}
+
+void print_eval_v71_json(
+    PrecisionMode pr,
+    const V71EvalResult& ev,
+    bool rung1_enabled,
+    const V71Rung1SearchStats& r1_stats
+) {
+    const EvalResult& r = ev.core;
+    std::print(R"({{"event":"eval_v71","arch":"v7.1","precision":"{}")", precision_mode_name(pr));
+    std::print(R"(,"wall_blocks":{},"completed_hanchan":{})", r.wall_blocks, r.completed_hanchan);
+    std::print(R"(,"mean_rank":{:.6f},"rank_delta":{:.6f})", r.candidate_mean_rank, r.rank_delta);
+    std::print(R"(,"ci_low":{:.6f},"ci_high":{:.6f})", r.ci_low, r.ci_high);
+    std::print(R"(,"d_star":{:.6f},"delta_pt_10d":{:.6f})", r.d_star_phoenix, r.delta_pt_10d);
+    std::print(R"(,"d_win":{:.6f},"d_houjuu":{:.6f})", ev.d_win, ev.d_houjuu);
+    std::print(R"(,"riichi_rate":{:.6f},"call_rate":{:.6f})", r.cand_riichi_rate, r.cand_call_rate);
+    std::print(
+        R"(,"cand_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
+        ev.cand_fuuro_by_round[0],
+        ev.cand_fuuro_by_round[1],
+        ev.cand_fuuro_by_round[2],
+        ev.cand_fuuro_by_round[3]
+    );
+    std::print(
+        R"(,"ref_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
+        ev.ref_fuuro_by_round[0],
+        ev.ref_fuuro_by_round[1],
+        ev.ref_fuuro_by_round[2],
+        ev.ref_fuuro_by_round[3]
+    );
+    if (rung1_enabled) {
+        std::print(
+            R"(,"rung1_turns":{},"rung1_voi_exits":{},"rung1_oorasu_win":{},"rung1_sashikomi":{})",
+            r1_stats.total_turns,
+            r1_stats.voi_early_exits,
+            r1_stats.oorasu_win_turns,
+            r1_stats.oorasu_sashikomi_turns
+        );
+        const double mcmc_acc = (r1_stats.mcmc_proposals > 0U)
+            ? (static_cast<double>(r1_stats.mcmc_accepts) /
+               static_cast<double>(r1_stats.mcmc_proposals))
+            : 0.0;
+        std::print(
+            R"(,"rung1_rollouts":{},"rung1_sh_exits":{},"rung1_sir_turns":{},"rung1_mcmc_turns":{},"rung1_mcmc_acc":{:.3f},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
+            r1_stats.rollout_turns,
+            r1_stats.sh_early_exits,
+            r1_stats.sir_reweighted_turns,
+            r1_stats.mcmc_turns,
+            mcmc_acc,
+            r1_stats.sparta_overrides,
+            r1_stats.sparta_vetoes,
+            r1_stats.total_ms
+        );
+    }
+    std::println(R"(,"elapsed_ms":{:.2f}}})", r.elapsed_ms);
+    (void)std::fflush(stdout);
+}
+
 }  // namespace
 
 int cmd_eval_v71(const std::vector<std::string>& args) {
     struct Opts {
         std::filesystem::path cp, rp, priv_cp;
+        std::vector<std::string> mixed_opps;
         std::string td = "mahcu/assets";
         PrecisionMode pr = PrecisionMode::Fp32;
         int bl = 4, cb = 64, gpus = 1;
@@ -1421,6 +1615,8 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         } else if (a == "--oorasu-grp") {
             o.oorasu.grp_path = std::string(ps(i, a));
             o.rung1.grp_path = o.oorasu.grp_path;
+        } else if (a == "--mixed-opps") {
+            append_csv_ckpts(ps(i, a), o.mixed_opps);
         } else if (try_parse_rung1_eval_flag(args, i, o.priv_cp, o.rung1)) {
             continue;
         } else if (!a.starts_with('-') && (o.cp.empty() || o.rp.empty())) {
@@ -1429,7 +1625,7 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             throw std::invalid_argument("invalid v7.1 eval argument: " + std::string(a));
         }
     }
-    if (o.cp.empty() || o.rp.empty()) {
+    if (o.cp.empty() || (o.rp.empty() && o.mixed_opps.empty())) {
         throw std::invalid_argument("v7.1 eval requires --candidate and --reference checkpoints");
     }
     mahcu::TableSet tables{};
@@ -1439,7 +1635,18 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     V71EvalResult ev{};
     V71Rung1SearchStats r1_stats{};
     const V71OorasuOptions* oorasu_ptr = o.oorasu.enabled ? &o.oorasu : nullptr;
-    if (o.rung1.enabled) {
+    if (!o.mixed_opps.empty()) {
+        ev = run_cmd_eval_v71_mixed(
+            tables.view,
+            o.cp,
+            o.mixed_opps,
+            o.pr,
+            o.bl,
+            o.cb,
+            o.sd,
+            oorasu_ptr
+        );
+    } else if (o.rung1.enabled) {
         const bool needs_priv_grp = (o.rung1.enable_1orbit_rollout || !o.rung1.vrpo_q_ckpt.empty());
         if (needs_priv_grp && !o.priv_cp.empty() && o.rung1.grp_path.empty()) {
             throw std::invalid_argument(
@@ -1492,54 +1699,7 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             oorasu_ptr
         );
     }
-    const EvalResult& r = ev.core;
-    std::print(R"({{"event":"eval_v71","arch":"v7.1","precision":"{}")", precision_mode_name(o.pr));
-    std::print(R"(,"wall_blocks":{},"completed_hanchan":{})", r.wall_blocks, r.completed_hanchan);
-    std::print(R"(,"mean_rank":{:.6f},"rank_delta":{:.6f})", r.candidate_mean_rank, r.rank_delta);
-    std::print(R"(,"ci_low":{:.6f},"ci_high":{:.6f})", r.ci_low, r.ci_high);
-    std::print(R"(,"d_star":{:.6f},"delta_pt_10d":{:.6f})", r.d_star_phoenix, r.delta_pt_10d);
-    std::print(R"(,"d_win":{:.6f},"d_houjuu":{:.6f})", ev.d_win, ev.d_houjuu);
-    std::print(R"(,"riichi_rate":{:.6f},"call_rate":{:.6f})", r.cand_riichi_rate, r.cand_call_rate);
-    std::print(
-        R"(,"cand_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
-        ev.cand_fuuro_by_round[0],
-        ev.cand_fuuro_by_round[1],
-        ev.cand_fuuro_by_round[2],
-        ev.cand_fuuro_by_round[3]
-    );
-    std::print(
-        R"(,"ref_fuuro_by_round":[{:.6f},{:.6f},{:.6f},{:.6f}])",
-        ev.ref_fuuro_by_round[0],
-        ev.ref_fuuro_by_round[1],
-        ev.ref_fuuro_by_round[2],
-        ev.ref_fuuro_by_round[3]
-    );
-    if (o.rung1.enabled) {
-        std::print(
-            R"(,"rung1_turns":{},"rung1_voi_exits":{},"rung1_oorasu_win":{},"rung1_sashikomi":{})",
-            r1_stats.total_turns,
-            r1_stats.voi_early_exits,
-            r1_stats.oorasu_win_turns,
-            r1_stats.oorasu_sashikomi_turns
-        );
-        const double mcmc_acc = (r1_stats.mcmc_proposals > 0U)
-            ? (static_cast<double>(r1_stats.mcmc_accepts) /
-               static_cast<double>(r1_stats.mcmc_proposals))
-            : 0.0;
-        std::print(
-            R"(,"rung1_rollouts":{},"rung1_sh_exits":{},"rung1_sir_turns":{},"rung1_mcmc_turns":{},"rung1_mcmc_acc":{:.3f},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
-            r1_stats.rollout_turns,
-            r1_stats.sh_early_exits,
-            r1_stats.sir_reweighted_turns,
-            r1_stats.mcmc_turns,
-            mcmc_acc,
-            r1_stats.sparta_overrides,
-            r1_stats.sparta_vetoes,
-            r1_stats.total_ms
-        );
-    }
-    std::println(R"(,"elapsed_ms":{:.2f}}})", r.elapsed_ms);
-    (void)std::fflush(stdout);
+    print_eval_v71_json(o.pr, ev, o.rung1.enabled && o.mixed_opps.empty(), r1_stats);
     return 0;
 }
 }  // namespace hydra3::v71
