@@ -1276,6 +1276,16 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             o.rung1.enabled = true;
         } else if (a == "--priv-ckpt") {
             o.priv_cp = ps(i, a);
+        } else if (a == "--vrpo-q-ckpt") {
+            o.rung1.vrpo_q_ckpt = std::string(ps(i, a));
+        } else if (a == "--search-vrpo-weight") {
+            o.rung1.vrpo_q_weight = pf(i, a);
+        } else if (a == "--search-plies") {
+            o.rung1.max_orbit_plies = static_cast<int>(pu(i, a));
+        } else if (a == "--search-hero-turns") {
+            o.rung1.search_hero_turns = static_cast<int>(pu(i, a));
+        } else if (a == "--search-tactical-only") {
+            o.rung1.tactical_only = true;
         } else if (a == "--search-worlds") {
             o.rung1.num_worlds = static_cast<int>(pu(i, a));
         } else if (a == "--search-cands") {
@@ -1309,7 +1319,8 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
     V71Rung1SearchStats r1_stats{};
     const V71OorasuOptions* oorasu_ptr = o.oorasu.enabled ? &o.oorasu : nullptr;
     if (o.rung1.enabled) {
-        if (o.rung1.enable_1orbit_rollout && !o.priv_cp.empty() && o.rung1.grp_path.empty()) {
+        const bool needs_priv_grp = (o.rung1.enable_1orbit_rollout || !o.rung1.vrpo_q_ckpt.empty());
+        if (needs_priv_grp && !o.priv_cp.empty() && o.rung1.grp_path.empty()) {
             throw std::invalid_argument(
                 "v7.1 eval --rung1-search --priv-ckpt requires --oorasu-grp for residual critic "
                 "kyoku_start_p4 calibration"

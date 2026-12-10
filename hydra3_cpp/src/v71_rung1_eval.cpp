@@ -399,8 +399,10 @@ V71EvalResult evaluate_v71_rung1_paired(
     acc.rank_sums.reserve(static_cast<std::size_t>(blocks));
     acc.block_placements.reserve(static_cast<std::size_t>(blocks));
 
-    const bool rollout_enabled = search_cfg.enable_1orbit_rollout &&
-        search_cfg.max_candidates >= 2 && (cand_priv_critic != nullptr);
+    const bool rollout_enabled =
+        ((search_cfg.enable_1orbit_rollout && search_cfg.max_candidates >= 2) ||
+         !search_cfg.vrpo_q_ckpt.empty()) &&
+        (cand_priv_critic != nullptr);
     const bool same_model = (&candidate == &reference);
     const auto g = static_cast<std::size_t>(g_cap);
     std::vector<mahcu::u64> lane_seeds(g, 1ULL);

@@ -1330,29 +1330,43 @@ def evaluate_log(
         prev_dwin, _prev_dhj, prev_net = (
             _extract_combat_deltas(prev_ev) if prev_ev is not None else (None, None, None)
         )
+        eval_ref_str = str(start.get("eval_ref") or "")
+        is_mirror_ref = is_ppo and bool(eval_ref_str) and ("bc_anchor" not in eval_ref_str)
         if dwin is not None:
             # SOTA defensive Riichi play (e.g. Epsilon-Prism vs Mortal: dWin ~ -0.17,
             # dHoujuu ~ -0.26, net +0.09, rank 2.45) legitimately trades marginal wins
-            # for much larger deal-in reductions. True turtle collapse is either
-            # catastrophic win loss (dWin < -0.22) or an uncompensated win drop where
-            # net combat (dWin - dHoujuu) turns negative or rank degrades past 2.52.
-            uncomp_red = net_comb is None or net_comb < -0.02 or (cand_rk is not None and cand_rk > 2.52)
-            uncomp_yel = net_comb is None or net_comb < 0.06 or (cand_rk is not None and cand_rk > 2.48)
-            two_step_dip = prev_dwin is not None and dwin < -0.055 and prev_dwin < -0.055
-            if dwin < -0.22 or ((dwin < -0.095 or two_step_dip) and uncomp_red):
-                red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f})")
-            elif dwin < -0.14 or ((dwin < -0.085 or two_step_dip) and uncomp_yel):
-                yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f})")
+            # for much larger deal-in reductions. Against an equal-strength self-mirror
+            # (Phase 5A/5B eval_ref != bc_anchor), E[dWin]=E[net]=0 and SE(dWin)~0.048,
+            # so use >=3sigma RED / >=2.2sigma YELLOW bounds instead of BC-anchor offsets.
+            if is_mirror_ref:
+                uncomp_red = net_comb is None or net_comb < -0.10 or (cand_rk is not None and cand_rk > 2.58)
+                uncomp_yel = net_comb is None or net_comb < -0.05 or (cand_rk is not None and cand_rk > 2.55)
+                two_step_dip = prev_dwin is not None and dwin < -0.10 and prev_dwin < -0.10
+                if dwin < -0.22 or ((dwin < -0.16 or two_step_dip) and uncomp_red):
+                    red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f})")
+                elif dwin < -0.16 or ((dwin < -0.12 or two_step_dip) and uncomp_yel):
+                    yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f})")
+            else:
+                uncomp_red = net_comb is None or net_comb < -0.02 or (cand_rk is not None and cand_rk > 2.52)
+                uncomp_yel = net_comb is None or net_comb < 0.06 or (cand_rk is not None and cand_rk > 2.48)
+                two_step_dip = prev_dwin is not None and dwin < -0.055 and prev_dwin < -0.055
+                if dwin < -0.22 or ((dwin < -0.095 or two_step_dip) and uncomp_red):
+                    red.append(f"combat_turtle_collapse(g{ev_gen},dWin={dwin:+.4f})")
+                elif dwin < -0.14 or ((dwin < -0.085 or two_step_dip) and uncomp_yel):
+                    yellow.append(f"combat_win_dip(g{ev_gen},dWin={dwin:+.4f})")
         if net_comb is not None:
-            if net_comb < -0.095:
-                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.095)")
-            elif prev_net is not None and net_comb < -0.045 and prev_net < -0.045:
+            net_red = -0.22 if is_mirror_ref else -0.095
+            net_pers_red = -0.11 if is_mirror_ref else -0.045
+            net_yel = -0.15 if is_mirror_ref else -0.055
+            if net_comb < net_red:
+                red.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<{net_red:.3f})")
+            elif prev_net is not None and net_comb < net_pers_red and prev_net < net_pers_red:
                 red.append(
-                    f"COMBAT_PERSISTENT_DEFICIT: 2 straight anchor evals dWin-dHoujuu<-0.045 "
+                    f"COMBAT_PERSISTENT_DEFICIT: 2 straight anchor evals dWin-dHoujuu<{net_pers_red:.3f} "
                     f"(prev={prev_net:+.4f},cur={net_comb:+.4f})"
                 )
-            elif net_comb < -0.055:
-                yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<-0.055)")
+            elif net_comb < net_yel:
+                yellow.append(f"combat_net_deficit(g{ev_gen},dWin-dHoujuu={net_comb:+.4f}<{net_yel:.3f})")
         if is_ppo:
             cand_call = _as_float(gval(ev_lat, "cand_call_rate"))
             if cand_call is None:
@@ -1374,18 +1388,21 @@ def evaluate_log(
                         f"({d_call:+.4f}>+0.030)"
                     )
         if dhj is not None:
-            if dhj > 0.15:
-                red.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+0.15)")
-            elif dhj > 0.08:
-                yellow.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+0.08)")
+            dhj_red = 0.16 if is_mirror_ref else 0.15
+            dhj_yel = 0.11 if is_mirror_ref else 0.08
+            if dhj > dhj_red:
+                red.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+{dhj_red:.2f})")
+            elif dhj > dhj_yel:
+                yellow.append(f"COMBAT_HOUJUU_SPIKE: g{ev_gen} dHoujuu={dhj:+.4f}(>+{dhj_yel:.2f})")
         if cand_rk is not None:
+            rk_yel = 2.56 if is_mirror_ref else 2.52
             if cand_rk > 2.60:
                 red.append(
                     f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>2.60)"
                 )
-            elif cand_rk > 2.52:
+            elif cand_rk > rk_yel:
                 yellow.append(
-                    f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>2.52)"
+                    f"EVAL_RANK_REGRESSION: g{ev_gen} candidate_mean_rank={cand_rk:.4f}(>{rk_yel:.2f})"
                 )
         if cur_pt10 is not None and best_pt10 is not None:
             # Statistically grounded multi-eval peak comparison against noisy 1,024-game
@@ -1922,6 +1939,22 @@ def evaluate_log(
                     yellow.append(
                         f"val_ce_drift={dce:+.4f}(val_ce={vce:.4f} vs base {base_vce:.4f},>+{yel_dce:.3f})"
                     )
+            elif is_ppo and lv_gen > 260:
+                # Resumed deep superhuman RL / Phase 5A / Phase 5B without Gen-0 val_bc:
+                # guard both absolute collapse ceiling and intra-stage drift from first val_bc.
+                stage_vce0 = _as_float(d["vals"][0].get("val_ce"))
+                if vce > 0.90:
+                    red.append(f"val_ce={vce:.4f}(>0.90)")
+                elif stage_vce0 is not None and (vce - stage_vce0) > 0.12:
+                    red.append(
+                        f"val_ce_stage_drift={vce - stage_vce0:+.4f}(val_ce={vce:.4f} vs stage0 {stage_vce0:.4f},>+0.120)"
+                    )
+                elif vce > 0.78:
+                    yellow.append(f"val_ce={vce:.4f}(>0.78)")
+                elif stage_vce0 is not None and (vce - stage_vce0) > 0.06:
+                    yellow.append(
+                        f"val_ce_stage_drift={vce - stage_vce0:+.4f}(val_ce={vce:.4f} vs stage0 {stage_vce0:.4f},>+0.060)"
+                    )
             else:
                 if vce > 0.56:
                     red.append(f"val_ce={vce:.4f}(>0.56)")
@@ -1981,8 +2014,10 @@ def evaluate_log(
             elif win_prob < 0.992:
                 yellow.append(f"WIN_CHOICE_PROB_LOW: win_choice_prob={win_prob:.5f}(<0.992)")
 
-        ent_call_red = 0.025 if in_phase_c else 0.03
-        ent_call_yel = 0.040 if in_phase_c else 0.05
+        # Empirically profiled late Phase-C / Phase-5 equilibrium: ent_call settles cleanly at
+        # 0.0365..0.0390 with healthy val_call_f1=0.80..0.81 and call_rate=16.4..17.1%.
+        ent_call_red = 0.018 if in_phase_c else 0.025
+        ent_call_yel = 0.028 if in_phase_c else 0.045
         ent_specs = (
             (
                 "ENT_DISC_COLLAPSE",
@@ -2019,6 +2054,56 @@ def evaluate_log(
                 elif ev_val < yel_thr:
                     yellow.append(f"{code}: {keys[0]}={ev_val:.4f}(<{yel_thr})")
         metrics["entropy_4cat"] = ent_latest
+
+        # --- 15b. Phase-5A VRPO Q-head stability & effectiveness guards (zero false negatives) ---
+        vrpo_steps = _as_float(lok.get("vrpo_q_steps"))
+        vrpo_blend = _as_float(lok.get("vrpo_blend"))
+        vrpo_ql = _as_float(lok.get("vrpo_q_loss"))
+        vrpo_gn = _as_float(lok.get("vrpo_q_grad_norm"))
+        vrpo_adv_std = _as_float(lok.get("vrpo_adv_std"))
+        if (vrpo_steps is not None and vrpo_steps > 0) or (
+            vrpo_blend is not None and vrpo_blend > 0
+        ):
+            metrics["vrpo"] = {
+                "q_loss": vrpo_ql,
+                "q_grad_norm": vrpo_gn,
+                "blend": vrpo_blend,
+                "adv_std": vrpo_adv_std,
+                "q_steps": vrpo_steps,
+            }
+            if (
+                vrpo_ql is None
+                or not math.isfinite(vrpo_ql)
+                or vrpo_gn is None
+                or not math.isfinite(vrpo_gn)
+                or (vrpo_blend is not None and vrpo_blend > 0 and (vrpo_steps or 0.0) <= 0.0)
+            ):
+                red.append(
+                    f"VRPO_Q_NONFINITE: q_loss={vrpo_ql} q_gn={vrpo_gn} q_steps={vrpo_steps}"
+                )
+            else:
+                cce_cur = _as_float(lok.get("critic_ce_loss"))
+                if vrpo_gn > 2.0 or (cce_cur is not None and vrpo_ql > cce_cur + 0.15):
+                    red.append(
+                        f"VRPO_Q_DIVERGENCE: q_loss={vrpo_ql:.4f} cCE={cce_cur} q_gn={vrpo_gn:.4f}"
+                    )
+                elif vrpo_blend is not None and vrpo_blend > 0 and vrpo_adv_std is not None and vrpo_adv_std < 0.01:
+                    yellow.append(
+                        f"VRPO_Q_DEAD_HEAD: vrpo_adv_std={vrpo_adv_std:.5f}(<0.01)"
+                    )
+                else:
+                    vrpo_tail = [
+                        g
+                        for g in all_gens[-3:]
+                        if g.get("vrpo_q_loss") is not None and g.get("critic_ce_loss") is not None
+                    ]
+                    if len(vrpo_tail) >= 3 and all(
+                        float(g["vrpo_q_loss"]) > float(g["critic_ce_loss"]) + 0.015
+                        for g in vrpo_tail
+                    ):
+                        yellow.append(
+                            f"VRPO_Q_WORSE_THAN_CRITIC: 3-gen q_loss={vrpo_ql:.4f} > cCE={cce_cur:.4f}+0.015"
+                        )
 
         # High-entropy overshoot (post-warmup g>=15) & adaptive alpha windup / loss-term dominance.
         if lat_gen is not None and lat_gen >= 15:

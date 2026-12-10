@@ -24,21 +24,26 @@ struct V71Rung1SearchConfig {
     bool enabled = false;
     int num_worlds = 64;  // K paired CRN worlds (64 fast / 128 deep)
     int max_candidates = 4;  // top-m actions expanded in 1-orbit rollout (<= 1 => Oorasu-only)
-    int max_orbit_plies = 6;  // safety cap on blind opponent steps (1 4-seat orbit + calls)
+    int max_orbit_plies = 12;  // safety cap on blind opponent steps (1 orbit + call chains)
+    int search_hero_turns = 1;  // Hero non-win turns before priv_ema leaf cutoff (1 or 2 orbits)
     float voi_z_thresh = 1.2F;  // Tier-0 VoI early exit logit gap on non-tactical turns
     float voi_tactical_z_thresh = 2.5F;  // early exit on >92% confident tactical/call turns
+    float b2a_tactical_thresh = 0.35F;  // max opp B2a tenpai prob that promotes turn to tactical
     float tau_search = 12.0F;  // God-Equation variational temperature (Tenhou 10d pts)
     float sparta_margin_pt = 1.5F;  // minimum paired CRN advantage (pt) to override prior top-1
     float sparta_z = 1.5F;  // paired SE multiplier for SPARTA safety guard
     float ppo_lambda = 8.5F;  // Tenhou 10d utility weight: [90, 45, 0, -15 * lambda]
     float oorasu_tau = 2.0F;  // South-4 Oorasu pMCPA temperature for exact Ron/Tsumo win choices
     float oorasu_sashikomi_tau = 20.0F;  // conservative South-4 discard Sashikomi temperature
+    float vrpo_q_weight = 0.5F;  // blend weight for VRPO Q-head when paired with 1-orbit rollout
+    bool tactical_only = false;  // skip rollout on quiet turns (non-tactical & max B2a < thresh)
     bool enable_oorasu_sashikomi = true;
     bool enable_1orbit_rollout = true;
     bool include_safest_discard = true;  // include min deal-in discard in top-m under opp threat
     bool prefer_bf16_vbank = true;  // RTX 5070 inference-only fused BF16 opt-in
     PrecisionMode precision = PrecisionMode::Bf16Sr;
     std::string grp_path;  // optional grp_v71.bin for calibrated GRP + residual priv_ema
+    std::string vrpo_q_ckpt;  // optional Phase-5A *.vrpo_q.safetensors privileged Q-head
 };
 
 struct V71Rung1SearchStats {

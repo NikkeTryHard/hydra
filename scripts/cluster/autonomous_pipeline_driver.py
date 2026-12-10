@@ -581,6 +581,18 @@ def stage_nvme_assets(
         os.replace(extracted, houou_dir)
         shutil.rmtree(tmp_unpack, ignore_errors=True)
         ready_sentinel.write_text(f"ok {time.time():.0f}\n", encoding="utf-8")
+    # hydra3_bc index_mjai_dataset requires >= 1 non-val training directory + 1 unique
+    # 00a9 file even when building a val-only manifest (PPO only reads the val partition).
+    if not dry_run and houou_dir.is_dir():
+        other_dirs = [p for p in data_dir.iterdir() if p.is_dir() and p.name != "tenhou-houou-2026"]
+        if not other_dirs:
+            dummy_dir = data_dir / "tenhou-houou-dummy"
+            dummy_dir.mkdir(parents=True, exist_ok=True)
+            dummy_link = dummy_dir / "2017010100gm-00a9-0000-00000000.mjai.json.zst"
+            if not dummy_link.exists():
+                first_zst = next(houou_dir.glob("*.mjai.json.zst"), None)
+                if first_zst is not None:
+                    os.symlink(first_zst, dummy_link)
     return local_bin, data_dir
 
 
