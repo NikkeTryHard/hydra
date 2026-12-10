@@ -193,6 +193,10 @@ bool parse_mjai_rung1_flag(
         cfg.stage1_max_plies = parse_int(need_val(args, idx, a), a);
     } else if (a == "--search-abd-hero-matrix") {
         cfg.enable_abd_hero_matrix = true;
+    } else if (a == "--search-riichi-exact-settle") {
+        cfg.riichi_exact_settle = true;
+    } else if (a == "--search-no-riichi-upgrade") {
+        cfg.no_riichi_upgrade = true;
     } else if (a == "--search-hero-cont-ckpts") {
         append_csv_paths(need_val(args, idx, a), cfg.hero_cont_ckpts);
     } else if (a == "--search-obscuro-purify") {

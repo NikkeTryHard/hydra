@@ -2750,8 +2750,21 @@ struct V71Rung1SearchRunner::Impl {
         const int n_opp_groups = effective_opp_groups(cfg);
         const int eff_s2_turns =
             (cfg.stage2_hero_turns > 0) ? cfg.stage2_hero_turns : cfg.search_hero_turns;
-        const int n_hero_plans =
-            (!want_vrpo && eff_s2_turns >= 2 && max_rounds >= 2) ? effective_hero_plans(cfg) : 1;
+        bool has_rii_cand = false;
+        bool has_non_rii_cand = false;
+        for (int ck : top_cands) {
+            const bool is_r = (re.cand_kind[static_cast<std::size_t>(ck)] == kDescKindRiichi);
+            has_rii_cand = has_rii_cand || is_r;
+            has_non_rii_cand = has_non_rii_cand || !is_r;
+        }
+        const bool rii_settle = cfg.riichi_exact_settle && has_rii_cand && has_non_rii_cand;
+        const int run_s2_turns =
+            rii_settle ? std::max(cfg.stage2_hero_turns, 12) : cfg.stage2_hero_turns;
+        const int run_s2_plies =
+            rii_settle ? std::max(cfg.stage2_max_plies, 48) : cfg.stage2_max_plies;
+        const int n_hero_plans = (!want_vrpo && eff_s2_turns >= 2 && max_rounds >= 2 && !rii_settle)
+            ? effective_hero_plans(cfg)
+            : 1;
 
         std::vector<std::vector<std::vector<float>>> plan_utils(
             static_cast<std::size_t>(n_hero_plans)
@@ -2793,8 +2806,8 @@ struct V71Rung1SearchRunner::Impl {
                     max_k,
                     live_wall,
                     r_seed,
-                    cfg.stage2_hero_turns,
-                    cfg.stage2_max_plies,
+                    run_s2_turns,
+                    run_s2_plies,
                     /*use_multi_opp=*/n_opp_groups > 1,
                     hp,
                     cfg
@@ -2919,6 +2932,13 @@ struct V71Rung1SearchRunner::Impl {
                 ++stats.sparta_vetoes;
                 return top_cands[0];
             }
+        }
+        if (cfg.no_riichi_upgrade && picked != top_cands[0] &&
+            re.cand_kind[static_cast<std::size_t>(top_cands[0])] != kDescKindRiichi &&
+            re.cand_kind[static_cast<std::size_t>(picked)] == kDescKindRiichi) {
+            --stats.sparta_overrides;
+            ++stats.sparta_vetoes;
+            return top_cands[0];
         }
         return picked;
     }

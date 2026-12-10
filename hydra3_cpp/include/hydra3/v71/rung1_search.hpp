@@ -61,6 +61,10 @@ struct V71Rung1SearchConfig {
         false;  // Enable multi-style OLSS/SePoT opponents during Stage-1 halving
     bool enable_abd_hero_matrix =
         false;  // ABD Cross-Fitted Hero x Opponent continuation matrix (requires s2-hero-turns >= 2)
+    bool riichi_exact_settle =
+        false;  // Auto-extend Stage-2 to full settlement when top cands compare Riichi vs Dama
+    bool no_riichi_upgrade =
+        false;  // Preserve champion Dama traps by blocking non-Riichi -> Riichi overrides
     bool obscuro_purify =
         false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting

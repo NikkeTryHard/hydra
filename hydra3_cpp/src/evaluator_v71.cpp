@@ -1197,6 +1197,22 @@ bool should_dispatch_v71_eval(const std::vector<std::string>& args) {
 
 namespace {
 
+void append_csv_ckpts(std::string_view csv, std::vector<std::string>& dst) {
+    std::size_t pos = 0U;
+    while (pos < csv.size()) {
+        const std::size_t comma = csv.find(',', pos);
+        const std::string_view tok =
+            (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        if (!tok.empty()) {
+            dst.emplace_back(tok);
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1U;
+    }
+}
+
 bool try_parse_rung1_eval_flag(
     const std::vector<std::string>& args,
     std::size_t& i,
@@ -1266,38 +1282,16 @@ bool try_parse_rung1_eval_flag(
         r1.stage1_max_plies = static_cast<int>(pu(a));
     } else if (a == "--search-abd-hero-matrix") {
         r1.enable_abd_hero_matrix = true;
+    } else if (a == "--search-riichi-exact-settle") {
+        r1.riichi_exact_settle = true;
+    } else if (a == "--search-no-riichi-upgrade") {
+        r1.no_riichi_upgrade = true;
     } else if (a == "--search-hero-cont-ckpts") {
-        const std::string_view csv = ps(a);
-        std::size_t pos = 0U;
-        while (pos < csv.size()) {
-            const std::size_t comma = csv.find(',', pos);
-            const std::string_view tok =
-                (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
-            if (!tok.empty()) {
-                r1.hero_cont_ckpts.emplace_back(tok);
-            }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            pos = comma + 1U;
-        }
+        append_csv_ckpts(ps(a), r1.hero_cont_ckpts);
     } else if (a == "--search-obscuro-purify") {
         r1.obscuro_purify = true;
     } else if (a == "--search-opp-ckpts") {
-        const std::string_view csv = ps(a);
-        std::size_t pos = 0U;
-        while (pos < csv.size()) {
-            const std::size_t comma = csv.find(',', pos);
-            const std::string_view tok =
-                (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
-            if (!tok.empty()) {
-                r1.opp_ckpts.emplace_back(tok);
-            }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            pos = comma + 1U;
-        }
+        append_csv_ckpts(ps(a), r1.opp_ckpts);
     } else if (a == "--search-exact-endgame-wall") {
         r1.exact_endgame_wall = static_cast<int>(pu(a));
     } else if (a == "--search-sh-worlds") {
