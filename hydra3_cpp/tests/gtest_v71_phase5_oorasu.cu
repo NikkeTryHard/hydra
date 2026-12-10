@@ -6,11 +6,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/arch/h100_phase5.cuh"
+#include "hydra3/v71/bc.hpp"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/phase5.hpp"
 #include "hydra3/v71/rung1_search.hpp"
@@ -995,6 +997,265 @@ TEST(V71Phase5Oorasu, Rung1BeliefForwardAndEndToEndSearchSmoke) {
     }
     EXPECT_GE(searcher.stats().rollout_turns, 4U);
     EXPECT_GT(searcher.stats().total_ms, 0.0);
+}
+
+TEST(V71Phase5Oorasu, ExtractLaneRolloutMetaExactParity) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+
+    constexpr int kLanes = 64;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::CudaBatch batch(tables, ecfg, kLanes, 0x7E57B001ULL);
+    std::vector<mahcu::u64> seeds(kLanes);
+    for (int i = 0; i < kLanes; ++i) {
+        seeds[static_cast<std::size_t>(i)] =
+            mahcu::u64{10000U} + static_cast<mahcu::u64>(i) * mahcu::u64{97U};
+    }
+    batch.reset_with_host_seeds(seeds.data());
+
+    DBuf<mahcu::LaneRolloutMeta> d_meta(static_cast<std::size_t>(kLanes));
+    DBuf<mahcu::i32> d_act(static_cast<std::size_t>(kLanes));
+    std::vector<mahcu::State> h_st(static_cast<std::size_t>(kLanes));
+    std::vector<mahcu::i32> h_act(static_cast<std::size_t>(kLanes), mahcu::kActionPass);
+    std::mt19937_64 rng(0x51A7E2026ULL);
+
+    for (int ply = 0; ply < 180; ++ply) {
+        batch.extract_lane_rollout_meta_async(d_meta, kLanes);
+        batch.download_states_on_stream(h_st.data());
+        const auto h_meta = d_meta.host();
+
+        for (int g = 0; g < kLanes; ++g) {
+            const auto ug = static_cast<std::size_t>(g);
+            const mahcu::State& st = h_st[ug];
+            const mahcu::LaneRolloutMeta& lm = h_meta[ug];
+            for (int p = 0; p < 4; ++p) {
+                ASSERT_EQ(lm.scores[p], st.round.score[p]) << "ply=" << ply << " g=" << g;
+                ASSERT_EQ(lm.init_wind[p], static_cast<std::uint8_t>(st.round.init_wind[p]))
+                    << "ply=" << ply << " g=" << g;
+            }
+            ASSERT_EQ(lm.honba, st.round.honba) << "ply=" << ply << " g=" << g;
+            ASSERT_EQ(lm.round, st.round.round) << "ply=" << ply << " g=" << g;
+            ASSERT_EQ(lm.kyotaku, st.round.kyotaku) << "ply=" << ply << " g=" << g;
+            ASSERT_EQ(lm.current_player, st.current_player) << "ply=" << ply << " g=" << g;
+            const std::uint8_t exp_done =
+                static_cast<std::uint8_t>((st.terminated ? 1U : 0U) | (st.truncated ? 2U : 0U));
+            ASSERT_EQ(lm.done, exp_done) << "ply=" << ply << " g=" << g;
+            const int exp_lw = std::clamp<int>(
+                st.round.next_deck_ix - static_cast<int>(st.round.last_deck_ix) + 1,
+                0,
+                70
+            );
+            ASSERT_EQ(static_cast<int>(lm.live_wall), exp_lw) << "ply=" << ply << " g=" << g;
+            std::uint8_t exp_rm = 0U;
+            for (int p = 0; p < 4; ++p) {
+                if (st.players.riichi[p]) {
+                    exp_rm |= static_cast<std::uint8_t>(1U << p);
+                }
+            }
+            ASSERT_EQ(lm.riichi_mask, exp_rm) << "ply=" << ply << " g=" << g;
+
+            int pick = mahcu::kActionPass;
+            if (!st.terminated && !st.truncated) {
+                int legal_n = 0;
+                int legal_buf[mahcu::kMaxActions];
+                for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                    if (st.legal_action_mask[a] != 0 && a != mahcu::kActionRiichi) {
+                        legal_buf[legal_n++] = a;
+                    }
+                }
+                if (legal_n > 0) {
+                    pick = legal_buf[rng() % static_cast<std::size_t>(legal_n)];
+                }
+            }
+            h_act[ug] = static_cast<mahcu::i32>(pick);
+        }
+        cuda_check(
+            cudaMemcpy(
+                static_cast<mahcu::i32*>(d_act),
+                h_act.data(),
+                h_act.size() * sizeof(mahcu::i32),
+                cudaMemcpyHostToDevice
+            ),
+            "meta parity h2d act"
+        );
+        batch.step_cohort_async(d_act, nullptr, /*fused_riichi=*/true);
+    }
+}
+
+TEST(V71Phase5Oorasu, Rung1PrecomputedAndBatchedRootParity) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+
+    V71ModelConfig actor_cfg{};
+    actor_cfg.width = 128;
+    actor_cfg.depth = 2;
+    actor_cfg.heads = 2;
+    actor_cfg.ff = 256;
+    actor_cfg.belief_rank = 32;
+    actor_cfg.enable_belief_heads = true;
+    actor_cfg.is_priv_critic = false;
+
+    V71ModelConfig priv_cfg = actor_cfg;
+    priv_cfg.is_priv_critic = true;
+    priv_cfg.enable_belief_heads = false;
+
+    // In FP32, batch=1 vs batch=8 root + belief forward must match within 1e-4 across every head.
+    V71PolicyParams actor(actor_cfg, PrecisionMode::Fp32);
+    actor.init_seeded(303ULL);
+    V71PolicyParams priv(priv_cfg, PrecisionMode::Fp32);
+    priv.init_seeded(404ULL);
+
+    constexpr int kG = 8;
+    constexpr int kACap = kG * kMaxLegalCandsV71;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::CudaBatch env(tables, ecfg, kG, 0xBEEF1234ULL);
+    std::vector<mahcu::u64> seeds(kG);
+    for (int i = 0; i < kG; ++i) {
+        seeds[static_cast<std::size_t>(i)] =
+            mahcu::u64{7000U} + static_cast<mahcu::u64>(i) * mahcu::u64{31U};
+    }
+    env.reset_with_host_seeds(seeds.data());
+
+    constexpr std::size_t kTF = static_cast<std::size_t>(kTokenCount) * kTokenWidth;
+    DBuf<std::uint16_t> d_tok_u16(static_cast<std::size_t>(kG) * kTF);
+    DBuf<std::uint16_t> d_slot(kG);
+    DBuf<std::int8_t> d_desc_src(kACap * kActionWidth);
+    DBuf<std::int8_t> d_desc_dst(kACap * kActionWidth);
+    DBuf<std::uint32_t> d_off_src(kG);
+    DBuf<std::uint32_t> d_off_dst(kG);
+    DBuf<std::uint32_t> d_cur(8U);
+    DBuf<std::uint32_t> d_ridx(kG);
+    DBuf<std::uint8_t> d_lc_src(kG);
+    DBuf<std::uint8_t> d_lc_dst(kG);
+    DBuf<std::uint8_t> d_seat(kG);
+    DBuf<std::uint8_t> d_flags(kG);
+    DBuf<std::uint8_t> d_rid(kG);
+    DBuf<float> d_tok_f32(static_cast<std::size_t>(kG) * kTF);
+    DBuf<float> d_logits(kACap);
+    DBuf<float> d_b1(static_cast<std::size_t>(kG) * 34U * 4U);
+    DBuf<float> d_b2a(static_cast<std::size_t>(kG) * 3U);
+    DBuf<float> d_b2b(static_cast<std::size_t>(kG) * 3U * 34U);
+
+    mahcu::CompactArchiveViews turn{};
+    turn.tokens = d_tok_u16;
+    turn.slot = d_slot;
+    turn.desc_i8 = d_desc_src;
+    turn.offsets = d_off_src;
+    turn.d_dec_cursor = d_cur;
+    turn.d_act_cursor = static_cast<std::uint32_t*>(d_cur) + 1U;
+    turn.d_turn_active = static_cast<std::uint32_t*>(d_cur) + 2U;
+    turn.legal_count = d_lc_src;
+    turn.seat = d_seat;
+    turn.step_flags = d_flags;
+    turn.round_id = d_rid;
+    turn.cap_dec = kG;
+    turn.cap_act = kACap;
+
+    cuda_check(cudaMemset(d_cur, 0, 8U * sizeof(std::uint32_t)), "zero cur");
+    env.encode_packet_v71_async(turn);
+    const auto h_cur = d_cur.host();
+    ASSERT_EQ(h_cur[0], static_cast<std::uint32_t>(kG));
+    std::vector<std::uint32_t> ridx(kG);
+    for (int i = 0; i < kG; ++i) {
+        ridx[static_cast<std::size_t>(i)] = static_cast<std::uint32_t>(i);
+    }
+    cuda_check(
+        cudaMemcpy(
+            static_cast<std::uint32_t*>(d_ridx),
+            ridx.data(),
+            ridx.size() * sizeof(std::uint32_t),
+            cudaMemcpyHostToDevice
+        ),
+        "ridx"
+    );
+    kernels::BcV71GatherViews gv{};
+    gv.row_idx = d_ridx;
+    gv.src_tok = d_tok_u16;
+    gv.src_desc = d_desc_src;
+    gv.src_off = d_off_src;
+    gv.src_lc = d_lc_src;
+    gv.dst_tok_f32 = d_tok_f32;
+    gv.dst_desc = d_desc_dst;
+    gv.dst_off = d_off_dst;
+    gv.dst_lc = d_lc_dst;
+    gv.dst_total_cands = static_cast<std::uint32_t*>(d_cur) + 4U;
+    gv.dst_overflow_cnt = static_cast<std::uint32_t*>(d_cur) + 5U;
+    kernels::launch_v71_bc_gather_minibatch({kG, static_cast<int>(kTF), kACap}, gv);
+    const auto h_cur2 = d_cur.host();
+    const int na = static_cast<int>(h_cur2[4]);
+    ASSERT_GT(na, 0);
+
+    V71PolicyRunner runner;
+    V71ForwardWorkspace ws(actor_cfg, kG, kACap, PrecisionMode::Fp32, false);
+    V71ForwardInputs fi{};
+    fi.tokens_f32 = d_tok_f32;
+    fi.desc_i8 = d_desc_dst;
+    fi.offsets = d_off_dst;
+    fi.legal_count = d_lc_dst;
+    fi.batch = kG;
+    fi.total_cands = na;
+    fi.cand_cap = na;
+    V71ForwardOutputs fo{};
+    fo.logits_out = d_logits;
+    fo.b1_logits_out = d_b1;
+    fo.b2a_logits_out = d_b2a;
+    fo.b2b_logits_out = d_b2b;
+    runner.forward(actor, ws, fi, fo);
+
+    const auto h_slot = d_slot.host();
+    const auto h_off = d_off_dst.host();
+    const auto h_lc = d_lc_dst.host();
+    const auto h_desc = d_desc_dst.host();
+    const auto h_logits = d_logits.host();
+    const auto h_b1 = d_b1.host();
+    const auto h_b2a = d_b2a.host();
+    const auto h_b2b = d_b2b.host();
+    std::vector<mahcu::State> h_st(kG);
+    env.download_states_on_stream(h_st.data());
+
+    V71Rung1SearchConfig scfg{};
+    scfg.enabled = true;
+    scfg.num_worlds = 16;
+    scfg.max_candidates = 2;
+    scfg.voi_z_thresh = 0.0F;
+    scfg.precision = PrecisionMode::Fp32;
+    scfg.prefer_bf16_vbank = false;
+    V71Rung1SearchRunner s_direct(tables, actor, &priv, scfg);
+    V71Rung1SearchRunner s_pre(tables, actor, &priv, scfg);
+
+    for (int r = 0; r < kG; ++r) {
+        const auto ru = static_cast<std::size_t>(r);
+        const int sl = static_cast<int>(h_slot[ru]);
+        const auto off = static_cast<std::size_t>(h_off[ru]);
+        const int dlc = static_cast<int>(h_lc[ru]);
+        V71PrecomputedRoot pre{};
+        pre.lc = dlc;
+        pre.has_beliefs = true;
+        pre.raw_logits.assign(
+            h_logits.begin() + static_cast<std::ptrdiff_t>(off),
+            h_logits.begin() + static_cast<std::ptrdiff_t>(off + static_cast<std::size_t>(dlc))
+        );
+        pre.raw_desc.assign(
+            h_desc.begin() + static_cast<std::ptrdiff_t>(off * kActionWidth),
+            h_desc.begin() +
+                static_cast<std::ptrdiff_t>((off + static_cast<std::size_t>(dlc)) * kActionWidth)
+        );
+        std::memcpy(pre.b1.data(), h_b1.data() + ru * 34U * 4U, pre.b1.size() * sizeof(float));
+        std::memcpy(pre.b2a.data(), h_b2a.data() + ru * 3U, pre.b2a.size() * sizeof(float));
+        std::memcpy(pre.b2b.data(), h_b2b.data() + ru * 3U * 34U, pre.b2b.size() * sizeof(float));
+
+        const std::uint64_t tseed = mahcu::u64{55555U} + static_cast<std::uint64_t>(r);
+        const int a1 = s_direct.select_action(h_st[static_cast<std::size_t>(sl)], tseed);
+        const int a2 =
+            s_pre.select_action_precomputed(h_st[static_cast<std::size_t>(sl)], pre, tseed);
+        EXPECT_EQ(a1, a2) << "mismatch at batched row=" << r << " sl=" << sl;
+    }
 }
 
 }  // namespace

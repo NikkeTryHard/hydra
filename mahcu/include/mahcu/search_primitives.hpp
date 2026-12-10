@@ -38,4 +38,20 @@ struct BeliefWorldInjectViews {
     int num_worlds = 0;  // K <= batch.games
 };
 
+// Compact 32-byte per-lane state summary extracted on GPU for search rollouts & eval pre-filtering,
+// eliminating full 2,256-byte State unpacking on every ply (STACK: 0).
+struct LaneRolloutMeta {
+    std::int32_t scores[kPlayers] = {};
+    std::int32_t honba = 0;
+    std::uint8_t init_wind[kPlayers] = {};
+    std::int8_t round = 0;
+    std::int8_t kyotaku = 0;
+    std::int8_t current_player = 0;
+    std::uint8_t done = 0U;  // bit0=terminated, bit1=truncated
+    std::int8_t live_wall = 0;
+    std::uint8_t riichi_mask = 0U;  // bit p = players.riichi[p]
+    std::uint8_t pad0 = 0U;
+    std::uint8_t pad1 = 0U;
+};
+
 }  // namespace mahcu

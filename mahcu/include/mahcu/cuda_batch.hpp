@@ -235,6 +235,11 @@ public:
         DealInTable34* d_out,
         void* cuda_stream = nullptr
     );
+    void extract_lane_rollout_meta_async(
+        LaneRolloutMeta* d_out,
+        int num_lanes,
+        void* cuda_stream = nullptr
+    );
     void download_outcomes(i32* h_scores4, u8* h_ranks4);
     void synchronize();
 

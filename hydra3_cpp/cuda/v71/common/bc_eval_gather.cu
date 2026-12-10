@@ -446,4 +446,40 @@ void launch_v71_bc_gather_minibatch_common(
 
 }  // namespace common_impl
 
+namespace {
+
+__global__ void v71_stage_priv_leaves_kernel(V71StagePrivLeavesViews v) {
+    const int idx = static_cast<int>(blockIdx.x);
+    if (idx >= v.n_ready) {
+        return;
+    }
+    const int r = v.src_r[idx];
+    const int sl = v.src_sl[idx];
+    const auto dst_i = static_cast<std::size_t>(v.dst_offset + idx);
+    const auto tf = static_cast<std::size_t>(v.tok_floats);
+    const auto pd = static_cast<std::size_t>(v.priv_dim);
+    const float* st = v.src_tok + static_cast<std::size_t>(r) * tf;
+    float* dt = v.dst_tok + dst_i * tf;
+    for (int i = static_cast<int>(threadIdx.x); i < v.tok_floats;
+         i += static_cast<int>(blockDim.x)) {
+        dt[i] = st[i];
+    }
+    const float* sp = v.src_priv + static_cast<std::size_t>(sl) * pd;
+    float* dp = v.dst_priv + dst_i * pd;
+    for (int i = static_cast<int>(threadIdx.x); i < v.priv_dim; i += static_cast<int>(blockDim.x)) {
+        dp[i] = sp[i];
+    }
+}
+
+}  // namespace
+
+void launch_v71_stage_priv_leaves(const V71StagePrivLeavesViews& views, cudaStream_t stream) {
+    if (views.n_ready <= 0 || views.src_r == nullptr || views.src_sl == nullptr) {
+        return;
+    }
+    v71_stage_priv_leaves_kernel<<<static_cast<unsigned int>(views.n_ready), 256U, 0U, stream>>>(
+        views
+    );
+}
+
 }  // namespace hydra3::v71::kernels

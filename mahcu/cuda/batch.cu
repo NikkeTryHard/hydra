@@ -32,6 +32,12 @@
 #include "packet.hpp"
 
 namespace mahcu::cuda_detail {
+void launch_extract_lane_rollout_meta(
+    const fast::DeviceBatch& batch,
+    LaneRolloutMeta* d_out,
+    int num_lanes,
+    cudaStream_t stream
+);
 void launch_tile_worlds_for_actions(
     const fast::DeviceBatch& src,
     const fast::DeviceBatch& dst,
@@ -2537,6 +2543,26 @@ void CudaBatch::compute_analytical_dealin_table_async(
         s
     );
     check(cudaGetLastError(), "compute_analytical_dealin_table_kernel");
+}
+
+void CudaBatch::extract_lane_rollout_meta_async(
+    LaneRolloutMeta* d_out,
+    int num_lanes,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "extract_lane_rollout_meta_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    if (num_lanes <= 0 || num_lanes > impl.games || d_out == nullptr) {
+        throw std::invalid_argument("extract_lane_rollout_meta_async invalid arguments");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    cuda_detail::launch_extract_lane_rollout_meta(impl.fast_batch, d_out, num_lanes, s);
+    check(cudaGetLastError(), "extract_lane_rollout_meta_kernel");
 }
 
 void CudaBatch::download_outcomes(i32* h_scores4, u8* h_ranks4) {

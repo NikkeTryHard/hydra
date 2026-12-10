@@ -1279,6 +1279,8 @@ bool try_parse_rung1_eval_flag(
         r1.stage1_candidates = static_cast<int>(pu(a));
     } else if (a == "--search-sh-z") {
         r1.stage1_ucb_z = pf(a);
+    } else if (a == "--search-sh-gap") {
+        r1.stage1_logit_gap = pf(a);
     } else if (a == "--search-sir-riichi") {
         r1.enable_sir_riichi = true;
     } else if (a == "--search-riichi-only") {

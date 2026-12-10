@@ -211,6 +211,24 @@ void launch_v71_bc_gather_minibatch(
     cudaStream_t stream = nullptr
 );
 
+struct V71StagePrivLeavesViews {
+    const int* src_r = nullptr;  // [n_ready] row indices into src_tok
+    const int* src_sl = nullptr;  // [n_ready] lane indices into src_priv
+    const float* src_tok = nullptr;  // [*, tok_floats]
+    const float* src_priv = nullptr;  // [*, priv_dim]
+    float* dst_tok = nullptr;  // [dst_offset + n_ready, tok_floats]
+    float* dst_priv = nullptr;  // [dst_offset + n_ready, priv_dim]
+    int n_ready = 0;
+    int dst_offset = 0;
+    int tok_floats = 0;
+    int priv_dim = 0;
+};
+
+void launch_v71_stage_priv_leaves(
+    const V71StagePrivLeavesViews& views,
+    cudaStream_t stream = nullptr
+);
+
 }  // namespace kernels
 
 struct V71BcEvalResult {

@@ -33,6 +33,8 @@ struct V71Rung1SearchConfig {
     int stage1_worlds = 0;  // >0 enables 2-stage unbiased Sequential Halving (e.g. 32 -> 128)
     int stage1_candidates = 6;  // Stage-1 wide screening candidate count (e.g. 6 -> max_candidates)
     float stage1_ucb_z = 1.5F;  // Stage-1 early-exit UCB multiplier on paired SE
+    float stage1_logit_gap =
+        0.0F;  // >0 prunes Stage-1 candidates > gap below top1 (keeps top2 & safest)
     float voi_z_thresh = 1.2F;  // Tier-0 VoI early exit logit gap on non-tactical turns
     float voi_tactical_z_thresh = 2.5F;  // early exit on >92% confident tactical/call turns
     float b2a_tactical_thresh = 0.35F;  // max opp B2a tenpai prob that promotes turn to tactical
@@ -133,6 +135,18 @@ void sample_v71_belief_worlds_host(
     const mahcu::State& root
 ) noexcept;
 
+// Precomputed root actor + belief forward outputs supplied by batched multi-game evaluators
+// to bypass redundant batch=1 root inference inside V71Rung1SearchRunner.
+struct V71PrecomputedRoot {
+    int lc = 0;
+    bool has_beliefs = false;
+    std::vector<float> raw_logits;
+    std::vector<std::int8_t> raw_desc;
+    std::array<float, 34U * 4U> b1{};
+    std::array<float, 3U> b2a{};
+    std::array<float, 3U * 34U> b2b{};
+};
+
 // Test-time Rung-1 Hydra-Search runner over existing v7.1.1 actor (+ optional priv_ema critic).
 class V71Rung1SearchRunner {
 public:
@@ -153,6 +167,14 @@ public:
     // Selects a legal v7.1 fused-Riichi action (0..124) for `root.current_player`.
     [[nodiscard]] int select_action(
         const mahcu::State& root,
+        std::uint64_t turn_seed,
+        mahcu::DealInTable34* dealin_out = nullptr
+    );
+
+    // Same as select_action, reusing batched root actor+belief outputs to skip batch=1 root fwd.
+    [[nodiscard]] int select_action_precomputed(
+        const mahcu::State& root,
+        const V71PrecomputedRoot& pre,
         std::uint64_t turn_seed,
         mahcu::DealInTable34* dealin_out = nullptr
     );
