@@ -902,4 +902,144 @@ bool verify_v71_belief_world_conservation(
     return true;
 }
 
+float propose_v71_ringswap_world(
+    const V71BeliefSampleResult& src,
+    int world_idx,
+    int target_rel,
+    std::uint8_t non_riichi_mask,
+    const float* b1_logits_34x4,
+    std::uint64_t rng_seed,
+    std::uint8_t* dst_opp_hands_3x34,
+    std::uint8_t* dst_opp_aka_3x3,
+    std::uint8_t* dst_wall_bag_34,
+    std::uint8_t* dst_wall_aka_3
+) noexcept {
+    const auto ku = static_cast<std::size_t>(world_idx);
+    std::copy_n(src.opp_hands_3x34.data() + ku * 3U * kFaces, 3U * kFaces, dst_opp_hands_3x34);
+    std::copy_n(src.opp_aka_3x3.data() + ku * 3U * 3U, 3U * 3U, dst_opp_aka_3x3);
+    std::copy_n(src.wall_bag_34.data() + ku * kFaces, kFaces, dst_wall_bag_34);
+    std::copy_n(src.wall_aka_3.data() + ku * 3U, 3U, dst_wall_aka_3);
+
+    if (target_rel < 0 || target_rel >= 3) {
+        return 0.0F;
+    }
+
+    std::array<std::uint8_t*, 4> bags{
+        dst_wall_bag_34,
+        dst_opp_hands_3x34,
+        dst_opp_hands_3x34 + kFaces,
+        dst_opp_hands_3x34 + 2U * kFaces
+    };
+    std::array<std::uint8_t*, 4> akas{
+        dst_wall_aka_3,
+        dst_opp_aka_3x3,
+        dst_opp_aka_3x3 + 3U,
+        dst_opp_aka_3x3 + 6U
+    };
+    std::array<int, 4> sz{};
+    for (int b = 0; b < 4; ++b) {
+        int s = 0;
+        const std::uint8_t* bp = bags[static_cast<std::size_t>(b)];
+        for (int f = 0; f < kFaces; ++f) {
+            s += static_cast<int>(bp[static_cast<std::size_t>(f)]);
+        }
+        sz[static_cast<std::size_t>(b)] = s;
+    }
+
+    const int u = target_rel + 1;
+    if (sz[static_cast<std::size_t>(u)] <= 0) {
+        return 0.0F;
+    }
+
+    FastRng rng{rng_seed ^ 0xD1B54A32D192ED03ULL};
+    std::array<int, 3> alt_partners{};
+    int n_alt = 0;
+    for (int r = 0; r < 3; ++r) {
+        if (r != target_rel && ((non_riichi_mask >> static_cast<unsigned int>(r)) & 1U) != 0U &&
+            sz[static_cast<std::size_t>(r) + 1U] > 0) {
+            alt_partners[static_cast<std::size_t>(n_alt++)] = r + 1;
+        }
+    }
+    int v = -1;
+    if (sz[0] > 0 && (n_alt == 0 || rng.next_f01() < 0.70F)) {
+        v = 0;
+    } else if (n_alt > 0) {
+        v = alt_partners[static_cast<std::size_t>(
+            rng.next_u64() % static_cast<std::uint64_t>(n_alt)
+        )];
+    }
+    if (v < 0 || sz[static_cast<std::size_t>(v)] <= 0) {
+        return 0.0F;
+    }
+
+    // Pick one uniform physical tile from bag u and one from bag v (symmetric physical-slot
+    // proposal: q(w'|w) = q(w|w') = 1 / (|u| * |v|), strictly conserving all 136 tiles & red-5s).
+    auto pick_phys = [&](int bag_id, int& face_out, int& red_suit_out) noexcept {
+        const auto ub = static_cast<std::size_t>(bag_id);
+        int idx = static_cast<int>(rng.next_u64() % static_cast<std::uint64_t>(sz[ub]));
+        const std::uint8_t* bp = bags[ub];
+        const std::uint8_t* ap = akas[ub];
+        face_out = 0;
+        red_suit_out = -1;
+        for (int f = 0; f < kFaces; ++f) {
+            const int cnt = static_cast<int>(bp[static_cast<std::size_t>(f)]);
+            if (idx < cnt) {
+                face_out = f;
+                for (int s = 0; s < 3; ++s) {
+                    if (f == kRed5Face[static_cast<std::size_t>(s)] &&
+                        ap[static_cast<std::size_t>(s)] != 0U && idx == 0) {
+                        red_suit_out = s;
+                    }
+                }
+                return;
+            }
+            idx -= cnt;
+        }
+    };
+
+    int fx = 0;
+    int rx = -1;
+    int fy = 0;
+    int ry = -1;
+    pick_phys(u, fx, rx);
+    pick_phys(v, fy, ry);
+    if (fx == fy && rx == ry) {
+        return 0.0F;
+    }
+
+    const auto uu = static_cast<std::size_t>(u);
+    const auto uv = static_cast<std::size_t>(v);
+    --bags[uu][static_cast<std::size_t>(fx)];
+    ++bags[uv][static_cast<std::size_t>(fx)];
+    --bags[uv][static_cast<std::size_t>(fy)];
+    ++bags[uu][static_cast<std::size_t>(fy)];
+    if (rx >= 0) {
+        akas[uu][static_cast<std::size_t>(rx)] = 0U;
+        akas[uv][static_cast<std::size_t>(rx)] = 1U;
+    }
+    if (ry >= 0) {
+        akas[uv][static_cast<std::size_t>(ry)] = 0U;
+        akas[uu][static_cast<std::size_t>(ry)] = 1U;
+    }
+
+    if (b1_logits_34x4 == nullptr || fx == fy) {
+        return 0.0F;
+    }
+    auto log_b1 = [&](int f, int bag_id) noexcept -> float {
+        const float* z = b1_logits_34x4 + static_cast<std::size_t>(f) * 4U;
+        const float mz = std::max({z[0], z[1], z[2], z[3]});
+        float sum = 0.0F;
+        std::array<float, 4> p{};
+        for (int c = 0; c < 4; ++c) {
+            const float e = std::isfinite(z[c]) ? std::exp(z[c] - mz) : 0.0F;
+            p[static_cast<std::size_t>(c)] = e;
+            sum += e;
+        }
+        const float inv = (sum > 0.0F) ? (1.0F / sum) : 0.25F;
+        const float pb = std::max(p[static_cast<std::size_t>(bag_id)] * inv, 1.0e-3F);
+        return std::log(pb);
+    };
+    return (log_b1(fx, v) + log_b1(fy, u)) - (log_b1(fx, u) + log_b1(fy, v));
+}
+
 }  // namespace hydra3::v71

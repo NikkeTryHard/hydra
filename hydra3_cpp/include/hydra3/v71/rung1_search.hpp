@@ -56,6 +56,10 @@ struct V71Rung1SearchConfig {
     bool obscuro_purify =
         false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting
+    bool enable_sir_tedashi = false;  // extend SIR likelihood to non-Riichi latest tedashi discards
+    int mcmc_steps = 0;  // >0 runs Hybrid IMH + RingSwap MCMC sweeps on Stage-2 worlds
+    bool mcmc_tedashi = false;  // include non-Riichi latest tedashi discards in MCMC likelihood
+    float mcmc_anchor_frac = 0.25F;  // Obscuro B.3.2 defensive prior-anchor fraction during MCMC
     bool riichi_only = false;  // restrict rollout strictly to opp Riichi / All-Last / late-wall
     bool tactical_only = false;  // skip rollout on quiet turns (non-tactical & max B2a < thresh)
     bool enable_oorasu_sashikomi = true;
@@ -77,6 +81,9 @@ struct V71Rung1SearchStats {
     std::uint64_t rollout_turns = 0U;
     std::uint64_t sh_early_exits = 0U;
     std::uint64_t sir_reweighted_turns = 0U;
+    std::uint64_t mcmc_turns = 0U;
+    std::uint64_t mcmc_proposals = 0U;
+    std::uint64_t mcmc_accepts = 0U;
     std::uint64_t sparta_overrides = 0U;
     std::uint64_t sparta_vetoes = 0U;
     double total_ms = 0.0;
@@ -133,6 +140,23 @@ void sample_v71_belief_worlds_host(
 [[nodiscard]] std::uint8_t v71_action_to_discard_tile37(
     int action_id,
     const mahcu::State& root
+) noexcept;
+
+// Applies one exact 136-tile & red-5 conserving physical RingSwap move (arXiv:2311.14651)
+// on world `world_idx` between opponent `target_rel` (0..2) and another unseen bag (wall=0 or
+// another non-Riichi opponent). Writes the proposed world into `dst_*` and returns the exact
+// log B1 prior ratio log(P_b1(w') / P_b1(w)) for Metropolis-Hastings detailed balance.
+[[nodiscard]] float propose_v71_ringswap_world(
+    const V71BeliefSampleResult& src,
+    int world_idx,
+    int target_rel,
+    std::uint8_t non_riichi_mask,
+    const float* b1_logits_34x4,
+    std::uint64_t rng_seed,
+    std::uint8_t* dst_opp_hands_3x34,
+    std::uint8_t* dst_opp_aka_3x3,
+    std::uint8_t* dst_wall_bag_34,
+    std::uint8_t* dst_wall_aka_3
 ) noexcept;
 
 // Precomputed root actor + belief forward outputs supplied by batched multi-game evaluators

@@ -1258,4 +1258,91 @@ TEST(V71Phase5Oorasu, Rung1PrecomputedAndBatchedRootParity) {
     }
 }
 
+TEST(V71Phase5Oorasu, Rung1RingSwapConservation10000Moves) {
+    mahcu::TableSet table_set{};
+    std::string table_err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, table_set, table_err)) << table_err;
+    const mahcu::Tables& tables = table_set.view;
+
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    std::mt19937_64 rng(0x51A95A9ULL);
+    std::uniform_real_distribution<float> u_logit(-2.0F, 2.0F);
+    std::array<float, 34U * 4U> b1{};
+    for (float& v : b1) {
+        v = u_logit(rng);
+    }
+
+    mahcu::State st{};
+    mahcu::u32 deal = 0U;
+    std::uint64_t gseed = 424242ULL;
+    mahcu::reset_with_seed(tables, st, gseed, deal, ecfg);
+
+    V71BeliefSampleResult cur{};
+    V71BeliefSampleResult prop{};
+    int total_moves = 0;
+    for (int s = 0; s < 500; ++s) {
+        if (st.terminated || st.truncated) {
+            ++gseed;
+            deal = 0U;
+            mahcu::reset_with_seed(tables, st, gseed, deal, ecfg);
+        }
+        const int hero = static_cast<int>(st.current_player) & 3;
+        sample_v71_belief_worlds_host(
+            st,
+            hero,
+            b1.data(),
+            nullptr,
+            nullptr,
+            2,
+            static_cast<std::uint64_t>(s) * mahcu::u64{1337U} + mahcu::u64{1U},
+            cur
+        );
+        prop = cur;
+        std::uint8_t nr_mask = 0U;
+        for (int r = 0; r < 3; ++r) {
+            if (st.players.riichi[(hero + 1 + r) & 3] == 0) {
+                nr_mask |= static_cast<std::uint8_t>(1U << static_cast<unsigned int>(r));
+            }
+        }
+        for (int m = 0; m < 20; ++m) {
+            const int tgt_rel = m % 3;
+            const float lpr = propose_v71_ringswap_world(
+                cur,
+                0,
+                tgt_rel,
+                nr_mask,
+                b1.data(),
+                static_cast<std::uint64_t>(s * 31 + m + 7),
+                prop.opp_hands_3x34.data(),
+                prop.opp_aka_3x3.data(),
+                prop.wall_bag_34.data(),
+                prop.wall_aka_3.data()
+            );
+            ASSERT_TRUE(std::isfinite(lpr));
+            std::string err;
+            ASSERT_TRUE(verify_v71_belief_world_conservation(st, hero, prop, 0, &err))
+                << "s=" << s << " m=" << m << " err=" << err;
+            cur = prop;
+            ++total_moves;
+        }
+        std::vector<int> legal;
+        for (int a = 0; a < mahcu::kMaxActions; ++a) {
+            if (st.legal_action_mask[a] != 0 && a != mahcu::kActionRiichi) {
+                legal.push_back(a);
+            }
+        }
+        ASSERT_FALSE(legal.empty());
+        mahcu::step_with_seed(
+            tables,
+            st,
+            legal[static_cast<std::size_t>(rng() % legal.size())],
+            gseed,
+            deal,
+            ecfg
+        );
+    }
+    EXPECT_EQ(total_moves, 10000);
+}
+
 }  // namespace

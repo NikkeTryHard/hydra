@@ -1283,6 +1283,14 @@ bool try_parse_rung1_eval_flag(
         r1.stage1_logit_gap = pf(a);
     } else if (a == "--search-sir-riichi") {
         r1.enable_sir_riichi = true;
+    } else if (a == "--search-sir-tedashi") {
+        r1.enable_sir_tedashi = true;
+    } else if (a == "--search-mcmc-steps") {
+        r1.mcmc_steps = static_cast<int>(pu(a));
+    } else if (a == "--search-mcmc-tedashi") {
+        r1.mcmc_tedashi = true;
+    } else if (a == "--search-mcmc-anchor") {
+        r1.mcmc_anchor_frac = pf(a);
     } else if (a == "--search-riichi-only") {
         r1.riichi_only = true;
     } else if (a == "--search-public-leaf-blend") {
@@ -1493,11 +1501,17 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             r1_stats.oorasu_win_turns,
             r1_stats.oorasu_sashikomi_turns
         );
+        const double mcmc_acc = (r1_stats.mcmc_proposals > 0U)
+            ? (static_cast<double>(r1_stats.mcmc_accepts) /
+               static_cast<double>(r1_stats.mcmc_proposals))
+            : 0.0;
         std::print(
-            R"(,"rung1_rollouts":{},"rung1_sh_exits":{},"rung1_sir_turns":{},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
+            R"(,"rung1_rollouts":{},"rung1_sh_exits":{},"rung1_sir_turns":{},"rung1_mcmc_turns":{},"rung1_mcmc_acc":{:.3f},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
             r1_stats.rollout_turns,
             r1_stats.sh_early_exits,
             r1_stats.sir_reweighted_turns,
+            r1_stats.mcmc_turns,
+            mcmc_acc,
             r1_stats.sparta_overrides,
             r1_stats.sparta_vetoes,
             r1_stats.total_ms
