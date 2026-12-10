@@ -373,6 +373,131 @@ struct PublicTileCounts {
     return true;
 }
 
+// Constructs realistic shanten-matched meld/pair/taatsu structure for a non-tenpai opponent
+// before Sinkhorn fills the remaining floating tiles. Eliminates the shanten~4.0 independent-tile
+// OOD bias fed into priv_ema while strictly preserving exact 136-tile conservation.
+[[nodiscard]] int construct_shanten_matched_blocks(
+    int need,
+    int opp_discards,
+    int opp_melds,
+    const std::array<float, kFaces>& w_b1,
+    std::array<int, kFaces>& rem,
+    std::array<std::uint8_t, kFaces>& hand_out,
+    FastRng& rng
+) noexcept {
+    if (need < 4) {
+        return 0;
+    }
+    const int max_melds = (need - 1) / 3;
+    int target_melds = 0;
+    if (opp_melds >= 1 || opp_discards >= 8) {
+        target_melds = std::max(0, max_melds - 1);
+    } else if (opp_discards >= 4) {
+        target_melds = std::min(max_melds, 2);
+    } else {
+        target_melds = std::min(max_melds, 1);
+    }
+    int placed = 0;
+    auto can_place = [&](int k) noexcept {
+        return placed + k <= need - 1;
+    };
+    auto take_live = [&](int f, int cnt) noexcept {
+        rem[static_cast<std::size_t>(f)] -= cnt;
+        hand_out[static_cast<std::size_t>(f)] =
+            static_cast<std::uint8_t>(hand_out[static_cast<std::size_t>(f)] + cnt);
+        placed += cnt;
+    };
+
+    constexpr int kSeqs = 21;
+    constexpr int kMeldCands = kSeqs + kFaces;
+    for (int m = 0; m < target_melds && can_place(3); ++m) {
+        std::array<float, kMeldCands> ms{};
+        int idx = 0;
+        for (int s = 0; s < 3; ++s) {
+            for (int r = 0; r < 7; ++r) {
+                const auto f0 = static_cast<std::size_t>(s) * 9U + static_cast<std::size_t>(r);
+                if (rem[f0] >= 1 && rem[f0 + 1U] >= 1 && rem[f0 + 2U] >= 1) {
+                    ms[static_cast<std::size_t>(idx)] =
+                        std::max(2.0F * w_b1[f0] * w_b1[f0 + 1U] * w_b1[f0 + 2U], 1.0e-6F);
+                }
+                ++idx;
+            }
+        }
+        for (int f = 0; f < kFaces; ++f) {
+            const auto uf = static_cast<std::size_t>(f);
+            if (rem[uf] >= 3) {
+                const float w = w_b1[uf];
+                ms[static_cast<std::size_t>(kSeqs) + uf] = std::max(w * w * w, 1.0e-6F);
+            }
+        }
+        const int pm = sample_discrete(ms.data(), kMeldCands, rng);
+        if (pm < 0) {
+            break;
+        }
+        if (pm < kSeqs) {
+            const int f0 = (pm / 7) * 9 + (pm % 7);
+            take_live(f0, 1);
+            take_live(f0 + 1, 1);
+            take_live(f0 + 2, 1);
+        } else {
+            take_live(pm - kSeqs, 3);
+        }
+    }
+
+    if (can_place(2)) {
+        std::array<float, kFaces> ps{};
+        for (int f = 0; f < kFaces; ++f) {
+            const auto uf = static_cast<std::size_t>(f);
+            if (rem[uf] >= 2) {
+                ps[uf] = std::max(w_b1[uf] * w_b1[uf], 1.0e-6F);
+            }
+        }
+        const int pf = sample_discrete(ps.data(), kFaces, rng);
+        if (pf >= 0) {
+            take_live(pf, 2);
+        }
+    }
+
+    constexpr int kTaatsuCands = 3 * (8 + 7);
+    if (can_place(2)) {
+        std::array<float, kTaatsuCands> ts{};
+        std::array<int, kTaatsuCands> tf1{};
+        std::array<int, kTaatsuCands> tf2{};
+        int ti = 0;
+        for (int s = 0; s < 3; ++s) {
+            for (int r = 0; r < 8; ++r) {
+                const int f0 = s * 9 + r;
+                const auto uf0 = static_cast<std::size_t>(f0);
+                if (rem[uf0] >= 1 && rem[uf0 + 1U] >= 1) {
+                    const float mult = (r >= 1 && r <= 6) ? 2.2F : 1.0F;
+                    ts[static_cast<std::size_t>(ti)] =
+                        std::max(mult * w_b1[uf0] * w_b1[uf0 + 1U], 1.0e-6F);
+                }
+                tf1[static_cast<std::size_t>(ti)] = f0;
+                tf2[static_cast<std::size_t>(ti)] = f0 + 1;
+                ++ti;
+            }
+            for (int r = 0; r < 7; ++r) {
+                const int f0 = s * 9 + r;
+                const auto uf0 = static_cast<std::size_t>(f0);
+                if (rem[uf0] >= 1 && rem[uf0 + 2U] >= 1) {
+                    ts[static_cast<std::size_t>(ti)] =
+                        std::max(1.1F * w_b1[uf0] * w_b1[uf0 + 2U], 1.0e-6F);
+                }
+                tf1[static_cast<std::size_t>(ti)] = f0;
+                tf2[static_cast<std::size_t>(ti)] = f0 + 2;
+                ++ti;
+            }
+        }
+        const int pt = sample_discrete(ts.data(), kTaatsuCands, rng);
+        if (pt >= 0) {
+            take_live(tf1[static_cast<std::size_t>(pt)], 1);
+            take_live(tf2[static_cast<std::size_t>(pt)], 1);
+        }
+    }
+    return placed;
+}
+
 [[nodiscard]] int first_available_cap_slot(const std::array<int, 4>& cap) noexcept {
     for (int c = 0; c < 4; ++c) {
         if (cap[static_cast<std::size_t>(c)] > 0) {
@@ -438,6 +563,8 @@ void sample_single_belief_world(
     const std::array<std::array<float, 4>, kFaces>& b1_prob,
     const std::array<float, 3>& p_tenpai,
     const std::array<std::array<float, kFaces>, 3>& p_wait,
+    const std::array<int, 3>& opp_disc,
+    const std::array<int, 3>& opp_melds,
     std::uint64_t wseed,
     V71BeliefSampleResult& out
 ) noexcept {
@@ -447,6 +574,7 @@ void sample_single_belief_world(
 
     std::array<int, kFaces> rem = pub.unseen;
     std::array<bool, 3> assigned{false, false, false};
+    std::array<int, 3> placed_cnt{0, 0, 0};
     std::array<std::array<std::uint8_t, kFaces>, 3> opp_h{};
 
     for (int r = 0; r < 3; ++r) {
@@ -463,10 +591,31 @@ void sample_single_belief_world(
             if (wf >= 0 &&
                 try_construct_tenpai_hand(wf, pub.opp_need[ur], w_b1, rem, opp_h[ur], rng)) {
                 assigned[ur] = true;
+                placed_cnt[ur] = pub.opp_need[ur];
                 ++out.tenpai_worlds[ur];
                 break;
             }
         }
+    }
+
+    for (int r = 0; r < 3; ++r) {
+        const auto ur = static_cast<std::size_t>(r);
+        if (assigned[ur] || pub.opp_need[ur] < 4) {
+            continue;
+        }
+        std::array<float, kFaces> w_b1{};
+        for (int f = 0; f < kFaces; ++f) {
+            w_b1[static_cast<std::size_t>(f)] = b1_prob[static_cast<std::size_t>(f)][ur + 1U];
+        }
+        placed_cnt[ur] = construct_shanten_matched_blocks(
+            pub.opp_need[ur],
+            opp_disc[ur],
+            opp_melds[ur],
+            w_b1,
+            rem,
+            opp_h[ur],
+            rng
+        );
     }
 
     std::array<int, 4> cap{};
@@ -477,7 +626,7 @@ void sample_single_belief_world(
     int opp_rem_tot = 0;
     for (int r = 0; r < 3; ++r) {
         const auto ur = static_cast<std::size_t>(r);
-        cap[ur + 1U] = assigned[ur] ? 0 : pub.opp_need[ur];
+        cap[ur + 1U] = assigned[ur] ? 0 : std::max(0, pub.opp_need[ur] - placed_cnt[ur]);
         opp_rem_tot += cap[ur + 1U];
     }
     cap[0] = std::max(0, rem_tot - opp_rem_tot);
@@ -629,9 +778,29 @@ void sample_v71_belief_worlds_host(
         }
     }
 
+    std::array<int, 3> opp_disc{};
+    std::array<int, 3> opp_melds{};
+    for (int r = 0; r < 3; ++r) {
+        const int opp = (hero + 1 + r) & 3;
+        opp_disc[static_cast<std::size_t>(r)] =
+            std::clamp<int>(root.players.discard_counts[opp], 0, mahcu::kMaxRiverTiles);
+        opp_melds[static_cast<std::size_t>(r)] =
+            std::clamp<int>(root.players.meld_counts[opp], 0, mahcu::kMaxMelds);
+    }
+
     FastRng master_rng{seed ^ 0xA24BAED4963EE407ULL};
     for (int k = 0; k < k_worlds; ++k) {
-        sample_single_belief_world(k, pub, b1_prob, p_tenpai, p_wait, master_rng.next_u64(), out);
+        sample_single_belief_world(
+            k,
+            pub,
+            b1_prob,
+            p_tenpai,
+            p_wait,
+            opp_disc,
+            opp_melds,
+            master_rng.next_u64(),
+            out
+        );
     }
 }
 

@@ -25,6 +25,8 @@
 #include "mahcu/action.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
+#include "mahcu/mask.hpp"
+#include "mahcu/river.hpp"
 
 namespace hydra3::v71 {
 namespace {
@@ -185,6 +187,7 @@ struct RootEvalOut {
 }  // namespace
 
 struct V71Rung1SearchRunner::Impl {
+    const mahcu::Tables* tables_ptr = nullptr;
     const V71PolicyParams* actor = nullptr;
     const V71PolicyParams* priv = nullptr;
     cudaStream_t stream = nullptr;
@@ -287,7 +290,8 @@ struct V71Rung1SearchRunner::Impl {
         const V71Rung1SearchConfig& cfg,
         cudaStream_t stream_in
     )
-        : actor(&actor_in),
+        : tables_ptr(&tables),
+          actor(&actor_in),
           priv(priv_in),
           stream(stream_in),
           max_k(std::max(1, cfg.num_worlds)),
@@ -295,7 +299,15 @@ struct V71Rung1SearchRunner::Impl {
               (cfg.enable_1orbit_rollout && priv_in != nullptr) ? std::max(1, cfg.max_candidates)
                                                                 : 1
           ),
-          max_b(std::max(1, max_k * max_m)),
+          max_b(
+              std::max({
+                  1,
+                  max_k * max_m,
+                  (cfg.enable_1orbit_rollout && priv_in != nullptr && cfg.stage1_worlds > 0)
+                      ? (std::min(max_k, cfg.stage1_worlds) * std::max(1, cfg.stage1_candidates))
+                      : 1,
+              })
+          ),
           roll_act_cap(max_b * kMaxLegalCandsV71),
           root_ws(
               actor_in.config(),
@@ -785,21 +797,23 @@ struct V71Rung1SearchRunner::Impl {
         int hero,
         const RootEvalOut& re,
         std::uint64_t turn_seed,
+        int cur_k,
         V71Rung1SearchStats& stats
     ) {
         using Clock = std::chrono::steady_clock;
         const auto t_ws0 = Clock::now();
+        const int eff_k = std::clamp(cur_k, 1, max_k);
         sample_v71_belief_worlds_host(
             root,
             hero,
             re.has_beliefs ? re.b1.data() : nullptr,
             re.has_beliefs ? re.b2a.data() : nullptr,
             re.has_beliefs ? re.b2b.data() : nullptr,
-            max_k,
+            eff_k,
             turn_seed,
             sampled
         );
-        worlds_batch.upload_state_broadcast_async(root, max_k, stream);
+        worlds_batch.upload_state_broadcast_async(root, eff_k, stream);
         cp_async(
             d_opp_hands,
             sampled.opp_hands_3x34.data(),
@@ -843,13 +857,13 @@ struct V71Rung1SearchRunner::Impl {
         iv.wall_aka_3 = d_wall_aka;
         iv.world_seeds = d_world_seeds;
         iv.hero_seat = hero;
-        iv.num_worlds = max_k;
+        iv.num_worlds = eff_k;
         worlds_batch.inject_belief_worlds_async(iv, stream);
         stats.world_sample_ms +=
             std::chrono::duration<double, std::milli>(Clock::now() - t_ws0).count();
 
         const auto t_di0 = Clock::now();
-        worlds_batch.compute_analytical_dealin_table_async(hero, max_k, d_dealin, stream);
+        worlds_batch.compute_analytical_dealin_table_async(hero, eff_k, d_dealin, stream);
         mahcu::DealInTable34 h_dealin{};
         cp_async(&h_dealin, d_dealin, sizeof(h_dealin), cudaMemcpyDeviceToHost, stream);
         cuda_check(cudaStreamSynchronize(stream), "r1 dealin sync");
@@ -857,44 +871,390 @@ struct V71Rung1SearchRunner::Impl {
         return h_dealin;
     }
 
+    struct SirOppInfo {
+        int opp = -1;
+        int rel = 0;
+        int r_idx = -1;
+        int rii_t37 = -1;
+        bool rii_tsumo = false;
+        int post_rii_turns = 0;
+    };
+
+    void build_sir_pre_riichi_states(
+        const mahcu::State& root,
+        const SirOppInfo& info,
+        std::size_t k_sz,
+        const mahcu::RuleConfig& rules,
+        std::vector<mahcu::State>& pre_states
+    ) const {
+        const int rii_face = mahcu::to_tile_type(info.rii_t37);
+        const bool rii_red = mahcu::is_red_tile(info.rii_t37);
+        pre_states.assign(k_sz, root);
+        for (std::size_t k = 0U; k < k_sz; ++k) {
+            mahcu::State& st = pre_states[k];
+            st.current_player = static_cast<mahcu::i8>(info.opp);
+            st.round.target = -1;
+            st.round.last_player = -1;
+            st.round.is_haitei = false;
+            st.round.can_after_kan = false;
+            st.round.next_deck_ix = std::min<mahcu::i32>(
+                mahcu::kFirstDrawIndex,
+                std::max<mahcu::i32>(
+                    st.round.next_deck_ix + 4 * info.post_rii_turns,
+                    static_cast<mahcu::i32>(st.round.last_deck_ix) + 4
+                )
+            );
+            st.players.riichi[info.opp] = 0;
+            st.players.ippatsu[info.opp] = 0;
+            st.round.score[info.opp] = static_cast<mahcu::i32>(st.round.score[info.opp] + 10);
+            if (st.round.kyotaku > 0) {
+                --st.round.kyotaku;
+            }
+            for (int r = info.r_idx; r < mahcu::kMaxRiverTiles; ++r) {
+                st.players.river[info.opp][r] = mahcu::kEmptyRiver;
+            }
+            st.players.discard_counts[info.opp] = static_cast<mahcu::i8>(info.r_idx);
+
+            std::fill_n(st.players.hand[info.opp], mahcu::kTileTypes, static_cast<mahcu::i8>(0));
+            std::fill_n(
+                st.players.hand_with_red[info.opp],
+                mahcu::kTileTypesWithRed,
+                static_cast<mahcu::i8>(0)
+            );
+            const std::size_t h_base =
+                (k * 3U + static_cast<std::size_t>(info.rel)) * mahcu::kTileTypes;
+            const std::size_t a_base = (k * 3U + static_cast<std::size_t>(info.rel)) * 3U;
+            for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                const auto cnt = static_cast<mahcu::i8>(
+                    sampled.opp_hands_3x34[h_base + static_cast<std::size_t>(f)]
+                );
+                st.players.hand[info.opp][f] = cnt;
+                st.players.hand_with_red[info.opp][f] = cnt;
+            }
+            static constexpr std::array<int, 3> kR5{4, 13, 22};
+            for (int s_i = 0; s_i < 3; ++s_i) {
+                if (sampled.opp_aka_3x3[a_base + static_cast<std::size_t>(s_i)] != 0U &&
+                    st.players.hand_with_red[info.opp][kR5[static_cast<std::size_t>(s_i)]] > 0) {
+                    --st.players.hand_with_red[info.opp][kR5[static_cast<std::size_t>(s_i)]];
+                    st.players.hand_with_red[info.opp][mahcu::kTileTypes + s_i] = 1;
+                }
+            }
+            ++st.players.hand[info.opp][rii_face];
+            if (rii_red) {
+                ++st.players.hand_with_red[info.opp][info.rii_t37];
+            } else {
+                ++st.players.hand_with_red[info.opp][rii_face];
+            }
+
+            int draw_t37 = info.rii_t37;
+            if (!info.rii_tsumo) {
+                for (int t = 0; t < mahcu::kTileTypesWithRed; ++t) {
+                    if (t != info.rii_t37 && st.players.hand_with_red[info.opp][t] > 0) {
+                        draw_t37 = t;
+                        break;
+                    }
+                }
+            }
+            st.round.last_draw = static_cast<mahcu::i8>(draw_t37);
+            const int live_left = std::max(
+                4,
+                static_cast<int>(st.round.next_deck_ix) - static_cast<int>(st.round.last_deck_ix) +
+                    1
+            );
+            mahcu::mask_after_draw(
+                *tables_ptr,
+                st,
+                st.players.hand_with_red[info.opp],
+                info.opp,
+                draw_t37,
+                rules,
+                live_left,
+                st.legal_action_mask
+            );
+            std::copy_n(
+                st.legal_action_mask,
+                mahcu::kMaxActions,
+                st.players.legal_action_mask[info.opp]
+            );
+        }
+    }
+
+    // Exact Riichi-declaration Bayesian Policy-Likelihood belief reweighting (Defensive IS).
+    // Because a Riichi player with n_kan==0 never modifies their 13-tile concealed hand after
+    // declaring Riichi, adding their Riichi declaration tile back reconstructs their exact
+    // 14-tile pre-Riichi hand and scores P_actor(Riichi + rii_t37 | world_k) in 1 GPU batch.
+    std::vector<float> compute_sir_riichi_weights(
+        const mahcu::State& root,
+        int hero,
+        int cur_k,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        const auto k_sz = static_cast<std::size_t>(cur_k);
+        std::vector<float> w_out(k_sz, 1.0F / static_cast<float>(cur_k));
+        if (!cfg.enable_sir_riichi || cur_k <= 1 || tables_ptr == nullptr) {
+            return w_out;
+        }
+        std::vector<double> logw(k_sz, 0.0);
+        bool any_reweighted = false;
+        const mahcu::RuleConfig default_rules{};
+        std::vector<mahcu::State> pre_states;
+
+        for (int rel = 0; rel < 3; ++rel) {
+            const int opp = (hero + 1 + rel) & 3;
+            if (root.players.riichi[opp] == 0 || root.players.n_kan[opp] > 0) {
+                continue;
+            }
+            const int dc =
+                std::clamp<int>(root.players.discard_counts[opp], 0, mahcu::kMaxRiverTiles);
+            SirOppInfo info{};
+            info.opp = opp;
+            info.rel = rel;
+            for (int r = 0; r < dc; ++r) {
+                const mahcu::u16 e = root.players.river[opp][r];
+                if (e != mahcu::kEmptyRiver && mahcu::river_is_riichi(e)) {
+                    info.r_idx = r;
+                    info.rii_t37 = mahcu::river_tile(e);
+                    info.rii_tsumo = mahcu::river_is_tsumogiri(e);
+                    break;
+                }
+            }
+            if (info.r_idx < 0 || info.rii_t37 < 0 || info.rii_t37 >= mahcu::kTileTypesWithRed) {
+                continue;
+            }
+            info.post_rii_turns = std::max(0, dc - info.r_idx);
+            const int target_act_ted = mahcu::kActionRiichiDiscardFirst + info.rii_t37;
+            build_sir_pre_riichi_states(root, info, k_sz, default_rules, pre_states);
+            tiled_batch.upload_states_async(pre_states.data(), cur_k, stream);
+            cuda_check(
+                cudaMemsetAsync(roll_turn.d_dec_cursor, 0, 3U * sizeof(std::uint32_t), stream),
+                "r1 sir zero"
+            );
+            tiled_batch.encode_packet_v71_async(roll_turn, stream);
+            std::array<std::uint32_t, 3> h_cur{};
+            cp_async(
+                h_cur.data(),
+                roll_turn.d_dec_cursor,
+                3U * sizeof(std::uint32_t),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+            cuda_check(cudaStreamSynchronize(stream), "r1 sir cur sync");
+            const int nd = static_cast<int>(h_cur[0]);
+            if (nd <= 0) {
+                continue;
+            }
+            cp_async(
+                h_roll_slot.data(),
+                roll_turn.slot,
+                static_cast<std::size_t>(nd) * sizeof(std::uint16_t),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+            cuda_check(cudaStreamSynchronize(stream), "r1 sir slot sync");
+            std::vector<std::uint32_t> sir_rows;
+            std::vector<int> sir_slots;
+            sir_rows.reserve(static_cast<std::size_t>(nd));
+            sir_slots.reserve(static_cast<std::size_t>(nd));
+            for (int d = 0; d < nd; ++d) {
+                const int sl = static_cast<int>(h_roll_slot[static_cast<std::size_t>(d)]);
+                if (sl >= 0 && sl < cur_k) {
+                    sir_rows.push_back(static_cast<std::uint32_t>(d));
+                    sir_slots.push_back(sl);
+                }
+            }
+            const std::uint32_t na = gather_roll_rows_sync(sir_rows);
+            if (na == 0U) {
+                continue;
+            }
+            roll_ws.bind_for(*actor);
+            V71ForwardInputs sfi{};
+            sfi.tokens_f32 = roll_gv.dst_tok_f32;
+            sfi.desc_i8 = roll_gv.dst_desc;
+            sfi.offsets = roll_gv.dst_off;
+            sfi.legal_count = roll_gv.dst_lc;
+            sfi.batch = static_cast<int>(sir_rows.size());
+            sfi.total_cands = static_cast<int>(na);
+            sfi.cand_cap = static_cast<int>(na);
+            sfi.expect_backward = false;
+            sfi.run_critic = false;
+            sfi.run_value_hl = false;
+            V71ForwardOutputs sfo{};
+            sfo.logits_out = d_roll_logits;
+            runner.forward(*actor, roll_ws.workspace(), sfi, sfo, stream);
+            cp_async(
+                h_roll_logits.data(),
+                d_roll_logits,
+                static_cast<std::size_t>(na) * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+            cuda_check(cudaStreamSynchronize(stream), "r1 sir fwd sync");
+
+            std::vector<double> world_p(k_sz, 1.0e-4);
+            const auto nr = static_cast<int>(sir_rows.size());
+            for (int r = 0; r < nr; ++r) {
+                const auto ru = static_cast<std::size_t>(r);
+                const int sl = sir_slots[ru];
+                const auto off = static_cast<std::size_t>(h_roll_off[ru]);
+                const int dlc = static_cast<int>(h_roll_lc[ru]);
+                float mz = -std::numeric_limits<float>::infinity();
+                for (int c = 0; c < dlc; ++c) {
+                    const float z = h_roll_logits[off + static_cast<std::size_t>(c)];
+                    if (std::isfinite(z)) {
+                        mz = std::max(mz, z);
+                    }
+                }
+                if (!std::isfinite(mz)) {
+                    continue;
+                }
+                double sum_e = 0.0;
+                double tgt_e = 0.0;
+                for (int c = 0; c < dlc; ++c) {
+                    const float z = h_roll_logits[off + static_cast<std::size_t>(c)];
+                    if (!std::isfinite(z)) {
+                        continue;
+                    }
+                    const double e = std::exp(static_cast<double>(z - mz));
+                    sum_e += e;
+                    const int aid = static_cast<int>(static_cast<std::uint8_t>(
+                        h_roll_desc[(off + static_cast<std::size_t>(c)) * kActionWidth]
+                    ));
+                    if (aid == target_act_ted ||
+                        (info.rii_tsumo && aid == mahcu::kActionRiichiTsumogiri)) {
+                        tgt_e += e;
+                    }
+                }
+                if (sum_e > 0.0) {
+                    world_p[static_cast<std::size_t>(sl)] = std::max(tgt_e / sum_e, 1.0e-4);
+                }
+            }
+            for (std::size_t k = 0U; k < k_sz; ++k) {
+                logw[k] += std::log(world_p[k]);
+            }
+            any_reweighted = true;
+        }
+
+        if (!any_reweighted) {
+            return w_out;
+        }
+        double mean_lw = 0.0;
+        for (double lw : logw) {
+            mean_lw += lw;
+        }
+        mean_lw /= static_cast<double>(cur_k);
+        const auto lo = static_cast<double>(std::max(cfg.sir_clip_lo, 1.0e-3F));
+        const auto hi = static_cast<double>(std::max(cfg.sir_clip_hi, cfg.sir_clip_lo));
+        double sum_w = 0.0;
+        for (std::size_t k = 0U; k < k_sz; ++k) {
+            const double r = std::clamp(std::exp(logw[k] - mean_lw), lo, hi);
+            w_out[k] = static_cast<float>(r);
+            sum_w += r;
+        }
+        const float inv =
+            (sum_w > 0.0) ? static_cast<float>(1.0 / sum_w) : (1.0F / static_cast<float>(cur_k));
+        for (float& w : w_out) {
+            w *= inv;
+        }
+        ++stats.sir_reweighted_turns;
+        return w_out;
+    }
+
     void eval_staged_priv_leaves(
         const std::vector<int>& priv_lanes,
         const std::array<float, 4>& qk_start,
         float ppo_lambda,
+        float public_leaf_blend,
         std::vector<float>& lane_util
     ) {
         if (priv_lanes.empty()) {
             return;
         }
         const auto np = static_cast<int>(priv_lanes.size());
-        roll_ws.bind_for(*priv);
-        V71ForwardInputs pfi{};
-        pfi.tokens_f32 = d_priv_tok_f32;
-        pfi.priv_feats_f32 = d_priv_feat_f32;
-        pfi.batch = np;
-        pfi.expect_backward = false;
-        pfi.run_critic = true;
-        pfi.run_value_hl = false;
-        V71ForwardOutputs pfo{};
-        pfo.value_4c_out = d_priv_v4_out;
-        runner.forward(*priv, roll_ws.workspace(), pfi, pfo, stream);
-        cp_async(
-            h_priv_v4.data(),
-            d_priv_v4_out,
-            static_cast<std::size_t>(np) * 4U * sizeof(float),
-            cudaMemcpyDeviceToHost,
-            stream
-        );
-        cuda_check(cudaStreamSynchronize(stream), "r1 priv sync");
-        for (std::size_t i = 0U; i < priv_lanes.size(); ++i) {
-            const std::array<float, 4> p4 = residual_softmax4(h_priv_v4.data() + i * 4U, qk_start);
-            lane_util[static_cast<std::size_t>(priv_lanes[i])] = p4_util_10d(p4, ppo_lambda);
+        const float w_pub = std::clamp(public_leaf_blend, 0.0F, 1.0F);
+        const float w_priv = 1.0F - w_pub;
+        std::vector<float> u_priv(priv_lanes.size(), 0.0F);
+        if (w_priv > 0.0F) {
+            roll_ws.bind_for(*priv);
+            V71ForwardInputs pfi{};
+            pfi.tokens_f32 = d_priv_tok_f32;
+            pfi.priv_feats_f32 = d_priv_feat_f32;
+            pfi.batch = np;
+            pfi.expect_backward = false;
+            pfi.run_critic = true;
+            pfi.run_value_hl = false;
+            V71ForwardOutputs pfo{};
+            pfo.value_4c_out = d_priv_v4_out;
+            runner.forward(*priv, roll_ws.workspace(), pfi, pfo, stream);
+            cp_async(
+                h_priv_v4.data(),
+                d_priv_v4_out,
+                static_cast<std::size_t>(np) * 4U * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+            cuda_check(cudaStreamSynchronize(stream), "r1 priv sync");
+            for (std::size_t i = 0U; i < priv_lanes.size(); ++i) {
+                const std::array<float, 4> p4 =
+                    residual_softmax4(h_priv_v4.data() + i * 4U, qk_start);
+                u_priv[i] = p4_util_10d(p4, ppo_lambda);
+            }
+        }
+        if (w_pub > 0.0F) {
+            roll_ws.bind_for(*actor);
+            V71ForwardInputs afi{};
+            afi.tokens_f32 = d_priv_tok_f32;
+            afi.priv_feats_f32 = nullptr;
+            afi.batch = np;
+            afi.expect_backward = false;
+            afi.run_critic = true;
+            afi.run_value_hl = false;
+            V71ForwardOutputs afo{};
+            afo.value_4c_out = d_priv_v4_out;
+            runner.forward(*actor, roll_ws.workspace(), afi, afo, stream);
+            cp_async(
+                h_priv_v4.data(),
+                d_priv_v4_out,
+                static_cast<std::size_t>(np) * 4U * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+            cuda_check(cudaStreamSynchronize(stream), "r1 pub leaf sync");
+            const std::array<float, 4> no_res{0.0F, 0.0F, 0.0F, 0.0F};
+            for (std::size_t i = 0U; i < priv_lanes.size(); ++i) {
+                const std::array<float, 4> p4 =
+                    residual_softmax4(h_priv_v4.data() + i * 4U, no_res);
+                const float up = p4_util_10d(p4, ppo_lambda);
+                lane_util[static_cast<std::size_t>(priv_lanes[i])] =
+                    w_priv * u_priv[i] + w_pub * up;
+            }
+        } else {
+            for (std::size_t i = 0U; i < priv_lanes.size(); ++i) {
+                lane_util[static_cast<std::size_t>(priv_lanes[i])] = u_priv[i];
+            }
         }
     }
 
-    void step_rollout_actor_rows(const std::vector<int>& actor_slots, int total_b) {
+    static double crn_unit_uniform(std::uint64_t seed, int world_k, int ply, int seat) noexcept {
+        std::uint64_t x = seed ^ (static_cast<std::uint64_t>(world_k) * 0x9E3779B97F4A7C15ULL) ^
+            (static_cast<std::uint64_t>(ply * 4 + seat) * 0xBF58476D1CE4E5B9ULL);
+        x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+        x ^= (x >> 31U);
+        return static_cast<double>(x >> 11U) * (1.0 / 9007199254740992.0);
+    }
+
+    void step_rollout_actor_rows(
+        const std::vector<int>& actor_slots,
+        int total_b,
+        int eff_k,
+        int ply,
+        std::uint64_t turn_seed,
+        float opp_temp
+    ) {
         std::fill_n(h_roll_actions.begin(), total_b, static_cast<mahcu::i32>(mahcu::kActionPass));
         const auto nr = static_cast<int>(actor_slots.size());
+        const bool stoch = (opp_temp > 1.0e-4F);
         for (int r = 0; r < nr; ++r) {
             const auto ru = static_cast<std::size_t>(r);
             const int sl = actor_slots[ru];
@@ -910,6 +1270,34 @@ struct V71Rung1SearchRunner::Impl {
                 if (std::isfinite(z) && z > bv) {
                     bv = z;
                     bk = k;
+                }
+            }
+            if (stoch && dlc > 1 && std::isfinite(bv)) {
+                double sum = 0.0;
+                const double inv_t = 1.0 / static_cast<double>(opp_temp);
+                for (int k = 0; k < dlc; ++k) {
+                    const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                    if (std::isfinite(z)) {
+                        sum += std::exp(static_cast<double>(z - bv) * inv_t);
+                    }
+                }
+                if (sum > 0.0) {
+                    const int wk = (eff_k > 0) ? (sl % eff_k) : sl;
+                    const int seat =
+                        static_cast<int>(h_states[static_cast<std::size_t>(sl)].current_player) & 3;
+                    const double u = crn_unit_uniform(turn_seed, wk, ply, seat) * sum;
+                    double acc = 0.0;
+                    for (int k = 0; k < dlc; ++k) {
+                        const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                        if (!std::isfinite(z)) {
+                            continue;
+                        }
+                        acc += std::exp(static_cast<double>(z - bv) * inv_t);
+                        if (acc >= u) {
+                            bk = k;
+                            break;
+                        }
+                    }
                 }
             }
             const auto cr = (off + static_cast<std::size_t>(bk)) * kActionWidth;
@@ -974,23 +1362,92 @@ struct V71Rung1SearchRunner::Impl {
         return na;
     }
 
+    void stage_ready_priv_leaves(
+        const std::vector<std::pair<int, int>>& ready_r_sl,
+        std::vector<int>& priv_lanes
+    ) {
+        if (ready_r_sl.empty()) {
+            return;
+        }
+        mahcu::PrivBeliefV71Views pv{};
+        pv.priv_f32 = d_roll_priv_f32;
+        tiled_batch.extract_v71_priv_and_belief_async(pv, stream);
+        for (const auto& [r, sl] : ready_r_sl) {
+            const std::size_t dst_i = priv_lanes.size();
+            priv_lanes.push_back(sl);
+            cp_async(
+                d_priv_tok_f32 + dst_i * kTokFloats,
+                roll_gv.dst_tok_f32 + static_cast<std::size_t>(r) * kTokFloats,
+                kTokFloats * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            );
+            cp_async(
+                d_priv_feat_f32 + dst_i * kPrivFeatDim,
+                d_roll_priv_f32 + static_cast<std::size_t>(sl) * kPrivFeatDim,
+                kPrivFeatDim * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            );
+        }
+    }
+
+    int score_settled_rollout_lanes(
+        int total_b,
+        int hero,
+        int root_round,
+        int root_honba,
+        float ppo_lambda,
+        std::vector<std::uint8_t>& lane_scored,
+        std::vector<float>& lane_util
+    ) const {
+        int newly_scored = 0;
+        for (int l = 0; l < total_b; ++l) {
+            const auto ul = static_cast<std::size_t>(l);
+            if (lane_scored[ul] != 0U) {
+                continue;
+            }
+            const mahcu::State& st = h_states[ul];
+            if (st.terminated || st.truncated) {
+                const V71KyokuState ks_end = kyoku_state_from_mahcu(st);
+                const int rk = oorasu_rank_of_seat(ks_end.scores, ks_end.init_wind, hero);
+                lane_util[ul] = rank_util_10d(rk, ppo_lambda);
+                lane_scored[ul] = 1U;
+                ++newly_scored;
+            } else if (
+                static_cast<int>(st.round.round) != root_round ||
+                static_cast<int>(st.round.honba) != root_honba
+            ) {
+                const std::array<float, 4> p4 = oorasu.lookup_p4(kyoku_state_from_mahcu(st), hero);
+                lane_util[ul] = p4_util_10d(p4, ppo_lambda);
+                lane_scored[ul] = 1U;
+                ++newly_scored;
+            }
+        }
+        return newly_scored;
+    }
+
     std::vector<float> run_1orbit_priv_rollout(
         const mahcu::State& root,
         int hero,
         const RootEvalOut& re,
         const std::vector<int>& top_cands,
+        int cur_k,
+        int live_wall,
+        std::uint64_t turn_seed,
         const V71Rung1SearchConfig& cfg
     ) {
         const auto m = static_cast<int>(top_cands.size());
-        const int total_b = m * max_k;
-        tiled_batch.tile_worlds_from_async(worlds_batch, max_k, m, stream);
+        const int eff_k = std::clamp(cur_k, 1, max_k);
+        const int total_b = m * eff_k;
+        tiled_batch.tile_worlds_from_async(worlds_batch, eff_k, m, stream);
 
         for (int a = 0; a < m; ++a) {
             const auto ua = static_cast<std::size_t>(a);
             const auto act_id =
                 static_cast<mahcu::i32>(re.cand_act[static_cast<std::size_t>(top_cands[ua])]);
-            const std::size_t base = ua * static_cast<std::size_t>(max_k);
-            for (int k = 0; k < max_k; ++k) {
+            const std::size_t base = ua * static_cast<std::size_t>(eff_k);
+            for (int k = 0; k < eff_k; ++k) {
                 h_roll_actions[base + static_cast<std::size_t>(k)] = act_id;
             }
         }
@@ -1006,7 +1463,11 @@ struct V71Rung1SearchRunner::Impl {
         const int root_round = static_cast<int>(root.round.round);
         const int root_honba = static_cast<int>(root.round.honba);
         const bool root_was_claim = (root.round.target >= 0);
-        const int target_hero_turns = std::max(1, cfg.search_hero_turns);
+        const bool exact_endgame =
+            (cfg.exact_endgame_wall > 0 && live_wall <= cfg.exact_endgame_wall);
+        const int target_hero_turns = exact_endgame ? 16 : std::max(1, cfg.search_hero_turns);
+        const int eff_max_plies =
+            exact_endgame ? std::max(cfg.max_orbit_plies, live_wall * 2 + 12) : cfg.max_orbit_plies;
         const std::array<float, 4> qk_start =
             (!cfg.grp_path.empty() || root_round >= static_cast<int>(root.round.round_limit))
             ? oorasu.lookup_p4(kyoku_start_state_from_mahcu(root), hero)
@@ -1029,31 +1490,17 @@ struct V71Rung1SearchRunner::Impl {
         ready_r_sl.reserve(static_cast<std::size_t>(total_b));
         int unscored = total_b;
 
-        for (int ply = 1; ply <= cfg.max_orbit_plies && unscored > 0; ++ply) {
+        for (int ply = 1; ply <= eff_max_plies && unscored > 0; ++ply) {
             tiled_batch.download_states_on_stream(h_states.data(), stream);
-            for (int l = 0; l < total_b; ++l) {
-                const auto ul = static_cast<std::size_t>(l);
-                if (lane_scored[ul] != 0U) {
-                    continue;
-                }
-                const mahcu::State& st = h_states[ul];
-                if (st.terminated || st.truncated) {
-                    const V71KyokuState ks_end = kyoku_state_from_mahcu(st);
-                    const int rk = oorasu_rank_of_seat(ks_end.scores, ks_end.init_wind, hero);
-                    lane_util[ul] = rank_util_10d(rk, cfg.ppo_lambda);
-                    lane_scored[ul] = 1U;
-                    --unscored;
-                } else if (
-                    static_cast<int>(st.round.round) != root_round ||
-                    static_cast<int>(st.round.honba) != root_honba
-                ) {
-                    const std::array<float, 4> p4 =
-                        oorasu.lookup_p4(kyoku_state_from_mahcu(st), hero);
-                    lane_util[ul] = p4_util_10d(p4, cfg.ppo_lambda);
-                    lane_scored[ul] = 1U;
-                    --unscored;
-                }
-            }
+            unscored -= score_settled_rollout_lanes(
+                total_b,
+                hero,
+                root_round,
+                root_honba,
+                cfg.ppo_lambda,
+                lane_scored,
+                lane_util
+            );
             if (unscored <= 0) {
                 break;
             }
@@ -1124,10 +1571,10 @@ struct V71Rung1SearchRunner::Impl {
                     }
                 }
                 const bool is_hero = (static_cast<int>(h_states[ul].current_player) == hero);
-                const bool hero_can_cut = is_hero && !has_win && !(ply == 1 && root_was_claim);
+                const bool hero_can_cut = is_hero && !has_win && (ply != 1 || !root_was_claim);
                 if (hero_can_cut) {
                     ++hero_turns_seen[ul];
-                    if (static_cast<int>(hero_turns_seen[ul]) >= target_hero_turns) {
+                    if (std::cmp_greater_equal(hero_turns_seen[ul], target_hero_turns)) {
                         ready_r_sl.emplace_back(r, sl);
                         lane_scored[ul] = 1U;
                         --unscored;
@@ -1138,30 +1585,8 @@ struct V71Rung1SearchRunner::Impl {
                 actor_slots.push_back(sl);
             }
 
-            if (!ready_r_sl.empty()) {
-                mahcu::PrivBeliefV71Views pv{};
-                pv.priv_f32 = d_roll_priv_f32;
-                tiled_batch.extract_v71_priv_and_belief_async(pv, stream);
-                for (const auto& [r, sl] : ready_r_sl) {
-                    const std::size_t dst_i = priv_lanes.size();
-                    priv_lanes.push_back(sl);
-                    cp_async(
-                        d_priv_tok_f32 + dst_i * kTokFloats,
-                        roll_gv.dst_tok_f32 + static_cast<std::size_t>(r) * kTokFloats,
-                        kTokFloats * sizeof(float),
-                        cudaMemcpyDeviceToDevice,
-                        stream
-                    );
-                    cp_async(
-                        d_priv_feat_f32 + dst_i * kPrivFeatDim,
-                        d_roll_priv_f32 + static_cast<std::size_t>(sl) * kPrivFeatDim,
-                        kPrivFeatDim * sizeof(float),
-                        cudaMemcpyDeviceToDevice,
-                        stream
-                    );
-                }
-            }
-            if (unscored <= 0 || actor_rows.empty() || ply >= cfg.max_orbit_plies) {
+            stage_ready_priv_leaves(ready_r_sl, priv_lanes);
+            if (unscored <= 0 || actor_rows.empty() || ply >= eff_max_plies) {
                 break;
             }
 
@@ -1195,7 +1620,14 @@ struct V71Rung1SearchRunner::Impl {
                 stream
             );
             cuda_check(cudaStreamSynchronize(stream), "r1 roll step sync");
-            step_rollout_actor_rows(actor_slots, total_b);
+            step_rollout_actor_rows(
+                actor_slots,
+                total_b,
+                eff_k,
+                ply,
+                turn_seed,
+                cfg.rollout_opp_temp
+            );
         }
 
         if (unscored > 0) {
@@ -1209,67 +1641,251 @@ struct V71Rung1SearchRunner::Impl {
                 }
             }
         }
-        eval_staged_priv_leaves(priv_lanes, qk_start, cfg.ppo_lambda, lane_util);
+        eval_staged_priv_leaves(
+            priv_lanes,
+            qk_start,
+            cfg.ppo_lambda,
+            cfg.public_leaf_blend,
+            lane_util
+        );
         return lane_util;
     }
 
-    int select_god_equation_sparta(
+    struct PairedStats {
+        std::vector<float> dq_mean;
+        std::vector<float> dq_se;
+        std::vector<float> z_god;
+    };
+
+    static PairedStats compute_paired_stats(
         const std::vector<float>& raw_logits,
         const std::vector<int>& top_cands,
         const std::vector<float>& lane_util,
-        const V71Rung1SearchConfig& cfg,
-        V71Rung1SearchStats& stats
-    ) const {
+        int cur_k,
+        const std::vector<float>& world_weights,
+        float tau_search
+    ) {
         const auto m = static_cast<int>(top_cands.size());
-        const auto k_sz = static_cast<std::size_t>(max_k);
+        const auto k_sz = static_cast<std::size_t>(cur_k);
         const std::vector<float> log_pi = log_softmax_vec(raw_logits);
-        const float tau = std::max(cfg.tau_search, 1.0e-3F);
-        std::vector<float> dq_mean(static_cast<std::size_t>(m), 0.0F);
-        std::vector<float> dq_se(static_cast<std::size_t>(m), 0.0F);
-        std::vector<float> z_god(
-            static_cast<std::size_t>(m),
-            -std::numeric_limits<float>::infinity()
-        );
+        const float tau = std::max(tau_search, 1.0e-3F);
+        PairedStats out{};
+        out.dq_mean.assign(static_cast<std::size_t>(m), 0.0F);
+        out.dq_se.assign(static_cast<std::size_t>(m), 0.0F);
+        out.z_god.assign(static_cast<std::size_t>(m), -std::numeric_limits<float>::infinity());
 
-        z_god[0] = log_pi[static_cast<std::size_t>(top_cands[0])];
+        const bool use_w = (world_weights.size() == k_sz);
+        double sum_w2 = 0.0;
+        if (use_w) {
+            for (float w : world_weights) {
+                sum_w2 += static_cast<double>(w) * static_cast<double>(w);
+            }
+        }
+        const double ess = (use_w && sum_w2 > 0.0) ? (1.0 / sum_w2) : static_cast<double>(cur_k);
+
+        out.z_god[0] = log_pi[static_cast<std::size_t>(top_cands[0])];
         for (int a = 1; a < m; ++a) {
             const auto ua = static_cast<std::size_t>(a);
-            double sum_d = 0.0;
+            double mean_d = 0.0;
             for (std::size_t k = 0U; k < k_sz; ++k) {
-                sum_d += static_cast<double>(lane_util[ua * k_sz + k]) -
-                    static_cast<double>(lane_util[k]);
+                const double w = use_w ? static_cast<double>(world_weights[k])
+                                       : (1.0 / static_cast<double>(k_sz));
+                mean_d += w *
+                    (static_cast<double>(lane_util[ua * k_sz + k]) -
+                     static_cast<double>(lane_util[k]));
             }
-            const double mean_d = sum_d / static_cast<double>(k_sz);
-            double ss = 0.0;
+            double var_w = 0.0;
             for (std::size_t k = 0U; k < k_sz; ++k) {
+                const double w = use_w ? static_cast<double>(world_weights[k])
+                                       : (1.0 / static_cast<double>(k_sz));
                 const double d = static_cast<double>(lane_util[ua * k_sz + k]) -
                     static_cast<double>(lane_util[k]) - mean_d;
-                ss += d * d;
+                var_w += w * d * d;
             }
-            const double se = (max_k > 1)
-                ? std::sqrt(ss / (static_cast<double>(k_sz) * static_cast<double>(k_sz - 1U)))
-                : 0.0;
-            dq_mean[ua] = static_cast<float>(mean_d);
-            dq_se[ua] = static_cast<float>(se);
-            z_god[ua] = log_pi[static_cast<std::size_t>(top_cands[ua])] + dq_mean[ua] / tau;
+            const double se = (ess > 1.0) ? std::sqrt(var_w / std::max(ess - 1.0, 1.0)) : 0.0;
+            out.dq_mean[ua] = static_cast<float>(mean_d);
+            out.dq_se[ua] = static_cast<float>(se);
+            out.z_god[ua] = log_pi[static_cast<std::size_t>(top_cands[ua])] + out.dq_mean[ua] / tau;
         }
+        return out;
+    }
 
+    std::vector<int> run_stage1_halving(
+        const mahcu::State& root,
+        int hero,
+        const RootEvalOut& re,
+        const std::vector<int>& s1_cands,
+        int init_k,
+        int live_wall,
+        std::uint64_t turn_seed,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        const std::vector<float> s1_w = compute_sir_riichi_weights(root, hero, init_k, cfg, stats);
+        const std::vector<float> s1_util =
+            run_1orbit_priv_rollout(root, hero, re, s1_cands, init_k, live_wall, turn_seed, cfg);
+        const auto s1_ps =
+            compute_paired_stats(re.raw_logits, s1_cands, s1_util, init_k, s1_w, cfg.tau_search);
+        const float tau = std::max(cfg.tau_search, 1.0e-3F);
+        std::vector<int> ch_idx;
+        for (int a = 1; std::cmp_less(a, s1_cands.size()); ++a) {
+            const auto ua = static_cast<std::size_t>(a);
+            const float ucb_z = s1_ps.z_god[ua] + cfg.stage1_ucb_z * s1_ps.dq_se[ua] / tau;
+            const float ucb_dq = s1_ps.dq_mean[ua] + cfg.stage1_ucb_z * s1_ps.dq_se[ua];
+            if (ucb_z > s1_ps.z_god[0] && ucb_dq > cfg.sparta_margin_pt) {
+                ch_idx.push_back(a);
+            }
+        }
+        if (ch_idx.empty()) {
+            return {};
+        }
+        std::ranges::sort(ch_idx, [&](int a, int b) {
+            return s1_ps.z_god[static_cast<std::size_t>(a)] >
+                s1_ps.z_god[static_cast<std::size_t>(b)];
+        });
+        std::vector<int> out;
+        out.push_back(s1_cands[0]);
+        const int keep_ch = std::min<int>(static_cast<int>(ch_idx.size()), std::max(1, max_m - 1));
+        for (int i = 0; i < keep_ch; ++i) {
+            out.push_back(s1_cands[static_cast<std::size_t>(ch_idx[static_cast<std::size_t>(i)])]);
+        }
+        return out;
+    }
+
+    static int select_god_equation_sparta(
+        const std::vector<float>& raw_logits,
+        const std::vector<int>& top_cands,
+        const std::vector<float>& lane_util,
+        int cur_k,
+        const std::vector<float>& world_weights,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        const auto m = static_cast<int>(top_cands.size());
+        const PairedStats ps = compute_paired_stats(
+            raw_logits,
+            top_cands,
+            lane_util,
+            cur_k,
+            world_weights,
+            cfg.tau_search
+        );
         int best_a = 0;
         for (int a = 1; a < m; ++a) {
-            if (z_god[static_cast<std::size_t>(a)] > z_god[static_cast<std::size_t>(best_a)]) {
+            if (ps.z_god[static_cast<std::size_t>(a)] >
+                ps.z_god[static_cast<std::size_t>(best_a)]) {
                 best_a = a;
             }
         }
         if (best_a != 0) {
             const auto ub = static_cast<std::size_t>(best_a);
-            const float req = std::max(cfg.sparta_margin_pt, cfg.sparta_z * dq_se[ub]);
-            if (dq_mean[ub] > req) {
+            const float req = std::max(cfg.sparta_margin_pt, cfg.sparta_z * ps.dq_se[ub]);
+            if (ps.dq_mean[ub] > req) {
                 ++stats.sparta_overrides;
                 return top_cands[ub];
             }
             ++stats.sparta_vetoes;
         }
         return top_cands[0];
+    }
+
+    static std::vector<int> build_rollout_shortlist(
+        const RootEvalOut& re,
+        const std::vector<float>& shortlist_logits,
+        const std::vector<std::uint8_t>& cand_t37,
+        const mahcu::DealInTable34& h_dealin,
+        bool opp_likely_tenpai,
+        bool include_safest_discard,
+        int cap_m
+    ) {
+        const auto lc_sz = static_cast<std::size_t>(re.lc);
+        const int m_use = std::min(re.lc, std::max(2, cap_m));
+        std::vector<int> order(lc_sz);
+        std::ranges::iota(order, 0);
+        std::ranges::sort(order, [&](int a, int b) {
+            return shortlist_logits[static_cast<std::size_t>(a)] >
+                shortlist_logits[static_cast<std::size_t>(b)];
+        });
+        std::vector<int> cands(order.begin(), order.begin() + m_use);
+        auto it_top1 = std::ranges::find(cands, re.top1);
+        if (it_top1 == cands.end()) {
+            cands.back() = re.top1;
+            it_top1 = cands.end() - 1;
+        }
+        std::iter_swap(cands.begin(), it_top1);
+        if (include_safest_discard && m_use >= 3 && opp_likely_tenpai) {
+            int safest_k = -1;
+            float safest_p = 2.0F;
+            for (int k = 0; k < re.lc; ++k) {
+                const std::uint8_t t37 = cand_t37[static_cast<std::size_t>(k)];
+                if (t37 < 37U) {
+                    const float pdi =
+                        h_dealin.deal_in_prob[mahcu::to_tile_type(static_cast<int>(t37))];
+                    if (pdi < safest_p) {
+                        safest_p = pdi;
+                        safest_k = k;
+                    }
+                }
+            }
+            if (safest_k >= 0 && std::ranges::find(cands, safest_k) == cands.end()) {
+                cands.back() = safest_k;
+            }
+        }
+        return cands;
+    }
+
+    void add_vrpo_shortlist_boost(
+        const RootEvalOut& re,
+        float tau_search,
+        std::vector<float>& shortlist_logits
+    ) const {
+        const auto k_sz = static_cast<std::size_t>(max_k);
+        const auto lc_sz = static_cast<std::size_t>(re.lc);
+        const float tau = std::max(tau_search, 1.0e-3F);
+        double q0_sum = 0.0;
+        for (std::size_t k = 0U; k < k_sz; ++k) {
+            q0_sum += static_cast<double>(h_vrpo_q[k * lc_sz + static_cast<std::size_t>(re.top1)]);
+        }
+        const double q0_mean = q0_sum / static_cast<double>(k_sz);
+        for (std::size_t c = 0U; c < lc_sz; ++c) {
+            double q_sum = 0.0;
+            for (std::size_t k = 0U; k < k_sz; ++k) {
+                q_sum += static_cast<double>(h_vrpo_q[k * lc_sz + c]);
+            }
+            const auto dq = static_cast<float>(q_sum / static_cast<double>(k_sz) - q0_mean);
+            shortlist_logits[c] += dq / tau;
+        }
+    }
+
+    int select_vrpo_only_action(
+        const mahcu::State& root,
+        int hero,
+        const RootEvalOut& re,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        const auto k_sz = static_cast<std::size_t>(max_k);
+        const auto lc_sz = static_cast<std::size_t>(re.lc);
+        const std::vector<float> sir_w = compute_sir_riichi_weights(root, hero, max_k, cfg, stats);
+        std::vector<int> all_cands(lc_sz);
+        std::ranges::iota(all_cands, 0);
+        std::iter_swap(all_cands.begin(), all_cands.begin() + re.top1);
+        std::vector<float> lane_util(lc_sz * k_sz, 0.0F);
+        for (std::size_t a = 0U; a < lc_sz; ++a) {
+            const auto orig_k = static_cast<std::size_t>(all_cands[a]);
+            for (std::size_t k = 0U; k < k_sz; ++k) {
+                lane_util[a * k_sz + k] = h_vrpo_q[k * lc_sz + orig_k];
+            }
+        }
+        return select_god_equation_sparta(
+            re.raw_logits,
+            all_cands,
+            lane_util,
+            max_k,
+            sir_w,
+            cfg,
+            stats
+        );
     }
 };
 
@@ -1350,12 +1966,23 @@ int V71Rung1SearchRunner::select_action(
             }
         }
     }
+    const int live_wall = std::clamp<int>(
+        root.round.next_deck_ix - static_cast<int>(root.round.last_deck_ix) + 1,
+        0,
+        70
+    );
+    const bool is_late_endgame =
+        (cfg_.exact_endgame_wall > 0 && live_wall <= cfg_.exact_endgame_wall);
     const bool opp_likely_tenpai = any_opp_riichi || (max_b2a_prob >= cfg_.b2a_tactical_thresh);
 
-    const bool tactical = is_all_last || opp_likely_tenpai || re.can_win || re.has_call_or_riichi;
-    const bool want_vrpo = s.has_vrpo_q && (s.priv != nullptr) && (!cfg_.tactical_only || tactical);
+    const bool tactical =
+        is_all_last || is_late_endgame || opp_likely_tenpai || re.can_win || re.has_call_or_riichi;
+    const bool riichi_gate_ok =
+        !cfg_.riichi_only || any_opp_riichi || is_all_last || is_late_endgame;
+    const bool want_vrpo =
+        s.has_vrpo_q && (s.priv != nullptr) && (!cfg_.tactical_only || tactical) && riichi_gate_ok;
     const bool want_rollout = cfg_.enable_1orbit_rollout && cfg_.max_candidates >= 2 &&
-        (s.priv != nullptr) && (!cfg_.tactical_only || tactical);
+        (s.priv != nullptr) && (!cfg_.tactical_only || tactical) && riichi_gate_ok;
     const bool want_oorasu_disc = is_all_last && cfg_.enable_oorasu_sashikomi && !re.can_win;
     const float eff_voi_thresh = (cfg_.voi_z_thresh <= 0.0F)
         ? 0.0F
@@ -1366,8 +1993,11 @@ int V71Rung1SearchRunner::select_action(
         return finish_return(re.top1);
     }
 
+    const bool use_sh = want_rollout && !want_vrpo && cfg_.stage1_worlds > 0 &&
+        cfg_.stage1_worlds < s.max_k && re.lc >= 2;
+    const int init_k = use_sh ? std::clamp(cfg_.stage1_worlds, 2, s.max_k) : s.max_k;
     const mahcu::DealInTable34 h_dealin =
-        s.sample_inject_and_dealin(root, hero, re, turn_seed, stats_);
+        s.sample_inject_and_dealin(root, hero, re, turn_seed, init_k, stats_);
     if (dealin_out != nullptr) {
         *dealin_out = h_dealin;
     }
@@ -1398,73 +2028,71 @@ int V71Rung1SearchRunner::select_action(
             : std::array<float, 4>{0.25F, 0.25F, 0.25F, 0.25F};
         s.eval_vrpo_q_all_worlds(re, qk_start, cfg_.ppo_lambda);
         if (!want_rollout) {
-            std::vector<int> all_cands(lc_sz);
-            std::ranges::iota(all_cands, 0);
-            std::iter_swap(all_cands.begin(), all_cands.begin() + re.top1);
-            std::vector<float> lane_util(lc_sz * k_sz, 0.0F);
-            for (std::size_t a = 0U; a < lc_sz; ++a) {
-                const auto orig_k = static_cast<std::size_t>(all_cands[a]);
-                for (std::size_t k = 0U; k < k_sz; ++k) {
-                    lane_util[a * k_sz + k] = s.h_vrpo_q[k * lc_sz + orig_k];
-                }
-            }
+            const int pick = s.select_vrpo_only_action(root, hero, re, cfg_, stats_);
             stats_.rollout_ms +=
                 std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
-            return finish_return(
-                s.select_god_equation_sparta(re.raw_logits, all_cands, lane_util, cfg_, stats_)
-            );
+            return finish_return(pick);
         }
-        const float tau = std::max(cfg_.tau_search, 1.0e-3F);
-        double q0_sum = 0.0;
-        for (std::size_t k = 0U; k < k_sz; ++k) {
-            q0_sum +=
-                static_cast<double>(s.h_vrpo_q[k * lc_sz + static_cast<std::size_t>(re.top1)]);
-        }
-        const double q0_mean = q0_sum / static_cast<double>(k_sz);
-        for (std::size_t c = 0U; c < lc_sz; ++c) {
-            double q_sum = 0.0;
-            for (std::size_t k = 0U; k < k_sz; ++k) {
-                q_sum += static_cast<double>(s.h_vrpo_q[k * lc_sz + c]);
-            }
-            const float dq = static_cast<float>(q_sum / static_cast<double>(k_sz) - q0_mean);
-            shortlist_logits[c] += dq / tau;
-        }
+        s.add_vrpo_shortlist_boost(re, cfg_.tau_search, shortlist_logits);
     }
 
-    const int m = std::min(re.lc, s.max_m);
-    std::vector<int> order(lc_sz);
-    std::ranges::iota(order, 0);
-    std::ranges::sort(order, [&](int a, int b) {
-        return shortlist_logits[static_cast<std::size_t>(a)] >
-            shortlist_logits[static_cast<std::size_t>(b)];
-    });
-    std::vector<int> top_cands(order.begin(), order.begin() + m);
-    auto it_top1 = std::ranges::find(top_cands, re.top1);
-    if (it_top1 == top_cands.end()) {
-        top_cands.back() = re.top1;
-        it_top1 = top_cands.end() - 1;
-    }
-    std::iter_swap(top_cands.begin(), it_top1);
+    auto build_cands = [&](int cap_m) {
+        return Impl::build_rollout_shortlist(
+            re,
+            shortlist_logits,
+            cand_t37,
+            h_dealin,
+            opp_likely_tenpai,
+            cfg_.include_safest_discard,
+            cap_m
+        );
+    };
 
-    if (cfg_.include_safest_discard && m >= 3 && opp_likely_tenpai) {
-        int safest_k = -1;
-        float safest_p = 2.0F;
-        for (int k = 0; k < re.lc; ++k) {
-            const std::uint8_t t37 = cand_t37[static_cast<std::size_t>(k)];
-            if (t37 < 37U) {
-                const float pdi = h_dealin.deal_in_prob[mahcu::to_tile_type(static_cast<int>(t37))];
-                if (pdi < safest_p) {
-                    safest_p = pdi;
-                    safest_k = k;
-                }
-            }
+    std::vector<int> top_cands;
+    if (use_sh) {
+        top_cands = s.run_stage1_halving(
+            root,
+            hero,
+            re,
+            build_cands(cfg_.stage1_candidates),
+            init_k,
+            live_wall,
+            turn_seed,
+            cfg_,
+            stats_
+        );
+        if (top_cands.empty()) {
+            ++stats_.sh_early_exits;
+            stats_.rollout_ms +=
+                std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
+            return finish_return(re.top1);
         }
-        if (safest_k >= 0 && std::ranges::find(top_cands, safest_k) == top_cands.end()) {
-            top_cands.back() = safest_k;
-        }
+        // Unbiased Stage-2: sample K2 completely independent fresh paired worlds (zero winner's curse).
+        static_cast<void>(s.sample_inject_and_dealin(
+            root,
+            hero,
+            re,
+            turn_seed ^ 0x9E3779B97F4A7C15ULL,
+            s.max_k,
+            stats_
+        ));
+    } else {
+        top_cands = build_cands(s.max_m);
     }
 
-    std::vector<float> lane_util = s.run_1orbit_priv_rollout(root, hero, re, top_cands, cfg_);
+    const std::vector<float> sir_w =
+        s.compute_sir_riichi_weights(root, hero, s.max_k, cfg_, stats_);
+    std::vector<float> lane_util = s.run_1orbit_priv_rollout(
+        root,
+        hero,
+        re,
+        top_cands,
+        s.max_k,
+        live_wall,
+        turn_seed ^ 0x9E3779B97F4A7C15ULL,
+        cfg_
+    );
+    const auto m = static_cast<int>(top_cands.size());
     if (want_vrpo) {
         const float wq = std::clamp(cfg_.vrpo_q_weight, 0.0F, 1.0F);
         const float wr = 1.0F - wq;
@@ -1479,7 +2107,15 @@ int V71Rung1SearchRunner::select_action(
     }
     stats_.rollout_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
     return finish_return(
-        s.select_god_equation_sparta(re.raw_logits, top_cands, lane_util, cfg_, stats_)
+        Impl::select_god_equation_sparta(
+            re.raw_logits,
+            top_cands,
+            lane_util,
+            s.max_k,
+            sir_w,
+            cfg_,
+            stats_
+        )
     );
 }
 

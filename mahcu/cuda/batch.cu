@@ -14,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "fast_hand.hpp"
 #include "fast_state.hpp"
@@ -2404,9 +2405,58 @@ void CudaBatch::upload_state_broadcast_async(
     fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, one_lane, s);
     check(cudaGetLastError(), "upload_state_broadcast pack");
     if (num_lanes > 1 || num_lanes < impl.games) {
-        cuda_detail::launch_tile_worlds_for_actions(impl.fast_batch, impl.fast_batch, 1, num_lanes, s);
+        cuda_detail::launch_tile_worlds_for_actions(
+            impl.fast_batch,
+            impl.fast_batch,
+            1,
+            num_lanes,
+            s
+        );
         check(cudaGetLastError(), "upload_state_broadcast tile");
     }
+    impl.fast_valid = true;
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::upload_states_async(const State* host_states, int num_lanes, void* cuda_stream) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible()) {
+        throw std::runtime_error("upload_states_async requires fast-eligible CudaBatch");
+    }
+    if (host_states == nullptr || num_lanes <= 0 || num_lanes > impl.games) {
+        throw std::invalid_argument("upload_states_async invalid arguments");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    impl.ensure_states();
+    impl.ensure_fast(s);
+    const std::size_t n_sz = static_cast<std::size_t>(num_lanes);
+    check(
+        cudaMemcpyAsync(impl.states, host_states, n_sz * sizeof(State), cudaMemcpyHostToDevice, s),
+        "upload_states h2d states"
+    );
+    check(
+        cudaMemsetAsync(impl.deals, 0, static_cast<std::size_t>(impl.games) * sizeof(u32), s),
+        "upload_states zero deals"
+    );
+    if (num_lanes < impl.games) {
+        State term_st{};
+        term_st.terminated = true;
+        std::vector<State> tail(static_cast<std::size_t>(impl.games - num_lanes), term_st);
+        check(
+            cudaMemcpyAsync(
+                impl.states + n_sz,
+                tail.data(),
+                tail.size() * sizeof(State),
+                cudaMemcpyHostToDevice,
+                s
+            ),
+            "upload_states h2d tail"
+        );
+        check(cudaStreamSynchronize(s), "upload_states tail sync");
+    }
+    fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, impl.fast_batch, s);
+    check(cudaGetLastError(), "upload_states pack");
     impl.fast_valid = true;
     impl.fast_dirty = true;
 }
@@ -2420,7 +2470,9 @@ void CudaBatch::tile_worlds_from_async(
     Impl& dst_impl = *impl_;
     const Impl& src_impl = *src.impl_;
     if (!dst_impl.fast_eligible() || !src_impl.fast_eligible() || !src_impl.fast_valid) {
-        throw std::runtime_error("tile_worlds_from_async requires initialized fast-eligible batches");
+        throw std::runtime_error(
+            "tile_worlds_from_async requires initialized fast-eligible batches"
+        );
     }
     if (src_k <= 0 || m_actions <= 0 || src_k > src_impl.games ||
         src_k * m_actions > dst_impl.games) {
@@ -2441,10 +2493,7 @@ void CudaBatch::tile_worlds_from_async(
     dst_impl.fast_dirty = true;
 }
 
-void CudaBatch::inject_belief_worlds_async(
-    const BeliefWorldInjectViews& views,
-    void* cuda_stream
-) {
+void CudaBatch::inject_belief_worlds_async(const BeliefWorldInjectViews& views, void* cuda_stream) {
     Impl& impl = *impl_;
     if (!impl.fast_eligible() || !impl.fast_valid) {
         throw std::runtime_error(

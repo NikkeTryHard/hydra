@@ -218,6 +218,7 @@ public:
         int num_lanes,
         void* cuda_stream = nullptr
     );
+    void upload_states_async(const State* host_states, int num_lanes, void* cuda_stream = nullptr);
     void tile_worlds_from_async(
         const CudaBatch& src,
         int src_k,

@@ -359,8 +359,12 @@ def _apply_provenance(
             task.set_user_properties(**props)
 
     stale = False
+    is_remote_cluster = str(rec.get("out") or "").startswith("/scratch/") or (
+        entry_point is not None and ("cluster/" in entry_point or "aces/" in entry_point)
+    )
     if (
-        bin_sha
+        not is_remote_cluster
+        and bin_sha
         and bin_sha.lower() != "unknown"
         and live_head
         and len(live_head) == 40

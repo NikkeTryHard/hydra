@@ -26,6 +26,10 @@ struct V71Rung1SearchConfig {
     int max_candidates = 4;  // top-m actions expanded in 1-orbit rollout (<= 1 => Oorasu-only)
     int max_orbit_plies = 12;  // safety cap on blind opponent steps (1 orbit + call chains)
     int search_hero_turns = 1;  // Hero non-win turns before priv_ema leaf cutoff (1 or 2 orbits)
+    int exact_endgame_wall = 12;  // play all the way to settlement when live_wall <= N (0=off)
+    int stage1_worlds = 0;  // >0 enables 2-stage unbiased Sequential Halving (e.g. 32 -> 128)
+    int stage1_candidates = 6;  // Stage-1 wide screening candidate count (e.g. 6 -> max_candidates)
+    float stage1_ucb_z = 1.5F;  // Stage-1 early-exit UCB multiplier on paired SE
     float voi_z_thresh = 1.2F;  // Tier-0 VoI early exit logit gap on non-tactical turns
     float voi_tactical_z_thresh = 2.5F;  // early exit on >92% confident tactical/call turns
     float b2a_tactical_thresh = 0.35F;  // max opp B2a tenpai prob that promotes turn to tactical
@@ -36,6 +40,12 @@ struct V71Rung1SearchConfig {
     float oorasu_tau = 2.0F;  // South-4 Oorasu pMCPA temperature for exact Ron/Tsumo win choices
     float oorasu_sashikomi_tau = 20.0F;  // conservative South-4 discard Sashikomi temperature
     float vrpo_q_weight = 0.5F;  // blend weight for VRPO Q-head when paired with 1-orbit rollout
+    float sir_clip_lo = 0.20F;  // defensive IS lower clip for Bayesian Riichi-tile reweighting
+    float sir_clip_hi = 4.00F;  // defensive IS upper clip for Bayesian Riichi-tile reweighting
+    float public_leaf_blend = 0.0F;  // blend weight for actor's public value_4c head at leaf cutoff
+    float rollout_opp_temp = 0.0F;  // >0 enables CRN-paired stochastic opponent rollouts (0=argmax)
+    bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting
+    bool riichi_only = false;  // restrict rollout strictly to opp Riichi / All-Last / late-wall
     bool tactical_only = false;  // skip rollout on quiet turns (non-tactical & max B2a < thresh)
     bool enable_oorasu_sashikomi = true;
     bool enable_1orbit_rollout = true;
@@ -52,6 +62,8 @@ struct V71Rung1SearchStats {
     std::uint64_t oorasu_win_turns = 0U;
     std::uint64_t oorasu_sashikomi_turns = 0U;
     std::uint64_t rollout_turns = 0U;
+    std::uint64_t sh_early_exits = 0U;
+    std::uint64_t sir_reweighted_turns = 0U;
     std::uint64_t sparta_overrides = 0U;
     std::uint64_t sparta_vetoes = 0U;
     double total_ms = 0.0;

@@ -1195,6 +1195,91 @@ bool should_dispatch_v71_eval(const std::vector<std::string>& args) {
     return false;
 }
 
+namespace {
+
+bool try_parse_rung1_eval_flag(
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    std::filesystem::path& priv_cp,
+    V71Rung1SearchConfig& r1
+) {
+    const std::string_view a = args[i];
+    auto ps = [&](std::string_view f) -> std::string_view {
+        return (i + 1U < args.size()) ? std::string_view(args[++i])
+                                      : throw std::invalid_argument("missing " + std::string(f));
+    };
+    auto pf = [&](std::string_view f) {
+        const std::string_view s = ps(f);
+        float v = 0.0F;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (s.empty() || ec != std::errc{} || p != s.data() + s.size() || !std::isfinite(v) ||
+            v < 0.0F) {
+            throw std::invalid_argument("bad float: " + std::string(f));
+        }
+        return v;
+    };
+    auto pu = [&](std::string_view f) {
+        const std::string_view s = ps(f);
+        std::uint64_t v = 0ULL;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        return (!s.empty() && ec == std::errc{} && p == s.data() + s.size())
+            ? v
+            : throw std::invalid_argument("bad uint: " + std::string(f));
+    };
+    if (a == "--rung1-search") {
+        r1.enabled = true;
+    } else if (a == "--priv-ckpt") {
+        priv_cp = ps(a);
+    } else if (a == "--vrpo-q-ckpt") {
+        r1.vrpo_q_ckpt = std::string(ps(a));
+    } else if (a == "--search-vrpo-weight") {
+        r1.vrpo_q_weight = pf(a);
+    } else if (a == "--search-plies") {
+        r1.max_orbit_plies = static_cast<int>(pu(a));
+    } else if (a == "--search-hero-turns") {
+        r1.search_hero_turns = static_cast<int>(pu(a));
+    } else if (a == "--search-exact-endgame-wall") {
+        r1.exact_endgame_wall = static_cast<int>(pu(a));
+    } else if (a == "--search-sh-worlds") {
+        r1.stage1_worlds = static_cast<int>(pu(a));
+    } else if (a == "--search-sh-cands") {
+        r1.stage1_candidates = static_cast<int>(pu(a));
+    } else if (a == "--search-sh-z") {
+        r1.stage1_ucb_z = pf(a);
+    } else if (a == "--search-sir-riichi") {
+        r1.enable_sir_riichi = true;
+    } else if (a == "--search-riichi-only") {
+        r1.riichi_only = true;
+    } else if (a == "--search-public-leaf-blend") {
+        r1.public_leaf_blend = pf(a);
+    } else if (a == "--search-opp-temp") {
+        r1.rollout_opp_temp = pf(a);
+    } else if (a == "--search-tactical-only") {
+        r1.tactical_only = true;
+    } else if (a == "--search-worlds") {
+        r1.num_worlds = static_cast<int>(pu(a));
+    } else if (a == "--search-cands") {
+        r1.max_candidates = static_cast<int>(pu(a));
+    } else if (a == "--search-voi") {
+        r1.voi_z_thresh = pf(a);
+    } else if (a == "--search-tau") {
+        r1.tau_search = pf(a);
+    } else if (a == "--search-margin") {
+        r1.sparta_margin_pt = pf(a);
+    } else if (a == "--search-z") {
+        r1.sparta_z = pf(a);
+    } else if (a == "--search-no-rollout") {
+        r1.enable_1orbit_rollout = false;
+    } else if (a == "--search-no-sashikomi") {
+        r1.enable_oorasu_sashikomi = false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 int cmd_eval_v71(const std::vector<std::string>& args) {
     struct Opts {
         std::filesystem::path cp, rp, priv_cp;
@@ -1272,36 +1357,8 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
         } else if (a == "--oorasu-grp") {
             o.oorasu.grp_path = std::string(ps(i, a));
             o.rung1.grp_path = o.oorasu.grp_path;
-        } else if (a == "--rung1-search") {
-            o.rung1.enabled = true;
-        } else if (a == "--priv-ckpt") {
-            o.priv_cp = ps(i, a);
-        } else if (a == "--vrpo-q-ckpt") {
-            o.rung1.vrpo_q_ckpt = std::string(ps(i, a));
-        } else if (a == "--search-vrpo-weight") {
-            o.rung1.vrpo_q_weight = pf(i, a);
-        } else if (a == "--search-plies") {
-            o.rung1.max_orbit_plies = static_cast<int>(pu(i, a));
-        } else if (a == "--search-hero-turns") {
-            o.rung1.search_hero_turns = static_cast<int>(pu(i, a));
-        } else if (a == "--search-tactical-only") {
-            o.rung1.tactical_only = true;
-        } else if (a == "--search-worlds") {
-            o.rung1.num_worlds = static_cast<int>(pu(i, a));
-        } else if (a == "--search-cands") {
-            o.rung1.max_candidates = static_cast<int>(pu(i, a));
-        } else if (a == "--search-voi") {
-            o.rung1.voi_z_thresh = pf(i, a);
-        } else if (a == "--search-tau") {
-            o.rung1.tau_search = pf(i, a);
-        } else if (a == "--search-margin") {
-            o.rung1.sparta_margin_pt = pf(i, a);
-        } else if (a == "--search-z") {
-            o.rung1.sparta_z = pf(i, a);
-        } else if (a == "--search-no-rollout") {
-            o.rung1.enable_1orbit_rollout = false;
-        } else if (a == "--search-no-sashikomi") {
-            o.rung1.enable_oorasu_sashikomi = false;
+        } else if (try_parse_rung1_eval_flag(args, i, o.priv_cp, o.rung1)) {
+            continue;
         } else if (!a.starts_with('-') && (o.cp.empty() || o.rp.empty())) {
             (o.cp.empty() ? o.cp : o.rp) = a;
         } else {
@@ -1402,8 +1459,10 @@ int cmd_eval_v71(const std::vector<std::string>& args) {
             r1_stats.oorasu_sashikomi_turns
         );
         std::print(
-            R"(,"rung1_rollouts":{},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
+            R"(,"rung1_rollouts":{},"rung1_sh_exits":{},"rung1_sir_turns":{},"rung1_overrides":{},"rung1_vetoes":{},"rung1_ms":{:.2f})",
             r1_stats.rollout_turns,
+            r1_stats.sh_early_exits,
+            r1_stats.sir_reweighted_turns,
             r1_stats.sparta_overrides,
             r1_stats.sparta_vetoes,
             r1_stats.total_ms
