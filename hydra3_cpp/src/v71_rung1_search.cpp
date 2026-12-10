@@ -1381,6 +1381,10 @@ struct V71Rung1SearchRunner::Impl {
             0,
             cur_k - 1
         );
+        const int anchor_stride = (anchor_k > 0) ? std::max(1, cur_k / anchor_k) : 0;
+        auto is_anchor_world = [&](int k) noexcept -> bool {
+            return anchor_stride > 0 && (k % anchor_stride) == 0;
+        };
         std::vector<double> cur_ll = eval_obs_loglik_batch(root, sampled, cur_k, obs_opps);
         V71BeliefSampleResult prop{};
         std::vector<float> log_pr(static_cast<std::size_t>(cur_k), 0.0F);
@@ -1408,7 +1412,10 @@ struct V71Rung1SearchRunner::Impl {
                 prop = sampled;
                 const int tgt_rel =
                     tedashi_rels[static_cast<std::size_t>(step / 2) % tedashi_rels.size()];
-                for (int k = anchor_k; k < cur_k; ++k) {
+                for (int k = 0; k < cur_k; ++k) {
+                    if (is_anchor_world(k)) {
+                        continue;
+                    }
                     const auto ku = static_cast<std::size_t>(k);
                     log_pr[ku] = propose_v71_ringswap_world(
                         sampled,
@@ -1425,7 +1432,10 @@ struct V71Rung1SearchRunner::Impl {
                 }
             }
             const std::vector<double> prop_ll = eval_obs_loglik_batch(root, prop, cur_k, obs_opps);
-            for (int k = anchor_k; k < cur_k; ++k) {
+            for (int k = 0; k < cur_k; ++k) {
+                if (is_anchor_world(k)) {
+                    continue;
+                }
                 const auto ku = static_cast<std::size_t>(k);
                 ++stats.mcmc_proposals;
                 const double log_a = (prop_ll[ku] - cur_ll[ku]) + static_cast<double>(log_pr[ku]);
