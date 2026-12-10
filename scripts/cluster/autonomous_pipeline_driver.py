@@ -922,7 +922,7 @@ class AutonomousPipelineDriver:
             "--val-bc-dirs",
             "tenhou-houou-2026",
             "--val-bc-manifest",
-            str(self.work_dir / "manifest_val2026.tsv"),
+            str(self.work_dir / "manifest_val2026_stage2.tsv"),
             "--val-bc-every",
             "25",
             "--precision",
@@ -1185,7 +1185,7 @@ class AutonomousPipelineDriver:
                 "--val-bc-dirs",
                 "tenhou-houou-2026",
                 "--val-bc-manifest",
-                str(self.work_dir / "manifest_val2026.tsv"),
+                str(self.work_dir / "manifest_val2026_phase5a.tsv"),
                 "--val-bc-every",
                 "25",
                 "--precision",
@@ -1391,10 +1391,28 @@ class AutonomousPipelineDriver:
             ]
             if self.dry_run:
                 exp_cmd.append("--dry-run")
-            _log(f"[phase5b_hbr_psro] Running exploiter cycle {done_cycles}/{cycles}...")
-            proc = subprocess.run(exp_cmd, check=False)
-            if proc.returncode != 0:
-                raise RuntimeError(f"Phase 5B cycle {done_cycles} failed (rc={proc.returncode})")
+            exp_state_p = work_dir / "exploiters" / "phase5b_state.json"
+            exp_done = False
+            if exp_state_p.exists() and not self.dry_run:
+                try:
+                    es = json.loads(exp_state_p.read_text(encoding="utf-8"))
+                    exp_done = any(
+                        int(c.get("cycle", -1)) == done_cycles for c in es.get("cycles", [])
+                    )
+                except (OSError, ValueError, TypeError):
+                    exp_done = False
+            if exp_done:
+                _log(
+                    f"[phase5b_hbr_psro] Exploiter cycle {done_cycles}/{cycles} already completed; "
+                    "resuming directly into hardening."
+                )
+            else:
+                _log(f"[phase5b_hbr_psro] Running exploiter cycle {done_cycles}/{cycles}...")
+                proc = subprocess.run(exp_cmd, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Phase 5B cycle {done_cycles} failed (rc={proc.returncode})"
+                    )
 
             # Hardening phase against newly promoted exploiters.
             h_gens = int(cfg.get("hardening_gens", 80))
@@ -1440,7 +1458,7 @@ class AutonomousPipelineDriver:
                 "--val-bc-dirs",
                 "tenhou-houou-2026",
                 "--val-bc-manifest",
-                str(self.work_dir / "manifest_val2026.tsv"),
+                str(self.work_dir / f"manifest_val2026_phase5b_c{done_cycles}.tsv"),
                 "--val-bc-every",
                 "25",
                 "--precision",
