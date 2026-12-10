@@ -197,6 +197,10 @@ bool parse_mjai_rung1_flag(
         cfg.riichi_exact_settle = true;
     } else if (a == "--search-no-riichi-upgrade") {
         cfg.no_riichi_upgrade = true;
+    } else if (a == "--search-minimax-opp-tol") {
+        cfg.minimax_opp_tol = parse_flt(need_val(args, idx, a), a);
+    } else if (a == "--search-mixed-opp-seats") {
+        cfg.mixed_opp_seats = true;
     } else if (a == "--search-hero-cont-ckpts") {
         append_csv_paths(need_val(args, idx, a), cfg.hero_cont_ckpts);
     } else if (a == "--search-obscuro-purify") {

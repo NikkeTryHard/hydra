@@ -1949,7 +1949,8 @@ struct V71Rung1SearchRunner::Impl {
 
     [[nodiscard]] int effective_opp_groups(const V71Rung1SearchConfig& cfg) const noexcept {
         const int n_models = 1 + static_cast<int>(opp_models.size());
-        return cfg.enable_sepot_styles ? std::max(4, n_models) : n_models;
+        const int base = (cfg.mixed_opp_seats && !opp_models.empty()) ? (n_models + 1) : n_models;
+        return cfg.enable_sepot_styles ? std::max(4, base) : base;
     }
 
     [[nodiscard]] int effective_hero_plans(const V71Rung1SearchConfig& cfg) const noexcept {
@@ -2018,7 +2019,12 @@ struct V71Rung1SearchRunner::Impl {
                     if (n_opp_m > 1 && eff_k > 0) {
                         const int wk = sl % eff_k;
                         const int g = std::clamp((wk * n_groups) / eff_k, 0, n_groups - 1);
-                        midx = g % n_opp_m;
+                        if (cfg.mixed_opp_seats && g == n_opp_m) {
+                            const int rel = (seat - hero + 4) & 3;
+                            midx = ((rel - 1) + wk) % n_opp_m;
+                        } else {
+                            midx = g % n_opp_m;
+                        }
                     } else {
                         midx = 0;
                     }
@@ -2402,6 +2408,7 @@ struct V71Rung1SearchRunner::Impl {
 
     struct PairedStats {
         std::vector<float> dq_mean;
+        std::vector<float> dq_min;
         std::vector<float> dq_se;
         std::vector<float> z_god;
     };
@@ -2440,6 +2447,7 @@ struct V71Rung1SearchRunner::Impl {
         const float tau = std::max(tau_search, 1.0e-3F);
         PairedStats out{};
         out.dq_mean.assign(static_cast<std::size_t>(m), 0.0F);
+        out.dq_min.assign(static_cast<std::size_t>(m), 0.0F);
         out.dq_se.assign(static_cast<std::size_t>(m), 0.0F);
         out.z_god.assign(static_cast<std::size_t>(m), -std::numeric_limits<float>::infinity());
 
@@ -2510,7 +2518,8 @@ struct V71Rung1SearchRunner::Impl {
                 se = (ess > 1.0) ? std::sqrt(var_w / std::max(ess - 1.0, 1.0)) : 0.0;
             }
             double eff_mean = mean_d;
-            if (n_opp_groups > 1 && risk_beta > 0.0F && cur_k >= n_opp_groups) {
+            double min_g_dq = mean_d;
+            if (n_opp_groups > 1 && cur_k >= n_opp_groups) {
                 std::vector<double> g_sum(static_cast<std::size_t>(n_opp_groups), 0.0);
                 std::vector<double> g_wt(static_cast<std::size_t>(n_opp_groups), 0.0);
                 for (std::size_t k = 0U; k < k_sz; ++k) {
@@ -2528,15 +2537,24 @@ struct V71Rung1SearchRunner::Impl {
                     g_wt[static_cast<std::size_t>(g)] += w;
                 }
                 double worst_shortfall = 0.0;
+                min_g_dq = std::numeric_limits<double>::infinity();
                 for (int g = 0; g < n_opp_groups; ++g) {
                     const auto ug = static_cast<std::size_t>(g);
                     if (g_wt[ug] > 1.0e-9) {
-                        worst_shortfall = std::max(worst_shortfall, mean_d - g_sum[ug] / g_wt[ug]);
+                        const double gd = g_sum[ug] / g_wt[ug];
+                        min_g_dq = std::min(min_g_dq, gd);
+                        worst_shortfall = std::max(worst_shortfall, mean_d - gd);
                     }
                 }
-                eff_mean -= static_cast<double>(risk_beta) * worst_shortfall;
+                if (!std::isfinite(min_g_dq)) {
+                    min_g_dq = mean_d;
+                }
+                if (risk_beta > 0.0F) {
+                    eff_mean -= static_cast<double>(risk_beta) * worst_shortfall;
+                }
             }
             out.dq_mean[ua] = static_cast<float>(eff_mean);
+            out.dq_min[ua] = static_cast<float>(min_g_dq);
             out.dq_se[ua] = static_cast<float>(se);
             out.z_god[ua] =
                 log_prior[static_cast<std::size_t>(top_cands[ua])] + out.dq_mean[ua] / tau;
@@ -2651,7 +2669,9 @@ struct V71Rung1SearchRunner::Impl {
         if (best_a != 0) {
             const auto ub = static_cast<std::size_t>(best_a);
             const float req = std::max(cfg.sparta_margin_pt, cfg.sparta_z * ps.dq_se[ub]);
-            if (ps.dq_mean[ub] > req) {
+            const bool minimax_ok = (cfg.minimax_opp_tol < 0.0F) || (n_opp_groups <= 1) ||
+                (ps.dq_min[ub] >= -cfg.minimax_opp_tol);
+            if (ps.dq_mean[ub] > req && minimax_ok) {
                 ++stats.sparta_overrides;
                 return top_cands[ub];
             }
@@ -2903,53 +2923,55 @@ struct V71Rung1SearchRunner::Impl {
         }
 
         const auto n_done = static_cast<int>(round_utils.size());
-        if (n_done == 1) {
+        const int eff_se_groups = (cfg.crn_opp_groups && n_opp_groups > 1) ? n_opp_groups : 1;
+        const int picked = [&] -> int {
+            if (n_done == 1) {
+                return select_god_equation_sparta(
+                    re.raw_logits,
+                    magnet_logp,
+                    top_cands,
+                    round_utils[0],
+                    max_k,
+                    round_w[0],
+                    n_opp_groups,
+                    max_k,
+                    eff_se_groups,
+                    cfg,
+                    stats
+                );
+            }
+            const int total_k = n_done * max_k;
+            const auto tk_sz = static_cast<std::size_t>(total_k);
+            std::vector<float> pooled_u(m_sz * tk_sz, 0.0F);
+            std::vector<float> pooled_w(tk_sz, 0.0F);
+            const float inv_r = 1.0F / static_cast<float>(n_done);
+            for (int r = 0; r < n_done; ++r) {
+                const auto ur = static_cast<std::size_t>(r);
+                const std::size_t k_off = ur * k_sz;
+                for (std::size_t k = 0U; k < k_sz; ++k) {
+                    pooled_w[k_off + k] = round_w[ur][k] * inv_r;
+                }
+                for (std::size_t a = 0U; a < m_sz; ++a) {
+                    for (std::size_t k = 0U; k < k_sz; ++k) {
+                        pooled_u[a * tk_sz + k_off + k] = round_utils[ur][a * k_sz + k];
+                    }
+                }
+            }
             return select_god_equation_sparta(
                 re.raw_logits,
                 magnet_logp,
                 top_cands,
-                round_utils[0],
-                max_k,
-                round_w[0],
+                pooled_u,
+                total_k,
+                pooled_w,
                 n_opp_groups,
                 max_k,
-                (cfg.crn_opp_groups && n_opp_groups > 1) ? n_opp_groups : 1,
+                eff_se_groups,
                 cfg,
                 stats
             );
-        }
-        const int total_k = n_done * max_k;
-        const auto tk_sz = static_cast<std::size_t>(total_k);
-        std::vector<float> pooled_u(m_sz * tk_sz, 0.0F);
-        std::vector<float> pooled_w(tk_sz, 0.0F);
-        const float inv_r = 1.0F / static_cast<float>(n_done);
-        for (int r = 0; r < n_done; ++r) {
-            const auto ur = static_cast<std::size_t>(r);
-            const std::size_t k_off = ur * k_sz;
-            for (std::size_t k = 0U; k < k_sz; ++k) {
-                pooled_w[k_off + k] = round_w[ur][k] * inv_r;
-            }
-            for (std::size_t a = 0U; a < m_sz; ++a) {
-                for (std::size_t k = 0U; k < k_sz; ++k) {
-                    pooled_u[a * tk_sz + k_off + k] = round_utils[ur][a * k_sz + k];
-                }
-            }
-        }
-        const int eff_se_groups = (cfg.crn_opp_groups && n_opp_groups > 1) ? n_opp_groups : 1;
-        const int picked = select_god_equation_sparta(
-            re.raw_logits,
-            magnet_logp,
-            top_cands,
-            pooled_u,
-            total_k,
-            pooled_w,
-            n_opp_groups,
-            max_k,
-            eff_se_groups,
-            cfg,
-            stats
-        );
-        if (cfg.obscuro_purify && picked != top_cands[0]) {
+        }();
+        if (n_done >= 2 && cfg.obscuro_purify && picked != top_cands[0]) {
             int picked_idx = 0;
             for (int a = 1; a < m; ++a) {
                 if (top_cands[static_cast<std::size_t>(a)] == picked) {
@@ -3011,6 +3033,9 @@ struct V71Rung1SearchRunner::Impl {
                 shortlist_logits[static_cast<std::size_t>(b)];
         });
         std::vector<int> cands(order.begin(), order.begin() + m_use);
+        if (cands.empty()) {
+            return {re.top1};
+        }
         auto it_top1 = std::ranges::find(cands, re.top1);
         if (it_top1 == cands.end()) {
             cands.back() = re.top1;
@@ -3083,6 +3108,9 @@ struct V71Rung1SearchRunner::Impl {
     ) {
         const auto k_sz = static_cast<std::size_t>(max_k);
         const auto lc_sz = static_cast<std::size_t>(re.lc);
+        if (lc_sz == 0U || re.top1 < 0 || std::cmp_greater_equal(re.top1, lc_sz)) {
+            return re.top1;
+        }
         const std::vector<float> sir_w = compute_sir_riichi_weights(root, hero, max_k, cfg, stats);
         std::vector<int> all_cands(lc_sz);
         std::ranges::iota(all_cands, 0);

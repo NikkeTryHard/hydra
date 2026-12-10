@@ -65,6 +65,10 @@ struct V71Rung1SearchConfig {
         false;  // Auto-extend Stage-2 to full settlement when top cands compare Riichi vs Dama
     bool no_riichi_upgrade =
         false;  // Preserve champion Dama traps by blocking non-Riichi -> Riichi overrides
+    float minimax_opp_tol =
+        -1.0F;  // >=0: Lean 4 Thm 8 hard convex-hull gate requiring min_g dq_g >= -minimax_opp_tol
+    bool mixed_opp_seats =
+        false;  // Add heterogeneous mixed-table group (3 distinct opp models per table) to rollouts
     bool obscuro_purify =
         false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting

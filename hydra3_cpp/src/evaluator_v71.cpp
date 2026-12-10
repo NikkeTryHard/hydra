@@ -1380,6 +1380,10 @@ bool try_parse_rung1_eval_flag(
         r1.riichi_exact_settle = true;
     } else if (a == "--search-no-riichi-upgrade") {
         r1.no_riichi_upgrade = true;
+    } else if (a == "--search-minimax-opp-tol") {
+        r1.minimax_opp_tol = pf(a);
+    } else if (a == "--search-mixed-opp-seats") {
+        r1.mixed_opp_seats = true;
     } else if (a == "--search-hero-cont-ckpts") {
         append_csv_ckpts(ps(a), r1.hero_cont_ckpts);
     } else if (a == "--search-obscuro-purify") {
