@@ -1238,6 +1238,39 @@ bool try_parse_rung1_eval_flag(
         r1.max_orbit_plies = static_cast<int>(pu(a));
     } else if (a == "--search-hero-turns") {
         r1.search_hero_turns = static_cast<int>(pu(a));
+    } else if (a == "--search-s2-hero-turns") {
+        r1.stage2_hero_turns = static_cast<int>(pu(a));
+    } else if (a == "--search-s2-plies") {
+        r1.stage2_max_plies = static_cast<int>(pu(a));
+    } else if (a == "--search-anytime-rounds") {
+        r1.anytime_rounds = std::max(1, static_cast<int>(pu(a)));
+    } else if (a == "--search-budget-ms") {
+        r1.budget_ms = pf(a);
+    } else if (a == "--search-sir-mix") {
+        r1.sir_prior_mix = pf(a);
+    } else if (a == "--search-magnet-ckpt") {
+        r1.magnet_ckpt = std::string(ps(a));
+    } else if (a == "--search-magnet-alpha") {
+        r1.magnet_alpha = pf(a);
+    } else if (a == "--search-risk-beta") {
+        r1.risk_beta = pf(a);
+    } else if (a == "--search-obscuro-purify") {
+        r1.obscuro_purify = true;
+    } else if (a == "--search-opp-ckpts") {
+        const std::string_view csv = ps(a);
+        std::size_t pos = 0U;
+        while (pos < csv.size()) {
+            const std::size_t comma = csv.find(',', pos);
+            const std::string_view tok =
+                (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                r1.opp_ckpts.emplace_back(tok);
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1U;
+        }
     } else if (a == "--search-exact-endgame-wall") {
         r1.exact_endgame_wall = static_cast<int>(pu(a));
     } else if (a == "--search-sh-worlds") {

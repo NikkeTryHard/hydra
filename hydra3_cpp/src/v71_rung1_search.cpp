@@ -18,6 +18,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/io_safetensors.hpp"
 #include "hydra3/v71/bc.hpp"
+#include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
 #include "hydra3/v71/phase5.hpp"
 #include "hydra3/v71/rung1_search.hpp"
@@ -257,6 +258,9 @@ struct V71Rung1SearchRunner::Impl {
     std::vector<std::uint32_t> h_vrpo_off;
     std::vector<std::uint8_t> h_vrpo_lc;
 
+    std::unique_ptr<V71PolicyParams> magnet_model;
+    std::vector<std::unique_ptr<V71PolicyParams>> opp_models;
+
     V71BeliefSampleResult sampled{};
     std::vector<mahcu::State> h_states;
     std::vector<std::uint16_t> h_roll_slot;
@@ -476,6 +480,13 @@ struct V71Rung1SearchRunner::Impl {
         );
         if (!cfg.vrpo_q_ckpt.empty()) {
             load_vrpo_q_head(cfg.vrpo_q_ckpt);
+        }
+        if (!cfg.magnet_ckpt.empty()) {
+            magnet_model = load_v71_checkpoint_new(cfg.magnet_ckpt, cfg.precision);
+        }
+        opp_models.reserve(cfg.opp_ckpts.size());
+        for (const std::string& opp_path : cfg.opp_ckpts) {
+            opp_models.push_back(load_v71_checkpoint_new(opp_path, cfg.precision));
         }
         cuda_check(cudaStreamSynchronize(stream), "v71 rung1 init sync");
     }
@@ -1153,11 +1164,44 @@ struct V71Rung1SearchRunner::Impl {
         }
         const float inv =
             (sum_w > 0.0) ? static_cast<float>(1.0 / sum_w) : (1.0F / static_cast<float>(cur_k));
+        const float mix = std::clamp(cfg.sir_prior_mix, 0.0F, 1.0F);
+        const float unif = 1.0F / static_cast<float>(cur_k);
         for (float& w : w_out) {
-            w *= inv;
+            w = (1.0F - mix) * (w * inv) + mix * unif;
         }
         ++stats.sir_reweighted_turns;
         return w_out;
+    }
+
+    std::vector<float> eval_magnet_root_logp(int lc) {
+        if (!magnet_model || lc <= 0) {
+            return {};
+        }
+        roll_ws.bind_for(*magnet_model);
+        V71ForwardInputs mfi{};
+        mfi.tokens_f32 = root_gv.dst_tok_f32;
+        mfi.desc_i8 = root_gv.dst_desc;
+        mfi.offsets = root_gv.dst_off;
+        mfi.legal_count = root_gv.dst_lc;
+        mfi.batch = 1;
+        mfi.total_cands = lc;
+        mfi.cand_cap = lc;
+        mfi.expect_backward = false;
+        mfi.run_critic = false;
+        mfi.run_value_hl = false;
+        V71ForwardOutputs mfo{};
+        mfo.logits_out = d_root_logits;
+        runner.forward(*magnet_model, roll_ws.workspace(), mfi, mfo, stream);
+        std::vector<float> h_mz(static_cast<std::size_t>(lc), 0.0F);
+        cp_async(
+            h_mz.data(),
+            d_root_logits,
+            h_mz.size() * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        );
+        cuda_check(cudaStreamSynchronize(stream), "r1 magnet d2h sync");
+        return log_softmax_vec(h_mz);
     }
 
     void eval_staged_priv_leaves(
@@ -1244,20 +1288,19 @@ struct V71Rung1SearchRunner::Impl {
         return static_cast<double>(x >> 11U) * (1.0 / 9007199254740992.0);
     }
 
-    void step_rollout_actor_rows(
-        const std::vector<int>& actor_slots,
+    void pick_actions_for_bucket(
+        const std::vector<int>& slots,
         int total_b,
         int eff_k,
         int ply,
         std::uint64_t turn_seed,
         float opp_temp
     ) {
-        std::fill_n(h_roll_actions.begin(), total_b, static_cast<mahcu::i32>(mahcu::kActionPass));
-        const auto nr = static_cast<int>(actor_slots.size());
+        const auto nr = static_cast<int>(slots.size());
         const bool stoch = (opp_temp > 1.0e-4F);
         for (int r = 0; r < nr; ++r) {
             const auto ru = static_cast<std::size_t>(r);
-            const int sl = actor_slots[ru];
+            const int sl = slots[ru];
             const auto off = static_cast<std::size_t>(h_roll_off[ru]);
             const int dlc = static_cast<int>(h_roll_lc[ru]);
             if (sl < 0 || sl >= total_b || dlc <= 0) {
@@ -1303,6 +1346,116 @@ struct V71Rung1SearchRunner::Impl {
             const auto cr = (off + static_cast<std::size_t>(bk)) * kActionWidth;
             h_roll_actions[static_cast<std::size_t>(sl)] =
                 static_cast<mahcu::i32>(static_cast<std::uint8_t>(h_roll_desc[cr]));
+        }
+    }
+
+    void forward_bucket_and_pick(
+        const V71PolicyParams& model,
+        const std::vector<std::uint32_t>& rows,
+        const std::vector<int>& slots,
+        bool already_gathered,
+        std::uint32_t gathered_na,
+        int total_b,
+        int eff_k,
+        int ply,
+        std::uint64_t turn_seed,
+        float opp_temp
+    ) {
+        if (rows.empty()) {
+            return;
+        }
+        const std::uint32_t na = already_gathered ? gathered_na : gather_roll_rows_sync(rows);
+        if (na == 0U) {
+            return;
+        }
+        roll_ws.bind_for(model);
+        V71ForwardInputs bfi{};
+        bfi.tokens_f32 = roll_gv.dst_tok_f32;
+        bfi.desc_i8 = roll_gv.dst_desc;
+        bfi.offsets = roll_gv.dst_off;
+        bfi.legal_count = roll_gv.dst_lc;
+        bfi.batch = static_cast<int>(rows.size());
+        bfi.total_cands = static_cast<int>(na);
+        bfi.cand_cap = static_cast<int>(na);
+        bfi.expect_backward = false;
+        bfi.run_critic = false;
+        bfi.run_value_hl = false;
+        V71ForwardOutputs bfo{};
+        bfo.logits_out = d_roll_logits;
+        runner.forward(model, roll_ws.workspace(), bfi, bfo, stream);
+        cp_async(
+            h_roll_logits.data(),
+            d_roll_logits,
+            static_cast<std::size_t>(na) * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        );
+        cuda_check(cudaStreamSynchronize(stream), "r1 roll step sync");
+        pick_actions_for_bucket(slots, total_b, eff_k, ply, turn_seed, opp_temp);
+    }
+
+    void step_rollout_actor_rows(
+        const std::vector<std::uint32_t>& actor_rows,
+        const std::vector<int>& actor_slots,
+        bool actor_rows_gathered,
+        std::uint32_t na_act,
+        int total_b,
+        int eff_k,
+        int hero,
+        int ply,
+        std::uint64_t turn_seed,
+        bool use_multi_opp,
+        float opp_temp
+    ) {
+        std::fill_n(h_roll_actions.begin(), total_b, static_cast<mahcu::i32>(mahcu::kActionPass));
+        if (!use_multi_opp || opp_models.empty()) {
+            forward_bucket_and_pick(
+                *actor,
+                actor_rows,
+                actor_slots,
+                actor_rows_gathered,
+                na_act,
+                total_b,
+                eff_k,
+                ply,
+                turn_seed,
+                opp_temp
+            );
+        } else {
+            const int n_groups = 1 + static_cast<int>(opp_models.size());
+            std::vector<std::vector<std::uint32_t>> g_rows(static_cast<std::size_t>(n_groups));
+            std::vector<std::vector<int>> g_slots(static_cast<std::size_t>(n_groups));
+            for (std::size_t i = 0U; i < actor_rows.size(); ++i) {
+                const int sl = actor_slots[i];
+                const int seat =
+                    static_cast<int>(h_states[static_cast<std::size_t>(sl)].current_player) & 3;
+                int g = 0;
+                if (seat != hero && eff_k > 0) {
+                    const int wk = sl % eff_k;
+                    g = std::clamp((wk * n_groups) / eff_k, 0, n_groups - 1);
+                }
+                g_rows[static_cast<std::size_t>(g)].push_back(actor_rows[i]);
+                g_slots[static_cast<std::size_t>(g)].push_back(sl);
+            }
+            for (int g = 0; g < n_groups; ++g) {
+                const auto ug = static_cast<std::size_t>(g);
+                if (g_rows[ug].empty()) {
+                    continue;
+                }
+                const V71PolicyParams& mdl = (g == 0) ? *actor : *opp_models[ug - 1U];
+                forward_bucket_and_pick(
+                    mdl,
+                    g_rows[ug],
+                    g_slots[ug],
+                    /*already_gathered=*/false,
+                    0U,
+                    total_b,
+                    eff_k,
+                    ply,
+                    turn_seed,
+                    opp_temp
+                );
+            }
         }
         cp_async(
             d_roll_actions,
@@ -1435,6 +1588,9 @@ struct V71Rung1SearchRunner::Impl {
         int cur_k,
         int live_wall,
         std::uint64_t turn_seed,
+        int hero_turns_override,
+        int max_plies_override,
+        bool use_multi_opp,
         const V71Rung1SearchConfig& cfg
     ) {
         const auto m = static_cast<int>(top_cands.size());
@@ -1465,9 +1621,12 @@ struct V71Rung1SearchRunner::Impl {
         const bool root_was_claim = (root.round.target >= 0);
         const bool exact_endgame =
             (cfg.exact_endgame_wall > 0 && live_wall <= cfg.exact_endgame_wall);
-        const int target_hero_turns = exact_endgame ? 16 : std::max(1, cfg.search_hero_turns);
+        const int base_turns =
+            (hero_turns_override > 0) ? hero_turns_override : cfg.search_hero_turns;
+        const int base_plies = (max_plies_override > 0) ? max_plies_override : cfg.max_orbit_plies;
+        const int target_hero_turns = exact_endgame ? 16 : std::max(1, base_turns);
         const int eff_max_plies =
-            exact_endgame ? std::max(cfg.max_orbit_plies, live_wall * 2 + 12) : cfg.max_orbit_plies;
+            exact_endgame ? std::max(base_plies, live_wall * 2 + 12) : base_plies;
         const std::array<float, 4> qk_start =
             (!cfg.grp_path.empty() || root_round >= static_cast<int>(root.round.round_limit))
             ? oorasu.lookup_p4(kyoku_start_state_from_mahcu(root), hero)
@@ -1590,42 +1749,17 @@ struct V71Rung1SearchRunner::Impl {
                 break;
             }
 
-            std::uint32_t na_fwd = na_act;
-            if (actor_rows.size() != active_rows.size()) {
-                na_fwd = gather_roll_rows_sync(actor_rows);
-                if (na_fwd == 0U) {
-                    break;
-                }
-            }
-            roll_ws.bind_for(*actor);
-            V71ForwardInputs bfi{};
-            bfi.tokens_f32 = roll_gv.dst_tok_f32;
-            bfi.desc_i8 = roll_gv.dst_desc;
-            bfi.offsets = roll_gv.dst_off;
-            bfi.legal_count = roll_gv.dst_lc;
-            bfi.batch = static_cast<int>(actor_rows.size());
-            bfi.total_cands = static_cast<int>(na_fwd);
-            bfi.cand_cap = static_cast<int>(na_fwd);
-            bfi.expect_backward = false;
-            bfi.run_critic = false;
-            bfi.run_value_hl = false;
-            V71ForwardOutputs bfo{};
-            bfo.logits_out = d_roll_logits;
-            runner.forward(*actor, roll_ws.workspace(), bfi, bfo, stream);
-            cp_async(
-                h_roll_logits.data(),
-                d_roll_logits,
-                static_cast<std::size_t>(na_fwd) * sizeof(float),
-                cudaMemcpyDeviceToHost,
-                stream
-            );
-            cuda_check(cudaStreamSynchronize(stream), "r1 roll step sync");
             step_rollout_actor_rows(
+                actor_rows,
                 actor_slots,
+                actor_rows.size() == active_rows.size(),
+                na_act,
                 total_b,
                 eff_k,
+                hero,
                 ply,
                 turn_seed,
+                use_multi_opp,
                 cfg.rollout_opp_temp
             );
         }
@@ -1659,15 +1793,26 @@ struct V71Rung1SearchRunner::Impl {
 
     static PairedStats compute_paired_stats(
         const std::vector<float>& raw_logits,
+        const std::vector<float>& magnet_logp,
+        float magnet_alpha,
         const std::vector<int>& top_cands,
         const std::vector<float>& lane_util,
         int cur_k,
         const std::vector<float>& world_weights,
+        int n_opp_groups,
+        int group_stride,
+        float risk_beta,
         float tau_search
     ) {
         const auto m = static_cast<int>(top_cands.size());
         const auto k_sz = static_cast<std::size_t>(cur_k);
-        const std::vector<float> log_pi = log_softmax_vec(raw_logits);
+        std::vector<float> log_prior = log_softmax_vec(raw_logits);
+        const float ma = std::clamp(magnet_alpha, 0.0F, 1.0F);
+        if (ma > 0.0F && magnet_logp.size() == log_prior.size()) {
+            for (std::size_t i = 0U; i < log_prior.size(); ++i) {
+                log_prior[i] = (1.0F - ma) * log_prior[i] + ma * magnet_logp[i];
+            }
+        }
         const float tau = std::max(tau_search, 1.0e-3F);
         PairedStats out{};
         out.dq_mean.assign(static_cast<std::size_t>(m), 0.0F);
@@ -1682,8 +1827,10 @@ struct V71Rung1SearchRunner::Impl {
             }
         }
         const double ess = (use_w && sum_w2 > 0.0) ? (1.0 / sum_w2) : static_cast<double>(cur_k);
+        const std::size_t stride_u =
+            static_cast<std::size_t>(std::max(1, (group_stride > 0) ? group_stride : cur_k));
 
-        out.z_god[0] = log_pi[static_cast<std::size_t>(top_cands[0])];
+        out.z_god[0] = log_prior[static_cast<std::size_t>(top_cands[0])];
         for (int a = 1; a < m; ++a) {
             const auto ua = static_cast<std::size_t>(a);
             double mean_d = 0.0;
@@ -1703,9 +1850,37 @@ struct V71Rung1SearchRunner::Impl {
                 var_w += w * d * d;
             }
             const double se = (ess > 1.0) ? std::sqrt(var_w / std::max(ess - 1.0, 1.0)) : 0.0;
-            out.dq_mean[ua] = static_cast<float>(mean_d);
+            double eff_mean = mean_d;
+            if (n_opp_groups > 1 && risk_beta > 0.0F && cur_k >= n_opp_groups) {
+                std::vector<double> g_sum(static_cast<std::size_t>(n_opp_groups), 0.0);
+                std::vector<double> g_wt(static_cast<std::size_t>(n_opp_groups), 0.0);
+                for (std::size_t k = 0U; k < k_sz; ++k) {
+                    const std::size_t lk = k % stride_u;
+                    const int g = std::clamp(
+                        static_cast<int>((lk * static_cast<std::size_t>(n_opp_groups)) / stride_u),
+                        0,
+                        n_opp_groups - 1
+                    );
+                    const double w = use_w ? static_cast<double>(world_weights[k])
+                                           : (1.0 / static_cast<double>(k_sz));
+                    g_sum[static_cast<std::size_t>(g)] += w *
+                        (static_cast<double>(lane_util[ua * k_sz + k]) -
+                         static_cast<double>(lane_util[k]));
+                    g_wt[static_cast<std::size_t>(g)] += w;
+                }
+                double worst_shortfall = 0.0;
+                for (int g = 0; g < n_opp_groups; ++g) {
+                    const auto ug = static_cast<std::size_t>(g);
+                    if (g_wt[ug] > 1.0e-9) {
+                        worst_shortfall = std::max(worst_shortfall, mean_d - g_sum[ug] / g_wt[ug]);
+                    }
+                }
+                eff_mean -= static_cast<double>(risk_beta) * worst_shortfall;
+            }
+            out.dq_mean[ua] = static_cast<float>(eff_mean);
             out.dq_se[ua] = static_cast<float>(se);
-            out.z_god[ua] = log_pi[static_cast<std::size_t>(top_cands[ua])] + out.dq_mean[ua] / tau;
+            out.z_god[ua] =
+                log_prior[static_cast<std::size_t>(top_cands[ua])] + out.dq_mean[ua] / tau;
         }
         return out;
     }
@@ -1714,6 +1889,7 @@ struct V71Rung1SearchRunner::Impl {
         const mahcu::State& root,
         int hero,
         const RootEvalOut& re,
+        const std::vector<float>& magnet_logp,
         const std::vector<int>& s1_cands,
         int init_k,
         int live_wall,
@@ -1722,10 +1898,32 @@ struct V71Rung1SearchRunner::Impl {
         V71Rung1SearchStats& stats
     ) {
         const std::vector<float> s1_w = compute_sir_riichi_weights(root, hero, init_k, cfg, stats);
-        const std::vector<float> s1_util =
-            run_1orbit_priv_rollout(root, hero, re, s1_cands, init_k, live_wall, turn_seed, cfg);
-        const auto s1_ps =
-            compute_paired_stats(re.raw_logits, s1_cands, s1_util, init_k, s1_w, cfg.tau_search);
+        const std::vector<float> s1_util = run_1orbit_priv_rollout(
+            root,
+            hero,
+            re,
+            s1_cands,
+            init_k,
+            live_wall,
+            turn_seed,
+            /*hero_turns_override=*/0,
+            /*max_plies_override=*/0,
+            /*use_multi_opp=*/false,
+            cfg
+        );
+        const auto s1_ps = compute_paired_stats(
+            re.raw_logits,
+            magnet_logp,
+            cfg.magnet_alpha,
+            s1_cands,
+            s1_util,
+            init_k,
+            s1_w,
+            /*n_opp_groups=*/1,
+            init_k,
+            /*risk_beta=*/0.0F,
+            cfg.tau_search
+        );
         const float tau = std::max(cfg.tau_search, 1.0e-3F);
         std::vector<int> ch_idx;
         for (int a = 1; std::cmp_less(a, s1_cands.size()); ++a) {
@@ -1754,20 +1952,28 @@ struct V71Rung1SearchRunner::Impl {
 
     static int select_god_equation_sparta(
         const std::vector<float>& raw_logits,
+        const std::vector<float>& magnet_logp,
         const std::vector<int>& top_cands,
         const std::vector<float>& lane_util,
         int cur_k,
         const std::vector<float>& world_weights,
+        int n_opp_groups,
+        int group_stride,
         const V71Rung1SearchConfig& cfg,
         V71Rung1SearchStats& stats
     ) {
         const auto m = static_cast<int>(top_cands.size());
         const PairedStats ps = compute_paired_stats(
             raw_logits,
+            magnet_logp,
+            cfg.magnet_alpha,
             top_cands,
             lane_util,
             cur_k,
             world_weights,
+            n_opp_groups,
+            group_stride,
+            cfg.risk_beta,
             cfg.tau_search
         );
         int best_a = 0;
@@ -1787,6 +1993,156 @@ struct V71Rung1SearchRunner::Impl {
             ++stats.sparta_vetoes;
         }
         return top_cands[0];
+    }
+
+    int run_stage2_anytime(
+        const mahcu::State& root,
+        int hero,
+        const RootEvalOut& re,
+        const std::vector<float>& magnet_logp,
+        const std::vector<int>& top_cands,
+        int live_wall,
+        std::uint64_t base_seed,
+        bool want_vrpo,
+        std::chrono::steady_clock::time_point t_start,
+        const V71Rung1SearchConfig& cfg,
+        V71Rung1SearchStats& stats
+    ) {
+        const auto m = static_cast<int>(top_cands.size());
+        const auto m_sz = static_cast<std::size_t>(m);
+        const auto k_sz = static_cast<std::size_t>(max_k);
+        const auto lc_sz = static_cast<std::size_t>(re.lc);
+        const int max_rounds = want_vrpo ? 1 : std::max(1, cfg.anytime_rounds);
+        const int n_opp_groups = 1 + static_cast<int>(opp_models.size());
+
+        std::vector<std::vector<float>> round_utils;
+        std::vector<std::vector<float>> round_w;
+        round_utils.reserve(static_cast<std::size_t>(max_rounds));
+        round_w.reserve(static_cast<std::size_t>(max_rounds));
+
+        for (int r = 0; r < max_rounds; ++r) {
+            const std::uint64_t r_seed =
+                base_seed ^ (static_cast<std::uint64_t>(r) * 0xBF58476D1CE4E5B9ULL);
+            if (r > 0) {
+                static_cast<void>(sample_inject_and_dealin(root, hero, re, r_seed, max_k, stats));
+            }
+            std::vector<float> sw = compute_sir_riichi_weights(root, hero, max_k, cfg, stats);
+            std::vector<float> lu = run_1orbit_priv_rollout(
+                root,
+                hero,
+                re,
+                top_cands,
+                max_k,
+                live_wall,
+                r_seed,
+                cfg.stage2_hero_turns,
+                cfg.stage2_max_plies,
+                /*use_multi_opp=*/!opp_models.empty(),
+                cfg
+            );
+            if (want_vrpo) {
+                const float wq = std::clamp(cfg.vrpo_q_weight, 0.0F, 1.0F);
+                const float wr = 1.0F - wq;
+                for (int a = 0; a < m; ++a) {
+                    const auto ua = static_cast<std::size_t>(a);
+                    const auto orig_k = static_cast<std::size_t>(top_cands[ua]);
+                    for (std::size_t k = 0U; k < k_sz; ++k) {
+                        lu[ua * k_sz + k] =
+                            wr * lu[ua * k_sz + k] + wq * h_vrpo_q[k * lc_sz + orig_k];
+                    }
+                }
+            }
+            round_utils.push_back(std::move(lu));
+            round_w.push_back(std::move(sw));
+            if (cfg.budget_ms > 0.0F) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t_start
+                )
+                                      .count();
+                if (ms >= static_cast<double>(cfg.budget_ms)) {
+                    break;
+                }
+            }
+        }
+
+        const auto n_done = static_cast<int>(round_utils.size());
+        if (n_done == 1) {
+            return select_god_equation_sparta(
+                re.raw_logits,
+                magnet_logp,
+                top_cands,
+                round_utils[0],
+                max_k,
+                round_w[0],
+                n_opp_groups,
+                max_k,
+                cfg,
+                stats
+            );
+        }
+        const int total_k = n_done * max_k;
+        const auto tk_sz = static_cast<std::size_t>(total_k);
+        std::vector<float> pooled_u(m_sz * tk_sz, 0.0F);
+        std::vector<float> pooled_w(tk_sz, 0.0F);
+        const float inv_r = 1.0F / static_cast<float>(n_done);
+        for (int r = 0; r < n_done; ++r) {
+            const auto ur = static_cast<std::size_t>(r);
+            const std::size_t k_off = ur * k_sz;
+            for (std::size_t k = 0U; k < k_sz; ++k) {
+                pooled_w[k_off + k] = round_w[ur][k] * inv_r;
+            }
+            for (std::size_t a = 0U; a < m_sz; ++a) {
+                for (std::size_t k = 0U; k < k_sz; ++k) {
+                    pooled_u[a * tk_sz + k_off + k] = round_utils[ur][a * k_sz + k];
+                }
+            }
+        }
+        const int picked = select_god_equation_sparta(
+            re.raw_logits,
+            magnet_logp,
+            top_cands,
+            pooled_u,
+            total_k,
+            pooled_w,
+            n_opp_groups,
+            max_k,
+            cfg,
+            stats
+        );
+        if (cfg.obscuro_purify && picked != top_cands[0]) {
+            int picked_idx = 0;
+            for (int a = 1; a < m; ++a) {
+                if (top_cands[static_cast<std::size_t>(a)] == picked) {
+                    picked_idx = a;
+                    break;
+                }
+            }
+            const int half = n_done / 2;
+            double first_dq = 0.0;
+            double second_dq = 0.0;
+            for (int r = 0; r < n_done; ++r) {
+                const auto ur = static_cast<std::size_t>(r);
+                double rdq = 0.0;
+                for (std::size_t k = 0U; k < k_sz; ++k) {
+                    rdq += static_cast<double>(round_w[ur][k]) *
+                        (static_cast<double>(
+                             round_utils[ur][static_cast<std::size_t>(picked_idx) * k_sz + k]
+                         ) -
+                         static_cast<double>(round_utils[ur][k]));
+                }
+                if (r < half) {
+                    first_dq += rdq;
+                } else {
+                    second_dq += rdq;
+                }
+            }
+            if (first_dq <= 0.0 || second_dq <= 0.0) {
+                --stats.sparta_overrides;
+                ++stats.sparta_vetoes;
+                return top_cands[0];
+            }
+        }
+        return picked;
     }
 
     static std::vector<int> build_rollout_shortlist(
@@ -1879,10 +2235,13 @@ struct V71Rung1SearchRunner::Impl {
         }
         return select_god_equation_sparta(
             re.raw_logits,
+            {},
             all_cands,
             lane_util,
             max_k,
             sir_w,
+            1,
+            max_k,
             cfg,
             stats
         );
@@ -2020,8 +2379,6 @@ int V71Rung1SearchRunner::select_action(
 
     const auto t_ro0 = Clock::now();
     ++stats_.rollout_turns;
-    const auto k_sz = static_cast<std::size_t>(s.max_k);
-    const auto lc_sz = static_cast<std::size_t>(re.lc);
     if (want_vrpo) {
         const std::array<float, 4> qk_start = (!cfg_.grp_path.empty() || is_all_last)
             ? s.oorasu.lookup_p4(kyoku_start_state_from_mahcu(root), hero)
@@ -2048,12 +2405,17 @@ int V71Rung1SearchRunner::select_action(
         );
     };
 
+    const std::vector<float> magnet_logp = (cfg_.magnet_alpha > 0.0F && s.magnet_model)
+        ? s.eval_magnet_root_logp(re.lc)
+        : std::vector<float>{};
+
     std::vector<int> top_cands;
     if (use_sh) {
         top_cands = s.run_stage1_halving(
             root,
             hero,
             re,
+            magnet_logp,
             build_cands(cfg_.stage1_candidates),
             init_k,
             live_wall,
@@ -2080,43 +2442,21 @@ int V71Rung1SearchRunner::select_action(
         top_cands = build_cands(s.max_m);
     }
 
-    const std::vector<float> sir_w =
-        s.compute_sir_riichi_weights(root, hero, s.max_k, cfg_, stats_);
-    std::vector<float> lane_util = s.run_1orbit_priv_rollout(
+    const int picked = s.run_stage2_anytime(
         root,
         hero,
         re,
+        magnet_logp,
         top_cands,
-        s.max_k,
         live_wall,
         turn_seed ^ 0x9E3779B97F4A7C15ULL,
-        cfg_
+        want_vrpo,
+        t_start,
+        cfg_,
+        stats_
     );
-    const auto m = static_cast<int>(top_cands.size());
-    if (want_vrpo) {
-        const float wq = std::clamp(cfg_.vrpo_q_weight, 0.0F, 1.0F);
-        const float wr = 1.0F - wq;
-        for (int a = 0; a < m; ++a) {
-            const auto ua = static_cast<std::size_t>(a);
-            const auto orig_k = static_cast<std::size_t>(top_cands[ua]);
-            for (std::size_t k = 0U; k < k_sz; ++k) {
-                lane_util[ua * k_sz + k] =
-                    wr * lane_util[ua * k_sz + k] + wq * s.h_vrpo_q[k * lc_sz + orig_k];
-            }
-        }
-    }
     stats_.rollout_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
-    return finish_return(
-        Impl::select_god_equation_sparta(
-            re.raw_logits,
-            top_cands,
-            lane_util,
-            s.max_k,
-            sir_w,
-            cfg_,
-            stats_
-        )
-    );
+    return finish_return(picked);
 }
 
 }  // namespace hydra3::v71

@@ -26,6 +26,9 @@ struct V71Rung1SearchConfig {
     int max_candidates = 4;  // top-m actions expanded in 1-orbit rollout (<= 1 => Oorasu-only)
     int max_orbit_plies = 12;  // safety cap on blind opponent steps (1 orbit + call chains)
     int search_hero_turns = 1;  // Hero non-win turns before priv_ema leaf cutoff (1 or 2 orbits)
+    int stage2_hero_turns = 0;  // >0 overrides Hero turns on Stage-2 (e.g. 3-16 = Ataraxos deep)
+    int stage2_max_plies = 0;  // >0 overrides max plies on Stage-2 (e.g. 32-64)
+    int anytime_rounds = 1;  // >1 pools R fresh Stage-2 world batches (R*K2 worlds, 0 extra VRAM)
     int exact_endgame_wall = 12;  // play all the way to settlement when live_wall <= N (0=off)
     int stage1_worlds = 0;  // >0 enables 2-stage unbiased Sequential Halving (e.g. 32 -> 128)
     int stage1_candidates = 6;  // Stage-1 wide screening candidate count (e.g. 6 -> max_candidates)
@@ -42,8 +45,14 @@ struct V71Rung1SearchConfig {
     float vrpo_q_weight = 0.5F;  // blend weight for VRPO Q-head when paired with 1-orbit rollout
     float sir_clip_lo = 0.20F;  // defensive IS lower clip for Bayesian Riichi-tile reweighting
     float sir_clip_hi = 4.00F;  // defensive IS upper clip for Bayesian Riichi-tile reweighting
+    float sir_prior_mix = 0.0F;  // Obscuro B.3.2 defensive blend of uniform prior with SIR weights
     float public_leaf_blend = 0.0F;  // blend weight for actor's public value_4c head at leaf cutoff
     float rollout_opp_temp = 0.0F;  // >0 enables CRN-paired stochastic opponent rollouts (0=argmax)
+    float magnet_alpha = 0.0F;  // Ataraxos Dual-KL weight on magnet_ckpt log-prior
+    float risk_beta = 0.0F;  // LuckyJ OLSS risk-averse penalty on worst opponent-group shortfall
+    float budget_ms = 0.0F;  // >0 enforces anytime per-turn wall budget (e.g. 4500ms for 5s clock)
+    bool obscuro_purify =
+        false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting
     bool riichi_only = false;  // restrict rollout strictly to opp Riichi / All-Last / late-wall
     bool tactical_only = false;  // skip rollout on quiet turns (non-tactical & max B2a < thresh)
@@ -54,6 +63,8 @@ struct V71Rung1SearchConfig {
     PrecisionMode precision = PrecisionMode::Bf16Sr;
     std::string grp_path;  // optional grp_v71.bin for calibrated GRP + residual priv_ema
     std::string vrpo_q_ckpt;  // optional Phase-5A *.vrpo_q.safetensors privileged Q-head
+    std::string magnet_ckpt;  // optional BC anchor checkpoint for Ataraxos Dual-KL mirror descent
+    std::vector<std::string> opp_ckpts;  // optional Phase-5B exploiter checkpoints for OLSS Stage-2
 };
 
 struct V71Rung1SearchStats {
