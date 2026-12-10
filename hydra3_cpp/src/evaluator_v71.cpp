@@ -1262,6 +1262,25 @@ bool try_parse_rung1_eval_flag(
         r1.sepot_bias = pf(a);
     } else if (a == "--search-s1-multi-opp") {
         r1.stage1_multi_opp = true;
+    } else if (a == "--search-sh-plies") {
+        r1.stage1_max_plies = static_cast<int>(pu(a));
+    } else if (a == "--search-abd-hero-matrix") {
+        r1.enable_abd_hero_matrix = true;
+    } else if (a == "--search-hero-cont-ckpts") {
+        const std::string_view csv = ps(a);
+        std::size_t pos = 0U;
+        while (pos < csv.size()) {
+            const std::size_t comma = csv.find(',', pos);
+            const std::string_view tok =
+                (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                r1.hero_cont_ckpts.emplace_back(tok);
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1U;
+        }
     } else if (a == "--search-obscuro-purify") {
         r1.obscuro_purify = true;
     } else if (a == "--search-opp-ckpts") {

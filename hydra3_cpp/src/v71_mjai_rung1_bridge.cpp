@@ -189,6 +189,12 @@ bool parse_mjai_rung1_flag(
         cfg.sepot_bias = parse_flt(need_val(args, idx, a), a);
     } else if (a == "--search-s1-multi-opp") {
         cfg.stage1_multi_opp = true;
+    } else if (a == "--search-sh-plies") {
+        cfg.stage1_max_plies = parse_int(need_val(args, idx, a), a);
+    } else if (a == "--search-abd-hero-matrix") {
+        cfg.enable_abd_hero_matrix = true;
+    } else if (a == "--search-hero-cont-ckpts") {
+        append_csv_paths(need_val(args, idx, a), cfg.hero_cont_ckpts);
     } else if (a == "--search-obscuro-purify") {
         cfg.obscuro_purify = true;
     } else if (a == "--search-opp-ckpts") {

@@ -32,6 +32,7 @@ struct V71Rung1SearchConfig {
     int exact_endgame_wall = 12;  // play all the way to settlement when live_wall <= N (0=off)
     int stage1_worlds = 0;  // >0 enables 2-stage unbiased Sequential Halving (e.g. 32 -> 128)
     int stage1_candidates = 6;  // Stage-1 wide screening candidate count (e.g. 6 -> max_candidates)
+    int stage1_max_plies = 0;  // >0 overrides max plies on Stage-1 screening (0 => max_orbit_plies)
     float stage1_ucb_z = 1.5F;  // Stage-1 early-exit UCB multiplier on paired SE
     float stage1_logit_gap =
         0.0F;  // >0 prunes Stage-1 candidates > gap below top1 (keeps top2 & safest)
@@ -58,6 +59,8 @@ struct V71Rung1SearchConfig {
     bool crn_opp_groups = false;  // Pair identical worlds across all OLSS/SePoT opponent groups
     bool stage1_multi_opp =
         false;  // Enable multi-style OLSS/SePoT opponents during Stage-1 halving
+    bool enable_abd_hero_matrix =
+        false;  // ABD Cross-Fitted Hero x Opponent continuation matrix (requires s2-hero-turns >= 2)
     bool obscuro_purify =
         false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting
@@ -76,6 +79,7 @@ struct V71Rung1SearchConfig {
     std::string vrpo_q_ckpt;  // optional Phase-5A *.vrpo_q.safetensors privileged Q-head
     std::string magnet_ckpt;  // optional BC anchor checkpoint for Ataraxos Dual-KL mirror descent
     std::vector<std::string> opp_ckpts;  // optional Phase-5B exploiter checkpoints for OLSS Stage-2
+    std::vector<std::string> hero_cont_ckpts;  // optional Hero continuation ckpts for ABD Matrix
 };
 
 struct V71Rung1SearchStats {
