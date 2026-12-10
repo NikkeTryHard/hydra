@@ -216,6 +216,54 @@ int h3_mjai_session_format_action(
 );
 int h3_mjai_session_oorasu_meta(const H3MjaiSession* s, uint32_t slot, H3MjaiOorasuMeta* meta_out);
 
+typedef struct H3MjaiPublicState {
+    int32_t scores[4];
+    uint16_t river_pos[4][24];
+    uint16_t riichi_pos[4];
+    uint8_t valid;
+    uint8_t seat;
+    uint8_t round_index;
+    uint8_t dealer;
+    uint8_t honba;
+    uint8_t kyotaku;
+    uint8_t live_wall;
+    uint8_t dora_len;
+    int8_t dora[5];
+    int8_t last_draw;
+    int8_t last_player;
+    int8_t target_tile;
+    uint8_t kan_declared;
+    uint8_t is_after_kan;
+    uint8_t is_chankan;
+    uint8_t init_wind[4];
+    uint8_t seat_wind[4];
+    uint8_t riichi_declared[4];
+    uint8_t riichi_accepted[4];
+    uint8_t double_riichi[4];
+    uint8_t ippatsu[4];
+    uint8_t furiten_by_discard[4];
+    uint8_t furiten_by_pass[4];
+    uint8_t n_kan[4];
+    uint8_t hero_hand_with_red[37];
+    uint8_t river_len[4];
+    uint8_t river_tile37[4][24];
+    uint8_t river_flags[4][24];
+    uint8_t meld_len[4];
+    uint8_t meld_kind[4][4];
+    uint8_t meld_faces[4][4][4];
+    uint8_t meld_red[4][4][4];
+    int8_t meld_called_slot[4][4];
+    uint8_t meld_source_abs[4][4];
+    uint8_t pon_count[4][34];
+    uint8_t legal_mask[87];
+} H3MjaiPublicState;
+
+int h3_mjai_session_public_state(
+    const H3MjaiSession* s,
+    uint32_t slot,
+    H3MjaiPublicState* state_out
+);
+
 // 11. Hydra3 v7.1 BC streamer with rolling cross-game reservoir shuffle, exact m<->p
 //     symmetry augmentation, Rao-Blackwellized GRP 4-class soft targets, EB player
 //     weights, and B1/B2/B3 belief targets.

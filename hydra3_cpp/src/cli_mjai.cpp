@@ -19,9 +19,12 @@
 #include "hydra3/device_profile.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/kernels.cuh"
+#include "hydra3/v71/mjai_rung1_bridge.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/oorasu_pmcpa.hpp"
+#include "hydra3/v71/rung1_search.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
+#include "mahcu/tables_io.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -53,6 +56,8 @@ struct ServeOptions {
     float temperature = 0.0F;
     std::uint64_t seed = 1ULL;
     v71::V71OorasuOptions oorasu{};
+    v71::V71Rung1SearchConfig rung1{};
+    std::string priv_ckpt;
 };
 
 struct StateReq {
@@ -102,6 +107,7 @@ ServeOptions parse_serve_options(const std::vector<std::string>& args) {
                 parse_nonneg_float(require_arg(args, i, "--oorasu-lambda"), "--oorasu-lambda");
         } else if (a == "--oorasu-grp") {
             opt.oorasu.grp_path = std::string(require_arg(args, i, "--oorasu-grp"));
+        } else if (v71::parse_mjai_rung1_flag(args, i, opt.rung1, opt.priv_ckpt)) {
         } else if (!a.starts_with("--") && opt.ckpt_path.empty()) {
             opt.ckpt_path = std::string(a);
         } else {
@@ -110,6 +116,15 @@ ServeOptions parse_serve_options(const std::vector<std::string>& args) {
     }
     if (opt.ckpt_path.empty()) {
         throw std::invalid_argument("mjai-serve requires --cand <ckpt.safetensors>");
+    }
+    if (opt.rung1.enabled) {
+        opt.rung1.precision = opt.v71_prec;
+        if (opt.rung1.grp_path.empty() && !opt.oorasu.grp_path.empty()) {
+            opt.rung1.grp_path = opt.oorasu.grp_path;
+        }
+        if (opt.oorasu.ppo_lambda > 0.0F) {
+            opt.rung1.ppo_lambda = opt.oorasu.ppo_lambda;
+        }
     }
     return opt;
 }
@@ -465,6 +480,9 @@ struct MjaiServer {
     std::unique_ptr<v71::V71RolloutGraphRunner> v71_gr_run;
     std::unique_ptr<v71::V71PolicyRunner> v71_runner;
     std::unique_ptr<v71::V71OorasuPmcpaRunner> oorasu_runner;
+    mahcu::TableSet rung1_tables{};
+    std::unique_ptr<v71::V71PolicyParams> v71_priv_params;
+    std::unique_ptr<v71::V71Rung1SearchRunner> rung1_searcher;
     cudaStream_t serve_stream = nullptr;
     GpuArena arena;
     float* d_tf = nullptr;
@@ -473,6 +491,9 @@ struct MjaiServer {
     std::uint32_t* d_of = nullptr;
     std::uint8_t* d_lg = nullptr;
     float* d_lo = nullptr;
+    float* d_b1 = nullptr;
+    float* d_b2a = nullptr;
+    float* d_b2b = nullptr;
     std::vector<std::uint16_t> h_t16;
     std::vector<float> h_t32;
     std::vector<std::int8_t> h_ds;
@@ -480,6 +501,10 @@ struct MjaiServer {
     std::vector<std::uint32_t> h_of;
     std::vector<std::uint8_t> h_lg;
     std::vector<float> h_lo;
+    std::vector<float> h_b1;
+    std::vector<float> h_b2a;
+    std::vector<float> h_b2b;
+    std::uint64_t rung1_turn_seq = 0ULL;
     std::unique_ptr<PinnedBuffer<std::uint16_t>> h_t16_pin;
     std::unique_ptr<PinnedBuffer<std::int8_t>> h_ds_pin;
     std::unique_ptr<PinnedBuffer<std::uint32_t>> h_of_pin;
@@ -520,6 +545,21 @@ struct MjaiServer {
         slots[slot] = pid;
     }
 
+    void apply_oorasu_rerank(
+        std::span<const StateReq> stv,
+        const std::uint32_t* of_base,
+        const std::uint8_t* lg_base,
+        float* lo_base
+    );
+    std::uint8_t maybe_rung1_override(
+        std::size_t i,
+        std::uint32_t slot,
+        std::uint8_t fallback_aid,
+        const float* lo_base,
+        const std::int8_t* ds_base,
+        const std::uint32_t* of_base,
+        const std::uint8_t* lg_base
+    );
     void react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out);
     bool handle_line(std::string_view line);
 };
@@ -527,7 +567,7 @@ struct MjaiServer {
 MjaiServer::MjaiServer(ServeOptions o)
     : opt(std::move(o)),
       is_v71(v71::is_v71_checkpoint(opt.ckpt_path)),
-      h100_fast(is_v71 && mjai_h100_fast_enabled()),
+      h100_fast(is_v71 && !opt.rung1.enabled && mjai_h100_fast_enabled()),
       tok_elems(is_v71 ? kTokElemsV71 : kTokElemsV7),
       max_cand(is_v71 ? kMaxCandV71 : kMaxCandV7),
       h_t16(h100_fast ? 0U : (static_cast<std::size_t>(opt.max_batch) * tok_elems)),
@@ -552,7 +592,28 @@ MjaiServer::MjaiServer(ServeOptions o)
         }
         v71_params = v71::load_v71_checkpoint_new(opt.ckpt_path, opt.v71_prec, nullptr, nullptr);
         v71_runner = std::make_unique<v71::V71PolicyRunner>(32U * 1024U * 1024U, false);
-        if (opt.oorasu.enabled) {
+        if (opt.rung1.enabled) {
+            std::string tbl_err;
+            if (!mahcu::load_tables(opt.assets_dir, rung1_tables, tbl_err)) {
+                throw std::runtime_error("mjai-serve rung1 tables load failed: " + tbl_err);
+            }
+            if (!opt.priv_ckpt.empty()) {
+                v71_priv_params =
+                    v71::load_v71_checkpoint_new(opt.priv_ckpt, opt.v71_prec, nullptr, nullptr);
+            }
+            rung1_searcher = std::make_unique<v71::V71Rung1SearchRunner>(
+                rung1_tables.view,
+                *v71_params,
+                v71_priv_params.get(),
+                opt.rung1,
+                nullptr
+            );
+            if (v71_params->config().enable_belief_heads) {
+                h_b1.resize(mb_u * 34U * 4U);
+                h_b2a.resize(mb_u * 3U);
+                h_b2b.resize(mb_u * 3U * 34U);
+            }
+        } else if (opt.oorasu.enabled) {
             oorasu_runner = std::make_unique<v71::V71OorasuPmcpaRunner>(opt.oorasu, opt.max_batch);
             h_oorasu.resize(mb_u);
         }
@@ -610,6 +671,9 @@ MjaiServer::MjaiServer(ServeOptions o)
         const std::size_t oo = p.reserve<std::uint32_t>(h_of.size(), 64U);
         const std::size_t ol = p.reserve<std::uint8_t>(h_lg.size(), 64U);
         const std::size_t og = p.reserve<float>(h_lo.size(), 256U);
+        const std::size_t ob1 = !h_b1.empty() ? p.reserve<float>(h_b1.size(), 64U) : 0U;
+        const std::size_t ob2a = !h_b2a.empty() ? p.reserve<float>(h_b2a.size(), 64U) : 0U;
+        const std::size_t ob2b = !h_b2b.empty() ? p.reserve<float>(h_b2b.size(), 64U) : 0U;
         arena.allocate(p.total_bytes(256U));
         d_tf = arena.at<float>(ot);
         d_tb = arena.at<__nv_bfloat16>(ot);
@@ -617,7 +681,105 @@ MjaiServer::MjaiServer(ServeOptions o)
         d_of = arena.at<std::uint32_t>(oo);
         d_lg = arena.at<std::uint8_t>(ol);
         d_lo = arena.at<float>(og);
+        if (!h_b1.empty()) {
+            d_b1 = arena.at<float>(ob1);
+            d_b2a = arena.at<float>(ob2a);
+            d_b2b = arena.at<float>(ob2b);
+        }
     }
+}
+
+void MjaiServer::apply_oorasu_rerank(
+    std::span<const StateReq> stv,
+    const std::uint32_t* of_base,
+    const std::uint8_t* lg_base,
+    float* lo_base
+) {
+    if (!oorasu_runner || !oorasu_runner->enabled()) {
+        return;
+    }
+    const std::size_t n = stv.size();
+    for (std::size_t i = 0U; i < n; ++i) {
+        H3MjaiOorasuMeta raw{};
+        v71::V71OorasuDecisionMeta m{};
+        if (lg_base[i] >= 2U &&
+            h3_mjai_session_oorasu_meta(slot_session(stv[i].slot), stv[i].slot, &raw) == 0) {
+            m.valid = raw.valid;
+            m.is_all_last = raw.is_all_last;
+            m.seat = raw.seat;
+            m.dealer = raw.dealer;
+            m.round_num = raw.round_num;
+            m.kyotaku = raw.kyotaku;
+            m.honba = raw.honba;
+            m.live_wall = raw.live_wall;
+            m.riichi_accepted = raw.riichi_accepted;
+            m.can_ron = raw.can_ron;
+            m.can_tsumo = raw.can_tsumo;
+            m.ron_target_seat = raw.ron_target_seat;
+            for (std::size_t p = 0U; p < 4U; ++p) {
+                m.init_wind4[p] = raw.init_wind4[p];
+                m.scores4[p] = raw.scores4[p];
+            }
+            m.ron_pts = raw.ron_pts;
+            m.ron_pts_ura1 = raw.ron_pts_ura1;
+            m.tsumo_basic_pts = raw.tsumo_basic_pts;
+            m.tsumo_basic_ura1 = raw.tsumo_basic_ura1;
+            m.win_han = raw.win_han;
+            m.win_fu = raw.win_fu;
+            m.win_yakuman = raw.win_yakuman;
+        }
+        h_oorasu[i] = m;
+    }
+    (void)oorasu_runner->apply_host_logits(
+        std::span<const v71::V71OorasuDecisionMeta>(h_oorasu.data(), n),
+        std::span<const std::uint32_t>(of_base, n),
+        std::span<const std::uint8_t>(lg_base, n),
+        std::span<const std::uint8_t>(h_ai.data(), n * max_cand),
+        /*is_action_kind=*/false,
+        max_cand,
+        lo_base,
+        h100_fast ? serve_stream : nullptr
+    );
+}
+
+std::uint8_t MjaiServer::maybe_rung1_override(
+    std::size_t i,
+    std::uint32_t slot,
+    std::uint8_t fallback_aid,
+    const float* lo_base,
+    const std::int8_t* ds_base,
+    const std::uint32_t* of_base,
+    const std::uint8_t* lg_base
+) {
+    if (!rung1_searcher || lg_base[i] < 2U) {
+        return fallback_aid;
+    }
+    H3MjaiPublicState pub{};
+    if (h3_mjai_session_public_state(slot_session(slot), slot, &pub) != 0 || pub.valid == 0U) {
+        return fallback_aid;
+    }
+    const mahcu::State mst = v71::mahcu_state_from_mjai_public(pub, rung1_tables.view);
+    const auto dlc = static_cast<std::size_t>(lg_base[i]);
+    const auto off = static_cast<std::size_t>(of_base[i]);
+    v71::V71PrecomputedRoot pre{};
+    pre.lc = static_cast<int>(dlc);
+    pre.has_beliefs = (d_b1 != nullptr);
+    pre.raw_logits.assign(lo_base + off, lo_base + off + dlc);
+    pre.raw_desc.assign(ds_base + off * kActStride, ds_base + (off + dlc) * kActStride);
+    if (pre.has_beliefs) {
+        std::memcpy(pre.b1.data(), h_b1.data() + i * 34U * 4U, pre.b1.size() * sizeof(float));
+        std::memcpy(pre.b2a.data(), h_b2a.data() + i * 3U, pre.b2a.size() * sizeof(float));
+        std::memcpy(pre.b2b.data(), h_b2b.data() + i * 3U * 34U, pre.b2b.size() * sizeof(float));
+    }
+    const std::uint64_t tseed = opt.seed ^ ((++rung1_turn_seq) * 0x9E3779B97F4A7C15ULL) ^
+        (static_cast<std::uint64_t>(slot) << 32U);
+    const int chosen = rung1_searcher->select_action_precomputed(mst, pre, tseed);
+    for (std::size_t k = 0U; k < dlc; ++k) {
+        if (std::cmp_equal(h_ai[i * max_cand + k], chosen)) {
+            return static_cast<std::uint8_t>(chosen);
+        }
+    }
+    return fallback_aid;
 }
 
 void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, std::string& out) {
@@ -736,13 +898,22 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
         h2d(d_lg, lg_base, n, s);
         if (is_v71) {
             h2d(d_tf, h_t32.data(), n * tok_elems, s);
-            v71_runner->forward(
-                *v71_params,
-                *v71_ws,
-                {d_tf, d_ds, d_of, d_lg, nullptr, bi, ri, ri},
-                {d_lo, nullptr, nullptr, nullptr},
-                s
-            );
+            v71::V71ForwardInputs fin{};
+            fin.tokens_f32 = d_tf;
+            fin.desc_i8 = d_ds;
+            fin.offsets = d_of;
+            fin.legal_count = d_lg;
+            fin.batch = bi;
+            fin.total_cands = ri;
+            fin.cand_cap = ri;
+            fin.expect_backward = false;
+            fin.run_critic = false;
+            v71::V71ForwardOutputs fout{};
+            fout.logits_out = d_lo;
+            fout.b1_logits_out = d_b1;
+            fout.b2a_logits_out = d_b2a;
+            fout.b2b_logits_out = d_b2b;
+            v71_runner->forward(*v71_params, *v71_ws, fin, fout, s);
         } else if (opt.use_fp32) {
             h2d(d_tf, h_t32.data(), n * tok_elems, s);
             runner->forward_ragged_fp32(
@@ -775,54 +946,39 @@ void MjaiServer::react_chunk(std::span<const StateReq> stv, bool first_chunk, st
             );
         }
         cuda_check(cudaMemcpy(lo_base, d_lo, rows * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
-    }
-    if (oorasu_runner && oorasu_runner->enabled()) {
-        for (std::size_t i = 0U; i < n; ++i) {
-            H3MjaiOorasuMeta raw{};
-            v71::V71OorasuDecisionMeta m{};
-            if (lg_base[i] >= 2U &&
-                h3_mjai_session_oorasu_meta(slot_session(stv[i].slot), stv[i].slot, &raw) == 0) {
-                m.valid = raw.valid;
-                m.is_all_last = raw.is_all_last;
-                m.seat = raw.seat;
-                m.dealer = raw.dealer;
-                m.round_num = raw.round_num;
-                m.kyotaku = raw.kyotaku;
-                m.honba = raw.honba;
-                m.live_wall = raw.live_wall;
-                m.riichi_accepted = raw.riichi_accepted;
-                m.can_ron = raw.can_ron;
-                m.can_tsumo = raw.can_tsumo;
-                m.ron_target_seat = raw.ron_target_seat;
-                for (std::size_t p = 0U; p < 4U; ++p) {
-                    m.init_wind4[p] = raw.init_wind4[p];
-                    m.scores4[p] = raw.scores4[p];
-                }
-                m.ron_pts = raw.ron_pts;
-                m.ron_pts_ura1 = raw.ron_pts_ura1;
-                m.tsumo_basic_pts = raw.tsumo_basic_pts;
-                m.tsumo_basic_ura1 = raw.tsumo_basic_ura1;
-                m.win_han = raw.win_han;
-                m.win_fu = raw.win_fu;
-                m.win_yakuman = raw.win_yakuman;
-            }
-            h_oorasu[i] = m;
+        if (d_b1 != nullptr) {
+            cuda_check(
+                cudaMemcpy(h_b1.data(), d_b1, n * 34U * 4U * sizeof(float), cudaMemcpyDeviceToHost),
+                "D2H b1"
+            );
+            cuda_check(
+                cudaMemcpy(h_b2a.data(), d_b2a, n * 3U * sizeof(float), cudaMemcpyDeviceToHost),
+                "D2H b2a"
+            );
+            cuda_check(
+                cudaMemcpy(
+                    h_b2b.data(),
+                    d_b2b,
+                    n * 3U * 34U * sizeof(float),
+                    cudaMemcpyDeviceToHost
+                ),
+                "D2H b2b"
+            );
         }
-        (void)oorasu_runner->apply_host_logits(
-            std::span<const v71::V71OorasuDecisionMeta>(h_oorasu.data(), n),
-            std::span<const std::uint32_t>(of_base, n),
-            std::span<const std::uint8_t>(lg_base, n),
-            std::span<const std::uint8_t>(h_ai.data(), n * max_cand),
-            /*is_action_kind=*/false,
-            max_cand,
-            lo_base,
-            h100_fast ? serve_stream : nullptr
-        );
     }
+    apply_oorasu_rerank(stv, of_base, lg_base, lo_base);
     std::array<char, 256U> buf{};
     for (std::size_t i = 0U; i < n; ++i) {
         const auto pick = pick_action(lo_base + of_base[i], lg_base[i], opt, rng);
-        const std::uint8_t aid = h_ai[i * max_cand + pick];
+        const std::uint8_t aid = maybe_rung1_override(
+            i,
+            stv[i].slot,
+            h_ai[i * max_cand + pick],
+            lo_base,
+            ds_base,
+            of_base,
+            lg_base
+        );
         std::size_t len = 0U;
         if (h3_mjai_session_format_action(
                 slot_session(stv[i].slot),

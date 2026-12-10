@@ -385,6 +385,8 @@ def _run_single_shard(args: argparse.Namespace) -> dict[str, Any]:
             hydra_extra.extend(["--oorasu-lambda", str(args.oorasu_lambda)])
         if getattr(args, "oorasu_grp", ""):
             hydra_extra.extend(["--oorasu-grp", str(args.oorasu_grp)])
+    if getattr(args, "hydra_extra_arg", None):
+        hydra_extra.extend(str(x) for x in args.hydra_extra_arg)
     eng_hydra = Hydra3MjaiLogEngine(
         hydra3_bin=args.hydra_bin,
         ckpt_path=args.hydra_ckpt,
@@ -534,6 +536,12 @@ def main() -> int:
     ap.add_argument("--oorasu-tau", type=float, default=None)
     ap.add_argument("--oorasu-lambda", type=float, default=None)
     ap.add_argument("--oorasu-grp", default="")
+    ap.add_argument(
+        "--hydra-extra-arg",
+        action="append",
+        default=[],
+        help="Extra CLI token forwarded to hydra3 mjai-serve (repeatable, e.g. Rung-1 search flags)",
+    )
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--shard-out", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -628,6 +636,8 @@ def main() -> int:
                             cmd.extend(["--oorasu-lambda", str(args.oorasu_lambda)])
                         if args.oorasu_grp:
                             cmd.extend(["--oorasu-grp", str(args.oorasu_grp)])
+                    for ex in args.hydra_extra_arg:
+                        cmd.append(f"--hydra-extra-arg={ex}")
                     transient_markers = (
                         "CUBLAS_STATUS_INTERNAL_ERROR",
                         "CUDNN_STATUS_INTERNAL_ERROR",

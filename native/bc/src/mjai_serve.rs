@@ -53,6 +53,96 @@ fn tid136(t: u8, c: u8) -> u8 {
     match t { 34 => 16, 35 => 52, 36 => 88, f if is_five_face(f) => f * 4 + 1 + (c % 3), f => f * 4 + (c % 4) }
 }
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct H3MjaiPublicState {
+    pub scores: [i32; 4],
+    pub river_pos: [[u16; 24]; 4],
+    pub riichi_pos: [u16; 4],
+    pub valid: u8,
+    pub seat: u8,
+    pub round_index: u8,
+    pub dealer: u8,
+    pub honba: u8,
+    pub kyotaku: u8,
+    pub live_wall: u8,
+    pub dora_len: u8,
+    pub dora: [i8; 5],
+    pub last_draw: i8,
+    pub last_player: i8,
+    pub target_tile: i8,
+    pub kan_declared: u8,
+    pub is_after_kan: u8,
+    pub is_chankan: u8,
+    pub init_wind: [u8; 4],
+    pub seat_wind: [u8; 4],
+    pub riichi_declared: [u8; 4],
+    pub riichi_accepted: [u8; 4],
+    pub double_riichi: [u8; 4],
+    pub ippatsu: [u8; 4],
+    pub furiten_by_discard: [u8; 4],
+    pub furiten_by_pass: [u8; 4],
+    pub n_kan: [u8; 4],
+    pub hero_hand_with_red: [u8; TILE_WITH_RED],
+    pub river_len: [u8; 4],
+    pub river_tile37: [[u8; 24]; 4],
+    pub river_flags: [[u8; 24]; 4],
+    pub meld_len: [u8; 4],
+    pub meld_kind: [[u8; 4]; 4],
+    pub meld_faces: [[[u8; 4]; 4]; 4],
+    pub meld_red: [[[u8; 4]; 4]; 4],
+    pub meld_called_slot: [[i8; 4]; 4],
+    pub meld_source_abs: [[u8; 4]; 4],
+    pub pon_count: [[u8; TILE_FACES]; 4],
+    pub legal_mask: [u8; ACTION_COUNT],
+}
+
+impl Default for H3MjaiPublicState {
+    fn default() -> Self {
+        Self {
+            scores: [0; 4],
+            river_pos: [[0; 24]; 4],
+            riichi_pos: [0; 4],
+            valid: 0,
+            seat: 0,
+            round_index: 0,
+            dealer: 0,
+            honba: 0,
+            kyotaku: 0,
+            live_wall: 0,
+            dora_len: 0,
+            dora: [-1; 5],
+            last_draw: -1,
+            last_player: -1,
+            target_tile: -1,
+            kan_declared: 0,
+            is_after_kan: 0,
+            is_chankan: 0,
+            init_wind: [0; 4],
+            seat_wind: [0; 4],
+            riichi_declared: [0; 4],
+            riichi_accepted: [0; 4],
+            double_riichi: [0; 4],
+            ippatsu: [0; 4],
+            furiten_by_discard: [0; 4],
+            furiten_by_pass: [0; 4],
+            n_kan: [0; 4],
+            hero_hand_with_red: [0; TILE_WITH_RED],
+            river_len: [0; 4],
+            river_tile37: [[0; 24]; 4],
+            river_flags: [[0; 24]; 4],
+            meld_len: [0; 4],
+            meld_kind: [[0; 4]; 4],
+            meld_faces: [[[0; 4]; 4]; 4],
+            meld_red: [[[0; 4]; 4]; 4],
+            meld_called_slot: [[-1; 4]; 4],
+            meld_source_abs: [[4; 4]; 4],
+            pon_count: [[0; TILE_FACES]; 4],
+            legal_mask: [0; ACTION_COUNT],
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct H3MjaiOorasuMeta {
     pub valid: u8,
@@ -591,6 +681,70 @@ impl LiveGame {
         }
         out
     }
+    pub(crate) fn public_state(&self) -> H3MjaiPublicState {
+        let Some(st) = self.state.as_ref() else {
+            return H3MjaiPublicState::default();
+        };
+        let me = self.player_id;
+        let mut out = H3MjaiPublicState {
+            scores: st.scores,
+            riichi_pos: st.riichi_declared_pos,
+            valid: 1,
+            seat: me as u8,
+            round_index: st.round_index,
+            dealer: st.dealer,
+            honba: st.honba,
+            kyotaku: st.kyotaku,
+            live_wall: st.live_wall,
+            dora_len: st.dora_len.min(5) as u8,
+            dora: st.dora,
+            last_draw: st.last_draw,
+            last_player: st.last_player,
+            target_tile: st.target_tile,
+            kan_declared: u8::from(st.kan_declared),
+            is_after_kan: u8::from(st.is_after_kan),
+            is_chankan: u8::from(self.pending_resp.is_some_and(|pr| pr.is_chankan)),
+            init_wind: st.init_wind,
+            seat_wind: st.seat_wind,
+            n_kan: st.n_kan,
+            hero_hand_with_red: st.hand_with_red[me],
+            pon_count: st.pon_count,
+            ..Default::default()
+        };
+        for p in 0..4usize {
+            out.riichi_declared[p] = u8::from(st.riichi_declared[p]);
+            out.riichi_accepted[p] = u8::from(st.riichi_accepted[p]);
+            out.double_riichi[p] = u8::from(st.double_riichi[p]);
+            out.ippatsu[p] = u8::from(st.ippatsu[p]);
+            out.furiten_by_discard[p] = u8::from(st.furiten_by_discard[p]);
+            out.furiten_by_pass[p] = u8::from(st.furiten_by_pass[p]);
+            let rl = st.river_len[p].min(24);
+            out.river_len[p] = rl as u8;
+            for r in 0..rl {
+                let rv = st.rivers[p][r];
+                out.river_tile37[p][r] = rv.tile37;
+                out.river_flags[p][r] =
+                    u8::from(rv.tsumogiri) | (u8::from(rv.riichi) << 1) | (u8::from(rv.gray) << 2);
+                out.river_pos[p][r] = rv.history_pos;
+            }
+            let ml = st.meld_len[p].min(4);
+            out.meld_len[p] = ml as u8;
+            for s in 0..ml {
+                let m = st.melds[p][s];
+                out.meld_kind[p][s] = m.kind;
+                out.meld_faces[p][s] = m.faces;
+                for k in 0..4usize {
+                    out.meld_red[p][s][k] = u8::from(m.red[k]);
+                }
+                out.meld_called_slot[p][s] = m.called_slot;
+                out.meld_source_abs[p][s] = m.source_abs;
+            }
+        }
+        for (a, &v) in self.last_legal.iter().enumerate() {
+            out.legal_mask[a] = u8::from(v);
+        }
+        out
+    }
     pub(crate) fn action_to_mjai_json(&mut self, action_id: u8) -> Result<String, String> {
         let act = usize::from(action_id);
         let is_v71 = self.v71_table.is_some();
@@ -676,6 +830,9 @@ impl H3MjaiSession {
     }
     pub(crate) fn oorasu_meta(&self, slot: usize) -> Result<H3MjaiOorasuMeta, String> {
         Ok(self.slots.get(slot).and_then(Option::as_ref).ok_or_else(|| format!("slot {slot} uninitialized"))?.oorasu_meta())
+    }
+    pub(crate) fn public_state(&self, slot: usize) -> Result<H3MjaiPublicState, String> {
+        Ok(self.slots.get(slot).and_then(Option::as_ref).ok_or_else(|| format!("slot {slot} uninitialized"))?.public_state())
     }
 }
 
