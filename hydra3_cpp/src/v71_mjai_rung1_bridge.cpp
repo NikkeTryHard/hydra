@@ -183,6 +183,8 @@ bool parse_mjai_rung1_flag(
         cfg.risk_beta = parse_flt(need_val(args, idx, a), a);
     } else if (a == "--search-sepot-styles") {
         cfg.enable_sepot_styles = true;
+    } else if (a == "--search-crn-opp-groups") {
+        cfg.crn_opp_groups = true;
     } else if (a == "--search-sepot-bias") {
         cfg.sepot_bias = parse_flt(need_val(args, idx, a), a);
     } else if (a == "--search-s1-multi-opp") {

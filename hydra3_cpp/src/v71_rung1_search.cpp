@@ -1018,6 +1018,60 @@ struct V71Rung1SearchRunner::Impl {
         worlds_batch.inject_belief_worlds_async(iv, stream);
     }
 
+    void sample_crn_grouped_worlds(
+        const mahcu::State& root,
+        int hero,
+        const RootEvalOut& re,
+        std::uint64_t turn_seed,
+        int cur_k,
+        int n_groups
+    ) {
+        const int eff_k = std::clamp(cur_k, 1, max_k);
+        const int g_n = std::clamp(n_groups, 1, eff_k);
+        const int base_k = std::max(1, eff_k / g_n);
+        V71BeliefSampleResult base{};
+        sample_v71_belief_worlds_host(
+            root,
+            hero,
+            re.has_beliefs ? re.b1.data() : nullptr,
+            re.has_beliefs ? re.b2a.data() : nullptr,
+            re.has_beliefs ? re.b2b.data() : nullptr,
+            base_k,
+            turn_seed,
+            base
+        );
+        const auto ek = static_cast<std::size_t>(eff_k);
+        sampled.num_worlds = eff_k;
+        sampled.opp_hands_3x34.resize(ek * 3U * mahcu::kTileTypes);
+        sampled.opp_aka_3x3.resize(ek * 3U * 3U);
+        sampled.wall_bag_34.resize(ek * mahcu::kTileTypes);
+        sampled.wall_aka_3.resize(ek * 3U);
+        sampled.world_seeds.resize(ek);
+        sampled.tenpai_worlds = base.tenpai_worlds;
+        for (int k = 0; k < eff_k; ++k) {
+            const auto ku = static_cast<std::size_t>(k);
+            const auto bu = static_cast<std::size_t>(k % base_k);
+            std::copy_n(
+                base.opp_hands_3x34.data() + bu * 3U * mahcu::kTileTypes,
+                3U * mahcu::kTileTypes,
+                sampled.opp_hands_3x34.data() + ku * 3U * mahcu::kTileTypes
+            );
+            std::copy_n(
+                base.opp_aka_3x3.data() + bu * 3U * 3U,
+                3U * 3U,
+                sampled.opp_aka_3x3.data() + ku * 3U * 3U
+            );
+            std::copy_n(
+                base.wall_bag_34.data() + bu * mahcu::kTileTypes,
+                mahcu::kTileTypes,
+                sampled.wall_bag_34.data() + ku * mahcu::kTileTypes
+            );
+            std::copy_n(base.wall_aka_3.data() + bu * 3U, 3U, sampled.wall_aka_3.data() + ku * 3U);
+            sampled.world_seeds[ku] = base.world_seeds[bu];
+        }
+        upload_and_inject_sampled_worlds(root, hero, eff_k);
+    }
+
     mahcu::DealInTable34 sample_inject_and_dealin(
         const mahcu::State& root,
         int hero,
@@ -2238,9 +2292,17 @@ struct V71Rung1SearchRunner::Impl {
         const auto k_sz = static_cast<std::size_t>(cur_k);
         std::vector<float> log_prior = log_softmax_vec(raw_logits);
         const float ma = std::clamp(magnet_alpha, 0.0F, 1.0F);
-        if (ma > 0.0F && magnet_logp.size() == log_prior.size()) {
-            for (std::size_t i = 0U; i < log_prior.size(); ++i) {
-                log_prior[i] = (1.0F - ma) * log_prior[i] + ma * magnet_logp[i];
+        if (ma > 0.0F) {
+            if (magnet_logp.size() == log_prior.size()) {
+                for (std::size_t i = 0U; i < log_prior.size(); ++i) {
+                    log_prior[i] = (1.0F - ma) * log_prior[i] + ma * magnet_logp[i];
+                }
+            } else {
+                const float log_u =
+                    -std::log(static_cast<float>(std::max<std::size_t>(1U, log_prior.size())));
+                for (float& lp : log_prior) {
+                    lp = (1.0F - ma) * lp + ma * log_u;
+                }
             }
         }
         const float tau = std::max(tau_search, 1.0e-3F);
@@ -2391,6 +2453,7 @@ struct V71Rung1SearchRunner::Impl {
         const std::vector<float>& world_weights,
         int n_opp_groups,
         int group_stride,
+        int se_group_scale,
         const V71Rung1SearchConfig& cfg,
         V71Rung1SearchStats& stats
     ) {
@@ -2417,7 +2480,9 @@ struct V71Rung1SearchRunner::Impl {
         }
         if (best_a != 0) {
             const auto ub = static_cast<std::size_t>(best_a);
-            const float req = std::max(cfg.sparta_margin_pt, cfg.sparta_z * ps.dq_se[ub]);
+            const float se_eff =
+                ps.dq_se[ub] * std::sqrt(static_cast<float>(std::max(1, se_group_scale)));
+            const float req = std::max(cfg.sparta_margin_pt, cfg.sparta_z * se_eff);
             if (ps.dq_mean[ub] > req) {
                 ++stats.sparta_overrides;
                 return top_cands[ub];
@@ -2457,7 +2522,15 @@ struct V71Rung1SearchRunner::Impl {
             const std::uint64_t r_seed =
                 base_seed ^ (static_cast<std::uint64_t>(r) * 0xBF58476D1CE4E5B9ULL);
             if (r > 0) {
-                static_cast<void>(sample_inject_and_dealin(root, hero, re, r_seed, max_k, stats));
+                if (cfg.crn_opp_groups && n_opp_groups > 1) {
+                    sample_crn_grouped_worlds(root, hero, re, r_seed, max_k, n_opp_groups);
+                } else {
+                    static_cast<void>(
+                        sample_inject_and_dealin(root, hero, re, r_seed, max_k, stats)
+                    );
+                }
+            } else if (!r0_ponder_preloaded && cfg.crn_opp_groups && n_opp_groups > 1) {
+                sample_crn_grouped_worlds(root, hero, re, r_seed, max_k, n_opp_groups);
             }
             std::vector<float> sw(k_sz, 1.0F / static_cast<float>(max_k));
             if (r == 0 && r0_ponder_preloaded) {
@@ -2516,6 +2589,7 @@ struct V71Rung1SearchRunner::Impl {
                 round_w[0],
                 n_opp_groups,
                 max_k,
+                (cfg.crn_opp_groups && n_opp_groups > 1) ? n_opp_groups : 1,
                 cfg,
                 stats
             );
@@ -2537,6 +2611,7 @@ struct V71Rung1SearchRunner::Impl {
                 }
             }
         }
+        const int eff_se_groups = (cfg.crn_opp_groups && n_opp_groups > 1) ? n_opp_groups : 1;
         const int picked = select_god_equation_sparta(
             re.raw_logits,
             magnet_logp,
@@ -2546,6 +2621,7 @@ struct V71Rung1SearchRunner::Impl {
             pooled_w,
             n_opp_groups,
             max_k,
+            eff_se_groups,
             cfg,
             stats
         );
@@ -2696,6 +2772,7 @@ struct V71Rung1SearchRunner::Impl {
             sir_w,
             1,
             max_k,
+            1,
             cfg,
             stats
         );

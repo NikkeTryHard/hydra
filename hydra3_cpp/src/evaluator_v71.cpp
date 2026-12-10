@@ -1256,6 +1256,8 @@ bool try_parse_rung1_eval_flag(
         r1.risk_beta = pf(a);
     } else if (a == "--search-sepot-styles") {
         r1.enable_sepot_styles = true;
+    } else if (a == "--search-crn-opp-groups") {
+        r1.crn_opp_groups = true;
     } else if (a == "--search-sepot-bias") {
         r1.sepot_bias = pf(a);
     } else if (a == "--search-s1-multi-opp") {

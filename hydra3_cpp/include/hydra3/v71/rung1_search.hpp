@@ -55,6 +55,7 @@ struct V71Rung1SearchConfig {
     float sepot_bias = 1.25F;  // SePoT logit transform strength (aggro/menzen-dama/push archetypes)
     float budget_ms = 0.0F;  // >0 enforces anytime per-turn wall budget (e.g. 4500ms for 5s clock)
     bool enable_sepot_styles = false;  // Zero-VRAM SePoT 4-archetype opponent transforms (1 fwd)
+    bool crn_opp_groups = false;  // Pair identical worlds across all OLSS/SePoT opponent groups
     bool stage1_multi_opp =
         false;  // Enable multi-style OLSS/SePoT opponents during Stage-1 halving
     bool obscuro_purify =
