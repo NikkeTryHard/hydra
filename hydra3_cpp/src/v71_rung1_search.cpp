@@ -1474,7 +1474,7 @@ struct V71Rung1SearchRunner::Impl {
 
         for (int step = 0; step < cfg.mcmc_steps; ++step) {
             const std::uint64_t sseed =
-                seed ^ (static_cast<std::uint64_t>(step + 1) * 0x94D049BB133111EBULL);
+                seed ^ (static_cast<std::uint64_t>(step + 1) * std::uint64_t{0x94D049BB133111EB});
             const bool do_ringswap = ((step & 1) == 1) && !tedashi_rels.empty();
             std::ranges::fill(log_pr, 0.0F);
             if (!do_ringswap) {
@@ -1505,7 +1505,7 @@ struct V71Rung1SearchRunner::Impl {
                         tgt_rel,
                         non_rii_mask,
                         re.has_beliefs ? re.b1.data() : nullptr,
-                        sseed ^ (static_cast<std::uint64_t>(k) * 0xBF58476D1CE4E5B9ULL),
+                        sseed ^ (static_cast<std::uint64_t>(k) * std::uint64_t{0xBF58476D1CE4E5B9}),
                         prop.opp_hands_3x34.data() + ku * 3U * mahcu::kTileTypes,
                         prop.opp_aka_3x3.data() + ku * 3U * 3U,
                         prop.wall_bag_34.data() + ku * mahcu::kTileTypes,
@@ -1707,8 +1707,9 @@ struct V71Rung1SearchRunner::Impl {
     }
 
     static double crn_unit_uniform(std::uint64_t seed, int world_k, int ply, int seat) noexcept {
-        std::uint64_t x = seed ^ (static_cast<std::uint64_t>(world_k) * 0x9E3779B97F4A7C15ULL) ^
-            (static_cast<std::uint64_t>(ply * 4 + seat) * 0xBF58476D1CE4E5B9ULL);
+        std::uint64_t x = seed ^
+            (static_cast<std::uint64_t>(world_k) * std::uint64_t{0x9E3779B97F4A7C15}) ^
+            (static_cast<std::uint64_t>(ply * 4 + seat) * std::uint64_t{0xBF58476D1CE4E5B9});
         x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
         x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
         x ^= (x >> 31U);
@@ -2846,7 +2847,7 @@ struct V71Rung1SearchRunner::Impl {
 
         for (int r = 0; r < max_rounds; ++r) {
             const std::uint64_t r_seed =
-                base_seed ^ (static_cast<std::uint64_t>(r) * 0xBF58476D1CE4E5B9ULL);
+                base_seed ^ (static_cast<std::uint64_t>(r) * std::uint64_t{0xBF58476D1CE4E5B9});
             if (r > 0) {
                 if (cfg.crn_opp_groups && n_opp_groups > 1) {
                     sample_crn_grouped_worlds(root, hero, re, r_seed, max_k, n_opp_groups);
