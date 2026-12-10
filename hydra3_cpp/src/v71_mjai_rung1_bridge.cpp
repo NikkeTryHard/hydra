@@ -181,6 +181,12 @@ bool parse_mjai_rung1_flag(
         cfg.magnet_alpha = parse_flt(need_val(args, idx, a), a);
     } else if (a == "--search-risk-beta") {
         cfg.risk_beta = parse_flt(need_val(args, idx, a), a);
+    } else if (a == "--search-sepot-styles") {
+        cfg.enable_sepot_styles = true;
+    } else if (a == "--search-sepot-bias") {
+        cfg.sepot_bias = parse_flt(need_val(args, idx, a), a);
+    } else if (a == "--search-s1-multi-opp") {
+        cfg.stage1_multi_opp = true;
     } else if (a == "--search-obscuro-purify") {
         cfg.obscuro_purify = true;
     } else if (a == "--search-opp-ckpts") {

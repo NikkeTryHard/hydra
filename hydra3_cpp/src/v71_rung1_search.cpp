@@ -1633,28 +1633,84 @@ struct V71Rung1SearchRunner::Impl {
         return static_cast<double>(x >> 11U) * (1.0 / 9007199254740992.0);
     }
 
-    void pick_actions_for_bucket(
-        const std::vector<int>& slots,
-        int total_b,
-        int eff_k,
-        int ply,
-        std::uint64_t turn_seed,
-        float opp_temp
-    ) {
+    struct RolloutPickCtx {
+        int total_b = 0;
+        int eff_k = 0;
+        int hero = 0;
+        int ply = 0;
+        std::uint64_t turn_seed = 0ULL;
+        float opp_temp = 0.0F;
+        int sepot_groups = 0;
+        float sepot_bias = 1.25F;
+    };
+
+    [[nodiscard]] static float sepot_logit_delta(
+        std::uint8_t kind,
+        int act_id,
+        int style,
+        float b
+    ) noexcept {
+        if (style <= 0 || b <= 0.0F || kind == kDescKindRon || kind == kDescKindTsumo) {
+            return 0.0F;
+        }
+        const bool is_call = (kind >= kDescKindCallFirst && kind <= kDescKindCallLast);
+        const bool is_riichi = (kind == kDescKindRiichi);
+        if (style == 1) {  // Speed / Aggressive Caller
+            if (is_call) {
+                return b;
+            }
+            if (act_id == mahcu::kActionPass) {
+                return -0.5F * b;
+            }
+        } else if (style == 2) {  // Menzen / Stealth Dama Ambush
+            if (is_call) {
+                return -1.2F * b;
+            }
+            if (is_riichi) {
+                return -b;
+            }
+        } else if (style == 3) {  // Hyper-Push / Relentless Riichi
+            if (is_riichi) {
+                return b;
+            }
+            if (is_call) {
+                return 0.4F * b;
+            }
+        }
+        return 0.0F;
+    }
+
+    void pick_actions_for_bucket(const std::vector<int>& slots, const RolloutPickCtx& ctx) {
         const auto nr = static_cast<int>(slots.size());
-        const bool stoch = (opp_temp > 1.0e-4F);
+        const bool stoch = (ctx.opp_temp > 1.0e-4F);
         for (int r = 0; r < nr; ++r) {
             const auto ru = static_cast<std::size_t>(r);
             const int sl = slots[ru];
             const auto off = static_cast<std::size_t>(h_roll_off[ru]);
             const int dlc = static_cast<int>(h_roll_lc[ru]);
-            if (sl < 0 || sl >= total_b || dlc <= 0) {
+            if (sl < 0 || sl >= ctx.total_b || dlc <= 0) {
                 continue;
             }
+            const int wk = (ctx.eff_k > 0) ? (sl % ctx.eff_k) : sl;
+            const int seat =
+                static_cast<int>(h_lane_meta[static_cast<std::size_t>(sl)].current_player) & 3;
+            const int style = (ctx.sepot_groups > 1 && seat != ctx.hero && ctx.eff_k > 0)
+                ? (std::clamp((wk * ctx.sepot_groups) / ctx.eff_k, 0, ctx.sepot_groups - 1) & 3)
+                : 0;
+            auto eff_logit = [&](int k) noexcept -> float {
+                const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                if (!std::isfinite(z) || style == 0) {
+                    return z;
+                }
+                const auto cr = (off + static_cast<std::size_t>(k)) * kActionWidth;
+                const int act_id = static_cast<int>(static_cast<std::uint8_t>(h_roll_desc[cr]));
+                const auto kind = static_cast<std::uint8_t>(h_roll_desc[cr + 1U]);
+                return z + sepot_logit_delta(kind, act_id, style, ctx.sepot_bias);
+            };
             int bk = 0;
             float bv = -std::numeric_limits<float>::infinity();
             for (int k = 0; k < dlc; ++k) {
-                const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                const float z = eff_logit(k);
                 if (std::isfinite(z) && z > bv) {
                     bv = z;
                     bk = k;
@@ -1662,22 +1718,18 @@ struct V71Rung1SearchRunner::Impl {
             }
             if (stoch && dlc > 1 && std::isfinite(bv)) {
                 double sum = 0.0;
-                const double inv_t = 1.0 / static_cast<double>(opp_temp);
+                const double inv_t = 1.0 / static_cast<double>(ctx.opp_temp);
                 for (int k = 0; k < dlc; ++k) {
-                    const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                    const float z = eff_logit(k);
                     if (std::isfinite(z)) {
                         sum += std::exp(static_cast<double>(z - bv) * inv_t);
                     }
                 }
                 if (sum > 0.0) {
-                    const int wk = (eff_k > 0) ? (sl % eff_k) : sl;
-                    const int seat =
-                        static_cast<int>(h_lane_meta[static_cast<std::size_t>(sl)].current_player) &
-                        3;
-                    const double u = crn_unit_uniform(turn_seed, wk, ply, seat) * sum;
+                    const double u = crn_unit_uniform(ctx.turn_seed, wk, ctx.ply, seat) * sum;
                     double acc = 0.0;
                     for (int k = 0; k < dlc; ++k) {
-                        const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                        const float z = eff_logit(k);
                         if (!std::isfinite(z)) {
                             continue;
                         }
@@ -1701,11 +1753,7 @@ struct V71Rung1SearchRunner::Impl {
         const std::vector<int>& slots,
         bool already_gathered,
         std::uint32_t gathered_na,
-        int total_b,
-        int eff_k,
-        int ply,
-        std::uint64_t turn_seed,
-        float opp_temp
+        const RolloutPickCtx& ctx
     ) {
         if (rows.empty()) {
             return;
@@ -1737,7 +1785,12 @@ struct V71Rung1SearchRunner::Impl {
             stream
         );
         cuda_check(cudaStreamSynchronize(stream), "r1 roll step sync");
-        pick_actions_for_bucket(slots, total_b, eff_k, ply, turn_seed, opp_temp);
+        pick_actions_for_bucket(slots, ctx);
+    }
+
+    [[nodiscard]] int effective_opp_groups(const V71Rung1SearchConfig& cfg) const noexcept {
+        const int n_models = 1 + static_cast<int>(opp_models.size());
+        return cfg.enable_sepot_styles ? std::max(4, n_models) : n_models;
     }
 
     void step_rollout_actor_rows(
@@ -1751,9 +1804,20 @@ struct V71Rung1SearchRunner::Impl {
         int ply,
         std::uint64_t turn_seed,
         bool use_multi_opp,
-        float opp_temp
+        const V71Rung1SearchConfig& cfg
     ) {
         std::fill_n(h_roll_actions.begin(), total_b, static_cast<mahcu::i32>(mahcu::kActionPass));
+        const int n_groups = use_multi_opp ? effective_opp_groups(cfg) : 1;
+        RolloutPickCtx ctx{};
+        ctx.total_b = total_b;
+        ctx.eff_k = eff_k;
+        ctx.hero = hero;
+        ctx.ply = ply;
+        ctx.turn_seed = turn_seed;
+        ctx.opp_temp = cfg.rollout_opp_temp;
+        ctx.sepot_groups = (use_multi_opp && cfg.enable_sepot_styles) ? n_groups : 0;
+        ctx.sepot_bias = cfg.sepot_bias;
+
         if (!use_multi_opp || opp_models.empty()) {
             forward_bucket_and_pick(
                 *actor,
@@ -1761,45 +1825,38 @@ struct V71Rung1SearchRunner::Impl {
                 actor_slots,
                 actor_rows_gathered,
                 na_act,
-                total_b,
-                eff_k,
-                ply,
-                turn_seed,
-                opp_temp
+                ctx
             );
         } else {
-            const int n_groups = 1 + static_cast<int>(opp_models.size());
-            std::vector<std::vector<std::uint32_t>> g_rows(static_cast<std::size_t>(n_groups));
-            std::vector<std::vector<int>> g_slots(static_cast<std::size_t>(n_groups));
+            const int n_models = 1 + static_cast<int>(opp_models.size());
+            std::vector<std::vector<std::uint32_t>> m_rows(static_cast<std::size_t>(n_models));
+            std::vector<std::vector<int>> m_slots(static_cast<std::size_t>(n_models));
             for (std::size_t i = 0U; i < actor_rows.size(); ++i) {
                 const int sl = actor_slots[i];
                 const int seat =
                     static_cast<int>(h_lane_meta[static_cast<std::size_t>(sl)].current_player) & 3;
-                int g = 0;
+                int midx = 0;
                 if (seat != hero && eff_k > 0) {
                     const int wk = sl % eff_k;
-                    g = std::clamp((wk * n_groups) / eff_k, 0, n_groups - 1);
+                    const int g = std::clamp((wk * n_groups) / eff_k, 0, n_groups - 1);
+                    midx = g % n_models;
                 }
-                g_rows[static_cast<std::size_t>(g)].push_back(actor_rows[i]);
-                g_slots[static_cast<std::size_t>(g)].push_back(sl);
+                m_rows[static_cast<std::size_t>(midx)].push_back(actor_rows[i]);
+                m_slots[static_cast<std::size_t>(midx)].push_back(sl);
             }
-            for (int g = 0; g < n_groups; ++g) {
-                const auto ug = static_cast<std::size_t>(g);
-                if (g_rows[ug].empty()) {
+            for (int mi = 0; mi < n_models; ++mi) {
+                const auto umi = static_cast<std::size_t>(mi);
+                if (m_rows[umi].empty()) {
                     continue;
                 }
-                const V71PolicyParams& mdl = (g == 0) ? *actor : *opp_models[ug - 1U];
+                const V71PolicyParams& mdl = (mi == 0) ? *actor : *opp_models[umi - 1U];
                 forward_bucket_and_pick(
                     mdl,
-                    g_rows[ug],
-                    g_slots[ug],
+                    m_rows[umi],
+                    m_slots[umi],
                     /*already_gathered=*/false,
                     0U,
-                    total_b,
-                    eff_k,
-                    ply,
-                    turn_seed,
-                    opp_temp
+                    ctx
                 );
             }
         }
@@ -2123,7 +2180,7 @@ struct V71Rung1SearchRunner::Impl {
                 ply,
                 turn_seed,
                 use_multi_opp,
-                cfg.rollout_opp_temp
+                cfg
             );
         }
 
@@ -2260,6 +2317,8 @@ struct V71Rung1SearchRunner::Impl {
         const V71Rung1SearchConfig& cfg,
         V71Rung1SearchStats& stats
     ) {
+        const bool s1_multi = cfg.stage1_multi_opp && (effective_opp_groups(cfg) > 1);
+        const int s1_groups = s1_multi ? effective_opp_groups(cfg) : 1;
         const std::vector<float> s1_w = compute_sir_riichi_weights(root, hero, init_k, cfg, stats);
         const std::vector<float> s1_util = run_1orbit_priv_rollout(
             root,
@@ -2271,7 +2330,7 @@ struct V71Rung1SearchRunner::Impl {
             turn_seed,
             /*hero_turns_override=*/0,
             /*max_plies_override=*/0,
-            /*use_multi_opp=*/false,
+            s1_multi,
             cfg
         );
         const auto s1_ps = compute_paired_stats(
@@ -2282,9 +2341,9 @@ struct V71Rung1SearchRunner::Impl {
             s1_util,
             init_k,
             s1_w,
-            /*n_opp_groups=*/1,
+            s1_groups,
             init_k,
-            /*risk_beta=*/0.0F,
+            s1_multi ? cfg.risk_beta : 0.0F,
             cfg.tau_search
         );
         const float tau = std::max(cfg.tau_search, 1.0e-3F);
@@ -2376,7 +2435,7 @@ struct V71Rung1SearchRunner::Impl {
         const auto k_sz = static_cast<std::size_t>(max_k);
         const auto lc_sz = static_cast<std::size_t>(re.lc);
         const int max_rounds = want_vrpo ? 1 : std::max(1, cfg.anytime_rounds);
-        const int n_opp_groups = 1 + static_cast<int>(opp_models.size());
+        const int n_opp_groups = effective_opp_groups(cfg);
 
         std::vector<std::vector<float>> round_utils;
         std::vector<std::vector<float>> round_w;
@@ -2405,7 +2464,7 @@ struct V71Rung1SearchRunner::Impl {
                 r_seed,
                 cfg.stage2_hero_turns,
                 cfg.stage2_max_plies,
-                /*use_multi_opp=*/!opp_models.empty(),
+                /*use_multi_opp=*/n_opp_groups > 1,
                 cfg
             );
             if (want_vrpo) {

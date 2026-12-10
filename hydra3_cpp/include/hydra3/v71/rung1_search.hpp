@@ -52,7 +52,11 @@ struct V71Rung1SearchConfig {
     float rollout_opp_temp = 0.0F;  // >0 enables CRN-paired stochastic opponent rollouts (0=argmax)
     float magnet_alpha = 0.0F;  // Ataraxos Dual-KL weight on magnet_ckpt log-prior
     float risk_beta = 0.0F;  // LuckyJ OLSS risk-averse penalty on worst opponent-group shortfall
+    float sepot_bias = 1.25F;  // SePoT logit transform strength (aggro/menzen-dama/push archetypes)
     float budget_ms = 0.0F;  // >0 enforces anytime per-turn wall budget (e.g. 4500ms for 5s clock)
+    bool enable_sepot_styles = false;  // Zero-VRAM SePoT 4-archetype opponent transforms (1 fwd)
+    bool stage1_multi_opp =
+        false;  // Enable multi-style OLSS/SePoT opponents during Stage-1 halving
     bool obscuro_purify =
         false;  // require challenger stability across both halves of anytime rounds
     bool enable_sir_riichi = false;  // Bayesian P_actor(Riichi+tile | w_k) belief reweighting
