@@ -1798,14 +1798,22 @@ struct V71Rung1SearchRunner::Impl {
         return 0.0F;
     }
 
-    void pick_actions_for_bucket(const std::vector<int>& slots, const RolloutPickCtx& ctx) {
+    void pick_actions_for_bucket(
+        const std::vector<int>& slots,
+        const std::vector<int>& src_rs,
+        const RolloutPickCtx& ctx
+    ) {
         const auto nr = static_cast<int>(slots.size());
         const bool stoch = (ctx.opp_temp > 1.0e-4F);
+        std::size_t logit_off = 0U;
         for (int r = 0; r < nr; ++r) {
             const auto ru = static_cast<std::size_t>(r);
             const int sl = slots[ru];
-            const auto off = static_cast<std::size_t>(h_roll_off[ru]);
-            const int dlc = static_cast<int>(h_roll_lc[ru]);
+            const auto sru = static_cast<std::size_t>(src_rs[ru]);
+            const auto desc_off = static_cast<std::size_t>(h_roll_off[sru]);
+            const int dlc = static_cast<int>(h_roll_lc[sru]);
+            const std::size_t cur_lo = logit_off;
+            logit_off += static_cast<std::size_t>(std::max(0, dlc));
             if (sl < 0 || sl >= ctx.total_b || dlc <= 0) {
                 continue;
             }
@@ -1817,11 +1825,11 @@ struct V71Rung1SearchRunner::Impl {
                 : 0;
             const int h_plan = (seat == ctx.hero) ? ctx.hero_sepot_plan : 0;
             auto eff_logit = [&](int k) noexcept -> float {
-                const float z = h_roll_logits[off + static_cast<std::size_t>(k)];
+                const float z = h_roll_logits[cur_lo + static_cast<std::size_t>(k)];
                 if (!std::isfinite(z) || (style == 0 && h_plan == 0)) {
                     return z;
                 }
-                const auto cr = (off + static_cast<std::size_t>(k)) * kActionWidth;
+                const auto cr = (desc_off + static_cast<std::size_t>(k)) * kActionWidth;
                 const int act_id = static_cast<int>(static_cast<std::uint8_t>(h_roll_desc[cr]));
                 const auto kind = static_cast<std::uint8_t>(h_roll_desc[cr + 1U]);
                 return z +
@@ -1862,7 +1870,7 @@ struct V71Rung1SearchRunner::Impl {
                     }
                 }
             }
-            const auto cr = (off + static_cast<std::size_t>(bk)) * kActionWidth;
+            const auto cr = (desc_off + static_cast<std::size_t>(bk)) * kActionWidth;
             h_roll_actions[static_cast<std::size_t>(sl)] =
                 static_cast<mahcu::i32>(static_cast<std::uint8_t>(h_roll_desc[cr]));
         }
@@ -1872,6 +1880,7 @@ struct V71Rung1SearchRunner::Impl {
         const V71PolicyParams& model,
         const std::vector<std::uint32_t>& rows,
         const std::vector<int>& slots,
+        const std::vector<int>& src_rs,
         bool already_gathered,
         std::uint32_t gathered_na,
         const RolloutPickCtx& ctx
@@ -1879,7 +1888,36 @@ struct V71Rung1SearchRunner::Impl {
         if (rows.empty()) {
             return;
         }
-        const std::uint32_t na = already_gathered ? gathered_na : gather_roll_rows_sync(rows);
+        std::uint32_t na = gathered_na;
+        if (!already_gathered) {
+            // Host already has exact per-row legal counts & descriptors from active_rows gather;
+            // compute exact prefix-sum total_cands on host and launch gather+forward back-to-back
+            // with ZERO intermediate cudaStreamSynchronize and ZERO redundant D2H desc copies!
+            na = 0U;
+            for (int sr : src_rs) {
+                na += static_cast<std::uint32_t>(h_roll_lc[static_cast<std::size_t>(sr)]);
+            }
+            if (na == 0U) {
+                return;
+            }
+            na = std::min<std::uint32_t>(na, static_cast<std::uint32_t>(roll_act_cap));
+            cp_async(
+                d_seq_idx,
+                rows.data(),
+                rows.size() * sizeof(std::uint32_t),
+                cudaMemcpyHostToDevice,
+                stream
+            );
+            cuda_check(
+                cudaMemsetAsync(roll_gv.dst_total_cands, 0, 2U * sizeof(std::uint32_t), stream),
+                "r1 bucket gather zero"
+            );
+            kernels::launch_v71_bc_gather_minibatch(
+                {static_cast<int>(rows.size()), static_cast<int>(kTokFloats), roll_act_cap},
+                roll_gv,
+                stream
+            );
+        }
         if (na == 0U) {
             return;
         }
@@ -1906,7 +1944,7 @@ struct V71Rung1SearchRunner::Impl {
             stream
         );
         cuda_check(cudaStreamSynchronize(stream), "r1 roll step sync");
-        pick_actions_for_bucket(slots, ctx);
+        pick_actions_for_bucket(slots, src_rs, ctx);
     }
 
     [[nodiscard]] int effective_opp_groups(const V71Rung1SearchConfig& cfg) const noexcept {
@@ -1924,6 +1962,7 @@ struct V71Rung1SearchRunner::Impl {
     void step_rollout_actor_rows(
         const std::vector<std::uint32_t>& actor_rows,
         const std::vector<int>& actor_slots,
+        const std::vector<int>& actor_src_rs,
         bool actor_rows_gathered,
         std::uint32_t na_act,
         int total_b,
@@ -1956,6 +1995,7 @@ struct V71Rung1SearchRunner::Impl {
                 *actor,
                 actor_rows,
                 actor_slots,
+                actor_src_rs,
                 actor_rows_gathered,
                 na_act,
                 ctx
@@ -1968,6 +2008,7 @@ struct V71Rung1SearchRunner::Impl {
             const int hero_bucket = hero_uses_ckpt ? n_opp_m : 0;
             std::vector<std::vector<std::uint32_t>> m_rows(static_cast<std::size_t>(n_buckets));
             std::vector<std::vector<int>> m_slots(static_cast<std::size_t>(n_buckets));
+            std::vector<std::vector<int>> m_src_rs(static_cast<std::size_t>(n_buckets));
             for (std::size_t i = 0U; i < actor_rows.size(); ++i) {
                 const int sl = actor_slots[i];
                 const int seat =
@@ -1982,8 +2023,10 @@ struct V71Rung1SearchRunner::Impl {
                         midx = 0;
                     }
                 }
-                m_rows[static_cast<std::size_t>(midx)].push_back(actor_rows[i]);
-                m_slots[static_cast<std::size_t>(midx)].push_back(sl);
+                const auto umi = static_cast<std::size_t>(midx);
+                m_rows[umi].push_back(actor_rows[i]);
+                m_slots[umi].push_back(sl);
+                m_src_rs[umi].push_back(actor_src_rs[i]);
             }
             for (int mi = 0; mi < n_buckets; ++mi) {
                 const auto umi = static_cast<std::size_t>(mi);
@@ -1997,6 +2040,7 @@ struct V71Rung1SearchRunner::Impl {
                     mdl,
                     m_rows[umi],
                     m_slots[umi],
+                    m_src_rs[umi],
                     /*already_gathered=*/false,
                     0U,
                     ctx
@@ -2204,11 +2248,13 @@ struct V71Rung1SearchRunner::Impl {
         std::vector<int> active_slots;
         std::vector<std::uint32_t> actor_rows;
         std::vector<int> actor_slots;
+        std::vector<int> actor_src_rs;
         std::vector<std::pair<int, int>> ready_r_sl;
         active_rows.reserve(static_cast<std::size_t>(total_b));
         active_slots.reserve(static_cast<std::size_t>(total_b));
         actor_rows.reserve(static_cast<std::size_t>(total_b));
         actor_slots.reserve(static_cast<std::size_t>(total_b));
+        actor_src_rs.reserve(static_cast<std::size_t>(total_b));
         ready_r_sl.reserve(static_cast<std::size_t>(total_b));
         int unscored = total_b;
 
@@ -2276,6 +2322,7 @@ struct V71Rung1SearchRunner::Impl {
             ready_r_sl.clear();
             actor_rows.clear();
             actor_slots.clear();
+            actor_src_rs.clear();
             const auto nr = static_cast<int>(active_rows.size());
             for (int r = 0; r < nr; ++r) {
                 const auto ru = static_cast<std::size_t>(r);
@@ -2307,6 +2354,7 @@ struct V71Rung1SearchRunner::Impl {
                 }
                 actor_rows.push_back(active_rows[ru]);
                 actor_slots.push_back(sl);
+                actor_src_rs.push_back(r);
             }
 
             stage_ready_priv_leaves(ready_r_sl, priv_lanes);
@@ -2317,6 +2365,7 @@ struct V71Rung1SearchRunner::Impl {
             step_rollout_actor_rows(
                 actor_rows,
                 actor_slots,
+                actor_src_rs,
                 actor_rows.size() == active_rows.size(),
                 na_act,
                 total_b,

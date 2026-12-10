@@ -643,7 +643,8 @@ MjaiServer::MjaiServer(ServeOptions o)
                 v71_params->config(),
                 opt.max_batch,
                 opt.max_batch * v71::kNumActionsV71,
-                opt.v71_prec
+                opt.v71_prec,
+                /*prefer_bf16_vbank_inference_in=*/(opt.v71_prec == v71::PrecisionMode::Bf16Sr)
             );
         }
     } else {
