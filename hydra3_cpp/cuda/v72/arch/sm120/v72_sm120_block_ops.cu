@@ -83,18 +83,65 @@ __device__ __forceinline__ float dot_u4(uint4 a, uint4 b) noexcept {
     );
 }
 
+__device__ __forceinline__ U32 rms_scale_pair(U32 xu, U32 gu, float rstd) noexcept {
+    const float2 fx = u32_to_f2(xu);
+    const float2 fg = u32_to_f2(gu);
+    return f2_to_u32(fx.x * rstd * fg.x, fx.y * rstd * fg.y);
+}
+
+__device__ __forceinline__ U32 attnres_bwd_pair(
+    U32 xu,
+    U32 du,
+    U32 qu,
+    U32 cu,
+    float a,
+    float dz_r,
+    float cs,
+    float& dq0,
+    float& dq1
+) noexcept {
+    const float2 xf = u32_to_f2(xu);
+    const float2 df = u32_to_f2(du);
+    const float2 qf = u32_to_f2(qu);
+    const float2 cf = u32_to_f2(cu);
+    dq0 = fmaf(dz_r, xf.x, dq0);
+    dq1 = fmaf(dz_r, xf.y, dq1);
+    const float o0 = fmaf(-cs, xf.x, fmaf(dz_r, qf.x, fmaf(a, df.x, cf.x)));
+    const float o1 = fmaf(-cs, xf.y, fmaf(dz_r, qf.y, fmaf(a, df.y, cf.y)));
+    return f2_to_u32(o0, o1);
+}
+
+__device__ __forceinline__ float rms_bwd_dot_pair(U32 du, U32 xu, U32 gu) noexcept {
+    const float2 df = u32_to_f2(du);
+    const float2 xf = u32_to_f2(xu);
+    const float2 gf = u32_to_f2(gu);
+    return fmaf(df.x * gf.x, xf.x, df.y * gf.y * xf.y);
+}
+
+__device__ __forceinline__ U32
+rms_bwd_out_pair(U32 du, U32 xu, U32 gu, float rstd, float coeff, float& dg0, float& dg1) noexcept {
+    const float2 df = u32_to_f2(du);
+    const float2 xf = u32_to_f2(xu);
+    const float2 gf = u32_to_f2(gu);
+    dg0 = fmaf(df.x * xf.x, rstd, dg0);
+    dg1 = fmaf(df.y * xf.y, rstd, dg1);
+    return f2_to_u32(
+        fmaf(-xf.x, coeff, df.x * gf.x * rstd),
+        fmaf(-xf.y, coeff, df.y * gf.y * rstd)
+    );
+}
+
 // -----------------------------------------------------------------------------
 // 1. Fused 1-Pass Register-Cached BlockAttnRes + Optional LoopEmb + RMSNorm Fwd
-//    Eliminates 2nd DRAM read of all sources + eliminates intermediate ar_out
-//    DRAM round-trip before RMSNorm (10 DRAM passes -> 4 infer / 5 train!).
+//    Templated on kSmemCols (48 for W<=384 -> -25% SMEM -> higher occupancy!).
 // -----------------------------------------------------------------------------
-template <int kNumSrc>
-__global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_rmsnorm_fwd_sm120_kernel(
+template <int kNumSrc, int kSmemCols>
+__global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_sm120_kernel(
     BlockAttnResV72Config cfg,
     BlockAttnResRmsNormFwdSm120Views v
 ) {
     __shared__ const Bf16* s_src[kNumSrc];
-    __shared__ uint4 s_x[kArWarps][kNumSrc][64];  // 4..16 KB -> 0 spills, 1 DRAM read!
+    __shared__ uint4 s_x[kArWarps][kNumSrc][kSmemCols];  // 3..12 KB (W<=384) -> 0 spills!
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
 #pragma unroll
@@ -162,7 +209,7 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_rmsnorm_fwd_s
         alpha[s] = e;
         sm += e;
     }
-    const float inv_sm = 1.0F / sm;
+    const float inv_sm = __frcp_rn(sm);
 #pragma unroll
     for (int s = 0; s < kNumSrc; ++s) {
         alpha[s] *= inv_sm;
@@ -204,25 +251,16 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_rmsnorm_fwd_s
             }
             if (v.loop_emb_opt != nullptr) {
                 const uint4 lv = *reinterpret_cast<const uint4*>(v.loop_emb_opt + idx * 8);
-                const float2 l0 = u32_to_f2(lv.x);
-                const float2 l1 = u32_to_f2(lv.y);
-                const float2 l2 = u32_to_f2(lv.z);
-                const float2 l3 = u32_to_f2(lv.w);
-                const uint4 pre = make_uint4(
-                    f2_to_u32(o0, o1),
-                    f2_to_u32(o2, o3),
-                    f2_to_u32(o4, o5),
-                    f2_to_u32(o6, o7)
-                );
-                const float2 p0 = u32_to_f2(pre.x);
-                const float2 p1 = u32_to_f2(pre.y);
-                const float2 p2 = u32_to_f2(pre.z);
-                const float2 p3 = u32_to_f2(pre.w);
+                auto add_l = [](U32 pre_u, U32 lu) -> U32 {
+                    const float2 pf = u32_to_f2(pre_u);
+                    const float2 lf = u32_to_f2(lu);
+                    return f2_to_u32(pf.x + lf.x, pf.y + lf.y);
+                };
                 h_bf16[c] = make_uint4(
-                    f2_to_u32(p0.x + l0.x, p0.y + l0.y),
-                    f2_to_u32(p1.x + l1.x, p1.y + l1.y),
-                    f2_to_u32(p2.x + l2.x, p2.y + l2.y),
-                    f2_to_u32(p3.x + l3.x, p3.y + l3.y)
+                    add_l(f2_to_u32(o0, o1), lv.x),
+                    add_l(f2_to_u32(o2, o3), lv.y),
+                    add_l(f2_to_u32(o4, o5), lv.z),
+                    add_l(f2_to_u32(o6, o7), lv.w)
                 );
             } else {
                 h_bf16[c] = make_uint4(
@@ -253,31 +291,23 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_rmsnorm_fwd_s
         const int idx = lane + c * 32;
         if (idx < vecs) {
             const uint4 gm = *reinterpret_cast<const uint4*>(v.rms_gamma_bf16 + idx * 8);
-            const float2 x0 = u32_to_f2(h_bf16[c].x);
-            const float2 x1 = u32_to_f2(h_bf16[c].y);
-            const float2 x2 = u32_to_f2(h_bf16[c].z);
-            const float2 x3 = u32_to_f2(h_bf16[c].w);
-            const float2 g0 = u32_to_f2(gm.x);
-            const float2 g1 = u32_to_f2(gm.y);
-            const float2 g2 = u32_to_f2(gm.z);
-            const float2 g3 = u32_to_f2(gm.w);
             *reinterpret_cast<uint4*>(ln_dst + idx * 8) = make_uint4(
-                f2_to_u32(x0.x * ln_rstd * g0.x, x0.y * ln_rstd * g0.y),
-                f2_to_u32(x1.x * ln_rstd * g1.x, x1.y * ln_rstd * g1.y),
-                f2_to_u32(x2.x * ln_rstd * g2.x, x2.y * ln_rstd * g2.y),
-                f2_to_u32(x3.x * ln_rstd * g3.x, x3.y * ln_rstd * g3.y)
+                rms_scale_pair(h_bf16[c].x, gm.x, ln_rstd),
+                rms_scale_pair(h_bf16[c].y, gm.y, ln_rstd),
+                rms_scale_pair(h_bf16[c].z, gm.z, ln_rstd),
+                rms_scale_pair(h_bf16[c].w, gm.w, ln_rstd)
             );
         }
     }
 }
 
 // -----------------------------------------------------------------------------
-// 2. Bank-Conflict-Free 1-Pass SMEM-Cached BlockAttnRes BF16 Backward
-//    Deletes 16 KB s_dq[4][1024] (8-way bank conflicts!) + deletes 2nd DRAM read
-//    of all source tensors via bank-conflict-free uint4 s_x[4][kNumSrc][64]!
+// 2. Low-Register Bank-Conflict-Free 1-Pass SMEM-Cached BlockAttnRes BF16 Bwd
+//    Pair-by-pair unpack cuts registers 96 -> ~56 (~1.8x occupancy) + kSmemCols=48
+//    for W<=384 cuts SMEM 16 KB -> 12 KB with STACK: 0!
 // -----------------------------------------------------------------------------
-template <int kNumSrc>
-__global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm120_kernel(
+template <int kNumSrc, int kSmemCols>
+__global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_sm120_kernel(
     BlockAttnResV72Config cfg,
     BlockAttnResV72BwdBf16Views v,
     BlockAttnResBwdSm120Opts opts
@@ -286,8 +316,8 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
     __shared__ Bf16* s_dsrc[kNumSrc];
 
     union BwdSmem {
-        uint4 s_x[kArWarps][kNumSrc][64];  // 4..16 KB during row loop
-        float s_red[kArWarps][8][64];  // 8 KB during final 1-barrier reduction (zero extra SMEM!)
+        uint4 s_x[kArWarps][kNumSrc][kSmemCols];  // 3..12 KB (W<=384) during row loop
+        float s_red[kArWarps][8][kSmemCols];  // 6..8 KB during final 1-barrier reduction
     };
 
     __shared__ BwdSmem smem;
@@ -309,12 +339,9 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
     const int total_warps = static_cast<int>(gridDim.x) * kArWarps;
     const int global_warp = static_cast<int>(blockIdx.x) * kArWarps + warp;
 
-    uint4 qw[kSm120MaxChunks];
     float dq_acc[kSm120MaxChunks][8];
 #pragma unroll
     for (int c = 0; c < kSm120MaxChunks; ++c) {
-        const int idx = lane + c * 32;
-        qw[c] = (idx < vecs) ? *reinterpret_cast<const uint4*>(v.query_bf16 + idx * 8) : uint4{};
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             dq_acc[c][k] = 0.0F;
@@ -345,9 +372,10 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
                 const int idx = lane + c * 32;
                 if (idx < vecs) {
                     const uint4 xv = *reinterpret_cast<const uint4*>(sp + idx * 8);
+                    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(v.query_bf16 + idx * 8));
                     smem.s_x[warp][s][idx] = xv;
                     da += dot_u4(dh_reg[c], xv);
-                    qd += dot_u4(qw[c], xv);
+                    qd += dot_u4(qv, xv);
                 }
             }
             dalpha[s] = warp_sum(da);
@@ -355,19 +383,15 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
         }
 
         float m = 0.0F;
-        float a_reg[kNumSrc];
-        float r_reg[kNumSrc];
 #pragma unroll
         for (int s = 0; s < kNumSrc; ++s) {
-            a_reg[s] = v.alpha[s_off + static_cast<Sz>(s)];
-            r_reg[s] = v.rstd[s_off + static_cast<Sz>(s)];
-            m = fmaf(a_reg[s], dalpha[s], m);
+            m = fmaf(__ldg(v.alpha + s_off + static_cast<Sz>(s)), dalpha[s], m);
         }
 
 #pragma unroll
         for (int s = 0; s < kNumSrc; ++s) {
-            const float a = a_reg[s];
-            const float r = r_reg[s];
+            const float a = __ldg(v.alpha + s_off + static_cast<Sz>(s));
+            const float r = __ldg(v.rstd + s_off + static_cast<Sz>(s));
             const float dz_r = a * (dalpha[s] - m) * r;
             const float cs = dz_r * r * r * qdot[s] * inv_w;
             Bf16* dvp = s_dsrc[s] + r_off;
@@ -380,53 +404,56 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
                 if (idx < vecs) {
                     const int col = idx * 8;
                     const uint4 xv = smem.s_x[warp][s][idx];
+                    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(v.query_bf16 + col));
                     const uint4 cur = opts.overwrite_all
                         ? uint4{}
                         : *reinterpret_cast<const uint4*>(cur_base + col);
-                    const float2 x0 = u32_to_f2(xv.x);
-                    const float2 x1 = u32_to_f2(xv.y);
-                    const float2 x2 = u32_to_f2(xv.z);
-                    const float2 x3 = u32_to_f2(xv.w);
-                    const float2 d0 = u32_to_f2(dh_reg[c].x);
-                    const float2 d1 = u32_to_f2(dh_reg[c].y);
-                    const float2 d2 = u32_to_f2(dh_reg[c].z);
-                    const float2 d3 = u32_to_f2(dh_reg[c].w);
-                    const float2 q0 = u32_to_f2(qw[c].x);
-                    const float2 q1 = u32_to_f2(qw[c].y);
-                    const float2 q2 = u32_to_f2(qw[c].z);
-                    const float2 q3 = u32_to_f2(qw[c].w);
-                    const float2 c0 = u32_to_f2(cur.x);
-                    const float2 c1 = u32_to_f2(cur.y);
-                    const float2 c2 = u32_to_f2(cur.z);
-                    const float2 c3 = u32_to_f2(cur.w);
-
                     *reinterpret_cast<uint4*>(dvp + col) = make_uint4(
-                        f2_to_u32(
-                            c0.x + a * d0.x + dz_r * q0.x - cs * x0.x,
-                            c0.y + a * d0.y + dz_r * q0.y - cs * x0.y
+                        attnres_bwd_pair(
+                            xv.x,
+                            dh_reg[c].x,
+                            qv.x,
+                            cur.x,
+                            a,
+                            dz_r,
+                            cs,
+                            dq_acc[c][0],
+                            dq_acc[c][1]
                         ),
-                        f2_to_u32(
-                            c1.x + a * d1.x + dz_r * q1.x - cs * x1.x,
-                            c1.y + a * d1.y + dz_r * q1.y - cs * x1.y
+                        attnres_bwd_pair(
+                            xv.y,
+                            dh_reg[c].y,
+                            qv.y,
+                            cur.y,
+                            a,
+                            dz_r,
+                            cs,
+                            dq_acc[c][2],
+                            dq_acc[c][3]
                         ),
-                        f2_to_u32(
-                            c2.x + a * d2.x + dz_r * q2.x - cs * x2.x,
-                            c2.y + a * d2.y + dz_r * q2.y - cs * x2.y
+                        attnres_bwd_pair(
+                            xv.z,
+                            dh_reg[c].z,
+                            qv.z,
+                            cur.z,
+                            a,
+                            dz_r,
+                            cs,
+                            dq_acc[c][4],
+                            dq_acc[c][5]
                         ),
-                        f2_to_u32(
-                            c3.x + a * d3.x + dz_r * q3.x - cs * x3.x,
-                            c3.y + a * d3.y + dz_r * q3.y - cs * x3.y
+                        attnres_bwd_pair(
+                            xv.w,
+                            dh_reg[c].w,
+                            qv.w,
+                            cur.w,
+                            a,
+                            dz_r,
+                            cs,
+                            dq_acc[c][6],
+                            dq_acc[c][7]
                         )
                     );
-
-                    dq_acc[c][0] = fmaf(dz_r, x0.x, dq_acc[c][0]);
-                    dq_acc[c][1] = fmaf(dz_r, x0.y, dq_acc[c][1]);
-                    dq_acc[c][2] = fmaf(dz_r, x1.x, dq_acc[c][2]);
-                    dq_acc[c][3] = fmaf(dz_r, x1.y, dq_acc[c][3]);
-                    dq_acc[c][4] = fmaf(dz_r, x2.x, dq_acc[c][4]);
-                    dq_acc[c][5] = fmaf(dz_r, x2.y, dq_acc[c][5]);
-                    dq_acc[c][6] = fmaf(dz_r, x3.x, dq_acc[c][6]);
-                    dq_acc[c][7] = fmaf(dz_r, x3.y, dq_acc[c][7]);
                 }
             }
         }
@@ -437,9 +464,11 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
 #pragma unroll
         for (int c = 0; c < kSm120MaxChunks; ++c) {
             const int idx = lane + c * 32;
+            if (idx < kSmemCols) {
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                smem.s_red[warp][k][idx] = dq_acc[c][k];
+                for (int k = 0; k < 8; ++k) {
+                    smem.s_red[warp][k][idx] = dq_acc[c][k];
+                }
             }
         }
         __syncthreads();
@@ -454,11 +483,10 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_sm12
 }
 
 // -----------------------------------------------------------------------------
-// 3. Zero-SMEM-Atomic Persistent Register-Accumulating RMSNorm Backward (W<=512)
-//    Eliminates 8-warp SMEM atomicAdd serialization (sh=10.08 -> ~0.3!) +
-//    single-barrier bank-conflict-free epilogue reduction!
+// 3. Zero-SMEM-Atomic Low-Register Persistent RMSNorm Backward (W<=512)
+//    Pair-by-pair unpack + L1 __ldg gamma cuts registers 80 -> ~66 (7 blocks/SM) with STACK: 0!
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(kArThreads, 6) v72_rmsnorm_bwd_sm120_kernel(
+__global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_sm120_kernel(
     RmsNormV72Config cfg,
     RmsNormV72BwdViews v
 ) {
@@ -471,12 +499,9 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_rmsnorm_bwd_sm120_kernel(
     const int total_warps = static_cast<int>(gridDim.x) * kArWarps;
     const int global_warp = static_cast<int>(blockIdx.x) * kArWarps + warp;
 
-    uint4 gm[kSm120MaxChunks];
     float dg_acc[kSm120MaxChunks][8];
 #pragma unroll
     for (int c = 0; c < kSm120MaxChunks; ++c) {
-        const int idx = lane + c * 32;
-        gm[c] = (idx < vecs) ? *reinterpret_cast<const uint4*>(v.gamma + idx * 8) : uint4{};
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             dg_acc[c][k] = 0.0F;
@@ -499,22 +524,11 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_rmsnorm_bwd_sm120_kernel(
             if (idx < vecs) {
                 dy_reg[c] = dy8[idx];
                 x_reg[c] = x8[idx];
-                const float2 d0 = u32_to_f2(dy_reg[c].x);
-                const float2 d1 = u32_to_f2(dy_reg[c].y);
-                const float2 d2 = u32_to_f2(dy_reg[c].z);
-                const float2 d3 = u32_to_f2(dy_reg[c].w);
-                const float2 x0 = u32_to_f2(x_reg[c].x);
-                const float2 x1 = u32_to_f2(x_reg[c].y);
-                const float2 x2 = u32_to_f2(x_reg[c].z);
-                const float2 x3 = u32_to_f2(x_reg[c].w);
-                const float2 g0 = u32_to_f2(gm[c].x);
-                const float2 g1 = u32_to_f2(gm[c].y);
-                const float2 g2 = u32_to_f2(gm[c].z);
-                const float2 g3 = u32_to_f2(gm[c].w);
-                dot = fmaf(d0.x * g0.x, x0.x, fmaf(d0.y * g0.y, x0.y, dot));
-                dot = fmaf(d1.x * g1.x, x1.x, fmaf(d1.y * g1.y, x1.y, dot));
-                dot = fmaf(d2.x * g2.x, x2.x, fmaf(d2.y * g2.y, x2.y, dot));
-                dot = fmaf(d3.x * g3.x, x3.x, fmaf(d3.y * g3.y, x3.y, dot));
+                const uint4 gv = __ldg(reinterpret_cast<const uint4*>(v.gamma + idx * 8));
+                dot += rms_bwd_dot_pair(dy_reg[c].x, x_reg[c].x, gv.x);
+                dot += rms_bwd_dot_pair(dy_reg[c].y, x_reg[c].y, gv.y);
+                dot += rms_bwd_dot_pair(dy_reg[c].z, x_reg[c].z, gv.z);
+                dot += rms_bwd_dot_pair(dy_reg[c].w, x_reg[c].w, gv.w);
             } else {
                 dy_reg[c] = uint4{};
                 x_reg[c] = uint4{};
@@ -527,33 +541,44 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_rmsnorm_bwd_sm120_kernel(
         for (int c = 0; c < kSm120MaxChunks; ++c) {
             const int idx = lane + c * 32;
             if (idx < vecs) {
-                const float2 d0 = u32_to_f2(dy_reg[c].x);
-                const float2 d1 = u32_to_f2(dy_reg[c].y);
-                const float2 d2 = u32_to_f2(dy_reg[c].z);
-                const float2 d3 = u32_to_f2(dy_reg[c].w);
-                const float2 x0 = u32_to_f2(x_reg[c].x);
-                const float2 x1 = u32_to_f2(x_reg[c].y);
-                const float2 x2 = u32_to_f2(x_reg[c].z);
-                const float2 x3 = u32_to_f2(x_reg[c].w);
-                const float2 g0 = u32_to_f2(gm[c].x);
-                const float2 g1 = u32_to_f2(gm[c].y);
-                const float2 g2 = u32_to_f2(gm[c].z);
-                const float2 g3 = u32_to_f2(gm[c].w);
-
-                dg_acc[c][0] = fmaf(d0.x * x0.x, rstd, dg_acc[c][0]);
-                dg_acc[c][1] = fmaf(d0.y * x0.y, rstd, dg_acc[c][1]);
-                dg_acc[c][2] = fmaf(d1.x * x1.x, rstd, dg_acc[c][2]);
-                dg_acc[c][3] = fmaf(d1.y * x1.y, rstd, dg_acc[c][3]);
-                dg_acc[c][4] = fmaf(d2.x * x2.x, rstd, dg_acc[c][4]);
-                dg_acc[c][5] = fmaf(d2.y * x2.y, rstd, dg_acc[c][5]);
-                dg_acc[c][6] = fmaf(d3.x * x3.x, rstd, dg_acc[c][6]);
-                dg_acc[c][7] = fmaf(d3.y * x3.y, rstd, dg_acc[c][7]);
-
+                const uint4 gv = __ldg(reinterpret_cast<const uint4*>(v.gamma + idx * 8));
                 dx8[idx] = make_uint4(
-                    f2_to_u32(d0.x * g0.x * rstd - x0.x * coeff, d0.y * g0.y * rstd - x0.y * coeff),
-                    f2_to_u32(d1.x * g1.x * rstd - x1.x * coeff, d1.y * g1.y * rstd - x1.y * coeff),
-                    f2_to_u32(d2.x * g2.x * rstd - x2.x * coeff, d2.y * g2.y * rstd - x2.y * coeff),
-                    f2_to_u32(d3.x * g3.x * rstd - x3.x * coeff, d3.y * g3.y * rstd - x3.y * coeff)
+                    rms_bwd_out_pair(
+                        dy_reg[c].x,
+                        x_reg[c].x,
+                        gv.x,
+                        rstd,
+                        coeff,
+                        dg_acc[c][0],
+                        dg_acc[c][1]
+                    ),
+                    rms_bwd_out_pair(
+                        dy_reg[c].y,
+                        x_reg[c].y,
+                        gv.y,
+                        rstd,
+                        coeff,
+                        dg_acc[c][2],
+                        dg_acc[c][3]
+                    ),
+                    rms_bwd_out_pair(
+                        dy_reg[c].z,
+                        x_reg[c].z,
+                        gv.z,
+                        rstd,
+                        coeff,
+                        dg_acc[c][4],
+                        dg_acc[c][5]
+                    ),
+                    rms_bwd_out_pair(
+                        dy_reg[c].w,
+                        x_reg[c].w,
+                        gv.w,
+                        rstd,
+                        coeff,
+                        dg_acc[c][6],
+                        dg_acc[c][7]
+                    )
                 );
             }
         }
@@ -592,22 +617,43 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_sm120(
         return false;
     }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
+    const bool w384 = (cfg.width <= 384);
     switch (cfg.num_sources) {
         case 1:
-            v72_block_attnres_rmsnorm_fwd_sm120_kernel<1>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            if (w384) {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<1, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            } else {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<1, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            }
             return true;
         case 2:
-            v72_block_attnres_rmsnorm_fwd_sm120_kernel<2>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            if (w384) {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<2, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            } else {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<2, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            }
             return true;
         case 3:
-            v72_block_attnres_rmsnorm_fwd_sm120_kernel<3>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            if (w384) {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<3, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            } else {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<3, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            }
             return true;
         case 4:
-            v72_block_attnres_rmsnorm_fwd_sm120_kernel<4>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            if (w384) {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<4, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            } else {
+                v72_block_attnres_rmsnorm_fwd_sm120_kernel<4, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+            }
             return true;
         default:
             return false;
@@ -627,24 +673,45 @@ bool try_launch_v72_block_attnres_bwd_bf16_sm120(
     }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    const unsigned int max_blocks = 384U;  // 8 blocks/SM on 48-SM RTX 5070
+    const unsigned int max_blocks = 288U;  // Exact 1 full wave (6 blocks/SM * 48 SMs on RTX 5070)
     const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
+    const bool w384 = (cfg.width <= 384);
     switch (cfg.num_sources) {
         case 1:
-            v72_block_attnres_bwd_bf16_sm120_kernel<1>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            if (w384) {
+                v72_block_attnres_bwd_bf16_sm120_kernel<1, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            } else {
+                v72_block_attnres_bwd_bf16_sm120_kernel<1, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            }
             return true;
         case 2:
-            v72_block_attnres_bwd_bf16_sm120_kernel<2>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            if (w384) {
+                v72_block_attnres_bwd_bf16_sm120_kernel<2, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            } else {
+                v72_block_attnres_bwd_bf16_sm120_kernel<2, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            }
             return true;
         case 3:
-            v72_block_attnres_bwd_bf16_sm120_kernel<3>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            if (w384) {
+                v72_block_attnres_bwd_bf16_sm120_kernel<3, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            } else {
+                v72_block_attnres_bwd_bf16_sm120_kernel<3, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            }
             return true;
         case 4:
-            v72_block_attnres_bwd_bf16_sm120_kernel<4>
-                <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            if (w384) {
+                v72_block_attnres_bwd_bf16_sm120_kernel<4, 48>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            } else {
+                v72_block_attnres_bwd_bf16_sm120_kernel<4, 64>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+            }
             return true;
         default:
             return false;
@@ -663,7 +730,7 @@ bool try_launch_v72_rmsnorm_bwd_sm120(
     }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    const unsigned int max_blocks = 384U;
+    const unsigned int max_blocks = 336U;  // Exact 1 full wave (7 blocks/SM * 48 SMs on RTX 5070)
     const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
     v72_rmsnorm_bwd_sm120_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
     return true;

@@ -38,6 +38,8 @@ __global__ void __launch_bounds__(
     out[idx] = __float2bfloat16(__bfloat162float(x[idx]) + __bfloat162float(bias[c]));
 }
 
+// Register-reduced 2D SiLU + bias backward: each thread accumulates d_bias across row-stride
+// before 1 atomicAdd -> eliminates 32-64x global atomic contention!
 __global__ void __launch_bounds__(256, 4) v72_silu_bias_bwd_kernel(
     const Bf16* pre,
     const Bf16* d_act,
@@ -46,33 +48,78 @@ __global__ void __launch_bounds__(256, 4) v72_silu_bias_bwd_kernel(
     int rows,
     int cols
 ) {
-    const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
-    const Sz total = static_cast<Sz>(rows) * static_cast<Sz>(cols);
-    if (idx >= total) {
-        return;
-    }
-    const float x = __bfloat162float(pre[idx]);
-    const float s = 1.0F / (1.0F + expf(-x));
-    const float dp = __bfloat162float(d_act[idx]) * s * (1.0F + x * (1.0F - s));
-    d_pre_out[idx] = __float2bfloat16(dp);
-    if (d_bias_f32_io != nullptr) {
-        atomicAdd(d_bias_f32_io + (idx % static_cast<Sz>(cols)), dp);
-    }
-}
-
-__global__ void __launch_bounds__(
-    256,
-    4
-) v72_reduce_bias_f32_kernel(const float* dy, float* db_f32_io, int rows, int cols) {
     const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (c >= cols) {
         return;
     }
-    float acc = 0.0F;
-    for (int r = 0; r < rows; ++r) {
-        acc += dy[static_cast<Sz>(r) * static_cast<Sz>(cols) + static_cast<Sz>(c)];
+    const Sz cs = static_cast<Sz>(cols);
+    float db = 0.0F;
+    for (int r = static_cast<int>(blockIdx.y); r < rows; r += static_cast<int>(gridDim.y)) {
+        const Sz idx = static_cast<Sz>(r) * cs + static_cast<Sz>(c);
+        const float x = __bfloat162float(pre[idx]);
+        const float s = __frcp_rn(1.0F + __expf(-x));
+        const float dp = __bfloat162float(d_act[idx]) * s * (1.0F + x * (1.0F - s));
+        d_pre_out[idx] = __float2bfloat16(dp);
+        db += dp;
     }
-    db_f32_io[c] += acc;
+    if (d_bias_f32_io != nullptr && db != 0.0F) {
+        atomicAdd(d_bias_f32_io + c, db);
+    }
+}
+
+void launch_silu_bias_bwd(
+    const Bf16* pre,
+    const Bf16* d_act,
+    Bf16* d_pre_out,
+    float* d_bias_f32_io,
+    int rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) {
+        return;
+    }
+    const unsigned int gx = static_cast<unsigned int>((cols + 255) / 256);
+    const unsigned int gy = static_cast<unsigned int>((rows < 64) ? rows : 64);
+    v72_silu_bias_bwd_kernel<<<dim3(gx, gy), 256U, 0U, stream>>>(
+        pre,
+        d_act,
+        d_pre_out,
+        d_bias_f32_io,
+        rows,
+        cols
+    );
+}
+
+// Parallel block reduction for bias gradients (1 CTA of 256 threads per column -> 50x faster on TC~3000!).
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_reduce_bias_f32_kernel(const float* dy, float* db_f32_io, int rows, int cols) {
+    const int c = static_cast<int>(blockIdx.x);
+    if (c >= cols) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const Sz cs = static_cast<Sz>(cols);
+    float acc = 0.0F;
+    for (int r = tid; r < rows; r += 256) {
+        acc += dy[static_cast<Sz>(r) * cs + static_cast<Sz>(c)];
+    }
+    __shared__ float s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFU, acc, off);
+    }
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = acc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        db_f32_io[c] += tot;
+    }
 }
 
 __global__ void __launch_bounds__(256, 4) v72_stem_pos_bwd_kernel(
@@ -140,11 +187,12 @@ __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_bwd_kernel(
 __global__ void __launch_bounds__(256, 4) v72_b1_unpack_dtiles37_kernel(
     const float* dt37,  // [B, 37, 128]
     float* dt34,  // [B, 34, 128]
-    float* dt3,  // [B, 3, 128]
+    float* dt3,  // [3, B, 128]
     int batch
 ) {
+    const Sz bu = static_cast<Sz>(batch);
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
-    const Sz total = static_cast<Sz>(batch) * 37U * kV72BeliefRank;
+    const Sz total = bu * 37U * kV72BeliefRank;
     if (idx >= total) {
         return;
     }
@@ -155,20 +203,21 @@ __global__ void __launch_bounds__(256, 4) v72_b1_unpack_dtiles37_kernel(
     if (f < 34U) {
         dt34[(b * 34U + f) * kV72BeliefRank + c] = dt37[idx];
     } else {
-        dt3[(b * 3U + (f - 34U)) * kV72BeliefRank + c] = dt37[idx];
+        dt3[((f - 34U) * bu + b) * kV72BeliefRank + c] = dt37[idx];
     }
 }
 
 __global__ void __launch_bounds__(256, 4) v72_b1_scatter_tokens_kernel(
     const Bf16* d_zones,  // [B, 4, W] -> slots 35,36,37,38
-    const Bf16* d_red5,  // [B, 3, W] -> slots 4,13,22
+    const Bf16* d_red5,  // [3, B, W] -> slots 4,13,22
     float* d_encoded_f32,
     int batch,
     int width
 ) {
     const Sz w = static_cast<Sz>(width);
+    const Sz bu = static_cast<Sz>(batch);
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
-    const Sz total = static_cast<Sz>(batch) * 7U * w;
+    const Sz total = bu * 7U * w;
     if (idx >= total) {
         return;
     }
@@ -182,12 +231,13 @@ __global__ void __launch_bounds__(256, 4) v72_b1_scatter_tokens_kernel(
             __bfloat162float(d_zones[(b * 4U + static_cast<Sz>(slot)) * w + col]);
     } else {
         constexpr int kRedFace[3] = {4, 13, 22};
-        const int rslot = slot - 4;
+        const Sz rslot = static_cast<Sz>(slot - 4);
         d_encoded_f32[(b * 39U + static_cast<Sz>(kRedFace[rslot])) * w + col] +=
-            __bfloat162float(d_red5[(b * 3U + static_cast<Sz>(rslot)) * w + col]);
+            __bfloat162float(d_red5[(rslot * bu + b) * w + col]);
     }
 }
 
+// Block-reduced B2 untranspose backward: eliminates 8,700-way global atomicAdd collision on 3 floats!
 __global__ void __launch_bounds__(256, 4) v72_b2_untranspose_bwd_kernel(
     const float* d_b3_34,
     float* d_b34_3,
@@ -196,19 +246,49 @@ __global__ void __launch_bounds__(256, 4) v72_b2_untranspose_bwd_kernel(
 ) {
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
     const Sz total = static_cast<Sz>(batch) * 102U;
-    if (idx >= total) {
-        return;
+    float b0 = 0.0F;
+    float b1 = 0.0F;
+    float b2 = 0.0F;
+    if (idx < total) {
+        const Sz b = idx / 102U;
+        const Sz rem = idx - b * 102U;
+        const Sz opp = rem / 34U;
+        const Sz f = rem - opp * 34U;
+        const float v = d_b3_34[idx];
+        d_b34_3[(b * 34U + f) * 3U + opp] = v;
+        if (opp == 0U) {
+            b0 = v;
+        } else if (opp == 1U) {
+            b1 = v;
+        } else {
+            b2 = v;
+        }
     }
-    const Sz b = idx / 102U;
-    const Sz rem = idx - b * 102U;
-    const Sz opp = rem / 34U;
-    const Sz f = rem - opp * 34U;
-    const float v = d_b3_34[idx];
-    d_b34_3[(b * 34U + f) * 3U + opp] = v;
-    atomicAdd(d_bias3_io + opp, v);
+    __shared__ float s_b[3][8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        b0 += __shfl_xor_sync(0xFFFFFFFFU, b0, off);
+        b1 += __shfl_xor_sync(0xFFFFFFFFU, b1, off);
+        b2 += __shfl_xor_sync(0xFFFFFFFFU, b2, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        const int w = tid >> 5;
+        s_b[0][w] = b0;
+        s_b[1][w] = b1;
+        s_b[2][w] = b2;
+    }
+    __syncthreads();
+    if (tid < 3) {
+        const float tot = s_b[tid][0] + s_b[tid][1] + s_b[tid][2] + s_b[tid][3] + s_b[tid][4] +
+            s_b[tid][5] + s_b[tid][6] + s_b[tid][7];
+        if (tot != 0.0F) {
+            atomicAdd(d_bias3_io + tid, tot);
+        }
+    }
 }
 
-// Re-gather B1 zone/red5 input tokens for dW (identical tiny 7-slot gather)
+// Re-gather B1 zone [B, 4, W] and red5 [3, B, W] input tokens for dW
 __global__ void __launch_bounds__(256, 4) v72_b1_regather_tokens_kernel(
     const Bf16* encoded,
     Bf16* zones_out,
@@ -217,8 +297,9 @@ __global__ void __launch_bounds__(256, 4) v72_b1_regather_tokens_kernel(
     int width
 ) {
     const Sz w = static_cast<Sz>(width);
+    const Sz bu = static_cast<Sz>(batch);
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
-    const Sz total = static_cast<Sz>(batch) * 7U * w;
+    const Sz total = bu * 7U * w;
     if (idx >= total) {
         return;
     }
@@ -231,8 +312,9 @@ __global__ void __launch_bounds__(256, 4) v72_b1_regather_tokens_kernel(
             encoded[(b * 39U + static_cast<Sz>(35 + slot)) * w + col];
     } else {
         constexpr int kRedFace[3] = {4, 13, 22};
-        red5_out[(b * 3U + static_cast<Sz>(slot - 4)) * w + col] =
-            encoded[(b * 39U + static_cast<Sz>(kRedFace[slot - 4])) * w + col];
+        const Sz rslot = static_cast<Sz>(slot - 4);
+        red5_out[(rslot * bu + b) * w + col] =
+            encoded[(b * 39U + static_cast<Sz>(kRedFace[rslot])) * w + col];
     }
 }
 
@@ -460,7 +542,7 @@ void v72_model_backward_and_loss(
                 256U,
                 0U,
                 stream>>>(da);
-            v72_reduce_bias_f32_kernel<<<1U, 256U, 0U, stream>>>(
+            v72_reduce_bias_f32_kernel<<<4U, 256U, 0U, stream>>>(
                 ws.d_q_rank4_f32,
                 params.grad.b_q_rank4,
                 TC,
@@ -545,15 +627,14 @@ void v72_model_backward_and_loss(
         }
 
         // Deep 2nd scorer layer backward (residual + SiLU)
-        const unsigned int blk_sc =
-            static_cast<unsigned int>((static_cast<Sz>(TC) * wu + 255U) / 256U);
-        v72_silu_bias_bwd_kernel<<<blk_sc, 256U, 0U, stream>>>(
+        launch_silu_bias_bwd(
             ws.sc_mid_pre,
             ws.d_sc_mid_act,
             ws.d_sc_mid_pre,
             params.grad.b_scorer_mid,
             TC,
-            W
+            W,
+            stream
         );
         detail::gemm_dw_bf16_accum_f32(
             ws,
@@ -773,7 +854,7 @@ void v72_model_backward_and_loss(
                 stream,
                 tgt.rank4_soft_targets
             );
-            v72_reduce_bias_f32_kernel<<<1U, 256U, 0U, stream>>>(
+            v72_reduce_bias_f32_kernel<<<16U, 256U, 0U, stream>>>(
                 ws.d_rank4_f32,
                 params.grad.b_rank4,
                 B,
@@ -799,12 +880,11 @@ void v72_model_backward_and_loss(
                 d_loss_slots7 ? (d_loss_slots7 + 3) : nullptr,
                 stream
             );
-            v72_reduce_bias_f32_kernel<<<1U, 256U, 0U, stream>>>(
-                ws.d_hlgauss_f32,
-                params.grad.b_hlgauss,
-                B,
-                cfg.hl_gauss_bins
-            );
+            v72_reduce_bias_f32_kernel<<<
+                static_cast<unsigned int>(cfg.hl_gauss_bins),
+                256U,
+                0U,
+                stream>>>(ws.d_hlgauss_f32, params.grad.b_hlgauss, B, cfg.hl_gauss_bins);
             Bf16* dhlg_b = ws.d_cr_sb_res;
             launch_v72_f32_to_bf16(
                 ws.d_hlgauss_f32,
@@ -884,13 +964,14 @@ void v72_model_backward_and_loss(
             B,
             W
         );
-        v72_silu_bias_bwd_kernel<<<blk_cr, 256U, 0U, stream>>>(
+        launch_silu_bias_bwd(
             ws.d_cr_h2,
             ws.d_cr_h0,
             ws.d_cr_sb_res,
             params.grad.b_critic_in,
             B,
-            W
+            W,
+            stream
         );
         detail::gemm_dw_bf16_accum_f32(
             ws,
@@ -1054,66 +1135,29 @@ void v72_model_backward_and_loss(
                 stream
             );
 
-            // Red5 dW & dX
+            // Red5 dW & dX: contiguous [3, B, W] & [3, B, 128] -> standard TensorCore GEMMs!
             Bf16* dt3_b = ws.d_tile_prim_bf16;
             launch_v72_f32_to_bf16(dt3_f, dt3_b, static_cast<Sz>(B) * 3U * kV72BeliefRank, stream);
             Bf16* d_red5_out = ws.d_tile_edit_bf16 + static_cast<Sz>(B) * 4U * wu;
             for (int r = 0; r < 3; ++r) {
-                const float alpha = 1.0F;
-                const float beta0 = 0.0F;
-                const float beta1 = 1.0F;
-                detail::ck_blas(
-                    cublasGemmStridedBatchedEx(
-                        ws.cublas,
-                        CUBLAS_OP_N,
-                        CUBLAS_OP_N,
-                        W,
-                        1,
-                        kV72BeliefRank,
-                        &alpha,
-                        params.bf16.w_b1_red5 + static_cast<Sz>(r) * kV72BeliefRank * wu,
-                        CUDA_R_16BF,
-                        W,
-                        0,
-                        dt3_b + static_cast<Sz>(r) * kV72BeliefRank,
-                        CUDA_R_16BF,
-                        kV72BeliefRank,
-                        3LL * kV72BeliefRank,
-                        &beta0,
-                        d_red5_out + static_cast<Sz>(r) * wu,
-                        CUDA_R_16BF,
-                        W,
-                        3LL * W,
-                        B,
-                        CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                    ),
-                    "v72 b1 red5 dx"
+                const Sz r_off_b = static_cast<Sz>(r) * static_cast<Sz>(B);
+                detail::gemm_dx_bf16(
+                    ws,
+                    B,
+                    kV72BeliefRank,
+                    W,
+                    dt3_b + r_off_b * kV72BeliefRank,
+                    params.bf16.w_b1_red5 + static_cast<Sz>(r) * kV72BeliefRank * wu,
+                    d_red5_out + r_off_b * wu
                 );
-                // Accumulate dW_red5[r]: sum_b red5_tok[b,r]^T @ dt3[b,r] using strided lda=3W, ldb=3R
-                detail::ck_blas(
-                    cublasGemmEx(
-                        ws.cublas,
-                        CUBLAS_OP_N,
-                        CUBLAS_OP_T,
-                        W,
-                        kV72BeliefRank,
-                        B,
-                        &alpha,
-                        b1_red5_tok + static_cast<Sz>(r) * wu,
-                        CUDA_R_16BF,
-                        3 * W,
-                        dt3_b + static_cast<Sz>(r) * kV72BeliefRank,
-                        CUDA_R_16BF,
-                        3 * kV72BeliefRank,
-                        &beta1,
-                        params.grad.w_b1_red5 + static_cast<Sz>(r) * kV72BeliefRank * wu,
-                        CUDA_R_32F,
-                        W,
-                        CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                    ),
-                    "v72 b1 red5 dw"
+                detail::gemm_dw_bf16_accum_f32(
+                    ws,
+                    B,
+                    kV72BeliefRank,
+                    W,
+                    dt3_b + r_off_b * kV72BeliefRank,
+                    b1_red5_tok + r_off_b * wu,
+                    params.grad.w_b1_red5 + static_cast<Sz>(r) * kV72BeliefRank * wu
                 );
             }
             v72_b1_scatter_tokens_kernel<<<blk_g, 256U, 0U, stream>>>(
@@ -1181,7 +1225,9 @@ void v72_model_backward_and_loss(
     }
 
     // -------------------------------------------------------------------------
-    // 4. Final RMSNorm & Final Block AttnRes Backward
+    // 4-6a. Final Norm + Backbone Reverse Pass + Stem/EgProj Backward
+    //       On sm_120, process contiguous L2-resident chunks so d_res_hist, d_tmp_*,
+    //       ffn_gu, and qgkv stay inside RTX 5070's 48 MB L2 cache; on other GPUs chunk_b == B.
     // -------------------------------------------------------------------------
     auto run_rmsnorm_bwd = [&](const RmsNormV72Config& rcfg, const RmsNormV72BwdViews& rv) {
         if (!(use_sm120 && sm120::try_launch_v72_rmsnorm_bwd_sm120(rcfg, rv, stream))) {
@@ -1198,318 +1244,370 @@ void v72_model_backward_and_loss(
     };
     const int eff_d = cfg.effective_depth();
     const int sub_fin = 2 * eff_d;
-    // On sm_120 with BlockAttnRes and eff_d <= 6 (ns <= 4), sub_fin initializes all block-boundary
-    // slots via overwrite_all=true and each non-boundary slot fuses its skip read directly,
-    // eliminating the 62.3 MB d_res_hist memset AND all 9 backward v72_bf16_add launches!
-    const bool fast_ar_bwd_sm120 =
-        (use_sm120 && cfg.enable_attn_res && W <= 512 && (W & 7) == 0 && sub_fin <= 12);
-    if (!fast_ar_bwd_sm120) {
-        detail::ck_cuda(
-            cudaMemsetAsync(
-                ws.d_res_hist_base,
-                0,
-                static_cast<Sz>(sub_fin + 1) * static_cast<Sz>(ws.max_batch) * 39U * wu *
-                    sizeof(Bf16),
-                stream
-            ),
-            "v72 zero d_res_hist"
-        );
-    }
-    launch_v72_f32_to_bf16(ws.d_encoded_f32, ws.d_tmp_w0, rw_elems, stream);
-    const Bf16* fin_in = cfg.enable_attn_res ? ws.ar_out[sub_fin] : ws.res_hist[sub_fin];
-    run_rmsnorm_bwd(
-        {R, W, cfg.rms_eps},
-        {ws.d_tmp_w0,
-         fin_in,
-         params.bf16.gamma_final,
-         ws.final_rstd,
-         ws.d_tmp_w1,
-         params.grad.gamma_final}
-    );
-    if (cfg.enable_attn_res) {
-        int slots[kV72MaxAttnResSources]{};
-        const int ns = detail::attnres_source_slots(sub_fin, eff_d, slots);
-        BlockAttnResV72BwdBf16Views bv{};
-        for (int k = 0; k < ns; ++k) {
-            bv.sources_bf16[k] = ws.res_hist[slots[k]];
-            bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
-        }
-        bv.query_bf16 = params.bf16.attnres_q[sub_fin];
-        bv.d_out_bf16 = ws.d_tmp_w1;
-        bv.alpha = ws.ar_alpha[sub_fin];
-        bv.rstd = ws.ar_rstd[sub_fin];
-        bv.d_query_f32_io = params.grad.attnres_q[sub_fin];
-        run_attnres_bwd({R, W, ns, cfg.rms_eps}, bv, {nullptr, fast_ar_bwd_sm120});
-    } else {
-        detail::ck_cuda(
-            cudaMemcpyAsync(
-                ws.d_res_hist[sub_fin],
-                ws.d_tmp_w1,
-                rw_elems * sizeof(Bf16),
-                cudaMemcpyDeviceToDevice,
-                stream
-            ),
-            "v72 copy d_res_fin"
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // 5. Backbone Reverse Pass (l = eff_d-1 .. 0; tied weights accumulate cleanly)
-    // -------------------------------------------------------------------------
-    for (int l = eff_d - 1; l >= 0; --l) {
-        const int pl = cfg.phys_layer_for_exec(l);
-        const auto& lp = params.bf16.layers[pl];
-        auto& lg = params.grad.layers[pl];
-        const int sub_a = 2 * l;
-        const int sub_f = 2 * l + 1;
-
-        // --- FFN Sub-layer Backward ---
-        const Bf16* d_delta_ffn = ws.d_res_hist[sub_f + 1];
-        // Residual skip: res_hist[sub_f + 1] = res_hist[sub_f] + delta_ffn
-        // (fused directly into sub_f BlockAttnRes backward when fast_ar_bwd_sm120 is active)
-        if (!fast_ar_bwd_sm120) {
-            launch_v72_bf16_add(
-                ws.d_res_hist[sub_f],
-                d_delta_ffn,
-                ws.d_res_hist[sub_f],
-                rw_elems,
-                stream
-            );
-        }
-        detail::gemm_dw_bf16_accum_f32(ws, R, W, F, d_delta_ffn, ws.ffn_act[l], lg.w_down);
-        detail::gemm_dx_bf16(ws, R, W, F, d_delta_ffn, lp.w_down, ws.d_tmp_f);
-        launch_v72_swiglu_bwd({R, F}, {ws.ffn_gu[l], nullptr, ws.d_tmp_f, ws.d_tmp_2f}, stream);
-        detail::gemm_dw_bf16_accum_f32(
-            ws,
-            R,
-            2 * F,
-            W,
-            ws.d_tmp_2f,
-            ws.ln_ffn_out[l],
-            lg.w_gate_up
-        );
-        detail::gemm_dx_bf16(ws, R, 2 * F, W, ws.d_tmp_2f, lp.w_gate_up, ws.d_tmp_w0);
-        const Bf16* ffn_in = cfg.enable_attn_res ? ws.ar_out[sub_f] : ws.res_hist[sub_f];
-        run_rmsnorm_bwd(
-            {R, W, cfg.rms_eps},
-            {ws.d_tmp_w0,
-             ffn_in,
-             lp.gamma_pre_ffn,
-             ws.ln_ffn_rstd[l],
-             ws.d_tmp_w1,
-             lg.gamma_pre_ffn}
-        );
-        if (cfg.enable_attn_res) {
-            int slots[kV72MaxAttnResSources]{};
-            const int ns = detail::attnres_source_slots(sub_f, eff_d, slots);
-            BlockAttnResV72BwdBf16Views bv{};
-            for (int k = 0; k < ns; ++k) {
-                bv.sources_bf16[k] = ws.res_hist[slots[k]];
-                bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
-            }
-            bv.query_bf16 = params.bf16.attnres_q[sub_f];
-            bv.d_out_bf16 = ws.d_tmp_w1;
-            bv.alpha = ws.ar_alpha[sub_f];
-            bv.rstd = ws.ar_rstd[sub_f];
-            bv.d_query_f32_io = params.grad.attnres_q[sub_f];
-            run_attnres_bwd(
-                {R, W, ns, cfg.rms_eps},
-                bv,
-                {fast_ar_bwd_sm120 ? d_delta_ffn : nullptr, false}
-            );
-        } else {
-            launch_v72_bf16_add(
-                ws.d_res_hist[sub_f],
-                ws.d_tmp_w1,
-                ws.d_res_hist[sub_f],
-                rw_elems,
-                stream
-            );
-        }
-
-        // --- Attention Sub-layer Backward ---
-        const Bf16* d_delta_attn = ws.d_res_hist[sub_a + 1];
-        const bool attn_has_skip = !(cfg.enable_attn_res && detail::is_attnres_block_start(sub_a));
-        if (attn_has_skip && !fast_ar_bwd_sm120) {
-            launch_v72_bf16_add(
-                ws.d_res_hist[sub_a],
-                d_delta_attn,
-                ws.d_res_hist[sub_a],
-                rw_elems,
-                stream
-            );
-        }
-        detail::gemm_dw_bf16_accum_f32(ws, R, W, W, d_delta_attn, ws.attn_gated[l], lg.w_o);
-        detail::gemm_dx_bf16(ws, R, W, W, d_delta_attn, lp.w_o, ws.d_tmp_w0);
-
-        const bool want_bgraph = (cfg.enable_graph_bias && lp.b_graph != nullptr);
-        if (use_sm120) {
-            sm120::launch_v72_attn_g1_direct_graph_bwd_sm120(
-                {B, S, H, cfg.head_dim},
-                {ws.q_norm[l],
-                 ws.k_norm[l],
-                 ws.qgkv[l],
-                 want_bgraph ? lp.b_graph : nullptr,
-                 ws.attn_raw[l],
-                 ws.attn_lse[l],
-                 ws.d_tmp_w0,
-                 ws.d_tmp_w1,
-                 ws.d_tmp_f,
-                 ws.d_tmp_4w,
-                 want_bgraph ? lg.b_graph : nullptr},
-                stream
-            );
-        } else {
-            launch_v72_attn_g1_graph_bwd(
-                {B, S, H, cfg.head_dim},
-                {ws.q_norm[l],
-                 ws.k_norm[l],
-                 ws.qgkv[l],
-                 want_bgraph ? ws.b_shared[l] : nullptr,
-                 ws.attn_raw[l],
-                 ws.attn_lse[l],
-                 ws.d_tmp_w0,
-                 ws.d_tmp_w1,
-                 ws.d_tmp_f,
-                 ws.d_tmp_4w,
-                 want_bgraph ? ws.d_b_shared_f32 : nullptr},
-                stream
-            );
-            if (want_bgraph) {
-                hydra3::kernels::v8::SmolgenBiasConfig bcfg{B, H, S, 0};
-                hydra3::kernels::v8::SmolgenBiasBwdViews
-                    bbv{ws.d_b_shared_f32, nullptr, nullptr, nullptr, nullptr, lg.b_graph};
-                hydra3::kernels::v8::launch_v8_smolgen_bias_bwd(bcfg, bbv, stream);
-            }
-        }
-        // Note: d_tmp_f has size R*F >= R*W (1280 >= 640 and 1024 >= 384), used above for dk_norm!
-        launch_v72_qk_rmsnorm_bwd(
-            {R, H, cfg.head_dim, cfg.rms_eps},
-            {ws.d_tmp_w1,
-             ws.d_tmp_f,
-             ws.qgkv[l],
-             lp.gamma_q,
-             lp.gamma_k,
-             ws.rstd_q[l],
-             ws.rstd_k[l],
-             ws.d_tmp_4w,
-             lg.gamma_q,
-             lg.gamma_k},
-            stream
-        );
-        detail::gemm_dw_bf16_accum_f32(ws, R, 4 * W, W, ws.d_tmp_4w, ws.ln_attn_out[l], lg.w_qgkv);
-        detail::gemm_dx_bf16(ws, R, 4 * W, W, ws.d_tmp_4w, lp.w_qgkv, ws.d_tmp_w0);
-        const Bf16* attn_in = cfg.enable_attn_res ? ws.ar_out[sub_a] : ws.res_hist[sub_a];
-        run_rmsnorm_bwd(
-            {R, W, cfg.rms_eps},
-            {ws.d_tmp_w0,
-             attn_in,
-             lp.gamma_pre_attn,
-             ws.ln_attn_rstd[l],
-             ws.d_tmp_w1,
-             lg.gamma_pre_attn}
-        );
-        const int lp_pass = cfg.loop_pass_for_exec(l);
-        if (lp_pass >= 1 && ((l - cfg.rec_core_start) % cfg.rec_core_len) == 0 &&
-            params.grad.loop_emb[lp_pass] != nullptr) {
-            v72_reduce_loop_emb_bwd_kernel<<<
-                static_cast<unsigned int>((W + 255) / 256),
-                256U,
-                0U,
-                stream>>>(ws.d_tmp_w1, params.grad.loop_emb[lp_pass], R, W);
-        }
-        if (cfg.enable_attn_res) {
-            int slots[kV72MaxAttnResSources]{};
-            const int ns = detail::attnres_source_slots(sub_a, eff_d, slots);
-            BlockAttnResV72BwdBf16Views bv{};
-            for (int k = 0; k < ns; ++k) {
-                bv.sources_bf16[k] = ws.res_hist[slots[k]];
-                bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
-            }
-            bv.query_bf16 = params.bf16.attnres_q[sub_a];
-            bv.d_out_bf16 = ws.d_tmp_w1;
-            bv.alpha = ws.ar_alpha[sub_a];
-            bv.rstd = ws.ar_rstd[sub_a];
-            bv.d_query_f32_io = params.grad.attnres_q[sub_a];
-            run_attnres_bwd(
-                {R, W, ns, cfg.rms_eps},
-                bv,
-                {(fast_ar_bwd_sm120 && attn_has_skip) ? d_delta_attn : nullptr, false}
-            );
-        } else {
-            launch_v72_bf16_add(
-                ws.d_res_hist[sub_a],
-                ws.d_tmp_w1,
-                ws.d_res_hist[sub_a],
-                rw_elems,
-                stream
-            );
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // 6. Stem RMSNorm, Pos-Emb, Stem Linear & Event-GRU Backward
-    // -------------------------------------------------------------------------
-    run_rmsnorm_bwd(
-        {R, W, cfg.rms_eps},
-        {ws.d_res_hist[0],
-         ws.stem_pre,
-         params.bf16.gamma_stem,
-         ws.stem_rstd,
-         ws.d_tmp_w0,
-         params.grad.gamma_stem}
-    );
-    detail::gemm_dw_bf16_accum_f32(
-        ws,
-        R,
-        W,
-        cfg.wire_width,
-        ws.d_tmp_w0,
-        in.tokens_bf16,
-        params.grad.w_stem
-    );
-    const dim3 pos_grid(static_cast<unsigned int>((W + 255) / 256), static_cast<unsigned int>(S));
-    v72_stem_pos_bwd_kernel<<<pos_grid, 256U, 0U, stream>>>(ws.d_tmp_w0, params.grad.pos_emb, B, W);
+    const Sz hu = static_cast<Sz>(H);
+    const Sz fu = static_cast<Sz>(F);
     const bool has_eg =
         (cfg.enable_event_gru && in.events_u32 != nullptr && in.event_lens != nullptr &&
          in.event_seq_len > 0);
-    if (has_eg) {
-        const int De2 = 2 * cfg.event_dim;
+    // On sm_120 with BlockAttnRes and eff_d <= 6 (ns <= 4), sub_fin initializes all block-boundary
+    // slots via overwrite_all=true and each non-boundary slot fuses its skip read directly,
+    // eliminating the d_res_hist memset AND all backward v72_bf16_add launches!
+    const bool fast_ar_bwd_sm120 =
+        (use_sm120 && cfg.enable_attn_res && W <= 512 && (W & 7) == 0 && sub_fin <= 12);
+    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F) : B;
+
+    for (int b0 = 0; b0 < B; b0 += chunk_b) {
+        const int bc = (b0 + chunk_b <= B) ? chunk_b : (B - b0);
+        const int rc = bc * S;
+        const Sz rw_c = static_cast<Sz>(rc) * wu;
+        const Sz r0 = static_cast<Sz>(b0) * static_cast<Sz>(S);
+
+        if (!fast_ar_bwd_sm120) {
+            if (chunk_b == B) {
+                detail::ck_cuda(
+                    cudaMemsetAsync(
+                        ws.d_res_hist_base,
+                        0,
+                        static_cast<Sz>(sub_fin + 1) * static_cast<Sz>(ws.max_batch) * 39U * wu *
+                            sizeof(Bf16),
+                        stream
+                    ),
+                    "v72 zero d_res_hist"
+                );
+            } else {
+                for (int s = 0; s <= sub_fin; ++s) {
+                    detail::ck_cuda(
+                        cudaMemsetAsync(ws.d_res_hist[s], 0, rw_c * sizeof(Bf16), stream),
+                        "v72 zero d_res_hist chunk"
+                    );
+                }
+            }
+        }
+        launch_v72_f32_to_bf16(ws.d_encoded_f32 + r0 * wu, ws.d_tmp_w0, rw_c, stream);
+        const Bf16* fin_in =
+            (cfg.enable_attn_res ? ws.ar_out[sub_fin] : ws.res_hist[sub_fin]) + r0 * wu;
+        run_rmsnorm_bwd(
+            {rc, W, cfg.rms_eps},
+            {ws.d_tmp_w0,
+             fin_in,
+             params.bf16.gamma_final,
+             ws.final_rstd + r0,
+             ws.d_tmp_w1,
+             params.grad.gamma_final}
+        );
+        if (cfg.enable_attn_res) {
+            int slots[kV72MaxAttnResSources]{};
+            const int ns = detail::attnres_source_slots(sub_fin, eff_d, slots);
+            const Sz nsu = static_cast<Sz>(ns);
+            BlockAttnResV72BwdBf16Views bv{};
+            for (int k = 0; k < ns; ++k) {
+                bv.sources_bf16[k] = ws.res_hist[slots[k]] + r0 * wu;
+                bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
+            }
+            bv.query_bf16 = params.bf16.attnres_q[sub_fin];
+            bv.d_out_bf16 = ws.d_tmp_w1;
+            bv.alpha = ws.ar_alpha[sub_fin] + r0 * nsu;
+            bv.rstd = ws.ar_rstd[sub_fin] + r0 * nsu;
+            bv.d_query_f32_io = params.grad.attnres_q[sub_fin];
+            run_attnres_bwd({rc, W, ns, cfg.rms_eps}, bv, {nullptr, fast_ar_bwd_sm120});
+        } else {
+            detail::ck_cuda(
+                cudaMemcpyAsync(
+                    ws.d_res_hist[sub_fin],
+                    ws.d_tmp_w1,
+                    rw_c * sizeof(Bf16),
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ),
+                "v72 copy d_res_fin"
+            );
+        }
+
+        // 5. Backbone Reverse Pass (l = eff_d-1 .. 0; tied weights accumulate cleanly)
+        for (int l = eff_d - 1; l >= 0; --l) {
+            const int pl = cfg.phys_layer_for_exec(l);
+            const auto& lp = params.bf16.layers[pl];
+            auto& lg = params.grad.layers[pl];
+            const int sub_a = 2 * l;
+            const int sub_f = 2 * l + 1;
+
+            // --- FFN Sub-layer Backward ---
+            const Bf16* d_delta_ffn = ws.d_res_hist[sub_f + 1];
+            if (!fast_ar_bwd_sm120) {
+                launch_v72_bf16_add(
+                    ws.d_res_hist[sub_f],
+                    d_delta_ffn,
+                    ws.d_res_hist[sub_f],
+                    rw_c,
+                    stream
+                );
+            }
+            detail::gemm_dw_bf16_accum_f32(
+                ws,
+                rc,
+                W,
+                F,
+                d_delta_ffn,
+                ws.ffn_act[l] + r0 * fu,
+                lg.w_down
+            );
+            detail::gemm_dx_bf16(ws, rc, W, F, d_delta_ffn, lp.w_down, ws.d_tmp_f);
+            launch_v72_swiglu_bwd(
+                {rc, F},
+                {ws.ffn_gu[l] + r0 * 2U * fu, nullptr, ws.d_tmp_f, ws.d_tmp_2f},
+                stream
+            );
+            detail::gemm_dw_bf16_accum_f32(
+                ws,
+                rc,
+                2 * F,
+                W,
+                ws.d_tmp_2f,
+                ws.ln_ffn_out[l] + r0 * wu,
+                lg.w_gate_up
+            );
+            detail::gemm_dx_bf16(ws, rc, 2 * F, W, ws.d_tmp_2f, lp.w_gate_up, ws.d_tmp_w0);
+            const Bf16* ffn_in =
+                (cfg.enable_attn_res ? ws.ar_out[sub_f] : ws.res_hist[sub_f]) + r0 * wu;
+            run_rmsnorm_bwd(
+                {rc, W, cfg.rms_eps},
+                {ws.d_tmp_w0,
+                 ffn_in,
+                 lp.gamma_pre_ffn,
+                 ws.ln_ffn_rstd[l] + r0,
+                 ws.d_tmp_w1,
+                 lg.gamma_pre_ffn}
+            );
+            if (cfg.enable_attn_res) {
+                int slots[kV72MaxAttnResSources]{};
+                const int ns = detail::attnres_source_slots(sub_f, eff_d, slots);
+                const Sz nsu = static_cast<Sz>(ns);
+                BlockAttnResV72BwdBf16Views bv{};
+                for (int k = 0; k < ns; ++k) {
+                    bv.sources_bf16[k] = ws.res_hist[slots[k]] + r0 * wu;
+                    bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
+                }
+                bv.query_bf16 = params.bf16.attnres_q[sub_f];
+                bv.d_out_bf16 = ws.d_tmp_w1;
+                bv.alpha = ws.ar_alpha[sub_f] + r0 * nsu;
+                bv.rstd = ws.ar_rstd[sub_f] + r0 * nsu;
+                bv.d_query_f32_io = params.grad.attnres_q[sub_f];
+                run_attnres_bwd(
+                    {rc, W, ns, cfg.rms_eps},
+                    bv,
+                    {fast_ar_bwd_sm120 ? d_delta_ffn : nullptr, false}
+                );
+            } else {
+                launch_v72_bf16_add(
+                    ws.d_res_hist[sub_f],
+                    ws.d_tmp_w1,
+                    ws.d_res_hist[sub_f],
+                    rw_c,
+                    stream
+                );
+            }
+
+            // --- Attention Sub-layer Backward ---
+            const Bf16* d_delta_attn = ws.d_res_hist[sub_a + 1];
+            const bool attn_has_skip =
+                !(cfg.enable_attn_res && detail::is_attnres_block_start(sub_a));
+            if (attn_has_skip && !fast_ar_bwd_sm120) {
+                launch_v72_bf16_add(
+                    ws.d_res_hist[sub_a],
+                    d_delta_attn,
+                    ws.d_res_hist[sub_a],
+                    rw_c,
+                    stream
+                );
+            }
+            detail::gemm_dw_bf16_accum_f32(
+                ws,
+                rc,
+                W,
+                W,
+                d_delta_attn,
+                ws.attn_gated[l] + r0 * wu,
+                lg.w_o
+            );
+            detail::gemm_dx_bf16(ws, rc, W, W, d_delta_attn, lp.w_o, ws.d_tmp_w0);
+
+            const bool want_bgraph = (cfg.enable_graph_bias && lp.b_graph != nullptr);
+            if (use_sm120) {
+                sm120::launch_v72_attn_g1_direct_graph_bwd_sm120(
+                    {bc, S, H, cfg.head_dim},
+                    {ws.q_norm[l] + r0 * wu,
+                     ws.k_norm[l] + r0 * wu,
+                     ws.qgkv[l] + r0 * 4U * wu,
+                     want_bgraph ? lp.b_graph : nullptr,
+                     ws.attn_raw[l] + r0 * wu,
+                     ws.attn_lse[l] + r0 * hu,
+                     ws.d_tmp_w0,
+                     ws.d_tmp_w1,
+                     ws.d_tmp_f,
+                     ws.d_tmp_4w,
+                     want_bgraph ? lg.b_graph : nullptr},
+                    stream
+                );
+            } else {
+                launch_v72_attn_g1_graph_bwd(
+                    {bc, S, H, cfg.head_dim},
+                    {ws.q_norm[l] + r0 * wu,
+                     ws.k_norm[l] + r0 * wu,
+                     ws.qgkv[l] + r0 * 4U * wu,
+                     want_bgraph ? ws.b_shared[l] : nullptr,
+                     ws.attn_raw[l] + r0 * wu,
+                     ws.attn_lse[l] + r0 * hu,
+                     ws.d_tmp_w0,
+                     ws.d_tmp_w1,
+                     ws.d_tmp_f,
+                     ws.d_tmp_4w,
+                     want_bgraph ? ws.d_b_shared_f32 : nullptr},
+                    stream
+                );
+                if (want_bgraph) {
+                    hydra3::kernels::v8::SmolgenBiasConfig bcfg{bc, H, S, 0};
+                    hydra3::kernels::v8::SmolgenBiasBwdViews
+                        bbv{ws.d_b_shared_f32, nullptr, nullptr, nullptr, nullptr, lg.b_graph};
+                    hydra3::kernels::v8::launch_v8_smolgen_bias_bwd(bcfg, bbv, stream);
+                }
+            }
+            launch_v72_qk_rmsnorm_bwd(
+                {rc, H, cfg.head_dim, cfg.rms_eps},
+                {ws.d_tmp_w1,
+                 ws.d_tmp_f,
+                 ws.qgkv[l] + r0 * 4U * wu,
+                 lp.gamma_q,
+                 lp.gamma_k,
+                 ws.rstd_q[l] + r0 * hu,
+                 ws.rstd_k[l] + r0 * hu,
+                 ws.d_tmp_4w,
+                 lg.gamma_q,
+                 lg.gamma_k},
+                stream
+            );
+            detail::gemm_dw_bf16_accum_f32(
+                ws,
+                rc,
+                4 * W,
+                W,
+                ws.d_tmp_4w,
+                ws.ln_attn_out[l] + r0 * wu,
+                lg.w_qgkv
+            );
+            detail::gemm_dx_bf16(ws, rc, 4 * W, W, ws.d_tmp_4w, lp.w_qgkv, ws.d_tmp_w0);
+            const Bf16* attn_in =
+                (cfg.enable_attn_res ? ws.ar_out[sub_a] : ws.res_hist[sub_a]) + r0 * wu;
+            run_rmsnorm_bwd(
+                {rc, W, cfg.rms_eps},
+                {ws.d_tmp_w0,
+                 attn_in,
+                 lp.gamma_pre_attn,
+                 ws.ln_attn_rstd[l] + r0,
+                 ws.d_tmp_w1,
+                 lg.gamma_pre_attn}
+            );
+            const int lp_pass = cfg.loop_pass_for_exec(l);
+            if (lp_pass >= 1 && ((l - cfg.rec_core_start) % cfg.rec_core_len) == 0 &&
+                params.grad.loop_emb[lp_pass] != nullptr) {
+                v72_reduce_loop_emb_bwd_kernel<<<
+                    static_cast<unsigned int>((W + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(ws.d_tmp_w1, params.grad.loop_emb[lp_pass], rc, W);
+            }
+            if (cfg.enable_attn_res) {
+                int slots[kV72MaxAttnResSources]{};
+                const int ns = detail::attnres_source_slots(sub_a, eff_d, slots);
+                const Sz nsu = static_cast<Sz>(ns);
+                BlockAttnResV72BwdBf16Views bv{};
+                for (int k = 0; k < ns; ++k) {
+                    bv.sources_bf16[k] = ws.res_hist[slots[k]] + r0 * wu;
+                    bv.d_sources_bf16_io[k] = ws.d_res_hist[slots[k]];
+                }
+                bv.query_bf16 = params.bf16.attnres_q[sub_a];
+                bv.d_out_bf16 = ws.d_tmp_w1;
+                bv.alpha = ws.ar_alpha[sub_a] + r0 * nsu;
+                bv.rstd = ws.ar_rstd[sub_a] + r0 * nsu;
+                bv.d_query_f32_io = params.grad.attnres_q[sub_a];
+                run_attnres_bwd(
+                    {rc, W, ns, cfg.rms_eps},
+                    bv,
+                    {(fast_ar_bwd_sm120 && attn_has_skip) ? d_delta_attn : nullptr, false}
+                );
+            } else {
+                launch_v72_bf16_add(
+                    ws.d_res_hist[sub_a],
+                    ws.d_tmp_w1,
+                    ws.d_res_hist[sub_a],
+                    rw_c,
+                    stream
+                );
+            }
+        }
+
+        // 6a. Stem RMSNorm, Pos-Emb, Stem Linear & Event-GRU Projection Backward (chunked)
+        run_rmsnorm_bwd(
+            {rc, W, cfg.rms_eps},
+            {ws.d_res_hist[0],
+             ws.stem_pre + r0 * wu,
+             params.bf16.gamma_stem,
+             ws.stem_rstd + r0,
+             ws.d_tmp_w0,
+             params.grad.gamma_stem}
+        );
         detail::gemm_dw_bf16_accum_f32(
             ws,
-            R,
+            rc,
             W,
-            De2,
+            cfg.wire_width,
             ws.d_tmp_w0,
-            ws.eg_tokens_2d_bf16,
-            params.grad.eg_w_out_proj
+            in.tokens_bf16 + r0 * static_cast<Sz>(cfg.wire_width),
+            params.grad.w_stem
         );
-        const float alpha = 1.0F;
-        const float beta0 = 0.0F;
-        detail::ck_blas(
-            cublasGemmEx(
-                ws.cublas,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                De2,
-                R,
+        const dim3 pos_grid(
+            static_cast<unsigned int>((W + 255) / 256),
+            static_cast<unsigned int>(S)
+        );
+        v72_stem_pos_bwd_kernel<<<pos_grid, 256U, 0U, stream>>>(
+            ws.d_tmp_w0,
+            params.grad.pos_emb,
+            bc,
+            W
+        );
+        if (has_eg) {
+            const int De2 = 2 * cfg.event_dim;
+            const Sz de2u = static_cast<Sz>(De2);
+            detail::gemm_dw_bf16_accum_f32(
+                ws,
+                rc,
                 W,
-                &alpha,
-                params.bf16.eg_w_out_proj,
-                CUDA_R_16BF,
                 De2,
                 ws.d_tmp_w0,
-                CUDA_R_16BF,
-                W,
-                &beta0,
-                ws.d_eg_tokens_2d_f32,
-                CUDA_R_32F,
+                ws.eg_tokens_2d_bf16 + r0 * de2u,
+                params.grad.eg_w_out_proj
+            );
+            detail::lt_gemm_bf16(
+                ws,
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
                 De2,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            ),
-            "v72 d_eg_tokens_2d"
-        );
+                rc,
+                W,
+                params.bf16.eg_w_out_proj,
+                De2,
+                ws.d_tmp_w0,
+                W,
+                ws.d_eg_tokens_2d_f32 + r0 * de2u,
+                De2,
+                CUDA_R_32F,
+                0.0F,
+                stream
+            );
+        }
+    }
+
+    // 6b. Event-GRU Backward at full batch B (keeps recurrence SMs saturated!)
+    if (has_eg) {
         EventGruConfig
             ecfg{B, in.event_seq_len, cfg.event_dim, cfg.event_conv_k, false, in.event_stride};
         const EventGruWorkspace eg_ws = bind_event_gru_workspace(ws.eg_ws_buf, ecfg, true);

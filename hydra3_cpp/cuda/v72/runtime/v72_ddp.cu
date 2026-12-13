@@ -1492,74 +1492,6 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      rk.style6},
                     rk.stream
                 );
-                if (!critic_only) {
-                    v72_model_forward(rk.actor_ema, rk.ws_a, fin_a, fout_a, false, rk.stream);
-                    launch_v72_logsoftmax_sample(
-                        {B, 0.0F, 0ULL},
-                        {fout_a.action_logits,
-                         nullptr,
-                         fin_a.offsets,
-                         fin_a.legal_count,
-                         rk.ema_lp + tu * cc,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr},
-                        rk.stream
-                    );
-                    if (want_bc_fwd) {
-                        v72_model_forward(rk.actor_bc, rk.ws_a, fin_a, fout_a, false, rk.stream);
-                        launch_v72_logsoftmax_sample(
-                            {B, 0.0F, 0ULL},
-                            {fout_a.action_logits,
-                             nullptr,
-                             fin_a.offsets,
-                             fin_a.legal_count,
-                             rk.bc_lp + tu * cc,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr},
-                            rk.stream
-                        );
-                    }
-                }
-
-                V72ForwardInput fin_q = fin_a;
-                fin_q.tokens_bf16 =
-                    reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
-                fin_q.cd1_row_sums_4 = nullptr;
-                fin_q.cd1_col_sums_37 = nullptr;
-                fin_q.skip_value_head = false;
-                fin_q.q_payoff = payoff_vec;
-                V72ForwardOutput fout_q{};
-                v72_model_forward(rk.privq_ema, rk.ws_q, fin_q, fout_q, false, rk.stream);
-                launch_v72_extract_act_rank4_probs(
-                    B,
-                    fout_q.rank4_logits,
-                    rk.v_rk4_act + tu * b * 4U,
-                    rk.stream
-                );
-                ck(cudaMemcpyAsync(
-                       rk.qp + tu * cc,
-                       fout_q.action_logits,
-                       static_cast<Sz>(tc) * 4U,
-                       cudaMemcpyDeviceToDevice,
-                       rk.stream
-                   ),
-                   "qp");
-                launch_v72_compute_v_exp(
-                    B,
-                    {fin_a.offsets,
-                     fin_a.legal_count,
-                     rk.old_lp + tu * cc,
-                     rk.qp + tu * cc,
-                     rk.ve + tu * b,
-                     rk.ch + tu * b,
-                     rk.q_ch + tu * b},
-                    rk.stream
-                );
-
                 rk.batch->step_cohort_async(rk.acts, rk.stream, true);
                 rk.batch->extract_lane_rollout_meta_async(rk.m_post, B, rk.stream);
                 v72_ddp_reward_delta4_kernel<<<
@@ -1583,6 +1515,108 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      cfg.score_shaping_weight}
                 );
                 rk.batch->reset_done_lanes_async(rk.next_epoch_seed(), rk.stream);
+            }
+
+            // Model-grouped post-rollout L2 sweeps (privq_ema -> actor_ema -> optional actor_bc)
+            // Keeps each 27 MB model's BF16 weights hot inside GH200's 50 MB L2 across all T steps!
+            for (int t = 0; t < T; ++t) {
+                const Sz tu = static_cast<Sz>(t);
+                const int tc = rk.tc_t[tu];
+                if (tc <= 0) {
+                    continue;
+                }
+                const int max_ev = rk.ev_t[tu];
+                V72ForwardInput fin_q{};
+                fin_q.batch = B;
+                fin_q.total_cands = tc;
+                fin_q.tokens_bf16 =
+                    reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
+                fin_q.offsets = rk.offs + tu * b;
+                fin_q.legal_count = rk.lc + tu * b;
+                fin_q.events_u32 =
+                    (qcfg.enable_event_gru && max_ev > 0) ? (rk.ev_u32 + tu * b * 72U) : nullptr;
+                fin_q.event_lens =
+                    (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
+                fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                fin_q.skip_value_head = false;
+                fin_q.q_payoff = payoff_vec;
+                V72ForwardOutput fout_q{};
+                v72_model_forward(rk.privq_ema, rk.ws_q, fin_q, fout_q, false, rk.stream);
+                launch_v72_extract_act_rank4_probs(
+                    B,
+                    fout_q.rank4_logits,
+                    rk.v_rk4_act + tu * b * 4U,
+                    rk.stream
+                );
+                ck(cudaMemcpyAsync(
+                       rk.qp + tu * cc,
+                       fout_q.action_logits,
+                       static_cast<Sz>(tc) * 4U,
+                       cudaMemcpyDeviceToDevice,
+                       rk.stream
+                   ),
+                   "qp");
+                launch_v72_compute_v_exp(
+                    B,
+                    {fin_q.offsets,
+                     fin_q.legal_count,
+                     rk.old_lp + tu * cc,
+                     rk.qp + tu * cc,
+                     rk.ve + tu * b,
+                     rk.ch + tu * b,
+                     rk.q_ch + tu * b},
+                    rk.stream
+                );
+            }
+            auto run_ddp_ref_sweep = [&](const V72ModelParams& ref_m, float* dst_lp) {
+                for (int t = 0; t < T; ++t) {
+                    const Sz tu = static_cast<Sz>(t);
+                    const int tc = rk.tc_t[tu];
+                    if (tc <= 0) {
+                        continue;
+                    }
+                    const int max_ev = rk.ev_t[tu];
+                    V72ForwardInput fin_r{};
+                    fin_r.batch = B;
+                    fin_r.total_cands = tc;
+                    fin_r.tokens_bf16 =
+                        reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                    fin_r.desc_i8 = rk.desc_c + tu * cc * 16U;
+                    fin_r.offsets = rk.offs + tu * b;
+                    fin_r.legal_count = rk.lc + tu * b;
+                    fin_r.events_u32 = (acfg.enable_event_gru && max_ev > 0)
+                        ? (rk.ev_u32 + tu * b * 72U)
+                        : nullptr;
+                    fin_r.event_lens =
+                        (acfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                    fin_r.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
+                    fin_r.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_r.skip_value_head = true;
+                    fin_r.skip_belief_heads = true;
+                    V72ForwardOutput fout_r{};
+                    v72_model_forward(ref_m, rk.ws_a, fin_r, fout_r, false, rk.stream);
+                    launch_v72_logsoftmax_sample(
+                        {B, 0.0F, 0ULL},
+                        {fout_r.action_logits,
+                         nullptr,
+                         fin_r.offsets,
+                         fin_r.legal_count,
+                         dst_lp + tu * cc,
+                         nullptr,
+                         nullptr,
+                         nullptr,
+                         nullptr},
+                        rk.stream
+                    );
+                }
+            };
+            if (!critic_only) {
+                run_ddp_ref_sweep(rk.actor_ema, rk.ema_lp);
+                if (want_bc_fwd) {
+                    run_ddp_ref_sweep(rk.actor_bc, rk.bc_lp);
+                }
             }
             // Post-horizon PrivQCritic EMA value-only forward -> exact 4-seat truncation bootstrap
             rk.batch->extract_lane_rollout_meta_async(rk.m_post, B, rk.stream);

@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(128, 8) v72_qk_rmsnorm_fwd_kernel(
     }
 }
 
-__global__ void __launch_bounds__(128, 6) v72_qk_rmsnorm_bwd_kernel(
+__global__ void __launch_bounds__(128, 8) v72_qk_rmsnorm_bwd_kernel(
     QkRmsNormV72Config cfg,
     QkRmsNormV72BwdViews v
 ) {
@@ -152,17 +152,29 @@ __global__ void __launch_bounds__(128, 6) v72_qk_rmsnorm_bwd_kernel(
     const Bf16* gptr = is_k ? v.gamma_k_bf16 : v.gamma_q_bf16;
     const float* rstd_base = is_k ? v.rstd_k : v.rstd_q;
 
+    // Keep gamma packed as uint4 (4 regs instead of 8 FP32 regs) to raise occupancy!
     const uint4 gv = *reinterpret_cast<const uint4*>(gptr + col);
-    const float2 g0 = u32_to_f2(gv.x);
-    const float2 g1 = u32_to_f2(gv.y);
-    const float2 g2 = u32_to_f2(gv.z);
-    const float2 g3 = u32_to_f2(gv.w);
 
     float dg[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
     const int rows_per_split = (cfg.rows + kQkBwdRowSplits - 1) / kQkBwdRowSplits;
     const int r_beg = split * rows_per_split;
     const int r_end = (r_beg + rows_per_split < cfg.rows) ? (r_beg + rows_per_split) : cfg.rows;
+
+    auto acc_pair = [&](U32 xu, U32 du, U32 gu, float rstd, float& dg0, float& dg1) -> float {
+        const float2 xf = u32_to_f2(xu);
+        const float2 df = u32_to_f2(du);
+        const float2 gf = u32_to_f2(gu);
+        dg0 = fmaf(df.x * xf.x, rstd, dg0);
+        dg1 = fmaf(df.y * xf.y, rstd, dg1);
+        return fmaf(df.x * gf.x, xf.x, df.y * gf.y * xf.y);
+    };
+    auto out_pair = [&](U32 xu, U32 du, U32 gu, float rstd, float c) -> U32 {
+        const float2 xf = u32_to_f2(xu);
+        const float2 df = u32_to_f2(du);
+        const float2 gf = u32_to_f2(gu);
+        return f2_to_u32(rstd * fmaf(-xf.x, c, df.x * gf.x), rstd * fmaf(-xf.y, c, df.y * gf.y));
+    };
 
     for (int r = r_beg + row_lane; r < r_end; r += 16) {
         const Sz rs = static_cast<Sz>(r);
@@ -171,48 +183,24 @@ __global__ void __launch_bounds__(128, 6) v72_qk_rmsnorm_bwd_kernel(
         const uint4 dyv = *reinterpret_cast<const uint4*>(dy_base + rs * w + col);
         const float rstd = rstd_base[rs * static_cast<Sz>(cfg.heads) + static_cast<Sz>(h)];
 
-        const float2 x0 = u32_to_f2(xv.x);
-        const float2 x1 = u32_to_f2(xv.y);
-        const float2 x2 = u32_to_f2(xv.z);
-        const float2 x3 = u32_to_f2(xv.w);
-        const float2 d0 = u32_to_f2(dyv.x);
-        const float2 d1 = u32_to_f2(dyv.y);
-        const float2 d2 = u32_to_f2(dyv.z);
-        const float2 d3 = u32_to_f2(dyv.w);
+        float dot = acc_pair(xv.x, dyv.x, gv.x, rstd, dg[0], dg[1]);
+        dot += acc_pair(xv.y, dyv.y, gv.y, rstd, dg[2], dg[3]);
+        dot += acc_pair(xv.z, dyv.z, gv.z, rstd, dg[4], dg[5]);
+        dot += acc_pair(xv.w, dyv.w, gv.w, rstd, dg[6], dg[7]);
 
-        const float p0x = d0.x * g0.x;
-        const float p0y = d0.y * g0.y;
-        const float p1x = d1.x * g1.x;
-        const float p1y = d1.y * g1.y;
-        const float p2x = d2.x * g2.x;
-        const float p2y = d2.y * g2.y;
-        const float p3x = d3.x * g3.x;
-        const float p3y = d3.y * g3.y;
-
-        dg[0] += d0.x * x0.x * rstd;
-        dg[1] += d0.y * x0.y * rstd;
-        dg[2] += d1.x * x1.x * rstd;
-        dg[3] += d1.y * x1.y * rstd;
-        dg[4] += d2.x * x2.x * rstd;
-        dg[5] += d2.y * x2.y * rstd;
-        dg[6] += d3.x * x3.x * rstd;
-        dg[7] += d3.y * x3.y * rstd;
-
-        const float dot = subwarp8_sum(
-            p0x * x0.x + p0y * x0.y + p1x * x1.x + p1y * x1.y + p2x * x2.x + p2y * x2.y +
-            p3x * x3.x + p3y * x3.y
-        );
+        dot = subwarp8_sum(dot);
         const float c = dot * rstd * rstd * (1.0F / 64.0F);
         const uint4 dxv = make_uint4(
-            f2_to_u32(rstd * (p0x - x0.x * c), rstd * (p0y - x0.y * c)),
-            f2_to_u32(rstd * (p1x - x1.x * c), rstd * (p1y - x1.y * c)),
-            f2_to_u32(rstd * (p2x - x2.x * c), rstd * (p2y - x2.y * c)),
-            f2_to_u32(rstd * (p3x - x3.x * c), rstd * (p3y - x3.y * c))
+            out_pair(xv.x, dyv.x, gv.x, rstd, c),
+            out_pair(xv.y, dyv.y, gv.y, rstd, c),
+            out_pair(xv.z, dyv.z, gv.z, rstd, c),
+            out_pair(xv.w, dyv.w, gv.w, rstd, c)
         );
         *reinterpret_cast<uint4*>(v.dqgkv_bf16_io + rs * (4U * w) + qgkv_slot_off + col) = dxv;
     }
 
-    __shared__ float s_dg[16][64];
+    // Pad stride to 65 to eliminate 16-way SMEM bank conflicts in epilogue reduction.
+    __shared__ float s_dg[16][65];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         s_dg[row_lane][sub * 8 + k] = dg[k];

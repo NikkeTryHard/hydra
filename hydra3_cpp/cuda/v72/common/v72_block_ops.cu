@@ -34,7 +34,57 @@ __device__ __forceinline__ float warp_max(float v) noexcept {
 }
 
 __device__ __forceinline__ float sigmoidf_fast(float x) noexcept {
-    return 1.0F / (1.0F + __expf(-x));
+    return __frcp_rn(1.0F + __expf(-x));
+}
+
+__device__ __forceinline__ std::uint32_t swiglu_fwd_pair(
+    std::uint32_t pg,
+    std::uint32_t pu
+) noexcept {
+    const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pg));
+    const float2 u = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pu));
+    const __nv_bfloat162 y =
+        __floats2bfloat162_rn(g.x * sigmoidf_fast(g.x) * u.x, g.y * sigmoidf_fast(g.y) * u.y);
+    return *reinterpret_cast<const std::uint32_t*>(&y);
+}
+
+__device__ __forceinline__ void swiglu_bwd_pair(
+    std::uint32_t pg,
+    std::uint32_t pu,
+    std::uint32_t pdy,
+    std::uint32_t& dg_out,
+    std::uint32_t& du_out
+) noexcept {
+    const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pg));
+    const float2 u = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pu));
+    const float2 dy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pdy));
+    const float s0 = sigmoidf_fast(g.x);
+    const float s1 = sigmoidf_fast(g.y);
+    const float dsilu0 = s0 * (1.0F + g.x * (1.0F - s0));
+    const float dsilu1 = s1 * (1.0F + g.y * (1.0F - s1));
+    const __nv_bfloat162 dg = __floats2bfloat162_rn(dy.x * u.x * dsilu0, dy.y * u.y * dsilu1);
+    const __nv_bfloat162 du = __floats2bfloat162_rn(dy.x * g.x * s0, dy.y * g.y * s1);
+    dg_out = *reinterpret_cast<const std::uint32_t*>(&dg);
+    du_out = *reinterpret_cast<const std::uint32_t*>(&du);
+}
+
+__device__ __forceinline__ std::uint32_t add2_bf16(std::uint32_t a, std::uint32_t b) noexcept {
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    const __nv_bfloat162 o = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+    return *reinterpret_cast<const std::uint32_t*>(&o);
+}
+
+__device__ __forceinline__ std::uint32_t add3_bf16(
+    std::uint32_t a,
+    std::uint32_t b,
+    std::uint32_t c
+) noexcept {
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    const float2 fc = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&c));
+    const __nv_bfloat162 o = __floats2bfloat162_rn(fa.x + fb.x + fc.x, fa.y + fb.y + fc.y);
+    return *reinterpret_cast<const std::uint32_t*>(&o);
 }
 
 // 1 warp per row, vectorized uint4 (8 BF16s = 16B per load/store).
@@ -174,6 +224,103 @@ __global__ void __launch_bounds__(kBlkThreads, 4) v72_rmsnorm_bwd_kernel(
             if (dg != 0.0F) {
                 atomicAdd(&v.d_gamma_f32_acc[col], dg);
             }
+        }
+    }
+}
+
+// Vectorized 16B (8xBF16) zero-division 2D SwiGLU forward (for ff % 8 == 0).
+__global__ void __launch_bounds__(128, 8) v72_swiglu_fwd_vec8_kernel(
+    SwiGluV72Config cfg,
+    SwiGluV72Views v
+) {
+    const int ff8 = cfg.ff >> 3;
+    const int col8 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (col8 >= ff8) {
+        return;
+    }
+    const std::size_t ffs = static_cast<std::size_t>(cfg.ff);
+    for (int row = static_cast<int>(blockIdx.y); row < cfg.rows;
+         row += static_cast<int>(gridDim.y)) {
+        const std::size_t rs = static_cast<std::size_t>(row);
+        const auto* gu8 = reinterpret_cast<const uint4*>(v.gate_up + rs * 2U * ffs);
+        auto* out8 = reinterpret_cast<uint4*>(v.out + rs * ffs);
+        const uint4 g = gu8[col8];
+        const uint4 u = gu8[ff8 + col8];
+        out8[col8] = make_uint4(
+            swiglu_fwd_pair(g.x, u.x),
+            swiglu_fwd_pair(g.y, u.y),
+            swiglu_fwd_pair(g.z, u.z),
+            swiglu_fwd_pair(g.w, u.w)
+        );
+    }
+}
+
+// Vectorized 16B (8xBF16) zero-division 2D SwiGLU backward (for ff % 8 == 0).
+__global__ void __launch_bounds__(128, 8) v72_swiglu_bwd_vec8_kernel(
+    SwiGluV72Config cfg,
+    SwiGluV72Views v
+) {
+    const int ff8 = cfg.ff >> 3;
+    const int col8 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (col8 >= ff8) {
+        return;
+    }
+    const std::size_t ffs = static_cast<std::size_t>(cfg.ff);
+    for (int row = static_cast<int>(blockIdx.y); row < cfg.rows;
+         row += static_cast<int>(gridDim.y)) {
+        const std::size_t rs = static_cast<std::size_t>(row);
+        const auto* gu8 = reinterpret_cast<const uint4*>(v.gate_up + rs * 2U * ffs);
+        const auto* dy8 = reinterpret_cast<const uint4*>(v.d_out + rs * ffs);
+        auto* dgu8 = reinterpret_cast<uint4*>(v.d_gate_up + rs * 2U * ffs);
+        const uint4 g = gu8[col8];
+        const uint4 u = gu8[ff8 + col8];
+        const uint4 dy = dy8[col8];
+        uint4 dg{};
+        uint4 du{};
+        swiglu_bwd_pair(g.x, u.x, dy.x, dg.x, du.x);
+        swiglu_bwd_pair(g.y, u.y, dy.y, dg.y, du.y);
+        swiglu_bwd_pair(g.z, u.z, dy.z, dg.z, du.z);
+        swiglu_bwd_pair(g.w, u.w, dy.w, dg.w, du.w);
+        dgu8[col8] = dg;
+        dgu8[ff8 + col8] = du;
+    }
+}
+
+// Vectorized 16B (8xBF16) zero-modulo 2D Stem Fuse Add (for width % 8 == 0).
+__global__ void __launch_bounds__(256, 4) v72_stem_fuse_add_vec8_kernel(
+    StemFuseV72Config cfg,
+    StemFuseV72Views v
+) {
+    const std::size_t seq_w8 =
+        static_cast<std::size_t>(cfg.seq_len) * static_cast<std::size_t>(cfg.width >> 3);
+    const std::size_t c8 =
+        static_cast<std::size_t>(blockIdx.x) * 256U + static_cast<std::size_t>(threadIdx.x);
+    if (c8 >= seq_w8) {
+        return;
+    }
+    const auto* rl8 = reinterpret_cast<const uint4*>(v.role_emb);
+    const uint4 r = rl8[c8];
+    const auto* sp8 = reinterpret_cast<const uint4*>(v.spatial_proj);
+    const auto* ev8 = reinterpret_cast<const uint4*>(v.event_proj);
+    auto* out8 = reinterpret_cast<uint4*>(v.out);
+    for (int b = static_cast<int>(blockIdx.y); b < cfg.batch; b += static_cast<int>(gridDim.y)) {
+        const std::size_t idx = static_cast<std::size_t>(b) * seq_w8 + c8;
+        const uint4 s = sp8[idx];
+        if (ev8 != nullptr) {
+            const uint4 e = ev8[idx];
+            out8[idx] = make_uint4(
+                add3_bf16(s.x, r.x, e.x),
+                add3_bf16(s.y, r.y, e.y),
+                add3_bf16(s.z, r.z, e.z),
+                add3_bf16(s.w, r.w, e.w)
+            );
+        } else {
+            out8[idx] = make_uint4(
+                add2_bf16(s.x, r.x),
+                add2_bf16(s.y, r.y),
+                add2_bf16(s.z, r.z),
+                add2_bf16(s.w, r.w)
+            );
         }
     }
 }
@@ -416,6 +563,14 @@ void launch_v72_swiglu_fwd(
     if ((cfg.ff & 1) != 0 || cfg.ff <= 0) {
         throw std::invalid_argument("v72_swiglu_fwd requires even ff > 0");
     }
+    if ((cfg.ff & 7) == 0) {
+        const int ff8 = cfg.ff >> 3;
+        const unsigned int gx = static_cast<unsigned int>((ff8 + 127) / 128);
+        const unsigned int gy = static_cast<unsigned int>((cfg.rows < 65535) ? cfg.rows : 65535);
+        v72_swiglu_fwd_vec8_kernel<<<dim3(gx, gy), 128U, 0U, stream>>>(cfg, v);
+        check_cuda(cudaGetLastError(), "v72_swiglu_fwd_vec8");
+        return;
+    }
     const std::size_t n2 =
         static_cast<std::size_t>(cfg.rows) * static_cast<std::size_t>(cfg.ff >> 1);
     const unsigned int blocks =
@@ -435,6 +590,14 @@ void launch_v72_swiglu_bwd(
     if ((cfg.ff & 1) != 0 || cfg.ff <= 0) {
         throw std::invalid_argument("v72_swiglu_bwd requires even ff > 0");
     }
+    if ((cfg.ff & 7) == 0) {
+        const int ff8 = cfg.ff >> 3;
+        const unsigned int gx = static_cast<unsigned int>((ff8 + 127) / 128);
+        const unsigned int gy = static_cast<unsigned int>((cfg.rows < 65535) ? cfg.rows : 65535);
+        v72_swiglu_bwd_vec8_kernel<<<dim3(gx, gy), 128U, 0U, stream>>>(cfg, v);
+        check_cuda(cudaGetLastError(), "v72_swiglu_bwd_vec8");
+        return;
+    }
     const std::size_t n2 =
         static_cast<std::size_t>(cfg.rows) * static_cast<std::size_t>(cfg.ff >> 1);
     const unsigned int blocks =
@@ -449,6 +612,15 @@ void launch_v72_stem_fuse_add(
     cudaStream_t stream
 ) {
     if (cfg.batch <= 0) {
+        return;
+    }
+    if ((cfg.width & 7) == 0) {
+        const std::size_t seq_w8 =
+            static_cast<std::size_t>(cfg.seq_len) * static_cast<std::size_t>(cfg.width >> 3);
+        const unsigned int gx = static_cast<unsigned int>((seq_w8 + 255U) / 256U);
+        const unsigned int gy = static_cast<unsigned int>((cfg.batch < 65535) ? cfg.batch : 65535);
+        v72_stem_fuse_add_vec8_kernel<<<dim3(gx, gy), 256U, 0U, stream>>>(cfg, v);
+        check_cuda(cudaGetLastError(), "v72_stem_fuse_add_vec8");
         return;
     }
     const std::size_t total2 = static_cast<std::size_t>(cfg.batch) *

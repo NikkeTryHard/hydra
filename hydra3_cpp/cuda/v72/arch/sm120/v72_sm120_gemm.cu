@@ -1,6 +1,7 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -64,6 +65,9 @@ struct Sm120LtPlan {
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool has_algo = false;
+    bool eligible = false;
+    bool autotuned = false;
+    int calls = 0;
 };
 
 struct Sm120PlanRegistry {
@@ -77,14 +81,12 @@ Sm120PlanRegistry& registry() {
     return *reg;
 }
 
-Sm120LtPlan build_and_autotune_plan(
+Sm120LtPlan build_heuristic_plan(
     const V72ModelWorkspace& ws,
     const Sm120LtKey& key,
     cublasOperation_t op_a,
     cublasOperation_t op_b,
-    cudaDataType_t type_c,
-    float beta,
-    cudaStream_t stream
+    cudaDataType_t type_c
 ) {
     Sm120LtPlan p{};
     ck_blas(cublasLtMatmulDescCreate(&p.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "sm120 op");
@@ -131,7 +133,72 @@ Sm120LtPlan build_and_autotune_plan(
         ),
         "sm120 pref ws"
     );
-    constexpr int kMaxCands = 16;
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+        ws.cublas_lt,
+        p.op_desc,
+        p.a_desc,
+        p.b_desc,
+        p.c_desc,
+        p.c_desc,
+        pref,
+        1,
+        &res,
+        &returned
+    );
+    (void)cublasLtMatmulPreferenceDestroy(pref);
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+        p.algo = res.algo;
+        p.has_algo = true;
+    }
+
+    const std::size_t flops = std::size_t{2U} * static_cast<std::size_t>(key.m) *
+        static_cast<std::size_t>(key.n) * static_cast<std::size_t>(key.k);
+    // Autotune ONLY canonical recurring shapes (multiples of 32 tokens, or B-aligned multiples of
+    // 32*39 = 1248 rows). Arbitrary dynamic eval/search tail batches (B=1..127 non-multiples of 32)
+    // use cuBLASLt heuristic #0 immediately with zero cudaMalloc / cudaEventSynchronize stalls!
+    constexpr int kAlignedTokChunk = 32 * 39;  // 1248
+    const bool fixed_shape = ((key.m % 32) == 0) &&
+        (((key.n % 32) == 0) || ((key.n % kAlignedTokChunk) == 0)) &&
+        (((key.k % 32) == 0) || ((key.k % kAlignedTokChunk) == 0));
+    const std::size_t a_bytes = static_cast<std::size_t>(key.lda) * a_cols * std::size_t{2U};
+    const std::size_t b_bytes = static_cast<std::size_t>(key.ldb) * b_cols * std::size_t{2U};
+    const std::size_t c_elem = (type_c == CUDA_R_32F) ? std::size_t{4U} : std::size_t{2U};
+    const std::size_t c_bytes =
+        static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
+    p.eligible = fixed_shape && (flops >= (std::size_t{64U} << 20U)) &&
+        ((a_bytes + b_bytes + c_bytes) <= (std::size_t{192U} << 20U));
+    return p;
+}
+
+void autotune_plan_algo(
+    const V72ModelWorkspace& ws,
+    const Sm120LtKey& key,
+    cublasOperation_t op_a,
+    cublasOperation_t op_b,
+    cudaDataType_t type_c,
+    float beta,
+    cudaStream_t stream,
+    Sm120LtPlan& p
+) {
+    p.autotuned = true;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        return;
+    }
+    (void)cublasLtMatmulPreferenceSetAttribute(
+        pref,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &ws.cublas_ws_bytes,
+        sizeof(ws.cublas_ws_bytes)
+    );
+    constexpr int kMaxCands = 32;
     cublasLtMatmulHeuristicResult_t res[kMaxCands]{};
     int returned = 0;
     const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
@@ -147,42 +214,28 @@ Sm120LtPlan build_and_autotune_plan(
         &returned
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) {
-        return p;
+    if (hst != CUBLAS_STATUS_SUCCESS || returned <= 1) {
+        return;
     }
 
-    p.algo = res[0].algo;
-    p.has_algo = true;
-
-    // Live-time top candidates ONLY on fixed backbone/head GEMM shapes (never on dynamic
-    // ragged total_cands shapes which change every batch!) and outside CUDA graph capture.
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    const bool capturing =
-        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
-    const std::size_t flops = std::size_t{2U} * static_cast<std::size_t>(key.m) *
-        static_cast<std::size_t>(key.n) * static_cast<std::size_t>(key.k);
-    const bool fixed_shape = ((key.m % 32) == 0) && (((key.n % 32) == 0) || ((key.n % 39) == 0)) &&
-        (((key.k % 32) == 0) || ((key.k % 39) == 0));
-    if (capturing || !fixed_shape || returned <= 1 || flops < (std::size_t{40U} << 20U)) {
-        return p;
-    }
-
+    const std::uint64_t a_cols = static_cast<std::uint64_t>(op_a == CUBLAS_OP_N ? key.k : key.m);
+    const std::uint64_t b_cols = static_cast<std::uint64_t>(op_b == CUBLAS_OP_N ? key.n : key.k);
     const std::size_t a_bytes = static_cast<std::size_t>(key.lda) * a_cols * std::size_t{2U};
     const std::size_t b_bytes = static_cast<std::size_t>(key.ldb) * b_cols * std::size_t{2U};
     const std::size_t c_elem = (type_c == CUDA_R_32F) ? std::size_t{4U} : std::size_t{2U};
     const std::size_t c_bytes =
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
     const std::size_t total_bytes = a_bytes + b_bytes + c_bytes;
-    if (total_bytes > (std::size_t{192U} << 20U)) {
-        return p;
-    }
 
     void* d_buf = nullptr;
     if (cudaMalloc(&d_buf, total_bytes) != cudaSuccess || d_buf == nullptr) {
         (void)cudaGetLastError();
-        return p;
+        return;
     }
-    (void)cudaMemsetAsync(d_buf, 0, total_bytes, stream);
+    // Non-zero BF16 pattern (0x3C3C -> ~0.98) avoids zero-skipping / cold-clock bias in autotune.
+    (void)cudaMemsetAsync(d_buf, 0x3C, a_bytes + b_bytes, stream);
+    (void)
+        cudaMemsetAsync(static_cast<std::uint8_t*>(d_buf) + a_bytes + b_bytes, 0, c_bytes, stream);
     auto* base = static_cast<std::uint8_t*>(d_buf);
     const void* ta = base;
     const void* tb = base + a_bytes;
@@ -195,37 +248,46 @@ Sm120LtPlan build_and_autotune_plan(
 
     const float alpha = 1.0F;
     float best_ms = 1.0e30F;
-    const int n_try = (returned < 10) ? returned : 10;
+    const int n_try = (returned < 16) ? returned : 16;
     for (int i = 0; i < n_try; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS) {
             continue;
         }
-        const cublasStatus_t wst = cublasLtMatmul(
-            ws.cublas_lt,
-            p.op_desc,
-            &alpha,
-            ta,
-            p.a_desc,
-            tb,
-            p.b_desc,
-            &beta,
-            tc,
-            p.c_desc,
-            tc,
-            p.c_desc,
-            &res[i].algo,
-            ws.cublas_ws,
-            ws.cublas_ws_bytes,
-            stream
-        );
-        if (wst != CUBLAS_STATUS_SUCCESS) {
+        bool warm_ok = true;
+        for (int w = 0; w < 2; ++w) {
+            if (cublasLtMatmul(
+                    ws.cublas_lt,
+                    p.op_desc,
+                    &alpha,
+                    ta,
+                    p.a_desc,
+                    tb,
+                    p.b_desc,
+                    &beta,
+                    tc,
+                    p.c_desc,
+                    tc,
+                    p.c_desc,
+                    &res[i].algo,
+                    ws.cublas_ws,
+                    ws.cublas_ws_bytes,
+                    stream
+                ) != CUBLAS_STATUS_SUCCESS) {
+                warm_ok = false;
+                break;
+            }
+        }
+        if (!warm_ok) {
             continue;
         }
         (void)cudaStreamSynchronize(stream);
-        (void)cudaEventRecord(e0, stream);
-        constexpr int kIters = 5;
+        // Time each launch individually and score by 2nd-smallest of 7 samples so any desktop/X11
+        // context preemption spike cannot poison the cached kernel choice for the whole run!
+        constexpr int kIters = 7;
+        float samples[kIters]{};
         bool ok = true;
         for (int it = 0; it < kIters; ++it) {
+            (void)cudaEventRecord(e0, stream);
             if (cublasLtMatmul(
                     ws.cublas_lt,
                     p.op_desc,
@@ -247,12 +309,18 @@ Sm120LtPlan build_and_autotune_plan(
                 ok = false;
                 break;
             }
+            (void)cudaEventRecord(e1, stream);
+            if (cudaEventSynchronize(e1) != cudaSuccess ||
+                cudaEventElapsedTime(&samples[it], e0, e1) != cudaSuccess) {
+                ok = false;
+                break;
+            }
         }
-        (void)cudaEventRecord(e1, stream);
-        if (ok && cudaEventSynchronize(e1) == cudaSuccess) {
-            float ms = 0.0F;
-            if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
-                best_ms = ms;
+        if (ok) {
+            std::sort(samples, samples + kIters);
+            const float score_ms = samples[1];
+            if (score_ms < best_ms) {
+                best_ms = score_ms;
                 p.algo = res[i].algo;
                 p.has_algo = true;
             }
@@ -261,7 +329,6 @@ Sm120LtPlan build_and_autotune_plan(
     (void)cudaEventDestroy(e0);
     (void)cudaEventDestroy(e1);
     (void)cudaFree(d_buf);
-    return p;
 }
 
 }  // namespace
@@ -308,13 +375,13 @@ void lt_gemm_bf16_sm120(
     };
 
     // Fast lock-free thread-local descriptor & algo lookup (zero mutex, zero Create/Destroy!).
+    // Lazy-on-repeat autotuning: transient eval/search batch sizes use heuristic #0 immediately
+    // with zero sync stalls; hot recurring shapes (>= 12 launches) autotune once & stay pinned.
     thread_local std::unordered_map<Sm120LtKey, Sm120LtPlan, Sm120LtKeyHash> tl_cache;
-    Sm120LtPlan plan{};
-    const auto tl_it = tl_cache.find(key);
-    if (tl_it != tl_cache.end()) {
-        plan = tl_it->second;
-    } else {
+    auto tl_it = tl_cache.find(key);
+    if (tl_it == tl_cache.end()) {
         auto& reg = registry();
+        Sm120LtPlan plan{};
         bool found = false;
         {
             std::lock_guard<std::mutex> lk(reg.mu);
@@ -325,7 +392,7 @@ void lt_gemm_bf16_sm120(
             }
         }
         if (!found) {
-            Sm120LtPlan built = build_and_autotune_plan(ws, key, op_a, op_b, type_c, beta, stream);
+            Sm120LtPlan built = build_heuristic_plan(ws, key, op_a, op_b, type_c);
             std::lock_guard<std::mutex> lk(reg.mu);
             const auto [ins_it, inserted] = reg.plans.emplace(key, built);
             plan = ins_it->second;
@@ -336,7 +403,32 @@ void lt_gemm_bf16_sm120(
                 (void)cublasLtMatmulDescDestroy(built.op_desc);
             }
         }
-        tl_cache.emplace(key, plan);
+        tl_it = tl_cache.emplace(key, plan).first;
+    }
+    Sm120LtPlan& plan = tl_it->second;
+    if (plan.eligible && !plan.autotuned && ++plan.calls >= 12) {
+        auto& reg = registry();
+        bool already = false;
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            const auto it = reg.plans.find(key);
+            if (it != reg.plans.end() && it->second.autotuned) {
+                plan.algo = it->second.algo;
+                plan.has_algo = it->second.has_algo;
+                plan.autotuned = true;
+                already = true;
+            }
+        }
+        if (!already) {
+            autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan);
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto it = reg.plans.find(key);
+            if (it != reg.plans.end()) {
+                it->second.algo = plan.algo;
+                it->second.has_algo = plan.has_algo;
+                it->second.autotuned = true;
+            }
+        }
     }
 
     const float alpha = 1.0F;

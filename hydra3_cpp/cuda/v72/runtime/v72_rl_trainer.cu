@@ -1578,46 +1578,11 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 stream
             );
 
-            // Frozen EMA & optional BC anchor log-probs (skip unused value & belief heads,
-            // and skip actor_bc completely in Pure Zero-RL when kl_bc == 0!).
-            V72ForwardInput fin_anc = fin_a;
-            fin_anc.skip_value_head = true;
-            fin_anc.skip_belief_heads = true;
-            if (!use_sm120 && !critic_only) {
-                v72_model_forward(actor_ema, ws_actor, fin_anc, fout_a, false, stream);
-                launch_v72_logsoftmax_sample(
-                    {B, 0.0F, 0ULL},
-                    {fout_a.action_logits,
-                     nullptr,
-                     off_t,
-                     lc_t,
-                     rb.ema_logp + tu * ccu,
-                     nullptr,
-                     nullptr,
-                     nullptr,
-                     nullptr},
-                    stream
-                );
-                if (want_bc_fwd) {
-                    v72_model_forward(actor_bc, ws_actor, fin_anc, fout_a, false, stream);
-                    launch_v72_logsoftmax_sample(
-                        {B, 0.0F, 0ULL},
-                        {fout_a.action_logits,
-                         nullptr,
-                         off_t,
-                         lc_t,
-                         rb.bc_logp + tu * ccu,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr},
-                        stream
-                    );
-                }
-            }
-
             // Phase-4 Heterogeneous Per-Seat League: run each opponent model & merge non-hero seats
             if (has_league) {
+                V72ForwardInput fin_anc = fin_a;
+                fin_anc.skip_value_head = true;
+                fin_anc.skip_belief_heads = true;
                 const int n_lm = static_cast<int>(league_models.size());
                 for (int m = 0; m < n_lm; ++m) {
                     V72ForwardOutput fout_lg{};
@@ -1659,9 +1624,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 }
             }
 
-            // Frozen PrivQCritic EMA forward -> all-actions Q_priv(w_t, a) + V_exp(w_t) + Q_chosen.
-            // On sm_120, only run inline at fork_t (needed by fork sampler); batch all other steps!
-            if (!use_sm120 || (num_forks > 0 && t == fork_t)) {
+            // Frozen PrivQCritic EMA forward: run inline ONLY at fork_t (needed by fork sampler);
+            // all remaining steps run in model-grouped post-rollout sweeps so each 27 MB model's
+            // weights stay L2-resident across all T steps on both GH200 (50 MB L2) and sm_120 (48 MB)!
+            if (num_forks > 0 && t == fork_t) {
                 V72ForwardInput fin_q = fin_a;
                 fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(priv_t);
                 fin_q.cd1_row_sums_4 = nullptr;
@@ -2008,10 +1974,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             summary.total_decisions += static_cast<U64>(B);
         }
 
-        // sm_120 isolated post-rollout K=2 batched inference for privq_ema + actor_ema/actor_bc.
-        if (use_sm120) {
+        // Model-grouped post-rollout L2 sweeps: run ALL T steps of privq_ema contiguously, then
+        // ALL T steps of actor_ema, then optional actor_bc. Keeps each 27 MB model's BF16 weights
+        // hot in L2 cache instead of evicting 81 MB/step on both GH200 (50 MB L2) and RTX 5070!
+        {
             const Sz bu = static_cast<Sz>(B);
             const Sz ccu = static_cast<Sz>(rb.cap_cands);
+
+            // Sweep 1: Frozen PrivQCritic EMA across all rollout steps (except fork_t already done)
             for (int t = 0; t < T;) {
                 const Sz tu = static_cast<Sz>(t);
                 const int tc0 = tc_per_t[tu];
@@ -2020,8 +1990,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     continue;
                 }
                 const bool t0_has_q = (fork_ran_this_gen && t == fork_t);
+                if (t0_has_q) {
+                    ++t;
+                    continue;
+                }
                 const bool can_pair = pack2_sm120 && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
-                    !(fork_ran_this_gen && (t == fork_t || t + 1 == fork_t)) &&
+                    !(fork_ran_this_gen && (t + 1 == fork_t)) &&
                     (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
                 if (can_pair) {
                     const int tc1 = tc_per_t[tu + 1U];
@@ -2052,7 +2026,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          nullptr},
                         stream
                     );
-
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
                     fin_q.total_cands = tc_eff;
@@ -2096,8 +2069,99 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          rb.q_chosen + tu * bu},
                         stream
                     );
+                    t += 2;
+                } else {
+                    const int max_ev = ev_per_t[tu];
+                    V72ForwardInput fin_q{};
+                    fin_q.batch = B;
+                    fin_q.total_cands = tc0;
+                    fin_q.tokens_bf16 =
+                        reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
+                    fin_q.desc_i8 = rb.desc_compact + tu * ccu * 16U;
+                    fin_q.offsets = rb.offsets + tu * bu;
+                    fin_q.legal_count = rb.lc + tu * bu;
+                    fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
+                        ? (rb.events_u32 + tu * bu * 72U)
+                        : nullptr;
+                    fin_q.event_lens =
+                        (qcfg.enable_event_gru && max_ev > 0) ? (rb.event_lens + tu * bu) : nullptr;
+                    fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
+                    fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_q.skip_value_head = false;
+                    fin_q.q_payoff = payoff_vec;
+                    V72ForwardOutput fout_q{};
+                    v72_model_forward(privq_ema, ws_privq, fin_q, fout_q, false, stream);
+                    launch_v72_extract_act_rank4_probs(
+                        B,
+                        fout_q.rank4_logits,
+                        rb.v_rk4_act + tu * bu * 4U,
+                        stream
+                    );
+                    ck(cudaMemcpyAsync(
+                           rb.q_priv + tu * ccu,
+                           fout_q.action_logits,
+                           static_cast<Sz>(tc0) * sizeof(float),
+                           cudaMemcpyDeviceToDevice,
+                           stream
+                       ),
+                       "copy q_priv sweep");
+                    launch_v72_compute_v_exp(
+                        B,
+                        {rb.offsets + tu * bu,
+                         rb.lc + tu * bu,
+                         rb.old_logp + tu * ccu,
+                         rb.q_priv + tu * ccu,
+                         rb.v_exp + tu * bu,
+                         rb.chosen_idx + tu * bu,
+                         rb.q_chosen + tu * bu},
+                        stream
+                    );
+                    ++t;
+                }
+            }
 
-                    if (!critic_only) {
+            // Sweep 2 & 3: Frozen actor_ema (and optional actor_bc) contiguously across all T steps
+            auto run_actor_ref_sweep = [&](const V72ModelParams& ref_model,
+                                           float* dst_logp_buf,
+                                           float* pack_tmp_buf) {
+                for (int t = 0; t < T;) {
+                    const Sz tu = static_cast<Sz>(t);
+                    const int tc0 = tc_per_t[tu];
+                    if (tc0 <= 0) {
+                        ++t;
+                        continue;
+                    }
+                    const bool can_pair = pack2_sm120 && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
+                        (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
+                    if (can_pair) {
+                        const int tc1 = tc_per_t[tu + 1U];
+                        const int tc_eff = tc0 + tc1;
+                        const int b_eff = 2 * B;
+                        const int max_ev = std::max(ev_per_t[tu], ev_per_t[tu + 1U]);
+                        sm120::launch_v72_sm120_pack_pair_offsets(
+                            {B, static_cast<U32>(tc0)},
+                            {rb.offsets + tu * bu, rb.offsets + (tu + 1U) * bu, rb.pack_offsets},
+                            stream
+                        );
+                        sm120::launch_v72_sm120_pack_pair_cands(
+                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                            {rb.desc_compact + tu * ccu * 16U,
+                             rb.desc_compact + (tu + 1U) * ccu * 16U,
+                             rb.pack_desc,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr},
+                            stream
+                        );
                         V72ForwardInput fin_anc{};
                         fin_anc.batch = b_eff;
                         fin_anc.total_cands = tc_eff;
@@ -2117,14 +2181,15 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         fin_anc.skip_value_head = true;
                         fin_anc.skip_belief_heads = true;
                         V72ForwardOutput fout_a{};
-                        v72_model_forward(actor_ema, ws_actor, fin_anc, fout_a, false, stream);
+                        v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
                         launch_v72_logsoftmax_sample(
                             {b_eff, 0.0F, 0ULL},
                             {fout_a.action_logits,
                              nullptr,
                              rb.pack_offsets,
                              rb.lc + tu * bu,
-                             rb.pack_ema_logp,
+                             pack_tmp_buf,
+                             nullptr,
                              nullptr,
                              nullptr,
                              nullptr},
@@ -2132,86 +2197,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         );
                         sm120::launch_v72_sm120_unpack_pair_f32(
                             {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                            rb.pack_ema_logp,
-                            rb.ema_logp + tu * ccu,
-                            rb.ema_logp + (tu + 1U) * ccu,
+                            pack_tmp_buf,
+                            dst_logp_buf + tu * ccu,
+                            dst_logp_buf + (tu + 1U) * ccu,
                             stream
                         );
-                        if (want_bc_fwd) {
-                            v72_model_forward(actor_bc, ws_actor, fin_anc, fout_a, false, stream);
-                            launch_v72_logsoftmax_sample(
-                                {b_eff, 0.0F, 0ULL},
-                                {fout_a.action_logits,
-                                 nullptr,
-                                 rb.pack_offsets,
-                                 rb.lc + tu * bu,
-                                 rb.pack_bc_logp,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr},
-                                stream
-                            );
-                            sm120::launch_v72_sm120_unpack_pair_f32(
-                                {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                                rb.pack_bc_logp,
-                                rb.bc_logp + tu * ccu,
-                                rb.bc_logp + (tu + 1U) * ccu,
-                                stream
-                            );
-                        }
-                    }
-                    t += 2;
-                } else {
-                    const int max_ev = ev_per_t[tu];
-                    if (!t0_has_q) {
-                        V72ForwardInput fin_q{};
-                        fin_q.batch = B;
-                        fin_q.total_cands = tc0;
-                        fin_q.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
-                        fin_q.desc_i8 = rb.desc_compact + tu * ccu * 16U;
-                        fin_q.offsets = rb.offsets + tu * bu;
-                        fin_q.legal_count = rb.lc + tu * bu;
-                        fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
-                            ? (rb.events_u32 + tu * bu * 72U)
-                            : nullptr;
-                        fin_q.event_lens = (qcfg.enable_event_gru && max_ev > 0)
-                            ? (rb.event_lens + tu * bu)
-                            : nullptr;
-                        fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
-                        fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
-                        fin_q.skip_value_head = false;
-                        fin_q.q_payoff = payoff_vec;
-                        V72ForwardOutput fout_q{};
-                        v72_model_forward(privq_ema, ws_privq, fin_q, fout_q, false, stream);
-                        launch_v72_extract_act_rank4_probs(
-                            B,
-                            fout_q.rank4_logits,
-                            rb.v_rk4_act + tu * bu * 4U,
-                            stream
-                        );
-                        ck(cudaMemcpyAsync(
-                               rb.q_priv + tu * ccu,
-                               fout_q.action_logits,
-                               static_cast<Sz>(tc0) * sizeof(float),
-                               cudaMemcpyDeviceToDevice,
-                               stream
-                           ),
-                           "copy q_priv sm120");
-                        launch_v72_compute_v_exp(
-                            B,
-                            {rb.offsets + tu * bu,
-                             rb.lc + tu * bu,
-                             rb.old_logp + tu * ccu,
-                             rb.q_priv + tu * ccu,
-                             rb.v_exp + tu * bu,
-                             rb.chosen_idx + tu * bu,
-                             rb.q_chosen + tu * bu},
-                            stream
-                        );
-                    }
-                    if (!critic_only) {
+                        t += 2;
+                    } else {
+                        const int max_ev = ev_per_t[tu];
                         V72ForwardInput fin_anc{};
                         fin_anc.batch = B;
                         fin_anc.total_cands = tc0;
@@ -2231,38 +2224,28 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         fin_anc.skip_value_head = true;
                         fin_anc.skip_belief_heads = true;
                         V72ForwardOutput fout_a{};
-                        v72_model_forward(actor_ema, ws_actor, fin_anc, fout_a, false, stream);
+                        v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
                         launch_v72_logsoftmax_sample(
                             {B, 0.0F, 0ULL},
                             {fout_a.action_logits,
                              nullptr,
                              rb.offsets + tu * bu,
                              rb.lc + tu * bu,
-                             rb.ema_logp + tu * ccu,
+                             dst_logp_buf + tu * ccu,
                              nullptr,
                              nullptr,
                              nullptr,
                              nullptr},
                             stream
                         );
-                        if (want_bc_fwd) {
-                            v72_model_forward(actor_bc, ws_actor, fin_anc, fout_a, false, stream);
-                            launch_v72_logsoftmax_sample(
-                                {B, 0.0F, 0ULL},
-                                {fout_a.action_logits,
-                                 nullptr,
-                                 rb.offsets + tu * bu,
-                                 rb.lc + tu * bu,
-                                 rb.bc_logp + tu * ccu,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr},
-                                stream
-                            );
-                        }
+                        ++t;
                     }
-                    ++t;
+                }
+            };
+            if (!critic_only) {
+                run_actor_ref_sweep(actor_ema, rb.ema_logp, rb.pack_ema_logp);
+                if (want_bc_fwd) {
+                    run_actor_ref_sweep(actor_bc, rb.bc_logp, rb.pack_bc_logp);
                 }
             }
         }
