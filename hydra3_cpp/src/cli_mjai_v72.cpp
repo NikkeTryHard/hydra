@@ -1,0 +1,890 @@
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "hydra3/v71/mjai_rung1_bridge.hpp"
+#include "hydra3/v72/v72_bnet.hpp"
+#include "hydra3/v72/v72_model.hpp"
+#include "hydra3/v72/v72_ponder.hpp"
+#include "mahcu/action.hpp"
+#include "mahcu/meld.hpp"
+#include "mahcu/tables_io.hpp"
+
+#ifdef HYDRA3_HAS_BC_RUST
+#include "hydra3/hydra3_bc.h"
+#endif
+
+namespace hydra3::v72 {
+namespace {
+
+constexpr std::uint8_t kUnsetSeat = 255U;
+constexpr std::uint32_t kUnsetSlot = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint64_t kMaxSlot = static_cast<std::uint64_t>(kUnsetSlot) - 1ULL;
+
+struct ServeV72Options {
+    std::string cand_ckpt;
+    std::string privq_ckpt;
+    std::string bnet_ckpt;
+    std::string fast_ckpt;
+    std::string arch = "54m";
+    std::string privq_arch = "auto";
+    std::string fast_arch = "auto";
+    std::string assets_dir = "mahcu/assets";
+    int search_rung = 0;  // 0..4 = live search, 5 = Rung-4 + async opponent-turn pondering
+    int search_worlds = 256;
+    int search_depth = 4;
+    int rollout_lanes = 0;  // 0 => auto max(search_worlds, 256) matching eval-v72
+    float search_tau = kV72DefaultSearchTau;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    bool dist_q_rank4 = false;
+    bool bank_aware = false;
+    int screen_worlds = 0;
+    int confirm_worlds = 0;
+    bool policy_portfolio = false;
+    int ponder_max_calls = 6;
+    int ponder_max_draws = 10;
+    std::uint64_t seed = 72900ULL;
+};
+
+void print_serve_v72_usage() {
+    std::puts(
+        "Usage: hydra3 mjai-serve-v72 --cand <v72.safetensors> [options]\n"
+        "  --arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset (default: 54m)\n"
+        "  --privq <ckpt>            Optional v7.2-PrivQCritic ckpt (Rung 1..5)\n"
+        "  --privq-arch <auto|14m|...> Optional PrivQCritic preset (default: auto)\n"
+        "  --bnet <ckpt>             Optional B-Net v7.2 ckpt (Rung 2..5)\n"
+        "  --fast <ckpt>             Optional v7.2-Fast 13.7M ckpt (Rung 4..5)\n"
+        "  --fast-arch <auto|fast12m|14m> Optional Fast rollout preset (default: auto)\n"
+        "  --assets <dir>            MahCu tables dir (default: mahcu/assets)\n"
+        "  --search-rung <0..5>      0=0ply, 1=B1, 2=BNet, 3=DealIn+Oorasu, 4=FastHalving, "
+        "5=Ponder\n"
+        "  --search-worlds <K>       Belief worlds K (default: 256)\n"
+        "  --search-depth <D>        Rung-4 rollout depth plies (default: 4)\n"
+        "  --search-tau <T>          God-Equation KL temperature (default: 0.25)\n"
+        "  --uma-lambda <L>          Placement Uma lambda (default: 8.5)\n"
+        "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
+        "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
+        "  --bank-aware              Enable RiichiDev 3s-grace + 15s-bank clock allocator\n"
+        "  --screen-worlds <N>       Two-phase stratified screening worlds (0=off)\n"
+        "  --confirm-worlds <N>      Independent Maurer-Pontil confirmation worlds (0=off)\n"
+        "  --policy-portfolio        Enable {neutral,safety,value} continuation portfolio\n"
+        "  --ponder-draws <P>        Max speculative hero draws (default: 10)\n"
+        "  --seed <U64>              RNG seed (default: 72900)"
+    );
+}
+
+ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
+    ServeV72Options opt{};
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto need = [&] -> const std::string& {
+            if (i + 1U >= args.size()) {
+                throw std::invalid_argument("mjai-serve-v72: missing value for " + a);
+            }
+            return args[++i];
+        };
+        if (a == "-h" || a == "--help") {
+            print_serve_v72_usage();
+            opt.cand_ckpt = "__help__";
+            return opt;
+        }
+        if (a == "--cand" || a == "--model") {
+            opt.cand_ckpt = need();
+        } else if (a == "--privq") {
+            opt.privq_ckpt = need();
+        } else if (a == "--privq-arch") {
+            opt.privq_arch = need();
+        } else if (a == "--bnet") {
+            opt.bnet_ckpt = need();
+        } else if (a == "--fast") {
+            opt.fast_ckpt = need();
+        } else if (a == "--fast-arch") {
+            opt.fast_arch = need();
+        } else if (a == "--arch") {
+            opt.arch = need();
+        } else if (a == "--assets" || a == "--assets-dir") {
+            opt.assets_dir = need();
+        } else if (a == "--search-rung") {
+            opt.search_rung = std::stoi(need());
+        } else if (a == "--search-worlds") {
+            opt.search_worlds = std::stoi(need());
+        } else if (a == "--search-depth") {
+            opt.search_depth = std::stoi(need());
+        } else if (a == "--search-tau") {
+            opt.search_tau = std::stof(need());
+        } else if (a == "--uma-lambda") {
+            opt.uma_lambda = std::stof(need());
+        } else if (a == "--utility-mode") {
+            opt.utility_mode = v72_utility_mode_from_name(need());
+        } else if (a == "--dist-q-rank4") {
+            opt.dist_q_rank4 = true;
+        } else if (a == "--bank-aware") {
+            opt.bank_aware = true;
+        } else if (a == "--screen-worlds") {
+            opt.screen_worlds = std::stoi(need());
+        } else if (a == "--confirm-worlds") {
+            opt.confirm_worlds = std::stoi(need());
+        } else if (a == "--policy-portfolio") {
+            opt.policy_portfolio = true;
+        } else if (a == "--ponder-draws") {
+            opt.ponder_max_draws = std::stoi(need());
+        } else if (a == "--seed") {
+            opt.seed = std::stoull(need());
+        } else {
+            throw std::invalid_argument("mjai-serve-v72: unknown option " + a);
+        }
+    }
+    if (opt.cand_ckpt.empty()) {
+        throw std::invalid_argument("mjai-serve-v72 requires --cand <v72.safetensors>");
+    }
+    return opt;
+}
+
+#ifdef HYDRA3_HAS_BC_RUST
+
+std::string json_escape(std::string_view s) {
+    std::string out = "\"";
+    out.reserve(s.size() + 2U);
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') {
+            out.push_back('\\');
+            out.push_back(ch);
+        } else if (ch == '\n') {
+            out += "\\n";
+        } else if (ch == '\r') {
+            out += "\\r";
+        } else if (ch == '\t') {
+            out += "\\t";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+void write_line(std::ostream& out, std::string_view s) {
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    out.put('\n');
+    out.flush();
+}
+
+// v7.2-isolated live MJAI -> MahCu public-state bridge preserving exact chronological melds
+// alongside discards & Riichi in `action_history` (without modifying v7.1 behavior).
+mahcu::State mahcu_state_from_mjai_public_v72(
+    const H3MjaiPublicState& pub,
+    const mahcu::Tables& tables
+) noexcept {
+    mahcu::State st = hydra3::v71::mahcu_state_from_mjai_public(pub, tables);
+
+    struct HistEvV72 {
+        std::uint16_t pos = 0U;
+        std::uint8_t ord = 0U;  // 0=riichi, 1=discard, 2=meld
+        std::int8_t player = 0;
+        std::int8_t action = 0;
+        std::int8_t tsumo = -1;
+    };
+
+    std::vector<HistEvV72> evs;
+    evs.reserve(128U);
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        const int rl = std::clamp<int>(pub.river_len[p], 0, mahcu::kMaxRiverTiles);
+        for (int r = 0; r < rl; ++r) {
+            const std::uint8_t fl = pub.river_flags[p][r];
+            const std::uint16_t hp_pos = pub.river_pos[p][r];
+            if ((fl & 2U) != 0U) {
+                evs.push_back(
+                    {hp_pos,
+                     0U,
+                     static_cast<std::int8_t>(p),
+                     static_cast<std::int8_t>(mahcu::kActionRiichi),
+                     -1}
+                );
+            }
+            evs.push_back({
+                hp_pos,
+                1U,
+                static_cast<std::int8_t>(p),
+                static_cast<std::int8_t>(pub.river_tile37[p][r]),
+                static_cast<std::int8_t>((fl & 1U) != 0U ? 1 : 0),
+            });
+        }
+        const int ml = std::clamp<int>(pub.meld_len[p], 0, mahcu::kMaxMelds);
+        for (int m = 0; m < ml; ++m) {
+            const mahcu::u16 mw = st.players.melds[p][m];
+            if (mahcu::meld_is_empty(mw)) {
+                continue;
+            }
+            const int mact = mahcu::meld_action(mw);
+            evs.push_back(
+                {pub.meld_call_pos[p][m],
+                 2U,
+                 static_cast<std::int8_t>(p),
+                 static_cast<std::int8_t>(mact),
+                 -1}
+            );
+        }
+    }
+    std::ranges::sort(evs, [](const HistEvV72& a, const HistEvV72& b) {
+        return (a.pos != b.pos) ? (a.pos < b.pos) : (a.ord < b.ord);
+    });
+    const int n_hist = std::min<int>(static_cast<int>(evs.size()), mahcu::kActionHistoryLength);
+    st.round.round_step = n_hist;
+    for (int i = 0; i < n_hist; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        st.round.action_history[0][i] = evs[ui].player;
+        st.round.action_history[1][i] = evs[ui].action;
+        st.round.action_history[2][i] = evs[ui].tsumo;
+    }
+    return st;
+}
+
+struct JsonCursor {
+    std::string_view sv;
+    std::size_t pos = 0U;
+
+    void ws() {
+        while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos])) != 0) {
+            ++pos;
+        }
+    }
+
+    void expect(char ch) {
+        ws();
+        if (pos >= sv.size() || sv[pos] != ch) {
+            throw std::runtime_error(std::string("mjai-serve-v72 json expected ") + ch);
+        }
+        ++pos;
+    }
+
+    std::string str() {
+        expect('"');
+        std::string out;
+        while (pos < sv.size() && sv[pos] != '"') {
+            if (sv[pos] == '\\' && pos + 1U < sv.size()) {
+                ++pos;
+                const char e = sv[pos++];
+                if (e == 'n') {
+                    out.push_back('\n');
+                } else if (e == 'r') {
+                    out.push_back('\r');
+                } else if (e == 't') {
+                    out.push_back('\t');
+                } else {
+                    out.push_back(e);
+                }
+            } else {
+                out.push_back(sv[pos++]);
+            }
+        }
+        expect('"');
+        return out;
+    }
+
+    std::uint64_t u64(std::uint64_t hi) {
+        ws();
+        const std::size_t st = pos;
+        while (pos < sv.size() && std::isdigit(static_cast<unsigned char>(sv[pos])) != 0) {
+            ++pos;
+        }
+        std::uint64_t val = 0ULL;
+        const auto res = std::from_chars(sv.data() + st, sv.data() + pos, val);
+        if (res.ec != std::errc{} || res.ptr != sv.data() + pos || val > hi) {
+            throw std::runtime_error("mjai-serve-v72 invalid integer");
+        }
+        return val;
+    }
+
+    std::string_view skip_val() {
+        ws();
+        const std::size_t st = pos;
+        if (pos >= sv.size()) {
+            return {};
+        }
+        const char ch = sv[pos];
+        if (ch == '"') {
+            (void)str();
+            return sv.substr(st, pos - st);
+        }
+        if (ch == '{' || ch == '[') {
+            const char open = ch;
+            const char close = (open == '{') ? '}' : ']';
+            int depth = 0;
+            bool in_str = false;
+            while (pos < sv.size()) {
+                const char c = sv[pos++];
+                if (in_str) {
+                    if (c == '\\' && pos < sv.size()) {
+                        ++pos;
+                    } else if (c == '"') {
+                        in_str = false;
+                    }
+                } else if (c == '"') {
+                    in_str = true;
+                } else if (c == open) {
+                    ++depth;
+                } else if (c == close && --depth == 0) {
+                    break;
+                }
+            }
+            return sv.substr(st, pos - st);
+        }
+        while (pos < sv.size() && sv[pos] != ',' && sv[pos] != '}' && sv[pos] != ']' &&
+               std::isspace(static_cast<unsigned char>(sv[pos])) == 0) {
+            ++pos;
+        }
+        return sv.substr(st, pos - st);
+    }
+
+    template <class Fn>
+    void list(char open, char close, const Fn& fn) {
+        expect(open);
+        ws();
+        if (pos < sv.size() && sv[pos] == close) {
+            ++pos;
+            return;
+        }
+        while (true) {
+            fn();
+            ws();
+            if (pos < sv.size() && sv[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            expect(close);
+            return;
+        }
+    }
+};
+
+struct RiichiDevClockV72 {
+    bool present = false;
+    int grace_ms = 3000;
+    int bank_ms = 15000;
+    int deadline_ms = 18000;
+};
+
+struct StateReqV72 {
+    std::uint32_t slot = kUnsetSlot;
+    std::uint8_t player_id = kUnsetSeat;
+    std::string ev;
+    std::string request_id;
+    RiichiDevClockV72 clock{};
+};
+
+RiichiDevClockV72 parse_time_obj(JsonCursor& c) {
+    RiichiDevClockV72 t{};
+    t.present = true;
+    c.list('{', '}', [&] {
+        const std::string k = c.str();
+        c.expect(':');
+        if (k == "grace_ms") {
+            t.grace_ms = static_cast<int>(c.u64(600000ULL));
+        } else if (k == "bank_ms") {
+            t.bank_ms = static_cast<int>(c.u64(600000ULL));
+        } else if (k == "deadline_ms") {
+            t.deadline_ms = static_cast<int>(c.u64(600000ULL));
+        } else {
+            (void)c.skip_val();
+        }
+    });
+    return t;
+}
+
+StateReqV72 parse_state_req(JsonCursor& c) {
+    StateReqV72 r{};
+    c.list('{', '}', [&] {
+        const std::string k = c.str();
+        c.expect(':');
+        if (k == "index" || k == "slot" || k == "game_index") {
+            r.slot = static_cast<std::uint32_t>(c.u64(kMaxSlot));
+        } else if (k == "player_id") {
+            r.player_id = static_cast<std::uint8_t>(c.u64(3ULL));
+        } else if (k == "request_id") {
+            c.ws();
+            r.request_id =
+                (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str() : std::string(c.skip_val());
+        } else if (k == "time") {
+            r.clock = parse_time_obj(c);
+        } else if (k == "events" || k == "events_delta") {
+            c.ws();
+            r.ev =
+                (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str() : std::string(c.skip_val());
+        } else {
+            (void)c.skip_val();
+        }
+    });
+    return r;
+}
+
+class MjaiV72Server {
+public:
+    explicit MjaiV72Server(ServeV72Options o, std::ostream& out_stream)
+        : opt_(std::move(o)), out_(out_stream) {
+        if (opt_.search_rung >= 1 && opt_.privq_ckpt.empty()) {
+            throw std::invalid_argument(
+                "mjai-serve-v72: --search-rung >= 1 requires --privq <ckpt> (or __synthetic__)"
+            );
+        }
+        if (opt_.search_rung >= 2 && opt_.bnet_ckpt.empty()) {
+            throw std::invalid_argument(
+                "mjai-serve-v72: --search-rung >= 2 requires --bnet <ckpt> (or __synthetic__)"
+            );
+        }
+        if (opt_.search_rung >= 4 && opt_.fast_ckpt.empty()) {
+            throw std::invalid_argument(
+                "mjai-serve-v72: --search-rung >= 4 requires --fast <ckpt> (or __synthetic__)"
+            );
+        }
+        if (opt_.rollout_lanes <= 0) {
+            opt_.rollout_lanes = std::max(opt_.search_worlds, 256);
+        }
+        std::string err;
+        if (!mahcu::load_tables(opt_.assets_dir, tables_, err)) {
+            throw std::runtime_error("mjai-serve-v72 load_tables: " + err);
+        }
+        acfg_ = v72_actor_config_from_name(opt_.arch);
+        qcfg_ = v72_privq_config_from_names(opt_.privq_arch, opt_.arch);
+        qcfg_.enable_dist_q_rank4 = opt_.dist_q_rank4;
+        fcfg_ = v72_fast_config_from_names(
+            opt_.fast_arch,
+            acfg_,
+            !opt_.fast_ckpt.empty() && opt_.fast_ckpt == opt_.cand_ckpt
+        );
+        bcfg_.enc_width = acfg_.width;
+
+        actor_.allocate_and_init(acfg_, opt_.seed + 1ULL, false);
+        if (opt_.cand_ckpt != "__synthetic__") {
+            actor_.load_safetensors(opt_.cand_ckpt, false);
+        }
+        if (opt_.search_rung >= 1 && !opt_.privq_ckpt.empty()) {
+            privq_ = std::make_unique<V72ModelParams>();
+            privq_->allocate_and_init(qcfg_, opt_.seed + 2ULL, false);
+            if (opt_.privq_ckpt != "__synthetic__") {
+                privq_->load_safetensors(opt_.privq_ckpt, false);
+            }
+        }
+        if (opt_.search_rung >= 2 && !opt_.bnet_ckpt.empty()) {
+            bnet_ = std::make_unique<BNetV72Params>();
+            bnet_->allocate_and_init(bcfg_, opt_.seed + 3ULL);
+            if (opt_.bnet_ckpt != "__synthetic__") {
+                bnet_->load_safetensors(opt_.bnet_ckpt);
+            }
+        }
+        if (opt_.search_rung >= 4 && !opt_.fast_ckpt.empty()) {
+            fast_ = std::make_unique<V72ModelParams>();
+            fast_->allocate_and_init(fcfg_, opt_.seed + 4ULL, false);
+            if (opt_.fast_ckpt != "__synthetic__") {
+                fast_->load_safetensors(opt_.fast_ckpt, false);
+            }
+        }
+
+        ponder_.init(
+            acfg_,
+            qcfg_,
+            bcfg_,
+            fcfg_,
+            tables_,
+            std::max({1, opt_.search_worlds, opt_.screen_worlds}),
+            std::max({1, opt_.rollout_lanes, 2 * opt_.confirm_worlds})
+        );
+        session_ = h3_mjai_session_new_v71(opt_.assets_dir.c_str());
+        if (session_ == nullptr) {
+            throw std::runtime_error(h3_bc_last_error());
+        }
+    }
+
+    ~MjaiV72Server() {
+        ponder_.shutdown();
+        if (session_ != nullptr) {
+            h3_mjai_session_free(session_);
+            session_ = nullptr;
+        }
+    }
+
+    MjaiV72Server(const MjaiV72Server&) = delete;
+    MjaiV72Server& operator=(const MjaiV72Server&) = delete;
+    MjaiV72Server(MjaiV72Server&&) = delete;
+    MjaiV72Server& operator=(MjaiV72Server&&) = delete;
+
+    bool handle_line(std::string_view line) {
+        JsonCursor c{line, 0U};
+        std::string op;
+        std::uint32_t slot = kUnsetSlot;
+        std::uint8_t pid = kUnsetSeat;
+        std::string ev;
+        std::string top_req_id;
+        int ponder_steps = 1;
+        int ack_elapsed_ms = -1;
+        int ack_bank_consumed_ms = -1;
+        int ack_bank_ms = -1;
+        std::vector<std::uint8_t> pids;
+        std::vector<StateReqV72> states;
+        c.list('{', '}', [&] {
+            const std::string k = c.str();
+            c.expect(':');
+            if (k == "op") {
+                op = c.str();
+            } else if (k == "index" || k == "slot" || k == "game_index") {
+                slot = static_cast<std::uint32_t>(c.u64(kMaxSlot));
+            } else if (k == "player_id") {
+                pid = static_cast<std::uint8_t>(c.u64(3ULL));
+            } else if (k == "request_id") {
+                c.ws();
+                top_req_id = (c.pos < c.sv.size() && c.sv[c.pos] == '"')
+                    ? c.str()
+                    : std::string(c.skip_val());
+            } else if (k == "elapsed_ms") {
+                ack_elapsed_ms = static_cast<int>(c.u64(600000ULL));
+            } else if (k == "bank_consumed_ms") {
+                ack_bank_consumed_ms = static_cast<int>(c.u64(600000ULL));
+            } else if (k == "bank_ms") {
+                ack_bank_ms = static_cast<int>(c.u64(600000ULL));
+            } else if (k == "events" || k == "events_delta") {
+                c.ws();
+                ev = (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str()
+                                                                 : std::string(c.skip_val());
+            } else if (k == "mcmc_steps" || k == "ponder_steps") {
+                ponder_steps = static_cast<int>(c.u64(64ULL));
+            } else if (k == "player_ids") {
+                c.list('[', ']', [&] {
+                    pids.push_back(static_cast<std::uint8_t>(c.u64(3ULL)));
+                });
+            } else if (k == "states") {
+                c.list('[', ']', [&] {
+                    states.push_back(parse_state_req(c));
+                });
+            } else {
+                (void)c.skip_val();
+            }
+        });
+
+        if (op == "quit") {
+            return false;
+        }
+        if (op == "action_ack") {
+            // Track observed round-trip overhead so reserve_ms adapts safely to network/queue lag!
+            if (ack_elapsed_ms >= 0 && last_local_ms_ >= 0.0) {
+                const double obs_overhead =
+                    std::max(0.0, static_cast<double>(ack_elapsed_ms) - last_local_ms_);
+                const double target_res = std::clamp(1.5 * obs_overhead + 150.0, 200.0, 1000.0);
+                reserve_ms_ = 0.8 * reserve_ms_ + 0.2 * target_res;
+            }
+            if (ack_bank_ms >= 0) {
+                last_bank_ms_ = ack_bank_ms;
+            }
+            (void)ack_bank_consumed_ms;
+            write_line(
+                out_,
+                R"({"ok":true,"reserve_ms":)" + std::to_string(std::lround(reserve_ms_)) + "}"
+            );
+            return true;
+        }
+        if (op == "feed" || op == "ponder") {
+            if (slot == kUnsetSlot) {
+                throw std::runtime_error(op + " requires slot");
+            }
+            if (pid < 4U && (slot >= slots_.size() || slots_[slot] != pid)) {
+                reset_slot(slot, pid);
+            }
+            if (!ev.empty() && h3_mjai_session_feed(session_, slot, ev.data(), ev.size()) != 0) {
+                throw std::runtime_error(h3_bc_last_error());
+            }
+            int sweeps = 0;
+            if (opt_.search_rung >= 5 && slot < slots_.size() && slots_[slot] < 4U) {
+                H3MjaiPublicState pub{};
+                if (h3_mjai_session_public_state(session_, slot, &pub) == 0 && pub.valid != 0U) {
+                    const mahcu::State mst = mahcu_state_from_mjai_public_v72(pub, tables_.view);
+                    const auto pcfg = make_ponder_cfg();
+                    if (op == "ponder") {
+                        sweeps = ponder_.ponder_sync_budget(
+                            mst,
+                            static_cast<int>(slots_[slot]),
+                            actor_,
+                            privq_.get(),
+                            bnet_.get(),
+                            fast_.get(),
+                            pcfg,
+                            std::max(1, ponder_steps)
+                        );
+                    } else {
+                        ponder_.start_ponder_async(
+                            mst,
+                            static_cast<int>(slots_[slot]),
+                            &actor_,
+                            privq_.get(),
+                            bnet_.get(),
+                            fast_.get(),
+                            pcfg
+                        );
+                    }
+                }
+            }
+            write_line(out_, R"({"ok":true,"sweeps":)" + std::to_string(sweeps) + "}");
+            return true;
+        }
+        if (op == "react_batch") {
+            handle_react_batch(states, top_req_id);
+            return true;
+        }
+        if (op == "set_player_ids") {
+            slots_.assign(pids.size(), kUnsetSeat);
+            for (std::size_t i = 0U; i < pids.size(); ++i) {
+                reset_slot(static_cast<std::uint32_t>(i), pids[i]);
+            }
+        } else if (op == "start_game" || op == "end_game") {
+            if (slot == kUnsetSlot) {
+                throw std::runtime_error(op + " requires slot");
+            }
+            if (pid == kUnsetSeat && static_cast<std::size_t>(slot) < slots_.size()) {
+                pid = slots_[static_cast<std::size_t>(slot)];
+            }
+            if (pid < 4U) {
+                reset_slot(slot, pid);
+            }
+            ponder_.clear_cache();
+        } else if (op == "end_kyoku") {
+            ponder_.clear_cache();
+        } else {
+            throw std::runtime_error("mjai-serve-v72 unknown op: " + op);
+        }
+        write_line(out_, "{\"ok\":true}");
+        return true;
+    }
+
+private:
+    void handle_react_batch(const std::vector<StateReqV72>& states, const std::string& top_req_id) {
+        const auto t_req0 = std::chrono::steady_clock::now();
+        std::string reply = R"({"reactions":[)";
+        std::string req_ids_json;
+        bool any_req_id = false;
+        std::array<char, 256U> buf{};
+        for (std::size_t i = 0U; i < states.size(); ++i) {
+            const auto& st = states[i];
+            if (!st.request_id.empty()) {
+                any_req_id = true;
+            }
+            req_ids_json += (i > 0U ? "," : "") + json_escape(st.request_id);
+            if (st.slot == kUnsetSlot || st.player_id >= 4U) {
+                throw std::runtime_error("react_batch missing slot/player_id");
+            }
+            if (st.slot >= slots_.size() || slots_[st.slot] != st.player_id) {
+                reset_slot(st.slot, st.player_id);
+            }
+            std::uint8_t lc = 0U;
+            if (h3_mjai_session_encode(
+                    session_,
+                    st.slot,
+                    st.ev.empty() ? "" : st.ev.data(),
+                    st.ev.size(),
+                    tok_buf_.data(),
+                    act_buf_.data(),
+                    125U,
+                    &lc,
+                    aid_buf_.data()
+                ) != 0) {
+                throw std::runtime_error(h3_bc_last_error());
+            }
+            if (lc == 0U) {
+                throw std::runtime_error("mjai-serve-v72: zero legal actions");
+            }
+            std::uint8_t aid = aid_buf_[0];
+            if (lc > 1U) {
+                H3MjaiPublicState pub{};
+                if (h3_mjai_session_public_state(session_, st.slot, &pub) != 0 || pub.valid == 0U) {
+                    throw std::runtime_error("mjai-serve-v72: public_state unavailable");
+                }
+                const mahcu::State mst = mahcu_state_from_mjai_public_v72(pub, tables_.view);
+                const auto pcfg = make_ponder_cfg(&st.clock, mst.round.round >= 7);
+                const auto sr = ponder_.search_or_hit(
+                    mst,
+                    actor_,
+                    privq_.get(),
+                    bnet_.get(),
+                    fast_.get(),
+                    pcfg,
+                    nullptr
+                );
+                const auto cand_aid =
+                    static_cast<std::uint8_t>(std::clamp(sr.base.best_mahcu_action, 0, 124));
+                bool found = false;
+                for (std::uint8_t k = 0U; k < lc; ++k) {
+                    if (aid_buf_[k] == cand_aid) {
+                        found = true;
+                        break;
+                    }
+                }
+                aid = found ? cand_aid : aid_buf_[0];
+            }
+            std::size_t len = 0U;
+            if (h3_mjai_session_format_action(
+                    session_,
+                    st.slot,
+                    aid,
+                    buf.data(),
+                    buf.size(),
+                    &len
+                ) != 0) {
+                throw std::runtime_error(h3_bc_last_error());
+            }
+            reply += (i > 0U ? "," : "") + json_escape(std::string_view(buf.data(), len));
+        }
+        last_local_ms_ =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req0)
+                .count();
+        reply += ']';
+        if (any_req_id) {
+            reply += ",\"request_ids\":[" + req_ids_json + ']';
+        }
+        if (!top_req_id.empty()) {
+            reply += ",\"request_id\":" + json_escape(top_req_id);
+        }
+        write_line(out_, reply + '}');
+    }
+
+    void reset_slot(std::uint32_t slot, std::uint8_t pid) {
+        if (static_cast<std::size_t>(slot) >= slots_.size()) {
+            slots_.resize(static_cast<std::size_t>(slot) + 1U, kUnsetSeat);
+        }
+        if (h3_mjai_session_reset_game(session_, slot, pid) != 0) {
+            throw std::runtime_error(h3_bc_last_error());
+        }
+        slots_[slot] = pid;
+    }
+
+    V72PonderConfig make_ponder_cfg(
+        const RiichiDevClockV72* clk = nullptr,
+        bool is_oorasu = false
+    ) {
+        V72PonderConfig pcfg{};
+        int eff_r = std::clamp(opt_.search_rung, 0, 4);
+        int eff_w = opt_.search_worlds;
+        int eff_screen = opt_.screen_worlds;
+        int eff_confirm = opt_.confirm_worlds;
+        bool eff_portfolio = opt_.policy_portfolio;
+
+        // Bank-aware RiichiDev clock budget allocator (3s grace + 15s bank, Frontier §5.1):
+        //   D_work = max(0, min(5000, deadline_ms, grace_ms + bank_ms) - reserve_ms)
+        if (opt_.bank_aware || (clk != nullptr && clk->present)) {
+            const int grace = (clk != nullptr && clk->present) ? clk->grace_ms : 3000;
+            const int bank = (clk != nullptr && clk->present) ? clk->bank_ms : last_bank_ms_;
+            const int dl = (clk != nullptr && clk->present) ? clk->deadline_ms : (grace + bank);
+            const int d_work = std::max(
+                0,
+                std::min({5000, dl, grace + bank}) - static_cast<int>(std::lround(reserve_ms_))
+            );
+            if (d_work < 60) {
+                eff_r = 0;  // Emergency Rung-0 (<2 ms) guarantees zero timeouts!
+                eff_screen = 0;
+                eff_confirm = 0;
+                eff_portfolio = false;
+            } else if (d_work < 400) {
+                eff_r = std::min(eff_r, 2);
+                eff_w = std::min(eff_w, 64);
+                eff_screen = 0;
+                eff_confirm = 0;
+                eff_portfolio = false;
+            } else if (!is_oorasu && bank < 5000) {
+                // Conserve low bank for Oorasu / high-stakes decisions; stay well inside 3s grace.
+                eff_confirm = 0;
+                eff_portfolio = false;
+            }
+        }
+
+        pcfg.search.rung = static_cast<V72Rung>(eff_r);
+        pcfg.search.num_worlds = eff_w;
+        pcfg.search.rollout_depth = opt_.search_depth;
+        pcfg.search.max_rollout_lanes = opt_.rollout_lanes;
+        pcfg.search.tau = opt_.search_tau;
+        pcfg.search.uma_lambda = opt_.uma_lambda;
+        pcfg.search.utility_mode = opt_.utility_mode;
+        pcfg.search.screen_worlds = eff_screen;
+        pcfg.search.confirm_worlds = eff_confirm;
+        pcfg.search.enable_policy_portfolio = eff_portfolio;
+        pcfg.search.rng_seed =
+            opt_.seed ^ ((++turn_seq_) * static_cast<std::uint64_t>(0x9E3779B97F4A7C15ULL));
+        pcfg.max_callable_candidates = opt_.ponder_max_calls;
+        pcfg.max_draw_candidates = opt_.ponder_max_draws;
+        pcfg.enable_background_thread = (opt_.search_rung >= 5);
+        return pcfg;
+    }
+
+    ServeV72Options opt_;
+    std::ostream& out_;
+    mahcu::TableSet tables_{};
+    V72ModelConfig acfg_{};
+    V72ModelConfig qcfg_{};
+    V72ModelConfig fcfg_{};
+    BNetV72Config bcfg_{};
+    V72ModelParams actor_;
+    std::unique_ptr<V72ModelParams> privq_;
+    std::unique_ptr<BNetV72Params> bnet_;
+    std::unique_ptr<V72ModelParams> fast_;
+    V72PonderEngine ponder_;
+    H3MjaiSession* session_ = nullptr;
+    std::vector<std::uint8_t> slots_;
+    std::array<std::uint16_t, 39U * 64U> tok_buf_{};
+    std::array<std::int8_t, 125U * 16U> act_buf_{};
+    std::array<std::uint8_t, 125U> aid_buf_{};
+    std::uint64_t turn_seq_ = 0ULL;
+    double reserve_ms_ = 300.0;
+    double last_local_ms_ = -1.0;
+    int last_bank_ms_ = 15000;
+};
+
+#endif
+
+}  // namespace
+
+int run_mjai_serve_v72_io(
+    const std::vector<std::string>& args,
+    std::istream& in,
+    std::ostream& out
+) {
+    const auto opt = parse_serve_v72_options(args);
+    if (opt.cand_ckpt == "__help__") {
+        return 0;
+    }
+#ifndef HYDRA3_HAS_BC_RUST
+    (void)in;
+    (void)out;
+    throw std::runtime_error("hydra3 mjai-serve-v72 requires HYDRA3_HAS_BC_RUST");
+#else
+    MjaiV72Server srv(opt, out);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+            continue;
+        }
+        try {
+            if (!srv.handle_line(line)) {
+                return 0;
+            }
+        } catch (const std::exception& ex) {
+            write_line(out, "{\"error\":" + json_escape(ex.what()) + "}");
+            return 1;
+        }
+    }
+    return 0;
+#endif
+}
+
+int cmd_mjai_serve_v72(const std::vector<std::string>& args) {
+    return run_mjai_serve_v72_io(args, std::cin, std::cout);
+}
+
+}  // namespace hydra3::v72

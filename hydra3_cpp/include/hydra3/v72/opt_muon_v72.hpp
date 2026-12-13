@@ -1,0 +1,66 @@
+#pragma once
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace hydra3::v72 {
+
+// Hydra3 v7.2 TensorCore Polar-Express Muon Optimizer (isolated from v7.1 opt_muon_pion.cu):
+//   - Factorized quintic NS-5 / Polar Express:
+//       A = X @ X^T (wide) or X^T @ X (tall)
+//       B = b * A + c * (A @ A)          [cuBLAS TensorCore GEMM, 33-50% fewer FLOPs!]
+//       X_next = a * X + B @ X           [cuBLAS TensorCore GEMM, beta = a, ZERO combine kernel!]
+//   - Supports independent Q/K/V slice orthogonalization (`num_slices = 3` for fused QKV).
+//   - Vectorized float4 apply + Cautious Weight Decay (u * w > 0) + optional Fair-Cast SR BF16.
+//   - Strict nonfinite/overflow skip guard on both momentum and weight updates.
+
+struct MuonV72Config {
+    int rows = 0;  // per-slice rows (e.g. 640 for Q, K, V each)
+    int cols = 0;  // per-slice cols
+    int num_slices = 1;  // >1 for fused QKV [3*W, W] -> orthogonalizes each slice independently!
+    int ns_iters = 5;  // 5 = Remez Polar Express schedule
+    float lr = 1.0e-3F;
+    float beta1 = 0.95F;
+    float weight_decay = 0.01F;
+    float rms_scale = 0.2F;  // Moonshot RMS match: 0.2 * sqrt(max(rows, cols))
+    float grad_scale = 1.0F;
+    float max_grad_norm = 1.0F;
+    bool cautious_wd = true;
+    bool fair_cast_sr = true;
+    bool allow_tf32 = true;
+    bool bf16_ns =
+        true;  // Run Polar Express NS-5 matmuls in BF16 TensorCore (FP32 accum; 2x faster!)
+    std::uint32_t step = 1U;
+    std::uint64_t sr_seed = 0x517CC1B727220A95ULL;
+};
+
+struct MuonV72Views {
+    float* weight_f32 = nullptr;  // [num_slices * rows * cols]
+    __nv_bfloat16* weight_bf16 = nullptr;  // optional BF16 mirror
+    const float* grad_f32 = nullptr;  // [num_slices * rows * cols]
+    float* mom_f32 = nullptr;  // [num_slices * rows * cols]
+    float* scratch_f32 = nullptr;  // >= v72_muon_scratch_floats(rows, cols)
+    const float* grad_norm_sq = nullptr;  // optional global squared grad norm on device
+    const std::uint32_t* nonfinite_flag = nullptr;  // optional nonfinite flag on device
+};
+
+inline std::size_t v72_muon_scratch_floats(int rows, int cols, int num_slices = 1) noexcept {
+    const auto sl = static_cast<std::size_t>(num_slices > 0 ? num_slices : 1);
+    const std::size_t mn = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const auto s = static_cast<std::size_t>(rows <= cols ? rows : cols);
+    // Per-slice batched scratch: x_cur[mn] + x_next[mn] + gram_a[s*s] + gram_b[s*s] + scalars[4]
+    return sl * (2U * mn + 2U * s * s + 4U);
+}
+
+void launch_v72_muon_step(
+    cublasHandle_t cublas,
+    const MuonV72Config& cfg,
+    const MuonV72Views& v,
+    cudaStream_t stream
+);
+
+}  // namespace hydra3::v72

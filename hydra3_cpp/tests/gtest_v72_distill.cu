@@ -1,0 +1,42 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <filesystem>
+#include <string>
+
+#include "hydra3/v72/v72_distill.hpp"
+
+namespace {
+
+TEST(V72Distill, EndToEndGpuSelfPlayDistillationSmokeAndCheckpoint) {
+    hydra3::v72::V72DistillConfig cfg{};
+    cfg.teacher_ckpt = "__synthetic__";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = "/home/cachybtw/tmp/test_v72_distill_smoke";
+    cfg.arch = "fast12m";
+    cfg.steps = 8;
+    cfg.games = 32;
+    cfg.grad_accum = 2;
+    cfg.rollout_stride = 1;
+    cfg.warmup_ticks = 6;
+    cfg.warmup_steps = 2;
+    cfg.lr_muon = 3.0e-3F;
+    cfg.lr_adamw = 1.0e-3F;
+    cfg.log_every = 4;
+    cfg.save_every = 8;
+    cfg.seed = 72777ULL;
+
+    std::filesystem::remove_all(cfg.out_dir);
+    const auto sum = hydra3::v72::run_v72_stage1_distill(cfg);
+    EXPECT_EQ(sum.steps_done, 8);
+    EXPECT_EQ(sum.total_states, 32ULL * 2ULL * 8ULL);
+    EXPECT_TRUE(std::isfinite(sum.first_kl));
+    EXPECT_TRUE(std::isfinite(sum.last_kl));
+    EXPECT_GT(sum.states_per_sec, 10.0);
+    EXPECT_TRUE(std::filesystem::exists(cfg.out_dir + "/latest.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(cfg.out_dir + "/latest.ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(cfg.out_dir + "/metrics.jsonl"));
+    std::filesystem::remove_all(cfg.out_dir);
+}
+
+}  // namespace

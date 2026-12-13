@@ -1,0 +1,1114 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cfloat>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include "hydra3/v72/v72_rl.hpp"
+#include "mahcu/token_wire.hpp"
+
+namespace hydra3::v72 {
+namespace {
+
+using Bf16 = __nv_bfloat16;
+using Sz = std::size_t;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+
+constexpr int kWarp = 32;
+constexpr int kThreads = 128;
+constexpr int kWarpsPerBlk = kThreads / kWarp;
+constexpr U32 kFullMask = 0xFFFFFFFFU;
+
+__device__ __forceinline__ float warp_max(float v) noexcept {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(kFullMask, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_sum(float v) noexcept {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(kFullMask, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ U64 splitmix64_dev(U64 x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+// -----------------------------------------------------------------------------
+// 1. Exact Log-Softmax + Gumbel-Max Rollout Sampler + 4-Category / Win Classifier
+// -----------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
+    RlSampleV72Config cfg,
+    RlSampleV72Views v
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (g >= cfg.batch) {
+        return;
+    }
+
+    const U32 off = v.offsets[g];
+    const int lc = static_cast<int>(v.legal_count[g]);
+    if (lc <= 0) {
+        if (lane == 0) {
+            if (v.chosen_idx_out != nullptr) {
+                v.chosen_idx_out[g] = 0U;
+            }
+            if (v.action_id_out != nullptr) {
+                v.action_id_out[g] = 0;
+            }
+            if (v.cat_win_out != nullptr) {
+                v.cat_win_out[g] = 3U;
+            }
+        }
+        return;
+    }
+
+    float mx = -FLT_MAX;
+    for (int a = lane; a < lc; a += kWarp) {
+        mx = fmaxf(mx, v.logits[off + static_cast<U32>(a)]);
+    }
+    mx = warp_max(mx);
+
+    float se = 0.0F;
+    for (int a = lane; a < lc; a += kWarp) {
+        se += expf(v.logits[off + static_cast<U32>(a)] - mx);
+    }
+    const float log_z = mx + logf(fmaxf(warp_sum(se), 1.0e-30F));
+
+    float best_sc = -FLT_MAX;
+    int best_k = 0;
+    U32 flags = 0U;  // bit0=win, bit1=riichi, bit2=meld, bit3=discard
+    const bool sample_gumbel = (cfg.inv_temp > 0.0F);
+    const U64 base_rng = cfg.rng_step ^ (static_cast<U64>(g) * 0xD6E8FEB86659FD93ULL);
+
+    for (int a = lane; a < lc; a += kWarp) {
+        const U32 idx = off + static_cast<U32>(a);
+        const float l = v.logits[idx];
+        if (v.logp_out != nullptr) {
+            v.logp_out[idx] = l - log_z;
+        }
+        float sc = l;
+        if (sample_gumbel) {
+            const U64 h = splitmix64_dev(base_rng ^ static_cast<U64>(a));
+            const float u = fmaxf(
+                1.0e-6F,
+                fminf(1.0F - 1.0e-6F, static_cast<float>(h >> 40U) * (1.0F / 16777216.0F))
+            );
+            sc = l * cfg.inv_temp - logf(-logf(u));
+        }
+        if (sc > best_sc) {
+            best_sc = sc;
+            best_k = a;
+        }
+        if (v.desc_i8 != nullptr) {
+            const int kind = static_cast<int>(v.desc_i8[static_cast<Sz>(idx) * 16U + 1U]);
+            if (kind == mahcu::token_wire_detail::kKindTsumo ||
+                kind == mahcu::token_wire_detail::kKindRon) {
+                flags |= 1U;
+            } else if (kind == mahcu::token_wire_detail::kKindRiichiDiscard) {
+                flags |= 2U;
+            } else if (
+                kind >= mahcu::token_wire_detail::kKindChi &&
+                kind <= mahcu::token_wire_detail::kKindKakan
+            ) {
+                flags |= 4U;
+            } else if (
+                kind == mahcu::token_wire_detail::kKindDiscard ||
+                kind == mahcu::token_wire_detail::kKindTsumogiri
+            ) {
+                flags |= 8U;
+            }
+        }
+    }
+
+    // Warp argmax + OR reduction of flags
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        const float osc = __shfl_xor_sync(kFullMask, best_sc, s);
+        const int ok = __shfl_xor_sync(kFullMask, best_k, s);
+        if (osc > best_sc || (osc == best_sc && ok < best_k)) {
+            best_sc = osc;
+            best_k = ok;
+        }
+        flags |= __shfl_xor_sync(kFullMask, flags, s);
+    }
+
+    if (lane == 0) {
+        if (v.chosen_idx_out != nullptr) {
+            v.chosen_idx_out[g] = static_cast<std::uint8_t>(best_k);
+        }
+        if (v.action_id_out != nullptr && v.desc_i8 != nullptr) {
+            const Sz row_off = (static_cast<Sz>(off) + static_cast<Sz>(best_k)) * 16U;
+            v.action_id_out[g] =
+                static_cast<std::int32_t>(static_cast<std::uint8_t>(v.desc_i8[row_off]));
+            if (v.style_stats_out != nullptr && lc > 1) {
+                const int ch_kind = static_cast<int>(v.desc_i8[row_off + 1U]);
+                atomicAdd(&v.style_stats_out[0], 1U);
+                if (ch_kind == mahcu::token_wire_detail::kKindTsumo ||
+                    ch_kind == mahcu::token_wire_detail::kKindRon) {
+                    atomicAdd(&v.style_stats_out[1], 1U);
+                } else if (ch_kind == mahcu::token_wire_detail::kKindRiichiDiscard) {
+                    atomicAdd(&v.style_stats_out[2], 1U);
+                } else if (
+                    ch_kind >= mahcu::token_wire_detail::kKindChi &&
+                    ch_kind <= mahcu::token_wire_detail::kKindKakan
+                ) {
+                    atomicAdd(&v.style_stats_out[3], 1U);
+                }
+                if ((flags & 4U) != 0U) {
+                    atomicAdd(&v.style_stats_out[4], 1U);
+                }
+                if ((flags & 2U) != 0U) {
+                    atomicAdd(&v.style_stats_out[5], 1U);
+                }
+            }
+        }
+        if (v.cat_win_out != nullptr) {
+            std::uint8_t cat = 3U;
+            if (lc <= 1) {
+                cat = 3U;
+            } else if ((flags & 2U) != 0U) {
+                cat = 1U;  // riichi choice
+            } else if ((flags & 4U) != 0U) {
+                cat = 2U;  // meld / kan call
+            } else if ((flags & 8U) != 0U) {
+                cat = 0U;  // standard discard
+            }
+            const std::uint8_t win_bit = ((flags & 1U) != 0U) ? 0x80U : 0x00U;
+            v.cat_win_out[g] = static_cast<std::uint8_t>(cat | win_bit);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Dual-Anchor Reverse KL (EMA + BC) + Win-Masked 4-Category Fixed Entropy
+// -----------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
+    RlRegV72Config cfg,
+    RlRegV72Views v
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (g >= cfg.batch) {
+        return;
+    }
+
+    const U32 off = v.offsets[g];
+    const int lc = static_cast<int>(v.legal_count[g]);
+    if (lc <= 1) {
+        return;
+    }
+
+    const std::uint8_t cw = (v.cat_win != nullptr) ? v.cat_win[g] : 0U;
+    const bool win_legal = ((cw & 0x80U) != 0U);
+    const int cat = static_cast<int>(cw & 3U);
+    float ent_w = 0.0F;
+    if (!win_legal) {
+        ent_w = (cat == 0)
+            ? cfg.ent_alpha0
+            : ((cat == 1) ? cfg.ent_alpha1 : ((cat == 2) ? cfg.ent_alpha2 : cfg.ent_alpha3));
+    }
+
+    float mx = -FLT_MAX;
+    for (int a = lane; a < lc; a += kWarp) {
+        mx = fmaxf(mx, v.logits[off + static_cast<U32>(a)]);
+    }
+    mx = warp_max(mx);
+
+    float se = 0.0F;
+    for (int a = lane; a < lc; a += kWarp) {
+        se += expf(v.logits[off + static_cast<U32>(a)] - mx);
+    }
+    const float log_z = mx + logf(fmaxf(warp_sum(se), 1.0e-30F));
+
+    const bool use_ema = (v.ema_logp != nullptr && cfg.kl_ema_beta > 0.0F);
+    const bool use_bc = (v.bc_logp != nullptr && cfg.kl_bc_beta > 0.0F);
+    const bool use_old = (v.old_logp != nullptr);
+
+    float kl_ema = 0.0F;
+    float kl_bc = 0.0F;
+    float neg_ent = 0.0F;
+    float kl_old = 0.0F;
+    for (int a = lane; a < lc; a += kWarp) {
+        const U32 idx = off + static_cast<U32>(a);
+        const float lp = v.logits[idx] - log_z;
+        const float p = expf(lp);
+        neg_ent += p * lp;
+        if (use_ema) {
+            kl_ema += p * (lp - v.ema_logp[idx]);
+        }
+        if (use_bc) {
+            kl_bc += p * (lp - v.bc_logp[idx]);
+        }
+        if (use_old) {
+            kl_old += p * (lp - v.old_logp[idx]);
+        }
+    }
+    kl_ema = warp_sum(kl_ema);
+    kl_bc = warp_sum(kl_bc);
+    neg_ent = warp_sum(neg_ent);
+    kl_old = warp_sum(kl_old);
+
+    // Exact softmax VJP:
+    //   d[beta_ema * KL(p||p_ema) + beta_bc * KL(p||p_bc) + ent_w * sum p log p] / d(z_a)
+    //     = p_a * [ beta_ema*((lp - lp_ema) - kl_ema)
+    //             + beta_bc*((lp - lp_bc) - kl_bc)
+    //             + ent_w*(lp - neg_ent) ] * loss_scale
+    for (int a = lane; a < lc; a += kWarp) {
+        const U32 idx = off + static_cast<U32>(a);
+        const float lp = v.logits[idx] - log_z;
+        const float p = expf(lp);
+        float g_term = ent_w * (lp - neg_ent);
+        if (use_ema) {
+            g_term += cfg.kl_ema_beta * ((lp - v.ema_logp[idx]) - kl_ema);
+        }
+        if (use_bc) {
+            g_term += cfg.kl_bc_beta * ((lp - v.bc_logp[idx]) - kl_bc);
+        }
+        v.d_logits_io[idx] += p * g_term * cfg.loss_scale;
+    }
+
+    if (lane == 0 && v.metrics_out6 != nullptr) {
+        atomicAdd(&v.metrics_out6[0], kl_ema);
+        atomicAdd(&v.metrics_out6[1], kl_bc);
+        atomicAdd(&v.metrics_out6[2], -neg_ent);
+        atomicAdd(&v.metrics_out6[3], kl_old);
+        atomicAdd(&v.metrics_out6[4], 1.0F);
+        atomicAdd(&v.metrics_out6[5], win_legal ? 1.0F : 0.0F);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Stage-2 RL Cautious-AdamW + Anchor Weight Decay (Vectorized float4, STACK: 0)
+// -----------------------------------------------------------------------------
+
+__device__ __forceinline__ float adamw_elem(
+    float w,
+    float w_anc,
+    float g,
+    float& m,
+    float& v,
+    const RlAdamWAnchorConfig& c
+) noexcept {
+    m = c.beta1 * m + (1.0F - c.beta1) * g;
+    v = c.beta2 * v + (1.0F - c.beta2) * g * g;
+    const float m_hat = m * c.bc1_inv;
+    const float v_hat = v * c.bc2_inv;
+    float upd = m_hat / (sqrtf(v_hat) + c.eps);
+    if (c.cautious_mask && (upd * g <= 0.0F)) {
+        upd = 0.0F;
+    }
+    // Anchor weight decay pulls w toward w_anc (or 0 if w_anc == 0)
+    return w - c.lr * (upd + c.anchor_wd * (w - w_anc));
+}
+
+__global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
+    RlAdamWAnchorConfig cfg,
+    RlAdamWAnchorViews vw
+) {
+    if (vw.d_nonfinite != nullptr && *vw.d_nonfinite != 0U) {
+        return;
+    }
+    float gscale = 1.0F;
+    if (cfg.max_grad_norm > 0.0F && vw.d_grad_norm_sq != nullptr) {
+        const float gn = sqrtf(fmaxf(vw.d_grad_norm_sq[0], 0.0F));
+        if (gn > cfg.max_grad_norm) {
+            gscale = cfg.max_grad_norm / gn;
+        }
+    }
+
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
+    if (idx + 4U <= cfg.numel) {
+        float4 w = *reinterpret_cast<const float4*>(vw.param_f32 + idx);
+        const float4 wa = (vw.anchor_f32 != nullptr)
+            ? *reinterpret_cast<const float4*>(vw.anchor_f32 + idx)
+            : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        const float4 g = *reinterpret_cast<const float4*>(vw.grad_f32 + idx);
+        float4 m = *reinterpret_cast<const float4*>(vw.m_f32 + idx);
+        float4 vv = *reinterpret_cast<const float4*>(vw.v_f32 + idx);
+
+        w.x = adamw_elem(w.x, wa.x, g.x * gscale, m.x, vv.x, cfg);
+        w.y = adamw_elem(w.y, wa.y, g.y * gscale, m.y, vv.y, cfg);
+        w.z = adamw_elem(w.z, wa.z, g.z * gscale, m.z, vv.z, cfg);
+        w.w = adamw_elem(w.w, wa.w, g.w * gscale, m.w, vv.w, cfg);
+
+        *reinterpret_cast<float4*>(vw.param_f32 + idx) = w;
+        *reinterpret_cast<float4*>(vw.m_f32 + idx) = m;
+        *reinterpret_cast<float4*>(vw.v_f32 + idx) = vv;
+        if (vw.param_bf16 != nullptr) {
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(w.x, w.y);
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(w.z, w.w);
+            uint2 packed{};
+            packed.x = *reinterpret_cast<const U32*>(&b0);
+            packed.y = *reinterpret_cast<const U32*>(&b1);
+            *reinterpret_cast<uint2*>(vw.param_bf16 + idx) = packed;
+        }
+    } else {
+        for (Sz i = idx; i < cfg.numel; ++i) {
+            const float wa = (vw.anchor_f32 != nullptr) ? vw.anchor_f32[i] : 0.0F;
+            float m = vw.m_f32[i];
+            float vv = vw.v_f32[i];
+            const float wn = adamw_elem(vw.param_f32[i], wa, vw.grad_f32[i] * gscale, m, vv, cfg);
+            vw.param_f32[i] = wn;
+            vw.m_f32[i] = m;
+            vw.v_f32[i] = vv;
+            if (vw.param_bf16 != nullptr) {
+                vw.param_bf16[i] = __float2bfloat16(wn);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Expected-SARSA Value V_exp(w_t), Semi-MDP GAE, & Chosen-Action Q Scatter
+// -----------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(kThreads, 6) v72_compute_v_exp_kernel(
+    int batch,
+    RlExpectedValViews v
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (g >= batch) {
+        return;
+    }
+    const U32 off = v.offsets[g];
+    const int lc = static_cast<int>(v.legal_count[g]);
+    float ve = 0.0F;
+    float ps = 0.0F;
+    for (int a = lane; a < lc; a += kWarp) {
+        const U32 idx = off + static_cast<U32>(a);
+        const float p = expf(v.old_logp[idx]);
+        ps += p;
+        ve += p * v.q_priv[idx];
+    }
+    ve = warp_sum(ve);
+    ps = warp_sum(ps);
+    if (lane == 0) {
+        v.v_exp_out[g] = (ps > 1.0e-7F) ? (ve / ps) : 0.0F;
+        if (v.q_chosen_out != nullptr && v.chosen_idx != nullptr) {
+            const int ch = static_cast<int>(v.chosen_idx[g]);
+            v.q_chosen_out[g] =
+                (ch >= 0 && ch < lc) ? v.q_priv[off + static_cast<U32>(ch)] : v.v_exp_out[g];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_gae_expected_sarsa_kernel(
+    RlGaeV72Config cfg,
+    RlGaeV72Views v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= cfg.games) {
+        return;
+    }
+    const Sz b = static_cast<Sz>(cfg.games);
+    float gae = 0.0F;
+    float next_v = (v.v_bootstrap_b != nullptr) ? v.v_bootstrap_b[g] : 0.0F;
+    for (int t = cfg.horizon - 1; t >= 0; --t) {
+        const Sz idx = static_cast<Sz>(t) * b + static_cast<Sz>(g);
+        const float nonterm = (v.dones_tb[idx] != 0U) ? 0.0F : 1.0F;
+        const float vt = v.v_exp_tb[idx];
+        const float delta = v.rewards_tb[idx] + cfg.gamma * next_v * nonterm - vt;
+        gae = delta + cfg.gamma * cfg.gae_lambda * nonterm * gae;
+        v.adv_out_tb[idx] = gae;
+        v.ret_out_tb[idx] = gae + vt;
+        next_v = vt;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_scatter_chosen_q_targets_kernel(
+    int batch,
+    RlScatterChosenQViews v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= batch) {
+        return;
+    }
+    const int lc = static_cast<int>(v.legal_count[g]);
+    const int ch = static_cast<int>(v.chosen_idx[g]);
+    if (lc <= 0 || ch < 0 || ch >= lc) {
+        return;
+    }
+    const U32 idx = v.offsets[g] + static_cast<U32>(ch);
+    v.q_targets_out[idx] = v.ret_b[g];
+    v.q_mask_out[idx] = 1.0F;
+    if (v.rank4_soft_tb != nullptr && v.q_rank4_tgt_out != nullptr &&
+        v.q_rank4_mask_out != nullptr) {
+        const float* src = v.rank4_soft_tb + static_cast<Sz>(g) * 16U;  // rel=0 is acting seat!
+        float* dst = v.q_rank4_tgt_out + static_cast<Sz>(idx) * 4U;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+        v.q_rank4_mask_out[idx] = 1.0F;
+    }
+}
+
+__device__ __forceinline__ V72PayoffVec
+rl_payoff_vec_dev(V72UtilityMode mode, float lam, bool has_lane_lam) noexcept {
+    if (has_lane_lam) {
+        return V72PayoffVec{{1.0F, 0.5F, 0.0F, -(lam / 6.0F)}};
+    }
+    return v72_payoff_vec(mode, lam);
+}
+
+// Converts post-horizon PrivQCritic rank4_logits [B, 4, 4] (relative to cur_player) into
+// absolute-seat placement probability distributions [B, 4, 4].
+__global__ void __launch_bounds__(256, 4) v72_extract_boot_rank4_probs_kernel(
+    int games,
+    const float* rank4_logits_rel,
+    const std::uint8_t* cur_player_b,
+    float* boot_rank4_abs_out
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= games) {
+        return;
+    }
+    const int cur = (cur_player_b != nullptr) ? (static_cast<int>(cur_player_b[g]) & 3) : 0;
+    for (int rel = 0; rel < 4; ++rel) {
+        const int abs_seat = (cur + rel) & 3;
+        const float* src = rank4_logits_rel + (static_cast<Sz>(g) * 4U + static_cast<Sz>(rel)) * 4U;
+        const float l0 = src[0];
+        const float l1 = src[1];
+        const float l2 = src[2];
+        const float l3 = src[3];
+        const float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+        const float e0 = expf(l0 - mx);
+        const float e1 = expf(l1 - mx);
+        const float e2 = expf(l2 - mx);
+        const float e3 = expf(l3 - mx);
+        const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+        float* dst =
+            boot_rank4_abs_out + (static_cast<Sz>(g) * 4U + static_cast<Sz>(abs_seat)) * 4U;
+        dst[0] = e0 * inv;
+        dst[1] = e1 * inv;
+        dst[2] = e2 * inv;
+        dst[3] = e3 * inv;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_extract_act_rank4_probs_kernel(
+    int games,
+    const float* rank4_logits_rel,
+    float* act_rank4_out
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= games) {
+        return;
+    }
+    const float* src = rank4_logits_rel + static_cast<Sz>(g) * 16U;
+    const float l0 = src[0];
+    const float l1 = src[1];
+    const float l2 = src[2];
+    const float l3 = src[3];
+    const float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+    const float e0 = expf(l0 - mx);
+    const float e1 = expf(l1 - mx);
+    const float e2 = expf(l2 - mx);
+    const float e3 = expf(l3 - mx);
+    const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+    float* dst = act_rank4_out + static_cast<Sz>(g) * 4U;
+    dst[0] = e0 * inv;
+    dst[1] = e1 * inv;
+    dst[2] = e2 * inv;
+    dst[3] = e3 * inv;
+}
+
+// Exact 4-Seat Semi-MDP GAE + Truncation Bootstrapping + Terminal/Bootstrapped Soft Rank4
+// + End-of-Kyoku HL-Gauss Point-Delta Backfill (register-only 4-seat state, STACK: 0!).
+__global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
+    RlSeatGaeV72Config cfg,
+    RlSeatGaeV72Views v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (g >= cfg.games) {
+        return;
+    }
+    const Sz b = static_cast<Sz>(cfg.games);
+    const bool has_lane_lam = (v.lane_lambda_b != nullptr);
+    const float lam = has_lane_lam ? v.lane_lambda_b[g] : cfg.uma_lambda;
+    const V72PayoffVec pv = rl_payoff_vec_dev(cfg.utility_mode, lam, has_lane_lam);
+    const float u0 = pv.u[0];
+    const float u1 = pv.u[1];
+    const float u2 = pv.u[2];
+    const float u3 = pv.u[3];
+    const bool use_qb = cfg.use_q_boost && (v.q_chosen_tb != nullptr);
+
+    float gae0 = 0.0F;
+    float gae1 = 0.0F;
+    float gae2 = 0.0F;
+    float gae3 = 0.0F;
+    float nv0 = 0.0F;
+    float nv1 = 0.0F;
+    float nv2 = 0.0F;
+    float nv3 = 0.0F;
+    float ar0 = 0.0F;
+    float ar1 = 0.0F;
+    float ar2 = 0.0F;
+    float ar3 = 0.0F;
+    float kp0 = 0.0F;
+    float kp1 = 0.0F;
+    float kp2 = 0.0F;
+    float kp3 = 0.0F;
+    U32 kres_mask = 0U;
+    U32 term_mask = 0U;
+    U32 seen_act_mask = 0U;
+    bool kyoku_since_t = false;
+
+    auto load_boot_rp = [&](int p, float& nv_out) -> float4 {
+        if (v.boot_rank4_abs_b != nullptr) {
+            const float* bp =
+                v.boot_rank4_abs_b + (static_cast<Sz>(g) * 4U + static_cast<Sz>(p)) * 4U;
+            const float4 rp = make_float4(bp[0], bp[1], bp[2], bp[3]);
+            nv_out = rp.x * u0 + rp.y * u1 + rp.z * u2 + rp.w * u3;
+            return rp;
+        }
+        nv_out = 0.0F;
+        return make_float4(0.25F, 0.25F, 0.25F, 0.25F);
+    };
+    float4 rp0 = load_boot_rp(0, nv0);
+    float4 rp1 = load_boot_rp(1, nv1);
+    float4 rp2 = load_boot_rp(2, nv2);
+    float4 rp3 = load_boot_rp(3, nv3);
+
+    auto one_hot_rk = [](int rk) -> float4 {
+        return make_float4(
+            (rk == 0) ? 1.0F : 0.0F,
+            (rk == 1) ? 1.0F : 0.0F,
+            (rk == 2) ? 1.0F : 0.0F,
+            (rk == 3) ? 1.0F : 0.0F
+        );
+    };
+    auto select_f4 = [](int s, float a0, float a1, float a2, float a3) -> float {
+        if (s == 0) {
+            return a0;
+        }
+        if (s == 1) {
+            return a1;
+        }
+        if (s == 2) {
+            return a2;
+        }
+        return a3;
+    };
+    auto select_rp = [&](int s) -> float4 {
+        if (s == 0) {
+            return rp0;
+        }
+        if (s == 1) {
+            return rp1;
+        }
+        if (s == 2) {
+            return rp2;
+        }
+        return rp3;
+    };
+
+    for (int t = cfg.horizon - 1; t >= 0; --t) {
+        const Sz idx = static_cast<Sz>(t) * b + static_cast<Sz>(g);
+        const bool is_valid = (v.valid_tb == nullptr) || (v.valid_tb[idx] != 0U);
+        if (!is_valid) {
+            v.adv_out_tb[idx] = 0.0F;
+            v.ret_out_tb[idx] = 0.0F;
+            if (v.hlgauss_pts_out_tb != nullptr) {
+                v.hlgauss_pts_out_tb[idx] = 0.0F;
+            }
+            if (v.hlgauss_mask_out_tb != nullptr) {
+                v.hlgauss_mask_out_tb[idx] = 0.0F;
+            }
+            if (v.rank4_soft_out_tb != nullptr) {
+                float* dst = v.rank4_soft_out_tb + idx * 16U;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    dst[i] = 0.0F;
+                }
+            }
+            continue;
+        }
+
+        const bool is_term = (v.term_done_tb != nullptr) && (v.term_done_tb[idx] != 0U);
+        const bool is_kyoku =
+            is_term || ((v.kyoku_done_tb != nullptr) && (v.kyoku_done_tb[idx] != 0U));
+        if (is_term) {
+            gae0 = 0.0F;
+            gae1 = 0.0F;
+            gae2 = 0.0F;
+            gae3 = 0.0F;
+            nv0 = 0.0F;
+            nv1 = 0.0F;
+            nv2 = 0.0F;
+            nv3 = 0.0F;
+            ar0 = 0.0F;
+            ar1 = 0.0F;
+            ar2 = 0.0F;
+            ar3 = 0.0F;
+            const int rk0 = (v.term_rank4_abs_tb != nullptr)
+                ? static_cast<int>(v.term_rank4_abs_tb[idx * 4U + 0U])
+                : 0;
+            const int rk1 = (v.term_rank4_abs_tb != nullptr)
+                ? static_cast<int>(v.term_rank4_abs_tb[idx * 4U + 1U])
+                : 1;
+            const int rk2 = (v.term_rank4_abs_tb != nullptr)
+                ? static_cast<int>(v.term_rank4_abs_tb[idx * 4U + 2U])
+                : 2;
+            const int rk3 = (v.term_rank4_abs_tb != nullptr)
+                ? static_cast<int>(v.term_rank4_abs_tb[idx * 4U + 3U])
+                : 3;
+            rp0 = one_hot_rk(rk0);
+            rp1 = one_hot_rk(rk1);
+            rp2 = one_hot_rk(rk2);
+            rp3 = one_hot_rk(rk3);
+            term_mask = 0xFU;
+        }
+        if (is_kyoku) {
+            kp0 = 0.0F;
+            kp1 = 0.0F;
+            kp2 = 0.0F;
+            kp3 = 0.0F;
+            kres_mask = 0xFU;
+        }
+        ar0 += v.rewards4_tb[idx * 4U + 0U];
+        ar1 += v.rewards4_tb[idx * 4U + 1U];
+        ar2 += v.rewards4_tb[idx * 4U + 2U];
+        ar3 += v.rewards4_tb[idx * 4U + 3U];
+        if (v.ds4_pts_tb != nullptr) {
+            kp0 += v.ds4_pts_tb[idx * 4U + 0U];
+            kp1 += v.ds4_pts_tb[idx * 4U + 1U];
+            kp2 += v.ds4_pts_tb[idx * 4U + 2U];
+            kp3 += v.ds4_pts_tb[idx * 4U + 3U];
+        }
+
+        const int act = static_cast<int>(v.actor_seat_tb[idx]) & 3;
+        const float vt = v.v_exp_tb[idx];
+        const float cur_ar = select_f4(act, ar0, ar1, ar2, ar3);
+        const float cur_nv = select_f4(act, nv0, nv1, nv2, nv3);
+        const float cur_gae = select_f4(act, gae0, gae1, gae2, gae3);
+        float new_trace = 0.0F;
+        if (use_qb) {
+            // Fan & Farina (arXiv:2605.19235) Q-Boosting:
+            //   delta^+_t = r_t + gamma * V_exp(w_{t+1}) - Q_priv(w_t, A_t)
+            //   trace_t   = delta^+_t + gamma * lambda * trace_{t+1}
+            //   adv_t     = (Q_priv(w_t, A_t) - V_exp(w_t)) + trace_t
+            //   ret_t     = Q_priv(w_t, A_t) + trace_t   (= adv_t + V_exp(w_t))
+            // Eliminates future hero action-sampling variance from the GAE trace!
+            const float qt = v.q_chosen_tb[idx];
+            const float delta_plus = cur_ar + cfg.gamma * cur_nv - qt;
+            new_trace = delta_plus + cfg.gamma * cfg.gae_lambda * cur_gae;
+            v.adv_out_tb[idx] = (qt - vt) + new_trace;
+            v.ret_out_tb[idx] = qt + new_trace;
+        } else {
+            const float delta = cur_ar + cfg.gamma * cur_nv - vt;
+            new_trace = delta + cfg.gamma * cfg.gae_lambda * cur_gae;
+            v.adv_out_tb[idx] = new_trace;
+            v.ret_out_tb[idx] = new_trace + vt;
+        }
+
+        if (act == 0) {
+            gae0 = new_trace;
+            ar0 = 0.0F;
+            nv0 = vt;
+        } else if (act == 1) {
+            gae1 = new_trace;
+            ar1 = 0.0F;
+            nv1 = vt;
+        } else if (act == 2) {
+            gae2 = new_trace;
+            ar2 = 0.0F;
+            nv2 = vt;
+        } else {
+            gae3 = new_trace;
+            ar3 = 0.0F;
+            nv3 = vt;
+        }
+
+        if (v.rank4_soft_out_tb != nullptr) {
+            float* dst = v.rank4_soft_out_tb + idx * 16U;
+#pragma unroll
+            for (int rel = 0; rel < 4; ++rel) {
+                const float4 rp = select_rp((act + rel) & 3);
+                dst[rel * 4 + 0] = rp.x;
+                dst[rel * 4 + 1] = rp.y;
+                dst[rel * 4 + 2] = rp.z;
+                dst[rel * 4 + 3] = rp.w;
+            }
+        }
+        if (is_kyoku) {
+            kyoku_since_t = true;
+        }
+        if (v.v_rk4_act_tb != nullptr && !kyoku_since_t &&
+            (((term_mask | seen_act_mask) >> static_cast<U32>(act)) & 1U) == 0U) {
+            const float* vr = v.v_rk4_act_tb + idx * 4U;
+            const float4 rp_act = make_float4(vr[0], vr[1], vr[2], vr[3]);
+            if (act == 0) {
+                rp0 = rp_act;
+            } else if (act == 1) {
+                rp1 = rp_act;
+            } else if (act == 2) {
+                rp2 = rp_act;
+            } else {
+                rp3 = rp_act;
+            }
+        }
+        seen_act_mask |= (1U << static_cast<U32>(act));
+        if (v.hlgauss_pts_out_tb != nullptr) {
+            v.hlgauss_pts_out_tb[idx] = select_f4(act, kp0, kp1, kp2, kp3);
+        }
+        if (v.hlgauss_mask_out_tb != nullptr) {
+            v.hlgauss_mask_out_tb[idx] =
+                (((kres_mask >> static_cast<U32>(act)) & 1U) != 0U) ? 1.0F : 0.0F;
+        }
+    }
+}
+
+// Strictly public-information criticality score: H(pi_old(. | o_t)) from public old_logp.
+// Never conditions on hidden world w_true, preserving unbiasedness of E_{w | o_t}[RevKL].
+__global__ void __launch_bounds__(256, 4) v72_public_entropy_stats_kernel(
+    int games,
+    RlPublicCritStatsViews v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    float ent = 0.0F;
+    float valid = 0.0F;
+    if (g < games) {
+        const int lc = static_cast<int>(v.legal_count[g]);
+        const bool is_h = (v.hero_mask == nullptr || v.hero_mask[g] != 0U);
+        if (is_h && lc >= 2) {
+            const U32 off = v.offsets[g];
+            float h = 0.0F;
+            for (int k = 0; k < lc; ++k) {
+                const float lp = v.old_logp[off + static_cast<U32>(k)];
+                h -= expf(lp) * lp;
+            }
+            ent = fmaxf(0.0F, h);
+            valid = 1.0F;
+        }
+        v.crit_out[g] = ent;
+    }
+    float s1 = ent * valid;
+    float s2 = ent * ent * valid;
+    float cn = valid;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        s1 += __shfl_down_sync(kFullMask, s1, d);
+        s2 += __shfl_down_sync(kFullMask, s2, d);
+        cn += __shfl_down_sync(kFullMask, cn, d);
+    }
+    if ((threadIdx.x & 31U) == 0U && cn > 0.0F) {
+        atomicAdd(v.stats3_out + 0, s1);
+        atomicAdd(v.stats3_out + 1, s2);
+        atomicAdd(v.stats3_out + 2, cn);
+    }
+}
+
+// Information-Respecting Privileged Reverse-KL Stage-2B Gradient:
+//   L_rev(s; w) = KL(s || p_w), where log p_w(a) = log pi_old(a) + Q_priv(w, a) / T - log Z_w.
+// Because T * E_w[KL(s || p_w)] = T * KL(s || p_*) + (E_w[F(Q_w)] - F(E_w Q_w)),
+// and log Z_w cancels identically in the softmax VJP:
+//   d L_rev / d z_i = p_cur_i * ((log p_cur_i - l_w_i) - sum_j p_cur_j * (log p_cur_j - l_w_j))
+// minimizing over unbiased single-world trajectories converges to exact belief-pooled p_*!
+__global__ void __launch_bounds__(256, 4) v72_stage2b_revkl_bwd_kernel(
+    RlStage2BRevKlConfig cfg,
+    RlStage2BRevKlViews v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= cfg.games) {
+        return;
+    }
+    const int lc = static_cast<int>(v.legal_count[g]);
+    if (lc < 2 || (v.hero_mask != nullptr && v.hero_mask[g] == 0U)) {
+        return;
+    }
+    if (v.crit != nullptr && v.stats3 != nullptr) {
+        const float cnt = v.stats3[2];
+        if (cnt < 0.5F) {
+            return;
+        }
+        const float mean = v.stats3[0] / cnt;
+        const float var = fmaxf(0.0F, (v.stats3[1] / cnt) - mean * mean);
+        const float std_v = sqrtf(var);
+        const bool selected = (std_v > 1.0e-6F)
+            ? (v.crit[g] >= mean + cfg.z_cut * std_v)
+            : ((g % ((cfg.fallback_stride > 0) ? cfg.fallback_stride : 1)) == 0);
+        if (!selected) {
+            return;
+        }
+    }
+    const U32 off = v.offsets[g];
+    float mx_p = v.logits[off];
+    for (int k = 1; k < lc; ++k) {
+        mx_p = fmaxf(mx_p, v.logits[off + static_cast<U32>(k)]);
+    }
+    float sp = 0.0F;
+    for (int k = 0; k < lc; ++k) {
+        sp += expf(v.logits[off + static_cast<U32>(k)] - mx_p);
+    }
+    const float inv_sp = 1.0F / fmaxf(sp, 1.0e-30F);
+    const float lz_p = mx_p + logf(fmaxf(sp, 1.0e-30F));
+
+    float mean_diff = 0.0F;
+    for (int k = 0; k < lc; ++k) {
+        const U32 i = off + static_cast<U32>(k);
+        const float lp = v.logits[i] - lz_p;
+        const float p_cur = expf(v.logits[i] - mx_p) * inv_sp;
+        const float lw = v.old_logp[i] + v.q_priv[i] * cfg.inv_tau;
+        mean_diff += p_cur * (lp - lw);
+    }
+    for (int k = 0; k < lc; ++k) {
+        const U32 i = off + static_cast<U32>(k);
+        const float lp = v.logits[i] - lz_p;
+        const float p_cur = expf(v.logits[i] - mx_p) * inv_sp;
+        const float lw = v.old_logp[i] + v.q_priv[i] * cfg.inv_tau;
+        v.d_logits_io[i] += cfg.weight_scale * p_cur * ((lp - lw) - mean_diff);
+    }
+    if (v.sd_count_out != nullptr) {
+        atomicAdd(v.sd_count_out, 1U);
+    }
+}
+
+// Doubly-Robust 1-Alternative Sparse Counterfactual Contrast Correction (Frontier Theorem F2).
+// Exact unbiased softmax gradient correction (STACK: 0, 1 warp per forked decision):
+//   delta_dlogits_k = -grad_scale * pi_k * (1_{k=b} - pi_b) * ((G_b - G_a) - (C_b - C_a)) / (rho * q_b)
+__global__ void __launch_bounds__(kThreads, 6) v72_sparse_contrast_bwd_kernel(
+    RlSparseContrastConfig cfg,
+    RlSparseContrastViews v
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int fi = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (fi >= cfg.num_forks) {
+        return;
+    }
+    if (v.fork_valid != nullptr && v.fork_valid[fi] == 0U) {
+        return;
+    }
+    const int g = cfg.src_offset + fi;
+    const U32 off = v.offsets[g];
+    const int lc = static_cast<int>(v.legal_count[g]);
+    const int alt_k = static_cast<int>(v.fork_alt_idx[fi]);
+    const float qb = v.fork_alt_qprob[fi];
+    if (lc < 2 || alt_k < 0 || alt_k >= lc || qb <= 1.0e-7F) {
+        return;
+    }
+
+    float mx = -FLT_MAX;
+    for (int a = lane; a < lc; a += kWarp) {
+        mx = fmaxf(mx, v.logits[off + static_cast<U32>(a)]);
+    }
+    mx = warp_max(mx);
+    float se = 0.0F;
+    for (int a = lane; a < lc; a += kWarp) {
+        se += expf(v.logits[off + static_cast<U32>(a)] - mx);
+    }
+    const float inv_se = 1.0F / fmaxf(warp_sum(se), 1.0e-30F);
+    const float pi_b = expf(v.logits[off + static_cast<U32>(alt_k)] - mx) * inv_se;
+
+    float r_b = ((v.fork_g_b[fi] - v.fork_g_a[fi]) - (v.fork_c_b[fi] - v.fork_c_a[fi])) *
+        (cfg.inv_fork_prob / qb);
+    if (cfg.clip_residual > 0.0F) {
+        r_b = fminf(cfg.clip_residual, fmaxf(-cfg.clip_residual, r_b));
+    }
+
+    for (int a = lane; a < lc; a += kWarp) {
+        const U32 idx = off + static_cast<U32>(a);
+        const float pi_k = expf(v.logits[idx] - mx) * inv_se;
+        const float ind = (a == alt_k) ? 1.0F : 0.0F;
+        v.d_logits_io[idx] += -cfg.grad_scale * pi_k * (ind - pi_b) * r_b;
+    }
+}
+
+void ck_launch(cudaError_t err, const char* tag) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
+    }
+}
+
+}  // namespace
+
+void launch_v72_logsoftmax_sample(
+    const RlSampleV72Config& cfg,
+    const RlSampleV72Views& v,
+    cudaStream_t stream
+) {
+    if (cfg.batch <= 0) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((cfg.batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_logsoftmax_sample_kernel<<<blks, kThreads, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_logsoftmax_sample");
+}
+
+void launch_v72_rl_reg_loss_bwd(
+    const RlRegV72Config& cfg,
+    const RlRegV72Views& v,
+    cudaStream_t stream
+) {
+    if (cfg.batch <= 0) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((cfg.batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_rl_reg_loss_bwd_kernel<<<blks, kThreads, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_rl_reg_loss_bwd");
+}
+
+void launch_v72_rl_cautious_adamw_anchor(
+    const RlAdamWAnchorConfig& cfg,
+    const RlAdamWAnchorViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.numel == 0U) {
+        return;
+    }
+    const Sz n4 = (cfg.numel + 3U) / 4U;
+    const unsigned int blks = static_cast<unsigned int>((n4 + 255U) / 256U);
+    v72_rl_cautious_adamw_anchor_kernel<<<blks, 256U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_rl_cautious_adamw_anchor");
+}
+
+void launch_v72_compute_v_exp(int batch, const RlExpectedValViews& v, cudaStream_t stream) {
+    if (batch <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_compute_v_exp_kernel<<<blks, kThreads, 0U, stream>>>(batch, v);
+    ck_launch(cudaGetLastError(), "v72_compute_v_exp");
+}
+
+void launch_v72_gae_expected_sarsa(
+    const RlGaeV72Config& cfg,
+    const RlGaeV72Views& v,
+    cudaStream_t stream
+) {
+    if (cfg.games <= 0 || cfg.horizon <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((cfg.games + 255) / 256);
+    v72_gae_expected_sarsa_kernel<<<blks, 256U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_gae_expected_sarsa");
+}
+
+void launch_v72_scatter_chosen_q_targets(
+    int batch,
+    const RlScatterChosenQViews& v,
+    cudaStream_t stream
+) {
+    if (batch <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((batch + 255) / 256);
+    v72_scatter_chosen_q_targets_kernel<<<blks, 256U, 0U, stream>>>(batch, v);
+    ck_launch(cudaGetLastError(), "v72_scatter_chosen_q_targets");
+}
+
+void launch_v72_extract_boot_rank4_probs(
+    int games,
+    const float* rank4_logits_rel,
+    const std::uint8_t* cur_player_b,
+    float* boot_rank4_abs_out,
+    cudaStream_t stream
+) {
+    if (games <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((games + 255) / 256);
+    v72_extract_boot_rank4_probs_kernel<<<blks, 256U, 0U, stream>>>(
+        games,
+        rank4_logits_rel,
+        cur_player_b,
+        boot_rank4_abs_out
+    );
+    ck_launch(cudaGetLastError(), "v72_extract_boot_rank4_probs");
+}
+
+void launch_v72_extract_act_rank4_probs(
+    int games,
+    const float* rank4_logits_rel,
+    float* act_rank4_out,
+    cudaStream_t stream
+) {
+    if (games <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((games + 255) / 256);
+    v72_extract_act_rank4_probs_kernel<<<blks, 256U, 0U, stream>>>(
+        games,
+        rank4_logits_rel,
+        act_rank4_out
+    );
+    ck_launch(cudaGetLastError(), "v72_extract_act_rank4_probs");
+}
+
+void launch_v72_gae_4seat_semimdp(
+    const RlSeatGaeV72Config& cfg,
+    const RlSeatGaeV72Views& v,
+    cudaStream_t stream
+) {
+    if (cfg.games <= 0 || cfg.horizon <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((cfg.games + 127) / 128);
+    v72_gae_4seat_semimdp_kernel<<<blks, 128U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_gae_4seat_semimdp");
+}
+
+void launch_v72_public_entropy_stats(
+    int games,
+    const RlPublicCritStatsViews& v,
+    cudaStream_t stream
+) {
+    if (games <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((games + 255) / 256);
+    v72_public_entropy_stats_kernel<<<blks, 256U, 0U, stream>>>(games, v);
+    ck_launch(cudaGetLastError(), "v72_public_entropy_stats");
+}
+
+void launch_v72_stage2b_revkl_bwd(
+    const RlStage2BRevKlConfig& cfg,
+    const RlStage2BRevKlViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.games <= 0) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((cfg.games + 255) / 256);
+    v72_stage2b_revkl_bwd_kernel<<<blks, 256U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_stage2b_revkl_bwd");
+}
+
+void launch_v72_sparse_contrast_bwd(
+    const RlSparseContrastConfig& cfg,
+    const RlSparseContrastViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.num_forks <= 0) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((cfg.num_forks + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_sparse_contrast_bwd_kernel<<<blks, kThreads, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_sparse_contrast_bwd");
+}
+
+}  // namespace hydra3::v72

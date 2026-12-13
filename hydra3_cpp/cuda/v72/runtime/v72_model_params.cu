@@ -1,0 +1,1245 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "hydra3/kernels/v8_heads_opt.cuh"
+#include "hydra3/v72/v72_attnres_qk.hpp"
+#include "hydra3/v72/v72_model.hpp"
+
+namespace hydra3::v72 {
+namespace {
+
+using Bf16 = __nv_bfloat16;
+using Sz = std::size_t;
+
+constexpr Sz kAlignElems = 32U;  // 128 bytes for FP32, 64 bytes for BF16
+
+constexpr Sz align_up(Sz n, Sz a) noexcept {
+    return (n + a - 1U) / a * a;
+}
+
+void ck(cudaError_t err, const char* msg) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_ema_update_kernel(float* ema, const float* src, float beta, Sz numel) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
+    const float one_m = 1.0F - beta;
+    if (idx + 4U <= numel) {
+        float4 e = *reinterpret_cast<const float4*>(ema + idx);
+        const float4 s = *reinterpret_cast<const float4*>(src + idx);
+        e.x = beta * e.x + one_m * s.x;
+        e.y = beta * e.y + one_m * s.y;
+        e.z = beta * e.z + one_m * s.z;
+        e.w = beta * e.w + one_m * s.w;
+        *reinterpret_cast<float4*>(ema + idx) = e;
+    } else {
+        for (Sz i = idx; i < numel; ++i) {
+            ema[i] = beta * ema[i] + one_m * src[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
+    float* grads,
+    const float* d_norm_sq,
+    const std::uint32_t* d_nonfinite,
+    float max_norm,
+    Sz numel
+) {
+    if (d_nonfinite != nullptr && *d_nonfinite != 0U) {
+        return;
+    }
+    const float norm = sqrtf(d_norm_sq[0]);
+    if (norm <= max_norm || norm <= 1.0e-12F) {
+        return;
+    }
+    const float scale = max_norm / norm;
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
+    if (idx + 4U <= numel) {
+        float4 g = *reinterpret_cast<const float4*>(grads + idx);
+        g.x *= scale;
+        g.y *= scale;
+        g.z *= scale;
+        g.w *= scale;
+        *reinterpret_cast<float4*>(grads + idx) = g;
+    } else {
+        for (Sz i = idx; i < numel; ++i) {
+            grads[i] *= scale;
+        }
+    }
+}
+
+struct LayoutBuilder {
+    std::vector<V72TensorSlice> slices;
+    std::vector<V72MuonMatrixSpec> muon_specs;
+    Sz cur = 0U;
+
+    Sz add_muon(const std::string& name, int rows, int cols, int num_slices) {
+        cur = align_up(cur, kAlignElems);
+        const Sz off = cur;
+        const Sz n = static_cast<Sz>(rows) * static_cast<Sz>(cols);
+        slices.push_back({name, off, n, {static_cast<Sz>(rows), static_cast<Sz>(cols)}});
+        muon_specs.push_back({off, rows, cols, num_slices});
+        cur += n;
+        return off;
+    }
+
+    Sz add_adam(const std::string& name, const std::vector<Sz>& shape) {
+        cur = align_up(cur, kAlignElems);
+        const Sz off = cur;
+        Sz n = 1U;
+        for (Sz d : shape) {
+            n *= d;
+        }
+        slices.push_back({name, off, n, shape});
+        cur += n;
+        return off;
+    }
+};
+
+struct LayoutOffsets {
+    // Region A: Muon matrices
+    Sz w_qgkv[kV72MaxDepth]{};
+    Sz w_o[kV72MaxDepth]{};
+    Sz w_gate_up[kV72MaxDepth]{};
+    Sz w_down[kV72MaxDepth]{};
+    Sz w_tile_prim = 0U;
+    Sz w_tile_edit = 0U;
+    Sz w_seat = 0U;
+    Sz w_glob = 0U;
+    Sz w_scorer_mid = 0U;
+    Sz w_critic_in = 0U;
+    Sz w_sb1 = 0U;
+    Sz w_sb2 = 0U;
+
+    // Region B: AdamW params
+    Sz w_stem = 0U;
+    Sz pos_emb = 0U;
+    Sz gamma_stem = 0U;
+    Sz eg_emb_table = 0U, eg_dw1_w = 0U, eg_dw1_b = 0U, eg_dw2_w = 0U, eg_dw2_b = 0U;
+    Sz eg_gru_wx = 0U, eg_gru_wh = 0U, eg_gru_bx = 0U, eg_gru_bh = 0U, eg_w_out_proj = 0U;
+    Sz gamma_pre_attn[kV72MaxDepth]{};
+    Sz gamma_q[kV72MaxDepth]{};
+    Sz gamma_k[kV72MaxDepth]{};
+    Sz b_graph[kV72MaxDepth]{};
+    Sz gamma_pre_ffn[kV72MaxDepth]{};
+    Sz attnres_q[kV72MaxAttnResQueries]{};
+    Sz loop_emb[kV72MaxRecLoops]{};
+    Sz gamma_final = 0U;
+    Sz kind_emb = 0U, scal_emb = 0U, null_prim = 0U, null_seat = 0U;
+    Sz edit_cnt_emb = 0U, edit_red_emb = 0U, b_scorer = 0U, b_scorer_mid = 0U;
+    Sz w_scorer_out = 0U, b_scorer_out = 0U;
+    Sz w_q_rank4 = 0U, b_q_rank4 = 0U;
+    Sz pma_seeds = 0U, b_critic_in = 0U, alpha_sb1 = 0U, alpha_sb2 = 0U;
+    Sz w_rank4 = 0U, b_rank4 = 0U, w_hlgauss = 0U, b_hlgauss = 0U;
+    Sz w_b1_seat = 0U, w_b1_tile = 0U, w_b1_red5 = 0U, b1_bias = 0U;
+    Sz w_b2_wait = 0U, b_b2_wait = 0U, w_b2_danger = 0U, b_b2_danger = 0U;
+
+    Sz muon_numel = 0U;
+    Sz adamw_numel = 0U;
+    Sz total_numel = 0U;
+};
+
+LayoutOffsets build_layout(const V72ModelConfig& c, LayoutBuilder& lb) {
+    const int eff_d = c.effective_depth();
+    if (c.depth <= 0 || c.depth > kV72MaxDepth || eff_d <= 0 || eff_d > kV72MaxDepth ||
+        c.width <= 0 || (c.width % 64) != 0 || c.rec_loops < 1 || c.rec_loops > kV72MaxRecLoops) {
+        throw std::invalid_argument(
+            "V72ModelConfig: invalid depth/effective_depth/width/rec_loops"
+        );
+    }
+    if (c.rec_core_len > 0 &&
+        (c.rec_core_start < 0 || c.rec_core_start + c.rec_core_len > c.depth)) {
+        throw std::invalid_argument("V72ModelConfig: invalid rec_core_start/rec_core_len");
+    }
+    LayoutOffsets o{};
+    const int W = c.width;
+    const int F = c.swiglu_ff;
+    const int H = c.heads;
+    const int De = c.event_dim;
+
+    // Region A: Muon 2D matrices
+    for (int l = 0; l < c.depth; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        o.w_qgkv[l] = lb.add_muon(p + "w_qgkv", 4 * W, W, 4);
+        o.w_o[l] = lb.add_muon(p + "w_o", W, W, 1);
+        o.w_gate_up[l] = lb.add_muon(p + "w_gate_up", 2 * F, W, 2);
+        o.w_down[l] = lb.add_muon(p + "w_down", W, F, 1);
+    }
+    o.w_tile_prim = lb.add_muon("scorer.w_tile_prim", W, W, 1);
+    o.w_tile_edit = lb.add_muon("scorer.w_tile_edit", W, W, 1);
+    o.w_seat = lb.add_muon("scorer.w_seat", W, W, 1);
+    o.w_glob = lb.add_muon("scorer.w_glob", W, W, 1);
+    o.w_scorer_mid = lb.add_muon("scorer.w_mid", W, W, 1);
+    o.w_critic_in = lb.add_muon("critic.w_in", W, 4 * W, 1);
+    o.w_sb1 = lb.add_muon("critic.w_sb1", W, W, 1);
+    o.w_sb2 = lb.add_muon("critic.w_sb2", W, W, 1);
+    o.muon_numel = align_up(lb.cur, kAlignElems);
+    lb.cur = o.muon_numel;
+
+    // Region B: AdamW params (embeddings, stem, GRU, norms, biases, output heads)
+    const Sz wu = static_cast<Sz>(W);
+    o.w_stem = lb.add_adam("stem.w", {wu, static_cast<Sz>(c.wire_width)});
+    o.pos_emb = lb.add_adam("stem.pos_emb", {39U, wu});
+    o.gamma_stem = lb.add_adam("stem.gamma", {wu});
+
+    if (c.enable_event_gru) {
+        const Sz deu = static_cast<Sz>(De);
+        o.eg_emb_table =
+            lb.add_adam("event_gru.emb_table", {static_cast<Sz>(kEventEmbTotalRows), deu});
+        o.eg_dw1_w = lb.add_adam("event_gru.dw1_w", {static_cast<Sz>(c.event_conv_k), deu});
+        o.eg_dw1_b = lb.add_adam("event_gru.dw1_b", {deu});
+        o.eg_dw2_w = lb.add_adam("event_gru.dw2_w", {static_cast<Sz>(c.event_conv_k), deu});
+        o.eg_dw2_b = lb.add_adam("event_gru.dw2_b", {deu});
+        o.eg_gru_wx = lb.add_adam("event_gru.gru_wx", {deu, 3U * deu});
+        o.eg_gru_wh = lb.add_adam("event_gru.gru_wh", {deu, 3U * deu});
+        o.eg_gru_bx = lb.add_adam("event_gru.gru_bx", {3U * deu});
+        o.eg_gru_bh = lb.add_adam("event_gru.gru_bh", {3U * deu});
+        o.eg_w_out_proj = lb.add_adam("event_gru.w_out_proj", {wu, 2U * deu});
+    }
+
+    for (int l = 0; l < c.depth; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        o.gamma_pre_attn[l] = lb.add_adam(p + "gamma_pre_attn", {wu});
+        o.gamma_q[l] = lb.add_adam(p + "gamma_q", {wu});
+        o.gamma_k[l] = lb.add_adam(p + "gamma_k", {wu});
+        if (c.enable_graph_bias) {
+            o.b_graph[l] = lb.add_adam(p + "b_graph", {static_cast<Sz>(H), 16U});
+        }
+        o.gamma_pre_ffn[l] = lb.add_adam(p + "gamma_pre_ffn", {wu});
+    }
+    if (c.enable_attn_res) {
+        for (int q = 0; q < 2 * eff_d + 1; ++q) {
+            o.attnres_q[q] = lb.add_adam("attnres.q." + std::to_string(q), {wu});
+        }
+    }
+    if (c.rec_core_len > 0 && c.rec_loops > 1) {
+        for (int p = 1; p < c.rec_loops; ++p) {
+            o.loop_emb[p] = lb.add_adam("rec.loop_emb." + std::to_string(p), {wu});
+        }
+    }
+    o.gamma_final = lb.add_adam("final_norm.gamma", {wu});
+
+    o.kind_emb = lb.add_adam("scorer.kind_emb", {13U, wu});
+    o.scal_emb = lb.add_adam("scorer.scal_emb", {14U, wu});
+    o.null_prim = lb.add_adam("scorer.null_prim", {wu});
+    o.null_seat = lb.add_adam("scorer.null_seat", {wu});
+    o.edit_cnt_emb = lb.add_adam("scorer.edit_cnt_emb", {4U, wu});
+    o.edit_red_emb = lb.add_adam("scorer.edit_red_emb", {wu});
+    o.b_scorer = lb.add_adam("scorer.b", {wu});
+    o.b_scorer_mid = lb.add_adam("scorer.b_mid", {wu});
+    o.w_scorer_out = lb.add_adam("scorer.w_out", {wu});
+    o.b_scorer_out = lb.add_adam("scorer.b_out", {1U});
+    if (c.is_priv_qcritic && c.enable_dist_q_rank4) {
+        o.w_q_rank4 = lb.add_adam("scorer.w_q_rank4", {4U, wu});
+        o.b_q_rank4 = lb.add_adam("scorer.b_q_rank4", {4U});
+    }
+
+    o.pma_seeds = lb.add_adam("critic.pma_seeds", {4U, wu});
+    o.b_critic_in = lb.add_adam("critic.b_in", {wu});
+    o.alpha_sb1 = lb.add_adam("critic.alpha_sb1", {1U});
+    o.alpha_sb2 = lb.add_adam("critic.alpha_sb2", {1U});
+    o.w_rank4 = lb.add_adam("critic.w_rank4", {16U, wu});
+    o.b_rank4 = lb.add_adam("critic.b_rank4", {16U});
+    o.w_hlgauss = lb.add_adam("critic.w_hlgauss", {static_cast<Sz>(c.hl_gauss_bins), wu});
+    o.b_hlgauss = lb.add_adam("critic.b_hlgauss", {static_cast<Sz>(c.hl_gauss_bins)});
+
+    if (!c.is_priv_qcritic) {
+        o.w_b1_seat = lb.add_adam("belief.w_b1_seat", {static_cast<Sz>(kV72BeliefRank), wu});
+        o.w_b1_tile = lb.add_adam("belief.w_b1_tile", {static_cast<Sz>(kV72BeliefRank), wu});
+        o.w_b1_red5 = lb.add_adam("belief.w_b1_red5", {3U * static_cast<Sz>(kV72BeliefRank), wu});
+        o.b1_bias = lb.add_adam("belief.b1_bias", {4U, 37U});
+        o.w_b2_wait = lb.add_adam("belief.w_b2_wait", {3U, wu});
+        o.b_b2_wait = lb.add_adam("belief.b_b2_wait", {3U});
+        o.w_b2_danger = lb.add_adam("belief.w_b2_danger", {3U, wu});
+        o.b_b2_danger = lb.add_adam("belief.b_b2_danger", {3U});
+    }
+
+    o.total_numel = align_up(lb.cur, kAlignElems);
+    o.adamw_numel = o.total_numel - o.muon_numel;
+    return o;
+}
+
+template <typename T>
+V72ParamPtrs<T> bind_ptrs(T* base, const V72ModelConfig& c, const LayoutOffsets& o) {
+    V72ParamPtrs<T> p{};
+    if (base == nullptr) {
+        return p;
+    }
+    p.w_stem = base + o.w_stem;
+    p.pos_emb = base + o.pos_emb;
+    p.gamma_stem = base + o.gamma_stem;
+    if (c.enable_event_gru) {
+        p.eg_emb_table = base + o.eg_emb_table;
+        p.eg_dw1_w = base + o.eg_dw1_w;
+        p.eg_dw1_b = base + o.eg_dw1_b;
+        p.eg_dw2_w = base + o.eg_dw2_w;
+        p.eg_dw2_b = base + o.eg_dw2_b;
+        p.eg_gru_wx = base + o.eg_gru_wx;
+        p.eg_gru_wh = base + o.eg_gru_wh;
+        p.eg_gru_bx = base + o.eg_gru_bx;
+        p.eg_gru_bh = base + o.eg_gru_bh;
+        p.eg_w_out_proj = base + o.eg_w_out_proj;
+    }
+    for (int l = 0; l < c.depth; ++l) {
+        p.layers[l].gamma_pre_attn = base + o.gamma_pre_attn[l];
+        p.layers[l].w_qgkv = base + o.w_qgkv[l];
+        p.layers[l].gamma_q = base + o.gamma_q[l];
+        p.layers[l].gamma_k = base + o.gamma_k[l];
+        p.layers[l].b_graph = c.enable_graph_bias ? (base + o.b_graph[l]) : nullptr;
+        p.layers[l].w_o = base + o.w_o[l];
+        p.layers[l].gamma_pre_ffn = base + o.gamma_pre_ffn[l];
+        p.layers[l].w_gate_up = base + o.w_gate_up[l];
+        p.layers[l].w_down = base + o.w_down[l];
+    }
+    if (c.enable_attn_res) {
+        const int eff_d = c.effective_depth();
+        for (int q = 0; q < 2 * eff_d + 1; ++q) {
+            p.attnres_q[q] = base + o.attnres_q[q];
+        }
+    }
+    if (c.rec_core_len > 0 && c.rec_loops > 1) {
+        for (int lp_i = 1; lp_i < c.rec_loops; ++lp_i) {
+            p.loop_emb[lp_i] = base + o.loop_emb[lp_i];
+        }
+    }
+    p.gamma_final = base + o.gamma_final;
+    p.w_tile_prim = base + o.w_tile_prim;
+    p.w_tile_edit = base + o.w_tile_edit;
+    p.w_seat = base + o.w_seat;
+    p.w_glob = base + o.w_glob;
+    p.kind_emb = base + o.kind_emb;
+    p.scal_emb = base + o.scal_emb;
+    p.null_prim = base + o.null_prim;
+    p.null_seat = base + o.null_seat;
+    p.edit_cnt_emb = base + o.edit_cnt_emb;
+    p.edit_red_emb = base + o.edit_red_emb;
+    p.b_scorer = base + o.b_scorer;
+    p.w_scorer_mid = base + o.w_scorer_mid;
+    p.b_scorer_mid = base + o.b_scorer_mid;
+    p.w_scorer_out = base + o.w_scorer_out;
+    p.b_scorer_out = base + o.b_scorer_out;
+    if (c.is_priv_qcritic && c.enable_dist_q_rank4) {
+        p.w_q_rank4 = base + o.w_q_rank4;
+        p.b_q_rank4 = base + o.b_q_rank4;
+    }
+    p.pma_seeds = base + o.pma_seeds;
+    p.w_critic_in = base + o.w_critic_in;
+    p.b_critic_in = base + o.b_critic_in;
+    p.w_sb1 = base + o.w_sb1;
+    p.alpha_sb1 = base + o.alpha_sb1;
+    p.w_sb2 = base + o.w_sb2;
+    p.alpha_sb2 = base + o.alpha_sb2;
+    p.w_rank4 = base + o.w_rank4;
+    p.b_rank4 = base + o.b_rank4;
+    p.w_hlgauss = base + o.w_hlgauss;
+    p.b_hlgauss = base + o.b_hlgauss;
+    if (!c.is_priv_qcritic) {
+        p.w_b1_seat = base + o.w_b1_seat;
+        p.w_b1_tile = base + o.w_b1_tile;
+        p.w_b1_red5 = base + o.w_b1_red5;
+        p.b1_bias = base + o.b1_bias;
+        p.w_b2_wait = base + o.w_b2_wait;
+        p.b_b2_wait = base + o.b_b2_wait;
+        p.w_b2_danger = base + o.w_b2_danger;
+        p.b_b2_danger = base + o.b_b2_danger;
+    }
+    return p;
+}
+
+}  // namespace
+
+V72ModelParams::~V72ModelParams() {
+    free_all();
+}
+
+V72ModelParams::V72ModelParams(V72ModelParams&& o) noexcept {
+    *this = std::move(o);
+}
+
+V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
+    if (this == &o) {
+        return *this;
+    }
+    free_all();
+    cfg = o.cfg;
+    muon_numel = o.muon_numel;
+    adamw_numel = o.adamw_numel;
+    total_numel = o.total_numel;
+    master_f32 = std::exchange(o.master_f32, nullptr);
+    weight_bf16 = std::exchange(o.weight_bf16, nullptr);
+    grad_f32 = std::exchange(o.grad_f32, nullptr);
+    ema_f32 = std::exchange(o.ema_f32, nullptr);
+    f32 = o.f32;
+    bf16 = o.bf16;
+    grad = o.grad;
+    ema = o.ema;
+    slices = std::move(o.slices);
+    muon_specs = std::move(o.muon_specs);
+    return *this;
+}
+
+void V72ModelParams::free_all() noexcept {
+    if (master_f32 != nullptr)
+        (void)cudaFree(master_f32);
+    if (weight_bf16 != nullptr)
+        (void)cudaFree(weight_bf16);
+    if (grad_f32 != nullptr)
+        (void)cudaFree(grad_f32);
+    if (ema_f32 != nullptr)
+        (void)cudaFree(ema_f32);
+    master_f32 = nullptr;
+    weight_bf16 = nullptr;
+    grad_f32 = nullptr;
+    ema_f32 = nullptr;
+    total_numel = muon_numel = adamw_numel = 0U;
+}
+
+void V72ModelParams::allocate_and_init(
+    const V72ModelConfig& config,
+    std::uint64_t seed,
+    bool init_ema
+) {
+    free_all();
+    cfg = config;
+    LayoutBuilder lb{};
+    const LayoutOffsets o = build_layout(cfg, lb);
+    muon_numel = o.muon_numel;
+    adamw_numel = o.adamw_numel;
+    total_numel = o.total_numel;
+    slices = std::move(lb.slices);
+    muon_specs = std::move(lb.muon_specs);
+
+    ck(cudaMalloc(&master_f32, total_numel * sizeof(float)), "v72 malloc master_f32");
+    ck(cudaMalloc(&weight_bf16, total_numel * sizeof(Bf16)), "v72 malloc weight_bf16");
+    ck(cudaMalloc(&grad_f32, total_numel * sizeof(float)), "v72 malloc grad_f32");
+    ck(cudaMemset(grad_f32, 0, total_numel * sizeof(float)), "v72 zero grad");
+    if (init_ema) {
+        ck(cudaMalloc(&ema_f32, total_numel * sizeof(float)), "v72 malloc ema_f32");
+    }
+
+    std::vector<float> h(total_numel, 0.0F);
+    std::mt19937_64 rng(seed);
+    auto fill_norm = [&](Sz off, Sz n, float stddev) {
+        std::normal_distribution<float> nd(0.0F, stddev);
+        for (Sz i = 0U; i < n; ++i) {
+            h[off + i] = nd(rng);
+        }
+    };
+    auto fill_const = [&](Sz off, Sz n, float val) {
+        std::fill(
+            h.begin() + static_cast<std::ptrdiff_t>(off),
+            h.begin() + static_cast<std::ptrdiff_t>(off + n),
+            val
+        );
+    };
+
+    auto is_zero_init_param = [](const std::string& name) -> bool {
+        if (name.find("b_graph") != std::string::npos ||
+            name.find("attnres.q.") != std::string::npos ||
+            name.find("rec.loop_emb.") != std::string::npos || name == "belief.b1_bias" ||
+            name == "belief.b_b2_wait" || name == "belief.b_b2_danger" ||
+            name == "event_gru.dw1_b" || name == "event_gru.dw2_b" || name == "event_gru.gru_bx" ||
+            name == "event_gru.gru_bh") {
+            return true;
+        }
+        // Match explicit bias names whose suffix after '.' starts with 'b' (e.g. scorer.b,
+        // scorer.b_mid, scorer.b_out, critic.b_in, critic.b_rank4, critic.b_hlgauss),
+        // NEVER weight matrices like belief.w_b1_seat / belief.w_b2_wait!
+        const Sz dot = name.rfind('.');
+        if (dot != std::string::npos && dot + 1U < name.size()) {
+            const std::string leaf = name.substr(dot + 1U);
+            return (leaf == "b" || leaf.rfind("b_", 0U) == 0U);
+        }
+        return false;
+    };
+
+    const float res_scale = 1.0F / std::sqrt(2.0F * static_cast<float>(cfg.depth));
+    for (const auto& s : slices) {
+        if (s.name.find("gamma") != std::string::npos) {
+            fill_const(s.offset, s.numel, 1.0F);
+        } else if (s.name.find("alpha_sb") != std::string::npos) {
+            fill_const(s.offset, s.numel, 0.1F);
+        } else if (is_zero_init_param(s.name)) {
+            // Zero-init per Block AttnRes / Graph-bias / bias specs (never 2D belief weights!)
+        } else if (
+            cfg.is_priv_qcritic && (s.name == "scorer.w_out" || s.name == "scorer.w_q_rank4")
+        ) {
+            // Zero-init privileged Q-head output vector / distributional 4-rank head per v7.2 spec
+        } else if (s.shape.size() == 2U) {
+            const float fan_in = static_cast<float>(s.shape[1]);
+            float sd = 1.0F / std::sqrt(fan_in);
+            if (s.name.find("w_o") != std::string::npos ||
+                s.name.find("w_down") != std::string::npos ||
+                s.name.find("w_out_proj") != std::string::npos) {
+                sd *= res_scale;
+            } else if (s.name.find("w_tile_edit") != std::string::npos) {
+                sd *= 0.25F;
+            }
+            fill_norm(s.offset, s.numel, sd);
+        } else {
+            fill_norm(s.offset, s.numel, 0.02F);
+        }
+    }
+
+    ck(cudaMemcpy(master_f32, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
+       "v72 upload master_f32");
+    if (ema_f32 != nullptr) {
+        ck(cudaMemcpy(ema_f32, master_f32, total_numel * sizeof(float), cudaMemcpyDeviceToDevice),
+           "v72 init ema");
+    }
+
+    f32 = bind_ptrs(master_f32, cfg, o);
+    bf16 = bind_ptrs(weight_bf16, cfg, o);
+    grad = bind_ptrs(grad_f32, cfg, o);
+    ema = bind_ptrs(ema_f32, cfg, o);
+    sync_bf16_from_f32(nullptr);
+    ck(cudaDeviceSynchronize(), "v72 sync init");
+}
+
+void V72ModelParams::zero_grad(cudaStream_t stream) const {
+    if (grad_f32 != nullptr && total_numel > 0U) {
+        ck(cudaMemsetAsync(grad_f32, 0, total_numel * sizeof(float), stream), "v72 zero_grad");
+    }
+}
+
+void V72ModelParams::sync_bf16_from_f32(cudaStream_t stream) const {
+    if (master_f32 != nullptr && weight_bf16 != nullptr) {
+        launch_v72_f32_to_bf16(master_f32, weight_bf16, total_numel, stream);
+    }
+}
+
+void V72ModelParams::sync_bf16_from_ema(cudaStream_t stream) const {
+    if (ema_f32 != nullptr && weight_bf16 != nullptr) {
+        launch_v72_f32_to_bf16(ema_f32, weight_bf16, total_numel, stream);
+    }
+}
+
+void V72ModelParams::update_ema(float beta, cudaStream_t stream) const {
+    if (ema_f32 == nullptr || master_f32 == nullptr || total_numel == 0U) {
+        return;
+    }
+    const Sz vecs = (total_numel + 3U) / 4U;
+    const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);
+    v72_ema_update_kernel<<<blocks, 256U, 0U, stream>>>(ema_f32, master_f32, beta, total_numel);
+}
+
+void V72ModelParams::save_safetensors(const std::string& path, bool use_ema) const {
+    const float* src_dev = (use_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
+    std::vector<float> h(total_numel);
+    ck(cudaMemcpy(h.data(), src_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
+       "v72 save_safetensors download");
+
+    std::ostringstream hdr;
+    hdr << "{";
+    Sz byte_off = 0U;
+    for (Sz i = 0U; i < slices.size(); ++i) {
+        const auto& s = slices[i];
+        const Sz nbytes = s.numel * sizeof(float);
+        if (i > 0U)
+            hdr << ",";
+        hdr << "\"" << s.name << "\":{\"dtype\":\"F32\",\"shape\":[";
+        for (Sz j = 0U; j < s.shape.size(); ++j) {
+            if (j > 0U)
+                hdr << ",";
+            hdr << s.shape[j];
+        }
+        hdr << "],\"data_offsets\":[" << byte_off << "," << (byte_off + nbytes) << "]}";
+        byte_off += nbytes;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while ((hstr.size() % 8U) != 0U) {
+        hstr.push_back(' ');
+    }
+    const std::uint64_t hlen = static_cast<std::uint64_t>(hstr.size());
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("v72 save_safetensors: failed to open " + path);
+    }
+    out.write(reinterpret_cast<const char*>(&hlen), 8);
+    out.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto& s : slices) {
+        out.write(
+            reinterpret_cast<const char*>(h.data() + s.offset),
+            static_cast<std::streamsize>(s.numel * sizeof(float))
+        );
+    }
+    if (!out.good()) {
+        throw std::runtime_error("v72 save_safetensors: write error on " + path);
+    }
+}
+
+void V72ModelParams::load_safetensors(const std::string& path, bool load_into_ema) const {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("v72 load_safetensors: cannot open " + path);
+    }
+    std::uint64_t hlen = 0ULL;
+    in.read(reinterpret_cast<char*>(&hlen), 8);
+    if (!in.good() || hlen == 0ULL || hlen > (64ULL << 20U)) {
+        throw std::runtime_error("v72 load_safetensors: invalid header length");
+    }
+    std::string hstr(static_cast<Sz>(hlen), '\0');
+    in.read(hstr.data(), static_cast<std::streamsize>(hlen));
+    const std::streamoff data_base = static_cast<std::streamoff>(8ULL + hlen);
+
+    std::vector<float> h(total_numel, 0.0F);
+    float* dst_dev = (load_into_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
+    ck(cudaMemcpy(h.data(), dst_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
+       "v72 load_safetensors pre-read");
+
+    for (const auto& s : slices) {
+        const std::string key = "\"" + s.name + "\":";
+        const Sz pos = hstr.find(key);
+        if (pos == std::string::npos) {
+            throw std::runtime_error("v72 load_safetensors: missing tensor " + s.name);
+        }
+        const Sz off_pos = hstr.find("\"data_offsets\":[", pos);
+        if (off_pos == std::string::npos) {
+            throw std::runtime_error("v72 load_safetensors: malformed entry " + s.name);
+        }
+        const Sz lb = off_pos + 16U;
+        const Sz comma = hstr.find(',', lb);
+        const Sz rb = hstr.find(']', comma);
+        const Sz b0 = std::stoull(hstr.substr(lb, comma - lb));
+        const Sz b1 = std::stoull(hstr.substr(comma + 1U, rb - comma - 1U));
+        if ((b1 - b0) != s.numel * sizeof(float)) {
+            throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);
+        }
+        in.seekg(data_base + static_cast<std::streamoff>(b0), std::ios::beg);
+        in.read(
+            reinterpret_cast<char*>(h.data() + s.offset),
+            static_cast<std::streamsize>(s.numel * sizeof(float))
+        );
+    }
+    ck(cudaMemcpy(dst_dev, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
+       "v72 load_safetensors upload");
+    if (!load_into_ema) {
+        if (ema_f32 != nullptr) {
+            // Keep EMA weights synchronized with loaded master weights so single-GPU RL /
+            // resume runs never anchor against stale random initialization!
+            ck(cudaMemcpy(
+                   ema_f32,
+                   master_f32,
+                   total_numel * sizeof(float),
+                   cudaMemcpyDeviceToDevice
+               ),
+               "v72 load_safetensors sync ema");
+        }
+        sync_bf16_from_f32(nullptr);
+    }
+    ck(cudaDeviceSynchronize(), "v72 load_safetensors sync");
+}
+
+void V72ModelParams::init_privq_from_actor(const V72ModelParams& actor, cudaStream_t stream) const {
+    if (!cfg.is_priv_qcritic || actor.cfg.is_priv_qcritic || master_f32 == nullptr ||
+        actor.master_f32 == nullptr) {
+        return;
+    }
+    if (cfg.width != actor.cfg.width || cfg.depth != actor.cfg.depth ||
+        cfg.heads != actor.cfg.heads || cfg.swiglu_ff != actor.cfg.swiglu_ff ||
+        cfg.enable_event_gru != actor.cfg.enable_event_gru ||
+        cfg.enable_graph_bias != actor.cfg.enable_graph_bias ||
+        cfg.enable_attn_res != actor.cfg.enable_attn_res ||
+        cfg.rec_core_len != actor.cfg.rec_core_len || cfg.rec_loops != actor.cfg.rec_loops) {
+        return;
+    }
+    for (const auto& dst_s : slices) {
+        if (dst_s.name == "scorer.w_out" || dst_s.name == "scorer.b_out" ||
+            dst_s.name == "scorer.w_q_rank4" || dst_s.name == "scorer.b_q_rank4") {
+            continue;
+        }
+        const decltype(slices)::value_type* src_s = nullptr;
+        for (const auto& a_s : actor.slices) {
+            if (a_s.name == dst_s.name) {
+                src_s = &a_s;
+                break;
+            }
+        }
+        if (src_s == nullptr) {
+            continue;
+        }
+        if (dst_s.name == "stem.w" && dst_s.shape.size() == 2U && src_s->shape.size() == 2U &&
+            dst_s.shape[0] == src_s->shape[0] && dst_s.shape[1] >= src_s->shape[1]) {
+            ck(cudaMemsetAsync(master_f32 + dst_s.offset, 0, dst_s.numel * sizeof(float), stream),
+               "v72 init_privq zero stem.w");
+            ck(cudaMemcpy2DAsync(
+                   master_f32 + dst_s.offset,
+                   dst_s.shape[1] * sizeof(float),
+                   actor.master_f32 + src_s->offset,
+                   src_s->shape[1] * sizeof(float),
+                   src_s->shape[1] * sizeof(float),
+                   dst_s.shape[0],
+                   cudaMemcpyDeviceToDevice,
+                   stream
+               ),
+               "v72 init_privq copy stem.w");
+        } else if (dst_s.numel == src_s->numel) {
+            ck(cudaMemcpyAsync(
+                   master_f32 + dst_s.offset,
+                   actor.master_f32 + src_s->offset,
+                   dst_s.numel * sizeof(float),
+                   cudaMemcpyDeviceToDevice,
+                   stream
+               ),
+               "v72 init_privq copy tensor");
+        }
+    }
+    if (ema_f32 != nullptr) {
+        ck(cudaMemcpyAsync(
+               ema_f32,
+               master_f32,
+               total_numel * sizeof(float),
+               cudaMemcpyDeviceToDevice,
+               stream
+           ),
+           "v72 init_privq sync ema");
+    }
+    sync_bf16_from_f32(stream);
+}
+
+V72OptState::~V72OptState() {
+    free_all();
+}
+
+void V72OptState::free_all() noexcept {
+    if (muon_m_f32 != nullptr)
+        (void)cudaFree(muon_m_f32);
+    if (adam_m_f32 != nullptr)
+        (void)cudaFree(adam_m_f32);
+    if (adam_v_f32 != nullptr)
+        (void)cudaFree(adam_v_f32);
+    if (grad_norm_sq_dev != nullptr)
+        (void)cudaFree(grad_norm_sq_dev);
+    if (nonfinite_dev != nullptr)
+        (void)cudaFree(nonfinite_dev);
+    if (muon_scratch_f32 != nullptr)
+        (void)cudaFree(muon_scratch_f32);
+    muon_m_f32 = adam_m_f32 = adam_v_f32 = grad_norm_sq_dev = muon_scratch_f32 = nullptr;
+    muon_scratch_floats = 0U;
+    nonfinite_dev = nullptr;
+}
+
+void V72OptState::allocate(const V72ModelParams& params) {
+    free_all();
+    muon_numel = params.muon_numel;
+    adamw_numel = params.adamw_numel;
+    if (muon_numel > 0U) {
+        ck(cudaMalloc(&muon_m_f32, muon_numel * sizeof(float)), "v72 opt muon_m");
+        ck(cudaMemset(muon_m_f32, 0, muon_numel * sizeof(float)), "v72 opt zero muon_m");
+    }
+    if (adamw_numel > 0U) {
+        ck(cudaMalloc(&adam_m_f32, adamw_numel * sizeof(float)), "v72 opt adam_m");
+        ck(cudaMalloc(&adam_v_f32, adamw_numel * sizeof(float)), "v72 opt adam_v");
+        ck(cudaMemset(adam_m_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_m");
+        ck(cudaMemset(adam_v_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_v");
+    }
+    ck(cudaMalloc(&grad_norm_sq_dev, 4U * sizeof(float)), "v72 opt grad_norm");
+    ck(cudaMalloc(&nonfinite_dev, sizeof(std::uint32_t)), "v72 opt nonfinite");
+    muon_scratch_floats = 0U;
+    for (const auto& sp : params.muon_specs) {
+        const int sr = sp.rows / sp.num_slices;
+        muon_scratch_floats =
+            std::max(muon_scratch_floats, v72_muon_scratch_floats(sr, sp.cols, sp.num_slices));
+    }
+    if (muon_scratch_floats > 0U) {
+        ck(cudaMalloc(&muon_scratch_f32, muon_scratch_floats * sizeof(float)), "v72 muon scratch");
+    }
+}
+
+V72ModelWorkspace::~V72ModelWorkspace() {
+    free_all();
+}
+
+void V72ModelWorkspace::free_all() noexcept {
+    if (arena != nullptr)
+        (void)cudaFree(arena);
+    arena = nullptr;
+    arena_bytes = 0U;
+    if (eg_ws_buf != nullptr)
+        (void)cudaFree(eg_ws_buf);
+    eg_ws_buf = nullptr;
+    eg_ws_floats = 0U;
+    if (cublas_ws != nullptr)
+        (void)cudaFree(cublas_ws);
+    cublas_ws = nullptr;
+    cublas_ws_bytes = 0U;
+    if (cublas_lt != nullptr) {
+        (void)cublasLtDestroy(cublas_lt);
+        cublas_lt = nullptr;
+    }
+    if (cublas != nullptr) {
+        (void)cublasDestroy(cublas);
+        cublas = nullptr;
+    }
+}
+
+void V72ModelWorkspace::allocate(
+    const V72ModelConfig& config,
+    int max_b,
+    int max_c,
+    bool infer_only
+) {
+    free_all();
+    cfg = config;
+    max_batch = max_b;
+    max_cands = max_c;
+    inference_only = infer_only;
+    if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("V72ModelWorkspace: cublasCreate failed");
+    }
+    if (cublasLtCreate(&cublas_lt) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("V72ModelWorkspace: cublasLtCreate failed");
+    }
+    cublas_ws_bytes = 32U * 1024U * 1024U;
+    ck(cudaMalloc(&cublas_ws, cublas_ws_bytes), "V72ModelWorkspace cublas_ws");
+    (void)cublasSetWorkspace(cublas, cublas_ws, cublas_ws_bytes);
+    (void)cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH);
+    if (cfg.enable_event_gru) {
+        EventGruConfig ecfg{max_b, kV72MaxEvents, cfg.event_dim, cfg.event_conv_k, false};
+        eg_ws_floats = v72_event_gru_workspace_floats(ecfg, !inference_only);
+        ck(cudaMalloc(&eg_ws_buf, eg_ws_floats * sizeof(float)), "v72 eg_ws_buf");
+        ck(cudaMemset(eg_ws_buf, 0, eg_ws_floats * sizeof(float)), "v72 zero eg_ws_buf");
+    }
+
+    const Sz B = static_cast<Sz>(max_b);
+    const Sz R = B * 39U;
+    const Sz W = static_cast<Sz>(cfg.width);
+    const Sz H = static_cast<Sz>(cfg.heads);
+    const Sz F = static_cast<Sz>(cfg.swiglu_ff);
+    const Sz C = static_cast<Sz>(max_c);
+    const Sz De = static_cast<Sz>(cfg.event_dim);
+
+    Sz bytes = 0U;
+    auto reserve = [&](Sz n_elems, Sz elem_sz) -> Sz {
+        bytes = align_up(bytes, 256U);
+        const Sz off = bytes;
+        bytes += n_elems * elem_sz;
+        return off;
+    };
+
+    const Sz o_xwire = reserve(R * static_cast<Sz>(cfg.wire_width), 2U);
+    const Sz o_stsp = reserve(R * W, 2U);
+    const Sz o_stpre = reserve(R * W, 2U);
+    const Sz o_stnorm = reserve(R * W, 2U);
+    const Sz o_strstd = reserve(R, 4U);
+    const Sz o_egtok_f = reserve(R * 2U * De, 4U);
+    const Sz o_egtok_b = reserve(R * 2U * De, 2U);
+    const Sz o_egproj = reserve(R * W, 2U);
+    const bool save_eg = cfg.enable_event_gru && !inference_only;
+    const Sz eg_tbd = static_cast<Sz>(kV72MaxEvents) * B * De;
+    const Sz o_eg_x0 = save_eg ? reserve(eg_tbd, 4U) : 0U;
+    const Sz o_eg_c1 = save_eg ? reserve(eg_tbd, 4U) : 0U;
+    const Sz o_eg_c2 = save_eg ? reserve(eg_tbd, 4U) : 0U;
+    const Sz o_eg_h = save_eg ? reserve(eg_tbd, 4U) : 0U;
+    const Sz o_eg_g = save_eg ? reserve(3U * eg_tbd, 4U) : 0U;
+
+    const int eff_d = cfg.effective_depth();
+    Sz o_resh[2 * kV72MaxDepth + 1]{}, o_arout[2 * kV72MaxDepth + 1]{};
+    Sz o_aral[2 * kV72MaxDepth + 1]{}, o_arrs[2 * kV72MaxDepth + 1]{};
+    if (!inference_only) {
+        for (int s = 0; s < 2 * eff_d + 1; ++s) {
+            o_resh[s] = reserve(R * W, 2U);
+            o_arout[s] = reserve(R * W, 2U);
+            o_aral[s] = reserve(R * 8U, 4U);
+            o_arrs[s] = reserve(R * 8U, 4U);
+        }
+    } else {
+        // Inference-only aliasing: non-boundary residual slots ping-pong across 2 buffers;
+        // Block-AttnRes boundary checkpoints (s % 4 == 0) keep dedicated slots (<= 9 total).
+        const Sz o_pp[2] = {reserve(R * W, 2U), reserve(R * W, 2U)};
+        const Sz o_ar_shared = cfg.enable_attn_res ? reserve(R * W, 2U) : 0U;
+        const Sz o_al_shared = cfg.enable_attn_res ? reserve(R * 8U, 4U) : 0U;
+        const Sz o_rs_shared = cfg.enable_attn_res ? reserve(R * 8U, 4U) : 0U;
+        constexpr int kSubsPerBlk = 2 * kV72LayersPerAttnResBlock;
+        for (int s = 0; s < 2 * eff_d + 1; ++s) {
+            if (cfg.enable_attn_res && (s % kSubsPerBlk) == 0) {
+                o_resh[s] = reserve(R * W, 2U);
+            } else {
+                o_resh[s] = o_pp[s & 1];
+            }
+            o_arout[s] = o_ar_shared;
+            o_aral[s] = o_al_shared;
+            o_arrs[s] = o_rs_shared;
+        }
+    }
+    const Sz o_dresh_base =
+        !inference_only ? reserve(static_cast<Sz>(2 * eff_d + 1) * R * W, 2U) : 0U;
+
+    Sz o_lna[kV72MaxDepth]{}, o_lnar[kV72MaxDepth]{}, o_qgkv[kV72MaxDepth]{};
+    Sz o_qn[kV72MaxDepth]{}, o_kn[kV72MaxDepth]{}, o_rq[kV72MaxDepth]{}, o_rk[kV72MaxDepth]{};
+    Sz o_araw[kV72MaxDepth]{}, o_agat[kV72MaxDepth]{}, o_alse[kV72MaxDepth]{};
+    Sz o_bsh[kV72MaxDepth]{}, o_lnf[kV72MaxDepth]{}, o_lnfr[kV72MaxDepth]{};
+    Sz o_gu[kV72MaxDepth]{}, o_act[kV72MaxDepth]{};
+    const int n_layer_slots = inference_only ? 1 : eff_d;
+    for (int l = 0; l < n_layer_slots; ++l) {
+        o_lna[l] = reserve(R * W, 2U);
+        o_lnar[l] = reserve(R, 4U);
+        o_qgkv[l] = reserve(R * 4U * W, 2U);
+        o_qn[l] = reserve(R * W, 2U);
+        o_kn[l] = reserve(R * W, 2U);
+        o_rq[l] = reserve(R * H, 4U);
+        o_rk[l] = reserve(R * H, 4U);
+        o_araw[l] = reserve(R * W, 2U);
+        o_agat[l] = reserve(R * W, 2U);
+        o_alse[l] = reserve(R * H, 4U);
+        o_bsh[l] = cfg.enable_graph_bias ? reserve(B * H * 39U * 39U, 2U) : 0U;
+        o_lnf[l] = reserve(R * W, 2U);
+        o_lnfr[l] = reserve(R, 4U);
+        o_gu[l] = reserve(R * 2U * F, 2U);
+        o_act[l] = reserve(R * F, 2U);
+    }
+    if (inference_only) {
+        for (int l = 1; l < eff_d; ++l) {
+            o_lna[l] = o_lna[0];
+            o_lnar[l] = o_lnar[0];
+            o_qgkv[l] = o_qgkv[0];
+            o_qn[l] = o_qn[0];
+            o_kn[l] = o_kn[0];
+            o_rq[l] = o_rq[0];
+            o_rk[l] = o_rk[0];
+            o_araw[l] = o_araw[0];
+            o_agat[l] = o_agat[0];
+            o_alse[l] = o_alse[0];
+            o_bsh[l] = o_bsh[0];
+            o_lnf[l] = o_lnf[0];
+            o_lnfr[l] = o_lnfr[0];
+            o_gu[l] = o_gu[0];
+            o_act[l] = o_act[0];
+        }
+    }
+
+    const Sz o_enc = reserve(R * W, 2U);
+    const Sz o_frstd = reserve(R, 4U);
+    const Sz o_tiles = reserve(B * 34U * W, 2U);
+    const Sz o_seats = reserve(B * 4U * W, 2U);
+    const Sz o_glob = reserve(B * W, 2U);
+
+    const Sz o_tprim = reserve(B * 34U * W, 2U);
+    const Sz o_tedit = reserve(B * 34U * W, 2U);
+    const Sz o_sproj = reserve(B * 4U * W, 2U);
+    const Sz o_gproj = reserve(B * W, 2U);
+    const Sz o_shpre = reserve(C * W, 2U);
+    const Sz o_shact = reserve(C * W, 2U);
+    const Sz o_smpre = reserve(C * W, 2U);
+    const Sz o_smact = reserve(C * W, 2U);
+    const Sz o_lraw = reserve(C, 4U);
+    const Sz o_lout = reserve(C, 4U);
+    const bool has_dq = (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4);
+    const Sz o_qrk4 = has_dq ? reserve(C * 4U, 4U) : 0U;
+
+    const Sz o_pmap = reserve(B * 4U * W, 2U);
+    const Sz o_pmaw = reserve(B * 4U * 39U, 4U);
+    const Sz o_crh0 = reserve(B * W, 2U);
+    const Sz o_sb1r = reserve(B * W, 2U);
+    const Sz o_crh1 = reserve(B * W, 2U);
+    const Sz o_sb1rs = reserve(B, 4U);
+    const Sz o_sb2r = reserve(B * W, 2U);
+    const Sz o_crh2 = reserve(B * W, 2U);
+    const Sz o_sb2rs = reserve(B, 4U);
+    const Sz o_rk4 = reserve(B * 16U, 4U);
+    const Sz o_hlg = reserve(B * static_cast<Sz>(cfg.hl_gauss_bins), 4U);
+
+    const Sz o_b1s = reserve(B * 4U * kV72BeliefRank, 4U);
+    const Sz o_b1t = reserve(B * 37U * kV72BeliefRank, 4U);
+    const Sz o_b1l = reserve(B * 4U * 37U, 4U);
+    const Sz o_b1p = reserve(B * 4U * 37U, 4U);
+    const Sz o_b2w = reserve(B * 3U * 34U, 4U);
+    const Sz o_b2d = reserve(B * 3U * 34U, 4U);
+
+    const bool tr = !inference_only;
+    const bool need_b_scratch = tr || !cfg.is_priv_qcritic;
+    const Sz o_denc = tr ? reserve(R * W, 4U) : 0U;
+    const Sz o_dw0 = reserve(R * W, 2U);  // also forward W_o/W_down scratch
+    const Sz o_dw1 = tr ? reserve(R * W, 2U) : 0U;
+    const Sz o_d4w = tr ? reserve(R * 4U * W, 2U) : 0U;
+    const Sz o_d2f = tr ? reserve(R * 2U * F, 2U) : 0U;
+    const Sz o_df = tr ? reserve(R * F, 2U) : 0U;
+    const Sz o_dbsh = (tr && cfg.enable_graph_bias) ? reserve(B * H * 39U * 39U, 4U) : 0U;
+
+    const Sz o_dl = tr ? reserve(C, 4U) : 0U;
+    const Sz o_dlr = tr ? reserve(C, 4U) : 0U;
+    const Sz o_dqrk4 = (tr && has_dq) ? reserve(C * 4U, 4U) : 0U;
+    const Sz o_dsma = tr ? reserve(C * W, 2U) : 0U;
+    const Sz o_dsmp = reserve(C * W, 2U);  // also forward scorer mid pre-act scratch
+    const Sz o_dsha = tr ? reserve(C * W, 2U) : 0U;
+    const Sz o_dtpf = need_b_scratch ? reserve(B * 34U * W, 4U) : 0U;  // also forward B1/B2 scratch
+    const Sz o_dtef = tr ? reserve(B * 34U * W, 4U) : 0U;
+    const Sz o_dspf = tr ? reserve(B * 4U * W, 4U) : 0U;
+    const Sz o_dgpf = tr ? reserve(B * W, 4U) : 0U;
+    const Sz o_dtpb = tr ? reserve(B * 34U * W, 2U) : 0U;
+    const Sz o_dteb = tr ? reserve(B * 34U * W, 2U) : 0U;
+    const Sz o_dspb = tr ? reserve(B * 4U * W, 2U) : 0U;
+    const Sz o_dgpb = tr ? reserve(B * W, 2U) : 0U;
+    const Sz o_dtib =
+        need_b_scratch ? reserve(B * 34U * W, 2U) : 0U;  // also forward B1 tok scratch
+    const Sz o_dseb = tr ? reserve(B * 4U * W, 2U) : 0U;
+    const Sz o_dglb = tr ? reserve(B * W, 2U) : 0U;
+
+    const Sz o_drk4 = tr ? reserve(B * 16U, 4U) : 0U;
+    const Sz o_dhlg = tr ? reserve(B * static_cast<Sz>(cfg.hl_gauss_bins), 4U) : 0U;
+    const Sz o_dch2 = tr ? reserve(B * W, 2U) : 0U;
+    const Sz o_dch1 = tr ? reserve(B * W, 2U) : 0U;
+    const Sz o_dsbr = tr ? reserve(B * W, 2U) : 0U;
+    const Sz o_dch0 = reserve(B * W, 2U);  // also forward critic h0 pre-act scratch
+    const Sz o_dpmp = tr ? reserve(B * 4U * W, 2U) : 0U;
+
+    const Sz o_db1l = tr ? reserve(B * 4U * 37U, 4U) : 0U;
+    const Sz o_db1s = tr ? reserve(B * 4U * kV72BeliefRank, 4U) : 0U;
+    const Sz o_db1t = tr ? reserve(B * 37U * kV72BeliefRank, 4U) : 0U;
+    const Sz o_db2w = tr ? reserve(B * 3U * 34U, 4U) : 0U;
+    const Sz o_db2d = tr ? reserve(B * 3U * 34U, 4U) : 0U;
+    const Sz o_degs = tr ? reserve(R * 2U * De, 4U) : 0U;
+
+    arena_bytes = align_up(bytes, 256U);
+    ck(cudaMalloc(&arena, arena_bytes), "V72ModelWorkspace malloc arena");
+    ck(cudaMemset(arena, 0, arena_bytes), "V72ModelWorkspace zero arena");
+
+    auto* base = static_cast<std::uint8_t*>(arena);
+    auto ptr_b = [&](Sz off) {
+        return reinterpret_cast<Bf16*>(base + off);
+    };
+    auto ptr_f = [&](Sz off) {
+        return reinterpret_cast<float*>(base + off);
+    };
+
+    x_wire_bf16 = ptr_b(o_xwire);
+    stem_spatial = ptr_b(o_stsp);
+    stem_pre = ptr_b(o_stpre);
+    stem_norm = ptr_b(o_stnorm);
+    stem_rstd = ptr_f(o_strstd);
+    eg_tokens_2d_f32 = ptr_f(o_egtok_f);
+    eg_tokens_2d_bf16 = ptr_b(o_egtok_b);
+    eg_proj_bf16 = ptr_b(o_egproj);
+    eg_cache_x0 = save_eg ? ptr_f(o_eg_x0) : nullptr;
+    eg_cache_c1 = save_eg ? ptr_f(o_eg_c1) : nullptr;
+    eg_cache_c2 = save_eg ? ptr_f(o_eg_c2) : nullptr;
+    eg_cache_h = save_eg ? ptr_f(o_eg_h) : nullptr;
+    eg_cache_gates = save_eg ? ptr_f(o_eg_g) : nullptr;
+    d_res_hist_base = tr ? ptr_b(o_dresh_base) : nullptr;
+    for (int s = 0; s < 2 * eff_d + 1; ++s) {
+        res_hist[s] = ptr_b(o_resh[s]);
+        ar_out[s] = cfg.enable_attn_res ? ptr_b(o_arout[s]) : nullptr;
+        ar_alpha[s] = cfg.enable_attn_res ? ptr_f(o_aral[s]) : nullptr;
+        ar_rstd[s] = cfg.enable_attn_res ? ptr_f(o_arrs[s]) : nullptr;
+        d_res_hist[s] = tr ? (d_res_hist_base + static_cast<Sz>(s) * R * W) : nullptr;
+    }
+    for (int l = 0; l < eff_d; ++l) {
+        ln_attn_out[l] = ptr_b(o_lna[l]);
+        ln_attn_rstd[l] = ptr_f(o_lnar[l]);
+        qgkv[l] = ptr_b(o_qgkv[l]);
+        q_norm[l] = ptr_b(o_qn[l]);
+        k_norm[l] = ptr_b(o_kn[l]);
+        rstd_q[l] = ptr_f(o_rq[l]);
+        rstd_k[l] = ptr_f(o_rk[l]);
+        attn_raw[l] = ptr_b(o_araw[l]);
+        attn_gated[l] = ptr_b(o_agat[l]);
+        attn_lse[l] = ptr_f(o_alse[l]);
+        b_shared[l] = cfg.enable_graph_bias ? ptr_b(o_bsh[l]) : nullptr;
+        ln_ffn_out[l] = ptr_b(o_lnf[l]);
+        ln_ffn_rstd[l] = ptr_f(o_lnfr[l]);
+        ffn_gu[l] = ptr_b(o_gu[l]);
+        ffn_act[l] = ptr_b(o_act[l]);
+    }
+    encoded = ptr_b(o_enc);
+    final_rstd = ptr_f(o_frstd);
+    tiles = ptr_b(o_tiles);
+    seats = ptr_b(o_seats);
+    glob = ptr_b(o_glob);
+    tile_prim = ptr_b(o_tprim);
+    tile_edit = ptr_b(o_tedit);
+    seat_proj = ptr_b(o_sproj);
+    glob_proj = ptr_b(o_gproj);
+    sc_hpre = ptr_b(o_shpre);
+    sc_hact = ptr_b(o_shact);
+    sc_mid_pre = ptr_b(o_smpre);
+    sc_mid_act = ptr_b(o_smact);
+    logits_raw = ptr_f(o_lraw);
+    logits_out = ptr_f(o_lout);
+    q_rank4_logits = has_dq ? ptr_f(o_qrk4) : nullptr;
+    pma_pooled = ptr_b(o_pmap);
+    pma_attn_w = ptr_f(o_pmaw);
+    cr_h0 = ptr_b(o_crh0);
+    cr_sb1_res = ptr_b(o_sb1r);
+    cr_h1 = ptr_b(o_crh1);
+    cr_sb1_rstd = ptr_f(o_sb1rs);
+    cr_sb2_res = ptr_b(o_sb2r);
+    cr_h2 = ptr_b(o_crh2);
+    cr_sb2_rstd = ptr_f(o_sb2rs);
+    rank4_logits = ptr_f(o_rk4);
+    hlgauss_logits = ptr_f(o_hlg);
+    b1_seat_p = ptr_f(o_b1s);
+    b1_tile_p = ptr_f(o_b1t);
+    b1_logits = ptr_f(o_b1l);
+    b1_probs = ptr_f(o_b1p);
+    b2_wait_logits = ptr_f(o_b2w);
+    b2_danger_logits = ptr_f(o_b2d);
+    d_encoded_f32 = tr ? ptr_f(o_denc) : nullptr;
+    d_tmp_w0 = ptr_b(o_dw0);
+    d_tmp_w1 = tr ? ptr_b(o_dw1) : nullptr;
+    d_tmp_4w = tr ? ptr_b(o_d4w) : nullptr;
+    d_tmp_2f = tr ? ptr_b(o_d2f) : nullptr;
+    d_tmp_f = tr ? ptr_b(o_df) : nullptr;
+    d_b_shared_f32 = (tr && cfg.enable_graph_bias) ? ptr_f(o_dbsh) : nullptr;
+    d_logits_f32 = tr ? ptr_f(o_dl) : nullptr;
+    d_logits_raw_f32 = tr ? ptr_f(o_dlr) : nullptr;
+    d_q_rank4_f32 = (tr && has_dq) ? ptr_f(o_dqrk4) : nullptr;
+    d_sc_mid_act = tr ? ptr_b(o_dsma) : nullptr;
+    d_sc_mid_pre = ptr_b(o_dsmp);
+    d_sc_hact = tr ? ptr_b(o_dsha) : nullptr;
+    d_tile_prim_f32 = need_b_scratch ? ptr_f(o_dtpf) : nullptr;
+    d_tile_edit_f32 = tr ? ptr_f(o_dtef) : nullptr;
+    d_seat_proj_f32 = tr ? ptr_f(o_dspf) : nullptr;
+    d_glob_proj_f32 = tr ? ptr_f(o_dgpf) : nullptr;
+    d_tile_prim_bf16 = tr ? ptr_b(o_dtpb) : nullptr;
+    d_tile_edit_bf16 = tr ? ptr_b(o_dteb) : nullptr;
+    d_seat_proj_bf16 = tr ? ptr_b(o_dspb) : nullptr;
+    d_glob_proj_bf16 = tr ? ptr_b(o_dgpb) : nullptr;
+    d_tiles_bf16 = need_b_scratch ? ptr_b(o_dtib) : nullptr;
+    d_seats_bf16 = tr ? ptr_b(o_dseb) : nullptr;
+    d_glob_bf16 = tr ? ptr_b(o_dglb) : nullptr;
+    d_rank4_f32 = tr ? ptr_f(o_drk4) : nullptr;
+    d_hlgauss_f32 = tr ? ptr_f(o_dhlg) : nullptr;
+    d_cr_h2 = tr ? ptr_b(o_dch2) : nullptr;
+    d_cr_h1 = tr ? ptr_b(o_dch1) : nullptr;
+    d_cr_sb_res = tr ? ptr_b(o_dsbr) : nullptr;
+    d_cr_h0 = ptr_b(o_dch0);
+    d_pma_pooled = tr ? ptr_b(o_dpmp) : nullptr;
+    d_b1_logits_f32 = tr ? ptr_f(o_db1l) : nullptr;
+    d_b1_seat_p_f32 = tr ? ptr_f(o_db1s) : nullptr;
+    d_b1_tile_p_f32 = tr ? ptr_f(o_db1t) : nullptr;
+    d_b2_wait_f32 = tr ? ptr_f(o_db2w) : nullptr;
+    d_b2_danger_f32 = tr ? ptr_f(o_db2d) : nullptr;
+    d_eg_tokens_2d_f32 = tr ? ptr_f(o_degs) : nullptr;
+}
+
+void v72_model_optimizer_step(
+    V72ModelParams& params,
+    V72OptState& opt,
+    V72ModelWorkspace& ws,
+    const V72OptConfig& ocfg,
+    cudaStream_t stream
+) {
+    // 1. Global gradient norm + nonfinite check across entire flat grad buffer.
+    ck(cudaMemsetAsync(opt.grad_norm_sq_dev, 0, 4U * sizeof(float), stream), "v72 zero norm");
+    ck(cudaMemsetAsync(opt.nonfinite_dev, 0, sizeof(std::uint32_t), stream), "v72 zero nonfin");
+    hydra3::kernels::v8::launch_v8_component_gradnorm3(
+        params.grad_f32,
+        0U,
+        params.muon_numel,
+        params.total_numel,
+        params.total_numel,
+        opt.grad_norm_sq_dev,
+        opt.nonfinite_dev,
+        stream
+    );
+    if (ocfg.max_grad_norm > 0.0F) {
+        const Sz vecs = (params.total_numel + 3U) / 4U;
+        const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);
+        v72_scale_grads_kernel<<<blocks, 256U, 0U, stream>>>(
+            params.grad_f32,
+            opt.grad_norm_sq_dev,
+            opt.nonfinite_dev,
+            ocfg.max_grad_norm,
+            params.total_numel
+        );
+    }
+
+    // 2. Region A: Polar-Express BF16 MuonV72 across all 2D hidden matrices.
+    for (Sz i = 0U; i < params.muon_specs.size(); ++i) {
+        const auto& sp = params.muon_specs[i];
+        MuonV72Config mcfg{};
+        mcfg.rows = sp.rows / sp.num_slices;
+        mcfg.cols = sp.cols;
+        mcfg.num_slices = sp.num_slices;
+        mcfg.lr = ocfg.lr_muon;
+        mcfg.beta1 = ocfg.muon_momentum;
+        mcfg.weight_decay = ocfg.muon_wd;
+        mcfg.max_grad_norm = 0.0F;
+        mcfg.cautious_wd = true;
+        mcfg.bf16_ns = ocfg.bf16_ns;
+        mcfg.step = static_cast<std::uint32_t>(std::max(1, ocfg.step_idx));
+        mcfg.sr_seed =
+            (static_cast<std::uint64_t>(ocfg.step_idx) << 16U) ^ static_cast<std::uint64_t>(i);
+        MuonV72Views mv{};
+        mv.weight_f32 = params.master_f32 + sp.offset;
+        mv.weight_bf16 = params.weight_bf16 + sp.offset;
+        mv.grad_f32 = params.grad_f32 + sp.offset;
+        mv.mom_f32 = opt.muon_m_f32 + sp.offset;
+        mv.scratch_f32 = opt.muon_scratch_f32;
+        mv.nonfinite_flag = opt.nonfinite_dev;
+        launch_v72_muon_step(ws.cublas, mcfg, mv, stream);
+    }
+
+    // 3. SimBaV2 unit-sphere L2 weight projection on w_sb1, w_sb2.
+    const int W = params.cfg.width;
+    hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+        W,
+        W,
+        params.f32.w_sb1,
+        params.bf16.w_sb1,
+        1.0e-6F,
+        stream
+    );
+    hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+        W,
+        W,
+        params.f32.w_sb2,
+        params.bf16.w_sb2,
+        1.0e-6F,
+        stream
+    );
+
+    // 4. Region B: Single fused Cautious-AdamW pass across all 1D/emb/stem/GRU/head params.
+    if (params.adamw_numel > 0U) {
+        const int step = std::max(1, ocfg.step_idx);
+        const float bc1_inv = 1.0F / (1.0F - std::pow(ocfg.adam_beta1, static_cast<float>(step)));
+        const float bc2_inv = 1.0F / (1.0F - std::pow(ocfg.adam_beta2, static_cast<float>(step)));
+        hydra3::kernels::v8::CautiousAdamWConfig acfg{};
+        acfg.padded_numel = params.adamw_numel;
+        acfg.lr = ocfg.lr_adamw;
+        acfg.beta1 = ocfg.adam_beta1;
+        acfg.beta2 = ocfg.adam_beta2;
+        acfg.eps = 1.0e-8F;
+        acfg.weight_decay = ocfg.adam_wd;
+        acfg.max_grad_norm = 0.0F;  // already globally clipped above
+        acfg.cautious_wd = true;
+        acfg.cautious_mask = true;
+        hydra3::kernels::v8::CautiousAdamWViews av{};
+        av.param_f32 = params.master_f32 + params.muon_numel;
+        av.param_bf16_opt = params.weight_bf16 + params.muon_numel;
+        av.m_f32 = opt.adam_m_f32;
+        av.v_f32 = opt.adam_v_f32;
+        av.grad_f32 = params.grad_f32 + params.muon_numel;
+        av.bc1_inv = bc1_inv;
+        av.bc2_inv = bc2_inv;
+        // Skip AdamW update cleanly if nonfinite_dev != 0 (handled inside grad scaling -> zero?
+        // Guard by reading nonfinite inside a tiny gate? No: pass nonfinite via zeroing grad_f32?
+        // Actually if nonfinite != 0, we skip AdamW via a tiny device-side guard kernel in bwd/opt,
+        // or let's check: launch_v8_cautious_adamw_vec4 already checks isfinite per element!).
+        hydra3::kernels::v8::launch_v8_cautious_adamw_vec4(acfg, av, stream);
+    }
+}
+
+}  // namespace hydra3::v72

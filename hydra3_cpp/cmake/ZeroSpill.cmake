@@ -114,6 +114,211 @@ add_test(NAME hydra3_v71_phase5_zero_spill
 )
 set_tests_properties(hydra3_v71_phase5_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
+add_test(NAME hydra3_v72_phase0_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_phase0>
+        v72_event_conv_fwd_kernel
+        v72_event_gru_tstep_fwd_kernel
+        v72_event_mean_finalize_kernel
+        v72_event_step_conv_kernel
+        v72_event_step_epilogue_kernel
+        v72_event_prescan_bwd_kernel
+        v72_event_gru_tstep_bwd_kernel
+        v72_event_bias_reduce_bwd_kernel
+        v72_event_conv_bwd_kernel
+        v72_all_actions_qpriv_loss_kernel
+)
+set_tests_properties(hydra3_v72_phase0_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_wire_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_wire_gpu>
+        v72_wire_extend_public_kernel
+        v72_wire_extend_priv_kernel
+)
+set_tests_properties(hydra3_v72_wire_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_opt_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_wire_gpu>
+        v72_muon_prep_kernel
+        v72_muon_frob_norm_kernel
+        v72_muon_apply_kernel
+)
+set_tests_properties(hydra3_v72_opt_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_blocks_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_blocks>
+        v72_attn_g1_graph_fwd_kernel
+        v72_attn_g1_graph_bwd_kernel
+        v72_rmsnorm_fwd_kernel
+        v72_rmsnorm_bwd_kernel
+        v72_swiglu_fwd_kernel
+        v72_swiglu_bwd_kernel
+        v72_distill_kl_loss_bwd_kernel
+)
+set_tests_properties(hydra3_v72_blocks_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_heads_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_heads>
+        v72_qk_rmsnorm_fwd_kernel
+        v72_qk_rmsnorm_bwd_kernel
+        v72_block_attnres_fwd_kernel
+        v72_block_attnres_bwd_kernel
+        v72_block_attnres_bwd_bf16_kernel
+        v72_edit_scorer_fwd_kernel
+        v72_edit_scorer_bwd_kernel
+        v72_pma4_pool_fwd_kernel
+        v72_pma4_pool_bwd_kernel
+        v72_extract_slices_kernel
+        v72_scatter_add_slices_kernel
+)
+set_tests_properties(hydra3_v72_heads_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_distill_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_distill>
+        v72_compact_dense_desc_kernel
+        v72_bf16_u16_to_f32_kernel
+        v72_unpack_b2_wait_danger_kernel
+        v72_teacher_v71_soft_rank4_kernel
+        v72_sample_teacher_action_kernel
+)
+set_tests_properties(hydra3_v72_distill_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_rl_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_rl>
+        v72_logsoftmax_sample_kernel
+        v72_rl_reg_loss_bwd_kernel
+        v72_rl_cautious_adamw_anchor_kernel
+        v72_compute_v_exp_kernel
+        v72_gae_expected_sarsa_kernel
+        v72_gae_4seat_semimdp_kernel
+        v72_extract_boot_rank4_probs_kernel
+        v72_scatter_chosen_q_targets_kernel
+        v72_rl_compact_desc_kernel
+        v72_rl_unpack_b2_kernel
+        v72_rl_reward_delta4_kernel
+        v72_sm120_pack_pair_offsets_kernel
+        v72_sm120_pack_pair_cands_kernel
+        v72_sm120_unpack_pair_f32_kernel
+)
+set_tests_properties(hydra3_v72_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_eval_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_eval>
+        v72_eval_compact_desc_kernel
+        v72_eval_gather_hydra_tok_kernel
+        v72_eval_scatter_actions_kernel
+        v72_eval_merge_actions_kernel
+        v72_eval_latch_outcomes_kernel
+)
+set_tests_properties(hydra3_v72_eval_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME mahcu_aivat_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_eval>
+        aivat_reset_kernel
+        aivat_observe_post_step_kernel
+        aivat_pre_action_ura_kernel
+)
+set_tests_properties(mahcu_aivat_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_ext_adapters_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_ext_parity>
+        mortal_iota_kernel
+        mortal_stem_im2col_kernel
+        mortal_bn_mish_im2col_kernel
+        mortal_ca_resadd_kernel
+        mortal_bias_mish_kernel
+        mortal_dueling_dqn_kernel
+        mortal_cast_f32_bf16_kernel
+        mortal_compact_active_kernel
+        mortal_encode_base_kernel
+        mortal_post_pass1_kernel
+        mortal_prep_pass2_kernel
+        mortal_finish_pass2_kernel
+        mortal_sp_prep_kernel
+        mortal_sp_worker_kernel
+        mortal_sp_write_obs_kernel
+        eps_compact_active_kernel
+        eps_parse_state_tokens_kernel
+        eps_build_relations_kernel
+        eps_build_candidates_kernel
+        eps_pack_tokens_kernel
+        eps_scatter_h0_kernel
+        eps_rmsnorm_256_kernel
+        eps_bias_act_res_kernel
+        eps_rel_attn_kernel
+        eps_bias_res_rmsnorm_256_kernel
+        eps_gather_tile_state_kernel
+        eps_cand_cross_attn_kernel
+        eps_discard_value_kernel
+        eps_prep_gates_kernel
+        eps_gate_delta_kernel
+        eps_compose_greedy_kernel
+        eps_cast_f32_bf16_kernel
+)
+set_tests_properties(hydra3_ext_adapters_zero_spill PROPERTIES LABELS "cpu;spill;ext")
+
+add_test(NAME hydra3_v72_ddp_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_ddp>
+        v72_ddp_compact_desc_kernel
+        v72_ddp_bf16_to_f32_kernel
+        v72_ddp_unpack_b2_wait_danger_kernel
+        v72_ddp_teacher_soft_rank4_kernel
+        v72_ddp_reward_delta4_kernel
+)
+set_tests_properties(hydra3_v72_ddp_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_bnet_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_bnet>
+        v72_bnet_pool_enc_kernel
+        v72_bnet_build_prefix_kernel
+        v72_bnet_combine_tok_kernel
+        v72_bnet_combine_rmsnorm_fwd_kernel
+        v72_bnet_add_rmsnorm_fwd_kernel
+        v72_bnet_set_sample_params_kernel
+        v72_bnet_causal_attn_fwd_kernel
+        v72_bnet_causal_attn_bwd_kernel
+        v72_bnet_step_attn_kernel
+        v72_bnet_loss_bwd_kernel
+        v72_bnet_sample_block_kernel
+        v72_bnet_init_sample_ctx_kernel
+        v72_bnet_blk_pos_bwd_kernel
+        v72_bnet_sum_blocks_bwd_kernel
+)
+set_tests_properties(hydra3_v72_bnet_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_search_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_search>
+        v72_bnet_tr_compact_desc_kernel
+        v72_bnet_tr_ood_sample_kernel
+        v72_search_b1_sample_worlds_kernel
+        v72_search_inject_worlds_kernel
+        v72_search_tile_desc_events_kernel
+        v72_search_god_equation_reduce_kernel
+        v72_search_set_meta1_kernel
+)
+set_tests_properties(hydra3_v72_search_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_search_r34_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_search_r34>
+        v72_r3_unpack_bnet_worlds_kernel
+        v72_r3_apply_dealin_and_oorasu_kernel
+        v72_r4_fill_root_actions_kernel
+        v72_r4_compact_desc_kernel
+        v72_r4_pick_actions_kernel
+        v72_r4_eval_leaf_utility_kernel
+)
+set_tests_properties(hydra3_v72_search_r34_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME hydra3_v72_slice9_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_slice9>
+        v72_teacher_v72_soft_targets_kernel
+        v72_rl_stamp_lambda_kernel
+        v72_public_entropy_stats_kernel
+        v72_stage2b_revkl_bwd_kernel
+        v72_rl_league_merge_kernel
+        v72_rl_mask_nonhero_dlogits_kernel
+)
+set_tests_properties(hydra3_v72_slice9_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
 add_test(NAME hydra3_v71_phase6_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v71_phase6_rtx5070>
         v71_rmsnorm_quant_ue8m0_1x32_kernel
@@ -446,3 +651,20 @@ add_test(NAME hydra3_v71_h100_zero_spill
         sm_90a:MMA_64x128x8_F32TF32TF32
 )
 set_tests_properties(hydra3_v71_h100_zero_spill PROPERTIES LABELS "cpu;spill;v71;h100")
+
+add_test(NAME hydra3_v72_sm120_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_model>
+        v72_attn_g1_direct_graph_fwd_sm120_kernel
+        v72_attn_g1_direct_graph_bwd_sm120_kernel
+        v72_block_attnres_rmsnorm_fwd_sm120_kernel
+        v72_block_attnres_bwd_bf16_sm120_kernel
+        v72_rmsnorm_bwd_sm120_kernel
+        v72_event_conv_fwd_sm120_kernel
+        v72_event_gru_rec_fwd_sm120_kernel
+        v72_event_gru_rec_bwd_sm120_kernel
+        v72_event_bias_reduce_bwd_sm120_kernel
+        v72_event_conv_bwd_sm120_kernel
+        v72_pma4_pool_fwd_sm120_kernel
+        v72_pma4_pool_bwd_sm120_kernel
+)
+set_tests_properties(hydra3_v72_sm120_zero_spill PROPERTIES LABELS "cpu;spill;v72;sm120")

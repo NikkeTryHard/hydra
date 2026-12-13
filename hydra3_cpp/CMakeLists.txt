@@ -31,6 +31,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/../cmake/Hydra3CudaArchs.cmake")
 include(cmake/HostLibs.cmake)
 include(cmake/V8Kernels.cmake)
 include(cmake/V71Kernels.cmake)
+include(cmake/ExtAdapters.cmake)
+include(cmake/V72Kernels.cmake)
 include(cmake/LegacyAndV7Kernels.cmake)
 hydra3_define_v71_rl_targets()
 
@@ -49,12 +51,18 @@ add_executable(hydra3
     src/v71_bc_ddp_prep.cpp
     src/v71_bc_ddp_recovery.cpp
     src/v71_bc_ddp.cpp
+    src/cli_distill_v72.cpp
+    src/cli_ppo_v72.cpp
+    src/cli_eval_v72.cpp
+    src/cli_bnet_v72.cpp
+    src/cli_mjai_v72.cpp
     src/cli_main.cpp
 )
 target_link_libraries(hydra3 PRIVATE
     hydra3_v71_rl_host
     hydra3_v71_rl_kernels
     hydra3_v71_kernels
+    hydra3_v72_distill
     hydra3_nn
 )
 target_compile_options(hydra3 PRIVATE ${HYDRA3_CXX_WARNINGS})

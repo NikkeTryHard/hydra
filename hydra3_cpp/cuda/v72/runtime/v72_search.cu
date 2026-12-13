@@ -1,0 +1,1073 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include "hydra3/v72/v72_search.hpp"
+#include "mahcu/swar_hand.hpp"
+
+namespace hydra3::v72 {
+namespace {
+
+using Bf16 = __nv_bfloat16;
+using Sz = std::size_t;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+
+constexpr int kMaxAct = 125;
+constexpr int kTokPubW = 96;
+constexpr int kTokPrivW = 104;
+
+void ck(cudaError_t err, const char* msg) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+__device__ __forceinline__ U64 search_sm64(U64 x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+__device__ __forceinline__ std::uint16_t f2bf_u16(float v) noexcept {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+
+__device__ __forceinline__ U32 pack2_u16(std::uint16_t lo, std::uint16_t hi) noexcept {
+    return static_cast<U32>(lo) | (static_cast<U32>(hi) << 16U);
+}
+
+__device__ __forceinline__ float clamp01(float x) noexcept {
+    return fminf(1.0F, fmaxf(0.0F, x));
+}
+
+// Register-only zero-spill shanten DP matching mahcu/cuda/packet_v72.cu bit-for-bit.
+struct SearchShDp32 {
+    U32 w0;
+    U32 w1;
+};
+
+__device__ __forceinline__ SearchShDp32 s_unpack_dp32(U32 packed) noexcept {
+    U32 w0 = 0U;
+    U32 s0 = 0U;
+    U32 s1 = (packed >> 8U) & 3U;
+    U32 w1 = s1;
+#pragma unroll
+    for (int s = 1; s <= 4; ++s) {
+        s0 += (packed >> static_cast<U32>((s - 1) * 2)) & 3U;
+        s1 += (packed >> static_cast<U32>((4 + s) * 2)) & 3U;
+        w0 |= s0 << static_cast<U32>(s * 6);
+        w1 |= s1 << static_cast<U32>(s * 6);
+    }
+    return SearchShDp32{w0, w1};
+}
+
+__device__ __forceinline__ SearchShDp32 s_merge_dp32(SearchShDp32 a, SearchShDp32 b) noexcept {
+    U32 o0 = 0U;
+    U32 o1 = 0U;
+#pragma unroll
+    for (int s = 0; s <= 4; ++s) {
+        U32 best0 = 63U;
+        U32 best1 = 63U;
+#pragma unroll
+        for (int k = 0; k <= s; ++k) {
+            const U32 sa = static_cast<U32>((s - k) * 6);
+            const U32 sb = static_cast<U32>(k * 6);
+            const U32 a0 = (a.w0 >> sa) & 0x3FU;
+            const U32 a1 = (a.w1 >> sa) & 0x3FU;
+            const U32 b0 = (b.w0 >> sb) & 0x3FU;
+            const U32 b1 = (b.w1 >> sb) & 0x3FU;
+            const U32 c0 = a0 + b0;
+            best0 = (c0 < best0) ? c0 : best0;
+            const U32 c1 = (a1 + b0) < (a0 + b1) ? (a1 + b0) : (a0 + b1);
+            best1 = (c1 < best1) ? c1 : best1;
+        }
+        o0 |= best0 << static_cast<U32>(s * 6);
+        o1 |= best1 << static_cast<U32>(s * 6);
+    }
+    return SearchShDp32{o0, o1};
+}
+
+__device__ __forceinline__ int s_combine_dp32(SearchShDp32 a, SearchShDp32 b, int tsets) noexcept {
+    U32 best = 63U;
+    for (int k = 0; k <= tsets; ++k) {
+        const U32 sa = static_cast<U32>((tsets - k) * 6);
+        const U32 sb = static_cast<U32>(k * 6);
+        const U32 a0 = (a.w0 >> sa) & 0x3FU;
+        const U32 a1 = (a.w1 >> sa) & 0x3FU;
+        const U32 b0 = (b.w0 >> sb) & 0x3FU;
+        const U32 b1 = (b.w1 >> sb) & 0x3FU;
+        const U32 c = (a1 + b0) < (a0 + b1) ? (a1 + b0) : (a0 + b1);
+        best = (c < best) ? c : best;
+    }
+    return static_cast<int>(best);
+}
+
+__device__ __forceinline__ int s_pow5(int e) noexcept {
+    int r = 1;
+    for (int i = e; i < 8; ++i) {
+        r *= 5;
+    }
+    return r;
+}
+
+__device__ __forceinline__ int s_opp_shanten(
+    const mahcu::Tables& tables,
+    const std::uint8_t hand[34],
+    int meld_count
+) noexcept {
+    int c0 = 0;
+    int c1 = 0;
+    int c2 = 0;
+    int c3 = static_cast<int>(mahcu::kSuitCodeCount);
+    int pairs = 0;
+    int kinds = 0;
+    int opairs = 0;
+    int okinds = 0;
+    for (int f = 0; f < 34; ++f) {
+        const int c = static_cast<int>(hand[f]);
+        if (f < 9) {
+            c0 += c * s_pow5(f);
+        } else if (f < 18) {
+            c1 += c * s_pow5(f - 9);
+        } else if (f < 27) {
+            c2 += c * s_pow5(f - 18);
+        } else {
+            c3 += c * s_pow5(f - 27 + 2);
+        }
+        pairs += (c >= 2) ? 1 : 0;
+        kinds += (c > 0) ? 1 : 0;
+        if (f == 0 || f == 8 || f == 9 || f == 17 || f == 18 || f == 26 || f >= 27) {
+            opairs += (c >= 2) ? 1 : 0;
+            okinds += (c > 0) ? 1 : 0;
+        }
+    }
+    const SearchShDp32 d0 = s_unpack_dp32(__ldg(&tables.shanten[c0]));
+    const SearchShDp32 d1 = s_unpack_dp32(__ldg(&tables.shanten[c1]));
+    const SearchShDp32 d2 = s_unpack_dp32(__ldg(&tables.shanten[c2]));
+    const SearchShDp32 d3 = s_unpack_dp32(__ldg(&tables.shanten[c3]));
+    const SearchShDp32 m01 = s_merge_dp32(d0, d1);
+    const SearchShDp32 m23 = s_merge_dp32(d2, d3);
+    const int tsets = (4 - meld_count < 0) ? 0 : ((4 - meld_count > 4) ? 4 : (4 - meld_count));
+    const int dn = s_combine_dp32(m01, m23, tsets) - 1;
+    const int mk = 7 - kinds;
+    const int dp = (meld_count == 0) ? (7 - pairs + (mk > 0 ? mk : 0) - 1) : 14;
+    const int dor = (meld_count == 0) ? (14 - okinds - (opairs > 0 ? 1 : 0) - 1) : 14;
+    const int b1 = (dn < dp) ? dn : dp;
+    return (dor < b1) ? dor : b1;
+}
+
+// Kernel 1 (Rung-1): Conservation-exact world sampler from Actor's B1_CD1 [4, 37] marginals.
+struct B1SampleArgs {
+    const float* b1_probs_4x37 = nullptr;  // [4, 37]
+    const float* row_sums_4 = nullptr;  // [4]
+    const float* col_sums_37 = nullptr;  // [37]
+    const std::uint8_t* forbid_4x37_opt = nullptr;  // optional [4, 37]
+    std::uint8_t* worlds_out = nullptr;  // [K, 4, 37]
+    int num_worlds = 0;
+    float inv_temp = 1.0F;
+    U64 rng_seed = 0ULL;
+};
+
+__device__ __forceinline__ int s_dora_next_face(int ind_face) noexcept {
+    if (ind_face < 27) {
+        const int suit = ind_face / 9;
+        const int rank = ind_face - suit * 9;
+        return suit * 9 + ((rank == 8) ? 0 : (rank + 1));
+    }
+    if (ind_face < 31) {
+        return 27 + ((ind_face - 27 + 1) & 3);
+    }
+    return 31 + ((ind_face - 31 + 1) % 3);
+}
+
+__global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1SampleArgs a) {
+    const int kw = static_cast<int>(blockIdx.x) * 32 + static_cast<int>(threadIdx.x);
+    if (kw >= a.num_worlds) {
+        return;
+    }
+    float r0 = a.row_sums_4[0];
+    float r1 = a.row_sums_4[1];
+    float r2 = a.row_sums_4[2];
+    float r3 = a.row_sums_4[3];
+    // Normalize B1_CD1 expected counts by original zone capacity so remaining capacity r_z
+    // is NOT double-counted as r_z^2 during sequential without-replacement sampling.
+    const float inv_r0 = 1.0F / fmaxf(r0, 1.0F);
+    const float inv_r1 = 1.0F / fmaxf(r1, 1.0F);
+    const float inv_r2 = 1.0F / fmaxf(r2, 1.0F);
+    const float inv_r3 = 1.0F / fmaxf(r3, 1.0F);
+    std::uint8_t* wout = a.worlds_out + static_cast<Sz>(kw) * 148U;
+    U64 st = a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL);
+
+    for (int f = 0; f < 37; ++f) {
+        const int copies = static_cast<int>(a.col_sums_37[f] + 0.5F);
+        int c0 = 0;
+        int c1 = 0;
+        int c2 = 0;
+        int c3 = 0;
+        const float p0 = (a.b1_probs_4x37 != nullptr)
+            ? powf(fmaxf(a.b1_probs_4x37[0 * 37 + f] * inv_r0, 1.0e-5F), a.inv_temp)
+            : 1.0F;
+        const float p1 = (a.b1_probs_4x37 != nullptr)
+            ? powf(fmaxf(a.b1_probs_4x37[1 * 37 + f] * inv_r1, 1.0e-5F), a.inv_temp)
+            : 1.0F;
+        const float p2 = (a.b1_probs_4x37 != nullptr)
+            ? powf(fmaxf(a.b1_probs_4x37[2 * 37 + f] * inv_r2, 1.0e-5F), a.inv_temp)
+            : 1.0F;
+        const float p3 = (a.b1_probs_4x37 != nullptr)
+            ? powf(fmaxf(a.b1_probs_4x37[3 * 37 + f] * inv_r3, 1.0e-5F), a.inv_temp)
+            : 1.0F;
+        const bool ok0 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[0 * 37 + f] == 0U);
+        const bool ok1 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[1 * 37 + f] == 0U);
+        const bool ok2 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[2 * 37 + f] == 0U);
+        const bool ok3 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[3 * 37 + f] == 0U);
+
+        int fut0 = 0;
+        int fut1 = 0;
+        int fut2 = 0;
+        int fut3 = 0;
+        if (a.forbid_4x37_opt != nullptr && copies > 0) {
+            for (int ff = f + 1; ff < 37; ++ff) {
+                const int cf = static_cast<int>(a.col_sums_37[ff] + 0.5F);
+                if (cf <= 0) {
+                    continue;
+                }
+                if (a.forbid_4x37_opt[0 * 37 + ff] == 0U) {
+                    fut0 += cf;
+                }
+                if (a.forbid_4x37_opt[1 * 37 + ff] == 0U) {
+                    fut1 += cf;
+                }
+                if (a.forbid_4x37_opt[2 * 37 + ff] == 0U) {
+                    fut2 += cf;
+                }
+                if (a.forbid_4x37_opt[3 * 37 + ff] == 0U) {
+                    fut3 += cf;
+                }
+            }
+        }
+
+        for (int cp = 0; cp < copies; ++cp) {
+            const int rem_cp = copies - 1 - cp;
+            float w0 = (r0 > 0.5F && ok0) ? (r0 * p0) : 0.0F;
+            float w1 = (r1 > 0.5F && ok1) ? (r1 * p1) : 0.0F;
+            float w2 = (r2 > 0.5F && ok2) ? (r2 * p2) : 0.0F;
+            float w3 = (r3 > 0.5F && ok3) ? (r3 * p3) : 0.0F;
+            if (a.forbid_4x37_opt != nullptr) {
+                const bool must0 = ok0 && (static_cast<int>(r0 + 0.5F) > fut0 + rem_cp);
+                const bool must1 = ok1 && (static_cast<int>(r1 + 0.5F) > fut1 + rem_cp);
+                const bool must2 = ok2 && (static_cast<int>(r2 + 0.5F) > fut2 + rem_cp);
+                const bool must3 = ok3 && (static_cast<int>(r3 + 0.5F) > fut3 + rem_cp);
+                if (must0 || must1 || must2 || must3) {
+                    if (!must0) {
+                        w0 = 0.0F;
+                    }
+                    if (!must1) {
+                        w1 = 0.0F;
+                    }
+                    if (!must2) {
+                        w2 = 0.0F;
+                    }
+                    if (!must3) {
+                        w3 = 0.0F;
+                    }
+                }
+            }
+            float tot = w0 + w1 + w2 + w3;
+            if (tot <= 0.0F) {
+                w0 = (r0 > 0.5F) ? (r0 * p0) : 0.0F;
+                w1 = (r1 > 0.5F) ? (r1 * p1) : 0.0F;
+                w2 = (r2 > 0.5F) ? (r2 * p2) : 0.0F;
+                w3 = (r3 > 0.5F) ? (r3 * p3) : 0.0F;
+                tot = w0 + w1 + w2 + w3;
+            }
+            st = search_sm64(st);
+            const float u = static_cast<float>(st >> 40U) * (1.0F / 16777216.0F) * tot;
+            int picked = 3;
+            if (u < w0) {
+                picked = 0;
+            } else if (u < w0 + w1) {
+                picked = 1;
+            } else if (u < w0 + w1 + w2) {
+                picked = 2;
+            } else if (w3 > 0.0F) {
+                picked = 3;
+            } else if (w2 > 0.0F) {
+                picked = 2;
+            } else if (w1 > 0.0F) {
+                picked = 1;
+            } else if (w0 > 0.0F) {
+                picked = 0;
+            } else if (r3 > 0.5F) {
+                picked = 3;
+            } else if (r2 > 0.5F) {
+                picked = 2;
+            } else if (r1 > 0.5F) {
+                picked = 1;
+            } else {
+                picked = 0;
+            }
+            if (picked == 0) {
+                ++c0;
+                r0 -= 1.0F;
+            } else if (picked == 1) {
+                ++c1;
+                r1 -= 1.0F;
+            } else if (picked == 2) {
+                ++c2;
+                r2 -= 1.0F;
+            } else {
+                ++c3;
+                r3 -= 1.0F;
+            }
+        }
+        wout[0 * 37 + f] = static_cast<std::uint8_t>(c0);
+        wout[1 * 37 + f] = static_cast<std::uint8_t>(c1);
+        wout[2 * 37 + f] = static_cast<std::uint8_t>(c2);
+        wout[3 * 37 + f] = static_cast<std::uint8_t>(c3);
+    }
+}
+
+// Kernel 2: Exact [39, 104] world-injection kernel (1 warp/world, 4 warps/CTA, STACK: 0).
+// Matches mahcu/cuda/packet_v72.cu cols 96..103 including live-wall vs dead-wall split,
+// sampled ura-dora indicators, opponent river furiten, fast_can_win_mask, and opp_shanten!
+struct InjectWorldsArgs {
+    mahcu::Tables tables{};
+    const Bf16* tok_pub_96 = nullptr;  // [39, 96]
+    const std::uint8_t* worlds_4x37 = nullptr;  // [K, 4, 37]
+    Bf16* tok_priv_104_out = nullptr;  // [K, 39, 104]
+    int num_worlds = 0;
+    U64 rng_seed = 0ULL;
+};
+
+struct alignas(16) WorldWarpSmem {
+    std::uint8_t opp_hand[3][34];
+    std::uint8_t wall_bag[34];
+    std::uint8_t wall_rem37[37];
+    std::uint8_t ura_mult[34];
+    std::uint8_t hero_hand[34];
+    std::uint8_t opp_red_mask[3];
+    std::uint8_t opp_mc[3];
+    U64 cw[3];
+    int wall_rem;
+    int wall_red5;
+    int hero_deal_in;
+    int total_opp_tenpai;
+};
+
+__global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(InjectWorldsArgs a) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int kw = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (kw >= a.num_worlds) {
+        return;
+    }
+
+    __shared__ WorldWarpSmem s_all[4];
+    WorldWarpSmem& ws = s_all[warp];
+
+    const auto* pub_u4 = reinterpret_cast<const uint4*>(a.tok_pub_96);
+    Bf16* dst104_bf = a.tok_priv_104_out + static_cast<Sz>(kw) * 39U * kTokPrivW;
+    auto* dst_u4 = reinterpret_cast<uint4*>(dst104_bf);
+    auto* dst104 = reinterpret_cast<std::uint16_t*>(dst104_bf);
+    const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+
+    // 1. Broadcast public [39, 96] into [39, 104] cols 0..95 & zero cols 96..103 (all 32 lanes)
+    for (int idx = lane; idx < 39 * 13; idx += 32) {
+        const int row = idx / 13;
+        const int c4 = idx - row * 13;
+        dst_u4[idx] = (c4 < 12) ? pub_u4[row * 12 + c4] : z4;
+    }
+
+    // 2. Unpack sampled world [4, 37] -> folded 34-face opponent hands + unseen wall bag + red masks
+    const std::uint8_t* w4 = a.worlds_4x37 + static_cast<Sz>(kw) * 148U;
+    for (int f = lane; f < 37; f += 32) {
+        ws.wall_rem37[f] = w4[3 * 37 + f];
+    }
+    for (int f = lane; f < 34; f += 32) {
+        const int red_f = (f == 4) ? 34 : ((f == 13) ? 35 : ((f == 22) ? 36 : -1));
+        for (int z = 0; z < 3; ++z) {
+            std::uint8_t c = w4[z * 37 + f];
+            if (red_f >= 0) {
+                c = static_cast<std::uint8_t>(c + w4[z * 37 + red_f]);
+            }
+            ws.opp_hand[z][f] = c;
+        }
+        std::uint8_t wc = w4[3 * 37 + f];
+        if (red_f >= 0) {
+            wc = static_cast<std::uint8_t>(wc + w4[3 * 37 + red_f]);
+        }
+        ws.wall_bag[f] = wc;
+        ws.ura_mult[f] = 0U;
+        ws.hero_hand[f] = static_cast<std::uint8_t>(
+            fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 0]) + 0.5F)
+        );
+    }
+    if (lane < 3) {
+        ws.opp_red_mask[lane] = static_cast<std::uint8_t>(
+            ((w4[lane * 37 + 34] > 0U) ? 1U : 0U) | ((w4[lane * 37 + 35] > 0U) ? 2U : 0U) |
+            ((w4[lane * 37 + 36] > 0U) ? 4U : 0U)
+        );
+    }
+    __syncwarp();
+
+    // 2b. Split unseen zone-3 bag into live wall vs unseen dead wall without replacement,
+    //     subtracting sampled dead-wall tiles from wall_bag/wall_red5 and sampling n_dora ura-dora!
+    if (lane == 3) {
+        int wrem_tot = 0;
+        for (int f = 0; f < 37; ++f) {
+            wrem_tot += static_cast<int>(ws.wall_rem37[f]);
+        }
+        const int pub_live = static_cast<int>(
+            fmaxf(0.0F, __bfloat162float(a.tok_pub_96[38 * kTokPubW + 89]) * 70.0F + 0.5F)
+        );
+        const int live_wall = (pub_live > wrem_tot) ? wrem_tot : ((pub_live > 70) ? 70 : pub_live);
+        const int dead_rem = (wrem_tot > live_wall) ? (wrem_tot - live_wall) : 0;
+        int n_dora = 0;
+        for (int f = 0; f < 34; ++f) {
+            n_dora += static_cast<int>(
+                fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 8]) * 4.0F + 0.5F)
+            );
+        }
+        if (n_dora < 1) {
+            n_dora = 1;
+        }
+        if (n_dora > 5) {
+            n_dora = 5;
+        }
+        int wred = static_cast<int>(ws.wall_rem37[34] > 0U) +
+            static_cast<int>(ws.wall_rem37[35] > 0U) + static_cast<int>(ws.wall_rem37[36] > 0U);
+        int pool_rem = wrem_tot;
+        U64 st = search_sm64(a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL));
+        for (int k = 0; k < dead_rem && pool_rem > 0; ++k) {
+            st = search_sm64(st);
+            int pick = static_cast<int>(st % static_cast<U64>(pool_rem));
+            int chosen_t37 = 0;
+            for (int t = 0; t < 37; ++t) {
+                const int cnt = static_cast<int>(ws.wall_rem37[t]);
+                if (pick < cnt) {
+                    chosen_t37 = t;
+                    break;
+                }
+                pick -= cnt;
+            }
+            if (ws.wall_rem37[chosen_t37] > 0U) {
+                ws.wall_rem37[chosen_t37] =
+                    static_cast<std::uint8_t>(ws.wall_rem37[chosen_t37] - 1U);
+                --pool_rem;
+                const int face = (chosen_t37 == 34)
+                    ? 4
+                    : ((chosen_t37 == 35) ? 13 : ((chosen_t37 == 36) ? 22 : chosen_t37));
+                if (ws.wall_bag[face] > 0U) {
+                    ws.wall_bag[face] = static_cast<std::uint8_t>(ws.wall_bag[face] - 1U);
+                }
+                if (chosen_t37 >= 34 && wred > 0) {
+                    --wred;
+                }
+                if (k < n_dora) {
+                    const int dora_f = s_dora_next_face(face);
+                    ws.ura_mult[dora_f] = static_cast<std::uint8_t>(ws.ura_mult[dora_f] + 1U);
+                }
+            }
+        }
+        ws.wall_rem = live_wall;
+        ws.wall_red5 = wred;
+    }
+    __syncwarp();
+
+    // 3. Exact SWAR fast_can_win_mask for all 3 opponents in parallel (lanes 0..2!)
+    if (lane < 3) {
+        const int z = lane;
+        U32 hm = 0U;
+        U32 hp = 0U;
+        U32 hs = 0U;
+        U32 hz = 0U;
+        U32 sm = 0U;
+        U32 sp = 0U;
+        U32 ss = 0U;
+        int tot = 0;
+        for (int r = 0; r < 9; ++r) {
+            const U32 cm = ws.opp_hand[z][r];
+            const U32 cp = ws.opp_hand[z][9 + r];
+            const U32 cs = ws.opp_hand[z][18 + r];
+            hm |= cm << static_cast<U32>(r * 3);
+            hp |= cp << static_cast<U32>(r * 3);
+            hs |= cs << static_cast<U32>(r * 3);
+            sm += cm;
+            sp += cp;
+            ss += cs;
+        }
+        for (int r = 0; r < 7; ++r) {
+            const U32 cz = ws.opp_hand[z][27 + r];
+            hz |= cz << static_cast<U32>(r * 3);
+            tot += static_cast<int>(cz);
+        }
+        tot += static_cast<int>(sm + sp + ss);
+        int mc = (13 - tot + 1) / 3;
+        ws.opp_mc[z] = static_cast<std::uint8_t>((mc < 0) ? 0 : ((mc > 4) ? 4 : mc));
+        ws.cw[z] = (a.tables.hand_bits != nullptr && a.tables.suit_flags != nullptr)
+            ? mahcu::swar::fast_can_win_mask(
+                  a.tables,
+                  hm | (sm << 27U),
+                  hp | (sp << 27U),
+                  hs | (ss << 27U),
+                  hz
+              )
+            : 0ULL;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        int hdi = 0;
+        const U64 any_cw = ws.cw[0] | ws.cw[1] | ws.cw[2];
+        for (int f = 0; f < 34; ++f) {
+            if (((any_cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
+                hdi += static_cast<int>(ws.hero_hand[f]);
+            }
+        }
+        ws.hero_deal_in = hdi;
+        ws.total_opp_tenpai =
+            (ws.cw[0] != 0ULL ? 1 : 0) + (ws.cw[1] != 0ULL ? 1 : 0) + (ws.cw[2] != 0ULL ? 1 : 0);
+    }
+    __syncwarp();
+
+    // 4. Write tile rows 0..33 cols 96..103 via 16-byte uint4 store (matches packet_v72.cu)
+    for (int f = lane; f < 34; f += 32) {
+        const std::uint16_t h0 = f2bf_u16(static_cast<float>(ws.opp_hand[0][f]) * 0.25F);
+        const std::uint16_t h1 = f2bf_u16(static_cast<float>(ws.opp_hand[1][f]) * 0.25F);
+        const std::uint16_t h2 = f2bf_u16(static_cast<float>(ws.opp_hand[2][f]) * 0.25F);
+        const std::uint16_t wb = f2bf_u16(static_cast<float>(ws.wall_bag[f]) * 0.25F);
+        const std::uint16_t w0 = f2bf_u16(((ws.cw[0] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
+        const std::uint16_t w1 = f2bf_u16(((ws.cw[1] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
+        const std::uint16_t w2 = f2bf_u16(((ws.cw[2] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
+        const std::uint16_t ur = f2bf_u16(static_cast<float>(ws.ura_mult[f]) * 0.25F);
+        *reinterpret_cast<uint4*>(dst104 + f * kTokPrivW + 96) =
+            make_uint4(pack2_u16(h0, h1), pack2_u16(h2, wb), pack2_u16(w0, w1), pack2_u16(w2, ur));
+    }
+
+    // 5. Opponent seat rows 35..37 cols 96..103 (lanes 0..2)
+    if (lane < 3) {
+        const int z = lane;
+        std::uint16_t* r = dst104 + (35 + z) * kTokPrivW;
+        const int opp_sh = (a.tables.shanten != nullptr)
+            ? s_opp_shanten(a.tables, ws.opp_hand[z], static_cast<int>(ws.opp_mc[z]))
+            : 3;
+        int wait_live = 0;
+        int ura_cnt = 0;
+        bool river_furiten = false;
+        const U64 wm = ws.cw[z];
+        for (int f = 0; f < 34; ++f) {
+            ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
+            if (((wm >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
+                wait_live += static_cast<int>(ws.wall_bag[f]);
+                if (__bfloat162float(a.tok_pub_96[f * kTokPubW + 64 + z]) > 0.1F) {
+                    river_furiten = true;
+                }
+            }
+        }
+        const int red_cnt = __popc(static_cast<U32>(ws.opp_red_mask[z]) & 7U);
+        r[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(opp_sh), 7.0F)));
+        r[97] = f2bf_u16(clamp01(static_cast<float>(wait_live) * (1.0F / 32.0F)));
+        r[98] = f2bf_u16(wm != 0ULL ? 1.0F : 0.0F);
+        r[99] = f2bf_u16(river_furiten ? 1.0F : 0.0F);
+        r[100] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
+        r[101] = f2bf_u16(clamp01(static_cast<float>(red_cnt) * 0.125F));
+        r[102] = f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
+        r[103] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
+    }
+
+    // 6. Hero seat row 34 & Match row 38 cols 96..103 (lane 3)
+    if (lane == 3) {
+        std::uint16_t* r34 = dst104 + 34 * kTokPrivW;
+        std::uint16_t* r38 = dst104 + 38 * kTokPrivW;
+        r34[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
+        r34[100] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
+        r38[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.wall_red5), 3.0F)));
+        r38[97] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
+        r38[98] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.wall_rem), 70.0F));
+    }
+}
+
+// Kernel 3: Tile single-state descriptors [A, 16] and event buffer [T_ev] across K worlds.
+struct TileDescEventsArgs {
+    const std::int8_t* desc_1 = nullptr;  // [A, 16]
+    std::int8_t* desc_k = nullptr;  // [K*A, 16]
+    U32* offs_k = nullptr;  // [K]
+    std::uint8_t* lc_k = nullptr;  // [K]
+    const U32* events_1 = nullptr;  // optional [T_ev]
+    U32* events_k = nullptr;  // [K, 72]
+    std::int32_t* evlens_k = nullptr;  // [K]
+    int num_worlds = 0;
+    int num_actions = 0;
+    int event_len = 0;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_search_tile_desc_events_kernel(TileDescEventsArgs a) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int tot_d = a.num_worlds * a.num_actions;
+    if (idx < tot_d) {
+        const int act = idx % a.num_actions;
+        const auto* src_u4 = reinterpret_cast<const uint4*>(a.desc_1);
+        auto* dst_u4 = reinterpret_cast<uint4*>(a.desc_k);
+        dst_u4[idx] = src_u4[act];
+    }
+    if (idx < a.num_worlds) {
+        a.offs_k[idx] = static_cast<U32>(idx * a.num_actions);
+        a.lc_k[idx] = static_cast<std::uint8_t>(a.num_actions);
+        a.evlens_k[idx] = a.event_len;
+    }
+    if (a.events_1 != nullptr && a.event_len > 0) {
+        const int tot_e = a.num_worlds * a.event_len;
+        for (int eidx = idx; eidx < tot_e; eidx += static_cast<int>(gridDim.x) * 256) {
+            const int kw = eidx / a.event_len;
+            const int t = eidx - kw * a.event_len;
+            a.events_k[kw * 72 + t] = a.events_1[t];
+        }
+    }
+}
+
+// Kernel 4: Exact Machine-Verified Variational God-Equation Reduction (GodEquation.lean G0-G5).
+// Single CTA (128 threads): computes world-averaged Q_bar[a], V_god, V_clairvoyant, and sigma*[a].
+// Packed output buffer layout (383 floats):
+//   [0..124]:   sigma_star[a]
+//   [125..249]: q_bar[a]
+//   [250..374]: actor_logits[a]
+//   [375]: best_idx (float)
+//   [376]: best_mahcu_action (float)
+//   [377]: v_god
+//   [378]: v_clairvoyant
+struct GodEqArgs {
+    const float* q_kxa = nullptr;  // [K, A] (nullable for Rung-0!)
+    const float* actor_logits = nullptr;  // [A]
+    const float* eq_logits_opt = nullptr;  // optional [A]
+    const std::int8_t* desc_1 = nullptr;  // [A, 16] (nullable in synthetic tests)
+    float* packed_out = nullptr;  // [383]
+    int num_worlds = 0;
+    int num_actions = 0;
+    float tau = 0.25F;
+    float beta = 0.0F;
+};
+
+__global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(GodEqArgs a) {
+    __shared__ float s_logpi[kMaxAct];
+    __shared__ float s_logeq[kMaxAct];
+    __shared__ float s_score[kMaxAct];
+    __shared__ float s_v_clair_sum[128];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int A = (a.num_actions > kMaxAct) ? kMaxAct : a.num_actions;
+    const float tb = fmaxf(a.tau + a.beta, 1.0e-6F);
+    const float w_pi = a.tau / tb;
+    const float w_eq = a.beta / tb;
+    const float inv_tb = 1.0F / tb;
+
+    // 1. Copy & normalize log pi(a) and optional log sigma_eq(a)
+    if (tid < A) {
+        const float lg = (a.actor_logits != nullptr) ? a.actor_logits[tid] : 0.0F;
+        s_logpi[tid] = lg;
+        a.packed_out[250 + tid] = lg;
+        s_logeq[tid] = (a.eq_logits_opt != nullptr) ? a.eq_logits_opt[tid] : lg;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float mp = s_logpi[0];
+        float me = s_logeq[0];
+        for (int i = 1; i < A; ++i) {
+            mp = fmaxf(mp, s_logpi[i]);
+            me = fmaxf(me, s_logeq[i]);
+        }
+        float sp = 0.0F;
+        float se = 0.0F;
+        for (int i = 0; i < A; ++i) {
+            sp += expf(s_logpi[i] - mp);
+            se += expf(s_logeq[i] - me);
+        }
+        const float lzp = mp + logf(fmaxf(sp, 1.0e-30F));
+        const float lze = me + logf(fmaxf(se, 1.0e-30F));
+        for (int i = 0; i < A; ++i) {
+            s_logpi[i] -= lzp;
+            s_logeq[i] -= lze;
+        }
+    }
+    __syncthreads();
+
+    // 2. Average Q_priv(w_k, a) across all K worlds BEFORE taking softmax (Theorem G4!)
+    if (tid < A) {
+        float acc = 0.0F;
+        if (a.q_kxa != nullptr && a.num_worlds > 0) {
+            for (int k = 0; k < a.num_worlds; ++k) {
+                acc += a.q_kxa[k * A + tid];
+            }
+            acc /= static_cast<float>(a.num_worlds);
+        }
+        a.packed_out[125 + tid] = acc;
+        s_score[tid] = w_pi * s_logpi[tid] + w_eq * s_logeq[tid] + acc * inv_tb;
+    }
+
+    // 3. Parallel compute clairvoyant E_w[V_{tau,beta}^*(Q_w)] for exact Jensen gap telemetry
+    float vc_local = 0.0F;
+    if (a.q_kxa != nullptr && a.num_worlds > 0) {
+        for (int k = tid; k < a.num_worlds; k += 128) {
+            const float* qk = a.q_kxa + k * A;
+            float mx = w_pi * s_logpi[0] + w_eq * s_logeq[0] + qk[0] * inv_tb;
+            for (int i = 1; i < A; ++i) {
+                mx = fmaxf(mx, w_pi * s_logpi[i] + w_eq * s_logeq[i] + qk[i] * inv_tb);
+            }
+            float sm = 0.0F;
+            for (int i = 0; i < A; ++i) {
+                sm += expf((w_pi * s_logpi[i] + w_eq * s_logeq[i] + qk[i] * inv_tb) - mx);
+            }
+            vc_local += tb * (mx + logf(fmaxf(sm, 1.0e-30F)));
+        }
+    }
+    s_v_clair_sum[tid] = vc_local;
+    __syncthreads();
+
+    // 4. Finalize exact sigma*, V_god, V_clairvoyant, argmax
+    if (tid == 0) {
+        float mx = s_score[0];
+        int best_i = 0;
+        for (int i = 1; i < A; ++i) {
+            if (s_score[i] > mx) {
+                mx = s_score[i];
+                best_i = i;
+            }
+        }
+        float sm = 0.0F;
+        for (int i = 0; i < A; ++i) {
+            sm += expf(s_score[i] - mx);
+        }
+        const float inv_sm = 1.0F / fmaxf(sm, 1.0e-30F);
+        for (int i = 0; i < A; ++i) {
+            a.packed_out[i] = expf(s_score[i] - mx) * inv_sm;
+        }
+        const float v_god = tb * (mx + logf(fmaxf(sm, 1.0e-30F)));
+        float vc_tot = 0.0F;
+        if (a.q_kxa != nullptr && a.num_worlds > 0) {
+            for (int i = 0; i < 128; ++i) {
+                vc_tot += s_v_clair_sum[i];
+            }
+            vc_tot /= static_cast<float>(a.num_worlds);
+        } else {
+            vc_tot = v_god;
+        }
+        const int best_mahcu =
+            (a.desc_1 != nullptr) ? static_cast<int>(a.desc_1[best_i * 16]) : best_i;
+        a.packed_out[375] = static_cast<float>(best_i);
+        a.packed_out[376] = static_cast<float>(best_mahcu);
+        a.packed_out[377] = v_god;
+        a.packed_out[378] = vc_tot;
+    }
+}
+
+__global__ void __launch_bounds__(32, 1) v72_search_set_meta1_kernel(
+    U32* off1,
+    std::uint8_t* lc1,
+    std::int32_t* evlen1,
+    int lc,
+    int evlen
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *off1 = 0U;
+        *lc1 = static_cast<std::uint8_t>(lc);
+        *evlen1 = evlen;
+    }
+}
+
+}  // namespace
+
+void V72SearchEngine::init(
+    const V72ModelConfig& actor_cfg,
+    const V72ModelConfig& privq_cfg,
+    const BNetV72Config& bnet_cfg,
+    const mahcu::TableSet& host_tables,
+    int max_worlds
+) {
+    free_all();
+    max_worlds_ = std::max(1, max_worlds);
+    actor_cfg_ = actor_cfg;
+    privq_cfg_ = privq_cfg;
+    bnet_cfg_ = bnet_cfg;
+
+    ws_actor_.allocate(actor_cfg_, 1, kMaxAct, true);
+    ws_privq_.allocate(privq_cfg_, max_worlds_, max_worlds_ * kMaxAct, true);
+    ws_bnet_.allocate(bnet_cfg_, max_worlds_);
+
+    // Upload MahCu lookup tables for exact SWAR fast_can_win_mask & opp_shanten
+    if (!host_tables.hand.empty()) {
+        ck(cudaMalloc(&d_hand_bits_, host_tables.hand.size() * sizeof(U32)), "search hand tbl");
+        ck(cudaMemcpy(
+               d_hand_bits_,
+               host_tables.hand.data(),
+               host_tables.hand.size() * sizeof(U32),
+               cudaMemcpyHostToDevice
+           ),
+           "search hand h2d");
+    }
+    if (!host_tables.shanten.empty()) {
+        ck(cudaMalloc(&d_shanten_words_, host_tables.shanten.size() * sizeof(U32)),
+           "search sh tbl");
+        ck(cudaMemcpy(
+               d_shanten_words_,
+               host_tables.shanten.data(),
+               host_tables.shanten.size() * sizeof(U32),
+               cudaMemcpyHostToDevice
+           ),
+           "search sh h2d");
+    }
+    if (!host_tables.suit_flags.empty()) {
+        ck(cudaMalloc(&d_suit_flags_, host_tables.suit_flags.size()), "search sf tbl");
+        ck(cudaMemcpy(
+               d_suit_flags_,
+               host_tables.suit_flags.data(),
+               host_tables.suit_flags.size(),
+               cudaMemcpyHostToDevice
+           ),
+           "search sf h2d");
+    }
+    d_tables_ = {};
+    d_tables_.hand_bits = d_hand_bits_;
+    d_tables_.shanten = d_shanten_words_;
+    d_tables_.suit_flags = d_suit_flags_;
+
+    const Sz K = static_cast<Sz>(max_worlds_);
+    auto mal = [](auto*& p, Sz n) {
+        ck(cudaMalloc(&p, n * sizeof(*p)), "search mal");
+        ck(cudaMemset(p, 0, n * sizeof(*p)), "search memset");
+    };
+    mal(d_off1_, 1U);
+    mal(d_lc1_, 1U);
+    mal(d_evlen1_, 1U);
+    mal(d_worlds_4x37_, K * 148U);
+    mal(d_tok_priv_k_, K * 39U * kTokPrivW);
+    mal(d_desc_k_, K * static_cast<Sz>(kMaxAct) * 16U);
+    mal(d_offs_k_, K);
+    mal(d_lc_k_, K);
+    mal(d_events_k_, K * 72U);
+    mal(d_evlens_k_, K);
+    mal(d_out_buf_, 383U);
+    ck(cudaMallocHost(&h_out_pin_, 383U * sizeof(float)), "search pin out");
+}
+
+void V72SearchEngine::free_all() noexcept {
+    ws_actor_.free_all();
+    ws_privq_.free_all();
+    ws_bnet_.free_all();
+    auto fr = [](auto*& p) {
+        if (p != nullptr) {
+            (void)cudaFree(p);
+            p = nullptr;
+        }
+    };
+    fr(d_hand_bits_);
+    fr(d_shanten_words_);
+    fr(d_suit_flags_);
+    fr(d_off1_);
+    fr(d_lc1_);
+    fr(d_evlen1_);
+    fr(d_worlds_4x37_);
+    fr(d_tok_priv_k_);
+    fr(d_desc_k_);
+    fr(d_offs_k_);
+    fr(d_lc_k_);
+    fr(d_events_k_);
+    fr(d_evlens_k_);
+    fr(d_out_buf_);
+    if (h_out_pin_ != nullptr) {
+        (void)cudaFreeHost(h_out_pin_);
+        h_out_pin_ = nullptr;
+    }
+    d_tables_ = {};
+    max_worlds_ = 0;
+}
+
+V72SearchResult V72SearchEngine::eval_god_equation_from_q(
+    const float* d_q_kxa,
+    const float* d_actor_logits,
+    const float* d_eq_logits_opt,
+    const std::int8_t* d_desc_i8,
+    int num_worlds,
+    int num_actions,
+    float tau,
+    float beta,
+    cudaStream_t stream
+) {
+    const int A = std::clamp(num_actions, 1, kMaxAct);
+    v72_search_god_equation_reduce_kernel<<<1U, 128U, 0U, stream>>>(
+        {d_q_kxa, d_actor_logits, d_eq_logits_opt, d_desc_i8, d_out_buf_, num_worlds, A, tau, beta}
+    );
+    ck(cudaMemcpyAsync(
+           h_out_pin_,
+           d_out_buf_,
+           383U * sizeof(float),
+           cudaMemcpyDeviceToHost,
+           stream
+       ),
+       "search d2h god");
+    ck(cudaStreamSynchronize(stream), "search sync god");
+
+    V72SearchResult res{};
+    res.num_actions = A;
+    for (int i = 0; i < A; ++i) {
+        res.sigma_star[i] = h_out_pin_[i];
+        res.q_bar[i] = h_out_pin_[125 + i];
+        res.actor_logits[i] = h_out_pin_[250 + i];
+    }
+    res.best_idx = static_cast<int>(h_out_pin_[375] + 0.5F);
+    res.best_mahcu_action = static_cast<int>(h_out_pin_[376] + 0.5F);
+    res.v_god = h_out_pin_[377];
+    res.v_clairvoyant = h_out_pin_[378];
+    res.jensen_gap = res.v_clairvoyant - res.v_god;
+    return res;
+}
+
+V72SearchResult V72SearchEngine::search_decision(
+    const V72ModelParams& actor,
+    const V72ModelParams* privq_opt,
+    const BNetV72Params* bnet_opt,
+    const V72SearchStateInput& state,
+    const V72SearchConfig& cfg,
+    cudaStream_t stream
+) {
+    const int A = std::clamp(state.legal_count, 1, kMaxAct);
+    const int evlen = std::clamp(state.event_len, 0, kV72MaxEvents);
+
+    // 1. Run 0-ply Actor forward (B=1) -> action_logits, detached encoded_bf16, B1_CD1 probs
+    v72_search_set_meta1_kernel<<<1U, 32U, 0U, stream>>>(d_off1_, d_lc1_, d_evlen1_, A, evlen);
+    V72ForwardInput fin_a{};
+    fin_a.batch = 1;
+    fin_a.total_cands = A;
+    fin_a.tokens_bf16 = state.tok_v72_pub_bf16;
+    fin_a.desc_i8 = state.desc_i8;
+    fin_a.offsets = d_off1_;
+    fin_a.legal_count = d_lc1_;
+    fin_a.events_u32 = (actor.cfg.enable_event_gru && evlen > 0) ? state.events_u32 : nullptr;
+    fin_a.event_lens = (actor.cfg.enable_event_gru && evlen > 0) ? d_evlen1_ : nullptr;
+    fin_a.event_seq_len = (actor.cfg.enable_event_gru && evlen > 0) ? evlen : 0;
+    fin_a.cd1_row_sums_4 = state.row_sums_4;
+    fin_a.cd1_col_sums_37 = state.col_sums_37;
+    fin_a.skip_value_head = true;
+    fin_a.skip_belief_heads =
+        (cfg.mode == V72SearchMode::Rung0 ||
+         (cfg.mode == V72SearchMode::Rung2BNet && bnet_opt != nullptr));
+    V72ForwardOutput fout_a{};
+    v72_model_forward(actor, ws_actor_, fin_a, fout_a, false, stream);
+
+    if (cfg.mode == V72SearchMode::Rung0 || privq_opt == nullptr || cfg.num_worlds <= 0) {
+        last_q_kxa_ = nullptr;
+        return eval_god_equation_from_q(
+            nullptr,
+            fout_a.action_logits,
+            state.eq_logits_opt,
+            state.desc_i8,
+            0,
+            A,
+            cfg.tau,
+            cfg.beta,
+            stream
+        );
+    }
+
+    const int K = std::clamp(cfg.num_worlds, 1, max_worlds_);
+
+    // 2. Sample K conserved hidden worlds (Rung-1 B1_CD1 OR Rung-2 CUDA-Graphed B-Net v7.2)
+    if (cfg.mode == V72SearchMode::Rung2BNet && bnet_opt != nullptr) {
+        BNetSampleInput bsin{};
+        bsin.num_worlds = K;
+        bsin.broadcast_single_state = true;
+        bsin.enc_final_bf16 = fout_a.encoded_bf16;
+        bsin.row_sums_4 = state.row_sums_4;
+        bsin.col_sums_37 = state.col_sums_37;
+        bsin.forbid_4x37_opt = state.forbid_4x37_opt;
+        bsin.temperature = cfg.world_temp;
+        bsin.rng_seed = cfg.rng_seed;
+        bsin.worlds_out_4x37 = d_worlds_4x37_;
+        v72_bnet_sample_worlds(*bnet_opt, ws_bnet_, bsin, stream);
+    } else {
+        const float inv_wt = (cfg.world_temp > 1.0e-4F) ? (1.0F / cfg.world_temp) : 1.0F;
+        v72_search_b1_sample_worlds_kernel<<<
+            static_cast<unsigned int>((K + 31) / 32),
+            32U,
+            0U,
+            stream>>>(
+            {fout_a.b1_probs,
+             state.row_sums_4,
+             state.col_sums_37,
+             state.forbid_4x37_opt,
+             d_worlds_4x37_,
+             K,
+             inv_wt,
+             cfg.rng_seed}
+        );
+    }
+
+    // 3. Inject all K worlds into [K, 39, 104] (exact SWAR can_win_mask, opp_shanten, ura, furiten!)
+    v72_search_inject_worlds_kernel<<<static_cast<unsigned int>((K + 3) / 4), 128U, 0U, stream>>>(
+        {d_tables_,
+         state.tok_v72_pub_bf16,
+         d_worlds_4x37_,
+         d_tok_priv_k_,
+         K,
+         cfg.rng_seed ^ 0x517CC1B727220A95ULL}
+    );
+
+    // 4. Tile descriptors [A, 16] and public events [evlen] across K worlds
+    const int tot_tile = std::max(K * A, K * std::max(1, evlen));
+    v72_search_tile_desc_events_kernel<<<
+        static_cast<unsigned int>((tot_tile + 255) / 256),
+        256U,
+        0U,
+        stream>>>(
+        {state.desc_i8,
+         d_desc_k_,
+         d_offs_k_,
+         d_lc_k_,
+         state.events_u32,
+         d_events_k_,
+         d_evlens_k_,
+         K,
+         A,
+         evlen}
+    );
+
+    // 5. Batched 1-ply PrivQCritic forward across all K worlds simultaneously -> Q_priv[K, A]
+    V72ForwardInput fin_q{};
+    fin_q.batch = K;
+    fin_q.total_cands = K * A;
+    fin_q.tokens_bf16 = d_tok_priv_k_;
+    fin_q.desc_i8 = d_desc_k_;
+    fin_q.offsets = d_offs_k_;
+    fin_q.legal_count = d_lc_k_;
+    fin_q.events_u32 = (privq_opt->cfg.enable_event_gru && evlen > 0) ? d_events_k_ : nullptr;
+    fin_q.event_lens = (privq_opt->cfg.enable_event_gru && evlen > 0) ? d_evlens_k_ : nullptr;
+    fin_q.event_seq_len = (privq_opt->cfg.enable_event_gru && evlen > 0) ? evlen : 0;
+    fin_q.event_stride = (privq_opt->cfg.enable_event_gru && evlen > 0) ? kV72MaxEvents : 0;
+    fin_q.skip_value_head = true;
+    fin_q.q_payoff = cfg.q_payoff;
+    V72ForwardOutput fout_q{};
+    v72_model_forward(*privq_opt, ws_privq_, fin_q, fout_q, false, stream);
+    last_q_kxa_ = fout_q.action_logits;
+
+    // 6. Anti-fusion God-Equation reduction across K worlds -> exact sigma*
+    return eval_god_equation_from_q(
+        fout_q.action_logits,
+        fout_a.action_logits,
+        state.eq_logits_opt,
+        state.desc_i8,
+        K,
+        A,
+        cfg.tau,
+        cfg.beta,
+        stream
+    );
+}
+
+}  // namespace hydra3::v72

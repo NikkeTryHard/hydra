@@ -9,6 +9,11 @@
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "hydra3/v72/v72_bnet_trainer.hpp"
+#include "hydra3/v72/v72_distill.hpp"
+#include "hydra3/v72/v72_eval.hpp"
+#include "hydra3/v72/v72_ponder.hpp"
+#include "hydra3/v72/v72_rl.hpp"
 
 int main(int argc, char** argv) {
     try {
@@ -42,6 +47,21 @@ int main(int argc, char** argv) {
         }
         if (cmd == "mjai-serve") {
             return hydra3::cli::cmd_mjai_serve(args);
+        }
+        if (cmd == "distill-v72") {
+            return hydra3::v72::cmd_distill_v72(args);
+        }
+        if (cmd == "ppo-v72") {
+            return hydra3::v72::cmd_ppo_v72(args);
+        }
+        if (cmd == "eval-v72") {
+            return hydra3::v72::cmd_eval_v72(args);
+        }
+        if (cmd == "bnet-v72") {
+            return hydra3::v72::cmd_bnet_v72(args);
+        }
+        if (cmd == "mjai-serve-v72") {
+            return hydra3::v72::cmd_mjai_serve_v72(args);
         }
         if (cmd == "version" || cmd == "--version") {
             std::println("{}", hydra3::format_build_info_json());

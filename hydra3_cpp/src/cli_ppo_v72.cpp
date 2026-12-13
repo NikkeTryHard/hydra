@@ -1,0 +1,275 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <print>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "hydra3/v72/v72_ddp.hpp"
+#include "hydra3/v72/v72_rl.hpp"
+
+namespace hydra3::v72 {
+namespace {
+
+void print_ppo_v72_usage() {
+    std::puts(
+        "Usage: hydra3 ppo-v72 [--init-actor <v72.safetensors> | --from-scratch] [options]\n"
+        "  --from-scratch            Pure Zero-RL from random weights (zero BC/distill, skips "
+        "actor_bc)\n"
+        "  --init-privq <ckpt>       Optional initial v7.2-PrivQCritic checkpoint\n"
+        "  --out-dir <dir>           Output directory (default: v7/v7.2/runs/stage2a_rl_dev)\n"
+        "  --assets-dir <dir>        MahCu lookup tables dir (default: mahcu/assets)\n"
+        "  --arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset (default: 54m)\n"
+        "  --critic-arch <auto|14m|14m_rec|18m|21m|27m|54m|fast12m> PrivQCritic preset (default: "
+        "auto)\n"
+        "  --gens <N>                RL generations (default: 100)\n"
+        "  --games <B>               Parallel GPU self-play games (default: 128)\n"
+        "  --horizon <T>             Rollout turns per gen (default: 16)\n"
+        "  --ppo-epochs <E>          Actor PPO epochs per gen (default: 2)\n"
+        "  --critic-epochs <E>       PrivQCritic epochs per gen (default: 2)\n"
+        "  --minibatch-steps <M>     Horizon steps per minibatch (default: 4)\n"
+        "  --alpha-q-start <F>       Initial All-Actions QPriv blend (default: 0.0)\n"
+        "  --alpha-q-end <F>         Target All-Actions QPriv blend (default: 0.50)\n"
+        "  --alpha-q-warmup <N>      Gens to ramp alpha_q (default: 20)\n"
+        "  --critic-warmup <N>       Freeze actor for first N gens to warm up PrivQCritic\n"
+        "  --critic-warmup-lr <F>    PrivQCritic LR during warmup gens (0 => --critic-lr)\n"
+        "  --privq-ema-beta <F>      PrivQCritic EMA decay (default: 0.95)\n"
+        "  --gate-alpha-q            Gate alpha_q on counterfactual fork calibration\n"
+        "  --calib-min-sign <F>      Min fork sign acc for calib gate (default: 0.505)\n"
+        "  --actor-lr <F>            Actor CautiousAdamW LR (default: 3e-5)\n"
+        "  --critic-lr <F>           PrivQCritic LR (default: 4e-5)\n"
+        "  --lr-warmup-gens <N>      Linear RL LR warmup gens (default: 0)\n"
+        "  --lr-min-ratio <F>        Cosine LR decay floor ratio (default: 1.0 constant)\n"
+        "  --actor-anchor-wd <F>     Actor anchor WD toward init ckpt (default: 0.01)\n"
+        "  --clip-lo <F>             PPO lower clip epsilon (default: 0.20)\n"
+        "  --clip-hi <F>             PPO upper clip epsilon (default: 0.28)\n"
+        "  --kl-ema <F>              Reverse-KL EMA anchor weight (default: 0.04)\n"
+        "  --kl-bc <F>               Reverse-KL BC anchor weight (default: 0.015)\n"
+        "  --ent-scale <F>           Multiplier on ADR-026 entropy bonus (default: 1.0)\n"
+        "  --ent-scale-end <F>       Optional cosine anneal target for ent-scale (<0 = constant)\n"
+        "  --rollout-temp <F>        Rollout sampling temperature (default: 1.0)\n"
+        "  --ema-beta <F>            Actor EMA decay per gen (default: 0.995; e.g. 0.94 fast)\n"
+        "  --ref-reset-every <N>     NashPG periodic hard ref snapshot cadence in RL gens (0=EMA)\n"
+        "  --uma-lambda <F>          Terminal placement Uma lambda (default: 8.5)\n"
+        "  --utility-mode <tenhou|arena|mean_rank> Placement utility mode (default: tenhou)\n"
+        "  --dist-q-rank4            Enable 4-rank distributional per-action PrivQCritic\n"
+        "  --no-q-boost              Disable Fan & Farina Q-boosting in Semi-MDP trace\n"
+        "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 1.0, 0=pure)\n"
+        "  --fork-audit-prob <F>     Randomized 1-alt counterfactual fork prob (default: 0.0)\n"
+        "  --fork-horizon <H>        Counterfactual CRN rollout horizon (default: 8)\n"
+        "  --fork-pair-weight <F>    Direct pair-contrast loss weight on PrivQ (default: 0.25)\n"
+        "  --fork-dr-contrast        Apply Theorem F2 doubly-robust contrast to actor PG\n"
+        "  --bc-transfer-to-ema      Transfer BC anchor KL weight to EMA when calibrated\n"
+        "  --bc-transfer-max <F>     Max fraction of kl_bc released to kl_ema (default: 1.0)\n"
+        "  --kl-bc-decay-gens <N>    Linear BC->EMA release gens (works in 1-GPU & DDP; 0=off)\n"
+        "  --search-distill-every <N> Stage-2B VoI search-distill cadence in gens (0=off)\n"
+        "  --search-distill-frac <F> Top VoI state fraction for Stage-2B (default: 0.05)\n"
+        "  --search-distill-weight <F> Stage-2B God-Equation KL weight (default: 0.25)\n"
+        "  --search-distill-tau <F>  Stage-2B God-Equation tau (default: 0.15)\n"
+        "  --multi-lambda            Stage-2C discrete multi-lambda {2.5,7.4,8.5,10,12}\n"
+        "  --league-ckpts <a,b,c>    Phase-4 heterogeneous per-seat league ckpts (CSV)\n"
+        "  --log-every <N>           Log cadence in gens (default: 1)\n"
+        "  --save-every <N>          Checkpoint cadence in gens (default: 25)\n"
+        "  --gpus <W>                Number of GPUs for NCCL DDP (default: 1)\n"
+        "  --seed <U64>              RNG seed (default: 72201)"
+    );
+}
+
+bool parse_ppo_core_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--init-actor") {
+        cfg.init_actor_ckpt = need();
+    } else if (a == "--from-scratch") {
+        cfg.from_scratch = true;
+        cfg.init_actor_ckpt = "__scratch__";
+        cfg.kl_bc_beta = 0.0F;
+        cfg.actor_anchor_wd = 0.0F;
+    } else if (a == "--init-privq") {
+        cfg.init_privq_ckpt = need();
+    } else if (a == "--out-dir") {
+        cfg.out_dir = need();
+    } else if (a == "--assets-dir") {
+        cfg.assets_dir = need();
+    } else if (a == "--arch") {
+        cfg.arch = need();
+    } else if (a == "--critic-arch") {
+        cfg.critic_arch = need();
+    } else if (a == "--gens") {
+        cfg.gens = std::stoi(need());
+    } else if (a == "--games") {
+        cfg.games = std::stoi(need());
+    } else if (a == "--horizon") {
+        cfg.horizon = std::stoi(need());
+    } else if (a == "--ppo-epochs") {
+        cfg.ppo_epochs = std::stoi(need());
+    } else if (a == "--critic-epochs") {
+        cfg.critic_epochs = std::stoi(need());
+    } else if (a == "--minibatch-steps") {
+        cfg.minibatch_steps = std::stoi(need());
+    } else if (a == "--alpha-q-start") {
+        cfg.alpha_q_start = std::stof(need());
+    } else if (a == "--alpha-q-end") {
+        cfg.alpha_q_end = std::stof(need());
+    } else if (a == "--alpha-q-warmup") {
+        cfg.alpha_q_warmup_gens = std::stoi(need());
+    } else if (a == "--critic-warmup") {
+        cfg.critic_warmup_gens = std::stoi(need());
+    } else if (a == "--critic-warmup-lr") {
+        cfg.critic_warmup_lr = std::stof(need());
+    } else if (a == "--privq-ema-beta") {
+        cfg.privq_ema_beta = std::stof(need());
+    } else if (a == "--gate-alpha-q") {
+        cfg.gate_alpha_q_on_calib = true;
+    } else if (a == "--calib-min-sign") {
+        cfg.calib_min_sign = std::stof(need());
+    } else if (a == "--actor-lr") {
+        cfg.actor_lr = std::stof(need());
+    } else if (a == "--critic-lr") {
+        cfg.critic_lr = std::stof(need());
+    } else if (a == "--lr-warmup-gens") {
+        cfg.lr_warmup_gens = std::stoi(need());
+    } else if (a == "--lr-min-ratio") {
+        cfg.lr_min_ratio = std::stof(need());
+    } else if (a == "--actor-anchor-wd") {
+        cfg.actor_anchor_wd = std::stof(need());
+    } else if (a == "--clip-lo") {
+        cfg.clip_lo = std::stof(need());
+    } else if (a == "--clip-hi") {
+        cfg.clip_hi = std::stof(need());
+    } else if (a == "--kl-ema") {
+        cfg.kl_ema_beta = std::stof(need());
+    } else if (a == "--kl-bc") {
+        cfg.kl_bc_beta = std::stof(need());
+    } else if (a == "--ent-scale") {
+        cfg.ent_scale = std::stof(need());
+    } else if (a == "--ent-scale-end") {
+        cfg.ent_scale_end = std::stof(need());
+    } else if (a == "--rollout-temp") {
+        cfg.rollout_temp = std::stof(need());
+    } else if (a == "--ema-beta") {
+        cfg.ema_beta = std::stof(need());
+    } else if (a == "--ref-reset-every") {
+        cfg.ref_reset_every = std::stoi(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_ppo_frontier_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--uma-lambda") {
+        cfg.uma_lambda = std::stof(need());
+    } else if (a == "--utility-mode") {
+        cfg.utility_mode = v72_utility_mode_from_name(need());
+    } else if (a == "--dist-q-rank4") {
+        cfg.dist_q_rank4 = true;
+    } else if (a == "--no-q-boost") {
+        cfg.use_q_boost = false;
+    } else if (a == "--score-shaping") {
+        cfg.score_shaping_weight = std::stof(need());
+    } else if (a == "--fork-audit-prob") {
+        cfg.fork_audit_prob = std::stof(need());
+    } else if (a == "--fork-horizon") {
+        cfg.fork_horizon = std::stoi(need());
+    } else if (a == "--fork-pair-weight") {
+        cfg.fork_pair_weight = std::stof(need());
+    } else if (a == "--fork-dr-contrast") {
+        cfg.fork_apply_dr_contrast = true;
+    } else if (a == "--bc-transfer-to-ema") {
+        cfg.bc_transfer_to_ema = true;
+    } else if (a == "--bc-transfer-max") {
+        cfg.bc_transfer_max = std::stof(need());
+    } else if (a == "--kl-bc-decay-gens") {
+        cfg.kl_bc_decay_gens = std::stoi(need());
+    } else if (a == "--search-distill-every") {
+        cfg.search_distill_every = std::stoi(need());
+    } else if (a == "--search-distill-frac") {
+        cfg.search_distill_frac = std::stof(need());
+    } else if (a == "--search-distill-weight") {
+        cfg.search_distill_weight = std::stof(need());
+    } else if (a == "--search-distill-tau") {
+        cfg.search_distill_tau = std::stof(need());
+    } else if (a == "--multi-lambda") {
+        cfg.multi_lambda = true;
+    } else if (a == "--league-ckpts") {
+        const std::string& csv = need();
+        std::size_t pos = 0U;
+        while (pos < csv.size()) {
+            const std::size_t comma = csv.find(',', pos);
+            const std::size_t len =
+                (comma == std::string::npos) ? (csv.size() - pos) : (comma - pos);
+            if (len > 0U) {
+                cfg.league_ckpts.push_back(csv.substr(pos, len));
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1U;
+        }
+    } else if (a == "--log-every") {
+        cfg.log_every = std::stoi(need());
+    } else if (a == "--save-every") {
+        cfg.save_every = std::stoi(need());
+    } else if (a == "--gpus") {
+        cfg.gpus = std::stoi(need());
+    } else if (a == "--seed") {
+        cfg.seed = std::stoull(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int cmd_ppo_v72(const std::vector<std::string>& args) {
+    V72RlConfig cfg{};
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "-h" || a == "--help") {
+            print_ppo_v72_usage();
+            return 0;
+        }
+        if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg)) {
+            throw std::invalid_argument("ppo-v72: unknown option " + a);
+        }
+    }
+    const auto s = (cfg.gpus > 1) ? run_v72_stage2a_ppo_ddp(cfg, false) : run_v72_stage2a_ppo(cfg);
+    std::println(
+        "[ppo-v72 DONE] gens={} decs={} max_ep0_kl={:.2e} kl_ema={:.4f} kl_bc={:.4f} ent={:.3f} "
+        "q_mse={:.4f} {:.0f} dec/s",
+        s.gens_done,
+        s.total_decisions,
+        s.max_ep0_init_kl,
+        s.last_kl_ema,
+        s.last_kl_bc,
+        s.last_entropy,
+        s.last_q_mse,
+        s.decisions_per_sec
+    );
+    return 0;
+}
+
+}  // namespace hydra3::v72

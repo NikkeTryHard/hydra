@@ -1,0 +1,463 @@
+#pragma once
+
+#include <cublasLt.h>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "hydra3/v72/event_gru.hpp"
+#include "hydra3/v72/opt_muon_v72.hpp"
+#include "hydra3/v72/v72_config.hpp"
+
+namespace hydra3::v72 {
+
+inline constexpr int kV72MaxDepth = 16;
+inline constexpr int kV72MaxAttnResQueries = 2 * kV72MaxDepth + 1;
+inline constexpr int kV72BeliefRank = 128;
+inline constexpr int kV72LayersPerAttnResBlock = 2;
+
+struct V72TensorSlice {
+    std::string name;
+    std::size_t offset = 0U;  // element offset in master_f32 / weight_bf16 / grad_f32
+    std::size_t numel = 0U;
+    std::vector<std::size_t> shape;
+};
+
+struct V72MuonMatrixSpec {
+    std::size_t offset = 0U;
+    int rows = 0;
+    int cols = 0;
+    int num_slices = 1;
+};
+
+template <typename T>
+struct V72LayerPtrs {
+    T* gamma_pre_attn = nullptr;  // [W]
+    T* w_qgkv = nullptr;  // [4*W, W] (Muon 4-slice: Q, G, K, V)
+    T* gamma_q = nullptr;  // [W]
+    T* gamma_k = nullptr;  // [W]
+    T* b_graph = nullptr;  // [H, 16] (nullable if !enable_graph_bias)
+    T* w_o = nullptr;  // [W, W] (Muon 1-slice)
+    T* gamma_pre_ffn = nullptr;  // [W]
+    T* w_gate_up = nullptr;  // [2*F, W] (Muon 2-slice: Gate, Up)
+    T* w_down = nullptr;  // [W, F] (Muon 1-slice)
+};
+
+template <typename T>
+struct V72ParamPtrs {
+    // Stem
+    T* w_stem = nullptr;  // [W, wire_width]
+    T* pos_emb = nullptr;  // [39, W]
+    T* gamma_stem = nullptr;  // [W]
+
+    // Event-GRU (FP32 master & BF16 mirror; Event-GRU kernels read FP32 params directly)
+    T* eg_emb_table = nullptr;  // [62, D_e]
+    T* eg_dw1_w = nullptr;  // [5, D_e]
+    T* eg_dw1_b = nullptr;  // [D_e]
+    T* eg_dw2_w = nullptr;  // [5, D_e]
+    T* eg_dw2_b = nullptr;  // [D_e]
+    T* eg_gru_wx = nullptr;  // [D_e, 3*D_e]
+    T* eg_gru_wh = nullptr;  // [D_e, 3*D_e]
+    T* eg_gru_bx = nullptr;  // [3*D_e]
+    T* eg_gru_bh = nullptr;  // [3*D_e]
+    T* eg_w_out_proj = nullptr;  // [W, 2*D_e] (projects [B, 39, 2*D_e] -> [B, 39, W])
+
+    // Backbone layers, loop embeddings & AttnRes
+    V72LayerPtrs<T> layers[kV72MaxDepth]{};
+    T* attnres_q[kV72MaxAttnResQueries]{};  // [W] each
+    T* loop_emb[kV72MaxRecLoops]{};  // [W] each (for loop pass p >= 1)
+    T* gamma_final = nullptr;  // [W]
+
+    // Cleaned Edit Scorer (Policy Head for Actor; Deep Action-Value Q-Head for PrivQCritic)
+    T* w_tile_prim = nullptr;  // [W, W] (Muon)
+    T* w_tile_edit = nullptr;  // [W, W] (Muon)
+    T* w_seat = nullptr;  // [W, W] (Muon)
+    T* w_glob = nullptr;  // [W, W] (Muon)
+    T* kind_emb = nullptr;  // [13, W]
+    T* scal_emb = nullptr;  // [14, W]
+    T* null_prim = nullptr;  // [W]
+    T* null_seat = nullptr;  // [W]
+    T* edit_cnt_emb = nullptr;  // [4, W]
+    T* edit_red_emb = nullptr;  // [W]
+    T* b_scorer = nullptr;  // [W]
+    T* w_scorer_mid = nullptr;  // [W, W] (Muon)
+    T* b_scorer_mid = nullptr;  // [W]
+    T* w_scorer_out = nullptr;  // [W]
+    T* b_scorer_out = nullptr;  // [1]
+    T* w_q_rank4 = nullptr;  // [4, W] (PrivQCritic distributional per-action 4-rank head)
+    T* b_q_rank4 = nullptr;  // [4]
+
+    // PMA-4 + 2-block SimBaV2 4-Seat Critic (+ HL-Gauss 21-bin margin head)
+    T* pma_seeds = nullptr;  // [4, W]
+    T* w_critic_in = nullptr;  // [W, 4*W] (Muon)
+    T* b_critic_in = nullptr;  // [W]
+    T* w_sb1 = nullptr;  // [W, W] (Muon, L2-projected)
+    T* alpha_sb1 = nullptr;  // [1]
+    T* w_sb2 = nullptr;  // [W, W] (Muon, L2-projected)
+    T* alpha_sb2 = nullptr;  // [1]
+    T* w_rank4 = nullptr;  // [16, W]
+    T* b_rank4 = nullptr;  // [16]
+    T* w_hlgauss = nullptr;  // [21, W]
+    T* b_hlgauss = nullptr;  // [21]
+
+    // Belief Heads (Actor only: B1_CD1 [4, 37] + B2a wait [3, 34] + B2b danger [3, 34])
+    T* w_b1_seat = nullptr;  // [128, W]
+    T* w_b1_tile = nullptr;  // [128, W]
+    T* w_b1_red5 = nullptr;  // [3*128, W]
+    T* b1_bias = nullptr;  // [4, 37]
+    T* w_b2_wait = nullptr;  // [3, W]
+    T* b_b2_wait = nullptr;  // [3]
+    T* w_b2_danger = nullptr;  // [3, W]
+    T* b_b2_danger = nullptr;  // [3]
+};
+
+struct V72ModelParams {
+    V72ModelConfig cfg{};
+    std::size_t muon_numel = 0U;  // Region A: [0 .. muon_numel)
+    std::size_t adamw_numel = 0U;  // Region B: [muon_numel .. total_numel), padded to multiple of 4
+    std::size_t total_numel = 0U;
+
+    float* master_f32 = nullptr;
+    __nv_bfloat16* weight_bf16 = nullptr;
+    float* grad_f32 = nullptr;
+    float* ema_f32 = nullptr;  // optional, allocated when init_ema=true
+
+    V72ParamPtrs<float> f32{};
+    V72ParamPtrs<__nv_bfloat16> bf16{};
+    V72ParamPtrs<float> grad{};
+    V72ParamPtrs<float> ema{};
+
+    std::vector<V72TensorSlice> slices;
+    std::vector<V72MuonMatrixSpec> muon_specs;
+
+    V72ModelParams() = default;
+    ~V72ModelParams();
+    V72ModelParams(const V72ModelParams&) = delete;
+    V72ModelParams& operator=(const V72ModelParams&) = delete;
+    V72ModelParams(V72ModelParams&&) noexcept;
+    V72ModelParams& operator=(V72ModelParams&&) noexcept;
+
+    void allocate_and_init(
+        const V72ModelConfig& config,
+        std::uint64_t seed = 42ULL,
+        bool init_ema = true
+    );
+    void free_all() noexcept;
+    void zero_grad(cudaStream_t stream) const;
+    void sync_bf16_from_f32(cudaStream_t stream) const;
+    void sync_bf16_from_ema(cudaStream_t stream) const;
+    void update_ema(float beta, cudaStream_t stream) const;
+
+    void save_safetensors(const std::string& path, bool use_ema = false) const;
+    void load_safetensors(const std::string& path, bool load_into_ema = false) const;
+    // Warm-starts a PrivQCritic from a pretrained Actor with identical backbone geometry:
+    // copies all matching trunk/Event-GRU/scorer/critic tensors, copies actor.stem.w[:, 0..95]
+    // with zero-init on privileged cols 96..103, and keeps Q-output weights zero-initialized.
+    void init_privq_from_actor(const V72ModelParams& actor, cudaStream_t stream = nullptr) const;
+};
+
+struct V72OptState {
+    float* muon_m_f32 = nullptr;  // [muon_numel]
+    float* adam_m_f32 = nullptr;  // [adamw_numel]
+    float* adam_v_f32 = nullptr;  // [adamw_numel]
+    float* grad_norm_sq_dev = nullptr;  // [4]
+    std::uint32_t* nonfinite_dev = nullptr;  // [1]
+    float* muon_scratch_f32 = nullptr;
+    std::size_t muon_scratch_floats = 0U;
+
+    std::size_t muon_numel = 0U;
+    std::size_t adamw_numel = 0U;
+
+    V72OptState() = default;
+    ~V72OptState();
+    V72OptState(const V72OptState&) = delete;
+    V72OptState& operator=(const V72OptState&) = delete;
+    V72OptState(V72OptState&&) = delete;
+    V72OptState& operator=(V72OptState&&) = delete;
+
+    void allocate(const V72ModelParams& params);
+    void free_all() noexcept;
+};
+
+struct V72OptConfig {
+    float lr_muon = 1.0e-3F;
+    float lr_adamw = 3.0e-4F;
+    float muon_momentum = 0.95F;
+    float muon_wd = 0.01F;
+    float adam_beta1 = 0.9F;
+    float adam_beta2 = 0.95F;
+    float adam_wd = 0.01F;
+    float max_grad_norm = 1.0F;
+    bool bf16_ns = true;
+    int step_idx = 1;
+};
+
+struct V72ModelWorkspace {
+    V72ModelConfig cfg{};
+    int max_batch = 0;
+    int max_cands = 0;
+    bool inference_only = false;
+    cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    void* cublas_ws = nullptr;
+    std::size_t cublas_ws_bytes = 0U;
+    cudaStream_t active_stream = nullptr;
+    float* eg_ws_buf = nullptr;
+    std::size_t eg_ws_floats = 0U;
+
+    // Saved activations for backward (flat device arena)
+    void* arena = nullptr;
+    std::size_t arena_bytes = 0U;
+
+    // Pointers carved inside arena
+    __nv_bfloat16* x_wire_bf16 = nullptr;  // [B*39, wire_width]
+    __nv_bfloat16* stem_spatial = nullptr;  // [B*39, W]
+    __nv_bfloat16* stem_pre = nullptr;  // [B*39, W]
+    __nv_bfloat16* stem_norm = nullptr;  // [B*39, W]
+    float* stem_rstd = nullptr;  // [B*39]
+    float* eg_tokens_2d_f32 = nullptr;  // [B*39, 2*D_e]
+    __nv_bfloat16* eg_tokens_2d_bf16 = nullptr;  // [B*39, 2*D_e]
+    __nv_bfloat16* eg_proj_bf16 = nullptr;  // [B*39, W]
+    float* eg_cache_x0 = nullptr;  // [T_max, B, D_e]
+    float* eg_cache_c1 = nullptr;  // [T_max, B, D_e]
+    float* eg_cache_c2 = nullptr;  // [T_max, B, D_e]
+    float* eg_cache_h = nullptr;  // [T_max, B, D_e]
+    float* eg_cache_gates = nullptr;  // [T_max, B, 3*D_e]
+
+    // Residual / BlockAttnRes snapshots: [2*D + 1] buffers of [B*39, W] BF16
+    // slot 0 = stem_norm, slot 2*l+1 = after attn l, slot 2*l+2 = after ffn l
+    __nv_bfloat16* res_hist[2 * kV72MaxDepth + 1]{};
+    __nv_bfloat16* ar_out[2 * kV72MaxDepth + 1]{};  // [B*39, W]
+    float* ar_alpha[2 * kV72MaxDepth + 1]{};  // [B*39, 8]
+    float* ar_rstd[2 * kV72MaxDepth + 1]{};  // [B*39, 8]
+
+    // Per-layer saved intermediates
+    __nv_bfloat16* ln_attn_out[kV72MaxDepth]{};  // [B*39, W]
+    float* ln_attn_rstd[kV72MaxDepth]{};  // [B*39]
+    __nv_bfloat16* qgkv[kV72MaxDepth]{};  // [B*39, 4*W]
+    __nv_bfloat16* q_norm[kV72MaxDepth]{};  // [B*39, W]
+    __nv_bfloat16* k_norm[kV72MaxDepth]{};  // [B*39, W]
+    float* rstd_q[kV72MaxDepth]{};  // [B*39, H]
+    float* rstd_k[kV72MaxDepth]{};  // [B*39, H]
+    __nv_bfloat16* attn_raw[kV72MaxDepth]{};  // [B*39, W]
+    __nv_bfloat16* attn_gated[kV72MaxDepth]{};  // [B*39, W]
+    float* attn_lse[kV72MaxDepth]{};  // [B*39, H]
+    __nv_bfloat16* b_shared[kV72MaxDepth]{};  // [B*H*39*39]
+
+    __nv_bfloat16* ln_ffn_out[kV72MaxDepth]{};  // [B*39, W]
+    float* ln_ffn_rstd[kV72MaxDepth]{};  // [B*39]
+    __nv_bfloat16* ffn_gu[kV72MaxDepth]{};  // [B*39, 2*F]
+    __nv_bfloat16* ffn_act[kV72MaxDepth]{};  // [B*39, F]
+
+    // Final norm & head activations
+    __nv_bfloat16* encoded = nullptr;  // [B*39, W]
+    float* final_rstd = nullptr;  // [B*39]
+    __nv_bfloat16* tiles = nullptr;  // [B*34, W]
+    __nv_bfloat16* seats = nullptr;  // [B*4, W]
+    __nv_bfloat16* glob = nullptr;  // [B, W]
+
+    // Edit scorer activations
+    __nv_bfloat16* tile_prim = nullptr;  // [B*34, W]
+    __nv_bfloat16* tile_edit = nullptr;  // [B*34, W]
+    __nv_bfloat16* seat_proj = nullptr;  // [B*4, W]
+    __nv_bfloat16* glob_proj = nullptr;  // [B, W]
+    __nv_bfloat16* sc_hpre = nullptr;  // [max_cands, W]
+    __nv_bfloat16* sc_hact = nullptr;  // [max_cands, W]
+    __nv_bfloat16* sc_mid_pre = nullptr;  // [max_cands, W]
+    __nv_bfloat16* sc_mid_act = nullptr;  // [max_cands, W]
+    float* logits_raw = nullptr;  // [max_cands]
+    float* logits_out = nullptr;  // [max_cands]
+    float* q_rank4_logits = nullptr;  // [max_cands, 4] (distributional PrivQCritic)
+
+    // Critic activations
+    __nv_bfloat16* pma_pooled = nullptr;  // [B*4, W]
+    float* pma_attn_w = nullptr;  // [B*4*39]
+    __nv_bfloat16* cr_h0 = nullptr;  // [B, W]
+    __nv_bfloat16* cr_sb1_res = nullptr;  // [B, W]
+    __nv_bfloat16* cr_h1 = nullptr;  // [B, W]
+    float* cr_sb1_rstd = nullptr;  // [B]
+    __nv_bfloat16* cr_sb2_res = nullptr;  // [B, W]
+    __nv_bfloat16* cr_h2 = nullptr;  // [B, W]
+    float* cr_sb2_rstd = nullptr;  // [B]
+    float* rank4_logits = nullptr;  // [B*16]
+    float* hlgauss_logits = nullptr;  // [B*21]
+
+    // Belief activations (Actor)
+    float* b1_seat_p = nullptr;  // [B*4*128]
+    float* b1_tile_p = nullptr;  // [B*37*128]
+    float* b1_logits = nullptr;  // [B*4*37]
+    float* b1_probs = nullptr;  // [B*4*37]
+    float* b2_wait_logits = nullptr;  // [B*3*34]
+    float* b2_danger_logits = nullptr;  // [B*3*34]
+
+    // Backward scratch buffers (reused layer-by-layer; d_res_hist_base is contiguous)
+    __nv_bfloat16* d_res_hist_base = nullptr;
+    __nv_bfloat16* d_res_hist[2 * kV72MaxDepth + 1]{};  // [B*39, W] BF16
+    float* d_encoded_f32 = nullptr;  // [B*39, W]
+    __nv_bfloat16* d_tmp_w0 = nullptr;  // [B*39, W]
+    __nv_bfloat16* d_tmp_w1 = nullptr;  // [B*39, W]
+    __nv_bfloat16* d_tmp_4w = nullptr;  // [B*39, 4*W]
+    __nv_bfloat16* d_tmp_2f = nullptr;  // [B*39, 2*F]
+    __nv_bfloat16* d_tmp_f = nullptr;  // [B*39, F]
+    float* d_b_shared_f32 = nullptr;  // [B*H*39*39]
+
+    // Backward scratch for heads
+    float* d_logits_f32 = nullptr;  // [max_cands]
+    float* d_logits_raw_f32 = nullptr;  // [max_cands]
+    float* d_q_rank4_f32 = nullptr;  // [max_cands, 4]
+    __nv_bfloat16* d_sc_mid_act = nullptr;  // [max_cands, W]
+    __nv_bfloat16* d_sc_mid_pre = nullptr;  // [max_cands, W]
+    __nv_bfloat16* d_sc_hact = nullptr;  // [max_cands, W]
+    float* d_tile_prim_f32 = nullptr;  // [B*34, W]
+    float* d_tile_edit_f32 = nullptr;  // [B*34, W]
+    float* d_seat_proj_f32 = nullptr;  // [B*4, W]
+    float* d_glob_proj_f32 = nullptr;  // [B, W]
+    __nv_bfloat16* d_tile_prim_bf16 = nullptr;  // [B*34, W]
+    __nv_bfloat16* d_tile_edit_bf16 = nullptr;  // [B*34, W]
+    __nv_bfloat16* d_seat_proj_bf16 = nullptr;  // [B*4, W]
+    __nv_bfloat16* d_glob_proj_bf16 = nullptr;  // [B, W]
+    __nv_bfloat16* d_tiles_bf16 = nullptr;  // [B*34, W]
+    __nv_bfloat16* d_seats_bf16 = nullptr;  // [B*4, W]
+    __nv_bfloat16* d_glob_bf16 = nullptr;  // [B, W]
+
+    float* d_rank4_f32 = nullptr;  // [B*16]
+    float* d_hlgauss_f32 = nullptr;  // [B*21]
+    __nv_bfloat16* d_cr_h2 = nullptr;  // [B, W]
+    __nv_bfloat16* d_cr_h1 = nullptr;  // [B, W]
+    __nv_bfloat16* d_cr_sb_res = nullptr;  // [B, W]
+    __nv_bfloat16* d_cr_h0 = nullptr;  // [B, W]
+    __nv_bfloat16* d_pma_pooled = nullptr;  // [B*4, W]
+
+    float* d_b1_logits_f32 = nullptr;  // [B*4*37]
+    float* d_b1_seat_p_f32 = nullptr;  // [B*4*128]
+    float* d_b1_tile_p_f32 = nullptr;  // [B*37*128]
+    float* d_b2_wait_f32 = nullptr;  // [B*3*34]
+    float* d_b2_danger_f32 = nullptr;  // [B*3*34]
+    float* d_eg_tokens_2d_f32 = nullptr;  // [B*39, 2*D_e]
+
+    V72ModelWorkspace() = default;
+    ~V72ModelWorkspace();
+    V72ModelWorkspace(const V72ModelWorkspace&) = delete;
+    V72ModelWorkspace& operator=(const V72ModelWorkspace&) = delete;
+    V72ModelWorkspace(V72ModelWorkspace&&) = delete;
+    V72ModelWorkspace& operator=(V72ModelWorkspace&&) = delete;
+
+    void allocate(const V72ModelConfig& config, int max_b, int max_c, bool infer_only = false);
+    void free_all() noexcept;
+};
+
+struct V72ForwardInput {
+    int batch = 0;
+    int total_cands = 0;
+    const __nv_bfloat16* tokens_bf16 = nullptr;  // [B, 39, wire_width]
+    const std::int8_t* desc_i8 = nullptr;  // [total_cands, 16]
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* legal_count = nullptr;  // [B]
+    // Optional Event-GRU stream (when cfg.enable_event_gru && events != nullptr)
+    const std::uint32_t* events_u32 =
+        nullptr;  // [B, event_stride] (default stride = event_seq_len)
+    const std::int32_t* event_lens = nullptr;  // [B]
+    int event_seq_len = 0;
+    int event_stride =
+        0;  // 0 => event_seq_len; set kV72MaxEvents (72) for MahCu packet_v72 buffers
+    // Optional CD1 conservation row/col sums (Actor only)
+    const float* cd1_row_sums_4 = nullptr;  // [B, 4]
+    const float* cd1_col_sums_37 = nullptr;  // [B, 37]
+    // Inference-only head-skip flags (default false: zero effect on training/existing callers)
+    bool skip_value_head = false;
+    bool skip_belief_heads = false;
+    // Payoff vector for distributional PrivQCritic repricing (P(rank | w, a) . q_payoff.u)
+    V72PayoffVec q_payoff = v72_payoff_vec(V72UtilityMode::TenhouUma, 8.5F);
+};
+
+struct V72ForwardOutput {
+    const __nv_bfloat16* encoded_bf16 = nullptr;  // [B, 39, W] detached post-final-RMSNorm
+    const float* action_logits = nullptr;  // [total_cands] (softcapped policy or linear/repriced Q)
+    const float* q_rank4_logits = nullptr;  // [total_cands, 4] (when enable_dist_q_rank4)
+    const float* rank4_logits = nullptr;  // [B, 4, 4]
+    const float* hlgauss_logits = nullptr;  // [B, 21]
+    const float* b1_probs = nullptr;  // [B, 4, 37] (Actor only, if cd1 sums given)
+    const float* b1_logits = nullptr;  // [B, 4, 37]
+    const float* b2_wait_logits = nullptr;  // [B, 3, 34]
+    const float* b2_danger_logits = nullptr;  // [B, 3, 34]
+};
+
+struct V72LossTargets {
+    // Policy distillation (soft-KL from frozen v7.1.1 teacher logits)
+    const float* teacher_logits = nullptr;  // [total_cands]
+    float distill_temp = 1.5F;
+    float distill_weight = 1.0F;
+    // Or external precomputed policy dL/dlogits (Stage-2A All-Actions QPriv + DAPO + Dual-Anchor KL)
+    const float* external_d_logits_f32 = nullptr;  // [total_cands]
+    // Or privileged Q-critic candidate regression target
+    const float* q_targets = nullptr;  // [total_cands]
+    const float* q_mask = nullptr;  // [total_cands] (nullable)
+    float q_weight = 0.0F;
+    // Optional distributional per-action 4-rank soft-CE target (when enable_dist_q_rank4)
+    const float* q_rank4_soft_targets = nullptr;  // [total_cands, 4]
+    const float* q_rank4_mask = nullptr;  // [total_cands] (nullable; falls back to q_mask)
+    float q_rank4_weight = 0.0F;
+    // Optional external dL/dQ_u gradient (e.g., counterfactual pair-contrast loss on forked branches)
+    const float* q_pair_grad_in = nullptr;  // [total_cands]
+    // 4-seat simultaneous rank targets: hard (0..3, 255=ignore) OR soft [B, 4, 4] probs
+    const std::uint8_t* rank4_targets = nullptr;  // [B, 4]
+    const float* rank4_soft_targets = nullptr;  // optional [B, 4, 4] (takes precedence if non-null)
+    float rank4_weight = 0.5F;
+    // HL-Gauss 21-bin kyoku point delta target (symmetric [-24000, +24000] pts)
+    const float* hlgauss_targets = nullptr;  // [B]
+    const float* hlgauss_mask = nullptr;  // optional [B] (1.0=supervise, 0.0=ignore)
+    float hlgauss_weight = 0.25F;
+    // Belief B1_CD1 true hidden-tile counts [B, 4, 37] + row/col sums
+    const float* b1_target_counts = nullptr;  // [B, 4, 37]
+    float b1_weight = 0.2F;
+    // Belief B2a wait & B2b danger binary targets [B, 3, 34]
+    const float* b2_wait_targets = nullptr;
+    float b2_wait_weight = 0.1F;
+    const float* b2_danger_targets = nullptr;
+    float b2_danger_weight = 0.1F;
+};
+
+struct V72StepMetrics {
+    float distill_kl_loss = 0.0F;
+    float q_mse_loss = 0.0F;
+    float rank4_ce_loss = 0.0F;
+    float hlgauss_loss = 0.0F;
+    float b1_kl_loss = 0.0F;
+    float b2_wait_loss = 0.0F;
+    float b2_danger_loss = 0.0F;
+    float grad_norm = 0.0F;
+    bool nonfinite_skipped = false;
+};
+
+void v72_model_forward(
+    const V72ModelParams& params,
+    V72ModelWorkspace& ws,
+    const V72ForwardInput& in,
+    V72ForwardOutput& out,
+    bool train_mode,
+    cudaStream_t stream
+);
+
+void v72_model_backward_and_loss(
+    V72ModelParams& params,
+    V72ModelWorkspace& ws,
+    const V72ForwardInput& in,
+    const V72LossTargets& tgt,
+    float* d_loss_slots7,  // [7] device FP32 accumulators (caller zeroes)
+    cudaStream_t stream
+);
+
+void v72_model_optimizer_step(
+    V72ModelParams& params,
+    V72OptState& opt,
+    V72ModelWorkspace& ws,
+    const V72OptConfig& ocfg,
+    cudaStream_t stream
+);
+
+}  // namespace hydra3::v72

@@ -91,6 +91,20 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         exact=frozenset({"hydra3_cpp/include/hydra3/v71/arch/g4_opt.cuh"}),
         inc_pat=re.compile(r"arch/h100|h100"),
     ),
+    IsolationRule(
+        name="v72/common",
+        prefixes=("hydra3_cpp/cuda/v72/common/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"v72/arch/|sm120_opt"),
+        code_pat=re.compile(r"\b(?:sm120|v72_use_sm120_opt)\b", re.ASCII),
+    ),
+    IsolationRule(
+        name="v72/arch/sm120",
+        prefixes=("hydra3_cpp/cuda/v72/arch/sm120/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"v71/arch/|h100|g4_opt"),
+        code_pat=re.compile(r"\b(?:HopperH100|is_h100|BlackwellG4)\b", re.ASCII),
+    ),
 )
 GLOBAL_RE, LAUNCH_RE = re.compile(r"__global__"), re.compile(r"launch_[A-Za-z0-9_]+")
 IDENT_RE, WS_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII), re.compile(r"\s*")
