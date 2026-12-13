@@ -195,10 +195,19 @@ add_test(NAME hydra3_gtest_v71_phase6_rtx5070
 )
 set_tests_properties(hydra3_gtest_v71_phase6_rtx5070 PROPERTIES LABELS "gpu;unit;v71" RESOURCE_GROUPS "gpu:1" COST 16)
 
+add_library(hydra3_v72_gtest_main STATIC
+    tests/v72_gtest_main.cpp
+)
+target_link_libraries(hydra3_v72_gtest_main PUBLIC hydra3_v72_kernels GTest::gtest)
+target_compile_features(hydra3_v72_gtest_main PUBLIC cxx_std_20)
+target_compile_options(hydra3_v72_gtest_main PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+)
+
 add_executable(hydra3_gtest_v72_phase0
     tests/gtest_v72_phase0.cu
 )
-target_link_libraries(hydra3_gtest_v72_phase0 PRIVATE hydra3_v72_kernels mahcu_cuda GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_phase0 PRIVATE hydra3_v72_kernels mahcu_cuda hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_phase0 PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -215,7 +224,7 @@ set_tests_properties(hydra3_gtest_v72_phase0 PROPERTIES LABELS "gpu;unit;v72" RE
 add_executable(hydra3_gtest_v72_wire_gpu
     tests/gtest_v72_wire_gpu.cu
 )
-target_link_libraries(hydra3_gtest_v72_wire_gpu PRIVATE hydra3_v72_kernels mahcu_cuda GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_wire_gpu PRIVATE hydra3_v72_kernels mahcu_cuda hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_wire_gpu PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -232,7 +241,7 @@ set_tests_properties(hydra3_gtest_v72_wire_gpu PROPERTIES LABELS "gpu;unit;v72" 
 add_executable(hydra3_gtest_v72_blocks
     tests/gtest_v72_blocks.cu
 )
-target_link_libraries(hydra3_gtest_v72_blocks PRIVATE hydra3_v72_kernels GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_blocks PRIVATE hydra3_v72_kernels hydra3_v72_gtest_main)
 set_target_properties(hydra3_gtest_v72_blocks PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v72_blocks PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -246,7 +255,7 @@ set_tests_properties(hydra3_gtest_v72_blocks PROPERTIES LABELS "gpu;unit;v72" RE
 add_executable(hydra3_gtest_v72_heads
     tests/gtest_v72_heads.cu
 )
-target_link_libraries(hydra3_gtest_v72_heads PRIVATE hydra3_v72_kernels GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_heads PRIVATE hydra3_v72_kernels hydra3_v72_gtest_main)
 set_target_properties(hydra3_gtest_v72_heads PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v72_heads PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -260,7 +269,7 @@ set_tests_properties(hydra3_gtest_v72_heads PROPERTIES LABELS "gpu;unit;v72" RES
 add_executable(hydra3_gtest_v72_model
     tests/gtest_v72_model.cu
 )
-target_link_libraries(hydra3_gtest_v72_model PRIVATE hydra3_v72_kernels GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_model PRIVATE hydra3_v72_kernels hydra3_v72_gtest_main)
 set_target_properties(hydra3_gtest_v72_model PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v72_model PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -274,7 +283,7 @@ set_tests_properties(hydra3_gtest_v72_model PROPERTIES LABELS "gpu;unit;v72" RES
 add_executable(hydra3_gtest_v72_distill
     tests/gtest_v72_distill.cu
 )
-target_link_libraries(hydra3_gtest_v72_distill PRIVATE hydra3_v72_distill GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_distill PRIVATE hydra3_v72_distill hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_distill PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -291,7 +300,7 @@ set_tests_properties(hydra3_gtest_v72_distill PROPERTIES LABELS "gpu;unit;v72" R
 add_executable(hydra3_gtest_v72_rl
     tests/gtest_v72_rl.cu
 )
-target_link_libraries(hydra3_gtest_v72_rl PRIVATE hydra3_v72_kernels mahcu_cuda GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_rl PRIVATE hydra3_v72_kernels mahcu_cuda hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_rl PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -309,7 +318,7 @@ add_executable(hydra3_gtest_v72_eval
     tests/gtest_v72_eval.cu
     src/cli_mjai_v72.cpp
 )
-target_link_libraries(hydra3_gtest_v72_eval PRIVATE hydra3_v72_distill hydra3_v71_rl_host GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_eval PRIVATE hydra3_v72_distill hydra3_v71_rl_host hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_eval PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -330,7 +339,7 @@ set_tests_properties(hydra3_gtest_v72_eval PROPERTIES LABELS "gpu;unit;v72" RESO
 add_executable(hydra3_gtest_v72_ddp
     tests/gtest_v72_ddp.cu
 )
-target_link_libraries(hydra3_gtest_v72_ddp PRIVATE hydra3_v72_distill GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_ddp PRIVATE hydra3_v72_distill hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_ddp PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -347,7 +356,7 @@ set_tests_properties(hydra3_gtest_v72_ddp PROPERTIES LABELS "gpu;unit;v72" RESOU
 add_executable(hydra3_gtest_v72_bnet
     tests/gtest_v72_bnet.cu
 )
-target_link_libraries(hydra3_gtest_v72_bnet PRIVATE hydra3_v72_kernels GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_bnet PRIVATE hydra3_v72_kernels hydra3_v72_gtest_main)
 set_target_properties(hydra3_gtest_v72_bnet PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_gtest_v72_bnet PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
@@ -361,7 +370,7 @@ set_tests_properties(hydra3_gtest_v72_bnet PROPERTIES LABELS "gpu;unit;v72" RESO
 add_executable(hydra3_gtest_v72_search
     tests/gtest_v72_search.cu
 )
-target_link_libraries(hydra3_gtest_v72_search PRIVATE hydra3_v72_kernels mahcu_cuda GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_search PRIVATE hydra3_v72_kernels mahcu_cuda hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_search PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -378,7 +387,7 @@ set_tests_properties(hydra3_gtest_v72_search PROPERTIES LABELS "gpu;unit;v72" RE
 add_executable(hydra3_gtest_v72_search_r34
     tests/gtest_v72_search_r34.cu
 )
-target_link_libraries(hydra3_gtest_v72_search_r34 PRIVATE hydra3_v72_distill GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_search_r34 PRIVATE hydra3_v72_distill hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_search_r34 PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )
@@ -395,7 +404,7 @@ set_tests_properties(hydra3_gtest_v72_search_r34 PROPERTIES LABELS "gpu;unit;v72
 add_executable(hydra3_gtest_v72_slice9
     tests/gtest_v72_slice9.cu
 )
-target_link_libraries(hydra3_gtest_v72_slice9 PRIVATE hydra3_v72_distill GTest::gtest_main)
+target_link_libraries(hydra3_gtest_v72_slice9 PRIVATE hydra3_v72_distill hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_slice9 PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )

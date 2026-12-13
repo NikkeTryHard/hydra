@@ -17,6 +17,7 @@
 
 #include "hydra3/v71/mjai_rung1_bridge.hpp"
 #include "hydra3/v72/v72_bnet.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 #include "mahcu/action.hpp"
@@ -35,6 +36,7 @@ constexpr std::uint32_t kUnsetSlot = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint64_t kMaxSlot = static_cast<std::uint64_t>(kUnsetSlot) - 1ULL;
 
 struct ServeV72Options {
+    std::string gpu_target;
     std::string cand_ckpt;
     std::string privq_ckpt;
     std::string bnet_ckpt;
@@ -62,7 +64,9 @@ struct ServeV72Options {
 
 void print_serve_v72_usage() {
     std::puts(
-        "Usage: hydra3 mjai-serve-v72 --cand <v72.safetensors> [options]\n"
+        "Usage: hydra3 mjai-serve-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> "
+        "--cand <v72.safetensors> [options]\n"
+        "  --gpu <target>            REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset (default: 54m)\n"
         "  --privq <ckpt>            Optional v7.2-PrivQCritic ckpt (Rung 1..5)\n"
         "  --privq-arch <auto|14m|...> Optional PrivQCritic preset (default: auto)\n"
@@ -102,7 +106,9 @@ ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
             opt.cand_ckpt = "__help__";
             return opt;
         }
-        if (a == "--cand" || a == "--model") {
+        if (a == "--gpu") {
+            opt.gpu_target = need();
+        } else if (a == "--cand" || a == "--model") {
             opt.cand_ckpt = need();
         } else if (a == "--privq") {
             opt.privq_ckpt = need();
@@ -859,6 +865,7 @@ int run_mjai_serve_v72_io(
     if (opt.cand_ckpt == "__help__") {
         return 0;
     }
+    v72_select_gpu_target_by_name(opt.gpu_target);
 #ifndef HYDRA3_HAS_BC_RUST
     (void)in;
     (void)out;

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_ddp.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_rl.hpp"
 
 namespace hydra3::v72 {
@@ -14,7 +15,9 @@ namespace {
 
 void print_ppo_v72_usage() {
     std::puts(
-        "Usage: hydra3 ppo-v72 [--init-actor <v72.safetensors> | --from-scratch] [options]\n"
+        "Usage: hydra3 ppo-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> "
+        "[--init-actor <v72.safetensors> | --from-scratch] [options]\n"
+        "  --gpu <target>            REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --from-scratch            Pure Zero-RL from random weights (zero BC/distill, skips "
         "actor_bc)\n"
         "  --init-privq <ckpt>       Optional initial v7.2-PrivQCritic checkpoint\n"
@@ -246,16 +249,25 @@ bool parse_ppo_frontier_opt(
 
 int cmd_ppo_v72(const std::vector<std::string>& args) {
     V72RlConfig cfg{};
+    std::string gpu_target;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "-h" || a == "--help") {
             print_ppo_v72_usage();
             return 0;
         }
+        if (a == "--gpu") {
+            if (i + 1U >= args.size()) {
+                throw std::invalid_argument("ppo-v72: missing value for --gpu");
+            }
+            gpu_target = args[++i];
+            continue;
+        }
         if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg)) {
             throw std::invalid_argument("ppo-v72: unknown option " + a);
         }
     }
+    v72_select_gpu_target_by_name(gpu_target);
     const auto s = (cfg.gpus > 1) ? run_v72_stage2a_ppo_ddp(cfg, false) : run_v72_stage2a_ppo(cfg);
     std::println(
         "[ppo-v72 DONE] gens={} decs={} max_ep0_kl={:.2e} kl_ema={:.4f} kl_bc={:.4f} ent={:.3f} "

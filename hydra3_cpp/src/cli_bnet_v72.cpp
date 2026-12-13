@@ -7,13 +7,16 @@
 #include <vector>
 
 #include "hydra3/v72/v72_bnet_trainer.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 
 namespace hydra3::v72 {
 namespace {
 
 void print_bnet_v72_usage() {
     std::puts(
-        "Usage: hydra3 bnet-v72 --actor <v72.safetensors|__synthetic__> [options]\n"
+        "Usage: hydra3 bnet-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> "
+        "--actor <v72.safetensors|__synthetic__> [options]\n"
+        "  --gpu <target>              REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --resume <bnet.safetensors> Resume B-Net checkpoint\n"
         "  --assets-dir <dir>          MahCu lookup tables dir (default: mahcu/assets)\n"
         "  --out-dir <dir>             Output checkpoint & metrics dir\n"
@@ -37,6 +40,7 @@ void print_bnet_v72_usage() {
 
 int cmd_bnet_v72(const std::vector<std::string>& args) {
     V72BNetTrainConfig cfg{};
+    std::string gpu_target;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&] -> const std::string& {
@@ -49,7 +53,9 @@ int cmd_bnet_v72(const std::vector<std::string>& args) {
             print_bnet_v72_usage();
             return 0;
         }
-        if (a == "--actor") {
+        if (a == "--gpu") {
+            gpu_target = need();
+        } else if (a == "--actor") {
             cfg.actor_ckpt = need();
         } else if (a == "--resume") {
             cfg.resume_bnet = need();
@@ -87,6 +93,7 @@ int cmd_bnet_v72(const std::vector<std::string>& args) {
             throw std::invalid_argument("bnet-v72: unknown option " + a);
         }
     }
+    v72_select_gpu_target_by_name(gpu_target);
     const auto s = run_v72_bnet_train(cfg);
     std::println(
         "[bnet-v72 DONE] steps={} states={} nll={:.4f}->{:.4f} {:.0f} st/s",

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_eval.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 
 namespace {
@@ -76,13 +77,31 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
     }
 
 #ifdef HYDRA3_HAS_BC_RUST
-    // 2. mjai-serve-v72 MUST also fail fast on missing search checkpoints!
+    const std::string gpu_name =
+        hydra3::v72::v72_gpu_target_name(hydra3::v72::v72_require_gpu_target());
+    // 2. mjai-serve-v72 MUST fail fast on missing --gpu and missing search checkpoints!
     {
         std::istringstream empty_in("{\"op\":\"quit\"}\n");
         std::ostringstream out;
         EXPECT_THROW(
             (void)hydra3::v72::run_mjai_serve_v72_io(
                 {"mjai-serve-v72",
+                 "--cand",
+                 "__synthetic__",
+                 "--arch",
+                 "fast12m",
+                 "--assets",
+                 HYDRA3_TEST_ASSETS_DIR},
+                empty_in,
+                out
+            ),
+            std::invalid_argument
+        );
+        EXPECT_THROW(
+            (void)hydra3::v72::run_mjai_serve_v72_io(
+                {"mjai-serve-v72",
+                 "--gpu",
+                 gpu_name,
                  "--cand",
                  "__synthetic__",
                  "--arch",
@@ -99,6 +118,8 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
         EXPECT_THROW(
             (void)hydra3::v72::run_mjai_serve_v72_io(
                 {"mjai-serve-v72",
+                 "--gpu",
+                 gpu_name,
                  "--cand",
                  "__synthetic__",
                  "--arch",
@@ -117,6 +138,8 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
         EXPECT_THROW(
             (void)hydra3::v72::run_mjai_serve_v72_io(
                 {"mjai-serve-v72",
+                 "--gpu",
+                 gpu_name,
                  "--cand",
                  "__synthetic__",
                  "--arch",
@@ -171,6 +194,8 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
         std::ostringstream out;
         const int rc = hydra3::v72::run_mjai_serve_v72_io(
             {"mjai-serve-v72",
+             "--gpu",
+             gpu_name,
              "--cand",
              "__synthetic__",
              "--arch",
@@ -239,6 +264,8 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
         std::ostringstream out;
         const int rc = hydra3::v72::run_mjai_serve_v72_io(
             {"mjai-serve-v72",
+             "--gpu",
+             gpu_name,
              "--cand",
              "__synthetic__",
              "--arch",

@@ -38,6 +38,12 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     p = argparse.ArgumentParser(
         description="100% GPU native MahCu + baked-in AIVAT bidirectional benchmark launcher."
     )
+    p.add_argument(
+        "--gpu",
+        required=True,
+        choices=("rtx5070", "rtxpro6000", "gh200", "h100"),
+        help="REQUIRED exact GPU target matching the active CUDA device",
+    )
     p.add_argument("--cand-type", default="v71", choices=("v71", "v72", "mortal0308", "epsilon760"))
     p.add_argument("--cand", default=None, help="Candidate checkpoint (auto-resolved when known)")
     p.add_argument("--cand-arch", default="14m", help="v7.2 candidate arch preset")
@@ -94,6 +100,8 @@ def main() -> int:
     cmd = [
         str(binary),
         "eval-v72",
+        "--gpu",
+        args.gpu,
         "--cand-type",
         args.cand_type,
         "--cand",

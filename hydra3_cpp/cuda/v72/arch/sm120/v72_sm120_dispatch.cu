@@ -1,40 +1,19 @@
-#include <cuda_runtime.h>
-
-#include <atomic>
-#include <cstdlib>
-
 #include "hydra3/v72/arch/sm120_opt.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 
 namespace hydra3::v72::sm120 {
 
-bool v72_use_sm120_opt() noexcept {
-    static const bool env_disabled = []() noexcept -> bool {
-        const char* env = std::getenv("HYDRA3_V72_DISABLE_SM120");
-        return (env != nullptr && env[0] == '1');
-    }();
-    if (env_disabled) {
-        return false;
-    }
+bool v72_use_sm120_opt() {
+    return v72_require_gpu_target() == V72GpuTarget::Rtx5070;
+}
 
-    static std::atomic<int> dev_cache[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void)cudaGetLastError();
-        return false;
+int v72_sm120_backbone_chunk_batch(int batch, int swiglu_ff) noexcept {
+    if (batch <= 0) {
+        return batch;
     }
-    const int cached = dev_cache[dev].load(std::memory_order_relaxed);
-    if (cached != 0) {
-        return cached > 0;
-    }
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        dev_cache[dev].store(-1, std::memory_order_relaxed);
-        return false;
-    }
-    const bool ok = (major == 12);
-    dev_cache[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
-    return ok;
+    // Keep ffn_gu ([B*39, 2*F] BF16) + ffn_act ([B*39, F] BF16) <= ~31 MB inside RTX 5070 48 MB L2.
+    const int target = (swiglu_ff >= 1024) ? 128 : batch;
+    return (batch > target) ? target : batch;
 }
 
 }  // namespace hydra3::v72::sm120

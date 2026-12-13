@@ -11,6 +11,7 @@
 #include "hydra3/v72/all_actions_qpriv.hpp"
 #include "hydra3/v72/event_gru.hpp"
 #include "hydra3/v72/v72_config.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu/token_wire_v72.hpp"
@@ -98,6 +99,21 @@ TEST(V72Phase0, ConfigParamBudgetsAndWireContracts) {
     EXPECT_EQ(q54.width, 640);
     EXPECT_EQ(sizeof(mahcu::PublicEventV72), 4U);
     EXPECT_EQ(mahcu::kWireVersionV72, 5);
+}
+
+TEST(V72Phase0, ExplicitGpuTargetRequiredAndVerified) {
+    const auto exact = hydra3::v72::v72_detect_exact_gpu_target();
+    EXPECT_NE(exact, hydra3::v72::V72GpuTarget::Unset);
+    hydra3::v72::v72_reset_gpu_target_for_tests();
+    EXPECT_THROW((void)hydra3::v72::v72_require_gpu_target(), std::runtime_error);
+    EXPECT_THROW(hydra3::v72::v72_select_gpu_target_by_name(""), std::invalid_argument);
+    EXPECT_THROW(hydra3::v72::v72_select_gpu_target_by_name("unknown_gpu"), std::invalid_argument);
+    const auto wrong = (exact == hydra3::v72::V72GpuTarget::Gh200)
+        ? hydra3::v72::V72GpuTarget::Rtx5070
+        : hydra3::v72::V72GpuTarget::Gh200;
+    EXPECT_THROW(hydra3::v72::v72_select_gpu_target(wrong), std::runtime_error);
+    EXPECT_NO_THROW(hydra3::v72::v72_select_gpu_target(exact));
+    EXPECT_EQ(hydra3::v72::v72_require_gpu_target(), exact);
 }
 
 TEST(V72Phase0, WireV72LosslessExtendsV71AndRyuuiisouGuard) {

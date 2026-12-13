@@ -16,10 +16,14 @@
 
 namespace hydra3::v72::sm120 {
 
-// Strictly isolated runtime dispatch gate for Blackwell consumer GPUs (sm_120 / RTX 50-series).
-// Returns false on Hopper (GH200 / H100 sm_90a), Ampere (sm_80), and whenever
-// HYDRA3_V72_DISABLE_SM120=1 is set in the environment (for A/B parity & benchmark checks).
-[[nodiscard]] bool v72_use_sm120_opt() noexcept;
+// Strictly isolated runtime dispatch gate for RTX 5070 (GB205 sm_120).
+// Requires an explicit V72GpuTarget to be selected first (throws if Unset).
+[[nodiscard]] bool v72_use_sm120_opt();
+
+// L2-resident backbone micro-chunk batch size for RTX 5070 (48 MB L2 cache).
+// Splits Transformer backbone fwd/bwd into contiguous chunks when batch exceeds the L2 sweet spot
+// while keeping Event-GRU and heads at full batch for zero latency penalty.
+[[nodiscard]] int v72_sm120_backbone_chunk_batch(int batch, int swiglu_ff) noexcept;
 
 // Descriptor-cached, top-16 runtime-autotuned cuBLASLt BF16 GEMM (sm_120 isolated).
 // Supports optional C != D fused residual add epilogue (res_c != nullptr with beta = 1.0F).

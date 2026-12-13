@@ -7,13 +7,16 @@
 #include <vector>
 
 #include "hydra3/v72/v72_eval.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 
 namespace hydra3::v72 {
 namespace {
 
 void print_eval_v72_usage() {
     std::puts(
-        "Usage: hydra3 eval-v72 --cand <ckpt> --opp <ckpt> [options]\n"
+        "Usage: hydra3 eval-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> --cand <ckpt> --opp <ckpt> "
+        "[options]\n"
+        "  --gpu <target>            REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --cand-type <v72|v71|mortal0308|epsilon760> Candidate model family (default: v72)\n"
         "  --cand-arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Candidate v7.2 arch (default: "
         "54m)\n"
@@ -54,6 +57,7 @@ void print_eval_v72_usage() {
 
 int cmd_eval_v72(const std::vector<std::string>& args) {
     V72EvalConfig cfg{};
+    std::string gpu_target;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&] -> const std::string& {
@@ -66,7 +70,9 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             print_eval_v72_usage();
             return 0;
         }
-        if (a == "--cand") {
+        if (a == "--gpu") {
+            gpu_target = need();
+        } else if (a == "--cand") {
             cfg.cand_ckpt = need();
         } else if (a == "--opp") {
             cfg.opp_ckpt = need();
@@ -138,6 +144,7 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             throw std::invalid_argument("eval-v72: unknown option " + a);
         }
     }
+    v72_select_gpu_target_by_name(gpu_target);
     const auto s = run_v72_paired_eval(cfg);
     std::println(
         "[eval-v72 DONE] games={} ({} quads{}) arena_pl={:+.4f}+/-{:.4f} (raw={:+.4f}+/-{:.4f}) "

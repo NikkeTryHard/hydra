@@ -8,6 +8,7 @@
 
 #include "hydra3/v72/v72_ddp.hpp"
 #include "hydra3/v72/v72_distill.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 
 namespace hydra3::v72 {
 
@@ -15,7 +16,9 @@ namespace {
 
 void print_distill_usage() {
     std::puts(
-        "Usage: hydra3 distill-v72 --teacher <ckpt.safetensors> [options]\n"
+        "Usage: hydra3 distill-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> "
+        "--teacher <ckpt.safetensors> [options]\n"
+        "  --gpu <target>            REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --teacher-type <v71|v72>  Teacher model type (default: v71)\n"
         "  --teacher-arch <14m|18m|21m|27m|54m|fast12m> Teacher preset when --teacher-type v72\n"
         "  --out-dir <dir>           Output dir (default: v7/v7.2/runs/stage1_distill_dev)\n"
@@ -49,6 +52,7 @@ void print_distill_usage() {
 
 int cmd_distill_v72(const std::vector<std::string>& args) {
     V72DistillConfig cfg{};
+    std::string gpu_target;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&] -> const std::string& {
@@ -61,7 +65,9 @@ int cmd_distill_v72(const std::vector<std::string>& args) {
             print_distill_usage();
             return 0;
         }
-        if (a == "--teacher") {
+        if (a == "--gpu") {
+            gpu_target = need();
+        } else if (a == "--teacher") {
             cfg.teacher_ckpt = need();
         } else if (a == "--teacher-type") {
             cfg.teacher_type = need();
@@ -119,6 +125,7 @@ int cmd_distill_v72(const std::vector<std::string>& args) {
             throw std::invalid_argument("distill-v72: unknown option " + a);
         }
     }
+    v72_select_gpu_target_by_name(gpu_target);
     const auto s =
         (cfg.gpus > 1) ? run_v72_stage1_distill_ddp(cfg, false) : run_v72_stage1_distill(cfg);
     std::println(
