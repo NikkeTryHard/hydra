@@ -122,10 +122,11 @@ def log_eval_record(
     _log_scalar(logger, f"{pfx}/AIVAT_MaxAbsZ", "max_abs_z", rec.get("aivat_max_abs_z"), it)
     _log_scalar(logger, f"{pfx}/Eval_Speed", "games_per_sec", rec.get("games_per_sec"), it)
 
-    # Eval Red / Yellow Alerts
+    # Eval Red / Yellow Alerts (40-test Bonferroni for 20 channels x 2 bidir directions)
     mz = float(rec.get("aivat_max_abs_z", 0.0) or 0.0)
-    red_bias = 1 if mz > 3.8 else 0
-    yel_bias = 1 if (3.2 < mz <= 3.8) else 0
+    aivat_applied = bool(rec.get("aivat_applied", True))
+    red_bias = 1 if (aivat_applied and mz > 4.50) else 0
+    yel_bias = 1 if (aivat_applied and 3.85 < mz <= 4.50) else 0
     red_cnt = red_bias
     yel_cnt = yel_bias
     sev = 2 if red_cnt > 0 else (1 if yel_cnt > 0 else 0)
