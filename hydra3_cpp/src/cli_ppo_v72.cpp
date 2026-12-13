@@ -74,6 +74,7 @@ void print_ppo_v72_usage() {
         "  --league-ckpts <a,b,c>    Phase-4 heterogeneous per-seat league ckpts (CSV)\n"
         "  --log-every <N>           Log cadence in gens (default: 1)\n"
         "  --save-every <N>          Checkpoint cadence in gens (default: 25)\n"
+        "  --eval-every <N>          Pause & handshake every N gens for external mid-eval (0=off)\n"
         "  --gpus <W>                Number of GPUs for NCCL DDP (default: 1)\n"
         "  --seed <U64>              RNG seed (default: 72201)"
     );
@@ -235,6 +236,8 @@ bool parse_ppo_frontier_opt(
         cfg.log_every = std::stoi(need());
     } else if (a == "--save-every") {
         cfg.save_every = std::stoi(need());
+    } else if (a == "--eval-every") {
+        cfg.eval_every = std::stoi(need());
     } else if (a == "--gpus") {
         cfg.gpus = std::stoi(need());
     } else if (a == "--seed") {

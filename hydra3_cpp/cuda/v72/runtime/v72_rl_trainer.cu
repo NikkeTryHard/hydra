@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hydra3/kernels/v8_heads_opt.cuh"
@@ -37,6 +38,45 @@ void ck(cudaError_t err, const char* msg) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
     }
+}
+
+void wait_for_mid_eval_handshake(
+    const std::string& out_dir,
+    int gen,
+    V72ModelParams& actor,
+    cudaStream_t stream,
+    std::chrono::steady_clock::time_point& t_start
+) {
+    const auto pause_t0 = std::chrono::steady_clock::now();
+    ck(cudaStreamSynchronize(stream), "sync rl mid-eval");
+    const std::filesystem::path eval_dir = std::filesystem::path(out_dir) / "evals";
+    std::filesystem::create_directories(eval_dir);
+    char tag_buf[32];
+    std::snprintf(tag_buf, sizeof(tag_buf), "gen%04d", gen);
+    const std::string tag(tag_buf);
+    const std::string ckpt = out_dir + "/actor.ema." + tag + ".safetensors";
+    actor.save_safetensors(ckpt, true);
+    const std::filesystem::path done_path = eval_dir / (".eval_done_" + tag);
+    const std::filesystem::path req_tmp = eval_dir / (".eval_req_" + tag + ".tmp");
+    const std::filesystem::path req_path = eval_dir / (".eval_req_" + tag);
+    std::error_code ec;
+    std::filesystem::remove(done_path, ec);
+    {
+        std::ofstream reqf(req_tmp, std::ios::trunc);
+        reqf << gen << "\n" << ckpt << "\n";
+        reqf.flush();
+    }
+    std::filesystem::rename(req_tmp, req_path);
+    std::printf("[ppo-v72 mid-eval] paused at gen %d waiting for %s\n", gen, done_path.c_str());
+    std::fflush(stdout);
+    while (!std::filesystem::exists(done_path)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    const auto pause_dur = std::chrono::steady_clock::now() - pause_t0;
+    t_start += pause_dur;
+    const double pause_sec = std::chrono::duration<double>(pause_dur).count();
+    std::printf("[ppo-v72 mid-eval] resumed gen %d after %.1fs\n", gen, pause_sec);
+    std::fflush(stdout);
 }
 
 struct CompactDescArgs {
@@ -1403,7 +1443,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     summary.multi_lambda_active = cfg.multi_lambda;
     summary.bc_anchor_allocated = need_actor_bc;
     summary.last_eff_kl_bc = cfg.kl_bc_beta;
-    const auto t_start = std::chrono::steady_clock::now();
+    auto t_start = std::chrono::steady_clock::now();
     const int total_rl_gens = std::max(1, cfg.gens - cfg.critic_warmup_gens);
     int actor_opt_step = 0;
     int privq_opt_step = 0;
@@ -3092,6 +3132,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             actor.save_safetensors(cfg.out_dir + "/actor.ema.safetensors", true);
             privq.save_safetensors(cfg.out_dir + "/privq.latest.safetensors", false);
             privq.save_safetensors(cfg.out_dir + "/privq.ema.safetensors", true);
+        }
+        if (cfg.eval_every > 0 && (gen % cfg.eval_every) == 0 && gen < cfg.gens) {
+            wait_for_mid_eval_handshake(cfg.out_dir, gen, actor, stream, t_start);
         }
     }
 

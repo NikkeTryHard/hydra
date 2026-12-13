@@ -2,10 +2,13 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "hydra3/v72/v72_rl.hpp"
@@ -937,6 +940,59 @@ TEST(V72Rl, PureZeroRlFromScratchSkipsBcAnchorAndEmitsRichTelemetry) {
     EXPECT_TRUE(std::isfinite(sum.last_actor_grad_norm));
     EXPECT_TRUE(std::isfinite(sum.last_critic_grad_norm));
     EXPECT_TRUE(std::filesystem::exists(cfg.out_dir + "/metrics.jsonl"));
+    std::filesystem::remove_all(cfg.out_dir);
+}
+
+TEST(V72Rl, MidEvalHandshakeSavesSnapshotAndResumesCleanly) {
+    hydra3::v72::V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_mid_eval";
+    cfg.arch = "fast12m";
+    cfg.gens = 2;
+    cfg.games = 16;
+    cfg.horizon = 4;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 2;
+    cfg.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+    cfg.dist_q_rank4 = true;
+    cfg.score_shaping_weight = 0.0F;
+    cfg.log_every = 1;
+    cfg.save_every = 0;
+    cfg.eval_every = 1;
+    cfg.seed = 72549ULL;
+
+    std::filesystem::remove_all(cfg.out_dir);
+    bool saw_req = false;
+    bool saw_ckpt = false;
+    std::thread watcher([&]() {
+        const std::filesystem::path eval_dir = std::filesystem::path(cfg.out_dir) / "evals";
+        const std::filesystem::path req_path = eval_dir / ".eval_req_gen0001";
+        const std::filesystem::path done_path = eval_dir / ".eval_done_gen0001";
+        const std::filesystem::path ckpt_path =
+            std::filesystem::path(cfg.out_dir) / "actor.ema.gen0001.safetensors";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::filesystem::exists(req_path)) {
+                saw_req = true;
+                saw_ckpt = std::filesystem::exists(ckpt_path) &&
+                    (std::filesystem::file_size(ckpt_path) > 1024U);
+                std::ofstream f(done_path, std::ios::trunc);
+                f << "ok\n";
+                f.flush();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+
+    const auto sum = hydra3::v72::run_v72_stage2a_ppo(cfg);
+    watcher.join();
+    EXPECT_TRUE(saw_req);
+    EXPECT_TRUE(saw_ckpt);
+    EXPECT_EQ(sum.gens_done, 2);
+    EXPECT_EQ(sum.nonfinite_steps, 0ULL);
     std::filesystem::remove_all(cfg.out_dir);
 }
 

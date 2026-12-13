@@ -371,6 +371,7 @@ struct V72RlConfig {
 
     int log_every = 1;
     int save_every = 25;
+    int eval_every = 0;  // pause after save every N gens for external AIVAT handshake (0 => off)
     int gpus = 1;  // > 1 => multi-GPU NCCL DDP via V71DdpCollective
     std::uint64_t seed = 72201ULL;
 };

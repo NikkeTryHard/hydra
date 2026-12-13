@@ -43,6 +43,45 @@ void ck(cudaError_t err, const char* msg) {
     }
 }
 
+void wait_for_ddp_mid_eval_handshake(
+    const std::string& out_dir,
+    int gen,
+    V72ModelParams& actor,
+    cudaStream_t stream,
+    std::chrono::steady_clock::time_point& t_start
+) {
+    const auto pause_t0 = std::chrono::steady_clock::now();
+    ck(cudaStreamSynchronize(stream), "sync ddp mid-eval");
+    const std::filesystem::path eval_dir = std::filesystem::path(out_dir) / "evals";
+    std::filesystem::create_directories(eval_dir);
+    char tag_buf[32];
+    std::snprintf(tag_buf, sizeof(tag_buf), "gen%04d", gen);
+    const std::string tag(tag_buf);
+    const std::string ckpt = out_dir + "/actor.ema." + tag + ".safetensors";
+    actor.save_safetensors(ckpt, true);
+    const std::filesystem::path done_path = eval_dir / (".eval_done_" + tag);
+    const std::filesystem::path req_tmp = eval_dir / (".eval_req_" + tag + ".tmp");
+    const std::filesystem::path req_path = eval_dir / (".eval_req_" + tag);
+    std::error_code ec;
+    std::filesystem::remove(done_path, ec);
+    {
+        std::ofstream reqf(req_tmp, std::ios::trunc);
+        reqf << gen << "\n" << ckpt << "\n";
+        reqf.flush();
+    }
+    std::filesystem::rename(req_tmp, req_path);
+    std::printf("[ppo-v72-ddp mid-eval] paused at gen %d waiting for %s\n", gen, done_path.c_str());
+    std::fflush(stdout);
+    while (!std::filesystem::exists(done_path)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    const auto pause_dur = std::chrono::steady_clock::now() - pause_t0;
+    t_start += pause_dur;
+    const double pause_sec = std::chrono::duration<double>(pause_dur).count();
+    std::printf("[ppo-v72-ddp mid-eval] resumed gen %d after %.1fs\n", gen, pause_sec);
+    std::fflush(stdout);
+}
+
 template <typename Fn>
 void run_ranks(const std::vector<int>& devs, bool sequential, Fn&& fn) {
     const int W = static_cast<int>(devs.size());
@@ -1338,7 +1377,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
     V72RlSummary summary{};
     summary.bc_anchor_allocated = need_actor_bc;
-    const auto t_start = std::chrono::steady_clock::now();
+    auto t_start = std::chrono::steady_clock::now();
     const int mb_t = std::max(1, std::min(T, cfg.minibatch_steps));
     const int num_mb = (T + mb_t - 1) / mb_t;
     const int total_rl_gens = std::max(1, cfg.gens - cfg.critic_warmup_gens);
@@ -2122,6 +2161,19 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             ranks[0]->actor.save_safetensors(cfg.out_dir + "/actor.ema.safetensors", true);
             ranks[0]->privq.save_safetensors(cfg.out_dir + "/privq.latest.safetensors", false);
             ranks[0]->privq.save_safetensors(cfg.out_dir + "/privq.ema.safetensors", true);
+        }
+        if (cfg.eval_every > 0 && (gen % cfg.eval_every) == 0 && gen < cfg.gens) {
+            run_ranks(devs, test_same_gpu, [&](int r) {
+                ck(cudaStreamSynchronize(ranks[static_cast<Sz>(r)]->stream), "ddp mid-eval sync");
+            });
+            ck(cudaSetDevice(ranks[0]->dev), "ddp mid-eval dev");
+            wait_for_ddp_mid_eval_handshake(
+                cfg.out_dir,
+                gen,
+                ranks[0]->actor,
+                ranks[0]->stream,
+                t_start
+            );
         }
     }
 
