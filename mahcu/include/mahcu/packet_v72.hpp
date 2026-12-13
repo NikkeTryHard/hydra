@@ -1,0 +1,72 @@
+// Warp-cooperative zero-spill GPU launchers for Hydra3 v7.2 [39, 96] public wire,
+// strictly public 4-byte PublicEventV72[<=72] event stream, stem-privileged [39, 104]
+// critic wire (order-invariant unordered wall bag), and [4, 37] B1_CD1 true ownership targets.
+// Strictly isolated from v7.1: extends v7.1 [39, 64] tokens without modifying any v7.1 kernel.
+#pragma once
+
+#include <cstdint>
+
+#include "mahcu/common.hpp"
+#include "mahcu/state.hpp"
+#include "mahcu/tables.hpp"
+#include "mahcu/token_wire_v72.hpp"
+
+namespace mahcu::fast {
+struct DeviceBatch;
+}
+
+namespace mahcu::cuda_detail {
+
+struct PacketV72PublicViews {
+    const u16* tok_v71_bf16 = nullptr;  // [B, 39, 64] input from v7.1 packet core
+    u16* out_tok72_bf16 = nullptr;  // [B, 39, 96] output lossless v7.2 public tokens
+    u32* out_events_u32 = nullptr;  // optional [B, 72] packed PublicEventV72
+    i32* out_event_lens = nullptr;  // optional [B] valid event counts [0..72]
+};
+
+struct PacketV72PrivViews {
+    const u16* tok_v72_bf16 = nullptr;  // [B, 39, 96] input public tokens
+    u16* out_priv72_bf16 = nullptr;  // [B, 39, 104] output stem-privileged tokens
+    // Optional unified [4, 37] B1_CD1 belief targets {Opp1, Opp2, Opp3, WallBag}:
+    float* out_b1_cd1_4x37 = nullptr;  // optional [B, 4, 37] exact hidden tile counts
+    float* out_b1_row_sums_4 = nullptr;  // optional [B, 4] hidden tile totals per zone
+    float* out_b1_col_sums_37 = nullptr;  // optional [B, 37] hidden tile totals per face37
+};
+
+struct PacketV72Config {
+    int games = 0;
+    RuleConfig rules{};
+    V72EncodeMeta meta{};
+};
+
+void launch_packet_v72_public_state(
+    const State* states,
+    const PacketV72Config& cfg,
+    const PacketV72PublicViews& views,
+    void* stream
+);
+
+void launch_packet_v72_public_fast(
+    const fast::DeviceBatch& batch,
+    const PacketV72Config& cfg,
+    const PacketV72PublicViews& views,
+    void* stream
+);
+
+void launch_packet_v72_priv_state(
+    const State* states,
+    Tables tables,
+    const PacketV72Config& cfg,
+    const PacketV72PrivViews& views,
+    void* stream
+);
+
+void launch_packet_v72_priv_fast(
+    const fast::DeviceBatch& batch,
+    Tables tables,
+    const PacketV72Config& cfg,
+    const PacketV72PrivViews& views,
+    void* stream
+);
+
+}  // namespace mahcu::cuda_detail

@@ -125,6 +125,18 @@ void launch_fast_init_reset_with_rules(
     cudaStream_t stream
 );
 
+void launch_fast_epoch_reset_with_rules(
+    DeviceBatch batch,
+    Tables tables,
+    u64 epoch_seed,
+    u64 base_seed_fallback,
+    bool init_active_seeds,
+    u64* lane_seeds_io,
+    bool only_done,
+    const EngineConfig& config,
+    cudaStream_t stream
+);
+
 void launch_fast_hot_burst_with_rules(
     DeviceBatch batch,
     Tables tables,
@@ -153,3 +165,28 @@ void launch_fast_hot_cohort_step_with_rules(
 );
 
 }  // namespace mahcu::fast
+
+namespace mahcu::aivat_detail {
+
+void launch_aivat_reset(
+    AivatLaneState* d_states,
+    const u8* d_hero_seats_opt,
+    int games,
+    cudaStream_t stream
+);
+
+void launch_aivat_observe_post_step(
+    fast::DeviceBatch batch,
+    Tables tables,
+    AivatLaneState* d_states,
+    cudaStream_t stream
+);
+
+void launch_aivat_pre_action_ura(
+    fast::DeviceBatch batch,
+    const i32* d_actions,
+    AivatLaneState* d_states,
+    cudaStream_t stream
+);
+
+}  // namespace mahcu::aivat_detail

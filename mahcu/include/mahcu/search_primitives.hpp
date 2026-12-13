@@ -17,6 +17,9 @@ struct DealInTable34 {
     float opp_ron_pts_red5[3][3] = {};  // E[pts paid to rel opp | Ron on 0m/0p/0s]
     std::uint32_t world_count = 0U;
     std::uint32_t tenpai_opp_worlds[3] = {};  // count of worlds where rel opp is tenpai & !furiten
+    // Exact empirical joint distribution over the 8 (opp0, opp1, opp2) tenpai bitmasks
+    // INCLUDING furiten opponents (for exact Ryukyoku noten payments and dealer renchan).
+    std::uint32_t joint_tenpai_mask_worlds[8] = {};
 };
 
 // Device pointer views for injecting K sampled hidden worlds into lanes [0..num_worlds-1]

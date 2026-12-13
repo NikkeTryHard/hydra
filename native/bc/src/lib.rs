@@ -25,6 +25,10 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::prelude::*;
 
 use self::augment::{augment_decision_mp_swap, should_swap_seeded};
+pub use self::augment::{
+    S3_SUIT_INV, S3_SUIT_PERMS, S3AugmentAux, S3GuardMode, augment_decision_s3_v72,
+    permute_action_id_s3, permute_face_s3, permute_waits_mask_s3, pick_s3_perm_seeded,
+};
 use self::decompress::{decompress_mjai_bytes, read_mjai_file};
 use self::grp_eb::{GrpModel, PlayerWeights, clamp_actor_weight, compute_game_soft_targets};
 use self::index::{

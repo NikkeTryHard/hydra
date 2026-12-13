@@ -58,6 +58,7 @@ pub struct H3MjaiPublicState {
     pub scores: [i32; 4],
     pub river_pos: [[u16; 24]; 4],
     pub riichi_pos: [u16; 4],
+    pub meld_call_pos: [[u16; 4]; 4],
     pub valid: u8,
     pub seat: u8,
     pub round_index: u8,
@@ -102,6 +103,7 @@ impl Default for H3MjaiPublicState {
             scores: [0; 4],
             river_pos: [[0; 24]; 4],
             riichi_pos: [0; 4],
+            meld_call_pos: [[0; 4]; 4],
             valid: 0,
             seat: 0,
             round_index: 0,
@@ -738,6 +740,7 @@ impl LiveGame {
                 }
                 out.meld_called_slot[p][s] = m.called_slot;
                 out.meld_source_abs[p][s] = m.source_abs;
+                out.meld_call_pos[p][s] = m.call_pos;
             }
         }
         for (a, &v) in self.last_legal.iter().enumerate() {

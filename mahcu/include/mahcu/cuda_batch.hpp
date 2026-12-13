@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "mahcu/aivat.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/observation.hpp"
@@ -43,6 +44,22 @@ struct PacketV71DenseViews {
     std::uint16_t* tokens_bf16 = nullptr;  // [games, 39, 64]
     std::int8_t* desc_i8 = nullptr;  // [games, 125, 16]
     const std::uint8_t* public_view_mask = nullptr;  // optional [games]
+};
+
+// Device-resident lossless v7.2 [39, 96] public + [72] PublicEventV72 + optional [39, 104] priv
+// + [4, 37] B1_CD1 exact hidden-tile ownership targets (zero-copy extension over v7.1 dense).
+struct PacketV72DenseViews {
+    std::uint16_t* tok_v71_bf16 = nullptr;  // [games, 39, 64] (output & teacher input)
+    std::int8_t* desc_i8 = nullptr;  // [games, 125, 16]
+    std::uint16_t* tok_v72_pub_bf16 = nullptr;  // [games, 39, 96]
+    std::uint32_t* events_u32 = nullptr;  // optional [games, 72]
+    std::int32_t* event_lens = nullptr;  // optional [games]
+    std::uint16_t* tok_v72_priv_bf16 = nullptr;  // optional [games, 39, 104]
+    float* b1_cd1_4x37 = nullptr;  // optional [games, 4, 37]
+    float* b1_row_sums_4 = nullptr;  // optional [games, 4]
+    float* b1_col_sums_37 = nullptr;  // optional [games, 37]
+    std::uint64_t* b2_wait_u64 = nullptr;  // optional [games, 3] structural tenpai waits
+    std::uint64_t* b2_danger_u64 = nullptr;  // optional [games, 3] legal !furiten Ron danger
 };
 
 // Device-resident v7.1 order-invariant 160-float privileged features + B1/B2 targets.
@@ -174,6 +191,8 @@ public:
     DeviceViews device_views();
     void reset_with_seeds_async(const u64* d_lane_seeds, void* cuda_stream = nullptr);
     void reset_with_host_seeds(const u64* h_lane_seeds);
+    void reset_with_epoch_async(u64 epoch_seed, void* cuda_stream = nullptr);
+    void reset_done_lanes_async(u64 epoch_seed, void* cuda_stream = nullptr);
     void step_cohort_async(
         const i32* d_actions,
         void* cuda_stream = nullptr,
@@ -196,6 +215,10 @@ public:
     );
     void encode_packet_v71_dense_async(
         const PacketV71DenseViews& views,
+        void* cuda_stream = nullptr
+    );
+    void encode_packet_v72_dense_async(
+        const PacketV72DenseViews& views,
         void* cuda_stream = nullptr
     );
     void extract_v71_priv_and_belief_async(
@@ -225,6 +248,13 @@ public:
         int m_actions,
         void* cuda_stream = nullptr
     );
+    void tile_worlds_slice_from_async(
+        const CudaBatch& src,
+        int src_offset,
+        int src_k,
+        int m_actions,
+        void* cuda_stream = nullptr
+    );
     void inject_belief_worlds_async(
         const BeliefWorldInjectViews& views,
         void* cuda_stream = nullptr
@@ -240,6 +270,20 @@ public:
         int num_lanes,
         void* cuda_stream = nullptr
     );
+    // Baked-in zero-bias Tier-0 GPU AIVAT (Factorization A, unified unseen pool U).
+    void aivat_reset_async(
+        AivatLaneState* d_states,
+        const u8* d_hero_seats_opt = nullptr,
+        void* cuda_stream = nullptr
+    );
+    void aivat_observe_post_step_async(AivatLaneState* d_states, void* cuda_stream = nullptr);
+    void aivat_pre_action_ura_async(
+        const i32* d_actions,
+        AivatLaneState* d_states,
+        void* cuda_stream = nullptr
+    );
+    // Opaque read-only access to fast::DeviceBatch + Tables for native GPU adapters.
+    void get_fast_device_handles(void* out_fast_batch, Tables* out_tables) const;
     void download_outcomes(i32* h_scores4, u8* h_ranks4);
     void synchronize();
 

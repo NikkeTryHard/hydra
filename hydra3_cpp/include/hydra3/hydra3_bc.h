@@ -220,6 +220,7 @@ typedef struct H3MjaiPublicState {
     int32_t scores[4];
     uint16_t river_pos[4][24];
     uint16_t riichi_pos[4];
+    uint16_t meld_call_pos[4][4];
     uint8_t valid;
     uint8_t seat;
     uint8_t round_index;

@@ -24,6 +24,7 @@ constexpr int kHand37Stride = 40;
 struct TileArgs {
     int src_k = 0;
     int m_actions = 0;
+    int src_offset = 0;
 };
 
 struct InjectArgs {
@@ -129,62 +130,70 @@ __device__ __forceinline__ void expand_hand37_local(i8* out, u32 hm, u32 hp, u32
     out[22] = static_cast<i8>(out[22] - rs);
 }
 
-__device__ __forceinline__ u32 compute_chi_claims_word(u32 suit_w, u32 hz, int tgroup, int tidx) {
-    auto fcnt = [suit_w](int r) -> u32 {
-        return (suit_w >> static_cast<u32>(r * 3)) & 7U;
-    };
+__device__ __forceinline__ u32 pack9_step3_sp(u32 x) {
+    u32 b = 0U;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        b |= ((x >> static_cast<u32>(i * 3)) & 1U) << static_cast<u32>(i);
+    }
+    return b;
+}
+
+__device__ __forceinline__ u32
+compute_chi_claims_word(u32 hm, u32 hp, u32 hs, u32 hz, int tgroup, int tidx) {
+    // Mirrors fast_sh_hand.hpp `compute_chi_claims` bit-for-bit:
+    //   idx=0 (ChiL): bits 4/5; idx=1 (ChiM): bits 6/7; idx=2 (ChiR): bits 8/9;
+    //   plus exact kuikae legal-discard check (`chi_has_legal_discard`).
+    const u32 suit_w = (tgroup == 0) ? hm : ((tgroup == 1) ? hp : hs);
     const u32 has_red = (hz >> static_cast<u32>(21 + tgroup)) & 1U;
-    auto blk_cnt = [&](int r) -> u32 {
-        const u32 f = fcnt(r);
-        return (r == 4) ? (f - has_red) : f;
-    };
-    u32 c = 0U;
-    if (tidx >= 2) {
-        const u32 f1 = fcnt(tidx - 2);
-        const u32 f2 = fcnt(tidx - 1);
-        if (f1 > 0U && f2 > 0U) {
-            const bool red_pos = (tidx == 5 || tidx == 6);
-            if (!red_pos || has_red == 0U) {
-                c |= 1U << 4U;
-            } else {
-                if ((tidx == 5 && blk_cnt(4) > 0U) || (tidx == 6 && blk_cnt(4) > 0U)) {
-                    c |= 1U << 4U;
+    const u32 other_sum = ((tgroup != 0) ? (hm >> 27U) : 0U) + ((tgroup != 1) ? (hp >> 27U) : 0U) +
+        ((tgroup != 2) ? (hs >> 27U) : 0U) + (hz & 0x001FFFFFU);
+
+    u32 mask = 0U;
+#pragma unroll 1
+    for (int idx = 0; idx < 3; ++idx) {
+        const int start = tidx - idx;
+        if (start < 0 || start > 6) {
+            continue;
+        }
+        const int r1 = (idx == 0) ? (tidx + 1) : (tidx - 1);
+        const int r2 = (idx == 2) ? (tidx - 2) : ((idx == 1) ? (tidx + 1) : (tidx + 2));
+        const u32 f1 = (suit_w >> static_cast<u32>(r1 * 3)) & 7U;
+        const u32 f2 = (suit_w >> static_cast<u32>(r2 * 3)) & 7U;
+        if (f1 == 0U || f2 == 0U) {
+            continue;
+        }
+        const u32 b1 = f1 - ((r1 == 4) ? has_red : 0U);
+        const u32 b2 = f2 - ((r2 == 4) ? has_red : 0U);
+        const bool blk = (b1 > 0U && b2 > 0U);
+        const bool red = (has_red != 0U) && (r1 == 4 || r2 == 4);
+        if (!blk && !red) {
+            continue;
+        }
+        bool has_disc = (other_sum != 0U);
+        if (!has_disc) {
+            u32 w = suit_w;
+            for (int off = 0; off < 3; ++off) {
+                const int r = start + off;
+                if (r != tidx) {
+                    w -= (1U << static_cast<u32>(r * 3)) + (1U << 27U);
                 }
-                c |= 1U << 7U;
             }
+            u32 bits = pack9_step3_sp((w | (w >> 1U) | (w >> 2U)) & 0x01249249U);
+            bits &= ~(1U << static_cast<u32>(tidx));
+            if (idx == 0 && tidx != 6) {
+                bits &= ~(1U << static_cast<u32>(tidx + 3));
+            } else if (idx == 2 && tidx != 2) {
+                bits &= ~(1U << static_cast<u32>(tidx - 3));
+            }
+            has_disc = (bits != 0U);
+        }
+        if (has_disc) {
+            const u32 bit_base = static_cast<u32>(4 + idx * 2);
+            mask |= (blk ? (1U << bit_base) : 0U) | (red ? (1U << (bit_base + 1U)) : 0U);
         }
     }
-    if (tidx >= 1 && tidx <= 7) {
-        const u32 f1 = fcnt(tidx - 1);
-        const u32 f2 = fcnt(tidx + 1);
-        if (f1 > 0U && f2 > 0U) {
-            const bool red_pos = (tidx == 3 || tidx == 5);
-            if (!red_pos || has_red == 0U) {
-                c |= 1U << 5U;
-            } else {
-                if (blk_cnt(4) > 0U) {
-                    c |= 1U << 5U;
-                }
-                c |= 1U << 8U;
-            }
-        }
-    }
-    if (tidx <= 6) {
-        const u32 f1 = fcnt(tidx + 1);
-        const u32 f2 = fcnt(tidx + 2);
-        if (f1 > 0U && f2 > 0U) {
-            const bool red_pos = (tidx == 2 || tidx == 3);
-            if (!red_pos || has_red == 0U) {
-                c |= 1U << 6U;
-            } else {
-                if (blk_cnt(4) > 0U) {
-                    c |= 1U << 6U;
-                }
-                c |= 1U << 9U;
-            }
-        }
-    }
-    return c;
+    return mask;
 }
 
 __global__ void __launch_bounds__(
@@ -211,8 +220,8 @@ __global__ void __launch_bounds__(
         }
         return;
     }
-    const int src_lane = dst_lane % args.src_k;
-    if (src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
+    const int src_lane = args.src_offset + (dst_lane % args.src_k);
+    if (src_lane < 0 || src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
         return;
     }
 
@@ -376,13 +385,15 @@ __global__ void __launch_bounds__(
             if (left != hero && !left_riichi && ttype >= 0 && ttype < 27) {
                 const int tgroup = ttype / 9;
                 const int tidx = ttype - tgroup * 9;
-                const int h_field = (tgroup == 0)
-                    ? (fast::kHandM0 + left)
-                    : ((tgroup == 1) ? (fast::kHandP0 + left) : (fast::kHandS0 + left));
-                const u32 sw = batch.hot[fast::aosoa_idx(k, fast::kHotWords, h_field)];
+                const u32 lhm =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + left)];
+                const u32 lhp =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + left)];
+                const u32 lhs =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + left)];
                 const u32 lhz =
                     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + left)];
-                const u32 lchi = compute_chi_claims_word(sw, lhz, tgroup, tidx);
+                const u32 lchi = compute_chi_claims_word(lhm, lhp, lhs, lhz, tgroup, tidx);
                 if (lchi != 0U) {
                     fast::set_claim(clo, chi, left, lchi);
                     batch.pmask[fast::aosoa_idx(k, 12, left * 3 + 2)] = lchi << 10U;
@@ -539,21 +550,23 @@ __global__ void __launch_bounds__(
 
     // Track per-face multi-ron mask across all 3 opponents in registers (ZERO local array!).
     u64 any_ron_mask = 0ULL;
+    u32 joint_tenpai_mask = 0U;
     DealInTable34* const out = args.out;
 
     // Evaluate each relative opponent (1=shimo, 2=toimen, 3=kami).
 #pragma unroll 1
     for (int rel = 1; rel <= 3; ++rel) {
         const int opp = (hero + rel) & 3;
-        const bool furiten =
-            (((f0 >> static_cast<u32>(16 + opp)) | (f0 >> static_cast<u32>(20 + opp))) & 1U) != 0U;
-        if (furiten) {
-            continue;
-        }
         const u32 cw_lo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + opp)];
         const u32 cw_hi = (hi_word >> static_cast<u32>(opp * 2)) & 3U;
         u64 cw = static_cast<u64>(cw_lo) | (static_cast<u64>(cw_hi) << 32U);
-        if (cw == 0ULL) {
+        if (cw != 0ULL) {
+            // Furiten opponents are still legally tenpai at exhaustive draw (Ryukyoku).
+            joint_tenpai_mask |= (1U << static_cast<u32>(rel - 1));
+        }
+        const bool furiten =
+            (((f0 >> static_cast<u32>(16 + opp)) | (f0 >> static_cast<u32>(20 + opp))) & 1U) != 0U;
+        if (furiten || cw == 0ULL) {
             continue;
         }
         atomicAdd(&out->tenpai_opp_worlds[rel - 1], 1U);
@@ -629,6 +642,8 @@ __global__ void __launch_bounds__(
             }
         }
     }
+
+    atomicAdd(&out->joint_tenpai_mask_worlds[joint_tenpai_mask & 7U], 1U);
 
     // Record P(at least one opponent Rons face t) — avoids double-counting multi-ron in probability!
     u64 hit = any_ron_mask;
@@ -710,7 +725,163 @@ __global__ void extract_lane_rollout_meta_kernel(
     out[g] = m;
 }
 
+struct B2WaitDangerArgs {
+    int games = 0;
+    bool use_red_fives = true;
+    bool enable_ura_dora = true;
+    bool enable_single_double_yakuman = false;
+    u64* wait_u64_out = nullptr;  // optional [games, 3]
+    u64* danger_u64_out = nullptr;  // optional [games, 3]
+};
+
+// Zero-spill kernel separating structural opponent tenpai waits (`b2_wait_u64`,
+// including furiten/yakuless waits needed for exhaustive-draw tenpai/noten) from
+// true legal Ron danger (`b2_danger_u64`: !furiten && has legal Ron yaku).
+__global__ void __launch_bounds__(
+    kSearchBlock,
+    4
+) extract_v72_b2_wait_danger_kernel(fast::DeviceBatch batch, Tables tables, B2WaitDangerArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (g >= args.games || g >= batch.games) {
+        return;
+    }
+
+    __shared__ DealInShared sh;
+
+    const u32 f0 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags0)];
+    const u32 f1 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+    const u32 rp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    const u32 hi_word = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHiMasksAndYaku)];
+    const fast::ColdMeta& cm = batch.cold[g];
+    const int hero = static_cast<int>((f1 >> 8U) & 3U);
+    const int prev_wind = static_cast<int>(cm.round) / 4;
+    const int nd = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+    const int ld = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+    const bool is_haitei = (nd < ld);
+
+    i8* const dora0 = sh.dora[tid][0];
+    i8* const dora1 = sh.dora[tid][1];
+#pragma unroll
+    for (int t = 0; t < kTileTypes; ++t) {
+        dora0[t] = 0;
+        dora1[t] = 0;
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxDoraIndicators; ++i) {
+        const int ind = static_cast<int>(cm.dora_indicators[i]);
+        if (ind >= 0) {
+            dora0[dora_of_indicator(to_tile_type(ind))] += 1;
+        }
+        const int ura = static_cast<int>(cm.ura_dora_indicators[i]);
+        if (ura >= 0 && args.enable_ura_dora) {
+            dora1[dora_of_indicator(to_tile_type(ura))] += 1;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kTileTypes; ++t) {
+        dora1[t] = static_cast<i8>(dora1[t] + dora0[t]);
+    }
+
+#pragma unroll 1
+    for (int rel = 1; rel <= 3; ++rel) {
+        const int opp = (hero + rel) & 3;
+        const u32 cw_lo = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kCanWinLo0 + opp)];
+        const u32 cw_hi = (hi_word >> static_cast<u32>(opp * 2)) & 3U;
+        const u64 cw = static_cast<u64>(cw_lo) | (static_cast<u64>(cw_hi) << 32U);
+        const std::size_t out_idx =
+            static_cast<std::size_t>(g) * 3U + static_cast<std::size_t>(rel - 1);
+        if (args.wait_u64_out != nullptr) {
+            args.wait_u64_out[out_idx] = cw;
+        }
+        if (args.danger_u64_out == nullptr) {
+            continue;
+        }
+        const bool furiten =
+            (((f0 >> static_cast<u32>(16 + opp)) | (f0 >> static_cast<u32>(20 + opp))) & 1U) != 0U;
+        if (furiten || cw == 0ULL) {
+            args.danger_u64_out[out_idx] = 0ULL;
+            continue;
+        }
+        const bool rii = ((f0 >> static_cast<u32>(opp)) & 1U) != 0U;
+        if (rii || is_haitei) {
+            // Riichi and Houtei guarantee a legal Ron yaku on every structural wait bit.
+            args.danger_u64_out[out_idx] = cw;
+            continue;
+        }
+        const u32 hm = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + opp)];
+        const u32 hp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + opp)];
+        const u32 hs = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + opp)];
+        const u32 hz = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + opp)];
+        const int n_meld = static_cast<int>((hz >> 24U) & 7U);
+        const int opp_wind = static_cast<int>(cm.seat_wind[opp]);
+        i8* const h37 = sh.hand37[tid];
+        expand_hand37_local(h37, hm, hp, hs, hz);
+        u16* const melds = sh.melds[tid];
+#pragma unroll
+        for (int m = 0; m < kMaxMelds; ++m) {
+            melds[m] = batch.melds[fast::aosoa_idx(g, 16, opp * kMaxMelds + m)];
+        }
+        u64 danger_mask = 0ULL;
+        u64 rest = cw;
+        while (rest != 0ULL) {
+            const int t = __ffsll(static_cast<long long>(rest)) - 1;
+            rest &= rest - 1ULL;
+            if (t < 0 || t >= kTileTypes) {
+                continue;
+            }
+            const YakuValue yv = yaku_evaluate(
+                tables,
+                h37,
+                melds,
+                n_meld,
+                t,
+                false,
+                /*is_ron=*/true,
+                prev_wind,
+                opp_wind,
+                dora0,
+                args.use_red_fives,
+                nullptr,
+                args.enable_single_double_yakuman
+            );
+            if (yv.has_yaku) {
+                danger_mask |= (1ULL << static_cast<u32>(t));
+            }
+        }
+        args.danger_u64_out[out_idx] = danger_mask;
+    }
+}
+
 }  // namespace
+
+void launch_extract_v72_b2_wait_danger(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const RuleConfig& rules,
+    u64* d_wait_u64,
+    u64* d_danger_u64,
+    cudaStream_t stream
+) {
+    if (batch.games <= 0 || (d_wait_u64 == nullptr && d_danger_u64 == nullptr)) {
+        return;
+    }
+    const unsigned int blocks =
+        static_cast<unsigned int>((batch.games + kSearchBlock - 1) / kSearchBlock);
+    const B2WaitDangerArgs args{
+        batch.games,
+        rules.use_red_fives,
+        rules.enable_ura_dora,
+        rules.enable_single_double_yakuman,
+        d_wait_u64,
+        d_danger_u64
+    };
+    extract_v72_b2_wait_danger_kernel<<<
+        blocks,
+        static_cast<unsigned int>(kSearchBlock),
+        0U,
+        stream>>>(batch, tables, args);
+}
 
 void launch_extract_lane_rollout_meta(
     const fast::DeviceBatch& batch,
@@ -730,13 +901,18 @@ void launch_tile_worlds_for_actions(
     const fast::DeviceBatch& dst,
     int src_k,
     int m_actions,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int src_offset
 ) {
     if (src_k <= 0 || m_actions <= 0 || dst.games <= 0) {
         return;
     }
     const unsigned int blocks = static_cast<unsigned int>((dst.games + 127) / 128);
-    tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(src, dst, {src_k, m_actions});
+    tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(
+        src,
+        dst,
+        {src_k, m_actions, src_offset}
+    );
 }
 
 void launch_inject_belief_worlds(

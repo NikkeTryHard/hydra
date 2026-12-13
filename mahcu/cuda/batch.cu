@@ -24,6 +24,7 @@
 #include "mahcu/evaluate.hpp"
 #include "mahcu/hand.hpp"
 #include "mahcu/observation.hpp"
+#include "mahcu/packet_v72.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/token_wire_v71.hpp"
@@ -43,6 +44,15 @@ void launch_tile_worlds_for_actions(
     const fast::DeviceBatch& dst,
     int src_k,
     int m_actions,
+    cudaStream_t stream,
+    int src_offset = 0
+);
+void launch_extract_v72_b2_wait_danger(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const RuleConfig& rules,
+    u64* d_wait_u64,
+    u64* d_danger_u64,
     cudaStream_t stream
 );
 void launch_inject_belief_worlds(
@@ -2150,6 +2160,65 @@ void CudaBatch::reset_with_host_seeds(const u64* h_lane_seeds) {
     check(cudaStreamSynchronize(impl.stream), "reset_with_host_seeds sync");
 }
 
+void CudaBatch::reset_with_epoch_async(u64 epoch_seed, void* cuda_stream) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible()) {
+        throw std::runtime_error("reset_with_epoch_async requires fast-eligible CudaBatch");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    impl.ensure_fast(s);
+    impl.ensure_lane_seeds();
+    impl.fast_batch.lane_seeds = impl.device_lane_seeds;
+    check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), s), "zero epoch cold_count");
+    fast::launch_fast_epoch_reset_with_rules(
+        impl.fast_batch,
+        impl.tables,
+        epoch_seed,
+        impl.base_seed,
+        false,
+        impl.device_lane_seeds,
+        false,
+        impl.config,
+        s
+    );
+    check(cudaGetLastError(), "fast_epoch_reset_kernel(all)");
+    fast::launch_fast_reset_fallback(impl.fast_batch, epoch_seed, impl.tables, impl.config, s);
+    check(cudaGetLastError(), "fast_reset_fallback_kernel(epoch)");
+    impl.fast_valid = true;
+    impl.fast_dirty = true;
+}
+
+void CudaBatch::reset_done_lanes_async(u64 epoch_seed, void* cuda_stream) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "reset_done_lanes_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    const bool init_active = (impl.fast_batch.lane_seeds == nullptr);
+    impl.ensure_lane_seeds();
+    impl.fast_batch.lane_seeds = impl.device_lane_seeds;
+    check(cudaMemsetAsync(impl.fast_counters, 0, sizeof(u32), s), "zero done-reset cold_count");
+    fast::launch_fast_epoch_reset_with_rules(
+        impl.fast_batch,
+        impl.tables,
+        epoch_seed,
+        impl.base_seed,
+        init_active,
+        impl.device_lane_seeds,
+        true,
+        impl.config,
+        s
+    );
+    check(cudaGetLastError(), "fast_epoch_reset_kernel(done)");
+    fast::launch_fast_reset_fallback(impl.fast_batch, epoch_seed, impl.tables, impl.config, s);
+    check(cudaGetLastError(), "fast_reset_fallback_kernel(done)");
+    impl.fast_dirty = true;
+}
+
 void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream, bool fused_riichi) {
     Impl& impl = *impl_;
     if (!impl.fast_eligible() || !impl.fast_valid) {
@@ -2296,6 +2365,63 @@ void CudaBatch::encode_packet_v71_dense_async(const PacketV71DenseViews& views, 
             s
         );
         check(cudaGetLastError(), "packet_v71_core_dense_state_kernel");
+    }
+}
+
+void CudaBatch::encode_packet_v72_dense_async(const PacketV72DenseViews& views, void* cuda_stream) {
+    Impl& impl = *impl_;
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    // 1. Produce v7.1 [39, 64] BF16 tokens + [125, 16] i8 descriptors
+    PacketV71DenseViews v71v{};
+    v71v.tokens_bf16 = views.tok_v71_bf16;
+    v71v.desc_i8 = views.desc_i8;
+    encode_packet_v71_dense_async(v71v, s);
+
+    // 2. Extend to lossless v7.2 [39, 96] public wire + strictly public PublicEventV72[<=72]
+    cuda_detail::PacketV72Config pcfg{};
+    pcfg.games = impl.games;
+    pcfg.rules = impl.config.rules;
+    cuda_detail::PacketV72PublicViews pubv{};
+    pubv.tok_v71_bf16 = views.tok_v71_bf16;
+    pubv.out_tok72_bf16 = views.tok_v72_pub_bf16;
+    pubv.out_events_u32 = views.events_u32;
+    pubv.out_event_lens = views.event_lens;
+
+    const bool want_priv = (views.tok_v72_priv_bf16 != nullptr || views.b1_cd1_4x37 != nullptr);
+    cuda_detail::PacketV72PrivViews privv{};
+    privv.tok_v72_bf16 = views.tok_v72_pub_bf16;
+    privv.out_priv72_bf16 = views.tok_v72_priv_bf16;
+    privv.out_b1_cd1_4x37 = views.b1_cd1_4x37;
+    privv.out_b1_row_sums_4 = views.b1_row_sums_4;
+    privv.out_b1_col_sums_37 = views.b1_col_sums_37;
+
+    if (impl.fast_valid) {
+        cuda_detail::launch_packet_v72_public_fast(impl.fast_batch, pcfg, pubv, s);
+        check(cudaGetLastError(), "packet_v72_public_fast");
+        if (want_priv) {
+            cuda_detail::launch_packet_v72_priv_fast(impl.fast_batch, impl.tables, pcfg, privv, s);
+            check(cudaGetLastError(), "packet_v72_priv_fast");
+        }
+        if (views.b2_wait_u64 != nullptr || views.b2_danger_u64 != nullptr) {
+            cuda_detail::launch_extract_v72_b2_wait_danger(
+                impl.fast_batch,
+                impl.tables,
+                impl.config.rules,
+                views.b2_wait_u64,
+                views.b2_danger_u64,
+                s
+            );
+            check(cudaGetLastError(), "extract_v72_b2_wait_danger");
+        }
+    } else {
+        impl.ensure_states_synced();
+        cuda_detail::launch_packet_v72_public_state(impl.states, pcfg, pubv, s);
+        check(cudaGetLastError(), "packet_v72_public_state");
+        if (want_priv) {
+            cuda_detail::launch_packet_v72_priv_state(impl.states, impl.tables, pcfg, privv, s);
+            check(cudaGetLastError(), "packet_v72_priv_state");
+        }
     }
 }
 
@@ -2473,16 +2599,26 @@ void CudaBatch::tile_worlds_from_async(
     int m_actions,
     void* cuda_stream
 ) {
+    tile_worlds_slice_from_async(src, 0, src_k, m_actions, cuda_stream);
+}
+
+void CudaBatch::tile_worlds_slice_from_async(
+    const CudaBatch& src,
+    int src_offset,
+    int src_k,
+    int m_actions,
+    void* cuda_stream
+) {
     Impl& dst_impl = *impl_;
     const Impl& src_impl = *src.impl_;
     if (!dst_impl.fast_eligible() || !src_impl.fast_eligible() || !src_impl.fast_valid) {
         throw std::runtime_error(
-            "tile_worlds_from_async requires initialized fast-eligible batches"
+            "tile_worlds_slice_from_async requires initialized fast-eligible batches"
         );
     }
-    if (src_k <= 0 || m_actions <= 0 || src_k > src_impl.games ||
+    if (src_offset < 0 || src_k <= 0 || m_actions <= 0 || src_offset + src_k > src_impl.games ||
         src_k * m_actions > dst_impl.games) {
-        throw std::invalid_argument("tile_worlds_from_async dimensions out of range");
+        throw std::invalid_argument("tile_worlds_slice_from_async dimensions out of range");
     }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
@@ -2492,7 +2628,8 @@ void CudaBatch::tile_worlds_from_async(
         dst_impl.fast_batch,
         src_k,
         m_actions,
-        s
+        s,
+        src_offset
     );
     check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
     dst_impl.fast_valid = true;
@@ -2563,6 +2700,66 @@ void CudaBatch::extract_lane_rollout_meta_async(
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     cuda_detail::launch_extract_lane_rollout_meta(impl.fast_batch, d_out, num_lanes, s);
     check(cudaGetLastError(), "extract_lane_rollout_meta_kernel");
+}
+
+void CudaBatch::aivat_reset_async(
+    AivatLaneState* d_states,
+    const u8* d_hero_seats_opt,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (d_states == nullptr) {
+        throw std::invalid_argument("aivat_reset_async requires non-null d_states");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    aivat_detail::launch_aivat_reset(d_states, d_hero_seats_opt, impl.games, s);
+    check(cudaGetLastError(), "aivat_reset_kernel");
+}
+
+void CudaBatch::aivat_observe_post_step_async(AivatLaneState* d_states, void* cuda_stream) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid || d_states == nullptr) {
+        throw std::runtime_error(
+            "aivat_observe_post_step_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    aivat_detail::launch_aivat_observe_post_step(impl.fast_batch, impl.tables, d_states, s);
+    check(cudaGetLastError(), "aivat_observe_post_step_kernel");
+}
+
+void CudaBatch::aivat_pre_action_ura_async(
+    const i32* d_actions,
+    AivatLaneState* d_states,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid || d_actions == nullptr || d_states == nullptr) {
+        throw std::runtime_error(
+            "aivat_pre_action_ura_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    aivat_detail::launch_aivat_pre_action_ura(impl.fast_batch, d_actions, d_states, s);
+    check(cudaGetLastError(), "aivat_pre_action_ura_kernel");
+}
+
+void CudaBatch::get_fast_device_handles(void* out_fast_batch, Tables* out_tables) const {
+    const Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid) {
+        throw std::runtime_error(
+            "get_fast_device_handles requires initialized fast-eligible CudaBatch"
+        );
+    }
+    if (out_fast_batch != nullptr) {
+        *static_cast<fast::DeviceBatch*>(out_fast_batch) = impl.fast_batch;
+    }
+    if (out_tables != nullptr) {
+        *out_tables = impl.tables;
+    }
 }
 
 void CudaBatch::download_outcomes(i32* h_scores4, u8* h_ranks4) {

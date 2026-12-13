@@ -953,6 +953,69 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
     }
 }
 
+template <bool kOnlyDone>
+__global__ void __launch_bounds__(kResetBlockThreads, 4) fast_epoch_reset_kernel(
+    DeviceBatch batch,
+    Tables tables,
+    u64 epoch_seed,
+    u64 base_seed_fallback,
+    bool init_active_seeds,
+    u64* lane_seeds_io,
+    i8 round_limit,
+    RuleConfig rules
+) {
+    __shared__ ResetShared sh;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * kResetBlockThreads);
+    for (int base = static_cast<int>(blockIdx.x * kResetBlockThreads); base < batch.games;
+         base += stride) {
+        const int lane = base + tid;
+        if (lane >= batch.games) {
+            continue;
+        }
+        auto hidx = [lane](int f) -> u32 {
+            return aosoa_idx(lane, kHotWords, f);
+        };
+        if constexpr (kOnlyDone) {
+            const u32 rpack = batch.hot[hidx(kRoundPack)];
+            if (((rpack >> 28U) & 3U) == 0U) {
+                if (init_active_seeds && lane_seeds_io != nullptr) {
+                    lane_seeds_io[lane] = lane_seed(base_seed_fallback, lane);
+                }
+                continue;
+            }
+        }
+        const u64 seed = lane_seed(epoch_seed, lane);
+        if (lane_seeds_io != nullptr) {
+            lane_seeds_io[lane] = seed;
+        }
+        WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+        const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
+        shuffle_into_column(sh, tid, seed, 0U);
+        if (commit_fresh_round(
+                batch,
+                tables,
+                sh,
+                lane,
+                tid,
+                dealer,
+                round_limit,
+                1U,
+                false,
+                rules.enable_ura_dora,
+                rules.enable_special_abortive_draw
+            )) {
+            continue;
+        }
+        const u32 dm = batch.hot[hidx(kDiscAndMeta)];
+        batch.hot[hidx(kDiscAndMeta)] = (dm & ~(7U << 29U)) | (kColdResetOnly << 29U);
+        batch.cold[lane].deal = 0U;
+        const u32 pos = atomicAdd(batch.cold_count, 1U);
+        batch.cold_queue[pos] = lane;
+    }
+}
+
 }  // namespace
 
 void launch_fast_round_reset(
@@ -1018,6 +1081,61 @@ void launch_fast_init_reset_with_rules(
         config.round_limit,
         config.rules
     );
+}
+
+void launch_fast_epoch_reset_with_rules(
+    DeviceBatch batch,
+    Tables tables,
+    u64 epoch_seed,
+    u64 base_seed_fallback,
+    bool init_active_seeds,
+    u64* lane_seeds_io,
+    bool only_done,
+    const EngineConfig& config,
+    cudaStream_t stream
+) {
+    static bool configured = false;
+    if (!configured) {
+        (void)cudaFuncSetAttribute(
+            fast_epoch_reset_kernel<false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            fast_epoch_reset_kernel<true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        configured = true;
+    }
+    const unsigned int needed =
+        (static_cast<unsigned int>(batch.games) + kResetBlockThreads - 1U) / kResetBlockThreads;
+    if (needed == 0U) {
+        return;
+    }
+    if (only_done) {
+        fast_epoch_reset_kernel<true><<<needed, kResetBlockThreads, 0, stream>>>(
+            batch,
+            tables,
+            epoch_seed,
+            base_seed_fallback,
+            init_active_seeds,
+            lane_seeds_io,
+            config.round_limit,
+            config.rules
+        );
+    } else {
+        fast_epoch_reset_kernel<false><<<needed, kResetBlockThreads, 0, stream>>>(
+            batch,
+            tables,
+            epoch_seed,
+            base_seed_fallback,
+            init_active_seeds,
+            lane_seeds_io,
+            config.round_limit,
+            config.rules
+        );
+    }
 }
 
 void launch_fast_init_reset(
