@@ -33,6 +33,16 @@ def _log_scalar(logger: Any | None, title: str, series: str, val: Any, it: int) 
         logger.report_scalar(title=title, series=series, value=fv, iteration=it)
 
 
+def _scale120(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return (120.0 * fv) if math.isfinite(fv) else None
+
+
 def log_eval_record(
     logger: Any | None, rec: dict[str, Any], opp_tag: str, it: int
 ) -> tuple[int, int]:
@@ -46,12 +56,40 @@ def log_eval_record(
     _log_scalar(logger, f"{pfx}/Arena_PL_Raw_Tails", "quad_p05", rec.get("arena_pl_raw_p05"), it)
     _log_scalar(logger, f"{pfx}/Arena_PL_Raw_Tails", "quad_p95", rec.get("arena_pl_raw_p95"), it)
 
+    # RiichiDev PL on Tenhou-matched integer payout scale: 120 * arena_pl_raw = {+90, +50, -10, -130}
+    _log_scalar(logger, f"{pfx}/Arena_PL120", "pl120", _scale120(rec.get("arena_pl_raw")), it)
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120", "ci95_lo", _scale120(rec.get("arena_pl_raw_ci95_lo")), it
+    )
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120", "ci95_hi", _scale120(rec.get("arena_pl_raw_ci95_hi")), it
+    )
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120", "raw_pre_aivat", _scale120(rec.get("raw_arena_pl_raw")), it
+    )
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120_Tails", "quad_p05", _scale120(rec.get("arena_pl_raw_p05")), it
+    )
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120_Tails", "quad_p95", _scale120(rec.get("arena_pl_raw_p95")), it
+    )
+
     d1 = rec.get("dir_1v3") or {}
     d3 = rec.get("dir_3v1_opp") or {}
     _log_scalar(logger, f"{pfx}/Arena_PL_Bidir", "1v3_pl_raw", d1.get("arena_pl_raw"), it)
+    _log_scalar(
+        logger, f"{pfx}/Arena_PL120_Bidir", "1v3_pl120", _scale120(d1.get("arena_pl_raw")), it
+    )
     if isinstance(d3.get("arena_pl_raw"), (int, float)):
         _log_scalar(
             logger, f"{pfx}/Arena_PL_Bidir", "3v1_neg_opp_pl_raw", -float(d3["arena_pl_raw"]), it
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Arena_PL120_Bidir",
+            "3v1_neg_opp_pl120",
+            -120.0 * float(d3["arena_pl_raw"]),
+            it,
         )
 
     _log_scalar(logger, f"{pfx}/Tenhou_PT_7d", "pt7d", rec.get("pt_7d"), it)
@@ -134,9 +172,11 @@ def main() -> int:
         rc, yc = log_eval_record(logger, rec, opp_tag, args.iter)
         tot_r += rc
         tot_y += yc
+        pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
         print(
-            f"[eval-log] {p.name} ({opp_tag}): PL_raw={rec.get('arena_pl_raw', 0.0):+.4f} "
-            f"pt7d={rec.get('pt_7d', 0.0):+.2f} pt9d_rel={rec.get('pt_9d_rel', 0.0):+.2f} "
+            f"[eval-log] {p.name} ({opp_tag}): PL120={120.0 * pl_raw:+.2f} "
+            f"(PL_raw={pl_raw:+.4f}) pt7d={rec.get('pt_7d', 0.0):+.2f} "
+            f"pt9d_rel={rec.get('pt_9d_rel', 0.0):+.2f} "
             f"MR={rec.get('mean_rank', 2.5):.4f} red={rc} yellow={yc}"
         )
 
