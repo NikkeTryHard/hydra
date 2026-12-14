@@ -471,7 +471,11 @@ cudaGraphNode_t add_cond(
     p.conditional.type = ty;
     p.conditional.size = sz;
     cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
     cuda_check(cudaGraphAddNode(&node, g, deps, nullptr, nd, &p), "league add cond node");
+#else
+    cuda_check(cudaGraphAddNode(&node, g, deps, nd, &p), "league add cond node");
+#endif
     *out = p.conditional.phGraph_out;
     return node;
 }
@@ -719,7 +723,11 @@ LeagueRolloutStats LeagueRolloutCollector::collect_cohort(
             const cudaGraphNode_t* deps = nullptr;
             std::size_t nd = 0U;
             cuda_check(
+#if CUDART_VERSION >= 13000
                 cudaStreamGetCaptureInfo(stream, &cst, nullptr, nullptr, &deps, nullptr, &nd),
+#else
+                cudaStreamGetCaptureInfo_v2(stream, &cst, nullptr, nullptr, &deps, &nd),
+#endif
                 "lg info"
             );
             pre_tail.assign(deps, deps + nd);
