@@ -197,6 +197,36 @@ mahcu::State mahcu_state_from_mjai_public_v72(
 ) noexcept {
     mahcu::State st = hydra3::v71::mahcu_state_from_mjai_public(pub, tables);
 
+    // v7.2-only state hygiene: recompute has_nagashi_mangan from actual river (never leave
+    // reset_state's default 1s active in live search!) and fix st.players.pon[p][f] packing.
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        std::memset(st.players.pon[p], 0, sizeof(st.players.pon[p]));
+        const int ml = std::clamp<int>(pub.meld_len[p], 0, mahcu::kMaxMelds);
+        for (int s = 0; s < ml; ++s) {
+            const mahcu::u16 mw = st.players.melds[p][s];
+            if (!mahcu::meld_is_empty(mw) && mahcu::meld_is_pon(mw)) {
+                const int tf = mahcu::meld_target_type(mw);
+                const int src = mahcu::meld_src(mw);
+                if (tf >= 0 && tf < mahcu::kTileTypes) {
+                    st.players.pon[p][tf] = static_cast<mahcu::u8>((src << 2) | (s & 3));
+                }
+            }
+        }
+        bool nagashi = true;
+        const int rl = std::clamp<int>(pub.river_len[p], 0, mahcu::kMaxRiverTiles);
+        for (int r = 0; r < rl; ++r) {
+            const int tf = mahcu::to_tile_type(
+                std::clamp<int>(pub.river_tile37[p][r], 0, mahcu::kTileTypesWithRed - 1)
+            );
+            const bool is_gray = (pub.river_flags[p][r] & 4U) != 0U;
+            if (is_gray || !mahcu::is_terminal_or_honor(tf)) {
+                nagashi = false;
+                break;
+            }
+        }
+        st.players.has_nagashi_mangan[p] = nagashi ? 1 : 0;
+    }
+
     struct HistEvV72 {
         std::uint16_t pos = 0U;
         std::uint8_t ord = 0U;  // 0=riichi, 1=discard, 2=meld
@@ -662,8 +692,10 @@ public:
             if (pid < 4U) {
                 reset_slot(slot, pid);
             }
+            last_bank_ms_ = 15000;
             ponder_.clear_cache();
         } else if (op == "end_kyoku") {
+            last_bank_ms_ = 15000;
             ponder_.clear_cache();
         } else {
             throw std::runtime_error("mjai-serve-v72 unknown op: " + op);
@@ -679,12 +711,25 @@ private:
         std::string req_ids_json;
         bool any_req_id = false;
         std::array<char, 256U> buf{};
+        auto fmt_req_id = [](const std::string& rid) -> std::string {
+            if (rid.empty()) {
+                return "\"\"";
+            }
+            bool all_digits = true;
+            for (const char ch : rid) {
+                if (ch < '0' || ch > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            return all_digits ? rid : json_escape(rid);
+        };
         for (std::size_t i = 0U; i < states.size(); ++i) {
             const auto& st = states[i];
             if (!st.request_id.empty()) {
                 any_req_id = true;
             }
-            req_ids_json += (i > 0U ? "," : "") + json_escape(st.request_id);
+            req_ids_json += (i > 0U ? "," : "") + fmt_req_id(st.request_id);
             if (st.slot == kUnsetSlot || st.player_id >= 4U) {
                 throw std::runtime_error("react_batch missing slot/player_id");
             }
@@ -757,7 +802,7 @@ private:
             reply += ",\"request_ids\":[" + req_ids_json + ']';
         }
         if (!top_req_id.empty()) {
-            reply += ",\"request_id\":" + json_escape(top_req_id);
+            reply += ",\"request_id\":" + fmt_req_id(top_req_id);
         }
         write_line(out_, reply + '}');
     }
@@ -804,7 +849,7 @@ private:
                 eff_screen = 0;
                 eff_confirm = 0;
                 eff_portfolio = false;
-            } else if (!is_oorasu && bank < 5000) {
+            } else if ((!is_oorasu && bank < 5000) || (is_oorasu && bank < 1500)) {
                 // Conserve low bank for Oorasu / high-stakes decisions; stay well inside 3s grace.
                 eff_confirm = 0;
                 eff_portfolio = false;

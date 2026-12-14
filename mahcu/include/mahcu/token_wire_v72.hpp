@@ -546,33 +546,54 @@ MAHCU_HD inline int encode_public_events_v72(
                 u32 kd = kPubEvPon;
                 u32 t37 = 0U;
                 u32 lo = 0U;
-                if (m_idx[p] < static_cast<int>(state.players.meld_counts[p]) &&
-                    m_idx[p] < kMaxMelds) {
-                    const u16 mw = state.players.melds[p][m_idx[p]++];
-                    if (!meld_is_empty(mw)) {
-                        const int tf = meld_target_type(mw);
-                        t37 = static_cast<u32>(meld_target_tile(mw));
-                        lo = static_cast<u32>(tf);
-                        if (meld_is_chi(mw)) {
-                            kd = kPubEvChi;
-                            lo =
-                                static_cast<u32>(clamp_int(tf - chi_index(meld_action(mw)), 0, 33));
-                        } else if (meld_is_closed_kan(mw)) {
-                            kd = kPubEvAnkan;
-                        } else if (meld_is_added_kan(mw)) {
+                bool is_kakan_upgrade = false;
+                if (is_self_kan_action(act)) {
+                    const int kf = act - kTileTypesWithRed;
+                    const int mc = static_cast<int>(state.players.meld_counts[p]);
+                    const int scan_lim = (m_idx[p] < mc) ? m_idx[p] : mc;
+                    for (int sm = 0; sm < scan_lim && sm < kMaxMelds; ++sm) {
+                        const u16 prev_mw = state.players.melds[p][sm];
+                        if (meld_is_added_kan(prev_mw) && meld_target_type(prev_mw) == kf) {
+                            is_kakan_upgrade = true;
                             kd = kPubEvKakan;
-                        } else if (meld_is_kan(mw)) {
-                            kd = kPubEvDaiminkan;
+                            t37 = static_cast<u32>(kf);
+                            lo = static_cast<u32>(kf);
+                            break;
                         }
                     }
-                } else if (is_self_kan_action(act)) {
-                    kd = kPubEvAnkan;
-                    t37 = static_cast<u32>(act - kTileTypesWithRed);
-                    lo = t37;
-                } else if (act == kActionOpenKan) {
-                    kd = kPubEvDaiminkan;
-                } else if (is_chi_action(act)) {
-                    kd = kPubEvChi;
+                }
+                if (!is_kakan_upgrade) {
+                    if (m_idx[p] < static_cast<int>(state.players.meld_counts[p]) &&
+                        m_idx[p] < kMaxMelds) {
+                        const u16 mw = state.players.melds[p][m_idx[p]++];
+                        if (!meld_is_empty(mw)) {
+                            const int tf = meld_target_type(mw);
+                            t37 = static_cast<u32>(meld_target_tile(mw));
+                            lo = static_cast<u32>(tf);
+                            if (meld_is_chi(mw)) {
+                                kd = kPubEvChi;
+                                lo = static_cast<u32>(
+                                    clamp_int(tf - chi_index(meld_action(mw)), 0, 33)
+                                );
+                            } else if (meld_is_closed_kan(mw)) {
+                                kd = kPubEvAnkan;
+                            } else if (meld_is_added_kan(mw)) {
+                                // Meld was upgraded in-place by a later Kakan; emit Pon at Pon step.
+                                kd = (act == kActionPon || act == kActionPonRed) ? kPubEvPon
+                                                                                 : kPubEvKakan;
+                            } else if (meld_is_kan(mw)) {
+                                kd = kPubEvDaiminkan;
+                            }
+                        }
+                    } else if (is_self_kan_action(act)) {
+                        kd = kPubEvAnkan;
+                        t37 = static_cast<u32>(act - kTileTypesWithRed);
+                        lo = t37;
+                    } else if (act == kActionOpenKan) {
+                        kd = kPubEvDaiminkan;
+                    } else if (is_chi_action(act)) {
+                        kd = kPubEvChi;
+                    }
                 }
                 push(v72_detail::make_pub_event(rel, kd, t37, any_rii, tb, lo));
                 if (kd == kPubEvAnkan) {
@@ -743,11 +764,16 @@ inline void encode_priv_tokens_v72(
         }
     }
 
-    // Ura-dora tile counts.
+    // Dora & Ura-dora tile counts.
+    int dora_mult[kTileTypes] = {};
     int ura_mult[kTileTypes] = {};
     const int n_dora =
         clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
     for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(state.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            ++dora_mult[v72_detail::dora_next_face(to_tile_type(di))];
+        }
         const int ui = static_cast<int>(state.round.ura_dora_indicators[d]);
         if (ui >= 0 && ui < kTileTypesWithRed) {
             ++ura_mult[v72_detail::dora_next_face(to_tile_type(ui))];
@@ -785,9 +811,11 @@ inline void encode_priv_tokens_v72(
         const int row = 35 + o;
         int cnt34[kTileTypes];
         int red_cnt = 0;
+        int opp_dora = 0;
         int ura_cnt = 0;
         for (int f = 0; f < kTileTypes; ++f) {
             cnt34[f] = static_cast<int>(state.players.hand[op][f]);
+            opp_dora += cnt34[f] * dora_mult[f];
             ura_cnt += cnt34[f] * ura_mult[f];
         }
         for (int r = 34; r < kTileTypesWithRed; ++r) {
@@ -819,7 +847,7 @@ inline void encode_priv_tokens_v72(
         put(row, 98, tenpai ? 1.0F : 0.0F);
         put(row, 99, is_furiten(state.players, op) ? 1.0F : 0.0F);
         put(row, 100, clampf(static_cast<float>(red_cnt) / 3.0F, 0.0F, 1.0F));
-        put(row, 101, clampf(static_cast<float>(red_cnt) / 8.0F, 0.0F, 1.0F));
+        put(row, 101, clampf(static_cast<float>(opp_dora) / 8.0F, 0.0F, 1.0F));
         put(row, 102, clampf(static_cast<float>(ura_cnt) / 8.0F, 0.0F, 1.0F));
         put(row, 103, clampf(static_cast<float>(hero_deal_in_cnt) / 14.0F, 0.0F, 1.0F));
     }

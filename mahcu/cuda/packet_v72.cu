@@ -555,33 +555,53 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                         u32 kd = kPubEvPon;
                         u32 t37 = 0U;
                         u32 lo = 0U;
-                        if (m_idx[p] < static_cast<int>(ws.mc[p]) && m_idx[p] < kMaxMelds) {
-                            const u16 mw = ws.melds[p][m_idx[p]++];
-                            if (!meld_is_empty(mw)) {
-                                const int tf = meld_target_type(mw);
-                                t37 = static_cast<u32>(meld_target_tile(mw));
-                                lo = static_cast<u32>(tf);
-                                if (meld_is_chi(mw)) {
-                                    kd = kPubEvChi;
-                                    lo = static_cast<u32>(
-                                        clamp_int(tf - chi_index(meld_action(mw)), 0, 33)
-                                    );
-                                } else if (meld_is_closed_kan(mw)) {
-                                    kd = kPubEvAnkan;
-                                } else if (meld_is_added_kan(mw)) {
+                        bool is_kakan_upgrade = false;
+                        if (is_self_kan_action(act)) {
+                            const int kf = act - kTileTypesWithRed;
+                            const int mc = static_cast<int>(ws.mc[p]);
+                            const int scan_lim = (m_idx[p] < mc) ? m_idx[p] : mc;
+                            for (int sm = 0; sm < scan_lim && sm < kMaxMelds; ++sm) {
+                                const u16 prev_mw = ws.melds[p][sm];
+                                if (meld_is_added_kan(prev_mw) && meld_target_type(prev_mw) == kf) {
+                                    is_kakan_upgrade = true;
                                     kd = kPubEvKakan;
-                                } else if (meld_is_kan(mw)) {
-                                    kd = kPubEvDaiminkan;
+                                    t37 = static_cast<u32>(kf);
+                                    lo = static_cast<u32>(kf);
+                                    break;
                                 }
                             }
-                        } else if (is_self_kan_action(act)) {
-                            kd = kPubEvAnkan;
-                            t37 = static_cast<u32>(act - kTileTypesWithRed);
-                            lo = t37;
-                        } else if (act == kActionOpenKan) {
-                            kd = kPubEvDaiminkan;
-                        } else if (is_chi_action(act)) {
-                            kd = kPubEvChi;
+                        }
+                        if (!is_kakan_upgrade) {
+                            if (m_idx[p] < static_cast<int>(ws.mc[p]) && m_idx[p] < kMaxMelds) {
+                                const u16 mw = ws.melds[p][m_idx[p]++];
+                                if (!meld_is_empty(mw)) {
+                                    const int tf = meld_target_type(mw);
+                                    t37 = static_cast<u32>(meld_target_tile(mw));
+                                    lo = static_cast<u32>(tf);
+                                    if (meld_is_chi(mw)) {
+                                        kd = kPubEvChi;
+                                        lo = static_cast<u32>(
+                                            clamp_int(tf - chi_index(meld_action(mw)), 0, 33)
+                                        );
+                                    } else if (meld_is_closed_kan(mw)) {
+                                        kd = kPubEvAnkan;
+                                    } else if (meld_is_added_kan(mw)) {
+                                        kd = (act == kActionPon || act == kActionPonRed)
+                                            ? kPubEvPon
+                                            : kPubEvKakan;
+                                    } else if (meld_is_kan(mw)) {
+                                        kd = kPubEvDaiminkan;
+                                    }
+                                }
+                            } else if (is_self_kan_action(act)) {
+                                kd = kPubEvAnkan;
+                                t37 = static_cast<u32>(act - kTileTypesWithRed);
+                                lo = t37;
+                            } else if (act == kActionOpenKan) {
+                                kd = kPubEvDaiminkan;
+                            } else if (is_chi_action(act)) {
+                                kd = kPubEvChi;
+                            }
                         }
                         push(rel, kd, t37, any_rii, tb, lo);
                         if (kd == kPubEvAnkan) {
@@ -771,6 +791,7 @@ struct alignas(16) PrivWarpScratch {
     u8 unseen_bag[kTileTypes];  // live wall + unseen dead wall (exact match to search/B-Net!)
     u8 wall_red_mask;
     u8 unseen_red_mask;
+    u8 dora_mult[kTileTypes];
     u8 ura_mult[kTileTypes];
     u8 mc[kPlayers];
     u8 furiten[kPlayers];
@@ -819,6 +840,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
     for (int f = lane; f < kTileTypes; f += 32) {
         ws.wall_bag[f] = 0U;
         ws.unseen_bag[f] = 0U;
+        ws.dora_mult[f] = 0U;
         ws.ura_mult[f] = 0U;
     }
     __syncwarp();
@@ -902,6 +924,10 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             ws.unseen_rem = urem;
             const fast::ColdMeta& cm = batch.cold[game];
             for (int d = 0; d < n_dora; ++d) {
+                const int di = static_cast<int>(cm.dora_indicators[d]);
+                if (di >= 0 && di < kTileTypesWithRed) {
+                    ws.dora_mult[v72_detail::dora_next_face(to_tile_type(di))] += 1U;
+                }
                 const int ui = static_cast<int>(cm.ura_dora_indicators[d]);
                 if (ui >= 0 && ui < kTileTypesWithRed) {
                     ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
@@ -1000,6 +1026,10 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             ws.unseen_red_mask = urm;
             ws.unseen_rem = urem;
             for (int d = 0; d < n_dora; ++d) {
+                const int di = static_cast<int>(st.round.dora_indicators[d]);
+                if (di >= 0 && di < kTileTypesWithRed) {
+                    ws.dora_mult[v72_detail::dora_next_face(to_tile_type(di))] += 1U;
+                }
                 const int ui = static_cast<int>(st.round.ura_dora_indicators[d]);
                 if (ui >= 0 && ui < kTileTypesWithRed) {
                     ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
@@ -1051,10 +1081,12 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             const int op = (actor + 1 + o) & 3;
             u16* r = dst104 + (35 + o) * kPrivTokenWidthV72;
             const int opp_sh = opp_shanten_dev(tables, ws.hand[op], static_cast<int>(ws.mc[op]));
+            int opp_dora = 0;
             int ura_cnt = 0;
             int wait_live = 0;
             const u64 wm = ws.cw[op];
             for (int f = 0; f < kTileTypes; ++f) {
+                opp_dora += static_cast<int>(ws.hand[op][f]) * static_cast<int>(ws.dora_mult[f]);
                 ura_cnt += static_cast<int>(ws.hand[op][f]) * static_cast<int>(ws.ura_mult[f]);
                 if (((wm >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
                     wait_live += static_cast<int>(ws.wall_bag[f]);
@@ -1066,7 +1098,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             r[98] = f2bf(wm != 0ULL ? 1.0F : 0.0F);
             r[99] = f2bf(ws.furiten[op] != 0U ? 1.0F : 0.0F);
             r[100] = f2bf(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
-            r[101] = f2bf(clamp01(static_cast<float>(red_cnt) * 0.125F));
+            r[101] = f2bf(clamp01(static_cast<float>(opp_dora) * 0.125F));
             r[102] = f2bf(clamp01(static_cast<float>(ura_cnt) * 0.125F));
             r[103] = f2bf(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
         }

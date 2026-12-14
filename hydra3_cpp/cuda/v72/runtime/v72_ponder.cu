@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_ponder.hpp"
+#include "mahcu/evaluate.hpp"
 #include "mahcu/rules.hpp"
 #include "mahcu/shanten.hpp"
 
@@ -92,6 +93,12 @@ mahcu::State make_speculative_call_state(
         st.players.river[opp_seat][r_idx] = mahcu::river_pack_discard(tile37, false, false);
         st.players.discard_counts[opp_seat] = static_cast<mahcu::i8>(r_idx + 1);
     }
+    if (st.round.round_step < mahcu::kActionHistoryLength) {
+        const int rs = st.round.round_step++;
+        st.round.action_history[0][rs] = static_cast<mahcu::i8>(opp_seat);
+        st.round.action_history[1][rs] = static_cast<mahcu::i8>(tile37);
+        st.round.action_history[2][rs] = 0;  // tedashi
+    }
     st.current_player = static_cast<mahcu::i8>(hero);
     st.round.last_player = static_cast<mahcu::i8>(opp_seat);
     st.round.target = static_cast<mahcu::i8>(tile37);
@@ -102,12 +109,28 @@ mahcu::State make_speculative_call_state(
     const int live_left =
         static_cast<int>(st.round.next_deck_ix) - static_cast<int>(st.round.last_deck_ix) + 1;
 
-    // Check Ron legality (non-furiten + hand completes on face)
+    // Check Ron legality (non-furiten + hand completes on face + exact yaku or houtei check)
     bool can_win[mahcu::kTileTypes]{};
     mahcu::hand_can_win_all(tables, st.players.hand_with_red[hero], can_win);
     if (can_win[face] && !mahcu::is_furiten(st.players, hero)) {
-        mask[mahcu::kActionRon] = 1U;
-        has_non_pass_out = true;
+        mahcu::i8 dora_z[mahcu::kTileTypes]{};
+        const auto yv = mahcu::judge_hand(
+            tables,
+            st,
+            mahcu::RuleConfig::tenhou_houou(),
+            hero,
+            true,
+            tile37,
+            dora_z
+        );
+        if (yv.has_yaku || live_left <= 0) {
+            mask[mahcu::kActionRon] = 1U;
+            has_non_pass_out = true;
+        }
+    }
+    int total_kans = 0;
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        total_kans += static_cast<int>(st.players.n_kan[p]);
     }
     // Check Pon / OpenKan / Chi legality (only when hero is not in Riichi and wall > 0)
     if (!st.players.riichi[hero] && live_left > 0) {
@@ -125,7 +148,7 @@ mahcu::State make_speculative_call_state(
             }
             has_non_pass_out = true;
         }
-        if (hcnt >= 3 && st.round.n_kan_doras < 4) {
+        if (hcnt >= 3 && total_kans < mahcu::kMaxKansPerRound) {
             mask[mahcu::kActionOpenKan] = 1U;
             has_non_pass_out = true;
         }
@@ -171,6 +194,7 @@ std::uint64_t v72_public_state_hash(const mahcu::State& st, int hero_seat) noexc
     hash_mix(h, static_cast<U64>(static_cast<int>(st.round.target) + 8));
     hash_mix(h, static_cast<U64>(static_cast<int>(st.round.last_draw) + 8));
     hash_mix(h, static_cast<U64>(st.round.n_kan_doras));
+    hash_mix(h, static_cast<U64>(st.round.round_step));
 
     // Hero's own hand (strictly hero-only — NEVER touches opponent hands or hidden deck!)
     for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {

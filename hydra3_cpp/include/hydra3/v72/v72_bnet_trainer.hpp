@@ -21,7 +21,7 @@ struct V72BNetTrainConfig {
     int steps = 2000;
     int warmup_ticks = 8;
     int rollout_stride = 2;  // 1..4 turns between B-Net training batches (reduces kyoku echo)
-    int reset_every_ticks = 256;
+    int reset_every_ticks = 0;  // natural per-lane reset_done_lanes avoids 128-step NLL sawtooth
     float rollout_temp = 1.0F;
     float ood_eps = 0.12F;  // Ataraxos 1-3-ply OOD random-legal perturbation probability
     float cond_dropout = 0.20F;

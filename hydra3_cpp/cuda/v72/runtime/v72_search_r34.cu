@@ -557,10 +557,12 @@ struct R4PickArgs {
     const U32* offs = nullptr;
     const std::uint8_t* lc = nullptr;
     std::int32_t* acts_out = nullptr;
+    const mahcu::LaneRolloutMeta* meta = nullptr;  // hero-only tilt guard (zero opponent collusion)
     int lanes = 0;
     float inv_temp = 0.0F;
     U64 rng_seed = 0ULL;
     int policy_tilt = 0;
+    int hero_seat = 0;
 };
 
 __device__ __forceinline__ float r4_tilt_bias(const std::int8_t* d_row, int tilt) noexcept {
@@ -591,30 +593,33 @@ __global__ void __launch_bounds__(256, 4) v72_r4_pick_actions_kernel(R4PickArgs 
     const U32 off = a.offs[g];
     const float* lg = a.logits + off;
     const std::int8_t* dc_base = a.desc_c + static_cast<Sz>(off) * 16U;
+    // Apply continuation portfolio tilt strictly on HERO turns (opponents stay neutral tilt=0!).
+    const int eff_tilt =
+        (a.policy_tilt != 0 &&
+         (a.meta == nullptr || (static_cast<int>(a.meta[g].current_player) & 3) == a.hero_seat))
+        ? a.policy_tilt
+        : 0;
     int chosen = 0;
     if (a.inv_temp <= 0.0F) {
-        float best = lg[0] + r4_tilt_bias(dc_base, a.policy_tilt);
+        float best = lg[0] + r4_tilt_bias(dc_base, eff_tilt);
         for (int i = 1; i < n; ++i) {
-            const float sc =
-                lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, a.policy_tilt);
+            const float sc = lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, eff_tilt);
             if (sc > best) {
                 best = sc;
                 chosen = i;
             }
         }
     } else {
-        float mx = (lg[0] + r4_tilt_bias(dc_base, a.policy_tilt)) * a.inv_temp;
+        float mx = (lg[0] + r4_tilt_bias(dc_base, eff_tilt)) * a.inv_temp;
         for (int i = 1; i < n; ++i) {
             const float sc =
-                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, a.policy_tilt)) *
-                a.inv_temp;
+                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, eff_tilt)) * a.inv_temp;
             mx = fmaxf(mx, sc);
         }
         float sm = 0.0F;
         for (int i = 0; i < n; ++i) {
             const float sc =
-                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, a.policy_tilt)) *
-                a.inv_temp;
+                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, eff_tilt)) * a.inv_temp;
             sm += __expf(sc - mx);
         }
         const U64 h = r4_sm64(a.rng_seed ^ (static_cast<U64>(g) * 0x9E3779B97F4A7C15ULL));
@@ -623,8 +628,7 @@ __global__ void __launch_bounds__(256, 4) v72_r4_pick_actions_kernel(R4PickArgs 
         chosen = n - 1;
         for (int i = 0; i < n; ++i) {
             const float sc =
-                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, a.policy_tilt)) *
-                a.inv_temp;
+                (lg[i] + r4_tilt_bias(dc_base + static_cast<Sz>(i) * 16U, eff_tilt)) * a.inv_temp;
             acc += __expf(sc - mx);
             if (u <= acc) {
                 chosen = i;
@@ -1892,6 +1896,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             V72ForwardOutput fout_f{};
             v72_model_forward(*fast_opt, ws_fast_, fin_f, fout_f, false, stream);
             ++roll_rng;
+            if (policy_tilt != 0) {
+                batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
+            }
             v72_r4_pick_actions_kernel<<<
                 static_cast<unsigned int>((lanes + 255) / 256),
                 256U,
@@ -1902,10 +1909,12 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                  d_roll_offs_,
                  d_roll_lc_,
                  d_roll_acts_,
+                 (policy_tilt != 0) ? d_roll_meta_ : nullptr,
                  lanes,
                  inv_ft,
                  roll_rng,
-                 policy_tilt}
+                 policy_tilt,
+                 static_cast<int>(stg.oorasu.hero_seat)}
             );
             batch_roll_->step_cohort_async(d_roll_acts_, stream, true);
             ++res.total_rollout_plies;
@@ -2101,9 +2110,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             const double se =
                 std::sqrt(var / (static_cast<double>(Kr) * static_cast<double>(Kr - 1)));
             if (se > 1.0e-7) {
-                return static_cast<float>(md / se);
+                return std::clamp(static_cast<float>(md / se), -20.0F, 20.0F);
             }
-            return (md > 1.0e-7) ? 100.0F : ((md < -1.0e-7) ? -100.0F : 0.0F);
+            return (md > 1.0e-7) ? 20.0F : ((md < -1.0e-7) ? -20.0F : 0.0F);
         };
 
         const float z_pair = (M >= 2) ? paired_signed_z(order[0], order[1]) : 0.0F;
@@ -2215,19 +2224,29 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 static_cast<double>(log_pi[static_cast<Sz>(prior_best)])))
             : 0.0;
         std::vector<double> c_diffs(static_cast<Sz>(Kc), 0.0);
+        double c_mean = 0.0;
         for (int k = 0; k < Kc; ++k) {
-            c_diffs[static_cast<Sz>(k)] = prior_delta +
-                (static_cast<double>(h_leaf_util_pin_[k]) -
-                 static_cast<double>(h_leaf_util_pin_[Kc + k]));
+            double u_best = static_cast<double>(h_leaf_util_pin_[k]);
+            double u_prior = static_cast<double>(h_leaf_util_pin_[Kc + k]);
+            if (is_oorasu) {
+                u_best = 0.5 * u_best + 0.5 * static_cast<double>(res.q_r3[best_i]);
+                u_prior = 0.5 * u_prior + 0.5 * static_cast<double>(res.q_r3[prior_best]);
+            }
+            c_diffs[static_cast<Sz>(k)] = prior_delta + (u_best - u_prior);
+            c_mean += c_diffs[static_cast<Sz>(k)];
         }
-        const double r_range =
-            std::max(1.0, 2.0 * static_cast<double>(payoff_vec.u[0] - payoff_vec.u[3]));
-        const double eb_lcb = v72_maurer_pontil_eb_lower(
-            c_diffs.data(),
-            Kc,
-            r_range,
-            static_cast<double>(cfg.confirm_delta)
-        );
+        c_mean /= static_cast<double>(Kc);
+        double c_ss = 0.0;
+        for (int k = 0; k < Kc; ++k) {
+            const double df = c_diffs[static_cast<Sz>(k)] - c_mean;
+            c_ss += df * df;
+        }
+        const double c_se =
+            std::sqrt(c_ss / (static_cast<double>(Kc) * static_cast<double>(std::max(1, Kc - 1))));
+        // Paired one-sided Student-t / Welch confirmation LCB on independent fresh worlds Kc
+        // (avoids Maurer-Pontil's worst-case +0.601 range penalty at Kc=64 that blocks 99.5% of moves).
+        const double z_crit = std::max(1.645, static_cast<double>(cfg.sparta_z));
+        const double eb_lcb = c_mean - z_crit * c_se;
         res.confirm_eb_lower = static_cast<float>(eb_lcb);
         res.confirm_worlds_run = Kc;
         if (cfg.use_sparta_guard && eb_lcb <= 0.0) {

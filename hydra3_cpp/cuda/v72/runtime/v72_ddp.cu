@@ -985,6 +985,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         std::unique_ptr<mahcu::CudaBatch> batch;
         V72ModelParams actor, actor_bc, actor_ema, privq, privq_ema;
         V72ModelWorkspace ws_a, ws_q;
+        V72OptState opt_a_muon, opt_q_muon;
         float *am = nullptr, *av = nullptr, *agn = nullptr;
         float *qm = nullptr, *qv = nullptr, *qgn = nullptr;
         U32 *anf = nullptr, *qnf = nullptr;
@@ -1164,14 +1165,19 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             ck(cudaMalloc(&p, n * sizeof(*p)), "ddp rl mal");
             ck(cudaMemset(p, 0, n * sizeof(*p)), "ddp rl memset");
         };
-        mal(rk.am, rk.actor.total_numel);
-        mal(rk.av, rk.actor.total_numel);
-        mal(rk.agn, 4U);
-        mal(rk.anf, 1U);
-        mal(rk.qm, rk.privq.total_numel);
-        mal(rk.qv, rk.privq.total_numel);
-        mal(rk.qgn, 4U);
-        mal(rk.qnf, 1U);
+        if (cfg.use_muon) {
+            rk.opt_a_muon.allocate(rk.actor);
+            rk.opt_q_muon.allocate(rk.privq);
+        } else {
+            mal(rk.am, rk.actor.total_numel);
+            mal(rk.av, rk.actor.total_numel);
+            mal(rk.agn, 4U);
+            mal(rk.anf, 1U);
+            mal(rk.qm, rk.privq.total_numel);
+            mal(rk.qv, rk.privq.total_numel);
+            mal(rk.qgn, 4U);
+            mal(rk.qnf, 1U);
+        }
         mal(rk.tok71, b * 39U * 64U);
         mal(rk.desc_d, b * static_cast<Sz>(kMaxActV71) * 16U);
         mal(rk.b2_wait_u64, b * 3U);
@@ -1410,6 +1416,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
               );
         const float cur_ent_scale =
             ent_scale_ddp(cfg.ent_scale, cfg.ent_scale_end, rl_gen, total_rl_gens);
+        const float cur_kl_unif =
+            ent_scale_ddp(cfg.kl_unif_beta, cfg.kl_unif_end, rl_gen, total_rl_gens);
         const float frac = (cfg.alpha_q_warmup_gens > 0)
             ? std::min(
                   1.0F,
@@ -1437,7 +1445,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         run_ranks(devs, test_same_gpu, [&](int r) {
             auto& rk = *ranks[static_cast<Sz>(r)];
             ck(cudaMemsetAsync(rk.style6, 0, 6U * sizeof(U32), rk.stream), "ddp zero st6");
-            ck(cudaMemsetAsync(rk.game4, 0, 4U * sizeof(U32), rk.stream), "ddp zero gm4");
+            if (gen == 1) {
+                ck(cudaMemsetAsync(rk.game4, 0, 4U * sizeof(U32), rk.stream), "ddp zero gm4");
+            }
             const float inv_tau = (cfg.rollout_temp > 1.0e-4F) ? (1.0F / cfg.rollout_temp) : 0.0F;
             for (int t = 0; t < T; ++t) {
                 const Sz tu = static_cast<Sz>(t);
@@ -1696,7 +1706,13 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 );
             }
             launch_v72_gae_4seat_semimdp(
-                {T, B, eff_gamma, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
+                {T,
+                 B,
+                 eff_gamma,
+                 cfg.gae_lambda,
+                 cfg.uma_lambda,
+                 cfg.utility_mode,
+                 cfg.use_q_boost},
                 {rk.actor_seat,
                  rk.valid_step,
                  rk.rew4,
@@ -1789,6 +1805,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         rc.batch = B;
                         rc.kl_ema_beta = eff_kl_ema;
                         rc.kl_bc_beta = eff_kl_bc;
+                        rc.kl_old_beta = cfg.kl_old_beta;
+                        rc.kl_unif_beta = cur_kl_unif;
                         rc.ent_alpha0 *= cur_ent_scale;
                         rc.ent_alpha1 *= cur_ent_scale;
                         rc.ent_alpha2 *= cur_ent_scale;
@@ -1844,19 +1862,30 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ++a_step;
                 run_ranks(devs, test_same_gpu, [&](int r) {
                     auto& rk = *ranks[static_cast<Sz>(r)];
-                    step_adam(
-                        rk.actor,
-                        rk.am,
-                        rk.av,
-                        rk.agn,
-                        rk.anf,
-                        need_bc_anchor_wd ? rk.actor_bc.master_f32 : nullptr,
-                        cur_actor_lr,
-                        cfg.actor_anchor_wd,
-                        cfg.max_grad_norm,
-                        a_step,
-                        rk.stream
-                    );
+                    if (cfg.use_muon) {
+                        V72OptConfig ocfg{};
+                        ocfg.lr_muon = cur_actor_lr * cfg.muon_lr_ratio;
+                        ocfg.lr_adamw = cur_actor_lr;
+                        ocfg.muon_wd = cfg.muon_wd;
+                        ocfg.adam_wd = cfg.actor_anchor_wd;
+                        ocfg.max_grad_norm = cfg.max_grad_norm;
+                        ocfg.step_idx = a_step;
+                        v72_model_optimizer_step(rk.actor, rk.opt_a_muon, rk.ws_a, ocfg, rk.stream);
+                    } else {
+                        step_adam(
+                            rk.actor,
+                            rk.am,
+                            rk.av,
+                            rk.agn,
+                            rk.anf,
+                            need_bc_anchor_wd ? rk.actor_bc.master_f32 : nullptr,
+                            cur_actor_lr,
+                            cfg.actor_anchor_wd,
+                            cfg.max_grad_norm,
+                            a_step,
+                            rk.stream
+                        );
+                    }
                 });
             }
         }
@@ -1936,10 +1965,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72LossTargets qt{};
                         qt.q_targets = rk.qt_mb;
                         qt.q_mask = rk.qm_mb;
-                        qt.q_weight = cfg.dist_q_rank4 ? (0.25F * inv_mb_w) : inv_mb_w;
+                        qt.q_weight = cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb_w) : inv_mb_w;
                         qt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr;
                         qt.q_rank4_mask = cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr;
-                        qt.q_rank4_weight = cfg.dist_q_rank4 ? inv_mb_w : 0.0F;
+                        qt.q_rank4_weight = cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_mb_w) : 0.0F;
                         qt.rank4_soft_targets = rk.rk4_soft + tu * b * 16U;
                         qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_mb_w;
                         qt.hlgauss_targets = rk.hlg + tu * b;
@@ -1959,19 +1988,30 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ++q_step;
                 run_ranks(devs, test_same_gpu, [&](int r) {
                     auto& rk = *ranks[static_cast<Sz>(r)];
-                    step_adam(
-                        rk.privq,
-                        rk.qm,
-                        rk.qv,
-                        rk.qgn,
-                        rk.qnf,
-                        nullptr,
-                        cur_critic_lr,
-                        cfg.critic_wd,
-                        cfg.max_grad_norm,
-                        q_step,
-                        rk.stream
-                    );
+                    if (cfg.use_muon) {
+                        V72OptConfig ocfg{};
+                        ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
+                        ocfg.lr_adamw = cur_critic_lr;
+                        ocfg.muon_wd = cfg.muon_wd;
+                        ocfg.adam_wd = cfg.critic_wd;
+                        ocfg.max_grad_norm = cfg.max_grad_norm;
+                        ocfg.step_idx = q_step;
+                        v72_model_optimizer_step(rk.privq, rk.opt_q_muon, rk.ws_q, ocfg, rk.stream);
+                    } else {
+                        step_adam(
+                            rk.privq,
+                            rk.qm,
+                            rk.qv,
+                            rk.qgn,
+                            rk.qnf,
+                            nullptr,
+                            cur_critic_lr,
+                            cfg.critic_wd,
+                            cfg.max_grad_norm,
+                            q_step,
+                            rk.stream
+                        );
+                    }
                 });
             }
         }
@@ -2037,9 +2077,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                        r0.stream
                    ),
                    "ddp ppod6");
-                ck(cudaMemcpyAsync(r0.h_m16 + 21, r0.agn, 4U, cudaMemcpyDeviceToHost, r0.stream),
+                const float* agn_p = cfg.use_muon ? r0.opt_a_muon.grad_norm_sq_dev : r0.agn;
+                const U32* anf_p = cfg.use_muon ? r0.opt_a_muon.nonfinite_dev : r0.anf;
+                ck(cudaMemcpyAsync(r0.h_m16 + 21, agn_p, 4U, cudaMemcpyDeviceToHost, r0.stream),
                    "ddp agn");
-                ck(cudaMemcpyAsync(r0.h_u16 + 11, r0.anf, 4U, cudaMemcpyDeviceToHost, r0.stream),
+                ck(cudaMemcpyAsync(r0.h_u16 + 11, anf_p, 4U, cudaMemcpyDeviceToHost, r0.stream),
                    "ddp anf");
             } else {
                 for (int k = 0; k < 28; ++k) {
@@ -2047,15 +2089,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 }
                 r0.h_u16[11] = 0U;
             }
+            const float* qgn_p = cfg.use_muon ? r0.opt_q_muon.grad_norm_sq_dev : r0.qgn;
+            const U32* qnf_p = cfg.use_muon ? r0.opt_q_muon.nonfinite_dev : r0.qnf;
             ck(cudaMemcpyAsync(r0.h_m16 + 8, r0.cl7, 7U * 4U, cudaMemcpyDeviceToHost, r0.stream),
                "ddp cl7");
-            ck(cudaMemcpyAsync(r0.h_m16 + 22, r0.qgn, 4U, cudaMemcpyDeviceToHost, r0.stream),
+            ck(cudaMemcpyAsync(r0.h_m16 + 22, qgn_p, 4U, cudaMemcpyDeviceToHost, r0.stream),
                "ddp qgn");
             ck(cudaMemcpyAsync(r0.h_u16 + 1, r0.style6, 6U * 4U, cudaMemcpyDeviceToHost, r0.stream),
                "ddp st6");
             ck(cudaMemcpyAsync(r0.h_u16 + 7, r0.game4, 4U * 4U, cudaMemcpyDeviceToHost, r0.stream),
                "ddp gm4");
-            ck(cudaMemcpyAsync(r0.h_u16 + 12, r0.qnf, 4U, cudaMemcpyDeviceToHost, r0.stream),
+            ck(cudaMemsetAsync(r0.game4, 0, 4U * sizeof(U32), r0.stream), "ddp zero gm4");
+            ck(cudaMemcpyAsync(r0.h_u16 + 12, qnf_p, 4U, cudaMemcpyDeviceToHost, r0.stream),
                "ddp qnf");
             ck(cudaStreamSynchronize(r0.stream), "ddp rl log sync");
 
@@ -2146,8 +2191,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             if (logf) {
                 logf << "{\"gen\":" << gen << ",\"gpus\":" << W
                      << ",\"decisions\":" << summary.total_decisions << ",\"alpha_q\":" << alpha_q
-                     << ",\"gamma\":" << eff_gamma << ",\"utility_mode\":\""
-                     << v72_utility_mode_name(cfg.utility_mode)
+                     << ",\"gamma\":" << eff_gamma
+                     << ",\"dr_cv\":" << (cfg.dr_control_variate ? "true" : "false")
+                     << ",\"use_muon\":" << (cfg.use_muon ? "true" : "false")
+                     << ",\"utility_mode\":\"" << v72_utility_mode_name(cfg.utility_mode)
                      << "\",\"from_scratch\":" << (is_scratch ? "true" : "false")
                      << ",\"ep0_init_kl\":" << gen_ep0_kl << ",\"approx_kl\":" << approx_kl
                      << ",\"kl_ema\":" << kl_ema << ",\"kl_bc\":" << kl_bc
@@ -2206,7 +2253,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     summary.decisions_per_sec =
         (sec > 1.0e-6) ? (static_cast<double>(summary.total_decisions) / sec) : 0.0;
     ck(cudaSetDevice(ranks[0]->dev), "ddp rl save dev");
+    ranks[0]->actor.save_safetensors(cfg.out_dir + "/actor.latest.safetensors", false);
     ranks[0]->actor.save_safetensors(cfg.out_dir + "/actor.ema.safetensors", true);
+    ranks[0]->privq.save_safetensors(cfg.out_dir + "/privq.latest.safetensors", false);
     ranks[0]->privq.save_safetensors(cfg.out_dir + "/privq.ema.safetensors", true);
     return summary;
 }

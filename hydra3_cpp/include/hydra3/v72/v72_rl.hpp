@@ -41,6 +41,8 @@ struct RlRegV72Config {
     int batch = 0;
     float kl_ema_beta = 0.04F;
     float kl_bc_beta = 0.015F;
+    float kl_old_beta = 0.0F;  // explicit VRPO/MMD KL(pi_theta || pi_old) trust-region gradient
+    float kl_unif_beta = 0.0F;  // explicit VRPO KL(pi_theta || Uniform) penalty (non-win states)
     float ent_alpha0 = 4.0e-4F;  // discard
     float ent_alpha1 = 4.0e-4F;  // riichi choice
     float ent_alpha2 = 6.0e-4F;  // meld call
@@ -330,11 +332,21 @@ struct V72RlConfig {
     float adv_clip = 5.0F;
     float kl_ema_beta = 0.04F;
     float kl_bc_beta = 0.015F;
+    float kl_old_beta = 0.0F;  // explicit KL(pi_theta || pi_old) penalty (VRPO / MMD-PPO)
+    float kl_unif_beta = 0.0F;  // explicit KL(pi_theta || Uniform) penalty (VRPO alpha_base)
+    float kl_unif_end = -1.0F;  // <0 => constant kl_unif_beta; >=0 => cosine decay to kl_unif_end
     float ent_scale = 1.0F;  // multiplier on win-masked 4-cat entropy bonus (1.0 = ADR-026 default)
     float ent_scale_end = -1.0F;  // <0 => constant ent_scale; >=0 => cosine anneal to ent_scale_end
     float rollout_temp = 1.0F;
     float ema_beta = 0.995F;
     float gamma = -1.0F;  // <0 => auto (1.0F for undiscounted dist_q_rank4, else 0.995F)
+    float gae_lambda = 0.95F;  // Semi-MDP GAE / Q-Boosted Expected-SARSA(lambda) trace decay
+    float q_rk4_weight = 0.25F;  // dist-q-rank4 CE weight (rebalanced so Q-Boosting MSE dominates)
+    float q_mse_weight = 1.50F;  // dist-q-rank4 Expected-SARSA scalar utility MSE weight
+    bool use_muon =
+        false;  // Polar-Express BF16 MuonV72 on 2D matrices + Cautious-AdamW on 1D/heads
+    float muon_lr_ratio = 3.0F;  // lr_muon = lr * muon_lr_ratio when use_muon is active
+    float muon_wd = 0.01F;  // cautious weight decay for Muon 2D matrices
     int ref_reset_every =
         0;  // NashPG periodic hard ref snapshot cadence in RL gens (0 => cont EMA)
     float b1_weight = 0.10F;

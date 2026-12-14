@@ -252,6 +252,9 @@ pub fn augment_decision_s3_v72(
         if token_width >= 96 {
             const SUIT_BF16: [u16; 3] = [0x0000, 0x3EAB, 0x3F2B]; // 0.0, 1/3, 2/3 in BF16
             for m in 0..4usize {
+                if tokens_bf16[base + 65 + m * 6] == 0 {
+                    continue; // empty meld slot: keep suit col 0.0 untouched
+                }
                 let col = base + 65 + m * 6 + 1;
                 let v = tokens_bf16[col];
                 if v == SUIT_BF16[0] {

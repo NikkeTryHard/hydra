@@ -529,8 +529,10 @@ TEST(V72SearchR34, FrontierUraDoraDpStratifiedResidualMaurerPontilAndPortfolio) 
     EXPECT_GE(r.best_continuation_policy, 0);
     EXPECT_LE(r.best_continuation_policy, 2);
     EXPECT_TRUE(std::isfinite(r.base.v_god));
+    EXPECT_LE(std::fabs(r.sparta_z_vs_prior), 20.001F);
+    EXPECT_TRUE(std::isfinite(r.confirm_eb_lower));
     std::printf(
-        "[Frontier Search R4] ura_err=%.2e strat_ok=%d pol=%d confirm_k=%d eb_lcb=%+.3f\n",
+        "[Frontier Search R4] ura_err=%.2e strat_ok=%d pol=%d confirm_k=%d welch_lcb=%+.3f\n",
         max_ura_err,
         r.stratified_used ? 1 : 0,
         r.best_continuation_policy,

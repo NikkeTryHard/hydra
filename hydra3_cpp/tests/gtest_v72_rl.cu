@@ -820,10 +820,11 @@ TEST(V72Rl, SemiMdpActRank4BootstrapPopulatesAllFourSeatsAndPreservesTerminal) {
         cudaSuccess
     );
 
-    // Lane 0, t=0 (act=0): all 4 seats rel=0..3 must match sharp[0..3]!
+    // Lane 0: non-terminal truncated horizon -> MUST preserve post-horizon h_boot (0.25 uniform),
+    //         NEVER clobbered by earlier in-horizon v_rk4_act[t_last] (which caused zero TD error)!
     for (std::size_t rel = 0U; rel < 4U; ++rel) {
         for (std::size_t r = 0U; r < 4U; ++r) {
-            EXPECT_NEAR(h_rk4_out[(0U * B + 0U) * 16U + rel * 4U + r], sharp[rel][r], 1.0e-6F);
+            EXPECT_NEAR(h_rk4_out[(0U * B + 0U) * 16U + rel * 4U + r], 0.25F, 1.0e-6F);
         }
     }
     // Lane 1, t=0 (act=0): exact terminal one-hot ranks {3, 2, 1, 0}!
@@ -1153,6 +1154,238 @@ TEST(V72Rl, UndiscountedEpisodicGammaOneEliminatesBellmanDrift) {
     // At gamma=0.995F, leading seat gets spurious negative bias and trailing seat gets positive bias!
     EXPECT_LT(adv_g995[0], -0.03F);
     EXPECT_GT(adv_g995[1], +0.03F);
+}
+
+TEST(V72Rl, Batch2VrpoKlOldKlUnifGradSemimdpBootRank4AndMuonSmoke) {
+    // 1. Exact finite-difference verification of kl_old_beta & kl_unif_beta softmax gradients!
+    //    L(z) = kl_old * sum_a p_a (log p_a - log q_a) + kl_unif * sum_a p_a (log p_a + log A)
+    constexpr int A = 3;
+    const float logits_h[A] = {0.7F, -0.3F, 0.2F};
+    const float old_logits[A] = {-0.2F, 0.5F, 0.1F};
+    float old_lp_h[A];
+    {
+        const float mx = std::max({old_logits[0], old_logits[1], old_logits[2]});
+        float sm = 0.0F;
+        for (int a = 0; a < A; ++a) {
+            sm += std::exp(old_logits[a] - mx);
+        }
+        const float lse = mx + std::log(sm);
+        for (int a = 0; a < A; ++a) {
+            old_lp_h[a] = old_logits[a] - lse;
+        }
+    }
+    const float kl_old_b = 0.25F;
+    const float kl_unif_b = 0.10F;
+    auto eval_reg_loss = [&](const float z[A]) -> double {
+        double mx = std::max({z[0], z[1], z[2]});
+        double sm = 0.0;
+        for (int a = 0; a < A; ++a) {
+            sm += std::exp(static_cast<double>(z[a]) - mx);
+        }
+        const double lse = mx + std::log(sm);
+        double kl_old = 0.0;
+        double kl_unif = 0.0;
+        for (int a = 0; a < A; ++a) {
+            const double lp = static_cast<double>(z[a]) - lse;
+            const double p = std::exp(lp);
+            kl_old += p * (lp - static_cast<double>(old_lp_h[a]));
+            kl_unif += p * (lp + std::log(static_cast<double>(A)));
+        }
+        return static_cast<double>(kl_old_b) * kl_old + static_cast<double>(kl_unif_b) * kl_unif;
+    };
+
+    U32* d_off = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_cw = nullptr;
+    float *d_l = nullptr, *d_olp = nullptr, *d_dl = nullptr, *d_m6 = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_off, 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, 1U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cw, 1U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_l, A * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_olp, A * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_dl, A * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_m6, 6U * 4U), cudaSuccess);
+
+    const U32 h_off = 0U;
+    const std::uint8_t h_lc = static_cast<std::uint8_t>(A);
+    const std::uint8_t h_cw = 0U;  // cat 0, non-win state
+    ASSERT_EQ(cudaMemcpy(d_off, &h_off, 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, &h_lc, 1U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_cw, &h_cw, 1U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_l, logits_h, A * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_olp, old_lp_h, A * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_dl, 0, A * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_m6, 0, 6U * 4U), cudaSuccess);
+
+    hydra3::v72::RlRegV72Config rcfg{};
+    rcfg.batch = 1;
+    rcfg.kl_ema_beta = 0.0F;
+    rcfg.kl_bc_beta = 0.0F;
+    rcfg.kl_old_beta = kl_old_b;
+    rcfg.kl_unif_beta = kl_unif_b;
+    rcfg.ent_alpha0 = 0.0F;
+    rcfg.ent_alpha1 = 0.0F;
+    rcfg.ent_alpha2 = 0.0F;
+    rcfg.ent_alpha3 = 0.0F;
+    rcfg.loss_scale = 1.0F;
+    hydra3::v72::launch_v72_rl_reg_loss_bwd(
+        rcfg,
+        {d_off, d_lc, d_cw, d_l, d_olp, nullptr, nullptr, d_dl, d_m6},
+        nullptr
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    float h_dl[A]{};
+    ASSERT_EQ(cudaMemcpy(h_dl, d_dl, A * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    constexpr float eps = 1.0e-3F;
+    for (int a = 0; a < A; ++a) {
+        float zp[A] = {logits_h[0], logits_h[1], logits_h[2]};
+        float zm[A] = {logits_h[0], logits_h[1], logits_h[2]};
+        zp[a] += eps;
+        zm[a] -= eps;
+        const double fd =
+            (eval_reg_loss(zp) - eval_reg_loss(zm)) / (2.0 * static_cast<double>(eps));
+        EXPECT_NEAR(static_cast<double>(h_dl[a]), fd, 2.0e-4) << "a=" << a;
+    }
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_cw);
+    (void)cudaFree(d_l);
+    (void)cudaFree(d_olp);
+    (void)cudaFree(d_dl);
+    (void)cudaFree(d_m6);
+
+    // 2. Truncation rank4_soft target MUST preserve post-horizon boot_rank4_abs (not overwritten by v_rk4_act!)
+    {
+        constexpr int T = 2;
+        constexpr int B = 1;
+        const std::uint8_t h_seat[T] = {0U, 0U};
+        const std::uint8_t h_valid[T] = {1U, 1U};
+        const std::uint8_t h_zero[T] = {0U, 0U};
+        const std::uint8_t h_trk4[T * 4] = {};
+        const float h_rew4[T * 4] = {};
+        const float h_ds4[T * 4] = {};
+        const float h_vexp[T] = {0.1F, 0.1F};
+        // Post-horizon bootstrap for seat 0 = [0.7, 0.2, 0.05, 0.05]
+        float h_boot[16] = {};
+        h_boot[0] = 0.70F;
+        h_boot[1] = 0.20F;
+        h_boot[2] = 0.05F;
+        h_boot[3] = 0.05F;
+        for (int p = 1; p < 4; ++p) {
+            h_boot[p * 4 + p] = 1.0F;
+        }
+        // Distinct in-horizon v_rk4_act = [0.1, 0.1, 0.1, 0.7]: MUST NOT overwrite h_boot!
+        const float h_vrk4[T * 4] = {0.1F, 0.1F, 0.1F, 0.7F, 0.1F, 0.1F, 0.1F, 0.7F};
+
+        std::uint8_t *d_s = nullptr, *d_v = nullptr, *d_z = nullptr, *d_tr = nullptr;
+        float *d_r4 = nullptr, *d_d4 = nullptr, *d_ve = nullptr, *d_bt = nullptr;
+        float *d_vr = nullptr, *d_ad = nullptr, *d_rt = nullptr, *d_rk = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_s, T), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_v, T), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_z, T), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_tr, T * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_r4, T * 16U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_d4, T * 16U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_ve, T * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_bt, 16U * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_vr, T * 16U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_ad, T * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_rt, T * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_rk, T * 16U * 4U), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_s, h_seat, T, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_v, h_valid, T, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_z, h_zero, T, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_tr, h_trk4, T * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_r4, h_rew4, T * 16U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_d4, h_ds4, T * 16U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_ve, h_vexp, T * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_bt, h_boot, 16U * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_vr, h_vrk4, T * 16U, cudaMemcpyHostToDevice), cudaSuccess);
+
+        hydra3::v72::launch_v72_gae_4seat_semimdp(
+            {T, B, 1.0F, 0.98F, 8.5F, hydra3::v72::V72UtilityMode::ArenaPlackettLuce, false},
+            {d_s,
+             d_v,
+             d_r4,
+             d_d4,
+             d_z,
+             d_z,
+             d_tr,
+             d_ve,
+             d_bt,
+             nullptr,
+             d_ad,
+             d_rt,
+             d_rk,
+             nullptr,
+             nullptr,
+             nullptr,
+             d_vr},
+            nullptr
+        );
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        float out_rk[T * 16]{};
+        ASSERT_EQ(cudaMemcpy(out_rk, d_rk, T * 16U * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+        // Step t=0 and t=1 MUST both carry post-horizon boot [0.70, 0.20, 0.05, 0.05], NOT 0.1/0.7!
+        EXPECT_NEAR(out_rk[0], 0.70F, 1.0e-5F);
+        EXPECT_NEAR(out_rk[3], 0.05F, 1.0e-5F);
+        EXPECT_NEAR(out_rk[16], 0.70F, 1.0e-5F);
+        EXPECT_NEAR(out_rk[19], 0.05F, 1.0e-5F);
+        (void)cudaFree(d_s);
+        (void)cudaFree(d_v);
+        (void)cudaFree(d_z);
+        (void)cudaFree(d_tr);
+        (void)cudaFree(d_r4);
+        (void)cudaFree(d_d4);
+        (void)cudaFree(d_ve);
+        (void)cudaFree(d_bt);
+        (void)cudaFree(d_vr);
+        (void)cudaFree(d_ad);
+        (void)cudaFree(d_rt);
+        (void)cudaFree(d_rk);
+    }
+
+    // 3. 2-gen Polar-Express Muon + VRPO RL smoke test (0 nonfinite, ep0_init_kl < 1e-5!)
+    {
+        hydra3::v72::V72RlConfig cfg{};
+        cfg.init_actor_ckpt = "__synthetic__";
+        cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+        cfg.out_dir = "/home/cachybtw/tmp/test_v72_vrpo_muon_smoke";
+        std::filesystem::remove_all(cfg.out_dir);
+        cfg.arch = "fast12m";
+        cfg.critic_arch = "fast12m";
+        cfg.games = 16;
+        cfg.horizon = 8;
+        cfg.gens = 2;
+        cfg.ppo_epochs = 1;
+        cfg.critic_epochs = 1;
+        cfg.minibatch_steps = 4;
+        cfg.from_scratch = true;
+        cfg.use_muon = true;
+        cfg.muon_lr_ratio = 3.0F;
+        cfg.muon_wd = 0.01F;
+        cfg.clip_lo = 0.04F;
+        cfg.clip_hi = 0.06F;
+        cfg.kl_old_beta = 0.15F;
+        cfg.kl_unif_beta = 0.03F;
+        cfg.kl_unif_end = 0.01F;
+        cfg.kl_ema_beta = 0.02F;
+        cfg.kl_bc_beta = 0.0F;
+        cfg.actor_anchor_wd = 0.0F;
+        cfg.dist_q_rank4 = true;
+        cfg.q_mse_weight = 1.50F;
+        cfg.q_rk4_weight = 0.25F;
+        cfg.gamma = 1.0F;
+        cfg.gae_lambda = 0.98F;
+        cfg.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+        cfg.dr_control_variate = true;
+        cfg.seed = 72899ULL;
+        const auto s = hydra3::v72::run_v72_stage2a_ppo(cfg);
+        EXPECT_EQ(s.gens_done, 2);
+        EXPECT_EQ(s.nonfinite_steps, 0ULL);
+        EXPECT_TRUE(std::isfinite(s.last_q_mse));
+        EXPECT_TRUE(std::isfinite(s.last_entropy));
+        std::filesystem::remove_all(cfg.out_dir);
+    }
 }
 
 }  // namespace

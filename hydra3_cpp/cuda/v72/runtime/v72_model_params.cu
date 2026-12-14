@@ -65,7 +65,15 @@ __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
     float max_norm,
     Sz numel
 ) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
     if (d_nonfinite != nullptr && *d_nonfinite != 0U) {
+        if (idx + 4U <= numel) {
+            *reinterpret_cast<float4*>(grads + idx) = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        } else {
+            for (Sz i = idx; i < numel; ++i) {
+                grads[i] = 0.0F;
+            }
+        }
         return;
     }
     const float norm = sqrtf(d_norm_sq[0]);
@@ -73,7 +81,6 @@ __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
         return;
     }
     const float scale = max_norm / norm;
-    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
     if (idx + 4U <= numel) {
         float4 g = *reinterpret_cast<const float4*>(grads + idx);
         g.x *= scale;

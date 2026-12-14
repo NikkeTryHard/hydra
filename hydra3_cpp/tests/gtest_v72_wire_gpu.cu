@@ -483,4 +483,113 @@ TEST(V72WireGpu, CritiqueA3WaitVsDangerA4ChronologicalMeldA5MonotonicEpochReset)
     }
 }
 
+TEST(V72WireGpu, Batch1OppDoraCol101AndKakanPublicEventOrder) {
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+
+    mahcu::State st{};
+    mahcu::reset_state(st);
+    st.current_player = 0;
+    st.round.dealer = 0;
+    st.round.dora_indicators[0] = 0;  // 1m indicator -> 2m (face 1) is dora!
+    st.round.n_kan_doras = 0;
+    for (int p = 0; p < 4; ++p) {
+        st.round.score[p] = 250;
+        st.round.seat_wind[p] = static_cast<mahcu::i8>(p);
+        st.players.is_hand_concealed[p] = true;
+    }
+    // Seat 1 (rel 0 -> row 35): holds 3 non-red dora (2m, face 1) and 0 red-5s!
+    // Before fix, col 101 erroneously duplicated red_cnt/8 (=0.0) instead of opp_dora/8 (=0.375)!
+    st.players.hand[1][1] = 3;
+    st.players.hand_with_red[1][1] = 3;
+    st.players.hand[1][10] = 10;
+    st.players.hand_with_red[1][10] = 10;
+
+    // Seat 1 melds: slot 0 was Pon 3m upgraded in-place to Kakan 3m (src=3, action=37+2=39);
+    // slot 1 is a later Chi on 6p (face 14, ChiL action, src=3).
+    st.players.melds[1][0] = mahcu::meld_make(mahcu::kTileTypesWithRed + 2, 2, 3);
+    st.players.melds[1][1] = mahcu::meld_make(mahcu::kActionChiL, 14, 3);
+    st.players.meld_counts[1] = 2;
+
+    // Action history:
+    //  0: seat 0 discards 3m (act=2)
+    //  1: seat 1 calls Pon (act=kActionPon) -> MUST emit kPubEvPon(3m), consuming slot 0
+    //  2: seat 1 calls Kakan on 3m (act=37+2) -> MUST emit kPubEvKakan(3m) WITHOUT advancing m_idx!
+    //  3: seat 0 discards 6p (act=14)
+    //  4: seat 1 calls ChiL (act=kActionChiL) -> MUST emit kPubEvChi(6p), consuming slot 1!
+    st.round.action_history[0][0] = 0;
+    st.round.action_history[1][0] = 2;
+    st.round.action_history[0][1] = 1;
+    st.round.action_history[1][1] = static_cast<mahcu::i8>(mahcu::kActionPon);
+    st.round.action_history[0][2] = 1;
+    st.round.action_history[1][2] = static_cast<mahcu::i8>(mahcu::kTileTypesWithRed + 2);
+    st.round.action_history[0][3] = 0;
+    st.round.action_history[1][3] = 14;
+    st.round.action_history[0][4] = 1;
+    st.round.action_history[1][4] = static_cast<mahcu::i8>(mahcu::kActionChiL);
+    st.round.round_step = 5;
+
+    // CPU check
+    mahcu::PublicEventV72 cpu_evs[mahcu::kMaxEventsV72]{};
+    const int cpu_len = mahcu::encode_public_events_v72(st, cpu_evs);
+    int pon_i = -1;
+    int kakan_i = -1;
+    int chi_i = -1;
+    for (int i = 0; i < cpu_len; ++i) {
+        if (cpu_evs[i].kind == mahcu::kPubEvPon && cpu_evs[i].tile37 == 2U) {
+            pon_i = i;
+        } else if (cpu_evs[i].kind == mahcu::kPubEvKakan && cpu_evs[i].tile37 == 2U) {
+            kakan_i = i;
+        } else if (cpu_evs[i].kind == mahcu::kPubEvChi && cpu_evs[i].tile37 == 14U) {
+            chi_i = i;
+        }
+    }
+    EXPECT_GE(pon_i, 1);
+    EXPECT_GT(kakan_i, pon_i);
+    EXPECT_GT(chi_i, kakan_i);
+
+    // GPU check + CPU==GPU bit-exact parity for both events and priv col 101
+    mahcu::EngineConfig ecfg{};
+    mahcu::CudaBatch batch(ts.view, ecfg, 1, 72530ULL, false);
+    batch.upload_states_async(&st, 1, nullptr);
+
+    DevBuf<mahcu::u16> d_t71(mahcu::kTokenFloatsV71);
+    DevBuf<mahcu::u16> d_t72(mahcu::kTokenFloatsV72);
+    DevBuf<mahcu::u16> d_priv(mahcu::kPrivTokenFloatsV72);
+    DevBuf<mahcu::i8> d_desc(125U * 16U);
+    DevBuf<mahcu::u32> d_ev(mahcu::kMaxEventsV72);
+    DevBuf<mahcu::i32> d_ev_len(1U);
+    mahcu::PacketV72DenseViews pv{};
+    pv.tok_v71_bf16 = d_t71.ptr;
+    pv.desc_i8 = d_desc.ptr;
+    pv.tok_v72_pub_bf16 = d_t72.ptr;
+    pv.tok_v72_priv_bf16 = d_priv.ptr;
+    pv.events_u32 = d_ev.ptr;
+    pv.event_lens = d_ev_len.ptr;
+    batch.encode_packet_v72_dense_async(pv, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto gpu_ev = d_ev.copy_to();
+    const auto gpu_ev_len = d_ev_len.copy_to();
+    ASSERT_EQ(gpu_ev_len[0], cpu_len);
+    for (int i = 0; i < cpu_len; ++i) {
+        mahcu::u32 cpu_u32 = 0U;
+        std::memcpy(&cpu_u32, &cpu_evs[i], sizeof(cpu_u32));
+        EXPECT_EQ(gpu_ev[static_cast<std::size_t>(i)], cpu_u32) << "ev=" << i;
+    }
+
+    const auto gpu_priv = d_priv.copy_to();
+    auto bf16_f = [](mahcu::u16 b) -> float {
+        const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16U;
+        float out = 0.0F;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    };
+    const float col100 = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + 100U]);
+    const float col101 = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + 101U]);
+    EXPECT_NEAR(col100, 0.0F, 1.0e-4F);
+    EXPECT_NEAR(col101, 3.0F / 8.0F, 1.0e-2F);
+}
+
 }  // namespace

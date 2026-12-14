@@ -1288,8 +1288,21 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
 
     RlAdamState opt_actor;
     RlAdamState opt_privq;
-    opt_actor.allocate(actor.total_numel);
-    opt_privq.allocate(privq.total_numel);
+    V72OptState opt_actor_muon;
+    V72OptState opt_privq_muon;
+    if (cfg.use_muon) {
+        opt_actor_muon.allocate(actor);
+        opt_privq_muon.allocate(privq);
+    } else {
+        opt_actor.allocate(actor.total_numel);
+        opt_privq.allocate(privq.total_numel);
+    }
+    const float* actor_gn_ptr =
+        cfg.use_muon ? opt_actor_muon.grad_norm_sq_dev : opt_actor.grad_norm_sq4;
+    const U32* actor_nf_ptr = cfg.use_muon ? opt_actor_muon.nonfinite_dev : opt_actor.nonfinite;
+    const float* privq_gn_ptr =
+        cfg.use_muon ? opt_privq_muon.grad_norm_sq_dev : opt_privq.grad_norm_sq4;
+    const U32* privq_nf_ptr = cfg.use_muon ? opt_privq_muon.nonfinite_dev : opt_privq.nonfinite;
 
     RlRolloutArena rb;
     rb.allocate(T, B, pack_mult, need_bc_kl);
@@ -1419,8 +1432,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     std::ofstream logf(cfg.out_dir + "/metrics.jsonl", std::ios::app);
     std::printf(
         "[ppo-v72] arch=%s actor_params=%zu privq_params=%zu games=%d horizon=%d gens=%d "
-        "scratch=%d bc_alloc=%d util=%s distq=%d gamma=%.4f qboost=%d drcv=%d shape=%.2f forks=%d "
-        "sd_every=%d multi_lam=%d league=%zu\n",
+        "scratch=%d bc_alloc=%d util=%s distq=%d gamma=%.4f gae=%.2f qboost=%d drcv=%d "
+        "kl_old=%.3f kl_unif=%.4f clip=[%.2f,%.2f] muon=%d shape=%.2f forks=%d sd_every=%d "
+        "multi_lam=%d league=%zu\n",
         cfg.arch.c_str(),
         actor.total_numel,
         privq.total_numel,
@@ -1432,8 +1446,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         v72_utility_mode_name(cfg.utility_mode),
         cfg.dist_q_rank4 ? 1 : 0,
         eff_gamma,
+        cfg.gae_lambda,
         cfg.use_q_boost ? 1 : 0,
         cfg.dr_control_variate ? 1 : 0,
+        cfg.kl_old_beta,
+        cfg.kl_unif_beta,
+        cfg.clip_lo,
+        cfg.clip_hi,
+        cfg.use_muon ? 1 : 0,
         cfg.score_shaping_weight,
         num_forks,
         cfg.search_distill_every,
@@ -1486,6 +1506,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
               );
         const float cur_ent_scale =
             rl_scheduled_ent_scale(cfg.ent_scale, cfg.ent_scale_end, rl_gen, total_rl_gens);
+        const float cur_kl_unif =
+            rl_scheduled_ent_scale(cfg.kl_unif_beta, cfg.kl_unif_end, rl_gen, total_rl_gens);
         const float frac = (cfg.alpha_q_warmup_gens > 0)
             ? std::min(
                   1.0F,
@@ -1501,7 +1523,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         const bool want_bc_fwd =
             need_bc_kl && !critic_only && (cfg.kl_bc_beta * (1.0F - bc_transfer_frac) > 1.0e-7F);
         ck(cudaMemsetAsync(rb.style_stats6, 0, 6U * sizeof(U32), stream), "zero style6");
-        ck(cudaMemsetAsync(rb.game_stats4, 0, 4U * sizeof(U32), stream), "zero game4");
+        if (gen == 1) {
+            ck(cudaMemsetAsync(rb.game_stats4, 0, 4U * sizeof(U32), stream), "zero game4");
+        }
         double fork_ms = 0.0;
 
         // ---------------------------------------------------------------------
@@ -2338,7 +2362,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             );
         }
         launch_v72_gae_4seat_semimdp(
-            {T, B, eff_gamma, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
+            {T, B, eff_gamma, cfg.gae_lambda, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
             {rb.actor_seat,
              rb.valid_step,
              rb.rewards4,
@@ -2553,6 +2577,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     rcfg.batch = b_eff;
                     rcfg.kl_ema_beta = eff_kl_ema;
                     rcfg.kl_bc_beta = eff_kl_bc;
+                    rcfg.kl_old_beta = cfg.kl_old_beta;
+                    rcfg.kl_unif_beta = cur_kl_unif;
                     rcfg.ent_alpha0 *= cur_ent_scale;
                     rcfg.ent_alpha1 *= cur_ent_scale;
                     rcfg.ent_alpha2 *= cur_ent_scale;
@@ -2683,16 +2709,27 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 }
 
                 ++actor_opt_step;
-                rl_adam_step_model(
-                    actor,
-                    opt_actor,
-                    need_bc_anchor_wd ? actor_bc.master_f32 : nullptr,
-                    cur_actor_lr,
-                    cfg.actor_anchor_wd,
-                    cfg.max_grad_norm,
-                    actor_opt_step,
-                    stream
-                );
+                if (cfg.use_muon) {
+                    V72OptConfig ocfg{};
+                    ocfg.lr_muon = cur_actor_lr * cfg.muon_lr_ratio;
+                    ocfg.lr_adamw = cur_actor_lr;
+                    ocfg.muon_wd = cfg.muon_wd;
+                    ocfg.adam_wd = cfg.actor_anchor_wd;
+                    ocfg.max_grad_norm = cfg.max_grad_norm;
+                    ocfg.step_idx = actor_opt_step;
+                    v72_model_optimizer_step(actor, opt_actor_muon, ws_actor, ocfg, stream);
+                } else {
+                    rl_adam_step_model(
+                        actor,
+                        opt_actor,
+                        need_bc_anchor_wd ? actor_bc.master_f32 : nullptr,
+                        cur_actor_lr,
+                        cfg.actor_anchor_wd,
+                        cfg.max_grad_norm,
+                        actor_opt_step,
+                        stream
+                    );
+                }
             }
         }
         const double ppo_ms =
@@ -2741,7 +2778,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                "d2h ppod6");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 21,
-                   opt_actor.grad_norm_sq4,
+                   actor_gn_ptr,
                    sizeof(float),
                    cudaMemcpyDeviceToHost,
                    stream
@@ -2749,7 +2786,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                "d2h agn");
             ck(cudaMemcpyAsync(
                    rb.h_sd_pinned + 11,
-                   opt_actor.nonfinite,
+                   actor_nf_ptr,
                    sizeof(U32),
                    cudaMemcpyDeviceToHost,
                    stream
@@ -2920,10 +2957,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72LossTargets qtgt{};
                     qtgt.q_targets = rb.q_tgt_mb;
                     qtgt.q_mask = rb.q_mask_mb;
-                    qtgt.q_weight = (cfg.dist_q_rank4 ? (0.25F * inv_mb) : inv_mb) * w_mult;
+                    qtgt.q_weight =
+                        (cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb) : inv_mb) * w_mult;
                     qtgt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rb.q_rk4_tgt_mb : nullptr;
                     qtgt.q_rank4_mask = cfg.dist_q_rank4 ? rb.q_rk4_mask_mb : nullptr;
-                    qtgt.q_rank4_weight = cfg.dist_q_rank4 ? (inv_mb * w_mult) : 0.0F;
+                    qtgt.q_rank4_weight =
+                        cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_mb * w_mult) : 0.0F;
                     qtgt.q_pair_grad_in = use_fork_pair ? rb.q_pair_grad_mb : nullptr;
                     const float q_rk4_w = std::max(cfg.rank4_weight, 1.0F);
                     qtgt.rank4_soft_targets = rb.rank4_soft_tgt + tu * bu * 16U;
@@ -2942,16 +2981,27 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     t += pair2 ? 2 : 1;
                 }
                 ++privq_opt_step;
-                rl_adam_step_model(
-                    privq,
-                    opt_privq,
-                    nullptr,
-                    cur_critic_lr,
-                    cfg.critic_wd,
-                    cfg.max_grad_norm,
-                    privq_opt_step,
-                    stream
-                );
+                if (cfg.use_muon) {
+                    V72OptConfig ocfg{};
+                    ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
+                    ocfg.lr_adamw = cur_critic_lr;
+                    ocfg.muon_wd = cfg.muon_wd;
+                    ocfg.adam_wd = cfg.critic_wd;
+                    ocfg.max_grad_norm = cfg.max_grad_norm;
+                    ocfg.step_idx = privq_opt_step;
+                    v72_model_optimizer_step(privq, opt_privq_muon, ws_privq, ocfg, stream);
+                } else {
+                    rl_adam_step_model(
+                        privq,
+                        opt_privq,
+                        nullptr,
+                        cur_critic_lr,
+                        cfg.critic_wd,
+                        cfg.max_grad_norm,
+                        privq_opt_step,
+                        stream
+                    );
+                }
             }
         }
         const double critic_ms =
@@ -2984,7 +3034,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                "d2h crloss");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 22,
-                   opt_privq.grad_norm_sq4,
+                   privq_gn_ptr,
                    sizeof(float),
                    cudaMemcpyDeviceToHost,
                    stream
@@ -3006,9 +3056,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                    stream
                ),
                "d2h game4");
+            ck(cudaMemsetAsync(rb.game_stats4, 0, 4U * sizeof(U32), stream), "zero game4");
             ck(cudaMemcpyAsync(
                    rb.h_sd_pinned + 12,
-                   opt_privq.nonfinite,
+                   privq_nf_ptr,
                    sizeof(U32),
                    cudaMemcpyDeviceToHost,
                    stream
@@ -3110,6 +3161,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             if (logf) {
                 logf << "{\"gen\":" << gen << ",\"decisions\":" << summary.total_decisions
                      << ",\"alpha_q\":" << alpha_q << ",\"gamma\":" << eff_gamma
+                     << ",\"gae_lambda\":" << cfg.gae_lambda
+                     << ",\"kl_old_beta\":" << cfg.kl_old_beta << ",\"kl_unif\":" << cur_kl_unif
+                     << ",\"use_muon\":" << (cfg.use_muon ? "true" : "false")
                      << ",\"dr_cv\":" << (cfg.dr_control_variate ? "true" : "false")
                      << ",\"utility_mode\":\"" << v72_utility_mode_name(cfg.utility_mode)
                      << "\",\"from_scratch\":" << (is_scratch ? "true" : "false")

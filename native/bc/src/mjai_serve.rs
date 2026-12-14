@@ -557,7 +557,11 @@ impl LiveGame {
         for s in (0..4).filter(|&s| s != me) { debug_assert_eq!(st.hand34[s], [0u8; TILE_FACES]); debug_assert_eq!(st.hand_with_red[s], [0u8; TILE_WITH_RED]); }
 
         // v7.1 fused-Riichi Step 2 auto-dahai: return lc==1 with ZERO NN evaluation needed.
+        if !st.riichi_declared[me] {
+            self.pending_riichi_discard = None;
+        }
         if self.v71_table.is_some()
+            && st.riichi_declared[me]
             && let Some((t37, is_tg)) = self.pending_riichi_discard
         {
             let forced_act = if is_tg { ACTION_TSUMOGIRI } else { usize::from(t37) };

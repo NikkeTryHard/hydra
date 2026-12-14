@@ -224,6 +224,7 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
         ent_w = (cat == 0)
             ? cfg.ent_alpha0
             : ((cat == 1) ? cfg.ent_alpha1 : ((cat == 2) ? cfg.ent_alpha2 : cfg.ent_alpha3));
+        ent_w += cfg.kl_unif_beta;
     }
 
     float mx = -FLT_MAX;
@@ -281,6 +282,9 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
         }
         if (use_bc) {
             g_term += cfg.kl_bc_beta * ((lp - v.bc_logp[idx]) - kl_bc);
+        }
+        if (use_old && cfg.kl_old_beta > 0.0F) {
+            g_term += cfg.kl_old_beta * ((lp - v.old_logp[idx]) - kl_old);
         }
         v.d_logits_io[idx] += p * g_term * cfg.loss_scale;
     }
@@ -570,9 +574,6 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
     float kp2 = 0.0F;
     float kp3 = 0.0F;
     U32 kres_mask = 0U;
-    U32 term_mask = 0U;
-    U32 seen_act_mask = 0U;
-    bool kyoku_since_t = false;
 
     auto load_boot_rp = [&](int p, float& nv_out) -> float4 {
         if (v.boot_rank4_abs_b != nullptr) {
@@ -677,7 +678,6 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
             rp1 = one_hot_rk(rk1);
             rp2 = one_hot_rk(rk2);
             rp3 = one_hot_rk(rk3);
-            term_mask = 0xFU;
         }
         if (is_kyoku) {
             kp0 = 0.0F;
@@ -751,24 +751,8 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
                 dst[rel * 4 + 3] = rp.w;
             }
         }
-        if (is_kyoku) {
-            kyoku_since_t = true;
-        }
-        if (v.v_rk4_act_tb != nullptr && !kyoku_since_t &&
-            (((term_mask | seen_act_mask) >> static_cast<U32>(act)) & 1U) == 0U) {
-            const float* vr = v.v_rk4_act_tb + idx * 4U;
-            const float4 rp_act = make_float4(vr[0], vr[1], vr[2], vr[3]);
-            if (act == 0) {
-                rp0 = rp_act;
-            } else if (act == 1) {
-                rp1 = rp_act;
-            } else if (act == 2) {
-                rp2 = rp_act;
-            } else {
-                rp3 = rp_act;
-            }
-        }
-        seen_act_mask |= (1U << static_cast<U32>(act));
+        // Keep rp0..rp3 strictly equal to terminal one-hot or post-horizon privq_ema bootstrap
+        // (never overwrite with stale in-rollout v_rk4_act[t_last] across earlier kyokus!).
         if (v.hlgauss_pts_out_tb != nullptr) {
             v.hlgauss_pts_out_tb[idx] = select_f4(act, kp0, kp1, kp2, kp3);
         }

@@ -191,6 +191,28 @@ bool parse_ppo_frontier_opt(
         cfg.uma_lambda = std::stof(need());
     } else if (a == "--gamma") {
         cfg.gamma = std::stof(need());
+    } else if (a == "--gae-lambda") {
+        cfg.gae_lambda = std::stof(need());
+    } else if (a == "--kl-old") {
+        cfg.kl_old_beta = std::stof(need());
+    } else if (a == "--kl-unif") {
+        cfg.kl_unif_beta = std::stof(need());
+    } else if (a == "--kl-unif-end") {
+        cfg.kl_unif_end = std::stof(need());
+    } else if (a == "--clip-lo") {
+        cfg.clip_lo = std::stof(need());
+    } else if (a == "--clip-hi") {
+        cfg.clip_hi = std::stof(need());
+    } else if (a == "--q-rk4-weight") {
+        cfg.q_rk4_weight = std::stof(need());
+    } else if (a == "--q-mse-weight") {
+        cfg.q_mse_weight = std::stof(need());
+    } else if (a == "--use-muon") {
+        cfg.use_muon = true;
+    } else if (a == "--muon-lr-ratio") {
+        cfg.muon_lr_ratio = std::stof(need());
+    } else if (a == "--muon-wd") {
+        cfg.muon_wd = std::stof(need());
     } else if (a == "--utility-mode") {
         cfg.utility_mode = v72_utility_mode_from_name(need());
     } else if (a == "--dist-q-rank4") {
