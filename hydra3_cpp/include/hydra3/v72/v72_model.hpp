@@ -371,6 +371,8 @@ struct V72ForwardInput {
     // Inference-only head-skip flags (default false: zero effect on training/existing callers)
     bool skip_value_head = false;
     bool skip_belief_heads = false;
+    // Optional dedicated Decision-Regret head output D(w, a) via scorer.w_out when dist_q_rank4
+    bool emit_regret_head = false;
     // Payoff vector for distributional PrivQCritic repricing (P(rank | w, a) . q_payoff.u)
     V72PayoffVec q_payoff = v72_payoff_vec(V72UtilityMode::TenhouUma, 8.5F);
 };
@@ -379,6 +381,7 @@ struct V72ForwardOutput {
     const __nv_bfloat16* encoded_bf16 = nullptr;  // [B, 39, W] detached post-final-RMSNorm
     const float* action_logits = nullptr;  // [total_cands] (softcapped policy or linear/repriced Q)
     const float* q_rank4_logits = nullptr;  // [total_cands, 4] (when enable_dist_q_rank4)
+    const float* regret_logits = nullptr;  // [total_cands] (when dist_q_rank4 && emit_regret_head)
     const float* rank4_logits = nullptr;  // [B, 4, 4]
     const float* hlgauss_logits = nullptr;  // [B, 21]
     const float* b1_probs = nullptr;  // [B, 4, 37] (Actor only, if cd1 sums given)
@@ -404,6 +407,8 @@ struct V72LossTargets {
     float q_rank4_weight = 0.0F;
     // Optional external dL/dQ_u gradient (e.g., counterfactual pair-contrast loss on forked branches)
     const float* q_pair_grad_in = nullptr;  // [total_cands]
+    // Optional external dL/dD_regret gradient for dedicated Decision-Regret head (scorer.w_out)
+    const float* regret_grad_in = nullptr;  // [total_cands]
     // 4-seat simultaneous rank targets: hard (0..3, 255=ignore) OR soft [B, 4, 4] probs
     const std::uint8_t* rank4_targets = nullptr;  // [B, 4]
     const float* rank4_soft_targets = nullptr;  // optional [B, 4, 4] (takes precedence if non-null)

@@ -200,6 +200,13 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_fork_step_accum_kernel
         v72_fork_finalize_returns_kernel
         v72_fork_scatter_critic_pair_kernel
+        v72_regret_gauge_grad_kernel
+        v72_fork_scatter_regret_pair_kernel
+        v72_fork_extract_regret_kernel
+        v72_blend_f32_kernel
+        v72_tv_capture_step_kernel
+        v72_tv_commit_completed_kernel
+        v72_tv_gather_minibatch_kernel
         v72_rl_extract_cur_player_kernel
         v72_sm120_pack_pair_offsets_kernel
         v72_sm120_pack_pair_cands_kernel

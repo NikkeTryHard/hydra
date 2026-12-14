@@ -23,6 +23,8 @@ enum class V72RngDomain : std::uint8_t {
     ForkRollout = 3U,
     Eval = 4U,
     DistillTeacher = 5U,
+    TvCapture = 6U,
+    TvGather = 7U,
 };
 
 constexpr std::uint32_t make_v72_rng_stream(
@@ -109,6 +111,20 @@ HYDRA3_V72_RNG_HD Philox4x32Out philox4x32_10(
 // in [2^-25, 1 - 2^-25], avoiding tail clamping bias in -log(-log(u)).
 HYDRA3_V72_RNG_HD float philox_u01_open(std::uint32_t bits) noexcept {
     return (static_cast<float>(bits >> 8U) + 0.5F) * (1.0F / 16777216.0F);
+}
+
+HYDRA3_V72_RNG_HD std::uint32_t philox_u32(
+    std::uint32_t action_idx,
+    std::uint32_t game_idx,
+    std::uint64_t rng_step,
+    std::uint32_t stream_id,
+    std::uint64_t run_seed
+) noexcept {
+    const std::uint32_t step_lo = static_cast<std::uint32_t>(rng_step);
+    const std::uint32_t step_hi = static_cast<std::uint32_t>(rng_step >> 32U);
+    const std::uint32_t k0 = static_cast<std::uint32_t>(run_seed) + step_hi * 0x9E3779B9U;
+    const std::uint32_t k1 = static_cast<std::uint32_t>(run_seed >> 32U) + step_hi * 0xBB67AE85U;
+    return philox4x32_10(action_idx, game_idx, step_lo, stream_id, k0, k1).v0;
 }
 
 HYDRA3_V72_RNG_HD float philox_uniform_open(

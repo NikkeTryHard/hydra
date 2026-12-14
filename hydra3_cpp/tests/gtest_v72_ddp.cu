@@ -216,4 +216,45 @@ TEST(V72Ddp, DdpLeagueRolloutAccumCriticReplayAndMuonParity) {
     std::filesystem::remove_all(rc.out_dir);
 }
 
+TEST(V72Ddp, DdpFrontierRegretHeadAndTerminalVerifiedSmoke) {
+    hydra3::v72::V72RlConfig rc{};
+    rc.from_scratch = true;
+    rc.init_actor_ckpt = "";
+    rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    rc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_g1_dr_tv");
+    rc.arch = "fast12m";
+    rc.critic_arch = "fast12m";
+    rc.gpus = 2;
+    rc.gens = 2;
+    rc.games = 16;
+    rc.horizon = 8;
+    rc.ppo_epochs = 1;
+    rc.critic_epochs = 1;
+    rc.minibatch_steps = 4;
+    rc.use_muon = true;
+    rc.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+    rc.dist_q_rank4 = true;
+    rc.gamma = 1.0F;
+    rc.dr_control_variate = true;
+    rc.fork_audit_prob = 0.08F;
+    rc.fork_max_count = 8;
+    rc.fork_horizon = 4;
+    rc.regret_head = true;
+    rc.regret_use_for_dr = true;
+    rc.regret_dr_blend = 1.0F;
+    rc.tv_critic_slots = 4;
+    rc.tv_critic_cap = 128;
+    rc.tv_critic_passes = 1;
+    rc.seed = 72809ULL;
+
+    std::filesystem::remove_all(rc.out_dir);
+    const auto rs = hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true);
+    EXPECT_EQ(rs.gens_done, 2);
+    EXPECT_EQ(rs.nonfinite_steps, 0ULL);
+    EXPECT_LT(rs.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_GT(rs.fork_pairs_run, 0ULL);
+    EXPECT_TRUE(std::isfinite(rs.last_regret_pair_mse));
+    std::filesystem::remove_all(rc.out_dir);
+}
+
 }  // namespace

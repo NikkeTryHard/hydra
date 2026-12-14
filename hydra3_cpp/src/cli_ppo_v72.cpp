@@ -74,6 +74,16 @@ void print_ppo_v72_usage() {
         "  --fork-horizon <H>        Counterfactual CRN rollout horizon (default: 8)\n"
         "  --fork-pair-weight <F>    Direct pair-contrast loss weight on PrivQ (default: 0.25)\n"
         "  --fork-dr-contrast        Apply Theorem F2 doubly-robust contrast to actor PG\n"
+        "  --regret-head             Enable G1-DR dedicated Decision-Regret head (scorer.w_out)\n"
+        "  --regret-weight <F>       G1-DR paired CRN regret loss weight (default: 1.0)\n"
+        "  --regret-gauge-weight <F> G1-DR zero-mean policy gauge weight (default: 0.05)\n"
+        "  --regret-huber-delta <F>  G1-DR Huber residual delta (default: 1.0)\n"
+        "  --regret-use-for-dr       Feed G1-DR D_regret into zero-bias DR PG control variate\n"
+        "  --regret-dr-blend <F>     DR baseline blend: 0=Q_abs, 1=D_regret (default: 0.0)\n"
+        "  --tv-critic-slots <S>     Enable G1-TV delayed terminal-verified critic (e.g. 4)\n"
+        "  --tv-critic-cap <N>       G1-TV verified terminal ring capacity (default: 16384)\n"
+        "  --tv-critic-passes <P>    G1-TV zero-bootstrap critic passes per gen (default: 1)\n"
+        "  --tv-critic-weight <W>    G1-TV loss weight multiplier (default: 1.0)\n"
         "  --bc-transfer-to-ema      Transfer BC anchor KL weight to EMA when calibrated\n"
         "  --bc-transfer-max <F>     Max fraction of kl_bc released to kl_ema (default: 1.0)\n"
         "  --kl-bc-decay-gens <N>    Linear BC->EMA release gens (works in 1-GPU & DDP; 0=off)\n"
@@ -246,6 +256,34 @@ bool parse_ppo_frontier_opt(
         cfg.fork_pair_weight = std::stof(need());
     } else if (a == "--fork-dr-contrast") {
         cfg.fork_apply_dr_contrast = true;
+    } else if (a == "--regret-head") {
+        cfg.regret_head = true;
+    } else if (a == "--regret-weight") {
+        cfg.regret_weight = std::stof(need());
+    } else if (a == "--regret-gauge-weight") {
+        cfg.regret_gauge_weight = std::stof(need());
+    } else if (a == "--regret-huber-delta") {
+        cfg.regret_huber_delta = std::stof(need());
+    } else if (a == "--regret-use-for-dr") {
+        cfg.regret_head = true;
+        cfg.regret_use_for_dr = true;
+        if (cfg.regret_dr_blend <= 0.0F) {
+            cfg.regret_dr_blend = 1.0F;
+        }
+    } else if (a == "--regret-dr-blend") {
+        cfg.regret_dr_blend = std::stof(need());
+        if (cfg.regret_dr_blend > 0.0F) {
+            cfg.regret_head = true;
+            cfg.regret_use_for_dr = true;
+        }
+    } else if (a == "--tv-critic-slots") {
+        cfg.tv_critic_slots = std::stoi(need());
+    } else if (a == "--tv-critic-cap") {
+        cfg.tv_critic_cap = std::stoi(need());
+    } else if (a == "--tv-critic-passes") {
+        cfg.tv_critic_passes = std::stoi(need());
+    } else if (a == "--tv-critic-weight") {
+        cfg.tv_critic_weight = std::stof(need());
     } else if (a == "--bc-transfer-to-ema") {
         cfg.bc_transfer_to_ema = true;
     } else if (a == "--bc-transfer-max") {

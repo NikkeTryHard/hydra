@@ -414,6 +414,159 @@ void launch_v72_fork_step_accum(const RlForkStepAccumArgs& a, cudaStream_t strea
 void launch_v72_fork_finalize_returns(const RlForkFinalizeArgs& a, cudaStream_t stream);
 void launch_v72_fork_scatter_critic_pair(const RlForkScatterCriticArgs& a, cudaStream_t stream);
 
+// -----------------------------------------------------------------------------
+// Frontier G1-DR: Dedicated Decision-Regret Critic Head (`--regret-head`)
+// -----------------------------------------------------------------------------
+
+struct RlRegretGaugeArgs {
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* lc = nullptr;  // [B]
+    const float* old_logp = nullptr;  // [TC]
+    const float* regret_pred = nullptr;  // [TC]
+    float* regret_grad_out = nullptr;  // [TC] overwritten with gauge gradient (or 0)
+    int batch = 0;
+    float gauge_weight = 0.05F;
+};
+
+struct RlForkRegretPairArgs {
+    const std::uint32_t* offsets = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* lc = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* chosen_idx = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* fork_valid = nullptr;  // [F]
+    const std::uint8_t* fork_alt_idx = nullptr;  // [F]
+    const float* fork_g_a = nullptr;  // [F]
+    const float* fork_g_b = nullptr;  // [F]
+    const float* regret_pred = nullptr;  // [TC]
+    float* regret_grad_io = nullptr;  // [TC] additive Huber/MSE pair gradient
+    float* metrics2_io = nullptr;  // optional [2] atomicAdd {sum_pair_mse, valid_cnt}
+    const int* fork_src_lane = nullptr;  // [F]
+    const int* fork_src_t = nullptr;  // [F]
+    int num_forks = 0;
+    int cur_t0 = -1;
+    int cur_t1 = -1;
+    int games = 0;
+    float regret_weight = 1.0F;
+    float huber_delta = 1.0F;
+};
+
+struct RlForkExtractRegretArgs {
+    const std::uint32_t* offsets = nullptr;  // [T, B]
+    const std::uint8_t* lc = nullptr;  // [T, B]
+    const std::uint8_t* chosen_idx = nullptr;  // [T, B]
+    const float* regret_priv = nullptr;  // [T, cap_cands]
+    const int* fork_src_lane = nullptr;  // [F]
+    const int* fork_src_t = nullptr;  // [F]
+    const std::uint8_t* fork_valid = nullptr;  // [F]
+    const std::uint8_t* fork_alt_idx = nullptr;  // [F]
+    float* fork_d_a_out = nullptr;  // [F]
+    float* fork_d_b_out = nullptr;  // [F]
+    int num_forks = 0;
+    int games = 0;
+    std::uint32_t cap_cands = 0U;
+};
+
+struct RlBlendF32Args {
+    const float* a = nullptr;
+    const float* b = nullptr;
+    float* out = nullptr;
+    int n = 0;
+    float weight_b = 0.0F;
+};
+
+void launch_v72_regret_gauge_grad(const RlRegretGaugeArgs& a, cudaStream_t stream);
+void launch_v72_fork_scatter_regret_pair(const RlForkRegretPairArgs& a, cudaStream_t stream);
+void launch_v72_fork_extract_regret(const RlForkExtractRegretArgs& a, cudaStream_t stream);
+void launch_v72_blend_f32(const RlBlendF32Args& a, cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// Frontier G1-TV: Delayed Terminal-Verified Critic Ring (`--tv-critic-slots`)
+// -----------------------------------------------------------------------------
+
+struct RlTvCaptureArgs {
+    const std::uint16_t* tok_priv_b = nullptr;  // [B, 39, 104]
+    const std::uint32_t* events_b = nullptr;  // optional [B, 72]
+    const std::int32_t* event_lens_b = nullptr;  // optional [B]
+    const std::int8_t* desc_compact_c = nullptr;  // [cap_cands, 16]
+    const std::uint32_t* offsets_b = nullptr;  // [B]
+    const std::uint8_t* lc_b = nullptr;  // [B]
+    const std::uint8_t* chosen_idx_b = nullptr;  // [B]
+    const std::uint8_t* cat_win_b = nullptr;  // [B]
+    const float* beh_logp_c = nullptr;  // [cap_cands]
+    const float* q_priv_c = nullptr;  // optional [cap_cands] for actor-critic disagreement bonus
+    const mahcu::LaneRolloutMeta* meta_pre_b = nullptr;  // [B]
+    std::uint16_t* pend_tok_priv = nullptr;  // [B, S, 39, 104]
+    std::uint32_t* pend_events = nullptr;  // optional [B, S, 72]
+    std::int32_t* pend_event_lens = nullptr;  // optional [B, S]
+    std::int8_t* pend_desc16 = nullptr;  // [B, S, 16]
+    std::uint8_t* pend_seat = nullptr;  // [B, S]
+    std::uint8_t* pend_unif_flag = nullptr;  // [B, S]
+    std::uint8_t* pend_valid = nullptr;  // [B, S]
+    float* pend_prio_key = nullptr;  // [B, S]
+    std::uint32_t* lane_unif_seen = nullptr;  // [B]
+    int games = 0;
+    int slots_per_game = 0;
+    std::uint64_t rng_seed = 0ULL;
+    std::uint64_t rng_step = 0ULL;
+    std::uint32_t rng_stream_id = 0U;
+};
+
+struct RlTvCommitArgs {
+    const std::uint8_t* term_done_b = nullptr;  // [B] 1 iff hanchan completed on this step
+    const std::uint8_t* term_rank4_abs_b = nullptr;  // [B, 4] exact abs-seat final ranks 0..3
+    const std::uint16_t* pend_tok_priv = nullptr;  // [B, S, 39, 104]
+    const std::uint32_t* pend_events = nullptr;  // optional [B, S, 72]
+    const std::int32_t* pend_event_lens = nullptr;  // optional [B, S]
+    const std::int8_t* pend_desc16 = nullptr;  // [B, S, 16]
+    const std::uint8_t* pend_seat = nullptr;  // [B, S]
+    const std::uint8_t* pend_unif_flag = nullptr;  // [B, S]
+    std::uint8_t* pend_valid = nullptr;  // [B, S] cleared on commit
+    float* pend_prio_key = nullptr;  // [B, S] reset on commit
+    std::uint32_t* lane_unif_seen = nullptr;  // [B] cleared on commit
+    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39, 104]
+    std::uint32_t* ring_events = nullptr;  // optional [cap, 72]
+    std::int32_t* ring_event_lens = nullptr;  // optional [cap]
+    std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
+    std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4] exact actor-relative final ranks
+    float* ring_hero_u = nullptr;  // [cap] exact payoff[final_rank[actor_seat]]
+    std::uint8_t* ring_unif_flag = nullptr;  // [cap]
+    std::uint32_t* ring_write_cursor = nullptr;  // [1] atomicAdd
+    std::uint32_t* gen_verified_cnt = nullptr;  // [1] atomicAdd
+    int games = 0;
+    int slots_per_game = 0;
+    int ring_cap = 0;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+};
+
+struct RlTvGatherArgs {
+    const std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39, 104]
+    const std::uint32_t* ring_events = nullptr;  // optional [cap, 72]
+    const std::int32_t* ring_event_lens = nullptr;  // optional [cap]
+    const std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
+    const std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4]
+    const float* ring_hero_u = nullptr;  // [cap]
+    std::uint16_t* out_tok_priv = nullptr;  // [B_tv, 39, 104]
+    std::uint32_t* out_events = nullptr;  // optional [B_tv, 72]
+    std::int32_t* out_event_lens = nullptr;  // optional [B_tv]
+    std::int8_t* out_desc16 = nullptr;  // [B_tv, 16]
+    std::uint32_t* out_offsets = nullptr;  // [B_tv] = i
+    std::uint8_t* out_lc = nullptr;  // [B_tv] = 1
+    std::uint8_t* out_rank4_hard = nullptr;  // [B_tv, 4]
+    float* out_q_tgt = nullptr;  // [B_tv]
+    float* out_q_mask = nullptr;  // [B_tv] = 1.0F
+    float* out_q_rk4_soft = nullptr;  // optional [B_tv, 4] one-hot hero final rank
+    int batch_tv = 0;
+    int filled_verified = 0;
+    int ring_cap = 0;
+    std::uint64_t rng_seed = 0ULL;
+    std::uint64_t rng_step = 0ULL;
+    std::uint32_t rng_stream_id = 0U;
+};
+
+void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream);
+void launch_v72_tv_commit_completed(const RlTvCommitArgs& a, cudaStream_t stream);
+void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream);
+
 struct RlLeagueMergeArgs {
     const mahcu::LaneRolloutMeta* meta_pre = nullptr;
     const std::uint8_t* opp_seat_model = nullptr;  // [B, 4] model idx per seat (255 = __self__)
@@ -525,6 +678,22 @@ struct V72RlConfig {
     int fork_horizon = 8;  // paired CRN rollout plies for counterfactual branch
     float fork_pair_weight = 0.25F;  // direct counterfactual pair-contrast loss weight on PrivQ
     bool fork_apply_dr_contrast = false;  // apply Theorem F2 doubly-robust contrast to actor PG
+
+    // Frontier G1-DR: Dedicated Decision-Regret Critic Head (scorer.w_out under dist-q-rank4)
+    bool regret_head =
+        false;  // train dedicated zero-mean D(w, a) on paired CRN counterfactual forks
+    float regret_weight = 1.0F;  // Huber/MSE pair-regret loss weight on D(alt) - D(ch)
+    float regret_gauge_weight = 0.05F;  // policy-weighted zero-mean gauge anchor (E_pi[D] = 0)
+    float regret_huber_delta = 1.0F;  // Huber delta for pair regret residual
+    bool regret_use_for_dr = false;  // feed D_regret into zero-bias DR PG control variate
+    float regret_dr_blend = 0.0F;  // 0=Q_abs only, 1=D_regret only, (0,1)=linear blend for DR CV
+
+    // Frontier G1-TV: Delayed Terminal-Verified Critic Ring (zero extra simulation rollouts)
+    int tv_critic_slots = 0;  // >0 => per-lane pending snapshot slots (slot 0 unif, 1..S-1 prio)
+    int tv_critic_cap = 16384;  // ring capacity of verified terminal-stamped decisions
+    int tv_critic_passes = 1;  // extra zero-bootstrap terminal-verified critic passes per gen
+    float tv_critic_weight = 1.0F;  // loss weight multiplier for terminal-verified updates
+
     bool bc_transfer_to_ema =
         false;  // smooth BC->EMA weight transfer keeping beta_ema+beta_bc const
     float bc_transfer_max = 1.0F;  // max fraction of kl_bc transferred to kl_ema (1.0 => full 0)
@@ -565,6 +734,13 @@ struct V72RlSummary {
     float last_fork_sign_acc = 0.0F;
     float last_strat_fork_sign_acc = 0.0F;
     float last_valid_forks_per_mdec = 0.0F;
+    float last_regret_sign_acc = 0.0F;
+    float last_regret_gap_slope = 0.0F;
+    float last_regret_strat_sign_acc = 0.0F;
+    float last_regret_pair_mse = 0.0F;
+    std::uint64_t tv_verified_total = 0ULL;
+    float last_tv_q_mse = 0.0F;
+    float last_tv_rk4_ce = 0.0F;
     std::uint64_t actor_opt_steps = 0ULL;
     std::uint64_t critic_opt_steps = 0ULL;
     float last_eff_kl_bc = 0.0F;

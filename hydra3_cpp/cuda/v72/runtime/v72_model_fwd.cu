@@ -870,6 +870,29 @@ void v72_model_forward(
                 stream>>>(ws.q_rank4_logits, ws.logits_out, TC, in.q_payoff);
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = ws.q_rank4_logits;
+            if (in.emit_regret_head && params.bf16.w_scorer_out != nullptr) {
+                // Dedicated Decision-Regret head D(w, a) reuses pre-allocated scorer.w_out/b_out
+                // + ws.logits_raw with zero extra params and 100% safetensors compatibility!
+                detail::gemm_fwd_bf16_to_f32(
+                    ws,
+                    TC,
+                    1,
+                    W,
+                    ws.sc_mid_act,
+                    params.bf16.w_scorer_out,
+                    ws.logits_raw
+                );
+                const unsigned int blk_lr = static_cast<unsigned int>((TC + 255) / 256);
+                v72_add_bias_f32_kernel<<<blk_lr, 256U, 0U, stream>>>(
+                    ws.logits_raw,
+                    params.f32.b_scorer_out,
+                    TC,
+                    1
+                );
+                out.regret_logits = ws.logits_raw;
+            } else {
+                out.regret_logits = nullptr;
+            }
         } else {
             // Output dot -> raw_logits [TC] + b_scorer_out -> softcap
             detail::gemm_fwd_bf16_to_f32(
@@ -892,10 +915,12 @@ void v72_model_forward(
             launch_v72_softcap_fwd({TC, cap}, ws.logits_raw, ws.logits_out, stream);
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = nullptr;
+            out.regret_logits = nullptr;
         }
     } else {
         out.action_logits = nullptr;
         out.q_rank4_logits = nullptr;
+        out.regret_logits = nullptr;
     }
 
     // 7. PMA-4 + 2-Block SimBaV2 4-Seat Critic (+ HL-Gauss 21-bin head)

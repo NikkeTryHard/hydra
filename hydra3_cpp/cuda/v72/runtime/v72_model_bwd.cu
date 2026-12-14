@@ -521,46 +521,94 @@ void v72_model_backward_and_loss(
          tgt.q_rank4_soft_targets != nullptr && tgt.q_rank4_weight > 0.0F);
     const bool has_q_pair =
         (!has_ext_dl && cfg.is_priv_qcritic && TC > 0 && tgt.q_pair_grad_in != nullptr);
-    if (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_pair) {
+    const bool has_regret_grad =
+        (!has_ext_dl && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && TC > 0 &&
+         tgt.regret_grad_in != nullptr && params.bf16.w_scorer_out != nullptr);
+    if (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_pair || has_regret_grad) {
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr &&
             !has_ext_dl) {
-            const float inv_b = 1.0F / static_cast<float>(B);
-            DistQRank4BwdArgs da{};
-            da.q_rk4_logits = ws.q_rank4_logits;
-            da.q_rk4_soft_tgt = tgt.q_rank4_soft_targets;
-            da.q_rk4_mask = (tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask;
-            da.q_scalar_tgt = tgt.q_targets;
-            da.q_scalar_mask = tgt.q_mask;
-            da.q_pair_grad_in = tgt.q_pair_grad_in;
-            da.d_q_rk4_out = ws.d_q_rank4_f32;
-            da.loss_out = d_loss_slots7 ? (d_loss_slots7 + 1) : nullptr;
-            da.payoff = in.q_payoff;
-            da.total_cands = TC;
-            da.ce_scale = has_q_rk4 ? (tgt.q_rank4_weight * inv_b) : 0.0F;
-            da.mse_scale = has_q_loss ? (tgt.q_weight * inv_b) : 0.0F;
-            v72_dist_q_rank4_loss_bwd_kernel<<<
-                static_cast<unsigned int>((TC + 255) / 256),
-                256U,
-                0U,
-                stream>>>(da);
-            v72_reduce_bias_f32_kernel<<<4U, 256U, 0U, stream>>>(
-                ws.d_q_rank4_f32,
-                params.grad.b_q_rank4,
-                TC,
-                4
-            );
-            Bf16* dqr_bf16 = ws.d_sc_mid_pre;
-            launch_v72_f32_to_bf16(ws.d_q_rank4_f32, dqr_bf16, static_cast<Sz>(TC) * 4U, stream);
-            detail::gemm_dw_bf16_accum_f32(
-                ws,
-                TC,
-                4,
-                W,
-                dqr_bf16,
-                ws.sc_mid_act,
-                params.grad.w_q_rank4
-            );
-            detail::gemm_dx_bf16(ws, TC, 4, W, dqr_bf16, params.bf16.w_q_rank4, ws.d_sc_mid_act);
+            const bool has_dist_q = (has_q_loss || has_q_rk4 || has_q_pair);
+            if (has_dist_q) {
+                const float inv_b = 1.0F / static_cast<float>(B);
+                DistQRank4BwdArgs da{};
+                da.q_rk4_logits = ws.q_rank4_logits;
+                da.q_rk4_soft_tgt = tgt.q_rank4_soft_targets;
+                da.q_rk4_mask = (tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask;
+                da.q_scalar_tgt = tgt.q_targets;
+                da.q_scalar_mask = tgt.q_mask;
+                da.q_pair_grad_in = tgt.q_pair_grad_in;
+                da.d_q_rk4_out = ws.d_q_rank4_f32;
+                da.loss_out = d_loss_slots7 ? (d_loss_slots7 + 1) : nullptr;
+                da.payoff = in.q_payoff;
+                da.total_cands = TC;
+                da.ce_scale = has_q_rk4 ? (tgt.q_rank4_weight * inv_b) : 0.0F;
+                da.mse_scale = has_q_loss ? (tgt.q_weight * inv_b) : 0.0F;
+                v72_dist_q_rank4_loss_bwd_kernel<<<
+                    static_cast<unsigned int>((TC + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(da);
+                v72_reduce_bias_f32_kernel<<<4U, 256U, 0U, stream>>>(
+                    ws.d_q_rank4_f32,
+                    params.grad.b_q_rank4,
+                    TC,
+                    4
+                );
+                Bf16* dqr_bf16 = ws.d_sc_mid_pre;
+                launch_v72_f32_to_bf16(
+                    ws.d_q_rank4_f32,
+                    dqr_bf16,
+                    static_cast<Sz>(TC) * 4U,
+                    stream
+                );
+                detail::gemm_dw_bf16_accum_f32(
+                    ws,
+                    TC,
+                    4,
+                    W,
+                    dqr_bf16,
+                    ws.sc_mid_act,
+                    params.grad.w_q_rank4
+                );
+                detail::gemm_dx_bf16(
+                    ws,
+                    TC,
+                    4,
+                    W,
+                    dqr_bf16,
+                    params.bf16.w_q_rank4,
+                    ws.d_sc_mid_act
+                );
+            }
+            if (has_regret_grad) {
+                v72_reduce_bias_f32_kernel<<<1U, 256U, 0U, stream>>>(
+                    tgt.regret_grad_in,
+                    params.grad.b_scorer_out,
+                    TC,
+                    1
+                );
+                Bf16* drg_bf16 = ws.d_sc_mid_pre;
+                launch_v72_f32_to_bf16(tgt.regret_grad_in, drg_bf16, static_cast<Sz>(TC), stream);
+                detail::gemm_dw_bf16_accum_f32(
+                    ws,
+                    TC,
+                    1,
+                    W,
+                    drg_bf16,
+                    ws.sc_mid_act,
+                    params.grad.w_scorer_out
+                );
+                detail::gemm_dx_bf16(
+                    ws,
+                    TC,
+                    1,
+                    W,
+                    drg_bf16,
+                    params.bf16.w_scorer_out,
+                    ws.d_sc_mid_act,
+                    has_dist_q ? 1.0F : 0.0F
+                );
+            }
         } else {
             const float* d_logits_src = ws.d_logits_f32;
             if (has_ext_dl) {
