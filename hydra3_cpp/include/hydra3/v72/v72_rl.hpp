@@ -24,6 +24,8 @@ struct RlSampleV72Config {
     int batch = 0;
     float inv_temp = 1.0F;  // 0.0F => greedy argmax
     std::uint64_t rng_step = 0ULL;
+    std::uint64_t rng_seed = 0ULL;
+    std::uint32_t rng_stream_id = 0U;
 };
 
 struct RlSampleV72Views {
@@ -64,6 +66,7 @@ struct RlRegV72Views {
     const float* bc_logp = nullptr;  // [TC] frozen BC/Distill anchor log pi_bc(a) (nullable)
     float* d_logits_io = nullptr;  // [TC] additive output dL/dlogits
     float* metrics_out6 = nullptr;  // [6] atomicAdd {kl_ema, kl_bc, ent, kl_old, n_non_lc1, sum_w}
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] skip non-hero seats in league mode
 };
 
 // Stage-2 RL Cautious-AdamW with Anchor Weight Decay (NO Muon in RL per §2.4 Caution #4)
@@ -315,6 +318,8 @@ struct RlForkSampleAltArgs {
     int src_offset = 0;
     int num_forks = 0;
     std::uint64_t rng_seed = 0ULL;
+    std::uint64_t rng_step = 0ULL;
+    std::uint32_t rng_stream_id = 0U;
 };
 
 struct RlForkStepAccumArgs {
@@ -373,6 +378,27 @@ void launch_v72_fork_sample_alt(const RlForkSampleAltArgs& a, cudaStream_t strea
 void launch_v72_fork_step_accum(const RlForkStepAccumArgs& a, cudaStream_t stream);
 void launch_v72_fork_finalize_returns(const RlForkFinalizeArgs& a, cudaStream_t stream);
 void launch_v72_fork_scatter_critic_pair(const RlForkScatterCriticArgs& a, cudaStream_t stream);
+
+struct RlLeagueMergeArgs {
+    const mahcu::LaneRolloutMeta* meta_pre = nullptr;
+    const std::uint8_t* opp_seat_model = nullptr;  // [B, 4] model idx per seat (255 = __self__)
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* lc = nullptr;  // [B]
+    const float* actor_logp = nullptr;  // [TC] live actor log-probs
+    const float* opp_logp = nullptr;  // [TC] frozen opponent model_idx log-probs
+    const std::uint8_t* opp_chosen_idx = nullptr;  // [B] frozen opp executed candidate idx
+    const std::int32_t* opp_actions = nullptr;  // [B] frozen opp executed engine action id
+    std::int32_t* actions_io = nullptr;  // [B] executed engine action id
+    std::uint8_t* chosen_idx_io = nullptr;  // [B] executed candidate idx (critic & replay)
+    float* beh_logp_io = nullptr;  // [TC] actual behavior policy log-probs (V_exp & fork)
+    std::uint8_t* hero_mask_out = nullptr;  // [B] written on pass_idx == 0 (1 = live actor)
+    int games = 0;
+    int model_idx = 0;
+    int pass_idx = 0;
+};
+
+void launch_v72_rl_league_merge(const RlLeagueMergeArgs& a, cudaStream_t stream);
+
 void launch_v72_extract_cur_player(
     const mahcu::LaneRolloutMeta* meta,
     std::uint8_t* cur_player_out,

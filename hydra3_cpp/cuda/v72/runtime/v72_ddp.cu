@@ -24,8 +24,10 @@
 #include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_ddp.hpp"
 #include "hydra3/v72/v72_model.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
+#include "mahcu/wall.hpp"
 #include "v72_critic_replay.cuh"
 
 namespace hydra3::v72 {
@@ -449,9 +451,11 @@ struct DistillRankCtx {
     U64 reset_epoch = 1ULL;
 
     U64 next_epoch_seed() noexcept {
-        const U64 mix_e = reset_epoch * static_cast<U64>(0x9E3779B97F4A7C15ULL);
-        ++reset_epoch;
-        return base_seed ^ mix_e;
+        const U64 e = reset_epoch++;
+        return mahcu::mix_u64(
+            mahcu::mix_u64(base_seed) ^
+            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xDD157201ULL)
+        );
     }
 
     void init(
@@ -469,9 +473,9 @@ struct DistillRankCtx {
         const Sz b = static_cast<Sz>(B);
         cap_cands = static_cast<U32>(B) * 64U;
         const U64 rseed =
-            cfg.seed ^ (static_cast<U64>(r + 1) * static_cast<U64>(0x9E3779B97F4A7C15ULL));
+            mahcu::lane_seed(mahcu::mix_u64(cfg.seed ^ static_cast<U64>(0xDD1572A1ULL)), r + 1);
         base_seed = rseed;
-        rng_tick = rseed ^ static_cast<U64>(0xA5A5A5A5ULL);
+        rng_tick = 0ULL;
 
         mahcu::EngineConfig ecfg{};
         ecfg.fused_riichi = true;
@@ -582,33 +586,38 @@ struct DistillRankCtx {
     }
 };
 
-struct DdpLeagueMergeArgs {
-    const mahcu::LaneRolloutMeta* meta_pre = nullptr;
-    const std::uint8_t* opp_seat_model = nullptr;
-    const std::int32_t* opp_actions = nullptr;
-    std::int32_t* actions_io = nullptr;
-    std::uint8_t* hero_mask_out = nullptr;
-    int games = 0;
-    int model_idx = 0;
-    int pass_idx = 0;
-};
-
-__global__ void __launch_bounds__(256, 4) v72_ddp_league_merge_kernel(DdpLeagueMergeArgs a) {
+__global__ void __launch_bounds__(256, 4) v72_ddp_league_merge_kernel(RlLeagueMergeArgs a) {
     const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (g >= a.games) {
         return;
     }
     const int cur = static_cast<int>(a.meta_pre[g].current_player) & 3;
     const int hero = g & 3;
-    if (a.pass_idx == 0 && a.hero_mask_out != nullptr) {
-        const bool is_live_self = (cur == hero) ||
-            (a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)] == 255U);
-        a.hero_mask_out[g] = is_live_self ? 1U : 0U;
+    const int seat_m = (cur == hero)
+        ? 255
+        : static_cast<int>(a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)]);
+    const U32 off = a.offsets[g];
+    const int lc = static_cast<int>(a.lc[g]);
+    if (a.pass_idx == 0) {
+        if (a.hero_mask_out != nullptr) {
+            a.hero_mask_out[g] = (seat_m == 255) ? 1U : 0U;
+        }
+        if (seat_m == 255 && a.beh_logp_io != nullptr && a.actor_logp != nullptr) {
+            for (int k = 0; k < lc; ++k) {
+                a.beh_logp_io[off + static_cast<U32>(k)] = a.actor_logp[off + static_cast<U32>(k)];
+            }
+        }
     }
-    if (cur != hero &&
-        static_cast<int>(a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)]) ==
-            a.model_idx) {
+    if (seat_m == a.model_idx) {
         a.actions_io[g] = a.opp_actions[g];
+        if (a.chosen_idx_io != nullptr && a.opp_chosen_idx != nullptr) {
+            a.chosen_idx_io[g] = a.opp_chosen_idx[g];
+        }
+        if (a.beh_logp_io != nullptr && a.opp_logp != nullptr) {
+            for (int k = 0; k < lc; ++k) {
+                a.beh_logp_io[off + static_cast<U32>(k)] = a.opp_logp[off + static_cast<U32>(k)];
+            }
+        }
     }
 }
 
@@ -791,7 +800,11 @@ V72DistillSummary run_v72_stage1_distill_ddp(const V72DistillConfig& cfg, bool t
             }
             ++c.rng_tick;
             launch_v72_logsoftmax_sample(
-                {B, inv_tau, c.rng_tick},
+                {B,
+                 inv_tau,
+                 c.rng_tick,
+                 cfg.seed,
+                 make_v72_rng_stream(V72RngDomain::DistillTeacher, r, 0)},
                 {c.t_logits, c.desc_compact, c.offsets, c.lc, nullptr, nullptr, c.actions, nullptr},
                 c.stream
             );
@@ -887,7 +900,11 @@ V72DistillSummary run_v72_stage1_distill_ddp(const V72DistillConfig& cfg, bool t
                     }
                     ++c.rng_tick;
                     launch_v72_logsoftmax_sample(
-                        {B, inv_tau, c.rng_tick},
+                        {B,
+                         inv_tau,
+                         c.rng_tick,
+                         cfg.seed,
+                         make_v72_rng_stream(V72RngDomain::DistillTeacher, r, 0)},
                         {c.t_logits,
                          c.desc_compact,
                          c.offsets,
@@ -1048,8 +1065,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         std::unique_ptr<V72ModelWorkspace> ws_league;
         detail::V72CriticReplayRing replay_ring;
         V72OptState opt_a_muon, opt_q_muon;
-        std::uint8_t *opp_seat_model = nullptr, *hero_mask = nullptr;
+        std::uint8_t *opp_seat_model = nullptr, *hero_mask = nullptr, *opp_ch_tmp = nullptr;
         std::int32_t* opp_actions_tmp = nullptr;
+        float *opp_lp_tmp = nullptr, *beh_lp = nullptr;
         // Optional per-rank counterfactual fork buffers (allocated iff num_forks > 0)
         std::uint8_t *fork_valid = nullptr, *fork_alt_idx = nullptr, *fork_root_seat = nullptr;
         std::uint8_t *fork_done_2f = nullptr, *fork_steps_2f = nullptr, *fork_lc = nullptr,
@@ -1106,9 +1124,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         std::vector<int> ev_t;
 
         U64 next_epoch_seed() noexcept {
-            const U64 mix_e = reset_epoch * static_cast<U64>(0x9E3779B97F4A7C15ULL);
-            ++reset_epoch;
-            return base_seed ^ mix_e;
+            const U64 e = reset_epoch++;
+            return mahcu::mix_u64(
+                mahcu::mix_u64(base_seed) ^
+                mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xDD72C001ULL)
+            );
         }
 
         ~RlRank() {
@@ -1195,6 +1215,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             fr(opp_seat_model);
             fr(hero_mask);
             fr(opp_actions_tmp);
+            fr(opp_ch_tmp);
+            fr(opp_lp_tmp);
+            fr(beh_lp);
             fr(fork_valid);
             fr(fork_alt_idx);
             fr(fork_root_seat);
@@ -1262,12 +1285,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         rk.cap_cands = cap_cands;
         rk.tc_t.assign(t_sz, 0);
         rk.ev_t.assign(t_sz, 0);
-        rk.rng = cfg.seed ^ (static_cast<U64>(r + 1) * static_cast<U64>(0xC0FFEE72ULL));
-        rk.base_seed = rk.rng;
+        rk.base_seed =
+            mahcu::lane_seed(mahcu::mix_u64(cfg.seed ^ static_cast<U64>(0xC0FFEE72ULL)), r + 1);
+        rk.rng = 0ULL;
         ck(cudaStreamCreate(&rk.stream), "ddp rl stream");
         mahcu::EngineConfig ecfg{};
         ecfg.fused_riichi = true;
-        rk.batch = std::make_unique<mahcu::CudaBatch>(tables_owner.view, ecfg, B, rk.rng, false);
+        rk.batch =
+            std::make_unique<mahcu::CudaBatch>(tables_owner.view, ecfg, B, rk.base_seed, false);
         rk.batch->reset_with_epoch_async(rk.next_epoch_seed(), rk.stream);
 
         rk.actor.allocate_and_init(acfg, cfg.seed + 11ULL, true);
@@ -1398,7 +1423,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 tables_owner.view,
                 ecfg,
                 static_cast<int>(f2),
-                rk.rng ^ 0xF02C72ULL,
+                mahcu::mix_u64(rk.base_seed ^ 0xF02C72ULL),
                 false
             );
             mal(rk.fork_valid, f);
@@ -1458,6 +1483,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 rk.ws_league->allocate(acfg, B, static_cast<int>(cap_cands), true);
                 mal(rk.opp_seat_model, b * 4U);
                 mal(rk.opp_actions_tmp, b);
+                mal(rk.opp_ch_tmp, b);
+                mal(rk.opp_lp_tmp, cc);
+                mal(rk.beh_lp, t_sz * cc);
                 mal(rk.hero_mask, t_sz * b);
                 std::vector<std::uint8_t> h_osm(b * 4U, 255U);
                 const Sz n_slots = std::max<Sz>(1U, slot_model.size());
@@ -1808,7 +1836,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, false, rk.stream);
                 ++rk.rng;
                 launch_v72_logsoftmax_sample(
-                    {B, inv_tau, rk.rng},
+                    {B,
+                     inv_tau,
+                     rk.rng,
+                     cfg.seed,
+                     make_v72_rng_stream(V72RngDomain::ActorRollout, r, 0)},
                     {fout_a.action_logits,
                      fin_a.desc_i8,
                      fin_a.offsets,
@@ -1833,13 +1865,17 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         );
                         ++rk.rng;
                         launch_v72_logsoftmax_sample(
-                            {B, inv_tau, rk.rng},
+                            {B,
+                             inv_tau,
+                             rk.rng,
+                             cfg.seed,
+                             make_v72_rng_stream(V72RngDomain::LeagueOpponent, r, m + 1)},
                             {fout_o.action_logits,
                              fin_a.desc_i8,
                              fin_a.offsets,
                              fin_a.legal_count,
-                             nullptr,
-                             nullptr,
+                             rk.opp_lp_tmp,
+                             rk.opp_ch_tmp,
                              rk.opp_actions_tmp,
                              nullptr,
                              nullptr},
@@ -1852,8 +1888,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             rk.stream>>>(
                             {rk.m_pre,
                              rk.opp_seat_model,
+                             fin_a.offsets,
+                             fin_a.legal_count,
+                             rk.old_lp + tu * cc,
+                             rk.opp_lp_tmp,
+                             rk.opp_ch_tmp,
                              rk.opp_actions_tmp,
                              rk.acts,
+                             rk.ch + tu * b,
+                             rk.beh_lp + tu * cc,
                              rk.hero_mask + tu * b,
                              B,
                              m,
@@ -1861,6 +1904,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         );
                     }
                 }
+                const float* beh_lp_t = (has_league ? rk.beh_lp : rk.old_lp) + tu * cc;
                 // Inline PrivQCritic EMA + Paired CRN Counterfactual Fork at t == fork_t
                 if (num_forks > 0 && t == fork_t) {
                     const auto t_fk0 = std::chrono::steady_clock::now();
@@ -1892,7 +1936,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         B,
                         {fin_qf.offsets,
                          fin_qf.legal_count,
-                         rk.old_lp + tu * cc,
+                         beh_lp_t,
                          rk.qp + tu * cc,
                          rk.ve + tu * b,
                          rk.ch + tu * b,
@@ -1909,16 +1953,28 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     );
                     ++rk.rng;
                     launch_v72_fork_sample_alt(
-                        {rk.m_pre,          fin_a.desc_i8,
-                         fin_a.offsets,     fin_a.legal_count,
-                         rk.ch + tu * b,    rk.old_lp + tu * cc,
-                         rk.qp + tu * cc,   rk.fork_valid,
-                         rk.fork_alt_idx,   rk.fork_alt_qprob,
-                         rk.fork_root_seat, rk.fork_c_a,
-                         rk.fork_c_b,       rk.fork_actions_2f,
-                         rk.fork_done_2f,   rk.fork_acc_r_2f,
-                         rk.fork_steps_2f,  fork_src_off,
-                         num_forks,         rk.rng},
+                        {rk.m_pre,
+                         fin_a.desc_i8,
+                         fin_a.offsets,
+                         fin_a.legal_count,
+                         rk.ch + tu * b,
+                         beh_lp_t,
+                         rk.qp + tu * cc,
+                         rk.fork_valid,
+                         rk.fork_alt_idx,
+                         rk.fork_alt_qprob,
+                         rk.fork_root_seat,
+                         rk.fork_c_a,
+                         rk.fork_c_b,
+                         rk.fork_actions_2f,
+                         rk.fork_done_2f,
+                         rk.fork_acc_r_2f,
+                         rk.fork_steps_2f,
+                         fork_src_off,
+                         num_forks,
+                         cfg.seed,
+                         rk.rng,
+                         make_v72_rng_stream(V72RngDomain::ForkAlt, r, 0)},
                         rk.stream
                     );
                     float gpow = 1.0F;
@@ -2166,6 +2222,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
             // Model-grouped post-rollout L2 sweeps (privq_ema -> actor_ema -> optional actor_bc)
             // Keeps each 27 MB model's BF16 weights hot inside GH200's 50 MB L2 across all T steps!
+            const float* beh_base = has_league ? rk.beh_lp : rk.old_lp;
             for (int t = 0; t < T;) {
                 if (rk.fork_ran && t == fork_t) {
                     ++t;
@@ -2195,8 +2252,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         {rk.desc_c + tu * cc * 16U,
                          rk.desc_c + (tu + 1U) * cc * 16U,
                          rk.pack_desc,
-                         rk.old_lp + tu * cc,
-                         rk.old_lp + (tu + 1U) * cc,
+                         beh_base + tu * cc,
+                         beh_base + (tu + 1U) * cc,
                          rk.pack_old_lp,
                          nullptr,
                          nullptr,
@@ -2292,7 +2349,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         B,
                         {fin_q.offsets,
                          fin_q.legal_count,
-                         rk.old_lp + tu * cc,
+                         beh_base + tu * cc,
                          rk.qp + tu * cc,
                          rk.ve + tu * b,
                          rk.ch + tu * b,
@@ -2667,6 +2724,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72ForwardOutput fout_a{};
                         v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, true, rk.stream);
                         const float ds = inv_mb_w / static_cast<float>(B);
+                        const std::uint8_t* hmask_ptr =
+                            has_league ? (rk.hero_mask + tu * b) : nullptr;
                         launch_v72_all_actions_qpriv_loss(
                             {b_eff,
                              alpha_q,
@@ -2685,7 +2744,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              rk.adv + tu * b,
                              rk.dl_ext,
                              rk.rll2,
-                             rk.ppod6},
+                             rk.ppod6,
+                             hmask_ptr},
                             rk.stream
                         );
                         RlRegV72Config rc{};
@@ -2709,7 +2769,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              ema_ptr,
                              bc_ptr,
                              rk.dl_ext,
-                             rk.reg6},
+                             rk.reg6,
+                             hmask_ptr},
                             rk.stream
                         );
                         if (!pair2 && !cfg.dr_control_variate && cfg.fork_apply_dr_contrast &&

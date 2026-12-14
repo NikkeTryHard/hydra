@@ -22,10 +22,12 @@
 #include "hydra3/v72/v72_eval.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "hydra3/v72/v72_search_r34.hpp"
 #include "mahcu/aivat.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
+#include "mahcu/wall.hpp"
 
 namespace hydra3::v72 {
 namespace {
@@ -475,7 +477,9 @@ struct EvalInferSide {
     int tc = 0;
     int active_evlen = 1;
     float inv_t = 0.0F;
+    U64 rng_step = 0ULL;
     U64 rng_seed = 0ULL;
+    U32 rng_stream_id = 0U;
     float* v71_logits_buf = nullptr;
     std::int32_t* out_actions = nullptr;
 };
@@ -676,7 +680,7 @@ struct EvalSlotModel {
             run_v71->forward(*v71, *ws_v71, tin, tout, stream);
         }
         launch_v72_logsoftmax_sample(
-            {s.active_n, s.inv_t, s.rng_seed},
+            {s.active_n, s.inv_t, s.rng_step, s.rng_seed, s.rng_stream_id},
             {logits, s.desc_compact, s.offsets, s.lc, nullptr, nullptr, buf.act_compact, nullptr},
             stream
         );
@@ -1027,7 +1031,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     std::vector<mahcu::AivatLaneState> h_aivat(cfg.use_aivat ? static_cast<Sz>(B) : 0U);
     const float inv_t_c = (cfg.cand_temp > 1.0e-4F) ? (1.0F / cfg.cand_temp) : 0.0F;
     const float inv_t_o = (cfg.opp_temp > 1.0e-4F) ? (1.0F / cfg.opp_temp) : 0.0F;
-    U64 rng_tick = cfg.seed ^ static_cast<U64>(0xE7A172ULL);
+    U64 rng_tick = 0ULL;
 
     struct SearchStatsAccum {
         std::uint64_t calls = 0ULL;
@@ -1050,9 +1054,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         while (quads_done < dir_quads) {
             const int active_quads = std::min(wave_quads, dir_quads - quads_done);
             for (int q = 0; q < wave_quads; ++q) {
-                const U64 qseed = cfg.seed ^
-                    (static_cast<U64>(quads_done + q + 1) *
-                     static_cast<U64>(0x9E3779B97F4A7C15ULL));
+                const U64 qseed = mahcu::lane_seed(
+                    mahcu::mix_u64(cfg.seed ^ static_cast<U64>(0xE7A172D1ULL)),
+                    quads_done + q + 1
+                );
                 for (int s = 0; s < 4; ++s) {
                     h_seeds[static_cast<Sz>(q * 4 + s)] = qseed;
                 }
@@ -1172,6 +1177,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                     static_cast<int>(std::min<U32>(buf.h_u32_pinned[5], buf.cap_cands));
 
                 ++rng_tick;
+                const U32 cand_stream =
+                    make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 2 : 0);
+                const U32 opp_stream =
+                    make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 3 : 1);
                 cand_m.infer_actions(
                     batch,
                     buf,
@@ -1185,6 +1194,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      active_evlen,
                      inv_t_c,
                      rng_tick,
+                     cfg.seed,
+                     cand_stream,
                      buf.cand_logits,
                      buf.cand_act},
                     stream
@@ -1201,7 +1212,9 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      opp_tc,
                      active_evlen,
                      inv_t_o,
-                     rng_tick ^ static_cast<U64>(0x55AAULL),
+                     rng_tick,
+                     cfg.seed,
+                     opp_stream,
                      buf.opp_logits,
                      buf.opp_act},
                     stream

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "hydra3/v72/v72_rl.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/token_wire.hpp"
 
@@ -38,13 +39,6 @@ __device__ __forceinline__ float warp_sum(float v) noexcept {
         v += __shfl_xor_sync(kFullMask, v, off);
     }
     return v;
-}
-
-__device__ __forceinline__ U64 splitmix64_dev(U64 x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
 }
 
 // -----------------------------------------------------------------------------
@@ -95,7 +89,6 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
     int best_k = 0;
     U32 flags = 0U;  // bit0=win, bit1=riichi, bit2=meld, bit3=discard
     const bool sample_gumbel = (cfg.inv_temp > 0.0F);
-    const U64 base_rng = cfg.rng_step ^ (static_cast<U64>(g) * 0xD6E8FEB86659FD93ULL);
 
     for (int a = lane; a < lc; a += kWarp) {
         const U32 idx = off + static_cast<U32>(a);
@@ -105,12 +98,14 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
         }
         float sc = l;
         if (sample_gumbel) {
-            const U64 h = splitmix64_dev(base_rng ^ static_cast<U64>(a));
-            const float u = fmaxf(
-                1.0e-6F,
-                fminf(1.0F - 1.0e-6F, static_cast<float>(h >> 40U) * (1.0F / 16777216.0F))
+            const float gumbel = philox_gumbel(
+                static_cast<U32>(a),
+                static_cast<U32>(g),
+                cfg.rng_step,
+                cfg.rng_stream_id,
+                cfg.rng_seed
             );
-            sc = l * cfg.inv_temp - logf(-logf(u));
+            sc = l * cfg.inv_temp + gumbel;
         }
         if (sc > best_sc) {
             best_sc = sc;
@@ -213,7 +208,7 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
 
     const U32 off = v.offsets[g];
     const int lc = static_cast<int>(v.legal_count[g]);
-    if (lc <= 1) {
+    if (lc <= 1 || (v.hero_mask != nullptr && v.hero_mask[g] == 0U)) {
         return;
     }
 
@@ -1169,8 +1164,8 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
     }
     const float inv_se = 1.0F / fmaxf(se, 1.0e-30F);
     const float unif = 1.0F / static_cast<float>(lc - 1);
-    const U64 h = splitmix64_dev(a.rng_seed ^ (static_cast<U64>(fi) * 0xD6E8FEB86659FD93ULL));
-    const float u = static_cast<float>(h >> 40U) * (1.0F / 16777216.0F);
+    const float u =
+        philox_uniform_open(0U, static_cast<U32>(fi), a.rng_step, a.rng_stream_id, a.rng_seed);
 
     float cdf = 0.0F;
     int picked = (ch == 0) ? 1 : 0;

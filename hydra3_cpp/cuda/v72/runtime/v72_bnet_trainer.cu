@@ -20,6 +20,7 @@
 #include "hydra3/v72/v72_model.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
+#include "mahcu/wall.hpp"
 
 namespace hydra3::v72 {
 namespace {
@@ -232,8 +233,10 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
     U64 reset_epoch = 1ULL;
     auto make_epoch_seed = [&]() -> U64 {
         const U64 e = reset_epoch++;
-        return cfg.seed ^ (e * static_cast<U64>(0x9E3779B97F4A7C15ULL)) ^
-            static_cast<U64>(0xB4E77201ULL);
+        return mahcu::mix_u64(
+            mahcu::mix_u64(cfg.seed) ^
+            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xB4E77201ULL)
+        );
     };
     batch.reset_with_epoch_async(make_epoch_seed(), stream);
 

@@ -18,9 +18,11 @@
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v72/v72_distill.hpp"
 #include "hydra3/v72/v72_model.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu/token_wire_v71.hpp"
+#include "mahcu/wall.hpp"
 
 namespace hydra3::v72 {
 namespace {
@@ -37,13 +39,6 @@ void ck(cudaError_t err, const char* msg) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
     }
-}
-
-__device__ __forceinline__ U64 splitmix64_dev(U64 x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
 }
 
 // 1 warp per game: scans [B, 125, 16] dense i8 descriptors (illegal rows have row[0] == -1),
@@ -252,39 +247,44 @@ __global__ void __launch_bounds__(256, 4) v72_teacher_v72_soft_targets_kernel(
     hlgauss_out[g] = ev / fmaxf(sm, 1.0e-12F);
 }
 
-// Samples legal action via Gumbel-max at temperature `tau` from teacher logits -> fused-Riichi id.
-__global__ void __launch_bounds__(256, 4) v72_sample_teacher_action_kernel(
-    const float* logits,
-    const std::int8_t* compact_desc,
-    const U32* offsets,
-    const std::uint8_t* lc_arr,
-    std::int32_t* actions_out,
-    int games,
-    float inv_tau,
-    U64 rng_step
-) {
+struct DistillSampleArgs {
+    const float* logits = nullptr;
+    const std::int8_t* compact_desc = nullptr;
+    const U32* offsets = nullptr;
+    const std::uint8_t* lc_arr = nullptr;
+    std::int32_t* actions_out = nullptr;
+    int games = 0;
+    float inv_tau = 0.0F;
+    U64 rng_step = 0ULL;
+    U64 rng_seed = 0ULL;
+    U32 rng_stream_id = 0U;
+};
+
+// Samples legal action via Philox Gumbel-max at temperature `tau` from teacher logits -> fused-Riichi id.
+__global__ void __launch_bounds__(256, 4) v72_sample_teacher_action_kernel(DistillSampleArgs a) {
     const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (g >= games) {
+    if (g >= a.games) {
         return;
     }
-    const int lc = static_cast<int>(lc_arr[g]);
+    const int lc = static_cast<int>(a.lc_arr[g]);
     if (lc <= 0) {
-        actions_out[g] = 0;
+        a.actions_out[g] = 0;
         return;
     }
-    const U32 off = offsets[g];
+    const U32 off = a.offsets[g];
     int best_k = 0;
     float best_score = -1.0e30F;
-    U64 st = rng_step ^ (static_cast<U64>(g) * 0xD6E8FEB86659FD93ULL);
     for (int k = 0; k < lc; ++k) {
-        float sc = logits[off + static_cast<U32>(k)];
-        if (inv_tau > 0.0F) {
-            st = splitmix64_dev(st);
-            const float u = fmaxf(
-                1.0e-6F,
-                fminf(1.0F - 1.0e-6F, static_cast<float>(st >> 40U) * (1.0F / 16777216.0F))
-            );
-            sc = sc * inv_tau - logf(-logf(u));
+        float sc = a.logits[off + static_cast<U32>(k)];
+        if (a.inv_tau > 0.0F) {
+            sc = sc * a.inv_tau +
+                philox_gumbel(
+                     static_cast<U32>(k),
+                     static_cast<U32>(g),
+                     a.rng_step,
+                     a.rng_stream_id,
+                     a.rng_seed
+                );
         }
         if (sc > best_score) {
             best_score = sc;
@@ -292,7 +292,8 @@ __global__ void __launch_bounds__(256, 4) v72_sample_teacher_action_kernel(
         }
     }
     const Sz row_off = (static_cast<Sz>(off) + static_cast<Sz>(best_k)) * 16U;
-    actions_out[g] = static_cast<std::int32_t>(static_cast<std::uint8_t>(compact_desc[row_off]));
+    a.actions_out[g] =
+        static_cast<std::int32_t>(static_cast<std::uint8_t>(a.compact_desc[row_off]));
 }
 
 V72ModelConfig make_model_cfg(const V72DistillConfig& d) {
@@ -522,9 +523,11 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
 
     U64 reset_epoch = 1ULL;
     auto next_epoch_seed = [&]() noexcept -> U64 {
-        const U64 mix_e = reset_epoch * static_cast<U64>(0x9E3779B97F4A7C15ULL);
-        ++reset_epoch;
-        return cfg.seed ^ mix_e;
+        const U64 e = reset_epoch++;
+        return mahcu::mix_u64(
+            mahcu::mix_u64(cfg.seed) ^
+            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xD1571110ULL)
+        );
     };
     auto reset_cohort = [&]() {
         batch.reset_with_epoch_async(next_epoch_seed(), stream);
@@ -534,7 +537,7 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
     const bool need_events = mcfg.enable_event_gru || (teacher_is_v72 && t72_cfg.enable_event_gru);
     const float* active_teacher_logits = buf.teacher_logits;
     int active_evlen = 0;
-    U64 rng_tick = cfg.seed ^ 0xA5A5A5A5ULL;
+    U64 rng_tick = 0ULL;
     auto encode_and_teacher_fwd = [&](int& out_tc, bool full_v72) {
         if (full_v72 || teacher_is_v72) {
             mahcu::PacketV72DenseViews pv{};
@@ -674,14 +677,16 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
             256U,
             0U,
             stream>>>(
-            active_teacher_logits,
-            buf.desc_compact,
-            buf.offsets,
-            buf.lc,
-            buf.actions,
-            B,
-            inv_tau,
-            rng_tick
+            {active_teacher_logits,
+             buf.desc_compact,
+             buf.offsets,
+             buf.lc,
+             buf.actions,
+             B,
+             inv_tau,
+             rng_tick,
+             cfg.seed,
+             make_v72_rng_stream(V72RngDomain::DistillTeacher, 0, 0)}
         );
         batch.step_cohort_async(buf.actions, stream, true);
         batch.reset_done_lanes_async(next_epoch_seed(), stream);

@@ -204,7 +204,9 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
     const float inv_r2 = 1.0F / fmaxf(r2, 1.0F);
     const float inv_r3 = 1.0F / fmaxf(r3, 1.0F);
     std::uint8_t* wout = a.worlds_out + static_cast<Sz>(kw) * 148U;
-    U64 st = a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL);
+    U64 st = search_sm64(
+        search_sm64(a.rng_seed) ^ search_sm64(static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL)
+    );
 
     for (int f = 0; f < 37; ++f) {
         const int copies = static_cast<int>(a.col_sums_37[f] + 0.5F);

@@ -114,7 +114,7 @@ __device__ __forceinline__ void shuffle_into_column(ResetShared& sh, int tid, u6
     for (int id = 0; id < kPhysicalTiles; ++id) {
         sh.deck[id][tid] = static_cast<u8>(tile_from_id(id));
     }
-    WallRng rng{seed ^ (static_cast<u64>(deal) * 0x9E3779B97F4A7C15ULL)};
+    WallRng rng = wall_rng_init(seed, deal);
 #pragma unroll 1
     for (int i = kPhysicalTiles - 1; i > 0; --i) {
         const u32 other = rng_below(rng, static_cast<u32>(i + 1));
@@ -586,7 +586,7 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         // `reset_with_seed`, which picks a fresh dealer, shuffles the current
         // deal counter and advances it.
         if (((batch.hot[hidx(kDiscAndMeta)] >> 29U) & 7U) == kColdNewGameReset) {
-            WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+            WallRng drng = dealer_rng_init(seed);
             const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
             const u32 old_deal = cm.deal;
             const u32 wall_key = crn_round_wall_key ? crn_wall_key(0, 0) : old_deal;
@@ -926,7 +926,7 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
             return aosoa_idx(lane, kHotWords, f);
         };
         const u64 seed = resolve_lane_seed(batch, base_seed, lane);
-        WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+        WallRng drng = dealer_rng_init(seed);
         const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
         shuffle_into_column(sh, tid, seed, 0U);
         if (commit_fresh_round(
@@ -990,7 +990,7 @@ __global__ void __launch_bounds__(kResetBlockThreads, 4) fast_epoch_reset_kernel
         if (lane_seeds_io != nullptr) {
             lane_seeds_io[lane] = seed;
         }
-        WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+        WallRng drng = dealer_rng_init(seed);
         const int dealer = static_cast<int>(rng_below(drng, static_cast<u32>(kPlayers)));
         shuffle_into_column(sh, tid, seed, 0U);
         if (commit_fresh_round(

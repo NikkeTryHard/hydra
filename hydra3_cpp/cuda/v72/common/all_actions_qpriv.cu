@@ -51,9 +51,9 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
     if (lc <= 0) {
         return;
     }
-    if (lc == 1) {
-        if (lane == 0) {
-            v.d_logits[off] = 0.0F;
+    if (lc == 1 || (v.hero_mask != nullptr && v.hero_mask[warp_id] == 0U)) {
+        for (int a = lane; a < lc; a += kWarpSize) {
+            v.d_logits[off + static_cast<std::uint32_t>(a)] = 0.0F;
         }
         return;
     }

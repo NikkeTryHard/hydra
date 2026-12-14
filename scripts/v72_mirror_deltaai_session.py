@@ -50,31 +50,39 @@ def _build_verbose_description(
     local_dir: Path,
     git_sha: str,
 ) -> str:
-    hyp = manifest.get("hypothesis", "DeltaAI 4x GH200 long-horizon Pure Zero-RL experiment")
+    hyp = manifest.get("hypothesis", "DeltaAI GH200 long-horizon Pure Zero-RL experiment")
     jid = manifest.get("slurm_job_id", "unknown")
     host = manifest.get("host", "ghx4")
+    hw = str(manifest.get("hardware", "NVIDIA GH200 120GB (sm_90a, Grace aarch64)"))
+    is_1gpu = "1x" in hw or "1×" in hw
+    gpu_label = "1× GH200" if is_1gpu else "4× GH200 DDP"
+    scale_line = (
+        "1× GH200 (`--gpus 1 --games 1024 --horizon 64` = `65,536` dec/gen; `1,280` gens ≈ **`83.9M` decisions / `~105k` full hanchans**, 13× longer than local smoke runs!)"
+        if is_1gpu
+        else "4× GH200 DDP (`--gpus 4 --games 1024 --horizon 64` = `262,144` dec/gen; `320` gens ≈ **`83.9M` decisions / `~105k` full hanchans**, 13× longer than local smoke runs!)"
+    )
     cli = manifest.get("cli_extra", [])
     return (
-        f"# Hydra3 v7.2 — DeltaAI 4× GH200 Phase-1 Long-Horizon Ablation: `{run_id}`\n\n"
+        f"# Hydra3 v7.2 — DeltaAI {gpu_label} Phase-1 Long-Horizon Ablation: `{run_id}`\n\n"
         f"## Objective & Single-Variable Hypothesis\n"
         f"- **Hypothesis:** {hyp}\n"
         f"- **Parent Checkpoint:** Pure Zero-RL Stage 1 `zero_rl_s1_14m` (`s1_14m_actor.ema.safetensors` + `s1_14m_privq.ema.safetensors`).\n"
-        f"- **Parent Baselines (8,192g Bidir PL AIVAT, `seed 72500`):** Mortal 0308 BF16 = **`-20.70 ± 0.75 PL120`** (`pt7d -21.14`, `MR 2.7715`, `HDan 2.96`); Epsilon-Prism v760 TF32 = **`-25.76 ± 0.74 PL120`** (`pt7d -26.15`, `MR 2.8298`, `HDan 2.36`); Hydra 7.1.1 BF16 = **`-27.68 ± 0.76 PL120`** (`HDan 2.04`).\n"
-        f"- **Local RTX 5070 Short-Horizon References (4,096g Bidir):** 2-ep VRPO (`465a1566`) = H2H `+1.68`, Mortal `-20.15`, Epsilon `-26.44`, Hydra 7.1.1 `-27.52`; 1-ep `accum2` (`4b05aa17`) = H2H `+3.20`, Mortal `-20.89`, Epsilon `-25.50`, Hydra 7.1.1 `-28.36`.\n\n"
+        f"- **Parent Baselines (8,192g Bidir PL AIVAT, legacy `seed 72500`):** Mortal 0308 BF16 = **`-20.70 ± 0.75 PL120`** (`pt7d -21.14`, `MR 2.7715`, `HDan 2.96`); Epsilon-Prism v760 TF32 = **`-25.76 ± 0.74 PL120`** (`pt7d -26.15`, `MR 2.8298`, `HDan 2.36`); Hydra 7.1.1 BF16 = **`-27.68 ± 0.76 PL120`** (`HDan 2.04`).\n"
+        f"- **Post-Bugfix Clean Binary:** Built AFTER fixing all 3 Frontier AI Round-1 critical bugs: (1) independent Stafford-Mix13 wall shuffling (`shared_opening_tiles = 3.87`, `138,240/138,240` unique shuffle states), (2) counter-based Random123 `Philox-4x32-10` Gumbel action sampling (zero step/action XOR collision, explicit run/rank/policy stream separation), and (3) exact frozen-league executed `chosen_idx` & `beh_logp` recording for `PrivQCritic`, `V_exp`, replay ring, and `hero_mask`-clean actor telemetry.\n\n"
         f"## Architecture, Optimization & Objective Invariants\n"
         f"- **100% Pure Zero-RL (`bc_alloc=0`, `kl_bc=0`, `anchor_wd=0`)** targeting **Pure RiichiDev Plackett–Luce** (`--utility-mode arena --dist-q-rank4 --gamma 1.0 --dr-control-variate --score-shaping 0.0`).\n"
         f"- **Model:** `14m` (`W=384, D=6`, G1 Direct-Graph Attention + QK-RMSNorm + BlockAttnRes + Event-GRU + PMA-4 + EditScorer) + Asymmetric Privileged `PrivQCritic` (`14m`, 104-dim priv tokens, `q_mse_weight=1.50`, `q_rk4_weight=0.25`, fork-audit `0.004`, horizon `16`).\n"
-        f"- **Horizon & Scale:** 4× GH200 DDP (`--gpus 4 --games 1024 --horizon 64` = `262,144` dec/gen ≈ `327` hanchans/gen; `320` gens ≈ **`83.9M` decisions / `~105k` full hanchans**, 13× longer than local smoke runs!).\n"
+        f"- **Horizon & Scale:** {scale_line}\n"
         f"- **CLI Overrides:** `{' '.join(str(x) for x in cli) if isinstance(cli, list) else cli}`\n"
-        f"- **Evaluation Cadence:** 4-GPU parallel mid-evals every `80` gens (`4,096g` bidir AIVAT across GPUs 0–3: Mortal 0308 BF16, Epsilon v760 TF32, Hydra 7.1.1 BF16, H2H vs S1) + final **`8,192g` bidir 4-opponent gauntlet** + `actor.latest` EMA-gap check.\n\n"
+        f"- **Evaluation Cadence (Held-Out Independent Seeds):** Mid-evals (`--seed 81000`, `4,096g` bidir AIVAT: Mortal 0308 BF16, Epsilon v760 TF32, H2H vs S1) + final **`8,192g` bidir gauntlet on held-out `--seed 91000`** (Mortal 0308 BF16, Epsilon v760 TF32, Hydra 7.1.1 BF16, H2H vs S1) + `actor.latest` EMA-gap check.\n\n"
         f"## Hardware, Code Provenance & Live Mirroring\n"
-        f"- **Hardware:** NCSA DeltaAI `ghx4` — 4× `NVIDIA GH200 120GB` (`sm_90a`, 132 SMs, 120 GB HBM3e @ 4.8 TB/s, NVLink-C2C Grace ARM64), Node `{host}`, Slurm Job `{jid}`.\n"
-        f"- **Git Commit SHA:** `{git_sha}` (isolated `arch/gh200/` Pass-2 SOL kernels + DDP `K=2` `B_eff=2048` packing; `100% sm_90a STACK:0`).\n"
+        f"- **Hardware:** NCSA DeltaAI `ghx4` — {hw}, Node `{host}`, Slurm Job `{jid}`.\n"
+        f"- **Git Commit SHA:** `{git_sha}` (isolated `arch/gh200/` Pass-3 SOL kernels `10,826–12,795 dec/s`, `97.1% GPU_Active`, `100% sm_90a STACK:0` + Frontier Round-1 RNG/Philox/League bugfixes).\n"
         f"- **Remote Path:** `deltaai:{remote_dir}`\n"
         f"- **Local Live Mirror (60s rsync incl. `.safetensors`):** `{local_dir}`\n\n"
         f"## Alert Rules & Phase-1 Promotion Gate\n"
         f"- **Alerts:** All 46 ClearML v7.2 tailer rules active (Red: `nonfinite_steps`, `ep0_init_kl > 1e-4`, `eval_regression_3se`, `entropy_collapse`; Yellow: `eval_regression_2se`, `call_rate` bounds, `dealin_per_kyoku` spike, `throughput_drop`, `fork_sign_acc`).\n"
-        f"- **Promotion Gate:** Must achieve `0` Red / `0` Yellow training alerts and show statistically credible lift (`>= +1.5 PL120` or `>= +2σ` combined vs S1/Anchor across Mortal 0308 + Epsilon-Prism v760, or equal strength at `>= 20%` lower GPU cost) to enter the Phase-2 Champion recipe.\n"
+        f"- **Promotion Gate:** Must achieve `0` Red / `0` Yellow training alerts and show statistically credible lift (`>= +1.5 PL120` or `>= +2σ` combined vs S1/Anchor across Mortal 0308 + Epsilon-Prism v760 on held-out `seed 91000`, or equal strength at `>= 20%` lower GPU cost) to enter the Phase-2 Champion recipe.\n"
     )
 
 
@@ -150,7 +158,17 @@ def main() -> int:
                     manifest = json.loads(manifest_raw)
                 except json.JSONDecodeError:
                     manifest = {}
-                desc = _build_verbose_description(rid, manifest, remote_dir, local_dir, args.git_sha)
+                desc = _build_verbose_description(
+                    rid, manifest, remote_dir, local_dir, args.git_sha
+                )
+                hw_tag = (
+                    "1xgpu"
+                    if (
+                        "1x" in str(manifest.get("hardware", ""))
+                        or "1×" in str(manifest.get("hardware", ""))
+                    )
+                    else "4xgpu"
+                )
                 cmd = [
                     sys.executable,
                     str(sync_script),
@@ -167,7 +185,7 @@ def main() -> int:
                     "--stage",
                     "zero_rl_s2",
                     "--tags",
-                    f"v7.2,deltaai,gh200,4xgpu,sm90a,phase1_ablation,pure_zero_rl,riichidev,{rid}",
+                    f"v7.2,deltaai,gh200,{hw_tag},sm90a,phase1_ablation,pure_zero_rl,riichidev,post_bugfix,{rid}",
                     "--description",
                     desc,
                     "--follow",
@@ -196,7 +214,9 @@ def main() -> int:
             )
 
             if not _job_alive() and not children:
-                print("[mirror-session] Slurm job ended and all child mirrors completed.", flush=True)
+                print(
+                    "[mirror-session] Slurm job ended and all child mirrors completed.", flush=True
+                )
                 break
             time.sleep(max(10.0, args.sync_interval))
     finally:

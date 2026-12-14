@@ -255,7 +255,7 @@ MAHCU_HD inline void reset_with_seed(
     u32& deal,
     const EngineConfig& config
 ) {
-    WallRng rng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+    WallRng rng = dealer_rng_init(seed);
     const int dealer = static_cast<int>(rng_below(rng, kPlayers));
     WallSlot slot;
     const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;

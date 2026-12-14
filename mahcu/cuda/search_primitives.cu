@@ -482,7 +482,7 @@ __global__ void __launch_bounds__(
         // In-place uniform Fisher-Yates across all `written` unseen wall + dead-wall slots.
         const u64 seed =
             (args.v.world_seeds != nullptr) ? args.v.world_seeds[k] : lane_seed(0x574F524C44ULL, k);
-        WallRng rng{seed ^ (static_cast<u64>(k) * 0x9E3779B97F4A7C15ULL)};
+        WallRng rng = wall_rng_init(seed, static_cast<u32>(k));
         for (int idx = written - 1; idx > 0; --idx) {
             const int other = static_cast<int>(rng_below(rng, static_cast<u32>(idx + 1)));
             const int da = logical_to_deck(idx);

@@ -647,6 +647,23 @@ void probe_hopper_cta_swizzle(ProbeSweepState& st) {
         !probe_in.fast_probe && (h100_det_rl && is_h100_det_autotune_shape(*probe_in.key));
     if (!prof.is_h100 || probe_in.fast_probe || (!eff_tall_k_dw && !h100_det_large)) {
         const int max_cand = probe_in.fast_probe ? 8 : 64;
+        // On Blackwell (sm_120) deterministic inference/eval (!allow_inplace), querying with
+        // max_ws > 0 can return zero-workspace aid=67 CUTLASS/cuBLASLt kernels whose row
+        // accumulation differs by row-index mod 16 (breaking identical-row bit-invariance in
+        // paired self-play evaluation). Prefer single-pass max_ws=0 / kRedNone heuristics first
+        // for deterministic non-H100 forward shapes, falling back to full max_ws if none exist.
+        if (!prof.is_h100 && !probe_in.allow_inplace && !eff_tall_k_dw) {
+            const int det_found = cublas_query_heuristics(
+                probe_in,
+                0U,
+                kRedNone,
+                std::min(max_cand, max_results),
+                results
+            );
+            if (det_found > 0) {
+                return det_found;
+            }
+        }
         return cublas_query_heuristics(
             probe_in,
             probe_in.max_ws,

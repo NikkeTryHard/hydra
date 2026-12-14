@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #include "hydra3/config.hpp"
@@ -914,6 +915,81 @@ TEST(HostUnit, G4DeviceProfileAndRtx5070Preservation) {
     EXPECT_FALSE(forced.enable_w512_attnres_l2_persist);
     EXPECT_EQ(forced.anchor_chunk_b, 1024);
     EXPECT_EQ(forced.anchor_cand_cap, 16384);
+}
+
+TEST(HostUnit, WallRngAdjacentGamesAndDealsAreIndependent) {
+    constexpr int kGames = 1024;
+    constexpr int kHandSize = 13;
+    constexpr mahcu::u64 kBaseSeed = 72285ULL;
+
+    auto shared_opening_tiles = [](const std::array<mahcu::i8, mahcu::kPhysicalTiles>& a,
+                                   const std::array<mahcu::i8, mahcu::kPhysicalTiles>& b) -> int {
+        std::array<int, mahcu::kTileTypesWithRed> ca{};
+        std::array<int, mahcu::kTileTypesWithRed> cb{};
+        // Opening hand for seat 0 comes from the top of the dealt wall.
+        for (int i = 0; i < kHandSize; ++i) {
+            ++ca[static_cast<std::size_t>(a[static_cast<std::size_t>(i)])];
+            ++cb[static_cast<std::size_t>(b[static_cast<std::size_t>(i)])];
+        }
+        int shared = 0;
+        for (int t = 0; t < mahcu::kTileTypesWithRed; ++t) {
+            shared += std::min(ca[static_cast<std::size_t>(t)], cb[static_cast<std::size_t>(t)]);
+        }
+        return shared;
+    };
+
+    // 1. Verify all 1024 * 135 initial shuffle RNG states are distinct (regression from 1,158).
+    std::unordered_set<mahcu::u64> distinct_states;
+    distinct_states.reserve(static_cast<std::size_t>(kGames) * 140U);
+    std::vector<std::array<mahcu::i8, mahcu::kPhysicalTiles>> walls_d0(
+        static_cast<std::size_t>(kGames)
+    );
+    std::vector<std::array<mahcu::i8, mahcu::kPhysicalTiles>> walls_d1(
+        static_cast<std::size_t>(kGames)
+    );
+    for (int g = 0; g < kGames; ++g) {
+        const mahcu::u64 s = mahcu::lane_seed(kBaseSeed, g);
+        mahcu::WallRng rng = mahcu::wall_rng_init(s, 0U);
+        for (int idx = mahcu::kPhysicalTiles - 1; idx > 0; --idx) {
+            (void)mahcu::splitmix64(rng.state);
+            distinct_states.insert(rng.state);
+        }
+        mahcu::shuffle_wall(s, 0U, walls_d0[static_cast<std::size_t>(g)].data());
+        mahcu::shuffle_wall(s, 1U, walls_d1[static_cast<std::size_t>(g)].data());
+    }
+    EXPECT_EQ(distinct_states.size(), static_cast<std::size_t>(kGames) * 135U);
+
+    // 2. Adjacent games at B=1024 must match the independent expectation (~3.87, NOT 9.61).
+    double sum_adj = 0.0;
+    for (int g = 0; g + 1 < kGames; ++g) {
+        sum_adj += static_cast<double>(shared_opening_tiles(
+            walls_d0[static_cast<std::size_t>(g)],
+            walls_d0[static_cast<std::size_t>(g + 1)]
+        ));
+    }
+    const double mean_adj = sum_adj / static_cast<double>(kGames - 1);
+    EXPECT_GT(mean_adj, 3.55) << "mean_adj=" << mean_adj;
+    EXPECT_LT(mean_adj, 4.20) << "mean_adj=" << mean_adj;
+
+    // 3. Consecutive deals within the same game must also be independent (~3.87).
+    double sum_deal = 0.0;
+    for (int g = 0; g < kGames; ++g) {
+        sum_deal += static_cast<double>(shared_opening_tiles(
+            walls_d0[static_cast<std::size_t>(g)],
+            walls_d1[static_cast<std::size_t>(g)]
+        ));
+    }
+    const double mean_deal = sum_deal / static_cast<double>(kGames);
+    EXPECT_GT(mean_deal, 3.55) << "mean_deal=" << mean_deal;
+    EXPECT_LT(mean_deal, 4.20) << "mean_deal=" << mean_deal;
+
+    // 4. Duplicate-deal pairing stays 100% bit-identical for matching (seed, deal).
+    std::array<mahcu::i8, mahcu::kPhysicalTiles> dup_a{};
+    std::array<mahcu::i8, mahcu::kPhysicalTiles> dup_b{};
+    const mahcu::u64 dup_seed = mahcu::lane_seed(kBaseSeed, 42);
+    mahcu::shuffle_wall(dup_seed, 3U, dup_a.data());
+    mahcu::shuffle_wall(dup_seed, 3U, dup_b.data());
+    EXPECT_EQ(dup_a, dup_b);
 }
 
 }  // namespace

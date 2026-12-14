@@ -22,8 +22,10 @@
 #include "hydra3/v72/arch/sm120_opt.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
+#include "mahcu/wall.hpp"
 #include "v72_critic_replay.cuh"
 
 namespace hydra3::v72 {
@@ -314,34 +316,40 @@ __global__ void __launch_bounds__(256, 4) v72_rl_stamp_lambda_kernel(StampLambda
     r_priv[86] = val_u16;
 }
 
-// Phase-4 Heterogeneous Per-Seat League: merges seat-specific opponent actions & marks hero turns.
-struct LeagueMergeArgs {
-    const mahcu::LaneRolloutMeta* meta_pre = nullptr;
-    const std::uint8_t* opp_seat_model = nullptr;  // [B, 4] model idx per seat
-    const std::int32_t* opp_actions = nullptr;  // [B]
-    std::int32_t* actions_io = nullptr;  // [B]
-    std::uint8_t* hero_mask_out = nullptr;  // [B] written on pass_idx == 0
-    int games = 0;
-    int model_idx = 0;
-    int pass_idx = 0;
-};
-
-__global__ void __launch_bounds__(256, 4) v72_rl_league_merge_kernel(LeagueMergeArgs a) {
+// Phase-4 Heterogeneous Per-Seat League: merges seat-specific executed opponent actions,
+// candidate indices, and behavior log-probabilities, and marks live-actor hero turns.
+__global__ void __launch_bounds__(256, 4) v72_rl_league_merge_kernel(RlLeagueMergeArgs a) {
     const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (g >= a.games) {
         return;
     }
     const int cur = static_cast<int>(a.meta_pre[g].current_player) & 3;
     const int hero = g & 3;
-    if (a.pass_idx == 0 && a.hero_mask_out != nullptr) {
-        const bool is_live_self = (cur == hero) ||
-            (a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)] == 255U);
-        a.hero_mask_out[g] = is_live_self ? 1U : 0U;
+    const int seat_m = (cur == hero)
+        ? 255
+        : static_cast<int>(a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)]);
+    const U32 off = a.offsets[g];
+    const int lc = static_cast<int>(a.lc[g]);
+    if (a.pass_idx == 0) {
+        if (a.hero_mask_out != nullptr) {
+            a.hero_mask_out[g] = (seat_m == 255) ? 1U : 0U;
+        }
+        if (seat_m == 255 && a.beh_logp_io != nullptr && a.actor_logp != nullptr) {
+            for (int k = 0; k < lc; ++k) {
+                a.beh_logp_io[off + static_cast<U32>(k)] = a.actor_logp[off + static_cast<U32>(k)];
+            }
+        }
     }
-    if (cur != hero &&
-        static_cast<int>(a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)]) ==
-            a.model_idx) {
+    if (seat_m == a.model_idx) {
         a.actions_io[g] = a.opp_actions[g];
+        if (a.chosen_idx_io != nullptr && a.opp_chosen_idx != nullptr) {
+            a.chosen_idx_io[g] = a.opp_chosen_idx[g];
+        }
+        if (a.beh_logp_io != nullptr && a.opp_logp != nullptr) {
+            for (int k = 0; k < lc; ++k) {
+                a.beh_logp_io[off + static_cast<U32>(k)] = a.opp_logp[off + static_cast<U32>(k)];
+            }
+        }
     }
 }
 
@@ -506,6 +514,9 @@ struct RlRolloutArena {
     float* lane_lambda = nullptr;  // [B]
     std::uint8_t* opp_seat_model = nullptr;  // [B, 4]
     std::int32_t* opp_actions_tmp = nullptr;  // [B]
+    std::uint8_t* opp_chosen_idx_tmp = nullptr;  // [B] (allocated iff has_league)
+    float* opp_logp_tmp = nullptr;  // [cap_cands] (allocated iff has_league)
+    float* beh_logp = nullptr;  // [T, cap_cands] actual behavior logp (allocated iff has_league)
     std::uint8_t* hero_mask = nullptr;  // [T, B]
     float* voi_tmp = nullptr;  // [B]
     float* voi_stats3 = nullptr;  // [3]
@@ -614,6 +625,19 @@ struct RlRolloutArena {
         ck(cudaMallocHost(&h_tc_pinned, 2U * sizeof(U32)), "rl host tc2");
         ck(cudaMallocHost(&h_metrics_pinned, 28U * sizeof(float)), "rl host metrics");
         ck(cudaMallocHost(&h_sd_pinned, 16U * sizeof(U32)), "rl host sd");
+    }
+
+    void allocate_league() {
+        const Sz t = static_cast<Sz>(T);
+        const Sz b = static_cast<Sz>(B);
+        const Sz cc = static_cast<Sz>(cap_cands);
+        auto mal = [](auto*& p, Sz n) {
+            ck(cudaMalloc(&p, n * sizeof(*p)), "rl league malloc");
+            ck(cudaMemset(p, 0, n * sizeof(*p)), "rl league memset");
+        };
+        mal(opp_chosen_idx_tmp, b);
+        mal(opp_logp_tmp, cc);
+        mal(beh_logp, t * cc);
     }
 
     void allocate_forks(int num_f) {
@@ -749,6 +773,9 @@ struct RlRolloutArena {
         fr(lane_lambda);
         fr(opp_seat_model);
         fr(opp_actions_tmp);
+        fr(opp_chosen_idx_tmp);
+        fr(opp_logp_tmp);
+        fr(beh_logp);
         fr(hero_mask);
         fr(voi_tmp);
         fr(voi_stats3);
@@ -893,6 +920,18 @@ float rolling_p95(std::vector<float>& ring, float sample, std::size_t max_window
 
 }  // namespace
 
+void launch_v72_rl_league_merge(const RlLeagueMergeArgs& a, cudaStream_t stream) {
+    if (a.games <= 0) {
+        return;
+    }
+    v72_rl_league_merge_kernel<<<
+        static_cast<unsigned int>((a.games + 255) / 256),
+        256U,
+        0U,
+        stream>>>(a);
+    ck(cudaGetLastError(), "v72_rl_league_merge");
+}
+
 V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     if (cfg.gens <= 0 || cfg.games <= 0 || cfg.horizon <= 0) {
         throw std::invalid_argument("run_v72_stage2a_ppo: gens/games/horizon must be > 0");
@@ -949,8 +988,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     U64 reset_epoch = 1ULL;
     auto next_epoch_seed = [&]() -> U64 {
         const U64 e = reset_epoch++;
-        return cfg.seed ^ (e * static_cast<U64>(0x9E3779B97F4A7C15ULL)) ^
-            static_cast<U64>(0x2A72C001ULL);
+        return mahcu::mix_u64(
+            mahcu::mix_u64(cfg.seed) ^
+            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0x2A72C001ULL)
+        );
     };
     batch.reset_with_epoch_async(next_epoch_seed(), stream);
 
@@ -1214,6 +1255,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     }
     const bool has_league = !league_models.empty();
     if (has_league) {
+        rb.allocate_league();
         ws_league = std::make_unique<V72ModelWorkspace>();
         ws_league->allocate(acfg, B, cap_cands, true);
         // Independently assign 3 opponents per table seat (rel 1..3) so no clone-table bias!
@@ -1291,7 +1333,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     int privq_opt_step = 0;
     U64 hanchans_total = 0ULL;
     U64 kyokus_total = 0ULL;
-    U64 rng_tick = cfg.seed ^ static_cast<U64>(0xC0FFEE72ULL);
+    U64 rng_tick = 0ULL;
     float bc_transfer_frac = 0.0F;
     float live_alpha_q = 0.0F;
     float ema_fork_slope = 0.0F;
@@ -1453,7 +1495,11 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             ++rng_tick;
             const float inv_tau = (cfg.rollout_temp > 1.0e-4F) ? (1.0F / cfg.rollout_temp) : 0.0F;
             launch_v72_logsoftmax_sample(
-                {B, inv_tau, rng_tick},
+                {B,
+                 inv_tau,
+                 rng_tick,
+                 cfg.seed,
+                 make_v72_rng_stream(V72RngDomain::ActorRollout, 0, 0)},
                 {fout_a.action_logits,
                  desc_t,
                  off_t,
@@ -1467,6 +1513,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             );
 
             // Phase-4 Heterogeneous Per-Seat League: run each opponent model & merge non-hero seats
+            // (records executed action, candidate index, and actual behavior log-probs for critic/V_exp!)
             if (has_league) {
                 V72ForwardInput fin_anc = fin_a;
                 fin_anc.skip_value_head = true;
@@ -1484,30 +1531,38 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     );
                     ++rng_tick;
                     launch_v72_logsoftmax_sample(
-                        {B, inv_tau, rng_tick},
+                        {B,
+                         inv_tau,
+                         rng_tick,
+                         cfg.seed,
+                         make_v72_rng_stream(V72RngDomain::LeagueOpponent, 0, m + 1)},
                         {fout_lg.action_logits,
                          desc_t,
                          off_t,
                          lc_t,
-                         nullptr,
-                         nullptr,
+                         rb.opp_logp_tmp,
+                         rb.opp_chosen_idx_tmp,
                          rb.opp_actions_tmp,
                          nullptr},
                         stream
                     );
-                    v72_rl_league_merge_kernel<<<
-                        static_cast<unsigned int>((B + 255) / 256),
-                        256U,
-                        0U,
-                        stream>>>(
+                    launch_v72_rl_league_merge(
                         {rb.meta_pre,
                          rb.opp_seat_model,
+                         off_t,
+                         lc_t,
+                         rb.old_logp + tu * ccu,
+                         rb.opp_logp_tmp,
+                         rb.opp_chosen_idx_tmp,
                          rb.opp_actions_tmp,
                          rb.actions_tmp,
+                         rb.chosen_idx + tu * bu,
+                         rb.beh_logp + tu * ccu,
                          rb.hero_mask + tu * bu,
                          B,
                          m,
-                         m}
+                         m},
+                        stream
                     );
                 }
             }
@@ -1515,6 +1570,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             // Frozen PrivQCritic EMA forward: run inline ONLY at fork_t (needed by fork sampler);
             // all remaining steps run in model-grouped post-rollout sweeps so each 27 MB model's
             // weights stay L2-resident across all T steps on both GH200 (50 MB L2) and sm_120 (48 MB)!
+            const float* beh_logp_t = (has_league ? rb.beh_logp : rb.old_logp) + tu * ccu;
             if (num_forks > 0 && t == fork_t) {
                 V72ForwardInput fin_q = fin_a;
                 fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(priv_t);
@@ -1542,7 +1598,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     B,
                     {off_t,
                      lc_t,
-                     rb.old_logp + tu * ccu,
+                     beh_logp_t,
                      rb.q_priv + tu * ccu,
                      rb.v_exp + tu * bu,
                      rb.chosen_idx + tu * bu,
@@ -1564,7 +1620,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      off_t,
                      lc_t,
                      rb.chosen_idx + tu * bu,
-                     rb.old_logp + tu * ccu,
+                     beh_logp_t,
                      rb.q_priv + tu * ccu,
                      rb.fork_valid,
                      rb.fork_alt_idx,
@@ -1578,7 +1634,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      rb.fork_steps_2f,
                      fork_src_off,
                      num_forks,
-                     rng_tick},
+                     cfg.seed,
+                     rng_tick,
+                     make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 0)},
                     stream
                 );
                 float gpow = 1.0F;
@@ -1857,6 +1915,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const Sz ccu = static_cast<Sz>(rb.cap_cands);
 
             // Sweep 1: Frozen PrivQCritic EMA across all rollout steps (except fork_t already done)
+            const float* beh_base = has_league ? rb.beh_logp : rb.old_logp;
             for (int t = 0; t < T;) {
                 const Sz tu = static_cast<Sz>(t);
                 const int tc0 = tc_per_t[tu];
@@ -1890,8 +1949,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         rb.desc_compact + tu * ccu * 16U,
                         rb.desc_compact + (tu + 1U) * ccu * 16U,
                         rb.pack_desc,
-                        rb.old_logp + tu * ccu,
-                        rb.old_logp + (tu + 1U) * ccu,
+                        beh_base + tu * ccu,
+                        beh_base + (tu + 1U) * ccu,
                         rb.pack_old_logp,
                         nullptr,
                         nullptr,
@@ -1986,7 +2045,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         B,
                         {rb.offsets + tu * bu,
                          rb.lc + tu * bu,
-                         rb.old_logp + tu * ccu,
+                         beh_base + tu * ccu,
                          rb.q_priv + tu * ccu,
                          rb.v_exp + tu * bu,
                          rb.chosen_idx + tu * bu,
@@ -2387,6 +2446,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     v72_model_forward(actor, ws_actor, fin_a, fout_a, true, stream);
 
                     const float dec_scale = inv_mb / static_cast<float>(B);
+                    const std::uint8_t* hmask_ptr = has_league ? (rb.hero_mask + tu * bu) : nullptr;
                     launch_v72_all_actions_qpriv_loss(
                         {b_eff,
                          alpha_q,
@@ -2405,7 +2465,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          rb.adv + tu * bu,
                          rb.d_logits_ext,
                          rb.rl_loss2,
-                         rb.ppo_diag6},
+                         rb.ppo_diag6,
+                         hmask_ptr},
                         stream
                     );
 
@@ -2430,7 +2491,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          ema_ptr,
                          bc_ptr,
                          rb.d_logits_ext,
-                         rb.reg_metrics6},
+                         rb.reg_metrics6,
+                         hmask_ptr},
                         stream
                     );
 

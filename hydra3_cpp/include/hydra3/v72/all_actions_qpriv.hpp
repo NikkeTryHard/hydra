@@ -36,6 +36,7 @@ struct AllActionsQPrivViews {
     float* loss_out = nullptr;  // [2] atomicAdd {all_act_loss_sum, dapo_loss_sum}
     float* diag_out =
         nullptr;  // optional [6] atomicAdd {clip, dual_clip, n_valid, adv, adv2, rdev}
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] skip non-hero seats in league mode
 };
 
 void launch_v72_all_actions_qpriv_loss(

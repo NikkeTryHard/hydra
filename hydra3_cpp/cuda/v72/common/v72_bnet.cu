@@ -969,8 +969,10 @@ __global__ void __launch_bounds__(32, 4) v72_bnet_sample_block_kernel(BNetSample
     float r1 = rem[1];
     float r2 = rem[2];
     float r3 = rem[3];
-    U64 st = (*a.d_rng_seed) ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL) ^
-        (static_cast<U64>(a.step_s) * 0xD6E8FEB86659FD93ULL);
+    U64 st = bnet_sm64(
+        bnet_sm64(*a.d_rng_seed) ^ bnet_sm64(static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL) ^
+        bnet_sm64(static_cast<U64>(a.step_s) * 0xD6E8FEB86659FD93ULL)
+    );
 
     const float* sfr = (a.sf_res_4x37 != nullptr) ? (a.sf_res_4x37 + sb * 148U) : nullptr;
     for (int i = 0; i < fl; ++i) {

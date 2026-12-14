@@ -1210,7 +1210,7 @@ __global__ void fast_reset_fallback_kernel(
         const u64 seed = resolve_lane_seed(batch, base_seed, lane);
         u32 deal = 0U;
         WallSlot slot;
-        WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+        WallRng drng = dealer_rng_init(seed);
         const int dealer = static_cast<int>(rng_below(drng, kPlayers));
         const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;
         prepare_next_wall(tables, config.rules, seed, wall_key, slot);
@@ -1415,7 +1415,7 @@ __global__ void self_play_cold_kernel(
                 if (state.terminated || state.truncated) {
                     // Inlined `reset_with_seed<true>`: the caller-owned slot is
                     // reused instead of a fresh 432 B local copy per reset.
-                    WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+                    WallRng drng = dealer_rng_init(seed);
                     const int dealer = static_cast<int>(rng_below(drng, kPlayers));
                     const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : deal;
                     prepare_next_wall(tables, config.rules, seed, wall_key, slot);
@@ -1542,7 +1542,7 @@ __global__ void fast_cold_warp_kernel(
                 if (mode == kColdResetOnly) {
                     // Reset first, then apply the supplied action: the exact
                     // reset-then-step sequence of the reference `step_kernel`.
-                    WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+                    WallRng drng = dealer_rng_init(seed);
                     const int dealer = static_cast<int>(rng_below(drng, kPlayers));
                     const u32 wall_key = config.crn_round_wall_key ? crn_wall_key(0, 0) : sh.deal;
                     prepare_next_wall(tables, config.rules, seed, wall_key, sh.slot);
@@ -1672,7 +1672,7 @@ __global__ void fast_cold_warp_kernel(
                         state_needs_cold(sh.state))) {
                     if (!have_action) {
                         if (sh.state.terminated || sh.state.truncated) {
-                            WallRng drng{seed ^ 0xA5A5A5A5DEADBEEFULL};
+                            WallRng drng = dealer_rng_init(seed);
                             const int dealer = static_cast<int>(rng_below(drng, kPlayers));
                             const u32 wall_key =
                                 config.crn_round_wall_key ? crn_wall_key(0, 0) : sh.deal;
