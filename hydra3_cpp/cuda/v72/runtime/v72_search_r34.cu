@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(
         }
         const float lzp = mp + logf(fmaxf(sp, 1.0e-30F));
 
-        const float eff_tau = is_oorasu ? a.oorasu_tau : a.tau;
+        const float eff_tau = (is_oorasu && a.oorasu_tau >= 0.0F) ? a.oorasu_tau : a.tau;
         float mx = -1.0e30F;
         int best_i = 0;
         for (int i = 0; i < A; ++i) {
@@ -1797,7 +1797,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
 
     // 6. Rung-4: Depth-Sweep v7.2-Fast Paired-CRN Sequential Gumbel Halving + 4-Seat PrivQ Leaf
     //    + Disjoint World Slices across Halving Rounds + Optional Sec-10 Control Variate!
-    const float eff_tau = is_oorasu ? cfg.oorasu_tau : cfg.tau;
+    const float eff_tau = (is_oorasu && cfg.oorasu_tau >= 0.0F) ? cfg.oorasu_tau : cfg.tau;
     const bool use_tau = (eff_tau > 1.0e-5F);
     const float inv_eff_tau = use_tau ? (1.0F / eff_tau) : 0.0F;
 
@@ -2330,8 +2330,10 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             }
         }
         if (prior_m >= 0) {
+            // Strictly measure challenger evidence against prior_best; report 0 when prior wins
+            // so confident agreements never inflate override z diagnostics (use sparta_z_top2).
             res.sparta_z_vs_prior =
-                (order[0] == prior_m) ? z_pair : paired_signed_z(order[0], prior_m);
+                (order[0] == prior_m) ? 0.0F : paired_signed_z(order[0], prior_m);
         }
 
         ++round_idx;
@@ -2446,13 +2448,19 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         }
         const double c_se =
             std::sqrt(c_ss / (static_cast<double>(Kc) * static_cast<double>(std::max(1, Kc - 1))));
-        // Paired one-sided Student-t / Welch confirmation LCB on independent fresh worlds Kc
-        // (avoids Maurer-Pontil's worst-case +0.601 range penalty at Kc=64 that blocks 99.5% of moves).
-        const double z_crit = std::max(1.645, static_cast<double>(cfg.sparta_z));
-        const double eb_lcb = c_mean - z_crit * c_se;
-        res.confirm_eb_lower = static_cast<float>(eb_lcb);
+        // Paired one-sided Student-t confirmation LCB on independent fresh worlds Kc
+        // (Cornish-Fisher expansion of t_{1-alpha, df} matching one-sided normal quantile z_base).
+        const double z_base = std::max(1.645, static_cast<double>(cfg.sparta_z));
+        const double df = static_cast<double>(std::max(1, Kc - 1));
+        const double z2 = z_base * z_base;
+        const double z3 = z2 * z_base;
+        const double z5 = z3 * z2;
+        const double t_crit = z_base + (z3 + z_base) / (4.0 * df) +
+            (5.0 * z5 + 16.0 * z3 + 3.0 * z_base) / (96.0 * df * df);
+        const double confirm_lcb = c_mean - t_crit * c_se;
+        res.confirm_eb_lower = static_cast<float>(confirm_lcb);
         res.confirm_worlds_run = Kc;
-        if (cfg.use_sparta_guard && eb_lcb <= 0.0) {
+        if (cfg.use_sparta_guard && confirm_lcb <= 0.0) {
             best_i = prior_best;
         }
     } else if (

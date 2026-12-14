@@ -418,6 +418,7 @@ struct RiichiRepairArgs {
     const Bf16* tok_pub_96 = nullptr;  // [39, 96]
     const std::uint8_t* forbid_4x37_opt = nullptr;  // optional [4, 37]
     std::uint8_t* worlds_4x37 = nullptr;  // [K, 4, 37] in-place
+    std::uint8_t* world_valid_out = nullptr;  // optional [K] 1 iff all riichi opps verified tenpai
     int num_worlds = 0;
     U64 rng_seed = 0ULL;
 };
@@ -456,6 +457,9 @@ __global__ void __launch_bounds__(128, 4) v72_search_enforce_riichi_tenpai_kerne
         riichi_mask |= 4;
     }
     if (riichi_mask == 0) {
+        if (lane == 0 && a.world_valid_out != nullptr) {
+            a.world_valid_out[kw] = 1U;
+        }
         return;
     }
 
@@ -791,6 +795,33 @@ __global__ void __launch_bounds__(128, 4) v72_search_enforce_riichi_tenpai_kerne
             g_w4[idx] = ws.w4[idx / 37][idx % 37];
         }
     }
+    if (a.world_valid_out != nullptr) {
+        // Final legality validation gate: verify EVERY declared-riichi opponent achieved legal
+        // tenpai (shanten == 0 && >=1 non-exhausted wait); mark unrepairable worlds invalid (0).
+        __syncwarp();
+        if (lane == 0) {
+            std::uint8_t all_ok = 1U;
+            for (int z = 0; z < 3; ++z) {
+                if (((riichi_mask >> z) & 1) == 0) {
+                    continue;
+                }
+                for (int f = 0; f < 34; ++f) {
+                    const int rf = s_red_slot_for_face(f);
+                    ws.hand34[f] =
+                        static_cast<std::uint8_t>(ws.w4[z][f] + ((rf >= 0) ? ws.w4[z][rf] : 0U));
+                }
+                const int mc = static_cast<int>(
+                    rintf(__bfloat162float(a.tok_pub_96[(35 + z) * kTokPubW + 45]) * 4.0F)
+                );
+                const int sh_f = s_opp_shanten_swapped(a.tables, ws.hand34, mc, -1, -1);
+                if (sh_f != 0 || !s_is_legal_tenpai_swapped(a.tables, ws.hand34, mc, -1, -1)) {
+                    all_ok = 0U;
+                    break;
+                }
+            }
+            a.world_valid_out[kw] = all_ok;
+        }
+    }
 }
 
 // Kernel 2: Exact [39, 104] world-injection kernel (1 warp/world, 4 warps/CTA, STACK: 0).
@@ -1111,6 +1142,7 @@ struct GodEqArgs {
     const float* actor_logits = nullptr;  // [A]
     const float* eq_logits_opt = nullptr;  // optional [A]
     const std::int8_t* desc_1 = nullptr;  // [A, 16] (nullable in synthetic tests)
+    const std::uint8_t* world_valid_opt = nullptr;  // optional [K] 1=valid world
     float* packed_out = nullptr;  // [383]
     int num_worlds = 0;
     int num_actions = 0;
@@ -1162,14 +1194,27 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
     }
     __syncthreads();
 
-    // 2. Average Q_priv(w_k, a) across all K worlds BEFORE taking softmax (Theorem G4!)
+    // 2. Average Q_priv(w_k, a) across all valid K worlds BEFORE taking softmax (Theorem G4!)
+    int valid_cnt = a.num_worlds;
+    if (a.world_valid_opt != nullptr && a.num_worlds > 0) {
+        valid_cnt = 0;
+        for (int k = 0; k < a.num_worlds; ++k) {
+            if (a.world_valid_opt[k] != 0U) {
+                ++valid_cnt;
+            }
+        }
+    }
+    const bool filter_valid = (a.world_valid_opt != nullptr && valid_cnt > 0);
+    const int eff_k = filter_valid ? valid_cnt : a.num_worlds;
     if (tid < A) {
         float acc = 0.0F;
-        if (a.q_kxa != nullptr && a.num_worlds > 0) {
+        if (a.q_kxa != nullptr && eff_k > 0) {
             for (int k = 0; k < a.num_worlds; ++k) {
-                acc += a.q_kxa[k * A + tid];
+                if (!filter_valid || a.world_valid_opt[k] != 0U) {
+                    acc += a.q_kxa[k * A + tid];
+                }
             }
-            acc /= static_cast<float>(a.num_worlds);
+            acc /= static_cast<float>(eff_k);
         }
         a.packed_out[125 + tid] = acc;
         s_score[tid] = w_pi * s_logpi[tid] + w_eq * s_logeq[tid] + acc * inv_tb;
@@ -1177,8 +1222,11 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
 
     // 3. Parallel compute clairvoyant E_w[V_{tau,beta}^*(Q_w)] for exact Jensen gap telemetry
     float vc_local = 0.0F;
-    if (a.q_kxa != nullptr && a.num_worlds > 0) {
+    if (a.q_kxa != nullptr && eff_k > 0) {
         for (int k = tid; k < a.num_worlds; k += 128) {
+            if (filter_valid && a.world_valid_opt[k] == 0U) {
+                continue;
+            }
             const float* qk = a.q_kxa + k * A;
             float mx = w_pi * s_logpi[0] + w_eq * s_logeq[0] + qk[0] * inv_tb;
             for (int i = 1; i < A; ++i) {
@@ -1214,11 +1262,11 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
         }
         const float v_god = tb * (mx + logf(fmaxf(sm, 1.0e-30F)));
         float vc_tot = 0.0F;
-        if (a.q_kxa != nullptr && a.num_worlds > 0) {
+        if (a.q_kxa != nullptr && eff_k > 0) {
             for (int i = 0; i < 128; ++i) {
                 vc_tot += s_v_clair_sum[i];
             }
-            vc_tot /= static_cast<float>(a.num_worlds);
+            vc_tot /= static_cast<float>(eff_k);
         } else {
             vc_tot = v_god;
         }
@@ -1228,6 +1276,10 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
         a.packed_out[376] = static_cast<float>(best_mahcu);
         a.packed_out[377] = v_god;
         a.packed_out[378] = vc_tot;
+        a.packed_out[379] = static_cast<float>(
+            (a.world_valid_opt != nullptr && a.num_worlds > valid_cnt) ? (a.num_worlds - valid_cnt)
+                                                                       : 0
+        );
     }
 }
 
@@ -1310,6 +1362,7 @@ void V72SearchEngine::init(
     mal(d_lc1_, 1U);
     mal(d_evlen1_, 1U);
     mal(d_worlds_4x37_, K * 148U);
+    mal(d_world_valid_, K);
     mal(d_tok_priv_k_, K * 39U * kTokPrivW);
     mal(d_desc_k_, K * static_cast<Sz>(kMaxAct) * 16U);
     mal(d_offs_k_, K);
@@ -1337,6 +1390,7 @@ void V72SearchEngine::free_all() noexcept {
     fr(d_lc1_);
     fr(d_evlen1_);
     fr(d_worlds_4x37_);
+    fr(d_world_valid_);
     fr(d_tok_priv_k_);
     fr(d_desc_k_);
     fr(d_offs_k_);
@@ -1365,7 +1419,16 @@ V72SearchResult V72SearchEngine::eval_god_equation_from_q(
 ) {
     const int A = std::clamp(num_actions, 1, kMaxAct);
     v72_search_god_equation_reduce_kernel<<<1U, 128U, 0U, stream>>>(
-        {d_q_kxa, d_actor_logits, d_eq_logits_opt, d_desc_i8, d_out_buf_, num_worlds, A, tau, beta}
+        {d_q_kxa,
+         d_actor_logits,
+         d_eq_logits_opt,
+         d_desc_i8,
+         nullptr,
+         d_out_buf_,
+         num_worlds,
+         A,
+         tau,
+         beta}
     );
     ck(cudaMemcpyAsync(
            h_out_pin_,
@@ -1389,6 +1452,7 @@ V72SearchResult V72SearchEngine::eval_god_equation_from_q(
     res.v_god = h_out_pin_[377];
     res.v_clairvoyant = h_out_pin_[378];
     res.jensen_gap = res.v_clairvoyant - res.v_god;
+    res.riichi_invalid_worlds = static_cast<int>(h_out_pin_[379] + 0.5F);
     return res;
 }
 
@@ -1483,6 +1547,7 @@ V72SearchResult V72SearchEngine::search_decision(
          state.tok_v72_pub_bf16,
          state.forbid_4x37_opt,
          d_worlds_4x37_,
+         d_world_valid_,
          K,
          cfg.rng_seed ^ 0xA24BAED4963EE407ULL}
     );
@@ -1534,18 +1599,43 @@ V72SearchResult V72SearchEngine::search_decision(
     v72_model_forward(*privq_opt, ws_privq_, fin_q, fout_q, false, stream);
     last_q_kxa_ = fout_q.action_logits;
 
-    // 6. Anti-fusion God-Equation reduction across K worlds -> exact sigma*
-    return eval_god_equation_from_q(
-        fout_q.action_logits,
-        fout_a.action_logits,
-        state.eq_logits_opt,
-        state.desc_i8,
-        K,
-        A,
-        cfg.tau,
-        cfg.beta,
-        stream
+    // 6. Anti-fusion God-Equation reduction across valid K worlds -> exact sigma*
+    v72_search_god_equation_reduce_kernel<<<1U, 128U, 0U, stream>>>(
+        {fout_q.action_logits,
+         fout_a.action_logits,
+         state.eq_logits_opt,
+         state.desc_i8,
+         d_world_valid_,
+         d_out_buf_,
+         K,
+         A,
+         cfg.tau,
+         cfg.beta}
     );
+    ck(cudaMemcpyAsync(
+           h_out_pin_,
+           d_out_buf_,
+           383U * sizeof(float),
+           cudaMemcpyDeviceToHost,
+           stream
+       ),
+       "search d2h god");
+    ck(cudaStreamSynchronize(stream), "search sync god");
+
+    V72SearchResult res{};
+    res.num_actions = A;
+    for (int i = 0; i < A; ++i) {
+        res.sigma_star[i] = h_out_pin_[i];
+        res.q_bar[i] = h_out_pin_[125 + i];
+        res.actor_logits[i] = h_out_pin_[250 + i];
+    }
+    res.best_idx = static_cast<int>(h_out_pin_[375] + 0.5F);
+    res.best_mahcu_action = static_cast<int>(h_out_pin_[376] + 0.5F);
+    res.v_god = h_out_pin_[377];
+    res.v_clairvoyant = h_out_pin_[378];
+    res.jensen_gap = res.v_clairvoyant - res.v_god;
+    res.riichi_invalid_worlds = static_cast<int>(h_out_pin_[379] + 0.5F);
+    return res;
 }
 
 }  // namespace hydra3::v72

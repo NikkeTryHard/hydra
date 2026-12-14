@@ -407,7 +407,10 @@ EvalMetricsBlock summarize_eval_quads(
         }
     }
 
-    if (!use_aivat || nq < 16U || out.aivat_active_channels == 0) {
+    // Require at least 64 independent quads per direction (32 per cross-fit fold for <=20 ridge
+    // channels) so small-N ridge AIVAT never overfits and inflates variance; below 64 use raw.
+    constexpr Sz kAivatMinQuadsPerDir = 64U;
+    if (!use_aivat || nq < kAivatMinQuadsPerDir || out.aivat_active_channels == 0) {
         if (adjusted_quad_rates_out != nullptr) {
             *adjusted_quad_rates_out = std::move(raw_rates);
         }

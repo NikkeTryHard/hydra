@@ -18,8 +18,79 @@ import sys
 from pathlib import Path
 
 
-def _norm_sf_2sided(z: float) -> float:
-    return math.erfc(abs(z) / math.sqrt(2.0))
+def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    eps = 1.0e-14
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 256):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_p_2sided(t_stat: float, df: int) -> float:
+    if df <= 0:
+        return 1.0
+    x = df / (df + t_stat * t_stat)
+    return max(0.0, min(1.0, _reg_inc_beta(0.5 * df, 0.5, x)))
+
+
+def _student_t_crit_95(df: int) -> float:
+    """Exact two-sided 95% Student-t critical value (alpha=0.05) via bisection."""
+    if df <= 0:
+        return 1.959963984540054
+    lo, hi = 1.95, 20.0
+    if df == 1:
+        hi = 25.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _student_t_p_2sided(mid, df) > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
 
 def main() -> int:
@@ -70,10 +141,12 @@ def main() -> int:
     mean_d = sum(diffs) / n
     var_d = sum((d - mean_d) ** 2 for d in diffs) / max(1, n - 1)
     se_d = math.sqrt(var_d / n)
-    z = (mean_d / se_d) if se_d > 1.0e-12 else 0.0
-    p2 = _norm_sf_2sided(z)
-    ci_lo = mean_d - 1.959963984540054 * se_d
-    ci_hi = mean_d + 1.959963984540054 * se_d
+    df = max(1, n - 1)
+    t_stat = (mean_d / se_d) if se_d > 1.0e-12 else 0.0
+    t_crit = _student_t_crit_95(df)
+    p2 = _student_t_p_2sided(t_stat, df)
+    ci_lo = mean_d - t_crit * se_d
+    ci_hi = mean_d + t_crit * se_d
 
     var_a = sum((float(x) - mean_a) ** 2 for x in va) / max(1, n - 1)
     var_b = sum((float(x) - mean_b) ** 2 for x in vb) / max(1, n - 1)
@@ -96,7 +169,10 @@ def main() -> int:
         "pair_corr": round(corr, 4),
         "ci95_lo_pl120": round(ci_lo, 4),
         "ci95_hi_pl120": round(ci_hi, 4),
-        "z_score": round(z, 3),
+        "student_t_df": df,
+        "student_t_crit95": round(t_crit, 4),
+        "t_stat": round(t_stat, 3),
+        "z_score": round(t_stat, 3),
         "p_two_sided": round(p2, 6),
     }
     print(json.dumps(out, indent=2))

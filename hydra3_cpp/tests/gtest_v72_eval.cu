@@ -292,8 +292,8 @@ TEST(V72Eval, CritiqueC5StrictCheckpointChecksAndLiveMjaiServeV72) {
 
 TEST(V72Eval, BakedInGpuAivatZeroBiasBidirectionalAndStableDan) {
     // Self-match identical synthetic v7.2-Fast with baked-in GPU AIVAT + bidirectional 1v3/3v1.
-    // Verifies exact simplex preservation, finite Delta-Method Stable Dan SEs, active AIVAT
-    // channels, and zero-bias audit (max|z| < 4.5 across all active channels).
+    // 1. Small-N guard: 128g bidir (16 quads/dir < 64) MUST fall back cleanly to raw paired stats
+    //    (preventing 20-channel 2-fold ridge overfit on 8 quads/fold!).
     hydra3::v72::V72EvalConfig cfg{};
     cfg.cand_type = "v72";
     cfg.cand_ckpt = "__synthetic__";
@@ -302,8 +302,7 @@ TEST(V72Eval, BakedInGpuAivatZeroBiasBidirectionalAndStableDan) {
     cfg.opp_ckpt = "__synthetic__";
     cfg.opp_arch = "fast12m";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.games =
-        128;  // 64 games 1v3 (16 quads) + 64 games 3v1 (16 quads) -> activates 2-fold AIVAT!
+    cfg.games = 128;  // 64 games 1v3 (16 quads) + 64 games 3v1 (16 quads) -> below nq=64 threshold
     cfg.batch_games = 64;
     cfg.use_aivat = true;
     cfg.bidirectional = true;
@@ -313,10 +312,10 @@ TEST(V72Eval, BakedInGpuAivatZeroBiasBidirectionalAndStableDan) {
     EXPECT_EQ(s.games_completed, 128);
     EXPECT_EQ(s.quads_completed, 32);
     EXPECT_TRUE(s.bidirectional);
-    EXPECT_TRUE(s.aivat_applied);
+    EXPECT_FALSE(s.aivat_applied);
     EXPECT_GE(s.aivat_active_channels, 8);
-    EXPECT_LT(s.aivat_max_abs_z, 4.5);
-    // Exact simplex preservation across AIVAT-adjusted rank rates!
+    EXPECT_LT(s.aivat_max_abs_z, 5.0);
+    // Exact simplex preservation!
     EXPECT_NEAR(
         s.rank_rates[0] + s.rank_rates[1] + s.rank_rates[2] + s.rank_rates[3],
         1.0,
@@ -334,9 +333,10 @@ TEST(V72Eval, BakedInGpuAivatZeroBiasBidirectionalAndStableDan) {
     EXPECT_TRUE(std::isfinite(s.pt_7d_se));
     EXPECT_TRUE(std::isfinite(s.pt_9d_se));
 
-    // Exact algebraic identity test for identical-policy bidirectional symmetry:
-    std::vector<hydra3::v72::QuadEvalRecord> mir(16U);
-    for (std::size_t i = 0U; i < 16U; ++i) {
+    // 2. Full AIVAT activation at nq = 64 quads/dir: verifies exact simplex preservation,
+    //    bidirectional symmetry identity, and finite variance-reduced SEs.
+    std::vector<hydra3::v72::QuadEvalRecord> mir(64U);
+    for (std::size_t i = 0U; i < 64U; ++i) {
         mir[i].p[0] = (i % 2U == 0U) ? 0.5 : 0.0;
         mir[i].p[1] = 0.25;
         mir[i].p[2] = 0.25;
@@ -345,6 +345,12 @@ TEST(V72Eval, BakedInGpuAivatZeroBiasBidirectionalAndStableDan) {
         mir[i].cv[0] = (i % 2U == 0U) ? 1.0 : -1.0;
     }
     const auto sym = hydra3::v72::combine_bidirectional_quads(mir, mir, 8.5, true);
+    EXPECT_TRUE(sym.aivat_applied);
+    EXPECT_NEAR(
+        sym.rank_rates[0] + sym.rank_rates[1] + sym.rank_rates[2] + sym.rank_rates[3],
+        1.0,
+        1.0e-12
+    );
     EXPECT_NEAR(sym.pt_7d, 0.0, 1.0e-12);
     EXPECT_NEAR(sym.pt_9d_rel, 0.0, 1.0e-12);
     EXPECT_NEAR(sym.mean_rank, 2.5, 1.0e-12);

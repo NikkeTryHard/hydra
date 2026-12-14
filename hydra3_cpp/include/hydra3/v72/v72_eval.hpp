@@ -43,7 +43,7 @@ struct V72EvalConfig {
     int search_depth = 4;
     float search_tau = 0.25F;
     float search_oorasu_tau =
-        -1.0F;  // <0 => keep V72SearchR34Config default (0.15F); 0 => exact argmax
+        -1.0F;  // <0 => inherit search_tau; 0 => exact argmax; >0 => explicit Oorasu tau
     bool search_sparta_guard = false;
     float search_sparta_z = 2.0F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;

@@ -70,7 +70,7 @@ struct V72SearchR34Config {
     float uma_lambda = 8.5F;  // Tenhou Houou utility U = [+90, +45, 0, -15*lambda] / 90
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;  // tenhou | arena | mean_rank
     float dealin_blend = 0.35F;  // Rao-Blackwellized immediate deal-in risk adjustment weight
-    float oorasu_tau = 0.15F;  // Oorasu exact pMCPA temperature (<=0 => exact argmax)
+    float oorasu_tau = -1.0F;  // Oorasu exact pMCPA tau (<0 => inherit tau, 0 => exact argmax)
     float voi_skip_prob = 0.985F;  // VoI early-exit when top-1 prior >= threshold (non-Oorasu)
     float sparta_z = 2.0F;  // Paired-CRN Welch z threshold for early stopping
     bool use_sparta_guard = false;  // require signed z(best, prior) >= sparta_z before overriding
@@ -99,9 +99,8 @@ struct V72SearchR34Result {
     int confirm_worlds_run = 0;
     int best_continuation_policy = 0;  // 0=neutral, 1=safety-tilt, 2=value-tilt
     float sparta_z_top2 = 0.0F;
-    float sparta_z_vs_prior = 0.0F;
-    float confirm_eb_lower =
-        0.0F;  // Maurer-Pontil empirical Bernstein lower bound on (best - prior)
+    float sparta_z_vs_prior = 0.0F;  // signed challenger z vs prior (0 when prior_best wins)
+    float confirm_eb_lower = 0.0F;  // paired one-sided Student-t confirmation LCB on (best - prior)
     float q_r3[125]{};
     float q_r4[125]{};
 };

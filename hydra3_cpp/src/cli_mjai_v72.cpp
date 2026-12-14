@@ -201,11 +201,66 @@ void write_line(std::ostream& out, std::string_view s) {
     out.flush();
 }
 
+struct SlotPonHist {
+    std::uint16_t pon_pos[4][34];
+
+    SlotPonHist() {
+        reset();
+    }
+
+    void reset() noexcept {
+        for (int p = 0; p < 4; ++p) {
+            for (int f = 0; f < 34; ++f) {
+                pon_pos[p][f] = 0xFFFFU;
+            }
+        }
+    }
+
+    void observe_pub(const H3MjaiPublicState& pub) noexcept {
+        for (int p = 0; p < mahcu::kPlayers; ++p) {
+            const int ml = std::clamp<int>(pub.meld_len[p], 0, mahcu::kMaxMelds);
+            for (int m = 0; m < ml; ++m) {
+                if (pub.meld_kind[p][m] == 5U) {  // Pon: remember original call history position
+                    const int f = std::clamp<int>(pub.meld_faces[p][m][0], 0, 33);
+                    if (pon_pos[p][f] == 0xFFFFU) {
+                        pon_pos[p][f] = pub.meld_call_pos[p][m];
+                    }
+                }
+            }
+        }
+    }
+};
+
+std::uint16_t find_kakan_pon_pos(
+    const H3MjaiPublicState& pub,
+    const SlotPonHist* pon_hist_opt,
+    int p,
+    int m
+) noexcept {
+    const int kf = std::clamp<int>(pub.meld_faces[p][m][0], 0, 33);
+    if (pon_hist_opt != nullptr && pon_hist_opt->pon_pos[p][kf] != 0xFFFFU) {
+        return pon_hist_opt->pon_pos[p][kf];
+    }
+    // Fallback when Pon and Kakan arrived in the same batch: locate called gray tile in source river.
+    const int src_p = static_cast<int>(pub.meld_source_abs[p][m]) & 3;
+    const int srl = std::clamp<int>(pub.river_len[src_p], 0, mahcu::kMaxRiverTiles);
+    for (int r = 0; r < srl; ++r) {
+        const bool is_gray = (pub.river_flags[src_p][r] & 4U) != 0U;
+        const int tf = mahcu::to_tile_type(std::clamp<int>(pub.river_tile37[src_p][r], 0, 36));
+        if (is_gray && tf == kf && pub.river_pos[src_p][r] <= pub.meld_call_pos[p][m]) {
+            return pub.river_pos[src_p][r];
+        }
+    }
+    return pub.meld_call_pos[p][m];
+}
+
 // v7.2-isolated live MJAI -> MahCu public-state bridge preserving exact chronological melds
-// alongside discards & Riichi in `action_history` (without modifying v7.1 behavior).
+// (including Pon -> Kakan two-event chronology!) alongside discards & Riichi in `action_history`
+// without modifying v7.1 behavior.
 mahcu::State mahcu_state_from_mjai_public_v72(
     const H3MjaiPublicState& pub,
-    const mahcu::Tables& tables
+    const mahcu::Tables& tables,
+    const SlotPonHist* pon_hist_opt = nullptr
 ) noexcept {
     mahcu::State st = hydra3::v71::mahcu_state_from_mjai_public(pub, tables);
 
@@ -278,13 +333,28 @@ mahcu::State mahcu_state_from_mjai_public_v72(
                 continue;
             }
             const int mact = mahcu::meld_action(mw);
-            evs.push_back(
-                {pub.meld_call_pos[p][m],
-                 2U,
-                 static_cast<std::int8_t>(p),
-                 static_cast<std::int8_t>(mact),
-                 -1}
-            );
+            if (pub.meld_kind[p][m] == 8U) {  // Kakan: emit original Pon event + Kakan upgrade!
+                const std::uint16_t orig_pos = find_kakan_pon_pos(pub, pon_hist_opt, p, m);
+                const bool has_red = mahcu::meld_contains_red(mw);
+                const auto pon_act =
+                    static_cast<std::int8_t>(has_red ? mahcu::kActionPonRed : mahcu::kActionPon);
+                evs.push_back({orig_pos, 2U, static_cast<std::int8_t>(p), pon_act, -1});
+                evs.push_back(
+                    {pub.meld_call_pos[p][m],
+                     3U,
+                     static_cast<std::int8_t>(p),
+                     static_cast<std::int8_t>(mact),
+                     -1}
+                );
+            } else {
+                evs.push_back(
+                    {pub.meld_call_pos[p][m],
+                     2U,
+                     static_cast<std::int8_t>(p),
+                     static_cast<std::int8_t>(mact),
+                     -1}
+                );
+            }
         }
     }
     std::ranges::sort(evs, [](const HistEvV72& a, const HistEvV72& b) {
@@ -653,32 +723,42 @@ public:
                 throw std::runtime_error(h3_bc_last_error());
             }
             int sweeps = 0;
-            if (opt_.search_rung >= 5 && slot < slots_.size() && slots_[slot] < 4U) {
+            if (slot < slots_.size() && slots_[slot] < 4U) {
+                if (ev.contains("\"start_kyoku\"")) {
+                    slot_pon_hist_[slot].reset();
+                }
                 H3MjaiPublicState pub{};
                 if (h3_mjai_session_public_state(session_, slot, &pub) == 0 && pub.valid != 0U) {
-                    const mahcu::State mst = mahcu_state_from_mjai_public_v72(pub, tables_.view);
-                    const auto pcfg = make_ponder_cfg();
-                    if (op == "ponder") {
-                        sweeps = ponder_.ponder_sync_budget(
-                            mst,
-                            static_cast<int>(slots_[slot]),
-                            actor_,
-                            privq_.get(),
-                            bnet_.get(),
-                            fast_.get(),
-                            pcfg,
-                            std::max(1, ponder_steps)
+                    slot_pon_hist_[slot].observe_pub(pub);
+                    if (opt_.search_rung >= 5) {
+                        const mahcu::State mst = mahcu_state_from_mjai_public_v72(
+                            pub,
+                            tables_.view,
+                            &slot_pon_hist_[slot]
                         );
-                    } else {
-                        ponder_.start_ponder_async(
-                            mst,
-                            static_cast<int>(slots_[slot]),
-                            &actor_,
-                            privq_.get(),
-                            bnet_.get(),
-                            fast_.get(),
-                            pcfg
-                        );
+                        const auto pcfg = make_ponder_cfg();
+                        if (op == "ponder") {
+                            sweeps = ponder_.ponder_sync_budget(
+                                mst,
+                                static_cast<int>(slots_[slot]),
+                                actor_,
+                                privq_.get(),
+                                bnet_.get(),
+                                fast_.get(),
+                                pcfg,
+                                std::max(1, ponder_steps)
+                            );
+                        } else {
+                            ponder_.start_ponder_async(
+                                mst,
+                                static_cast<int>(slots_[slot]),
+                                &actor_,
+                                privq_.get(),
+                                bnet_.get(),
+                                fast_.get(),
+                                pcfg
+                            );
+                        }
                     }
                 }
             }
@@ -691,6 +771,7 @@ public:
         }
         if (op == "set_player_ids") {
             slots_.assign(pids.size(), kUnsetSeat);
+            slot_pon_hist_.assign(pids.size(), SlotPonHist{});
             for (std::size_t i = 0U; i < pids.size(); ++i) {
                 reset_slot(static_cast<std::uint32_t>(i), pids[i]);
             }
@@ -707,6 +788,13 @@ public:
             last_bank_ms_ = 15000;
             ponder_.clear_cache();
         } else if (op == "end_kyoku") {
+            if (slot != kUnsetSlot && static_cast<std::size_t>(slot) < slot_pon_hist_.size()) {
+                slot_pon_hist_[static_cast<std::size_t>(slot)].reset();
+            } else {
+                for (auto& h : slot_pon_hist_) {
+                    h.reset();
+                }
+            }
             last_bank_ms_ = 15000;
             ponder_.clear_cache();
         } else {
@@ -748,6 +836,9 @@ private:
             if (st.slot >= slots_.size() || slots_[st.slot] != st.player_id) {
                 reset_slot(st.slot, st.player_id);
             }
+            if (st.ev.contains("\"start_kyoku\"")) {
+                slot_pon_hist_[st.slot].reset();
+            }
             std::uint8_t lc = 0U;
             if (h3_mjai_session_encode(
                     session_,
@@ -771,7 +862,9 @@ private:
                 if (h3_mjai_session_public_state(session_, st.slot, &pub) != 0 || pub.valid == 0U) {
                     throw std::runtime_error("mjai-serve-v72: public_state unavailable");
                 }
-                const mahcu::State mst = mahcu_state_from_mjai_public_v72(pub, tables_.view);
+                slot_pon_hist_[st.slot].observe_pub(pub);
+                const mahcu::State mst =
+                    mahcu_state_from_mjai_public_v72(pub, tables_.view, &slot_pon_hist_[st.slot]);
                 const auto pcfg = make_ponder_cfg(&st.clock, mst.round.round >= 7);
                 const auto sr = ponder_.search_or_hit(
                     mst,
@@ -823,10 +916,14 @@ private:
         if (static_cast<std::size_t>(slot) >= slots_.size()) {
             slots_.resize(static_cast<std::size_t>(slot) + 1U, kUnsetSeat);
         }
+        if (static_cast<std::size_t>(slot) >= slot_pon_hist_.size()) {
+            slot_pon_hist_.resize(static_cast<std::size_t>(slot) + 1U);
+        }
         if (h3_mjai_session_reset_game(session_, slot, pid) != 0) {
             throw std::runtime_error(h3_bc_last_error());
         }
         slots_[slot] = pid;
+        slot_pon_hist_[slot].reset();
     }
 
     V72PonderConfig make_ponder_cfg(
@@ -905,6 +1002,7 @@ private:
     V72PonderEngine ponder_;
     H3MjaiSession* session_ = nullptr;
     std::vector<std::uint8_t> slots_;
+    std::vector<SlotPonHist> slot_pon_hist_;
     std::array<std::uint16_t, 39U * 64U> tok_buf_{};
     std::array<std::int8_t, 125U * 16U> act_buf_{};
     std::array<std::uint8_t, 125U> aid_buf_{};

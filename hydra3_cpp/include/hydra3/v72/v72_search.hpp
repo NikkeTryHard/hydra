@@ -60,6 +60,7 @@ struct V72SearchResult {
     float v_god = 0.0F;  // V_{tau,beta}^*(E_w[Q_w])
     float v_clairvoyant = 0.0F;  // E_w[V_{tau,beta}^*(Q_w)] >= v_god (Theorem G4)
     float jensen_gap = 0.0F;  // v_clairvoyant - v_god >= 0
+    int riichi_invalid_worlds = 0;  // worlds failing declared-riichi tenpai validation gate
     float sigma_star[125]{};
     float q_bar[125]{};
     float actor_logits[125]{};
@@ -115,6 +116,10 @@ public:
         return d_worlds_4x37_;
     }
 
+    [[nodiscard]] const std::uint8_t* last_world_valid_dev() const noexcept {
+        return d_world_valid_;
+    }
+
     [[nodiscard]] const float* last_q_kxa_dev() const noexcept {
         return last_q_kxa_;
     }
@@ -144,6 +149,7 @@ private:
     std::uint8_t* d_lc1_ = nullptr;
     std::int32_t* d_evlen1_ = nullptr;
     std::uint8_t* d_worlds_4x37_ = nullptr;  // [max_K, 4, 37]
+    std::uint8_t* d_world_valid_ = nullptr;  // [max_K] 1 iff all declared-riichi opps are tenpai
     __nv_bfloat16* d_tok_priv_k_ = nullptr;  // [max_K, 39, 104]
     std::int8_t* d_desc_k_ = nullptr;  // [max_K * 125, 16]
     std::uint32_t* d_offs_k_ = nullptr;  // [max_K]
