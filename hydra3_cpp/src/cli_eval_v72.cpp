@@ -177,12 +177,13 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
     );
     if (cfg.use_aivat) {
         std::println(
-            "[eval-v72 AIVAT] applied={} active_ch={} max|z|={:.2f} VR={:.2f}x "
+            "[eval-v72 AIVAT] applied={} active_ch={} max|z|={:.2f} (ch={}) VR={:.2f}x "
             "(pl_raw {:+.4f}+/-{:.4f} -> {:+.4f}+/-{:.4f} | pt7d {:+.2f}+/-{:.2f} -> "
             "{:+.2f}+/-{:.2f})",
             s.aivat_applied ? "yes" : "no",
             s.aivat_active_channels,
             s.aivat_max_abs_z,
+            s.aivat_worst_channel,
             s.aivat_vr_factor,
             s.raw_arena_pl_raw,
             s.raw_arena_pl_raw_se,
@@ -192,6 +193,26 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             s.raw_pt_7d_se,
             s.pt_7d,
             s.pt_7d_se
+        );
+    }
+    if (cfg.search_rung > 0 && s.search_calls > 0ULL) {
+        std::println(
+            "[eval-v72 SEARCH R{}] calls={} override={:.1f}% voi_skip={:.1f}% oorasu={:.1f}% "
+            "strat={:.1f}% ms(mean/p95/max)={:.2f}/{:.2f}/{:.2f} cont(N/S/V)={:.0f}/{:.0f}/{:.0f}% "
+            "eb_lo={:+.4f}",
+            cfg.search_rung,
+            s.search_calls,
+            100.0 * s.search_override_rate,
+            100.0 * s.search_voi_skip_rate,
+            100.0 * s.search_oorasu_rate,
+            100.0 * s.search_stratified_rate,
+            s.search_ms_mean,
+            s.search_ms_p95,
+            s.search_ms_max,
+            100.0 * s.search_cont_policy_fracs[0],
+            100.0 * s.search_cont_policy_fracs[1],
+            100.0 * s.search_cont_policy_fracs[2],
+            s.search_confirm_eb_mean
         );
     }
     if (s.bidirectional) {

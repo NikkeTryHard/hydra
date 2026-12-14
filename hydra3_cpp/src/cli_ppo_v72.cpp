@@ -53,11 +53,15 @@ void print_ppo_v72_usage() {
         "  --ent-scale-end <F>       Optional cosine anneal target for ent-scale (<0 = constant)\n"
         "  --rollout-temp <F>        Rollout sampling temperature (default: 1.0)\n"
         "  --ema-beta <F>            Actor EMA decay per gen (default: 0.995; e.g. 0.94 fast)\n"
+        "  --gamma <F>               Semi-MDP/fork discount (<0 = auto: 1.0 w/ dist-q-rank4, else "
+        "0.995)\n"
         "  --ref-reset-every <N>     NashPG periodic hard ref snapshot cadence in RL gens (0=EMA)\n"
         "  --uma-lambda <F>          Terminal placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Placement utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Enable 4-rank distributional per-action PrivQCritic\n"
         "  --no-q-boost              Disable Fan & Farina Q-boosting in Semi-MDP trace\n"
+        "  --dr-control-variate      Enable Frontier §4.2 exact zero-bias DR PG (g = c*sum "
+        "d(pi)*A_q + s_A*(adv - c*A_q[A]))\n"
         "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 1.0, 0=pure)\n"
         "  --fork-audit-prob <F>     Randomized 1-alt counterfactual fork prob (default: 0.0)\n"
         "  --fork-horizon <H>        Counterfactual CRN rollout horizon (default: 8)\n"
@@ -185,12 +189,16 @@ bool parse_ppo_frontier_opt(
     };
     if (a == "--uma-lambda") {
         cfg.uma_lambda = std::stof(need());
+    } else if (a == "--gamma") {
+        cfg.gamma = std::stof(need());
     } else if (a == "--utility-mode") {
         cfg.utility_mode = v72_utility_mode_from_name(need());
     } else if (a == "--dist-q-rank4") {
         cfg.dist_q_rank4 = true;
     } else if (a == "--no-q-boost") {
         cfg.use_q_boost = false;
+    } else if (a == "--dr-control-variate") {
+        cfg.dr_control_variate = true;
     } else if (a == "--score-shaping") {
         cfg.score_shaping_weight = std::stof(need());
     } else if (a == "--fork-audit-prob") {

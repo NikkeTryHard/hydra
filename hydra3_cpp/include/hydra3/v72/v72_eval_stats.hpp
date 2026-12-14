@@ -55,7 +55,9 @@ struct EvalMetricsBlock {
     // Raw pre-AIVAT baselines + zero-bias diagnostics
     bool aivat_applied = false;
     int aivat_active_channels = 0;
+    int aivat_worst_channel = -1;
     double aivat_max_abs_z = 0.0;
+    double aivat_channel_z[mahcu::kAivatChannels] = {};
     double aivat_vr_factor = 1.0;
     double raw_mean_rank = 2.5;
     double raw_mean_rank_se = 0.0;

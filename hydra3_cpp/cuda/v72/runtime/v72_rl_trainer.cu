@@ -1413,13 +1413,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
            "rl h2d osm");
     }
 
+    const float eff_gamma = (cfg.gamma > 0.0F) ? cfg.gamma : (cfg.dist_q_rank4 ? 1.0F : 0.995F);
     std::vector<int> tc_per_t(static_cast<Sz>(T), 0);
     std::vector<int> ev_per_t(static_cast<Sz>(T), 0);
     std::ofstream logf(cfg.out_dir + "/metrics.jsonl", std::ios::app);
     std::printf(
         "[ppo-v72] arch=%s actor_params=%zu privq_params=%zu games=%d horizon=%d gens=%d "
-        "scratch=%d bc_alloc=%d util=%s distq=%d qboost=%d shape=%.2f forks=%d sd_every=%d "
-        "multi_lam=%d league=%zu\n",
+        "scratch=%d bc_alloc=%d util=%s distq=%d gamma=%.4f qboost=%d drcv=%d shape=%.2f forks=%d "
+        "sd_every=%d multi_lam=%d league=%zu\n",
         cfg.arch.c_str(),
         actor.total_numel,
         privq.total_numel,
@@ -1430,7 +1431,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         need_actor_bc ? 1 : 0,
         v72_utility_mode_name(cfg.utility_mode),
         cfg.dist_q_rank4 ? 1 : 0,
+        eff_gamma,
         cfg.use_q_boost ? 1 : 0,
+        cfg.dr_control_variate ? 1 : 0,
         cfg.score_shaping_weight,
         num_forks,
         cfg.search_distill_every,
@@ -1447,6 +1450,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     const int total_rl_gens = std::max(1, cfg.gens - cfg.critic_warmup_gens);
     int actor_opt_step = 0;
     int privq_opt_step = 0;
+    U64 hanchans_total = 0ULL;
+    U64 kyokus_total = 0ULL;
     U64 rng_tick = cfg.seed ^ static_cast<U64>(0xC0FFEE72ULL);
     float bc_transfer_frac = 0.0F;
     float live_alpha_q = 0.0F;
@@ -1829,7 +1834,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          cfg.utility_mode,
                          cfg.score_shaping_weight}
                     );
-                    gpow *= 0.995F;
+                    gpow *= eff_gamma;
                 }
                 // Post-fork PrivQCritic EMA value-only bootstrap -> exact paired returns G_A, G_B!
                 {
@@ -1881,7 +1886,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          rb.fork_rk4_a,
                          rb.fork_rk4_b,
                          num_forks,
-                         0.995F,
+                         eff_gamma,
                          cfg.uma_lambda,
                          cfg.utility_mode}
                     );
@@ -2333,7 +2338,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             );
         }
         launch_v72_gae_4seat_semimdp(
-            {T, B, 0.995F, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
+            {T, B, eff_gamma, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
             {rb.actor_seat,
              rb.valid_step,
              rb.rewards4,
@@ -2529,7 +2534,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          cfg.clip_lo,
                          cfg.clip_hi,
                          cfg.dual_clip,
-                         dec_scale},
+                         dec_scale,
+                         cfg.dr_control_variate},
                         {fin_a.offsets,
                          fin_a.legal_count,
                          rb.chosen_idx + tu * bu,
@@ -2567,8 +2573,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     );
 
                     // Optional Theorem F2 Doubly-Robust 1-Alt Sparse Counterfactual Contrast
-                    if (!pair2 && cfg.fork_apply_dr_contrast && fork_ran_this_gen && t == fork_t &&
-                        alpha_q > 0.0F) {
+                    // (Skipped when dr_control_variate is enabled so factual residual isn't double-corrected.)
+                    if (!pair2 && !cfg.dr_control_variate && cfg.fork_apply_dr_contrast &&
+                        fork_ran_this_gen && t == fork_t && alpha_q > 0.0F) {
                         const float rho_fork =
                             static_cast<float>(num_forks) / static_cast<float>(std::max(1, B * T));
                         launch_v72_sparse_contrast_bwd(
@@ -2693,6 +2700,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 .count();
 
         // Read final epoch reg metrics + Stage-2B critical search-distill state count
+        U32 sd_gen_states = 0U;
         if (run_sd_gen) {
             ck(cudaMemcpyAsync(
                    rb.h_sd_pinned,
@@ -2703,7 +2711,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                ),
                "d2h sd");
             ck(cudaStreamSynchronize(stream), "sync sd");
-            summary.search_distill_states += static_cast<U64>(*rb.h_sd_pinned);
+            sd_gen_states = *rb.h_sd_pinned;
+            summary.search_distill_states += static_cast<U64>(sd_gen_states);
         }
         if (!critic_only) {
             ck(cudaMemcpyAsync(
@@ -3033,18 +3042,24 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const float actor_gn_p95 = rolling_p95(win_agn, actor_gn);
             const float critic_gn_p95 = rolling_p95(win_cgn, critic_gn);
             const float clip_frac_p95 = rolling_p95(win_clip, clip_frac);
-            const U32 nf_gen =
-                ((rb.h_sd_pinned[11] != 0U) ? 1U : 0U) + ((rb.h_sd_pinned[12] != 0U) ? 1U : 0U);
+            const U32 actor_nf = (rb.h_sd_pinned[11] != 0U) ? 1U : 0U;
+            const U32 critic_nf = (rb.h_sd_pinned[12] != 0U) ? 1U : 0U;
+            const U32 nf_gen = actor_nf + critic_nf;
             summary.nonfinite_steps += static_cast<U64>(nf_gen);
 
             const float st_dec = std::max(1.0F, static_cast<float>(rb.h_sd_pinned[1]));
             const float win_ch_rate = static_cast<float>(rb.h_sd_pinned[2]) / st_dec;
+            const float win_take_ratio = (gen_win_legal_rate >= 1.0e-4F)
+                ? std::min(1.0F, win_ch_rate / gen_win_legal_rate)
+                : 1.0F;
             const float riichi_ch_rate = static_cast<float>(rb.h_sd_pinned[3]) /
                 std::max(1.0F, static_cast<float>(rb.h_sd_pinned[6]));
             const float call_rate = static_cast<float>(rb.h_sd_pinned[4]) /
                 std::max(1.0F, static_cast<float>(rb.h_sd_pinned[5]));
             const U32 hanchans_gen = rb.h_sd_pinned[7];
             const U32 kyokus_gen = rb.h_sd_pinned[8];
+            hanchans_total += static_cast<U64>(hanchans_gen);
+            kyokus_total += static_cast<U64>(kyokus_gen);
             const float dealin_per_kyoku = static_cast<float>(rb.h_sd_pinned[9]) /
                 std::max(1.0F, static_cast<float>(kyokus_gen));
             const float tsumo_per_kyoku = static_cast<float>(rb.h_sd_pinned[10]) /
@@ -3069,14 +3084,16 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 (sec > 1.0e-6) ? (static_cast<double>(summary.total_decisions) / sec) : 0.0;
 
             std::printf(
-                "[gen %4d/%d] aq=%.2f ep0_kl=%.2e kl_ema=%.4f ent=%.3f clip=%.3f gn=%.2f/%.2f "
-                "q_mse=%.4f rk4=%.4f fork_s=%.2f/%.0f%% call=%.1f%% %.0f dec/s\n",
+                "[gen %4d/%d] aq=%.2f ep0_kl=%.2e kl_ema=%.4f ent=%.3f adv=%+.4f clip=%.3f "
+                "gn=%.2f/%.2f q_mse=%.4f rk4=%.4f fork_s=%.2f/%.0f%% call=%.1f%% dl=%.2f "
+                "sd=%u %.0f dec/s\n",
                 gen,
                 cfg.gens,
                 alpha_q,
                 gen_ep0_kl,
                 gen_kl_ema,
                 gen_ent,
+                adv_mean,
                 clip_frac,
                 actor_gn,
                 critic_gn,
@@ -3085,13 +3102,16 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 ema_fork_slope,
                 100.0F * ema_fork_sign,
                 100.0F * call_rate,
+                dealin_per_kyoku,
+                sd_gen_states,
                 summary.decisions_per_sec
             );
             std::fflush(stdout);
             if (logf) {
                 logf << "{\"gen\":" << gen << ",\"decisions\":" << summary.total_decisions
-                     << ",\"alpha_q\":" << alpha_q << ",\"utility_mode\":\""
-                     << v72_utility_mode_name(cfg.utility_mode)
+                     << ",\"alpha_q\":" << alpha_q << ",\"gamma\":" << eff_gamma
+                     << ",\"dr_cv\":" << (cfg.dr_control_variate ? "true" : "false")
+                     << ",\"utility_mode\":\"" << v72_utility_mode_name(cfg.utility_mode)
                      << "\",\"from_scratch\":" << (is_scratch ? "true" : "false")
                      << ",\"ep0_init_kl\":" << gen_ep0_kl << ",\"approx_kl\":" << gen_approx_kl
                      << ",\"kl_ema\":" << gen_kl_ema << ",\"kl_bc\":" << gen_kl_bc
@@ -3106,16 +3126,22 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      << ",\"critic_grad_norm\":" << critic_gn
                      << ",\"critic_grad_norm_p95\":" << critic_gn_p95
                      << ",\"actor_lr\":" << cur_actor_lr << ",\"critic_lr\":" << cur_critic_lr
+                     << ",\"actor_nonfinite\":" << actor_nf << ",\"critic_nonfinite\":" << critic_nf
                      << ",\"nonfinite_steps\":" << nf_gen
                      << ",\"nonfinite_total\":" << summary.nonfinite_steps << ",\"q_mse\":" << q_mse
                      << ",\"rank4_ce\":" << q_rk4_ce << ",\"hlgauss\":" << q_hlg
                      << ",\"fork_pairs\":" << summary.fork_pairs_run
                      << ",\"fork_gap_slope\":" << ema_fork_slope
                      << ",\"fork_sign_acc\":" << ema_fork_sign
+                     << ",\"search_distill_gen_states\":" << sd_gen_states
+                     << ",\"search_distill_total_states\":" << summary.search_distill_states
                      << ",\"hanchans_done\":" << hanchans_gen << ",\"kyokus_done\":" << kyokus_gen
-                     << ",\"call_rate\":" << call_rate << ",\"riichi_rate\":" << riichi_ch_rate
+                     << ",\"hanchans_total\":" << hanchans_total
+                     << ",\"kyokus_total\":" << kyokus_total << ",\"call_rate\":" << call_rate
+                     << ",\"riichi_rate\":" << riichi_ch_rate
                      << ",\"win_chosen_rate\":" << win_ch_rate
                      << ",\"win_legal_rate\":" << gen_win_legal_rate
+                     << ",\"win_take_ratio\":" << win_take_ratio
                      << ",\"dealin_per_kyoku\":" << dealin_per_kyoku
                      << ",\"tsumo_per_kyoku\":" << tsumo_per_kyoku << ",\"gen_ms\":" << gen_ms
                      << ",\"gen_ms_p95\":" << gen_ms_p95 << ",\"rollout_ms\":" << rollout_ms

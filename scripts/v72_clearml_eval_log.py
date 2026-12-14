@@ -122,19 +122,104 @@ def log_eval_record(
     _log_scalar(logger, f"{pfx}/AIVAT_MaxAbsZ", "max_abs_z", rec.get("aivat_max_abs_z"), it)
     _log_scalar(logger, f"{pfx}/Eval_Speed", "games_per_sec", rec.get("games_per_sec"), it)
 
-    # Eval Red / Yellow Alerts (40-test Bonferroni for 20 channels x 2 bidir directions)
+    # Bidirectional symmetry diagnostic
+    p1 = d1.get("arena_pl_raw")
+    s1 = d1.get("arena_pl_raw_se")
+    p3 = d3.get("arena_pl_raw")
+    s3 = d3.get("arena_pl_raw_se")
+    z_asym = 0.0
+    asym_raw = 0.0
+    if isinstance(p1, (int, float)) and isinstance(p3, (int, float)):
+        asym_raw = abs(float(p1) + float(p3))
+        _log_scalar(logger, f"{pfx}/Bidir_Asymmetry_PL120", "abs_diff_pl120", 120.0 * asym_raw, it)
+        if isinstance(s1, (int, float)) and isinstance(s3, (int, float)):
+            comb = math.hypot(float(s1), float(s3))
+            if comb > 1.0e-9:
+                z_asym = asym_raw / comb
+                _log_scalar(logger, f"{pfx}/Bidir_Asymmetry_Z", "asymmetry_z", z_asym, it)
+
+    # Stage 5 Rung-1..4 search diagnostics
+    srung = float(rec.get("search_rung", 0) or 0)
+    if srung > 0.0:
+        _log_scalar(logger, f"{pfx}/Search_Latency_ms", "mean_ms", rec.get("search_ms_mean"), it)
+        _log_scalar(logger, f"{pfx}/Search_Latency_ms", "p95_ms", rec.get("search_ms_p95"), it)
+        _log_scalar(logger, f"{pfx}/Search_Latency_ms", "max_ms", rec.get("search_ms_max"), it)
+        _log_scalar(
+            logger, f"{pfx}/Search_Rates", "override_rate", rec.get("search_override_rate"), it
+        )
+        _log_scalar(
+            logger, f"{pfx}/Search_Rates", "voi_skip_rate", rec.get("search_voi_skip_rate"), it
+        )
+        _log_scalar(
+            logger, f"{pfx}/Search_Rates", "oorasu_rate", rec.get("search_oorasu_rate"), it
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Search_Rates",
+            "stratified_rate",
+            rec.get("search_stratified_rate"),
+            it,
+        )
+        cpol = rec.get("search_cont_policy_fracs")
+        if isinstance(cpol, list) and len(cpol) == 3:
+            _log_scalar(logger, f"{pfx}/Search_Cont_Policy", "neutral", cpol[0], it)
+            _log_scalar(logger, f"{pfx}/Search_Cont_Policy", "safety", cpol[1], it)
+            _log_scalar(logger, f"{pfx}/Search_Cont_Policy", "value", cpol[2], it)
+        _log_scalar(
+            logger, f"{pfx}/Search_Confirm", "eb_lower_mean", rec.get("search_confirm_eb_mean"), it
+        )
+        _log_scalar(
+            logger, f"{pfx}/Search_Confirm", "sparta_z_mean", rec.get("search_sparta_z_mean"), it
+        )
+
+    # Eval Red / Yellow Alerts (40-test Bonferroni + conservation + symmetry + Stage-5 search)
     mz = float(rec.get("aivat_max_abs_z", 0.0) or 0.0)
     aivat_applied = bool(rec.get("aivat_applied", True))
+    gdone = float(rec.get("games_completed", 0.0) or 0.0)
+    mscore = float(rec.get("mean_score", 25000.0) or 25000.0)
+    vr = float(rec.get("aivat_vr_factor", 1.5) or 1.5)
+    rr_bad = isinstance(rr, list) and len(rr) == 4 and abs(sum(float(x) for x in rr) - 1.0) > 0.01
+
     red_bias = 1 if (aivat_applied and mz > 4.50) else 0
     yel_bias = 1 if (aivat_applied and 3.85 < mz <= 4.50) else 0
-    red_cnt = red_bias
-    yel_cnt = yel_bias
+    red_cons = 1 if (gdone <= 0.0 or rr_bad or mscore < 10000.0 or mscore > 40000.0) else 0
+    red_asym = 1 if (bool(rec.get("bidirectional", False)) and z_asym > 5.0 and asym_raw > 0.06) else 0
+    yel_asym = (
+        1
+        if (bool(rec.get("bidirectional", False)) and not red_asym and z_asym > 3.5 and asym_raw > 0.04)
+        else 0
+    )
+    yel_vr = 1 if (aivat_applied and gdone >= 512.0 and vr < 1.02) else 0
+    sp95 = float(rec.get("search_ms_p95", 0.0) or 0.0)
+    scalls = float(rec.get("search_calls", 0.0) or 0.0)
+    sovr = rec.get("search_override_rate")
+    red_slat = 1 if (srung > 0.0 and sp95 > 2800.0) else 0
+    yel_slat = 1 if (srung > 0.0 and not red_slat and sp95 > 500.0) else 0
+    yel_sovr = (
+        1
+        if (
+            srung > 0.0
+            and scalls >= 100.0
+            and isinstance(sovr, (int, float))
+            and (float(sovr) <= 0.0 or float(sovr) > 0.70)
+        )
+        else 0
+    )
+    red_cnt = red_bias + red_cons + red_asym + red_slat
+    yel_cnt = yel_bias + yel_asym + yel_vr + yel_slat + yel_sovr
     sev = 2 if red_cnt > 0 else (1 if yel_cnt > 0 else 0)
     _log_scalar(logger, "Alerts/Summary_Counts", "red_count", red_cnt, it)
     _log_scalar(logger, "Alerts/Summary_Counts", "yellow_count", yel_cnt, it)
     _log_scalar(logger, "Alerts/Severity_Level", "severity_0ok_1yel_2red", sev, it)
     _log_scalar(logger, "Alerts/Red_Flags", f"aivat_bias_{opp_tag}", red_bias, it)
+    _log_scalar(logger, "Alerts/Red_Flags", f"conservation_{opp_tag}", red_cons, it)
+    _log_scalar(logger, "Alerts/Red_Flags", f"bidir_asym_{opp_tag}", red_asym, it)
+    _log_scalar(logger, "Alerts/Red_Flags", f"search_lat_red_{opp_tag}", red_slat, it)
     _log_scalar(logger, "Alerts/Yellow_Flags", f"aivat_z_watch_{opp_tag}", yel_bias, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"bidir_asym_{opp_tag}", yel_asym, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"aivat_vr_deg_{opp_tag}", yel_vr, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"search_lat_warn_{opp_tag}", yel_slat, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"search_ovr_anom_{opp_tag}", yel_sovr, it)
     return red_cnt, yel_cnt
 
 

@@ -20,6 +20,8 @@ struct AllActionsQPrivConfig {
     float clip_hi = 0.28F;  // DAPO clip-higher upper ratio clip (1 + clip_hi)
     float dual_clip = 2.0F;  // dual-clip floor for negative chosen advantages
     float loss_scale = 1.0F;  // 1 / total_decisions
+    bool dr_control_variate =
+        false;  // Frontier §4.2: g = c*sum d(pi)*A_q + d(log pi_A)*(adv_td - c*A_q[A]) (zero bias!)
 };
 
 struct AllActionsQPrivViews {

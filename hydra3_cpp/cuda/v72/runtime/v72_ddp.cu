@@ -1356,10 +1356,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         );
     };
 
+    const float eff_gamma = (cfg.gamma > 0.0F) ? cfg.gamma : (cfg.dist_q_rank4 ? 1.0F : 0.995F);
     std::ofstream logf(cfg.out_dir + "/metrics.jsonl", std::ios::app);
     std::printf(
         "[ppo-v72-ddp] backend=%s gpus=%d arch=%s actor_params=%zu privq_params=%zu games/gpu=%d "
-        "horizon=%d gens=%d scratch=%d bc_alloc=%d util=%s distq=%d shape=%.2f\n",
+        "horizon=%d gens=%d scratch=%d bc_alloc=%d util=%s distq=%d gamma=%.4f shape=%.2f\n",
         ddp.backend_name(),
         W,
         cfg.arch.c_str(),
@@ -1372,6 +1373,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         need_actor_bc ? 1 : 0,
         v72_utility_mode_name(cfg.utility_mode),
         cfg.dist_q_rank4 ? 1 : 0,
+        eff_gamma,
         cfg.score_shaping_weight
     );
 
@@ -1383,6 +1385,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     const int total_rl_gens = std::max(1, cfg.gens - cfg.critic_warmup_gens);
     const float inv_w = 1.0F / static_cast<float>(W);
     int a_step = 0, q_step = 0;
+    U64 hc_total = 0ULL, ky_total = 0ULL;
     std::vector<float> win_gen_ms, win_agn, win_cgn, win_clip;
 
     for (int gen = 1; gen <= cfg.gens; ++gen) {
@@ -1693,7 +1696,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 );
             }
             launch_v72_gae_4seat_semimdp(
-                {T, B, 0.995F, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
+                {T, B, eff_gamma, 0.95F, cfg.uma_lambda, cfg.utility_mode, cfg.use_q_boost},
                 {rk.actor_seat,
                  rk.valid_step,
                  rk.rew4,
@@ -1762,7 +1765,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, true, rk.stream);
                         const float ds = inv_mb_w / static_cast<float>(B);
                         launch_v72_all_actions_qpriv_loss(
-                            {B, alpha_q, cfg.adv_clip, cfg.clip_lo, cfg.clip_hi, cfg.dual_clip, ds},
+                            {B,
+                             alpha_q,
+                             cfg.adv_clip,
+                             cfg.clip_lo,
+                             cfg.clip_hi,
+                             cfg.dual_clip,
+                             ds,
+                             cfg.dr_control_variate},
                             {fin_a.offsets,
                              fin_a.legal_count,
                              rk.ch + tu * b,
@@ -2074,7 +2084,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             const float agn_p95 = rolling_p95_ddp(win_agn, agn);
             const float cgn_p95 = rolling_p95_ddp(win_cgn, cgn);
             const float clip_p95 = rolling_p95_ddp(win_clip, clip_f);
-            const U32 nf_gen = ((r0.h_u16[11] != 0U) ? 1U : 0U) + ((r0.h_u16[12] != 0U) ? 1U : 0U);
+            const U32 actor_nf = (r0.h_u16[11] != 0U) ? 1U : 0U;
+            const U32 critic_nf = (r0.h_u16[12] != 0U) ? 1U : 0U;
+            const U32 nf_gen = actor_nf + critic_nf;
             summary.nonfinite_steps += static_cast<U64>(nf_gen);
 
             const float cr_div =
@@ -2084,12 +2096,16 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             const float q_hlg = r0.h_m16[8 + 3] / (cr_div * std::max(cfg.hlgauss_weight, 1.0e-4F));
             const float st_dec = std::max(1.0F, static_cast<float>(r0.h_u16[1]));
             const float win_ch_r = static_cast<float>(r0.h_u16[2]) / st_dec;
+            const float win_take_r =
+                (win_legal_r >= 1.0e-4F) ? std::min(1.0F, win_ch_r / win_legal_r) : 1.0F;
             const float riichi_r =
                 static_cast<float>(r0.h_u16[3]) / std::max(1.0F, static_cast<float>(r0.h_u16[6]));
             const float call_r =
                 static_cast<float>(r0.h_u16[4]) / std::max(1.0F, static_cast<float>(r0.h_u16[5]));
             const U32 hc_gen = r0.h_u16[7] * static_cast<U32>(W);
             const U32 ky_gen = r0.h_u16[8] * static_cast<U32>(W);
+            hc_total += static_cast<U64>(hc_gen);
+            ky_total += static_cast<U64>(ky_gen);
             const float dealin_k =
                 static_cast<float>(r0.h_u16[9]) / std::max(1.0F, static_cast<float>(r0.h_u16[8]));
             const float tsumo_k =
@@ -2107,20 +2123,22 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             summary.decisions_per_sec =
                 (sec > 1.0e-6) ? (static_cast<double>(summary.total_decisions) / sec) : 0.0;
             std::printf(
-                "[ddp gen %4d/%d] aq=%.2f ep0_kl=%.2e kl_ema=%.4f ent=%.3f clip=%.3f gn=%.2f/%.2f "
-                "q_mse=%.4f rk4=%.4f call=%.1f%% %.0f dec/s (%dxGPU)\n",
+                "[ddp gen %4d/%d] aq=%.2f ep0_kl=%.2e kl_ema=%.4f ent=%.3f adv=%+.4f clip=%.3f "
+                "gn=%.2f/%.2f q_mse=%.4f rk4=%.4f call=%.1f%% dl=%.2f %.0f dec/s (%dxGPU)\n",
                 gen,
                 cfg.gens,
                 alpha_q,
                 gen_ep0_kl,
                 kl_ema,
                 ent,
+                adv_m,
                 clip_f,
                 agn,
                 cgn,
                 q_mse,
                 q_rk4,
                 100.0F * call_r,
+                dealin_k,
                 summary.decisions_per_sec,
                 W
             );
@@ -2128,7 +2146,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             if (logf) {
                 logf << "{\"gen\":" << gen << ",\"gpus\":" << W
                      << ",\"decisions\":" << summary.total_decisions << ",\"alpha_q\":" << alpha_q
-                     << ",\"utility_mode\":\"" << v72_utility_mode_name(cfg.utility_mode)
+                     << ",\"gamma\":" << eff_gamma << ",\"utility_mode\":\""
+                     << v72_utility_mode_name(cfg.utility_mode)
                      << "\",\"from_scratch\":" << (is_scratch ? "true" : "false")
                      << ",\"ep0_init_kl\":" << gen_ep0_kl << ",\"approx_kl\":" << approx_kl
                      << ",\"kl_ema\":" << kl_ema << ",\"kl_bc\":" << kl_bc
@@ -2140,16 +2159,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      << ",\"dapo_loss\":" << dapo_l << ",\"actor_grad_norm\":" << agn
                      << ",\"actor_grad_norm_p95\":" << agn_p95 << ",\"critic_grad_norm\":" << cgn
                      << ",\"critic_grad_norm_p95\":" << cgn_p95 << ",\"actor_lr\":" << cur_actor_lr
-                     << ",\"critic_lr\":" << cur_critic_lr << ",\"nonfinite_steps\":" << nf_gen
+                     << ",\"critic_lr\":" << cur_critic_lr << ",\"actor_nonfinite\":" << actor_nf
+                     << ",\"critic_nonfinite\":" << critic_nf << ",\"nonfinite_steps\":" << nf_gen
                      << ",\"nonfinite_total\":" << summary.nonfinite_steps << ",\"q_mse\":" << q_mse
                      << ",\"rank4_ce\":" << q_rk4 << ",\"hlgauss\":" << q_hlg
                      << ",\"hanchans_done\":" << hc_gen << ",\"kyokus_done\":" << ky_gen
+                     << ",\"hanchans_total\":" << hc_total << ",\"kyokus_total\":" << ky_total
                      << ",\"call_rate\":" << call_r << ",\"riichi_rate\":" << riichi_r
                      << ",\"win_chosen_rate\":" << win_ch_r << ",\"win_legal_rate\":" << win_legal_r
-                     << ",\"dealin_per_kyoku\":" << dealin_k << ",\"tsumo_per_kyoku\":" << tsumo_k
-                     << ",\"gen_ms\":" << gen_ms << ",\"gen_ms_p95\":" << gen_ms_p95
-                     << ",\"rollout_ms\":" << rollout_ms << ",\"ppo_ms\":" << ppo_ms
-                     << ",\"critic_ms\":" << critic_ms
+                     << ",\"win_take_ratio\":" << win_take_r << ",\"dealin_per_kyoku\":" << dealin_k
+                     << ",\"tsumo_per_kyoku\":" << tsumo_k << ",\"gen_ms\":" << gen_ms
+                     << ",\"gen_ms_p95\":" << gen_ms_p95 << ",\"rollout_ms\":" << rollout_ms
+                     << ",\"ppo_ms\":" << ppo_ms << ",\"critic_ms\":" << critic_ms
                      << ",\"decisions_per_sec\":" << summary.decisions_per_sec << "}\n";
                 logf.flush();
             }

@@ -419,12 +419,18 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
     V72BNetTrainSummary summary{};
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<float> win_step_ms;
+    float best_nll = 1.0e9F;
+    float nll_ema = 0.0F;
+    std::uint64_t total_nonfinite = 0ULL;
+    std::uint64_t periodic_resets = 0ULL;
+    std::uint64_t empty_resets = 0ULL;
 
     for (int step = 1; step <= cfg.steps; ++step) {
         const auto t_step0 = std::chrono::steady_clock::now();
         if (cfg.reset_every_ticks > 0 && tick_count >= cfg.reset_every_ticks) {
             batch.reset_with_epoch_async(make_epoch_seed(), stream);
             tick_count = 0;
+            ++periodic_resets;
         }
         V72ForwardOutput fout{};
         int tc = 0;
@@ -432,6 +438,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
         if (tc <= 0) {
             batch.reset_with_epoch_async(make_epoch_seed(), stream);
             tick_count = 0;
+            ++empty_resets;
             encode_and_actor(fout, tc, true);
         }
 
@@ -462,6 +469,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
             if (tc2 <= 0) {
                 batch.reset_with_epoch_async(make_epoch_seed(), stream);
                 tick_count = 0;
+                ++empty_resets;
                 break;
             }
             step_games(f2);
@@ -510,27 +518,43 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
             )];
             if (step == 1) {
                 summary.first_nll = nll;
+                nll_ema = nll;
+            } else {
+                nll_ema = 0.90F * nll_ema + 0.10F * nll;
             }
+            if (std::isfinite(nll) && nll < best_nll) {
+                best_nll = nll;
+            }
+            total_nonfinite += static_cast<std::uint64_t>(nf_flag != 0U ? 1U : 0U);
             summary.last_nll = nll;
             const double sec =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             summary.states_per_sec =
                 (sec > 1.0e-6) ? (static_cast<double>(summary.total_states) / sec) : 0.0;
             std::printf(
-                "[bnet step %5d/%d] nll=%.4f gn=%.2f nf=%u lr=%.2e %.0f st/s\n",
+                "[bnet step %5d/%d] nll=%.4f best=%.4f gn=%.2f nf=%u/%llu rst=%llu/%llu "
+                "lr=%.2e %.0f st/s\n",
                 step,
                 cfg.steps,
                 nll,
+                best_nll,
                 grad_norm,
                 nf_flag,
+                static_cast<unsigned long long>(total_nonfinite),
+                static_cast<unsigned long long>(empty_resets),
+                static_cast<unsigned long long>(periodic_resets),
                 cur_lr,
                 summary.states_per_sec
             );
             std::fflush(stdout);
             if (logf) {
                 logf << "{\"step\":" << step << ",\"states\":" << summary.total_states
-                     << ",\"nll\":" << nll << ",\"grad_norm\":" << grad_norm
-                     << ",\"nonfinite\":" << nf_flag << ",\"lr\":" << cur_lr
+                     << ",\"nll\":" << nll << ",\"nll_ema\":" << nll_ema
+                     << ",\"best_nll\":" << best_nll << ",\"grad_norm\":" << grad_norm
+                     << ",\"nonfinite\":" << nf_flag << ",\"nonfinite_total\":" << total_nonfinite
+                     << ",\"empty_resets\":" << empty_resets
+                     << ",\"periodic_resets\":" << periodic_resets << ",\"ood_eps\":" << cfg.ood_eps
+                     << ",\"cond_dropout\":" << cfg.cond_dropout << ",\"lr\":" << cur_lr
                      << ",\"step_ms\":" << step_ms << ",\"step_ms_p95\":" << step_ms_p95
                      << ",\"states_per_sec\":" << summary.states_per_sec << "}\n";
                 logf.flush();

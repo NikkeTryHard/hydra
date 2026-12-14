@@ -334,6 +334,7 @@ struct V72RlConfig {
     float ent_scale_end = -1.0F;  // <0 => constant ent_scale; >=0 => cosine anneal to ent_scale_end
     float rollout_temp = 1.0F;
     float ema_beta = 0.995F;
+    float gamma = -1.0F;  // <0 => auto (1.0F for undiscounted dist_q_rank4, else 0.995F)
     int ref_reset_every =
         0;  // NashPG periodic hard ref snapshot cadence in RL gens (0 => cont EMA)
     float b1_weight = 0.10F;
@@ -345,6 +346,8 @@ struct V72RlConfig {
     bool dist_q_rank4 =
         false;  // distributional per-action 4-rank PrivQCritic (zero-retrain reprice)
     bool use_q_boost = true;  // Fan & Farina (arXiv:2605.19235) Q-boosted Semi-MDP advantage trace
+    bool dr_control_variate =
+        false;  // Frontier §4.2 exact zero-bias DR PG (replaces biased alpha_q blend)
     float score_shaping_weight =
         1.0F;  // 0.0 => pure terminal placement + bootstrap (Frontier §3.3)
     float fork_audit_prob = 0.0F;  // randomized 1-alt counterfactual fork rate (e.g. 0.004 = 1/256)

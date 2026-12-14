@@ -684,6 +684,114 @@ TEST(V72Phase0, AllActionsQPrivCentralFdGradcheck) {
     }
 }
 
+TEST(V72Phase0, DrControlVariateExactZeroBiasAndGradcheck) {
+    using namespace hydra3::v72;
+    // Frontier §4.2 exact zero-extra-forward DR proof:
+    // For ANY arbitrary WRONG/ADVERSARIAL critic C(a) != Q_true(a) and ANY c = alpha_q in [0, 1],
+    // E_{A ~ pi}[ dL_dr / dz ] == exact true policy gradient -pi_k * (Q_true[k] - E[Q_true]).
+    constexpr std::size_t kA = 5U;
+    const std::vector<float> logits = {0.9F, -0.4F, 0.2F, 1.3F, -0.7F};
+    const std::vector<float> q_true = {0.42F, -0.85F, 0.15F, 0.77F, -0.31F};
+    // Deliberately adversarial/inverted critic C != Q_true!
+    const std::vector<float> q_bad = {-0.90F, 1.25F, -0.60F, -0.50F, 0.95F};
+
+    double mx = logits[0];
+    for (float x : logits) {
+        mx = std::max(mx, static_cast<double>(x));
+    }
+    double se = 0.0;
+    for (float x : logits) {
+        se += std::exp(static_cast<double>(x) - mx);
+    }
+    const double lz = mx + std::log(se);
+    std::vector<float> old_lp(kA);
+    std::vector<double> pi(kA);
+    double v_true = 0.0;
+    double v_bad = 0.0;
+    for (std::size_t a = 0U; a < kA; ++a) {
+        old_lp[a] = static_cast<float>(static_cast<double>(logits[a]) - lz);
+        pi[a] = std::exp(static_cast<double>(old_lp[a]));
+        v_true += pi[a] * static_cast<double>(q_true[a]);
+        v_bad += pi[a] * static_cast<double>(q_bad[a]);
+    }
+
+    // Batch B=kA rows, row r simulates choosing action A=r with true return adv_td = Q_true[r] - V_bad.
+    std::vector<std::uint32_t> h_off(kA);
+    std::vector<std::uint8_t> h_lc(kA, static_cast<std::uint8_t>(kA));
+    std::vector<std::uint8_t> h_ch(kA);
+    std::vector<float> h_logits(kA * kA);
+    std::vector<float> h_old_lp(kA * kA);
+    std::vector<float> h_q(kA * kA);
+    std::vector<float> h_adv(kA);
+    for (std::size_t r = 0U; r < kA; ++r) {
+        h_off[r] = static_cast<std::uint32_t>(r * kA);
+        h_ch[r] = static_cast<std::uint8_t>(r);
+        h_adv[r] = static_cast<float>(static_cast<double>(q_true[r]) - v_bad);
+        for (std::size_t a = 0U; a < kA; ++a) {
+            h_logits[r * kA + a] = logits[a];
+            h_old_lp[r * kA + a] = old_lp[a];
+            h_q[r * kA + a] = q_bad[a];
+        }
+    }
+
+    DevBuf<std::uint32_t> d_off(kA);
+    DevBuf<std::uint8_t> d_lc(kA), d_ch(kA);
+    DevBuf<float> d_logits(kA * kA), d_old_lp(kA * kA), d_q(kA * kA), d_adv(kA), d_dlogits(kA * kA),
+        d_loss(2);
+    d_off.copy_from(h_off);
+    d_lc.copy_from(h_lc);
+    d_ch.copy_from(h_ch);
+    d_logits.copy_from(h_logits);
+    d_old_lp.copy_from(h_old_lp);
+    d_q.copy_from(h_q);
+    d_adv.copy_from(h_adv);
+
+    AllActionsQPrivViews v{
+        d_off.ptr,
+        d_lc.ptr,
+        d_ch.ptr,
+        d_logits.ptr,
+        d_old_lp.ptr,
+        d_q.ptr,
+        d_adv.ptr,
+        d_dlogits.ptr,
+        d_loss.ptr
+    };
+
+    for (const float alpha_c : {0.0F, 0.35F, 0.50F, 1.0F}) {
+        AllActionsQPrivConfig
+            cfg{static_cast<int>(kA), alpha_c, 10.0F, 0.20F, 0.28F, 2.0F, 1.0F, true};
+        launch_v72_all_actions_qpriv_loss(cfg, v, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto g = d_dlogits.copy_to();
+        for (std::size_t k = 0U; k < kA; ++k) {
+            double eg = 0.0;
+            for (std::size_t r = 0U; r < kA; ++r) {
+                eg += pi[r] * static_cast<double>(g[r * kA + k]);
+            }
+            const double exact = -pi[k] * (static_cast<double>(q_true[k]) - v_true);
+            EXPECT_NEAR(eg, exact, 1.0e-5) << "alpha_c=" << alpha_c << " k=" << k;
+        }
+    }
+
+    // Also verify legacy blend (dr_control_variate=false) IS biased under adversarial Q_bad!
+    AllActionsQPrivConfig
+        cfg_legacy{static_cast<int>(kA), 0.50F, 10.0F, 0.20F, 0.28F, 2.0F, 1.0F, false};
+    launch_v72_all_actions_qpriv_loss(cfg_legacy, v, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto gl = d_dlogits.copy_to();
+    double max_bias = 0.0;
+    for (std::size_t k = 0U; k < kA; ++k) {
+        double eg = 0.0;
+        for (std::size_t r = 0U; r < kA; ++r) {
+            eg += pi[r] * static_cast<double>(gl[r * kA + k]);
+        }
+        const double exact = -pi[k] * (static_cast<double>(q_true[k]) - v_true);
+        max_bias = std::max(max_bias, std::fabs(eg - exact));
+    }
+    EXPECT_GT(max_bias, 0.10);
+}
+
 TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
     using namespace hydra3::v72;
     // Same called tile 5m (face=4, kind=4=kPubEvChi) in three distinct sequences:

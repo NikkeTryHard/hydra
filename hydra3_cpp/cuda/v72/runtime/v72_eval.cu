@@ -730,7 +730,11 @@ void copy_block_to_summary(const EvalMetricsBlock& b, V72EvalSummary& s) {
     }
     s.aivat_applied = b.aivat_applied;
     s.aivat_active_channels = b.aivat_active_channels;
+    s.aivat_worst_channel = b.aivat_worst_channel;
     s.aivat_max_abs_z = b.aivat_max_abs_z;
+    for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+        s.aivat_channel_z[c] = b.aivat_channel_z[c];
+    }
     s.aivat_vr_factor = b.aivat_vr_factor;
     s.raw_mean_rank = b.raw_mean_rank;
     s.raw_mean_rank_se = b.raw_mean_rank_se;
@@ -745,6 +749,17 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
     if (!f) {
         throw std::runtime_error("run_v72_paired_eval: failed to open json_out: " + path);
     }
+    auto json_escape = [](const std::string& in) -> std::string {
+        std::string out;
+        out.reserve(in.size());
+        for (const char ch : in) {
+            if (ch == '\\' || ch == '"') {
+                out.push_back('\\');
+            }
+            out.push_back(ch);
+        }
+        return out;
+    };
     f << std::fixed << std::setprecision(6);
     auto emit_block = [&](const EvalMetricsBlock& b) {
         f << "{"
@@ -774,6 +789,7 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
           << b.rank_rates[1] << "," << b.rank_rates[2] << "," << b.rank_rates[3] << "]"
           << ",\"aivat_applied\":" << (b.aivat_applied ? "true" : "false")
           << ",\"aivat_active_channels\":" << b.aivat_active_channels
+          << ",\"aivat_worst_channel\":" << b.aivat_worst_channel
           << ",\"aivat_max_abs_z\":" << b.aivat_max_abs_z
           << ",\"aivat_vr_factor\":" << b.aivat_vr_factor
           << ",\"raw_mean_rank\":" << b.raw_mean_rank
@@ -783,12 +799,23 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
           << ",\"raw_arena_pl_raw_se\":" << b.raw_arena_pl_raw_se << "}";
     };
     f << "{\n"
-      << "  \"cand_type\": \"" << cfg.cand_type << "\",\n"
-      << "  \"opp_type\": \"" << cfg.opp_type << "\",\n"
+      << "  \"cand_type\": \"" << json_escape(cfg.cand_type) << "\",\n"
+      << "  \"cand_arch\": \"" << json_escape(cfg.cand_arch) << "\",\n"
+      << "  \"cand_ckpt\": \"" << json_escape(cfg.cand_ckpt) << "\",\n"
+      << "  \"opp_type\": \"" << json_escape(cfg.opp_type) << "\",\n"
+      << "  \"opp_prec\": \"" << json_escape(cfg.opp_prec) << "\",\n"
+      << "  \"opp_ckpt\": \"" << json_escape(cfg.opp_ckpt) << "\",\n"
+      << "  \"utility_mode\": \"" << v72_utility_mode_name(cfg.utility_mode) << "\",\n"
+      << "  \"seed\": " << cfg.seed << ",\n"
+      << "  \"search_rung\": " << cfg.search_rung << ",\n"
+      << "  \"search_worlds\": " << cfg.search_worlds << ",\n"
+      << "  \"search_depth\": " << cfg.search_depth << ",\n"
+      << "  \"search_tau\": " << cfg.search_tau << ",\n"
       << "  \"bidirectional\": " << (s.bidirectional ? "true" : "false") << ",\n"
       << "  \"use_aivat\": " << (cfg.use_aivat ? "true" : "false") << ",\n"
       << "  \"games_completed\": " << s.games_completed << ",\n"
       << "  \"quads_completed\": " << s.quads_completed << ",\n"
+      << "  \"wall_sec\": " << s.wall_sec << ",\n"
       << "  \"games_per_sec\": " << s.games_per_sec << ",\n"
       << "  \"mean_rank\": " << s.mean_rank << ",\n"
       << "  \"mean_rank_se\": " << s.mean_rank_se << ",\n"
@@ -826,8 +853,33 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
       << s.rank_rates[2] << "," << s.rank_rates[3] << "],\n"
       << "  \"aivat_applied\": " << (s.aivat_applied ? "true" : "false") << ",\n"
       << "  \"aivat_active_channels\": " << s.aivat_active_channels << ",\n"
+      << "  \"aivat_worst_channel\": " << s.aivat_worst_channel << ",\n"
       << "  \"aivat_max_abs_z\": " << s.aivat_max_abs_z << ",\n"
+      << "  \"aivat_channel_z\": [";
+    for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+        if (c > 0) {
+            f << ",";
+        }
+        f << s.aivat_channel_z[c];
+    }
+    f << "],\n"
       << "  \"aivat_vr_factor\": " << s.aivat_vr_factor << ",\n"
+      << "  \"search_calls\": " << s.search_calls << ",\n"
+      << "  \"search_overrides\": " << s.search_overrides << ",\n"
+      << "  \"search_override_rate\": " << s.search_override_rate << ",\n"
+      << "  \"search_voi_skips\": " << s.search_voi_skips << ",\n"
+      << "  \"search_voi_skip_rate\": " << s.search_voi_skip_rate << ",\n"
+      << "  \"search_oorasu_calls\": " << s.search_oorasu_calls << ",\n"
+      << "  \"search_oorasu_rate\": " << s.search_oorasu_rate << ",\n"
+      << "  \"search_stratified_calls\": " << s.search_stratified_calls << ",\n"
+      << "  \"search_stratified_rate\": " << s.search_stratified_rate << ",\n"
+      << "  \"search_cont_policy_fracs\": [" << s.search_cont_policy_fracs[0] << ","
+      << s.search_cont_policy_fracs[1] << "," << s.search_cont_policy_fracs[2] << "],\n"
+      << "  \"search_ms_mean\": " << s.search_ms_mean << ",\n"
+      << "  \"search_ms_p95\": " << s.search_ms_p95 << ",\n"
+      << "  \"search_ms_max\": " << s.search_ms_max << ",\n"
+      << "  \"search_confirm_eb_mean\": " << s.search_confirm_eb_mean << ",\n"
+      << "  \"search_sparta_z_mean\": " << s.search_sparta_z_mean << ",\n"
       << "  \"raw_mean_rank\": " << s.raw_mean_rank << ",\n"
       << "  \"raw_mean_rank_se\": " << s.raw_mean_rank_se << ",\n"
       << "  \"raw_pt_7d\": " << s.raw_pt_7d << ",\n"
@@ -976,6 +1028,20 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     const float inv_t_c = (cfg.cand_temp > 1.0e-4F) ? (1.0F / cfg.cand_temp) : 0.0F;
     const float inv_t_o = (cfg.opp_temp > 1.0e-4F) ? (1.0F / cfg.opp_temp) : 0.0F;
     U64 rng_tick = cfg.seed ^ static_cast<U64>(0xE7A172ULL);
+
+    struct SearchStatsAccum {
+        std::uint64_t calls = 0ULL;
+        std::uint64_t overrides = 0ULL;
+        std::uint64_t voi_skips = 0ULL;
+        std::uint64_t oorasu_calls = 0ULL;
+        std::uint64_t stratified_calls = 0ULL;
+        std::uint64_t cont_counts[3] = {0ULL, 0ULL, 0ULL};
+        double ms_sum = 0.0;
+        double ms_max = 0.0;
+        double confirm_eb_sum = 0.0;
+        double sparta_z_sum = 0.0;
+        std::vector<double> ms_samples;
+    } search_acc{};
 
     auto run_direction = [&](bool swap_seats) -> std::vector<QuadEvalRecord> {
         std::vector<QuadEvalRecord> out;
@@ -1213,6 +1279,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                                 scfg.enable_policy_portfolio = cfg.search_policy_portfolio;
                                 scfg.rng_seed = rng_tick ^
                                     (static_cast<U64>(g) * static_cast<U64>(0x9E3779B97F4A7C15ULL));
+                                const auto t_s0 = std::chrono::steady_clock::now();
                                 const auto sr = s_eng->search_state(
                                     *cand_m.v72,
                                     s_privq.get(),
@@ -1222,7 +1289,36 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                                     scfg,
                                     stream
                                 );
+                                const double s_ms = std::chrono::duration<double, std::milli>(
+                                                        std::chrono::steady_clock::now() - t_s0
+                                )
+                                                        .count();
+                                const std::int32_t prior_act = h_merged_act[static_cast<Sz>(g)];
                                 h_merged_act[static_cast<Sz>(g)] = sr.base.best_mahcu_action;
+                                ++search_acc.calls;
+                                if (sr.base.best_mahcu_action != prior_act) {
+                                    ++search_acc.overrides;
+                                }
+                                if (sr.voi_skipped) {
+                                    ++search_acc.voi_skips;
+                                }
+                                if (sr.oorasu_active) {
+                                    ++search_acc.oorasu_calls;
+                                }
+                                if (sr.stratified_used) {
+                                    ++search_acc.stratified_calls;
+                                }
+                                const int cpol = std::clamp(sr.best_continuation_policy, 0, 2);
+                                ++search_acc.cont_counts[cpol];
+                                search_acc.ms_sum += s_ms;
+                                search_acc.ms_max = std::max(search_acc.ms_max, s_ms);
+                                search_acc.confirm_eb_sum +=
+                                    static_cast<double>(sr.confirm_eb_lower);
+                                search_acc.sparta_z_sum +=
+                                    static_cast<double>(sr.sparta_z_vs_prior);
+                                if (search_acc.ms_samples.size() < 262144U) {
+                                    search_acc.ms_samples.push_back(s_ms);
+                                }
                             }
                         }
                         ck(cudaMemcpyAsync(
@@ -1325,7 +1421,39 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         sum.dir_1v3 = s1;
         copy_block_to_summary(s1, sum);
     }
+    sum.wall_sec = sec;
     sum.games_per_sec = (sec > 1.0e-9) ? (static_cast<double>(sum.games_completed) / sec) : 0.0;
+    if (search_acc.calls > 0ULL) {
+        const double inv_c = 1.0 / static_cast<double>(search_acc.calls);
+        sum.search_calls = search_acc.calls;
+        sum.search_overrides = search_acc.overrides;
+        sum.search_voi_skips = search_acc.voi_skips;
+        sum.search_oorasu_calls = search_acc.oorasu_calls;
+        sum.search_stratified_calls = search_acc.stratified_calls;
+        for (int i = 0; i < 3; ++i) {
+            sum.search_cont_policy_counts[i] = search_acc.cont_counts[i];
+            sum.search_cont_policy_fracs[i] =
+                static_cast<double>(search_acc.cont_counts[i]) * inv_c;
+        }
+        sum.search_override_rate = static_cast<double>(search_acc.overrides) * inv_c;
+        sum.search_voi_skip_rate = static_cast<double>(search_acc.voi_skips) * inv_c;
+        sum.search_oorasu_rate = static_cast<double>(search_acc.oorasu_calls) * inv_c;
+        sum.search_stratified_rate = static_cast<double>(search_acc.stratified_calls) * inv_c;
+        sum.search_ms_mean = search_acc.ms_sum * inv_c;
+        sum.search_ms_max = search_acc.ms_max;
+        sum.search_confirm_eb_mean = search_acc.confirm_eb_sum * inv_c;
+        sum.search_sparta_z_mean = search_acc.sparta_z_sum * inv_c;
+        if (!search_acc.ms_samples.empty()) {
+            std::ranges::sort(search_acc.ms_samples);
+            const Sz idx95 = std::min(
+                search_acc.ms_samples.size() - 1U,
+                static_cast<Sz>(
+                    std::ceil(0.95 * static_cast<double>(search_acc.ms_samples.size())) - 1.0
+                )
+            );
+            sum.search_ms_p95 = search_acc.ms_samples[idx95];
+        }
+    }
     if (!cfg.json_out.empty()) {
         write_eval_json(cfg.json_out, cfg, sum);
     }

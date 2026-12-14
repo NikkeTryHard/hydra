@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
     const float r_lo = 1.0F - cfg.clip_lo;
     const float r_hi = 1.0F + cfg.clip_hi;
     const float w_q = cfg.alpha_q;
-    const float w_dapo = 1.0F - cfg.alpha_q;
+    const float w_dapo = cfg.dr_control_variate ? 1.0F : (1.0F - cfg.alpha_q);
 
     float loss_all_act = 0.0F;
     float loss_dapo = 0.0F;
@@ -106,12 +106,13 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
         const float p_old = expf(old_lp);
         const float ratio = expf(clampf(logp - old_lp, -20.0F, 20.0F));
         const float ratio_clip = clampf(ratio, r_lo, r_hi);
+        const float a_q =
+            (w_q > 0.0F) ? clampf(v.q_priv[idx] - v_exp, -cfg.adv_clip, cfg.adv_clip) : 0.0F;
 
         float g_lp = 0.0F;
 
-        // Theorem G6 Unbiased All-Actions Q_priv Surrogate:
+        // Theorem G6 Unbiased All-Actions Q_priv Surrogate (or §4.2 DR Control Variate):
         if (w_q > 0.0F) {
-            const float a_q = clampf(v.q_priv[idx] - v_exp, -cfg.adv_clip, cfg.adv_clip);
             const float surr_u = ratio * a_q;
             const float surr_c = ratio_clip * a_q;
             const bool use_u = (surr_u <= surr_c);
@@ -123,30 +124,31 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
             }
         }
 
-        // Standard DAPO Clip-Higher + Dual-Clip on chosen action:
+        // Standard DAPO Clip-Higher + Dual-Clip on chosen action (or §4.2 DR residual adv_td - c*a_q):
         if (a == chosen) {
             ch_rdev = fabsf(ratio - 1.0F);
             if (ratio < r_lo || ratio > r_hi) {
                 ch_clip = 1.0F;
             }
             if (w_dapo > 0.0F) {
-                const float surr_u = ratio * adv_td;
-                const float surr_c = ratio_clip * adv_td;
+                const float eff_adv = cfg.dr_control_variate ? (adv_td - w_q * a_q) : adv_td;
+                const float surr_u = ratio * eff_adv;
+                const float surr_c = ratio_clip * eff_adv;
                 const float min_uc = fminf(surr_u, surr_c);
-                if (adv_td < 0.0F && cfg.dual_clip > 1.0F) {
-                    const float floor_v = cfg.dual_clip * adv_td;
+                if (eff_adv < 0.0F && cfg.dual_clip > 1.0F) {
+                    const float floor_v = cfg.dual_clip * eff_adv;
                     const float eff = fmaxf(min_uc, floor_v);
                     loss_dapo += -eff;
                     if (min_uc < floor_v) {
                         ch_dual = 1.0F;
                     }
                     if (min_uc >= floor_v && surr_u <= surr_c) {
-                        g_lp += -w_dapo * ratio * adv_td;
+                        g_lp += -w_dapo * ratio * eff_adv;
                     }
                 } else {
                     loss_dapo += -min_uc;
                     if (surr_u <= surr_c) {
-                        g_lp += -w_dapo * ratio * adv_td;
+                        g_lp += -w_dapo * ratio * eff_adv;
                     }
                 }
             }
@@ -172,25 +174,27 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
         const float p_old = expf(old_lp);
         const float ratio = expf(clampf(logp - old_lp, -20.0F, 20.0F));
         const float ratio_clip = clampf(ratio, r_lo, r_hi);
+        const float a_q =
+            (w_q > 0.0F) ? clampf(v.q_priv[idx] - v_exp, -cfg.adv_clip, cfg.adv_clip) : 0.0F;
 
         float g_lp = 0.0F;
         if (w_q > 0.0F) {
-            const float a_q = clampf(v.q_priv[idx] - v_exp, -cfg.adv_clip, cfg.adv_clip);
             if (ratio * a_q <= ratio_clip * a_q) {
                 g_lp += -w_q * p_old * ratio * a_q;
             }
         }
         if (w_dapo > 0.0F && a == chosen) {
-            const float surr_u = ratio * adv_td;
-            const float surr_c = ratio_clip * adv_td;
+            const float eff_adv = cfg.dr_control_variate ? (adv_td - w_q * a_q) : adv_td;
+            const float surr_u = ratio * eff_adv;
+            const float surr_c = ratio_clip * eff_adv;
             const float min_uc = fminf(surr_u, surr_c);
-            if (adv_td < 0.0F && cfg.dual_clip > 1.0F) {
-                const float floor_v = cfg.dual_clip * adv_td;
+            if (eff_adv < 0.0F && cfg.dual_clip > 1.0F) {
+                const float floor_v = cfg.dual_clip * eff_adv;
                 if (min_uc >= floor_v && surr_u <= surr_c) {
-                    g_lp += -w_dapo * ratio * adv_td;
+                    g_lp += -w_dapo * ratio * eff_adv;
                 }
             } else if (surr_u <= surr_c) {
-                g_lp += -w_dapo * ratio * adv_td;
+                g_lp += -w_dapo * ratio * eff_adv;
             }
         }
         v.d_logits[idx] = (g_lp - pi_cur * sum_g_logp) * cfg.loss_scale;

@@ -396,9 +396,12 @@ EvalMetricsBlock summarize_eval_quads(
             const double se = std::sqrt(v / ((dn - 1.0) * dn));
             if (se > 1.0e-9) {
                 ++out.aivat_active_channels;
-                const double az = std::abs(m / se);
+                const double z = m / se;
+                out.aivat_channel_z[c] = z;
+                const double az = std::abs(z);
                 if (az > out.aivat_max_abs_z) {
                     out.aivat_max_abs_z = az;
+                    out.aivat_worst_channel = c;
                 }
             }
         }
@@ -459,7 +462,11 @@ EvalMetricsBlock summarize_eval_quads(
     compute_metrics_from_rates(adj_rates, mean_score, uma_lambda, adj);
     adj.aivat_applied = true;
     adj.aivat_active_channels = out.aivat_active_channels;
+    adj.aivat_worst_channel = out.aivat_worst_channel;
     adj.aivat_max_abs_z = out.aivat_max_abs_z;
+    for (int c = 0; c < kC; ++c) {
+        adj.aivat_channel_z[c] = out.aivat_channel_z[c];
+    }
     adj.raw_mean_rank = raw.mean_rank;
     adj.raw_mean_rank_se = raw.mean_rank_se;
     adj.raw_pt_7d = raw.pt_7d;
@@ -523,7 +530,19 @@ EvalMetricsBlock combine_bidirectional_quads(
     net.games_completed = s1.games_completed + s3.games_completed;
     net.aivat_applied = s1.aivat_applied || s3.aivat_applied;
     net.aivat_active_channels = std::max(s1.aivat_active_channels, s3.aivat_active_channels);
-    net.aivat_max_abs_z = std::max(s1.aivat_max_abs_z, s3.aivat_max_abs_z);
+    if (s1.aivat_max_abs_z >= s3.aivat_max_abs_z) {
+        net.aivat_max_abs_z = s1.aivat_max_abs_z;
+        net.aivat_worst_channel = s1.aivat_worst_channel;
+    } else {
+        net.aivat_max_abs_z = s3.aivat_max_abs_z;
+        net.aivat_worst_channel = s3.aivat_worst_channel;
+    }
+    for (int c = 0; c < kC; ++c) {
+        net.aivat_channel_z[c] =
+            (std::abs(s1.aivat_channel_z[c]) >= std::abs(s3.aivat_channel_z[c]))
+            ? s1.aivat_channel_z[c]
+            : s3.aivat_channel_z[c];
+    }
     net.raw_mean_rank = raw_net.mean_rank;
     net.raw_mean_rank_se = raw_net.mean_rank_se;
     net.raw_pt_7d = raw_net.pt_7d;

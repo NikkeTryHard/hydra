@@ -93,8 +93,11 @@ struct V72EvalSummary {
     // AIVAT & bidirectional details
     bool aivat_applied = false;
     int aivat_active_channels = 0;
+    int aivat_worst_channel = -1;
     double aivat_max_abs_z = 0.0;
+    double aivat_channel_z[mahcu::kAivatChannels] = {};
     double aivat_vr_factor = 1.0;
+    double wall_sec = 0.0;
     double raw_mean_rank = 2.5;
     double raw_mean_rank_se = 0.0;
     double raw_pt_7d = 0.0;
@@ -104,6 +107,24 @@ struct V72EvalSummary {
     bool bidirectional = false;
     EvalMetricsBlock dir_1v3{};
     EvalMetricsBlock dir_3v1_opp{};
+
+    // Stage 5 Rung-1..4 search forensic telemetry (populated when search_rung > 0)
+    std::uint64_t search_calls = 0ULL;
+    std::uint64_t search_overrides = 0ULL;
+    std::uint64_t search_voi_skips = 0ULL;
+    std::uint64_t search_oorasu_calls = 0ULL;
+    std::uint64_t search_stratified_calls = 0ULL;
+    std::uint64_t search_cont_policy_counts[3] = {0ULL, 0ULL, 0ULL};
+    double search_override_rate = 0.0;
+    double search_voi_skip_rate = 0.0;
+    double search_oorasu_rate = 0.0;
+    double search_stratified_rate = 0.0;
+    double search_cont_policy_fracs[3] = {0.0, 0.0, 0.0};
+    double search_ms_mean = 0.0;
+    double search_ms_p95 = 0.0;
+    double search_ms_max = 0.0;
+    double search_confirm_eb_mean = 0.0;
+    double search_sparta_z_mean = 0.0;
 };
 
 V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg);

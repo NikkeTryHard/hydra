@@ -996,4 +996,163 @@ TEST(V72Rl, MidEvalHandshakeSavesSnapshotAndResumesCleanly) {
     std::filesystem::remove_all(cfg.out_dir);
 }
 
+TEST(V72Rl, UndiscountedEpisodicGammaOneEliminatesBellmanDrift) {
+    // Prove analytically & on GPU that a constant-value undiscounted martingale
+    // (V(s_t) = +0.8 in 1st place, V(s_t) = -1.0 in 4th place, terminal utility = V)
+    // yields EXACT zero advantage under gamma=1.0F while gamma=0.995F injects
+    // spurious negative bias in 1st place and positive bias in 4th place.
+    constexpr int T = 16;
+    constexpr int B = 2;  // lane 0 = 1st-place lead (+0.8), lane 1 = 4th-place behind (-1.0)
+    std::vector<std::uint8_t> h_seat(static_cast<std::size_t>(T * B), 0U);
+    std::vector<std::uint8_t> h_valid(static_cast<std::size_t>(T * B), 1U);
+    std::vector<float> h_rew4(static_cast<std::size_t>(T * B * 4), 0.0F);
+    std::vector<float> h_ds4(static_cast<std::size_t>(T * B * 4), 0.0F);
+    std::vector<std::uint8_t> h_term(static_cast<std::size_t>(T * B), 0U);
+    std::vector<std::uint8_t> h_kyoku(static_cast<std::size_t>(T * B), 0U);
+    std::vector<std::uint8_t> h_rk4(static_cast<std::size_t>(T * B * 4), 0U);
+    std::vector<float> h_vexp(static_cast<std::size_t>(T * B), 0.0F);
+    // Lane 0: P(1st)=0.8, P(3rd)=0.2 => E[U_arena] = 0.8*(+1.0) = +0.8
+    // Lane 1: P(4th)=5/6, P(3rd)=1/6 => E[U_arena] = (5/6)*(-1.2) = -1.0
+    std::vector<float> h_boot(static_cast<std::size_t>(B * 4 * 4), 0.0F);
+    h_boot[0] = 0.8F;
+    h_boot[2] = 0.2F;
+    h_boot[16 + 2] = 1.0F / 6.0F;
+    h_boot[16 + 3] = 5.0F / 6.0F;
+    for (int t = 0; t < T; ++t) {
+        h_vexp[static_cast<std::size_t>(t * B + 0)] = 0.8F;
+        h_vexp[static_cast<std::size_t>(t * B + 1)] = -1.0F;
+    }
+
+    auto run_with_gamma = [&](float gamma_val, std::vector<float>& h_adv) {
+        std::uint8_t *d_seat = nullptr, *d_valid = nullptr, *d_term = nullptr, *d_ky = nullptr,
+                     *d_rk4 = nullptr;
+        float *d_rew4 = nullptr, *d_ds4 = nullptr, *d_vexp = nullptr, *d_boot = nullptr,
+              *d_adv = nullptr, *d_ret = nullptr, *d_rk4s = nullptr, *d_hlg = nullptr,
+              *d_hlgm = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_seat, h_seat.size()), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_valid, h_valid.size()), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_term, h_term.size()), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_ky, h_kyoku.size()), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_rk4, h_rk4.size()), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_rew4, h_rew4.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_ds4, h_ds4.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_vexp, h_vexp.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_boot, h_boot.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_adv, h_vexp.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_ret, h_vexp.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(
+            cudaMalloc(&d_rk4s, static_cast<std::size_t>(T * B * 16) * sizeof(float)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMalloc(&d_hlg, h_vexp.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_hlgm, h_vexp.size() * sizeof(float)), cudaSuccess);
+
+        ASSERT_EQ(
+            cudaMemcpy(d_seat, h_seat.data(), h_seat.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_valid, h_valid.data(), h_valid.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_term, h_term.data(), h_term.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_ky, h_kyoku.data(), h_kyoku.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_rk4, h_rk4.data(), h_rk4.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_rew4,
+                h_rew4.data(),
+                h_rew4.size() * sizeof(float),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_ds4, h_ds4.data(), h_ds4.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_vexp,
+                h_vexp.data(),
+                h_vexp.size() * sizeof(float),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_boot,
+                h_boot.data(),
+                h_boot.size() * sizeof(float),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+
+        hydra3::v72::launch_v72_gae_4seat_semimdp(
+            {T, B, gamma_val, 0.95F, 8.5F, hydra3::v72::V72UtilityMode::ArenaPlackettLuce, false},
+            {d_seat,
+             d_valid,
+             d_rew4,
+             d_ds4,
+             d_term,
+             d_ky,
+             d_rk4,
+             d_vexp,
+             d_boot,
+             nullptr,
+             d_adv,
+             d_ret,
+             d_rk4s,
+             d_hlg,
+             d_hlgm,
+             nullptr,
+             nullptr},
+            nullptr
+        );
+        h_adv.assign(h_vexp.size(), 0.0F);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(h_adv.data(), d_adv, h_adv.size() * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        cudaFree(d_seat);
+        cudaFree(d_valid);
+        cudaFree(d_term);
+        cudaFree(d_ky);
+        cudaFree(d_rk4);
+        cudaFree(d_rew4);
+        cudaFree(d_ds4);
+        cudaFree(d_vexp);
+        cudaFree(d_boot);
+        cudaFree(d_adv);
+        cudaFree(d_ret);
+        cudaFree(d_rk4s);
+        cudaFree(d_hlg);
+        cudaFree(d_hlgm);
+    };
+
+    std::vector<float> adv_g1;
+    std::vector<float> adv_g995;
+    run_with_gamma(1.0F, adv_g1);
+    run_with_gamma(0.995F, adv_g995);
+    for (int t = 0; t < T; ++t) {
+        EXPECT_NEAR(adv_g1[static_cast<std::size_t>(t * B + 0)], 0.0F, 1.0e-5F);
+        EXPECT_NEAR(adv_g1[static_cast<std::size_t>(t * B + 1)], 0.0F, 1.0e-5F);
+    }
+    // At gamma=0.995F, leading seat gets spurious negative bias and trailing seat gets positive bias!
+    EXPECT_LT(adv_g995[0], -0.03F);
+    EXPECT_GT(adv_g995[1], +0.03F);
+}
+
 }  // namespace
