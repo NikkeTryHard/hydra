@@ -36,7 +36,7 @@ inline constexpr float kLn2 = 0.6931471805599453094F;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
 inline constexpr int kFwdMinBlocks = 9;
-inline constexpr int kBwdMinBlocks = 6;
+inline constexpr int kBwdMinBlocks = 4;
 #else
 inline constexpr int kFwdMinBlocks = 4;
 inline constexpr int kBwdMinBlocks = 2;

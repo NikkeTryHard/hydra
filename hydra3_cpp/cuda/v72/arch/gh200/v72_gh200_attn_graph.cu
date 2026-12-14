@@ -868,7 +868,7 @@ bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
         return false;
     }
     ensure_smem_carveout_gh200(stream);
-    const int occ = ptx::query_cur_is_hopper() ? 6 : 2;
+    const int occ = ptx::query_cur_is_hopper() ? 4 : 2;
     const dim3 grid =
         ptx::make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
     if (v.attn_raw_bf16 == nullptr) {
