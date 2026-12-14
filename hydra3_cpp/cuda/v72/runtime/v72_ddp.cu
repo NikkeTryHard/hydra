@@ -3029,12 +3029,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         if (ranks[0]->replay_ring.filled_waves >= 2 && cfg.critic_replay_passes > 0) {
             const int ft = ranks[0]->replay_ring.filled_ticks();
             const int r_mb = std::max(1, std::min(ft, base_mb_t));
+            const bool rr_pack2 = ranks[0]->pack2_enabled && ((ft & 1) == 0) && ((r_mb & 1) == 0);
+            const int n_units = rr_pack2 ? (ft >> 1) : ft;
+            const int u_mb = rr_pack2 ? (r_mb >> 1) : r_mb;
             std::vector<std::vector<int>> perms(static_cast<Sz>(W));
             std::vector<U64> rrngs(static_cast<Sz>(W), 0ULL);
             std::vector<int> cursors(static_cast<Sz>(W), 0);
             for (int r = 0; r < W; ++r) {
-                perms[static_cast<Sz>(r)].resize(static_cast<Sz>(ft));
-                for (int i = 0; i < ft; ++i) {
+                perms[static_cast<Sz>(r)].resize(static_cast<Sz>(n_units));
+                for (int i = 0; i < n_units; ++i) {
                     perms[static_cast<Sz>(r)][static_cast<Sz>(i)] = i;
                 }
                 rrngs[static_cast<Sz>(r)] = cfg.seed ^
@@ -3051,26 +3054,70 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     auto& rk = *ranks[static_cast<Sz>(r)];
                     auto& perm = perms[static_cast<Sz>(r)];
                     int& cur = cursors[static_cast<Sz>(r)];
-                    if (cur + r_mb > ft) {
+                    if (cur + u_mb > n_units) {
                         detail::V72CriticReplayRing::shuffle_ticks(perm, rrngs[static_cast<Sz>(r)]);
                         cur = 0;
                     }
                     rk.privq.zero_grad(rk.stream);
-                    for (int k = 0; k < r_mb; ++k) {
-                        const Sz su = static_cast<Sz>(perm[static_cast<Sz>(cur++)]);
-                        const int tc = rk.replay_ring.tc_slot[su];
-                        if (tc <= 0) {
+                    for (int k = 0; k < u_mb; ++k) {
+                        const int unit = perm[static_cast<Sz>(cur++)];
+                        const Sz su = static_cast<Sz>(rr_pack2 ? (unit * 2) : unit);
+                        const int tc0 = rk.replay_ring.tc_slot[su];
+                        const bool pair2 = rr_pack2 && rk.pack2_enabled && (tc0 > 0) &&
+                            (rk.replay_ring.tc_slot[su + 1U] > 0) &&
+                            (tc0 + rk.replay_ring.tc_slot[su + 1U] <=
+                             static_cast<int>(2U * cap_cands));
+                        if (!pair2 && tc0 <= 0) {
                             continue;
                         }
-                        const int max_ev = rk.replay_ring.ev_slot[su];
+                        const int b_eff = pair2 ? (2 * B) : B;
+                        const int tc_eff = pair2 ? (tc0 + rk.replay_ring.tc_slot[su + 1U]) : tc0;
+                        const float w_mult = pair2 ? 2.0F : 1.0F;
+                        const std::int8_t* desc_ptr = rk.replay_ring.desc_compact + su * cc * 16U;
+                        const U32* off_ptr = rk.replay_ring.offsets + su * b;
+                        if (pair2) {
+                            const U32 u_tc0 = static_cast<U32>(tc0);
+                            const U32 u_tc1 = static_cast<U32>(rk.replay_ring.tc_slot[su + 1U]);
+                            gh200::launch_v72_gh200_pack_pair_offsets(
+                                {B, u_tc0},
+                                {rk.replay_ring.offsets + su * b,
+                                 rk.replay_ring.offsets + (su + 1U) * b,
+                                 rk.pack_offsets},
+                                rk.stream
+                            );
+                            gh200::launch_v72_gh200_pack_pair_cands(
+                                {u_tc0, u_tc1},
+                                {rk.replay_ring.desc_compact + su * cc * 16U,
+                                 rk.replay_ring.desc_compact + (su + 1U) * cc * 16U,
+                                 rk.pack_desc,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr},
+                                rk.stream
+                            );
+                            desc_ptr = rk.pack_desc;
+                            off_ptr = rk.pack_offsets;
+                        }
+                        const int max_ev = pair2
+                            ? std::max(rk.replay_ring.ev_slot[su], rk.replay_ring.ev_slot[su + 1U])
+                            : rk.replay_ring.ev_slot[su];
                         V72ForwardInput fin_q{};
-                        fin_q.batch = B;
-                        fin_q.total_cands = tc;
+                        fin_q.batch = b_eff;
+                        fin_q.total_cands = tc_eff;
                         fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
                             rk.replay_ring.tok_priv + su * b * 39U * 104U
                         );
-                        fin_q.desc_i8 = rk.replay_ring.desc_compact + su * cc * 16U;
-                        fin_q.offsets = rk.replay_ring.offsets + su * b;
+                        fin_q.desc_i8 = desc_ptr;
+                        fin_q.offsets = off_ptr;
                         fin_q.legal_count = rk.replay_ring.lc + su * b;
                         fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
                             ? (rk.replay_ring.events_u32 + su * b * 72U)
@@ -3083,28 +3130,28 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.q_payoff = payoff_vec;
                         V72ForwardOutput fout_q{};
                         v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc) * 4U, rk.stream),
+                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
                            "ddp rr qt");
-                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc) * 4U, rk.stream),
+                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
                            "ddp rr qm");
                         if (cfg.dist_q_rank4) {
                             ck(cudaMemsetAsync(
                                    rk.qrk4_t_mb,
                                    0,
-                                   static_cast<Sz>(tc) * 16U,
+                                   static_cast<Sz>(tc_eff) * 16U,
                                    rk.stream
                                ),
                                "ddp rr qrt");
                             ck(cudaMemsetAsync(
                                    rk.qrk4_m_mb,
                                    0,
-                                   static_cast<Sz>(tc) * 4U,
+                                   static_cast<Sz>(tc_eff) * 4U,
                                    rk.stream
                                ),
                                "ddp rr qrm");
                         }
                         launch_v72_scatter_chosen_q_targets(
-                            B,
+                            b_eff,
                             {fin_q.offsets,
                              fin_q.legal_count,
                              rk.replay_ring.chosen_idx + su * b,
@@ -3120,16 +3167,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72LossTargets qt{};
                         qt.q_targets = rk.qt_mb;
                         qt.q_mask = rk.qm_mb;
-                        qt.q_weight = cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_rmb_w) : inv_rmb_w;
+                        qt.q_weight =
+                            (cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_rmb_w) : inv_rmb_w) *
+                            w_mult;
                         qt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr;
                         qt.q_rank4_mask = cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr;
                         qt.q_rank4_weight =
-                            cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_rmb_w) : 0.0F;
+                            cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_rmb_w * w_mult) : 0.0F;
                         qt.rank4_soft_targets = rk.replay_ring.rank4_soft_tgt + su * b * 16U;
-                        qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_rmb_w;
+                        qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_rmb_w * w_mult;
                         qt.hlgauss_targets = rk.replay_ring.hlgauss_tgt + su * b;
                         qt.hlgauss_mask = rk.replay_ring.hlgauss_mask + su * b;
-                        qt.hlgauss_weight = cfg.hlgauss_weight * inv_rmb_w;
+                        qt.hlgauss_weight = cfg.hlgauss_weight * inv_rmb_w * w_mult;
                         v72_model_backward_and_loss(
                             rk.privq,
                             rk.ws_q,
