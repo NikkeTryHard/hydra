@@ -464,9 +464,12 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
             r[76 + i] = f2bf(rv5[i]);
         }
         const int lid = clamp_int(cfg.meta.lambda_id, 0, kLambdaChoicesV72 - 1);
+        // Zero-then-indexed store avoids nvcc/ptxas 12.9 sm_90a VIMNMX.RELU dual-predicate
+        // clobber (P3, P3) when folding (clamp_int(x, 0, 4) == 4) into a predicated FSEL.
         for (int i = 0; i < kLambdaChoicesV72; ++i) {
-            r[81 + i] = f2bf(i == lid ? 1.0F : 0.0F);
+            r[81 + i] = 0U;
         }
+        r[81 + lid] = f2bf(1.0F);
         r[86] = f2bf(fminf(1.5F, fmaxf(0.0F, __fdiv_rn(cfg.meta.lambda_val, 12.0F))));
         r[87] = f2bf(cfg.meta.rule_meta.era_year_norm);
         r[88] = f2bf(cfg.meta.rule_meta.lobby_skill_tier);
