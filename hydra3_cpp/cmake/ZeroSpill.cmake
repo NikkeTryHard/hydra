@@ -307,6 +307,7 @@ add_test(NAME hydra3_v72_search_zero_spill
         v72_bnet_tr_compact_desc_kernel
         v72_bnet_tr_ood_sample_kernel
         v72_search_b1_sample_worlds_kernel
+        v72_search_enforce_riichi_tenpai_kernel
         v72_search_inject_worlds_kernel
         v72_search_tile_desc_events_kernel
         v72_search_god_equation_reduce_kernel

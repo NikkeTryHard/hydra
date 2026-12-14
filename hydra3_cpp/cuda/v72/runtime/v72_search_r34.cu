@@ -51,8 +51,16 @@ __device__ __host__ __forceinline__ float rank_util_hd(int rank, float uma_lambd
 }
 
 __device__ __host__ __forceinline__ float rank_util_payoff(int rank, V72PayoffVec pv) noexcept {
-    const int r = (rank < 0) ? 0 : ((rank > 3) ? 3 : rank);
-    return pv.u[r];
+    if (rank <= 0) {
+        return pv.u[0];
+    }
+    if (rank == 1) {
+        return pv.u[1];
+    }
+    if (rank == 2) {
+        return pv.u[2];
+    }
+    return pv.u[3];
 }
 
 struct Scores4 {
@@ -327,58 +335,87 @@ __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(
                     q_adj = eval_tsumo_bp(oo.tsumo_basic_pts);
                 }
             } else if (is_disc_like && face >= 0 && face < 34) {
-                // Evaluate exact 4-seat Sashikomi & Deal-In terminal outcomes across all 3 opps!
+                // Evaluate exact 4-seat Sashikomi & Deal-In terminal outcomes!
+                // When compute_analytical_dealin_table_kernel ran with OorasuDealInSpec enabled,
+                // every sampled world's single/double/triple Ron transfer, game-end condition,
+                // and rank payoff were already evaluated INSIDE world k before averaging
+                // (eliminating Jensen's inequality error from averaging points before rank!).
                 const float p_any = fminf(1.0F, di.deal_in_prob[face]);
-                float p_sum = 0.0F;
-                float u_dealin = 0.0F;
                 const int red_s = (face == 4) ? 0 : ((face == 13) ? 1 : ((face == 22) ? 2 : -1));
-                for (int r = 0; r < 3; ++r) {
-                    const float pr = di.opp_ron_prob[face][r];
-                    if (pr <= 1.0e-6F) {
-                        continue;
+                float dealin_ev = cont_base;
+                if (di.oorasu_per_world_valid != 0U) {
+                    const bool use_r5 = (is_red != 0 && red_s >= 0);
+                    const U32 n_term = use_r5 ? di.oorasu_ron_term_worlds_red5[red_s]
+                                              : di.oorasu_ron_term_worlds[face];
+                    const U32 n_cont = use_r5 ? di.oorasu_ron_cont_worlds_red5[red_s]
+                                              : di.oorasu_ron_cont_worlds[face];
+                    const U32 n_ron = n_term + n_cont;
+                    if (n_ron > 0U) {
+                        const float u_term = use_r5 ? di.oorasu_ron_term_util_sum_red5[red_s]
+                                                    : di.oorasu_ron_term_util_sum[face];
+                        const float u_cont = use_r5 ? di.oorasu_ron_cont_util_sum_red5[red_s]
+                                                    : di.oorasu_ron_cont_util_sum[face];
+                        dealin_ev = (u_term + 0.65F * u_cont +
+                                     0.35F * static_cast<float>(n_cont) * cont_base) /
+                            static_cast<float>(n_ron);
                     }
-                    const int opp = (hero + 1 + r) & 3;
-                    const float pts_f =
-                        (is_red && red_s >= 0 && di.opp_ron_pts_red5[red_s][r] > 0.0F)
-                        ? di.opp_ron_pts_red5[red_s][r]
-                        : di.opp_ron_pts[face][r];
-                    const int pay = static_cast<int>(pts_f + 0.5F) + honba_ron;
-                    Scores4 sc = base_sc;
-                    add_s4(sc, hero, -pay);
-                    add_s4(sc, opp, pay + kyo_pts);
-                    const bool ends =
-                        oorasu_game_ends_s4(sc, iw_pack, dlr, oo.round_num, opp == dlr);
-                    const float tu = rank_util_payoff(compute_rank_s4(sc, iw_pack, hero), a.payoff);
-                    u_dealin += pr * (ends ? tu : (0.65F * tu + 0.35F * cont_base));
-                    p_sum += pr;
+                } else {
+                    float p_sum = 0.0F;
+                    float u_dealin = 0.0F;
+                    for (int r = 0; r < 3; ++r) {
+                        const float pr = di.opp_ron_prob[face][r];
+                        if (pr <= 1.0e-6F) {
+                            continue;
+                        }
+                        const int opp = (hero + 1 + r) & 3;
+                        const float pts_f =
+                            (is_red && red_s >= 0 && di.opp_ron_pts_red5[red_s][r] > 0.0F)
+                            ? di.opp_ron_pts_red5[red_s][r]
+                            : di.opp_ron_pts[face][r];
+                        const int pay = static_cast<int>(pts_f + 0.5F) + honba_ron;
+                        Scores4 sc = base_sc;
+                        add_s4(sc, hero, -pay);
+                        add_s4(sc, opp, pay + kyo_pts);
+                        const bool ends =
+                            oorasu_game_ends_s4(sc, iw_pack, dlr, oo.round_num, opp == dlr);
+                        const float tu =
+                            rank_util_payoff(compute_rank_s4(sc, iw_pack, hero), a.payoff);
+                        u_dealin += pr * (ends ? tu : (0.65F * tu + 0.35F * cont_base));
+                        p_sum += pr;
+                    }
+                    dealin_ev = (p_sum > 1.0e-6F) ? (u_dealin / p_sum) : cont_base;
                 }
-                const float dealin_ev = (p_sum > 1.0e-6F) ? (u_dealin / p_sum) : cont_base;
 
                 // Continuation if no Ron: exact static Ryukyoku Keiten oracle applies ONLY at
-                // haitei (live_wall == 0), where the round ends immediately if nobody Rons.
+                // haitei (live_wall == 0), conditioned on NO opponent winning on this discard!
                 float safe_ev = cont_base;
                 if (oo.live_wall == 0U) {
                     const bool h_ten = (oo.disc_keeps_tenpai[face] != 0U);
                     const float wtot = fmaxf(1.0F, static_cast<float>(di.world_count));
+                    U32 cond_sum = 0U;
                     U32 joint_sum = 0U;
                     for (int mask = 0; mask < 8; ++mask) {
+                        cond_sum += di.cond_no_ron_tenpai_mask_worlds[face][mask];
                         joint_sum += di.joint_tenpai_mask_worlds[mask];
                     }
                     const float pt0 = static_cast<float>(di.tenpai_opp_worlds[0]) / wtot;
                     const float pt1 = static_cast<float>(di.tenpai_opp_worlds[1]) / wtot;
                     const float pt2 = static_cast<float>(di.tenpai_opp_worlds[2]) / wtot;
-                    // Exact expected value over all 8 opponent tenpai bitmasks using the true
-                    // joint histogram (including furiten opponents, who still receive tenpai
-                    // noten payments at Ryukyoku!). Falls back to marginals only in synthetic
-                    // direct unit tests that omit joint_tenpai_mask_worlds.
+                    // Exact expected value over all 8 opponent tenpai bitmasks conditioned on
+                    // nobody Ronning `face` (including furiten opponents, who still receive
+                    // tenpai payments at Ryukyoku!). Falls back to unconditional joint / marginals
+                    // only in synthetic direct unit tests that omit conditional counts.
                     float ryu_u = 0.0F;
                     for (int mask = 0; mask < 8; ++mask) {
-                        const float pm = (joint_sum > 0U)
-                            ? (static_cast<float>(di.joint_tenpai_mask_worlds[mask]) /
-                               static_cast<float>(joint_sum))
-                            : (((mask & 1) ? pt0 : (1.0F - pt0)) *
-                               ((mask & 2) ? pt1 : (1.0F - pt1)) *
-                               ((mask & 4) ? pt2 : (1.0F - pt2)));
+                        const float pm = (cond_sum > 0U)
+                            ? (static_cast<float>(di.cond_no_ron_tenpai_mask_worlds[face][mask]) /
+                               static_cast<float>(cond_sum))
+                            : ((joint_sum > 0U)
+                                   ? (static_cast<float>(di.joint_tenpai_mask_worlds[mask]) /
+                                      static_cast<float>(joint_sum))
+                                   : (((mask & 1) ? pt0 : (1.0F - pt0)) *
+                                      ((mask & 2) ? pt1 : (1.0F - pt1)) *
+                                      ((mask & 4) ? pt2 : (1.0F - pt2))));
                         if (pm <= 1.0e-7F) {
                             continue;
                         }
@@ -835,6 +872,96 @@ double v72_stratified_residual_mean(
         }
     }
     return mean_c + corr;
+}
+
+double v72_stratified_paired_se(
+    const double* c_diff_all,
+    int n_total,
+    const int* stratum_of,
+    int num_strata,
+    const int* sampled_idx,
+    const double* sampled_g_diff,
+    int n_sampled
+) noexcept {
+    if (c_diff_all == nullptr || stratum_of == nullptr || sampled_idx == nullptr ||
+        sampled_g_diff == nullptr || n_total <= 1 || n_sampled <= 1 || num_strata <= 0) {
+        return 0.0;
+    }
+    std::vector<int> nh(static_cast<Sz>(num_strata), 0);
+    std::vector<int> mh(static_cast<Sz>(num_strata), 0);
+    std::vector<double> sum_c_pop(static_cast<Sz>(num_strata), 0.0);
+    std::vector<double> sum_g(static_cast<Sz>(num_strata), 0.0);
+    std::vector<double> sum_res(static_cast<Sz>(num_strata), 0.0);
+    for (int i = 0; i < n_total; ++i) {
+        const int h = stratum_of[i];
+        if (h >= 0 && h < num_strata) {
+            ++nh[static_cast<Sz>(h)];
+            sum_c_pop[static_cast<Sz>(h)] += c_diff_all[i];
+        }
+    }
+    for (int j = 0; j < n_sampled; ++j) {
+        const int idx = sampled_idx[j];
+        if (idx < 0 || idx >= n_total) {
+            continue;
+        }
+        const int h = stratum_of[idx];
+        if (h >= 0 && h < num_strata) {
+            ++mh[static_cast<Sz>(h)];
+            sum_g[static_cast<Sz>(h)] += sampled_g_diff[j];
+            sum_res[static_cast<Sz>(h)] += (sampled_g_diff[j] - c_diff_all[idx]);
+        }
+    }
+    std::vector<double> ss_c_pop(static_cast<Sz>(num_strata), 0.0);
+    std::vector<double> ss_g(static_cast<Sz>(num_strata), 0.0);
+    std::vector<double> ss_res(static_cast<Sz>(num_strata), 0.0);
+    for (int i = 0; i < n_total; ++i) {
+        const int h = stratum_of[i];
+        if (h >= 0 && h < num_strata && nh[static_cast<Sz>(h)] > 0) {
+            const double d = c_diff_all[i] -
+                sum_c_pop[static_cast<Sz>(h)] / static_cast<double>(nh[static_cast<Sz>(h)]);
+            ss_c_pop[static_cast<Sz>(h)] += d * d;
+        }
+    }
+    for (int j = 0; j < n_sampled; ++j) {
+        const int idx = sampled_idx[j];
+        if (idx < 0 || idx >= n_total) {
+            continue;
+        }
+        const int h = stratum_of[idx];
+        if (h >= 0 && h < num_strata && mh[static_cast<Sz>(h)] > 0) {
+            const Sz hu = static_cast<Sz>(h);
+            const double dg = sampled_g_diff[j] - sum_g[hu] / static_cast<double>(mh[hu]);
+            const double dr =
+                (sampled_g_diff[j] - c_diff_all[idx]) - sum_res[hu] / static_cast<double>(mh[hu]);
+            ss_g[hu] += dg * dg;
+            ss_res[hu] += dr * dr;
+        }
+    }
+    double var_tot = 0.0;
+    const double inv_n = 1.0 / static_cast<double>(n_total);
+    for (int h = 0; h < num_strata; ++h) {
+        const Sz hu = static_cast<Sz>(h);
+        if (nh[hu] <= 0) {
+            continue;
+        }
+        const double wh = static_cast<double>(nh[hu]) * inv_n;
+        const double nh_d = static_cast<double>(nh[hu]);
+        const double mh_d = static_cast<double>(mh[hu]);
+        const double s2_c_pop =
+            (nh[hu] >= 2) ? (ss_c_pop[hu] / static_cast<double>(nh[hu] - 1)) : 0.0;
+        if (mh[hu] >= 2) {
+            const double s2_g = ss_g[hu] / static_cast<double>(mh[hu] - 1);
+            const double s2_res = ss_res[hu] / static_cast<double>(mh[hu] - 1);
+            const double fpc = std::max(0.0, 1.0 - mh_d / nh_d);
+            // Exact Law of Total Variance: superpopulation variance of K worlds + finite-stratum
+            // subsampling residual variance (collapses cleanly to s2_g/nh at mh==nh and to
+            // standard Neyman s2_g/mh when c==0!).
+            var_tot += wh * wh * (s2_g / nh_d + fpc * s2_res / mh_d);
+        } else {
+            var_tot += wh * wh * (s2_c_pop / nh_d);
+        }
+    }
+    return std::sqrt(std::max(0.0, var_tot));
 }
 
 void v72_extract_public_search_state(
@@ -1502,6 +1629,39 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         return out;
     }
 
+    // 3b. High-confidence non-Oorasu VoI shortcut: check 0-ply Actor BEFORE running 1-ply
+    //     B-Net/PrivQCritic so a skipped move ALWAYS returns the exact original actor decision
+    //     (never an unconfirmed 1-ply critic override!) and saves ~95% GPU compute on trivial turns.
+    if (cfg.rung > V72Rung::Rung2BNet && !is_oorasu && cfg.voi_skip_prob <= 1.0F) {
+        V72SearchConfig r0_cfg{
+            V72SearchMode::Rung0,
+            0,
+            cfg.tau,
+            cfg.beta,
+            cfg.world_temp,
+            cfg.rng_seed,
+            payoff_vec
+        };
+        const V72SearchResult r0 =
+            base_.search_decision(actor, nullptr, nullptr, st_in, r0_cfg, stream);
+        float mx = r0.actor_logits[0];
+        for (int i = 1; i < A; ++i) {
+            mx = std::max(mx, r0.actor_logits[i]);
+        }
+        float sm = 0.0F;
+        for (int i = 0; i < A; ++i) {
+            sm += std::exp(r0.actor_logits[i] - mx);
+        }
+        const float max_prior_p = 1.0F / std::max(sm, 1.0e-30F);
+        if (max_prior_p >= cfg.voi_skip_prob) {
+            V72SearchR34Result skipped{};
+            skipped.base = r0;
+            skipped.voi_skipped = true;
+            skipped.oorasu_active = false;
+            return skipped;
+        }
+    }
+
     // 4. Run Rung-1 or Rung-2 base search (Actor 0-ply + K worlds + 1-ply PrivQCritic)
     const int req_k = (cfg.screen_worlds > cfg.num_worlds) ? cfg.screen_worlds : cfg.num_worlds;
     const int K = std::clamp(req_k, 1, max_worlds_);
@@ -1513,21 +1673,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     res.base = base_.search_decision(actor, privq_opt, bnet_opt, st_in, bc, stream);
     res.oorasu_active = is_oorasu;
 
-    // VoI early exit on trivial non-Oorasu moves (saves 95%+ budget for hard turns!)
-    float max_prior_p = 0.0F;
-    {
-        float mx = res.base.actor_logits[0];
-        for (int i = 1; i < A; ++i) {
-            mx = std::max(mx, res.base.actor_logits[i]);
-        }
-        float sm = 0.0F;
-        for (int i = 0; i < A; ++i) {
-            sm += std::exp(res.base.actor_logits[i] - mx);
-        }
-        max_prior_p = 1.0F / std::max(sm, 1.0e-30F);
-    }
-    if (cfg.rung <= V72Rung::Rung2BNet || (!is_oorasu && max_prior_p >= cfg.voi_skip_prob)) {
-        res.voi_skipped = (cfg.rung > V72Rung::Rung2BNet);
+    if (cfg.rung <= V72Rung::Rung2BNet) {
         return res;
     }
 
@@ -1553,11 +1699,17 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     iv.hero_seat = static_cast<int>(stg.oorasu.hero_seat);
     iv.num_worlds = K;
     batch_worlds_->inject_belief_worlds_async(iv, stream);
+    mahcu::OorasuDealInSpec oo_spec{};
+    oo_spec.enabled = is_oorasu;
+    for (int r = 0; r < 4; ++r) {
+        oo_spec.payoff[r] = payoff_vec.u[r];
+    }
     batch_worlds_->compute_analytical_dealin_table_async(
         static_cast<int>(stg.oorasu.hero_seat),
         K,
         d_dealin34_,
-        stream
+        stream,
+        &oo_spec
     );
 
     std::memcpy(stg.q_in, res.base.q_bar, static_cast<Sz>(A) * 4U);
@@ -1775,6 +1927,15 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         for (int i = 0; i < K; ++i) {
             strat_of[static_cast<Sz>(swing[static_cast<Sz>(i)].second)] = (i < strat_n1) ? 1 : 0;
         }
+        // Independently randomize order WITHIN each stratum before Neyman interleaving so every
+        // disjoint halving slice is an unbiased without-replacement SRS within each stratum!
+        std::mt19937_64 strat_rng(cfg.rng_seed ^ 0x94D049BB133111EBULL);
+        std::shuffle(
+            swing.begin(),
+            swing.begin() + static_cast<std::ptrdiff_t>(strat_n1),
+            strat_rng
+        );
+        std::shuffle(swing.begin() + static_cast<std::ptrdiff_t>(strat_n1), swing.end(), strat_rng);
         // Interleave lethal-tail and calm worlds in Neyman proportion across [0..K-1] so every
         // disjoint halving slice inherits exact Neyman allocation without extra GPU gathers!
         int p1 = 0;
@@ -1996,24 +2157,28 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         // Optional Executable Continuation Policy Portfolio on final top-2 round (Frontier §2.3)
         const int n_pol = (cfg.enable_policy_portfolio && M == 2) ? 3 : 1;
         std::vector<double> world_u(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
+        std::vector<double> world_g(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
+        std::vector<int> s_idx_round(static_cast<Sz>(Kr), 0);
+        for (int k = 0; k < Kr; ++k) {
+            s_idx_round[static_cast<Sz>(k)] = world_perm[static_cast<Sz>(world_offset + k)];
+        }
         double best_pol_ev = -1.0e30;
         int best_pol = 0;
         for (int pol = 0; pol < n_pol; ++pol) {
             run_rollout_wave(surv, world_offset, Kr, pol);
             std::vector<double> pol_world_u(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
+            std::vector<double> pol_world_g(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
             std::vector<double> pol_q(static_cast<Sz>(M), 0.0);
-            std::vector<int> s_idx(static_cast<Sz>(Kr));
-            for (int k = 0; k < Kr; ++k) {
-                s_idx[static_cast<Sz>(k)] = world_perm[static_cast<Sz>(world_offset + k)];
-            }
             for (int m = 0; m < M; ++m) {
                 const int orig_idx = surv[static_cast<Sz>(m)];
                 std::vector<double> g_vec(static_cast<Sz>(Kr), 0.0);
                 double s = 0.0;
                 for (int k = 0; k < Kr; ++k) {
-                    const int wk = s_idx[static_cast<Sz>(k)];
+                    const int wk = s_idx_round[static_cast<Sz>(k)];
                     double u_k = static_cast<double>(h_leaf_util_pin_[m * Kr + k]);
                     g_vec[static_cast<Sz>(k)] = u_k;
+                    pol_world_g[static_cast<Sz>(m) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] =
+                        u_k;
                     if (use_cv) {
                         const double q_wk =
                             static_cast<double>(h_q_kxa_pin_
@@ -2041,7 +2206,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                         K,
                         strat_of.data(),
                         2,
-                        s_idx.data(),
+                        s_idx_round.data(),
                         g_vec.data(),
                         Kr
                     );
@@ -2058,6 +2223,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 best_pol_ev = mx_ev;
                 best_pol = pol;
                 world_u = std::move(pol_world_u);
+                world_g = std::move(pol_world_g);
                 for (int m = 0; m < M; ++m) {
                     res.q_r4[surv[static_cast<Sz>(m)]] =
                         static_cast<float>(pol_q[static_cast<Sz>(m)]);
@@ -2078,8 +2244,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             return god_score_of(surv[static_cast<Sz>(x)]) > god_score_of(surv[static_cast<Sz>(y)]);
         });
 
-        // Signed Paired-CRN Welch z on the actual God-Equation objective difference:
-        //   d_k = eff_tau * (log_pi[a1] - log_pi[a2]) + (u_k(a1) - u_k(a2))
+        // Signed Paired-CRN Welch z (or matching Stratified Residual z when use_strat is active)
+        // on the actual God-Equation objective difference:
+        //   d = eff_tau * (log_pi[a1] - log_pi[a2]) + (Q_hat(a1) - Q_hat(a2))
         // NEVER uses std::fabs(md): negative md MUST NOT trigger early stopping or SPARTA pass!
         auto paired_signed_z = [&](int m1, int m2) -> float {
             if (Kr < 2 || m1 == m2) {
@@ -2092,6 +2259,42 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                    (static_cast<double>(log_pi[static_cast<Sz>(a1)]) -
                     static_cast<double>(log_pi[static_cast<Sz>(a2)])))
                 : 0.0;
+            if (use_strat) {
+                const double md = prior_delta +
+                    (static_cast<double>(res.q_r4[a1]) - static_cast<double>(res.q_r4[a2]));
+                std::vector<double> c_diff_all(static_cast<Sz>(K), 0.0);
+                for (int k = 0; k < K; ++k) {
+                    c_diff_all[static_cast<Sz>(k)] =
+                        static_cast<double>(
+                            h_q_kxa_pin_
+                                [static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a1)]
+                        ) -
+                        static_cast<double>(
+                            h_q_kxa_pin_
+                                [static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a2)]
+                        );
+                }
+                std::vector<double> g_diff_s(static_cast<Sz>(Kr), 0.0);
+                for (int k = 0; k < Kr; ++k) {
+                    g_diff_s[static_cast<Sz>(k)] =
+                        world_g[static_cast<Sz>(m1) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] -
+                        world_g[static_cast<Sz>(m2) * static_cast<Sz>(Kr) + static_cast<Sz>(k)];
+                }
+                const double se = (is_oorasu ? 0.5 : 1.0) *
+                    v72_stratified_paired_se(
+                                      c_diff_all.data(),
+                                      K,
+                                      strat_of.data(),
+                                      2,
+                                      s_idx_round.data(),
+                                      g_diff_s.data(),
+                                      Kr
+                    );
+                if (se > 1.0e-7) {
+                    return std::clamp(static_cast<float>(md / se), -20.0F, 20.0F);
+                }
+                return (md > 1.0e-7) ? 20.0F : ((md < -1.0e-7) ? -20.0F : 0.0F);
+            }
             double md = 0.0;
             for (int k = 0; k < Kr; ++k) {
                 md += prior_delta +

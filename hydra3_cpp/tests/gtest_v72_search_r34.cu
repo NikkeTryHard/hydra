@@ -541,4 +541,310 @@ TEST(V72SearchR34, FrontierUraDoraDpStratifiedResidualMaurerPontilAndPortfolio) 
     );
 }
 
+TEST(V72SearchR34, OorasuPerWorldExactUtilityDoubleRonConditionalHaiteiStratSeAndVoiSkip) {
+    mahcu::TableSet tbl{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+
+    const auto acfg = hydra3::v72::v72_fast_12m_config();
+    auto qcfg = hydra3::v72::v72_privq_config_from_names("fast12m", "fast12m");
+    qcfg.enable_dist_q_rank4 = true;
+    hydra3::v72::BNetV72Config bcfg{};
+    bcfg.enc_width = acfg.width;
+
+    hydra3::v72::V72SearchR34Engine eng;
+    eng.init(acfg, qcfg, bcfg, acfg, tbl, 32, 64);
+
+    // 1. Frontier Round-1.5 EXACT South-4 Jensen's Inequality Counterexample:
+    //    Scores: Leader(seat 0)=37,000, Hydra(seat 1)=30,000, Third(seat 2)=23,000, Fourth(seat 3)=10,000.
+    //    World 0: seat 0 Rons 1p (face 9) for 3,900 -> Hydra=26,100 (2nd = +50 PL120).
+    //    World 1: seat 0 Rons 1p (face 9) for 8,000 -> Hydra=22,000 (3rd = -10 PL120).
+    //    Average payment is 5,950 (naive point-averaging yields 24,050 -> 2nd = +50 PL120!),
+    //    whereas exact per-world utility averaging MUST yield (+50 + (-10)) / 2 = +20.0 PL120!
+    {
+        mahcu::EngineConfig ecfg{};
+        ecfg.fused_riichi = true;
+        mahcu::CudaBatch wb(tbl.view, ecfg, 2, 72801ULL, false);
+        wb.reset();
+        std::vector<mahcu::State> sts(2);
+        wb.download_states(sts.data());
+        for (int k = 0; k < 2; ++k) {
+            auto& s = sts[static_cast<std::size_t>(k)];
+            s.round.round = 7;  // South-4 Oorasu
+            s.round.dealer = 3;
+            s.round.honba = 0;
+            s.round.kyotaku = 0;
+            s.round.score[0] = 370;  // 37,000
+            s.round.score[1] = 300;  // 30,000 (Hydra)
+            s.round.score[2] = 230;  // 23,000
+            s.round.score[3] = 100;  // 10,000
+            for (int p = 0; p < 4; ++p) {
+                s.round.init_wind[p] = static_cast<mahcu::i8>(p);
+                s.round.seat_wind[p] = static_cast<mahcu::i8>((p - s.round.dealer + 4) & 3);
+                s.players.riichi[p] = false;
+                s.players.double_riichi[p] = false;
+                s.players.ippatsu[p] = false;
+                s.players.meld_counts[p] = 0;
+                s.players.discard_counts[p] = 0;
+                s.players.furiten_by_discard[p] = false;
+                s.players.furiten_by_pass[p] = false;
+                s.players.is_hand_concealed[p] = true;
+                for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                    s.players.hand[p][f] = 0;
+                    s.players.can_win[p][f] = false;
+                }
+                for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
+                    s.players.hand_with_red[p][f] = 0;
+                }
+            }
+            s.current_player = 1;
+            s.round.dora_indicators[0] = 2;  // 3m indicator -> 4m (face 3) is dora!
+            s.round.n_kan_doras = 0;
+            for (int d = 1; d < mahcu::kMaxDoraIndicators; ++d) {
+                s.round.dora_indicators[d] = -1;
+            }
+        }
+        auto set_hand34 = [](mahcu::State& s, int p, const std::vector<int>& tiles) {
+            for (int f : tiles) {
+                s.players.hand[p][f] += 1;
+                s.players.hand_with_red[p][f] += 1;
+            }
+        };
+        // World 0: seat 0 holds Pinfu + 2 dora (4m x2), waiting on 1p/4p -> exact 3,900 on 1p!
+        set_hand34(sts[0], 0, {3, 3, 19, 20, 21, 23, 24, 25, 5, 6, 7, 10, 11});
+        sts[0].players.can_win[0][9] = true;
+        sts[0].players.can_win[0][12] = true;
+        // World 1: seat 0 holds Pinfu + 4 dora (4m x4), waiting on 1p/4p -> exact 8,000 on 1p!
+        set_hand34(sts[1], 0, {3, 3, 1, 2, 3, 2, 3, 4, 23, 24, 25, 10, 11});
+        sts[1].players.can_win[0][9] = true;
+        sts[1].players.can_win[0][12] = true;
+        // Give seats 1, 2, 3 valid non-tenpai dummy hands so can_win_mask is 0 for them.
+        for (int k = 0; k < 2; ++k) {
+            set_hand34(
+                sts[static_cast<std::size_t>(k)],
+                1,
+                {0, 2, 4, 6, 8, 9, 12, 15, 17, 18, 21, 26, 27, 28}
+            );
+            set_hand34(
+                sts[static_cast<std::size_t>(k)],
+                2,
+                {0, 3, 6, 8, 12, 14, 16, 18, 21, 24, 27, 29, 31}
+            );
+            set_hand34(
+                sts[static_cast<std::size_t>(k)],
+                3,
+                {0, 4, 7, 11, 13, 16, 19, 22, 26, 28, 30, 32, 33}
+            );
+        }
+        wb.upload_states_async(sts.data(), 2);
+        // Refresh fast device wait masks via inject_belief_worlds OR direct table recompute:
+        // upload_states initializes fast batch with exact can_win_mask for all 4 seats!
+        mahcu::DealInTable34* d_di = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_di, sizeof(mahcu::DealInTable34)), cudaSuccess);
+        const auto pv =
+            hydra3::v72::v72_payoff_vec(hydra3::v72::V72UtilityMode::ArenaPlackettLuce, 8.5F);
+        mahcu::OorasuDealInSpec oo_spec{};
+        oo_spec.enabled = true;
+        for (int r = 0; r < 4; ++r) {
+            oo_spec.payoff[r] = pv.u[r];
+        }
+        wb.compute_analytical_dealin_table_async(1, 2, d_di, nullptr, &oo_spec);
+        mahcu::DealInTable34 h_di{};
+        ASSERT_EQ(cudaMemcpy(&h_di, d_di, sizeof(h_di), cudaMemcpyDeviceToHost), cudaSuccess);
+        (void)cudaFree(d_di);
+
+        EXPECT_EQ(h_di.oorasu_per_world_valid, 1U);
+        EXPECT_NEAR(h_di.deal_in_prob[9], 1.0F, 1e-5F);
+        EXPECT_NEAR(h_di.expected_ron_pts[9], 5950.0F, 1.0F);
+        EXPECT_EQ(h_di.oorasu_ron_term_worlds[9], 2U);
+        EXPECT_EQ(h_di.oorasu_ron_cont_worlds[9], 0U);
+
+        hydra3::v72::V72OorasuState oo{};
+        oo.scores[0] = 37000;
+        oo.scores[1] = 30000;
+        oo.scores[2] = 23000;
+        oo.scores[3] = 10000;
+        oo.hero_seat = 1U;
+        oo.dealer = 3U;
+        oo.round_num = 7U;
+        oo.live_wall = 10U;
+        hydra3::v72::V72SearchR34Config cfg{};
+        cfg.rung = hydra3::v72::V72Rung::Rung3DealInOorasu;
+        cfg.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+        cfg.oorasu_tau = 0.0F;
+        std::int8_t desc[16]{};
+        fill_desc(desc, 9, mahcu::token_wire_detail::kKindDiscard, 9);
+        const float qb[1] = {0.0F};
+        const float pr[1] = {0.0F};
+        const auto res = eng.eval_rung3_oorasu_direct(oo, h_di, qb, pr, desc, 1, cfg);
+        // ArenaPlackettLuce payoff vec is {1.0, 0.6, 0.0, -1.2} = 1.2 * s_raw + 0.1, so
+        // exact PL120 = (u_arena - 0.1) * 100.0: 2nd=+50, 3rd=-10 -> 50/50 avg = +20.00 PL120
+        // (whereas buggy avg-points 5,950 stays 2nd -> +50.00 PL120, a 30 PL120 Jensen error!).
+        const float exact_u = 0.5F * (pv.u[1] + pv.u[2]);
+        const float pl120 = (res.q_r3[0] - 0.1F) * 100.0F;
+        EXPECT_NEAR(res.q_r3[0], exact_u, 1.0e-5F);
+        EXPECT_NEAR(pl120, 20.0F, 1.0e-2F);
+        std::printf(
+            "[Oorasu Jensen Fix] E[pts]=%.0f exact per-world u=%.3f PL120=%+.2f (expected +20.00, "
+            "old buggy +50.00)\n",
+            h_di.expected_ron_pts[9],
+            res.q_r3[0],
+            pl120
+        );
+    }
+
+    // 2. Simultaneous Double-Ron Exact Score Transfer + Conditional Haitei Test:
+    //    World 0: BOTH seat 0 (30k) AND seat 2 (22k) wait on 1p for 3,900 -> double-Ron (-7,800)
+    //             drops Hydra (seat 1, 30k) to 22,200 < seat 2 (25,900) => 3rd (-10 PL120),
+    //             whereas single-Ron would leave Hydra at 26,100 => 2nd (+50 PL120)!
+    //    World 1: All 3 opponents NOTEN (mask=0) -> conditioned on NO Ron on 1p at Haitei,
+    //             cond_no_ron_tenpai_mask_worlds[9] MUST have 100% weight on mask=0 (0 on mask=5)!
+    {
+        mahcu::EngineConfig ecfg{};
+        ecfg.fused_riichi = true;
+        mahcu::CudaBatch wb(tbl.view, ecfg, 2, 72802ULL, false);
+        wb.reset();
+        std::vector<mahcu::State> sts(2);
+        wb.download_states(sts.data());
+        for (int k = 0; k < 2; ++k) {
+            auto& s = sts[static_cast<std::size_t>(k)];
+            s.round.round = 7;
+            s.round.dealer = 3;
+            s.round.honba = 0;
+            s.round.kyotaku = 0;
+            s.round.score[0] = 300;
+            s.round.score[1] = 300;
+            s.round.score[2] = 220;
+            s.round.score[3] = 180;
+            for (int p = 0; p < 4; ++p) {
+                s.round.init_wind[p] = static_cast<mahcu::i8>(p);
+                s.round.seat_wind[p] = static_cast<mahcu::i8>((p - s.round.dealer + 4) & 3);
+                s.players.riichi[p] = false;
+                s.players.double_riichi[p] = false;
+                s.players.ippatsu[p] = false;
+                s.players.meld_counts[p] = 0;
+                s.players.discard_counts[p] = 0;
+                s.players.furiten_by_discard[p] = false;
+                s.players.furiten_by_pass[p] = false;
+                s.players.is_hand_concealed[p] = true;
+                for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                    s.players.hand[p][f] = 0;
+                    s.players.can_win[p][f] = false;
+                }
+                for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
+                    s.players.hand_with_red[p][f] = 0;
+                }
+            }
+            s.current_player = 1;
+            s.round.dora_indicators[0] = 2;  // 4m is dora
+            s.round.n_kan_doras = 0;
+            for (int d = 1; d < mahcu::kMaxDoraIndicators; ++d) {
+                s.round.dora_indicators[d] = -1;
+            }
+        }
+        auto set_hand34 = [](mahcu::State& s, int p, const std::vector<int>& tiles) {
+            for (int f : tiles) {
+                s.players.hand[p][f] += 1;
+                s.players.hand_with_red[p][f] += 1;
+            }
+        };
+        // World 0: BOTH seat 0 and seat 2 hold Pinfu + 2 dora (4m x2) waiting on 1p -> 3,900 each!
+        set_hand34(sts[0], 0, {3, 3, 19, 20, 21, 23, 24, 25, 5, 6, 7, 10, 11});
+        sts[0].players.can_win[0][9] = true;
+        sts[0].players.can_win[0][12] = true;
+        set_hand34(sts[0], 2, {3, 3, 19, 20, 21, 23, 24, 25, 5, 6, 7, 10, 11});
+        sts[0].players.can_win[2][9] = true;
+        sts[0].players.can_win[2][12] = true;
+        set_hand34(sts[0], 1, {0, 2, 4, 6, 8, 9, 12, 15, 17, 18, 21, 26, 27, 28});
+        set_hand34(sts[0], 3, {0, 4, 7, 11, 13, 16, 19, 22, 26, 28, 30, 32, 33});
+        // World 1: ALL 3 opponents NOTEN!
+        set_hand34(sts[1], 0, {0, 3, 6, 8, 12, 14, 16, 18, 21, 24, 27, 29, 31});
+        set_hand34(sts[1], 1, {0, 2, 4, 6, 8, 9, 12, 15, 17, 18, 21, 26, 27, 28});
+        set_hand34(sts[1], 2, {0, 3, 6, 8, 12, 14, 16, 18, 21, 24, 27, 29, 31});
+        set_hand34(sts[1], 3, {0, 4, 7, 11, 13, 16, 19, 22, 26, 28, 30, 32, 33});
+        wb.upload_states_async(sts.data(), 2);
+
+        mahcu::DealInTable34* d_di = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_di, sizeof(mahcu::DealInTable34)), cudaSuccess);
+        const auto pl_raw = hydra3::v72::v72_plackett_luce_raw_scores();
+        mahcu::OorasuDealInSpec oo_spec{};
+        oo_spec.enabled = true;
+        for (int r = 0; r < 4; ++r) {
+            oo_spec.payoff[r] = pl_raw.u[r];
+        }
+        wb.compute_analytical_dealin_table_async(1, 2, d_di, nullptr, &oo_spec);
+        mahcu::DealInTable34 h_di{};
+        ASSERT_EQ(cudaMemcpy(&h_di, d_di, sizeof(h_di), cudaMemcpyDeviceToHost), cudaSuccess);
+        (void)cudaFree(d_di);
+
+        // World 0 double-Ron: seat 0 (rel=2, bit 2) & seat 2 (rel=0, bit 0) => mask = 5!
+        EXPECT_EQ(h_di.joint_tenpai_mask_worlds[5], 1U);
+        EXPECT_EQ(h_di.joint_tenpai_mask_worlds[0], 1U);
+        EXPECT_EQ(h_di.cond_no_ron_tenpai_mask_worlds[9][5], 0U);
+        EXPECT_EQ(h_di.cond_no_ron_tenpai_mask_worlds[9][0], 1U);
+        EXPECT_EQ(h_di.oorasu_ron_term_worlds[9], 1U);
+        // Raw PL120 = s_raw * 120 = {+90, +50, -10, -130}: double-Ron drops Hydra to 3rd (-10)!
+        EXPECT_NEAR(h_di.oorasu_ron_term_util_sum[9] * 120.0F, -10.0F, 1.0e-2F);
+    }
+
+    // 3. Stratified Paired SE Exact Limits (c=0 -> Neyman SE; mh==nh -> positive superpop SE!)
+    {
+        const double c_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const double g_vals[8] = {1.0, 2.0, 3.0, 4.0, 0.1, 0.2, 0.3, 0.4};
+        const int strat[8] = {1, 1, 1, 1, 0, 0, 0, 0};
+        const int s_sub[4] = {0, 2, 4, 6};
+        const double g_sub[4] = {1.0, 3.0, 0.1, 0.3};
+        // Stratum 1: nh=4, mh=2, g={1,3} -> s2=2.0; Stratum 0: nh=4, mh=2, g={0.1,0.3} -> s2=0.02
+        // Exact Neyman SE = sqrt(0.25*(2.0/2) + 0.25*(0.02/2)) = sqrt(0.2525)
+        const double se_ney =
+            hydra3::v72::v72_stratified_paired_se(c_zero, 8, strat, 2, s_sub, g_sub, 4);
+        EXPECT_NEAR(se_ney, std::sqrt(0.2525), 1.0e-12);
+
+        // Full rollout (mh == nh): SE MUST stay strictly positive (superpopulation SE, never 0!)
+        const int s_all[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const double se_full =
+            hydra3::v72::v72_stratified_paired_se(g_vals, 8, strat, 2, s_all, g_vals, 8);
+        EXPECT_GT(se_full, 0.10);
+
+        // Strongly correlated control variate strictly shrinks subsampling SE vs c=0!
+        const double se_cv =
+            hydra3::v72::v72_stratified_paired_se(g_vals, 8, strat, 2, s_sub, g_sub, 4);
+        EXPECT_LT(se_cv, se_ney);
+    }
+
+    // 4. High-Confidence VoI Shortcut MUST return exact 0-ply Actor decision (zero unconfirmed 1-ply override)
+    {
+        hydra3::v72::V72ModelParams actor, privq, fast;
+        hydra3::v72::BNetV72Params bnet;
+        actor.allocate_and_init(acfg, 72810ULL, false);
+        privq.allocate_and_init(qcfg, 72811ULL, false);
+        bnet.allocate_and_init(bcfg, 72812ULL);
+        fast.allocate_and_init(acfg, 72813ULL, false);
+
+        mahcu::EngineConfig ecfg{};
+        ecfg.fused_riichi = true;
+        mahcu::CudaBatch batch(tbl.view, ecfg, 1, 72814ULL, false);
+        batch.reset();
+        mahcu::State st{};
+        batch.download_states(&st);
+
+        hydra3::v72::V72SearchR34Config c0{};
+        c0.rung = hydra3::v72::V72Rung::Rung0;
+        const auto r0 = eng.search_state(actor, &privq, &bnet, &fast, st, c0);
+
+        hydra3::v72::V72SearchR34Config c4_skip{};
+        c4_skip.rung = hydra3::v72::V72Rung::Rung4FastHalving;
+        c4_skip.num_worlds = 16;
+        c4_skip.voi_skip_prob = 0.0F;  // force high-confidence VoI skip on non-Oorasu move!
+        const auto r4s = eng.search_state(actor, &privq, &bnet, &fast, st, c4_skip);
+
+        EXPECT_TRUE(r4s.voi_skipped);
+        EXPECT_EQ(r4s.base.best_idx, r0.base.best_idx);
+        EXPECT_EQ(r4s.base.best_mahcu_action, r0.base.best_mahcu_action);
+        for (int i = 0; i < r0.base.num_actions; ++i) {
+            EXPECT_NEAR(r4s.base.sigma_star[i], r0.base.sigma_star[i], 1.0e-6F);
+        }
+    }
+}
+
 }  // namespace

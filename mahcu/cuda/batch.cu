@@ -77,7 +77,8 @@ void launch_compute_analytical_dealin_table(
     int num_worlds,
     const RuleConfig& rules,
     DealInTable34* d_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const OorasuDealInSpec* oorasu_opt
 );
 }  // namespace mahcu::cuda_detail
 
@@ -2702,7 +2703,8 @@ void CudaBatch::compute_analytical_dealin_table_async(
     int hero_seat,
     int num_worlds,
     DealInTable34* d_out,
-    void* cuda_stream
+    void* cuda_stream,
+    const OorasuDealInSpec* oorasu_opt
 ) {
     Impl& impl = *impl_;
     if (!impl.fast_eligible() || !impl.fast_valid) {
@@ -2722,7 +2724,8 @@ void CudaBatch::compute_analytical_dealin_table_async(
         num_worlds,
         impl.config.rules,
         d_out,
-        s
+        s,
+        oorasu_opt
     );
     check(cudaGetLastError(), "compute_analytical_dealin_table_kernel");
 }

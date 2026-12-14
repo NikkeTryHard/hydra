@@ -894,6 +894,22 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
     emit_block(s.dir_1v3);
     f << ",\n  \"dir_3v1_opp\": ";
     emit_block(s.dir_3v1_opp);
+    auto emit_dbl_vec = [&](const char* key, const std::vector<double>& vec) {
+        f << ",\n  \"" << key << "\": [";
+        for (Sz i = 0U; i < vec.size(); ++i) {
+            if (i > 0U) {
+                f << ",";
+            }
+            f << vec[i];
+        }
+        f << "]";
+    };
+    if (!s.quad_pl120_net.empty()) {
+        emit_dbl_vec("quad_pl120_net", s.quad_pl120_net);
+    }
+    if (!s.quad_raw_pl120_net.empty()) {
+        emit_dbl_vec("quad_raw_pl120_net", s.quad_raw_pl120_net);
+    }
     f << "\n}\n";
 }
 
@@ -1423,21 +1439,51 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
 
     V72EvalSummary sum{};
     sum.bidirectional = cfg.bidirectional;
+    auto rates_to_pl120 = [](const std::array<double, 4>& p) -> double {
+        return 90.0 * p[0] + 50.0 * p[1] - 10.0 * p[2] - 130.0 * p[3];
+    };
     if (cfg.bidirectional) {
+        std::vector<std::array<double, 4>> adj_net_rates;
+        std::vector<std::array<double, 4>> raw_net_rates;
         const EvalMetricsBlock net = combine_bidirectional_quads(
             quads_1v3,
             quads_3v1_opp,
             static_cast<double>(cfg.uma_lambda),
             cfg.use_aivat,
             &sum.dir_1v3,
-            &sum.dir_3v1_opp
+            &sum.dir_3v1_opp,
+            &adj_net_rates,
+            &raw_net_rates
         );
         copy_block_to_summary(net, sum);
+        sum.quad_pl120_net.reserve(adj_net_rates.size());
+        for (const auto& p : adj_net_rates) {
+            sum.quad_pl120_net.push_back(rates_to_pl120(p));
+        }
+        sum.quad_raw_pl120_net.reserve(raw_net_rates.size());
+        for (const auto& p : raw_net_rates) {
+            sum.quad_raw_pl120_net.push_back(rates_to_pl120(p));
+        }
     } else {
-        const EvalMetricsBlock s1 =
-            summarize_eval_quads(quads_1v3, static_cast<double>(cfg.uma_lambda), cfg.use_aivat);
+        std::vector<std::array<double, 4>> adj_1v3_rates;
+        const EvalMetricsBlock s1 = summarize_eval_quads(
+            quads_1v3,
+            static_cast<double>(cfg.uma_lambda),
+            cfg.use_aivat,
+            &adj_1v3_rates
+        );
         sum.dir_1v3 = s1;
         copy_block_to_summary(s1, sum);
+        sum.quad_pl120_net.reserve(adj_1v3_rates.size());
+        for (const auto& p : adj_1v3_rates) {
+            sum.quad_pl120_net.push_back(rates_to_pl120(p));
+        }
+        sum.quad_raw_pl120_net.reserve(quads_1v3.size());
+        for (const auto& q : quads_1v3) {
+            sum.quad_raw_pl120_net.push_back(
+                90.0 * q.p[0] + 50.0 * q.p[1] - 10.0 * q.p[2] - 130.0 * q.p[3]
+            );
+        }
     }
     sum.wall_sec = sec;
     sum.games_per_sec = (sec > 1.0e-9) ? (static_cast<double>(sum.games_completed) / sec) : 0.0;

@@ -118,10 +118,12 @@ __device__ __forceinline__ int s_pow5(int e) noexcept {
     return r;
 }
 
-__device__ __forceinline__ int s_opp_shanten(
+__device__ __forceinline__ int s_opp_shanten_swapped(
     const mahcu::Tables& tables,
     const std::uint8_t hand[34],
-    int meld_count
+    int meld_count,
+    int out_f,
+    int in_f
 ) noexcept {
     int c0 = 0;
     int c1 = 0;
@@ -132,7 +134,7 @@ __device__ __forceinline__ int s_opp_shanten(
     int opairs = 0;
     int okinds = 0;
     for (int f = 0; f < 34; ++f) {
-        const int c = static_cast<int>(hand[f]);
+        const int c = static_cast<int>(hand[f]) + ((f == in_f) ? 1 : 0) - ((f == out_f) ? 1 : 0);
         if (f < 9) {
             c0 += c * s_pow5(f);
         } else if (f < 18) {
@@ -162,6 +164,77 @@ __device__ __forceinline__ int s_opp_shanten(
     const int dor = (meld_count == 0) ? (14 - okinds - (opairs > 0 ? 1 : 0) - 1) : 14;
     const int b1 = (dn < dp) ? dn : dp;
     return (dor < b1) ? dor : b1;
+}
+
+__device__ __forceinline__ int s_opp_shanten(
+    const mahcu::Tables& tables,
+    const std::uint8_t hand[34],
+    int meld_count
+) noexcept {
+    return s_opp_shanten_swapped(tables, hand, meld_count, -1, -1);
+}
+
+__device__ __forceinline__ bool s_is_legal_tenpai_swapped(
+    const mahcu::Tables& tables,
+    const std::uint8_t hand[34],
+    int meld_count,
+    int out_f,
+    int in_f
+) noexcept {
+    U32 hm = 0U;
+    U32 hp = 0U;
+    U32 hs = 0U;
+    U32 hz = 0U;
+    U32 sm = 0U;
+    U32 sp = 0U;
+    U32 ss = 0U;
+    int tot = 0;
+    int term_tot = 0;
+    int term_present = 0;
+    int term_pairs = 0;
+    for (int f = 0; f < 34; ++f) {
+        const int ci = static_cast<int>(hand[f]) + ((f == in_f) ? 1 : 0) - ((f == out_f) ? 1 : 0);
+        const U32 cu = static_cast<U32>(ci);
+        tot += ci;
+        if (f < 9) {
+            hm |= cu << static_cast<U32>(f * 3);
+            sm += cu;
+        } else if (f < 18) {
+            hp |= cu << static_cast<U32>((f - 9) * 3);
+            sp += cu;
+        } else if (f < 27) {
+            hs |= cu << static_cast<U32>((f - 18) * 3);
+            ss += cu;
+        } else {
+            hz |= cu << static_cast<U32>((f - 27) * 3);
+        }
+        if (f == 0 || f == 8 || f == 9 || f == 17 || f == 18 || f == 26 || f >= 27) {
+            term_tot += ci;
+            if (ci > 0) {
+                ++term_present;
+                if (ci == 2) {
+                    ++term_pairs;
+                }
+            }
+        }
+    }
+    if (tables.hand_bits != nullptr && tables.suit_flags != nullptr) {
+        const U64 cw = mahcu::swar::fast_can_win_mask(
+            tables,
+            hm | (sm << 27U),
+            hp | (sp << 27U),
+            hs | (ss << 27U),
+            hz
+        );
+        if (cw != 0ULL) {
+            return true;
+        }
+    }
+    if (meld_count == 0 && tot == 13 && term_tot == 13 &&
+        (term_present == 13 || (term_present == 12 && term_pairs == 1))) {
+        return true;
+    }
+    return false;
 }
 
 // Kernel 1 (Rung-1): Conservation-exact world sampler from Actor's B1_CD1 [4, 37] marginals.
@@ -334,6 +407,389 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
         wout[1 * 37 + f] = static_cast<std::uint8_t>(c1);
         wout[2 * 37 + f] = static_cast<std::uint8_t>(c2);
         wout[3 * 37 + f] = static_cast<std::uint8_t>(c3);
+    }
+}
+
+// Kernel 1b: Exact tile-conservation-preserving declared-riichi tenpai legality repair
+// (1 warp/world, 4 warps/CTA, STACK: 0). Exits in < 1 ns when no opponent has declared riichi
+// and leaves already-tenpai sampled hands untouched.
+struct RiichiRepairArgs {
+    mahcu::Tables tables{};
+    const Bf16* tok_pub_96 = nullptr;  // [39, 96]
+    const std::uint8_t* forbid_4x37_opt = nullptr;  // optional [4, 37]
+    std::uint8_t* worlds_4x37 = nullptr;  // [K, 4, 37] in-place
+    int num_worlds = 0;
+    U64 rng_seed = 0ULL;
+};
+
+struct alignas(16) RiichiRepairSmem {
+    std::uint8_t w4[4][37];
+    std::uint8_t hand34[34];
+    std::uint8_t donor34[34];
+    std::uint8_t forbid34[34];
+};
+
+__device__ __forceinline__ int s_red_slot_for_face(int f) noexcept {
+    return (f == 4) ? 34 : ((f == 13) ? 35 : ((f == 22) ? 36 : -1));
+}
+
+__global__ void __launch_bounds__(128, 4) v72_search_enforce_riichi_tenpai_kernel(
+    RiichiRepairArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int kw = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (kw >= a.num_worlds || a.tok_pub_96 == nullptr || a.worlds_4x37 == nullptr ||
+        a.tables.shanten == nullptr || a.tables.hand_bits == nullptr ||
+        a.tables.suit_flags == nullptr) {
+        return;
+    }
+
+    int riichi_mask = 0;
+    if (__bfloat162float(a.tok_pub_96[35 * kTokPubW + 94]) > 0.5F) {
+        riichi_mask |= 1;
+    }
+    if (__bfloat162float(a.tok_pub_96[36 * kTokPubW + 94]) > 0.5F) {
+        riichi_mask |= 2;
+    }
+    if (__bfloat162float(a.tok_pub_96[37 * kTokPubW + 94]) > 0.5F) {
+        riichi_mask |= 4;
+    }
+    if (riichi_mask == 0) {
+        return;
+    }
+
+    __shared__ RiichiRepairSmem s_all[4];
+    RiichiRepairSmem& ws = s_all[warp];
+
+    std::uint8_t* g_w4 = a.worlds_4x37 + static_cast<Sz>(kw) * 148U;
+    for (int idx = lane; idx < 148; idx += 32) {
+        ws.w4[idx / 37][idx % 37] = g_w4[idx];
+    }
+    __syncwarp();
+
+    const U64 perm_h = search_sm64(a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL));
+    const int p_id = static_cast<int>(perm_h % 6ULL);
+    int ord0 = 0;
+    int ord1 = 1;
+    int ord2 = 2;
+    if (p_id == 1) {
+        ord0 = 0;
+        ord1 = 2;
+        ord2 = 1;
+    } else if (p_id == 2) {
+        ord0 = 1;
+        ord1 = 0;
+        ord2 = 2;
+    } else if (p_id == 3) {
+        ord0 = 1;
+        ord1 = 2;
+        ord2 = 0;
+    } else if (p_id == 4) {
+        ord0 = 2;
+        ord1 = 0;
+        ord2 = 1;
+    } else if (p_id == 5) {
+        ord0 = 2;
+        ord1 = 1;
+        ord2 = 0;
+    }
+
+    bool any_modified = false;
+    for (int zi = 0; zi < 3; ++zi) {
+        const int z = (zi == 0) ? ord0 : ((zi == 1) ? ord1 : ord2);
+        if (((riichi_mask >> z) & 1) == 0) {
+            continue;
+        }
+        __syncwarp();
+        for (int f = lane; f < 34; f += 32) {
+            const int rf = s_red_slot_for_face(f);
+            std::uint8_t c = ws.w4[z][f];
+            if (rf >= 0) {
+                c = static_cast<std::uint8_t>(c + ws.w4[z][rf]);
+            }
+            ws.hand34[f] = c;
+        }
+        __syncwarp();
+
+        int mc = 0;
+        int cur_sh = 99;
+        int already_ok = 1;
+        if (lane == 0) {
+            int tot = 0;
+            for (int f = 0; f < 34; ++f) {
+                tot += static_cast<int>(ws.hand34[f]);
+            }
+            mc = (13 - tot + 1) / 3;
+            mc = (mc < 0) ? 0 : ((mc > 4) ? 4 : mc);
+            if (tot > 0 && (tot % 3) == 1) {
+                already_ok = s_is_legal_tenpai_swapped(a.tables, ws.hand34, mc, -1, -1) ? 1 : 0;
+                if (already_ok == 0) {
+                    cur_sh = s_opp_shanten(a.tables, ws.hand34, mc);
+                    if (cur_sh <= 0) {
+                        cur_sh = 1;
+                    }
+                }
+            }
+        }
+        mc = __shfl_sync(0xFFFFFFFFU, mc, 0);
+        cur_sh = __shfl_sync(0xFFFFFFFFU, cur_sh, 0);
+        already_ok = __shfl_sync(0xFFFFFFFFU, already_ok, 0);
+        if (already_ok != 0) {
+            continue;
+        }
+
+        // Repair opponent z strictly via tile-conserving swaps:
+        //   d_pass 0: wall bag (zone 3) only (leaves non-riichi sampled hands untouched).
+        //   d_pass 1: joint pool of wall bag + all non-riichi opponents (breaks wall depletion
+        //             or split-donor plateaus without ever breaking another riichi opponent!).
+        int prev_out = -1;
+        int prev_in = -1;
+        int done_now = 0;
+        for (int d_pass = 0; d_pass < 2 && done_now == 0; ++d_pass) {
+            int donor_mask = (1 << 3);
+            if (d_pass == 1) {
+                for (int d = 0; d < 3; ++d) {
+                    if (d != z && ((riichi_mask >> d) & 1) == 0) {
+                        donor_mask |= (1 << d);
+                    }
+                }
+            }
+            for (int f = lane; f < 34; f += 32) {
+                const int rf = s_red_slot_for_face(f);
+                int sum_c = 0;
+                bool any_unfb = false;
+                for (int d = 0; d < 4; ++d) {
+                    if (((donor_mask >> d) & 1) == 0) {
+                        continue;
+                    }
+                    const std::uint8_t c_reg = ws.w4[d][f];
+                    const std::uint8_t c_red = (rf >= 0) ? ws.w4[d][rf] : 0U;
+                    sum_c += static_cast<int>(c_reg) + static_cast<int>(c_red);
+                    if (a.forbid_4x37_opt == nullptr) {
+                        if ((c_reg + c_red) > 0U) {
+                            any_unfb = true;
+                        }
+                    } else {
+                        if (c_reg > 0U && a.forbid_4x37_opt[z * 37 + f] == 0U) {
+                            any_unfb = true;
+                        }
+                        if (rf >= 0 && c_red > 0U && a.forbid_4x37_opt[z * 37 + rf] == 0U) {
+                            any_unfb = true;
+                        }
+                    }
+                }
+                ws.donor34[f] = static_cast<std::uint8_t>(sum_c);
+                ws.forbid34[f] = (sum_c > 0 && !any_unfb) ? 1U : 0U;
+            }
+            __syncwarp();
+
+            const int max_steps = (d_pass == 0) ? 16 : 24;
+            const int stall_lim = (d_pass == 0) ? 3 : 10;
+            int stall = 0;
+            for (int step = 0; step < max_steps; ++step) {
+                int best_sh = 99;
+                int best_rank = 9999;
+                int best_out = -1;
+                int best_in = -1;
+                int used_fb = 0;
+
+                for (int allow_fb = 0; allow_fb < 2; ++allow_fb) {
+                    if (allow_fb == 1) {
+                        if (a.forbid_4x37_opt == nullptr) {
+                            break;
+                        }
+                        // Only relax forbid when no strictly-improving non-forbidden swap exists
+                        // on the joint pass (or if no non-forbidden swap exists at all).
+                        if (best_out >= 0 && (d_pass == 0 || best_sh < cur_sh)) {
+                            break;
+                        }
+                    }
+                    int l_rank = 9999;
+                    int l_sh = 99;
+                    U64 l_key = ~0ULL;
+                    int l_out = -1;
+                    int l_in = -1;
+
+                    for (int out_f = 0; out_f < 34; ++out_f) {
+                        if (ws.hand34[out_f] == 0U) {
+                            continue;
+                        }
+                        for (int pass_l = 0; pass_l < 2; ++pass_l) {
+                            const int in_f = lane + pass_l * 32;
+                            if (in_f >= 34 || in_f == out_f) {
+                                continue;
+                            }
+                            if (ws.donor34[in_f] == 0U || ws.hand34[in_f] >= 4U) {
+                                continue;
+                            }
+                            if (allow_fb == 0 && ws.forbid34[in_f] != 0U) {
+                                continue;
+                            }
+                            int sh_c = s_opp_shanten_swapped(a.tables, ws.hand34, mc, out_f, in_f);
+                            if (sh_c == 0 &&
+                                !s_is_legal_tenpai_swapped(a.tables, ws.hand34, mc, out_f, in_f)) {
+                                sh_c = 1;
+                            }
+                            int pen = 0;
+                            if (sh_c >= cur_sh) {
+                                if (out_f == prev_in && in_f == prev_out) {
+                                    pen += 4;
+                                }
+                                if (ws.donor34[in_f] < 2U) {
+                                    pen += 2;
+                                }
+                            }
+                            const int r_c = sh_c * 8 + pen;
+                            const U64 k_mix = search_sm64(
+                                a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL) ^
+                                (static_cast<U64>(z) << 56U) ^ (static_cast<U64>(d_pass) << 52U) ^
+                                (static_cast<U64>(step) << 40U) ^ (static_cast<U64>(out_f) << 8U) ^
+                                static_cast<U64>(in_f)
+                            );
+                            if (r_c < l_rank || (r_c == l_rank && k_mix < l_key)) {
+                                l_rank = r_c;
+                                l_sh = sh_c;
+                                l_key = k_mix;
+                                l_out = out_f;
+                                l_in = in_f;
+                            }
+                        }
+                    }
+
+                    // Warp-parallel exact min reduction over (l_rank, l_key)
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        const int o_rank = __shfl_xor_sync(0xFFFFFFFFU, l_rank, off);
+                        const int o_sh = __shfl_xor_sync(0xFFFFFFFFU, l_sh, off);
+                        const U64 o_key = __shfl_xor_sync(0xFFFFFFFFU, l_key, off);
+                        const int o_out = __shfl_xor_sync(0xFFFFFFFFU, l_out, off);
+                        const int o_in = __shfl_xor_sync(0xFFFFFFFFU, l_in, off);
+                        if (o_rank < l_rank || (o_rank == l_rank && o_key < l_key)) {
+                            l_rank = o_rank;
+                            l_sh = o_sh;
+                            l_key = o_key;
+                            l_out = o_out;
+                            l_in = o_in;
+                        }
+                    }
+                    if (l_out >= 0 && (best_out < 0 || l_rank < best_rank)) {
+                        best_rank = l_rank;
+                        best_sh = l_sh;
+                        best_out = l_out;
+                        best_in = l_in;
+                        used_fb = allow_fb;
+                    }
+                }
+
+                if (best_out < 0 || best_in < 0) {
+                    break;
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    const int rf_out = s_red_slot_for_face(best_out);
+                    int out_t37 = best_out;
+                    if (ws.w4[z][best_out] == 0U && rf_out >= 0 && ws.w4[z][rf_out] > 0U) {
+                        out_t37 = rf_out;
+                    }
+                    const int rf_in = s_red_slot_for_face(best_in);
+                    int pick_d = -1;
+                    int in_t37 = best_in;
+                    // Prefer wall bag (3) first, then non-riichi opponents in permuted order.
+                    for (int pi = 0; pi < 4; ++pi) {
+                        const int d =
+                            (pi == 0) ? 3 : ((pi == 1) ? ord0 : ((pi == 2) ? ord1 : ord2));
+                        if (((donor_mask >> d) & 1) == 0) {
+                            continue;
+                        }
+                        const bool reg_a = (ws.w4[d][best_in] > 0U);
+                        const bool red_a = (rf_in >= 0 && ws.w4[d][rf_in] > 0U);
+                        if (!reg_a && !red_a) {
+                            continue;
+                        }
+                        const bool reg_ok = reg_a &&
+                            (used_fb != 0 || a.forbid_4x37_opt == nullptr ||
+                             a.forbid_4x37_opt[z * 37 + best_in] == 0U);
+                        const bool red_ok = red_a &&
+                            (used_fb != 0 || a.forbid_4x37_opt == nullptr ||
+                             a.forbid_4x37_opt[z * 37 + rf_in] == 0U);
+                        if (reg_ok) {
+                            pick_d = d;
+                            in_t37 = best_in;
+                            break;
+                        }
+                        if (red_ok) {
+                            pick_d = d;
+                            in_t37 = rf_in;
+                            break;
+                        }
+                    }
+                    if (pick_d >= 0) {
+                        ws.w4[z][out_t37] = static_cast<std::uint8_t>(ws.w4[z][out_t37] - 1U);
+                        ws.w4[pick_d][out_t37] =
+                            static_cast<std::uint8_t>(ws.w4[pick_d][out_t37] + 1U);
+                        ws.w4[pick_d][in_t37] =
+                            static_cast<std::uint8_t>(ws.w4[pick_d][in_t37] - 1U);
+                        ws.w4[z][in_t37] = static_cast<std::uint8_t>(ws.w4[z][in_t37] + 1U);
+
+                        ws.hand34[best_out] = static_cast<std::uint8_t>(ws.hand34[best_out] - 1U);
+                        ws.hand34[best_in] = static_cast<std::uint8_t>(ws.hand34[best_in] + 1U);
+                        ws.donor34[best_in] = static_cast<std::uint8_t>(ws.donor34[best_in] - 1U);
+                        ws.donor34[best_out] = static_cast<std::uint8_t>(ws.donor34[best_out] + 1U);
+
+                        auto refresh_fb = [&](int ff) {
+                            const int rff = s_red_slot_for_face(ff);
+                            int sc = 0;
+                            bool any_u = false;
+                            for (int dd = 0; dd < 4; ++dd) {
+                                if (((donor_mask >> dd) & 1) == 0) {
+                                    continue;
+                                }
+                                const std::uint8_t cr = ws.w4[dd][ff];
+                                const std::uint8_t cd = (rff >= 0) ? ws.w4[dd][rff] : 0U;
+                                sc += static_cast<int>(cr) + static_cast<int>(cd);
+                                if (a.forbid_4x37_opt == nullptr) {
+                                    if ((cr + cd) > 0U) {
+                                        any_u = true;
+                                    }
+                                } else {
+                                    if (cr > 0U && a.forbid_4x37_opt[z * 37 + ff] == 0U) {
+                                        any_u = true;
+                                    }
+                                    if (rff >= 0 && cd > 0U &&
+                                        a.forbid_4x37_opt[z * 37 + rff] == 0U) {
+                                        any_u = true;
+                                    }
+                                }
+                            }
+                            ws.forbid34[ff] = (sc > 0 && !any_u) ? 1U : 0U;
+                        };
+                        refresh_fb(best_out);
+                        refresh_fb(best_in);
+                    }
+                }
+                any_modified = true;
+                prev_out = best_out;
+                prev_in = best_in;
+                if (best_sh < cur_sh) {
+                    cur_sh = best_sh;
+                    stall = 0;
+                } else {
+                    ++stall;
+                }
+                done_now = (best_sh == 0) ? 1 : 0;
+                __syncwarp();
+                if (done_now != 0 || stall >= stall_lim) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (any_modified) {
+        for (int idx = lane; idx < 148; idx += 32) {
+            g_w4[idx] = ws.w4[idx / 37][idx % 37];
+        }
     }
 }
 
@@ -562,10 +1018,15 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
             ? s_opp_shanten(a.tables, ws.opp_hand[z], static_cast<int>(ws.opp_mc[z]))
             : 3;
         int wait_live = 0;
+        int opp_dora = 0;
         int ura_cnt = 0;
         bool river_furiten = false;
         const U64 wm = ws.cw[z];
         for (int f = 0; f < 34; ++f) {
+            const int dm = static_cast<int>(
+                fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 7]) * 4.0F + 0.5F)
+            );
+            opp_dora += static_cast<int>(ws.opp_hand[z][f]) * dm;
             ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
             if (((wm >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                 wait_live += static_cast<int>(ws.wall_bag[f]);
@@ -580,7 +1041,7 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         r[98] = f2bf_u16(wm != 0ULL ? 1.0F : 0.0F);
         r[99] = f2bf_u16(river_furiten ? 1.0F : 0.0F);
         r[100] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
-        r[101] = f2bf_u16(clamp01(static_cast<float>(red_cnt) * 0.125F));
+        r[101] = f2bf_u16(clamp01(static_cast<float>(opp_dora) * 0.125F));
         r[102] = f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
         r[103] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
     }
@@ -1010,6 +1471,21 @@ V72SearchResult V72SearchEngine::search_decision(
              cfg.rng_seed}
         );
     }
+
+    // 2b. Enforce exact tile-conserved declared-riichi tenpai legality across all K worlds
+    //     (zero overhead when no opponent declared riichi; leaves already-tenpai hands untouched!).
+    v72_search_enforce_riichi_tenpai_kernel<<<
+        static_cast<unsigned int>((K + 3) / 4),
+        128U,
+        0U,
+        stream>>>(
+        {d_tables_,
+         state.tok_v72_pub_bf16,
+         state.forbid_4x37_opt,
+         d_worlds_4x37_,
+         K,
+         cfg.rng_seed ^ 0xA24BAED4963EE407ULL}
+    );
 
     // 3. Inject all K worlds into [K, 39, 104] (exact SWAR can_win_mask, opp_shanten, ura, furiten!)
     v72_search_inject_worlds_kernel<<<static_cast<unsigned int>((K + 3) / 4), 128U, 0U, stream>>>(

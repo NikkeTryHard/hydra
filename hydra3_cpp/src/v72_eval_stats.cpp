@@ -492,7 +492,9 @@ EvalMetricsBlock combine_bidirectional_quads(
     double uma_lambda,
     bool use_aivat,
     EvalMetricsBlock* out_1v3,
-    EvalMetricsBlock* out_3v1_opp
+    EvalMetricsBlock* out_3v1_opp,
+    std::vector<std::array<double, 4>>* adjusted_net_rates_out,
+    std::vector<std::array<double, 4>>* raw_net_rates_out
 ) {
     std::vector<std::array<double, 4>> adj_1v3;
     std::vector<std::array<double, 4>> adj_3v1;
@@ -525,6 +527,12 @@ EvalMetricsBlock combine_bidirectional_quads(
     compute_metrics_from_rates(raw_sym, mean_score, uma_lambda, raw_net);
     EvalMetricsBlock net{};
     compute_metrics_from_rates(adj_sym, mean_score, uma_lambda, net);
+    if (adjusted_net_rates_out != nullptr) {
+        *adjusted_net_rates_out = std::move(adj_sym);
+    }
+    if (raw_net_rates_out != nullptr) {
+        *raw_net_rates_out = std::move(raw_sym);
+    }
     // Total physical games played across both 1v3 and 3v1 directions
     net.quads_completed = s1.quads_completed + s3.quads_completed;
     net.games_completed = s1.games_completed + s3.games_completed;

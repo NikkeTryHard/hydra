@@ -129,6 +129,11 @@ struct V72EvalSummary {
     double search_ms_max = 0.0;
     double search_confirm_eb_mean = 0.0;
     double search_sparta_z_mean = 0.0;
+
+    // Per-duplicate-deal-group PL120 (90*p1 + 50*p2 - 10*p3 - 130*p4) for exact paired
+    // difference SE & 95% CI across matching-seed comparisons (e.g. Rung-0 vs Rung-4 or A vs B).
+    std::vector<double> quad_pl120_net;
+    std::vector<double> quad_raw_pl120_net;
 };
 
 V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg);

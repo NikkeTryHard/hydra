@@ -84,7 +84,9 @@ EvalMetricsBlock combine_bidirectional_quads(
     double uma_lambda,
     bool use_aivat,
     EvalMetricsBlock* out_1v3 = nullptr,
-    EvalMetricsBlock* out_3v1_opp = nullptr
+    EvalMetricsBlock* out_3v1_opp = nullptr,
+    std::vector<std::array<double, 4>>* adjusted_net_rates_out = nullptr,
+    std::vector<std::array<double, 4>>* raw_net_rates_out = nullptr
 );
 
 }  // namespace hydra3::v72

@@ -6,6 +6,16 @@
 
 namespace mahcu {
 
+// Optional South-4 / West Oorasu per-world terminal utility aggregation specification.
+// When enabled, `compute_analytical_dealin_table` evaluates exact single/double/triple Ron
+// score transfers, game-end conditions (Tobi / Agariyame / >=30k / West-4), and rank payoffs
+// INSIDE every sampled world k before averaging (eliminating Jensen's inequality error from
+// averaging Ron points prior to computing rank utility).
+struct OorasuDealInSpec {
+    bool enabled = false;
+    float payoff[kPlayers] = {1.0F, 0.5F, 0.0F, -1.5F};
+};
+
 // Exact Rao-Blackwellized 34-face immediate deal-in / Ron expectation table
 // aggregated across K sampled belief worlds on GPU (< 0.1 ms, STACK: 0).
 struct DealInTable34 {
@@ -20,6 +30,20 @@ struct DealInTable34 {
     // Exact empirical joint distribution over the 8 (opp0, opp1, opp2) tenpai bitmasks
     // INCLUDING furiten opponents (for exact Ryukyoku noten payments and dealer renchan).
     std::uint32_t joint_tenpai_mask_worlds[8] = {};
+    // Exact conditional Haitei joint tenpai histogram given NO opponent Rons face t:
+    // cond_no_ron_tenpai_mask_worlds[t][mask] = worlds where nobody Rons t AND tenpai bitmask==mask.
+    std::uint32_t cond_no_ron_tenpai_mask_worlds[kTileTypes][8] = {};
+    // Exact per-world Oorasu Ron terminal & continuation utility sums (populated when
+    // OorasuDealInSpec::enabled == true, including simultaneous double/triple Ron & head-bump).
+    std::uint32_t oorasu_per_world_valid = 0U;
+    float oorasu_ron_term_util_sum[kTileTypes] = {};
+    float oorasu_ron_cont_util_sum[kTileTypes] = {};
+    std::uint32_t oorasu_ron_term_worlds[kTileTypes] = {};
+    std::uint32_t oorasu_ron_cont_worlds[kTileTypes] = {};
+    float oorasu_ron_term_util_sum_red5[3] = {};
+    float oorasu_ron_cont_util_sum_red5[3] = {};
+    std::uint32_t oorasu_ron_term_worlds_red5[3] = {};
+    std::uint32_t oorasu_ron_cont_worlds_red5[3] = {};
 };
 
 // Device pointer views for injecting K sampled hidden worlds into lanes [0..num_worlds-1]

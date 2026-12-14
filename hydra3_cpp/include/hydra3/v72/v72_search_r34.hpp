@@ -143,6 +143,19 @@ double v72_stratified_residual_mean(
     int n_sampled
 ) noexcept;
 
+// Matching superpopulation + finite-stratum subsampling standard error for the two-phase
+// stratified paired-residual difference estimator:
+//   Var(Delta_hat) = sum_h (N_h / N)^2 * [ s^2_{g,h} / N_h + (1 - n_h / N_h) * s^2_{g-c,h} / n_h ]
+double v72_stratified_paired_se(
+    const double* c_diff_all,
+    int n_total,
+    const int* stratum_of,
+    int num_strata,
+    const int* sampled_idx,
+    const double* sampled_g_diff,
+    int n_sampled
+) noexcept;
+
 // Extract public-only V72OorasuState + exact unseen row_sums[4] & col_sums[37] from a MahCu State
 // (reads ZERO hidden opponent hands or unseen deck tiles!).
 void v72_extract_public_search_state(

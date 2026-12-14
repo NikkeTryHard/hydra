@@ -273,7 +273,8 @@ public:
         int hero_seat,
         int num_worlds,
         DealInTable34* d_out,
-        void* cuda_stream = nullptr
+        void* cuda_stream = nullptr,
+        const OorasuDealInSpec* oorasu_opt = nullptr
     );
     void extract_lane_rollout_meta_async(
         LaneRolloutMeta* d_out,
