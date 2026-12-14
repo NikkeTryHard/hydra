@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/arch/sm120_opt.hpp"
 #include "hydra3/v72/v72_attnres_qk.hpp"
 #include "hydra3/v72/v72_model.hpp"
@@ -100,6 +101,27 @@ inline void lt_gemm_bf16(
 ) {
     if (sm120::v72_use_sm120_opt()) {
         sm120::lt_gemm_bf16_sm120(
+            ws,
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            a,
+            lda,
+            b,
+            ldb,
+            c,
+            c,
+            ldc,
+            type_c,
+            beta,
+            stream
+        );
+        return;
+    }
+    if (gh200::v72_use_gh200_opt()) {
+        gh200::lt_gemm_bf16_gh200(
             ws,
             op_a,
             op_b,
@@ -304,6 +326,37 @@ inline void gemm_fwd_bf16_add_res_sm120(
     __nv_bfloat16* y_out
 ) {
     sm120::lt_gemm_bf16_sm120(
+        ws,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        w,
+        k,
+        x,
+        k,
+        res_in,
+        y_out,
+        n,
+        CUDA_R_16BF,
+        1.0F,
+        ws.active_stream
+    );
+}
+
+// Row-major Y[M, N] = X[M, K] @ W[N, K]^T + Res[M, N] (sm_90a GH200 cuBLASLt fused residual).
+inline void gemm_fwd_bf16_add_res_gh200(
+    const V72ModelWorkspace& ws,
+    int m,
+    int n,
+    int k,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    const __nv_bfloat16* res_in,
+    __nv_bfloat16* y_out
+) {
+    gh200::lt_gemm_bf16_gh200(
         ws,
         CUBLAS_OP_T,
         CUBLAS_OP_N,

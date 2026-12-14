@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "v72_test_tmp.hpp"
 
@@ -1005,6 +1006,135 @@ TEST(V72Model, EventStrideParityAndInitPrivQFromActor) {
     for (float z : q_act_rk4) {
         EXPECT_NEAR(z, 0.0F, 1.0e-6F);
     }
+}
+
+TEST(V72Model, Gh200IsolatedKernelParityWithCommon) {
+    EXPECT_EQ(gh200::v72_gh200_cublas_ws_bytes(), std::size_t{64U} << 20U);
+    EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(512, 1024), 512);
+    EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(1024, 1024), 1024);
+    EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(1024, 2048), 512);
+
+    // 1. BlockAttnRes + RMSNorm Fwd & Bwd + Persistent RMSNorm Bwd parity vs common/
+    constexpr int kR = 39 * 8;
+    constexpr int kW = 384;
+    constexpr int kNs = 3;
+    std::mt19937 rng(72090U);
+    std::uniform_real_distribution<float> dist(-0.7F, 0.7F);
+    auto mk_bf16 = [&](Sz n) {
+        std::vector<Bf16> v(n);
+        for (Sz i = 0U; i < n; ++i) {
+            v[i] = __float2bfloat16(dist(rng));
+        }
+        return v;
+    };
+
+    DevArr<Bf16> d_s0(kR * kW), d_s1(kR * kW), d_s2(kR * kW);
+    DevArr<Bf16> d_q(kW), d_g(kW), d_dy(kR * kW);
+    d_s0.upload(mk_bf16(kR * kW));
+    d_s1.upload(mk_bf16(kR * kW));
+    d_s2.upload(mk_bf16(kR * kW));
+    d_q.upload(mk_bf16(kW));
+    d_g.upload(mk_bf16(kW));
+    d_dy.upload(mk_bf16(kR * kW));
+
+    DevArr<Bf16> ref_ar(kR * kW), ref_ln(kR * kW), gh_ar(kR * kW), gh_ln(kR * kW);
+    DevArr<float> ref_a(kR * kNs), ref_r(kR * kNs), ref_lr(kR);
+    DevArr<float> gh_a(kR * kNs), gh_r(kR * kNs), gh_lr(kR);
+
+    BlockAttnResV72FwdViews rfv{};
+    rfv.sources_bf16[0] = d_s0.get();
+    rfv.sources_bf16[1] = d_s1.get();
+    rfv.sources_bf16[2] = d_s2.get();
+    rfv.query_bf16 = d_q.get();
+    rfv.out_bf16 = ref_ar.get();
+    rfv.alpha_out = ref_a.get();
+    rfv.rstd_out = ref_r.get();
+    launch_v72_block_attnres_fwd({kR, kW, kNs, 1.0e-5F}, rfv, nullptr);
+    launch_v72_rmsnorm_fwd(
+        {kR, kW, 1.0e-5F},
+        {ref_ar.get(), d_g.get(), ref_ln.get(), ref_lr.get()},
+        nullptr
+    );
+
+    gh200::BlockAttnResRmsNormFwdGh200Views gfv{};
+    gfv.sources_bf16[0] = d_s0.get();
+    gfv.sources_bf16[1] = d_s1.get();
+    gfv.sources_bf16[2] = d_s2.get();
+    gfv.query_bf16 = d_q.get();
+    gfv.rms_gamma_bf16 = d_g.get();
+    gfv.ar_out_opt = gh_ar.get();
+    gfv.alpha_out = gh_a.get();
+    gfv.rstd_out = gh_r.get();
+    gfv.ln_out_bf16 = gh_ln.get();
+    gfv.ln_rstd_out = gh_lr.get();
+    ASSERT_TRUE(
+        gh200::try_launch_v72_block_attnres_rmsnorm_fwd_gh200({kR, kW, kNs, 1.0e-5F}, gfv, nullptr)
+    );
+
+    DevArr<Bf16> ref_dx(kR * kW), gh_dx(kR * kW);
+    DevArr<float> ref_dg(kW), gh_dg(kW);
+    launch_v72_rmsnorm_bwd(
+        {kR, kW, 1.0e-5F},
+        {d_dy.get(), ref_ar.get(), d_g.get(), ref_lr.get(), ref_dx.get(), ref_dg.get()},
+        nullptr
+    );
+    ASSERT_TRUE(
+        gh200::try_launch_v72_rmsnorm_bwd_gh200(
+            {kR, kW, 1.0e-5F},
+            {d_dy.get(), gh_ar.get(), d_g.get(), gh_lr.get(), gh_dx.get(), gh_dg.get()},
+            nullptr
+        )
+    );
+
+    // 2. PMA-4 Fwd & Bwd parity vs common/
+    constexpr int kB = 8;
+    constexpr int kS = 39;
+    DevArr<Bf16> d_seeds(4 * kW), ref_pma(kB * 4 * kW), gh_pma(kB * 4 * kW);
+    DevArr<float> ref_pw(kB * 4 * kS), gh_pw(kB * 4 * kS);
+    d_seeds.upload(mk_bf16(4 * kW));
+    launch_v72_pma4_pool_fwd(
+        {kB, kS, kW, 4},
+        {ref_ln.get(), d_seeds.get(), ref_pma.get(), ref_pw.get()},
+        nullptr
+    );
+    ASSERT_TRUE(
+        gh200::try_launch_v72_pma4_pool_fwd_gh200(
+            {kB, kS, kW, 4},
+            {ref_ln.get(), d_seeds.get(), gh_pma.get(), gh_pw.get()},
+            nullptr
+        )
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    auto h_ref_ln = ref_ln.download();
+    auto h_gh_ln = gh_ln.download();
+    float max_ln = 0.0F;
+    for (Sz i = 0U; i < h_ref_ln.size(); ++i) {
+        max_ln = std::max(
+            max_ln,
+            std::fabs(__bfloat162float(h_ref_ln[i]) - __bfloat162float(h_gh_ln[i]))
+        );
+    }
+    EXPECT_LT(max_ln, 2.0e-2F);
+
+    auto h_ref_dg = ref_dg.download();
+    auto h_gh_dg = gh_dg.download();
+    float max_dg = 0.0F;
+    for (Sz i = 0U; i < h_ref_dg.size(); ++i) {
+        max_dg = std::max(max_dg, std::fabs(h_ref_dg[i] - h_gh_dg[i]));
+    }
+    EXPECT_LT(max_dg, 5.0e-2F);
+
+    auto h_ref_pma = ref_pma.download();
+    auto h_gh_pma = gh_pma.download();
+    float max_pma = 0.0F;
+    for (Sz i = 0U; i < h_ref_pma.size(); ++i) {
+        max_pma = std::max(
+            max_pma,
+            std::fabs(__bfloat162float(h_ref_pma[i]) - __bfloat162float(h_gh_pma[i]))
+        );
+    }
+    EXPECT_LT(max_pma, 2.0e-2F);
 }
 
 }  // namespace

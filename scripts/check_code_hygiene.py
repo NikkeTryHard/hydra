@@ -95,15 +95,22 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         name="v72/common",
         prefixes=("hydra3_cpp/cuda/v72/common/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"v72/arch/|sm120_opt"),
-        code_pat=re.compile(r"\b(?:sm120|v72_use_sm120_opt)\b", re.ASCII),
+        inc_pat=re.compile(r"v72/arch/|sm120_opt|gh200_opt"),
+        code_pat=re.compile(r"\b(?:sm120|v72_use_sm120_opt|gh200|v72_use_gh200_opt)\b", re.ASCII),
     ),
     IsolationRule(
         name="v72/arch/sm120",
         prefixes=("hydra3_cpp/cuda/v72/arch/sm120/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"v71/arch/|h100|g4_opt"),
-        code_pat=re.compile(r"\b(?:HopperH100|is_h100|BlackwellG4)\b", re.ASCII),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/gh200|gh200_opt|h100|g4_opt"),
+        code_pat=re.compile(r"\b(?:HopperH100|is_h100|BlackwellG4|gh200|v72_use_gh200_opt)\b", re.ASCII),
+    ),
+    IsolationRule(
+        name="v72/arch/gh200",
+        prefixes=("hydra3_cpp/cuda/v72/arch/gh200/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/sm120|sm120_opt|g4_opt"),
+        code_pat=re.compile(r"\b(?:BlackwellG4|Rtx5070|sm120|v72_use_sm120_opt)\b", re.ASCII),
     ),
 )
 GLOBAL_RE, LAUNCH_RE = re.compile(r"__global__"), re.compile(r"launch_[A-Za-z0-9_]+")

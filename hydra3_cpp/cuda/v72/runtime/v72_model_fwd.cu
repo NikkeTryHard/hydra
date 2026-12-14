@@ -292,6 +292,7 @@ void v72_model_forward(
     cudaStream_t stream
 ) {
     const bool use_sm120 = sm120::v72_use_sm120_opt();
+    const bool use_gh200 = gh200::v72_use_gh200_opt();
     const bool save_bwd = train_mode && !ws.inference_only;
     const auto& cfg = params.cfg;
     const int B = in.batch;
@@ -338,6 +339,15 @@ void v72_model_forward(
                 eg_ws,
                 stream
             );
+        } else if (use_gh200) {
+            gh200::launch_v72_event_gru_fwd_gh200(
+                ws.cublas,
+                ecfg,
+                make_eg_weights(params),
+                efv,
+                eg_ws,
+                stream
+            );
         } else {
             launch_v72_event_gru_fwd(ws.cublas, ecfg, make_eg_weights(params), efv, eg_ws, stream);
         }
@@ -362,7 +372,8 @@ void v72_model_forward(
     // 2-4. Stem + Transformer Backbone + Final Norm.
     // On sm_120, process contiguous L2-resident batch chunks so ffn_gu/ffn_act/qgkv stay inside
     // RTX 5070's 48 MB L2 cache; on other architectures (GH200/H100), chunk_b == B (single pass).
-    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F) : B;
+    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F)
+                                  : (use_gh200 ? gh200::v72_gh200_backbone_chunk_batch(B, F) : B);
     const int eff_d = cfg.effective_depth();
     const int sub_fin = 2 * eff_d;
     for (int b0 = 0; b0 < B; b0 += chunk_b) {
@@ -449,6 +460,27 @@ void v72_model_forward(
                     fv,
                     stream
                 );
+            } else if (use_gh200 && cfg.enable_attn_res) {
+                int slots[kV72MaxAttnResSources]{};
+                const int ns = detail::attnres_source_slots(sub_a, eff_d, slots);
+                const Sz nsu = static_cast<Sz>(ns);
+                gh200::BlockAttnResRmsNormFwdGh200Views fv{};
+                for (int k = 0; k < ns; ++k) {
+                    fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
+                }
+                fv.query_bf16 = params.bf16.attnres_q[sub_a];
+                fv.loop_emb_opt = loop_emb_ptr;
+                fv.rms_gamma_bf16 = lp.gamma_pre_attn;
+                fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_a] + r0 * wu) : nullptr;
+                fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_a] + r0 * nsu) : nullptr;
+                fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_a] + r0 * nsu) : nullptr;
+                fv.ln_out_bf16 = ln_attn_c;
+                fv.ln_rstd_out = ln_attn_rstd_c;
+                fused_attn_ar = gh200::try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
+                    {rc, W, ns, cfg.rms_eps},
+                    fv,
+                    stream
+                );
             }
             if (!fused_attn_ar) {
                 Bf16* attn_in_mut = ws.res_hist[sub_a] + ar0 * wu;
@@ -497,6 +529,18 @@ void v72_model_forward(
 
             if (use_sm120) {
                 sm120::launch_v72_attn_g1_direct_graph_fwd_sm120(
+                    {bc, S, H, cfg.head_dim},
+                    {q_norm_c,
+                     k_norm_c,
+                     qgkv_c,
+                     (cfg.enable_graph_bias && lp.b_graph != nullptr) ? lp.b_graph : nullptr,
+                     attn_raw_c,
+                     attn_gated_c,
+                     attn_lse_c},
+                    stream
+                );
+            } else if (use_gh200) {
+                gh200::launch_v72_attn_g1_direct_graph_fwd_gh200(
                     {bc, S, H, cfg.head_dim},
                     {q_norm_c,
                      k_norm_c,
@@ -556,6 +600,17 @@ void v72_model_forward(
                     ws.res_hist[sub_a] + ar0 * wu,
                     ws.res_hist[sub_a + 1] + ar0 * wu
                 );
+            } else if (use_gh200) {
+                detail::gemm_fwd_bf16_add_res_gh200(
+                    ws,
+                    rc,
+                    W,
+                    W,
+                    attn_gated_c,
+                    lp.w_o,
+                    ws.res_hist[sub_a] + ar0 * wu,
+                    ws.res_hist[sub_a + 1] + ar0 * wu
+                );
             } else {
                 detail::gemm_fwd_bf16(ws, rc, W, W, attn_gated_c, lp.w_o, ws.d_tmp_w0);
                 launch_v72_bf16_add(
@@ -585,6 +640,26 @@ void v72_model_forward(
                 fv.ln_out_bf16 = ln_ffn_c;
                 fv.ln_rstd_out = ln_ffn_rstd_c;
                 fused_ffn_ar = sm120::try_launch_v72_block_attnres_rmsnorm_fwd_sm120(
+                    {rc, W, ns, cfg.rms_eps},
+                    fv,
+                    stream
+                );
+            } else if (use_gh200 && cfg.enable_attn_res) {
+                int slots[kV72MaxAttnResSources]{};
+                const int ns = detail::attnres_source_slots(sub_f, eff_d, slots);
+                const Sz nsu = static_cast<Sz>(ns);
+                gh200::BlockAttnResRmsNormFwdGh200Views fv{};
+                for (int k = 0; k < ns; ++k) {
+                    fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
+                }
+                fv.query_bf16 = params.bf16.attnres_q[sub_f];
+                fv.rms_gamma_bf16 = lp.gamma_pre_ffn;
+                fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_f] + r0 * wu) : nullptr;
+                fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_f] + r0 * nsu) : nullptr;
+                fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_f] + r0 * nsu) : nullptr;
+                fv.ln_out_bf16 = ln_ffn_c;
+                fv.ln_rstd_out = ln_ffn_rstd_c;
+                fused_ffn_ar = gh200::try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                     {rc, W, ns, cfg.rms_eps},
                     fv,
                     stream
@@ -627,6 +702,17 @@ void v72_model_forward(
                     ws.res_hist[sub_f] + ar0 * wu,
                     ws.res_hist[sub_f + 1] + ar0 * wu
                 );
+            } else if (use_gh200) {
+                detail::gemm_fwd_bf16_add_res_gh200(
+                    ws,
+                    rc,
+                    W,
+                    F,
+                    ffn_act_c,
+                    lp.w_down,
+                    ws.res_hist[sub_f] + ar0 * wu,
+                    ws.res_hist[sub_f + 1] + ar0 * wu
+                );
             } else {
                 detail::gemm_fwd_bf16(ws, rc, W, F, ffn_act_c, lp.w_down, ws.d_tmp_w0);
                 launch_v72_bf16_add(
@@ -659,6 +745,26 @@ void v72_model_forward(
             fv.ln_out_bf16 = enc_c;
             fv.ln_rstd_out = final_rstd_c;
             fused_fin_ar = sm120::try_launch_v72_block_attnres_rmsnorm_fwd_sm120(
+                {rc, W, ns, cfg.rms_eps},
+                fv,
+                stream
+            );
+        } else if (use_gh200 && cfg.enable_attn_res) {
+            int slots[kV72MaxAttnResSources]{};
+            const int ns = detail::attnres_source_slots(sub_fin, eff_d, slots);
+            const Sz nsu = static_cast<Sz>(ns);
+            gh200::BlockAttnResRmsNormFwdGh200Views fv{};
+            for (int k = 0; k < ns; ++k) {
+                fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
+            }
+            fv.query_bf16 = params.bf16.attnres_q[sub_fin];
+            fv.rms_gamma_bf16 = params.bf16.gamma_final;
+            fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_fin] + r0 * wu) : nullptr;
+            fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_fin] + r0 * nsu) : nullptr;
+            fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_fin] + r0 * nsu) : nullptr;
+            fv.ln_out_bf16 = enc_c;
+            fv.ln_rstd_out = final_rstd_c;
+            fused_fin_ar = gh200::try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 {rc, W, ns, cfg.rms_eps},
                 fv,
                 stream
@@ -791,6 +897,12 @@ void v72_model_forward(
     if (!in.skip_value_head) {
         if (!(use_sm120 &&
               sm120::try_launch_v72_pma4_pool_fwd_sm120(
+                  {B, S, W, cfg.pma_seeds},
+                  {ws.encoded, params.bf16.pma_seeds, ws.pma_pooled, ws.pma_attn_w},
+                  stream
+              )) &&
+            !(use_gh200 &&
+              gh200::try_launch_v72_pma4_pool_fwd_gh200(
                   {B, S, W, cfg.pma_seeds},
                   {ws.encoded, params.bf16.pma_seeds, ws.pma_pooled, ws.pma_attn_w},
                   stream

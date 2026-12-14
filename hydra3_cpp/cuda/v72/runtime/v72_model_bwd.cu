@@ -500,6 +500,7 @@ void v72_model_backward_and_loss(
     ws.active_stream = stream;
 
     const bool use_sm120 = sm120::v72_use_sm120_opt();
+    const bool use_gh200 = gh200::v72_use_gh200_opt();
     detail::ck_cuda(
         cudaMemsetAsync(ws.d_encoded_f32, 0, rw_elems * sizeof(float), stream),
         "v72 zero d_enc"
@@ -647,6 +648,25 @@ void v72_model_backward_and_loss(
         );
         if (use_sm120) {
             sm120::lt_gemm_bf16_sm120(
+                ws,
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                W,
+                TC,
+                W,
+                params.bf16.w_scorer_mid,
+                W,
+                ws.d_sc_mid_pre,
+                W,
+                ws.d_sc_mid_pre,
+                ws.d_sc_hact,
+                W,
+                CUDA_R_16BF,
+                1.0F,
+                stream
+            );
+        } else if (use_gh200) {
+            gh200::lt_gemm_bf16_gh200(
                 ws,
                 CUBLAS_OP_N,
                 CUBLAS_OP_N,
@@ -1001,6 +1021,17 @@ void v72_model_backward_and_loss(
                    ws.d_encoded_f32,
                    params.grad.pma_seeds},
                   stream
+              )) &&
+            !(use_gh200 &&
+              gh200::try_launch_v72_pma4_pool_bwd_gh200(
+                  {B, S, W, cfg.pma_seeds},
+                  {ws.encoded,
+                   params.bf16.pma_seeds,
+                   ws.pma_attn_w,
+                   ws.d_pma_pooled,
+                   ws.d_encoded_f32,
+                   params.grad.pma_seeds},
+                  stream
               ))) {
             launch_v72_pma4_pool_bwd(
                 {B, S, W, cfg.pma_seeds},
@@ -1230,17 +1261,37 @@ void v72_model_backward_and_loss(
     //       ffn_gu, and qgkv stay inside RTX 5070's 48 MB L2 cache; on other GPUs chunk_b == B.
     // -------------------------------------------------------------------------
     auto run_rmsnorm_bwd = [&](const RmsNormV72Config& rcfg, const RmsNormV72BwdViews& rv) {
-        if (!(use_sm120 && sm120::try_launch_v72_rmsnorm_bwd_sm120(rcfg, rv, stream))) {
-            launch_v72_rmsnorm_bwd(rcfg, rv, stream);
+        if (use_sm120 && sm120::try_launch_v72_rmsnorm_bwd_sm120(rcfg, rv, stream)) {
+            return;
         }
+        if (use_gh200 && gh200::try_launch_v72_rmsnorm_bwd_gh200(rcfg, rv, stream)) {
+            return;
+        }
+        launch_v72_rmsnorm_bwd(rcfg, rv, stream);
     };
     auto run_attnres_bwd = [&](const BlockAttnResV72Config& acfg,
                                const BlockAttnResV72BwdBf16Views& av,
-                               const sm120::BlockAttnResBwdSm120Opts& opts = {}) {
-        if (!(use_sm120 &&
-              sm120::try_launch_v72_block_attnres_bwd_bf16_sm120(acfg, av, opts, stream))) {
-            launch_v72_block_attnres_bwd_bf16(acfg, av, stream);
+                               const Bf16* skip_src = nullptr,
+                               bool overwrite_all = false) {
+        if (use_sm120 &&
+            sm120::try_launch_v72_block_attnres_bwd_bf16_sm120(
+                acfg,
+                av,
+                {skip_src, overwrite_all},
+                stream
+            )) {
+            return;
         }
+        if (use_gh200 &&
+            gh200::try_launch_v72_block_attnres_bwd_bf16_gh200(
+                acfg,
+                av,
+                {skip_src, overwrite_all},
+                stream
+            )) {
+            return;
+        }
+        launch_v72_block_attnres_bwd_bf16(acfg, av, stream);
     };
     const int eff_d = cfg.effective_depth();
     const int sub_fin = 2 * eff_d;
@@ -1249,12 +1300,14 @@ void v72_model_backward_and_loss(
     const bool has_eg =
         (cfg.enable_event_gru && in.events_u32 != nullptr && in.event_lens != nullptr &&
          in.event_seq_len > 0);
-    // On sm_120 with BlockAttnRes and eff_d <= 6 (ns <= 4), sub_fin initializes all block-boundary
-    // slots via overwrite_all=true and each non-boundary slot fuses its skip read directly,
-    // eliminating the d_res_hist memset AND all backward v72_bf16_add launches!
-    const bool fast_ar_bwd_sm120 =
-        (use_sm120 && cfg.enable_attn_res && W <= 512 && (W & 7) == 0 && sub_fin <= 12);
-    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F) : B;
+    // On sm_120 and gh200 with BlockAttnRes and eff_d <= 6 (ns <= 4), sub_fin initializes all
+    // block-boundary slots via overwrite_all=true and each non-boundary slot fuses its skip read
+    // directly, eliminating the d_res_hist memset AND all backward v72_bf16_add launches!
+    const bool fast_ar_bwd =
+        ((use_sm120 || use_gh200) && cfg.enable_attn_res && W <= 512 && (W & 7) == 0 &&
+         sub_fin <= 12);
+    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F)
+                                  : (use_gh200 ? gh200::v72_gh200_backbone_chunk_batch(B, F) : B);
 
     for (int b0 = 0; b0 < B; b0 += chunk_b) {
         const int bc = (b0 + chunk_b <= B) ? chunk_b : (B - b0);
@@ -1262,7 +1315,7 @@ void v72_model_backward_and_loss(
         const Sz rw_c = static_cast<Sz>(rc) * wu;
         const Sz r0 = static_cast<Sz>(b0) * static_cast<Sz>(S);
 
-        if (!fast_ar_bwd_sm120) {
+        if (!fast_ar_bwd) {
             if (chunk_b == B) {
                 detail::ck_cuda(
                     cudaMemsetAsync(
@@ -1309,7 +1362,7 @@ void v72_model_backward_and_loss(
             bv.alpha = ws.ar_alpha[sub_fin] + r0 * nsu;
             bv.rstd = ws.ar_rstd[sub_fin] + r0 * nsu;
             bv.d_query_f32_io = params.grad.attnres_q[sub_fin];
-            run_attnres_bwd({rc, W, ns, cfg.rms_eps}, bv, {nullptr, fast_ar_bwd_sm120});
+            run_attnres_bwd({rc, W, ns, cfg.rms_eps}, bv, nullptr, fast_ar_bwd);
         } else {
             detail::ck_cuda(
                 cudaMemcpyAsync(
@@ -1333,7 +1386,7 @@ void v72_model_backward_and_loss(
 
             // --- FFN Sub-layer Backward ---
             const Bf16* d_delta_ffn = ws.d_res_hist[sub_f + 1];
-            if (!fast_ar_bwd_sm120) {
+            if (!fast_ar_bwd) {
                 launch_v72_bf16_add(
                     ws.d_res_hist[sub_f],
                     d_delta_ffn,
@@ -1395,7 +1448,8 @@ void v72_model_backward_and_loss(
                 run_attnres_bwd(
                     {rc, W, ns, cfg.rms_eps},
                     bv,
-                    {fast_ar_bwd_sm120 ? d_delta_ffn : nullptr, false}
+                    fast_ar_bwd ? d_delta_ffn : nullptr,
+                    false
                 );
             } else {
                 launch_v72_bf16_add(
@@ -1411,7 +1465,7 @@ void v72_model_backward_and_loss(
             const Bf16* d_delta_attn = ws.d_res_hist[sub_a + 1];
             const bool attn_has_skip =
                 !(cfg.enable_attn_res && detail::is_attnres_block_start(sub_a));
-            if (attn_has_skip && !fast_ar_bwd_sm120) {
+            if (attn_has_skip && !fast_ar_bwd) {
                 launch_v72_bf16_add(
                     ws.d_res_hist[sub_a],
                     d_delta_attn,
@@ -1434,6 +1488,22 @@ void v72_model_backward_and_loss(
             const bool want_bgraph = (cfg.enable_graph_bias && lp.b_graph != nullptr);
             if (use_sm120) {
                 sm120::launch_v72_attn_g1_direct_graph_bwd_sm120(
+                    {bc, S, H, cfg.head_dim},
+                    {ws.q_norm[l] + r0 * wu,
+                     ws.k_norm[l] + r0 * wu,
+                     ws.qgkv[l] + r0 * 4U * wu,
+                     want_bgraph ? lp.b_graph : nullptr,
+                     ws.attn_raw[l] + r0 * wu,
+                     ws.attn_lse[l] + r0 * hu,
+                     ws.d_tmp_w0,
+                     ws.d_tmp_w1,
+                     ws.d_tmp_f,
+                     ws.d_tmp_4w,
+                     want_bgraph ? lg.b_graph : nullptr},
+                    stream
+                );
+            } else if (use_gh200) {
+                gh200::launch_v72_attn_g1_direct_graph_bwd_gh200(
                     {bc, S, H, cfg.head_dim},
                     {ws.q_norm[l] + r0 * wu,
                      ws.k_norm[l] + r0 * wu,
@@ -1532,7 +1602,8 @@ void v72_model_backward_and_loss(
                 run_attnres_bwd(
                     {rc, W, ns, cfg.rms_eps},
                     bv,
-                    {(fast_ar_bwd_sm120 && attn_has_skip) ? d_delta_attn : nullptr, false}
+                    (fast_ar_bwd && attn_has_skip) ? d_delta_attn : nullptr,
+                    false
                 );
             } else {
                 launch_v72_bf16_add(
@@ -1613,6 +1684,15 @@ void v72_model_backward_and_loss(
         const EventGruWorkspace eg_ws = bind_event_gru_workspace(ws.eg_ws_buf, ecfg, true);
         if (use_sm120) {
             sm120::launch_v72_event_gru_bwd_sm120(
+                ws.cublas,
+                ecfg,
+                make_eg_weights_bwd(params),
+                make_eg_grad_views(params, ws, in),
+                eg_ws,
+                stream
+            );
+        } else if (use_gh200) {
+            gh200::launch_v72_event_gru_bwd_gh200(
                 ws.cublas,
                 ecfg,
                 make_eg_weights_bwd(params),

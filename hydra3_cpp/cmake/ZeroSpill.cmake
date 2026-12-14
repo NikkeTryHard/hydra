@@ -203,6 +203,9 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_sm120_pack_pair_offsets_kernel
         v72_sm120_pack_pair_cands_kernel
         v72_sm120_unpack_pair_f32_kernel
+        v72_gh200_pack_pair_offsets_kernel
+        v72_gh200_pack_pair_cands_kernel
+        v72_gh200_unpack_pair_f32_kernel
 )
 set_tests_properties(hydra3_v72_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -675,3 +678,20 @@ add_test(NAME hydra3_v72_sm120_zero_spill
         v72_pma4_pool_bwd_sm120_kernel
 )
 set_tests_properties(hydra3_v72_sm120_zero_spill PROPERTIES LABELS "cpu;spill;v72;sm120")
+
+add_test(NAME hydra3_v72_gh200_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_model>
+        v72_attn_g1_direct_graph_fwd_gh200_kernel
+        v72_attn_g1_direct_graph_bwd_gh200_kernel
+        v72_block_attnres_rmsnorm_fwd_gh200_kernel
+        v72_block_attnres_bwd_bf16_gh200_kernel
+        v72_rmsnorm_bwd_gh200_kernel
+        v72_event_conv_fwd_gh200_kernel
+        v72_event_gru_rec_fwd_gh200_kernel
+        v72_event_gru_rec_bwd_gh200_kernel
+        v72_event_bias_reduce_bwd_gh200_kernel
+        v72_event_conv_bwd_gh200_kernel
+        v72_pma4_pool_fwd_gh200_kernel
+        v72_pma4_pool_bwd_gh200_kernel
+)
+set_tests_properties(hydra3_v72_gh200_zero_spill PROPERTIES LABELS "cpu;spill;v72;gh200")

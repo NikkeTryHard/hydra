@@ -16,6 +16,13 @@ add_library(hydra3_v72_kernels STATIC
     cuda/v72/arch/sm120/v72_sm120_event_gru.cu
     cuda/v72/arch/sm120/v72_sm120_heads.cu
     cuda/v72/arch/sm120/v72_sm120_rl_pack.cu
+    cuda/v72/arch/gh200/v72_gh200_dispatch.cu
+    cuda/v72/arch/gh200/v72_gh200_gemm.cu
+    cuda/v72/arch/gh200/v72_gh200_attn_graph.cu
+    cuda/v72/arch/gh200/v72_gh200_block_ops.cu
+    cuda/v72/arch/gh200/v72_gh200_event_gru.cu
+    cuda/v72/arch/gh200/v72_gh200_heads.cu
+    cuda/v72/arch/gh200/v72_gh200_rl_pack.cu
     cuda/v72/runtime/v72_gpu_target.cu
     cuda/v72/runtime/v72_model_params.cu
     cuda/v72/runtime/v72_model_fwd.cu

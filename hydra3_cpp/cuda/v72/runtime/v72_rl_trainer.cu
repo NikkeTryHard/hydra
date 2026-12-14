@@ -18,6 +18,7 @@
 
 #include "hydra3/kernels/v8_heads_opt.cuh"
 #include "hydra3/v72/all_actions_qpriv.hpp"
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/arch/sm120_opt.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
@@ -989,17 +990,94 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     const int T = cfg.horizon;
     const int cap_cands = B * 64;
     const bool use_sm120 = sm120::v72_use_sm120_opt();
+    const bool use_gh200 = gh200::v72_use_gh200_opt();
     // Keep packed batch inside RTX 5070's 48 MB L2 cache sweet spot (B_eff <= 192 -> ffn_gu+act <= 46 MB!).
     // Above B=96, K=2 packing evicts ffn_gu/qgkv out of L2 and slows every memory-bound kernel by 15-45%.
-    bool pack2_sm120 = false;
-    if (use_sm120 && B <= 96 && T >= 2) {
+    // On GH200 (132 SMs, 4.8 TB/s HBM3e, 120 GB), pack K=2 up to B=512 (B_eff<=1024) to saturate Hopper WGMMA.
+    bool pack2_enabled = false;
+    if ((use_sm120 && B <= 96 && T >= 2) || (use_gh200 && B <= 512 && T >= 2)) {
         std::size_t free_b = 0U;
         std::size_t total_b = 0U;
+        const std::size_t min_free =
+            use_gh200 ? (std::size_t{8192U} << 20U) : (std::size_t{2048U} << 20U);
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            pack2_sm120 = (free_b >= (std::size_t{2048U} << 20U));
+            pack2_enabled = (free_b >= min_free);
         }
     }
-    const int pack_mult = pack2_sm120 ? 2 : 1;
+    const int pack_mult = pack2_enabled ? 2 : 1;
+    auto pack_pair_offsets = [&](int b_sz, U32 tc0_v, const U32* o0, const U32* o1, U32* o_out) {
+        if (use_sm120) {
+            sm120::launch_v72_sm120_pack_pair_offsets({b_sz, tc0_v}, {o0, o1, o_out}, stream);
+        } else {
+            gh200::launch_v72_gh200_pack_pair_offsets({b_sz, tc0_v}, {o0, o1, o_out}, stream);
+        }
+    };
+    auto pack_pair_cands = [&](U32 tc0_v,
+                               U32 tc1_v,
+                               const std::int8_t* d0,
+                               const std::int8_t* d1,
+                               std::int8_t* dout,
+                               const float* old0,
+                               const float* old1,
+                               float* old_out,
+                               const float* ema0,
+                               const float* ema1,
+                               float* ema_out,
+                               const float* bc0,
+                               const float* bc1,
+                               float* bc_out,
+                               const float* qp0,
+                               const float* qp1,
+                               float* qp_out) {
+        if (use_sm120) {
+            sm120::launch_v72_sm120_pack_pair_cands(
+                {tc0_v, tc1_v},
+                {d0,
+                 d1,
+                 dout,
+                 old0,
+                 old1,
+                 old_out,
+                 ema0,
+                 ema1,
+                 ema_out,
+                 bc0,
+                 bc1,
+                 bc_out,
+                 qp0,
+                 qp1,
+                 qp_out},
+                stream
+            );
+        } else {
+            gh200::launch_v72_gh200_pack_pair_cands(
+                {tc0_v, tc1_v},
+                {d0,
+                 d1,
+                 dout,
+                 old0,
+                 old1,
+                 old_out,
+                 ema0,
+                 ema1,
+                 ema_out,
+                 bc0,
+                 bc1,
+                 bc_out,
+                 qp0,
+                 qp1,
+                 qp_out},
+                stream
+            );
+        }
+    };
+    auto unpack_pair_f32 = [&](U32 tc0_v, U32 tc1_v, const float* src, float* d0, float* d1) {
+        if (use_sm120) {
+            sm120::launch_v72_sm120_unpack_pair_f32({tc0_v, tc1_v}, src, d0, d1, stream);
+        } else {
+            gh200::launch_v72_gh200_unpack_pair_f32({tc0_v, tc1_v}, src, d0, d1, stream);
+        }
+    };
 
     V72ModelWorkspace ws_actor;
     V72ModelWorkspace ws_privq;
@@ -1790,7 +1868,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     ++t;
                     continue;
                 }
-                const bool can_pair = pack2_sm120 && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
+                const bool can_pair = pack2_enabled && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
                     !(fork_ran_this_gen && (t + 1 == fork_t)) &&
                     (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
                 if (can_pair) {
@@ -1798,29 +1876,31 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     const int tc_eff = tc0 + tc1;
                     const int b_eff = 2 * B;
                     const int max_ev = std::max(ev_per_t[tu], ev_per_t[tu + 1U]);
-                    sm120::launch_v72_sm120_pack_pair_offsets(
-                        {B, static_cast<U32>(tc0)},
-                        {rb.offsets + tu * bu, rb.offsets + (tu + 1U) * bu, rb.pack_offsets},
-                        stream
+                    pack_pair_offsets(
+                        B,
+                        static_cast<U32>(tc0),
+                        rb.offsets + tu * bu,
+                        rb.offsets + (tu + 1U) * bu,
+                        rb.pack_offsets
                     );
-                    sm120::launch_v72_sm120_pack_pair_cands(
-                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                        {rb.desc_compact + tu * ccu * 16U,
-                         rb.desc_compact + (tu + 1U) * ccu * 16U,
-                         rb.pack_desc,
-                         rb.old_logp + tu * ccu,
-                         rb.old_logp + (tu + 1U) * ccu,
-                         rb.pack_old_logp,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr},
-                        stream
+                    pack_pair_cands(
+                        static_cast<U32>(tc0),
+                        static_cast<U32>(tc1),
+                        rb.desc_compact + tu * ccu * 16U,
+                        rb.desc_compact + (tu + 1U) * ccu * 16U,
+                        rb.pack_desc,
+                        rb.old_logp + tu * ccu,
+                        rb.old_logp + (tu + 1U) * ccu,
+                        rb.pack_old_logp,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr
                     );
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
@@ -1847,12 +1927,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         rb.v_rk4_act + tu * bu * 4U,
                         stream
                     );
-                    sm120::launch_v72_sm120_unpack_pair_f32(
-                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                    unpack_pair_f32(
+                        static_cast<U32>(tc0),
+                        static_cast<U32>(tc1),
                         fout_q.action_logits,
                         rb.q_priv + tu * ccu,
-                        rb.q_priv + (tu + 1U) * ccu,
-                        stream
+                        rb.q_priv + (tu + 1U) * ccu
                     );
                     launch_v72_compute_v_exp(
                         b_eff,
@@ -1917,127 +1997,128 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             }
 
             // Sweep 2 & 3: Frozen actor_ema (and optional actor_bc) contiguously across all T steps
-            auto run_actor_ref_sweep = [&](const V72ModelParams& ref_model,
-                                           float* dst_logp_buf,
-                                           float* pack_tmp_buf) {
-                for (int t = 0; t < T;) {
-                    const Sz tu = static_cast<Sz>(t);
-                    const int tc0 = tc_per_t[tu];
-                    if (tc0 <= 0) {
-                        ++t;
-                        continue;
+            auto run_actor_ref_sweep =
+                [&](const V72ModelParams& ref_model, float* dst_logp_buf, float* pack_tmp_buf) {
+                    for (int t = 0; t < T;) {
+                        const Sz tu = static_cast<Sz>(t);
+                        const int tc0 = tc_per_t[tu];
+                        if (tc0 <= 0) {
+                            ++t;
+                            continue;
+                        }
+                        const bool can_pair = pack2_enabled && (t + 1 < T) &&
+                            (tc_per_t[tu + 1U] > 0) && (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
+                        if (can_pair) {
+                            const int tc1 = tc_per_t[tu + 1U];
+                            const int tc_eff = tc0 + tc1;
+                            const int b_eff = 2 * B;
+                            const int max_ev = std::max(ev_per_t[tu], ev_per_t[tu + 1U]);
+                            pack_pair_offsets(
+                                B,
+                                static_cast<U32>(tc0),
+                                rb.offsets + tu * bu,
+                                rb.offsets + (tu + 1U) * bu,
+                                rb.pack_offsets
+                            );
+                            pack_pair_cands(
+                                static_cast<U32>(tc0),
+                                static_cast<U32>(tc1),
+                                rb.desc_compact + tu * ccu * 16U,
+                                rb.desc_compact + (tu + 1U) * ccu * 16U,
+                                rb.pack_desc,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr,
+                                nullptr
+                            );
+                            V72ForwardInput fin_anc{};
+                            fin_anc.batch = b_eff;
+                            fin_anc.total_cands = tc_eff;
+                            fin_anc.tokens_bf16 =
+                                reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                            fin_anc.desc_i8 = rb.pack_desc;
+                            fin_anc.offsets = rb.pack_offsets;
+                            fin_anc.legal_count = rb.lc + tu * bu;
+                            fin_anc.events_u32 = (acfg.enable_event_gru && max_ev > 0)
+                                ? (rb.events_u32 + tu * bu * 72U)
+                                : nullptr;
+                            fin_anc.event_lens = (acfg.enable_event_gru && max_ev > 0)
+                                ? (rb.event_lens + tu * bu)
+                                : nullptr;
+                            fin_anc.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
+                            fin_anc.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                            fin_anc.skip_value_head = true;
+                            fin_anc.skip_belief_heads = true;
+                            V72ForwardOutput fout_a{};
+                            v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
+                            launch_v72_logsoftmax_sample(
+                                {b_eff, 0.0F, 0ULL},
+                                {fout_a.action_logits,
+                                 nullptr,
+                                 rb.pack_offsets,
+                                 rb.lc + tu * bu,
+                                 pack_tmp_buf,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr},
+                                stream
+                            );
+                            unpack_pair_f32(
+                                static_cast<U32>(tc0),
+                                static_cast<U32>(tc1),
+                                pack_tmp_buf,
+                                dst_logp_buf + tu * ccu,
+                                dst_logp_buf + (tu + 1U) * ccu
+                            );
+                            t += 2;
+                        } else {
+                            const int max_ev = ev_per_t[tu];
+                            V72ForwardInput fin_anc{};
+                            fin_anc.batch = B;
+                            fin_anc.total_cands = tc0;
+                            fin_anc.tokens_bf16 =
+                                reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                            fin_anc.desc_i8 = rb.desc_compact + tu * ccu * 16U;
+                            fin_anc.offsets = rb.offsets + tu * bu;
+                            fin_anc.legal_count = rb.lc + tu * bu;
+                            fin_anc.events_u32 = (acfg.enable_event_gru && max_ev > 0)
+                                ? (rb.events_u32 + tu * bu * 72U)
+                                : nullptr;
+                            fin_anc.event_lens = (acfg.enable_event_gru && max_ev > 0)
+                                ? (rb.event_lens + tu * bu)
+                                : nullptr;
+                            fin_anc.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
+                            fin_anc.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                            fin_anc.skip_value_head = true;
+                            fin_anc.skip_belief_heads = true;
+                            V72ForwardOutput fout_a{};
+                            v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
+                            launch_v72_logsoftmax_sample(
+                                {B, 0.0F, 0ULL},
+                                {fout_a.action_logits,
+                                 nullptr,
+                                 rb.offsets + tu * bu,
+                                 rb.lc + tu * bu,
+                                 dst_logp_buf + tu * ccu,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr},
+                                stream
+                            );
+                            ++t;
+                        }
                     }
-                    const bool can_pair = pack2_sm120 && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
-                        (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
-                    if (can_pair) {
-                        const int tc1 = tc_per_t[tu + 1U];
-                        const int tc_eff = tc0 + tc1;
-                        const int b_eff = 2 * B;
-                        const int max_ev = std::max(ev_per_t[tu], ev_per_t[tu + 1U]);
-                        sm120::launch_v72_sm120_pack_pair_offsets(
-                            {B, static_cast<U32>(tc0)},
-                            {rb.offsets + tu * bu, rb.offsets + (tu + 1U) * bu, rb.pack_offsets},
-                            stream
-                        );
-                        sm120::launch_v72_sm120_pack_pair_cands(
-                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                            {rb.desc_compact + tu * ccu * 16U,
-                             rb.desc_compact + (tu + 1U) * ccu * 16U,
-                             rb.pack_desc,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr},
-                            stream
-                        );
-                        V72ForwardInput fin_anc{};
-                        fin_anc.batch = b_eff;
-                        fin_anc.total_cands = tc_eff;
-                        fin_anc.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
-                        fin_anc.desc_i8 = rb.pack_desc;
-                        fin_anc.offsets = rb.pack_offsets;
-                        fin_anc.legal_count = rb.lc + tu * bu;
-                        fin_anc.events_u32 = (acfg.enable_event_gru && max_ev > 0)
-                            ? (rb.events_u32 + tu * bu * 72U)
-                            : nullptr;
-                        fin_anc.event_lens = (acfg.enable_event_gru && max_ev > 0)
-                            ? (rb.event_lens + tu * bu)
-                            : nullptr;
-                        fin_anc.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
-                        fin_anc.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
-                        fin_anc.skip_value_head = true;
-                        fin_anc.skip_belief_heads = true;
-                        V72ForwardOutput fout_a{};
-                        v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
-                        launch_v72_logsoftmax_sample(
-                            {b_eff, 0.0F, 0ULL},
-                            {fout_a.action_logits,
-                             nullptr,
-                             rb.pack_offsets,
-                             rb.lc + tu * bu,
-                             pack_tmp_buf,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr},
-                            stream
-                        );
-                        sm120::launch_v72_sm120_unpack_pair_f32(
-                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                            pack_tmp_buf,
-                            dst_logp_buf + tu * ccu,
-                            dst_logp_buf + (tu + 1U) * ccu,
-                            stream
-                        );
-                        t += 2;
-                    } else {
-                        const int max_ev = ev_per_t[tu];
-                        V72ForwardInput fin_anc{};
-                        fin_anc.batch = B;
-                        fin_anc.total_cands = tc0;
-                        fin_anc.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
-                        fin_anc.desc_i8 = rb.desc_compact + tu * ccu * 16U;
-                        fin_anc.offsets = rb.offsets + tu * bu;
-                        fin_anc.legal_count = rb.lc + tu * bu;
-                        fin_anc.events_u32 = (acfg.enable_event_gru && max_ev > 0)
-                            ? (rb.events_u32 + tu * bu * 72U)
-                            : nullptr;
-                        fin_anc.event_lens = (acfg.enable_event_gru && max_ev > 0)
-                            ? (rb.event_lens + tu * bu)
-                            : nullptr;
-                        fin_anc.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
-                        fin_anc.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
-                        fin_anc.skip_value_head = true;
-                        fin_anc.skip_belief_heads = true;
-                        V72ForwardOutput fout_a{};
-                        v72_model_forward(ref_model, ws_actor, fin_anc, fout_a, false, stream);
-                        launch_v72_logsoftmax_sample(
-                            {B, 0.0F, 0ULL},
-                            {fout_a.action_logits,
-                             nullptr,
-                             rb.offsets + tu * bu,
-                             rb.lc + tu * bu,
-                             dst_logp_buf + tu * ccu,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr},
-                            stream
-                        );
-                        ++t;
-                    }
-                }
-            };
+                };
             if (!critic_only) {
                 run_actor_ref_sweep(actor_ema, rb.ema_logp, rb.pack_ema_logp);
                 if (want_bc_fwd) {
@@ -2228,7 +2309,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         ++t;
                         continue;
                     }
-                    const bool pair2 = pack2_sm120 && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
+                    const bool pair2 = pack2_enabled && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
                         !run_sd_gen &&
                         !(cfg.fork_apply_dr_contrast && fork_ran_this_gen &&
                           (t == fork_t || t + 1 == fork_t)) &&
@@ -2247,29 +2328,31 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     if (pair2) {
                         const U32 u_tc0 = static_cast<U32>(tc);
                         const U32 u_tc1 = static_cast<U32>(tc_per_t[tu + 1U]);
-                        sm120::launch_v72_sm120_pack_pair_offsets(
-                            {B, u_tc0},
-                            {rb.offsets + tu * bu, rb.offsets + (tu + 1U) * bu, rb.pack_offsets},
-                            stream
+                        pack_pair_offsets(
+                            B,
+                            u_tc0,
+                            rb.offsets + tu * bu,
+                            rb.offsets + (tu + 1U) * bu,
+                            rb.pack_offsets
                         );
-                        sm120::launch_v72_sm120_pack_pair_cands(
-                            {u_tc0, u_tc1},
-                            {rb.desc_compact + tu * ccu * 16U,
-                             rb.desc_compact + (tu + 1U) * ccu * 16U,
-                             rb.pack_desc,
-                             rb.old_logp + tu * ccu,
-                             rb.old_logp + (tu + 1U) * ccu,
-                             rb.pack_old_logp,
-                             rb.ema_logp + tu * ccu,
-                             rb.ema_logp + (tu + 1U) * ccu,
-                             rb.pack_ema_logp,
-                             want_bc_fwd ? (rb.bc_logp + tu * ccu) : nullptr,
-                             want_bc_fwd ? (rb.bc_logp + (tu + 1U) * ccu) : nullptr,
-                             want_bc_fwd ? rb.pack_bc_logp : nullptr,
-                             rb.q_priv + tu * ccu,
-                             rb.q_priv + (tu + 1U) * ccu,
-                             rb.pack_q_priv},
-                            stream
+                        pack_pair_cands(
+                            u_tc0,
+                            u_tc1,
+                            rb.desc_compact + tu * ccu * 16U,
+                            rb.desc_compact + (tu + 1U) * ccu * 16U,
+                            rb.pack_desc,
+                            rb.old_logp + tu * ccu,
+                            rb.old_logp + (tu + 1U) * ccu,
+                            rb.pack_old_logp,
+                            rb.ema_logp + tu * ccu,
+                            rb.ema_logp + (tu + 1U) * ccu,
+                            rb.pack_ema_logp,
+                            want_bc_fwd ? (rb.bc_logp + tu * ccu) : nullptr,
+                            want_bc_fwd ? (rb.bc_logp + (tu + 1U) * ccu) : nullptr,
+                            want_bc_fwd ? rb.pack_bc_logp : nullptr,
+                            rb.q_priv + tu * ccu,
+                            rb.q_priv + (tu + 1U) * ccu,
+                            rb.pack_q_priv
                         );
                         desc_ptr = rb.pack_desc;
                         off_ptr = rb.pack_offsets;
@@ -2569,7 +2652,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         ++t;
                         continue;
                     }
-                    const bool pair2 = pack2_sm120 && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
+                    const bool pair2 = pack2_enabled && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
                         !(fork_ran_this_gen && (t == fork_t || t + 1 == fork_t)) &&
                         (tc + tc_per_t[tu + 1U] <= 2 * cap_cands);
                     const int b_eff = pair2 ? (2 * B) : B;
@@ -2580,29 +2663,31 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     if (pair2) {
                         const U32 u_tc0 = static_cast<U32>(tc);
                         const U32 u_tc1 = static_cast<U32>(tc_per_t[tu + 1U]);
-                        sm120::launch_v72_sm120_pack_pair_offsets(
-                            {B, u_tc0},
-                            {rb.offsets + tu * bu, rb.offsets + (tu + 1U) * bu, rb.pack_offsets},
-                            stream
+                        pack_pair_offsets(
+                            B,
+                            u_tc0,
+                            rb.offsets + tu * bu,
+                            rb.offsets + (tu + 1U) * bu,
+                            rb.pack_offsets
                         );
-                        sm120::launch_v72_sm120_pack_pair_cands(
-                            {u_tc0, u_tc1},
-                            {rb.desc_compact + tu * ccu * 16U,
-                             rb.desc_compact + (tu + 1U) * ccu * 16U,
-                             rb.pack_desc,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr,
-                             nullptr},
-                            stream
+                        pack_pair_cands(
+                            u_tc0,
+                            u_tc1,
+                            rb.desc_compact + tu * ccu * 16U,
+                            rb.desc_compact + (tu + 1U) * ccu * 16U,
+                            rb.pack_desc,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr
                         );
                         desc_ptr = rb.pack_desc;
                         off_ptr = rb.pack_offsets;

@@ -14,9 +14,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+
+def _rsync_once(
+    remote_host: str, remote_dir: str, local_dir: Path, include_weights: bool
+) -> bool:
+    rsync_cmd = [
+        "rsync",
+        "-az",
+        "--partial",
+        "--exclude=*.nsys-rep",
+        "--exclude=*.sqlite",
+    ]
+    if not include_weights:
+        rsync_cmd.append("--exclude=*.safetensors")
+    rsync_cmd.extend([f"{remote_host}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
+    res = subprocess.run(rsync_cmd, check=False)
+    return res.returncode == 0
 
 
 def main() -> int:
@@ -37,6 +56,12 @@ def main() -> int:
     ap.add_argument("--reuse-task-id", default="", help="Optional existing ClearML task id")
     ap.add_argument("--include-weights", action="store_true", help="Also rsync *.safetensors")
     ap.add_argument(
+        "--follow",
+        action="store_true",
+        help="Mirror continuously every --sync-interval seconds and stream live to ClearML until run_exit.json appears or SIGTERM",
+    )
+    ap.add_argument("--sync-interval", type=float, default=60.0, help="Seconds between live rsyncs")
+    ap.add_argument(
         "--clearml-python",
         default=str(Path.home() / "tmp" / "clearml-venv" / "bin" / "python"),
     )
@@ -46,17 +71,8 @@ def main() -> int:
     local_dir.mkdir(parents=True, exist_ok=True)
     (local_dir / "evals").mkdir(parents=True, exist_ok=True)
 
-    rsync_cmd = [
-        "rsync",
-        "-az",
-        "--exclude=*.nsys-rep",
-        "--exclude=*.sqlite",
-    ]
-    if not args.include_weights:
-        rsync_cmd.append("--exclude=*.safetensors")
-    rsync_cmd.extend([f"{args.remote_host}:{args.remote_dir.rstrip('/')}/", f"{local_dir}/"])
-    print(f"[sync-deltaai] running: {' '.join(rsync_cmd)}", flush=True)
-    subprocess.run(rsync_cmd, check=True)
+    print(f"[sync-deltaai] initial rsync {args.remote_host}:{args.remote_dir} -> {local_dir}", flush=True)
+    _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
 
     manifest_path = local_dir / "run_manifest.json"
     cfg_dict: dict[str, object] = {
@@ -103,20 +119,47 @@ def main() -> int:
         json.dumps(cfg_dict),
         "--description",
         args.description,
-        "--watch-pid",
-        "1",  # impossible/parent? No: pass --poll-s 0.1 and use a non-existent pid via wait? Let's pass a dead pid cleanly!
     ]
-    # Note: clearml_v72_tailer.py drains all existing lines/logs/evals once and exits cleanly when watch-pid is dead.
-    p_dead = subprocess.Popen(["/bin/true"])
-    p_dead.wait()
-    cmd[-1] = str(p_dead.pid)
     if args.baseline_eval_dir:
         cmd.extend(["--baseline-eval-dir", args.baseline_eval_dir])
     if args.reuse_task_id:
         cmd.extend(["--reuse-task-id", args.reuse_task_id])
 
-    print(f"[sync-deltaai] uploading verbosely to ClearML ({args.name})...", flush=True)
-    subprocess.run(cmd, env=env, check=True)
+    if not args.follow:
+        p_dead = subprocess.Popen(["/bin/true"])
+        p_dead.wait()
+        cmd.extend(["--watch-pid", str(p_dead.pid)])
+        print(f"[sync-deltaai] uploading verbosely to ClearML ({args.name})...", flush=True)
+        subprocess.run(cmd, env=env, check=True)
+        return 0
+
+    stop = False
+
+    def _on_sig(_s: int, _f: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    tailer_proc = subprocess.Popen(cmd, env=env)
+    try:
+        while not stop:
+            time.sleep(max(5.0, args.sync_interval))
+            _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+            if (local_dir / "run_exit.json").exists():
+                print("[sync-deltaai] detected run_exit.json; performing final sync...", flush=True)
+                time.sleep(3.0)
+                _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+                break
+    finally:
+        time.sleep(4.0)
+        if tailer_proc.poll() is None:
+            tailer_proc.terminate()
+            try:
+                tailer_proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                tailer_proc.kill()
     return 0
 
 

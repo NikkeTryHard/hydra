@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/arch/sm120_opt.hpp"
 #include "hydra3/v72/v72_bnet.hpp"
 #include "hydra3/v72/v72_bnet_trainer.hpp"
@@ -369,7 +370,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
         fin.event_lens = (acfg.enable_event_gru && max_ev > 0) ? d_evl : nullptr;
         fin.event_seq_len = (acfg.enable_event_gru && max_ev > 0) ? max_ev : 0;
         fin.event_stride = (acfg.enable_event_gru && max_ev > 0) ? kV72MaxEvents : 0;
-        if (sm120::v72_use_sm120_opt()) {
+        if (sm120::v72_use_sm120_opt() || gh200::v72_use_gh200_opt()) {
             fin.skip_value_head = true;
             fin.skip_belief_heads = true;
         }

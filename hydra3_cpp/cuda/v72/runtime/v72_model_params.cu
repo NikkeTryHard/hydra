@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "hydra3/kernels/v8_heads_opt.cuh"
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_attnres_qk.hpp"
 #include "hydra3/v72/v72_model.hpp"
 
@@ -819,7 +820,8 @@ void V72ModelWorkspace::allocate(
     if (cublasLtCreate(&cublas_lt) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("V72ModelWorkspace: cublasLtCreate failed");
     }
-    cublas_ws_bytes = 32U * 1024U * 1024U;
+    cublas_ws_bytes =
+        gh200::v72_use_gh200_opt() ? gh200::v72_gh200_cublas_ws_bytes() : (32U * 1024U * 1024U);
     ck(cudaMalloc(&cublas_ws, cublas_ws_bytes), "V72ModelWorkspace cublas_ws");
     (void)cublasSetWorkspace(cublas, cublas_ws, cublas_ws_bytes);
     (void)cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH);
