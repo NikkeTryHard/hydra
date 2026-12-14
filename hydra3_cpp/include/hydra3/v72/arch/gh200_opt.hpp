@@ -22,7 +22,7 @@ namespace hydra3::v72::gh200 {
 [[nodiscard]] bool v72_use_gh200_opt();
 
 // Hopper GH200 backbone chunking policy: preserves full 132-SM WGMMA wave saturation up to
-// B=1024 without splitting into small L2-only micro-chunks that starve 132 Hopper SMs.
+// B=2048 for 14m/18m/21m (F<=1536) and B=1024 for wider F>=2048 models.
 [[nodiscard]] int v72_gh200_backbone_chunk_batch(int batch, int swiglu_ff) noexcept;
 
 // Recommended cuBLASLt workspace size for GH200 Hopper WGMMA split-K / persistent cluster kernels.
@@ -30,7 +30,7 @@ namespace hydra3::v72::gh200 {
 
 // Descriptor-cached, top-32 runtime-autotuned cuBLASLt BF16 WGMMA GEMM (sm_90a isolated).
 // Supports optional C != D fused residual add epilogue (c_in != d_out with beta = 1.0F)
-// and 512 MiB autotune buffer cap for large B=512..2048 GH200 batches.
+// and 1024 MiB autotune buffer cap for large B=512..2048 GH200 batches.
 void lt_gemm_bf16_gh200(
     const V72ModelWorkspace& ws,
     cublasOperation_t op_a,
@@ -50,41 +50,56 @@ void lt_gemm_bf16_gh200(
     cudaStream_t stream
 );
 
-// Direct 16-edge b_graph[H, 16] G1 attention forward & backward (eliminates v8_smolgen_bias
-// expansion and 168 MB/step b_shared / d_b_shared DRAM traffic on GH200).
-struct AttnG1DirectGraphFwdGh200Views {
-    const __nv_bfloat16* q_norm_bf16 = nullptr;  // [B, 39, H*64]
-    const __nv_bfloat16* k_norm_bf16 = nullptr;  // [B, 39, H*64]
+// Fused Hopper sm_90a QK-RMSNorm + Direct 16-edge b_graph[H, 16] G1 Attention Forward & Backward.
+// Eliminates separate v72_qk_rmsnorm_{fwd,bwd} kernels and 100% of q_norm/k_norm/dq_norm/dk_norm
+// (plus optional DF1b attn_raw) HBM traffic, while using persistent per-head CTAs + __constant__
+// 39x39 edge LUT + 1-atomic-per-CTA epilogue to eliminate global atomicAdd contention.
+struct AttnG1FusedQkGraphConfig {
+    int batch = 0;
+    int seq_len = 39;
+    int heads = 6;
+    int head_dim = 64;
+    float rms_eps = 1.0e-5F;
+};
+
+struct AttnG1FusedQkGraphFwdGh200Views {
     const __nv_bfloat16* qgkv_bf16 = nullptr;  // [B, 39, 4*H*64]
+    const __nv_bfloat16* gamma_q_bf16 = nullptr;  // [H*64]
+    const __nv_bfloat16* gamma_k_bf16 = nullptr;  // [H*64]
     const __nv_bfloat16* b_graph_bf16 = nullptr;  // optional [H, 16]
-    __nv_bfloat16* attn_raw_bf16_out = nullptr;  // optional [B, 39, H*64]
+    __nv_bfloat16* attn_raw_bf16_out = nullptr;  // optional [B, 39, H*64] (nullptr for DF1b)
     __nv_bfloat16* out_gated_bf16 = nullptr;  // [B, 39, H*64]
     float* lse_out = nullptr;  // optional [B, H, 39]
+    float* rstd_q_out = nullptr;  // optional [B*39, H]
+    float* rstd_k_out = nullptr;  // optional [B*39, H]
 };
 
-struct AttnG1DirectGraphBwdGh200Views {
-    const __nv_bfloat16* q_norm_bf16 = nullptr;  // [B, 39, H*64]
-    const __nv_bfloat16* k_norm_bf16 = nullptr;  // [B, 39, H*64]
+struct AttnG1FusedQkGraphBwdGh200Views {
     const __nv_bfloat16* qgkv_bf16 = nullptr;  // [B, 39, 4*H*64]
+    const __nv_bfloat16* gamma_q_bf16 = nullptr;  // [H*64]
+    const __nv_bfloat16* gamma_k_bf16 = nullptr;  // [H*64]
     const __nv_bfloat16* b_graph_bf16 = nullptr;  // optional [H, 16]
-    const __nv_bfloat16* attn_raw_bf16 = nullptr;  // [B, 39, H*64]
+    const __nv_bfloat16* attn_raw_bf16 =
+        nullptr;  // optional [B, 39, H*64] (nullptr -> DF1b recompute)
     const float* lse = nullptr;  // [B, H, 39]
+    const float* rstd_q = nullptr;  // optional [B*39, H]
+    const float* rstd_k = nullptr;  // optional [B*39, H]
     const __nv_bfloat16* d_out_gated_bf16 = nullptr;  // [B, 39, H*64]
-    __nv_bfloat16* dq_norm_bf16_out = nullptr;  // [B, 39, H*64]
-    __nv_bfloat16* dk_norm_bf16_out = nullptr;  // [B, 39, H*64]
-    __nv_bfloat16* dqgkv_gv_bf16_out = nullptr;  // [B, 39, 4*H*64]
-    float* d_b_graph_f32_io = nullptr;  // optional [H, 16] atomicAdd
+    __nv_bfloat16* dqgkv_bf16_out = nullptr;  // [B, 39, 4*H*64] (writes all Q,G,K,V grads)
+    float* dgamma_q_f32_io = nullptr;  // optional [H*64] accumulated
+    float* dgamma_k_f32_io = nullptr;  // optional [H*64] accumulated
+    float* d_b_graph_f32_io = nullptr;  // optional [H, 16] accumulated
 };
 
-void launch_v72_attn_g1_direct_graph_fwd_gh200(
-    const AttnG1GraphConfig& cfg,
-    const AttnG1DirectGraphFwdGh200Views& v,
+bool try_launch_v72_attn_g1_fused_qk_graph_fwd_gh200(
+    const AttnG1FusedQkGraphConfig& cfg,
+    const AttnG1FusedQkGraphFwdGh200Views& v,
     cudaStream_t stream
 );
 
-void launch_v72_attn_g1_direct_graph_bwd_gh200(
-    const AttnG1GraphConfig& cfg,
-    const AttnG1DirectGraphBwdGh200Views& v,
+bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
+    const AttnG1FusedQkGraphConfig& cfg,
+    const AttnG1FusedQkGraphBwdGh200Views& v,
     cudaStream_t stream
 );
 
@@ -127,8 +142,8 @@ bool try_launch_v72_rmsnorm_bwd_gh200(
     cudaStream_t stream
 );
 
-// Single-launch fused Event-GRU forward & backward recurrence (eliminates 144 launches/call
-// and 76k+ FP32 SIMT SGEMM calls that starve Hopper's 132 SMs).
+// Single-launch fused Event-GRU forward & backward recurrence (N=8 batch-tile transposed m16n8k16
+// -> 128..256 CTAs saturating all 132 GH200 SMs at B=1024..2048).
 void launch_v72_event_gru_fwd_gh200(
     cublasHandle_t cublas,
     const EventGruConfig& cfg,
@@ -147,7 +162,7 @@ void launch_v72_event_gru_bwd_gh200(
     cudaStream_t stream
 );
 
-// Warp-per-state barrier-free PMA-4 pool fwd/bwd (W<=512, seeds==4, seq<=64).
+// 132-SM high-occupancy PMA-4 pool fwd/bwd & vectorized EditScorer backward (W<=512, seeds==4).
 bool try_launch_v72_pma4_pool_fwd_gh200(
     const Pma4V72Config& cfg,
     const Pma4V72FwdViews& v,
@@ -157,6 +172,12 @@ bool try_launch_v72_pma4_pool_fwd_gh200(
 bool try_launch_v72_pma4_pool_bwd_gh200(
     const Pma4V72Config& cfg,
     const Pma4V72BwdViews& v,
+    cudaStream_t stream
+);
+
+bool try_launch_v72_edit_scorer_bwd_gh200(
+    const EditScorerV72Config& cfg,
+    const EditScorerV72BwdViews& v,
     cudaStream_t stream
 );
 

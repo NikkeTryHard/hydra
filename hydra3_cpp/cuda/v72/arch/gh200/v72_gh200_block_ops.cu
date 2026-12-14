@@ -6,10 +6,12 @@
 #include <cstdint>
 
 #include "hydra3/v72/arch/gh200_opt.hpp"
+#include "v72/arch/gh200/detail/gh200_ptx.cuh"
 
 namespace hydra3::v72::gh200 {
 namespace {
 
+namespace ptx = hydra3::v72::gh200::detail;
 using Bf16 = __nv_bfloat16;
 using Sz = std::size_t;
 using U32 = std::uint32_t;
@@ -17,7 +19,8 @@ using U32 = std::uint32_t;
 constexpr U32 kFullMask = 0xFFFFFFFFU;
 constexpr int kArWarps = 4;
 constexpr int kArThreads = kArWarps * 32;
-constexpr int kGh200MaxChunks = 2;  // 2 * 32 * 8 = 512 max width (exact fit for 14m/18m/21m)
+constexpr int kArHalfWarps = kArThreads / 16;  // 8 rows/CTA for exact W=384 half-warp path
+constexpr int kGh200MaxChunks = 2;  // 2 * 32 * 8 = 512 max width (generic fallback)
 constexpr int kGh200MaxSources = 4;  // exact fit for D<=6 (14m/21m/14m_rec ns<=4)
 
 __device__ __forceinline__ float2 u32_to_f2(U32 u) noexcept {
@@ -36,6 +39,15 @@ __device__ __forceinline__ float warp_sum(float v) noexcept {
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_xor_sync(kFullMask, v, off);
     }
+    return v;
+}
+
+__device__ __forceinline__ float half_warp_sum(float v) noexcept {
+    const U32 mask = ((threadIdx.x & 16U) == 0U) ? 0x0000FFFFU : 0xFFFF0000U;
+    v += __shfl_xor_sync(mask, v, 8);
+    v += __shfl_xor_sync(mask, v, 4);
+    v += __shfl_xor_sync(mask, v, 2);
+    v += __shfl_xor_sync(mask, v, 1);
     return v;
 }
 
@@ -131,9 +143,305 @@ rms_bwd_out_pair(U32 du, U32 xu, U32 gu, float rstd, float coeff, float& dg0, fl
     );
 }
 
+struct Float8 {
+    float v0 = 0.0F;
+    float v1 = 0.0F;
+    float v2 = 0.0F;
+    float v3 = 0.0F;
+    float v4 = 0.0F;
+    float v5 = 0.0F;
+    float v6 = 0.0F;
+    float v7 = 0.0F;
+};
+
+__device__ __forceinline__ void f8_set_u4(Float8& o, uint4 x) {
+    const float2 f0 = u32_to_f2(x.x);
+    const float2 f1 = u32_to_f2(x.y);
+    const float2 f2 = u32_to_f2(x.z);
+    const float2 f3 = u32_to_f2(x.w);
+    o.v0 = f0.x;
+    o.v1 = f0.y;
+    o.v2 = f1.x;
+    o.v3 = f1.y;
+    o.v4 = f2.x;
+    o.v5 = f2.y;
+    o.v6 = f3.x;
+    o.v7 = f3.y;
+}
+
+__device__ __forceinline__ void f8_online_fma(Float8& o, uint4 x, float sa, float sv) {
+    const float2 f0 = u32_to_f2(x.x);
+    const float2 f1 = u32_to_f2(x.y);
+    const float2 f2 = u32_to_f2(x.z);
+    const float2 f3 = u32_to_f2(x.w);
+    o.v0 = fmaf(sv, f0.x, o.v0 * sa);
+    o.v1 = fmaf(sv, f0.y, o.v1 * sa);
+    o.v2 = fmaf(sv, f1.x, o.v2 * sa);
+    o.v3 = fmaf(sv, f1.y, o.v3 * sa);
+    o.v4 = fmaf(sv, f2.x, o.v4 * sa);
+    o.v5 = fmaf(sv, f2.y, o.v5 * sa);
+    o.v6 = fmaf(sv, f3.x, o.v6 * sa);
+    o.v7 = fmaf(sv, f3.y, o.v7 * sa);
+}
+
+__device__ __forceinline__ float f8_finish_ar(
+    Float8& o,
+    float inv_l,
+    bool has_le,
+    uint4 lv,
+    Bf16* ar_dst
+) {
+    o.v0 *= inv_l;
+    o.v1 *= inv_l;
+    o.v2 *= inv_l;
+    o.v3 *= inv_l;
+    o.v4 *= inv_l;
+    o.v5 *= inv_l;
+    o.v6 *= inv_l;
+    o.v7 *= inv_l;
+    if (has_le) {
+        const float2 l0 = u32_to_f2(lv.x);
+        const float2 l1 = u32_to_f2(lv.y);
+        const float2 l2 = u32_to_f2(lv.z);
+        const float2 l3 = u32_to_f2(lv.w);
+        o.v0 += l0.x;
+        o.v1 += l0.y;
+        o.v2 += l1.x;
+        o.v3 += l1.y;
+        o.v4 += l2.x;
+        o.v5 += l2.y;
+        o.v6 += l3.x;
+        o.v7 += l3.y;
+    }
+    if (ar_dst != nullptr) {
+        const U32 u0 = f2_to_u32(o.v0, o.v1);
+        const U32 u1 = f2_to_u32(o.v2, o.v3);
+        const U32 u2 = f2_to_u32(o.v4, o.v5);
+        const U32 u3 = f2_to_u32(o.v6, o.v7);
+        ptx::st_global_v4_u32(ar_dst, make_uint4(u0, u1, u2, u3));
+    }
+    return fmaf(
+        o.v0,
+        o.v0,
+        fmaf(
+            o.v1,
+            o.v1,
+            fmaf(
+                o.v2,
+                o.v2,
+                fmaf(o.v3, o.v3, fmaf(o.v4, o.v4, fmaf(o.v5, o.v5, fmaf(o.v6, o.v6, o.v7 * o.v7))))
+            )
+        )
+    );
+}
+
+__device__ __forceinline__ void f8_store_rms(const Float8& o, uint4 gm, float ln_rstd, Bf16* dst) {
+    const float2 g0 = u32_to_f2(gm.x);
+    const U32 u0 = f2_to_u32(o.v0 * ln_rstd * g0.x, o.v1 * ln_rstd * g0.y);
+    const float2 g1 = u32_to_f2(gm.y);
+    const U32 u1 = f2_to_u32(o.v2 * ln_rstd * g1.x, o.v3 * ln_rstd * g1.y);
+    const float2 g2 = u32_to_f2(gm.z);
+    const U32 u2 = f2_to_u32(o.v4 * ln_rstd * g2.x, o.v5 * ln_rstd * g2.y);
+    const float2 g3 = u32_to_f2(gm.w);
+    const U32 u3 = f2_to_u32(o.v6 * ln_rstd * g3.x, o.v7 * ln_rstd * g3.y);
+    ptx::st_global_v4_u32(dst, make_uint4(u0, u1, u2, u3));
+}
+
+__device__ __forceinline__ void f8_store_red_smem(
+    float (&s_red)[kArHalfWarps][8][48],
+    int hw,
+    int idx,
+    const Float8& a
+) {
+    s_red[hw][0][idx] = a.v0;
+    s_red[hw][1][idx] = a.v1;
+    s_red[hw][2][idx] = a.v2;
+    s_red[hw][3][idx] = a.v3;
+    s_red[hw][4][idx] = a.v4;
+    s_red[hw][5][idx] = a.v5;
+    s_red[hw][6][idx] = a.v6;
+    s_red[hw][7][idx] = a.v7;
+}
+
+__device__ __forceinline__ uint4 attnres_bwd_u4(
+    uint4 xv,
+    uint4 dhv,
+    uint4 qv,
+    uint4 cur,
+    float a,
+    float dz_r,
+    float cs,
+    Float8& dq
+) {
+    const U32 u0 = attnres_bwd_pair(xv.x, dhv.x, qv.x, cur.x, a, dz_r, cs, dq.v0, dq.v1);
+    const U32 u1 = attnres_bwd_pair(xv.y, dhv.y, qv.y, cur.y, a, dz_r, cs, dq.v2, dq.v3);
+    const U32 u2 = attnres_bwd_pair(xv.z, dhv.z, qv.z, cur.z, a, dz_r, cs, dq.v4, dq.v5);
+    const U32 u3 = attnres_bwd_pair(xv.w, dhv.w, qv.w, cur.w, a, dz_r, cs, dq.v6, dq.v7);
+    return make_uint4(u0, u1, u2, u3);
+}
+
+__device__ __forceinline__ uint4
+rms_bwd_out_u4(uint4 dyv, uint4 xv, uint4 gv, float rstd, float coeff, Float8& dg) {
+    const U32 u0 = rms_bwd_out_pair(dyv.x, xv.x, gv.x, rstd, coeff, dg.v0, dg.v1);
+    const U32 u1 = rms_bwd_out_pair(dyv.y, xv.y, gv.y, rstd, coeff, dg.v2, dg.v3);
+    const U32 u2 = rms_bwd_out_pair(dyv.z, xv.z, gv.z, rstd, coeff, dg.v4, dg.v5);
+    const U32 u3 = rms_bwd_out_pair(dyv.w, xv.w, gv.w, rstd, coeff, dg.v6, dg.v7);
+    return make_uint4(u0, u1, u2, u3);
+}
+
 // -----------------------------------------------------------------------------
-// 1. Fused 1-Pass Register-Cached BlockAttnRes + Optional LoopEmb + RMSNorm Fwd
-//    Templated on kSmemCols (48 for W<=384 -> -25% SMEM -> higher occupancy!).
+// 1A. Exact Half-Warp W=384 Online-Softmax BlockAttnRes + RMSNorm Fwd (GH200)
+//     16 lanes x 3 uint4s = 384 exact -> 0 dead lanes (100% ALU), 2.4 KB SMEM
+//     (eliminates s_x SMEM & redundant BF16<->FP32 round-trips), 8 rows/CTA!
+// -----------------------------------------------------------------------------
+template <int kNumSrc>
+__global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel(
+    BlockAttnResV72Config cfg,
+    BlockAttnResRmsNormFwdGh200Views v
+) {
+    __shared__ const Bf16* s_src[kNumSrc];
+    __shared__ uint4 s_q[48];
+    __shared__ uint4 s_g[48];
+    __shared__ uint4 s_le[48];
+    __shared__ float s_logits[kArHalfWarps][kNumSrc];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < kNumSrc; ++s) {
+            s_src[s] = v.sources_bf16[s];
+        }
+    }
+    if (tid < 48) {
+        s_q[tid] = reinterpret_cast<const uint4*>(v.query_bf16)[tid];
+        s_g[tid] = reinterpret_cast<const uint4*>(v.rms_gamma_bf16)[tid];
+        s_le[tid] = (v.loop_emb_opt != nullptr)
+            ? reinterpret_cast<const uint4*>(v.loop_emb_opt)[tid]
+            : uint4{};
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;  // 0..7
+    const int hl = tid & 15;  // 0..15
+    const int row = static_cast<int>(blockIdx.x) * kArHalfWarps + hw;
+    if (row >= cfg.rows) {
+        return;
+    }
+
+    constexpr float kInv384 = 1.0F / 384.0F;
+    const Sz r_off = static_cast<Sz>(row) * 384U;
+    const Sz s_off = static_cast<Sz>(row) * static_cast<Sz>(kNumSrc);
+
+    Float8 o0{};
+    Float8 o1{};
+    Float8 o2{};
+    float m_run = -INFINITY;
+    float l_run = 1.0F;
+
+    {
+        const auto* sp = reinterpret_cast<const uint4*>(s_src[0] + r_off);
+        const uint4 x0 = sp[hl];
+        const uint4 x1 = sp[hl + 16];
+        const uint4 x2 = sp[hl + 32];
+        const float ss = half_warp_sum(sum_sq_u4(x0) + sum_sq_u4(x1) + sum_sq_u4(x2));
+        const float dq = half_warp_sum(
+            dot_u4(x0, s_q[hl]) + dot_u4(x1, s_q[hl + 16]) + dot_u4(x2, s_q[hl + 32])
+        );
+        const float rstd = rsqrtf(ss * kInv384 + cfg.eps);
+        const float sc = dq * rstd;
+        if (hl == 0) {
+            s_logits[hw][0] = sc;
+            if (v.rstd_out != nullptr) {
+                v.rstd_out[s_off] = rstd;
+            }
+        }
+        m_run = sc;
+        f8_set_u4(o0, x0);
+        f8_set_u4(o1, x1);
+        f8_set_u4(o2, x2);
+    }
+
+#pragma unroll 1
+    for (int s = 1; s < kNumSrc; ++s) {
+        const auto* sp = reinterpret_cast<const uint4*>(s_src[s] + r_off);
+        const uint4 x0 = sp[hl];
+        const uint4 x1 = sp[hl + 16];
+        const uint4 x2 = sp[hl + 32];
+
+        const float ss = half_warp_sum(sum_sq_u4(x0) + sum_sq_u4(x1) + sum_sq_u4(x2));
+        const float dq = half_warp_sum(
+            dot_u4(x0, s_q[hl]) + dot_u4(x1, s_q[hl + 16]) + dot_u4(x2, s_q[hl + 32])
+        );
+        const float rstd = rsqrtf(ss * kInv384 + cfg.eps);
+        const float sc = dq * rstd;
+        if (hl == 0) {
+            s_logits[hw][s] = sc;
+            if (v.rstd_out != nullptr) {
+                v.rstd_out[s_off + static_cast<Sz>(s)] = rstd;
+            }
+        }
+
+        const bool grew = (sc > m_run);
+        const float ex = __expf(grew ? (m_run - sc) : (sc - m_run));
+        const float sa = grew ? ex : 1.0F;
+        const float sv = grew ? 1.0F : ex;
+        if (grew) {
+            l_run = fmaf(l_run, ex, 1.0F);
+            m_run = sc;
+        } else {
+            l_run += ex;
+        }
+        f8_online_fma(o0, x0, sa, sv);
+        f8_online_fma(o1, x1, sa, sv);
+        f8_online_fma(o2, x2, sa, sv);
+    }
+
+    const float inv_l = __frcp_rn(l_run);
+    if (hl == 0 && v.alpha_out != nullptr) {
+#pragma unroll
+        for (int s = 0; s < kNumSrc; ++s) {
+            v.alpha_out[s_off + static_cast<Sz>(s)] = __expf(s_logits[hw][s] - m_run) * inv_l;
+        }
+    }
+
+    const bool has_le = (v.loop_emb_opt != nullptr);
+    Bf16* ar_base = (v.ar_out_opt != nullptr) ? (v.ar_out_opt + r_off) : nullptr;
+    float ss_h = 0.0F;
+    ss_h += f8_finish_ar(
+        o0,
+        inv_l,
+        has_le,
+        s_le[hl],
+        (ar_base != nullptr) ? (ar_base + hl * 8) : nullptr
+    );
+    ss_h += f8_finish_ar(
+        o1,
+        inv_l,
+        has_le,
+        s_le[hl + 16],
+        (ar_base != nullptr) ? (ar_base + (hl + 16) * 8) : nullptr
+    );
+    ss_h += f8_finish_ar(
+        o2,
+        inv_l,
+        has_le,
+        s_le[hl + 32],
+        (ar_base != nullptr) ? (ar_base + (hl + 32) * 8) : nullptr
+    );
+
+    const float ln_rstd = rsqrtf(half_warp_sum(ss_h) * kInv384 + cfg.eps);
+    if (hl == 0 && v.ln_rstd_out != nullptr) {
+        v.ln_rstd_out[row] = ln_rstd;
+    }
+
+    Bf16* ln_dst = v.ln_out_bf16 + r_off;
+    f8_store_rms(o0, s_g[hl], ln_rstd, ln_dst + hl * 8);
+    f8_store_rms(o1, s_g[hl + 16], ln_rstd, ln_dst + (hl + 16) * 8);
+    f8_store_rms(o2, s_g[hl + 32], ln_rstd, ln_dst + (hl + 32) * 8);
+}
+
+// -----------------------------------------------------------------------------
+// 1B. Generic W<=512 Fused BlockAttnRes + RMSNorm Fwd Fallback (18m/21m)
 // -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_gh200_kernel(
@@ -141,7 +449,7 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
     BlockAttnResRmsNormFwdGh200Views v
 ) {
     __shared__ const Bf16* s_src[kNumSrc];
-    __shared__ uint4 s_x[kArWarps][kNumSrc][kSmemCols];  // 3..12 KB (W<=384) -> 0 spills!
+    __shared__ uint4 s_x[kArWarps][kNumSrc][kSmemCols];
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
 #pragma unroll
@@ -170,7 +478,6 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
         qw[c] = (idx < vecs) ? *reinterpret_cast<const uint4*>(v.query_bf16 + idx * 8) : uint4{};
     }
 
-    // Load all kNumSrc sources ONCE into SMEM s_x and compute AttnRes logits!
     float logits[kNumSrc];
 #pragma unroll
     for (int s = 0; s < kNumSrc; ++s) {
@@ -224,14 +531,7 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
     for (int c = 0; c < kGh200MaxChunks; ++c) {
         const int idx = lane + c * 32;
         if (idx < vecs) {
-            float o0 = 0.0F;
-            float o1 = 0.0F;
-            float o2 = 0.0F;
-            float o3 = 0.0F;
-            float o4 = 0.0F;
-            float o5 = 0.0F;
-            float o6 = 0.0F;
-            float o7 = 0.0F;
+            float o[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
             for (int s = 0; s < kNumSrc; ++s) {
                 const float a = alpha[s];
@@ -240,14 +540,14 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
                 const float2 f1 = u32_to_f2(xv.y);
                 const float2 f2 = u32_to_f2(xv.z);
                 const float2 f3 = u32_to_f2(xv.w);
-                o0 = fmaf(a, f0.x, o0);
-                o1 = fmaf(a, f0.y, o1);
-                o2 = fmaf(a, f1.x, o2);
-                o3 = fmaf(a, f1.y, o3);
-                o4 = fmaf(a, f2.x, o4);
-                o5 = fmaf(a, f2.y, o5);
-                o6 = fmaf(a, f3.x, o6);
-                o7 = fmaf(a, f3.y, o7);
+                o[0] = fmaf(a, f0.x, o[0]);
+                o[1] = fmaf(a, f0.y, o[1]);
+                o[2] = fmaf(a, f1.x, o[2]);
+                o[3] = fmaf(a, f1.y, o[3]);
+                o[4] = fmaf(a, f2.x, o[4]);
+                o[5] = fmaf(a, f2.y, o[5]);
+                o[6] = fmaf(a, f3.x, o[6]);
+                o[7] = fmaf(a, f3.y, o[7]);
             }
             if (v.loop_emb_opt != nullptr) {
                 const uint4 lv = *reinterpret_cast<const uint4*>(v.loop_emb_opt + idx * 8);
@@ -257,17 +557,17 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
                     return f2_to_u32(pf.x + lf.x, pf.y + lf.y);
                 };
                 h_bf16[c] = make_uint4(
-                    add_l(f2_to_u32(o0, o1), lv.x),
-                    add_l(f2_to_u32(o2, o3), lv.y),
-                    add_l(f2_to_u32(o4, o5), lv.z),
-                    add_l(f2_to_u32(o6, o7), lv.w)
+                    add_l(f2_to_u32(o[0], o[1]), lv.x),
+                    add_l(f2_to_u32(o[2], o[3]), lv.y),
+                    add_l(f2_to_u32(o[4], o[5]), lv.z),
+                    add_l(f2_to_u32(o[6], o[7]), lv.w)
                 );
             } else {
                 h_bf16[c] = make_uint4(
-                    f2_to_u32(o0, o1),
-                    f2_to_u32(o2, o3),
-                    f2_to_u32(o4, o5),
-                    f2_to_u32(o6, o7)
+                    f2_to_u32(o[0], o[1]),
+                    f2_to_u32(o[2], o[3]),
+                    f2_to_u32(o[4], o[5]),
+                    f2_to_u32(o[6], o[7])
                 );
             }
             if (v.ar_out_opt != nullptr) {
@@ -302,9 +602,156 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
 }
 
 // -----------------------------------------------------------------------------
-// 2. Low-Register Bank-Conflict-Free 1-Pass SMEM-Cached BlockAttnRes BF16 Bwd
-//    Pair-by-pair unpack cuts registers 96 -> ~56 (~1.8x occupancy) + kSmemCols=48
-//    for W<=384 cuts SMEM 16 KB -> 12 KB with STACK: 0!
+// 2A. Exact Half-Warp W=384 BlockAttnRes BF16 Backward (GH200)
+//     16 lanes x 3 uint4s = 384 exact -> 0 dead lanes, SMEM-cached s_q[48],
+//     8 rows/CTA, fire-and-forget red.global.v4.f32 epilogue, STACK: 0!
+// -----------------------------------------------------------------------------
+template <int kNumSrc>
+__global__ void __launch_bounds__(kArThreads, 4) v72_block_attnres_bwd_bf16_gh200_w384_kernel(
+    BlockAttnResV72Config cfg,
+    BlockAttnResV72BwdBf16Views v,
+    BlockAttnResBwdGh200Opts opts
+) {
+    __shared__ const Bf16* s_src[kNumSrc];
+    __shared__ Bf16* s_dsrc[kNumSrc];
+    __shared__ uint4 s_q[48];
+    __shared__ float s_dalpha[kArHalfWarps][kNumSrc];
+    __shared__ float s_qdot[kArHalfWarps][kNumSrc];
+
+    union BwdSmemW384 {
+        uint4 s_x[kArHalfWarps][kNumSrc][48];  // 6..24 KB (fits 8 CTAs/SM on Hopper 228 KiB!)
+        float s_red[kArHalfWarps][8][48];  // 12 KB epilogue reduction
+    };
+
+    __shared__ BwdSmemW384 smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kNumSrc) {
+        s_src[tid] = v.sources_bf16[tid];
+        s_dsrc[tid] = v.d_sources_bf16_io[tid];
+    }
+    if (tid < 48) {
+        s_q[tid] = reinterpret_cast<const uint4*>(v.query_bf16)[tid];
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
+    constexpr float kInv384 = 1.0F / 384.0F;
+    const int total_hw = static_cast<int>(gridDim.x) * kArHalfWarps;
+    const int global_hw = static_cast<int>(blockIdx.x) * kArHalfWarps + hw;
+
+    Float8 dq0{};
+    Float8 dq1{};
+    Float8 dq2{};
+
+    for (int row = global_hw; row < cfg.rows; row += total_hw) {
+        const Sz r_off = static_cast<Sz>(row) * 384U;
+        const Sz s_off = static_cast<Sz>(row) * static_cast<Sz>(kNumSrc);
+        const auto* dhp = reinterpret_cast<const uint4*>(v.d_out_bf16 + r_off);
+
+        const uint4 dh0 = dhp[hl];
+        const uint4 dh1 = dhp[hl + 16];
+        const uint4 dh2 = dhp[hl + 32];
+
+#pragma unroll 1
+        for (int s = 0; s < kNumSrc; ++s) {
+            const auto* sp = reinterpret_cast<const uint4*>(s_src[s] + r_off);
+            const uint4 x0 = sp[hl];
+            const uint4 x1 = sp[hl + 16];
+            const uint4 x2 = sp[hl + 32];
+            smem.s_x[hw][s][hl] = x0;
+            smem.s_x[hw][s][hl + 16] = x1;
+            smem.s_x[hw][s][hl + 32] = x2;
+            const float da = half_warp_sum(dot_u4(dh0, x0) + dot_u4(dh1, x1) + dot_u4(dh2, x2));
+            const float qd = half_warp_sum(
+                dot_u4(s_q[hl], x0) + dot_u4(s_q[hl + 16], x1) + dot_u4(s_q[hl + 32], x2)
+            );
+            if (hl == 0) {
+                s_dalpha[hw][s] = da;
+                s_qdot[hw][s] = qd;
+            }
+        }
+        __syncwarp();
+
+        float m = 0.0F;
+#pragma unroll
+        for (int s = 0; s < kNumSrc; ++s) {
+            m = fmaf(__ldg(v.alpha + s_off + static_cast<Sz>(s)), s_dalpha[hw][s], m);
+        }
+
+#pragma unroll 1
+        for (int s = 0; s < kNumSrc; ++s) {
+            const float a = __ldg(v.alpha + s_off + static_cast<Sz>(s));
+            const float r = __ldg(v.rstd + s_off + static_cast<Sz>(s));
+            const float dz_r = a * (s_dalpha[hw][s] - m) * r;
+            const float cs = dz_r * r * r * s_qdot[hw][s] * kInv384;
+            Bf16* dvp = s_dsrc[s] + r_off;
+            const bool use_skip =
+                (!opts.overwrite_all && (s == kNumSrc - 1) && opts.last_skip_src_opt != nullptr);
+            const Bf16* cur_base = use_skip ? (opts.last_skip_src_opt + r_off) : dvp;
+
+            {
+                const int idx = hl;
+                const int col = idx * 8;
+                const uint4 cur =
+                    opts.overwrite_all ? uint4{} : *reinterpret_cast<const uint4*>(cur_base + col);
+                ptx::st_global_v4_u32(
+                    dvp + col,
+                    attnres_bwd_u4(smem.s_x[hw][s][idx], dh0, s_q[idx], cur, a, dz_r, cs, dq0)
+                );
+            }
+            {
+                const int idx = hl + 16;
+                const int col = idx * 8;
+                const uint4 cur =
+                    opts.overwrite_all ? uint4{} : *reinterpret_cast<const uint4*>(cur_base + col);
+                ptx::st_global_v4_u32(
+                    dvp + col,
+                    attnres_bwd_u4(smem.s_x[hw][s][idx], dh1, s_q[idx], cur, a, dz_r, cs, dq1)
+                );
+            }
+            {
+                const int idx = hl + 32;
+                const int col = idx * 8;
+                const uint4 cur =
+                    opts.overwrite_all ? uint4{} : *reinterpret_cast<const uint4*>(cur_base + col);
+                ptx::st_global_v4_u32(
+                    dvp + col,
+                    attnres_bwd_u4(smem.s_x[hw][s][idx], dh2, s_q[idx], cur, a, dz_r, cs, dq2)
+                );
+            }
+        }
+    }
+
+    if (v.d_query_f32_io != nullptr) {
+        __syncthreads();
+        f8_store_red_smem(smem.s_red, hw, hl, dq0);
+        f8_store_red_smem(smem.s_red, hw, hl + 16, dq1);
+        f8_store_red_smem(smem.s_red, hw, hl + 32, dq2);
+        __syncthreads();
+        if (tid < 96) {
+            const int j0 = tid * 4;
+            const int idx = j0 >> 3;
+            const int k0 = j0 & 7;
+            float t0 = 0.0F;
+            float t1 = 0.0F;
+            float t2 = 0.0F;
+            float t3 = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kArHalfWarps; ++w) {
+                t0 += smem.s_red[w][k0][idx];
+                t1 += smem.s_red[w][k0 + 1][idx];
+                t2 += smem.s_red[w][k0 + 2][idx];
+                t3 += smem.s_red[w][k0 + 3][idx];
+            }
+            ptx::red_global_add_v4_f32(v.d_query_f32_io + j0, t0, t1, t2, t3);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2B. Generic W<=512 BlockAttnRes BF16 Backward Fallback (18m/21m)
 // -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh200_kernel(
@@ -316,8 +763,8 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh20
     __shared__ Bf16* s_dsrc[kNumSrc];
 
     union BwdSmem {
-        uint4 s_x[kArWarps][kNumSrc][kSmemCols];  // 3..12 KB (W<=384) during row loop
-        float s_red[kArWarps][8][kSmemCols];  // 6..8 KB during final 1-barrier reduction
+        uint4 s_x[kArWarps][kNumSrc][kSmemCols];
+        float s_red[kArWarps][8][kSmemCols];
     };
 
     __shared__ BwdSmem smem;
@@ -339,14 +786,7 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh20
     const int total_warps = static_cast<int>(gridDim.x) * kArWarps;
     const int global_warp = static_cast<int>(blockIdx.x) * kArWarps + warp;
 
-    float dq_acc[kGh200MaxChunks][8];
-#pragma unroll
-    for (int c = 0; c < kGh200MaxChunks; ++c) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            dq_acc[c][k] = 0.0F;
-        }
-    }
+    float dq_acc[kGh200MaxChunks][8]{};
 
     for (int row = global_warp; row < cfg.rows; row += total_warps) {
         const Sz r_off = static_cast<Sz>(row) * static_cast<Sz>(cfg.width);
@@ -460,7 +900,7 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh20
     }
 
     if (v.d_query_f32_io != nullptr) {
-        __syncthreads();  // Ensure all warps finish reading smem.s_x before aliasing smem.s_red!
+        __syncthreads();
 #pragma unroll
         for (int c = 0; c < kGh200MaxChunks; ++c) {
             const int idx = lane + c * 32;
@@ -483,14 +923,108 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh20
 }
 
 // -----------------------------------------------------------------------------
-// 3. Zero-SMEM-Atomic Low-Register Persistent RMSNorm Backward (W<=512)
-//    Pair-by-pair unpack + L1 __ldg gamma cuts registers 80 -> ~66 (7 blocks/SM) with STACK: 0!
+// 3A. Exact Half-Warp W=384 Persistent RMSNorm Backward (GH200)
+//     16 lanes x 3 uint4s = 384 exact -> 0 dead lanes, SMEM s_g[48], red.v4 epilogue!
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(kArThreads, 4) v72_rmsnorm_bwd_gh200_w384_kernel(
+    RmsNormV72Config cfg,
+    RmsNormV72BwdViews v
+) {
+    __shared__ uint4 s_g[48];
+    __shared__ float s_red[kArHalfWarps][8][48];  // 12 KB, 0 bank conflicts
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 48) {
+        s_g[tid] = reinterpret_cast<const uint4*>(v.gamma)[tid];
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
+    constexpr float kInv384 = 1.0F / 384.0F;
+    const int total_hw = static_cast<int>(gridDim.x) * kArHalfWarps;
+    const int global_hw = static_cast<int>(blockIdx.x) * kArHalfWarps + hw;
+
+    Float8 dg0{};
+    Float8 dg1{};
+    Float8 dg2{};
+
+    for (int row = global_hw; row < cfg.rows; row += total_hw) {
+        const Sz off = static_cast<Sz>(row) * 384U;
+        const auto* dy8 = reinterpret_cast<const uint4*>(v.d_y + off);
+        const auto* x8 = reinterpret_cast<const uint4*>(v.x_in + off);
+        Bf16* dx_base = v.d_x_out + off;
+        const float rstd = v.rstd[row];
+
+        const uint4 dy0 = dy8[hl];
+        const uint4 x0 = x8[hl];
+        const uint4 dy1 = dy8[hl + 16];
+        const uint4 x1 = x8[hl + 16];
+        const uint4 dy2 = dy8[hl + 32];
+        const uint4 x2 = x8[hl + 32];
+
+        float dot = 0.0F;
+        {
+            const uint4 gv = s_g[hl];
+            dot += rms_bwd_dot_pair(dy0.x, x0.x, gv.x) + rms_bwd_dot_pair(dy0.y, x0.y, gv.y) +
+                rms_bwd_dot_pair(dy0.z, x0.z, gv.z) + rms_bwd_dot_pair(dy0.w, x0.w, gv.w);
+        }
+        {
+            const uint4 gv = s_g[hl + 16];
+            dot += rms_bwd_dot_pair(dy1.x, x1.x, gv.x) + rms_bwd_dot_pair(dy1.y, x1.y, gv.y) +
+                rms_bwd_dot_pair(dy1.z, x1.z, gv.z) + rms_bwd_dot_pair(dy1.w, x1.w, gv.w);
+        }
+        {
+            const uint4 gv = s_g[hl + 32];
+            dot += rms_bwd_dot_pair(dy2.x, x2.x, gv.x) + rms_bwd_dot_pair(dy2.y, x2.y, gv.y) +
+                rms_bwd_dot_pair(dy2.z, x2.z, gv.z) + rms_bwd_dot_pair(dy2.w, x2.w, gv.w);
+        }
+        const float coeff = half_warp_sum(dot) * (rstd * rstd * rstd) * kInv384;
+
+        ptx::st_global_v4_u32(dx_base + hl * 8, rms_bwd_out_u4(dy0, x0, s_g[hl], rstd, coeff, dg0));
+        ptx::st_global_v4_u32(
+            dx_base + (hl + 16) * 8,
+            rms_bwd_out_u4(dy1, x1, s_g[hl + 16], rstd, coeff, dg1)
+        );
+        ptx::st_global_v4_u32(
+            dx_base + (hl + 32) * 8,
+            rms_bwd_out_u4(dy2, x2, s_g[hl + 32], rstd, coeff, dg2)
+        );
+    }
+
+    if (v.d_gamma_f32_acc != nullptr) {
+        f8_store_red_smem(s_red, hw, hl, dg0);
+        f8_store_red_smem(s_red, hw, hl + 16, dg1);
+        f8_store_red_smem(s_red, hw, hl + 32, dg2);
+        __syncthreads();
+        if (tid < 96) {
+            const int j0 = tid * 4;
+            const int idx = j0 >> 3;
+            const int k0 = j0 & 7;
+            float t0 = 0.0F;
+            float t1 = 0.0F;
+            float t2 = 0.0F;
+            float t3 = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kArHalfWarps; ++w) {
+                t0 += s_red[w][k0][idx];
+                t1 += s_red[w][k0 + 1][idx];
+                t2 += s_red[w][k0 + 2][idx];
+                t3 += s_red[w][k0 + 3][idx];
+            }
+            ptx::red_global_add_v4_f32(v.d_gamma_f32_acc + j0, t0, t1, t2, t3);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3B. Generic W<=512 Persistent RMSNorm Backward Fallback (18m/21m)
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_gh200_kernel(
     RmsNormV72Config cfg,
     RmsNormV72BwdViews v
 ) {
-    __shared__ float s_red[kArWarps][8][64];  // 8 KB, zero bank conflicts, 1 barrier!
+    __shared__ float s_red[kArWarps][8][64];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -499,14 +1033,7 @@ __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_gh200_kernel(
     const int total_warps = static_cast<int>(gridDim.x) * kArWarps;
     const int global_warp = static_cast<int>(blockIdx.x) * kArWarps + warp;
 
-    float dg_acc[kGh200MaxChunks][8];
-#pragma unroll
-    for (int c = 0; c < kGh200MaxChunks; ++c) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            dg_acc[c][k] = 0.0F;
-        }
-    }
+    float dg_acc[kGh200MaxChunks][8]{};
 
     for (int row = global_warp; row < cfg.rows; row += total_warps) {
         const Sz off = static_cast<Sz>(row) * static_cast<Sz>(cfg.width);
@@ -616,6 +1143,31 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
         v.rms_gamma_bf16 == nullptr || v.ln_out_bf16 == nullptr) {
         return false;
     }
+    if (cfg.width == 384 && ptx::al16(v.query_bf16) && ptx::al16(v.rms_gamma_bf16) &&
+        ptx::al16(v.ln_out_bf16) && ptx::al16(v.ar_out_opt) && ptx::al16(v.loop_emb_opt)) {
+        const unsigned int blocks =
+            static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
+        switch (cfg.num_sources) {
+            case 1:
+                v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel<1>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+                return true;
+            case 2:
+                v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel<2>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+                return true;
+            case 3:
+                v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel<3>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+                return true;
+            case 4:
+                v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel<4>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+                return true;
+            default:
+                break;
+        }
+    }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
     const bool w384 = (cfg.width <= 384);
     switch (cfg.num_sources) {
@@ -671,9 +1223,37 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
         v.d_out_bf16 == nullptr || v.alpha == nullptr || v.rstd == nullptr) {
         return false;
     }
+    const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
+    if (cfg.width == 384 && ptx::al16(v.query_bf16) && ptx::al16(v.d_out_bf16) &&
+        ptx::al16(v.d_query_f32_io)) {
+        const unsigned int need =
+            static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
+        const unsigned int max_b = sm * 4U;
+        const unsigned int blocks = (need < max_b) ? need : max_b;
+        switch (cfg.num_sources) {
+            case 1:
+                v72_block_attnres_bwd_bf16_gh200_w384_kernel<1>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+                return true;
+            case 2:
+                v72_block_attnres_bwd_bf16_gh200_w384_kernel<2>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+                return true;
+            case 3:
+                v72_block_attnres_bwd_bf16_gh200_w384_kernel<3>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+                return true;
+            case 4:
+                v72_block_attnres_bwd_bf16_gh200_w384_kernel<4>
+                    <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
+                return true;
+            default:
+                break;
+        }
+    }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    const unsigned int max_blocks = 792U;  // Exact 1 full wave (6 blocks/SM * 132 SMs on GH200)
+    const unsigned int max_blocks = sm * 6U;
     const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
     const bool w384 = (cfg.width <= 384);
     switch (cfg.num_sources) {
@@ -728,9 +1308,19 @@ bool try_launch_v72_rmsnorm_bwd_gh200(
         v.d_x_out == nullptr) {
         return false;
     }
+    const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
+    if (cfg.width == 384 && ptx::al16(v.d_y) && ptx::al16(v.x_in) && ptx::al16(v.gamma) &&
+        ptx::al16(v.d_x_out) && ptx::al16(v.d_gamma_f32_acc)) {
+        const unsigned int need =
+            static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
+        const unsigned int max_b = sm * 4U;
+        const unsigned int blocks = (need < max_b) ? need : max_b;
+        v72_rmsnorm_bwd_gh200_w384_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+        return true;
+    }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    const unsigned int max_blocks = 924U;  // Exact 1 full wave (7 blocks/SM * 132 SMs on GH200)
+    const unsigned int max_blocks = sm * 7U;
     const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
     v72_rmsnorm_bwd_gh200_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
     return true;

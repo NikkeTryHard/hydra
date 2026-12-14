@@ -993,13 +993,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     const bool use_gh200 = gh200::v72_use_gh200_opt();
     // Keep packed batch inside RTX 5070's 48 MB L2 cache sweet spot (B_eff <= 192 -> ffn_gu+act <= 46 MB!).
     // Above B=96, K=2 packing evicts ffn_gu/qgkv out of L2 and slows every memory-bound kernel by 15-45%.
-    // On GH200 (132 SMs, 4.8 TB/s HBM3e, 120 GB), pack K=2 up to B=512 (B_eff<=1024) to saturate Hopper WGMMA.
+    // On GH200 (132 SMs, 4.8 TB/s HBM3e, 97.9 GB), pack K=2 up to B=1024 (B_eff<=2048) to saturate
+    // Hopper WGMMA with minimal split-K and double active CTAs on Event-GRU/PMA-4/EditScorer.
     bool pack2_enabled = false;
-    if ((use_sm120 && B <= 96 && T >= 2) || (use_gh200 && B <= 512 && T >= 2)) {
+    if ((use_sm120 && B <= 96 && T >= 2) || (use_gh200 && B <= 1024 && T >= 2)) {
         std::size_t free_b = 0U;
         std::size_t total_b = 0U;
         const std::size_t min_free =
-            use_gh200 ? (std::size_t{8192U} << 20U) : (std::size_t{2048U} << 20U);
+            use_gh200 ? (std::size_t{16384U} << 20U) : (std::size_t{2048U} << 20U);
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             pack2_enabled = (free_b >= min_free);
         }

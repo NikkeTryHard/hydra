@@ -167,7 +167,7 @@ Gh200LtPlan build_heuristic_plan(
     const std::size_t c_bytes =
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
     p.eligible = fixed_shape && (flops >= (std::size_t{64U} << 20U)) &&
-        ((a_bytes + b_bytes + c_bytes) <= (std::size_t{512U} << 20U));
+        ((a_bytes + b_bytes + c_bytes) <= (std::size_t{1024U} << 20U));
     return p;
 }
 

@@ -721,26 +721,48 @@ void v72_model_backward_and_loss(
             cudaMemsetAsync(ws.d_glob_proj_f32, 0, static_cast<Sz>(B) * wu * 4U, stream),
             "v72 zero dgp"
         );
-        launch_v72_edit_scorer_bwd(
-            {B, W},
-            {in.desc_i8,
-             in.offsets,
-             in.legal_count,
-             ws.sc_hpre,
-             ws.d_sc_hact,
-             ws.d_tile_prim_f32,
-             ws.d_tile_edit_f32,
-             ws.d_seat_proj_f32,
-             ws.d_glob_proj_f32,
-             params.grad.kind_emb,
-             params.grad.scal_emb,
-             params.grad.null_prim,
-             params.grad.null_seat,
-             params.grad.edit_cnt_emb,
-             params.grad.edit_red_emb,
-             params.grad.b_scorer},
-            stream
-        );
+        if (!(use_gh200 &&
+              gh200::try_launch_v72_edit_scorer_bwd_gh200(
+                  {B, W},
+                  {in.desc_i8,
+                   in.offsets,
+                   in.legal_count,
+                   ws.sc_hpre,
+                   ws.d_sc_hact,
+                   ws.d_tile_prim_f32,
+                   ws.d_tile_edit_f32,
+                   ws.d_seat_proj_f32,
+                   ws.d_glob_proj_f32,
+                   params.grad.kind_emb,
+                   params.grad.scal_emb,
+                   params.grad.null_prim,
+                   params.grad.null_seat,
+                   params.grad.edit_cnt_emb,
+                   params.grad.edit_red_emb,
+                   params.grad.b_scorer},
+                  stream
+              ))) {
+            launch_v72_edit_scorer_bwd(
+                {B, W},
+                {in.desc_i8,
+                 in.offsets,
+                 in.legal_count,
+                 ws.sc_hpre,
+                 ws.d_sc_hact,
+                 ws.d_tile_prim_f32,
+                 ws.d_tile_edit_f32,
+                 ws.d_seat_proj_f32,
+                 ws.d_glob_proj_f32,
+                 params.grad.kind_emb,
+                 params.grad.scal_emb,
+                 params.grad.null_prim,
+                 params.grad.null_seat,
+                 params.grad.edit_cnt_emb,
+                 params.grad.edit_red_emb,
+                 params.grad.b_scorer},
+                stream
+            );
+        }
 
         launch_v72_f32_to_bf16(
             ws.d_tile_prim_f32,
@@ -1486,75 +1508,80 @@ void v72_model_backward_and_loss(
             detail::gemm_dx_bf16(ws, rc, W, W, d_delta_attn, lp.w_o, ws.d_tmp_w0);
 
             const bool want_bgraph = (cfg.enable_graph_bias && lp.b_graph != nullptr);
-            if (use_sm120) {
-                sm120::launch_v72_attn_g1_direct_graph_bwd_sm120(
-                    {bc, S, H, cfg.head_dim},
-                    {ws.q_norm[l] + r0 * wu,
-                     ws.k_norm[l] + r0 * wu,
-                     ws.qgkv[l] + r0 * 4U * wu,
+            const bool fused_qk_bwd_gh200 =
+                use_gh200 &&
+                gh200::try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
+                    {bc, S, H, cfg.head_dim, cfg.rms_eps},
+                    {ws.qgkv[l] + r0 * 4U * wu,
+                     lp.gamma_q,
+                     lp.gamma_k,
                      want_bgraph ? lp.b_graph : nullptr,
-                     ws.attn_raw[l] + r0 * wu,
+                     nullptr,  // DF1b zero-HBM attn_raw recompute matching GH200 fwd!
                      ws.attn_lse[l] + r0 * hu,
+                     ws.rstd_q[l] + r0 * hu,
+                     ws.rstd_k[l] + r0 * hu,
                      ws.d_tmp_w0,
-                     ws.d_tmp_w1,
-                     ws.d_tmp_f,
                      ws.d_tmp_4w,
+                     lg.gamma_q,
+                     lg.gamma_k,
                      want_bgraph ? lg.b_graph : nullptr},
                     stream
                 );
-            } else if (use_gh200) {
-                gh200::launch_v72_attn_g1_direct_graph_bwd_gh200(
-                    {bc, S, H, cfg.head_dim},
-                    {ws.q_norm[l] + r0 * wu,
-                     ws.k_norm[l] + r0 * wu,
-                     ws.qgkv[l] + r0 * 4U * wu,
-                     want_bgraph ? lp.b_graph : nullptr,
-                     ws.attn_raw[l] + r0 * wu,
-                     ws.attn_lse[l] + r0 * hu,
-                     ws.d_tmp_w0,
-                     ws.d_tmp_w1,
-                     ws.d_tmp_f,
-                     ws.d_tmp_4w,
-                     want_bgraph ? lg.b_graph : nullptr},
-                    stream
-                );
-            } else {
-                launch_v72_attn_g1_graph_bwd(
-                    {bc, S, H, cfg.head_dim},
-                    {ws.q_norm[l] + r0 * wu,
-                     ws.k_norm[l] + r0 * wu,
-                     ws.qgkv[l] + r0 * 4U * wu,
-                     want_bgraph ? ws.b_shared[l] : nullptr,
-                     ws.attn_raw[l] + r0 * wu,
-                     ws.attn_lse[l] + r0 * hu,
-                     ws.d_tmp_w0,
-                     ws.d_tmp_w1,
-                     ws.d_tmp_f,
-                     ws.d_tmp_4w,
-                     want_bgraph ? ws.d_b_shared_f32 : nullptr},
-                    stream
-                );
-                if (want_bgraph) {
-                    hydra3::kernels::v8::SmolgenBiasConfig bcfg{bc, H, S, 0};
-                    hydra3::kernels::v8::SmolgenBiasBwdViews
-                        bbv{ws.d_b_shared_f32, nullptr, nullptr, nullptr, nullptr, lg.b_graph};
-                    hydra3::kernels::v8::launch_v8_smolgen_bias_bwd(bcfg, bbv, stream);
+            if (!fused_qk_bwd_gh200) {
+                if (use_sm120) {
+                    sm120::launch_v72_attn_g1_direct_graph_bwd_sm120(
+                        {bc, S, H, cfg.head_dim},
+                        {ws.q_norm[l] + r0 * wu,
+                         ws.k_norm[l] + r0 * wu,
+                         ws.qgkv[l] + r0 * 4U * wu,
+                         want_bgraph ? lp.b_graph : nullptr,
+                         ws.attn_raw[l] + r0 * wu,
+                         ws.attn_lse[l] + r0 * hu,
+                         ws.d_tmp_w0,
+                         ws.d_tmp_w1,
+                         ws.d_tmp_f,
+                         ws.d_tmp_4w,
+                         want_bgraph ? lg.b_graph : nullptr},
+                        stream
+                    );
+                } else {
+                    launch_v72_attn_g1_graph_bwd(
+                        {bc, S, H, cfg.head_dim},
+                        {ws.q_norm[l] + r0 * wu,
+                         ws.k_norm[l] + r0 * wu,
+                         ws.qgkv[l] + r0 * 4U * wu,
+                         want_bgraph ? ws.b_shared[l] : nullptr,
+                         ws.attn_raw[l] + r0 * wu,
+                         ws.attn_lse[l] + r0 * hu,
+                         ws.d_tmp_w0,
+                         ws.d_tmp_w1,
+                         ws.d_tmp_f,
+                         ws.d_tmp_4w,
+                         want_bgraph ? ws.d_b_shared_f32 : nullptr},
+                        stream
+                    );
+                    if (want_bgraph) {
+                        hydra3::kernels::v8::SmolgenBiasConfig bcfg{bc, H, S, 0};
+                        hydra3::kernels::v8::SmolgenBiasBwdViews
+                            bbv{ws.d_b_shared_f32, nullptr, nullptr, nullptr, nullptr, lg.b_graph};
+                        hydra3::kernels::v8::launch_v8_smolgen_bias_bwd(bcfg, bbv, stream);
+                    }
                 }
+                launch_v72_qk_rmsnorm_bwd(
+                    {rc, H, cfg.head_dim, cfg.rms_eps},
+                    {ws.d_tmp_w1,
+                     ws.d_tmp_f,
+                     ws.qgkv[l] + r0 * 4U * wu,
+                     lp.gamma_q,
+                     lp.gamma_k,
+                     ws.rstd_q[l] + r0 * hu,
+                     ws.rstd_k[l] + r0 * hu,
+                     ws.d_tmp_4w,
+                     lg.gamma_q,
+                     lg.gamma_k},
+                    stream
+                );
             }
-            launch_v72_qk_rmsnorm_bwd(
-                {rc, H, cfg.head_dim, cfg.rms_eps},
-                {ws.d_tmp_w1,
-                 ws.d_tmp_f,
-                 ws.qgkv[l] + r0 * 4U * wu,
-                 lp.gamma_q,
-                 lp.gamma_k,
-                 ws.rstd_q[l] + r0 * hu,
-                 ws.rstd_k[l] + r0 * hu,
-                 ws.d_tmp_4w,
-                 lg.gamma_q,
-                 lg.gamma_k},
-                stream
-            );
             detail::gemm_dw_bf16_accum_f32(
                 ws,
                 rc,

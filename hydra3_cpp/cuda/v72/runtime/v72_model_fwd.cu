@@ -515,67 +515,72 @@ void v72_model_forward(
                 );
             }
             detail::gemm_fwd_bf16(ws, rc, 4 * W, W, ln_attn_c, lp.w_qgkv, qgkv_c);
-            launch_v72_qk_rmsnorm_fwd(
-                {rc, H, cfg.head_dim, cfg.rms_eps},
-                {qgkv_c,
-                 lp.gamma_q,
-                 lp.gamma_k,
-                 q_norm_c,
-                 k_norm_c,
-                 save_bwd ? (ws.rstd_q[ls] + r0 * hu) : nullptr,
-                 save_bwd ? (ws.rstd_k[ls] + r0 * hu) : nullptr},
-                stream
-            );
+            const bool fused_qk_gh200 =
+                use_gh200 &&
+                gh200::try_launch_v72_attn_g1_fused_qk_graph_fwd_gh200(
+                    {bc, S, H, cfg.head_dim, cfg.rms_eps},
+                    {qgkv_c,
+                     lp.gamma_q,
+                     lp.gamma_k,
+                     (cfg.enable_graph_bias && lp.b_graph != nullptr) ? lp.b_graph : nullptr,
+                     nullptr,  // DF1b zero-HBM attn_raw recompute in GH200 bwd!
+                     attn_gated_c,
+                     attn_lse_c,
+                     save_bwd ? (ws.rstd_q[ls] + r0 * hu) : nullptr,
+                     save_bwd ? (ws.rstd_k[ls] + r0 * hu) : nullptr},
+                    stream
+                );
+            if (!fused_qk_gh200) {
+                launch_v72_qk_rmsnorm_fwd(
+                    {rc, H, cfg.head_dim, cfg.rms_eps},
+                    {qgkv_c,
+                     lp.gamma_q,
+                     lp.gamma_k,
+                     q_norm_c,
+                     k_norm_c,
+                     save_bwd ? (ws.rstd_q[ls] + r0 * hu) : nullptr,
+                     save_bwd ? (ws.rstd_k[ls] + r0 * hu) : nullptr},
+                    stream
+                );
 
-            if (use_sm120) {
-                sm120::launch_v72_attn_g1_direct_graph_fwd_sm120(
-                    {bc, S, H, cfg.head_dim},
-                    {q_norm_c,
-                     k_norm_c,
-                     qgkv_c,
-                     (cfg.enable_graph_bias && lp.b_graph != nullptr) ? lp.b_graph : nullptr,
-                     attn_raw_c,
-                     attn_gated_c,
-                     attn_lse_c},
-                    stream
-                );
-            } else if (use_gh200) {
-                gh200::launch_v72_attn_g1_direct_graph_fwd_gh200(
-                    {bc, S, H, cfg.head_dim},
-                    {q_norm_c,
-                     k_norm_c,
-                     qgkv_c,
-                     (cfg.enable_graph_bias && lp.b_graph != nullptr) ? lp.b_graph : nullptr,
-                     attn_raw_c,
-                     attn_gated_c,
-                     attn_lse_c},
-                    stream
-                );
-            } else {
-                const Bf16* bias_ptr = nullptr;
-                if (cfg.enable_graph_bias && lp.b_graph != nullptr) {
-                    hydra3::kernels::v8::SmolgenBiasConfig bcfg{bc, H, S, 0};
-                    hydra3::kernels::v8::SmolgenBiasFwdViews bfv{
-                        nullptr,
-                        nullptr,
-                        lp.b_graph,
-                        ws.b_shared[ls]
-                    };
-                    hydra3::kernels::v8::launch_v8_smolgen_bias_fwd(bcfg, bfv, stream);
-                    bias_ptr = ws.b_shared[ls];
+                if (use_sm120) {
+                    sm120::launch_v72_attn_g1_direct_graph_fwd_sm120(
+                        {bc, S, H, cfg.head_dim},
+                        {q_norm_c,
+                         k_norm_c,
+                         qgkv_c,
+                         (cfg.enable_graph_bias && lp.b_graph != nullptr) ? lp.b_graph : nullptr,
+                         attn_raw_c,
+                         attn_gated_c,
+                         attn_lse_c},
+                        stream
+                    );
+                } else {
+                    const Bf16* bias_ptr = nullptr;
+                    if (cfg.enable_graph_bias && lp.b_graph != nullptr) {
+                        hydra3::kernels::v8::SmolgenBiasConfig bcfg{bc, H, S, 0};
+                        hydra3::kernels::v8::SmolgenBiasFwdViews bfv{
+                            nullptr,
+                            nullptr,
+                            lp.b_graph,
+                            ws.b_shared[ls]
+                        };
+                        hydra3::kernels::v8::launch_v8_smolgen_bias_fwd(bcfg, bfv, stream);
+                        bias_ptr = ws.b_shared[ls];
+                    }
+
+                    launch_v72_attn_g1_graph_fwd(
+                        {bc, S, H, cfg.head_dim},
+                        {q_norm_c,
+                         k_norm_c,
+                         qgkv_c,
+                         bias_ptr,
+                         save_bwd ? attn_raw_c : ws.attn_raw[0],
+                         attn_gated_c,
+                         save_bwd ? attn_lse_c : ws.attn_lse[0]},
+                        stream
+                    );
                 }
-
-                launch_v72_attn_g1_graph_fwd(
-                    {bc, S, H, cfg.head_dim},
-                    {q_norm_c,
-                     k_norm_c,
-                     qgkv_c,
-                     bias_ptr,
-                     save_bwd ? attn_raw_c : ws.attn_raw[0],
-                     attn_gated_c,
-                     save_bwd ? attn_lse_c : ws.attn_lse[0]},
-                    stream
-                );
             }
 
             // Output projection W_o -> res_hist[sub_a + 1] (fresh block start vs accumulate)

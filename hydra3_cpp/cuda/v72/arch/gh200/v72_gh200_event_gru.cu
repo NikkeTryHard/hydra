@@ -17,8 +17,12 @@ using Sz = std::size_t;
 using U32 = std::uint32_t;
 
 constexpr int k3 = 3 * kDim;  // 384
-constexpr int kRecWarps = 16;
-constexpr int kRecThreads = kRecWarps * 32;  // 512
+constexpr int kRecFwdWarps = 12;
+constexpr int kRecFwdThreads =
+    kRecFwdWarps * 32;  // 384 (2 M-tiles/warp, 8 games/CTA -> 128..256 CTAs!)
+constexpr int kRecBwdWarps = 8;
+constexpr int kRecBwdThreads =
+    kRecBwdWarps * 32;  // 256 (1 M-tile/warp, 8 games/CTA -> 128..256 CTAs!)
 
 __device__ __forceinline__ U32 pack_bf16x2_gh200(float a, float b) noexcept {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -134,28 +138,28 @@ __global__ void __launch_bounds__(kDim, 4) v72_event_conv_fwd_gh200_kernel(
     }
 }
 
-// Persistent single-launch BF16-MMA Event-GRU Forward Recurrence + Scatter + Mean Finalize.
-// Replaces up to 145 separate kernel launches per call with 1 zero-spill TensorCore kernel!
-__global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_kernel(
+// Persistent single-launch Transposed N=8 BF16-MMA Event-GRU Forward Recurrence + Scatter + Mean.
+// Uses U^T = W_h^T[384, 128] @ H^T[128, 8] -> 100% full m16n8k16 lanes, 8 games/CTA (128 CTAs @
+// B=1024, 256 CTAs @ B=2048 saturating all 132 GH200 SMs!), 64 weight regs/thread, STACK: 0.
+__global__ void __launch_bounds__(kRecFwdThreads, 1) v72_event_gru_rec_fwd_gh200_kernel(
     EventGruConfig cfg,
     EventGruWeights w,
     EventGruFwdViews v,
     EventGruWorkspace ws
 ) {
-    alignas(16) __shared__ U32 s_h_bf2[16][66];  // 4.2 KB
-    alignas(16)
-        __shared__ float s_uh[16][k3 + 4];  // 24.8 KB (reused as coalesced W_h staging tile)
+    alignas(16) __shared__ U32 s_h_bf2[8][66];  // 2.1 KB
+    alignas(16) __shared__ float s_uh[16][k3 + 4];  // 24.8 KB (16 rows for W_h staging -> 8 rows U)
     alignas(16) __shared__ float s_br[kDim];
     alignas(16) __shared__ float s_bz[kDim];
     alignas(16) __shared__ float s_bn[kDim];
     alignas(16) __shared__ float s_bhn[kDim];
-    __shared__ std::int32_t s_cnt[16][40];  // 2.56 KB
-    __shared__ int s_len[16];
+    __shared__ std::int32_t s_cnt[8][40];  // 1.28 KB
+    __shared__ int s_len[8];
     __shared__ int s_max_t;
 
-    const int b0 = static_cast<int>(blockIdx.x) * 16;
+    const int b0 = static_cast<int>(blockIdx.x) * 8;
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;  // 0..15
+    const int warp = tid >> 5;  // 0..11
     const int lane = tid & 31;  // 0..31
     const int gid = lane >> 2;  // 0..7
     const int tig = lane & 3;  // 0..3
@@ -166,24 +170,27 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
         s_bn[tid] = w.gru_bx[2 * kDim + tid];
         s_bhn[tid] = w.gru_bh[2 * kDim + tid];
     }
-    for (int tok = lane; tok < kToks; tok += 32) {
-        s_cnt[warp][tok] = 0;
-    }
+    const bool is_game_warp = (warp < 8);
     const int b_me = b0 + warp;
-    const bool valid_b = (b_me < cfg.batch);
+    const bool valid_b = is_game_warp && (b_me < cfg.batch);
     int my_len = 0;
-    if (valid_b) {
-        const int lr = (v.event_lens != nullptr) ? v.event_lens[b_me] : cfg.max_len;
-        my_len = (lr < 0) ? 0 : ((lr > cfg.max_len) ? cfg.max_len : lr);
-    }
-    if (lane == 0) {
-        s_len[warp] = my_len;
+    if (is_game_warp) {
+        for (int tok = lane; tok < kToks; tok += 32) {
+            s_cnt[warp][tok] = 0;
+        }
+        if (valid_b) {
+            const int lr = (v.event_lens != nullptr) ? v.event_lens[b_me] : cfg.max_len;
+            my_len = (lr < 0) ? 0 : ((lr > cfg.max_len) ? cfg.max_len : lr);
+        }
+        if (lane == 0) {
+            s_len[warp] = my_len;
+        }
     }
     __syncthreads();
     if (tid == 0) {
         int mt = 0;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 8; ++i) {
             if (s_len[i] > mt) {
                 mt = s_len[i];
             }
@@ -196,27 +203,30 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
         return;
     }
 
-    // Coalesced float4 load of W_h[128, 384] in 8 tiles of [16, 384] -> pin in registers (48 regs)!
-    U32 w_reg[3][8][2];
-    const int n_warp = warp * 24;
+    // Coalesced float4 load of W_h[128, 384] in 8 tiles of [16, 384] -> 2 M-tiles/warp (64 regs)!
+    U32 w_reg[2][8][4];
+    const int n_warp = warp * 32;
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         const float4* src4 =
             reinterpret_cast<const float4*>(w.gru_wh + static_cast<Sz>(ks * 16) * k3);
 #pragma unroll
-        for (int it = 0; it < 3; ++it) {
-            const int idx4 = tid + it * kRecThreads;  // 0..1535
-            const int r = idx4 / 96;  // 0..15
-            const int c4 = idx4 - r * 96;  // 0..95
+        for (int it = 0; it < 4; ++it) {
+            const int idx4 = tid + it * kRecFwdThreads;  // 0..1535 exact!
+            const int r = idx4 / 96;
+            const int c4 = idx4 - r * 96;
             *reinterpret_cast<float4*>(&s_uh[r][c4 * 4]) = __ldg(src4 + idx4);
         }
         __syncthreads();
         const int k_lo = tig * 2;
 #pragma unroll
-        for (int nt = 0; nt < 3; ++nt) {
-            const int col = n_warp + nt * 8 + gid;
-            w_reg[nt][ks][0] = pack_bf16x2_gh200(s_uh[k_lo][col], s_uh[k_lo + 1][col]);
-            w_reg[nt][ks][1] = pack_bf16x2_gh200(s_uh[k_lo + 8][col], s_uh[k_lo + 9][col]);
+        for (int mt = 0; mt < 2; ++mt) {
+            const int col0 = n_warp + mt * 16 + gid;
+            const int col1 = col0 + 8;
+            w_reg[mt][ks][0] = pack_bf16x2_gh200(s_uh[k_lo][col0], s_uh[k_lo + 1][col0]);
+            w_reg[mt][ks][1] = pack_bf16x2_gh200(s_uh[k_lo][col1], s_uh[k_lo + 1][col1]);
+            w_reg[mt][ks][2] = pack_bf16x2_gh200(s_uh[k_lo + 8][col0], s_uh[k_lo + 9][col0]);
+            w_reg[mt][ks][3] = pack_bf16x2_gh200(s_uh[k_lo + 8][col1], s_uh[k_lo + 9][col1]);
         }
         __syncthreads();
     }
@@ -229,8 +239,6 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
         valid_b ? (v.out_tokens_2d + static_cast<Sz>(b_me) * kToks * 2U * kDim + d4) : nullptr;
     const bool save_cache = (v.cache_h != nullptr);
     float h_cur[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    // Keep global token 38 mean accumulator in registers (eliminates DRAM RMW reads on every event)
-    // while using existing s_cnt[warp][38] for the count -> zero spill at REG<=128!
     float4 tok38_sum = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 
     for (int t = 0; t < max_t; ++t) {
@@ -251,64 +259,46 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
         if (t > 0) {
             float c0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
             float c1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-            float c2[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
                 const int k2 = ks * 8 + tig;
-                const U32 a0 = s_h_bf2[gid][k2];
-                const U32 a1 = s_h_bf2[gid + 8][k2];
-                const U32 a2 = s_h_bf2[gid][k2 + 4];
-                const U32 a3 = s_h_bf2[gid + 8][k2 + 4];
+                const U32 b_lo = s_h_bf2[gid][k2];
+                const U32 b_hi = s_h_bf2[gid][k2 + 4];
                 mma_m16n8k16_bf16_gh200(
                     c0[0],
                     c0[1],
                     c0[2],
                     c0[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
                     w_reg[0][ks][0],
-                    w_reg[0][ks][1]
+                    w_reg[0][ks][1],
+                    w_reg[0][ks][2],
+                    w_reg[0][ks][3],
+                    b_lo,
+                    b_hi
                 );
                 mma_m16n8k16_bf16_gh200(
                     c1[0],
                     c1[1],
                     c1[2],
                     c1[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
                     w_reg[1][ks][0],
-                    w_reg[1][ks][1]
-                );
-                mma_m16n8k16_bf16_gh200(
-                    c2[0],
-                    c2[1],
-                    c2[2],
-                    c2[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    w_reg[2][ks][0],
-                    w_reg[2][ks][1]
+                    w_reg[1][ks][1],
+                    w_reg[1][ks][2],
+                    w_reg[1][ks][3],
+                    b_lo,
+                    b_hi
                 );
             }
-            const int c_col = n_warp + tig * 2;
-            s_uh[gid][c_col] = c0[0];
-            s_uh[gid][c_col + 1] = c0[1];
-            s_uh[gid + 8][c_col] = c0[2];
-            s_uh[gid + 8][c_col + 1] = c0[3];
-            s_uh[gid][c_col + 8] = c1[0];
-            s_uh[gid][c_col + 9] = c1[1];
-            s_uh[gid + 8][c_col + 8] = c1[2];
-            s_uh[gid + 8][c_col + 9] = c1[3];
-            s_uh[gid][c_col + 16] = c2[0];
-            s_uh[gid][c_col + 17] = c2[1];
-            s_uh[gid + 8][c_col + 16] = c2[2];
-            s_uh[gid + 8][c_col + 17] = c2[3];
+            const int n0 = n_warp + gid;
+            const int b_row = tig * 2;
+            s_uh[b_row][n0] = c0[0];
+            s_uh[b_row + 1][n0] = c0[1];
+            s_uh[b_row][n0 + 8] = c0[2];
+            s_uh[b_row + 1][n0 + 8] = c0[3];
+            s_uh[b_row][n0 + 16] = c1[0];
+            s_uh[b_row + 1][n0 + 16] = c1[1];
+            s_uh[b_row][n0 + 24] = c1[2];
+            s_uh[b_row + 1][n0 + 24] = c1[3];
             __syncthreads();
         }
 
@@ -397,14 +387,13 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
                     s_cnt[warp][38] += 1;
                 }
             }
-        } else {
+        } else if (is_game_warp) {
             s_h_bf2[warp][lane * 2] = 0U;
             s_h_bf2[warp][lane * 2 + 1] = 0U;
         }
         __syncthreads();
     }
 
-    // Fused mean finalize across tokens 0..37 + single register flush for global token 38!
     if (valid_b) {
         for (int tok = 0; tok < kToks - 1; ++tok) {
             const int c = s_cnt[warp][tok];
@@ -428,29 +417,31 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_gh200_ke
     }
 }
 
-// Persistent single-launch BF16-MMA Event-GRU Backward Recurrence + Prescan + Bias Accum.
-// Replaces prescan + 2 memsets + up to 143 BPTT loop launches with 1 zero-spill kernel!
-__global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_kernel(
+// Persistent single-launch Transposed N=8 BF16-MMA Event-GRU Backward Recurrence + Prescan.
+// Uses dH_add^T = W_h[128, 384] @ d_pre_h^T[384, 8] -> 8 warps (256 threads), 8 games/CTA
+// (128 CTAs @ B=1024, 256 CTAs @ B=2048 saturating all 132 GH200 SMs!), STACK: 0.
+__global__ void __launch_bounds__(kRecBwdThreads, 1) v72_event_gru_rec_bwd_gh200_kernel(
     EventGruConfig cfg,
     EventGruWeights w,
     EventGruGradViews g,
     EventGruWorkspace ws
 ) {
-    alignas(16)
-        __shared__ U32 s_dph_bf2[16][k3 / 2 + 2];  // 12.4 KB (d_pre_h[16, 384] packed as bf16x2)
-    alignas(16) __shared__ float s_dh_add[16][kDim + 4];  // 8.4 KB (d_pre_h @ W_h^T output)
-    __shared__ std::int32_t s_cnt[16][40];  // 2.56 KB
-    __shared__ std::int32_t s_last[16][40];  // 2.56 KB
-    alignas(16) __shared__ float s_bhn[kDim];
-    __shared__ int s_len[16];
+    alignas(16) __shared__ U32 s_dph_bf2[8][k3 / 2 + 2];  // 6.2 KB
+    alignas(16) __shared__ float s_dh_add[8][kDim + 4];  // 4.2 KB
+    alignas(16) __shared__ float s_ba[8][4][kDim];  // 16.4 KB (saves 16 regs/thread -> REG<=120!)
+    __shared__ std::int32_t s_cnt[8][40];  // 1.28 KB
+    __shared__ std::int32_t s_last[8][40];  // 1.28 KB
+    alignas(16) __shared__ float s_bhn[kDim];  // 0.5 KB (total ~29.9 KB <= 48 KB!)
+    __shared__ int s_len[8];
     __shared__ int s_max_t;
 
-    const int b0 = static_cast<int>(blockIdx.x) * 16;
+    const int b0 = static_cast<int>(blockIdx.x) * 8;
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;  // 0..15
+    const int warp = tid >> 5;  // 0..7 (1 warp per game AND 1 M-tile of W_h!)
     const int lane = tid & 31;  // 0..31
     const int gid = lane >> 2;  // 0..7
     const int tig = lane & 3;  // 0..3
+    const int d4 = lane * 4;
 
     if (tid < kDim) {
         s_bhn[tid] = w.gru_bh[2 * kDim + tid];
@@ -459,6 +450,12 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
         s_cnt[warp][tok] = 0;
         s_last[warp][tok] = -1;
     }
+    const float4 z4_init = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    *reinterpret_cast<float4*>(&s_ba[warp][0][d4]) = z4_init;
+    *reinterpret_cast<float4*>(&s_ba[warp][1][d4]) = z4_init;
+    *reinterpret_cast<float4*>(&s_ba[warp][2][d4]) = z4_init;
+    *reinterpret_cast<float4*>(&s_ba[warp][3][d4]) = z4_init;
+
     const int b_me = b0 + warp;
     const bool valid_b = (b_me < cfg.batch);
     int my_len = 0;
@@ -471,7 +468,6 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
     }
     __syncthreads();
 
-    // Fused prescan (1 lane per batch item; max 72 steps -> ~1 us, 0 DRAM cnt/last traffic!)
     const Sz ev_stride = static_cast<Sz>((cfg.event_stride > 0) ? cfg.event_stride : cfg.max_len);
     if (lane == 0 && valid_b) {
         const Sz ev_base = static_cast<Sz>(b_me) * ev_stride;
@@ -502,7 +498,7 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
     if (tid == 0) {
         int mt = 0;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 8; ++i) {
             if (s_len[i] > mt) {
                 mt = s_len[i];
             }
@@ -510,19 +506,16 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
         s_max_t = mt;
     }
 
-    // Zero tail d_pre_x & d_pre_h for t in [my_len .. cfg.max_len - 1]
-    const int d4 = lane * 4;
     const Sz b_sz = static_cast<Sz>(cfg.batch);
     if (valid_b) {
-        const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         for (int t = my_len; t < cfg.max_len; ++t) {
             const Sz tb3 = (static_cast<Sz>(t) * b_sz + static_cast<Sz>(b_me)) * k3;
-            *reinterpret_cast<float4*>(ws.x_gates + tb3 + d4) = z4;
-            *reinterpret_cast<float4*>(ws.x_gates + tb3 + kDim + d4) = z4;
-            *reinterpret_cast<float4*>(ws.x_gates + tb3 + 2 * kDim + d4) = z4;
-            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + d4) = z4;
-            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + kDim + d4) = z4;
-            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + 2 * kDim + d4) = z4;
+            *reinterpret_cast<float4*>(ws.x_gates + tb3 + d4) = z4_init;
+            *reinterpret_cast<float4*>(ws.x_gates + tb3 + kDim + d4) = z4_init;
+            *reinterpret_cast<float4*>(ws.x_gates + tb3 + 2 * kDim + d4) = z4_init;
+            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + d4) = z4_init;
+            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + kDim + d4) = z4_init;
+            *reinterpret_cast<float4*>(ws.d_pre_h + tb3 + 2 * kDim + d4) = z4_init;
         }
     }
     __syncthreads();
@@ -531,27 +524,30 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
     if (max_t <= 0) {
         if (valid_b) {
             float* ba = ws.bias_acc + static_cast<Sz>(b_me) * 4U * kDim;
-            const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-            *reinterpret_cast<float4*>(ba + d4) = z4;
-            *reinterpret_cast<float4*>(ba + kDim + d4) = z4;
-            *reinterpret_cast<float4*>(ba + 2 * kDim + d4) = z4;
-            *reinterpret_cast<float4*>(ba + 3 * kDim + d4) = z4;
+            *reinterpret_cast<float4*>(ba + d4) = z4_init;
+            *reinterpret_cast<float4*>(ba + kDim + d4) = z4_init;
+            *reinterpret_cast<float4*>(ba + 2 * kDim + d4) = z4_init;
+            *reinterpret_cast<float4*>(ba + 3 * kDim + d4) = z4_init;
         }
         return;
     }
 
-    // Load W_h^T[384, 128] = W_h[n, k]: warp owns 1 N-tile (8 rows n = warp*8 + gid), 24 K-steps!
-    // Contiguous along k in W_h -> 100% coalesced L2/DRAM reads into 48 regs/thread!
-    U32 wt_reg[24][2];
-    const int n_row = warp * 8 + gid;
-    const float* wh_row = w.gru_wh + static_cast<Sz>(n_row) * k3;
+    // Load W_h[128, 384] as A (16x16 tiles, 1 M-tile/warp, 24 K-steps -> 96 regs/thread)!
+    U32 wt_reg[24][4];
+    const int n_base = warp * 16;
+    const float* wh_r0 = w.gru_wh + static_cast<Sz>(n_base + gid) * k3;
+    const float* wh_r1 = w.gru_wh + static_cast<Sz>(n_base + gid + 8) * k3;
 #pragma unroll
     for (int ks = 0; ks < 24; ++ks) {
         const int k0 = ks * 16 + tig * 2;
-        const float2 p0 = *reinterpret_cast<const float2*>(wh_row + k0);
-        const float2 p1 = *reinterpret_cast<const float2*>(wh_row + k0 + 8);
-        wt_reg[ks][0] = pack_bf16x2_gh200(p0.x, p0.y);
-        wt_reg[ks][1] = pack_bf16x2_gh200(p1.x, p1.y);
+        const float2 p00 = *reinterpret_cast<const float2*>(wh_r0 + k0);
+        const float2 p10 = *reinterpret_cast<const float2*>(wh_r1 + k0);
+        const float2 p01 = *reinterpret_cast<const float2*>(wh_r0 + k0 + 8);
+        const float2 p11 = *reinterpret_cast<const float2*>(wh_r1 + k0 + 8);
+        wt_reg[ks][0] = pack_bf16x2_gh200(p00.x, p00.y);
+        wt_reg[ks][1] = pack_bf16x2_gh200(p10.x, p10.y);
+        wt_reg[ks][2] = pack_bf16x2_gh200(p01.x, p01.y);
+        wt_reg[ks][3] = pack_bf16x2_gh200(p11.x, p11.y);
     }
 
     const Sz ev_base = static_cast<Sz>(b_me) * ev_stride;
@@ -560,8 +556,7 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
     const float4 bhn4 = *reinterpret_cast<const float4*>(&s_bhn[d4]);
     const float bhn[4] = {bhn4.x, bhn4.y, bhn4.z, bhn4.w};
 
-    // Preload constant global token 38 mean-grad once into registers (-33% DRAM reads in BPTT!)
-    float4 dm38_scaled = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    float4 dm38_scaled = z4_init;
     const int last38 = valid_b ? s_last[warp][38] : -1;
     if (valid_b && s_cnt[warp][38] > 0) {
         const float inv_c38 = 1.0F / static_cast<float>(s_cnt[warp][38]);
@@ -571,10 +566,6 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
     }
 
     float dh_cur[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    float ba_r[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    float ba_z[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    float ba_n[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    float ba_nh[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 
     for (int t = max_t - 1; t >= 0; --t) {
         const bool active = valid_b && (t < my_len);
@@ -639,8 +630,8 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
             const float4 zv4 = *reinterpret_cast<const float4*>(g.cache_gates + tb3 + kDim + d4);
             const float4 nv4 =
                 *reinterpret_cast<const float4*>(g.cache_gates + tb3 + 2 * kDim + d4);
-            float4 hp4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-            float4 nh4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            float4 hp4 = z4_init;
+            float4 nh4 = z4_init;
             if (t > 0) {
                 const Sz tb_prev = static_cast<Sz>(t - 1) * b_sz + static_cast<Sz>(b_me);
                 hp4 = *reinterpret_cast<const float4*>(g.cache_h + tb_prev * kDim + d4);
@@ -667,11 +658,20 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
                 dpz[i] = dz * zv[i] * (1.0F - zv[i]);
                 dpnh[i] = dpn[i] * rv[i];
                 dh_cur[i] = dh * zv[i];
-                ba_r[i] += dpr[i];
-                ba_z[i] += dpz[i];
-                ba_n[i] += dpn[i];
-                ba_nh[i] += dpnh[i];
             }
+
+            auto accum_ba4 = [&](int slot, const float v4[4]) {
+                float4 cur = *reinterpret_cast<const float4*>(&s_ba[warp][slot][d4]);
+                cur.x += v4[0];
+                cur.y += v4[1];
+                cur.z += v4[2];
+                cur.w += v4[3];
+                *reinterpret_cast<float4*>(&s_ba[warp][slot][d4]) = cur;
+            };
+            accum_ba4(0, dpr);
+            accum_ba4(1, dpz);
+            accum_ba4(2, dpn);
+            accum_ba4(3, dpnh);
 
             *reinterpret_cast<float4*>(ws.x_gates + tb3 + d4) =
                 make_float4(dpr[0], dpr[1], dpr[2], dpr[3]);
@@ -707,28 +707,27 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
 #pragma unroll
             for (int ks = 0; ks < 24; ++ks) {
                 const int k2 = ks * 8 + tig;
-                const U32 a0 = s_dph_bf2[gid][k2];
-                const U32 a1 = s_dph_bf2[gid + 8][k2];
-                const U32 a2 = s_dph_bf2[gid][k2 + 4];
-                const U32 a3 = s_dph_bf2[gid + 8][k2 + 4];
+                const U32 b_lo = s_dph_bf2[gid][k2];
+                const U32 b_hi = s_dph_bf2[gid][k2 + 4];
                 mma_m16n8k16_bf16_gh200(
                     c[0],
                     c[1],
                     c[2],
                     c[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
                     wt_reg[ks][0],
-                    wt_reg[ks][1]
+                    wt_reg[ks][1],
+                    wt_reg[ks][2],
+                    wt_reg[ks][3],
+                    b_lo,
+                    b_hi
                 );
             }
-            const int c_col = warp * 8 + tig * 2;
-            s_dh_add[gid][c_col] = c[0];
-            s_dh_add[gid][c_col + 1] = c[1];
-            s_dh_add[gid + 8][c_col] = c[2];
-            s_dh_add[gid + 8][c_col + 1] = c[3];
+            const int b_row = tig * 2;
+            const int n0 = n_base + gid;
+            s_dh_add[b_row][n0] = c[0];
+            s_dh_add[b_row + 1][n0] = c[1];
+            s_dh_add[b_row][n0 + 8] = c[2];
+            s_dh_add[b_row + 1][n0 + 8] = c[3];
             __syncthreads();
             if (active) {
                 const float4 da = *reinterpret_cast<const float4*>(&s_dh_add[warp][d4]);
@@ -742,13 +741,13 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_gh200_ke
 
     if (valid_b) {
         float* ba = ws.bias_acc + static_cast<Sz>(b_me) * 4U * kDim;
-        *reinterpret_cast<float4*>(ba + d4) = make_float4(ba_r[0], ba_r[1], ba_r[2], ba_r[3]);
+        *reinterpret_cast<float4*>(ba + d4) = *reinterpret_cast<const float4*>(&s_ba[warp][0][d4]);
         *reinterpret_cast<float4*>(ba + kDim + d4) =
-            make_float4(ba_z[0], ba_z[1], ba_z[2], ba_z[3]);
+            *reinterpret_cast<const float4*>(&s_ba[warp][1][d4]);
         *reinterpret_cast<float4*>(ba + 2 * kDim + d4) =
-            make_float4(ba_n[0], ba_n[1], ba_n[2], ba_n[3]);
+            *reinterpret_cast<const float4*>(&s_ba[warp][2][d4]);
         *reinterpret_cast<float4*>(ba + 3 * kDim + d4) =
-            make_float4(ba_nh[0], ba_nh[1], ba_nh[2], ba_nh[3]);
+            *reinterpret_cast<const float4*>(&s_ba[warp][3][d4]);
     }
 }
 
@@ -982,8 +981,8 @@ void launch_v72_event_gru_fwd_gh200(
         "v72_event_gru_fwd_gh200_wx"
     );
 
-    const unsigned int rec_blocks = static_cast<unsigned int>((cfg.batch + 15) / 16);
-    v72_event_gru_rec_fwd_gh200_kernel<<<rec_blocks, kRecThreads, 0U, stream>>>(cfg, w, v, ws);
+    const unsigned int rec_blocks = static_cast<unsigned int>((cfg.batch + 7) / 8);
+    v72_event_gru_rec_fwd_gh200_kernel<<<rec_blocks, kRecFwdThreads, 0U, stream>>>(cfg, w, v, ws);
     check_cuda(cudaGetLastError(), "v72_event_gru_rec_fwd_gh200");
 }
 
@@ -1037,8 +1036,8 @@ void launch_v72_event_gru_bwd_gh200(
         );
     }
 
-    const unsigned int rec_blocks = static_cast<unsigned int>((cfg.batch + 15) / 16);
-    v72_event_gru_rec_bwd_gh200_kernel<<<rec_blocks, kRecThreads, 0U, stream>>>(cfg, w, v, ws);
+    const unsigned int rec_blocks = static_cast<unsigned int>((cfg.batch + 7) / 8);
+    v72_event_gru_rec_bwd_gh200_kernel<<<rec_blocks, kRecBwdThreads, 0U, stream>>>(cfg, w, v, ws);
     check_cuda(cudaGetLastError(), "v72_event_gru_rec_bwd_gh200");
 
     v72_event_bias_reduce_bwd_gh200_kernel<<<

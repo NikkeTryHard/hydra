@@ -21,6 +21,7 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v72/all_actions_qpriv.hpp"
+#include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_ddp.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "mahcu/cuda_batch.hpp"
@@ -1087,6 +1088,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         float *b1c = nullptr, *b1r = nullptr, *b1k = nullptr, *b2w = nullptr, *b2d = nullptr;
         float *dl_ext = nullptr, *qt_mb = nullptr, *qm_mb = nullptr;
         float *qrk4_t_mb = nullptr, *qrk4_m_mb = nullptr;
+        bool pack2_enabled = false;
+        U32* pack_offsets = nullptr;
+        std::int8_t* pack_desc = nullptr;
+        float *pack_old_lp = nullptr, *pack_ema_lp = nullptr, *pack_bc_lp = nullptr;
+        float *pack_qp = nullptr, *pack_tmp_lp = nullptr;
         float *rll2 = nullptr, *ppod6 = nullptr, *reg6 = nullptr, *cl7 = nullptr;
         U32 *style6 = nullptr, *game4 = nullptr;
         U32* h_tc = nullptr;
@@ -1173,6 +1179,13 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             fr(qm_mb);
             fr(qrk4_t_mb);
             fr(qrk4_m_mb);
+            fr(pack_offsets);
+            fr(pack_desc);
+            fr(pack_old_lp);
+            fr(pack_ema_lp);
+            fr(pack_bc_lp);
+            fr(pack_qp);
+            fr(pack_tmp_lp);
             fr(rll2);
             fr(ppod6);
             fr(reg6);
@@ -1275,8 +1288,17 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             }
         }
         rk.privq_ema.allocate_and_init(qcfg, cfg.seed + 29ULL, false);
-        rk.ws_a.allocate(acfg, B, static_cast<int>(cap_cands));
-        rk.ws_q.allocate(qcfg, B, static_cast<int>(cap_cands));
+        if (gh200::v72_use_gh200_opt() && B <= 1024 && T >= 2) {
+            std::size_t free_b = 0U;
+            std::size_t total_b = 0U;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                rk.pack2_enabled = (free_b >= (std::size_t{16384U} << 20U));
+            }
+        }
+        const int pack_mult = rk.pack2_enabled ? 2 : 1;
+        const Sz pack_m = static_cast<Sz>(pack_mult);
+        rk.ws_a.allocate(acfg, B * pack_mult, static_cast<int>(cap_cands) * pack_mult);
+        rk.ws_q.allocate(qcfg, B * pack_mult, static_cast<int>(cap_cands) * pack_mult);
 
         auto mal = [](auto*& p, Sz n) {
             ck(cudaMalloc(&p, n * sizeof(*p)), "ddp rl mal");
@@ -1344,11 +1366,22 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         mal(rk.rk4_soft, t_sz * b * 16U);
         mal(rk.hlg, t_sz * b);
         mal(rk.hlg_mask, t_sz * b);
-        mal(rk.dl_ext, cc);
-        mal(rk.qt_mb, cc);
-        mal(rk.qm_mb, cc);
-        mal(rk.qrk4_t_mb, cc * 4U);
-        mal(rk.qrk4_m_mb, cc);
+        mal(rk.dl_ext, cc * pack_m);
+        mal(rk.qt_mb, cc * pack_m);
+        mal(rk.qm_mb, cc * pack_m);
+        mal(rk.qrk4_t_mb, cc * 4U * pack_m);
+        mal(rk.qrk4_m_mb, cc * pack_m);
+        if (rk.pack2_enabled) {
+            mal(rk.pack_offsets, b * 2U);
+            mal(rk.pack_desc, cc * 2U * 16U);
+            mal(rk.pack_old_lp, cc * 2U);
+            mal(rk.pack_ema_lp, cc * 2U);
+            if (need_bc_kl) {
+                mal(rk.pack_bc_lp, cc * 2U);
+            }
+            mal(rk.pack_qp, cc * 2U);
+            mal(rk.pack_tmp_lp, cc * 2U);
+        }
         mal(rk.rll2, 2U);
         mal(rk.ppod6, 6U);
         mal(rk.reg6, 6U);
@@ -2133,100 +2166,258 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
             // Model-grouped post-rollout L2 sweeps (privq_ema -> actor_ema -> optional actor_bc)
             // Keeps each 27 MB model's BF16 weights hot inside GH200's 50 MB L2 across all T steps!
-            for (int t = 0; t < T; ++t) {
+            for (int t = 0; t < T;) {
                 if (rk.fork_ran && t == fork_t) {
+                    ++t;
                     continue;
                 }
                 const Sz tu = static_cast<Sz>(t);
-                const int tc = rk.tc_t[tu];
-                if (tc <= 0) {
+                const int tc0 = rk.tc_t[tu];
+                if (tc0 <= 0) {
+                    ++t;
                     continue;
                 }
-                const int max_ev = rk.ev_t[tu];
-                V72ForwardInput fin_q{};
-                fin_q.batch = B;
-                fin_q.total_cands = tc;
-                fin_q.tokens_bf16 =
-                    reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
-                fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
-                fin_q.offsets = rk.offs + tu * b;
-                fin_q.legal_count = rk.lc + tu * b;
-                fin_q.events_u32 =
-                    (qcfg.enable_event_gru && max_ev > 0) ? (rk.ev_u32 + tu * b * 72U) : nullptr;
-                fin_q.event_lens =
-                    (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
-                fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
-                fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
-                fin_q.skip_value_head = false;
-                fin_q.q_payoff = payoff_vec;
-                V72ForwardOutput fout_q{};
-                v72_model_forward(rk.privq_ema, rk.ws_q, fin_q, fout_q, false, rk.stream);
-                launch_v72_extract_act_rank4_probs(
-                    B,
-                    fout_q.rank4_logits,
-                    rk.v_rk4_act + tu * b * 4U,
-                    rk.stream
-                );
-                ck(cudaMemcpyAsync(
-                       rk.qp + tu * cc,
-                       fout_q.action_logits,
-                       static_cast<Sz>(tc) * 4U,
-                       cudaMemcpyDeviceToDevice,
-                       rk.stream
-                   ),
-                   "qp");
-                launch_v72_compute_v_exp(
-                    B,
-                    {fin_q.offsets,
-                     fin_q.legal_count,
-                     rk.old_lp + tu * cc,
-                     rk.qp + tu * cc,
-                     rk.ve + tu * b,
-                     rk.ch + tu * b,
-                     rk.q_ch + tu * b},
-                    rk.stream
-                );
-            }
-            auto run_ddp_ref_sweep = [&](const V72ModelParams& ref_m, float* dst_lp) {
-                for (int t = 0; t < T; ++t) {
-                    const Sz tu = static_cast<Sz>(t);
-                    const int tc = rk.tc_t[tu];
-                    if (tc <= 0) {
-                        continue;
-                    }
-                    const int max_ev = rk.ev_t[tu];
-                    V72ForwardInput fin_r{};
-                    fin_r.batch = B;
-                    fin_r.total_cands = tc;
-                    fin_r.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
-                    fin_r.desc_i8 = rk.desc_c + tu * cc * 16U;
-                    fin_r.offsets = rk.offs + tu * b;
-                    fin_r.legal_count = rk.lc + tu * b;
-                    fin_r.events_u32 = (acfg.enable_event_gru && max_ev > 0)
-                        ? (rk.ev_u32 + tu * b * 72U)
-                        : nullptr;
-                    fin_r.event_lens =
-                        (acfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
-                    fin_r.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
-                    fin_r.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
-                    fin_r.skip_value_head = true;
-                    fin_r.skip_belief_heads = true;
-                    V72ForwardOutput fout_r{};
-                    v72_model_forward(ref_m, rk.ws_a, fin_r, fout_r, false, rk.stream);
-                    launch_v72_logsoftmax_sample(
-                        {B, 0.0F, 0ULL},
-                        {fout_r.action_logits,
+                const bool can_pair = rk.pack2_enabled && (t + 1 < T) && (rk.tc_t[tu + 1U] > 0) &&
+                    !(rk.fork_ran && (t + 1 == fork_t)) &&
+                    (tc0 + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
+                if (can_pair) {
+                    const int tc1 = rk.tc_t[tu + 1U];
+                    const int tc_eff = tc0 + tc1;
+                    const int b_eff = 2 * B;
+                    const int max_ev = std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]);
+                    gh200::launch_v72_gh200_pack_pair_offsets(
+                        {B, static_cast<U32>(tc0)},
+                        {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                        rk.stream
+                    );
+                    gh200::launch_v72_gh200_pack_pair_cands(
+                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                        {rk.desc_c + tu * cc * 16U,
+                         rk.desc_c + (tu + 1U) * cc * 16U,
+                         rk.pack_desc,
+                         rk.old_lp + tu * cc,
+                         rk.old_lp + (tu + 1U) * cc,
+                         rk.pack_old_lp,
                          nullptr,
-                         fin_r.offsets,
-                         fin_r.legal_count,
-                         dst_lp + tu * cc,
+                         nullptr,
+                         nullptr,
+                         nullptr,
+                         nullptr,
                          nullptr,
                          nullptr,
                          nullptr,
                          nullptr},
                         rk.stream
                     );
+                    V72ForwardInput fin_q{};
+                    fin_q.batch = b_eff;
+                    fin_q.total_cands = tc_eff;
+                    fin_q.tokens_bf16 =
+                        reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                    fin_q.desc_i8 = rk.pack_desc;
+                    fin_q.offsets = rk.pack_offsets;
+                    fin_q.legal_count = rk.lc + tu * b;
+                    fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
+                        ? (rk.ev_u32 + tu * b * 72U)
+                        : nullptr;
+                    fin_q.event_lens =
+                        (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                    fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
+                    fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_q.skip_value_head = false;
+                    fin_q.q_payoff = payoff_vec;
+                    V72ForwardOutput fout_q{};
+                    v72_model_forward(rk.privq_ema, rk.ws_q, fin_q, fout_q, false, rk.stream);
+                    launch_v72_extract_act_rank4_probs(
+                        b_eff,
+                        fout_q.rank4_logits,
+                        rk.v_rk4_act + tu * b * 4U,
+                        rk.stream
+                    );
+                    gh200::launch_v72_gh200_unpack_pair_f32(
+                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                        fout_q.action_logits,
+                        rk.qp + tu * cc,
+                        rk.qp + (tu + 1U) * cc,
+                        rk.stream
+                    );
+                    launch_v72_compute_v_exp(
+                        b_eff,
+                        {rk.pack_offsets,
+                         rk.lc + tu * b,
+                         rk.pack_old_lp,
+                         fout_q.action_logits,
+                         rk.ve + tu * b,
+                         rk.ch + tu * b,
+                         rk.q_ch + tu * b},
+                        rk.stream
+                    );
+                    t += 2;
+                } else {
+                    const int max_ev = rk.ev_t[tu];
+                    V72ForwardInput fin_q{};
+                    fin_q.batch = B;
+                    fin_q.total_cands = tc0;
+                    fin_q.tokens_bf16 =
+                        reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                    fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
+                    fin_q.offsets = rk.offs + tu * b;
+                    fin_q.legal_count = rk.lc + tu * b;
+                    fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
+                        ? (rk.ev_u32 + tu * b * 72U)
+                        : nullptr;
+                    fin_q.event_lens =
+                        (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                    fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
+                    fin_q.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_q.skip_value_head = false;
+                    fin_q.q_payoff = payoff_vec;
+                    V72ForwardOutput fout_q{};
+                    v72_model_forward(rk.privq_ema, rk.ws_q, fin_q, fout_q, false, rk.stream);
+                    launch_v72_extract_act_rank4_probs(
+                        B,
+                        fout_q.rank4_logits,
+                        rk.v_rk4_act + tu * b * 4U,
+                        rk.stream
+                    );
+                    ck(cudaMemcpyAsync(
+                           rk.qp + tu * cc,
+                           fout_q.action_logits,
+                           static_cast<Sz>(tc0) * 4U,
+                           cudaMemcpyDeviceToDevice,
+                           rk.stream
+                       ),
+                       "qp");
+                    launch_v72_compute_v_exp(
+                        B,
+                        {fin_q.offsets,
+                         fin_q.legal_count,
+                         rk.old_lp + tu * cc,
+                         rk.qp + tu * cc,
+                         rk.ve + tu * b,
+                         rk.ch + tu * b,
+                         rk.q_ch + tu * b},
+                        rk.stream
+                    );
+                    ++t;
+                }
+            }
+            auto run_ddp_ref_sweep = [&](const V72ModelParams& ref_m, float* dst_lp) {
+                for (int t = 0; t < T;) {
+                    const Sz tu = static_cast<Sz>(t);
+                    const int tc0 = rk.tc_t[tu];
+                    if (tc0 <= 0) {
+                        ++t;
+                        continue;
+                    }
+                    const bool can_pair = rk.pack2_enabled && (t + 1 < T) &&
+                        (rk.tc_t[tu + 1U] > 0) &&
+                        (tc0 + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
+                    if (can_pair) {
+                        const int tc1 = rk.tc_t[tu + 1U];
+                        const int tc_eff = tc0 + tc1;
+                        const int b_eff = 2 * B;
+                        const int max_ev = std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]);
+                        gh200::launch_v72_gh200_pack_pair_offsets(
+                            {B, static_cast<U32>(tc0)},
+                            {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                            rk.stream
+                        );
+                        gh200::launch_v72_gh200_pack_pair_cands(
+                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                            {rk.desc_c + tu * cc * 16U,
+                             rk.desc_c + (tu + 1U) * cc * 16U,
+                             rk.pack_desc,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr},
+                            rk.stream
+                        );
+                        V72ForwardInput fin_r{};
+                        fin_r.batch = b_eff;
+                        fin_r.total_cands = tc_eff;
+                        fin_r.tokens_bf16 =
+                            reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                        fin_r.desc_i8 = rk.pack_desc;
+                        fin_r.offsets = rk.pack_offsets;
+                        fin_r.legal_count = rk.lc + tu * b;
+                        fin_r.events_u32 = (acfg.enable_event_gru && max_ev > 0)
+                            ? (rk.ev_u32 + tu * b * 72U)
+                            : nullptr;
+                        fin_r.event_lens =
+                            (acfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                        fin_r.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
+                        fin_r.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                        fin_r.skip_value_head = true;
+                        fin_r.skip_belief_heads = true;
+                        V72ForwardOutput fout_r{};
+                        v72_model_forward(ref_m, rk.ws_a, fin_r, fout_r, false, rk.stream);
+                        launch_v72_logsoftmax_sample(
+                            {b_eff, 0.0F, 0ULL},
+                            {fout_r.action_logits,
+                             nullptr,
+                             fin_r.offsets,
+                             fin_r.legal_count,
+                             rk.pack_tmp_lp,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr},
+                            rk.stream
+                        );
+                        gh200::launch_v72_gh200_unpack_pair_f32(
+                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                            rk.pack_tmp_lp,
+                            dst_lp + tu * cc,
+                            dst_lp + (tu + 1U) * cc,
+                            rk.stream
+                        );
+                        t += 2;
+                    } else {
+                        const int max_ev = rk.ev_t[tu];
+                        V72ForwardInput fin_r{};
+                        fin_r.batch = B;
+                        fin_r.total_cands = tc0;
+                        fin_r.tokens_bf16 =
+                            reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                        fin_r.desc_i8 = rk.desc_c + tu * cc * 16U;
+                        fin_r.offsets = rk.offs + tu * b;
+                        fin_r.legal_count = rk.lc + tu * b;
+                        fin_r.events_u32 = (acfg.enable_event_gru && max_ev > 0)
+                            ? (rk.ev_u32 + tu * b * 72U)
+                            : nullptr;
+                        fin_r.event_lens =
+                            (acfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                        fin_r.event_seq_len = acfg.enable_event_gru ? max_ev : 0;
+                        fin_r.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                        fin_r.skip_value_head = true;
+                        fin_r.skip_belief_heads = true;
+                        V72ForwardOutput fout_r{};
+                        v72_model_forward(ref_m, rk.ws_a, fin_r, fout_r, false, rk.stream);
+                        launch_v72_logsoftmax_sample(
+                            {B, 0.0F, 0ULL},
+                            {fout_r.action_logits,
+                             nullptr,
+                             fin_r.offsets,
+                             fin_r.legal_count,
+                             dst_lp + tu * cc,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr},
+                            rk.stream
+                        );
+                        ++t;
+                    }
                 }
             };
             if (!critic_only) {
@@ -2399,20 +2590,70 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     }
                     ck(cudaMemsetAsync(rk.rll2, 0, 8U, rk.stream), "rll2");
                     ck(cudaMemsetAsync(rk.reg6, 0, 24U, rk.stream), "reg6");
-                    for (int t = t0; t < t1; ++t) {
+                    for (int t = t0; t < t1;) {
                         const Sz tu = static_cast<Sz>(t);
                         const int tc = rk.tc_t[tu];
-                        const int max_ev = rk.ev_t[tu];
                         if (tc <= 0) {
+                            ++t;
                             continue;
                         }
+                        const bool pair2 = rk.pack2_enabled && (t + 1 < t1) &&
+                            (rk.tc_t[tu + 1U] > 0) &&
+                            !(cfg.fork_apply_dr_contrast && rk.fork_ran &&
+                              (t == fork_t || t + 1 == fork_t)) &&
+                            (tc + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
+                        const int b_eff = pair2 ? (2 * B) : B;
+                        const int tc_eff = pair2 ? (tc + rk.tc_t[tu + 1U]) : tc;
+                        const float w_mult = pair2 ? 2.0F : 1.0F;
+                        const std::int8_t* desc_ptr = rk.desc_c + tu * cc * 16U;
+                        const U32* off_ptr = rk.offs + tu * b;
+                        const float* old_ptr = rk.old_lp + tu * cc;
+                        const float* ema_ptr = rk.ema_lp + tu * cc;
+                        const float* bc_ptr = want_bc_fwd ? (rk.bc_lp + tu * cc) : nullptr;
+                        const float* qp_ptr = rk.qp + tu * cc;
+                        if (pair2) {
+                            const U32 u_tc0 = static_cast<U32>(tc);
+                            const U32 u_tc1 = static_cast<U32>(rk.tc_t[tu + 1U]);
+                            gh200::launch_v72_gh200_pack_pair_offsets(
+                                {B, u_tc0},
+                                {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                                rk.stream
+                            );
+                            gh200::launch_v72_gh200_pack_pair_cands(
+                                {u_tc0, u_tc1},
+                                {rk.desc_c + tu * cc * 16U,
+                                 rk.desc_c + (tu + 1U) * cc * 16U,
+                                 rk.pack_desc,
+                                 rk.old_lp + tu * cc,
+                                 rk.old_lp + (tu + 1U) * cc,
+                                 rk.pack_old_lp,
+                                 rk.ema_lp + tu * cc,
+                                 rk.ema_lp + (tu + 1U) * cc,
+                                 rk.pack_ema_lp,
+                                 want_bc_fwd ? (rk.bc_lp + tu * cc) : nullptr,
+                                 want_bc_fwd ? (rk.bc_lp + (tu + 1U) * cc) : nullptr,
+                                 want_bc_fwd ? rk.pack_bc_lp : nullptr,
+                                 rk.qp + tu * cc,
+                                 rk.qp + (tu + 1U) * cc,
+                                 rk.pack_qp},
+                                rk.stream
+                            );
+                            desc_ptr = rk.pack_desc;
+                            off_ptr = rk.pack_offsets;
+                            old_ptr = rk.pack_old_lp;
+                            ema_ptr = rk.pack_ema_lp;
+                            bc_ptr = want_bc_fwd ? rk.pack_bc_lp : nullptr;
+                            qp_ptr = rk.pack_qp;
+                        }
+                        const int max_ev =
+                            pair2 ? std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]) : rk.ev_t[tu];
                         V72ForwardInput fin_a{};
-                        fin_a.batch = B;
-                        fin_a.total_cands = tc;
+                        fin_a.batch = b_eff;
+                        fin_a.total_cands = tc_eff;
                         fin_a.tokens_bf16 =
                             reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
-                        fin_a.desc_i8 = rk.desc_c + tu * cc * 16U;
-                        fin_a.offsets = rk.offs + tu * b;
+                        fin_a.desc_i8 = desc_ptr;
+                        fin_a.offsets = off_ptr;
                         fin_a.legal_count = rk.lc + tu * b;
                         fin_a.events_u32 = (acfg.enable_event_gru && max_ev > 0)
                             ? (rk.ev_u32 + tu * b * 72U)
@@ -2427,7 +2668,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, true, rk.stream);
                         const float ds = inv_mb_w / static_cast<float>(B);
                         launch_v72_all_actions_qpriv_loss(
-                            {B,
+                            {b_eff,
                              alpha_q,
                              cfg.adv_clip,
                              cfg.clip_lo,
@@ -2439,8 +2680,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              fin_a.legal_count,
                              rk.ch + tu * b,
                              fout_a.action_logits,
-                             rk.old_lp + tu * cc,
-                             rk.qp + tu * cc,
+                             old_ptr,
+                             qp_ptr,
                              rk.adv + tu * b,
                              rk.dl_ext,
                              rk.rll2,
@@ -2448,7 +2689,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             rk.stream
                         );
                         RlRegV72Config rc{};
-                        rc.batch = B;
+                        rc.batch = b_eff;
                         rc.kl_ema_beta = eff_kl_ema;
                         rc.kl_bc_beta = eff_kl_bc;
                         rc.kl_old_beta = cfg.kl_old_beta;
@@ -2464,15 +2705,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              fin_a.legal_count,
                              rk.cw + tu * b,
                              fout_a.action_logits,
-                             rk.old_lp + tu * cc,
-                             rk.ema_lp + tu * cc,
-                             want_bc_fwd ? (rk.bc_lp + tu * cc) : nullptr,
+                             old_ptr,
+                             ema_ptr,
+                             bc_ptr,
                              rk.dl_ext,
                              rk.reg6},
                             rk.stream
                         );
-                        if (!cfg.dr_control_variate && cfg.fork_apply_dr_contrast && rk.fork_ran &&
-                            t == fork_t && alpha_q > 0.0F) {
+                        if (!pair2 && !cfg.dr_control_variate && cfg.fork_apply_dr_contrast &&
+                            rk.fork_ran && t == fork_t && alpha_q > 0.0F) {
                             const float rho_fork = static_cast<float>(num_forks) /
                                 static_cast<float>(std::max(1, B * T));
                             launch_v72_sparse_contrast_bwd(
@@ -2497,7 +2738,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         }
                         if (has_league) {
                             v72_ddp_mask_nonhero_dlogits_kernel<<<
-                                static_cast<unsigned int>((B + 255) / 256),
+                                static_cast<unsigned int>((b_eff + 255) / 256),
                                 256U,
                                 0U,
                                 rk.stream>>>(
@@ -2505,22 +2746,22 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                  fin_a.legal_count,
                                  rk.hero_mask + tu * b,
                                  rk.dl_ext,
-                                 B}
+                                 b_eff}
                             );
                         }
                         V72LossTargets tgt{};
                         tgt.external_d_logits_f32 = rk.dl_ext;
                         tgt.rank4_soft_targets = rk.rk4_soft + tu * b * 16U;
-                        tgt.rank4_weight = cfg.rank4_weight * inv_mb_w;
+                        tgt.rank4_weight = cfg.rank4_weight * inv_mb_w * w_mult;
                         tgt.hlgauss_targets = rk.hlg + tu * b;
                         tgt.hlgauss_mask = rk.hlg_mask + tu * b;
-                        tgt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w;
+                        tgt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w * w_mult;
                         tgt.b1_target_counts = rk.b1c + tu * b * 148U;
-                        tgt.b1_weight = cfg.b1_weight * inv_mb_w;
+                        tgt.b1_weight = cfg.b1_weight * inv_mb_w * w_mult;
                         tgt.b2_wait_targets = rk.b2w + tu * b * 102U;
-                        tgt.b2_wait_weight = cfg.b2_weight * inv_mb_w;
+                        tgt.b2_wait_weight = cfg.b2_weight * inv_mb_w * w_mult;
                         tgt.b2_danger_targets = rk.b2d + tu * b * 102U;
-                        tgt.b2_danger_weight = cfg.b2_weight * inv_mb_w;
+                        tgt.b2_danger_weight = cfg.b2_weight * inv_mb_w * w_mult;
                         v72_model_backward_and_loss(
                             rk.actor,
                             rk.ws_a,
@@ -2529,6 +2770,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             nullptr,
                             rk.stream
                         );
+                        t += pair2 ? 2 : 1;
                     }
                 });
                 if (ep == 0 && t0 == 0) {
@@ -2597,20 +2839,61 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 run_ranks(devs, test_same_gpu, [&](int r) {
                     auto& rk = *ranks[static_cast<Sz>(r)];
                     rk.privq.zero_grad(rk.stream);
-                    for (int t = t0; t < t1; ++t) {
+                    for (int t = t0; t < t1;) {
                         const Sz tu = static_cast<Sz>(t);
                         const int tc = rk.tc_t[tu];
-                        const int max_ev = rk.ev_t[tu];
                         if (tc <= 0) {
+                            ++t;
                             continue;
                         }
+                        const bool pair2 = rk.pack2_enabled && (t + 1 < t1) &&
+                            (rk.tc_t[tu + 1U] > 0) &&
+                            !(rk.fork_ran && (t == fork_t || t + 1 == fork_t)) &&
+                            (tc + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
+                        const int b_eff = pair2 ? (2 * B) : B;
+                        const int tc_eff = pair2 ? (tc + rk.tc_t[tu + 1U]) : tc;
+                        const float w_mult = pair2 ? 2.0F : 1.0F;
+                        const std::int8_t* desc_ptr = rk.desc_c + tu * cc * 16U;
+                        const U32* off_ptr = rk.offs + tu * b;
+                        if (pair2) {
+                            const U32 u_tc0 = static_cast<U32>(tc);
+                            const U32 u_tc1 = static_cast<U32>(rk.tc_t[tu + 1U]);
+                            gh200::launch_v72_gh200_pack_pair_offsets(
+                                {B, u_tc0},
+                                {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                                rk.stream
+                            );
+                            gh200::launch_v72_gh200_pack_pair_cands(
+                                {u_tc0, u_tc1},
+                                {rk.desc_c + tu * cc * 16U,
+                                 rk.desc_c + (tu + 1U) * cc * 16U,
+                                 rk.pack_desc,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr},
+                                rk.stream
+                            );
+                            desc_ptr = rk.pack_desc;
+                            off_ptr = rk.pack_offsets;
+                        }
+                        const int max_ev =
+                            pair2 ? std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]) : rk.ev_t[tu];
                         V72ForwardInput fin_q{};
-                        fin_q.batch = B;
-                        fin_q.total_cands = tc;
+                        fin_q.batch = b_eff;
+                        fin_q.total_cands = tc_eff;
                         fin_q.tokens_bf16 =
                             reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
-                        fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
-                        fin_q.offsets = rk.offs + tu * b;
+                        fin_q.desc_i8 = desc_ptr;
+                        fin_q.offsets = off_ptr;
                         fin_q.legal_count = rk.lc + tu * b;
                         fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
                             ? (rk.ev_u32 + tu * b * 72U)
@@ -2622,26 +2905,28 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.q_payoff = payoff_vec;
                         V72ForwardOutput fout_q{};
                         v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc) * 4U, rk.stream), "qt");
-                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc) * 4U, rk.stream), "qm");
+                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
+                           "qt");
+                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
+                           "qm");
                         if (cfg.dist_q_rank4) {
                             ck(cudaMemsetAsync(
                                    rk.qrk4_t_mb,
                                    0,
-                                   static_cast<Sz>(tc) * 16U,
+                                   static_cast<Sz>(tc_eff) * 16U,
                                    rk.stream
                                ),
                                "qrt");
                             ck(cudaMemsetAsync(
                                    rk.qrk4_m_mb,
                                    0,
-                                   static_cast<Sz>(tc) * 4U,
+                                   static_cast<Sz>(tc_eff) * 4U,
                                    rk.stream
                                ),
                                "qrm");
                         }
                         launch_v72_scatter_chosen_q_targets(
-                            B,
+                            b_eff,
                             {fin_q.offsets,
                              fin_q.legal_count,
                              rk.ch + tu * b,
@@ -2653,12 +2938,12 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr},
                             rk.stream
                         );
-                        const bool use_fork_pair = (rk.fork_ran && t == fork_t);
+                        const bool use_fork_pair = (!pair2 && rk.fork_ran && t == fork_t);
                         if (use_fork_pair) {
                             ck(cudaMemsetAsync(
                                    rk.q_pair_grad_mb,
                                    0,
-                                   static_cast<Sz>(tc) * sizeof(float),
+                                   static_cast<Sz>(tc_eff) * sizeof(float),
                                    rk.stream
                                ),
                                "ddp zero q_pair_grad");
@@ -2686,16 +2971,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72LossTargets qt{};
                         qt.q_targets = rk.qt_mb;
                         qt.q_mask = rk.qm_mb;
-                        qt.q_weight = cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb_w) : inv_mb_w;
+                        qt.q_weight =
+                            (cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb_w) : inv_mb_w) * w_mult;
                         qt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr;
                         qt.q_rank4_mask = cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr;
-                        qt.q_rank4_weight = cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_mb_w) : 0.0F;
+                        qt.q_rank4_weight =
+                            cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_mb_w * w_mult) : 0.0F;
                         qt.q_pair_grad_in = use_fork_pair ? rk.q_pair_grad_mb : nullptr;
                         qt.rank4_soft_targets = rk.rk4_soft + tu * b * 16U;
-                        qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_mb_w;
+                        qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_mb_w * w_mult;
                         qt.hlgauss_targets = rk.hlg + tu * b;
                         qt.hlgauss_mask = rk.hlg_mask + tu * b;
-                        qt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w;
+                        qt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w * w_mult;
                         v72_model_backward_and_loss(
                             rk.privq,
                             rk.ws_q,
@@ -2704,6 +2991,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             rk.cl7,
                             rk.stream
                         );
+                        t += pair2 ? 2 : 1;
                     }
                 });
                 ddp.allreduce_sum_f32(q_gbufs, q_numel, streams);

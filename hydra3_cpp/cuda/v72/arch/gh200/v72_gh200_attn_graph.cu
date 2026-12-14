@@ -4,611 +4,796 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
-#include "detail/attn_common.cuh"
-#include "detail/v8_attn_common.cuh"
 #include "hydra3/v72/arch/gh200_opt.hpp"
+#include "v72/arch/gh200/detail/gh200_attn_helpers.cuh"
+#include "v72/arch/gh200/detail/gh200_ptx.cuh"
 
 namespace hydra3::v72::gh200 {
 namespace {
 
-using namespace hydra3::kernels::detail;
-using Bf16 = __nv_bfloat16;
-using Sz = std::size_t;
-using U32 = std::uint32_t;
+using namespace attn_detail;
+namespace ptx = hydra3::v72::gh200::detail;
 
-#define V72_GH200_DEV __device__ __forceinline__
+// Static compile-time 39x39 Mahjong edge-type LUT in Hopper constant cache (1,521 B).
+__device__ __constant__ ptx::Gh200EdgeLut39 kGh200EdgeLut = ptx::make_gh200_edge_lut_39();
 
-constexpr int kS = 39;
-constexpr int kD = 64;
-constexpr int kWarps = 3;
-constexpr int kThreads = kWarps * 32;
-constexpr int kPad = 48;
-constexpr int kSmemRows = 40;
-constexpr int kNTiles = (kS + 7) / 8;
-constexpr int kKSteps = kD / 16;
-constexpr int kPSteps = kPad / 16;
-constexpr int kOTiles = kD / 8;
-constexpr int kEdges = 16;
-constexpr float kScale = 0.125F;
-constexpr float kLog2E = 1.4426950408889634074F;
-
-using FragA = uint4[kKSteps];
-using FragP = uint4[kPSteps];
-
-struct HeadLayout {
-    int h;
-    Sz w;
-    Sz no;
-    Sz go;
-    Sz vo;
-    Sz lo;
-};
-
-union Bf16Alias {
-    Bf16 mat[kSmemRows * kD];
-    Bf16 pmat[kPad * kPad];
-    // Reused after ds_tile (while s_v is dead, before store_p(pa)): 3 * 16 * 16 * 4 = 3,072 B <= 5,120 B!
-    float s_db[kWarps][kEdges][16];
-};
-
-struct alignas(128) AttnFwdSmemGh200 {
-    Bf16 sk[kSmemRows * kD];
-    Bf16 sv[kSmemRows * kD];
-    float s_bgraph[kEdges];
-};
-
-struct alignas(128) AttnBwdSmemGh200 {
-    Bf16 sdo[kSmemRows * kD];
-    Bf16Alias u_k_ds;
-    Bf16Alias u_v_p_q;
+// 2-stage inter-batch K/V async staging (20,480 B) + gamma & b_graph (576 B) = 21,120 B
+// -> 9 CTAs/SM at 80% Hopper carveout (196 KiB SMEM / 60 KiB L1), STACK: 0.
+struct alignas(128) AttnFwdFusedQkGraphSmem {
+    Bf16 sk[2][kSmemRows * kD];
+    Bf16 sv[2][kSmemRows * kD];
+    float s_qg[kD];
+    float s_kg[kD];
     float s_bgraph_l2[kEdges];
 };
 
-__host__ __device__ __forceinline__ constexpr Sz sz(int x) noexcept {
-    return static_cast<Sz>(x);
+static_assert(sizeof(AttnFwdFusedQkGraphSmem) <= 22528U);
+
+// 6-slot rotating ring backward SMEM + per-CTA 39x39 dS accumulator = 37,700 B
+// -> 6 CTAs/SM at 100% Hopper carveout (228 KiB SMEM), zero atomicAdd inside batch loop, STACK: 0.
+struct alignas(128) AttnBwdFusedQkGraphSmem {
+    union {
+        Bf16Alias s_ring[kRingSlots];
+        float s_epilog[2][kWarps][kD];
+        float s_epilog_db[kWarps][kEdges];
+    };
+
+    Bf16Alias s_v;
+    float s_qg[kD];
+    float s_kg[kD];
+    float s_q_rstd[kSmemRows];
+    float s_k_rstd[kSmemRows];
+    float s_bgraph_l2[kEdges];
+    float s_ds_sum[kS * kS];
+};
+
+static_assert(sizeof(AttnBwdFusedQkGraphSmem) <= 37888U);
+
+__device__ __forceinline__ float lut_bias_l2(const float* s_bg, int r, int c) noexcept {
+    return (r < kS && c < kS) ? s_bg[kGh200EdgeLut.e[r * kS + c]] : 0.0F;
 }
 
-template <typename Dst, typename Val>
-V72_GH200_DEV void st_if(bool ok, Dst* base, Sz off, Val val) noexcept {
-    if (ok) {
-        *reinterpret_cast<Val*>(base + off) = val;
-    }
-}
-
-V72_GH200_DEV HeadLayout make_head_layout(int heads) noexcept {
-    const int bh = static_cast<int>(blockIdx.x);
-    const int b = bh / heads;
-    const int h = bh - b * heads;
-    const Sz w = sz(heads) * sz(kD);
-    const Sz qs = 4U * w;
-    const Sz ho = sz(h) * sz(kD);
-    const Sz bt = sz(b) * sz(kS);
-    return {h, w, bt * w + ho, bt * qs + w + ho, bt * qs + 3U * w + ho, sz(bh) * kS};
-}
-
-V72_GH200_DEV float edge_bias_smem(const float* s_bg, bool has_bg, int r, int c) noexcept {
-    if (!has_bg || r >= kS || c >= kS) {
-        return 0.0F;
-    }
-    const int e = static_cast<int>(hydra3::kernels::v8::detail::graph_edge_type_39x39(r, c));
-    return s_bg[e];
-}
-
-V72_GH200_DEV int swiz_d(int r, int c) noexcept {
-    return c ^ (r & 7);
-}
-
-V72_GH200_DEV float fsig(float z) noexcept {
-    return __frcp_rn(1.0F + fast_exp2f(-z * kLog2E));
-}
-
-template <int kStart>
-V72_GH200_DEV float shfl_sum(float x) noexcept {
-#pragma unroll
-    for (int d = kStart; d > 0; d >>= 1) {
-        x += __shfl_xor_sync(kFullMask, x, d);
-    }
-    return x;
-}
-
-V72_GH200_DEV float2 u2f2(U32 u) noexcept {
-    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
-}
-
-V72_GH200_DEV void load_mat_smem(Bf16* dst, const Bf16* bp, Sz base, Sz st) noexcept {
-    auto* dv = reinterpret_cast<uint4*>(dst);
-#pragma unroll 1
-    for (int i = static_cast<int>(threadIdx.x); i < kSmemRows * kOTiles; i += kThreads) {
-        const int r = i >> 3;
-        const int c = i & 7;
-        const Sz off = base + sz(r) * st + sz(c * 8);
-        dv[r * kOTiles + swiz_d(r, c)] =
-            (r < kS) ? *reinterpret_cast<const uint4*>(bp + off) : uint4{};
-    }
-}
-
-V72_GH200_DEV void load_a_global(FragA& a, const Bf16* bp, Sz base, Sz st, int3 rc) noexcept {
-#pragma unroll
-    for (int half = 0; half < kD / 32; ++half) {
-        const Sz qb = base + sz((half * 4 + rc.z) * 8);
-        uint4 q0 = (rc.x < kS) ? *reinterpret_cast<const uint4*>(bp + qb + sz(rc.x) * st) : uint4{};
-        uint4 q1 = (rc.y < kS) ? *reinterpret_cast<const uint4*>(bp + qb + sz(rc.y) * st) : uint4{};
-        transpose_4x4_u32_quad(rc.z, q0.x, q0.y, q0.z, q0.w);
-        transpose_4x4_u32_quad(rc.z, q1.x, q1.y, q1.z, q1.w);
-        a[half * 2] = {q0.x, q1.x, q0.y, q1.y};
-        a[half * 2 + 1] = {q0.z, q1.z, q0.w, q1.w};
-    }
-}
-
-V72_GH200_DEV void load_a_frags(FragA& a, const Bf16* sm) noexcept {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int r = (tid >> 5) * 16 + (tid & 15);
-    const int sr = (r < kSmemRows) ? r : (kSmemRows - 1);
-    const int co = (tid & 31) >> 4;
-#pragma unroll
-    for (int kk = 0; kk < kKSteps; ++kk) {
-        const Bf16* p = sm + sr * kD + swiz_d(sr, kk * 2 + co) * 8;
-        ldmatrix_x4(a[kk].x, a[kk].y, a[kk].z, a[kk].w, p);
-    }
-}
-
-V72_GH200_DEV void load_tr_p(FragP& a, const Bf16* sp) noexcept {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int ln = tid & 31;
-    const int tr_r = ((ln & 16) >> 1) + (ln & 7);
-    const int tr_t = (tid >> 5) * 2 + ((ln & 8) >> 3);
-#pragma unroll
-    for (int kk = 0; kk < kPSteps; ++kk) {
-        const int sr = kk * 16 + tr_r;
-        const Bf16* p = sp + sr * kPad + (tr_t ^ ((sr >> 2) & 1)) * 8;
-        ldmatrix_x4_trans(a[kk].x, a[kk].y, a[kk].z, a[kk].w, p);
-    }
-}
-
-V72_GH200_DEV void store_p(Bf16* sp, const FragP& a) noexcept {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int r = (tid >> 5) * 16 + (tid & 15);
-    const int to = (tid & 31) >> 4;
-#pragma unroll
-    for (int kk = 0; kk < kPSteps; ++kk) {
-        Bf16* p = sp + r * kPad + ((kk * 2 + to) ^ ((r >> 2) & 1)) * 8;
-        stmatrix_x4(p, a[kk].x, a[kk].y, a[kk].z, a[kk].w);
-    }
-}
-
-V72_GH200_DEV void gemm_nt(float* d, const FragA& a, const Bf16* sb, int t) noexcept {
-    const int ln = static_cast<int>(threadIdx.x) & 31;
-    const int kr = t * 8 + (ln & 7);
-    const int co = (ln >> 3) & 1;
-    d[0] = d[1] = d[2] = d[3] = 0.0F;
-#pragma unroll
-    for (int kk = 0; kk < kKSteps; ++kk) {
-        U32 b[2];
-        ldmatrix_x2(b[0], b[1], sb + kr * kD + swiz_d(kr, kk * 2 + co) * 8);
-        const uint4 ak = a[kk];
-        mma_m16n8k16_bf16(d[0], d[1], d[2], d[3], ak.x, ak.y, ak.z, ak.w, b[0], b[1]);
-    }
-}
-
-V72_GH200_DEV void gemm_pv(float* d, const FragP& a, const Bf16* sb, int tj) noexcept {
-    const int lr = static_cast<int>(threadIdx.x) & 15;
-    d[0] = d[1] = d[2] = d[3] = 0.0F;
-#pragma unroll
-    for (int kk = 0; kk < kPSteps; ++kk) {
-        U32 b[2];
-        const int br = kk * 16 + lr;
-        const int sr = (br < kSmemRows) ? br : (kSmemRows - 1);
-        ldmatrix_x2_trans(b[0], b[1], sb + sr * kD + swiz_d(sr, tj) * 8);
-        const uint4 ak = a[kk];
-        mma_m16n8k16_bf16(d[0], d[1], d[2], d[3], ak.x, ak.y, ak.z, ak.w, b[0], b[1]);
-    }
-}
-
-V72_GH200_DEV void mma_store_bf16(
-    const Bf16* sb,
-    const FragP& a,
-    Bf16* bdst,
-    Sz base,
-    Sz st
+__device__ __forceinline__ void load_q_norm_global(
+    FragA& qa,
+    const AttnG1FusedQkGraphFwdGh200Views& v,
+    const float* s_qg,
+    const BatchLayout& hl,
+    int h,
+    const AttnG1FusedQkGraphConfig& cfg
 ) noexcept {
     const int tid = static_cast<int>(threadIdx.x);
     const int ln = tid & 31;
     const int gc = ln & 3;
     const int r0 = (tid >> 5) * 16 + (ln >> 2);
     const int r1 = r0 + 8;
-#pragma unroll 1
-    for (int half = 0; half < kOTiles / 4; ++half) {
-        U32 bf0[4];
-        U32 bf1[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int tj = half * 4 + j;
-            float o[4];
-            gemm_pv(o, a, sb, tj);
-            bf0[j] = pack_bf16x2(o[0], o[1]);
-            bf1[j] = pack_bf16x2(o[2], o[3]);
-        }
-        transpose_4x4_u32_quad(gc, bf0[0], bf0[1], bf0[2], bf0[3]);
-        transpose_4x4_u32_quad(gc, bf1[0], bf1[1], bf1[2], bf1[3]);
-        const Sz col = sz((half * 4 + gc) * 8);
-        st_if(r0 < kS, bdst, base + sz(r0) * st + col, uint4{bf0[0], bf0[1], bf0[2], bf0[3]});
-        st_if(r1 < kS, bdst, base + sz(r1) * st + col, uint4{bf1[0], bf1[1], bf1[2], bf1[3]});
+    const Bf16* q_base = v.qgkv_bf16 + hl.qo;
+    const U32 qs32 = static_cast<U32>(hl.qs);
+    const U32 c0 = static_cast<U32>(gc * 8);
+    const U32 c1 = static_cast<U32>((4 + gc) * 8);
+    const U32 p0 = static_cast<U32>(r0) * qs32;
+    const U32 p1 = static_cast<U32>(r1) * qs32;
+    const uint4 q00 = (r0 < kS) ? *reinterpret_cast<const uint4*>(q_base + p0 + c0) : uint4{};
+    const uint4 q01 = (r0 < kS) ? *reinterpret_cast<const uint4*>(q_base + p0 + c1) : uint4{};
+    const uint4 q10 = (r1 < kS) ? *reinterpret_cast<const uint4*>(q_base + p1 + c0) : uint4{};
+    const uint4 q11 = (r1 < kS) ? *reinterpret_cast<const uint4*>(q_base + p1 + c1) : uint4{};
+
+    const float sq0 = shfl_sum<2>(bf8_sq(q00) + bf8_sq(q01));
+    const float sq1 = shfl_sum<2>(bf8_sq(q10) + bf8_sq(q11));
+    const float rs0 = (r0 < kS) ? rsqrtf(sq0 * kInvD + cfg.rms_eps) : 0.0F;
+    const float rs1 = (r1 < kS) ? rsqrtf(sq1 * kInvD + cfg.rms_eps) : 0.0F;
+    if (v.rstd_q_out != nullptr && gc == 0) {
+        st_if(r0 < kS, v.rstd_q_out, (hl.bt + sz(r0)) * sz(cfg.heads) + sz(h), rs0);
+        st_if(r1 < kS, v.rstd_q_out, (hl.bt + sz(r1)) * sz(cfg.heads) + sz(h), rs1);
+    }
+    const auto* g4 = reinterpret_cast<const float4*>(s_qg);
+    {
+        const float4 g0 = g4[gc * 2];
+        const float4 g1 = g4[gc * 2 + 1];
+        quad_to_frag_a(qa, 0, gc, scale_bf8(q00, rs0, g0, g1), scale_bf8(q10, rs1, g0, g1));
+    }
+    {
+        const float4 g0 = g4[(4 + gc) * 2];
+        const float4 g1 = g4[(4 + gc) * 2 + 1];
+        quad_to_frag_a(qa, 2, gc, scale_bf8(q01, rs0, g0, g1), scale_bf8(q11, rs1, g0, g1));
     }
 }
 
-V72_GH200_DEV void dg_bf2(U32 d, U32 rw, U32 g, U32& dr, U32& dg, float& acc) noexcept {
-    const float2 df = u2f2(d);
-    const float2 rf = u2f2(rw);
-    const float2 gf = u2f2(g);
-    const float s0 = fsig(gf.x);
-    const float s1 = fsig(gf.y);
-    const float r0 = df.x * s0;
-    const float r1 = df.y * s1;
-    const float p0 = r0 * rf.x;
-    const float p1 = r1 * rf.y;
-    acc += p0 + p1;
-    dr = pack_bf16x2(r0, r1);
-    dg = pack_bf16x2(p0 * (1.0F - s0), p1 * (1.0F - s1));
-}
-
-__global__ void __launch_bounds__(kThreads, 5) v72_attn_g1_direct_graph_fwd_gh200_kernel(
-    AttnG1GraphConfig cfg,
-    AttnG1DirectGraphFwdGh200Views v
-) {
-    __shared__ AttnFwdSmemGh200 smem;
+__device__ __forceinline__ void bwd_gate_stored(
+    Bf16* s_do,
+    const AttnG1FusedQkGraphBwdGh200Views& v,
+    const BatchLayout& hl,
+    float& di0,
+    float& di1
+) noexcept {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g_col = lane & 3;
-    const int q_base_r = warp * 16;
-    const int r0 = q_base_r + (lane >> 2);
-    const int r1 = r0 + 8;
-    const HeadLayout hl = make_head_layout(cfg.heads);
-    const Sz qs = 4U * hl.w;
-    const bool has_bg = (v.b_graph_bf16 != nullptr);
-
-    if (tid < kEdges) {
-        smem.s_bgraph[tid] =
-            has_bg ? __bfloat162float(__ldg(v.b_graph_bf16 + sz(hl.h * kEdges + tid))) : 0.0F;
-    }
-    load_mat_smem(smem.sk, v.k_norm_bf16, hl.no, hl.w);
-    load_mat_smem(smem.sv, v.qgkv_bf16, hl.vo, qs);
-    FragA qa;
-    load_a_global(qa, v.q_norm_bf16, hl.no, hl.w, make_int3(r0, r1, g_col));
-    __syncthreads();
-
-    float s[kNTiles][4];
-    float mx0 = -INFINITY;
-    float mx1 = -INFINITY;
-#pragma unroll
-    for (int t = 0; t < kNTiles; ++t) {
-        gemm_nt(s[t], qa, smem.sk, t);
-        const int c0 = t * 8 + g_col * 2;
-        const float b0 = edge_bias_smem(smem.s_bgraph, has_bg, r0, c0);
-        const float b1 = edge_bias_smem(smem.s_bgraph, has_bg, r0, c0 + 1);
-        const float b2 = edge_bias_smem(smem.s_bgraph, has_bg, r1, c0);
-        const float b3 = edge_bias_smem(smem.s_bgraph, has_bg, r1, c0 + 1);
-        s[t][0] = (c0 < kS) ? (s[t][0] * kScale + b0) : -INFINITY;
-        s[t][1] = (c0 + 1 < kS) ? (s[t][1] * kScale + b1) : -INFINITY;
-        s[t][2] = (c0 < kS) ? (s[t][2] * kScale + b2) : -INFINITY;
-        s[t][3] = (c0 + 1 < kS) ? (s[t][3] * kScale + b3) : -INFINITY;
-        mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
-        mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
-    }
-    mx0 = fmaxf(mx0, __shfl_xor_sync(kFullMask, mx0, 1));
-    mx0 = fmaxf(mx0, __shfl_xor_sync(kFullMask, mx0, 2));
-    mx1 = fmaxf(mx1, __shfl_xor_sync(kFullMask, mx1, 1));
-    mx1 = fmaxf(mx1, __shfl_xor_sync(kFullMask, mx1, 2));
-
-    float sum0 = 0.0F;
-    float sum1 = 0.0F;
-    const float mx0_l2 = mx0 * kLog2E;
-    const float mx1_l2 = mx1 * kLog2E;
-#pragma unroll
-    for (int t = 0; t < kNTiles; ++t) {
-        s[t][0] = fast_exp2f(s[t][0] * kLog2E - mx0_l2);
-        s[t][1] = fast_exp2f(s[t][1] * kLog2E - mx0_l2);
-        s[t][2] = fast_exp2f(s[t][2] * kLog2E - mx1_l2);
-        s[t][3] = fast_exp2f(s[t][3] * kLog2E - mx1_l2);
-        sum0 += s[t][0] + s[t][1];
-        sum1 += s[t][2] + s[t][3];
-    }
-    sum0 = shfl_sum<2>(sum0);
-    sum1 = shfl_sum<2>(sum1);
-    if (v.lse_out != nullptr && g_col == 0) {
-        st_if(r0 < kS, v.lse_out, hl.lo + sz(r0), mx0 + logf(sum0));
-        st_if(r1 < kS, v.lse_out, hl.lo + sz(r1), mx1 + logf(sum1));
-    }
-
-    const float inv0 = 1.0F / sum0;
-    const float inv1 = 1.0F / sum1;
-    FragP pa;
-#pragma unroll
-    for (int kk = 0; kk < kPSteps; ++kk) {
-        const int t0 = kk * 2;
-        const int t1 = t0 + 1;
-        pa[kk].x = pack_bf16x2(s[t0][0] * inv0, s[t0][1] * inv0);
-        pa[kk].y = pack_bf16x2(s[t0][2] * inv1, s[t0][3] * inv1);
-        pa[kk].z = (t1 < kNTiles) ? pack_bf16x2(s[t1][0] * inv0, s[t1][1] * inv0) : 0U;
-        pa[kk].w = (t1 < kNTiles) ? pack_bf16x2(s[t1][2] * inv1, s[t1][3] * inv1) : 0U;
-    }
-    __syncthreads();  // Reuse dead smem.sk for coalesced 16B gate loads & output staging!
-
-    // Stage gate G coalesced via 16B uint4 loads into smem.sk (replaces scattered 4B g_off reads!)
-    load_mat_smem(smem.sk, v.qgkv_bf16, hl.go, qs);
-    __syncthreads();
-
-    auto gate_from_smem = [&](int r, int tj) -> float2 {
-        if (r >= kS) {
-            return make_float2(0.0F, 0.0F);
-        }
-        const U32 gp =
-            *reinterpret_cast<const U32*>(smem.sk + r * kD + swiz_d(r, tj) * 8 + g_col * 2);
-        return u2f2(gp);
-    };
-
+    const int ln = tid & 31;
+    const int rg = ln >> 3;
+    const int rc = ln & 7;
+    const U32 rc_col = static_cast<U32>(rc * 8);
+    const U32 w32 = static_cast<U32>(hl.w);
+    const U32 qs32 = static_cast<U32>(hl.qs);
+    const Bf16* do_base = v.d_out_gated_bf16 + hl.no;
+    const Bf16* raw_base = v.attn_raw_bf16 + hl.no;
+    const Bf16* g_base = v.qgkv_bf16 + hl.go;
+    Bf16* dg_base = v.dqgkv_bf16_out + hl.go;
+    auto* sdo_v = reinterpret_cast<uint4*>(s_do);
 #pragma unroll 1
-    for (int half = 0; half < kOTiles / 4; ++half) {
-        U32 raw0[4];
-        U32 raw1[4];
-        U32 gtd0[4];
-        U32 gtd1[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int tj = half * 4 + j;
-            float o[4];
-            gemm_pv(o, pa, smem.sv, tj);
-            raw0[j] = pack_bf16x2(o[0], o[1]);
-            raw1[j] = pack_bf16x2(o[2], o[3]);
-            const float2 gz0 = gate_from_smem(r0, tj);
-            const float2 gz1 = gate_from_smem(r1, tj);
-            gtd0[j] = pack_bf16x2(o[0] * fsig(gz0.x), o[1] * fsig(gz0.y));
-            gtd1[j] = pack_bf16x2(o[2] * fsig(gz1.x), o[3] * fsig(gz1.y));
+    for (int it = 0; it < 4; ++it) {
+        const int r = warp * 16 + it * 4 + rg;
+        float acc = 0.0F;
+        if (r < kS) {
+            const U32 ru32 = static_cast<U32>(r);
+            const U32 no = ru32 * w32 + rc_col;
+            const U32 go = ru32 * qs32 + rc_col;
+            const uint4 du = *reinterpret_cast<const uint4*>(do_base + no);
+            const uint4 ru = *reinterpret_cast<const uint4*>(raw_base + no);
+            const uint4 gu = *reinterpret_cast<const uint4*>(g_base + go);
+            uint4 dr_u{};
+            uint4 dg_u{};
+            dg_bf2(du.x, ru.x, gu.x, dr_u.x, dg_u.x, acc);
+            dg_bf2(du.y, ru.y, gu.y, dr_u.y, dg_u.y, acc);
+            dg_bf2(du.z, ru.z, gu.z, dr_u.z, dg_u.z, acc);
+            dg_bf2(du.w, ru.w, gu.w, dr_u.w, dg_u.w, acc);
+            ptx::st_global_v4_u32(dg_base + go, dg_u);
+            sdo_v[r * kOTiles + swiz_d(r, rc)] = dr_u;
+        } else if (r < kSmemRows) {
+            sdo_v[r * kOTiles + swiz_d(r, rc)] = uint4{};
         }
-        const Sz col = sz((half * 4 + g_col) * 8);
-        if (v.attn_raw_bf16_out != nullptr) {
-            transpose_4x4_u32_quad(g_col, raw0[0], raw0[1], raw0[2], raw0[3]);
-            transpose_4x4_u32_quad(g_col, raw1[0], raw1[1], raw1[2], raw1[3]);
-            st_if(
-                r0 < kS,
-                v.attn_raw_bf16_out,
-                hl.no + sz(r0) * hl.w + col,
-                uint4{raw0[0], raw0[1], raw0[2], raw0[3]}
-            );
-            st_if(
-                r1 < kS,
-                v.attn_raw_bf16_out,
-                hl.no + sz(r1) * hl.w + col,
-                uint4{raw1[0], raw1[1], raw1[2], raw1[3]}
-            );
+        acc = shfl_sum<4>(acc);
+        const float d_shuf = __shfl_sync(kFullMask, acc, (ln & 12) << 1);
+        if (it == (ln >> 4)) {
+            di0 = d_shuf;
+        } else if (it == 2 + (ln >> 4)) {
+            di1 = d_shuf;
         }
-        transpose_4x4_u32_quad(g_col, gtd0[0], gtd0[1], gtd0[2], gtd0[3]);
-        transpose_4x4_u32_quad(g_col, gtd1[0], gtd1[1], gtd1[2], gtd1[3]);
-        st_if(
-            r0 < kS,
-            v.out_gated_bf16,
-            hl.no + sz(r0) * hl.w + col,
-            uint4{gtd0[0], gtd0[1], gtd0[2], gtd0[3]}
-        );
-        st_if(
-            r1 < kS,
-            v.out_gated_bf16,
-            hl.no + sz(r1) * hl.w + col,
-            uint4{gtd1[0], gtd1[1], gtd1[2], gtd1[3]}
-        );
     }
 }
 
-__global__ void __launch_bounds__(kThreads, 6) v72_attn_g1_direct_graph_bwd_gh200_kernel(
-    AttnG1GraphConfig cfg,
-    AttnG1DirectGraphBwdGh200Views v
+__device__ __forceinline__ void bwd_gate_recompute(
+    Bf16* s_do,
+    FragA& fa,
+    const Bf16* s_v,
+    const FragP& pa,
+    const AttnG1FusedQkGraphBwdGh200Views& v,
+    const BatchLayout& hl,
+    float& di0,
+    float& di1
+) noexcept {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int ln = tid & 31;
+    const int gc = ln & 3;
+    const int r0 = (tid >> 5) * 16 + (ln >> 2);
+    const int r1 = r0 + 8;
+    float acc0 = 0.0F;
+    float acc1 = 0.0F;
+
+    auto step_pair = [](int r, float o0, float o1, U32& du, U32& gu, float& acc) {
+        if (r >= kS) {
+            du = 0U;
+            gu = 0U;
+            return;
+        }
+        const float2 fd = u2f2(du);
+        const float2 fg = u2f2(gu);
+        const float s0 = fsig(fg.x);
+        const float s1 = fsig(fg.y);
+        const float dr0 = fd.x * s0;
+        const float dr1 = fd.y * s1;
+        const float p0 = dr0 * o0;
+        const float p1 = dr1 * o1;
+        acc += p0 + p1;
+        du = pack_bf16x2(dr0, dr1);
+        gu = pack_bf16x2(p0 * (1.0F - s0), p1 * (1.0F - s1));
+    };
+
+    const Bf16* g_base = v.qgkv_bf16 + hl.go;
+    const Bf16* do_base = v.d_out_gated_bf16 + hl.no;
+    Bf16* dg_base = v.dqgkv_bf16_out + hl.go;
+    const U32 qs32 = static_cast<U32>(hl.qs);
+    const U32 w32 = static_cast<U32>(hl.w);
+#pragma unroll 1
+    for (int half = 0; half < kOTiles / 4; ++half) {
+        const U32 co = static_cast<U32>((half * 4 + gc) * 8);
+        const U32 g0_off = static_cast<U32>(r0) * qs32 + co;
+        const U32 g1_off = static_cast<U32>(r1) * qs32 + co;
+        const uint4 gv0 = (r0 < kS) ? *reinterpret_cast<const uint4*>(g_base + g0_off) : uint4{};
+        const uint4 gv1 = (r1 < kS) ? *reinterpret_cast<const uint4*>(g_base + g1_off) : uint4{};
+        const uint4 dv0 = (r0 < kS)
+            ? *reinterpret_cast<const uint4*>(do_base + static_cast<U32>(r0) * w32 + co)
+            : uint4{};
+        const uint4 dv1 = (r1 < kS)
+            ? *reinterpret_cast<const uint4*>(do_base + static_cast<U32>(r1) * w32 + co)
+            : uint4{};
+
+        U32 g0_u[4] = {gv0.x, gv0.y, gv0.z, gv0.w};
+        U32 g1_u[4] = {gv1.x, gv1.y, gv1.z, gv1.w};
+        U32 d0_u[4] = {dv0.x, dv0.y, dv0.z, dv0.w};
+        U32 d1_u[4] = {dv1.x, dv1.y, dv1.z, dv1.w};
+        transpose_4x4_u32_quad(gc, g0_u[0], g0_u[1], g0_u[2], g0_u[3]);
+        transpose_4x4_u32_quad(gc, g1_u[0], g1_u[1], g1_u[2], g1_u[3]);
+        transpose_4x4_u32_quad(gc, d0_u[0], d0_u[1], d0_u[2], d0_u[3]);
+        transpose_4x4_u32_quad(gc, d1_u[0], d1_u[1], d1_u[2], d1_u[3]);
+
+        float o_cur[4];
+        gemm_pv(o_cur, pa, s_v, half * 4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float o_nxt[4];
+            if (j < 3) {
+                gemm_pv(o_nxt, pa, s_v, half * 4 + j + 1);
+            }
+            step_pair(r0, o_cur[0], o_cur[1], d0_u[j], g0_u[j], acc0);
+            step_pair(r1, o_cur[2], o_cur[3], d1_u[j], g1_u[j], acc1);
+            if (j < 3) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    o_cur[k] = o_nxt[k];
+                }
+            }
+        }
+
+        st_quad(
+            dg_base,
+            static_cast<Sz>(g0_off),
+            static_cast<Sz>(g1_off),
+            make_int3(r0, r1, gc),
+            g0_u,
+            g1_u
+        );
+        const uint4 f0{d0_u[0], d1_u[0], d0_u[1], d1_u[1]};
+        const uint4 f1{d0_u[2], d1_u[2], d0_u[3], d1_u[3]};
+        if (half == 0) {
+            fa[0] = f0;
+            fa[1] = f1;
+        } else {
+            fa[2] = f0;
+            fa[3] = f1;
+        }
+        store_frag_a_tile(s_do, half * 2 + 0, f0);
+        store_frag_a_tile(s_do, half * 2 + 1, f1);
+    }
+    di0 = shfl_sum<2>(acc0);
+    di1 = shfl_sum<2>(acc1);
+}
+
+template <bool kWriteRaw>
+__global__ void
+__launch_bounds__(kThreads, kFwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_gh200_kernel(
+    AttnG1FusedQkGraphConfig cfg,
+    AttnG1FusedQkGraphFwdGh200Views v
 ) {
-    __shared__ AttnBwdSmemGh200 smem;
+    __shared__ AttnFwdFusedQkGraphSmem smem;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g_col = lane & 3;
     const int r0 = warp * 16 + (lane >> 2);
     const int r1 = r0 + 8;
-    const HeadLayout hl = make_head_layout(cfg.heads);
-    const bool has_bg = (v.b_graph_bf16 != nullptr);
-    const bool want_dbg = (v.d_b_graph_f32_io != nullptr);
+    const int h = static_cast<int>(blockIdx.y);
+    const int b0 = static_cast<int>(blockIdx.x);
+    const int b_stride = static_cast<int>(gridDim.x);
 
+    load_gamma_bf16_smem(smem.s_qg, smem.s_kg, v.gamma_q_bf16, v.gamma_k_bf16, sz(h) * sz(kD));
     if (tid < kEdges) {
-        smem.s_bgraph_l2[tid] = has_bg
-            ? (__bfloat162float(__ldg(v.b_graph_bf16 + sz(hl.h * kEdges + tid))) * kLog2E)
+        smem.s_bgraph_l2[tid] = (v.b_graph_bf16 != nullptr)
+            ? (__bfloat162float(__ldg(v.b_graph_bf16 + sz(h * kEdges + tid))) * kLog2E)
             : 0.0F;
     }
-
-    float d_i0 = 0.0F;
-    float d_i1 = 0.0F;
-    {
-        const Sz qs = 4U * hl.w;
-        load_mat_smem(smem.u_k_ds.mat, v.k_norm_bf16, hl.no, hl.w);
-        load_mat_smem(smem.u_v_p_q.mat, v.qgkv_bf16, hl.vo, qs);
-
-        const int rg = lane >> 3;
-        const int rc = lane & 7;
-        const Sz rc_col = sz(rc * 8);
-        auto* sdo_v = reinterpret_cast<uint4*>(smem.sdo);
-#pragma unroll 1
-        for (int it = 0; it < 4; ++it) {
-            const int r = warp * 16 + it * 4 + rg;
-            float acc = 0.0F;
-            if (r < kS) {
-                const Sz rs = sz(r);
-                const Sz n_off = hl.no + rs * hl.w + rc_col;
-                const Sz g_off = hl.go + rs * qs + rc_col;
-                uint4 dr_u{};
-                uint4 dg_u{};
-                const uint4 du = *reinterpret_cast<const uint4*>(v.d_out_gated_bf16 + n_off);
-                const uint4 ru = *reinterpret_cast<const uint4*>(v.attn_raw_bf16 + n_off);
-                const uint4 gu = *reinterpret_cast<const uint4*>(v.qgkv_bf16 + g_off);
-                dg_bf2(du.x, ru.x, gu.x, dr_u.x, dg_u.x, acc);
-                dg_bf2(du.y, ru.y, gu.y, dr_u.y, dg_u.y, acc);
-                dg_bf2(du.z, ru.z, gu.z, dr_u.z, dg_u.z, acc);
-                dg_bf2(du.w, ru.w, gu.w, dr_u.w, dg_u.w, acc);
-                *reinterpret_cast<uint4*>(v.dqgkv_gv_bf16_out + g_off) = dg_u;
-                sdo_v[r * kOTiles + swiz_d(r, rc)] = dr_u;
-            } else if (r < kSmemRows) {
-                sdo_v[r * kOTiles + swiz_d(r, rc)] = uint4{};
-            }
-            acc = shfl_sum<4>(acc);
-            const float d_shuf = __shfl_sync(kFullMask, acc, (lane & 12) << 1);
-            if (it == (lane >> 4)) {
-                d_i0 = d_shuf;
-            } else if (it == 2 + (lane >> 4)) {
-                d_i1 = d_shuf;
-            }
-        }
-    }
-
-    const float sc_l2 = kScale * kLog2E;
-    FragP pa;
-    {
-        FragA fa;
-        load_a_global(fa, v.q_norm_bf16, hl.no, hl.w, make_int3(r0, r1, g_col));
-        __syncthreads();
-
-        const float lse0 = (r0 < kS) ? (v.lse[hl.lo + sz(r0)] * kLog2E) : 0.0F;
-        const float lse1 = (r1 < kS) ? (v.lse[hl.lo + sz(r1)] * kLog2E) : 0.0F;
-        auto p_tile = [&](int t, U32& p0, U32& p1) {
-            float s[4];
-            gemm_nt(s, fa, smem.u_k_ds.mat, t);
-            const int c0 = t * 8 + g_col * 2;
-            const float b0 = edge_bias_smem(smem.s_bgraph_l2, has_bg, r0, c0);
-            const float b1 = edge_bias_smem(smem.s_bgraph_l2, has_bg, r0, c0 + 1);
-            const float b2 = edge_bias_smem(smem.s_bgraph_l2, has_bg, r1, c0);
-            const float b3 = edge_bias_smem(smem.s_bgraph_l2, has_bg, r1, c0 + 1);
-            const float q0 = (r0 < kS && c0 < kS) ? fast_exp2f(s[0] * sc_l2 + b0 - lse0) : 0.0F;
-            const float q1 = (r0 < kS && c0 + 1 < kS) ? fast_exp2f(s[1] * sc_l2 + b1 - lse0) : 0.0F;
-            const float q2 = (r1 < kS && c0 < kS) ? fast_exp2f(s[2] * sc_l2 + b2 - lse1) : 0.0F;
-            const float q3 = (r1 < kS && c0 + 1 < kS) ? fast_exp2f(s[3] * sc_l2 + b3 - lse1) : 0.0F;
-            p0 = pack_bf16x2(q0, q1);
-            p1 = pack_bf16x2(q2, q3);
-        };
-        p_tile(0, pa[0].x, pa[0].y);
-        p_tile(1, pa[0].z, pa[0].w);
-        p_tile(2, pa[1].x, pa[1].y);
-        p_tile(3, pa[1].z, pa[1].w);
-        p_tile(4, pa[2].x, pa[2].y);
-        pa[2].z = pa[2].w = 0U;
-    }
-
-    FragP dsa;
-    {
-        FragA fa;
-        load_a_frags(fa, smem.sdo);
-        auto ds_tile = [&](int t, U32 p0, U32 p1, U32& ds0, U32& ds1) {
-            float dp[4];
-            gemm_nt(dp, fa, smem.u_v_p_q.mat, t);
-            const float2 f0 = u2f2(p0);
-            const float2 f1 = u2f2(p1);
-            const float db0 = f0.x * (dp[0] - d_i0);
-            const float db1 = f0.y * (dp[1] - d_i0);
-            const float db2 = f1.x * (dp[2] - d_i1);
-            const float db3 = f1.y * (dp[3] - d_i1);
-            ds0 = pack_bf16x2(db0 * kScale, db1 * kScale);
-            ds1 = pack_bf16x2(db2 * kScale, db3 * kScale);
-        };
-        ds_tile(0, pa[0].x, pa[0].y, dsa[0].x, dsa[0].y);
-        ds_tile(1, pa[0].z, pa[0].w, dsa[0].z, dsa[0].w);
-        ds_tile(2, pa[1].x, pa[1].y, dsa[1].x, dsa[1].y);
-        ds_tile(3, pa[1].z, pa[1].w, dsa[1].z, dsa[1].w);
-        ds_tile(4, pa[2].x, pa[2].y, dsa[2].x, dsa[2].y);
-        dsa[2].z = dsa[2].w = 0U;
-    }
-
-    if (v.dq_norm_bf16_out != nullptr) {
-        mma_store_bf16(smem.u_k_ds.mat, dsa, v.dq_norm_bf16_out, hl.no, hl.w);
-    }
-    __syncthreads();  // All warps done reading u_v_p_q.mat (s_v) and u_k_ds.mat (s_k).
-    if (want_dbg) {
-        const int half_lane = lane & 15;
-        if (lane < 16) {
-#pragma unroll
-            for (int e = 0; e < kEdges; ++e) {
-                smem.u_v_p_q.s_db[warp][e][half_lane] = 0.0F;
-            }
-        }
-        __syncwarp();
-        auto acc_cell = [&](int r, int c, float val) {
-            if (r < kS && c < kS) {
-                const int e =
-                    static_cast<int>(hydra3::kernels::v8::detail::graph_edge_type_39x39(r, c));
-                smem.u_v_p_q.s_db[warp][e][half_lane] += val;
-            }
-        };
-        auto acc_tile = [&](int t, U32 ds0, U32 ds1) {
-            const int c0 = t * 8 + g_col * 2;
-            const float2 f0 = u2f2(ds0);
-            const float2 f1 = u2f2(ds1);
-            acc_cell(r0, c0, f0.x);
-            acc_cell(r0, c0 + 1, f0.y);
-            acc_cell(r1, c0, f1.x);
-            acc_cell(r1, c0 + 1, f1.y);
-        };
-        if (lane < 16) {
-            acc_tile(0, dsa[0].x, dsa[0].y);
-            acc_tile(1, dsa[0].z, dsa[0].w);
-            acc_tile(2, dsa[1].x, dsa[1].y);
-            acc_tile(3, dsa[1].z, dsa[1].w);
-            acc_tile(4, dsa[2].x, dsa[2].y);
-        }
-        __syncwarp();
-        if (lane >= 16) {
-            acc_tile(0, dsa[0].x, dsa[0].y);
-            acc_tile(1, dsa[0].z, dsa[0].w);
-            acc_tile(2, dsa[1].x, dsa[1].y);
-            acc_tile(3, dsa[1].z, dsa[1].w);
-            acc_tile(4, dsa[2].x, dsa[2].y);
-        }
-        __syncwarp();
-#pragma unroll
-        for (int e = 0; e < kEdges; ++e) {
-            const float val = (lane < 16) ? smem.u_v_p_q.s_db[warp][e][half_lane] : 0.0F;
-            const float wsum = shfl_sum<8>(val);
-            if (lane == 0) {
-                smem.u_v_p_q.s_db[warp][e][0] = wsum;
-            }
-        }
-        __syncthreads();
-        if (tid < kEdges) {
-            const float sum_e = (smem.u_v_p_q.s_db[0][tid][0] + smem.u_v_p_q.s_db[1][tid][0] +
-                                 smem.u_v_p_q.s_db[2][tid][0]) *
-                (1.0F / kScale);
-            atomicAdd(v.d_b_graph_f32_io + sz(hl.h * kEdges + tid), sum_e);
-        }
-        __syncthreads();  // Finish reading s_db before store_p(pa) aliases u_v_p_q.
-    }
-
-    const bool want_dv = (v.dqgkv_gv_bf16_out != nullptr);
-    const bool want_dk = (v.dk_norm_bf16_out != nullptr);
-    if (want_dv) {
-        store_p(smem.u_v_p_q.pmat, pa);
-    }
-    if (want_dk) {
-        store_p(smem.u_k_ds.pmat, dsa);
+    if (b0 < cfg.batch) {
+        const BatchLayout hl0 = make_layout(b0, h, cfg.heads);
+        load_mat_async(smem.sk[0], v.qgkv_bf16, hl0.ko, hl0.qs);
+        load_mat_async(smem.sv[0], v.qgkv_bf16, hl0.vo, hl0.qs);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
     __syncthreads();
 
-    FragP a_tr;
-    if (want_dv) {
-        load_tr_p(a_tr, smem.u_v_p_q.pmat);
-        mma_store_bf16(smem.sdo, a_tr, v.dqgkv_gv_bf16_out, hl.vo, 4U * hl.w);
-    }
-    if (want_dk) {
-        __syncthreads();
-        load_mat_smem(smem.u_v_p_q.mat, v.q_norm_bf16, hl.no, hl.w);
-        load_tr_p(a_tr, smem.u_k_ds.pmat);
-        __syncthreads();
-        mma_store_bf16(smem.u_v_p_q.mat, a_tr, v.dk_norm_bf16_out, hl.no, hl.w);
+    const float sc_l2 = kScale * kLog2E;
+    int stg = 0;
+    for (int b = b0; b < cfg.batch; b += b_stride, stg ^= 1) {
+        FragA qa;
+        {
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            load_q_norm_global(qa, v, smem.s_qg, hl, h, cfg);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+
+            Bf16* sk_cur = smem.sk[stg];
+            const RstdOut kro{nullptr, v.rstd_k_out, hl.bt, h, cfg.heads};
+            norm_smem<true, false>(sk_cur, sk_cur, kro, smem.s_kg, false, cfg.rms_eps);
+            if (b + b_stride < cfg.batch) {
+                const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
+                load_mat_async(smem.sk[stg ^ 1], v.qgkv_bf16, hn.ko, hn.qs);
+                load_mat_async(smem.sv[stg ^ 1], v.qgkv_bf16, hn.vo, hn.qs);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            __syncthreads();
+            prefetch_row_l1(v.qgkv_bf16, hl.go, hl.qs, r0, r1, g_col);
+        }
+
+        FragP pa;
+        {
+            const Bf16* sk_cur = smem.sk[stg];
+            float s[kNTiles][4];
+            float mx0 = -INFINITY;
+            float mx1 = -INFINITY;
+#pragma unroll
+            for (int t = 0; t < kNTiles; ++t) {
+                gemm_nt(s[t], qa, sk_cur, t);
+                const int c0 = t * 8 + g_col * 2;
+                const float b0_l2 = lut_bias_l2(smem.s_bgraph_l2, r0, c0);
+                const float b1_l2 = lut_bias_l2(smem.s_bgraph_l2, r0, c0 + 1);
+                const float b2_l2 = lut_bias_l2(smem.s_bgraph_l2, r1, c0);
+                const float b3_l2 = lut_bias_l2(smem.s_bgraph_l2, r1, c0 + 1);
+                s[t][0] = fmaf(s[t][0], sc_l2, b0_l2);
+                s[t][2] = fmaf(s[t][2], sc_l2, b2_l2);
+                if (t < kNTiles - 1) {
+                    s[t][1] = fmaf(s[t][1], sc_l2, b1_l2);
+                    s[t][3] = fmaf(s[t][3], sc_l2, b3_l2);
+                } else {
+                    s[t][1] = (g_col < 3) ? fmaf(s[t][1], sc_l2, b1_l2) : -INFINITY;
+                    s[t][3] = (g_col < 3) ? fmaf(s[t][3], sc_l2, b3_l2) : -INFINITY;
+                }
+                mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
+                mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+            }
+            mx0 = fmaxf(mx0, __shfl_xor_sync(kFullMask, mx0, 1));
+            mx0 = fmaxf(mx0, __shfl_xor_sync(kFullMask, mx0, 2));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(kFullMask, mx1, 1));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(kFullMask, mx1, 2));
+
+            float sum0 = 0.0F;
+            float sum1 = 0.0F;
+#pragma unroll
+            for (int t = 0; t < kNTiles; ++t) {
+                s[t][0] = fast_exp2f(s[t][0] - mx0);
+                s[t][1] = fast_exp2f(s[t][1] - mx0);
+                s[t][2] = fast_exp2f(s[t][2] - mx1);
+                s[t][3] = fast_exp2f(s[t][3] - mx1);
+                sum0 += s[t][0] + s[t][1];
+                sum1 += s[t][2] + s[t][3];
+            }
+            sum0 = shfl_sum<2>(sum0);
+            sum1 = shfl_sum<2>(sum1);
+            if (v.lse_out != nullptr && g_col == 0) {
+                const Sz lo = sz(b * cfg.heads + h) * sz(kS);
+                st_if(r0 < kS, v.lse_out, lo + sz(r0), fmaf(mx0, kLn2, logf(sum0)));
+                st_if(r1 < kS, v.lse_out, lo + sz(r1), fmaf(mx1, kLn2, logf(sum1)));
+            }
+
+            const float inv0 = fast_rcpf(sum0);
+            const float inv1 = fast_rcpf(sum1);
+#pragma unroll
+            for (int kk = 0; kk < kPSteps; ++kk) {
+                const int t0 = kk * 2;
+                const int t1 = t0 + 1;
+                pa[kk].x = pack_bf16x2(s[t0][0] * inv0, s[t0][1] * inv0);
+                pa[kk].y = pack_bf16x2(s[t0][2] * inv1, s[t0][3] * inv1);
+                pa[kk].z = (t1 < kNTiles) ? pack_bf16x2(s[t1][0] * inv0, s[t1][1] * inv0) : 0U;
+                pa[kk].w = (t1 < kNTiles) ? pack_bf16x2(s[t1][2] * inv1, s[t1][3] * inv1) : 0U;
+            }
+        }
+
+        {
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            auto apply_row = [](int r, float o0, float o1, U32 gp, U32& raw_u) -> U32 {
+                if (r >= kS) {
+                    if constexpr (kWriteRaw) {
+                        raw_u = 0U;
+                    }
+                    return 0U;
+                }
+                if constexpr (kWriteRaw) {
+                    raw_u = pack_bf16x2(o0, o1);
+                }
+                const float2 gz = u2f2(gp);
+                return pack_bf16x2(o0 * fsig(gz.x), o1 * fsig(gz.y));
+            };
+
+            const Bf16* sv_cur = smem.sv[stg];
+            const Bf16* g_base = v.qgkv_bf16 + hl.go;
+            Bf16* og_base = v.out_gated_bf16 + hl.no;
+            Bf16* raw_base = kWriteRaw ? (v.attn_raw_bf16_out + hl.no) : nullptr;
+            const U32 qs32 = static_cast<U32>(hl.qs);
+            const U32 w32 = static_cast<U32>(hl.w);
+#pragma unroll 1
+            for (int half = 0; half < kOTiles / 4; ++half) {
+                const U32 co = static_cast<U32>((half * 4 + g_col) * 8);
+                const uint4 gv0 = (r0 < kS)
+                    ? *reinterpret_cast<const uint4*>(g_base + static_cast<U32>(r0) * qs32 + co)
+                    : uint4{};
+                const uint4 gv1 = (r1 < kS)
+                    ? *reinterpret_cast<const uint4*>(g_base + static_cast<U32>(r1) * qs32 + co)
+                    : uint4{};
+                U32 g0_u[4] = {gv0.x, gv0.y, gv0.z, gv0.w};
+                U32 g1_u[4] = {gv1.x, gv1.y, gv1.z, gv1.w};
+                transpose_4x4_u32_quad(g_col, g0_u[0], g0_u[1], g0_u[2], g0_u[3]);
+                transpose_4x4_u32_quad(g_col, g1_u[0], g1_u[1], g1_u[2], g1_u[3]);
+
+                U32 raw0[4]{};
+                U32 raw1[4]{};
+                float o_cur[4];
+                gemm_pv(o_cur, pa, sv_cur, half * 4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float o_nxt[4];
+                    if (j < 3) {
+                        gemm_pv(o_nxt, pa, sv_cur, half * 4 + j + 1);
+                    }
+                    g0_u[j] = apply_row(r0, o_cur[0], o_cur[1], g0_u[j], raw0[j]);
+                    g1_u[j] = apply_row(r1, o_cur[2], o_cur[3], g1_u[j], raw1[j]);
+                    if (j < 3) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            o_cur[k] = o_nxt[k];
+                        }
+                    }
+                }
+                const Sz nr0 = static_cast<Sz>(static_cast<U32>(r0) * w32 + co);
+                const Sz nr1 = static_cast<Sz>(static_cast<U32>(r1) * w32 + co);
+                const int3 rc = make_int3(r0, r1, g_col);
+                if constexpr (kWriteRaw) {
+                    st_quad(raw_base, nr0, nr1, rc, raw0, raw1);
+                }
+                st_quad(og_base, nr0, nr1, rc, g0_u, g1_u);
+            }
+        }
+        if (b + b_stride < cfg.batch) {
+            const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
+            prefetch_row_l1(v.qgkv_bf16, hn.qo, hn.qs, r0, r1, g_col);
+        }
     }
 }
 
-#undef V72_GH200_DEV
+template <bool kRecomputeAttnRaw>
+__global__ void
+__launch_bounds__(kThreads, kBwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_gh200_kernel(
+    AttnG1FusedQkGraphConfig cfg,
+    AttnG1FusedQkGraphBwdGh200Views v
+) {
+    __shared__ AttnBwdFusedQkGraphSmem smem;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const bool want_dbg = (v.d_b_graph_f32_io != nullptr);
+
+    load_gamma_bf16_smem(smem.s_qg, smem.s_kg, v.gamma_q_bf16, v.gamma_k_bf16, sz(h) * sz(kD));
+    if (tid < kEdges) {
+        smem.s_bgraph_l2[tid] = (v.b_graph_bf16 != nullptr)
+            ? (__bfloat162float(__ldg(v.b_graph_bf16 + sz(h * kEdges + tid))) * kLog2E)
+            : 0.0F;
+    }
+    if (want_dbg) {
+        for (int idx = tid; idx < kS * kS; idx += kThreads) {
+            smem.s_ds_sum[idx] = 0.0F;
+        }
+    }
+
+    int b = static_cast<int>(blockIdx.x);
+    const int b_stride = static_cast<int>(gridDim.x);
+    if (b < cfg.batch) {
+        const BatchLayout hl0 = make_layout(b, h, cfg.heads);
+        load_mat_async(smem.s_ring[0].mat, v.qgkv_bf16, hl0.ko, hl0.qs);
+        load_mat_async(smem.s_ring[1].mat, v.qgkv_bf16, hl0.qo, hl0.qs);
+        load_mat_async(smem.s_v.mat, v.qgkv_bf16, hl0.vo, hl0.qs);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+    auto ring_ptr = [&](int base, int off) -> Bf16Alias* {
+        int idx = base + off;
+        if (idx >= kRingSlots) {
+            idx -= kRingSlots;
+        }
+        return &smem.s_ring[idx];
+    };
+
+    float reg_dqg0 = 0.0F;
+    float reg_dqg1 = 0.0F;
+    float reg_dkg0 = 0.0F;
+    float reg_dkg1 = 0.0F;
+    int ring_base = 0;
+
+    while (b < cfg.batch) {
+        float lse0 = 0.0F;
+        float lse1 = 0.0F;
+        {
+            const int lane = tid & 31;
+            const int g_col = lane & 3;
+            const int r0 = (tid >> 5) * 16 + (lane >> 2);
+            const int r1 = r0 + 8;
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+
+            prefetch_row_l1(v.qgkv_bf16, hl.go, hl.qs, r0, r1, g_col);
+            prefetch_row_l1(v.d_out_gated_bf16, hl.no, hl.w, r0, r1, g_col);
+
+            if (tid < kS) {
+                const Sz rh = (hl.bt + sz(tid)) * sz(cfg.heads) + sz(h);
+                if (v.rstd_q != nullptr) {
+                    smem.s_q_rstd[tid] = v.rstd_q[rh];
+                }
+                if (v.rstd_k != nullptr) {
+                    smem.s_k_rstd[tid] = v.rstd_k[rh];
+                }
+            } else if (tid == kS) {
+                smem.s_q_rstd[kS] = 0.0F;
+                smem.s_k_rstd[kS] = 0.0F;
+            }
+            lse0 = (r0 < kS) ? (v.lse[hl.lo + sz(r0)] * kLog2E) : 0.0F;
+            lse1 = (r1 < kS) ? (v.lse[hl.lo + sz(r1)] * kLog2E) : 0.0F;
+        }
+
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        // Phase 1a: K_raw -> K_norm (ring+2) and Q_raw -> FragA fa.
+        FragA fa;
+        {
+            const RstdOut kro{smem.s_k_rstd, nullptr, 0U, 0, 1};
+            const RstdOut qro{smem.s_q_rstd, nullptr, 0U, 0, 1};
+            norm_smem<true, true>(
+                ring_ptr(ring_base, 0)->mat,
+                ring_ptr(ring_base, 2)->mat,
+                kro,
+                smem.s_kg,
+                v.rstd_k != nullptr,
+                cfg.rms_eps
+            );
+            Bf16* s_q_raw = ring_ptr(ring_base, 1)->mat;
+            if (v.rstd_q == nullptr) {
+                norm_smem<false, false>(s_q_raw, nullptr, qro, nullptr, false, cfg.rms_eps);
+                __syncwarp();
+            }
+            load_q_norm_smem(fa, s_q_raw, smem.s_q_rstd, smem.s_qg);
+        }
+        __syncthreads();
+
+        // Phase 1b: P = exp2(Q_norm @ K_norm^T * scale + b_graph - lse) -> FragP pa.
+        FragP pa{};
+        {
+            const int lane = tid & 31;
+            const int g_col = lane & 3;
+            const int r0 = (tid >> 5) * 16 + (lane >> 2);
+            const int r1 = r0 + 8;
+            const Bf16* s_kn = ring_ptr(ring_base, 2)->mat;
+            const float sc_l2 = kScale * kLog2E;
+            auto pack_p = [&](int t, const float s[4], U32& p0, U32& p1) {
+                const int c0 = t * 8 + g_col * 2;
+                const float b0_l2 = lut_bias_l2(smem.s_bgraph_l2, r0, c0);
+                const float b1_l2 = lut_bias_l2(smem.s_bgraph_l2, r0, c0 + 1);
+                const float b2_l2 = lut_bias_l2(smem.s_bgraph_l2, r1, c0);
+                const float b3_l2 = lut_bias_l2(smem.s_bgraph_l2, r1, c0 + 1);
+                const float q0 =
+                    (r0 < kS && c0 < kS) ? fast_exp2f(fmaf(s[0], sc_l2, b0_l2) - lse0) : 0.0F;
+                const float q1 =
+                    (r0 < kS && c0 + 1 < kS) ? fast_exp2f(fmaf(s[1], sc_l2, b1_l2) - lse0) : 0.0F;
+                const float q2 =
+                    (r1 < kS && c0 < kS) ? fast_exp2f(fmaf(s[2], sc_l2, b2_l2) - lse1) : 0.0F;
+                const float q3 =
+                    (r1 < kS && c0 + 1 < kS) ? fast_exp2f(fmaf(s[3], sc_l2, b3_l2) - lse1) : 0.0F;
+                p0 = pack_bf16x2(q0, q1);
+                p1 = pack_bf16x2(q2, q3);
+            };
+            float s_cur[4];
+            float s_nxt[4];
+            gemm_nt(s_cur, fa, s_kn, 0);
+            gemm_nt(s_nxt, fa, s_kn, 1);
+            pack_p(0, s_cur, pa[0].x, pa[0].y);
+            gemm_nt(s_cur, fa, s_kn, 2);
+            pack_p(1, s_nxt, pa[0].z, pa[0].w);
+            gemm_nt(s_nxt, fa, s_kn, 3);
+            pack_p(2, s_cur, pa[1].x, pa[1].y);
+            gemm_nt(s_cur, fa, s_kn, 4);
+            pack_p(3, s_nxt, pa[1].z, pa[1].w);
+            pack_p(4, s_cur, pa[2].x, pa[2].y);
+        }
+
+        // Phase 1c: Gate backward (DF1b recompute or stored attn_raw) -> s_do & d_i.
+        float d_i0 = 0.0F;
+        float d_i1 = 0.0F;
+        {
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            Bf16* s_do = ring_ptr(ring_base, 3)->mat;
+            if constexpr (kRecomputeAttnRaw) {
+                bwd_gate_recompute(s_do, fa, smem.s_v.mat, pa, v, hl, d_i0, d_i1);
+            } else {
+                bwd_gate_stored(s_do, v, hl, d_i0, d_i1);
+                __syncwarp();
+                load_a_frags(fa, s_do);
+            }
+        }
+
+        // Phase 2: 1-step pipelined dP = dO_raw @ V^T -> dS = P*(dP - D_i)*scale + exact FP32 s_ds_sum.
+        FragP dsa{};
+        {
+            const int lane = tid & 31;
+            const int g_col = lane & 3;
+            const int r0 = (tid >> 5) * 16 + (lane >> 2);
+            const int r1 = r0 + 8;
+            const Bf16* s_v = smem.s_v.mat;
+            auto pack_ds = [&](int t, const float dp[4], U32 p0, U32 p1, U32& ds0, U32& ds1) {
+                const float2 f0 = u2f2(p0);
+                const float2 f1 = u2f2(p1);
+                const float db0 = f0.x * (dp[0] - d_i0);
+                const float db1 = f0.y * (dp[1] - d_i0);
+                const float db2 = f1.x * (dp[2] - d_i1);
+                const float db3 = f1.y * (dp[3] - d_i1);
+                if (want_dbg) {
+                    const int c0 = t * 8 + g_col * 2;
+                    if (r0 < kS) {
+                        if (c0 < kS) {
+                            smem.s_ds_sum[r0 * kS + c0] += db0;
+                        }
+                        if (c0 + 1 < kS) {
+                            smem.s_ds_sum[r0 * kS + c0 + 1] += db1;
+                        }
+                    }
+                    if (r1 < kS) {
+                        if (c0 < kS) {
+                            smem.s_ds_sum[r1 * kS + c0] += db2;
+                        }
+                        if (c0 + 1 < kS) {
+                            smem.s_ds_sum[r1 * kS + c0 + 1] += db3;
+                        }
+                    }
+                }
+                ds0 = pack_bf16x2(db0 * kScale, db1 * kScale);
+                ds1 = pack_bf16x2(db2 * kScale, db3 * kScale);
+            };
+            float dp_cur[4];
+            float dp_nxt[4];
+            gemm_nt(dp_cur, fa, s_v, 0);
+            gemm_nt(dp_nxt, fa, s_v, 1);
+            pack_ds(0, dp_cur, pa[0].x, pa[0].y, dsa[0].x, dsa[0].y);
+            gemm_nt(dp_cur, fa, s_v, 2);
+            pack_ds(1, dp_nxt, pa[0].z, pa[0].w, dsa[0].z, dsa[0].w);
+            gemm_nt(dp_nxt, fa, s_v, 3);
+            pack_ds(2, dp_cur, pa[1].x, pa[1].y, dsa[1].x, dsa[1].y);
+            gemm_nt(dp_cur, fa, s_v, 4);
+            pack_ds(3, dp_nxt, pa[1].z, pa[1].w, dsa[1].z, dsa[1].w);
+            pack_ds(4, dp_cur, pa[2].x, pa[2].y, dsa[2].x, dsa[2].y);
+        }
+
+        store_p(ring_ptr(ring_base, 4)->pmat, pa);
+        __syncthreads();
+
+        // Phase 3: dV = P^T @ dO_raw -> STG.E.128.
+        {
+            FragP a_tr;
+            load_tr_p(a_tr, ring_ptr(ring_base, 4)->pmat);
+            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            mma_store_bf16(ring_ptr(ring_base, 3)->mat, a_tr, v.dqgkv_bf16_out, hl.vo, hl.qs);
+        }
+        __syncthreads();
+
+        // Full inter-batch cp.async prefetch of next K_raw/Q_raw/V overlapping Phases 4 & 5!
+        const int b_nxt = b + b_stride;
+        if (b_nxt < cfg.batch) {
+            const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+            load_mat_async(ring_ptr(ring_base, 3)->mat, v.qgkv_bf16, hn.ko, hn.qs);
+            load_mat_async(ring_ptr(ring_base, 4)->mat, v.qgkv_bf16, hn.qo, hn.qs);
+            load_mat_async(smem.s_v.mat, v.qgkv_bf16, hn.vo, hn.qs);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
+
+        // Phase 4: Fused in-register dQ = QK-RMSNorm_bwd(dS @ K_norm), then Q_raw -> Q_norm.
+        {
+            Bf16Alias* s_kn_ds = ring_ptr(ring_base, 2);
+            Bf16* s_q_raw = ring_ptr(ring_base, 1)->mat;
+            const QkNormBwdArgs dq_args{
+                s_kn_ds,
+                s_q_raw,
+                smem.s_q_rstd,
+                smem.s_qg,
+                v.dqgkv_bf16_out,
+                b,
+                h,
+                cfg.heads,
+                v.dgamma_q_f32_io != nullptr
+            };
+            mma_bwd_qk_norm_reg<true, false>(dsa, dq_args, reg_dqg0, reg_dqg1);
+            __syncwarp();
+            const RstdOut qro{smem.s_q_rstd, nullptr, 0U, 0, 1};
+            norm_smem<true, true>(s_q_raw, s_q_raw, qro, smem.s_qg, true, cfg.rms_eps);
+        }
+        __syncthreads();
+
+        // Phase 5: Fused in-register dK = QK-RMSNorm_bwd(dS^T @ Q_norm).
+        {
+            FragP a_tr;
+            load_tr_p(a_tr, ring_ptr(ring_base, 2)->pmat);
+            const QkNormBwdArgs dk_args{
+                ring_ptr(ring_base, 1),
+                ring_ptr(ring_base, 0)->mat,
+                smem.s_k_rstd,
+                smem.s_kg,
+                v.dqgkv_bf16_out,
+                b,
+                h,
+                cfg.heads,
+                v.dgamma_k_f32_io != nullptr
+            };
+            mma_bwd_qk_norm_reg<false, true>(a_tr, dk_args, reg_dkg0, reg_dkg1);
+        }
+        // Ensure all warps finish reading single-buffered s_q_rstd/s_k_rstd before next batch!
+        __syncthreads();
+
+        b = b_nxt;
+        ring_base += 3;
+        if (ring_base >= kRingSlots) {
+            ring_base -= kRingSlots;
+        }
+    }
+
+    // CTA Epilogue 1: reduce per-warp dgamma -> fire-and-forget red.global.v4.f32.add!
+    if (v.dgamma_q_f32_io != nullptr || v.dgamma_k_f32_io != nullptr) {
+        reinterpret_cast<float2*>(smem.s_epilog[0][tid >> 5])[tid & 31] =
+            make_float2(reg_dqg0, reg_dqg1);
+        reinterpret_cast<float2*>(smem.s_epilog[1][tid >> 5])[tid & 31] =
+            make_float2(reg_dkg0, reg_dkg1);
+        __syncthreads();
+        int i = tid - (kThreads - kD / 4);
+        if (i >= 0) {
+            asm volatile("" : "+r"(i));
+            const Sz off = sz(h) * sz(kD) + sz(i * 4);
+            if (v.dgamma_q_f32_io != nullptr) {
+                const float4 w0 = reinterpret_cast<const float4*>(smem.s_epilog[0][0])[i];
+                const float4 w1 = reinterpret_cast<const float4*>(smem.s_epilog[0][1])[i];
+                const float4 w2 = reinterpret_cast<const float4*>(smem.s_epilog[0][2])[i];
+                ptx::red_global_add_v4_f32(
+                    v.dgamma_q_f32_io + off,
+                    w0.x + w1.x + w2.x,
+                    w0.y + w1.y + w2.y,
+                    w0.z + w1.z + w2.z,
+                    w0.w + w1.w + w2.w
+                );
+            }
+            if (v.dgamma_k_f32_io != nullptr) {
+                const float4 w0 = reinterpret_cast<const float4*>(smem.s_epilog[1][0])[i];
+                const float4 w1 = reinterpret_cast<const float4*>(smem.s_epilog[1][1])[i];
+                const float4 w2 = reinterpret_cast<const float4*>(smem.s_epilog[1][2])[i];
+                ptx::red_global_add_v4_f32(
+                    v.dgamma_k_f32_io + off,
+                    w0.x + w1.x + w2.x,
+                    w0.y + w1.y + w2.y,
+                    w0.z + w1.z + w2.z,
+                    w0.w + w1.w + w2.w
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    // CTA Epilogue 2: reduce accumulated 39x39 s_ds_sum by edge type ONCE per CTA!
+    if (want_dbg) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        for (int e = 0; e < kEdges; ++e) {
+            float acc = 0.0F;
+            for (int idx = tid; idx < kS * kS; idx += kThreads) {
+                if (kGh200EdgeLut.e[idx] == static_cast<std::uint8_t>(e)) {
+                    acc += smem.s_ds_sum[idx];
+                }
+            }
+            acc = shfl_sum<16>(acc);
+            if (lane == 0) {
+                smem.s_epilog_db[warp][e] = acc;
+            }
+        }
+        __syncthreads();
+        if (tid < 4) {
+            const int e0 = tid * 4;
+            const float v0 = smem.s_epilog_db[0][e0 + 0] + smem.s_epilog_db[1][e0 + 0] +
+                smem.s_epilog_db[2][e0 + 0];
+            const float v1 = smem.s_epilog_db[0][e0 + 1] + smem.s_epilog_db[1][e0 + 1] +
+                smem.s_epilog_db[2][e0 + 1];
+            const float v2 = smem.s_epilog_db[0][e0 + 2] + smem.s_epilog_db[1][e0 + 2] +
+                smem.s_epilog_db[2][e0 + 2];
+            const float v3 = smem.s_epilog_db[0][e0 + 3] + smem.s_epilog_db[1][e0 + 3] +
+                smem.s_epilog_db[2][e0 + 3];
+            ptx::red_global_add_v4_f32(v.d_b_graph_f32_io + sz(h * kEdges + e0), v0, v1, v2, v3);
+        }
+    }
+}
 
 void ensure_smem_carveout_gh200(cudaStream_t s) noexcept {
     static std::atomic<std::uint64_t> done_mask{0ULL};
@@ -622,44 +807,76 @@ void ensure_smem_carveout_gh200(cudaStream_t s) noexcept {
     if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
         cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
         constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
-        (void)cudaFuncSetAttribute(v72_attn_g1_direct_graph_fwd_gh200_kernel, kAttr, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_direct_graph_bwd_gh200_kernel, kAttr, 100);
+        const int fwd_carve = ptx::query_cur_is_hopper() ? 80 : 100;
+        (void)cudaFuncSetAttribute(
+            v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false>,
+            kAttr,
+            fwd_carve
+        );
+        (void)cudaFuncSetAttribute(
+            v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true>,
+            kAttr,
+            fwd_carve
+        );
+        // 100% carveout on Hopper (228 KiB SMEM) fits 6 CTAs/SM of 37.7 KB Bwd kernel.
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>, kAttr, 100);
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>, kAttr, 100);
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
 
 }  // namespace
 
-void launch_v72_attn_g1_direct_graph_fwd_gh200(
-    const AttnG1GraphConfig& cfg,
-    const AttnG1DirectGraphFwdGh200Views& v,
+bool try_launch_v72_attn_g1_fused_qk_graph_fwd_gh200(
+    const AttnG1FusedQkGraphConfig& cfg,
+    const AttnG1FusedQkGraphFwdGh200Views& v,
     cudaStream_t stream
 ) {
     if (cfg.batch <= 0) {
-        return;
+        return true;
     }
-    if (cfg.seq_len != kS || cfg.head_dim != kD || cfg.heads <= 0) {
-        throw std::invalid_argument("v72_attn_g1_direct_graph_fwd_gh200: invalid config");
+    if (cfg.seq_len != kS || cfg.head_dim != kD || cfg.heads <= 0 || v.qgkv_bf16 == nullptr ||
+        v.out_gated_bf16 == nullptr || !ptx::al16(v.qgkv_bf16) || !ptx::al16(v.out_gated_bf16) ||
+        !ptx::al16(v.attn_raw_bf16_out)) {
+        return false;
     }
     ensure_smem_carveout_gh200(stream);
-    const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
-    v72_attn_g1_direct_graph_fwd_gh200_kernel<<<blocks, kThreads, 0U, stream>>>(cfg, v);
+    const int occ = ptx::query_cur_is_hopper() ? 9 : 4;
+    const dim3 grid =
+        ptx::make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
+    if (v.attn_raw_bf16_out != nullptr) {
+        v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    } else {
+        v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
-void launch_v72_attn_g1_direct_graph_bwd_gh200(
-    const AttnG1GraphConfig& cfg,
-    const AttnG1DirectGraphBwdGh200Views& v,
+bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
+    const AttnG1FusedQkGraphConfig& cfg,
+    const AttnG1FusedQkGraphBwdGh200Views& v,
     cudaStream_t stream
 ) {
     if (cfg.batch <= 0) {
-        return;
+        return true;
     }
-    if (cfg.seq_len != kS || cfg.head_dim != kD || cfg.heads <= 0) {
-        throw std::invalid_argument("v72_attn_g1_direct_graph_bwd_gh200: invalid config");
+    if (cfg.seq_len != kS || cfg.head_dim != kD || cfg.heads <= 0 || v.qgkv_bf16 == nullptr ||
+        v.d_out_gated_bf16 == nullptr || v.lse == nullptr || v.dqgkv_bf16_out == nullptr ||
+        !ptx::al16(v.qgkv_bf16) || !ptx::al16(v.attn_raw_bf16) || !ptx::al16(v.d_out_gated_bf16) ||
+        !ptx::al16(v.dqgkv_bf16_out) || !ptx::al16(v.dgamma_q_f32_io) ||
+        !ptx::al16(v.dgamma_k_f32_io) || !ptx::al16(v.d_b_graph_f32_io)) {
+        return false;
     }
     ensure_smem_carveout_gh200(stream);
-    const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
-    v72_attn_g1_direct_graph_bwd_gh200_kernel<<<blocks, kThreads, 0U, stream>>>(cfg, v);
+    const int occ = ptx::query_cur_is_hopper() ? 6 : 2;
+    const dim3 grid =
+        ptx::make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
+    if (v.attn_raw_bf16 == nullptr) {
+        v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    } else {
+        v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false><<<grid, kThreads, 0U, stream>>>(cfg, v);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 }  // namespace hydra3::v72::gh200
