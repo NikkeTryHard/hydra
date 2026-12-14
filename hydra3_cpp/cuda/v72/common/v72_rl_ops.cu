@@ -73,30 +73,32 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
         return;
     }
 
+    const bool sample_gumbel = (cfg.inv_temp > 0.0F);
+    const float logit_scale = sample_gumbel ? cfg.inv_temp : 1.0F;
+
     float mx = -FLT_MAX;
     for (int a = lane; a < lc; a += kWarp) {
-        mx = fmaxf(mx, v.logits[off + static_cast<U32>(a)]);
+        mx = fmaxf(mx, v.logits[off + static_cast<U32>(a)] * logit_scale);
     }
     mx = warp_max(mx);
 
     float se = 0.0F;
     for (int a = lane; a < lc; a += kWarp) {
-        se += expf(v.logits[off + static_cast<U32>(a)] - mx);
+        se += expf(v.logits[off + static_cast<U32>(a)] * logit_scale - mx);
     }
     const float log_z = mx + logf(fmaxf(warp_sum(se), 1.0e-30F));
 
     float best_sc = -FLT_MAX;
     int best_k = 0;
     U32 flags = 0U;  // bit0=win, bit1=riichi, bit2=meld, bit3=discard
-    const bool sample_gumbel = (cfg.inv_temp > 0.0F);
 
     for (int a = lane; a < lc; a += kWarp) {
         const U32 idx = off + static_cast<U32>(a);
-        const float l = v.logits[idx];
+        const float l_sc = v.logits[idx] * logit_scale;
         if (v.logp_out != nullptr) {
-            v.logp_out[idx] = l - log_z;
+            v.logp_out[idx] = l_sc - log_z;
         }
-        float sc = l;
+        float sc = l_sc;
         if (sample_gumbel) {
             const float gumbel = philox_gumbel(
                 static_cast<U32>(a),
@@ -105,7 +107,7 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
                 cfg.rng_stream_id,
                 cfg.rng_seed
             );
-            sc = l * cfg.inv_temp + gumbel;
+            sc = l_sc + gumbel;
         }
         if (sc > best_sc) {
             best_sc = sc;
@@ -1875,13 +1877,31 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
         return;
     }
     int src_i = 0;
+    std::uint8_t is_unif = 1U;
     if (lane == 0) {
-        const U32 r = philox_u32(0U, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
         const U32 lim =
             static_cast<U32>((a.filled_verified < a.ring_cap) ? a.filled_verified : a.ring_cap);
-        src_i = static_cast<int>(r % lim);
+        if (a.uniform_only && a.ring_unif_flag != nullptr) {
+            is_unif = 0U;
+            for (U32 p = 0U; p < 32U; ++p) {
+                const U32 r =
+                    philox_u32(p, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
+                const int cand = static_cast<int>(r % lim);
+                if (a.ring_unif_flag[cand] != 0U) {
+                    src_i = cand;
+                    is_unif = 1U;
+                    break;
+                }
+            }
+        } else {
+            const U32 r =
+                philox_u32(0U, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
+            src_i = static_cast<int>(r % lim);
+            is_unif = (a.ring_unif_flag != nullptr) ? a.ring_unif_flag[src_i] : 1U;
+        }
     }
     src_i = __shfl_sync(0xFFFFFFFFU, src_i, 0);
+    is_unif = static_cast<std::uint8_t>(__shfl_sync(0xFFFFFFFFU, static_cast<int>(is_unif), 0));
     const Sz su = static_cast<Sz>(src_i);
     const Sz du = static_cast<Sz>(i);
 
@@ -1908,7 +1928,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
         a.out_offsets[du] = static_cast<U32>(i);
         a.out_lc[du] = 1U;
         a.out_q_tgt[du] = a.ring_hero_u[su];
-        a.out_q_mask[du] = 1.0F;
+        a.out_q_mask[du] = (a.uniform_only && is_unif == 0U) ? 0.0F : 1.0F;
+        if (a.out_unif_flag != nullptr) {
+            a.out_unif_flag[du] = is_unif;
+        }
         const std::uint8_t hrk = a.ring_rank4_rel[su * 4U];
         for (int rel = 0; rel < 4; ++rel) {
             a.out_rank4_hard[du * 4U + static_cast<Sz>(rel)] =

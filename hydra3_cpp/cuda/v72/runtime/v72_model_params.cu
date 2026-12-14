@@ -59,6 +59,23 @@ __global__ void __launch_bounds__(
     }
 }
 
+__global__ void __launch_bounds__(32, 1) v72_accum_opt_gen_stats_kernel(
+    float* d_norm_sq5,
+    std::uint32_t* d_nonfinite2
+) {
+    if (threadIdx.x == 0) {
+        if (d_norm_sq5 != nullptr) {
+            const float step_sq = d_norm_sq5[0];
+            if (step_sq > d_norm_sq5[4]) {
+                d_norm_sq5[4] = step_sq;
+            }
+        }
+        if (d_nonfinite2 != nullptr && d_nonfinite2[0] != 0U) {
+            d_nonfinite2[1] += 1U;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
     float* grads,
     const float* d_norm_sq,
@@ -763,8 +780,10 @@ void V72OptState::allocate(const V72ModelParams& params) {
         ck(cudaMemset(adam_m_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_m");
         ck(cudaMemset(adam_v_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_v");
     }
-    ck(cudaMalloc(&grad_norm_sq_dev, 4U * sizeof(float)), "v72 opt grad_norm");
-    ck(cudaMalloc(&nonfinite_dev, sizeof(std::uint32_t)), "v72 opt nonfinite");
+    ck(cudaMalloc(&grad_norm_sq_dev, 5U * sizeof(float)), "v72 opt grad_norm");
+    ck(cudaMemset(grad_norm_sq_dev, 0, 5U * sizeof(float)), "v72 opt zero grad_norm");
+    ck(cudaMalloc(&nonfinite_dev, 2U * sizeof(std::uint32_t)), "v72 opt nonfinite");
+    ck(cudaMemset(nonfinite_dev, 0, 2U * sizeof(std::uint32_t)), "v72 opt zero nonfinite");
     muon_scratch_floats = 0U;
     for (const auto& sp : params.muon_specs) {
         const int sr = sp.rows / sp.num_slices;
@@ -774,6 +793,23 @@ void V72OptState::allocate(const V72ModelParams& params) {
     if (muon_scratch_floats > 0U) {
         ck(cudaMalloc(&muon_scratch_f32, muon_scratch_floats * sizeof(float)), "v72 muon scratch");
     }
+}
+
+void V72OptState::reset_gen_stats(cudaStream_t stream) const {
+    if (grad_norm_sq_dev != nullptr) {
+        ck(cudaMemsetAsync(grad_norm_sq_dev + 4, 0, sizeof(float), stream), "v72 reset gn max");
+    }
+    if (nonfinite_dev != nullptr) {
+        ck(cudaMemsetAsync(nonfinite_dev + 1, 0, sizeof(std::uint32_t), stream), "v72 reset nf");
+    }
+}
+
+void v72_accum_opt_gen_stats(
+    float* grad_norm_sq5_dev,
+    std::uint32_t* nonfinite2_dev,
+    cudaStream_t stream
+) {
+    v72_accum_opt_gen_stats_kernel<<<1U, 32U, 0U, stream>>>(grad_norm_sq5_dev, nonfinite2_dev);
 }
 
 V72ModelWorkspace::~V72ModelWorkspace() {
@@ -1163,6 +1199,7 @@ void v72_model_optimizer_step(
         opt.nonfinite_dev,
         stream
     );
+    v72_accum_opt_gen_stats(opt.grad_norm_sq_dev, opt.nonfinite_dev, stream);
     if (ocfg.max_grad_norm > 0.0F) {
         const Sz vecs = (params.total_numel + 3U) / 4U;
         const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);

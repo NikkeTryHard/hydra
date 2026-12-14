@@ -165,8 +165,8 @@ struct V72OptState {
     float* muon_m_f32 = nullptr;  // [muon_numel]
     float* adam_m_f32 = nullptr;  // [adamw_numel]
     float* adam_v_f32 = nullptr;  // [adamw_numel]
-    float* grad_norm_sq_dev = nullptr;  // [4]
-    std::uint32_t* nonfinite_dev = nullptr;  // [1]
+    float* grad_norm_sq_dev = nullptr;  // [5]: [0..3] step norm^2, [4] per-gen max norm^2
+    std::uint32_t* nonfinite_dev = nullptr;  // [2]: [0] step flag, [1] per-gen nonfinite count
     float* muon_scratch_f32 = nullptr;
     std::size_t muon_scratch_floats = 0U;
 
@@ -182,7 +182,14 @@ struct V72OptState {
 
     void allocate(const V72ModelParams& params);
     void free_all() noexcept;
+    void reset_gen_stats(cudaStream_t stream) const;
 };
+
+void v72_accum_opt_gen_stats(
+    float* grad_norm_sq5_dev,
+    std::uint32_t* nonfinite2_dev,
+    cudaStream_t stream
+);
 
 struct V72OptConfig {
     float lr_muon = 1.0e-3F;

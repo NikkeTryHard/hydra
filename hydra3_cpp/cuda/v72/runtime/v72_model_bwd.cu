@@ -366,7 +366,9 @@ struct DistQRank4BwdArgs {
     const float* q_scalar_mask = nullptr;  // optional [TC]
     const float* q_pair_grad_in = nullptr;  // optional [TC]
     float* d_q_rk4_out = nullptr;  // [TC, 4]
-    float* loss_out = nullptr;  // optional scalar accumulator
+    float* loss_out = nullptr;  // optional combined scalar accumulator (slot 1)
+    float* ce_loss_out = nullptr;  // optional pure weighted q_rank4 CE accumulator (slot 4)
+    float* mse_loss_out = nullptr;  // optional pure weighted scalar q_mse accumulator (slot 5)
     V72PayoffVec payoff{};
     int total_cands = 0;
     float ce_scale = 0.0F;
@@ -399,7 +401,8 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
     float g1 = 0.0F;
     float g2 = 0.0F;
     float g3 = 0.0F;
-    float loss = 0.0F;
+    float ce_loss = 0.0F;
+    float mse_loss = 0.0F;
 
     if (a.q_rk4_soft_tgt != nullptr && a.ce_scale > 0.0F) {
         const float m = (a.q_rk4_mask != nullptr) ? a.q_rk4_mask[c] : 1.0F;
@@ -408,7 +411,7 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
             const float w = a.ce_scale * m;
             const float ce =
                 -(y[0] * (z0 - lse) + y[1] * (z1 - lse) + y[2] * (z2 - lse) + y[3] * (z3 - lse));
-            loss += w * ce;
+            ce_loss = w * ce;
             g0 += w * (p0 - y[0]);
             g1 += w * (p1 - y[1]);
             g2 += w * (p2 - y[2]);
@@ -423,7 +426,7 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
         const float m = (a.q_scalar_mask != nullptr) ? a.q_scalar_mask[c] : 1.0F;
         if (m > 0.0F) {
             const float diff = q_u - a.q_scalar_tgt[c];
-            loss += 0.5F * a.mse_scale * m * diff * diff;
+            mse_loss = 0.5F * a.mse_scale * m * diff * diff;
             dq_u += a.mse_scale * m * diff;
         }
     }
@@ -442,8 +445,15 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
     dst[1] = g1;
     dst[2] = g2;
     dst[3] = g3;
-    if (loss != 0.0F && a.loss_out != nullptr) {
-        atomicAdd(a.loss_out, loss);
+    const float total_loss = ce_loss + mse_loss;
+    if (total_loss != 0.0F && a.loss_out != nullptr) {
+        atomicAdd(a.loss_out, total_loss);
+    }
+    if (ce_loss != 0.0F && a.ce_loss_out != nullptr) {
+        atomicAdd(a.ce_loss_out, ce_loss);
+    }
+    if (mse_loss != 0.0F && a.mse_loss_out != nullptr) {
+        atomicAdd(a.mse_loss_out, mse_loss);
     }
 }
 
@@ -539,6 +549,8 @@ void v72_model_backward_and_loss(
                 da.q_pair_grad_in = tgt.q_pair_grad_in;
                 da.d_q_rk4_out = ws.d_q_rank4_f32;
                 da.loss_out = d_loss_slots7 ? (d_loss_slots7 + 1) : nullptr;
+                da.ce_loss_out = d_loss_slots7 ? (d_loss_slots7 + 4) : nullptr;
+                da.mse_loss_out = d_loss_slots7 ? (d_loss_slots7 + 5) : nullptr;
                 da.payoff = in.q_payoff;
                 da.total_cands = TC;
                 da.ce_scale = has_q_rk4 ? (tgt.q_rank4_weight * inv_b) : 0.0F;

@@ -17,6 +17,7 @@
 #include "hydra3/v72/v72_rl.hpp"
 #include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
+#include "mahcu/tables_io.hpp"
 #include "v72_test_tmp.hpp"
 
 namespace {
@@ -2473,17 +2474,31 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
 
     // Step 3: Gather minibatch and verify exact ground-truth one-hot rank4 & Arena PL utility!
     launch_v72_tv_gather_minibatch(
-        {d_rtok,   nullptr,
-         nullptr,  d_rdesc,
-         d_rrk,    d_ru,
-         d_otok,   nullptr,
-         nullptr,  d_odesc,
-         d_ooff,   d_olc,
-         d_ork,    d_oqt,
-         d_oqm,    d_oqrk4,
-         batch_tv, static_cast<int>(h_cur),
-         cap,      72941ULL,
-         2ULL,     make_v72_rng_stream(V72RngDomain::TvGather, 0, 0)},
+        {d_rtok,
+         nullptr,
+         nullptr,
+         d_rdesc,
+         d_rrk,
+         d_ru,
+         d_otok,
+         nullptr,
+         nullptr,
+         d_odesc,
+         d_ooff,
+         d_olc,
+         d_ork,
+         d_oqt,
+         d_oqm,
+         d_oqrk4,
+         d_runif,
+         nullptr,
+         false,
+         batch_tv,
+         static_cast<int>(h_cur),
+         cap,
+         72941ULL,
+         2ULL,
+         make_v72_rng_stream(V72RngDomain::TvGather, 0, 0)},
         nullptr
     );
     std::vector<std::uint16_t> h_otok(static_cast<std::size_t>(batch_tv) * 4056U);
@@ -2573,6 +2588,277 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     (void)cudaFree(d_oqm);
     (void)cudaFree(d_oqrk4);
     (void)cudaFree(d_meta);
+}
+
+TEST(V72Rl, PhiloxOpenFloatNeverHitsOneOrZero) {
+    using namespace hydra3::v72;
+    const std::uint32_t edge_bits[] = {
+        0U,
+        1U,
+        511U,
+        512U,
+        0x7FFFFFFFU,
+        0x80000000U,
+        0xFFFFFE00U,
+        0xFFFFFFFEU,
+        0xFFFFFFFFU,
+    };
+    for (std::uint32_t b : edge_bits) {
+        const float u = philox_u01_open(b);
+        EXPECT_GT(u, 0.0F) << "bits=" << b;
+        EXPECT_LT(u, 1.0F) << "bits=" << b;
+        const float gumbel = -std::log(-std::log(u));
+        EXPECT_TRUE(std::isfinite(gumbel)) << "bits=" << b << " u=" << u;
+    }
+    // Verify extreme upper edge is strictly < 1.0f with exact 23-bit midpoint spacing (1 - 2^-24).
+    EXPECT_LT(philox_u01_open(0xFFFFFFFFU), 1.0F);
+    EXPECT_GT(philox_u01_open(0xFFFFFFFFU), 0.9999999F);
+}
+
+TEST(V72Rl, LogSoftmaxSampleTemperatureConsistency) {
+    using namespace hydra3::v72;
+    constexpr int B = 2;
+    constexpr int TC = 6;
+    const std::vector<std::uint32_t> h_off = {0U, 3U};
+    const std::vector<std::uint8_t> h_lc = {3U, 3U};
+    const std::vector<float> h_logits = {1.5F, -0.5F, 0.25F, -2.0F, 0.0F, 2.0F};
+    std::vector<std::int8_t> h_desc(TC * 16U, 0);
+    for (int i = 0; i < TC; ++i) {
+        h_desc[static_cast<std::size_t>(i) * 16U] = static_cast<std::int8_t>(i);
+    }
+
+    float *d_l = nullptr, *d_lp = nullptr;
+    std::int8_t* d_desc = nullptr;
+    std::uint32_t* d_off = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_ch = nullptr;
+    std::int32_t* d_aid = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_l, TC * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lp, TC * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, B * sizeof(std::uint32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ch, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_aid, B * sizeof(std::int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_l, h_logits.data(), TC * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_off, h_off.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+
+    for (float inv_t : {0.5F, 2.0F}) {
+        RlSampleV72Config scfg{};
+        scfg.batch = B;
+        scfg.inv_temp = inv_t;
+        scfg.rng_seed = 72999ULL;
+        scfg.rng_step = 1ULL;
+        scfg.rng_stream_id = make_v72_rng_stream(V72RngDomain::ActorRollout, 0, 0);
+        launch_v72_logsoftmax_sample(
+            scfg,
+            {d_l, d_desc, d_off, d_lc, d_lp, d_ch, d_aid, nullptr, nullptr},
+            nullptr
+        );
+        std::vector<float> h_lp(TC, 0.0F);
+        ASSERT_EQ(cudaMemcpy(h_lp.data(), d_lp, TC * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (int g = 0; g < B; ++g) {
+            const int off = static_cast<int>(h_off[static_cast<std::size_t>(g)]);
+            const int n = static_cast<int>(h_lc[static_cast<std::size_t>(g)]);
+            double mx = -1.0e30;
+            for (int a = 0; a < n; ++a) {
+                const auto idx = static_cast<std::size_t>(off + a);
+                mx = std::max(mx, static_cast<double>(h_logits[idx]) * static_cast<double>(inv_t));
+            }
+            double se = 0.0;
+            for (int a = 0; a < n; ++a) {
+                const auto idx = static_cast<std::size_t>(off + a);
+                se +=
+                    std::exp(static_cast<double>(h_logits[idx]) * static_cast<double>(inv_t) - mx);
+            }
+            const double lz = mx + std::log(se);
+            for (int a = 0; a < n; ++a) {
+                const auto idx = static_cast<std::size_t>(off + a);
+                const double ref_lp =
+                    static_cast<double>(h_logits[idx]) * static_cast<double>(inv_t) - lz;
+                EXPECT_NEAR(static_cast<double>(h_lp[idx]), ref_lp, 1.0e-5);
+            }
+        }
+    }
+
+    (void)cudaFree(d_l);
+    (void)cudaFree(d_lp);
+    (void)cudaFree(d_desc);
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_ch);
+    (void)cudaFree(d_aid);
+}
+
+TEST(V72Rl, ForkPairsShareWallAcrossKyokuTransition) {
+    mahcu::TableSet tbl;
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+
+    mahcu::EngineConfig src_cfg{};
+    src_cfg.fused_riichi = true;
+    src_cfg.crn_round_wall_key = false;
+    mahcu::CudaBatch src(tbl.view, src_cfg, 4, 72880ULL, false);
+    src.reset();
+
+    // Clone 2 source lanes into 2 paired branches (0 <-> 2 and 1 <-> 3) inside fork_batch with
+    // crn_round_wall_key = true and a fresh pair_seed_base. Advance ALL 4 lanes with identical
+    // first-legal actions until BOTH pairs cross at least one kyoku boundary (round or honba changes).
+    // Assert branches A and B remain BIT-IDENTICAL across the kyoku boundary (deck + hands!),
+    // while pair 0 and pair 1 receive distinct next-kyoku walls!
+    mahcu::EngineConfig fcfg{};
+    fcfg.fused_riichi = true;
+    fcfg.crn_round_wall_key = true;
+    mahcu::CudaBatch forks(tbl.view, fcfg, 4, 72881ULL, false);
+    forks.reset();
+
+    const int h_src[2] = {0, 1};
+    int* d_src = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_src, sizeof(h_src)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_src, h_src, sizeof(h_src), cudaMemcpyHostToDevice), cudaSuccess);
+    forks.copy_indexed_pairs_from_async(src, d_src, 2, 0, 2, nullptr, 0x72F04C5EED1234ULL);
+    (void)cudaFree(d_src);
+
+    std::vector<mahcu::State> init_st(4);
+    forks.download_states(init_st.data());
+    const int init_r0 = init_st[0].round.round;
+    const int init_h0 = init_st[0].round.honba;
+    const int init_r1 = init_st[1].round.round;
+    const int init_h1 = init_st[1].round.honba;
+
+    bool crossed0 = false;
+    bool crossed1 = false;
+    std::vector<mahcu::State> cur(4);
+    mahcu::i32 acts[4] = {};
+    for (int step = 0; step < 600 && !(crossed0 && crossed1); ++step) {
+        forks.download_states(cur.data());
+        for (int lane = 0; lane < 4; ++lane) {
+            const int cp = cur[static_cast<std::size_t>(lane)].current_player;
+            int chosen = 0;
+            for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                if (cur[static_cast<std::size_t>(lane)].players.legal_action_mask[cp][a] != 0U) {
+                    chosen = a;
+                    break;
+                }
+            }
+            acts[lane] = chosen;
+        }
+        // Guarantee identical actions for branches A and B in each pair!
+        acts[2] = acts[0];
+        acts[3] = acts[1];
+        forks.step(acts);
+        forks.download_states(cur.data());
+        if (!crossed0 && (cur[0].round.round != init_r0 || cur[0].round.honba != init_h0)) {
+            crossed0 = true;
+            for (int i = 0; i < mahcu::kPhysicalTiles; ++i) {
+                EXPECT_EQ(cur[0].round.deck[i], cur[2].round.deck[i]) << "pair 0 deck idx " << i;
+            }
+            for (int p = 0; p < 4; ++p) {
+                for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                    EXPECT_EQ(cur[0].players.hand[p][f], cur[2].players.hand[p][f]);
+                }
+            }
+        }
+        if (!crossed1 && (cur[1].round.round != init_r1 || cur[1].round.honba != init_h1)) {
+            crossed1 = true;
+            for (int i = 0; i < mahcu::kPhysicalTiles; ++i) {
+                EXPECT_EQ(cur[1].round.deck[i], cur[3].round.deck[i]) << "pair 1 deck idx " << i;
+            }
+            for (int p = 0; p < 4; ++p) {
+                for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                    EXPECT_EQ(cur[1].players.hand[p][f], cur[3].players.hand[p][f]);
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(crossed0);
+    EXPECT_TRUE(crossed1);
+    int diff_deck = 0;
+    for (int i = 0; i < mahcu::kPhysicalTiles; ++i) {
+        if (cur[0].round.deck[i] != cur[1].round.deck[i]) {
+            ++diff_deck;
+        }
+    }
+    EXPECT_GT(diff_deck, 40);
+}
+
+TEST(V72Rl, CriticWarmupOwnLrClockAndSplitMetrics) {
+    using namespace hydra3::v72;
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir =
+        (std::filesystem::temp_directory_path() / "hydra3_v72_r25_critic_warmup_clock").string();
+    std::filesystem::remove_all(cfg.out_dir);
+    cfg.games = 64;
+    cfg.horizon = 16;
+    cfg.minibatch_steps = 8;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.gens = 5;
+    cfg.critic_warmup_gens = 4;
+    cfg.lr_warmup_gens = 20;  // old bug pinned critic_lr at 1/20 = 5% during all 4 warmup gens!
+    cfg.actor_lr = 1.0e-4F;
+    cfg.critic_lr = 1.0e-4F;
+    cfg.dist_q_rank4 = true;
+    cfg.dr_control_variate = true;
+    cfg.utility_mode = V72UtilityMode::ArenaPlackettLuce;
+    cfg.fork_audit_prob = 0.05F;
+    cfg.fork_max_count = 16;
+    cfg.fork_horizon = 4;
+    cfg.regret_head = true;
+    cfg.regret_use_for_dr = false;  // auxiliary-only mode!
+    cfg.regret_dr_blend = 0.0F;
+    cfg.tv_critic_slots = 4;
+    cfg.tv_critic_cap = 256;
+    cfg.tv_critic_passes = 1;
+    cfg.save_every = 100;
+    cfg.log_every = 1;
+    cfg.seed = 72955ULL;
+
+    const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s.gens_done, 5);
+    EXPECT_EQ(s.nonfinite_steps, 0ULL);
+    EXPECT_TRUE(std::isfinite(s.last_q_mse_pure));
+    EXPECT_TRUE(std::isfinite(s.last_q_act_rk4_ce));
+    EXPECT_GE(s.last_q_mse_pure, 0.0F);
+    EXPECT_GT(s.last_q_act_rk4_ce, 0.0F);
+    EXPECT_GT(s.last_regret_pool_n, 0);
+    EXPECT_TRUE(std::isfinite(s.last_regret_pred_rms));
+    EXPECT_TRUE(std::isfinite(s.last_regret_pool_slope));
+    EXPECT_TRUE(std::isfinite(s.last_regret_pool_corr));
+    EXPECT_TRUE(std::isfinite(s.last_tv_unif_q_mse));
+    EXPECT_TRUE(std::isfinite(s.last_tv_unif_rk4_ce));
+
+    // Read metrics.jsonl and prove critic_lr ramped smoothly to full 1e-4 during gens 1..4!
+    std::ifstream mf(std::filesystem::path(cfg.out_dir) / "metrics.jsonl");
+    ASSERT_TRUE(mf.is_open());
+    std::vector<double> clrs;
+    std::string line;
+    while (std::getline(mf, line)) {
+        const auto pos = line.find("\"critic_lr\":");
+        ASSERT_NE(pos, std::string::npos) << line;
+        clrs.push_back(std::stod(line.substr(pos + 12U)));
+        EXPECT_NE(line.find("\"q_mse\":"), std::string::npos);
+        EXPECT_NE(line.find("\"q_loss_total\":"), std::string::npos);
+        EXPECT_NE(line.find("\"q_act_rk4_ce\":"), std::string::npos);
+        EXPECT_NE(line.find("\"regret_pool_n\":"), std::string::npos);
+        EXPECT_NE(line.find("\"tv_unif_n\":"), std::string::npos);
+    }
+    std::filesystem::remove_all(cfg.out_dir);
+    ASSERT_EQ(clrs.size(), 5U);
+    EXPECT_NEAR(clrs[0], 2.5e-5, 1.0e-7);  // gen 1 of 4: 1/4 * 1e-4
+    EXPECT_NEAR(clrs[1], 5.0e-5, 1.0e-7);  // gen 2 of 4: 2/4 * 1e-4
+    EXPECT_NEAR(clrs[2], 7.5e-5, 1.0e-7);  // gen 3 of 4: 3/4 * 1e-4
+    EXPECT_NEAR(clrs[3], 1.0e-4, 1.0e-7);  // gen 4 of 4: full 1.0x critic_lr (not 5e-6!)
+    EXPECT_GT(clrs[4], 8.0e-5);  // gen 5: smooth cosine continuation, no post-warmup cliff!
 }
 
 }  // namespace

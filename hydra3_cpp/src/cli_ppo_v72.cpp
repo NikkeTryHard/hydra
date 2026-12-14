@@ -267,14 +267,14 @@ bool parse_ppo_frontier_opt(
     } else if (a == "--regret-use-for-dr") {
         cfg.regret_head = true;
         cfg.regret_use_for_dr = true;
-        if (cfg.regret_dr_blend <= 0.0F) {
-            cfg.regret_dr_blend = 1.0F;
-        }
     } else if (a == "--regret-dr-blend") {
         cfg.regret_dr_blend = std::stof(need());
         if (cfg.regret_dr_blend > 0.0F) {
             cfg.regret_head = true;
             cfg.regret_use_for_dr = true;
+        } else {
+            cfg.regret_dr_blend = 0.0F;
+            cfg.regret_use_for_dr = false;
         }
     } else if (a == "--tv-critic-slots") {
         cfg.tv_critic_slots = std::stoi(need());
@@ -336,6 +336,7 @@ bool parse_ppo_frontier_opt(
 int cmd_ppo_v72(const std::vector<std::string>& args) {
     V72RlConfig cfg{};
     std::string gpu_target;
+    bool saw_regret_blend = false;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "-h" || a == "--help") {
@@ -349,9 +350,15 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
             gpu_target = args[++i];
             continue;
         }
+        if (a == "--regret-dr-blend") {
+            saw_regret_blend = true;
+        }
         if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg)) {
             throw std::invalid_argument("ppo-v72: unknown option " + a);
         }
+    }
+    if (cfg.regret_use_for_dr && !saw_regret_blend && cfg.regret_dr_blend <= 0.0F) {
+        cfg.regret_dr_blend = 1.0F;
     }
     v72_select_gpu_target_by_name(gpu_target);
     const auto s = (cfg.gpus > 1) ? run_v72_stage2a_ppo_ddp(cfg, false) : run_v72_stage2a_ppo(cfg);

@@ -107,10 +107,12 @@ HYDRA3_V72_RNG_HD Philox4x32Out philox4x32_10(
     return Philox4x32Out{c0, c1, c2, c3};
 }
 
-// Convert 32 random bits to a strictly open (0, 1) float with 24-bit uniform spacing
-// in [2^-25, 1 - 2^-25], avoiding tail clamping bias in -log(-log(u)).
+// Convert 32 random bits to a strictly open (0, 1) IEEE-754 float with exact 23-bit
+// midpoint spacing in [2^-24, 1 - 2^-24]: (8388607 + 0.5f) is exact in 24-bit significand,
+// so 0xFFFFFFFFu maps to 0.9999999403953552f (strictly < 1.0f), guaranteeing finite
+// -log(-log(u)) Gumbel noise for all 2^32 uint32 inputs.
 HYDRA3_V72_RNG_HD float philox_u01_open(std::uint32_t bits) noexcept {
-    return (static_cast<float>(bits >> 8U) + 0.5F) * (1.0F / 16777216.0F);
+    return (static_cast<float>(bits >> 9U) + 0.5F) * (1.0F / 8388608.0F);
 }
 
 HYDRA3_V72_RNG_HD std::uint32_t philox_u32(

@@ -555,6 +555,9 @@ struct RlTvGatherArgs {
     float* out_q_tgt = nullptr;  // [B_tv]
     float* out_q_mask = nullptr;  // [B_tv] = 1.0F
     float* out_q_rk4_soft = nullptr;  // optional [B_tv, 4] one-hot hero final rank
+    const std::uint8_t* ring_unif_flag = nullptr;  // optional [cap] 1 = strictly uniform slot
+    std::uint8_t* out_unif_flag = nullptr;  // optional [B_tv]
+    bool uniform_only = false;  // true => probe strictly uniform slots for unbiased held-out eval
     int batch_tv = 0;
     int filled_verified = 0;
     int ring_cap = 0;
@@ -727,6 +730,8 @@ struct V72RlSummary {
     float last_kl_bc = 0.0F;
     float last_entropy = 0.0F;
     float last_q_mse = 0.0F;
+    float last_q_mse_pure = 0.0F;
+    float last_q_act_rk4_ce = 0.0F;
     double decisions_per_sec = 0.0;
     std::uint64_t search_distill_states = 0ULL;
     std::uint64_t fork_pairs_run = 0ULL;
@@ -738,9 +743,18 @@ struct V72RlSummary {
     float last_regret_gap_slope = 0.0F;
     float last_regret_strat_sign_acc = 0.0F;
     float last_regret_pair_mse = 0.0F;
+    int last_regret_pool_n = 0;
+    float last_regret_pred_rms = 0.0F;
+    float last_regret_pool_slope = 0.0F;
+    float last_regret_pool_slope_se = 0.0F;
+    float last_regret_pool_corr = 0.0F;
+    float last_regret_pool_sign_acc = 0.0F;
     std::uint64_t tv_verified_total = 0ULL;
     float last_tv_q_mse = 0.0F;
     float last_tv_rk4_ce = 0.0F;
+    float last_tv_unif_q_mse = 0.0F;
+    float last_tv_unif_rk4_ce = 0.0F;
+    int last_tv_unif_n = 0;
     std::uint64_t actor_opt_steps = 0ULL;
     std::uint64_t critic_opt_steps = 0ULL;
     float last_eff_kl_bc = 0.0F;

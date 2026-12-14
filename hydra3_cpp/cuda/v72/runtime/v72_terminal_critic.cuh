@@ -8,12 +8,16 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "hydra3/v72/v72_model.hpp"
+#include "hydra3/v72/v72_rl.hpp"
+#include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/search_primitives.hpp"
 
 namespace hydra3::v72::detail {
@@ -67,6 +71,7 @@ struct V72TerminalCriticRing {
     float* mb_q_tgt = nullptr;  // [batch_tv]
     float* mb_q_mask = nullptr;  // [batch_tv]
     float* mb_q_rk4_soft = nullptr;  // [batch_tv, 4] (if has_dist_q)
+    std::uint8_t* mb_unif_flag = nullptr;  // [batch_tv]
     float* mb_loss7 = nullptr;  // [7]
 
     static void ck_tv(cudaError_t err, const char* msg) {
@@ -144,6 +149,7 @@ struct V72TerminalCriticRing {
         if (has_dist_q) {
             mal(mb_q_rk4_soft, bt * 4U, "tv mb_qrk4");
         }
+        mal(mb_unif_flag, bt, "tv mb_unif");
         mal(mb_loss7, 7U, "tv mb_loss7");
 
         ck_tv(cudaMemsetAsync(pend_valid, 0, bs, stream), "tv zero pend_valid");
@@ -203,6 +209,7 @@ struct V72TerminalCriticRing {
         fr(mb_q_tgt);
         fr(mb_q_mask);
         fr(mb_q_rk4_soft);
+        fr(mb_unif_flag);
         fr(mb_loss7);
         B = 0;
         S = 0;
@@ -222,6 +229,241 @@ struct V72TerminalCriticRing {
         return S > 0 && cap > 0;
     }
 };
+
+struct V72PooledCalibStats {
+    int n = 0;
+    float pred_rms = 0.0F;
+    float slope = 0.0F;
+    float slope_se = 0.0F;
+    float corr = 0.0F;
+    float sign_acc = 0.0F;
+};
+
+// Rolling host ring of strictly uniform counterfactual fork pairs (up to kCap = 4096) for
+// statistically valid pooled calibration (pred_rms, OLS slope + SE, Pearson r, sign accuracy).
+struct V72PooledRegretCalib {
+    static constexpr std::size_t kCap = 4096U;
+    std::vector<double> pred;
+    std::vector<double> target;
+    std::size_t cursor = 0U;
+
+    void push(double d_pred, double d_true) {
+        if (pred.size() < kCap) {
+            pred.push_back(d_pred);
+            target.push_back(d_true);
+        } else {
+            pred[cursor] = d_pred;
+            target[cursor] = d_true;
+            cursor = (cursor + 1U) % kCap;
+        }
+    }
+
+    V72PooledCalibStats compute() const noexcept {
+        V72PooledCalibStats st{};
+        const std::size_t n = pred.size();
+        if (n == 0U) {
+            return st;
+        }
+        st.n = static_cast<int>(n);
+        const double dn = static_cast<double>(n);
+        double sx = 0.0;
+        double sy = 0.0;
+        double sxx = 0.0;
+        double syy = 0.0;
+        double sxy = 0.0;
+        int sign_ok = 0;
+        for (std::size_t i = 0U; i < n; ++i) {
+            const double x = pred[i];
+            const double y = target[i];
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+            if ((x >= 0.0) == (y >= 0.0)) {
+                ++sign_ok;
+            }
+        }
+        st.pred_rms = static_cast<float>(std::sqrt(sxx / dn));
+        st.sign_acc = static_cast<float>(static_cast<double>(sign_ok) / dn);
+        if (sxx > 1.0e-12) {
+            const double b = sxy / sxx;
+            st.slope = static_cast<float>(std::clamp(b, -10.0, 10.0));
+            if (n > 2U) {
+                double rss = 0.0;
+                for (std::size_t i = 0U; i < n; ++i) {
+                    const double r = target[i] - b * pred[i];
+                    rss += r * r;
+                }
+                const double s2 = rss / static_cast<double>(n - 1U);
+                st.slope_se = static_cast<float>(std::sqrt(std::max(0.0, s2 / sxx)));
+            }
+        }
+        const double mx = sx / dn;
+        const double my = sy / dn;
+        const double vx = std::max(0.0, sxx - dn * mx * mx);
+        const double vy = std::max(0.0, syy - dn * my * my);
+        if (vx > 1.0e-12 && vy > 1.0e-12) {
+            const double cov = sxy - dn * mx * my;
+            st.corr = static_cast<float>(std::clamp(cov / std::sqrt(vx * vy), -1.0, 1.0));
+        }
+        return st;
+    }
+};
+
+struct V72TvUniformEval {
+    float q_mse = 0.0F;
+    float rk4_ce = 0.0F;
+    int count = 0;
+};
+
+// Strictly read-only EMA PrivQCritic evaluation on uniform (slot-0) terminal-verified samples,
+// separating unbiased population terminal calibration from priority-weighted G1-TV training loss.
+inline V72TvUniformEval v72_eval_tv_uniform_ema(
+    const V72TerminalCriticRing& tv_ring,
+    const V72ModelParams& privq_ema,
+    V72ModelWorkspace& ws_privq,
+    const V72PayoffVec& payoff_vec,
+    int filled,
+    std::uint64_t rng_seed,
+    std::uint64_t rng_step,
+    std::uint32_t rng_stream_id,
+    cudaStream_t stream
+) {
+    V72TvUniformEval ev{};
+    if (!tv_ring.enabled() || filled <= 0 || tv_ring.batch_tv <= 0) {
+        return ev;
+    }
+    const int bt = tv_ring.batch_tv;
+    launch_v72_tv_gather_minibatch(
+        {tv_ring.ring_tok_priv,
+         tv_ring.ring_events,
+         tv_ring.ring_event_lens,
+         tv_ring.ring_desc16,
+         tv_ring.ring_rank4_rel,
+         tv_ring.ring_hero_u,
+         tv_ring.mb_tok_priv,
+         tv_ring.mb_events,
+         tv_ring.mb_event_lens,
+         tv_ring.mb_desc16,
+         tv_ring.mb_offsets,
+         tv_ring.mb_lc,
+         tv_ring.mb_rank4_hard,
+         tv_ring.mb_q_tgt,
+         tv_ring.mb_q_mask,
+         tv_ring.mb_q_rk4_soft,
+         tv_ring.ring_unif_flag,
+         tv_ring.mb_unif_flag,
+         true,
+         bt,
+         filled,
+         tv_ring.cap,
+         rng_seed,
+         rng_step,
+         rng_stream_id},
+        stream
+    );
+    V72ForwardInput fin{};
+    fin.batch = bt;
+    fin.total_cands = bt;
+    fin.tokens_bf16 = reinterpret_cast<const __nv_bfloat16*>(tv_ring.mb_tok_priv);
+    fin.desc_i8 = tv_ring.mb_desc16;
+    fin.offsets = tv_ring.mb_offsets;
+    fin.legal_count = tv_ring.mb_lc;
+    fin.events_u32 = tv_ring.has_eg ? tv_ring.mb_events : nullptr;
+    fin.event_lens = tv_ring.has_eg ? tv_ring.mb_event_lens : nullptr;
+    fin.event_seq_len = tv_ring.has_eg ? kV72MaxEvents : 0;
+    fin.event_stride = tv_ring.has_eg ? kV72MaxEvents : 0;
+    fin.skip_value_head = false;
+    fin.skip_belief_heads = true;
+    fin.q_payoff = payoff_vec;
+    V72ForwardOutput fout{};
+    v72_model_forward(privq_ema, ws_privq, fin, fout, false, stream);
+
+    const std::size_t btu = static_cast<std::size_t>(bt);
+    std::vector<float> h_qpred(btu, 0.0F);
+    std::vector<float> h_qtgt(btu, 0.0F);
+    std::vector<float> h_rk4_logits(btu * 16U, 0.0F);
+    std::vector<std::uint8_t> h_rk4_hard(btu * 4U, 0U);
+    std::vector<std::uint8_t> h_unif(btu, 0U);
+    V72TerminalCriticRing::ck_tv(
+        cudaMemcpyAsync(
+            h_qpred.data(),
+            fout.action_logits,
+            btu * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "tv unif qpred"
+    );
+    V72TerminalCriticRing::ck_tv(
+        cudaMemcpyAsync(
+            h_qtgt.data(),
+            tv_ring.mb_q_tgt,
+            btu * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "tv unif qtgt"
+    );
+    V72TerminalCriticRing::ck_tv(
+        cudaMemcpyAsync(
+            h_rk4_logits.data(),
+            fout.rank4_logits,
+            btu * 16U * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "tv unif rk4l"
+    );
+    V72TerminalCriticRing::ck_tv(
+        cudaMemcpyAsync(
+            h_rk4_hard.data(),
+            tv_ring.mb_rank4_hard,
+            btu * 4U,
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "tv unif rk4h"
+    );
+    V72TerminalCriticRing::ck_tv(
+        cudaMemcpyAsync(h_unif.data(), tv_ring.mb_unif_flag, btu, cudaMemcpyDeviceToHost, stream),
+        "tv unif flg"
+    );
+    V72TerminalCriticRing::ck_tv(cudaStreamSynchronize(stream), "tv unif sync");
+
+    double mse_sum = 0.0;
+    double ce_sum = 0.0;
+    int cnt = 0;
+    for (int i = 0; i < bt; ++i) {
+        const std::size_t iu = static_cast<std::size_t>(i);
+        if (h_unif[iu] == 0U) {
+            continue;
+        }
+        const double diff = static_cast<double>(h_qpred[iu]) - static_cast<double>(h_qtgt[iu]);
+        mse_sum += 0.5 * diff * diff;
+        double sample_ce = 0.0;
+        for (int rel = 0; rel < 4; ++rel) {
+            const int tgt_r = static_cast<int>(h_rk4_hard[iu * 4U + static_cast<std::size_t>(rel)]);
+            const float* z = h_rk4_logits.data() + iu * 16U + static_cast<std::size_t>(rel) * 4U;
+            const double mx = std::max({z[0], z[1], z[2], z[3]});
+            const double se = std::exp(z[0] - mx) + std::exp(z[1] - mx) + std::exp(z[2] - mx) +
+                std::exp(z[3] - mx);
+            const double lse = mx + std::log(std::max(se, 1.0e-30));
+            if (tgt_r >= 0 && tgt_r < 4) {
+                sample_ce += -(static_cast<double>(z[tgt_r]) - lse);
+            }
+        }
+        ce_sum += 0.25 * sample_ce;
+        ++cnt;
+    }
+    if (cnt > 0) {
+        ev.count = cnt;
+        ev.q_mse = static_cast<float>(mse_sum / static_cast<double>(cnt));
+        ev.rk4_ce = static_cast<float>(ce_sum / static_cast<double>(cnt));
+    }
+    return ev;
+}
 
 }  // namespace
 }  // namespace hydra3::v72::detail

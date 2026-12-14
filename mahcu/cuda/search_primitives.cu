@@ -32,10 +32,21 @@ struct CopyIndexedPairsArgs {
     int count = 0;
     int dst_offset = 0;
     int dst_stride = 0;
+    u64* dst_lane_seeds = nullptr;
+    u64 pair_seed_base = 0ULL;
 };
 
 struct InjectArgs {
     BeliefWorldInjectViews v{};
+    bool use_red_fives = true;
+    bool enable_ura_dora = true;
+    bool enable_single_double_yakuman = false;
+};
+
+struct alignas(16) InjectHeroWinSmem {
+    i8 dora[kSearchBlock][kTileTypes];
+    i8 hand37[kSearchBlock][kHand37Stride];
+    u16 melds[kSearchBlock][kMaxMelds];
 };
 
 struct DealInArgs {
@@ -410,6 +421,11 @@ __global__ void __launch_bounds__(128, 4) copy_indexed_pairs_kernel(
         dd[j] = sd[j];
     }
     dst.cold[dst_lane] = src.cold[src_lane];
+    if (args.dst_lane_seeds != nullptr) {
+        // Assign both branches of fork pair `pair_id = dst_offset + i` the exact same fresh
+        // pair-specific continuation seed so cross-kyoku wall shuffles stay strictly paired.
+        args.dst_lane_seeds[dst_lane] = lane_seed(args.pair_seed_base, args.dst_offset + i);
+    }
 }
 
 __global__ void __launch_bounds__(
@@ -490,8 +506,9 @@ __global__ void __launch_bounds__(
             cold_act &= ~(1U << static_cast<u32>(16 + opp));
         }
 
-        // Sync river-based furiten_by_discard (bit 16 + opp) and clear hidden root furiten_by_pass
-        // (bit 20 + opp) so ground-truth pass-furiten never leaks across sampled worlds.
+        // Sync river-based furiten_by_discard (bit 16 + opp), clear hidden non-riichi
+        // furiten_by_pass (bit 20 + opp) so ground-truth temporary pass-furiten never leaks,
+        // and reconstruct exact public permanent riichi pass-furiten from post-riichi discards!
         const u32 rm_lo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRiverMaskLo0 + opp)];
         const u32 rm_hi = (hi_word >> static_cast<u32>(8 + opp * 2)) & 3U;
         const u64 rmask = static_cast<u64>(rm_lo) | (static_cast<u64>(rm_hi) << 32U);
@@ -502,6 +519,31 @@ __global__ void __launch_bounds__(
             flags0 &= ~(1U << static_cast<u32>(16 + opp));
         }
         flags0 &= ~(1U << static_cast<u32>(20 + opp));
+        const bool opp_riichi_accepted = ((flags0 >> static_cast<u32>(opp)) & 1U) != 0U;
+        if (opp_riichi_accepted && cw != 0ULL) {
+            const u32 rp_h = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
+            const int rstep = static_cast<int>((rp_h >> 16U) & 0xFFU);
+            const int h_lim = (rstep < kActionHistoryLength) ? rstep : kActionHistoryLength;
+            bool seen_rii = false;
+            u64 post_rii_disc = 0ULL;
+            for (int hi = 0; hi < h_lim; ++hi) {
+                const u16 ent = batch.history[fast::aosoa_idx(k, 200, hi)];
+                const int ep = static_cast<int>((ent >> 9U) & 3U);
+                const int ea = static_cast<int>(ent & 0x7FU);
+                if (!seen_rii) {
+                    if (ep == opp && ea == kActionRiichi) {
+                        seen_rii = true;
+                    }
+                    continue;
+                }
+                if (ea < kTileTypesWithRed) {
+                    post_rii_disc |= 1ULL << static_cast<u32>(to_tile_type(ea));
+                }
+            }
+            if ((cw & post_rii_disc) != 0ULL) {
+                flags0 |= 1U << static_cast<u32>(20 + opp);
+            }
+        }
     }
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)] = hi_word;
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)] = flags0;
@@ -655,13 +697,96 @@ __global__ void __launch_bounds__(
                 deck[db] = tmp;
             }
         }
-        // Sync ura_dora_indicators in ColdMeta from shuffled deck[8 - 2*i].
+        // Sync ura_dora_indicators in ColdMeta from shuffled deck[8 - 2*i]; clear unrevealed slots.
         fast::ColdMeta& cm = batch.cold[k];
-        for (int i = 0; i < n_ind && i < kMaxDoraIndicators; ++i) {
-            const int ura_idx = kFirstDoraIndicatorIndex - 1 - 2 * i;
-            if (ura_idx >= 0 && ura_idx <= next_ix) {
-                cm.ura_dora_indicators[i] = static_cast<i8>(deck[ura_idx]);
+        for (int i = 0; i < kMaxDoraIndicators; ++i) {
+            if (i < n_ind) {
+                const int ura_idx = kFirstDoraIndicatorIndex - 1 - 2 * i;
+                cm.ura_dora_indicators[i] =
+                    (ura_idx >= 0 && ura_idx <= next_ix) ? static_cast<i8>(deck[ura_idx]) : -1;
+            } else {
+                cm.ura_dora_indicators[i] = -1;
             }
+        }
+    }
+
+    // 3. P0.3: Rebuild Hero's immediate Ron/Tsumo win-scoring cache strictly from THIS injected
+    //    world's omote + sampled ura-dora indicators (eliminates hidden-ura leakage from root in
+    //    eval AND eliminates live/eval scoring mismatch where live MJAI leaves fan/fu uncached!).
+    __shared__ InjectHeroWinSmem sh_hw;
+    const int tid = static_cast<int>(threadIdx.x);
+    fast::ColdMeta& cm_h = batch.cold[k];
+    cm_h.has_yaku[hero][0] = 0U;
+    cm_h.has_yaku[hero][1] = 0U;
+    cm_h.fan[hero][0] = 0;
+    cm_h.fan[hero][1] = 0;
+    cm_h.fu[hero][0] = 0;
+    cm_h.fu[hero][1] = 0;
+
+    const u32 em2 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kEnvMask2)];
+    const bool hero_can_tsumo = ((em2 >> static_cast<u32>(kActionTsumo - 64)) & 1U) != 0U;
+    const bool hero_can_ron = ((em2 >> static_cast<u32>(kActionRon - 64)) & 1U) != 0U;
+    if (hero_can_tsumo || hero_can_ron) {
+        const bool is_ron = hero_can_ron;
+        const int last_draw = static_cast<int>((flags1 >> 15U) & 0x3FU) - 1;
+        const int win_tile = is_ron ? tgt : last_draw;
+        if (win_tile >= 0 && win_tile < kTileTypesWithRed) {
+            const bool hero_rii = ((flags0 >> static_cast<u32>(hero)) & 1U) != 0U;
+            i8* const dora = sh_hw.dora[tid];
+#pragma unroll
+            for (int f = 0; f < kTileTypes; ++f) {
+                dora[f] = 0;
+            }
+#pragma unroll
+            for (int i = 0; i < kMaxDoraIndicators; ++i) {
+                const int ind = static_cast<int>(cm_h.dora_indicators[i]);
+                if (ind >= 0) {
+                    dora[dora_of_indicator(to_tile_type(ind))] += 1;
+                }
+                if (hero_rii && args.enable_ura_dora) {
+                    const int ura = static_cast<int>(cm_h.ura_dora_indicators[i]);
+                    if (ura >= 0) {
+                        dora[dora_of_indicator(to_tile_type(ura))] += 1;
+                    }
+                }
+            }
+            const u32 hm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + hero)];
+            const u32 hp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + hero)];
+            const u32 hs = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + hero)];
+            const u32 hz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + hero)];
+            const int n_meld = static_cast<int>((hz >> 24U) & 7U);
+            i8* const h37 = sh_hw.hand37[tid];
+            expand_hand37_local(h37, hm, hp, hs, hz);
+            if (!is_ron && h37[win_tile] > 0) {
+                // Hero's 14-tile Tsumo hand already includes last_draw; yaku_evaluate folds
+                // `win_tile` in, matching pre-draw yaku_lookahead.
+                h37[win_tile] = static_cast<i8>(h37[win_tile] - 1);
+            }
+            u16* const melds = sh_hw.melds[tid];
+#pragma unroll
+            for (int m = 0; m < kMaxMelds; ++m) {
+                melds[m] = batch.melds[fast::aosoa_idx(k, 16, hero * kMaxMelds + m)];
+            }
+            const int prev_wind = static_cast<int>(cm_h.round) / kPlayers;
+            const int hero_wind = static_cast<int>(cm_h.seat_wind[hero]);
+            const YakuValue yv = yaku_evaluate(
+                tables,
+                h37,
+                melds,
+                n_meld,
+                win_tile,
+                hero_rii,
+                is_ron,
+                prev_wind,
+                hero_wind,
+                dora,
+                args.use_red_fives,
+                nullptr,
+                args.enable_single_double_yakuman
+            );
+            cm_h.has_yaku[hero][0] = yv.has_yaku ? 1U : 0U;
+            cm_h.fan[hero][0] = yv.fan;
+            cm_h.fu[hero][0] = yv.fu;
         }
     }
 }
@@ -1195,7 +1320,9 @@ void launch_copy_indexed_pairs(
     int count,
     int dst_offset,
     int dst_stride,
-    cudaStream_t stream
+    cudaStream_t stream,
+    u64* dst_lane_seeds,
+    u64 pair_seed_base
 ) {
     if (count <= 0 || d_src_lanes == nullptr || dst.games <= 0) {
         return;
@@ -1204,7 +1331,7 @@ void launch_copy_indexed_pairs(
     copy_indexed_pairs_kernel<<<blocks, 128U, 0U, stream>>>(
         src,
         dst,
-        {d_src_lanes, count, dst_offset, dst_stride}
+        {d_src_lanes, count, dst_offset, dst_stride, dst_lane_seeds, pair_seed_base}
     );
 }
 
@@ -1212,13 +1339,18 @@ void launch_inject_belief_worlds(
     const fast::DeviceBatch& batch,
     const Tables& tables,
     const BeliefWorldInjectViews& views,
+    const RuleConfig& rules,
     cudaStream_t stream
 ) {
     if (views.num_worlds <= 0) {
         return;
     }
     const unsigned int blocks = static_cast<unsigned int>((views.num_worlds + 63) / 64);
-    inject_belief_worlds_kernel<<<blocks, 64U, 0U, stream>>>(batch, tables, {views});
+    inject_belief_worlds_kernel<<<blocks, 64U, 0U, stream>>>(
+        batch,
+        tables,
+        {views, rules.use_red_fives, rules.enable_ura_dora, rules.enable_single_double_yakuman}
+    );
 }
 
 void launch_compute_analytical_dealin_table(

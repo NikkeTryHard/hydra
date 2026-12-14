@@ -257,13 +257,17 @@ public:
     );
     // Copy `count` arbitrary source lanes (`d_src_lanes[0..count-1]`) into paired destination
     // slots `dst_offset + i` (branch A) and `dst_offset + dst_stride + i` (branch B).
+    // When `pair_seed_base != 0`, assigns both branches of pair `pair_id = dst_offset + i` the
+    // exact same fresh continuation seed `lane_seed(pair_seed_base, pair_id)` so paired rollouts
+    // keep shared walls across subsequent kyoku transitions.
     void copy_indexed_pairs_from_async(
         const CudaBatch& src,
         const int* d_src_lanes,
         int count,
         int dst_offset,
         int dst_stride,
-        void* cuda_stream = nullptr
+        void* cuda_stream = nullptr,
+        u64 pair_seed_base = 0ULL
     );
     void inject_belief_worlds_async(
         const BeliefWorldInjectViews& views,

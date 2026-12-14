@@ -54,7 +54,9 @@ void launch_copy_indexed_pairs(
     int count,
     int dst_offset,
     int dst_stride,
-    cudaStream_t stream
+    cudaStream_t stream,
+    u64* dst_lane_seeds = nullptr,
+    u64 pair_seed_base = 0ULL
 );
 void launch_extract_v72_b2_wait_danger(
     const fast::DeviceBatch& batch,
@@ -68,6 +70,7 @@ void launch_inject_belief_worlds(
     const fast::DeviceBatch& batch,
     const Tables& tables,
     const BeliefWorldInjectViews& views,
+    const RuleConfig& rules,
     cudaStream_t stream
 );
 void launch_compute_analytical_dealin_table(
@@ -2652,7 +2655,8 @@ void CudaBatch::copy_indexed_pairs_from_async(
     int count,
     int dst_offset,
     int dst_stride,
-    void* cuda_stream
+    void* cuda_stream,
+    u64 pair_seed_base
 ) {
     Impl& dst_impl = *impl_;
     const Impl& src_impl = *src.impl_;
@@ -2668,6 +2672,12 @@ void CudaBatch::copy_indexed_pairs_from_async(
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
     dst_impl.ensure_fast(s);
+    u64* dst_seeds = nullptr;
+    if (pair_seed_base != 0ULL) {
+        dst_impl.ensure_lane_seeds();
+        dst_impl.fast_batch.lane_seeds = dst_impl.device_lane_seeds;
+        dst_seeds = dst_impl.device_lane_seeds;
+    }
     cuda_detail::launch_copy_indexed_pairs(
         src_impl.fast_batch,
         dst_impl.fast_batch,
@@ -2675,7 +2685,9 @@ void CudaBatch::copy_indexed_pairs_from_async(
         count,
         dst_offset,
         dst_stride,
-        s
+        s,
+        dst_seeds,
+        pair_seed_base
     );
     check(cudaGetLastError(), "copy_indexed_pairs_kernel");
     dst_impl.fast_valid = true;
@@ -2694,7 +2706,13 @@ void CudaBatch::inject_belief_worlds_async(const BeliefWorldInjectViews& views, 
     }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
-    cuda_detail::launch_inject_belief_worlds(impl.fast_batch, impl.tables, views, s);
+    cuda_detail::launch_inject_belief_worlds(
+        impl.fast_batch,
+        impl.tables,
+        views,
+        impl.config.rules,
+        s
+    );
     check(cudaGetLastError(), "inject_belief_worlds_kernel");
     impl.fast_dirty = true;
 }
