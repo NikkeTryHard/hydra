@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_rl.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -235,7 +236,7 @@ TEST(V72Rl, EndToEndStage2aPpoSmokeZeroEp0InitKlAndCheckpoints) {
     hydra3::v72::V72RlConfig cfg{};
     cfg.init_actor_ckpt = "__synthetic__";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_smoke";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_smoke");
     cfg.arch = "fast12m";
     cfg.gens = 3;
     cfg.games = 32;
@@ -686,7 +687,7 @@ TEST(V72Rl, FrontierArenaPlackettLuceQBoostSparseContrastAndForkSmoke) {
     hydra3::v72::V72RlConfig cfg{};
     cfg.init_actor_ckpt = "__synthetic__";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_frontier_rl_smoke";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_frontier_rl_smoke");
     cfg.arch = "fast12m";
     cfg.gens = 2;
     cfg.games = 16;
@@ -862,7 +863,7 @@ TEST(V72Rl, UnshackledBcDecayToZeroNashPgRefResetAndMixedSelfLeague) {
     hydra3::v72::V72RlConfig cfg{};
     cfg.init_actor_ckpt = "__synthetic__";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_unshackled";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_unshackled");
     cfg.arch = "fast12m";
     cfg.gens = 2;
     cfg.games = 16;
@@ -901,7 +902,7 @@ TEST(V72Rl, PureZeroRlFromScratchSkipsBcAnchorAndEmitsRichTelemetry) {
     cfg.from_scratch = true;
     cfg.init_actor_ckpt = "";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_pure_zero";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_pure_zero");
     cfg.arch = "fast12m";
     cfg.gens = 2;
     cfg.games = 16;
@@ -949,7 +950,7 @@ TEST(V72Rl, MidEvalHandshakeSavesSnapshotAndResumesCleanly) {
     hydra3::v72::V72RlConfig cfg{};
     cfg.from_scratch = true;
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_mid_eval";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_mid_eval");
     cfg.arch = "fast12m";
     cfg.gens = 2;
     cfg.games = 16;
@@ -1350,7 +1351,7 @@ TEST(V72Rl, Batch2VrpoKlOldKlUnifGradSemimdpBootRank4AndMuonSmoke) {
         hydra3::v72::V72RlConfig cfg{};
         cfg.init_actor_ckpt = "__synthetic__";
         cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-        cfg.out_dir = "/home/cachybtw/tmp/test_v72_vrpo_muon_smoke";
+        cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_vrpo_muon_smoke");
         std::filesystem::remove_all(cfg.out_dir);
         cfg.arch = "fast12m";
         cfg.critic_arch = "fast12m";
@@ -1402,7 +1403,7 @@ TEST(V72Rl, RolloutAccumAndCriticReplayRingWithMuonAndSelfLeagueSmoke) {
     hydra3::v72::V72RlConfig cfg{};
     cfg.init_actor_ckpt = "__synthetic__";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_accum_replay";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_accum_replay");
     std::filesystem::remove_all(cfg.out_dir);
     cfg.arch = "fast12m";
     cfg.critic_arch = "fast12m";

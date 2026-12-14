@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_bnet.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -449,7 +450,7 @@ TEST(V72BNet, FrontierSeatFaceResidualGradFlowAndSafetensorsRoundTrip) {
     EXPECT_GT(grad_norm(p.o_sf_wt, 16U * 384U), 1.0e-5);
     EXPECT_GT(grad_norm(p.o_sf_bred, 8U), 1.0e-5);
 
-    const std::string ckpt = "/home/cachybtw/tmp/test_v72_bnet_sf.safetensors";
+    const std::string ckpt = hydra3::v72::test_util::tmp_path("test_v72_bnet_sf.safetensors");
     p.save_safetensors(ckpt);
     hydra3::v72::BNetV72Params p2;
     p2.allocate_and_init(cfg, 99991ULL);

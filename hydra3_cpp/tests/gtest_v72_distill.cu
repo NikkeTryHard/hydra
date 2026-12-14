@@ -5,6 +5,7 @@
 #include <string>
 
 #include "hydra3/v72/v72_distill.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -12,7 +13,7 @@ TEST(V72Distill, EndToEndGpuSelfPlayDistillationSmokeAndCheckpoint) {
     hydra3::v72::V72DistillConfig cfg{};
     cfg.teacher_ckpt = "__synthetic__";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir = "/home/cachybtw/tmp/test_v72_distill_smoke";
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_distill_smoke");
     cfg.arch = "fast12m";
     cfg.steps = 8;
     cfg.games = 32;

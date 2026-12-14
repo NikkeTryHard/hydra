@@ -17,6 +17,7 @@
 #include "hydra3/v72/v72_search.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -25,7 +26,7 @@ TEST(V72SearchAndBNet, BNetSafetensorsRoundtripAndTrainerSmoke) {
     hydra3::v72::BNetV72Config bcfg{};
     hydra3::v72::BNetV72Params p1;
     p1.allocate_and_init(bcfg, std::uint64_t{72601});
-    const std::string ckpt = "/home/cachybtw/tmp/test_v72_bnet_rt.safetensors";
+    const std::string ckpt = hydra3::v72::test_util::tmp_path("test_v72_bnet_rt.safetensors");
     p1.save_safetensors(ckpt);
 
     hydra3::v72::BNetV72Params p2;
@@ -51,7 +52,7 @@ TEST(V72SearchAndBNet, BNetSafetensorsRoundtripAndTrainerSmoke) {
     hydra3::v72::V72BNetTrainConfig tcfg{};
     tcfg.actor_ckpt = "__synthetic__";
     tcfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    tcfg.out_dir = "/home/cachybtw/tmp/test_v72_bnet_train";
+    tcfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_bnet_train");
     tcfg.arch = "fast12m";
     tcfg.games = 32;
     tcfg.steps = 6;

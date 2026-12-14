@@ -18,11 +18,12 @@
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/rules.hpp"
 #include "mahcu/tables_io.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
 TEST(V72Slice9, Fast12mDistillFromV72TeacherAndGate4Latency) {
-    const std::string out_dir = "/home/cachybtw/tmp/v72_slice9_fast_distill";
+    const std::string out_dir = hydra3::v72::test_util::tmp_path("v72_slice9_fast_distill");
     std::filesystem::create_directories(out_dir);
 
     // 1. Phase-4 GPU Soft-KL Distillation: v7.2-54M teacher -> 13.7M AttnRes-free v7.2-Fast
@@ -136,7 +137,7 @@ TEST(V72Slice9, Fast12mDistillFromV72TeacherAndGate4Latency) {
 }
 
 TEST(V72Slice9, Stage2bSearchDistillStage2cMultiLambdaAndPhase4HeterogeneousLeague) {
-    const std::string out_dir = "/home/cachybtw/tmp/v72_slice9_rl_2bc_league";
+    const std::string out_dir = hydra3::v72::test_util::tmp_path("v72_slice9_rl_2bc_league");
     std::filesystem::create_directories(out_dir);
 
     hydra3::v72::V72RlConfig cfg{};

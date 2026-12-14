@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "hydra3/v72/v72_ddp.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -13,7 +14,7 @@ TEST(V72Ddp, TwoRankStage1DistillAndStage2aPpoParitySmoke) {
     hydra3::v72::V72DistillConfig dc{};
     dc.teacher_ckpt = "__synthetic__";
     dc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    dc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_distill";
+    dc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_distill");
     dc.arch = "fast12m";
     dc.gpus = 2;
     dc.steps = 3;
@@ -38,7 +39,7 @@ TEST(V72Ddp, TwoRankStage1DistillAndStage2aPpoParitySmoke) {
     hydra3::v72::V72RlConfig rc{};
     rc.init_actor_ckpt = "__synthetic__";
     rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    rc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_ppo";
+    rc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_ppo");
     rc.arch = "fast12m";
     rc.gpus = 2;
     rc.gens = 2;
@@ -90,7 +91,7 @@ TEST(V72Ddp, UnshackledBcDecayToZeroAndNashPgRefReset) {
     hydra3::v72::V72RlConfig rc{};
     rc.init_actor_ckpt = "__synthetic__";
     rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    rc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_unshackled";
+    rc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_unshackled");
     rc.arch = "fast12m";
     rc.gpus = 2;
     rc.gens = 2;
@@ -125,7 +126,7 @@ TEST(V72Ddp, PureZeroRlFromScratchSkipsBcAnchorAndWritesMetrics) {
     rc.from_scratch = true;
     rc.init_actor_ckpt = "";
     rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    rc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_pure_zero";
+    rc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_pure_zero");
     rc.arch = "fast12m";
     rc.gpus = 2;
     rc.gens = 2;
@@ -168,7 +169,7 @@ TEST(V72Ddp, DdpLeagueRolloutAccumCriticReplayAndMuonParity) {
     rc.from_scratch = true;
     rc.init_actor_ckpt = "";
     rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    rc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_league_accum_replay";
+    rc.out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_league_accum_replay");
     rc.arch = "fast12m";
     rc.critic_arch = "fast12m";
     rc.gpus = 2;

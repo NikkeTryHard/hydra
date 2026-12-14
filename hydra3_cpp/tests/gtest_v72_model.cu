@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "hydra3/v72/v72_model.hpp"
+#include "v72_test_tmp.hpp"
 
 namespace {
 
@@ -278,7 +279,7 @@ TEST(V72Model, Actor54MForwardBackwardOverfitAndSafetensorsRoundtrip) {
     EXPECT_LT(last_rk4, first_rk4 * 0.6F);
 
     // Safetensors save & reload bit-exact check (sync deterministic RTN BF16 mirror before compare)
-    const std::string ckpt_path = "/home/cachybtw/tmp/test_v72_54m.safetensors";
+    const std::string ckpt_path = hydra3::v72::test_util::tmp_path("test_v72_54m.safetensors");
     model.save_safetensors(ckpt_path, false);
     model.sync_bf16_from_f32(nullptr);
     V72ModelParams reloaded;
@@ -602,7 +603,7 @@ TEST(V72Model, CritiqueA1BeliefHeadsNonZeroInitAndGradFlowAndB4EmaLoadSync) {
     EXPECT_GT(slice_l2("belief.w_b2_danger", m.grad_f32), 1.0e-5);
 
     // Critique B4: load_safetensors(..., false) into an EMA-enabled model MUST sync ema_f32 = master_f32
-    const std::string ckpt = "/home/cachybtw/tmp/test_v72_b4_ema_sync.safetensors";
+    const std::string ckpt = hydra3::v72::test_util::tmp_path("test_v72_b4_ema_sync.safetensors");
     m.save_safetensors(ckpt, false);
     V72ModelParams m2;
     m2.allocate_and_init(cfg, 99999ULL, true);
