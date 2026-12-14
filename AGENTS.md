@@ -84,3 +84,14 @@ pixi run asan            # ASan CPU suite (includes hydra3_gtest_v71_host)
   magnitude on separate chart titles (never plot large values like throughput,
   steps, VRAM, or power on the same chart as small values like CE, KL, Brier,
   entropy, or LR, which flattens y-axis auto-scaling).
+- **ClearML mandatory full logging & maximally verbose descriptions (EVERY run):**
+  Every training stage, ablation, B-Net run, league run, search probe, and
+  evaluation benchmark MUST be logged to ClearML with **both full console/train/eval
+  logs AND complete unit-isolated metrics/artifacts**, and **every ClearML task
+  field MUST be filled with maximally verbose descriptions** (`comment`/description,
+  hyperparameters/`RunConfig`, `Environment`, `User Properties`, `tags`, and
+  uploaded JSON/alert artifacts). Every task description must explicitly state:
+  exact objective & hypothesis, what changed since the parent run (with git
+  commit SHA), full architecture/optimizer/loss/eval settings, parent baseline
+  numbers, hardware target, alert rules, and pass/fail gates. Never create a
+  ClearML task with terse, sparse, or empty metadata fields.

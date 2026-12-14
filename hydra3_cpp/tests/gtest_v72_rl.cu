@@ -1388,4 +1388,56 @@ TEST(V72Rl, Batch2VrpoKlOldKlUnifGradSemimdpBootRank4AndMuonSmoke) {
     }
 }
 
+TEST(V72Rl, RolloutAccumAndCriticReplayRingWithMuonAndSelfLeagueSmoke) {
+    hydra3::v72::V72RlConfig bad{};
+    bad.init_actor_ckpt = "__synthetic__";
+    bad.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    bad.arch = "fast12m";
+    bad.critic_arch = "fast12m";
+    bad.rollout_accum = 2;
+    bad.ppo_epochs = 2;
+    EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo(bad), std::invalid_argument);
+
+    hydra3::v72::V72RlConfig cfg{};
+    cfg.init_actor_ckpt = "__synthetic__";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = "/home/cachybtw/tmp/test_v72_rl_accum_replay";
+    std::filesystem::remove_all(cfg.out_dir);
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.games = 16;
+    cfg.horizon = 4;
+    cfg.gens = 4;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 4;
+    cfg.rollout_accum = 2;
+    cfg.critic_replay_gens = 3;
+    cfg.critic_replay_passes = 2;
+    cfg.from_scratch = true;
+    cfg.use_muon = true;
+    cfg.muon_lr_ratio = 3.0F;
+    cfg.clip_lo = 0.04F;
+    cfg.clip_hi = 0.06F;
+    cfg.kl_old_beta = 0.15F;
+    cfg.kl_unif_beta = 0.015F;
+    cfg.kl_ema_beta = 0.02F;
+    cfg.kl_bc_beta = 0.0F;
+    cfg.actor_anchor_wd = 0.0F;
+    cfg.dist_q_rank4 = true;
+    cfg.gamma = 1.0F;
+    cfg.gae_lambda = 0.98F;
+    cfg.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+    cfg.dr_control_variate = true;
+    cfg.league_ckpts = {"__self__", "__self__", "__self__", "__synthetic__"};
+    cfg.seed = 72911ULL;
+    const auto s = hydra3::v72::run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s.gens_done, 4);
+    EXPECT_EQ(s.league_models_loaded, 1);
+    EXPECT_EQ(s.nonfinite_steps, 0ULL);
+    EXPECT_LT(s.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_TRUE(std::isfinite(s.last_q_mse));
+    std::filesystem::remove_all(cfg.out_dir);
+}
+
 }  // namespace

@@ -32,6 +32,11 @@ void print_ppo_v72_usage() {
         "  --ppo-epochs <E>          Actor PPO epochs per gen (default: 2)\n"
         "  --critic-epochs <E>       PrivQCritic epochs per gen (default: 2)\n"
         "  --minibatch-steps <M>     Horizon steps per minibatch (default: 4)\n"
+        "  --rollout-accum <K>       Accumulate K on-policy rollout waves per actor step (default: "
+        "1; requires ppo-epochs=1)\n"
+        "  --critic-replay-gens <R>  On-GPU FIFO PrivQCritic replay window in waves (default: 0)\n"
+        "  --critic-replay-passes <P> Extra shuffled PrivQCritic replay steps per gen (default: "
+        "0)\n"
         "  --alpha-q-start <F>       Initial All-Actions QPriv blend (default: 0.0)\n"
         "  --alpha-q-end <F>         Target All-Actions QPriv blend (default: 0.50)\n"
         "  --alpha-q-warmup <N>      Gens to ramp alpha_q (default: 20)\n"
@@ -125,6 +130,12 @@ bool parse_ppo_core_opt(
         cfg.critic_epochs = std::stoi(need());
     } else if (a == "--minibatch-steps") {
         cfg.minibatch_steps = std::stoi(need());
+    } else if (a == "--rollout-accum") {
+        cfg.rollout_accum = std::stoi(need());
+    } else if (a == "--critic-replay-gens") {
+        cfg.critic_replay_gens = std::stoi(need());
+    } else if (a == "--critic-replay-passes") {
+        cfg.critic_replay_passes = std::stoi(need());
     } else if (a == "--alpha-q-start") {
         cfg.alpha_q_start = std::stof(need());
     } else if (a == "--alpha-q-end") {

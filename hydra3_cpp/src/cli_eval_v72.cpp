@@ -44,6 +44,9 @@ void print_eval_v72_usage() {
         "  --search-worlds <K>       Sampled belief worlds per move (default: 256)\n"
         "  --search-depth <D>        Rung-4 rollout depth plies (default: 4)\n"
         "  --search-tau <F>          God-Equation prior KL tau (default: 0.25)\n"
+        "  --search-oorasu-tau <F>   Oorasu pMCPA tau (<0=default 0.15, 0=exact argmax)\n"
+        "  --search-sparta-guard     Require Welch LCB / signed z >= sparta-z to override prior\n"
+        "  --search-sparta-z <F>     Signed Welch z threshold (default: 2.0)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
         "  --search-screen-worlds <N> Two-phase stratified screening worlds (0=off)\n"
@@ -128,6 +131,12 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.search_depth = std::stoi(need());
         } else if (a == "--search-tau") {
             cfg.search_tau = std::stof(need());
+        } else if (a == "--search-oorasu-tau") {
+            cfg.search_oorasu_tau = std::stof(need());
+        } else if (a == "--search-sparta-guard") {
+            cfg.search_sparta_guard = true;
+        } else if (a == "--search-sparta-z") {
+            cfg.search_sparta_z = std::stof(need());
         } else if (a == "--utility-mode") {
             cfg.utility_mode = v72_utility_mode_from_name(need());
         } else if (a == "--dist-q-rank4") {

@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -201,7 +202,7 @@ def log_eval_record(
             srung > 0.0
             and scalls >= 100.0
             and isinstance(sovr, (int, float))
-            and (float(sovr) <= 0.0 or float(sovr) > 0.70)
+            and (float(sovr) < 0.015 or float(sovr) > 0.70)
         )
         else 0
     )
@@ -223,15 +224,145 @@ def log_eval_record(
     return red_cnt, yel_cnt
 
 
+def _git_and_gpu_env() -> dict[str, str]:
+    env = {
+        "git_sha": "unknown",
+        "git_branch": "unknown",
+        "git_subject": "unknown",
+        "git_dirty": "unknown",
+        "gpu_info": "unknown",
+        "hostname": os.uname().nodename,
+        "cwd": os.getcwd(),
+    }
+    try:
+        env["git_sha"] = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"], text=True, timeout=3.0
+        ).strip()
+        env["git_branch"] = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True, timeout=3.0
+        ).strip()
+        env["git_subject"] = subprocess.check_output(
+            ["git", "log", "-1", "--pretty=%s"], text=True, timeout=3.0
+        ).strip()
+        st = subprocess.check_output(["git", "status", "--porcelain"], text=True, timeout=3.0)
+        env["git_dirty"] = "dirty" if st.strip() else "clean"
+    except (subprocess.SubprocessError, OSError):
+        pass
+    try:
+        env["gpu_info"] = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+            text=True,
+            timeout=3.0,
+        ).strip().splitlines()[0]
+    except (subprocess.SubprocessError, OSError, IndexError):
+        pass
+    return env
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Upload eval-v72 JSONs to ClearML with alerts")
     ap.add_argument("--project", default="Hydra3/v7.2")
     ap.add_argument("--name", required=True)
     ap.add_argument("--iter", type=int, default=0, help="Checkpoint generation/iteration index")
     ap.add_argument("--tags", default="v7.2,eval,plackett_luce,aivat")
+    ap.add_argument(
+        "--description",
+        default="",
+        help="Verbose Markdown description of eval objective, checkpoints, setup, and findings",
+    )
+    ap.add_argument("--config-json", default="", help="Optional extra JSON config dictionary")
+    ap.add_argument(
+        "--log-file",
+        action="append",
+        default=[],
+        help="Optional raw eval log file(s) to stream verbatim into ClearML Console and attach",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("json_files", nargs="+", help="One or more eval-v72 JSON files")
     args = ap.parse_args()
+
+    loaded: list[tuple[Path, dict[str, Any]]] = []
+    for jf in args.json_files:
+        p = Path(jf)
+        loaded.append((p, json.loads(p.read_text(encoding="utf-8"))))
+
+    env_meta = _git_and_gpu_env()
+    extra_cfg: dict[str, Any] = {}
+    if args.config_json:
+        try:
+            parsed = json.loads(args.config_json)
+            if isinstance(parsed, dict):
+                extra_cfg = parsed
+        except json.JSONDecodeError:
+            pass
+
+    tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    summary_lines = [
+        f"# {args.name}",
+        "",
+        "## Objective & Methodology",
+        args.description.strip()
+        if args.description.strip()
+        else (
+            "Hydra3 v7.2 GPU-native MahCu paired bidirectional Plackett-Luce AIVAT evaluation. "
+            "Reports RiichiDev Arena PL120 ({+90, +50, -10, -130}), raw PL, Tenhou pt7d, pt9d_rel, "
+            "Mean Rank, Stable Dan, AIVAT variance reduction & bias z-audit, and search telemetry."
+        ),
+        "",
+        "## Provenance & Hardware Environment",
+        f"- **Git Commit:** `{env_meta['git_sha']}` (`{env_meta['git_branch']}`, `{env_meta['git_dirty']}`)",
+        f"- **Commit Subject:** {env_meta['git_subject']}",
+        f"- **GPU / Driver:** `{env_meta['gpu_info']}`",
+        f"- **Host / CWD:** `{env_meta['hostname']}` | `{env_meta['cwd']}`",
+        f"- **Iteration:** `{args.iter}` | **Tags:** `{', '.join(tags)}`",
+        "",
+        "## Evaluated Benchmarks",
+    ]
+    eval_cfg_dict: dict[str, Any] = dict(extra_cfg)
+    for idx, (p, rec) in enumerate(loaded):
+        opp_tag = str(rec.get("opp_type", p.stem))
+        pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
+        pl_se = float(rec.get("arena_pl_raw_se", 0.0) or 0.0)
+        summary_lines.append(
+            f"- **`{p.name}`** (`{opp_tag}`, `N={rec.get('games_completed')}`, "
+            f"`bidir={rec.get('bidirectional')}`, `aivat={rec.get('aivat_applied')}`, "
+            f"`search_rung={rec.get('search_rung', 0)}`):\n"
+            f"  - Candidate: `{rec.get('cand_ckpt', 'unknown')}` (`{rec.get('cand_arch', '?')}`)\n"
+            f"  - Opponent: `{rec.get('opp_ckpt', 'unknown')}` (`{opp_tag}`)\n"
+            f"  - **PL120:** `{120.0 * pl_raw:+.2f} ± {120.0 * pl_se:.2f}` "
+            f"(raw `{pl_raw:+.4f} ± {pl_se:.4f}`), **pt7d:** `{rec.get('pt_7d', 0.0):+.2f} ± {rec.get('pt_7d_se', 0.0):.2f}`, "
+            f"**pt9d_rel:** `{rec.get('pt_9d_rel', 0.0):+.2f}`, **MR:** `{rec.get('mean_rank', 2.5):.4f}`, "
+            f"**VR:** `{rec.get('aivat_vr_factor', 1.0):.2f}x` (`max|z|={rec.get('aivat_max_abs_z', 0.0):.2f}`)"
+        )
+        if float(rec.get("search_rung", 0) or 0) > 0.0:
+            summary_lines.append(
+                f"  - **Search Rung-{rec.get('search_rung')}:** "
+                f"`worlds={rec.get('search_worlds')}`, `screen={rec.get('search_screen_worlds')}`, "
+                f"`confirm={rec.get('search_confirm_worlds')}`, `tau={rec.get('search_tau')}`, "
+                f"`override={100.0 * float(rec.get('search_override_rate', 0.0) or 0.0):.2f}%`, "
+                f"`ms(mean/p95/max)={rec.get('search_ms_mean', 0.0):.2f}/"
+                f"{rec.get('search_ms_p95', 0.0):.2f}/{rec.get('search_ms_max', 0.0):.2f}`"
+            )
+        eval_cfg_dict[f"eval_{idx}_{p.stem}"] = {
+            k: rec.get(k)
+            for k in (
+                "cand_ckpt",
+                "cand_arch",
+                "opp_ckpt",
+                "opp_type",
+                "games_completed",
+                "seed",
+                "bidirectional",
+                "aivat_applied",
+                "search_rung",
+                "search_worlds",
+                "search_screen_worlds",
+                "search_confirm_worlds",
+                "search_tau",
+            )
+            if k in rec
+        }
+    verbose_desc = "\n".join(summary_lines)
 
     task = None
     logger = None
@@ -242,29 +373,60 @@ def main() -> int:
             project_name=args.project,
             task_name=args.name,
             task_type=Task.TaskTypes.testing,
-            tags=[t.strip() for t in args.tags.split(",") if t.strip()],
+            tags=tags,
             auto_connect_frameworks=False,
             auto_resource_monitoring=False,
         )
+        task.set_comment(verbose_desc)
+        task.connect(eval_cfg_dict, name="EvalConfig")
+        task.connect(env_meta, name="Environment")
+        try:
+            task.set_user_properties(
+                {"name": "git_sha", "value": env_meta["git_sha"], "description": "HEAD commit SHA"},
+                {"name": "gpu", "value": env_meta["gpu_info"], "description": "GPU hardware & driver"},
+                {"name": "num_json_files", "value": str(len(loaded)), "description": "Number of eval JSONs logged"},
+                {"name": "iter", "value": str(args.iter), "description": "Checkpoint generation/iteration"},
+            )
+        except Exception:
+            pass
         logger = task.get_logger()
+        logger.report_text(verbose_desc, print_console=False)
         print(f"[v72_clearml_eval_log] task_id={task.id} url={task.get_output_log_web_page()}")
 
     tot_r = 0
     tot_y = 0
-    for jf in args.json_files:
-        p = Path(jf)
-        rec = json.loads(p.read_text(encoding="utf-8"))
-        opp_tag = str(rec.get("opp_type", p.stem))
+    for idx, (p, rec) in enumerate(loaded):
+        opp_tag = p.stem if len(loaded) > 1 and len({str(r.get("opp_type", fp.stem)) for fp, r in loaded}) < len(loaded) else str(rec.get("opp_type", p.stem))
         rc, yc = log_eval_record(logger, rec, opp_tag, args.iter)
         tot_r += rc
         tot_y += yc
         pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
-        print(
+        line = (
             f"[eval-log] {p.name} ({opp_tag}): PL120={120.0 * pl_raw:+.2f} "
             f"(PL_raw={pl_raw:+.4f}) pt7d={rec.get('pt_7d', 0.0):+.2f} "
             f"pt9d_rel={rec.get('pt_9d_rel', 0.0):+.2f} "
             f"MR={rec.get('mean_rank', 2.5):.4f} red={rc} yellow={yc}"
         )
+        print(line)
+        if logger is not None:
+            logger.report_text(line, print_console=False)
+        if task is not None:
+            try:
+                task.upload_artifact(name=f"eval_{p.stem}", artifact_object=str(p))
+            except Exception:
+                pass
+
+    for lf in args.log_file:
+        lp = Path(lf)
+        if lp.exists():
+            txt = lp.read_text(encoding="utf-8", errors="replace")
+            if logger is not None and txt.strip():
+                logger.report_text(f"=== Raw Log: {lp.name} ===\n{txt}", print_console=False)
+            if task is not None:
+                try:
+                    task.upload_artifact(name=f"log_{lp.stem}", artifact_object=str(lp))
+                except Exception:
+                    pass
 
     if logger is not None:
         logger.flush()

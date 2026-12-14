@@ -339,7 +339,7 @@ set_tests_properties(hydra3_gtest_v72_eval PROPERTIES LABELS "gpu;unit;v72" RESO
 add_executable(hydra3_gtest_v72_ddp
     tests/gtest_v72_ddp.cu
 )
-target_link_libraries(hydra3_gtest_v72_ddp PRIVATE hydra3_v72_distill hydra3_v72_gtest_main)
+target_link_libraries(hydra3_gtest_v72_ddp PRIVATE hydra3_v72_ddp hydra3_v72_gtest_main)
 target_compile_definitions(hydra3_gtest_v72_ddp PRIVATE
     HYDRA3_TEST_ASSETS_DIR="${CMAKE_SOURCE_DIR}/mahcu/assets"
 )

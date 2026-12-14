@@ -50,6 +50,9 @@ struct ServeV72Options {
     int search_depth = 4;
     int rollout_lanes = 0;  // 0 => auto max(search_worlds, 256) matching eval-v72
     float search_tau = kV72DefaultSearchTau;
+    float search_oorasu_tau = -1.0F;
+    bool search_sparta_guard = false;
+    float search_sparta_z = 2.0F;
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool dist_q_rank4 = false;
@@ -79,6 +82,9 @@ void print_serve_v72_usage() {
         "  --search-worlds <K>       Belief worlds K (default: 256)\n"
         "  --search-depth <D>        Rung-4 rollout depth plies (default: 4)\n"
         "  --search-tau <T>          God-Equation KL temperature (default: 0.25)\n"
+        "  --search-oorasu-tau <T>   Oorasu pMCPA tau (<0=default 0.15, 0=exact argmax)\n"
+        "  --search-sparta-guard     Require Welch LCB / signed z >= sparta-z to override prior\n"
+        "  --search-sparta-z <Z>     Signed Welch z threshold (default: 2.0)\n"
         "  --uma-lambda <L>          Placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
@@ -132,6 +138,12 @@ ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
             opt.search_depth = std::stoi(need());
         } else if (a == "--search-tau") {
             opt.search_tau = std::stof(need());
+        } else if (a == "--search-oorasu-tau") {
+            opt.search_oorasu_tau = std::stof(need());
+        } else if (a == "--search-sparta-guard") {
+            opt.search_sparta_guard = true;
+        } else if (a == "--search-sparta-z") {
+            opt.search_sparta_z = std::stof(need());
         } else if (a == "--uma-lambda") {
             opt.uma_lambda = std::stof(need());
         } else if (a == "--utility-mode") {
@@ -861,6 +873,11 @@ private:
         pcfg.search.rollout_depth = opt_.search_depth;
         pcfg.search.max_rollout_lanes = opt_.rollout_lanes;
         pcfg.search.tau = opt_.search_tau;
+        if (opt_.search_oorasu_tau >= 0.0F) {
+            pcfg.search.oorasu_tau = opt_.search_oorasu_tau;
+        }
+        pcfg.search.use_sparta_guard = opt_.search_sparta_guard;
+        pcfg.search.sparta_z = opt_.search_sparta_z;
         pcfg.search.uma_lambda = opt_.uma_lambda;
         pcfg.search.utility_mode = opt_.utility_mode;
         pcfg.search.screen_worlds = eff_screen;

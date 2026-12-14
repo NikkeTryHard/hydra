@@ -62,6 +62,7 @@ target_link_libraries(hydra3 PRIVATE
     hydra3_v71_rl_host
     hydra3_v71_rl_kernels
     hydra3_v71_kernels
+    hydra3_v72_ddp
     hydra3_v72_distill
     hydra3_nn
 )

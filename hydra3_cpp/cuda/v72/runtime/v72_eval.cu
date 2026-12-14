@@ -1272,6 +1272,11 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                                 scfg.num_worlds = cfg.search_worlds;
                                 scfg.rollout_depth = cfg.search_depth;
                                 scfg.tau = cfg.search_tau;
+                                if (cfg.search_oorasu_tau >= 0.0F) {
+                                    scfg.oorasu_tau = cfg.search_oorasu_tau;
+                                }
+                                scfg.use_sparta_guard = cfg.search_sparta_guard;
+                                scfg.sparta_z = cfg.search_sparta_z;
                                 scfg.uma_lambda = cfg.uma_lambda;
                                 scfg.utility_mode = cfg.utility_mode;
                                 scfg.screen_worlds = cfg.search_screen_worlds;

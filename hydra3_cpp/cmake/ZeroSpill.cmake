@@ -263,6 +263,8 @@ add_test(NAME hydra3_v72_ddp_zero_spill
         v72_ddp_unpack_b2_wait_danger_kernel
         v72_ddp_teacher_soft_rank4_kernel
         v72_ddp_reward_delta4_kernel
+        v72_ddp_league_merge_kernel
+        v72_ddp_mask_nonhero_dlogits_kernel
 )
 set_tests_properties(hydra3_v72_ddp_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 

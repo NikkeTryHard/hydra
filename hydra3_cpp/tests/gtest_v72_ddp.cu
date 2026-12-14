@@ -81,7 +81,12 @@ TEST(V72Ddp, RejectsUnsupportedMultiGpuStage2bcLeagueAndV72Teacher) {
     EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
 
     rc.multi_lambda = false;
-    rc.league_ckpts = {"__synthetic_league__"};
+    rc.fork_audit_prob = 0.004F;
+    EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
+
+    rc.fork_audit_prob = 0.0F;
+    rc.rollout_accum = 2;
+    rc.ppo_epochs = 2;
     EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
 }
 
@@ -159,6 +164,53 @@ TEST(V72Ddp, PureZeroRlFromScratchSkipsBcAnchorAndWritesMetrics) {
     EXPECT_LT(rs.max_ep0_init_kl, 1.0e-6F);
     EXPECT_TRUE(std::filesystem::exists(rc.out_dir + "/metrics.jsonl"));
     EXPECT_TRUE(std::filesystem::exists(rc.out_dir + "/actor.ema.safetensors"));
+    std::filesystem::remove_all(rc.out_dir);
+}
+
+TEST(V72Ddp, DdpLeagueRolloutAccumCriticReplayAndMuonParity) {
+    hydra3::v72::V72RlConfig rc{};
+    rc.from_scratch = true;
+    rc.init_actor_ckpt = "";
+    rc.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    rc.out_dir = "/home/cachybtw/tmp/test_v72_ddp_league_accum_replay";
+    rc.arch = "fast12m";
+    rc.critic_arch = "fast12m";
+    rc.gpus = 2;
+    rc.gens = 4;
+    rc.games = 16;
+    rc.horizon = 4;
+    rc.ppo_epochs = 1;
+    rc.critic_epochs = 1;
+    rc.minibatch_steps = 4;
+    rc.rollout_accum = 2;
+    rc.critic_replay_gens = 3;
+    rc.critic_replay_passes = 2;
+    rc.use_muon = true;
+    rc.muon_lr_ratio = 3.0F;
+    rc.clip_lo = 0.04F;
+    rc.clip_hi = 0.06F;
+    rc.kl_old_beta = 0.15F;
+    rc.kl_unif_beta = 0.015F;
+    rc.kl_ema_beta = 0.02F;
+    rc.kl_bc_beta = 0.0F;
+    rc.actor_anchor_wd = 0.0F;
+    rc.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+    rc.dist_q_rank4 = true;
+    rc.gamma = 1.0F;
+    rc.gae_lambda = 0.98F;
+    rc.dr_control_variate = true;
+    rc.score_shaping_weight = 0.0F;
+    rc.league_ckpts = {"__self__", "__self__", "__self__", "__synthetic__"};
+    rc.seed = 72805ULL;
+
+    std::filesystem::remove_all(rc.out_dir);
+    const auto rs = hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true);
+    EXPECT_EQ(rs.gens_done, 4);
+    EXPECT_EQ(rs.league_models_loaded, 1);
+    EXPECT_EQ(rs.nonfinite_steps, 0ULL);
+    EXPECT_LT(rs.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_TRUE(std::filesystem::exists(rc.out_dir + "/actor.latest.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(rc.out_dir + "/privq.latest.safetensors"));
     std::filesystem::remove_all(rc.out_dir);
 }
 

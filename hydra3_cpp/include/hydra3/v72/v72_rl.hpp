@@ -310,6 +310,12 @@ struct V72RlConfig {
     int ppo_epochs = 2;
     int critic_epochs = 2;
     int minibatch_steps = 4;  // horizon ticks per actor/critic minibatch
+    int rollout_accum =
+        1;  // >1 => accumulate K on-policy rollout waves per optimizer step (requires ppo_epochs=1)
+    int critic_replay_gens =
+        0;  // >0 => on-GPU FIFO ring buffer of R rollout waves for decorrelated PrivQCritic replay
+    int critic_replay_passes =
+        0;  // >0 => extra shuffled minibatch PrivQCritic optimizer steps from replay ring per gen
     float alpha_q_start = 0.0F;
     float alpha_q_end = 0.50F;
     int alpha_q_warmup_gens = 20;

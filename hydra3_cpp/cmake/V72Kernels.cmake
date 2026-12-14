@@ -44,7 +44,6 @@ target_compile_options(hydra3_v72_kernels PRIVATE
 add_library(hydra3_v72_distill STATIC
     cuda/v72/runtime/v72_distill_trainer.cu
     cuda/v72/runtime/v72_eval.cu
-    cuda/v72/runtime/v72_ddp.cu
     src/v72_eval_stats.cpp
 )
 target_include_directories(hydra3_v72_distill PUBLIC include PRIVATE cuda "${CMAKE_SOURCE_DIR}/mahcu/cuda")
@@ -59,6 +58,21 @@ target_link_libraries(hydra3_v72_distill PUBLIC
 )
 set_target_properties(hydra3_v72_distill PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
 target_compile_options(hydra3_v72_distill PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)
+
+add_library(hydra3_v72_ddp STATIC
+    cuda/v72/runtime/v72_ddp.cu
+)
+target_include_directories(hydra3_v72_ddp PUBLIC include PRIVATE cuda "${CMAKE_SOURCE_DIR}/mahcu/cuda")
+target_compile_features(hydra3_v72_ddp PUBLIC cxx_std_20)
+target_link_libraries(hydra3_v72_ddp PUBLIC
+    hydra3_v72_distill
+    hydra3_nn
+)
+set_target_properties(hydra3_v72_ddp PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_v72_ddp PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
 )

@@ -42,6 +42,10 @@ struct V72EvalConfig {
     int search_worlds = 256;
     int search_depth = 4;
     float search_tau = 0.25F;
+    float search_oorasu_tau =
+        -1.0F;  // <0 => keep V72SearchR34Config default (0.15F); 0 => exact argmax
+    bool search_sparta_guard = false;
+    float search_sparta_z = 2.0F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool dist_q_rank4 = false;
     int search_screen_worlds = 0;
