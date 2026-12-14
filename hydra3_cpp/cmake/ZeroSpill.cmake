@@ -195,6 +195,7 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_rl_compact_desc_kernel
         v72_rl_unpack_b2_kernel
         v72_rl_reward_delta4_kernel
+        v72_fork_select_wave_kernel
         v72_fork_sample_alt_kernel
         v72_fork_step_accum_kernel
         v72_fork_finalize_returns_kernel
@@ -208,6 +209,12 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_gh200_unpack_pair_f32_kernel
 )
 set_tests_properties(hydra3_v72_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
+add_test(NAME mahcu_fork_copy_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_rl>
+        copy_indexed_pairs_kernel
+)
+set_tests_properties(mahcu_fork_copy_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
 add_test(NAME hydra3_v72_eval_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_eval>

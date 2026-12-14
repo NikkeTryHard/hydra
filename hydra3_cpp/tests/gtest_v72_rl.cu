@@ -1835,4 +1835,170 @@ TEST(V72Rl, LeagueMergeUpdatesExecutedActionBehLogpAndCriticTargets) {
     (void)cudaFree(d_diag6);
 }
 
+TEST(V72Rl, CriticOptStepsInvariantToRolloutAccum) {
+    using namespace hydra3::v72;
+    auto run_with_accum = [](int accum, const std::string& tag) -> V72RlSummary {
+        V72RlConfig cfg{};
+        cfg.from_scratch = true;
+        cfg.init_actor_ckpt = "__scratch__";
+        cfg.arch = "fast12m";
+        cfg.critic_arch = "fast12m";
+        cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+        cfg.out_dir = std::string(
+            (std::filesystem::temp_directory_path() / ("hydra3_v72_accum_decouple_" + tag)).string()
+        );
+        std::filesystem::remove_all(cfg.out_dir);
+        cfg.games = 16;
+        cfg.horizon = 4;
+        cfg.minibatch_steps = 2;
+        cfg.ppo_epochs = 1;
+        cfg.critic_epochs = 2;
+        cfg.rollout_accum = accum;
+        cfg.gens = 4;
+        cfg.critic_warmup_gens = 0;
+        cfg.save_every = 100;
+        cfg.log_every = 1;
+        cfg.seed = 72911ULL;
+        const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+        std::filesystem::remove_all(cfg.out_dir);
+        return s;
+    };
+
+    const V72RlSummary s1 = run_with_accum(1, "a1");
+    const V72RlSummary s2 = run_with_accum(2, "a2");
+    // T=4, minibatch_steps=2 => 2 critic minibatches/epoch * 2 critic_epochs * 4 gens = 16 critic
+    // optimizer steps regardless of rollout_accum!
+    EXPECT_EQ(s1.critic_opt_steps, 16ULL);
+    EXPECT_EQ(s2.critic_opt_steps, s1.critic_opt_steps);
+    // Actor updates: accum=1 => 2 mb/gen * 4 gens = 8 steps; accum=2 => 1 step every 2 gens = 2.
+    EXPECT_EQ(s1.actor_opt_steps, 8ULL);
+    EXPECT_EQ(s2.actor_opt_steps, 2ULL);
+}
+
+TEST(V72Rl, CounterfactualForkCoverageExceeds32RandomizedMultiStepAndUnifStratSplit) {
+    using namespace hydra3::v72;
+    // 1. Direct kernel test of v72_fork_select_wave_kernel: verifies disjoint without-replacement
+    //    selection AND that strategic slots prioritize riichi/dama + Oorasu lanes over calm lanes.
+    constexpr int B = 128;
+    constexpr int F = 48;
+    constexpr int n_unif = 12;
+    constexpr int n_strat = 36;
+    std::vector<mahcu::LaneRolloutMeta> h_meta(B);
+    std::vector<std::uint8_t> h_lc(B, 8U);
+    std::vector<std::uint8_t> h_cw(B, 0U);
+    for (int g = 0; g < B; ++g) {
+        h_meta[static_cast<std::size_t>(g)].current_player = 0;
+        h_meta[static_cast<std::size_t>(g)].done = 0U;
+        h_meta[static_cast<std::size_t>(g)].round = (g < 32) ? 7 : 0;  // South-4 Oorasu on [0..31]
+        h_meta[static_cast<std::size_t>(g)].riichi_mask = (g < 32) ? 0x2U : 0U;
+        h_cw[static_cast<std::size_t>(g)] = (g < 32) ? 1U : 0U;  // Riichi vs dama on [0..31]
+    }
+    mahcu::LaneRolloutMeta* d_meta = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_cw = nullptr, *d_unif = nullptr;
+    float* d_keys = nullptr;
+    int *d_lane = nullptr, *d_t = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_meta, B * sizeof(mahcu::LaneRolloutMeta)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cw, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_keys, B * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lane, F * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_t, F * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_unif, F), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_meta,
+            h_meta.data(),
+            B * sizeof(mahcu::LaneRolloutMeta),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_cw, h_cw.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+
+    launch_v72_fork_select_wave(
+        {d_meta,
+         d_lc,
+         d_cw,
+         d_keys,
+         d_lane,
+         d_t,
+         d_unif,
+         B,
+         5,
+         0,
+         n_unif,
+         n_strat,
+         98765ULL,
+         1ULL,
+         make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 1)},
+        nullptr
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<int> h_lane(F, -1), h_t(F, -1);
+    std::vector<std::uint8_t> h_unif(F, 0U);
+    ASSERT_EQ(
+        cudaMemcpy(h_lane.data(), d_lane, F * sizeof(int), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(h_t.data(), d_t, F * sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_unif.data(), d_unif, F, cudaMemcpyDeviceToHost), cudaSuccess);
+    (void)cudaFree(d_meta);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_cw);
+    (void)cudaFree(d_keys);
+    (void)cudaFree(d_lane);
+    (void)cudaFree(d_t);
+    (void)cudaFree(d_unif);
+
+    std::vector<bool> seen(B, false);
+    int hot_in_strat = 0;
+    for (int i = 0; i < F; ++i) {
+        const int gl = h_lane[static_cast<std::size_t>(i)];
+        ASSERT_GE(gl, 0);
+        ASSERT_LT(gl, B);
+        EXPECT_FALSE(seen[static_cast<std::size_t>(gl)]) << "duplicate fork lane " << gl;
+        seen[static_cast<std::size_t>(gl)] = true;
+        EXPECT_EQ(h_t[static_cast<std::size_t>(i)], 5);
+        EXPECT_EQ(h_unif[static_cast<std::size_t>(i)], (i < n_unif) ? 1U : 0U);
+        if (i >= n_unif && gl < 32) {
+            ++hot_in_strat;
+        }
+    }
+    // With weight 18 vs 1 on [0..31] (32 hot lanes out of 128), strategic slots MUST strongly
+    // concentrate on hot riichi/Oorasu lanes (expected ~26/36 vs ~9/36 uniform).
+    EXPECT_GE(hot_in_strat, 18);
+
+    // 2. End-to-end trainer smoke proving fork count exceeds legacy 32 cap and logs valid_forks/Mdec!
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir =
+        std::string((std::filesystem::temp_directory_path() / "hydra3_v72_fork64_smoke").string());
+    std::filesystem::remove_all(cfg.out_dir);
+    cfg.games = 128;
+    cfg.horizon = 8;
+    cfg.minibatch_steps = 4;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.gens = 1;
+    cfg.dist_q_rank4 = true;
+    cfg.utility_mode = V72UtilityMode::ArenaPlackettLuce;
+    cfg.fork_audit_prob = 0.08F;  // 0.08 * 1024 = 82 -> capped at min(B/2=64, fork_max_count=64)
+    cfg.fork_max_count = 64;
+    cfg.fork_horizon = 4;
+    cfg.fork_pair_weight = 1.0F;
+    cfg.save_every = 100;
+    cfg.log_every = 1;
+    cfg.seed = 72913ULL;
+    const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+    std::filesystem::remove_all(cfg.out_dir);
+    EXPECT_GT(s.fork_pairs_run, 32ULL);
+    EXPECT_LE(s.fork_pairs_run, 64ULL);
+    EXPECT_GT(s.last_valid_forks_per_mdec, 30000.0F);
+}
+
 }  // namespace

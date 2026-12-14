@@ -27,6 +27,13 @@ struct TileArgs {
     int src_offset = 0;
 };
 
+struct CopyIndexedPairsArgs {
+    const int* d_src_lanes = nullptr;
+    int count = 0;
+    int dst_offset = 0;
+    int dst_stride = 0;
+};
+
 struct InjectArgs {
     BeliefWorldInjectViews v{};
 };
@@ -246,6 +253,60 @@ __global__ void __launch_bounds__(
     u8* const dd = dst.deck + static_cast<std::size_t>(dst_lane) * fast::kDeckStride;
     for (int i = 0; i < fast::kDeckStride; ++i) {
         dd[i] = sd[i];
+    }
+    dst.cold[dst_lane] = src.cold[src_lane];
+}
+
+__global__ void __launch_bounds__(128, 4) copy_indexed_pairs_kernel(
+    fast::DeviceBatch src,
+    fast::DeviceBatch dst,
+    CopyIndexedPairsArgs args
+) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= 2 * args.count || args.count <= 0) {
+        return;
+    }
+    const int branch = (idx >= args.count) ? 1 : 0;
+    const int i = branch ? (idx - args.count) : idx;
+    const int dst_lane = args.dst_offset + (branch ? args.dst_stride : 0) + i;
+    if (dst_lane < 0 || dst_lane >= dst.games) {
+        return;
+    }
+    const int src_lane = args.d_src_lanes[i];
+    if (src_lane < 0 || src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kRoundPack)] = (1U << 28U);
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimLo)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimHi)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask0)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask1)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kEnvMask2)] = 0U;
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kColdAction)] = 0U;
+        for (int f = 0; f < 12; ++f) {
+            dst.pmask[fast::aosoa_idx(dst_lane, 12, f)] = 0U;
+        }
+        return;
+    }
+    for (int f = 0; f < fast::kHotWords; ++f) {
+        dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, f)] =
+            src.hot[fast::aosoa_idx(src_lane, fast::kHotWords, f)];
+    }
+    for (int f = 0; f < 12; ++f) {
+        dst.pmask[fast::aosoa_idx(dst_lane, 12, f)] = src.pmask[fast::aosoa_idx(src_lane, 12, f)];
+    }
+    for (int f = 0; f < 96; ++f) {
+        dst.river[fast::aosoa_idx(dst_lane, 96, f)] = src.river[fast::aosoa_idx(src_lane, 96, f)];
+    }
+    for (int f = 0; f < 200; ++f) {
+        dst.history[fast::aosoa_idx(dst_lane, 200, f)] =
+            src.history[fast::aosoa_idx(src_lane, 200, f)];
+    }
+    for (int f = 0; f < 16; ++f) {
+        dst.melds[fast::aosoa_idx(dst_lane, 16, f)] = src.melds[fast::aosoa_idx(src_lane, 16, f)];
+    }
+    const u8* const sd = src.deck + static_cast<std::size_t>(src_lane) * fast::kDeckStride;
+    u8* const dd = dst.deck + static_cast<std::size_t>(dst_lane) * fast::kDeckStride;
+    for (int j = 0; j < fast::kDeckStride; ++j) {
+        dd[j] = sd[j];
     }
     dst.cold[dst_lane] = src.cold[src_lane];
 }
@@ -722,6 +783,18 @@ __global__ void extract_lane_rollout_meta_kernel(
     const int lw = next_ix - last_ix + 1;
     m.live_wall = static_cast<std::int8_t>((lw < 0) ? 0 : ((lw > 70) ? 70 : lw));
     m.riichi_mask = static_cast<std::uint8_t>(f0 & 0xFU);
+    std::uint8_t om = 0U;
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+        const u32 nm = (hot_w(fast::kHandZ0 + p) >> 24U) & 7U;
+        if (nm >= 1U) {
+            om |= static_cast<std::uint8_t>(1U << static_cast<unsigned>(p));
+        }
+        if (nm >= 2U) {
+            om |= static_cast<std::uint8_t>(1U << static_cast<unsigned>(4 + p));
+        }
+    }
+    m.open_meld_mask = om;
     out[g] = m;
 }
 
@@ -912,6 +985,26 @@ void launch_tile_worlds_for_actions(
         src,
         dst,
         {src_k, m_actions, src_offset}
+    );
+}
+
+void launch_copy_indexed_pairs(
+    const fast::DeviceBatch& src,
+    const fast::DeviceBatch& dst,
+    const int* d_src_lanes,
+    int count,
+    int dst_offset,
+    int dst_stride,
+    cudaStream_t stream
+) {
+    if (count <= 0 || d_src_lanes == nullptr || dst.games <= 0) {
+        return;
+    }
+    const unsigned int blocks = static_cast<unsigned int>((2 * count + 127) / 128);
+    copy_indexed_pairs_kernel<<<blocks, 128U, 0U, stream>>>(
+        src,
+        dst,
+        {d_src_lanes, count, dst_offset, dst_stride}
     );
 }
 

@@ -486,6 +486,10 @@ struct RlRolloutArena {
 
     // Counterfactual 1-alternative fork buffers (allocated when F > 0)
     int fork_cap = 0;
+    float* fork_keys_b = nullptr;  // [B] wave selection priority keys
+    int* fork_src_lane = nullptr;  // [F] selected lane index in [0..B-1]
+    int* fork_src_t = nullptr;  // [F] selected rollout timestep in [0..T-1]
+    std::uint8_t* fork_is_unif = nullptr;  // [F] 1 = uniform calibration, 0 = strategic
     std::uint8_t* fork_valid = nullptr;  // [F]
     std::uint8_t* fork_alt_idx = nullptr;  // [F]
     float* fork_alt_qprob = nullptr;  // [F]
@@ -640,7 +644,7 @@ struct RlRolloutArena {
         mal(beh_logp, t * cc);
     }
 
-    void allocate_forks(int num_f) {
+    void allocate_forks(int num_f, int games_b) {
         if (num_f <= 0) {
             return;
         }
@@ -651,6 +655,10 @@ struct RlRolloutArena {
             ck(cudaMalloc(&p, n * sizeof(*p)), "rl fork malloc");
             ck(cudaMemset(p, 0, n * sizeof(*p)), "rl fork memset");
         };
+        mal(fork_keys_b, static_cast<Sz>(games_b));
+        mal(fork_src_lane, f);
+        mal(fork_src_t, f);
+        mal(fork_is_unif, f);
         mal(fork_valid, f);
         mal(fork_alt_idx, f);
         mal(fork_alt_qprob, f);
@@ -747,6 +755,10 @@ struct RlRolloutArena {
         fr(critic_loss7);
         fr(style_stats6);
         fr(game_stats4);
+        fr(fork_keys_b);
+        fr(fork_src_lane);
+        fr(fork_src_t);
+        fr(fork_is_unif);
         fr(fork_valid);
         fr(fork_alt_idx);
         fr(fork_alt_qprob);
@@ -1163,9 +1175,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             qcfg.enable_event_gru
         );
     }
+    const int max_forks = std::min(B / 2, std::max(1, cfg.fork_max_count));
     const int num_forks = (cfg.fork_audit_prob > 0.0F && B >= 2 && cfg.fork_horizon >= 1)
         ? std::min(
-              std::min(B / 2, 32),
+              max_forks,
               std::max(
                   1,
                   static_cast<int>(std::lround(
@@ -1176,7 +1189,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         : 0;
     std::unique_ptr<mahcu::CudaBatch> fork_batch;
     if (num_forks > 0) {
-        rb.allocate_forks(num_forks);
+        rb.allocate_forks(num_forks, B);
         fork_batch = std::make_unique<mahcu::CudaBatch>(
             tables_owner.view,
             ecfg,
@@ -1338,8 +1351,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     float live_alpha_q = 0.0F;
     float ema_fork_slope = 0.0F;
     float ema_fork_sign = 0.5F;
+    float ema_strat_fork_sign = 0.5F;
     bool has_fork_stats = false;
     bool has_fork_slope = false;
+    bool has_strat_fork_stats = false;
     std::vector<float> win_gen_ms;
     std::vector<float> win_agn;
     std::vector<float> win_cgn;
@@ -1377,10 +1392,55 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             : 1.0F;
         const float target_alpha_q =
             critic_only ? 0.0F : (cfg.alpha_q_start + frac * (cfg.alpha_q_end - cfg.alpha_q_start));
-        const int fork_t = (num_forks > 0) ? ((gen - 1) % T) : -1;
-        const int fork_chunks = (num_forks > 0) ? std::max(1, B / num_forks) : 1;
-        const int fork_src_off = (num_forks > 0) ? (((gen * 7) % fork_chunks) * num_forks) : 0;
+        // Rollout-wide randomized multi-wave counterfactual fork schedule:
+        // Pick K_waves distinct Philox-shuffled timesteps across [0..T-1], reserving ~25% of
+        // forks for unbiased uniform calibration and ~75% for strategic prioritized spots.
+        std::vector<int> fork_wave_at_t(static_cast<Sz>(T), -1);
+        std::vector<int> wave_base;
+        std::vector<int> wave_unif;
+        std::vector<int> wave_strat;
+        std::vector<bool> step_has_fork(static_cast<Sz>(T), false);
+        if (num_forks > 0) {
+            const int k_waves = std::min(T, std::min(num_forks, 8));
+            const int total_unif = (num_forks >= 4) ? std::max(1, num_forks / 4) : num_forks;
+            const int total_strat = num_forks - total_unif;
+            std::vector<int> t_perm(static_cast<Sz>(T));
+            std::iota(t_perm.begin(), t_perm.end(), 0);
+            const U32 w_stream = make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 2);
+            for (int w = 0; w < k_waves; ++w) {
+                const U32 r = philox4x32_10(
+                                  static_cast<U32>(w),
+                                  static_cast<U32>(gen),
+                                  w_stream,
+                                  0U,
+                                  static_cast<U32>(cfg.seed),
+                                  static_cast<U32>(cfg.seed >> 32U)
+                )
+                                  .v0;
+                const int j = w + static_cast<int>(r % static_cast<U32>(T - w));
+                std::swap(t_perm[static_cast<Sz>(w)], t_perm[static_cast<Sz>(j)]);
+            }
+            std::sort(t_perm.begin(), t_perm.begin() + k_waves);
+            wave_base.resize(static_cast<Sz>(k_waves), 0);
+            wave_unif.resize(static_cast<Sz>(k_waves), 0);
+            wave_strat.resize(static_cast<Sz>(k_waves), 0);
+            int cur_slot = 0;
+            for (int w = 0; w < k_waves; ++w) {
+                const int uw = (total_unif / k_waves) + ((w < (total_unif % k_waves)) ? 1 : 0);
+                const int sw = (total_strat / k_waves) + ((w < (total_strat % k_waves)) ? 1 : 0);
+                wave_base[static_cast<Sz>(w)] = cur_slot;
+                wave_unif[static_cast<Sz>(w)] = uw;
+                wave_strat[static_cast<Sz>(w)] = sw;
+                cur_slot += uw + sw;
+                const int wt = t_perm[static_cast<Sz>(w)];
+                fork_wave_at_t[static_cast<Sz>(wt)] = w;
+                step_has_fork[static_cast<Sz>(wt)] = true;
+            }
+        }
         bool fork_ran_this_gen = false;
+        int gen_fork_unif_valid = 0;
+        int gen_fork_strat_valid = 0;
+        float gen_valid_forks_per_mdec = 0.0F;
         const bool want_bc_fwd =
             need_bc_kl && !critic_only && (cfg.kl_bc_beta * (1.0F - bc_transfer_frac) > 1.0e-7F);
         ck(cudaMemsetAsync(rb.style_stats6, 0, 6U * sizeof(U32), stream), "zero style6");
@@ -1567,311 +1627,42 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 }
             }
 
-            // Frozen PrivQCritic EMA forward: run inline ONLY at fork_t (needed by fork sampler);
-            // all remaining steps run in model-grouped post-rollout sweeps so each 27 MB model's
-            // weights stay L2-resident across all T steps on both GH200 (50 MB L2) and sm_120 (48 MB)!
-            const float* beh_logp_t = (has_league ? rb.beh_logp : rb.old_logp) + tu * ccu;
-            if (num_forks > 0 && t == fork_t) {
-                V72ForwardInput fin_q = fin_a;
-                fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(priv_t);
-                fin_q.cd1_row_sums_4 = nullptr;
-                fin_q.cd1_col_sums_37 = nullptr;
-                fin_q.skip_value_head = false;
-                fin_q.q_payoff = payoff_vec;
-                V72ForwardOutput fout_q{};
-                v72_model_forward(privq_ema, ws_privq, fin_q, fout_q, false, stream);
-                launch_v72_extract_act_rank4_probs(
-                    B,
-                    fout_q.rank4_logits,
-                    rb.v_rk4_act + tu * bu * 4U,
-                    stream
-                );
-                ck(cudaMemcpyAsync(
-                       rb.q_priv + tu * ccu,
-                       fout_q.action_logits,
-                       static_cast<Sz>(tc) * sizeof(float),
-                       cudaMemcpyDeviceToDevice,
-                       stream
-                   ),
-                   "copy q_priv");
-                launch_v72_compute_v_exp(
-                    B,
-                    {off_t,
-                     lc_t,
-                     beh_logp_t,
-                     rb.q_priv + tu * ccu,
-                     rb.v_exp + tu * bu,
-                     rb.chosen_idx + tu * bu,
-                     rb.q_chosen + tu * bu},
-                    stream
-                );
-            }
-
-            // Optional Randomized 1-Alternative Counterfactual Fork (CRN Paired Rollout)
-            if (num_forks > 0 && t == fork_t) {
+            // Rollout-wide zero-sync counterfactual fork snapshot: at each Philox-randomized wave
+            // timestep, select disjoint uniform-calibration + strategic-prioritized lanes and
+            // snapshot paired worlds into fork_batch. The actual 2*F rollout runs once after Sweep 1
+            // so PrivQCritic EMA stays 100% L2-resident across all T steps without inline breaks!
+            if (num_forks > 0 && fork_wave_at_t[tu] >= 0) {
                 const auto t_fk0 = std::chrono::steady_clock::now();
-                fork_ran_this_gen = true;
-                const int f2 = 2 * num_forks;
-                fork_batch->tile_worlds_slice_from_async(batch, fork_src_off, num_forks, 2, stream);
+                const int w = fork_wave_at_t[tu];
+                const int w_cnt = wave_unif[static_cast<Sz>(w)] + wave_strat[static_cast<Sz>(w)];
                 ++rng_tick;
-                launch_v72_fork_sample_alt(
+                launch_v72_fork_select_wave(
                     {rb.meta_pre,
-                     desc_t,
-                     off_t,
                      lc_t,
-                     rb.chosen_idx + tu * bu,
-                     beh_logp_t,
-                     rb.q_priv + tu * ccu,
-                     rb.fork_valid,
-                     rb.fork_alt_idx,
-                     rb.fork_alt_qprob,
-                     rb.fork_root_seat,
-                     rb.fork_c_a,
-                     rb.fork_c_b,
-                     rb.fork_actions_2f,
-                     rb.fork_done_2f,
-                     rb.fork_acc_r_2f,
-                     rb.fork_steps_2f,
-                     fork_src_off,
-                     num_forks,
+                     rb.cat_win + tu * bu,
+                     rb.fork_keys_b,
+                     rb.fork_src_lane,
+                     rb.fork_src_t,
+                     rb.fork_is_unif,
+                     B,
+                     t,
+                     wave_base[static_cast<Sz>(w)],
+                     wave_unif[static_cast<Sz>(w)],
+                     wave_strat[static_cast<Sz>(w)],
                      cfg.seed,
                      rng_tick,
-                     make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 0)},
+                     make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 1)},
                     stream
                 );
-                float gpow = 1.0F;
-                for (int fh = 0; fh < cfg.fork_horizon; ++fh) {
-                    fork_batch->extract_lane_rollout_meta_async(rb.fork_meta_pre, f2, stream);
-                    if (fh > 0) {
-                        mahcu::PacketV72DenseViews fpv{};
-                        fpv.tok_v71_bf16 = rb.tok71_tmp;
-                        fpv.desc_i8 = rb.desc_dense_tmp;
-                        fpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
-                        fpv.events_u32 = acfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
-                        fpv.event_lens = acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
-                        fork_batch->encode_packet_v72_dense_async(fpv, stream);
-                        ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream), "fork ztc");
-                        v72_rl_compact_desc_kernel<<<
-                            static_cast<unsigned int>((f2 + 3) / 4),
-                            128U,
-                            0U,
-                            stream>>>(
-                            {rb.desc_dense_tmp,
-                             acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr,
-                             rb.fork_desc_c,
-                             rb.fork_offs,
-                             rb.fork_lc,
-                             rb.d_tc_tmp,
-                             f2,
-                             static_cast<U32>(f2) * 64U}
-                        );
-                        ck(cudaMemcpyAsync(
-                               rb.h_tc_pinned,
-                               rb.d_tc_tmp,
-                               2U * sizeof(U32),
-                               cudaMemcpyDeviceToHost,
-                               stream
-                           ),
-                           "fork tc d2h");
-                        ck(cudaStreamSynchronize(stream), "fork tc sync");
-                        const int ftc = static_cast<int>(
-                            std::min<U32>(rb.h_tc_pinned[0], static_cast<U32>(f2) * 64U)
-                        );
-                        const int fev =
-                            std::min<int>(kV72MaxEvents, static_cast<int>(rb.h_tc_pinned[1]));
-                        if (ftc <= 0) {
-                            break;
-                        }
-                        V72ForwardInput fin_f{};
-                        fin_f.batch = f2;
-                        fin_f.total_cands = ftc;
-                        fin_f.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.boot_pub_tmp);
-                        fin_f.desc_i8 = rb.fork_desc_c;
-                        fin_f.offsets = rb.fork_offs;
-                        fin_f.legal_count = rb.fork_lc;
-                        fin_f.events_u32 =
-                            (acfg.enable_event_gru && fev > 0) ? rb.boot_ev_tmp : nullptr;
-                        fin_f.event_lens =
-                            (acfg.enable_event_gru && fev > 0) ? rb.boot_evl_tmp : nullptr;
-                        fin_f.event_seq_len = acfg.enable_event_gru ? fev : 0;
-                        fin_f.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
-                        fin_f.skip_value_head = true;
-                        fin_f.skip_belief_heads = true;
-                        V72ForwardOutput fout_f{};
-                        v72_model_forward(actor_ema, ws_actor, fin_f, fout_f, false, stream);
-                        launch_v72_logsoftmax_sample(
-                            {f2, 0.0F, 0ULL},  // greedy CRN continuation (0 action-sampling noise!)
-                            {fout_f.action_logits,
-                             rb.fork_desc_c,
-                             rb.fork_offs,
-                             rb.fork_lc,
-                             nullptr,
-                             nullptr,
-                             rb.fork_actions_2f,
-                             nullptr},
-                            stream
-                        );
-                    }
-                    fork_batch->step_cohort_async(rb.fork_actions_2f, stream, true);
-                    fork_batch->extract_lane_rollout_meta_async(rb.fork_meta_post, f2, stream);
-                    launch_v72_fork_step_accum(
-                        {rb.fork_meta_pre,
-                         rb.fork_meta_post,
-                         rb.fork_root_seat,
-                         rb.fork_done_2f,
-                         rb.fork_acc_r_2f,
-                         rb.fork_steps_2f,
-                         rb.fork_term_rk4_2f,
-                         num_forks,
-                         gpow,
-                         cfg.uma_lambda,
-                         cfg.utility_mode,
-                         cfg.score_shaping_weight},
-                        stream
-                    );
-                    gpow *= eff_gamma;
-                }
-                // Post-fork PrivQCritic EMA value-only bootstrap -> exact paired returns G_A, G_B!
-                {
-                    mahcu::PacketV72DenseViews fpv{};
-                    fpv.tok_v71_bf16 = rb.tok71_tmp;
-                    fpv.desc_i8 = rb.desc_dense_tmp;
-                    fpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
-                    fpv.tok_v72_priv_bf16 = rb.boot_priv_tmp;
-                    fpv.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
-                    fpv.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
-                    fork_batch->encode_packet_v72_dense_async(fpv, stream);
-                    V72ForwardInput fin_fb{};
-                    fin_fb.batch = f2;
-                    fin_fb.total_cands = 0;
-                    fin_fb.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.boot_priv_tmp);
-                    fin_fb.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
-                    fin_fb.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
-                    fin_fb.event_seq_len = qcfg.enable_event_gru ? kV72MaxEvents : 0;
-                    fin_fb.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
-                    fin_fb.skip_belief_heads = true;
-                    fin_fb.q_payoff = payoff_vec;
-                    V72ForwardOutput fout_fb{};
-                    v72_model_forward(privq_ema, ws_privq, fin_fb, fout_fb, false, stream);
-                    launch_v72_extract_cur_player(rb.fork_meta_post, rb.fork_cur_p, f2, stream);
-                    launch_v72_extract_boot_rank4_probs(
-                        f2,
-                        fout_fb.rank4_logits,
-                        rb.fork_cur_p,
-                        rb.fork_boot_rk4,
-                        stream
-                    );
-                    launch_v72_fork_finalize_returns(
-                        {rb.fork_root_seat,
-                         rb.fork_done_2f,
-                         rb.fork_acc_r_2f,
-                         rb.fork_steps_2f,
-                         rb.fork_term_rk4_2f,
-                         rb.fork_boot_rk4,
-                         rb.fork_g_a,
-                         rb.fork_g_b,
-                         rb.fork_rk4_a,
-                         rb.fork_rk4_b,
-                         num_forks,
-                         eff_gamma,
-                         cfg.uma_lambda,
-                         cfg.utility_mode},
-                        stream
-                    );
-                    // Read tiny F<=32 calibration vectors to host for counterfactual gap diagnostics
-                    std::vector<std::uint8_t> h_fv(static_cast<Sz>(num_forks), 0U);
-                    std::vector<float> h_ga(static_cast<Sz>(num_forks), 0.0F);
-                    std::vector<float> h_gb(static_cast<Sz>(num_forks), 0.0F);
-                    std::vector<float> h_ca(static_cast<Sz>(num_forks), 0.0F);
-                    std::vector<float> h_cb(static_cast<Sz>(num_forks), 0.0F);
-                    ck(cudaMemcpyAsync(
-                           h_fv.data(),
-                           rb.fork_valid,
-                           static_cast<Sz>(num_forks),
-                           cudaMemcpyDeviceToHost,
-                           stream
-                       ),
-                       "fork d2h v");
-                    ck(cudaMemcpyAsync(
-                           h_ga.data(),
-                           rb.fork_g_a,
-                           static_cast<Sz>(num_forks) * 4U,
-                           cudaMemcpyDeviceToHost,
-                           stream
-                       ),
-                       "fork d2h ga");
-                    ck(cudaMemcpyAsync(
-                           h_gb.data(),
-                           rb.fork_g_b,
-                           static_cast<Sz>(num_forks) * 4U,
-                           cudaMemcpyDeviceToHost,
-                           stream
-                       ),
-                       "fork d2h gb");
-                    ck(cudaMemcpyAsync(
-                           h_ca.data(),
-                           rb.fork_c_a,
-                           static_cast<Sz>(num_forks) * 4U,
-                           cudaMemcpyDeviceToHost,
-                           stream
-                       ),
-                       "fork d2h ca");
-                    ck(cudaMemcpyAsync(
-                           h_cb.data(),
-                           rb.fork_c_b,
-                           static_cast<Sz>(num_forks) * 4U,
-                           cudaMemcpyDeviceToHost,
-                           stream
-                       ),
-                       "fork d2h cb");
-                    ck(cudaStreamSynchronize(stream), "fork d2h sync");
-                    double s_xy = 0.0;
-                    double s_xx = 0.0;
-                    int n_valid = 0;
-                    int n_sign_ok = 0;
-                    for (int fi = 0; fi < num_forks; ++fi) {
-                        if (h_fv[static_cast<Sz>(fi)] == 0U) {
-                            continue;
-                        }
-                        ++n_valid;
-                        const double dg = static_cast<double>(
-                            h_gb[static_cast<Sz>(fi)] - h_ga[static_cast<Sz>(fi)]
-                        );
-                        const double dc = static_cast<double>(
-                            h_cb[static_cast<Sz>(fi)] - h_ca[static_cast<Sz>(fi)]
-                        );
-                        s_xy += dg * dc;
-                        s_xx += dc * dc;
-                        if ((dg >= 0.0 && dc >= 0.0) || (dg < 0.0 && dc < 0.0)) {
-                            ++n_sign_ok;
-                        }
-                    }
-                    if (n_valid > 0) {
-                        summary.fork_pairs_run += static_cast<U64>(n_valid);
-                        const double mean_xx = s_xx / static_cast<double>(n_valid);
-                        const float sign_acc =
-                            static_cast<float>(n_sign_ok) / static_cast<float>(n_valid);
-                        if (!has_fork_stats) {
-                            ema_fork_sign = sign_acc;
-                            has_fork_stats = true;
-                        } else {
-                            ema_fork_sign = 0.85F * ema_fork_sign + 0.15F * sign_acc;
-                        }
-                        // Guard OLS slope against near-zero critic variance (untrained dc ~ 1e-4).
-                        if (mean_xx > 1.0e-5) {
-                            const float slope =
-                                static_cast<float>(std::clamp(s_xy / s_xx, -5.0, 5.0));
-                            if (!has_fork_slope) {
-                                ema_fork_slope = slope;
-                                has_fork_slope = true;
-                            } else {
-                                ema_fork_slope = 0.85F * ema_fork_slope + 0.15F * slope;
-                            }
-                        }
-                        summary.last_fork_gap_slope = ema_fork_slope;
-                        summary.last_fork_sign_acc = ema_fork_sign;
-                    }
-                }
+                fork_batch->copy_indexed_pairs_from_async(
+                    batch,
+                    rb.fork_src_lane + wave_base[static_cast<Sz>(w)],
+                    w_cnt,
+                    wave_base[static_cast<Sz>(w)],
+                    num_forks,
+                    stream
+                );
+                fork_ran_this_gen = true;
                 fork_ms += std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - t_fk0
                 )
@@ -1914,7 +1705,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const Sz bu = static_cast<Sz>(B);
             const Sz ccu = static_cast<Sz>(rb.cap_cands);
 
-            // Sweep 1: Frozen PrivQCritic EMA across all rollout steps (except fork_t already done)
+            // Sweep 1: Frozen PrivQCritic EMA contiguously across ALL T rollout steps
             const float* beh_base = has_league ? rb.beh_logp : rb.old_logp;
             for (int t = 0; t < T;) {
                 const Sz tu = static_cast<Sz>(t);
@@ -1923,13 +1714,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     ++t;
                     continue;
                 }
-                const bool t0_has_q = (fork_ran_this_gen && t == fork_t);
-                if (t0_has_q) {
-                    ++t;
-                    continue;
-                }
                 const bool can_pair = pack2_enabled && (t + 1 < T) && (tc_per_t[tu + 1U] > 0) &&
-                    !(fork_ran_this_gen && (t + 1 == fork_t)) &&
                     (tc0 + tc_per_t[tu + 1U] <= 2 * cap_cands);
                 if (can_pair) {
                     const int tc1 = tc_per_t[tu + 1U];
@@ -2054,6 +1839,318 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     );
                     ++t;
                 }
+            }
+
+            // Batched post-Sweep-1 Counterfactual CRN Rollout across ALL num_forks (uniform +
+            // strategic) sampled from across the entire T-step rollout!
+            if (fork_ran_this_gen) {
+                const auto t_fk0 = std::chrono::steady_clock::now();
+                const int f2 = 2 * num_forks;
+                ++rng_tick;
+                launch_v72_fork_sample_alt(
+                    {rb.actor_seat,
+                     rb.valid_step,
+                     nullptr,
+                     rb.desc_compact,
+                     rb.offsets,
+                     rb.lc,
+                     rb.chosen_idx,
+                     beh_base,
+                     rb.q_priv,
+                     rb.fork_src_lane,
+                     rb.fork_src_t,
+                     rb.fork_valid,
+                     rb.fork_alt_idx,
+                     rb.fork_alt_qprob,
+                     rb.fork_root_seat,
+                     rb.fork_c_a,
+                     rb.fork_c_b,
+                     rb.fork_actions_2f,
+                     rb.fork_done_2f,
+                     rb.fork_acc_r_2f,
+                     rb.fork_steps_2f,
+                     0,
+                     num_forks,
+                     B,
+                     static_cast<U32>(rb.cap_cands),
+                     cfg.seed,
+                     rng_tick,
+                     make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 0)},
+                    stream
+                );
+                float gpow = 1.0F;
+                for (int fh = 0; fh < cfg.fork_horizon; ++fh) {
+                    fork_batch->extract_lane_rollout_meta_async(rb.fork_meta_pre, f2, stream);
+                    if (fh > 0) {
+                        mahcu::PacketV72DenseViews fpv{};
+                        fpv.tok_v71_bf16 = rb.tok71_tmp;
+                        fpv.desc_i8 = rb.desc_dense_tmp;
+                        fpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
+                        fpv.events_u32 = acfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
+                        fpv.event_lens = acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
+                        fork_batch->encode_packet_v72_dense_async(fpv, stream);
+                        ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream), "fork ztc");
+                        v72_rl_compact_desc_kernel<<<
+                            static_cast<unsigned int>((f2 + 3) / 4),
+                            128U,
+                            0U,
+                            stream>>>(
+                            {rb.desc_dense_tmp,
+                             acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr,
+                             rb.fork_desc_c,
+                             rb.fork_offs,
+                             rb.fork_lc,
+                             rb.d_tc_tmp,
+                             f2,
+                             static_cast<U32>(f2) * 64U}
+                        );
+                        ck(cudaMemcpyAsync(
+                               rb.h_tc_pinned,
+                               rb.d_tc_tmp,
+                               2U * sizeof(U32),
+                               cudaMemcpyDeviceToHost,
+                               stream
+                           ),
+                           "fork tc d2h");
+                        ck(cudaStreamSynchronize(stream), "fork tc sync");
+                        const int ftc = static_cast<int>(
+                            std::min<U32>(rb.h_tc_pinned[0], static_cast<U32>(f2) * 64U)
+                        );
+                        const int fev =
+                            std::min<int>(kV72MaxEvents, static_cast<int>(rb.h_tc_pinned[1]));
+                        if (ftc <= 0) {
+                            break;
+                        }
+                        V72ForwardInput fin_f{};
+                        fin_f.batch = f2;
+                        fin_f.total_cands = ftc;
+                        fin_f.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.boot_pub_tmp);
+                        fin_f.desc_i8 = rb.fork_desc_c;
+                        fin_f.offsets = rb.fork_offs;
+                        fin_f.legal_count = rb.fork_lc;
+                        fin_f.events_u32 =
+                            (acfg.enable_event_gru && fev > 0) ? rb.boot_ev_tmp : nullptr;
+                        fin_f.event_lens =
+                            (acfg.enable_event_gru && fev > 0) ? rb.boot_evl_tmp : nullptr;
+                        fin_f.event_seq_len = acfg.enable_event_gru ? fev : 0;
+                        fin_f.event_stride = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                        fin_f.skip_value_head = true;
+                        fin_f.skip_belief_heads = true;
+                        V72ForwardOutput fout_f{};
+                        v72_model_forward(actor_ema, ws_actor, fin_f, fout_f, false, stream);
+                        launch_v72_logsoftmax_sample(
+                            {f2, 0.0F, 0ULL},  // greedy CRN continuation (0 action-sampling noise!)
+                            {fout_f.action_logits,
+                             rb.fork_desc_c,
+                             rb.fork_offs,
+                             rb.fork_lc,
+                             nullptr,
+                             nullptr,
+                             rb.fork_actions_2f,
+                             nullptr},
+                            stream
+                        );
+                    }
+                    fork_batch->step_cohort_async(rb.fork_actions_2f, stream, true);
+                    fork_batch->extract_lane_rollout_meta_async(rb.fork_meta_post, f2, stream);
+                    launch_v72_fork_step_accum(
+                        {rb.fork_meta_pre,
+                         rb.fork_meta_post,
+                         rb.fork_root_seat,
+                         rb.fork_done_2f,
+                         rb.fork_acc_r_2f,
+                         rb.fork_steps_2f,
+                         rb.fork_term_rk4_2f,
+                         num_forks,
+                         gpow,
+                         cfg.uma_lambda,
+                         cfg.utility_mode,
+                         cfg.score_shaping_weight},
+                        stream
+                    );
+                    gpow *= eff_gamma;
+                }
+                {
+                    mahcu::PacketV72DenseViews fpv{};
+                    fpv.tok_v71_bf16 = rb.tok71_tmp;
+                    fpv.desc_i8 = rb.desc_dense_tmp;
+                    fpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
+                    fpv.tok_v72_priv_bf16 = rb.boot_priv_tmp;
+                    fpv.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
+                    fpv.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
+                    fork_batch->encode_packet_v72_dense_async(fpv, stream);
+                    V72ForwardInput fin_fb{};
+                    fin_fb.batch = f2;
+                    fin_fb.total_cands = 0;
+                    fin_fb.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.boot_priv_tmp);
+                    fin_fb.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
+                    fin_fb.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
+                    fin_fb.event_seq_len = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_fb.event_stride = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                    fin_fb.skip_belief_heads = true;
+                    fin_fb.q_payoff = payoff_vec;
+                    V72ForwardOutput fout_fb{};
+                    v72_model_forward(privq_ema, ws_privq, fin_fb, fout_fb, false, stream);
+                    launch_v72_extract_cur_player(rb.fork_meta_post, rb.fork_cur_p, f2, stream);
+                    launch_v72_extract_boot_rank4_probs(
+                        f2,
+                        fout_fb.rank4_logits,
+                        rb.fork_cur_p,
+                        rb.fork_boot_rk4,
+                        stream
+                    );
+                    launch_v72_fork_finalize_returns(
+                        {rb.fork_root_seat,
+                         rb.fork_done_2f,
+                         rb.fork_acc_r_2f,
+                         rb.fork_steps_2f,
+                         rb.fork_term_rk4_2f,
+                         rb.fork_boot_rk4,
+                         rb.fork_g_a,
+                         rb.fork_g_b,
+                         rb.fork_rk4_a,
+                         rb.fork_rk4_b,
+                         num_forks,
+                         eff_gamma,
+                         cfg.uma_lambda,
+                         cfg.utility_mode},
+                        stream
+                    );
+                    std::vector<std::uint8_t> h_fv(static_cast<Sz>(num_forks), 0U);
+                    std::vector<std::uint8_t> h_fu(static_cast<Sz>(num_forks), 0U);
+                    std::vector<float> h_ga(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_gb(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_ca(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_cb(static_cast<Sz>(num_forks), 0.0F);
+                    ck(cudaMemcpyAsync(
+                           h_fv.data(),
+                           rb.fork_valid,
+                           static_cast<Sz>(num_forks),
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h v");
+                    ck(cudaMemcpyAsync(
+                           h_fu.data(),
+                           rb.fork_is_unif,
+                           static_cast<Sz>(num_forks),
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h u");
+                    ck(cudaMemcpyAsync(
+                           h_ga.data(),
+                           rb.fork_g_a,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h ga");
+                    ck(cudaMemcpyAsync(
+                           h_gb.data(),
+                           rb.fork_g_b,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h gb");
+                    ck(cudaMemcpyAsync(
+                           h_ca.data(),
+                           rb.fork_c_a,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h ca");
+                    ck(cudaMemcpyAsync(
+                           h_cb.data(),
+                           rb.fork_c_b,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "fork d2h cb");
+                    ck(cudaStreamSynchronize(stream), "fork d2h sync");
+                    double u_xy = 0.0;
+                    double u_xx = 0.0;
+                    int u_valid = 0;
+                    int u_sign_ok = 0;
+                    int s_valid = 0;
+                    int s_sign_ok = 0;
+                    for (int fi = 0; fi < num_forks; ++fi) {
+                        if (h_fv[static_cast<Sz>(fi)] == 0U) {
+                            continue;
+                        }
+                        const double dg = static_cast<double>(
+                            h_gb[static_cast<Sz>(fi)] - h_ga[static_cast<Sz>(fi)]
+                        );
+                        const double dc = static_cast<double>(
+                            h_cb[static_cast<Sz>(fi)] - h_ca[static_cast<Sz>(fi)]
+                        );
+                        const bool sign_ok = (dg >= 0.0 && dc >= 0.0) || (dg < 0.0 && dc < 0.0);
+                        if (h_fu[static_cast<Sz>(fi)] != 0U) {
+                            ++u_valid;
+                            u_xy += dg * dc;
+                            u_xx += dc * dc;
+                            if (sign_ok) {
+                                ++u_sign_ok;
+                            }
+                        } else {
+                            ++s_valid;
+                            if (sign_ok) {
+                                ++s_sign_ok;
+                            }
+                        }
+                    }
+                    const int n_valid = u_valid + s_valid;
+                    gen_fork_unif_valid = u_valid;
+                    gen_fork_strat_valid = s_valid;
+                    if (n_valid > 0) {
+                        summary.fork_pairs_run += static_cast<U64>(n_valid);
+                        gen_valid_forks_per_mdec = 1.0e6F * static_cast<float>(n_valid) /
+                            static_cast<float>(std::max(1, B * T));
+                        summary.last_valid_forks_per_mdec = gen_valid_forks_per_mdec;
+                    }
+                    // Calibration metrics strictly from the unbiased uniform fork subset!
+                    if (u_valid > 0) {
+                        const double mean_xx = u_xx / static_cast<double>(u_valid);
+                        const float sign_acc =
+                            static_cast<float>(u_sign_ok) / static_cast<float>(u_valid);
+                        if (!has_fork_stats) {
+                            ema_fork_sign = sign_acc;
+                            has_fork_stats = true;
+                        } else {
+                            ema_fork_sign = 0.85F * ema_fork_sign + 0.15F * sign_acc;
+                        }
+                        if (mean_xx > 1.0e-5) {
+                            const float slope =
+                                static_cast<float>(std::clamp(u_xy / u_xx, -5.0, 5.0));
+                            if (!has_fork_slope) {
+                                ema_fork_slope = slope;
+                                has_fork_slope = true;
+                            } else {
+                                ema_fork_slope = 0.85F * ema_fork_slope + 0.15F * slope;
+                            }
+                        }
+                        summary.last_fork_gap_slope = ema_fork_slope;
+                        summary.last_fork_sign_acc = ema_fork_sign;
+                    }
+                    if (s_valid > 0) {
+                        const float s_acc =
+                            static_cast<float>(s_sign_ok) / static_cast<float>(s_valid);
+                        if (!has_strat_fork_stats) {
+                            ema_strat_fork_sign = s_acc;
+                            has_strat_fork_stats = true;
+                        } else {
+                            ema_strat_fork_sign = 0.85F * ema_strat_fork_sign + 0.15F * s_acc;
+                        }
+                        summary.last_strat_fork_sign_acc = ema_strat_fork_sign;
+                    }
+                }
+                fork_ms += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_fk0
+                )
+                               .count();
             }
 
             // Sweep 2 & 3: Frozen actor_ema (and optional actor_bc) contiguously across all T steps
@@ -2321,8 +2418,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         const int win_end_rl = std::min(total_rl_gens, win_start_rl + r_accum_eff - 1);
         const int cur_accum_denom =
             (r_accum_eff == 1) ? 1 : std::max(1, win_end_rl - win_start_rl + 1);
-        const int mb_t = (r_accum_eff > 1) ? T : std::max(1, std::min(T, cfg.minibatch_steps));
-        const int num_mb = (T + mb_t - 1) / mb_t;
+        const int base_mb_t = std::max(1, std::min(T, cfg.minibatch_steps));
+        const int actor_mb_t = (r_accum_eff > 1) ? T : base_mb_t;
+        const int critic_mb_t = base_mb_t;
+        const int num_mb_critic = (T + critic_mb_t - 1) / critic_mb_t;
         float gen_ep0_kl = 0.0F;
         float gen_kl_ema = 0.0F;
         float gen_kl_bc = 0.0F;
@@ -2350,8 +2449,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             }
         }
         for (int ep = 0; !critic_only && ep < cfg.ppo_epochs; ++ep) {
-            for (int t0 = 0; t0 < T; t0 += mb_t) {
-                const int t1 = std::min(T, t0 + mb_t);
+            for (int t0 = 0; t0 < T; t0 += actor_mb_t) {
+                const int t1 = std::min(T, t0 + actor_mb_t);
                 const int n_mb = t1 - t0;
                 const float inv_mb = 1.0F / static_cast<float>(n_mb * cur_accum_denom);
                 if (start_accum) {
@@ -2370,10 +2469,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         continue;
                     }
                     const bool pair2 = pack2_enabled && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
-                        !run_sd_gen &&
-                        !(cfg.fork_apply_dr_contrast && fork_ran_this_gen &&
-                          (t == fork_t || t + 1 == fork_t)) &&
-                        (tc + tc_per_t[tu + 1U] <= 2 * cap_cands);
+                        !run_sd_gen && (tc + tc_per_t[tu + 1U] <= 2 * cap_cands);
 
                     const int b_eff = pair2 ? (2 * B) : B;
                     const int tc_eff = pair2 ? (tc + tc_per_t[tu + 1U]) : tc;
@@ -2498,16 +2594,21 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
 
                     // Optional Theorem F2 Doubly-Robust 1-Alt Sparse Counterfactual Contrast
                     // (Skipped when dr_control_variate is enabled so factual residual isn't double-corrected.)
-                    if (!pair2 && !cfg.dr_control_variate && cfg.fork_apply_dr_contrast &&
-                        fork_ran_this_gen && t == fork_t && alpha_q > 0.0F) {
+                    const bool actor_step_fork = fork_ran_this_gen &&
+                        (step_has_fork[tu] || (pair2 && step_has_fork[tu + 1U]));
+                    if (!cfg.dr_control_variate && cfg.fork_apply_dr_contrast && actor_step_fork &&
+                        alpha_q > 0.0F) {
                         const float rho_fork =
                             static_cast<float>(num_forks) / static_cast<float>(std::max(1, B * T));
                         launch_v72_sparse_contrast_bwd(
                             {num_forks,
-                             fork_src_off,
+                             0,
                              1.0F / std::max(rho_fork, 1.0e-4F),
                              alpha_q * dec_scale,
-                             10.0F},
+                             10.0F,
+                             t,
+                             pair2 ? (t + 1) : -1,
+                             B},
                             {fin_a.offsets,
                              fin_a.legal_count,
                              fout_a.action_logits,
@@ -2518,7 +2619,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                              rb.fork_g_b,
                              rb.fork_c_a,
                              rb.fork_c_b,
-                             rb.d_logits_ext},
+                             rb.d_logits_ext,
+                             rb.fork_src_lane,
+                             rb.fork_src_t},
                             stream
                         );
                     }
@@ -2702,8 +2805,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         const auto t_cr0 = std::chrono::steady_clock::now();
         ck(cudaMemsetAsync(rb.critic_loss7, 0, 7U * sizeof(float), stream), "zero crloss7");
         for (int ep = 0; ep < cfg.critic_epochs; ++ep) {
-            for (int t0 = 0; t0 < T; t0 += mb_t) {
-                const int t1 = std::min(T, t0 + mb_t);
+            for (int t0 = 0; t0 < T; t0 += critic_mb_t) {
+                const int t1 = std::min(T, t0 + critic_mb_t);
                 const float inv_mb = 1.0F / static_cast<float>(t1 - t0);
                 privq.zero_grad(stream);
                 for (int t = t0; t < t1;) {
@@ -2716,7 +2819,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         continue;
                     }
                     const bool pair2 = pack2_enabled && (t + 1 < t1) && (tc_per_t[tu + 1U] > 0) &&
-                        !(fork_ran_this_gen && (t == fork_t || t + 1 == fork_t)) &&
                         (tc + tc_per_t[tu + 1U] <= 2 * cap_cands);
                     const int b_eff = pair2 ? (2 * B) : B;
                     const int tc_eff = pair2 ? (tc + tc_per_t[tu + 1U]) : tc;
@@ -2822,7 +2924,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         stream
                     );
 
-                    const bool use_fork_pair = (!pair2 && fork_ran_this_gen && t == fork_t);
+                    const bool use_fork_pair = fork_ran_this_gen &&
+                        (step_has_fork[tu] || (pair2 && step_has_fork[tu + 1U]));
                     if (use_fork_pair) {
                         ck(cudaMemsetAsync(
                                rb.q_pair_grad_mb,
@@ -2846,8 +2949,13 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                              cfg.dist_q_rank4 ? rb.q_rk4_tgt_mb : nullptr,
                              cfg.dist_q_rank4 ? rb.q_rk4_mask_mb : nullptr,
                              rb.q_pair_grad_mb,
-                             fork_src_off,
+                             rb.fork_src_lane,
+                             rb.fork_src_t,
+                             0,
                              num_forks,
+                             t,
+                             pair2 ? (t + 1) : -1,
+                             B,
                              cfg.fork_pair_weight},
                             stream
                         );
@@ -3181,12 +3289,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const float tsumo_per_kyoku = static_cast<float>(rb.h_sd_pinned[10]) /
                 std::max(1.0F, static_cast<float>(kyokus_gen));
 
-            const float cr_div = static_cast<float>(std::max(1, cfg.critic_epochs * num_mb));
+            const float cr_div = static_cast<float>(std::max(1, cfg.critic_epochs * num_mb_critic));
             const float q_mse = rb.h_metrics_pinned[8 + 1] / cr_div;
             const float q_rk4_ce =
                 rb.h_metrics_pinned[8 + 2] / (cr_div * std::max(cfg.rank4_weight, 1.0F));
             const float q_hlg =
                 rb.h_metrics_pinned[8 + 3] / (cr_div * std::max(cfg.hlgauss_weight, 1.0e-4F));
+            summary.actor_opt_steps = static_cast<U64>(actor_opt_step);
+            summary.critic_opt_steps = static_cast<U64>(privq_opt_step);
             summary.last_kl_ema = gen_kl_ema;
             summary.last_kl_bc = gen_kl_bc;
             summary.last_entropy = gen_ent;
@@ -3252,6 +3362,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      << ",\"fork_pairs\":" << summary.fork_pairs_run
                      << ",\"fork_gap_slope\":" << ema_fork_slope
                      << ",\"fork_sign_acc\":" << ema_fork_sign
+                     << ",\"strat_fork_sign_acc\":" << ema_strat_fork_sign
+                     << ",\"fork_unif_valid\":" << gen_fork_unif_valid
+                     << ",\"fork_strat_valid\":" << gen_fork_strat_valid
+                     << ",\"valid_forks_per_mdec\":" << gen_valid_forks_per_mdec
+                     << ",\"actor_opt_steps\":" << actor_opt_step
+                     << ",\"critic_opt_steps\":" << privq_opt_step
                      << ",\"search_distill_gen_states\":" << sd_gen_states
                      << ",\"search_distill_total_states\":" << summary.search_distill_states
                      << ",\"hanchans_done\":" << hanchans_gen << ",\"kyokus_done\":" << kyokus_gen
@@ -3283,6 +3399,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         }
     }
 
+    summary.actor_opt_steps = static_cast<U64>(actor_opt_step);
+    summary.critic_opt_steps = static_cast<U64>(privq_opt_step);
     ck(cudaStreamSynchronize(stream), "sync rl end");
     actor.save_safetensors(cfg.out_dir + "/actor.latest.safetensors", false);
     actor.save_safetensors(cfg.out_dir + "/actor.ema.safetensors", true);

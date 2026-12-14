@@ -255,6 +255,16 @@ public:
         int m_actions,
         void* cuda_stream = nullptr
     );
+    // Copy `count` arbitrary source lanes (`d_src_lanes[0..count-1]`) into paired destination
+    // slots `dst_offset + i` (branch A) and `dst_offset + dst_stride + i` (branch B).
+    void copy_indexed_pairs_from_async(
+        const CudaBatch& src,
+        const int* d_src_lanes,
+        int count,
+        int dst_offset,
+        int dst_stride,
+        void* cuda_stream = nullptr
+    );
     void inject_belief_worlds_async(
         const BeliefWorldInjectViews& views,
         void* cuda_stream = nullptr

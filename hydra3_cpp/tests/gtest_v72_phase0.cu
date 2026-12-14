@@ -790,6 +790,82 @@ TEST(V72Phase0, DrControlVariateExactZeroBiasAndGradcheck) {
         max_bias = std::max(max_bias, std::fabs(eg - exact));
     }
     EXPECT_GT(max_bias, 0.10);
+
+    // Off-policy clipped adversarial opposite-sign test:
+    // Shift current logits strongly away from old_lp so ratios span [0.4, 2.3], triggering
+    // lower clip, upper clip, AND dual-clip while q_bad has opposite sign from adv_td!
+    // Exact coupled-clipping DR control variate MUST satisfy:
+    //   E_{A ~ pi_old}[grad(L_DAPO + L_CV)] == E_{A ~ pi_old}[grad(L_DAPO)] for ALL alpha_c!
+    const std::vector<float> logits_off = {1.75F, -1.25F, 0.70F, 0.45F, -0.05F};
+    std::vector<float> h_logits_off(kA * kA);
+    for (std::size_t r = 0U; r < kA; ++r) {
+        for (std::size_t a = 0U; a < kA; ++a) {
+            h_logits_off[r * kA + a] = logits_off[a];
+        }
+    }
+    d_logits.copy_from(h_logits_off);
+    AllActionsQPrivConfig
+        cfg_dapo0{static_cast<int>(kA), 0.0F, 10.0F, 0.04F, 0.06F, 1.5F, 1.0F, true};
+    launch_v72_all_actions_qpriv_loss(cfg_dapo0, v, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto g_base = d_dlogits.copy_to();
+    std::array<double, kA> e_base{};
+    for (std::size_t k = 0U; k < kA; ++k) {
+        for (std::size_t r = 0U; r < kA; ++r) {
+            e_base[k] += pi[r] * static_cast<double>(g_base[r * kA + k]);
+        }
+    }
+    for (const float alpha_c : {0.35F, 0.70F, 1.0F}) {
+        AllActionsQPrivConfig
+            cfg_off{static_cast<int>(kA), alpha_c, 10.0F, 0.04F, 0.06F, 1.5F, 1.0F, true};
+        launch_v72_all_actions_qpriv_loss(cfg_off, v, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto g_off = d_dlogits.copy_to();
+        for (std::size_t k = 0U; k < kA; ++k) {
+            double eg = 0.0;
+            for (std::size_t r = 0U; r < kA; ++r) {
+                eg += pi[r] * static_cast<double>(g_off[r * kA + k]);
+            }
+            EXPECT_NEAR(eg, e_base[k], 1.0e-5)
+                << "off-policy clipped DR bias at alpha_c=" << alpha_c << " k=" << k;
+        }
+    }
+    // Verify analytical VJP of coupled-clipping DR matches central finite differences off-policy!
+    {
+        AllActionsQPrivConfig
+            cfg_fd{static_cast<int>(kA), 0.50F, 10.0F, 0.04F, 0.06F, 1.5F, 1.0F, true};
+        d_logits.copy_from(h_logits_off);
+        launch_v72_all_actions_qpriv_loss(cfg_fd, v, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto an_off = d_dlogits.copy_to();
+        auto eval_dr = [&]() -> double {
+            d_loss.zero();
+            launch_v72_all_actions_qpriv_loss(cfg_fd, v, nullptr);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto ls = d_loss.copy_to();
+            return static_cast<double>(cfg_fd.alpha_q) * static_cast<double>(ls[0]) +
+                static_cast<double>(ls[1]);
+        };
+        const float eps = 5.0e-3F;
+        for (std::size_t i = 0U; i < kA * kA; ++i) {
+            const float orig = h_logits_off[i];
+            h_logits_off[i] = orig + eps;
+            d_logits.copy_from(h_logits_off);
+            const double lp = eval_dr();
+            h_logits_off[i] = orig - eps;
+            d_logits.copy_from(h_logits_off);
+            const double lm = eval_dr();
+            h_logits_off[i] = orig;
+            d_logits.copy_from(h_logits_off);
+            const double fd = (lp - lm) / (2.0 * static_cast<double>(eps));
+            const double denom = std::max(
+                1.0e-3,
+                std::max(std::fabs(fd), std::fabs(static_cast<double>(an_off[i])))
+            );
+            EXPECT_LT(std::fabs(fd - static_cast<double>(an_off[i])) / denom, 2.0e-2)
+                << "off-policy DR FD mismatch i=" << i << " fd=" << fd << " an=" << an_off[i];
+        }
+    }
 }
 
 TEST(V72Phase0, FrontierChiGeometryDisambiguation) {

@@ -175,11 +175,14 @@ struct RlSparseContrastConfig {
     float inv_fork_prob = 1.0F;
     float grad_scale = 1.0F;
     float clip_residual = 10.0F;  // <= 0 disables clipping (exact unbiased mode)
+    int cur_t0 = -1;  // >= 0 => filter fork_src_t == cur_t0 (or cur_t1 when pair2 active)
+    int cur_t1 = -1;
+    int games = 0;
 };
 
 struct RlSparseContrastViews {
-    const std::uint32_t* offsets = nullptr;  // [B]
-    const std::uint8_t* legal_count = nullptr;  // [B]
+    const std::uint32_t* offsets = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* legal_count = nullptr;  // [B] (or [2B] when pair2)
     const float* logits = nullptr;  // [TC]
     const std::uint8_t* fork_valid = nullptr;  // [F]
     const std::uint8_t* fork_alt_idx = nullptr;  // [F]
@@ -189,6 +192,8 @@ struct RlSparseContrastViews {
     const float* fork_c_a = nullptr;  // [F] critic predicted factual Q
     const float* fork_c_b = nullptr;  // [F] critic predicted alt Q
     float* d_logits_io = nullptr;  // [TC] additive output
+    const int* fork_src_lane = nullptr;  // optional [F] randomized source lane in [0..B-1]
+    const int* fork_src_t = nullptr;  // optional [F] source rollout timestep
 };
 
 // Stage-2B Strictly Public-Information Criticality Selector (Policy Entropy from old_logp)
@@ -297,14 +302,36 @@ void launch_v72_sparse_contrast_bwd(
 );
 
 // Shared Counterfactual 1-Alternative Fork Kernels (1-GPU & Multi-GPU DDP Parity, STACK: 0)
-struct RlForkSampleAltArgs {
+struct RlForkSelectWaveArgs {
     const mahcu::LaneRolloutMeta* meta_pre = nullptr;  // [B]
-    const std::int8_t* desc_compact = nullptr;  // [TC, 16]
-    const std::uint32_t* offsets = nullptr;  // [B]
     const std::uint8_t* lc = nullptr;  // [B]
-    const std::uint8_t* chosen_idx = nullptr;  // [B]
-    const float* old_logp = nullptr;  // [TC]
-    const float* q_priv = nullptr;  // [TC]
+    const std::uint8_t* cat_win = nullptr;  // [B]
+    float* scratch_keys_b = nullptr;  // [B] scratch priority keys
+    int* fork_src_lane = nullptr;  // [F] selected lane indices in [0..B-1] (or -1)
+    int* fork_src_t = nullptr;  // [F] recorded timestep cur_t
+    std::uint8_t* fork_is_unif = nullptr;  // [F] 1 = uniform calibration, 0 = strategic
+    int games = 0;
+    int cur_t = 0;
+    int slot_base = 0;
+    int n_unif = 0;
+    int n_strat = 0;
+    std::uint64_t rng_seed = 0ULL;
+    std::uint64_t rng_step = 0ULL;
+    std::uint32_t rng_stream_id = 0U;
+};
+
+struct RlForkSampleAltArgs {
+    const std::uint8_t* actor_seat_tb = nullptr;  // [T, B] acting seat (or [B] if fork_src_t==null)
+    const std::uint8_t* valid_tb = nullptr;  // [T, B] 1 if mp.done==0 (nullable if meta_pre used)
+    const mahcu::LaneRolloutMeta* meta_pre = nullptr;  // optional [B] legacy single-step fallback
+    const std::int8_t* desc_compact = nullptr;  // [T, cap_cands, 16]
+    const std::uint32_t* offsets = nullptr;  // [T, B]
+    const std::uint8_t* lc = nullptr;  // [T, B]
+    const std::uint8_t* chosen_idx = nullptr;  // [T, B]
+    const float* old_logp = nullptr;  // [T, cap_cands]
+    const float* q_priv = nullptr;  // [T, cap_cands]
+    const int* fork_src_lane = nullptr;  // optional [F] selected lane in [0..B-1]
+    const int* fork_src_t = nullptr;  // optional [F] selected timestep in [0..T-1]
     std::uint8_t* fork_valid = nullptr;  // [F]
     std::uint8_t* fork_alt_idx = nullptr;  // [F]
     float* fork_alt_qprob = nullptr;  // [F]
@@ -317,6 +344,8 @@ struct RlForkSampleAltArgs {
     std::uint8_t* fork_steps_2f = nullptr;  // [2F]
     int src_offset = 0;
     int num_forks = 0;
+    int games = 0;
+    std::uint32_t cap_cands = 0U;
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
@@ -355,9 +384,9 @@ struct RlForkFinalizeArgs {
 };
 
 struct RlForkScatterCriticArgs {
-    const std::uint32_t* offsets = nullptr;  // [B]
-    const std::uint8_t* lc = nullptr;  // [B]
-    const std::uint8_t* chosen_idx = nullptr;  // [B]
+    const std::uint32_t* offsets = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* lc = nullptr;  // [B] (or [2B] when pair2)
+    const std::uint8_t* chosen_idx = nullptr;  // [B] (or [2B] when pair2)
     const std::uint8_t* fork_valid = nullptr;  // [F]
     const std::uint8_t* fork_alt_idx = nullptr;  // [F]
     const float* fork_g_a = nullptr;  // [F]
@@ -369,11 +398,17 @@ struct RlForkScatterCriticArgs {
     float* q_rk4_tgt_io = nullptr;  // optional [TC, 4]
     float* q_rk4_mask_io = nullptr;  // optional [TC]
     float* q_pair_grad_io = nullptr;  // optional [TC]
+    const int* fork_src_lane = nullptr;  // optional [F] randomized source lane in [0..B-1]
+    const int* fork_src_t = nullptr;  // optional [F] source rollout timestep
     int src_offset = 0;
     int num_forks = 0;
+    int cur_t0 = -1;
+    int cur_t1 = -1;
+    int games = 0;
     float pair_weight = 0.0F;
 };
 
+void launch_v72_fork_select_wave(const RlForkSelectWaveArgs& a, cudaStream_t stream);
 void launch_v72_fork_sample_alt(const RlForkSampleAltArgs& a, cudaStream_t stream);
 void launch_v72_fork_step_accum(const RlForkStepAccumArgs& a, cudaStream_t stream);
 void launch_v72_fork_finalize_returns(const RlForkFinalizeArgs& a, cudaStream_t stream);
@@ -486,6 +521,7 @@ struct V72RlConfig {
     float score_shaping_weight =
         1.0F;  // 0.0 => pure terminal placement + bootstrap (Frontier §3.3)
     float fork_audit_prob = 0.0F;  // randomized 1-alt counterfactual fork rate (e.g. 0.004 = 1/256)
+    int fork_max_count = 256;  // max counterfactual forks per GPU per gen (capped at <= games / 2)
     int fork_horizon = 8;  // paired CRN rollout plies for counterfactual branch
     float fork_pair_weight = 0.25F;  // direct counterfactual pair-contrast loss weight on PrivQ
     bool fork_apply_dr_contrast = false;  // apply Theorem F2 doubly-robust contrast to actor PG
@@ -527,6 +563,10 @@ struct V72RlSummary {
     std::uint64_t fork_pairs_run = 0ULL;
     float last_fork_gap_slope = 0.0F;
     float last_fork_sign_acc = 0.0F;
+    float last_strat_fork_sign_acc = 0.0F;
+    float last_valid_forks_per_mdec = 0.0F;
+    std::uint64_t actor_opt_steps = 0ULL;
+    std::uint64_t critic_opt_steps = 0ULL;
     float last_eff_kl_bc = 0.0F;
     int league_models_loaded = 0;
     bool multi_lambda_active = false;

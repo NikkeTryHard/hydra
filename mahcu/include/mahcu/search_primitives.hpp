@@ -53,7 +53,8 @@ struct LaneRolloutMeta {
     std::uint8_t done = 0U;  // bit0=terminated, bit1=truncated
     std::int8_t live_wall = 0;
     std::uint8_t riichi_mask = 0U;  // bit p = players.riichi[p]
-    std::uint8_t pad0 = 0U;
+    std::uint8_t open_meld_mask =
+        0U;  // bits 0..3 = seat p has >=1 meld; bits 4..7 = seat p has >=2 melds
     std::uint8_t pad1 = 0U;
 };
 

@@ -47,6 +47,15 @@ void launch_tile_worlds_for_actions(
     cudaStream_t stream,
     int src_offset = 0
 );
+void launch_copy_indexed_pairs(
+    const fast::DeviceBatch& src,
+    const fast::DeviceBatch& dst,
+    const int* d_src_lanes,
+    int count,
+    int dst_offset,
+    int dst_stride,
+    cudaStream_t stream
+);
 void launch_extract_v72_b2_wait_danger(
     const fast::DeviceBatch& batch,
     const Tables& tables,
@@ -2632,6 +2641,42 @@ void CudaBatch::tile_worlds_slice_from_async(
         src_offset
     );
     check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
+    dst_impl.fast_valid = true;
+    dst_impl.fast_dirty = true;
+}
+
+void CudaBatch::copy_indexed_pairs_from_async(
+    const CudaBatch& src,
+    const int* d_src_lanes,
+    int count,
+    int dst_offset,
+    int dst_stride,
+    void* cuda_stream
+) {
+    Impl& dst_impl = *impl_;
+    const Impl& src_impl = *src.impl_;
+    if (!dst_impl.fast_eligible() || !src_impl.fast_eligible() || !src_impl.fast_valid) {
+        throw std::runtime_error(
+            "copy_indexed_pairs_from_async requires initialized fast-eligible batches"
+        );
+    }
+    if (d_src_lanes == nullptr || count <= 0 || dst_offset < 0 || dst_stride <= 0 ||
+        dst_offset + count > dst_stride || dst_offset + dst_stride + count > dst_impl.games) {
+        throw std::invalid_argument("copy_indexed_pairs_from_async dimensions out of range");
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
+    dst_impl.ensure_fast(s);
+    cuda_detail::launch_copy_indexed_pairs(
+        src_impl.fast_batch,
+        dst_impl.fast_batch,
+        d_src_lanes,
+        count,
+        dst_offset,
+        dst_stride,
+        s
+    );
+    check(cudaGetLastError(), "copy_indexed_pairs_kernel");
     dst_impl.fast_valid = true;
     dst_impl.fast_dirty = true;
 }

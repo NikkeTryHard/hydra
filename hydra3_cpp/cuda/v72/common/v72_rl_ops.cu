@@ -880,7 +880,21 @@ __global__ void __launch_bounds__(kThreads, 6) v72_sparse_contrast_bwd_kernel(
     if (v.fork_valid != nullptr && v.fork_valid[fi] == 0U) {
         return;
     }
-    const int g = cfg.src_offset + fi;
+    int g = cfg.src_offset + fi;
+    if (v.fork_src_lane != nullptr && v.fork_src_t != nullptr) {
+        const int ft = v.fork_src_t[fi];
+        const int sl = v.fork_src_lane[fi];
+        if (sl < 0) {
+            return;
+        }
+        if (ft == cfg.cur_t0) {
+            g = sl;
+        } else if (cfg.cur_t1 >= 0 && ft == cfg.cur_t1) {
+            g = cfg.games + sl;
+        } else {
+            return;
+        }
+    }
     const U32 off = v.offsets[g];
     const int lc = static_cast<int>(v.legal_count[g]);
     const int alt_k = static_cast<int>(v.fork_alt_idx[fi]);
@@ -1111,37 +1125,192 @@ __device__ __forceinline__ int fork_seat_rank_of(
     return rk;
 }
 
+// Single-CTA without-replacement selector for rollout-wide counterfactual forks (STACK: 0):
+//   - Pass 1 (slots [slot_base .. slot_base + n_unif - 1]): exact Philox SRS over all eligible
+//     lanes (done == 0 && lc >= 2) for unbiased calibration measurements.
+//   - Pass 2 (slots [slot_base + n_unif .. slot_base + n_unif + n_strat - 1]): exact
+//     Efraimidis-Spirakis weighted sampling without replacement prioritizing riichi/dama,
+//     marginal calls, push/fold vs opponent riichi or multi-meld threats, and Oorasu/tight-score
+//     placement-changing spots.
+__global__ void __launch_bounds__(256, 1) v72_fork_select_wave_kernel(RlForkSelectWaveArgs a) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_min_v[8];
+    __shared__ int s_min_g[8];
+
+    auto pick_min = [&](int out_slot, std::uint8_t is_unif) {
+        float bv = 1.0e30F;
+        int bg = -1;
+        for (int g = tid; g < a.games; g += 256) {
+            const float kv = a.scratch_keys_b[g];
+            if (kv < bv || (kv == bv && (bg < 0 || g < bg))) {
+                bv = kv;
+                bg = g;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFU, bv, off);
+            const int og = __shfl_down_sync(0xFFFFFFFFU, bg, off);
+            if (ov < bv || (ov == bv && og >= 0 && (bg < 0 || og < bg))) {
+                bv = ov;
+                bg = og;
+            }
+        }
+        if (lane == 0) {
+            s_min_v[warp] = bv;
+            s_min_g[warp] = bg;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = 1.0e30F;
+            int gg = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (s_min_v[w] < gv ||
+                    (s_min_v[w] == gv && s_min_g[w] >= 0 && (gg < 0 || s_min_g[w] < gg))) {
+                    gv = s_min_v[w];
+                    gg = s_min_g[w];
+                }
+            }
+            const bool ok = (gv < 1.0e29F && gg >= 0);
+            a.fork_src_lane[out_slot] = ok ? gg : -1;
+            a.fork_src_t[out_slot] = a.cur_t;
+            a.fork_is_unif[out_slot] = is_unif;
+            if (ok) {
+                a.scratch_keys_b[gg] = 1.0e30F;
+            }
+        }
+        __syncthreads();
+    };
+
+    for (int g = tid; g < a.games; g += 256) {
+        const bool elig = (a.meta_pre[g].done == 0U && a.lc[g] >= 2U);
+        a.scratch_keys_b[g] = elig
+            ? philox_uniform_open(0U, static_cast<U32>(g), a.rng_step, a.rng_stream_id, a.rng_seed)
+            : 1.0e30F;
+    }
+    __syncthreads();
+    for (int i = 0; i < a.n_unif; ++i) {
+        pick_min(a.slot_base + i, 1U);
+    }
+
+    if (a.n_strat > 0) {
+        for (int g = tid; g < a.games; g += 256) {
+            if (a.scratch_keys_b[g] >= 1.0e29F) {
+                continue;
+            }
+            const mahcu::LaneRolloutMeta& mp = a.meta_pre[g];
+            const int hero = static_cast<int>(mp.current_player) & 3;
+            const std::uint8_t cw = (a.cat_win != nullptr) ? a.cat_win[g] : 0U;
+            const int cat = static_cast<int>(cw & 3U);
+            const bool win_legal = (cw & 0x80U) != 0U;
+            float w = 1.0F;
+            if (!win_legal) {
+                if (cat == 1) {
+                    w += 7.0F;  // Riichi vs dama
+                } else if (cat == 2) {
+                    w += 5.0F;  // Marginal chi/pon/kan call vs pass
+                }
+                const std::uint8_t opp_m =
+                    static_cast<std::uint8_t>(0xFU & ~(1U << static_cast<unsigned>(hero)));
+                const bool opp_riichi = (mp.riichi_mask & opp_m) != 0U;
+                const bool opp_open2 = ((mp.open_meld_mask >> 4U) & opp_m) != 0U;
+                if (opp_riichi || opp_open2) {
+                    w += 5.0F;  // Push vs fold against riichi or multi-meld open threat
+                }
+                if (mp.round >= 6) {
+                    w += 5.0F;  // South-3 / South-4 Oorasu placement-deciding hands
+                } else if (mp.round >= 4) {
+                    const std::int32_t hs = mp.scores[hero];
+                    std::int32_t min_gap = 100000;
+                    for (int p = 0; p < 4; ++p) {
+                        if (p != hero) {
+                            const std::int32_t gap =
+                                (hs >= mp.scores[p]) ? (hs - mp.scores[p]) : (mp.scores[p] - hs);
+                            if (gap < min_gap) {
+                                min_gap = gap;
+                            }
+                        }
+                    }
+                    if (min_gap <= 40) {
+                        w += 3.0F;  // Tight South placement battle (<= 4,000 pts)
+                    }
+                }
+            }
+            const float u = philox_uniform_open(
+                1U,
+                static_cast<U32>(g),
+                a.rng_step,
+                a.rng_stream_id,
+                a.rng_seed
+            );
+            a.scratch_keys_b[g] = -logf(fmaxf(u, 1.0e-7F)) / w;
+        }
+        __syncthreads();
+        for (int i = 0; i < a.n_strat; ++i) {
+            pick_min(a.slot_base + a.n_unif + i, 0U);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSampleAltArgs a) {
     const int fi = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (fi >= a.num_forks) {
         return;
     }
-    const int g = a.src_offset + fi;
-    const mahcu::LaneRolloutMeta& mp = a.meta_pre[g];
-    const int lc = static_cast<int>(a.lc[g]);
-    const U32 off = a.offsets[g];
-    const int ch = static_cast<int>(a.chosen_idx[g]);
+    const bool indexed = (a.fork_src_lane != nullptr && a.fork_src_t != nullptr);
+    const int g = indexed ? a.fork_src_lane[fi] : (a.src_offset + fi);
+    const int ft = indexed ? a.fork_src_t[fi] : 0;
     a.fork_done_2f[fi] = 0U;
     a.fork_done_2f[a.num_forks + fi] = 0U;
     a.fork_acc_r_2f[fi] = 0.0F;
     a.fork_acc_r_2f[a.num_forks + fi] = 0.0F;
     a.fork_steps_2f[fi] = 0U;
     a.fork_steps_2f[a.num_forks + fi] = 0U;
-    a.fork_root_seat[fi] = static_cast<std::uint8_t>(mp.current_player & 3);
+    if (g < 0 || (indexed && (g >= a.games || ft < 0))) {
+        a.fork_valid[fi] = 0U;
+        a.fork_alt_idx[fi] = 0U;
+        a.fork_alt_qprob[fi] = 1.0F;
+        a.fork_root_seat[fi] = 0U;
+        a.fork_c_a[fi] = 0.0F;
+        a.fork_c_b[fi] = 0.0F;
+        a.fork_actions_2f[fi] = 0;
+        a.fork_actions_2f[a.num_forks + fi] = 0;
+        a.fork_done_2f[fi] = 1U;
+        a.fork_done_2f[a.num_forks + fi] = 1U;
+        return;
+    }
+    const Sz tb = indexed ? (static_cast<Sz>(ft) * static_cast<Sz>(a.games) + static_cast<Sz>(g))
+                          : static_cast<Sz>(g);
+    const Sz cand_base = indexed ? (static_cast<Sz>(ft) * static_cast<Sz>(a.cap_cands)) : 0U;
+    const bool is_done = (a.valid_tb != nullptr)
+        ? (a.valid_tb[tb] == 0U)
+        : (a.meta_pre != nullptr ? (a.meta_pre[g].done != 0U) : false);
+    const std::uint8_t seat = (a.actor_seat_tb != nullptr)
+        ? static_cast<std::uint8_t>(a.actor_seat_tb[tb] & 3U)
+        : static_cast<std::uint8_t>((a.meta_pre != nullptr ? a.meta_pre[g].current_player : 0) & 3);
+    const int lc = static_cast<int>(a.lc[tb]);
+    const U32 off = a.offsets[tb];
+    const int ch = static_cast<int>(a.chosen_idx[tb]);
+    a.fork_root_seat[fi] = seat;
 
+    const Sz c_off = cand_base + static_cast<Sz>(off);
     const std::int32_t act_a = (lc > 0 && ch >= 0 && ch < lc)
         ? static_cast<std::int32_t>(
-              static_cast<std::uint8_t>(a.desc_compact[(static_cast<Sz>(off) + ch) * 16U])
+              static_cast<std::uint8_t>(a.desc_compact[(c_off + static_cast<Sz>(ch)) * 16U])
           )
         : 0;
     a.fork_actions_2f[fi] = act_a;
-    if (mp.done != 0U || lc < 2 || ch < 0 || ch >= lc) {
+    if (is_done || lc < 2 || ch < 0 || ch >= lc) {
         a.fork_valid[fi] = 0U;
-        a.fork_alt_idx[fi] = static_cast<std::uint8_t>(ch);
+        a.fork_alt_idx[fi] = static_cast<std::uint8_t>(ch >= 0 ? ch : 0);
         a.fork_alt_qprob[fi] = 1.0F;
         a.fork_c_a[fi] = 0.0F;
         a.fork_c_b[fi] = 0.0F;
         a.fork_actions_2f[a.num_forks + fi] = act_a;
+        a.fork_done_2f[fi] = 1U;
+        a.fork_done_2f[a.num_forks + fi] = 1U;
         return;
     }
 
@@ -1150,7 +1319,7 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
         if (k == ch) {
             continue;
         }
-        const U32 idx = off + static_cast<U32>(k);
+        const Sz idx = c_off + static_cast<Sz>(k);
         const float sc = a.old_logp[idx] + 2.0F * a.q_priv[idx];
         mx = fmaxf(mx, sc);
     }
@@ -1159,7 +1328,7 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
         if (k == ch) {
             continue;
         }
-        const U32 idx = off + static_cast<U32>(k);
+        const Sz idx = c_off + static_cast<Sz>(k);
         se += expf((a.old_logp[idx] + 2.0F * a.q_priv[idx]) - mx);
     }
     const float inv_se = 1.0F / fmaxf(se, 1.0e-30F);
@@ -1167,6 +1336,8 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
     const float u =
         philox_uniform_open(0U, static_cast<U32>(fi), a.rng_step, a.rng_stream_id, a.rng_seed);
 
+    // 50% policy+critic proposal + 50% uniform exploration so undervalued actions both networks
+    // currently misrank receive substantial counterfactual coverage (exact importance weight qk).
     float cdf = 0.0F;
     int picked = (ch == 0) ? 1 : 0;
     float picked_q = unif;
@@ -1174,9 +1345,9 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
         if (k == ch) {
             continue;
         }
-        const U32 idx = off + static_cast<U32>(k);
+        const Sz idx = c_off + static_cast<Sz>(k);
         const float p_soft = expf((a.old_logp[idx] + 2.0F * a.q_priv[idx]) - mx) * inv_se;
-        const float qk = 0.80F * p_soft + 0.20F * unif;
+        const float qk = 0.50F * p_soft + 0.50F * unif;
         cdf += qk;
         picked = k;
         picked_q = qk;
@@ -1188,10 +1359,10 @@ __global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(RlForkSample
     a.fork_valid[fi] = 1U;
     a.fork_alt_idx[fi] = static_cast<std::uint8_t>(picked);
     a.fork_alt_qprob[fi] = fmaxf(picked_q, 1.0e-6F);
-    a.fork_c_a[fi] = a.q_priv[off + static_cast<U32>(ch)];
-    a.fork_c_b[fi] = a.q_priv[off + static_cast<U32>(picked)];
+    a.fork_c_a[fi] = a.q_priv[c_off + static_cast<Sz>(ch)];
+    a.fork_c_b[fi] = a.q_priv[c_off + static_cast<Sz>(picked)];
     a.fork_actions_2f[a.num_forks + fi] = static_cast<std::int32_t>(
-        static_cast<std::uint8_t>(a.desc_compact[(static_cast<Sz>(off) + picked) * 16U])
+        static_cast<std::uint8_t>(a.desc_compact[(c_off + static_cast<Sz>(picked)) * 16U])
     );
 }
 
@@ -1267,7 +1438,21 @@ __global__ void __launch_bounds__(64, 4) v72_fork_scatter_critic_pair_kernel(
     if (fi >= a.num_forks || a.fork_valid[fi] == 0U) {
         return;
     }
-    const int g = a.src_offset + fi;
+    int g = a.src_offset + fi;
+    if (a.fork_src_lane != nullptr && a.fork_src_t != nullptr) {
+        const int ft = a.fork_src_t[fi];
+        const int sl = a.fork_src_lane[fi];
+        if (sl < 0) {
+            return;
+        }
+        if (ft == a.cur_t0) {
+            g = sl;
+        } else if (a.cur_t1 >= 0 && ft == a.cur_t1) {
+            g = a.games + sl;
+        } else {
+            return;
+        }
+    }
     const int lc = static_cast<int>(a.lc[g]);
     const int ch = static_cast<int>(a.chosen_idx[g]);
     const int alt = static_cast<int>(a.fork_alt_idx[fi]);
@@ -1310,6 +1495,14 @@ __global__ void __launch_bounds__(256, 4) v72_rl_extract_cur_player_kernel(
 }
 
 }  // namespace
+
+void launch_v72_fork_select_wave(const RlForkSelectWaveArgs& a, cudaStream_t stream) {
+    if ((a.n_unif + a.n_strat) <= 0 || a.games <= 0) {
+        return;
+    }
+    v72_fork_select_wave_kernel<<<1U, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_fork_select_wave");
+}
 
 void launch_v72_fork_sample_alt(const RlForkSampleAltArgs& a, cudaStream_t stream) {
     if (a.num_forks <= 0) {

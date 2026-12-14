@@ -69,6 +69,8 @@ void print_ppo_v72_usage() {
         "d(pi)*A_q + s_A*(adv - c*A_q[A]))\n"
         "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 1.0, 0=pure)\n"
         "  --fork-audit-prob <F>     Randomized 1-alt counterfactual fork prob (default: 0.0)\n"
+        "  --fork-max-count <N>      Max counterfactual forks per GPU per gen (default: 256, <= "
+        "games/2)\n"
         "  --fork-horizon <H>        Counterfactual CRN rollout horizon (default: 8)\n"
         "  --fork-pair-weight <F>    Direct pair-contrast loss weight on PrivQ (default: 0.25)\n"
         "  --fork-dr-contrast        Apply Theorem F2 doubly-robust contrast to actor PG\n"
@@ -236,6 +238,8 @@ bool parse_ppo_frontier_opt(
         cfg.score_shaping_weight = std::stof(need());
     } else if (a == "--fork-audit-prob") {
         cfg.fork_audit_prob = std::stof(need());
+    } else if (a == "--fork-max-count") {
+        cfg.fork_max_count = std::stoi(need());
     } else if (a == "--fork-horizon") {
         cfg.fork_horizon = std::stoi(need());
     } else if (a == "--fork-pair-weight") {
