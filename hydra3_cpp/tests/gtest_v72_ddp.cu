@@ -81,10 +81,6 @@ TEST(V72Ddp, RejectsUnsupportedMultiGpuStage2bcLeagueAndV72Teacher) {
     EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
 
     rc.multi_lambda = false;
-    rc.fork_audit_prob = 0.004F;
-    EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
-
-    rc.fork_audit_prob = 0.0F;
     rc.rollout_accum = 2;
     rc.ppo_epochs = 2;
     EXPECT_THROW((void)hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true), std::invalid_argument);
@@ -201,12 +197,17 @@ TEST(V72Ddp, DdpLeagueRolloutAccumCriticReplayAndMuonParity) {
     rc.dr_control_variate = true;
     rc.score_shaping_weight = 0.0F;
     rc.league_ckpts = {"__self__", "__self__", "__self__", "__synthetic__"};
+    rc.fork_audit_prob = 0.05F;
+    rc.fork_horizon = 4;
+    rc.fork_pair_weight = 1.0F;
+    rc.gate_alpha_q_on_calib = true;
     rc.seed = 72805ULL;
 
     std::filesystem::remove_all(rc.out_dir);
     const auto rs = hydra3::v72::run_v72_stage2a_ppo_ddp(rc, true);
     EXPECT_EQ(rs.gens_done, 4);
     EXPECT_EQ(rs.league_models_loaded, 1);
+    EXPECT_GT(rs.fork_pairs_run, 0ULL);
     EXPECT_EQ(rs.nonfinite_steps, 0ULL);
     EXPECT_LT(rs.max_ep0_init_kl, 1.0e-5F);
     EXPECT_TRUE(std::filesystem::exists(rc.out_dir + "/actor.latest.safetensors"));

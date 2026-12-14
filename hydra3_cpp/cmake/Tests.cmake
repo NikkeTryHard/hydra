@@ -312,7 +312,7 @@ target_compile_options(hydra3_gtest_v72_rl PRIVATE
 add_test(NAME hydra3_gtest_v72_rl
     COMMAND hydra3_gtest_v72_rl --gtest_brief=1
 )
-set_tests_properties(hydra3_gtest_v72_rl PROPERTIES LABELS "gpu;unit;v72" RESOURCE_GROUPS "gpu:2" COST 20)
+set_tests_properties(hydra3_gtest_v72_rl PROPERTIES LABELS "gpu;unit;v72" RESOURCE_GROUPS "gpu:3" COST 20)
 
 add_executable(hydra3_gtest_v72_eval
     tests/gtest_v72_eval.cu
@@ -334,7 +334,7 @@ target_compile_options(hydra3_gtest_v72_eval PRIVATE
 add_test(NAME hydra3_gtest_v72_eval
     COMMAND hydra3_gtest_v72_eval --gtest_brief=1
 )
-set_tests_properties(hydra3_gtest_v72_eval PROPERTIES LABELS "gpu;unit;v72" RESOURCE_GROUPS "gpu:2" COST 20)
+set_tests_properties(hydra3_gtest_v72_eval PROPERTIES LABELS "gpu;unit;v72" RESOURCE_GROUPS "gpu:4" COST 20)
 
 add_executable(hydra3_gtest_v72_ddp
     tests/gtest_v72_ddp.cu

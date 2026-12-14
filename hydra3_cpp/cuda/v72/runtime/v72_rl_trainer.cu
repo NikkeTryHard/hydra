@@ -278,291 +278,7 @@ __global__ void __launch_bounds__(256, 4) v72_rl_reward_delta4_kernel(RewardDelt
     }
 }
 
-__device__ __forceinline__ U64 fork_sm64(U64 x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
-}
-
-// Counterfactual 1-Alternative Sampler (STACK: 0, 1 thread per fork in [0..num_forks-1]).
-// Proposal q(b | I, A) mixes 80% softmax(old_logp + 2*q_priv) + 20% uniform floor over b != A,
-// ensuring strictly positive q(b) >= 0.20 / (lc - 1) for Theorem F2 unbiasedness.
-struct ForkSampleAltArgs {
-    const mahcu::LaneRolloutMeta* meta_pre = nullptr;  // [B]
-    const std::int8_t* desc_compact = nullptr;  // [TC, 16]
-    const U32* offsets = nullptr;  // [B]
-    const std::uint8_t* lc = nullptr;  // [B]
-    const std::uint8_t* chosen_idx = nullptr;  // [B]
-    const float* old_logp = nullptr;  // [TC]
-    const float* q_priv = nullptr;  // [TC]
-    std::uint8_t* fork_valid = nullptr;  // [F]
-    std::uint8_t* fork_alt_idx = nullptr;  // [F]
-    float* fork_alt_qprob = nullptr;  // [F]
-    std::uint8_t* fork_root_seat = nullptr;  // [F]
-    float* fork_c_a = nullptr;  // [F]
-    float* fork_c_b = nullptr;  // [F]
-    std::int32_t* fork_actions_2f = nullptr;  // [2F]
-    std::uint8_t* fork_done_2f = nullptr;  // [2F]
-    float* fork_acc_r_2f = nullptr;  // [2F]
-    std::uint8_t* fork_steps_2f = nullptr;  // [2F]
-    int src_offset = 0;
-    int num_forks = 0;
-    U64 rng_seed = 0ULL;
-};
-
-__global__ void __launch_bounds__(64, 4) v72_fork_sample_alt_kernel(ForkSampleAltArgs a) {
-    const int fi = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
-    if (fi >= a.num_forks) {
-        return;
-    }
-    const int g = a.src_offset + fi;
-    const mahcu::LaneRolloutMeta& mp = a.meta_pre[g];
-    const int lc = static_cast<int>(a.lc[g]);
-    const U32 off = a.offsets[g];
-    const int ch = static_cast<int>(a.chosen_idx[g]);
-    a.fork_done_2f[fi] = 0U;
-    a.fork_done_2f[a.num_forks + fi] = 0U;
-    a.fork_acc_r_2f[fi] = 0.0F;
-    a.fork_acc_r_2f[a.num_forks + fi] = 0.0F;
-    a.fork_steps_2f[fi] = 0U;
-    a.fork_steps_2f[a.num_forks + fi] = 0U;
-    a.fork_root_seat[fi] = static_cast<std::uint8_t>(mp.current_player & 3);
-
-    const std::int32_t act_a = (lc > 0 && ch >= 0 && ch < lc)
-        ? static_cast<std::int32_t>(
-              static_cast<std::uint8_t>(a.desc_compact[(static_cast<Sz>(off) + ch) * 16U])
-          )
-        : 0;
-    a.fork_actions_2f[fi] = act_a;
-    if (mp.done != 0U || lc < 2 || ch < 0 || ch >= lc) {
-        a.fork_valid[fi] = 0U;
-        a.fork_alt_idx[fi] = static_cast<std::uint8_t>(ch);
-        a.fork_alt_qprob[fi] = 1.0F;
-        a.fork_c_a[fi] = 0.0F;
-        a.fork_c_b[fi] = 0.0F;
-        a.fork_actions_2f[a.num_forks + fi] = act_a;
-        return;
-    }
-
-    float mx = -1.0e30F;
-    for (int k = 0; k < lc; ++k) {
-        if (k == ch) {
-            continue;
-        }
-        const U32 idx = off + static_cast<U32>(k);
-        const float sc = a.old_logp[idx] + 2.0F * a.q_priv[idx];
-        mx = fmaxf(mx, sc);
-    }
-    float se = 0.0F;
-    for (int k = 0; k < lc; ++k) {
-        if (k == ch) {
-            continue;
-        }
-        const U32 idx = off + static_cast<U32>(k);
-        se += expf((a.old_logp[idx] + 2.0F * a.q_priv[idx]) - mx);
-    }
-    const float inv_se = 1.0F / fmaxf(se, 1.0e-30F);
-    const float unif = 1.0F / static_cast<float>(lc - 1);
-    const U64 h = fork_sm64(a.rng_seed ^ (static_cast<U64>(fi) * 0xD6E8FEB86659FD93ULL));
-    const float u = static_cast<float>(h >> 40U) * (1.0F / 16777216.0F);
-
-    float cdf = 0.0F;
-    int picked = (ch == 0) ? 1 : 0;
-    float picked_q = unif;
-    for (int k = 0; k < lc; ++k) {
-        if (k == ch) {
-            continue;
-        }
-        const U32 idx = off + static_cast<U32>(k);
-        const float p_soft = expf((a.old_logp[idx] + 2.0F * a.q_priv[idx]) - mx) * inv_se;
-        const float qk = 0.80F * p_soft + 0.20F * unif;
-        cdf += qk;
-        picked = k;
-        picked_q = qk;
-        if (u <= cdf) {
-            break;
-        }
-    }
-
-    a.fork_valid[fi] = 1U;
-    a.fork_alt_idx[fi] = static_cast<std::uint8_t>(picked);
-    a.fork_alt_qprob[fi] = fmaxf(picked_q, 1.0e-6F);
-    a.fork_c_a[fi] = a.q_priv[off + static_cast<U32>(ch)];
-    a.fork_c_b[fi] = a.q_priv[off + static_cast<U32>(picked)];
-    a.fork_actions_2f[a.num_forks + fi] = static_cast<std::int32_t>(
-        static_cast<std::uint8_t>(a.desc_compact[(static_cast<Sz>(off) + picked) * 16U])
-    );
-}
-
-// Accumulate paired counterfactual rollout reward & terminal rank4 (STACK: 0).
-struct ForkStepAccumArgs {
-    const mahcu::LaneRolloutMeta* pre = nullptr;  // [2F]
-    const mahcu::LaneRolloutMeta* post = nullptr;  // [2F]
-    const std::uint8_t* root_seat_f = nullptr;  // [F]
-    std::uint8_t* done_2f = nullptr;  // [2F]
-    float* acc_r_2f = nullptr;  // [2F]
-    std::uint8_t* steps_2f = nullptr;  // [2F]
-    float* term_rk4_2f = nullptr;  // [2F, 4]
-    int num_forks = 0;
-    float gamma_pow = 1.0F;
-    float uma_lambda = 8.5F;
-    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
-    float score_shaping_weight = 1.0F;
-};
-
-__global__ void __launch_bounds__(64, 4) v72_fork_step_accum_kernel(ForkStepAccumArgs a) {
-    const int lane = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
-    if (lane >= 2 * a.num_forks || a.done_2f[lane] != 0U) {
-        return;
-    }
-    const int fi = (lane < a.num_forks) ? lane : (lane - a.num_forks);
-    const int seat = static_cast<int>(a.root_seat_f[fi]) & 3;
-    const mahcu::LaneRolloutMeta& mp = a.pre[lane];
-    const mahcu::LaneRolloutMeta& mn = a.post[lane];
-    const V72PayoffVec pv = v72_payoff_vec(a.utility_mode, a.uma_lambda);
-
-    if (mp.done != 0U) {
-        a.done_2f[lane] = 1U;
-        return;
-    }
-    a.steps_2f[lane] = static_cast<std::uint8_t>(a.steps_2f[lane] + 1U);
-    if (mn.done != 0U) {
-        const int rk = seat_rank_of(mn, seat);
-        a.acc_r_2f[lane] += a.gamma_pow * pv.u[rk];
-        float* dst = a.term_rk4_2f + static_cast<Sz>(lane) * 4U;
-        dst[0] = (rk == 0) ? 1.0F : 0.0F;
-        dst[1] = (rk == 1) ? 1.0F : 0.0F;
-        dst[2] = (rk == 2) ? 1.0F : 0.0F;
-        dst[3] = (rk == 3) ? 1.0F : 0.0F;
-        a.done_2f[lane] = 1U;
-    } else if (a.score_shaping_weight != 0.0F) {
-        const float ds_pts =
-            static_cast<float>(mn.scores[seat] - mp.scores[seat]) * kV72ScoreUnitPts;
-        a.acc_r_2f[lane] += a.gamma_pow * ds_pts * (1.0F / 25000.0F) * a.score_shaping_weight;
-    }
-}
-
-// Finalize paired counterfactual returns G_A, G_B and 4-rank targets y_A, y_B (STACK: 0).
-struct ForkFinalizeArgs {
-    const std::uint8_t* root_seat_f = nullptr;  // [F]
-    const std::uint8_t* done_2f = nullptr;  // [2F]
-    const float* acc_r_2f = nullptr;  // [2F]
-    const std::uint8_t* steps_2f = nullptr;  // [2F]
-    const float* term_rk4_2f = nullptr;  // [2F, 4]
-    const float* boot_rk4_abs_2f = nullptr;  // [2F, 4, 4]
-    float* g_a_out = nullptr;  // [F]
-    float* g_b_out = nullptr;  // [F]
-    float* rk4_a_out = nullptr;  // [F, 4]
-    float* rk4_b_out = nullptr;  // [F, 4]
-    int num_forks = 0;
-    float gamma = 0.995F;
-    float uma_lambda = 8.5F;
-    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
-};
-
-__global__ void __launch_bounds__(64, 4) v72_fork_finalize_returns_kernel(ForkFinalizeArgs a) {
-    const int fi = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
-    if (fi >= a.num_forks) {
-        return;
-    }
-    const int seat = static_cast<int>(a.root_seat_f[fi]) & 3;
-    const V72PayoffVec pv = v72_payoff_vec(a.utility_mode, a.uma_lambda);
-
-    auto eval_branch = [&](int lane, float& g_out, float* rk4_out) {
-        if (a.done_2f[lane] != 0U) {
-            g_out = a.acc_r_2f[lane];
-            const float* src = a.term_rk4_2f + static_cast<Sz>(lane) * 4U;
-            rk4_out[0] = src[0];
-            rk4_out[1] = src[1];
-            rk4_out[2] = src[2];
-            rk4_out[3] = src[3];
-        } else {
-            const float* bp =
-                a.boot_rk4_abs_2f + (static_cast<Sz>(lane) * 4U + static_cast<Sz>(seat)) * 4U;
-            const float v_boot =
-                bp[0] * pv.u[0] + bp[1] * pv.u[1] + bp[2] * pv.u[2] + bp[3] * pv.u[3];
-            const float disc = powf(a.gamma, static_cast<float>(a.steps_2f[lane]));
-            g_out = a.acc_r_2f[lane] + disc * v_boot;
-            rk4_out[0] = bp[0];
-            rk4_out[1] = bp[1];
-            rk4_out[2] = bp[2];
-            rk4_out[3] = bp[3];
-        }
-    };
-    eval_branch(fi, a.g_a_out[fi], a.rk4_a_out + static_cast<Sz>(fi) * 4U);
-    eval_branch(a.num_forks + fi, a.g_b_out[fi], a.rk4_b_out + static_cast<Sz>(fi) * 4U);
-}
-
-// Scatter counterfactual pair supervision into PrivQCritic targets & pair-contrast grad (STACK: 0).
-struct ForkScatterCriticArgs {
-    const U32* offsets = nullptr;  // [B]
-    const std::uint8_t* lc = nullptr;  // [B]
-    const std::uint8_t* chosen_idx = nullptr;  // [B]
-    const std::uint8_t* fork_valid = nullptr;  // [F]
-    const std::uint8_t* fork_alt_idx = nullptr;  // [F]
-    const float* fork_g_a = nullptr;  // [F]
-    const float* fork_g_b = nullptr;  // [F]
-    const float* fork_rk4_b = nullptr;  // [F, 4]
-    const float* q_pred = nullptr;  // [TC]
-    float* q_tgt_io = nullptr;  // [TC]
-    float* q_mask_io = nullptr;  // [TC]
-    float* q_rk4_tgt_io = nullptr;  // optional [TC, 4]
-    float* q_rk4_mask_io = nullptr;  // optional [TC]
-    float* q_pair_grad_io = nullptr;  // optional [TC]
-    int src_offset = 0;
-    int num_forks = 0;
-    float pair_weight = 0.0F;
-};
-
-__global__ void __launch_bounds__(64, 4) v72_fork_scatter_critic_pair_kernel(
-    ForkScatterCriticArgs a
-) {
-    const int fi = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
-    if (fi >= a.num_forks || a.fork_valid[fi] == 0U) {
-        return;
-    }
-    const int g = a.src_offset + fi;
-    const int lc = static_cast<int>(a.lc[g]);
-    const int ch = static_cast<int>(a.chosen_idx[g]);
-    const int alt = static_cast<int>(a.fork_alt_idx[fi]);
-    if (lc < 2 || ch < 0 || ch >= lc || alt < 0 || alt >= lc) {
-        return;
-    }
-    const U32 ia = a.offsets[g] + static_cast<U32>(ch);
-    const U32 ib = a.offsets[g] + static_cast<U32>(alt);
-    a.q_tgt_io[ib] = a.fork_g_b[fi];
-    a.q_mask_io[ib] = 1.0F;
-    if (a.q_rk4_tgt_io != nullptr && a.q_rk4_mask_io != nullptr && a.fork_rk4_b != nullptr) {
-        const float* src = a.fork_rk4_b + static_cast<Sz>(fi) * 4U;
-        float* dst = a.q_rk4_tgt_io + static_cast<Sz>(ib) * 4U;
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = src[3];
-        a.q_rk4_mask_io[ib] = 1.0F;
-    }
-    if (a.q_pair_grad_io != nullptr && a.q_pred != nullptr && a.pair_weight > 0.0F) {
-        const float pred_gap = a.q_pred[ib] - a.q_pred[ia];
-        const float true_gap = a.fork_g_b[fi] - a.fork_g_a[fi];
-        const float g_pair =
-            (a.pair_weight / static_cast<float>(a.num_forks)) * (pred_gap - true_gap);
-        a.q_pair_grad_io[ib] += g_pair;
-        a.q_pair_grad_io[ia] -= g_pair;
-    }
-}
-
-__global__ void __launch_bounds__(256, 4) v72_rl_extract_cur_player_kernel(
-    const mahcu::LaneRolloutMeta* meta,
-    std::uint8_t* cur_player_out,
-    int games
-) {
-    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (g >= games) {
-        return;
-    }
-    cur_player_out[g] = static_cast<std::uint8_t>(meta[g].current_player & 3);
-}
+// Fork audit kernels & launch_v72_extract_cur_player live in v72_rl_ops.cu (shared with DDP).
 
 // Stage-2C: Stamps discrete multi-lambda conditioning into Match token (row 38, cols 81..86)
 // matching mahcu/include/mahcu/token_wire_v72.hpp bit-for-bit.
@@ -1763,11 +1479,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 const int f2 = 2 * num_forks;
                 fork_batch->tile_worlds_slice_from_async(batch, fork_src_off, num_forks, 2, stream);
                 ++rng_tick;
-                v72_fork_sample_alt_kernel<<<
-                    static_cast<unsigned int>((num_forks + 63) / 64),
-                    64U,
-                    0U,
-                    stream>>>(
+                launch_v72_fork_sample_alt(
                     {rb.meta_pre,
                      desc_t,
                      off_t,
@@ -1787,7 +1499,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      rb.fork_steps_2f,
                      fork_src_off,
                      num_forks,
-                     rng_tick}
+                     rng_tick},
+                    stream
                 );
                 float gpow = 1.0F;
                 for (int fh = 0; fh < cfg.fork_horizon; ++fh) {
@@ -1864,11 +1577,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     }
                     fork_batch->step_cohort_async(rb.fork_actions_2f, stream, true);
                     fork_batch->extract_lane_rollout_meta_async(rb.fork_meta_post, f2, stream);
-                    v72_fork_step_accum_kernel<<<
-                        static_cast<unsigned int>((f2 + 63) / 64),
-                        64U,
-                        0U,
-                        stream>>>(
+                    launch_v72_fork_step_accum(
                         {rb.fork_meta_pre,
                          rb.fork_meta_post,
                          rb.fork_root_seat,
@@ -1880,7 +1589,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          gpow,
                          cfg.uma_lambda,
                          cfg.utility_mode,
-                         cfg.score_shaping_weight}
+                         cfg.score_shaping_weight},
+                        stream
                     );
                     gpow *= eff_gamma;
                 }
@@ -1906,11 +1616,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     fin_fb.q_payoff = payoff_vec;
                     V72ForwardOutput fout_fb{};
                     v72_model_forward(privq_ema, ws_privq, fin_fb, fout_fb, false, stream);
-                    v72_rl_extract_cur_player_kernel<<<
-                        static_cast<unsigned int>((f2 + 255) / 256),
-                        256U,
-                        0U,
-                        stream>>>(rb.fork_meta_post, rb.fork_cur_p, f2);
+                    launch_v72_extract_cur_player(rb.fork_meta_post, rb.fork_cur_p, f2, stream);
                     launch_v72_extract_boot_rank4_probs(
                         f2,
                         fout_fb.rank4_logits,
@@ -1918,11 +1624,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         rb.fork_boot_rk4,
                         stream
                     );
-                    v72_fork_finalize_returns_kernel<<<
-                        static_cast<unsigned int>((num_forks + 63) / 64),
-                        64U,
-                        0U,
-                        stream>>>(
+                    launch_v72_fork_finalize_returns(
                         {rb.fork_root_seat,
                          rb.fork_done_2f,
                          rb.fork_acc_r_2f,
@@ -1936,7 +1638,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                          num_forks,
                          eff_gamma,
                          cfg.uma_lambda,
-                         cfg.utility_mode}
+                         cfg.utility_mode},
+                        stream
                     );
                     // Read tiny F<=32 calibration vectors to host for counterfactual gap diagnostics
                     std::vector<std::uint8_t> h_fv(static_cast<Sz>(num_forks), 0U);
@@ -2372,11 +2075,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             fin_b.skip_belief_heads = true;
             V72ForwardOutput fout_b{};
             v72_model_forward(privq_ema, ws_privq, fin_b, fout_b, false, stream);
-            v72_rl_extract_cur_player_kernel<<<
-                static_cast<unsigned int>((B + 255) / 256),
-                256U,
-                0U,
-                stream>>>(rb.meta_post, rb.boot_cur_player, B);
+            launch_v72_extract_cur_player(rb.meta_post, rb.boot_cur_player, B, stream);
             launch_v72_extract_boot_rank4_probs(
                 B,
                 fout_b.rank4_logits,
@@ -2984,11 +2683,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                                stream
                            ),
                            "zero q_pair_grad");
-                        v72_fork_scatter_critic_pair_kernel<<<
-                            static_cast<unsigned int>((num_forks + 63) / 64),
-                            64U,
-                            0U,
-                            stream>>>(
+                        launch_v72_fork_scatter_critic_pair(
                             {fin_q.offsets,
                              fin_q.legal_count,
                              rb.chosen_idx + tu * bu,
@@ -3005,7 +2700,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                              rb.q_pair_grad_mb,
                              fork_src_off,
                              num_forks,
-                             cfg.fork_pair_weight}
+                             cfg.fork_pair_weight},
+                            stream
                         );
                     }
 

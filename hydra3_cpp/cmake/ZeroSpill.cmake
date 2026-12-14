@@ -195,6 +195,11 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_rl_compact_desc_kernel
         v72_rl_unpack_b2_kernel
         v72_rl_reward_delta4_kernel
+        v72_fork_sample_alt_kernel
+        v72_fork_step_accum_kernel
+        v72_fork_finalize_returns_kernel
+        v72_fork_scatter_critic_pair_kernel
+        v72_rl_extract_cur_player_kernel
         v72_sm120_pack_pair_offsets_kernel
         v72_sm120_pack_pair_cands_kernel
         v72_sm120_unpack_pair_f32_kernel

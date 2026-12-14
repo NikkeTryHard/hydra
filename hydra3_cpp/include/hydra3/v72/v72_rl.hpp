@@ -10,6 +10,10 @@
 
 #include "hydra3/v72/v72_config.hpp"
 
+namespace mahcu {
+struct LaneRolloutMeta;
+}  // namespace mahcu
+
 namespace hydra3::v72 {
 
 // -----------------------------------------------------------------------------
@@ -286,6 +290,93 @@ void launch_v72_stage2b_revkl_bwd(
 void launch_v72_sparse_contrast_bwd(
     const RlSparseContrastConfig& cfg,
     const RlSparseContrastViews& v,
+    cudaStream_t stream
+);
+
+// Shared Counterfactual 1-Alternative Fork Kernels (1-GPU & Multi-GPU DDP Parity, STACK: 0)
+struct RlForkSampleAltArgs {
+    const mahcu::LaneRolloutMeta* meta_pre = nullptr;  // [B]
+    const std::int8_t* desc_compact = nullptr;  // [TC, 16]
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* lc = nullptr;  // [B]
+    const std::uint8_t* chosen_idx = nullptr;  // [B]
+    const float* old_logp = nullptr;  // [TC]
+    const float* q_priv = nullptr;  // [TC]
+    std::uint8_t* fork_valid = nullptr;  // [F]
+    std::uint8_t* fork_alt_idx = nullptr;  // [F]
+    float* fork_alt_qprob = nullptr;  // [F]
+    std::uint8_t* fork_root_seat = nullptr;  // [F]
+    float* fork_c_a = nullptr;  // [F]
+    float* fork_c_b = nullptr;  // [F]
+    std::int32_t* fork_actions_2f = nullptr;  // [2F]
+    std::uint8_t* fork_done_2f = nullptr;  // [2F]
+    float* fork_acc_r_2f = nullptr;  // [2F]
+    std::uint8_t* fork_steps_2f = nullptr;  // [2F]
+    int src_offset = 0;
+    int num_forks = 0;
+    std::uint64_t rng_seed = 0ULL;
+};
+
+struct RlForkStepAccumArgs {
+    const mahcu::LaneRolloutMeta* pre = nullptr;  // [2F]
+    const mahcu::LaneRolloutMeta* post = nullptr;  // [2F]
+    const std::uint8_t* root_seat_f = nullptr;  // [F]
+    std::uint8_t* done_2f = nullptr;  // [2F]
+    float* acc_r_2f = nullptr;  // [2F]
+    std::uint8_t* steps_2f = nullptr;  // [2F]
+    float* term_rk4_2f = nullptr;  // [2F, 4]
+    int num_forks = 0;
+    float gamma_pow = 1.0F;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    float score_shaping_weight = 1.0F;
+};
+
+struct RlForkFinalizeArgs {
+    const std::uint8_t* root_seat_f = nullptr;  // [F]
+    const std::uint8_t* done_2f = nullptr;  // [2F]
+    const float* acc_r_2f = nullptr;  // [2F]
+    const std::uint8_t* steps_2f = nullptr;  // [2F]
+    const float* term_rk4_2f = nullptr;  // [2F, 4]
+    const float* boot_rk4_abs_2f = nullptr;  // [2F, 4, 4]
+    float* g_a_out = nullptr;  // [F]
+    float* g_b_out = nullptr;  // [F]
+    float* rk4_a_out = nullptr;  // [F, 4]
+    float* rk4_b_out = nullptr;  // [F, 4]
+    int num_forks = 0;
+    float gamma = 1.0F;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+};
+
+struct RlForkScatterCriticArgs {
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* lc = nullptr;  // [B]
+    const std::uint8_t* chosen_idx = nullptr;  // [B]
+    const std::uint8_t* fork_valid = nullptr;  // [F]
+    const std::uint8_t* fork_alt_idx = nullptr;  // [F]
+    const float* fork_g_a = nullptr;  // [F]
+    const float* fork_g_b = nullptr;  // [F]
+    const float* fork_rk4_b = nullptr;  // [F, 4]
+    const float* q_pred = nullptr;  // [TC]
+    float* q_tgt_io = nullptr;  // [TC]
+    float* q_mask_io = nullptr;  // [TC]
+    float* q_rk4_tgt_io = nullptr;  // optional [TC, 4]
+    float* q_rk4_mask_io = nullptr;  // optional [TC]
+    float* q_pair_grad_io = nullptr;  // optional [TC]
+    int src_offset = 0;
+    int num_forks = 0;
+    float pair_weight = 0.0F;
+};
+
+void launch_v72_fork_sample_alt(const RlForkSampleAltArgs& a, cudaStream_t stream);
+void launch_v72_fork_step_accum(const RlForkStepAccumArgs& a, cudaStream_t stream);
+void launch_v72_fork_finalize_returns(const RlForkFinalizeArgs& a, cudaStream_t stream);
+void launch_v72_fork_scatter_critic_pair(const RlForkScatterCriticArgs& a, cudaStream_t stream);
+void launch_v72_extract_cur_player(
+    const mahcu::LaneRolloutMeta* meta,
+    std::uint8_t* cur_player_out,
+    int games,
     cudaStream_t stream
 );
 
