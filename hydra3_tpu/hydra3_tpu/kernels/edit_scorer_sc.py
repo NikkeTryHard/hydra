@@ -248,13 +248,16 @@ def _sc_gather_rows_impl(
         table_in = table_2d.astype(jnp.float32) if out_dtype != jnp.float32 else table_2d
         W_sc = W
         sc_dtype = jnp.float32
+    W_sc_pad = _align_up(W_sc, 128)
+    if W_sc_pad > W_sc:
+        table_in = jnp.pad(table_in, ((0, 0), (0, W_sc_pad - W_sc)), constant_values=sc_dtype(0))
 
     @_pl.kernel(
-        out_type=jax.ShapeDtypeStruct((M_pad, W_sc), sc_dtype),
+        out_type=jax.ShapeDtypeStruct((M_pad, W_sc_pad), sc_dtype),
         mesh=mesh,
         scratch_types=(
             _pltpu.VMEM((_SC_CHUNK_ROWS,), jnp.int32),
-            _pltpu.VMEM((_SC_CHUNK_ROWS, W_sc), sc_dtype),
+            _pltpu.VMEM((_SC_CHUNK_ROWS, W_sc_pad), sc_dtype),
             _pltpu.SemaphoreType.DMA,
         ),
     )
@@ -267,7 +270,7 @@ def _sc_gather_rows_impl(
         def _body(ci, _):
             r0 = base_row + ci * _SC_CHUNK_ROWS
             _pltpu.async_copy(idx_hbm.at[_pl.ds(r0, _SC_CHUNK_ROWS)], idx_vmem, dma_sem).wait()
-            row_vmem[...] = jnp.zeros((_SC_CHUNK_ROWS, W_sc), dtype=sc_dtype)
+            row_vmem[...] = jnp.zeros((_SC_CHUNK_ROWS, W_sc_pad), dtype=sc_dtype)
             _pltpu.async_copy(
                 table_hbm.at[_plsc.Indices(idx_vmem, ignored_value=-1)],
                 row_vmem,
@@ -279,6 +282,8 @@ def _sc_gather_rows_impl(
         lax.fori_loop(0, chunks_per_sc, _body, None)
 
     out_pad = _gather_sc_kernel(table_in, signed_idx)
+    if W_sc_pad > W_sc:
+        out_pad = out_pad[:, :W_sc]
     if pack_bf16_u32:
         out_pad = lax.bitcast_convert_type(out_pad, jnp.bfloat16).reshape(M_pad, W)
     elif out_pad.dtype != out_dtype:
@@ -303,13 +308,15 @@ def _sc_scatter_add_rows_impl(
     M_pad = _align_up(M, stride_unit)
     chunks_per_sc = M_pad // stride_unit
 
+    W_pad = _align_up(W, 128)
     d_val = d_out.astype(jnp.float32) * valid_mask[:, None].astype(jnp.float32)
     signed_idx = jnp.where(valid_mask, idx_1d.astype(jnp.int32), jnp.int32(-1))
-    if M_pad > M:
-        d_val = jnp.pad(d_val, ((0, M_pad - M), (0, 0)), constant_values=jnp.float32(0.0))
-        signed_idx = jnp.pad(signed_idx, (0, M_pad - M), constant_values=jnp.int32(-1))
+    if M_pad > M or W_pad > W:
+        d_val = jnp.pad(d_val, ((0, M_pad - M), (0, W_pad - W)), constant_values=jnp.float32(0.0))
+        if M_pad > M:
+            signed_idx = jnp.pad(signed_idx, (0, M_pad - M), constant_values=jnp.int32(-1))
 
-    d_table_init = jnp.zeros((N, W), dtype=jnp.float32)
+    d_table_init = jnp.zeros((N, W_pad), dtype=jnp.float32)
     mesh = _plsc.VectorSubcoreMesh(
         core_axis_name="sc_core",
         subcore_axis_name="sc_sub",
@@ -322,7 +329,7 @@ def _sc_scatter_add_rows_impl(
         mesh=mesh,
         scratch_types=(
             _pltpu.VMEM((_SC_CHUNK_ROWS,), jnp.int32),
-            _pltpu.VMEM((_SC_CHUNK_ROWS, W), jnp.float32),
+            _pltpu.VMEM((_SC_CHUNK_ROWS, W_pad), jnp.float32),
             _pltpu.SemaphoreType.DMA,
         ),
     )
@@ -349,7 +356,8 @@ def _sc_scatter_add_rows_impl(
     def _run(dtable_ref):
         _scatter_sc_kernel(d_val, signed_idx, dtable_ref)
 
-    return _pl.run_state(_run)(d_table_init)
+    out_dt = _pl.run_state(_run)(d_table_init)
+    return out_dt[:, :W] if W_pad > W else out_dt
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(3, 4))
