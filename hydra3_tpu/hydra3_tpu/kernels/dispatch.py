@@ -45,6 +45,8 @@ class KernelOps:
     edit_scorer_all_k: Callable[..., Any] | None = None
     edit_scorer_chosen: Callable[..., Any] | None = None
     edit_scorer_gather: Callable[..., Any] | None = None
+    stem_pack_3g: Callable[..., Any] | None = None
+    use_tiled_enc_sb: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -71,6 +73,10 @@ class KernelOps:
             out["edit_scorer_chosen"] = self.edit_scorer_chosen
         if self.edit_scorer_gather is not None:
             out["edit_scorer_gather"] = self.edit_scorer_gather
+        if self.stem_pack_3g is not None:
+            out["stem_pack_3g"] = self.stem_pack_3g
+        if self.use_tiled_enc_sb:
+            out["use_tiled_enc_sb"] = True
         return out
 
 
@@ -133,6 +139,23 @@ def make_kernel_ops(
             es_ops = make_edit_scorer_vmem_ops(interpret=interpret)
         train_ops.update(es_ops)
         rollout_ops.update(es_ops)
+        use_tiled_enc_sb = (not interpret) and (
+            os.environ.get("HYDRA3_TPU_NO_TILED_ENC_SB", "0") != "1"
+        )
+        train_ops["use_tiled_enc_sb"] = use_tiled_enc_sb
+        rollout_ops["use_tiled_enc_sb"] = use_tiled_enc_sb
+        if (not interpret) and (os.environ.get("HYDRA3_TPU_NO_STEM_PACK_3G", "0") != "1"):
+            try:
+                from . import stem_pack_3g_vmem as _stem_mod
+            except ImportError:
+                _stem_mod = None
+            if _stem_mod is not None:
+                stem_op = getattr(_stem_mod, "stem_pack_3g_vmem", None)
+                if stem_op is None and hasattr(_stem_mod, "make_stem_pack_3g_vmem_op"):
+                    stem_op = _stem_mod.make_stem_pack_3g_vmem_op(interpret=interpret)
+                if stem_op is not None:
+                    train_ops["stem_pack_3g"] = stem_op
+                    rollout_ops["stem_pack_3g"] = stem_op
     elif backend != "tier15":
         raise ValueError(f"Unknown kernel backend: {backend!r}")
     return train_ops, rollout_ops

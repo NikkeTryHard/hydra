@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -91,6 +92,139 @@ struct AlignedSlab {
     }
 };
 
+inline std::size_t align128_u32(std::size_t n) noexcept {
+    return ((n + 127U) / 128U) * 128U;
+}
+
+struct SliceU32 {
+    std::size_t start = 0;
+    std::size_t end = 0;
+};
+
+struct FlatPartLayout {
+    int b_maj = 0;
+    int b_min = 0;
+    SliceU32 maj_tok_u16;
+    SliceU32 min_tok_u16;
+    SliceU32 maj_ev_u32;
+    SliceU32 min_ev_u32;
+    SliceU32 maj_desc_bk_i8;
+    SliceU32 min_desc_bk_i8;
+    SliceU32 meta_i32;
+    std::size_t total_words = 0;
+};
+
+inline FlatPartLayout compute_flat_part_layout(int b_maj, int b_min) {
+    if (b_maj < 0 || b_min < 0) {
+        throw std::invalid_argument("flat_part_slices: b_maj and b_min must be non-negative");
+    }
+    FlatPartLayout L{};
+    L.b_maj = b_maj;
+    L.b_min = b_min;
+    const std::size_t bm = static_cast<std::size_t>(b_maj);
+    const std::size_t bn = static_cast<std::size_t>(b_min);
+    std::size_t cur = 0;
+    auto take = [&](std::size_t raw_words) -> SliceU32 {
+        const std::size_t s = cur;
+        const std::size_t e = cur + align128_u32(raw_words);
+        cur = e;
+        return SliceU32{s, e};
+    };
+    L.maj_tok_u16 = take(bm * 39U * 64U);
+    L.min_tok_u16 = take(bn * 39U * 64U);
+    L.maj_ev_u32 = take(bm * 72U);
+    L.min_ev_u32 = take(bn * 72U);
+    L.maj_desc_bk_i8 = take(bm * 32U * 4U);
+    L.min_desc_bk_i8 = take(bn * 32U * 4U);
+    L.meta_i32 = take(2U * bm + 2U * bn);
+    L.total_words = cur;
+    return L;
+}
+
+struct FlatRawKLayout {
+    int k_steps = 0;
+    int bc = 0;
+    SliceU32 tok_pub_pad128_u16;
+    SliceU32 priv_extra_u16;
+    SliceU32 events_u32;
+    SliceU32 event_lens;
+    SliceU32 desc_bk;
+    SliceU32 legal_counts;
+    SliceU32 b1_cd1_u8;
+    SliceU32 b2_wait_u32;
+    SliceU32 b2_danger_u32;
+    SliceU32 actor_seat;
+    std::size_t total_words = 0;
+};
+
+inline FlatRawKLayout compute_flat_raw_k_layout(int k_steps, int bc) {
+    if (k_steps <= 0 || bc <= 0) {
+        throw std::invalid_argument("flat_raw_k_slices: K and Bc must be positive");
+    }
+    FlatRawKLayout L{};
+    L.k_steps = k_steps;
+    L.bc = bc;
+    const std::size_t M = static_cast<std::size_t>(k_steps) * static_cast<std::size_t>(bc);
+    std::size_t cur = 0;
+    auto take = [&](std::size_t raw_words) -> SliceU32 {
+        const std::size_t s = cur;
+        const std::size_t e = cur + align128_u32(raw_words);
+        cur = e;
+        return SliceU32{s, e};
+    };
+    L.tok_pub_pad128_u16 = take(M * 39U * 64U);
+    L.priv_extra_u16 = take(M * 39U * 4U);
+    L.events_u32 = take(M * 72U);
+    L.event_lens = take(M);
+    L.desc_bk = take(M * 32U * 4U);
+    L.legal_counts = take(M);
+    L.b1_cd1_u8 = take(M * 37U);
+    L.b2_wait_u32 = take(M * 6U);
+    L.b2_danger_u32 = take(M * 6U);
+    L.actor_seat = take(M);
+    L.total_words = cur;
+    return L;
+}
+
+struct FlatPartBuffer {
+    FlatPartLayout layout{};
+    AlignedSlab<u32> flat_u32;
+    AlignedSlab<i32> maj_gids;
+    AlignedSlab<i32> min_gids;
+    int dirty_maj = 0;
+    int dirty_min = 0;
+    int last_n_maj = 0;
+    int last_n_min = 0;
+    int last_n_alive = 0;
+    bool last_overflow = false;
+
+    void init(int b_maj, int b_min) {
+        layout = compute_flat_part_layout(b_maj, b_min);
+        flat_u32.allocate(layout.total_words);
+        maj_gids.allocate(static_cast<std::size_t>(b_maj));
+        min_gids.allocate(static_cast<std::size_t>(b_min));
+        dirty_maj = 0;
+        dirty_min = 0;
+        last_n_maj = 0;
+        last_n_min = 0;
+        last_n_alive = 0;
+        last_overflow = false;
+    }
+};
+
+struct RawKFlatBuffer {
+    FlatRawKLayout layout{};
+    AlignedSlab<u32> flat_u32;
+
+    void ensure(int k_steps, int bc) {
+        if (layout.k_steps == k_steps && layout.bc == bc && flat_u32.ptr != nullptr) {
+            return;
+        }
+        layout = compute_flat_raw_k_layout(k_steps, bc);
+        flat_u32.allocate(layout.total_words);
+    }
+};
+
 struct CohortBuffers {
     int batch = 0;
     int max_tc = 0;
@@ -105,6 +239,7 @@ struct CohortBuffers {
     AlignedSlab<i32> event_lens;      // [B]
     AlignedSlab<i8> desc_compact;     // [max_tc, 16]
     AlignedSlab<i8> desc_bk;          // [B, 32, 16] dense per-game descriptors (zero TPU gather_fusion.9!)
+    AlignedSlab<i32> cand_action_id_bk;  // [B, 32] dense per-game external action IDs (-1 for padded slots)
     AlignedSlab<i32> cand_game_id;    // [max_tc] (padded slots = B sentinel)
     AlignedSlab<u8> cand_action_id;   // [max_tc] (0..124 external action id)
     AlignedSlab<i32> cand_offsets;    // [B]
@@ -133,9 +268,31 @@ struct CohortBuffers {
     AlignedSlab<u8> step_ron;         // [B] 1 if actor chose ron (deal-in by discarder)
     AlignedSlab<u8> step_tsumo;       // [B] 1 if actor chose tsumo
     AlignedSlab<u8> is_terminated;    // [B] 1 if lane is currently terminated (when auto_reset=false)
+    AlignedSlab<u8> dead_cleared;     // [B] 1 once post-termination one-shot step flags are zeroed
+    AlignedSlab<u8> call_opp_u8;      // [B] 1 if current state has legal chi/pon/open-kan (zero Python scan!)
+    AlignedSlab<u8> riichi_opp_u8;    // [B] 1 if current state has legal riichi
+    AlignedSlab<u8> win_opp_u8;       // [B] 1 if current state has legal ron/tsumo
+    // Per-step cohort scalar sums: [call_opp, call_ch, riichi_opp, riichi_ch, win_leg, win_ch, ron, tsumo, kyoku, term]
+    AlignedSlab<u32> step_stats_u32;  // [10]
 
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
     std::vector<i8> scratch_desc;     // [B * 125 * 16]
+
+    // Wave-8.5C reusable flat 1D u32 partition buffers keyed by (b_maj, b_min) (zero realloc on eval tail switch!)
+    std::vector<std::unique_ptr<FlatPartBuffer>> flat_part_cache;
+
+    FlatPartBuffer& get_flat_part_buf(int b_maj, int b_min) {
+        for (auto& entry : flat_part_cache) {
+            if (entry->layout.b_maj == b_maj && entry->layout.b_min == b_min) {
+                return *entry;
+            }
+        }
+        auto buf = std::make_unique<FlatPartBuffer>();
+        buf->init(b_maj, b_min);
+        FlatPartBuffer& ref = *buf;
+        flat_part_cache.push_back(std::move(buf));
+        return ref;
+    }
 
     // Wave-8 lazily allocated host maj/min partition slabs (eliminates TPU gather_fusion.{38..42}!)
     struct PartitionBuffers {
@@ -209,6 +366,8 @@ struct CohortBuffers {
         event_lens.allocate(static_cast<std::size_t>(b));
         desc_compact.allocate(static_cast<std::size_t>(max_tc) * 16U);
         desc_bk.allocate(static_cast<std::size_t>(b) * 32U * 16U);
+        cand_action_id_bk.allocate(static_cast<std::size_t>(b) * 32U);
+        std::fill_n(cand_action_id_bk.ptr, static_cast<std::size_t>(b) * 32U, -1);
         cand_game_id.allocate(static_cast<std::size_t>(max_tc));
         cand_action_id.allocate(static_cast<std::size_t>(max_tc));
         cand_offsets.allocate(static_cast<std::size_t>(b));
@@ -235,6 +394,11 @@ struct CohortBuffers {
         step_ron.allocate(static_cast<std::size_t>(b));
         step_tsumo.allocate(static_cast<std::size_t>(b));
         is_terminated.allocate(static_cast<std::size_t>(b));
+        dead_cleared.allocate(static_cast<std::size_t>(b));
+        call_opp_u8.allocate(static_cast<std::size_t>(b));
+        riichi_opp_u8.allocate(static_cast<std::size_t>(b));
+        win_opp_u8.allocate(static_cast<std::size_t>(b));
+        step_stats_u32.allocate(10U);
 
         scratch_desc.assign(static_cast<std::size_t>(b) * 125U * 16U, 0);
     }
@@ -359,15 +523,18 @@ public:
         }
     }
 
-    void reset_cohort(int cohort, bool encode_priv = true) {
+    void reset_cohort(int cohort, bool encode_priv = true, bool skip_compact = false) {
         check_cohort(cohort);
         auto& st = states_[cohort];
         auto& sd = seeds_[cohort];
         auto& dl = deals_[cohort];
         auto& gg = game_gen_[cohort];
         auto& bf = bufs_[cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
+            int chunk_tc = 0;
             for (int g = lo; g < hi; ++g) {
                 gg[g] += 1ULL;
                 sd[g] = derive_game_seed(base_seed_, rank_, cohort, g, gg[g]);
@@ -377,6 +544,7 @@ public:
                 bf.term_done.ptr[g] = 0U;
                 bf.kyoku_done.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
+                bf.dead_cleared.ptr[g] = 0U;
                 bf.step_call_opp.ptr[g] = 0U;
                 bf.step_call_chosen.ptr[g] = 0U;
                 bf.step_riichi_opp.ptr[g] = 0U;
@@ -391,14 +559,27 @@ public:
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                 }
                 encode_game_into_scratch(cohort, g, encode_priv);
+                chunk_tc += bf.legal_counts.ptr[g];
             }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
         });
-        compact_descriptors(cohort);
+        if (!skip_compact) {
+            compact_descriptors(cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
     }
 
     // Duplicate-deal quad reset for low-variance held-out evaluation (4 games per quad
     // share identical wall seed and crn_round_wall_key across seat rotations 0..3).
-    void reset_eval_quads(int cohort, u64 eval_seed, u64 quad_offset, bool encode_priv = false) {
+    void reset_eval_quads(
+        int cohort,
+        u64 eval_seed,
+        u64 quad_offset,
+        bool encode_priv = false,
+        bool skip_compact = false
+    ) {
         check_cohort(cohort);
         if ((batch_ % 4) != 0) {
             throw std::invalid_argument("reset_eval_quads: batch_per_cohort must be a multiple of 4");
@@ -407,8 +588,11 @@ public:
         auto& sd = seeds_[cohort];
         auto& dl = deals_[cohort];
         auto& bf = bufs_[cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
+            int chunk_tc = 0;
             for (int g = lo; g < hi; ++g) {
                 const u64 qid = quad_offset + static_cast<u64>(g / 4);
                 sd[g] = splitmix64(eval_seed ^ splitmix64(qid + 1ULL));
@@ -418,6 +602,7 @@ public:
                 bf.term_done.ptr[g] = 0U;
                 bf.kyoku_done.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
+                bf.dead_cleared.ptr[g] = 0U;
                 bf.step_call_opp.ptr[g] = 0U;
                 bf.step_call_chosen.ptr[g] = 0U;
                 bf.step_riichi_opp.ptr[g] = 0U;
@@ -432,14 +617,32 @@ public:
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                 }
                 encode_game_into_scratch(cohort, g, encode_priv);
+                chunk_tc += bf.legal_counts.ptr[g];
             }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
         });
-        compact_descriptors(cohort);
+        if (!skip_compact) {
+            compact_descriptors(cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
     }
 
     // Step all games in `cohort` using external action IDs (0..124) in `actions_ext[batch_]`,
     // recording terminal/kyoku outcomes and combat style telemetry BEFORE auto-reset.
-    int step_and_encode(int cohort, const i32* actions_ext, bool encode_priv = true, bool auto_reset = true) {
+    // Wave-8.5C:
+    //   - `skip_compact=true` skips serial `compact_descriptors()` while keeping `desc_bk` +
+    //     `cand_action_id_bk[B, 32]` + `call_opp_u8/riichi_opp_u8/win_opp_u8` 100% populated.
+    //   - Tracks per-lane `dead_cleared` so already-terminated lanes skip encoding AND skip
+    //     redundant 512 B `memset(desc_bk, 0, 512)` on every subsequent eval/fork tail step.
+    int step_and_encode(
+        int cohort,
+        const i32* actions_ext,
+        bool encode_priv = true,
+        bool auto_reset = true,
+        bool skip_compact = false
+    ) {
         check_cohort(cohort);
         auto& st = states_[cohort];
         auto& sd = seeds_[cohort];
@@ -447,11 +650,23 @@ public:
         auto& gg = game_gen_[cohort];
         auto& bf = bufs_[cohort];
 
+        std::atomic<u32> sum_stats[10];
+        for (int i = 0; i < 10; ++i) {
+            sum_stats[i].store(0U, std::memory_order_relaxed);
+        }
+        std::atomic<int> total_tc{0};
+
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
+            u32 loc_stats[10] = {};
+            int chunk_tc = 0;
             for (int g = lo; g < hi; ++g) {
                 State& s = st[g];
                 // Keep already-terminated games frozen cleanly when auto_reset=false (eval/forks)
                 if (s.terminated) {
+                    if (bf.dead_cleared.ptr[g] != 0U) {
+                        // Already cleared on an earlier dead tick: zero writes, zero desc_bk memset!
+                        continue;
+                    }
                     bf.term_done.ptr[g] = 0U;
                     bf.kyoku_done.ptr[g] = 0U;
                     bf.is_terminated.ptr[g] = 1U;
@@ -464,29 +679,17 @@ public:
                     bf.step_ron.ptr[g] = 0U;
                     bf.step_tsumo.ptr[g] = 0U;
                     bf.legal_counts.ptr[g] = 0;
-                    std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
                     for (int p = 0; p < 4; ++p) {
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
+                    bf.dead_cleared.ptr[g] = 1U;
                     continue;
                 }
 
-                // Inspect pre-step legal descriptors in scratch_desc for exact opportunity counts
-                const int pre_lc = bf.legal_counts.ptr[g];
-                const i8* pre_d = bf.scratch_desc.data() + static_cast<std::size_t>(g) * 125U * 16U;
-                bool has_call = false;
-                bool has_riichi = false;
-                bool has_win = false;
-                for (int i = 0; i < pre_lc; ++i) {
-                    const int knd = static_cast<int>(pre_d[i * 16 + 1]);
-                    if (knd >= 4 && knd <= 6) {  // Chi=4, Pon=5, OpenKan=6
-                        has_call = true;
-                    } else if (knd == 3) {       // RiichiDiscard=3
-                        has_riichi = true;
-                    } else if (knd == 9 || knd == 10) {  // Ron=9, Tsumo=10
-                        has_win = true;
-                    }
-                }
+                // Pre-step opportunity flags were computed in L1 cache during encode_game_into_scratch!
+                const u8 has_call = bf.call_opp_u8.ptr[g];
+                const u8 has_riichi = bf.riichi_opp_u8.ptr[g];
+                const u8 has_win = bf.win_opp_u8.ptr[g];
 
                 const int pre_actor = static_cast<int>(s.current_player);
                 const int pre_round = static_cast<int>(s.round.round);
@@ -497,15 +700,21 @@ public:
                 }
 
                 const int act = actions_ext[g];
-                bf.step_call_opp.ptr[g] = has_call ? 1U : 0U;
-                bf.step_call_chosen.ptr[g] =
+                const u8 c_ch =
                     (is_chi_action(act) || act == kActionPon || act == kActionPonRed || act == kActionOpenKan) ? 1U : 0U;
-                bf.step_riichi_opp.ptr[g] = has_riichi ? 1U : 0U;
-                bf.step_riichi_ch.ptr[g] = (is_fused_riichi_action(act) || act == kActionRiichi) ? 1U : 0U;
-                bf.step_win_legal.ptr[g] = has_win ? 1U : 0U;
-                bf.step_win_chosen.ptr[g] = (act == kActionRon || act == kActionTsumo) ? 1U : 0U;
-                bf.step_ron.ptr[g] = (act == kActionRon) ? 1U : 0U;
-                bf.step_tsumo.ptr[g] = (act == kActionTsumo) ? 1U : 0U;
+                const u8 r_ch = (is_fused_riichi_action(act) || act == kActionRiichi) ? 1U : 0U;
+                const u8 w_ch = (act == kActionRon || act == kActionTsumo) ? 1U : 0U;
+                const u8 ron_ch = (act == kActionRon) ? 1U : 0U;
+                const u8 tsu_ch = (act == kActionTsumo) ? 1U : 0U;
+
+                bf.step_call_opp.ptr[g] = has_call;
+                bf.step_call_chosen.ptr[g] = c_ch;
+                bf.step_riichi_opp.ptr[g] = has_riichi;
+                bf.step_riichi_ch.ptr[g] = r_ch;
+                bf.step_win_legal.ptr[g] = has_win;
+                bf.step_win_chosen.ptr[g] = w_ch;
+                bf.step_ron.ptr[g] = ron_ch;
+                bf.step_tsumo.ptr[g] = tsu_ch;
 
                 step_with_seed(tables_, s, act, sd[g], dl[g], ecfg_);
 
@@ -516,6 +725,17 @@ public:
                 bf.prev_actor_seat.ptr[g] = pre_actor;
                 bf.term_done.ptr[g] = td ? 1U : 0U;
                 bf.kyoku_done.ptr[g] = kd ? 1U : 0U;
+
+                loc_stats[0] += has_call;
+                loc_stats[1] += c_ch;
+                loc_stats[2] += has_riichi;
+                loc_stats[3] += r_ch;
+                loc_stats[4] += has_win;
+                loc_stats[5] += w_ch;
+                loc_stats[6] += ron_ch;
+                loc_stats[7] += tsu_ch;
+                loc_stats[8] += kd ? 1U : 0U;
+                loc_stats[9] += td ? 1U : 0U;
 
                 for (int p = 0; p < 4; ++p) {
                     bf.ds4_pts.ptr[g * 4 + p] = static_cast<float>(s.round.score[p] - pre_scores[p]) * 0.01F;
@@ -533,11 +753,14 @@ public:
                         dl[g] = 0U;
                         reset_with_seed(tables_, s, sd[g], dl[g], ecfg_);
                         bf.is_terminated.ptr[g] = 0U;
+                        bf.dead_cleared.ptr[g] = 0U;
                     } else {
                         bf.is_terminated.ptr[g] = 1U;
+                        bf.dead_cleared.ptr[g] = 0U;
                     }
                 } else {
                     bf.is_terminated.ptr[g] = 0U;
+                    bf.dead_cleared.ptr[g] = 0U;
                     for (int p = 0; p < 4; ++p) {
                         bf.term_rank4.ptr[g * 4 + p] = 0;
                     }
@@ -545,17 +768,39 @@ public:
 
                 if (!s.terminated) {
                     encode_game_into_scratch(cohort, g, encode_priv);
+                    chunk_tc += bf.legal_counts.ptr[g];
                 } else {
+                    // Zero dense descriptors + action IDs ONCE at termination transition
                     bf.legal_counts.ptr[g] = 0;
+                    bf.call_opp_u8.ptr[g] = 0U;
+                    bf.riichi_opp_u8.ptr[g] = 0U;
+                    bf.win_opp_u8.ptr[g] = 0U;
                     std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
+                    std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
                     for (int p = 0; p < 4; ++p) {
                         bf.scores4.ptr[g * 4 + p] = s.round.score[p];
                     }
                 }
             }
+            for (int i = 0; i < 10; ++i) {
+                if (loc_stats[i] != 0U) {
+                    sum_stats[i].fetch_add(loc_stats[i], std::memory_order_relaxed);
+                }
+            }
+            if (chunk_tc != 0) {
+                total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
+            }
         });
 
-        compact_descriptors(cohort);
+        for (int i = 0; i < 10; ++i) {
+            bf.step_stats_u32.ptr[i] = sum_stats[i].load(std::memory_order_relaxed);
+        }
+        if (!skip_compact) {
+            compact_descriptors(cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
         return bf.actual_tc;
     }
 
@@ -567,6 +812,9 @@ public:
         auto& bf = bufs_[cohort];
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
             for (int g = lo; g < hi; ++g) {
+                if (st[g].terminated) {
+                    continue;
+                }
                 encode_priv_extra_v72(
                     tables_,
                     st[g],
@@ -583,7 +831,14 @@ public:
     // Commit-E P0.1 Cross-Kyoku CRN Fork Clone:
     // Copies `num_pairs` source games from `src_cohort` into `dst_cohort` as paired lanes
     // `(2*p, 2*p+1)` sharing the EXACT SAME fresh continuation seed so future kyoku walls match!
-    void clone_crn_pairs(int src_cohort, int dst_cohort, const i32* src_indices, int num_pairs, u64 pair_seed_base) {
+    void clone_crn_pairs(
+        int src_cohort,
+        int dst_cohort,
+        const i32* src_indices,
+        int num_pairs,
+        u64 pair_seed_base,
+        bool skip_compact = false
+    ) {
         check_cohort(src_cohort);
         check_cohort(dst_cohort);
         if (num_pairs * 2 > batch_) {
@@ -594,8 +849,12 @@ public:
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
         auto& ddl = deals_[dst_cohort];
+        auto& bf = bufs_[dst_cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
+            int chunk_tc = 0;
             for (int p = lo; p < hi; ++p) {
                 const int sg = src_indices[p];
                 const u64 pseed = splitmix64(pair_seed_base ^ static_cast<u64>(p));
@@ -607,19 +866,47 @@ public:
                 dsd[d1] = pseed;
                 ddl[d0] = sdl[sg];
                 ddl[d1] = sdl[sg];
+                bf.is_terminated.ptr[d0] = dst[d0].terminated ? 1U : 0U;
+                bf.is_terminated.ptr[d1] = dst[d1].terminated ? 1U : 0U;
+                bf.dead_cleared.ptr[d0] = dst[d0].terminated ? 1U : 0U;
+                bf.dead_cleared.ptr[d1] = dst[d1].terminated ? 1U : 0U;
                 encode_game_into_scratch(dst_cohort, d0, false);
                 encode_game_into_scratch(dst_cohort, d1, false);
+                chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
             }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
         });
         // Zero unused lanes if 2*num_pairs < batch_
-        auto& bf = bufs_[dst_cohort];
         for (int g = 2 * num_pairs; g < batch_; ++g) {
             bf.legal_counts.ptr[g] = 0;
+            bf.call_opp_u8.ptr[g] = 0U;
+            bf.riichi_opp_u8.ptr[g] = 0U;
+            bf.win_opp_u8.ptr[g] = 0U;
+            bf.term_done.ptr[g] = 0U;
+            bf.kyoku_done.ptr[g] = 0U;
+            bf.step_call_opp.ptr[g] = 0U;
+            bf.step_call_chosen.ptr[g] = 0U;
+            bf.step_riichi_opp.ptr[g] = 0U;
+            bf.step_riichi_ch.ptr[g] = 0U;
+            bf.step_win_legal.ptr[g] = 0U;
+            bf.step_win_chosen.ptr[g] = 0U;
+            bf.step_ron.ptr[g] = 0U;
+            bf.step_tsumo.ptr[g] = 0U;
+            for (int p = 0; p < 4; ++p) {
+                bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+            }
             std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
+            std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
             bf.is_terminated.ptr[g] = 1U;
+            bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
         }
-        compact_descriptors(dst_cohort);
+        if (!skip_compact) {
+            compact_descriptors(dst_cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
     }
 
     // Rollout-wide multi-wave fork snapshot staging (Commit B + E):
@@ -647,7 +934,8 @@ public:
         int num_pairs,
         u64 pair_seed_base,
         bool encode_priv = true,
-        int src_pair_offset = 0
+        int src_pair_offset = 0,
+        bool skip_compact = false
     ) {
         check_cohort(dst_cohort);
         if (src_pair_offset < 0 || num_pairs < 0 || num_pairs * 2 > batch_ ||
@@ -658,8 +946,11 @@ public:
         auto& dsd = seeds_[dst_cohort];
         auto& ddl = deals_[dst_cohort];
         auto& bf = bufs_[dst_cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
+            int chunk_tc = 0;
             for (int p = lo; p < hi; ++p) {
                 const int src_p = src_pair_offset + p;
                 const u64 pseed = splitmix64(pair_seed_base ^ static_cast<u64>(src_p));
@@ -673,27 +964,60 @@ public:
                 ddl[d1] = fork_snap_deals_[static_cast<std::size_t>(src_p)];
                 bf.is_terminated.ptr[d0] = dst[d0].terminated ? 1U : 0U;
                 bf.is_terminated.ptr[d1] = dst[d1].terminated ? 1U : 0U;
+                bf.dead_cleared.ptr[d0] = dst[d0].terminated ? 1U : 0U;
+                bf.dead_cleared.ptr[d1] = dst[d1].terminated ? 1U : 0U;
                 bf.term_done.ptr[d0] = 0U;
                 bf.term_done.ptr[d1] = 0U;
                 bf.kyoku_done.ptr[d0] = 0U;
                 bf.kyoku_done.ptr[d1] = 0U;
                 encode_game_into_scratch(dst_cohort, d0, encode_priv);
                 encode_game_into_scratch(dst_cohort, d1, encode_priv);
+                chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
             }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
         });
         for (int g = 2 * num_pairs; g < batch_; ++g) {
             bf.legal_counts.ptr[g] = 0;
+            bf.call_opp_u8.ptr[g] = 0U;
+            bf.riichi_opp_u8.ptr[g] = 0U;
+            bf.win_opp_u8.ptr[g] = 0U;
+            bf.term_done.ptr[g] = 0U;
+            bf.kyoku_done.ptr[g] = 0U;
+            bf.step_call_opp.ptr[g] = 0U;
+            bf.step_call_chosen.ptr[g] = 0U;
+            bf.step_riichi_opp.ptr[g] = 0U;
+            bf.step_riichi_ch.ptr[g] = 0U;
+            bf.step_win_legal.ptr[g] = 0U;
+            bf.step_win_chosen.ptr[g] = 0U;
+            bf.step_ron.ptr[g] = 0U;
+            bf.step_tsumo.ptr[g] = 0U;
+            for (int p = 0; p < 4; ++p) {
+                bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+            }
             std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
+            std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
             bf.is_terminated.ptr[g] = 1U;
+            bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
         }
-        compact_descriptors(dst_cohort);
+        if (!skip_compact) {
+            compact_descriptors(dst_cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
     }
 
     // Wave-8 Host-side maj/min partition pack (AVX-512 memcpy in ~30us vs 235us/step TPU gather_fusion!).
     // Partitions cohort games into contiguous pre-padded [b_maj, ...] and [b_min, ...] slabs with both
-    // [39, 96] and 128-aligned [39, 128] tokens + dense [32, 16] desc_bk + zero-scatter `inv_slot [B]`.
-    bool pack_partitioned_step(int cohort, const u8* use_minor, int b_maj, int b_min) {
+    // [39, 96] (optional via `include_tok96`) and 128-aligned [39, 128] tokens + dense [32, 16] desc_bk.
+    bool pack_partitioned_step(
+        int cohort,
+        const u8* use_minor,
+        int b_maj,
+        int b_min,
+        bool include_tok96 = true
+    ) {
         check_cohort(cohort);
         auto& bf = bufs_[cohort];
         auto& pt = bf.part;
@@ -740,7 +1064,9 @@ public:
                     const std::size_t ju = static_cast<std::size_t>(j);
                     if (j < n_maj) {
                         const std::size_t gu = static_cast<std::size_t>(pt.maj_idx.ptr[j]);
-                        std::memcpy(pt.maj_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        if (include_tok96) {
+                            std::memcpy(pt.maj_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        }
                         std::memcpy(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
                         std::memcpy(pt.maj_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
                         pt.maj_event_lens.ptr[j] = bf.event_lens.ptr[gu];
@@ -748,7 +1074,9 @@ public:
                         pt.maj_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.maj_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
-                        std::memset(pt.maj_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        if (include_tok96) {
+                            std::memset(pt.maj_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        }
                         std::memset(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
                         std::memset(pt.maj_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
                         pt.maj_event_lens.ptr[j] = 0;
@@ -761,7 +1089,9 @@ public:
                     const std::size_t ju = static_cast<std::size_t>(j);
                     if (j < n_min) {
                         const std::size_t gu = static_cast<std::size_t>(pt.min_idx.ptr[j]);
-                        std::memcpy(pt.min_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        if (include_tok96) {
+                            std::memcpy(pt.min_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        }
                         std::memcpy(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
                         std::memcpy(pt.min_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
                         pt.min_event_lens.ptr[j] = bf.event_lens.ptr[gu];
@@ -769,7 +1099,9 @@ public:
                         pt.min_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.min_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
-                        std::memset(pt.min_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        if (include_tok96) {
+                            std::memset(pt.min_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        }
                         std::memset(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
                         std::memset(pt.min_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
                         pt.min_event_lens.ptr[j] = 0;
@@ -781,6 +1113,217 @@ public:
             }
         });
         return pt.fits;
+    }
+
+    // Wave-8.5C Method 1: Flat 1D uint32 zero-transpose H2D rollout partitioner.
+    // Packs cohort `c` directly into reusable per-(b_maj, b_min) 128-u32-aligned 1D uint32 buffer
+    // matching `flat_part_slices(b_maj, b_min)` with zero maj_tok_u16 copy and el=0, lc=1 on pad lanes.
+    FlatPartBuffer& pack_rollout_step_flat_u32(int cohort, const u8* use_minor, int b_maj, int b_min) {
+        check_cohort(cohort);
+        auto& bf = bufs_[cohort];
+        auto& fb = bf.get_flat_part_buf(b_maj, b_min);
+
+        int n_maj = 0;
+        int n_min = 0;
+        for (int g = 0; g < batch_; ++g) {
+            if (use_minor[g] == 0U) {
+                const int j = n_maj++;
+                if (j < b_maj) {
+                    fb.maj_gids.ptr[j] = g;
+                }
+            } else {
+                const int j = n_min++;
+                if (j < b_min) {
+                    fb.min_gids.ptr[j] = g;
+                }
+            }
+        }
+        const bool overflow = (n_maj > b_maj) || (n_min > b_min);
+        fb.last_n_maj = n_maj;
+        fb.last_n_min = n_min;
+        fb.last_n_alive = batch_;
+        fb.last_overflow = overflow;
+        if (overflow) {
+            return fb;
+        }
+        pack_flat_part_payload(bf, fb, n_maj, n_min);
+        return fb;
+    }
+
+    // Wave-8.5C Method 2: Flat 1D uint32 zero-transpose H2D eval partitioner with dead-game skipping.
+    // Skips games where `done_mask[g] != 0 || legal_counts[g] <= 0`. Returns immediately with
+    // `overflow = true` (zero OOB writes) if `n_maj > b_maj || n_min > b_min`.
+    FlatPartBuffer& pack_eval_step_flat_u32(
+        int cohort,
+        const u8* use_minor,
+        const u8* done_mask,
+        int b_maj,
+        int b_min
+    ) {
+        check_cohort(cohort);
+        auto& bf = bufs_[cohort];
+        auto& fb = bf.get_flat_part_buf(b_maj, b_min);
+
+        int n_maj = 0;
+        int n_min = 0;
+        int n_alive = 0;
+        for (int g = 0; g < batch_; ++g) {
+            if (done_mask[g] != 0U || bf.legal_counts.ptr[g] <= 0) {
+                continue;
+            }
+            ++n_alive;
+            if (use_minor[g] == 0U) {
+                const int j = n_maj++;
+                if (j < b_maj) {
+                    fb.maj_gids.ptr[j] = g;
+                }
+            } else {
+                const int j = n_min++;
+                if (j < b_min) {
+                    fb.min_gids.ptr[j] = g;
+                }
+            }
+        }
+        const bool overflow = (n_maj > b_maj) || (n_min > b_min);
+        fb.last_n_maj = n_maj;
+        fb.last_n_min = n_min;
+        fb.last_n_alive = n_alive;
+        fb.last_overflow = overflow;
+        if (overflow) {
+            return fb;
+        }
+        pack_flat_part_payload(bf, fb, n_maj, n_min);
+        return fb;
+    }
+
+    // Convenience helper for single-policy flat 1D u32 H2D (e.g. fork actor steps [0..b_len))
+    // using the exact `flat_part_slices(b_len, 0)` layout (no padding modification on active lanes).
+    FlatPartBuffer& pack_slice_actor_flat_u32(int cohort, int b_len) {
+        check_cohort(cohort);
+        if (b_len < 0 || b_len > batch_) {
+            throw std::invalid_argument("pack_slice_actor_flat_u32: b_len out of [0, batch_per_cohort]");
+        }
+        auto& bf = bufs_[cohort];
+        auto& fb = bf.get_flat_part_buf(b_len, 0);
+        for (int g = 0; g < b_len; ++g) {
+            fb.maj_gids.ptr[g] = g;
+        }
+        fb.last_n_maj = b_len;
+        fb.last_n_min = 0;
+        fb.last_n_alive = b_len;
+        fb.last_overflow = false;
+        pack_flat_part_payload(bf, fb, b_len, 0);
+        return fb;
+    }
+
+    // Wave-8.5C Method 3: C++ double-buffered raw-K rollout staging into 1D uint32 flat slabs.
+    void init_raw_k_staging(int k_steps, int num_slots = 4) {
+        if (k_steps <= 0 || num_slots <= 0 || num_slots > 64) {
+            throw std::invalid_argument("init_raw_k_staging: invalid k_steps or num_slots");
+        }
+        raw_k_default_k_ = k_steps;
+        if (static_cast<int>(raw_k_bufs_.size()) < num_slots) {
+            raw_k_bufs_.resize(static_cast<std::size_t>(num_slots));
+        }
+        for (int s = 0; s < num_slots; ++s) {
+            if (!raw_k_bufs_[static_cast<std::size_t>(s)]) {
+                raw_k_bufs_[static_cast<std::size_t>(s)] = std::make_unique<RawKFlatBuffer>();
+            }
+            raw_k_bufs_[static_cast<std::size_t>(s)]->ensure(k_steps, batch_);
+        }
+    }
+
+    void stage_raw_tick(int cohort, int buf_slot, int tick_in_k, int k_steps = 0) {
+        check_cohort(cohort);
+        if (buf_slot < 0 || buf_slot >= 64) {
+            throw std::out_of_range("stage_raw_tick: buf_slot out of [0, 64)");
+        }
+        const int k = (k_steps > 0) ? k_steps : raw_k_default_k_;
+        if (k <= 0) {
+            throw std::invalid_argument("stage_raw_tick: k_steps must be positive");
+        }
+        if (tick_in_k < 0 || tick_in_k >= k) {
+            throw std::out_of_range("stage_raw_tick: tick_in_k out of [0, k_steps)");
+        }
+        if (static_cast<int>(raw_k_bufs_.size()) <= buf_slot) {
+            raw_k_bufs_.resize(static_cast<std::size_t>(buf_slot + 1));
+        }
+        auto& slot_ptr = raw_k_bufs_[static_cast<std::size_t>(buf_slot)];
+        if (!slot_ptr) {
+            slot_ptr = std::make_unique<RawKFlatBuffer>();
+        }
+        slot_ptr->ensure(k, batch_);
+
+        const auto& bf = bufs_[cohort];
+        const auto& L = slot_ptr->layout;
+        u32* base = slot_ptr->flat_u32.ptr;
+        const std::size_t tick_base_g = static_cast<std::size_t>(tick_in_k) * static_cast<std::size_t>(batch_);
+
+        pool_.parallel_for_dynamic(batch_, 64, [&](int lo, int hi) {
+            const std::size_t lo_u = static_cast<std::size_t>(lo);
+            const std::size_t cnt = static_cast<std::size_t>(hi - lo);
+            const std::size_t dst_g = tick_base_g + lo_u;
+
+            std::memcpy(
+                base + L.tok_pub_pad128_u16.start + dst_g * 39U * 64U,
+                bf.tok_pub_pad128.ptr + lo_u * 39U * 128U,
+                cnt * 39U * 128U * sizeof(u16)
+            );
+            std::memcpy(
+                base + L.priv_extra_u16.start + dst_g * 39U * 4U,
+                bf.priv_extra.ptr + lo_u * 39U * 8U,
+                cnt * 39U * 8U * sizeof(u16)
+            );
+            std::memcpy(
+                base + L.events_u32.start + dst_g * 72U,
+                bf.events_u32.ptr + lo_u * 72U,
+                cnt * 72U * sizeof(u32)
+            );
+            std::memcpy(
+                base + L.event_lens.start + dst_g,
+                bf.event_lens.ptr + lo_u,
+                cnt * sizeof(i32)
+            );
+            std::memcpy(
+                base + L.desc_bk.start + dst_g * 32U * 4U,
+                bf.desc_bk.ptr + lo_u * 32U * 16U,
+                cnt * 32U * 16U
+            );
+            std::memcpy(
+                base + L.legal_counts.start + dst_g,
+                bf.legal_counts.ptr + lo_u,
+                cnt * sizeof(i32)
+            );
+            std::memcpy(
+                base + L.b1_cd1_u8.start + dst_g * 37U,
+                bf.b1_cd1_u8.ptr + lo_u * 4U * 37U,
+                cnt * 4U * 37U
+            );
+            std::memcpy(
+                base + L.b2_wait_u32.start + dst_g * 6U,
+                bf.b2_wait_u64.ptr + lo_u * 3U,
+                cnt * 3U * sizeof(u64)
+            );
+            std::memcpy(
+                base + L.b2_danger_u32.start + dst_g * 6U,
+                bf.b2_danger_u64.ptr + lo_u * 3U,
+                cnt * 3U * sizeof(u64)
+            );
+            std::memcpy(
+                base + L.actor_seat.start + dst_g,
+                bf.actor_seat.ptr + lo_u,
+                cnt * sizeof(i32)
+            );
+        });
+    }
+
+    RawKFlatBuffer& raw_k_buffer(int buf_slot) {
+        if (buf_slot < 0 || buf_slot >= static_cast<int>(raw_k_bufs_.size()) ||
+            !raw_k_bufs_[static_cast<std::size_t>(buf_slot)] ||
+            raw_k_bufs_[static_cast<std::size_t>(buf_slot)]->flat_u32.ptr == nullptr) {
+            throw std::out_of_range("get_raw_k_flat_u32: buf_slot not initialized (call stage_raw_tick first)");
+        }
+        return *raw_k_bufs_[static_cast<std::size_t>(buf_slot)];
     }
 
     CohortBuffers& buffers(int cohort) {
@@ -800,6 +1343,111 @@ public:
     int num_threads() const noexcept { return pool_.num_threads(); }
 
 private:
+    void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) noexcept {
+        const auto& L = fb.layout;
+        const int b_maj = L.b_maj;
+        const int b_min = L.b_min;
+        for (int j = n_maj; j < b_maj; ++j) {
+            fb.maj_gids.ptr[j] = batch_;
+        }
+        for (int j = n_min; j < b_min; ++j) {
+            fb.min_gids.ptr[j] = batch_;
+        }
+
+        u32* flat = fb.flat_u32.ptr;
+        if (flat == nullptr) {
+            fb.dirty_maj = 0;
+            fb.dirty_min = 0;
+            return;
+        }
+
+        const int work_maj = std::max(n_maj, fb.dirty_maj);
+        const int work_min = std::max(n_min, fb.dirty_min);
+        const int total_work = work_maj + work_min;
+
+        u32* meta = flat + L.meta_i32.start;
+        u32* maj_el = meta;
+        u32* maj_lc = meta + static_cast<std::size_t>(b_maj);
+        u32* min_el = meta + static_cast<std::size_t>(2 * b_maj);
+        u32* min_lc = meta + static_cast<std::size_t>(2 * b_maj + b_min);
+
+        if (total_work > 0) {
+            pool_.parallel_for_dynamic(total_work, 32, [&](int lo, int hi) {
+                for (int slot = lo; slot < hi; ++slot) {
+                    if (slot < work_maj) {
+                        const int j = slot;
+                        const std::size_t ju = static_cast<std::size_t>(j);
+                        if (j < n_maj) {
+                            const std::size_t gu = static_cast<std::size_t>(fb.maj_gids.ptr[j]);
+                            std::memcpy(
+                                flat + L.maj_tok_u16.start + ju * 39U * 64U,
+                                bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                                39U * 128U * sizeof(u16)
+                            );
+                            std::memcpy(
+                                flat + L.maj_ev_u32.start + ju * 72U,
+                                bf.events_u32.ptr + gu * 72U,
+                                72U * sizeof(u32)
+                            );
+                            std::memcpy(
+                                flat + L.maj_desc_bk_i8.start + ju * 32U * 4U,
+                                bf.desc_bk.ptr + gu * 32U * 16U,
+                                32U * 16U
+                            );
+                            maj_el[ju] = static_cast<u32>(bf.event_lens.ptr[gu]);
+                            maj_lc[ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
+                        } else {
+                            // Newly vacated tail slot: zero payload ONCE so [n_maj..b_maj) stays all-zero
+                            std::memset(flat + L.maj_tok_u16.start + ju * 39U * 64U, 0, 39U * 128U * sizeof(u16));
+                            std::memset(flat + L.maj_ev_u32.start + ju * 72U, 0, 72U * sizeof(u32));
+                            std::memset(flat + L.maj_desc_bk_i8.start + ju * 32U * 4U, 0, 32U * 16U);
+                        }
+                    } else {
+                        const int j = slot - work_maj;
+                        const std::size_t ju = static_cast<std::size_t>(j);
+                        if (j < n_min) {
+                            const std::size_t gu = static_cast<std::size_t>(fb.min_gids.ptr[j]);
+                            std::memcpy(
+                                flat + L.min_tok_u16.start + ju * 39U * 64U,
+                                bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                                39U * 128U * sizeof(u16)
+                            );
+                            std::memcpy(
+                                flat + L.min_ev_u32.start + ju * 72U,
+                                bf.events_u32.ptr + gu * 72U,
+                                72U * sizeof(u32)
+                            );
+                            std::memcpy(
+                                flat + L.min_desc_bk_i8.start + ju * 32U * 4U,
+                                bf.desc_bk.ptr + gu * 32U * 16U,
+                                32U * 16U
+                            );
+                            min_el[ju] = static_cast<u32>(bf.event_lens.ptr[gu]);
+                            min_lc[ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
+                        } else {
+                            std::memset(flat + L.min_tok_u16.start + ju * 39U * 64U, 0, 39U * 128U * sizeof(u16));
+                            std::memset(flat + L.min_ev_u32.start + ju * 72U, 0, 72U * sizeof(u32));
+                            std::memset(flat + L.min_desc_bk_i8.start + ju * 32U * 4U, 0, 32U * 16U);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Pad metadata on tail lanes [n_maj..b_maj) and [n_min..b_min) with el=0, lc=1 (zero NaN!)
+        for (int j = n_maj; j < b_maj; ++j) {
+            maj_el[static_cast<std::size_t>(j)] = 0U;
+            maj_lc[static_cast<std::size_t>(j)] = 1U;
+        }
+        for (int j = n_min; j < b_min; ++j) {
+            min_el[static_cast<std::size_t>(j)] = 0U;
+            min_lc[static_cast<std::size_t>(j)] = 1U;
+        }
+
+        fb.dirty_maj = n_maj;
+        fb.dirty_min = n_min;
+    }
+
     void check_cohort(int c) const {
         if (c < 0 || c >= num_cohorts_) {
             throw std::out_of_range("Invalid cohort index");
@@ -877,6 +1525,30 @@ private:
                 static_cast<std::size_t>(32 - lc_copy) * 16U
             );
         }
+        // Wave-8.5C: populate dense [B, 32] cand_action_id_bk + pre-step opportunity flags in L1!
+        i32* aid_bk_dst = bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U;
+        for (int i = 0; i < lc_copy; ++i) {
+            aid_bk_dst[i] = static_cast<i32>(static_cast<u8>(d_tmp[i * 16]));
+        }
+        for (int i = lc_copy; i < 32; ++i) {
+            aid_bk_dst[i] = -1;
+        }
+        u8 has_call = 0U;
+        u8 has_riichi = 0U;
+        u8 has_win = 0U;
+        for (int i = 0; i < lc; ++i) {
+            const int knd = static_cast<int>(d_tmp[i * 16 + 1]);
+            if (knd >= 4 && knd <= 6) {  // Chi=4, Pon=5, OpenKan=6
+                has_call = 1U;
+            } else if (knd == 3) {       // RiichiDiscard=3
+                has_riichi = 1U;
+            } else if (knd == 9 || knd == 10) {  // Ron=9, Tsumo=10
+                has_win = 1U;
+            }
+        }
+        bf.call_opp_u8.ptr[g] = has_call;
+        bf.riichi_opp_u8.ptr[g] = has_riichi;
+        bf.win_opp_u8.ptr[g] = has_win;
     }
 
     void compact_descriptors(int cohort) noexcept {
@@ -936,6 +1608,8 @@ private:
     std::vector<CohortBuffers> bufs_;
     std::vector<State> fork_snaps_;
     std::vector<u32> fork_snap_deals_;
+    int raw_k_default_k_ = 4;
+    std::vector<std::unique_ptr<RawKFlatBuffer>> raw_k_bufs_;
 };
 
 }  // namespace hydra3::tpu_host

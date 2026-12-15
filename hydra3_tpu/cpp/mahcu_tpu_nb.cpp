@@ -10,13 +10,73 @@
 
 namespace nb = nanobind;
 using hydra3::tpu_host::CohortBuffers;
+using hydra3::tpu_host::FlatPartBuffer;
+using hydra3::tpu_host::FlatPartLayout;
+using hydra3::tpu_host::FlatRawKLayout;
 using hydra3::tpu_host::MahCuTpuPool;
+using hydra3::tpu_host::RawKFlatBuffer;
+using hydra3::tpu_host::SliceU32;
+using hydra3::tpu_host::compute_flat_part_layout;
+using hydra3::tpu_host::compute_flat_raw_k_layout;
 
 namespace {
 
 template <typename T, std::size_t N>
 nb::ndarray<nb::numpy, T> view_nd(T* ptr, const std::size_t (&shape)[N], nb::object owner) {
     return nb::ndarray<nb::numpy, T>(ptr, N, shape, std::move(owner));
+}
+
+inline const std::uint8_t* require_u8_mask(
+    const nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>& arr,
+    int expected_len,
+    const char* name
+) {
+    if (static_cast<int>(arr.shape(0)) != expected_len) {
+        throw std::invalid_argument(std::string(name) + " length must equal batch_per_cohort");
+    }
+    const auto dt = arr.dtype();
+    if (dt.bits != 8U ||
+        (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+        throw std::invalid_argument(std::string(name) + " must be 1-byte contiguous bool/uint8/int8 array");
+    }
+    return static_cast<const std::uint8_t*>(arr.data());
+}
+
+inline nb::tuple slice_tuple(SliceU32 s) {
+    return nb::make_tuple(nb::int_(s.start), nb::int_(s.end));
+}
+
+nb::dict flat_part_slices_py(int b_maj, int b_min) {
+    const FlatPartLayout L = compute_flat_part_layout(b_maj, b_min);
+    nb::dict d;
+    d["maj_tok_u16"] = slice_tuple(L.maj_tok_u16);
+    d["min_tok_u16"] = slice_tuple(L.min_tok_u16);
+    d["maj_ev_u32"] = slice_tuple(L.maj_ev_u32);
+    d["min_ev_u32"] = slice_tuple(L.min_ev_u32);
+    d["maj_desc_bk_i8"] = slice_tuple(L.maj_desc_bk_i8);
+    d["min_desc_bk_i8"] = slice_tuple(L.min_desc_bk_i8);
+    d["meta_i32"] = slice_tuple(L.meta_i32);
+    d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    return d;
+}
+
+nb::dict flat_raw_k_slices_py(int k_steps, int bc) {
+    const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc);
+    nb::dict d;
+    d["tok_pub_pad128_u16"] = slice_tuple(L.tok_pub_pad128_u16);
+    d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
+    d["events_u32"] = slice_tuple(L.events_u32);
+    d["event_lens"] = slice_tuple(L.event_lens);
+    d["desc_bk"] = slice_tuple(L.desc_bk);
+    d["legal_counts"] = slice_tuple(L.legal_counts);
+    d["b1_cd1_u8"] = slice_tuple(L.b1_cd1_u8);
+    d["b2_wait_u32"] = slice_tuple(L.b2_wait_u32);
+    d["b2_danger_u32"] = slice_tuple(L.b2_danger_u32);
+    d["actor_seat"] = slice_tuple(L.actor_seat);
+    d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    return d;
 }
 
 nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
@@ -31,6 +91,7 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["event_lens"] = view_nd(bf.event_lens.ptr, {B}, self_obj);
     d["desc_compact"] = view_nd(bf.desc_compact.ptr, {M, 16U}, self_obj);
     d["desc_bk"] = view_nd(bf.desc_bk.ptr, {B, 32U, 16U}, self_obj);
+    d["cand_action_id_bk"] = view_nd(bf.cand_action_id_bk.ptr, {B, 32U}, self_obj);
     d["cand_game_id"] = view_nd(bf.cand_game_id.ptr, {M}, self_obj);
     d["cand_action_id"] = view_nd(bf.cand_action_id.ptr, {M}, self_obj);
     d["cand_offsets"] = view_nd(bf.cand_offsets.ptr, {B}, self_obj);
@@ -54,6 +115,10 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["step_ron"] = view_nd(bf.step_ron.ptr, {B}, self_obj);
     d["step_tsumo"] = view_nd(bf.step_tsumo.ptr, {B}, self_obj);
     d["is_terminated"] = view_nd(bf.is_terminated.ptr, {B}, self_obj);
+    d["call_opp_u8"] = view_nd(bf.call_opp_u8.ptr, {B}, self_obj);
+    d["riichi_opp_u8"] = view_nd(bf.riichi_opp_u8.ptr, {B}, self_obj);
+    d["win_opp_u8"] = view_nd(bf.win_opp_u8.ptr, {B}, self_obj);
+    d["step_stats_u32"] = view_nd(bf.step_stats_u32.ptr, {10U}, self_obj);
     d["actual_tc"] = nb::int_(bf.actual_tc);
     d["overflow_count"] = nb::int_(bf.overflow_count);
     return d;
@@ -97,6 +162,21 @@ nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort
 NB_MODULE(_mahcu_tpu_ext, m) {
     m.doc() = "Hydra3 v7.2 high-throughput C++23 MahCu TPU host environment pool";
 
+    m.def(
+        "flat_part_slices",
+        &flat_part_slices_py,
+        nb::arg("b_maj"),
+        nb::arg("b_min"),
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 partition H2D."
+    );
+    m.def(
+        "flat_raw_k_slices",
+        &flat_raw_k_slices_py,
+        nb::arg("K"),
+        nb::arg("Bc"),
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step RolloutRawStep H2D."
+    );
+
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
         .def(
             nb::init<const std::string&, int, int, int, std::uint64_t, int, int>(),
@@ -110,23 +190,30 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "reset_cohort",
-            [](MahCuTpuPool& self, int cohort, bool encode_priv) {
+            [](MahCuTpuPool& self, int cohort, bool encode_priv, bool skip_compact) {
                 nb::gil_scoped_release release;
-                self.reset_cohort(cohort, encode_priv);
+                self.reset_cohort(cohort, encode_priv, skip_compact);
             },
             nb::arg("cohort"),
-            nb::arg("encode_priv") = true
+            nb::arg("encode_priv") = true,
+            nb::arg("skip_compact") = false
         )
         .def(
             "reset_eval_quads",
-            [](MahCuTpuPool& self, int cohort, std::uint64_t eval_seed, std::uint64_t quad_offset, bool encode_priv) {
+            [](MahCuTpuPool& self,
+               int cohort,
+               std::uint64_t eval_seed,
+               std::uint64_t quad_offset,
+               bool encode_priv,
+               bool skip_compact) {
                 nb::gil_scoped_release release;
-                self.reset_eval_quads(cohort, eval_seed, quad_offset, encode_priv);
+                self.reset_eval_quads(cohort, eval_seed, quad_offset, encode_priv, skip_compact);
             },
             nb::arg("cohort"),
             nb::arg("eval_seed"),
             nb::arg("quad_offset") = 0ULL,
-            nb::arg("encode_priv") = false
+            nb::arg("encode_priv") = false,
+            nb::arg("skip_compact") = false
         )
         .def(
             "step_and_encode",
@@ -134,18 +221,20 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int cohort,
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> actions,
                bool encode_priv,
-               bool auto_reset) {
+               bool auto_reset,
+               bool skip_compact) {
                 if (static_cast<int>(actions.shape(0)) != self.batch_per_cohort()) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
                 }
                 const auto* ptr = actions.data();
                 nb::gil_scoped_release release;
-                return self.step_and_encode(cohort, ptr, encode_priv, auto_reset);
+                return self.step_and_encode(cohort, ptr, encode_priv, auto_reset, skip_compact);
             },
             nb::arg("cohort"),
             nb::arg("actions"),
             nb::arg("encode_priv") = true,
-            nb::arg("auto_reset") = true
+            nb::arg("auto_reset") = true,
+            nb::arg("skip_compact") = false
         )
         .def(
             "encode_priv_only",
@@ -161,16 +250,18 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int src_cohort,
                int dst_cohort,
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> src_indices,
-               std::uint64_t pair_seed_base) {
+               std::uint64_t pair_seed_base,
+               bool skip_compact) {
                 const int n_pairs = static_cast<int>(src_indices.shape(0));
                 const auto* ptr = src_indices.data();
                 nb::gil_scoped_release release;
-                self.clone_crn_pairs(src_cohort, dst_cohort, ptr, n_pairs, pair_seed_base);
+                self.clone_crn_pairs(src_cohort, dst_cohort, ptr, n_pairs, pair_seed_base, skip_compact);
             },
             nb::arg("src_cohort"),
             nb::arg("dst_cohort"),
             nb::arg("src_indices"),
-            nb::arg("pair_seed_base")
+            nb::arg("pair_seed_base"),
+            nb::arg("skip_compact") = false
         )
         .def(
             "save_fork_snaps",
@@ -194,15 +285,19 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int num_pairs,
                std::uint64_t pair_seed_base,
                bool encode_priv,
-               int src_pair_offset) {
+               int src_pair_offset,
+               bool skip_compact) {
                 nb::gil_scoped_release release;
-                self.materialize_crn_forks(dst_cohort, num_pairs, pair_seed_base, encode_priv, src_pair_offset);
+                self.materialize_crn_forks(
+                    dst_cohort, num_pairs, pair_seed_base, encode_priv, src_pair_offset, skip_compact
+                );
             },
             nb::arg("dst_cohort"),
             nb::arg("num_pairs"),
             nb::arg("pair_seed_base"),
             nb::arg("encode_priv") = true,
-            nb::arg("src_pair_offset") = 0
+            nb::arg("src_pair_offset") = 0,
+            nb::arg("skip_compact") = false
         )
         .def(
             "views",
@@ -218,29 +313,135 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int cohort,
                nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
                int b_maj,
-               int b_min) {
+               int b_min,
+               bool include_tok96) {
                 auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
-                if (static_cast<int>(use_minor.shape(0)) != pool.batch_per_cohort()) {
-                    throw std::invalid_argument("use_minor length must equal batch_per_cohort");
-                }
-                const auto dt = use_minor.dtype();
-                if (dt.bits != 8U ||
-                    (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
-                     dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
-                     dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
-                    throw std::invalid_argument("use_minor must be 1-byte contiguous bool/uint8/int8 array");
-                }
-                const auto* ptr = static_cast<const std::uint8_t*>(use_minor.data());
+                const auto* ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
                 {
                     nb::gil_scoped_release release;
-                    pool.pack_partitioned_step(cohort, ptr, b_maj, b_min);
+                    pool.pack_partitioned_step(cohort, ptr, b_maj, b_min, include_tok96);
                 }
                 return get_partition_views(self_obj, pool, cohort);
             },
             nb::arg("cohort"),
             nb::arg("use_minor"),
             nb::arg("b_maj"),
+            nb::arg("b_min"),
+            nb::arg("include_tok96") = true
+        )
+        .def(
+            "pack_rollout_step_flat_u32",
+            [](nb::object self_obj,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
+               int b_maj,
+               int b_min) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                const auto* ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &pool.pack_rollout_step_flat_u32(cohort, ptr, b_maj, b_min);
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    view_nd(fb.flat_u32.ptr, {tw}, self_obj),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd(fb.maj_gids.ptr, {bm}, self_obj),
+                    view_nd(fb.min_gids.ptr, {bn}, self_obj)
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("use_minor"),
+            nb::arg("b_maj"),
             nb::arg("b_min")
+        )
+        .def(
+            "pack_eval_step_flat_u32",
+            [](nb::object self_obj,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> done_mask,
+               int b_maj,
+               int b_min) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                const auto* um_ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
+                const auto* dm_ptr = require_u8_mask(done_mask, pool.batch_per_cohort(), "done_mask");
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &pool.pack_eval_step_flat_u32(cohort, um_ptr, dm_ptr, b_maj, b_min);
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    view_nd(fb.flat_u32.ptr, {tw}, self_obj),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd(fb.maj_gids.ptr, {bm}, self_obj),
+                    view_nd(fb.min_gids.ptr, {bn}, self_obj),
+                    nb::int_(fb.last_n_alive)
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("use_minor"),
+            nb::arg("done_mask"),
+            nb::arg("b_maj"),
+            nb::arg("b_min")
+        )
+        .def(
+            "pack_slice_actor_flat_u32",
+            [](nb::object self_obj, int cohort, int b_len) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &pool.pack_slice_actor_flat_u32(cohort, b_len);
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                return view_nd(fb.flat_u32.ptr, {tw}, self_obj);
+            },
+            nb::arg("cohort"),
+            nb::arg("b_len")
+        )
+        .def(
+            "init_raw_k_staging",
+            [](MahCuTpuPool& self, int k_steps, int num_slots) {
+                nb::gil_scoped_release release;
+                self.init_raw_k_staging(k_steps, num_slots);
+            },
+            nb::arg("k_steps"),
+            nb::arg("num_slots") = 4
+        )
+        .def(
+            "stage_raw_tick",
+            [](MahCuTpuPool& self, int cohort, int buf_slot, int tick_in_k, int k_steps) {
+                nb::gil_scoped_release release;
+                self.stage_raw_tick(cohort, buf_slot, tick_in_k, k_steps);
+            },
+            nb::arg("cohort"),
+            nb::arg("buf_slot"),
+            nb::arg("tick_in_k"),
+            nb::arg("k_steps") = 0
+        )
+        .def(
+            "get_raw_k_flat_u32",
+            [](nb::object self_obj, int buf_slot) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                RawKFlatBuffer& rk = pool.raw_k_buffer(buf_slot);
+                const std::size_t tw = rk.layout.total_words;
+                return view_nd(rk.flat_u32.ptr, {tw}, self_obj);
+            },
+            nb::arg("buf_slot")
         )
         .def_prop_ro("batch_per_cohort", &MahCuTpuPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)

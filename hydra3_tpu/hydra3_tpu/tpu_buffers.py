@@ -204,6 +204,15 @@ class ContiguousCriticReplayRing:
         return jax.device_put(idx, device)
 
 
+def _prefault_zero(arr: np.ndarray) -> None:
+    """Touch one byte per 4 KiB page so Linux anonymous zero-pages fault once at init."""
+    if arr.nbytes == 0:
+        return
+    raw = arr.view(np.uint8).reshape(-1)
+    raw[::4096] = 0
+    raw[-1] = 0
+
+
 class TerminalVerifiedRing:
     """Host-RAM Commit-D.1 + E Delayed Terminal-Verified Critic Ring (S=4 pending/lane)."""
 
@@ -265,6 +274,42 @@ class TerminalVerifiedRing:
         self.u_rk4 = np.zeros((self.unif_cap, 4, 4), dtype=np.float32)
         self.u_fill = 0
         self.u_ptr = 0
+        self._rel4 = np.arange(4, dtype=np.int32)
+        self._eye4 = np.eye(4, dtype=np.float32)
+        # Zero-copy flattened [L*S, ...] views for direct zero-alloc np.take(..., out=ring[sl])
+        self._p_tok_pub_flat = self.p_tok_pub.reshape(self.L * self.S, 39, 96)
+        self._p_priv_ex_flat = self.p_priv_ex.reshape(self.L * self.S, 39, 8)
+        self._p_events_flat = self.p_events.reshape(self.L * self.S, 72)
+        self._p_ev_lens_flat = self.p_ev_lens.reshape(self.L * self.S)
+        self._p_ch_desc_flat = self.p_ch_desc.reshape(self.L * self.S, 16)
+
+        # Pre-fault all large anonymous-mmap ring slabs at init (eliminates Gen 11-13 +60ms/gen spikes!)
+        for arr in (
+            self.p_valid,
+            self.p_seen_unif,
+            self.p_tok_pub,
+            self.p_priv_ex,
+            self.p_events,
+            self.p_ev_lens,
+            self.p_ch_desc,
+            self.p_seat,
+            self.v_tok_pub,
+            self.v_priv_ex,
+            self.v_events,
+            self.v_ev_lens,
+            self.v_ch_desc,
+            self.v_ret,
+            self.v_rk4,
+            self.u_tok_pub,
+            self.u_priv_ex,
+            self.u_events,
+            self.u_ev_lens,
+            self.u_ch_desc,
+            self.u_ret,
+            self.u_rk4,
+        ):
+            _prefault_zero(arr)
+
         self._dev_cache: tuple[jax.Array, ...] | None = None
         self._dev_cache_ver: int = -1
         self._dev_cache_device: jax.Device | None = None
@@ -351,69 +396,158 @@ class TerminalVerifiedRing:
                 self.p_seat[gl, sl] = actor_seat[idx].astype(np.int8)
 
     def commit_terminals(self, cohort: int, term_done: np.ndarray, term_rank4: np.ndarray) -> int:
-        """Stamp exact terminal 4-seat ranks onto pending snapshots of finished hanchans."""
+        """Stamp exact terminal 4-seat ranks onto pending snapshots of finished hanchans (vectorized)."""
         done_local = np.flatnonzero(term_done)
         if done_local.size == 0:
             return 0
         base = cohort * self.Bc
+        gl_done = base + done_local
+        ranks_done = np.clip(term_rank4[done_local].astype(np.int32, copy=False), 0, 3)
+
+        if self.L >= 8:
+            is_ho = (gl_done & 7) == 0
+        elif self.L >= 2:
+            is_ho = gl_done == 0
+        else:
+            is_ho = np.zeros((done_local.size,), dtype=np.bool_)
+
         committed = 0
-        for b in done_local:
-            gl = base + int(b)
-            ranks_abs = np.clip(term_rank4[b].astype(np.int32), 0, 3)  # [4] rank of abs seat p
-            heldout = self.is_heldout_lane(gl)
-            if heldout:
-                # Match-level strictly held-out calibration lane: slot 0 -> u_* ONLY (never v_*!)
-                if self.p_valid[gl, 0]:
-                    seat = int(self.p_seat[gl, 0]) & 3
-                    rel_onehot = np.zeros((4, 4), dtype=np.float32)
-                    for rel in range(4):
-                        abs_p = (seat + rel) & 3
-                        rel_onehot[rel, ranks_abs[abs_p]] = 1.0
-                    ret_hero = float(self.u4[ranks_abs[seat]])
-                    up = self.u_ptr
-                    self.u_tok_pub[up] = self.p_tok_pub[gl, 0]
-                    self.u_priv_ex[up] = self.p_priv_ex[gl, 0]
-                    self.u_events[up] = self.p_events[gl, 0]
-                    self.u_ev_lens[up] = self.p_ev_lens[gl, 0]
-                    self.u_ch_desc[up] = self.p_ch_desc[gl, 0]
-                    self.u_ret[up] = ret_hero
-                    self.u_rk4[up] = rel_onehot
-                    self.u_ptr = (up + 1) % self.unif_cap
-                    self.u_fill = min(self.u_fill + 1, self.unif_cap)
-                    self.u_committed_total += 1
-                    committed += 1
+
+        # 1. Held-out calibration lanes: slot 0 -> u_* ONLY (never v_*!)
+        ho_mask = is_ho & self.p_valid[gl_done, 0]
+        if np.any(ho_mask):
+            ho_idx = np.flatnonzero(ho_mask)
+            n_u = int(ho_idx.size)
+            up = self.u_ptr
+            cap_u = self.unif_cap
+
+            # If a single call commits more than cap_u entries, only the last cap_u survive in u_*
+            if n_u > cap_u:
+                eff_idx = ho_idx[n_u - cap_u :]
+                wp_eff = (up + n_u - cap_u) % cap_u
+                n_eff = cap_u
             else:
-                # Training lane: commit all valid slots into v_* ONLY (never u_*!)
-                for s in range(self.S):
-                    if not self.p_valid[gl, s]:
-                        continue
-                    seat = int(self.p_seat[gl, s]) & 3
-                    rel_onehot = np.zeros((4, 4), dtype=np.float32)
-                    for rel in range(4):
-                        abs_p = (seat + rel) & 3
-                        rel_onehot[rel, ranks_abs[abs_p]] = 1.0
-                    ret_hero = float(self.u4[ranks_abs[seat]])
+                eff_idx = ho_idx
+                wp_eff = up
+                n_eff = n_u
 
-                    wp = self.v_ptr
-                    self.v_tok_pub[wp] = self.p_tok_pub[gl, s]
-                    self.v_priv_ex[wp] = self.p_priv_ex[gl, s]
-                    self.v_events[wp] = self.p_events[gl, s]
-                    self.v_ev_lens[wp] = self.p_ev_lens[gl, s]
-                    self.v_ch_desc[wp] = self.p_ch_desc[gl, s]
-                    self.v_ret[wp] = ret_hero
-                    self.v_rk4[wp] = rel_onehot
-                    if self._v_dirty_count == 0:
-                        self._v_dirty_start = wp
-                    self._v_dirty_count = min(self._v_dirty_count + 1, self.cap)
-                    self.v_ptr = (wp + 1) % self.cap
-                    self.v_fill = min(self.v_fill + 1, self.cap)
-                    self.v_committed_total += 1
-                    committed += 1
+            ho_gl = gl_done[eff_idx]
+            ho_ranks = ranks_done[eff_idx]
+            seats_u = (self.p_seat[ho_gl, 0].astype(np.int32)) & 3
+            abs_p_u = (seats_u[:, None] + self._rel4[None, :]) & 3
+            rel_r_u = np.take_along_axis(ho_ranks, abs_p_u, axis=1)
+            rel_oh_u = self._eye4[rel_r_u]
+            ret_u = self.u4[rel_r_u[:, 0]]
 
-            # Clear pending slots for the newly reset hanchan
-            self.p_valid[gl, :] = False
-            self.p_prio[gl, :] = -1.0e9
-            self.p_seen_unif[gl] = 0
+            ho_flat = ho_gl * self.S
+            if wp_eff + n_eff <= cap_u:
+                sl = slice(wp_eff, wp_eff + n_eff)
+                self.u_tok_pub[sl] = self._p_tok_pub_flat[ho_flat]
+                self.u_priv_ex[sl] = self._p_priv_ex_flat[ho_flat]
+                self.u_events[sl] = self._p_events_flat[ho_flat]
+                self.u_ev_lens[sl] = self._p_ev_lens_flat[ho_flat]
+                self.u_ch_desc[sl] = self._p_ch_desc_flat[ho_flat]
+                self.u_ret[sl] = ret_u
+                self.u_rk4[sl] = rel_oh_u
+            else:
+                n1 = cap_u - wp_eff
+                n2 = n_eff - n1
+                f1, f2 = ho_flat[:n1], ho_flat[n1:]
+                s1, s2 = slice(wp_eff, cap_u), slice(0, n2)
+                self.u_tok_pub[s1] = self._p_tok_pub_flat[f1]
+                self.u_priv_ex[s1] = self._p_priv_ex_flat[f1]
+                self.u_events[s1] = self._p_events_flat[f1]
+                self.u_ev_lens[s1] = self._p_ev_lens_flat[f1]
+                self.u_ch_desc[s1] = self._p_ch_desc_flat[f1]
+                self.u_ret[s1] = ret_u[:n1]
+                self.u_rk4[s1] = rel_oh_u[:n1]
+
+                self.u_tok_pub[s2] = self._p_tok_pub_flat[f2]
+                self.u_priv_ex[s2] = self._p_priv_ex_flat[f2]
+                self.u_events[s2] = self._p_events_flat[f2]
+                self.u_ev_lens[s2] = self._p_ev_lens_flat[f2]
+                self.u_ch_desc[s2] = self._p_ch_desc_flat[f2]
+                self.u_ret[s2] = ret_u[n1:]
+                self.u_rk4[s2] = rel_oh_u[n1:]
+
+            self.u_ptr = (up + n_u) % cap_u
+            self.u_fill = min(self.u_fill + n_u, cap_u)
+            self.u_committed_total += n_u
+            committed += n_u
+
+        # 2. Training lanes: commit all valid slots 0..S-1 in exact row-major order into v_* ONLY!
+        tr_idx = np.flatnonzero(~is_ho)
+        if tr_idx.size > 0:
+            tr_gl = gl_done[tr_idx]
+            row_i, sl_i = np.nonzero(self.p_valid[tr_gl, :])
+            n_v = int(row_i.size)
+            if n_v > 0:
+                wp = self.v_ptr
+                cap_v = self.cap
+                if n_v > cap_v:
+                    tail = slice(n_v - cap_v, n_v)
+                    row_eff = row_i[tail]
+                    sl_eff = sl_i[tail]
+                    wp_eff = (wp + n_v - cap_v) % cap_v
+                    n_eff = cap_v
+                else:
+                    row_eff = row_i
+                    sl_eff = sl_i
+                    wp_eff = wp
+                    n_eff = n_v
+
+                v_gl = tr_gl[row_eff]
+                v_ranks = ranks_done[tr_idx[row_eff]]
+                seats_v = (self.p_seat[v_gl, sl_eff].astype(np.int32)) & 3
+                abs_p_v = (seats_v[:, None] + self._rel4[None, :]) & 3
+                rel_r_v = np.take_along_axis(v_ranks, abs_p_v, axis=1)
+                rel_oh_v = self._eye4[rel_r_v]
+                ret_v = self.u4[rel_r_v[:, 0]]
+
+                v_flat = v_gl * self.S + sl_eff
+                if wp_eff + n_eff <= cap_v:
+                    sl = slice(wp_eff, wp_eff + n_eff)
+                    self.v_tok_pub[sl] = self._p_tok_pub_flat[v_flat]
+                    self.v_priv_ex[sl] = self._p_priv_ex_flat[v_flat]
+                    self.v_events[sl] = self._p_events_flat[v_flat]
+                    self.v_ev_lens[sl] = self._p_ev_lens_flat[v_flat]
+                    self.v_ch_desc[sl] = self._p_ch_desc_flat[v_flat]
+                    self.v_ret[sl] = ret_v
+                    self.v_rk4[sl] = rel_oh_v
+                else:
+                    n1 = cap_v - wp_eff
+                    n2 = n_eff - n1
+                    f1, f2 = v_flat[:n1], v_flat[n1:]
+                    s1, s2 = slice(wp_eff, cap_v), slice(0, n2)
+
+                    self.v_tok_pub[s1] = self._p_tok_pub_flat[f1]
+                    self.v_priv_ex[s1] = self._p_priv_ex_flat[f1]
+                    self.v_events[s1] = self._p_events_flat[f1]
+                    self.v_ev_lens[s1] = self._p_ev_lens_flat[f1]
+                    self.v_ch_desc[s1] = self._p_ch_desc_flat[f1]
+                    self.v_ret[s1] = ret_v[:n1]
+                    self.v_rk4[s1] = rel_oh_v[:n1]
+
+                    self.v_tok_pub[s2] = self._p_tok_pub_flat[f2]
+                    self.v_priv_ex[s2] = self._p_priv_ex_flat[f2]
+                    self.v_events[s2] = self._p_events_flat[f2]
+                    self.v_ev_lens[s2] = self._p_ev_lens_flat[f2]
+                    self.v_ch_desc[s2] = self._p_ch_desc_flat[f2]
+                    self.v_ret[s2] = ret_v[n1:]
+                    self.v_rk4[s2] = rel_oh_v[n1:]
+
+                if self._v_dirty_count == 0:
+                    self._v_dirty_start = wp
+                self._v_dirty_count = min(self._v_dirty_count + n_v, cap_v)
+                self.v_ptr = (wp + n_v) % cap_v
+                self.v_fill = min(self.v_fill + n_v, cap_v)
+                self.v_committed_total += n_v
+                committed += n_v
+
+        # Clear pending slots for all newly reset hanchans
+        self.p_valid[gl_done, :] = False
+        self.p_prio[gl_done, :] = -1.0e9
+        self.p_seen_unif[gl_done] = 0
 
         self.verified_total += committed
         return committed

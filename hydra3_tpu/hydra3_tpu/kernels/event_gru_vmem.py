@@ -1521,13 +1521,18 @@ def _prep_fused_inputs(
 
 
 def make_event_gru_fused_vmem_op(
-    *, interpret: bool = False, fp32_matmul: bool = False, lp_scheduler: bool | None = None
+    *,
+    interpret: bool = False,
+    fp32_matmul: bool = False,
+    lp_scheduler: bool | None = None,
+    return_padded_40: bool = False,
 ):
     """Build Wave-8 fully VMEM-fused Event-GRU operator with exact `@jax.custom_vjp`.
 
     Signature:
         op(events_u32, event_lens, emb_table, dw1_w, dw1_b, dw2_w, dw2_b,
-           gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj) -> [B, 39, W] bf16 (or f32 if fp32_matmul)
+           gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj)
+          -> `[B, 39, W]` (default) or `[B_pad, 40, W]` (`return_padded_40=True`, zero HBM slice/pad!)
 
     Inference writes ONLY `eg_proj` to HBM (zero `h_all_tb` write).
     Training (`jax.grad` / `value_and_grad`) saves ONLY `h_all_tb [72, B_pad, 128]` BF16
@@ -1566,7 +1571,7 @@ def make_event_gru_fused_vmem_op(
             bt=bt, emit_h_all=False, fp32_matmul=fp32_matmul, interpret=interpret,
             lp_scheduler=lp_scheduler,
         )
-        return out_pad[:B, :_SEQ_LEN, :]
+        return out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]
 
     def _fwd(
         events_u32, event_lens, emb_table, dw1_w, dw1_b, dw2_w, dw2_b,
@@ -1597,7 +1602,7 @@ def make_event_gru_fused_vmem_op(
             wx_m, wh_m, bx_8, bh_8, wout_m,
             dt_carriers,
         )
-        return out_pad[:B, :_SEQ_LEN, :], res
+        return (out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]), res
 
     def _bwd(res, d_out: jax.Array):
         (
@@ -1606,14 +1611,24 @@ def make_event_gru_fused_vmem_op(
             wx_m, wh_m, bx_8, bh_8, wout_m,
             dt_carriers,
         ) = res
-        B, _, W = d_out.shape
-        bt, b_pad = _choose_fused_bt(B, W)
-        # Pad token dim 39 -> 40 and batch B -> b_pad with exact zeros
-        d_out_pad = jnp.pad(
-            d_out.astype(mat_dtype),
-            ((0, b_pad - B), (0, _SEQ_PAD - _SEQ_LEN), (0, 0)),
-            constant_values=zero_m,
-        )
+        if return_padded_40:
+            # Zero-copy [B_pad, 40, W] backward: skips pad.32.dout_ref (~190 us/step saved!).
+            # Padded token 39 (ctok=99) and padded games b>=B (lens=0) are masked to exact 0 inside Pallas.
+            b_pad_in, s_in, W = d_out.shape
+            assert s_in == _SEQ_PAD and b_pad_in == ev_bt_128.shape[0], (
+                f"Expected padded d_out ({ev_bt_128.shape[0]}, {_SEQ_PAD}, {W}), got {d_out.shape}"
+            )
+            bt, _ = _choose_fused_bt(b_pad_in, W)
+            d_out_pad = d_out.astype(mat_dtype)
+        else:
+            B, _, W = d_out.shape
+            bt, b_pad = _choose_fused_bt(B, W)
+            # Pad token dim 39 -> 40 and batch B -> b_pad with exact zeros
+            d_out_pad = jnp.pad(
+                d_out.astype(mat_dtype),
+                ((0, b_pad - B), (0, _SEQ_PAD - _SEQ_LEN), (0, 0)),
+                constant_values=zero_m,
+            )
         (
             demb_128, ddw1w_5x8, ddw1b_8, ddw2w_5x8, ddw2b_8,
             dwx, dwh, dbx_8, dbh_8, dwout,
@@ -1640,10 +1655,17 @@ def make_event_gru_fused_vmem_op(
         return (None, None, *typed_grads)
 
     _fused_op.defvjp(_fwd, _bwd)
+    if not return_padded_40:
+        _fused_op.padded_40 = make_event_gru_fused_vmem_op(  # type: ignore[attr-defined]
+            interpret=interpret,
+            fp32_matmul=fp32_matmul,
+            lp_scheduler=lp_scheduler,
+            return_padded_40=True,
+        )
     return _fused_op
 
 
-_CACHED_FUSED_OPS: dict[tuple[bool, bool, bool | None], Any] = {}
+_CACHED_FUSED_OPS: dict[tuple[bool, bool, bool | None, bool], Any] = {}
 
 
 def event_gru_fused_vmem(
@@ -1656,6 +1678,7 @@ def event_gru_fused_vmem(
     interpret: bool = False,
     op: Any = None,
     lp_scheduler: bool | None = None,
+    return_padded_40: bool = False,
 ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
     """Drop-in Wave-8 VMEM-fused full Event-GRU entrypoint matching `model.event_gru_forward`.
 
@@ -1668,9 +1691,12 @@ def event_gru_fused_vmem(
         interpret: Run Pallas kernel under CPU interpret mode (`detect_races=True`).
         op: Optional pre-built operator from `make_event_gru_fused_vmem_op(interpret=...)`.
         lp_scheduler: Optional override for `make_tpu_compiler_params(lp_scheduler=...)`.
+        return_padded_40: If True, returns `[B_pad, 40, W]` directly (zero slice in Fwd & zero
+            39->40 pad in Bwd, for direct handoff into `stem_pack_3g_vmem`).
 
     Returns:
-        `eg_proj` of shape `[B, 39, W]` BF16 (or FP32 if `fp32_matmul=True`), or `(eg_proj, cache)`.
+        `eg_proj` of shape `[B, 39, W]` (or `[B_pad, 40, W]` if `return_padded_40=True`),
+        or `(eg_proj, cache)`.
     """
     if save_cache:
         B = events_u32.shape[0]
@@ -1700,16 +1726,22 @@ def event_gru_fused_vmem(
             lp_scheduler=lp_scheduler,
         )
         assert h_all_tb is not None
-        return out_pad[:B, :_SEQ_LEN, :], {"h_all_tb": h_all_tb[:, :B, :]}
+        out_ret = out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]
+        return out_ret, {"h_all_tb": h_all_tb[:, :B, :]}
 
     if op is None:
-        key = (bool(interpret), bool(fp32_matmul), lp_scheduler)
+        key = (bool(interpret), bool(fp32_matmul), lp_scheduler, bool(return_padded_40))
         op = _CACHED_FUSED_OPS.get(key)
         if op is None:
             op = make_event_gru_fused_vmem_op(
-                interpret=interpret, fp32_matmul=fp32_matmul, lp_scheduler=lp_scheduler
+                interpret=interpret,
+                fp32_matmul=fp32_matmul,
+                lp_scheduler=lp_scheduler,
+                return_padded_40=return_padded_40,
             )
             _CACHED_FUSED_OPS[key] = op
+    elif return_padded_40 and hasattr(op, "padded_40"):
+        op = op.padded_40
     return op(
         events_u32,
         event_lens,
