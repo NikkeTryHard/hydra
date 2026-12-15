@@ -114,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _check_alerts(m: dict[str, float]) -> list[dict]:
+def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = None) -> list[dict]:
     alerts = []
     g = int(m["gen"])
     if m.get("nonfinite", 0.0) > 0.0:
@@ -137,6 +137,12 @@ def _check_alerts(m: dict[str, float]) -> list[dict]:
             alerts.append({"level": "RED", "rule": "approx_kl_explode", "gen": g, "val": akl})
         elif akl > 0.02:
             alerts.append({"level": "YELLOW", "rule": "approx_kl_explode", "gen": g, "val": akl})
+    if g > 50 and "kl_ema" in m:
+        kle = m["kl_ema"]
+        if kle > 0.09:
+            alerts.append({"level": "RED", "rule": "kl_ema_spike", "gen": g, "val": kle})
+        elif kle > 0.05:
+            alerts.append({"level": "YELLOW", "rule": "kl_ema_spike", "gen": g, "val": kle})
     agn = m.get("actor_grad_norm", 0.0)
     cgn = m.get("critic_grad_norm", 0.0)
     if agn > 50.0 or cgn > 50.0:
@@ -149,12 +155,23 @@ def _check_alerts(m: dict[str, float]) -> list[dict]:
             alerts.append({"level": "RED", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
         elif astd < 0.01 or astd > 5.0:
             alerts.append({"level": "YELLOW", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
-    if g > 50 and m.get("fork_unif_valid", 0.0) >= 16.0 and "fork_sign_acc" in m:
-        fsa = m["fork_sign_acc"]
-        if fsa < 0.35:
-            alerts.append({"level": "RED", "rule": "fork_sign_inverted", "gen": g, "val": fsa})
-        elif fsa < 0.45:
-            alerts.append({"level": "YELLOW", "rule": "fork_sign_inverted", "gen": g, "val": fsa})
+    # Rolling 10-gen fork calibration check (immune to single-gen 64-pair binomial noise!)
+    recent = (hist[-9:] if hist else []) + [m]
+    if g > 50 and len(recent) >= 5 and m.get("fork_unif_valid", 0.0) >= 16.0 and "fork_sign_acc" in m:
+        fsa_mean = sum(x.get("fork_sign_acc", 0.5) for x in recent) / len(recent)
+        fsl_mean = sum(x.get("fork_gap_slope", 0.0) for x in recent) / len(recent)
+        if fsa_mean < 0.40 and fsl_mean < 0.0:
+            alerts.append({"level": "RED", "rule": "fork_sign_inverted", "gen": g, "val": fsa_mean, "slope": fsl_mean})
+        elif fsa_mean < 0.46:
+            alerts.append({"level": "YELLOW", "rule": "fork_sign_low", "gen": g, "val": fsa_mean, "slope": fsl_mean})
+    # Rolling 5-gen deal-in collapse check (catches defensive degradation like 0.40 -> 0.55)
+    recent5 = recent[-5:]
+    if g > 50 and len(recent5) >= 5 and "dealin_per_kyoku" in m:
+        dl_mean = sum(x.get("dealin_per_kyoku", 0.4) for x in recent5) / len(recent5)
+        if dl_mean > 0.54:
+            alerts.append({"level": "RED", "rule": "dealin_spike", "gen": g, "val": dl_mean})
+        elif dl_mean > 0.48:
+            alerts.append({"level": "YELLOW", "rule": "dealin_spike", "gen": g, "val": dl_mean})
     if g > 50 and m.get("critic/q_act_rk4_ce", 0.0) > 1.45:
         alerts.append({"level": "RED", "rule": "critic_divergence", "gen": g, "val": m["critic/q_act_rk4_ce"]})
     if g > 50 and "tv_unif/tv_q_rk4_ce" in m:
@@ -164,6 +181,20 @@ def _check_alerts(m: dict[str, float]) -> list[dict]:
             alerts.append({"level": "RED", "rule": "tv_critic_divergence", "gen": g, "val": tv_ce})
         elif tv_mse > 1.0:
             alerts.append({"level": "YELLOW", "rule": "tv_critic_divergence", "gen": g, "val": tv_mse})
+        # TV ring memorization check: held-out uniform CE minus prioritized train CE
+        tv_tr_ce = m.get("tv/tv_q_rk4_ce", m.get("tv_rk4_ce", 0.0))
+        if tv_tr_ce > 0.0 and m.get("tv_active", 0.0) > 0.0:
+            gaps = [
+                (x.get("tv_unif/tv_q_rk4_ce", 0.0) - x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0)))
+                for x in recent[-3:]
+                if x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0)) > 0.0 and x.get("tv_unif/tv_q_rk4_ce", 0.0) > 0.0
+            ]
+            if len(gaps) >= 3:
+                gap_mean = sum(gaps) / len(gaps)
+                if gap_mean > 0.22:
+                    alerts.append({"level": "RED", "rule": "tv_overfit_gap", "gen": g, "val": gap_mean, "train_ce": tv_tr_ce, "unif_ce": tv_ce})
+                elif gap_mean > 0.12:
+                    alerts.append({"level": "YELLOW", "rule": "tv_overfit_gap", "gen": g, "val": gap_mean, "train_ce": tv_tr_ce, "unif_ce": tv_ce})
     return alerts
 
 
@@ -228,20 +259,23 @@ def main() -> None:
         tv_critic_passes=args.tv_critic_passes,
     )
 
+    dev = jax.devices()[0]
     ap = load_safetensors_params(args.init_actor, actor_cfg, strict=True) if args.init_actor else init_model_params(actor_cfg, seed=args.seed)
     qp = load_safetensors_params(args.init_privq, privq_cfg, strict=True) if args.init_privq else init_model_params(privq_cfg, seed=args.seed + 1)
     print(f"[MODEL] Actor={count_params(ap):,} | PrivQ={count_params(qp):,}", flush=True)
 
-    # Frozen anchor league pool (starts with S1 anchor; appends best promoted Stage-2 checkpoints!)
-    s1_ref = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True) if args.league_ckpt else jax.tree.map(jnp.copy, ap)
+    # Frozen anchor league pool (committed to active device so rotating opponents never recompile!)
+    s1_ref_raw = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True) if args.league_ckpt else jax.tree.map(jnp.copy, ap)
+    s1_ref = jax.device_put(s1_ref_raw, dev)
     league_pool = [s1_ref] if args.frozen_league_frac > 0.0 else []
     best_s1_pl120 = -1.0e9
 
-    need_aux_cohort = (args.fork_max_count > 0) or (args.eval_every > 0)
+    # Allocate 2 dedicated aux cohorts when mid-eval is enabled for 2-cohort CPU-TPU eval ping-pong!
+    aux_cohorts = 2 if args.eval_every > 0 else (1 if args.fork_max_count > 0 else 0)
     pool = mext.MahCuTpuPool(
         args.tables_dir,
         args.batch_per_cohort,
-        args.num_cohorts + (1 if need_aux_cohort else 0),
+        args.num_cohorts + aux_cohorts,
         args.cpu_threads,
         args.seed,
         0,
@@ -251,7 +285,7 @@ def main() -> None:
         pool.reset_cohort(c, True)
 
     tr_ops, ro_ops = make_kernel_ops(backend)
-    state = make_initial_train_state(ap, qp, actor_cfg, privq_cfg, seed=args.seed + 7)
+    state = make_initial_train_state(ap, qp, actor_cfg, privq_cfg, seed=args.seed + 7, device=dev)
     trainer = Hydra3TpuTrainer(
         actor_cfg,
         privq_cfg,
@@ -259,6 +293,7 @@ def main() -> None:
         pack_steps=args.pack_steps,
         kernel_ops=tr_ops,
         rollout_kernel_ops=ro_ops,
+        device=dev,
         seed=args.seed,
     )
 
@@ -288,6 +323,7 @@ def main() -> None:
 
         pending_save = save_executor.submit(_write_all)
 
+    alert_hist: list[dict[str, float]] = []
     try:
         for gen in range(args.start_gen, args.gens + 1):
             # Rotate frozen league opponent: 50% S1 anchor, 50% best Stage-2 snapshots once populated
@@ -303,7 +339,10 @@ def main() -> None:
             m["total_decisions"] = float(total_decs)
             m["wall_s"] = time.perf_counter() - t_run0
 
-            alerts = _check_alerts(m)
+            alerts = _check_alerts(m, alert_hist)
+            alert_hist.append(m)
+            if len(alert_hist) > 20:
+                alert_hist.pop(0)
             with metrics_path.open("a") as f:
                 f.write(json.dumps(m) + "\n")
             if alerts:
@@ -348,9 +387,11 @@ def main() -> None:
                     actor_cfg,
                     pool,
                     cohort=args.num_cohorts,
+                    cohort2=args.num_cohorts + 1,
                     eval_seed=args.eval_seed,
                     num_quads_per_dir=args.eval_quads_per_dir,
                     rollout_kernel_ops=ro_ops,
+                    device=dev,
                 )
                 ev_res["gen"] = int(gen)
                 ev_res["opp_type"] = "s1_h2h"
@@ -372,7 +413,7 @@ def main() -> None:
                         (out_dir / "privq.ema.best.safetensors", q_ema_np),
                     ])
                     if league_pool and ev_res["arena_pl120"] > 2.0:
-                        league_pool.append(jax.tree.map(jnp.copy, state.actor_ema))
+                        league_pool.append(jax.device_put(jax.tree.map(jnp.copy, state.actor_ema), dev))
                         if len(league_pool) > 5:
                             league_pool.pop(1)  # keep index 0 = S1 anchor + 4 latest best snapshots!
     finally:

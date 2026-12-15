@@ -41,47 +41,40 @@ def _t_crit_95(df: int) -> float:
     return z + g1 / df + g2 / (df * df)
 
 
-def evaluate_h2h_tpu(
-    hero_params: ParamsDict,
-    opp_params: ParamsDict,
-    actor_cfg: V72ModelConfig,
-    pool: Any,
-    *,
-    cohort: int = 2,
-    eval_seed: int = 81000,
-    num_quads_per_dir: int = 256,
-    rollout_kernel_ops: dict[str, Any] | None = None,
-    device: jax.Device | None = None,
-) -> dict[str, Any]:
-    """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total)."""
-    t0 = time.perf_counter()
-    dev = device or jax.devices()[0]
-    B = int(pool.batch_per_cohort)
-    assert B % 4 == 0
-    quads_per_wave = B // 4
-    n_waves = max(1, (num_quads_per_dir + quads_per_wave - 1) // quads_per_wave)
-    actual_quads = n_waves * quads_per_wave
-    rkops = rollout_kernel_ops or {}
+_EVAL_JIT_CACHE: dict[tuple[Any, ...], Any] = {}
+_PACK_WEIGHTS_CACHE: dict[tuple[Any, ...], Any] = {}
 
-    # Pre-stack 6-layer rollout weights ONCE (eliminates up to 12,000x 26.1 MiB weight copies!)
-    mega = rkops.get("rollout_mega_6l")
-    if (
-        mega is not None
-        and hasattr(mega, "pack_weights")
-        and actor_cfg.depth == 6
-        and actor_cfg.rec_loops == 1
-        and actor_cfg.enable_attn_res
-        and actor_cfg.enable_graph_bias
-    ):
-        hero_ro: ParamsDict = {**hero_params, "_stacked_rollout_w": mega.pack_weights(hero_params, actor_cfg)}
-        opp_ro: ParamsDict = {**opp_params, "_stacked_rollout_w": mega.pack_weights(opp_params, actor_cfg)}
-    else:
-        hero_ro = hero_params
-        opp_ro = opp_params
+
+def _rkops_cache_key(rkops: dict[str, Any]) -> tuple[tuple[str, int], ...]:
+    return tuple(sorted((str(k), id(v)) for k, v in rkops.items()))
+
+
+def _get_pack_weights_fn(actor_cfg: V72ModelConfig, mega: Any, platform: str) -> Any:
+    key = (actor_cfg, id(mega), platform)
+    fn = _PACK_WEIGHTS_CACHE.get(key)
+    if fn is None:
+        fn = jax.jit(lambda p: mega.pack_weights(p, actor_cfg))
+        _PACK_WEIGHTS_CACHE[key] = fn
+    return fn
+
+
+def _get_dual_greedy_step_fn(
+    actor_cfg: V72ModelConfig,
+    batch_size: int,
+    rkops: dict[str, Any],
+    platform: str,
+) -> Any:
+    """Module-level cached JIT for bidirectional greedy eval (eliminates ~45s recompile/eval!)."""
+    B = int(batch_size)
+    key = (actor_cfg, B, _rkops_cache_key(rkops), platform)
+    fn = _EVAL_JIT_CACHE.get(key)
+    if fn is not None:
+        return fn
 
     use_compact = B >= 64
     B_maj = min(B, ((int(math.ceil(B * 0.85)) + 11) // 12) * 12) if use_compact else B
     B_min = min(B, ((int(math.ceil(B * 0.375)) + 11) // 12) * 12) if use_compact else B
+    rkops_frozen = dict(rkops)
 
     @jax.jit
     def _dual_greedy_step(
@@ -102,12 +95,12 @@ def evaluate_h2h_tpu(
             ma_o = forward_model(
                 major_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
                 cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
             )
             mi_o = forward_model(
                 minor_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
                 cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
             )
             return jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
 
@@ -122,12 +115,12 @@ def evaluate_h2h_tpu(
                 ma_sub = forward_model(
                     major_p, actor_cfg, tok[idx_maj], events_u32=ev[idx_maj], event_lens=el[idx_maj],
                     desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_maj], legal_counts=lcs[idx_maj],
-                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
                 ).action_logits
                 mi_sub = forward_model(
                     minor_p, actor_cfg, tok[idx_min], events_u32=ev[idx_min], event_lens=el[idx_min],
                     desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_min], legal_counts=lcs[idx_min],
-                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
                 ).action_logits
                 l_maj = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_maj].set(ma_sub)
                 l_min = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_min].set(mi_sub)
@@ -142,7 +135,202 @@ def evaluate_h2h_tpu(
         masked = jnp.where(valid_bk, logits, -1.0e30)
         return jnp.argmax(masked, axis=-1).astype(jnp.int32)
 
+    _EVAL_JIT_CACHE[key] = _dual_greedy_step
+    return _dual_greedy_step
+
+
+def evaluate_h2h_tpu(
+    hero_params: ParamsDict,
+    opp_params: ParamsDict,
+    actor_cfg: V72ModelConfig,
+    pool: Any,
+    *,
+    cohort: int = 2,
+    cohort2: int | None = None,
+    eval_seed: int = 81000,
+    num_quads_per_dir: int = 256,
+    rollout_kernel_ops: dict[str, Any] | None = None,
+    device: jax.Device | None = None,
+) -> dict[str, Any]:
+    """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total).
+
+    Uses a module-level JIT cache (0 recompiles across directions and mid-evals) and
+    2-cohort CPU-TPU ping-pong overlap whenever a second dedicated cohort is available.
+    """
+    t0 = time.perf_counter()
+    dev = device or jax.devices()[0]
+    is_cpu = dev.platform == "cpu"
+    B = int(pool.batch_per_cohort)
+    assert B % 4 == 0
+    quads_per_wave = B // 4
+    n_waves = max(1, (num_quads_per_dir + quads_per_wave - 1) // quads_per_wave)
+    actual_quads = n_waves * quads_per_wave
+    rkops = rollout_kernel_ops or {}
+
+    # Commit both param dicts to `dev` so 1v3 (opp, hero) and 3v1 (hero, opp) share ONE executable!
+    hero_p = jax.device_put(hero_params, dev)
+    opp_p = jax.device_put(opp_params, dev)
+
+    # Pre-stack 6-layer rollout weights ONCE via cached JIT (eliminates up to 12,000x 26.1 MiB copies!)
+    mega = rkops.get("rollout_mega_6l")
+    if (
+        mega is not None
+        and hasattr(mega, "pack_weights")
+        and actor_cfg.depth == 6
+        and actor_cfg.rec_loops == 1
+        and actor_cfg.enable_attn_res
+        and actor_cfg.enable_graph_bias
+    ):
+        pack_fn = _get_pack_weights_fn(actor_cfg, mega, dev.platform)
+        hero_ro: ParamsDict = {**hero_p, "_stacked_rollout_w": pack_fn(hero_p)}
+        opp_ro: ParamsDict = {**opp_p, "_stacked_rollout_w": pack_fn(opp_p)}
+    else:
+        hero_ro = hero_p
+        opp_ro = opp_p
+
+    _dual_greedy_step = _get_dual_greedy_step_fn(actor_cfg, B, rkops, dev.platform)
+
     seat_rot = np.arange(B, dtype=np.int32) & 3  # game 4*q+k has hero (1v3) or opp (3v1) at seat k
+    jobs: list[tuple[int, int]] = [(direction, w) for direction in (0, 1) for w in range(n_waves)]
+
+    if cohort2 is None and int(getattr(pool, "num_cohorts", cohort + 1)) > cohort + 1:
+        cohort2 = cohort + 1
+    use_pingpong = (cohort2 is not None) and (cohort2 != cohort) and (len(jobs) >= 2)
+    cohorts = [cohort, cohort2] if use_pingpong else [cohort]
+    n_slots = len(cohorts)
+
+    hero_ranks = np.zeros(4, dtype=np.int64)
+    hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
+    total_kyokus = 0
+
+    def _prep_step_inputs(
+        c: int, direction: int
+    ) -> tuple[ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray]:
+        v = pool.views(c)
+        actor_seat = v["actor_seat"]
+        if direction == 0:
+            is_hero = (actor_seat == seat_rot)
+            major_p, minor_p, use_minor = opp_ro, hero_ro, is_hero
+        else:
+            is_hero = (actor_seat != seat_rot)
+            major_p, minor_p, use_minor = hero_ro, opp_ro, ~is_hero
+        raw_in = (
+            v["tok_pub_u16"],
+            v["events_u32"],
+            np.asarray(v["event_lens"], dtype=np.int32),
+            v["desc_compact"],
+            v["cand_game_id"],
+            np.asarray(v["cand_offsets"], dtype=np.int32),
+            np.asarray(v["legal_counts"], dtype=np.int32),
+            use_minor,
+        )
+        d_in = jax.device_put(raw_in, dev, may_alias=False) if is_cpu else jax.device_put(raw_in, dev)
+        return major_p, minor_p, d_in, is_hero
+
+    job_iter = iter(jobs)
+    slot_job: list[tuple[int, int] | None] = [None] * n_slots
+    slot_ranks: list[np.ndarray] = [np.full((B, 4), -1, dtype=np.int32) for _ in range(n_slots)]
+    slot_done: list[np.ndarray] = [np.zeros((B,), dtype=np.bool_) for _ in range(n_slots)]
+    slot_steps: list[int] = [0] * n_slots
+    slot_ready_in: list[tuple[ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray] | None] = [None] * n_slots
+    slot_pending: list[tuple[jax.Array, np.ndarray] | None] = [None] * n_slots
+    completed_ranks: dict[tuple[int, int], np.ndarray] = {}
+
+    def _load_next_job(s: int) -> bool:
+        nxt = next(job_iter, None)
+        if nxt is None:
+            slot_job[s] = None
+            slot_ready_in[s] = None
+            slot_pending[s] = None
+            return False
+        direction, w = nxt
+        c = cohorts[s]
+        pool.reset_eval_quads(c, int(eval_seed), int(w * quads_per_wave), False)
+        slot_job[s] = nxt
+        slot_ranks[s] = np.full((B, 4), -1, dtype=np.int32)
+        slot_done[s] = np.zeros((B,), dtype=np.bool_)
+        slot_steps[s] = 0
+        slot_ready_in[s] = _prep_step_inputs(c, direction)
+        slot_pending[s] = None
+        return True
+
+    def _launch_slot(s: int) -> None:
+        inp = slot_ready_in[s]
+        if inp is not None:
+            major_p, minor_p, d_in, is_hero = inp
+            ch_d = _dual_greedy_step(major_p, minor_p, *d_in)
+            slot_pending[s] = (ch_d, is_hero)
+            slot_ready_in[s] = None
+
+    def _finish_step_slot(s: int) -> None:
+        nonlocal hero_call_opps, hero_calls, hero_riichi_opps, hero_riichis
+        nonlocal hero_win_opps, hero_wins, total_kyokus
+        pend = slot_pending[s]
+        if pend is None:
+            return
+        ch_d, is_hero = pend
+        slot_pending[s] = None
+        c = cohorts[s]
+        job = slot_job[s]
+        assert job is not None
+        direction, _w = job
+        ch_local = np.asarray(jax.device_get(ch_d), dtype=np.int32)
+        v = pool.views(c)
+        offs = v["cand_offsets"]
+        lcs = v["legal_counts"]
+        act_ids = v["cand_action_id"]
+        done_mask = slot_done[s]
+        acts = np.zeros((B,), dtype=np.int32)
+        alive = (~done_mask) & (lcs > 0)
+        if np.any(alive):
+            aidx = np.flatnonzero(alive)
+            acts[aidx] = act_ids[offs[aidx] + ch_local[aidx]].astype(np.int32)
+        pool.step_and_encode(c, acts, False, False)
+        vn = pool.views(c)
+
+        # Accumulate hero combat style stats on hero turns
+        h_alive = alive & is_hero
+        if np.any(h_alive):
+            hero_call_opps += int(np.sum(vn["step_call_opp"][h_alive]))
+            hero_calls += int(np.sum(vn["step_call_chosen"][h_alive]))
+            hero_riichi_opps += int(np.sum(vn["step_riichi_opp"][h_alive]))
+            hero_riichis += int(np.sum(vn["step_riichi_ch"][h_alive]))
+            hero_win_opps += int(np.sum(vn["step_win_legal"][h_alive]))
+            hero_wins += int(np.sum(vn["step_win_chosen"][h_alive]))
+        total_kyokus += int(np.sum(vn["kyoku_done"]))
+
+        newly = (vn["term_done"] > 0) & (~done_mask)
+        if np.any(newly):
+            nidx = np.flatnonzero(newly)
+            slot_ranks[s][nidx] = vn["term_rank4"][nidx]
+            done_mask[nidx] = True
+
+        slot_steps[s] += 1
+        if np.all(done_mask) or slot_steps[s] >= 3000:
+            completed_ranks[job] = slot_ranks[s].copy()
+            _load_next_job(s)
+        else:
+            slot_ready_in[s] = _prep_step_inputs(c, direction)
+
+    for s in range(n_slots):
+        _load_next_job(s)
+
+    if n_slots == 2:
+        # 2-cohort CPU-TPU ping-pong: keep TPU executing slot `cur` while Genoa CPU steps `other`!
+        _launch_slot(0)
+        cur = 1
+        while any(j is not None for j in slot_job):
+            other = 1 - cur
+            if slot_ready_in[cur] is not None:
+                _launch_slot(cur)
+            if slot_pending[other] is not None:
+                _finish_step_slot(other)
+            cur = other
+    else:
+        while slot_job[0] is not None:
+            _launch_slot(0)
+            _finish_step_slot(0)
+
     quad_pl120_1v3: list[float] = []
     quad_pl120_3v1: list[float] = []
     quad_pt7d_1v3: list[float] = []
@@ -151,69 +339,10 @@ def evaluate_h2h_tpu(
     quad_pt9d_3v1: list[float] = []
     quad_mr_1v3: list[float] = []
     quad_mr_3v1: list[float] = []
-    hero_ranks = np.zeros(4, dtype=np.int64)
-    hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
-    total_kyokus = 0
 
     for direction in (0, 1):  # 0 = 1v3 (1 hero vs 3 opp), 1 = 3v1 (3 hero vs 1 opp)
         for w in range(n_waves):
-            pool.reset_eval_quads(cohort, int(eval_seed), int(w * quads_per_wave), False)
-            final_ranks = np.full((B, 4), -1, dtype=np.int32)
-            done_mask = np.zeros((B,), dtype=np.bool_)
-
-            for _ in range(3000):
-                if np.all(done_mask):
-                    break
-                v = pool.views(cohort)
-                actor_seat = v["actor_seat"]
-                if direction == 0:
-                    is_hero = (actor_seat == seat_rot)
-                    major_p, minor_p, use_minor = opp_ro, hero_ro, is_hero
-                else:
-                    is_hero = (actor_seat != seat_rot)
-                    major_p, minor_p, use_minor = hero_ro, opp_ro, ~is_hero
-                d_in = jax.device_put(
-                    (
-                        v["tok_pub_u16"].copy(),
-                        v["events_u32"].copy(),
-                        v["event_lens"].astype(np.int32, copy=True),
-                        v["desc_compact"].copy(),
-                        v["cand_game_id"].copy(),
-                        v["cand_offsets"].astype(np.int32, copy=True),
-                        v["legal_counts"].astype(np.int32, copy=True),
-                        use_minor,
-                    ),
-                    dev,
-                )
-                ch_local = np.asarray(jax.device_get(_dual_greedy_step(major_p, minor_p, *d_in)), dtype=np.int32)
-                offs = v["cand_offsets"]
-                lcs = v["legal_counts"]
-                act_ids = v["cand_action_id"]
-                acts = np.zeros((B,), dtype=np.int32)
-                alive = (~done_mask) & (lcs > 0)
-                if np.any(alive):
-                    aidx = np.flatnonzero(alive)
-                    acts[aidx] = act_ids[offs[aidx] + ch_local[aidx]].astype(np.int32)
-                pool.step_and_encode(cohort, acts, False, False)
-                vn = pool.views(cohort)
-
-                # Accumulate hero combat style stats on hero turns
-                h_alive = alive & is_hero
-                if np.any(h_alive):
-                    hero_call_opps += int(np.sum(vn["step_call_opp"][h_alive]))
-                    hero_calls += int(np.sum(vn["step_call_chosen"][h_alive]))
-                    hero_riichi_opps += int(np.sum(vn["step_riichi_opp"][h_alive]))
-                    hero_riichis += int(np.sum(vn["step_riichi_ch"][h_alive]))
-                    hero_win_opps += int(np.sum(vn["step_win_legal"][h_alive]))
-                    hero_wins += int(np.sum(vn["step_win_chosen"][h_alive]))
-                total_kyokus += int(np.sum(vn["kyoku_done"]))
-
-                newly = (vn["term_done"] > 0) & (~done_mask)
-                if np.any(newly):
-                    nidx = np.flatnonzero(newly)
-                    final_ranks[nidx] = vn["term_rank4"][nidx]
-                    done_mask[nidx] = True
-
+            final_ranks = completed_ranks[(direction, w)]
             # Aggregate per duplicate-deal quad (4 games per quad).
             # Direction 0 (1v3): unique seat k is Hero -> Hero's 1-seat payout.
             # Direction 1 (3v1): unique seat k is Opponent -> Opponent's 1-seat payout

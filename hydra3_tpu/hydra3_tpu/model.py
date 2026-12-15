@@ -117,8 +117,24 @@ def event_gru_forward(
     gru_fp32_matmul: bool = False,
     custom_gru_fn: Any = None,
     custom_gru_tb_fn: Any = None,
+    custom_gru_fused_fn: Any = None,
 ) -> jax.Array:
     """Exact bit-faithful Hydra3 v7.2 Event-GRU front-end -> [B, 39, W] BF16."""
+    if custom_gru_fused_fn is not None and (not gru_fp32_matmul):
+        return custom_gru_fused_fn(
+            events_u32,
+            event_lens,
+            params["event_gru.emb_table"],
+            params["event_gru.dw1_w"],
+            params["event_gru.dw1_b"],
+            params["event_gru.dw2_w"],
+            params["event_gru.dw2_b"],
+            params["event_gru.gru_wx"],
+            params["event_gru.gru_wh"],
+            params["event_gru.gru_bx"],
+            params["event_gru.gru_bh"],
+            params["event_gru.w_out_proj"],
+        )
     B, T = events_u32.shape
     lens = jnp.clip(event_lens.astype(jnp.int32), 0, T)
     emb = _f32(params["event_gru.emb_table"])
@@ -364,6 +380,7 @@ def backbone_forward(
             gru_fp32_matmul=gru_fp32_matmul,
             custom_gru_fn=ops.get("event_gru_recurrence"),
             custom_gru_tb_fn=ops.get("event_gru_tb"),
+            custom_gru_fused_fn=ops.get("event_gru_fused"),
         )
 
     # 2. Stem: spatial proj (with zero-concat Split-Stem PrivQ fast path) -> 3-way add -> RMSNorm
@@ -396,6 +413,17 @@ def backbone_forward(
     # 3. Transformer layers with Block-AttnRes & optional recurrent loop core
     eff_d = cfg.eff_depth
     attnres_kernel = ops.get("attnres") or _block_attnres
+
+    # Wave-7 Rank 2 Vertical 2x3L Training Backbone (5.94x HBM cut, 0 XLU in Attn, FP32 VMEM d_res accum)
+    backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
+    if (
+        backbone_vert is not None
+        and cfg.depth == 6
+        and cfg.rec_loops == 1
+        and cfg.enable_attn_res
+        and cfg.enable_graph_bias
+    ):
+        return backbone_vert(params, cfg, res_0)
 
     # Wave-5/6 SOL Fused Backbone (3-game [128,128] Dual-Head Attn + Fused AttnRes/RMSNorm/ResAdd)
     use_fused_w56 = (
@@ -1208,32 +1236,59 @@ def forward_model(
         kernel_ops=kernel_ops,
     )
 
+    ops = kernel_ops or {}
     action_logits = None
     q_rank4_logits = None
     regret_logits = None
     if chosen_desc_i8 is not None:
-        action_logits, q_rank4_logits, regret_logits = edit_scorer_chosen_forward(
-            params,
-            cfg,
-            encoded,
-            chosen_desc_i8,
-            u4=u4,
-            emit_regret_head=emit_regret_head,
-        )
+        chosen_fn = ops.get("edit_scorer_chosen")
+        if chosen_fn is not None:
+            action_logits, q_rank4_logits, regret_logits = chosen_fn(
+                params,
+                cfg,
+                encoded,
+                chosen_desc_i8,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+            )
+        else:
+            action_logits, q_rank4_logits, regret_logits = edit_scorer_chosen_forward(
+                params,
+                cfg,
+                encoded,
+                chosen_desc_i8,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+            )
     elif desc_i8 is not None and cand_game_id is not None:
-        action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
-            params,
-            cfg,
-            encoded,
-            desc_i8,
-            cand_game_id,
-            cand_offsets=cand_offsets,
-            legal_counts=legal_counts,
-            return_dense_bk=return_dense_bk,
-            u4=u4,
-            emit_regret_head=emit_regret_head,
-            custom_gather_fn=(kernel_ops or {}).get("edit_scorer_gather"),
-        )
+        all_k_fn = ops.get("edit_scorer_all_k")
+        if all_k_fn is not None:
+            action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                params,
+                cfg,
+                encoded,
+                desc_i8,
+                cand_game_id,
+                cand_offsets=cand_offsets,
+                legal_counts=legal_counts,
+                return_dense_bk=return_dense_bk,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+            )
+        else:
+            action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
+                params,
+                cfg,
+                encoded,
+                desc_i8,
+                cand_game_id,
+                cand_offsets=cand_offsets,
+                legal_counts=legal_counts,
+                return_dense_bk=return_dense_bk,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+                custom_gather_fn=ops.get("edit_scorer_gather"),
+            )
 
     rank4_logits = None
     hlgauss_logits = None

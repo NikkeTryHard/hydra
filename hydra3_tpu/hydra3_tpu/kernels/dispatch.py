@@ -1,7 +1,9 @@
-"""Clean hardware-gated kernel dispatch for Tier-1 (XLA), Tier-1.5, and Tier-2 Wave-5/6 Pallas TPU."""
+"""Clean hardware-gated kernel dispatch for Tier-1 (XLA), Tier-1.5, and Tier-2 Wave-7 Pallas TPU."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ..config import KernelBackend, build_edge_type_39x39
@@ -15,9 +17,59 @@ from .attn_s39_packed import (
     unpack_games_6_3d,
 )
 from .attnres_fused import make_attnres_fused_op
-from .event_gru_vmem import make_event_gru_vmem_op, make_event_gru_vmem_tb_op
+from .backbone_vert_train import make_backbone_vert_train_op
+from .edit_scorer_sc import make_edit_scorer_ops
+from .event_gru_vmem import (
+    make_event_gru_fused_vmem_op,
+    make_event_gru_vmem_op,
+    make_event_gru_vmem_tb_op,
+)
 from .ffn_selremat import make_ffn_fused_ar_op, make_ffn_selremat_op
 from .rollout_mega_6l import make_rollout_mega_6l_op
+
+
+@dataclass(frozen=True)
+class KernelOps:
+    """Typed view of active Pallas Mosaic TPU kernel operators."""
+
+    backbone_vert_fn: Callable[..., Any] | None = None
+    attn3_fused_ar: Callable[..., Any] | None = None
+    ffn_fused_ar: Callable[..., Any] | None = None
+    attnres: Callable[..., Any] | None = None
+    rollout_mega_6l: Callable[..., Any] | None = None
+    event_gru_fused: Callable[..., Any] | None = None
+    event_gru_tb: Callable[..., Any] | None = None
+    event_gru_recurrence: Callable[..., Any] | None = None
+    edit_scorer_all_k: Callable[..., Any] | None = None
+    edit_scorer_chosen: Callable[..., Any] | None = None
+    edit_scorer_gather: Callable[..., Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.backbone_vert_fn is not None:
+            out["backbone_vert_train"] = self.backbone_vert_fn
+            out["backbone_vert_fn"] = self.backbone_vert_fn
+        if self.attn3_fused_ar is not None:
+            out["attn3_fused_ar"] = self.attn3_fused_ar
+        if self.ffn_fused_ar is not None:
+            out["ffn_fused_ar"] = self.ffn_fused_ar
+        if self.attnres is not None:
+            out["attnres"] = self.attnres
+        if self.rollout_mega_6l is not None:
+            out["rollout_mega_6l"] = self.rollout_mega_6l
+        if self.event_gru_fused is not None:
+            out["event_gru_fused"] = self.event_gru_fused
+        if self.event_gru_tb is not None:
+            out["event_gru_tb"] = self.event_gru_tb
+        if self.event_gru_recurrence is not None:
+            out["event_gru_recurrence"] = self.event_gru_recurrence
+        if self.edit_scorer_all_k is not None:
+            out["edit_scorer_all_k"] = self.edit_scorer_all_k
+        if self.edit_scorer_chosen is not None:
+            out["edit_scorer_chosen"] = self.edit_scorer_chosen
+        if self.edit_scorer_gather is not None:
+            out["edit_scorer_gather"] = self.edit_scorer_gather
+        return out
 
 
 def make_kernel_ops(
@@ -28,10 +80,11 @@ def make_kernel_ops(
     """Return (train_kernel_ops, rollout_kernel_ops) for the requested tier.
 
     - "xla"    : Pure JAX/XLA Tier-1 baseline.
-    - "tier15" : Wave-5/6 fused Block-AttnRes + 3-game Dual-Head Attention (`attn3_fused_ar`)
-                 + fused Block-AttnRes + SwiGLU SelRemat (`ffn_fused_ar`) + K3C `attnres`
-                 (for `sub_fin`) + legacy standalone ops for backwards compatibility;
-                 Kernel 3B (3-game Dual-Head 6-Layer Vertical VMEM Rollout Mega with
+    - "tier15" : Wave-7 Zero-XLU 2-SB Dual-Head 2x3L Vertical Training Backbone
+                 (`backbone_vert_train` / `backbone_vert_fn`) + per-layer Wave-7 Zero-XLU
+                 fused Block-AttnRes Attention (`attn3_fused_ar`) & Zero-Spill SwiGLU
+                 SelRemat (`ffn_fused_ar`) + K3C `attnres` + legacy standalone ops;
+                 Kernel 3B (Wave-7 Zero-XLU 2-SB 6-Layer Vertical VMEM Rollout Mega with
                  `.pack_weights`) for inference.
     - "tier2"  : Tier-1.5 + Kernel 2 (VMEM-Pinned Native Time-Major 72-Step Chunked Event-GRU
                  `event_gru_tb` + legacy `event_gru_recurrence`).
@@ -39,8 +92,12 @@ def make_kernel_ops(
     if backend == "xla":
         return {}, {}
     edge_np = build_edge_type_39x39()
+    vert_op = make_backbone_vert_train_op(edge_np, interpret=interpret)
     train_ops: dict[str, Any] = {
-        # Wave-5/6 SOL fused training kernels
+        # Wave-7 Rank 2: 2x3L vertical multi-layer training backbone (5.94x less HBM!)
+        "backbone_vert_train": vert_op,
+        "backbone_vert_fn": vert_op,
+        # Wave-7 Rank 1: Zero-XLU 2-SB Dual-Head fused per-layer training kernels
         "attn3_fused_ar": make_attn3_fused_ar_op(edge_np, interpret=interpret),
         "ffn_fused_ar": make_ffn_fused_ar_op(interpret=interpret),
         "pack_games_3": pack_games_3_3d,
@@ -57,12 +114,18 @@ def make_kernel_ops(
         "rollout_mega_6l": make_rollout_mega_6l_op(edge_np, interpret=interpret),
     }
     if backend == "tier2":
+        gru_fused_op = make_event_gru_fused_vmem_op(interpret=interpret)
         gru_tb_op = make_event_gru_vmem_tb_op(interpret=interpret)
         gru_op = make_event_gru_vmem_op(interpret=interpret)
+        train_ops["event_gru_fused"] = gru_fused_op
+        rollout_ops["event_gru_fused"] = gru_fused_op
         train_ops["event_gru_tb"] = gru_tb_op
         rollout_ops["event_gru_tb"] = gru_tb_op
         train_ops["event_gru_recurrence"] = gru_op
         rollout_ops["event_gru_recurrence"] = gru_op
+        sc_ops = make_edit_scorer_ops(compact_mult=16)
+        train_ops.update(sc_ops)
+        rollout_ops.update(sc_ops)
     elif backend != "tier15":
         raise ValueError(f"Unknown kernel backend: {backend!r}")
     return train_ops, rollout_ops

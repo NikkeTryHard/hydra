@@ -13,11 +13,51 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
+
+
+_DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
+
+
+@jax.jit(donate_argnums=(0,))
+def _slab_update_slot_jit(
+    slab: "CriticReplayGroup",
+    gen_slab: "CriticReplayGroup",
+    start_group: jax.Array,
+) -> "CriticReplayGroup":
+    """In-place donated HBM slice write of one generation [G, B_micro, ...] into [R*G, B_micro, ...]."""
+    return jax.tree.map(
+        lambda dst, src: lax.dynamic_update_slice_in_dim(dst, src, start_group, axis=0),
+        slab,
+        gen_slab,
+    )
+
+
+@jax.jit(donate_argnums=(0,))
+def _tv_ring_update_chunk_jit(
+    ring: tuple[jax.Array, ...],
+    chunk_raw: tuple[jax.Array, ...],
+    start_idx: jax.Array,
+) -> tuple[jax.Array, ...]:
+    """In-place donated HBM delta update of one fixed-size chunk into [cap, ...] TV ring."""
+    c_items = (
+        lax.bitcast_convert_type(chunk_raw[0], jnp.bfloat16),
+        lax.bitcast_convert_type(chunk_raw[1], jnp.bfloat16),
+        chunk_raw[2],
+        chunk_raw[3],
+        chunk_raw[4],
+        chunk_raw[5],
+        chunk_raw[6],
+    )
+    return tuple(
+        lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0)
+        for r, c in zip(ring, c_items)
+    )
 
 
 class CriticReplayGroup(NamedTuple):
@@ -67,6 +107,101 @@ class CriticReplayRing:
         else:
             idx = rng.choice(len(flat), size=count, replace=True)
         return [flat[int(i)] for i in idx]
+
+
+class ContiguousCriticReplayRing:
+    """Zero-copy contiguous On-HBM circular slab `[max_gens * groups_per_gen, B_micro, ...]`.
+
+    Eliminates per-pass `_stack_slice` HBM copies (~3.5 GB/gen) by maintaining a single
+    pre-allocated contiguous HBM slab updated in-place via donated `dynamic_update_slice_in_dim`
+    and indexed directly inside `lax.scan` via `dynamic_index_in_dim`.
+
+    Memory footprint for `B_micro=2048, groups_per_gen=32`:
+      - 16.59 MiB/group -> 531.0 MiB/gen
+      - `max_gens=4`: 2.074 GiB (~8.3% of 25 GiB free v6e HBM)
+      - `max_gens=8`: 4.148 GiB (~16.6% of 25 GiB free v6e HBM)
+      - `max_gens=0`: empty / 0 bytes allocated (skipped cleanly).
+    """
+
+    def __init__(
+        self,
+        max_gens: int,
+        groups_per_gen: int,
+        *,
+        max_hbm_bytes: int = _DEFAULT_REPLAY_MAX_HBM_BYTES,
+    ) -> None:
+        self.max_gens = max(0, int(max_gens))
+        self.groups_per_gen = int(groups_per_gen)
+        self.max_hbm_bytes = int(max_hbm_bytes)
+        self._slab: CriticReplayGroup | None = None
+        self._device: jax.Device | None = None
+        self._num_gens: int = 0
+        self._write_idx: int = 0
+        self._last_written_slot: int = 0
+        self._allocated_bytes: int = 0
+
+    @property
+    def num_gens(self) -> int:
+        return self._num_gens
+
+    @property
+    def total_slots(self) -> int:
+        return self.max_gens * self.groups_per_gen
+
+    @property
+    def slab(self) -> CriticReplayGroup | None:
+        return self._slab
+
+    @property
+    def allocated_bytes(self) -> int:
+        return self._allocated_bytes
+
+    def push_generation_slab(self, gen_slab: CriticReplayGroup, device: jax.Device) -> int:
+        """Write one generation `[groups_per_gen, B_micro, ...]` into HBM slab; returns slot idx."""
+        if self.max_gens <= 0:
+            return 0
+        G = self.groups_per_gen
+        assert int(gen_slab.tok_pub_bf16.shape[0]) == G, (
+            f"Expected {G} groups in gen_slab, got {gen_slab.tok_pub_bf16.shape[0]}"
+        )
+        if self._slab is None or self._device != device:
+            total = self.max_gens * G
+            bytes_per_gen = sum(int(x.size) * int(x.dtype.itemsize) for x in jax.tree.leaves(gen_slab))
+            est_bytes = bytes_per_gen * self.max_gens
+            if est_bytes > self.max_hbm_bytes:
+                raise MemoryError(
+                    f"ContiguousCriticReplayRing requires {est_bytes / (1024**3):.2f} GiB HBM "
+                    f"(max_gens={self.max_gens}, G={G}), exceeding guard "
+                    f"{self.max_hbm_bytes / (1024**3):.2f} GiB"
+                )
+            alloc = jax.tree.map(
+                lambda x: jnp.zeros((total,) + x.shape[1:], dtype=x.dtype),
+                gen_slab,
+            )
+            self._slab = jax.device_put(alloc, device)
+            self._device = device
+            self._num_gens = 0
+            self._write_idx = 0
+            self._allocated_bytes = est_bytes
+
+        slot = self._write_idx
+        start_g = jax.device_put(np.int32(slot * G), device)
+        self._slab = _slab_update_slot_jit(self._slab, gen_slab, start_g)
+        self._last_written_slot = slot
+        self._write_idx = (slot + 1) % self.max_gens
+        self._num_gens = min(self._num_gens + 1, self.max_gens)
+        return slot
+
+    def sample_indices(self, count: int, seed: int, device: jax.Device) -> jax.Array:
+        """Sample `count` group indices via Fisher-Yates across filled slots; returns [count] i32."""
+        n_avail = self._num_gens * self.groups_per_gen
+        assert n_avail > 0 and count > 0
+        rng = np.random.default_rng(seed)
+        if count <= n_avail:
+            idx = rng.choice(n_avail, size=count, replace=False).astype(np.int32)
+        else:
+            idx = rng.choice(n_avail, size=count, replace=True).astype(np.int32)
+        return jax.device_put(idx, device)
 
 
 class TerminalVerifiedRing:
@@ -133,6 +268,11 @@ class TerminalVerifiedRing:
         self._dev_cache: tuple[jax.Array, ...] | None = None
         self._dev_cache_ver: int = -1
         self._dev_cache_device: jax.Device | None = None
+        self._v_dirty_start: int = 0
+        self._v_dirty_count: int = 0
+        self._sync_chunk: int = min(512, self.cap)
+        self._sync_full_count: int = 0
+        self._sync_delta_chunks: int = 0
 
     def is_heldout_lane(self, global_lane: int) -> bool:
         """Reserve 1/8 independent game lanes exclusively for read-only held-out TV calibration."""
@@ -262,6 +402,9 @@ class TerminalVerifiedRing:
                     self.v_ch_desc[wp] = self.p_ch_desc[gl, s]
                     self.v_ret[wp] = ret_hero
                     self.v_rk4[wp] = rel_onehot
+                    if self._v_dirty_count == 0:
+                        self._v_dirty_start = wp
+                    self._v_dirty_count = min(self._v_dirty_count + 1, self.cap)
                     self.v_ptr = (wp + 1) % self.cap
                     self.v_fill = min(self.v_fill + 1, self.cap)
                     self.v_committed_total += 1
@@ -289,13 +432,13 @@ class TerminalVerifiedRing:
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         d = jax.device_put(
             (
-                tok_pub_arr[idx].copy(),
-                priv_ex_arr[idx].copy(),
-                ev_arr[idx].copy(),
-                evl_arr[idx].copy(),
-                desc_arr[idx].copy(),
-                ret_arr[idx].copy(),
-                rk4_arr[idx].copy(),
+                tok_pub_arr[idx],
+                priv_ex_arr[idx],
+                ev_arr[idx],
+                evl_arr[idx],
+                desc_arr[idx],
+                ret_arr[idx],
+                rk4_arr[idx],
             ),
             device,
         )
@@ -323,13 +466,13 @@ class TerminalVerifiedRing:
         """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) to TPU with ZERO 64 MB concat!"""
         d = jax.device_put(
             (
-                tok_pub_arr[idx].copy(),
-                priv_ex_arr[idx].copy(),
-                ev_arr[idx].copy(),
-                evl_arr[idx].copy(),
-                desc_arr[idx].copy(),
-                ret_arr[idx].copy(),
-                rk4_arr[idx].copy(),
+                tok_pub_arr[idx],
+                priv_ex_arr[idx],
+                ev_arr[idx],
+                evl_arr[idx],
+                desc_arr[idx],
+                ret_arr[idx],
+                rk4_arr[idx],
             ),
             device,
         )
@@ -344,37 +487,90 @@ class TerminalVerifiedRing:
         )
 
     def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
-        """Cache contiguous split-stem verified ring tensors in TPU HBM (re-syncs only on new commits)."""
+        """Keep fixed-shape `[cap, ...]` verified training ring (`v_*` ONLY) resident in TPU HBM.
+
+        Uses fixed-chunk (`min(512, cap)`, ~4.3 MB/gen) donated in-place `dynamic_update_slice_in_dim`
+        so XLA never recompiles as `v_fill` grows and only newly committed training entries traverse
+        PCIe. Held-out calibration ring `u_*` is never mixed into `_dev_cache`.
+        """
+        is_cpu = device.platform == "cpu"
+
+        def _put_safe(vals: tuple[Any, ...]) -> tuple[jax.Array, ...]:
+            return jax.device_put(vals, device, may_alias=False) if is_cpu else jax.device_put(vals, device)
+
         if (
-            self._dev_cache is not None
-            and self._dev_cache_ver == self.verified_total
-            and self._dev_cache_device == device
+            self._dev_cache is None
+            or self._dev_cache_device != device
+            or self._v_dirty_count >= self.cap
         ):
+            d = _put_safe(
+                (
+                    self.v_tok_pub,
+                    self.v_priv_ex,
+                    self.v_events,
+                    self.v_ev_lens,
+                    self.v_ch_desc,
+                    self.v_ret,
+                    self.v_rk4,
+                )
+            )
+            self._dev_cache = (
+                lax.bitcast_convert_type(d[0], jnp.bfloat16),
+                lax.bitcast_convert_type(d[1], jnp.bfloat16),
+                d[2],
+                d[3],
+                d[4],
+                d[5],
+                d[6],
+            )
+            self._dev_cache_ver = self.v_committed_total
+            self._dev_cache_device = device
+            self._v_dirty_count = 0
+            self._v_dirty_start = self.v_ptr
+            self._sync_full_count += 1
             return self._dev_cache
-        n = max(1, self.v_fill)
-        d = jax.device_put(
-            (
-                self.v_tok_pub[:n].copy(),
-                self.v_priv_ex[:n].copy(),
-                self.v_events[:n].copy(),
-                self.v_ev_lens[:n].copy(),
-                self.v_ch_desc[:n].copy(),
-                self.v_ret[:n].copy(),
-                self.v_rk4[:n].copy(),
-            ),
-            device,
-        )
-        self._dev_cache = (
-            jax.lax.bitcast_convert_type(d[0], jnp.bfloat16),
-            jax.lax.bitcast_convert_type(d[1], jnp.bfloat16),
-            d[2],
-            d[3],
-            d[4],
-            d[5],
-            d[6],
-        )
-        self._dev_cache_ver = self.verified_total
-        self._dev_cache_device = device
+
+        if self._v_dirty_count == 0 and self._dev_cache_ver == self.v_committed_total:
+            return self._dev_cache
+
+        # Delta sync ONLY newly committed training entries in fixed `chunk`-sized slices (0 recompiles!)
+        chunk = self._sync_chunk
+        start = self._v_dirty_start
+        cnt = self._v_dirty_count
+        spans: list[tuple[int, int]] = []
+        if start + cnt <= self.cap:
+            spans.append((start, start + cnt))
+        else:
+            spans.append((start, self.cap))
+            rem = (start + cnt) - self.cap
+            if rem > 0:
+                spans.append((0, rem))
+
+        ring = self._dev_cache
+        for s_lo, s_hi in spans:
+            cur = s_lo
+            while cur < s_hi:
+                p = min(cur, self.cap - chunk)
+                sl = slice(p, p + chunk)
+                c_raw = _put_safe(
+                    (
+                        self.v_tok_pub[sl],
+                        self.v_priv_ex[sl],
+                        self.v_events[sl],
+                        self.v_ev_lens[sl],
+                        self.v_ch_desc[sl],
+                        self.v_ret[sl],
+                        self.v_rk4[sl],
+                    )
+                )
+                ring = _tv_ring_update_chunk_jit(ring, c_raw, jax.device_put(np.int32(p), device))
+                self._sync_delta_chunks += 1
+                cur = p + chunk
+
+        self._dev_cache = ring
+        self._dev_cache_ver = self.v_committed_total
+        self._v_dirty_count = 0
+        self._v_dirty_start = self.v_ptr
         return self._dev_cache
 
     def sample_train_batch(self, batch_size: int, device: jax.Device):
