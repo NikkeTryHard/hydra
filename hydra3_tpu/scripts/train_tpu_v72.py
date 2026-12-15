@@ -76,7 +76,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clip-hi", type=float, default=0.06)
     p.add_argument("--kl-ema-beta", type=float, default=0.02)
     p.add_argument("--kl-old-beta", type=float, default=0.15)
-    p.add_argument("--kl-unif-beta", type=float, default=0.0004)
+    p.add_argument("--kl-unif-beta", type=float, default=0.0003)
+    p.add_argument("--kl-unif-end", type=float, default=0.00015)
+    p.add_argument("--ent-scale-start", type=float, default=0.0)
+    p.add_argument("--ent-scale-end", type=float, default=0.0)
     p.add_argument("--ema-beta", type=float, default=0.98)
     p.add_argument("--alpha-q-start", type=float, default=0.5)
     p.add_argument("--alpha-q-end", type=float, default=1.0)
@@ -170,6 +173,9 @@ def main() -> None:
         kl_ema_beta=args.kl_ema_beta,
         kl_old_beta=args.kl_old_beta,
         kl_unif_beta=args.kl_unif_beta,
+        kl_unif_end=args.kl_unif_end,
+        ent_scale_start=args.ent_scale_start,
+        ent_scale_end=args.ent_scale_end,
         ema_beta=args.ema_beta,
         alpha_q_start=args.alpha_q_start,
         alpha_q_end=args.alpha_q_end,

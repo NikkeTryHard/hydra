@@ -316,6 +316,7 @@ def actor_minibatch_loss(
     b2_danger_u64: jax.Array,      # [B, 3] u64
     alpha_q: jax.Array,            # scalar f32
     ent_scale: jax.Array,          # scalar f32
+    kl_unif_beta: jax.Array | None = None,  # optional scheduled scalar f32
     cand_offsets: jax.Array | None = None,  # [B] i32 (enables zero-scatter dense MXU EditScorer)
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
@@ -450,7 +451,8 @@ def actor_minibatch_loss(
         pg_per_b = -(1.0 - alpha_q) * h_dapo - alpha_q * sum_pold_hq
 
     l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / float(B)
-    ent_w = jnp.where(has_win, 0.0, cat_w_lut[cat] * ent_scale + rl_cfg.kl_unif_beta)
+    ku_b = rl_cfg.kl_unif_beta if kl_unif_beta is None else kl_unif_beta
+    ent_w = jnp.where(has_win, 0.0, cat_w_lut[cat] * ent_scale + ku_b)
     reg_per_b = ent_w * neg_ent_b + rl_cfg.kl_ema_beta * kl_ema_b + rl_cfg.kl_old_beta * kl_old_b
     l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / float(B)
 

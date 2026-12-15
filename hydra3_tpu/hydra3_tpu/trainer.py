@@ -501,6 +501,7 @@ class Hydra3TpuTrainer:
             hlgm_k: jax.Array,
             alpha_q: jax.Array,
             ent_scale: jax.Array,
+            kl_unif: jax.Array,
         ):
             def _loss_fn(p):
                 return actor_minibatch_loss(
@@ -528,6 +529,7 @@ class Hydra3TpuTrainer:
                     b2_danger_u64=pkt_m.b2_danger_u32,
                     alpha_q=alpha_q,
                     ent_scale=ent_scale,
+                    kl_unif_beta=kl_unif,
                     kernel_ops=kops,
                 )
 
@@ -1107,6 +1109,7 @@ class Hydra3TpuTrainer:
             a_lr = jnp.float32(sched["actor_lr"])
             a_aq = jnp.float32(sched["alpha_q"])
             a_es = jnp.float32(sched["ent_scale"])
+            a_ku = jnp.float32(sched["kl_unif"])
             for ep in range(rl_cfg.ppo_epochs):
                 for mb in range(n_mb):
                     g0, g1 = mb * n_grp_mb, (mb + 1) * n_grp_mb
@@ -1116,7 +1119,7 @@ class Hydra3TpuTrainer:
                         g_acc, aux_g = self._actor_accum(
                             g_acc, actor_p, pkts_grps[g], ch_grps[g], old_grps[g],
                             ema_grps[g], q_grps[g], hero_grps[g], adv_grps[g], rk4_grps[g],
-                            hlg_grps[g], hlgm_grps[g], a_aq, a_es,
+                            hlg_grps[g], hlgm_grps[g], a_aq, a_es, a_ku,
                         )
                         aux_list.append(aux_g)
                     mb_aux = self._avg_aux(aux_list)
@@ -1242,6 +1245,7 @@ class Hydra3TpuTrainer:
             "critic_lr": float(sched["critic_lr"]),
             "alpha_q": float(sched["alpha_q"]),
             "ent_scale": float(sched["ent_scale"]),
+            "kl_unif": float(sched["kl_unif"]),
             "kl_old_beta": float(rl_cfg.kl_old_beta),
             "adv_mean": adv_mean_f,
             "adv_std": adv_std_f,

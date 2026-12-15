@@ -248,6 +248,7 @@ class V72RlConfig:
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
     kl_unif_beta: float = 0.0
+    kl_unif_end: float = -1.0
     ent_scale_start: float = 1.0
     ent_scale_end: float = 1.0
     ent_cat_weights: tuple[float, float, float, float] = (4.0e-4, 4.0e-4, 6.0e-4, 2.0e-4)

@@ -337,14 +337,18 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     else:
         critic_lr = scheduled_lr(rl_cfg.critic_lr, rl_cfg.lr_min_ratio, gen, w_crit, rl_cfg.gens)
 
-    # Entropy scale cosine anneal
+    # Entropy scale & kl_unif cosine anneal
+    tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
+    cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
     if rl_cfg.ent_scale_end < 0.0:
         ent_scale = max(0.0, rl_cfg.ent_scale_start)
     else:
-        tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
-        ent_scale = rl_cfg.ent_scale_end + (rl_cfg.ent_scale_start - rl_cfg.ent_scale_end) * 0.5 * (
-            1.0 + math.cos(math.pi * tau_e)
-        )
+        ent_scale = rl_cfg.ent_scale_end + (rl_cfg.ent_scale_start - rl_cfg.ent_scale_end) * cos_e
+
+    if rl_cfg.kl_unif_end < 0.0:
+        kl_unif = max(0.0, rl_cfg.kl_unif_beta)
+    else:
+        kl_unif = rl_cfg.kl_unif_end + (rl_cfg.kl_unif_beta - rl_cfg.kl_unif_end) * cos_e
 
     # alpha_q linear ramp
     if critic_only:
@@ -360,6 +364,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         "actor_lr": actor_lr,
         "critic_lr": critic_lr,
         "ent_scale": ent_scale,
+        "kl_unif": kl_unif,
         "alpha_q": alpha_q,
         "eff_privq_ema": eff_privq_ema,
     }
