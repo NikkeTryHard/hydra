@@ -27,9 +27,11 @@ struct V72EvalConfig {
     bool opp_fp32 = false;  // when opp_type == "v71"/"mortal0308"/"epsilon760", force FP32
     std::string cand_prec = "auto";  // "auto", "fp32", "tf32", "bf16" (ext adapters)
     std::string opp_prec = "auto";  // "auto", "fp32", "tf32", "bf16" (ext adapters)
-    bool use_aivat = false;  // enable baked-in MahCu GPU Factorization-A Tier-0 AIVAT
+    bool use_aivat = false;  // enable baked-in MahCu GPU Factorization-A Tier-0++ AIVAT
     bool bidirectional =
-        false;  // run paired 1v3 + 3v1 on identical quad seeds (net symmetric edge)
+        false;  // run symmetric 1v3 + 3v1 net edge (with independent direction seeds by default)
+    bool indep_dir_seeds =
+        true;  // salt 3v1_opp independently of 1v3 to prevent negative-correlation VR inflation
     std::string json_out;  // optional path to write structured JSON eval summary
     // Optional Rung 1..4 test-time search for candidate (0 => pure 0-ply batched eval)
     int search_rung = 0;  // 0=0-ply, 1=B1+PrivQ, 2=BNet+PrivQ, 3=+DealIn/Oorasu, 4=+FastHalving
@@ -78,9 +80,11 @@ struct V72EvalSummary {
     double rank_rates[4] = {0.25, 0.25, 0.25, 0.25};
     double games_per_sec = 0.0;
 
-    // 95% CIs & quad-level p05/p95 distribution tails
+    // Exact Student-t 95% CIs, Anytime-Valid AsympCS 95% bounds (PL120), & quad p05/p95 tails
     double arena_pl_raw_ci95_lo = 0.0;
     double arena_pl_raw_ci95_hi = 0.0;
+    double arena_pl120_cs95_lo = 0.0;
+    double arena_pl120_cs95_hi = 0.0;
     double arena_pl_raw_p05 = 0.0;
     double arena_pl_raw_p95 = 0.0;
     double pt_7d_ci95_lo = 0.0;
@@ -96,10 +100,14 @@ struct V72EvalSummary {
 
     // AIVAT & bidirectional details
     bool aivat_applied = false;
+    int aivat_k_folds = 0;
     int aivat_active_channels = 0;
     int aivat_worst_channel = -1;
     double aivat_max_abs_z = 0.0;
     double aivat_channel_z[mahcu::kAivatChannels] = {};
+    double aivat_hotelling_t2 = 0.0;
+    double aivat_hotelling_p = 1.0;
+    double aivat_hausman_z = 0.0;
     double aivat_vr_factor = 1.0;
     double wall_sec = 0.0;
     double raw_mean_rank = 2.5;

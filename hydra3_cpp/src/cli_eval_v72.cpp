@@ -32,8 +32,10 @@ void print_eval_v72_usage() {
         "  --cand-temp <T>           Candidate sampling temp (default: 0.0 greedy)\n"
         "  --opp-temp <T>            Opponent sampling temp (default: 0.0 greedy)\n"
         "  --opp-fp32                Run v7.1 opponent in FP32 instead of Bf16Sr\n"
-        "  --aivat                   Enable baked-in MahCu GPU Tier-0 AIVAT variance reduction\n"
-        "  --bidirectional           Run paired 1v3 + 3v1 on identical quad seeds\n"
+        "  --aivat                   Enable baked-in MahCu GPU Tier-0++ AIVAT variance reduction\n"
+        "  --bidirectional           Run symmetric 1v3 + 3v1 (independent direction seeds "
+        "default)\n"
+        "  --legacy-coupled-dir-seed Reuse identical quad seeds across 1v3 and 3v1 (legacy repro)\n"
         "  --json-out <path>         Write structured JSON eval summary to path\n"
         "  --search-rung <0..4>      Candidate test-time search rung (default: 0)\n"
         "  --cand-privq <path>       Candidate PrivQCritic ckpt (for --search-rung >= 1)\n"
@@ -111,6 +113,8 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.use_aivat = true;
         } else if (a == "--bidirectional") {
             cfg.bidirectional = true;
+        } else if (a == "--legacy-coupled-dir-seed") {
+            cfg.indep_dir_seeds = false;
         } else if (a == "--json-out") {
             cfg.json_out = need();
         } else if (a == "--search-rung") {
@@ -186,14 +190,22 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
     );
     if (cfg.use_aivat) {
         std::println(
-            "[eval-v72 AIVAT] applied={} active_ch={} max|z|={:.2f} (ch={}) VR={:.2f}x "
+            "[eval-v72 AIVAT] applied={} K={} active_ch={} max|z|={:.2f} (ch={}) "
+            "T2={:.2f} (p={:.4f}) hausman_z={:+.2f} VR={:.2f}x "
+            "PL120_CS95=[{:+.2f},{:+.2f}] "
             "(pl_raw {:+.4f}+/-{:.4f} -> {:+.4f}+/-{:.4f} | pt7d {:+.2f}+/-{:.2f} -> "
             "{:+.2f}+/-{:.2f})",
             s.aivat_applied ? "yes" : "no",
+            s.aivat_k_folds,
             s.aivat_active_channels,
             s.aivat_max_abs_z,
             s.aivat_worst_channel,
+            s.aivat_hotelling_t2,
+            s.aivat_hotelling_p,
+            s.aivat_hausman_z,
             s.aivat_vr_factor,
+            s.arena_pl120_cs95_lo,
+            s.arena_pl120_cs95_hi,
             s.raw_arena_pl_raw,
             s.raw_arena_pl_raw_se,
             s.arena_pl_raw,

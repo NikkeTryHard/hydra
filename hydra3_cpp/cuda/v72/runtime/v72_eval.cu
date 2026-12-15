@@ -717,6 +717,8 @@ void copy_block_to_summary(const EvalMetricsBlock& b, V72EvalSummary& s) {
     s.mean_score = b.mean_score;
     s.arena_pl_raw_ci95_lo = b.arena_pl_raw_ci95_lo;
     s.arena_pl_raw_ci95_hi = b.arena_pl_raw_ci95_hi;
+    s.arena_pl120_cs95_lo = b.arena_pl120_cs95_lo;
+    s.arena_pl120_cs95_hi = b.arena_pl120_cs95_hi;
     s.arena_pl_raw_p05 = b.arena_pl_raw_p05;
     s.arena_pl_raw_p95 = b.arena_pl_raw_p95;
     s.pt_7d_ci95_lo = b.pt_7d_ci95_lo;
@@ -733,12 +735,16 @@ void copy_block_to_summary(const EvalMetricsBlock& b, V72EvalSummary& s) {
         s.rank_rates[i] = b.rank_rates[i];
     }
     s.aivat_applied = b.aivat_applied;
+    s.aivat_k_folds = b.aivat_k_folds;
     s.aivat_active_channels = b.aivat_active_channels;
     s.aivat_worst_channel = b.aivat_worst_channel;
     s.aivat_max_abs_z = b.aivat_max_abs_z;
     for (int c = 0; c < mahcu::kAivatChannels; ++c) {
         s.aivat_channel_z[c] = b.aivat_channel_z[c];
     }
+    s.aivat_hotelling_t2 = b.aivat_hotelling_t2;
+    s.aivat_hotelling_p = b.aivat_hotelling_p;
+    s.aivat_hausman_z = b.aivat_hausman_z;
     s.aivat_vr_factor = b.aivat_vr_factor;
     s.raw_mean_rank = b.raw_mean_rank;
     s.raw_mean_rank_se = b.raw_mean_rank_se;
@@ -780,6 +786,8 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
           << ",\"arena_pl_raw\":" << b.arena_pl_raw << ",\"arena_pl_raw_se\":" << b.arena_pl_raw_se
           << ",\"arena_pl_raw_ci95_lo\":" << b.arena_pl_raw_ci95_lo
           << ",\"arena_pl_raw_ci95_hi\":" << b.arena_pl_raw_ci95_hi
+          << ",\"arena_pl120_cs95_lo\":" << b.arena_pl120_cs95_lo
+          << ",\"arena_pl120_cs95_hi\":" << b.arena_pl120_cs95_hi
           << ",\"arena_pl_raw_p05\":" << b.arena_pl_raw_p05
           << ",\"arena_pl_raw_p95\":" << b.arena_pl_raw_p95
           << ",\"pt_7d_ci95_lo\":" << b.pt_7d_ci95_lo << ",\"pt_7d_ci95_hi\":" << b.pt_7d_ci95_hi
@@ -792,9 +800,13 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
           << ",\"mean_score\":" << b.mean_score << ",\"rank_rates\":[" << b.rank_rates[0] << ","
           << b.rank_rates[1] << "," << b.rank_rates[2] << "," << b.rank_rates[3] << "]"
           << ",\"aivat_applied\":" << (b.aivat_applied ? "true" : "false")
+          << ",\"aivat_k_folds\":" << b.aivat_k_folds
           << ",\"aivat_active_channels\":" << b.aivat_active_channels
           << ",\"aivat_worst_channel\":" << b.aivat_worst_channel
           << ",\"aivat_max_abs_z\":" << b.aivat_max_abs_z
+          << ",\"aivat_hotelling_t2\":" << b.aivat_hotelling_t2
+          << ",\"aivat_hotelling_p\":" << b.aivat_hotelling_p
+          << ",\"aivat_hausman_z\":" << b.aivat_hausman_z
           << ",\"aivat_vr_factor\":" << b.aivat_vr_factor
           << ",\"raw_mean_rank\":" << b.raw_mean_rank
           << ",\"raw_mean_rank_se\":" << b.raw_mean_rank_se << ",\"raw_pt_7d\":" << b.raw_pt_7d
@@ -816,6 +828,7 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
       << "  \"search_depth\": " << cfg.search_depth << ",\n"
       << "  \"search_tau\": " << cfg.search_tau << ",\n"
       << "  \"bidirectional\": " << (s.bidirectional ? "true" : "false") << ",\n"
+      << "  \"indep_dir_seeds\": " << (cfg.indep_dir_seeds ? "true" : "false") << ",\n"
       << "  \"use_aivat\": " << (cfg.use_aivat ? "true" : "false") << ",\n"
       << "  \"games_completed\": " << s.games_completed << ",\n"
       << "  \"quads_completed\": " << s.quads_completed << ",\n"
@@ -840,6 +853,8 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
       << "  \"arena_pl_raw_se\": " << s.arena_pl_raw_se << ",\n"
       << "  \"arena_pl_raw_ci95_lo\": " << s.arena_pl_raw_ci95_lo << ",\n"
       << "  \"arena_pl_raw_ci95_hi\": " << s.arena_pl_raw_ci95_hi << ",\n"
+      << "  \"arena_pl120_cs95_lo\": " << s.arena_pl120_cs95_lo << ",\n"
+      << "  \"arena_pl120_cs95_hi\": " << s.arena_pl120_cs95_hi << ",\n"
       << "  \"arena_pl_raw_p05\": " << s.arena_pl_raw_p05 << ",\n"
       << "  \"arena_pl_raw_p95\": " << s.arena_pl_raw_p95 << ",\n"
       << "  \"pt_7d_ci95_lo\": " << s.pt_7d_ci95_lo << ",\n"
@@ -856,9 +871,13 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
       << "  \"rank_rates\": [" << s.rank_rates[0] << "," << s.rank_rates[1] << ","
       << s.rank_rates[2] << "," << s.rank_rates[3] << "],\n"
       << "  \"aivat_applied\": " << (s.aivat_applied ? "true" : "false") << ",\n"
+      << "  \"aivat_k_folds\": " << s.aivat_k_folds << ",\n"
       << "  \"aivat_active_channels\": " << s.aivat_active_channels << ",\n"
       << "  \"aivat_worst_channel\": " << s.aivat_worst_channel << ",\n"
       << "  \"aivat_max_abs_z\": " << s.aivat_max_abs_z << ",\n"
+      << "  \"aivat_hotelling_t2\": " << s.aivat_hotelling_t2 << ",\n"
+      << "  \"aivat_hotelling_p\": " << s.aivat_hotelling_p << ",\n"
+      << "  \"aivat_hausman_z\": " << s.aivat_hausman_z << ",\n"
       << "  \"aivat_channel_z\": [";
     for (int c = 0; c < mahcu::kAivatChannels; ++c) {
         if (c > 0) {
@@ -1070,10 +1089,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         while (quads_done < dir_quads) {
             const int active_quads = std::min(wave_quads, dir_quads - quads_done);
             for (int q = 0; q < wave_quads; ++q) {
-                const U64 qseed = mahcu::lane_seed(
-                    mahcu::mix_u64(cfg.seed ^ static_cast<U64>(0xE7A172D1ULL)),
-                    quads_done + q + 1
-                );
+                const U64 qseed =
+                    eval_quad_seed(cfg.seed, quads_done + q + 1, swap_seats, cfg.indep_dir_seeds);
                 for (int s = 0; s < 4; ++s) {
                     h_seeds[static_cast<Sz>(q * 4 + s)] = qseed;
                 }
@@ -1453,7 +1470,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
             &sum.dir_1v3,
             &sum.dir_3v1_opp,
             &adj_net_rates,
-            &raw_net_rates
+            &raw_net_rates,
+            cfg.indep_dir_seeds
         );
         copy_block_to_summary(net, sum);
         sum.quad_pl120_net.reserve(adj_net_rates.size());

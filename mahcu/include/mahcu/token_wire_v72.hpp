@@ -70,6 +70,8 @@ struct V72EncodeMeta {
     RuleMeta rule_meta{};
     int lambda_id{2};  // index into kLambdaGridV72 (default 2 -> 8.5)
     float lambda_val{8.5F};
+    // ADR-V72-038 (VR-1B): strip face-down ura-dora & unify live+dead wall into unseen pool U.
+    bool privq_factorization_a{false};
 };
 
 namespace v72_detail {
@@ -746,37 +748,72 @@ inline void encode_priv_tokens_v72(
     };
 
     const int actor = static_cast<int>(state.current_player);
-    // Unordered live-wall multiset counts (never order-dependent!).
+    const bool fact_a = meta.privq_factorization_a;
+    const int ld = static_cast<int>(state.round.last_deck_ix);
+    const int nd = static_cast<int>(state.round.next_deck_ix);
+    const int n_dora =
+        clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
+    // Unordered wall multiset counts (never order-dependent!).
+    // When privq_factorization_a is enabled (VR-1B), emit strictly the unified unseen wall pool U
+    // (live wall + unseen dead wall, excluding revealed omote dora & drawn rinshan tiles) so the
+    // live-vs-dead wall partition is never leaked.
     int wall_bag[kTileTypes] = {};
     int wall_red5 = 0;
-    for (int ix = static_cast<int>(state.round.last_deck_ix);
-         ix <= static_cast<int>(state.round.next_deck_ix) && ix < kPhysicalTiles;
-         ++ix) {
-        if (ix < 0) {
-            continue;
+    if (fact_a) {
+        int total_kans = 0;
+        for (int p = 0; p < kPlayers; ++p) {
+            total_kans += static_cast<int>(state.players.n_kan[p]);
         }
-        const int tile = static_cast<int>(state.round.deck[ix]);
-        if (tile >= 0 && tile < kTileTypesWithRed) {
-            ++wall_bag[to_tile_type(tile)];
-            if (is_red_tile(tile)) {
-                ++wall_red5;
+        if (total_kans > kMaxKansPerRound) {
+            total_kans = kMaxKansPerRound;
+        }
+        u32 unseen_red_mask = 0U;
+        for (int ix = 0; ix <= nd && ix < kPhysicalTiles; ++ix) {
+            const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
+                ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
+            const bool is_drawn_rinshan =
+                ix >= kRinshanIndex && ix < kRinshanIndex + total_kans;
+            if (is_rev_dora || is_drawn_rinshan) {
+                continue;
+            }
+            const int tile = static_cast<int>(state.round.deck[ix]);
+            if (tile >= 0 && tile < kTileTypesWithRed) {
+                ++wall_bag[to_tile_type(tile)];
+                if (is_red_tile(tile)) {
+                    unseen_red_mask |= static_cast<u32>(1U << static_cast<u32>(tile - 34));
+                }
+            }
+        }
+        wall_red5 = ((unseen_red_mask & 1U) ? 1 : 0) + ((unseen_red_mask & 2U) ? 1 : 0) +
+            ((unseen_red_mask & 4U) ? 1 : 0);
+    } else {
+        for (int ix = ld; ix <= nd && ix < kPhysicalTiles; ++ix) {
+            if (ix < 0) {
+                continue;
+            }
+            const int tile = static_cast<int>(state.round.deck[ix]);
+            if (tile >= 0 && tile < kTileTypesWithRed) {
+                ++wall_bag[to_tile_type(tile)];
+                if (is_red_tile(tile)) {
+                    ++wall_red5;
+                }
             }
         }
     }
 
-    // Dora & Ura-dora tile counts.
+    // Dora & optional Ura-dora tile counts (VR-1B Factorization-A strips face-down ura-dora!).
     int dora_mult[kTileTypes] = {};
     int ura_mult[kTileTypes] = {};
-    const int n_dora =
-        clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
     for (int d = 0; d < n_dora; ++d) {
         const int di = static_cast<int>(state.round.dora_indicators[d]);
         if (di >= 0 && di < kTileTypesWithRed) {
             ++dora_mult[v72_detail::dora_next_face(to_tile_type(di))];
         }
-        const int ui = static_cast<int>(state.round.ura_dora_indicators[d]);
-        if (ui >= 0 && ui < kTileTypesWithRed) {
-            ++ura_mult[v72_detail::dora_next_face(to_tile_type(ui))];
+        if (!fact_a) {
+            const int ui = static_cast<int>(state.round.ura_dora_indicators[d]);
+            if (ui >= 0 && ui < kTileTypesWithRed) {
+                ++ura_mult[v72_detail::dora_next_face(to_tile_type(ui))];
+            }
         }
     }
 

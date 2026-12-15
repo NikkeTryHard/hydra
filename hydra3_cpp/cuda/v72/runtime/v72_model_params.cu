@@ -174,6 +174,7 @@ struct LayoutOffsets {
     Sz edit_cnt_emb = 0U, edit_red_emb = 0U, b_scorer = 0U, b_scorer_mid = 0U;
     Sz w_scorer_out = 0U, b_scorer_out = 0U;
     Sz w_q_rank4 = 0U, b_q_rank4 = 0U;
+    Sz w_q_rank4_opp = 0U, b_q_rank4_opp = 0U;
     Sz pma_seeds = 0U, b_critic_in = 0U, alpha_sb1 = 0U, alpha_sb2 = 0U;
     Sz w_rank4 = 0U, b_rank4 = 0U, w_hlgauss = 0U, b_hlgauss = 0U;
     Sz w_b1_seat = 0U, w_b1_tile = 0U, w_b1_red5 = 0U, b1_bias = 0U;
@@ -184,7 +185,7 @@ struct LayoutOffsets {
     Sz total_numel = 0U;
 };
 
-LayoutOffsets build_layout(const V72ModelConfig& c, LayoutBuilder& lb) {
+LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, LayoutBuilder& lb) {
     const int eff_d = c.effective_depth();
     if (c.depth <= 0 || c.depth > kV72MaxDepth || eff_d <= 0 || eff_d > kV72MaxDepth ||
         c.width <= 0 || (c.width % 64) != 0 || c.rec_loops < 1 || c.rec_loops > kV72MaxRecLoops) {
@@ -277,6 +278,10 @@ LayoutOffsets build_layout(const V72ModelConfig& c, LayoutBuilder& lb) {
     if (c.is_priv_qcritic && c.enable_dist_q_rank4) {
         o.w_q_rank4 = lb.add_adam("scorer.w_q_rank4", {4U, wu});
         o.b_q_rank4 = lb.add_adam("scorer.b_q_rank4", {4U});
+        if (enable_qboost_4seat) {
+            o.w_q_rank4_opp = lb.add_adam("scorer.w_q_rank4_opp", {12U, wu});
+            o.b_q_rank4_opp = lb.add_adam("scorer.b_q_rank4_opp", {12U});
+        }
     }
 
     o.pma_seeds = lb.add_adam("critic.pma_seeds", {4U, wu});
@@ -305,7 +310,12 @@ LayoutOffsets build_layout(const V72ModelConfig& c, LayoutBuilder& lb) {
 }
 
 template <typename T>
-V72ParamPtrs<T> bind_ptrs(T* base, const V72ModelConfig& c, const LayoutOffsets& o) {
+V72ParamPtrs<T> bind_ptrs(
+    T* base,
+    const V72ModelConfig& c,
+    bool enable_qboost_4seat,
+    const LayoutOffsets& o
+) {
     V72ParamPtrs<T> p{};
     if (base == nullptr) {
         return p;
@@ -366,6 +376,10 @@ V72ParamPtrs<T> bind_ptrs(T* base, const V72ModelConfig& c, const LayoutOffsets&
     if (c.is_priv_qcritic && c.enable_dist_q_rank4) {
         p.w_q_rank4 = base + o.w_q_rank4;
         p.b_q_rank4 = base + o.b_q_rank4;
+        if (enable_qboost_4seat) {
+            p.w_q_rank4_opp = base + o.w_q_rank4_opp;
+            p.b_q_rank4_opp = base + o.b_q_rank4_opp;
+        }
     }
     p.pma_seeds = base + o.pma_seeds;
     p.w_critic_in = base + o.w_critic_in;
@@ -407,6 +421,7 @@ V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
     }
     free_all();
     cfg = o.cfg;
+    enable_qboost_4seat = o.enable_qboost_4seat;
     muon_numel = o.muon_numel;
     adamw_numel = o.adamw_numel;
     total_numel = o.total_numel;
@@ -436,18 +451,21 @@ void V72ModelParams::free_all() noexcept {
     weight_bf16 = nullptr;
     grad_f32 = nullptr;
     ema_f32 = nullptr;
+    enable_qboost_4seat = false;
     total_numel = muon_numel = adamw_numel = 0U;
 }
 
 void V72ModelParams::allocate_and_init(
     const V72ModelConfig& config,
     std::uint64_t seed,
-    bool init_ema
+    bool init_ema,
+    bool enable_qboost_4seat_opt
 ) {
     free_all();
     cfg = config;
+    enable_qboost_4seat = enable_qboost_4seat_opt && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4;
     LayoutBuilder lb{};
-    const LayoutOffsets o = build_layout(cfg, lb);
+    const LayoutOffsets o = build_layout(cfg, enable_qboost_4seat, lb);
     muon_numel = o.muon_numel;
     adamw_numel = o.adamw_numel;
     total_numel = o.total_numel;
@@ -507,7 +525,9 @@ void V72ModelParams::allocate_and_init(
         } else if (is_zero_init_param(s.name)) {
             // Zero-init per Block AttnRes / Graph-bias / bias specs (never 2D belief weights!)
         } else if (
-            cfg.is_priv_qcritic && (s.name == "scorer.w_out" || s.name == "scorer.w_q_rank4")
+            cfg.is_priv_qcritic &&
+            (s.name == "scorer.w_out" || s.name == "scorer.w_q_rank4" ||
+             s.name == "scorer.w_q_rank4_opp")
         ) {
             // Zero-init privileged Q-head output vector / distributional 4-rank head per v7.2 spec
         } else if (s.shape.size() == 2U) {
@@ -533,10 +553,10 @@ void V72ModelParams::allocate_and_init(
            "v72 init ema");
     }
 
-    f32 = bind_ptrs(master_f32, cfg, o);
-    bf16 = bind_ptrs(weight_bf16, cfg, o);
-    grad = bind_ptrs(grad_f32, cfg, o);
-    ema = bind_ptrs(ema_f32, cfg, o);
+    f32 = bind_ptrs(master_f32, cfg, enable_qboost_4seat, o);
+    bf16 = bind_ptrs(weight_bf16, cfg, enable_qboost_4seat, o);
+    grad = bind_ptrs(grad_f32, cfg, enable_qboost_4seat, o);
+    ema = bind_ptrs(ema_f32, cfg, enable_qboost_4seat, o);
     sync_bf16_from_f32(nullptr);
     ck(cudaDeviceSynchronize(), "v72 sync init");
 }
@@ -638,6 +658,15 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
         const std::string key = "\"" + s.name + "\":";
         const Sz pos = hstr.find(key);
         if (pos == std::string::npos) {
+            if (s.name == "scorer.w_q_rank4_opp" || s.name == "scorer.b_q_rank4_opp") {
+                // Backwards-compatible zero-init when loading older [4, W] PrivQ checkpoints!
+                std::fill(
+                    h.begin() + static_cast<std::ptrdiff_t>(s.offset),
+                    h.begin() + static_cast<std::ptrdiff_t>(s.offset + s.numel),
+                    0.0F
+                );
+                continue;
+            }
             throw std::runtime_error("v72 load_safetensors: missing tensor " + s.name);
         }
         const Sz off_pos = hstr.find("\"data_offsets\":[", pos);
@@ -692,7 +721,8 @@ void V72ModelParams::init_privq_from_actor(const V72ModelParams& actor, cudaStre
     }
     for (const auto& dst_s : slices) {
         if (dst_s.name == "scorer.w_out" || dst_s.name == "scorer.b_out" ||
-            dst_s.name == "scorer.w_q_rank4" || dst_s.name == "scorer.b_q_rank4") {
+            dst_s.name == "scorer.w_q_rank4" || dst_s.name == "scorer.b_q_rank4" ||
+            dst_s.name == "scorer.w_q_rank4_opp" || dst_s.name == "scorer.b_q_rank4_opp") {
             continue;
         }
         const decltype(slices)::value_type* src_s = nullptr;
@@ -843,10 +873,12 @@ void V72ModelWorkspace::allocate(
     const V72ModelConfig& config,
     int max_b,
     int max_c,
-    bool infer_only
+    bool infer_only,
+    bool enable_qboost_4seat_opt
 ) {
     free_all();
     cfg = config;
+    enable_qboost_4seat = enable_qboost_4seat_opt && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4;
     max_batch = max_b;
     max_cands = max_c;
     inference_only = infer_only;
@@ -992,7 +1024,10 @@ void V72ModelWorkspace::allocate(
     const Sz o_lraw = reserve(C, 4U);
     const Sz o_lout = reserve(C, 4U);
     const bool has_dq = (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4);
+    const bool has_dq_opp = has_dq && enable_qboost_4seat;
     const Sz o_qrk4 = has_dq ? reserve(C * 4U, 4U) : 0U;
+    const Sz o_qrk4_opp = has_dq_opp ? reserve(C * 12U, 4U) : 0U;
+    const Sz o_aq4 = has_dq_opp ? reserve(C * 4U, 4U) : 0U;
 
     const Sz o_pmap = reserve(B * 4U * W, 2U);
     const Sz o_pmaw = reserve(B * 4U * 39U, 4U);
@@ -1026,6 +1061,7 @@ void V72ModelWorkspace::allocate(
     const Sz o_dl = tr ? reserve(C, 4U) : 0U;
     const Sz o_dlr = tr ? reserve(C, 4U) : 0U;
     const Sz o_dqrk4 = (tr && has_dq) ? reserve(C * 4U, 4U) : 0U;
+    const Sz o_dqrk4_opp = (tr && has_dq_opp) ? reserve(C * 12U, 4U) : 0U;
     const Sz o_dsma = tr ? reserve(C * W, 2U) : 0U;
     const Sz o_dsmp = reserve(C * W, 2U);  // also forward scorer mid pre-act scratch
     const Sz o_dsha = tr ? reserve(C * W, 2U) : 0U;
@@ -1123,6 +1159,8 @@ void V72ModelWorkspace::allocate(
     logits_raw = ptr_f(o_lraw);
     logits_out = ptr_f(o_lout);
     q_rank4_logits = has_dq ? ptr_f(o_qrk4) : nullptr;
+    q_rank4_opp_logits = has_dq_opp ? ptr_f(o_qrk4_opp) : nullptr;
+    action_q4_rel = has_dq_opp ? ptr_f(o_aq4) : nullptr;
     pma_pooled = ptr_b(o_pmap);
     pma_attn_w = ptr_f(o_pmaw);
     cr_h0 = ptr_b(o_crh0);
@@ -1150,6 +1188,7 @@ void V72ModelWorkspace::allocate(
     d_logits_f32 = tr ? ptr_f(o_dl) : nullptr;
     d_logits_raw_f32 = tr ? ptr_f(o_dlr) : nullptr;
     d_q_rank4_f32 = (tr && has_dq) ? ptr_f(o_dqrk4) : nullptr;
+    d_q_rank4_opp_f32 = (tr && has_dq_opp) ? ptr_f(o_dqrk4_opp) : nullptr;
     d_sc_mid_act = tr ? ptr_b(o_dsma) : nullptr;
     d_sc_mid_pre = ptr_b(o_dsmp);
     d_sc_hact = tr ? ptr_b(o_dsha) : nullptr;

@@ -163,6 +163,39 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_reprice_kernel(
     q_out[c] = (e0 * payoff.u[0] + e1 * payoff.u[1] + e2 * payoff.u[2] + e3 * payoff.u[3]) * inv;
 }
 
+// VR-1C: combines acting-seat Q [TC] and 3-opp rank4 logits [TC, 12] -> [TC, 4] repriced Q_rel.
+__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_reprice_all4_kernel(
+    const float* q_act,
+    const float* q_opp_rk4_logits,
+    float* q4_rel_out,
+    int total_cands,
+    V72PayoffVec payoff
+) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= total_cands) {
+        return;
+    }
+    float* dst = q4_rel_out + static_cast<Sz>(c) * 4U;
+    dst[0] = q_act[c];
+    const float* zbase = q_opp_rk4_logits + static_cast<Sz>(c) * 12U;
+#pragma unroll
+    for (int opp = 0; opp < 3; ++opp) {
+        const float* z = zbase + opp * 4;
+        const float z0 = z[0];
+        const float z1 = z[1];
+        const float z2 = z[2];
+        const float z3 = z[3];
+        const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+        const float e0 = expf(z0 - mx);
+        const float e1 = expf(z1 - mx);
+        const float e2 = expf(z2 - mx);
+        const float e3 = expf(z3 - mx);
+        const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+        dst[1 + opp] =
+            (e0 * payoff.u[0] + e1 * payoff.u[1] + e2 * payoff.u[2] + e3 * payoff.u[3]) * inv;
+    }
+}
+
 // Builds B1_CD1 [B, 4, 37] logits from seat_p [B, 4, R_b] (opp1, opp2, opp3, glob)
 // and tile_p [B, 37, R_b] (34 standard tiles + 3 red5 slots from tiles 4, 13, 22).
 __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_fwd_kernel(
@@ -968,6 +1001,39 @@ void v72_model_forward(
                 stream>>>(ws.q_rank4_logits, ws.logits_out, TC, in.q_payoff);
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = ws.q_rank4_logits;
+            if (params.enable_qboost_4seat && params.bf16.w_q_rank4_opp != nullptr &&
+                ws.q_rank4_opp_logits != nullptr && ws.action_q4_rel != nullptr) {
+                detail::gemm_fwd_bf16_to_f32(
+                    ws,
+                    tc_gemm,
+                    12,
+                    W,
+                    ws.sc_mid_act,
+                    params.bf16.w_q_rank4_opp,
+                    ws.q_rank4_opp_logits
+                );
+                v72_add_bias_f32_kernel<<<
+                    static_cast<unsigned int>((TC * 12 + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(ws.q_rank4_opp_logits, params.f32.b_q_rank4_opp, TC, 12);
+                v72_dist_q_rank4_reprice_all4_kernel<<<
+                    static_cast<unsigned int>((TC + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(
+                    ws.logits_out,
+                    ws.q_rank4_opp_logits,
+                    ws.action_q4_rel,
+                    TC,
+                    in.q_payoff
+                );
+                out.q_rank4_opp_logits = ws.q_rank4_opp_logits;
+                out.action_q4_rel = ws.action_q4_rel;
+            } else {
+                out.q_rank4_opp_logits = nullptr;
+                out.action_q4_rel = nullptr;
+            }
             if (in.emit_regret_head && params.bf16.w_scorer_out != nullptr) {
                 // Dedicated Decision-Regret head D(w, a) reuses pre-allocated scorer.w_out/b_out
                 // + ws.logits_raw with zero extra params and 100% safetensors compatibility!
@@ -1013,11 +1079,15 @@ void v72_model_forward(
             launch_v72_softcap_fwd({TC, cap}, ws.logits_raw, ws.logits_out, stream);
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = nullptr;
+            out.q_rank4_opp_logits = nullptr;
+            out.action_q4_rel = nullptr;
             out.regret_logits = nullptr;
         }
     } else {
         out.action_logits = nullptr;
         out.q_rank4_logits = nullptr;
+        out.q_rank4_opp_logits = nullptr;
+        out.action_q4_rel = nullptr;
         out.regret_logits = nullptr;
     }
 

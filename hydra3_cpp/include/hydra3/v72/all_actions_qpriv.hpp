@@ -22,6 +22,11 @@ struct AllActionsQPrivConfig {
     float loss_scale = 1.0F;  // 1 / total_decisions
     bool dr_control_variate =
         false;  // Frontier §4.2: g = c*sum d(pi)*A_q + d(log pi_A)*(adv_td - c*A_q[A]) (zero bias!)
+    // ADR-V72-038 Tier-1 VR extensions (all default false => 100% bit-exact legacy behavior):
+    bool live_vpi = false;  // VR-1C: stop-grad live V^{pi_theta} = sg(sum_a pi_theta(a) Q(a))
+    bool kuba_baseline = false;  // VR-1D: Kuba et al. optimal discrete baseline in actor DR
+    bool adaptive_cstar = false;  // VR-1D: lagged-EMA category-stratified c*_kappa in [0, 1]
+    float cstar_cat[4] = {1.0F, 1.0F, 1.0F, 1.0F};
 };
 
 struct AllActionsQPrivViews {
@@ -37,6 +42,8 @@ struct AllActionsQPrivViews {
     float* diag_out =
         nullptr;  // optional [6] atomicAdd {clip, dual_clip, n_valid, adv, adv2, rdev}
     const std::uint8_t* hero_mask = nullptr;  // optional [B] skip non-hero seats in league mode
+    const std::uint8_t* cat_win = nullptr;  // optional [B] bits[0..1]=cat(0..3) for adaptive c*
+    float* cstar_stats_out = nullptr;  // optional [8] atomicAdd {cov_num[0..3], var_den[0..3]}
 };
 
 void launch_v72_all_actions_qpriv_loss(

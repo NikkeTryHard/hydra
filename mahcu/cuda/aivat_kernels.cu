@@ -1,4 +1,4 @@
-// Baked-in GPU Tier-0 AIVAT kernels (Factorization A, unified unseen pool U)
+// Baked-in GPU Tier-0++ AIVAT kernels (Factorization A, unified unseen pool U)
 // operating directly on mahcu::fast::DeviceBatch AoSoA-32 state.
 //
 // Zero-leakage invariant:
@@ -6,8 +6,10 @@
 //   - Pre-draw/pre-reveal unseen counts are derived strictly from
 //     (136 - all 4 hands - visible unclaimed rivers - all 4 melds - revealed omote dora).
 //   - Pre-action ura-dora correction is gated strictly on pre-ura-flip state
-//     (kActionTsumo/kActionRon by a riichi player with pending_winners == 0) and uses
-//     exact hypergeometric DP over the unified unseen pool U.
+//     (kActionTsumo/kActionRon by a riichi player with pending_winners == 0), recovers
+//     exact pre-ura fan & fu from ColdMeta minus observed ura hits (zero leakage), and
+//     computes exact hypergeometric DP over the unified unseen pool U.
+//   - All kernels keep STACK: 0 (zero local memory spills).
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -58,6 +60,21 @@ __device__ __forceinline__ int dora_next_face(int f34) noexcept {
         return 27 + ((f34 == 30) ? 0 : (f34 - 26));
     }
     return 31 + ((f34 == 33) ? 0 : (f34 - 30));
+}
+
+__device__ __forceinline__ int omote_dora_mult(
+    const fast::ColdMeta& cm,
+    int n_dora,
+    int f34
+) noexcept {
+    int mult = 0;
+    for (int d = 0; d < n_dora && d < kMaxDoraIndicators; ++d) {
+        const int di = static_cast<int>(cm.dora_indicators[d]);
+        if (di >= 0 && dora_next_face(to_tile_type(di)) == f34) {
+            ++mult;
+        }
+    }
+    return mult;
 }
 
 __device__ __forceinline__ int swar_face_cnt(u32 hm, u32 hp, u32 hs, u32 hz, int f) noexcept {
@@ -219,8 +236,8 @@ __device__ __forceinline__ int shanten_swar_fast(
     return best;
 }
 
-// Fast smooth score-to-utility estimator in registers (exact terminal on tobi/oorasu,
-// smooth pairwise logistic rank expectation earlier; strictly G^- measurable!).
+// Calibrated register-only score-to-utility estimator (exact terminal on tobi/oorasu,
+// calibrated Tenhou Houou logistic scale + remaining dealership drift earlier; strictly G^- measurable!).
 struct Util3 {
     float u7d;
     float umr;
@@ -244,6 +261,15 @@ __device__ __forceinline__ void sc4_add(Sc4& s, int p, int d) noexcept {
         s.v2 += d;
     else
         s.v3 += d;
+}
+
+__device__ __forceinline__ int rem_dealer_turns(int next_r, int iw_p) noexcept {
+    if (next_r >= 8) {
+        return 0;
+    }
+    const int rem_r = 8 - next_r;
+    const int offset = (iw_p - (next_r & 3)) & 3;
+    return (rem_r >> 2) + ((offset < (rem_r & 3)) ? 1 : 0);
 }
 
 __device__ __forceinline__ Util3
@@ -289,14 +315,19 @@ eval_score_util_gpu(Sc4 sc, Sc4 iw, int round_idx, int oya, bool dealer_cont, in
         return {u7, um, up};
     }
 
+    // Calibrated Tenhou Houou logistic scale: pairwise score-diff std is ~8,000*sqrt(rem) pts,
+    // so logistic scale s = std * sqrt(3)/pi ~= 4,400*sqrt(rem) pts (44.0 in hundreds).
+    // Include +1,400 pts (+14) expected-value drift per remaining dealer round.
     const int next_r = dealer_cont ? round_idx : (round_idx + 1);
     const float rem = fmaxf(1.0F, static_cast<float>(8 - next_r));
-    const float inv_sig = 1.0F / (62.0F * sqrtf(rem));
+    const float inv_sig = 1.0F / (44.0F * sqrtf(rem));
+    const float eff_h = static_cast<float>(sh + 14 * rem_dealer_turns(next_r, ih));
     float p0 = 1.0F, p1 = 0.0F, p2 = 0.0F, p3 = 0.0F;
     auto fold_opp = [&](int q, int sq, int iq) {
         if (q == hero)
             return;
-        const float z = static_cast<float>(sq - sh) * inv_sig + ((iq < ih) ? 0.015F : -0.015F);
+        const float eff_q = static_cast<float>(sq + 14 * rem_dealer_turns(next_r, iq));
+        const float z = (eff_q - eff_h) * inv_sig + ((iq < ih) ? 0.015F : -0.015F);
         const float p_behind = 1.0F / (1.0F + expf(-z));
         const float p_ahead = 1.0F - p_behind;
         p3 = p3 * p_ahead + p2 * p_behind;
@@ -450,11 +481,56 @@ __device__ __forceinline__ int player_full_face_cnt(
     return swar_face_cnt(hm, hp, hs, hz, f) + player_meld_face_cnt(batch, g, p, hz, f);
 }
 
-// Lightweight device yaku/score estimator for draw/ura control variates.
+__device__ __forceinline__ void yaku_accum_suit_rt(
+    YakuPatternState& state,
+    const Tables& tables,
+    int code,
+    int suit,
+    int last_tile_type,
+    bool is_ron,
+    int pattern
+) noexcept {
+    const bool in_range = (last_tile_type >= 0) && (suit == last_tile_type / 9);
+    const int pos = (last_tile_type >= 0) ? (last_tile_type % 9) : 0;
+
+    const u32 entry = yaku_entry(tables, code, pattern);
+    const i32 head = static_cast<i32>(entry & 0xFU);
+    const i32 chow = static_cast<i32>((entry >> 4U) & 0x7FU);
+    const i32 pung = static_cast<i32>((entry >> 11U) & 0x1FFU);
+    const i32 n_pung = static_cast<i32>((entry >> 20U) & 0x7U);
+    const i32 n_double_chow_c = static_cast<i32>((entry >> 23U) & 0x3U);
+    const i32 outside_c = static_cast<i32>((entry >> 25U) & 0x1U);
+    const i32 nine_gates_c = static_cast<i32>(entry >> 26U);
+
+    const i32 open_end = ((chow ^ (chow & 1)) << 2) | (chow ^ (chow & 0x40));
+    state.is_pinfu = state.is_pinfu && (!in_range || ((open_end >> pos) & 1) == 1) && pung == 0;
+    state.has_outside = state.has_outside && outside_c == 1;
+    state.n_double_chow += n_double_chow_c;
+    state.all_chow |= chow << (9 * suit);
+    state.all_pung |= pung << (9 * suit);
+
+    const i32 chow_range = chow | (chow << 1) | (chow << 2);
+    const bool loss =
+        is_ron && in_range && ((chow_range >> pos) & 1) == 0 && ((pung >> pos) & 1) == 1;
+    state.n_concealed_pung += n_pung - (loss ? 1 : 0);
+    state.nine_gates = state.nine_gates || nine_gates_c == 1;
+
+    const i32 outside_pung = pung & 0b100000001;
+    const i32 n_outside_pung = (outside_pung & 1) + ((outside_pung >> 8) & 1);
+    const bool strong = in_range &&
+        ((((1 << head) | ((chow & 1) << 2) | (chow & 0x40) | (chow << 1)) >> pos) & 1) == 1;
+    const bool outside_loss = loss && ((outside_pung >> pos) & 1) == 1;
+    state.fu += 4 * n_pung + 4 * n_outside_pung - (loss ? 2 : 0) - (outside_loss ? 2 : 0) +
+        (strong ? 2 : 0);
+}
+
+// Register-only, STACK: 0 exact MahJax yaku+fu basic-points scorer (without ura dora!).
 // IMPORTANT: (hm, hp, hs, hz) MUST be the exact 13-tile pre-win hand (strictly G^- measurable,
 // NEVER containing the drawn winning tile) so exp and obs share identical pre-draw filtration!
-__device__ __forceinline__ int fast_approx_han_no_ura(
+// Returns 0 when the hand has no legal yaku on `win_f` (exact ato-zuke guard).
+__device__ __forceinline__ int exact_swar_yaku_bp_no_ura(
     const fast::DeviceBatch& batch,
+    const Tables& tables,
     const fast::ColdMeta& cm,
     int g,
     int p,
@@ -470,80 +546,263 @@ __device__ __forceinline__ int fast_approx_han_no_ura(
     bool is_ippatsu,
     bool is_haitei
 ) noexcept {
-    const u32 f0 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags0)];
-    const bool closed = ((f0 >> static_cast<u32>(24 + p)) & 1U) != 0U;
+    u32 wm = hm, wp = hp, ws = hs, wz = hz;
+    swar_add_face(wm, wp, ws, wz, win_f, 1);
 
-    int han = 0;
-    if (is_riichi)
-        han += 1;
-    if (is_dbl_r)
-        han += 1;
-    if (is_ippatsu)
-        han += 1;
-    if (closed && is_tsumo)
-        han += 1;
-    if (is_haitei)
-        han += 1;
-
-    // Red fives in pre-win hand + melds
-    han += __popc((hz >> 21U) & 7U);
+    const bool is_ron = !is_tsumo;
     const int mc = static_cast<int>((hz >> 24U) & 7U);
+
+    bool is_concealed = true;
+    bool has_outside = true;
+    i32 meld_chow = 0;
+    i32 meld_pung = 0;
+    int n_kan = 0;
+    int n_closed_kan = 0;
+    i32 meld_fu_total = 0;
+    // Red fives counted strictly from pre-win hand + melds (G^- measurable across 34 faces).
+    i32 red_fan = __popc((hz >> 21U) & 7U);
+    u32 meld_honor_ge3 = 0U;
+    u32 meld_suits = 0U;
+    bool meld_has_tanyao = false;
+    bool meld_has_honor = false;
+    bool meld_has_term = false;
+    bool meld_all_green = true;
+
+#pragma unroll 1
     for (int m = 0; m < mc && m < kMaxMelds; ++m) {
         const u16 mw = batch.melds[fast::aosoa_idx(g, 16, p * 4 + m)];
-        if (!meld_is_empty(mw) && meld_contains_red(mw))
-            ++han;
+        if (meld_is_empty(mw))
+            continue;
+        is_concealed = is_concealed && meld_is_closed_kan(mw);
+        has_outside = has_outside && meld_has_outside(mw);
+        n_kan += meld_is_kan(mw) ? 1 : 0;
+        n_closed_kan += meld_is_closed_kan(mw) ? 1 : 0;
+        meld_fu_total += meld_fu(mw);
+        if (meld_contains_red(mw))
+            ++red_fan;
+        const int tgt = meld_target_type(mw);
+        if (meld_is_chi(mw)) {
+            const int start = clamp_int(tgt - chi_index(meld_action(mw)), 0, 31);
+            meld_chow |= (1 << start);
+            meld_suits |= (1U << static_cast<u32>(start / 9));
+            meld_has_tanyao = true;
+            const int sr = start % 9;
+            if (sr == 0 || sr == 6)
+                meld_has_term = true;
+            if (start != 19)
+                meld_all_green = false;
+        } else if (tgt < 27) {
+            meld_pung |= (1 << tgt);
+            meld_suits |= (1U << static_cast<u32>(tgt / 9));
+            const int r = tgt % 9;
+            if (r == 0 || r == 8)
+                meld_has_term = true;
+            else
+                meld_has_tanyao = true;
+            if (!(tgt == 19 || tgt == 20 || tgt == 21 || tgt == 23 || tgt == 25))
+                meld_all_green = false;
+        } else {
+            meld_has_honor = true;
+            meld_honor_ge3 |= (1U << static_cast<u32>(tgt - 27));
+            if (tgt != 32)
+                meld_all_green = false;
+        }
     }
-    // Omote dora
+
+    auto hcnt = [&](int h) -> int {
+        return static_cast<int>((wz >> static_cast<u32>(h * 3)) & 7U);
+    };
+    const int pw_h = static_cast<int>(cm.round) / 4;
+    const int sw_h = static_cast<int>(cm.seat_wind[p]);
+
+    const bool is_pinfu_base = is_concealed && (mc == 0) && (win_f < 27) && (hcnt(0) < 3) &&
+        (hcnt(1) < 3) && (hcnt(2) < 3) && (hcnt(3) < 3) && (hcnt(sw_h) == 0) && (hcnt(pw_h) == 0) &&
+        (hcnt(4) == 0) && (hcnt(5) == 0) && (hcnt(6) == 0);
+
+    int honor_triplets = 0;
+    i32 honor_fu = 0;
+    bool any_dragon_pair = false;
+#pragma unroll
+    for (int h = 0; h < 7; ++h) {
+        const int c = hcnt(h);
+        if (c >= 3)
+            ++honor_triplets;
+        if (c == 3)
+            honor_fu += 4 * ((is_ron && win_f == 27 + h) ? 1 : 2);
+        if (h >= 4 && c == 2)
+            any_dragon_pair = true;
+    }
+    const i32 concealed_honor_pungs =
+        honor_triplets + n_closed_kan - ((is_ron && win_f >= 27 && hcnt(win_f - 27) >= 3) ? 1 : 0);
+    const bool seat_pair = (hcnt(sw_h) == 2);
+    const bool prev_pair = (hcnt(pw_h) == 2);
+    const i32 wind_pair_fu =
+        (sw_h == pw_h && seat_pair) ? 4 : ((seat_pair ? 2 : 0) + (prev_pair ? 2 : 0));
+    const i32 fu_base = (is_ron ? 0 : 2) + meld_fu_total + wind_pair_fu + honor_fu +
+        (any_dragon_pair ? 2 : 0) + ((win_f >= 27 && hcnt(win_f - 27) == 2) ? 2 : 0);
+
+    // Flattened hand + meld structural indicators (zero local arrays!)
+    const bool hand_has_tanyao =
+        ((wm & 0x00FFFFF8U) != 0U) || ((wp & 0x00FFFFF8U) != 0U) || ((ws & 0x00FFFFF8U) != 0U);
+    const bool has_tanyao = hand_has_tanyao || meld_has_tanyao;
+    const bool has_honor = ((wz & 0x001FFFFFU) != 0U) || meld_has_honor;
+    const bool hand_has_term =
+        ((wm & 0x07000007U) != 0U) || ((wp & 0x07000007U) != 0U) || ((ws & 0x07000007U) != 0U);
+    const bool has_term = hand_has_term || meld_has_term;
+    const u32 suits_mask = meld_suits | (((wm & 0x07FFFFFFU) != 0U) ? 1U : 0U) |
+        (((wp & 0x07FFFFFFU) != 0U) ? 2U : 0U) | (((ws & 0x07FFFFFFU) != 0U) ? 4U : 0U);
+    const int flush_suits = __popc(suits_mask);
+    const bool is_flush = (flush_suits == 1);
+    const bool has_suited = (flush_suits > 0);
+
+    // Evaluate all 3 MahJax decomposition patterns sequentially in ONE YakuPatternState (low regs!).
+    const int code0 = suit_code9(wm);
+    const int code1 = suit_code9(wp);
+    const int code2 = suit_code9(ws);
+    i32 best_key = -1;
+    u64 best_mask = 0ULL;
+    i32 fu_best = 30;
+    bool any_four_pungs = false;
+    bool any_nine_gates = false;
+#pragma unroll 1
+    for (int pat = 0; pat < 3; ++pat) {
+        YakuPatternState st{};
+        reset_pattern_state(
+            st,
+            is_pinfu_base,
+            has_outside,
+            meld_chow,
+            meld_pung,
+            concealed_honor_pungs,
+            fu_base
+        );
+        yaku_accum_suit_rt(st, tables, code0, 0, win_f, is_ron, pat);
+        yaku_accum_suit_rt(st, tables, code1, 1, win_f, is_ron, pat);
+        yaku_accum_suit_rt(st, tables, code2, 2, win_f, is_ron, pat);
+        finish_pattern_fu(st, is_concealed, is_ron);
+        if (st.n_concealed_pung == 4)
+            any_four_pungs = true;
+        if (st.nine_gates)
+            any_nine_gates = true;
+        const u64 mk = pattern_yaku_mask(st, is_concealed, has_honor, has_tanyao, n_kan);
+        const i32 key = mask_fan(mk, is_concealed) * 200 + st.fu;
+        if (key > best_key) {
+            best_key = key;
+            best_mask = mk;
+            fu_best = st.fu;
+        }
+    }
+    fu_best += (10 - fu_best % 10) % 10;
+
+    // Chiitoitsu check (only possible when closed with 0 melds and not Ryanpeikou)
+    if (mc == 0 && ((best_mask >> kYakuTwicePureDoubleChis) & 1ULL) == 0ULL) {
+        int pairs2 = 0;
+        auto cnt_p9 = [&](u32 w) {
+#pragma unroll
+            for (int r = 0; r < 9; ++r) {
+                pairs2 += (((w >> static_cast<u32>(r * 3)) & 7U) == 2U) ? 1 : 0;
+            }
+        };
+        cnt_p9(wm);
+        cnt_p9(wp);
+        cnt_p9(ws);
+#pragma unroll
+        for (int h = 0; h < 7; ++h) {
+            pairs2 += (hcnt(h) == 2) ? 1 : 0;
+        }
+        if (pairs2 >= 7) {
+            best_mask = 1ULL << kYakuSevenPairs;
+            fu_best = 25;
+        }
+    }
+
+    // Non-pattern yaku (100% parity with mahcu::yaku_evaluate)
+    if (!has_honor && !has_term)
+        best_mask |= 1ULL << kYakuAllSimples;
+    if (is_flush && has_honor)
+        best_mask |= 1ULL << kYakuHalfFlush;
+    if (is_flush && !has_honor)
+        best_mask |= 1ULL << kYakuFullFlush;
+    if (!has_tanyao)
+        best_mask |= 1ULL << kYakuAllTerminalsAndHonors;
+
+    auto honor_ge3 = [&](int h) -> bool {
+        return (hcnt(h) >= 3) || (((meld_honor_ge3 >> static_cast<u32>(h)) & 1U) != 0U);
+    };
+    auto honor_ge2 = [&](int h) -> bool {
+        return (hcnt(h) >= 2) || (((meld_honor_ge3 >> static_cast<u32>(h)) & 1U) != 0U);
+    };
+    const int three_dragons =
+        (honor_ge3(4) ? 1 : 0) + (honor_ge3(5) ? 1 : 0) + (honor_ge3(6) ? 1 : 0);
+    const int four_winds = (honor_ge3(0) ? 1 : 0) + (honor_ge3(1) ? 1 : 0) +
+        (honor_ge3(2) ? 1 : 0) + (honor_ge3(3) ? 1 : 0);
+    if (honor_ge3(4))
+        best_mask |= 1ULL << kYakuWhiteDragon;
+    if (honor_ge3(5))
+        best_mask |= 1ULL << kYakuGreenDragon;
+    if (honor_ge3(6))
+        best_mask |= 1ULL << kYakuRedDragon;
+    if (three_dragons >= 2 && honor_ge2(4) && honor_ge2(5) && honor_ge2(6))
+        best_mask |= 1ULL << kYakuLittleThreeDragons;
+    if (is_concealed && is_tsumo)
+        best_mask |= 1ULL << kYakuFullyConcealedHand;
+    if (is_riichi)
+        best_mask |= 1ULL << kYakuRiichi;
+    if (honor_ge3(pw_h))
+        best_mask |= 1ULL << (kYakuPrevalentWindEast + pw_h);
+    if (honor_ge3(sw_h))
+        best_mask |= 1ULL << (kYakuSeatWindEast + sw_h);
+
+    // Yakuman check
+    const int win_cnt = swar_face_cnt(wm, wp, ws, wz, win_f);
+    const bool four_conc_win = any_four_pungs && ((win_cnt >= 3 && is_tsumo) || (win_cnt == 2));
+    const bool all_orphans = (mc == 0) && !has_tanyao && ((wm & 7U) != 0U) &&
+        (((wm >> 24U) & 7U) != 0U) && ((wp & 7U) != 0U) && (((wp >> 24U) & 7U) != 0U) &&
+        ((ws & 7U) != 0U) && (((ws >> 24U) & 7U) != 0U) && (hcnt(0) > 0) && (hcnt(1) > 0) &&
+        (hcnt(2) > 0) && (hcnt(3) > 0) && (hcnt(4) > 0) && (hcnt(5) > 0) && (hcnt(6) > 0);
+    const bool all_green = meld_all_green && ((wm & 0x07FFFFFFU) == 0U) &&
+        ((wp & 0x07FFFFFFU) == 0U) && ((ws & 0x071C7007U) == 0U) && ((wz & 0x001C7FFFU) == 0U);
+    int yakuman_cnt = 0;
+    if (three_dragons == 3)
+        ++yakuman_cnt;
+    if (four_conc_win)
+        ++yakuman_cnt;
+    if (!has_suited)
+        ++yakuman_cnt;
+    if (all_green)
+        ++yakuman_cnt;
+    if (!has_tanyao && !has_honor)
+        ++yakuman_cnt;
+    if (any_nine_gates)
+        ++yakuman_cnt;
+    if (all_orphans)
+        ++yakuman_cnt;
+    if (four_winds == 4 ||
+        (four_winds == 3 && honor_ge2(0) && honor_ge2(1) && honor_ge2(2) && honor_ge2(3))) {
+        ++yakuman_cnt;
+    }
+    if (n_kan == 4)
+        ++yakuman_cnt;
+    if (yakuman_cnt > 0) {
+        return yaku_score(yakuman_cnt, 0, false);
+    }
+
+    const bool has_yaku = (best_mask != 0ULL) || is_dbl_r || is_ippatsu || is_haitei;
+    if (!has_yaku) {
+        return 0;
+    }
+
+    i32 han = mask_fan(best_mask, is_concealed) + red_fan + (is_dbl_r ? 1 : 0) +
+        (is_ippatsu ? 1 : 0) + (is_haitei ? 1 : 0);
+    // Omote dora hits (strictly G^- measurable; never reads ura_dora_indicators!)
     for (int d = 0; d < n_dora && d < kMaxDoraIndicators; ++d) {
         const int di = static_cast<int>(cm.dora_indicators[d]);
         if (di >= 0) {
             const int df = dora_next_face(to_tile_type(di));
-            han += swar_face_cnt(hm, hp, hs, hz, df) + player_meld_face_cnt(batch, g, p, hz, df) +
-                ((df == win_f) ? 1 : 0);
+            han += swar_face_cnt(wm, wp, ws, wz, df) + player_meld_face_cnt(batch, g, p, hz, df);
         }
     }
-    // Yakuhai (dragons + seat/prevalent winds)
-    const int pw = 27 + (static_cast<int>(cm.round) / 4);
-    const int sw = 27 + static_cast<int>(cm.seat_wind[p]);
-#pragma unroll
-    for (int h = 27; h < 34; ++h) {
-        const int cnt = swar_face_cnt(hm, hp, hs, hz, h) +
-            player_meld_face_cnt(batch, g, p, hz, h) + ((h == win_f) ? 1 : 0);
-        if (cnt >= 3) {
-            if (h >= 31)
-                ++han;
-            if (h == pw)
-                ++han;
-            if (h == sw)
-                ++han;
-        }
-    }
-    // Simple Tanyao / Honitsu / Chinitsu indicators
-    int term_hon = 0;
-    const int s0 = static_cast<int>(hm >> 27U);
-    const int s1 = static_cast<int>(hp >> 27U);
-    const int s2 = static_cast<int>(hs >> 27U);
-    const int z_bits = static_cast<int>(hz & 0x001FFFFFU);
-    if (z_bits != 0 || win_f >= 27)
-        term_hon = 1;
-    if (term_hon == 0) {
-        if ((hm & 7U) != 0U || ((hm >> 24U) & 7U) != 0U || (hp & 7U) != 0U ||
-            ((hp >> 24U) & 7U) != 0U || (hs & 7U) != 0U || ((hs >> 24U) & 7U) != 0U) {
-            term_hon = 1;
-        }
-        const int wr = (win_f < 27) ? (win_f % 9) : 0;
-        if (wr == 0 || wr == 8)
-            term_hon = 1;
-    }
-    if (term_hon == 0)
-        ++han;
-    const int suits_used = ((s0 > 0 || (win_f >= 0 && win_f < 9)) ? 1 : 0) +
-        ((s1 > 0 || (win_f >= 9 && win_f < 18)) ? 1 : 0) +
-        ((s2 > 0 || (win_f >= 18 && win_f < 27)) ? 1 : 0);
-    if (suits_used == 1) {
-        han += (z_bits == 0 && win_f < 27) ? (closed ? 6 : 5) : (closed ? 3 : 2);
-    }
-    return (han < 1) ? 1 : han;
+    return yaku_score(han, fu_best, false);
 }
 
 struct AivatResetArgs {
@@ -572,7 +831,7 @@ struct AivatPostStepArgs {
     AivatLaneState* states;
 };
 
-// 1 warp (32 threads) per game -> zero stack arrays (STACK: 0), exact Factorization-A Tier-0 AIVAT!
+// 1 warp (32 threads) per game -> zero stack arrays (STACK: 0), exact Factorization-A Tier-0++ AIVAT!
 __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kernel(
     AivatPostStepArgs a
 ) {
@@ -623,10 +882,12 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
         eval_score_util_gpu(sc_hi, iw4, static_cast<int>(cm.round), oya, hero == oya, hero);
     const float lev = fminf(6.0F, fmaxf(0.25F, (hi_u.u7d - base_u.u7d) * 0.04F));
 
-    // 1) Kyoku-start uniform-deal seat-exchangeable contrast (fires once per kyoku)
+    // 1) Kyoku-start exact S_4 seat-permutation contrast (fires once per kyoku).
+    // Strictly seat-blind hand evaluations averaged over all 24 permutations of (H_0..H_3) ->
+    // exact pathwise zero sum, scaled outside by G^- measurable leverage & dealer factor.
     const bool new_kyoku = (deal_key != av.last_deal_key);
     if (new_kyoku) {
-        float sh_seat = 0.0F;
+        float sh_val_seat = 0.0F;
         float dora_seat = 0.0F;
         if (lane < 4) {
             u32 hm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + lane)];
@@ -637,7 +898,9 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
             if (lane == actor && last_draw >= 0 && target < 0) {
                 swar_sub_tile37(hm, hp, hs, hz, last_draw);
             }
-            sh_seat = static_cast<float>(shanten_swar_fast(a.tables, hm, hp, hs, hz));
+            const int sh_init = shanten_swar_fast(a.tables, hm, hp, hs, hz);
+            // Convex opening speed value (fast 0/1/2-shanten deals dominate kyoku EV)
+            sh_val_seat = expf(-0.55F * static_cast<float>(sh_init));
             int dc = __popc((hz >> 21U) & 7U);
             const int d0 = static_cast<int>(cm.dora_indicators[0]);
             if (d0 >= 0) {
@@ -645,17 +908,18 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
             }
             dora_seat = static_cast<float>(dc);
         }
-        const float sh_h = __shfl_sync(kFullMask, sh_seat, hero);
-        const float sh_all = __shfl_sync(kFullMask, sh_seat, 0) +
-            __shfl_sync(kFullMask, sh_seat, 1) + __shfl_sync(kFullMask, sh_seat, 2) +
-            __shfl_sync(kFullMask, sh_seat, 3);
+        const float sh_h = __shfl_sync(kFullMask, sh_val_seat, hero);
+        const float sh_all = __shfl_sync(kFullMask, sh_val_seat, 0) +
+            __shfl_sync(kFullMask, sh_val_seat, 1) + __shfl_sync(kFullMask, sh_val_seat, 2) +
+            __shfl_sync(kFullMask, sh_val_seat, 3);
         const float dr_h = __shfl_sync(kFullMask, dora_seat, hero);
         const float dr_all = __shfl_sync(kFullMask, dora_seat, 0) +
             __shfl_sync(kFullMask, dora_seat, 1) + __shfl_sync(kFullMask, dora_seat, 2) +
             __shfl_sync(kFullMask, dora_seat, 3);
         if (lane == 0) {
-            av.accum[kAivatDealShanten] += (sh_h - (sh_all - sh_h) * (1.0F / 3.0F)) * lev;
-            av.accum[kAivatDealDora] += ((dr_all - dr_h) * (1.0F / 3.0F) - dr_h) * lev;
+            const float deal_mult = lev * ((hero == oya) ? 1.25F : 1.0F);
+            av.accum[kAivatDealShanten] += (0.25F * sh_all - sh_h) * deal_mult;
+            av.accum[kAivatDealDora] += (0.25F * dr_all - dr_h) * deal_mult;
             av.last_deal_key = deal_key;
             av.last_n_kan_doras = static_cast<u8>(n_kan_doras);
         }
@@ -666,7 +930,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
     if (new_kan_dora) {
         const int obs_di = static_cast<int>(cm.dora_indicators[n_dora - 1]);
         const int obs_f = (obs_di >= 0) ? to_tile_type(obs_di) : -1;
-        // Pre-reveal unseen count for faces `lane` (0..31) and `32+lane` (for lane < 2)
         auto pre_unseen = [&](int f) -> int {
             int u = 4 - compute_visible_face_cnt(a.batch, cm, g, dm, n_dora, f);
             if (f == obs_f)
@@ -709,7 +972,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
         return;
 
     const int obs_f = to_tile_type(last_draw);
-    // Exact pre-draw hand of actor (subtract last_draw!)
+    // Exact pre-draw 13-tile hand of actor (subtract last_draw!)
     u32 ahm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + actor)];
     u32 ahp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + actor)];
     u32 ahs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + actor)];
@@ -733,12 +996,59 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
     }
     const float inv_n = 1.0F / static_cast<float>(n_unseen);
 
-    // Pre-draw shanten & waits of actor (computed once by lane 0 and broadcast!)
+    // Pre-draw shanten & G^- hand-value metadata of actor (computed once on lane 0 and broadcast!)
     int sh0 = 0;
+    int actor_dora_pre = 0;
+    u32 actor_meld_flags = 0U;  // bits 0..2: suits, bit 3: term/hon, bit 4: yakuhai meld
     if (lane == 0) {
         sh0 = shanten_swar_fast(a.tables, ahm, ahp, ahs, ahz);
+        actor_dora_pre = __popc((ahz >> 21U) & 7U);
+        const int amc = static_cast<int>((ahz >> 24U) & 7U);
+        const int pw = 27 + (static_cast<int>(cm.round) / 4);
+        const int sw = 27 + static_cast<int>(cm.seat_wind[actor]);
+        for (int m = 0; m < amc && m < kMaxMelds; ++m) {
+            const u16 mw = a.batch.melds[fast::aosoa_idx(g, 16, actor * 4 + m)];
+            if (meld_is_empty(mw))
+                continue;
+            if (meld_contains_red(mw))
+                ++actor_dora_pre;
+            const int tgt = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = tgt - chi_index(meld_action(mw));
+                actor_meld_flags |= (1U << static_cast<u32>(lo / 9));
+                if ((lo % 9) == 0 || (lo % 9) == 6)
+                    actor_meld_flags |= 8U;
+            } else if (tgt < 27) {
+                actor_meld_flags |= (1U << static_cast<u32>(tgt / 9));
+                if ((tgt % 9) == 0 || (tgt % 9) == 8)
+                    actor_meld_flags |= 8U;
+            } else {
+                actor_meld_flags |= 8U;
+                if (tgt >= 31 || tgt == pw || tgt == sw)
+                    actor_meld_flags |= 16U;
+            }
+        }
+        for (int d = 0; d < n_dora && d < kMaxDoraIndicators; ++d) {
+            const int di = static_cast<int>(cm.dora_indicators[d]);
+            if (di >= 0) {
+                const int df = dora_next_face(to_tile_type(di));
+                actor_dora_pre += swar_face_cnt(ahm, ahp, ahs, ahz, df) +
+                    player_meld_face_cnt(a.batch, g, actor, ahz, df);
+            }
+        }
     }
     sh0 = __shfl_sync(kFullMask, sh0, 0);
+    actor_dora_pre = __shfl_sync(kFullMask, actor_dora_pre, 0);
+    actor_meld_flags = __shfl_sync(kFullMask, actor_meld_flags, 0);
+
+    const bool actor_closed = ((f0 >> static_cast<u32>(24 + actor)) & 1U) != 0U;
+    const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+    const int last_ix = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+    const int rem_wall = (next_ix > last_ix) ? (next_ix - last_ix) : 0;
+    const float wall_w = fminf(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
+    const float actor_val_w = (1.0F + 0.25F * fminf(4.0F, static_cast<float>(actor_dora_pre)) +
+                               (actor_closed ? 0.30F : 0.0F)) *
+        ((actor == oya) ? 1.35F : 1.0F) * wall_w;
 
     const u32 hi_mw = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHiMasksAndYaku)];
     auto seat_cw_mask = [&](int p) -> u64 {
@@ -770,8 +1080,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
     }
 
     const bool actor_rii = ((f0 >> static_cast<u32>(actor)) & 1U) != 0U;
-    const bool actor_dr = ((f0 >> static_cast<u32>(8 + actor)) & 1U) != 0U;
-    const bool actor_ip = ((f0 >> static_cast<u32>(12 + actor)) & 1U) != 0U;
+    const int pw_h = static_cast<int>(cm.round) / 4;
+    const int sw_actor_h = static_cast<int>(cm.seat_wind[actor]);
 
     // Evaluate face `f` contributions in warp registers (lane evaluates `lane`, plus `32+lane` if lane<2)
     float exp_ts7 = 0.0F, obs_ts7 = 0.0F;
@@ -783,69 +1093,68 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
     float exp_dng = 0.0F, obs_dng = 0.0F;
 
     auto eval_face = [&](int f, int u_cnt) {
+        if (u_cnt <= 0 && f != obs_f) {
+            return;
+        }
         const float pf = static_cast<float>(u_cnt) * inv_n;
         const bool is_obs = (f == obs_f);
         const bool is_ts_win = (sh0 == 0) && (((actor_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL);
 
-        if (is_ts_win && (u_cnt > 0 || is_obs)) {
-            const int han = fast_approx_han_no_ura(
-                a.batch,
-                cm,
-                g,
-                actor,
-                ahm,
-                ahp,
-                ahs,
-                ahz,
-                f,
-                true,
-                n_dora,
-                actor_rii,
-                actor_dr,
-                actor_ip,
-                is_haitei
-            );
-            const int bp = yaku_score(han, 30, false);
-            const Sc4 sc_w = apply_win_sc100(
-                sc100,
-                actor,
-                actor,
-                oya,
-                cm.honba,
-                static_cast<int>(cm.kyotaku),
-                bp
-            );
-            const Util3 du =
-                eval_score_util_gpu(sc_w, iw4, static_cast<int>(cm.round), oya, actor == oya, hero);
-            const float d7 = du.u7d - base_u.u7d;
-            const float dm_r = du.umr - base_u.umr;
-            if (u_cnt > 0) {
-                exp_ts7 += pf * d7;
-                exp_tsm += pf * dm_r;
-            }
-            if (is_obs) {
-                obs_ts7 += d7;
-                obs_tsm += dm_r;
-            }
-        }
-
-        if (sh0 >= 1 && (u_cnt > 0 || is_obs) && swar_face_cnt(ahm, ahp, ahs, ahz, f) < 4) {
+        // A) Continuous value/dora/wait-quality shanten improvement for sh0 >= 1
+        if (sh0 >= 1 && swar_face_cnt(ahm, ahp, ahs, ahz, f) < 4) {
             u32 tm = ahm, tp = ahp, ts = ahs, tz = ahz;
             swar_add_face(tm, tp, ts, tz, f, 1);
             const int sh1 = shanten_swar_fast(a.tables, tm, tp, ts, tz);
             if (sh1 < sh0) {
+                float w = 1.0F + 0.45F * static_cast<float>(omote_dora_mult(cm, n_dora, f));
+                if (sh0 == 1) {
+                    // 1-shanten -> tenpai shape/yaku quality signal (zero extra memory loads!)
+                    const bool has_th = ((actor_meld_flags & 8U) != 0U) ||
+                        ((tz & 0x001FFFFFU) != 0U) || ((tm & 0x07000007U) != 0U) ||
+                        ((tp & 0x07000007U) != 0U) || ((ts & 0x07000007U) != 0U);
+                    if (!has_th)
+                        w += 0.25F;  // tanyao-compatible tenpai
+                    const u32 sm = (actor_meld_flags & 7U) |
+                        (((tm & 0x07FFFFFFU) != 0U) ? 1U : 0U) |
+                        (((tp & 0x07FFFFFFU) != 0U) ? 2U : 0U) |
+                        (((ts & 0x07FFFFFFU) != 0U) ? 4U : 0U);
+                    if (__popc(sm) == 1) {
+                        w +=
+                            (((tz & 0x001FFFFFU) == 0U && (actor_meld_flags & 8U) == 0U) ? 0.90F
+                                                                                         : 0.55F);
+                    }
+                    const bool yk = ((actor_meld_flags & 16U) != 0U) ||
+                        (((tz >> 12U) & 7U) >= 3U) || (((tz >> 15U) & 7U) >= 3U) ||
+                        (((tz >> 18U) & 7U) >= 3U) ||
+                        (((tz >> static_cast<u32>(pw_h * 3)) & 7U) >= 3U) ||
+                        (((tz >> static_cast<u32>(sw_actor_h * 3)) & 7U) >= 3U);
+                    if (yk)
+                        w += 0.30F;
+                    if (f < 27) {
+                        const int r = f % 9;
+                        if (r >= 2 && r <= 6)
+                            w += 0.10F;  // higher ryanmen/middle-tile connectivity
+                    }
+                }
                 if (u_cnt > 0)
-                    exp_imp += pf;
+                    exp_imp += pf * w;
                 if (is_obs)
-                    obs_imp += 1.0F;
+                    obs_imp += w;
             }
         }
 
-        if (actor_rii && !is_ts_win && (((opp_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL) &&
-            (u_cnt > 0 || is_obs)) {
-            // Pick highest-priority (head-bump) ron winner for fast zero-spill forced deal-in EV
+        // B) Unified single-site exact MahJax yaku+fu scoring for:
+        //    score_kind = 1: Tsumo win (sh0 == 0 && actor_cw has f)
+        //    score_kind = 2: Forced Ron deal-in (actor_rii && !is_ts_win && opp_nonfur_cw has f)
+        //    score_kind = 3: Continuous non-riichi Ron risk / opp drawn chance (!actor_rii)
+        int score_kind = 0;
+        int score_p = -1;
+        bool score_hero_ron = false;
+        if (is_ts_win) {
+            score_kind = 1;
+            score_p = actor;
+        } else if (actor_rii && (((opp_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL)) {
             int ron_q = -1;
-            bool hero_ron = false;
 #pragma unroll
             for (int off = 1; off <= 3; ++off) {
                 const int q = (actor + off) & 3;
@@ -854,43 +1163,77 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
                 if (!q_fur && (((seat_cw_mask(q) >> static_cast<u32>(f)) & 1ULL) != 0ULL)) {
                     if (ron_q < 0)
                         ron_q = q;
-                    if (q == hero)
-                        hero_ron = true;
+                    if (q == hero) {
+                        score_hero_ron = true;
+                        ron_q = hero;  // In double-ron, directly evaluate hero's Ron payoff!
+                    }
                 }
             }
             if (ron_q >= 0) {
-                const bool qr = ((f0 >> static_cast<u32>(ron_q)) & 1U) != 0U;
-                const bool qdr = ((f0 >> static_cast<u32>(8 + ron_q)) & 1U) != 0U;
-                const bool qip = ((f0 >> static_cast<u32>(12 + ron_q)) & 1U) != 0U;
-                const u32 qhm =
-                    a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + ron_q)];
-                const u32 qhp =
-                    a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + ron_q)];
-                const u32 qhs =
-                    a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + ron_q)];
-                const u32 qhz =
-                    a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + ron_q)];
-                const int han = fast_approx_han_no_ura(
-                    a.batch,
-                    cm,
-                    g,
-                    ron_q,
-                    qhm,
-                    qhp,
-                    qhs,
-                    qhz,
-                    f,
-                    false,
-                    n_dora,
-                    qr,
-                    qdr,
-                    qip,
-                    is_haitei
-                );
-                const int bp = yaku_score(han, 30, false);
-                const Sc4 sc_r = apply_win_sc100(
+                score_kind = 2;
+                score_p = ron_q;
+            }
+        } else if (!actor_rii) {
+            if (actor == hero && any_opp_tp &&
+                (((opp_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL)) {
+#pragma unroll
+                for (int off = 1; off <= 3; ++off) {
+                    const int q = (actor + off) & 3;
+                    const bool q_fur = (((f0 >> static_cast<u32>(16 + q)) & 1U) != 0U) ||
+                        (((f0 >> static_cast<u32>(20 + q)) & 1U) != 0U);
+                    if (!q_fur && (((seat_cw_mask(q) >> static_cast<u32>(f)) & 1ULL) != 0ULL)) {
+                        score_p = q;
+                        score_kind = 3;
+                        break;
+                    }
+                }
+            } else if (
+                actor != hero && (((hero_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL)
+            ) {
+                score_p = hero;
+                score_kind = 3;
+            }
+        }
+
+        if (score_kind != 0) {
+            const bool sc_tsumo = (score_kind == 1);
+            const u32 shm = sc_tsumo
+                ? ahm
+                : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + score_p)];
+            const u32 shp = sc_tsumo
+                ? ahp
+                : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + score_p)];
+            const u32 shs = sc_tsumo
+                ? ahs
+                : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + score_p)];
+            const u32 shz = sc_tsumo
+                ? ahz
+                : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + score_p)];
+            const bool sr = ((f0 >> static_cast<u32>(score_p)) & 1U) != 0U;
+            const bool sdr = ((f0 >> static_cast<u32>(8 + score_p)) & 1U) != 0U;
+            const bool sip = ((f0 >> static_cast<u32>(12 + score_p)) & 1U) != 0U;
+            const int bp = exact_swar_yaku_bp_no_ura(
+                a.batch,
+                a.tables,
+                cm,
+                g,
+                score_p,
+                shm,
+                shp,
+                shs,
+                shz,
+                f,
+                sc_tsumo,
+                n_dora,
+                sr,
+                sdr,
+                sip,
+                is_haitei
+            );
+            if (bp > 0) {
+                const Sc4 sc_w = apply_win_sc100(
                     sc100,
-                    ron_q,
+                    score_p,
                     actor,
                     oya,
                     cm.honba,
@@ -898,45 +1241,47 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
                     bp
                 );
                 const Util3 du = eval_score_util_gpu(
-                    sc_r,
+                    sc_w,
                     iw4,
                     static_cast<int>(cm.round),
                     oya,
-                    ron_q == oya,
+                    score_p == oya,
                     hero
                 );
                 const float d7 = du.u7d - base_u.u7d;
-                if (actor == hero) {
-                    if (u_cnt > 0)
-                        exp_fdi_s += pf * d7;
-                    if (is_obs)
-                        obs_fdi_s += d7;
-                } else if (hero_ron) {
-                    if (u_cnt > 0)
-                        exp_fdi_h += pf * d7;
-                    if (is_obs)
-                        obs_fdi_h += d7;
+                if (score_kind == 1) {
+                    const float dm_r = du.umr - base_u.umr;
+                    if (u_cnt > 0) {
+                        exp_ts7 += pf * d7;
+                        exp_tsm += pf * dm_r;
+                    }
+                    if (is_obs) {
+                        obs_ts7 += d7;
+                        obs_tsm += dm_r;
+                    }
+                } else if (score_kind == 2) {
+                    if (actor == hero) {
+                        if (u_cnt > 0)
+                            exp_fdi_s += pf * d7;
+                        if (is_obs)
+                            obs_fdi_s += d7;
+                    } else if (score_hero_ron) {
+                        if (u_cnt > 0)
+                            exp_fdi_h += pf * d7;
+                        if (is_obs)
+                            obs_fdi_h += d7;
+                    } else {
+                        if (u_cnt > 0)
+                            exp_fdi_o += pf * d7;
+                        if (is_obs)
+                            obs_fdi_o += d7;
+                    }
                 } else {
+                    // Continuous Ron utility delta for non-riichi drawn danger / opp drawn chance
                     if (u_cnt > 0)
-                        exp_fdi_o += pf * d7;
+                        exp_dng += pf * d7;
                     if (is_obs)
-                        obs_fdi_o += d7;
-                }
-            }
-        } else if (!actor_rii && (u_cnt > 0 || is_obs)) {
-            if (actor == hero && any_opp_tp) {
-                if (((opp_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
-                    if (u_cnt > 0)
-                        exp_dng += pf;
-                    if (is_obs)
-                        obs_dng += 1.0F;
-                }
-            } else if (actor != hero && hero_nonfur_cw != 0ULL) {
-                if (((hero_nonfur_cw >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
-                    if (u_cnt > 0)
-                        exp_dng += pf;
-                    if (is_obs)
-                        obs_dng += 1.0F;
+                        obs_dng += d7;
                 }
             }
         }
@@ -951,11 +1296,11 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
 
     const float d_ts7 = warp_sum_f32(exp_ts7 - obs_ts7);
     const float d_tsm = warp_sum_f32(exp_tsm - obs_tsm);
-    const float d_imp = warp_sum_f32(exp_imp - obs_imp) * lev;
+    const float d_imp = warp_sum_f32(exp_imp - obs_imp) * lev * actor_val_w;
     const float d_fdi_s = warp_sum_f32(exp_fdi_s - obs_fdi_s);
     const float d_fdi_h = warp_sum_f32(exp_fdi_h - obs_fdi_h);
     const float d_fdi_o = warp_sum_f32(exp_fdi_o - obs_fdi_o);
-    const float d_dng = warp_sum_f32(exp_dng - obs_dng) * lev;
+    const float d_dng = warp_sum_f32(exp_dng - obs_dng);
 
     if (lane == 0) {
         if (sh0 == 0) {
@@ -1010,6 +1355,8 @@ __device__ __forceinline__ float binom_f32(int n, int r) noexcept {
 
 // Pre-action exact hypergeometric Ura-Dora AIVAT (wakes only on ~0.3% of ticks when a riichi
 // player is declaring kActionTsumo or kActionRon with pending_winners == 0!).
+// Uses exact ColdMeta fan/fu (minus obs_k_raw ura hits -> strictly G^- measurable, zero leakage!)
+// so pinfu 20 fu, chiitoi 25 fu, ankou 40+ fu, and yakuman are scored bit-identically to MahJax.
 __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(AivatPreUraArgs a) {
     const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1042,6 +1389,22 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
     const u32 deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
     if (av.last_ura_deal_key == deal_key)
         return;
+
+    // Skip ultra-rare Chankan (robbing added kan) where pre-kan dora count can differ (G^- safe).
+    const bool robbing = ((f1 >> 28U) & 1U) != 0U;
+    if (robbing) {
+        if (lane == 0)
+            av.last_ura_deal_key = deal_key;
+        return;
+    }
+
+    // Exact MahJax fu: 0 indicates Yakuman (ura dora adds 0 points -> exp - obs == 0 identically).
+    const i32 exact_fu = cm.fu[actor][0];
+    if (exact_fu <= 0) {
+        if (lane == 0)
+            av.last_ura_deal_key = deal_key;
+        return;
+    }
 
     const u32 dm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
     const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
@@ -1123,45 +1486,31 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
     if (denom <= 0.0F)
         return;
 
-    int obs_k = 0;
+    int obs_k_raw = 0;
     for (int d = 0; d < n_dora; ++d) {
         const int ui = static_cast<int>(cm.ura_dora_indicators[d]);
         if (ui >= 0) {
             const int df = dora_next_face(to_tile_type(ui));
-            obs_k +=
+            obs_k_raw +=
                 player_full_face_cnt(a.batch, g, actor, df) + ((!is_tsumo && df == win_f) ? 1 : 0);
         }
     }
-    if (obs_k > 16)
-        obs_k = 16;
+    const int obs_k = (obs_k_raw > 16) ? 16 : obs_k_raw;
 
+    // Recover exact pre-ura fan = cm.fan[actor][0] - obs_k_raw + situational yaku (zero leakage!)
     const bool actor_dr = ((f0 >> static_cast<u32>(8 + actor)) & 1U) != 0U;
     const bool actor_ip = ((f0 >> static_cast<u32>(12 + actor)) & 1U) != 0U;
+    const bool after_kan = ((f1 >> 29U) & 1U) != 0U;
     const bool is_haitei = ((f1 >> 30U) & 1U) != 0U;
-    u32 uhm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + actor)];
-    u32 uhp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + actor)];
-    u32 uhs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + actor)];
-    u32 uhz = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + actor)];
-    if (is_tsumo && win_t37 >= 0) {
-        swar_sub_tile37(uhm, uhp, uhs, uhz, win_t37);
+    int han0 = cm.fan[actor][0] - obs_k_raw + (actor_dr ? 1 : 0) + (actor_ip ? 1 : 0);
+    if (is_tsumo) {
+        han0 += (after_kan ? 1 : 0) + ((is_haitei && !after_kan) ? 1 : 0);
+    } else {
+        han0 += is_haitei ? 1 : 0;
     }
-    const int han0 = fast_approx_han_no_ura(
-        a.batch,
-        cm,
-        g,
-        actor,
-        uhm,
-        uhp,
-        uhs,
-        uhz,
-        win_f,
-        is_tsumo,
-        n_dora,
-        true,
-        actor_dr,
-        actor_ip,
-        is_haitei
-    );
+    if (han0 < 1)
+        han0 = 1;
+
     const int oya = static_cast<int>((f1 >> 10U) & 3U);
     const int hero = static_cast<int>(av.hero_seat & 3U);
     const Sc4 sc100{cm.score[0], cm.score[1], cm.score[2], cm.score[3]};
@@ -1178,7 +1527,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
         const float pk = s_dp[warp_in_blk][n_dora][k] / denom;
         if (pk <= 0.0F && k != obs_k)
             continue;
-        const int bp = yaku_score(han0 + k, 30, false);
+        const int bp = yaku_score(han0 + k, exact_fu, false);
         const Sc4 sc_k = apply_win_sc100(
             sc100,
             actor,

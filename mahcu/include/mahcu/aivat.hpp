@@ -1,5 +1,7 @@
-// Baked-in zero-bias GPU Tier-0 AIVAT (Factorization A, unified unseen pool U)
+// Baked-in zero-bias GPU Tier-0++ AIVAT (Factorization A, unified unseen pool U)
 // for mahcu::CudaBatch evaluations (Hydra vs Hydra / Mortal 0308 / Epsilon-Prism).
+// Exact MahJax yaku+fu winning-tile scoring, continuous non-riichi Ron risk,
+// value/dora/wall-weighted shanten improvement, and exact S_4 deal centering (STACK: 0).
 #pragma once
 
 #include <cstdint>

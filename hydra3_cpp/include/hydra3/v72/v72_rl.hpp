@@ -119,6 +119,26 @@ struct RlExpectedValViews {
     float* v_exp_out = nullptr;  // [B]
     const std::uint8_t* chosen_idx = nullptr;  // optional [B] for Q-boosting
     float* q_chosen_out = nullptr;  // optional [B] Q_priv(w_t, A_t)
+    // Optional VR-1C 4-seat Q-Boosting outputs (all nullable for 100% backwards compat)
+    const float* q_priv4_rel = nullptr;  // optional [TC, 4] repriced Q for rel=0..3
+    float* v_exp4_rel_out = nullptr;  // optional [B, 4] expected Q for rel=0..3
+    float* q_chosen4_rel_out = nullptr;  // optional [B, 4] chosen Q for rel=0..3
+};
+
+struct RlBootVExpArgs {
+    const std::uint32_t* offsets = nullptr;  // [B]
+    const std::uint8_t* legal_count = nullptr;  // [B]
+    const std::uint8_t* cur_player = nullptr;  // [B]
+    const float* beh_logp = nullptr;  // [TC]
+    const float* q_priv = nullptr;  // [TC] acting-seat repriced Q
+    const float* q_priv4_rel =
+        nullptr;  // optional [TC, 4] all-4-seat repriced Q (when qboost_4seat)
+    const float* boot_rank4_abs = nullptr;  // [B, 4, 4] fallback V_state placement probs
+    const float* lane_lambda = nullptr;  // optional [B] per-lane uma_lambda
+    float* boot_v_exp_abs_out = nullptr;  // [B, 4] unified truncation bootstrap values (abs seat)
+    int games = 0;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
 };
 
 struct RlScatterChosenQViews {
@@ -131,6 +151,8 @@ struct RlScatterChosenQViews {
     const float* rank4_soft_tb = nullptr;  // optional [B, 4, 4] actor-relative placement targets
     float* q_rank4_tgt_out = nullptr;  // optional [TC, 4] per-action 4-rank targets
     float* q_rank4_mask_out = nullptr;  // optional [TC] 1.0 on chosen, 0.0 elsewhere
+    float* q_rank4_opp_tgt_out = nullptr;  // optional [TC, 12] VR-1C opp seats (rel=1..3) x 4
+    float* q_rank4_opp_mask_out = nullptr;  // optional [TC] 1.0 on chosen only (never fork alts)
 };
 
 // Exact 4-Seat Semi-MDP GAE + Post-Horizon Truncation Bootstrap + Terminal/Bootstrapped
@@ -144,6 +166,7 @@ struct RlSeatGaeV72Config {
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool use_q_boost = false;
+    bool qboost_4seat = false;  // VR-1C: cancel opponent action-sampling variance on all 4 seats
 };
 
 struct RlSeatGaeV72Views {
@@ -164,6 +187,9 @@ struct RlSeatGaeV72Views {
     float* hlgauss_mask_out_tb = nullptr;  // [T, B] 1.0 if kyoku completed, else 0.0
     const float* q_chosen_tb = nullptr;  // optional [T, B] Q_priv(w_t, A_t) for Q-boosting
     const float* v_rk4_act_tb = nullptr;  // optional [T, B, 4] acting-seat (rel=0) rank4 probs
+    const float* boot_v_exp_abs_b = nullptr;  // optional [B, 4] VR-1C unified Q_scorer bootstrap
+    const float* v_exp4_rel_tb = nullptr;  // optional [T, B, 4] VR-1C 4-seat expected Q
+    const float* q_chosen4_rel_tb = nullptr;  // optional [T, B, 4] VR-1C 4-seat chosen Q
 };
 
 // Doubly-Robust 1-Alternative Sparse Counterfactual Contrast Correction (Frontier Theorem F2).
@@ -250,6 +276,8 @@ void launch_v72_rl_cautious_adamw_anchor(
 
 void launch_v72_compute_v_exp(int batch, const RlExpectedValViews& v, cudaStream_t stream);
 
+void launch_v72_compute_boot_v_exp4(const RlBootVExpArgs& a, cudaStream_t stream);
+
 void launch_v72_gae_expected_sarsa(
     const RlGaeV72Config& cfg,
     const RlGaeV72Views& v,
@@ -318,6 +346,7 @@ struct RlForkSelectWaveArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
+    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 struct RlForkSampleAltArgs {
@@ -349,6 +378,7 @@ struct RlForkSampleAltArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
+    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 struct RlForkStepAccumArgs {
@@ -508,6 +538,7 @@ struct RlTvCaptureArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
+    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 struct RlTvCommitArgs {
@@ -564,6 +595,7 @@ struct RlTvGatherArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
+    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream);
@@ -589,6 +621,15 @@ struct RlLeagueMergeArgs {
 };
 
 void launch_v72_rl_league_merge(const RlLeagueMergeArgs& a, cudaStream_t stream);
+
+struct RlGradSnrDotArgs {
+    const float* g_a = nullptr;  // [numel]
+    const float* g_b = nullptr;  // [numel]
+    double* out_dot4 = nullptr;  // [4] atomicAdd {dot(a,b), ||a||^2, ||b||^2, ||a-b||^2}
+    std::size_t numel = 0U;
+};
+
+void launch_v72_grad_snr_dot4(const RlGradSnrDotArgs& a, cudaStream_t stream);
 
 void launch_v72_extract_cur_player(
     const mahcu::LaneRolloutMeta* meta,
@@ -715,6 +756,16 @@ struct V72RlConfig {
     // Pass 1..4 v7.2 actor ckpts (or "__synthetic_league__" for 3 distinct seeded opponents).
     std::vector<std::string> league_ckpts;
 
+    // ADR-V72-038 Tier-1 Training Variance Reduction (all default OFF for 100% backwards compat!)
+    bool privq_factorization_a = false;  // VR-1B: strip ura_dora & unify live+dead wall U
+    bool live_vpi = false;  // VR-1C: live stop-grad V^{pi_theta} baseline in All-Actions DR
+    bool unify_trunc_head = false;  // VR-1C: Q_scorer V_exp truncation bootstrap at t=T
+    bool qboost_4seat = false;  // VR-1C: 4-seat all-ply Q-Boosting (+[12, W] opp Q-rank4 head)
+    bool adaptive_dr_cstar = false;  // VR-1D: lagged-EMA 4-category c*_kappa in DR PG
+    bool kuba_baseline = false;  // VR-1D: Kuba optimal discrete baseline in actor DR
+    bool fix_qmse_jacobian = false;  // VR-1D: non-vanishing straight-through softmax Jacobian
+    int bench_grad_snr = 0;  // VR-1E: >0 => frozen split-batch Gradient SNR bench for K waves
+
     int log_every = 1;
     int save_every = 25;
     int eval_every = 0;  // pause after save every N gens for external AIVAT handshake (0 => off)
@@ -765,6 +816,10 @@ struct V72RlSummary {
     float last_actor_grad_norm = 0.0F;
     float last_critic_grad_norm = 0.0F;
     std::uint64_t nonfinite_steps = 0ULL;
+    float last_cstar[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+    float bench_snr_rho = 0.0F;
+    float bench_snr_b = 0.0F;
+    float bench_snr_per_sec = 0.0F;
 };
 
 V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg);

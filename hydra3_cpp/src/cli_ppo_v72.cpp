@@ -93,6 +93,15 @@ void print_ppo_v72_usage() {
         "  --search-distill-tau <F>  Stage-2B God-Equation tau (default: 0.15)\n"
         "  --multi-lambda            Stage-2C discrete multi-lambda {2.5,7.4,8.5,10,12}\n"
         "  --league-ckpts <a,b,c>    Phase-4 heterogeneous per-seat league ckpts (CSV)\n"
+        "  --privq-factorization-a   VR-1B: strip face-down ura_dora & unify live+dead wall U\n"
+        "  --live-vpi                VR-1C: live stop-grad V^{pi_theta} baseline in All-Actions "
+        "DR\n"
+        "  --unify-trunc-head        VR-1C: Q_scorer V_exp truncation bootstrap at t=T\n"
+        "  --qboost-4seat            VR-1C: full 4-seat all-ply Q-Boosting (+[12,W] opp head)\n"
+        "  --adaptive-dr-cstar       VR-1D: lagged-EMA 4-category c*_kappa in Coupled-Clipping DR\n"
+        "  --kuba-baseline           VR-1D: Kuba et al. optimal discrete baseline in actor DR\n"
+        "  --fix-qmse-jacobian       VR-1D: fix softmax Jacobian vanishing on q_mse/fork pairs\n"
+        "  --bench-grad-snr <K>      VR-1E: frozen split-batch Gradient SNR bench for K waves\n"
         "  --log-every <N>           Log cadence in gens (default: 1)\n"
         "  --save-every <N>          Checkpoint cadence in gens (default: 25)\n"
         "  --eval-every <N>          Pause & handshake every N gens for external mid-eval (0=off)\n"
@@ -331,6 +340,41 @@ bool parse_ppo_frontier_opt(
     return true;
 }
 
+bool parse_ppo_vr_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--privq-factorization-a") {
+        cfg.privq_factorization_a = true;
+    } else if (a == "--live-vpi") {
+        cfg.live_vpi = true;
+    } else if (a == "--unify-trunc-head") {
+        cfg.unify_trunc_head = true;
+    } else if (a == "--qboost-4seat") {
+        cfg.qboost_4seat = true;
+        cfg.dist_q_rank4 = true;
+    } else if (a == "--adaptive-dr-cstar") {
+        cfg.adaptive_dr_cstar = true;
+    } else if (a == "--kuba-baseline") {
+        cfg.kuba_baseline = true;
+    } else if (a == "--fix-qmse-jacobian") {
+        cfg.fix_qmse_jacobian = true;
+    } else if (a == "--bench-grad-snr") {
+        cfg.bench_grad_snr = std::stoi(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int cmd_ppo_v72(const std::vector<std::string>& args) {
@@ -353,7 +397,8 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
         if (a == "--regret-dr-blend") {
             saw_regret_blend = true;
         }
-        if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg)) {
+        if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg) &&
+            !parse_ppo_vr_opt(a, args, i, cfg)) {
             throw std::invalid_argument("ppo-v72: unknown option " + a);
         }
     }
@@ -361,7 +406,12 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
         cfg.regret_dr_blend = 1.0F;
     }
     v72_select_gpu_target_by_name(gpu_target);
-    const auto s = (cfg.gpus > 1) ? run_v72_stage2a_ppo_ddp(cfg, false) : run_v72_stage2a_ppo(cfg);
+    const auto s = (cfg.bench_grad_snr > 0)
+        ? run_v72_stage2a_ppo(cfg)
+        : ((cfg.gpus > 1) ? run_v72_stage2a_ppo_ddp(cfg, false) : run_v72_stage2a_ppo(cfg));
+    if (cfg.bench_grad_snr > 0) {
+        return 0;
+    }
     std::println(
         "[ppo-v72 DONE] gens={} decs={} max_ep0_kl={:.2e} kl_ema={:.4f} kl_bc={:.4f} ent={:.3f} "
         "q_mse={:.4f} {:.0f} dec/s",

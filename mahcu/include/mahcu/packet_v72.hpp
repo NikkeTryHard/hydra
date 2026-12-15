@@ -37,6 +37,26 @@ struct PacketV72Config {
     int games = 0;
     RuleConfig rules{};
     V72EncodeMeta meta{};
+    // ADR-V72-038 (VR-1B): strip face-down ura-dora & unify live+dead wall into unseen pool U.
+    bool privq_factorization_a = false;
+};
+
+// Thread-local scoped override so CudaBatch::encode_packet_v72_dense_async honors VR-1B
+// Factorization-A without altering CudaBatch's public ABI (default false, strictly thread-local).
+bool get_packet_v72_priv_factorization_a_tls() noexcept;
+void set_packet_v72_priv_factorization_a_tls(bool enabled) noexcept;
+
+struct ScopedPacketV72PrivFactorizationA {
+    bool prev = false;
+    explicit ScopedPacketV72PrivFactorizationA(bool enabled) noexcept
+        : prev(get_packet_v72_priv_factorization_a_tls()) {
+        set_packet_v72_priv_factorization_a_tls(enabled);
+    }
+    ~ScopedPacketV72PrivFactorizationA() {
+        set_packet_v72_priv_factorization_a_tls(prev);
+    }
+    ScopedPacketV72PrivFactorizationA(const ScopedPacketV72PrivFactorizationA&) = delete;
+    ScopedPacketV72PrivFactorizationA& operator=(const ScopedPacketV72PrivFactorizationA&) = delete;
 };
 
 void launch_packet_v72_public_state(

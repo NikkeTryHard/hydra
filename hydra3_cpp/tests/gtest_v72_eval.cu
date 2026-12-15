@@ -1,12 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "hydra3/v72/v72_eval.hpp"
+#include "hydra3/v72/v72_eval_stats.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 
@@ -384,6 +387,96 @@ TEST(V72Eval, Rung4PolicyPortfolioEvalZeroCrashSmoke) {
     EXPECT_EQ(s.games_completed, 4);
     EXPECT_GE(s.mean_rank, 1.0);
     EXPECT_LE(s.mean_rank, 4.0);
+}
+
+TEST(V72Eval, Tier1EvalVrStatsSeedSaltHotellingAndAsympCs) {
+    // 1. Independent 1v3 vs 3v1_opp quad seed salt (VR-1A fix)
+    for (int q = 1; q <= 64; ++q) {
+        const std::uint64_t s_1v3 = hydra3::v72::eval_quad_seed(81000ULL, q, false, true);
+        const std::uint64_t s_3v1 = hydra3::v72::eval_quad_seed(81000ULL, q, true, true);
+        const std::uint64_t s_leg_1 = hydra3::v72::eval_quad_seed(81000ULL, q, false, false);
+        const std::uint64_t s_leg_3 = hydra3::v72::eval_quad_seed(81000ULL, q, true, false);
+        EXPECT_NE(s_1v3, s_3v1);
+        EXPECT_EQ(s_1v3, s_leg_1);
+        EXPECT_EQ(s_leg_1, s_leg_3);
+    }
+
+    // 2. Exact Student-t 95% critical values & Anytime-Valid AsympCS enclosure
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(1.0), 12.706204736, 1.0e-6);
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(2.0), 4.302652730, 1.0e-6);
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(10.0), 2.228138852, 1.0e-6);
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(63.0), 1.998340542, 1.0e-6);
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(255.0), 1.969310570, 1.0e-6);
+    EXPECT_NEAR(hydra3::v72::student_t_crit95(1.0e7), 1.959963985, 1.0e-6);
+    for (const double q : {2.0, 4.0, 16.0, 64.0, 256.0, 1024.0}) {
+        EXPECT_GE(
+            hydra3::v72::asymp_cs95_multiplier(q),
+            hydra3::v72::student_t_crit95(q - 1.0) - 1.0e-12
+        );
+    }
+
+    // 3. K=8 ridge VR + Hotelling T^2 pass on zero-mean signal + AsympCS encloses Student-t CI
+    std::mt19937_64 rng(20261215ULL);
+    std::normal_distribution<double> n01(0.0, 1.0);
+    std::vector<hydra3::v72::QuadEvalRecord> clean_1v3(256U);
+    std::vector<hydra3::v72::QuadEvalRecord> clean_3v1(256U);
+    auto fill_synthetic = [&](std::vector<hydra3::v72::QuadEvalRecord>& dst, double edge) {
+        for (auto& rec : dst) {
+            const double z0 = n01(rng);
+            const double z1 = n01(rng);
+            const double eps = 0.25 * n01(rng);
+            const double shift = std::clamp(0.18 * z0 - 0.12 * z1 + 0.08 * eps + edge, -0.22, 0.22);
+            rec.p[0] = 0.25 + shift;
+            rec.p[1] = 0.25;
+            rec.p[2] = 0.25;
+            rec.p[3] = 0.25 - shift;
+            rec.mean_score = 25000.0 + 12000.0 * shift;
+            rec.cv[0] = z0;
+            rec.cv[1] = z1;
+            for (int c = 2; c < mahcu::kAivatChannels; ++c) {
+                rec.cv[c] = n01(rng);
+            }
+        }
+    };
+    fill_synthetic(clean_1v3, 0.04);
+    fill_synthetic(clean_3v1, -0.04);
+
+    hydra3::v72::EvalMetricsBlock s1{}, s3{};
+    const auto net = hydra3::v72::combine_bidirectional_quads(
+        clean_1v3,
+        clean_3v1,
+        8.5,
+        true,
+        &s1,
+        &s3,
+        nullptr,
+        nullptr,
+        true
+    );
+    EXPECT_TRUE(net.aivat_applied);
+    EXPECT_EQ(net.aivat_k_folds, 8);
+    EXPECT_GT(net.aivat_vr_factor, 2.5);
+    EXPECT_GT(net.aivat_hotelling_p, 1.0e-4);
+    EXPECT_LT(std::abs(net.aivat_hausman_z), 4.0);
+    EXPECT_LE(net.arena_pl120_cs95_lo, 120.0 * net.arena_pl_raw_ci95_lo + 1.0e-9);
+    EXPECT_GE(net.arena_pl120_cs95_hi, 120.0 * net.arena_pl_raw_ci95_hi - 1.0e-9);
+    // Exact independent bidirectional SE identity: 0.5 * sqrt(se_1^2 + se_3^2)
+    const double exp_indep_se = 0.5 *
+        std::sqrt(s1.arena_pl_raw_se * s1.arena_pl_raw_se +
+                  s3.arena_pl_raw_se * s3.arena_pl_raw_se);
+    EXPECT_NEAR(net.arena_pl_raw_se, exp_indep_se, 1.0e-12);
+
+    // 4. Hotelling T^2 bias circuit breaker MUST trip on injected bias and fall back to raw!
+    auto biased = clean_1v3;
+    for (auto& rec : biased) {
+        rec.cv[5] += 0.65;  // ~10.4 sigma mean shift on channel 5
+    }
+    const auto b_res = hydra3::v72::summarize_eval_quads(biased, 8.5, true);
+    EXPECT_FALSE(b_res.aivat_applied);
+    EXPECT_EQ(b_res.aivat_k_folds, 0);
+    EXPECT_LT(b_res.aivat_hotelling_p, 1.0e-4);
+    EXPECT_NEAR(b_res.arena_pl_raw, b_res.raw_arena_pl_raw, 1.0e-12);
+    EXPECT_NEAR(b_res.arena_pl_raw_se, b_res.raw_arena_pl_raw_se, 1.0e-12);
 }
 
 }  // namespace

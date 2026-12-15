@@ -931,9 +931,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
                 if (di >= 0 && di < kTileTypesWithRed) {
                     ws.dora_mult[v72_detail::dora_next_face(to_tile_type(di))] += 1U;
                 }
-                const int ui = static_cast<int>(cm.ura_dora_indicators[d]);
-                if (ui >= 0 && ui < kTileTypesWithRed) {
-                    ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
+                if (!cfg.privq_factorization_a) {
+                    const int ui = static_cast<int>(cm.ura_dora_indicators[d]);
+                    if (ui >= 0 && ui < kTileTypesWithRed) {
+                        ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
+                    }
                 }
             }
         }
@@ -1033,9 +1035,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
                 if (di >= 0 && di < kTileTypesWithRed) {
                     ws.dora_mult[v72_detail::dora_next_face(to_tile_type(di))] += 1U;
                 }
-                const int ui = static_cast<int>(st.round.ura_dora_indicators[d]);
-                if (ui >= 0 && ui < kTileTypesWithRed) {
-                    ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
+                if (!cfg.privq_factorization_a) {
+                    const int ui = static_cast<int>(st.round.ura_dora_indicators[d]);
+                    if (ui >= 0 && ui < kTileTypesWithRed) {
+                        ws.ura_mult[v72_detail::dora_next_face(to_tile_type(ui))] += 1U;
+                    }
                 }
             }
         }
@@ -1062,6 +1066,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
         __syncwarp();
 
         // 3. Tile rows 0..33 cols 96..103 via single packed 16-byte uint4 store (8x fewer store txns!).
+        const bool fact_a = cfg.privq_factorization_a;
         for (int f = lane; f < kTileTypes; f += 32) {
             const int o0 = (actor + 1) & 3;
             const int o1 = (actor + 2) & 3;
@@ -1069,11 +1074,13 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             const u16 h0 = f2bf(static_cast<float>(ws.hand[o0][f]) * 0.25F);
             const u16 h1 = f2bf(static_cast<float>(ws.hand[o1][f]) * 0.25F);
             const u16 h2 = f2bf(static_cast<float>(ws.hand[o2][f]) * 0.25F);
-            const u16 wb = f2bf(static_cast<float>(ws.wall_bag[f]) * 0.25F);
+            const u8 bag_f = fact_a ? ws.unseen_bag[f] : ws.wall_bag[f];
+            const u16 wb = f2bf(static_cast<float>(bag_f) * 0.25F);
             const u16 w0 = f2bf(((ws.cw[o0] >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
             const u16 w1 = f2bf(((ws.cw[o1] >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
             const u16 w2 = f2bf(((ws.cw[o2] >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
-            const u16 ur = f2bf(static_cast<float>(ws.ura_mult[f]) * 0.25F);
+            const u16 ur =
+                fact_a ? static_cast<u16>(0U) : f2bf(static_cast<float>(ws.ura_mult[f]) * 0.25F);
             *reinterpret_cast<uint4*>(dst104 + f * kPrivTokenWidthV72 + 96) =
                 make_uint4(pack2(h0, h1), pack2(h2, wb), pack2(w0, w1), pack2(w2, ur));
         }
@@ -1090,9 +1097,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             const u64 wm = ws.cw[op];
             for (int f = 0; f < kTileTypes; ++f) {
                 opp_dora += static_cast<int>(ws.hand[op][f]) * static_cast<int>(ws.dora_mult[f]);
-                ura_cnt += static_cast<int>(ws.hand[op][f]) * static_cast<int>(ws.ura_mult[f]);
+                if (!fact_a) {
+                    ura_cnt += static_cast<int>(ws.hand[op][f]) * static_cast<int>(ws.ura_mult[f]);
+                }
                 if (((wm >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
-                    wait_live += static_cast<int>(ws.wall_bag[f]);
+                    wait_live += static_cast<int>(fact_a ? ws.unseen_bag[f] : ws.wall_bag[f]);
                 }
             }
             const int red_cnt = __popc(static_cast<u32>(ws.hand_red_mask[op]) & 7U);
@@ -1102,7 +1111,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             r[99] = f2bf(ws.furiten[op] != 0U ? 1.0F : 0.0F);
             r[100] = f2bf(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
             r[101] = f2bf(clamp01(static_cast<float>(opp_dora) * 0.125F));
-            r[102] = f2bf(clamp01(static_cast<float>(ura_cnt) * 0.125F));
+            r[102] = fact_a ? static_cast<u16>(0U)
+                            : f2bf(clamp01(static_cast<float>(ura_cnt) * 0.125F));
             r[103] = f2bf(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
         }
 
@@ -1110,9 +1120,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
         if (lane == 3) {
             u16* r34 = dst104 + 34 * kPrivTokenWidthV72;
             u16* r38 = dst104 + 38 * kPrivTokenWidthV72;
+            const int red5_cnt =
+                fact_a ? __popc(static_cast<u32>(ws.unseen_red_mask) & 7U) : ws.wall_red5;
             r34[96] = f2bf(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
             r34[100] = f2bf(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
-            r38[96] = f2bf(clamp01(__fdiv_rn(static_cast<float>(ws.wall_red5), 3.0F)));
+            r38[96] = f2bf(clamp01(__fdiv_rn(static_cast<float>(red5_cnt), 3.0F)));
             r38[97] = f2bf(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
             r38[98] = f2bf(__fdiv_rn(static_cast<float>(ws.wall_rem), 70.0F));
         }
@@ -1220,6 +1232,18 @@ void launch_packet_v72_public_fast(
         );
 }
 
+namespace {
+thread_local bool g_tls_privq_factorization_a = false;
+}  // namespace
+
+bool get_packet_v72_priv_factorization_a_tls() noexcept {
+    return g_tls_privq_factorization_a;
+}
+
+void set_packet_v72_priv_factorization_a_tls(bool enabled) noexcept {
+    g_tls_privq_factorization_a = enabled;
+}
+
 void launch_packet_v72_priv_state(
     const State* states,
     Tables tables,
@@ -1232,12 +1256,15 @@ void launch_packet_v72_priv_state(
     if (blocks == 0U) {
         return;
     }
+    PacketV72Config eff_cfg = cfg;
+    eff_cfg.privq_factorization_a = cfg.privq_factorization_a || cfg.meta.privq_factorization_a ||
+        g_tls_privq_factorization_a;
     v72_wire_extend_priv_kernel<false>
         <<<blocks, kV72BlockThreads, 0, static_cast<cudaStream_t>(stream)>>>(
             fast::DeviceBatch{},
             states,
             tables,
-            cfg,
+            eff_cfg,
             views
         );
 }
@@ -1254,12 +1281,15 @@ void launch_packet_v72_priv_fast(
     if (blocks == 0U) {
         return;
     }
+    PacketV72Config eff_cfg = cfg;
+    eff_cfg.privq_factorization_a = cfg.privq_factorization_a || cfg.meta.privq_factorization_a ||
+        g_tls_privq_factorization_a;
     v72_wire_extend_priv_kernel<true>
         <<<blocks, kV72BlockThreads, 0, static_cast<cudaStream_t>(stream)>>>(
             batch,
             nullptr,
             tables,
-            cfg,
+            eff_cfg,
             views
         );
 }

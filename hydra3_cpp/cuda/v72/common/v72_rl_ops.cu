@@ -394,22 +394,133 @@ __global__ void __launch_bounds__(kThreads, 6) v72_compute_v_exp_kernel(
     }
     const U32 off = v.offsets[g];
     const int lc = static_cast<int>(v.legal_count[g]);
+    const bool want4 = (v.q_priv4_rel != nullptr && v.v_exp4_rel_out != nullptr);
     float ve = 0.0F;
+    float ve1 = 0.0F;
+    float ve2 = 0.0F;
+    float ve3 = 0.0F;
     float ps = 0.0F;
     for (int a = lane; a < lc; a += kWarp) {
         const U32 idx = off + static_cast<U32>(a);
         const float p = expf(v.old_logp[idx]);
         ps += p;
         ve += p * v.q_priv[idx];
+        if (want4) {
+            const float* q4 = v.q_priv4_rel + static_cast<Sz>(idx) * 4U;
+            ve1 += p * q4[1];
+            ve2 += p * q4[2];
+            ve3 += p * q4[3];
+        }
     }
     ve = warp_sum(ve);
     ps = warp_sum(ps);
+    if (want4) {
+        ve1 = warp_sum(ve1);
+        ve2 = warp_sum(ve2);
+        ve3 = warp_sum(ve3);
+    }
     if (lane == 0) {
-        v.v_exp_out[g] = (ps > 1.0e-7F) ? (ve / ps) : 0.0F;
+        const float inv_ps = (ps > 1.0e-7F) ? (1.0F / ps) : 0.0F;
+        const float v0 = ve * inv_ps;
+        v.v_exp_out[g] = v0;
+        const int ch = (v.chosen_idx != nullptr) ? static_cast<int>(v.chosen_idx[g]) : -1;
         if (v.q_chosen_out != nullptr && v.chosen_idx != nullptr) {
-            const int ch = static_cast<int>(v.chosen_idx[g]);
-            v.q_chosen_out[g] =
-                (ch >= 0 && ch < lc) ? v.q_priv[off + static_cast<U32>(ch)] : v.v_exp_out[g];
+            v.q_chosen_out[g] = (ch >= 0 && ch < lc) ? v.q_priv[off + static_cast<U32>(ch)] : v0;
+        }
+        if (want4) {
+            const float v1 = ve1 * inv_ps;
+            const float v2 = ve2 * inv_ps;
+            const float v3 = ve3 * inv_ps;
+            float* dst_v = v.v_exp4_rel_out + static_cast<Sz>(g) * 4U;
+            dst_v[0] = v0;
+            dst_v[1] = v1;
+            dst_v[2] = v2;
+            dst_v[3] = v3;
+            if (v.q_chosen4_rel_out != nullptr && v.chosen_idx != nullptr) {
+                float* dst_q = v.q_chosen4_rel_out + static_cast<Sz>(g) * 4U;
+                if (ch >= 0 && ch < lc) {
+                    const float* q4 =
+                        v.q_priv4_rel + static_cast<Sz>(off + static_cast<U32>(ch)) * 4U;
+                    dst_q[0] = q4[0];
+                    dst_q[1] = q4[1];
+                    dst_q[2] = q4[2];
+                    dst_q[3] = q4[3];
+                } else {
+                    dst_q[0] = v0;
+                    dst_q[1] = v1;
+                    dst_q[2] = v2;
+                    dst_q[3] = v3;
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ V72PayoffVec
+rl_payoff_vec_dev(V72UtilityMode mode, float lam, bool has_lane_lam) noexcept;
+
+// VR-1C Unified Truncation Head: computes abs-seat bootstrap values [B, 4] from Q_scorer V_exp
+// on the acting seat (and all 4 seats when q_priv4_rel != nullptr), falling back cleanly to
+// V_state (boot_rank4_abs . u) for non-acting seats when 4-seat Q-Boost is off or lc == 0.
+__global__ void __launch_bounds__(kThreads, 6) v72_compute_boot_v_exp4_kernel(RlBootVExpArgs a) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (g >= a.games) {
+        return;
+    }
+    const U32 off = a.offsets[g];
+    const int lc = static_cast<int>(a.legal_count[g]);
+    const int cur = (a.cur_player != nullptr) ? (static_cast<int>(a.cur_player[g]) & 3) : 0;
+    const bool has_all4 = (a.q_priv4_rel != nullptr);
+
+    float ve0 = 0.0F;
+    float ve1 = 0.0F;
+    float ve2 = 0.0F;
+    float ve3 = 0.0F;
+    float ps = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const U32 idx = off + static_cast<U32>(k);
+        const float p = expf(a.beh_logp[idx]);
+        ps += p;
+        ve0 += p * a.q_priv[idx];
+        if (has_all4) {
+            const float* q4 = a.q_priv4_rel + static_cast<Sz>(idx) * 4U;
+            ve1 += p * q4[1];
+            ve2 += p * q4[2];
+            ve3 += p * q4[3];
+        }
+    }
+    ve0 = warp_sum(ve0);
+    ps = warp_sum(ps);
+    if (has_all4) {
+        ve1 = warp_sum(ve1);
+        ve2 = warp_sum(ve2);
+        ve3 = warp_sum(ve3);
+    }
+    if (lane == 0) {
+        const bool has_lam = (a.lane_lambda != nullptr);
+        const float lam = has_lam ? a.lane_lambda[g] : a.uma_lambda;
+        const V72PayoffVec pv = rl_payoff_vec_dev(a.utility_mode, lam, has_lam);
+        float* dst = a.boot_v_exp_abs_out + static_cast<Sz>(g) * 4U;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            if (a.boot_rank4_abs != nullptr) {
+                const float* bp =
+                    a.boot_rank4_abs + (static_cast<Sz>(g) * 4U + static_cast<Sz>(p)) * 4U;
+                dst[p] = bp[0] * pv.u[0] + bp[1] * pv.u[1] + bp[2] * pv.u[2] + bp[3] * pv.u[3];
+            } else {
+                dst[p] = 0.0F;
+            }
+        }
+        if (lc > 0 && ps > 1.0e-7F) {
+            const float inv_ps = 1.0F / ps;
+            dst[cur] = ve0 * inv_ps;
+            if (has_all4) {
+                dst[(cur + 1) & 3] = ve1 * inv_ps;
+                dst[(cur + 2) & 3] = ve2 * inv_ps;
+                dst[(cur + 3) & 3] = ve3 * inv_ps;
+            }
         }
     }
 }
@@ -462,6 +573,16 @@ __global__ void __launch_bounds__(256, 4) v72_scatter_chosen_q_targets_kernel(
         dst[2] = src[2];
         dst[3] = src[3];
         v.q_rank4_mask_out[idx] = 1.0F;
+        if (v.q_rank4_opp_tgt_out != nullptr) {
+            float* dst_opp = v.q_rank4_opp_tgt_out + static_cast<Sz>(idx) * 12U;
+#pragma unroll
+            for (int k = 0; k < 12; ++k) {
+                dst_opp[k] = src[4 + k];
+            }
+            if (v.q_rank4_opp_mask_out != nullptr) {
+                v.q_rank4_opp_mask_out[idx] = 1.0F;
+            }
+        }
     }
 }
 
@@ -554,6 +675,8 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
     const float u2 = pv.u[2];
     const float u3 = pv.u[3];
     const bool use_qb = cfg.use_q_boost && (v.q_chosen_tb != nullptr);
+    const bool use_qb4 = use_qb && cfg.qboost_4seat && (v.v_exp4_rel_tb != nullptr) &&
+        (v.q_chosen4_rel_tb != nullptr);
 
     float gae0 = 0.0F;
     float gae1 = 0.0F;
@@ -574,15 +697,19 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
     U32 kres_mask = 0U;
 
     auto load_boot_rp = [&](int p, float& nv_out) -> float4 {
+        float4 rp = make_float4(0.25F, 0.25F, 0.25F, 0.25F);
         if (v.boot_rank4_abs_b != nullptr) {
             const float* bp =
                 v.boot_rank4_abs_b + (static_cast<Sz>(g) * 4U + static_cast<Sz>(p)) * 4U;
-            const float4 rp = make_float4(bp[0], bp[1], bp[2], bp[3]);
+            rp = make_float4(bp[0], bp[1], bp[2], bp[3]);
             nv_out = rp.x * u0 + rp.y * u1 + rp.z * u2 + rp.w * u3;
-            return rp;
+        } else {
+            nv_out = 0.0F;
         }
-        nv_out = 0.0F;
-        return make_float4(0.25F, 0.25F, 0.25F, 0.25F);
+        if (v.boot_v_exp_abs_b != nullptr) {
+            nv_out = v.boot_v_exp_abs_b[static_cast<Sz>(g) * 4U + static_cast<Sz>(p)];
+        }
+        return rp;
     };
     float4 rp0 = load_boot_rp(0, nv0);
     float4 rp1 = load_boot_rp(1, nv1);
@@ -736,6 +863,35 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
             gae3 = new_trace;
             ar3 = 0.0F;
             nv3 = vt;
+        }
+
+        // VR-1C Full 4-Seat All-Ply Q-Boosting (Fan & Farina arXiv:2605.19235):
+        // Subtract exact zero-mean opponent action-sampling CV (Q^(p)(w_t, A_t) - V_exp^(p)(w_t))
+        // for the 3 non-acting seats p != act, canceling opponent action variance between hero
+        // turns with provably zero bias (E_{A_t ~ pi_beh}[Q^(p) - V_exp^(p) | w_t] == 0)!
+        if (use_qb4) {
+            const float* ve4 = v.v_exp4_rel_tb + idx * 4U;
+            const float* qc4 = v.q_chosen4_rel_tb + idx * 4U;
+            const float d1 = qc4[1] - ve4[1];
+            const float d2 = qc4[2] - ve4[2];
+            const float d3 = qc4[3] - ve4[3];
+            if (act == 0) {
+                ar1 -= d1;
+                ar2 -= d2;
+                ar3 -= d3;
+            } else if (act == 1) {
+                ar2 -= d1;
+                ar3 -= d2;
+                ar0 -= d3;
+            } else if (act == 2) {
+                ar3 -= d1;
+                ar0 -= d2;
+                ar1 -= d3;
+            } else {
+                ar0 -= d1;
+                ar1 -= d2;
+                ar2 -= d3;
+            }
         }
 
         if (v.rank4_soft_out_tb != nullptr) {
@@ -988,6 +1144,16 @@ void launch_v72_compute_v_exp(int batch, const RlExpectedValViews& v, cudaStream
     const unsigned int blks = static_cast<unsigned int>((batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
     v72_compute_v_exp_kernel<<<blks, kThreads, 0U, stream>>>(batch, v);
     ck_launch(cudaGetLastError(), "v72_compute_v_exp");
+}
+
+void launch_v72_compute_boot_v_exp4(const RlBootVExpArgs& a, cudaStream_t stream) {
+    if (a.games <= 0) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((a.games + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_compute_boot_v_exp4_kernel<<<blks, kThreads, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_compute_boot_v_exp4");
 }
 
 void launch_v72_gae_expected_sarsa(
@@ -1969,6 +2135,54 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
                     (static_cast<int>(hrk) == r) ? 1.0F : 0.0F;
             }
         }
+        if (a.out_q_rk4_opp_soft != nullptr) {
+            for (int opp = 0; opp < 3; ++opp) {
+                const std::uint8_t ork = a.ring_rank4_rel[su * 4U + static_cast<Sz>(1 + opp)];
+                for (int r = 0; r < 4; ++r) {
+                    a.out_q_rk4_opp_soft[du * 12U + static_cast<Sz>(opp * 4 + r)] =
+                        (static_cast<int>(ork) == r) ? 1.0F : 0.0F;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_grad_snr_dot4_kernel(RlGradSnrDotArgs a) {
+    const Sz tid = static_cast<Sz>(threadIdx.x);
+    const Sz stride = static_cast<Sz>(gridDim.x) * 256U;
+    double s_ab = 0.0;
+    double s_aa = 0.0;
+    double s_bb = 0.0;
+    double s_dd = 0.0;
+    for (Sz i = static_cast<Sz>(blockIdx.x) * 256U + tid; i < a.numel; i += stride) {
+        const double va = static_cast<double>(a.g_a[i]);
+        const double vb = static_cast<double>(a.g_b[i]);
+        const double d = va - vb;
+        s_ab += va * vb;
+        s_aa += va * va;
+        s_bb += vb * vb;
+        s_dd += d * d;
+    }
+    __shared__ double sh[4][8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s_ab += __shfl_xor_sync(kFullMask, s_ab, off);
+        s_aa += __shfl_xor_sync(kFullMask, s_aa, off);
+        s_bb += __shfl_xor_sync(kFullMask, s_bb, off);
+        s_dd += __shfl_xor_sync(kFullMask, s_dd, off);
+    }
+    if ((tid & 31U) == 0U) {
+        const Sz w = tid >> 5;
+        sh[0][w] = s_ab;
+        sh[1][w] = s_aa;
+        sh[2][w] = s_bb;
+        sh[3][w] = s_dd;
+    }
+    __syncthreads();
+    if (tid < 4U) {
+        const double tot = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3] + sh[tid][4] +
+            sh[tid][5] + sh[tid][6] + sh[tid][7];
+        atomicAdd(a.out_dot4 + tid, tot);
     }
 }
 
@@ -2115,6 +2329,17 @@ void launch_v72_fork_scatter_critic_pair(const RlForkScatterCriticArgs& a, cudaS
         0U,
         stream>>>(a);
     ck_launch(cudaGetLastError(), "v72_fork_scatter_critic_pair");
+}
+
+void launch_v72_grad_snr_dot4(const RlGradSnrDotArgs& a, cudaStream_t stream) {
+    if (a.numel == 0U || a.g_a == nullptr || a.g_b == nullptr || a.out_dot4 == nullptr) {
+        return;
+    }
+    const unsigned int blocks = static_cast<unsigned int>(
+        ((a.numel + 255U) / 256U < 256U) ? ((a.numel + 255U) / 256U) : 256U
+    );
+    v72_grad_snr_dot4_kernel<<<blocks, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_grad_snr_dot4");
 }
 
 void launch_v72_extract_cur_player(

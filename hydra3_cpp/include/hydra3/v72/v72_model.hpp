@@ -91,6 +91,9 @@ struct V72ParamPtrs {
     T* b_scorer_out = nullptr;  // [1]
     T* w_q_rank4 = nullptr;  // [4, W] (PrivQCritic distributional per-action 4-rank head)
     T* b_q_rank4 = nullptr;  // [4]
+    // ADR-V72-038 (VR-1C): optional 3-opponent relative-seat Q-rank4 head (r in {1,2,3} x 4 ranks)
+    T* w_q_rank4_opp = nullptr;  // [12, W] (allocated iff enable_qboost_4seat)
+    T* b_q_rank4_opp = nullptr;  // [12]
 
     // PMA-4 + 2-block SimBaV2 4-Seat Critic (+ HL-Gauss 21-bin margin head)
     T* pma_seeds = nullptr;  // [4, W]
@@ -118,6 +121,8 @@ struct V72ParamPtrs {
 
 struct V72ModelParams {
     V72ModelConfig cfg{};
+    bool enable_qboost_4seat =
+        false;  // VR-1C: optional [12, W] opp Q-rank4 head (zero-init compat)
     std::size_t muon_numel = 0U;  // Region A: [0 .. muon_numel)
     std::size_t adamw_numel = 0U;  // Region B: [muon_numel .. total_numel), padded to multiple of 4
     std::size_t total_numel = 0U;
@@ -145,7 +150,8 @@ struct V72ModelParams {
     void allocate_and_init(
         const V72ModelConfig& config,
         std::uint64_t seed = 42ULL,
-        bool init_ema = true
+        bool init_ema = true,
+        bool enable_qboost_4seat_opt = false
     );
     void free_all() noexcept;
     void zero_grad(cudaStream_t stream) const;
@@ -206,6 +212,7 @@ struct V72OptConfig {
 
 struct V72ModelWorkspace {
     V72ModelConfig cfg{};
+    bool enable_qboost_4seat = false;
     int max_batch = 0;
     int max_cands = 0;
     bool inference_only = false;
@@ -280,6 +287,8 @@ struct V72ModelWorkspace {
     float* logits_raw = nullptr;  // [max_cands]
     float* logits_out = nullptr;  // [max_cands]
     float* q_rank4_logits = nullptr;  // [max_cands, 4] (distributional PrivQCritic)
+    float* q_rank4_opp_logits = nullptr;  // [max_cands, 12] (VR-1C 3 opp relative seats x 4 ranks)
+    float* action_q4_rel = nullptr;  // [max_cands, 4] (VR-1C repriced Q for rel=0..3)
 
     // Critic activations
     __nv_bfloat16* pma_pooled = nullptr;  // [B*4, W]
@@ -317,6 +326,7 @@ struct V72ModelWorkspace {
     float* d_logits_f32 = nullptr;  // [max_cands]
     float* d_logits_raw_f32 = nullptr;  // [max_cands]
     float* d_q_rank4_f32 = nullptr;  // [max_cands, 4]
+    float* d_q_rank4_opp_f32 = nullptr;  // [max_cands, 12] (VR-1C)
     __nv_bfloat16* d_sc_mid_act = nullptr;  // [max_cands, W]
     __nv_bfloat16* d_sc_mid_pre = nullptr;  // [max_cands, W]
     __nv_bfloat16* d_sc_hact = nullptr;  // [max_cands, W]
@@ -354,7 +364,13 @@ struct V72ModelWorkspace {
     V72ModelWorkspace(V72ModelWorkspace&&) = delete;
     V72ModelWorkspace& operator=(V72ModelWorkspace&&) = delete;
 
-    void allocate(const V72ModelConfig& config, int max_b, int max_c, bool infer_only = false);
+    void allocate(
+        const V72ModelConfig& config,
+        int max_b,
+        int max_c,
+        bool infer_only = false,
+        bool enable_qboost_4seat_opt = false
+    );
     void free_all() noexcept;
 };
 
@@ -388,6 +404,8 @@ struct V72ForwardOutput {
     const __nv_bfloat16* encoded_bf16 = nullptr;  // [B, 39, W] detached post-final-RMSNorm
     const float* action_logits = nullptr;  // [total_cands] (softcapped policy or linear/repriced Q)
     const float* q_rank4_logits = nullptr;  // [total_cands, 4] (when enable_dist_q_rank4)
+    const float* q_rank4_opp_logits = nullptr;  // [total_cands, 12] (when enable_qboost_4seat)
+    const float* action_q4_rel = nullptr;  // [total_cands, 4] (when enable_qboost_4seat)
     const float* regret_logits = nullptr;  // [total_cands] (when dist_q_rank4 && emit_regret_head)
     const float* rank4_logits = nullptr;  // [B, 4, 4]
     const float* hlgauss_logits = nullptr;  // [B, 21]
@@ -398,40 +416,42 @@ struct V72ForwardOutput {
 };
 
 struct V72LossTargets {
-    // Policy distillation (soft-KL from frozen v7.1.1 teacher logits)
+    // Policy distillation / external policy gradient (Stage-2A All-Actions QPriv + DAPO)
     const float* teacher_logits = nullptr;  // [total_cands]
-    float distill_temp = 1.5F;
-    float distill_weight = 1.0F;
-    // Or external precomputed policy dL/dlogits (Stage-2A All-Actions QPriv + DAPO + Dual-Anchor KL)
     const float* external_d_logits_f32 = nullptr;  // [total_cands]
-    // Or privileged Q-critic candidate regression target
+    // Privileged Q-critic candidate regression & distributional 4-rank soft-CE targets
     const float* q_targets = nullptr;  // [total_cands]
     const float* q_mask = nullptr;  // [total_cands] (nullable)
-    float q_weight = 0.0F;
-    // Optional distributional per-action 4-rank soft-CE target (when enable_dist_q_rank4)
     const float* q_rank4_soft_targets = nullptr;  // [total_cands, 4]
     const float* q_rank4_mask = nullptr;  // [total_cands] (nullable; falls back to q_mask)
-    float q_rank4_weight = 0.0F;
-    // Optional external dL/dQ_u gradient (e.g., counterfactual pair-contrast loss on forked branches)
+    // VR-1C: optional 3-opponent relative-seat (rel=1..3) 4-rank soft-CE targets [total_cands, 12]
+    const float* q_rank4_opp_soft_targets = nullptr;  // [total_cands, 12]
+    const float* q_rank4_opp_mask = nullptr;  // [total_cands] (chosen-only; nullable)
+    // Optional external dL/dQ_u (fork pair-contrast) and dL/dD_regret (G1-DR)
     const float* q_pair_grad_in = nullptr;  // [total_cands]
-    // Optional external dL/dD_regret gradient for dedicated Decision-Regret head (scorer.w_out)
     const float* regret_grad_in = nullptr;  // [total_cands]
     // 4-seat simultaneous rank targets: hard (0..3, 255=ignore) OR soft [B, 4, 4] probs
     const std::uint8_t* rank4_targets = nullptr;  // [B, 4]
     const float* rank4_soft_targets = nullptr;  // optional [B, 4, 4] (takes precedence if non-null)
-    float rank4_weight = 0.5F;
     // HL-Gauss 21-bin kyoku point delta target (symmetric [-24000, +24000] pts)
     const float* hlgauss_targets = nullptr;  // [B]
     const float* hlgauss_mask = nullptr;  // optional [B] (1.0=supervise, 0.0=ignore)
-    float hlgauss_weight = 0.25F;
-    // Belief B1_CD1 true hidden-tile counts [B, 4, 37] + row/col sums
+    // Belief B1_CD1 true hidden-tile counts [B, 4, 37] and B2 wait/danger [B, 3, 34]
     const float* b1_target_counts = nullptr;  // [B, 4, 37]
-    float b1_weight = 0.2F;
-    // Belief B2a wait & B2b danger binary targets [B, 3, 34]
     const float* b2_wait_targets = nullptr;
-    float b2_wait_weight = 0.1F;
     const float* b2_danger_targets = nullptr;
+    // Scalar loss weights & hyperparameters (grouped after pointers for minimal padding)
+    float distill_temp = 1.5F;
+    float distill_weight = 1.0F;
+    float q_weight = 0.0F;
+    float q_rank4_weight = 0.0F;
+    float rank4_weight = 0.5F;
+    float hlgauss_weight = 0.25F;
+    float b1_weight = 0.2F;
+    float b2_wait_weight = 0.1F;
     float b2_danger_weight = 0.1F;
+    // VR-1D: fix softmax Jacobian vanishing on scalar q_mse / q_pair_grad_in
+    bool fix_qmse_jacobian = false;
 };
 
 struct V72StepMetrics {

@@ -374,6 +374,7 @@ struct DistQRank4BwdArgs {
     int total_cands = 0;
     float ce_scale = 0.0F;
     float mse_scale = 0.0F;
+    bool fix_qmse_jacobian = false;
 };
 
 __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQRank4BwdArgs a) {
@@ -435,10 +436,29 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
         dq_u += a.q_pair_grad_in[c];
     }
     if (dq_u != 0.0F) {
-        g0 += dq_u * p0 * (a.payoff.u[0] - q_u);
-        g1 += dq_u * p1 * (a.payoff.u[1] - q_u);
-        g2 += dq_u * p2 * (a.payoff.u[2] - q_u);
-        g3 += dq_u * p3 * (a.payoff.u[3] - q_u);
+        if (a.fix_qmse_jacobian) {
+            // VR-1D: convex mixture of exact softmax Jacobian p_r*(u_r - q_u) and uniform
+            // straight-through Jacobian 0.25*(u_r - u_bar). Strictly zero-sum, scale-matched at
+            // uniform p, strictly positive inner product with exact Jacobian everywhere (guaranteed
+            // descent), and non-vanishing gradient floor when p sharpens on endgame/fork states!
+            constexpr float kEta = 0.25F;
+            constexpr float kKeep = 1.0F - kEta;
+            const float u_bar =
+                0.25F * (a.payoff.u[0] + a.payoff.u[1] + a.payoff.u[2] + a.payoff.u[3]);
+            g0 += dq_u *
+                (kKeep * p0 * (a.payoff.u[0] - q_u) + (0.25F * kEta) * (a.payoff.u[0] - u_bar));
+            g1 += dq_u *
+                (kKeep * p1 * (a.payoff.u[1] - q_u) + (0.25F * kEta) * (a.payoff.u[1] - u_bar));
+            g2 += dq_u *
+                (kKeep * p2 * (a.payoff.u[2] - q_u) + (0.25F * kEta) * (a.payoff.u[2] - u_bar));
+            g3 += dq_u *
+                (kKeep * p3 * (a.payoff.u[3] - q_u) + (0.25F * kEta) * (a.payoff.u[3] - u_bar));
+        } else {
+            g0 += dq_u * p0 * (a.payoff.u[0] - q_u);
+            g1 += dq_u * p1 * (a.payoff.u[1] - q_u);
+            g2 += dq_u * p2 * (a.payoff.u[2] - q_u);
+            g3 += dq_u * p3 * (a.payoff.u[3] - q_u);
+        }
     }
 
     float* dst = a.d_q_rk4_out + static_cast<Sz>(c) * 4U;
@@ -455,6 +475,64 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
     }
     if (mse_loss != 0.0F && a.mse_loss_out != nullptr) {
         atomicAdd(a.mse_loss_out, mse_loss);
+    }
+}
+
+struct DistQRank4OppBwdArgs {
+    const float* q_rk4_opp_logits = nullptr;  // [TC, 12]
+    const float* q_rk4_opp_soft_tgt = nullptr;  // [TC, 12]
+    const float* q_rk4_opp_mask = nullptr;  // optional [TC]
+    float* d_q_rk4_opp_out = nullptr;  // [TC, 12]
+    int total_cands = 0;
+    float ce_scale = 0.0F;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_opp_ce_bwd_kernel(
+    DistQRank4OppBwdArgs a
+) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= a.total_cands) {
+        return;
+    }
+    const float m = (a.q_rk4_opp_mask != nullptr) ? a.q_rk4_opp_mask[c] : 1.0F;
+    float* dst = a.d_q_rk4_opp_out + static_cast<Sz>(c) * 12U;
+    if (m <= 0.0F || a.ce_scale <= 0.0F || a.q_rk4_opp_soft_tgt == nullptr) {
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+            dst[k] = 0.0F;
+        }
+        return;
+    }
+    const float w = a.ce_scale * m;
+    const float* zbase = a.q_rk4_opp_logits + static_cast<Sz>(c) * 12U;
+    const float* ybase = a.q_rk4_opp_soft_tgt + static_cast<Sz>(c) * 12U;
+#pragma unroll
+    for (int opp = 0; opp < 3; ++opp) {
+        const float* y = ybase + opp * 4;
+        float* g = dst + opp * 4;
+        const float ysum = y[0] + y[1] + y[2] + y[3];
+        if (ysum <= 0.5F) {
+            g[0] = 0.0F;
+            g[1] = 0.0F;
+            g[2] = 0.0F;
+            g[3] = 0.0F;
+            continue;
+        }
+        const float* z = zbase + opp * 4;
+        const float z0 = z[0];
+        const float z1 = z[1];
+        const float z2 = z[2];
+        const float z3 = z[3];
+        const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+        const float e0 = expf(z0 - mx);
+        const float e1 = expf(z1 - mx);
+        const float e2 = expf(z2 - mx);
+        const float e3 = expf(z3 - mx);
+        const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+        g[0] = w * (e0 * inv - y[0]);
+        g[1] = w * (e1 * inv - y[1]);
+        g[2] = w * (e2 * inv - y[2]);
+        g[3] = w * (e3 * inv - y[3]);
     }
 }
 
@@ -553,17 +631,24 @@ void v72_model_backward_and_loss(
     const bool has_q_rk4 =
         (!has_ext_dl && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && TC > 0 &&
          tgt.q_rank4_soft_targets != nullptr && tgt.q_rank4_weight > 0.0F);
+    const bool has_q_rk4_opp =
+        (!has_ext_dl && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 &&
+         params.enable_qboost_4seat && params.bf16.w_q_rank4_opp != nullptr &&
+         ws.q_rank4_opp_logits != nullptr && ws.d_q_rank4_opp_f32 != nullptr && TC > 0 &&
+         tgt.q_rank4_opp_soft_targets != nullptr && tgt.q_rank4_weight > 0.0F);
     const bool has_q_pair =
         (!has_ext_dl && cfg.is_priv_qcritic && TC > 0 && tgt.q_pair_grad_in != nullptr);
     const bool has_regret_grad =
         (!has_ext_dl && cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && TC > 0 &&
          tgt.regret_grad_in != nullptr && params.bf16.w_scorer_out != nullptr);
-    if (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_pair || has_regret_grad) {
+    if (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_rk4_opp || has_q_pair ||
+        has_regret_grad) {
         const int tc_pad_cand = ((TC + 63) / 64) * 64;
         const int tc_gemm = (use_gh200 && tc_pad_cand <= ws.max_cands) ? tc_pad_cand : TC;
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr &&
             !has_ext_dl) {
             const bool has_dist_q = (has_q_loss || has_q_rk4 || has_q_pair);
+            bool wrote_d_sc_mid = false;
             if (has_dist_q) {
                 const float inv_b = 1.0F / static_cast<float>(B);
                 DistQRank4BwdArgs da{};
@@ -581,6 +666,7 @@ void v72_model_backward_and_loss(
                 da.total_cands = TC;
                 da.ce_scale = has_q_rk4 ? (tgt.q_rank4_weight * inv_b) : 0.0F;
                 da.mse_scale = has_q_loss ? (tgt.q_weight * inv_b) : 0.0F;
+                da.fix_qmse_jacobian = tgt.fix_qmse_jacobian;
                 v72_dist_q_rank4_loss_bwd_kernel<<<
                     static_cast<unsigned int>((TC + 255) / 256),
                     256U,
@@ -623,6 +709,63 @@ void v72_model_backward_and_loss(
                     params.bf16.w_q_rank4,
                     ws.d_sc_mid_act
                 );
+                wrote_d_sc_mid = true;
+            }
+            if (has_q_rk4_opp) {
+                const float inv_b = 1.0F / static_cast<float>(B);
+                DistQRank4OppBwdArgs oa{};
+                oa.q_rk4_opp_logits = ws.q_rank4_opp_logits;
+                oa.q_rk4_opp_soft_tgt = tgt.q_rank4_opp_soft_targets;
+                oa.q_rk4_opp_mask = (tgt.q_rank4_opp_mask != nullptr)
+                    ? tgt.q_rank4_opp_mask
+                    : ((tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask);
+                oa.d_q_rk4_opp_out = ws.d_q_rank4_opp_f32;
+                oa.total_cands = TC;
+                oa.ce_scale = tgt.q_rank4_weight * inv_b;
+                v72_dist_q_rank4_opp_ce_bwd_kernel<<<
+                    static_cast<unsigned int>((TC + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(oa);
+                v72_reduce_bias_f32_kernel<<<12U, 256U, 0U, stream>>>(
+                    ws.d_q_rank4_opp_f32,
+                    params.grad.b_q_rank4_opp,
+                    TC,
+                    12
+                );
+                Bf16* dqo_bf16 = ws.d_sc_mid_pre;
+                run_f32_to_bf16(ws.d_q_rank4_opp_f32, dqo_bf16, static_cast<Sz>(TC) * 12U);
+                if (use_gh200 && tc_gemm > TC) {
+                    detail::ck_cuda(
+                        cudaMemsetAsync(
+                            dqo_bf16 + static_cast<Sz>(TC) * 12U,
+                            0,
+                            static_cast<Sz>(tc_gemm - TC) * 12U * sizeof(Bf16),
+                            stream
+                        ),
+                        "v72 gh200 zero dqo pad"
+                    );
+                }
+                detail::gemm_dw_bf16_accum_f32(
+                    ws,
+                    tc_gemm,
+                    12,
+                    W,
+                    dqo_bf16,
+                    ws.sc_mid_act,
+                    params.grad.w_q_rank4_opp
+                );
+                detail::gemm_dx_bf16(
+                    ws,
+                    tc_gemm,
+                    12,
+                    W,
+                    dqo_bf16,
+                    params.bf16.w_q_rank4_opp,
+                    ws.d_sc_mid_act,
+                    wrote_d_sc_mid ? 1.0F : 0.0F
+                );
+                wrote_d_sc_mid = true;
             }
             if (has_regret_grad) {
                 v72_reduce_bias_f32_kernel<<<1U, 256U, 0U, stream>>>(
@@ -661,7 +804,7 @@ void v72_model_backward_and_loss(
                     drg_bf16,
                     params.bf16.w_scorer_out,
                     ws.d_sc_mid_act,
-                    has_dist_q ? 1.0F : 0.0F
+                    wrote_d_sc_mid ? 1.0F : 0.0F
                 );
             }
         } else {
