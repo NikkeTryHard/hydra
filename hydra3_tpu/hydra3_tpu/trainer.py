@@ -212,6 +212,7 @@ class Hydra3TpuTrainer:
 
         self.actor_opt_steps = 0
         self.critic_opt_steps = 0
+        self.tv_opt_steps = 0
         self.total_fork_pairs = 0
         self.total_decisions = 0
         self.hanchans_total = 0
@@ -354,10 +355,10 @@ class Hydra3TpuTrainer:
             opp_params: ParamsDict,
             pkt: CohortPacket,
             rng_key: jax.Array,
-            frozen_seat: jax.Array,
+            frozen_seat_mask: jax.Array,  # [Bc, 4] bool (per-game independent opponent sampling, CUDA parity)
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-            """Commit-A exact 1/4 frozen-seat rollout with compacted static-shape partitioning."""
-            is_frozen_b = pkt.actor_seat == frozen_seat
+            """Commit-A + P0.2 per-game independent frozen-opponent rollout with static-shape compaction."""
+            is_frozen_b = frozen_seat_mask[jnp.arange(Bc, dtype=jnp.int32), pkt.actor_seat]
 
             def _full_eval(_):
                 act_o = forward_model(
@@ -796,6 +797,29 @@ class Hydra3TpuTrainer:
             return out.action_logits  # [Bc, 32] f32
 
         @jax.jit
+        def fork_privq_root_fn(
+            privq_ema: ParamsDict,
+            tok_pub_u16: jax.Array,
+            priv_ex_u16: jax.Array,
+            ev: jax.Array,
+            el: jax.Array,
+            desc: jax.Array,
+            gid: jax.Array,
+            offs: jax.Array,
+            lcs: jax.Array,
+        ) -> jax.Array:
+            """Root PrivQ action-value evaluation [Bc, 32] for policy+critic-informed fork alt mixture."""
+            tok_pub = jax.lax.bitcast_convert_type(tok_pub_u16, jnp.bfloat16)
+            priv_ex = jax.lax.bitcast_convert_type(priv_ex_u16, jnp.bfloat16)
+            out = forward_model(
+                privq_ema, privq_cfg, tok_pub, tokens_priv_extra_bf16=priv_ex,
+                events_u32=ev, event_lens=el, desc_i8=desc,
+                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
+                return_dense_bk=True, u4=u4, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+            )
+            return out.action_logits  # [Bc, 32] f32
+
+        @jax.jit
         def fork_greedy_step_fn(
             actor_ema: ParamsDict,
             tok_u16: jax.Array,
@@ -896,6 +920,7 @@ class Hydra3TpuTrainer:
         self._critic_tv_accum = critic_tv_accum_fn
         self._tv_unif_eval = tv_unif_eval_fn
         self._fork_policy_step = fork_policy_step_fn
+        self._fork_privq_root = fork_privq_root_fn
         self._fork_greedy_step = fork_greedy_step_fn
         self._fork_boot_val = fork_boot_val_fn
         self._critic_fork_accum = critic_fork_accum_fn
@@ -911,6 +936,7 @@ class Hydra3TpuTrainer:
         gen: int,
         num_pairs: int,
         unif_mask_np: np.ndarray,
+        ref_action_ids_np: np.ndarray | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Materialize rollout-wide saved states into cohort 2 and run paired cross-kyoku CRN forks."""
         Bc = self.rl_cfg.batch_per_cohort
@@ -928,16 +954,21 @@ class Hydra3TpuTrainer:
         root_el = v0["event_lens"][even].astype(np.int32, copy=True)
         root_seat = v0["actor_seat"][even].astype(np.int32, copy=True)
 
-        # Evaluate actor_ema at root to pick a_ch (lane 2p) and a_alt (lane 2p+1: 50% 2nd-best / 50% uniform alt!)
+        # Evaluate actor_ema AND privq_ema at root for CUDA-parity alt mixture (50% actor / 25% critic / 25% unif)
         d0 = jax.device_put(
             (
-                v0["tok_pub_u16"].copy(), v0["events_u32"].copy(), v0["event_lens"].astype(np.int32, copy=True),
+                v0["tok_pub_u16"].copy(), v0["priv_extra_u16"].copy(),
+                v0["events_u32"].copy(), v0["event_lens"].astype(np.int32, copy=True),
                 v0["desc_compact"].copy(), v0["cand_game_id"].copy(),
                 v0["cand_offsets"].astype(np.int32, copy=True), v0["legal_counts"].astype(np.int32, copy=True),
             ),
             self.device,
         )
-        logits0 = np.asarray(jax.device_get(self._fork_policy_step(actor_ema_ro, *d0)), dtype=np.float32)
+        logits0_d = self._fork_policy_step(actor_ema_ro, d0[0], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7])
+        qvals0_d = self._fork_privq_root(privq_ema_ro, d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7])
+        logits0, qvals0 = jax.device_get((logits0_d, qvals0_d))
+        logits0 = np.asarray(logits0, dtype=np.float32)
+        qvals0 = np.asarray(qvals0, dtype=np.float32)
 
         rng = np.random.default_rng(self.seed + gen * 31337)
         offs0 = v0["cand_offsets"]
@@ -962,13 +993,27 @@ class Hydra3TpuTrainer:
             if lc <= 0:
                 continue
             z = logits0[d_ch, :lc]
+            q = qvals0[d_ch, :lc]
             order = np.argsort(-z)
+            # P0.2 CUDA parity: anchor fork reference branch on the EXACT executed rollout action!
             k_ch = int(order[0])
+            if ref_action_ids_np is not None:
+                ref_aid = int(ref_action_ids_np[p])
+                if ref_aid >= 0:
+                    matches = np.flatnonzero(act_ids0[o_ch : o_ch + lc] == ref_aid)
+                    if matches.size > 0:
+                        k_ch = int(matches[0])
             if lc >= 2:
-                if rng.random() < 0.5:
-                    k_alt = int(order[1])
+                u_mix = float(rng.random())
+                if u_mix < 0.50:
+                    # Top non-chosen actor action
+                    k_alt = int(order[1]) if int(order[0]) == k_ch else int(order[0])
+                elif u_mix < 0.75:
+                    # Top non-chosen PrivQ action (critic-informed exploration, CUDA parity)
+                    q_order = np.argsort(-q)
+                    k_alt = int(q_order[1]) if int(q_order[0]) == k_ch else int(q_order[0])
                 else:
-                    # Uniform legal alternative != k_ch (Commit-B exploration!)
+                    # Uniform legal alternative != k_ch (Commit-B unbiased exploration)
                     r_alt = int(rng.integers(0, lc - 1))
                     k_alt = r_alt if r_alt < k_ch else r_alt + 1
                 valid_p[p] = (k_alt != k_ch)
@@ -1066,19 +1111,32 @@ class Hydra3TpuTrainer:
         sched = generation_schedule(gen, rl_cfg)
 
         use_league = (league_opp is not None) and (rl_cfg.frozen_league_frac > 0.0)
-        frozen_seat_j = jnp.int32((gen - 1) & 3)
+        # P0.2 CUDA parity: per-game independent opposing-seat frozen opponent mask (1 guaranteed live
+        # hero seat per game + each opposing seat independently frozen with p_opp = 4/3 * frac).
+        frozen_masks_c: list[jax.Array] = []
+        if use_league:
+            lg_rng = np.random.default_rng(self.seed + gen * 7919)
+            p_opp = min(1.0, (4.0 / 3.0) * float(rl_cfg.frozen_league_frac))
+            for _c in range(C):
+                m_np = lg_rng.random((Bc, 4)) < p_opp
+                hero_s = lg_rng.integers(0, 4, size=(Bc,))
+                m_np[np.arange(Bc), hero_s] = False
+                frozen_masks_c.append(jax.device_put(m_np, self.device))
 
         # Schedule rollout-wide fork capture ticks (8 waves x 32 pairs = 256 pairs across T*C ticks)
         do_forks = (rl_cfg.fork_max_count > 0) and (pool.num_cohorts >= 3)
         fork_rng = np.random.default_rng(self.seed + gen * 1009)
         fork_schedule: dict[tuple[int, int], int] = {}
+        fork_sel_map: dict[tuple[int, int], tuple[int, np.ndarray]] = {}
         fork_n_per_wave = 0
         fork_unif_mask = np.zeros((max(1, rl_cfg.fork_max_count),), dtype=np.bool_)
+        fork_ref_action_ids = np.full((max(1, rl_cfg.fork_max_count),), -1, dtype=np.int32)
         if do_forks:
             n_waves = min(max(1, rl_cfg.fork_waves), N_steps)
             fork_n_per_wave = max(1, rl_cfg.fork_max_count // n_waves)
             actual_pairs = n_waves * fork_n_per_wave
             fork_unif_mask = np.zeros((actual_pairs,), dtype=np.bool_)
+            fork_ref_action_ids = np.full((actual_pairs,), -1, dtype=np.int32)
             ticks = fork_rng.choice(N_steps, size=n_waves, replace=False)
             for w_idx, tk in enumerate(sorted(int(x) for x in ticks)):
                 fork_schedule[(tk // C, tk % C)] = w_idx
@@ -1109,12 +1167,17 @@ class Hydra3TpuTrainer:
         actor_ro = self._with_actor_ro(state.actor)
         opp_ro = self._with_actor_ro(league_opp) if use_league else None
         pending_tpu: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None] = [None] * C
+        pending_tick: list[tuple[int, int] | None] = [None] * C
 
-        def _capture_and_step(cohort_idx: int, ch_local_np: np.ndarray) -> None:
+        def _capture_and_step(cohort_idx: int, ch_local_np: np.ndarray, tick_tc: tuple[int, int] | None) -> None:
             nonlocal cnt_call_opp, cnt_call_ch, cnt_riichi_opp, cnt_riichi_ch
             nonlocal cnt_win_leg, cnt_win_ch, cnt_ron, cnt_tsumo, cnt_kyoku, cnt_games, tv_verified_this_gen
             flat_ch = cur_offs[cohort_idx] + ch_local_np
             act_arr = cur_act_ids[cohort_idx][flat_ch].astype(np.int32)
+            if tick_tc is not None and tick_tc in fork_sel_map:
+                w_i, sel_i = fork_sel_map[tick_tc]
+                d_off = w_i * fork_n_per_wave
+                fork_ref_action_ids[d_off : d_off + sel_i.size] = act_arr[sel_i]
             pre_np = cur_np[cohort_idx]
 
             pool.step_and_encode(cohort_idx, act_arr, True, True)
@@ -1178,9 +1241,11 @@ class Hydra3TpuTrainer:
                             sel = fork_rng.choice(elig, size=fork_n_per_wave, replace=False).astype(np.int32)
                         dst_off = w_idx * fork_n_per_wave
                         fork_unif_mask[dst_off : dst_off + n_unif] = True
+                        fork_sel_map[(t_idx, c)] = (w_idx, sel)
                         pool.save_fork_snaps(c, sel, dst_off)
                     else:
                         sel = fork_rng.integers(0, Bc, size=fork_n_per_wave, dtype=np.int32)
+                        fork_sel_map[(t_idx, c)] = (w_idx, sel)
                         pool.save_fork_snaps(c, sel, w_idx * fork_n_per_wave)
 
                 rng_key, step_key = jax.random.split(rng_key)
@@ -1189,7 +1254,7 @@ class Hydra3TpuTrainer:
                 if use_league:
                     assert opp_ro is not None
                     ch_local_d, ch_flat_d, old_lp_d, hero_d = self._rollout_step_league(
-                        actor_ro, opp_ro, pkt_c, step_key, frozen_seat_j
+                        actor_ro, opp_ro, pkt_c, step_key, frozen_masks_c[c]
                     )
                 else:
                     ch_local_d, ch_flat_d, old_lp_d, hero_d = self._rollout_step(actor_ro, pkt_c, step_key)
@@ -1200,12 +1265,13 @@ class Hydra3TpuTrainer:
                 prev_c = (c - 1) % C
                 if pending_tpu[prev_c] is not None:
                     prev_ch_local = np.asarray(jax.device_get(pending_tpu[prev_c][0]), dtype=np.int32)
-                    _capture_and_step(prev_c, prev_ch_local)
+                    _capture_and_step(prev_c, prev_ch_local, pending_tick[prev_c])
                 pending_tpu[c] = (ch_local_d, ch_flat_d, old_lp_d, hero_d)
+                pending_tick[c] = (t_idx, c)
 
         last_c = C - 1
         last_ch_local = np.asarray(jax.device_get(pending_tpu[last_c][0]), dtype=np.int32)
-        _capture_and_step(last_c, last_ch_local)
+        _capture_and_step(last_c, last_ch_local, pending_tick[last_c])
         t_roll_s = time.perf_counter() - t_roll0
 
         # 1. Fused pack + EMA/PrivQ sweep + Semi-MDP GAE
@@ -1284,7 +1350,9 @@ class Hydra3TpuTrainer:
         t_fk0 = time.perf_counter()
         fork_batch = None
         if do_forks and actual_pairs > 0:
-            fork_batch = self._run_crn_forks(actor_ema_ro, privq_ema_ro, pool, gen, actual_pairs, fork_unif_mask)
+            fork_batch = self._run_crn_forks(
+                actor_ema_ro, privq_ema_ro, pool, gen, actual_pairs, fork_unif_mask, fork_ref_action_ids
+            )
         t_fork_s = time.perf_counter() - t_fk0
 
         def _stack_slice(items):
@@ -1349,26 +1417,34 @@ class Hydra3TpuTrainer:
         fork_aux: dict[str, jax.Array] = {}
         c_lr = jnp.float32(sched["critic_lr"])
 
+        # P1.1: Strictly decouple TV batch size & activation threshold from pack_steps!
+        tv_bs = (
+            min(self._tv_ring.cap, max(1, int(rl_cfg.tv_batch_size)))
+            if self._tv_ring is not None
+            else 0
+        )
         tv_min_fill = (
-            min(self._tv_ring.cap, max(B_micro, min(2048, self._tv_ring.cap // 4)))
+            min(self._tv_ring.cap, max(tv_bs, int(rl_cfg.tv_min_fill)))
             if self._tv_ring is not None
             else 0
         )
         tv_active = (self._tv_ring is not None) and (self._tv_ring.v_fill >= tv_min_fill) and (rl_cfg.tv_critic_weight > 0.0)
         tv_passes = max(1, rl_cfg.tv_critic_passes)
         tv_w_per_pass = jnp.float32(rl_cfg.tv_critic_weight / float(tv_passes))
+        eff_critic_epochs = rl_cfg.critic_epochs if rl_cfg.critic_epochs > 0 else rl_cfg.ppo_epochs
 
         crit_mbs = [_stack_slice(crit_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]) for mb in range(n_mb)]
-        for ep in range(rl_cfg.ppo_epochs):
+        for ep in range(eff_critic_epochs):
             for mb in range(n_mb):
                 has_fork_here = (fork_batch is not None) and (ep == 0) and (mb == n_mb - 1)
                 if not has_fork_here:
                     if tv_active and self._tv_ring is not None:
-                        tv_list = [self._tv_ring.sample_train_batch_split(B_micro, self.device) for _ in range(tv_passes)]
+                        tv_list = [self._tv_ring.sample_train_batch_split(tv_bs, self.device) for _ in range(tv_passes)]
                         tv_mb = _stack_slice(tv_list)
                         privq_p, privq_opt, crit_aux, tv_aux, gn_c, gna_c, gnb_c, nf_c = self._critic_mb_step_tv(
                             privq_p, privq_opt, crit_mbs[mb], tv_mb, tv_w_per_pass, c_lr,
                         )
+                        self.tv_opt_steps += 1
                     else:
                         privq_p, privq_opt, crit_aux, gn_c, gna_c, gnb_c, nf_c = self._critic_mb_step_plain(
                             privq_p, privq_opt, crit_mbs[mb], c_lr,
@@ -1377,8 +1453,9 @@ class Hydra3TpuTrainer:
                     g_acc, crit_aux = self._critic_mb_accum_scan(privq_p, crit_mbs[mb])
                     if tv_active and self._tv_ring is not None:
                         for _ in range(tv_passes):
-                            tv_b = self._tv_ring.sample_train_batch_split(B_micro, self.device)
+                            tv_b = self._tv_ring.sample_train_batch_split(tv_bs, self.device)
                             g_acc, tv_aux = self._critic_tv_accum(g_acc, privq_p, *tv_b, tv_w_per_pass)
+                        self.tv_opt_steps += 1
                     g_acc, fork_aux = self._critic_fork_accum(
                         g_acc, privq_p, *fork_batch, jnp.float32(rl_cfg.fork_pair_weight)
                     )
@@ -1400,10 +1477,11 @@ class Hydra3TpuTrainer:
                     )
                     r_mb = _stack_slice(r_grps)
                     if tv_active and self._tv_ring is not None:
-                        tv_mb = _stack_slice([self._tv_ring.sample_train_batch_split(B_micro, self.device)])
+                        tv_mb = _stack_slice([self._tv_ring.sample_train_batch_split(tv_bs, self.device)])
                         privq_p, privq_opt, _, tv_aux, gn_r, gna_r, gnb_r, nf_r = self._critic_mb_step_tv(
                             privq_p, privq_opt, r_mb, tv_mb, tv_w_per_pass, c_lr,
                         )
+                        self.tv_opt_steps += 1
                     else:
                         privq_p, privq_opt, _, gn_r, gna_r, gnb_r, nf_r = self._critic_mb_step_plain(
                             privq_p, privq_opt, r_mb, c_lr,
@@ -1508,6 +1586,8 @@ class Hydra3TpuTrainer:
             "nonfinite_steps": float(anf_b or cnf_b),
             "actor_opt_steps": float(self.actor_opt_steps),
             "critic_opt_steps": float(self.critic_opt_steps),
+            "tv_opt_steps": float(self.tv_opt_steps),
+            "tv_active": 1.0 if tv_active else 0.0,
             "call_rate": float(cnt_call_ch) / float(max(cnt_call_opp, 1)),
             "riichi_rate": float(cnt_riichi_ch) / float(max(cnt_riichi_opp, 1)),
             "win_chosen_rate": float(cnt_win_ch) / float(decs),
@@ -1534,9 +1614,12 @@ class Hydra3TpuTrainer:
                 pass
         if self._tv_ring is not None:
             metrics["tv_ring_fill"] = float(self._tv_ring.v_fill)
+            metrics["tv_heldout_fill"] = float(self._tv_ring.u_fill)
             metrics["tv_verified_gen"] = float(tv_verified_this_gen)
             metrics["tv_verified_per_gen"] = float(tv_verified_this_gen)
             metrics["tv_verified_total"] = float(self._tv_ring.verified_total)
+            metrics["tv_train_committed_total"] = float(self._tv_ring.v_committed_total)
+            metrics["tv_heldout_committed_total"] = float(self._tv_ring.u_committed_total)
         for k, v in hs["actor_aux"].items():
             metrics[f"actor/{k}"] = float(v)
         for k, v in hs["crit_aux"].items():

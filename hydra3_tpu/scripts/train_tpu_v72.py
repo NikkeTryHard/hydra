@@ -70,6 +70,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--horizon", type=int, default=64)
     p.add_argument("--pack-steps", type=int, default=4)
     p.add_argument("--ppo-epochs", type=int, default=1)
+    p.add_argument("--critic-epochs", type=int, default=0, help="0 => match ppo_epochs; >0 => independent critic epochs")
     p.add_argument("--num-minibatches", type=int, default=2)
     p.add_argument("--critic-warmup-gens", type=int, default=15)
     p.add_argument("--lr-warmup-gens", type=int, default=40)
@@ -98,6 +99,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fork-pair-weight", type=float, default=1.0)
     p.add_argument("--tv-critic-slots", type=int, default=4)
     p.add_argument("--tv-critic-cap", type=int, default=16384)
+    p.add_argument("--tv-batch-size", type=int, default=2048)
+    p.add_argument("--tv-min-fill", type=int, default=2048)
     p.add_argument("--tv-critic-weight", type=float, default=0.25)
     p.add_argument("--tv-critic-passes", type=int, default=1)
     # Inline fast TPU H2H eval & checkpointing
@@ -191,6 +194,7 @@ def main() -> None:
         tc_mult=16,
         utility_mode=args.utility_mode,
         ppo_epochs=args.ppo_epochs,
+        critic_epochs=args.critic_epochs,
         num_minibatches=args.num_minibatches,
         critic_warmup_gens=args.critic_warmup_gens,
         lr_warmup_gens=args.lr_warmup_gens,
@@ -218,6 +222,8 @@ def main() -> None:
         fork_pair_weight=args.fork_pair_weight,
         tv_critic_slots=args.tv_critic_slots,
         tv_critic_cap=args.tv_critic_cap,
+        tv_batch_size=args.tv_batch_size,
+        tv_min_fill=args.tv_min_fill,
         tv_critic_weight=args.tv_critic_weight,
         tv_critic_passes=args.tv_critic_passes,
     )

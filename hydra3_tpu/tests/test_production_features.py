@@ -39,12 +39,12 @@ def test_tv_ring_and_replay_ring() -> None:
     for _ in range(6):
         ring.capture_step(0, tok_p, priv_e, ev, el, ch_d, seats, lcs, call_opp, riichi_opp)
 
-    # Terminate lane 1 (actor_seat=1) with abs ranks [3, 0, 2, 1] -> seat 1 placed 1st (rank 0 -> u4[0]=+1.0)
+    # Terminate lane 1 (training lane, actor_seat=1) -> enters v_* ONLY (never u_*)!
     td = np.array([False, True, False, False], dtype=np.bool_)
     rk4 = np.zeros((Bc, 4), dtype=np.int32)
     rk4[1] = [3, 0, 2, 1]  # abs seat 0->rank3, seat 1->rank0, seat 2->rank2, seat 3->rank1
     n_comm = ring.commit_terminals(0, td, rk4)
-    assert n_comm == 4 and ring.v_fill == 4 and ring.u_fill == 1
+    assert n_comm == 4 and ring.v_fill == 4 and ring.u_fill == 0, f"Training lane leaked into heldout u_*: v={ring.v_fill} u={ring.u_fill}"
     assert abs(float(ring.v_ret[0]) - float(u4[0])) < 1e-6
     # Verify relative seat rotation for seat=1: rel 0=abs1(rk0), rel 1=abs2(rk2), rel 2=abs3(rk1), rel 3=abs0(rk3)
     expected = np.zeros((4, 4), dtype=np.float32)
@@ -53,8 +53,16 @@ def test_tv_ring_and_replay_ring() -> None:
     expected[2, 1] = 1.0
     expected[3, 3] = 1.0
     assert np.allclose(ring.v_rk4[0], expected), f"Relative seat rotation mismatch: {ring.v_rk4[0]}"
-    assert np.allclose(ring.u_rk4[0], expected)
     assert not np.any(ring.p_valid[1]), "Pending slots must clear on terminal commit!"
+
+    # Terminate lane 0 (held-out calibration lane, (0 & 7)==0) -> enters u_* ONLY (never v_*)!
+    td0 = np.array([True, False, False, False], dtype=np.bool_)
+    rk4_0 = np.zeros((Bc, 4), dtype=np.int32)
+    rk4_0[0] = [1, 3, 0, 2]  # actor_seat=0 -> rank 1
+    n_comm0 = ring.commit_terminals(0, td0, rk4_0)
+    assert n_comm0 == 1 and ring.v_fill == 4 and ring.u_fill == 1, f"Held-out lane leaked into train v_*: v={ring.v_fill} u={ring.u_fill}"
+    assert abs(float(ring.u_ret[0]) - float(u4[1])) < 1e-6
+    assert not np.any(ring.p_valid[0]), "Held-out pending slots must clear on terminal commit!"
 
     # Replay ring wrap-around & sampling
     rr = CriticReplayRing(max_gens=2, groups_per_gen=2)
@@ -211,6 +219,7 @@ def test_end_to_end_all_features_and_eval() -> None:
         num_cohorts=2,
         horizon=4,
         ppo_epochs=1,
+        critic_epochs=2,
         num_minibatches=2,
         critic_warmup_gens=0,
         critic_replay_gens=2,
@@ -222,6 +231,8 @@ def test_end_to_end_all_features_and_eval() -> None:
         fork_pair_weight=0.5,
         tv_critic_slots=4,
         tv_critic_cap=64,
+        tv_batch_size=16,
+        tv_min_fill=16,
         tv_critic_weight=0.25,
         tv_critic_passes=1,
     )
@@ -246,9 +257,11 @@ def test_end_to_end_all_features_and_eval() -> None:
             assert req_k in m and np.isfinite(m[req_k]), f"Missing/nonfinite telemetry key: {req_k}"
 
     assert m["replay_gens_fill"] == 2.0
-    assert m["actor_opt_steps"] == 6.0  # 3 gens x 2 mb
-    # gen 1: 2 on-policy; gen 2 & 3: 2 on-policy + 1 replay = 2 + 3 + 3 = 8 critic opt steps!
-    assert m["critic_opt_steps"] == 8.0, f"Unexpected critic_opt_steps={m['critic_opt_steps']}"
+    assert m["actor_opt_steps"] == 6.0  # 3 gens x 1 ppo_epoch x 2 mb
+    # Independent critic_epochs=2: gen 1: 4 on-policy; gen 2 & 3: 4 on-policy + 1 replay = 4 + 5 + 5 = 14!
+    assert m["critic_opt_steps"] == 14.0, f"Expected 14 critic_opt_steps, got {m['critic_opt_steps']}"
+    assert m["tv_opt_steps"] > 0.0 and m["tv_active"] == 1.0, f"Expected active TV grads, got steps={m['tv_opt_steps']}"
+    assert m["tv_heldout_fill"] > 0.0, f"Expected non-zero heldout calibration ring, got {m['tv_heldout_fill']}"
 
     # Verify duplicate-deal bidirectional evaluator
     ev = evaluate_h2h_tpu(state.actor_ema, opp, actor_cfg, pool, cohort=2, eval_seed=81000, num_quads_per_dir=2)
@@ -284,9 +297,10 @@ def test_end_to_end_all_features_and_eval() -> None:
         eff = jnp.where(isf[:, None], oo.action_logits, ao.action_logits)
         return sample_gumbel_actions_dense_bk(rk_, eff, pkt_.cand_offsets, pkt_.legal_counts)
 
+    frozen_m64 = jnp.zeros((64, 4), dtype=jnp.bool_).at[:, 0].set(True)
     for seat_override, label in ((None, "fits=True (16/64)"), (jnp.zeros((64,), dtype=jnp.int32), "fits=False fallback (64/64)")):
         pkt_test = pkt64._replace(actor_seat=seat_override) if seat_override is not None else pkt64
-        ch_l, ch_f, lp_c, hm_c = tr64._rollout_step_league(ap, opp2, pkt_test, rk, jnp.int32(0))
+        ch_l, ch_f, lp_c, hm_c = tr64._rollout_step_league(ap, opp2, pkt_test, rk, frozen_m64)
         ch_lr, ch_fr, lp_r, _ = _full_league_ref(ap, opp2, pkt_test, rk)
         max_lp_diff = float(jnp.max(jnp.abs(lp_c - lp_r)))
         assert max_lp_diff == 0.0 and bool(jnp.all(ch_l == ch_lr)) and bool(jnp.all(ch_f == ch_fr)), (

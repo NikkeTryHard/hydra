@@ -234,6 +234,7 @@ class V72RlConfig:
 
     # PPO / Coupled-Clipping DR / VRPO
     ppo_epochs: int = 2
+    critic_epochs: int = 0           # 0 => match ppo_epochs; >0 => independent critic epoch count (CUDA parity)
     num_minibatches: int = 2
     rollout_accum_gens: int = 1
     clip_lo: float = 0.20
@@ -286,6 +287,8 @@ class V72RlConfig:
     fork_waves: int = 8              # Number of rollout waves across horizon to sample fork roots
     tv_critic_slots: int = 0         # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
     tv_critic_cap: int = 16384       # Verified terminal ring capacity in host RAM
+    tv_batch_size: int = 2048        # Fixed TV microbatch size, strictly decoupled from pack_steps!
+    tv_min_fill: int = 2048          # Fixed TV activation threshold, strictly decoupled from pack_steps!
     tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before MuonV72 (Commit-D.1)
     tv_critic_passes: int = 1        # Co-accumulated microbatches per critic minibatch
 

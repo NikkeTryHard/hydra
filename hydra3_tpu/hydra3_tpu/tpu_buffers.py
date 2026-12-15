@@ -113,9 +113,14 @@ class TerminalVerifiedRing:
         self.v_rk4 = np.zeros((self.cap, 4, 4), dtype=np.float32)
         self.v_fill = 0
         self.v_ptr = 0
+        self.v_committed_total = 0
+        self.u_committed_total = 0
         self.verified_total = 0
 
-        # Separate UNIFORM-ONLY read-only EMA evaluation ring (Commit-E P1.4)
+        # Separate STRICTLY HELD-OUT UNIFORM-ONLY read-only EMA evaluation ring (Commit-E + P0.1).
+        # Lanes satisfying _is_heldout_lane(gl) (1/8 independent matches, disjoint Philox walls)
+        # commit ONLY slot 0 into u_* and NEVER enter v_* training targets. Training lanes commit
+        # slots 0..S-1 ONLY into v_* and NEVER enter u_*.
         self.u_tok_pub = np.zeros((self.unif_cap, 39, 96), dtype=np.uint16)
         self.u_priv_ex = np.zeros((self.unif_cap, 39, 8), dtype=np.uint16)
         self.u_events = np.zeros((self.unif_cap, 72), dtype=np.uint32)
@@ -128,6 +133,23 @@ class TerminalVerifiedRing:
         self._dev_cache: tuple[jax.Array, ...] | None = None
         self._dev_cache_ver: int = -1
         self._dev_cache_device: jax.Device | None = None
+
+    def is_heldout_lane(self, global_lane: int) -> bool:
+        """Reserve 1/8 independent game lanes exclusively for read-only held-out TV calibration."""
+        if self.L >= 8:
+            return (int(global_lane) & 7) == 0
+        if self.L >= 2:
+            return int(global_lane) == 0
+        return False
+
+    def _heldout_mask_cohort(self, cohort: int) -> np.ndarray:
+        base = cohort * self.Bc
+        lanes = np.arange(base, base + self.Bc, dtype=np.int32)
+        if self.L >= 8:
+            return (lanes & 7) == 0
+        if self.L >= 2:
+            return lanes == 0
+        return np.zeros((self.Bc,), dtype=np.bool_)
 
     def capture_step(
         self,
@@ -164,15 +186,17 @@ class TerminalVerifiedRing:
             self.p_ch_desc[gl, 0] = chosen_desc_i8[idx]
             self.p_seat[gl, 0] = actor_seat[idx].astype(np.int8)
 
-        # 2. Slots 1..S-1: Priority reservoir (Efraimidis-Spirakis key boosting Riichi & Meld states)
+        # 2. Slots 1..S-1: Priority reservoir (training lanes ONLY; held-out calibration lanes
+        # only ever commit uniform slot 0 and never enter training).
         if self.S > 1:
+            train_active = active & (~self._heldout_mask_cohort(cohort))
             weight = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
             # Log-key = log(U) / weight (larger = higher priority)
             key = np.log(np.maximum(self.rng.random(self.Bc), 1.0e-7)).astype(np.float32) / weight
             sub_prio = self.p_prio[lanes, 1:]  # [Bc, S-1]
             min_slot = np.argmin(sub_prio, axis=1)  # [Bc] in 0..S-2
             min_val = sub_prio[np.arange(self.Bc), min_slot]
-            take_p = active & (key > min_val)
+            take_p = train_active & (key > min_val)
             if np.any(take_p):
                 idx = np.flatnonzero(take_p)
                 gl = lanes[idx]
@@ -196,31 +220,16 @@ class TerminalVerifiedRing:
         for b in done_local:
             gl = base + int(b)
             ranks_abs = np.clip(term_rank4[b].astype(np.int32), 0, 3)  # [4] rank of abs seat p
-            for s in range(self.S):
-                if not self.p_valid[gl, s]:
-                    continue
-                seat = int(self.p_seat[gl, s]) & 3
-                rel_onehot = np.zeros((4, 4), dtype=np.float32)
-                for rel in range(4):
-                    abs_p = (seat + rel) & 3
-                    rel_onehot[rel, ranks_abs[abs_p]] = 1.0
-                ret_hero = float(self.u4[ranks_abs[seat]])
-
-                # Write to main verified training ring
-                wp = self.v_ptr
-                self.v_tok_pub[wp] = self.p_tok_pub[gl, s]
-                self.v_priv_ex[wp] = self.p_priv_ex[gl, s]
-                self.v_events[wp] = self.p_events[gl, s]
-                self.v_ev_lens[wp] = self.p_ev_lens[gl, s]
-                self.v_ch_desc[wp] = self.p_ch_desc[gl, s]
-                self.v_ret[wp] = ret_hero
-                self.v_rk4[wp] = rel_onehot
-                self.v_ptr = (wp + 1) % self.cap
-                self.v_fill = min(self.v_fill + 1, self.cap)
-                committed += 1
-
-                # Mirror slot 0 into uniform-only EMA eval ring
-                if s == 0:
+            heldout = self.is_heldout_lane(gl)
+            if heldout:
+                # Match-level strictly held-out calibration lane: slot 0 -> u_* ONLY (never v_*!)
+                if self.p_valid[gl, 0]:
+                    seat = int(self.p_seat[gl, 0]) & 3
+                    rel_onehot = np.zeros((4, 4), dtype=np.float32)
+                    for rel in range(4):
+                        abs_p = (seat + rel) & 3
+                        rel_onehot[rel, ranks_abs[abs_p]] = 1.0
+                    ret_hero = float(self.u4[ranks_abs[seat]])
                     up = self.u_ptr
                     self.u_tok_pub[up] = self.p_tok_pub[gl, 0]
                     self.u_priv_ex[up] = self.p_priv_ex[gl, 0]
@@ -231,6 +240,32 @@ class TerminalVerifiedRing:
                     self.u_rk4[up] = rel_onehot
                     self.u_ptr = (up + 1) % self.unif_cap
                     self.u_fill = min(self.u_fill + 1, self.unif_cap)
+                    self.u_committed_total += 1
+                    committed += 1
+            else:
+                # Training lane: commit all valid slots into v_* ONLY (never u_*!)
+                for s in range(self.S):
+                    if not self.p_valid[gl, s]:
+                        continue
+                    seat = int(self.p_seat[gl, s]) & 3
+                    rel_onehot = np.zeros((4, 4), dtype=np.float32)
+                    for rel in range(4):
+                        abs_p = (seat + rel) & 3
+                        rel_onehot[rel, ranks_abs[abs_p]] = 1.0
+                    ret_hero = float(self.u4[ranks_abs[seat]])
+
+                    wp = self.v_ptr
+                    self.v_tok_pub[wp] = self.p_tok_pub[gl, s]
+                    self.v_priv_ex[wp] = self.p_priv_ex[gl, s]
+                    self.v_events[wp] = self.p_events[gl, s]
+                    self.v_ev_lens[wp] = self.p_ev_lens[gl, s]
+                    self.v_ch_desc[wp] = self.p_ch_desc[gl, s]
+                    self.v_ret[wp] = ret_hero
+                    self.v_rk4[wp] = rel_onehot
+                    self.v_ptr = (wp + 1) % self.cap
+                    self.v_fill = min(self.v_fill + 1, self.cap)
+                    self.v_committed_total += 1
+                    committed += 1
 
             # Clear pending slots for the newly reset hanchan
             self.p_valid[gl, :] = False
