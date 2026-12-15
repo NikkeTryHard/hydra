@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.28)
+project(hydra3_tpu_host LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# Safely disable CUDA and ThinLTO for portable fast C++23 linking across Clang & Colab/Kaggle GCC
+set(MAHCU_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
+set(MAHCU_THIN_LTO OFF CACHE BOOL "" FORCE)
+set(MAHCU_NATIVE ON CACHE BOOL "" FORCE)
+
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+add_subdirectory("${REPO_ROOT}/mahcu" "${CMAKE_CURRENT_BINARY_DIR}/mahcu_build")
+
+add_executable(test_mahcu_tpu_host test_mahcu_tpu_host.cpp)
+target_include_directories(test_mahcu_tpu_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_mahcu_tpu_host PRIVATE mahcu_rules pthread)
+target_compile_options(test_mahcu_tpu_host PRIVATE -O3 -Wall -Wextra -Werror)
+
+option(HYDRA3_TPU_BUILD_PYTHON "Build nanobind Python extension _mahcu_tpu_ext" ON)
+if(HYDRA3_TPU_BUILD_PYTHON)
+    find_package(Python 3.10 COMPONENTS Interpreter Development.Module QUIET)
+    if(Python_FOUND)
+        execute_process(
+            COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            OUTPUT_VARIABLE NB_DIR
+            RESULT_VARIABLE NB_RC
+            ERROR_QUIET
+        )
+        if(NB_RC EQUAL 0 AND EXISTS "${NB_DIR}")
+            list(APPEND CMAKE_PREFIX_PATH "${NB_DIR}")
+            find_package(nanobind CONFIG REQUIRED)
+            nanobind_add_module(_mahcu_tpu_ext NB_STATIC mahcu_tpu_nb.cpp)
+            target_include_directories(_mahcu_tpu_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+            target_link_libraries(_mahcu_tpu_ext PRIVATE mahcu_rules pthread)
+            target_compile_options(_mahcu_tpu_ext PRIVATE -O3 -Wall -Wextra -Werror)
+            message(STATUS "Building _mahcu_tpu_ext with nanobind from ${NB_DIR}")
+        else()
+            message(STATUS "nanobind not installed in ${Python_EXECUTABLE}; skipping _mahcu_tpu_ext (test_mahcu_tpu_host will still build)")
+        endif()
+    endif()
+endif()

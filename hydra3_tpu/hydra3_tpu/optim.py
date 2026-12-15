@@ -1,0 +1,365 @@
+"""Bit-exact MuonV72 (Region A), Cautious-AdamW (Region B), SimBaV2 L2 proj, EMA & LR schedules.
+
+Matches hydra3_cpp/cuda/v72/runtime/opt_muon_v72.cu, v72_model_params.cu,
+v8_opt_muon_cautious.cu, v8_simbav2_hlgauss.cu, and v72_rl_trainer.cu.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import jax
+import jax.lax as lax
+import jax.numpy as jnp
+
+from .config import POLAR_EXPRESS_5, V72ModelConfig, V72RlConfig
+from .safetensors_io import ParamsDict, muon_slice_map
+
+
+class OptState(NamedTuple):
+    """Combined optimizer state for Region-A MuonV72 and Region-B Cautious-AdamW."""
+
+    step: jax.Array            # scalar int32
+    muon_m: ParamsDict         # FP32 momentum buffers for Region-A keys
+    adam_m: ParamsDict         # FP32 first moment buffers for Region-B keys
+    adam_v: ParamsDict         # FP32 second moment buffers for Region-B keys
+
+
+class OptMetrics(NamedTuple):
+    """Per-step optimization health metrics (matching CUDA opt_gen_stats)."""
+
+    grad_norm_total: jax.Array
+    grad_norm_region_a: jax.Array
+    grad_norm_region_b: jax.Array
+    nonfinite: jax.Array       # bool scalar
+
+
+def init_opt_state(params: ParamsDict, cfg: V72ModelConfig) -> OptState:
+    slices = muon_slice_map(cfg)
+    muon_m = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k in slices}
+    adam_m = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k not in slices}
+    adam_v = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k not in slices}
+    return OptState(step=jnp.int32(0), muon_m=muon_m, adam_m=adam_m, adam_v=adam_v)
+
+
+def _polar_express_5_wide(X: jax.Array, *, ns_iters: int = 5, bf16_ns: bool = True) -> jax.Array:
+    """5-step Polar Express orthogonalization for wide/square matrix X of shape [m, n], m <= n."""
+    coeffs = POLAR_EXPRESS_5 if ns_iters >= 5 else ((3.4445, -4.7750, 2.0315),) * ns_iters
+    for k in range(ns_iters):
+        a, b, c = coeffs[min(k, len(coeffs) - 1)]
+        X_in = X.astype(jnp.bfloat16) if bf16_ns else X
+        A = lax.dot_general(
+            X_in, X_in, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )  # [m, m]
+        A_in = A.astype(jnp.bfloat16) if bf16_ns else A
+        A2 = lax.dot_general(
+            A_in, A_in, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        B = b * A + c * A2
+        B_in = B.astype(jnp.bfloat16) if bf16_ns else B
+        BX = lax.dot_general(
+            B_in, X_in, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        X = a * X_in.astype(jnp.float32) + BX
+        if bf16_ns:
+            X = X.astype(jnp.bfloat16)
+    return X.astype(jnp.float32)
+
+
+def _muon_step_slices_batch(
+    W_batch: jax.Array,      # [S, m, n] f32
+    G_batch: jax.Array,      # [S, m, n] f32
+    M_batch: jax.Array,      # [S, m, n] f32
+    *,
+    lr_muon: jax.Array,
+    muon_wd: float,
+    beta1: float,
+    ns_iters: int,
+    rms_scale: float,
+    bf16_ns: bool,
+    cautious_wd: bool,
+    skip_nf: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Batched vmapped MuonV72 update over S slices sharing identical (m, n)."""
+    _, m, n = W_batch.shape
+    tall = m > n
+    eff_rms_scale = float(rms_scale) * math.sqrt(float(max(m, n)))
+    kappa = 1.01 if ns_iters >= 5 else 1.0
+
+    def _one_slice(W: jax.Array, G: jax.Array, M: jax.Array) -> tuple[jax.Array, jax.Array]:
+        # EMA-weighted Nesterov momentum (opt_muon_v72.cu:144-146)
+        M_new = beta1 * M + (1.0 - beta1) * G
+        x0_raw = beta1 * M_new + (1.0 - beta1) * G
+        s_g = jnp.sum(G * G)
+        s_x = jnp.sum(x0_raw * x0_raw)
+        has_grad = s_g > 0.0
+        frob = jnp.where(has_grad, jnp.sqrt(jnp.maximum(s_x, 0.0)), 0.0)
+        inv_frob = jnp.where(has_grad & (frob > 1.0e-12), 1.0 / (kappa * frob + 1.0e-7), 0.0)
+        X0 = x0_raw * inv_frob
+        if bf16_ns:
+            X0 = X0.astype(jnp.bfloat16)
+        if tall:
+            X5 = _polar_express_5_wide(jnp.swapaxes(X0, 0, 1), ns_iters=ns_iters, bf16_ns=bf16_ns)
+            X5 = jnp.swapaxes(X5, 0, 1)
+        else:
+            X5 = _polar_express_5_wide(X0, ns_iters=ns_iters, bf16_ns=bf16_ns)
+        u = jnp.where(has_grad, X5 * eff_rms_scale, 0.0)
+        if muon_wd > 0.0:
+            wd_cond = (u * W > 0.0) if cautious_wd else has_grad
+            wd_term = jnp.where(wd_cond, lr_muon * muon_wd * W, 0.0)
+        else:
+            wd_term = 0.0
+        W_upd = W - lr_muon * u - wd_term
+        return (
+            jnp.where(skip_nf, W, W_upd),
+            jnp.where(skip_nf, M, M_new),
+        )
+
+    return jax.vmap(_one_slice)(W_batch, G_batch, M_batch)
+
+
+def _cautious_adamw_tensor(
+    w: jax.Array,
+    g: jax.Array,
+    m: jax.Array,
+    v: jax.Array,
+    *,
+    lr: jax.Array,
+    wd: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    bc1_inv: jax.Array,
+    bc2_inv: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Region-B Cautious-AdamW with 128-element 1/mean(mask) rescaling capped at 4.0 + Cautious WD.
+
+    Matches v8_opt_muon_cautious.cu:254-322.
+    """
+    m_new = beta1 * m + (1.0 - beta1) * g
+    v_new = beta2 * v + (1.0 - beta2) * (g * g)
+    m_hat = m_new * bc1_inv
+    v_hat = v_new * bc2_inv
+    u_raw = m_hat / (jnp.sqrt(v_hat) + eps)
+
+    # Warp-local 128-element 1/mean(mask) rescaling capped at 4.0
+    n = w.size
+    pad = (-n) % 128
+    mask_flat = ((m_hat * g) > 0.0).reshape(-1).astype(jnp.float32)
+    valid_flat = jnp.ones((n,), dtype=jnp.float32)
+    if pad > 0:
+        mask_flat = jnp.pad(mask_flat, (0, pad))
+        valid_flat = jnp.pad(valid_flat, (0, pad))
+    mask_grp = mask_flat.reshape(-1, 128)
+    valid_grp = valid_flat.reshape(-1, 128)
+    grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
+    grp_valid = jnp.sum(valid_grp, axis=-1, keepdims=True)
+    phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
+    phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)[:n].reshape(w.shape)
+
+    u = jnp.where((m_hat * g) > 0.0, phi_flat * u_raw, 0.0)
+    if wd > 0.0:
+        wd_term = jnp.where((u * w) > 0.0, lr * wd * w, 0.0)
+    else:
+        wd_term = 0.0
+    w_new = w - lr * u - wd_term
+    return w_new, m_new, v_new
+
+
+def _simbav2_row_l2_proj(w: jax.Array, eps: float = 1.0e-6) -> jax.Array:
+    """Exact per-row unit-sphere L2 projection on critic.w_sb1/2 (v8_simbav2_hlgauss.cu:197-243)."""
+    return w * lax.rsqrt(jnp.sum(w * w, axis=-1, keepdims=True) + eps)
+
+
+def optimizer_step(
+    params: ParamsDict,
+    grads: ParamsDict,
+    opt_state: OptState,
+    cfg: V72ModelConfig,
+    *,
+    lr: jax.Array,
+    region_b_wd: float,
+    rl_cfg: V72RlConfig,
+) -> tuple[ParamsDict, OptState, OptMetrics]:
+    """Execute one complete Hydra3 v7.2 optimizer step (Global Clip -> MuonV72 -> SimBaV2 L2 -> Cautious-AdamW)."""
+    slices_map = muon_slice_map(cfg)
+
+    # 1. Exact global L2 norm + nonfinite scan across Region A + B
+    sum_sq_a = jnp.float32(0.0)
+    sum_sq_b = jnp.float32(0.0)
+    has_nf = jnp.bool_(False)
+    for k, g in grads.items():
+        gf = g.astype(jnp.float32)
+        has_nf = has_nf | (~jnp.all(jnp.isfinite(gf)))
+        sq = jnp.sum(gf * gf)
+        if k in slices_map:
+            sum_sq_a = sum_sq_a + sq
+        else:
+            sum_sq_b = sum_sq_b + sq
+    sum_sq_total = sum_sq_a + sum_sq_b
+    has_nf = has_nf | (~jnp.isfinite(sum_sq_total))
+    gn_total = jnp.sqrt(jnp.maximum(sum_sq_total, 0.0))
+
+    max_gn = float(rl_cfg.max_grad_norm)
+    clip_scale = jnp.where(
+        has_nf,
+        0.0,
+        jnp.where((max_gn > 0.0) & (gn_total > max_gn) & (gn_total > 1.0e-12), max_gn / jnp.maximum(gn_total, 1.0e-12), 1.0),
+    )
+    clipped_grads = {k: g.astype(jnp.float32) * clip_scale for k, g in grads.items()}
+
+    new_params: ParamsDict = {}
+    new_muon_m: ParamsDict = {}
+    new_adam_m: ParamsDict = {}
+    new_adam_v: ParamsDict = {}
+
+    step_new = opt_state.step + jnp.int32(1)
+    t_f = jnp.maximum(step_new, jnp.int32(1)).astype(jnp.float32)
+    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1 ** t_f))
+    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2 ** t_f))
+
+    # 2. Region A — Stacked vmapped MuonV72 grouped by identical per-slice (m, n)
+    # Note: tall (F, W) and wide (W, F) are grouped separately (only 3 groups for 14m/21m!)
+    lr_muon = lr * jnp.float32(rl_cfg.muon_lr_ratio)
+    groups: dict[tuple[int, int], list[tuple[str, int]]] = {}
+    for k, n_sl in slices_map.items():
+        rows, cols = params[k].shape
+        sl_shape = (rows // n_sl, cols)
+        groups.setdefault(sl_shape, []).append((k, n_sl))
+
+    for sl_shape, entries in groups.items():
+        m, n = sl_shape
+        w_list, g_list, m_list = [], [], []
+        counts: list[tuple[str, int, tuple[int, int]]] = []
+        for k, n_sl in entries:
+            orig_shape = params[k].shape
+            w_list.append(params[k].reshape(n_sl, m, n))
+            g_list.append(clipped_grads[k].reshape(n_sl, m, n))
+            m_list.append(opt_state.muon_m[k].reshape(n_sl, m, n))
+            counts.append((k, n_sl, orig_shape))
+        W_b = jnp.concatenate(w_list, axis=0)
+        G_b = jnp.concatenate(g_list, axis=0)
+        M_b = jnp.concatenate(m_list, axis=0)
+        W_out, M_out = _muon_step_slices_batch(
+            W_b,
+            G_b,
+            M_b,
+            lr_muon=lr_muon,
+            muon_wd=rl_cfg.muon_wd,
+            beta1=rl_cfg.muon_beta1,
+            ns_iters=rl_cfg.muon_ns_iters,
+            rms_scale=rl_cfg.muon_rms_scale,
+            bf16_ns=rl_cfg.muon_bf16_ns,
+            cautious_wd=True,
+            skip_nf=has_nf,
+        )
+        offset = 0
+        for k, n_sl, orig_shape in counts:
+            new_params[k] = W_out[offset : offset + n_sl].reshape(orig_shape)
+            new_muon_m[k] = M_out[offset : offset + n_sl].reshape(orig_shape)
+            offset += n_sl
+
+    # 3. SimBaV2 per-row unit-sphere L2 projection on critic.w_sb1 and critic.w_sb2
+    for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+        if sb_key in new_params:
+            new_params[sb_key] = jnp.where(
+                has_nf,
+                params[sb_key],
+                _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
+            )
+
+    # 4. Region B — Cautious-AdamW (with 128-element rescaling + cautious WD)
+    for k, w in params.items():
+        if k in slices_map:
+            continue
+        w_new, m_new, v_new = _cautious_adamw_tensor(
+            w,
+            clipped_grads[k],
+            opt_state.adam_m[k],
+            opt_state.adam_v[k],
+            lr=lr,
+            wd=region_b_wd,
+            beta1=rl_cfg.adam_beta1,
+            beta2=rl_cfg.adam_beta2,
+            eps=rl_cfg.adam_eps,
+            bc1_inv=bc1_inv,
+            bc2_inv=bc2_inv,
+        )
+        new_params[k] = w_new
+        new_adam_m[k] = m_new
+        new_adam_v[k] = v_new
+
+    new_opt = OptState(step=step_new, muon_m=new_muon_m, adam_m=new_adam_m, adam_v=new_adam_v)
+    metrics = OptMetrics(
+        grad_norm_total=gn_total,
+        grad_norm_region_a=jnp.sqrt(jnp.maximum(sum_sq_a, 0.0)),
+        grad_norm_region_b=jnp.sqrt(jnp.maximum(sum_sq_b, 0.0)),
+        nonfinite=has_nf,
+    )
+    return new_params, new_opt, metrics
+
+
+def update_ema(ema_params: ParamsDict, master_params: ParamsDict, beta: float) -> ParamsDict:
+    """Exact FP32 EMA update: theta_ema <- beta * theta_ema + (1 - beta) * theta_master."""
+    b = jnp.float32(beta)
+    one_m = jnp.float32(1.0 - beta)
+    return jax.tree.map(lambda e, m: b * e + one_m * m, ema_params, master_params)
+
+
+# ---------------------------------------------------------------------------
+# Exact Commit-E Schedules (v72_rl_trainer.cu:933-965, 1450-1486)
+# ---------------------------------------------------------------------------
+
+def scheduled_lr(base_lr: float, min_ratio: float, step: int, warmup: int, total: int) -> float:
+    if warmup > 0 and step <= warmup:
+        return base_lr * (float(step) / float(warmup))
+    mr = max(0.0, min(1.0, float(min_ratio)))
+    if mr >= 0.9999:
+        return base_lr
+    tau = min(1.0, float(max(0, step - warmup)) / float(max(1, total - warmup)))
+    return base_lr * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * tau)))
+
+
+def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool | int]:
+    """Exact 1-indexed generation schedule including Commit-E independent critic warmup clock."""
+    g_cw = rl_cfg.critic_warmup_gens
+    critic_only = gen <= g_cw
+    rl_gen = max(1, gen - g_cw)
+    g_rl = max(1, rl_cfg.gens - g_cw)
+
+    actor_lr = scheduled_lr(rl_cfg.actor_lr, rl_cfg.lr_min_ratio, rl_gen, rl_cfg.lr_warmup_gens, g_rl)
+
+    # Commit-E independent critic warmup clock (v72_rl_trainer.cu:1450-1452, 1472-1474)
+    w_crit = min(g_cw, max(1, rl_cfg.lr_warmup_gens)) if g_cw > 0 else rl_cfg.lr_warmup_gens
+    if critic_only and rl_cfg.critic_warmup_lr > 0.0:
+        critic_lr = rl_cfg.critic_warmup_lr
+    else:
+        critic_lr = scheduled_lr(rl_cfg.critic_lr, rl_cfg.lr_min_ratio, gen, w_crit, rl_cfg.gens)
+
+    # Entropy scale cosine anneal
+    if rl_cfg.ent_scale_end < 0.0:
+        ent_scale = max(0.0, rl_cfg.ent_scale_start)
+    else:
+        tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
+        ent_scale = rl_cfg.ent_scale_end + (rl_cfg.ent_scale_start - rl_cfg.ent_scale_end) * 0.5 * (
+            1.0 + math.cos(math.pi * tau_e)
+        )
+
+    # alpha_q linear ramp
+    if critic_only:
+        alpha_q = 0.0
+    else:
+        f_a = min(1.0, float(rl_gen - 1) / float(rl_cfg.alpha_q_warmup_gens)) if rl_cfg.alpha_q_warmup_gens > 0 else 1.0
+        alpha_q = rl_cfg.alpha_q_start + f_a * (rl_cfg.alpha_q_end - rl_cfg.alpha_q_start)
+
+    eff_privq_ema = min(rl_cfg.privq_ema_beta, 0.90) if critic_only else rl_cfg.privq_ema_beta
+    return {
+        "critic_only": critic_only,
+        "rl_gen": rl_gen,
+        "actor_lr": actor_lr,
+        "critic_lr": critic_lr,
+        "ent_scale": ent_scale,
+        "alpha_q": alpha_q,
+        "eff_privq_ema": eff_privq_ema,
+    }

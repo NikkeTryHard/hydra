@@ -1,0 +1,1310 @@
+#pragma once
+// Bit-exact fast pure-CPU Hydra3 v7.2 wire encoding for TPU v6e/v5e host pools.
+// Implements:
+//   - Scalar port of mahcu/cuda/packet_v71_shanten.cu (ShDp32 + pair_dp[6], 6.58x faster,
+//     0/16,384 bit mismatches vs compute_shanten_v71_cpu).
+//   - Deduplicated encode_priv_extra_v72() emitting only cols 96..103 ([39, 8] BF16) +
+//     optional b1_cd1_u8[4, 37] + b2_wait_u64[3] + b2_danger_u64[3] (via yaku_evaluate).
+// Strictly CPU-only (zero CUDA dependencies); never modifies CUDA paths.
+
+#include <cstdint>
+#include <cstring>
+
+#include "mahcu/action.hpp"
+#include "mahcu/common.hpp"
+#include "mahcu/engine.hpp"
+#include "mahcu/hand.hpp"
+#include "mahcu/meld.hpp"
+#include "mahcu/river.hpp"
+#include "mahcu/state.hpp"
+#include "mahcu/tables.hpp"
+#include "mahcu/token_wire.hpp"
+#include "mahcu/token_wire_v71.hpp"
+#include "mahcu/token_wire_v72.hpp"
+#include "mahcu/yaku.hpp"
+
+namespace hydra3::tpu_host {
+
+using namespace mahcu;
+
+struct ShDp32 {
+    u32 w0;
+    u32 w1;
+};
+
+inline ShDp32 unpack_dp32_cpu(u32 packed) noexcept {
+    u32 w0 = 0U;
+    u32 s0 = 0U;
+    u32 s1 = (packed >> 8U) & 3U;
+    u32 w1 = s1;
+    for (int s = 1; s <= 4; ++s) {
+        s0 += (packed >> static_cast<u32>((s - 1) * 2)) & 3U;
+        s1 += (packed >> static_cast<u32>((4 + s) * 2)) & 3U;
+        w0 |= s0 << static_cast<u32>(s * 6);
+        w1 |= s1 << static_cast<u32>(s * 6);
+    }
+    return ShDp32{w0, w1};
+}
+
+inline ShDp32 merge_dp32_cpu(ShDp32 a, ShDp32 b) noexcept {
+    u32 o0 = 0U;
+    u32 o1 = 0U;
+    for (int s = 0; s <= 4; ++s) {
+        u32 best0 = 63U;
+        u32 best1 = 63U;
+        for (int k = 0; k <= s; ++k) {
+            const u32 sa = static_cast<u32>((s - k) * 6);
+            const u32 sb = static_cast<u32>(k * 6);
+            const u32 a0 = (a.w0 >> sa) & 0x3FU;
+            const u32 a1 = (a.w1 >> sa) & 0x3FU;
+            const u32 b0 = (b.w0 >> sb) & 0x3FU;
+            const u32 b1 = (b.w1 >> sb) & 0x3FU;
+            const u32 c0 = a0 + b0;
+            best0 = c0 < best0 ? c0 : best0;
+            const u32 c1a = a1 + b0;
+            const u32 c1b = a0 + b1;
+            const u32 c1 = c1a < c1b ? c1a : c1b;
+            best1 = c1 < best1 ? c1 : best1;
+        }
+        o0 |= best0 << static_cast<u32>(s * 6);
+        o1 |= best1 << static_cast<u32>(s * 6);
+    }
+    return ShDp32{o0, o1};
+}
+
+template <int kTarget>
+inline int combine_fixed32_cpu(ShDp32 a, ShDp32 b) noexcept {
+    u32 best = 63U;
+    for (int k = 0; k <= kTarget; ++k) {
+        const u32 sa = static_cast<u32>((kTarget - k) * 6);
+        const u32 sb = static_cast<u32>(k * 6);
+        const u32 a0 = (a.w0 >> sa) & 0x3FU;
+        const u32 a1 = (a.w1 >> sa) & 0x3FU;
+        const u32 b0 = (b.w0 >> sb) & 0x3FU;
+        const u32 b1 = (b.w1 >> sb) & 0x3FU;
+        const u32 c1a = a1 + b0;
+        const u32 c1b = a0 + b1;
+        const u32 c1 = c1a < c1b ? c1a : c1b;
+        best = c1 < best ? c1 : best;
+    }
+    return static_cast<int>(best);
+}
+
+inline int combine_at_t32_cpu(ShDp32 a, ShDp32 b, int t) noexcept {
+    switch (t) {
+        case 0:
+            return combine_fixed32_cpu<0>(a, b);
+        case 1:
+            return combine_fixed32_cpu<1>(a, b);
+        case 2:
+            return combine_fixed32_cpu<2>(a, b);
+        case 3:
+            return combine_fixed32_cpu<3>(a, b);
+        default:
+            return combine_fixed32_cpu<4>(a, b);
+    }
+}
+
+inline int complement_pair_idx_cpu(int g0, int g1) noexcept {
+    const int a = g0 < g1 ? g0 : g1;
+    const int b = g0 < g1 ? g1 : g0;
+    const int p = (a == 0) ? (b - 1) : ((a == 1) ? (b + 1) : 5);
+    return 5 - p;
+}
+
+inline void compute_shanten_v71_fast_cpu(
+    const Tables& tables,
+    const State& state,
+    const v71_detail::ContextV71& ctx,
+    bool public_view,
+    ShantenOutV71& out
+) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    std::memset(out.d_min, 14, kTileTypes);
+    std::memset(out.d_norm, 14, kTileTypes);
+    std::memset(out.d_pairs, 14, kTileTypes);
+    std::memset(out.d_orph, 14, kTileTypes);
+    out.full_sh = 14;
+    out.min_d_sh = 14;
+    if (public_view) {
+        return;
+    }
+
+    const int actor = ctx.actor;
+    const int meld_count = static_cast<int>(state.players.meld_counts[actor]);
+    const int tsets = clamp_int(4 - meld_count, 0, 4);
+
+    int hand[kTileTypes];
+    int base_code[4] = {0, 0, 0, static_cast<int>(kSuitCodeCount)};
+    int base_pairs = 0;
+    int base_kinds = 0;
+    int base_opairs = 0;
+    int base_okinds = 0;
+    u64 held_mask = 0ULL;
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int c = static_cast<int>(state.players.hand[actor][f]);
+        hand[f] = c;
+        const int g = f >= 27 ? 3 : f / 9;
+        base_code[g] += c * pow5(g < 3 ? (f - g * 9) : (f - 27 + 2));
+        if (c > 0) {
+            held_mask |= 1ULL << static_cast<u32>(f);
+            ++base_kinds;
+            if (c >= 2) {
+                ++base_pairs;
+            }
+            if (is_orphan_tile(f)) {
+                ++base_okinds;
+                if (c >= 2) {
+                    ++base_opairs;
+                }
+            }
+        }
+    }
+
+    ShDp32 base_dp[4];
+    for (int g = 0; g < 4; ++g) {
+        base_dp[g] = unpack_dp32_cpu(shanten_word(tables, base_code[g]));
+    }
+    ShDp32 pair_dp[6];
+    pair_dp[0] = merge_dp32_cpu(base_dp[0], base_dp[1]);
+    pair_dp[1] = merge_dp32_cpu(base_dp[0], base_dp[2]);
+    pair_dp[2] = merge_dp32_cpu(base_dp[0], base_dp[3]);
+    pair_dp[3] = merge_dp32_cpu(base_dp[1], base_dp[2]);
+    pair_dp[4] = merge_dp32_cpu(base_dp[1], base_dp[3]);
+    pair_dp[5] = merge_dp32_cpu(base_dp[2], base_dp[3]);
+
+    ShDp32 other_dp[4];
+    other_dp[0] = merge_dp32_cpu(pair_dp[3], base_dp[3]);
+    other_dp[1] = merge_dp32_cpu(pair_dp[5], base_dp[0]);
+    other_dp[2] = merge_dp32_cpu(pair_dp[2], base_dp[1]);
+    other_dp[3] = merge_dp32_cpu(pair_dp[0], base_dp[2]);
+
+    int full_sh = combine_at_t32_cpu(other_dp[0], base_dp[0], tsets) - 1;
+    if (meld_count == 0) {
+        const int mk = 7 - base_kinds;
+        const int fp = 7 - base_pairs + (mk > 0 ? mk : 0) - 1;
+        const int fo = 14 - base_okinds - (base_opairs > 0 ? 1 : 0) - 1;
+        full_sh = fp < full_sh ? fp : full_sh;
+        full_sh = fo < full_sh ? fo : full_sh;
+    }
+    out.full_sh = static_cast<i8>(full_sh);
+
+    ShDp32 s_plus_dp[kTileTypes];
+    for (int f = 0; f < kTileTypes; ++f) {
+        if (hand[f] < 4) {
+            const int g = f >= 27 ? 3 : f / 9;
+            const int code = base_code[g] + v71_detail::shanten_group_delta(f);
+            s_plus_dp[f] = unpack_dp32_cpu(shanten_word(tables, code));
+        }
+    }
+
+    if (!ctx.is_discard_node) {
+        int full_uke = 0;
+        int live_waits = 0;
+        for (int a = 0; a < kTileTypes; ++a) {
+            const int ca = hand[a];
+            if (ca >= 4) {
+                continue;
+            }
+            const int ga = a >= 27 ? 3 : a / 9;
+            int nsh = combine_at_t32_cpu(other_dp[ga], s_plus_dp[a], tsets) - 1;
+            if (meld_count == 0) {
+                const int mka = 7 - (base_kinds + (ca == 0 ? 1 : 0));
+                const int np = 7 - (base_pairs + (ca == 1 ? 1 : 0)) + (mka > 0 ? mka : 0) - 1;
+                const bool ao = is_orphan_tile(a);
+                const int no = 14 - (base_okinds + ((ao && ca == 0) ? 1 : 0)) -
+                    ((base_opairs + ((ao && ca == 1) ? 1 : 0)) > 0 ? 1 : 0) - 1;
+                nsh = np < nsh ? np : nsh;
+                nsh = no < nsh ? no : nsh;
+            }
+            const int live = 4 - static_cast<int>(ctx.tiles_seen[a]);
+            if (nsh == -1) {
+                out.is_own_wait_mask |= 1ULL << static_cast<u32>(a);
+                live_waits += (full_sh == 0 && live > 0) ? live : 0;
+            }
+            if (nsh < full_sh) {
+                out.is_effective_mask |= 1ULL << static_cast<u32>(a);
+                full_uke += live > 0 ? live : 0;
+            }
+        }
+        out.max_best_ukeire = static_cast<u8>(full_uke > 255 ? 255 : full_uke);
+        out.best_tenpai_wait_live = static_cast<u8>(live_waits > 255 ? 255 : live_waits);
+        return;
+    }
+
+    ShDp32 s_minus_dp[kTileTypes];
+    int min_d_sh = 14;
+    {
+        u64 hm = held_mask;
+        while (hm != 0ULL) {
+            const int d = __builtin_ctzll(hm);
+            hm &= hm - 1ULL;
+            const int gd = d >= 27 ? 3 : d / 9;
+            const int code = base_code[gd] - v71_detail::shanten_group_delta(d);
+            s_minus_dp[d] = unpack_dp32_cpu(shanten_word(tables, code));
+            const int dn = combine_at_t32_cpu(other_dp[gd], s_minus_dp[d], tsets) - 1;
+            int dp = 14;
+            int dor = 14;
+            if (meld_count == 0) {
+                const int cd = hand[d];
+                const int mkd = 7 - (base_kinds - (cd == 1 ? 1 : 0));
+                dp = 7 - (base_pairs - (cd == 2 ? 1 : 0)) + (mkd > 0 ? mkd : 0) - 1;
+                const bool od = is_orphan_tile(d);
+                dor = 14 - (base_okinds - ((od && cd == 1) ? 1 : 0)) -
+                    ((base_opairs - ((od && cd == 2) ? 1 : 0)) > 0 ? 1 : 0) - 1;
+            }
+            int dm = dn < dp ? dn : dp;
+            dm = dor < dm ? dor : dm;
+            out.d_norm[d] = static_cast<i8>(dn);
+            out.d_pairs[d] = static_cast<i8>(dp);
+            out.d_orph[d] = static_cast<i8>(dor);
+            out.d_min[d] = static_cast<i8>(dm);
+            min_d_sh = dm < min_d_sh ? dm : min_d_sh;
+        }
+    }
+    out.min_d_sh = static_cast<i8>(min_d_sh);
+
+    const u64 own_river = ctx.own_disc_mask[actor];
+    const u8 red_seen_mask = static_cast<u8>(ctx.own_red_mask | ctx.pub_red_mask);
+    int max_best_uke = 0;
+    int best_tenpai_live = 0;
+    u64 hm = held_mask;
+    while (hm != 0ULL) {
+        const int d = __builtin_ctzll(hm);
+        hm &= hm - 1ULL;
+        const int gd = d >= 27 ? 3 : d / 9;
+        const int dm = static_cast<int>(out.d_min[d]);
+        const int cd = hand[d];
+        const int pd = base_pairs - (cd == 2 ? 1 : 0);
+        const int kd = base_kinds - (cd == 1 ? 1 : 0);
+        const bool od = is_orphan_tile(d);
+        const int opd = base_opairs - ((od && cd == 2) ? 1 : 0);
+        const int okd = base_okinds - ((od && cd == 1) ? 1 : 0);
+        const int base_minus_d = base_code[gd] - v71_detail::shanten_group_delta(d);
+
+        ShDp32 d_other_dp[3];
+        for (int slot = 0; slot < 3; ++slot) {
+            const int ga = slot < gd ? slot : (slot + 1);
+            d_other_dp[slot] =
+                merge_dp32_cpu(s_minus_dp[d], pair_dp[complement_pair_idx_cpu(gd, ga)]);
+        }
+
+        int u_live = 0;
+        int u_kinds = 0;
+        int u_dora = 0;
+        bool has_wait = false;
+        bool has_fur = false;
+        for (int a = 0; a < kTileTypes; ++a) {
+            const int ca_after = hand[a] - (a == d ? 1 : 0);
+            if (ca_after >= 4) {
+                continue;
+            }
+            int nsh = full_sh;
+            if (a != d) {
+                const int ga = a >= 27 ? 3 : a / 9;
+                if (ga == gd) {
+                    const int code = base_minus_d + v71_detail::shanten_group_delta(a);
+                    const ShDp32 w_dp = unpack_dp32_cpu(shanten_word(tables, code));
+                    nsh = combine_at_t32_cpu(other_dp[gd], w_dp, tsets) - 1;
+                } else {
+                    const int slot = ga < gd ? ga : (ga - 1);
+                    nsh = combine_at_t32_cpu(d_other_dp[slot], s_plus_dp[a], tsets) - 1;
+                }
+                if (meld_count == 0) {
+                    const int mk_da = 7 - (kd + (ca_after == 0 ? 1 : 0));
+                    const int np =
+                        7 - (pd + (ca_after == 1 ? 1 : 0)) + (mk_da > 0 ? mk_da : 0) - 1;
+                    const bool ao = is_orphan_tile(a);
+                    const int no = 14 - (okd + ((ao && ca_after == 0) ? 1 : 0)) -
+                        ((opd + ((ao && ca_after == 1) ? 1 : 0)) > 0 ? 1 : 0) - 1;
+                    nsh = np < nsh ? np : nsh;
+                    nsh = no < nsh ? no : nsh;
+                }
+            }
+            if (nsh < dm) {
+                const int live = 4 - static_cast<int>(ctx.tiles_seen[a]);
+                if (live > 0) {
+                    u_live += live;
+                    ++u_kinds;
+                    int db = static_cast<int>(ctx.dora_mult[a]) * live;
+                    if (is_five_type(a) &&
+                        ((red_seen_mask >> static_cast<u32>(a / 9)) & 1U) == 0U) {
+                        ++db;
+                    }
+                    u_dora += db;
+                }
+                if (dm == min_d_sh) {
+                    out.is_effective_mask |= 1ULL << static_cast<u32>(a);
+                }
+            }
+            if (dm == 0 && nsh == -1) {
+                has_wait = true;
+                if (a == d || ((own_river >> static_cast<u32>(a)) & 1ULL) != 0ULL) {
+                    has_fur = true;
+                }
+            }
+        }
+        out.ukeire_live[d] = static_cast<u8>(u_live > 255 ? 255 : u_live);
+        out.ukeire_kinds[d] = static_cast<u8>(u_kinds);
+        out.ukeire_dora[d] = static_cast<u8>(u_dora > 255 ? 255 : u_dora);
+        if (dm == min_d_sh && u_live > max_best_uke) {
+            max_best_uke = u_live;
+        }
+        if (has_wait) {
+            out.riichi_tenpai_mask |= 1ULL << static_cast<u32>(d);
+            if (has_fur) {
+                out.disc_tenpai_furiten_mask |= 1ULL << static_cast<u32>(d);
+            }
+            best_tenpai_live = u_live > best_tenpai_live ? u_live : best_tenpai_live;
+        }
+    }
+    out.max_best_ukeire = static_cast<u8>(max_best_uke > 255 ? 255 : max_best_uke);
+    out.best_tenpai_wait_live = static_cast<u8>(best_tenpai_live > 255 ? 255 : best_tenpai_live);
+    out.has_clean_tenpai =
+        ((out.riichi_tenpai_mask & ~out.disc_tenpai_furiten_mask) != 0ULL) ? 1U : 0U;
+}
+
+inline void encode_actor_tokens_v72_fast(
+    const Tables& tables,
+    const State& state,
+    const RuleConfig& rules,
+    const V72EncodeMeta& meta,
+    bool public_view,
+    u16* out_bf16,
+    ShantenOutV71* shanten_out_opt = nullptr
+) noexcept {
+    using namespace token_wire_detail;
+    using namespace v71_detail;
+
+    ContextV71 ctx;
+    prepare_context_v71(state, public_view, ctx);
+    ShantenOutV71 sh;
+    compute_shanten_v71_fast_cpu(tables, state, ctx, public_view, sh);
+    if (shanten_out_opt != nullptr) {
+        *shanten_out_opt = sh;
+    }
+
+    std::memset(out_bf16, 0, static_cast<std::size_t>(kTokenFloatsV72) * sizeof(u16));
+    auto put = [&](int row, int col, float v) {
+        out_bf16[row * kTokenWidthV72 + col] = float_to_bfloat16_bits(v);
+    };
+    auto put_u16 = [&](int row, int col, u16 b) {
+        out_bf16[row * kTokenWidthV72 + col] = b;
+    };
+
+    const int actor = ctx.actor;
+    const int round_idx = static_cast<int>(state.round.round);
+    const int round_wind = (round_idx / 4) % 4;
+    const int actor_sw = static_cast<int>(state.round.seat_wind[actor]);
+    const int actor_mc = static_cast<int>(state.players.meld_counts[actor]);
+    const int target = static_cast<int>(state.round.target);
+    const int target_face = tile_face(target);
+
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int hc = public_view ? 0 : static_cast<int>(state.players.hand[actor][f]);
+        const bool own_red =
+            !public_view && is_five_face(f) && ((ctx.own_red_mask >> static_cast<u32>(f / 9)) & 1U);
+        const bool drawn_f = ctx.drawn_present && ctx.drawn_face == f;
+        const int seen = static_cast<int>(ctx.tiles_seen[f]);
+        const bool pub_red =
+            is_five_face(f) && ((ctx.pub_red_mask >> static_cast<u32>(f / 9)) & 1U) != 0U;
+        float yakuhai = 0.0F;
+        if (f >= 31) {
+            yakuhai = 0.5F;
+        } else if (f >= 27) {
+            const int w = f - 27;
+            yakuhai = (w == round_wind && w == actor_sw)
+                ? 1.0F
+                : ((w == round_wind || w == actor_sw) ? 0.5F : 0.0F);
+        }
+        const bool disc_legal = !public_view && ctx.active &&
+            (state.legal_action_mask[f] != 0U ||
+             (is_five_face(f) && state.legal_action_mask[red_tile(f)] != 0U) ||
+             (drawn_f && state.legal_action_mask[kActionTsumogiri] != 0U));
+        const bool held_disc = !public_view && ctx.is_discard_node && hc > 0;
+
+        put(f, 0, static_cast<float>(hc));
+        put(f, 1, own_red ? 1.0F : 0.0F);
+        put(f, 2, drawn_f ? 1.0F : 0.0F);
+        put(f, 3, (drawn_f && ctx.drawn_red) ? 1.0F : 0.0F);
+        put(f, 4, static_cast<float>(seen) * 0.25F);
+        put(f, 5, static_cast<float>(4 - seen) * 0.25F);
+        put(f, 6, pub_red ? 1.0F : 0.0F);
+        put(f, 7, fmin_f32(1.25F, static_cast<float>(ctx.dora_mult[f]) * 0.25F));
+        put(f, 8, static_cast<float>(ctx.dora_ind_cnt[f]) * 0.25F);
+        put(f, 9, yakuhai);
+        put(f,
+            10,
+            (!ctx.is_discard_node && ctx.active && target >= 0 && target_face == f) ? 1.0F : 0.0F);
+        put(f, 11, (held_disc && !disc_legal) ? 1.0F : 0.0F);
+        put(f, 12, seen == 4 ? 1.0F : 0.0F);
+        put(f, 13, seen == 3 ? 1.0F : 0.0F);
+        put(f,
+            14,
+            ((ctx.own_disc_mask[actor] >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
+        put(f, 15, disc_legal ? 1.0F : 0.0F);
+        put(f,
+            16,
+            (!public_view && ((sh.is_own_wait_mask >> static_cast<u32>(f)) & 1ULL)) ? 1.0F : 0.0F);
+        put(f,
+            17,
+            (!public_view && ((sh.is_effective_mask >> static_cast<u32>(f)) & 1ULL)) ? 1.0F : 0.0F);
+        if (held_disc) {
+            const int bm = 7 - static_cast<int>(sh.d_min[f]);
+            const int bn = 7 - static_cast<int>(sh.d_norm[f]);
+            put(f, 18, fdiv_exact(static_cast<float>(bm > 0 ? bm : 0), 7.0F));
+            put(f, 19, fdiv_exact(static_cast<float>(bn > 0 ? bn : 0), 7.0F));
+            if (actor_mc == 0) {
+                const int bp = 7 - static_cast<int>(sh.d_pairs[f]);
+                const int bo = 7 - static_cast<int>(sh.d_orph[f]);
+                put(f, 20, fdiv_exact(static_cast<float>(bp > 0 ? bp : 0), 7.0F));
+                put(f, 21, fdiv_exact(static_cast<float>(bo > 0 ? bo : 0), 7.0F));
+            }
+            put(f, 22, sh.d_min[f] == sh.min_d_sh ? 1.0F : 0.0F);
+            put(f,
+                23,
+                ((sh.riichi_tenpai_mask >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
+            put(f, 24, fmin_f32(1.5F, static_cast<float>(sh.ukeire_live[f]) * (1.0F / 32.0F)));
+            put(f, 25, fmin_f32(1.0F, static_cast<float>(sh.ukeire_kinds[f]) * (1.0F / 16.0F)));
+            put(f,
+                26,
+                (sh.d_min[f] == sh.min_d_sh && sh.max_best_ukeire > 0U &&
+                 sh.ukeire_live[f] == sh.max_best_ukeire)
+                    ? 1.0F
+                    : 0.0F);
+            put(f,
+                27,
+                ((sh.disc_tenpai_furiten_mask >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F
+                                                                                      : 0.0F);
+            put(f, 62, fmin_f32(2.0F, static_cast<float>(sh.ukeire_dora[f]) * 0.125F));
+            const int du = sh.max_best_ukeire > 0U ? static_cast<int>(sh.max_best_ukeire) : 1;
+            put(f,
+                63,
+                fmin_f32(
+                    1.5F,
+                    fdiv_exact(static_cast<float>(sh.ukeire_live[f]), static_cast<float>(du))
+                ));
+        }
+        for (int rel = 1; rel <= 3; ++rel) {
+            const int opp = (actor + rel) & 3;
+            const int c0 = 28 + (rel - 1) * 6;
+            const int dcnt = static_cast<int>(state.players.discard_counts[opp]);
+            put(f,
+                c0 + 0,
+                ((ctx.genbutsu[opp] >> static_cast<u32>(f)) & 1ULL) != 0ULL ? 1.0F : 0.0F);
+            put(f, c0 + 1, suji_value(ctx.genbutsu[opp], f));
+            if (ctx.last_disc_slot[opp][f] != 0xFFU) {
+                put_u16(
+                    f,
+                    c0 + 2,
+                    kRecencyTurnLut
+                        [clamp_int(dcnt - 1 - static_cast<int>(ctx.last_disc_slot[opp][f]), 0, 31)]
+                );
+            }
+            if (ctx.last_ted_slot[opp][f] != 0xFFU) {
+                put_u16(
+                    f,
+                    c0 + 3,
+                    kRecencyTurnLut
+                        [clamp_int(dcnt - 1 - static_cast<int>(ctx.last_ted_slot[opp][f]), 0, 31)]
+                );
+            }
+            put(f, c0 + 4, ctx.riichi_decl_face[opp] == f ? 1.0F : 0.0F);
+            put(f, c0 + 5, ctx.last_tedashi_face[opp] == f ? 1.0F : 0.0F);
+        }
+        for (int rel = 0; rel < kPlayers; ++rel) {
+            const int seat = (actor + rel) & 3;
+            put(f, 46 + rel, static_cast<float>(ctx.meld_cnt_seat[seat][f]) * 0.25F);
+            put(f,
+                56 + rel,
+                ((ctx.meld_src_abs_mask[f] >> static_cast<u32>(seat)) & 1U) != 0U ? 1.0F : 0.0F);
+        }
+        put(f, 50, (ctx.meld_kind_flags[f] & 1U) != 0U ? 1.0F : 0.0F);
+        put(f, 51, (ctx.meld_kind_flags[f] & 2U) != 0U ? 1.0F : 0.0F);
+        put(f, 52, (ctx.meld_kind_flags[f] & 4U) != 0U ? 1.0F : 0.0F);
+        put(f, 53, (ctx.meld_kind_flags[f] & 8U) != 0U ? 1.0F : 0.0F);
+        put(f, 54, ctx.meld_was_called[f] ? 1.0F : 0.0F);
+        put(f, 55, ctx.meld_called_tsumo[f] ? 1.0F : 0.0F);
+        if (ctx.meld_max_call_pos[f] > 0) {
+            put_u16(
+                f,
+                60,
+                kRecencyStepLut[clamp_int(ctx.cur_step - ctx.meld_max_call_pos[f], 0, 255)]
+            );
+        }
+        if (ctx.last_disc_slot[actor][f] != 0xFFU) {
+            const int dcnt = static_cast<int>(state.players.discard_counts[actor]);
+            put_u16(
+                f,
+                61,
+                kRecencyTurnLut
+                    [clamp_int(dcnt - 1 - static_cast<int>(ctx.last_disc_slot[actor][f]), 0, 31)]
+            );
+        }
+    }
+
+    int order[kPlayers];
+    rank_order(state.round, order);
+    int rank_of[kPlayers] = {};
+    for (int r = 0; r < kPlayers; ++r) {
+        rank_of[order[r]] = r + 1;
+    }
+
+    const int actor_pts = state.round.score[actor] * 100;
+    const bool any_call = state.legal_action_mask[kActionPon] != 0U ||
+        state.legal_action_mask[kActionPonRed] != 0U ||
+        state.legal_action_mask[kActionOpenKan] != 0U ||
+        any_action_legal(state, kActionChiL, kActionChiRRed) ||
+        any_action_legal(state, kTileTypesWithRed, kActionTsumogiri - 1);
+    bool any_riichi_v71 = false;
+    if (!public_view && ctx.active && state.legal_action_mask[kActionRiichi] != 0U) {
+        for (int t37 = 0; t37 < kTileTypesWithRed; ++t37) {
+            if (state.legal_action_mask[t37] != 0U &&
+                ((sh.riichi_tenpai_mask >> static_cast<u32>(tile_face(t37))) & 1ULL) != 0ULL) {
+                any_riichi_v71 = true;
+                break;
+            }
+        }
+        const int ld = static_cast<int>(state.round.last_draw);
+        if (!any_riichi_v71 && state.legal_action_mask[kActionTsumogiri] != 0U && ld >= 0 &&
+            ld < kTileTypesWithRed &&
+            ((sh.riichi_tenpai_mask >> static_cast<u32>(tile_face(ld))) & 1ULL) != 0ULL) {
+            any_riichi_v71 = true;
+        }
+    }
+    for (int rel = 0; rel < kPlayers; ++rel) {
+        const int seat = (actor + rel) & 3;
+        const int row = 34 + rel;
+        const int s_pts = state.round.score[seat] * 100;
+        const int dcnt = static_cast<int>(state.players.discard_counts[seat]);
+        const int dden = dcnt > 0 ? dcnt : 1;
+        put(row, rel, 1.0F);
+        put(row, 4 + (static_cast<int>(state.round.seat_wind[seat]) & 3), 1.0F);
+        put(row, 8 + (static_cast<int>(state.round.init_wind[seat]) & 3), 1.0F);
+        put(row, 12, clampf(fdiv_exact(static_cast<float>(s_pts), 100000.0F), -0.5F, 1.5F));
+        put(row, 13, clampf(static_cast<float>(s_pts - 25000) * (1.0F / 8192.0F), -4.0F, 8.0F));
+        put(row, 14, clampf(static_cast<float>(s_pts - 30000) * (1.0F / 8192.0F), -4.0F, 6.0F));
+        put(row, 15, clampf(static_cast<float>(s_pts - actor_pts) * (1.0F / 8192.0F), -8.0F, 8.0F));
+        put(row, 16, clampf(static_cast<float>(s_pts - actor_pts) * (1.0F / 2048.0F), -1.0F, 1.0F));
+        put(row, 17, clampf(static_cast<float>(s_pts) * (1.0F / 8192.0F), -1.0F, 1.0F));
+        put(row, 18, s_pts >= 30000 ? 1.0F : 0.0F);
+        put(row, 19, s_pts < 1000 ? 1.0F : 0.0F);
+        put(row, 20 + (rank_of[seat] - 1), 1.0F);
+        put(row,
+            24,
+            (rel != 0 && state.round.init_wind[seat] < state.round.init_wind[actor]) ? 1.0F : 0.0F);
+        put(row, 25, static_cast<int>(state.round.seat_wind[seat]) == round_wind ? 1.0F : 0.0F);
+        put(row, 26, state.players.riichi[seat] ? 1.0F : 0.0F);
+        put(row, 27, state.players.riichi_declared[seat] ? 1.0F : 0.0F);
+        put(row, 28, state.players.double_riichi[seat] ? 1.0F : 0.0F);
+        put(row, 29, state.players.ippatsu[seat] ? 1.0F : 0.0F);
+        put(row, 30, ctx.riichi_tile_called[seat] ? 1.0F : 0.0F);
+        put(row, 31, state.players.is_hand_concealed[seat] ? 1.0F : 0.0F);
+        put(row, 32, static_cast<float>(state.players.meld_counts[seat]) * 0.25F);
+        put(row,
+            33,
+            static_cast<float>(
+                static_cast<int>(state.players.meld_counts[seat]) - ctx.ankan_cnt[seat]
+            ) * 0.25F);
+        put(row, 34, static_cast<float>(state.players.n_kan[seat]) * 0.25F);
+        put(row, 35, fmin_f32(2.0F, static_cast<float>(ctx.doras_owned[seat]) * 0.125F));
+        put(row, 36, fdiv_exact(static_cast<float>(ctx.aka_owned[seat]), 3.0F));
+        put(row, 37, fdiv_exact(static_cast<float>(dcnt), 24.0F));
+        put(row,
+            38,
+            fdiv_exact(static_cast<float>(ctx.tedashi_cnt[seat]), static_cast<float>(dden)));
+        if (state.players.riichi[seat] && ctx.riichi_disc_slot[seat] >= 0) {
+            put(row,
+                39,
+                fdiv_exact(
+                    static_cast<float>(clamp_int(dcnt - 1 - ctx.riichi_disc_slot[seat], 0, 18)),
+                    18.0F
+                ));
+        }
+        put(row, 40, static_cast<int>(state.round.last_player) == seat ? 1.0F : 0.0F);
+        put(row, 41, ctx.last_disc_tedashi[seat] ? 1.0F : 0.0F);
+        put(row, 42, ctx.last_disc_dora[seat] ? 1.0F : 0.0F);
+        if (ctx.last_public[seat] > 0) {
+            put_u16(
+                row,
+                43,
+                kRecencyStepLut[clamp_int(ctx.cur_step - ctx.last_public[seat], 0, 255)]
+            );
+        }
+        if (ctx.last_call[seat] > 0) {
+            put_u16(
+                row,
+                44,
+                kRecencyStepLut[clamp_int(ctx.cur_step - ctx.last_call[seat], 0, 255)]
+            );
+        }
+        for (int g = 0; g < 4; ++g) {
+            put(row,
+                45 + g,
+                fdiv_exact(static_cast<float>(ctx.suit_disc_cnt[seat][g]), static_cast<float>(dden)));
+        }
+        put(row, 49, ctx.melds_all_tanyao[seat] ? 1.0F : 0.0F);
+        put(row, 50, ctx.melds_has_yakuhai[seat] ? 1.0F : 0.0F);
+        put(row, 51, ctx.melds_single_suit[seat] ? 1.0F : 0.0F);
+        if (rel != 0 && !public_view) {
+            int gh = 0;
+            for (int f = 0; f < kTileTypes; ++f) {
+                gh += (((ctx.genbutsu[seat] >> static_cast<u32>(f)) & 1ULL) != 0ULL)
+                    ? static_cast<int>(state.players.hand[actor][f])
+                    : 0;
+            }
+            put(row, 52, fdiv_exact(static_cast<float>(gh), 14.0F));
+        }
+        if (rel == 0 && !public_view) {
+            put(row, 53, state.players.furiten_by_discard[actor] ? 1.0F : 0.0F);
+            put(row,
+                54,
+                (state.players.furiten_by_pass[actor] && !state.players.riichi[actor]) ? 1.0F
+                                                                                       : 0.0F);
+            put(row,
+                55,
+                (state.players.furiten_by_pass[actor] && state.players.riichi[actor]) ? 1.0F
+                                                                                      : 0.0F);
+            put(row,
+                56,
+                (ctx.active &&
+                 (state.legal_action_mask[kActionTsumo] != 0U ||
+                  state.legal_action_mask[kActionRon] != 0U))
+                    ? 1.0F
+                    : 0.0F);
+            put(row, 57, any_riichi_v71 ? 1.0F : 0.0F);
+            put(row,
+                58,
+                (ctx.active && state.legal_action_mask[kActionKyuushu] != 0U) ? 1.0F : 0.0F);
+            put(row, 59, (ctx.active && any_call) ? 1.0F : 0.0F);
+        }
+        put(row, 60, ctx.nagashi_intact[seat] ? 1.0F : 0.0F);
+    }
+
+    const int mrow = 38;
+    const int rlim = static_cast<int>(state.round.round_limit);
+    const int live_wall =
+        clamp_int(state.round.next_deck_ix - static_cast<int>(state.round.last_deck_ix) + 1, 0, 70);
+    int tot_kan = 0, p_kan = 0, tot_meld = 0, n_riichi = 0;
+    for (int p = 0; p < kPlayers; ++p) {
+        tot_kan += static_cast<int>(state.players.n_kan[p]);
+        p_kan += state.players.n_kan[p] > 0 ? 1 : 0;
+        tot_meld += static_cast<int>(state.players.meld_counts[p]);
+        n_riichi += state.players.riichi[p] ? 1 : 0;
+    }
+    int doras_seen = 0;
+    for (int f = 0; f < kTileTypes; ++f) {
+        doras_seen += static_cast<int>(ctx.tiles_seen[f]) * static_cast<int>(ctx.dora_mult[f]);
+    }
+    for (int r = 0; r < 3; ++r) {
+        doras_seen += (((ctx.own_red_mask | ctx.pub_red_mask) >> static_cast<u32>(r)) & 1U) ? 1 : 0;
+    }
+    const int s1_pts = state.round.score[order[0]] * 100;
+    const int s4_pts = state.round.score[order[3]] * 100;
+    const int ar = rank_of[actor] - 1;
+    const int s_abv = ar > 0 ? state.round.score[order[ar - 1]] * 100 : actor_pts;
+    const int s_blw = ar < 3 ? state.round.score[order[ar + 1]] * 100 : actor_pts;
+    const int tbonus = static_cast<int>(state.round.kyotaku) * 1000 + state.round.honba * 300;
+    const bool is_dlr = actor == static_cast<int>(state.round.dealer);
+
+    put(mrow, round_wind < 2 ? round_wind : 2, 1.0F);
+    put(mrow, 3 + (round_idx & 3), 1.0F);
+    put(mrow,
+        7,
+        clampf(
+            fdiv_exact(static_cast<float>(round_idx), static_cast<float>(rlim > 0 ? rlim : 1)),
+            0.0F,
+            1.5F
+        ));
+    put(mrow, 8, rlim >= 7 ? 1.0F : 0.0F);
+    put(mrow, 9, round_idx == rlim ? 1.0F : 0.0F);
+    put(mrow, 10, round_idx > rlim ? 1.0F : 0.0F);
+    put(mrow, 11, round_idx >= rlim + 4 ? 1.0F : 0.0F);
+    put(mrow, 12, clampf(static_cast<float>(state.round.honba) * 0.125F, 0.0F, 2.0F));
+    put(mrow, 13, clampf(static_cast<float>(state.round.kyotaku) * 0.25F, 0.0F, 2.5F));
+    put(mrow, 14, clampf(static_cast<float>(tbonus) * (1.0F / 4096.0F), 0.0F, 4.0F));
+    put(mrow, 15, fdiv_exact(static_cast<float>(live_wall), 70.0F));
+    put(mrow, 16, live_wall < 4 ? 1.0F : 0.0F);
+    put(mrow, 17, (live_wall == 0 && !state.round.can_after_kan) ? 1.0F : 0.0F);
+    put(mrow, 18, state.round.can_after_kan ? 1.0F : 0.0F);
+    put(mrow,
+        19,
+        (tot_meld == 0 && state.players.discard_counts[actor] == 0 && live_wall >= 66) ? 1.0F
+                                                                                       : 0.0F);
+    put(mrow, 20, static_cast<float>(tot_kan) * 0.25F);
+    put(mrow, 21, (tot_kan == 4 && p_kan >= 2) ? 1.0F : 0.0F);
+    if (ctx.active) {
+        const int ph =
+            (ctx.is_discard_node || (!public_view && state.legal_action_mask[kActionTsumo] != 0U))
+            ? 22
+            : (state.round.kan_declared ? 24 : 23);
+        put(mrow, ph, 1.0F);
+    }
+    put(mrow, 25, static_cast<float>(n_riichi) * 0.25F);
+    put(mrow, 26, fdiv_exact(static_cast<float>(ctx.dora_count), 5.0F));
+    put(mrow,
+        27,
+        clampf(
+            fdiv_exact(static_cast<float>(ctx.dora_count * 4 + 3 - doras_seen), 23.0F),
+            0.0F,
+            1.0F
+        ));
+    put(mrow, 28, clampf(static_cast<float>(actor_pts - 25000) * (1.0F / 8192.0F), -4.0F, 8.0F));
+    put(mrow, 29, clampf(static_cast<float>(actor_pts - 30000) * (1.0F / 8192.0F), -4.0F, 6.0F));
+    put(mrow, 30, clampf(static_cast<float>(s1_pts - 30000) * (1.0F / 8192.0F), -3.0F, 6.0F));
+    put(mrow, 31, s1_pts >= 30000 ? 1.0F : 0.0F);
+    put(mrow, 32, clampf(static_cast<float>(s4_pts) * (1.0F / 8192.0F), -1.0F, 3.0F));
+    put(mrow, 33, clampf(static_cast<float>(s1_pts - s4_pts) * (1.0F / 32768.0F), 0.0F, 3.0F));
+    put(mrow, 34, clampf(static_cast<float>(s1_pts - actor_pts) * (1.0F / 8192.0F), 0.0F, 8.0F));
+    put(mrow, 35, clampf(static_cast<float>(s1_pts - actor_pts) * (1.0F / 2048.0F), 0.0F, 1.0F));
+    put(mrow, 36, clampf(static_cast<float>(s_abv - actor_pts) * (1.0F / 8192.0F), 0.0F, 8.0F));
+    put(mrow, 37, clampf(static_cast<float>(s_abv - actor_pts) * (1.0F / 2048.0F), 0.0F, 1.0F));
+    put(mrow, 38, clampf(static_cast<float>(actor_pts - s_blw) * (1.0F / 8192.0F), 0.0F, 8.0F));
+    put(mrow, 39, clampf(static_cast<float>(actor_pts - s_blw) * (1.0F / 2048.0F), 0.0F, 1.0F));
+    put(mrow, 40, clampf(static_cast<float>(actor_pts - s4_pts) * (1.0F / 8192.0F), 0.0F, 8.0F));
+    put(mrow, 41, clampf(static_cast<float>(actor_pts - s4_pts) * (1.0F / 2048.0F), 0.0F, 1.0F));
+    put(mrow, 42, (ar > 0 && (s_abv - actor_pts) <= 1000 + tbonus) ? 1.0F : 0.0F);
+    put(mrow,
+        43,
+        (ar > 0 && (s_abv - actor_pts) <= (is_dlr ? 12000 : 8000) + tbonus) ? 1.0F : 0.0F);
+    put(mrow,
+        44,
+        (ar > 0 && (s_abv - actor_pts) <= (is_dlr ? 18000 : 12000) + tbonus) ? 1.0F : 0.0F);
+    put(mrow, 45, (ar < 3 && (actor_pts - s4_pts) <= 8000) ? 1.0F : 0.0F);
+    if (!public_view) {
+        put(mrow, 46 + clamp_int(static_cast<int>(sh.full_sh), -1, 6) + 1, 1.0F);
+        put(mrow, 54, fmin_f32(1.5F, static_cast<float>(sh.max_best_ukeire) * (1.0F / 32.0F)));
+        put(mrow,
+            55,
+            fmin_f32(1.5F, static_cast<float>(sh.best_tenpai_wait_live) * (1.0F / 16.0F)));
+        put(mrow, 56, (ctx.is_discard_node && sh.riichi_tenpai_mask != 0ULL) ? 1.0F : 0.0F);
+        put(mrow, 57, (ctx.is_discard_node && sh.has_clean_tenpai != 0U) ? 1.0F : 0.0F);
+    }
+    put(mrow,
+        58,
+        (!ctx.is_discard_node && ctx.active && target >= 0 && is_red_tile_id(target)) ? 1.0F
+                                                                                      : 0.0F);
+    put(mrow, 59, rules.enable_kiriage_mangan ? 1.0F : 0.0F);
+    put(mrow, 60, rules.enable_west_round ? 1.0F : 0.0F);
+    put(mrow, 61, rules.enable_tobi ? 1.0F : 0.0F);
+    put(mrow, 62, rules.enable_agariyame ? 1.0F : 0.0F);
+    put(mrow, 63, public_view ? 1.0F : 0.0F);
+
+    int opp_disc_cnt[3][kTileTypes] = {};
+    int opp_first_slot[3][kTileTypes];
+    int opp_post_riichi_ted[3][kTileTypes] = {};
+    int opp_post_riichi_tsumo[3][kTileTypes] = {};
+    u8 opp_disc_red5[3][kTileTypes] = {};
+    u8 opp_post_call_disc[3][kTileTypes] = {};
+    int opp_riichi_decl_face[3] = {-1, -1, -1};
+    int uncalled_pon_cnt[3][kTileTypes] = {};
+    int uncalled_chi_cnt[3][kTileTypes] = {};
+    float uncalled_recency[3][kTileTypes] = {};
+
+    for (int r = 0; r < 3; ++r) {
+        for (int f = 0; f < kTileTypes; ++f) {
+            opp_first_slot[r][f] = -1;
+        }
+    }
+
+    int any_riichi_turn = 999;
+    for (int p = 0; p < kPlayers; ++p) {
+        const int dc = static_cast<int>(state.players.discard_counts[p]);
+        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+            if (river_is_riichi(state.players.river[p][s])) {
+                if (s < any_riichi_turn) {
+                    any_riichi_turn = s;
+                }
+                break;
+            }
+        }
+    }
+
+    int seat_tsumo_streak[kPlayers] = {};
+    int seat_post_call_streak[kPlayers] = {};
+    int seat_post_riichi_push[kPlayers] = {};
+    int seat_red5_disc_cnt[kPlayers] = {};
+
+    for (int rel = 0; rel < kPlayers; ++rel) {
+        const int p = (actor + rel) % kPlayers;
+        const int dc = static_cast<int>(state.players.discard_counts[p]);
+        const int mc = static_cast<int>(state.players.meld_counts[p]);
+        int last_ted = -1;
+        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+            const u16 rv = state.players.river[p][s];
+            const int tile = river_tile(rv);
+            if (tile < 0) {
+                continue;
+            }
+            const int f = to_tile_type(tile);
+            const bool tsumo = river_is_tsumogiri(rv);
+            const bool rii = river_is_riichi(rv);
+            const bool red = is_red_tile(tile);
+            const bool called = river_is_called_away(rv);
+            if (!tsumo) {
+                last_ted = s;
+            }
+            if (red) {
+                ++seat_red5_disc_cnt[p];
+            }
+            if (s > any_riichi_turn && !tsumo) {
+                ++seat_post_riichi_push[p];
+            }
+            if (rel >= 1) {
+                const int o = rel - 1;
+                ++opp_disc_cnt[o][f];
+                if (opp_first_slot[o][f] < 0) {
+                    opp_first_slot[o][f] = s;
+                }
+                if (s > any_riichi_turn) {
+                    if (tsumo) {
+                        ++opp_post_riichi_tsumo[o][f];
+                    } else {
+                        ++opp_post_riichi_ted[o][f];
+                    }
+                }
+                if (red) {
+                    opp_disc_red5[o][f] = 1U;
+                }
+                if (rii) {
+                    opp_riichi_decl_face[o] = f;
+                }
+                if (mc > 0 && s + 4 >= dc) {
+                    opp_post_call_disc[o][f] = 1U;
+                }
+            }
+            if (!called) {
+                const float rec = clampf(1.0F - static_cast<float>(dc - 1 - s) / 18.0F, 0.0F, 1.0F);
+                const int shimo = (p + 1) % kPlayers;
+                for (int orel = 1; orel < kPlayers; ++orel) {
+                    const int op = (actor + orel) % kPlayers;
+                    if (op == p || state.players.riichi[op]) {
+                        continue;
+                    }
+                    ++uncalled_pon_cnt[orel - 1][f];
+                    if (rec > uncalled_recency[orel - 1][f]) {
+                        uncalled_recency[orel - 1][f] = rec;
+                    }
+                    if (op == shimo && f < 27) {
+                        ++uncalled_chi_cnt[orel - 1][f];
+                    }
+                }
+            }
+        }
+        seat_tsumo_streak[p] = (last_ted < 0) ? dc : (dc - 1 - last_ted);
+        seat_post_call_streak[p] = (mc > 0) ? seat_tsumo_streak[p] : 0;
+    }
+
+    for (int f = 0; f < kTileTypes; ++f) {
+        for (int o = 0; o < 3; ++o) {
+            put(f, 64 + o, static_cast<float>(opp_disc_cnt[o][f]) * 0.25F);
+            const int fs = opp_first_slot[o][f];
+            put(f,
+                67 + o,
+                fs >= 0 ? clampf(1.0F - static_cast<float>(fs) / 18.0F, 0.0F, 1.0F) : 0.0F);
+            put(f,
+                70 + 2 * o,
+                clampf(static_cast<float>(opp_post_riichi_ted[o][f]) * 0.25F, 0.0F, 1.0F));
+            put(f,
+                71 + 2 * o,
+                clampf(static_cast<float>(opp_post_riichi_tsumo[o][f]) * 0.25F, 0.0F, 1.0F));
+            put(f, 76 + o, opp_disc_red5[o][f] != 0U ? 1.0F : 0.0F);
+            const float exp_cnt = clampf(
+                static_cast<float>(uncalled_pon_cnt[o][f] + uncalled_chi_cnt[o][f]) * 0.25F,
+                0.0F,
+                1.0F
+            );
+            put(f, 79 + 2 * o, exp_cnt);
+            put(f, 80 + 2 * o, uncalled_recency[o][f]);
+            const int rf = opp_riichi_decl_face[o];
+            float is_outer = 0.0F, is_matagi = 0.0F;
+            if (rf >= 0 && rf < 27 && f < 27 && (rf / 9) == (f / 9)) {
+                const int rr = rf % 9;
+                const int fr = f % 9;
+                const int diff = fr - rr;
+                if ((rr <= 4 && fr < rr) || (rr >= 4 && fr > rr)) {
+                    is_outer = 1.0F;
+                }
+                if (diff == -2 || diff == -1 || diff == 1 || diff == 2) {
+                    is_matagi = 1.0F;
+                }
+            }
+            put(f, 85 + 2 * o, is_outer);
+            put(f, 86 + 2 * o, is_matagi);
+            put(f, 91 + o, opp_post_call_disc[o][f] != 0U ? 1.0F : 0.0F);
+        }
+        put(f,
+            94,
+            (opp_post_call_disc[0][f] | opp_post_call_disc[1][f] | opp_post_call_disc[2][f])
+                ? 1.0F
+                : 0.0F);
+        put(f, 95, v72_detail::is_green_face(f) ? 1.0F : 0.0F);
+    }
+
+    for (int rel = 0; rel < kPlayers; ++rel) {
+        const int row = kTileTypes + rel;
+        const int p = (actor + rel) % kPlayers;
+        const float ts_norm = clampf(static_cast<float>(seat_tsumo_streak[p]) / 18.0F, 0.0F, 1.0F);
+        const float pc_norm =
+            clampf(static_cast<float>(seat_post_call_streak[p]) / 18.0F, 0.0F, 1.0F);
+        put(row, 61, ts_norm);
+        put(row, 62, pc_norm);
+        put(row, 63, clampf(static_cast<float>(seat_post_riichi_push[p]) / 6.0F, 0.0F, 1.0F));
+        put(row, 64, clampf(static_cast<float>(seat_red5_disc_cnt[p]) / 3.0F, 0.0F, 1.0F));
+
+        const int mc = static_cast<int>(state.players.meld_counts[p]);
+        int yakuhai_melds = 0;
+        bool tanyao_possible = true;
+        int suit_mask = 0;
+        const int p_sw = static_cast<int>(state.round.seat_wind[p]);
+        for (int m = 0; m < kMaxMelds; ++m) {
+            const int c0 = 65 + m * 6;
+            if (m >= mc || meld_is_empty(state.players.melds[p][m])) {
+                continue;
+            }
+            const u16 mw = state.players.melds[p][m];
+            const int tf = meld_target_type(mw);
+            const float kind_v = meld_is_chi(mw)
+                ? 0.25F
+                : (meld_is_pon(mw) ? 0.50F : (meld_is_closed_kan(mw) ? 0.75F : 1.0F));
+            const int suit = (tf < 27) ? (tf / 9) : 3;
+            const int rank = (tf < 27) ? (tf % 9) : (tf - 27);
+            const bool has_red = meld_target_is_red(mw);
+            const int src = meld_src(mw);
+            const bool out_m = meld_has_outside(mw);
+            put(row, c0 + 0, kind_v);
+            put(row, c0 + 1, static_cast<float>(suit) / 3.0F);
+            put(row, c0 + 2, static_cast<float>(rank) / 8.0F);
+            put(row, c0 + 3, has_red ? 1.0F : 0.0F);
+            put(row, c0 + 4, static_cast<float>(src) / 3.0F);
+            put(row, c0 + 5, out_m ? 1.0F : 0.0F);
+            if (out_m) {
+                tanyao_possible = false;
+            }
+            if (suit < 3) {
+                suit_mask |= (1 << suit);
+            }
+            if (tf >= 31 || (tf >= 27 && ((tf - 27) == round_wind || (tf - 27) == p_sw))) {
+                ++yakuhai_melds;
+            }
+        }
+        put(row, 89, clampf(static_cast<float>(yakuhai_melds) * 0.25F, 0.0F, 1.0F));
+        put(row, 90, (mc > 0 && tanyao_possible) ? 1.0F : 0.0F);
+        const int n_suits =
+            ((suit_mask & 1) != 0) + ((suit_mask & 2) != 0) + ((suit_mask & 4) != 0);
+        put(row, 91, (mc > 0 && n_suits == 1) ? 1.0F : 0.0F);
+        put(row,
+            92,
+            (mc > 0 && n_suits == 1 && yakuhai_melds == 0 && !tanyao_possible) ? 1.0F : 0.0F);
+        put(row, 93, clampf(static_cast<float>(mc) * 0.25F, 0.0F, 1.0F));
+        put(row, 94, state.players.riichi[p] ? 1.0F : 0.0F);
+        put(row, 95, state.players.is_hand_concealed[p] ? 1.0F : 0.0F);
+    }
+
+    float rv12[kRuleVector12Width];
+    float rv5[kRuleVectorExt5Width];
+    encode_rule_vector_12(rules, meta.rule_meta, rv12);
+    encode_rule_vector_ext5(rules, rv5);
+    for (int i = 0; i < kRuleVector12Width; ++i) {
+        put(38, 64 + i, rv12[i]);
+    }
+    for (int i = 0; i < kRuleVectorExt5Width; ++i) {
+        put(38, 76 + i, rv5[i]);
+    }
+    const int lid = clamp_int(meta.lambda_id, 0, kLambdaChoicesV72 - 1);
+    for (int i = 0; i < kLambdaChoicesV72; ++i) {
+        put(38, 81 + i, (i == lid) ? 1.0F : 0.0F);
+    }
+    put(38, 86, clampf(meta.lambda_val / 12.0F, 0.0F, 1.5F));
+    put(38, 87, meta.rule_meta.era_year_norm);
+    put(38, 88, meta.rule_meta.lobby_skill_tier);
+    const int wall_rem = clamp_int(
+        static_cast<int>(state.round.next_deck_ix) - static_cast<int>(state.round.last_deck_ix) + 1,
+        0,
+        70
+    );
+    put(38, 89, static_cast<float>(wall_rem) / 70.0F);
+    put(38, 90, clampf(static_cast<float>(state.round.kyotaku) / 8.0F, 0.0F, 1.0F));
+}
+
+inline void encode_priv_extra_v72(
+    const Tables& tables,
+    const State& state,
+    u16* out_extra_39x8,
+    u8* out_b1_cd1_4x37 = nullptr,
+    u64* out_b2_wait3 = nullptr,
+    u64* out_b2_danger3 = nullptr,
+    const RuleConfig* rules_opt = nullptr
+) noexcept {
+    using namespace token_wire_detail;
+    using namespace v71_detail;
+
+    std::memset(out_extra_39x8, 0, static_cast<std::size_t>(kTokenCountV72 * 8) * sizeof(u16));
+    auto put = [&](int row, int col8, float v) {
+        out_extra_39x8[row * 8 + col8] = float_to_bfloat16_bits(v);
+    };
+
+    const int actor = static_cast<int>(state.current_player);
+    int wall_bag[kTileTypes] = {};
+    int wall_red5 = 0;
+    for (int ix = static_cast<int>(state.round.last_deck_ix);
+         ix <= static_cast<int>(state.round.next_deck_ix) && ix < kPhysicalTiles;
+         ++ix) {
+        if (ix < 0) {
+            continue;
+        }
+        const int tile = static_cast<int>(state.round.deck[ix]);
+        if (tile >= 0 && tile < kTileTypesWithRed) {
+            ++wall_bag[to_tile_type(tile)];
+            if (is_red_tile(tile)) {
+                ++wall_red5;
+            }
+        }
+    }
+
+    int dora_mult[kTileTypes] = {};
+    int ura_mult[kTileTypes] = {};
+    i8 dora_i8[kTileTypes] = {};
+    const int n_dora =
+        clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
+    for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(state.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            const int df = v72_detail::dora_next_face(to_tile_type(di));
+            ++dora_mult[df];
+            ++dora_i8[df];
+        }
+        const int ui = static_cast<int>(state.round.ura_dora_indicators[d]);
+        if (ui >= 0 && ui < kTileTypesWithRed) {
+            ++ura_mult[v72_detail::dora_next_face(to_tile_type(ui))];
+        }
+    }
+
+    BeliefTargetsV71 bel{};
+    extract_belief_targets_v71(state, bel, &tables);
+
+    int hero_deal_in_cnt = 0;
+    for (int f = 0; f < kTileTypes; ++f) {
+        bool any_opp_wait = false;
+        for (int o = 0; o < 3; ++o) {
+            const int op = (actor + 1 + o) % kPlayers;
+            put(f, o, static_cast<float>(state.players.hand[op][f]) * 0.25F);
+            const bool w = ((bel.b2b_waits[o] >> static_cast<u32>(f)) & 1ULL) != 0ULL;
+            put(f, 4 + o, w ? 1.0F : 0.0F);
+            if (w) {
+                any_opp_wait = true;
+            }
+        }
+        put(f, 3, static_cast<float>(wall_bag[f]) * 0.25F);
+        put(f, 7, static_cast<float>(ura_mult[f]) * 0.25F);
+        if (any_opp_wait) {
+            hero_deal_in_cnt += static_cast<int>(state.players.hand[actor][f]);
+        }
+    }
+
+    int total_opp_tenpai = 0;
+    for (int o = 0; o < 3; ++o) {
+        const int op = (actor + 1 + o) % kPlayers;
+        const int row = 35 + o;
+        int cnt34[kTileTypes];
+        int red_cnt = 0;
+        int opp_dora = 0;
+        int ura_cnt = 0;
+        for (int f = 0; f < kTileTypes; ++f) {
+            cnt34[f] = static_cast<int>(state.players.hand[op][f]);
+            opp_dora += cnt34[f] * dora_mult[f];
+            ura_cnt += cnt34[f] * ura_mult[f];
+        }
+        for (int r = 34; r < kTileTypesWithRed; ++r) {
+            red_cnt += static_cast<int>(state.players.hand_with_red[op][r]);
+        }
+        int sn = 8, sp = 8, so = 8;
+        const int opp_sh = shanten_shapes_v71(
+            tables, cnt34, static_cast<int>(state.players.meld_counts[op]), &sn, &sp, &so
+        );
+        const bool tenpai = bel.b2a_tenpai[o] != 0U;
+        if (tenpai) {
+            ++total_opp_tenpai;
+        }
+        int opp_wait_live = 0;
+        for (int f = 0; f < kTileTypes; ++f) {
+            if (((bel.b2b_waits[o] >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
+                opp_wait_live += wall_bag[f];
+            }
+        }
+        put(row, 0, clampf(static_cast<float>(opp_sh) / 7.0F, 0.0F, 1.0F));
+        put(row, 1, clampf(static_cast<float>(opp_wait_live) / 32.0F, 0.0F, 1.0F));
+        put(row, 2, tenpai ? 1.0F : 0.0F);
+        put(row, 3, is_furiten(state.players, op) ? 1.0F : 0.0F);
+        put(row, 4, clampf(static_cast<float>(red_cnt) / 3.0F, 0.0F, 1.0F));
+        put(row, 5, clampf(static_cast<float>(opp_dora) / 8.0F, 0.0F, 1.0F));
+        put(row, 6, clampf(static_cast<float>(ura_cnt) / 8.0F, 0.0F, 1.0F));
+        put(row, 7, clampf(static_cast<float>(hero_deal_in_cnt) / 14.0F, 0.0F, 1.0F));
+    }
+
+    put(34, 0, clampf(static_cast<float>(hero_deal_in_cnt) / 14.0F, 0.0F, 1.0F));
+    put(34, 4, static_cast<float>(total_opp_tenpai) / 3.0F);
+    put(38, 0, clampf(static_cast<float>(wall_red5) / 3.0F, 0.0F, 1.0F));
+    put(38, 1, static_cast<float>(total_opp_tenpai) / 3.0F);
+    const int wall_rem = clamp_int(
+        static_cast<int>(state.round.next_deck_ix) - static_cast<int>(state.round.last_deck_ix) + 1,
+        0,
+        70
+    );
+    put(38, 2, static_cast<float>(wall_rem) / 70.0F);
+
+    if (out_b1_cd1_4x37 != nullptr) {
+        u8 unseen_bag[kTileTypes] = {};
+        u8 opp_red_mask[3] = {};
+        for (int o = 0; o < 3; ++o) {
+            const int op = (actor + 1 + o) & 3;
+            for (int r = 0; r < 3; ++r) {
+                if (state.players.hand_with_red[op][34 + r] > 0) {
+                    opp_red_mask[o] |= static_cast<u8>(1U << static_cast<u32>(r));
+                }
+            }
+        }
+        u8 hero_red_mask = 0U;
+        for (int r = 0; r < 3; ++r) {
+            if (state.players.hand_with_red[actor][34 + r] > 0) {
+                hero_red_mask |= static_cast<u8>(1U << static_cast<u32>(r));
+            }
+        }
+        u8 pub_cnt[kTileTypes] = {};
+        u8 pub_red_mask = 0U;
+        for (int i = 0; i < kMaxDoraIndicators; ++i) {
+            const int ind = static_cast<int>(state.round.dora_indicators[i]);
+            if (ind >= 0 && ind < kTileTypesWithRed) {
+                const int f = tile_face(ind);
+                ++pub_cnt[f];
+                if (is_red_tile_id(ind)) {
+                    pub_red_mask |= static_cast<u8>(1U << static_cast<u32>(f / 9));
+                }
+            }
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            const int dcnt = static_cast<int>(state.players.discard_counts[p]);
+            for (int s = 0; s < dcnt && s < kMaxRiverTiles; ++s) {
+                const u16 e = state.players.river[p][s];
+                if (e != kEmptyRiver && (e & kRiverGrayBit) == 0U) {
+                    const int t = static_cast<int>(e & kRiverTileMask);
+                    const int f = tile_face(t);
+                    ++pub_cnt[f];
+                    if (is_red_tile_id(t)) {
+                        pub_red_mask |= static_cast<u8>(1U << static_cast<u32>(f / 9));
+                    }
+                }
+            }
+            const int mc = static_cast<int>(state.players.meld_counts[p]);
+            for (int m = 0; m < mc && m < kMaxMelds; ++m) {
+                const u16 mw = state.players.melds[p][m];
+                if (meld_is_empty(mw)) {
+                    continue;
+                }
+                const int tf = meld_target_type(mw);
+                if (meld_is_chi(mw)) {
+                    const int lo = clamp_int(tf - chi_index(meld_action(mw)), 0, 31);
+                    ++pub_cnt[lo];
+                    ++pub_cnt[lo + 1];
+                    ++pub_cnt[lo + 2];
+                } else {
+                    pub_cnt[tf] = static_cast<u8>(pub_cnt[tf] + (meld_is_kan(mw) ? 4U : 3U));
+                }
+                if (meld_contains_red(mw) && tf < 27) {
+                    pub_red_mask |= static_cast<u8>(1U << static_cast<u32>(tf / 9));
+                }
+            }
+        }
+        const u8 unseen_red_mask = static_cast<u8>(
+            7U & ~(hero_red_mask | pub_red_mask | opp_red_mask[0] | opp_red_mask[1] | opp_red_mask[2])
+        );
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int sum_h = static_cast<int>(state.players.hand[0][f]) +
+                static_cast<int>(state.players.hand[1][f]) +
+                static_cast<int>(state.players.hand[2][f]) +
+                static_cast<int>(state.players.hand[3][f]);
+            const int rem = 4 - sum_h - static_cast<int>(pub_cnt[f]);
+            unseen_bag[f] = static_cast<u8>(rem > 0 ? rem : 0);
+        }
+        for (int f37 = 0; f37 < 37; ++f37) {
+            if (f37 < 34) {
+                const int is_five = (f37 == 4) ? 0 : ((f37 == 13) ? 1 : ((f37 == 22) ? 2 : -1));
+                for (int o = 0; o < 3; ++o) {
+                    const int op = (actor + 1 + o) & 3;
+                    int raw = static_cast<int>(state.players.hand[op][f37]);
+                    if (is_five >= 0 && ((opp_red_mask[o] >> static_cast<u32>(is_five)) & 1U)) {
+                        raw = raw > 0 ? (raw - 1) : 0;
+                    }
+                    out_b1_cd1_4x37[o * 37 + f37] = static_cast<u8>(raw);
+                }
+                int raw_w = static_cast<int>(unseen_bag[f37]);
+                if (is_five >= 0 && ((unseen_red_mask >> static_cast<u32>(is_five)) & 1U)) {
+                    raw_w = raw_w > 0 ? (raw_w - 1) : 0;
+                }
+                out_b1_cd1_4x37[3 * 37 + f37] = static_cast<u8>(raw_w);
+            } else {
+                const u32 rb = static_cast<u32>(f37 - 34);
+                for (int o = 0; o < 3; ++o) {
+                    out_b1_cd1_4x37[o * 37 + f37] = ((opp_red_mask[o] >> rb) & 1U) ? 1U : 0U;
+                }
+                out_b1_cd1_4x37[3 * 37 + f37] = ((unseen_red_mask >> rb) & 1U) ? 1U : 0U;
+            }
+        }
+    }
+
+    if (out_b2_wait3 != nullptr) {
+        for (int o = 0; o < 3; ++o) {
+            out_b2_wait3[o] = bel.b2b_waits[o];
+        }
+    }
+    if (out_b2_danger3 != nullptr) {
+        const int prev_wind = (static_cast<int>(state.round.round) / 4) % 4;
+        const bool is_haitei = (wall_rem == 0);
+        const bool use_red = (rules_opt == nullptr) || rules_opt->use_red_fives;
+        const bool sdy = (rules_opt != nullptr) && rules_opt->enable_single_double_yakuman;
+        for (int o = 0; o < 3; ++o) {
+            const int op = (actor + 1 + o) & 3;
+            const u64 cw = bel.b2b_waits[o];
+            if (cw == 0ULL || is_furiten(state.players, op)) {
+                out_b2_danger3[o] = 0ULL;
+                continue;
+            }
+            if (state.players.riichi[op] || is_haitei) {
+                out_b2_danger3[o] = cw;
+                continue;
+            }
+            u64 danger = 0ULL;
+            u64 rest = cw;
+            const int nm = static_cast<int>(state.players.meld_counts[op]);
+            const int sw = static_cast<int>(state.round.seat_wind[op]);
+            while (rest != 0ULL) {
+                const int t = __builtin_ctzll(rest);
+                rest &= rest - 1ULL;
+                if (t >= kTileTypes) {
+                    continue;
+                }
+                const YakuValue yv = yaku_evaluate(
+                    tables,
+                    state.players.hand_with_red[op],
+                    state.players.melds[op],
+                    nm,
+                    t,
+                    false,
+                    true,
+                    prev_wind,
+                    sw,
+                    dora_i8,
+                    use_red,
+                    nullptr,
+                    sdy
+                );
+                if (yv.has_yaku) {
+                    danger |= 1ULL << static_cast<u32>(t);
+                }
+            }
+            out_b2_danger3[o] = danger;
+        }
+    }
+}
+
+}  // namespace hydra3::tpu_host

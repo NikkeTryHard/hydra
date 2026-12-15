@@ -1,0 +1,377 @@
+"""Configuration, presets, static Mahjong graph topology, and TPU capability detection.
+
+Matches hydra3_cpp/include/hydra3/v72/v72_config.hpp, v72_model.hpp, and
+v8_attn_common.cuh bit-for-bit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+# Core architectural constants (v72_config.hpp:12-28, v72_model.hpp:19-22)
+SEQ_LEN: int = 39
+PUBLIC_WIRE_WIDTH: int = 96
+PRIV_WIRE_WIDTH: int = 104
+MAX_EVENTS: int = 72
+EVENT_DIM: int = 128
+EVENT_CONV_KERNEL: int = 5
+EVENT_EMB_ROWS: int = 66
+GRAPH_EDGE_TYPES: int = 16
+HEAD_DIM: int = 64
+BELIEF_RANK: int = 128
+PMA_SEEDS: int = 4
+HL_GAUSS_BINS: int = 21
+HL_GAUSS_MIN: float = -24000.0
+HL_GAUSS_MAX: float = 24000.0
+HL_GAUSS_SIGMA: float = 1800.0
+SCORE_UNIT_PTS: float = 100.0
+ACTION_KIND_COUNT: int = 13
+SCALAR_FLAG_COUNT: int = 14
+K_SUBS_PER_BLK: int = 4
+MAX_ATTNRES_SOURCES: int = 8
+RED5_FACES: tuple[int, int, int] = (4, 13, 22)
+
+# Exact 5-step Polar Express Remez coefficients (opt_muon_v72.cu:22-28)
+POLAR_EXPRESS_5: tuple[tuple[float, float, float], ...] = (
+    (8.013236, -22.925757, 16.599415),
+    (3.607024, -2.648598, 0.511924),
+    (2.653628, -1.939234, 0.435039),
+    (1.949647, -1.317431, 0.371711),
+    (1.877922, -1.255627, 0.377704),
+)
+
+UtilityMode = Literal["arena", "tenhou", "mean_rank"]
+KernelBackend = Literal["xla", "tier15", "tier2"]
+
+
+def payoff_vector(mode: UtilityMode = "arena", lambda_4th: float = 8.5) -> np.ndarray:
+    """Return exact 4-place payoff vector u4 (v72_config.hpp:29-56)."""
+    if mode == "arena":
+        # Exact affine normalization 1.2 * (s_h + 1/12) of equal-field PL score
+        return np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)
+    if mode == "tenhou":
+        return np.array([1.0, 0.5, 0.0, -float(lambda_4th) / 6.0], dtype=np.float32)
+    if mode == "mean_rank":
+        return np.array([1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0], dtype=np.float32)
+    raise ValueError(f"Unknown utility mode: {mode!r}")
+
+
+@dataclass(frozen=True)
+class V72ModelConfig:
+    """Exact Hydra3 v7.2 model configuration matching V72ModelConfig in C++."""
+
+    preset: str = "14m"
+    width: int = 384
+    depth: int = 6
+    heads: int = 6
+    ff_dim: int = 1024
+    is_priv_qcritic: bool = False
+    enable_event_gru: bool = True
+    enable_attn_res: bool = True
+    enable_graph_bias: bool = True
+    enable_dist_q_rank4: bool = True
+    rec_core_start: int = 0
+    rec_core_len: int = 0
+    rec_loops: int = 1
+    logit_softcap: float = 18.0
+    rms_eps: float = 1.0e-6
+
+    @property
+    def wire_width(self) -> int:
+        return PRIV_WIRE_WIDTH if self.is_priv_qcritic else PUBLIC_WIRE_WIDTH
+
+    @property
+    def head_dim(self) -> int:
+        assert self.width == self.heads * HEAD_DIM
+        return HEAD_DIM
+
+    @property
+    def eff_depth(self) -> int:
+        if self.rec_core_len > 0 and self.rec_loops > 1:
+            return self.depth + (self.rec_loops - 1) * self.rec_core_len
+        return self.depth
+
+    @property
+    def num_attnres_queries(self) -> int:
+        return 2 * self.eff_depth + 1
+
+    def phys_layer_for_exec(self, exec_l: int) -> int:
+        if self.rec_core_len <= 0 or self.rec_loops <= 1:
+            return exec_l
+        if exec_l < self.rec_core_start:
+            return exec_l
+        rec_end = self.rec_core_start + self.rec_loops * self.rec_core_len
+        if exec_l < rec_end:
+            return self.rec_core_start + ((exec_l - self.rec_core_start) % self.rec_core_len)
+        return self.rec_core_start + self.rec_core_len + (exec_l - rec_end)
+
+    def loop_pass_for_exec(self, exec_l: int) -> int:
+        if self.rec_core_len <= 0 or self.rec_loops <= 1:
+            return 0
+        rec_end = self.rec_core_start + self.rec_loops * self.rec_core_len
+        if self.rec_core_start <= exec_l < rec_end:
+            return (exec_l - self.rec_core_start) // self.rec_core_len
+        return 0
+
+    def is_loop_pass_entry(self, exec_l: int) -> bool:
+        lp = self.loop_pass_for_exec(exec_l)
+        return lp >= 1 and ((exec_l - self.rec_core_start) % self.rec_core_len) == 0
+
+    @classmethod
+    def from_preset(cls, name: str, *, is_priv_qcritic: bool = False) -> "V72ModelConfig":
+        presets: dict[str, dict] = {
+            "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
+            "mvp": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
+            "14m_rec": {
+                "width": 384, "depth": 6, "heads": 6, "ff_dim": 1024,
+                "rec_core_start": 2, "rec_core_len": 3, "rec_loops": 2,
+            },
+            "18m": {"width": 384, "depth": 8, "heads": 6, "ff_dim": 1024},
+            "21m": {"width": 512, "depth": 6, "heads": 8, "ff_dim": 1024},
+            "27m": {"width": 512, "depth": 8, "heads": 8, "ff_dim": 1024},
+            "54m": {"width": 640, "depth": 10, "heads": 10, "ff_dim": 1280},
+            "fast12m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024, "enable_attn_res": False},
+        }
+        if name not in presets:
+            raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(presets)}")
+        return cls(preset=name, is_priv_qcritic=is_priv_qcritic, **presets[name])
+
+
+@dataclass(frozen=True)
+class TpuKernelConfig:
+    """Hardware-capability descriptor for portable v6e/v5e/CPU kernel dispatch."""
+
+    platform: str
+    chip_name: str
+    generation: int
+    mxu_dim: int
+    vmem_bytes: int
+    has_sparsecore: bool
+    sc_num_cores: int
+    sc_num_subcores: int
+    sc_num_lanes: int
+    backend: KernelBackend = "xla"
+
+
+def detect_tpu_kernel_config(backend: KernelBackend = "xla") -> TpuKernelConfig:
+    """Inspect active JAX backend and TPU Mosaic capabilities safely."""
+    dev = jax.devices()[0]
+    platform = dev.platform
+    if platform != "tpu":
+        return TpuKernelConfig(
+            platform=platform,
+            chip_name=getattr(dev, "device_kind", platform),
+            generation=0,
+            mxu_dim=128,
+            vmem_bytes=0,
+            has_sparsecore=False,
+            sc_num_cores=0,
+            sc_num_subcores=0,
+            sc_num_lanes=0,
+            backend="xla",
+        )
+    try:
+        from jax.experimental.pallas import tpu as pltpu  # jax 0.11.2
+    except ImportError:
+        from jax.pallas import tpu as pltpu  # jax 0.12+
+    info = pltpu.get_tpu_info()
+    gen = int(getattr(info, "generation", 5))
+    mxu_dim = 256 if gen >= 6 else 128
+    vmem_bytes = int(getattr(info, "vmem_capacity_bytes", 128 * 1024 * 1024 if gen >= 6 else 32 * 1024 * 1024))
+    sc = getattr(info, "sparse_core", None)
+    has_sc = sc is not None
+    return TpuKernelConfig(
+        platform="tpu",
+        chip_name=str(getattr(info, "chip_version", dev.device_kind)),
+        generation=gen,
+        mxu_dim=mxu_dim,
+        vmem_bytes=vmem_bytes,
+        has_sparsecore=has_sc,
+        sc_num_cores=int(getattr(sc, "num_cores", 0)) if has_sc else 0,
+        sc_num_subcores=int(getattr(sc, "num_subcores", 0)) if has_sc else 0,
+        sc_num_lanes=int(getattr(sc, "num_lanes", 0)) if has_sc else 0,
+        backend=backend,
+    )
+
+
+@dataclass(frozen=True)
+class V72RlConfig:
+    """Exact Hydra3 v7.2 Pure Zero-RL hyperparameters (v72_rl.hpp:635-700)."""
+
+    gens: int = 1280
+    batch_per_cohort: int = 512
+    num_cohorts: int = 2
+    horizon: int = 64
+    tc_mult: int = 16
+    utility_mode: UtilityMode = "arena"
+    lambda_4th: float = 8.5
+
+    # Optimization (MuonV72 + Region-B Cautious-AdamW)
+    use_muon: bool = True
+    actor_lr: float = 1.0e-4
+    critic_lr: float = 1.0e-4
+    lr_min_ratio: float = 0.25
+    lr_warmup_gens: int = 40
+    critic_warmup_gens: int = 15
+    critic_warmup_lr: float = 0.0
+    muon_lr_ratio: float = 3.0
+    muon_wd: float = 0.01
+    muon_beta1: float = 0.95
+    muon_ns_iters: int = 5
+    muon_rms_scale: float = 0.2
+    muon_bf16_ns: bool = True
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    adam_eps: float = 1.0e-8
+    actor_anchor_wd: float = 0.0  # Pure Zero-RL (--from-scratch)
+    critic_wd: float = 0.03
+    max_grad_norm: float = 0.5
+
+    # PPO / Coupled-Clipping DR / VRPO
+    ppo_epochs: int = 2
+    num_minibatches: int = 2
+    rollout_accum_gens: int = 1
+    clip_lo: float = 0.20
+    clip_hi: float = 0.28
+    dual_clip: float = 2.0
+    adv_clip: float = 5.0
+    dr_control_variate: bool = True
+    alpha_q_start: float = 0.0
+    alpha_q_end: float = 1.0
+    alpha_q_warmup_gens: int = 20
+    kl_ema_beta: float = 0.04
+    kl_bc_beta: float = 0.0  # Pure Zero-RL
+    kl_old_beta: float = 0.0
+    kl_unif_beta: float = 0.0
+    ent_scale_start: float = 1.0
+    ent_scale_end: float = 1.0
+    ent_cat_weights: tuple[float, float, float, float] = (4.0e-4, 4.0e-4, 6.0e-4, 2.0e-4)
+
+    # GAE / Q-Boosting
+    gamma: float = 1.0
+    gae_lambda: float = 0.95
+    use_q_boost: bool = True
+    score_shaping_weight: float = 0.0
+
+    # Auxiliary & PrivQCritic loss weights
+    b1_weight: float = 0.10
+    b2_weight: float = 0.05
+    rank4_weight: float = 0.25
+    hlgauss_weight: float = 0.15
+    q_rk4_weight: float = 0.25
+    q_mse_weight: float = 1.50
+    fork_pair_weight: float = 0.25
+    regret_head: bool = False
+    regret_weight: float = 1.0
+    regret_huber_delta: float = 1.0
+    regret_gauge_weight: float = 0.05
+
+    # EMA
+    ema_beta: float = 0.995
+    privq_ema_beta: float = 0.95
+    ref_reset_every: int = 0
+
+    # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
+    critic_replay_gens: int = 0      # 0 = off; 4..8 = on-HBM shuffled critic replay ring
+    critic_replay_passes: int = 0    # 0 = off; 3 = replay passes per gen
+    frozen_league_frac: float = 0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
+    fork_max_count: int = 0          # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
+    fork_horizon: int = 16           # Continuation steps per fork branch
+    fork_waves: int = 8              # Number of rollout waves across horizon to sample fork roots
+    tv_critic_slots: int = 0         # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
+    tv_critic_cap: int = 16384       # Verified terminal ring capacity in host RAM
+    tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before MuonV72 (Commit-D.1)
+    tv_critic_passes: int = 1        # Co-accumulated microbatches per critic minibatch
+
+
+def build_edge_type_39x39() -> np.ndarray:
+    """Exact replica of hydra3::kernels::v8::detail::graph_edge_type_39x39.
+
+    Verified symmetric edge counts (sum = 1521):
+    [39, 48, 42, 36, 90, 54, 96, 12, 12, 6, 108, 68, 204, 68, 12, 626].
+    """
+    edge = np.empty((SEQ_LEN, SEQ_LEN), dtype=np.int32)
+    for i in range(SEQ_LEN):
+        for j in range(SEQ_LEN):
+            if i == j:
+                e = 0
+            else:
+                i_tile = i < 34
+                j_tile = j < 34
+                if i_tile != j_tile:
+                    other = j if i_tile else i
+                    if other == 34:
+                        e = 11
+                    elif other <= 37:
+                        e = 12
+                    else:
+                        e = 13
+                elif not i_tile:
+                    e = 14 if (i <= 37 and j <= 37) else 15
+                else:
+                    i_suited = i < 27
+                    j_suited = j < 27
+                    if i_suited and j_suited:
+                        si, sj = i // 9, j // 9
+                        ri, rj = i - si * 9, j - sj * 9
+                        dr = abs(ri - rj)
+                        if si == sj:
+                            e = 1 if dr == 1 else (2 if dr == 2 else (3 if dr == 3 else 4))
+                        else:
+                            if dr == 0:
+                                e = 5
+                            elif dr == 1:
+                                e = 6
+                            elif (ri in (0, 8)) and (rj in (0, 8)):
+                                e = 7
+                            else:
+                                e = 15
+                    elif (not i_suited) and (not j_suited):
+                        i_wind = i <= 30
+                        j_wind = j <= 30
+                        if i_wind and j_wind:
+                            e = 8
+                        elif (not i_wind) and (not j_wind):
+                            e = 9
+                        else:
+                            e = 10
+                    else:
+                        suited = i if i_suited else j
+                        rank = suited % 9
+                        e = 10 if (rank in (0, 8)) else 15
+            edge[i, j] = e
+    return edge
+
+
+def attnres_source_slots(sub: int, eff_d: int) -> list[int]:
+    """Exact replica of attnres_source_slots(sub, eff_d) (v72_gemm_detail.cuh:469-492)."""
+    slots = [0]
+    if sub == 2 * eff_d:
+        for s in range(K_SUBS_PER_BLK, 2 * eff_d, K_SUBS_PER_BLK):
+            if len(slots) < MAX_ATTNRES_SOURCES:
+                slots.append(s)
+        if len(slots) < MAX_ATTNRES_SOURCES and (2 * eff_d) > 0:
+            slots.append(2 * eff_d)
+        return slots
+    blk = sub // K_SUBS_PER_BLK
+    for k in range(1, blk + 1):
+        if len(slots) < MAX_ATTNRES_SOURCES:
+            slots.append(k * K_SUBS_PER_BLK)
+    if (sub % K_SUBS_PER_BLK) != 0 and len(slots) < MAX_ATTNRES_SOURCES:
+        slots.append(sub)
+    return slots
+
+
+def hlgauss_bin_edges() -> jax.Array:
+    """Return exact 22 bin edges for 21-bin HL-Gauss on [-24000, +24000]."""
+    bw = (HL_GAUSS_MAX - HL_GAUSS_MIN) / float(HL_GAUSS_BINS)
+    edges = np.array(
+        [HL_GAUSS_MIN + k * bw for k in range(HL_GAUSS_BINS)] + [HL_GAUSS_MAX],
+        dtype=np.float32,
+    )
+    return jnp.asarray(edges, dtype=jnp.float32)
