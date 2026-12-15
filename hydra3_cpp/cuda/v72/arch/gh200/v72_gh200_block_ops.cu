@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1780,6 +1781,64 @@ __global__ void __launch_bounds__(
     }
 }
 
+void ensure_ar_bwd_smem_carveout_gh200(cudaStream_t s) noexcept {
+    static std::atomic<std::uint64_t> done_mask{0ULL};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
+        cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+        constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
+        // 100% carveout on Hopper (228 KiB SMEM) unlocks 5 CTAs/SM for ns=4 (39.5 KiB/CTA)
+        // instead of stalling at 2 CTAs/SM under default carveout!
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<1, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<1, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<2, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<2, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<3, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<3, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<4, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<4, true>,
+            kAttr,
+            100
+        );
+        done_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
+}
+
 }  // namespace
 
 bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
@@ -1996,10 +2055,11 @@ bool try_launch_v72_block_attnres_rmsnorm_bwd_gh200(
             return false;
         }
     }
+    ensure_ar_bwd_smem_carveout_gh200(stream);
     const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
     const unsigned int need =
         static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
-    const unsigned int max_b = sm * 4U;
+    const unsigned int max_b = sm * 5U;
     const unsigned int blocks = (need < max_b) ? need : max_b;
     const bool has_le = (v.loop_emb_opt != nullptr || v.d_loop_emb_f32_io != nullptr);
     switch (cfg.num_sources) {
@@ -2080,6 +2140,64 @@ bool try_launch_v72_f32_to_bf16_gh200(
     const unsigned int blocks = (need < max_b) ? need : max_b;
     v72_f32_to_bf16_gh200_kernel<<<blocks, 256U, 0U, stream>>>(src_f32, dst_bf16, numel);
     return true;
+}
+
+void ensure_ar_bwd_smem_carveout_gh200(cudaStream_t s) noexcept {
+    static std::atomic<std::uint64_t> done_mask{0ULL};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
+        cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+        constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
+        // 100% carveout on Hopper (228 KiB SMEM) unlocks 5 CTAs/SM for ns=4 (39.5 KiB/CTA)
+        // instead of stalling at 2 CTAs/SM under default carveout!
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<1, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<1, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<2, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<2, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<3, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<3, true>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<4, false>,
+            kAttr,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<4, true>,
+            kAttr,
+            100
+        );
+        done_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace hydra3::v72::gh200

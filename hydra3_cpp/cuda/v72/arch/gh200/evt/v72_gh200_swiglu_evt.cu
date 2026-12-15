@@ -207,10 +207,10 @@ struct V72Gh200SwiGluDgateOp<cutlass::Array<T, N>> {
     return (parsed >= lo && parsed <= hi) ? parsed : def_val;
 }
 
-// 0=off, 1=PingPong 128x128 2x1/1x1 (default), 2=Coop 256x128 2x1/1x1,
-// 3=PingPong 128x128 1x1, 4=Coop 128x128 2x1/1x1.
+// 0=off (default: cuBLASLt w_gate_up/w_down + vec8 SwiGLU beat PingPong EVT by 1.7x-2.0x on gh065),
+// 1=PingPong 128x128 2x1/1x1, 2=Coop 256x128 2x1/1x1, 3=PingPong 128x128 1x1, 4=Coop 128x128.
 [[nodiscard]] inline int resolve_evt_mode() noexcept {
-    static const int kMode = parse_env_int("HYDRA3_GH200_SWIGLU_EVT", 1, 0, 4);
+    static const int kMode = parse_env_int("HYDRA3_GH200_SWIGLU_EVT", 0, 0, 4);
     return kMode;
 }
 

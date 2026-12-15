@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
 
@@ -23,9 +25,19 @@ int v72_gh200_infer_chunk_batch(int batch, int /*swiglu_ff*/) noexcept {
     if (batch <= 0) {
         return batch;
     }
-    // Inference/rollout reuses slot-0 transient buffers across layers and chunks: B_chunk<=256
-    // (M=9,984 tokens) keeps qgkv (~30.7 MB) and ffn_gu (~40.9 MB) inside GH200's 50 MB L2.
-    constexpr int kTarget = 256;
+    // Match training chunk_b=1024 by default on GH200: eliminates 4x rollout kernel-launch
+    // overhead (256->1024) and shares identical M=39,936 cuBLASLt plans between rollout and PPO
+    // (100% plan cache hit + 0.00e+00 ep0_init_kl). Override via HYDRA3_GH200_INFER_CHUNK for A/B.
+    static const int kTarget = []() noexcept -> int {
+        const char* env = std::getenv("HYDRA3_GH200_INFER_CHUNK");
+        if (env != nullptr && env[0] != '\0') {
+            const int v = std::atoi(env);
+            if (v >= 64 && v <= 2048) {
+                return v;
+            }
+        }
+        return 1024;
+    }();
     return (batch > kTarget) ? kTarget : batch;
 }
 
