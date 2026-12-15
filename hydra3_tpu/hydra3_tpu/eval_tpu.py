@@ -45,6 +45,26 @@ _EVAL_JIT_CACHE: dict[tuple[Any, ...], Any] = {}
 _PACK_WEIGHTS_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
+def compact_partition_sizes(batch_size: int, p_min: float = 0.25) -> tuple[int, int]:
+    """Compute 12-aligned `(B_maj, B_min)` host-partition capacities (`< 3e-7` overflow at `B >= 512`).
+
+    For `B=512, p_min=0.25` returns `(432, 180)`; for `B=1024` returns `(840, 336)`;
+    for `B=64` returns `(60, 36)`; for `B < 64` returns `(B, B)`.
+    """
+    B = int(batch_size)
+    if B < 64:
+        return B, B
+    p = min(max(float(p_min), 0.01), 0.99)
+    std = math.sqrt(B * p * (1.0 - p))
+    k_maj = 4.85 if B >= 128 else 3.4
+    k_min = 5.2 if B >= 128 else 3.4
+    raw_maj = int(math.ceil(B * (1.0 - p) + k_maj * std))
+    raw_min = int(math.ceil(B * p + k_min * std))
+    b_maj = min(B, ((raw_maj + 11) // 12) * 12)
+    b_min = min(B, ((raw_min + 11) // 12) * 12)
+    return b_maj, b_min
+
+
 def _rkops_cache_key(rkops: dict[str, Any]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted((str(k), id(v)) for k, v in rkops.items()))
 
@@ -58,26 +78,157 @@ def _get_pack_weights_fn(actor_cfg: V72ModelConfig, mega: Any, platform: str) ->
     return fn
 
 
-def _get_dual_greedy_step_fn(
+def _get_dual_greedy_step_part_fn(
     actor_cfg: V72ModelConfig,
     batch_size: int,
+    b_maj: int,
+    b_min: int,
     rkops: dict[str, Any],
     platform: str,
 ) -> Any:
-    """Module-level cached JIT for bidirectional greedy eval (eliminates ~45s recompile/eval!)."""
+    """Wave-8 host-partitioned dual greedy step (ZERO lax.cond, ZERO argsort, ZERO TPU gather_fusion)."""
     B = int(batch_size)
-    key = (actor_cfg, B, _rkops_cache_key(rkops), platform)
+    BM = int(b_maj)
+    BN = int(b_min)
+    key = ("part", actor_cfg, B, BM, BN, _rkops_cache_key(rkops), platform)
     fn = _EVAL_JIT_CACHE.get(key)
     if fn is not None:
         return fn
 
-    use_compact = B >= 64
-    B_maj = min(B, ((int(math.ceil(B * 0.85)) + 11) // 12) * 12) if use_compact else B
-    B_min = min(B, ((int(math.ceil(B * 0.375)) + 11) // 12) * 12) if use_compact else B
     rkops_frozen = dict(rkops)
 
     @jax.jit
-    def _dual_greedy_step(
+    def _dual_greedy_step_part(
+        major_p: ParamsDict,
+        minor_p: ParamsDict,
+        maj_tok_pad128_u16: jax.Array,
+        maj_ev: jax.Array,
+        maj_el: jax.Array,
+        maj_desc_bk: jax.Array,
+        maj_lcs: jax.Array,
+        min_tok_pad128_u16: jax.Array,
+        min_ev: jax.Array,
+        min_el: jax.Array,
+        min_desc_bk: jax.Array,
+        min_lcs: jax.Array,
+        inv_slot: jax.Array,
+        use_minor_u8: jax.Array,
+    ) -> jax.Array:
+        ma_logits = forward_model(
+            major_p,
+            actor_cfg,
+            maj_tok_pad128_u16,
+            events_u32=maj_ev,
+            event_lens=maj_el,
+            desc_bk=maj_desc_bk,
+            legal_counts=maj_lcs,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        ).action_logits
+        mi_logits = forward_model(
+            minor_p,
+            actor_cfg,
+            min_tok_pad128_u16,
+            events_u32=min_ev,
+            event_lens=min_el,
+            desc_bk=min_desc_bk,
+            legal_counts=min_lcs,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        ).action_logits
+        assert ma_logits is not None and mi_logits is not None
+
+        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+        ch_maj = jnp.argmax(
+            jnp.where(slot_k < maj_lcs.astype(jnp.int32)[:, None], ma_logits, -1.0e30),
+            axis=-1,
+        ).astype(jnp.int32)
+        ch_min = jnp.argmax(
+            jnp.where(slot_k < min_lcs.astype(jnp.int32)[:, None], mi_logits, -1.0e30),
+            axis=-1,
+        ).astype(jnp.int32)
+        both_ch = jnp.concatenate([ch_maj, ch_min], axis=0)
+        comb_slot = jnp.where(
+            use_minor_u8 != 0,
+            inv_slot.astype(jnp.int32) + jnp.int32(BM),
+            inv_slot.astype(jnp.int32),
+        )
+        return both_ch[comb_slot]
+
+    _EVAL_JIT_CACHE[key] = _dual_greedy_step_part
+    return _dual_greedy_step_part
+
+
+def _get_dual_greedy_step_full_fn(
+    actor_cfg: V72ModelConfig,
+    batch_size: int,
+    rkops: dict[str, Any],
+    platform: str,
+    *,
+    use_desc_bk: bool,
+) -> Any:
+    """Lazy full-batch dual greedy fallback (rare `<3e-7` host-partition overflow or small `B < 64`)."""
+    B = int(batch_size)
+    mode = "full_bk" if use_desc_bk else "full_legacy"
+    key = (mode, actor_cfg, B, _rkops_cache_key(rkops), platform)
+    fn = _EVAL_JIT_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    rkops_frozen = dict(rkops)
+
+    if use_desc_bk:
+        @jax.jit
+        def _dual_greedy_step_full_bk(
+            major_p: ParamsDict,
+            minor_p: ParamsDict,
+            tok_pad128_u16: jax.Array,
+            ev: jax.Array,
+            el: jax.Array,
+            desc_bk: jax.Array,
+            lcs: jax.Array,
+            use_minor: jax.Array,
+        ) -> jax.Array:
+            ma_o = forward_model(
+                major_p,
+                actor_cfg,
+                tok_pad128_u16,
+                events_u32=ev,
+                event_lens=el,
+                desc_bk=desc_bk,
+                legal_counts=lcs,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops=rkops_frozen,
+            )
+            mi_o = forward_model(
+                minor_p,
+                actor_cfg,
+                tok_pad128_u16,
+                events_u32=ev,
+                event_lens=el,
+                desc_bk=desc_bk,
+                legal_counts=lcs,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops=rkops_frozen,
+            )
+            logits = jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
+            slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
+            return jnp.argmax(jnp.where(valid_bk, logits, -1.0e30), axis=-1).astype(jnp.int32)
+
+        _EVAL_JIT_CACHE[key] = _dual_greedy_step_full_bk
+        return _dual_greedy_step_full_bk
+
+    @jax.jit
+    def _dual_greedy_step_full_legacy(
         major_p: ParamsDict,
         minor_p: ParamsDict,
         tok_u16: jax.Array,
@@ -87,56 +238,45 @@ def _get_dual_greedy_step_fn(
         gid: jax.Array,
         offs: jax.Array,
         lcs: jax.Array,
-        use_minor: jax.Array,  # [B] bool (~25% True in both 1v3 and 3v1!)
+        use_minor: jax.Array,
     ) -> jax.Array:
-        tok = jax.lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-
-        def _full_eval(_):
-            ma_o = forward_model(
-                major_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
-                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
-            )
-            mi_o = forward_model(
-                minor_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
-                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
-            )
-            return jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
-
-        if use_compact:
-            n_min = jnp.sum(use_minor.astype(jnp.int32))
-            n_maj = B - n_min
-            fits = (n_maj <= B_maj) & (n_min <= B_min)
-
-            def _compact_eval(_):
-                idx_maj = jnp.argsort(use_minor.astype(jnp.int32))[:B_maj]
-                idx_min = jnp.argsort((~use_minor).astype(jnp.int32))[:B_min]
-                ma_sub = forward_model(
-                    major_p, actor_cfg, tok[idx_maj], events_u32=ev[idx_maj], event_lens=el[idx_maj],
-                    desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_maj], legal_counts=lcs[idx_maj],
-                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
-                ).action_logits
-                mi_sub = forward_model(
-                    minor_p, actor_cfg, tok[idx_min], events_u32=ev[idx_min], event_lens=el[idx_min],
-                    desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_min], legal_counts=lcs[idx_min],
-                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops_frozen,
-                ).action_logits
-                l_maj = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_maj].set(ma_sub)
-                l_min = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_min].set(mi_sub)
-                return jnp.where(use_minor[:, None], l_min, l_maj)
-
-            logits = lax.cond(fits, _compact_eval, _full_eval, None)
-        else:
-            logits = _full_eval(None)
-
+        ma_o = forward_model(
+            major_p,
+            actor_cfg,
+            tok_u16,
+            events_u32=ev,
+            event_lens=el,
+            desc_i8=desc,
+            cand_game_id=gid,
+            cand_offsets=offs,
+            legal_counts=lcs,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        )
+        mi_o = forward_model(
+            minor_p,
+            actor_cfg,
+            tok_u16,
+            events_u32=ev,
+            event_lens=el,
+            desc_i8=desc,
+            cand_game_id=gid,
+            cand_offsets=offs,
+            legal_counts=lcs,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        )
+        logits = jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
         slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
         valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
-        masked = jnp.where(valid_bk, logits, -1.0e30)
-        return jnp.argmax(masked, axis=-1).astype(jnp.int32)
+        return jnp.argmax(jnp.where(valid_bk, logits, -1.0e30), axis=-1).astype(jnp.int32)
 
-    _EVAL_JIT_CACHE[key] = _dual_greedy_step
-    return _dual_greedy_step
+    _EVAL_JIT_CACHE[key] = _dual_greedy_step_full_legacy
+    return _dual_greedy_step_full_legacy
 
 
 def evaluate_h2h_tpu(
@@ -154,8 +294,9 @@ def evaluate_h2h_tpu(
 ) -> dict[str, Any]:
     """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total).
 
-    Uses a module-level JIT cache (0 recompiles across directions and mid-evals) and
-    2-cohort CPU-TPU ping-pong overlap whenever a second dedicated cohort is available.
+    Uses Wave-8 host AVX-512 maj/min partitioning (`pack_partitioned_step`), 128-aligned
+    `tok_pub_pad128_u16`, dense `desc_bk`, zero-`lax.cond` cached JITs, and 2-cohort CPU-TPU
+    ping-pong overlap whenever a second dedicated cohort is available.
     """
     t0 = time.perf_counter()
     dev = device or jax.devices()[0]
@@ -188,7 +329,13 @@ def evaluate_h2h_tpu(
         hero_ro = hero_p
         opp_ro = opp_p
 
-    _dual_greedy_step = _get_dual_greedy_step_fn(actor_cfg, B, rkops, dev.platform)
+    has_host_part = hasattr(pool, "pack_partitioned_step") and (B >= 64)
+    B_maj, B_min = compact_partition_sizes(B, 0.25) if has_host_part else (B, B)
+    _dual_greedy_part = (
+        _get_dual_greedy_step_part_fn(actor_cfg, B, B_maj, B_min, rkops, dev.platform)
+        if has_host_part
+        else None
+    )
 
     seat_rot = np.arange(B, dtype=np.int32) & 3  # game 4*q+k has hero (1v3) or opp (3v1) at seat k
     jobs: list[tuple[int, int]] = [(direction, w) for direction in (0, 1) for w in range(n_waves)]
@@ -203,9 +350,17 @@ def evaluate_h2h_tpu(
     hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
     total_kyokus = 0
 
+    def _put_tuple(raw_in: tuple[Any, ...]) -> tuple[jax.Array, ...]:
+        if is_cpu:
+            return jax.device_put(
+                tuple(np.array(x, copy=True) if isinstance(x, np.ndarray) else x for x in raw_in),
+                dev,
+            )
+        return jax.device_put(raw_in, dev)
+
     def _prep_step_inputs(
         c: int, direction: int
-    ) -> tuple[ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray]:
+    ) -> tuple[str, ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray]:
         v = pool.views(c)
         actor_seat = v["actor_seat"]
         if direction == 0:
@@ -214,6 +369,37 @@ def evaluate_h2h_tpu(
         else:
             is_hero = (actor_seat != seat_rot)
             major_p, minor_p, use_minor = hero_ro, opp_ro, ~is_hero
+
+        if has_host_part:
+            part = pool.pack_partitioned_step(c, use_minor, B_maj, B_min)
+            if part["fits"]:
+                raw_in = (
+                    part["maj_tok_pad128_u16"],
+                    part["maj_events_u32"],
+                    part["maj_event_lens"],
+                    part["maj_desc_bk"],
+                    part["maj_legal_counts"],
+                    part["min_tok_pad128_u16"],
+                    part["min_events_u32"],
+                    part["min_event_lens"],
+                    part["min_desc_bk"],
+                    part["min_legal_counts"],
+                    part["inv_slot"],
+                    part["use_minor_u8"],
+                )
+                return "part", major_p, minor_p, _put_tuple(raw_in), is_hero
+
+        if ("desc_bk" in v) and ("tok_pub_pad128_u16" in v):
+            raw_in = (
+                v["tok_pub_pad128_u16"],
+                v["events_u32"],
+                np.asarray(v["event_lens"], dtype=np.int32),
+                v["desc_bk"],
+                np.asarray(v["legal_counts"], dtype=np.int32),
+                use_minor,
+            )
+            return "full_bk", major_p, minor_p, _put_tuple(raw_in), is_hero
+
         raw_in = (
             v["tok_pub_u16"],
             v["events_u32"],
@@ -224,15 +410,16 @@ def evaluate_h2h_tpu(
             np.asarray(v["legal_counts"], dtype=np.int32),
             use_minor,
         )
-        d_in = jax.device_put(raw_in, dev, may_alias=False) if is_cpu else jax.device_put(raw_in, dev)
-        return major_p, minor_p, d_in, is_hero
+        return "full_legacy", major_p, minor_p, _put_tuple(raw_in), is_hero
 
     job_iter = iter(jobs)
     slot_job: list[tuple[int, int] | None] = [None] * n_slots
     slot_ranks: list[np.ndarray] = [np.full((B, 4), -1, dtype=np.int32) for _ in range(n_slots)]
     slot_done: list[np.ndarray] = [np.zeros((B,), dtype=np.bool_) for _ in range(n_slots)]
     slot_steps: list[int] = [0] * n_slots
-    slot_ready_in: list[tuple[ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray] | None] = [None] * n_slots
+    slot_ready_in: list[tuple[str, ParamsDict, ParamsDict, tuple[jax.Array, ...], np.ndarray] | None] = [
+        None
+    ] * n_slots
     slot_pending: list[tuple[jax.Array, np.ndarray] | None] = [None] * n_slots
     completed_ranks: dict[tuple[int, int], np.ndarray] = {}
 
@@ -257,8 +444,20 @@ def evaluate_h2h_tpu(
     def _launch_slot(s: int) -> None:
         inp = slot_ready_in[s]
         if inp is not None:
-            major_p, minor_p, d_in, is_hero = inp
-            ch_d = _dual_greedy_step(major_p, minor_p, *d_in)
+            mode, major_p, minor_p, d_in, is_hero = inp
+            if mode == "part":
+                assert _dual_greedy_part is not None
+                ch_d = _dual_greedy_part(major_p, minor_p, *d_in)
+            elif mode == "full_bk":
+                fn_full = _get_dual_greedy_step_full_fn(
+                    actor_cfg, B, rkops, dev.platform, use_desc_bk=True
+                )
+                ch_d = fn_full(major_p, minor_p, *d_in)
+            else:
+                fn_leg = _get_dual_greedy_step_full_fn(
+                    actor_cfg, B, rkops, dev.platform, use_desc_bk=False
+                )
+                ch_d = fn_leg(major_p, minor_p, *d_in)
             slot_pending[s] = (ch_d, is_hero)
             slot_ready_in[s] = None
 

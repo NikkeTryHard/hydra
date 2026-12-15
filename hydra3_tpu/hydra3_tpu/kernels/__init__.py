@@ -6,6 +6,7 @@ Compatible with jax 0.11.2 (`jax.experimental.pallas`) and jax 0.12+ (`jax.palla
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Any
 
 try:
@@ -18,6 +19,12 @@ except ImportError:
     from jax.pallas import tpu_sc as plsc
 
 _CP_PARAMS = frozenset(inspect.signature(pltpu.CompilerParams).parameters.keys())
+_DEFAULT_LP_SCHEDULER = os.environ.get("HYDRA3_TPU_LP_SCHEDULER", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 
 def make_tpu_compiler_params(
@@ -26,10 +33,17 @@ def make_tpu_compiler_params(
     vmem_limit_mib: int = 64,
     fuse_transposed_lhs: bool = False,
     disable_bounds_checks: bool = True,
-    lp_scheduler: bool = True,
+    lp_scheduler: bool | None = None,
+    evenly_distribute: bool = True,
     interpret: bool = False,
 ) -> Any:
-    """Build version-safe `pltpu.CompilerParams` unlocking v6e Mosaic SOL flags."""
+    """Build version-safe `pltpu.CompilerParams` unlocking v6e Mosaic SOL flags.
+
+    Live TPU v6e-1 silicon A/B (`v7/v7.2/forensics/tpu_fast_compile_phase0/results.json`)
+    proved `(lp=False, ev=True)` strictly Pareto-dominates `(lp=True, ev=True)`:
+      - `rollout_mega_6l(B=512)`: compile 39.6s -> 27.4s (-31%), runtime 1.828 -> 1.802 ms
+      - `backbone_vert_train(B=2048)`: compile 33.8s -> 24.7s (-27%), runtime 26.68 -> 25.58 ms (-124 ms/gen)
+    """
     kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
     if not interpret:
         if "vmem_limit_bytes" in _CP_PARAMS and vmem_limit_mib > 0:
@@ -38,11 +52,14 @@ def make_tpu_compiler_params(
             kw["disable_bounds_checks"] = True
         if "fuse_transposed_lhs_in_matmul" in _CP_PARAMS and fuse_transposed_lhs:
             kw["fuse_transposed_lhs_in_matmul"] = True
-        if "flags" in _CP_PARAMS and lp_scheduler:
-            kw["flags"] = {
-                "XLA_TPU_FORCE_LP_LLO_SCHEDULER": True,
-                "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
-            }
+        use_lp = _DEFAULT_LP_SCHEDULER if lp_scheduler is None else bool(lp_scheduler)
+        if "flags" in _CP_PARAMS and (use_lp or evenly_distribute):
+            flags: dict[str, Any] = {}
+            if use_lp:
+                flags["XLA_TPU_FORCE_LP_LLO_SCHEDULER"] = True
+            if evenly_distribute:
+                flags["XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES"] = True
+            kw["flags"] = flags
     return pltpu.CompilerParams(**kw)
 
 

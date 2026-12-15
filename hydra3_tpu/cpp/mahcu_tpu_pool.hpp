@@ -99,10 +99,12 @@ struct CohortBuffers {
 
     // 4 KiB-aligned slabs for zero-copy nanobind ndarray views & fast PCIe DMA
     AlignedSlab<u16> tok_pub;         // [B, 39, 96] BF16 raw uint16 bits
+    AlignedSlab<u16> tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (cols 96..127 = 0, zero PJRT transpose!)
     AlignedSlab<u16> priv_extra;      // [B, 39, 8]  BF16 raw uint16 bits
     AlignedSlab<u32> events_u32;      // [B, 72]
     AlignedSlab<i32> event_lens;      // [B]
     AlignedSlab<i8> desc_compact;     // [max_tc, 16]
+    AlignedSlab<i8> desc_bk;          // [B, 32, 16] dense per-game descriptors (zero TPU gather_fusion.9!)
     AlignedSlab<i32> cand_game_id;    // [max_tc] (padded slots = B sentinel)
     AlignedSlab<u8> cand_action_id;   // [max_tc] (0..124 external action id)
     AlignedSlab<i32> cand_offsets;    // [B]
@@ -135,14 +137,78 @@ struct CohortBuffers {
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
     std::vector<i8> scratch_desc;     // [B * 125 * 16]
 
+    // Wave-8 lazily allocated host maj/min partition slabs (eliminates TPU gather_fusion.{38..42}!)
+    struct PartitionBuffers {
+        int b_maj = 0;
+        int b_min = 0;
+        int n_maj = 0;
+        int n_min = 0;
+        bool fits = true;
+
+        AlignedSlab<u16> maj_tok_u16;         // [b_maj, 39, 96]
+        AlignedSlab<u16> maj_tok_pad128_u16;  // [b_maj, 39, 128]
+        AlignedSlab<u32> maj_events_u32;      // [b_maj, 72]
+        AlignedSlab<i32> maj_event_lens;      // [b_maj]
+        AlignedSlab<i8> maj_desc_bk;          // [b_maj, 32, 16]
+        AlignedSlab<i32> maj_legal_counts;    // [b_maj]
+        AlignedSlab<i32> maj_cand_offsets;    // [b_maj]
+        AlignedSlab<i32> maj_idx;             // [b_maj] (game id in 0..B-1, or B sentinel)
+
+        AlignedSlab<u16> min_tok_u16;         // [b_min, 39, 96]
+        AlignedSlab<u16> min_tok_pad128_u16;  // [b_min, 39, 128]
+        AlignedSlab<u32> min_events_u32;      // [b_min, 72]
+        AlignedSlab<i32> min_event_lens;      // [b_min]
+        AlignedSlab<i8> min_desc_bk;          // [b_min, 32, 16]
+        AlignedSlab<i32> min_legal_counts;    // [b_min]
+        AlignedSlab<i32> min_cand_offsets;    // [b_min]
+        AlignedSlab<i32> min_idx;             // [b_min] (game id in 0..B-1, or B sentinel)
+
+        AlignedSlab<i32> inv_slot;            // [B] slot in maj (!use_minor) or min (use_minor)
+        AlignedSlab<u8> use_minor_u8;         // [B] exact 0/1 partition mask
+
+        void ensure(int b_total, int bm, int bn) {
+            if (bm < 0 || bn < 0) {
+                throw std::invalid_argument("pack_partitioned_step: b_maj and b_min must be non-negative");
+            }
+            if (b_maj == bm && b_min == bn && static_cast<int>(inv_slot.count) == b_total) {
+                return;
+            }
+            b_maj = bm;
+            b_min = bn;
+            maj_tok_u16.allocate(static_cast<std::size_t>(bm) * 39U * 96U);
+            maj_tok_pad128_u16.allocate(static_cast<std::size_t>(bm) * 39U * 128U);
+            maj_events_u32.allocate(static_cast<std::size_t>(bm) * 72U);
+            maj_event_lens.allocate(static_cast<std::size_t>(bm));
+            maj_desc_bk.allocate(static_cast<std::size_t>(bm) * 32U * 16U);
+            maj_legal_counts.allocate(static_cast<std::size_t>(bm));
+            maj_cand_offsets.allocate(static_cast<std::size_t>(bm));
+            maj_idx.allocate(static_cast<std::size_t>(bm));
+
+            min_tok_u16.allocate(static_cast<std::size_t>(bn) * 39U * 96U);
+            min_tok_pad128_u16.allocate(static_cast<std::size_t>(bn) * 39U * 128U);
+            min_events_u32.allocate(static_cast<std::size_t>(bn) * 72U);
+            min_event_lens.allocate(static_cast<std::size_t>(bn));
+            min_desc_bk.allocate(static_cast<std::size_t>(bn) * 32U * 16U);
+            min_legal_counts.allocate(static_cast<std::size_t>(bn));
+            min_cand_offsets.allocate(static_cast<std::size_t>(bn));
+            min_idx.allocate(static_cast<std::size_t>(bn));
+
+            inv_slot.allocate(static_cast<std::size_t>(b_total));
+            use_minor_u8.allocate(static_cast<std::size_t>(b_total));
+        }
+    };
+    PartitionBuffers part;
+
     void init(int b, int tc_mult = 16) {
         batch = b;
         max_tc = b * tc_mult;
         tok_pub.allocate(static_cast<std::size_t>(b) * 39U * 96U);
+        tok_pub_pad128.allocate(static_cast<std::size_t>(b) * 39U * 128U);
         priv_extra.allocate(static_cast<std::size_t>(b) * 39U * 8U);
         events_u32.allocate(static_cast<std::size_t>(b) * 72U);
         event_lens.allocate(static_cast<std::size_t>(b));
         desc_compact.allocate(static_cast<std::size_t>(max_tc) * 16U);
+        desc_bk.allocate(static_cast<std::size_t>(b) * 32U * 16U);
         cand_game_id.allocate(static_cast<std::size_t>(max_tc));
         cand_action_id.allocate(static_cast<std::size_t>(max_tc));
         cand_offsets.allocate(static_cast<std::size_t>(b));
@@ -398,6 +464,7 @@ public:
                     bf.step_ron.ptr[g] = 0U;
                     bf.step_tsumo.ptr[g] = 0U;
                     bf.legal_counts.ptr[g] = 0;
+                    std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
                     for (int p = 0; p < 4; ++p) {
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
@@ -480,6 +547,7 @@ public:
                     encode_game_into_scratch(cohort, g, encode_priv);
                 } else {
                     bf.legal_counts.ptr[g] = 0;
+                    std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
                     for (int p = 0; p < 4; ++p) {
                         bf.scores4.ptr[g * 4 + p] = s.round.score[p];
                     }
@@ -547,6 +615,7 @@ public:
         auto& bf = bufs_[dst_cohort];
         for (int g = 2 * num_pairs; g < batch_; ++g) {
             bf.legal_counts.ptr[g] = 0;
+            std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
             bf.is_terminated.ptr[g] = 1U;
             dst[g].terminated = true;
         }
@@ -573,10 +642,17 @@ public:
         }
     }
 
-    void materialize_crn_forks(int dst_cohort, int num_pairs, u64 pair_seed_base, bool encode_priv = true) {
+    void materialize_crn_forks(
+        int dst_cohort,
+        int num_pairs,
+        u64 pair_seed_base,
+        bool encode_priv = true,
+        int src_pair_offset = 0
+    ) {
         check_cohort(dst_cohort);
-        if (num_pairs * 2 > batch_ || static_cast<int>(fork_snaps_.size()) < num_pairs) {
-            throw std::invalid_argument("materialize_crn_forks: invalid num_pairs");
+        if (src_pair_offset < 0 || num_pairs < 0 || num_pairs * 2 > batch_ ||
+            static_cast<int>(fork_snaps_.size()) < src_pair_offset + num_pairs) {
+            throw std::invalid_argument("materialize_crn_forks: invalid num_pairs or src_pair_offset");
         }
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
@@ -585,15 +661,16 @@ public:
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
             for (int p = lo; p < hi; ++p) {
-                const u64 pseed = splitmix64(pair_seed_base ^ static_cast<u64>(p));
+                const int src_p = src_pair_offset + p;
+                const u64 pseed = splitmix64(pair_seed_base ^ static_cast<u64>(src_p));
                 const int d0 = 2 * p;
                 const int d1 = 2 * p + 1;
-                dst[d0] = fork_snaps_[static_cast<std::size_t>(p)];
-                dst[d1] = fork_snaps_[static_cast<std::size_t>(p)];
+                dst[d0] = fork_snaps_[static_cast<std::size_t>(src_p)];
+                dst[d1] = fork_snaps_[static_cast<std::size_t>(src_p)];
                 dsd[d0] = pseed;
                 dsd[d1] = pseed;
-                ddl[d0] = fork_snap_deals_[static_cast<std::size_t>(p)];
-                ddl[d1] = fork_snap_deals_[static_cast<std::size_t>(p)];
+                ddl[d0] = fork_snap_deals_[static_cast<std::size_t>(src_p)];
+                ddl[d1] = fork_snap_deals_[static_cast<std::size_t>(src_p)];
                 bf.is_terminated.ptr[d0] = dst[d0].terminated ? 1U : 0U;
                 bf.is_terminated.ptr[d1] = dst[d1].terminated ? 1U : 0U;
                 bf.term_done.ptr[d0] = 0U;
@@ -606,10 +683,104 @@ public:
         });
         for (int g = 2 * num_pairs; g < batch_; ++g) {
             bf.legal_counts.ptr[g] = 0;
+            std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
             bf.is_terminated.ptr[g] = 1U;
             dst[g].terminated = true;
         }
         compact_descriptors(dst_cohort);
+    }
+
+    // Wave-8 Host-side maj/min partition pack (AVX-512 memcpy in ~30us vs 235us/step TPU gather_fusion!).
+    // Partitions cohort games into contiguous pre-padded [b_maj, ...] and [b_min, ...] slabs with both
+    // [39, 96] and 128-aligned [39, 128] tokens + dense [32, 16] desc_bk + zero-scatter `inv_slot [B]`.
+    bool pack_partitioned_step(int cohort, const u8* use_minor, int b_maj, int b_min) {
+        check_cohort(cohort);
+        auto& bf = bufs_[cohort];
+        auto& pt = bf.part;
+        pt.ensure(batch_, b_maj, b_min);
+
+        int n_maj = 0;
+        int n_min = 0;
+        for (int g = 0; g < batch_; ++g) {
+            const u8 is_min = (use_minor[g] != 0U) ? 1U : 0U;
+            pt.use_minor_u8.ptr[g] = is_min;
+            if (is_min == 0U) {
+                const int j = n_maj++;
+                if (j < b_maj) {
+                    pt.maj_idx.ptr[j] = g;
+                    pt.inv_slot.ptr[g] = j;
+                } else {
+                    pt.inv_slot.ptr[g] = 0;
+                }
+            } else {
+                const int j = n_min++;
+                if (j < b_min) {
+                    pt.min_idx.ptr[j] = g;
+                    pt.inv_slot.ptr[g] = j;
+                } else {
+                    pt.inv_slot.ptr[g] = 0;
+                }
+            }
+        }
+        for (int j = n_maj; j < b_maj; ++j) {
+            pt.maj_idx.ptr[j] = batch_;
+        }
+        for (int j = n_min; j < b_min; ++j) {
+            pt.min_idx.ptr[j] = batch_;
+        }
+        pt.n_maj = n_maj;
+        pt.n_min = n_min;
+        pt.fits = (n_maj <= b_maj) && (n_min <= b_min);
+
+        const int total_slots = b_maj + b_min;
+        pool_.parallel_for_dynamic(total_slots, 16, [&](int lo, int hi) {
+            for (int slot = lo; slot < hi; ++slot) {
+                if (slot < b_maj) {
+                    const int j = slot;
+                    const std::size_t ju = static_cast<std::size_t>(j);
+                    if (j < n_maj) {
+                        const std::size_t gu = static_cast<std::size_t>(pt.maj_idx.ptr[j]);
+                        std::memcpy(pt.maj_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        std::memcpy(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
+                        std::memcpy(pt.maj_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
+                        pt.maj_event_lens.ptr[j] = bf.event_lens.ptr[gu];
+                        std::memcpy(pt.maj_desc_bk.ptr + ju * 32U * 16U, bf.desc_bk.ptr + gu * 32U * 16U, 32U * 16U);
+                        pt.maj_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
+                        pt.maj_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
+                    } else {
+                        std::memset(pt.maj_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        std::memset(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+                        std::memset(pt.maj_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
+                        pt.maj_event_lens.ptr[j] = 0;
+                        std::memset(pt.maj_desc_bk.ptr + ju * 32U * 16U, 0, 32U * 16U);
+                        pt.maj_legal_counts.ptr[j] = 0;
+                        pt.maj_cand_offsets.ptr[j] = 0;
+                    }
+                } else {
+                    const int j = slot - b_maj;
+                    const std::size_t ju = static_cast<std::size_t>(j);
+                    if (j < n_min) {
+                        const std::size_t gu = static_cast<std::size_t>(pt.min_idx.ptr[j]);
+                        std::memcpy(pt.min_tok_u16.ptr + ju * 39U * 96U, bf.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        std::memcpy(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
+                        std::memcpy(pt.min_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
+                        pt.min_event_lens.ptr[j] = bf.event_lens.ptr[gu];
+                        std::memcpy(pt.min_desc_bk.ptr + ju * 32U * 16U, bf.desc_bk.ptr + gu * 32U * 16U, 32U * 16U);
+                        pt.min_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
+                        pt.min_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
+                    } else {
+                        std::memset(pt.min_tok_u16.ptr + ju * 39U * 96U, 0, 39U * 96U * sizeof(u16));
+                        std::memset(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+                        std::memset(pt.min_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
+                        pt.min_event_lens.ptr[j] = 0;
+                        std::memset(pt.min_desc_bk.ptr + ju * 32U * 16U, 0, 32U * 16U);
+                        pt.min_legal_counts.ptr[j] = 0;
+                        pt.min_cand_offsets.ptr[j] = 0;
+                    }
+                }
+            }
+        });
+        return pt.fits;
     }
 
     CohortBuffers& buffers(int cohort) {
@@ -645,15 +816,25 @@ private:
         }
 
         ShantenOutV71 sh{};
+        u16* pub_dst = bf.tok_pub.ptr + static_cast<std::size_t>(g) * 39U * 96U;
         encode_actor_tokens_v72_fast(
             tables_,
             s,
             rules_,
             meta_,
             false,
-            bf.tok_pub.ptr + static_cast<std::size_t>(g) * 39U * 96U,
+            pub_dst,
             &sh
         );
+        // Wave-8: mirror public tokens into 128-aligned [B, 39, 128] slab (cols 96..127 stay 0)
+        u16* pad_dst = bf.tok_pub_pad128.ptr + static_cast<std::size_t>(g) * 39U * 128U;
+        for (int r = 0; r < 39; ++r) {
+            std::memcpy(
+                pad_dst + static_cast<std::size_t>(r) * 128U,
+                pub_dst + static_cast<std::size_t>(r) * 96U,
+                96U * sizeof(u16)
+            );
+        }
 
         if (encode_priv) {
             encode_priv_extra_v72(
@@ -683,6 +864,19 @@ private:
         i8* d_tmp = bf.scratch_desc.data() + static_cast<std::size_t>(g) * 125U * 16U;
         const int lc = encode_action_descriptors_v71(s, sh.riichi_tenpai_mask, nullptr, d_tmp);
         bf.legal_counts.ptr[g] = lc;
+        // Wave-8: populate dense [B, 32, 16] desc_bk directly in parallel (zero TPU gather_fusion.9!)
+        const int lc_copy = std::min(std::max(lc, 0), 32);
+        i8* bk_dst = bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U;
+        if (lc_copy > 0) {
+            std::memcpy(bk_dst, d_tmp, static_cast<std::size_t>(lc_copy) * 16U);
+        }
+        if (lc_copy < 32) {
+            std::memset(
+                bk_dst + static_cast<std::size_t>(lc_copy) * 16U,
+                0,
+                static_cast<std::size_t>(32 - lc_copy) * 16U
+            );
+        }
     }
 
     void compact_descriptors(int cohort) noexcept {

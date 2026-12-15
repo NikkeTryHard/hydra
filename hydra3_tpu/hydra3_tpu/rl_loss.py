@@ -94,7 +94,7 @@ def sample_gumbel_actions(
 def sample_gumbel_actions_dense_bk(
     rng_key: jax.Array,
     logits_bk: jax.Array,
-    cand_offsets: jax.Array,
+    cand_offsets: jax.Array | None,
     legal_counts: jax.Array,
     *,
     temperature: float = 1.0,
@@ -103,14 +103,13 @@ def sample_gumbel_actions_dense_bk(
 
     Returns:
       chosen_local: [B] int32 (0..lc_b - 1)
-      chosen_flat:  [B] int32 (cand_offsets[b] + chosen_local[b])
+      chosen_flat:  [B] int32 (cand_offsets[b] + chosen_local[b], or chosen_local if cand_offsets is None)
       logp_bk:      [B, 32] f32 (exact behavior log-probs at sampling temperature)
       chosen_logp:  [B] f32
     """
     B, K_MAX = logits_bk.shape
     slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
     lc_i32 = legal_counts.astype(jnp.int32)
-    offs_i32 = cand_offsets.astype(jnp.int32)
     valid_bk = slot_k < lc_i32[:, None]
 
     scaled = (
@@ -126,7 +125,9 @@ def sample_gumbel_actions_dense_bk(
     noisy = jnp.where(valid_bk, logp_bk + gumbel, -1.0e30)
     chosen_local = jnp.argmax(noisy, axis=-1).astype(jnp.int32)
     chosen_local = jnp.clip(chosen_local, 0, jnp.maximum(lc_i32 - 1, 0))
-    chosen_flat = offs_i32 + chosen_local
+    chosen_flat = (
+        cand_offsets.astype(jnp.int32) + chosen_local if cand_offsets is not None else chosen_local
+    )
     chosen_logp = logp_bk[jnp.arange(B, dtype=jnp.int32), chosen_local]
     return chosen_local, chosen_flat, logp_bk, chosen_logp
 
@@ -336,24 +337,26 @@ def actor_minibatch_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_bf16: jax.Array,        # [B, 39, 96] bf16
+    tokens_bf16: jax.Array,        # [B, 39, 96] or [B, 39, 128] bf16/u16
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
-    desc_i8: jax.Array,            # [max_TC, 16] i8
-    cand_game_id: jax.Array,       # [max_TC] i32
+    desc_i8: jax.Array | None = None,      # [max_TC, 16] i8 (legacy compact path)
+    cand_game_id: jax.Array | None = None, # [max_TC] i32 (legacy compact path)
+    desc_bk: jax.Array | None = None,      # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
     legal_counts: jax.Array,       # [B] u8/i32
-    chosen_flat: jax.Array,        # [B] i32
-    old_logp: jax.Array,           # [max_TC] f32
-    ema_logp: jax.Array,           # [max_TC] f32
-    q_priv: jax.Array,             # [max_TC] f32 (stop_grad)
+    chosen_flat: jax.Array | None = None,  # [B] i32 (legacy)
+    chosen_local: jax.Array | None = None, # [B] i32 in 0..31 (Wave-8 dense path)
+    old_logp: jax.Array,           # [B, 32] or [max_TC] f32
+    ema_logp: jax.Array,           # [B, 32] or [max_TC] f32
+    q_priv: jax.Array,             # [B, 32] or [max_TC] f32 (stop_grad)
     adv_td: jax.Array,             # [B] f32
     hero_mask: jax.Array,          # [B] bool
     rank4_soft_tgt: jax.Array,     # [B, 4, 4] f32
     hlgauss_tgt: jax.Array,        # [B] f32
     hlgauss_mask: jax.Array,       # [B] f32
     b1_target_u8: jax.Array,       # [B, 4, 37] u8
-    b2_wait_u64: jax.Array,        # [B, 3] u64
-    b2_danger_u64: jax.Array,      # [B, 3] u64
+    b2_wait_u64: jax.Array,        # [B, 3] u64 or [B, 3, 2] u32
+    b2_danger_u64: jax.Array,      # [B, 3] u64 or [B, 3, 2] u32
     alpha_q: jax.Array,            # scalar f32
     ent_scale: jax.Array,          # scalar f32
     kl_unif_beta: jax.Array | None = None,  # optional scheduled scalar f32
@@ -366,7 +369,7 @@ def actor_minibatch_loss(
     b1_row = jnp.sum(b1_tgt, axis=-1)  # [B, 4]
     b1_col = jnp.sum(b1_tgt, axis=-2)  # [B, 37]
 
-    use_dense_bk = cand_offsets is not None
+    use_dense_bk = (desc_bk is not None) or (cand_offsets is not None)
     out = forward_model(
         actor_params,
         cfg,
@@ -375,6 +378,7 @@ def actor_minibatch_loss(
         event_lens=event_lens,
         desc_i8=desc_i8,
         cand_game_id=cand_game_id,
+        desc_bk=desc_bk,
         cand_offsets=cand_offsets,
         legal_counts=legal_counts,
         return_dense_bk=use_dense_bk,
@@ -393,12 +397,15 @@ def actor_minibatch_loss(
     if use_dense_bk:
         # Zero-segment_sum dense [B, 32] actor loss (eliminates 11 VPU scatter reductions!)
         K_MAX = 32
-        TC = desc_i8.shape[0]
         slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
-        offs_i32 = cand_offsets.astype(jnp.int32)[:, None]
         lc_i32 = legal_counts.astype(jnp.int32)[:, None]
         valid_bk = slot_k < lc_i32
-        flat_src = jnp.where(valid_bk, jnp.minimum(offs_i32 + slot_k, TC - 1), 0)
+        flat_src = None
+        if desc_bk is None or old_logp.ndim != 2 or ema_logp.ndim != 2 or q_priv.ndim != 2:
+            assert desc_i8 is not None and cand_offsets is not None
+            TC = desc_i8.shape[0]
+            offs_i32 = cand_offsets.astype(jnp.int32)[:, None]
+            flat_src = jnp.where(valid_bk, jnp.minimum(offs_i32 + slot_k, TC - 1), 0)
 
         logits_bk = out.action_logits  # [B, 32] f32 directly (no [B,32]->[TC] scatter!)
         masked_logits = jnp.where(valid_bk, logits_bk, -1.0e30)
@@ -436,13 +443,24 @@ def actor_minibatch_loss(
         h_q_bk = jnp.minimum(ratio_bk * a_q_bk, ratio_clip_bk * a_q_bk)
         sum_pold_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * h_q_bk, 0.0), axis=-1)
 
-        ch_local = jnp.clip(chosen_flat.astype(jnp.int32) - cand_offsets.astype(jnp.int32), 0, K_MAX - 1)
-        b_ar = jnp.arange(B, dtype=jnp.int32)
-        ch_ratio = ratio_bk[b_ar, ch_local]
-        ch_ratio_clip = ratio_clip_bk[b_ar, ch_local]
-        ch_hq = h_q_bk[b_ar, ch_local]
+        if chosen_local is not None:
+            ch_local = jnp.clip(chosen_local.astype(jnp.int32), 0, K_MAX - 1)
+        else:
+            assert chosen_flat is not None and cand_offsets is not None
+            ch_local = jnp.clip(chosen_flat.astype(jnp.int32) - cand_offsets.astype(jnp.int32), 0, K_MAX - 1)
+        # Vectorized masked-select reduction instead of `arr[b_ar, ch_local]`:
+        # 100% NaN-safe on padded invalid slots and eliminates 3 `stablehlo.scatter`
+        # VJP ops in `actor_mb_step_fn` (pure VPU `select` in backward).
+        ch_mask = jnp.arange(K_MAX, dtype=jnp.int32)[None, :] == ch_local[:, None]
+        ch_ratio = jnp.sum(jnp.where(ch_mask, ratio_bk, 0.0), axis=-1)
+        ch_ratio_clip = jnp.sum(jnp.where(ch_mask, ratio_clip_bk, 0.0), axis=-1)
+        ch_hq = jnp.sum(jnp.where(ch_mask, h_q_bk, 0.0), axis=-1)
 
-        kind_bk = desc_i8[flat_src, 1].astype(jnp.int32)
+        if desc_bk is not None:
+            kind_bk = desc_bk[:, :, 1].astype(jnp.int32)
+        else:
+            assert desc_i8 is not None and flat_src is not None
+            kind_bk = desc_i8[flat_src, 1].astype(jnp.int32)
         has_win = jnp.any(valid_bk & ((kind_bk == 9) | (kind_bk == 10)), axis=-1)
         has_riichi = jnp.any(valid_bk & (kind_bk == 3), axis=-1)
         has_meld = jnp.any(valid_bk & (kind_bk >= 4) & (kind_bk <= 8), axis=-1)
@@ -453,6 +471,7 @@ def actor_minibatch_loss(
         kl_ema_b = jnp.sum(jnp.where(valid_bk, pi_bk * (logp_bk - ema_lp_bk), 0.0), axis=-1)
         kl_old_b = jnp.sum(jnp.where(valid_bk, pi_bk * (logp_bk - old_lp_bk), 0.0), axis=-1)
     else:
+        assert desc_i8 is not None and cand_game_id is not None and chosen_flat is not None
         g = cand_game_id.astype(jnp.int32)
         valid_c = g < B
         active_c = valid_c & active_b[jnp.minimum(g, B - 1)]
@@ -708,8 +727,9 @@ def privq_fork_pair_loss(
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         kernel_ops=kernel_ops,
     )
-    q_ch, _, _ = edit_scorer_chosen_forward(privq_params, cfg, enc, desc_ch_i8, u4=u4)
-    q_alt, _, _ = edit_scorer_chosen_forward(privq_params, cfg, enc, desc_alt_i8, u4=u4)
+    chosen_fn = (kernel_ops or {}).get("edit_scorer_chosen") or edit_scorer_chosen_forward
+    q_ch, _, _ = chosen_fn(privq_params, cfg, enc, desc_ch_i8, u4=u4)
+    q_alt, _, _ = chosen_fn(privq_params, cfg, enc, desc_alt_i8, u4=u4)
 
     pred_d = q_alt - q_ch
     targ_d = lax.stop_gradient(dg_target.astype(jnp.float32))

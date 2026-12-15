@@ -25,10 +25,12 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     const std::size_t M = static_cast<std::size_t>(bf.max_tc);
     nb::dict d;
     d["tok_pub_u16"] = view_nd(bf.tok_pub.ptr, {B, 39U, 96U}, self_obj);
+    d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128.ptr, {B, 39U, 128U}, self_obj);
     d["priv_extra_u16"] = view_nd(bf.priv_extra.ptr, {B, 39U, 8U}, self_obj);
     d["events_u32"] = view_nd(bf.events_u32.ptr, {B, 72U}, self_obj);
     d["event_lens"] = view_nd(bf.event_lens.ptr, {B}, self_obj);
     d["desc_compact"] = view_nd(bf.desc_compact.ptr, {M, 16U}, self_obj);
+    d["desc_bk"] = view_nd(bf.desc_bk.ptr, {B, 32U, 16U}, self_obj);
     d["cand_game_id"] = view_nd(bf.cand_game_id.ptr, {M}, self_obj);
     d["cand_action_id"] = view_nd(bf.cand_action_id.ptr, {M}, self_obj);
     d["cand_offsets"] = view_nd(bf.cand_offsets.ptr, {B}, self_obj);
@@ -54,6 +56,39 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["is_terminated"] = view_nd(bf.is_terminated.ptr, {B}, self_obj);
     d["actual_tc"] = nb::int_(bf.actual_tc);
     d["overflow_count"] = nb::int_(bf.overflow_count);
+    return d;
+}
+
+nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
+    CohortBuffers& bf = pool.buffers(cohort);
+    auto& pt = bf.part;
+    const std::size_t B = static_cast<std::size_t>(bf.batch);
+    const std::size_t BM = static_cast<std::size_t>(pt.b_maj);
+    const std::size_t BN = static_cast<std::size_t>(pt.b_min);
+    nb::dict d;
+    d["maj_tok_u16"] = view_nd(pt.maj_tok_u16.ptr, {BM, 39U, 96U}, self_obj);
+    d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16.ptr, {BM, 39U, 128U}, self_obj);
+    d["maj_events_u32"] = view_nd(pt.maj_events_u32.ptr, {BM, 72U}, self_obj);
+    d["maj_event_lens"] = view_nd(pt.maj_event_lens.ptr, {BM}, self_obj);
+    d["maj_desc_bk"] = view_nd(pt.maj_desc_bk.ptr, {BM, 32U, 16U}, self_obj);
+    d["maj_legal_counts"] = view_nd(pt.maj_legal_counts.ptr, {BM}, self_obj);
+    d["maj_cand_offsets"] = view_nd(pt.maj_cand_offsets.ptr, {BM}, self_obj);
+    d["maj_idx"] = view_nd(pt.maj_idx.ptr, {BM}, self_obj);
+
+    d["min_tok_u16"] = view_nd(pt.min_tok_u16.ptr, {BN, 39U, 96U}, self_obj);
+    d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16.ptr, {BN, 39U, 128U}, self_obj);
+    d["min_events_u32"] = view_nd(pt.min_events_u32.ptr, {BN, 72U}, self_obj);
+    d["min_event_lens"] = view_nd(pt.min_event_lens.ptr, {BN}, self_obj);
+    d["min_desc_bk"] = view_nd(pt.min_desc_bk.ptr, {BN, 32U, 16U}, self_obj);
+    d["min_legal_counts"] = view_nd(pt.min_legal_counts.ptr, {BN}, self_obj);
+    d["min_cand_offsets"] = view_nd(pt.min_cand_offsets.ptr, {BN}, self_obj);
+    d["min_idx"] = view_nd(pt.min_idx.ptr, {BN}, self_obj);
+
+    d["inv_slot"] = view_nd(pt.inv_slot.ptr, {B}, self_obj);
+    d["use_minor_u8"] = view_nd(pt.use_minor_u8.ptr, {B}, self_obj);
+    d["n_maj"] = nb::int_(pt.n_maj);
+    d["n_min"] = nb::int_(pt.n_min);
+    d["fits"] = nb::bool_(pt.fits);
     return d;
 }
 
@@ -154,14 +189,20 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "materialize_crn_forks",
-            [](MahCuTpuPool& self, int dst_cohort, int num_pairs, std::uint64_t pair_seed_base, bool encode_priv) {
+            [](MahCuTpuPool& self,
+               int dst_cohort,
+               int num_pairs,
+               std::uint64_t pair_seed_base,
+               bool encode_priv,
+               int src_pair_offset) {
                 nb::gil_scoped_release release;
-                self.materialize_crn_forks(dst_cohort, num_pairs, pair_seed_base, encode_priv);
+                self.materialize_crn_forks(dst_cohort, num_pairs, pair_seed_base, encode_priv, src_pair_offset);
             },
             nb::arg("dst_cohort"),
             nb::arg("num_pairs"),
             nb::arg("pair_seed_base"),
-            nb::arg("encode_priv") = true
+            nb::arg("encode_priv") = true,
+            nb::arg("src_pair_offset") = 0
         )
         .def(
             "views",
@@ -170,6 +211,36 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 return get_cohort_views(self_obj, pool, cohort);
             },
             nb::arg("cohort")
+        )
+        .def(
+            "pack_partitioned_step",
+            [](nb::object self_obj,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
+               int b_maj,
+               int b_min) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                if (static_cast<int>(use_minor.shape(0)) != pool.batch_per_cohort()) {
+                    throw std::invalid_argument("use_minor length must equal batch_per_cohort");
+                }
+                const auto dt = use_minor.dtype();
+                if (dt.bits != 8U ||
+                    (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+                     dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+                     dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+                    throw std::invalid_argument("use_minor must be 1-byte contiguous bool/uint8/int8 array");
+                }
+                const auto* ptr = static_cast<const std::uint8_t*>(use_minor.data());
+                {
+                    nb::gil_scoped_release release;
+                    pool.pack_partitioned_step(cohort, ptr, b_maj, b_min);
+                }
+                return get_partition_views(self_obj, pool, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("use_minor"),
+            nb::arg("b_maj"),
+            nb::arg("b_min")
         )
         .def_prop_ro("batch_per_cohort", &MahCuTpuPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)

@@ -362,6 +362,10 @@ def backbone_forward(
 ) -> jax.Array:
     """Exact Hydra3 v7.2 Spatial+Temporal Stem + Block-AttnRes Transformer -> encoded [B, 39, W] BF16."""
     ops = kernel_ops or {}
+    if tokens_bf16.dtype == jnp.uint16:
+        tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
+    if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
+        tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
     B, S, _ = tokens_bf16.shape
     assert S == SEQ_LEN
     W = cfg.width
@@ -383,16 +387,20 @@ def backbone_forward(
             custom_gru_fused_fn=ops.get("event_gru_fused"),
         )
 
-    # 2. Stem: spatial proj (with zero-concat Split-Stem PrivQ fast path) -> 3-way add -> RMSNorm
+    # 2. Stem: spatial proj (supports 128-aligned [B, 39, 128] public tokens & zero-concat Split-Stem PrivQ)
     stem_w = params["stem.w"]
     if tokens_priv_extra_bf16 is not None:
-        k_pub = tokens_bf16.shape[-1]
+        k_priv = tokens_priv_extra_bf16.shape[-1]
+        k_pub = stem_w.shape[1] - k_priv
+        tok_pub = tokens_bf16[:, :, :k_pub] if tokens_bf16.shape[-1] > k_pub else tokens_bf16
         stem_spatial = _bf16(
-            _gemm_bf16_to_f32(tokens_bf16, stem_w[:, :k_pub])
+            _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub])
             + _gemm_bf16_to_f32(tokens_priv_extra_bf16, stem_w[:, k_pub:])
         )
     else:
-        stem_spatial = _gemm_bf16(tokens_bf16, stem_w)  # [B, 39, W] bf16
+        k_in = stem_w.shape[1]
+        tok_in = tokens_bf16[:, :, :k_in] if tokens_bf16.shape[-1] > k_in else tokens_bf16
+        stem_spatial = _gemm_bf16(tok_in, stem_w)  # [B, 39, W] bf16
     stem_sum = _f32(stem_spatial) + _f32(_bf16(params["stem.pos_emb"]))[None, :, :]
     if eg_proj is not None:
         stem_sum = stem_sum + _f32(eg_proj)
@@ -790,9 +798,10 @@ def edit_scorer_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
     encoded: jax.Array,
-    desc_i8: jax.Array,
-    cand_game_id: jax.Array,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
     *,
+    desc_bk: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
     return_dense_bk: bool = False,
@@ -800,16 +809,15 @@ def edit_scorer_forward(
     emit_regret_head: bool = False,
     custom_gather_fn: Any = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Exact Hydra3 v7.2 EditScorer (desc_i8 decode + pre-act residual inside SiLU).
+    """Exact Hydra3 v7.2 EditScorer (desc_i8/desc_bk decode + pre-act residual inside SiLU).
 
-    When `cand_offsets` and `legal_counts` are provided, executes the zero-scatter
+    When `desc_bk` (or `cand_offsets` and `legal_counts`) are provided, executes the zero-scatter
     dense MXU [B, 32] path (guaranteed >= 30 mathematical max legal actions in Riichi
     Mahjong), eliminating 163k-row VPU scatter-add bottlenecks in backward (~10x faster
     on TPU v6e while remaining 100% bit-faithful to CUDA).
     """
     B = encoded.shape[0]
     W_dim = encoded.shape[-1]
-    TC = desc_i8.shape[0]
     tiles = encoded[:, 0:34, :]   # [B, 34, W]
     seats = encoded[:, 34:38, :]  # [B, 4, W]
     glob = encoded[:, 38, :]      # [B, W]
@@ -822,18 +830,27 @@ def edit_scorer_forward(
     seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])        # [B, 4, W] bf16
     glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])         # [B, W] bf16
 
-    if custom_gather_fn is None and cand_offsets is not None and legal_counts is not None:
+    if custom_gather_fn is None and (
+        desc_bk is not None or (cand_offsets is not None and legal_counts is not None)
+    ):
         # Dense MXU [B, 32] path: hard max legal actions in 4p Riichi Mahjong is 30 <= 32.
         K_MAX = 32
         slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]              # [1, 32]
-        lc_i32 = legal_counts.astype(jnp.int32)[:, None]                  # [B, 1]
-        offs_i32 = cand_offsets.astype(jnp.int32)[:, None]                # [B, 1]
-        valid_bk = slot_k < lc_i32                                        # [B, 32]
-        flat_src = jnp.where(valid_bk, jnp.minimum(offs_i32 + slot_k, TC - 1), 0)  # [B, 32]
-        flat_dst = jnp.where(valid_bk, offs_i32 + slot_k, TC)             # [B, 32] -> dummy TC slot
+        if legal_counts is not None:
+            lc_i32 = legal_counts.astype(jnp.int32)[:, None]              # [B, 1]
+            valid_bk = slot_k < lc_i32                                    # [B, 32]
+        else:
+            valid_bk = jnp.ones((B, K_MAX), dtype=jnp.bool_)
 
-        # Gather ONLY 16-byte integer descriptors (no backward scatter!)
-        r_bk = desc_i8[flat_src].astype(jnp.int32)                        # [B, 32, 16]
+        if desc_bk is not None:
+            r_bk = desc_bk.astype(jnp.int32)                              # [B, 32, 16]
+        else:
+            assert desc_i8 is not None and cand_offsets is not None
+            TC = desc_i8.shape[0]
+            offs_i32 = cand_offsets.astype(jnp.int32)[:, None]            # [B, 1]
+            flat_src = jnp.where(valid_bk, jnp.minimum(offs_i32 + slot_k, TC - 1), 0)  # [B, 32]
+            # Gather ONLY 16-byte integer descriptors (no backward scatter!)
+            r_bk = desc_i8[flat_src].astype(jnp.int32)                    # [B, 32, 16]
         w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r_bk)
         shared_tbl = _pack_shared_scorer_table(params)
 
@@ -863,12 +880,15 @@ def edit_scorer_forward(
             params, cfg, a_bk, u4=u4, emit_regret_head=emit_regret_head
         )
         vf_f32 = valid_bk.astype(jnp.float32)
-        if return_dense_bk:
+        if return_dense_bk or desc_i8 is None or cand_offsets is None:
             return (
                 logits_bk * vf_f32,
                 (q_rk4_bk * vf_f32[..., None]) if q_rk4_bk is not None else None,
                 (regret_bk * vf_f32) if regret_bk is not None else None,
             )
+        TC = desc_i8.shape[0]
+        offs_i32 = cand_offsets.astype(jnp.int32)[:, None]
+        flat_dst = jnp.where(valid_bk, offs_i32 + slot_k, TC)             # [B, 32] -> dummy TC slot
         # Injective scalar scatter [B, 32] -> [TC] (256 KB; VJP is pure gather!)
         action_logits = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(logits_bk * vf_f32)[:TC]
         q_rk4 = None
@@ -878,6 +898,9 @@ def edit_scorer_forward(
         if regret_bk is not None:
             regret_logits = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(regret_bk * vf_f32)[:TC]
         return action_logits, q_rk4, regret_logits
+
+    assert desc_i8 is not None and cand_game_id is not None
+    TC = desc_i8.shape[0]
 
     if custom_gather_fn is not None:
         sc_hact = custom_gather_fn(
@@ -1169,8 +1192,10 @@ def belief_heads_forward(
     W = encoded.shape[2]
     tiles = encoded[:, 0:34, :]          # [B, 34, W] bf16
     zones = encoded[:, 35:39, :]         # [B, 4, W] bf16 (opp1, opp2, opp3, glob; excludes hero 34)
-    red5_idx = jnp.asarray(RED5_FACES, dtype=jnp.int32)
-    red5_toks = encoded[:, red5_idx, :]  # [B, 3, W] bf16
+    # Static slice+concat (RED5_FACES is a 3-int compile-time tuple) instead of fancy
+    # array indexing `encoded[:, red5_idx, :]`, whose VJP lowers to a 61 MB
+    # `[B, 39, W]` BF16 `stablehlo.scatter` on TPU!
+    red5_toks = jnp.concatenate([encoded[:, i : i + 1, :] for i in RED5_FACES], axis=1)  # [B, 3, W] bf16
 
     # B1_CD1 rank-128 bilinear logits
     b1_seat_p = _gemm_bf16_to_f32(zones, params["belief.w_b1_seat"])   # [B, 4, 128] f32
@@ -1211,6 +1236,7 @@ def forward_model(
     event_lens: jax.Array | None = None,
     desc_i8: jax.Array | None = None,
     cand_game_id: jax.Array | None = None,
+    desc_bk: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
     return_dense_bk: bool = False,
@@ -1260,21 +1286,54 @@ def forward_model(
                 u4=u4,
                 emit_regret_head=emit_regret_head,
             )
-    elif desc_i8 is not None and cand_game_id is not None:
+    elif desc_bk is not None or (desc_i8 is not None and cand_game_id is not None):
         all_k_fn = ops.get("edit_scorer_all_k")
         if all_k_fn is not None:
-            action_logits, q_rank4_logits, regret_logits = all_k_fn(
-                params,
-                cfg,
-                encoded,
-                desc_i8,
-                cand_game_id,
-                cand_offsets=cand_offsets,
-                legal_counts=legal_counts,
-                return_dense_bk=return_dense_bk,
-                u4=u4,
-                emit_regret_head=emit_regret_head,
-            )
+            fn_target = getattr(all_k_fn, "func", all_k_fn)
+            code_obj = getattr(fn_target, "__code__", None)
+            accepts_desc_bk = (code_obj is not None) and ("desc_bk" in code_obj.co_varnames)
+            if accepts_desc_bk:
+                action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                    params,
+                    cfg,
+                    encoded,
+                    desc_i8,
+                    cand_game_id,
+                    desc_bk=desc_bk,
+                    cand_offsets=cand_offsets,
+                    legal_counts=legal_counts,
+                    return_dense_bk=return_dense_bk,
+                    u4=u4,
+                    emit_regret_head=emit_regret_head,
+                )
+            elif desc_i8 is not None and cand_game_id is not None:
+                action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                    params,
+                    cfg,
+                    encoded,
+                    desc_i8,
+                    cand_game_id,
+                    cand_offsets=cand_offsets,
+                    legal_counts=legal_counts,
+                    return_dense_bk=return_dense_bk,
+                    u4=u4,
+                    emit_regret_head=emit_regret_head,
+                )
+            else:
+                action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
+                    params,
+                    cfg,
+                    encoded,
+                    desc_i8,
+                    cand_game_id,
+                    desc_bk=desc_bk,
+                    cand_offsets=cand_offsets,
+                    legal_counts=legal_counts,
+                    return_dense_bk=return_dense_bk,
+                    u4=u4,
+                    emit_regret_head=emit_regret_head,
+                    custom_gather_fn=ops.get("edit_scorer_gather"),
+                )
         else:
             action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
                 params,
@@ -1282,6 +1341,7 @@ def forward_model(
                 encoded,
                 desc_i8,
                 cand_game_id,
+                desc_bk=desc_bk,
                 cand_offsets=cand_offsets,
                 legal_counts=legal_counts,
                 return_dense_bk=return_dense_bk,

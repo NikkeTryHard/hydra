@@ -1,7 +1,8 @@
-"""Clean hardware-gated kernel dispatch for Tier-1 (XLA), Tier-1.5, and Tier-2 Wave-7 Pallas TPU."""
+"""Clean hardware-gated kernel dispatch for Tier-1 (XLA), Tier-1.5, and Tier-2 Wave-8 Pallas TPU."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,7 @@ from .attn_s39_packed import (
 from .attnres_fused import make_attnres_fused_op
 from .backbone_vert_train import make_backbone_vert_train_op
 from .edit_scorer_sc import make_edit_scorer_ops
+from .edit_scorer_vmem import make_edit_scorer_vmem_ops
 from .event_gru_vmem import (
     make_event_gru_fused_vmem_op,
     make_event_gru_vmem_op,
@@ -86,15 +88,17 @@ def make_kernel_ops(
                  SelRemat (`ffn_fused_ar`) + K3C `attnres` + legacy standalone ops;
                  Kernel 3B (Wave-7 Zero-XLU 2-SB 6-Layer Vertical VMEM Rollout Mega with
                  `.pack_weights`) for inference.
-    - "tier2"  : Tier-1.5 + Kernel 2 (VMEM-Pinned Native Time-Major 72-Step Chunked Event-GRU
-                 `event_gru_tb` + legacy `event_gru_recurrence`).
+    - "tier2"  : Tier-1.5 + Kernel 2 (Wave-8 paired 3-game Dual-MXU Event-GRU `event_gru_fused`
+                 + `event_gru_tb` + legacy `event_gru_recurrence`) + Wave-8 Option-A 7-Game-Packed
+                 VMEM Pallas EditScorer (`edit_scorer_all_k` / `edit_scorer_chosen`; opt-in legacy
+                 fallback via `HYDRA3_TPU_LEGACY_EDIT_SC=1`).
     """
     if backend == "xla":
         return {}, {}
     edge_np = build_edge_type_39x39()
     vert_op = make_backbone_vert_train_op(edge_np, interpret=interpret)
     train_ops: dict[str, Any] = {
-        # Wave-7 Rank 2: 2x3L vertical multi-layer training backbone (5.94x less HBM!)
+        # Wave-8 Rank 1: 2x3L vertical multi-layer training backbone (m_tile=512, vmem_limit=92 MiB)
         "backbone_vert_train": vert_op,
         "backbone_vert_fn": vert_op,
         # Wave-7 Rank 1: Zero-XLU 2-SB Dual-Head fused per-layer training kernels
@@ -123,9 +127,12 @@ def make_kernel_ops(
         rollout_ops["event_gru_tb"] = gru_tb_op
         train_ops["event_gru_recurrence"] = gru_op
         rollout_ops["event_gru_recurrence"] = gru_op
-        sc_ops = make_edit_scorer_ops(compact_mult=16)
-        train_ops.update(sc_ops)
-        rollout_ops.update(sc_ops)
+        if os.environ.get("HYDRA3_TPU_LEGACY_EDIT_SC", "0") == "1":
+            es_ops = make_edit_scorer_ops(compact_mult=16)
+        else:
+            es_ops = make_edit_scorer_vmem_ops(interpret=interpret)
+        train_ops.update(es_ops)
+        rollout_ops.update(es_ops)
     elif backend != "tier15":
         raise ValueError(f"Unknown kernel backend: {backend!r}")
     return train_ops, rollout_ops
