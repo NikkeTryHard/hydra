@@ -238,6 +238,12 @@ def test_end_to_end_all_features_and_eval() -> None:
         assert m["ep0_init_kl"] < 1e-5, f"ep0_init_kl non-zero: {m['ep0_init_kl']}"
         assert m["fork_valid_n"] == 4.0
         assert m["tv_ring_fill"] > 0
+        for req_k in (
+            "dual_clip_frac", "ratio_dev_mean", "actor_grad_norm_a", "actor_grad_norm_b",
+            "critic_grad_norm_a", "critic_grad_norm_b", "sweep_gae_ms",
+            "hanchans_total", "kyokus_total", "fork_unif_valid", "fork_strat_valid", "strat_fork_sign_acc",
+        ):
+            assert req_k in m and np.isfinite(m[req_k]), f"Missing/nonfinite telemetry key: {req_k}"
 
     assert m["replay_gens_fill"] == 2.0
     assert m["actor_opt_steps"] == 6.0  # 3 gens x 2 mb
@@ -247,10 +253,54 @@ def test_end_to_end_all_features_and_eval() -> None:
     # Verify duplicate-deal bidirectional evaluator
     ev = evaluate_h2h_tpu(state.actor_ema, opp, actor_cfg, pool, cohort=2, eval_seed=81000, num_quads_per_dir=2)
     assert ev["games"] == 16 and np.isfinite(ev["arena_pl120"])
+
+    # Verify compacted 1/4 frozen league (Bc=64, BOTH fits=True AND fits=False fallback!) is BIT-EXACT to full eval!
+    pool64 = _MockMahCuPool(batch=64, num_cohorts=2)
+    rl64 = V72RlConfig(batch_per_cohort=64, num_cohorts=2, horizon=4, num_minibatches=2, frozen_league_frac=0.25)
+    tr64 = Hydra3TpuTrainer(actor_cfg, privq_cfg, rl64, pack_steps=2, seed=88)
+    from hydra3_tpu.model import forward_model
+    from hydra3_tpu.rl_loss import sample_gumbel_actions_dense_bk
+    from hydra3_tpu.trainer import _put_packet, _views_to_packet_np
+
+    pkt64 = _put_packet(_views_to_packet_np(pool64.views(0)), tr64.device)
+    opp2 = init_model_params(actor_cfg, seed=99)
+    rk = jax.random.key(1234)
+
+    @jax.jit
+    def _full_league_ref(ap_, opp_, pkt_, rk_):
+        ao = forward_model(
+            ap_, actor_cfg, pkt_.tok_pub_bf16, events_u32=pkt_.events_u32, event_lens=pkt_.event_lens,
+            desc_i8=pkt_.desc_compact, cand_game_id=pkt_.cand_game_id,
+            cand_offsets=pkt_.cand_offsets, legal_counts=pkt_.legal_counts,
+            return_dense_bk=True, skip_value_head=True, skip_belief_heads=True,
+        )
+        oo = forward_model(
+            opp_, actor_cfg, pkt_.tok_pub_bf16, events_u32=pkt_.events_u32, event_lens=pkt_.event_lens,
+            desc_i8=pkt_.desc_compact, cand_game_id=pkt_.cand_game_id,
+            cand_offsets=pkt_.cand_offsets, legal_counts=pkt_.legal_counts,
+            return_dense_bk=True, skip_value_head=True, skip_belief_heads=True,
+        )
+        isf = pkt_.actor_seat == 0
+        eff = jnp.where(isf[:, None], oo.action_logits, ao.action_logits)
+        return sample_gumbel_actions_dense_bk(rk_, eff, pkt_.cand_offsets, pkt_.legal_counts)
+
+    for seat_override, label in ((None, "fits=True (16/64)"), (jnp.zeros((64,), dtype=jnp.int32), "fits=False fallback (64/64)")):
+        pkt_test = pkt64._replace(actor_seat=seat_override) if seat_override is not None else pkt64
+        ch_l, ch_f, lp_c, hm_c = tr64._rollout_step_league(ap, opp2, pkt_test, rk, jnp.int32(0))
+        ch_lr, ch_fr, lp_r, _ = _full_league_ref(ap, opp2, pkt_test, rk)
+        max_lp_diff = float(jnp.max(jnp.abs(lp_c - lp_r)))
+        assert max_lp_diff == 0.0 and bool(jnp.all(ch_l == ch_lr)) and bool(jnp.all(ch_f == ch_fr)), (
+            f"Compacted league mismatch ({label}): lp_diff={max_lp_diff}"
+        )
+
+    # Verify compacted eval_tpu at B=64
+    ev64 = evaluate_h2h_tpu(state.actor_ema, opp2, actor_cfg, pool64, cohort=1, eval_seed=81000, num_quads_per_dir=16)
+    assert ev64["games"] == 128 and np.isfinite(ev64["arena_pl120"])
+
     print(
-        f"[PASS] End-to-end 3-gen trainer (Replay+League+G1-TV+CRN-Forks) + H2H Eval: "
+        f"[PASS] End-to-end 3-gen trainer (Replay+CompactedLeague+G1-TV+CRN-Forks) + Compacted H2H Eval: "
         f"ep0_kl={m['ep0_init_kl']:.2e}, tv_fill={int(m['tv_ring_fill'])}, "
-        f"c_steps={int(m['critic_opt_steps'])}, eval_games={ev['games']}"
+        f"c_steps={int(m['critic_opt_steps'])}, eval_games={ev['games']}/{ev64['games']}"
     )
 
 

@@ -16,7 +16,7 @@ import jax
 import jax.lax as lax
 import jax.numpy as jnp
 
-from . import pl, pltpu
+from . import make_tpu_compiler_params, pl, pltpu
 
 
 _LOG2E = 1.4426950408889634
@@ -80,7 +80,9 @@ def _attnres_fwd_pallas(
         grid=(n_tiles,),
         in_specs=in_specs,
         out_specs=pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=make_tpu_compiler_params(
+            ("parallel",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
         interpret=interpret_arg,
     )(*srcs_pad, q_8w)
 
@@ -176,7 +178,9 @@ def _attnres_bwd_pallas(
         in_specs=in_specs,
         out_specs=out_specs,
         scratch_shapes=(pltpu.VMEM((8, W), jnp.float32),),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        compiler_params=make_tpu_compiler_params(
+            ("arbitrary",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
         interpret=interpret_arg,
     )(*srcs_pad, dy_pad, q_8w)
 
@@ -222,19 +226,24 @@ def make_attnres_fused_op(*, interpret: bool = False):
             )
             q_8w = jnp.broadcast_to(q_param.astype(jnp.bfloat16)[None, :], (8, W))
             y_pad = _attnres_fwd_pallas(srcs_pad, q_8w, eps=eps, m_tile=m_tile, interpret=interpret)
-            return y_pad[:m_raw].reshape(B, S, W), (srcs_pad, q_8w, B, S, m_tile)
+            dt_carriers = (
+                tuple(jnp.empty((0,), dtype=s.dtype) for s in srcs),
+                jnp.empty((0,), dtype=q_param.dtype),
+            )
+            return y_pad[:m_raw].reshape(B, S, W), (srcs_pad, q_8w, dt_carriers)
 
         def _bwd(eps, res, dy):
-            srcs_pad, q_8w, B, S, m_tile = res
-            W = srcs_pad[0].shape[1]
+            srcs_pad, q_8w, dt_carriers = res
+            dt_srcs, dt_q = dt_carriers
+            B, S, W = dy.shape
             m_raw = B * S
-            m_pad = srcs_pad[0].shape[0]
+            m_tile, m_pad = _choose_tile(m_raw)
             dy_flat = dy.reshape(m_raw, W).astype(jnp.bfloat16)
             if m_pad > m_raw:
                 dy_flat = jnp.pad(dy_flat, ((0, m_pad - m_raw), (0, 0)))
             outs = _attnres_bwd_pallas(srcs_pad, dy_flat, q_8w, eps=eps, m_tile=m_tile, interpret=interpret)
-            d_srcs = tuple(outs[k][:m_raw].reshape(B, S, W) for k in range(M))
-            d_q = jnp.sum(outs[M], axis=0).astype(q_8w.dtype)
+            d_srcs = tuple(outs[k][:m_raw].reshape(B, S, W).astype(dt_srcs[k].dtype) for k in range(M))
+            d_q = jnp.sum(outs[M], axis=0).astype(dt_q.dtype)
             return d_srcs + (d_q,)
 
         _op.defvjp(_fwd, _bwd)

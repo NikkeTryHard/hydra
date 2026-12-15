@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -230,9 +231,22 @@ def load_safetensors_params(
     return params
 
 
-def save_safetensors_params(path: str | Path, params: ParamsDict) -> None:
-    """Save JAX FP32 master parameters as a CUDA-compatible F32 safetensors checkpoint."""
+def params_to_numpy_f32(params: ParamsDict) -> dict[str, np.ndarray]:
+    """Single batched device_get of a parameter dict into contiguous host float32 numpy arrays."""
+    clean = {k: v for k, v in params.items() if not k.startswith("_")}
+    host = jax.device_get(clean)
+    return {k: np.asarray(v, dtype=np.float32) for k, v in host.items()}
+
+
+def save_safetensors_numpy(path: str | Path, np_dict: dict[str, np.ndarray]) -> None:
+    """Atomically write host float32 numpy arrays to a CUDA-compatible F32 safetensors file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np_dict = {k: np.asarray(jax.device_get(v), dtype=np.float32) for k, v in params.items()}
-    st_save_numpy(np_dict, str(path))
+    tmp_path = path.with_name(path.name + ".tmp")
+    st_save_numpy(np_dict, str(tmp_path))
+    os.replace(tmp_path, path)
+
+
+def save_safetensors_params(path: str | Path, params: ParamsDict) -> None:
+    """Save JAX FP32 master parameters as a CUDA-compatible F32 safetensors checkpoint."""
+    save_safetensors_numpy(path, params_to_numpy_f32(params))

@@ -20,11 +20,13 @@ Architecture:
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from typing import Any, NamedTuple
 
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
 
@@ -48,8 +50,7 @@ from .rl_loss import (
     privq_fork_pair_loss,
     privq_minibatch_loss,
     privq_tv_loss,
-    sample_gumbel_actions,
-    segment_log_softmax,
+    sample_gumbel_actions_dense_bk,
 )
 from .tpu_buffers import (
     CriticReplayGroup,
@@ -213,6 +214,8 @@ class Hydra3TpuTrainer:
         self.critic_opt_steps = 0
         self.total_fork_pairs = 0
         self.total_decisions = 0
+        self.hanchans_total = 0
+        self.kyokus_total = 0
         self._win_gen_ms: deque[float] = deque(maxlen=20)
         self._win_agn: deque[float] = deque(maxlen=20)
         self._win_cgn: deque[float] = deque(maxlen=20)
@@ -232,6 +235,16 @@ class Hydra3TpuTrainer:
         )
         self._compile_fns()
 
+    def _with_actor_ro(self, params: ParamsDict) -> ParamsDict:
+        if self._pack_actor_ro is not None:
+            return {**params, "_stacked_rollout_w": self._pack_actor_ro(params)}
+        return params
+
+    def _with_privq_ro(self, params: ParamsDict) -> ParamsDict:
+        if self._pack_privq_ro is not None:
+            return {**params, "_stacked_rollout_w": self._pack_privq_ro(params)}
+        return params
+
     def _compile_fns(self) -> None:
         actor_cfg = self.actor_cfg
         privq_cfg = self.privq_cfg
@@ -247,6 +260,31 @@ class Hydra3TpuTrainer:
         n_grp_mb = steps_per_mb // K
         inv_ngrp = jnp.float32(1.0 / float(n_grp_mb))
 
+        # Pre-stacked 6-layer rollout weight packers (eliminates 192x/gen 26.1 MiB weight stacking!)
+        mega = rkops.get("rollout_mega_6l")
+        can_pack_a = (
+            mega is not None
+            and hasattr(mega, "pack_weights")
+            and actor_cfg.depth == 6
+            and actor_cfg.rec_loops == 1
+            and actor_cfg.enable_attn_res
+            and actor_cfg.enable_graph_bias
+        )
+        can_pack_q = (
+            mega is not None
+            and hasattr(mega, "pack_weights")
+            and privq_cfg.depth == 6
+            and privq_cfg.rec_loops == 1
+            and privq_cfg.enable_attn_res
+            and privq_cfg.enable_graph_bias
+        )
+        self._pack_actor_ro = jax.jit(lambda p: mega.pack_weights(p, actor_cfg)) if can_pack_a else None
+        self._pack_privq_ro = jax.jit(lambda p: mega.pack_weights(p, privq_cfg)) if can_pack_q else None
+
+        use_compact_league = Bc >= 64
+        B_hero = min(Bc, ((int(math.ceil(Bc * 0.85)) + 11) // 12) * 12) if use_compact_league else Bc
+        B_opp = min(Bc, ((int(math.ceil(Bc * 0.375)) + 11) // 12) * 12) if use_compact_league else Bc
+
         @jax.jit
         def pack_group_fn(
             pkts_tuple: tuple[CohortPacket, ...],
@@ -256,10 +294,10 @@ class Hydra3TpuTrainer:
         ) -> tuple[CohortPacket, jax.Array, jax.Array, jax.Array]:
             pkt_k = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *pkts_tuple)
             ch_k = jnp.stack(ch_tuple, axis=0)
-            old_k = jnp.stack(old_tuple, axis=0)
+            old_k = jnp.stack(old_tuple, axis=0)      # [K, Bc, 32]
             hero_k = jnp.stack(hero_tuple, axis=0)
             pkt_m, ch_m = _pack_k_packets(pkt_k, ch_k, Bc)
-            return pkt_m, ch_m, old_k.reshape(K * old_k.shape[1]), hero_k.reshape(B_micro)
+            return pkt_m, ch_m, old_k.reshape(B_micro, 32), hero_k.reshape(B_micro)
 
         @jax.jit
         def make_critic_group_fn(
@@ -298,16 +336,17 @@ class Hydra3TpuTrainer:
                 cand_game_id=pkt.cand_game_id,
                 cand_offsets=pkt.cand_offsets,
                 legal_counts=pkt.legal_counts,
+                return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
                 kernel_ops=rkops,
             )
             assert out.action_logits is not None
-            ch_local, ch_flat, old_logp, _ = sample_gumbel_actions(
-                rng_key, out.action_logits, pkt.cand_game_id, pkt.cand_offsets, pkt.legal_counts, Bc
+            ch_local, ch_flat, old_logp_bk, _ = sample_gumbel_actions_dense_bk(
+                rng_key, out.action_logits, pkt.cand_offsets, pkt.legal_counts
             )
             hero_all = jnp.ones((Bc,), dtype=jnp.bool_)
-            return ch_local, ch_flat, old_logp, hero_all
+            return ch_local, ch_flat, old_logp_bk, hero_all
 
         @jax.jit
         def rollout_step_league_fn(
@@ -317,43 +356,60 @@ class Hydra3TpuTrainer:
             rng_key: jax.Array,
             frozen_seat: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-            """Commit-A exact frozen-seat rollout: true executed action + true behavior logp."""
-            act_out = forward_model(
-                actor_params,
-                actor_cfg,
-                pkt.tok_pub_bf16,
-                events_u32=pkt.events_u32,
-                event_lens=pkt.event_lens,
-                desc_i8=pkt.desc_compact,
-                cand_game_id=pkt.cand_game_id,
-                cand_offsets=pkt.cand_offsets,
-                legal_counts=pkt.legal_counts,
-                skip_value_head=True,
-                skip_belief_heads=True,
-                kernel_ops=rkops,
-            )
-            opp_out = forward_model(
-                opp_params,
-                actor_cfg,
-                pkt.tok_pub_bf16,
-                events_u32=pkt.events_u32,
-                event_lens=pkt.event_lens,
-                desc_i8=pkt.desc_compact,
-                cand_game_id=pkt.cand_game_id,
-                cand_offsets=pkt.cand_offsets,
-                legal_counts=pkt.legal_counts,
-                skip_value_head=True,
-                skip_belief_heads=True,
-                kernel_ops=rkops,
-            )
+            """Commit-A exact 1/4 frozen-seat rollout with compacted static-shape partitioning."""
             is_frozen_b = pkt.actor_seat == frozen_seat
-            g = pkt.cand_game_id.astype(jnp.int32)
-            is_frozen_c = (g < Bc) & is_frozen_b[jnp.minimum(g, Bc - 1)]
-            eff_logits = jnp.where(is_frozen_c, opp_out.action_logits, act_out.action_logits)
-            ch_local, ch_flat, beh_logp, _ = sample_gumbel_actions(
-                rng_key, eff_logits, pkt.cand_game_id, pkt.cand_offsets, pkt.legal_counts, Bc
+
+            def _full_eval(_):
+                act_o = forward_model(
+                    actor_params, actor_cfg, pkt.tok_pub_bf16,
+                    events_u32=pkt.events_u32, event_lens=pkt.event_lens,
+                    desc_i8=pkt.desc_compact, cand_game_id=pkt.cand_game_id,
+                    cand_offsets=pkt.cand_offsets, legal_counts=pkt.legal_counts,
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                )
+                opp_o = forward_model(
+                    opp_params, actor_cfg, pkt.tok_pub_bf16,
+                    events_u32=pkt.events_u32, event_lens=pkt.event_lens,
+                    desc_i8=pkt.desc_compact, cand_game_id=pkt.cand_game_id,
+                    cand_offsets=pkt.cand_offsets, legal_counts=pkt.legal_counts,
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                )
+                return jnp.where(is_frozen_b[:, None], opp_o.action_logits, act_o.action_logits)
+
+            if use_compact_league:
+                n_opp = jnp.sum(is_frozen_b.astype(jnp.int32))
+                n_hero = Bc - n_opp
+                fits = (n_hero <= B_hero) & (n_opp <= B_opp)
+
+                def _compact_eval(_):
+                    idx_h = jnp.argsort(is_frozen_b.astype(jnp.int32))[:B_hero]
+                    idx_o = jnp.argsort((~is_frozen_b).astype(jnp.int32))[:B_opp]
+                    h_sub = forward_model(
+                        actor_params, actor_cfg, pkt.tok_pub_bf16[idx_h],
+                        events_u32=pkt.events_u32[idx_h], event_lens=pkt.event_lens[idx_h],
+                        desc_i8=pkt.desc_compact, cand_game_id=pkt.cand_game_id,
+                        cand_offsets=pkt.cand_offsets[idx_h], legal_counts=pkt.legal_counts[idx_h],
+                        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                    ).action_logits
+                    o_sub = forward_model(
+                        opp_params, actor_cfg, pkt.tok_pub_bf16[idx_o],
+                        events_u32=pkt.events_u32[idx_o], event_lens=pkt.event_lens[idx_o],
+                        desc_i8=pkt.desc_compact, cand_game_id=pkt.cand_game_id,
+                        cand_offsets=pkt.cand_offsets[idx_o], legal_counts=pkt.legal_counts[idx_o],
+                        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                    ).action_logits
+                    l_h = jnp.zeros((Bc, 32), dtype=jnp.float32).at[idx_h].set(h_sub)
+                    l_o = jnp.zeros((Bc, 32), dtype=jnp.float32).at[idx_o].set(o_sub)
+                    return jnp.where(is_frozen_b[:, None], l_o, l_h)
+
+                eff_logits_bk = lax.cond(fits, _compact_eval, _full_eval, None)
+            else:
+                eff_logits_bk = _full_eval(None)
+
+            ch_local, ch_flat, beh_logp_bk, _ = sample_gumbel_actions_dense_bk(
+                rng_key, eff_logits_bk, pkt.cand_offsets, pkt.legal_counts
             )
-            return ch_local, ch_flat, beh_logp, ~is_frozen_b
+            return ch_local, ch_flat, beh_logp_bk, ~is_frozen_b
 
         @jax.jit
         def sweep_group_fn(
@@ -361,8 +417,9 @@ class Hydra3TpuTrainer:
             privq_ema: ParamsDict,
             pkt_m: CohortPacket,
             ch_m: jax.Array,
-            old_m: jax.Array,
+            old_m: jax.Array,  # [B_micro, 32] f32
         ):
+            """Zero-SparseCore dense [B_micro, 32] Dual-EMA Sweep + Split-Stem PrivQ."""
             a_out = forward_model(
                 actor_ema,
                 actor_cfg,
@@ -373,36 +430,41 @@ class Hydra3TpuTrainer:
                 cand_game_id=pkt_m.cand_game_id,
                 cand_offsets=pkt_m.cand_offsets,
                 legal_counts=pkt_m.legal_counts,
+                return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
                 kernel_ops=rkops,
             )
-            ema_lp_m, _ = segment_log_softmax(a_out.action_logits, pkt_m.cand_game_id, B_micro)
+            slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            valid_bk = slot_k < pkt_m.legal_counts.astype(jnp.int32)[:, None]
+            ema_masked = jnp.where(valid_bk, a_out.action_logits, -1.0e30)
+            ema_lp_bk = jnp.where(valid_bk, jax.nn.log_softmax(ema_masked, axis=-1), -1.0e30)
 
-            tok_priv = jnp.concatenate([pkt_m.tok_pub_bf16, pkt_m.priv_extra_bf16], axis=-1)
             q_out = forward_model(
                 privq_ema,
                 privq_cfg,
-                tok_priv,
+                pkt_m.tok_pub_bf16,
+                tokens_priv_extra_bf16=pkt_m.priv_extra_bf16,
                 events_u32=pkt_m.events_u32,
                 event_lens=pkt_m.event_lens,
                 desc_i8=pkt_m.desc_compact,
                 cand_game_id=pkt_m.cand_game_id,
                 cand_offsets=pkt_m.cand_offsets,
                 legal_counts=pkt_m.legal_counts,
+                return_dense_bk=True,
                 u4=u4,
                 skip_value_head=True,
                 skip_belief_heads=True,
                 kernel_ops=rkops,
             )
-            q_priv_m = q_out.action_logits
-            valid_c = pkt_m.cand_game_id < B_micro
-            p_old = jnp.where(valid_c, jnp.exp(old_m), 0.0)
-            z_old = jax.ops.segment_sum(p_old, pkt_m.cand_game_id, num_segments=B_micro + 1)[:B_micro]
-            v_num = jax.ops.segment_sum(p_old * q_priv_m, pkt_m.cand_game_id, num_segments=B_micro + 1)[:B_micro]
+            q_priv_bk = q_out.action_logits  # [B_micro, 32] f32
+            p_old_bk = jnp.where(valid_bk, jnp.exp(old_m), 0.0)
+            z_old = jnp.sum(p_old_bk, axis=-1)
+            v_num = jnp.sum(p_old_bk * q_priv_bk, axis=-1)
             v_exp_m = jnp.where(z_old > 1.0e-7, v_num / jnp.maximum(z_old, 1.0e-30), v_num)
-            q_ch_m = q_priv_m[ch_m]
-            return ema_lp_m, q_priv_m, v_exp_m.reshape(K, Bc), q_ch_m.reshape(K, Bc)
+            ch_local_m = jnp.clip(ch_m.astype(jnp.int32) - pkt_m.cand_offsets.astype(jnp.int32), 0, 31)
+            q_ch_m = q_priv_bk[jnp.arange(B_micro, dtype=jnp.int32), ch_local_m]
+            return ema_lp_bk, q_priv_bk, v_exp_m.reshape(K, Bc), q_ch_m.reshape(K, Bc)
 
         @jax.jit
         def boot_and_gae_fn(
@@ -411,7 +473,8 @@ class Hydra3TpuTrainer:
             outcomes_tb: StepOutcome,
             v_exp_all: jax.Array,
             q_ch_all: jax.Array,
-            boot_tok_priv: jax.Array,
+            boot_tok_pub: jax.Array,
+            boot_priv_ex: jax.Array,
             boot_events: jax.Array,
             boot_lens: jax.Array,
             boot_seat: jax.Array,
@@ -423,7 +486,8 @@ class Hydra3TpuTrainer:
             out_b = forward_model(
                 privq_ema,
                 privq_cfg,
-                boot_tok_priv.reshape(B_tot, 39, 104),
+                boot_tok_pub.reshape(B_tot, 39, 96),
+                tokens_priv_extra_bf16=boot_priv_ex.reshape(B_tot, 39, 8),
                 events_u32=boot_events.reshape(B_tot, 72),
                 event_lens=boot_lens.reshape(B_tot),
                 skip_value_head=False,
@@ -485,101 +549,193 @@ class Hydra3TpuTrainer:
                 _unmerge_c(gae_out.hlgauss_mask),
             )
 
-        @jax.jit(donate_argnums=(0,))
-        def actor_accum_fn(
-            g_acc: ParamsDict,
+        @jax.jit(donate_argnums=(0, 1))
+        def actor_mb_step_fn(
             actor_params: ParamsDict,
-            pkt_m: CohortPacket,
-            ch_m: jax.Array,
-            old_m: jax.Array,
-            ema_m: jax.Array,
-            q_m: jax.Array,
-            hero_m: jax.Array,
-            adv_k: jax.Array,
-            rk4_k: jax.Array,
-            hlg_k: jax.Array,
-            hlgm_k: jax.Array,
+            actor_opt: OptState,
+            pkts_mb: CohortPacket,
+            ch_mb: jax.Array,
+            old_mb: jax.Array,
+            ema_mb: jax.Array,
+            q_mb: jax.Array,
+            hero_mb: jax.Array,
+            adv_mb: jax.Array,
+            rk4_mb: jax.Array,
+            hlg_mb: jax.Array,
+            hlgm_mb: jax.Array,
             alpha_q: jax.Array,
             ent_scale: jax.Array,
             kl_unif: jax.Array,
+            lr: jax.Array,
         ):
-            def _loss_fn(p):
-                return actor_minibatch_loss(
-                    p,
-                    actor_cfg,
-                    rl_cfg,
-                    tokens_bf16=pkt_m.tok_pub_bf16,
-                    events_u32=pkt_m.events_u32,
-                    event_lens=pkt_m.event_lens,
-                    desc_i8=pkt_m.desc_compact,
-                    cand_game_id=pkt_m.cand_game_id,
-                    cand_offsets=pkt_m.cand_offsets,
-                    legal_counts=pkt_m.legal_counts,
-                    chosen_flat=ch_m,
-                    old_logp=old_m,
-                    ema_logp=ema_m,
-                    q_priv=q_m,
-                    adv_td=adv_k.reshape(B_micro),
-                    hero_mask=hero_m,
-                    rank4_soft_tgt=rk4_k.reshape(B_micro, 4, 4),
-                    hlgauss_tgt=hlg_k.reshape(B_micro),
-                    hlgauss_mask=hlgm_k.reshape(B_micro),
-                    b1_target_u8=pkt_m.b1_cd1_u8,
-                    b2_wait_u64=pkt_m.b2_wait_u32,
-                    b2_danger_u64=pkt_m.b2_danger_u32,
-                    alpha_q=alpha_q,
-                    ent_scale=ent_scale,
-                    kl_unif_beta=kl_unif,
-                    kernel_ops=kops,
-                )
+            """Fused lax.scan microbatch accumulation + MuonV72/Cautious-AdamW step in ONE HLO!"""
 
-            (_, aux), grads = jax.value_and_grad(_loss_fn, has_aux=True)(actor_params)
-            g_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc, grads)
-            return g_new, aux
+            def _scan_body(g_acc, xs):
+                pkt_m, ch_m, old_m, ema_m, q_m, hero_m, adv_k, rk4_k, hlg_k, hlgm_k = xs
 
-        @jax.jit(donate_argnums=(0, 2))
-        def actor_opt_fn(actor_params: ParamsDict, grads: ParamsDict, actor_opt: OptState, lr: jax.Array):
+                def _loss_fn(p):
+                    return actor_minibatch_loss(
+                        p,
+                        actor_cfg,
+                        rl_cfg,
+                        tokens_bf16=pkt_m.tok_pub_bf16,
+                        events_u32=pkt_m.events_u32,
+                        event_lens=pkt_m.event_lens,
+                        desc_i8=pkt_m.desc_compact,
+                        cand_game_id=pkt_m.cand_game_id,
+                        cand_offsets=pkt_m.cand_offsets,
+                        legal_counts=pkt_m.legal_counts,
+                        chosen_flat=ch_m,
+                        old_logp=old_m,
+                        ema_logp=ema_m,
+                        q_priv=q_m,
+                        adv_td=adv_k.reshape(B_micro),
+                        hero_mask=hero_m,
+                        rank4_soft_tgt=rk4_k.reshape(B_micro, 4, 4),
+                        hlgauss_tgt=hlg_k.reshape(B_micro),
+                        hlgauss_mask=hlgm_k.reshape(B_micro),
+                        b1_target_u8=pkt_m.b1_cd1_u8,
+                        b2_wait_u64=pkt_m.b2_wait_u32,
+                        b2_danger_u64=pkt_m.b2_danger_u32,
+                        alpha_q=alpha_q,
+                        ent_scale=ent_scale,
+                        kl_unif_beta=kl_unif,
+                        kernel_ops=kops,
+                    )
+
+                (_, aux), grads = jax.value_and_grad(_loss_fn, has_aux=True)(actor_params)
+                g_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc, grads)
+                return g_new, aux
+
+            g_init = jax.tree.map(jnp.zeros_like, actor_params)
+            g_acc, aux_stack = lax.scan(
+                _scan_body,
+                g_init,
+                (pkts_mb, ch_mb, old_mb, ema_mb, q_mb, hero_mb, adv_mb, rk4_mb, hlg_mb, hlgm_mb),
+            )
+            mb_aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux_stack)
             new_p, new_opt, om = optimizer_step(
-                actor_params, grads, actor_opt, actor_cfg,
+                actor_params, g_acc, actor_opt, actor_cfg,
                 lr=lr, region_b_wd=rl_cfg.actor_anchor_wd, rl_cfg=rl_cfg,
             )
-            return new_p, new_opt, om.grad_norm_total, om.nonfinite
+            return (
+                new_p,
+                new_opt,
+                mb_aux,
+                om.grad_norm_total,
+                om.grad_norm_region_a,
+                om.grad_norm_region_b,
+                om.nonfinite,
+            )
 
-        @jax.jit(donate_argnums=(0,))
-        def critic_accum_fn(
-            g_acc: ParamsDict,
+        def _critic_scan_accum(privq_params: ParamsDict, cg_mb: CriticReplayGroup):
+            def _scan_body(g_acc, cg: CriticReplayGroup):
+                def _loss_fn(p):
+                    return privq_minibatch_loss(
+                        p,
+                        privq_cfg,
+                        rl_cfg,
+                        tokens_priv_bf16=cg.tok_pub_bf16,
+                        tokens_priv_extra_bf16=cg.priv_extra_bf16,
+                        events_u32=cg.events_u32,
+                        event_lens=cg.event_lens,
+                        chosen_desc_i8=cg.chosen_desc_i8,
+                        returns=cg.returns,
+                        rank4_soft_tgt=cg.rank4_soft_tgt,
+                        hlgauss_tgt=cg.hlgauss_tgt,
+                        hlgauss_mask=cg.hlgauss_mask,
+                        u4=u4,
+                        kernel_ops=kops,
+                    )
+
+                (_, aux), grads = jax.value_and_grad(_loss_fn, has_aux=True)(privq_params)
+                g_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc, grads)
+                return g_new, aux
+
+            g_init = jax.tree.map(jnp.zeros_like, privq_params)
+            g_acc, aux_stack = lax.scan(_scan_body, g_init, cg_mb)
+            mb_aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux_stack)
+            return g_acc, mb_aux
+
+        @jax.jit(donate_argnums=(0, 1))
+        def critic_mb_step_plain_fn(
             privq_params: ParamsDict,
-            cg: CriticReplayGroup,
-            scale: jax.Array,
+            privq_opt: OptState,
+            cg_mb: CriticReplayGroup,
+            lr: jax.Array,
         ):
-            tok_priv = jnp.concatenate([cg.tok_pub_bf16, cg.priv_extra_bf16], axis=-1)
+            """Fused lax.scan critic accumulation + MuonV72/Cautious-AdamW step in ONE HLO!"""
+            g_acc, mb_aux = _critic_scan_accum(privq_params, cg_mb)
+            new_p, new_opt, om = optimizer_step(
+                privq_params, g_acc, privq_opt, privq_cfg,
+                lr=lr, region_b_wd=rl_cfg.critic_wd, rl_cfg=rl_cfg,
+            )
+            return (
+                new_p,
+                new_opt,
+                mb_aux,
+                om.grad_norm_total,
+                om.grad_norm_region_a,
+                om.grad_norm_region_b,
+                om.nonfinite,
+            )
 
-            def _loss_fn(p):
-                return privq_minibatch_loss(
-                    p,
-                    privq_cfg,
-                    rl_cfg,
-                    tokens_priv_bf16=tok_priv,
-                    events_u32=cg.events_u32,
-                    event_lens=cg.event_lens,
-                    chosen_desc_i8=cg.chosen_desc_i8,
-                    returns=cg.returns,
-                    rank4_soft_tgt=cg.rank4_soft_tgt,
-                    hlgauss_tgt=cg.hlgauss_tgt,
-                    hlgauss_mask=cg.hlgauss_mask,
-                    u4=u4,
-                    kernel_ops=kops,
-                )
+        @jax.jit(donate_argnums=(0, 1))
+        def critic_mb_step_tv_fn(
+            privq_params: ParamsDict,
+            privq_opt: OptState,
+            cg_mb: CriticReplayGroup,
+            tv_mb: tuple[jax.Array, ...],
+            tv_weight: jax.Array,
+            lr: jax.Array,
+        ):
+            """Fused lax.scan critic + G1-TV co-accumulation + MuonV72 step in ONE HLO!"""
+            g_acc, mb_aux = _critic_scan_accum(privq_params, cg_mb)
 
-            (_, aux), grads = jax.value_and_grad(_loss_fn, has_aux=True)(privq_params)
-            g_new = jax.tree.map(lambda a, g: a + g * scale, g_acc, grads)
-            return g_new, aux
+            def _tv_body(g_a, tv_item):
+                tok_pub, priv_ex, events, ev_lens, ch_desc, term_ret, term_rk4 = tv_item
+
+                def _tv_loss(p):
+                    return privq_tv_loss(
+                        p, privq_cfg, rl_cfg,
+                        tokens_priv_bf16=tok_pub, tokens_priv_extra_bf16=priv_ex,
+                        events_u32=events, event_lens=ev_lens, chosen_desc_i8=ch_desc,
+                        term_returns=term_ret, term_rank4_onehot=term_rk4, u4=u4, kernel_ops=kops,
+                    )
+
+                (_, aux), grads = jax.value_and_grad(_tv_loss, has_aux=True)(privq_params)
+                return jax.tree.map(lambda a, g: a + g * tv_weight, g_a, grads), aux
+
+            g_acc, tv_aux_stack = lax.scan(_tv_body, g_acc, tv_mb)
+            tv_aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), tv_aux_stack)
+            new_p, new_opt, om = optimizer_step(
+                privq_params, g_acc, privq_opt, privq_cfg,
+                lr=lr, region_b_wd=rl_cfg.critic_wd, rl_cfg=rl_cfg,
+            )
+            return (
+                new_p,
+                new_opt,
+                mb_aux,
+                tv_aux,
+                om.grad_norm_total,
+                om.grad_norm_region_a,
+                om.grad_norm_region_b,
+                om.nonfinite,
+            )
+
+        @jax.jit
+        def critic_mb_accum_scan_fn(
+            privq_params: ParamsDict,
+            cg_mb: CriticReplayGroup,
+        ):
+            return _critic_scan_accum(privq_params, cg_mb)
 
         @jax.jit(donate_argnums=(0,))
         def critic_tv_accum_fn(
             g_acc: ParamsDict,
             privq_params: ParamsDict,
-            tok_priv: jax.Array,
+            tok_pub: jax.Array,
+            priv_ex: jax.Array,
             events: jax.Array,
             ev_lens: jax.Array,
             ch_desc: jax.Array,
@@ -590,7 +746,8 @@ class Hydra3TpuTrainer:
             def _loss_fn(p):
                 return privq_tv_loss(
                     p, privq_cfg, rl_cfg,
-                    tokens_priv_bf16=tok_priv, events_u32=events, event_lens=ev_lens,
+                    tokens_priv_bf16=tok_pub, tokens_priv_extra_bf16=priv_ex,
+                    events_u32=events, event_lens=ev_lens,
                     chosen_desc_i8=ch_desc, term_returns=term_ret, term_rank4_onehot=term_rk4,
                     u4=u4, kernel_ops=kops,
                 )
@@ -602,7 +759,8 @@ class Hydra3TpuTrainer:
         @jax.jit
         def tv_unif_eval_fn(
             privq_ema: ParamsDict,
-            tok_priv: jax.Array,
+            tok_pub: jax.Array,
+            priv_ex: jax.Array,
             events: jax.Array,
             ev_lens: jax.Array,
             ch_desc: jax.Array,
@@ -611,7 +769,8 @@ class Hydra3TpuTrainer:
         ):
             _, aux = privq_tv_loss(
                 privq_ema, privq_cfg, rl_cfg,
-                tokens_priv_bf16=tok_priv, events_u32=events, event_lens=ev_lens,
+                tokens_priv_bf16=tok_pub, tokens_priv_extra_bf16=priv_ex,
+                events_u32=events, event_lens=ev_lens,
                 chosen_desc_i8=ch_desc, term_returns=term_ret, term_rank4_onehot=term_rk4,
                 u4=u4, kernel_ops=rkops,
             )
@@ -637,6 +796,29 @@ class Hydra3TpuTrainer:
             return out.action_logits  # [Bc, 32] f32
 
         @jax.jit
+        def fork_greedy_step_fn(
+            actor_ema: ParamsDict,
+            tok_u16: jax.Array,
+            ev: jax.Array,
+            el: jax.Array,
+            desc: jax.Array,
+            gid: jax.Array,
+            offs: jax.Array,
+            lcs: jax.Array,
+        ) -> jax.Array:
+            """On-TPU masked argmax for CRN fork ticks 1..15 (transfers [Bc] i32 = 2 KB vs 64 KB!)."""
+            tok = jax.lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+            out = forward_model(
+                actor_ema, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
+                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
+                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+            )
+            slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
+            masked = jnp.where(valid_bk, out.action_logits, -1.0e30)
+            return jnp.argmax(masked, axis=-1).astype(jnp.int32)
+
+        @jax.jit
         def fork_boot_val_fn(
             privq_ema: ParamsDict,
             tok_pub_u16: jax.Array,
@@ -646,15 +828,11 @@ class Hydra3TpuTrainer:
             cur_seat: jax.Array,     # [Bc] i32
             hero_seat: jax.Array,    # [Bc] i32 (original fork root hero seat!)
         ) -> jax.Array:
-            tok_priv = jnp.concatenate(
-                [
-                    jax.lax.bitcast_convert_type(tok_pub_u16, jnp.bfloat16),
-                    jax.lax.bitcast_convert_type(priv_ex_u16, jnp.bfloat16),
-                ],
-                axis=-1,
-            )
+            tok_pub = jax.lax.bitcast_convert_type(tok_pub_u16, jnp.bfloat16)
+            priv_ex = jax.lax.bitcast_convert_type(priv_ex_u16, jnp.bfloat16)
             out = forward_model(
-                privq_ema, privq_cfg, tok_priv, events_u32=ev, event_lens=el,
+                privq_ema, privq_cfg, tok_pub, tokens_priv_extra_bf16=priv_ex,
+                events_u32=ev, event_lens=el,
                 skip_value_head=False, skip_belief_heads=True, kernel_ops=rkops,
             )
             rp_rel = jax.nn.softmax(out.rank4_logits, axis=-1)  # [Bc, 4, 4]
@@ -666,7 +844,8 @@ class Hydra3TpuTrainer:
         def critic_fork_accum_fn(
             g_acc: ParamsDict,
             privq_params: ParamsDict,
-            tok_priv: jax.Array,
+            tok_pub: jax.Array,
+            priv_ex: jax.Array,
             ev: jax.Array,
             el: jax.Array,
             desc_ch: jax.Array,
@@ -679,7 +858,8 @@ class Hydra3TpuTrainer:
             def _loss_fn(p):
                 return privq_fork_pair_loss(
                     p, privq_cfg, rl_cfg,
-                    tokens_priv_bf16=tok_priv, events_u32=ev, event_lens=el,
+                    tokens_priv_bf16=tok_pub, tokens_priv_extra_bf16=priv_ex,
+                    events_u32=ev, event_lens=el,
                     desc_ch_i8=desc_ch, desc_alt_i8=desc_alt, dg_target=dg_tgt,
                     valid_pair=valid_p, unif_mask=unif_m, u4=u4, kernel_ops=kops,
                 )
@@ -694,7 +874,14 @@ class Hydra3TpuTrainer:
                 privq_params, grads, privq_opt, privq_cfg,
                 lr=lr, region_b_wd=rl_cfg.critic_wd, rl_cfg=rl_cfg,
             )
-            return new_p, new_opt, om.grad_norm_total, om.nonfinite
+            return (
+                new_p,
+                new_opt,
+                om.grad_norm_total,
+                om.grad_norm_region_a,
+                om.grad_norm_region_b,
+                om.nonfinite,
+            )
 
         self._pack_group = pack_group_fn
         self._make_critic_group = make_critic_group_fn
@@ -702,28 +889,29 @@ class Hydra3TpuTrainer:
         self._rollout_step_league = rollout_step_league_fn
         self._sweep_group = sweep_group_fn
         self._boot_and_gae = boot_and_gae_fn
-        self._actor_accum = actor_accum_fn
-        self._actor_opt = actor_opt_fn
-        self._critic_accum = critic_accum_fn
+        self._actor_mb_step = actor_mb_step_fn
+        self._critic_mb_step_plain = critic_mb_step_plain_fn
+        self._critic_mb_step_tv = critic_mb_step_tv_fn
+        self._critic_mb_accum_scan = critic_mb_accum_scan_fn
         self._critic_tv_accum = critic_tv_accum_fn
         self._tv_unif_eval = tv_unif_eval_fn
         self._fork_policy_step = fork_policy_step_fn
+        self._fork_greedy_step = fork_greedy_step_fn
         self._fork_boot_val = fork_boot_val_fn
         self._critic_fork_accum = critic_fork_accum_fn
         self._critic_opt = critic_opt_fn
         self._ema_fn = jax.jit(lambda e, m, b: update_ema(e, m, b), donate_argnums=(0,))
-        self._zero_tree = jax.jit(lambda p: jax.tree.map(jnp.zeros_like, p))
-        self._avg_aux = jax.jit(lambda xs: jax.tree.map(lambda *v: sum(v) * inv_ngrp, *xs))
         self._inv_ngrp = inv_ngrp
 
     def _run_crn_forks(
         self,
-        state: TrainState,
+        actor_ema_ro: ParamsDict,
+        privq_ema_ro: ParamsDict,
         pool: Any,
         gen: int,
         num_pairs: int,
         unif_mask_np: np.ndarray,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Materialize rollout-wide saved states into cohort 2 and run paired cross-kyoku CRN forks."""
         Bc = self.rl_cfg.batch_per_cohort
         P = int(num_pairs)
@@ -749,7 +937,7 @@ class Hydra3TpuTrainer:
             ),
             self.device,
         )
-        logits0 = np.asarray(jax.device_get(self._fork_policy_step(state.actor_ema, *d0)), dtype=np.float32)
+        logits0 = np.asarray(jax.device_get(self._fork_policy_step(actor_ema_ro, *d0)), dtype=np.float32)
 
         rng = np.random.default_rng(self.seed + gen * 31337)
         offs0 = v0["cand_offsets"]
@@ -805,7 +993,7 @@ class Hydra3TpuTrainer:
         pool.step_and_encode(2, acts0, False, False)
         _record_done(pool.views(2))
 
-        # Roll out fork_horizon - 1 greedy actor_ema ticks with exact cross-kyoku CRN walls!
+        # Roll out fork_horizon - 1 greedy actor_ema ticks via TPU-side masked argmax (2 KB transfer!)
         for _ in range(max(0, self.rl_cfg.fork_horizon - 1)):
             if np.all(done_512[: 2 * P]):
                 break
@@ -818,19 +1006,19 @@ class Hydra3TpuTrainer:
                 ),
                 self.device,
             )
-            zl = np.asarray(jax.device_get(self._fork_policy_step(state.actor_ema, *df)), dtype=np.float32)
+            ch_local = np.asarray(jax.device_get(self._fork_greedy_step(actor_ema_ro, *df)), dtype=np.int32)
             lcs = vf["legal_counts"]
             offs = vf["cand_offsets"]
             aids = vf["cand_action_id"]
             acts = np.zeros((Bc,), dtype=np.int32)
-            for g in range(2 * P):
-                if (not done_512[g]) and lcs[g] > 0:
-                    k_best = int(np.argmax(zl[g, : int(lcs[g])]))
-                    acts[g] = int(aids[int(offs[g]) + k_best])
+            alive = (~done_512[: 2 * P]) & (lcs[: 2 * P] > 0)
+            if np.any(alive):
+                aidx = np.flatnonzero(alive)
+                acts[aidx] = aids[offs[aidx] + ch_local[aidx]].astype(np.int32)
             pool.step_and_encode(2, acts, False, False)
             _record_done(pool.views(2))
 
-        # Bootstrap surviving lanes with privq_ema ValueHead
+        # Bootstrap surviving lanes with privq_ema ValueHead (split-stem + pre-stacked weights!)
         pool.encode_priv_only(2)
         vend = pool.views(2)
         db = jax.device_put(
@@ -841,7 +1029,7 @@ class Hydra3TpuTrainer:
             ),
             self.device,
         )
-        boot_v = np.asarray(jax.device_get(self._fork_boot_val(state.privq_ema, *db)), dtype=np.float32)
+        boot_v = np.asarray(jax.device_get(self._fork_boot_val(privq_ema_ro, *db)), dtype=np.float32)
         g_512 = np.where(done_512, term_ret_512, boot_v)
         dg_p = (g_512[1 : 2 * P : 2] - g_512[0 : 2 * P : 2]).astype(np.float32)
 
@@ -849,14 +1037,11 @@ class Hydra3TpuTrainer:
             (root_tok_pub, root_priv_ex, root_ev, root_el, desc_ch, desc_alt, dg_p, valid_p, unif_mask_np),
             self.device,
         )
-        tok_priv_p = jnp.concatenate(
-            [
-                jax.lax.bitcast_convert_type(d_root[0], jnp.bfloat16),
-                jax.lax.bitcast_convert_type(d_root[1], jnp.bfloat16),
-            ],
-            axis=-1,
+        return (
+            jax.lax.bitcast_convert_type(d_root[0], jnp.bfloat16),
+            jax.lax.bitcast_convert_type(d_root[1], jnp.bfloat16),
+            d_root[2], d_root[3], d_root[4], d_root[5], d_root[6], d_root[7], d_root[8],
         )
-        return tok_priv_p, d_root[2], d_root[3], d_root[4], d_root[5], d_root[6], d_root[7], d_root[8]
 
     def run_generation(
         self,
@@ -920,6 +1105,9 @@ class Hydra3TpuTrainer:
 
         rng_key = state.rng_key
         t_roll0 = time.perf_counter()
+        # Pre-pack rollout weights ONCE per generation (saves 192x 26.1 MiB weight stacking!)
+        actor_ro = self._with_actor_ro(state.actor)
+        opp_ro = self._with_actor_ro(league_opp) if use_league else None
         pending_tpu: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None] = [None] * C
 
         def _capture_and_step(cohort_idx: int, ch_local_np: np.ndarray) -> None:
@@ -999,11 +1187,12 @@ class Hydra3TpuTrainer:
                 pkt_c = cur_dev[c]
                 pkts_c[c].append(pkt_c)
                 if use_league:
+                    assert opp_ro is not None
                     ch_local_d, ch_flat_d, old_lp_d, hero_d = self._rollout_step_league(
-                        state.actor, league_opp, pkt_c, step_key, frozen_seat_j
+                        actor_ro, opp_ro, pkt_c, step_key, frozen_seat_j
                     )
                 else:
-                    ch_local_d, ch_flat_d, old_lp_d, hero_d = self._rollout_step(state.actor, pkt_c, step_key)
+                    ch_local_d, ch_flat_d, old_lp_d, hero_d = self._rollout_step(actor_ro, pkt_c, step_key)
                 ch_flat_c[c].append(ch_flat_d)
                 old_lp_c[c].append(old_lp_d)
                 hero_c[c].append(hero_d)
@@ -1021,6 +1210,9 @@ class Hydra3TpuTrainer:
 
         # 1. Fused pack + EMA/PrivQ sweep + Semi-MDP GAE
         t_sw0 = time.perf_counter()
+        actor_ema_ro = self._with_actor_ro(state.actor_ema)
+        privq_ema_ro = self._with_privq_ro(state.privq_ema)
+
         flat_pkts = [p for c in range(C) for p in pkts_c[c]]
         flat_outs_np = [o for c in range(C) for o in outs_np_c[c]]
         flat_ch = [x for c in range(C) for x in ch_flat_c[c]]
@@ -1043,7 +1235,7 @@ class Hydra3TpuTrainer:
         ema_grps, q_grps, ve_grps, qc_grps = [], [], [], []
         for g in range(n_grp_total):
             e_m, q_m, ve_k, qc_k = self._sweep_group(
-                state.actor_ema, state.privq_ema, pkts_grps[g], ch_grps[g], old_grps[g]
+                actor_ema_ro, privq_ema_ro, pkts_grps[g], ch_grps[g], old_grps[g]
             )
             ema_grps.append(e_m)
             q_grps.append(q_m)
@@ -1064,17 +1256,15 @@ class Hydra3TpuTrainer:
         v_exp_all = jnp.concatenate(ve_grps, axis=0)
         q_ch_all = jnp.concatenate(qc_grps, axis=0)
 
-        boot_tok_priv = jnp.stack(
-            [jnp.concatenate([cur_dev[c].tok_pub_bf16, cur_dev[c].priv_extra_bf16], axis=-1) for c in range(C)],
-            axis=0,
-        )
+        boot_tok_pub = jnp.stack([cur_dev[c].tok_pub_bf16 for c in range(C)], axis=0)
+        boot_priv_ex = jnp.stack([cur_dev[c].priv_extra_bf16 for c in range(C)], axis=0)
         boot_events = jnp.stack([cur_dev[c].events_u32 for c in range(C)], axis=0)
         boot_lens = jnp.stack([cur_dev[c].event_lens for c in range(C)], axis=0)
         boot_seat = jnp.stack([cur_dev[c].actor_seat for c in range(C)], axis=0)
 
         adv_td_tb, returns_tb, rk4_tgt_tb, hlg_tgt_tb, hlg_mask_tb = self._boot_and_gae(
-            state.privq_ema, actor_seat_ns, outcomes_tb, v_exp_all, q_ch_all,
-            boot_tok_priv, boot_events, boot_lens, boot_seat,
+            privq_ema_ro, actor_seat_ns, outcomes_tb, v_exp_all, q_ch_all,
+            boot_tok_pub, boot_priv_ex, boot_events, boot_lens, boot_seat,
         )
         adv_grps = [adv_td_tb[g * K : (g + 1) * K] for g in range(n_grp_total)]
         ret_grps = [returns_tb[g * K : (g + 1) * K] for g in range(n_grp_total)]
@@ -1094,15 +1284,20 @@ class Hydra3TpuTrainer:
         t_fk0 = time.perf_counter()
         fork_batch = None
         if do_forks and actual_pairs > 0:
-            fork_batch = self._run_crn_forks(state, pool, gen, actual_pairs, fork_unif_mask)
+            fork_batch = self._run_crn_forks(actor_ema_ro, privq_ema_ro, pool, gen, actual_pairs, fork_unif_mask)
         t_fork_s = time.perf_counter() - t_fk0
 
-        # 2. Actor PPO + Aux updates
+        def _stack_slice(items):
+            return jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *items)
+
+        # 2. Actor PPO + Aux updates (Fused lax.scan + optimizer_step inside ONE compiled HLO!)
         t_act0 = time.perf_counter()
         actor_p = state.actor
         actor_opt = state.actor_opt
         actor_aux: dict[str, jax.Array] = {}
         actor_gn = jnp.float32(0.0)
+        actor_gn_a = jnp.float32(0.0)
+        actor_gn_b = jnp.float32(0.0)
         actor_nf = jnp.bool_(False)
         ep0_init_kl = jnp.float32(0.0)
         if not sched["critic_only"]:
@@ -1110,34 +1305,44 @@ class Hydra3TpuTrainer:
             a_aq = jnp.float32(sched["alpha_q"])
             a_es = jnp.float32(sched["ent_scale"])
             a_ku = jnp.float32(sched["kl_unif"])
+            actor_mbs = [
+                (
+                    _stack_slice(pkts_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(ch_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(old_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(ema_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(q_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(hero_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(adv_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(rk4_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(hlg_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                    _stack_slice(hlgm_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]),
+                )
+                for mb in range(n_mb)
+            ]
             for ep in range(rl_cfg.ppo_epochs):
                 for mb in range(n_mb):
-                    g0, g1 = mb * n_grp_mb, (mb + 1) * n_grp_mb
-                    g_acc = self._zero_tree(actor_p)
-                    aux_list = []
-                    for g in range(g0, g1):
-                        g_acc, aux_g = self._actor_accum(
-                            g_acc, actor_p, pkts_grps[g], ch_grps[g], old_grps[g],
-                            ema_grps[g], q_grps[g], hero_grps[g], adv_grps[g], rk4_grps[g],
-                            hlg_grps[g], hlgm_grps[g], a_aq, a_es, a_ku,
-                        )
-                        aux_list.append(aux_g)
-                    mb_aux = self._avg_aux(aux_list)
+                    actor_p, actor_opt, mb_aux, gn_e, gna_e, gnb_e, nf_e = self._actor_mb_step(
+                        actor_p, actor_opt, *actor_mbs[mb], a_aq, a_es, a_ku, a_lr,
+                    )
                     if ep == 0 and mb == 0:
                         ep0_init_kl = mb_aux["approx_kl"]
-                    actor_p, actor_opt, gn_e, nf_e = self._actor_opt(actor_p, g_acc, actor_opt, a_lr)
                     self.actor_opt_steps += 1
                     actor_aux = mb_aux
                     actor_gn = jnp.maximum(actor_gn, gn_e)
+                    actor_gn_a = jnp.maximum(actor_gn_a, gna_e)
+                    actor_gn_b = jnp.maximum(actor_gn_b, gnb_e)
                     actor_nf = actor_nf | nf_e
         jax.block_until_ready(actor_p)
         t_actor_s = time.perf_counter() - t_act0
 
-        # 3. PrivQCritic updates (On-Policy + Co-Accumulated G1-TV + Co-Accumulated CRN Forks + Replay)
+        # 3. PrivQCritic updates (Fused lax.scan + G1-TV + CRN Forks + Replay)
         t_cr0 = time.perf_counter()
         privq_p = state.privq
         privq_opt = state.privq_opt
         privq_gn = jnp.float32(0.0)
+        privq_gn_a = jnp.float32(0.0)
+        privq_gn_b = jnp.float32(0.0)
         privq_nf = jnp.bool_(False)
         crit_aux: dict[str, jax.Array] = {}
         tv_aux: dict[str, jax.Array] = {}
@@ -1150,36 +1355,42 @@ class Hydra3TpuTrainer:
             else 0
         )
         tv_active = (self._tv_ring is not None) and (self._tv_ring.v_fill >= tv_min_fill) and (rl_cfg.tv_critic_weight > 0.0)
-        tv_w_per_pass = jnp.float32(rl_cfg.tv_critic_weight / float(max(1, rl_cfg.tv_critic_passes)))
+        tv_passes = max(1, rl_cfg.tv_critic_passes)
+        tv_w_per_pass = jnp.float32(rl_cfg.tv_critic_weight / float(tv_passes))
 
+        crit_mbs = [_stack_slice(crit_grps[mb * n_grp_mb : (mb + 1) * n_grp_mb]) for mb in range(n_mb)]
         for ep in range(rl_cfg.ppo_epochs):
             for mb in range(n_mb):
-                g0, g1 = mb * n_grp_mb, (mb + 1) * n_grp_mb
-                g_acc = self._zero_tree(privq_p)
-                aux_list = []
-                for g in range(g0, g1):
-                    g_acc, aux_g = self._critic_accum(g_acc, privq_p, crit_grps[g], self._inv_ngrp)
-                    aux_list.append(aux_g)
-
-                # Commit-D.1: Co-accumulate G1-TV directly into g_acc BEFORE MuonV72!
-                if tv_active and self._tv_ring is not None:
-                    for _ in range(max(1, rl_cfg.tv_critic_passes)):
-                        tv_b = self._tv_ring.sample_train_batch(B_micro, self.device)
-                        g_acc, tv_aux = self._critic_tv_accum(g_acc, privq_p, *tv_b, tv_w_per_pass)
-
-                # Commit-B+E: Co-accumulate paired CRN fork differential gradient BEFORE MuonV72!
-                if fork_batch is not None and ep == 0 and mb == n_mb - 1:
+                has_fork_here = (fork_batch is not None) and (ep == 0) and (mb == n_mb - 1)
+                if not has_fork_here:
+                    if tv_active and self._tv_ring is not None:
+                        tv_list = [self._tv_ring.sample_train_batch_split(B_micro, self.device) for _ in range(tv_passes)]
+                        tv_mb = _stack_slice(tv_list)
+                        privq_p, privq_opt, crit_aux, tv_aux, gn_c, gna_c, gnb_c, nf_c = self._critic_mb_step_tv(
+                            privq_p, privq_opt, crit_mbs[mb], tv_mb, tv_w_per_pass, c_lr,
+                        )
+                    else:
+                        privq_p, privq_opt, crit_aux, gn_c, gna_c, gnb_c, nf_c = self._critic_mb_step_plain(
+                            privq_p, privq_opt, crit_mbs[mb], c_lr,
+                        )
+                else:
+                    g_acc, crit_aux = self._critic_mb_accum_scan(privq_p, crit_mbs[mb])
+                    if tv_active and self._tv_ring is not None:
+                        for _ in range(tv_passes):
+                            tv_b = self._tv_ring.sample_train_batch_split(B_micro, self.device)
+                            g_acc, tv_aux = self._critic_tv_accum(g_acc, privq_p, *tv_b, tv_w_per_pass)
                     g_acc, fork_aux = self._critic_fork_accum(
                         g_acc, privq_p, *fork_batch, jnp.float32(rl_cfg.fork_pair_weight)
                     )
+                    privq_p, privq_opt, gn_c, gna_c, gnb_c, nf_c = self._critic_opt(privq_p, g_acc, privq_opt, c_lr)
 
-                privq_p, privq_opt, gn_c, nf_c = self._critic_opt(privq_p, g_acc, privq_opt, c_lr)
                 self.critic_opt_steps += 1
-                crit_aux = self._avg_aux(aux_list)
                 privq_gn = jnp.maximum(privq_gn, gn_c)
+                privq_gn_a = jnp.maximum(privq_gn_a, gna_c)
+                privq_gn_b = jnp.maximum(privq_gn_b, gnb_c)
                 privq_nf = privq_nf | nf_c
 
-        # On-HBM Shuffled Critic Experience Replay (Miai C / Stage-2 decorrelation!)
+        # On-HBM Shuffled Critic Experience Replay (Fused lax.scan + optional G1-TV + MuonV72!)
         if rl_cfg.critic_replay_gens > 0:
             self._replay_ring.push_generation(crit_grps)
             if rl_cfg.critic_replay_passes > 0 and self._replay_ring.num_gens >= 2:
@@ -1187,25 +1398,30 @@ class Hydra3TpuTrainer:
                     r_grps = self._replay_ring.sample_shuffled_groups(
                         n_grp_mb, seed=self.seed + gen * 9973 + rp_i * 131
                     )
-                    g_acc = self._zero_tree(privq_p)
-                    for rg in r_grps:
-                        g_acc, _ = self._critic_accum(g_acc, privq_p, rg, self._inv_ngrp)
+                    r_mb = _stack_slice(r_grps)
                     if tv_active and self._tv_ring is not None:
-                        tv_b = self._tv_ring.sample_train_batch(B_micro, self.device)
-                        g_acc, tv_aux = self._critic_tv_accum(g_acc, privq_p, *tv_b, tv_w_per_pass)
-                    privq_p, privq_opt, gn_r, nf_r = self._critic_opt(privq_p, g_acc, privq_opt, c_lr)
+                        tv_mb = _stack_slice([self._tv_ring.sample_train_batch_split(B_micro, self.device)])
+                        privq_p, privq_opt, _, tv_aux, gn_r, gna_r, gnb_r, nf_r = self._critic_mb_step_tv(
+                            privq_p, privq_opt, r_mb, tv_mb, tv_w_per_pass, c_lr,
+                        )
+                    else:
+                        privq_p, privq_opt, _, gn_r, gna_r, gnb_r, nf_r = self._critic_mb_step_plain(
+                            privq_p, privq_opt, r_mb, c_lr,
+                        )
                     self.critic_opt_steps += 1
                     privq_gn = jnp.maximum(privq_gn, gn_r)
+                    privq_gn_a = jnp.maximum(privq_gn_a, gna_r)
+                    privq_gn_b = jnp.maximum(privq_gn_b, gnb_r)
                     privq_nf = privq_nf | nf_r
 
         actor_ema = state.actor_ema if sched["critic_only"] else self._ema_fn(state.actor_ema, actor_p, rl_cfg.ema_beta)
         privq_ema = self._ema_fn(state.privq_ema, privq_p, float(sched["eff_privq_ema"]))
 
-        # Commit-E P1.4: Read-only EMA evaluation on held-out UNIFORM terminal samples
+        # Commit-E P1.4: Read-only EMA evaluation on held-out UNIFORM terminal samples (split-stem!)
         tv_unif_aux: dict[str, jax.Array] = {}
         if self._tv_ring is not None and self._tv_ring.u_fill >= 256:
-            ub = self._tv_ring.sample_uniform_eval_batch(512, self.device)
-            tv_unif_aux = self._tv_unif_eval(privq_ema, *ub)
+            ub = self._tv_ring.sample_uniform_eval_batch_split(512, self.device)
+            tv_unif_aux = self._tv_unif_eval(self._with_privq_ro(privq_ema), *ub)
 
         jax.block_until_ready((privq_p, actor_ema, privq_ema))
         t_critic_s = time.perf_counter() - t_cr0
@@ -1213,12 +1429,39 @@ class Hydra3TpuTrainer:
 
         decs = C * T * Bc
         self.total_decisions += decs
-        adv_mean_f = float(jax.device_get(jnp.mean(adv_td_tb)))
-        adv_std_f = float(jax.device_get(jnp.std(adv_td_tb)))
-        agn_f = float(jax.device_get(actor_gn))
-        cgn_f = float(jax.device_get(privq_gn))
-        anf_b = bool(jax.device_get(actor_nf))
-        cnf_b = bool(jax.device_get(privq_nf))
+        self.hanchans_total += cnt_games
+        self.kyokus_total += cnt_kyoku
+
+        # Single batched device_get for ALL end-of-generation scalar telemetry (replaces ~25 host syncs!)
+        dev_scalars: dict[str, Any] = {
+            "adv_mean": jnp.mean(adv_td_tb),
+            "adv_std": jnp.std(adv_td_tb),
+            "actor_gn": actor_gn,
+            "actor_gn_a": actor_gn_a,
+            "actor_gn_b": actor_gn_b,
+            "privq_gn": privq_gn,
+            "privq_gn_a": privq_gn_a,
+            "privq_gn_b": privq_gn_b,
+            "actor_nf": actor_nf,
+            "privq_nf": privq_nf,
+            "ep0_init_kl": ep0_init_kl,
+            "actor_aux": actor_aux,
+            "crit_aux": crit_aux,
+            "tv_aux": tv_aux,
+            "tv_unif_aux": tv_unif_aux,
+            "fork_aux": fork_aux,
+        }
+        hs = jax.device_get(dev_scalars)
+        adv_mean_f = float(hs["adv_mean"])
+        adv_std_f = float(hs["adv_std"])
+        agn_f = float(hs["actor_gn"])
+        agna_f = float(hs["actor_gn_a"])
+        agnb_f = float(hs["actor_gn_b"])
+        cgn_f = float(hs["privq_gn"])
+        cgna_f = float(hs["privq_gn_a"])
+        cgnb_f = float(hs["privq_gn_b"])
+        anf_b = bool(hs["actor_nf"])
+        cnf_b = bool(hs["privq_nf"])
         gen_ms_f = t_gen_s * 1000.0
         self._win_gen_ms.append(gen_ms_f)
         self._win_agn.append(agn_f)
@@ -1235,6 +1478,7 @@ class Hydra3TpuTrainer:
             "rollout_s": t_roll_s,
             "rollout_ms": t_roll_s * 1000.0,
             "sweep_gae_s": t_sweep_s,
+            "sweep_gae_ms": t_sweep_s * 1000.0,
             "fork_s": t_fork_s,
             "fork_ms": t_fork_s * 1000.0,
             "actor_upd_s": t_actor_s,
@@ -1249,10 +1493,14 @@ class Hydra3TpuTrainer:
             "kl_old_beta": float(rl_cfg.kl_old_beta),
             "adv_mean": adv_mean_f,
             "adv_std": adv_std_f,
-            "ep0_init_kl": float(jax.device_get(ep0_init_kl)),
+            "ep0_init_kl": float(hs["ep0_init_kl"]),
             "actor_grad_norm": agn_f,
+            "actor_grad_norm_a": agna_f,
+            "actor_grad_norm_b": agnb_f,
             "actor_grad_norm_p95": float(np.percentile(self._win_agn, 95)),
             "critic_grad_norm": cgn_f,
+            "critic_grad_norm_a": cgna_f,
+            "critic_grad_norm_b": cgnb_f,
             "critic_grad_norm_p95": float(np.percentile(self._win_cgn, 95)),
             "actor_nonfinite": float(anf_b),
             "critic_nonfinite": float(cnf_b),
@@ -1269,24 +1517,36 @@ class Hydra3TpuTrainer:
             "tsumo_per_kyoku": float(cnt_tsumo) / float(max(cnt_kyoku, 1)),
             "completed_games": float(cnt_games),
             "hanchans_done": float(cnt_games),
+            "hanchans_total": float(self.hanchans_total),
             "kyokus_done": float(cnt_kyoku),
+            "kyokus_total": float(self.kyokus_total),
             "replay_gens_fill": float(self._replay_ring.num_gens),
         }
+        if gen == 1 or (gen % 10 == 0):
+            try:
+                mstats = self.device.memory_stats()
+                if isinstance(mstats, dict):
+                    if "bytes_in_use" in mstats:
+                        metrics["tpu_hbm_used_gb"] = float(mstats["bytes_in_use"]) / float(1024**3)
+                    if "peak_bytes_in_use" in mstats:
+                        metrics["tpu_hbm_peak_gb"] = float(mstats["peak_bytes_in_use"]) / float(1024**3)
+            except Exception:
+                pass
         if self._tv_ring is not None:
             metrics["tv_ring_fill"] = float(self._tv_ring.v_fill)
             metrics["tv_verified_gen"] = float(tv_verified_this_gen)
             metrics["tv_verified_per_gen"] = float(tv_verified_this_gen)
             metrics["tv_verified_total"] = float(self._tv_ring.verified_total)
-        for k, v in actor_aux.items():
-            metrics[f"actor/{k}"] = float(jax.device_get(v))
-        for k, v in crit_aux.items():
-            metrics[f"critic/{k}"] = float(jax.device_get(v))
-        for k, v in tv_aux.items():
-            metrics[f"tv/{k}"] = float(jax.device_get(v))
-        for k, v in tv_unif_aux.items():
-            metrics[f"tv_unif/{k}"] = float(jax.device_get(v))
-        for k, v in fork_aux.items():
-            metrics[k] = float(jax.device_get(v))
+        for k, v in hs["actor_aux"].items():
+            metrics[f"actor/{k}"] = float(v)
+        for k, v in hs["crit_aux"].items():
+            metrics[f"critic/{k}"] = float(v)
+        for k, v in hs["tv_aux"].items():
+            metrics[f"tv/{k}"] = float(v)
+        for k, v in hs["tv_unif_aux"].items():
+            metrics[f"tv_unif/{k}"] = float(v)
+        for k, v in hs["fork_aux"].items():
+            metrics[k] = float(v)
         if "fork_valid_n" in metrics:
             self.total_fork_pairs += int(round(metrics["fork_valid_n"]))
             metrics["fork_pairs"] = float(self.total_fork_pairs)
@@ -1297,6 +1557,8 @@ class Hydra3TpuTrainer:
             metrics["kl_ema"] = metrics["actor/kl_ema"]
             metrics["approx_kl"] = metrics["actor/approx_kl"]
             metrics["clip_frac"] = metrics["actor/clip_frac"]
+            metrics["dual_clip_frac"] = metrics.get("actor/dual_clip_frac", 0.0)
+            metrics["ratio_dev_mean"] = metrics.get("actor/ratio_dev_mean", 0.0)
             self._win_clip.append(metrics["clip_frac"])
             metrics["clip_frac_p95"] = float(np.percentile(self._win_clip, 95))
         if "critic/q_act_rk4_ce" in metrics:

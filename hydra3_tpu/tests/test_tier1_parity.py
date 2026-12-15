@@ -38,6 +38,7 @@ from hydra3_tpu.model import (
     forward_model,
 )
 from hydra3_tpu.optim import (
+    _cautious_adamw_tensor,
     generation_schedule,
     init_opt_state,
     optimizer_step,
@@ -46,12 +47,14 @@ from hydra3_tpu.rl_loss import (
     actor_minibatch_loss,
     compute_semimdp_gae,
     privq_minibatch_loss,
+    sample_gumbel_actions_dense_bk,
     segment_log_softmax,
 )
 from hydra3_tpu.safetensors_io import (
     count_params,
     init_model_params,
     load_safetensors_params,
+    muon_slice_map,
 )
 
 
@@ -269,9 +272,41 @@ def test_muon_simbav2_and_schedules() -> None:
     grads = jax.tree.map(lambda x: jnp.ones_like(x) * 0.01, params)
 
     new_p, new_opt, om = optimizer_step(
-        params, grads, opt, cfg, lr=jnp.float32(1e-4), region_b_wd=0.0, rl_cfg=rl_cfg
+        params, grads, opt, cfg, lr=jnp.float32(1e-4), region_b_wd=0.02, rl_cfg=rl_cfg
     )
     assert not bool(om.nonfinite)
+    # Verify packed Region-B Cautious-AdamW is 100% BIT-EXACT (max_abs == 0.0) to per-tensor loop!
+    slices_map = muon_slice_map(cfg)
+    rng = np.random.default_rng(707)
+    r_grads = {k: jnp.asarray(rng.normal(0, 0.05, v.shape).astype(np.float32)) for k, v in params.items()}
+    r_opt = opt._replace(
+        step=jnp.int32(3),
+        adam_m={k: jnp.asarray(rng.normal(0, 0.02, v.shape).astype(np.float32)) for k, v in opt.adam_m.items()},
+        adam_v={k: jnp.asarray(rng.uniform(0.0, 0.01, v.shape).astype(np.float32)) for k, v in opt.adam_v.items()},
+    )
+    np_p, np_opt, np_om = optimizer_step(
+        params, r_grads, r_opt, cfg, lr=jnp.float32(1e-4), region_b_wd=0.03, rl_cfg=rl_cfg
+    )
+    clip_s = float(min(1.0, rl_cfg.max_grad_norm / max(float(np_om.grad_norm_total), 1e-12)))
+    t_f = jnp.float32(4.0)
+    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1 ** t_f))
+    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2 ** t_f))
+    rb_max_diff = 0.0
+    for k, w in params.items():
+        if k in slices_map:
+            continue
+        w_ref, m_ref, v_ref = _cautious_adamw_tensor(
+            w, r_grads[k] * clip_s, r_opt.adam_m[k], r_opt.adam_v[k],
+            lr=jnp.float32(1e-4), wd=0.03, beta1=rl_cfg.adam_beta1, beta2=rl_cfg.adam_beta2,
+            eps=rl_cfg.adam_eps, bc1_inv=bc1_inv, bc2_inv=bc2_inv,
+        )
+        rb_max_diff = max(
+            rb_max_diff,
+            float(jnp.max(jnp.abs(np_p[k] - w_ref))),
+            float(jnp.max(jnp.abs(np_opt.adam_m[k] - m_ref))),
+            float(jnp.max(jnp.abs(np_opt.adam_v[k] - v_ref))),
+        )
+    assert rb_max_diff == 0.0, f"Packed Region-B Cautious-AdamW not bit-exact: {rb_max_diff}"
     # Verify SimBaV2 per-row unit-sphere L2 norm == 1.0 (eps=1e-6)
     for k in ("critic.w_sb1", "critic.w_sb2"):
         row_norms = np.asarray(jnp.linalg.norm(new_p[k], axis=-1))
@@ -283,7 +318,10 @@ def test_muon_simbav2_and_schedules() -> None:
     assert s1["critic_only"] and s15["critic_only"]
     assert abs(s1["critic_lr"] - rl_cfg.critic_lr / 15.0) < 1e-9
     assert abs(s15["critic_lr"] - rl_cfg.critic_lr) < 1e-9
-    print(f"[PASS] MuonV72 + SimBaV2 L2 proj + Commit-E critic warmup (gen1={s1['critic_lr']:.2e}, gen15={s15['critic_lr']:.2e})")
+    print(
+        f"[PASS] MuonV72 + Packed Region-B Cautious-AdamW (diff={rb_max_diff:.1e}) + SimBaV2 L2 + "
+        f"Commit-E critic warmup (gen1={s1['critic_lr']:.2e}, gen15={s15['critic_lr']:.2e})"
+    )
 
 
 def test_semimdp_gae_and_qboost() -> None:
@@ -445,7 +483,28 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
     a_diff = max(abs(float(a_r[k]) - float(a_d[k])) for k in a_r)
     g_rel = max(_rel_l2(g_r[k], g_d[k]) for k in ap)
     assert l_diff < 1e-5 and a_diff < 1e-5 and g_rel < 1e-3, f"Dense actor loss diff: {l_diff}/{a_diff}/{g_rel}"
-    print(f"[PASS] Zero-segment_sum [B,32] actor_minibatch_loss parity (loss={l_diff:.2e}, aux={a_diff:.2e}, grad_rel={g_rel:.2e})")
+    assert "dual_clip_frac" in a_d and "ratio_dev_mean" in a_d
+
+    # 4. Also verify dense [B, 32] old_logp/ema_logp/q_priv + sample_gumbel_actions_dense_bk parity!
+    slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+    valid_bk = slot_k < lcs_j[:, None]
+    flat_src = jnp.where(valid_bk, jnp.minimum(offs_j[:, None] + slot_k, TC - 1), 0)
+    kw_bk = {
+        **kw,
+        "old_logp": jnp.where(valid_bk, old_lp[flat_src], -1.0e30),
+        "ema_logp": jnp.where(valid_bk, ema_lp[flat_src], -1.0e30),
+        "q_priv": jnp.where(valid_bk, q_priv[flat_src], 0.0),
+    }
+    (l_bk, a_bk), _ = jax.value_and_grad(
+        lambda p: actor_minibatch_loss(p, a_cfg, rl_cfg, cand_offsets=offs_j, **kw_bk), has_aux=True
+    )(ap)
+    assert abs(float(l_d) - float(l_bk)) == 0.0, f"Dense [B,32] vs [TC] loss mismatch: {abs(float(l_d) - float(l_bk))}"
+    ch_loc, ch_flt, lp_bk, ch_lp = sample_gumbel_actions_dense_bk(
+        jax.random.key(55), jnp.where(valid_bk, old_lp[flat_src], 0.0), offs_j, lcs_j
+    )
+    assert ch_loc.shape == (B,) and ch_flt.shape == (B,) and lp_bk.shape == (B, 32) and ch_lp.shape == (B,)
+    assert bool(jnp.all((ch_loc >= 0) & (ch_loc < lcs_j)))
+    print(f"[PASS] Zero-segment_sum [B,32] actor_minibatch_loss + dense Gumbel parity (loss={l_diff:.2e}, aux={a_diff:.2e}, grad_rel={g_rel:.2e})")
 
 
 if __name__ == "__main__":

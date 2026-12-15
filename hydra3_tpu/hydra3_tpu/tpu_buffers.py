@@ -125,6 +125,9 @@ class TerminalVerifiedRing:
         self.u_rk4 = np.zeros((self.unif_cap, 4, 4), dtype=np.float32)
         self.u_fill = 0
         self.u_ptr = 0
+        self._dev_cache: tuple[jax.Array, ...] | None = None
+        self._dev_cache_ver: int = -1
+        self._dev_cache_device: jax.Device | None = None
 
     def capture_step(
         self,
@@ -270,9 +273,86 @@ class TerminalVerifiedRing:
         )
         return tok_priv, d[2], d[3], d[4], d[5], d[6]
 
+    def _put_indices_split(
+        self,
+        idx: np.ndarray,
+        tok_pub_arr: np.ndarray,
+        priv_ex_arr: np.ndarray,
+        ev_arr: np.ndarray,
+        evl_arr: np.ndarray,
+        desc_arr: np.ndarray,
+        ret_arr: np.ndarray,
+        rk4_arr: np.ndarray,
+        device: jax.Device,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) to TPU with ZERO 64 MB concat!"""
+        d = jax.device_put(
+            (
+                tok_pub_arr[idx].copy(),
+                priv_ex_arr[idx].copy(),
+                ev_arr[idx].copy(),
+                evl_arr[idx].copy(),
+                desc_arr[idx].copy(),
+                ret_arr[idx].copy(),
+                rk4_arr[idx].copy(),
+            ),
+            device,
+        )
+        return (
+            jax.lax.bitcast_convert_type(d[0], jnp.bfloat16),
+            jax.lax.bitcast_convert_type(d[1], jnp.bfloat16),
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+        )
+
+    def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
+        """Cache contiguous split-stem verified ring tensors in TPU HBM (re-syncs only on new commits)."""
+        if (
+            self._dev_cache is not None
+            and self._dev_cache_ver == self.verified_total
+            and self._dev_cache_device == device
+        ):
+            return self._dev_cache
+        n = max(1, self.v_fill)
+        d = jax.device_put(
+            (
+                self.v_tok_pub[:n].copy(),
+                self.v_priv_ex[:n].copy(),
+                self.v_events[:n].copy(),
+                self.v_ev_lens[:n].copy(),
+                self.v_ch_desc[:n].copy(),
+                self.v_ret[:n].copy(),
+                self.v_rk4[:n].copy(),
+            ),
+            device,
+        )
+        self._dev_cache = (
+            jax.lax.bitcast_convert_type(d[0], jnp.bfloat16),
+            jax.lax.bitcast_convert_type(d[1], jnp.bfloat16),
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+        )
+        self._dev_cache_ver = self.verified_total
+        self._dev_cache_device = device
+        return self._dev_cache
+
     def sample_train_batch(self, batch_size: int, device: jax.Device):
         idx = self.rng.integers(0, self.v_fill, size=batch_size)
         return self._put_indices(
+            idx, self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
+            self.v_ch_desc, self.v_ret, self.v_rk4, device,
+        )
+
+    def sample_train_batch_split(self, batch_size: int, device: jax.Device):
+        """Sample split-stem (tok_pub_bf16, priv_ex_bf16, ...) training batch with zero concat."""
+        idx = self.rng.integers(0, self.v_fill, size=batch_size)
+        return self._put_indices_split(
             idx, self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
             self.v_ch_desc, self.v_ret, self.v_rk4, device,
         )
@@ -281,6 +361,15 @@ class TerminalVerifiedRing:
         replace = self.u_fill < batch_size
         idx = self.rng.choice(self.u_fill, size=batch_size, replace=replace)
         return self._put_indices(
+            idx, self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
+            self.u_ch_desc, self.u_ret, self.u_rk4, device,
+        )
+
+    def sample_uniform_eval_batch_split(self, batch_size: int, device: jax.Device):
+        """Sample split-stem uniform held-out EMA eval batch with zero concat."""
+        replace = self.u_fill < batch_size
+        idx = self.rng.choice(self.u_fill, size=batch_size, replace=replace)
+        return self._put_indices_split(
             idx, self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
             self.u_ch_desc, self.u_ret, self.u_rk4, device,
         )

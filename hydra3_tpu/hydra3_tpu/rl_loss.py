@@ -91,6 +91,46 @@ def sample_gumbel_actions(
     return chosen_local, chosen_flat, logp, chosen_logp
 
 
+def sample_gumbel_actions_dense_bk(
+    rng_key: jax.Array,
+    logits_bk: jax.Array,
+    cand_offsets: jax.Array,
+    legal_counts: jax.Array,
+    *,
+    temperature: float = 1.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-SparseCore dense [B, 32] Gumbel-Max sampling (NO segment_max/sum/min!).
+
+    Returns:
+      chosen_local: [B] int32 (0..lc_b - 1)
+      chosen_flat:  [B] int32 (cand_offsets[b] + chosen_local[b])
+      logp_bk:      [B, 32] f32 (exact behavior log-probs at sampling temperature)
+      chosen_logp:  [B] f32
+    """
+    B, K_MAX = logits_bk.shape
+    slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
+    lc_i32 = legal_counts.astype(jnp.int32)
+    offs_i32 = cand_offsets.astype(jnp.int32)
+    valid_bk = slot_k < lc_i32[:, None]
+
+    scaled = (
+        logits_bk.astype(jnp.float32) / float(temperature)
+        if temperature != 1.0
+        else logits_bk.astype(jnp.float32)
+    )
+    masked = jnp.where(valid_bk, scaled, -1.0e30)
+    logp_bk = jnp.where(valid_bk, jax.nn.log_softmax(masked, axis=-1), -1.0e30)
+
+    u = jax.random.uniform(rng_key, shape=(B, K_MAX), dtype=jnp.float32, minval=1.0e-7, maxval=1.0 - 1.0e-7)
+    gumbel = -jnp.log(-jnp.log(u))
+    noisy = jnp.where(valid_bk, logp_bk + gumbel, -1.0e30)
+    chosen_local = jnp.argmax(noisy, axis=-1).astype(jnp.int32)
+    chosen_local = jnp.clip(chosen_local, 0, jnp.maximum(lc_i32 - 1, 0))
+    chosen_flat = offs_i32 + chosen_local
+    chosen_logp = logp_bk[jnp.arange(B, dtype=jnp.int32), chosen_local]
+    return chosen_local, chosen_flat, logp_bk, chosen_logp
+
+
 # ---------------------------------------------------------------------------
 # 21-bin HL-Gauss & ValueHead / BeliefHead losses
 # ---------------------------------------------------------------------------
@@ -361,13 +401,25 @@ def actor_minibatch_loss(
         flat_src = jnp.where(valid_bk, jnp.minimum(offs_i32 + slot_k, TC - 1), 0)
 
         logits_bk = out.action_logits  # [B, 32] f32 directly (no [B,32]->[TC] scatter!)
-        masked_logits = jnp.where(valid_bk, logits_bk, -1.0e9)
-        logp_bk = jax.nn.log_softmax(masked_logits, axis=-1)
+        masked_logits = jnp.where(valid_bk, logits_bk, -1.0e30)
+        logp_bk = jnp.where(valid_bk, jax.nn.log_softmax(masked_logits, axis=-1), -1.0e30)
         pi_bk = jnp.where(valid_bk, jnp.exp(logp_bk), 0.0)
 
-        old_lp_bk = lax.stop_gradient(old_logp.astype(jnp.float32))[flat_src]
-        ema_lp_bk = lax.stop_gradient(ema_logp.astype(jnp.float32))[flat_src]
-        q_sg_bk = lax.stop_gradient(q_priv.astype(jnp.float32))[flat_src]
+        old_lp_bk = (
+            lax.stop_gradient(old_logp.astype(jnp.float32))
+            if old_logp.ndim == 2
+            else lax.stop_gradient(old_logp.astype(jnp.float32))[flat_src]
+        )
+        ema_lp_bk = (
+            lax.stop_gradient(ema_logp.astype(jnp.float32))
+            if ema_logp.ndim == 2
+            else lax.stop_gradient(ema_logp.astype(jnp.float32))[flat_src]
+        )
+        q_sg_bk = (
+            lax.stop_gradient(q_priv.astype(jnp.float32))
+            if q_priv.ndim == 2
+            else lax.stop_gradient(q_priv.astype(jnp.float32))[flat_src]
+        )
 
         p_old_bk = jnp.where(valid_bk, jnp.exp(old_lp_bk), 0.0)
         z_old = jnp.sum(p_old_bk, axis=-1)
@@ -441,8 +493,10 @@ def actor_minibatch_loss(
 
     m_uc = jnp.minimum(ch_ratio * a_td, ch_ratio_clip * a_td)
     if rl_cfg.dual_clip > 1.0:
+        dual_clipped = (a_td < 0.0) & (m_uc < rl_cfg.dual_clip * a_td)
         h_dapo = jnp.where(a_td < 0.0, jnp.maximum(m_uc, rl_cfg.dual_clip * a_td), m_uc)
     else:
+        dual_clipped = jnp.zeros_like(active_b)
         h_dapo = m_uc
 
     if rl_cfg.dr_control_variate:
@@ -480,6 +534,8 @@ def actor_minibatch_loss(
     clip_frac = jnp.sum(
         jnp.where(active_b, ((ch_ratio < r_lo) | (ch_ratio > r_hi)).astype(jnp.float32), 0.0)
     ) / n_act
+    dual_clip_frac = jnp.sum(jnp.where(active_b, dual_clipped.astype(jnp.float32), 0.0)) / n_act
+    ratio_dev_mean = jnp.sum(jnp.where(active_b, jnp.abs(ch_ratio - 1.0), 0.0)) / n_act
 
     aux = {
         "loss_total": total_loss,
@@ -493,6 +549,8 @@ def actor_minibatch_loss(
         "kl_ema": mean_kl_ema,
         "approx_kl": approx_kl,
         "clip_frac": clip_frac,
+        "dual_clip_frac": dual_clip_frac,
+        "ratio_dev_mean": ratio_dev_mean,
     }
     return total_loss, aux
 
@@ -502,7 +560,8 @@ def privq_minibatch_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16
+    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16 OR [B, 39, 96] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 8] bf16 split-stem fast path
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
     desc_i8: jax.Array | None = None,      # [max_TC, 16] i8
@@ -528,6 +587,7 @@ def privq_minibatch_loss(
         privq_params,
         cfg,
         tokens_priv_bf16,
+        tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
         chosen_desc_i8=chosen_desc,
@@ -576,7 +636,8 @@ def privq_tv_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16
+    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16 OR [B, 39, 96] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 8] bf16 split-stem fast path
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
     chosen_desc_i8: jax.Array,     # [B, 16] i8
@@ -590,6 +651,7 @@ def privq_tv_loss(
         privq_params,
         cfg,
         tokens_priv_bf16,
+        tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
         chosen_desc_i8=chosen_desc_i8,
@@ -622,7 +684,8 @@ def privq_fork_pair_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [P, 39, 104] bf16 (one state per fork pair!)
+    tokens_priv_bf16: jax.Array,   # [P, 39, 104] bf16 OR [P, 39, 96] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [P, 39, 8] bf16 split-stem fast path
     events_u32: jax.Array,         # [P, 72] u32
     event_lens: jax.Array,         # [P] i32
     desc_ch_i8: jax.Array,         # [P, 16] i8
@@ -642,6 +705,7 @@ def privq_fork_pair_loss(
         tokens_priv_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
+        tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         kernel_ops=kernel_ops,
     )
     q_ch, _, _ = edit_scorer_chosen_forward(privq_params, cfg, enc, desc_ch_i8, u4=u4)
@@ -658,18 +722,24 @@ def privq_fork_pair_loss(
     n_vp = jnp.maximum(jnp.sum(vp), 1.0)
     loss_fork = jnp.sum(huber * vp) / n_vp
 
-    # Unbiased calibration telemetry on uniform pairs
+    # Unbiased calibration telemetry on uniform pairs + strategic subset telemetry
     um = (valid_pair & unif_mask).astype(jnp.float32)
+    sm = (valid_pair & (~unif_mask)).astype(jnp.float32)
     nz_targ = um * (jnp.abs(targ_d) > 1.0e-4).astype(jnp.float32)
+    nz_strat = sm * (jnp.abs(targ_d) > 1.0e-4).astype(jnp.float32)
     sign_ok = ((pred_d * targ_d) > 0.0).astype(jnp.float32)
     sign_acc = jnp.sum(sign_ok * nz_targ) / jnp.maximum(jnp.sum(nz_targ), 1.0)
+    strat_sign_acc = jnp.sum(sign_ok * nz_strat) / jnp.maximum(jnp.sum(nz_strat), 1.0)
     num_sl = jnp.sum(pred_d * targ_d * um)
     den_sl = jnp.sum(pred_d * pred_d * um)
     slope = jnp.where(den_sl > 1.0e-6, num_sl / jnp.maximum(den_sl, 1.0e-12), 0.0)
     aux = {
         "fork_loss": loss_fork,
         "fork_sign_acc": sign_acc,
+        "strat_fork_sign_acc": strat_sign_acc,
         "fork_gap_slope": slope,
         "fork_valid_n": jnp.sum(vp),
+        "fork_unif_valid": jnp.sum(um),
+        "fork_strat_valid": jnp.sum(sm),
     }
     return loss_fork, aux

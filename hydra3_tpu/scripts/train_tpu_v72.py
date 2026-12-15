@@ -14,19 +14,22 @@ Supports:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
+_DEFAULT_SCOPED_VMEM_KIB = 73728
+_scoped_vmem_kib = str(_DEFAULT_SCOPED_VMEM_KIB)
 if "--scoped-vmem-kib" in sys.argv:
     idx = sys.argv.index("--scoped-vmem-kib")
     if idx + 1 < len(sys.argv):
-        kib = sys.argv[idx + 1]
-        cur = os.environ.get("LIBTPU_INIT_ARGS", "")
-        if "xla_tpu_scoped_vmem_limit_kib" not in cur:
-            os.environ["LIBTPU_INIT_ARGS"] = (cur + f" --xla_tpu_scoped_vmem_limit_kib={kib}").strip()
+        _scoped_vmem_kib = sys.argv[idx + 1]
+_cur_libtpu = os.environ.get("LIBTPU_INIT_ARGS", "")
+if "xla_tpu_scoped_vmem_limit_kib" not in _cur_libtpu:
+    os.environ["LIBTPU_INIT_ARGS"] = (_cur_libtpu + f" --xla_tpu_scoped_vmem_limit_kib={_scoped_vmem_kib}").strip()
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +47,8 @@ from hydra3_tpu.safetensors_io import (
     count_params,
     init_model_params,
     load_safetensors_params,
-    save_safetensors_params,
+    params_to_numpy_f32,
+    save_safetensors_numpy,
 )
 from hydra3_tpu.trainer import Hydra3TpuTrainer, make_initial_train_state
 
@@ -103,7 +107,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-every", type=int, default=160)
     p.add_argument("--cpu-threads", type=int, default=22)
     p.add_argument("--seed", type=int, default=91000)
-    p.add_argument("--scoped-vmem-kib", type=int, default=114688)
+    p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
     return p.parse_args()
 
 
@@ -120,18 +124,43 @@ def _check_alerts(m: dict[str, float]) -> list[dict]:
             alerts.append({"level": "RED", "rule": "entropy_collapse", "gen": g, "val": ent})
         elif ent < 0.30:
             alerts.append({"level": "YELLOW", "rule": "entropy_low", "gen": g, "val": ent})
+        elif ent > 2.5:
+            alerts.append({"level": "RED", "rule": "entropy_explosion", "gen": g, "val": ent})
         elif ent > 2.2:
             alerts.append({"level": "YELLOW", "rule": "entropy_high", "gen": g, "val": ent})
-    if m.get("actor_grad_norm", 0.0) > 10.0 or m.get("critic_grad_norm", 0.0) > 10.0:
-        alerts.append({
-            "level": "YELLOW",
-            "rule": "grad_norm_spike",
-            "gen": g,
-            "actor_gn": m.get("actor_grad_norm", 0.0),
-            "critic_gn": m.get("critic_grad_norm", 0.0),
-        })
+    if "actor/approx_kl" in m:
+        akl = m["actor/approx_kl"]
+        if akl > 0.05:
+            alerts.append({"level": "RED", "rule": "approx_kl_explode", "gen": g, "val": akl})
+        elif akl > 0.02:
+            alerts.append({"level": "YELLOW", "rule": "approx_kl_explode", "gen": g, "val": akl})
+    agn = m.get("actor_grad_norm", 0.0)
+    cgn = m.get("critic_grad_norm", 0.0)
+    if agn > 50.0 or cgn > 50.0:
+        alerts.append({"level": "RED", "rule": "grad_norm_explode", "gen": g, "actor_gn": agn, "critic_gn": cgn})
+    elif agn > 10.0 or cgn > 10.0:
+        alerts.append({"level": "YELLOW", "rule": "grad_norm_spike", "gen": g, "actor_gn": agn, "critic_gn": cgn})
+    if g > 20 and "adv_std" in m:
+        astd = m["adv_std"]
+        if astd < 1.0e-4 or astd > 20.0:
+            alerts.append({"level": "RED", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
+        elif astd < 0.01 or astd > 5.0:
+            alerts.append({"level": "YELLOW", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
+    if g > 50 and m.get("fork_unif_valid", 0.0) >= 16.0 and "fork_sign_acc" in m:
+        fsa = m["fork_sign_acc"]
+        if fsa < 0.35:
+            alerts.append({"level": "RED", "rule": "fork_sign_inverted", "gen": g, "val": fsa})
+        elif fsa < 0.45:
+            alerts.append({"level": "YELLOW", "rule": "fork_sign_inverted", "gen": g, "val": fsa})
     if g > 50 and m.get("critic/q_act_rk4_ce", 0.0) > 1.45:
         alerts.append({"level": "RED", "rule": "critic_divergence", "gen": g, "val": m["critic/q_act_rk4_ce"]})
+    if g > 50 and "tv_unif/tv_q_rk4_ce" in m:
+        tv_ce = m["tv_unif/tv_q_rk4_ce"]
+        tv_mse = m.get("tv_unif/tv_q_mse", 0.0)
+        if tv_ce > 1.45:
+            alerts.append({"level": "RED", "rule": "tv_critic_divergence", "gen": g, "val": tv_ce})
+        elif tv_mse > 1.0:
+            alerts.append({"level": "YELLOW", "rule": "tv_critic_divergence", "gen": g, "val": tv_mse})
     return alerts
 
 
@@ -230,85 +259,120 @@ def main() -> None:
     total_decs = (args.start_gen - 1) * args.num_cohorts * args.horizon * args.batch_per_cohort
     t_run0 = time.perf_counter()
 
-    for gen in range(args.start_gen, args.gens + 1):
-        # Rotate frozen league opponent: 50% S1 anchor, 50% best Stage-2 snapshots once populated
-        opp_p = None
-        if league_pool:
-            if len(league_pool) == 1 or (gen & 1) == 1:
-                opp_p = league_pool[0]
-            else:
-                opp_p = league_pool[1 + ((gen // 2) % (len(league_pool) - 1))]
+    # Single-worker background writer overlaps disk safetensors flush with the next TPU gen!
+    save_executor = ThreadPoolExecutor(max_workers=1)
+    pending_save: Future | None = None
 
-        state, m = trainer.run_generation(state, pool, gen=gen, league_opp=opp_p)
-        total_decs += int(m["decisions"])
-        m["total_decisions"] = float(total_decs)
-        m["wall_s"] = time.perf_counter() - t_run0
+    def _submit_async_save(
+        file_blobs: list[tuple[Path, dict[str, np.ndarray]]],
+        meta_payload: tuple[Path, str] | None = None,
+    ) -> None:
+        nonlocal pending_save
+        if pending_save is not None:
+            pending_save.result()
 
-        alerts = _check_alerts(m)
-        with metrics_path.open("a") as f:
-            f.write(json.dumps(m) + "\n")
-        if alerts:
-            with alerts_path.open("a") as f:
-                for a in alerts:
-                    f.write(json.dumps(a) + "\n")
+        def _write_all() -> None:
+            for p_dst, np_blob in file_blobs:
+                save_safetensors_numpy(p_dst, np_blob)
+            if meta_payload is not None:
+                m_path, m_txt = meta_payload
+                tmp_m = m_path.with_name(m_path.name + ".tmp")
+                tmp_m.write_text(m_txt)
+                os.replace(tmp_m, m_path)
 
-        print(
-            f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
-            f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
-            f"fk={m['fork_s']:.2f} a={m['actor_upd_s']:.2f} c={m['critic_upd_s']:.2f}) | "
-            f"ent={m.get('actor/entropy', 0.0):.3f} q_ce={m.get('critic/q_act_rk4_ce', 0.0):.3f} "
-            f"f_acc={m.get('fork_sign_acc', 0.0):.3f} f_sl={m.get('fork_gap_slope', 0.0):.2f} "
-            f"tv_ce={m.get('tv_unif/tv_q_rk4_ce', 0.0):.3f} dealin={m.get('dealin_per_kyoku', 0.0):.3f} "
-            f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} nf={int(m['nonfinite'])} al={len(alerts)}",
-            flush=True,
-        )
+        pending_save = save_executor.submit(_write_all)
 
-        # Save periodic & milestone checkpoints
-        if (args.save_every > 0 and gen % args.save_every == 0) or gen == args.gens:
-            save_safetensors_params(out_dir / "actor.ema.safetensors", state.actor_ema)
-            save_safetensors_params(out_dir / "privq.ema.safetensors", state.privq_ema)
-            save_safetensors_params(out_dir / "actor.latest.safetensors", state.actor)
-            save_safetensors_params(out_dir / "privq.latest.safetensors", state.privq)
-            (out_dir / "checkpoint_meta.json").write_text(
-                json.dumps({"gen": int(gen), "total_decisions": int(total_decs), "ts": time.time()})
-            )
+    try:
+        for gen in range(args.start_gen, args.gens + 1):
+            # Rotate frozen league opponent: 50% S1 anchor, 50% best Stage-2 snapshots once populated
+            opp_p = None
+            if league_pool:
+                if len(league_pool) == 1 or (gen & 1) == 1:
+                    opp_p = league_pool[0]
+                else:
+                    opp_p = league_pool[1 + ((gen // 2) % (len(league_pool) - 1))]
 
-        # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor!
-        if args.eval_every > 0 and (gen % args.eval_every == 0 or gen == args.gens):
-            tag = f"gen{gen:04d}"
-            save_safetensors_params(out_dir / f"actor.ema.{tag}.safetensors", state.actor_ema)
-            save_safetensors_params(out_dir / f"privq.ema.{tag}.safetensors", state.privq_ema)
-            ev_res = evaluate_h2h_tpu(
-                state.actor_ema,
-                s1_ref,
-                actor_cfg,
-                pool,
-                cohort=args.num_cohorts,
-                eval_seed=args.eval_seed,
-                num_quads_per_dir=args.eval_quads_per_dir,
-                rollout_kernel_ops=ro_ops,
-            )
-            ev_res["gen"] = int(gen)
-            ev_res["opp_type"] = "s1_h2h"
-            ev_res["opponent"] = "s1_h2h"
-            ev_path = eval_dir / f"{tag}_vs_s1_h2h.json"
-            ev_path.write_text(json.dumps(ev_res, indent=2))
+            state, m = trainer.run_generation(state, pool, gen=gen, league_opp=opp_p)
+            total_decs += int(m["decisions"])
+            m["total_decisions"] = float(total_decs)
+            m["wall_s"] = time.perf_counter() - t_run0
+
+            alerts = _check_alerts(m)
+            with metrics_path.open("a") as f:
+                f.write(json.dumps(m) + "\n")
+            if alerts:
+                with alerts_path.open("a") as f:
+                    for a in alerts:
+                        f.write(json.dumps(a) + "\n")
+
             print(
-                f"  [EVAL {tag} vs S1] {ev_res['games']}g ({ev_res['games_per_sec']:.1f} g/s, {ev_res['wall_s']:.1f}s) | "
-                f"PL120={ev_res['arena_pl120']:+.2f}±{ev_res['arena_pl120_se']:.2f} "
-                f"[{ev_res['arena_pl120_ci95_lo']:+.2f}, {ev_res['arena_pl120_ci95_hi']:+.2f}] | "
-                f"pt7d={ev_res['pt7d']:+.2f} MR={ev_res['mean_rank']:.4f} "
-                f"call={ev_res['call_rate']:.3f} riichi={ev_res['riichi_rate']:.3f}",
+                f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
+                f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
+                f"fk={m['fork_s']:.2f} a={m['actor_upd_s']:.2f} c={m['critic_upd_s']:.2f}) | "
+                f"ent={m.get('actor/entropy', 0.0):.3f} q_ce={m.get('critic/q_act_rk4_ce', 0.0):.3f} "
+                f"f_acc={m.get('fork_sign_acc', 0.0):.3f} f_sl={m.get('fork_gap_slope', 0.0):.2f} "
+                f"tv_ce={m.get('tv_unif/tv_q_rk4_ce', 0.0):.3f} dealin={m.get('dealin_per_kyoku', 0.0):.3f} "
+                f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} nf={int(m['nonfinite'])} al={len(alerts)}",
                 flush=True,
             )
-            if ev_res["arena_pl120"] > best_s1_pl120:
-                best_s1_pl120 = ev_res["arena_pl120"]
-                save_safetensors_params(out_dir / "actor.ema.best.safetensors", state.actor_ema)
-                save_safetensors_params(out_dir / "privq.ema.best.safetensors", state.privq_ema)
-                if league_pool and ev_res["arena_pl120"] > 2.0:
-                    league_pool.append(jax.tree.map(jnp.copy, state.actor_ema))
-                    if len(league_pool) > 5:
-                        league_pool.pop(1)  # keep index 0 = S1 anchor + 4 latest best snapshots!
+
+            # Non-blocking periodic & milestone checkpoint saves (host snapshot -> async atomic flush)
+            if (args.save_every > 0 and gen % args.save_every == 0) or gen == args.gens:
+                blobs = [
+                    (out_dir / "actor.ema.safetensors", params_to_numpy_f32(state.actor_ema)),
+                    (out_dir / "privq.ema.safetensors", params_to_numpy_f32(state.privq_ema)),
+                    (out_dir / "actor.latest.safetensors", params_to_numpy_f32(state.actor)),
+                    (out_dir / "privq.latest.safetensors", params_to_numpy_f32(state.privq)),
+                ]
+                meta_txt = json.dumps({"gen": int(gen), "total_decisions": int(total_decs), "ts": time.time()})
+                _submit_async_save(blobs, (out_dir / "checkpoint_meta.json", meta_txt))
+
+            # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor!
+            if args.eval_every > 0 and (gen % args.eval_every == 0 or gen == args.gens):
+                tag = f"gen{gen:04d}"
+                a_ema_np = params_to_numpy_f32(state.actor_ema)
+                q_ema_np = params_to_numpy_f32(state.privq_ema)
+                _submit_async_save([
+                    (out_dir / f"actor.ema.{tag}.safetensors", a_ema_np),
+                    (out_dir / f"privq.ema.{tag}.safetensors", q_ema_np),
+                ])
+                ev_res = evaluate_h2h_tpu(
+                    state.actor_ema,
+                    s1_ref,
+                    actor_cfg,
+                    pool,
+                    cohort=args.num_cohorts,
+                    eval_seed=args.eval_seed,
+                    num_quads_per_dir=args.eval_quads_per_dir,
+                    rollout_kernel_ops=ro_ops,
+                )
+                ev_res["gen"] = int(gen)
+                ev_res["opp_type"] = "s1_h2h"
+                ev_res["opponent"] = "s1_h2h"
+                ev_path = eval_dir / f"{tag}_vs_s1_h2h.json"
+                ev_path.write_text(json.dumps(ev_res, indent=2))
+                print(
+                    f"  [EVAL {tag} vs S1] {ev_res['games']}g ({ev_res['games_per_sec']:.1f} g/s, {ev_res['wall_s']:.1f}s) | "
+                    f"PL120={ev_res['arena_pl120']:+.2f}±{ev_res['arena_pl120_se']:.2f} "
+                    f"[{ev_res['arena_pl120_ci95_lo']:+.2f}, {ev_res['arena_pl120_ci95_hi']:+.2f}] | "
+                    f"pt7d={ev_res['pt7d']:+.2f} MR={ev_res['mean_rank']:.4f} "
+                    f"call={ev_res['call_rate']:.3f} riichi={ev_res['riichi_rate']:.3f}",
+                    flush=True,
+                )
+                if ev_res["arena_pl120"] > best_s1_pl120:
+                    best_s1_pl120 = ev_res["arena_pl120"]
+                    _submit_async_save([
+                        (out_dir / "actor.ema.best.safetensors", a_ema_np),
+                        (out_dir / "privq.ema.best.safetensors", q_ema_np),
+                    ])
+                    if league_pool and ev_res["arena_pl120"] > 2.0:
+                        league_pool.append(jax.tree.map(jnp.copy, state.actor_ema))
+                        if len(league_pool) > 5:
+                            league_pool.pop(1)  # keep index 0 = S1 anchor + 4 latest best snapshots!
+    finally:
+        if pending_save is not None:
+            pending_save.result()
+        save_executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

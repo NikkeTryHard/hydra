@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
 
@@ -62,10 +63,30 @@ def evaluate_h2h_tpu(
     actual_quads = n_waves * quads_per_wave
     rkops = rollout_kernel_ops or {}
 
+    # Pre-stack 6-layer rollout weights ONCE (eliminates up to 12,000x 26.1 MiB weight copies!)
+    mega = rkops.get("rollout_mega_6l")
+    if (
+        mega is not None
+        and hasattr(mega, "pack_weights")
+        and actor_cfg.depth == 6
+        and actor_cfg.rec_loops == 1
+        and actor_cfg.enable_attn_res
+        and actor_cfg.enable_graph_bias
+    ):
+        hero_ro: ParamsDict = {**hero_params, "_stacked_rollout_w": mega.pack_weights(hero_params, actor_cfg)}
+        opp_ro: ParamsDict = {**opp_params, "_stacked_rollout_w": mega.pack_weights(opp_params, actor_cfg)}
+    else:
+        hero_ro = hero_params
+        opp_ro = opp_params
+
+    use_compact = B >= 64
+    B_maj = min(B, ((int(math.ceil(B * 0.85)) + 11) // 12) * 12) if use_compact else B
+    B_min = min(B, ((int(math.ceil(B * 0.375)) + 11) // 12) * 12) if use_compact else B
+
     @jax.jit
     def _dual_greedy_step(
-        hp: ParamsDict,
-        op: ParamsDict,
+        major_p: ParamsDict,
+        minor_p: ParamsDict,
         tok_u16: jax.Array,
         ev: jax.Array,
         el: jax.Array,
@@ -73,23 +94,52 @@ def evaluate_h2h_tpu(
         gid: jax.Array,
         offs: jax.Array,
         lcs: jax.Array,
-        use_hero: jax.Array,  # [B] bool
+        use_minor: jax.Array,  # [B] bool (~25% True in both 1v3 and 3v1!)
     ) -> jax.Array:
         tok = jax.lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-        ho = forward_model(
-            hp, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
-            cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-            return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
-        )
-        oo = forward_model(
-            op, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
-            cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
-            return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
-        )
-        logits = jnp.where(use_hero[:, None], ho.action_logits, oo.action_logits)  # [B, 32]
+
+        def _full_eval(_):
+            ma_o = forward_model(
+                major_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
+                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
+                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+            )
+            mi_o = forward_model(
+                minor_p, actor_cfg, tok, events_u32=ev, event_lens=el, desc_i8=desc,
+                cand_game_id=gid, cand_offsets=offs, legal_counts=lcs,
+                return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+            )
+            return jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
+
+        if use_compact:
+            n_min = jnp.sum(use_minor.astype(jnp.int32))
+            n_maj = B - n_min
+            fits = (n_maj <= B_maj) & (n_min <= B_min)
+
+            def _compact_eval(_):
+                idx_maj = jnp.argsort(use_minor.astype(jnp.int32))[:B_maj]
+                idx_min = jnp.argsort((~use_minor).astype(jnp.int32))[:B_min]
+                ma_sub = forward_model(
+                    major_p, actor_cfg, tok[idx_maj], events_u32=ev[idx_maj], event_lens=el[idx_maj],
+                    desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_maj], legal_counts=lcs[idx_maj],
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                ).action_logits
+                mi_sub = forward_model(
+                    minor_p, actor_cfg, tok[idx_min], events_u32=ev[idx_min], event_lens=el[idx_min],
+                    desc_i8=desc, cand_game_id=gid, cand_offsets=offs[idx_min], legal_counts=lcs[idx_min],
+                    return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=rkops,
+                ).action_logits
+                l_maj = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_maj].set(ma_sub)
+                l_min = jnp.zeros((B, 32), dtype=jnp.float32).at[idx_min].set(mi_sub)
+                return jnp.where(use_minor[:, None], l_min, l_maj)
+
+            logits = lax.cond(fits, _compact_eval, _full_eval, None)
+        else:
+            logits = _full_eval(None)
+
         slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
         valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
-        masked = jnp.where(valid_bk, logits, -1.0e9)
+        masked = jnp.where(valid_bk, logits, -1.0e30)
         return jnp.argmax(masked, axis=-1).astype(jnp.int32)
 
     seat_rot = np.arange(B, dtype=np.int32) & 3  # game 4*q+k has hero (1v3) or opp (3v1) at seat k
@@ -118,8 +168,10 @@ def evaluate_h2h_tpu(
                 actor_seat = v["actor_seat"]
                 if direction == 0:
                     is_hero = (actor_seat == seat_rot)
+                    major_p, minor_p, use_minor = opp_ro, hero_ro, is_hero
                 else:
                     is_hero = (actor_seat != seat_rot)
+                    major_p, minor_p, use_minor = hero_ro, opp_ro, ~is_hero
                 d_in = jax.device_put(
                     (
                         v["tok_pub_u16"].copy(),
@@ -129,11 +181,11 @@ def evaluate_h2h_tpu(
                         v["cand_game_id"].copy(),
                         v["cand_offsets"].astype(np.int32, copy=True),
                         v["legal_counts"].astype(np.int32, copy=True),
-                        is_hero,
+                        use_minor,
                     ),
                     dev,
                 )
-                ch_local = np.asarray(jax.device_get(_dual_greedy_step(hero_params, opp_params, *d_in)), dtype=np.int32)
+                ch_local = np.asarray(jax.device_get(_dual_greedy_step(major_p, minor_p, *d_in)), dtype=np.int32)
                 offs = v["cand_offsets"]
                 lcs = v["legal_counts"]
                 act_ids = v["cand_action_id"]

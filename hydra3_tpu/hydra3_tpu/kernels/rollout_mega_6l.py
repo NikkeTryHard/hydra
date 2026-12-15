@@ -1,19 +1,20 @@
-"""Kernel 3B (Tier 2): 6-Layer Vertical VMEM Rollout Mega-Kernel for TPU v6e.
+"""Kernel 3B (Wave-5/6 SOL): 6-Layer Vertical VMEM Rollout Mega-Kernel for TPU v6e.
 
-Stages ALL D=6 Transformer layers' weights (26.1 MiB BF16 for 14m / 39.8 MiB for 21m)
-ONCE into VMEM at kernel entry, then streams 6-game 256-token superblocks vertically
-through ALL 6 layers (Block-AttnRes -> Pre-Attn RMSNorm -> w_qgkv -> QK-RMSNorm ->
-1-pass exp2 S=39 Graph-Bias G1 Attn -> w_o -> Block-AttnRes -> Pre-FFN RMSNorm ->
-w_gate_up -> SwiGLU -> w_down) + Final Block-AttnRes + Final RMSNorm with ZERO
-intermediate HBM activation reads or writes!
-
-Accelerates ALL forward-only passes in Hydra3 v7.2:
-  1. Rollout Actor inference
-  2. Post-rollout Actor-EMA sweep
-  3. Post-rollout PrivQ-EMA sweep + bootstrap
+Wave-5/6 hardware upgrades over Wave-4:
+- 3-Game [128, 128] Dual-Head Paired MXU Attention (2.0x fewer MXU cycles, 2.0x fewer
+  VPU/EUP/XLU elements, 16-VREG spill-free softmax, 4.0x smaller b_2h VMEM).
+- Raises `m_tile` from 256 -> 512 (B<=512) / 1024 (B>=1024) via VMEM-staged `fori_loop`
+  so w_qgkv, w_o, w_gu, w_down saturate BOTH 256x256 MXUs!
+- Zero-stack `exp2` Block-AttnRes (eliminates `jnp.stack + jax.nn.softmax` overhead).
+- Pre-stacked weight bundle helper (`pack_rollout_weights`) eliminates 192x/gen 26.1 MiB
+  `jnp.stack` weight copies during Rollout & Dual-EMA Sweep!
+- Full v6e Mosaic `CompilerParams` (`vmem_limit_bytes`, `XLA_TPU_FORCE_LP_LLO_SCHEDULER`,
+  `disable_bounds_checks`).
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import jax
 import jax.lax as lax
@@ -21,17 +22,72 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..config import V72ModelConfig
-from . import pl, pltpu
-from .attn_s39_packed import _LOG2E, _build_packed_256_tables, _pack_games_6, _unpack_games_6
+from . import make_tpu_compiler_params, pl, pltpu
+from .attn_s39_packed import _LOG2E, _build_packed_128_tables, pack_games_3_3d, unpack_games_3_3d
+
+
+class StackedRolloutWeights(NamedTuple):
+    """Pre-stacked 6-layer BF16 weights + MXU-expanded b_2h_log2 for zero-stack rollout/sweep."""
+
+    w_qgkv_all: jax.Array   # [6, 4W, W] bf16
+    w_o_all: jax.Array      # [6, W, W] bf16
+    w_gu_all: jax.Array     # [6, 2F, W] bf16
+    w_dn_all: jax.Array     # [6, W, F] bf16
+    g_pa_all: jax.Array     # [6, 8, W] bf16
+    g_q_all: jax.Array      # [6, 8, W] bf16
+    g_k_all: jax.Array      # [6, 8, W] bf16
+    g_pf_all: jax.Array     # [6, 8, W] bf16
+    q_ar_all: jax.Array     # [13, 8, W] bf16
+    g_fin: jax.Array        # [8, W] bf16
+    b_2h_all: jax.Array     # [6, H//2, 128, 256] f32
+
+
+def pack_rollout_weights(
+    params: dict[str, jax.Array],
+    cfg: V72ModelConfig,
+    e128_oh_bf16: jax.Array,
+    mask_128_f32: jax.Array,
+) -> StackedRolloutWeights:
+    """Stack all 6 layers' weights once outside rollout/sweep loops (saves 192x 26.1 MiB copies!)."""
+    W = cfg.width
+    H = cfg.heads
+
+    def _s8(arrs):
+        return jnp.stack([jnp.broadcast_to(a.astype(jnp.bfloat16)[None, :], (8, W)) for a in arrs], axis=0)
+
+    bg_all = jnp.stack([params[f"layers.{l}.b_graph"].astype(jnp.bfloat16) for l in range(6)], axis=0)
+    b_128 = (
+        lax.dot_general(
+            bg_all.reshape(6 * H, 16), e128_oh_bf16, (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).reshape(6, H, 128, 128)
+        * jnp.float32(_LOG2E)
+        + mask_128_f32[None, None, :, :]
+    )
+    b_2h_all = jnp.concatenate([b_128[:, 0::2, :, :], b_128[:, 1::2, :, :]], axis=-1)  # [6, H//2, 128, 256]
+
+    return StackedRolloutWeights(
+        w_qgkv_all=jnp.stack([params[f"layers.{l}.w_qgkv"].astype(jnp.bfloat16) for l in range(6)], axis=0),
+        w_o_all=jnp.stack([params[f"layers.{l}.w_o"].astype(jnp.bfloat16) for l in range(6)], axis=0),
+        w_gu_all=jnp.stack([params[f"layers.{l}.w_gate_up"].astype(jnp.bfloat16) for l in range(6)], axis=0),
+        w_dn_all=jnp.stack([params[f"layers.{l}.w_down"].astype(jnp.bfloat16) for l in range(6)], axis=0),
+        g_pa_all=_s8([params[f"layers.{l}.gamma_pre_attn"] for l in range(6)]),
+        g_q_all=_s8([params[f"layers.{l}.gamma_q"] for l in range(6)]),
+        g_k_all=_s8([params[f"layers.{l}.gamma_k"] for l in range(6)]),
+        g_pf_all=_s8([params[f"layers.{l}.gamma_pre_ffn"] for l in range(6)]),
+        q_ar_all=_s8([params[f"attnres.q.{s}"] for s in range(13)]),
+        g_fin=jnp.broadcast_to(params["final_norm.gamma"].astype(jnp.bfloat16)[None, :], (8, W)),
+        b_2h_all=b_2h_all,
+    )
 
 
 def make_rollout_mega_6l_op(edge_type_39: np.ndarray, *, interpret: bool = False):
-    """Build vertical VMEM 6-layer inference mega-kernel matching backbone_forward."""
-    _, mask_256_np, e256_oh_np, _ = _build_packed_256_tables(edge_type_39)
-    mask_256_f32 = jnp.asarray(mask_256_np, dtype=jnp.float32)
-    e256_oh_bf16 = jnp.asarray(e256_oh_np, dtype=jnp.bfloat16)  # [16, 65536] exact 0/1
+    """Build Wave-5/6 3-game Dual-Head 6-layer vertical VMEM rollout mega-kernel."""
+    _, mask_128_np, e128_oh_np, _ = _build_packed_128_tables(edge_type_39)
+    mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
+    e128_oh_bf16 = jnp.asarray(e128_oh_np, dtype=jnp.bfloat16)
 
-    def _mega_op(params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx) -> jax.Array:
+    def _run_with_stacked(sw: StackedRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array) -> jax.Array:
         assert cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
         B, S, W = res_0.shape
         assert S == 39
@@ -40,97 +96,76 @@ def make_rollout_mega_6l_op(edge_type_39: np.ndarray, *, interpret: bool = False
         eps = cfg.rms_eps
         n_pairs = H // 2
 
-        sb_per_tile = 1
-        x_pad, n_sb, _ = _pack_games_6(res_0.astype(jnp.bfloat16), sb_per_tile)
-        m_tile = sb_per_tile * 256
+        # Saturate both 256x256 MXUs: m_tile=1024 for B>=1024, 512 for B>=256, 128 for tiny tests
+        sb_per_tile = 8 if B >= 1024 else (4 if B >= 12 else 1)
+        x_sb, n_sb, _ = pack_games_3_3d(res_0.astype(jnp.bfloat16), align_sb=sb_per_tile)
+        x_pad = x_sb.reshape(n_sb * 128, W)
+        m_tile = sb_per_tile * 128
         n_tiles = n_sb // sb_per_tile
 
-        # Stack all 6 layers' weights cleanly along leading axis [6, ...] (DMA'd ONCE into VMEM!)
-        w_qgkv_all = jnp.stack([params[f"layers.{l}.w_qgkv"].astype(jnp.bfloat16) for l in range(6)], axis=0)
-        w_o_all = jnp.stack([params[f"layers.{l}.w_o"].astype(jnp.bfloat16) for l in range(6)], axis=0)
-        w_gu_all = jnp.stack([params[f"layers.{l}.w_gate_up"].astype(jnp.bfloat16) for l in range(6)], axis=0)
-        w_dn_all = jnp.stack([params[f"layers.{l}.w_down"].astype(jnp.bfloat16) for l in range(6)], axis=0)
-
-        def _stack_8w(arrs):
-            return jnp.stack([jnp.broadcast_to(a.astype(jnp.bfloat16)[None, :], (8, W)) for a in arrs], axis=0)
-
-        g_pa_all = _stack_8w([params[f"layers.{l}.gamma_pre_attn"] for l in range(6)])
-        g_q_all = _stack_8w([params[f"layers.{l}.gamma_q"] for l in range(6)])
-        g_k_all = _stack_8w([params[f"layers.{l}.gamma_k"] for l in range(6)])
-        g_pf_all = _stack_8w([params[f"layers.{l}.gamma_pre_ffn"] for l in range(6)])
-        q_ar_all = _stack_8w([params[f"attnres.q.{s}"] for s in range(13)])
-        g_fin = jnp.broadcast_to(params["final_norm.gamma"].astype(jnp.bfloat16)[None, :], (8, W))
-
-        # Single zero-gather MXU matmul expands all 6 layers' b_graph [6*H, 16] -> [6, H, 256, 256] f32!
-        bg_all = jnp.stack([params[f"layers.{l}.b_graph"].astype(jnp.bfloat16) for l in range(6)], axis=0)
-        b_full_all = (
-            lax.dot_general(
-                bg_all.reshape(6 * H, 16),
-                e256_oh_bf16,
-                (((1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            ).reshape(6, H, 256, 256)
-            * jnp.float32(_LOG2E)
-            + mask_256_f32[None, None, :, :]
-        )  # [6, H, 256, 256] f32
-
-        def _rmsnorm_256(x_bf: jax.Array, g_8w: jax.Array) -> jax.Array:
+        def _rmsnorm_mt(x_bf: jax.Array, g_8w: jax.Array) -> jax.Array:
             xf = x_bf.astype(jnp.float32)
             rstd = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
-            return ((xf * rstd).reshape(32, 8, W) * g_8w.astype(jnp.float32)[None, :, :]).reshape(256, W).astype(jnp.bfloat16)
+            return (
+                (xf * rstd).reshape(m_tile // 8, 8, W) * g_8w.astype(jnp.float32)[None, :, :]
+            ).reshape(m_tile, W).astype(jnp.bfloat16)
 
-        def _attnres_256(srcs: list[jax.Array], q_8w: jax.Array) -> jax.Array:
-            if len(srcs) == 1:
+        def _attnres_mt(srcs: list[jax.Array], q_8w: jax.Array) -> jax.Array:
+            M = len(srcs)
+            if M == 1:
                 return srcs[0]
-            qf = q_8w[0:1, :].astype(jnp.float32)  # [1, W] — wait: use (32, 8, W) native broadcast!
-            # Native (32, 8, W) dot without 1D->2D layout cast:
-            q_v = q_8w.astype(jnp.float32)[None, :, :]  # [1, 8, W]
-            logits = []
+            qv = q_8w.astype(jnp.float32)[None, :, :]
             xs_f = []
-            for s_bf in srcs:
-                sf = s_bf.astype(jnp.float32)
+            logits = []
+            for k in range(M):
+                sf = srcs[k].astype(jnp.float32)
                 xs_f.append(sf)
-                rstd = lax.rsqrt(jnp.mean(sf * sf, axis=-1) + eps)  # [256]
-                dot = jnp.sum(sf.reshape(32, 8, W) * q_v, axis=-1).reshape(256)
-                logits.append(dot * rstd)
-            log_st = jnp.stack(logits, axis=0)  # [M, 256]
-            alpha = jax.nn.softmax(log_st, axis=0)  # [M, 256]
-            acc = jnp.zeros((256, W), dtype=jnp.float32)
-            for idx, sf in enumerate(xs_f):
-                acc = acc + alpha[idx, :, None] * sf
+                rk = lax.rsqrt(jnp.mean(sf * sf, axis=-1) + eps)
+                dk = jnp.sum(sf.reshape(m_tile // 8, 8, W) * qv, axis=-1).reshape(m_tile)
+                logits.append(dk * rk)
+            mx = logits[0]
+            for k in range(1, M):
+                mx = jnp.maximum(mx, logits[k])
+            exps = [jnp.exp2((logits[k] - mx) * _LOG2E) for k in range(M)]
+            inv_s = lax.reciprocal(sum(exps))
+            acc = jnp.zeros((m_tile, W), dtype=jnp.float32)
+            for k in range(M):
+                acc = acc + (exps[k] * inv_s)[:, None] * xs_f[k]
             return acc.astype(jnp.bfloat16)
 
         def _kernel(
             x_ref, wqgkv_r, wo_r, wgu_r, wdn_r,
-            gpa_r, gq_r, gk_r, gpf_r, qar_r, gfin_r, bfull_r,
-            y_ref,
+            gpa_r, gq_r, gk_r, gpf_r, qar_r, gfin_r, b2h_r,
+            y_ref, qgkv_buf, ag_buf,
         ):
             col_idx = jnp.arange(128, dtype=jnp.int32)[None, :]
             m0 = col_idx < 64
             m1 = col_idx >= 64
             scale_log2 = jnp.float32(0.125 * _LOG2E)
+            inv64 = jnp.float32(1.0 / 64.0)
 
-            for sb in range(sb_per_tile):
-                sl = pl.ds(sb * 256, 256)
-                stem_0 = x_ref[sl, :]  # [256, W] bf16
-                blocks: list[jax.Array] = [stem_0]
-                cur_blk: jax.Array | None = None
+            stem_0 = x_ref[...]  # [m_tile, W] bf16
+            blocks: list[jax.Array] = [stem_0]
+            cur_blk: jax.Array | None = None
 
-                for l in range(6):
-                    sub_a = 2 * l
-                    sub_f = 2 * l + 1
+            for l in range(6):
+                sub_a = 2 * l
+                sub_f = 2 * l + 1
 
-                    # --- Attention Sublayer ---
-                    srcs_a = blocks if cur_blk is None else blocks + [cur_blk]
-                    attn_in = _attnres_256(srcs_a, qar_r[sub_a, :, :])
-                    ln_a = _rmsnorm_256(attn_in, gpa_r[l, :, :])
+                # --- Attention Sublayer (full m_tile w_qgkv + fori_loop 3-game dual-head attn + w_o) ---
+                srcs_a = blocks if cur_blk is None else blocks + [cur_blk]
+                attn_in = _attnres_mt(srcs_a, qar_r[sub_a, :, :])
+                ln_a = _rmsnorm_mt(attn_in, gpa_r[l, :, :])
+                qgkv_buf[...] = lax.dot_general(
+                    ln_a, wqgkv_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
 
-                    qgkv = lax.dot_general(
-                        ln_a, wqgkv_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-                    ).astype(jnp.bfloat16)
+                gq_l = gq_r[l, :, :].astype(jnp.float32)
+                gk_l = gk_r[l, :, :].astype(jnp.float32)
 
-                    gq = gq_r[l, :, :].astype(jnp.float32)
-                    gk = gk_r[l, :, :].astype(jnp.float32)
+                def _sb_attn(sb, _):
+                    sl = pl.ds(sb * 128, 128)
+                    qgkv = qgkv_buf[sl, :]
                     out_pairs = []
                     for p in range(n_pairs):
                         c0 = p * 128
@@ -138,75 +173,87 @@ def make_rollout_mega_6l_op(edge_type_39: np.ndarray, *, interpret: bool = False
                         g_p = qgkv[:, W + c0 : W + c0 + 128].astype(jnp.float32)
                         k_p = qgkv[:, 2 * W + c0 : 2 * W + c0 + 128].astype(jnp.float32)
                         v_p = qgkv[:, 3 * W + c0 : 3 * W + c0 + 128]
-                        gq_p = gq[:, c0 : c0 + 128]
-                        gk_p = gk[:, c0 : c0 + 128]
+
+                        gq_p = gq_l[:, c0 : c0 + 128]
+                        gk_p = gk_l[:, c0 : c0 + 128]
 
                         q_sq = q_p * q_p
-                        qs0 = jnp.sum(jnp.where(m0, q_sq, 0.0), axis=-1, keepdims=True) * (1.0 / 64.0)
-                        qs1 = jnp.sum(jnp.where(m1, q_sq, 0.0), axis=-1, keepdims=True) * (1.0 / 64.0)
+                        qs0 = jnp.sum(jnp.where(m0, q_sq, 0.0), axis=-1, keepdims=True) * inv64
+                        qs1 = jnp.sum(jnp.where(m1, q_sq, 0.0), axis=-1, keepdims=True) * inv64
                         rq = lax.rsqrt(jnp.where(m0, qs0, qs1) + eps)
-                        qn = ((q_p * rq).reshape(32, 8, 128) * gq_p[None, :, :]).reshape(256, 128).astype(jnp.bfloat16)
+                        qn = ((q_p * rq).reshape(16, 8, 128) * gq_p[None, :, :]).reshape(128, 128).astype(jnp.bfloat16)
 
                         k_sq = k_p * k_p
-                        ks0 = jnp.sum(jnp.where(m0, k_sq, 0.0), axis=-1, keepdims=True) * (1.0 / 64.0)
-                        ks1 = jnp.sum(jnp.where(m1, k_sq, 0.0), axis=-1, keepdims=True) * (1.0 / 64.0)
+                        ks0 = jnp.sum(jnp.where(m0, k_sq, 0.0), axis=-1, keepdims=True) * inv64
+                        ks1 = jnp.sum(jnp.where(m1, k_sq, 0.0), axis=-1, keepdims=True) * inv64
                         rk = lax.rsqrt(jnp.where(m0, ks0, ks1) + eps)
-                        kn = ((k_p * rk).reshape(32, 8, 128) * gk_p[None, :, :]).reshape(256, 128).astype(jnp.bfloat16)
+                        kn = ((k_p * rk).reshape(16, 8, 128) * gk_p[None, :, :]).reshape(128, 128).astype(jnp.bfloat16)
 
-                        h0, h1 = 2 * p, 2 * p + 1
-                        q0, k0 = jnp.where(m0, qn, jnp.bfloat16(0.0)), jnp.where(m0, kn, jnp.bfloat16(0.0))
-                        s0 = lax.dot_general(q0, k0, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-                        s0 = s0 * scale_log2 + bfull_r[l, h0, :, :]
-                        e0 = jnp.exp2(s0 - jnp.max(s0, axis=-1, keepdims=True))
+                        k_2h = jnp.concatenate(
+                            [jnp.where(m0, kn, jnp.bfloat16(0.0)), jnp.where(m1, kn, jnp.bfloat16(0.0))], axis=0
+                        )
+                        s_2h = (
+                            lax.dot_general(qn, k_2h, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+                            * scale_log2
+                            + b2h_r[l, p, :, :]
+                        )
+                        s0 = s_2h[:, :128]
+                        mx0 = jnp.max(s0, axis=-1, keepdims=True)
+                        e0 = jnp.exp2(s0 - mx0)
                         p0 = (e0 * lax.reciprocal(jnp.sum(e0, axis=-1, keepdims=True))).astype(jnp.bfloat16)
-                        o0 = lax.dot_general(p0, v_p, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
 
-                        q1, k1 = jnp.where(m1, qn, jnp.bfloat16(0.0)), jnp.where(m1, kn, jnp.bfloat16(0.0))
-                        s1 = lax.dot_general(q1, k1, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-                        s1 = s1 * scale_log2 + bfull_r[l, h1, :, :]
-                        e1 = jnp.exp2(s1 - jnp.max(s1, axis=-1, keepdims=True))
+                        s1 = s_2h[:, 128:]
+                        mx1 = jnp.max(s1, axis=-1, keepdims=True)
+                        e1 = jnp.exp2(s1 - mx1)
                         p1 = (e1 * lax.reciprocal(jnp.sum(e1, axis=-1, keepdims=True))).astype(jnp.bfloat16)
-                        o1 = lax.dot_general(p1, v_p, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
 
-                        o_raw = jnp.where(m0, o0, o1)
+                        p_2h = jnp.concatenate([p0, p1], axis=1)
+                        v_2h = jnp.concatenate(
+                            [jnp.where(m0, v_p, jnp.bfloat16(0.0)), jnp.where(m1, v_p, jnp.bfloat16(0.0))], axis=0
+                        )
+                        o_raw = lax.dot_general(p_2h, v_2h, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
                         out_pairs.append((o_raw * jax.nn.sigmoid(g_p)).astype(jnp.bfloat16))
+                    ag_buf[sl, :] = jnp.concatenate(out_pairs, axis=-1)
+                    return None
 
-                    attn_gated = jnp.concatenate(out_pairs, axis=-1)
-                    delta_a = lax.dot_general(
-                        attn_gated, wo_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-                    ).astype(jnp.bfloat16)
+                lax.fori_loop(0, sb_per_tile, _sb_attn, None)
 
-                    if sub_a % 4 == 0:
-                        cur_blk = delta_a
-                    else:
-                        assert cur_blk is not None
-                        cur_blk = (cur_blk.astype(jnp.float32) + delta_a.astype(jnp.float32)).astype(jnp.bfloat16)
+                delta_a = lax.dot_general(
+                    ag_buf[...], wo_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                if sub_a % 4 == 0:
+                    cur_blk = delta_a.astype(jnp.bfloat16)
+                else:
+                    assert cur_blk is not None
+                    cur_blk = (cur_blk.astype(jnp.float32) + delta_a).astype(jnp.bfloat16)
 
-                    # --- FFN Sublayer ---
-                    srcs_f = blocks + [cur_blk]
-                    ffn_in = _attnres_256(srcs_f, qar_r[sub_f, :, :])
-                    ln_f = _rmsnorm_256(ffn_in, gpf_r[l, :, :])
-                    gu = lax.dot_general(
-                        ln_f, wgu_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-                    ).astype(jnp.bfloat16)
-                    act = (jax.nn.silu(gu[:, :F].astype(jnp.float32)) * gu[:, F:].astype(jnp.float32)).astype(jnp.bfloat16)
-                    delta_f = lax.dot_general(
-                        act, wdn_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-                    ).astype(jnp.bfloat16)
+                # --- FFN Sublayer (full m_tile SwiGLU!) ---
+                assert cur_blk is not None
+                ffn_in = _attnres_mt(blocks + [cur_blk], qar_r[sub_f, :, :])
+                ln_f = _rmsnorm_mt(ffn_in, gpf_r[l, :, :])
+                gu = lax.dot_general(
+                    ln_f, wgu_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+                g_f = gu[:, :F].astype(jnp.float32)
+                u_f = gu[:, F:].astype(jnp.float32)
+                act = (jax.nn.silu(g_f) * u_f).astype(jnp.bfloat16)
+                delta_f = lax.dot_general(
+                    act, wdn_r[l, :, :], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                cur_blk = (cur_blk.astype(jnp.float32) + delta_f).astype(jnp.bfloat16)
 
-                    cur_blk = (cur_blk.astype(jnp.float32) + delta_f.astype(jnp.float32)).astype(jnp.bfloat16)
-                    if (sub_f + 1) % 4 == 0:
-                        blocks.append(cur_blk)
-                        cur_blk = None
+                if (sub_f + 1) % 4 == 0:
+                    blocks.append(cur_blk)
+                    cur_blk = None
 
-                # --- Final AttnRes + Final RMSNorm ---
-                fin_in = _attnres_256(blocks, qar_r[12, :, :])
-                y_ref[sl, :] = _rmsnorm_256(fin_in, gfin_r[...])
+            srcs_fin = blocks if cur_blk is None else blocks + [cur_blk]
+            fin_in = _attnres_mt(srcs_fin, qar_r[12, :, :])
+            y_ref[...] = _rmsnorm_mt(fin_in, gfin_r[...])
 
         interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
         y_pad = pl.pallas_call(
             _kernel,
-            out_shape=jax.ShapeDtypeStruct((n_sb * 256, W), jnp.bfloat16),
+            out_shape=jax.ShapeDtypeStruct((n_sb * 128, W), jnp.bfloat16),
             grid=(n_tiles,),
             in_specs=[
                 pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
@@ -220,15 +267,30 @@ def make_rollout_mega_6l_op(edge_type_39: np.ndarray, *, interpret: bool = False
                 pl.BlockSpec((6, 8, W), lambda i: (0, 0, 0)),
                 pl.BlockSpec((13, 8, W), lambda i: (0, 0, 0)),
                 pl.BlockSpec((8, W), lambda i: (0, 0)),
-                pl.BlockSpec((6, H, 256, 256), lambda i: (0, 0, 0, 0)),
+                pl.BlockSpec((6, n_pairs, 128, 256), lambda i: (0, 0, 0, 0)),
             ],
             out_specs=pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
-            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            scratch_shapes=(
+                pltpu.VMEM((m_tile, 4 * W), jnp.bfloat16),
+                pltpu.VMEM((m_tile, W), jnp.bfloat16),
+            ),
+            compiler_params=make_tpu_compiler_params(
+                ("parallel",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+            ),
             interpret=interpret_arg,
         )(
-            x_pad, w_qgkv_all, w_o_all, w_gu_all, w_dn_all,
-            g_pa_all, g_q_all, g_k_all, g_pf_all, q_ar_all, g_fin, b_full_all,
+            x_pad,
+            sw.w_qgkv_all, sw.w_o_all, sw.w_gu_all, sw.w_dn_all,
+            sw.g_pa_all, sw.g_q_all, sw.g_k_all, sw.g_pf_all,
+            sw.q_ar_all, sw.g_fin, sw.b_2h_all,
         )
-        return _unpack_games_6(y_pad, n_sb, B)
+        return unpack_games_3_3d(y_pad, n_sb, B)
 
+    def _mega_op(params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx) -> jax.Array:
+        sw = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
+        if not isinstance(sw, StackedRolloutWeights):
+            sw = pack_rollout_weights(params, cfg, e128_oh_bf16, mask_128_f32)
+        return _run_with_stacked(sw, cfg, res_0)
+
+    _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(params, cfg, e128_oh_bf16, mask_128_f32)  # type: ignore[attr-defined]
     return _mega_op

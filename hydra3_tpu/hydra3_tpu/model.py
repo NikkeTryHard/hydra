@@ -116,11 +116,100 @@ def event_gru_forward(
     *,
     gru_fp32_matmul: bool = False,
     custom_gru_fn: Any = None,
+    custom_gru_tb_fn: Any = None,
 ) -> jax.Array:
     """Exact bit-faithful Hydra3 v7.2 Event-GRU front-end -> [B, 39, W] BF16."""
     B, T = events_u32.shape
-    packed = events_u32.astype(jnp.uint32)
     lens = jnp.clip(event_lens.astype(jnp.int32), 0, T)
+    emb = _f32(params["event_gru.emb_table"])
+    dw1_w = _f32(params["event_gru.dw1_w"])  # [5, 128], tap 0=t-4 .. tap 4=t
+    dw1_b = _f32(params["event_gru.dw1_b"])  # [128]
+    dw2_w = _f32(params["event_gru.dw2_w"])  # [5, 128]
+    dw2_b = _f32(params["event_gru.dw2_b"])  # [128]
+    wx = _f32(params["event_gru.gru_wx"])
+    wh = _f32(params["event_gru.gru_wh"])
+    bx = _f32(params["event_gru.gru_bx"])
+    bh = _f32(params["event_gru.gru_bh"])
+
+    # Native time-major [72, B, ...] Wave-5/6 SOL fast path: transposes ONLY events_u32 (0.5 MB)
+    # and eliminates ALL 4x [B, 72, 384/128] swapaxes (~375 MB HBM copies)!
+    if custom_gru_tb_fn is not None and (not gru_fp32_matmul):
+        packed_tb = jnp.swapaxes(events_u32.astype(jnp.uint32), 0, 1)  # [T, B] u32
+        rel_seat = (packed_tb & jnp.uint32(3)).astype(jnp.int32)
+        raw_kind = ((packed_tb >> jnp.uint32(2)) & jnp.uint32(15)).astype(jnp.int32)
+        kind = jnp.where(raw_kind > 9, 0, raw_kind)
+        tile37 = jnp.minimum(((packed_tb >> jnp.uint32(6)) & jnp.uint32(63)).astype(jnp.int32), 37)
+        post_rii = ((packed_tb >> jnp.uint32(12)) & jnp.uint32(1)).astype(jnp.int32)
+        turn_b = ((packed_tb >> jnp.uint32(13)) & jnp.uint32(7)).astype(jnp.int32)
+        meld_lo = ((packed_tb >> jnp.uint32(16)) & jnp.uint32(63)).astype(jnp.int32)
+
+        face = _tile37_to_face(tile37)
+        diff = face - meld_lo
+        chi_ok = (kind == 4) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+        chi_geom = jnp.where(chi_ok, diff + 1, 0)
+
+        ev_valid = (kind != 0).astype(jnp.bfloat16)  # [T, B]
+        oh66_tb = (
+            jnp.concatenate(
+                [
+                    jax.nn.one_hot(rel_seat, 4, dtype=jnp.bfloat16),
+                    jax.nn.one_hot(kind, 10, dtype=jnp.bfloat16),
+                    jax.nn.one_hot(tile37, 38, dtype=jnp.bfloat16),
+                    jax.nn.one_hot(turn_b, 8, dtype=jnp.bfloat16),
+                    jax.nn.one_hot(post_rii, 2, dtype=jnp.bfloat16),
+                    jax.nn.one_hot(chi_geom, 4, dtype=jnp.bfloat16),
+                ],
+                axis=-1,
+            )
+            * ev_valid[..., None]
+        )  # [T, B, 66] bf16
+        x0_tb = lax.dot_general(
+            oh66_tb, _bf16(emb), (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )  # [T, B, 128] f32
+
+        x0_pad = jnp.pad(x0_tb, ((4, 0), (0, 0), (0, 0)))
+        p1 = dw1_b[None, None, :]
+        for k in range(5):
+            p1 = p1 + x0_pad[k : k + T, :, :] * dw1_w[k][None, None, :]
+        c1 = jax.nn.silu(p1)
+
+        c1_pad = jnp.pad(c1, ((4, 0), (0, 0), (0, 0)))
+        p2 = dw2_b[None, None, :]
+        for k in range(5):
+            p2 = p2 + c1_pad[k : k + T, :, :] * dw2_w[k][None, None, :]
+        t_idx = jnp.arange(T, dtype=jnp.int32)[:, None]  # [T, 1]
+        t_active = t_idx < lens[None, :]                 # [T, B]
+        c2_tb = jnp.where(t_active[..., None], jax.nn.silu(p2), 0.0)
+
+        xg_tb = _bf16(
+            lax.dot_general(_bf16(c2_tb), _bf16(wx), (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        )  # [T, B, 384] bf16
+        H_tb = custom_gru_tb_fn(xg_tb, wh, bx, bh, lens)  # [T, B, 128] bf16
+
+        sc_valid = t_active & (kind != 0)  # [T, B]
+        k_tiles = jnp.arange(34, dtype=jnp.int32)[None, None, :]
+        k_seats = jnp.arange(4, dtype=jnp.int32)[None, None, :]
+        a_tiles = sc_valid[:, :, None] & (face[:, :, None] == k_tiles)                     # [T, B, 34]
+        a_seats = (sc_valid & (kind <= 8))[:, :, None] & (rel_seat[:, :, None] == k_seats) # [T, B, 4]
+        a_glob = sc_valid[:, :, None]                                                       # [T, B, 1]
+        A_tb = jnp.concatenate([a_tiles, a_seats, a_glob], axis=-1)                         # [T, B, 39]
+
+        A_f = A_tb.astype(jnp.float32)
+        cnt = jnp.sum(A_f, axis=0, keepdims=True)
+        M_mean_tb = A_f / jnp.maximum(cnt, 1.0)
+        t_pos = jnp.arange(T, dtype=jnp.int32)[:, None, None]
+        t_last = jnp.max(jnp.where(A_tb, t_pos, -1), axis=0, keepdims=True)
+        M_last_tb = (A_tb & (t_pos == t_last)).astype(jnp.float32)
+
+        M_both_tb = _bf16(jnp.concatenate([M_mean_tb, M_last_tb], axis=-1))  # [T, B, 78] bf16
+        # Direct batched contraction over T (axis 0) with batch B (axis 1) -> [B, 78, 128] f32!
+        tok_both = lax.dot_general(
+            M_both_tb, _bf16(H_tb), (((0,), (0,)), ((1,), (1,))), preferred_element_type=jnp.float32
+        )
+        eg_tokens_2d = _bf16(jnp.concatenate([tok_both[:, :39, :], tok_both[:, 39:, :]], axis=-1))
+        return _gemm_bf16(eg_tokens_2d, params["event_gru.w_out_proj"])
+
+    packed = events_u32.astype(jnp.uint32)
 
     # 1. Unpack PublicEventV72 bit-fields (event_gru_detail.cuh:67-86)
     rel_seat = (packed & jnp.uint32(3)).astype(jnp.int32)
@@ -139,7 +228,6 @@ def event_gru_forward(
 
     # 2. Additive factored embedding lookup via 1 dense MXU matmul (eliminates 6x colliding
     # HBM scatter-adds into emb_table [66, 128] during backward!).
-    emb = _f32(params["event_gru.emb_table"])
     ev_valid = (kind != 0).astype(jnp.float32)  # [B, T]
     oh_seat = jax.nn.one_hot(rel_seat, 4, dtype=jnp.float32)
     oh_kind = jax.nn.one_hot(kind, 10, dtype=jnp.float32)
@@ -156,11 +244,6 @@ def event_gru_forward(
         x0 = lax.dot_general(_bf16(oh66), _bf16(emb), (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32)
 
     # 3. Two-layer causal DWConv1d(k=5, pad_left=4) + SiLU in FP32
-    dw1_w = _f32(params["event_gru.dw1_w"])  # [5, 128], tap 0=t-4 .. tap 4=t
-    dw1_b = _f32(params["event_gru.dw1_b"])  # [128]
-    dw2_w = _f32(params["event_gru.dw2_w"])  # [5, 128]
-    dw2_b = _f32(params["event_gru.dw2_b"])  # [128]
-
     x0_pad = jnp.pad(x0, ((0, 0), (4, 0), (0, 0)))
     p1 = dw1_b[None, None, :]
     for k in range(5):
@@ -176,11 +259,6 @@ def event_gru_forward(
     c2 = jnp.where(t_active[..., None], jax.nn.silu(p2), 0.0)
 
     # 4. 72-step GRU recurrence (gru_wx/gru_wh are [128, 384] NO TRANSPOSE!)
-    wx = _f32(params["event_gru.gru_wx"])
-    wh = _f32(params["event_gru.gru_wh"])
-    bx = _f32(params["event_gru.gru_bx"])
-    bh = _f32(params["event_gru.gru_bh"])
-
     if gru_fp32_matmul:
         x_gates = lax.dot_general(
             c2, wx, (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
@@ -262,6 +340,7 @@ def backbone_forward(
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     *,
+    tokens_priv_extra_bf16: jax.Array | None = None,
     gru_fp32_matmul: bool = False,
     kernel_ops: dict[str, Any] | None = None,
 ) -> jax.Array:
@@ -284,10 +363,19 @@ def backbone_forward(
             event_lens,
             gru_fp32_matmul=gru_fp32_matmul,
             custom_gru_fn=ops.get("event_gru_recurrence"),
+            custom_gru_tb_fn=ops.get("event_gru_tb"),
         )
 
-    # 2. Stem: spatial proj -> 3-way add (FP32 -> BF16) -> RMSNorm
-    stem_spatial = _gemm_bf16(tokens_bf16, params["stem.w"])  # [B, 39, W] bf16
+    # 2. Stem: spatial proj (with zero-concat Split-Stem PrivQ fast path) -> 3-way add -> RMSNorm
+    stem_w = params["stem.w"]
+    if tokens_priv_extra_bf16 is not None:
+        k_pub = tokens_bf16.shape[-1]
+        stem_spatial = _bf16(
+            _gemm_bf16_to_f32(tokens_bf16, stem_w[:, :k_pub])
+            + _gemm_bf16_to_f32(tokens_priv_extra_bf16, stem_w[:, k_pub:])
+        )
+    else:
+        stem_spatial = _gemm_bf16(tokens_bf16, stem_w)  # [B, 39, W] bf16
     stem_sum = _f32(stem_spatial) + _f32(_bf16(params["stem.pos_emb"]))[None, :, :]
     if eg_proj is not None:
         stem_sum = stem_sum + _f32(eg_proj)
@@ -296,11 +384,84 @@ def backbone_forward(
 
     # Optional Tier-2 6-layer vertical rollout mega-kernel hook (inference-only fast path)
     rollout_mega = ops.get("rollout_mega_6l")
-    if rollout_mega is not None and cfg.rec_loops == 1:
+    if (
+        rollout_mega is not None
+        and cfg.depth == 6
+        and cfg.rec_loops == 1
+        and cfg.enable_attn_res
+        and cfg.enable_graph_bias
+    ):
         return rollout_mega(params, cfg, res_0, edge_idx)
 
     # 3. Transformer layers with Block-AttnRes & optional recurrent loop core
     eff_d = cfg.eff_depth
+    attnres_kernel = ops.get("attnres") or _block_attnres
+
+    # Wave-5/6 SOL Fused Backbone (3-game [128,128] Dual-Head Attn + Fused AttnRes/RMSNorm/ResAdd)
+    use_fused_w56 = (
+        cfg.enable_attn_res
+        and cfg.enable_graph_bias
+        and cfg.rec_loops == 1
+        and eff_d <= 12
+        and ("attn3_fused_ar" in ops)
+        and ("ffn_fused_ar" in ops)
+        and ("pack_games_3" in ops)
+        and ("unpack_games_3" in ops)
+    )
+    if use_fused_w56:
+        align_sb = 8 if B >= 24 else (4 if B >= 12 else (2 if B >= 6 else 1))
+        res_0_work, n_sb, _ = ops["pack_games_3"](res_0, align_sb)
+        res_hist_w56: list[jax.Array] = [res_0_work]
+        attn3_ar = ops["attn3_fused_ar"]
+        ffn_ar = ops["ffn_fused_ar"]
+
+        for exec_l in range(eff_d):
+            pl = cfg.phys_layer_for_exec(exec_l)
+            sub_a = 2 * exec_l
+            sub_f = 2 * exec_l + 1
+
+            src_slots_a = attnres_source_slots(sub_a, eff_d)
+            srcs_a = tuple(res_hist_w56[s] for s in src_slots_a)
+            add_skip_a = (sub_a % 4) != 0
+            if add_skip_a:
+                assert src_slots_a[-1] == sub_a
+            res_next_a = attn3_ar(
+                srcs_a,
+                params[f"attnres.q.{sub_a}"],
+                params[f"layers.{pl}.gamma_pre_attn"],
+                params[f"layers.{pl}.w_qgkv"],
+                params[f"layers.{pl}.gamma_q"],
+                params[f"layers.{pl}.gamma_k"],
+                params[f"layers.{pl}.b_graph"],
+                params[f"layers.{pl}.w_o"],
+                H,
+                eps,
+                add_skip_a,
+            )
+            res_hist_w56.append(res_next_a)
+
+            src_slots_f = attnres_source_slots(sub_f, eff_d)
+            assert src_slots_f[-1] == sub_f
+            srcs_f = tuple(res_hist_w56[s] for s in src_slots_f)
+            res_next_f = ffn_ar(
+                srcs_f,
+                params[f"attnres.q.{sub_f}"],
+                params[f"layers.{pl}.gamma_pre_ffn"],
+                params[f"layers.{pl}.w_gate_up"],
+                params[f"layers.{pl}.w_down"],
+                eps,
+                True,
+            )
+            res_hist_w56.append(res_next_f)
+
+        sub_fin = 2 * eff_d
+        src_slots_fin = attnres_source_slots(sub_fin, eff_d)
+        fin_in = attnres_kernel(
+            [res_hist_w56[s] for s in src_slots_fin], params[f"attnres.q.{sub_fin}"], eps
+        )
+        fin_in = ops["unpack_games_3"](fin_in, n_sb, B)
+        return _rmsnorm_bf16(fin_in, params["final_norm.gamma"], eps)
+
     attn_prepacked = ops.get("attn_s39_prepacked")
     use_prepacked = (
         attn_prepacked is not None
@@ -318,7 +479,6 @@ def backbone_forward(
 
     attn_kernel = attn_prepacked if use_prepacked else ops.get("attn_s39")
     ffn_kernel = ops.get("ffn_swiglu")
-    attnres_kernel = ops.get("attnres") or _block_attnres
 
     for exec_l in range(eff_d):
         pl = cfg.phys_layer_for_exec(exec_l)
@@ -620,15 +780,19 @@ def edit_scorer_forward(
     on TPU v6e while remaining 100% bit-faithful to CUDA).
     """
     B = encoded.shape[0]
+    W_dim = encoded.shape[-1]
     TC = desc_i8.shape[0]
     tiles = encoded[:, 0:34, :]   # [B, 34, W]
     seats = encoded[:, 34:38, :]  # [B, 4, W]
     glob = encoded[:, 38, :]      # [B, W]
 
-    tile_prim = _gemm_bf16(tiles, params["scorer.w_tile_prim"])  # [B, 34, W]
-    tile_edit = _gemm_bf16(tiles, params["scorer.w_tile_edit"])  # [B, 34, W]
-    seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])       # [B, 4, W]
-    glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])        # [B, W]
+    # Fuse w_tile_prim + w_tile_edit into ONE [2W, W] GEMM on tiles [B, 34, W]
+    w_tile_pe = jnp.concatenate([params["scorer.w_tile_prim"], params["scorer.w_tile_edit"]], axis=0)
+    tile_pe = _gemm_bf16(tiles, w_tile_pe)                        # [B, 34, 2W] bf16
+    tile_prim = tile_pe[:, :, :W_dim]                             # [B, 34, W] bf16
+    tile_edit = tile_pe[:, :, W_dim:]                             # [B, 34, W] bf16
+    seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])        # [B, 4, W] bf16
+    glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])         # [B, W] bf16
 
     if custom_gather_fn is None and cand_offsets is not None and legal_counts is not None:
         # Dense MXU [B, 32] path: hard max legal actions in 4p Riichi Mahjong is 30 <= 32.
@@ -647,21 +811,25 @@ def edit_scorer_forward(
 
         vf_bf = valid_bk[..., None].astype(jnp.bfloat16)
         m_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.bfloat16) * (valid_bk & pri_ok)[..., None].astype(jnp.bfloat16)
+        # At most 2 distinct removed tile faces in Riichi Mahjong (Chi=2; Pon/Kan/Disc<=1);
+        # _decode_edit_desc still evaluates all 4 slots so cnt_idx & red_sum remain bit-exact!
         m_ed = jnp.sum(
-            jax.nn.one_hot(rem_f_safe, 34, dtype=jnp.bfloat16)
-            * (valid_bk[:, :, None] & is_first)[..., None].astype(jnp.bfloat16),
+            jax.nn.one_hot(rem_f_safe[:, :, :2], 34, dtype=jnp.bfloat16)
+            * (valid_bk[:, :, None] & is_first[:, :, :2])[..., None].astype(jnp.bfloat16),
             axis=2,
         )  # [B, 32, 34] bf16
         m_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.bfloat16) * (valid_bk & src_ok)[..., None].astype(jnp.bfloat16)
 
-        # Pure batched MXU contractions in both forward AND backward (ZERO VPU scatter-add!)
-        s_pri = lax.dot_general(m_pri, tile_prim, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-        s_ed = lax.dot_general(m_ed, tile_edit, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-        s_src = lax.dot_general(m_src, seat_proj, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+        # Single batched MXU contraction for tile_prim + tile_edit + seat_proj + glob_proj!
+        state_73 = jnp.concatenate([tile_prim, tile_edit, seat_proj, glob_proj[:, None, :]], axis=1)  # [B, 73, W] bf16
+        M_all = jnp.concatenate([m_pri, m_ed, m_src, vf_bf], axis=-1)                                 # [B, 32, 73] bf16
+        s_state = lax.dot_general(
+            M_all, state_73, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
+        )
         s_shared = lax.dot_general(
             _bf16(w_shared) * vf_bf, shared_tbl, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
-        a_bk = s_pri + s_ed + s_src + _f32(glob_proj)[:, None, :] * valid_bk[..., None].astype(jnp.float32) + s_shared
+        a_bk = s_state + s_shared
 
         logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
             params, cfg, a_bk, u4=u4, emit_regret_head=emit_regret_head
@@ -783,38 +951,6 @@ def value_head_forward(
     return rank4, hlgauss
 
 
-def _solve_spd_4x4(S: jax.Array, b: jax.Array) -> jax.Array:
-    """Exact 4x4 Cholesky SPD solver matching solve_spd_4x4_cholesky (v8_cd1_schur_common.cuh)."""
-    # S: [B, 4, 4], b: [B, 4]
-    # Unrolled 4x4 Cholesky with sqrt(max(x, 1e-30)) pivot clamp
-    l00 = jnp.sqrt(jnp.maximum(S[:, 0, 0], 1.0e-30))
-    l10 = S[:, 1, 0] / l00
-    l20 = S[:, 2, 0] / l00
-    l30 = S[:, 3, 0] / l00
-
-    l11 = jnp.sqrt(jnp.maximum(S[:, 1, 1] - l10 * l10, 1.0e-30))
-    l21 = (S[:, 2, 1] - l20 * l10) / l11
-    l31 = (S[:, 3, 1] - l30 * l10) / l11
-
-    l22 = jnp.sqrt(jnp.maximum(S[:, 2, 2] - l20 * l20 - l21 * l21, 1.0e-30))
-    l32 = (S[:, 3, 2] - l30 * l20 - l31 * l21) / l22
-
-    l33 = jnp.sqrt(jnp.maximum(S[:, 3, 3] - l30 * l30 - l31 * l31 - l32 * l32, 1.0e-30))
-
-    # Forward substitution L y = b
-    y0 = b[:, 0] / l00
-    y1 = (b[:, 1] - l10 * y0) / l11
-    y2 = (b[:, 2] - l20 * y0 - l21 * y1) / l22
-    y3 = (b[:, 3] - l30 * y0 - l31 * y1 - l32 * y2) / l33
-
-    # Backward substitution L^T mu = y
-    mu3 = y3 / l33
-    mu2 = (y2 - l32 * mu3) / l22
-    mu1 = (y1 - l21 * mu2 - l31 * mu3) / l11
-    mu0 = (y0 - l10 * mu1 - l20 * mu2 - l30 * mu3) / l00
-    return jnp.stack([mu0, mu1, mu2, mu3], axis=-1)
-
-
 def _schur_4x4_backward(
     P: jax.Array,
     row_sums: jax.Array,
@@ -822,29 +958,71 @@ def _schur_4x4_backward(
     h: jax.Array,
     damp: float = 1.0e-3,
 ) -> jax.Array:
-    """Exact 4x4 weighted-Laplacian Schur-complement VJP (v8_cd1_schur_bwd.cu:69-214)."""
-    row_act = row_sums > 0.0
-    col_act = col_sums > 0.0
-    free = row_act[:, :, None] & col_act[:, None, :]
-    w = jnp.where(free, jnp.maximum(P, 0.0), 0.0)          # [B, 4, 37]
-    u_free = jnp.sum(w, axis=1)                             # [B, 37]
+    """Exact 4x4 weighted-Laplacian Schur-complement VJP on B-minor [4, 37, B] VPU vectors.
+
+    Replaces the 0.22%-fill 6-pass FP32 MXU einsum with an explicit 6-entry symmetric FP32 VPU
+    Gram + unrolled 4x4 Cholesky directly over B-minor lanes (100% VPU fill for B >= 128).
+    """
+    r_4b = jnp.swapaxes(_f32(row_sums), 0, 1)              # [4, B]
+    c_37b = jnp.swapaxes(_f32(col_sums), 0, 1)             # [37, B]
+    P_437b = jnp.moveaxis(_f32(P), 0, -1)                  # [4, 37, B]
+    h_437b = jnp.moveaxis(_f32(h), 0, -1)                  # [4, 37, B]
+
+    free = (r_4b[:, None, :] > 0.0) & (c_37b[None, :, :] > 0.0)
+    w = jnp.where(free, jnp.maximum(P_437b, 0.0), 0.0)     # [4, 37, B]
+    u_free = jnp.sum(w, axis=0)                            # [37, B]
     inv_u = jnp.where(u_free > 0.0, 1.0 / jnp.maximum(u_free, 1.0e-30), 0.0)
 
-    h_masked = jnp.where(free & (u_free[:, None, :] > 0.0), h, 0.0)
-    c = jnp.sum(h_masked, axis=1)                           # [B, 37]
+    h_masked = jnp.where(free & (u_free[None, :, :] > 0.0), h_437b, 0.0)
+    c = jnp.sum(h_masked, axis=0)                          # [37, B]
+    w_inv = w * inv_u[None, :, :]                          # [4, 37, B]
 
-    # Symmetric 4x4 off-diagonals S_ik = -sum_j w_ij w_kj inv_u_j
-    w_inv = w * inv_u[:, None, :]                           # [B, 4, 37]
-    S_raw = -jnp.einsum("bij,bkj->bik", w_inv, w, precision=lax.Precision.HIGHEST)  # [B, 4, 4]
-    eye4 = jnp.eye(4, dtype=jnp.float32)[None, :, :]
-    S_off = S_raw * (1.0 - eye4)
-    diag = -jnp.sum(S_off, axis=-1) + max(damp, 1.0e-12)    # [B, 4]
-    S = S_off + eye4 * diag[:, :, None]
+    # Explicit 6-entry symmetric FP32 VPU Gram: S_ik = -sum_j w_ij w_kj inv_u_j
+    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    wi0, wi1, wi2 = w_inv[0], w_inv[1], w_inv[2]
+    s01 = -jnp.sum(wi0 * w1, axis=0)
+    s02 = -jnp.sum(wi0 * w2, axis=0)
+    s03 = -jnp.sum(wi0 * w3, axis=0)
+    s12 = -jnp.sum(wi1 * w2, axis=0)
+    s13 = -jnp.sum(wi1 * w3, axis=0)
+    s23 = -jnp.sum(wi2 * w3, axis=0)
 
-    rhs = jnp.sum(-h_masked + w_inv * c[:, None, :], axis=-1)  # [B, 4]
-    mu = _solve_spd_4x4(S, rhs)                                 # [B, 4]
-    nu = -(c + jnp.sum(w * mu[:, :, None], axis=1)) * inv_u     # [B, 37]
-    return h_masked + w * (mu[:, :, None] + nu[:, None, :])
+    d_eps = jnp.float32(max(damp, 1.0e-12))
+    s00 = -(s01 + s02 + s03) + d_eps
+    s11 = -(s01 + s12 + s13) + d_eps
+    s22 = -(s02 + s12 + s23) + d_eps
+    s33 = -(s03 + s13 + s23) + d_eps
+
+    # Unrolled 4x4 Cholesky with sqrt(max(x, 1e-30)) pivot clamp (100% VPU B-minor)
+    l00 = jnp.sqrt(jnp.maximum(s00, 1.0e-30))
+    l10 = s01 / l00
+    l20 = s02 / l00
+    l30 = s03 / l00
+
+    l11 = jnp.sqrt(jnp.maximum(s11 - l10 * l10, 1.0e-30))
+    l21 = (s12 - l20 * l10) / l11
+    l31 = (s13 - l30 * l10) / l11
+
+    l22 = jnp.sqrt(jnp.maximum(s22 - l20 * l20 - l21 * l21, 1.0e-30))
+    l32 = (s23 - l30 * l20 - l31 * l21) / l22
+
+    l33 = jnp.sqrt(jnp.maximum(s33 - l30 * l30 - l31 * l31 - l32 * l32, 1.0e-30))
+
+    rhs = jnp.sum(-h_masked + w_inv * c[None, :, :], axis=1)  # [4, B]
+    y0 = rhs[0] / l00
+    y1 = (rhs[1] - l10 * y0) / l11
+    y2 = (rhs[2] - l20 * y0 - l21 * y1) / l22
+    y3 = (rhs[3] - l30 * y0 - l31 * y1 - l32 * y2) / l33
+
+    mu3 = y3 / l33
+    mu2 = (y2 - l32 * mu3) / l22
+    mu1 = (y1 - l21 * mu2 - l31 * mu3) / l11
+    mu0 = (y0 - l10 * mu1 - l20 * mu2 - l30 * mu3) / l00
+
+    mu_4b = jnp.stack([mu0, mu1, mu2, mu3], axis=0)        # [4, B]
+    nu = -(c + jnp.sum(w * mu_4b[:, None, :], axis=0)) * inv_u  # [37, B]
+    out_437b = h_masked + w * (mu_4b[:, None, :] + nu[None, :, :])
+    return jnp.moveaxis(out_437b, -1, 0)
 
 
 def _b1_sinkhorn_fwd_impl(
@@ -854,32 +1032,33 @@ def _b1_sinkhorn_fwd_impl(
     max_iters: int = 20,
     eps: float = 1.0e-12,
 ) -> jax.Array:
-    """Exact 20-iter log-space Sinkhorn-Knopp (v8_cd1_bregman_fwd.cu:148-271, box_cap=None)."""
-    row_act = row_sums > 0.0
-    col_act = col_sums > 0.0
-    act = row_act[:, :, None] & col_act[:, None, :]
-    log_r = jnp.log(jnp.maximum(row_sums, eps))  # [B, 4]
-    log_u = jnp.log(jnp.maximum(col_sums, eps))  # [B, 37]
-    z = jnp.where(act, _f32(logits), 0.0)
+    """Exact 20-iter log2-space Sinkhorn-Knopp on B-minor [4, 37, B] (100% VPU fill!)."""
+    log2e = jnp.float32(1.4426950408889634)
+    r_4b = jnp.swapaxes(_f32(row_sums), 0, 1)              # [4, B]
+    c_37b = jnp.swapaxes(_f32(col_sums), 0, 1)             # [37, B]
+    act = (r_4b[:, None, :] > 0.0) & (c_37b[None, :, :] > 0.0)  # [4, 37, B]
+    log2_r = jnp.log2(jnp.maximum(r_4b, eps))              # [4, B]
+    log2_u = jnp.log2(jnp.maximum(c_37b, eps))             # [37, B]
+    z = jnp.where(act, jnp.moveaxis(_f32(logits), 0, -1) * log2e, 0.0)
 
     def _step(_, z_cur: jax.Array) -> jax.Array:
-        # Row projection
+        # Row projection (reduce across 37 tiles; B stays minor!)
         z_rm = jnp.where(act, z_cur, -1.0e30)
-        m_r = jnp.max(z_rm, axis=-1, keepdims=True)
-        s_r = jnp.sum(jnp.where(act, jnp.exp(z_rm - m_r), 0.0), axis=-1, keepdims=True)
-        delta_r = log_r[:, :, None] - (m_r + jnp.log(jnp.maximum(s_r, eps)))
+        m_r = jnp.max(z_rm, axis=1, keepdims=True)
+        s_r = jnp.sum(jnp.where(act, jnp.exp2(z_rm - m_r), 0.0), axis=1, keepdims=True)
+        delta_r = log2_r[:, None, :] - (m_r + jnp.log2(jnp.maximum(s_r, eps)))
         z_cur = jnp.where(act, z_cur + delta_r, 0.0)
 
-        # Column projection
+        # Column projection (reduce across 4 zones; B stays minor!)
         z_cm = jnp.where(act, z_cur, -1.0e30)
-        m_c = jnp.max(z_cm, axis=1, keepdims=True)
-        s_c = jnp.sum(jnp.where(act, jnp.exp(z_cm - m_c), 0.0), axis=1, keepdims=True)
-        delta_c = log_u[:, None, :] - (m_c + jnp.log(jnp.maximum(s_c, eps)))
+        m_c = jnp.max(z_cm, axis=0, keepdims=True)
+        s_c = jnp.sum(jnp.where(act, jnp.exp2(z_cm - m_c), 0.0), axis=0, keepdims=True)
+        delta_c = log2_u[None, :, :] - (m_c + jnp.log2(jnp.maximum(s_c, eps)))
         z_cur = jnp.where(act, z_cur + delta_c, 0.0)
         return z_cur
 
     z_final = lax.fori_loop(0, max_iters, _step, z)
-    return jnp.where(act, jnp.exp(z_final), 0.0)
+    return jnp.moveaxis(jnp.where(act, jnp.exp2(z_final), 0.0), -1, 0)
 
 
 @jax.custom_vjp
@@ -999,6 +1178,7 @@ def forward_model(
     cfg: V72ModelConfig,
     tokens_bf16: jax.Array,
     *,
+    tokens_priv_extra_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     desc_i8: jax.Array | None = None,
@@ -1023,6 +1203,7 @@ def forward_model(
         tokens_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
+        tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         gru_fp32_matmul=gru_fp32_matmul,
         kernel_ops=kernel_ops,
     )
