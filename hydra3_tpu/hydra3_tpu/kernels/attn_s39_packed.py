@@ -413,7 +413,7 @@ def _attn3_fused_ar_bwd_pallas(
         qar = qar_ref[...].astype(jnp.float32)
         wqgkv = wqgkv_ref[...]
         wo = wo_ref[...]
-        tok_ok_96 = (jnp.arange(v_ar, dtype=jnp.int32) < 21)[:, None]
+        tok_ok_96 = jnp.broadcast_to(jnp.arange(v_ar, dtype=jnp.int32)[:, None], (v_ar, 128)) < 21
 
         # Python-unrolled loop over 2-SB (M=256) pairs
         for pair_sb in range(n_pairs_sb):
@@ -428,7 +428,7 @@ def _attn3_fused_ar_bwd_pallas(
                 for c in range(0, W, 128):
                     dy_c = dy_ref[r_abs : r_abs + v_ar, c : c + 128]
                     if need_pad_mask:
-                        dy_c = jnp.where(tok_ok_96, dy_c, jnp.bfloat16(0.0))
+                        dy_c = jnp.where(tok_ok_96, dy_c.astype(jnp.float32), 0.0).astype(jnp.bfloat16)
                     dy_sub[r_off : r_off + v_ar, c : c + 128] = dy_c
 
                 if M == 1:

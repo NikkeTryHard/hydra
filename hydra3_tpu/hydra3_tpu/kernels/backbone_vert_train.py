@@ -1039,7 +1039,7 @@ def _stage1_bwd_pallas(
             dssum_acc[...] = jnp.zeros((3, H, 128, 128), dtype=jnp.float32)
             _init_2sb_zero_blocks(q_mat, k_mat, v_mat, do_mat)
 
-        tok_ok_96 = (jnp.arange(32, dtype=jnp.int32) < 21)[:, None]
+        tok_ok_96 = jnp.broadcast_to(jnp.arange(32, dtype=jnp.int32)[:, None], (32, 128)) < 21
 
         # 0. Fused sub_fin (sub=12) + final_norm backward (with fused 117/128 pad mask on d_enc!)
         q_fin = qar_r[6, :, :].astype(jnp.float32)

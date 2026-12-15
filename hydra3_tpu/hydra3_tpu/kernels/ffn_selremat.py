@@ -238,7 +238,7 @@ def _ffn_fused_ar_bwd_pallas(
         q_8w_f = q_ref[...].astype(jnp.float32)
         w_gu_v = w_gu_ref[...]
         w_dn_v = w_down_ref[...]
-        tok_ok_96 = (jnp.arange(v_ar, dtype=jnp.int32) < 21)[:, None]  # rows 96..116 valid, 117..127 pad!
+        tok_ok_96 = jnp.broadcast_to(jnp.arange(v_ar, dtype=jnp.int32)[:, None], (v_ar, 128)) < 21  # rows 96..116 valid, 117..127 pad!
 
         for s_idx in range(n_sub):
             s0 = s_idx * m_sub
@@ -251,7 +251,7 @@ def _ffn_fused_ar_bwd_pallas(
                 for c in range(0, W, 128):
                     dy_c = dy_ref[r_abs : r_abs + v_ar, c : c + 128]
                     if need_pad_mask:
-                        dy_c = jnp.where(tok_ok_96, dy_c, jnp.bfloat16(0.0))
+                        dy_c = jnp.where(tok_ok_96, dy_c.astype(jnp.float32), 0.0).astype(jnp.bfloat16)
                     dy_sub_buf[r_off : r_off + v_ar, c : c + 128] = dy_c
 
                 if M == 1:

@@ -432,7 +432,7 @@ def _unpack_oh128_chunk(pk_8bt: jax.Array, *, mat_dtype: Any = jnp.bfloat16) -> 
     chi_ok = (kind == 4) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
     chi_geom = jnp.where(chi_ok, diff + 1, 0)
 
-    ev_valid = kind != 0
+    ev_valid = jnp.broadcast_to(kind[:, None], (pk.shape[0], 128)) != 0
     cols = jnp.arange(128, dtype=jnp.int32)[None, :]
     m = (
         (cols == rel_seat[:, None])
@@ -441,7 +441,7 @@ def _unpack_oh128_chunk(pk_8bt: jax.Array, *, mat_dtype: Any = jnp.bfloat16) -> 
         | (cols == (turn_b + 52)[:, None])
         | (cols == (post_rii + 60)[:, None])
         | (cols == (chi_geom + 62)[:, None])
-    ) & ev_valid[:, None]
+    ) & ev_valid
     return m.astype(mat_dtype)
 
 
@@ -449,7 +449,7 @@ def _unpack_scatter_meta_8(
     ev8: jax.Array,   # [8, 128] u32
     ln8: jax.Array,   # [8, 128] i32
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Unpack scatter-mean/last metadata (`face`, `seat_tok`, `sc_valid`) for 8 games x 128 cols."""
+    """Unpack scatter-mean/last metadata (`face`, `seat_tok`, `sc_valid_i32`) for 8 games x 128 cols."""
     u32 = jnp.uint32
     t128 = jnp.arange(128, dtype=jnp.int32)[None, :]
     t_act = (t128 < ln8) & (t128 < _T_TOTAL)
@@ -462,42 +462,40 @@ def _unpack_scatter_meta_8(
         tile37,
         jnp.where(tile37 == 34, 4, jnp.where(tile37 == 35, 13, jnp.where(tile37 == 36, 22, -1))),
     )
-    sc_valid = t_act & (kind != 0)
+    sc_valid_i32 = (t_act & (kind != 0)).astype(jnp.int32)
     # DoraReveal (kind == 9) skips seat tokens 34..37!
     seat_tok = jnp.where(kind <= 8, rel_seat + 34, -1)
-    return face, seat_tok, sc_valid
+    return face, seat_tok, sc_valid_i32
 
 
-def _build_3g_scatter_tables() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Static row/col coordinate tables for 3-game 40-token-stride [256, 256] MXU scatter/gather.
+def _build_2g_scatter_tables() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Static row/col coordinate tables for 128-lane-aligned 2-game [256, 256] MXU scatter/gather.
 
     Row layout (128 rows for mean + 128 rows for last = 256 rows):
       rows  0..38  : game 0 tokens 0..38   (row  39 = zero pad)
       rows 40..78  : game 1 tokens 0..38   (row  79 = zero pad)
-      rows 80..118 : game 2 tokens 0..38   (rows 119..127 = zero pad)
-    Col layout (256 cols):
-      cols   0..71 : game 0 steps 0..71
-      cols  72..143: game 1 steps 0..71
-      cols 144..215: game 2 steps 0..71
-      cols 216..255: zero pad
+      rows 80..127 : zero pad
+    Col layout (256 cols = two full 128-lane halves, ZERO non-128 minor slicing!):
+      cols   0..127: game 0 steps 0..127   (steps 72..127 masked off by sc_valid_i32 == 0)
+      cols 128..255: game 1 steps 0..127   (steps 72..127 masked off by sc_valid_i32 == 0)
     """
     r_idx = jnp.arange(128, dtype=jnp.int32)[:, None]
-    rg = jnp.where(r_idx < 40, 0, jnp.where(r_idx < 80, 1, jnp.where(r_idx < 120, 2, 3)))
-    rtok = jnp.where(r_idx < 40, r_idx, jnp.where(r_idx < 80, r_idx - 40, jnp.where(r_idx < 120, r_idx - 80, 99)))
-    # Mark row 39 of each 40-row game slot as pad (token 99 -> never matches)
+    rg = jnp.where(r_idx < 40, 0, jnp.where(r_idx < 80, 1, 2))
+    rtok = jnp.where(r_idx < 40, r_idx, jnp.where(r_idx < 80, r_idx - 40, 99))
     rtok = jnp.where(rtok < _SEQ_LEN, rtok, 99)
 
     c_idx = jnp.arange(256, dtype=jnp.int32)[None, :]
-    cg = jnp.where(c_idx < 72, 0, jnp.where(c_idx < 144, 1, jnp.where(c_idx < 216, 2, 3)))
-    ctpos = jnp.where(c_idx < 72, c_idx, jnp.where(c_idx < 144, c_idx - 72, jnp.where(c_idx < 216, c_idx - 144, 0)))
+    cg = jnp.where(c_idx < 128, 0, 1)
+    ctpos = jnp.where(c_idx < 128, c_idx, c_idx - 128)
     return rg, rtok, cg, ctpos
 
 
-def _build_a_both_group(
-    ids: tuple[int, ...],
+def _build_a_both_pair(
+    i0: int,
+    i1: int,
     f8: jax.Array,
     seat8: jax.Array,
-    scv8: jax.Array,
+    scv8_i32: jax.Array,
     rg: jax.Array,
     rtok: jax.Array,
     cg: jax.Array,
@@ -508,16 +506,14 @@ def _build_a_both_group(
 ) -> tuple[jax.Array, jax.Array]:
     """Build exact binary `{0, 1}` `[256, 256]` `[A_sum; A_last]` and FP32 `inv_cnt [128, 1]`.
 
-    Factoring `1 / max(cnt, 1)` out of `M_mean` replaces `[128, 256]` divisions with a single
-    `[128, 1]` reciprocal (256x fewer divisions per 3-game block) while keeping binary `{0, 1}`
-    MXU weights exact.
+    100% 128-lane aligned (`[1, 128] ++ [1, 128] -> [1, 256]` in int32; zero `i1` reshapes and
+    zero non-128 minor-dim slices for Mosaic TPU `infer-vector-layout`).
     """
-    pad_c = 256 - _T_TOTAL * len(ids)
-    c_f = jnp.concatenate([f8[i, :_T_TOTAL] for i in ids] + [jnp.full((pad_c,), -1, dtype=jnp.int32)], axis=0)[None, :]
-    c_s = jnp.concatenate([seat8[i, :_T_TOTAL] for i in ids] + [jnp.full((pad_c,), -1, dtype=jnp.int32)], axis=0)[None, :]
-    c_v = jnp.concatenate([scv8[i, :_T_TOTAL] for i in ids] + [jnp.zeros((pad_c,), dtype=jnp.bool_)], axis=0)[None, :]
+    c_f = jnp.concatenate([f8[i0 : i0 + 1, :], f8[i1 : i1 + 1, :]], axis=1)          # [1, 256] i32
+    c_s = jnp.concatenate([seat8[i0 : i0 + 1, :], seat8[i1 : i1 + 1, :]], axis=1)   # [1, 256] i32
+    c_v = jnp.concatenate([scv8_i32[i0 : i0 + 1, :], scv8_i32[i1 : i1 + 1, :]], axis=1)  # [1, 256] i32
 
-    same_g = (rg == cg) & c_v
+    same_g = (rg == cg) & (jnp.broadcast_to(c_v, (128, 256)) != 0)
     hit = ((rtok < 34) & (rtok == c_f)) | ((rtok >= 34) & (rtok < 38) & (rtok == c_s)) | (rtok == 38)
     A = same_g & hit
     cnt = jnp.sum(A.astype(jnp.float32), axis=1, keepdims=True)
@@ -690,8 +686,9 @@ def _fused_event_gru_fwd_pallas(
 
         lax.fori_loop(0, _N_CHUNKS, _chunk_fwd_body, None)
 
-        # Phase 2: In-VMEM 3+3+2 packed [256, 256] @ [256, 128] MXU scatter-mean/last + w_out_proj
-        rg, rtok, cg, ctpos = _build_3g_scatter_tables()
+        # Phase 2: In-VMEM 4x2-game 128-lane-aligned [256, 256] @ [256, 128] MXU scatter-mean/last + w_out_proj
+        rg, rtok, cg, ctpos = _build_2g_scatter_tables()
+        z56 = jnp.zeros((128 - _T_TOTAL, 128), dtype=mat_dtype)
 
         def _scatter_8_body(g, _):
             h8 = jnp.swapaxes(h_buf[:, pl.ds(g * 8, 8), :], 0, 1)  # [8, 72, 128] mat_dtype
@@ -699,24 +696,21 @@ def _fused_event_gru_fwd_pallas(
             ln8 = lens_ref[pl.ds(g * 8, 8), :]                      # [8, 128] i32
             f8, seat8, scv8 = _unpack_scatter_meta_8(ev8, ln8)
 
-            def _eg_group(ids: tuple[int, ...]) -> jax.Array:
-                ab, inv_cnt = _build_a_both_group(
-                    ids, f8, seat8, scv8, rg, rtok, cg, ctpos, mat_dtype=mat_dtype, bf16_inv_cnt=(not fp32_matmul)
+            def _eg_pair(i0: int, i1: int) -> jax.Array:
+                ab, inv_cnt = _build_a_both_pair(
+                    i0, i1, f8, seat8, scv8, rg, rtok, cg, ctpos, mat_dtype=mat_dtype, bf16_inv_cnt=(not fp32_matmul)
                 )
-                pad_c = 256 - _T_TOTAL * len(ids)
-                hp = jnp.concatenate(
-                    [h8[i] for i in ids] + [jnp.zeros((pad_c, 128), dtype=mat_dtype)], axis=0
-                )
+                hp = jnp.concatenate([h8[i0], z56, h8[i1], z56], axis=0)  # [256, 128]
                 tb = lax.dot_general(
                     ab, hp, (((1,), (0,)), ((), ())), **dot_kw
                 )  # [256, 128] f32
-                n_rows = len(ids) * _SEQ_PAD
+                n_rows = 2 * _SEQ_PAD
                 tok_m = tb[:n_rows] * inv_cnt[:n_rows]
                 tok_l = tb[128 : 128 + n_rows]
                 return jnp.concatenate([tok_m, tok_l], axis=-1).astype(mat_dtype)
 
             eg8 = jnp.concatenate(
-                [_eg_group((0, 1, 2)), _eg_group((3, 4, 5)), _eg_group((6, 7))], axis=0
+                [_eg_pair(0, 1), _eg_pair(2, 3), _eg_pair(4, 5), _eg_pair(6, 7)], axis=0
             )  # [320, 256] mat_dtype (8 * 40 rows!)
             proj8 = lax.dot_general(
                 eg8, wout, (((1,), (1,)), ((), ())), **dot_kw
@@ -851,9 +845,11 @@ def _fused_event_gru_bwd_pallas(
         lens_v = lens_ref[...]
 
         # ------------------------------------------------------------------
-        # Phase 1: w_out_proj + 3+3+2 scatter-mean/last backward -> dh_buf
+        # Phase 1: w_out_proj + 4x2-game 128-lane-aligned scatter-mean/last backward -> dh_buf
         # ------------------------------------------------------------------
-        rg, rtok, cg, ctpos = _build_3g_scatter_tables()
+        rg, rtok, cg, ctpos = _build_2g_scatter_tables()
+        z56 = jnp.zeros((128 - _T_TOTAL, 128), dtype=mat_dtype)
+        z48 = jnp.zeros((128 - 2 * _SEQ_PAD, 128), dtype=mat_dtype)
 
         def _scatter_bwd_8_body(g, _):
             h8 = jnp.swapaxes(h_all_ref[:, pl.ds(g * 8, 8), :], 0, 1)        # [8, 72, 128]
@@ -866,45 +862,40 @@ def _fused_event_gru_bwd_pallas(
                 dout8, wout, (((1,), (0,)), ((), ())), **dot_kw
             )  # [320, 256] f32
 
-            def _bwd_group(ids: tuple[int, ...], row_off: int) -> tuple[jax.Array, list[jax.Array]]:
-                ab, inv_cnt = _build_a_both_group(
-                    ids, f8, seat8, scv8, rg, rtok, cg, ctpos, mat_dtype=mat_dtype, bf16_inv_cnt=(not fp32_matmul)
+            def _bwd_pair(i0: int, i1: int, row_off: int) -> tuple[jax.Array, list[jax.Array]]:
+                ab, inv_cnt = _build_a_both_pair(
+                    i0, i1, f8, seat8, scv8, rg, rtok, cg, ctpos, mat_dtype=mat_dtype, bf16_inv_cnt=(not fp32_matmul)
                 )
-                pad_c = 256 - _T_TOTAL * len(ids)
-                hp = jnp.concatenate(
-                    [h8[i] for i in ids] + [jnp.zeros((pad_c, 128), dtype=mat_dtype)], axis=0
-                )
+                hp = jnp.concatenate([h8[i0], z56, h8[i1], z56], axis=0)
                 tb = lax.dot_general(
                     ab, hp, (((1,), (0,)), ((), ())), **dot_kw
                 )
-                n_rows = len(ids) * _SEQ_PAD
+                n_rows = 2 * _SEQ_PAD
                 eg_g = jnp.concatenate(
                     [tb[:n_rows] * inv_cnt[:n_rows], tb[128 : 128 + n_rows]], axis=-1
                 ).astype(mat_dtype)
 
-                deg_g = deg8[row_off : row_off + n_rows, :]  # [n_rows, 256] f32
-                pad_r = 128 - n_rows
-                z_pad = jnp.zeros((pad_r, 128), dtype=mat_dtype)
+                deg_g = deg8[row_off : row_off + n_rows, :]  # [80, 256] f32
                 dtok_m = jnp.concatenate(
-                    [(deg_g[:, :128] * inv_cnt[:n_rows]).astype(mat_dtype), z_pad], axis=0
+                    [(deg_g[:, :128] * inv_cnt[:n_rows]).astype(mat_dtype), z48], axis=0
                 )
-                dtok_l = jnp.concatenate([deg_g[:, 128:].astype(mat_dtype), z_pad], axis=0)
+                dtok_l = jnp.concatenate([deg_g[:, 128:].astype(mat_dtype), z48], axis=0)
                 dtok_both = jnp.concatenate([dtok_m, dtok_l], axis=0)  # [256, 128]
                 dh_p = lax.dot_general(
                     ab, dtok_both, (((0,), (0,)), ((), ())), **dot_kw
                 )  # [256, 128] f32
-                dh_list = [dh_p[idx * _T_TOTAL : (idx + 1) * _T_TOTAL, :] for idx in range(len(ids))]
-                return eg_g, dh_list
+                return eg_g, [dh_p[0:_T_TOTAL, :], dh_p[128 : 128 + _T_TOTAL, :]]
 
-            eg012, dh012 = _bwd_group((0, 1, 2), 0)
-            eg345, dh345 = _bwd_group((3, 4, 5), 120)
-            eg67, dh67 = _bwd_group((6, 7), 240)
+            eg01, dh01 = _bwd_pair(0, 1, 0)
+            eg23, dh23 = _bwd_pair(2, 3, 80)
+            eg45, dh45 = _bwd_pair(4, 5, 160)
+            eg67, dh67 = _bwd_pair(6, 7, 240)
 
-            eg8 = jnp.concatenate([eg012, eg345, eg67], axis=0)  # [320, 256]
+            eg8 = jnp.concatenate([eg01, eg23, eg45, eg67], axis=0)  # [320, 256]
             dwout_acc[...] = dwout_acc[...] + lax.dot_general(
                 dout8, eg8, (((0,), (0,)), ((), ())), **dot_kw
             )
-            dh8 = jnp.stack(dh012 + dh345 + dh67, axis=0)  # [8, 72, 128] f32
+            dh8 = jnp.stack(dh01 + dh23 + dh45 + dh67, axis=0)  # [8, 72, 128] f32
             dh_buf[:, pl.ds(g * 8, 8), :] = jnp.swapaxes(dh8, 0, 1)
             return None
 
