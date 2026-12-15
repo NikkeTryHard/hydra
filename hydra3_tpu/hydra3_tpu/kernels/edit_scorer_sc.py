@@ -238,13 +238,23 @@ def _sc_gather_rows_impl(
         num_subcores=num_subcores,
     )
     out_dtype = table_2d.dtype
+    pack_bf16_u32 = (out_dtype == jnp.bfloat16) and ((W % 2) == 0)
+    if pack_bf16_u32:
+        N = table_2d.shape[0]
+        table_in = lax.bitcast_convert_type(table_2d.reshape(N, W // 2, 2), jnp.uint32)
+        W_sc = W // 2
+        sc_dtype = jnp.uint32
+    else:
+        table_in = table_2d.astype(jnp.float32) if out_dtype != jnp.float32 else table_2d
+        W_sc = W
+        sc_dtype = jnp.float32
 
     @_pl.kernel(
-        out_type=jax.ShapeDtypeStruct((M_pad, W), out_dtype),
+        out_type=jax.ShapeDtypeStruct((M_pad, W_sc), sc_dtype),
         mesh=mesh,
         scratch_types=(
             _pltpu.VMEM((_SC_CHUNK_ROWS,), jnp.int32),
-            _pltpu.VMEM((_SC_CHUNK_ROWS, W), out_dtype),
+            _pltpu.VMEM((_SC_CHUNK_ROWS, W_sc), sc_dtype),
             _pltpu.SemaphoreType.DMA,
         ),
     )
@@ -257,7 +267,7 @@ def _sc_gather_rows_impl(
         def _body(ci, _):
             r0 = base_row + ci * _SC_CHUNK_ROWS
             _pltpu.async_copy(idx_hbm.at[_pl.ds(r0, _SC_CHUNK_ROWS)], idx_vmem, dma_sem).wait()
-            row_vmem[...] = jnp.zeros((_SC_CHUNK_ROWS, W), dtype=out_dtype)
+            row_vmem[...] = jnp.zeros((_SC_CHUNK_ROWS, W_sc), dtype=sc_dtype)
             _pltpu.async_copy(
                 table_hbm.at[_plsc.Indices(idx_vmem, ignored_value=-1)],
                 row_vmem,
@@ -268,7 +278,11 @@ def _sc_gather_rows_impl(
 
         lax.fori_loop(0, chunks_per_sc, _body, None)
 
-    out_pad = _gather_sc_kernel(table_2d, signed_idx)
+    out_pad = _gather_sc_kernel(table_in, signed_idx)
+    if pack_bf16_u32:
+        out_pad = lax.bitcast_convert_type(out_pad, jnp.bfloat16).reshape(M_pad, W)
+    elif out_pad.dtype != out_dtype:
+        out_pad = out_pad.astype(out_dtype)
     return out_pad[:M, :]
 
 
