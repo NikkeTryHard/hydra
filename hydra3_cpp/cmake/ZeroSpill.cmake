@@ -700,18 +700,29 @@ add_test(NAME hydra3_v72_gh200_zero_spill
         v72_attn_g1_fused_qk_graph_bwd_gh200_kernel
         v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel
         v72_block_attnres_rmsnorm_fwd_gh200_kernel
+        v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel
         v72_block_attnres_bwd_bf16_gh200_w384_kernel
         v72_block_attnres_bwd_bf16_gh200_kernel
         v72_rmsnorm_bwd_gh200_w384_kernel
         v72_rmsnorm_bwd_gh200_kernel
+        v72_stem_fuse_rmsnorm_fwd_gh200_w384_kernel
+        v72_f32_to_bf16_gh200_kernel
+        v72_gh200_l2_scrub_kernel
         v72_event_conv_fwd_gh200_kernel
         v72_event_gru_rec_fwd_gh200_kernel
         v72_event_gru_rec_bwd_gh200_kernel
+        v72_event_bwd_prep_bf16_gh200_kernel
         v72_event_bias_reduce_bwd_gh200_kernel
         v72_event_conv_bwd_gh200_kernel
         v72_pma4_pool_fwd_gh200_w384_kernel
         v72_pma4_pool_fwd_gh200_kernel
+        v72_pma4_pool_bwd_gh200_w384_kernel
         v72_pma4_pool_bwd_gh200_kernel
+        v72_edit_scorer_fwd_gh200_w384_kernel
         v72_edit_scorer_bwd_gh200_kernel
+        v72_silu_bias_bwd_gh200_w384_kernel
+        v72_silu_bias_bwd_gh200_kernel
+        sm_90a:V72Gh200SwiGluFwdOp
+        sm_90a:V72Gh200SwiGluDgateOp
 )
 set_tests_properties(hydra3_v72_gh200_zero_spill PROPERTIES LABELS "cpu;spill;v72;gh200")

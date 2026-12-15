@@ -4,7 +4,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -20,6 +25,44 @@ inline void ck_blas(cublasStatus_t st, const char* msg) {
             std::string(msg) + ": cublasStatus=" + std::to_string(static_cast<int>(st))
         );
     }
+}
+
+// 64 MiB cached read-modify-write pass to evict GH200's 50 MB L2 before each timed autotune run.
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_gh200_l2_scrub_kernel(uint4* __restrict__ buf, std::size_t n_u4, std::uint32_t salt) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    for (std::size_t i =
+             static_cast<std::size_t>(blockIdx.x) * 256U + static_cast<std::size_t>(threadIdx.x);
+         i < n_u4;
+         i += stride) {
+        uint4 v = buf[i];
+        v.x ^= salt;
+        buf[i] = v;
+    }
+}
+
+struct Gh200DeviceSig {
+    std::size_t cublas_ver = 0U;
+    int cc_maj = 0;
+    int cc_min = 0;
+    int sm_count = 0;
+};
+
+Gh200DeviceSig query_dev_sig(int dev) noexcept {
+    Gh200DeviceSig s{};
+    s.cublas_ver = cublasLtGetVersion();
+    if (cudaDeviceGetAttribute(&s.cc_maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (cudaDeviceGetAttribute(&s.cc_min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (cudaDeviceGetAttribute(&s.sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    return s;
 }
 
 struct Gh200LtKey {
@@ -58,6 +101,30 @@ struct Gh200LtKeyHash {
     }
 };
 
+std::string make_disk_cache_key(const Gh200DeviceSig& sig, const Gh200LtKey& key) {
+    char buf[192];
+    (void)std::snprintf(
+        buf,
+        sizeof(buf),
+        "v1 %zu %d %d %d %d %d %d %d %d %d %d %d %d %d",
+        sig.cublas_ver,
+        sig.cc_maj,
+        sig.cc_min,
+        sig.sm_count,
+        key.m,
+        key.n,
+        key.k,
+        key.lda,
+        key.ldb,
+        key.ldc,
+        key.op_a,
+        key.op_b,
+        key.type_c,
+        key.has_beta
+    );
+    return std::string(buf);
+}
+
 struct Gh200LtPlan {
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t a_desc = nullptr;
@@ -73,12 +140,144 @@ struct Gh200LtPlan {
 struct Gh200PlanRegistry {
     std::mutex mu;
     std::unordered_map<Gh200LtKey, Gh200LtPlan, Gh200LtKeyHash> plans;
+    bool disk_loaded = false;
+    std::string disk_path;
+    std::unordered_map<std::string, cublasLtMatmulAlgo_t> disk_algos;
 };
 
 Gh200PlanRegistry& registry() {
     // Intentionally immortal to avoid CUDA teardown order issues at process exit.
     static auto* reg = new Gh200PlanRegistry();
     return *reg;
+}
+
+void ensure_disk_cache_loaded_locked(Gh200PlanRegistry& reg) {
+    if (reg.disk_loaded) {
+        return;
+    }
+    reg.disk_loaded = true;
+    const char* env_p = std::getenv("HYDRA_GH200_LT_CACHE");
+    if (env_p == nullptr || env_p[0] == '\0') {
+        return;
+    }
+    reg.disk_path = env_p;
+    std::ifstream ifs(reg.disk_path);
+    if (!ifs.is_open()) {
+        return;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        std::istringstream iss(line);
+        std::string ver;
+        Gh200DeviceSig sig{};
+        Gh200LtKey k{};
+        if (!(iss >> ver >> sig.cublas_ver >> sig.cc_maj >> sig.cc_min >> sig.sm_count >> k.m >>
+              k.n >> k.k >> k.lda >> k.ldb >> k.ldc >> k.op_a >> k.op_b >> k.type_c >>
+              k.has_beta) ||
+            ver != "v1") {
+            continue;
+        }
+        cublasLtMatmulAlgo_t algo{};
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            unsigned long long w = 0ULL;
+            if (!(iss >> std::hex >> w)) {
+                ok = false;
+                break;
+            }
+            algo.data[i] = static_cast<std::uint64_t>(w);
+        }
+        if (ok) {
+            reg.disk_algos[make_disk_cache_key(sig, k)] = algo;
+        }
+    }
+}
+
+void persist_disk_cache_algo_locked(
+    Gh200PlanRegistry& reg,
+    const Gh200DeviceSig& sig,
+    const Gh200LtKey& key,
+    const cublasLtMatmulAlgo_t& algo
+) {
+    ensure_disk_cache_loaded_locked(reg);
+    if (reg.disk_path.empty()) {
+        return;
+    }
+    const std::string dkey = make_disk_cache_key(sig, key);
+    reg.disk_algos[dkey] = algo;
+    std::error_code ec;
+    const std::filesystem::path p(reg.disk_path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(reg.disk_path, std::ios::app);
+    if (!ofs.is_open()) {
+        return;
+    }
+    char hex_buf[256];
+    (void)std::snprintf(
+        hex_buf,
+        sizeof(hex_buf),
+        "%s %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+        dkey.c_str(),
+        static_cast<unsigned long long>(algo.data[0]),
+        static_cast<unsigned long long>(algo.data[1]),
+        static_cast<unsigned long long>(algo.data[2]),
+        static_cast<unsigned long long>(algo.data[3]),
+        static_cast<unsigned long long>(algo.data[4]),
+        static_cast<unsigned long long>(algo.data[5]),
+        static_cast<unsigned long long>(algo.data[6]),
+        static_cast<unsigned long long>(algo.data[7])
+    );
+    ofs << hex_buf;
+    ofs.flush();
+}
+
+bool try_load_cached_algo(
+    const V72ModelWorkspace& ws,
+    const Gh200DeviceSig& sig,
+    const Gh200LtKey& key,
+    Gh200LtPlan& p
+) {
+    auto& reg = registry();
+    cublasLtMatmulAlgo_t cand{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        ensure_disk_cache_loaded_locked(reg);
+        if (!reg.disk_algos.empty()) {
+            const auto it = reg.disk_algos.find(make_disk_cache_key(sig, key));
+            if (it != reg.disk_algos.end()) {
+                cand = it->second;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    cublasLtMatmulHeuristicResult_t chk{};
+    const cublasStatus_t st = cublasLtMatmulAlgoCheck(
+        ws.cublas_lt,
+        p.op_desc,
+        p.a_desc,
+        p.b_desc,
+        p.c_desc,
+        p.c_desc,
+        &cand,
+        &chk
+    );
+    if (st == CUBLAS_STATUS_SUCCESS && chk.state == CUBLAS_STATUS_SUCCESS &&
+        chk.workspaceSize <= ws.cublas_ws_bytes) {
+        p.algo = cand;
+        p.has_algo = true;
+        p.autotuned = true;
+        return true;
+    }
+    return false;
 }
 
 Gh200LtPlan build_heuristic_plan(
@@ -168,6 +367,10 @@ Gh200LtPlan build_heuristic_plan(
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
     p.eligible = fixed_shape && (flops >= (std::size_t{64U} << 20U)) &&
         ((a_bytes + b_bytes + c_bytes) <= (std::size_t{1024U} << 20U));
+    if (p.eligible) {
+        const Gh200DeviceSig sig = query_dev_sig(key.dev);
+        (void)try_load_cached_algo(ws, sig, key, p);
+    }
     return p;
 }
 
@@ -184,6 +387,11 @@ void autotune_plan_algo(
     p.autotuned = true;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+
+    const Gh200DeviceSig sig = query_dev_sig(key.dev);
+    if (try_load_cached_algo(ws, sig, key, p)) {
         return;
     }
 
@@ -232,6 +440,17 @@ void autotune_plan_algo(
         (void)cudaGetLastError();
         return;
     }
+    // 64 MiB L2-eviction scrub buffer (>50 MB GH200 L2) so candidates are scored on true cold L2.
+    constexpr std::size_t kScrubBytes = std::size_t{64U} << 20U;
+    constexpr std::size_t kScrubU4 = kScrubBytes / sizeof(uint4);
+    void* d_scrub = nullptr;
+    if (cudaMalloc(&d_scrub, kScrubBytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        d_scrub = nullptr;
+    } else if (d_scrub != nullptr) {
+        (void)cudaMemsetAsync(d_scrub, 0x5A, kScrubBytes, stream);
+    }
+
     (void)cudaMemsetAsync(d_buf, 0x3C, a_bytes + b_bytes, stream);
     (void)
         cudaMemsetAsync(static_cast<std::uint8_t*>(d_buf) + a_bytes + b_bytes, 0, c_bytes, stream);
@@ -245,8 +464,10 @@ void autotune_plan_algo(
     (void)cudaEventCreate(&e0);
     (void)cudaEventCreate(&e1);
 
+    const unsigned int scrub_blocks = static_cast<unsigned int>(std::max(1, sig.sm_count) * 8);
     const float alpha = 1.0F;
     float best_ms = 1.0e30F;
+    bool found_winner = false;
     const int n_try = (returned < kMaxCands) ? returned : kMaxCands;
     for (int i = 0; i < n_try; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS) {
@@ -280,10 +501,17 @@ void autotune_plan_algo(
             continue;
         }
         (void)cudaStreamSynchronize(stream);
-        constexpr int kIters = 7;
+        constexpr int kIters = 5;
         float samples[kIters]{};
         bool ok = true;
         for (int it = 0; it < kIters; ++it) {
+            if (d_scrub != nullptr) {
+                v72_gh200_l2_scrub_kernel<<<scrub_blocks, 256U, 0U, stream>>>(
+                    static_cast<uint4*>(d_scrub),
+                    kScrubU4,
+                    static_cast<std::uint32_t>(i * 31 + it + 1)
+                );
+            }
             (void)cudaEventRecord(e0, stream);
             if (cublasLtMatmul(
                     ws.cublas_lt,
@@ -315,16 +543,25 @@ void autotune_plan_algo(
         }
         if (ok) {
             std::sort(samples, samples + kIters);
-            const float score_ms = samples[1];
+            const float score_ms = samples[kIters / 2];  // Cold-L2 median
             if (score_ms < best_ms) {
                 best_ms = score_ms;
                 p.algo = res[i].algo;
                 p.has_algo = true;
+                found_winner = true;
             }
         }
     }
+    if (found_winner) {
+        auto& reg = registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        persist_disk_cache_algo_locked(reg, sig, key, p.algo);
+    }
     (void)cudaEventDestroy(e0);
     (void)cudaEventDestroy(e1);
+    if (d_scrub != nullptr) {
+        (void)cudaFree(d_scrub);
+    }
     (void)cudaFree(d_buf);
 }
 

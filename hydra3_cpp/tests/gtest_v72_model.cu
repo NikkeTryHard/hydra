@@ -1012,8 +1012,9 @@ TEST(V72Model, EventStrideParityAndInitPrivQFromActor) {
 TEST(V72Model, Gh200IsolatedKernelParityWithCommon) {
     EXPECT_EQ(gh200::v72_gh200_cublas_ws_bytes(), std::size_t{128U} << 20U);
     EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(512, 1024), 512);
-    EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(2048, 1024), 2048);
+    EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(2048, 1024), 1024);
     EXPECT_EQ(gh200::v72_gh200_backbone_chunk_batch(2048, 2048), 1024);
+    EXPECT_EQ(gh200::v72_gh200_infer_chunk_batch(2048, 1024), 256);
 
     // 1. BlockAttnRes + RMSNorm Fwd & Bwd + Persistent RMSNorm Bwd parity vs common/ (W=384 half-warp!)
     constexpr int kB = 12;  // Tests full 8-item tiles + partial 4-item tail!

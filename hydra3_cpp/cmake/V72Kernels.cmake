@@ -1,3 +1,39 @@
+# Isolated Hopper sm_90a CUTLASS v4.9.0 SwiGLU EVT + Ping-Pong Persistent WGMMA + PDL target.
+add_library(hydra3_v72_cutlass_sm90a STATIC
+    cuda/v72/arch/gh200/evt/v72_gh200_swiglu_evt.cu
+)
+target_compile_features(hydra3_v72_cutlass_sm90a PUBLIC cxx_std_20)
+target_include_directories(hydra3_v72_cutlass_sm90a PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
+)
+target_link_libraries(hydra3_v72_cutlass_sm90a PRIVATE
+    CUDA::cudart
+    CUDA::cuda_driver
+)
+if(("sm_90a" IN_LIST HYDRA3_SPILL_REQUIRED_ARCHS) AND EXISTS "${HYDRA3_CUTLASS_INCLUDE_DIR}/cutlass/cutlass.h")
+    set_target_properties(hydra3_v72_cutlass_sm90a PROPERTIES
+        CUDA_ARCHITECTURES "90a-real"
+        CUDA_SEPARABLE_COMPILATION OFF
+    )
+    target_include_directories(hydra3_v72_cutlass_sm90a SYSTEM PRIVATE "${HYDRA3_CUTLASS_INCLUDE_DIR}")
+    target_compile_definitions(hydra3_v72_cutlass_sm90a PRIVATE HYDRA3_ENABLE_GH200_CUTLASS_EVT=1)
+    target_compile_options(hydra3_v72_cutlass_sm90a PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+        $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUTLASS_SM90A_CUDA_FLAGS}>
+    )
+else()
+    set_target_properties(hydra3_v72_cutlass_sm90a PROPERTIES
+        CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}"
+        CUDA_SEPARABLE_COMPILATION OFF
+    )
+    target_compile_definitions(hydra3_v72_cutlass_sm90a PRIVATE HYDRA3_ENABLE_GH200_CUTLASS_EVT=0)
+    target_compile_options(hydra3_v72_cutlass_sm90a PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+        $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+    )
+endif()
+
 add_library(hydra3_v72_kernels STATIC
     cuda/v72/common/event_gru.cu
     cuda/v72/common/event_gru_bwd.cu
@@ -38,6 +74,7 @@ target_compile_features(hydra3_v72_kernels PUBLIC cxx_std_20)
 target_link_libraries(hydra3_v72_kernels PUBLIC
     hydra3_host
     hydra3_v8_kernels
+    hydra3_v72_cutlass_sm90a
     mahcu_cuda
     CUDA::cudart
     CUDA::cublas

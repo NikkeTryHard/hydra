@@ -21,9 +21,12 @@ namespace hydra3::v72::gh200 {
 // Requires an explicit V72GpuTarget to be selected first (throws if Unset).
 [[nodiscard]] bool v72_use_gh200_opt();
 
-// Hopper GH200 backbone chunking policy: preserves full 132-SM WGMMA wave saturation up to
-// B=2048 for 14m/18m/21m (F<=1536) and B=1024 for wider F>=2048 models.
+// Hopper GH200 backbone chunking policy: caps training at B_chunk<=1024 (M=39,936 tokens,
+// <31 MB activations staying L2-resident inside GH200's 50 MB L2 while saturating all 132 SMs
+// with WGMMA) and inference/rollout at B_chunk<=256 (M=9,984, keeping weights + transient slot-0
+// activations 100% L2-hot).
 [[nodiscard]] int v72_gh200_backbone_chunk_batch(int batch, int swiglu_ff) noexcept;
+[[nodiscard]] int v72_gh200_infer_chunk_batch(int batch, int swiglu_ff) noexcept;
 
 // Recommended cuBLASLt workspace size for GH200 Hopper WGMMA split-K / persistent cluster kernels.
 [[nodiscard]] std::size_t v72_gh200_cublas_ws_bytes() noexcept;
@@ -142,6 +145,63 @@ bool try_launch_v72_rmsnorm_bwd_gh200(
     cudaStream_t stream
 );
 
+// Fused zero-ar_out BlockAttnRes + Pre-Sublayer RMSNorm (+ optional loop_emb) backward (W==384, ns<=4).
+// Recomputes ar_out in FP32 registers directly from sources_bf16 + alpha (+ loop_emb_opt),
+// eliminating both the forward ar_out HBM write and backward ar_out/d_ar_out HBM passes.
+struct BlockAttnResRmsNormBwdGh200Views {
+    const __nv_bfloat16* sources_bf16[kV72MaxAttnResSources]{};
+    const __nv_bfloat16* query_bf16 = nullptr;  // [W]
+    const __nv_bfloat16* loop_emb_opt = nullptr;  // optional [W]
+    const __nv_bfloat16* rms_gamma_bf16 = nullptr;  // [W]
+    const __nv_bfloat16* d_ln_out_bf16 = nullptr;  // [R, W]
+    const float* alpha = nullptr;  // [R, ns]
+    const float* rstd_src = nullptr;  // [R, ns]
+    const float* ln_rstd = nullptr;  // [R]
+    __nv_bfloat16* d_sources_bf16_io[kV72MaxAttnResSources]{};
+    float* d_query_f32_io = nullptr;  // optional [W] accumulated via red.v4.f32
+    float* d_rms_gamma_f32_io = nullptr;  // optional [W] accumulated via red.v4.f32
+    float* d_loop_emb_f32_io = nullptr;  // optional [W] accumulated via red.v4.f32
+};
+
+bool try_launch_v72_block_attnres_rmsnorm_bwd_gh200(
+    const BlockAttnResV72Config& cfg,
+    const BlockAttnResRmsNormBwdGh200Views& v,
+    const BlockAttnResBwdGh200Opts& opts,
+    cudaStream_t stream
+);
+
+// Fused Stem Fuse-Add + Stem RMSNorm forward (W==384; skips stem_pre write when stem_pre_out_opt==nullptr).
+struct StemFuseRmsNormFwdGh200Config {
+    int batch = 0;
+    int seq_len = 39;
+    int width = 384;
+    float eps = 1.0e-6F;
+};
+
+struct StemFuseRmsNormFwdGh200Views {
+    const __nv_bfloat16* spatial_proj = nullptr;  // [B, 39, W]
+    const __nv_bfloat16* event_proj = nullptr;  // optional [B, 39, W]
+    const __nv_bfloat16* role_emb = nullptr;  // [39, W]
+    const __nv_bfloat16* gamma = nullptr;  // [W]
+    __nv_bfloat16* stem_pre_out_opt = nullptr;  // optional [B, 39, W] (nullptr in inference)
+    __nv_bfloat16* y_out = nullptr;  // [B, 39, W]
+    float* rstd_out = nullptr;  // optional [B*39]
+};
+
+bool try_launch_v72_stem_fuse_rmsnorm_fwd_gh200(
+    const StemFuseRmsNormFwdGh200Config& cfg,
+    const StemFuseRmsNormFwdGh200Views& v,
+    cudaStream_t stream
+);
+
+// Vectorized 128-bit Hopper FP32 -> BF16 cast (16 floats -> 2x st.global.v4.u32/thread).
+bool try_launch_v72_f32_to_bf16_gh200(
+    const float* src_f32,
+    __nv_bfloat16* dst_bf16,
+    std::size_t numel,
+    cudaStream_t stream
+);
+
 // Single-launch fused Event-GRU forward & backward recurrence (N=8 batch-tile transposed m16n8k16
 // -> 128..256 CTAs saturating all 132 GH200 SMs at B=1024..2048).
 void launch_v72_event_gru_fwd_gh200(
@@ -175,9 +235,34 @@ bool try_launch_v72_pma4_pool_bwd_gh200(
     cudaStream_t stream
 );
 
+bool try_launch_v72_edit_scorer_fwd_gh200(
+    const EditScorerV72Config& cfg,
+    const EditScorerV72FwdViews& v,
+    cudaStream_t stream
+);
+
 bool try_launch_v72_edit_scorer_bwd_gh200(
     const EditScorerV72Config& cfg,
     const EditScorerV72BwdViews& v,
+    cudaStream_t stream
+);
+
+// Vectorized 128-bit Hopper SiLU + bias backward with red.global.v4.f32 epilogue.
+struct SiluBiasBwdGh200Config {
+    int rows = 0;
+    int cols = 384;
+};
+
+struct SiluBiasBwdGh200Views {
+    const __nv_bfloat16* pre = nullptr;
+    const __nv_bfloat16* d_act = nullptr;
+    __nv_bfloat16* d_pre_out = nullptr;
+    float* d_bias_f32_io = nullptr;
+};
+
+bool try_launch_v72_silu_bias_bwd_gh200(
+    const SiluBiasBwdGh200Config& cfg,
+    const SiluBiasBwdGh200Views& v,
     cudaStream_t stream
 );
 

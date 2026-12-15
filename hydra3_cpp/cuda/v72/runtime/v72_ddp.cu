@@ -1134,6 +1134,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         U32* h_tc = nullptr;
         float* h_m16 = nullptr;
         U32* h_u16 = nullptr;
+        bool use_gh200 = false;
+        bool gh_fork_pending = false;
+        bool gh_fork_has_regret = false;
+        cudaEvent_t gh_tc_ev = nullptr;
+        cudaEvent_t gh_fork_ev = nullptr;
+        cudaEvent_t gh_tv_ev = nullptr;
+        cudaEvent_t gh_ep0_ev = nullptr;
+        float* gh_ep0_pin = nullptr;
+        U32* gh_tv_pin = nullptr;
+        float* gh_tv_loss_pin = nullptr;
+        std::uint8_t* gh_fork_u8_pin = nullptr;
+        float* gh_fork_f32_pin = nullptr;
         U32 cap_cands = 0U;
         U64 rng = 0ULL;
         U64 base_seed = 0ULL;
@@ -1279,6 +1291,27 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             if (h_u16 != nullptr) {
                 (void)cudaFreeHost(h_u16);
             }
+            auto de = [](cudaEvent_t& e) {
+                if (e != nullptr) {
+                    (void)cudaEventDestroy(e);
+                    e = nullptr;
+                }
+            };
+            auto fh = [](auto*& p) {
+                if (p != nullptr) {
+                    (void)cudaFreeHost(p);
+                    p = nullptr;
+                }
+            };
+            de(gh_tc_ev);
+            de(gh_fork_ev);
+            de(gh_tv_ev);
+            de(gh_ep0_ev);
+            fh(gh_ep0_pin);
+            fh(gh_tv_pin);
+            fh(gh_tv_loss_pin);
+            fh(gh_fork_u8_pin);
+            fh(gh_fork_f32_pin);
             if (stream != nullptr) {
                 (void)cudaStreamDestroy(stream);
             }
@@ -1342,7 +1375,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             }
         }
         rk.privq_ema.allocate_and_init(qcfg, cfg.seed + 29ULL, false);
-        if (gh200::v72_use_gh200_opt() && B <= 1024 && T >= 2) {
+        rk.use_gh200 = gh200::v72_use_gh200_opt();
+        if (rk.use_gh200 && B <= 1024 && T >= 2) {
             std::size_t free_b = 0U;
             std::size_t total_b = 0U;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -1577,7 +1611,33 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         ck(cudaMallocHost(&rk.h_tc, 2U * sizeof(U32)), "ddp rl pin tc2");
         ck(cudaMallocHost(&rk.h_m16, 28U * sizeof(float)), "ddp rl pin m28");
         ck(cudaMallocHost(&rk.h_u16, 16U * sizeof(U32)), "ddp rl pin u16");
+        if (rk.use_gh200) {
+            ck(cudaEventCreateWithFlags(&rk.gh_tc_ev, cudaEventDisableTiming), "ddp gh tc_ev");
+            ck(cudaEventCreateWithFlags(&rk.gh_fork_ev, cudaEventDisableTiming), "ddp gh fk_ev");
+            ck(cudaEventCreateWithFlags(&rk.gh_tv_ev, cudaEventDisableTiming), "ddp gh tv_ev");
+            ck(cudaEventCreateWithFlags(&rk.gh_ep0_ev, cudaEventDisableTiming), "ddp gh ep0_ev");
+            ck(cudaMallocHost(&rk.gh_ep0_pin, 6U * sizeof(float)), "ddp gh ep0_pin");
+            ck(cudaMallocHost(&rk.gh_tv_pin, 2U * sizeof(U32)), "ddp gh tv_pin");
+            ck(cudaMallocHost(&rk.gh_tv_loss_pin, 7U * sizeof(float)), "ddp gh tvl_pin");
+            if (num_forks > 0) {
+                ck(cudaMallocHost(&rk.gh_fork_u8_pin, static_cast<Sz>(num_forks) * 2U),
+                   "ddp gh fku8");
+                ck(cudaMallocHost(
+                       &rk.gh_fork_f32_pin,
+                       static_cast<Sz>(num_forks) * 6U * sizeof(float)
+                   ),
+                   "ddp gh fkf32");
+            }
+        }
     });
+
+    bool all_gh200 = true;
+    for (int r = 0; r < W; ++r) {
+        all_gh200 = all_gh200 && ranks[static_cast<Sz>(r)]->use_gh200;
+    }
+    const bool gh200_skip_q_tgt_memset =
+        (all_gh200 && cfg.dist_q_rank4 && qcfg.enable_dist_q_rank4 &&
+         ranks[0]->privq.bf16.w_q_rank4 != nullptr);
 
     const Sz a_numel = ranks[0]->actor.total_numel;
     const Sz q_numel = ranks[0]->privq.total_numel;
@@ -1878,6 +1938,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         const float eff_kl_ema = cfg.kl_ema_beta + cfg.kl_bc_beta * bc_tr_frac;
         summary.last_eff_kl_bc = eff_kl_bc;
         float gen_ep0_kl = 0.0F;
+        bool gh200_ep0_pending = false;
 
         // 1. Parallel rollout + GAE on all W GPUs
         run_ranks(devs, test_same_gpu, [&](int r) {
@@ -1896,6 +1957,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             rk.regret_u_dd.clear();
             rk.regret_u_dg.clear();
             rk.fork_ran = false;
+            rk.gh_fork_pending = false;
+            rk.gh_fork_has_regret = false;
             ck(cudaMemsetAsync(rk.style6, 0, 6U * sizeof(U32), rk.stream), "ddp zero st6");
             if (gen == 1) {
                 ck(cudaMemsetAsync(rk.game4, 0, 4U * sizeof(U32), rk.stream), "ddp zero gm4");
@@ -1933,26 +1996,50 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      B,
                      cap_cands}
                 );
-                v72_ddp_unpack_b2_wait_danger_kernel<<<
-                    static_cast<unsigned int>((B * 102 + 255) / 256),
-                    256U,
-                    0U,
-                    rk.stream>>>(
-                    rk.b2_wait_u64,
-                    rk.b2_danger_u64,
-                    rk.b2w + tu * b * 102U,
-                    rk.b2d + tu * b * 102U,
-                    B
-                );
-                ck(cudaMemcpyAsync(
-                       rk.h_tc,
-                       rk.d_tc,
-                       2U * sizeof(U32),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "tc2");
-                ck(cudaStreamSynchronize(rk.stream), "sync tc2");
+                if (rk.use_gh200) {
+                    ck(cudaMemcpyAsync(
+                           rk.h_tc,
+                           rk.d_tc,
+                           2U * sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "tc2");
+                    ck(cudaEventRecord(rk.gh_tc_ev, rk.stream), "ddp gh rec tc2");
+                    v72_ddp_unpack_b2_wait_danger_kernel<<<
+                        static_cast<unsigned int>((B * 102 + 255) / 256),
+                        256U,
+                        0U,
+                        rk.stream>>>(
+                        rk.b2_wait_u64,
+                        rk.b2_danger_u64,
+                        rk.b2w + tu * b * 102U,
+                        rk.b2d + tu * b * 102U,
+                        B
+                    );
+                    ck(cudaEventSynchronize(rk.gh_tc_ev), "ddp gh sync tc2");
+                } else {
+                    v72_ddp_unpack_b2_wait_danger_kernel<<<
+                        static_cast<unsigned int>((B * 102 + 255) / 256),
+                        256U,
+                        0U,
+                        rk.stream>>>(
+                        rk.b2_wait_u64,
+                        rk.b2_danger_u64,
+                        rk.b2w + tu * b * 102U,
+                        rk.b2d + tu * b * 102U,
+                        B
+                    );
+                    ck(cudaMemcpyAsync(
+                           rk.h_tc,
+                           rk.d_tc,
+                           2U * sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "tc2");
+                    ck(cudaStreamSynchronize(rk.stream), "sync tc2");
+                }
                 const int tc = static_cast<int>(std::min<U32>(rk.h_tc[0], cap_cands));
                 const int max_ev = std::min<int>(kV72MaxEvents, static_cast<int>(rk.h_tc[1]));
                 rk.tc_t[tu] = tc;
@@ -2356,6 +2443,25 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         rk.stream
                     );
                 }
+                if (all_gh200 && cfg.tv_critic_passes > 0 && cfg.tv_critic_weight > 0.0F) {
+                    ck(cudaMemcpyAsync(
+                           rk.gh_tv_pin,
+                           rk.tv_ring.d_write_cursor,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp gh tv hc");
+                    ck(cudaMemcpyAsync(
+                           rk.gh_tv_pin + 1,
+                           rk.tv_ring.d_gen_verified,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp gh tv hg");
+                    ck(cudaEventRecord(rk.gh_tv_ev, rk.stream), "ddp gh tv rec");
+                }
             }
             if (regret_active && rk.dr_blend_buf != nullptr) {
                 launch_v72_blend_f32(
@@ -2404,6 +2510,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     rk.stream
                 );
                 float gpow = 1.0F;
+                const bool gh200_nosync_fork = (rk.use_gh200 && f2 * 64 <= rk.ws_a.max_cands);
                 for (int fh = 0; fh < cfg.fork_horizon; ++fh) {
                     rk.fork_batch->extract_lane_rollout_meta_async(rk.fork_meta_pre, f2, rk.stream);
                     if (fh > 0) {
@@ -2414,35 +2521,57 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fpv.events_u32 = acfg.enable_event_gru ? rk.boot_ev : nullptr;
                         fpv.event_lens = acfg.enable_event_gru ? rk.boot_evl : nullptr;
                         rk.fork_batch->encode_packet_v72_dense_async(fpv, rk.stream);
-                        ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream), "ddp fk ztc");
-                        v72_ddp_compact_desc_kernel<<<
-                            static_cast<unsigned int>((f2 + 3) / 4),
-                            128U,
-                            0U,
-                            rk.stream>>>(
-                            {rk.desc_d,
-                             acfg.enable_event_gru ? rk.boot_evl : nullptr,
-                             rk.fork_desc_c,
-                             rk.fork_offs,
-                             rk.fork_lc,
-                             rk.d_tc,
-                             f2,
-                             static_cast<U32>(f2) * 64U}
-                        );
-                        ck(cudaMemcpyAsync(
-                               rk.h_tc,
-                               rk.d_tc,
-                               2U * sizeof(U32),
-                               cudaMemcpyDeviceToHost,
-                               rk.stream
-                           ),
-                           "ddp fk tc");
-                        ck(cudaStreamSynchronize(rk.stream), "ddp fk tc sync");
-                        const int ftc =
-                            static_cast<int>(std::min<U32>(rk.h_tc[0], static_cast<U32>(f2) * 64U));
-                        const int fev = std::min<int>(kV72MaxEvents, static_cast<int>(rk.h_tc[1]));
-                        if (ftc <= 0) {
-                            break;
+                        int ftc = f2 * 64;
+                        int fev = acfg.enable_event_gru ? kV72MaxEvents : 0;
+                        if (gh200_nosync_fork) {
+                            ck(cudaMemsetAsync(rk.d_tc, 0, sizeof(U32), rk.stream), "ddp fk ztc");
+                            v72_ddp_compact_desc_kernel<<<
+                                static_cast<unsigned int>((f2 + 3) / 4),
+                                128U,
+                                0U,
+                                rk.stream>>>(
+                                {rk.desc_d,
+                                 nullptr,
+                                 rk.fork_desc_c,
+                                 rk.fork_offs,
+                                 rk.fork_lc,
+                                 rk.d_tc,
+                                 f2,
+                                 static_cast<U32>(f2) * 64U}
+                            );
+                        } else {
+                            ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream),
+                               "ddp fk ztc");
+                            v72_ddp_compact_desc_kernel<<<
+                                static_cast<unsigned int>((f2 + 3) / 4),
+                                128U,
+                                0U,
+                                rk.stream>>>(
+                                {rk.desc_d,
+                                 acfg.enable_event_gru ? rk.boot_evl : nullptr,
+                                 rk.fork_desc_c,
+                                 rk.fork_offs,
+                                 rk.fork_lc,
+                                 rk.d_tc,
+                                 f2,
+                                 static_cast<U32>(f2) * 64U}
+                            );
+                            ck(cudaMemcpyAsync(
+                                   rk.h_tc,
+                                   rk.d_tc,
+                                   2U * sizeof(U32),
+                                   cudaMemcpyDeviceToHost,
+                                   rk.stream
+                               ),
+                               "ddp fk tc");
+                            ck(cudaStreamSynchronize(rk.stream), "ddp fk tc sync");
+                            ftc = static_cast<int>(
+                                std::min<U32>(rk.h_tc[0], static_cast<U32>(f2) * 64U)
+                            );
+                            fev = std::min<int>(kV72MaxEvents, static_cast<int>(rk.h_tc[1]));
+                            if (ftc <= 0) {
+                                break;
+                            }
                         }
                         V72ForwardInput fin_f{};
                         fin_f.batch = f2;
@@ -2540,15 +2669,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      cfg.utility_mode},
                     rk.stream
                 );
-                std::vector<std::uint8_t> h_fv(static_cast<Sz>(num_forks), 0U);
-                std::vector<std::uint8_t> h_fu(static_cast<Sz>(num_forks), 0U);
-                std::vector<float> h_ga(static_cast<Sz>(num_forks), 0.0F);
-                std::vector<float> h_gb(static_cast<Sz>(num_forks), 0.0F);
-                std::vector<float> h_ca(static_cast<Sz>(num_forks), 0.0F);
-                std::vector<float> h_cb(static_cast<Sz>(num_forks), 0.0F);
-                std::vector<float> h_da;
-                std::vector<float> h_db;
-                if (regret_active && rk.fork_d_a != nullptr) {
+                const bool has_reg_fk = (regret_active && rk.fork_d_a != nullptr);
+                if (has_reg_fk) {
                     launch_v72_fork_extract_regret(
                         {rk.offs,
                          rk.lc,
@@ -2565,113 +2687,202 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                          cap_cands},
                         rk.stream
                     );
-                    h_da.assign(static_cast<Sz>(num_forks), 0.0F);
-                    h_db.assign(static_cast<Sz>(num_forks), 0.0F);
                 }
-                ck(cudaMemcpyAsync(
-                       h_fv.data(),
-                       rk.fork_valid,
-                       static_cast<Sz>(num_forks),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk v");
-                ck(cudaMemcpyAsync(
-                       h_fu.data(),
-                       rk.fork_is_unif,
-                       static_cast<Sz>(num_forks),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk u");
-                ck(cudaMemcpyAsync(
-                       h_ga.data(),
-                       rk.fork_g_a,
-                       static_cast<Sz>(num_forks) * 4U,
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk ga");
-                ck(cudaMemcpyAsync(
-                       h_gb.data(),
-                       rk.fork_g_b,
-                       static_cast<Sz>(num_forks) * 4U,
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk gb");
-                ck(cudaMemcpyAsync(
-                       h_ca.data(),
-                       rk.fork_c_a,
-                       static_cast<Sz>(num_forks) * 4U,
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk ca");
-                ck(cudaMemcpyAsync(
-                       h_cb.data(),
-                       rk.fork_c_b,
-                       static_cast<Sz>(num_forks) * 4U,
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp fk cb");
-                if (regret_active && rk.fork_d_a != nullptr) {
+                if (all_gh200) {
+                    const Sz nfu = static_cast<Sz>(num_forks);
+                    std::uint8_t* p_fv = rk.gh_fork_u8_pin;
+                    std::uint8_t* p_fu = rk.gh_fork_u8_pin + nfu;
+                    float* p_ga = rk.gh_fork_f32_pin;
+                    float* p_gb = rk.gh_fork_f32_pin + nfu;
+                    float* p_ca = rk.gh_fork_f32_pin + 2U * nfu;
+                    float* p_cb = rk.gh_fork_f32_pin + 3U * nfu;
+                    float* p_da = rk.gh_fork_f32_pin + 4U * nfu;
+                    float* p_db = rk.gh_fork_f32_pin + 5U * nfu;
+                    ck(cudaMemcpyAsync(p_fv, rk.fork_valid, nfu, cudaMemcpyDeviceToHost, rk.stream),
+                       "ddp fk v");
                     ck(cudaMemcpyAsync(
-                           h_da.data(),
-                           rk.fork_d_a,
-                           static_cast<Sz>(num_forks) * 4U,
+                           p_fu,
+                           rk.fork_is_unif,
+                           nfu,
                            cudaMemcpyDeviceToHost,
                            rk.stream
                        ),
-                       "ddp fk da");
+                       "ddp fk u");
                     ck(cudaMemcpyAsync(
-                           h_db.data(),
-                           rk.fork_d_b,
-                           static_cast<Sz>(num_forks) * 4U,
+                           p_ga,
+                           rk.fork_g_a,
+                           nfu * 4U,
                            cudaMemcpyDeviceToHost,
                            rk.stream
                        ),
-                       "ddp fk db");
-                }
-                ck(cudaStreamSynchronize(rk.stream), "ddp fk sync");
-                for (int fi = 0; fi < num_forks; ++fi) {
-                    if (h_fv[static_cast<Sz>(fi)] == 0U) {
-                        continue;
+                       "ddp fk ga");
+                    ck(cudaMemcpyAsync(
+                           p_gb,
+                           rk.fork_g_b,
+                           nfu * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk gb");
+                    ck(cudaMemcpyAsync(
+                           p_ca,
+                           rk.fork_c_a,
+                           nfu * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk ca");
+                    ck(cudaMemcpyAsync(
+                           p_cb,
+                           rk.fork_c_b,
+                           nfu * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk cb");
+                    if (has_reg_fk) {
+                        ck(cudaMemcpyAsync(
+                               p_da,
+                               rk.fork_d_a,
+                               nfu * 4U,
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp fk da");
+                        ck(cudaMemcpyAsync(
+                               p_db,
+                               rk.fork_d_b,
+                               nfu * 4U,
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp fk db");
                     }
-                    const double dg =
-                        static_cast<double>(h_gb[static_cast<Sz>(fi)] - h_ga[static_cast<Sz>(fi)]);
-                    const double dc =
-                        static_cast<double>(h_cb[static_cast<Sz>(fi)] - h_ca[static_cast<Sz>(fi)]);
-                    const bool sign_ok = (dg >= 0.0 && dc >= 0.0) || (dg < 0.0 && dc < 0.0);
-                    const double dd = (regret_active && !h_da.empty())
-                        ? static_cast<double>(h_db[static_cast<Sz>(fi)] - h_da[static_cast<Sz>(fi)])
-                        : 0.0;
-                    const bool d_sign_ok = (dg >= 0.0 && dd >= 0.0) || (dg < 0.0 && dd < 0.0);
-                    rk.regret_mse_sum += (dd - dg) * (dd - dg);
-                    if (h_fu[static_cast<Sz>(fi)] != 0U) {
-                        ++rk.fork_u_valid;
-                        rk.fork_s_xy += dg * dc;
-                        rk.fork_s_xx += dc * dc;
-                        if (sign_ok) {
-                            ++rk.fork_u_sign_ok;
+                    ck(cudaEventRecord(rk.gh_fork_ev, rk.stream), "ddp gh fk ev");
+                    rk.gh_fork_pending = true;
+                    rk.gh_fork_has_regret = has_reg_fk;
+                } else {
+                    std::vector<std::uint8_t> h_fv(static_cast<Sz>(num_forks), 0U);
+                    std::vector<std::uint8_t> h_fu(static_cast<Sz>(num_forks), 0U);
+                    std::vector<float> h_ga(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_gb(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_ca(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_cb(static_cast<Sz>(num_forks), 0.0F);
+                    std::vector<float> h_da;
+                    std::vector<float> h_db;
+                    if (has_reg_fk) {
+                        h_da.assign(static_cast<Sz>(num_forks), 0.0F);
+                        h_db.assign(static_cast<Sz>(num_forks), 0.0F);
+                    }
+                    ck(cudaMemcpyAsync(
+                           h_fv.data(),
+                           rk.fork_valid,
+                           static_cast<Sz>(num_forks),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk v");
+                    ck(cudaMemcpyAsync(
+                           h_fu.data(),
+                           rk.fork_is_unif,
+                           static_cast<Sz>(num_forks),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk u");
+                    ck(cudaMemcpyAsync(
+                           h_ga.data(),
+                           rk.fork_g_a,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk ga");
+                    ck(cudaMemcpyAsync(
+                           h_gb.data(),
+                           rk.fork_g_b,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk gb");
+                    ck(cudaMemcpyAsync(
+                           h_ca.data(),
+                           rk.fork_c_a,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk ca");
+                    ck(cudaMemcpyAsync(
+                           h_cb.data(),
+                           rk.fork_c_b,
+                           static_cast<Sz>(num_forks) * 4U,
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp fk cb");
+                    if (has_reg_fk) {
+                        ck(cudaMemcpyAsync(
+                               h_da.data(),
+                               rk.fork_d_a,
+                               static_cast<Sz>(num_forks) * 4U,
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp fk da");
+                        ck(cudaMemcpyAsync(
+                               h_db.data(),
+                               rk.fork_d_b,
+                               static_cast<Sz>(num_forks) * 4U,
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp fk db");
+                    }
+                    ck(cudaStreamSynchronize(rk.stream), "ddp fk sync");
+                    for (int fi = 0; fi < num_forks; ++fi) {
+                        if (h_fv[static_cast<Sz>(fi)] == 0U) {
+                            continue;
                         }
-                        rk.regret_s_xy += dg * dd;
-                        rk.regret_s_xx += dd * dd;
-                        if (d_sign_ok) {
-                            ++rk.regret_u_sign_ok;
-                        }
-                        if (regret_active && !h_da.empty()) {
-                            rk.regret_u_dd.push_back(dd);
-                            rk.regret_u_dg.push_back(dg);
-                        }
-                    } else {
-                        ++rk.fork_s_valid;
-                        if (sign_ok) {
-                            ++rk.fork_s_sign_ok;
-                        }
-                        if (d_sign_ok) {
-                            ++rk.regret_s_sign_ok;
+                        const double dg = static_cast<double>(
+                            h_gb[static_cast<Sz>(fi)] - h_ga[static_cast<Sz>(fi)]
+                        );
+                        const double dc = static_cast<double>(
+                            h_cb[static_cast<Sz>(fi)] - h_ca[static_cast<Sz>(fi)]
+                        );
+                        const bool sign_ok = (dg >= 0.0 && dc >= 0.0) || (dg < 0.0 && dc < 0.0);
+                        const double dd = (has_reg_fk && !h_da.empty())
+                            ? static_cast<double>(
+                                  h_db[static_cast<Sz>(fi)] - h_da[static_cast<Sz>(fi)]
+                              )
+                            : 0.0;
+                        const bool d_sign_ok = (dg >= 0.0 && dd >= 0.0) || (dg < 0.0 && dd < 0.0);
+                        rk.regret_mse_sum += (dd - dg) * (dd - dg);
+                        if (h_fu[static_cast<Sz>(fi)] != 0U) {
+                            ++rk.fork_u_valid;
+                            rk.fork_s_xy += dg * dc;
+                            rk.fork_s_xx += dc * dc;
+                            if (sign_ok) {
+                                ++rk.fork_u_sign_ok;
+                            }
+                            rk.regret_s_xy += dg * dd;
+                            rk.regret_s_xx += dd * dd;
+                            if (d_sign_ok) {
+                                ++rk.regret_u_sign_ok;
+                            }
+                            if (has_reg_fk && !h_da.empty()) {
+                                rk.regret_u_dd.push_back(dd);
+                                rk.regret_u_dg.push_back(dg);
+                            }
+                        } else {
+                            ++rk.fork_s_valid;
+                            if (sign_ok) {
+                                ++rk.fork_s_sign_ok;
+                            }
+                            if (d_sign_ok) {
+                                ++rk.regret_s_sign_ok;
+                            }
                         }
                     }
                 }
@@ -2888,6 +3099,68 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             }
         });
         summary.total_decisions += static_cast<U64>(B) * static_cast<U64>(T) * static_cast<U64>(W);
+        if (all_gh200 && num_forks > 0) {
+            const Sz nfu = static_cast<Sz>(num_forks);
+            for (int r = 0; r < W; ++r) {
+                auto& rk = *ranks[static_cast<Sz>(r)];
+                if (!rk.gh_fork_pending) {
+                    continue;
+                }
+                ck(cudaSetDevice(rk.dev), "ddp gh fk dev");
+                ck(cudaEventSynchronize(rk.gh_fork_ev), "ddp gh fk ev sync");
+                const std::uint8_t* h_fv = rk.gh_fork_u8_pin;
+                const std::uint8_t* h_fu = rk.gh_fork_u8_pin + nfu;
+                const float* h_ga = rk.gh_fork_f32_pin;
+                const float* h_gb = rk.gh_fork_f32_pin + nfu;
+                const float* h_ca = rk.gh_fork_f32_pin + 2U * nfu;
+                const float* h_cb = rk.gh_fork_f32_pin + 3U * nfu;
+                const float* h_da =
+                    rk.gh_fork_has_regret ? (rk.gh_fork_f32_pin + 4U * nfu) : nullptr;
+                const float* h_db =
+                    rk.gh_fork_has_regret ? (rk.gh_fork_f32_pin + 5U * nfu) : nullptr;
+                for (int fi = 0; fi < num_forks; ++fi) {
+                    if (h_fv[static_cast<Sz>(fi)] == 0U) {
+                        continue;
+                    }
+                    const double dg =
+                        static_cast<double>(h_gb[static_cast<Sz>(fi)] - h_ga[static_cast<Sz>(fi)]);
+                    const double dc =
+                        static_cast<double>(h_cb[static_cast<Sz>(fi)] - h_ca[static_cast<Sz>(fi)]);
+                    const bool sign_ok = (dg >= 0.0 && dc >= 0.0) || (dg < 0.0 && dc < 0.0);
+                    const double dd = (rk.gh_fork_has_regret && h_da != nullptr)
+                        ? static_cast<double>(h_db[static_cast<Sz>(fi)] - h_da[static_cast<Sz>(fi)])
+                        : 0.0;
+                    const bool d_sign_ok = (dg >= 0.0 && dd >= 0.0) || (dg < 0.0 && dd < 0.0);
+                    rk.regret_mse_sum += (dd - dg) * (dd - dg);
+                    if (h_fu[static_cast<Sz>(fi)] != 0U) {
+                        ++rk.fork_u_valid;
+                        rk.fork_s_xy += dg * dc;
+                        rk.fork_s_xx += dc * dc;
+                        if (sign_ok) {
+                            ++rk.fork_u_sign_ok;
+                        }
+                        rk.regret_s_xy += dg * dd;
+                        rk.regret_s_xx += dd * dd;
+                        if (d_sign_ok) {
+                            ++rk.regret_u_sign_ok;
+                        }
+                        if (rk.gh_fork_has_regret && h_da != nullptr) {
+                            rk.regret_u_dd.push_back(dd);
+                            rk.regret_u_dg.push_back(dg);
+                        }
+                    } else {
+                        ++rk.fork_s_valid;
+                        if (sign_ok) {
+                            ++rk.fork_s_sign_ok;
+                        }
+                        if (d_sign_ok) {
+                            ++rk.regret_s_sign_ok;
+                        }
+                    }
+                }
+                rk.gh_fork_pending = false;
+            }
+        }
         if (num_forks > 0) {
             double tot_xy = 0.0;
             double tot_xx = 0.0;
@@ -3254,12 +3527,31 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 if (ep == 0 && t0 == 0) {
                     auto& r0 = *ranks[0];
                     ck(cudaSetDevice(r0.dev), "ep0 dev");
-                    ck(cudaMemcpyAsync(r0.h_m16, r0.reg6, 24U, cudaMemcpyDeviceToHost, r0.stream),
-                       "ep0");
-                    ck(cudaStreamSynchronize(r0.stream), "ep0 sync");
-                    gen_ep0_kl = r0.h_m16[3] / std::max(1.0F, r0.h_m16[4]);
-                    summary.max_ep0_init_kl =
-                        std::max(summary.max_ep0_init_kl, std::fabs(gen_ep0_kl));
+                    if (all_gh200) {
+                        ck(cudaMemcpyAsync(
+                               r0.gh_ep0_pin,
+                               r0.reg6,
+                               24U,
+                               cudaMemcpyDeviceToHost,
+                               r0.stream
+                           ),
+                           "ddp gh ep0");
+                        ck(cudaEventRecord(r0.gh_ep0_ev, r0.stream), "ddp gh ep0 rec");
+                        gh200_ep0_pending = true;
+                    } else {
+                        ck(cudaMemcpyAsync(
+                               r0.h_m16,
+                               r0.reg6,
+                               24U,
+                               cudaMemcpyDeviceToHost,
+                               r0.stream
+                           ),
+                           "ep0");
+                        ck(cudaStreamSynchronize(r0.stream), "ep0 sync");
+                        gen_ep0_kl = r0.h_m16[3] / std::max(1.0F, r0.h_m16[4]);
+                        summary.max_ep0_init_kl =
+                            std::max(summary.max_ep0_init_kl, std::fabs(gen_ep0_kl));
+                    }
                 }
                 if (do_opt_step) {
                     ddp.allreduce_sum_f32(a_gbufs, a_numel, streams);
@@ -3324,23 +3616,29 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 auto& rk = *ranks[static_cast<Sz>(r)];
                 ck(cudaSetDevice(rk.dev), "ddp tv cur dev");
                 U32 hc = 0U, hg = 0U;
-                ck(cudaMemcpyAsync(
-                       &hc,
-                       rk.tv_ring.d_write_cursor,
-                       sizeof(U32),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp tv hc");
-                ck(cudaMemcpyAsync(
-                       &hg,
-                       rk.tv_ring.d_gen_verified,
-                       sizeof(U32),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp tv hg");
-                ck(cudaStreamSynchronize(rk.stream), "ddp tv sync");
+                if (all_gh200) {
+                    ck(cudaEventSynchronize(rk.gh_tv_ev), "ddp gh tv sync");
+                    hc = rk.gh_tv_pin[0];
+                    hg = rk.gh_tv_pin[1];
+                } else {
+                    ck(cudaMemcpyAsync(
+                           &hc,
+                           rk.tv_ring.d_write_cursor,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp tv hc");
+                    ck(cudaMemcpyAsync(
+                           &hg,
+                           rk.tv_ring.d_gen_verified,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp tv hg");
+                    ck(cudaStreamSynchronize(rk.stream), "ddp tv sync");
+                }
                 const int rf = std::min<int>(rk.tv_ring.cap, static_cast<int>(hc));
                 tv_rank_fills[static_cast<Sz>(r)] = rf;
                 min_fill = std::min(min_fill, rf);
@@ -3442,18 +3740,27 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.q_payoff = payoff_vec;
                         V72ForwardOutput fout_q{};
                         v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
-                           "qt");
+                        if (!gh200_skip_q_tgt_memset) {
+                            ck(cudaMemsetAsync(
+                                   rk.qt_mb,
+                                   0,
+                                   static_cast<Sz>(tc_eff) * 4U,
+                                   rk.stream
+                               ),
+                               "qt");
+                        }
                         ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
                            "qm");
                         if (cfg.dist_q_rank4) {
-                            ck(cudaMemsetAsync(
-                                   rk.qrk4_t_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 16U,
-                                   rk.stream
-                               ),
-                               "qrt");
+                            if (!gh200_skip_q_tgt_memset) {
+                                ck(cudaMemsetAsync(
+                                       rk.qrk4_t_mb,
+                                       0,
+                                       static_cast<Sz>(tc_eff) * 16U,
+                                       rk.stream
+                                   ),
+                                   "qrt");
+                            }
                             ck(cudaMemsetAsync(
                                    rk.qrk4_m_mb,
                                    0,
@@ -3783,18 +4090,27 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.q_payoff = payoff_vec;
                         V72ForwardOutput fout_q{};
                         v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        ck(cudaMemsetAsync(rk.qt_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
-                           "ddp rr qt");
+                        if (!gh200_skip_q_tgt_memset) {
+                            ck(cudaMemsetAsync(
+                                   rk.qt_mb,
+                                   0,
+                                   static_cast<Sz>(tc_eff) * 4U,
+                                   rk.stream
+                               ),
+                               "ddp rr qt");
+                        }
                         ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
                            "ddp rr qm");
                         if (cfg.dist_q_rank4) {
-                            ck(cudaMemsetAsync(
-                                   rk.qrk4_t_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 16U,
-                                   rk.stream
-                               ),
-                               "ddp rr qrt");
+                            if (!gh200_skip_q_tgt_memset) {
+                                ck(cudaMemsetAsync(
+                                       rk.qrk4_t_mb,
+                                       0,
+                                       static_cast<Sz>(tc_eff) * 16U,
+                                       rk.stream
+                                   ),
+                                   "ddp rr qrt");
+                            }
                             ck(cudaMemsetAsync(
                                    rk.qrk4_m_mb,
                                    0,
@@ -3874,36 +4190,58 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             }
         }
 
-        // Read co-accumulated G1-TV zero-bootstrap critic losses from rank 0
+        const bool want_log =
+            (gen == 1 || gen == cfg.gens || (cfg.log_every > 0 && (gen % cfg.log_every) == 0));
+
+        // Read co-accumulated G1-TV zero-bootstrap critic losses across all ranks
+        bool gh200_tv_loss_queued = false;
         if (tv_active_this_gen) {
-            float sum_tv_l[7]{};
-            for (int r = 0; r < W; ++r) {
-                auto& rkt = *ranks[static_cast<Sz>(r)];
-                ck(cudaSetDevice(rkt.dev), "ddp tv ldev");
-                float h_tv_l[7]{};
-                ck(cudaMemcpyAsync(
-                       h_tv_l,
-                       rkt.tv_ring.mb_loss7,
-                       7U * sizeof(float),
-                       cudaMemcpyDeviceToHost,
-                       rkt.stream
-                   ),
-                   "ddp tv l7");
-                ck(cudaStreamSynchronize(rkt.stream), "ddp tv lsync");
-                for (int k = 0; k < 7; ++k) {
-                    sum_tv_l[k] += h_tv_l[k];
+            if (all_gh200) {
+                if (want_log) {
+                    for (int r = 0; r < W; ++r) {
+                        auto& rkt = *ranks[static_cast<Sz>(r)];
+                        ck(cudaSetDevice(rkt.dev), "ddp gh tv ldev");
+                        ck(cudaMemcpyAsync(
+                               rkt.gh_tv_loss_pin,
+                               rkt.tv_ring.mb_loss7,
+                               7U * sizeof(float),
+                               cudaMemcpyDeviceToHost,
+                               rkt.stream
+                           ),
+                           "ddp gh tv l7");
+                    }
+                    gh200_tv_loss_queued = true;
                 }
+            } else {
+                float sum_tv_l[7]{};
+                for (int r = 0; r < W; ++r) {
+                    auto& rkt = *ranks[static_cast<Sz>(r)];
+                    ck(cudaSetDevice(rkt.dev), "ddp tv ldev");
+                    float h_tv_l[7]{};
+                    ck(cudaMemcpyAsync(
+                           h_tv_l,
+                           rkt.tv_ring.mb_loss7,
+                           7U * sizeof(float),
+                           cudaMemcpyDeviceToHost,
+                           rkt.stream
+                       ),
+                       "ddp tv l7");
+                    ck(cudaStreamSynchronize(rkt.stream), "ddp tv lsync");
+                    for (int k = 0; k < 7; ++k) {
+                        sum_tv_l[k] += h_tv_l[k];
+                    }
+                }
+                const float tv_norm =
+                    static_cast<float>(std::max(1, cfg.critic_epochs * num_mb_critic)) *
+                    std::max(cfg.tv_critic_weight, 1.0e-4F);
+                const float tv_mse_raw = cfg.dist_q_rank4 ? sum_tv_l[5] : sum_tv_l[1];
+                const float tv_mse_div =
+                    tv_norm * (cfg.dist_q_rank4 ? std::max(cfg.q_mse_weight, 1.0e-4F) : 1.0F);
+                gen_tv_q_mse = tv_mse_raw / tv_mse_div;
+                gen_tv_rk4_ce = sum_tv_l[2] / (tv_norm * tv_rk4_base);
+                summary.last_tv_q_mse = gen_tv_q_mse;
+                summary.last_tv_rk4_ce = gen_tv_rk4_ce;
             }
-            const float tv_norm =
-                static_cast<float>(std::max(1, cfg.critic_epochs * num_mb_critic)) *
-                std::max(cfg.tv_critic_weight, 1.0e-4F);
-            const float tv_mse_raw = cfg.dist_q_rank4 ? sum_tv_l[5] : sum_tv_l[1];
-            const float tv_mse_div =
-                tv_norm * (cfg.dist_q_rank4 ? std::max(cfg.q_mse_weight, 1.0e-4F) : 1.0F);
-            gen_tv_q_mse = tv_mse_raw / tv_mse_div;
-            gen_tv_rk4_ce = sum_tv_l[2] / (tv_norm * tv_rk4_base);
-            summary.last_tv_q_mse = gen_tv_q_mse;
-            summary.last_tv_rk4_ce = gen_tv_rk4_ce;
         }
         const double critic_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cr0)
@@ -3943,8 +4281,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         });
         summary.gens_done = gen;
 
-        const bool want_log =
-            (gen == 1 || gen == cfg.gens || (cfg.log_every > 0 && (gen % cfg.log_every) == 0));
+        if (all_gh200 && gh200_ep0_pending) {
+            auto& r0 = *ranks[0];
+            ck(cudaSetDevice(r0.dev), "ddp gh ep0 dev");
+            ck(cudaEventSynchronize(r0.gh_ep0_ev), "ddp gh ep0 sync");
+            gen_ep0_kl = r0.gh_ep0_pin[3] / std::max(1.0F, r0.gh_ep0_pin[4]);
+            summary.max_ep0_init_kl = std::max(summary.max_ep0_init_kl, std::fabs(gen_ep0_kl));
+            gh200_ep0_pending = false;
+        }
         if (want_log) {
             if (ranks[0]->tv_ring.enabled() && gen_tv_ring_fill > 0) {
                 double u_mse_tot = 0.0;
@@ -3999,8 +4343,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             float g_max_cgn_sq = 0.0F;
             U64 g_actor_nf = 0ULL;
             U64 g_critic_nf = 0ULL;
-            for (int r = 0; r < W; ++r) {
-                auto& rkl = *ranks[static_cast<Sz>(r)];
+            auto enqueue_rank_log_d2h = [&](RlRank& rkl) {
                 ck(cudaSetDevice(rkl.dev), "ddp rl log dev");
                 if (!critic_only) {
                     ck(cudaMemcpyAsync(
@@ -4083,8 +4426,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ck(cudaMemsetAsync(rkl.game4, 0, 4U * sizeof(U32), rkl.stream), "ddp zero gm4");
                 ck(cudaMemcpyAsync(rkl.h_u16 + 12, qnf_p, 4U, cudaMemcpyDeviceToHost, rkl.stream),
                    "ddp qnf");
-                ck(cudaStreamSynchronize(rkl.stream), "ddp rl log sync");
-
+            };
+            auto accum_rank_log = [&](const RlRank& rkl) {
                 for (int k = 0; k < 6; ++k) {
                     g_reg6[k] += static_cast<double>(rkl.h_m16[k]);
                     g_ppod6[k] += static_cast<double>(rkl.h_m16[15 + k]);
@@ -4103,6 +4446,42 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 g_max_cgn_sq = std::max(g_max_cgn_sq, rkl.h_m16[22]);
                 g_actor_nf += static_cast<U64>(rkl.h_u16[11]);
                 g_critic_nf += static_cast<U64>(rkl.h_u16[12]);
+            };
+            if (all_gh200) {
+                for (int r = 0; r < W; ++r) {
+                    enqueue_rank_log_d2h(*ranks[static_cast<Sz>(r)]);
+                }
+                float sum_tv_l[7]{};
+                for (int r = 0; r < W; ++r) {
+                    auto& rkl = *ranks[static_cast<Sz>(r)];
+                    ck(cudaSetDevice(rkl.dev), "ddp gh log sync dev");
+                    ck(cudaStreamSynchronize(rkl.stream), "ddp rl log sync");
+                    accum_rank_log(rkl);
+                    if (gh200_tv_loss_queued) {
+                        for (int k = 0; k < 7; ++k) {
+                            sum_tv_l[k] += rkl.gh_tv_loss_pin[k];
+                        }
+                    }
+                }
+                if (gh200_tv_loss_queued) {
+                    const float tv_norm =
+                        static_cast<float>(std::max(1, cfg.critic_epochs * num_mb_critic)) *
+                        std::max(cfg.tv_critic_weight, 1.0e-4F);
+                    const float tv_mse_raw = cfg.dist_q_rank4 ? sum_tv_l[5] : sum_tv_l[1];
+                    const float tv_mse_div =
+                        tv_norm * (cfg.dist_q_rank4 ? std::max(cfg.q_mse_weight, 1.0e-4F) : 1.0F);
+                    gen_tv_q_mse = tv_mse_raw / tv_mse_div;
+                    gen_tv_rk4_ce = sum_tv_l[2] / (tv_norm * tv_rk4_base);
+                    summary.last_tv_q_mse = gen_tv_q_mse;
+                    summary.last_tv_rk4_ce = gen_tv_rk4_ce;
+                }
+            } else {
+                for (int r = 0; r < W; ++r) {
+                    auto& rkl = *ranks[static_cast<Sz>(r)];
+                    enqueue_rank_log_d2h(rkl);
+                    ck(cudaStreamSynchronize(rkl.stream), "ddp rl log sync");
+                    accum_rank_log(rkl);
+                }
             }
 
             const double gen_ms =

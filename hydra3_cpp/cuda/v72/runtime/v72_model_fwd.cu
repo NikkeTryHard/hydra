@@ -10,6 +10,7 @@
 #include "hydra3/kernels/v8_attn.cuh"
 #include "hydra3/kernels/v8_belief_cd1.cuh"
 #include "hydra3/kernels/v8_heads_opt.cuh"
+#include "hydra3/v72/arch/gh200_evt.hpp"
 #include "hydra3/v72/arch/sm120_opt.hpp"
 #include "hydra3/v72/attn_g1_graph_tc.hpp"
 #include "hydra3/v72/event_gru.hpp"
@@ -351,12 +352,20 @@ void v72_model_forward(
         } else {
             launch_v72_event_gru_fwd(ws.cublas, ecfg, make_eg_weights(params), efv, eg_ws, stream);
         }
-        launch_v72_f32_to_bf16(
-            ws.eg_tokens_2d_f32,
-            ws.eg_tokens_2d_bf16,
-            static_cast<Sz>(R) * static_cast<Sz>(2 * cfg.event_dim),
-            stream
-        );
+        if (!(use_gh200 &&
+              gh200::try_launch_v72_f32_to_bf16_gh200(
+                  ws.eg_tokens_2d_f32,
+                  ws.eg_tokens_2d_bf16,
+                  static_cast<Sz>(R) * static_cast<Sz>(2 * cfg.event_dim),
+                  stream
+              ))) {
+            launch_v72_f32_to_bf16(
+                ws.eg_tokens_2d_f32,
+                ws.eg_tokens_2d_bf16,
+                static_cast<Sz>(R) * static_cast<Sz>(2 * cfg.event_dim),
+                stream
+            );
+        }
         detail::gemm_fwd_bf16(
             ws,
             R,
@@ -371,9 +380,13 @@ void v72_model_forward(
 
     // 2-4. Stem + Transformer Backbone + Final Norm.
     // On sm_120, process contiguous L2-resident batch chunks so ffn_gu/ffn_act/qgkv stay inside
-    // RTX 5070's 48 MB L2 cache; on other architectures (GH200/H100), chunk_b == B (single pass).
-    const int chunk_b = use_sm120 ? sm120::v72_sm120_backbone_chunk_batch(B, F)
-                                  : (use_gh200 ? gh200::v72_gh200_backbone_chunk_batch(B, F) : B);
+    // RTX 5070's 48 MB L2 cache; on GH200, cap at 1024 (train) / 256 (infer) to stay within 50 MB
+    // L2 while saturating all 132 Hopper SMs; on other GPUs, chunk_b == B.
+    const int chunk_b = use_sm120
+        ? sm120::v72_sm120_backbone_chunk_batch(B, F)
+        : (use_gh200 ? (save_bwd ? gh200::v72_gh200_backbone_chunk_batch(B, F)
+                                 : gh200::v72_gh200_infer_chunk_batch(B, F))
+                     : B);
     const int eff_d = cfg.effective_depth();
     const int sub_fin = 2 * eff_d;
     for (int b0 = 0; b0 < B; b0 += chunk_b) {
@@ -400,16 +413,29 @@ void v72_model_forward(
             params.bf16.w_stem,
             ws.stem_spatial
         );
-        launch_v72_stem_fuse_add(
-            {bc, S, W},
-            {ws.stem_spatial, eg_proj_c, params.bf16.pos_emb, stem_pre_c},
-            stream
-        );
-        launch_v72_rmsnorm_fwd(
-            {rc, W, cfg.rms_eps},
-            {stem_pre_c, params.bf16.gamma_stem, ws.res_hist[0] + ar0 * wu, stem_rstd_c},
-            stream
-        );
+        if (!(use_gh200 &&
+              gh200::try_launch_v72_stem_fuse_rmsnorm_fwd_gh200(
+                  {bc, S, W, cfg.rms_eps},
+                  {ws.stem_spatial,
+                   eg_proj_c,
+                   params.bf16.pos_emb,
+                   params.bf16.gamma_stem,
+                   save_bwd ? stem_pre_c : nullptr,
+                   ws.res_hist[0] + ar0 * wu,
+                   stem_rstd_c},
+                  stream
+              ))) {
+            launch_v72_stem_fuse_add(
+                {bc, S, W},
+                {ws.stem_spatial, eg_proj_c, params.bf16.pos_emb, stem_pre_c},
+                stream
+            );
+            launch_v72_rmsnorm_fwd(
+                {rc, W, cfg.rms_eps},
+                {stem_pre_c, params.bf16.gamma_stem, ws.res_hist[0] + ar0 * wu, stem_rstd_c},
+                stream
+            );
+        }
 
         // Transformer Backbone (eff_d layers; supports weight-tied recurrent core + AttnRes)
         for (int l = 0; l < eff_d; ++l) {
@@ -468,10 +494,12 @@ void v72_model_forward(
                 for (int k = 0; k < ns; ++k) {
                     fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
                 }
+                const bool gh200_zero_ar = (W == 384 && ns >= 1 && ns <= 4);
                 fv.query_bf16 = params.bf16.attnres_q[sub_a];
                 fv.loop_emb_opt = loop_emb_ptr;
                 fv.rms_gamma_bf16 = lp.gamma_pre_attn;
-                fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_a] + r0 * wu) : nullptr;
+                fv.ar_out_opt =
+                    (save_bwd && !gh200_zero_ar) ? (ws.ar_out[sub_a] + r0 * wu) : nullptr;
                 fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_a] + r0 * nsu) : nullptr;
                 fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_a] + r0 * nsu) : nullptr;
                 fv.ln_out_bf16 = ln_attn_c;
@@ -657,9 +685,11 @@ void v72_model_forward(
                 for (int k = 0; k < ns; ++k) {
                     fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
                 }
+                const bool gh200_zero_ar = (W == 384 && ns >= 1 && ns <= 4);
                 fv.query_bf16 = params.bf16.attnres_q[sub_f];
                 fv.rms_gamma_bf16 = lp.gamma_pre_ffn;
-                fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_f] + r0 * wu) : nullptr;
+                fv.ar_out_opt =
+                    (save_bwd && !gh200_zero_ar) ? (ws.ar_out[sub_f] + r0 * wu) : nullptr;
                 fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_f] + r0 * nsu) : nullptr;
                 fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_f] + r0 * nsu) : nullptr;
                 fv.ln_out_bf16 = ln_ffn_c;
@@ -694,8 +724,19 @@ void v72_model_forward(
                     stream
                 );
             }
-            detail::gemm_fwd_bf16(ws, rc, 2 * F, W, ln_ffn_c, lp.w_gate_up, ffn_gu_c);
-            launch_v72_swiglu_fwd({rc, F}, {ffn_gu_c, ffn_act_c, nullptr, nullptr}, stream);
+            if (!(use_gh200 &&
+                  gh200::try_launch_v72_gateup_swiglu_fwd_evt_gh200(
+                      {rc, F, W},
+                      {ln_ffn_c,
+                       lp.w_gate_up,
+                       save_bwd ? ffn_gu_c : nullptr,
+                       ffn_act_c,
+                       save_bwd ? nullptr : ffn_gu_c},
+                      stream
+                  ))) {
+                detail::gemm_fwd_bf16(ws, rc, 2 * F, W, ln_ffn_c, lp.w_gate_up, ffn_gu_c);
+                launch_v72_swiglu_fwd({rc, F}, {ffn_gu_c, ffn_act_c, nullptr, nullptr}, stream);
+            }
             if (use_sm120) {
                 detail::gemm_fwd_bf16_add_res_sm120(
                     ws,
@@ -762,9 +803,10 @@ void v72_model_forward(
             for (int k = 0; k < ns; ++k) {
                 fv.sources_bf16[k] = ws.res_hist[slots[k]] + ar0 * wu;
             }
+            const bool gh200_zero_ar = (W == 384 && ns >= 1 && ns <= 4);
             fv.query_bf16 = params.bf16.attnres_q[sub_fin];
             fv.rms_gamma_bf16 = params.bf16.gamma_final;
-            fv.ar_out_opt = save_bwd ? (ws.ar_out[sub_fin] + r0 * wu) : nullptr;
+            fv.ar_out_opt = (save_bwd && !gh200_zero_ar) ? (ws.ar_out[sub_fin] + r0 * wu) : nullptr;
             fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_fin] + r0 * nsu) : nullptr;
             fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_fin] + r0 * nsu) : nullptr;
             fv.ln_out_bf16 = enc_c;
@@ -816,28 +858,73 @@ void v72_model_forward(
         detail::gemm_fwd_bf16(ws, B * 4, W, W, ws.seats, params.bf16.w_seat, ws.seat_proj);
         detail::gemm_fwd_bf16(ws, B, W, W, ws.glob, params.bf16.w_glob, ws.glob_proj);
 
-        launch_v72_edit_scorer_fwd(
-            {B, W},
-            {in.desc_i8,
-             in.offsets,
-             in.legal_count,
-             ws.tile_prim,
-             ws.tile_edit,
-             ws.seat_proj,
-             ws.glob_proj,
-             params.bf16.kind_emb,
-             params.bf16.scal_emb,
-             params.bf16.null_prim,
-             params.bf16.null_seat,
-             params.bf16.edit_cnt_emb,
-             params.bf16.edit_red_emb,
-             params.bf16.b_scorer,
-             ws.sc_hpre,
-             ws.sc_hact},
-            stream
-        );
+        if (!(use_gh200 &&
+              gh200::try_launch_v72_edit_scorer_fwd_gh200(
+                  {B, W},
+                  {in.desc_i8,
+                   in.offsets,
+                   in.legal_count,
+                   ws.tile_prim,
+                   ws.tile_edit,
+                   ws.seat_proj,
+                   ws.glob_proj,
+                   params.bf16.kind_emb,
+                   params.bf16.scal_emb,
+                   params.bf16.null_prim,
+                   params.bf16.null_seat,
+                   params.bf16.edit_cnt_emb,
+                   params.bf16.edit_red_emb,
+                   params.bf16.b_scorer,
+                   ws.sc_hpre,
+                   ws.sc_hact},
+                  stream
+              ))) {
+            launch_v72_edit_scorer_fwd(
+                {B, W},
+                {in.desc_i8,
+                 in.offsets,
+                 in.legal_count,
+                 ws.tile_prim,
+                 ws.tile_edit,
+                 ws.seat_proj,
+                 ws.glob_proj,
+                 params.bf16.kind_emb,
+                 params.bf16.scal_emb,
+                 params.bf16.null_prim,
+                 params.bf16.null_seat,
+                 params.bf16.edit_cnt_emb,
+                 params.bf16.edit_red_emb,
+                 params.bf16.b_scorer,
+                 ws.sc_hpre,
+                 ws.sc_hact},
+                stream
+            );
+        }
+        // GH200 P4.5: pad ragged TC to multiple of 64 for aligned Hopper WGMMA GEMMs (zeroed tail
+        // rows guarantee bit-exact backward dW and eliminate cutlass_75_align1 fallback).
+        const int tc_pad_cand = ((TC + 63) / 64) * 64;
+        const int tc_gemm = (use_gh200 && tc_pad_cand <= ws.max_cands) ? tc_pad_cand : TC;
+        if (use_gh200 && tc_gemm > TC) {
+            detail::ck_cuda(
+                cudaMemsetAsync(
+                    ws.sc_hact + static_cast<Sz>(TC) * wu,
+                    0,
+                    static_cast<Sz>(tc_gemm - TC) * wu * sizeof(Bf16),
+                    stream
+                ),
+                "v72 gh200 zero sc_hact pad"
+            );
+        }
         // Deep 2nd scorer layer (residual + SiLU)
-        detail::gemm_fwd_bf16(ws, TC, W, W, ws.sc_hact, params.bf16.w_scorer_mid, ws.d_sc_mid_pre);
+        detail::gemm_fwd_bf16(
+            ws,
+            tc_gemm,
+            W,
+            W,
+            ws.sc_hact,
+            params.bf16.w_scorer_mid,
+            ws.d_sc_mid_pre
+        );
         launch_add_bias_silu_bf16(
             ws.d_sc_mid_pre,
             params.bf16.b_scorer_mid,
@@ -848,10 +935,21 @@ void v72_model_forward(
             W,
             stream
         );
+        if (use_gh200 && tc_gemm > TC) {
+            detail::ck_cuda(
+                cudaMemsetAsync(
+                    ws.sc_mid_act + static_cast<Sz>(TC) * wu,
+                    0,
+                    static_cast<Sz>(tc_gemm - TC) * wu * sizeof(Bf16),
+                    stream
+                ),
+                "v72 gh200 zero sc_mid_act pad"
+            );
+        }
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr) {
             detail::gemm_fwd_bf16_to_f32(
                 ws,
-                TC,
+                tc_gemm,
                 4,
                 W,
                 ws.sc_mid_act,
@@ -875,7 +973,7 @@ void v72_model_forward(
                 // + ws.logits_raw with zero extra params and 100% safetensors compatibility!
                 detail::gemm_fwd_bf16_to_f32(
                     ws,
-                    TC,
+                    tc_gemm,
                     1,
                     W,
                     ws.sc_mid_act,
@@ -897,7 +995,7 @@ void v72_model_forward(
             // Output dot -> raw_logits [TC] + b_scorer_out -> softcap
             detail::gemm_fwd_bf16_to_f32(
                 ws,
-                TC,
+                tc_gemm,
                 1,
                 W,
                 ws.sc_mid_act,

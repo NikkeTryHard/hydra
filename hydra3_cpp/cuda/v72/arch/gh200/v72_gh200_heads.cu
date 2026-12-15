@@ -313,8 +313,194 @@ __global__ void __launch_bounds__(kPmaThreads, 4) v72_pma4_pool_fwd_gh200_kernel
 }
 
 // -----------------------------------------------------------------------------
-// 2. Low-Register 132-SM PMA-4 Backward (SMEM-cached q & dp -> cuts REG 213 -> <=96,
-//    <=42.5 KB static SMEM for all GPUs, scales blocks to 4*SM=528 on GH200!)
+// 2A. Single-Read Bank-Conflict-Free Exact W=384 PMA-4 Backward (GH200)
+//     Reads encoded[39, 384] ONCE into 30 KB SMEM (half DRAM reads vs Pass-1),
+//     accumulates d_seeds in pure CTA registers (zero SMEM bank conflicts!),
+//     and flushes via warp shuffle + red.global.v4.f32 (37.25 KB SMEM -> 6 CTAs/SM, STACK: 0!).
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(kPmaThreads, 5) v72_pma4_pool_bwd_gh200_w384_kernel(
+    Pma4V72Config cfg,
+    Pma4V72BwdViews v
+) {
+    __shared__ uint4 s_enc[40][48];  // 30,720 B
+    __shared__ uint4 s_q[kV72PmaSeeds][48];  // 3,072 B
+    __shared__ uint4 s_dp[kV72PmaSeeds][48];  // 3,072 B
+    __shared__ float s_dz[kV72PmaSeeds][40];  // 640 B
+    __shared__ float s_attn[kV72PmaSeeds][40];  // 640 B (total 38,144 B -> 6 CTAs/SM on GH200!)
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..3 (1 warp per seed)
+    const int lane = tid & 31;  // 0..31
+    const int hw = lane >> 4;  // 0..1
+    const int hl = lane & 15;  // 0..15
+    const int ghw = tid >> 4;  // 0..7 (8 half-warps across CTA)
+    const int seq = cfg.seq_len;
+    const float inv_sqrt_w = rsqrtf(384.0F);
+
+    for (int i = tid; i < kV72PmaSeeds * 48; i += kPmaThreads) {
+        const int s = i / 48;
+        const int c = i - s * 48;
+        s_q[s][c] = __ldg(reinterpret_cast<const uint4*>(v.seeds + static_cast<Sz>(s) * 384U) + c);
+    }
+    __syncthreads();
+
+    float ds0[8]{};
+    float ds1[8]{};
+    float ds2[8]{};
+
+    auto accum_f8 = [](float dst[8], uint4 xv, float dz) {
+        const float2 x0 = u32_to_f2(xv.x);
+        const float2 x1 = u32_to_f2(xv.y);
+        const float2 x2 = u32_to_f2(xv.z);
+        const float2 x3 = u32_to_f2(xv.w);
+        dst[0] = fmaf(dz, x0.x, dst[0]);
+        dst[1] = fmaf(dz, x0.y, dst[1]);
+        dst[2] = fmaf(dz, x1.x, dst[2]);
+        dst[3] = fmaf(dz, x1.y, dst[3]);
+        dst[4] = fmaf(dz, x2.x, dst[4]);
+        dst[5] = fmaf(dz, x2.y, dst[5]);
+        dst[6] = fmaf(dz, x3.x, dst[6]);
+        dst[7] = fmaf(dz, x3.y, dst[7]);
+    };
+
+    const int total_u4 = seq * 48;
+    const int total_attn = kV72PmaSeeds * seq;
+    const int stride_b = static_cast<int>(gridDim.x);
+    for (int b = static_cast<int>(blockIdx.x); b < cfg.batch; b += stride_b) {
+        const auto* enc_b = reinterpret_cast<const uint4*>(
+            v.encoded + static_cast<Sz>(b) * static_cast<Sz>(seq) * 384U
+        );
+        for (int i = tid; i < total_u4; i += kPmaThreads) {
+            const int t = i / 48;
+            const int c = i - t * 48;
+            s_enc[t][c] = __ldg(enc_b + i);
+        }
+        const auto* dp_b = reinterpret_cast<const uint4*>(
+            v.d_pooled + static_cast<Sz>(b) * static_cast<Sz>(kV72PmaSeeds) * 384U
+        );
+        for (int i = tid; i < kV72PmaSeeds * 48; i += kPmaThreads) {
+            const int s = i / 48;
+            const int c = i - s * 48;
+            s_dp[s][c] = __ldg(dp_b + i);
+        }
+        const float* attn_b =
+            v.attn_w + static_cast<Sz>(b) * static_cast<Sz>(kV72PmaSeeds) * static_cast<Sz>(seq);
+        for (int i = tid; i < total_attn; i += kPmaThreads) {
+            const int s = i / seq;
+            const int t = i - s * seq;
+            s_attn[s][t] = __ldg(attn_b + i);
+        }
+        __syncthreads();
+
+        // Warp s computes dz[s][0..seq-1] from SMEM (0 global reads, 0 dead lanes).
+        const uint4 dp0 = s_dp[warp][hl];
+        const uint4 dp1 = s_dp[warp][hl + 16];
+        const uint4 dp2 = s_dp[warp][hl + 32];
+        for (int t0 = 0; t0 < seq; t0 += 2) {
+            const int t = t0 + hw;
+            float dot = 0.0F;
+            if (t < seq) {
+                dot = dot_u4_bf16(dp0, s_enc[t][hl]) + dot_u4_bf16(dp1, s_enc[t][hl + 16]) +
+                    dot_u4_bf16(dp2, s_enc[t][hl + 32]);
+            }
+            dot = half_warp_sum(dot);
+            if (t < seq && hl == 0) {
+                s_dz[warp][t] = dot;
+            }
+        }
+        __syncwarp();
+
+        float m = 0.0F;
+        for (int t = lane; t < seq; t += 32) {
+            m = fmaf(s_attn[warp][t], s_dz[warp][t], m);
+        }
+        m = warp_sum(m);
+        for (int t = lane; t < seq; t += 32) {
+            s_dz[warp][t] = s_attn[warp][t] * (s_dz[warp][t] - m) * inv_sqrt_w;
+        }
+        __syncthreads();
+
+        // Pass 1: d_encoded += sum_s (a[s,t]*dp[s] + dz[s,t]*q[s]) (8 half-warps, 0 dead lanes).
+        float* denc_b = v.d_encoded_f32_io + static_cast<Sz>(b) * static_cast<Sz>(seq) * 384U;
+        for (int t = ghw; t < seq; t += 8) {
+            float a_t[kV72PmaSeeds];
+            float dz_t[kV72PmaSeeds];
+#pragma unroll
+            for (int s = 0; s < kV72PmaSeeds; ++s) {
+                a_t[s] = s_attn[s][t];
+                dz_t[s] = s_dz[s][t];
+            }
+            auto update_denc_chunk = [&](int idx) {
+                float dx[8]{};
+#pragma unroll
+                for (int s = 0; s < kV72PmaSeeds; ++s) {
+                    const float a = a_t[s];
+                    const float dz = dz_t[s];
+                    const uint4 d_u = s_dp[s][idx];
+                    const uint4 q_u = s_q[s][idx];
+                    const float2 d0 = u32_to_f2(d_u.x);
+                    const float2 d1 = u32_to_f2(d_u.y);
+                    const float2 d2 = u32_to_f2(d_u.z);
+                    const float2 d3 = u32_to_f2(d_u.w);
+                    const float2 q0 = u32_to_f2(q_u.x);
+                    const float2 q1 = u32_to_f2(q_u.y);
+                    const float2 q2 = u32_to_f2(q_u.z);
+                    const float2 q3 = u32_to_f2(q_u.w);
+                    dx[0] = fmaf(a, d0.x, fmaf(dz, q0.x, dx[0]));
+                    dx[1] = fmaf(a, d0.y, fmaf(dz, q0.y, dx[1]));
+                    dx[2] = fmaf(a, d1.x, fmaf(dz, q1.x, dx[2]));
+                    dx[3] = fmaf(a, d1.y, fmaf(dz, q1.y, dx[3]));
+                    dx[4] = fmaf(a, d2.x, fmaf(dz, q2.x, dx[4]));
+                    dx[5] = fmaf(a, d2.y, fmaf(dz, q2.y, dx[5]));
+                    dx[6] = fmaf(a, d3.x, fmaf(dz, q3.x, dx[6]));
+                    dx[7] = fmaf(a, d3.y, fmaf(dz, q3.y, dx[7]));
+                }
+                float* dst = denc_b + static_cast<Sz>(t) * 384U + idx * 8;
+                const float4 v0 = *reinterpret_cast<const float4*>(dst);
+                const float4 v1 = *reinterpret_cast<const float4*>(dst + 4);
+                *reinterpret_cast<float4*>(dst) =
+                    make_float4(v0.x + dx[0], v0.y + dx[1], v0.z + dx[2], v0.w + dx[3]);
+                *reinterpret_cast<float4*>(dst + 4) =
+                    make_float4(v1.x + dx[4], v1.y + dx[5], v1.z + dx[6], v1.w + dx[7]);
+            };
+#pragma unroll 1
+            for (int ch = 0; ch < 3; ++ch) {
+                update_denc_chunk(hl + ch * 16);
+            }
+        }
+
+        // Pass 2: d_seeds[warp] += sum_t dz[warp,t] * s_enc[t] straight in registers (0 SMEM writes).
+        if (v.d_seeds_f32_io != nullptr) {
+            for (int t = hw; t < seq; t += 2) {
+                const float dz = s_dz[warp][t];
+                accum_f8(ds0, s_enc[t][hl], dz);
+                accum_f8(ds1, s_enc[t][hl + 16], dz);
+                accum_f8(ds2, s_enc[t][hl + 32], dz);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (v.d_seeds_f32_io != nullptr) {
+        auto flush_chunk = [&](float ds[8], int idx) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                ds[k] += __shfl_xor_sync(kFullMask, ds[k], 16);
+            }
+            if (hw == 0) {
+                float* dst = v.d_seeds_f32_io + static_cast<Sz>(warp) * 384U + idx * 8;
+                ptx::red_global_add_v4_f32(dst, ds[0], ds[1], ds[2], ds[3]);
+                ptx::red_global_add_v4_f32(dst + 4, ds[4], ds[5], ds[6], ds[7]);
+            }
+        };
+        flush_chunk(ds0, hl);
+        flush_chunk(ds1, hl + 16);
+        flush_chunk(ds2, hl + 32);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2B. Generic W<=512 Bank-Padded 132-SM PMA-4 Backward Fallback (18m/21m)
 // -----------------------------------------------------------------------------
 template <int kSmemCols, int kSmemSeq, bool kCacheDp>
 __global__ void __launch_bounds__(kPmaThreads, 4) v72_pma4_pool_bwd_gh200_kernel(
@@ -325,7 +511,7 @@ __global__ void __launch_bounds__(kPmaThreads, 4) v72_pma4_pool_bwd_gh200_kernel
     __shared__ uint4 s_dp[kCacheDp ? kPmaWarps : 1][kCacheDp ? kV72PmaSeeds : 1]
                          [kCacheDp ? kSmemCols : 1];  // 12 KB for W<=384, 16 B for W>384
     __shared__ float s_dz[kPmaWarps][kV72PmaSeeds][kSmemSeq];  // 2.5..4 KB
-    __shared__ float s_dseeds[kPmaWarps][kV72PmaSeeds][8][kSmemCols];  // 24..32 KB (<=42.5 KB!)
+    __shared__ float s_dseeds[kPmaWarps][kV72PmaSeeds][8][kSmemCols + 1];  // +1 bank-conflict pad!
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -610,9 +796,137 @@ __device__ __forceinline__ DecodedDescGh200 decode_desc_gh200(const std::int8_t*
     return d;
 }
 
+__device__ __forceinline__ float siluf_fast_gh200(float x) noexcept {
+    return x * __frcp_rn(1.0F + __expf(-x));
+}
+
 __device__ __forceinline__ float dsilu_fast(float x) noexcept {
     const float s = __frcp_rn(1.0F + __expf(-x));
     return s * fmaf(x, 1.0F - s, 1.0F);
+}
+
+__device__ __forceinline__ void add_vec12_bf16(
+    float acc[12],
+    const Bf16* base_ptr,
+    int col_u4,
+    int col_u2
+) noexcept {
+    const uint4 u4 = __ldg(reinterpret_cast<const uint4*>(base_ptr + col_u4));
+    const uint2 u2 = __ldg(reinterpret_cast<const uint2*>(base_ptr + col_u2));
+    const float2 f0 = u32_to_f2(u4.x);
+    const float2 f1 = u32_to_f2(u4.y);
+    const float2 f2 = u32_to_f2(u4.z);
+    const float2 f3 = u32_to_f2(u4.w);
+    const float2 f4 = u32_to_f2(u2.x);
+    const float2 f5 = u32_to_f2(u2.y);
+    acc[0] += f0.x;
+    acc[1] += f0.y;
+    acc[2] += f1.x;
+    acc[3] += f1.y;
+    acc[4] += f2.x;
+    acc[5] += f2.y;
+    acc[6] += f3.x;
+    acc[7] += f3.y;
+    acc[8] += f4.x;
+    acc[9] += f4.y;
+    acc[10] += f5.x;
+    acc[11] += f5.y;
+}
+
+// -----------------------------------------------------------------------------
+// 3A. Vectorized 100%-Active-Lane Exact W=384 EditScorer Forward (GH200)
+//     4 warps/CTA (1 warp/candidate, 32 lanes x (uint4 + uint2) = 384 exact):
+//     0% idle threads (vs 62.5% in generic!), 0 intra-warp divergence, STACK: 0!
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 6) v72_edit_scorer_fwd_gh200_w384_kernel(
+    EditScorerV72Config cfg,
+    EditScorerV72FwdViews v
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= cfg.batch) {
+        return;
+    }
+    const int lc = static_cast<int>(v.legal_count[b]);
+    if (lc <= 0) {
+        return;
+    }
+    const Sz off = static_cast<Sz>(v.offsets[b]);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..3
+    const int lane = tid & 31;  // 0..31
+    const int col_u4 = lane * 8;  // 0..248 (covers 0..255)
+    const int col_u2 = 256 + lane * 4;  // 256..380 (covers 256..383)
+
+    float base_f[12]{};
+    add_vec12_bf16(base_f, v.glob_proj + static_cast<Sz>(b) * 384U, col_u4, col_u2);
+    add_vec12_bf16(base_f, v.b_scorer, col_u4, col_u2);
+
+    const Bf16* tp_b = v.tile_prim + static_cast<Sz>(b) * static_cast<Sz>(kV72TileFaces) * 384U;
+    const Bf16* te_b = v.tile_edit + static_cast<Sz>(b) * static_cast<Sz>(kV72TileFaces) * 384U;
+    const Bf16* sp_b = v.seat_proj + static_cast<Sz>(b) * static_cast<Sz>(kV72SeatTokens) * 384U;
+
+    for (int k = warp; k < lc; k += 4) {
+        const Sz crow = off + static_cast<Sz>(k);
+        const DecodedDescGh200 d = decode_desc_gh200(v.desc_i8 + crow * kV72ActionDescWidth);
+
+        float acc[12];
+#pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            acc[i] = base_f[i];
+        }
+
+        const Bf16* pri_p = d.pri_ok ? (tp_b + static_cast<Sz>(d.pri) * 384U) : v.null_prim;
+        const Bf16* src_p = d.src_ok ? (sp_b + static_cast<Sz>(d.src) * 384U) : v.null_seat;
+        add_vec12_bf16(acc, pri_p, col_u4, col_u2);
+        add_vec12_bf16(acc, src_p, col_u4, col_u2);
+        add_vec12_bf16(acc, v.kind_emb + static_cast<Sz>(d.kind) * 384U, col_u4, col_u2);
+
+        U32 mask = d.scal_mask;
+        while (mask != 0U) {
+            const int bit = __ffs(static_cast<int>(mask)) - 1;
+            mask &= (mask - 1U);
+            add_vec12_bf16(acc, v.scal_emb + static_cast<Sz>(bit) * 384U, col_u4, col_u2);
+        }
+
+        for (int u = 0; u < d.uniq_cnt; ++u) {
+            const unsigned int uu = static_cast<unsigned int>(u);
+            const int f = static_cast<int>((d.uniq_face_pack >> (uu * 8U)) & 0xFFU);
+            const int cn = static_cast<int>((d.uniq_n_pack >> (uu * 2U)) & 3U);
+            add_vec12_bf16(acc, te_b + static_cast<Sz>(f) * 384U, col_u4, col_u2);
+            add_vec12_bf16(acc, v.edit_cnt_emb + static_cast<Sz>(cn) * 384U, col_u4, col_u2);
+            if (((d.uniq_red_mask >> uu) & 1U) != 0U) {
+                add_vec12_bf16(acc, v.edit_red_emb, col_u4, col_u2);
+            }
+        }
+
+        Bf16* dst_pre = v.h_pre_out + crow * 384U;
+        Bf16* dst_act = v.h_act_out + crow * 384U;
+        ptx::st_global_v4_u32(
+            dst_pre + col_u4,
+            make_uint4(
+                f2_to_u32(acc[0], acc[1]),
+                f2_to_u32(acc[2], acc[3]),
+                f2_to_u32(acc[4], acc[5]),
+                f2_to_u32(acc[6], acc[7])
+            )
+        );
+        *reinterpret_cast<uint2*>(dst_pre + col_u2) =
+            make_uint2(f2_to_u32(acc[8], acc[9]), f2_to_u32(acc[10], acc[11]));
+
+        ptx::st_global_v4_u32(
+            dst_act + col_u4,
+            make_uint4(
+                f2_to_u32(siluf_fast_gh200(acc[0]), siluf_fast_gh200(acc[1])),
+                f2_to_u32(siluf_fast_gh200(acc[2]), siluf_fast_gh200(acc[3])),
+                f2_to_u32(siluf_fast_gh200(acc[4]), siluf_fast_gh200(acc[5])),
+                f2_to_u32(siluf_fast_gh200(acc[6]), siluf_fast_gh200(acc[7]))
+            )
+        );
+        *reinterpret_cast<uint2*>(dst_act + col_u2) = make_uint2(
+            f2_to_u32(siluf_fast_gh200(acc[8]), siluf_fast_gh200(acc[9])),
+            f2_to_u32(siluf_fast_gh200(acc[10]), siluf_fast_gh200(acc[11]))
+        );
+    }
 }
 
 __device__ __forceinline__ void f4_accum(float* dst, float4 add) noexcept {
@@ -744,6 +1058,109 @@ __global__ void __launch_bounds__(32, 8) v72_edit_scorer_bwd_gh200_kernel(
     flush_row(v.d_b_scorer_f32_io ? (v.d_b_scorer_f32_io + col) : nullptr, 34);
 }
 
+// -----------------------------------------------------------------------------
+// 4. Vectorized 128-bit Hopper SiLU + Bias Backward (W=384 & General W%8==0)
+//    Replaces scalar 1-BF16/thread kernel with coalesced uint4 loads,
+//    st.global.v4.u32 stores, and 1 red.global.v4.f32 per CTA (STACK: 0!).
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ uint4 silu_bwd_u4_accum(uint4 pre_u, uint4 da_u, float db[8]) noexcept {
+    auto pair = [](U32 pu, U32 du, float& b0, float& b1) -> U32 {
+        const float2 pf = u32_to_f2(pu);
+        const float2 df = u32_to_f2(du);
+        const float o0 = df.x * dsilu_fast(pf.x);
+        const float o1 = df.y * dsilu_fast(pf.y);
+        b0 += o0;
+        b1 += o1;
+        return f2_to_u32(o0, o1);
+    };
+    return make_uint4(
+        pair(pre_u.x, da_u.x, db[0], db[1]),
+        pair(pre_u.y, da_u.y, db[2], db[3]),
+        pair(pre_u.z, da_u.z, db[4], db[5]),
+        pair(pre_u.w, da_u.w, db[6], db[7])
+    );
+}
+
+__global__ void __launch_bounds__(128, 5) v72_silu_bias_bwd_gh200_w384_kernel(
+    SiluBiasBwdGh200Config cfg,
+    SiluBiasBwdGh200Views v
+) {
+    __shared__ float s_db[8][8][50];  // 12.8 KB, 0 bank conflicts
+    const int tid = static_cast<int>(threadIdx.x);
+    const int hw = tid >> 4;  // 0..7
+    const int hl = tid & 15;  // 0..15
+
+    float db0[8]{};
+    float db1[8]{};
+    float db2[8]{};
+
+    const int total_hw = static_cast<int>(gridDim.x) * 8;
+    const int global_hw = static_cast<int>(blockIdx.x) * 8 + hw;
+    for (int r = global_hw; r < cfg.rows; r += total_hw) {
+        const Sz off = static_cast<Sz>(r) * 384U;
+        const auto* pre8 = reinterpret_cast<const uint4*>(v.pre + off);
+        const auto* da8 = reinterpret_cast<const uint4*>(v.d_act + off);
+        Bf16* dst = v.d_pre_out + off;
+
+        const uint4 o0 = silu_bwd_u4_accum(__ldg(pre8 + hl), __ldg(da8 + hl), db0);
+        const uint4 o1 = silu_bwd_u4_accum(__ldg(pre8 + hl + 16), __ldg(da8 + hl + 16), db1);
+        const uint4 o2 = silu_bwd_u4_accum(__ldg(pre8 + hl + 32), __ldg(da8 + hl + 32), db2);
+        ptx::st_global_v4_u32(dst + hl * 8, o0);
+        ptx::st_global_v4_u32(dst + (hl + 16) * 8, o1);
+        ptx::st_global_v4_u32(dst + (hl + 32) * 8, o2);
+    }
+
+    if (v.d_bias_f32_io != nullptr) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            s_db[hw][k][hl] = db0[k];
+            s_db[hw][k][hl + 16] = db1[k];
+            s_db[hw][k][hl + 32] = db2[k];
+        }
+        __syncthreads();
+        if (tid < 96) {
+            const int j0 = tid * 4;
+            const int idx = j0 >> 3;
+            const int k0 = j0 & 7;
+            float t0 = 0.0F;
+            float t1 = 0.0F;
+            float t2 = 0.0F;
+            float t3 = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                t0 += s_db[w][k0][idx];
+                t1 += s_db[w][k0 + 1][idx];
+                t2 += s_db[w][k0 + 2][idx];
+                t3 += s_db[w][k0 + 3][idx];
+            }
+            ptx::red_global_add_v4_f32(v.d_bias_f32_io + j0, t0, t1, t2, t3);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 6) v72_silu_bias_bwd_gh200_kernel(
+    SiluBiasBwdGh200Config cfg,
+    SiluBiasBwdGh200Views v
+) {
+    const int cols8 = cfg.cols >> 3;
+    const int c8 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (c8 >= cols8) {
+        return;
+    }
+    const Sz cs = static_cast<Sz>(cfg.cols);
+    float db[8]{};
+    for (int r = static_cast<int>(blockIdx.y); r < cfg.rows; r += static_cast<int>(gridDim.y)) {
+        const Sz off = static_cast<Sz>(r) * cs;
+        const uint4 pu = __ldg(reinterpret_cast<const uint4*>(v.pre + off) + c8);
+        const uint4 du = __ldg(reinterpret_cast<const uint4*>(v.d_act + off) + c8);
+        ptx::st_global_v4_u32(v.d_pre_out + off + c8 * 8, silu_bwd_u4_accum(pu, du, db));
+    }
+    if (v.d_bias_f32_io != nullptr) {
+        ptx::red_global_add_v4_f32(v.d_bias_f32_io + c8 * 8, db[0], db[1], db[2], db[3]);
+        ptx::red_global_add_v4_f32(v.d_bias_f32_io + c8 * 8 + 4, db[4], db[5], db[6], db[7]);
+    }
+}
+
 }  // namespace
 
 bool try_launch_v72_pma4_pool_fwd_gh200(
@@ -784,8 +1201,17 @@ bool try_launch_v72_pma4_pool_bwd_gh200(
         cfg.seq_len <= 0 || cfg.seq_len > kPmaMaxSeq || !ptx::al16(v.d_seeds_f32_io)) {
         return false;
     }
+    const int sm = ptx::query_cur_sm_count();
+    if (cfg.width == 384 && cfg.seq_len <= 40 && ptx::al16(v.encoded) && ptx::al16(v.seeds) &&
+        ptx::al16(v.d_pooled) && ptx::al16(v.d_encoded_f32_io)) {
+        const int max_b = sm * 5;
+        const unsigned int blocks =
+            static_cast<unsigned int>((cfg.batch < max_b) ? cfg.batch : max_b);
+        v72_pma4_pool_bwd_gh200_w384_kernel<<<blocks, kPmaThreads, 0U, stream>>>(cfg, v);
+        return true;
+    }
     const int need = (cfg.batch + kPmaWarps - 1) / kPmaWarps;
-    const int max_b = ptx::query_cur_sm_count() * 4;  // 528 CTAs on 132-SM GH200!
+    const int max_b = sm * 4;  // 528 CTAs on 132-SM GH200!
     const unsigned int blocks = static_cast<unsigned int>((need < max_b) ? need : max_b);
     if (cfg.width <= 384 && cfg.seq_len <= 40) {
         v72_pma4_pool_bwd_gh200_kernel<48, 40, true><<<blocks, kPmaThreads, 0U, stream>>>(cfg, v);
@@ -793,6 +1219,29 @@ bool try_launch_v72_pma4_pool_bwd_gh200(
         v72_pma4_pool_bwd_gh200_kernel<64, kPmaMaxSeq, false>
             <<<blocks, kPmaThreads, 0U, stream>>>(cfg, v);
     }
+    return true;
+}
+
+bool try_launch_v72_edit_scorer_fwd_gh200(
+    const EditScorerV72Config& cfg,
+    const EditScorerV72FwdViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.batch <= 0) {
+        return true;
+    }
+    if (cfg.width != 384 || !ptx::al16(v.tile_prim) || !ptx::al16(v.tile_edit) ||
+        !ptx::al16(v.seat_proj) || !ptx::al16(v.glob_proj) || !ptx::al16(v.kind_emb) ||
+        !ptx::al16(v.scal_emb) || !ptx::al16(v.null_prim) || !ptx::al16(v.null_seat) ||
+        !ptx::al16(v.edit_cnt_emb) || !ptx::al16(v.edit_red_emb) || !ptx::al16(v.b_scorer) ||
+        !ptx::al16(v.h_pre_out) || !ptx::al16(v.h_act_out)) {
+        return false;
+    }
+    v72_edit_scorer_fwd_gh200_w384_kernel<<<
+        static_cast<unsigned int>(cfg.batch),
+        128U,
+        0U,
+        stream>>>(cfg, v);
     return true;
 }
 
@@ -817,6 +1266,34 @@ bool try_launch_v72_edit_scorer_bwd_gh200(
     const int max_gx = std::max(1, (sm * 8) / static_cast<int>(gy));  // 352x3 = 1,056 CTAs on GH200
     const unsigned int gx = static_cast<unsigned int>((cfg.batch < max_gx) ? cfg.batch : max_gx);
     v72_edit_scorer_bwd_gh200_kernel<<<dim3(gx, gy, 1U), 32U, 0U, stream>>>(cfg, v);
+    return true;
+}
+
+bool try_launch_v72_silu_bias_bwd_gh200(
+    const SiluBiasBwdGh200Config& cfg,
+    const SiluBiasBwdGh200Views& v,
+    cudaStream_t stream
+) {
+    if (cfg.rows <= 0 || cfg.cols <= 0) {
+        return true;
+    }
+    if ((cfg.cols & 7) != 0 || !ptx::al16(v.pre) || !ptx::al16(v.d_act) ||
+        !ptx::al16(v.d_pre_out) || !ptx::al16(v.d_bias_f32_io)) {
+        return false;
+    }
+    const int sm = ptx::query_cur_sm_count();
+    if (cfg.cols == 384) {
+        const int need = (cfg.rows + 7) / 8;
+        const int max_b = sm * 5;
+        const unsigned int blocks = static_cast<unsigned int>((need < max_b) ? need : max_b);
+        v72_silu_bias_bwd_gh200_w384_kernel<<<blocks, 128U, 0U, stream>>>(cfg, v);
+        return true;
+    }
+    const int cols8 = cfg.cols >> 3;
+    const unsigned int gx = static_cast<unsigned int>((cols8 + 127) / 128);
+    const int max_gy = std::max(1, (sm * 6) / static_cast<int>(gx));
+    const unsigned int gy = static_cast<unsigned int>((cfg.rows < max_gy) ? cfg.rows : max_gy);
+    v72_silu_bias_bwd_gh200_kernel<<<dim3(gx, gy, 1U), 128U, 0U, stream>>>(cfg, v);
     return true;
 }
 
