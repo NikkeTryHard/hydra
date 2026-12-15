@@ -26,6 +26,7 @@ Eliminates the three major bottlenecks of `model.py:789-853` on TPU v6e-1 Trilli
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import Any
 
@@ -97,6 +98,9 @@ def is_sparsecore_available() -> bool:
 
 # Module-level flag evaluated safely at import time (never fails on CPU / non-SC devices).
 has_sparsecore: bool = is_sparsecore_available()
+# Default to Zero-Concat Compact [16*B, W] TensorCore gather/scatter (avoids SC<->TC HBM bounce &
+# v6e SGE off-tile trap on tiny 13MB tables); opt-in via HYDRA3_TPU_SC_EDIT=1 or use_sparsecore=True.
+_DEFAULT_USE_SC: bool = os.environ.get("HYDRA3_TPU_SC_EDIT", "0") == "1"
 
 
 # ---------------------------------------------------------------------------
@@ -581,7 +585,7 @@ def edit_scorer_all_k(
     """
     B, _, W_dim = encoded.shape
     TC = desc_i8.shape[0]
-    use_sc = has_sparsecore if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
+    use_sc = (has_sparsecore and _DEFAULT_USE_SC) if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
 
     tiles = encoded[:, 0:34, :]   # [B, 34, W]
     seats = encoded[:, 34:38, :]  # [B, 4, W]
@@ -719,7 +723,7 @@ def edit_scorer_chosen(
         desc_2d = chosen_desc_i8
 
     B, _, W_dim = encoded.shape
-    use_sc = has_sparsecore if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
+    use_sc = (has_sparsecore and _DEFAULT_USE_SC) if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
 
     tiles_flat = encoded[:, 0:34, :].reshape(B * 34, W_dim)
     seats_flat = encoded[:, 34:38, :].reshape(B * 4, W_dim)
