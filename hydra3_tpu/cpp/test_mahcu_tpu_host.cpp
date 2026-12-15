@@ -208,6 +208,484 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 5. VR-1B Factorization-A PrivQ bit-exact parity across 256 mixed states
+    {
+        constexpr int BF = 256;
+        MahCuTpuPool pool_fa(tables_dir, BF, 2, 8, 77777ULL, 0, 16, true);
+        MahCuTpuPool pool_leg(tables_dir, BF, 2, 8, 77777ULL, 0, 16, false);
+        if (!pool_fa.privq_factorization_a() || pool_leg.privq_factorization_a()) {
+            std::fprintf(stderr, "FAIL: privq_factorization_a constructor flag mismatch!\n");
+            return 1;
+        }
+        pool_fa.reset_cohort(0, true);
+        pool_leg.reset_cohort(0, true);
+
+        std::vector<i32> fa_acts(BF, 0);
+        for (int step = 0; step < 30; ++step) {
+            const auto& bfa = pool_fa.buffers(0);
+            for (int g = 0; g < BF; ++g) {
+                const int off = bfa.cand_offsets.ptr[g];
+                const int lc = bfa.legal_counts.ptr[g];
+                fa_acts[g] = (lc > 0) ? static_cast<i32>(bfa.cand_action_id.ptr[off + (step % lc)]) : 0;
+            }
+            pool_fa.step_and_encode(0, fa_acts.data(), true, true);
+            pool_leg.step_and_encode(0, fa_acts.data(), true, true);
+        }
+
+        V72EncodeMeta meta_fa = pool_fa.meta();
+        V72EncodeMeta meta_leg = pool_leg.meta();
+        if (!meta_fa.privq_factorization_a || meta_leg.privq_factorization_a) {
+            std::fprintf(stderr, "FAIL: V72EncodeMeta privq_factorization_a mismatch!\n");
+            return 1;
+        }
+
+        int fa_mismatches = 0;
+        int leg_mismatches = 0;
+        int ura_nonzero = 0;
+        int fa_vs_leg_diffs = 0;
+        const auto& bfa = pool_fa.buffers(0);
+        const auto& bleg = pool_leg.buffers(0);
+        for (int g = 0; g < BF; ++g) {
+            const State& s_fa = pool_fa.state(0, g);
+            const State& s_leg = pool_leg.state(0, g);
+            encode_priv_tokens_v72(pool_fa.tables(), s_fa, pool_fa.rules(), meta_fa, ref_priv.data());
+            const u16* got_fa = bfa.priv_extra.ptr + static_cast<std::size_t>(g) * 39U * 8U;
+            for (int r = 0; r < 39; ++r) {
+                if (std::memcmp(
+                        got_fa + r * 8,
+                        ref_priv.data() + r * kPrivTokenWidthV72 + 96,
+                        8U * sizeof(u16)
+                    ) != 0) {
+                    ++fa_mismatches;
+                    break;
+                }
+            }
+            for (int f = 0; f < kTileTypes; ++f) {
+                if (got_fa[f * 8 + 7] != 0U) {
+                    ++ura_nonzero;
+                }
+            }
+            for (int o = 0; o < 3; ++o) {
+                if (got_fa[(35 + o) * 8 + 6] != 0U) {
+                    ++ura_nonzero;
+                }
+            }
+
+            encode_priv_tokens_v72(pool_leg.tables(), s_leg, pool_leg.rules(), meta_leg, ref_priv.data());
+            const u16* got_leg = bleg.priv_extra.ptr + static_cast<std::size_t>(g) * 39U * 8U;
+            for (int r = 0; r < 39; ++r) {
+                if (std::memcmp(
+                        got_leg + r * 8,
+                        ref_priv.data() + r * kPrivTokenWidthV72 + 96,
+                        8U * sizeof(u16)
+                    ) != 0) {
+                    ++leg_mismatches;
+                    break;
+                }
+            }
+            if (std::memcmp(got_fa, got_leg, 39U * 8U * sizeof(u16)) != 0) {
+                ++fa_vs_leg_diffs;
+            }
+        }
+
+        // Also verify encode_priv_only forwards meta_.privq_factorization_a identically
+        std::memset(pool_fa.buffers(0).priv_extra.ptr, 0xFF, static_cast<std::size_t>(BF) * 39U * 8U * sizeof(u16));
+        pool_fa.encode_priv_only(0);
+        int fa_only_mismatches = 0;
+        for (int g = 0; g < BF; ++g) {
+            const State& s_fa = pool_fa.state(0, g);
+            encode_priv_tokens_v72(pool_fa.tables(), s_fa, pool_fa.rules(), meta_fa, ref_priv.data());
+            const u16* got_fa = bfa.priv_extra.ptr + static_cast<std::size_t>(g) * 39U * 8U;
+            for (int r = 0; r < 39; ++r) {
+                if (std::memcmp(
+                        got_fa + r * 8,
+                        ref_priv.data() + r * kPrivTokenWidthV72 + 96,
+                        8U * sizeof(u16)
+                    ) != 0) {
+                    ++fa_only_mismatches;
+                    break;
+                }
+            }
+        }
+
+        std::printf(
+            "[TEST 5] VR-1B Factorization-A parity (256 states): fa_mm=%d | fa_only_mm=%d | leg_mm=%d | ura_nz=%d | fa_vs_leg_diffs=%d/256\n",
+            fa_mismatches,
+            fa_only_mismatches,
+            leg_mismatches,
+            ura_nonzero,
+            fa_vs_leg_diffs
+        );
+        if (fa_mismatches != 0 || fa_only_mismatches != 0 || leg_mismatches != 0 ||
+            ura_nonzero != 0 || fa_vs_leg_diffs == 0) {
+            std::fprintf(stderr, "FAIL: VR-1B Factorization-A parity check failed!\n");
+            return 1;
+        }
+    }
+
+    // 6. Bet #1 Layer-2 stop_at_kyoku=true freeze verification (both kyoku_done && !term_done and term_done)
+    {
+        pool.reset_cohort(2, false);
+        // Advance cohort 2 with stop_at_kyoku=false first for 700 ticks so we have a mix of mid-hanchan and South-4 states
+        for (int step = 0; step < 700; ++step) {
+            const auto& bf2 = pool.buffers(2);
+            std::vector<i32> sacts(B, 0);
+            for (int g = 0; g < B; ++g) {
+                const int lc = bf2.legal_counts.ptr[g];
+                sacts[g] = (lc > 0) ? bf2.cand_action_id_bk.ptr[g * 32] : 0;
+            }
+            pool.step_and_encode(2, sacts.data(), false, true, true, false);
+        }
+        // Snapshot all B lanes and materialize 256 pairs into cohort 2 so fork_frozen starts clean=0
+        std::vector<i32> all_idx(B / 2);
+        for (int i = 0; i < B / 2; ++i) {
+            all_idx[i] = i;
+        }
+        pool.clear_fork_snaps();
+        pool.save_fork_snaps(2, all_idx.data(), 0, B / 2, 300);
+        pool.materialize_crn_forks(2, B / 2, 0xFACEB00CULL, false, 0, true);
+
+        std::vector<u8> frozen_seen(B, 0U);
+        std::vector<u8> frozen_is_term(B, 0U);
+        std::vector<State> saved_state(B);
+        std::vector<u16> saved_pub(static_cast<std::size_t>(B) * 39U * 96U, 0U);
+        std::vector<u16> saved_pad128(static_cast<std::size_t>(B) * 39U * 128U, 0U);
+        std::vector<u32> saved_ev(static_cast<std::size_t>(B) * 72U, 0U);
+        std::vector<i32> saved_el(B, -1);
+        std::vector<i32> saved_lc(B, -1);
+        std::vector<i32> saved_seat(B, -1);
+        std::vector<i32> saved_scores(static_cast<std::size_t>(B) * 4U, 0);
+
+        int kyoku_only_freezes = 0;
+        int term_freezes = 0;
+        int freeze_violations = 0;
+        for (int step = 0; step < 200; ++step) {
+            const auto& bf2 = pool.buffers(2);
+            std::vector<i32> kacts(B, 0);
+            for (int g = 0; g < B; ++g) {
+                if (bf2.fork_frozen.ptr[g] != 0U) {
+                    // Deliberately pass a non-zero action to frozen lanes to prove they are never stepped
+                    kacts[g] = 5;
+                } else {
+                    const int lc = bf2.legal_counts.ptr[g];
+                    kacts[g] = (lc > 0) ? bf2.cand_action_id_bk.ptr[g * 32] : 0;
+                }
+            }
+            pool.step_and_encode(2, kacts.data(), false, false, true, true);
+
+            for (int g = 0; g < B; ++g) {
+                if (frozen_seen[g] != 0U) {
+                    // Must stay frozen with one-shot flags zeroed and post-kyoku buffers untouched
+                    if (bf2.fork_frozen.ptr[g] != 1U || bf2.kyoku_done.ptr[g] != 0U ||
+                        bf2.term_done.ptr[g] != 0U || bf2.step_call_opp.ptr[g] != 0U ||
+                        bf2.step_call_chosen.ptr[g] != 0U || bf2.step_riichi_opp.ptr[g] != 0U ||
+                        bf2.step_riichi_ch.ptr[g] != 0U || bf2.step_win_legal.ptr[g] != 0U ||
+                        bf2.step_win_chosen.ptr[g] != 0U || bf2.step_ron.ptr[g] != 0U ||
+                        bf2.step_tsumo.ptr[g] != 0U) {
+                        ++freeze_violations;
+                    }
+                    for (int p = 0; p < 4; ++p) {
+                        if (bf2.ds4_pts.ptr[g * 4 + p] != 0.0F) {
+                            ++freeze_violations;
+                        }
+                    }
+                    if (std::memcmp(&pool.state(2, g), &saved_state[g], sizeof(State)) != 0) {
+                        ++freeze_violations;
+                    }
+                    if (frozen_is_term[g] == 0U) {
+                        const std::size_t gu = static_cast<std::size_t>(g);
+                        if (bf2.is_terminated.ptr[g] != 0U ||
+                            bf2.event_lens.ptr[g] != saved_el[g] ||
+                            bf2.legal_counts.ptr[g] != saved_lc[g] ||
+                            bf2.actor_seat.ptr[g] != saved_seat[g] ||
+                            std::memcmp(bf2.scores4.ptr + gu * 4U, saved_scores.data() + gu * 4U, 4U * sizeof(i32)) != 0 ||
+                            std::memcmp(bf2.tok_pub.ptr + gu * 39U * 96U, saved_pub.data() + gu * 39U * 96U, 39U * 96U * sizeof(u16)) != 0 ||
+                            std::memcmp(bf2.tok_pub_pad128.ptr + gu * 39U * 128U, saved_pad128.data() + gu * 39U * 128U, 39U * 128U * sizeof(u16)) != 0 ||
+                            std::memcmp(bf2.events_u32.ptr + gu * 72U, saved_ev.data() + gu * 72U, 72U * sizeof(u32)) != 0) {
+                            ++freeze_violations;
+                        }
+                    }
+                } else if (bf2.kyoku_done.ptr[g] != 0U || bf2.term_done.ptr[g] != 0U) {
+                    if (bf2.fork_frozen.ptr[g] != 1U) {
+                        ++freeze_violations;
+                    }
+                    frozen_seen[g] = 1U;
+                    frozen_is_term[g] = bf2.term_done.ptr[g];
+                    saved_state[g] = pool.state(2, g);
+                    if (bf2.term_done.ptr[g] == 0U) {
+                        ++kyoku_only_freezes;
+                        const std::size_t gu = static_cast<std::size_t>(g);
+                        PublicEventV72 ev_chk[kMaxEventsV72];
+                        const int expected_ev_len = encode_public_events_v72(saved_state[g], ev_chk);
+                        // Fresh post-kyoku state has round_step==0 and event_lens==1 (single opening kPubEvDoraReveal)
+                        if (saved_state[g].round.round_step != 0 ||
+                            bf2.event_lens.ptr[g] != expected_ev_len ||
+                            bf2.event_lens.ptr[g] != 1 ||
+                            ev_chk[0].kind != kPubEvDoraReveal ||
+                            bf2.is_terminated.ptr[g] != 0U ||
+                            bf2.legal_counts.ptr[g] <= 0) {
+                            ++freeze_violations;
+                        }
+                        saved_el[g] = bf2.event_lens.ptr[g];
+                        saved_lc[g] = bf2.legal_counts.ptr[g];
+                        saved_seat[g] = bf2.actor_seat.ptr[g];
+                        std::memcpy(saved_scores.data() + gu * 4U, bf2.scores4.ptr + gu * 4U, 4U * sizeof(i32));
+                        std::memcpy(saved_pub.data() + gu * 39U * 96U, bf2.tok_pub.ptr + gu * 39U * 96U, 39U * 96U * sizeof(u16));
+                        std::memcpy(saved_pad128.data() + gu * 39U * 128U, bf2.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
+                        std::memcpy(saved_ev.data() + gu * 72U, bf2.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
+                    } else {
+                        ++term_freezes;
+                        if (bf2.is_terminated.ptr[g] != 1U) {
+                            ++freeze_violations;
+                        }
+                    }
+                }
+            }
+        }
+        // Verify encode_priv_only produces exact PrivQ tokens for frozen post-kyoku states
+        pool.encode_priv_only(2);
+        int post_kyoku_priv_mm = 0;
+        const auto& bf2_end = pool.buffers(2);
+        for (int g = 0; g < B; ++g) {
+            if (frozen_seen[g] != 0U && frozen_is_term[g] == 0U) {
+                encode_priv_tokens_v72(pool.tables(), pool.state(2, g), pool.rules(), pool.meta(), ref_priv.data());
+                const u16* got_ext = bf2_end.priv_extra.ptr + static_cast<std::size_t>(g) * 39U * 8U;
+                for (int r = 0; r < 39; ++r) {
+                    if (std::memcmp(
+                            got_ext + r * 8,
+                            ref_priv.data() + r * kPrivTokenWidthV72 + 96,
+                            8U * sizeof(u16)
+                        ) != 0) {
+                        ++post_kyoku_priv_mm;
+                        break;
+                    }
+                }
+            }
+        }
+        std::printf(
+            "[TEST 6] stop_at_kyoku=true freeze: kyoku_only=%d | term=%d | violations=%d | post_kyoku_priv_mm=%d\n",
+            kyoku_only_freezes,
+            term_freezes,
+            freeze_violations,
+            post_kyoku_priv_mm
+        );
+        if (kyoku_only_freezes < 100 || term_freezes == 0 || freeze_violations != 0 || post_kyoku_priv_mm != 0) {
+            std::fprintf(stderr, "FAIL: stop_at_kyoku freeze verification failed!\n");
+            return 1;
+        }
+    }
+
+    // 7. Bet #2 ASI oversampled candidates (1200 snaps) + get_fork_snap_live_walls +
+    //    materialize_crn_forks_indexed (k_branches=2 and k_branches=3)
+    {
+        pool.clear_fork_snaps();
+        if (pool.fork_snap_count() != 0) {
+            std::fprintf(stderr, "FAIL: clear_fork_snaps did not zero count!\n");
+            return 1;
+        }
+        // Stage 4 waves x 300 candidates = 1200 snapshots across cohorts 0 & 1 at varying live walls
+        constexpr int kWaveN = 300;
+        constexpr int kTotalSnaps = 4 * kWaveN;
+        std::vector<i32> expected_lw(kTotalSnaps, 0);
+        std::vector<i32> expected_cohort(kTotalSnaps, 0);
+        std::vector<i32> expected_gid(kTotalSnaps, 0);
+        std::vector<i32> expected_tick(kTotalSnaps, 0);
+        std::vector<State> expected_states(kTotalSnaps);
+
+        std::vector<i32> wave_sel(kWaveN);
+        for (int w = 0; w < 4; ++w) {
+            const int c = w & 1;
+            // Advance cohort by a few steps so live wall counts vary across waves
+            for (int s = 0; s < 7; ++s) {
+                const auto& bfc = pool.buffers(c);
+                std::vector<i32> wacts(B, 0);
+                for (int g = 0; g < B; ++g) {
+                    const int lc = bfc.legal_counts.ptr[g];
+                    wacts[g] = (lc > 0) ? bfc.cand_action_id_bk.ptr[g * 32] : 0;
+                }
+                pool.step_and_encode(c, wacts.data(), false, true, true, false);
+            }
+            const int dst_off = w * kWaveN;
+            const int tick_id = 100 + w * 7;
+            for (int i = 0; i < kWaveN; ++i) {
+                const int gid = (i * 3 + w * 11) % B;
+                wave_sel[i] = gid;
+                const State& st = pool.state(c, gid);
+                expected_states[dst_off + i] = st;
+                expected_lw[dst_off + i] = static_cast<i32>(clamp_int(
+                    static_cast<int>(st.round.next_deck_ix) - static_cast<int>(st.round.last_deck_ix) + 1,
+                    0,
+                    70
+                ));
+                expected_cohort[dst_off + i] = c;
+                expected_gid[dst_off + i] = gid;
+                expected_tick[dst_off + i] = tick_id;
+            }
+            pool.save_fork_snaps(c, wave_sel.data(), dst_off, kWaveN, tick_id);
+        }
+
+        if (pool.fork_snap_count() != kTotalSnaps) {
+            std::fprintf(stderr, "FAIL: expected %d buffered snapshots, got %d!\n", kTotalSnaps, pool.fork_snap_count());
+            return 1;
+        }
+        const auto t_lw0 = std::chrono::steady_clock::now();
+        const std::vector<i32> got_lw = pool.get_fork_snap_live_walls();
+        const double lw_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lw0).count();
+        const auto& got_meta = pool.fork_snap_meta();
+        if (static_cast<int>(got_lw.size()) != kTotalSnaps ||
+            static_cast<int>(got_meta.size()) != kTotalSnaps * 4) {
+            std::fprintf(stderr, "FAIL: snapshot live_wall/meta size mismatch!\n");
+            return 1;
+        }
+        int lw_mm = 0;
+        for (int i = 0; i < kTotalSnaps; ++i) {
+            if (got_lw[i] != expected_lw[i] ||
+                got_meta[i * 4 + 0] != expected_cohort[i] ||
+                got_meta[i * 4 + 1] != expected_gid[i] ||
+                got_meta[i * 4 + 2] != expected_tick[i] ||
+                got_meta[i * 4 + 3] != expected_lw[i]) {
+                ++lw_mm;
+            }
+        }
+        if (lw_mm != 0) {
+            std::fprintf(stderr, "FAIL: get_fork_snap_live_walls/meta had %d mismatches!\n", lw_mm);
+            return 1;
+        }
+
+        auto verify_indexed_k = [&](int k_branches, int n_roots, u64 seed_base) -> bool {
+            std::vector<i32> idx(n_roots);
+            for (int i = 0; i < n_roots; ++i) {
+                idx[i] = (kTotalSnaps - 1 - i * 7) % kTotalSnaps;
+                if (idx[i] < 0) {
+                    idx[i] += kTotalSnaps;
+                }
+            }
+            // Deliberately dirty fork_frozen on cohort 2 first to prove materialize clears all lanes
+            std::memset(pool.buffers(2).fork_frozen.ptr, 1, static_cast<std::size_t>(B));
+
+            pool.materialize_crn_forks_indexed(2, idx.data(), n_roots, k_branches, seed_base, true, false);
+            const auto& bf2 = pool.buffers(2);
+
+            for (int g = 0; g < B; ++g) {
+                if (bf2.fork_frozen.ptr[g] != 0U) {
+                    std::fprintf(stderr, "FAIL: k=%d fork_frozen[%d] not cleared!\n", k_branches, g);
+                    return false;
+                }
+            }
+            for (int i = 0; i < n_roots; ++i) {
+                const int lane0 = i * k_branches;
+                const std::size_t l0 = static_cast<std::size_t>(lane0);
+                if (std::memcmp(&pool.state(2, lane0), &expected_states[idx[i]], sizeof(State)) != 0) {
+                    std::fprintf(stderr, "FAIL: k=%d root %d state mismatch vs snapshot!\n", k_branches, i);
+                    return false;
+                }
+                for (int b = 1; b < k_branches; ++b) {
+                    const int lane = lane0 + b;
+                    const std::size_t lu = static_cast<std::size_t>(lane);
+                    if (std::memcmp(&pool.state(2, lane0), &pool.state(2, lane), sizeof(State)) != 0 ||
+                        bf2.actor_seat.ptr[l0] != bf2.actor_seat.ptr[lu] ||
+                        bf2.event_lens.ptr[l0] != bf2.event_lens.ptr[lu] ||
+                        bf2.legal_counts.ptr[l0] != bf2.legal_counts.ptr[lu] ||
+                        std::memcmp(bf2.scores4.ptr + l0 * 4U, bf2.scores4.ptr + lu * 4U, 4U * sizeof(i32)) != 0 ||
+                        std::memcmp(bf2.tok_pub.ptr + l0 * 39U * 96U, bf2.tok_pub.ptr + lu * 39U * 96U, 39U * 96U * sizeof(u16)) != 0 ||
+                        std::memcmp(bf2.tok_pub_pad128.ptr + l0 * 39U * 128U, bf2.tok_pub_pad128.ptr + lu * 39U * 128U, 39U * 128U * sizeof(u16)) != 0 ||
+                        std::memcmp(bf2.priv_extra.ptr + l0 * 39U * 8U, bf2.priv_extra.ptr + lu * 39U * 8U, 39U * 8U * sizeof(u16)) != 0 ||
+                        std::memcmp(bf2.events_u32.ptr + l0 * 72U, bf2.events_u32.ptr + lu * 72U, 72U * sizeof(u32)) != 0 ||
+                        std::memcmp(bf2.desc_bk.ptr + l0 * 32U * 16U, bf2.desc_bk.ptr + lu * 32U * 16U, 32U * 16U) != 0 ||
+                        std::memcmp(bf2.cand_action_id_bk.ptr + l0 * 32U, bf2.cand_action_id_bk.ptr + lu * 32U, 32U * sizeof(i32)) != 0) {
+                        std::fprintf(stderr, "FAIL: k=%d root %d branch %d encoded obs mismatch!\n", k_branches, i, b);
+                        return false;
+                    }
+                }
+            }
+            for (int g = n_roots * k_branches; g < B; ++g) {
+                if (bf2.is_terminated.ptr[g] != 1U || bf2.legal_counts.ptr[g] != 0) {
+                    std::fprintf(stderr, "FAIL: k=%d unused lane %d not terminated!\n", k_branches, g);
+                    return false;
+                }
+            }
+            // Step all k_branches identically across kyoku boundaries to prove locked CRN seed
+            int k_kyoku_trans = 0;
+            int k_div = 0;
+            for (int step = 0; step < 220; ++step) {
+                std::vector<i32> kacts(B, 0);
+                for (int i = 0; i < n_roots; ++i) {
+                    const int l0 = i * k_branches;
+                    const int lc0 = bf2.legal_counts.ptr[l0];
+                    const i32 a = (lc0 > 0) ? bf2.cand_action_id_bk.ptr[l0 * 32] : 0;
+                    for (int b = 0; b < k_branches; ++b) {
+                        kacts[l0 + b] = a;
+                    }
+                }
+                pool.step_and_encode(2, kacts.data(), false, false, true, false);
+                for (int i = 0; i < n_roots; ++i) {
+                    const int l0 = i * k_branches;
+                    if (bf2.kyoku_done.ptr[l0] != 0U) {
+                        ++k_kyoku_trans;
+                    }
+                    const State& s0 = pool.state(2, l0);
+                    for (int b = 1; b < k_branches; ++b) {
+                        const State& sb = pool.state(2, l0 + b);
+                        if (std::memcmp(s0.round.deck, sb.round.deck, sizeof(s0.round.deck)) != 0 ||
+                            std::memcmp(s0.players.hand, sb.players.hand, sizeof(s0.players.hand)) != 0) {
+                            ++k_div;
+                        }
+                    }
+                }
+            }
+            std::printf(
+                "[TEST 7.%d] Indexed CRN forks (k=%d, N=%d/%d snaps): kyoku_trans=%d | divergences=%d\n",
+                k_branches,
+                k_branches,
+                n_roots,
+                kTotalSnaps,
+                k_kyoku_trans,
+                k_div
+            );
+            return k_kyoku_trans > 0 && k_div == 0;
+        };
+
+        if (!verify_indexed_k(2, 64, 0x11223344ULL) || !verify_indexed_k(3, 128, 0x55667788ULL)) {
+            return 1;
+        }
+
+        // Verify bounds checks throw on OOB index or N * k_branches > B
+        bool caught_cap = false;
+        try {
+            std::vector<i32> too_many(200, 0);
+            pool.materialize_crn_forks_indexed(2, too_many.data(), 200, 3, 1ULL);
+        } catch (const std::invalid_argument&) {
+            caught_cap = true;
+        }
+        bool caught_oob = false;
+        try {
+            i32 bad_idx[2] = {0, kTotalSnaps};
+            pool.materialize_crn_forks_indexed(2, bad_idx, 2, 2, 1ULL);
+        } catch (const std::out_of_range&) {
+            caught_oob = true;
+        }
+        bool caught_neg = false;
+        try {
+            i32 neg_idx[2] = {-1, 0};
+            pool.materialize_crn_forks_indexed(2, neg_idx, 2, 2, 1ULL);
+        } catch (const std::out_of_range&) {
+            caught_neg = true;
+        }
+        std::printf(
+            "[TEST 7] ASI snaps=%d | live_wall_query=%.4fms | bounds_checks=(%d,%d,%d)\n",
+            kTotalSnaps,
+            lw_ms,
+            caught_cap ? 1 : 0,
+            caught_oob ? 1 : 0,
+            caught_neg ? 1 : 0
+        );
+        if (!caught_cap || !caught_oob || !caught_neg) {
+            std::fprintf(stderr, "FAIL: materialize_crn_forks_indexed bounds check failed!\n");
+            return 1;
+        }
+    }
+
     std::printf("ALL MAHCU TPU HOST TESTS PASSED!\n");
     return 0;
 }

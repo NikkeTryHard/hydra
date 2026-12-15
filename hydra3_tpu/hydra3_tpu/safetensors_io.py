@@ -232,18 +232,25 @@ def load_safetensors_params(
 
 
 def params_to_numpy_f32(params: ParamsDict) -> dict[str, np.ndarray]:
-    """Single batched device_get of a parameter dict into contiguous host float32 numpy arrays."""
+    """Single batched device_get of a parameter dict into C-contiguous host float32 numpy arrays.
+
+    CRITICAL: On TPU XLA, transposed weights like `stem.w` may return as Fortran-ordered
+    (F_CONTIGUOUS, C_CONTIGUOUS=False) numpy arrays from `jax.device_get`. `safetensors.numpy.save_file`
+    dumps raw buffer bytes without converting F-order to C-order, silently scrambling the tensor!
+    Always force `np.ascontiguousarray(..., dtype=np.float32)` before serialization.
+    """
     clean = {k: v for k, v in params.items() if not k.startswith("_")}
     host = jax.device_get(clean)
-    return {k: np.asarray(v, dtype=np.float32) for k, v in host.items()}
+    return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in host.items()}
 
 
 def save_safetensors_numpy(path: str | Path, np_dict: dict[str, np.ndarray]) -> None:
-    """Atomically write host float32 numpy arrays to a CUDA-compatible F32 safetensors file."""
+    """Atomically write C-contiguous host float32 numpy arrays to a CUDA-compatible F32 safetensors file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    c_dict = {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in np_dict.items()}
     tmp_path = path.with_name(path.name + ".tmp")
-    st_save_numpy(np_dict, str(tmp_path))
+    st_save_numpy(c_dict, str(tmp_path))
     os.replace(tmp_path, path)
 
 

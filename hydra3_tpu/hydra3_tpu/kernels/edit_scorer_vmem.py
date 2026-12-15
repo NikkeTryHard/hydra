@@ -34,6 +34,7 @@ from ..model import (
     _f32,
     _pack_shared_scorer_table,
     edit_scorer_forward,
+    reprice_q_rank4_st,
 )
 from . import make_tpu_compiler_params, pl, pltpu
 
@@ -2121,6 +2122,7 @@ def edit_scorer_all_k_vmem(
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
     return_q_rank4: bool | None = None,
     fp32_matmul: bool = False,
     interpret: bool = False,
@@ -2163,6 +2165,7 @@ def edit_scorer_all_k_vmem(
             return edit_scorer_forward(
                 params, cfg, enc_fallback, desc_i8, cand_game_id,
                 return_dense_bk=return_dense_bk, u4=u4, emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
             )
         desc_bk_use = gather_desc_bk(desc_i8, cand_offsets, legal_counts)
     else:
@@ -2231,9 +2234,12 @@ def edit_scorer_all_k_vmem(
     vf = valid_bk.astype(jnp.float32)
     if use_q_rank4:
         q_rk4_bk = (q_rk4_raw_bk + _f32(params["scorer.b_q_rank4"])[None, None, :]) * vf[..., None]
-        q_probs = jax.nn.softmax(q_rk4_bk, axis=-1)
         u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32) if u4 is None else _f32(u4)
-        logits_bk = jnp.sum(q_probs * u4_vec[None, None, :], axis=-1) * vf
+        if fix_qmse_jacobian:
+            logits_bk = reprice_q_rank4_st(q_rk4_bk, u4_vec, eta=0.25) * vf
+        else:
+            q_probs = jax.nn.softmax(q_rk4_bk, axis=-1)
+            logits_bk = jnp.sum(q_probs * u4_vec[None, None, :], axis=-1) * vf
         regret_bk = None
         if emit_regret_head:
             regret_bk = (raw_out_bk + _f32(params["scorer.b_out"])[0]) * vf
@@ -3690,6 +3696,7 @@ def edit_scorer_chosen_vmem(
     *,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
     return_q_rank4: bool | None = None,
     keepdims: bool = False,
     fp32_matmul: bool = False,
@@ -3759,9 +3766,12 @@ def edit_scorer_chosen_vmem(
 
     if use_q_rank4:
         q_rk4 = q_rk4_raw + _f32(params["scorer.b_q_rank4"])[None, :]
-        q_probs = jax.nn.softmax(q_rk4, axis=-1)
         u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32) if u4 is None else _f32(u4)
-        action_logits = jnp.sum(q_probs * u4_vec[None, :], axis=-1)
+        if fix_qmse_jacobian:
+            action_logits = reprice_q_rank4_st(q_rk4, u4_vec, eta=0.25)
+        else:
+            q_probs = jax.nn.softmax(q_rk4, axis=-1)
+            action_logits = jnp.sum(q_probs * u4_vec[None, :], axis=-1)
         regret_logits = None
         if emit_regret_head:
             regret_logits = raw_out + _f32(params["scorer.b_out"])[0]

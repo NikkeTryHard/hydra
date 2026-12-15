@@ -255,7 +255,7 @@ struct CohortBuffers {
     AlignedSlab<u8> kyoku_done;       // [B] 1 if kyoku ended on step
     AlignedSlab<i8> term_rank4;       // [B, 4] final placement 0..3 per abs seat when term_done=1
     AlignedSlab<float> rewards4;      // [B, 4] terminal placement utility (arena PL) per abs seat
-    AlignedSlab<float> ds4_pts;       // [B, 4] round score delta in 10k-pt units per abs seat
+    AlignedSlab<float> ds4_pts;       // [B, 4] round score delta in raw 100-pt MahCu units per abs seat (* SCORE_UNIT_PTS=100.0 in Python)
     AlignedSlab<i32> scores4;         // [B, 4] raw score (in 100-pt units) of current state
 
     // Per-step combat & style telemetry (exact parity with clearml_v72_tailer.py!)
@@ -269,6 +269,7 @@ struct CohortBuffers {
     AlignedSlab<u8> step_tsumo;       // [B] 1 if actor chose tsumo
     AlignedSlab<u8> is_terminated;    // [B] 1 if lane is currently terminated (when auto_reset=false)
     AlignedSlab<u8> dead_cleared;     // [B] 1 once post-termination one-shot step flags are zeroed
+    AlignedSlab<u8> fork_frozen;      // [B] 1 if lane froze on kyoku_done/term_done when stop_at_kyoku=true
     AlignedSlab<u8> call_opp_u8;      // [B] 1 if current state has legal chi/pon/open-kan (zero Python scan!)
     AlignedSlab<u8> riichi_opp_u8;    // [B] 1 if current state has legal riichi
     AlignedSlab<u8> win_opp_u8;       // [B] 1 if current state has legal ron/tsumo
@@ -395,6 +396,7 @@ struct CohortBuffers {
         step_tsumo.allocate(static_cast<std::size_t>(b));
         is_terminated.allocate(static_cast<std::size_t>(b));
         dead_cleared.allocate(static_cast<std::size_t>(b));
+        fork_frozen.allocate(static_cast<std::size_t>(b));
         call_opp_u8.allocate(static_cast<std::size_t>(b));
         riichi_opp_u8.allocate(static_cast<std::size_t>(b));
         win_opp_u8.allocate(static_cast<std::size_t>(b));
@@ -489,7 +491,8 @@ public:
         int num_threads,
         u64 seed,
         int rank = 0,
-        int tc_mult = 16
+        int tc_mult = 16,
+        bool privq_factorization_a = false
     )
         : batch_(batch_per_cohort),
           num_cohorts_(std::max(1, num_cohorts)),
@@ -507,6 +510,7 @@ public:
         ecfg_.fused_riichi = true;
         ecfg_.crn_round_wall_key = true;
         meta_ = V72EncodeMeta{};
+        meta_.privq_factorization_a = privq_factorization_a;
 
         states_.resize(static_cast<std::size_t>(num_cohorts_));
         seeds_.resize(static_cast<std::size_t>(num_cohorts_));
@@ -545,6 +549,7 @@ public:
                 bf.kyoku_done.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
                 bf.dead_cleared.ptr[g] = 0U;
+                bf.fork_frozen.ptr[g] = 0U;
                 bf.step_call_opp.ptr[g] = 0U;
                 bf.step_call_chosen.ptr[g] = 0U;
                 bf.step_riichi_opp.ptr[g] = 0U;
@@ -603,6 +608,7 @@ public:
                 bf.kyoku_done.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
                 bf.dead_cleared.ptr[g] = 0U;
+                bf.fork_frozen.ptr[g] = 0U;
                 bf.step_call_opp.ptr[g] = 0U;
                 bf.step_call_chosen.ptr[g] = 0U;
                 bf.step_riichi_opp.ptr[g] = 0U;
@@ -641,7 +647,8 @@ public:
         const i32* actions_ext,
         bool encode_priv = true,
         bool auto_reset = true,
-        bool skip_compact = false
+        bool skip_compact = false,
+        bool stop_at_kyoku = false
     ) {
         check_cohort(cohort);
         auto& st = states_[cohort];
@@ -679,6 +686,28 @@ public:
                     bf.step_ron.ptr[g] = 0U;
                     bf.step_tsumo.ptr[g] = 0U;
                     bf.legal_counts.ptr[g] = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+                    }
+                    bf.dead_cleared.ptr[g] = 1U;
+                    continue;
+                }
+                // Wave-9 Bet #1 Layer-2: keep post-kyoku frozen lanes intact without stepping or re-encoding
+                if (stop_at_kyoku && bf.fork_frozen.ptr[g] != 0U) {
+                    chunk_tc += bf.legal_counts.ptr[g];
+                    if (bf.dead_cleared.ptr[g] != 0U) {
+                        continue;
+                    }
+                    bf.term_done.ptr[g] = 0U;
+                    bf.kyoku_done.ptr[g] = 0U;
+                    bf.step_call_opp.ptr[g] = 0U;
+                    bf.step_call_chosen.ptr[g] = 0U;
+                    bf.step_riichi_opp.ptr[g] = 0U;
+                    bf.step_riichi_ch.ptr[g] = 0U;
+                    bf.step_win_legal.ptr[g] = 0U;
+                    bf.step_win_chosen.ptr[g] = 0U;
+                    bf.step_ron.ptr[g] = 0U;
+                    bf.step_tsumo.ptr[g] = 0U;
                     for (int p = 0; p < 4; ++p) {
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
@@ -738,7 +767,7 @@ public:
                 loc_stats[9] += td ? 1U : 0U;
 
                 for (int p = 0; p < 4; ++p) {
-                    bf.ds4_pts.ptr[g * 4 + p] = static_cast<float>(s.round.score[p] - pre_scores[p]) * 0.01F;
+                    bf.ds4_pts.ptr[g * 4 + p] = static_cast<float>(s.round.score[p] - pre_scores[p]);
                 }
 
                 if (td) {
@@ -754,15 +783,22 @@ public:
                         reset_with_seed(tables_, s, sd[g], dl[g], ecfg_);
                         bf.is_terminated.ptr[g] = 0U;
                         bf.dead_cleared.ptr[g] = 0U;
+                        bf.fork_frozen.ptr[g] = 0U;
                     } else {
                         bf.is_terminated.ptr[g] = 1U;
                         bf.dead_cleared.ptr[g] = 0U;
+                        if (stop_at_kyoku) {
+                            bf.fork_frozen.ptr[g] = 1U;
+                        }
                     }
                 } else {
                     bf.is_terminated.ptr[g] = 0U;
                     bf.dead_cleared.ptr[g] = 0U;
                     for (int p = 0; p < 4; ++p) {
                         bf.term_rank4.ptr[g * 4 + p] = 0;
+                    }
+                    if (stop_at_kyoku && kd) {
+                        bf.fork_frozen.ptr[g] = 1U;
                     }
                 }
 
@@ -822,7 +858,8 @@ public:
                     bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U,
                     bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U,
                     bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U,
-                    &rules_
+                    &rules_,
+                    meta_.privq_factorization_a
                 );
             }
         });
@@ -851,6 +888,7 @@ public:
         auto& ddl = deals_[dst_cohort];
         auto& bf = bufs_[dst_cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::memset(bf.fork_frozen.ptr, 0, static_cast<std::size_t>(batch_));
         std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
@@ -909,24 +947,88 @@ public:
         }
     }
 
-    // Rollout-wide multi-wave fork snapshot staging (Commit B + E):
+    // Rollout-wide multi-wave fork snapshot staging (Commit B + E + Wave-9 Bet #2 ASI):
     // Captures `count` live game states from `src_cohort` into staging slots
-    // `[dst_offset, dst_offset + count)` across multiple rollout ticks, then
-    // materializes ALL saved pairs into `dst_cohort` with fresh identical pair seeds.
-    void save_fork_snaps(int src_cohort, const i32* src_indices, int dst_offset, int count) {
+    // `[dst_offset, dst_offset + count)` across multiple rollout ticks, recording
+    // live-wall remaining counts + (src_cohort, game_idx, tick_meta, live_wall)
+    // metadata so Python ASI can compute exact cost c(x_i) in < 0.05 ms.
+    void clear_fork_snaps() noexcept {
+        fork_snaps_.clear();
+        fork_snap_deals_.clear();
+        fork_snap_live_walls_.clear();
+        fork_snap_meta_.clear();
+    }
+
+    int fork_snap_count() const noexcept {
+        return static_cast<int>(fork_snaps_.size());
+    }
+
+    void save_fork_snaps(
+        int src_cohort,
+        const i32* src_indices,
+        int dst_offset,
+        int count,
+        int tick_meta = -1
+    ) {
         check_cohort(src_cohort);
-        const std::size_t need = static_cast<std::size_t>(dst_offset + count);
+        if (dst_offset < 0 || count < 0) {
+            throw std::invalid_argument("save_fork_snaps: dst_offset and count must be non-negative");
+        }
+        if (count > 0 && src_indices == nullptr) {
+            throw std::invalid_argument("save_fork_snaps: null src_indices");
+        }
+        for (int i = 0; i < count; ++i) {
+            const int sg = src_indices[i];
+            if (sg < 0 || sg >= batch_) {
+                throw std::out_of_range("save_fork_snaps: src_indices out of [0, batch_per_cohort)");
+            }
+        }
+        const std::size_t need = static_cast<std::size_t>(dst_offset) + static_cast<std::size_t>(count);
         if (fork_snaps_.size() < need) {
             fork_snaps_.resize(need);
             fork_snap_deals_.resize(need);
+            fork_snap_live_walls_.resize(need, 0);
+            fork_snap_meta_.resize(need * 4U, 0);
         }
         const auto& sst = states_[src_cohort];
         const auto& sdl = deals_[src_cohort];
         for (int i = 0; i < count; ++i) {
             const int sg = src_indices[i];
-            fork_snaps_[static_cast<std::size_t>(dst_offset + i)] = sst[sg];
-            fork_snap_deals_[static_cast<std::size_t>(dst_offset + i)] = sdl[sg];
+            const std::size_t slot = static_cast<std::size_t>(dst_offset + i);
+            const State& s = sst[sg];
+            fork_snaps_[slot] = s;
+            fork_snap_deals_[slot] = sdl[sg];
+            const i32 lw = static_cast<i32>(clamp_int(
+                static_cast<int>(s.round.next_deck_ix) - static_cast<int>(s.round.last_deck_ix) + 1,
+                0,
+                70
+            ));
+            fork_snap_live_walls_[slot] = lw;
+            fork_snap_meta_[slot * 4U + 0U] = static_cast<i32>(src_cohort);
+            fork_snap_meta_[slot * 4U + 1U] = static_cast<i32>(sg);
+            fork_snap_meta_[slot * 4U + 2U] = static_cast<i32>(tick_meta);
+            fork_snap_meta_[slot * 4U + 3U] = lw;
         }
+    }
+
+    std::vector<i32> get_fork_snap_live_walls(int count = -1) const {
+        const std::size_t total = fork_snap_live_walls_.size();
+        const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
+        if (n > total) {
+            throw std::out_of_range("get_fork_snap_live_walls: count exceeds buffered snapshot count");
+        }
+        return std::vector<i32>(
+            fork_snap_live_walls_.begin(),
+            fork_snap_live_walls_.begin() + static_cast<std::ptrdiff_t>(n)
+        );
+    }
+
+    const std::vector<i32>& fork_snap_live_walls() const noexcept {
+        return fork_snap_live_walls_;
+    }
+
+    const std::vector<i32>& fork_snap_meta() const noexcept {
+        return fork_snap_meta_;
     }
 
     void materialize_crn_forks(
@@ -947,6 +1049,7 @@ public:
         auto& ddl = deals_[dst_cohort];
         auto& bf = bufs_[dst_cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::memset(bf.fork_frozen.ptr, 0, static_cast<std::size_t>(batch_));
         std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
@@ -998,6 +1101,127 @@ public:
             std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
             bf.is_terminated.ptr[g] = 1U;
             bf.dead_cleared.ptr[g] = 1U;
+            dst[g].terminated = true;
+        }
+        if (!skip_compact) {
+            compact_descriptors(dst_cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
+    }
+
+    // Wave-9 Bet #1 Triangle (K=3) & Bet #2 Indexed ASI Fork Materialization:
+    // For i in [0, num_roots), clones `fork_snaps_[snap_indices[i]]` into `k_branches`
+    // consecutive lanes `[i * k_branches .. i * k_branches + k_branches - 1]` of `dst_cohort`
+    // with identical CRN continuation seed derived from `pair_seed_base + i` (`crn_round_wall_key`
+    // locked across all `k_branches` of root `i`), zeroes `fork_frozen` on `dst_cohort`, and
+    // encodes initial obs (encoding branch 0 once per root and cloning encoded slabs to branches 1..k-1).
+    void materialize_crn_forks_indexed(
+        int dst_cohort,
+        const i32* snap_indices,
+        int num_roots,
+        int k_branches,
+        u64 pair_seed_base,
+        bool encode_priv = true,
+        bool skip_compact = false
+    ) {
+        check_cohort(dst_cohort);
+        if (num_roots < 0 || k_branches < 1 ||
+            static_cast<std::int64_t>(num_roots) * static_cast<std::int64_t>(k_branches) >
+                static_cast<std::int64_t>(batch_)) {
+            throw std::invalid_argument(
+                "materialize_crn_forks_indexed: invalid num_roots/k_branches or N*k_branches > batch_per_cohort"
+            );
+        }
+        if (num_roots > 0 && snap_indices == nullptr) {
+            throw std::invalid_argument("materialize_crn_forks_indexed: null snap_indices");
+        }
+        const int snap_count = static_cast<int>(fork_snaps_.size());
+        for (int i = 0; i < num_roots; ++i) {
+            const int sidx = snap_indices[i];
+            if (sidx < 0 || sidx >= snap_count) {
+                throw std::out_of_range("materialize_crn_forks_indexed: snap_indices out of [0, snap_count)");
+            }
+        }
+
+        auto& dst = states_[dst_cohort];
+        auto& dsd = seeds_[dst_cohort];
+        auto& ddl = deals_[dst_cohort];
+        auto& bf = bufs_[dst_cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::memset(bf.fork_frozen.ptr, 0, static_cast<std::size_t>(batch_));
+        std::atomic<int> total_tc{0};
+
+        pool_.parallel_for_dynamic(num_roots, 4, [&](int lo, int hi) {
+            int chunk_tc = 0;
+            for (int i = lo; i < hi; ++i) {
+                const int sidx = snap_indices[i];
+                const u64 pseed = splitmix64(pair_seed_base + static_cast<u64>(i));
+                const State& snap_st = fork_snaps_[static_cast<std::size_t>(sidx)];
+                const u32 snap_dl = fork_snap_deals_[static_cast<std::size_t>(sidx)];
+                const int lane0 = i * k_branches;
+                for (int b = 0; b < k_branches; ++b) {
+                    const int lane = lane0 + b;
+                    dst[lane] = snap_st;
+                    dsd[lane] = pseed;
+                    ddl[lane] = snap_dl;
+                    bf.prev_actor_seat.ptr[lane] = static_cast<i32>(snap_st.current_player);
+                    bf.is_terminated.ptr[lane] = snap_st.terminated ? 1U : 0U;
+                    bf.dead_cleared.ptr[lane] = snap_st.terminated ? 1U : 0U;
+                    bf.fork_frozen.ptr[lane] = 0U;
+                    bf.term_done.ptr[lane] = 0U;
+                    bf.kyoku_done.ptr[lane] = 0U;
+                    bf.step_call_opp.ptr[lane] = 0U;
+                    bf.step_call_chosen.ptr[lane] = 0U;
+                    bf.step_riichi_opp.ptr[lane] = 0U;
+                    bf.step_riichi_ch.ptr[lane] = 0U;
+                    bf.step_win_legal.ptr[lane] = 0U;
+                    bf.step_win_chosen.ptr[lane] = 0U;
+                    bf.step_ron.ptr[lane] = 0U;
+                    bf.step_tsumo.ptr[lane] = 0U;
+                    for (int p = 0; p < 4; ++p) {
+                        bf.term_rank4.ptr[lane * 4 + p] = 0;
+                        bf.rewards4.ptr[lane * 4 + p] = 0.0F;
+                        bf.ds4_pts.ptr[lane * 4 + p] = 0.0F;
+                    }
+                    if (b == 0) {
+                        encode_game_into_scratch(dst_cohort, lane0, encode_priv);
+                    } else {
+                        copy_encoded_lane(bf, lane0, lane, encode_priv);
+                    }
+                    chunk_tc += bf.legal_counts.ptr[lane];
+                }
+            }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
+        });
+
+        const int active_lanes = num_roots * k_branches;
+        for (int g = active_lanes; g < batch_; ++g) {
+            bf.legal_counts.ptr[g] = 0;
+            bf.call_opp_u8.ptr[g] = 0U;
+            bf.riichi_opp_u8.ptr[g] = 0U;
+            bf.win_opp_u8.ptr[g] = 0U;
+            bf.term_done.ptr[g] = 0U;
+            bf.kyoku_done.ptr[g] = 0U;
+            bf.step_call_opp.ptr[g] = 0U;
+            bf.step_call_chosen.ptr[g] = 0U;
+            bf.step_riichi_opp.ptr[g] = 0U;
+            bf.step_riichi_ch.ptr[g] = 0U;
+            bf.step_win_legal.ptr[g] = 0U;
+            bf.step_win_chosen.ptr[g] = 0U;
+            bf.step_ron.ptr[g] = 0U;
+            bf.step_tsumo.ptr[g] = 0U;
+            for (int p = 0; p < 4; ++p) {
+                bf.term_rank4.ptr[g * 4 + p] = 0;
+                bf.rewards4.ptr[g * 4 + p] = 0.0F;
+                bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+            }
+            std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
+            std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
+            bf.is_terminated.ptr[g] = 1U;
+            bf.dead_cleared.ptr[g] = 1U;
+            bf.fork_frozen.ptr[g] = 0U;
             dst[g].terminated = true;
         }
         if (!skip_compact) {
@@ -1341,6 +1565,7 @@ public:
     int batch_per_cohort() const noexcept { return batch_; }
     int num_cohorts() const noexcept { return num_cohorts_; }
     int num_threads() const noexcept { return pool_.num_threads(); }
+    bool privq_factorization_a() const noexcept { return meta_.privq_factorization_a; }
 
 private:
     void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) noexcept {
@@ -1492,7 +1717,8 @@ private:
                 bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U,
                 bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U,
                 bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U,
-                &rules_
+                &rules_,
+                meta_.privq_factorization_a
             );
         }
 
@@ -1549,6 +1775,47 @@ private:
         bf.call_opp_u8.ptr[g] = has_call;
         bf.riichi_opp_u8.ptr[g] = has_riichi;
         bf.win_opp_u8.ptr[g] = has_win;
+    }
+
+    static void copy_encoded_lane(CohortBuffers& bf, int src_g, int dst_g, bool encode_priv) noexcept {
+        const std::size_t su = static_cast<std::size_t>(src_g);
+        const std::size_t du = static_cast<std::size_t>(dst_g);
+
+        bf.actor_seat.ptr[du] = bf.actor_seat.ptr[su];
+        std::memcpy(bf.scores4.ptr + du * 4U, bf.scores4.ptr + su * 4U, 4U * sizeof(i32));
+        std::memcpy(bf.tok_pub.ptr + du * 39U * 96U, bf.tok_pub.ptr + su * 39U * 96U, 39U * 96U * sizeof(u16));
+        std::memcpy(
+            bf.tok_pub_pad128.ptr + du * 39U * 128U,
+            bf.tok_pub_pad128.ptr + su * 39U * 128U,
+            39U * 128U * sizeof(u16)
+        );
+        if (encode_priv) {
+            std::memcpy(
+                bf.priv_extra.ptr + du * 39U * 8U,
+                bf.priv_extra.ptr + su * 39U * 8U,
+                39U * 8U * sizeof(u16)
+            );
+            std::memcpy(bf.b1_cd1_u8.ptr + du * 4U * 37U, bf.b1_cd1_u8.ptr + su * 4U * 37U, 4U * 37U);
+            std::memcpy(bf.b2_wait_u64.ptr + du * 3U, bf.b2_wait_u64.ptr + su * 3U, 3U * sizeof(u64));
+            std::memcpy(bf.b2_danger_u64.ptr + du * 3U, bf.b2_danger_u64.ptr + su * 3U, 3U * sizeof(u64));
+        }
+        std::memcpy(bf.events_u32.ptr + du * 72U, bf.events_u32.ptr + su * 72U, 72U * sizeof(u32));
+        bf.event_lens.ptr[du] = bf.event_lens.ptr[su];
+
+        const int lc = bf.legal_counts.ptr[su];
+        bf.legal_counts.ptr[du] = lc;
+        if (lc > 0) {
+            std::memcpy(
+                bf.scratch_desc.data() + du * 125U * 16U,
+                bf.scratch_desc.data() + su * 125U * 16U,
+                static_cast<std::size_t>(lc) * 16U
+            );
+        }
+        std::memcpy(bf.desc_bk.ptr + du * 32U * 16U, bf.desc_bk.ptr + su * 32U * 16U, 32U * 16U);
+        std::memcpy(bf.cand_action_id_bk.ptr + du * 32U, bf.cand_action_id_bk.ptr + su * 32U, 32U * sizeof(i32));
+        bf.call_opp_u8.ptr[du] = bf.call_opp_u8.ptr[su];
+        bf.riichi_opp_u8.ptr[du] = bf.riichi_opp_u8.ptr[su];
+        bf.win_opp_u8.ptr[du] = bf.win_opp_u8.ptr[su];
     }
 
     void compact_descriptors(int cohort) noexcept {
@@ -1608,6 +1875,8 @@ private:
     std::vector<CohortBuffers> bufs_;
     std::vector<State> fork_snaps_;
     std::vector<u32> fork_snap_deals_;
+    std::vector<i32> fork_snap_live_walls_;
+    std::vector<i32> fork_snap_meta_;  // [N * 4]: (src_cohort, game_idx, tick_meta, live_wall)
     int raw_k_default_k_ = 4;
     std::vector<std::unique_ptr<RawKFlatBuffer>> raw_k_bufs_;
 };

@@ -115,6 +115,7 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["step_ron"] = view_nd(bf.step_ron.ptr, {B}, self_obj);
     d["step_tsumo"] = view_nd(bf.step_tsumo.ptr, {B}, self_obj);
     d["is_terminated"] = view_nd(bf.is_terminated.ptr, {B}, self_obj);
+    d["fork_frozen"] = view_nd(bf.fork_frozen.ptr, {B}, self_obj);
     d["call_opp_u8"] = view_nd(bf.call_opp_u8.ptr, {B}, self_obj);
     d["riichi_opp_u8"] = view_nd(bf.riichi_opp_u8.ptr, {B}, self_obj);
     d["win_opp_u8"] = view_nd(bf.win_opp_u8.ptr, {B}, self_obj);
@@ -179,14 +180,15 @@ NB_MODULE(_mahcu_tpu_ext, m) {
 
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
         .def(
-            nb::init<const std::string&, int, int, int, std::uint64_t, int, int>(),
+            nb::init<const std::string&, int, int, int, std::uint64_t, int, int, bool>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
             nb::arg("num_threads") = 0,
             nb::arg("seed") = 1ULL,
             nb::arg("rank") = 0,
-            nb::arg("tc_mult") = 16
+            nb::arg("tc_mult") = 16,
+            nb::arg("privq_factorization_a") = false
         )
         .def(
             "reset_cohort",
@@ -222,19 +224,23 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> actions,
                bool encode_priv,
                bool auto_reset,
-               bool skip_compact) {
+               bool skip_compact,
+               bool stop_at_kyoku) {
                 if (static_cast<int>(actions.shape(0)) != self.batch_per_cohort()) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
                 }
                 const auto* ptr = actions.data();
                 nb::gil_scoped_release release;
-                return self.step_and_encode(cohort, ptr, encode_priv, auto_reset, skip_compact);
+                return self.step_and_encode(
+                    cohort, ptr, encode_priv, auto_reset, skip_compact, stop_at_kyoku
+                );
             },
             nb::arg("cohort"),
             nb::arg("actions"),
             nb::arg("encode_priv") = true,
             nb::arg("auto_reset") = true,
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("stop_at_kyoku") = false
         )
         .def(
             "encode_priv_only",
@@ -264,19 +270,64 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("skip_compact") = false
         )
         .def(
+            "clear_fork_snaps",
+            [](MahCuTpuPool& self) { self.clear_fork_snaps(); }
+        )
+        .def(
             "save_fork_snaps",
             [](MahCuTpuPool& self,
                int src_cohort,
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> src_indices,
-               int dst_offset) {
+               int dst_offset,
+               int tick_meta) {
                 const int cnt = static_cast<int>(src_indices.shape(0));
                 const auto* ptr = src_indices.data();
                 nb::gil_scoped_release release;
-                self.save_fork_snaps(src_cohort, ptr, dst_offset, cnt);
+                self.save_fork_snaps(src_cohort, ptr, dst_offset, cnt, tick_meta);
             },
             nb::arg("src_cohort"),
             nb::arg("src_indices"),
-            nb::arg("dst_offset")
+            nb::arg("dst_offset"),
+            nb::arg("tick_meta") = -1
+        )
+        .def(
+            "get_fork_snap_live_walls",
+            [](const MahCuTpuPool& self, int count) {
+                const auto& src = self.fork_snap_live_walls();
+                const std::size_t total = src.size();
+                const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
+                if (n > total) {
+                    throw std::out_of_range("get_fork_snap_live_walls: count exceeds buffered snapshot count");
+                }
+                auto* data = new std::int32_t[std::max<std::size_t>(1U, n)];
+                if (n > 0U) {
+                    std::memcpy(data, src.data(), n * sizeof(std::int32_t));
+                }
+                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                const std::size_t shape[1] = {n};
+                return nb::ndarray<nb::numpy, std::int32_t>(data, 1U, shape, owner);
+            },
+            nb::arg("count") = -1
+        )
+        .def(
+            "get_fork_snap_meta",
+            [](const MahCuTpuPool& self, int count) {
+                const auto& src = self.fork_snap_meta();
+                const std::size_t total = src.size() / 4U;
+                const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
+                if (n > total) {
+                    throw std::out_of_range("get_fork_snap_meta: count exceeds buffered snapshot count");
+                }
+                const std::size_t elems = n * 4U;
+                auto* data = new std::int32_t[std::max<std::size_t>(1U, elems)];
+                if (elems > 0U) {
+                    std::memcpy(data, src.data(), elems * sizeof(std::int32_t));
+                }
+                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                const std::size_t shape[2] = {n, 4U};
+                return nb::ndarray<nb::numpy, std::int32_t>(data, 2U, shape, owner);
+            },
+            nb::arg("count") = -1
         )
         .def(
             "materialize_crn_forks",
@@ -297,6 +348,29 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("pair_seed_base"),
             nb::arg("encode_priv") = true,
             nb::arg("src_pair_offset") = 0,
+            nb::arg("skip_compact") = false
+        )
+        .def(
+            "materialize_crn_forks_indexed",
+            [](MahCuTpuPool& self,
+               int dst_cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> snap_indices,
+               int k_branches,
+               std::uint64_t pair_seed_base,
+               bool encode_priv,
+               bool skip_compact) {
+                const int num_roots = static_cast<int>(snap_indices.shape(0));
+                const auto* ptr = snap_indices.data();
+                nb::gil_scoped_release release;
+                self.materialize_crn_forks_indexed(
+                    dst_cohort, ptr, num_roots, k_branches, pair_seed_base, encode_priv, skip_compact
+                );
+            },
+            nb::arg("dst_cohort"),
+            nb::arg("snap_indices"),
+            nb::arg("k_branches"),
+            nb::arg("pair_seed_base"),
+            nb::arg("encode_priv") = true,
             nb::arg("skip_compact") = false
         )
         .def(
@@ -445,5 +519,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def_prop_ro("batch_per_cohort", &MahCuTpuPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)
-        .def_prop_ro("num_threads", &MahCuTpuPool::num_threads);
+        .def_prop_ro("num_threads", &MahCuTpuPool::num_threads)
+        .def_prop_ro("privq_factorization_a", &MahCuTpuPool::privq_factorization_a)
+        .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count);
 }

@@ -111,7 +111,39 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cpu-threads", type=int, default=22)
     p.add_argument("--seed", type=int, default=91000)
     p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
-    return p.parse_args()
+    # Wave-9 Algorithmic Breakthrough Pack (all opt-in; defaults preserve 100% Wave-8.5C behavior)
+    p.add_argument("--wave9-vr-pack", action="store_true", help="Enable Rank #1-#5 Wave-9 VR/Fork bundle")
+    p.add_argument("--privq-factorization-a", action="store_true", help="Enable PrivQ Factorization-A opp-hand encoding")
+    p.add_argument("--live-vpi", action="store_true", help="VR-1A: live pi_theta expectation baseline for DR CV")
+    p.add_argument("--kuba-baseline", action="store_true", help="VR-1B: Kuba optimal minimum-variance baseline")
+    p.add_argument("--adaptive-dr-cstar", action="store_true", help="VR-1D: lagged-EMA per-category optimal c*_kappa")
+    p.add_argument("--fix-qmse-jacobian", action="store_true", help="VR-1D: straight-through non-vanishing rank4 Jacobian")
+    p.add_argument("--unify-trunc-head", action="store_true", help="VR-1C: unify horizon truncation bootstrap with Q_priv")
+    p.add_argument("--fork-delta-p", action="store_true", help="Bet #1: 4D zero-sum delta-p CRN fork supervision")
+    p.add_argument("--fork-delta-p-weight", type=float, default=1.0)
+    p.add_argument("--fork-delta-u-weight", type=float, default=0.5)
+    p.add_argument("--fork-triangle-k3", action="store_true", help="Bet #1: 3-action triangle (K=3) CRN forks")
+    p.add_argument("--fork-stop-at-kyoku", action="store_true", help="Bet #1: freeze fork lanes at kyoku boundary")
+    p.add_argument("--fork-asi-ppi", action="store_true", help="Bet #2: two-stage cost-aware ASI/PPI Madow PPS forks")
+    p.add_argument("--fork-asi-cand-cap", type=int, default=1024)
+    p.add_argument("--fork-asi-unif-frac", type=float, default=0.25)
+    p.add_argument("--schedule-mode", default="cosine", choices=("cosine", "powerlaw"))
+    p.add_argument("--lr-power", type=float, default=0.5)
+    p.add_argument("--kl-unif-power", type=float, default=0.3)
+    p.add_argument("--adv-spread-filter-q", type=float, default=0.0)
+    p.add_argument("--adv-spread-filter-floor", type=float, default=0.0)
+    p.add_argument("--adv-spread-min", type=float, default=0.0)
+    args = p.parse_args()
+    if args.wave9_vr_pack:
+        args.live_vpi = True
+        args.kuba_baseline = True
+        args.adaptive_dr_cstar = True
+        args.fix_qmse_jacobian = True
+        args.unify_trunc_head = True
+        args.fork_delta_p = True
+        args.fork_triangle_k3 = True
+        args.fork_asi_ppi = True
+    return args
 
 
 def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = None) -> list[dict]:
@@ -257,6 +289,26 @@ def main() -> None:
         tv_min_fill=args.tv_min_fill,
         tv_critic_weight=args.tv_critic_weight,
         tv_critic_passes=args.tv_critic_passes,
+        privq_factorization_a=args.privq_factorization_a,
+        live_vpi=args.live_vpi,
+        kuba_baseline=args.kuba_baseline,
+        adaptive_dr_cstar=args.adaptive_dr_cstar,
+        fix_qmse_jacobian=args.fix_qmse_jacobian,
+        unify_trunc_head=args.unify_trunc_head,
+        fork_delta_p=args.fork_delta_p,
+        fork_delta_p_weight=args.fork_delta_p_weight,
+        fork_delta_u_weight=args.fork_delta_u_weight,
+        fork_triangle_k3=args.fork_triangle_k3,
+        fork_stop_at_kyoku=args.fork_stop_at_kyoku,
+        fork_asi_ppi=args.fork_asi_ppi,
+        fork_asi_cand_cap=args.fork_asi_cand_cap,
+        fork_asi_unif_frac=args.fork_asi_unif_frac,
+        schedule_mode=args.schedule_mode,
+        lr_power=args.lr_power,
+        kl_unif_power=args.kl_unif_power,
+        adv_spread_filter_q=args.adv_spread_filter_q,
+        adv_spread_filter_floor=args.adv_spread_filter_floor,
+        adv_spread_min=args.adv_spread_min,
     )
 
     dev = jax.devices()[0]
@@ -270,8 +322,8 @@ def main() -> None:
     league_pool = [s1_ref] if args.frozen_league_frac > 0.0 else []
     best_s1_pl120 = -1.0e9
 
-    # Allocate 2 dedicated aux cohorts when mid-eval is enabled for 2-cohort CPU-TPU eval ping-pong!
-    aux_cohorts = 2 if args.eval_every > 0 else (1 if args.fork_max_count > 0 else 0)
+    # Allocate 2 dedicated aux cohorts for 2-cohort CPU-TPU eval / CRN fork ping-pong!
+    aux_cohorts = 2 if (args.eval_every > 0 or args.fork_max_count > 0) else 0
     pool = mext.MahCuTpuPool(
         args.tables_dir,
         args.batch_per_cohort,
@@ -280,6 +332,7 @@ def main() -> None:
         args.seed,
         0,
         16,
+        privq_factorization_a=args.privq_factorization_a,
     )
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)

@@ -15,6 +15,7 @@ Supports pluggable Pallas Mosaic TPU kernel backends (`xla`, `tier15`, `tier2`).
 
 from __future__ import annotations
 
+from functools import partial
 import math
 from typing import Any, NamedTuple
 
@@ -59,6 +60,73 @@ def _bf16(x: jax.Array) -> jax.Array:
 
 def _f32(x: jax.Array) -> jax.Array:
     return x.astype(jnp.float32)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _softmax_rank4_st_impl(q_rk4: jax.Array, eta: float) -> jax.Array:
+    return jax.nn.softmax(_f32(q_rk4), axis=-1)
+
+
+def _softmax_rank4_st_fwd(q_rk4: jax.Array, eta: float):
+    p = jax.nn.softmax(_f32(q_rk4), axis=-1)
+    return p, (p, jnp.empty((0,), dtype=q_rk4.dtype))
+
+
+def _softmax_rank4_st_bwd(eta: float, res, g_p: jax.Array):
+    p, q_dt = res
+    g_f = _f32(g_p)
+    dot = jnp.sum(g_f * p, axis=-1, keepdims=True)
+    g_ex = p * (g_f - dot)
+    g_unif = 0.25 * (g_f - jnp.mean(g_f, axis=-1, keepdims=True))
+    dq = (1.0 - eta) * g_ex + eta * g_unif
+    return (dq.astype(q_dt.dtype),)
+
+
+_softmax_rank4_st_impl.defvjp(_softmax_rank4_st_fwd, _softmax_rank4_st_bwd)
+
+
+def softmax_rank4_st(q_rk4: jax.Array, eta: float = 0.25) -> jax.Array:
+    """VR-1D non-vanishing straight-through 4-rank softmax (zero-sum, uniform scale-matched).
+
+    Forward is exact `softmax(q_rk4, axis=-1)` in FP32. Backward mixes `(1 - eta)` of the exact
+    softmax VJP with `eta` of the uniform linear VJP `0.25 * (g_p - mean(g_p))`, guaranteeing
+    strictly zero-sum logit gradients, positive inner product with the true Jacobian everywhere,
+    and a non-vanishing gradient floor when `p` sharpens on endgame/fork states.
+    """
+    return _softmax_rank4_st_impl(q_rk4, float(eta))
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _reprice_q_rank4_st_impl(q_rk4: jax.Array, u4: jax.Array, eta: float) -> jax.Array:
+    p = jax.nn.softmax(_f32(q_rk4), axis=-1)
+    return jnp.sum(p * _f32(u4), axis=-1)
+
+
+def _reprice_q_rank4_st_fwd(q_rk4: jax.Array, u4: jax.Array, eta: float):
+    p = jax.nn.softmax(_f32(q_rk4), axis=-1)
+    u4_f = _f32(u4)
+    q_u = jnp.sum(p * u4_f, axis=-1)
+    return q_u, (p, u4_f, q_u, jnp.empty((0,), dtype=q_rk4.dtype), jnp.empty((0,), dtype=u4.dtype))
+
+
+def _reprice_q_rank4_st_bwd(eta: float, res, dq_u: jax.Array):
+    p, u4_f, q_u, q_dt, u_dt = res
+    g_ex = p * (u4_f - q_u[..., None])
+    g_unif = 0.25 * (u4_f - jnp.mean(u4_f, axis=-1, keepdims=True))
+    dq_rk4 = _f32(dq_u)[..., None] * ((1.0 - eta) * g_ex + eta * g_unif)
+    return dq_rk4.astype(q_dt.dtype), jnp.zeros(u4_f.shape, dtype=u_dt.dtype)
+
+
+_reprice_q_rank4_st_impl.defvjp(_reprice_q_rank4_st_fwd, _reprice_q_rank4_st_bwd)
+
+
+def reprice_q_rank4_st(q_rk4: jax.Array, u4: jax.Array, eta: float = 0.25) -> jax.Array:
+    """VR-1D non-vanishing straight-through repricing `q_rk4 -> sum(softmax(q_rk4) * u4)`.
+
+    Matches `v72_model_bwd.cu:439-456` bit-for-bit: exact forward expectation with a convex
+    `(1 - eta, eta)` mixture of exact softmax and uniform straight-through Jacobians in backward.
+    """
+    return _reprice_q_rank4_st_impl(q_rk4, u4, float(eta))
 
 
 @jax.custom_vjp
@@ -886,6 +954,7 @@ def _edit_scorer_mlp_tail(
     *,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-act residual SiLU -> output head."""
     sc_hact = _bf16(jax.nn.silu(a_c))  # [..., W] bf16
@@ -898,12 +967,15 @@ def _edit_scorer_mlp_tail(
     # Output Branch B: Distributional PrivQCritic + optional Regret head
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
         q_rk4 = _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4"]) + _f32(params["scorer.b_q_rank4"])
-        q_probs = jax.nn.softmax(q_rk4, axis=-1)
         if u4 is None:
             u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32)
         else:
             u4_vec = _f32(u4)
-        action_logits = jnp.sum(q_probs * u4_vec, axis=-1)
+        if fix_qmse_jacobian:
+            action_logits = reprice_q_rank4_st(q_rk4, u4_vec, eta=0.25)
+        else:
+            q_probs = jax.nn.softmax(q_rk4, axis=-1)
+            action_logits = jnp.sum(q_probs * u4_vec, axis=-1)
         regret_logits = None
         if emit_regret_head:
             w_out = _bf16(params["scorer.w_out"])[None, :]  # [1, W]
@@ -929,6 +1001,7 @@ def edit_scorer_chosen_forward(
     *,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Zero-scatter exact chosen-action EditScorer for PrivQCritic training (~25x less work).
 
@@ -969,7 +1042,9 @@ def edit_scorer_chosen_forward(
     p_shared = lax.dot_general(_bf16(w_shared), shared_tbl, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
 
     a_c = p_glob + p_pri + p_ed + p_src + p_shared  # [B, W] f32
-    return _edit_scorer_mlp_tail(params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head)
+    return _edit_scorer_mlp_tail(
+        params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head, fix_qmse_jacobian=fix_qmse_jacobian
+    )
 
 
 def edit_scorer_forward(
@@ -985,6 +1060,7 @@ def edit_scorer_forward(
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
     custom_gather_fn: Any = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Exact Hydra3 v7.2 EditScorer (desc_i8/desc_bk decode + pre-act residual inside SiLU).
@@ -1055,7 +1131,7 @@ def edit_scorer_forward(
         a_bk = s_state + s_shared
 
         logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
-            params, cfg, a_bk, u4=u4, emit_regret_head=emit_regret_head
+            params, cfg, a_bk, u4=u4, emit_regret_head=emit_regret_head, fix_qmse_jacobian=fix_qmse_jacobian
         )
         vf_f32 = valid_bk.astype(jnp.float32)
         if return_dense_bk or desc_i8 is None or cand_offsets is None:
@@ -1089,9 +1165,12 @@ def edit_scorer_forward(
         sc_mid_act = _bf16(jax.nn.silu(v_c))
         if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
             q_rk4 = _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4"]) + _f32(params["scorer.b_q_rank4"])[None, :]
-            q_probs = jax.nn.softmax(q_rk4, axis=-1)
             u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32) if u4 is None else _f32(u4)
-            action_logits = jnp.sum(q_probs * u4_vec[None, :], axis=-1)
+            if fix_qmse_jacobian:
+                action_logits = reprice_q_rank4_st(q_rk4, u4_vec, eta=0.25)
+            else:
+                q_probs = jax.nn.softmax(q_rk4, axis=-1)
+                action_logits = jnp.sum(q_probs * u4_vec[None, :], axis=-1)
             regret_logits = None
             if emit_regret_head:
                 w_out = _bf16(params["scorer.w_out"])[None, :]
@@ -1141,7 +1220,9 @@ def edit_scorer_forward(
         state_sum
         + lax.dot_general(_bf16(w_shared), shared_tbl, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
     )
-    return _edit_scorer_mlp_tail(params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head)
+    return _edit_scorer_mlp_tail(
+        params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head, fix_qmse_jacobian=fix_qmse_jacobian
+    )
 
 
 def _value_head_mlp_tail(
@@ -1531,6 +1612,7 @@ def forward_model(
     skip_value_head: bool = False,
     skip_belief_heads: bool = False,
     emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
     gru_fp32_matmul: bool = False,
     kernel_ops: dict[str, Any] | None = None,
 ) -> ModelOutputs:
@@ -1643,6 +1725,7 @@ def forward_model(
         if chosen_desc_i8 is not None:
             chosen_fn = ops.get("edit_scorer_chosen")
             if chosen_fn is not None and _fn_accepts_kwarg(chosen_fn, "enc_sb"):
+                kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian") else {}
                 action_logits, q_rank4_logits, regret_logits = chosen_fn(
                     params,
                     cfg,
@@ -1652,8 +1735,10 @@ def forward_model(
                     emit_regret_head=emit_regret_head,
                     enc_sb=enc_sb,
                     orig_B=orig_B,
+                    **kw_f,
                 )
             elif chosen_fn is not None:
+                kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian") else {}
                 action_logits, q_rank4_logits, regret_logits = chosen_fn(
                     params,
                     cfg,
@@ -1661,6 +1746,7 @@ def forward_model(
                     chosen_desc_i8,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    **kw_f,
                 )
             else:
                 action_logits, q_rank4_logits, regret_logits = edit_scorer_chosen_forward(
@@ -1670,10 +1756,12 @@ def forward_model(
                     chosen_desc_i8,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    fix_qmse_jacobian=fix_qmse_jacobian,
                 )
         elif desc_bk is not None or (desc_i8 is not None and cand_game_id is not None):
             all_k_fn = ops.get("edit_scorer_all_k")
             if all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "enc_sb"):
+                kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian") else {}
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
                     cfg,
@@ -1688,8 +1776,10 @@ def forward_model(
                     emit_regret_head=emit_regret_head,
                     enc_sb=enc_sb,
                     orig_B=orig_B,
+                    **kw_f,
                 )
             elif all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "desc_bk"):
+                kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian") else {}
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
                     cfg,
@@ -1702,6 +1792,7 @@ def forward_model(
                     return_dense_bk=return_dense_bk,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    **kw_f,
                 )
             else:
                 action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
@@ -1716,6 +1807,7 @@ def forward_model(
                     return_dense_bk=return_dense_bk,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    fix_qmse_jacobian=fix_qmse_jacobian,
                     custom_gather_fn=ops.get("edit_scorer_gather"),
                 )
 
@@ -1770,6 +1862,7 @@ def forward_model(
     if chosen_desc_i8 is not None:
         chosen_fn = ops.get("edit_scorer_chosen")
         if chosen_fn is not None:
+            kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian") else {}
             action_logits, q_rank4_logits, regret_logits = chosen_fn(
                 params,
                 cfg,
@@ -1777,6 +1870,7 @@ def forward_model(
                 chosen_desc_i8,
                 u4=u4,
                 emit_regret_head=emit_regret_head,
+                **kw_f,
             )
         else:
             action_logits, q_rank4_logits, regret_logits = edit_scorer_chosen_forward(
@@ -1786,6 +1880,7 @@ def forward_model(
                 chosen_desc_i8,
                 u4=u4,
                 emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
             )
     elif desc_bk is not None or (desc_i8 is not None and cand_game_id is not None):
         all_k_fn = ops.get("edit_scorer_all_k")
@@ -1793,6 +1888,7 @@ def forward_model(
             fn_target = getattr(all_k_fn, "func", all_k_fn)
             code_obj = getattr(fn_target, "__code__", None)
             accepts_desc_bk = (code_obj is not None) and ("desc_bk" in code_obj.co_varnames)
+            kw_f = {"fix_qmse_jacobian": fix_qmse_jacobian} if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian") else {}
             if accepts_desc_bk:
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
@@ -1806,6 +1902,7 @@ def forward_model(
                     return_dense_bk=return_dense_bk,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    **kw_f,
                 )
             elif desc_i8 is not None and cand_game_id is not None:
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
@@ -1819,6 +1916,7 @@ def forward_model(
                     return_dense_bk=return_dense_bk,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    **kw_f,
                 )
             else:
                 action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
@@ -1833,6 +1931,7 @@ def forward_model(
                     return_dense_bk=return_dense_bk,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
+                    fix_qmse_jacobian=fix_qmse_jacobian,
                     custom_gather_fn=ops.get("edit_scorer_gather"),
                 )
         else:
@@ -1848,6 +1947,7 @@ def forward_model(
                 return_dense_bk=return_dense_bk,
                 u4=u4,
                 emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
                 custom_gather_fn=ops.get("edit_scorer_gather"),
             )
 

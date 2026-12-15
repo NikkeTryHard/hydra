@@ -406,14 +406,54 @@ def update_ema(ema_params: ParamsDict, master_params: ParamsDict, beta: float) -
 # Exact Commit-E Schedules (v72_rl_trainer.cu:933-965, 1450-1486)
 # ---------------------------------------------------------------------------
 
-def scheduled_lr(base_lr: float, min_ratio: float, step: int, warmup: int, total: int) -> float:
+def scheduled_lr(
+    base_lr: float,
+    min_ratio: float,
+    step: int,
+    warmup: int,
+    total: int,
+    *,
+    schedule_mode: str = "cosine",
+    power: float = 0.5,
+) -> float:
     if warmup > 0 and step <= warmup:
         return base_lr * (float(step) / float(warmup))
     mr = max(0.0, min(1.0, float(min_ratio)))
     if mr >= 0.9999:
         return base_lr
+    if schedule_mode == "powerlaw":
+        g0 = max(1, int(warmup))
+        ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
+        return max(base_lr * mr, base_lr * ratio)
+    if schedule_mode != "cosine":
+        raise ValueError(f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'")
     tau = min(1.0, float(max(0, step - warmup)) / float(max(1, total - warmup)))
     return base_lr * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * tau)))
+
+
+def scheduled_kl_unif(
+    kl_start: float,
+    kl_end: float,
+    step: int,
+    warmup: int,
+    total: int,
+    *,
+    schedule_mode: str = "cosine",
+    power: float = 0.3,
+) -> float:
+    if kl_end < 0.0:
+        return max(0.0, kl_start)
+    if schedule_mode == "powerlaw":
+        g0 = max(1, int(warmup))
+        ks = max(0.0, float(kl_start))
+        ke = max(0.0, float(kl_end))
+        ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
+        return max(ke, ks * ratio)
+    if schedule_mode != "cosine":
+        raise ValueError(f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'")
+    tau_e = min(1.0, float(max(0, step - 1)) / float(max(1, total - 1)))
+    cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
+    return kl_end + (kl_start - kl_end) * cos_e
 
 
 def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool | int]:
@@ -422,17 +462,34 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     critic_only = gen <= g_cw
     rl_gen = max(1, gen - g_cw)
     g_rl = max(1, rl_cfg.gens - g_cw)
+    sched_mode = rl_cfg.schedule_mode
 
-    actor_lr = scheduled_lr(rl_cfg.actor_lr, rl_cfg.lr_min_ratio, rl_gen, rl_cfg.lr_warmup_gens, g_rl)
+    actor_lr = scheduled_lr(
+        rl_cfg.actor_lr,
+        rl_cfg.lr_min_ratio,
+        rl_gen,
+        rl_cfg.lr_warmup_gens,
+        g_rl,
+        schedule_mode=sched_mode,
+        power=rl_cfg.lr_power,
+    )
 
     # Commit-E independent critic warmup clock (v72_rl_trainer.cu:1450-1452, 1472-1474)
     w_crit = min(g_cw, max(1, rl_cfg.lr_warmup_gens)) if g_cw > 0 else rl_cfg.lr_warmup_gens
     if critic_only and rl_cfg.critic_warmup_lr > 0.0:
         critic_lr = rl_cfg.critic_warmup_lr
     else:
-        critic_lr = scheduled_lr(rl_cfg.critic_lr, rl_cfg.lr_min_ratio, gen, w_crit, rl_cfg.gens)
+        critic_lr = scheduled_lr(
+            rl_cfg.critic_lr,
+            rl_cfg.lr_min_ratio,
+            gen,
+            w_crit,
+            rl_cfg.gens,
+            schedule_mode=sched_mode,
+            power=rl_cfg.lr_power,
+        )
 
-    # Entropy scale & kl_unif cosine anneal
+    # Entropy scale (cosine) & kl_unif (cosine or Ataraxos §2.4 power-law)
     tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
     cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
     if rl_cfg.ent_scale_end < 0.0:
@@ -440,10 +497,15 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     else:
         ent_scale = rl_cfg.ent_scale_end + (rl_cfg.ent_scale_start - rl_cfg.ent_scale_end) * cos_e
 
-    if rl_cfg.kl_unif_end < 0.0:
-        kl_unif = max(0.0, rl_cfg.kl_unif_beta)
-    else:
-        kl_unif = rl_cfg.kl_unif_end + (rl_cfg.kl_unif_beta - rl_cfg.kl_unif_end) * cos_e
+    kl_unif = scheduled_kl_unif(
+        rl_cfg.kl_unif_beta,
+        rl_cfg.kl_unif_end,
+        rl_gen,
+        rl_cfg.lr_warmup_gens,
+        g_rl,
+        schedule_mode=sched_mode,
+        power=rl_cfg.kl_unif_power,
+    )
 
     # alpha_q linear ramp
     if critic_only:

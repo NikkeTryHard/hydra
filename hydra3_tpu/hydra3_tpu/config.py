@@ -292,6 +292,28 @@ class V72RlConfig:
     tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before MuonV72 (Commit-D.1)
     tv_critic_passes: int = 1        # Co-accumulated microbatches per critic minibatch
 
+    # Wave-9 Algorithmic Breakthrough Pack (VR-1 Core + Bet #1 4D Δp Fork + Ataraxos §2.3/§2.4)
+    privq_factorization_a: bool = False
+    live_vpi: bool = False
+    kuba_baseline: bool = False
+    adaptive_dr_cstar: bool = False
+    fix_qmse_jacobian: bool = False
+    unify_trunc_head: bool = False
+    fork_delta_p: bool = False
+    fork_delta_p_weight: float = 1.0
+    fork_delta_u_weight: float = 0.5
+    fork_triangle_k3: bool = False
+    fork_stop_at_kyoku: bool = False
+    fork_asi_ppi: bool = False
+    fork_asi_cand_cap: int = 1024
+    fork_asi_unif_frac: float = 0.25
+    schedule_mode: str = "cosine"  # "cosine" or "powerlaw"
+    lr_power: float = 0.5
+    kl_unif_power: float = 0.3
+    adv_spread_filter_q: float = 0.0  # 0.0 => disabled; e.g. 0.50 => mask bottom 50% S_spread in l_pg ONLY
+    adv_spread_filter_floor: float = 0.0  # weight floor for masked states (0.0 or 0.1)
+    adv_spread_min: float = 0.0
+
 
 def build_edge_type_39x39() -> np.ndarray:
     """Exact replica of hydra3::kernels::v8::detail::graph_edge_type_39x39.
