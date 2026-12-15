@@ -1828,6 +1828,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     int gen_tv_ring_fill = 0;
     float gen_tv_q_mse = 0.0F;
     float gen_tv_rk4_ce = 0.0F;
+    std::int64_t tv_opt_steps_total = 0;
     detail::V72TvUniformEval gen_tv_unif{};
     std::vector<float> win_gen_ms, win_agn, win_cgn, win_clip;
 
@@ -3882,6 +3883,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         t += pair2 ? 2 : 1;
                     }
                     if (tv_active_this_gen) {
+                        if (r == 0) {
+                            ++tv_opt_steps_total;
+                        }
                         for (int tp = 0; tp < cfg.tv_critic_passes; ++tp) {
                             ++rk.rng;
                             launch_v72_tv_gather_minibatch(
@@ -4640,12 +4644,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      << ",\"tv_rk4_ce\":" << gen_tv_rk4_ce
                      << ",\"tv_unif_q_mse\":" << gen_tv_unif.q_mse
                      << ",\"tv_unif_rk4_ce\":" << gen_tv_unif.rk4_ce
-                     << ",\"tv_unif_n\":" << gen_tv_unif.count << ",\"actor_opt_steps\":" << a_step
-                     << ",\"critic_opt_steps\":" << q_step << ",\"hanchans_done\":" << hc_gen
-                     << ",\"kyokus_done\":" << ky_gen << ",\"hanchans_total\":" << hc_total
-                     << ",\"kyokus_total\":" << ky_total << ",\"call_rate\":" << call_r
-                     << ",\"riichi_rate\":" << riichi_r << ",\"win_chosen_rate\":" << win_ch_r
-                     << ",\"win_legal_rate\":" << win_legal_r
+                     << ",\"tv_unif_n\":" << gen_tv_unif.count
+                     << ",\"tv_active\":" << (tv_active_this_gen ? 1 : 0)
+                     << ",\"tv_opt_steps\":" << tv_opt_steps_total
+                     << ",\"actor_opt_steps\":" << a_step << ",\"critic_opt_steps\":" << q_step
+                     << ",\"hanchans_done\":" << hc_gen << ",\"kyokus_done\":" << ky_gen
+                     << ",\"hanchans_total\":" << hc_total << ",\"kyokus_total\":" << ky_total
+                     << ",\"call_rate\":" << call_r << ",\"riichi_rate\":" << riichi_r
+                     << ",\"win_chosen_rate\":" << win_ch_r << ",\"win_legal_rate\":" << win_legal_r
                      << ",\"win_take_ratio\":" << win_take_r << ",\"dealin_per_kyoku\":" << dealin_k
                      << ",\"tsumo_per_kyoku\":" << tsumo_k << ",\"gen_ms\":" << gen_ms
                      << ",\"gen_ms_p95\":" << gen_ms_p95 << ",\"rollout_ms\":" << rollout_ms

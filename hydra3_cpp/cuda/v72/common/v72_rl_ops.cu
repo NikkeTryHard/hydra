@@ -1623,6 +1623,7 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
         return;
     }
 
+    const bool heldout_lane = (a.games >= 8) ? ((g & 7) == 0) : (a.games >= 2 && g == 0);
     int slot_u = -1;
     int slot_p = -1;
     float p_key_new = 1.0e30F;
@@ -1653,8 +1654,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
                 slot_u = 0;
             }
 
-            // Slots 1..S-1: strategic + actor-critic disagreement weighted reservoir
-            if (a.slots_per_game > 1) {
+            // Slots 1..S-1: strategic + actor-critic disagreement weighted reservoir (training
+            // lanes ONLY; held-out calibration lanes only capture uniform slot 0 and never enter
+            // TV training gradients).
+            if (!heldout_lane && a.slots_per_game > 1) {
                 const int hero = static_cast<int>(seat_v);
                 const std::uint8_t cw = (a.cat_win_b != nullptr) ? a.cat_win_b[g] : 0U;
                 const int cat = static_cast<int>(cw & 3U);
@@ -1780,7 +1783,7 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
     };
 
     if (slot_u >= 0) {
-        copy_to_slot(slot_u, 1U, 0.0F);
+        copy_to_slot(slot_u, heldout_lane ? 1U : 0U, 0.0F);
     }
     if (slot_p >= 0) {
         copy_to_slot(slot_p, 0U, p_key_new);
@@ -1878,18 +1881,38 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
     }
     int src_i = 0;
     std::uint8_t is_unif = 1U;
+    std::uint8_t valid_sample = 1U;
     if (lane == 0) {
         const U32 lim =
             static_cast<U32>((a.filled_verified < a.ring_cap) ? a.filled_verified : a.ring_cap);
         if (a.uniform_only && a.ring_unif_flag != nullptr) {
+            // Strictly held-out calibration lanes (ring_unif_flag == 1) ONLY.
             is_unif = 0U;
-            for (U32 p = 0U; p < 32U; ++p) {
+            valid_sample = 0U;
+            for (U32 p = 0U; p < 128U; ++p) {
                 const U32 r =
                     philox_u32(p, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
                 const int cand = static_cast<int>(r % lim);
                 if (a.ring_unif_flag[cand] != 0U) {
                     src_i = cand;
                     is_unif = 1U;
+                    valid_sample = 1U;
+                    break;
+                }
+            }
+        } else if (a.ring_unif_flag != nullptr) {
+            // Training gather: strictly training lanes (ring_unif_flag == 0) ONLY — held-out
+            // calibration matches can NEVER enter TV critic gradients!
+            is_unif = 1U;
+            valid_sample = 0U;
+            for (U32 p = 0U; p < 32U; ++p) {
+                const U32 r =
+                    philox_u32(p, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
+                const int cand = static_cast<int>(r % lim);
+                if (a.ring_unif_flag[cand] == 0U) {
+                    src_i = cand;
+                    is_unif = 0U;
+                    valid_sample = 1U;
                     break;
                 }
             }
@@ -1897,11 +1920,14 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
             const U32 r =
                 philox_u32(0U, static_cast<U32>(i), a.rng_step, a.rng_stream_id, a.rng_seed);
             src_i = static_cast<int>(r % lim);
-            is_unif = (a.ring_unif_flag != nullptr) ? a.ring_unif_flag[src_i] : 1U;
+            is_unif = 0U;
+            valid_sample = 1U;
         }
     }
     src_i = __shfl_sync(0xFFFFFFFFU, src_i, 0);
     is_unif = static_cast<std::uint8_t>(__shfl_sync(0xFFFFFFFFU, static_cast<int>(is_unif), 0));
+    valid_sample =
+        static_cast<std::uint8_t>(__shfl_sync(0xFFFFFFFFU, static_cast<int>(valid_sample), 0));
     const Sz su = static_cast<Sz>(src_i);
     const Sz du = static_cast<Sz>(i);
 
@@ -1928,7 +1954,7 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
         a.out_offsets[du] = static_cast<U32>(i);
         a.out_lc[du] = 1U;
         a.out_q_tgt[du] = a.ring_hero_u[su];
-        a.out_q_mask[du] = (a.uniform_only && is_unif == 0U) ? 0.0F : 1.0F;
+        a.out_q_mask[du] = (valid_sample != 0U) ? 1.0F : 0.0F;
         if (a.out_unif_flag != nullptr) {
             a.out_unif_flag[du] = is_unif;
         }

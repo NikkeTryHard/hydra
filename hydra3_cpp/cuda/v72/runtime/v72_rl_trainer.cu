@@ -1499,6 +1499,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     int gen_tv_ring_fill = 0;
     float gen_tv_q_mse = 0.0F;
     float gen_tv_rk4_ce = 0.0F;
+    std::int64_t tv_opt_steps_total = 0;
     detail::V72TvUniformEval gen_tv_unif{};
     std::vector<float> win_gen_ms;
     std::vector<float> win_agn;
@@ -3648,6 +3649,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     t += pair2 ? 2 : 1;
                 }
                 if (tv_active_this_gen) {
+                    ++tv_opt_steps_total;
                     for (int tp = 0; tp < cfg.tv_critic_passes; ++tp) {
                         ++rng_tick;
                         launch_v72_tv_gather_minibatch(
@@ -4202,6 +4204,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      << ",\"tv_unif_q_mse\":" << gen_tv_unif.q_mse
                      << ",\"tv_unif_rk4_ce\":" << gen_tv_unif.rk4_ce
                      << ",\"tv_unif_n\":" << gen_tv_unif.count
+                     << ",\"tv_active\":" << (tv_active_this_gen ? 1 : 0)
+                     << ",\"tv_opt_steps\":" << tv_opt_steps_total
                      << ",\"actor_opt_steps\":" << actor_opt_step
                      << ",\"critic_opt_steps\":" << privq_opt_step
                      << ",\"search_distill_gen_states\":" << sd_gen_states
