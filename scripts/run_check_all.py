@@ -8,6 +8,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from _mem_guard import ensure_mem_guarded_scope
+
 
 def run_captured(cmd: list[str]) -> tuple[int, float, str]:
     t0 = time.monotonic()
@@ -28,6 +30,7 @@ def main() -> int:
     ap.add_argument("assets_dir")
     ap.add_argument("--full", action="store_true")
     a = ap.parse_args()
+    ensure_mem_guarded_scope(label="hydra3-check-all")
 
     here, bdir = os.path.dirname(os.path.abspath(__file__)), os.path.abspath(a.build_dir)
     static_cmd = [

@@ -38,6 +38,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 
+from _mem_guard import current_cgroup_mem_max_mib, ensure_mem_guarded_scope
 from _mps import mps_session
 
 # Skips CUDA 13.5 compute-sanitizer crash on filtered cudaGraphLaunch in LeagueRollout and redundant Trainer graph replay.
@@ -720,6 +721,7 @@ def main() -> int:
     )
     ap.add_argument("--serial", action="store_true")
     a = ap.parse_args()
+    ensure_mem_guarded_scope(label="hydra3-sanitizer")
 
     default_san = "/opt/cuda/bin/compute-sanitizer"
     san = os.environ.get("HYDRA3_SANITIZER_BIN") or (
@@ -731,28 +733,35 @@ def main() -> int:
     cpus = os.cpu_count() or 8
     _tot_vram, free_vram = _gpu_vram_mb()
     avail_ram = _avail_ram_mb()
+    cg_cap = current_cgroup_mem_max_mib()
+    eff_ram = min(avail_ram, cg_cap) if cg_cap else avail_ram
+    # Each heavy compute-sanitizer memcheck process can spike to 10-12 GiB RSS on large GTest
+    # binaries; size concurrency dynamically from live available RAM leaving >=8 GiB reserve.
+    ram_reserve_mb = int(float(os.environ.get("HYDRA3_MEM_RESERVE_GIB", "8.0")) * 1024.0)
+    usable_ram = max(0, eff_ram - ram_reserve_mb)
     if a.serial:
         light_workers = 1
         rc_workers_conc = 1
     else:
-        light_workers = (
-            max(1, a.jobs) if a.jobs > 0 else max(4, min(cpus // 2, max(4, free_vram // 1000), 10))
-        )
+        ram_light_cap = max(1, usable_ram // 10240)
+        auto_light = max(1, min(cpus // 2, max(1, free_vram // 1500), ram_light_cap, 6))
+        light_workers = max(1, min(a.jobs, ram_light_cap)) if a.jobs > 0 else auto_light
         rc_env = os.environ.get("HYDRA3_RACECHECK_MAX_CONCURRENT")
+        ram_rc_cap = max(1, usable_ram // 12288)
         rc_workers_conc = (
-            max(1, int(rc_env))
+            max(1, min(int(rc_env), ram_rc_cap))
             if rc_env
-            else max(
-                1,
-                min(3, max(1, cpus // 5), max(1, free_vram // 2000), max(1, avail_ram // 4500)),
-            )
+            else max(1, min(2, max(1, cpus // 5), max(1, free_vram // 2500), ram_rc_cap))
         )
 
     rc_threads = int(
         os.environ.get("HYDRA3_RACECHECK_WORKERS")
         or max(3, min(6, cpus // max(1, rc_workers_conc)))
     )
-    rc_ram_floor_mb = int(os.environ.get("HYDRA3_RACECHECK_MIN_RAM_MB", "5500"))
+    light_ram_floor_mb = int(
+        os.environ.get("HYDRA3_MEMCHECK_MIN_RAM_MB", str(ram_reserve_mb + 2048))
+    )
+    rc_ram_floor_mb = int(os.environ.get("HYDRA3_RACECHECK_MIN_RAM_MB", str(ram_reserve_mb + 2048)))
     rc_launch_count = (
         0 if a.strict_racecheck else int(os.environ.get("HYDRA3_RACECHECK_LAUNCH_COUNT", "2000"))
     )
@@ -803,12 +812,12 @@ def main() -> int:
 
     failed: list[str] = []
     completed_timings: list[tuple[float, str]] = []
-    # Phase 1: Isolated memcheck/initcheck/synccheck MPS session (zero racecheck lock contention).
+    # Phase 1: Isolated memcheck/initcheck/synccheck MPS session (with live RAM guard).
     _run_phase(
         "mem/init/sync",
         light_pending,
         min(light_workers, max(1, len(light_pending))),
-        0,
+        light_ram_floor_mb,
         san,
         rc_threads,
         rc_launch_count,
