@@ -5290,7 +5290,8 @@ TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
     // 2. End-to-end 2-gen run + --start-gen 3 resume verifying live loss7, decoupled adam_wd,
     //    eval_ema_beta, critic_lr_exp, decay_clip, kl_ema_forward, TV overflow==0, & privq.ema save!
     const std::string out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_p0_e2e");
-    std::filesystem::remove_all(out_dir);
+    std::error_code rm_ec;
+    std::filesystem::remove_all(out_dir, rm_ec);
     V72RlConfig cfg{};
     cfg.from_scratch = true;
     cfg.init_actor_ckpt = "__scratch__";
@@ -5365,7 +5366,8 @@ TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
     EXPECT_NE(last_line.find("\"gen\":3"), std::string::npos);
     EXPECT_NE(last_line.find("\"actor/loss_b1\":"), std::string::npos);
     EXPECT_NE(last_line.find("\"tv_pend_overflow\":0"), std::string::npos);
-    std::filesystem::remove_all(out_dir);
+    mf.close();
+    std::filesystem::remove_all(out_dir, rm_ec);
 }
 
 }  // namespace
