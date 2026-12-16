@@ -27,7 +27,8 @@ void launch_tile_worlds_for_actions(
     cudaStream_t stream,
     int src_offset = 0,
     const std::uint64_t* d_world_seeds = nullptr,
-    u64* dst_lane_seeds = nullptr
+    u64* dst_lane_seeds = nullptr,
+    bool enable_per_seat_queues = false
 );
 
 void launch_copy_indexed_pairs(

@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 #include "detail/swar_helpers.cuh"
 #include "fast_state.hpp"
@@ -29,6 +30,7 @@ struct TileArgs {
     int src_offset = 0;
     const std::uint64_t* d_world_seeds = nullptr;
     u64* dst_lane_seeds = nullptr;
+    bool enable_per_seat_queues = false;
 };
 
 struct CopyIndexedPairsArgs {
@@ -307,6 +309,23 @@ __global__ void __launch_bounds__(
     u8* const dd = dst.deck + static_cast<std::size_t>(dst_lane) * fast::kDeckStride;
     for (int i = 0; i < fast::kDeckStride; ++i) {
         dd[i] = sd[i];
+    }
+    if (args.enable_per_seat_queues && dd[kDeckPerSeatFlagOff] == 0U) {
+        const u32 rp = dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kRoundPack)];
+        const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+        if (next_ix >= kDeadWallTiles - 1 && next_ix <= kFirstDrawIndex) {
+            for (int ix = next_ix + 1; ix <= kFirstDrawIndex; ++ix) {
+                dd[ix] = kDrawnDeckSentinel;
+            }
+            const int d = kFirstDrawIndex - next_ix;
+            const u32 f1 = dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kFlags1)];
+            const int dealer = static_cast<int>((f1 >> 10U) & 3U);
+            for (int p = 0; p < kPlayers; ++p) {
+                const int rel = (p - dealer) & 3;
+                dd[kDeckSeatCntOff + p] = static_cast<u8>((d - rel + 3) >> 2);
+            }
+            dd[kDeckPerSeatFlagOff] = 1U;
+        }
     }
     dst.cold[dst_lane] = src.cold[src_lane];
 }
@@ -1397,16 +1416,25 @@ void launch_tile_worlds_for_actions(
     cudaStream_t stream,
     int src_offset,
     const std::uint64_t* d_world_seeds,
-    u64* dst_lane_seeds
+    u64* dst_lane_seeds,
+    bool enable_per_seat_queues
 ) {
     if (src_k <= 0 || m_actions <= 0 || dst.games <= 0) {
         return;
+    }
+    // In-place broadcast (`src.hot == dst.hot && src_offset == 0`) is race-free because lanes
+    // `[0..src_k)` exit before writing while lanes `[src_k..)` only read `[0..src_k)`. Any
+    // non-zero `src_offset` on an aliased batch creates an inter-warp read/write race.
+    if (src.hot == dst.hot && src_offset != 0) {
+        throw std::invalid_argument(
+            "launch_tile_worlds_for_actions: aliased src/dst requires src_offset == 0"
+        );
     }
     const unsigned int blocks = static_cast<unsigned int>((dst.games + 127) / 128);
     tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(
         src,
         dst,
-        {src_k, m_actions, src_offset, d_world_seeds, dst_lane_seeds}
+        {src_k, m_actions, src_offset, d_world_seeds, dst_lane_seeds, enable_per_seat_queues}
     );
 }
 

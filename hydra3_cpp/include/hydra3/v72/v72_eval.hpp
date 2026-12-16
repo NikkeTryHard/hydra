@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -66,6 +68,29 @@ struct V72EvalConfig {
     std::uint64_t seed = 72500ULL;
 };
 
+struct EvalAivatFitDiag {
+    double oof_r2 = 0.0;  // Out-of-fold R^2 on arena_pl_raw: 1 - SSE_oof / SST_raw
+    double best_lambda = -1.0;  // Mean LOO-PRESS selected ridge lambda (-1.0 if null/unapplied)
+};
+
+struct EvalCombatCounts {
+    std::uint64_t kyokus = 0ULL;
+    std::uint64_t wins = 0ULL;
+    std::uint64_t tsumos = 0ULL;
+    std::uint64_t dealins = 0ULL;
+    std::uint64_t riichis = 0ULL;
+    std::uint64_t calls = 0ULL;
+    std::uint64_t dama_wins = 0ULL;
+    std::uint64_t win_pts_sum = 0ULL;
+    std::uint64_t dealin_pts_sum = 0ULL;
+    std::uint64_t oorasu_4th_wins = 0ULL;
+    std::uint64_t cert_bottom_wins = 0ULL;
+    std::uint64_t s1_2nd_count = 0ULL;
+    std::uint64_t s1_2nd_to_4th_count = 0ULL;
+    std::uint64_t s4_4th_count = 0ULL;
+    std::uint64_t s4_4th_escape_count = 0ULL;
+};
+
 struct V72EvalSummary {
     int games_completed = 0;
     int quads_completed = 0;
@@ -119,6 +144,10 @@ struct V72EvalSummary {
     double aivat_hotelling_p = 1.0;
     double aivat_hausman_z = 0.0;
     double aivat_vr_factor = 1.0;
+    double aivat_oof_r2 = 0.0;
+    double aivat_best_lambda = -1.0;
+    EvalAivatFitDiag dir_1v3_aivat_diag{};
+    EvalAivatFitDiag dir_3v1_aivat_diag{};
     double wall_sec = 0.0;
     double raw_mean_rank = 2.5;
     double raw_mean_rank_se = 0.0;
@@ -148,11 +177,74 @@ struct V72EvalSummary {
     double search_confirm_eb_mean = 0.0;
     double search_sparta_z_mean = 0.0;
 
+    // Combat & Oorasu playstyle telemetry (accumulated across all candidate seats)
+    std::uint64_t combat_kyokus = 0ULL;
+    std::uint64_t combat_wins = 0ULL;
+    std::uint64_t combat_tsumos = 0ULL;
+    std::uint64_t combat_dealins = 0ULL;
+    std::uint64_t combat_riichis = 0ULL;
+    std::uint64_t combat_calls = 0ULL;
+    std::uint64_t combat_dama_wins = 0ULL;
+    std::uint64_t combat_oorasu_4th_wins = 0ULL;
+    std::uint64_t combat_cert_bottom_wins = 0ULL;
+    std::uint64_t combat_s1_2nd_count = 0ULL;
+    std::uint64_t combat_s1_2nd_to_4th_count = 0ULL;
+    std::uint64_t combat_s4_4th_count = 0ULL;
+    std::uint64_t combat_s4_4th_escape_count = 0ULL;
+    double win_rate = 0.0;  // (tsumo + ron) / kyokus
+    double tsumo_rate = 0.0;  // tsumo / kyokus
+    double dealin_rate = 0.0;  // houjuu / kyokus
+    double riichi_rate = 0.0;  // accepted riichi / kyokus
+    double call_rate = 0.0;  // open meld (fuuro) / kyokus
+    double dama_rate = 0.0;  // non-riichi menzen wins / total wins
+    double avg_win_pts = 0.0;  // mean hand+honba pts gained on candidate wins
+    double avg_dealin_pts = 0.0;  // mean pts lost on candidate deal-ins
+    double cert_bottom_win_share = 0.0;  // Oorasu 4th wins ending in 4th / Oorasu 4th wins
+    double s1_2nd_to_4th_rate = 0.0;  // P(final 4th | entered South-1 in 2nd place)
+    double s4_4th_escape_rate = 0.0;  // P(final 1st..3rd | entered South-4 in 4th place)
+
     // Per-duplicate-deal-group PL120 (90*p1 + 50*p2 - 10*p3 - 130*p4) for exact paired
     // difference SE & 95% CI across matching-seed comparisons (e.g. Rung-0 vs Rung-4 or A vs B).
     std::vector<double> quad_pl120_net;
     std::vector<double> quad_raw_pl120_net;
 };
+
+void populate_eval_combat_telemetry(const EvalCombatCounts& c, V72EvalSummary& out) noexcept;
+
+EvalMetricsBlock summarize_eval_quads_with_diag(
+    const std::vector<QuadEvalRecord>& quads,
+    double uma_lambda,
+    bool use_aivat,
+    std::vector<std::array<double, 4>>* adjusted_quad_rates_out = nullptr,
+    EvalAivatFitDiag* aivat_diag_out = nullptr
+);
+
+EvalMetricsBlock combine_bidirectional_quads_with_diag(
+    const std::vector<QuadEvalRecord>& quads_1v3,
+    const std::vector<QuadEvalRecord>& quads_3v1_opp,
+    double uma_lambda,
+    bool use_aivat,
+    EvalMetricsBlock* out_1v3 = nullptr,
+    EvalMetricsBlock* out_3v1_opp = nullptr,
+    std::vector<std::array<double, 4>>* adjusted_net_rates_out = nullptr,
+    std::vector<std::array<double, 4>>* raw_net_rates_out = nullptr,
+    bool indep_directions = true,
+    EvalAivatFitDiag* net_diag_out = nullptr,
+    EvalAivatFitDiag* d1_diag_out = nullptr,
+    EvalAivatFitDiag* d3_diag_out = nullptr
+);
+
+namespace eval_stats_detail {
+
+double fit_fold_ridge_with_lambda(
+    const std::vector<QuadEvalRecord>& quads,
+    const std::vector<std::size_t>& train_idx,
+    std::vector<int>& active_cols,
+    std::vector<double>& col_inv_std,
+    std::vector<double>& beta_kx4
+);
+
+}  // namespace eval_stats_detail
 
 V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg);
 

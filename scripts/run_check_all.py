@@ -10,7 +10,13 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from _affected_tests import find_repo_root, resolve_affected_ctests
+from _affected_tests import (
+    detect_changed_files,
+    find_repo_root,
+    rebuild_rust_bc,
+    resolve_affected_ctests,
+    rust_bc_staleness,
+)
 from _mem_guard import ensure_mem_guarded_scope
 
 
@@ -27,6 +33,17 @@ def report(name: str, rc: int, dt: float) -> None:
     print(f"[check-all] {msg}", file=sys.stderr if rc else sys.stdout, flush=True)
 
 
+def _explicit_memcheck_build_dir(bdir: str) -> str | None:
+    """Return explicit HYDRA3_MEMCHECK_BUILD_DIR path if configured and distinct from bdir."""
+    mc_env = os.environ.get("HYDRA3_MEMCHECK_BUILD_DIR", "").strip()
+    if not mc_env or mc_env.lower() in ("0", "off", "no", "false"):
+        return None
+    mc_bdir = os.path.abspath(mc_env)
+    if os.path.realpath(mc_bdir) == os.path.realpath(bdir):
+        return None
+    return mc_bdir
+
+
 def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
     """Build required binaries once upfront so Phase-1 static analysis and tests never race Ninja."""
     if not os.path.isfile(os.path.join(bdir, "build.ninja")):
@@ -35,12 +52,19 @@ def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
             file=sys.stderr,
         )
         return 2
+    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
     if affected_ref is None:
+        changed, _lbl, err = detect_changed_files(repo)
+        if not err:
+            rust_stale, _reason = rust_bc_staleness(repo, changed)
+            if rust_stale:
+                rc_rust = rebuild_rust_bc(repo)
+                if rc_rust != 0:
+                    return rc_rust
         return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
 
-    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
     ref = None if affected_ref == "auto" else affected_ref
-    plan = resolve_affected_ctests(repo, bdir, ref)
+    plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=True)
     print(
         f"[check-all] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
         f"{plan.reason}",
@@ -54,7 +78,7 @@ def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
     rc = subprocess.run(["ninja", "-C", bdir, "-j", str(cpus), *targets], check=False).returncode
     if rc != 0:
         return rc
-    plan2 = resolve_affected_ctests(repo, bdir, ref)
+    plan2 = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
     if plan2.run_all:
         return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
     extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
@@ -92,12 +116,23 @@ def main() -> int:
             affected_ref = env_aff
 
     t0 = time.monotonic()
+    mc_bdir = _explicit_memcheck_build_dir(bdir)
     if a.build:
         print("[check-all] Phase 0: build targets", flush=True)
         rc_build = _prebuild(bdir, affected_ref, cpus)
         report("build", rc_build, time.monotonic() - t0)
         if rc_build != 0:
             return rc_build
+        if mc_bdir is not None:
+            t_mc = time.monotonic()
+            print(
+                f"[check-all] Phase 0b: build explicit HYDRA3_MEMCHECK_BUILD_DIR ({mc_bdir})",
+                flush=True,
+            )
+            rc_mc = _prebuild(mc_bdir, affected_ref, cpus)
+            report("memcheck-build", rc_mc, time.monotonic() - t_mc)
+            if rc_mc != 0:
+                return rc_mc
 
     aff_flags: list[str] = []
     if affected_ref is not None:

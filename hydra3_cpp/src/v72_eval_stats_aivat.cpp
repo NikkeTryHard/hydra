@@ -6,6 +6,7 @@
 #include <numeric>
 #include <vector>
 
+#include "hydra3/v72/v72_eval.hpp"
 #include "v72_eval_stats_internal.hpp"
 
 namespace hydra3::v72::eval_stats_detail {
@@ -161,7 +162,7 @@ double student_t_pdf(double t, double df) noexcept {
 // Crucially, X is NOT mean-shifted on the held-out fold, preserving exact E[X_test] = 0!
 // Lambda is chosen strictly inside train_idx via exact Sherman-Morrison Leave-One-Out PRESS
 // over a dimensionless trace-scaled grid (including zero-weight null fallback on pure noise).
-void fit_fold_ridge(
+double fit_fold_ridge_with_lambda(
     const std::vector<QuadEvalRecord>& quads,
     const std::vector<Sz>& train_idx,
     std::vector<int>& active_cols,
@@ -173,7 +174,7 @@ void fit_fold_ridge(
     beta_kx4.clear();
     const Sz n_tr = train_idx.size();
     if (n_tr < 8U) {
-        return;
+        return -1.0;
     }
 
     const auto dn_tr = static_cast<double>(n_tr);
@@ -202,7 +203,7 @@ void fit_fold_ridge(
     }
     const int k = static_cast<int>(active_cols.size());
     if (k == 0) {
-        return;
+        return -1.0;
     }
     const auto ks = static_cast<Sz>(k);
     std::vector<double> xtx(ks * ks, 0.0);
@@ -305,7 +306,7 @@ void fit_fold_ridge(
     if (best_lambda < 0.0) {
         // Pure-noise regime: zero beta guarantees zero variance inflation and exact zero bias.
         beta_kx4.assign(ks * 4U, 0.0);
-        return;
+        return -1.0;
     }
 
     a_work = xtx;
@@ -315,7 +316,19 @@ void fit_fold_ridge(
     }
     if (!solve_spd(k, a_work, 4, beta_kx4)) {
         beta_kx4.clear();
+        return -1.0;
     }
+    return best_lambda;
+}
+
+void fit_fold_ridge(
+    const std::vector<QuadEvalRecord>& quads,
+    const std::vector<Sz>& train_idx,
+    std::vector<int>& active_cols,
+    std::vector<double>& col_inv_std,
+    std::vector<double>& beta_kx4
+) {
+    (void)fit_fold_ridge_with_lambda(quads, train_idx, active_cols, col_inv_std, beta_kx4);
 }
 
 void compute_zero_bias_diagnostics(

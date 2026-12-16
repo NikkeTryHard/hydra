@@ -61,22 +61,29 @@ struct EncodedChunk {
     next_decision_offset: usize,
 }
 
-pub struct H3BcStream {
+struct V7StreamState {
     rx: Receiver<Result<EncodedChunk, String>>,
+    pending: Option<EncodedChunk>,
+}
+
+pub struct H3BcStream {
+    state: Mutex<Option<V7StreamState>>,
     stop: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl H3BcStream {
     fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        while self.rx.try_recv().is_ok() {}
+        self.stop.store(true, Ordering::Release);
+        // Drop `rx` first so the producer unblocks immediately if parked inside `tx.send(...)`.
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
         if let Ok(mut guard) = self.handle.lock()
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
         }
-        while self.rx.try_recv().is_ok() {}
     }
 }
 
@@ -205,21 +212,27 @@ pub unsafe extern "C" fn h3_bc_stream_open(
                 tx.send(Ok(chunk)).is_ok()
             };
 
-            while cursor < paths.len() && !stop_bg.load(Ordering::Relaxed) {
+            while cursor < paths.len() && !stop_bg.load(Ordering::Acquire) {
                 let end = (cursor + batch_games).min(paths.len());
                 let slice = &paths[cursor..end];
                 let decoded: Vec<Result<EncodedGame, ()>> = pool.install(|| {
                     slice
                         .par_iter()
                         .map(|p| {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                return Err(());
+                            }
                             let raw = read_mjai_file(Path::new(p)).map_err(|_| ())?;
                             replay_mjai_jsonl(&raw).map_err(|_| ())
                         })
                         .collect()
                 });
+                if stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
 
                 for (offset_in_batch, res) in decoded.into_iter().enumerate() {
-                    if stop_bg.load(Ordering::Relaxed) {
+                    if stop_bg.load(Ordering::Acquire) {
                         return;
                     }
                     let game_idx = cursor + offset_in_batch;
@@ -262,7 +275,7 @@ pub unsafe extern "C" fn h3_bc_stream_open(
                     }
 
                     while dec_off < n_dec {
-                        if stop_bg.load(Ordering::Relaxed) {
+                        if stop_bg.load(Ordering::Acquire) {
                             return;
                         }
                         let cur_dec = legal_u8.len();
@@ -362,7 +375,7 @@ pub unsafe extern "C" fn h3_bc_stream_open(
                 cursor = end;
             }
 
-            if !stop_bg.load(Ordering::Relaxed) {
+            if !stop_bg.load(Ordering::Acquire) {
                 let _ = flush(
                     &mut tokens_bf16,
                     &mut actions_i8,
@@ -382,7 +395,7 @@ pub unsafe extern "C" fn h3_bc_stream_open(
 
     match spawn_res {
         Ok(handle) => Box::into_raw(Box::new(H3BcStream {
-            rx,
+            state: Mutex::new(Some(V7StreamState { rx, pending: None })),
             stop,
             handle: Mutex::new(Some(handle)),
         })),
@@ -414,97 +427,88 @@ pub unsafe extern "C" fn h3_bc_stream_next(
     let s = unsafe { &*stream };
     let d = unsafe { &*dst };
 
-    let Ok(chunk_res) = s.rx.recv() else {
-        return 0;
-    };
-    let chunk = match chunk_res {
-        Ok(c) => c,
-        Err(e) => {
-            set_last_error(e);
+    let mut state_guard = match s.state.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            set_last_error("v7 stream state mutex poisoned".to_owned());
             return -1;
         }
     };
-
-    let n_dec = chunk.legal_u8.len();
-    let n_act = chunk.actions_i8.len() / ACTION_WIDTH;
-
-    let copy_slice = |src_ptr: *const u8,
-                      src_elems: usize,
-                      elem_size: usize,
-                      dst_ptr: *mut u8,
-                      dst_cap: usize,
-                      label: &str|
-     -> Result<(), String> {
-        if src_elems > dst_cap {
-            return Err(format!(
-                "{label} buffer too small: need {src_elems} elems, have {dst_cap}"
-            ));
-        }
-        if src_elems > 0 {
-            if dst_ptr.is_null() {
-                return Err(format!("{label} buffer pointer is null"));
-            }
-            // SAFETY: Valid non-overlapping buffers with verified capacity.
-            unsafe {
-                ptr::copy_nonoverlapping(src_ptr, dst_ptr, src_elems * elem_size);
-            }
-        }
-        Ok(())
+    let Some(inner) = state_guard.as_mut() else {
+        return 0;
     };
 
-    let res = (|| -> Result<(), String> {
-        copy_slice(
-            chunk.tokens_bf16.as_ptr().cast::<u8>(),
-            chunk.tokens_bf16.len(),
-            size_of::<u16>(),
+    if inner.pending.is_none() {
+        let Ok(chunk_res) = inner.rx.recv() else {
+            return 0;
+        };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
+        inner.pending = Some(chunk);
+    }
+
+    let validate_dst =
+        |src_elems: usize, dst_ptr: *const u8, dst_cap: usize, label: &str| -> Result<(), String> {
+            if src_elems > dst_cap {
+                return Err(format!(
+                    "{label} buffer too small: need {src_elems} elems, have {dst_cap}"
+                ));
+            }
+            if src_elems > 0 && dst_ptr.is_null() {
+                return Err(format!("{label} buffer pointer is null"));
+            }
+            Ok(())
+        };
+
+    // Pre-validate all 7 destination capacities and pointers before mutating any destination
+    // buffer or consuming `inner.pending`, so a caller error never drops a popped chunk.
+    let Some(chunk_ref) = inner.pending.as_ref() else {
+        return 0;
+    };
+    let valid_res = (|| -> Result<(), String> {
+        validate_dst(
+            chunk_ref.tokens_bf16.len(),
             d.tokens_bf16.cast::<u8>(),
             d.tokens_cap_u16,
             "tokens_bf16",
         )?;
-        copy_slice(
-            chunk.actions_i8.as_ptr().cast::<u8>(),
-            chunk.actions_i8.len(),
-            size_of::<i8>(),
+        validate_dst(
+            chunk_ref.actions_i8.len(),
             d.actions_i8.cast::<u8>(),
             d.actions_cap_i8,
             "actions_i8",
         )?;
-        copy_slice(
-            chunk.offsets_u32.as_ptr().cast::<u8>(),
-            chunk.offsets_u32.len(),
-            size_of::<u32>(),
+        validate_dst(
+            chunk_ref.offsets_u32.len(),
             d.offsets_u32.cast::<u8>(),
             d.offsets_cap,
             "offsets_u32",
         )?;
-        copy_slice(
-            chunk.legal_u8.as_ptr(),
-            chunk.legal_u8.len(),
-            1,
+        validate_dst(
+            chunk_ref.legal_u8.len(),
             d.legal_u8,
             d.legal_cap,
             "legal_u8",
         )?;
-        copy_slice(
-            chunk.chosen_u8.as_ptr(),
-            chunk.chosen_u8.len(),
-            1,
+        validate_dst(
+            chunk_ref.chosen_u8.len(),
             d.chosen_u8,
             d.chosen_cap,
             "chosen_u8",
         )?;
-        copy_slice(
-            chunk.targets_f32.as_ptr().cast::<u8>(),
-            chunk.targets_f32.len(),
-            size_of::<f32>(),
+        validate_dst(
+            chunk_ref.targets_f32.len(),
             d.targets_f32.cast::<u8>(),
             d.targets_cap,
             "targets_f32",
         )?;
-        copy_slice(
-            chunk.forced_u8.as_ptr(),
-            chunk.forced_u8.len(),
-            1,
+        validate_dst(
+            chunk_ref.forced_u8.len(),
             d.forced_u8,
             d.forced_cap,
             "forced_u8",
@@ -512,10 +516,64 @@ pub unsafe extern "C" fn h3_bc_stream_next(
         Ok(())
     })();
 
-    if let Err(e) = res {
+    if let Err(e) = valid_res {
         set_last_error(e);
         return -1;
     }
+
+    let Some(chunk) = inner.pending.take() else {
+        return 0;
+    };
+    let n_dec = chunk.legal_u8.len();
+    let n_act = chunk.actions_i8.len() / ACTION_WIDTH;
+
+    let copy_validated =
+        |src_ptr: *const u8, src_elems: usize, elem_size: usize, dst_ptr: *mut u8| {
+            if src_elems > 0 {
+                // SAFETY: Validated non-null, non-overlapping destination with verified capacity.
+                unsafe {
+                    ptr::copy_nonoverlapping(src_ptr, dst_ptr, src_elems * elem_size);
+                }
+            }
+        };
+
+    copy_validated(
+        chunk.tokens_bf16.as_ptr().cast::<u8>(),
+        chunk.tokens_bf16.len(),
+        size_of::<u16>(),
+        d.tokens_bf16.cast::<u8>(),
+    );
+    copy_validated(
+        chunk.actions_i8.as_ptr().cast::<u8>(),
+        chunk.actions_i8.len(),
+        size_of::<i8>(),
+        d.actions_i8.cast::<u8>(),
+    );
+    copy_validated(
+        chunk.offsets_u32.as_ptr().cast::<u8>(),
+        chunk.offsets_u32.len(),
+        size_of::<u32>(),
+        d.offsets_u32.cast::<u8>(),
+    );
+    copy_validated(chunk.legal_u8.as_ptr(), chunk.legal_u8.len(), 1, d.legal_u8);
+    copy_validated(
+        chunk.chosen_u8.as_ptr(),
+        chunk.chosen_u8.len(),
+        1,
+        d.chosen_u8,
+    );
+    copy_validated(
+        chunk.targets_f32.as_ptr().cast::<u8>(),
+        chunk.targets_f32.len(),
+        size_of::<f32>(),
+        d.targets_f32.cast::<u8>(),
+    );
+    copy_validated(
+        chunk.forced_u8.as_ptr(),
+        chunk.forced_u8.len(),
+        1,
+        d.forced_u8,
+    );
 
     // SAFETY: Caller passed a valid writable pointer to `H3BcChunkMeta`.
     unsafe {
@@ -541,7 +599,7 @@ pub unsafe extern "C" fn h3_bc_stream_cancel(stream: *mut H3BcStream) {
     if !stream.is_null() {
         // SAFETY: Valid `H3BcStream` pointer.
         unsafe {
-            (*stream).stop.store(true, Ordering::Relaxed);
+            (*stream).stop.store(true, Ordering::Release);
         }
     }
 }
@@ -559,5 +617,158 @@ pub unsafe extern "C" fn h3_bc_stream_close(stream: *mut H3BcStream) {
             let s = Box::from_raw(stream);
             s.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::ffi::corpus::{H3BcManifestSummary, h3_bc_index_corpus, h3_bc_manifest_free};
+
+    fn sample_v7_mjai() -> &'static str {
+        concat!(
+            r#"{"type":"start_game","names":["A","B","C","D"]}"#,
+            "\n",
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyoutaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"1m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","P","P","P","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","5p","6p","7p","8p","9p","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"1m"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":0,"pai":"E","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"1s"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"W"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":2,"pai":"W","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"end_kyoku"}"#,
+            "\n",
+            r#"{"type":"end_game"}"#,
+            "\n",
+        )
+    }
+
+    fn make_temp_corpus(tag: &str, count: usize) -> (PathBuf, *mut H3BcManifest) {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join(format!("hydra3_v7_stream_unit_{tag}"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let body = sample_v7_mjai();
+        for i in 0..count {
+            let p = base.join(format!("game_{i:04}.mjai.json"));
+            fs::write(&p, body).unwrap();
+        }
+        let root_c = CString::new(base.to_str().unwrap()).unwrap();
+        let mut summary = H3BcManifestSummary {
+            train_count: 0,
+            val_count: 0,
+            total_files: 0,
+            skipped_non_mjai: 0,
+            dupes_dropped: 0,
+        };
+        // SAFETY: Valid CString and writable summary pointer.
+        let m = unsafe { h3_bc_index_corpus(root_c.as_ptr(), 42, 0, ptr::null(), &mut summary) };
+        assert!(!m.is_null());
+        assert_eq!(summary.train_count, count);
+        (base, m)
+    }
+
+    #[test]
+    fn v7_stream_short_dst_does_not_mutate_or_drop_chunk() {
+        let (dir, m) = make_temp_corpus("short_dst", 2);
+        // SAFETY: `m` is a valid manifest handle.
+        let st = unsafe { h3_bc_stream_open(m, 0, 16, 512, 1, 0, 0, 0, 0) };
+        assert!(!st.is_null());
+
+        let mut tokens = vec![0xBEEFu16; 16 * TOKEN_ELEMS];
+        let mut actions = vec![0x5Au8 as i8; 512 * ACTION_WIDTH];
+        let mut offsets = vec![0xDEAD_BEEFu32; 16];
+        let mut legal = vec![0x77u8; 16];
+        let mut chosen = vec![0x66u8; 16];
+        let mut targets = vec![-123.0f32; 16];
+        let mut forced = vec![0x55u8; 16];
+
+        let bad_dst = H3BcChunkDst {
+            tokens_bf16: tokens.as_mut_ptr(),
+            tokens_cap_u16: tokens.len(),
+            actions_i8: actions.as_mut_ptr(),
+            actions_cap_i8: actions.len(),
+            offsets_u32: offsets.as_mut_ptr(),
+            offsets_cap: offsets.len(),
+            legal_u8: legal.as_mut_ptr(),
+            legal_cap: legal.len(),
+            chosen_u8: chosen.as_mut_ptr(),
+            chosen_cap: 0, // intentionally short buffer #5
+            targets_f32: targets.as_mut_ptr(),
+            targets_cap: targets.len(),
+            forced_u8: forced.as_mut_ptr(),
+            forced_cap: forced.len(),
+        };
+        let mut meta = H3BcChunkMeta {
+            decisions: 0,
+            action_rows: 0,
+            games_completed: 0,
+            games_skipped: 0,
+            next_game_cursor: 0,
+            next_decision_offset: 0,
+            max_readout_tokens: 0,
+        };
+        // SAFETY: All destination buffers and meta pointer are valid for declared capacities.
+        let rc_bad = unsafe { h3_bc_stream_next(st, &bad_dst, &mut meta) };
+        assert_eq!(rc_bad, -1);
+        // Earlier buffers must be completely untouched.
+        assert!(tokens.iter().all(|&x| x == 0xBEEF));
+        assert!(actions.iter().all(|&x| x == 0x5Au8 as i8));
+        assert!(offsets.iter().all(|&x| x == 0xDEAD_BEEF));
+        assert!(legal.iter().all(|&x| x == 0x77));
+
+        let good_dst = H3BcChunkDst {
+            chosen_cap: chosen.len(),
+            ..bad_dst
+        };
+        // Retrying with sufficient capacities must deliver the retained chunk without dropping it.
+        // SAFETY: All destination buffers and meta pointer are valid for declared capacities.
+        let rc_ok = unsafe { h3_bc_stream_next(st, &good_dst, &mut meta) };
+        assert_eq!(rc_ok, 1);
+        assert!(meta.decisions >= 6);
+        assert_eq!(meta.games_completed, 2);
+
+        // SAFETY: `st` and `m` are live handles.
+        unsafe {
+            h3_bc_stream_close(st);
+            h3_bc_manifest_free(m);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v7_stream_rapid_cancel_and_close_never_deadlocks() {
+        let (dir, m) = make_temp_corpus("rapid_close", 16);
+        for _ in 0..8 {
+            // SAFETY: `m` is a valid manifest handle.
+            let st = unsafe { h3_bc_stream_open(m, 0, 2, 64, 2, 0, 0, 0, 0) };
+            assert!(!st.is_null());
+            // Give the producer a chance to fill `bounded(2)` and park in `tx.send(...)`.
+            thread::yield_now();
+            // SAFETY: `st` is a live handle.
+            unsafe {
+                h3_bc_stream_cancel(st);
+                h3_bc_stream_close(st);
+            }
+        }
+        // SAFETY: `m` is a live handle.
+        unsafe {
+            h3_bc_manifest_free(m);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

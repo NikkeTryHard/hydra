@@ -109,7 +109,7 @@ def dep_scan_cmd(cmd: str | list[str], tidy_file: str) -> list[str]:
 
 
 def is_cache_hit(tu: tuple, key: tuple[str, str]) -> bool:
-    abs_f, _, _, _, cmd_h, cache_p, _ = tu
+    abs_f, _, _, _, _, cmd_h, cache_p, _, _ = tu
     try:
         data = json.loads(Path(cache_p).read_text("utf-8"))
         if data["meta"] != [2, abs_f, *key, cmd_h] or not data["deps"]:
@@ -132,13 +132,27 @@ def is_cache_hit(tu: tuple, key: tuple[str, str]) -> bool:
 
 
 def run_tu(tu: tuple, tidy: str, cfg: str, bdir: str, key: tuple[str, str], cache: bool) -> tuple:
-    abs_f, tidy_f, d, cmd, cmd_h, cache_p, _ = tu
-    p = subprocess.run(
-        [tidy, f"--config-file={cfg}", "-p", bdir, "--quiet", tidy_f],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    abs_f, tidy_f, d, raw_entry, cmd, cmd_h, cache_p, _, multi_cfg = tu
+    if multi_cfg:
+        # When a source file appears under multiple distinct compile commands (e.g. different -D),
+        # isolate a single-entry compile_commands.json so clang-tidy checks this exact config.
+        with tempfile.TemporaryDirectory(prefix="tidy_cc_") as tmp_bdir:
+            Path(tmp_bdir, "compile_commands.json").write_text(
+                json.dumps([raw_entry]), encoding="utf-8"
+            )
+            p = subprocess.run(
+                [tidy, f"--config-file={cfg}", "-p", tmp_bdir, "--quiet", tidy_f],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+    else:
+        p = subprocess.run(
+            [tidy, f"--config-file={cfg}", "-p", bdir, "--quiet", tidy_f],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
     out = "\n".join(filter(None, (p.stdout, p.stderr))).strip()
     if p.returncode != 0 or ERROR_RE.search(out):
         return abs_f, False, p.returncode or 1, out, ""
@@ -175,26 +189,38 @@ def main() -> int:
     ver = subprocess.run(
         [a.clang_tidy, "--version"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    seen, units, pat, key = (
-        set(),
-        [],
-        re.compile(a.file_regex),
-        (sha256(Path(cfg).read_bytes()).hexdigest(), ver),
-    )
+    seen: set[tuple[str, str]] = set()
+    raw_units: list[tuple[str, str, str, dict, str | list[str], str, str, int]] = []
+    file_counts: dict[str, int] = {}
+    pat = re.compile(a.file_regex)
+    key = (sha256(Path(cfg).read_bytes()).hexdigest(), ver)
     for e in json.loads(Path(bdir, "compile_commands.json").read_text("utf-8")):
         raw, d = e.get("file", ""), e.get("directory", "")
         tidy_f = os.path.normpath(os.path.join(d, raw))
-        if (abs_f := os.path.realpath(tidy_f)) in seen or not (
-            pat.search(raw) or pat.search(abs_f)
-        ):
+        abs_f = os.path.realpath(tidy_f)
+        if not (pat.search(raw) or pat.search(abs_f)):
             continue
-        seen.add(abs_f)
         cmd = e.get("command") or e.get("arguments")
         cmd_h = sha256(json.dumps([d, cmd], separators=(",", ":")).encode()).hexdigest()
-        cache_p = os.path.join(cdir, f"{sha256(abs_f.encode()).hexdigest()[:32]}.json")
-        units.append(
-            (abs_f, tidy_f, d, cmd, cmd_h, cache_p, st.st_size if (st := file_stat(abs_f)) else 0)
+        dedup_k = (abs_f, cmd_h)
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        file_counts[abs_f] = file_counts.get(abs_f, 0) + 1
+        cache_p = os.path.join(cdir, f"{sha256(abs_f.encode()).hexdigest()[:32]}_{cmd_h[:12]}.json")
+        raw_units.append(
+            (
+                abs_f,
+                tidy_f,
+                d,
+                e,
+                cmd,
+                cmd_h,
+                cache_p,
+                st.st_size if (st := file_stat(abs_f)) else 0,
+            )
         )
+    units = [(*u, file_counts[u[0]] > 1) for u in raw_units]
     if not units:
         sys.exit(f"ERROR: 0 files matched '{a.file_regex}'")
     use_cache = not (
@@ -202,7 +228,7 @@ def main() -> int:
         or os.environ.get("HYDRA3_CLANG_TIDY_NO_CACHE", "").lower() in ("1", "true", "yes")
     )
     misses = sorted(
-        (u for u in units if not (use_cache and is_cache_hit(u, key))), key=lambda u: (-u[6], u[0])
+        (u for u in units if not (use_cache and is_cache_hit(u, key))), key=lambda u: (-u[7], u[0])
     )
     if misses:
         with ThreadPoolExecutor(max_workers=min(max(1, a.jobs), len(misses))) as pool:

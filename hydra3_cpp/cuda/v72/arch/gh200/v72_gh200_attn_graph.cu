@@ -22,12 +22,39 @@ namespace ptx = hydra3::v72::gh200::detail;
 // Static compile-time 39x39 Mahjong edge-type LUT in Hopper constant cache (1,521 B).
 __device__ __constant__ ptx::Gh200EdgeLut39 kGh200EdgeLut = ptx::make_gh200_edge_lut_39();
 
-// 2-stage inter-batch K (40x64 = 5 KiB) & V (48x64 = 6 KiB) async staging + gamma (512 B) +
-// bank-conflict-free stride-20 half2 b_graph*log2(e) table (3,120 B) = 26,624 B (1024B-aligned
-// for Hopper B128 WGMMA descriptors -> 7 CTAs/SM at 100% Hopper 228 KiB carveout, STACK: 0).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+constexpr int kFwdMinBlocksGh200 = 6;  // 36 KiB SMEM -> 6 CTAs/SM = 792 CTAs (6 * 132 exact)
+constexpr int kBwdMinBlocksGh200 =
+    4;  // 52 KiB SMEM -> 4 CTAs/SM = 528 CTAs (4 * 132 exact), 128 regs
+#else
+constexpr int kFwdMinBlocksGh200 = 2;  // 36 KiB SMEM -> 2 CTAs/SM on 99 KiB non-Hopper
+constexpr int kBwdMinBlocksGh200 = 1;  // 52 KiB SMEM -> 1 CTA/SM on 99 KiB non-Hopper
+#endif
+
+// Exact SM-aligned persistent grid (occ * sm_count CTAs when batch permits -> 0 SM wave tail!).
+[[nodiscard]] dim3 make_sm_aligned_persistent_grid(
+    int batch,
+    int heads,
+    int occ,
+    int sm_count
+) noexcept {
+    const int eff_sm = (sm_count > 0) ? sm_count : 132;
+    const int eff_h = (heads > 0) ? heads : 1;
+    const int target_bph = (eff_sm * occ) / eff_h;
+    const int clamped_bph = (target_bph > 0) ? target_bph : 1;
+    const int bph = (batch < clamped_bph) ? batch : clamped_bph;
+    return dim3(static_cast<unsigned int>(bph), static_cast<unsigned int>(eff_h));
+}
+
+// 2-stage inter-batch K (40x64 = 5 KiB) & V (48x64 = 6 KiB) async staging + single-stage
+// async Q (40x64 = 5 KiB, overwritten by Q_next during WGMMA 1) & G (40x64 = 5 KiB, loaded
+// during WGMMA 1 and read conflict-free via lds_u32 after WGMMA 2) + gamma/LUT = 36,864 B
+// (36 KiB -> 6 CTAs/SM = 792 CTAs on Hopper 228 KiB carveout, 0 synchronous HBM stalls, STACK: 0).
 struct alignas(1024) AttnFwdFusedQkGraphSmem {
     Bf16 sk[2][kSmemRows * kD];
     Bf16 sv[2][kWgmmaRows * kD];
+    Bf16 sq[kSmemRows * kD];
+    Bf16 sg[kSmemRows * kD];
     float s_qg[kD];
     float s_kg[kD];
     float s_bgraph_l2[kEdges];
@@ -38,33 +65,166 @@ static_assert(offsetof(AttnFwdFusedQkGraphSmem, sk) % 1024U == 0U);
 static_assert((kSmemRows * kD * sizeof(Bf16)) % 1024U == 0U);
 static_assert(offsetof(AttnFwdFusedQkGraphSmem, sv) % 1024U == 0U);
 static_assert((kWgmmaRows * kD * sizeof(Bf16)) % 1024U == 0U);
-static_assert(sizeof(AttnFwdFusedQkGraphSmem) <= 26624U);
+static_assert(offsetof(AttnFwdFusedQkGraphSmem, sq) % 1024U == 0U);
+static_assert(offsetof(AttnFwdFusedQkGraphSmem, sg) % 1024U == 0U);
+static_assert(sizeof(AttnFwdFusedQkGraphSmem) <= 36864U);
 
-// 3 fixed 48x64 B128-swizzled SMEM buffers (18 KiB: K_raw, V/P/next_V, K_norm/dS) +
-// 1 fixed 64x64 B128-swizzled SMEM buffer (8 KiB: dO_raw -> Q_norm, rows 48..63 zeroed once
-// in prologue so WGMMA 3 dP = dO_raw @ V^T reads dO_raw directly via SS WGMMA, freeing 16
-// FragA regs at peak pressure!) + 40x64 Q_raw cache (5 KiB, single HBM read) + gamma/rstd +
-// bank-conflict-free stride-20 half2 s_bg_h2 + float2 s_ds_sum2 + persistent warp-local
-// s_dgamma = 44,032 B (43 KiB -> 5 CTAs/SM on Hopper 228 KiB carveout, STACK: 0).
+// Full-async ping-pong dynamic SMEM layout (53,248 B = 52 KiB -> 4 CTAs/SM = 528 CTAs on
+// Hopper 228 KiB carveout, 128-reg budget unlocking back-to-back WGMMA 4 (dV) + WGMMA 5 (dQ)
+// overlap via wgmma.wait_group 1, ZERO synchronous HBM reads of Q/K/V/G/dO, STACK: 0):
+//   s_v_p      (6 KiB): V -> P -> next_V
+//   s_kn_ds    (6 KiB): K_norm -> dS
+//   s_do_qn    (8 KiB): O/attn_raw -> dO_raw -> Q_norm (64x64, rows 48..63 permanently 0)
+//   s_q_raw[2] (10 KiB): [stg]=Q_cur, [stg^1]=G_cur (Phase 1b..1c) -> Q_next (Phase 2..5)
+//   s_k_raw[2] (10 KiB): [stg]=K_cur, [stg^1]=dO_cur (Phase 1b..1c) -> K_next (Phase 2..5)
+//   s_q_rstd[2], s_k_rstd[2] (640 B): ping-pong rstd avoiding trailing sync before Phase 0!
 struct alignas(1024) AttnBwdFusedQkGraphSmem {
-    Bf16Alias s_buf[3];
+    Bf16Alias s_v_p;
+    Bf16Alias s_kn_ds;
     Bf16 s_do_qn[64 * kD];  // 8,192 B (64x64 B128-swizzled, rows 48..63 permanently 0)
-    Bf16 s_q_raw[kSmemRows * kD];  // 5,120 B (40x64 B128-swizzled)
+    Bf16 s_q_raw[2][kSmemRows * kD];  // 10,240 B
+    Bf16 s_k_raw[2][kSmemRows * kD];  // 10,240 B
     float s_qg[kD];
     float s_kg[kD];
-    float s_q_rstd[kSmemRows];
-    float s_k_rstd[kSmemRows];
+    float s_q_rstd[2][kSmemRows];
+    float s_k_rstd[2][kSmemRows];
     float s_bgraph_l2[kEdges];
     U32 s_bg_h2[kS][kBgPairs];  // 3,120 B, stride 20 -> 0 bank conflicts
     float2 s_ds_sum2[kS][kBgPairs];  // 6,240 B, stride 20 -> 0 bank conflicts
     alignas(16) float2 s_dgamma[2][3][32];  // 1,536 B, 0 bank conflicts
 };
 
-static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_buf) % 1024U == 0U);
+static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_v_p) % 1024U == 0U);
+static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_kn_ds) % 1024U == 0U);
 static_assert(sizeof(Bf16Alias) % 1024U == 0U);
 static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_do_qn) % 1024U == 0U);
 static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_q_raw) % 1024U == 0U);
-static_assert(sizeof(AttnBwdFusedQkGraphSmem) <= 44032U);
+static_assert(offsetof(AttnBwdFusedQkGraphSmem, s_k_raw) % 1024U == 0U);
+static_assert(sizeof(AttnBwdFusedQkGraphSmem) <= 53248U);
+
+// Fused Q+K+V cp.async sharing row/swizzle/stride math across all 3 tensors.
+template <int kQkRows, int kVRows>
+__device__ __forceinline__ void cp_async_qkv_triple(
+    Bf16* dst_q,
+    Bf16* dst_k,
+    Bf16* dst_v,
+    const Bf16* qgkv,
+    Sz qo,
+    Sz w,
+    Sz st
+) noexcept {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r0 = tid >> 3;
+    const int c = tid & 7;
+    const int sw = swiz_d(r0, c);
+    const int soff = r0 * kOTiles + sw;
+    auto* dq = reinterpret_cast<uint4*>(dst_q) + soff;
+    auto* dk = reinterpret_cast<uint4*>(dst_k) + soff;
+    auto* dv = reinterpret_cast<uint4*>(dst_v) + soff;
+    const Bf16* sq0 = qgkv + qo + sz(r0) * st + sz(c * 8);
+    const Bf16* sk0 = sq0 + 2U * w;
+    const Bf16* sv0 = sq0 + 3U * w;
+    const Sz step = sz(16) * st;
+    const bool ok2 = (r0 < 7);
+    ptx::cp_async_cg_16_l2_256b(dq + 0, sq0, true);
+    ptx::cp_async_cg_16_l2_256b(dq + 128, sq0 + step, true);
+    if constexpr (kQkRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dq + 256, ok2 ? (sq0 + 2U * step) : sq0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dq + 256, ok2 ? (sq0 + 2U * step) : sq0, ok2);
+    }
+    ptx::cp_async_cg_16_l2_256b(dk + 0, sk0, true);
+    ptx::cp_async_cg_16_l2_256b(dk + 128, sk0 + step, true);
+    if constexpr (kQkRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dk + 256, ok2 ? (sk0 + 2U * step) : sk0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dk + 256, ok2 ? (sk0 + 2U * step) : sk0, ok2);
+    }
+    ptx::cp_async_cg_16_l2_256b(dv + 0, sv0, true);
+    ptx::cp_async_cg_16_l2_256b(dv + 128, sv0 + step, true);
+    if constexpr (kVRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dv + 256, ok2 ? (sv0 + 2U * step) : sv0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dv + 256, ok2 ? (sv0 + 2U * step) : sv0, ok2);
+    }
+}
+
+// Fused Q+K cp.async for BWD next-batch prefetch (overlapped behind WGMMA 3..6).
+template <int kRows>
+__device__ __forceinline__ void cp_async_qk_pair(
+    Bf16* dst_q,
+    Bf16* dst_k,
+    const Bf16* qgkv,
+    Sz qo,
+    Sz w,
+    Sz st
+) noexcept {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r0 = tid >> 3;
+    const int c = tid & 7;
+    const int sw = swiz_d(r0, c);
+    const int soff = r0 * kOTiles + sw;
+    auto* dq = reinterpret_cast<uint4*>(dst_q) + soff;
+    auto* dk = reinterpret_cast<uint4*>(dst_k) + soff;
+    const Bf16* sq0 = qgkv + qo + sz(r0) * st + sz(c * 8);
+    const Bf16* sk0 = sq0 + 2U * w;
+    const Sz step = sz(16) * st;
+    const bool ok2 = (r0 < 7);
+    ptx::cp_async_cg_16_l2_256b(dq + 0, sq0, true);
+    ptx::cp_async_cg_16_l2_256b(dq + 128, sq0 + step, true);
+    if constexpr (kRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dq + 256, ok2 ? (sq0 + 2U * step) : sq0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dq + 256, ok2 ? (sq0 + 2U * step) : sq0, ok2);
+    }
+    ptx::cp_async_cg_16_l2_256b(dk + 0, sk0, true);
+    ptx::cp_async_cg_16_l2_256b(dk + 128, sk0 + step, true);
+    if constexpr (kRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dk + 256, ok2 ? (sk0 + 2U * step) : sk0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dk + 256, ok2 ? (sk0 + 2U * step) : sk0, ok2);
+    }
+}
+
+// Fused G + dO_gated cp.async for BWD Phase 1b (overlapped behind WGMMA 1 + Softmax + WGMMA 2).
+template <int kRows>
+__device__ __forceinline__ void cp_async_g_do_pair(
+    Bf16* dst_g,
+    Bf16* dst_do,
+    const Bf16* qgkv,
+    Sz go,
+    Sz qs,
+    const Bf16* d_out_gated,
+    Sz no,
+    Sz w
+) noexcept {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r0 = tid >> 3;
+    const int c = tid & 7;
+    const int sw = swiz_d(r0, c);
+    const int soff = r0 * kOTiles + sw;
+    auto* dg = reinterpret_cast<uint4*>(dst_g) + soff;
+    auto* dd = reinterpret_cast<uint4*>(dst_do) + soff;
+    const Bf16* sg0 = qgkv + go + sz(r0) * qs + sz(c * 8);
+    const Bf16* sd0 = d_out_gated + no + sz(r0) * w + sz(c * 8);
+    const Sz step_g = sz(16) * qs;
+    const Sz step_d = sz(16) * w;
+    const bool ok2 = (r0 < 7);
+    ptx::cp_async_cg_16_l2_256b(dg + 0, sg0, true);
+    ptx::cp_async_cg_16_l2_256b(dg + 128, sg0 + step_g, true);
+    if constexpr (kRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dg + 256, ok2 ? (sg0 + 2U * step_g) : sg0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dg + 256, ok2 ? (sg0 + 2U * step_g) : sg0, ok2);
+    }
+    ptx::cp_async_cg_16_l2_256b(dd + 0, sd0, true);
+    ptx::cp_async_cg_16_l2_256b(dd + 128, sd0 + step_d, true);
+    if constexpr (kRows == 48) {
+        ptx::cp_async_cg_16_l2_256b(dd + 256, ok2 ? (sd0 + 2U * step_d) : sd0, ok2);
+    } else if (r0 < 8) {
+        ptx::cp_async_cg_16_l2_256b(dd + 256, ok2 ? (sd0 + 2U * step_d) : sd0, ok2);
+    }
+}
 
 __device__ __forceinline__ void precompute_bgraph_h2_smem(
     U32 (&s_bg_h2)[kS][kBgPairs],
@@ -99,9 +259,11 @@ __device__ __forceinline__ void quad_to_frag_a_opt(
     }
 }
 
-__device__ __forceinline__ void load_q_norm_global_fwd(
+// Normalizes cp.async-staged B128-swizzled Q_raw (SMEM) directly into WGMMA FragA qa (0 HBM stall!).
+__device__ __forceinline__ void load_q_norm_smem_fwd(
     FragA& qa,
-    const AttnG1FusedQkGraphFwdGh200Views& v,
+    const Bf16* s_q_raw,
+    float* rstd_q_out,
     const float* s_qg,
     const BatchLayout& hl,
     int h,
@@ -121,20 +283,14 @@ __device__ __forceinline__ void load_q_norm_global_fwd(
     const int r0 = warp * 16 + (ln >> 2);
     const int r1 = r0 + 8;
     const bool has_r0 = (r0 < kS);
-    const Bf16* q_base = v.qgkv_bf16 + hl.qo;
-    const U32 qs32 = static_cast<U32>(hl.qs);
-    const U32 c0 = static_cast<U32>(gc * 8);
-    const U32 c1 = static_cast<U32>((4 + gc) * 8);
-    const U32 p0 = static_cast<U32>(r0) * qs32;
-    const U32 p1 = static_cast<U32>(r1) * qs32;
-    prefetch_row_l1(v.qgkv_bf16, hl.go, hl.qs, r0, r1, gc);
-    const uint4 q00 = has_r0 ? *reinterpret_cast<const uint4*>(q_base + p0 + c0) : uint4{};
-    const uint4 q01 = has_r0 ? *reinterpret_cast<const uint4*>(q_base + p0 + c1) : uint4{};
+    const auto* qrv = reinterpret_cast<const uint4*>(s_q_raw);
+    const uint4 q00 = has_r0 ? qrv[r0 * kOTiles + swiz_d(r0, gc)] : uint4{};
+    const uint4 q01 = has_r0 ? qrv[r0 * kOTiles + swiz_d(r0, 4 + gc)] : uint4{};
     uint4 q10{};
     uint4 q11{};
     if (warp_lt2()) {
-        q10 = *reinterpret_cast<const uint4*>(q_base + p1 + c0);
-        q11 = *reinterpret_cast<const uint4*>(q_base + p1 + c1);
+        q10 = qrv[r1 * kOTiles + swiz_d(r1, gc)];
+        q11 = qrv[r1 * kOTiles + swiz_d(r1, 4 + gc)];
     }
 
     const float sq0 = shfl_sum<2>(bf8_sq_fast(q00) + bf8_sq_fast(q01));
@@ -144,10 +300,10 @@ __device__ __forceinline__ void load_q_norm_global_fwd(
         const float sq1 = shfl_sum<2>(bf8_sq_fast(q10) + bf8_sq_fast(q11));
         rs1 = rsqrtf(sq1 * kInvD + cfg.rms_eps);
     }
-    if (v.rstd_q_out != nullptr && gc == 0) {
-        st_if(has_r0, v.rstd_q_out, (hl.bt + sz(r0)) * sz(cfg.heads) + sz(h), rs0);
+    if (rstd_q_out != nullptr && gc == 0) {
+        st_if(has_r0, rstd_q_out, (hl.bt + sz(r0)) * sz(cfg.heads) + sz(h), rs0);
         if (warp < 2) {
-            v.rstd_q_out[(hl.bt + sz(r1)) * sz(cfg.heads) + sz(h)] = rs1;
+            rstd_q_out[(hl.bt + sz(r1)) * sz(cfg.heads) + sz(h)] = rs1;
         }
     }
     const auto* g4 = reinterpret_cast<const float4*>(s_qg);
@@ -167,17 +323,14 @@ __device__ __forceinline__ void load_q_norm_global_fwd(
     }
 }
 
-// Single-read global Q_raw load -> caches B128-swizzled Q_raw into s_q_raw[40x64] AND
-// normalizes directly into WGMMA register operand FragA qa (zero second GMEM pass!).
-__device__ __forceinline__ void load_q_norm_global_bwd(
+// Normalizes cp.async-staged B128-swizzled Q_raw (SMEM) directly into WGMMA FragA qa for BWD.
+__device__ __forceinline__ void load_q_norm_smem_bwd(
     FragA& qa,
-    Bf16* s_q_raw,
+    const Bf16* s_q_raw,
     float* s_q_rstd,
-    const AttnG1FusedQkGraphBwdGh200Views& v,
+    bool has_rstd_q,
     const float* s_qg,
-    const BatchLayout& hl,
-    int h,
-    const AttnG1FusedQkGraphConfig& cfg
+    float rms_eps
 ) noexcept {
     if (!warp_lt3()) {
         qa[0] = uint4{};
@@ -193,52 +346,37 @@ __device__ __forceinline__ void load_q_norm_global_bwd(
     const int r0 = warp * 16 + (ln >> 2);
     const int r1 = r0 + 8;
     const bool has_r0 = (r0 < kS);
-    const Bf16* q_base = v.qgkv_bf16 + hl.qo;
-    const U32 qs32 = static_cast<U32>(hl.qs);
-    const U32 c0 = static_cast<U32>(gc * 8);
-    const U32 c1 = static_cast<U32>((4 + gc) * 8);
-    const U32 p0 = static_cast<U32>(r0) * qs32;
-    const U32 p1 = static_cast<U32>(r1) * qs32;
-    const uint4 q00 = has_r0 ? *reinterpret_cast<const uint4*>(q_base + p0 + c0) : uint4{};
-    const uint4 q01 = has_r0 ? *reinterpret_cast<const uint4*>(q_base + p0 + c1) : uint4{};
-    auto* qrv = reinterpret_cast<uint4*>(s_q_raw);
-    qrv[r0 * kOTiles + swiz_d(r0, gc)] = q00;
-    qrv[r0 * kOTiles + swiz_d(r0, 4 + gc)] = q01;
-
+    const auto* qrv = reinterpret_cast<const uint4*>(s_q_raw);
+    const uint4 q00 = has_r0 ? qrv[r0 * kOTiles + swiz_d(r0, gc)] : uint4{};
+    const uint4 q01 = has_r0 ? qrv[r0 * kOTiles + swiz_d(r0, 4 + gc)] : uint4{};
     uint4 q10{};
     uint4 q11{};
     if (warp_lt2()) {
-        q10 = *reinterpret_cast<const uint4*>(q_base + p1 + c0);
-        q11 = *reinterpret_cast<const uint4*>(q_base + p1 + c1);
-        qrv[r1 * kOTiles + swiz_d(r1, gc)] = q10;
-        qrv[r1 * kOTiles + swiz_d(r1, 4 + gc)] = q11;
+        q10 = qrv[r1 * kOTiles + swiz_d(r1, gc)];
+        q11 = qrv[r1 * kOTiles + swiz_d(r1, 4 + gc)];
     }
 
     float rs0 = 0.0F;
     float rs1 = 0.0F;
-    if (warp_uniform(v.rstd_q != nullptr)) {
-        const float* rsq_base = v.rstd_q + hl.bt * sz(cfg.heads) + sz(h);
-        const U32 h32 = static_cast<U32>(cfg.heads);
-        if (has_r0) {
-            rs0 = rsq_base[static_cast<U32>(r0) * h32];
-        }
+    if (warp_uniform(has_rstd_q)) {
+        rs0 = has_r0 ? s_q_rstd[r0] : 0.0F;
         if (warp < 2) {
-            rs1 = rsq_base[static_cast<U32>(r1) * h32];
+            rs1 = s_q_rstd[r1];
         }
     } else {
         const float sq0 = shfl_sum<2>(bf8_sq_fast(q00) + bf8_sq_fast(q01));
-        rs0 = has_r0 ? rsqrtf(sq0 * kInvD + cfg.rms_eps) : 0.0F;
+        rs0 = has_r0 ? rsqrtf(sq0 * kInvD + rms_eps) : 0.0F;
         if (warp_lt2()) {
             const float sq1 = shfl_sum<2>(bf8_sq_fast(q10) + bf8_sq_fast(q11));
-            rs1 = rsqrtf(sq1 * kInvD + cfg.rms_eps);
+            rs1 = rsqrtf(sq1 * kInvD + rms_eps);
         }
-    }
-    if (gc == 0) {
-        if (has_r0) {
-            s_q_rstd[r0] = rs0;
-        }
-        if (warp < 2) {
-            s_q_rstd[r1] = rs1;
+        if (gc == 0) {
+            if (has_r0) {
+                s_q_rstd[r0] = rs0;
+            }
+            if (warp < 2) {
+                s_q_rstd[r1] = rs1;
+            }
         }
     }
 
@@ -259,11 +397,14 @@ __device__ __forceinline__ void load_q_norm_global_bwd(
     }
 }
 
-template <int kRows, bool kRawInSmem>
-__device__ __forceinline__ void bwd_gate_rows_opt(
+// 100% SMEM-backed gate backward (0 HBM reads, 0 bank conflicts across s_do_in/s_do/s_g!).
+template <int kRows>
+__device__ __forceinline__ void bwd_gate_rows_smem(
     Bf16* s_do,
-    const AttnG1FusedQkGraphBwdGh200Views& v,
-    const BatchLayout& hl,
+    const Bf16* s_do_in,
+    const Bf16* s_g,
+    Bf16* dg_base,
+    Sz qs,
     float& di0,
     float& di1
 ) noexcept {
@@ -276,13 +417,10 @@ __device__ __forceinline__ void bwd_gate_rows_opt(
     const int rg = ln >> 3;
     const int rc = ln & 7;
     const U32 rc_col = static_cast<U32>(rc * 8);
-    const U32 w32 = static_cast<U32>(hl.w);
-    const U32 qs32 = static_cast<U32>(hl.qs);
-    const Bf16* do_base = v.d_out_gated_bf16 + hl.no;
-    const Bf16* raw_base = kRawInSmem ? nullptr : (v.attn_raw_bf16 + hl.no);
-    const Bf16* g_base = v.qgkv_bf16 + hl.go;
-    Bf16* dg_base = v.dqgkv_bf16_out + hl.go;
+    const U32 qs32 = static_cast<U32>(qs);
     auto* sdo_v = reinterpret_cast<uint4*>(s_do);
+    const auto* sdi_v = reinterpret_cast<const uint4*>(s_do_in);
+    const auto* sg_v = reinterpret_cast<const uint4*>(s_g);
     const int src_ln = (ln & 12) << 1;
 
     auto do_iter = [&](int it, bool known_valid) -> float {
@@ -290,13 +428,10 @@ __device__ __forceinline__ void bwd_gate_rows_opt(
         const int sidx = r * kOTiles + swiz_d(r, rc);
         float acc = 0.0F;
         if (known_valid || r < kS) {
-            const U32 ru32 = static_cast<U32>(r);
-            const U32 no = ru32 * w32 + rc_col;
-            const U32 go = ru32 * qs32 + rc_col;
-            const uint4 du = *reinterpret_cast<const uint4*>(do_base + no);
-            const uint4 ru =
-                kRawInSmem ? sdo_v[sidx] : *reinterpret_cast<const uint4*>(raw_base + no);
-            const uint4 gu = *reinterpret_cast<const uint4*>(g_base + go);
+            const U32 go = static_cast<U32>(r) * qs32 + rc_col;
+            const uint4 du = sdi_v[sidx];
+            const uint4 ru = sdo_v[sidx];
+            const uint4 gu = sg_v[sidx];
             uint4 dr_u{};
             uint4 dg_u{};
             dg_bf2_fast(du.x, ru.x, gu.x, dr_u.x, dg_u.x, acc);
@@ -329,7 +464,7 @@ __device__ __forceinline__ void bwd_gate_rows_opt(
 
 template <bool kWriteRaw>
 __global__ void
-__launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_gh200_kernel(
+__launch_bounds__(kThreads, kFwdMinBlocksGh200) v72_attn_g1_fused_qk_graph_fwd_gh200_kernel(
     AttnG1FusedQkGraphConfig cfg,
     AttnG1FusedQkGraphFwdGh200Views v
 ) {
@@ -354,23 +489,32 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
 
     if (b0 < cfg.batch) {
         const BatchLayout hl0 = make_layout(b0, h, cfg.heads);
-        cp_async_kv_pair<kSmemRows>(smem.sk[0], smem.sv[0], v.qgkv_bf16, hl0.ko, hl0.w, hl0.qs);
+        cp_async_qkv_triple<kSmemRows, kWgmmaRows>(
+            smem.sq,
+            smem.sk[0],
+            smem.sv[0],
+            v.qgkv_bf16,
+            hl0.qo,
+            hl0.w,
+            hl0.qs
+        );
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
 
     const float sc_l2 = kScale * kLog2E;
     int stg = 0;
     for (int b = b0; b < cfg.batch; b += b_stride, stg ^= 1) {
-        FragA qa;
-        {
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
-            load_q_norm_global_fwd(qa, v, smem.s_qg, hl, h, cfg);
-        }
+        const int b_nxt = b + b_stride;
+        const BatchLayout hl = make_layout(b, h, cfg.heads);
+
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
+
+        FragA qa;
         {
+            load_q_norm_smem_fwd(qa, smem.sq, v.rstd_q_out, smem.s_qg, hl, h, cfg);
             Bf16* sk_cur = smem.sk[stg];
-            const RstdOut kro{nullptr, v.rstd_k_out, sz(b) * sz(kS), h, cfg.heads};
+            const RstdOut kro{nullptr, v.rstd_k_out, hl.bt, h, cfg.heads};
             norm_smem_4warp_impl<kSmemRows, false>(sk_cur, sk_cur, kro, smem.s_kg, cfg.rms_eps);
             __syncthreads();
 #if HYDRA3_V72_GH200_HAS_WGMMA
@@ -391,13 +535,18 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
             float s[20];
 #if HYDRA3_V72_GH200_HAS_WGMMA
             wgmma_nt_64x40_issue(s, qa, sk_cur);
-            if (b + b_stride < cfg.batch) {
-                const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
-                cp_async_kv_pair<kSmemRows>(
+            // Group A: current G -> smem.sg (ready via wait_group 1 after WGMMA 2).
+            cp_async_mat_rows<kSmemRows>(smem.sg, v.qgkv_bf16, hl.go, hl.qs);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            // Group B: next Q/K/V -> smem.sq / sk[stg^1] / sv[stg^1] (flies across WGMMA 1+2).
+            if (b_nxt < cfg.batch) {
+                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+                cp_async_qkv_triple<kSmemRows, kWgmmaRows>(
+                    smem.sq,
                     smem.sk[stg ^ 1],
                     smem.sv[stg ^ 1],
                     v.qgkv_bf16,
-                    hn.ko,
+                    hn.qo,
                     hn.w,
                     hn.qs
                 );
@@ -405,13 +554,16 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
             }
             wgmma_nt_64x40_wait(s, qa);
 #else
-            if (b + b_stride < cfg.batch) {
-                const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
-                cp_async_kv_pair<kSmemRows>(
+            cp_async_mat_rows<kSmemRows>(smem.sg, v.qgkv_bf16, hl.go, hl.qs);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            if (b_nxt < cfg.batch) {
+                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+                cp_async_qkv_triple<kSmemRows, kWgmmaRows>(
+                    smem.sq,
                     smem.sk[stg ^ 1],
                     smem.sv[stg ^ 1],
                     v.qgkv_bf16,
-                    hn.ko,
+                    hn.qo,
                     hn.w,
                     hn.qs
                 );
@@ -504,15 +656,12 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
             float o[32];
             const int warp = tid >> 5;
             const int lane = tid & 31;
+            const int row_grp = lane >> 2;
             const int g_col = lane & 3;
-            const int r0 = warp * 16 + (lane >> 2);
+            const int r0 = warp * 16 + row_grp;
             const int r1 = r0 + 8;
 #if HYDRA3_V72_GH200_HAS_WGMMA
             wgmma_pv_64x64_issue(o, pa, smem.sv[stg]);
-            if (b + b_stride < cfg.batch && warp_lt3()) {
-                const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
-                prefetch_row_l1(v.qgkv_bf16, hn.qo, hn.qs, r0, r1, g_col);
-            }
             wgmma_pv_64x64_wait(o, pa);
 #else
             if (warp_lt3()) {
@@ -522,30 +671,36 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
                 }
             }
 #endif
+            // Wait only for Group A (G_cur in smem.sg); Group B (Q/K/V_next) keeps streaming!
+            if (b_nxt < cfg.batch) {
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncthreads();
+
             if (warp_lt3()) {
                 const bool has_r0 = (r0 < kS);
-                const BatchLayout hl = make_layout(b, h, cfg.heads);
-                const Bf16* g_base = v.qgkv_bf16 + hl.go;
                 Bf16* og_base = v.out_gated_bf16 + hl.no;
                 Bf16* raw_base = kWriteRaw ? (v.attn_raw_bf16_out + hl.no) : nullptr;
-                const U32 qs32 = static_cast<U32>(hl.qs);
                 const U32 w32 = static_cast<U32>(hl.w);
+                const U32 g_row_base = static_cast<U32>(__cvta_generic_to_shared(smem.sg)) +
+                    static_cast<U32>((has_r0 ? r0 : 0) * 128 + g_col * 4);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     const U32 co = static_cast<U32>((half * 4 + g_col) * 8);
-                    const uint4 gv0 = has_r0
-                        ? *reinterpret_cast<const uint4*>(g_base + static_cast<U32>(r0) * qs32 + co)
-                        : uint4{};
-                    U32 g0_u[4] = {gv0.x, gv0.y, gv0.z, gv0.w};
-                    transpose_4x4_u32_quad(g_col, g0_u[0], g0_u[1], g0_u[2], g0_u[3]);
+                    U32 g0_u[4];
                     U32 raw0[4]{};
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int ob = (half * 4 + j) * 4;
+                        const int tj = half * 4 + j;
+                        const int ob = tj * 4;
                         if constexpr (kWriteRaw) {
                             raw0[j] = pack_bf16x2(o[ob + 0], o[ob + 1]);
                         }
-                        const float2 gz = bf2_to_f2(g0_u[j]);
+                        const U32 g_addr = g_row_base + static_cast<U32>((row_grp ^ tj) << 4);
+                        const float2 gz =
+                            has_r0 ? bf2_to_f2(lds_u32(g_addr)) : make_float2(0.0F, 0.0F);
                         g0_u[j] = pack_bf16x2(
                             o[ob + 0] * fast_sigmoid_f32(gz.x),
                             o[ob + 1] * fast_sigmoid_f32(gz.y)
@@ -558,19 +713,17 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
                     st_row_quad(og_base, nr0, has_r0, g_col, g0_u);
 
                     if (warp_lt2()) {
-                        const uint4 gv1 = *reinterpret_cast<const uint4*>(
-                            g_base + static_cast<U32>(r1) * qs32 + co
-                        );
-                        U32 g1_u[4] = {gv1.x, gv1.y, gv1.z, gv1.w};
-                        transpose_4x4_u32_quad(g_col, g1_u[0], g1_u[1], g1_u[2], g1_u[3]);
+                        U32 g1_u[4];
                         U32 raw1[4]{};
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const int ob = (half * 4 + j) * 4;
+                            const int tj = half * 4 + j;
+                            const int ob = tj * 4;
                             if constexpr (kWriteRaw) {
                                 raw1[j] = pack_bf16x2(o[ob + 2], o[ob + 3]);
                             }
-                            const float2 gz = bf2_to_f2(g1_u[j]);
+                            const U32 g_addr = g_row_base + static_cast<U32>((row_grp ^ tj) << 4);
+                            const float2 gz = bf2_to_f2(lds_u32(g_addr + 1024U));
                             g1_u[j] = pack_bf16x2(
                                 o[ob + 2] * fast_sigmoid_f32(gz.x),
                                 o[ob + 3] * fast_sigmoid_f32(gz.y)
@@ -583,12 +736,6 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
                         st_row_quad(og_base, nr1, true, g_col, g1_u);
                     }
                 }
-#if !HYDRA3_V72_GH200_HAS_WGMMA
-                if (b + b_stride < cfg.batch) {
-                    const BatchLayout hn = make_layout(b + b_stride, h, cfg.heads);
-                    prefetch_row_l1(v.qgkv_bf16, hn.qo, hn.qs, r0, r1, g_col);
-                }
-#endif
             }
         }
     }
@@ -597,11 +744,12 @@ __launch_bounds__(kThreads, kPass6FwdMinBlocks) v72_attn_g1_fused_qk_graph_fwd_g
 
 template <bool kRecomputeAttnRaw>
 __global__ void
-__launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_gh200_kernel(
+__launch_bounds__(kThreads, kBwdMinBlocksGh200) v72_attn_g1_fused_qk_graph_bwd_gh200_kernel(
     AttnG1FusedQkGraphConfig cfg,
     AttnG1FusedQkGraphBwdGh200Views v
 ) {
-    __shared__ AttnBwdFusedQkGraphSmem smem;
+    extern __shared__ __align__(1024) std::uint8_t smem_raw[];
+    auto& smem = *reinterpret_cast<AttnBwdFusedQkGraphSmem*>(smem_raw);
     const int tid = static_cast<int>(threadIdx.x);
     const int h = static_cast<int>(blockIdx.y);
     const bool want_dbg = (v.d_b_graph_f32_io != nullptr);
@@ -640,62 +788,74 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
     const int b_stride = static_cast<int>(gridDim.x);
     if (b < cfg.batch) {
         const BatchLayout hl0 = make_layout(b, h, cfg.heads);
-        cp_async_kv_pair<kWgmmaRows>(
-            smem.s_buf[0].mat,
-            smem.s_buf[1].mat,
+        cp_async_qkv_triple<kSmemRows, kWgmmaRows>(
+            smem.s_q_raw[0],
+            smem.s_k_raw[0],
+            smem.s_v_p.mat,
             v.qgkv_bf16,
-            hl0.ko,
+            hl0.qo,
             hl0.w,
             hl0.qs
         );
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
 
-    // Fixed SMEM buffer contract (constant offsets, zero ring modulo math):
-    //   s_buf[0] = K_raw, s_buf[1] = V -> P -> next V, s_buf[2] = K_norm -> dS,
-    //   s_do_qn = dO_raw -> Q_norm (64x64, rows 48..63 permanently 0), s_q_raw = Q_raw (40x64).
+    int stg = 0;
     while (b < cfg.batch) {
+        const int b_nxt = b + b_stride;
+        const BatchLayout hl = make_layout(b, h, cfg.heads);
         float lse0 = 0.0F;
         float lse1 = 0.0F;
-        FragA fa;
         {
             const int warp = tid >> 5;
             const int lane = tid & 31;
-            const int g_col = lane & 3;
             const int r0 = warp * 16 + (lane >> 2);
             const int r1 = r0 + 8;
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
             if (warp_lt3()) {
                 const float* lse_base = v.lse + hl.lo;
                 lse0 = (r0 < kS) ? (lse_base[static_cast<U32>(r0)] * kLog2E) : 0.0F;
                 if (warp < 2) {
                     lse1 = lse_base[static_cast<U32>(r1)] * kLog2E;
                 }
-                prefetch_row_l1(v.qgkv_bf16, hl.go, hl.qs, r0, r1, g_col);
-                prefetch_row_l1(v.d_out_gated_bf16, hl.no, hl.w, r0, r1, g_col);
             }
             if (v.rstd_k != nullptr) {
                 if (tid < kS) {
-                    smem.s_k_rstd[tid] = v.rstd_k[(hl.bt + sz(tid)) * sz(cfg.heads) + sz(h)];
+                    smem.s_k_rstd[stg][tid] = v.rstd_k[(hl.bt + sz(tid)) * sz(cfg.heads) + sz(h)];
                 } else if (tid < kSmemRows) {
-                    smem.s_k_rstd[tid] = 0.0F;
+                    smem.s_k_rstd[stg][tid] = 0.0F;
                 }
             }
-            load_q_norm_global_bwd(fa, smem.s_q_raw, smem.s_q_rstd, v, smem.s_qg, hl, h, cfg);
+            if (v.rstd_q != nullptr) {
+                if (tid < kS) {
+                    smem.s_q_rstd[stg][tid] = v.rstd_q[(hl.bt + sz(tid)) * sz(cfg.heads) + sz(h)];
+                } else if (tid < kSmemRows) {
+                    smem.s_q_rstd[stg][tid] = 0.0F;
+                }
+            }
         }
 
+        // Wait for Q_cur (s_q_raw[stg]), K_cur (s_k_raw[stg]), V_cur (s_v_p) + sync rstd tables.
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
 
-        // Phase 1a: all 4 warps x 3 iters K_raw (s_buf[0]) -> K_norm (s_buf[2], 48x64 zero-pad).
+        // Phase 1a: K_raw -> K_norm (s_kn_ds) + SMEM Q_raw -> FragA fa (0 HBM reads!).
+        FragA fa;
         {
-            const RstdOut kro{smem.s_k_rstd, nullptr, 0U, 0, 1};
+            const RstdOut kro{smem.s_k_rstd[stg], nullptr, 0U, 0, 1};
             norm_smem_4warp<kWgmmaRows>(
-                smem.s_buf[0].mat,
-                smem.s_buf[2].mat,
+                smem.s_k_raw[stg],
+                smem.s_kn_ds.mat,
                 kro,
                 smem.s_kg,
                 v.rstd_k != nullptr,
+                cfg.rms_eps
+            );
+            load_q_norm_smem_bwd(
+                fa,
+                smem.s_q_raw[stg],
+                smem.s_q_rstd[stg],
+                v.rstd_q != nullptr,
+                smem.s_qg,
                 cfg.rms_eps
             );
         }
@@ -704,7 +864,7 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
         fence_proxy_async_cta();
 #endif
 
-        // Phase 1b: WGMMA 1 S = Q_norm @ K_norm^T overlapped with s_bg_h2 preload -> FragP pa.
+        // Phase 1b: WGMMA 1 S = Q_norm @ K_norm^T OVERLAPPED with cp.async(G_cur, dO_cur [, attn_raw]).
         FragP pa{};
         {
             const int warp = tid >> 5;
@@ -717,13 +877,41 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
             const float sc_l2 = kScale * kLog2E;
             float s[20];
 #if HYDRA3_V72_GH200_HAS_WGMMA
-            wgmma_nt_64x40_issue(s, fa, smem.s_buf[2].mat);
+            wgmma_nt_64x40_issue(s, fa, smem.s_kn_ds.mat);
+            cp_async_g_do_pair<kSmemRows>(
+                smem.s_q_raw[stg ^ 1],
+                smem.s_k_raw[stg ^ 1],
+                v.qgkv_bf16,
+                hl.go,
+                hl.qs,
+                v.d_out_gated_bf16,
+                hl.no,
+                hl.w
+            );
+            if constexpr (!kRecomputeAttnRaw) {
+                cp_async_mat_rows<kWgmmaRows>(smem.s_do_qn, v.attn_raw_bf16, hl.no, hl.w);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
             wgmma_nt_64x40_wait(s, fa);
 #else
+            cp_async_g_do_pair<kSmemRows>(
+                smem.s_q_raw[stg ^ 1],
+                smem.s_k_raw[stg ^ 1],
+                v.qgkv_bf16,
+                hl.go,
+                hl.qs,
+                v.d_out_gated_bf16,
+                hl.no,
+                hl.w
+            );
+            if constexpr (!kRecomputeAttnRaw) {
+                cp_async_mat_rows<kWgmmaRows>(smem.s_do_qn, v.attn_raw_bf16, hl.no, hl.w);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
             if (warp_lt3()) {
 #pragma unroll
                 for (int t = 0; t < kNTiles; ++t) {
-                    gemm_nt(&s[t * 4], fa, smem.s_buf[2].mat, t);
+                    gemm_nt(&s[t * 4], fa, smem.s_kn_ds.mat, t);
                 }
             }
 #endif
@@ -763,22 +951,20 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
             }
         }
 
-        // Phase 1c: WGMMA 2 O = P @ V (DF1b recompute -> stmatrix into s_do_qn, immediately freeing
-        // all 32 o[] regs and eliminating 48 transpose SHFLs!) -> unified in-place gate bwd ->
-        // dG (STG.128), dO_raw (s_do_qn), D_i.
+        // Phase 1c: optional WGMMA 2 O = P @ V -> 100% SMEM gate bwd (0 HBM reads!) -> dG, dO_raw, D_i.
         float d_i0 = 0.0F;
         float d_i1 = 0.0F;
         {
             if constexpr (kRecomputeAttnRaw) {
                 float o[32];
 #if HYDRA3_V72_GH200_HAS_WGMMA
-                wgmma_pv_64x64_issue(o, pa, smem.s_buf[1].mat);
+                wgmma_pv_64x64_issue(o, pa, smem.s_v_p.mat);
                 wgmma_pv_64x64_wait(o, pa);
 #else
                 if (warp_lt3()) {
 #pragma unroll
                     for (int tj = 0; tj < kOTiles; ++tj) {
-                        gemm_pv(&o[tj * 4], pa, smem.s_buf[1].mat, tj);
+                        gemm_pv(&o[tj * 4], pa, smem.s_v_p.mat, tj);
                     }
                 }
 #endif
@@ -799,37 +985,71 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
                         store_frag_a_tile_rows<kWgmmaRows>(smem.s_do_qn, kk, f);
 #endif
                     }
-                    __syncwarp();
                 }
             }
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
-            bwd_gate_rows_opt<kWgmmaRows, kRecomputeAttnRaw>(smem.s_do_qn, v, hl, d_i0, d_i1);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+            bwd_gate_rows_smem<kWgmmaRows>(
+                smem.s_do_qn,
+                smem.s_k_raw[stg ^ 1],
+                smem.s_q_raw[stg ^ 1],
+                v.dqgkv_bf16_out + hl.go,
+                hl.qs,
+                d_i0,
+                d_i1
+            );
 #if !HYDRA3_V72_GH200_HAS_WGMMA
             __syncwarp();
             load_a_frags_rows<kWgmmaRows>(fa, smem.s_do_qn);
 #endif
         }
+        __syncthreads();
+#if HYDRA3_V72_GH200_HAS_WGMMA
+        fence_proxy_async_cta();
+#endif
 
-        // Phase 2: WGMMA 3 dP = dO_raw (s_do_qn) @ V^T (s_buf[1]) -> store P into s_buf[1] +
-        // compute in-place dS (pa) & exact FP32 bank-conflict-free s_ds_sum2.
+        // Phase 2: WGMMA 3 dP = dO_raw @ V^T OVERLAPPED with next-batch Q/K cp.async into
+        // s_q_raw[stg^1] & s_k_raw[stg^1] -> store P into s_v_p + compute dS (pa) & s_ds_sum2.
         {
             float dp[20];
 #if HYDRA3_V72_GH200_HAS_WGMMA
-            __syncthreads();
-            fence_proxy_async_cta();
-            wgmma_nt_64x40_ss_issue(dp, smem.s_do_qn, smem.s_buf[1].mat);
+            wgmma_nt_64x40_ss_issue(dp, smem.s_do_qn, smem.s_v_p.mat);
+            if (b_nxt < cfg.batch) {
+                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+                cp_async_qk_pair<kSmemRows>(
+                    smem.s_q_raw[stg ^ 1],
+                    smem.s_k_raw[stg ^ 1],
+                    v.qgkv_bf16,
+                    hn.qo,
+                    hn.w,
+                    hn.qs
+                );
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
             wgmma_nt_64x40_ss_wait(dp);
             __syncthreads();
-            store_p_48x64_u(smem.s_buf[1].mat, pa);
+            store_p_48x64_u(smem.s_v_p.mat, pa);
 #else
+            if (b_nxt < cfg.batch) {
+                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+                cp_async_qk_pair<kSmemRows>(
+                    smem.s_q_raw[stg ^ 1],
+                    smem.s_k_raw[stg ^ 1],
+                    v.qgkv_bf16,
+                    hn.qo,
+                    hn.w,
+                    hn.qs
+                );
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
             if (warp_lt3()) {
 #pragma unroll
                 for (int t = 0; t < kNTiles; ++t) {
-                    gemm_nt(&dp[t * 4], fa, smem.s_buf[1].mat, t);
+                    gemm_nt(&dp[t * 4], fa, smem.s_v_p.mat, t);
                 }
             }
             __syncthreads();
-            store_p(smem.s_buf[1].pmat, pa);
+            store_p(smem.s_v_p.pmat, pa);
 #endif
             if (warp_lt3()) {
                 const int warp = tid >> 5;
@@ -884,40 +1104,27 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
 #if HYDRA3_V72_GH200_HAS_WGMMA
         fence_proxy_async_cta();
 
-        // Phase 3: WGMMA 4 dV = P^T (s_buf[1]) @ dO_raw (s_do_qn) -> STG.E.128.
+        // Phase 3+4 OVERLAPPED: issue WGMMA 4 (dV = P^T @ dO) AND WGMMA 5 (dQ = dS @ K_norm)
+        // back-to-back on disjoint SMEM/regs; wait_group 1 drains dV so dV STG.128, next_V
+        // cp.async, and Q_raw -> Q_norm ALL execute while WGMMA 5 runs on TensorCores!
         {
             float dv[32];
-            wgmma_tn_64x64_issue(dv, smem.s_buf[1].mat, smem.s_do_qn);
-            wgmma_tn_64x64_wait(dv);
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
-            store_o32_bf16_opt(dv, v.dqgkv_bf16_out, hl.vo, hl.qs);
-        }
-#else
-        {
-            FragP a_tr;
-            load_tr_p(a_tr, smem.s_buf[1].pmat);
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
-            mma_store_bf16(smem.s_do_qn, a_tr, v.dqgkv_bf16_out, hl.vo, hl.qs);
-        }
-#endif
-        __syncthreads();
-
-        // Phase 4: WGMMA 5 dQ_norm = dS @ K_norm OVERLAPPED with next-batch V cp.async (s_buf[1])
-        // AND all-4-warp SMEM Q_raw -> Q_norm (s_do_qn), then store dS (s_buf[2]) + fused SMEM dQ!
-        const int b_nxt = b + b_stride;
-        {
             float dqn[32];
-#if HYDRA3_V72_GH200_HAS_WGMMA
-            wgmma_pv_64x64_issue(dqn, pa, smem.s_buf[2].mat);
+            wgmma_tn_64x64_issue(dv, smem.s_v_p.mat, smem.s_do_qn);
+            wgmma_pv_64x64_issue(dqn, pa, smem.s_kn_ds.mat);
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            wgmma_fence_f32(dv);
+            store_o32_bf16_opt(dv, v.dqgkv_bf16_out, hl.vo, hl.qs);
+            __syncthreads();
             if (b_nxt < cfg.batch) {
                 const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
-                cp_async_mat_rows<kWgmmaRows>(smem.s_buf[1].mat, v.qgkv_bf16, hn.vo, hn.qs);
+                cp_async_mat_rows<kWgmmaRows>(smem.s_v_p.mat, v.qgkv_bf16, hn.vo, hn.qs);
                 asm volatile("cp.async.commit_group;\n" ::: "memory");
             }
             {
-                const RstdOut qro{smem.s_q_rstd, nullptr, 0U, 0, 1};
+                const RstdOut qro{smem.s_q_rstd[stg], nullptr, 0U, 0, 1};
                 norm_smem_4warp_impl<kWgmmaRows, true>(
-                    smem.s_q_raw,
+                    smem.s_q_raw[stg],
                     smem.s_do_qn,
                     qro,
                     smem.s_qg,
@@ -926,37 +1133,11 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
             }
             wgmma_pv_64x64_wait(dqn, pa);
             __syncthreads();
-            store_p_48x64_u(smem.s_buf[2].mat, pa);
-#else
-            if (b_nxt < cfg.batch) {
-                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
-                cp_async_mat_rows<kWgmmaRows>(smem.s_buf[1].mat, v.qgkv_bf16, hn.vo, hn.qs);
-                asm volatile("cp.async.commit_group;\n" ::: "memory");
-            }
-            if (warp_lt3()) {
-#pragma unroll
-                for (int tj = 0; tj < kOTiles; ++tj) {
-                    gemm_pv(&dqn[tj * 4], pa, smem.s_buf[2].mat, tj);
-                }
-            }
-            {
-                const RstdOut qro{smem.s_q_rstd, nullptr, 0U, 0, 1};
-                norm_smem_4warp_impl<kWgmmaRows, true>(
-                    smem.s_q_raw,
-                    smem.s_do_qn,
-                    qro,
-                    smem.s_qg,
-                    cfg.rms_eps
-                );
-            }
-            __syncthreads();
-            store_p(smem.s_buf[2].pmat, pa);
-#endif
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
+            store_p_48x64_u(smem.s_kn_ds.mat, pa);
             bwd_qk_norm_from_o32_smem(
                 dqn,
-                smem.s_q_raw,
-                smem.s_q_rstd,
+                smem.s_q_raw[stg],
+                smem.s_q_rstd[stg],
                 smem.s_qg,
                 v.dqgkv_bf16_out + hl.qo,
                 static_cast<U32>(hl.qs),
@@ -964,29 +1145,65 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
                 &smem.s_dgamma[0][0][0]
             );
         }
+#else
+        {
+            FragP a_tr;
+            load_tr_p(a_tr, smem.s_v_p.pmat);
+            mma_store_bf16(smem.s_do_qn, a_tr, v.dqgkv_bf16_out, hl.vo, hl.qs);
+        }
+        __syncthreads();
+        {
+            float dqn[32];
+            if (b_nxt < cfg.batch) {
+                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
+                cp_async_mat_rows<kWgmmaRows>(smem.s_v_p.mat, v.qgkv_bf16, hn.vo, hn.qs);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            if (warp_lt3()) {
+#pragma unroll
+                for (int tj = 0; tj < kOTiles; ++tj) {
+                    gemm_pv(&dqn[tj * 4], pa, smem.s_kn_ds.mat, tj);
+                }
+            }
+            {
+                const RstdOut qro{smem.s_q_rstd[stg], nullptr, 0U, 0, 1};
+                norm_smem_4warp_impl<kWgmmaRows, true>(
+                    smem.s_q_raw[stg],
+                    smem.s_do_qn,
+                    qro,
+                    smem.s_qg,
+                    cfg.rms_eps
+                );
+            }
+            __syncthreads();
+            store_p(smem.s_kn_ds.pmat, pa);
+            bwd_qk_norm_from_o32_smem(
+                dqn,
+                smem.s_q_raw[stg],
+                smem.s_q_rstd[stg],
+                smem.s_qg,
+                v.dqgkv_bf16_out + hl.qo,
+                static_cast<U32>(hl.qs),
+                v.dgamma_q_f32_io != nullptr,
+                &smem.s_dgamma[0][0][0]
+            );
+        }
+#endif
         __syncthreads();
 #if HYDRA3_V72_GH200_HAS_WGMMA
         fence_proxy_async_cta();
 #endif
 
-        // Phase 5: WGMMA 6 dK_norm = dS^T @ Q_norm OVERLAPPED with next-batch Q L1 prefetch ->
-        // fused SMEM dK QK-RMSNorm bwd -> prefetch K!
+        // Phase 5: WGMMA 6 dK_norm = dS^T @ Q_norm -> fused SMEM dK QK-RMSNorm bwd.
+        // Next Q/K/V are already in flight from Phases 2 & 3/4 -> zero trailing sync/prefetch!
         {
             float dkn[32];
 #if HYDRA3_V72_GH200_HAS_WGMMA
-            wgmma_tn_64x64_issue(dkn, smem.s_buf[2].mat, smem.s_do_qn);
-            if (b_nxt < cfg.batch && warp_lt3()) {
-                const int warp = tid >> 5;
-                const int lane = tid & 31;
-                const int g_col = lane & 3;
-                const int r0 = warp * 16 + (lane >> 2);
-                const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
-                prefetch_row_l1(v.qgkv_bf16, hn.qo, hn.qs, r0, r0 + 8, g_col);
-            }
+            wgmma_tn_64x64_issue(dkn, smem.s_kn_ds.mat, smem.s_do_qn);
             wgmma_tn_64x64_wait(dkn);
 #else
             FragP a_tr;
-            load_tr_p(a_tr, smem.s_buf[2].pmat);
+            load_tr_p(a_tr, smem.s_kn_ds.pmat);
             if (warp_lt3()) {
 #pragma unroll
                 for (int tj = 0; tj < kOTiles; ++tj) {
@@ -994,11 +1211,10 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
                 }
             }
 #endif
-            const BatchLayout hl = make_layout(b, h, cfg.heads);
             bwd_qk_norm_from_o32_smem(
                 dkn,
-                smem.s_buf[0].mat,
-                smem.s_k_rstd,
+                smem.s_k_raw[stg],
+                smem.s_k_rstd[stg],
                 smem.s_kg,
                 v.dqgkv_bf16_out + hl.ko,
                 static_cast<U32>(hl.qs),
@@ -1006,21 +1222,16 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
                 &smem.s_dgamma[1][0][0]
             );
         }
-        __syncthreads();
-        if (b_nxt < cfg.batch) {
-            const BatchLayout hn = make_layout(b_nxt, h, cfg.heads);
-            cp_async_mat_rows<kWgmmaRows>(smem.s_buf[0].mat, v.qgkv_bf16, hn.ko, hn.qs);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
-        }
 
         b = b_nxt;
+        stg ^= 1;
     }
 
-    // All dqgkv_bf16_out writes are complete; release downstream W_qgkv prologue via Hopper PDL!
+    // Sync final Phase 5 dK / s_dgamma writes before releasing downstream PDL & CTA epilogues.
+    __syncthreads();
     pdl_trigger();
 
-    // CTA Epilogue 1: reduce Warps 0..2 dgamma (already synchronized by Phase 5 / prologue) ->
-    // red.global.v4.f32.add!
+    // CTA Epilogue 1: reduce Warps 0..2 dgamma -> red.global.v4.f32.add!
     if (v.dgamma_q_f32_io != nullptr || v.dgamma_k_f32_io != nullptr) {
         int i = tid - (kThreads - kD / 4);
         if (i >= 0) {
@@ -1080,7 +1291,7 @@ __launch_bounds__(kThreads, kPass6BwdMinBlocks) v72_attn_g1_fused_qk_graph_bwd_g
     }
 }
 
-void ensure_smem_carveout_gh200(cudaStream_t s) noexcept {
+void ensure_smem_carveout_gh200() noexcept {
     static std::atomic<std::uint64_t> done_mask{0ULL};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -1088,15 +1299,25 @@ void ensure_smem_carveout_gh200(cudaStream_t s) noexcept {
         return;
     }
     const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL &&
-        cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-        constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
-        // 100% carveout on Hopper (228 KiB SMEM) fits 7 CTAs/SM Fwd & 5 CTAs/SM Bwd.
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false>, kAttr, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true>, kAttr, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>, kAttr, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>, kAttr, 100);
+    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
+        constexpr auto kCarve = cudaFuncAttributePreferredSharedMemoryCarveout;
+        constexpr auto kMaxDyn = cudaFuncAttributeMaxDynamicSharedMemorySize;
+        constexpr int kBwdDynBytes = static_cast<int>(sizeof(AttnBwdFusedQkGraphSmem));
+        // 100% carveout on Hopper (228 KiB SMEM) fits 6 CTAs/SM Fwd (36 KiB) & 4 CTAs/SM Bwd (52 KiB).
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false>, kCarve, 100);
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true>, kCarve, 100);
+        (void)cudaFuncSetAttribute(
+            v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>,
+            kMaxDyn,
+            kBwdDynBytes
+        );
+        (void)cudaFuncSetAttribute(
+            v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>,
+            kMaxDyn,
+            kBwdDynBytes
+        );
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>, kCarve, 100);
+        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>, kCarve, 100);
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -1116,10 +1337,10 @@ bool try_launch_v72_attn_g1_fused_qk_graph_fwd_gh200(
         !ptx::al16(v.attn_raw_bf16_out)) {
         return false;
     }
-    ensure_smem_carveout_gh200(stream);
-    const int occ = ptx::query_cur_is_hopper() ? 7 : 4;
+    ensure_smem_carveout_gh200();
+    const int occ = ptx::query_cur_is_hopper() ? 6 : 2;
     const dim3 grid =
-        ptx::make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
+        make_sm_aligned_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
     const cudaError_t err = (v.attn_raw_bf16_out != nullptr)
         ? launch_kernel_pdl(
               grid,
@@ -1157,15 +1378,16 @@ bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
         !ptx::al16(v.dgamma_k_f32_io) || !ptx::al16(v.d_b_graph_f32_io)) {
         return false;
     }
-    ensure_smem_carveout_gh200(stream);
-    const int occ = ptx::query_cur_is_hopper() ? 5 : 2;
+    ensure_smem_carveout_gh200();
+    const int occ = ptx::query_cur_is_hopper() ? 4 : 1;
     const dim3 grid =
-        ptx::make_balanced_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
+        make_sm_aligned_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
+    constexpr Sz kBwdDynBytes = sizeof(AttnBwdFusedQkGraphSmem);
     const cudaError_t err = (v.attn_raw_bf16 == nullptr)
         ? launch_kernel_pdl(
               grid,
               dim3(static_cast<unsigned int>(kThreads)),
-              0U,
+              kBwdDynBytes,
               stream,
               v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>,
               cfg,
@@ -1174,7 +1396,7 @@ bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
         : launch_kernel_pdl(
               grid,
               dim3(static_cast<unsigned int>(kThreads)),
-              0U,
+              kBwdDynBytes,
               stream,
               v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>,
               cfg,

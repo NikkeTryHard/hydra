@@ -207,7 +207,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
         schedule_mode="powerlaw",
         lr_power=0.5,
         kl_unif_power=0.3,
-        adv_spread_filter_q=0.5,
+        adv_spread_filter_q=0.0,
         adv_spread_filter_floor=0.0,
         adv_spread_min=0.0,
     )
@@ -239,10 +239,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
         )
         assert m["fork_asi_ess"] > 0.0 and np.isfinite(m["fork_asi_ess"])
         keep_f = m["adv_spread_keep_frac"]
-        if gen >= 2:
-            assert 0.30 <= keep_f <= 0.70, f"Gen {gen} adv_spread_keep_frac={keep_f} not ~0.5"
-        else:
-            assert 0.30 <= keep_f <= 1.0, f"Gen 1 adv_spread_keep_frac={keep_f} collapsed"
+        assert abs(keep_f - 1.0) < 1e-6, f"Gen {gen} adv_spread_keep_frac={keep_f} != 1.0"
         assert np.isfinite(m["adv_spread_thr"]) and m["adv_spread_thr"] >= 0.0
         cats = [m[f"cstar_cat_{k}"] for k in range(4)]
         assert all(0.0 <= c <= 1.0 and np.isfinite(c) for c in cats), f"Invalid cstar_cat: {cats}"
@@ -358,24 +355,25 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
             "--fork-stop-at-kyoku",
             "--schedule-mode",
             "powerlaw",
-            "--adv-spread-filter-q",
-            "0.5",
         ]
         parsed = train_tpu_v72.parse_args()
         for flag in (
             "live_vpi",
-            "kuba_baseline",
             "adaptive_dr_cstar",
             "fix_qmse_jacobian",
             "unify_trunc_head",
             "fork_delta_p",
-            "fork_triangle_k3",
-            "fork_asi_ppi",
+            "aivat_in_rl",
+            "fork_per_seat_draw_queues",
             "privq_factorization_a",
             "fork_stop_at_kyoku",
         ):
             assert getattr(parsed, flag) is True, f"CLI flag {flag} not enabled!"
-        assert parsed.schedule_mode == "powerlaw" and parsed.adv_spread_filter_q == 0.5
+        for disabled_flag in ("kuba_baseline", "fork_triangle_k3", "fork_asi_ppi"):
+            assert getattr(parsed, disabled_flag) is False, (
+                f"Legacy regressive flag {disabled_flag} should stay False in --wave9-vr-pack!"
+            )
+        assert parsed.schedule_mode == "powerlaw" and parsed.adv_spread_filter_q == 0.0
     finally:
         sys.argv = old_argv
 
@@ -416,7 +414,7 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         fork_triangle_k3=True,
         fork_stop_at_kyoku=True,
         fork_asi_ppi=True,
-        adv_spread_filter_q=0.5,
+        adv_spread_filter_q=0.0,
     )
     tr_ops, ro_ops = make_kernel_ops("tier2", interpret=False)
     tr = Hydra3TpuTrainer(

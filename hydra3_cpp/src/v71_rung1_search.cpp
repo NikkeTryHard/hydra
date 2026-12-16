@@ -415,10 +415,15 @@ int V71Rung1SearchRunner::Impl::select_with_root(
             v71_action_to_discard_tile37(re.cand_act[static_cast<std::size_t>(k)], root);
     }
     std::vector<float> shortlist_logits = re.raw_logits;
+    bool oorasu_sashikomi_applied = false;
+    int sashikomi_top1 = re.top1;
     if (gate.want_oorasu_disc && re.ometa.valid != 0U && re.ometa.is_all_last != 0U &&
         oorasu
             .apply_host_discard_sashikomi_logits(re.ometa, cand_t37, h_dealin, shortlist_logits)) {
         ++stats.oorasu_sashikomi_turns;
+        oorasu_sashikomi_applied = true;
+        sashikomi_top1 =
+            static_cast<int>(std::ranges::max_element(shortlist_logits) - shortlist_logits.begin());
     }
     if (!gate.want_rollout && !gate.want_vrpo) {
         const auto best_it = std::ranges::max_element(shortlist_logits);
@@ -459,10 +464,20 @@ int V71Rung1SearchRunner::Impl::select_with_root(
 
     std::vector<int> top_cands;
     if (use_sh) {
+        // Score Stage-1 halving with Sashikomi-tilted shortlist_logits on All-Last, and disable
+        // early-exit to un-tilted re.top1 whenever Sashikomi prefers another candidate.
+        RootEvalOut re_s1{};
+        const RootEvalOut* s1_re = &re;
+        if (oorasu_sashikomi_applied) {
+            re_s1 = re;
+            // `build_cands` captures `shortlist_logits` by ref below, so copy without moving.
+            re_s1.raw_logits.assign(shortlist_logits.begin(), shortlist_logits.end());
+            s1_re = &re_s1;
+        }
         top_cands = run_stage1_halving(
             root,
             hero,
-            re,
+            *s1_re,
             magnet_logp,
             build_cands(cfg.stage1_candidates, cfg.stage1_logit_gap),
             init_k,
@@ -472,10 +487,23 @@ int V71Rung1SearchRunner::Impl::select_with_root(
             stats
         );
         if (top_cands.empty()) {
-            ++stats.sh_early_exits;
-            stats.rollout_ms +=
-                std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
-            return finish_return(re.top1);
+            if (oorasu_sashikomi_applied && sashikomi_top1 != re.top1) {
+                top_cands = build_cands(max_m, 0.0F);
+            } else {
+                ++stats.sh_early_exits;
+                stats.rollout_ms +=
+                    std::chrono::duration<double, std::milli>(Clock::now() - t_ro0).count();
+                return finish_return(re.top1);
+            }
+        } else if (
+            oorasu_sashikomi_applied && sashikomi_top1 != re.top1 &&
+            std::ranges::find(top_cands, sashikomi_top1) == top_cands.end()
+        ) {
+            if (std::cmp_less(top_cands.size(), max_m)) {
+                top_cands.push_back(sashikomi_top1);
+            } else if (top_cands.size() >= 2U) {
+                top_cands.back() = sashikomi_top1;
+            }
         }
         if (try_load_pondered_worlds(
                 ponder_slot,

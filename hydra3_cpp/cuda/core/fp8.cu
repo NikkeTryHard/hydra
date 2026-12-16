@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "hydra3/g4_profile.hpp"
@@ -707,6 +709,14 @@ unsigned int fp8_cap_blocks(std::size_t need, unsigned int mult) noexcept {
     return static_cast<unsigned int>(need < cap ? need : cap);
 }
 
+void require_fp8_vec8_numel(std::size_t numel, const char* fn_name) {
+    if ((numel & 7U) != 0U) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": numel must be a multiple of 8 for vec8 FP8 quantization"
+        );
+    }
+}
+
 }  // namespace
 
 void launch_quantize_fp8_weights_e4m3(const Fp8WeightBatch& batch, cudaStream_t stream) {
@@ -742,6 +752,7 @@ void launch_bf16_to_fp8_dynamic_impl(
     if (numel == 0U) {
         return;
     }
+    require_fp8_vec8_numel(numel, "launch_bf16_to_fp8_dynamic_impl");
     const std::size_t n8 = numel / 8U;
     (void)cudaMemsetAsync(d_amax_u32, 0, sizeof(std::uint32_t), stream);
     const unsigned int red_blocks = fp8_cap_blocks((n8 + 255U) / 256U, 4U);
@@ -784,6 +795,7 @@ void launch_gelu_bf16_to_fp8_e4m3_dynamic(
     if (numel == 0U) {
         return;
     }
+    require_fp8_vec8_numel(numel, "launch_gelu_bf16_to_fp8_e4m3_dynamic");
     const std::size_t n8 = numel / 8U;
     (void)cudaMemsetAsync(d_amax_u32, 0, sizeof(std::uint32_t), stream);
     const unsigned int red_blocks = fp8_cap_blocks((n8 + 255U) / 256U, 4U);
@@ -824,6 +836,7 @@ void launch_gelu_bf16_to_fp8_e4m3_delayed(
     if (numel == 0U) {
         return;
     }
+    require_fp8_vec8_numel(numel, "launch_gelu_bf16_to_fp8_e4m3_delayed");
     const bool aligned_vec16 = ((numel & 15U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(pre_gelu) & 31U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(dst_e4m3) & 15U) == 0U) &&
@@ -855,6 +868,7 @@ void launch_bf16_to_fp8_delayed_impl(
     if (numel == 0U) {
         return;
     }
+    require_fp8_vec8_numel(numel, "launch_bf16_to_fp8_delayed_impl");
     const bool aligned_vec16 = ((numel & 15U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(src) & 31U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U);

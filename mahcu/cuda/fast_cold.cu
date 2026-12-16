@@ -5,6 +5,9 @@
 // exact shared reference headers so rule semantics can never drift.
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cstdint>
+
 #include "fast_launch.hpp"
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
@@ -1801,6 +1804,35 @@ __global__ void fast_cold_warp_kernel(
     }
 }
 
+template <typename Fn>
+void configure_cuda_attr_once_per_device(
+    std::atomic<std::uint64_t>& dev_mask,
+    Fn&& configure
+) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return;
+    }
+    const bool trackable = (dev < 64);
+    const std::uint64_t bit =
+        trackable ? (std::uint64_t{1} << static_cast<unsigned int>(dev)) : 0ULL;
+    if (trackable && (dev_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    const cudaError_t err = configure();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    if (trackable) {
+        dev_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
 }  // namespace
 
 void launch_fast_reset(
@@ -1810,11 +1842,10 @@ void launch_fast_reset(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetCacheConfig(fast_reset_kernel, cudaFuncCachePreferL1);
-        configured = true;
-    }
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetCacheConfig(fast_reset_kernel, cudaFuncCachePreferL1);
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
     fast_reset_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(batch, base_seed, tables, config);
@@ -1827,11 +1858,10 @@ void launch_fast_reset_fallback(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetCacheConfig(fast_reset_fallback_kernel, cudaFuncCachePreferL1);
-        configured = true;
-    }
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetCacheConfig(fast_reset_fallback_kernel, cudaFuncCachePreferL1);
+    });
     // 3 blocks/SM x 64 threads drain the bounce queue with contiguous chunks.
     const unsigned int max_fallback_blocks = 3U * query_device_sm_count();
     const unsigned int games = static_cast<unsigned int>(batch.games);
@@ -1886,16 +1916,15 @@ void launch_fast_cold_step(
     int target_decisions,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
-        (void)cudaFuncSetAttribute(
+        return cudaFuncSetAttribute(
             fast_cold_warp_kernel<false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int games = static_cast<unsigned int>(batch.games);
     if (games == 0U) {
         return;
@@ -1942,21 +1971,21 @@ void launch_fast_cold_external_step(
     const i32* actions,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
         // Favour the ~2.9 KB/block shared window over L1 so 8 warps fit per SM.
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e0 = cudaFuncSetAttribute(
             fast_cold_warp_kernel<true, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e1 = cudaFuncSetAttribute(
             fast_cold_warp_kernel<true, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+        return (e0 != cudaSuccess) ? e0 : e1;
+    });
     const unsigned int max_cold_warp_blocks = 8U * query_device_sm_count();
     const unsigned int games = static_cast<unsigned int>(batch.games);
     const unsigned int blocks = games < max_cold_warp_blocks ? games : max_cold_warp_blocks;
@@ -1994,11 +2023,10 @@ void launch_fast_drain_stragglers(
     int target_decisions,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetCacheConfig(self_play_cold_kernel, cudaFuncCachePreferL1);
-        configured = true;
-    }
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetCacheConfig(self_play_cold_kernel, cudaFuncCachePreferL1);
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kColdBlockThreads - 1U) / kColdBlockThreads;
     self_play_cold_kernel<<<blocks, kColdBlockThreads, 0, stream>>>(

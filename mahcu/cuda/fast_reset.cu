@@ -9,7 +9,11 @@
 // so the kernel needs zero local stack and takes no shared bank conflicts.
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 
 #include "fast_hand.hpp"
 #include "fast_launch.hpp"
@@ -23,6 +27,25 @@ constexpr unsigned int kResetBlockThreads = 64;
 constexpr int kColdWords = static_cast<int>(sizeof(ColdMeta) / sizeof(u32));
 static_assert(sizeof(ColdMeta) % sizeof(u32) == 0U, "ColdMeta must be a whole u32 count");
 static_assert(kColdWords == 42, "ColdMeta layout changed; update the word plan");
+
+// Strict-aliasing-safe 8-byte word I/O over `alignas(8) ColdMeta`. Passing the proven
+// 8-byte alignment via `std::assume_aligned<8>` ensures NVCC lowers `std::memcpy` directly
+// to single `LDG.64` / `STG.64` instructions (not 8x byte loads/stores) without UB.
+__device__ __forceinline__ u64 load_cold_u64(const ColdMeta* cm, int word_idx) noexcept {
+    const auto* src = std::assume_aligned<8>(
+        reinterpret_cast<const unsigned char*>(cm) + static_cast<std::size_t>(word_idx) * 8U
+    );
+    u64 val = 0U;
+    std::memcpy(&val, src, sizeof(u64));
+    return val;
+}
+
+__device__ __forceinline__ void store_cold_u64(ColdMeta* cm, int word_idx, u64 val) noexcept {
+    auto* dst = std::assume_aligned<8>(
+        reinterpret_cast<unsigned char*>(cm) + static_cast<std::size_t>(word_idx) * 8U
+    );
+    std::memcpy(dst, &val, sizeof(u64));
+}
 
 // Shared footprint of the reset kernels: the shuffled wall and the four dealt
 // hands, one column per thread. 12.8 KB per block keeps the 7-blocks/SM
@@ -885,15 +908,15 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         batch.hot[hidx(kDecDone)] += 1U;
         batch.hot[hidx(kColdAction)] = tenpai_new << 16U;
 
-        // ColdMeta is 168 B = 21 u64 words. The scoring values above plus the
-        // carried fields are assembled into whole words and written as 21
-        // aligned STG.64: 21 sector stores instead of 64 scattered 4-byte ones.
-        u64* const cm64 = reinterpret_cast<u64*>(batch.cold + lane);
-        const u64 keep_order0 = cm64[2];  // order_points[0..3], untouched by a reset
-        const u64 keep_order1 = cm64[3];
-        const u64 keep_winds = cm64[10];  // init_wind[0..3] live in bytes 2..5
-        const u64 keep_tail = cm64[11];  // round_limit/kyotaku/dummy in bytes 3..5
-        const u64 honba_deal = cm64[8];
+        // ColdMeta is 168 B = 21 u64 words (alignas(8), offsets locked by static_asserts in
+        // fast_state.hpp). The scoring values above plus the carried fields are assembled into
+        // whole words and written via strict-aliasing-safe std::memcpy as 21 aligned STG.64.
+        ColdMeta* const cm_ptr = batch.cold + lane;
+        const u64 keep_order0 = load_cold_u64(cm_ptr, 2);  // order_points[0..3], untouched by reset
+        const u64 keep_order1 = load_cold_u64(cm_ptr, 3);
+        const u64 keep_winds = load_cold_u64(cm_ptr, 10);  // init_wind[0..3] live in bytes 2..5
+        const u64 keep_tail = load_cold_u64(cm_ptr, 11);  // round_limit/kyotaku/dummy in bytes 3..5
+        const u64 honba_deal = load_cold_u64(cm_ptr, 8);
         const u32 iw = static_cast<u32>(keep_winds >> 16U);
         const u32 rkd = static_cast<u32>((keep_tail >> 24U) & 0xFFFFFFU);
         const u32 old_round = static_cast<u32>((keep_tail >> 16U) & 0xFFU);
@@ -906,34 +929,63 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         const u32 ura0 = rules.enable_ura_dora
             ? static_cast<u32>(static_cast<u8>(static_cast<i8>(sh.deck[8][tid])))
             : 0xFFU;
-        cm64[0] = static_cast<u64>(static_cast<u32>(s0)) |
-            (static_cast<u64>(static_cast<u32>(s1)) << 32U);
-        cm64[1] = static_cast<u64>(static_cast<u32>(s2)) |
-            (static_cast<u64>(static_cast<u32>(s3)) << 32U);
-        cm64[2] = keep_order0;
-        cm64[3] = keep_order1;
-        cm64[4] = static_cast<u64>(__float_as_uint(static_cast<float>(d0))) |
-            (static_cast<u64>(__float_as_uint(static_cast<float>(d1))) << 32U);
-        cm64[5] = static_cast<u64>(__float_as_uint(static_cast<float>(d2))) |
-            (static_cast<u64>(__float_as_uint(static_cast<float>(d3))) << 32U);
-        cm64[6] = 0U;
-        cm64[7] = 0U;
-        cm64[8] = static_cast<u64>(static_cast<u32>(honba_deal) + 1U) |
-            (static_cast<u64>(static_cast<u32>(honba_deal >> 32U) + 1U) << 32U);
-        cm64[9] = static_cast<u64>(dora0 | 0xFFFFFF00U) |
-            (static_cast<u64>(0xFFU | (ura0 << 8U) | 0xFFFF0000U) << 32U);
-        cm64[10] = static_cast<u64>(0x0000FFFFU | ((iw & 0xFFFFU) << 16U)) |
-            (static_cast<u64>(((iw >> 16U) & 0xFFFFU) | (sw0 << 16U) | (sw1 << 24U)) << 32U);
+        store_cold_u64(
+            cm_ptr,
+            0,
+            static_cast<u64>(static_cast<u32>(s0)) | (static_cast<u64>(static_cast<u32>(s1)) << 32U)
+        );
+        store_cold_u64(
+            cm_ptr,
+            1,
+            static_cast<u64>(static_cast<u32>(s2)) | (static_cast<u64>(static_cast<u32>(s3)) << 32U)
+        );
+        store_cold_u64(cm_ptr, 2, keep_order0);
+        store_cold_u64(cm_ptr, 3, keep_order1);
+        store_cold_u64(
+            cm_ptr,
+            4,
+            static_cast<u64>(__float_as_uint(static_cast<float>(d0))) |
+                (static_cast<u64>(__float_as_uint(static_cast<float>(d1))) << 32U)
+        );
+        store_cold_u64(
+            cm_ptr,
+            5,
+            static_cast<u64>(__float_as_uint(static_cast<float>(d2))) |
+                (static_cast<u64>(__float_as_uint(static_cast<float>(d3))) << 32U)
+        );
+        store_cold_u64(cm_ptr, 6, 0U);
+        store_cold_u64(cm_ptr, 7, 0U);
+        store_cold_u64(
+            cm_ptr,
+            8,
+            static_cast<u64>(static_cast<u32>(honba_deal) + 1U) |
+                (static_cast<u64>(static_cast<u32>(honba_deal >> 32U) + 1U) << 32U)
+        );
+        store_cold_u64(
+            cm_ptr,
+            9,
+            static_cast<u64>(dora0 | 0xFFFFFF00U) |
+                (static_cast<u64>(0xFFU | (ura0 << 8U) | 0xFFFF0000U) << 32U)
+        );
+        store_cold_u64(
+            cm_ptr,
+            10,
+            static_cast<u64>(0x0000FFFFU | ((iw & 0xFFFFU) << 16U)) |
+                (static_cast<u64>(((iw >> 16U) & 0xFFFFU) | (sw0 << 16U) | (sw1 << 24U)) << 32U)
+        );
         const u32 round_limit_byte = rkd & 0xFFU;
         const u32 kyotaku_byte = (rkd >> 8U) & 0xFFU;
         const u32 dummy_byte = (rkd >> 16U) & 0xFFU;
-        cm64[11] =
+        store_cold_u64(
+            cm_ptr,
+            11,
             static_cast<u64>(sw2 | (sw3 << 8U) | (round_byte << 16U) | (round_limit_byte << 24U)) |
-            (static_cast<u64>(kyotaku_byte | (dummy_byte << 8U)) << 32U);
-        cm64[12] = 0U;  // has_yaku and padding
+                (static_cast<u64>(kyotaku_byte | (dummy_byte << 8U)) << 32U)
+        );
+        store_cold_u64(cm_ptr, 12, 0U);  // has_yaku and padding
 #pragma unroll
         for (int k = 13; k < 21; ++k) {
-            cm64[k] = 0U;  // fan, fu
+            store_cold_u64(cm_ptr, k, 0U);  // fan, fu
         }
     }
 }
@@ -1060,6 +1112,35 @@ __global__ void __launch_bounds__(kResetBlockThreads, 4) fast_epoch_reset_kernel
     }
 }
 
+template <typename Fn>
+void configure_cuda_attr_once_per_device(
+    std::atomic<std::uint64_t>& dev_mask,
+    Fn&& configure
+) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return;
+    }
+    const bool trackable = (dev < 64);
+    const std::uint64_t bit =
+        trackable ? (std::uint64_t{1} << static_cast<unsigned int>(dev)) : 0ULL;
+    if (trackable && (dev_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    const cudaError_t err = configure();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    if (trackable) {
+        dev_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
 }  // namespace
 
 void launch_fast_round_reset(
@@ -1069,15 +1150,14 @@ void launch_fast_round_reset(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             fast_round_reset_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int max_blocks = 7U * query_device_sm_count();
     const unsigned int games_u = static_cast<unsigned int>(batch.games);
     const unsigned int needed = (games_u + kResetBlockThreads - 1U) / kResetBlockThreads;
@@ -1103,15 +1183,14 @@ void launch_fast_init_reset_with_rules(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             fast_init_reset_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     // The kernel runs a grid-stride loop, so one block per 64 games fills every
     // wave without a host-side block cap.
     const unsigned int needed =
@@ -1140,20 +1219,20 @@ void launch_fast_epoch_reset_with_rules(
     const EngineConfig& config,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        const cudaError_t e0 = cudaFuncSetAttribute(
             fast_epoch_reset_kernel<false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e1 = cudaFuncSetAttribute(
             fast_epoch_reset_kernel<true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+        return (e0 != cudaSuccess) ? e0 : e1;
+    });
     const unsigned int needed =
         (static_cast<unsigned int>(batch.games) + kResetBlockThreads - 1U) / kResetBlockThreads;
     if (needed == 0U) {

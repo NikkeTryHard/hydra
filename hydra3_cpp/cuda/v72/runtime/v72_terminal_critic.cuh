@@ -30,7 +30,9 @@ struct V72TerminalCriticRing {
     int B = 0;
     int T = 0;
     int S = 0;  // >0 enables G1-TV
-    int pend_cap = 0;  // flat global pending pool capacity (>= max(8*B, 4096))
+    int train_pend_cap = 0;  // training pending pool capacity (>= max(32*B, 8192))
+    int calib_pend_cap = 0;  // held-out pending pool capacity (>= max(8*(B/8), 2048))
+    int pend_cap = 0;  // total flat pending pool capacity (train_pend_cap + calib_pend_cap)
     int cap = 0;  // train_ring capacity
     int calib_cap = 0;  // calib_ring capacity
     int batch_tv = 0;
@@ -49,8 +51,10 @@ struct V72TerminalCriticRing {
     float* pend_lambda = nullptr;  // [pend_cap] R-01 per-decision uma_lambda
     int* pend_head = nullptr;  // [B] linked-list head (-1 = empty)
     int* pend_next = nullptr;  // [pend_cap] linked-list next (-1 = tail)
-    int* free_stack = nullptr;  // [pend_cap] lock-free slot stack
-    int* d_free_top = nullptr;  // [1] stack top in [0..pend_cap]
+    int* train_free_stack = nullptr;  // [train_pend_cap] lock-free training slot stack
+    int* d_train_free_top = nullptr;  // [1] training stack top in [0..train_pend_cap]
+    int* calib_free_stack = nullptr;  // [calib_pend_cap] lock-free held-out slot stack
+    int* d_calib_free_top = nullptr;  // [1] held-out stack top in [0..calib_pend_cap]
     U32* d_pend_overflow = nullptr;  // [1] overflow alert counter
 
     // Split verified training ring [cap, ...] (strictly training lanes (g&7)!=0)
@@ -110,7 +114,9 @@ struct V72TerminalCriticRing {
         B = games;
         T = horizon;
         S = slots_per_game;
-        pend_cap = std::max(8 * games, 4096);
+        train_pend_cap = std::max(32 * games, 8192);
+        calib_pend_cap = std::max(8 * (games / 8), 2048);
+        pend_cap = train_pend_cap + calib_pend_cap;
         cap = ring_cap;
         calib_cap = (ring_cap >= 2048) ? std::max(ring_cap / 4, 2048) : std::max(ring_cap / 2, 256);
         batch_tv = std::min(games, 1024);
@@ -118,6 +124,8 @@ struct V72TerminalCriticRing {
         has_dist_q = enable_dist_q;
 
         const Sz tb = static_cast<Sz>(T) * static_cast<Sz>(B);
+        const Sz tpc = static_cast<Sz>(train_pend_cap);
+        const Sz cpc = static_cast<Sz>(calib_pend_cap);
         const Sz pc = static_cast<Sz>(pend_cap);
         const Sz cu = static_cast<Sz>(cap);
         const Sz ccu = static_cast<Sz>(calib_cap);
@@ -138,8 +146,10 @@ struct V72TerminalCriticRing {
         mal(pend_lambda, pc, "tv pend_lam");
         mal(pend_head, static_cast<Sz>(B), "tv pend_head");
         mal(pend_next, pc, "tv pend_next");
-        mal(free_stack, pc, "tv free_stack");
-        mal(d_free_top, 1U, "tv free_top");
+        mal(train_free_stack, tpc, "tv train_free_stack");
+        mal(d_train_free_top, 1U, "tv train_free_top");
+        mal(calib_free_stack, cpc, "tv calib_free_stack");
+        mal(d_calib_free_top, 1U, "tv calib_free_top");
         mal(d_pend_overflow, 1U, "tv pend_ovf");
 
         mal(ring_tok_priv, cu * static_cast<Sz>(kV72PrivWireFloats), "tv ring_tok");
@@ -184,8 +194,10 @@ struct V72TerminalCriticRing {
 
         std::vector<int> init_head(static_cast<Sz>(B), -1);
         std::vector<int> init_next(pc, -1);
-        std::vector<int> init_stack(pc, 0);
-        std::iota(init_stack.begin(), init_stack.end(), 0);
+        std::vector<int> init_train_stack(tpc, 0);
+        std::iota(init_train_stack.begin(), init_train_stack.end(), 0);
+        std::vector<int> init_calib_stack(cpc, 0);
+        std::iota(init_calib_stack.begin(), init_calib_stack.end(), train_pend_cap);
         ck_tv(
             cudaMemcpyAsync(
                 pend_head,
@@ -208,17 +220,43 @@ struct V72TerminalCriticRing {
         );
         ck_tv(
             cudaMemcpyAsync(
-                free_stack,
-                init_stack.data(),
-                init_stack.size() * sizeof(int),
+                train_free_stack,
+                init_train_stack.data(),
+                init_train_stack.size() * sizeof(int),
                 cudaMemcpyHostToDevice,
                 stream
             ),
-            "tv init stack"
+            "tv init train stack"
         );
         ck_tv(
-            cudaMemcpyAsync(d_free_top, &pend_cap, sizeof(int), cudaMemcpyHostToDevice, stream),
-            "tv init top"
+            cudaMemcpyAsync(
+                d_train_free_top,
+                &train_pend_cap,
+                sizeof(int),
+                cudaMemcpyHostToDevice,
+                stream
+            ),
+            "tv init train top"
+        );
+        ck_tv(
+            cudaMemcpyAsync(
+                calib_free_stack,
+                init_calib_stack.data(),
+                init_calib_stack.size() * sizeof(int),
+                cudaMemcpyHostToDevice,
+                stream
+            ),
+            "tv init calib stack"
+        );
+        ck_tv(
+            cudaMemcpyAsync(
+                d_calib_free_top,
+                &calib_pend_cap,
+                sizeof(int),
+                cudaMemcpyHostToDevice,
+                stream
+            ),
+            "tv init calib top"
         );
         ck_tv(cudaMemsetAsync(d_pend_overflow, 0, sizeof(U32), stream), "tv zero ovf");
         ck_tv(cudaMemsetAsync(d_write_cursor, 0, sizeof(U32), stream), "tv zero cursor");
@@ -243,8 +281,10 @@ struct V72TerminalCriticRing {
         fr(pend_lambda);
         fr(pend_head);
         fr(pend_next);
-        fr(free_stack);
-        fr(d_free_top);
+        fr(train_free_stack);
+        fr(d_train_free_top);
+        fr(calib_free_stack);
+        fr(d_calib_free_top);
         fr(d_pend_overflow);
         fr(ring_tok_priv);
         fr(ring_events);
@@ -277,6 +317,8 @@ struct V72TerminalCriticRing {
         fr(mb_loss7);
         B = 0;
         S = 0;
+        train_pend_cap = 0;
+        calib_pend_cap = 0;
         pend_cap = 0;
         cap = 0;
         calib_cap = 0;

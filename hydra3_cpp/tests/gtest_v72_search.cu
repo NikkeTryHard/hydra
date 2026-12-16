@@ -65,20 +65,20 @@ TEST(V72SearchAndBNet, BNetSafetensorsRoundtripAndTrainerSmoke) {
     tcfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_bnet_train");
     tcfg.arch = "fast12m";
     tcfg.games = 32;
-    tcfg.steps = 6;
+    tcfg.steps = 12;
     tcfg.warmup_ticks = 4;
     tcfg.rollout_stride = 1;
     tcfg.ood_eps = 0.15F;
     tcfg.cond_dropout = 0.20F;
     tcfg.warmup_steps = 2;
     tcfg.log_every = 2;
-    tcfg.save_every = 6;
+    tcfg.save_every = 12;
     tcfg.seed = std::uint64_t{72602};
 
     std::filesystem::remove_all(tcfg.out_dir);
     const auto ts = hydra3::v72::run_v72_bnet_train(tcfg);
-    EXPECT_EQ(ts.steps_done, 6);
-    EXPECT_EQ(ts.total_states, 6ULL * 32ULL);
+    EXPECT_EQ(ts.steps_done, 12);
+    EXPECT_EQ(ts.total_states, 12ULL * 32ULL);
     EXPECT_TRUE(std::isfinite(ts.first_nll));
     EXPECT_TRUE(std::isfinite(ts.last_nll));
     EXPECT_LT(ts.last_nll, ts.first_nll);
@@ -930,18 +930,23 @@ TEST(V72SearchAndBNet, AgariOrderCertifiedExactUraDpAndDoubleRonAsymmetry) {
     top_tsumo.reachable_ura_mask = (1U << 0U) | (1U << 2U) | (1U << 4U);
     EXPECT_EQ(hydra3::v72::agari_certify_win(top_tsumo, rules), hydra3::v72::AgariCert::CertTop);
 
-    // Non-dealer Ron ending in 1st for all reachable ura counts -> CERT_TOP.
+    // Non-dealer Ron with Double-Ron enabled stays conservative (None: Triple-Ron Sanchahou abort,
+    // Double-Ron Kamicha head-bump, or Dealer-Ron renchan can override), while single-ron -> CertTop.
     hydra3::v72::AgariCertInput top_ron = top_tsumo;
     top_ron.is_tsumo = false;
     top_ron.ron_target_seat = 1;
-    EXPECT_EQ(hydra3::v72::agari_certify_win(top_ron, rules), hydra3::v72::AgariCert::CertTop);
+    hydra3::v72::AgariCertRuleParams single_ron_rules = rules;
+    single_ron_rules.allow_double_ron = false;
+    EXPECT_EQ(hydra3::v72::agari_certify_win(top_ron, rules), hydra3::v72::AgariCert::None);
+    EXPECT_EQ(
+        hydra3::v72::agari_certify_win(top_ron, single_ron_rules),
+        hydra3::v72::AgariCert::CertTop
+    );
 
     // Dealer Ron with Double-Ron enabled stays conservative (None), with single-ron -> CertTop.
     hydra3::v72::AgariCertInput dlr_ron = top_ron;
     dlr_ron.dealer = 0;
     EXPECT_EQ(hydra3::v72::agari_certify_win(dlr_ron, rules), hydra3::v72::AgariCert::None);
-    hydra3::v72::AgariCertRuleParams single_ron_rules = rules;
-    single_ron_rules.allow_double_ron = false;
     EXPECT_EQ(
         hydra3::v72::agari_certify_win(dlr_ron, single_ron_rules),
         hydra3::v72::AgariCert::CertTop

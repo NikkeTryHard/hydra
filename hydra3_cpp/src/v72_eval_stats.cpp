@@ -8,6 +8,7 @@
 #include <print>
 #include <vector>
 
+#include "hydra3/v72/v72_eval.hpp"
 #include "v72_eval_stats_internal.hpp"
 
 namespace hydra3::v72 {
@@ -204,7 +205,62 @@ void compute_metrics_from_rates(
     );
 }
 
+void compute_pl_oof_ss(
+    const std::vector<std::array<double, 4>>& raw_rates,
+    const std::vector<std::array<double, 4>>& adj_rates,
+    double& sst_out,
+    double& sse_out
+) noexcept {
+    sst_out = 0.0;
+    sse_out = 0.0;
+    const Sz nq = std::min(raw_rates.size(), adj_rates.size());
+    if (nq < 2U) {
+        return;
+    }
+    double raw_sum = 0.0;
+    for (Sz i = 0U; i < nq; ++i) {
+        raw_sum += dot4_arr(kPlRawW, raw_rates[i].data());
+    }
+    const double raw_mean = raw_sum / static_cast<double>(nq);
+    for (Sz i = 0U; i < nq; ++i) {
+        const double dr = dot4_arr(kPlRawW, raw_rates[i].data()) - raw_mean;
+        const double da = dot4_arr(kPlRawW, adj_rates[i].data()) - raw_mean;
+        sst_out += dr * dr;
+        sse_out += da * da;
+    }
+}
+
 }  // namespace
+
+void populate_eval_combat_telemetry(const EvalCombatCounts& c, V72EvalSummary& out) noexcept {
+    out.combat_kyokus = c.kyokus;
+    out.combat_wins = c.wins;
+    out.combat_tsumos = c.tsumos;
+    out.combat_dealins = c.dealins;
+    out.combat_riichis = c.riichis;
+    out.combat_calls = c.calls;
+    out.combat_dama_wins = c.dama_wins;
+    out.combat_oorasu_4th_wins = c.oorasu_4th_wins;
+    out.combat_cert_bottom_wins = c.cert_bottom_wins;
+    out.combat_s1_2nd_count = c.s1_2nd_count;
+    out.combat_s1_2nd_to_4th_count = c.s1_2nd_to_4th_count;
+    out.combat_s4_4th_count = c.s4_4th_count;
+    out.combat_s4_4th_escape_count = c.s4_4th_escape_count;
+    auto safe_div = [](std::uint64_t num, std::uint64_t den) noexcept -> double {
+        return (den > 0ULL) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
+    };
+    out.win_rate = safe_div(c.wins, c.kyokus);
+    out.tsumo_rate = safe_div(c.tsumos, c.kyokus);
+    out.dealin_rate = safe_div(c.dealins, c.kyokus);
+    out.riichi_rate = safe_div(c.riichis, c.kyokus);
+    out.call_rate = safe_div(c.calls, c.kyokus);
+    out.dama_rate = safe_div(c.dama_wins, c.wins);
+    out.avg_win_pts = safe_div(c.win_pts_sum, c.wins);
+    out.avg_dealin_pts = safe_div(c.dealin_pts_sum, c.dealins);
+    out.cert_bottom_win_share = safe_div(c.cert_bottom_wins, c.oorasu_4th_wins);
+    out.s1_2nd_to_4th_rate = safe_div(c.s1_2nd_to_4th_count, c.s1_2nd_count);
+    out.s4_4th_escape_rate = safe_div(c.s4_4th_escape_count, c.s4_4th_count);
+}
 
 double student_t_crit95(double df) noexcept {
     if (!(df > 0.0) || !std::isfinite(df) || df > 1.0e6) {
@@ -272,13 +328,17 @@ double asymp_cs95_multiplier(double n_quads) noexcept {
     return std::max(m_cs, student_t_crit95(n_quads - 1.0));
 }
 
-EvalMetricsBlock summarize_eval_quads(
+EvalMetricsBlock summarize_eval_quads_with_diag(
     const std::vector<QuadEvalRecord>& quads,
     double uma_lambda,
     bool use_aivat,
-    std::vector<std::array<double, 4>>* adjusted_quad_rates_out
+    std::vector<std::array<double, 4>>* adjusted_quad_rates_out,
+    EvalAivatFitDiag* aivat_diag_out
 ) {
     EvalMetricsBlock out{};
+    if (aivat_diag_out != nullptr) {
+        *aivat_diag_out = EvalAivatFitDiag{};
+    }
     const Sz nq = quads.size();
     if (nq == 0U) {
         if (adjusted_quad_rates_out != nullptr) {
@@ -349,6 +409,8 @@ EvalMetricsBlock summarize_eval_quads(
     std::vector<double> invs;
     std::vector<double> beta;
     train_idx.reserve(nq);
+    double lambda_sum = 0.0;
+    int lambda_cnt = 0;
     for (int f = 0; f < k_folds; ++f) {
         const auto f_sz = static_cast<Sz>(f);
         train_idx.clear();
@@ -357,12 +419,16 @@ EvalMetricsBlock summarize_eval_quads(
                 train_idx.push_back(i);
             }
         }
-        fit_fold_ridge(quads, train_idx, cols, invs, beta);
+        const double fold_lambda = fit_fold_ridge_with_lambda(quads, train_idx, cols, invs, beta);
         if (beta.empty()) {
             if (adjusted_quad_rates_out != nullptr) {
                 *adjusted_quad_rates_out = std::move(raw_rates);
             }
             return out;
+        }
+        if (fold_lambda >= 0.0) {
+            lambda_sum += fold_lambda;
+            ++lambda_cnt;
         }
         const Sz k = cols.size();
         for (Sz i = static_cast<Sz>(f); i < nq; i += static_cast<Sz>(k_folds)) {
@@ -407,13 +473,36 @@ EvalMetricsBlock summarize_eval_quads(
         adj.aivat_vr_factor = 1.0;
     }
 
+    if (aivat_diag_out != nullptr) {
+        double sst = 0.0;
+        double sse = 0.0;
+        compute_pl_oof_ss(raw_rates, adj_rates, sst, sse);
+        aivat_diag_out->oof_r2 = (sst > 1.0e-18) ? (1.0 - sse / sst) : 0.0;
+        aivat_diag_out->best_lambda =
+            (lambda_cnt > 0) ? (lambda_sum / static_cast<double>(lambda_cnt)) : -1.0;
+    }
     if (adjusted_quad_rates_out != nullptr) {
         *adjusted_quad_rates_out = std::move(adj_rates);
     }
     return adj;
 }
 
-EvalMetricsBlock combine_bidirectional_quads(
+EvalMetricsBlock summarize_eval_quads(
+    const std::vector<QuadEvalRecord>& quads,
+    double uma_lambda,
+    bool use_aivat,
+    std::vector<std::array<double, 4>>* adjusted_quad_rates_out
+) {
+    return summarize_eval_quads_with_diag(
+        quads,
+        uma_lambda,
+        use_aivat,
+        adjusted_quad_rates_out,
+        nullptr
+    );
+}
+
+EvalMetricsBlock combine_bidirectional_quads_with_diag(
     const std::vector<QuadEvalRecord>& quads_1v3,
     const std::vector<QuadEvalRecord>& quads_3v1_opp,
     double uma_lambda,
@@ -422,18 +511,30 @@ EvalMetricsBlock combine_bidirectional_quads(
     EvalMetricsBlock* out_3v1_opp,
     std::vector<std::array<double, 4>>* adjusted_net_rates_out,
     std::vector<std::array<double, 4>>* raw_net_rates_out,
-    bool indep_directions
+    bool indep_directions,
+    EvalAivatFitDiag* net_diag_out,
+    EvalAivatFitDiag* d1_diag_out,
+    EvalAivatFitDiag* d3_diag_out
 ) {
     std::vector<std::array<double, 4>> adj_1v3;
     std::vector<std::array<double, 4>> adj_3v1;
-    const EvalMetricsBlock s1 = summarize_eval_quads(quads_1v3, uma_lambda, use_aivat, &adj_1v3);
+    EvalAivatFitDiag d1_diag{};
+    EvalAivatFitDiag d3_diag{};
+    const EvalMetricsBlock s1 =
+        summarize_eval_quads_with_diag(quads_1v3, uma_lambda, use_aivat, &adj_1v3, &d1_diag);
     const EvalMetricsBlock s3 =
-        summarize_eval_quads(quads_3v1_opp, uma_lambda, use_aivat, &adj_3v1);
+        summarize_eval_quads_with_diag(quads_3v1_opp, uma_lambda, use_aivat, &adj_3v1, &d3_diag);
     if (out_1v3 != nullptr) {
         *out_1v3 = s1;
     }
     if (out_3v1_opp != nullptr) {
         *out_3v1_opp = s3;
+    }
+    if (d1_diag_out != nullptr) {
+        *d1_diag_out = d1_diag;
+    }
+    if (d3_diag_out != nullptr) {
+        *d3_diag_out = d3_diag;
     }
 
     const Sz n1 = quads_1v3.size();
@@ -575,6 +676,35 @@ EvalMetricsBlock combine_bidirectional_quads(
         net.aivat_vr_factor = 1.0;
     }
 
+    if (net_diag_out != nullptr) {
+        EvalAivatFitDiag nd{};
+        if (net.aivat_applied) {
+            if (d1_diag.best_lambda >= 0.0 && d3_diag.best_lambda >= 0.0) {
+                nd.best_lambda = 0.5 * (d1_diag.best_lambda + d3_diag.best_lambda);
+            } else if (d1_diag.best_lambda >= 0.0) {
+                nd.best_lambda = d1_diag.best_lambda;
+            } else if (d3_diag.best_lambda >= 0.0) {
+                nd.best_lambda = d3_diag.best_lambda;
+            }
+            if (indep_directions) {
+                double sst1 = 0.0;
+                double sse1 = 0.0;
+                double sst3 = 0.0;
+                double sse3 = 0.0;
+                compute_pl_oof_ss(raw_1v3, adj_1v3, sst1, sse1);
+                compute_pl_oof_ss(raw_3v1, adj_3v1, sst3, sse3);
+                const double sst = sst1 + sst3;
+                nd.oof_r2 = (sst > 1.0e-18) ? (1.0 - (sse1 + sse3) / sst) : 0.0;
+            } else {
+                double sst = 0.0;
+                double sse = 0.0;
+                compute_pl_oof_ss(raw_sym, adj_sym, sst, sse);
+                nd.oof_r2 = (sst > 1.0e-18) ? (1.0 - sse / sst) : 0.0;
+            }
+        }
+        *net_diag_out = nd;
+    }
+
     if (adjusted_net_rates_out != nullptr) {
         *adjusted_net_rates_out = std::move(adj_sym);
     }
@@ -582,6 +712,33 @@ EvalMetricsBlock combine_bidirectional_quads(
         *raw_net_rates_out = std::move(raw_sym);
     }
     return net;
+}
+
+EvalMetricsBlock combine_bidirectional_quads(
+    const std::vector<QuadEvalRecord>& quads_1v3,
+    const std::vector<QuadEvalRecord>& quads_3v1_opp,
+    double uma_lambda,
+    bool use_aivat,
+    EvalMetricsBlock* out_1v3,
+    EvalMetricsBlock* out_3v1_opp,
+    std::vector<std::array<double, 4>>* adjusted_net_rates_out,
+    std::vector<std::array<double, 4>>* raw_net_rates_out,
+    bool indep_directions
+) {
+    return combine_bidirectional_quads_with_diag(
+        quads_1v3,
+        quads_3v1_opp,
+        uma_lambda,
+        use_aivat,
+        out_1v3,
+        out_3v1_opp,
+        adjusted_net_rates_out,
+        raw_net_rates_out,
+        indep_directions,
+        nullptr,
+        nullptr,
+        nullptr
+    );
 }
 
 }  // namespace hydra3::v72

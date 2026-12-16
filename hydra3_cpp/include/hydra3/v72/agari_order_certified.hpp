@@ -9,7 +9,10 @@ namespace hydra3::v72 {
 
 // Exact mathematically certified Oorasu/endgame Agari ordering outcomes.
 //   - CertTop:    Every combinatorially reachable ura-dora count ends the game with Hero in 1st.
-//                 Valid on Tsumo (airtight) and non-dealer Ron (or dealer Ron without double-ron).
+//                 Valid on Tsumo (airtight) and Ron ONLY when double-ron is disabled (under
+//                 double/triple-ron rules, non-dealer and dealer Ron can both be invalidated by
+//                 Triple-Ron Sanchahou abort, Double-Ron Kamicha kyotaku/honba head-bump, or
+//                 Dealer-Ron renchan).
 //   - CertBottom: Every combinatorially reachable ura-dora count ends the game with Hero in 4th.
 //                 STRICTLY Tsumo-only with live_wall > 0 (never on Ron due to Double-Ron and
 //                 permanent pass-furiten asymmetry).
@@ -307,9 +310,11 @@ MAHCU_HD inline AgariCert agari_certify_win(
         }
         return AgariCert::None;
     }
-    // Ron: CERT_TOP is mathematically airtight for non-dealer Ron (and dealer Ron when double-ron
-    // is disabled). NEVER certify CERT_BOTTOM on Ron due to Double-Ron / permanent pass-furiten!
-    if (all_end_top && (!hero_is_dlr || !rules.allow_double_ron)) {
+    // Ron: CERT_TOP is gated strictly on !rules.allow_double_ron. When double/triple-ron is
+    // enabled (e.g., Tenhou Houou), non-dealer and dealer Ron can both be invalidated by
+    // Triple-Ron Sanchahou abort, Double-Ron Kamicha kyotaku/honba head-bump, or Dealer-Ron
+    // renchan. NEVER certify CERT_BOTTOM on Ron due to Double-Ron / permanent pass-furiten!
+    if (all_end_top && !rules.allow_double_ron) {
         return AgariCert::CertTop;
     }
     return AgariCert::None;

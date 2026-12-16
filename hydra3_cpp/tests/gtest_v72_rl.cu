@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -5329,7 +5331,7 @@ TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
     EXPECT_EQ(s1.nonfinite_steps, 0ULL);
     EXPECT_EQ(s1.tv_pend_overflow, 0ULL);
     EXPECT_GT(s1.last_actor_loss_b1, 0.0F);
-    EXPECT_GT(s1.last_actor_loss_rk4, 0.0F);
+    EXPECT_FLOAT_EQ(s1.last_actor_loss_rk4, 0.0F);
     EXPECT_GT(s1.last_actor_grad_norm_a, 0.0F);
     EXPECT_GT(s1.last_actor_grad_norm_b, 0.0F);
     EXPECT_GT(s1.last_critic_grad_norm_a, 0.0F);
@@ -5338,6 +5340,7 @@ TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
     EXPECT_TRUE(std::isfinite(s1.last_critic_bias));
     EXPECT_GT(s1.last_actor_ema_rel_diff, 0.0F);
     EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.eval_ema.safetensors"));
     EXPECT_TRUE(std::filesystem::exists(out_dir + "/privq.ema.safetensors"));
 
     // Seamless resume at --start-gen 3 --gens 3 loading actor.ema + privq.ema!
@@ -5367,6 +5370,374 @@ TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
     EXPECT_NE(last_line.find("\"actor/loss_b1\":"), std::string::npos);
     EXPECT_NE(last_line.find("\"tv_pend_overflow\":0"), std::string::npos);
     mf.close();
+    std::filesystem::remove_all(out_dir, rm_ec);
+}
+
+TEST(V72Rl, V72Def7DistQRank4MaskedSlotNanSafety) {
+    using namespace hydra3::v72;
+    V72ModelConfig qcfg = v72_make_priv_qcritic_for(v72_fast_12m_config());
+    qcfg.enable_dist_q_rank4 = true;
+    qcfg.enable_event_gru = false;
+    V72ModelParams privq;
+    privq.allocate_and_init(qcfg, 72707ULL, false, true);
+
+    constexpr int B = 4;
+    const std::vector<std::uint8_t> h_lc = {3U, 4U, 2U, 3U};
+    const std::vector<U32> h_off = {0U, 3U, 7U, 9U};
+    constexpr int TC = 12;
+
+    V72ModelWorkspace ws;
+    ws.allocate(qcfg, B, TC, false, true);
+
+    std::mt19937 rng(72709U);
+    std::normal_distribution<float> nd(0.0F, 0.3F);
+    std::vector<__nv_bfloat16> h_tok(
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(kV72PrivWireFloats)
+    );
+    for (auto& x : h_tok) {
+        x = __float2bfloat16(nd(rng));
+    }
+    std::vector<std::int8_t> h_desc(
+        static_cast<std::size_t>(TC) * 16U,
+        static_cast<std::int8_t>(-1)
+    );
+    for (int b = 0; b < B; ++b) {
+        const U32 off = h_off[static_cast<std::size_t>(b)];
+        const int lc = static_cast<int>(h_lc[static_cast<std::size_t>(b)]);
+        for (int k = 0; k < lc; ++k) {
+            std::int8_t* row =
+                h_desc.data() + static_cast<std::size_t>(off + static_cast<U32>(k)) * 16U;
+            row[0] = static_cast<std::int8_t>(k);
+            row[1] = static_cast<std::int8_t>((b + k) % 13);
+            row[2] = static_cast<std::int8_t>(k % 4);
+            row[3] = static_cast<std::int8_t>((b * 3 + k) % 34);
+            row[4] = static_cast<std::int8_t>(k & 1);
+            row[7] = static_cast<std::int8_t>((k * 2) % 34);
+            row[11] = 0;
+        }
+    }
+
+    std::vector<float> h_mask(static_cast<std::size_t>(TC), 0.0F);
+    std::vector<float> h_qt_clean(static_cast<std::size_t>(TC), 0.0F);
+    std::vector<float> h_qrk4_clean(static_cast<std::size_t>(TC) * 4U, 0.0F);
+    std::vector<float> h_qopp_clean(static_cast<std::size_t>(TC) * 12U, 0.0F);
+    for (int b = 0; b < B; ++b) {
+        const std::size_t c = static_cast<std::size_t>(h_off[static_cast<std::size_t>(b)]);
+        h_mask[c] = 1.0F;
+        h_qt_clean[c] = 0.25F * static_cast<float>(b - 1);
+        h_qrk4_clean[c * 4U + 0U] = 0.40F;
+        h_qrk4_clean[c * 4U + 1U] = 0.30F;
+        h_qrk4_clean[c * 4U + 2U] = 0.20F;
+        h_qrk4_clean[c * 4U + 3U] = 0.10F;
+        for (int opp = 0; opp < 3; ++opp) {
+            h_qopp_clean[c * 12U + static_cast<std::size_t>(opp) * 4U + 0U] = 0.25F;
+            h_qopp_clean[c * 12U + static_cast<std::size_t>(opp) * 4U + 1U] = 0.25F;
+            h_qopp_clean[c * 12U + static_cast<std::size_t>(opp) * 4U + 2U] = 0.25F;
+            h_qopp_clean[c * 12U + static_cast<std::size_t>(opp) * 4U + 3U] = 0.25F;
+        }
+    }
+
+    // Poison all masked (mask == 0.0F) target slots with NaN and +Inf to prove V72-DEF-7 safety!
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    std::vector<float> h_qt_poison = h_qt_clean;
+    std::vector<float> h_qrk4_poison = h_qrk4_clean;
+    std::vector<float> h_qopp_poison = h_qopp_clean;
+    for (std::size_t c = 0U; c < static_cast<std::size_t>(TC); ++c) {
+        if (h_mask[c] > 0.0F) {
+            continue;
+        }
+        h_qt_poison[c] = ((c & 1U) != 0U) ? qnan : pinf;
+        for (std::size_t k = 0U; k < 4U; ++k) {
+            h_qrk4_poison[c * 4U + k] = ((k & 1U) != 0U) ? pinf : qnan;
+        }
+        for (std::size_t k = 0U; k < 12U; ++k) {
+            h_qopp_poison[c * 12U + k] = ((k & 1U) != 0U) ? qnan : pinf;
+        }
+    }
+
+    __nv_bfloat16* d_tok = nullptr;
+    std::int8_t* d_desc = nullptr;
+    U32* d_off = nullptr;
+    std::uint8_t* d_lc = nullptr;
+    float *d_mask = nullptr, *d_qt = nullptr, *d_qrk4 = nullptr, *d_qopp = nullptr;
+    float* d_loss7 = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_tok, h_tok.size() * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, h_off.size() * sizeof(U32)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, h_lc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_mask, h_mask.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_qt, h_qt_clean.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_qrk4, h_qrk4_clean.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_qopp, h_qopp_clean.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_loss7, 7U * sizeof(float)), cudaSuccess);
+
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_tok,
+            h_tok.data(),
+            h_tok.size() * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_off, h_off.data(), h_off.size() * sizeof(U32), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_mask, h_mask.data(), h_mask.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+
+    auto run_bwd = [&](const std::vector<float>& qt,
+                       const std::vector<float>& qrk4,
+                       const std::vector<float>& qopp,
+                       std::vector<float>& loss_out,
+                       std::vector<float>& grad_out) {
+        ASSERT_EQ(
+            cudaMemcpy(d_qt, qt.data(), qt.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_qrk4, qrk4.data(), qrk4.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_qopp, qopp.data(), qopp.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemset(d_loss7, 0, 7U * sizeof(float)), cudaSuccess);
+        privq.zero_grad(nullptr);
+
+        V72ForwardInput fin{};
+        fin.batch = B;
+        fin.total_cands = TC;
+        fin.tokens_bf16 = d_tok;
+        fin.desc_i8 = d_desc;
+        fin.offsets = d_off;
+        fin.legal_count = d_lc;
+        V72ForwardOutput fout{};
+        v72_model_forward(privq, ws, fin, fout, true, nullptr);
+
+        V72LossTargets tgt{};
+        tgt.q_targets = d_qt;
+        tgt.q_mask = d_mask;
+        tgt.q_weight = 1.5F;
+        tgt.q_rank4_soft_targets = d_qrk4;
+        tgt.q_rank4_mask = d_mask;
+        tgt.q_rank4_weight = 0.25F;
+        tgt.q_rank4_opp_soft_targets = d_qopp;
+        tgt.q_rank4_opp_mask = d_mask;
+        tgt.rank4_weight = 0.0F;
+        tgt.hlgauss_weight = 0.0F;
+        tgt.b1_weight = 0.0F;
+        tgt.b2_wait_weight = 0.0F;
+        tgt.b2_danger_weight = 0.0F;
+        v72_model_backward_and_loss(privq, ws, fin, tgt, d_loss7, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        loss_out.assign(7U, 0.0F);
+        grad_out.assign(privq.total_numel, 0.0F);
+        ASSERT_EQ(
+            cudaMemcpy(loss_out.data(), d_loss7, 7U * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                grad_out.data(),
+                privq.grad_f32,
+                privq.total_numel * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+    };
+
+    std::vector<float> loss_clean, grad_clean, loss_poison, grad_poison;
+    run_bwd(h_qt_clean, h_qrk4_clean, h_qopp_clean, loss_clean, grad_clean);
+    run_bwd(h_qt_poison, h_qrk4_poison, h_qopp_poison, loss_poison, grad_poison);
+
+    EXPECT_GT(loss_clean[1], 0.0F);
+    for (std::size_t i = 0U; i < 7U; ++i) {
+        EXPECT_TRUE(std::isfinite(loss_poison[i])) << "loss slot " << i;
+        EXPECT_NEAR(loss_poison[i], loss_clean[i], 1.0e-5F) << "loss slot " << i;
+    }
+    float max_diff = 0.0F;
+    for (std::size_t i = 0U; i < privq.total_numel; ++i) {
+        ASSERT_TRUE(std::isfinite(grad_poison[i])) << "nonfinite grad at " << i;
+        max_diff = std::max(max_diff, std::fabs(grad_poison[i] - grad_clean[i]));
+    }
+    EXPECT_LE(max_diff, 1.0e-5F);
+
+    static_cast<void>(cudaFree(d_tok));
+    static_cast<void>(cudaFree(d_desc));
+    static_cast<void>(cudaFree(d_off));
+    static_cast<void>(cudaFree(d_lc));
+    static_cast<void>(cudaFree(d_mask));
+    static_cast<void>(cudaFree(d_qt));
+    static_cast<void>(cudaFree(d_qrk4));
+    static_cast<void>(cudaFree(d_qopp));
+    static_cast<void>(cudaFree(d_loss7));
+}
+
+TEST(V72Rl, CkptMetadataInitEmaOptStateResumeAndTelemetryKeys) {
+    using namespace hydra3::v72;
+    // 1. Direct helper check for build_v72_ckpt_metadata required keys
+    V72CkptMetaInfo mi{};
+    mi.arch = "fast12m";
+    mi.utility_mode = "arena";
+    mi.gen = 7;
+    mi.total_decisions = 12345ULL;
+    mi.wire_cols = kV72PrivWireWidth;
+    mi.is_ema = true;
+    mi.privq_factorization_a = true;
+    const auto meta_map = build_v72_ckpt_metadata(mi);
+    EXPECT_EQ(meta_map.at("backend"), "cuda");
+    EXPECT_EQ(meta_map.at("arch"), "fast12m");
+    EXPECT_FALSE(meta_map.at("git_sha").empty());
+    EXPECT_EQ(meta_map.at("is_ema"), "1");
+    EXPECT_EQ(meta_map.at("gen"), "7");
+    EXPECT_EQ(meta_map.at("total_decisions"), "12345");
+    EXPECT_EQ(meta_map.at("utility_mode"), "arena");
+    EXPECT_EQ(meta_map.at("privq_factorization_a"), "1");
+    EXPECT_EQ(meta_map.at("wire_cols"), "128");
+
+    // 2. 2-gen run verifying __metadata__, opt_state.bin, eval_ema, and new telemetry keys
+    const std::string out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_wp34_resume");
+    std::error_code rm_ec;
+    std::filesystem::remove_all(out_dir, rm_ec);
+
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.out_dir = out_dir;
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.gens = 2;
+    cfg.start_gen = 1;
+    cfg.games = 16;
+    cfg.horizon = 6;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 3;
+    cfg.ema_beta = 0.90F;
+    cfg.eval_ema_beta = 0.98F;
+    cfg.dist_q_rank4 = true;
+    cfg.privq_factorization_a = true;
+    cfg.save_every = 2;
+    cfg.log_every = 1;
+    cfg.seed = 72911ULL;
+
+    const V72RlSummary s1 = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s1.gens_done, 2);
+    EXPECT_FALSE(s1.preempted);
+    EXPECT_GT(s1.last_event_gru_norm, 0.0F);
+    EXPECT_TRUE(std::isfinite(s1.last_critic_ev_east));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_ev_south));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_ev_s4));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_bias_east));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_bias_south));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_bias_s4));
+    EXPECT_TRUE(std::isfinite(s1.last_ent_disc));
+    EXPECT_TRUE(std::isfinite(s1.last_ent_riichi));
+    EXPECT_TRUE(std::isfinite(s1.last_ent_meld));
+    EXPECT_TRUE(std::isfinite(s1.last_ent_other));
+
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.latest.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.eval_ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/privq.latest.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/privq.ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/opt_state.bin"));
+
+    auto read_st_hdr = [](const std::string& path) {
+        std::ifstream ifs(path, std::ios::binary);
+        EXPECT_TRUE(ifs.is_open()) << path;
+        std::uint64_t hlen = 0ULL;
+        ifs.read(reinterpret_cast<char*>(&hlen), 8);
+        std::string hdr(static_cast<std::size_t>(hlen), '\0');
+        ifs.read(hdr.data(), static_cast<std::streamsize>(hlen));
+        ifs.close();
+        return hdr;
+    };
+    const std::string act_lat_hdr = read_st_hdr(out_dir + "/actor.latest.safetensors");
+    const std::string act_ema_hdr = read_st_hdr(out_dir + "/actor.ema.safetensors");
+    const std::string prq_ema_hdr = read_st_hdr(out_dir + "/privq.ema.safetensors");
+    EXPECT_NE(act_lat_hdr.find("\"__metadata__\":"), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"backend\":\"cuda\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"arch\":\"fast12m\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"is_ema\":\"0\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"gen\":\"2\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"utility_mode\":\"tenhou\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"privq_factorization_a\":\"1\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"wire_cols\":\"112\""), std::string::npos);
+    EXPECT_NE(act_ema_hdr.find("\"is_ema\":\"1\""), std::string::npos);
+    EXPECT_NE(act_ema_hdr.find("\"wire_cols\":\"112\""), std::string::npos);
+    EXPECT_NE(prq_ema_hdr.find("\"is_ema\":\"1\""), std::string::npos);
+    EXPECT_NE(prq_ema_hdr.find("\"wire_cols\":\"128\""), std::string::npos);
+
+    {
+        std::ifstream mf(out_dir + "/metrics.jsonl");
+        ASSERT_TRUE(mf.is_open());
+        std::string line, last_line;
+        while (std::getline(mf, line)) {
+            if (!line.empty()) {
+                last_line = line;
+            }
+        }
+        mf.close();
+        EXPECT_NE(last_line.find("\"critic_ev_east\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"critic_ev_south\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"critic_ev_s4\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"critic_bias_east\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"critic_bias_south\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"critic_bias_s4\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"ent_disc\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"ent_riichi\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"ent_meld\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"ent_other\":"), std::string::npos);
+        EXPECT_NE(last_line.find("\"event_gru_norm\":"), std::string::npos);
+    }
+
+    // 3. Separate --init-actor-ema + --init-privq-ema + --resume-opt-state round-trip
+    const std::string alt_ema_path = out_dir + "/alt_actor_ema.safetensors";
+    {
+        V72ModelParams alt_actor;
+        alt_actor.allocate_and_init(v72_actor_config_from_name("fast12m"), 99999ULL, false);
+        alt_actor.save_safetensors(alt_ema_path, false, &meta_map);
+    }
+    V72RlConfig cfg2 = cfg;
+    cfg2.from_scratch = false;
+    cfg2.init_actor_ckpt = out_dir + "/actor.latest.safetensors";
+    cfg2.init_actor_ema_ckpt = alt_ema_path;
+    cfg2.init_privq_ckpt = out_dir + "/privq.latest.safetensors";
+    cfg2.init_privq_ema_ckpt = out_dir + "/privq.ema.safetensors";
+    cfg2.resume_opt_state_path = out_dir + "/opt_state.bin";
+    cfg2.kl_ema_beta = 0.04F;
+    cfg2.kl_bc_beta = 0.0F;
+    cfg2.actor_anchor_wd = 0.0F;
+    cfg2.start_gen = 3;
+    cfg2.gens = 3;
+    const V72RlSummary s2 = run_v72_stage2a_ppo(cfg2);
+    EXPECT_EQ(s2.gens_done, 3);
+    EXPECT_EQ(s2.total_decisions, s1.total_decisions + 16ULL * 6ULL);
+    EXPECT_GT(s2.actor_opt_steps, s1.actor_opt_steps);
+    EXPECT_GT(s2.critic_opt_steps, s1.critic_opt_steps);
+    // Distinct alt_actor_ema produces non-trivial KL against actor.latest (not zero clone!)
+    EXPECT_GT(s2.last_kl_ema, 1.0e-4F);
+
+    // 4. Fail fast when opt_state.bin optimizer mode mismatches runtime config
+    V72RlConfig bad_opt = cfg2;
+    bad_opt.use_muon = true;
+    EXPECT_THROW(static_cast<void>(run_v72_stage2a_ppo(bad_opt)), std::runtime_error);
+
     std::filesystem::remove_all(out_dir, rm_ec);
 }
 

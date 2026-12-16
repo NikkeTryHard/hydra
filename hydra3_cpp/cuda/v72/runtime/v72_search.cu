@@ -1640,6 +1640,7 @@ void V72SearchEngine::init(
     mal(d_evlens_k_, K);
     mal(d_out_buf_, 383U);
     ck(cudaMallocHost(&h_out_pin_, 383U * sizeof(float)), "search pin out");
+    ck(cudaMallocHost(&h_world_valid_pin_, K * sizeof(std::uint8_t)), "search pin valid");
 }
 
 void V72SearchEngine::free_all() noexcept {
@@ -1670,6 +1671,10 @@ void V72SearchEngine::free_all() noexcept {
     if (h_out_pin_ != nullptr) {
         (void)cudaFreeHost(h_out_pin_);
         h_out_pin_ = nullptr;
+    }
+    if (h_world_valid_pin_ != nullptr) {
+        (void)cudaFreeHost(h_world_valid_pin_);
+        h_world_valid_pin_ = nullptr;
     }
     d_tables_ = {};
     max_worlds_ = 0;
@@ -1725,22 +1730,26 @@ V72SearchResult V72SearchEngine::eval_god_equation_from_q(
     return res;
 }
 
-V72SearchResult V72SearchEngine::search_decision(
+V72ForwardOutput V72SearchEngine::run_actor_forward_single_(
     const V72ModelParams& actor,
-    const V72ModelParams* privq_opt,
     const BNetV72Params* bnet_opt,
     const V72SearchStateInput& state,
     const V72SearchConfig& cfg,
+    int num_actions,
+    int evlen,
     cudaStream_t stream
 ) {
-    const int A = std::clamp(state.legal_count, 1, kMaxAct);
-    const int evlen = std::clamp(state.event_len, 0, kV72MaxEvents);
-
     // 1. Run 0-ply Actor forward (B=1) -> action_logits, detached encoded_bf16, B1_CD1 probs
-    v72_search_set_meta1_kernel<<<1U, 32U, 0U, stream>>>(d_off1_, d_lc1_, d_evlen1_, A, evlen);
+    v72_search_set_meta1_kernel<<<1U, 32U, 0U, stream>>>(
+        d_off1_,
+        d_lc1_,
+        d_evlen1_,
+        num_actions,
+        evlen
+    );
     V72ForwardInput fin_a{};
     fin_a.batch = 1;
-    fin_a.total_cands = A;
+    fin_a.total_cands = num_actions;
     fin_a.tokens_bf16 = state.tok_v72_pub_bf16;
     fin_a.desc_i8 = state.desc_i8;
     fin_a.offsets = d_off1_;
@@ -1756,6 +1765,116 @@ V72SearchResult V72SearchEngine::search_decision(
          (cfg.mode == V72SearchMode::Rung2BNet && bnet_opt != nullptr));
     V72ForwardOutput fout_a{};
     v72_model_forward(actor, ws_actor_, fin_a, fout_a, false, stream);
+    return fout_a;
+}
+
+void V72SearchEngine::sample_and_validate_worlds_impl_(
+    const V72ForwardOutput& fout_a,
+    const BNetV72Params* bnet_opt,
+    const V72SearchStateInput& state,
+    const V72SearchConfig& cfg,
+    int num_worlds,
+    cudaStream_t stream
+) {
+    // 2. Sample K conserved hidden worlds (Rung-1 B1_CD1 OR Rung-2 CUDA-Graphed B-Net v7.2)
+    if (cfg.mode == V72SearchMode::Rung2BNet && bnet_opt != nullptr) {
+        BNetSampleInput bsin{};
+        bsin.num_worlds = num_worlds;
+        bsin.broadcast_single_state = true;
+        bsin.enc_final_bf16 = fout_a.encoded_bf16;
+        bsin.row_sums_4 = state.row_sums_4;
+        bsin.col_sums_37 = state.col_sums_37;
+        bsin.forbid_4x37_opt = state.forbid_4x37_opt;
+        bsin.temperature = cfg.world_temp;
+        bsin.rng_seed = cfg.rng_seed;
+        bsin.worlds_out_4x37 = d_worlds_4x37_;
+        v72_bnet_sample_worlds(*bnet_opt, ws_bnet_, bsin, stream);
+    } else {
+        const float inv_wt = (cfg.world_temp > 1.0e-4F) ? (1.0F / cfg.world_temp) : 1.0F;
+        v72_search_b1_sample_worlds_kernel<<<
+            static_cast<unsigned int>((num_worlds + 31) / 32),
+            32U,
+            0U,
+            stream>>>(
+            {fout_a.b1_probs,
+             state.row_sums_4,
+             state.col_sums_37,
+             state.forbid_4x37_opt,
+             d_worlds_4x37_,
+             num_worlds,
+             inv_wt,
+             cfg.rng_seed}
+        );
+    }
+
+    // 2b. Enforce exact tile-conserved declared-riichi tenpai legality across all K worlds
+    //     (zero overhead when no opponent declared riichi; leaves already-tenpai hands untouched!).
+    v72_search_enforce_riichi_tenpai_kernel<<<
+        static_cast<unsigned int>((num_worlds + 3) / 4),
+        128U,
+        0U,
+        stream>>>(
+        {d_tables_,
+         state.tok_v72_pub_bf16,
+         state.forbid_4x37_opt,
+         d_worlds_4x37_,
+         d_world_valid_,
+         num_worlds,
+         cfg.rng_seed ^ 0xA24BAED4963EE407ULL}
+    );
+}
+
+int V72SearchEngine::sample_worlds_only(
+    const V72ModelParams& actor,
+    const BNetV72Params* bnet_opt,
+    const V72SearchStateInput& state,
+    const V72SearchConfig& cfg,
+    cudaStream_t stream
+) {
+    if (cfg.mode == V72SearchMode::Rung0 || cfg.num_worlds <= 0) {
+        last_q_kxa_ = nullptr;
+        return 0;
+    }
+    const int evlen = std::clamp(state.event_len, 0, kV72MaxEvents);
+    // World sampling (B-Net on encoded_bf16 or B1_CD1 on b1_probs) depends only on public state
+    // tokens and events, never on candidate descriptors; pass num_actions = 1 so Actor skips
+    // extra candidate scoring while leaving encoded_bf16 / b1_probs bit-identical.
+    const V72ForwardOutput fout_a =
+        run_actor_forward_single_(actor, bnet_opt, state, cfg, 1, evlen, stream);
+    const int K = std::clamp(cfg.num_worlds, 1, max_worlds_);
+    sample_and_validate_worlds_impl_(fout_a, bnet_opt, state, cfg, K, stream);
+    last_q_kxa_ = nullptr;
+    ck(cudaMemcpyAsync(
+           h_world_valid_pin_,
+           d_world_valid_,
+           static_cast<Sz>(K) * sizeof(std::uint8_t),
+           cudaMemcpyDeviceToHost,
+           stream
+       ),
+       "search d2h world valid");
+    ck(cudaStreamSynchronize(stream), "search sync world valid");
+    int invalid = 0;
+    for (int k = 0; k < K; ++k) {
+        if (h_world_valid_pin_[k] == 0U) {
+            ++invalid;
+        }
+    }
+    return invalid;
+}
+
+V72SearchResult V72SearchEngine::search_decision(
+    const V72ModelParams& actor,
+    const V72ModelParams* privq_opt,
+    const BNetV72Params* bnet_opt,
+    const V72SearchStateInput& state,
+    const V72SearchConfig& cfg,
+    cudaStream_t stream
+) {
+    const int A = std::clamp(state.legal_count, 1, kMaxAct);
+    const int evlen = std::clamp(state.event_len, 0, kV72MaxEvents);
+
+    const V72ForwardOutput fout_a =
+        run_actor_forward_single_(actor, bnet_opt, state, cfg, A, evlen, stream);
 
     const float* eff_eq_logits = (state.eq_logits_opt != nullptr)
         ? state.eq_logits_opt
@@ -1777,53 +1896,7 @@ V72SearchResult V72SearchEngine::search_decision(
     }
 
     const int K = std::clamp(cfg.num_worlds, 1, max_worlds_);
-
-    // 2. Sample K conserved hidden worlds (Rung-1 B1_CD1 OR Rung-2 CUDA-Graphed B-Net v7.2)
-    if (cfg.mode == V72SearchMode::Rung2BNet && bnet_opt != nullptr) {
-        BNetSampleInput bsin{};
-        bsin.num_worlds = K;
-        bsin.broadcast_single_state = true;
-        bsin.enc_final_bf16 = fout_a.encoded_bf16;
-        bsin.row_sums_4 = state.row_sums_4;
-        bsin.col_sums_37 = state.col_sums_37;
-        bsin.forbid_4x37_opt = state.forbid_4x37_opt;
-        bsin.temperature = cfg.world_temp;
-        bsin.rng_seed = cfg.rng_seed;
-        bsin.worlds_out_4x37 = d_worlds_4x37_;
-        v72_bnet_sample_worlds(*bnet_opt, ws_bnet_, bsin, stream);
-    } else {
-        const float inv_wt = (cfg.world_temp > 1.0e-4F) ? (1.0F / cfg.world_temp) : 1.0F;
-        v72_search_b1_sample_worlds_kernel<<<
-            static_cast<unsigned int>((K + 31) / 32),
-            32U,
-            0U,
-            stream>>>(
-            {fout_a.b1_probs,
-             state.row_sums_4,
-             state.col_sums_37,
-             state.forbid_4x37_opt,
-             d_worlds_4x37_,
-             K,
-             inv_wt,
-             cfg.rng_seed}
-        );
-    }
-
-    // 2b. Enforce exact tile-conserved declared-riichi tenpai legality across all K worlds
-    //     (zero overhead when no opponent declared riichi; leaves already-tenpai hands untouched!).
-    v72_search_enforce_riichi_tenpai_kernel<<<
-        static_cast<unsigned int>((K + 3) / 4),
-        128U,
-        0U,
-        stream>>>(
-        {d_tables_,
-         state.tok_v72_pub_bf16,
-         state.forbid_4x37_opt,
-         d_worlds_4x37_,
-         d_world_valid_,
-         K,
-         cfg.rng_seed ^ 0xA24BAED4963EE407ULL}
-    );
+    sample_and_validate_worlds_impl_(fout_a, bnet_opt, state, cfg, K, stream);
 
     const bool fact_a = mahcu::cuda_detail::get_packet_v72_priv_factorization_a_tls() ||
         model_cfg_has_fact_a(privq_opt);

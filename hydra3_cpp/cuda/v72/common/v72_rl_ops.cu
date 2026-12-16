@@ -788,6 +788,9 @@ __global__ void __launch_bounds__(256, 4) v72_scatter_chosen_q_targets_kernel(
     if (g >= batch) {
         return;
     }
+    if (v.hero_mask != nullptr && v.hero_mask[g] == 0U) {
+        return;
+    }
     if (v.mask_tv_heldout) {
         const int gs = (v.games_stride > 0) ? v.games_stride : batch;
         const int gl = g % gs;
@@ -1983,7 +1986,8 @@ __global__ void __launch_bounds__(256, 4) v72_regret_gauge_grad_kernel(RlRegretG
                              b % ((a.games_stride > 0) ? a.games_stride : a.batch),
                              (a.games_stride > 0) ? a.games_stride : a.batch
         );
-    if (heldout || lc < 2 || a.gauge_weight <= 0.0F || a.old_logp == nullptr) {
+    const bool nonhero = (a.hero_mask != nullptr) && (a.hero_mask[b] == 0U);
+    if (heldout || nonhero || lc < 2 || a.gauge_weight <= 0.0F || a.old_logp == nullptr) {
         for (int k = 0; k < lc; ++k) {
             a.regret_grad_out[off + static_cast<U32>(k)] = 0.0F;
         }
@@ -2112,9 +2116,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
 
     if (lane == 0) {
         const mahcu::LaneRolloutMeta& mp = a.meta_pre_b[g];
+        const bool is_hero = (a.hero_mask_b == nullptr) || (a.hero_mask_b[g] != 0U);
         const int lc = static_cast<int>(a.lc_b[g]);
         const int ch = static_cast<int>(a.chosen_idx_b[g]);
-        if (mp.done == 0U && lc >= 2 && ch >= 0 && ch < lc) {
+        if (is_hero && mp.done == 0U && lc >= 2 && ch >= 0 && ch < lc) {
             seat_v = static_cast<std::uint8_t>(mp.current_player & 3);
             ch_v = ch;
             off_v = a.offsets_b[g];
@@ -2159,27 +2164,9 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
                             w += 3.0F;
                         }
                     }
-                    if (a.beh_logp_c != nullptr && a.q_priv_c != nullptr) {
-                        int top_pi = 0;
-                        int top_q = 0;
-                        float best_pi = a.beh_logp_c[off_v];
-                        float best_q = a.q_priv_c[off_v];
-                        for (int k = 1; k < lc; ++k) {
-                            const float lp = a.beh_logp_c[off_v + static_cast<U32>(k)];
-                            const float qv = a.q_priv_c[off_v + static_cast<U32>(k)];
-                            if (lp > best_pi) {
-                                best_pi = lp;
-                                top_pi = k;
-                            }
-                            if (qv > best_q) {
-                                best_q = qv;
-                                top_q = k;
-                            }
-                        }
-                        if (top_pi != top_q) {
-                            w += 4.0F;  // Actor-critic disagreement
-                        }
-                    }
+                    // Strictly public-state priority capped at w_t <= 8 (eliminates top_pi!=top_q
+                    // Q_priv Winner's Curse selection bias and pending pool overflow).
+                    w = fminf(w, 8.0F);
                 }
                 p_cap = fminf(1.0F, fmaxf(0.0F, a.c_tv * w));
             }
@@ -2193,11 +2180,20 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
             );
             if (u < p_cap) {
                 // Non-underflowing atomicCAS pop from lock-free pool stack (capture-only phase).
-                int cur_top = *a.d_free_top;
+                // Physically split held-out calib_free_stack prevents training overflow from
+                // starving held-out ((g&7)==0) calibration captures.
+                const bool split_pool =
+                    (a.calib_free_stack != nullptr && a.d_calib_free_top != nullptr &&
+                     a.calib_pend_cap > 0 && a.calib_pend_cap < a.pend_cap);
+                int* const stack_ptr =
+                    (heldout_lane && split_pool) ? a.calib_free_stack : a.free_stack;
+                int* const top_ptr =
+                    (heldout_lane && split_pool) ? a.d_calib_free_top : a.d_free_top;
+                int cur_top = *top_ptr;
                 while (cur_top > 0) {
-                    const int prev = atomicCAS(a.d_free_top, cur_top, cur_top - 1);
+                    const int prev = atomicCAS(top_ptr, cur_top, cur_top - 1);
                     if (prev == cur_top) {
-                        slot_id = a.free_stack[cur_top - 1];
+                        slot_id = stack_ptr[cur_top - 1];
                         break;
                     }
                     cur_top = prev;
@@ -2353,9 +2349,17 @@ __global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCom
         }
         __syncwarp(kFullMask);
         if (lane == 0) {
-            const int pos = atomicAdd(a.d_free_top, 1);
-            if (pos >= 0 && pos < a.pend_cap) {
-                a.free_stack[pos] = cur_slot;
+            const bool split_pool =
+                (a.calib_free_stack != nullptr && a.d_calib_free_top != nullptr &&
+                 a.calib_pend_cap > 0 && a.calib_pend_cap < a.pend_cap);
+            int* const stack_ptr = (heldout_lane && split_pool) ? a.calib_free_stack : a.free_stack;
+            int* const top_ptr = (heldout_lane && split_pool) ? a.d_calib_free_top : a.d_free_top;
+            const int stack_cap = split_pool
+                ? (heldout_lane ? a.calib_pend_cap : (a.pend_cap - a.calib_pend_cap))
+                : a.pend_cap;
+            const int pos = atomicAdd(top_ptr, 1);
+            if (pos >= 0 && pos < stack_cap) {
+                stack_ptr[pos] = cur_slot;
             }
         }
         cur_slot = next_slot;
@@ -2577,16 +2581,18 @@ __global__ void __launch_bounds__(kThreads, 2) v72_aivat_rl_accum_gram_kernel(Rl
             (a.score_wt_tb != nullptr) ? static_cast<double>(fmaxf(0.0F, a.score_wt_tb[idx])) : 1.0;
         if (is_hero && omega > 0.0) {
             float target_adv = a.adv_out_tb[idx] - aivat_trace;
-            if (a.q_chosen_tb != nullptr && a.v_exp_tb != nullptr &&
-                (a.dr_use_cstar || a.dr_alpha_q > 0.0F)) {
+            if (a.q_chosen_tb != nullptr && a.v_exp_tb != nullptr && a.dr_alpha_q > 0.0F) {
                 const int cat =
                     (a.cat_win_tb != nullptr) ? static_cast<int>(a.cat_win_tb[idx] & 3U) : 0;
-                const float w_q = a.dr_use_cstar ? a.dr_cstar_cat[cat] : a.dr_alpha_q;
-                float a_q_ch = a.q_chosen_tb[idx] - a.v_exp_tb[idx];
-                if (a.dr_adv_clip > 0.0F) {
-                    a_q_ch = fminf(a.dr_adv_clip, fmaxf(-a.dr_adv_clip, a_q_ch));
+                const float w_q =
+                    a.dr_use_cstar ? fminf(a.dr_alpha_q, a.dr_cstar_cat[cat]) : a.dr_alpha_q;
+                if (w_q > 0.0F) {
+                    float a_q_ch = a.q_chosen_tb[idx] - a.v_exp_tb[idx];
+                    if (a.dr_adv_clip > 0.0F) {
+                        a_q_ch = fminf(a.dr_adv_clip, fmaxf(-a.dr_adv_clip, a_q_ch));
+                    }
+                    target_adv -= w_q * a_q_ch;
                 }
-                target_adv -= w_q * a_q_ch;
             }
             const double w_xd = (lane < K) ? (omega * static_cast<double>(x_c)) : 0.0;
             for (int j = 0; j < K; ++j) {
@@ -2629,7 +2635,8 @@ __global__ void __launch_bounds__(256, 4) v72_imag_deal_stamp_lambda_kernel(
         return;
     }
     const int g = a.kd_g[k];
-    const int lid = static_cast<int>(a.lane_lid_b[g]);
+    const int raw_lid = static_cast<int>(a.lane_lid_b[g]);
+    const int lid = (raw_lid < 0) ? 0 : ((raw_lid > 4) ? 4 : raw_lid);
     const float lnorm = fminf(1.5F, fmaxf(0.0F, a.lane_lambda_b[g] * (1.0F / 12.0F)));
     const std::uint16_t one_u16 = __bfloat16_as_ushort(__float2bfloat16(1.0F));
     const std::uint16_t zero_u16 = __bfloat16_as_ushort(__float2bfloat16(0.0F));
@@ -2637,10 +2644,12 @@ __global__ void __launch_bounds__(256, 4) v72_imag_deal_stamp_lambda_kernel(
     std::uint16_t* r_priv = a.tok_priv_bf16 +
         (static_cast<Sz>(k) * static_cast<Sz>(kV72SeqLen) + 38U) *
             static_cast<Sz>(kV72PrivWireWidth);
+    // Zero-all then indexed store avoids nvcc/ptxas 12.9 sm_90a VIMNMX.RELU predicate clobber.
 #pragma unroll
     for (int i = 0; i < 5; ++i) {
-        r_priv[81 + i] = (i == lid) ? one_u16 : zero_u16;
+        r_priv[81 + i] = zero_u16;
     }
+    r_priv[81 + lid] = one_u16;
     r_priv[86] = val_u16;
 }
 
@@ -2731,7 +2740,10 @@ __global__ void __launch_bounds__(256, 4) v72_mask_tv_heldout_critic_targets_ker
     int horizon,
     int games,
     float* rank4_soft_tb16,
-    float* hlgauss_mask_tb
+    float* hlgauss_mask_tb,
+    bool do_tv_heldout,
+    const std::uint8_t* hero_mask_tb,
+    std::uint8_t* chosen_idx_tb
 ) {
     const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int total = horizon * games;
@@ -2739,7 +2751,9 @@ __global__ void __launch_bounds__(256, 4) v72_mask_tv_heldout_critic_targets_ker
         return;
     }
     const int g = idx % games;
-    if (!rl_tv_is_heldout_lane(g, games)) {
+    const bool is_tv_ho = do_tv_heldout && rl_tv_is_heldout_lane(g, games);
+    const bool is_nonhero = (hero_mask_tb != nullptr) && (hero_mask_tb[idx] == 0U);
+    if (!is_tv_ho && !is_nonhero) {
         return;
     }
     if (hlgauss_mask_tb != nullptr) {
@@ -2751,6 +2765,148 @@ __global__ void __launch_bounds__(256, 4) v72_mask_tv_heldout_critic_targets_ker
         for (int k = 0; k < 16; ++k) {
             dst[k] = 0.0F;
         }
+    }
+    if (chosen_idx_tb != nullptr && is_nonhero) {
+        chosen_idx_tb[idx] = 255U;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_mask_nonhero_actor_aux_kernel(
+    RlMaskNonHeroActorAuxArgs a
+) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = a.horizon * a.games;
+    if (idx >= total || a.hero_mask_tb == nullptr || a.hero_mask_tb[idx] != 0U) {
+        return;
+    }
+    const Sz idx_u = static_cast<Sz>(idx);
+    if (a.b1_rows_tb4 != nullptr) {
+        float* r = a.b1_rows_tb4 + idx_u * 4U;
+        r[0] = r[1] = r[2] = r[3] = 0.0F;
+    }
+    if (a.b1_cols_tb37 != nullptr) {
+        float* c = a.b1_cols_tb37 + idx_u * 37U;
+        for (int k = 0; k < 37; ++k) {
+            c[k] = 0.0F;
+        }
+    }
+    if (a.b1_counts_tb148 != nullptr) {
+        float* t = a.b1_counts_tb148 + idx_u * 148U;
+        for (int k = 0; k < 148; ++k) {
+            t[k] = 0.0F;
+        }
+    }
+    if (a.b2_wait_tb102 != nullptr) {
+        float* bw = a.b2_wait_tb102 + idx_u * 102U;
+        for (int k = 0; k < 102; ++k) {
+            bw[k] = -1.0F;
+        }
+    }
+    if (a.b2_danger_tb102 != nullptr) {
+        float* bd = a.b2_danger_tb102 + idx_u * 102U;
+        for (int k = 0; k < 102; ++k) {
+            bd[k] = -1.0F;
+        }
+    }
+    if (a.rank4_soft_tb16 != nullptr) {
+        float* rk = a.rank4_soft_tb16 + idx_u * 16U;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            rk[k] = 0.0F;
+        }
+    }
+    if (a.hlgauss_mask_tb != nullptr) {
+        a.hlgauss_mask_tb[idx] = 0.0F;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads, 4) v72_accum_decoupled_cstar_kernel(
+    RlDecoupledCstarArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    const int total = a.horizon * a.games;
+    if (idx >= total) {
+        return;
+    }
+    if ((a.valid_tb != nullptr && a.valid_tb[idx] == 0U) ||
+        (a.hero_mask_tb != nullptr && a.hero_mask_tb[idx] == 0U)) {
+        return;
+    }
+    const int lc = static_cast<int>(a.lc_tb[idx]);
+    const int chosen = static_cast<int>(a.chosen_idx_tb[idx]);
+    if (lc < 2 || chosen < 0 || chosen >= lc) {
+        return;
+    }
+    const int t = idx / a.games;
+    const int g = idx - t * a.games;
+    const Sz cand_base =
+        static_cast<Sz>(t) * static_cast<Sz>(a.cap_cands) + static_cast<Sz>(a.offsets_tb[idx]);
+
+    float old_p_sum = 0.0F;
+    float q_weighted = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const float p = expf(a.old_logp_tc[cand_base + static_cast<Sz>(k)]);
+        old_p_sum += p;
+        q_weighted += p * a.q_priv_tc[cand_base + static_cast<Sz>(k)];
+    }
+    old_p_sum = warp_sum(old_p_sum);
+    q_weighted = warp_sum(q_weighted);
+    const float inv_p_sum = (old_p_sum > 1.0e-30F) ? (1.0F / old_p_sum) : 0.0F;
+    const float b_q = q_weighted * inv_p_sum;
+
+    // Action-independent V_state baseline eliminates the +0.50 pure-noise PrivQ c* bias.
+    float v_state = 0.0F;
+    if (a.v_rk4_act_tb4 != nullptr) {
+        const bool has_lane_lam = (a.lane_lambda_b != nullptr);
+        const float lam = has_lane_lam ? a.lane_lambda_b[g] : a.uma_lambda;
+        const V72PayoffVec pv = rl_payoff_vec_dev(a.utility_mode, lam, has_lane_lam);
+        const float* vr = a.v_rk4_act_tb4 + static_cast<Sz>(idx) * 4U;
+        v_state = vr[0] * pv.u[0] + vr[1] * pv.u[1] + vr[2] * pv.u[2] + vr[3] * pv.u[3];
+    }
+    const float a_scale = (a.adv_scale > 0.0F) ? a.adv_scale : 1.0F;
+    const float adv_state = (a.adv_tb[idx] + a.v_exp_tb[idx] - v_state) * a_scale;
+
+    float sum_g_cv = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const float p = expf(a.old_logp_tc[cand_base + static_cast<Sz>(k)]) * inv_p_sum;
+        float a_q = (a.q_priv_tc[cand_base + static_cast<Sz>(k)] - b_q) * a_scale;
+        if (a.adv_clip > 0.0F) {
+            a_q = fminf(a.adv_clip, fmaxf(-a.adv_clip, a_q));
+        }
+        float g_cv_lp = -p * a_q;
+        if (k == chosen) {
+            g_cv_lp += a_q;
+        }
+        sum_g_cv += g_cv_lp;
+    }
+    sum_g_cv = warp_sum(sum_g_cv);
+
+    float dot_neg_uv = 0.0F;
+    float dot_vv = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const float p = expf(a.old_logp_tc[cand_base + static_cast<Sz>(k)]) * inv_p_sum;
+        float a_q = (a.q_priv_tc[cand_base + static_cast<Sz>(k)] - b_q) * a_scale;
+        if (a.adv_clip > 0.0F) {
+            a_q = fminf(a.adv_clip, fmaxf(-a.adv_clip, a_q));
+        }
+        float g_cv_lp = -p * a_q;
+        if (k == chosen) {
+            g_cv_lp += a_q;
+        }
+        const float u_est = -adv_state * (((k == chosen) ? 1.0F : 0.0F) - p);
+        const float v_a = g_cv_lp - p * sum_g_cv;
+        dot_neg_uv += (-u_est) * v_a;
+        dot_vv += v_a * v_a;
+    }
+    dot_neg_uv = warp_sum(dot_neg_uv);
+    dot_vv = warp_sum(dot_vv);
+
+    if (lane == 0) {
+        const int cat = (a.cat_win_tb != nullptr) ? static_cast<int>(a.cat_win_tb[idx] & 3U) : 0;
+        atomicAdd(&a.cstar_stats8_out[cat], dot_neg_uv);
+        atomicAdd(&a.cstar_stats8_out[4 + cat], dot_vv);
     }
 }
 
@@ -3349,18 +3505,56 @@ void launch_v72_mask_tv_heldout_critic_targets(
     int games,
     float* rank4_soft_tb16,
     float* hlgauss_mask_tb,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool mask_tv_heldout,
+    const std::uint8_t* hero_mask_tb,
+    std::uint8_t* chosen_idx_tb
 ) {
     const int total = horizon * games;
-    if (total <= 0 || games < 2 || (rank4_soft_tb16 == nullptr && hlgauss_mask_tb == nullptr)) {
+    const bool do_tv = mask_tv_heldout && (games >= 2);
+    if (total <= 0 || (!do_tv && hero_mask_tb == nullptr) ||
+        (rank4_soft_tb16 == nullptr && hlgauss_mask_tb == nullptr && chosen_idx_tb == nullptr)) {
         return;
     }
     v72_mask_tv_heldout_critic_targets_kernel<<<
         static_cast<unsigned int>((total + 255) / 256),
         256U,
         0U,
-        stream>>>(horizon, games, rank4_soft_tb16, hlgauss_mask_tb);
+        stream>>>(
+        horizon,
+        games,
+        rank4_soft_tb16,
+        hlgauss_mask_tb,
+        do_tv,
+        hero_mask_tb,
+        chosen_idx_tb
+    );
     ck_launch(cudaGetLastError(), "v72_mask_tv_heldout_critic_targets");
+}
+
+void launch_v72_mask_nonhero_actor_aux(const RlMaskNonHeroActorAuxArgs& a, cudaStream_t stream) {
+    const int total = a.horizon * a.games;
+    if (total <= 0 || a.hero_mask_tb == nullptr) {
+        return;
+    }
+    v72_mask_nonhero_actor_aux_kernel<<<
+        static_cast<unsigned int>((total + 255) / 256),
+        256U,
+        0U,
+        stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_mask_nonhero_actor_aux");
+}
+
+void launch_v72_accum_decoupled_cstar(const RlDecoupledCstarArgs& a, cudaStream_t stream) {
+    const int total = a.horizon * a.games;
+    if (total <= 0 || a.offsets_tb == nullptr || a.lc_tb == nullptr || a.chosen_idx_tb == nullptr ||
+        a.old_logp_tc == nullptr || a.q_priv_tc == nullptr || a.adv_tb == nullptr ||
+        a.v_exp_tb == nullptr || a.cstar_stats8_out == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((total + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_accum_decoupled_cstar_kernel<<<blks, kThreads, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_accum_decoupled_cstar");
 }
 
 void launch_v72_accum_hero_style_stats(const RlHeroStyleArgs& a, cudaStream_t stream) {

@@ -73,6 +73,10 @@ void finish_step_coordinator_slot(
         if (any_ok && clean_root >= 0) {
             if (!defer_nf_bcast) {
                 broadcast_model_state(sh, clean_root, true);
+                for (const RankState& r : sh.ranks) {
+                    cuda_check(cudaSetDevice(r.dev_id), "ddp nf bcast sync dev");
+                    cuda_check(cudaStreamSynchronize(r.train_s), "ddp nf bcast sync");
+                }
                 cuda_check(cudaSetDevice(r0.dev_id), "ddp r0 restore dev after nf bcast");
             }
             // `clean_root` applied `retired_step` on GPU and its weights/moments are broadcast to

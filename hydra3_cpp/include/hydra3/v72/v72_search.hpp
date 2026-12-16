@@ -98,6 +98,18 @@ public:
         cudaStream_t stream = nullptr
     );
 
+    // Sample K conserved hidden worlds (Rung-1 B1_CD1 or Rung-2 B-Net) + enforce declared-riichi
+    // tenpai legality into last_worlds_dev() / last_world_valid_dev(), skipping world injection,
+    // descriptor tiling, PrivQCritic forward, and God-Equation reduction.
+    // Returns `riichi_invalid_worlds` matching V72SearchResult::riichi_invalid_worlds bit-for-bit.
+    int sample_worlds_only(
+        const V72ModelParams& actor,
+        const BNetV72Params* bnet_opt,
+        const V72SearchStateInput& state,
+        const V72SearchConfig& cfg,
+        cudaStream_t stream = nullptr
+    );
+
     // Direct GPU God-Equation reduction over an externally supplied [K, A] Q-matrix
     // (used for Lean-to-C++ differential contract verification).
     V72SearchResult eval_god_equation_from_q(
@@ -129,6 +141,24 @@ public:
     }
 
 private:
+    V72ForwardOutput run_actor_forward_single_(
+        const V72ModelParams& actor,
+        const BNetV72Params* bnet_opt,
+        const V72SearchStateInput& state,
+        const V72SearchConfig& cfg,
+        int num_actions,
+        int evlen,
+        cudaStream_t stream
+    );
+    void sample_and_validate_worlds_impl_(
+        const V72ForwardOutput& fout_a,
+        const BNetV72Params* bnet_opt,
+        const V72SearchStateInput& state,
+        const V72SearchConfig& cfg,
+        int num_worlds,
+        cudaStream_t stream
+    );
+
     int max_worlds_ = 0;
     V72ModelConfig actor_cfg_{};
     V72ModelConfig privq_cfg_{};
@@ -158,6 +188,7 @@ private:
     std::int32_t* d_evlens_k_ = nullptr;  // [max_K]
     float* d_out_buf_ = nullptr;  // packed host-readback scratch: 3*125 + 8 floats
     float* h_out_pin_ = nullptr;
+    std::uint8_t* h_world_valid_pin_ = nullptr;  // pinned [max_K] world-valid readback scratch
     const float* last_q_kxa_ = nullptr;  // non-owning pointer into ws_privq_.logits_out [K, A]
 };
 

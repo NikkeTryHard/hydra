@@ -526,7 +526,7 @@ def test_5_rl_math_fwd_kl_dual_clip_dr_kuba_crn_vgrp() -> None:
         "ent_disc" in aux0 and "ent_riichi" in aux0 and "ent_meld" in aux0 and "ent_other" in aux0
     )
 
-    # 5d. adv_spread_filter_q normalized by float(B) (no PG blowup when 80% filtered!)
+    # 5d. Hidden-world adv_spread_filter_q > 0 must fail fast (Strategy Fusion Theorem G6/CF1).
     rl_sf = V72RlConfig(
         adv_spread_filter_q=0.8,
         adv_spread_filter_floor=0.0,
@@ -540,25 +540,20 @@ def test_5_rl_math_fwd_kl_dual_clip_dr_kuba_crn_vgrp() -> None:
         ent_scale_start=0.0,
         ent_scale_end=0.0,
     )
-    _, aux_sf_all = actor_minibatch_loss(
-        params,
-        cfg,
-        rl_sf,
-        alpha_q=jnp.float32(1.0),
-        ent_scale=jnp.float32(0.0),
-        adv_spread_thr=jnp.float32(0.0),
-        **batch,
-    )
-    _, aux_sf_hi = actor_minibatch_loss(
-        params,
-        cfg,
-        rl_sf,
-        alpha_q=jnp.float32(1.0),
-        ent_scale=jnp.float32(0.0),
-        adv_spread_thr=jnp.float32(0.45),
-        **batch,
-    )
-    assert abs(float(aux_sf_hi["loss_pg"])) <= abs(float(aux_sf_all["loss_pg"])) * 2.5 + 0.1
+    sf_rejected = False
+    try:
+        actor_minibatch_loss(
+            params,
+            cfg,
+            rl_sf,
+            alpha_q=jnp.float32(1.0),
+            ent_scale=jnp.float32(0.0),
+            adv_spread_thr=jnp.float32(0.45),
+            **batch,
+        )
+    except ValueError:
+        sf_rejected = True
+    assert sf_rejected, "adv_spread_filter_q > 0 must raise ValueError (Strategy Fusion guard)"
 
     # 5e. crn_group=4 exact wall-luck LOO variance reduction + zero bias
     # 4 rounds x 4 ticks/round: wall_luck is shared within each (round, quad), matching real Mahjong!
@@ -921,10 +916,12 @@ def test_6_tv_leak_bernoulli_league_forks_accum_vrpo() -> None:
         assert np.array_equal(tr._seat_hero_mask[c_i][:8], hm_g1_ongoing[c_i]), (
             "Mid-hanchan seat mask scrambled!"
         )
-    # Verify NO held-out lane ((c*16 + lane) & 7 == 0 => lane in {0, 8}) was ever snapshotted for forks!
+    # Verify NO held-out quad (((c*16 + lane) >> 2) & 7 == 0 under crn_group=4) was ever snapshotted for forks!
     for sc, sidx in pool.saved_fork_snaps:
         for lane in sidx.tolist():
-            assert ((sc * 16 + lane) & 7) != 0, f"Held-out TV lane {lane} leaked into fork snap!"
+            assert (((sc * 16 + lane) >> 2) & 7) != 0, (
+                f"Held-out TV quad lane {lane} leaked into fork snap!"
+            )
     # Verify decoupled eval_ema != actor_ema after actor step
     ev_p = tr.get_eval_actor(st)
     ema_diff = max(float(jnp.max(jnp.abs(ev_p[k] - st.actor_ema[k]))) for k in ev_p)
@@ -1602,8 +1599,9 @@ def test_11_perfmax_crit78_vgrp_prng_ema_compact_and_hlo() -> None:
             z = rng.normal(0.0, 0.5, (l_i,)).astype(np.float32)
             z -= float(np.max(z))
             old_np[g, b, :l_i] = z - float(np.log(np.sum(np.exp(z))))
-    # ~68% hero so active hero rows (hero & lc >= 2) comfortably fit 6/8 bucket (<= 192)!
+    # ~68% hero for 11d 6/8 active-hero EMA compaction; all-hero for 11a pure 7/8 TV compaction parity.
     hero_np = rng.random((n_grp, B_micro)) < 0.68
+    hero_all_np = np.ones((n_grp, B_micro), dtype=np.bool_)
     seat_np = (np.arange(n_grp * B_micro, dtype=np.int32) & 3).reshape(n_grp, B_micro)
 
     pkts_a = PackedRolloutGroup(
@@ -1647,7 +1645,7 @@ def test_11_perfmax_crit78_vgrp_prng_ema_compact_and_hlo() -> None:
         pkts_a,
         jnp.asarray(ch_np),
         jnp.asarray(old_np),
-        jnp.asarray(hero_np),
+        jnp.asarray(hero_all_np),
         outcomes,
         boot_pkts,
         jnp.bool_(True),
@@ -1658,7 +1656,7 @@ def test_11_perfmax_crit78_vgrp_prng_ema_compact_and_hlo() -> None:
         pkts_a,
         jnp.asarray(ch_np),
         jnp.asarray(old_np),
-        jnp.asarray(hero_np),
+        jnp.asarray(hero_all_np),
         outcomes,
         boot_pkts,
         jnp.bool_(True),
@@ -1683,7 +1681,7 @@ def test_11_perfmax_crit78_vgrp_prng_ema_compact_and_hlo() -> None:
         pkts_pert,
         jnp.asarray(ch_np),
         jnp.asarray(old_np),
-        jnp.asarray(hero_np),
+        jnp.asarray(hero_all_np),
         outcomes_pert,
         boot_pkts,
         jnp.bool_(True),

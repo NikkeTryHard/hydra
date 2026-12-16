@@ -1405,6 +1405,16 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
     if ((ura_mask & actor_bit) != 0U)
         return;  // already scored this winner in this kyoku
 
+    // No-ura ruleset guard (enable_ura_dora == false sets ura_dora_indicators[d] = -1):
+    // ura-dora does not exist, so skip DP completely to preserve exact zero AIVAT bias.
+    if (cm.ura_dora_indicators[0] < 0) {
+        if (lane == 0) {
+            av.pad0 = static_cast<u8>(ura_mask | actor_bit);
+            av.last_ura_deal_key = deal_key;
+        }
+        return;
+    }
+
     // Skip ultra-rare Chankan (robbing added kan) where pre-kan dora count can differ (G^- safe).
     const bool robbing = ((f1 >> 28U) & 1U) != 0U;
     if (robbing) {
@@ -2300,6 +2310,13 @@ void imag_deal_capture_step_async(
 ) {
     if (desc.imag_cap <= 0 || desc.d_kd_cnt_io == nullptr) {
         return;
+    }
+    if (desc.d_valid_b == nullptr || desc.d_kyoku_done_b == nullptr ||
+        desc.d_term_done_b == nullptr || desc.d_kd_t_out == nullptr || desc.d_kd_g_out == nullptr ||
+        desc.d_kd_dealer_out == nullptr) {
+        throw std::invalid_argument(
+            "imag_deal_capture_step_async: required descriptor buffer pointer is null"
+        );
     }
     fast::DeviceBatch src_fb{};
     fast::DeviceBatch dst_fb{};

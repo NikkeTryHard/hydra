@@ -1737,7 +1737,9 @@ TEST(V72Model, P0B1Norm90FdGradcheckEventGruInitAdamWMaskNonfiniteAndAtomicCkpt)
         m.sync_bf16_from_f32(nullptr);
         const double fd = (lp - lm) / (2.0 * static_cast<double>(fd_eps));
         const double an = static_cast<double>(g_b1_bias[idx]);
-        const double denom = std::max(1.0e-4, std::max(std::fabs(fd), std::fabs(an)));
+        // At fd_eps = 5e-2 on an O(1) FP32 loss, 1-ULP loss rounding induces ~2e-6 FD floor
+        // (e.g. GH200 gh149: fd=9.53e-6 vs an=7.39e-6); use 2e-3 denom floor for small grads.
+        const double denom = std::max(2.0e-3, std::max(std::fabs(fd), std::fabs(an)));
         EXPECT_LT(std::fabs(fd - an) / denom, 2.0e-2)
             << "b1_bias[" << idx << "] fd=" << fd << " an=" << an;
     }

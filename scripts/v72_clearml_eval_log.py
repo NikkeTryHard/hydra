@@ -2,8 +2,10 @@
 """Log Hydra3 v7.2 eval-v72 JSON benchmarks to ClearML with unit-isolated charts & alerts.
 
 Logs RiichiDev Plackett-Luce (norm/raw + 95% CI + quad p05/p95), Tenhou pt7d,
-pt9d_rel, Mean Rank, Houou/Tokujou Stable Dan, rank rates, mean score, AIVAT VR,
-and AIVAT max|z|, plus Red/Yellow Alert graphs on strictly separated chart titles.
+pt9d_rel, Mean Rank, Houou/Tokujou Stable Dan, rank rates, mean score, AIVAT VR /
+OOF R^2 / ridge lambda / Hotelling p / Hausman z / max|z|, combat & Oorasu playstyle
+telemetry, paired-wall composite SE (`ext3_se_paired` vs `ext3_se_indep`), and
+dual-ruler (`vs_mortal_fp32` & `vs_epsilon_prism`) verdicts on strictly separated charts.
 """
 
 from __future__ import annotations
@@ -21,6 +23,309 @@ if "CLEARML_CONFIG_FILE" not in os.environ:
     _default_conf = Path.home() / "tmp" / "clearml-server" / "client.conf"
     if _default_conf.exists():
         os.environ["CLEARML_CONFIG_FILE"] = str(_default_conf)
+
+
+S1_CANONICAL_REF: dict[str, float] = {
+    "mortal0308": -22.89,
+    "epsilon760": -26.06,
+    "hydra711": -28.08,
+    "ext3_mean": -25.68,
+    "dual_ruler_mean": -24.475,
+}
+
+
+def extract_pl120_and_se(rec: dict[str, Any]) -> tuple[float, float]:
+    """Return (pl120_mean, pl120_se) from an eval-v72 JSON dict."""
+    if "aivat_arena_pl120" in rec:
+        return float(rec["aivat_arena_pl120"]), float(rec.get("aivat_arena_pl120_se", 0.0) or 0.0)
+    pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
+    pl_se = float(rec.get("arena_pl_raw_se", 0.0) or 0.0)
+    return 120.0 * pl_raw, 120.0 * pl_se
+
+
+def compute_paired_composite_se(
+    opp_recs: dict[str, dict[str, Any]],
+    conservative_rho: float = 0.11,
+) -> dict[str, Any]:
+    """Compute composite mean PL120 and exact paired-wall SE alongside naive indep SE.
+
+    When all opponents share identical `(seed, bidirectional, indep_dir_seeds)` and emit
+    equal-length `quad_pl120_net` arrays (`N >= 2`), computes exact paired-wall SE directly
+    from the per-quad composite average, capturing shared-wall cross-opponent covariance.
+    Falls back to a conservative shared-wall correlation adjustment when seeds match without
+    per-quad arrays, or to exact independent SE when opponents use distinct seeds.
+    """
+    keys = list(opp_recs.keys())
+    m = len(keys)
+    if m == 0:
+        return {
+            "opponents": [],
+            "mean_pl120": 0.0,
+            "se_indep": 0.0,
+            "se_paired": 0.0,
+            "se_method": "empty",
+            "se_inflation_ratio": 1.0,
+            "mean_pair_corr": 0.0,
+            "pair_corrs": {},
+            "n_quads": 0,
+        }
+
+    means: dict[str, float] = {}
+    ses: dict[str, float] = {}
+    for k in keys:
+        pl, se = extract_pl120_and_se(opp_recs[k])
+        means[k] = pl
+        ses[k] = se
+
+    comp_mean = sum(means.values()) / m
+    se_indep = math.sqrt(sum(s * s for s in ses.values())) / m
+    if m == 1:
+        return {
+            "opponents": keys,
+            "mean_pl120": comp_mean,
+            "se_indep": se_indep,
+            "se_paired": se_indep,
+            "se_method": "single_opp",
+            "se_inflation_ratio": 1.0,
+            "mean_pair_corr": 0.0,
+            "pair_corrs": {},
+            "n_quads": len(opp_recs[keys[0]].get("quad_pl120_net") or []),
+        }
+
+    seeds = {opp_recs[k].get("seed") for k in keys}
+    bidirs = {bool(opp_recs[k].get("bidirectional", False)) for k in keys}
+    indeps = {bool(opp_recs[k].get("indep_dir_seeds", False)) for k in keys}
+    shared_walls = (len(seeds) == 1) and (None not in seeds) and (len(bidirs) == 1)
+    quad_vecs: dict[str, list[float]] = {}
+    all_have_quads = shared_walls and (len(indeps) == 1)
+    if all_have_quads:
+        for k in keys:
+            raw_q = opp_recs[k].get("quad_pl120_net")
+            if isinstance(raw_q, list) and len(raw_q) >= 2:
+                quad_vecs[k] = [float(x) for x in raw_q]
+            else:
+                all_have_quads = False
+                break
+        if all_have_quads and len({len(v) for v in quad_vecs.values()}) != 1:
+            all_have_quads = False
+
+    pair_corrs: dict[str, float] = {}
+    if all_have_quads:
+        n = len(quad_vecs[keys[0]])
+        avg_q = [sum(quad_vecs[k][i] for k in keys) / m for i in range(n)]
+        q_mean = sum(avg_q) / n
+        q_var = sum((x - q_mean) ** 2 for x in avg_q) / (n - 1)
+        se_paired = math.sqrt(max(0.0, q_var) / n)
+        q_means = {k: sum(quad_vecs[k]) / n for k in keys}
+        q_vars = {k: sum((x - q_means[k]) ** 2 for x in quad_vecs[k]) / (n - 1) for k in keys}
+        for i in range(m):
+            for j in range(i + 1, m):
+                ka, kb = keys[i], keys[j]
+                denom = math.sqrt(max(0.0, q_vars[ka] * q_vars[kb]))
+                if denom > 1.0e-12:
+                    cov = sum(
+                        (quad_vecs[ka][t] - q_means[ka]) * (quad_vecs[kb][t] - q_means[kb])
+                        for t in range(n)
+                    ) / (n - 1)
+                    pair_corrs[f"{ka}_vs_{kb}"] = cov / denom
+                else:
+                    pair_corrs[f"{ka}_vs_{kb}"] = 0.0
+        mean_corr = sum(pair_corrs.values()) / len(pair_corrs) if pair_corrs else 0.0
+        infl = (se_paired / se_indep) if se_indep > 1.0e-12 else 1.0
+        return {
+            "opponents": keys,
+            "mean_pl120": comp_mean,
+            "se_indep": se_indep,
+            "se_paired": se_paired,
+            "se_method": "paired_quad_cov",
+            "se_inflation_ratio": infl,
+            "mean_pair_corr": mean_corr,
+            "pair_corrs": pair_corrs,
+            "n_quads": n,
+        }
+
+    if shared_walls:
+        var_sum = sum(ses[k] * ses[k] for k in keys)
+        for i in range(m):
+            for j in range(i + 1, m):
+                var_sum += 2.0 * conservative_rho * ses[keys[i]] * ses[keys[j]]
+        se_paired = math.sqrt(max(0.0, var_sum)) / m
+        infl = (se_paired / se_indep) if se_indep > 1.0e-12 else 1.0
+        return {
+            "opponents": keys,
+            "mean_pl120": comp_mean,
+            "se_indep": se_indep,
+            "se_paired": se_paired,
+            "se_method": f"conservative_shared_wall_rho{conservative_rho:.2f}",
+            "se_inflation_ratio": infl,
+            "mean_pair_corr": conservative_rho,
+            "pair_corrs": {},
+            "n_quads": 0,
+        }
+
+    return {
+        "opponents": keys,
+        "mean_pl120": comp_mean,
+        "se_indep": se_indep,
+        "se_paired": se_indep,
+        "se_method": "independent_seeds",
+        "se_inflation_ratio": 1.0,
+        "mean_pair_corr": 0.0,
+        "pair_corrs": {},
+        "n_quads": 0,
+    }
+
+
+def compute_dual_ruler_verdict(opp_recs: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Compute dual-ruler gate verdict across Mortal-0308 FP32 AND Epsilon-Prism v760."""
+    mortal_rec: dict[str, Any] | None = None
+    eps_rec: dict[str, Any] | None = None
+    for k, rec in opp_recs.items():
+        ot = str(rec.get("opp_type", k)).lower()
+        kl = k.lower()
+        if mortal_rec is None and ("mortal" in ot or "mortal" in kl):
+            mortal_rec = rec
+        if eps_rec is None and ("epsilon" in ot or "epsilon" in kl or "prism" in kl):
+            eps_rec = rec
+    if mortal_rec is None or eps_rec is None:
+        return None
+
+    m_pl, m_se = extract_pl120_and_se(mortal_rec)
+    e_pl, e_se = extract_pl120_and_se(eps_rec)
+    m_prec = str(mortal_rec.get("opp_prec", "auto")).lower()
+    m_fp32 = (m_prec == "fp32") or bool(mortal_rec.get("opp_fp32", False))
+    m_delta = m_pl - S1_CANONICAL_REF["mortal0308"]
+    e_delta = e_pl - S1_CANONICAL_REF["epsilon760"]
+
+    dual_comp = compute_paired_composite_se({"mortal0308": mortal_rec, "epsilon760": eps_rec})
+    dual_mean = float(dual_comp["mean_pl120"])
+    dual_se_paired = float(dual_comp["se_paired"])
+    dual_se_indep = float(dual_comp["se_indep"])
+    dual_delta = dual_mean - S1_CANONICAL_REF["dual_ruler_mean"]
+
+    tie_eps = 0.05
+    if m_pl > 0.0 and e_pl > 0.0:
+        verdict = "PASS_SUPERHUMAN"
+        verdict_code = 2
+    elif m_delta > tie_eps and e_delta > tie_eps:
+        verdict = "PASS_DUAL_GAIN"
+        verdict_code = 1
+    elif abs(m_delta) <= tie_eps and abs(e_delta) <= tie_eps:
+        verdict = "TIE_AT_S1"
+        verdict_code = 0
+    elif m_delta < -tie_eps and e_delta < -tie_eps:
+        verdict = "FAIL_REGRESSION"
+        verdict_code = -1
+    else:
+        verdict = "WARN_SPLIT_RULER"
+        verdict_code = 0
+
+    return {
+        "vs_mortal_fp32": {
+            "pl120": m_pl,
+            "se": m_se,
+            "delta_vs_s1": m_delta,
+            "opp_prec": m_prec,
+            "fp32_verified": m_fp32,
+            "beats_s1": m_delta > 0.0,
+            "beats_s1_2se": m_delta > 2.0 * m_se,
+            "beats_ruler_0": m_pl > 0.0,
+        },
+        "vs_epsilon_prism": {
+            "pl120": e_pl,
+            "se": e_se,
+            "delta_vs_s1": e_delta,
+            "opp_prec": str(eps_rec.get("opp_prec", "auto")).lower(),
+            "beats_s1": e_delta > 0.0,
+            "beats_s1_2se": e_delta > 2.0 * e_se,
+            "beats_ruler_0": e_pl > 0.0,
+        },
+        "dual_ruler_mean_pl120": dual_mean,
+        "dual_ruler_se_paired": dual_se_paired,
+        "dual_ruler_se_indep": dual_se_indep,
+        "dual_ruler_se_method": dual_comp["se_method"],
+        "dual_ruler_delta_vs_s1": dual_delta,
+        "mortal_fp32_verified": m_fp32,
+        "verdict": verdict,
+        "verdict_code": verdict_code,
+    }
+
+
+def log_composite_and_dual_ruler(
+    logger: Any | None,
+    opp_recs: dict[str, dict[str, Any]],
+    it: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Compute and log paired-wall Ext3 composite and dual-ruler verdicts on unit-isolated charts."""
+    ext_keys = [k for k in ("mortal0308", "epsilon760", "hydra711") if k in opp_recs]
+    ext3_summary: dict[str, Any] | None = None
+    if len(ext_keys) >= 2:
+        ext3_summary = compute_paired_composite_se({k: opp_recs[k] for k in ext_keys})
+        ext3_delta = (
+            float(ext3_summary["mean_pl120"]) - S1_CANONICAL_REF["ext3_mean"]
+            if len(ext_keys) == 3
+            else None
+        )
+        ext3_summary["delta_vs_s1"] = ext3_delta
+        _log_scalar(logger, "Ext3_Composite/PL120", "ext3_mean", ext3_summary["mean_pl120"], it)
+        _log_scalar(logger, "Ext3_Composite/PL120", "ext3_delta_vs_s1", ext3_delta, it)
+        _log_scalar(
+            logger, "Ext3_Composite/PL120_SE", "ext3_se_paired", ext3_summary["se_paired"], it
+        )
+        _log_scalar(
+            logger, "Ext3_Composite/PL120_SE", "ext3_se_indep", ext3_summary["se_indep"], it
+        )
+        _log_scalar(
+            logger,
+            "Ext3_Composite/Paired_Wall_Corr",
+            "mean_pair_corr",
+            ext3_summary["mean_pair_corr"],
+            it,
+        )
+        _log_scalar(
+            logger,
+            "Ext3_Composite/SE_Inflation_Ratio",
+            "paired_over_indep",
+            ext3_summary["se_inflation_ratio"],
+            it,
+        )
+
+    dual = compute_dual_ruler_verdict(opp_recs)
+    if dual is not None:
+        m = dual["vs_mortal_fp32"]
+        e = dual["vs_epsilon_prism"]
+        _log_scalar(logger, "Dual_Ruler/PL120", "vs_mortal_fp32", m["pl120"], it)
+        _log_scalar(logger, "Dual_Ruler/PL120", "vs_epsilon_prism", e["pl120"], it)
+        _log_scalar(
+            logger, "Dual_Ruler/PL120", "dual_ruler_mean", dual["dual_ruler_mean_pl120"], it
+        )
+        _log_scalar(logger, "Dual_Ruler/PL120_SE", "vs_mortal_fp32_se", m["se"], it)
+        _log_scalar(logger, "Dual_Ruler/PL120_SE", "vs_epsilon_prism_se", e["se"], it)
+        _log_scalar(
+            logger, "Dual_Ruler/PL120_SE", "dual_ruler_se_paired", dual["dual_ruler_se_paired"], it
+        )
+        _log_scalar(
+            logger, "Dual_Ruler/PL120_SE", "dual_ruler_se_indep", dual["dual_ruler_se_indep"], it
+        )
+        _log_scalar(logger, "Dual_Ruler/Delta_vs_S1_PL120", "vs_mortal_fp32", m["delta_vs_s1"], it)
+        _log_scalar(
+            logger, "Dual_Ruler/Delta_vs_S1_PL120", "vs_epsilon_prism", e["delta_vs_s1"], it
+        )
+        _log_scalar(
+            logger,
+            "Dual_Ruler/Delta_vs_S1_PL120",
+            "dual_ruler_mean",
+            dual["dual_ruler_delta_vs_s1"],
+            it,
+        )
+        _log_scalar(
+            logger,
+            "Dual_Ruler/Verdict_Code",
+            "verdict_m1fail_0split_1gain_2superhuman",
+            dual["verdict_code"],
+            it,
+        )
+    return ext3_summary, dual
 
 
 def _log_scalar(logger: Any | None, title: str, series: str, val: Any, it: int) -> None:
@@ -120,8 +425,53 @@ def log_eval_record(
 
     _log_scalar(logger, f"{pfx}/Mean_Score", "mean_score", rec.get("mean_score"), it)
     _log_scalar(logger, f"{pfx}/AIVAT_VR", "vr_factor", rec.get("aivat_vr_factor"), it)
+    _log_scalar(logger, f"{pfx}/AIVAT_OOF_R2", "oof_r2", rec.get("aivat_oof_r2"), it)
+    best_lam = rec.get("aivat_best_lambda")
+    if (
+        isinstance(best_lam, (int, float))
+        and not isinstance(best_lam, bool)
+        and float(best_lam) >= 0.0
+    ):
+        _log_scalar(logger, f"{pfx}/AIVAT_Ridge_Lambda", "best_lambda", best_lam, it)
+    _log_scalar(logger, f"{pfx}/AIVAT_Hotelling_P", "hotelling_p", rec.get("aivat_hotelling_p"), it)
+    _log_scalar(logger, f"{pfx}/AIVAT_Hausman_Z", "hausman_z", rec.get("aivat_hausman_z"), it)
     _log_scalar(logger, f"{pfx}/AIVAT_MaxAbsZ", "max_abs_z", rec.get("aivat_max_abs_z"), it)
     _log_scalar(logger, f"{pfx}/Eval_Speed", "games_per_sec", rec.get("games_per_sec"), it)
+
+    # Combat & Oorasu playstyle telemetry (unit-isolated: rates in [0,1], pts in Mahjong points)
+    ck = float(rec.get("combat_kyokus", 0) or 0)
+    if ck > 0.0:
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "win_rate", rec.get("win_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "tsumo_rate", rec.get("tsumo_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "dealin_rate", rec.get("dealin_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "riichi_rate", rec.get("riichi_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "call_rate", rec.get("call_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Rates", "dama_rate", rec.get("dama_rate"), it)
+        _log_scalar(logger, f"{pfx}/Combat_Avg_Points", "avg_win_pts", rec.get("avg_win_pts"), it)
+        _log_scalar(
+            logger, f"{pfx}/Combat_Avg_Points", "avg_dealin_pts", rec.get("avg_dealin_pts"), it
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Oorasu_Tail_Rates",
+            "cert_bottom_win_share",
+            rec.get("cert_bottom_win_share"),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Oorasu_Tail_Rates",
+            "s1_2nd_to_4th_rate",
+            rec.get("s1_2nd_to_4th_rate"),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Oorasu_Tail_Rates",
+            "s4_4th_escape_rate",
+            rec.get("s4_4th_escape_rate"),
+            it,
+        )
 
     # Bidirectional symmetry diagnostic
     p1 = d1.get("arena_pl_raw")
@@ -332,21 +682,55 @@ def main() -> int:
         "## Evaluated Benchmarks",
     ]
     eval_cfg_dict: dict[str, Any] = dict(extra_cfg)
+    canonical_opp_recs: dict[str, dict[str, Any]] = {}
     for idx, (p, rec) in enumerate(loaded):
         opp_tag = str(rec.get("opp_type", p.stem))
+        ot_l = opp_tag.lower()
+        if "mortal" in ot_l or "mortal" in p.stem.lower():
+            canonical_opp_recs.setdefault("mortal0308", rec)
+        elif "epsilon" in ot_l or "epsilon" in p.stem.lower() or "prism" in p.stem.lower():
+            canonical_opp_recs.setdefault("epsilon760", rec)
+        elif ot_l == "v71" or "hydra711" in p.stem.lower():
+            canonical_opp_recs.setdefault("hydra711", rec)
         pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
         pl_se = float(rec.get("arena_pl_raw_se", 0.0) or 0.0)
+        oof_r2 = rec.get("aivat_oof_r2")
+        best_lam = rec.get("aivat_best_lambda")
+        aivat_extra = ""
+        if isinstance(oof_r2, (int, float)) and not isinstance(oof_r2, bool):
+            lam_s = (
+                f"{float(best_lam):.2f}"
+                if isinstance(best_lam, (int, float))
+                and not isinstance(best_lam, bool)
+                and float(best_lam) >= 0.0
+                else "null"
+            )
+            aivat_extra = f", `OOF_R2={float(oof_r2):.4f}`, `lambda={lam_s}`"
         summary_lines.append(
             f"- **`{p.name}`** (`{opp_tag}`, `N={rec.get('games_completed')}`, "
             f"`bidir={rec.get('bidirectional')}`, `aivat={rec.get('aivat_applied')}`, "
             f"`search_rung={rec.get('search_rung', 0)}`):\n"
             f"  - Candidate: `{rec.get('cand_ckpt', 'unknown')}` (`{rec.get('cand_arch', '?')}`)\n"
-            f"  - Opponent: `{rec.get('opp_ckpt', 'unknown')}` (`{opp_tag}`)\n"
+            f"  - Opponent: `{rec.get('opp_ckpt', 'unknown')}` (`{opp_tag}`, `prec={rec.get('opp_prec', 'auto')}`)\n"
             f"  - **PL120:** `{120.0 * pl_raw:+.2f} ± {120.0 * pl_se:.2f}` "
             f"(raw `{pl_raw:+.4f} ± {pl_se:.4f}`), **pt7d:** `{rec.get('pt_7d', 0.0):+.2f} ± {rec.get('pt_7d_se', 0.0):.2f}`, "
             f"**pt9d_rel:** `{rec.get('pt_9d_rel', 0.0):+.2f}`, **MR:** `{rec.get('mean_rank', 2.5):.4f}`, "
-            f"**VR:** `{rec.get('aivat_vr_factor', 1.0):.2f}x` (`max|z|={rec.get('aivat_max_abs_z', 0.0):.2f}`)"
+            f"**VR:** `{rec.get('aivat_vr_factor', 1.0):.2f}x` (`max|z|={rec.get('aivat_max_abs_z', 0.0):.2f}`{aivat_extra})"
         )
+        if float(rec.get("combat_kyokus", 0) or 0) > 0.0:
+            summary_lines.append(
+                f"  - **Combat/Oorasu (`{int(rec.get('combat_kyokus', 0))}` kyokus):** "
+                f"`win={100.0 * float(rec.get('win_rate', 0.0)):.2f}%`, "
+                f"`dealin={100.0 * float(rec.get('dealin_rate', 0.0)):.2f}%`, "
+                f"`riichi={100.0 * float(rec.get('riichi_rate', 0.0)):.2f}%`, "
+                f"`call={100.0 * float(rec.get('call_rate', 0.0)):.2f}%`, "
+                f"`dama={100.0 * float(rec.get('dama_rate', 0.0)):.2f}%`, "
+                f"`avg_win={float(rec.get('avg_win_pts', 0.0)):.0f}`, "
+                f"`avg_di={float(rec.get('avg_dealin_pts', 0.0)):.0f}`, "
+                f"`cert_bot={100.0 * float(rec.get('cert_bottom_win_share', 0.0)):.2f}%`, "
+                f"`s1_2->4={100.0 * float(rec.get('s1_2nd_to_4th_rate', 0.0)):.2f}%`, "
+                f"`s4_4_esc={100.0 * float(rec.get('s4_4th_escape_rate', 0.0)):.2f}%`"
+            )
         if float(rec.get("search_rung", 0) or 0) > 0.0:
             summary_lines.append(
                 f"  - **Search Rung-{rec.get('search_rung')}:** "
@@ -375,6 +759,43 @@ def main() -> int:
             )
             if k in rec
         }
+    ext3_preview = (
+        compute_paired_composite_se(
+            {
+                k: canonical_opp_recs[k]
+                for k in ("mortal0308", "epsilon760", "hydra711")
+                if k in canonical_opp_recs
+            }
+        )
+        if len(canonical_opp_recs) >= 2
+        else None
+    )
+    dual_preview = compute_dual_ruler_verdict(canonical_opp_recs)
+    if ext3_preview is not None or dual_preview is not None:
+        summary_lines.extend(["", "## Paired-Wall Composite & Dual-Ruler Gate"])
+    if ext3_preview is not None:
+        summary_lines.append(
+            f"- **External Composite ({'/'.join(ext3_preview['opponents'])}):** "
+            f"`{ext3_preview['mean_pl120']:+.2f} ± {ext3_preview['se_paired']:.2f}` PL120 "
+            f"(paired-wall SE=`{ext3_preview['se_paired']:.2f}` vs naive indep SE=`{ext3_preview['se_indep']:.2f}`, "
+            f"inflation=`{100.0 * (ext3_preview['se_inflation_ratio'] - 1.0):+.1f}%`, "
+            f"mean_corr=`{ext3_preview['mean_pair_corr']:+.3f}`, method=`{ext3_preview['se_method']}`)"
+        )
+        eval_cfg_dict["ext3_paired_summary"] = ext3_preview
+    if dual_preview is not None:
+        m = dual_preview["vs_mortal_fp32"]
+        e = dual_preview["vs_epsilon_prism"]
+        summary_lines.append(
+            f"- **Dual-Ruler Verdict:** `{dual_preview['verdict']}` "
+            f"(dual_mean=`{dual_preview['dual_ruler_mean_pl120']:+.2f} ± {dual_preview['dual_ruler_se_paired']:.2f}` "
+            f"paired / `{dual_preview['dual_ruler_se_indep']:.2f}` indep, "
+            f"delta_vs_S1=`{dual_preview['dual_ruler_delta_vs_s1']:+.2f}`)\n"
+            f"  - `vs_mortal_fp32`: `{m['pl120']:+.2f} ± {m['se']:.2f}` PL120 "
+            f"(delta_vs_S1=`{m['delta_vs_s1']:+.2f}`, prec=`{m['opp_prec']}`, fp32_verified=`{m['fp32_verified']}`)\n"
+            f"  - `vs_epsilon_prism`: `{e['pl120']:+.2f} ± {e['se']:.2f}` PL120 "
+            f"(delta_vs_S1=`{e['delta_vs_s1']:+.2f}`, prec=`{e['opp_prec']}`)"
+        )
+        eval_cfg_dict["dual_ruler_verdict"] = dual_preview
     verbose_desc = "\n".join(summary_lines)
 
     task = None
@@ -450,6 +871,30 @@ def main() -> int:
                     f"[v72_clearml_eval_log] WARN: upload_artifact eval_{p.stem} failed: {exc}",
                     file=sys.stderr,
                 )
+
+    ext3_logged, dual_logged = log_composite_and_dual_ruler(logger, canonical_opp_recs, args.iter)
+    if ext3_logged is not None:
+        ext_line = (
+            f"[eval-log] EXT-PAIRED ({'/'.join(ext3_logged['opponents'])}): "
+            f"PL120={ext3_logged['mean_pl120']:+.2f} ± {ext3_logged['se_paired']:.2f} "
+            f"(indep={ext3_logged['se_indep']:.2f}, corr={ext3_logged['mean_pair_corr']:+.3f}, "
+            f"method={ext3_logged['se_method']})"
+        )
+        print(ext_line)
+        if logger is not None:
+            logger.report_text(ext_line, print_console=False)
+    if dual_logged is not None:
+        m = dual_logged["vs_mortal_fp32"]
+        e = dual_logged["vs_epsilon_prism"]
+        dual_line = (
+            f"[eval-log] DUAL-RULER={dual_logged['verdict']} "
+            f"dual={dual_logged['dual_ruler_mean_pl120']:+.2f}±{dual_logged['dual_ruler_se_paired']:.2f} "
+            f"(vs_mortal_fp32={m['pl120']:+.2f}±{m['se']:.2f} [fp32={m['fp32_verified']}], "
+            f"vs_epsilon_prism={e['pl120']:+.2f}±{e['se']:.2f})"
+        )
+        print(dual_line)
+        if logger is not None:
+            logger.report_text(dual_line, print_console=False)
 
     for lf in args.log_file:
         lp = Path(lf)

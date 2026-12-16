@@ -374,11 +374,11 @@ MAHCU_HD inline ScoreLadderGrades compute_score_ladder(
     const int gap_ho = s_op - s_hero + tb_ho;
     if (gap_ho > 0) {
         const int rem_dir = gap_ho - kyotaku * 1000 - 2 * honba * 300;
-        const int req_dir = ((rem_dir > 0 ? rem_dir : 0) + 1) / 2;
+        const int req_dir = (rem_dir > 0) ? ((rem_dir + 1) / 2) : 1;
         g.by_direct_ron = ron_pass_grade(req_dir, d_hero);
 
         const int rem_oth = gap_ho - kyotaku * 1000 - honba * 300;
-        const int req_oth = rem_oth > 0 ? rem_oth : 0;
+        const int req_oth = (rem_oth > 0) ? rem_oth : 1;
         g.by_other_ron = ron_pass_grade(req_oth, d_hero);
 
         g.by_tsumo = tsumo_pass_grade(gap_ho, d_hero, d_op, kyotaku, honba);
@@ -387,9 +387,9 @@ MAHCU_HD inline ScoreLadderGrades compute_score_ladder(
     const int tb_oh = (init_wind[op] < init_wind[hero]) ? 0 : 100;
     const int gap_oh = s_hero - s_op + tb_oh;
     if (gap_oh > 0) {
-        const int rem_dir_oh = gap_oh - kyotaku * 1000 - 2 * honba * 300;
-        const int req_dir_oh = ((rem_dir_oh > 0 ? rem_dir_oh : 0) + 1) / 2;
-        g.passed_by_ron = ron_pass_grade(req_dir_oh, d_op);
+        const int rem_oth_oh = gap_oh - kyotaku * 1000 - honba * 300;
+        const int req_oth_oh = (rem_oth_oh > 0) ? rem_oth_oh : 1;
+        g.passed_by_ron = ron_pass_grade(req_oth_oh, d_op);
         g.passed_by_tsumo = tsumo_pass_grade(gap_oh, d_op, d_hero, kyotaku, honba);
     }
     return g;
@@ -417,17 +417,18 @@ MAHCU_HD inline int seat_rank_exact(
 
 }  // namespace v72_detail
 
-// Ryuuiisou Guard (§2.4.5): before applying any S_3 permutation moving Souzu,
-// verify across all 4 hands + open melds that NO seat holds >= 6 green tiles.
-// If max_seat_green >= 6 (<0.05% of states), restrict to the 2x m<->p subgroup.
+// Strictly public Ryuuiisou Guard (§2.4.5, B-2c): before applying any S_3
+// permutation moving Souzu, inspect ONLY hero's hand + public melds + public
+// rivers (NEVER hidden opponent hands) so S_3 canonicalization cannot leak
+// opponent hidden hands. Restricts to the 2x m<->p subgroup when hero holds
+// >= 6 green tiles (hand + melds), or any opponent displays >= 6 green tiles
+// in public melds or a pure-green open meld (>= 3 green, 0 non-green melds)
+// with >= 6 exclusively non-green river discards.
 MAHCU_HD inline bool v72_s3_full_perm_allowed(const State& state) noexcept {
+    const int actor = clamp_int(static_cast<int>(state.current_player), 0, kPlayers - 1);
     for (int p = 0; p < kPlayers; ++p) {
-        int green = 0;
-        for (int f = 0; f < kTileTypes; ++f) {
-            if (v72_detail::is_green_face(f)) {
-                green += static_cast<int>(state.players.hand[p][f]);
-            }
-        }
+        int meld_green = 0;
+        int meld_non_green = 0;
         const int mc = static_cast<int>(state.players.meld_counts[p]);
         for (int m = 0; m < mc && m < kMaxMelds; ++m) {
             const u16 mw = state.players.melds[p][m];
@@ -437,18 +438,56 @@ MAHCU_HD inline bool v72_s3_full_perm_allowed(const State& state) noexcept {
             const int tf = meld_target_type(mw);
             if (meld_is_chi(mw)) {
                 const int idx = chi_index(meld_action(mw));
-                const int lo = tf - idx;
+                const int lo = clamp_int(tf - idx, 0, 31);
                 for (int k = 0; k < 3; ++k) {
                     if (v72_detail::is_green_face(lo + k)) {
-                        ++green;
+                        ++meld_green;
+                    } else {
+                        ++meld_non_green;
                     }
                 }
-            } else if (v72_detail::is_green_face(tf)) {
-                green += meld_is_kan(mw) ? 4 : 3;
+            } else {
+                const int mult = meld_is_kan(mw) ? 4 : 3;
+                if (v72_detail::is_green_face(tf)) {
+                    meld_green += mult;
+                } else {
+                    meld_non_green += mult;
+                }
             }
         }
-        if (green >= 6) {
-            return false;
+        if (p == actor) {
+            int hero_green = meld_green;
+            for (int f = 0; f < kTileTypes; ++f) {
+                if (v72_detail::is_green_face(f)) {
+                    hero_green += static_cast<int>(state.players.hand[actor][f]);
+                }
+            }
+            if (hero_green >= 6) {
+                return false;
+            }
+        } else {
+            if (meld_green >= 6) {
+                return false;
+            }
+            if (meld_green >= 3 && meld_non_green == 0) {
+                int river_green = 0;
+                int river_non_green = 0;
+                const int dc = static_cast<int>(state.players.discard_counts[p]);
+                for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+                    const int tile = river_tile(state.players.river[p][s]);
+                    if (tile < 0) {
+                        continue;
+                    }
+                    if (v72_detail::is_green_face(to_tile_type(tile))) {
+                        ++river_green;
+                    } else {
+                        ++river_non_green;
+                    }
+                }
+                if (river_green == 0 && river_non_green >= 6) {
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -531,132 +570,11 @@ inline void encode_actor_tokens_v72(
         }
     }
 
-    int any_riichi_turn = 999;
-    for (int p = 0; p < kPlayers; ++p) {
-        const int dc = static_cast<int>(state.players.discard_counts[p]);
-        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
-            if (river_is_riichi(state.players.river[p][s])) {
-                if (s < any_riichi_turn) {
-                    any_riichi_turn = s;
-                }
-                break;
-            }
-        }
-    }
-
-    // Per-opponent river scan + strictly public Uncalled-Tile Exposure.
-    int seat_tsumo_streak[kPlayers] = {};
-    int seat_post_call_streak[kPlayers] = {};
-    int seat_post_riichi_push[kPlayers] = {};
-    int seat_red5_disc_cnt[kPlayers] = {};
-    u64 own_disc_mask[kPlayers] = {};
-    int riichi_disc_slot[kPlayers] = {-1, -1, -1, -1};
-    int suit_disc_cnt[kPlayers][4] = {};
-    u64 early_soto_mask = 0ULL;
-    int open_mc[kPlayers] = {};
-
-    for (int rel = 0; rel < kPlayers; ++rel) {
-        const int p = (actor + rel) % kPlayers;
-        const int dc = static_cast<int>(state.players.discard_counts[p]);
-        const int mc = static_cast<int>(state.players.meld_counts[p]);
-        for (int m = 0; m < mc && m < kMaxMelds; ++m) {
-            const u16 mw = state.players.melds[p][m];
-            if (!meld_is_empty(mw) && !meld_is_closed_kan(mw)) {
-                ++open_mc[p];
-            }
-        }
-        int last_ted = -1;
-        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
-            const u16 rv = state.players.river[p][s];
-            const int tile = river_tile(rv);
-            if (tile < 0) {
-                continue;
-            }
-            const int f = to_tile_type(tile);
-            const bool tsumo = river_is_tsumogiri(rv);
-            const bool rii = river_is_riichi(rv);
-            const bool red = is_red_tile(tile);
-            const bool called = river_is_called_away(rv);
-            own_disc_mask[p] |= 1ULL << static_cast<u32>(f);
-            ++suit_disc_cnt[p][f < 27 ? (f / 9) : 3];
-            if (rii) {
-                riichi_disc_slot[p] = s;
-            }
-            if (!tsumo) {
-                last_ted = s;
-            }
-            if (red) {
-                ++seat_red5_disc_cnt[p];
-            }
-            if (s > any_riichi_turn && !tsumo) {
-                ++seat_post_riichi_push[p];
-            }
-
-            if (rel >= 1) {
-                const int o = rel - 1;
-                ++opp_disc_cnt[o][f];
-                if (opp_first_slot[o][f] < 0) {
-                    opp_first_slot[o][f] = s;
-                }
-                if (s < 6 && f < 27) {
-                    const int rd = f % 9;
-                    const int base = f - rd;
-                    if (rd == 2 || rd == 3) {
-                        for (int rr = 0; rr < rd; ++rr) {
-                            early_soto_mask |= 1ULL << static_cast<u32>(base + rr);
-                        }
-                    } else if (rd == 5 || rd == 6) {
-                        for (int rr = rd + 1; rr <= 8; ++rr) {
-                            early_soto_mask |= 1ULL << static_cast<u32>(base + rr);
-                        }
-                    }
-                }
-                if (s > any_riichi_turn) {
-                    if (tsumo) {
-                        ++opp_post_riichi_tsumo[o][f];
-                    } else {
-                        ++opp_post_riichi_ted[o][f];
-                    }
-                }
-                if (red) {
-                    opp_disc_red5[o][f] = 1U;
-                }
-                if (rii) {
-                    opp_riichi_decl_face[o] = f;
-                }
-                if (mc > 0 && s + 4 >= dc) {
-                    opp_post_call_disc[o][f] = 1U;
-                }
-            }
-
-            // Strictly public Uncalled-Tile Exposure: if this discard was NOT called away,
-            // every other opponent who was NOT in Riichi could publicly have Pon'd it,
-            // and shimocha (p+1)%4 could publicly have Chi'd it (if suited).
-            if (!called) {
-                const float rec = clampf(1.0F - static_cast<float>(dc - 1 - s) / 18.0F, 0.0F, 1.0F);
-                const int shimo = (p + 1) % kPlayers;
-                for (int orel = 1; orel < kPlayers; ++orel) {
-                    const int op = (actor + orel) % kPlayers;
-                    if (op == p || state.players.riichi[op]) {
-                        continue;
-                    }
-                    ++uncalled_pon_cnt[orel - 1][f];
-                    if (rec > uncalled_recency[orel - 1][f]) {
-                        uncalled_recency[orel - 1][f] = rec;
-                    }
-                    if (op == shimo && f < 27) {
-                        ++uncalled_chi_cnt[orel - 1][f];
-                    }
-                }
-            }
-        }
-        seat_tsumo_streak[p] = (last_ted < 0) ? dc : (dc - 1 - last_ted);
-        seat_post_call_streak[p] = (mc > 0) ? seat_tsumo_streak[p] : 0;
-    }
-
     // Single backward scan of action_history[0..rstep-1]:
     // PASSED_THIS_CYCLE[0..2], riichi_step[0..3], post_riichi_disc[0..3],
-    // post_call_tsumogiri_streak[0..3], has_pf_ted[0..3], pf_ted_mask[0..3].
+    // post_call_tsumogiri_streak[0..3], has_pf_ted[0..3], pf_ted_mask[0..3],
+    // and exact per-seat causal first_pr_slot[0..3] (captures same-turn ippatsu
+    // pushes and Pon/Chi-desynchronized rivers; B-2a).
     int r_idx[kPlayers] = {
         static_cast<int>(state.players.discard_counts[0]),
         static_cast<int>(state.players.discard_counts[1]),
@@ -673,6 +591,8 @@ inline void encode_actor_tokens_v72(
     int pc_tsumo_streak[kPlayers] = {0, 0, 0, 0};
     u8 has_pf_ted[kPlayers] = {0U, 0U, 0U, 0U};
     u64 pf_ted_mask[kPlayers] = {0ULL, 0ULL, 0ULL, 0ULL};
+    int first_pr_slot[kPlayers] = {999, 999, 999, 999};
+    bool found_hist_riichi = false;
 
     for (int stp = rstep - 1; stp >= 0; --stp) {
         const int a = static_cast<int>(state.round.action_history[0][stp]);
@@ -736,8 +656,146 @@ inline void encode_actor_tokens_v72(
                 riichi_step[a] = stp;
                 post_riichi_disc[a] = seen_discs;
             }
+            found_hist_riichi = true;
+            for (int q = 0; q < kPlayers; ++q) {
+                first_pr_slot[q] = r_idx[q] + ((q == a) ? 1 : 0);
+            }
         }
     }
+    if (!found_hist_riichi) {
+        int best_rt = 999;
+        int best_off = kPlayers;
+        for (int off = 0; off < kPlayers; ++off) {
+            const int p = (dealer + off) % kPlayers;
+            const int dc = static_cast<int>(state.players.discard_counts[p]);
+            for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+                if (river_is_riichi(state.players.river[p][s])) {
+                    if (s < best_rt) {
+                        best_rt = s;
+                        best_off = off;
+                    }
+                    break;
+                }
+            }
+        }
+        if (best_rt < 999) {
+            for (int off = 0; off < kPlayers; ++off) {
+                const int p = (dealer + off) % kPlayers;
+                first_pr_slot[p] = (off > best_off) ? best_rt : (best_rt + 1);
+            }
+        }
+    }
+
+    // Per-opponent river scan + strictly public Uncalled-Tile Exposure.
+    int seat_tsumo_streak[kPlayers] = {};
+    int seat_post_call_streak[kPlayers] = {};
+    int seat_post_riichi_push[kPlayers] = {};
+    int seat_red5_disc_cnt[kPlayers] = {};
+    u64 own_disc_mask[kPlayers] = {};
+    int riichi_disc_slot[kPlayers] = {-1, -1, -1, -1};
+    int suit_disc_cnt[kPlayers][4] = {};
+    u64 early_soto_mask = 0ULL;
+    int open_mc[kPlayers] = {};
+
+    for (int rel = 0; rel < kPlayers; ++rel) {
+        const int p = (actor + rel) % kPlayers;
+        const int dc = static_cast<int>(state.players.discard_counts[p]);
+        const int mc = static_cast<int>(state.players.meld_counts[p]);
+        for (int m = 0; m < mc && m < kMaxMelds; ++m) {
+            const u16 mw = state.players.melds[p][m];
+            if (!meld_is_empty(mw) && !meld_is_closed_kan(mw)) {
+                ++open_mc[p];
+            }
+        }
+        int last_ted = -1;
+        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+            const u16 rv = state.players.river[p][s];
+            const int tile = river_tile(rv);
+            if (tile < 0) {
+                continue;
+            }
+            const int f = to_tile_type(tile);
+            const bool tsumo = river_is_tsumogiri(rv);
+            const bool rii = river_is_riichi(rv);
+            const bool red = is_red_tile(tile);
+            const bool called = river_is_called_away(rv);
+            own_disc_mask[p] |= 1ULL << static_cast<u32>(f);
+            ++suit_disc_cnt[p][f < 27 ? (f / 9) : 3];
+            if (rii) {
+                riichi_disc_slot[p] = s;
+            }
+            if (!tsumo) {
+                last_ted = s;
+            }
+            if (red) {
+                ++seat_red5_disc_cnt[p];
+            }
+            if (s >= first_pr_slot[p] && !tsumo) {
+                ++seat_post_riichi_push[p];
+            }
+
+            if (rel >= 1) {
+                const int o = rel - 1;
+                ++opp_disc_cnt[o][f];
+                if (opp_first_slot[o][f] < 0) {
+                    opp_first_slot[o][f] = s;
+                }
+                if (s < 6 && f < 27) {
+                    const int rd = f % 9;
+                    const int base = f - rd;
+                    if (rd == 2 || rd == 3) {
+                        for (int rr = 0; rr < rd; ++rr) {
+                            early_soto_mask |= 1ULL << static_cast<u32>(base + rr);
+                        }
+                    } else if (rd == 5 || rd == 6) {
+                        for (int rr = rd + 1; rr <= 8; ++rr) {
+                            early_soto_mask |= 1ULL << static_cast<u32>(base + rr);
+                        }
+                    }
+                }
+                if (s >= first_pr_slot[p]) {
+                    if (tsumo) {
+                        ++opp_post_riichi_tsumo[o][f];
+                    } else {
+                        ++opp_post_riichi_ted[o][f];
+                    }
+                }
+                if (red) {
+                    opp_disc_red5[o][f] = 1U;
+                }
+                if (rii) {
+                    opp_riichi_decl_face[o] = f;
+                }
+                if (mc > 0 && s + 4 >= dc) {
+                    opp_post_call_disc[o][f] = 1U;
+                }
+            }
+
+            // Strictly public Uncalled-Tile Exposure: if this discard was NOT called away,
+            // every other opponent who was NOT in Riichi could publicly have Pon'd it,
+            // and shimocha (p+1)%4 could publicly have Chi'd it (if suited).
+            if (!called) {
+                const float rec = clampf(1.0F - static_cast<float>(dc - 1 - s) / 18.0F, 0.0F, 1.0F);
+                const int shimo = (p + 1) % kPlayers;
+                for (int orel = 1; orel < kPlayers; ++orel) {
+                    const int op = (actor + orel) % kPlayers;
+                    if (op == p || state.players.riichi[op]) {
+                        continue;
+                    }
+                    ++uncalled_pon_cnt[orel - 1][f];
+                    if (rec > uncalled_recency[orel - 1][f]) {
+                        uncalled_recency[orel - 1][f] = rec;
+                    }
+                    if (op == shimo && f < 27) {
+                        ++uncalled_chi_cnt[orel - 1][f];
+                    }
+                }
+            }
+        }
+        seat_tsumo_streak[p] = (last_ted < 0) ? dc : (dc - 1 - last_ted);
+        seat_post_call_streak[p] = (mc > 0) ? seat_tsumo_streak[p] : 0;
+    }
+
     for (int p = 0; p < kPlayers; ++p) {
         if (open_mc[p] == 0) {
             pc_tsumo_streak[p] = 0;
@@ -947,7 +1005,7 @@ inline void encode_actor_tokens_v72(
     );
     const int next_draw_seat = (state.round.target >= 0 && state.round.last_player >= 0)
         ? ((static_cast<int>(state.round.last_player) + 1) & 3)
-        : actor;
+        : ((actor + 1) & 3);
     const int hero_draws_left = (wall_rem + 3 - ((actor - next_draw_seat) & 3)) / 4;
     const float hero_draws_norm =
         clampf(fdiv_exact(static_cast<float>(hero_draws_left), 18.0F), 0.0F, 1.0F);
@@ -1632,6 +1690,7 @@ inline void encode_priv_tokens_v72(
     int sum_opp_live_waits = 0;
     int sum_opp_red5 = 0;
 
+    const bool use_red = rules.use_red_fives;
     for (int o = 0; o < 3; ++o) {
         const int op = (actor + 1 + o) % kPlayers;
         int cnt34[kTileTypes];
@@ -1645,6 +1704,26 @@ inline void encode_priv_tokens_v72(
         }
         for (int r = 34; r < kTileTypesWithRed; ++r) {
             red_cnt += static_cast<int>(state.players.hand_with_red[op][r]);
+        }
+        const int op_mc = static_cast<int>(state.players.meld_counts[op]);
+        for (int m = 0; m < op_mc && m < kMaxMelds; ++m) {
+            const u16 mw = state.players.melds[op][m];
+            if (meld_is_empty(mw)) {
+                continue;
+            }
+            const int tf = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = clamp_int(tf - chi_index(meld_action(mw)), 0, 31);
+                opp_dora += dora_mult[lo] + dora_mult[lo + 1] + dora_mult[lo + 2];
+                ura_cnt += ura_mult[lo] + ura_mult[lo + 1] + ura_mult[lo + 2];
+            } else if (tf >= 0 && tf < kTileTypes) {
+                const int mult = meld_is_kan(mw) ? 4 : 3;
+                opp_dora += mult * dora_mult[tf];
+                ura_cnt += mult * ura_mult[tf];
+            }
+            if (use_red && meld_contains_red(mw)) {
+                ++red_cnt;
+            }
         }
         int sn = 8;
         int sp = 8;

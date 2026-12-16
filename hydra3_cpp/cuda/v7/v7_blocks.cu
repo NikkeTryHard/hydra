@@ -292,8 +292,8 @@ __global__ __launch_bounds__(256) void g1_gate_proj_dw_kernel(
     }
 }
 
-template <typename T>
-__global__ __launch_bounds__(128) void critic_head_c_fwd_kernel(
+template <typename T, bool kBf16Vec8C4 = false>
+__global__ __launch_bounds__(128, 8) void critic_head_c_fwd_kernel(
     const T* __restrict__ h1,
     const T* __restrict__ w,
     const T* __restrict__ b_w,
@@ -309,36 +309,40 @@ __global__ __launch_bounds__(128) void critic_head_c_fwd_kernel(
         return;
     }
     const auto w_u = static_cast<std::size_t>(width);
-    const auto cls_u = static_cast<std::size_t>(classes);
     const auto b_u = static_cast<std::size_t>(b);
     const T* h_row = h1 + b_u * w_u;
-    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16> && kBf16Vec8C4) {
+        const int w8 = width >> 3;
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        float d2 = 0.0f;
+        float d3 = 0.0f;
+        for (int c8 = lane; c8 < w8; c8 += 32) {
+            const auto col = static_cast<std::size_t>(c8 << 3);
+            const detail::Bf16x8 hv = detail::load_bf16x8(h_row + col);
+            d0 += detail::dot8(hv, detail::load_bf16x8(w + 0U * w_u + col));
+            d1 += detail::dot8(hv, detail::load_bf16x8(w + 1U * w_u + col));
+            d2 += detail::dot8(hv, detail::load_bf16x8(w + 2U * w_u + col));
+            d3 += detail::dot8(hv, detail::load_bf16x8(w + 3U * w_u + col));
+        }
+        d0 = warp_sum(d0);
+        d1 = warp_sum(d1);
+        d2 = warp_sum(d2);
+        d3 = warp_sum(d3);
+        if (lane == 0) {
+            const auto ob = b_u * 4U;
+            out_f32[ob + 0U] = d0 + ((b_w != nullptr) ? __bfloat162float(b_w[0]) : 0.0f);
+            out_f32[ob + 1U] = d1 + ((b_w != nullptr) ? __bfloat162float(b_w[1]) : 0.0f);
+            out_f32[ob + 2U] = d2 + ((b_w != nullptr) ? __bfloat162float(b_w[2]) : 0.0f);
+            out_f32[ob + 3U] = d3 + ((b_w != nullptr) ? __bfloat162float(b_w[3]) : 0.0f);
+        }
+        return;
+    }
+    const auto cls_u = static_cast<std::size_t>(classes);
+    if constexpr (std::is_same_v<T, __nv_bfloat16> && !kBf16Vec8C4) {
         if ((width & 7) == 0 && ((reinterpret_cast<std::uintptr_t>(h1) & 15U) == 0U) &&
             ((reinterpret_cast<std::uintptr_t>(w) & 15U) == 0U)) {
             const int w8 = width >> 3;
-            if (classes == 4) {
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                for (int c8 = lane; c8 < w8; c8 += 32) {
-                    const auto col = static_cast<std::size_t>(c8 << 3);
-                    const detail::Bf16x8 hv = detail::load_bf16x8(h_row + col);
-                    d0 += detail::dot8(hv, detail::load_bf16x8(w + 0U * w_u + col));
-                    d1 += detail::dot8(hv, detail::load_bf16x8(w + 1U * w_u + col));
-                    d2 += detail::dot8(hv, detail::load_bf16x8(w + 2U * w_u + col));
-                    d3 += detail::dot8(hv, detail::load_bf16x8(w + 3U * w_u + col));
-                }
-                d0 = warp_sum(d0);
-                d1 = warp_sum(d1);
-                d2 = warp_sum(d2);
-                d3 = warp_sum(d3);
-                if (lane == 0) {
-                    const auto ob = b_u * 4U;
-                    out_f32[ob + 0U] = d0 + ((b_w != nullptr) ? __bfloat162float(b_w[0]) : 0.0f);
-                    out_f32[ob + 1U] = d1 + ((b_w != nullptr) ? __bfloat162float(b_w[1]) : 0.0f);
-                    out_f32[ob + 2U] = d2 + ((b_w != nullptr) ? __bfloat162float(b_w[2]) : 0.0f);
-                    out_f32[ob + 3U] = d3 + ((b_w != nullptr) ? __bfloat162float(b_w[3]) : 0.0f);
-                }
-                return;
-            }
             for (int c = 0; c < classes; ++c) {
                 const __nv_bfloat16* w_row = w + static_cast<std::size_t>(c) * w_u;
                 float dot = 0.0f;
@@ -775,7 +779,19 @@ void launch_critic_head_c_fwd_bf16(
     if (batch <= 0 || classes <= 0 || width <= 0) {
         return;
     }
-    critic_head_c_fwd_kernel<__nv_bfloat16>
+    if (classes == 4 && (width & 7) == 0 && detail::ptr_aligned16(h1) && detail::ptr_aligned16(w)) {
+        critic_head_c_fwd_kernel<__nv_bfloat16, true><<<ceil_div_u(batch, 4U), 128U, 0U, stream>>>(
+            h1,
+            w,
+            b_w,
+            out_f32,
+            batch,
+            width,
+            classes
+        );
+        return;
+    }
+    critic_head_c_fwd_kernel<__nv_bfloat16, false>
         <<<ceil_div_u(batch, 4U), 128U, 0U, stream>>>(h1, w, b_w, out_f32, batch, width, classes);
 }
 

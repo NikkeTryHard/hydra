@@ -154,9 +154,11 @@ def _stem_pack_3g_fwd_pallas(
     bg = sb_per_tile * 3
     m_tile = sb_per_tile * 128
     n_tiles = n_sb // sb_per_tile
+    n_valid_tiles = (B + bg - 1) // bg
+    has_tail_tiles = n_tiles > n_valid_tiles
     inv_w = 1.0 / float(W)
     need_b_mask = (B % bg) != 0
-    eg_divisible = (not has_eg) or (eg_in.shape[0] % bg == 0)
+    eg_divisible = (not has_eg) or (eg_in.shape[0] >= n_valid_tiles * bg)
     disable_bc = (not need_b_mask) and eg_divisible
 
     def _kernel(*refs):
@@ -189,77 +191,108 @@ def _stem_pack_3g_fwd_pallas(
 
         pid = pl.program_id(0)
 
-        # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ [m_tile, k_priv])
-        _pack_tokens_to_sb(
-            tok_r,
-            tok_sb,
-            priv_r,
-            priv_sb,
-            pid,
-            sb_per_tile=sb_per_tile,
-            bg=bg,
-            B=B,
-            K_tok=K_tok,
-            k_pub=k_pub,
-            k_priv=k_priv,
-            has_priv=has_priv,
-            need_b_mask=need_b_mask,
-        )
+        def _run_valid_tile() -> None:
+            # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ [m_tile, k_priv])
+            _pack_tokens_to_sb(
+                tok_r,
+                tok_sb,
+                priv_r,
+                priv_sb,
+                pid,
+                sb_per_tile=sb_per_tile,
+                bg=bg,
+                B=B,
+                K_tok=K_tok,
+                k_pub=k_pub,
+                k_priv=k_priv,
+                has_priv=has_priv,
+                need_b_mask=need_b_mask,
+            )
 
-        # 2. Full m_tile Pure-NT BF16 MXU Stem GEMM (matches model.py:396-403 bit-exact!)
-        sp_f32 = lax.dot_general(
-            tok_sb[...], wp_t_r[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        )
-        if has_priv:
-            sp_f32 = sp_f32 + lax.dot_general(
-                priv_sb[...],
-                wpr_t_r[...],
+            # 2. Full m_tile Pure-NT BF16 MXU Stem GEMM (matches model.py:396-403 bit-exact!)
+            sp_f32 = lax.dot_general(
+                tok_sb[...],
+                wp_t_r[...],
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
-        pre_buf[...] = sp_f32.astype(jnp.bfloat16)
-
-        # 3. Fused pos_emb + eg_proj + BF16 stem_pre + RMSNorm in VREG-safe (64, 128) chunks
-        for sb in range(sb_per_tile):
-            g0 = sb * 3
-            s0 = sb * 128
-            for c0 in range(0, W, 128):
-                eg_c = (
-                    _load_eg_sb_chunk(
-                        eg_r, g0, c0, pid, bg=bg, B=B, S_eg=S_eg, need_b_mask=need_b_mask
-                    )
-                    if has_eg
-                    else None
+            if has_priv:
+                sp_f32 = sp_f32 + lax.dot_general(
+                    priv_sb[...],
+                    wpr_t_r[...],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
                 )
-                for r_off in (0, 64):
-                    s_f = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
-                        jnp.float32
-                    ) + pos_r[r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32)
-                    if has_eg:
-                        s_f = s_f + eg_c[r_off : r_off + 64, :].astype(jnp.float32)
-                    pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128] = s_f.astype(jnp.bfloat16)
+            pre_buf[...] = sp_f32.astype(jnp.bfloat16)
 
-            for r_off in (0, 64):
-                v_mask = _row_valid_mask_64(pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask)
-                sq_acc = jnp.zeros((64, 128), dtype=jnp.float32)
+            # 3. Fused pos_emb + eg_proj + BF16 stem_pre + RMSNorm in VREG-safe (64, 128) chunks
+            for sb in range(sb_per_tile):
+                g0 = sb * 3
+                s0 = sb * 128
                 for c0 in range(0, W, 128):
-                    sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(jnp.float32)
-                    sq_acc = sq_acc + sf * sf
-                rstd = lax.rsqrt(jnp.sum(sq_acc, axis=-1, keepdims=True) * inv_w + eps) * v_mask
-                for c0 in range(0, W, 128):
-                    sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(jnp.float32)
-                    gh = gam_r[0:1, c0 : c0 + 128].astype(jnp.float32)
-                    r0_out[sb, r_off : r_off + 64, c0 : c0 + 128] = (sf * rstd * gh).astype(
-                        jnp.bfloat16
+                    eg_c = (
+                        _load_eg_sb_chunk(
+                            eg_r, g0, c0, pid, bg=bg, B=B, S_eg=S_eg, need_b_mask=need_b_mask
+                        )
+                        if has_eg
+                        else None
                     )
+                    for r_off in (0, 64):
+                        s_f = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
+                            jnp.float32
+                        ) + pos_r[r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32)
+                        if has_eg:
+                            s_f = s_f + eg_c[r_off : r_off + 64, :].astype(jnp.float32)
+                        pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128] = s_f.astype(
+                            jnp.bfloat16
+                        )
 
-    in_specs: list[Any] = [pl.BlockSpec((bg, SEQ_LEN, K_tok), lambda i: (i, 0, 0))]
+                for r_off in (0, 64):
+                    v_mask = _row_valid_mask_64(pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask)
+                    sq_acc = jnp.zeros((64, 128), dtype=jnp.float32)
+                    for c0 in range(0, W, 128):
+                        sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
+                            jnp.float32
+                        )
+                        sq_acc = sq_acc + sf * sf
+                    rstd = lax.rsqrt(jnp.sum(sq_acc, axis=-1, keepdims=True) * inv_w + eps) * v_mask
+                    for c0 in range(0, W, 128):
+                        sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
+                            jnp.float32
+                        )
+                        gh = gam_r[0:1, c0 : c0 + 128].astype(jnp.float32)
+                        r0_out[sb, r_off : r_off + 64, c0 : c0 + 128] = (sf * rstd * gh).astype(
+                            jnp.bfloat16
+                        )
+
+        if has_tail_tiles:
+
+            @pl.when(pid < n_valid_tiles)
+            def _valid_tile():
+                _run_valid_tile()
+
+            @pl.when(pid >= n_valid_tiles)
+            def _zero_tail_tile():
+                z64 = jnp.zeros((64, 128), dtype=jnp.bfloat16)
+                for sb in range(sb_per_tile):
+                    for c0 in range(0, W, 128):
+                        for r_off in (0, 64):
+                            r0_out[sb, r_off : r_off + 64, c0 : c0 + 128] = z64
+        else:
+            _run_valid_tile()
+
+    b_idx_map = (
+        (lambda i: (jnp.minimum(i, n_valid_tiles - 1), 0, 0))
+        if has_tail_tiles
+        else (lambda i: (i, 0, 0))
+    )
+    in_specs: list[Any] = [pl.BlockSpec((bg, SEQ_LEN, K_tok), b_idx_map)]
     in_args: list[Any] = [tok_bf16]
     if has_priv:
-        in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_priv), lambda i: (i, 0, 0)))
+        in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_priv), b_idx_map))
         in_args.append(priv_bf16)
     if has_eg:
-        in_specs.append(pl.BlockSpec((bg, S_eg, W), lambda i: (i, 0, 0)))
+        in_specs.append(pl.BlockSpec((bg, S_eg, W), b_idx_map))
         in_args.append(eg_in)
     in_specs.append(pl.BlockSpec((K_tok, W), lambda i: (0, 0)))
     in_args.append(w_pub_t)
@@ -325,10 +358,11 @@ def _stem_pack_3g_bwd_pallas(
     has_eg = eg_in is not None
     bg = sb_per_tile * 3
     m_tile = sb_per_tile * 128
-    n_tiles = n_sb // sb_per_tile
+    n_valid_tiles = (B + bg - 1) // bg
+    assert n_sb // sb_per_tile >= n_valid_tiles
     inv_w = 1.0 / float(W)
     need_b_mask = (B % bg) != 0
-    eg_divisible = (not has_eg) or (B_eg_eff % bg == 0)
+    eg_divisible = (not has_eg) or (B_eg_eff >= n_valid_tiles * bg)
     disable_bc = (not need_b_mask) and eg_divisible
     n_dw_outs = 4 if has_priv else 3  # dw_pub, [dw_priv], dpos_sb, dgam_8
 
@@ -517,7 +551,7 @@ def _stem_pack_3g_bwd_pallas(
                 preferred_element_type=jnp.float32,
             )
 
-        @pl.when(pid == n_tiles - 1)
+        @pl.when(pid == n_valid_tiles - 1)
         def _flush():
             pairs = [(dw_pub_acc, dw_pub_out)]
             if has_priv:
@@ -593,7 +627,7 @@ def _stem_pack_3g_bwd_pallas(
         _bwd_kernel,
         name="hydra_stem_pack_3g_bwd",
         out_shape=tuple(out_shapes),
-        grid=(n_tiles,),
+        grid=(n_valid_tiles,),
         in_specs=in_specs,
         out_specs=tuple(out_specs),
         scratch_shapes=tuple(scratch_shapes),
@@ -654,11 +688,12 @@ def _stem_pack_3g_op(
     has_eg = eg_proj_40 is not None
     tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
     priv_bf16 = lax.bitcast_convert_type(priv_u16, jnp.bfloat16) if has_priv else None
-    b_pad = n_sb * 3
+    bg = sb_per_tile * 3
+    b_valid_pad = ((B + bg - 1) // bg) * bg
     if has_eg:
         S_eg = eg_proj_40.shape[1]
         eg_bf = eg_proj_40 if eg_proj_40.dtype == jnp.bfloat16 else eg_proj_40.astype(jnp.bfloat16)
-        eg_in = eg_bf[:b_pad] if eg_bf.shape[0] > b_pad else eg_bf
+        eg_in = eg_bf[:b_valid_pad] if eg_bf.shape[0] > b_valid_pad else eg_bf
     else:
         S_eg = 0
         eg_in = None
@@ -710,11 +745,12 @@ def _stem_pack_3g_fwd(
     has_eg = eg_proj_40 is not None
     tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
     priv_bf16 = lax.bitcast_convert_type(priv_u16, jnp.bfloat16) if has_priv else None
-    b_pad = n_sb * 3
+    bg = sb_per_tile * 3
+    b_valid_pad = ((B + bg - 1) // bg) * bg
     if has_eg:
         B_eg_orig, S_eg, _ = eg_proj_40.shape
         eg_bf = eg_proj_40 if eg_proj_40.dtype == jnp.bfloat16 else eg_proj_40.astype(jnp.bfloat16)
-        eg_in = eg_bf[:b_pad] if B_eg_orig > b_pad else eg_bf
+        eg_in = eg_bf[:b_valid_pad] if B_eg_orig > b_valid_pad else eg_bf
         dt_eg = jnp.empty((0,), dtype=eg_proj_40.dtype)
     else:
         B_eg_orig = 0
@@ -870,7 +906,7 @@ def stem_pack_3g_vmem(
     eg_proj_40: jax.Array | None = None,  # [B_pad, 40, W] bf16 (or [B, 39, W] bf16)
     *,
     tokens_priv_extra_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 or None
-    align_sb: int | None = None,  # default: 4 if B >= 12 else 2
+    align_sb: int | None = None,  # default: 8 if B >= 24 else (4 if B >= 12 else 2)
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ) -> tuple[jax.Array, int, int]:
@@ -904,7 +940,7 @@ def stem_pack_3g_vmem(
         )
 
     tok_u16 = _as_u16_tokens(tokens_bf16)
-    align_eff = (4 if B >= 12 else 2) if align_sb is None else int(align_sb)
+    align_eff = (8 if B >= 24 else (4 if B >= 12 else 2)) if align_sb is None else int(align_sb)
     n_sb_raw = (B + 2) // 3
     n_sb = ((n_sb_raw + align_eff - 1) // align_eff) * align_eff
     if n_sb % 4 == 0 and n_sb >= 4 and (align_sb is None or align_eff >= 4):

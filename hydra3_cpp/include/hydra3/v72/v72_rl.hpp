@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -86,8 +88,8 @@ struct RlAdamWAnchorConfig {
     float max_grad_norm = 0.5F;
     float bc1_inv = 1.0F;
     float bc2_inv = 1.0F;
-    bool cautious_mask = true;
-    bool cautious_wd = false;  // Cautious WD (arXiv:2510.12402): decay iff u_step * (w - w_anc) > 0
+    bool cautious_mask = false;  // Clean decoupled AdamW default (cautious opt-in via flag)
+    bool cautious_wd = false;  // Cautious WD (arXiv:2510.12402): opt-in; default clean decoupled WD
 };
 
 struct RlAdamWAnchorViews {
@@ -166,6 +168,7 @@ struct RlScatterChosenQViews {
     int games_stride = 0;  // >0 when batch == 2*B (pair2): lane index is g % games_stride
     bool mask_tv_heldout =
         false;  // when true, leave held-out TV lanes (g_lane & 7) == 0 masked out
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] mask non-hero turns out of PrivQCritic
 };
 
 // Exact 4-Seat Semi-MDP GAE + Post-Horizon Truncation Bootstrap + Terminal/Bootstrapped
@@ -477,6 +480,7 @@ struct RlRegretGaugeArgs {
     float gauge_weight = 0.05F;
     int games_stride = 0;  // >0 when batch == 2*B (pair2): lane index is b % games_stride
     bool mask_tv_heldout = false;  // when true, zero gauge grad on held-out TV lanes
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] zero gauge grad on non-hero turns
 };
 
 struct RlForkRegretPairArgs {
@@ -555,17 +559,21 @@ struct RlTvCaptureArgs {
     float* pend_lambda = nullptr;  // optional [pend_cap]
     int* pend_head = nullptr;  // [B] per-lane linked-list head (-1 = empty)
     int* pend_next = nullptr;  // [pend_cap] linked-list next (-1 = tail)
-    int* free_stack = nullptr;  // [pend_cap] lock-free pool stack
-    int* d_free_top = nullptr;  // [1] stack top in [0..pend_cap]
+    int* free_stack = nullptr;  // [train_pend_cap or pend_cap] lock-free pool stack
+    int* d_free_top = nullptr;  // [1] stack top in [0..train_pend_cap]
+    int* calib_free_stack = nullptr;  // optional [calib_pend_cap] held-out ((g&7)==0) pool stack
+    int* d_calib_free_top = nullptr;  // optional [1] held-out stack top in [0..calib_pend_cap]
     std::uint32_t* d_pend_overflow = nullptr;  // [1] atomicAdd overflow counter
     int games = 0;
-    int pend_cap = 0;
-    float c_tv = 0.004F;  // training lane Bernoulli base rate (p_t = min(1, c_tv * w_t))
+    int pend_cap = 0;  // total flat pending pool capacity (train_pend_cap + calib_pend_cap)
+    int calib_pend_cap = 0;  // >0 when calib_free_stack is split from train free_stack
+    float c_tv = 0.0012F;  // training lane Bernoulli base rate (p_t = min(1, c_tv * w_t))
     float p_calib = 0.0075F;  // constant held-out ((g&7)==0) Bernoulli capture rate
     float default_lambda = 8.5F;
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
+    const std::uint8_t* hero_mask_b = nullptr;  // optional [B] skip non-hero turns in league mode
 };
 
 struct RlTvCommitArgs {
@@ -579,8 +587,10 @@ struct RlTvCommitArgs {
     const float* pend_lambda = nullptr;  // optional [pend_cap]
     int* pend_head = nullptr;  // [B] reset to -1 on commit
     int* pend_next = nullptr;  // [pend_cap]
-    int* free_stack = nullptr;  // [pend_cap] freed slots pushed back
+    int* free_stack = nullptr;  // [train_pend_cap or pend_cap] freed slots pushed back
     int* d_free_top = nullptr;  // [1] atomicAdd
+    int* calib_free_stack = nullptr;  // optional [calib_pend_cap] freed held-out slots pushed back
+    int* d_calib_free_top = nullptr;  // optional [1] atomicAdd for held-out stack
     std::uint16_t* ring_tok_priv = nullptr;  // [ring_cap, 39, 128] training ring ((g&7)!=0)
     std::uint32_t* ring_events = nullptr;  // optional [ring_cap, 72]
     std::int32_t* ring_event_lens = nullptr;  // optional [ring_cap]
@@ -600,6 +610,7 @@ struct RlTvCommitArgs {
     std::uint32_t* gen_verified_cnt = nullptr;  // [1] atomicAdd
     int games = 0;
     int pend_cap = 0;
+    int calib_pend_cap = 0;  // >0 when calib_free_stack is split from train free_stack
     int ring_cap = 0;
     int calib_cap = 0;
     float uma_lambda = 8.5F;
@@ -781,15 +792,63 @@ void launch_v72_ema_update_f32(
 struct V72ModelParams;
 
 // Zeroes state-level PrivQCritic targets (rank4_soft_tb16 & hlgauss_mask_tb) on held-out TV
-// calibration lanes ((g & 7) == 0 for B >= 8, or g == 0 for 2 <= B < 8) so held-out games never
-// leak into Online TD or Critic Replay Ring gradients.
+// calibration lanes ((g & 7) == 0 for B >= 8, or g == 0 for 2 <= B < 8) and/or non-hero turns
+// (hero_mask_tb == 0) so neither leaks into Online TD or Critic Replay Ring gradients.
 void launch_v72_mask_tv_heldout_critic_targets(
     int horizon,
     int games,
     float* rank4_soft_tb16,
     float* hlgauss_mask_tb,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool mask_tv_heldout = true,
+    const std::uint8_t* hero_mask_tb = nullptr,
+    std::uint8_t* chosen_idx_tb = nullptr
 );
+
+// Masks non-hero league turns (hero_mask_tb == 0) out of Actor auxiliary head targets (B1 CD1,
+// B2 wait/danger BCE via -1.0F sentinel, and optional ValueHead rank4/hlgauss targets).
+struct RlMaskNonHeroActorAuxArgs {
+    const std::uint8_t* hero_mask_tb = nullptr;  // [T, B]
+    float* b1_counts_tb148 = nullptr;  // optional [T, B, 148]
+    float* b1_rows_tb4 = nullptr;  // optional [T, B, 4]
+    float* b1_cols_tb37 = nullptr;  // optional [T, B, 37]
+    float* b2_wait_tb102 = nullptr;  // optional [T, B, 102]
+    float* b2_danger_tb102 = nullptr;  // optional [T, B, 102]
+    float* rank4_soft_tb16 = nullptr;  // optional [T, B, 16]
+    float* hlgauss_mask_tb = nullptr;  // optional [T, B]
+    int horizon = 0;
+    int games = 0;
+};
+
+void launch_v72_mask_nonhero_actor_aux(const RlMaskNonHeroActorAuxArgs& a, cudaStream_t stream);
+
+// Decoupled-DR-c*: accumulates on-policy c* covariance numerator using action-independent V_state
+// (u_est = -(R_t - V_state)(e_A - pi)) and denominator ||v||^2 into cstar_stats8_out[0..7],
+// eliminating the +0.50 pure-noise PrivQ bias (exact c*_noise = 0.000).
+struct RlDecoupledCstarArgs {
+    const std::uint32_t* offsets_tb = nullptr;  // [T, B]
+    const std::uint8_t* lc_tb = nullptr;  // [T, B]
+    const std::uint8_t* chosen_idx_tb = nullptr;  // [T, B]
+    const std::uint8_t* cat_win_tb = nullptr;  // [T, B]
+    const std::uint8_t* valid_tb = nullptr;  // optional [T, B]
+    const std::uint8_t* hero_mask_tb = nullptr;  // optional [T, B]
+    const float* old_logp_tc = nullptr;  // [T, cap_cands]
+    const float* q_priv_tc = nullptr;  // [T, cap_cands] (dr_src)
+    const float* adv_tb = nullptr;  // [T, B]
+    const float* v_exp_tb = nullptr;  // [T, B]
+    const float* v_rk4_act_tb4 = nullptr;  // [T, B, 4] action-independent ValueHead probs
+    const float* lane_lambda_b = nullptr;  // optional [B]
+    float* cstar_stats8_out = nullptr;  // [8] atomicAdd {cov_num[0..3], var_den[0..3]}
+    int horizon = 0;
+    int games = 0;
+    std::uint32_t cap_cands = 0U;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    float adv_clip = 5.0F;
+    float adv_scale = 1.0F;
+};
+
+void launch_v72_accum_decoupled_cstar(const RlDecoupledCstarArgs& a, cudaStream_t stream);
 
 // Accumulates exact hero-only playstyle counters {dec, win_ch, riichi_ch, meld_ch, meld_opp,
 // riichi_opp, win_opp} over [T, B] so win_chosen and win_legal share the exact same hero_mask
@@ -856,12 +915,46 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     std::uint64_t seed
 );
 
+// Canonical __metadata__ provenance payload embedded in every CUDA v7.2 safetensors checkpoint
+// (V72-DEF-5 / Audit #1 §6 P0).
+struct V72CkptMetaInfo {
+    std::string arch = "v72";
+    std::string utility_mode = "tenhou";
+    int gen = 0;
+    std::uint64_t total_decisions = 0ULL;
+    int wire_cols = kV72PublicWireWidth;
+    bool is_ema = false;
+    bool privq_factorization_a = false;
+};
+
+[[nodiscard]] inline std::map<std::string, std::string> build_v72_ckpt_metadata(
+    const V72CkptMetaInfo& info
+) {
+    const char* env_sha = std::getenv("HYDRA3_GIT_SHA");
+    const std::string git_sha =
+        (env_sha != nullptr && env_sha[0] != '\0') ? std::string(env_sha) : std::string("unknown");
+    return {
+        {"backend", "cuda"},
+        {"arch", info.arch.empty() ? std::string("v72") : info.arch},
+        {"git_sha", git_sha},
+        {"is_ema", info.is_ema ? "1" : "0"},
+        {"gen", std::to_string(info.gen)},
+        {"total_decisions", std::to_string(info.total_decisions)},
+        {"utility_mode", info.utility_mode.empty() ? std::string("tenhou") : info.utility_mode},
+        {"privq_factorization_a", info.privq_factorization_a ? "1" : "0"},
+        {"wire_cols", std::to_string(info.wire_cols)},
+    };
+}
+
 // Stage-2A Full GPU RL Trainer Config & Entrypoints (`hydra3 ppo-v72`)
 
 struct V72RlConfig {
     std::string
         init_actor_ckpt;  // Optional actor safetensors (empty/"__scratch__" => Pure Zero-RL)
     std::string init_privq_ckpt;  // Optional PrivQCritic ckpt (empty => fresh zero-init Q-head)
+    std::string init_actor_ema_ckpt;  // Optional separate actor EMA ckpt (preserves EMA on resume)
+    std::string init_privq_ema_ckpt;  // Optional separate PrivQ EMA ckpt (preserves EMA on resume)
+    std::string resume_opt_state_path;  // Optional atomic opt_state.bin path for optimizer resume
     std::string assets_dir = "mahcu/assets";
     std::string out_dir = "v7/v7.2/runs/stage2a_rl_dev";
     std::string arch = "54m";  // "14m"|"mvp"|"18m"|"21m"|"27m"|"54m"|"fast12m"
@@ -901,7 +994,8 @@ struct V72RlConfig {
     float lr_min_ratio = 1.0F;  // cosine decay floor ratio (1.0 => constant LR; e.g. 0.10 Zero-RL)
     float actor_anchor_wd = 0.01F;
     float adam_wd =
-        0.01F;  // Decoupled Actor Region-B / Cautious-AdamW WD (never zeroed by anchor_wd=0)
+        0.01F;  // Decoupled Actor Region-B / Clean AdamW WD (never zeroed by anchor_wd=0)
+    float adam_beta2 = 0.95F;  // Clean decoupled AdamW beta2 default for RL
     float critic_wd = 0.03F;  // ADR-027 guarded
     float max_grad_norm = 0.5F;
     float clip_lo = 0.20F;
@@ -933,7 +1027,7 @@ struct V72RlConfig {
     float hlgauss_weight = 0.15F;  // ADR-027 guarded
     float uma_lambda = 8.5F;  // 90/45/0/-127.5 (7d=9.0->-135, 9d=11.0->-165, 10d=12.0->-180)
     float score_shaping_weight =
-        1.0F;  // 0.0 => pure terminal placement + bootstrap (Frontier §3.3)
+        0.0F;  // 0.0 => pure terminal placement + bootstrap (matches TPU default)
     float fork_audit_prob = 0.0F;  // randomized 1-alt counterfactual fork rate (e.g. 0.004 = 1/256)
     int fork_max_count = 256;  // max counterfactual forks per GPU per gen (capped at <= games / 2)
     int fork_horizon = 8;  // paired CRN rollout plies for counterfactual branch
@@ -950,7 +1044,7 @@ struct V72RlConfig {
     int tv_critic_cap = 16384;  // ring capacity of verified terminal-stamped training decisions
     int tv_critic_passes = 1;  // extra zero-bootstrap terminal-verified critic passes per gen
     float tv_critic_weight = 1.0F;  // loss weight multiplier for terminal-verified updates
-    float tv_c_scale = 0.004F;  // horizon-independent Bernoulli base capture rate on train lanes
+    float tv_c_scale = 0.0012F;  // horizon-independent Bernoulli base capture rate on train lanes
     float tv_p_calib = 0.0075F;  // constant Bernoulli capture rate on held-out (g&7)==0 lanes
 
     float bc_transfer_max = 1.0F;  // max fraction of kl_bc transferred to kl_ema (1.0 => full 0)
@@ -1005,6 +1099,10 @@ struct V72RlConfig {
     bool fix_qmse_jacobian = false;  // VR-1D: non-vanishing straight-through softmax Jacobian
     // ADR-V72-038 Tier-2 Chance-Luck Variance Reduction (all default OFF for 100% backwards compat!)
     bool aivat_in_rl = false;  // VR-2A: lagged-ridge GPU Tier-0++ chance CV inside actor GAE
+    bool cautious_adamw = false;  // Opt-in Cautious-AdamW masking (default false = Clean AdamW)
+    bool cautious_wd = false;  // Opt-in Cautious WD (default false = Clean decoupled WD)
+    bool skip_actor_value_head =
+        true;  // Skip unread Actor ValueHead when separate PrivQCritic is active
 };
 
 struct V72RlSummary {
@@ -1070,6 +1168,18 @@ struct V72RlSummary {
     float last_critic_bias = 0.0F;
     float last_actor_ema_rel_diff = 0.0F;
     float last_win_take_ratio = 1.0F;
+    float last_critic_ev_east = 0.0F;
+    float last_critic_ev_south = 0.0F;
+    float last_critic_ev_s4 = 0.0F;
+    float last_critic_bias_east = 0.0F;
+    float last_critic_bias_south = 0.0F;
+    float last_critic_bias_s4 = 0.0F;
+    float last_ent_disc = 0.0F;
+    float last_ent_riichi = 0.0F;
+    float last_ent_meld = 0.0F;
+    float last_ent_other = 0.0F;
+    float last_event_gru_norm = 0.0F;
+    bool preempted = false;
 };
 
 V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg);

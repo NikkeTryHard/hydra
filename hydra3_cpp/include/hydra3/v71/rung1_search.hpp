@@ -88,6 +88,8 @@ struct V71Rung1SearchConfig {
     std::string magnet_ckpt;  // optional BC anchor checkpoint for Ataraxos Dual-KL mirror descent
     std::vector<std::string> opp_ckpts;  // optional Phase-5B exploiter checkpoints for OLSS Stage-2
     std::vector<std::string> hero_cont_ckpts;  // optional Hero continuation ckpts for ABD Matrix
+    mahcu::RuleConfig rules{};  // ruleset forwarded to All-Last Oorasu pMCPA (default: Tenhou red)
+    int round_limit = 7;  // default round limit for Oorasu pMCPA (7=South-4, 3=East-4 tonpuusen)
 };
 
 struct V71Rung1SearchStats {
@@ -120,6 +122,7 @@ struct V71BeliefSampleResult {
     std::vector<std::uint8_t> wall_aka_3;  // [K, 3]
     std::vector<std::uint64_t> world_seeds;  // [K]
     std::array<std::uint32_t, 3> tenpai_worlds{};
+    int adapted_survivors = -1;  // >= 0 after adapt_v71_pondered_worlds; -1 for fresh samples
 };
 
 // Samples K tile-conserved hidden opponent hands + unseen wall bags conditioned on
@@ -187,6 +190,8 @@ struct V71PonderSlotKey {
     int total_discards = -1;
     int total_melds = -1;
     int dora_len = -1;
+    std::uint8_t riichi_mask = 0U;
+    std::uint64_t river_hash = 0ULL;
     std::array<std::int8_t, mahcu::kTileTypesWithRed> hero_hand37{};
 };
 

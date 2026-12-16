@@ -39,6 +39,8 @@ SCALAR_FLAG_COUNT: int = 14
 K_SUBS_PER_BLK: int = 4
 MAX_ATTNRES_SOURCES: int = 8
 RED5_FACES: tuple[int, int, int] = (4, 13, 22)
+VR2_AIVAT_CHANNELS: int = 20
+VR2_RIDGE_DIM: int = 21
 
 # Exact 5-step Polar Express Remez coefficients (opt_muon_v72.cu:22-28)
 POLAR_EXPRESS_5: tuple[tuple[float, float, float], ...] = (
@@ -383,6 +385,14 @@ class V72RlConfig:
     )
     adv_spread_filter_floor: float = 0.0  # weight floor for masked states (0.0 or 0.1)
     adv_spread_min: float = 0.0
+
+    # VR-2 21x21 Correlation-Cholesky AIVAT-in-RL + Opening-Deal Reshuffle + Per-Seat Fork Queues
+    aivat_in_rl: bool = False
+    imag_deal_m: int = 4  # 0 disables Ch 20 opening-deal reshuffle; active iff aivat_in_rl=True
+    aivat_ridge: float = 0.002  # Exact CUDA v72_solve_vr2_ridge_corr default correlation ridge
+    aivat_ema_beta: float = 0.85  # Exact CUDA v72_rl_trainer.cu Gram EMA decay
+    aivat_max_abs_w: float = 4.0  # Exact CUDA v72_solve_vr2_ridge_corr weight clamp
+    fork_per_seat_draw_queues: bool = True  # Call-resilient per-seat draw queues on CRN forks
 
 
 def build_edge_type_39x39() -> np.ndarray:

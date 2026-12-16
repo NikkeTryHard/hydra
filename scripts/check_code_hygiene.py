@@ -159,6 +159,27 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         inc_pat=re.compile(r"v71/arch/|v72/arch/sm120|sm120_opt|g4_opt"),
         code_pat=re.compile(r"\b(?:BlackwellG4|Rtx5070|sm120|v72_use_sm120_opt)\b", re.ASCII),
     ),
+    IsolationRule(
+        name="cuda/ext",
+        prefixes=("hydra3_cpp/cuda/ext/",),
+        exact=frozenset(
+            {
+                "hydra3_cpp/include/hydra3/ext/mortal_v4_gpu.hpp",
+                "hydra3_cpp/include/hydra3/ext/epsilon_prism_gpu.hpp",
+            }
+        ),
+        inc_pat=re.compile(
+            r"v71/arch/|v72/arch/|sm120_opt|gh200_opt|gh200_evt|h100_opt|g4_opt|sm120a_mxfp8"
+        ),
+        code_pat=re.compile(
+            r"\b(?:sm_count(?:_u)?|multiProcessorCount)\s*(?:>=|>)\s*(?:[5-9]\d|\d{3,})"
+            r"|\bcc_maj(?:or)?\s*(?:>=|>)\s*9\b"
+            r"|\b(?:BlackwellG4|HopperH100|Rtx5070|is_h100|query_cur_is_hopper"
+            r"|v72_use_sm120_opt|v72_use_gh200_opt|sm120a_mxfp8|mxfp8_sm120a)\b"
+            r"|\bg4_impl\s*::",
+            re.ASCII,
+        ),
+    ),
 )
 
 GLOBAL_RE = re.compile(r"__global__")

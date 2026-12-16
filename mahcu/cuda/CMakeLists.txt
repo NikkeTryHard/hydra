@@ -85,6 +85,15 @@ target_compile_options(mahcu_cuda_parity PRIVATE -Wall -Wextra -Wshadow -Wconver
 add_executable(mahcu_per_seat_parity ../tests/cuda_parity.cu)
 target_link_libraries(mahcu_per_seat_parity PRIVATE mahcu_cuda)
 set_target_properties(mahcu_per_seat_parity PROPERTIES CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
+get_filename_component(_mahcu_assets_dir "${CMAKE_CURRENT_SOURCE_DIR}/../assets" ABSOLUTE)
+add_test(NAME mahcu_per_seat_parity
+    COMMAND $<TARGET_FILE:mahcu_per_seat_parity> "${_mahcu_assets_dir}"
+)
+set_tests_properties(mahcu_per_seat_parity PROPERTIES
+    LABELS "gpu;mahcu"
+    RESOURCE_GROUPS "gpu:2"
+    COST 19
+)
 
 if(MAHCU_BUILD_PYTHON)
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)

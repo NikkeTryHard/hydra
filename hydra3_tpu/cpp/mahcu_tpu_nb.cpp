@@ -15,6 +15,7 @@ using hydra3::tpu_host::compute_flat_raw_k_layout;
 using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
 using hydra3::tpu_host::FlatRawKLayout;
+using hydra3::tpu_host::ImagDealBatch;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
 using hydra3::tpu_host::SliceU32;
@@ -44,6 +45,44 @@ inline const std::uint8_t* require_u8_mask(
         );
     }
     return static_cast<const std::uint8_t*>(arr.data());
+}
+
+inline int parse_optional_tri_bool(const nb::object& obj, const char* name) {
+    if (obj.is_none()) {
+        return -1;
+    }
+    if (nb::isinstance<nb::bool_>(obj)) {
+        return nb::cast<bool>(obj) ? 1 : 0;
+    }
+    throw std::invalid_argument(std::string(name) + " must be bool or None");
+}
+
+nb::dict imag_deal_batch_to_dict(const ImagDealBatch& ib, nb::object owner) {
+    const std::size_t N = static_cast<std::size_t>(ib.n_imag);
+    nb::dict d;
+    d["n_imag"] = nb::int_(ib.n_imag);
+    d["n_kyoku"] = nb::int_(ib.n_kyoku);
+    d["imag_deal_m"] = nb::int_(ib.imag_deal_m);
+    d["include_real"] = nb::bool_(ib.include_real);
+    d["cohort_ids"] = view_nd(ib.cohort_ids.ptr, {N}, owner);
+    d["tick_ids"] = view_nd(ib.tick_ids.ptr, {N}, owner);
+    d["game_ids"] = view_nd(ib.game_ids.ptr, {N}, owner);
+    d["seat_ids"] = view_nd(ib.seat_ids.ptr, {N}, owner);
+    d["draw_idx"] = view_nd(ib.draw_idx.ptr, {N}, owner);
+    d["tok_pub_u16"] = view_nd(
+        ib.tok_pub_u16.ptr,
+        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
+        owner
+    );
+    d["tok_pub_pad128_u16"] = view_nd(ib.tok_pub_pad128_u16.ptr, {N, 39U, 128U}, owner);
+    d["priv_extra_u16"] = view_nd(
+        ib.priv_extra_u16.ptr,
+        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)},
+        owner
+    );
+    d["events_u32"] = view_nd(ib.events_u32.ptr, {N, 72U}, owner);
+    d["event_lens"] = view_nd(ib.event_lens.ptr, {N}, owner);
+    return d;
 }
 
 inline nb::tuple slice_tuple(SliceU32 s) {
@@ -136,6 +175,11 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["riichi_opp_u8"] = view_nd(bf.riichi_opp_u8.ptr, {B}, self_obj);
     d["win_opp_u8"] = view_nd(bf.win_opp_u8.ptr, {B}, self_obj);
     d["step_stats_u32"] = view_nd(bf.step_stats_u32.ptr, {10U}, self_obj);
+    if (bf.aivat_step_delta.ptr != nullptr) {
+        const std::size_t C20 = static_cast<std::size_t>(mahcu::kAivatChannels);
+        d["aivat_step_delta"] = view_nd(bf.aivat_step_delta.ptr, {B, 4U, C20}, self_obj);
+        d["aivat_kyoku_ch20"] = view_nd(bf.aivat_kyoku_ch20.ptr, {B, 4U, C20}, self_obj);
+    }
     d["actual_tc"] = nb::int_(bf.actual_tc);
     d["overflow_count"] = nb::int_(bf.overflow_count);
     return d;
@@ -187,6 +231,25 @@ nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort
 NB_MODULE(_mahcu_tpu_ext, m) {
     m.doc() = "Hydra3 v7.2 high-throughput C++23 MahCu TPU host environment pool";
 
+    m.attr("AIVAT_CHANNELS") = nb::int_(mahcu::kAivatChannels);
+    m.attr("DS4_PTS_RAW_POINTS") = nb::bool_(hydra3::tpu_host::kDs4PtsRawPoints);
+    m.attr("DS4_PTS_UNIT_PTS") = nb::float_(hydra3::tpu_host::kDs4PtsUnitPts);
+
+    m.def(
+        "aivat_rl_chan_scale",
+        []() {
+            const std::size_t n = static_cast<std::size_t>(mahcu::kAivatChannels);
+            auto* data = new float[n];
+            std::memcpy(data, mahcu::kAivatRlChanScale, n * sizeof(float));
+            nb::capsule owner(data, [](void* p) noexcept {
+                delete[] static_cast<float*>(p);
+            });
+            const std::size_t shape[1] = {n};
+            return nb::ndarray<nb::numpy, float>(data, 1U, shape, owner);
+        },
+        "Return exact 20-element float32 VR-2 channel conditioning scales matching CUDA AIVAT."
+    );
+
     m.def(
         "flat_part_slices",
         &flat_part_slices_py,
@@ -205,7 +268,18 @@ NB_MODULE(_mahcu_tpu_ext, m) {
 
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
         .def(
-            nb::init<const std::string&, int, int, int, std::uint64_t, int, int, bool, int>(),
+            nb::init<
+                const std::string&,
+                int,
+                int,
+                int,
+                std::uint64_t,
+                int,
+                int,
+                bool,
+                int,
+                bool,
+                bool>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
@@ -214,7 +288,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("rank") = 0,
             nb::arg("tc_mult") = 16,
             nb::arg("privq_factorization_a") = false,
-            nb::arg("crn_group") = 1
+            nb::arg("crn_group") = 1,
+            nb::arg("fork_per_seat_draw_queues") = true,
+            nb::arg("enable_aivat_vr2") = false
         )
         .def(
             "reset_cohort",
@@ -264,7 +340,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool encode_priv,
                bool auto_reset,
                bool skip_compact,
-               bool stop_at_kyoku) {
+               bool stop_at_kyoku,
+               bool compute_aivat) {
                 if (static_cast<int>(actions.shape(0)) != self.batch_per_cohort()) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
                 }
@@ -276,7 +353,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     encode_priv,
                     auto_reset,
                     skip_compact,
-                    stop_at_kyoku
+                    stop_at_kyoku,
+                    compute_aivat
                 );
             },
             nb::arg("cohort"),
@@ -284,7 +362,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("encode_priv") = true,
             nb::arg("auto_reset") = true,
             nb::arg("skip_compact") = false,
-            nb::arg("stop_at_kyoku") = false
+            nb::arg("stop_at_kyoku") = false,
+            nb::arg("compute_aivat") = true
         )
         .def(
             "encode_priv_only",
@@ -302,9 +381,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
                    src_indices,
                std::uint64_t pair_seed_base,
-               bool skip_compact) {
+               bool skip_compact,
+               const nb::object& per_seat_draw_queues) {
                 const int n_pairs = static_cast<int>(src_indices.shape(0));
                 const auto* ptr = src_indices.data();
+                const int ps_mode =
+                    parse_optional_tri_bool(per_seat_draw_queues, "per_seat_draw_queues");
                 nb::gil_scoped_release release;
                 self.clone_crn_pairs(
                     src_cohort,
@@ -312,14 +394,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     ptr,
                     n_pairs,
                     pair_seed_base,
-                    skip_compact
+                    skip_compact,
+                    ps_mode
                 );
             },
             nb::arg("src_cohort"),
             nb::arg("dst_cohort"),
             nb::arg("src_indices"),
             nb::arg("pair_seed_base"),
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("per_seat_draw_queues") = nb::none()
         )
         .def(
             "clear_fork_snaps",
@@ -400,7 +484,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                std::uint64_t pair_seed_base,
                bool encode_priv,
                int src_pair_offset,
-               bool skip_compact) {
+               bool skip_compact,
+               const nb::object& per_seat_draw_queues) {
+                const int ps_mode =
+                    parse_optional_tri_bool(per_seat_draw_queues, "per_seat_draw_queues");
                 nb::gil_scoped_release release;
                 self.materialize_crn_forks(
                     dst_cohort,
@@ -408,7 +495,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     pair_seed_base,
                     encode_priv,
                     src_pair_offset,
-                    skip_compact
+                    skip_compact,
+                    ps_mode
                 );
             },
             nb::arg("dst_cohort"),
@@ -416,7 +504,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("pair_seed_base"),
             nb::arg("encode_priv") = true,
             nb::arg("src_pair_offset") = 0,
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("per_seat_draw_queues") = nb::none()
         )
         .def(
             "materialize_crn_forks_indexed",
@@ -427,9 +516,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int k_branches,
                std::uint64_t pair_seed_base,
                bool encode_priv,
-               bool skip_compact) {
+               bool skip_compact,
+               const nb::object& per_seat_draw_queues) {
                 const int num_roots = static_cast<int>(snap_indices.shape(0));
                 const auto* ptr = snap_indices.data();
+                const int ps_mode =
+                    parse_optional_tri_bool(per_seat_draw_queues, "per_seat_draw_queues");
                 nb::gil_scoped_release release;
                 self.materialize_crn_forks_indexed(
                     dst_cohort,
@@ -438,7 +530,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     k_branches,
                     pair_seed_base,
                     encode_priv,
-                    skip_compact
+                    skip_compact,
+                    ps_mode
                 );
             },
             nb::arg("dst_cohort"),
@@ -446,7 +539,75 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("k_branches"),
             nb::arg("pair_seed_base"),
             nb::arg("encode_priv") = true,
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("per_seat_draw_queues") = nb::none()
+        )
+        .def(
+            "materialize_imag_deals",
+            [](MahCuTpuPool& self,
+               int cohort,
+               int imag_deal_m,
+               std::uint64_t seed,
+               bool include_real,
+               bool only_kyoku_done) {
+                std::unique_ptr<ImagDealBatch> batch;
+                {
+                    nb::gil_scoped_release release;
+                    batch = self.materialize_imag_deals(
+                        cohort,
+                        imag_deal_m,
+                        seed,
+                        include_real,
+                        only_kyoku_done,
+                        false
+                    );
+                }
+                ImagDealBatch* raw = batch.release();
+                nb::capsule owner(raw, [](void* p) noexcept {
+                    delete static_cast<ImagDealBatch*>(p);
+                });
+                return imag_deal_batch_to_dict(*raw, std::move(owner));
+            },
+            nb::arg("cohort"),
+            nb::arg("imag_deal_m") = 4,
+            nb::arg("seed") = 1ULL,
+            nb::arg("include_real") = false,
+            nb::arg("only_kyoku_done") = true
+        )
+        .def(
+            "clear_imag_deals",
+            [](MahCuTpuPool& self) {
+                self.clear_imag_deals();
+            }
+        )
+        .def(
+            "capture_imag_deals",
+            [](MahCuTpuPool& self, int cohort, int tick_meta) {
+                nb::gil_scoped_release release;
+                return self.capture_imag_deals(cohort, tick_meta);
+            },
+            nb::arg("cohort"),
+            nb::arg("tick_meta") = -1
+        )
+        .def(
+            "materialize_captured_imag_deals",
+            [](nb::object self_obj, int imag_deal_m, std::uint64_t seed, bool include_real) {
+                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+                ImagDealBatch* raw = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    raw = &pool.materialize_captured_imag_deals(
+                        imag_deal_m,
+                        seed,
+                        include_real,
+                        false
+                    );
+                }
+                return imag_deal_batch_to_dict(*raw, self_obj);
+            },
+            nb::arg("imag_deal_m") = 4,
+            nb::arg("seed") = 1ULL,
+            nb::arg("include_real") = true
         )
         .def(
             "views",
@@ -599,5 +760,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("num_threads", &MahCuTpuPool::num_threads)
         .def_prop_ro("privq_factorization_a", &MahCuTpuPool::privq_factorization_a)
         .def_prop_ro("crn_group", &MahCuTpuPool::crn_group)
-        .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count);
+        .def_prop_ro("fork_per_seat_draw_queues", &MahCuTpuPool::fork_per_seat_draw_queues)
+        .def_prop_ro("enable_aivat_vr2", &MahCuTpuPool::enable_aivat_vr2)
+        .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count)
+        .def_prop_ro("imag_deal_snap_count", &MahCuTpuPool::imag_deal_snap_count);
 }

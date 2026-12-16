@@ -18,6 +18,7 @@
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v72/v72_distill.hpp"
 #include "hydra3/v72/v72_model.hpp"
+#include "hydra3/v72/v72_rl.hpp"
 #include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/tables_io.hpp"
@@ -701,6 +702,21 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
 
     V72DistillSummary summary{};
     const auto t_start = std::chrono::steady_clock::now();
+    auto save_distill_ckpts = [&](int save_step) {
+        V72CkptMetaInfo minfo{};
+        minfo.arch = cfg.arch;
+        minfo.utility_mode = "distill";
+        minfo.gen = save_step;
+        minfo.total_decisions = summary.total_states;
+        minfo.wire_cols = mcfg.wire_width;
+        minfo.privq_factorization_a = false;
+        minfo.is_ema = false;
+        const auto meta_latest = build_v72_ckpt_metadata(minfo);
+        student.save_safetensors(cfg.out_dir + "/latest.safetensors", false, &meta_latest);
+        minfo.is_ema = true;
+        const auto meta_ema = build_v72_ckpt_metadata(minfo);
+        student.save_safetensors(cfg.out_dir + "/latest.ema.safetensors", true, &meta_ema);
+    };
 
     for (int step = 1; step <= cfg.steps; ++step) {
         student.zero_grad(stream);
@@ -881,14 +897,12 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
 
         if (cfg.save_every > 0 && (step % cfg.save_every) == 0) {
             ck(cudaStreamSynchronize(stream), "sync save");
-            student.save_safetensors(cfg.out_dir + "/latest.safetensors", false);
-            student.save_safetensors(cfg.out_dir + "/latest.ema.safetensors", true);
+            save_distill_ckpts(step);
         }
     }
 
     ck(cudaStreamSynchronize(stream), "sync end");
-    student.save_safetensors(cfg.out_dir + "/latest.safetensors", false);
-    student.save_safetensors(cfg.out_dir + "/latest.ema.safetensors", true);
+    save_distill_ckpts(summary.steps_done);
     return summary;
 }
 

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -916,12 +917,13 @@ __global__ void __launch_bounds__(256, 4) v72_r4_eval_leaf_utility_kernel(R4Leaf
         inv * (e0 * a.payoff.u[0] + e1 * a.payoff.u[1] + e2 * a.payoff.u[2] + e3 * a.payoff.u[3]);
 }
 
-// Kernel 7a: Initialize Bayesian log-likelihoods with soft -12.0 penalty on invalid Riichi worlds.
+// Kernel 7a: Initialize Bayesian log-likelihoods with hard -INFINITY on invalid Riichi worlds
+// and optional Partial-History Residual prior-delta baseline on valid worlds.
 struct BayesInitLlArgs {
     const std::uint8_t* world_valid_opt = nullptr;  // [k_pool]
+    const float* prior_delta_opt = nullptr;  // [k_pool]: -delta_log_q(w_k) for valid worlds
     float* ll_out = nullptr;  // [k_pool]
     int k_pool = 0;
-    float invalid_penalty = -12.0F;
 };
 
 __global__ void __launch_bounds__(256, 4) v72_r34_bayes_init_ll_kernel(BayesInitLlArgs a) {
@@ -930,7 +932,14 @@ __global__ void __launch_bounds__(256, 4) v72_r34_bayes_init_ll_kernel(BayesInit
         return;
     }
     const bool invalid = (a.world_valid_opt != nullptr && a.world_valid_opt[k] == 0U);
-    a.ll_out[k] = invalid ? a.invalid_penalty : 0.0F;
+    if (invalid) {
+        a.ll_out[k] = -INFINITY;
+        return;
+    }
+    const float d0 = (a.prior_delta_opt != nullptr && isfinite(a.prior_delta_opt[k]))
+        ? a.prior_delta_opt[k]
+        : 0.0F;
+    a.ll_out[k] = d0;
 }
 
 // Kernel 7b: Accumulate OOD-smoothed opponent-action log-likelihoods from batched v7.2-Fast logits.
@@ -949,6 +958,10 @@ struct BayesAccumLlArgs {
 __global__ void __launch_bounds__(256, 4) v72_r34_bayes_accum_ll_kernel(BayesAccumLlArgs a) {
     const int r = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (r >= a.rows) {
+        return;
+    }
+    const int widx = a.world_idx[r];
+    if (!isfinite(a.ll_io[widx])) {
         return;
     }
     const int n = static_cast<int>(a.lc[r]);
@@ -977,11 +990,12 @@ __global__ void __launch_bounds__(256, 4) v72_r34_bayes_accum_ll_kernel(BayesAcc
     const float eps = fminf(fmaxf(a.eps_opp, 1.0e-6F), 0.999F);
     const float p_smooth = (1.0F - eps) * p_raw + eps / static_cast<float>(n);
     const float ll_ev = logf(fmaxf(p_smooth, 1.0e-12F));
-    atomicAdd(&a.ll_io[a.world_idx[r]], ll_ev);
+    atomicAdd(&a.ll_io[widx], ll_ev);
 }
 
-// Kernel 7c: 1-warp 6-step bisection ESS auto-tempering kernel (STACK: 0, <10 us).
-// Finds beta* in [0, 1] maximizing beta subject to ESS(beta*) >= ess_floor * K_pool.
+// Kernel 7c: 1-warp 12-step bisection ESS auto-tempering kernel (STACK: 0, <15 us).
+// Hard-excludes non-finite (-INFINITY) invalid worlds and finds beta* in [0, 1] maximizing beta
+// subject to ESS(beta*) >= ess_floor * K_valid (so invalid Riichi worlds can NEVER resurrect!).
 struct BayesTemperArgs {
     const float* ll = nullptr;  // [k_pool]
     float* weights_out = nullptr;  // [k_pool]
@@ -991,6 +1005,14 @@ struct BayesTemperArgs {
 };
 
 __device__ __forceinline__ float warp_reduce_sum_r34(float v) noexcept {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(kFullMask, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ int warp_reduce_sum_i32_r34(int v) noexcept {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_xor_sync(kFullMask, v, off);
@@ -1016,38 +1038,58 @@ __global__ void __launch_bounds__(32, 1) v72_r34_bayes_temper_kernel(BayesTemper
         }
         return;
     }
-    float lmax = -1.0e30F;
+    float lmax = -INFINITY;
+    int valid_lane = 0;
     for (int k = lane; k < K; k += 32) {
-        lmax = fmaxf(lmax, a.ll[k]);
+        const float v = a.ll[k];
+        if (isfinite(v)) {
+            lmax = fmaxf(lmax, v);
+            ++valid_lane;
+        }
     }
     lmax = warp_reduce_max_r34(lmax);
+    const int k_valid = warp_reduce_sum_i32_r34(valid_lane);
+    if (k_valid <= 0 || !isfinite(lmax)) {
+        for (int k = lane; k < K; k += 32) {
+            a.weights_out[k] = 0.0F;
+        }
+        if (lane == 0 && a.meta2_out != nullptr) {
+            a.meta2_out[0] = 0.0F;
+            a.meta2_out[1] = 0.0F;
+        }
+        return;
+    }
 
-    const float inv_k = 1.0F / static_cast<float>(K);
+    const float inv_kv = 1.0F / static_cast<float>(k_valid);
     const float floor_r = fminf(fmaxf(a.ess_floor, 1.0e-4F), 1.0F);
 
     auto eval_ess_ratio = [&](float beta, float& se_out) -> float {
         float se = 0.0F;
         float se2 = 0.0F;
         for (int k = lane; k < K; k += 32) {
-            const float e = expf(fmaxf(-80.0F, beta * (a.ll[k] - lmax)));
+            const float v = a.ll[k];
+            if (!isfinite(v)) {
+                continue;
+            }
+            const float e = expf(fmaxf(-80.0F, beta * (v - lmax)));
             se += e;
             se2 += e * e;
         }
         se = warp_reduce_sum_r34(se);
         se2 = warp_reduce_sum_r34(se2);
         se_out = se;
-        const float ess = (se2 > 1.0e-30F) ? ((se * se) / se2) : static_cast<float>(K);
-        return ess * inv_k;
+        const float ess = (se2 > 1.0e-30F) ? ((se * se) / se2) : static_cast<float>(k_valid);
+        return ess * inv_kv;
     };
 
-    float se_star = static_cast<float>(K);
+    float se_star = static_cast<float>(k_valid);
     float beta_star = 1.0F;
     float ess_r = eval_ess_ratio(1.0F, se_star);
     if (ess_r < floor_r) {
         float lo = 0.0F;
         float hi = 1.0F;
 #pragma unroll
-        for (int it = 0; it < 6; ++it) {
+        for (int it = 0; it < 12; ++it) {
             const float mid = 0.5F * (lo + hi);
             float tmp_se = 0.0F;
             const float mid_r = eval_ess_ratio(mid, tmp_se);
@@ -1063,8 +1105,9 @@ __global__ void __launch_bounds__(32, 1) v72_r34_bayes_temper_kernel(BayesTemper
 
     const float inv_se = 1.0F / fmaxf(se_star, 1.0e-30F);
     for (int k = lane; k < K; k += 32) {
-        const float e = expf(fmaxf(-80.0F, beta_star * (a.ll[k] - lmax)));
-        a.weights_out[k] = e * inv_se;
+        const float v = a.ll[k];
+        a.weights_out[k] =
+            isfinite(v) ? (expf(fmaxf(-80.0F, beta_star * (v - lmax))) * inv_se) : 0.0F;
     }
     if (lane == 0 && a.meta2_out != nullptr) {
         a.meta2_out[0] = beta_star;
@@ -1100,6 +1143,12 @@ bool rollback_public_state_to(
     int kan_pop[4] = {0, 0, 0, 0};
     bool riichi_pop[4] = {false, false, false, false};
     int extra_draws = 0;
+    // If rollback_idx starts on kActionRiichi, rollback_idx + 1 is the same-turn Riichi discard
+    // (zero additional draw between rollback_idx and rollback_idx + 1).
+    const int first_disc_idx =
+        (static_cast<int>(root_state.round.action_history[1][rollback_idx]) == mahcu::kActionRiichi)
+        ? (rollback_idx + 1)
+        : rollback_idx;
 
     for (int j = rollback_idx; j < rstep; ++j) {
         const int p = static_cast<int>(root_state.round.action_history[0][j]);
@@ -1110,7 +1159,7 @@ bool rollback_public_state_to(
         }
         if (tsu >= 0) {
             ++disc_pop[p];
-            if (j > rollback_idx) {
+            if (j > first_disc_idx) {
                 ++extra_draws;
             }
         } else if (act == mahcu::kActionRiichi) {
@@ -1120,10 +1169,9 @@ bool rollback_public_state_to(
             if (act == mahcu::kActionOpenKan) {
                 ++kan_pop[p];
             }
-            // Calls replace a normal draw for player p.
-            if (extra_draws > 0) {
-                --extra_draws;
-            }
+            // Calls precede their own discard in action_history and replace one normal draw;
+            // keep signed so Call (-1) cancels its subsequent discard (+1) cleanly.
+            --extra_draws;
         } else if (act >= mahcu::kTileTypesWithRed && act < mahcu::kActionTsumogiri) {
             // Self-kan: reject Kakan (would require restoring Pon meld word cleanly)
             const int kf = act - mahcu::kTileTypesWithRed;
@@ -1146,6 +1194,11 @@ bool rollback_public_state_to(
             return false;
         }
     }
+    // Account for Hero's pending turn draw at root_state (not yet recorded in action_history;
+    // also cancels -1 from OpenKan+Rinshan and restores +1 on Ankan+Rinshan).
+    if (root_state.round.target < 0 && root_state.round.last_draw >= 0) {
+        ++extra_draws;
+    }
 
     for (int p = 0; p < 4; ++p) {
         if (disc_pop[p] > static_cast<int>(root_state.players.discard_counts[p]) ||
@@ -1156,8 +1209,20 @@ bool rollback_public_state_to(
     }
 
     out = root_state;
+    const int root_hero = static_cast<int>(root_state.current_player) & 3;
     int total_kan_pop = 0;
     for (int p = 0; p < 4; ++p) {
+        // NEVER leak ground-truth future furiten/waits or hidden opponent hands from root_state!
+        out.players.furiten_by_discard[p] = false;
+        out.players.furiten_by_pass[p] = false;
+        for (int f = 0; f < mahcu::kTileTypes; ++f) {
+            out.players.can_win[p][f] = false;
+        }
+        if (p != root_hero) {
+            mahcu::i8 zero37[mahcu::kTileTypesWithRed]{};
+            mahcu::set_player_hand(out.players, p, zero37);
+        }
+
         const int old_dc = static_cast<int>(out.players.discard_counts[p]);
         const int new_dc = old_dc - disc_pop[p];
         for (int i = new_dc; i < old_dc && i < mahcu::kMaxRiverTiles; ++i) {
@@ -1211,8 +1276,10 @@ bool rollback_public_state_to(
             std::max<int>(mahcu::kDeadWallTiles, out.round.last_deck_ix - total_kan_pop)
         );
     }
-    out.round.next_deck_ix =
-        std::min<mahcu::i32>(mahcu::kFirstDrawIndex, out.round.next_deck_ix + extra_draws);
+    out.round.next_deck_ix = std::min<mahcu::i32>(
+        mahcu::kFirstDrawIndex,
+        out.round.next_deck_ix + std::max(0, extra_draws)
+    );
     for (int j = rollback_idx; j < rstep; ++j) {
         out.round.action_history[0][j] = -1;
         out.round.action_history[1][j] = -1;
@@ -1228,6 +1295,63 @@ bool rollback_public_state_to(
     out.terminated = false;
     out.truncated = false;
     return true;
+}
+
+// Construct public state H_post(ev) immediately after applying ONLY event `ev` onto `ev.pre_state`,
+// so H_pre(ev) and H_post(ev) differ strictly by `ev` (exact telescoping residual for B1_CD1).
+void build_bayes_post_event_state(
+    const BayesCritEvent& ev,
+    const mahcu::State& root_state,
+    mahcu::State& post_out
+) noexcept {
+    post_out = ev.pre_state;
+    const int opp = ev.opp & 3;
+    if (ev.is_riichi_decl) {
+        if (post_out.round.round_step < mahcu::kActionHistoryLength) {
+            const int rs = post_out.round.round_step++;
+            post_out.round.action_history[0][rs] = static_cast<mahcu::i8>(opp);
+            post_out.round.action_history[1][rs] = static_cast<mahcu::i8>(mahcu::kActionRiichi);
+            post_out.round.action_history[2][rs] = -1;
+        }
+        if (root_state.players.riichi[opp]) {
+            post_out.round.score[opp] -= mahcu::kRiichiBetScore;
+            post_out.round.kyotaku = static_cast<mahcu::i8>(post_out.round.kyotaku + 1);
+            post_out.players.riichi[opp] = true;
+            post_out.players.riichi_declared[opp] = false;
+        } else {
+            post_out.players.riichi[opp] = false;
+            post_out.players.riichi_declared[opp] = true;
+        }
+        post_out.players.double_riichi[opp] = root_state.players.double_riichi[opp];
+        post_out.players.ippatsu[opp] = true;
+    }
+    const int dc = static_cast<int>(post_out.players.discard_counts[opp]);
+    if (dc >= 0 && dc < mahcu::kMaxRiverTiles && ev.tile37 >= 0 &&
+        ev.tile37 < mahcu::kTileTypesWithRed) {
+        post_out.players.river[opp][dc] =
+            mahcu::river_pack_discard(ev.tile37, ev.is_tsumogiri, ev.is_riichi_decl);
+        post_out.players.discard_counts[opp] = static_cast<mahcu::i8>(dc + 1);
+    }
+    if (post_out.round.round_step < mahcu::kActionHistoryLength && ev.tile37 >= 0 &&
+        ev.tile37 < mahcu::kTileTypesWithRed) {
+        const int rs = post_out.round.round_step++;
+        post_out.round.action_history[0][rs] = static_cast<mahcu::i8>(opp);
+        post_out.round.action_history[1][rs] = static_cast<mahcu::i8>(ev.tile37);
+        post_out.round.action_history[2][rs] = ev.is_tsumogiri ? 1 : 0;
+    }
+}
+
+void prepare_bayes_hero_public_state(mahcu::State& st, int hero_seat) noexcept {
+    const int hero = hero_seat & 3;
+    st.current_player = static_cast<mahcu::i8>(hero);
+    st.round.target = -1;
+    st.round.last_draw = -1;
+    for (int a = 0; a < mahcu::kMaxActions; ++a) {
+        st.legal_action_mask[a] = 0U;
+        st.players.legal_action_mask[hero][a] = 0U;
+    }
+    st.legal_action_mask[mahcu::kActionPass] = 1U;
+    st.players.legal_action_mask[hero][mahcu::kActionPass] = 1U;
 }
 
 std::vector<BayesCritEvent> select_causal_bayes_events(
@@ -1351,14 +1475,73 @@ void populate_bayes_pre_event_world_state(
     const int rel_z = ((opp - (hero_seat & 3) + 4) & 3) - 1;
     st_out.current_player = static_cast<mahcu::i8>(opp);
 
-    mahcu::i8 h37[mahcu::kTileTypesWithRed]{};
+    // Zero all furiten/can_win flags so no ground-truth future state can ever leak into opp view.
+    for (int p = 0; p < 4; ++p) {
+        st_out.players.furiten_by_discard[p] = false;
+        st_out.players.furiten_by_pass[p] = false;
+        for (int f = 0; f < mahcu::kTileTypes; ++f) {
+            st_out.players.can_win[p][f] = false;
+        }
+    }
+
+    mahcu::i8 h13[mahcu::kTileTypesWithRed]{};
     if (rel_z >= 0 && rel_z < 3 && world_4x37 != nullptr) {
         const std::uint8_t* wz = world_4x37 + static_cast<Sz>(rel_z) * 37U;
         for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
-            h37[f] = static_cast<mahcu::i8>(wz[f]);
+            h13[f] = static_cast<mahcu::i8>(wz[f]);
         }
     }
+    // Reconstruct rolled-back opponent waits and furiten strictly from counterfactual world +
+    // rolled-back public river & action_history (zero leakage from root_state!).
+    bool cw[mahcu::kTileTypes]{};
+    mahcu::hand_can_win_all(tables, h13, cw);
+    for (int f = 0; f < mahcu::kTileTypes; ++f) {
+        st_out.players.can_win[opp][f] = cw[f];
+    }
+    bool fur_disc = false;
+    const int opp_dc =
+        std::clamp(static_cast<int>(st_out.players.discard_counts[opp]), 0, mahcu::kMaxRiverTiles);
+    for (int slot = 0; slot < opp_dc; ++slot) {
+        const int rt = mahcu::river_tile(st_out.players.river[opp][slot]);
+        if (rt >= 0 && cw[mahcu::to_tile_type(rt)]) {
+            fur_disc = true;
+            break;
+        }
+    }
+    st_out.players.furiten_by_discard[opp] = fur_disc;
+
+    // Non-Riichi pass-furiten clears on draw/call (rules.hpp:123-125); reconstruct permanent
+    // post-Riichi pass-furiten strictly from rolled-back action_history when opp is in Riichi.
+    bool fur_pass = false;
+    if (st_out.players.riichi[opp]) {
+        const int pre_rstep =
+            std::clamp(static_cast<int>(st_out.round.round_step), 0, mahcu::kActionHistoryLength);
+        int rii_idx = -1;
+        for (int hi = 0; hi < pre_rstep; ++hi) {
+            if (static_cast<int>(st_out.round.action_history[0][hi]) == opp &&
+                static_cast<int>(st_out.round.action_history[1][hi]) == mahcu::kActionRiichi) {
+                rii_idx = hi;
+                break;
+            }
+        }
+        if (rii_idx >= 0) {
+            for (int hi = rii_idx + 2; hi < pre_rstep; ++hi) {
+                const int ep = static_cast<int>(st_out.round.action_history[0][hi]);
+                const int ea = static_cast<int>(st_out.round.action_history[1][hi]);
+                const int etsu = static_cast<int>(st_out.round.action_history[2][hi]);
+                if (ep != opp && etsu >= 0 && ea >= 0 && ea < mahcu::kTileTypesWithRed &&
+                    cw[mahcu::to_tile_type(ea)]) {
+                    fur_pass = true;
+                    break;
+                }
+            }
+        }
+    }
+    st_out.players.furiten_by_pass[opp] = fur_pass;
+
     // Reconstruct exact pre-discard 14-tile hand = world_hand[k, opp] + discarded_tile.
+    mahcu::i8 h37[mahcu::kTileTypesWithRed]{};
+    mahcu::copy_hand37(h13, h37);
     const int t37 = ev.tile37;
     if (t37 >= 0 && t37 < mahcu::kTileTypesWithRed) {
         const int face = mahcu::to_tile_type(t37);
@@ -1374,14 +1557,6 @@ void populate_bayes_pre_event_world_state(
     const mahcu::RuleConfig rcfg = mahcu::RuleConfig::tenhou_houou();
     if (ev.is_tsumogiri && t37 >= 0 && t37 < mahcu::kTileTypesWithRed && h37[t37] > 0) {
         st_out.round.last_draw = static_cast<mahcu::i8>(t37);
-        mahcu::i8 h13[mahcu::kTileTypesWithRed]{};
-        mahcu::copy_hand37(h37, h13);
-        h13[t37] = static_cast<mahcu::i8>(h13[t37] - 1);
-        bool cw[mahcu::kTileTypes]{};
-        mahcu::hand_can_win_all(tables, h13, cw);
-        for (int f = 0; f < mahcu::kTileTypes; ++f) {
-            st_out.players.can_win[opp][f] = cw[f];
-        }
         mahcu::mask_after_draw(tables, st_out, h37, opp, t37, rcfg, -1, mask);
     } else {
         st_out.round.last_draw = -1;
@@ -2120,6 +2295,7 @@ void V72SearchR34Engine::init(
         std::make_unique<mahcu::CudaBatch>(host_tables.view, ecfg, max_worlds_, 72702ULL, false);
     mahcu::EngineConfig ecfg_roll = ecfg;
     ecfg_roll.crn_round_wall_key = true;
+    ecfg_roll.per_seat_draw_queues = true;
     batch_roll_ = std::make_unique<mahcu::CudaBatch>(
         host_tables.view,
         ecfg_roll,
@@ -2869,9 +3045,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     };
 
     const int worlds_valid_reported = std::max(0, K - res.base.riichi_invalid_worlds);
-    // Graceful valid_cnt == 0 fallback: when all K worlds failed hard Riichi legality validation
-    // and Bayesian tempering is off, base_ already returned the exact Rung-0 Actor prior.
-    if (worlds_valid_reported == 0 && !cfg.enable_bayes_reweight) {
+    // Graceful valid_cnt == 0 fallback: when all K worlds failed hard Riichi legality validation,
+    // NEVER resurrect invalid worlds under Bayesian tempering — return exact Rung-0 Actor prior.
+    if (worlds_valid_reported == 0) {
         apply_cert_bottom_mask(res);
         fill_override_diag(res, res.base.best_idx, 0, K, 0, cfg.tau, false, false, 0.0F, 0.0F);
         return res;
@@ -2884,11 +3060,14 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     bool bayes_reweighted = false;
     bool q_kxa_downloaded = false;
 
-    // 4b. Opt-in ESS-Tempered Bayesian Opponent-Action Likelihood Reweighting (Section 4.2):
+    // 4b. Opt-in Partial-History Residual ESS-Tempered Bayesian Reweighting:
     //     Reconstruct causally airtight pre-event states (frozen Riichi decl / latest non-Riichi
-    //     discard with 0 intermediate draws), score via batched v7.2-Fast, auto-temper via
-    //     1-warp 6-step bisection s.t. ESS(beta*) >= bayes_ess_floor * K, reweight Rung-2/3 Q,
-    //     and systematically resample K_resamp equal-weight worlds for Rung-3/4 CRN rollouts!
+    //     discard with 0 intermediate draws), subtract exact B1_CD1 partial-history log-ratio
+    //     (log q_B1(w_k|H_post(e)) - log q_B1(w_k|H_pre(e))) to prevent double-counting observed
+    //     public actions already conditioned on by B-Net/B1, accumulate v7.2-Fast opponent-action
+    //     log-likelihoods strictly over valid worlds (invalid worlds hard-masked to -INFINITY),
+    //     auto-temper via 1-warp 12-step bisection s.t. ESS(beta*) >= bayes_ess_floor * K_valid,
+    //     reweight Rung-2/3 Q, and systematically resample strictly from valid worlds for CRN!
     if (cfg.enable_bayes_reweight && K >= 2 && base_.last_worlds_dev() != nullptr) {
         const V72ModelParams* ll_model = (fast_opt != nullptr && cfg_matches_fast(fast_opt->cfg))
             ? fast_opt
@@ -2906,267 +3085,459 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                    stream
                ),
                "bayes worlds d2h");
-            v72_r34_bayes_init_ll_kernel<<<
-                static_cast<unsigned int>((K + 255) / 256),
-                256U,
-                0U,
-                stream>>>({base_.last_world_valid_dev(), d_bayes_ll_, K, -12.0F});
-            ck(cudaStreamSynchronize(stream), "bayes worlds sync");
-
-            const int total_evals = n_ev * K;
-            std::vector<mahcu::State> chunk_states;
-            std::vector<std::int32_t> chunk_tgts;
-            std::vector<int> chunk_widx;
-            chunk_states.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
-            chunk_tgts.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
-            chunk_widx.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
-
-            for (int off = 0; off < total_evals; off += max_roll_lanes_) {
-                const int chunk_n = std::min(max_roll_lanes_, total_evals - off);
-                chunk_states.resize(static_cast<Sz>(chunk_n));
-                chunk_tgts.resize(static_cast<Sz>(chunk_n));
-                chunk_widx.resize(static_cast<Sz>(chunk_n));
-                for (int i = 0; i < chunk_n; ++i) {
-                    const int flat = off + i;
-                    const int e_i = flat / K;
-                    const int wk = flat - e_i * K;
-                    populate_bayes_pre_event_world_state(
-                        crit_events[static_cast<Sz>(e_i)],
-                        h_worlds_pin_ + static_cast<Sz>(wk) * 148U,
-                        hero_seat_i,
-                        host_tables_view_,
-                        chunk_states[static_cast<Sz>(i)]
-                    );
-                    chunk_tgts[static_cast<Sz>(i)] = static_cast<std::int32_t>(
-                        crit_events[static_cast<Sz>(e_i)].target_mahcu_act
-                    );
-                    chunk_widx[static_cast<Sz>(i)] = wk;
-                }
-                batch_roll_->upload_states_async(chunk_states.data(), chunk_n, stream);
-                mahcu::PacketV72DenseViews bpv{};
-                bpv.tok_v71_bf16 = d_roll_tok71_;
-                bpv.desc_i8 = d_roll_desc_d_;
-                bpv.tok_v72_pub_bf16 = d_roll_tok72_;
-                bpv.events_u32 = ll_model->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
-                bpv.event_lens = ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
-                batch_roll_->encode_packet_v72_dense_async(bpv, stream);
-                ck(cudaMemsetAsync(d_roll_tc2_, 0, 8U, stream), "bayes ztc");
-                const U32 b_cap = static_cast<U32>(chunk_n) * static_cast<U32>(mahcu::kMaxActions);
-                v72_r4_compact_desc_kernel<<<
-                    static_cast<unsigned int>((chunk_n + 3) / 4),
-                    128U,
-                    0U,
-                    stream>>>(
-                    {d_roll_desc_d_,
-                     ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
-                     nullptr,
-                     nullptr,
-                     d_roll_desc_c_,
-                     d_roll_offs_,
-                     d_roll_lc_,
-                     d_roll_tc2_,
-                     chunk_n,
-                     b_cap}
-                );
+            if (base_.last_world_valid_dev() != nullptr) {
                 ck(cudaMemcpyAsync(
-                       d_bayes_tgt_act_,
-                       chunk_tgts.data(),
-                       static_cast<Sz>(chunk_n) * sizeof(std::int32_t),
-                       cudaMemcpyHostToDevice,
-                       stream
-                   ),
-                   "bayes tgt h2d");
-                ck(cudaMemcpyAsync(
-                       d_bayes_world_idx_,
-                       chunk_widx.data(),
-                       static_cast<Sz>(chunk_n) * sizeof(int),
-                       cudaMemcpyHostToDevice,
-                       stream
-                   ),
-                   "bayes widx h2d");
-                ck(cudaMemcpyAsync(h_tc2_pin_, d_roll_tc2_, 8U, cudaMemcpyDeviceToHost, stream),
-                   "bayes tc d2h");
-                ck(cudaStreamSynchronize(stream), "bayes tc sync");
-                const int b_tc = static_cast<int>(std::min<U32>(h_tc2_pin_[0], b_cap));
-                if (b_tc > 0) {
-                    const int b_ev = std::min<int>(kV72MaxEvents, static_cast<int>(h_tc2_pin_[1]));
-                    V72ForwardInput fin_b{};
-                    fin_b.batch = chunk_n;
-                    fin_b.total_cands = b_tc;
-                    fin_b.tokens_bf16 = reinterpret_cast<const Bf16*>(d_roll_tok72_);
-                    fin_b.desc_i8 = d_roll_desc_c_;
-                    fin_b.offsets = d_roll_offs_;
-                    fin_b.legal_count = d_roll_lc_;
-                    fin_b.events_u32 =
-                        (ll_model->cfg.enable_event_gru && b_ev > 0) ? d_roll_ev_ : nullptr;
-                    fin_b.event_lens =
-                        (ll_model->cfg.enable_event_gru && b_ev > 0) ? d_roll_evl_ : nullptr;
-                    fin_b.event_seq_len = (ll_model->cfg.enable_event_gru && b_ev > 0) ? b_ev : 0;
-                    fin_b.event_stride =
-                        (ll_model->cfg.enable_event_gru && b_ev > 0) ? kV72MaxEvents : 0;
-                    fin_b.skip_value_head = true;
-                    fin_b.skip_belief_heads = true;
-                    V72ForwardOutput fout_b{};
-                    v72_model_forward(*ll_model, ws_fast_, fin_b, fout_b, false, stream);
-                    v72_r34_bayes_accum_ll_kernel<<<
-                        static_cast<unsigned int>((chunk_n + 255) / 256),
-                        256U,
-                        0U,
-                        stream>>>(
-                        {fout_b.action_logits,
-                         d_roll_desc_c_,
-                         d_roll_offs_,
-                         d_roll_lc_,
-                         d_bayes_tgt_act_,
-                         d_bayes_world_idx_,
-                         d_bayes_ll_,
-                         chunk_n,
-                         cfg.bayes_eps_opp}
-                    );
-                }
-            }
-
-            v72_bayes_auto_temper_gpu(
-                d_bayes_ll_,
-                K,
-                cfg.bayes_ess_floor,
-                d_bayes_w_,
-                d_bayes_meta2_,
-                stream
-            );
-            ck(cudaMemcpyAsync(
-                   h_bayes_w_pin_,
-                   d_bayes_w_,
-                   static_cast<Sz>(K) * sizeof(float),
-                   cudaMemcpyDeviceToHost,
-                   stream
-               ),
-               "bayes w d2h");
-            ck(cudaMemcpyAsync(
-                   h_bayes_meta2_pin_,
-                   d_bayes_meta2_,
-                   2U * sizeof(float),
-                   cudaMemcpyDeviceToHost,
-                   stream
-               ),
-               "bayes m2 d2h");
-            if (base_.last_q_kxa_dev() != nullptr) {
-                ck(cudaMemcpyAsync(
-                       h_q_kxa_pin_,
-                       base_.last_q_kxa_dev(),
-                       static_cast<Sz>(K) * static_cast<Sz>(A) * sizeof(float),
+                       h_world_valid_pin_,
+                       base_.last_world_valid_dev(),
+                       static_cast<Sz>(K) * sizeof(std::uint8_t),
                        cudaMemcpyDeviceToHost,
                        stream
                    ),
-                   "bayes qkxa d2h");
-                q_kxa_downloaded = true;
+                   "bayes wvalid d2h");
             }
-            ck(cudaStreamSynchronize(stream), "bayes final sync");
+            ck(cudaStreamSynchronize(stream), "bayes worlds sync");
 
-            // Weighted expectation Q_hat_R23(a) = sum_k w_k(beta*) * Q_priv(w_k, a)
-            if (q_kxa_downloaded) {
-                for (int a = 0; a < A; ++a) {
-                    double acc = 0.0;
-                    for (int k = 0; k < K; ++k) {
-                        acc +=
-                            static_cast<double>(h_bayes_w_pin_[k]) *
-                            static_cast<double>(
-                                h_q_kxa_pin_
-                                    [static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a)]
-                            );
+            std::vector<int> valid_world_ids;
+            valid_world_ids.reserve(static_cast<Sz>(K));
+            for (int k = 0; k < K; ++k) {
+                const bool is_ok =
+                    (base_.last_world_valid_dev() == nullptr) || (h_world_valid_pin_[k] != 0U);
+                if (is_ok) {
+                    valid_world_ids.push_back(k);
+                }
+            }
+
+            if (!valid_world_ids.empty()) {
+                // Step A: Partial-History Residual prior-delta pass over 2 * n_ev <= 6 states.
+                // Evaluates B1_CD1 wall-referenced log-potential delta strictly across each event
+                // H_pre(e) -> H_post(e) so unscored earlier/later public history is 100% preserved.
+                std::vector<float> h_prior_delta(static_cast<Sz>(K), 0.0F);
+                const int pair_n = 2 * n_ev;
+                if (!ll_model->cfg.is_priv_qcritic && pair_n <= max_roll_lanes_) {
+                    std::vector<mahcu::State> pair_states(static_cast<Sz>(pair_n));
+                    for (int e_i = 0; e_i < n_ev; ++e_i) {
+                        const auto& ev = crit_events[static_cast<Sz>(e_i)];
+                        mahcu::State pre_h = ev.pre_state;
+                        prepare_bayes_hero_public_state(pre_h, hero_seat_i);
+                        pair_states[static_cast<Sz>(2 * e_i)] = pre_h;
+
+                        mahcu::State post_h{};
+                        build_bayes_post_event_state(ev, root_state, post_h);
+                        prepare_bayes_hero_public_state(post_h, hero_seat_i);
+                        pair_states[static_cast<Sz>(2 * e_i + 1)] = post_h;
                     }
-                    res.base.q_bar[a] = static_cast<float>(acc);
-                }
-                // Recompute exact God-Equation policy over weighted Q_bar.
-                const float tb = std::max(cfg.tau + std::max(0.0F, cfg.beta), 1.0e-6F);
-                const float w_pi_b = cfg.tau / tb;
-                const float w_eq_b = std::max(0.0F, cfg.beta) / tb;
-                const float inv_tb_b = 1.0F / tb;
-                float mp_b = res.base.actor_logits[0];
-                float me_b = (cfg.eq_logits_host_opt != nullptr) ? cfg.eq_logits_host_opt[0]
-                                                                 : res.base.actor_logits[0];
-                for (int a = 1; a < A; ++a) {
-                    mp_b = std::max(mp_b, res.base.actor_logits[a]);
-                    const float e_v = (cfg.eq_logits_host_opt != nullptr)
-                        ? cfg.eq_logits_host_opt[a]
-                        : res.base.actor_logits[a];
-                    me_b = std::max(me_b, e_v);
-                }
-                float sp_b = 0.0F;
-                float se_b = 0.0F;
-                for (int a = 0; a < A; ++a) {
-                    sp_b += std::exp(res.base.actor_logits[a] - mp_b);
-                    const float e_v = (cfg.eq_logits_host_opt != nullptr)
-                        ? cfg.eq_logits_host_opt[a]
-                        : res.base.actor_logits[a];
-                    se_b += std::exp(e_v - me_b);
-                }
-                const float lzp_b = mp_b + std::log(std::max(sp_b, 1.0e-30F));
-                const float lze_b = me_b + std::log(std::max(se_b, 1.0e-30F));
-                float sc_b[kMaxAct]{};
-                float mx_b = -1.0e30F;
-                int best_b = 0;
-                for (int a = 0; a < A; ++a) {
-                    const float e_v = (cfg.eq_logits_host_opt != nullptr)
-                        ? cfg.eq_logits_host_opt[a]
-                        : res.base.actor_logits[a];
-                    sc_b[a] = w_pi_b * (res.base.actor_logits[a] - lzp_b) + w_eq_b * (e_v - lze_b) +
-                        res.base.q_bar[a] * inv_tb_b;
-                    if (sc_b[a] > mx_b) {
-                        mx_b = sc_b[a];
-                        best_b = a;
+                    batch_roll_->upload_states_async(pair_states.data(), pair_n, stream);
+                    mahcu::PacketV72DenseViews ppv{};
+                    ppv.tok_v71_bf16 = d_roll_tok71_;
+                    ppv.desc_i8 = d_roll_desc_d_;
+                    ppv.tok_v72_pub_bf16 = d_roll_tok72_;
+                    ppv.events_u32 = ll_model->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
+                    ppv.event_lens = ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+                    batch_roll_->encode_packet_v72_dense_async(ppv, stream, pair_n);
+                    ck(cudaMemsetAsync(d_roll_tc2_, 0, 8U, stream), "bayes prior ztc");
+                    const U32 p_cap =
+                        static_cast<U32>(pair_n) * static_cast<U32>(mahcu::kMaxActions);
+                    v72_r4_compact_desc_kernel<<<
+                        static_cast<unsigned int>((pair_n + 3) / 4),
+                        128U,
+                        0U,
+                        stream>>>(
+                        {d_roll_desc_d_,
+                         ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                         nullptr,
+                         nullptr,
+                         d_roll_desc_c_,
+                         d_roll_offs_,
+                         d_roll_lc_,
+                         d_roll_tc2_,
+                         pair_n,
+                         p_cap}
+                    );
+                    ck(cudaMemcpyAsync(h_tc2_pin_, d_roll_tc2_, 8U, cudaMemcpyDeviceToHost, stream),
+                       "bayes prior tc d2h");
+                    ck(cudaStreamSynchronize(stream), "bayes prior tc sync");
+                    const int p_tc = static_cast<int>(std::min<U32>(h_tc2_pin_[0], p_cap));
+                    if (p_tc > 0) {
+                        const int p_ev =
+                            std::min<int>(kV72MaxEvents, static_cast<int>(h_tc2_pin_[1]));
+                        V72ForwardInput fin_p{};
+                        fin_p.batch = pair_n;
+                        fin_p.total_cands = p_tc;
+                        fin_p.tokens_bf16 = reinterpret_cast<const Bf16*>(d_roll_tok72_);
+                        fin_p.desc_i8 = d_roll_desc_c_;
+                        fin_p.offsets = d_roll_offs_;
+                        fin_p.legal_count = d_roll_lc_;
+                        fin_p.events_u32 =
+                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? d_roll_ev_ : nullptr;
+                        fin_p.event_lens =
+                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? d_roll_evl_ : nullptr;
+                        fin_p.event_seq_len =
+                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? p_ev : 0;
+                        fin_p.event_stride =
+                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? kV72MaxEvents : 0;
+                        fin_p.skip_value_head = true;
+                        fin_p.skip_belief_heads = false;
+                        V72ForwardOutput fout_p{};
+                        v72_model_forward(*ll_model, ws_fast_, fin_p, fout_p, false, stream);
+                        if (fout_p.b1_logits != nullptr) {
+                            std::vector<float> h_b1_pair(static_cast<Sz>(pair_n) * 148U, 0.0F);
+                            ck(cudaMemcpyAsync(
+                                   h_b1_pair.data(),
+                                   fout_p.b1_logits,
+                                   h_b1_pair.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost,
+                                   stream
+                               ),
+                               "bayes prior b1 d2h");
+                            ck(cudaStreamSynchronize(stream), "bayes prior b1 sync");
+                            const double inv_wt =
+                                1.0 / static_cast<double>(std::max(cfg.world_temp, 0.05F));
+                            for (int e_i = 0; e_i < n_ev; ++e_i) {
+                                const int opp = crit_events[static_cast<Sz>(e_i)].opp & 3;
+                                const int rel_z = ((opp - hero_seat_i + 4) & 3) - 1;
+                                if (rel_z < 0 || rel_z >= 3) {
+                                    continue;
+                                }
+                                const float* pre_l =
+                                    h_b1_pair.data() + static_cast<Sz>(2 * e_i) * 148U;
+                                const float* post_l =
+                                    h_b1_pair.data() + static_cast<Sz>(2 * e_i + 1) * 148U;
+                                double dtheta[37]{};
+                                for (int f = 0; f < 37; ++f) {
+                                    const double pre_r =
+                                        static_cast<double>(pre_l[rel_z * 37 + f]) -
+                                        static_cast<double>(pre_l[3 * 37 + f]);
+                                    const double post_r =
+                                        static_cast<double>(post_l[rel_z * 37 + f]) -
+                                        static_cast<double>(post_l[3 * 37 + f]);
+                                    const double d = inv_wt * (post_r - pre_r);
+                                    dtheta[f] = std::isfinite(d) ? d : 0.0;
+                                }
+                                for (const int wk : valid_world_ids) {
+                                    const std::uint8_t* wz = h_worlds_pin_ +
+                                        static_cast<Sz>(wk) * 148U + static_cast<Sz>(rel_z) * 37U;
+                                    double dq = 0.0;
+                                    for (int f = 0; f < 37; ++f) {
+                                        if (wz[f] != 0U) {
+                                            dq += static_cast<double>(wz[f]) * dtheta[f];
+                                        }
+                                    }
+                                    if (std::isfinite(dq)) {
+                                        h_prior_delta[static_cast<Sz>(wk)] -=
+                                            static_cast<float>(dq);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                float sm_b = 0.0F;
-                for (int a = 0; a < A; ++a) {
-                    res.base.sigma_star[a] = std::exp(std::max(-60.0F, sc_b[a] - mx_b));
-                    sm_b += res.base.sigma_star[a];
-                }
-                const float inv_smb = 1.0F / std::max(sm_b, 1.0e-30F);
-                for (int a = 0; a < A; ++a) {
-                    res.base.sigma_star[a] *= inv_smb;
-                }
-                res.base.best_idx = best_b;
-                res.base.best_mahcu_action = cand_mahcu_all[best_b];
-                res.base.v_god = tb * (mx_b + std::log(std::max(sm_b, 1.0e-30F)));
-            }
 
-            // Systematic stratified resampling of K_resamp equal-weight worlds for Rung-3/4 CRN.
-            const int K_resamp = std::clamp(cfg.num_worlds, 1, K);
-            std::mt19937_64 s_rng(cfg.rng_seed ^ 0xBADC0FFEE1234567ULL);
-            std::uniform_real_distribution<double> u_dist(0.0, 1.0 / static_cast<double>(K_resamp));
-            const double u0 = u_dist(s_rng);
-            std::vector<int> resamp(static_cast<Sz>(K_resamp), 0);
-            double cdf = static_cast<double>(h_bayes_w_pin_[0]);
-            int cur_k = 0;
-            for (int i = 0; i < K_resamp; ++i) {
-                const double target_u = u0 + static_cast<double>(i) / static_cast<double>(K_resamp);
-                while (cur_k + 1 < K && cdf < target_u) {
-                    ++cur_k;
-                    cdf += static_cast<double>(h_bayes_w_pin_[cur_k]);
-                }
-                resamp[static_cast<Sz>(i)] = cur_k;
-            }
-            K_eff = K_resamp;
-            valid_worlds = std::move(resamp);
-            ck(cudaMemcpyAsync(
-                   d_world_perm_,
-                   valid_worlds.data(),
-                   static_cast<Sz>(K_eff) * sizeof(int),
-                   cudaMemcpyHostToDevice,
-                   stream
-               ),
-               "bayes perm h2d");
-            d_valid_perm = d_world_perm_;
-            bayes_reweighted = true;
+                // Upload Partial-History Residual baseline via free `d_bayes_w_` scratch and
+                // hard-mask invalid Riichi worlds to -INFINITY in `d_bayes_ll_`.
+                ck(cudaMemcpyAsync(
+                       d_bayes_w_,
+                       h_prior_delta.data(),
+                       static_cast<Sz>(K) * sizeof(float),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ),
+                   "bayes prior delta h2d");
+                v72_r34_bayes_init_ll_kernel<<<
+                    static_cast<unsigned int>((K + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>({base_.last_world_valid_dev(), d_bayes_w_, d_bayes_ll_, K});
 
-            res.bayes_beta_star = h_bayes_meta2_pin_[0];
-            res.bayes_ess_ratio = h_bayes_meta2_pin_[1];
-            res.bayes_n_events = n_ev;
-            res.bayes_ms = static_cast<float>(
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0)
-                    .count()
-            );
+                // Step B: Evaluate causal opponent-action log-likelihoods strictly on valid worlds.
+                const int n_valid = static_cast<int>(valid_world_ids.size());
+                const int total_evals = n_ev * n_valid;
+                std::vector<mahcu::State> chunk_states;
+                std::vector<std::int32_t> chunk_tgts;
+                std::vector<int> chunk_widx;
+                chunk_states.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
+                chunk_tgts.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
+                chunk_widx.reserve(static_cast<Sz>(std::min(total_evals, max_roll_lanes_)));
+
+                for (int off = 0; off < total_evals; off += max_roll_lanes_) {
+                    const int chunk_n = std::min(max_roll_lanes_, total_evals - off);
+                    chunk_states.resize(static_cast<Sz>(chunk_n));
+                    chunk_tgts.resize(static_cast<Sz>(chunk_n));
+                    chunk_widx.resize(static_cast<Sz>(chunk_n));
+                    for (int i = 0; i < chunk_n; ++i) {
+                        const int flat = off + i;
+                        const int e_i = flat / n_valid;
+                        const int wk = valid_world_ids[static_cast<Sz>(flat - e_i * n_valid)];
+                        populate_bayes_pre_event_world_state(
+                            crit_events[static_cast<Sz>(e_i)],
+                            h_worlds_pin_ + static_cast<Sz>(wk) * 148U,
+                            hero_seat_i,
+                            host_tables_view_,
+                            chunk_states[static_cast<Sz>(i)]
+                        );
+                        chunk_tgts[static_cast<Sz>(i)] = static_cast<std::int32_t>(
+                            crit_events[static_cast<Sz>(e_i)].target_mahcu_act
+                        );
+                        chunk_widx[static_cast<Sz>(i)] = wk;
+                    }
+                    batch_roll_->upload_states_async(chunk_states.data(), chunk_n, stream);
+                    mahcu::PacketV72DenseViews bpv{};
+                    bpv.tok_v71_bf16 = d_roll_tok71_;
+                    bpv.desc_i8 = d_roll_desc_d_;
+                    bpv.tok_v72_pub_bf16 = d_roll_tok72_;
+                    bpv.events_u32 = ll_model->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
+                    bpv.event_lens = ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+                    batch_roll_->encode_packet_v72_dense_async(bpv, stream, chunk_n);
+                    ck(cudaMemsetAsync(d_roll_tc2_, 0, 8U, stream), "bayes ztc");
+                    const U32 b_cap =
+                        static_cast<U32>(chunk_n) * static_cast<U32>(mahcu::kMaxActions);
+                    v72_r4_compact_desc_kernel<<<
+                        static_cast<unsigned int>((chunk_n + 3) / 4),
+                        128U,
+                        0U,
+                        stream>>>(
+                        {d_roll_desc_d_,
+                         ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                         nullptr,
+                         nullptr,
+                         d_roll_desc_c_,
+                         d_roll_offs_,
+                         d_roll_lc_,
+                         d_roll_tc2_,
+                         chunk_n,
+                         b_cap}
+                    );
+                    ck(cudaMemcpyAsync(
+                           d_bayes_tgt_act_,
+                           chunk_tgts.data(),
+                           static_cast<Sz>(chunk_n) * sizeof(std::int32_t),
+                           cudaMemcpyHostToDevice,
+                           stream
+                       ),
+                       "bayes tgt h2d");
+                    ck(cudaMemcpyAsync(
+                           d_bayes_world_idx_,
+                           chunk_widx.data(),
+                           static_cast<Sz>(chunk_n) * sizeof(int),
+                           cudaMemcpyHostToDevice,
+                           stream
+                       ),
+                       "bayes widx h2d");
+                    ck(cudaMemcpyAsync(h_tc2_pin_, d_roll_tc2_, 8U, cudaMemcpyDeviceToHost, stream),
+                       "bayes tc d2h");
+                    ck(cudaStreamSynchronize(stream), "bayes tc sync");
+                    const int b_tc = static_cast<int>(std::min<U32>(h_tc2_pin_[0], b_cap));
+                    if (b_tc > 0) {
+                        const int b_ev =
+                            std::min<int>(kV72MaxEvents, static_cast<int>(h_tc2_pin_[1]));
+                        V72ForwardInput fin_b{};
+                        fin_b.batch = chunk_n;
+                        fin_b.total_cands = b_tc;
+                        fin_b.tokens_bf16 = reinterpret_cast<const Bf16*>(d_roll_tok72_);
+                        fin_b.desc_i8 = d_roll_desc_c_;
+                        fin_b.offsets = d_roll_offs_;
+                        fin_b.legal_count = d_roll_lc_;
+                        fin_b.events_u32 =
+                            (ll_model->cfg.enable_event_gru && b_ev > 0) ? d_roll_ev_ : nullptr;
+                        fin_b.event_lens =
+                            (ll_model->cfg.enable_event_gru && b_ev > 0) ? d_roll_evl_ : nullptr;
+                        fin_b.event_seq_len =
+                            (ll_model->cfg.enable_event_gru && b_ev > 0) ? b_ev : 0;
+                        fin_b.event_stride =
+                            (ll_model->cfg.enable_event_gru && b_ev > 0) ? kV72MaxEvents : 0;
+                        fin_b.skip_value_head = true;
+                        fin_b.skip_belief_heads = true;
+                        V72ForwardOutput fout_b{};
+                        v72_model_forward(*ll_model, ws_fast_, fin_b, fout_b, false, stream);
+                        v72_r34_bayes_accum_ll_kernel<<<
+                            static_cast<unsigned int>((chunk_n + 255) / 256),
+                            256U,
+                            0U,
+                            stream>>>(
+                            {fout_b.action_logits,
+                             d_roll_desc_c_,
+                             d_roll_offs_,
+                             d_roll_lc_,
+                             d_bayes_tgt_act_,
+                             d_bayes_world_idx_,
+                             d_bayes_ll_,
+                             chunk_n,
+                             cfg.bayes_eps_opp}
+                        );
+                    }
+                }
+
+                // Step C: Hard-excluded ESS auto-tempering over valid worlds only.
+                v72_bayes_auto_temper_gpu(
+                    d_bayes_ll_,
+                    K,
+                    cfg.bayes_ess_floor,
+                    d_bayes_w_,
+                    d_bayes_meta2_,
+                    stream
+                );
+                ck(cudaMemcpyAsync(
+                       h_bayes_w_pin_,
+                       d_bayes_w_,
+                       static_cast<Sz>(K) * sizeof(float),
+                       cudaMemcpyDeviceToHost,
+                       stream
+                   ),
+                   "bayes w d2h");
+                ck(cudaMemcpyAsync(
+                       h_bayes_meta2_pin_,
+                       d_bayes_meta2_,
+                       2U * sizeof(float),
+                       cudaMemcpyDeviceToHost,
+                       stream
+                   ),
+                   "bayes m2 d2h");
+                if (base_.last_q_kxa_dev() != nullptr) {
+                    ck(cudaMemcpyAsync(
+                           h_q_kxa_pin_,
+                           base_.last_q_kxa_dev(),
+                           static_cast<Sz>(K) * static_cast<Sz>(A) * sizeof(float),
+                           cudaMemcpyDeviceToHost,
+                           stream
+                       ),
+                       "bayes qkxa d2h");
+                    q_kxa_downloaded = true;
+                }
+                ck(cudaStreamSynchronize(stream), "bayes final sync");
+
+                // Build strictly valid FP64-normalized resampling pool (0.0% invalid mass always!).
+                std::vector<int> pool_idx;
+                std::vector<double> pool_w;
+                pool_idx.reserve(valid_world_ids.size());
+                pool_w.reserve(valid_world_ids.size());
+                double w_valid_sum = 0.0;
+                for (const int wk : valid_world_ids) {
+                    const double wv = static_cast<double>(h_bayes_w_pin_[wk]);
+                    if (std::isfinite(wv) && wv > 0.0) {
+                        pool_idx.push_back(wk);
+                        pool_w.push_back(wv);
+                        w_valid_sum += wv;
+                    }
+                }
+                if (pool_idx.empty() || !(w_valid_sum > 1.0e-30)) {
+                    pool_idx = valid_world_ids;
+                    pool_w.assign(pool_idx.size(), 1.0 / static_cast<double>(pool_idx.size()));
+                } else {
+                    const double inv_ws = 1.0 / w_valid_sum;
+                    for (double& wv : pool_w) {
+                        wv *= inv_ws;
+                    }
+                }
+
+                // Weighted expectation Q_hat_R23(a) = sum_{k valid} w_k(beta*) * Q_priv(w_k, a)
+                if (q_kxa_downloaded) {
+                    for (int a = 0; a < A; ++a) {
+                        double acc = 0.0;
+                        for (Sz p = 0U; p < pool_idx.size(); ++p) {
+                            const int wk = pool_idx[p];
+                            acc += pool_w[p] *
+                                static_cast<double>(h_q_kxa_pin_
+                                                        [static_cast<Sz>(wk) * static_cast<Sz>(A) +
+                                                         static_cast<Sz>(a)]);
+                        }
+                        res.base.q_bar[a] = static_cast<float>(acc);
+                    }
+                    // Recompute exact God-Equation policy over weighted Q_bar.
+                    const float tb = std::max(cfg.tau + std::max(0.0F, cfg.beta), 1.0e-6F);
+                    const float w_pi_b = cfg.tau / tb;
+                    const float w_eq_b = std::max(0.0F, cfg.beta) / tb;
+                    const float inv_tb_b = 1.0F / tb;
+                    float mp_b = res.base.actor_logits[0];
+                    float me_b = (cfg.eq_logits_host_opt != nullptr) ? cfg.eq_logits_host_opt[0]
+                                                                     : res.base.actor_logits[0];
+                    for (int a = 1; a < A; ++a) {
+                        mp_b = std::max(mp_b, res.base.actor_logits[a]);
+                        const float e_v = (cfg.eq_logits_host_opt != nullptr)
+                            ? cfg.eq_logits_host_opt[a]
+                            : res.base.actor_logits[a];
+                        me_b = std::max(me_b, e_v);
+                    }
+                    float sp_b = 0.0F;
+                    float se_b = 0.0F;
+                    for (int a = 0; a < A; ++a) {
+                        sp_b += std::exp(res.base.actor_logits[a] - mp_b);
+                        const float e_v = (cfg.eq_logits_host_opt != nullptr)
+                            ? cfg.eq_logits_host_opt[a]
+                            : res.base.actor_logits[a];
+                        se_b += std::exp(e_v - me_b);
+                    }
+                    const float lzp_b = mp_b + std::log(std::max(sp_b, 1.0e-30F));
+                    const float lze_b = me_b + std::log(std::max(se_b, 1.0e-30F));
+                    float sc_b[kMaxAct]{};
+                    float mx_b = -1.0e30F;
+                    int best_b = 0;
+                    for (int a = 0; a < A; ++a) {
+                        const float e_v = (cfg.eq_logits_host_opt != nullptr)
+                            ? cfg.eq_logits_host_opt[a]
+                            : res.base.actor_logits[a];
+                        sc_b[a] = w_pi_b * (res.base.actor_logits[a] - lzp_b) +
+                            w_eq_b * (e_v - lze_b) + res.base.q_bar[a] * inv_tb_b;
+                        if (sc_b[a] > mx_b) {
+                            mx_b = sc_b[a];
+                            best_b = a;
+                        }
+                    }
+                    float sm_b = 0.0F;
+                    for (int a = 0; a < A; ++a) {
+                        res.base.sigma_star[a] = std::exp(std::max(-60.0F, sc_b[a] - mx_b));
+                        sm_b += res.base.sigma_star[a];
+                    }
+                    const float inv_smb = 1.0F / std::max(sm_b, 1.0e-30F);
+                    for (int a = 0; a < A; ++a) {
+                        res.base.sigma_star[a] *= inv_smb;
+                    }
+                    res.base.best_idx = best_b;
+                    res.base.best_mahcu_action = cand_mahcu_all[best_b];
+                    res.base.v_god = tb * (mx_b + std::log(std::max(sm_b, 1.0e-30F)));
+                }
+
+                // Systematic stratified resampling strictly over valid worlds (preserves Bug-2B
+                // valid-world exclusion invariant with zero invalid-world resurrection!).
+                const int K_resamp = std::clamp(cfg.num_worlds, 1, K);
+                const int pool_n = static_cast<int>(pool_idx.size());
+                std::mt19937_64 s_rng(cfg.rng_seed ^ 0xBADC0FFEE1234567ULL);
+                std::uniform_real_distribution<double> u_dist(
+                    0.0,
+                    1.0 / static_cast<double>(K_resamp)
+                );
+                const double u0 = u_dist(s_rng);
+                std::vector<int> resamp(static_cast<Sz>(K_resamp), pool_idx[0]);
+                double cdf = pool_w[0];
+                int cur_p = 0;
+                for (int i = 0; i < K_resamp; ++i) {
+                    const double target_u =
+                        u0 + static_cast<double>(i) / static_cast<double>(K_resamp);
+                    while (cur_p + 1 < pool_n && cdf < target_u) {
+                        ++cur_p;
+                        cdf += pool_w[static_cast<Sz>(cur_p)];
+                    }
+                    resamp[static_cast<Sz>(i)] = pool_idx[static_cast<Sz>(cur_p)];
+                }
+                K_eff = K_resamp;
+                valid_worlds = std::move(resamp);
+                ck(cudaMemcpyAsync(
+                       d_world_perm_,
+                       valid_worlds.data(),
+                       static_cast<Sz>(K_eff) * sizeof(int),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ),
+                   "bayes perm h2d");
+                d_valid_perm = d_world_perm_;
+                bayes_reweighted = true;
+
+                res.bayes_beta_star = h_bayes_meta2_pin_[0];
+                res.bayes_ess_ratio = h_bayes_meta2_pin_[1];
+                res.bayes_n_events = n_ev;
+                res.bayes_ms = static_cast<float>(std::chrono::duration<double, std::milli>(
+                                                      std::chrono::steady_clock::now() - t_b0
+                )
+                                                      .count());
+            }
         }
     }
 
@@ -4219,11 +4590,18 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             cfg.rng_seed ^ static_cast<U64>(0xC0AF123456789ABULL),
             payoff_vec
         };
-        const auto cres = base_.search_decision(actor, privq_opt, bnet_opt, st_in, cbc, stream);
+        // Confirmation sampling only consumes last_worlds_dev() / last_world_valid_dev() /
+        // riichi_invalid_worlds; sample_worlds_only skips world injection, descriptor tiling,
+        // PrivQCritic forward, and GodEq reduction completely.
+        V72SearchStateInput c_st = st_in;
+        c_st.legal_count = 1;
+        c_st.eq_logits_opt = nullptr;
+        const int confirm_riichi_invalid =
+            base_.sample_worlds_only(actor, bnet_opt, c_st, cbc, stream);
         int Kc_eff = Kc;
         const int* d_cperm = nullptr;
         std::vector<int> c_valid;
-        if (cres.riichi_invalid_worlds > 0 && cres.riichi_invalid_worlds < Kc &&
+        if (confirm_riichi_invalid > 0 && confirm_riichi_invalid < Kc &&
             base_.last_world_valid_dev() != nullptr) {
             ck(cudaMemcpyAsync(
                    h_world_valid_pin_,

@@ -239,6 +239,7 @@ struct alignas(16) PubWarpScratch {
     u8 pr_push[kPlayers];
     u8 red5_disc[kPlayers];
     u8 r_idx[kPlayers];
+    u8 first_pr_slot[kPlayers];
     u8 seen_call[kPlayers];
     u8 streak_done[kPlayers];
     u8 pc_tsumo_streak[kPlayers];
@@ -419,6 +420,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
         ws.pf_ted_mask[lane] = 0ULL;
         ws.riichi_disc_slot[lane] = -1;
         ws.riichi_step[lane] = -1;
+        ws.first_pr_slot[lane] = 255U;
         ws.open_mc[lane] = 0U;
         ws.seen_call[lane] = 0U;
         ws.streak_done[lane] = 0U;
@@ -430,157 +432,9 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
     }
     __syncwarp();
 
-    // 3a. Find earliest Riichi turn in parallel across 4 players (lanes 0..3)!
-    int my_rt = 999;
-    if (lane < kPlayers) {
-        const int dcp = static_cast<int>(ws.dc[lane]);
-        for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
-            if (river_is_riichi(ws.river[lane][s])) {
-                my_rt = s;
-                break;
-            }
-        }
-    }
-    my_rt = min(my_rt, __shfl_xor_sync(0xFFFFFFFFU, my_rt, 1));
-    my_rt = min(my_rt, __shfl_xor_sync(0xFFFFFFFFU, my_rt, 2));
-    const int any_rt = __shfl_sync(0xFFFFFFFFU, my_rt, 0);
-
-    // 3b. Scan all 4 players' per-player river stats + open_mc in PARALLEL on lanes 0..3!
-    if (lane < kPlayers) {
-        const int rel = lane;
-        const int p = (ws.actor + rel) & 3;
-        const int dcp = static_cast<int>(ws.dc[p]);
-        const int mcp = static_cast<int>(ws.mc[p]);
-        int omc = 0;
-        for (int m = 0; m < mcp && m < kMaxMelds; ++m) {
-            const u16 mw = ws.melds[p][m];
-            if (!meld_is_empty(mw) && !meld_is_closed_kan(mw)) {
-                ++omc;
-            }
-        }
-        ws.open_mc[p] = static_cast<u8>(omc);
-        int last_ted = -1;
-        int pr_push = 0;
-        int red_disc = 0;
-        u64 own_m = 0ULL;
-        u64 esoto = 0ULL;
-        int sc0 = 0;
-        int sc1 = 0;
-        int sc2 = 0;
-        int sc3 = 0;
-        for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
-            const u16 rv = ws.river[p][s];
-            const int tile = river_tile(rv);
-            if (tile < 0) {
-                continue;
-            }
-            const int f = to_tile_type(tile);
-            const bool tsumo = river_is_tsumogiri(rv);
-            const bool rii = river_is_riichi(rv);
-            const bool red = is_red_tile(tile);
-            own_m |= 1ULL << static_cast<u32>(f);
-            if (f < 9) {
-                ++sc0;
-            } else if (f < 18) {
-                ++sc1;
-            } else if (f < 27) {
-                ++sc2;
-            } else {
-                ++sc3;
-            }
-            if (rii) {
-                ws.riichi_disc_slot[p] = static_cast<i8>(s);
-            }
-            if (!tsumo) {
-                last_ted = s;
-            }
-            if (red) {
-                ++red_disc;
-            }
-            if (s > any_rt && !tsumo) {
-                ++pr_push;
-            }
-            if (rel >= 1) {
-                const int o = rel - 1;
-                ws.opp_disc_cnt[o][f] += 1U;
-                if (ws.opp_first_slot[o][f] < 0) {
-                    ws.opp_first_slot[o][f] = static_cast<i8>(s);
-                }
-                if (s < 6 && f < 27) {
-                    const int rd = f % 9;
-                    const int base = f - rd;
-                    if (rd == 2) {
-                        esoto |= (3ULL << static_cast<u32>(base));
-                    } else if (rd == 3) {
-                        esoto |= (7ULL << static_cast<u32>(base));
-                    } else if (rd == 5) {
-                        esoto |= (7ULL << static_cast<u32>(base + 6));
-                    } else if (rd == 6) {
-                        esoto |= (3ULL << static_cast<u32>(base + 7));
-                    }
-                }
-                if (s > any_rt) {
-                    if (tsumo) {
-                        ws.opp_pr_tsumo[o][f] += 1U;
-                    } else {
-                        ws.opp_pr_ted[o][f] += 1U;
-                    }
-                }
-                if (red) {
-                    ws.opp_red5[o][f] = 1U;
-                }
-                if (rii) {
-                    ws.opp_riichi_decl[o] = static_cast<i8>(f);
-                }
-                if (mcp > 0 && s + 4 >= dcp) {
-                    ws.opp_pc_disc[o][f] = 1U;
-                }
-            }
-        }
-        ws.own_disc_mask[p] = own_m;
-        ws.suit_disc_cnt[p][0] = static_cast<u8>(sc0);
-        ws.suit_disc_cnt[p][1] = static_cast<u8>(sc1);
-        ws.suit_disc_cnt[p][2] = static_cast<u8>(sc2);
-        ws.suit_disc_cnt[p][3] = static_cast<u8>(sc3);
-        if (rel >= 1) {
-            ws.early_soto[rel - 1] = esoto;
-        }
-        const int ts = (last_ted < 0) ? dcp : (dcp - 1 - last_ted);
-        ws.ts_streak[p] = static_cast<u8>(ts);
-        ws.pc_streak[p] = (mcp > 0) ? static_cast<u8>(ts) : 0U;
-        ws.pr_push[p] = static_cast<u8>(pr_push);
-        ws.red5_disc[p] = static_cast<u8>(red_disc);
-    }
-
-    // 3c. Compute strictly public Uncalled-Tile Exposure in PARALLEL across all 3 opponents (lanes 0..2)!
-    if (lane < 3) {
-        const int o = lane;
-        const int op = (ws.actor + 1 + o) & 3;
-        if (ws.riichi[op] == 0U) {
-            for (int p = 0; p < kPlayers; ++p) {
-                if (p == op) {
-                    continue;
-                }
-                const bool is_shimo = (op == ((p + 1) & 3));
-                const int dcp = static_cast<int>(ws.dc[p]);
-                for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
-                    const u16 rv = ws.river[p][s];
-                    const int tile = river_tile(rv);
-                    if (tile < 0 || river_is_called_away(rv)) {
-                        continue;
-                    }
-                    const int f = to_tile_type(tile);
-                    ws.uncalled_cnt[o][f] += (is_shimo && f < 27) ? 2U : 1U;
-                    const u8 age = static_cast<u8>(dcp - 1 - s);
-                    if (age < ws.uncalled_min_age[o][f]) {
-                        ws.uncalled_min_age[o][f] = age;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3d. Single backward scan of action_history[0..round_step-1] on lane 0 (SMEM arrays -> STACK: 0!).
+    // 3a. Single backward scan of action_history[0..round_step-1] on lane 0 (SMEM arrays -> STACK: 0!).
+    // Computes exact per-seat causal first_pr_slot[0..3] (B-2a: captures same-turn ippatsu pushes and
+    // Pon/Chi-desynchronized rivers) alongside passed_mask, riichi_step, post_riichi_disc, and pf_ted.
     if (lane == 0) {
         for (int p = 0; p < kPlayers; ++p) {
             ws.r_idx[p] = ws.dc[p];
@@ -588,6 +442,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
         u32 passed_done = 0U;
         u64 seen_discs = 0ULL;
         const int actor = ws.actor;
+        bool found_hist_riichi = false;
         for (int stp = ws.round_step - 1; stp >= 0; --stp) {
             int a = 0;
             int act = 0;
@@ -665,6 +520,172 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 if (ws.riichi_step[a] < 0) {
                     ws.riichi_step[a] = static_cast<i16>(stp);
                     ws.post_riichi_disc[a] = seen_discs;
+                }
+                found_hist_riichi = true;
+#pragma unroll
+                for (int q = 0; q < kPlayers; ++q) {
+                    ws.first_pr_slot[q] = static_cast<u8>(ws.r_idx[q] + ((q == a) ? 1U : 0U));
+                }
+            }
+        }
+        if (!found_hist_riichi) {
+            int best_rt = 255;
+            int best_off = kPlayers;
+            for (int off = 0; off < kPlayers; ++off) {
+                const int p = (ws.dealer + off) & 3;
+                const int dcp = static_cast<int>(ws.dc[p]);
+                for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
+                    if (river_is_riichi(ws.river[p][s])) {
+                        if (s < best_rt) {
+                            best_rt = s;
+                            best_off = off;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (best_rt < 255) {
+                for (int off = 0; off < kPlayers; ++off) {
+                    const int p = (ws.dealer + off) & 3;
+                    ws.first_pr_slot[p] =
+                        static_cast<u8>((off > best_off) ? best_rt : (best_rt + 1));
+                }
+            }
+        }
+    }
+    __syncwarp();
+
+    // 3b. Scan all 4 players' per-player river stats + open_mc in PARALLEL on lanes 0..3!
+    if (lane < kPlayers) {
+        const int rel = lane;
+        const int p = (ws.actor + rel) & 3;
+        const int dcp = static_cast<int>(ws.dc[p]);
+        const int mcp = static_cast<int>(ws.mc[p]);
+        const int fpr = static_cast<int>(ws.first_pr_slot[p]);
+        int omc = 0;
+        for (int m = 0; m < mcp && m < kMaxMelds; ++m) {
+            const u16 mw = ws.melds[p][m];
+            if (!meld_is_empty(mw) && !meld_is_closed_kan(mw)) {
+                ++omc;
+            }
+        }
+        ws.open_mc[p] = static_cast<u8>(omc);
+        int last_ted = -1;
+        int pr_push = 0;
+        int red_disc = 0;
+        u64 own_m = 0ULL;
+        u64 esoto = 0ULL;
+        int sc0 = 0;
+        int sc1 = 0;
+        int sc2 = 0;
+        int sc3 = 0;
+        for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
+            const u16 rv = ws.river[p][s];
+            const int tile = river_tile(rv);
+            if (tile < 0) {
+                continue;
+            }
+            const int f = to_tile_type(tile);
+            const bool tsumo = river_is_tsumogiri(rv);
+            const bool rii = river_is_riichi(rv);
+            const bool red = is_red_tile(tile);
+            own_m |= 1ULL << static_cast<u32>(f);
+            if (f < 9) {
+                ++sc0;
+            } else if (f < 18) {
+                ++sc1;
+            } else if (f < 27) {
+                ++sc2;
+            } else {
+                ++sc3;
+            }
+            if (rii) {
+                ws.riichi_disc_slot[p] = static_cast<i8>(s);
+            }
+            if (!tsumo) {
+                last_ted = s;
+            }
+            if (red) {
+                ++red_disc;
+            }
+            if (s >= fpr && !tsumo) {
+                ++pr_push;
+            }
+            if (rel >= 1) {
+                const int o = rel - 1;
+                ws.opp_disc_cnt[o][f] += 1U;
+                if (ws.opp_first_slot[o][f] < 0) {
+                    ws.opp_first_slot[o][f] = static_cast<i8>(s);
+                }
+                if (s < 6 && f < 27) {
+                    const int rd = f % 9;
+                    const int base = f - rd;
+                    if (rd == 2) {
+                        esoto |= (3ULL << static_cast<u32>(base));
+                    } else if (rd == 3) {
+                        esoto |= (7ULL << static_cast<u32>(base));
+                    } else if (rd == 5) {
+                        esoto |= (7ULL << static_cast<u32>(base + 6));
+                    } else if (rd == 6) {
+                        esoto |= (3ULL << static_cast<u32>(base + 7));
+                    }
+                }
+                if (s >= fpr) {
+                    if (tsumo) {
+                        ws.opp_pr_tsumo[o][f] += 1U;
+                    } else {
+                        ws.opp_pr_ted[o][f] += 1U;
+                    }
+                }
+                if (red) {
+                    ws.opp_red5[o][f] = 1U;
+                }
+                if (rii) {
+                    ws.opp_riichi_decl[o] = static_cast<i8>(f);
+                }
+                if (mcp > 0 && s + 4 >= dcp) {
+                    ws.opp_pc_disc[o][f] = 1U;
+                }
+            }
+        }
+        ws.own_disc_mask[p] = own_m;
+        ws.suit_disc_cnt[p][0] = static_cast<u8>(sc0);
+        ws.suit_disc_cnt[p][1] = static_cast<u8>(sc1);
+        ws.suit_disc_cnt[p][2] = static_cast<u8>(sc2);
+        ws.suit_disc_cnt[p][3] = static_cast<u8>(sc3);
+        if (rel >= 1) {
+            ws.early_soto[rel - 1] = esoto;
+        }
+        const int ts = (last_ted < 0) ? dcp : (dcp - 1 - last_ted);
+        ws.ts_streak[p] = static_cast<u8>(ts);
+        ws.pc_streak[p] = (mcp > 0) ? static_cast<u8>(ts) : 0U;
+        ws.pr_push[p] = static_cast<u8>(pr_push);
+        ws.red5_disc[p] = static_cast<u8>(red_disc);
+    }
+
+    // 3c. Compute strictly public Uncalled-Tile Exposure in PARALLEL across all 3 opponents (lanes 0..2)!
+    if (lane < 3) {
+        const int o = lane;
+        const int op = (ws.actor + 1 + o) & 3;
+        if (ws.riichi[op] == 0U) {
+            for (int p = 0; p < kPlayers; ++p) {
+                if (p == op) {
+                    continue;
+                }
+                const bool is_shimo = (op == ((p + 1) & 3));
+                const int dcp = static_cast<int>(ws.dc[p]);
+                for (int s = 0; s < dcp && s < kMaxRiverTiles; ++s) {
+                    const u16 rv = ws.river[p][s];
+                    const int tile = river_tile(rv);
+                    if (tile < 0 || river_is_called_away(rv)) {
+                        continue;
+                    }
+                    const int f = to_tile_type(tile);
+                    ws.uncalled_cnt[o][f] += (is_shimo && f < 27) ? 2U : 1U;
+                    const u8 age = static_cast<u8>(dcp - 1 - s);
+                    if (age < ws.uncalled_min_age[o][f]) {
+                        ws.uncalled_min_age[o][f] = age;
+                    }
                 }
             }
         }
@@ -1164,7 +1185,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
 
     const int actor = ws.actor;
     const int next_draw_seat =
-        (ws.target >= 0 && ws.last_player >= 0) ? ((ws.last_player + 1) & 3) : actor;
+        (ws.target >= 0 && ws.last_player >= 0) ? ((ws.last_player + 1) & 3) : ((actor + 1) & 3);
     const int hero_draws_left = (ws.wall_rem + 3 - ((actor - next_draw_seat) & 3)) / 4;
     const float hero_draws_norm = clamp01(__fdiv_rn(static_cast<float>(hero_draws_left), 18.0F));
 
@@ -1462,6 +1483,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
 
 struct alignas(16) PrivWarpScratch {
     u64 cw[kPlayers];
+    u16 melds[kPlayers][kMaxMelds];
     u8 hand[kPlayers][kTileTypes];
     u8 hand_red_mask[kPlayers];
     u8 wall_bag[kTileTypes];
@@ -1534,6 +1556,9 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
     __syncwarp();
 
     if constexpr (kFromFast) {
+        if (lane < kPlayers * kMaxMelds) {
+            ws.melds[lane >> 2][lane & 3] = batch.melds[fast::aosoa_idx(game, 16, lane)];
+        }
         if (lane < kPlayers) {
             const int p = lane;
             const u32 hm = batch.hot[fast::aosoa_idx(game, fast::kHotWords, fast::kHandM0 + p)];
@@ -1633,6 +1658,9 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
         }
     } else {
         const State& st = states[game];
+        if (lane < kPlayers * kMaxMelds) {
+            ws.melds[lane >> 2][lane & 3] = st.players.melds[lane >> 2][lane & 3];
+        }
         if (lane < kPlayers) {
             const int p = lane;
             u32 hm = 0U;
@@ -1768,7 +1796,36 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
                     }
                 }
             }
-            const int red_cnt = __popc(static_cast<u32>(ws.hand_red_mask[op]) & 7U);
+            int red_cnt = __popc(static_cast<u32>(ws.hand_red_mask[op]) & 7U);
+            const int op_mc = static_cast<int>(ws.mc[op]);
+            const bool use_red = cfg.rules.use_red_fives;
+            for (int m = 0; m < op_mc && m < kMaxMelds; ++m) {
+                const u16 mw = ws.melds[op][m];
+                if (meld_is_empty(mw)) {
+                    continue;
+                }
+                const int tf = meld_target_type(mw);
+                if (meld_is_chi(mw)) {
+                    const int lo = clamp_int(tf - chi_index(meld_action(mw)), 0, 31);
+                    opp_dora += static_cast<int>(ws.dora_mult[lo]) +
+                        static_cast<int>(ws.dora_mult[lo + 1]) +
+                        static_cast<int>(ws.dora_mult[lo + 2]);
+                    if (!fact_a) {
+                        ura_cnt += static_cast<int>(ws.ura_mult[lo]) +
+                            static_cast<int>(ws.ura_mult[lo + 1]) +
+                            static_cast<int>(ws.ura_mult[lo + 2]);
+                    }
+                } else if (tf >= 0 && tf < kTileTypes) {
+                    const int mult = meld_is_kan(mw) ? 4 : 3;
+                    opp_dora += mult * static_cast<int>(ws.dora_mult[tf]);
+                    if (!fact_a) {
+                        ura_cnt += mult * static_cast<int>(ws.ura_mult[tf]);
+                    }
+                }
+                if (use_red && meld_contains_red(mw)) {
+                    ++red_cnt;
+                }
+            }
             ws.opp_sh[o] = static_cast<i8>(opp_sh);
             ws.opp_dora[o] = static_cast<u8>(opp_dora);
             ws.opp_red[o] = static_cast<u8>(red_cnt);

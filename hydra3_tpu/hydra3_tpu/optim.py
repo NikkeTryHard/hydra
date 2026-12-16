@@ -128,15 +128,17 @@ def _muon_step_slices_batch(
     pion_kp: int = 2,
     pion_ks: int = 3,
     enable_hyperball: bool = False,
-    hyperball_lr_scale: float = 0.2,
+    hyperball_lr_scale: float = 1.0,
     is_simbav2_row_unit: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Batched vmapped MuonV72 / Pion High-Pass NS (+ optional Hyperball) over S slices of shape (m, n)."""
+    """Batched vmapped MuonV72 / Pion High-Pass NS (+ optional Soft-Hyperball) over S slices of shape (m, n)."""
+    del (
+        hyperball_lr_scale
+    )  # P0-04: unified CUDA Soft-Hyperball step scale = 1.0 (no 0.2*sqrt(n) skew)
     _, m, n = W_batch.shape
     tall = m > n
     eff_rms_scale = float(rms_scale) * math.sqrt(float(max(m, n)))
     kappa = 1.01 if (ns_mode == "pion" or ns_iters >= 5) else 1.0
-    hb_eta_mult = float(hyperball_lr_scale) * math.sqrt(float(n))
 
     def _one_slice(W: jax.Array, G: jax.Array, M: jax.Array) -> tuple[jax.Array, jax.Array]:
         # EMA-weighted Nesterov momentum (opt_muon_v72.cu:144-146)
@@ -170,20 +172,26 @@ def _muon_step_slices_batch(
                 pion_ks=pion_ks,
             )
         if enable_hyperball and (not is_simbav2_row_unit):
-            # Exact Hyperball radial constraint (arXiv:2606.16899v2 Eq. 1-2, wd = 0.0)
+            # P0-04 Soft-Hyperball (floor = 1.0, unified CUDA step scale = 1.0, wd = 0.0):
+            # Preserves 100% of rank >= 1 signals while keeping Pion's ~300x pure-noise rejection.
             R = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
-            u_norm = jnp.sqrt(jnp.maximum(jnp.sum(X5 * X5), 0.0))
-            u_hat = jnp.where(has_grad & (u_norm > 1.0e-12), X5 / jnp.maximum(u_norm, 1.0e-12), 0.0)
-            W_tilde = W - (lr_muon * hb_eta_mult * R) * u_hat
+            u_frob = jnp.sqrt(jnp.maximum(jnp.sum(X5 * X5), 0.0))
+            u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), X5 / jnp.maximum(u_frob, 1.0), 0.0)
+            W_tilde = W - (lr_muon * R) * u_hat
             wt_norm = jnp.sqrt(jnp.maximum(jnp.sum(W_tilde * W_tilde), 1.0e-12))
             W_upd = jnp.where(has_grad, W_tilde * (R / wt_norm), W)
+        elif enable_hyperball and is_simbav2_row_unit:
+            # Row-wise tangent projection on SimBaV2 unit-sphere rows (Muown, exact / ||W[r]||^2)
+            # unified with Soft-Hyperball floor = 1.0 and step scale = 1.0 (zero WD).
+            w_row_sq = jnp.maximum(jnp.sum(W * W, axis=-1, keepdims=True), 1.0e-12)
+            x_tan = X5 - (jnp.sum(X5 * W, axis=-1, keepdims=True) / w_row_sq) * W
+            R = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
+            u_frob = jnp.sqrt(jnp.maximum(jnp.sum(x_tan * x_tan), 0.0))
+            u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), x_tan / jnp.maximum(u_frob, 1.0), 0.0)
+            W_upd = jnp.where(has_grad, W - (lr_muon * R) * u_hat, W)
         else:
             u = jnp.where(has_grad, X5 * eff_rms_scale, 0.0)
-            if enable_hyperball and is_simbav2_row_unit:
-                # Row-wise tangent projection on SimBaV2 unit-sphere rows (Muown, arXiv:2605.10797)
-                u = u - jnp.sum(u * W, axis=-1, keepdims=True) * W
-                wd_term = 0.0
-            elif muon_wd > 0.0:
+            if (not is_simbav2_row_unit) and (muon_wd > 0.0):
                 wd_cond = (u * W > 0.0) if cautious_wd else has_grad
                 wd_term = jnp.where(wd_cond, lr_muon * muon_wd * W, 0.0)
             else:
@@ -210,10 +218,13 @@ def _cautious_adamw_tensor(
     eps: float,
     bc1_inv: jax.Array,
     bc2_inv: jax.Array,
+    cautious_mask: bool = False,
+    cautious_wd: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Region-B Cautious-AdamW with 128-element 1/mean(mask) rescaling capped at 4.0 + Cautious WD.
+    """Clean decoupled AdamW (default) with optional Cautious mask/WD (128-element warp groups).
 
-    Matches v8_opt_muon_cautious.cu:254-322.
+    Defaults to Clean AdamW (`cautious_mask=False, cautious_wd=False`, `beta2=0.95`) because
+    Cautious-AdamW cuts RL EffSNR by -43.8% at post-VR-2 SNR and shrinks WD 2.64x-1667x.
     """
     m_new = beta1 * m + (1.0 - beta1) * g
     v_new = beta2 * v + (1.0 - beta2) * (g * g)
@@ -221,24 +232,27 @@ def _cautious_adamw_tensor(
     v_hat = v_new * bc2_inv
     u_raw = m_hat / (jnp.sqrt(v_hat) + eps)
 
-    # Warp-local 128-element 1/mean(mask) rescaling capped at 4.0
-    n = w.size
-    pad = (-n) % 128
-    mask_flat = ((m_hat * g) > 0.0).reshape(-1).astype(jnp.float32)
-    valid_flat = jnp.ones((n,), dtype=jnp.float32)
-    if pad > 0:
-        mask_flat = jnp.pad(mask_flat, (0, pad))
-        valid_flat = jnp.pad(valid_flat, (0, pad))
-    mask_grp = mask_flat.reshape(-1, 128)
-    valid_grp = valid_flat.reshape(-1, 128)
-    grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
-    grp_valid = jnp.sum(valid_grp, axis=-1, keepdims=True)
-    phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
-    phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)[:n].reshape(w.shape)
+    if cautious_mask:
+        # Warp-local 128-element 1/mean(mask) rescaling capped at 4.0
+        n = w.size
+        pad = (-n) % 128
+        mask_flat = ((m_hat * g) > 0.0).reshape(-1).astype(jnp.float32)
+        valid_flat = jnp.ones((n,), dtype=jnp.float32)
+        if pad > 0:
+            mask_flat = jnp.pad(mask_flat, (0, pad))
+            valid_flat = jnp.pad(valid_flat, (0, pad))
+        mask_grp = mask_flat.reshape(-1, 128)
+        valid_grp = valid_flat.reshape(-1, 128)
+        grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
+        grp_valid = jnp.sum(valid_grp, axis=-1, keepdims=True)
+        phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
+        phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)[:n].reshape(w.shape)
+        u = jnp.where((m_hat * g) > 0.0, phi_flat * u_raw, 0.0)
+    else:
+        u = u_raw
 
-    u = jnp.where((m_hat * g) > 0.0, phi_flat * u_raw, 0.0)
     if wd > 0.0:
-        wd_term = jnp.where((u * w) > 0.0, lr * wd * w, 0.0)
+        wd_term = jnp.where((u * w) > 0.0, lr * wd * w, 0.0) if cautious_wd else (lr * wd * w)
     else:
         wd_term = 0.0
     w_new = w - lr * u - wd_term
@@ -260,8 +274,10 @@ def _cautious_adamw_packed(
     bc1_inv: jax.Array,
     bc2_inv: jax.Array,
     skip_nf: jax.Array | None = None,
+    cautious_mask: bool = False,
+    cautious_wd: bool = False,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
-    """Pack Cautious-AdamW tensors into ONE 128-group-aligned flat buffer (100% bit-exact!).
+    """Pack Clean/Cautious AdamW tensors into ONE 128-group-aligned flat buffer (100% bit-exact!).
 
     Pads each tensor to a multiple of 128 so every 128-element warp-local rescaling group
     matches per-tensor `_cautious_adamw_tensor` bit-for-bit while collapsing ~100 tiny HBM
@@ -317,7 +333,6 @@ def _cautious_adamw_packed(
     G = jnp.concatenate(g_parts, axis=0)
     M = jnp.concatenate(m_parts, axis=0)
     V = jnp.concatenate(v_parts, axis=0)
-    grp_valid = jnp.asarray(np.concatenate(grp_valid_parts, axis=0), dtype=jnp.float32)[:, None]
 
     M_new = beta1 * M + (1.0 - beta1) * G
     V_new = beta2 * V + (1.0 - beta2) * (G * G)
@@ -325,17 +340,22 @@ def _cautious_adamw_packed(
     V_hat = V_new * bc2_inv
     U_raw = M_hat / (jnp.sqrt(V_hat) + eps)
 
-    # On padded lanes G == 0 => M_hat * G == 0.0 => act_cond is False, matching per-tensor mask_grp!
-    act_cond = (M_hat * G) > 0.0
-    mask_grp = act_cond.astype(jnp.float32).reshape(-1, 128)
-    grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
-    phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
-    phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)
+    if cautious_mask:
+        grp_valid = jnp.asarray(np.concatenate(grp_valid_parts, axis=0), dtype=jnp.float32)[:, None]
+        # On padded lanes G == 0 => M_hat * G == 0.0 => act_cond is False, matching per-tensor mask_grp!
+        act_cond = (M_hat * G) > 0.0
+        mask_grp = act_cond.astype(jnp.float32).reshape(-1, 128)
+        grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
+        phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
+        phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)
+        U = jnp.where(act_cond, phi_flat * U_raw, 0.0)
+    else:
+        U = U_raw
 
-    U = jnp.where(act_cond, phi_flat * U_raw, 0.0)
     if wd > 0.0:
         wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_)
-        wd_term = jnp.where(wd_mask & ((U * W) > 0.0), lr * wd * W, 0.0)
+        wd_active = (wd_mask & ((U * W) > 0.0)) if cautious_wd else wd_mask
+        wd_term = jnp.where(wd_active, lr * wd * W, 0.0)
     else:
         wd_term = 0.0
     W_new = W - lr * U - wd_term
@@ -419,8 +439,10 @@ def optimizer_step(
     bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2**t_f))
 
     eff_mode = resolve_opt_mode(rl_cfg)
+    use_cautious_mask = bool(getattr(rl_cfg, "cautious_adam_mask", False))
+    use_cautious_wd = bool(getattr(rl_cfg, "cautious_wd", False))
     if eff_mode == "adamw":
-        # Full-network Cautious-AdamW across BOTH Region A and Region B (zero norm/bias WD, NaN-safe)
+        # Full-network Clean AdamW across BOTH Region A and Region B (zero norm/bias WD, NaN-safe)
         all_keys = list(params.keys())
         missing_adam = [
             k for k in all_keys if (k not in opt_state.adam_m) or (k not in opt_state.adam_v)
@@ -444,6 +466,8 @@ def optimizer_step(
             bc1_inv=bc1_inv,
             bc2_inv=bc2_inv,
             skip_nf=has_nf,
+            cautious_mask=use_cautious_mask,
+            cautious_wd=use_cautious_wd,
         )
         new_params.update(all_p)
         new_adam_m.update(all_m)
@@ -514,13 +538,12 @@ def optimizer_step(
                 ns_iters=rl_cfg.muon_ns_iters,
                 rms_scale=rl_cfg.muon_rms_scale,
                 bf16_ns=rl_cfg.muon_bf16_ns,
-                cautious_wd=True,
+                cautious_wd=use_cautious_wd,
                 skip_nf=has_nf,
                 ns_mode=ns_m,
                 pion_kp=kp,
                 pion_ks=ks,
                 enable_hyperball=rl_cfg.enable_hyperball,
-                hyperball_lr_scale=rl_cfg.hyperball_lr_scale,
                 is_simbav2_row_unit=is_sb,
             )
             offset = 0
@@ -544,7 +567,7 @@ def optimizer_step(
                     _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
                 )
 
-        # 4. Region B — Packed 128-group-aligned Cautious-AdamW (NaN-safe, zero norm/bias WD)
+        # 4. Region B — Packed 128-group-aligned Clean AdamW (NaN-safe, zero norm/bias WD)
         region_b_keys = [k for k in params if k not in slices_map]
         rb_p, rb_m, rb_v = _cautious_adamw_packed(
             params,
@@ -560,6 +583,8 @@ def optimizer_step(
             bc1_inv=bc1_inv,
             bc2_inv=bc2_inv,
             skip_nf=has_nf,
+            cautious_mask=use_cautious_mask,
+            cautious_wd=use_cautious_wd,
         )
         new_params.update(rb_p)
         new_adam_m.update(rb_m)
@@ -657,7 +682,8 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         power=rl_cfg.lr_power,
     )
 
-    # Commit-E independent critic warmup clock + VRPO v2 two-timescale critic LR (critic_lr_exp=0.5)
+    # Commit-E independent critic warmup clock + continuous VRPO v2 two-timescale critic LR
+    # (1:1 parity with CUDA v72_rl_trainer.cu:3987-3999 — eliminates +262%..+394% jump at rl_gen == lr_warmup_gens + 1!)
     w_crit = min(g_cw, max(1, rl_cfg.lr_warmup_gens)) if g_cw > 0 else rl_cfg.lr_warmup_gens
     actor_lr_ratio = (
         min(1.0, max(0.0, actor_lr / max(rl_cfg.actor_lr, 1.0e-12)))
@@ -666,10 +692,8 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     )
     if critic_only and rl_cfg.critic_warmup_lr > 0.0:
         critic_lr = rl_cfg.critic_warmup_lr
-    elif (not critic_only) and (rl_cfg.critic_lr_exp > 0.0) and (rl_gen > rl_cfg.lr_warmup_gens):
-        critic_lr = rl_cfg.critic_lr * (actor_lr_ratio ** float(rl_cfg.critic_lr_exp))
     else:
-        critic_lr = scheduled_lr(
+        critic_base_sched = scheduled_lr(
             rl_cfg.critic_lr,
             rl_cfg.lr_min_ratio,
             gen,
@@ -678,6 +702,16 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
             schedule_mode=sched_mode,
             power=rl_cfg.lr_power,
         )
+        if (
+            rl_cfg.critic_lr_exp > 0.0
+            and abs(float(rl_cfg.critic_lr_exp) - 1.0) > 1.0e-4
+            and gen > w_crit
+            and rl_cfg.critic_lr > 0.0
+        ):
+            critic_ratio = min(1.0, max(1.0e-6, critic_base_sched / rl_cfg.critic_lr))
+            critic_lr = rl_cfg.critic_lr * (critic_ratio ** float(rl_cfg.critic_lr_exp))
+        else:
+            critic_lr = critic_base_sched
 
     if rl_cfg.decay_clip and (not critic_only) and (rl_gen > rl_cfg.lr_warmup_gens):
         eff_clip_lo = max(0.015, float(rl_cfg.clip_lo) * actor_lr_ratio)

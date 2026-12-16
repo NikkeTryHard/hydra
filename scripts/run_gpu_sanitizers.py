@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -44,11 +45,17 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
 
-from _affected_tests import find_repo_root, resolve_affected_binaries
+from _affected_tests import (
+    detect_changed_files,
+    find_repo_root,
+    rebuild_rust_bc,
+    resolve_affected_binaries,
+    rust_bc_staleness,
+)
 from _mem_guard import (
     default_reserve_mib,
     ensure_mem_guarded_scope,
@@ -72,6 +79,62 @@ HEAVY_VRAM_TESTS = (
 
 # Binaries that invoke cudaMallocAsync / cudaFreeAsync and keep --track-stream-ordered-races all.
 ASYNC_ALLOC_BINS = frozenset({"mahcu_cuda_parity", "hydra3_gtest_v71_wire"})
+
+# Binaries that load external adapter weights (mortal_0308.safetensors / epsilon_v760.weights.bin).
+EXT_WEIGHTS_BINS = frozenset({"hydra3_gtest_ext_parity", "hydra3_gtest_v72_eval"})
+
+# Runner-control HYDRA3_* env vars that affect scheduling/caching rather than GPU kernel execution.
+_RUNNER_CONTROL_ENV_KEYS = frozenset(
+    {
+        "HYDRA3_AFFECTED",
+        "HYDRA3_AUTO_REBUILD_RUST",
+        "HYDRA3_SANITIZER_BIN",
+        "HYDRA3_SANITIZER_JOBS",
+        "HYDRA3_SANITIZER_NO_CACHE",
+        "HYDRA3_SANITIZER_SHARD_SECS",
+        "HYDRA3_SANITIZER_SHARD_TIMEOUT_S",
+        "HYDRA3_MEMCHECK_BUILD_DIR",
+        "HYDRA3_MEMCHECK_MIN_HEADROOM_MB",
+        "HYDRA3_RACECHECK_MAX_CONCURRENT",
+        "HYDRA3_RACECHECK_WORKERS",
+        "HYDRA3_RACECHECK_MIN_HEADROOM_MB",
+        "HYDRA3_RACECHECK_SYNC_LIMIT",
+        "HYDRA3_RACECHECK_LAUNCH_COUNT",
+        "HYDRA3_RACECHECK_MAHCU",
+        "HYDRA3_MEM_GUARD_ACTIVE",
+        "HYDRA3_IN_MEM_GUARD",
+        "HYDRA3_NO_MEM_GUARD",
+        "HYDRA3_MEM_HEADROOM_MIB",
+        "HYDRA3_MEM_RESERVE_GIB",
+        "HYDRA3_MEM_SWAP_MAX_GIB",
+        "HYDRA3_MEM_GUARD_MAX_MIB",
+        "HYDRA3_NO_MPS",
+    }
+)
+
+# High-precision markers for genuine compute-sanitizer findings (never swallow on flaky serial pass).
+_SAN_FINDING_RE = re.compile(
+    r"(?:"
+    r"ERROR SUMMARY:\s*[1-9]\d*\s+error"
+    r"|=========\s*Invalid\s+__"
+    r"|=========\s*Uninitialized\s+__"
+    r"|=========\s*Program hit\b"
+    r"|=========\s*ERROR:\s*Potential\s+(?:WAW|RAW|WAR)\s+hazard"
+    r"|=========\s*ERROR:"
+    r"|=========\s*Barrier error"
+    r"|=========\s*Divergent thread"
+    r"|=========\s*Out-of-bounds"
+    r"|=========\s*Misaligned"
+    r"|Potential\s+(?:WAW|RAW|WAR)\s+hazard\s+detected"
+    r")",
+    re.IGNORECASE,
+)
+
+# Never cache GTEST_SKIP output as a permanent PASS (e.g. when optional ext_weights were absent).
+_GTEST_SKIP_RE = re.compile(
+    r"(?:\[\s*SKIPPED\s*\]|SKIPPED\s+\d+\s+test|\b[1-9]\d*\s+SKIPPED\s+TEST)",
+    re.IGNORECASE,
+)
 
 # ELF64 sections excluded from semantic code+fatbin hash (metadata/provenance/debug only).
 _IGNORED_ELF_SECTIONS = frozenset(
@@ -106,16 +169,10 @@ V7RL_RC = (
     "BcUpgradeTest.ExactAnalyticAnchorKlLossAndGrad"
 )
 V71RL_RC = "-*SelfPlayAndM4PfspRolloutZeroEp0InitKl"
-# ContinuousRefillBitExactParityWithWaveMode runs 224 full hanchans (~70s native). Exclude from
-# slow runtime-patched memcheck/racecheck unless running on -fdevice-sanitize=memcheck or --strict-racecheck.
-V72EVAL_LONG_MC = (
-    "-*ContinuousRefillBitExactParityWithWaveMode:*ContinuousRefillV72Bf16ParityWithWaveMode"
-)
+# ContinuousRefill tests are included in default memcheck & racecheck; only the heaviest multi-hanchan
+# AIVAT / Rung-4 portfolio eval smoke cases wait for --strict-racecheck under racecheck.
 V72EVAL_LONG_RC = (
-    "-*ContinuousRefillBitExactParityWithWaveMode"
-    ":*ContinuousRefillV72Bf16ParityWithWaveMode"
-    ":*BakedInGpuAivatZeroBiasBidirectionalAndStableDan"
-    ":*Rung4PolicyPortfolioEvalZeroCrashSmoke"
+    "-*BakedInGpuAivatZeroBiasBidirectionalAndStableDan:*Rung4PolicyPortfolioEvalZeroCrashSmoke"
 )
 
 COMMON = [
@@ -200,9 +257,11 @@ def build_jobs(
     full: bool,
     *,
     memcheck_bdir: str | None = None,
-    include_long_eval_mc: bool = False,
+    include_long_eval_mc: bool = True,
     strict_racecheck: bool = False,
+    is_hopper: bool = False,
 ) -> list[BaseJob]:
+    _ = include_long_eval_mc
     nn = f"{bdir}/hydra3_cpp"
     mc_root = memcheck_bdir or bdir
     mc_nn = f"{mc_root}/hydra3_cpp"
@@ -221,8 +280,7 @@ def build_jobs(
         args = ("--gtest_brief=1", *((f"--gtest_filter={flt}",) if flt else ()))
         return BaseJob(tool, f"{name}{suf}", f"{exe_dir}/{name}", args, env, True, flt)
 
-    v72_eval_mc_flt = "" if include_long_eval_mc else V72EVAL_LONG_MC
-    v72_eval_rc_flt = "" if strict_racecheck else V72EVAL_LONG_RC
+    v72_eval_rc_flt = "" if (strict_racecheck or full) else V72EVAL_LONG_RC
 
     jobs: list[BaseJob] = [
         gt("memcheck", "hydra3_gtest_v71_rl"),
@@ -344,8 +402,16 @@ def build_jobs(
     )
     jobs += [
         gt("racecheck", "hydra3_gtest_v72_eval", v72_eval_rc_flt),
-        gt("memcheck", "hydra3_gtest_v72_eval", v72_eval_mc_flt),
+        gt("memcheck", "hydra3_gtest_v72_eval"),
+        gt("synccheck", "hydra3_gtest_v72_eval"),
+        gt("initcheck", "hydra3_gtest_v72_eval"),
+        gt("synccheck", "hydra3_gtest_ext_parity"),
     ]
+    # CUDA 12.9 Hopper cp.async.bulk TMA-store triggers a proven initcheck false positive in
+    # mortal_bn_mish_im2col_hopper_kernel (fixed in Compute Sanitizer 2026.1); keep initcheck on
+    # non-Hopper GPUs while synccheck/memcheck/racecheck run on all GPUs.
+    if not is_hopper:
+        jobs.append(gt("initcheck", "hydra3_gtest_ext_parity"))
     jobs.extend(
         gt("memcheck", n)
         for n in (
@@ -479,6 +545,7 @@ def expand_shards(
     cache_dir: str,
     env_sig: str,
     caps: SanCaps,
+    ext_weights_sig: str = "",
 ) -> tuple[list[ShardJob], int, int]:
     shards: list[ShardJob] = []
     cached_cases = 0
@@ -490,7 +557,7 @@ def expand_shards(
         if not use_cache:
             return ""
         track_sr = _tracks_stream_ordered_races(tool, exe, caps)
-        key = _unit_cache_key(tool, exe, unit_id, extra_env, env_sig, track_sr)
+        key = _unit_cache_key(tool, exe, unit_id, extra_env, env_sig, track_sr, ext_weights_sig)
         return os.path.join(cache_dir, f"{key[:32]}.json")
 
     for job in jobs:
@@ -528,10 +595,12 @@ def expand_shards(
             )
             continue
 
-        # Fast initcheck/synccheck binaries stay whole unless a prior run exceeded target_s.
+        # Fast initcheck/synccheck binaries stay whole unless they contain heavy eval/RL cases
+        # or a prior run exceeded target_s.
         if job.tool in ("initcheck", "synccheck"):
             whole_dt = float(whole_rec["dt"]) if whole_rec else None
-            if (whole_dt is None and len(cases) <= 32) or (
+            has_heavy = any(any(tok in tc for tok in HEAVY_VRAM_TESTS) for tc in cases)
+            if (not has_heavy and whole_dt is None and len(cases) <= 32) or (
                 whole_dt is not None and whole_dt <= target_s
             ):
                 unit_lbl = f"{job.tool}:{job.label}"
@@ -883,6 +952,50 @@ def _file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _ambient_hydra_env() -> tuple[tuple[str, str], ...]:
+    """Capture runtime-affecting ambient HYDRA3_* env overrides (plus effective run_shard defaults)."""
+    items: dict[str, str] = {
+        "HYDRA3_DISABLE_LT_AUTOTUNE": os.environ.get("HYDRA3_DISABLE_LT_AUTOTUNE", "1"),
+        "HYDRA3_CUBLAS_FAST_PROBE": os.environ.get("HYDRA3_CUBLAS_FAST_PROBE", "1"),
+    }
+    for k, v in os.environ.items():
+        if k.startswith("HYDRA3_") and k not in _RUNNER_CONTROL_ENV_KEYS:
+            items[k] = v
+    return tuple(sorted(items.items()))
+
+
+def _ext_weights_sig(repo_dir: str) -> str:
+    """Hash external adapter weight file metadata (follows symlinks) for ext_parity/v72_eval caches."""
+    env_dir = os.environ.get("HYDRA3_EXT_WEIGHTS_DIR", "").strip()
+    wdir = (
+        os.path.abspath(env_dir)
+        if env_dir
+        else os.path.join(repo_dir, "v7", "v7.2", "eval", "ext_weights")
+    )
+    entries: list[tuple[str, int, int]] = []
+    if os.path.isdir(wdir):
+        for fn in sorted(os.listdir(wdir)):
+            fp = os.path.join(wdir, fn)
+            try:
+                if os.path.isfile(fp):
+                    st = os.stat(fp)
+                    entries.append((fn, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+    raw = json.dumps([wdir, entries], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _has_sanitizer_error(out: str) -> bool:
+    """Return True if output contains a concrete compute-sanitizer error or hazard report."""
+    return bool(out and _SAN_FINDING_RE.search(out))
+
+
+def _has_gtest_skip(out: str) -> bool:
+    """Return True if GTest skipped any test case (must never be permanently cached as PASS)."""
+    return bool(out and _GTEST_SKIP_RE.search(out))
+
+
 @cache
 def _san_env_sig(
     san: str,
@@ -890,6 +1003,7 @@ def _san_env_sig(
     rc_launch_count: int,
     rc_sync_limit: int,
     caps: SanCaps,
+    ambient_env: tuple[tuple[str, str], ...] = (),
 ) -> str:
     san_ver = subprocess.run([san, "--version"], capture_output=True, text=True, check=False).stdout
     drv = subprocess.run(
@@ -915,6 +1029,7 @@ def _san_env_sig(
             rc_sync_limit,
             caps.is_hopper,
             assets_sig,
+            list(ambient_env),
         ],
         separators=(",", ":"),
     )
@@ -928,9 +1043,10 @@ def _unit_cache_key(
     extra_env: tuple[tuple[str, str], ...],
     env_sig: str,
     track_stream_races: bool = False,
+    ext_weights_sig: str = "",
 ) -> str:
     payload: list[object] = [
-        5,
+        6,
         tool,
         _file_sha256(exe),
         unit_id,
@@ -939,6 +1055,8 @@ def _unit_cache_key(
     ]
     if track_stream_races:
         payload.append("stream_races=all")
+    if ext_weights_sig and os.path.basename(exe) in EXT_WEIGHTS_BINS:
+        payload.append(f"ext_weights={ext_weights_sig}")
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1001,14 +1119,18 @@ def _run_phase(
     timings: dict[str, dict],
     timings_path: str,
     failed: list[str],
+    flaky_serial_ok: list[str],
     completed_timings: list[tuple[float, str]],
+    *,
+    use_mps: bool = True,
 ) -> None:
     if not pending:
         return
     pending.sort(key=lambda sh: (-sh.est_dt, sh.label))
     t0 = time.monotonic()
     print(
-        f"[compute-sanitizer] phase {phase_name}: {len(pending)} shards (workers={max_workers})",
+        f"[compute-sanitizer] phase {phase_name}: {len(pending)} shards "
+        f"(workers={max_workers}, mps={int(use_mps)})",
         flush=True,
     )
     cond = threading.Condition()
@@ -1018,7 +1140,7 @@ def _run_phase(
     inflight = 0
     heavy_vram_inflight = 0
     dirty = 0
-    retry_queue: list[ShardJob] = []
+    retry_queue: list[tuple[ShardJob, int, float, str, bool]] = []
 
     def kill_all_active() -> None:
         with proc_lock:
@@ -1026,9 +1148,9 @@ def _run_phase(
         for p in procs:
             _kill_proc_group(p)
 
-    def record_pass(sh: ShardJob, name: str, dt: float) -> None:
+    def record_pass(sh: ShardJob, name: str, dt: float, *, write_cache: bool = True) -> None:
         nonlocal dirty
-        if use_cache and sh.cache_paths:
+        if write_cache and use_cache and sh.cache_paths:
             meta = {"job": name, "dt": round(dt, 2)}
             for cpath in sh.cache_paths:
                 with suppress(OSError):
@@ -1046,9 +1168,10 @@ def _run_phase(
         nonlocal inflight, heavy_vram_inflight
         name = f"{shard.tool}:{shard.label}"
         is_heavy = _is_heavy_vram_shard(shard)
+        eff_timeout = max(shard_timeout_s, 660.0) if is_heavy else shard_timeout_s
         recorded = False
         try:
-            sh, rc, dt, _out = run_shard(
+            sh, rc, dt, out = run_shard(
                 slot_id,
                 shard,
                 san,
@@ -1056,22 +1179,42 @@ def _run_phase(
                 rc_w,
                 rc_launch_count,
                 rc_sync_limit,
-                shard_timeout_s,
+                eff_timeout,
                 show_backtrace=False,
-                disable_mps=False,
+                disable_mps=not use_mps,
                 active_procs=active_procs,
                 proc_lock=proc_lock,
             )
             name = f"{sh.tool}:{sh.label}"
             with cond:
                 if rc == 0:
-                    record_pass(sh, name, dt)
-                else:
-                    # Queue for serial non-MPS retry with full --show-backtrace=yes so MPS sibling
-                    # faults never cause false failures and real errors always show full traces.
-                    retry_queue.append(sh)
+                    if _has_gtest_skip(out):
+                        record_pass(sh, f"{name} [skipped; uncached]", dt, write_cache=False)
+                    else:
+                        record_pass(sh, name, dt, write_cache=True)
+                elif rc == 124:
+                    # Never retry timeouts as flaky passes; fail fast with captured output.
+                    failed.append(name)
                     print(
-                        f"[RETRY {dt:.1f}s] {name} (exit={rc}, queuing serial full-backtrace retry)",
+                        f"=== BEGIN TIMEOUT LOG: {name} ===\n{out.rstrip()}\n"
+                        f"=== END TIMEOUT LOG: {name} ===",
+                        file=sys.stderr,
+                    )
+                    print(
+                        f"[FAIL {dt:.1f}s] {name} (exit=124 timeout; not retried)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    had_san_err = _has_sanitizer_error(out)
+                    retry_queue.append((sh, rc, dt, out, had_san_err))
+                    tag = (
+                        "sanitizer finding detected — diagnostic-only serial backtrace capture"
+                        if had_san_err
+                        else "queuing serial full-backtrace retry (will NOT be cached)"
+                    )
+                    print(
+                        f"[RETRY {dt:.1f}s] {name} (exit={rc}, {tag})",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -1098,7 +1241,8 @@ def _run_phase(
                     print(f"[FAIL exc] {name}", file=sys.stderr, flush=True)
 
     try:
-        with mps_session(), ThreadPoolExecutor(max_workers=max_workers) as pool:
+        phase_ctx = mps_session() if use_mps else nullcontext()
+        with phase_ctx, ThreadPoolExecutor(max_workers=max_workers) as pool:
             try:
                 with cond:
                     while pending or inflight > 0:
@@ -1137,7 +1281,10 @@ def _run_phase(
                 raise
 
         # Serial non-MPS verification & full backtrace capture for any failed shard.
-        for sh in retry_queue:
+        # Parallel stdout/stderr is ALWAYS preserved; serial retries NEVER write persistent cache
+        # markers, and any parallel run with an actual sanitizer finding fails the gate even if the
+        # serial retry exits 0 (preventing flaky hazards from being hidden or cached).
+        for sh, rc1, dt1, out1, had_san_err in retry_queue:
             sh2, rc2, dt2, out2 = run_shard(
                 0,
                 sh,
@@ -1153,15 +1300,57 @@ def _run_phase(
                 proc_lock=proc_lock,
             )
             name2 = f"{sh2.tool}:{sh2.label}"
-            if rc2 == 0:
-                record_pass(sh2, f"{name2} [serial-ok]", dt2)
-            else:
-                failed.append(name2)
+            if rc2 == 0 and not had_san_err:
+                flaky_serial_ok.append(name2)
+                if out1.strip():
+                    print(
+                        f"=== BEGIN PARALLEL FAILURE LOG (serial retry passed; NOT cached): "
+                        f"{name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
+                        f"{out1.rstrip()}\n"
+                        f"=== END PARALLEL FAILURE LOG: {name2} ===",
+                        file=sys.stderr,
+                    )
+                skip_tag = "; skipped" if _has_gtest_skip(out2) else ""
+                record_pass(
+                    sh2,
+                    f"{name2} [flaky-serial-ok{skip_tag}; uncached]",
+                    dt2,
+                    write_cache=False,
+                )
+            elif rc2 == 0 and had_san_err:
+                failed.append(f"{name2}[flaky-san-error]")
                 print(
-                    f"=== BEGIN LOG: {name2} ===\n{out2.rstrip()}\n=== END LOG: {name2} ===",
+                    f"=== BEGIN PARALLEL SANITIZER LOG (non-deterministic; serial retry exited 0): "
+                    f"{name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
+                    f"{out1.rstrip()}\n"
+                    f"=== END PARALLEL SANITIZER LOG: {name2} ===",
                     file=sys.stderr,
                 )
-                print(f"[FAIL {dt2:.1f}s] {name2} (exit={rc2})", file=sys.stderr, flush=True)
+                print(
+                    f"[FAIL-FLAKY {dt2:.1f}s] {name2} "
+                    f"(parallel exit={rc1} reported sanitizer error; serial retry exited 0 — "
+                    "NOT cached, failing gate)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                failed.append(name2)
+                if out1.strip() and out1.strip() != out2.strip():
+                    print(
+                        f"=== BEGIN PARALLEL LOG: {name2} (exit={rc1}, {dt1:.1f}s) ===\n"
+                        f"{out1.rstrip()}\n=== END PARALLEL LOG: {name2} ===",
+                        file=sys.stderr,
+                    )
+                print(
+                    f"=== BEGIN SERIAL LOG: {name2} (exit={rc2}, {dt2:.1f}s) ===\n"
+                    f"{out2.rstrip()}\n=== END SERIAL LOG: {name2} ===",
+                    file=sys.stderr,
+                )
+                print(
+                    f"[FAIL {dt2:.1f}s] {name2} (exit={rc2}, parallel_exit={rc1})",
+                    file=sys.stderr,
+                    flush=True,
+                )
     finally:
         kill_all_active()
         with suppress(OSError):
@@ -1188,6 +1377,23 @@ def _build_ninja_bins(bdir: str, rel_bins: list[str], jobs: int) -> int:
     return subprocess.run(cmd, check=False).returncode
 
 
+def _ninja_has_pending_work(bdir: str, rel_bins: list[str]) -> bool:
+    """Return True if Ninja reports any pending build edge for rel_bins (or build.ninja missing)."""
+    if not rel_bins:
+        return False
+    if not os.path.isfile(os.path.join(bdir, "build.ninja")):
+        return True
+    p = subprocess.run(
+        ["ninja", "-C", bdir, "-n", *sorted(set(rel_bins))],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        return True
+    return "no work to do" not in (p.stdout or "").lower()
+
+
 def _auto_detect_fresh_mc_dir(bdir: str, std_jobs: list[BaseJob]) -> str | None:
     """Use sibling `hydra3-san-memcheck` automatically iff every memcheck binary exists and is fresh."""
     cand = os.path.join(os.path.dirname(os.path.abspath(bdir)), "hydra3-san-memcheck")
@@ -1199,10 +1405,10 @@ def _auto_detect_fresh_mc_dir(bdir: str, std_jobs: list[BaseJob]) -> str | None:
     for rel in mc_rels:
         std_p = os.path.join(bdir, rel)
         mc_p = os.path.join(cand, rel)
-        if not (os.path.isfile(mc_p) and os.access(mc_p, os.X_OK)):
+        if not (os.path.isfile(std_p) and os.path.isfile(mc_p) and os.access(mc_p, os.X_OK)):
             return None
         try:
-            if os.path.isfile(std_p) and os.stat(mc_p).st_mtime < os.stat(std_p).st_mtime:
+            if os.stat(mc_p).st_mtime < os.stat(std_p).st_mtime:
                 return None
         except OSError:
             return None
@@ -1237,7 +1443,10 @@ def main() -> int:
     ap.add_argument(
         "--strict-racecheck",
         action="store_true",
-        help="Disable racecheck --launch-count bound (unbounded loop checking)",
+        help=(
+            "Force unbounded racecheck (ignores HYDRA3_RACECHECK_LAUNCH_COUNT) and include "
+            "heavy AIVAT/Rung-4 eval racecheck tests"
+        ),
     )
     ap.add_argument("--filter", default="", help="Substring filter on '<tool>:<label>'")
     ap.add_argument(
@@ -1286,13 +1495,17 @@ def main() -> int:
         if env_aff and env_aff.lower() not in ("0", "false", "no", "off"):
             affected_ref = env_aff
 
-    std_jobs_all = build_jobs(bdir, a.assets_dir, a.full)
+    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
+    std_jobs_all = build_jobs(bdir, a.assets_dir, a.full, is_hopper=caps.is_hopper)
     all_rel_bins = sorted({_rel_bin(j.exe, bdir) for j in std_jobs_all})
     affected_bins: frozenset[str] | None = None
     if affected_ref is not None:
-        repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
         plan = resolve_affected_binaries(
-            repo, bdir, all_rel_bins, None if affected_ref == "auto" else affected_ref
+            repo,
+            bdir,
+            all_rel_bins,
+            None if affected_ref == "auto" else affected_ref,
+            auto_rebuild_rust=a.build,
         )
         print(
             f"[compute-sanitizer] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
@@ -1306,7 +1519,11 @@ def main() -> int:
                 return rc
             if not plan.run_all and to_build:
                 plan2 = resolve_affected_binaries(
-                    repo, bdir, all_rel_bins, None if affected_ref == "auto" else affected_ref
+                    repo,
+                    bdir,
+                    all_rel_bins,
+                    None if affected_ref == "auto" else affected_ref,
+                    auto_rebuild_rust=False,
                 )
                 if plan2.run_all:
                     rc = _build_ninja_bins(bdir, all_rel_bins, cpus)
@@ -1329,6 +1546,13 @@ def main() -> int:
                 return 0
             affected_bins = plan.affected_bins
     elif a.build:
+        changed, _lbl, err = detect_changed_files(repo)
+        if not err:
+            rust_stale, _reason = rust_bc_staleness(repo, changed)
+            if rust_stale:
+                rc_rust = rebuild_rust_bc(repo)
+                if rc_rust != 0:
+                    return rc_rust
         rc = _build_ninja_bins(bdir, all_rel_bins, cpus)
         if rc != 0:
             return rc
@@ -1360,7 +1584,7 @@ def main() -> int:
                 and os.stat(os.path.join(mc_bdir, rel)).st_mtime
                 < os.stat(os.path.join(bdir, rel)).st_mtime
             ]
-            if stale:
+            if stale and _ninja_has_pending_work(mc_bdir, stale):
                 print(
                     f"ERROR: --memcheck-build-dir ({mc_bdir}) is older than {bdir} for "
                     f"{len(stale)} binaries (e.g. {stale[0]}); rebuild it or pass --build",
@@ -1407,17 +1631,20 @@ def main() -> int:
             "5000" if (caps.has_force_sync_limit and rc_sync_limit > 0) else "13000",
         )
     )
-    rc_launch_count = (
-        0 if a.strict_racecheck else int(os.environ.get("HYDRA3_RACECHECK_LAUNCH_COUNT", "2000"))
-    )
+    # Default to unbounded racecheck (0) now that --force-synchronization-limit 8 caps host trace
+    # RAM to <3 GiB; --strict-racecheck or --full (sanitizer-full) always enforces unlimited launches
+    # and full v72_eval racecheck coverage.
+    strict_rc = a.strict_racecheck or a.full
+    rc_launch_count = 0 if strict_rc else int(os.environ.get("HYDRA3_RACECHECK_LAUNCH_COUNT", "0"))
 
     base_jobs = build_jobs(
         bdir,
         a.assets_dir,
         a.full,
         memcheck_bdir=mc_bdir,
-        include_long_eval_mc=bool(mc_bdir),
-        strict_racecheck=a.strict_racecheck,
+        include_long_eval_mc=True,
+        strict_racecheck=strict_rc,
+        is_hopper=caps.is_hopper,
     )
     if affected_bins is not None:
         base_jobs = [
@@ -1442,8 +1669,12 @@ def main() -> int:
         a.no_cache
         or os.environ.get("HYDRA3_SANITIZER_NO_CACHE", "").lower() in ("1", "true", "yes")
     )
+    ambient_env = _ambient_hydra_env() if use_cache else ()
+    ext_weights_sig = _ext_weights_sig(repo) if use_cache else ""
     env_sig = (
-        _san_env_sig(san, a.assets_dir, rc_launch_count, rc_sync_limit, caps) if use_cache else ""
+        _san_env_sig(san, a.assets_dir, rc_launch_count, rc_sync_limit, caps, ambient_env)
+        if use_cache
+        else ""
     )
     pending_shards, cached_cases, total_cases = expand_shards(
         base_jobs,
@@ -1457,6 +1688,7 @@ def main() -> int:
         cache_dir=cache_dir,
         env_sig=env_sig,
         caps=caps,
+        ext_weights_sig=ext_weights_sig,
     )
     light_pending = [s for s in pending_shards if s.tool != "racecheck"]
     rc_pending = [s for s in pending_shards if s.tool == "racecheck"]
@@ -1474,6 +1706,7 @@ def main() -> int:
     )
 
     failed: list[str] = []
+    flaky_serial_ok: list[str] = []
     completed_timings: list[tuple[float, str]] = []
     # Phase 1: Isolated memcheck/initcheck/synccheck MPS session (with live RAM guard).
     _run_phase(
@@ -1492,8 +1725,10 @@ def main() -> int:
         timings,
         timings_path,
         failed,
+        flaky_serial_ok,
         completed_timings,
     )
+    # Phase 2: Racecheck runs non-MPS (CUDA 13.5 racecheck deadlocks under shared MPS on sm_120).
     _run_phase(
         "racecheck",
         rc_pending,
@@ -1510,7 +1745,9 @@ def main() -> int:
         timings,
         timings_path,
         failed,
+        flaky_serial_ok,
         completed_timings,
+        use_mps=False,
     )
 
     dt = time.monotonic() - t0
@@ -1518,6 +1755,13 @@ def main() -> int:
         top5 = sorted(completed_timings, reverse=True)[:5]
         top_str = ", ".join(f"{nm} ({t:.1f}s)" for t, nm in top5)
         print(f"[compute-sanitizer] slowest shards: {top_str}", flush=True)
+    if flaky_serial_ok:
+        print(
+            f"[compute-sanitizer] WARNING: {len(flaky_serial_ok)} shard(s) failed in parallel "
+            f"and passed serially (NOT cached): {' '.join(flaky_serial_ok)}",
+            file=sys.stderr,
+            flush=True,
+        )
     if failed:
         print(
             f"FAIL: {len(failed)}/{len(pending_shards)} GPU compute-sanitizer shards failed "

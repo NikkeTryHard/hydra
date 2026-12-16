@@ -29,6 +29,38 @@ using rung1_detail::kMaxCandPerDec;
 using rung1_detail::kTokFloats;
 using rung1_detail::RootEvalOut;
 
+namespace {
+
+[[nodiscard]] V71OorasuOptions apply_rules_to_oorasu_opt(
+    V71OorasuOptions o,
+    const V71Rung1SearchConfig& cfg
+) noexcept {
+    o.rules = cfg.rules;
+    o.round_limit = cfg.round_limit;
+    return o;
+}
+
+[[nodiscard]] V71OorasuDecisionMeta enrich_oorasu_meta(
+    V71OorasuDecisionMeta dst,
+    const mahcu::State& root,
+    int hero
+) noexcept {
+    std::uint8_t rii_mask = 0U;
+    const int hero_s = hero & 3;
+    for (int p = 0; p < 4; ++p) {
+        if (p != hero_s && root.players.riichi[p] != 0) {
+            rii_mask |= static_cast<std::uint8_t>(1U << static_cast<unsigned int>(p));
+        }
+    }
+    dst.opp_riichi_mask = rii_mask;
+    if (root.round.round_limit > 0) {
+        dst.round_limit = static_cast<std::int8_t>(root.round.round_limit);
+    }
+    return dst;
+}
+
+}  // namespace
+
 V71Rung1SearchRunner::Impl::Impl(
     const mahcu::Tables& tables,
     const V71PolicyParams& actor_in,
@@ -61,7 +93,7 @@ V71Rung1SearchRunner::Impl::Impl(
           priv_in != nullptr,
           cfg.prefer_bf16_vbank
       ),
-      oorasu(make_oorasu_opt(cfg), 16),
+      oorasu(apply_rules_to_oorasu_opt(make_oorasu_opt(cfg), cfg), 16),
       root_batch(tables, make_eng_cfg(), 1, 0x524F4F54ULL),
       worlds_batch(tables, make_eng_cfg(), max_k, 0x574F524CULL),
       tiled_batch(tables, make_eng_cfg(), max_b, 0x54494C45ULL),
@@ -311,7 +343,7 @@ V71OorasuDecisionMeta V71Rung1SearchRunner::Impl::extract_root_oorasu_only(
     mahcu::MahcuOorasuMeta h_ometa{};
     cp_async(&h_ometa, d_oorasu_meta, sizeof(h_ometa), cudaMemcpyDeviceToHost, stream);
     cuda_check(cudaStreamSynchronize(stream), "r1 oorasu only sync");
-    return convert_oorasu_meta(h_ometa);
+    return enrich_oorasu_meta(convert_oorasu_meta(h_ometa), root, hero);
 }
 
 RootEvalOut V71Rung1SearchRunner::Impl::hydrate_precomputed_root(
@@ -468,7 +500,7 @@ RootEvalOut V71Rung1SearchRunner::Impl::eval_root_with_beliefs(
         cp_async(&h_ometa, d_oorasu_meta, sizeof(h_ometa), cudaMemcpyDeviceToHost, stream);
     }
     cuda_check(cudaStreamSynchronize(stream), "r1 root d2h sync");
-    out.ometa = convert_oorasu_meta(h_ometa);
+    out.ometa = enrich_oorasu_meta(convert_oorasu_meta(h_ometa), root, hero);
     populate_root_summary(out);
     return out;
 }
@@ -555,6 +587,7 @@ void V71Rung1SearchRunner::Impl::sample_crn_grouped_worlds(
     sampled.wall_aka_3.resize(ek * 3U);
     sampled.world_seeds.resize(ek);
     sampled.tenpai_worlds = base.tenpai_worlds;
+    sampled.adapted_survivors = -1;
     for (int k = 0; k < eff_k; ++k) {
         const auto ku = static_cast<std::size_t>(k);
         const auto bu = static_cast<std::size_t>(k % base_k);

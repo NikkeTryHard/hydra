@@ -42,7 +42,7 @@ struct V72DistillConfig {
     float rank4_weight = 0.25F;
     float hlgauss_weight = 0.15F;
     bool teacher_fp32 = false;  // false => fast Bf16Sr teacher inference
-    bool bf16_ns = true;
+    bool bf16_ns = false;  // FP32 NS default (arXiv:2612.08388v1); true => BF16 TensorCore NS
     int log_every = 10;
     int save_every = 200;
     int gpus = 1;  // > 1 => multi-GPU NCCL DDP via V71DdpCollective

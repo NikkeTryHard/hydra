@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,23 @@ constexpr int kMaxCandPerDec = 128;
         {0.02F, 0.08F, 0.22F, 0.68F},
     }};
     return kBase[static_cast<std::size_t>(std::clamp(rk, 0, 3))];
+}
+
+[[nodiscard]] kernels::V71AllLastPmcpaConfig make_pmcpa_config(
+    const V71OorasuOptions& opt,
+    float tau,
+    int round_limit_override = -1
+) noexcept {
+    kernels::V71AllLastPmcpaConfig cfg{};
+    cfg.ppo_lambda = opt.ppo_lambda;
+    cfg.tau_al = tau;
+    cfg.target_score = opt.target_score;
+    cfg.round_limit = (round_limit_override >= 0) ? round_limit_override : opt.round_limit;
+    cfg.sudden_death_rounds = opt.sudden_death_rounds;
+    cfg.enable_tobi = opt.rules.enable_tobi;
+    cfg.enable_west_round = opt.rules.enable_west_round;
+    cfg.enable_agariyame = opt.rules.enable_agariyame;
+    return cfg;
 }
 
 template <typename T>
@@ -281,6 +299,7 @@ struct OorasuHostBatch {
 
 struct OorasuPackContext {
     const kernels::V71AllLastPmcpaConfig* cfg = nullptr;
+    const V71OorasuOptions* opt = nullptr;
     const V71OorasuPmcpaRunner* runner = nullptr;
     std::span<const std::uint8_t> cand_codes;
     bool is_action_kind = false;
@@ -305,8 +324,9 @@ void pack_oorasu_decision(
     std::int32_t eff_win_pts = is_tsumo_win ? m.tsumo_basic_pts : m.ron_pts;
     const std::int32_t ura1_pts = is_tsumo_win ? m.tsumo_basic_ura1 : m.ron_pts_ura1;
     // Riichi ura-dora & permanent-furiten guard: only allow Riichi Minogashi when even +1 ura-dora
-    // still ends the game in 4th place.
-    if (m.riichi_accepted != 0U && m.win_yakuman == 0U && ura1_pts > eff_win_pts) {
+    // still ends the game in 4th place (only applies when ura-dora is enabled by the ruleset).
+    if (ctx.opt->rules.enable_ura_dora && m.riichi_accepted != 0U && m.win_yakuman == 0U &&
+        ura1_pts > eff_win_pts) {
         const auto s_u1 = oorasu_apply_win_scores(m, is_tsumo_win, ura1_pts);
         const bool ends_u1 = oorasu_game_ends(*ctx.cfg, s_u1, m.init_wind4, rnd, dlr, seat == dlr);
         const int rk_u1 = oorasu_rank_of_seat(s_u1, m.init_wind4, seat);
@@ -336,14 +356,33 @@ void pack_oorasu_decision(
     }
     const std::array<float, 4> win_cont_p4 = ctx.runner->lookup_p4(st_post_win, seat);
 
+    // On Haitei/Houtei (live_wall == 0), include all known opponent Riichi seats in pass_ryu_mask
+    // as a conservative minimum-tenpai floor so passing never credits Hero with +3000 against a
+    // Riichi opponent or falsely treats a Riichi dealer as noten (preventing false game-end).
     const bool is_haitei_houtei = (m.live_wall == 0U);
+    const auto opp_rii = static_cast<std::uint8_t>(
+        (static_cast<unsigned int>(m.opp_riichi_mask) & 0x0FU) &
+        ~(1U << static_cast<unsigned int>(seat))
+    );
     const std::uint8_t pass_ryu_mask = is_haitei_houtei
-        ? static_cast<std::uint8_t>(1U << static_cast<unsigned int>(seat))
+        ? static_cast<std::uint8_t>((1U << static_cast<unsigned int>(seat)) | opp_rii)
         : kAllLastNoSeat;
     V71KyokuState st_pass_cont = st_cur;
     if (is_haitei_houtei) {
+        const int n_ten = std::popcount(static_cast<unsigned int>(pass_ryu_mask & 0x0FU));
+        if (n_ten >= 1 && n_ten <= 3) {
+            const std::int32_t gain = 3000 / n_ten;
+            const std::int32_t loss = 3000 / (4 - n_ten);
+            for (std::size_t p = 0U; p < 4U; ++p) {
+                const bool is_ten = ((static_cast<unsigned int>(pass_ryu_mask) >> p) & 1U) != 0U;
+                st_pass_cont.scores[p] += is_ten ? gain : -loss;
+            }
+        }
         st_pass_cont.honba = static_cast<std::uint8_t>(std::min<int>(255, int{m.honba} + 1));
-        if (seat != dlr) {
+        const bool dlr_ten =
+            ((static_cast<unsigned int>(pass_ryu_mask) >> static_cast<unsigned int>(dlr)) & 1U) !=
+            0U;
+        if (!dlr_ten) {
             st_pass_cont.grand_kyoku =
                 static_cast<std::uint8_t>(std::min<int>(15, static_cast<int>(m.round_num) + 1));
         }
@@ -430,91 +469,115 @@ std::size_t V71OorasuPmcpaRunner::apply_host_logits(
         return 0U;
     }
 
-    kernels::V71AllLastPmcpaConfig cfg{};
-    cfg.ppo_lambda = opt_.ppo_lambda;
-    cfg.tau_al = opt_.tau_al;
-
-    OorasuHostBatch b{};
-    b.kept.reserve(active.size());
-    const OorasuPackContext ctx{&cfg, this, cand_codes, is_action_kind, cand_stride, h_logits};
+    auto eff_round_limit = [&](const V71OorasuDecisionMeta& m) noexcept -> int {
+        return (m.round_limit >= 0) ? static_cast<int>(m.round_limit) : opt_.round_limit;
+    };
+    std::vector<int> round_limits;
+    round_limits.reserve(2U);
     for (const std::size_t i : active) {
-        pack_oorasu_decision(i, metas[i], offsets[i], legal_count[i], ctx, b);
-    }
-    if (b.kept.empty()) {
-        return 0U;
+        const int rl = eff_round_limit(metas[i]);
+        if (std::ranges::find(round_limits, rl) == round_limits.end()) {
+            round_limits.push_back(rl);
+        }
     }
 
-    const int nb = static_cast<int>(b.kept.size());
-    const int nc = static_cast<int>(b.prior.size());
-    ensure_capacity(nb, nc);
-    h2d_async(d_scores4_, b.scores4, stream);
-    h2d_async(d_seat_, b.seat, stream);
-    h2d_async(d_offsets_, b.offsets, stream);
-    h2d_async(d_lc_, b.lc, stream);
-    h2d_async(d_init_wind4_, b.init_wind4, stream);
-    h2d_async(d_dealer_, b.dealer, stream);
-    h2d_async(d_round_num_, b.round_num, stream);
-    h2d_async(d_kyotaku_, b.kyotaku, stream);
-    h2d_async(d_honba_, b.honba, stream);
-    h2d_async(d_prior_, b.prior, stream);
-    h2d_async(d_win_prob_, b.win_prob, stream);
-    h2d_async(d_win_delta_, b.win_delta, stream);
-    h2d_async(d_di_prob_, b.di_prob, stream);
-    h2d_async(d_di_delta_, b.di_delta, stream);
-    h2d_async(d_ryu_p4_, b.ryu_p4, stream);
-    h2d_async(d_cont_p4_, b.cont_p4, stream);
-    h2d_async(d_win_kind_, b.win_kind, stream);
-    h2d_async(d_win_tgt_, b.win_tgt, stream);
-    h2d_async(d_di_winner_, b.di_winner, stream);
-    h2d_async(d_ryu_mask_, b.ryu_mask, stream);
+    std::size_t total_reranked = 0U;
+    for (const int rl : round_limits) {
+        kernels::V71AllLastPmcpaConfig cfg = make_pmcpa_config(opt_, opt_.tau_al, rl);
 
-    cfg.batch = nb;
-    cfg.cand_cap = nc;
-    kernels::V71AllLastPmcpaViews views{};
-    views.scores4 = d_scores4_;
-    views.seat = d_seat_;
-    views.offsets = d_offsets_;
-    views.legal_count = d_lc_;
-    views.prior_logits = d_prior_;
-    views.win_prob = d_win_prob_;
-    views.win_delta_pts = d_win_delta_;
-    views.deal_in_prob = d_di_prob_;
-    views.deal_in_delta_pts = d_di_delta_;
-    views.ryukyoku_p4 = d_ryu_p4_;
-    views.init_wind4 = d_init_wind4_;
-    views.dealer = d_dealer_;
-    views.round_num = d_round_num_;
-    views.kyotaku = d_kyotaku_;
-    views.honba = d_honba_;
-    views.win_kind = d_win_kind_;
-    views.win_target_seat = d_win_tgt_;
-    views.deal_in_winner_seat = d_di_winner_;
-    views.ryukyoku_tenpai_mask = d_ryu_mask_;
-    views.cont_p4 = d_cont_p4_;
-    views.pmcpa_logits_out = d_logits_out_;
-    views.chosen_idx_out = d_chosen_;
-    kernels::launch_v71_all_last_pmcpa(cfg, views, stream);
+        OorasuHostBatch b{};
+        b.kept.reserve(active.size());
+        const OorasuPackContext ctx{
+            &cfg,
+            &opt_,
+            this,
+            cand_codes,
+            is_action_kind,
+            cand_stride,
+            h_logits,
+        };
+        for (const std::size_t i : active) {
+            if (eff_round_limit(metas[i]) == rl) {
+                pack_oorasu_decision(i, metas[i], offsets[i], legal_count[i], ctx, b);
+            }
+        }
+        if (b.kept.empty()) {
+            continue;
+        }
 
-    std::vector<float> h_out(static_cast<std::size_t>(nc));
-    cuda_check(
-        cudaMemcpyAsync(
-            h_out.data(),
-            d_logits_out_,
-            h_out.size() * sizeof(float),
-            cudaMemcpyDeviceToHost,
-            stream
-        ),
-        "v71 oorasu D2H"
-    );
-    cuda_check(cudaStreamSynchronize(stream), "v71 oorasu sync");
-    for (std::size_t j = 0U; j < b.kept.size(); ++j) {
-        const std::size_t orig_i = b.kept[j];
-        const auto dst_off = static_cast<std::size_t>(offsets[orig_i]);
-        const auto src_off = static_cast<std::size_t>(b.offsets[j]);
-        const auto lc = static_cast<std::size_t>(b.lc[j]);
-        std::copy_n(h_out.data() + src_off, lc, h_logits + dst_off);
+        const int nb = static_cast<int>(b.kept.size());
+        const int nc = static_cast<int>(b.prior.size());
+        ensure_capacity(nb, nc);
+        h2d_async(d_scores4_, b.scores4, stream);
+        h2d_async(d_seat_, b.seat, stream);
+        h2d_async(d_offsets_, b.offsets, stream);
+        h2d_async(d_lc_, b.lc, stream);
+        h2d_async(d_init_wind4_, b.init_wind4, stream);
+        h2d_async(d_dealer_, b.dealer, stream);
+        h2d_async(d_round_num_, b.round_num, stream);
+        h2d_async(d_kyotaku_, b.kyotaku, stream);
+        h2d_async(d_honba_, b.honba, stream);
+        h2d_async(d_prior_, b.prior, stream);
+        h2d_async(d_win_prob_, b.win_prob, stream);
+        h2d_async(d_win_delta_, b.win_delta, stream);
+        h2d_async(d_di_prob_, b.di_prob, stream);
+        h2d_async(d_di_delta_, b.di_delta, stream);
+        h2d_async(d_ryu_p4_, b.ryu_p4, stream);
+        h2d_async(d_cont_p4_, b.cont_p4, stream);
+        h2d_async(d_win_kind_, b.win_kind, stream);
+        h2d_async(d_win_tgt_, b.win_tgt, stream);
+        h2d_async(d_di_winner_, b.di_winner, stream);
+        h2d_async(d_ryu_mask_, b.ryu_mask, stream);
+
+        cfg.batch = nb;
+        cfg.cand_cap = nc;
+        kernels::V71AllLastPmcpaViews views{};
+        views.scores4 = d_scores4_;
+        views.seat = d_seat_;
+        views.offsets = d_offsets_;
+        views.legal_count = d_lc_;
+        views.prior_logits = d_prior_;
+        views.win_prob = d_win_prob_;
+        views.win_delta_pts = d_win_delta_;
+        views.deal_in_prob = d_di_prob_;
+        views.deal_in_delta_pts = d_di_delta_;
+        views.ryukyoku_p4 = d_ryu_p4_;
+        views.init_wind4 = d_init_wind4_;
+        views.dealer = d_dealer_;
+        views.round_num = d_round_num_;
+        views.kyotaku = d_kyotaku_;
+        views.honba = d_honba_;
+        views.win_kind = d_win_kind_;
+        views.win_target_seat = d_win_tgt_;
+        views.deal_in_winner_seat = d_di_winner_;
+        views.ryukyoku_tenpai_mask = d_ryu_mask_;
+        views.cont_p4 = d_cont_p4_;
+        views.pmcpa_logits_out = d_logits_out_;
+        views.chosen_idx_out = d_chosen_;
+        kernels::launch_v71_all_last_pmcpa(cfg, views, stream);
+
+        std::vector<float> h_out(static_cast<std::size_t>(nc));
+        cuda_check(
+            cudaMemcpyAsync(
+                h_out.data(),
+                d_logits_out_,
+                h_out.size() * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            ),
+            "v71 oorasu D2H"
+        );
+        cuda_check(cudaStreamSynchronize(stream), "v71 oorasu sync");
+        for (std::size_t j = 0U; j < b.kept.size(); ++j) {
+            const std::size_t orig_i = b.kept[j];
+            const auto dst_off = static_cast<std::size_t>(offsets[orig_i]);
+            const auto src_off = static_cast<std::size_t>(b.offsets[j]);
+            const auto lc = static_cast<std::size_t>(b.lc[j]);
+            std::copy_n(h_out.data() + src_off, lc, h_logits + dst_off);
+        }
+        total_reranked += b.kept.size();
     }
-    return b.kept.size();
+    return total_reranked;
 }
 
 bool V71OorasuPmcpaRunner::apply_host_discard_sashikomi_logits(
@@ -549,9 +612,8 @@ bool V71OorasuPmcpaRunner::apply_host_discard_sashikomi_logits(
     st_cur.init_wind = m.init_wind4;
     const float u_cont = p4_util(lookup_p4(st_cur, seat));
 
-    kernels::V71AllLastPmcpaConfig cfg{};
-    cfg.ppo_lambda = lam;
-    cfg.tau_al = tau;
+    const int eff_rlim = (m.round_limit >= 0) ? static_cast<int>(m.round_limit) : opt_.round_limit;
+    const kernels::V71AllLastPmcpaConfig cfg = make_pmcpa_config(opt_, tau, eff_rlim);
 
     std::array<float, kMaxCandPerDec> u_cand{};
     if (lc > u_cand.size()) {

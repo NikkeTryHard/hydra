@@ -44,12 +44,18 @@ void ck(cudaError_t err, const char* msg) {
     }
 }
 
-bool is_no_wd_region_b_param(const std::string& name) noexcept {
+bool is_no_wd_region_b_param(const V72TensorSlice& sl) noexcept {
+    const std::string& name = sl.name;
+    if (sl.shape.size() < 2U && name != "scorer.w_out") {
+        return true;
+    }
     if (name.find("gamma") != std::string::npos || name.find("alpha_sb") != std::string::npos ||
         name.find("b_graph") != std::string::npos || name.find("attnres.q.") != std::string::npos ||
-        name == "critic.pma_seeds" || name == "belief.b1_bias" || name == "belief.b_b2_wait" ||
-        name == "belief.b_b2_danger" || name == "event_gru.dw1_b" || name == "event_gru.dw2_b" ||
-        name == "event_gru.gru_bx" || name == "event_gru.gru_bh") {
+        name.rfind("rec.loop_emb.", 0U) == 0U || name == "critic.pma_seeds" ||
+        name == "scorer.null_prim" || name == "scorer.null_seat" || name == "scorer.edit_red_emb" ||
+        name == "belief.b1_bias" || name == "belief.b_b2_wait" || name == "belief.b_b2_danger" ||
+        name == "event_gru.dw1_b" || name == "event_gru.dw2_b" || name == "event_gru.gru_bx" ||
+        name == "event_gru.gru_bh") {
         return true;
     }
     const Sz dot = name.rfind('.');
@@ -350,8 +356,78 @@ void skip_json_value(const std::string& s, Sz& pos) {
     }
 }
 
+void parse_json_metadata_obj(
+    const std::string& s,
+    Sz& pos,
+    std::unordered_map<std::string, std::string>* meta_out
+) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '{') {
+        skip_json_value(s, pos);
+        return;
+    }
+    ++pos;
+    skip_json_ws(s, pos);
+    if (pos < s.size() && s[pos] == '}') {
+        ++pos;
+        return;
+    }
+    while (true) {
+        const std::string mk = parse_json_str(s, pos);
+        skip_json_ws(s, pos);
+        if (pos >= s.size() || s[pos] != ':') {
+            throw std::runtime_error("v72 load_safetensors: expected ':' in __metadata__");
+        }
+        ++pos;
+        skip_json_ws(s, pos);
+        if (pos >= s.size()) {
+            throw std::runtime_error("v72 load_safetensors: unexpected end of __metadata__");
+        }
+        if (s[pos] == '"') {
+            const std::string mv = parse_json_str(s, pos);
+            if (meta_out != nullptr) {
+                (*meta_out)[mk] = mv;
+            }
+        } else if (s[pos] != '{' && s[pos] != '[') {
+            const Sz v0 = pos;
+            while (pos < s.size() && s[pos] != ',' && s[pos] != '}' &&
+                   std::isspace(static_cast<unsigned char>(s[pos])) == 0) {
+                ++pos;
+            }
+            if (meta_out != nullptr && pos > v0) {
+                (*meta_out)[mk] = s.substr(v0, pos - v0);
+            }
+        } else {
+            skip_json_value(s, pos);
+        }
+        skip_json_ws(s, pos);
+        if (pos >= s.size()) {
+            throw std::runtime_error("v72 load_safetensors: unterminated __metadata__");
+        }
+        if (s[pos] == '}') {
+            ++pos;
+            return;
+        }
+        if (s[pos] != ',') {
+            throw std::runtime_error("v72 load_safetensors: expected ',' or '}' in __metadata__");
+        }
+        ++pos;
+    }
+}
+
+template <typename Cfg>
+void apply_metadata_privq_fact_a(Cfg& cfg, bool val) noexcept {
+    if constexpr (requires { cfg.privq_factorization_a; }) {
+        cfg.privq_factorization_a = val;
+    } else {
+        (void)cfg;
+        (void)val;
+    }
+}
+
 std::unordered_map<std::string, SafetensorsEntry> parse_safetensors_header(
-    const std::string& hstr
+    const std::string& hstr,
+    std::unordered_map<std::string, std::string>* meta_out = nullptr
 ) {
     std::unordered_map<std::string, SafetensorsEntry> entries;
     Sz pos = 0U;
@@ -372,7 +448,7 @@ std::unordered_map<std::string, SafetensorsEntry> parse_safetensors_header(
         }
         ++pos;
         if (key == "__metadata__") {
-            skip_json_value(hstr, pos);
+            parse_json_metadata_obj(hstr, pos, meta_out);
         } else {
             skip_json_ws(hstr, pos);
             if (pos >= hstr.size() || hstr[pos] != '{') {
@@ -976,7 +1052,7 @@ void V72ModelParams::allocate_and_init(
             if (sl.offset < muon_numel) {
                 continue;
             }
-            const bool allow_wd = !is_no_wd_region_b_param(sl.name);
+            const bool allow_wd = !is_no_wd_region_b_param(sl);
             const Sz rel0 = sl.offset - muon_numel;
             for (Sz k = 0U; k < sl.numel; ++k) {
                 const Sz idx = rel0 + k;
@@ -1269,7 +1345,22 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     if (!in.good()) {
         throw std::runtime_error("v72 load_safetensors: truncated header in " + path);
     }
-    const auto entries = parse_safetensors_header(hstr);
+    std::unordered_map<std::string, std::string> meta;
+    const auto entries = parse_safetensors_header(hstr, &meta);
+    // V72-DEF-5: auto-detect privq_factorization_a from checkpoint __metadata__ when present
+    // (preserves caller default when absent).
+    const auto mit = meta.find("privq_factorization_a");
+    if (mit != meta.end()) {
+        std::string v = mit->second;
+        for (char& ch : v) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (v == "1" || v == "true") {
+            apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), true);
+        } else if (v == "0" || v == "false") {
+            apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), false);
+        }
+    }
     const std::streamoff data_base = static_cast<std::streamoff>(8ULL + hlen);
 
     std::vector<float> h(total_numel, 0.0F);
@@ -1490,18 +1581,58 @@ void V72OptState::allocate(const V72ModelParams& params) {
     ck(cudaMemset(nonfinite_dev, 0, 2U * sizeof(std::uint32_t)), "v72 opt zero nonfinite");
     muon_scratch_floats = 0U;
     const int H = params.cfg.heads;
-    for (const auto& sp : params.muon_specs) {
-        const int sr = sp.rows / sp.num_slices;
-        muon_scratch_floats =
-            std::max(muon_scratch_floats, v72_muon_scratch_floats(sr, sp.cols, sp.num_slices));
-        if (sp.is_attn_head && H > 0) {
-            const int ph_sl = sp.col_slices ? H : (4 * H);
-            const int ph_r = sp.col_slices ? sp.rows : (sp.rows / ph_sl);
-            const int ph_c = sp.col_slices ? (sp.cols / ph_sl) : sp.cols;
-            muon_scratch_floats =
-                std::max(muon_scratch_floats, v72_muon_scratch_floats(ph_r, ph_c, ph_sl));
+    // Cap cross-layer group scratch at 20M floats (~80 MiB: fits 100% of 14m/18m/21m shape groups
+    // in a single batched launch while bounding VRAM on 54m+ models).
+    constexpr Sz kMaxGroupedScratchFloats = std::size_t{20U} * 1024U * 1024U;
+
+    struct ScratchGroupKey {
+        int rows = 0;
+        int cols = 0;
+        int sl_per = 0;
+        bool col_slices = false;
+        bool is_row_sphere = false;
+
+        bool operator==(const ScratchGroupKey& o) const noexcept {
+            return rows == o.rows && cols == o.cols && sl_per == o.sl_per &&
+                col_slices == o.col_slices && is_row_sphere == o.is_row_sphere;
         }
-    }
+    };
+
+    auto accum_mode_scratch = [&](bool per_head_mode) {
+        std::vector<std::pair<ScratchGroupKey, int>> groups;
+        for (const auto& sp : params.muon_specs) {
+            const bool ph = per_head_mode && sp.is_attn_head && H > 0;
+            const int sl_per = ph ? (sp.col_slices ? H : (4 * H)) : sp.num_slices;
+            const int r = ph ? (sp.col_slices ? sp.rows : (sp.rows / sl_per)) : (sp.rows / sl_per);
+            const int c = ph ? (sp.col_slices ? (sp.cols / sl_per) : sp.cols) : sp.cols;
+            const bool cs = ph && sp.col_slices;
+            muon_scratch_floats =
+                std::max(muon_scratch_floats, v72_muon_scratch_floats(r, c, sl_per));
+            const ScratchGroupKey gk{r, c, sl_per, cs, sp.is_row_sphere};
+            bool found = false;
+            for (auto& [k, cnt] : groups) {
+                if (k == gk) {
+                    ++cnt;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                groups.emplace_back(gk, 1);
+            }
+        }
+        for (const auto& [gk, cnt] : groups) {
+            const int batch_items = std::min(cnt, kV72MuonMaxGroupSpecs);
+            const Sz need = v72_muon_scratch_floats(gk.rows, gk.cols, batch_items * gk.sl_per);
+            const Sz single = v72_muon_scratch_floats(gk.rows, gk.cols, gk.sl_per);
+            const Sz bounded = (need <= kMaxGroupedScratchFloats)
+                ? need
+                : std::max(single, kMaxGroupedScratchFloats);
+            muon_scratch_floats = std::max(muon_scratch_floats, bounded);
+        }
+    };
+    accum_mode_scratch(false);
+    accum_mode_scratch(true);
     if (muon_scratch_floats > 0U) {
         ck(cudaMalloc(&muon_scratch_f32, muon_scratch_floats * sizeof(float)), "v72 muon scratch");
     }
@@ -1937,12 +2068,22 @@ void v72_model_optimizer_step(
         );
     }
 
-    // 2. Region A: Polar-Express / Pion MuonV72 (+ optional Hyperball & Muown on w_sb1/2).
+    // 2. Region A: Cross-layer shape-grouped Polar-Express / Pion MuonV72 (+ Hyperball & Muown).
+    //    Batches all identically-shaped specs across layers (e.g., 32 specs -> 7 batched calls on
+    //    14m!) with exact per-spec param/radius offsets and sr_seeds.
     const bool use_pion_recipe = ocfg.per_head_pion || (ocfg.ns_mode != V72NsMode::PolarExpress5);
     const int H = params.cfg.heads;
+
+    struct MuonBatchGroup {
+        MuonV72Config cfg{};
+        std::vector<MuonV72GroupItem> items;
+    };
+
+    std::vector<MuonBatchGroup> muon_groups;
+    muon_groups.reserve(10U);
     for (Sz i = 0U; i < params.muon_specs.size(); ++i) {
         const auto& sp = params.muon_specs[i];
-        const bool use_per_head = use_pion_recipe && sp.is_attn_head && H > 0;
+        const bool use_per_head = ocfg.per_head_pion && sp.is_attn_head && H > 0;
         MuonV72Config mcfg{};
         if (use_per_head) {
             const int ph_slices = sp.col_slices ? H : (4 * H);
@@ -1965,25 +2106,66 @@ void v72_model_optimizer_step(
         mcfg.beta1 = ocfg.muon_momentum;
         mcfg.weight_decay = (ocfg.enable_hyperball || sp.is_row_sphere) ? 0.0F : ocfg.muon_wd;
         mcfg.max_grad_norm = 0.0F;
-        mcfg.cautious_wd = true;
+        mcfg.cautious_wd = false;
         mcfg.bf16_ns = ocfg.bf16_ns;
         mcfg.enable_hyperball = ocfg.enable_hyperball && !sp.is_row_sphere;
         mcfg.row_tangent_proj = ocfg.enable_hyperball && sp.is_row_sphere;
         mcfg.step = static_cast<std::uint32_t>(std::max(1, ocfg.step_idx));
-        mcfg.sr_seed =
+        const std::uint64_t seed =
             (static_cast<std::uint64_t>(ocfg.step_idx) << 16U) ^ static_cast<std::uint64_t>(i);
-        MuonV72Views mv{};
-        mv.weight_f32 = params.master_f32 + sp.offset;
-        mv.weight_bf16 = params.weight_bf16 + sp.offset;
-        mv.grad_f32 = params.grad_f32 + sp.offset;
-        mv.mom_f32 = opt.muon_m_f32 + sp.offset;
-        mv.scratch_f32 = opt.muon_scratch_f32;
-        mv.nonfinite_flag = opt.nonfinite_dev;
-        if (mcfg.enable_hyperball && params.hyperball_radii_f32 != nullptr) {
-            mv.hyperball_radii_f32 = params.hyperball_radii_f32 +
-                (use_per_head ? sp.radius_off_perhead : sp.radius_off_whole);
+        const MuonV72GroupItem item{
+            sp.offset,
+            use_per_head ? sp.radius_off_perhead : sp.radius_off_whole,
+            seed
+        };
+
+        MuonBatchGroup* grp = nullptr;
+        for (auto& g : muon_groups) {
+            if (g.cfg.rows == mcfg.rows && g.cfg.cols == mcfg.cols &&
+                g.cfg.num_slices == mcfg.num_slices && g.cfg.col_slices == mcfg.col_slices &&
+                g.cfg.ns_mode == mcfg.ns_mode && g.cfg.enable_hyperball == mcfg.enable_hyperball &&
+                g.cfg.row_tangent_proj == mcfg.row_tangent_proj &&
+                g.cfg.weight_decay == mcfg.weight_decay) {
+                grp = &g;
+                break;
+            }
         }
-        launch_v72_muon_step(ws.cublas, mcfg, mv, stream);
+        if (grp == nullptr) {
+            muon_groups.push_back(MuonBatchGroup{mcfg, {}});
+            grp = &muon_groups.back();
+        }
+        grp->items.push_back(item);
+    }
+
+    for (const auto& grp : muon_groups) {
+        const Sz per_item_floats =
+            v72_muon_scratch_floats(grp.cfg.rows, grp.cfg.cols, grp.cfg.num_slices);
+        int max_chunk = kV72MuonMaxGroupSpecs;
+        if (per_item_floats > 0U && opt.muon_scratch_floats >= per_item_floats) {
+            const Sz fit = opt.muon_scratch_floats / per_item_floats;
+            if (fit < static_cast<Sz>(max_chunk)) {
+                max_chunk = static_cast<int>(fit);
+            }
+        } else {
+            max_chunk = 1;
+        }
+        max_chunk = std::max(1, max_chunk);
+        const int n_items = static_cast<int>(grp.items.size());
+        for (int off = 0; off < n_items; off += max_chunk) {
+            const int cnt = std::min(max_chunk, n_items - off);
+            MuonV72GroupViews gv{};
+            gv.weight_f32 = params.master_f32;
+            gv.weight_bf16 = params.weight_bf16;
+            gv.grad_f32 = params.grad_f32;
+            gv.mom_f32 = opt.muon_m_f32;
+            gv.scratch_f32 = opt.muon_scratch_f32;
+            gv.nonfinite_flag = opt.nonfinite_dev;
+            gv.hyperball_radii_f32 =
+                grp.cfg.enable_hyperball ? params.hyperball_radii_f32 : nullptr;
+            gv.items = grp.items.data() + off;
+            gv.num_items = cnt;
+            launch_v72_muon_group_step(ws.cublas, grp.cfg, gv, stream);
+        }
     }
 
     // 3. SimBaV2 unit-sphere L2 weight projection on w_sb1, w_sb2 (nonfinite-guarded).
@@ -2020,8 +2202,8 @@ void v72_model_optimizer_step(
         acfg.eps = 1.0e-8F;
         acfg.weight_decay = ocfg.adam_wd;
         acfg.max_grad_norm = 0.0F;  // already globally clipped above
-        acfg.cautious_wd = true;
-        acfg.cautious_mask = true;
+        acfg.cautious_wd = false;
+        acfg.cautious_mask = false;
         hydra3::kernels::v8::CautiousAdamWViews av{};
         av.param_f32 = params.master_f32 + params.muon_numel;
         av.param_bf16_opt = params.weight_bf16 + params.muon_numel;

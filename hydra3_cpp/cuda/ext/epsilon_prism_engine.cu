@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ext/epsilon_prism_common.cuh"
+#include "ext/epsilon_prism_net_internal.cuh"
 #include "hydra3/ext/epsilon_prism_gpu.hpp"
 
 namespace hydra3::ext {
@@ -334,7 +335,30 @@ void EpsilonPrismGpuEngine::infer_active_lanes_async(
     const int tot_act = std::min<int>(static_cast<int>(impl_->h_meta[3]), buf.max_act_tot);
 
     // 3. Build 7-nibble pairwise relation bias matrix + full neural forward + Greedy.argmax!
-    if (tot_trans > 0 && tot_act > 0) {
+    if (tot_act == 0) {
+        // Every active lane is either trivial (single forced legal action) or has acnt == 0;
+        // skip the 2-layer Transformer encoder and scatter chosen_idx / trivial_mahcu_act directly.
+        launch_eps_compose_greedy(
+            {nullptr,
+             nullptr,
+             buf.prior,
+             buf.trans_off,
+             buf.act_off,
+             buf.act_cnt,
+             buf.action_col,
+             buf.act_mahcu_id,
+             buf.active_lanes,
+             buf.is_trivial,
+             buf.trivial_mahcu_act,
+             buf.act_scores,
+             buf.chosen_idx,
+             d_mahcu_actions_out,
+             active_count},
+            s
+        );
+        return;
+    }
+    if (tot_trans > 0) {
         launch_epsilon_build_relations(buf, active_count, max_ev, s);
     }
     run_epsilon_net_forward(

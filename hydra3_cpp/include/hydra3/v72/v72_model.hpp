@@ -228,6 +228,155 @@ struct V72OptConfig {
     int step_idx = 1;
 };
 
+struct V72Gh200ChunkGraphKey {
+    const void* arena = nullptr;
+    std::size_t arena_bytes = 0U;
+    const void* cublas_ws = nullptr;
+    std::size_t cublas_ws_bytes = 0U;
+    const void* dw_cublas_ws = nullptr;
+    const void* weight_bf16 = nullptr;
+    const void* grad_f32 = nullptr;  // nullptr for forward graphs
+    int dev = 0;
+    int b0 = 0;
+    int bc = 0;
+    int max_batch = 0;
+    int width = 0;
+    int depth = 0;
+    int eff_depth = 0;
+    int heads = 0;
+    int swiglu_ff = 0;
+    int event_dim = 0;
+    int rec_core_start = 0;
+    int rec_core_len = 0;
+    int rec_loops = 0;
+    std::uint32_t rms_eps_bits = 0U;
+    std::uint16_t flags = 0U;
+
+    bool operator==(const V72Gh200ChunkGraphKey& o) const noexcept {
+        return arena == o.arena && arena_bytes == o.arena_bytes && cublas_ws == o.cublas_ws &&
+            cublas_ws_bytes == o.cublas_ws_bytes && dw_cublas_ws == o.dw_cublas_ws &&
+            weight_bf16 == o.weight_bf16 && grad_f32 == o.grad_f32 && dev == o.dev && b0 == o.b0 &&
+            bc == o.bc && max_batch == o.max_batch && width == o.width && depth == o.depth &&
+            eff_depth == o.eff_depth && heads == o.heads && swiglu_ff == o.swiglu_ff &&
+            event_dim == o.event_dim && rec_core_start == o.rec_core_start &&
+            rec_core_len == o.rec_core_len && rec_loops == o.rec_loops &&
+            rms_eps_bits == o.rms_eps_bits && flags == o.flags;
+    }
+};
+
+struct V72Gh200ChunkGraphEntry {
+    V72Gh200ChunkGraphKey key{};
+    cudaGraphExec_t exec = nullptr;
+    int warmup_hits = 0;
+    bool capture_failed = false;
+    bool used_df1b = false;
+    bool used_zero_ar = false;
+};
+
+struct V72Gh200ExecState {
+    static constexpr std::size_t kMaxGraphs = 32U;
+
+    int dev = -1;
+    bool stream_init_attempted = false;
+    cudaStream_t stream_dw = nullptr;
+    cublasLtHandle_t dw_cublas_lt = nullptr;
+    void* dw_cublas_ws = nullptr;
+    std::size_t dw_cublas_ws_bytes = 0U;
+    cudaEvent_t ev_ffn_ready[kV72MaxDepth]{};
+    cudaEvent_t ev_d2f_ready[kV72MaxDepth]{};
+    cudaEvent_t ev_d2f_done[kV72MaxDepth]{};
+    cudaEvent_t ev_attn_ready[kV72MaxDepth]{};
+    cudaEvent_t ev_d4w_ready[kV72MaxDepth]{};
+    cudaEvent_t ev_d4w_done[kV72MaxDepth]{};
+    cudaEvent_t ev_aux_ready = nullptr;
+    cudaEvent_t ev_dw_chunk_done = nullptr;
+
+    const void* bound_arena = nullptr;
+    std::size_t bound_arena_bytes = 0U;
+    const void* bound_cublas_ws = nullptr;
+    std::vector<V72Gh200ChunkGraphEntry> graphs;
+
+    V72Gh200ExecState() = default;
+
+    ~V72Gh200ExecState() {
+        reset();
+    }
+
+    V72Gh200ExecState(const V72Gh200ExecState&) = delete;
+    V72Gh200ExecState& operator=(const V72Gh200ExecState&) = delete;
+    V72Gh200ExecState(V72Gh200ExecState&&) = delete;
+    V72Gh200ExecState& operator=(V72Gh200ExecState&&) = delete;
+
+    void clear_graphs() noexcept {
+        for (auto& g : graphs) {
+            if (g.exec != nullptr) {
+                (void)cudaGraphExecDestroy(g.exec);
+                g.exec = nullptr;
+            }
+        }
+        graphs.clear();
+    }
+
+    void ensure_bound(
+        const void* cur_arena,
+        std::size_t cur_arena_bytes,
+        const void* cur_cublas_ws
+    ) noexcept {
+        if (bound_arena != cur_arena || bound_arena_bytes != cur_arena_bytes ||
+            bound_cublas_ws != cur_cublas_ws) {
+            if (stream_dw != nullptr) {
+                (void)cudaStreamSynchronize(stream_dw);
+            }
+            clear_graphs();
+            bound_arena = cur_arena;
+            bound_arena_bytes = cur_arena_bytes;
+            bound_cublas_ws = cur_cublas_ws;
+        }
+    }
+
+    void reset() noexcept {
+        // Drain async dW work before destroying graphs, events, workspace, handle, and stream_dw.
+        if (stream_dw != nullptr) {
+            (void)cudaStreamSynchronize(stream_dw);
+        }
+        clear_graphs();
+        auto destroy_ev = [](cudaEvent_t& e) noexcept {
+            if (e != nullptr) {
+                (void)cudaEventDestroy(e);
+                e = nullptr;
+            }
+        };
+        for (int l = 0; l < kV72MaxDepth; ++l) {
+            destroy_ev(ev_ffn_ready[l]);
+            destroy_ev(ev_d2f_ready[l]);
+            destroy_ev(ev_d2f_done[l]);
+            destroy_ev(ev_attn_ready[l]);
+            destroy_ev(ev_d4w_ready[l]);
+            destroy_ev(ev_d4w_done[l]);
+        }
+        destroy_ev(ev_aux_ready);
+        destroy_ev(ev_dw_chunk_done);
+        if (dw_cublas_ws != nullptr) {
+            (void)cudaFree(dw_cublas_ws);
+            dw_cublas_ws = nullptr;
+        }
+        dw_cublas_ws_bytes = 0U;
+        if (dw_cublas_lt != nullptr) {
+            (void)cublasLtDestroy(dw_cublas_lt);
+            dw_cublas_lt = nullptr;
+        }
+        if (stream_dw != nullptr) {
+            (void)cudaStreamDestroy(stream_dw);
+            stream_dw = nullptr;
+        }
+        dev = -1;
+        stream_init_attempted = false;
+        bound_arena = nullptr;
+        bound_arena_bytes = 0U;
+        bound_cublas_ws = nullptr;
+    }
+};
+
 struct V72ModelWorkspace {
     V72ModelConfig cfg{};
     bool enable_qboost_4seat = false;
@@ -374,6 +523,14 @@ struct V72ModelWorkspace {
     float* d_b2_wait_f32 = nullptr;  // [B*3*34]
     float* d_b2_danger_f32 = nullptr;  // [B*3*34]
     float* d_eg_tokens_2d_f32 = nullptr;  // [B*39, 2*D_e]
+
+    // ARCH-U3: Forward -> backward GH200 layout provenance (prevents silent fallback mismatch).
+    bool last_fwd_used_gh200_df1b = false;
+    bool last_fwd_used_gh200_eg_bf16 = false;
+    bool last_fwd_used_gh200_zero_ar = false;
+
+    // GH200-isolated secondary dW stream + captured backbone chunk graphs (unused on sm_120).
+    V72Gh200ExecState gh200_exec;
 
     V72ModelWorkspace() = default;
     ~V72ModelWorkspace();

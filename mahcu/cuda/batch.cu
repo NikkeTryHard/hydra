@@ -8,6 +8,7 @@
 // uses; only the wall generation and the action policy live here.
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -48,7 +49,8 @@ void launch_tile_worlds_for_actions(
     cudaStream_t stream,
     int src_offset = 0,
     const std::uint64_t* d_world_seeds = nullptr,
-    u64* dst_lane_seeds = nullptr
+    u64* dst_lane_seeds = nullptr,
+    bool enable_per_seat_queues = false
 );
 void launch_copy_indexed_pairs(
     const fast::DeviceBatch& src,
@@ -802,11 +804,25 @@ struct CudaBatch::Impl {
     bool fast_allocated = false;
     bool fast_valid = false;
     bool fast_dirty = false;
+    bool has_nonzero_order_points = false;
 
-    [[nodiscard]] bool fast_eligible() const {
+    [[nodiscard]] bool config_fast_eligible() const {
         return !warp_layout && config.rules.use_red_fives && config.rules.enable_kan_dora &&
             config.rules.enable_ippatsu && config.rules.enable_ura_dora && config.auto_round_end &&
             !config.one_round;
+    }
+
+    [[nodiscard]] bool fast_eligible() const {
+        return config_fast_eligible() && !has_nonzero_order_points;
+    }
+
+    [[nodiscard]] static bool state_has_nonzero_order_points(const State& st) noexcept {
+        for (int p = 0; p < kPlayers; ++p) {
+            if (st.round.order_points[p] != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void ensure_states(cudaStream_t init_stream = nullptr) {
@@ -1415,6 +1431,7 @@ int CudaBatch::games() const {
 
 void CudaBatch::reset() {
     Impl& impl = *impl_;
+    impl.has_nonzero_order_points = false;
     if (impl.fast_eligible()) {
         impl.ensure_fast();
         impl.fast_batch.lane_seeds = nullptr;
@@ -1573,6 +1590,7 @@ void CudaBatch::step(const i32* actions) {
 void CudaBatch::reset_with_ids(const u8* physical_ids, const int* dealers) {
     Impl& impl = *impl_;
     impl.ensure_states();
+    impl.has_nonzero_order_points = false;
     impl.fast_valid = false;
     impl.fast_dirty = false;
     check(
@@ -2127,9 +2145,10 @@ DeviceViews CudaBatch::device_views() {
 
 void CudaBatch::reset_with_seeds_async(const u64* d_lane_seeds, void* cuda_stream) {
     Impl& impl = *impl_;
-    if (!impl.fast_eligible()) {
+    if (!impl.config_fast_eligible()) {
         throw std::runtime_error("reset_with_seeds_async requires fast-eligible EngineConfig");
     }
+    impl.has_nonzero_order_points = false;
     impl.ensure_fast();
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
@@ -2168,9 +2187,10 @@ void CudaBatch::reset_with_host_seeds(const u64* h_lane_seeds) {
 
 void CudaBatch::reset_with_epoch_async(u64 epoch_seed, void* cuda_stream) {
     Impl& impl = *impl_;
-    if (!impl.fast_eligible()) {
+    if (!impl.config_fast_eligible()) {
         throw std::runtime_error("reset_with_epoch_async requires fast-eligible CudaBatch");
     }
+    impl.has_nonzero_order_points = false;
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     impl.ensure_fast(s);
@@ -2580,7 +2600,7 @@ void CudaBatch::upload_state_broadcast_async(
     void* cuda_stream
 ) {
     Impl& impl = *impl_;
-    if (!impl.fast_eligible()) {
+    if (!impl.config_fast_eligible()) {
         throw std::runtime_error("upload_state_broadcast_async requires fast-eligible CudaBatch");
     }
     if (num_lanes <= 0 || num_lanes > impl.games) {
@@ -2589,6 +2609,36 @@ void CudaBatch::upload_state_broadcast_async(
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     impl.ensure_states(s);
+    if (Impl::state_has_nonzero_order_points(host_state)) {
+        // fast_round_reset_kernel::commit_abortive_game_end omits order_points to preserve
+        // STACK: 0; route uploads carrying non-zero order_points through the exact State path.
+        std::vector<State> host_buf(static_cast<std::size_t>(impl.games), host_state);
+        if (num_lanes < impl.games) {
+            State term_st{};
+            term_st.terminated = true;
+            std::fill(host_buf.begin() + num_lanes, host_buf.end(), term_st);
+        }
+        check(
+            cudaMemcpyAsync(
+                impl.states,
+                host_buf.data(),
+                host_buf.size() * sizeof(State),
+                cudaMemcpyHostToDevice,
+                s
+            ),
+            "upload_state_broadcast h2d order_points states"
+        );
+        check(
+            cudaMemsetAsync(impl.deals, 0, static_cast<std::size_t>(impl.games) * sizeof(u32), s),
+            "upload_state_broadcast zero deals"
+        );
+        check(cudaStreamSynchronize(s), "upload_state_broadcast order_points sync");
+        impl.has_nonzero_order_points = true;
+        impl.fast_valid = false;
+        impl.fast_dirty = false;
+        return;
+    }
+    impl.has_nonzero_order_points = false;
     impl.ensure_fast(s);
     check(
         cudaMemcpyAsync(impl.states, &host_state, sizeof(State), cudaMemcpyHostToDevice, s),
@@ -2615,16 +2665,22 @@ void CudaBatch::upload_state_broadcast_async(
 
 void CudaBatch::upload_states_async(const State* host_states, int num_lanes, void* cuda_stream) {
     Impl& impl = *impl_;
-    if (!impl.fast_eligible()) {
+    if (!impl.config_fast_eligible()) {
         throw std::runtime_error("upload_states_async requires fast-eligible CudaBatch");
     }
     if (host_states == nullptr || num_lanes <= 0 || num_lanes > impl.games) {
         throw std::invalid_argument("upload_states_async invalid arguments");
     }
+    bool any_order_points = false;
+    for (int i = 0; i < num_lanes; ++i) {
+        if (Impl::state_has_nonzero_order_points(host_states[i])) {
+            any_order_points = true;
+            break;
+        }
+    }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     impl.ensure_states(s);
-    impl.ensure_fast(s);
     const std::size_t n_sz = static_cast<std::size_t>(num_lanes);
     check(
         cudaMemcpyAsync(impl.states, host_states, n_sz * sizeof(State), cudaMemcpyHostToDevice, s),
@@ -2650,6 +2706,16 @@ void CudaBatch::upload_states_async(const State* host_states, int num_lanes, voi
         );
         check(cudaStreamSynchronize(s), "upload_states tail sync");
     }
+    if (any_order_points) {
+        // fast_round_reset_kernel::commit_abortive_game_end omits order_points to preserve
+        // STACK: 0; route uploads carrying non-zero order_points through the exact State path.
+        impl.has_nonzero_order_points = true;
+        impl.fast_valid = false;
+        impl.fast_dirty = false;
+        return;
+    }
+    impl.has_nonzero_order_points = false;
+    impl.ensure_fast(s);
     fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, impl.fast_batch, s);
     check(cudaGetLastError(), "upload_states pack");
     impl.fast_valid = true;
@@ -2701,7 +2767,8 @@ void CudaBatch::tile_worlds_slice_from_async(
         s,
         src_offset,
         d_world_seeds,
-        dst_seeds
+        dst_seeds,
+        dst_impl.config.per_seat_draw_queues
     );
     check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
     dst_impl.fast_valid = true;

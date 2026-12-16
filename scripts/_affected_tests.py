@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -54,6 +55,10 @@ _GRAPH_NODE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" \[label="([^"]+)"')
 _GRAPH_EDGE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" -> "(0x[0-9a-fA-F]+)"')
 
 
+_RUST_BC_MANIFEST = "native/bc/Cargo.toml"
+_RUST_BC_STATICLIB = "native/bc/target/release/libhydra3_bc.a"
+
+
 @dataclass(frozen=True)
 class AffectedPlan:
     run_all: bool
@@ -63,6 +68,53 @@ class AffectedPlan:
     affected_bins: frozenset[str]
     affected_ctests: tuple[str, ...] = ()
     total_ctests: int = 0
+    needs_rust_rebuild: bool = False
+
+
+def is_rust_bc_source(rel: str) -> bool:
+    """Return True if repo-relative path is a Rust source or Cargo manifest under native/bc/."""
+    if not rel.startswith("native/bc/") or rel.startswith("native/bc/target/"):
+        return False
+    base = os.path.basename(rel)
+    return rel.endswith(".rs") or base in ("Cargo.toml", "Cargo.lock")
+
+
+def rust_bc_staleness(repo_dir: str, changed: Sequence[str]) -> tuple[bool, str]:
+    """Check whether libhydra3_bc.a is missing or older than changed Rust sources/Cargo files."""
+    rust_files = [rel for rel in changed if is_rust_bc_source(rel)]
+    if not rust_files:
+        return False, ""
+    manifest = os.path.join(repo_dir, _RUST_BC_MANIFEST)
+    if not os.path.isfile(manifest):
+        return False, ""
+    lib_path = os.path.join(repo_dir, _RUST_BC_STATICLIB)
+    if not os.path.isfile(lib_path):
+        return True, f"missing {_RUST_BC_STATICLIB} after {rust_files[0]} changed"
+    try:
+        lib_mtime = os.stat(lib_path).st_mtime_ns
+    except OSError:
+        return True, f"cannot stat {_RUST_BC_STATICLIB}"
+    for rel in rust_files:
+        src_path = os.path.join(repo_dir, rel)
+        if not os.path.isfile(src_path):
+            return True, f"deleted/moved Rust source ({rel}) requires rebuilding libhydra3_bc.a"
+        try:
+            if os.stat(src_path).st_mtime_ns > lib_mtime:
+                return True, f"{rel} is newer than {_RUST_BC_STATICLIB}"
+        except OSError:
+            return True, f"cannot stat {rel}"
+    return False, ""
+
+
+def rebuild_rust_bc(repo_dir: str) -> int:
+    """Rebuild native/bc release static library via Cargo so Ninja relinks fresh FFI symbols."""
+    manifest = os.path.join(repo_dir, _RUST_BC_MANIFEST)
+    if not os.path.isfile(manifest):
+        print(f"ERROR: Rust manifest not found: {manifest}", file=sys.stderr, flush=True)
+        return 2
+    cmd = ["cargo", "build", "--release", "--manifest-path", manifest]
+    print(f"[affected] rebuilding stale Rust archive: {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, cwd=repo_dir, check=False).returncode
 
 
 def find_repo_root(start_dir: str) -> str:
@@ -271,6 +323,8 @@ def resolve_affected_binaries(
     build_dir: str,
     target_bins: Sequence[str],
     base_ref: str | None = None,
+    *,
+    auto_rebuild_rust: bool | None = None,
 ) -> AffectedPlan:
     """Resolve the exact subset of `target_bins` (build_dir-relative) affected by git diff."""
     repo_real = os.path.realpath(repo_dir)
@@ -286,6 +340,38 @@ def resolve_affected_binaries(
         trig = _global_trigger_reason(rel)
         if trig:
             return AffectedPlan(True, trig, diff_label, tuple(changed), frozenset(target_bins))
+
+    rust_stale, rust_stale_reason = rust_bc_staleness(repo_real, changed)
+    needs_rust_rebuild = rust_stale
+    if rust_stale:
+        should_rebuild = (
+            auto_rebuild_rust
+            if auto_rebuild_rust is not None
+            else (
+                "--build" in sys.argv
+                and os.environ.get("HYDRA3_AUTO_REBUILD_RUST", "1").lower()
+                not in ("0", "false", "no", "off")
+            )
+        )
+        if should_rebuild:
+            rc_cargo = rebuild_rust_bc(repo_real)
+            if rc_cargo != 0:
+                print(
+                    f"ERROR: cargo build failed (exit={rc_cargo}) while refreshing stale "
+                    f"libhydra3_bc.a ({rust_stale_reason})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise SystemExit(rc_cargo)
+            needs_rust_rebuild = False
+        else:
+            print(
+                f"WARNING: [affected] {rust_stale_reason}; libhydra3_bc.a is STATIC IMPORTED "
+                "in CMake (Ninja will not run cargo). Run `pixi run build-bc` first so C++ "
+                "targets do not link stale Rust code.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if not os.path.isfile(os.path.join(bdir_real, "build.ninja")):
         return AffectedPlan(
@@ -351,6 +437,8 @@ def resolve_affected_binaries(
     seed_ids: set[str] = set()
     for rel in changed:
         if rel.startswith("native/bc/"):
+            if rel.startswith("native/bc/target/"):
+                continue
             if rust_lib_ids:
                 seed_ids.update(rust_lib_ids)
             else:
@@ -360,6 +448,7 @@ def resolve_affected_binaries(
                     diff_label,
                     tuple(changed),
                     frozenset(uniq_bins),
+                    needs_rust_rebuild=needs_rust_rebuild,
                 )
             continue
 
@@ -389,19 +478,28 @@ def resolve_affected_binaries(
 
     if not seed_ids:
         return AffectedPlan(
-            False, "no C++/CUDA binaries affected", diff_label, tuple(changed), frozenset()
+            False,
+            "no C++/CUDA binaries affected",
+            diff_label,
+            tuple(changed),
+            frozenset(),
+            needs_rust_rebuild=needs_rust_rebuild,
         )
 
     reachable = _bfs_reachable(seed_ids, fwd)
     hit_bins = frozenset(
         b for b in uniq_bins if any(nid in reachable for nid in lbl_to_ids.get(b, ()))
     )
+    reason = f"{len(hit_bins)}/{len(uniq_bins)} binaries affected"
+    if needs_rust_rebuild:
+        reason += " (WARNING: libhydra3_bc.a stale; run pixi run build-bc)"
     return AffectedPlan(
         False,
-        f"{len(hit_bins)}/{len(uniq_bins)} binaries affected",
+        reason,
         diff_label,
         tuple(changed),
         hit_bins,
+        needs_rust_rebuild=needs_rust_rebuild,
     )
 
 
@@ -422,7 +520,11 @@ def _extract_ctest_bin(cmd: Sequence[str], bdir_real: str) -> str | None:
 
 
 def resolve_affected_ctests(
-    repo_dir: str, build_dir: str, base_ref: str | None = None
+    repo_dir: str,
+    build_dir: str,
+    base_ref: str | None = None,
+    *,
+    auto_rebuild_rust: bool | None = None,
 ) -> AffectedPlan:
     """Resolve the exact subset of CTests affected by git diff using Ninja deps + CTest JSON."""
     repo_real = os.path.realpath(repo_dir)
@@ -473,7 +575,13 @@ def resolve_affected_ctests(
         else:
             other_tests.append(name)
 
-    bin_plan = resolve_affected_binaries(repo_real, bdir_real, sorted(bin_to_tests), base_ref)
+    bin_plan = resolve_affected_binaries(
+        repo_real,
+        bdir_real,
+        sorted(bin_to_tests),
+        base_ref,
+        auto_rebuild_rust=auto_rebuild_rust,
+    )
     if bin_plan.run_all:
         return AffectedPlan(
             True,
@@ -483,6 +591,7 @@ def resolve_affected_ctests(
             bin_plan.affected_bins,
             (),
             len(tests),
+            needs_rust_rebuild=bin_plan.needs_rust_rebuild,
         )
 
     selected: set[str] = set()
@@ -508,6 +617,7 @@ def resolve_affected_ctests(
         bin_plan.affected_bins,
         ordered,
         len(tests),
+        needs_rust_rebuild=bin_plan.needs_rust_rebuild,
     )
 
 

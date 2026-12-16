@@ -30,21 +30,70 @@ constexpr int kLoMicroWaveSlots = 96;  // <=96 cur_sh<=2 slots/wave (~25-35% L2 
 constexpr unsigned int kHiWorkersPerSm = 6U;  // caps concurrent warps/slot (kills thundering herd)
 constexpr unsigned int kLoWorkersPerSm = 12U;  // full SM saturation on independent cur_sh<=2 tasks
 
-// Hopper / datacenter (>=100 SMs or sm_90a) zero-sync persistent schedule constants:
-// - Global HI cache scales up to 4M slots (944 MB < 1% of 96 GB GH200 HBM3; <=20% load at Q1).
-// - HI tasks are ordered (group_96, cand_idx, d1_idx, w_in_group) in ONE zero-sync launch so
-//   group working sets stay L2-hot (~35-42 MB < 50 MB GH200 L2) with zero inter-group barriers.
-// - LO (cur_sh <= 2) runs 1 warp/slot (cur_sh == 2 first) with an L1/L2-hot private 8-way cache
-//   (2,048 entries/warp, zero atomics, zero acquire/release, zero thundering herd).
-constexpr std::size_t kHopperMaxSpCacheSlots = 1ULL << 22U;
-constexpr std::size_t kHopperPrivCacheSlots = 1ULL << 11U;
-constexpr u32 kHopperPrivSetMask = static_cast<u32>((kHopperPrivCacheSlots >> 3U) - 1ULL);
-constexpr int kHopperHiGroupSlots = 96;
+// Hopper / datacenter (>=100 SMs or sm_90a) L2-resident unified persistent schedule constants:
+// - Cache is segmented into up to 24 independent 128K-entry (29.5 MiB) L2-resident sub-tables so
+//   the active working set at every instant stays << 60 MiB GH200 L2 (kills 990 MiB global + 510 MiB
+//   priv-cache HBM3 thrash, zero barriers, zero races, O(1) launch_gen++ reset).
+// - HI (cur_sh==3, 24 slots/sub-table) and LO (cur_sh<=2, candidate-level tasks with cand 0 warming
+//   each sub-table before cand 1..13) run in ONE unified persistent work-stealing launch (zero HI->LO
+//   tail barrier, zero 1-warp cur_sh==2 straggler, zero g0_c0 tail cap, 16 warps/SM occupancy).
+constexpr std::size_t kHopperSubCacheSlots = 1ULL << 17U;
+constexpr u32 kHopperSubCacheMask = static_cast<u32>(kHopperSubCacheSlots - 1ULL);
+constexpr std::size_t kHopperMaxSubTables = 24U;
+constexpr int kHopperHiGroupSlots = 24;
+constexpr int kHopperSh2GroupSlots = 192;
+constexpr int kHopperSh1GroupSlots = 512;
 constexpr int kBuildMaxK = 37;
 constexpr int kBuildPairs = kMaxCandsPerSlot * kBuildMaxK;
 constexpr int kBuildSegs = (kBuildPairs + 31) / 32;
-constexpr unsigned int kHopperHiWorkersPerSm = 8U;
-constexpr unsigned int kHopperLoWorkersPerSm = 8U;
+constexpr unsigned int kHopperUnifiedWorkersPerSm = 16U;
+
+// Exact mortal_point_calc(is_oya, fu, han).tsumo_total LUTs (584 B total in __constant__ memory).
+// LoLut: [is_oya][fu_idx][han-1] for han in 1..4 (fu_idx 0..14 = fu 20..160 step 10; 15 = fu 25).
+// HiLut: [is_oya][han-5] for han in 5..13+ (mangan through kazoe yakuman, independent of fu).
+__device__ __constant__ float kTsumoPtsLoLut[2][16][4] = {
+    {
+        {800.0F, 1500.0F, 2700.0F, 5200.0F},
+        {1100.0F, 2000.0F, 4000.0F, 7900.0F},
+        {1500.0F, 2700.0F, 5200.0F, 8000.0F},
+        {1600.0F, 3200.0F, 6400.0F, 8000.0F},
+        {2000.0F, 4000.0F, 7900.0F, 8000.0F},
+        {2400.0F, 4700.0F, 8000.0F, 8000.0F},
+        {2700.0F, 5200.0F, 8000.0F, 8000.0F},
+        {3100.0F, 5900.0F, 8000.0F, 8000.0F},
+        {3200.0F, 6400.0F, 8000.0F, 8000.0F},
+        {3600.0F, 7200.0F, 8000.0F, 8000.0F},
+        {4000.0F, 7900.0F, 8000.0F, 8000.0F},
+        {4300.0F, 8000.0F, 8000.0F, 8000.0F},
+        {4700.0F, 8000.0F, 8000.0F, 8000.0F},
+        {4800.0F, 8000.0F, 8000.0F, 8000.0F},
+        {5200.0F, 8000.0F, 8000.0F, 8000.0F},
+        {800.0F, 1600.0F, 3200.0F, 6400.0F},
+    },
+    {
+        {1200.0F, 2100.0F, 3900.0F, 7800.0F},
+        {1500.0F, 3000.0F, 6000.0F, 11700.0F},
+        {2100.0F, 3900.0F, 7800.0F, 12000.0F},
+        {2400.0F, 4800.0F, 9600.0F, 12000.0F},
+        {3000.0F, 6000.0F, 11700.0F, 12000.0F},
+        {3600.0F, 6900.0F, 12000.0F, 12000.0F},
+        {3900.0F, 7800.0F, 12000.0F, 12000.0F},
+        {4500.0F, 8700.0F, 12000.0F, 12000.0F},
+        {4800.0F, 9600.0F, 12000.0F, 12000.0F},
+        {5400.0F, 10800.0F, 12000.0F, 12000.0F},
+        {6000.0F, 11700.0F, 12000.0F, 12000.0F},
+        {6300.0F, 12000.0F, 12000.0F, 12000.0F},
+        {6900.0F, 12000.0F, 12000.0F, 12000.0F},
+        {7200.0F, 12000.0F, 12000.0F, 12000.0F},
+        {7800.0F, 12000.0F, 12000.0F, 12000.0F},
+        {1200.0F, 2400.0F, 4800.0F, 9600.0F},
+    },
+};
+
+__device__ __constant__ float kTsumoPtsHiLut[2][9] = {
+    {8000.0F, 12000.0F, 12000.0F, 16000.0F, 16000.0F, 16000.0F, 24000.0F, 24000.0F, 32000.0F},
+    {12000.0F, 18000.0F, 18000.0F, 24000.0F, 24000.0F, 24000.0F, 36000.0F, 36000.0F, 48000.0F},
+};
 
 __device__ __constant__ float kUradoraProb[5][13] = {
     {0.639485F, 0.327801F, 0.0327134F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F},
@@ -113,16 +162,29 @@ struct alignas(16) SpCacheKey {
     u32 pad0;
 };
 
-struct alignas(16) SpPrivKey {
-    u32 hm;
-    u32 hp;
-    u32 hs;
-    u32 hz;
-    u32 drawn_key;
-    u32 kind_sh;  // (kind << 4) | sh
-    u32 gen;  // monotonically bumped per slot in [priv_gen_base+1, priv_gen_base+active_count]
-    u32 pad0;
+struct alignas(4) SpMeldInfo {
+    u32 meld_chow;
+    u32 meld_pung;
+    u32 meld_flags;
+    u8 meld_hz_triplets;
+    u8 n_kan;
+    u8 n_closed_kan;
+    u8 meld_fu_total;
+    u8 meld_red_fan;
+    u8 meld_dora_fan;
+    u8 mc;
+    u8 pad0;
 };
+
+constexpr u32 kMeldConcealed = 1U << 0U;
+constexpr u32 kMeldHasOutside = 1U << 1U;
+constexpr u32 kMeldHasTanyao = 1U << 2U;
+constexpr u32 kMeldHasHonor = 1U << 3U;
+constexpr u32 kMeldHasTerminal = 1U << 4U;
+constexpr u32 kMeldSuited0 = 1U << 5U;
+constexpr u32 kMeldSuited1 = 1U << 6U;
+constexpr u32 kMeldSuited2 = 1U << 7U;
+constexpr u32 kMeldAllGreen = 1U << 8U;
 
 struct SpCacheVal {
     float tp[kMaxSpTurns];
@@ -210,6 +272,28 @@ struct SpWorkerSmem {
     u8 calc_w_riichi;
     u8 is_oya;
     u8 pad0;
+    float leaf_sc[32][4];
+    float child_tp[kMaxSpTurns];
+    float child_wp[kMaxSpTurns];
+    float child_ev[kMaxSpTurns];
+};
+
+// Lean Hopper worker SMEM (~3.1 KB/block -> >=16 warps/SM on sm_90a, no h37 array needed!).
+struct SpWorkerSmemHopper {
+    SpFrame stack[7];
+    MortalShantenBaseHopper sh_base;
+    SpMeldInfo meld_info;
+    i8 dora34[34];
+    u8 init_wall[34];
+    u8 cur_wall[34];
+    u8 init_aka_wall;
+    u8 cur_aka_wall;
+    u8 T;
+    u8 calc_haitei;
+    u8 assume_riichi;
+    u8 calc_w_riichi;
+    u8 is_oya;
+    u8 root_sh;
     float leaf_sc[32][4];
     float child_tp[kMaxSpTurns];
     float child_wp[kMaxSpTurns];
@@ -565,39 +649,70 @@ __device__ __forceinline__ void sp_cache_store(
     __syncwarp();
 }
 
-// Per-warp private 8-way set-associative cache for Hopper LO (cur_sh <= 2) slots:
-// zero atomics, zero acquire/release, zero L1 invalidation, O(1) gen-stamp reset per slot.
-__device__ __forceinline__ bool priv_cache_lookup(
-    const SpPrivKey* keys,
+// Hopper-isolated fast 128B-cache-line-aligned lookup & 16-lane parallel store.
+// Skips tp[lane] global loads/stores for sh == 0 (never read by DRAW(1), cutting 33% of traffic).
+__device__ __forceinline__ bool sp_cache_lookup_hopper(
+    const SpCacheKey* keys,
     const SpCacheVal* vals,
+    u32 cache_mask,
     u32 hm,
     u32 hp,
     u32 hs,
     u32 hz,
     u32 dk,
-    u32 kind_sh,
-    u32 my_gen,
+    u32 slot_kind_sh,
+    u8 sh,
+    u32 launch_gen,
     int T,
     int lane,
-    SpWorkerSmem& sm
+    SpWorkerSmemHopper& sm
 ) noexcept {
-    const u32 h0 = hash_sp_key(hm, hp, hs, hz, dk, kind_sh);
-    const u32 set_base = (h0 & kHopperPrivSetMask) << 3U;
+    const u32 h0 = hash_sp_key(hm, hp, hs, hz, dk, slot_kind_sh) & ~3U;
+    const u32 busy_gen = launch_gen << 1U;
+    const u32 ready_gen = busy_gen | 1U;
     bool hit = false;
-    if (lane < 8) {
-        const SpPrivKey& k = keys[set_base + static_cast<u32>(lane)];
-        hit =
-            (k.gen == my_gen && k.kind_sh == kind_sh && k.hm == hm && k.hp == hp && k.hs == hs &&
-             k.hz == hz && k.drawn_key == dk);
+    bool empty = false;
+    int probe_idx = 0;
+    if (lane < 4) {
+        probe_idx = static_cast<int>((h0 + static_cast<u32>(lane)) & cache_mask);
+        const u32 pg = ld_relaxed_u32(&keys[probe_idx].pub_gen);
+        if (pg == ready_gen) {
+            (void)ld_acquire_u32(&keys[probe_idx].pub_gen);
+            const SpCacheKey& k = keys[probe_idx];
+            hit =
+                (k.slot_kind_sh == slot_kind_sh && k.hm == hm && k.hp == hp && k.hs == hs &&
+                 k.hz == hz && k.drawn_key == dk);
+        } else if (pg < busy_gen) {
+            empty = true;
+        }
     }
-    const u32 hmask = __ballot_sync(kFullMask, hit);
+    u32 hmask = __ballot_sync(kFullMask, hit);
     if (hmask == 0U) {
-        return false;
+        if (__ballot_sync(kFullMask, empty) != 0U) {
+            return false;
+        }
+        if (lane < 12) {
+            probe_idx = static_cast<int>((h0 + static_cast<u32>(lane + 4)) & cache_mask);
+            const u32 pg = ld_relaxed_u32(&keys[probe_idx].pub_gen);
+            if (pg == ready_gen) {
+                (void)ld_acquire_u32(&keys[probe_idx].pub_gen);
+                const SpCacheKey& k = keys[probe_idx];
+                hit =
+                    (k.slot_kind_sh == slot_kind_sh && k.hm == hm && k.hp == hp && k.hs == hs &&
+                     k.hz == hz && k.drawn_key == dk);
+            }
+        }
+        hmask = __ballot_sync(kFullMask, hit);
+        if (hmask == 0U) {
+            return false;
+        }
     }
-    const u32 found_idx = set_base + static_cast<u32>(__ffs(static_cast<int>(hmask)) - 1);
+    const int win_lane = __ffs(static_cast<int>(hmask)) - 1;
+    const int found_idx = __shfl_sync(kFullMask, probe_idx, win_lane);
+    __syncthreads();
     if (lane < T) {
         const SpCacheVal& src = vals[found_idx];
-        sm.child_tp[lane] = src.tp[lane];
+        sm.child_tp[lane] = (sh > 0U) ? src.tp[lane] : 0.0F;
         sm.child_wp[lane] = src.wp[lane];
         sm.child_ev[lane] = src.ev[lane];
     }
@@ -605,53 +720,1257 @@ __device__ __forceinline__ bool priv_cache_lookup(
     return true;
 }
 
-__device__ __forceinline__ void priv_cache_store(
-    SpPrivKey* keys,
+__device__ __forceinline__ void sp_cache_store_hopper(
+    SpCacheKey* keys,
     SpCacheVal* vals,
+    u32 cache_mask,
     const SpFrame& fr,
-    u32 kind_sh,
-    u32 my_gen,
+    u32 slot_kind_sh,
+    u32 launch_gen,
     int T,
     int lane
 ) noexcept {
-    const u32 h0 = hash_sp_key(fr.hm, fr.hp, fr.hs, fr.hz, fr.drawn_key, kind_sh);
-    const u32 set_base = (h0 & kHopperPrivSetMask) << 3U;
-    bool match = false;
+    const u32 h0 = hash_sp_key(fr.hm, fr.hp, fr.hs, fr.hz, fr.drawn_key, slot_kind_sh) & ~3U;
+    const u32 busy_gen = launch_gen << 1U;
+    const u32 ready_gen = busy_gen | 1U;
+    int probe_idx = 0;
+    u32 pg = 0U;
+    bool dup = false;
     bool empty = false;
-    if (lane < 8) {
-        const SpPrivKey& k = keys[set_base + static_cast<u32>(lane)];
-        if (k.gen != my_gen) {
+    if (lane < 16) {
+        probe_idx = static_cast<int>((h0 + static_cast<u32>(lane)) & cache_mask);
+        pg = ld_relaxed_u32(&keys[probe_idx].pub_gen);
+        if (pg == ready_gen) {
+            (void)ld_acquire_u32(&keys[probe_idx].pub_gen);
+            const SpCacheKey& k = keys[probe_idx];
+            dup =
+                (k.slot_kind_sh == slot_kind_sh && k.hm == fr.hm && k.hp == fr.hp &&
+                 k.hs == fr.hs && k.hz == fr.hz && k.drawn_key == fr.drawn_key);
+        } else if (pg < busy_gen) {
             empty = true;
-        } else {
-            match =
-                (k.kind_sh == kind_sh && k.hm == fr.hm && k.hp == fr.hp && k.hs == fr.hs &&
-                 k.hz == fr.hz && k.drawn_key == fr.drawn_key);
         }
     }
-    if (__ballot_sync(kFullMask, match) != 0U) {
+    if (__ballot_sync(kFullMask, dup) != 0U) {
         return;
     }
-    const u32 emask = __ballot_sync(kFullMask, empty);
-    const u32 way =
-        (emask != 0U) ? static_cast<u32>(__ffs(static_cast<int>(emask)) - 1) : ((h0 >> 8U) & 7U);
-    const u32 dst_idx = set_base + way;
-    if (lane == 0) {
-        SpPrivKey& dst_k = keys[dst_idx];
-        dst_k.hm = fr.hm;
-        dst_k.hp = fr.hp;
-        dst_k.hs = fr.hs;
-        dst_k.hz = fr.hz;
-        dst_k.drawn_key = fr.drawn_key;
-        dst_k.kind_sh = kind_sh;
-        dst_k.gen = my_gen;
+    u32 emask = __ballot_sync(kFullMask, empty);
+    int claimed_idx = -1;
+    while (emask != 0U) {
+        const int cand_lane = __ffs(static_cast<int>(emask)) - 1;
+        emask &= (emask - 1U);
+        bool won = false;
+        if (lane == cand_lane) {
+            if (atomicCAS(&keys[probe_idx].pub_gen, pg, busy_gen) == pg) {
+                SpCacheKey& dst_k = keys[probe_idx];
+                dst_k.hm = fr.hm;
+                dst_k.hp = fr.hp;
+                dst_k.hs = fr.hs;
+                dst_k.hz = fr.hz;
+                dst_k.drawn_key = fr.drawn_key;
+                dst_k.slot_kind_sh = slot_kind_sh;
+                won = true;
+            }
+        }
+        if (__any_sync(kFullMask, won)) {
+            claimed_idx = __shfl_sync(kFullMask, probe_idx, cand_lane);
+            break;
+        }
     }
-    if (lane < T) {
-        SpCacheVal& dst_v = vals[dst_idx];
-        dst_v.tp[lane] = fr.tp[lane];
-        dst_v.wp[lane] = fr.wp[lane];
-        dst_v.ev[lane] = fr.ev[lane];
+    if (claimed_idx >= 0) {
+        if (lane < T) {
+            SpCacheVal& dst = vals[claimed_idx];
+            if (fr.sh > 0U) {
+                dst.tp[lane] = fr.tp[lane];
+            }
+            dst.wp[lane] = fr.wp[lane];
+            dst.ev[lane] = fr.ev[lane];
+        }
+        __syncthreads();
+        if (lane == 0) {
+            st_release_u32(&keys[claimed_idx].pub_gen, ready_gen);
+        }
     }
     __syncwarp();
+}
+
+__device__ __forceinline__ void compute_meld_info_lane0(
+    const MortalExtractedState& e,
+    const i8* dora34,
+    int mc,
+    SpMeldInfo& out
+) noexcept {
+    u32 meld_chow = 0U;
+    u32 meld_pung = 0U;
+    u32 meld_flags = kMeldConcealed | kMeldHasOutside | kMeldAllGreen;
+    u8 hz_trips = 0U;
+    int n_kan = 0;
+    int n_closed_kan = 0;
+    int meld_fu_total = 0;
+    int meld_red_fan = 0;
+    int meld_dora_fan = 0;
+
+    for (int slot = 0; slot < mc && slot < kMaxMelds; ++slot) {
+        if (meld_contains_red(e.melds[slot])) {
+            ++meld_red_fan;
+        }
+    }
+
+    auto add_face = [&](int f, int amt) {
+        meld_dora_fan += amt * static_cast<int>(dora34[f]);
+        if (f >= 27) {
+            meld_flags |= kMeldHasHonor;
+            if (amt >= 3) {
+                hz_trips |= static_cast<u8>(1U << static_cast<u32>(f - 27));
+            }
+            if (f != 32) {
+                meld_flags &= ~kMeldAllGreen;
+            }
+        } else {
+            meld_flags |= (kMeldSuited0 << static_cast<u32>(f / 9));
+            const int r = f % 9;
+            if (r == 0 || r == 8) {
+                meld_flags |= kMeldHasTerminal;
+            } else {
+                meld_flags |= kMeldHasTanyao;
+            }
+            if (!is_all_green_tile(f)) {
+                meld_flags &= ~kMeldAllGreen;
+            }
+        }
+    };
+
+    for (int slot = 0; slot < kMaxMelds; ++slot) {
+        const u16 m = e.melds[slot];
+        if (meld_is_empty(m)) {
+            continue;
+        }
+        if (!meld_is_closed_kan(m)) {
+            meld_flags &= ~kMeldConcealed;
+        }
+        if (!meld_has_outside(m)) {
+            meld_flags &= ~kMeldHasOutside;
+        }
+        n_kan += meld_is_kan(m) ? 1 : 0;
+        n_closed_kan += meld_is_closed_kan(m) ? 1 : 0;
+        meld_fu_total += meld_fu(m);
+        const int target = meld_target_type(m);
+        if (meld_is_chi(m)) {
+            const int start = clamp_int(target - chi_index(meld_action(m)), 0, 31);
+            meld_chow |= 1U << static_cast<u32>(start);
+            add_face(start, 1);
+            add_face(start + 1, 1);
+            add_face(start + 2, 1);
+        } else {
+            if ((meld_is_pon(m) || meld_is_kan(m)) && target < 27) {
+                meld_pung |= 1U << static_cast<u32>(target);
+            }
+            const int amt = (meld_is_pon(m) ? 3 : 0) + (meld_is_kan(m) ? 4 : 0);
+            if (amt > 0) {
+                add_face(target, amt);
+            }
+        }
+    }
+
+    out.meld_chow = meld_chow;
+    out.meld_pung = meld_pung;
+    out.meld_flags = meld_flags;
+    out.meld_hz_triplets = hz_trips;
+    out.n_kan = static_cast<u8>(n_kan);
+    out.n_closed_kan = static_cast<u8>(n_closed_kan);
+    out.meld_fu_total = static_cast<u8>(meld_fu_total);
+    out.meld_red_fan = static_cast<u8>(meld_red_fan);
+    out.meld_dora_fan = static_cast<u8>(meld_dora_fan);
+    out.mc = static_cast<u8>(mc);
+    out.pad0 = 0U;
+}
+
+__device__ __forceinline__ float mortal_tsumo_pts_fast(
+    bool is_oya,
+    int fu_idx,
+    int fu,
+    int han
+) noexcept {
+    const int oya = is_oya ? 1 : 0;
+    if (han >= 5) {
+        const int hi = (han >= 13) ? 8 : (han - 5);
+        return kTsumoPtsHiLut[oya][hi];
+    }
+    if (fu_idx >= 0) {
+        const int li = (han <= 1) ? 0 : (han - 1);
+        return kTsumoPtsLoLut[oya][fu_idx][li];
+    }
+    return static_cast<float>(mortal_point_calc(is_oya, fu, han).tsumo_total);
+}
+
+// 100% bit-exact SWAR-native tsumo yaku evaluator for Hopper SP leaves matching mahcu::yaku_evaluate
+// (is_ron=false, use_red_fives=true, enable_single_double_yakuman=false) across ALL 52 yaku
+// including all 13 yakuman, chiitoitsu, kokushi, and multi-yakuman stacking.
+// Uses sm.sh_base.code[0..2] (zero suit-code loops), precomputed SpMeldInfo (zero meld loops),
+// precomputed base_hand_dora (zero 34-face dora loops), and 1-pattern register reuse (STACK: 0!).
+__device__ __forceinline__ YakuValue sp_leaf_yaku_tsumo_hopper(
+    const Tables& tables,
+    const SpWorkerSmemHopper& sm,
+    u32 wm,
+    u32 wp,
+    u32 ws,
+    u32 wz,
+    int win_t37,
+    int wf,
+    int prev_w,
+    int seat_w,
+    bool assume_r,
+    int base_hand_dora,
+    int base_red_fan
+) noexcept {
+    const SpMeldInfo& mi = sm.meld_info;
+    const bool is_hand_concealed = (mi.meld_flags & kMeldConcealed) != 0U;
+    const bool meld_outside = (mi.meld_flags & kMeldHasOutside) != 0U;
+
+    const u32 h_ge3 = ((wz & (wz >> 1U)) | (wz >> 2U)) & 0x00049249U;
+    const u32 h_eq2 = (~wz & (wz >> 1U) & ~(wz >> 2U)) & 0x00049249U;
+    const u32 h_eq3 = (wz & (wz >> 1U) & ~(wz >> 2U)) & 0x00049249U;
+    const u32 flat_h_ge3 = mahcu::swar::pack7_step3(h_ge3) | static_cast<u32>(mi.meld_hz_triplets);
+    const u32 flat_h_ge2 = mahcu::swar::pack7_step3(((wz >> 1U) | (wz >> 2U)) & 0x00049249U) |
+        static_cast<u32>(mi.meld_hz_triplets);
+
+    const int four_winds = __popc(flat_h_ge3 & 0x0FU);
+    const int three_dragons = __popc((flat_h_ge3 >> 4U) & 0x07U);
+
+    const u32 suited_or = wm | wp | ws;
+    const bool has_tanyao =
+        ((mi.meld_flags & kMeldHasTanyao) != 0U) || ((suited_or & 0x00FFFFF8U) != 0U);
+    const bool has_honor = ((mi.meld_flags & kMeldHasHonor) != 0U) || ((wz & 0x001FFFFFU) != 0U);
+    const bool suited0 = ((mi.meld_flags & kMeldSuited0) != 0U) || ((wm & 0x07FFFFFFU) != 0U);
+    const bool suited1 = ((mi.meld_flags & kMeldSuited1) != 0U) || ((wp & 0x07FFFFFFU) != 0U);
+    const bool suited2 = ((mi.meld_flags & kMeldSuited2) != 0U) || ((ws & 0x07FFFFFFU) != 0U);
+    const int flush_suits = (suited0 ? 1 : 0) + (suited1 ? 1 : 0) + (suited2 ? 1 : 0);
+    const bool is_flush = (flush_suits == 1);
+    const bool has_suited = (flush_suits > 0);
+    const bool has_outside_in_flatten =
+        ((mi.meld_flags & kMeldHasTerminal) != 0U) || ((suited_or & 0x07000007U) != 0U);
+    const bool is_all_green = ((mi.meld_flags & kMeldAllGreen) != 0U) &&
+        ((wm & 0x07FFFFFFU) == 0U) && ((wp & 0x07FFFFFFU) == 0U) && ((ws & 0x071C7007U) == 0U) &&
+        ((wz & 0x001C7FFFU) == 0U);
+
+    const int c_seat = static_cast<int>((wz >> static_cast<u32>(seat_w * 3)) & 7U);
+    const int c_prev = static_cast<int>((wz >> static_cast<u32>(prev_w * 3)) & 7U);
+    const bool is_pinfu_base = is_hand_concealed && (mi.mc == 0U) && (wf < 27) &&
+        ((h_ge3 & 0x00000249U) == 0U) && (c_seat == 0) && (c_prev == 0) &&
+        ((wz & 0x001FF000U) == 0U);
+
+    const int concealed_honor_pungs = __popc(h_ge3) + static_cast<int>(mi.n_closed_kan);
+    const bool seat_pair = (c_seat == 2);
+    const bool prev_pair = (c_prev == 2);
+    const int wind_pair_fu =
+        (seat_w == prev_w && seat_pair) ? 4 : ((seat_pair ? 2 : 0) + (prev_pair ? 2 : 0));
+    const bool any_dragon_pair = (h_eq2 & 0x00049000U) != 0U;
+    int fu_base = 2 + static_cast<int>(mi.meld_fu_total) + wind_pair_fu +
+        (any_dragon_pair ? 2 : 0) + 8 * __popc(h_eq3);
+    if (wf >= 27 && ((wz >> static_cast<u32>((wf - 27) * 3)) & 7U) == 2U) {
+        fu_base += 2;
+    }
+
+    const int code0 = sm.sh_base.code[0] + ((wf < 9) ? pow5(wf) : 0);
+    const int code1 = sm.sh_base.code[1] + ((wf >= 9 && wf < 18) ? pow5(wf - 9) : 0);
+    const int code2 = sm.sh_base.code[2] + ((wf >= 18 && wf < 27) ? pow5(wf - 18) : 0);
+    const int wf_suit = (wf < 27) ? (wf / 9) : -1;
+    const int wf_pos = (wf < 27) ? (wf - wf_suit * 9) : 0;
+
+    int best_key = -1;
+    int best_p_fan = 0;
+    bool best_p_has_yaku = false;
+    bool best_p_ryan = false;
+    int fu_best = 20;
+    bool four_pungs = false;
+    bool any_nine_gates = false;
+
+#pragma unroll 1
+    for (int pat = 0; pat < 3; ++pat) {
+        bool ps_pinfu = is_pinfu_base;
+        bool ps_outside = meld_outside;
+        int ps_dc = 0;
+        u32 ps_chow = mi.meld_chow;
+        u32 ps_pung = mi.meld_pung;
+        int ps_cpung = concealed_honor_pungs;
+        bool ps_ng = false;
+        int ps_fu = fu_base;
+
+#pragma unroll 1
+        for (int suit = 0; suit < 3; ++suit) {
+            const int scode = (suit == 0) ? code0 : ((suit == 1) ? code1 : code2);
+            const u32 entry = mahcu::swar::table_ldg(
+                tables.yaku + static_cast<std::size_t>(scode) * 3U + static_cast<std::size_t>(pat)
+            );
+            const int head = static_cast<int>(entry & 0xFU);
+            const int chow = static_cast<int>((entry >> 4U) & 0x7FU);
+            const int pung = static_cast<int>((entry >> 11U) & 0x1FFU);
+            const int n_pung = static_cast<int>((entry >> 20U) & 0x7U);
+            const int n_dc = static_cast<int>((entry >> 23U) & 0x3U);
+            const int out_c = static_cast<int>((entry >> 25U) & 0x1U);
+            const int ng_c = static_cast<int>(entry >> 26U);
+
+            const bool in_range = (suit == wf_suit);
+            const int open_end = ((chow ^ (chow & 1)) << 2) | (chow ^ (chow & 0x40));
+            ps_pinfu = ps_pinfu && (!in_range || (((open_end >> wf_pos) & 1) == 1)) && (pung == 0);
+            ps_outside = ps_outside && (out_c == 1);
+            ps_dc += n_dc;
+            ps_chow |= static_cast<u32>(chow) << static_cast<u32>(9 * suit);
+            ps_pung |= static_cast<u32>(pung) << static_cast<u32>(9 * suit);
+            ps_cpung += n_pung;
+            ps_ng = ps_ng || (ng_c == 1);
+
+            const int outside_pung = pung & 0x101;
+            const int n_outside_pung = (outside_pung & 1) + ((outside_pung >> 8) & 1);
+            const bool strong = in_range &&
+                (((((1 << head) | ((chow & 1) << 2) | (chow & 0x40) | (chow << 1)) >> wf_pos) &
+                  1) == 1);
+            ps_fu += 4 * n_pung + 4 * n_outside_pung + (strong ? 2 : 0);
+        }
+
+        if (ps_pinfu) {
+            ps_fu = 0;
+        }
+        ps_fu += 20;
+        if (!is_hand_concealed && ps_fu == 20) {
+            ps_fu += 10;
+        }
+
+        four_pungs = four_pungs || (ps_cpung == 4);
+        any_nine_gates = any_nine_gates || ps_ng;
+
+        int p_fan = 0;
+        bool p_has_yaku = false;
+        const bool p_ryan = (ps_dc == 2);
+        if (ps_pinfu) {
+            p_fan += is_hand_concealed ? 1 : 0;
+            p_has_yaku = true;
+        }
+        if (is_hand_concealed && ps_dc == 1) {
+            p_fan += 1;
+            p_has_yaku = true;
+        }
+        if (p_ryan) {
+            p_fan += is_hand_concealed ? 3 : 0;
+            p_has_yaku = true;
+        }
+        if (ps_outside && has_honor && has_tanyao) {
+            p_fan += is_hand_concealed ? 2 : 1;
+            p_has_yaku = true;
+        }
+        if (ps_outside && !has_honor) {
+            p_fan += is_hand_concealed ? 3 : 2;
+            p_has_yaku = true;
+        }
+        if (((ps_chow & 0x49U) == 0x49U) || (((ps_chow >> 9U) & 0x49U) == 0x49U) ||
+            (((ps_chow >> 18U) & 0x49U) == 0x49U)) {
+            p_fan += is_hand_concealed ? 2 : 1;
+            p_has_yaku = true;
+        }
+        if ((ps_chow & (ps_chow >> 9U) & (ps_chow >> 18U) & 0xFFU) != 0U) {
+            p_fan += is_hand_concealed ? 2 : 1;
+            p_has_yaku = true;
+        }
+        if ((ps_pung & (ps_pung >> 9U) & (ps_pung >> 18U) & 0x1FFU) != 0U) {
+            p_fan += 2;
+            p_has_yaku = true;
+        }
+        if (ps_chow == 0U) {
+            p_fan += 2;
+            p_has_yaku = true;
+        }
+        if (ps_cpung == 3) {
+            p_fan += 2;
+            p_has_yaku = true;
+        }
+        if (mi.n_kan == 3U) {
+            p_fan += 2;
+            p_has_yaku = true;
+        }
+
+        const int key = p_fan * 200 + ps_fu;
+        if (pat == 0 || key > best_key) {
+            best_key = key;
+            best_p_fan = p_fan;
+            best_p_has_yaku = p_has_yaku;
+            best_p_ryan = p_ryan;
+            fu_best = ps_fu;
+        }
+    }
+    const int rem10 = fu_best % 10;
+    if (rem10 != 0) {
+        fu_best += 10 - rem10;
+    }
+
+    if (!best_p_ryan && mi.mc == 0U) {
+        const u32 p_m = (~wm & (wm >> 1U) & ~(wm >> 2U)) & 0x01249249U;
+        const u32 p_p = (~wp & (wp >> 1U) & ~(wp >> 2U)) & 0x01249249U;
+        const u32 p_s = (~ws & (ws >> 1U) & ~(ws >> 2U)) & 0x01249249U;
+        const int hand_pairs = __popc(p_m | (p_p << 1U) | (p_s << 2U)) + __popc(h_eq2);
+        if (hand_pairs == 7) {
+            best_p_fan = 2;
+            best_p_has_yaku = true;
+            fu_best = 25;
+        }
+    }
+
+    // All 13 yakuman checks (enable_single_double_yakuman=false -> double_ym == 1, is_ron=false).
+    if (three_dragons == 3 || four_pungs || !has_suited || is_all_green || !has_tanyao ||
+        any_nine_gates || four_winds >= 3 || mi.n_kan == 4U) {
+        int ym = 0;
+        if (three_dragons == 3) {
+            ++ym;
+        }
+        if (four_pungs) {
+            const int wtc = mortal_swar_cnt(wm, wp, ws, wz, wf);
+            if (wtc >= 3) {
+                ++ym;
+            }
+            if (wtc == 2) {
+                ++ym;
+            }
+        }
+        if (!has_suited) {
+            ++ym;
+        }
+        if (is_all_green) {
+            ++ym;
+        }
+        if (!has_tanyao && !has_honor) {
+            ++ym;
+        }
+        if (any_nine_gates) {
+            ++ym;
+        }
+        if (!has_tanyao) {
+            const bool all_o = ((wm & 7U) != 0U) && (((wm >> 24U) & 7U) != 0U) &&
+                ((wp & 7U) != 0U) && (((wp >> 24U) & 7U) != 0U) && ((ws & 7U) != 0U) &&
+                (((ws >> 24U) & 7U) != 0U) &&
+                (((wz | (wz >> 1U) | (wz >> 2U)) & 0x00049249U) == 0x00049249U);
+            if (all_o) {
+                ++ym;
+            }
+        }
+        if (four_winds == 4) {
+            ++ym;
+        }
+        if (four_winds == 3 && ((flat_h_ge2 & 0x0FU) == 0x0FU)) {
+            ++ym;
+        }
+        if (mi.n_kan == 4U) {
+            ++ym;
+        }
+        if (ym > 0) {
+            return {true, ym, 0};
+        }
+    }
+
+    int h_fan = 0;
+    bool h_has_yaku = false;
+    if (!has_honor && !has_outside_in_flatten) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if (is_flush && has_honor) {
+        h_fan += is_hand_concealed ? 3 : 2;
+        h_has_yaku = true;
+    }
+    if (is_flush && !has_honor) {
+        h_fan += is_hand_concealed ? 6 : 5;
+        h_has_yaku = true;
+    }
+    if (!has_tanyao) {
+        h_fan += 2;
+        h_has_yaku = true;
+    }
+    if ((flat_h_ge3 & 0x10U) != 0U) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if ((flat_h_ge3 & 0x20U) != 0U) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if ((flat_h_ge3 & 0x40U) != 0U) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if (((flat_h_ge2 & 0x70U) == 0x70U) && (three_dragons >= 2)) {
+        h_fan += 2;
+        h_has_yaku = true;
+    }
+    if (is_hand_concealed) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if (assume_r) {
+        h_fan += is_hand_concealed ? 1 : 0;
+        h_has_yaku = true;
+    }
+    if (((flat_h_ge3 >> static_cast<u32>(prev_w)) & 1U) != 0U) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+    if (((flat_h_ge3 >> static_cast<u32>(seat_w)) & 1U) != 0U) {
+        h_fan += 1;
+        h_has_yaku = true;
+    }
+
+    const bool has_yaku = best_p_has_yaku || h_has_yaku;
+    const int fan_dora =
+        base_hand_dora + static_cast<int>(sm.dora34[wf]) + static_cast<int>(mi.meld_dora_fan);
+    const int red_fan = base_red_fan + ((win_t37 >= 34) ? 1 : 0);
+    return {has_yaku, best_p_fan + h_fan + fan_dora + red_fan, fu_best};
+}
+
+// Hopper-isolated fast leaf scorer: O(1) uradora delta from warp-precomputed base + __constant__
+// kTsumoPtsLut (zero ceil100 divisions, zero 34-face scalar loops, 100% bit-exact FP32!).
+__device__ __forceinline__ bool compute_leaf_scores_lane_hopper(
+    const MortalExtractedState& e,
+    const Tables& tables,
+    const SpWorkerSmemHopper& sm,
+    u32 hm,
+    u32 hp,
+    u32 hs,
+    u32 hz,
+    int win_t37,
+    int base_hand_dora,
+    int base_red_fan,
+    int base_tot_w,
+    int base_n1,
+    int base_n2,
+    int base_n3,
+    int base_n4,
+    float* out_sc4
+) noexcept {
+    const int wf = to_tile_type(win_t37);
+    const int c_old = mortal_swar_cnt(hm, hp, hs, hz, wf);
+    u32 wm = hm;
+    u32 wp = hp;
+    u32 ws = hs;
+    u32 wz = hz;
+    mortal_swar_add_t37(wm, wp, ws, wz, win_t37);
+
+    const bool assume_r = (sm.assume_riichi != 0U);
+    const bool is_oya = (sm.is_oya != 0U);
+    const YakuValue yv = sp_leaf_yaku_tsumo_hopper(
+        tables,
+        sm,
+        wm,
+        wp,
+        ws,
+        wz,
+        win_t37,
+        wf,
+        static_cast<int>(e.bakaze) - 27,
+        static_cast<int>(e.jikaze) - 27,
+        assume_r,
+        base_hand_dora,
+        base_red_fan
+    );
+    if (!yv.has_yaku) {
+        return false;
+    }
+    if (yv.fu == 0) {
+        const float ypts =
+            static_cast<float>((is_oya ? 48000 : 32000) * ((yv.fan > 0) ? yv.fan : 1));
+        out_sc4[0] = ypts;
+        out_sc4[1] = ypts;
+        out_sc4[2] = ypts;
+        out_sc4[3] = ypts;
+        return true;
+    }
+    const int fu = yv.fu;
+    const int han = yv.fan;
+    const int fu_idx = (fu == 25) ? 15 : ((fu >= 20 && fu <= 160) ? (((fu - 20) * 205) >> 11) : -1);
+
+    if (assume_r && e.n_dora_ind == 1U) {
+        const int dec_wf = (sm.cur_wall[wf] > 0U) ? 1 : 0;
+        const int tot_w = base_tot_w - dec_wf;
+        int n1 = base_n1;
+        int n2 = base_n2;
+        int n3 = base_n3;
+        int n4 = base_n4;
+        const int wc_pf = static_cast<int>(sm.cur_wall[mortal_dora_prev(wf)]);
+        if (c_old == 1) {
+            n1 -= wc_pf;
+        } else if (c_old == 2) {
+            n2 -= wc_pf;
+        } else if (c_old == 3) {
+            n3 -= wc_pf;
+        } else if (c_old == 4) {
+            n4 -= wc_pf;
+        }
+        const int c_new = c_old + 1;
+        if (c_new == 1) {
+            n1 += wc_pf;
+        } else if (c_new == 2) {
+            n2 += wc_pf;
+        } else if (c_new == 3) {
+            n3 += wc_pf;
+        } else if (c_new == 4) {
+            n4 += wc_pf;
+        }
+        if (dec_wf != 0) {
+            const int c_nxt = mortal_swar_cnt(hm, hp, hs, hz, mortal_dora_next(wf));
+            if (c_nxt == 1) {
+                --n1;
+            } else if (c_nxt == 2) {
+                --n2;
+            } else if (c_nxt == 3) {
+                --n3;
+            } else if (c_nxt == 4) {
+                --n4;
+            }
+        }
+        const int sum_ind = n1 + n2 + n3 + n4;
+        const int n0 = (tot_w > sum_ind) ? (tot_w - sum_ind) : 0;
+        const float inv_w = (tot_w > 0) ? (1.0F / static_cast<float>(tot_w)) : 0.0F;
+        const float p0 = static_cast<float>(n0) * inv_w;
+        const float p1 = static_cast<float>(n1) * inv_w;
+        const float p2 = static_cast<float>(n2) * inv_w;
+        const float p3 = static_cast<float>(n3) * inv_w;
+        const float p4 = static_cast<float>(n4) * inv_w;
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            float ev = 0.0F;
+            if (n0 > 0) {
+                ev += p0 * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i);
+            }
+            if (n1 > 0) {
+                ev += p1 * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i + 1);
+            }
+            if (n2 > 0) {
+                ev += p2 * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i + 2);
+            }
+            if (n3 > 0) {
+                ev += p3 * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i + 3);
+            }
+            if (n4 > 0) {
+                ev += p4 * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i + 4);
+            }
+            out_sc4[i] = ev;
+        }
+    } else if (assume_r && e.n_dora_ind > 1U) {
+        const int row = (e.n_dora_ind <= 5U) ? (static_cast<int>(e.n_dora_ind) - 1) : 4;
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            float ev = 0.0F;
+            for (int j = 0; j < 13; ++j) {
+                const float p = kUradoraProb[row][j];
+                if (p > 0.0F) {
+                    ev += p * mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i + j);
+                }
+            }
+            out_sc4[i] = ev;
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            out_sc4[i] = mortal_tsumo_pts_fast(is_oya, fu_idx, fu, han + i);
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ void rebuild_wall_from_drawn_warp_hopper(
+    SpWorkerSmemHopper& sm,
+    u32 dk,
+    int lane
+) noexcept {
+    sm.cur_wall[lane] = sm.init_wall[lane];
+    if (lane < 2) {
+        sm.cur_wall[32 + lane] = sm.init_wall[32 + lane];
+    }
+    __syncwarp();
+    if (lane == 0) {
+        u8 aka_out = sm.init_aka_wall;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const u8 t = static_cast<u8>((dk >> static_cast<u32>(i * 8)) & 0xFFU);
+            if (t == 0xFFU) {
+                break;
+            }
+            const int f = to_tile_type(static_cast<int>(t));
+            if (sm.cur_wall[f] > 0U) {
+                --sm.cur_wall[f];
+            }
+            if (t >= 34U) {
+                aka_out &= static_cast<u8>(~(1U << static_cast<u32>(t - 34U)));
+            }
+        }
+        sm.cur_aka_wall = aka_out;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void populate_draw_frame_hopper(
+    const MortalExtractedState& e,
+    const Tables& tables,
+    SpWorkerSmemHopper& sm,
+    SpFrame& fr,
+    int lane
+) noexcept {
+    rebuild_wall_from_drawn_warp_hopper(sm, fr.drawn_key, lane);
+    const int len_div3 = static_cast<int>(e.len_div3);
+    const int target_sh = static_cast<int>(fr.sh) - 1;
+    mortal_shanten_base_init_warp_hopper(
+        tables,
+        fr.hm,
+        fr.hp,
+        fr.hs,
+        fr.hz,
+        len_div3,
+        lane,
+        sm.sh_base
+    );
+
+    const int w0 = static_cast<int>(sm.cur_wall[lane]);
+    bool imp0 = false;
+    if (w0 > 0) {
+        const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+        if (c0 < 4) {
+            imp0 =
+                (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, 1, len_div3) ==
+                 target_sh);
+        }
+    }
+    int w1 = 0;
+    bool imp1 = false;
+    if (lane < 2) {
+        w1 = static_cast<int>(sm.cur_wall[32 + lane]);
+        if (w1 > 0) {
+            const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
+            if (c1 < 4) {
+                imp1 =
+                    (mortal_shanten_inc_1tile_hopper(
+                         tables,
+                         sm.sh_base,
+                         32 + lane,
+                         c1,
+                         1,
+                         len_div3
+                     ) == target_sh);
+            }
+        }
+    }
+    const u32 mask_hi = __ballot_sync(kFullMask, imp1) & 3U;
+
+    if (lane < kMaxSpTurns) {
+        fr.tp[lane] = 0.0F;
+        fr.wp[lane] = 0.0F;
+        fr.ev[lane] = 0.0F;
+    }
+
+    // 32-lane warp-parallel item_t37/item_cnt compaction in exact ascending tile order!
+    const int suit5 = (lane == 4) ? 0 : ((lane == 13) ? 1 : ((lane == 22) ? 2 : -1));
+    const bool aka_here =
+        (suit5 >= 0) && (((sm.cur_aka_wall >> static_cast<u32>(suit5)) & 1U) != 0U);
+    const u32 emit0 = imp0 ? ((aka_here && w0 >= 2) ? 2U : 1U) : 0U;
+    const u32 inc_n = warp_inclusive_scan_u32(emit0, lane);
+    const u32 pos0 = inc_n - emit0;
+    if (imp0) {
+        if (aka_here) {
+            if (w0 >= 2) {
+                fr.item_t37[pos0] = static_cast<u8>(lane);
+                fr.item_cnt[pos0] = static_cast<u8>(w0 - 1);
+                fr.item_t37[pos0 + 1U] = static_cast<u8>(34 + suit5);
+                fr.item_cnt[pos0 + 1U] = 1U;
+            } else {
+                fr.item_t37[pos0] = static_cast<u8>(34 + suit5);
+                fr.item_cnt[pos0] = 1U;
+            }
+        } else {
+            fr.item_t37[pos0] = static_cast<u8>(lane);
+            fr.item_cnt[pos0] = static_cast<u8>(w0);
+        }
+    }
+    const u32 base_hi = __shfl_sync(kFullMask, inc_n, 31);
+    if (lane < 2 && imp1) {
+        const u32 pos1 = base_hi + ((lane == 1 && (mask_hi & 1U) != 0U) ? 1U : 0U);
+        fr.item_t37[pos1] = static_cast<u8>(32 + lane);
+        fr.item_cnt[pos1] = static_cast<u8>(w1);
+    }
+
+    int sreq = (imp0 ? w0 : 0) + ((lane < 2 && imp1) ? w1 : 0);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sreq += __shfl_xor_sync(kFullMask, sreq, off);
+    }
+    if (lane == 0) {
+        fr.n_items = static_cast<u8>(base_hi + static_cast<u32>(__popc(mask_hi)));
+        fr.sum_req = static_cast<u8>(sreq);
+        fr.idx = 0U;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void populate_discard_frame_hopper(
+    const MortalExtractedState& e,
+    const Tables& tables,
+    SpWorkerSmemHopper& sm,
+    SpFrame& fr,
+    int lane
+) noexcept {
+    const int len_div3 = static_cast<int>(e.len_div3);
+    const int cur_sh = static_cast<int>(fr.sh);
+    mortal_shanten_base_init_warp_hopper(
+        tables,
+        fr.hm,
+        fr.hp,
+        fr.hs,
+        fr.hz,
+        len_div3,
+        lane,
+        sm.sh_base
+    );
+    bool keep0 = false;
+    const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+    if (c0 > 0) {
+        keep0 =
+            (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, -1, len_div3) == cur_sh);
+    }
+    const u32 mask_lo = __ballot_sync(kFullMask, keep0);
+    bool keep1 = false;
+    if (lane < 2) {
+        const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
+        if (c1 > 0) {
+            keep1 =
+                (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, 32 + lane, c1, -1, len_div3) ==
+                 cur_sh);
+        }
+    }
+    const u32 mask_hi = __ballot_sync(kFullMask, keep1) & 3U;
+
+    if (lane < kMaxSpTurns) {
+        fr.tp[lane] = 0.0F;
+        fr.wp[lane] = 0.0F;
+        fr.ev[lane] = -1.0F;
+        fr.best_t37[lane] = 0xFFU;
+    }
+
+    // 32-lane warp-parallel compaction in exact ascending tile order!
+    const u32 lt_mask = (1U << static_cast<u32>(lane)) - 1U;
+    if (keep0) {
+        const int pos = __popc(mask_lo & lt_mask);
+        const int suit5 = (lane == 4) ? 0 : ((lane == 13) ? 1 : ((lane == 22) ? 2 : -1));
+        int t37 = lane;
+        if (suit5 >= 0 && c0 == 1 && (((fr.hz >> static_cast<u32>(21 + suit5)) & 1U) != 0U)) {
+            t37 = 34 + suit5;
+        }
+        fr.item_t37[pos] = static_cast<u8>(t37);
+    }
+    const int base_hi = __popc(mask_lo);
+    if (lane < 2 && keep1) {
+        const int pos = base_hi + ((lane == 1 && (mask_hi & 1U) != 0U) ? 1 : 0);
+        fr.item_t37[pos] = static_cast<u8>(32 + lane);
+    }
+    if (lane == 0) {
+        fr.n_items = static_cast<u8>(base_hi + __popc(mask_hi));
+        fr.idx = 0U;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void accum_draw_child_hopper(
+    const SpSlotState& ss,
+    const SpWorkerSmemHopper& sm,
+    SpFrame& dst,
+    int cnt,
+    int T,
+    int lane
+) noexcept {
+    float m = 0.0F;
+    float g_tp = 0.0F;
+    float g_wp = 0.0F;
+    float g_ev = 0.0F;
+    if (lane < T) {
+        m = ss.not_tsumo_p[dst.sum_req][lane];
+        if (m > 0.0F) {
+            const float w = ss.tsumo_p[cnt - 1][lane] * m;
+            const bool has_next = (lane + 1 < T);
+            if (dst.sh == 1U) {
+                g_tp = w;
+            } else if (has_next) {
+                g_tp = w * sm.child_tp[lane + 1];
+            }
+            if (has_next) {
+                g_wp = w * sm.child_wp[lane + 1];
+                g_ev = w * sm.child_ev[lane + 1];
+            }
+        }
+    }
+    g_tp = warp_suffix_sum(g_tp, lane, T);
+    g_wp = warp_suffix_sum(g_wp, lane, T);
+    g_ev = warp_suffix_sum(g_ev, lane, T);
+    if (lane < T && m > 0.0F) {
+        const float inv_m = 1.0F / m;
+        dst.tp[lane] += g_tp * inv_m;
+        dst.wp[lane] += g_wp * inv_m;
+        dst.ev[lane] += g_ev * inv_m;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void eval_draw_iterative_hopper(
+    const MortalExtractedState& e,
+    const Tables& tables,
+    const SpSlotState& ss,
+    SpWorkerSmemHopper& sm,
+    SpCacheKey* cache_keys,
+    SpCacheVal* cache_vals,
+    u32 slot_u32,
+    u32 launch_gen,
+    u32 init_hm,
+    u32 init_hp,
+    u32 init_hs,
+    u32 init_hz,
+    u32 init_dk,
+    u8 start_kind,
+    int start_sh,
+    int lane
+) noexcept {
+    const int T = static_cast<int>(sm.T);
+    const int root_sh = static_cast<int>(sm.root_sh);
+    const bool use_cache = (start_sh >= 1 || start_kind != 0U);
+    // For start_kind==0 (LO root DRAW(sh)), sp==1 is DISCARD(sh-1) with 0.000% hit rate
+    // (unique root discard + unique draw); skip caching sp==1 to cut cache pollution & traffic!
+    const int min_cache_sp = (start_kind == 0U) ? 2 : 1;
+    int sp = 0;
+    if (lane == 0) {
+        SpFrame& r = sm.stack[0];
+        r.hm = init_hm;
+        r.hp = init_hp;
+        r.hs = init_hs;
+        r.hz = init_hz;
+        r.drawn_key = init_dk;
+        r.kind = start_kind;
+        r.sh = static_cast<u8>(start_sh);
+    }
+    __syncwarp();
+    if (start_kind == 0U) {
+        populate_draw_frame_hopper(e, tables, sm, sm.stack[0], lane);
+    } else {
+        populate_discard_frame_hopper(e, tables, sm, sm.stack[0], lane);
+    }
+
+    while (sp >= 0) {
+        SpFrame& fr = sm.stack[sp];
+        if (fr.idx >= fr.n_items) {
+            if (use_cache && sp >= min_cache_sp) {
+                const u32 tag =
+                    (slot_u32 << 8U) | (static_cast<u32>(fr.kind) << 4U) | static_cast<u32>(fr.sh);
+                sp_cache_store_hopper(
+                    cache_keys,
+                    cache_vals,
+                    kHopperSubCacheMask,
+                    fr,
+                    tag,
+                    launch_gen,
+                    T,
+                    lane
+                );
+            }
+            if (lane < kMaxSpTurns) {
+                sm.child_tp[lane] = fr.tp[lane];
+                sm.child_wp[lane] = fr.wp[lane];
+                sm.child_ev[lane] = (fr.ev[lane] < 0.0F) ? 0.0F : fr.ev[lane];
+            }
+            __syncwarp();
+            --sp;
+            if (sp < 0) {
+                break;
+            }
+
+            SpFrame& par = sm.stack[sp];
+            const int item_i = static_cast<int>(par.idx) - 1;
+            if (par.kind == 0U) {
+                accum_draw_child_hopper(
+                    ss,
+                    sm,
+                    par,
+                    static_cast<int>(par.item_cnt[item_i]),
+                    T,
+                    lane
+                );
+            } else {
+                const int t37 = static_cast<int>(par.item_t37[item_i]);
+                if (lane < T) {
+                    const int new_v = static_cast<int>(sm.child_ev[lane]);
+                    const int cur_v =
+                        (par.best_t37[lane] == 0xFFU) ? -1 : static_cast<int>(par.ev[lane]);
+                    bool better = (par.best_t37[lane] == 0xFFU) || (new_v > cur_v);
+                    if (!better && new_v == cur_v) {
+                        better = mortal_discard_priority_key(t37) >
+                            mortal_discard_priority_key(static_cast<int>(par.best_t37[lane]));
+                    }
+                    if (better) {
+                        par.best_t37[lane] = static_cast<u8>(t37);
+                        par.tp[lane] = sm.child_tp[lane];
+                        par.wp[lane] = sm.child_wp[lane];
+                        par.ev[lane] = sm.child_ev[lane];
+                    }
+                }
+                __syncwarp();
+            }
+            continue;
+        }
+
+        // Exact T == root_sh pruning at DRAW(1): only turn t_last = T - 1 is reachable, so
+        // has_next = (t_last + 1 < T) is false -> DISCARD(0)/DRAW(0) children are never read!
+        if (fr.kind == 0U && fr.sh == 1U && T == root_sh) {
+            const int t_last = T - 1;
+            if (lane == t_last) {
+                const float m = ss.not_tsumo_p[fr.sum_req][t_last];
+                if (m > 0.0F) {
+                    const float inv_m = 1.0F / m;
+                    float acc_tp = 0.0F;
+                    const int n_items = static_cast<int>(fr.n_items);
+                    for (int i = 0; i < n_items; ++i) {
+                        const int cnt = static_cast<int>(fr.item_cnt[i]);
+                        const float w = ss.tsumo_p[cnt - 1][t_last] * m;
+                        acc_tp += w * inv_m;
+                    }
+                    fr.tp[t_last] = acc_tp;
+                }
+            }
+            if (lane == 0) {
+                fr.idx = fr.n_items;
+            }
+            __syncwarp();
+            continue;
+        }
+
+        if (fr.kind == 0U && fr.sh == 0U) {
+            const int n_items = static_cast<int>(fr.n_items);
+            if (n_items > 0) {
+                const bool ar = (sm.assume_riichi != 0U);
+                const bool wr = (sm.calc_w_riichi != 0U);
+                const bool ht = (sm.calc_haitei != 0U);
+                const bool do_ura1 = ar && (e.n_dora_ind == 1U);
+                const int ht_l = (ht && lane == T - 1) ? 1 : 0;
+
+                // Warp-parallel precomputation of base 13-tile hand dora + uradora wall counts!
+                int dora_acc = 0;
+                int tot_w_acc = 0;
+                int n1_acc = 0;
+                int n2_acc = 0;
+                int n3_acc = 0;
+                int n4_acc = 0;
+                auto accum_base_face = [&](int f) {
+                    const int c = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, f);
+                    dora_acc += c * static_cast<int>(sm.dora34[f]);
+                    if (do_ura1) {
+                        tot_w_acc += static_cast<int>(sm.cur_wall[f]);
+                        if (c > 0 && c <= 4) {
+                            const int wc = static_cast<int>(sm.cur_wall[mortal_dora_prev(f)]);
+                            if (c == 1) {
+                                n1_acc += wc;
+                            } else if (c == 2) {
+                                n2_acc += wc;
+                            } else if (c == 3) {
+                                n3_acc += wc;
+                            } else {
+                                n4_acc += wc;
+                            }
+                        }
+                    }
+                };
+                accum_base_face(lane);
+                if (lane < 2) {
+                    accum_base_face(32 + lane);
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dora_acc += __shfl_xor_sync(kFullMask, dora_acc, off);
+                    if (do_ura1) {
+                        tot_w_acc += __shfl_xor_sync(kFullMask, tot_w_acc, off);
+                        n1_acc += __shfl_xor_sync(kFullMask, n1_acc, off);
+                        n2_acc += __shfl_xor_sync(kFullMask, n2_acc, off);
+                        n3_acc += __shfl_xor_sync(kFullMask, n3_acc, off);
+                        n4_acc += __shfl_xor_sync(kFullMask, n4_acc, off);
+                    }
+                }
+                const int base_red_fan = static_cast<int>((fr.hz >> 21U) & 1U) +
+                    static_cast<int>((fr.hz >> 22U) & 1U) + static_cast<int>((fr.hz >> 23U) & 1U) +
+                    static_cast<int>(sm.meld_info.meld_red_fan);
+
+                float m = 0.0F;
+                if (lane < T) {
+                    m = ss.not_tsumo_p[fr.sum_req][lane];
+                }
+                const float inv_m = (lane < T && m > 0.0F) ? (1.0F / m) : 0.0F;
+                for (int base_i = 0; base_i < n_items; base_i += 32) {
+                    const int idx_i = base_i + lane;
+                    bool valid = false;
+                    if (idx_i < n_items) {
+                        const int wt37 = static_cast<int>(fr.item_t37[idx_i]);
+                        valid = compute_leaf_scores_lane_hopper(
+                            e,
+                            tables,
+                            sm,
+                            fr.hm,
+                            fr.hp,
+                            fr.hs,
+                            fr.hz,
+                            wt37,
+                            dora_acc,
+                            base_red_fan,
+                            tot_w_acc,
+                            n1_acc,
+                            n2_acc,
+                            n3_acc,
+                            n4_acc,
+                            sm.leaf_sc[lane]
+                        );
+                    }
+                    u32 vmask = __ballot_sync(kFullMask, valid);
+                    __syncwarp();
+                    while (vmask != 0U) {
+                        const int k = __ffs(static_cast<int>(vmask)) - 1;
+                        vmask &= (vmask - 1U);
+                        const int cnt = static_cast<int>(fr.item_cnt[base_i + k]);
+                        const float* sc = sm.leaf_sc[k];
+                        float w = 0.0F;
+                        float g_ev = 0.0F;
+                        if (lane < T && m > 0.0F) {
+                            w = ss.tsumo_p[cnt - 1][lane] * m;
+                            g_ev = w * sc[ht_l];
+                        }
+                        const float s_wp = warp_suffix_sum(w, lane, T);
+                        float s_ev = warp_suffix_sum(g_ev, lane, T);
+                        if (ar && wr) {
+                            const float g_ev_wr =
+                                (lane < T && m > 0.0F) ? (w * sc[1 + ht_l]) : 0.0F;
+                            const float s_ev_wr = warp_suffix_sum(g_ev_wr, lane, T);
+                            if (lane == 0) {
+                                s_ev = s_ev_wr + w * (sc[2 + ht_l] - sc[1 + ht_l]);
+                            } else if (lane < T && m > 0.0F) {
+                                s_ev += w * (sc[1 + ht_l] - sc[ht_l]);
+                            }
+                        } else if (ar && lane < T && m > 0.0F) {
+                            s_ev += w * (sc[1 + ht_l] - sc[ht_l]);
+                        }
+                        if (lane < T && m > 0.0F) {
+                            fr.wp[lane] += s_wp * inv_m;
+                            fr.ev[lane] += s_ev * inv_m;
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+            if (lane == 0) {
+                fr.idx = fr.n_items;
+            }
+            __syncwarp();
+            continue;
+        }
+
+        const int cur_i = static_cast<int>(fr.idx);
+        const int t37 = static_cast<int>(fr.item_t37[cur_i]);
+        if (lane == 0) {
+            fr.idx = static_cast<u8>(cur_i + 1);
+        }
+        __syncwarp();
+
+        if (fr.kind == 0U) {
+            u32 nhm = fr.hm;
+            u32 nhp = fr.hp;
+            u32 nhs = fr.hs;
+            u32 nhz = fr.hz;
+            mortal_swar_add_t37(nhm, nhp, nhs, nhz, t37);
+            const u32 ndk = insert_drawn_sorted(fr.drawn_key, static_cast<u8>(t37));
+            const u8 nsh = static_cast<u8>(fr.sh - 1U);
+            const u32 tag = (slot_u32 << 8U) | (1U << 4U) | static_cast<u32>(nsh);
+            if (use_cache && (sp + 1) >= min_cache_sp &&
+                sp_cache_lookup_hopper(
+                    cache_keys,
+                    cache_vals,
+                    kHopperSubCacheMask,
+                    nhm,
+                    nhp,
+                    nhs,
+                    nhz,
+                    ndk,
+                    tag,
+                    nsh,
+                    launch_gen,
+                    T,
+                    lane,
+                    sm
+                )) {
+                accum_draw_child_hopper(ss, sm, fr, static_cast<int>(fr.item_cnt[cur_i]), T, lane);
+            } else {
+                ++sp;
+                if (lane == 0) {
+                    SpFrame& ch = sm.stack[sp];
+                    ch.hm = nhm;
+                    ch.hp = nhp;
+                    ch.hs = nhs;
+                    ch.hz = nhz;
+                    ch.drawn_key = ndk;
+                    ch.kind = 1U;
+                    ch.sh = nsh;
+                }
+                __syncwarp();
+                populate_discard_frame_hopper(e, tables, sm, sm.stack[sp], lane);
+            }
+        } else {
+            u32 nhm = fr.hm;
+            u32 nhp = fr.hp;
+            u32 nhs = fr.hs;
+            u32 nhz = fr.hz;
+            mortal_swar_sub_t37(nhm, nhp, nhs, nhz, t37);
+            const u32 tag = (slot_u32 << 8U) | static_cast<u32>(fr.sh);
+            if (use_cache && (sp + 1) >= min_cache_sp &&
+                sp_cache_lookup_hopper(
+                    cache_keys,
+                    cache_vals,
+                    kHopperSubCacheMask,
+                    nhm,
+                    nhp,
+                    nhs,
+                    nhz,
+                    fr.drawn_key,
+                    tag,
+                    fr.sh,
+                    launch_gen,
+                    T,
+                    lane,
+                    sm
+                )) {
+                if (lane < T) {
+                    const int new_v = static_cast<int>(sm.child_ev[lane]);
+                    const int cur_v =
+                        (fr.best_t37[lane] == 0xFFU) ? -1 : static_cast<int>(fr.ev[lane]);
+                    bool better = (fr.best_t37[lane] == 0xFFU) || (new_v > cur_v);
+                    if (!better && new_v == cur_v) {
+                        better = mortal_discard_priority_key(t37) >
+                            mortal_discard_priority_key(static_cast<int>(fr.best_t37[lane]));
+                    }
+                    if (better) {
+                        fr.best_t37[lane] = static_cast<u8>(t37);
+                        fr.tp[lane] = sm.child_tp[lane];
+                        fr.wp[lane] = sm.child_wp[lane];
+                        fr.ev[lane] = sm.child_ev[lane];
+                    }
+                }
+                __syncwarp();
+            } else {
+                ++sp;
+                if (lane == 0) {
+                    SpFrame& ch = sm.stack[sp];
+                    ch.hm = nhm;
+                    ch.hp = nhp;
+                    ch.hs = nhs;
+                    ch.hz = nhz;
+                    ch.drawn_key = fr.drawn_key;
+                    ch.kind = 0U;
+                    ch.sh = fr.sh;
+                }
+                __syncwarp();
+                populate_draw_frame_hopper(e, tables, sm, sm.stack[sp], lane);
+            }
+        }
+    }
 }
 
 struct GlobalSpCachePolicy {
@@ -695,33 +2014,6 @@ struct GlobalSpCachePolicy {
         const u32 tag =
             (slot_u32 << 8U) | (static_cast<u32>(fr.kind) << 4U) | static_cast<u32>(fr.sh);
         sp_cache_store(keys, vals, cache_mask, fr, tag, launch_gen, T, lane);
-    }
-};
-
-struct PrivSpCachePolicy {
-    SpPrivKey* keys;
-    SpCacheVal* vals;
-    u32 my_gen;
-
-    __device__ __forceinline__ bool lookup(
-        u32 hm,
-        u32 hp,
-        u32 hs,
-        u32 hz,
-        u32 dk,
-        u8 kind,
-        u8 sh,
-        int T,
-        int lane,
-        SpWorkerSmem& sm
-    ) const noexcept {
-        const u32 ksh = (static_cast<u32>(kind) << 4U) | static_cast<u32>(sh);
-        return priv_cache_lookup(keys, vals, hm, hp, hs, hz, dk, ksh, my_gen, T, lane, sm);
-    }
-
-    __device__ __forceinline__ void store(const SpFrame& fr, int T, int lane) const noexcept {
-        const u32 ksh = (static_cast<u32>(fr.kind) << 4U) | static_cast<u32>(fr.sh);
-        priv_cache_store(keys, vals, fr, ksh, my_gen, T, lane);
     }
 };
 
@@ -1174,6 +2466,8 @@ struct SpPrepArgs {
     u32* d_cnt_lo_slots;
     u16* lo_sh2_slots;
     u32* d_cnt_lo_sh2_slots;
+    u16* lo_sh1_slots;
+    u32* d_cnt_lo_sh1_slots;
     float* obs_nchw;
     int active_count;
 };
@@ -1189,14 +2483,20 @@ struct SpBuildWaveArgs {
     int is_hi_wave;
 };
 
-struct SpHopperBuildHiArgs {
+struct SpHopperBuildUnifiedArgs {
     const SpSlotState* slots;
     const u16* hi_slots;
     const u32* d_cnt_hi_slots;
+    const u16* lo_sh2_slots;
+    const u32* d_cnt_lo_sh2_slots;
+    const u16* lo_sh1_slots;
+    const u32* d_cnt_lo_sh1_slots;
+    const u16* lo_sh0_slots;
+    const u32* d_cnt_lo_sh0_slots;
     u32* wave_task_idx;
     u32* d_wave_total;
     u32* d_work_cursor;
-    u32* d_hi_g0_c0;
+    u32 num_sub_tables;
 };
 
 struct SpWorkerArgs {
@@ -1218,20 +2518,20 @@ struct SpWorkerArgs {
     int is_hi_wave;
 };
 
-struct SpHopperHiWorkerArgs {
+struct SpHopperUnifiedWorkerArgs {
     const MortalExtractedState* ext;
     Tables tables;
     SpSlotState* slots;
     const SpTask* tasks_hi;
+    const SpTask* tasks_lo;
     const u16* hi_slots;
     const u32* wave_task_idx;
     const u32* d_wave_total;
-    const u32* d_hi_g0_c0;
     u32* d_work_cursor;
     SpCacheVal* wave_res;
     SpCacheKey* cache_keys;
     SpCacheVal* cache_vals;
-    u32 cache_mask;
+    u32 num_sub_tables;
     u32 launch_gen;
 };
 
@@ -1240,21 +2540,6 @@ struct SpHopperHiReduceArgs {
     const u16* hi_slots;
     const u32* d_cnt_hi_slots;
     const SpCacheVal* wave_res;
-};
-
-struct SpHopperLoWorkerArgs {
-    const MortalExtractedState* ext;
-    Tables tables;
-    SpSlotState* slots;
-    const SpTask* tasks_lo;
-    const u16* lo_sh2_slots;
-    const u32* d_cnt_lo_sh2;
-    const u16* lo_sh01_slots;
-    const u32* d_cnt_lo_sh01;
-    u32* d_work_cursor;
-    SpPrivKey* priv_keys;
-    SpCacheVal* priv_vals;
-    u32 priv_gen_base;
 };
 
 struct SpHiReduceArgs {
@@ -1511,6 +2796,9 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
         if (cur_sh > 3)
             return;
         if (cur_sh < 3) {
+            if (cur_sh == 2 && a.lo_sh2_slots != nullptr && T < 2) {
+                return;
+            }
             SpTask& tk = slot_tasks_lo[ci];
             tk.slot = static_cast<u16>(slot);
             tk.cand_idx = static_cast<u8>(ci);
@@ -1524,6 +2812,9 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
             tk.ds = ds;
             tk.dz = dz;
             tk.drawn_key = 0xFFFFFFFFU;
+            return;
+        }
+        if (a.lo_sh2_slots != nullptr && T < 3) {
             return;
         }
         // Depth-1 split for cur_sh == 3 into per-slot ascending-f array (zero FP32 atomicAdd!).
@@ -1680,16 +2971,23 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
         ss.active_sp = 1U;
         if (cur_sh < 3) {
             if (cur_sh == 2 && a.lo_sh2_slots != nullptr) {
-                const u32 pos = atomicAdd(a.d_cnt_lo_sh2_slots, 1U);
-                a.lo_sh2_slots[pos] = static_cast<u16>(slot);
+                if (T >= 2) {
+                    const u32 pos = atomicAdd(a.d_cnt_lo_sh2_slots, 1U);
+                    a.lo_sh2_slots[pos] = static_cast<u16>(slot);
+                }
+            } else if (cur_sh == 1 && a.lo_sh1_slots != nullptr) {
+                const u32 pos = atomicAdd(a.d_cnt_lo_sh1_slots, 1U);
+                a.lo_sh1_slots[pos] = static_cast<u16>(slot);
             } else {
                 const u32 pos = atomicAdd(a.d_cnt_lo_slots, 1U);
                 a.lo_slots[pos] = static_cast<u16>(slot);
             }
         } else if (cur_sh == 3 && local_hi_t > 0) {
-            ss.n_hi_tasks = static_cast<u16>(local_hi_t);
-            const u32 pos = atomicAdd(a.d_cnt_hi_slots, 1U);
-            a.hi_slots[pos] = static_cast<u16>(slot);
+            if (a.lo_sh2_slots == nullptr || T >= 3) {
+                ss.n_hi_tasks = static_cast<u16>(local_hi_t);
+                const u32 pos = atomicAdd(a.d_cnt_hi_slots, 1U);
+                a.hi_slots[pos] = static_cast<u16>(slot);
+            }
         }
     }
 }
@@ -1870,17 +3168,32 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_hi_reduce_kernel(SpHiReduceAr
     ss.cands[ci].ev[lane] = s_ev;
 }
 
-// Hopper Stage 2A (8 warps, zero host sync): builds (group_96, cand_idx, d1_idx, w_in_group)
-// task list across ALL cur_sh == 3 slots in one ~4 us pass so every group stays L2-hot and
-// cand 0 across all slots in each group warms the cache before any warp starts cand 1..13.
-__global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_hi_kernel(SpHopperBuildHiArgs a) {
-    static_assert(kHopperHiGroupSlots == 96, "m0/m1/m2 assume 96 slots per group");
+// Hopper Stage 2A (8 warps, zero host sync): builds a single unified HI+LO worklist:
+// - Tier A: HI (cur_sh==3) 24-slot groups ordered (group, cand_idx, d1_idx, w_in_group), each
+//   group bound to its own 128K-entry (29.5 MiB) L2-resident sub-table.
+// - Tier B: LO cur_sh==2 cand 0 ONLY (1 warp/slot warms each 192-slot 29.5 MiB L2 sub-table!).
+// - Tier C: LO cur_sh==1 cand 0 -> cur_sh==0 all cands (zero cache) -> cur_sh==1 cand 1..13.
+// - Tier D: LO cur_sh==2 cand 1..13 (cand-major per 192-slot group, hitting warm L2 sub-tables!).
+__global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
+    SpHopperBuildUnifiedArgs a
+) {
+    static_assert(kHopperHiGroupSlots <= 32, "single u32 ballot covers kHopperHiGroupSlots");
+    static_assert(kHopperSh2GroupSlots <= 256, "single 256-thread chunk covers sh2 group");
     static_assert(kBuildSegs <= 32, "single warp scans kBuildSegs");
+
     const int n_hi = static_cast<int>(*a.d_cnt_hi_slots);
-    if (n_hi <= 0) {
+    const int n_sh2 = static_cast<int>(*a.d_cnt_lo_sh2_slots);
+    const int n_sh1 = static_cast<int>(*a.d_cnt_lo_sh1_slots);
+    const int n_sh0 = static_cast<int>(*a.d_cnt_lo_sh0_slots);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (n_hi <= 0 && n_sh2 <= 0 && n_sh1 <= 0 && n_sh0 <= 0) {
+        if (tid == 0) {
+            *a.d_wave_total = 0U;
+            *a.d_work_cursor = 0U;
+        }
         return;
     }
-    const int tid = static_cast<int>(threadIdx.x);
+
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const u32 lane_lt_mask = (1U << static_cast<u32>(lane)) - 1U;
@@ -1888,19 +3201,29 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_hi_kernel(SpHop
     __shared__ u16 s_off[kHopperHiGroupSlots][kMaxCandsPerSlot + 1];
     __shared__ u8 s_nc[kHopperHiGroupSlots];
     __shared__ u32 s_m0[kBuildPairs];
-    __shared__ u32 s_m1[kBuildPairs];
-    __shared__ u32 s_m2[kBuildPairs];
     __shared__ u32 s_cnt[kBuildPairs];
     __shared__ u32 s_poff[kBuildPairs + 1];
     __shared__ u32 s_warp_tot[kBuildSegs];
+    __shared__ u16 s_lo_slot[256];
+    __shared__ u8 s_lo_nc[256];
+    __shared__ u32 s_lo_wcnt[8];
+    __shared__ u32 s_lo_tot;
+    __shared__ int s_max_nc;
+    __shared__ int s_max_k;
 
-    u32 group_base = 0U;
+    u32 out_base = 0U;
+
+    // Tier A: HI cur_sh == 3 in 24-slot L2-hot groups.
     for (int g_beg = 0; g_beg < n_hi; g_beg += kHopperHiGroupSlots) {
         const int rem = n_hi - g_beg;
         const int gw = (rem < kHopperHiGroupSlots) ? rem : kHopperHiGroupSlots;
         if (tid < gw) {
             const int slot = static_cast<int>(a.hi_slots[g_beg + tid]);
             s_nc[tid] = a.slots[slot].n_cands;
+        }
+        if (tid == 0) {
+            s_max_nc = 0;
+            s_max_k = 0;
         }
         __syncthreads();
 
@@ -1917,34 +3240,67 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_hi_kernel(SpHop
         }
         __syncthreads();
 
-        for (int p = wid; p < kBuildPairs; p += 8) {
-            const int ci = p / kBuildMaxK;
-            const int k = p - ci * kBuildMaxK;
-            auto has_task = [&](int wl) -> bool {
-                if (wl >= gw || ci >= static_cast<int>(s_nc[wl])) {
-                    return false;
+        int local_max_nc = 0;
+        int local_max_k = 0;
+        if (tid < gw) {
+            const int nc = static_cast<int>(s_nc[tid]);
+            local_max_nc = nc;
+            for (int c = 0; c < nc; ++c) {
+                const int d = static_cast<int>(s_off[tid][c + 1]) - static_cast<int>(s_off[tid][c]);
+                if (d > local_max_k) {
+                    local_max_k = d;
                 }
-                const int cnt =
-                    static_cast<int>(s_off[wl][ci + 1]) - static_cast<int>(s_off[wl][ci]);
-                return k < cnt;
-            };
-            const u32 m0 = __ballot_sync(kFullMask, has_task(lane));
-            const u32 m1 = __ballot_sync(kFullMask, has_task(32 + lane));
-            const u32 m2 = __ballot_sync(kFullMask, has_task(64 + lane));
+            }
+        }
+        if (wid == 0) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const int o_nc = __shfl_xor_sync(kFullMask, local_max_nc, off);
+                const int o_k = __shfl_xor_sync(kFullMask, local_max_k, off);
+                if (o_nc > local_max_nc) {
+                    local_max_nc = o_nc;
+                }
+                if (o_k > local_max_k) {
+                    local_max_k = o_k;
+                }
+            }
             if (lane == 0) {
-                s_m0[p] = m0;
-                s_m1[p] = m1;
-                s_m2[p] = m2;
-                s_cnt[p] = static_cast<u32>(__popc(m0) + __popc(m1) + __popc(m2));
+                s_max_nc = local_max_nc;
+                s_max_k = (local_max_k > kBuildMaxK) ? kBuildMaxK : local_max_k;
             }
         }
         __syncthreads();
 
-        for (int seg = wid; seg < kBuildSegs; seg += 8) {
+        const int max_nc = s_max_nc;
+        const int max_k = s_max_k;
+        const int n_pairs = max_nc * max_k;
+        if (n_pairs <= 0) {
+            continue;
+        }
+        const int n_segs = (n_pairs + 31) / 32;
+
+        for (int p = wid; p < n_pairs; p += 8) {
+            const int ci = p / max_k;
+            const int k = p - ci * max_k;
+            bool has_t = false;
+            if (lane < gw && ci < static_cast<int>(s_nc[lane])) {
+                const int cnt =
+                    static_cast<int>(s_off[lane][ci + 1]) - static_cast<int>(s_off[lane][ci]);
+                has_t = (k < cnt);
+            }
+            const u32 m0 = __ballot_sync(kFullMask, has_t);
+            if (lane == 0) {
+                s_m0[p] = m0;
+                s_cnt[p] = static_cast<u32>(__popc(m0));
+            }
+        }
+        __syncthreads();
+
+        for (int seg = wid; seg < n_segs; seg += 8) {
             const int idx = seg * 32 + lane;
-            const u32 c = (idx < kBuildPairs) ? s_cnt[idx] : 0U;
+            const u32 c = (idx < n_pairs) ? s_cnt[idx] : 0U;
             const u32 inc = warp_inclusive_scan_u32(c, lane);
-            if (idx < kBuildPairs) {
+            if (idx < n_pairs) {
                 s_poff[idx] = inc - c;
             }
             if (lane == 31) {
@@ -1954,87 +3310,157 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_hi_kernel(SpHop
         __syncthreads();
 
         if (wid == 0) {
-            const u32 t = (lane < kBuildSegs) ? s_warp_tot[lane] : 0U;
+            const u32 t = (lane < n_segs) ? s_warp_tot[lane] : 0U;
             const u32 inc = warp_inclusive_scan_u32(t, lane);
-            if (lane < kBuildSegs) {
+            if (lane < n_segs) {
                 s_warp_tot[lane] = inc - t;
             }
-            if (lane == kBuildSegs - 1) {
-                s_poff[kBuildPairs] = inc;
+            if (lane == n_segs - 1) {
+                s_poff[n_pairs] = inc;
             }
         }
         __syncthreads();
 
-        for (int idx = tid; idx < kBuildPairs; idx += 256) {
+        for (int idx = tid; idx < n_pairs; idx += 256) {
             s_poff[idx] += s_warp_tot[idx >> 5];
         }
         __syncthreads();
 
-        if (g_beg == 0 && tid == 0) {
-            *a.d_hi_g0_c0 = s_poff[kBuildMaxK];
-        }
-
-        for (int p = wid; p < kBuildPairs; p += 8) {
+        for (int p = wid; p < n_pairs; p += 8) {
             if (s_cnt[p] == 0U) {
                 continue;
             }
-            const int ci = p / kBuildMaxK;
-            const int k = p - ci * kBuildMaxK;
-            const u32 base = group_base + s_poff[p];
+            const int ci = p / max_k;
+            const int k = p - ci * max_k;
+            const u32 base = out_base + s_poff[p];
             const u32 m0 = s_m0[p];
-            const u32 m1 = s_m1[p];
-            const u32 m2 = s_m2[p];
-            const u32 c0 = static_cast<u32>(__popc(m0));
-            const u32 c1 = static_cast<u32>(__popc(m1));
             if (((m0 >> static_cast<u32>(lane)) & 1U) != 0U) {
                 const u32 pos = base + static_cast<u32>(__popc(m0 & lane_lt_mask));
-                const int wl = lane;
-                const u32 t_idx = static_cast<u32>(s_off[wl][ci]) + static_cast<u32>(k);
-                a.wave_task_idx[pos] = (static_cast<u32>(g_beg + wl) << 12U) | t_idx;
-            }
-            if (((m1 >> static_cast<u32>(lane)) & 1U) != 0U) {
-                const u32 pos = base + c0 + static_cast<u32>(__popc(m1 & lane_lt_mask));
-                const int wl = 32 + lane;
-                const u32 t_idx = static_cast<u32>(s_off[wl][ci]) + static_cast<u32>(k);
-                a.wave_task_idx[pos] = (static_cast<u32>(g_beg + wl) << 12U) | t_idx;
-            }
-            if (((m2 >> static_cast<u32>(lane)) & 1U) != 0U) {
-                const u32 pos = base + c0 + c1 + static_cast<u32>(__popc(m2 & lane_lt_mask));
-                const int wl = 64 + lane;
-                const u32 t_idx = static_cast<u32>(s_off[wl][ci]) + static_cast<u32>(k);
-                a.wave_task_idx[pos] = (static_cast<u32>(g_beg + wl) << 12U) | t_idx;
+                const u32 t_idx = static_cast<u32>(s_off[lane][ci]) + static_cast<u32>(k);
+                a.wave_task_idx[pos] =
+                    0x80000000U | (static_cast<u32>(g_beg + lane) << 12U) | t_idx;
             }
         }
-        group_base += s_poff[kBuildPairs];
+        out_base += s_poff[n_pairs];
         __syncthreads();
     }
 
+    const u32 n_sub = a.num_sub_tables;
+    const u32 sh2_sub_base =
+        static_cast<u32>((n_hi + kHopperHiGroupSlots - 1) / kHopperHiGroupSlots);
+    const u32 sh1_sub_base =
+        sh2_sub_base + static_cast<u32>((n_sh2 + kHopperSh2GroupSlots - 1) / kHopperSh2GroupSlots);
+
+    // Tier B: LO cur_sh == 2, cand 0 ONLY (1 warp per slot warms L2 sub-tables without herd!).
+    for (int i = tid; i < n_sh2; i += 256) {
+        const u32 slot = static_cast<u32>(a.lo_sh2_slots[i]);
+        const u32 sub_id = (sh2_sub_base + static_cast<u32>(i / kHopperSh2GroupSlots)) % n_sub;
+        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 26U) | (slot << 10U);
+    }
+    out_base += static_cast<u32>(n_sh2);
+
+    // Tier C1: LO cur_sh == 1, cand 0 ONLY.
+    for (int i = tid; i < n_sh1; i += 256) {
+        const u32 slot = static_cast<u32>(a.lo_sh1_slots[i]);
+        const u32 sub_id = (sh1_sub_base + static_cast<u32>(i / kHopperSh1GroupSlots)) % n_sub;
+        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 26U) | (slot << 10U);
+    }
+    out_base += static_cast<u32>(n_sh1);
+    __syncthreads();
+
+    auto emit_lo_cands = [&](const u16* arr,
+                             int n_slots,
+                             int ci_beg,
+                             int ci_end,
+                             int chunk_sz,
+                             u32 sub_base,
+                             int grp_sz,
+                             bool use_sub) {
+        for (int g0 = 0; g0 < n_slots; g0 += chunk_sz) {
+            const int rem = n_slots - g0;
+            const int gw = (rem < chunk_sz) ? rem : chunk_sz;
+            if (tid < gw) {
+                const u16 s = arr[g0 + tid];
+                s_lo_slot[tid] = s;
+                s_lo_nc[tid] = a.slots[s].n_cands;
+            }
+            __syncthreads();
+            for (int ci = ci_beg; ci < ci_end; ++ci) {
+                const bool has = (tid < gw) && (ci < static_cast<int>(s_lo_nc[tid]));
+                const u32 wm = __ballot_sync(kFullMask, has);
+                if (lane == 0) {
+                    s_lo_wcnt[wid] = static_cast<u32>(__popc(wm));
+                }
+                __syncthreads();
+                if (wid == 0) {
+                    const u32 wc = (lane < 8) ? s_lo_wcnt[lane] : 0U;
+                    const u32 inc = warp_inclusive_scan_u32(wc, lane);
+                    if (lane < 8) {
+                        s_lo_wcnt[lane] = inc - wc;
+                    }
+                    if (lane == 7) {
+                        s_lo_tot = inc;
+                    }
+                }
+                __syncthreads();
+                if (has) {
+                    const u32 pos =
+                        out_base + s_lo_wcnt[wid] + static_cast<u32>(__popc(wm & lane_lt_mask));
+                    const u32 sub_id =
+                        use_sub ? ((sub_base + static_cast<u32>((g0 + tid) / grp_sz)) % n_sub) : 0U;
+                    a.wave_task_idx[pos] = (sub_id << 26U) |
+                        (static_cast<u32>(s_lo_slot[tid]) << 10U) | static_cast<u32>(ci);
+                }
+                out_base += s_lo_tot;
+                __syncthreads();
+            }
+        }
+    };
+
+    // Tier C2: LO cur_sh == 0, all candidates (zero cache traffic, overlaps Tier B warming!).
+    emit_lo_cands(a.lo_sh0_slots, n_sh0, 0, kMaxCandsPerSlot, 256, 0U, 1, false);
+    // Tier C3: LO cur_sh == 1, cand 1..13 (hits warm sh1 sub-table).
+    emit_lo_cands(
+        a.lo_sh1_slots,
+        n_sh1,
+        1,
+        kMaxCandsPerSlot,
+        256,
+        sh1_sub_base,
+        kHopperSh1GroupSlots,
+        true
+    );
+    // Tier D: LO cur_sh == 2, cand 1..13 per 192-slot group (hits warm L2 sub-tables!).
+    emit_lo_cands(
+        a.lo_sh2_slots,
+        n_sh2,
+        1,
+        kMaxCandsPerSlot,
+        kHopperSh2GroupSlots,
+        sh2_sub_base,
+        kHopperSh2GroupSlots,
+        true
+    );
+
     if (tid == 0) {
-        *a.d_wave_total = group_base;
+        *a.d_wave_total = out_base;
         *a.d_work_cursor = 0U;
     }
 }
 
-// Hopper Stage 2B (cur_sh == 3): single persistent zero-sync launch across all HI slots,
-// capped to g0_c0 warps on small tails so cand 0 always warms the cache before cand 1..13.
-__global__ void __launch_bounds__(32, 12) mortal_sp_hopper_hi_worker_kernel(
-    SpHopperHiWorkerArgs a
+// Hopper Stage 2B (unified HI + LO persistent work-stealing kernel, >=16 warps/SM, STACK: 0!):
+// Eliminates HI->LO tail barrier, cur_sh==2 1-warp straggler, g0_c0 tail cap, 990 MiB global
+// HBM3 cache thrash, and 510 MiB private cache blowout in one L2-resident persistent launch.
+__global__ void __launch_bounds__(32, 16) mortal_sp_hopper_unified_worker_kernel(
+    SpHopperUnifiedWorkerArgs a
 ) {
     const u32 ntot = *a.d_wave_total;
-    if (ntot == 0U) {
-        return;
-    }
-    const u32 g0_c0 = *a.d_hi_g0_c0;
-    u32 cap = gridDim.x;
-    if (g0_c0 > 0U && g0_c0 < cap) {
-        cap = (g0_c0 < 16U) ? ((gridDim.x < 16U) ? gridDim.x : 16U) : g0_c0;
-    }
-    if (blockIdx.x >= cap) {
+    if (ntot == 0U || blockIdx.x >= ntot) {
         return;
     }
 
     const int lane = static_cast<int>(threadIdx.x);
-    __shared__ SpWorkerSmem sm;
+    __shared__ SpWorkerSmemHopper sm;
     int cached_slot = -1;
 
     while (true) {
@@ -2048,14 +3474,31 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_hopper_hi_worker_kernel(
         }
 
         const u32 packed = a.wave_task_idx[bid];
-        const int w_hi = static_cast<int>(packed >> 12U);
-        const int t_idx = static_cast<int>(packed & 0xFFFU);
-        const int slot = static_cast<int>(a.hi_slots[w_hi]);
-        const SpTask tk = a.tasks_hi
-                              [static_cast<std::size_t>(slot) * kMaxHiTasksPerSlot +
-                               static_cast<std::size_t>(t_idx)];
+        const bool is_hi = (packed & 0x80000000U) != 0U;
+        int w_hi = 0;
+        int t_idx = 0;
+        int ci = 0;
+        int slot = 0;
+        u32 sub_id = 0U;
+        SpTask tk{};
+        if (is_hi) {
+            w_hi = static_cast<int>((packed >> 12U) & 0x7FFFFU);
+            t_idx = static_cast<int>(packed & 0xFFFU);
+            slot = static_cast<int>(a.hi_slots[w_hi]);
+            sub_id = static_cast<u32>(w_hi / kHopperHiGroupSlots) % a.num_sub_tables;
+            tk = a.tasks_hi
+                     [static_cast<std::size_t>(slot) * kMaxHiTasksPerSlot +
+                      static_cast<std::size_t>(t_idx)];
+        } else {
+            sub_id = (packed >> 26U) & 0x1FU;
+            slot = static_cast<int>((packed >> 10U) & 0xFFFFU);
+            ci = static_cast<int>(packed & 0xFU);
+            tk = a.tasks_lo
+                     [static_cast<std::size_t>(slot) * kMaxCandsPerSlot +
+                      static_cast<std::size_t>(ci)];
+        }
         const MortalExtractedState& e = a.ext[slot];
-        const SpSlotState& ss = a.slots[slot];
+        SpSlotState& ss = a.slots[slot];
 
         if (slot != cached_slot) {
             sm.init_wall[lane] = ss.init_wall[lane];
@@ -2064,6 +3507,7 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_hopper_hi_worker_kernel(
                 sm.init_wall[32 + lane] = ss.init_wall[32 + lane];
                 sm.dora34[32 + lane] = ss.dora34[32 + lane];
             }
+            __syncwarp();
             if (lane == 0) {
                 sm.init_aka_wall = ss.init_aka_wall;
                 sm.T = ss.T;
@@ -2071,56 +3515,73 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_hopper_hi_worker_kernel(
                 sm.assume_riichi = ss.assume_riichi;
                 sm.calc_w_riichi = ss.calc_w_riichi;
                 sm.is_oya = ss.is_oya;
+                sm.root_sh = ss.cur_sh;
+                const int mc = static_cast<int>((ss.cur_hz >> 24U) & 7U);
+                compute_meld_info_lane0(e, sm.dora34, mc, sm.meld_info);
             }
             cached_slot = slot;
             __syncwarp();
         }
 
         const int T = static_cast<int>(sm.T);
-        const GlobalSpCachePolicy
-            cache{a.cache_keys, a.cache_vals, a.cache_mask, static_cast<u32>(slot), a.launch_gen};
-        eval_draw_iterative(
+        SpCacheKey* const sub_keys =
+            a.cache_keys + static_cast<std::size_t>(sub_id) * kHopperSubCacheSlots;
+        SpCacheVal* const sub_vals =
+            a.cache_vals + static_cast<std::size_t>(sub_id) * kHopperSubCacheSlots;
+        eval_draw_iterative_hopper(
             e,
             a.tables,
             ss,
             sm,
-            cache,
+            sub_keys,
+            sub_vals,
+            static_cast<u32>(slot),
+            a.launch_gen,
             tk.dm,
             tk.dp,
             tk.ds,
             tk.dz,
-            tk.drawn_key,
-            1U,
-            2,
+            is_hi ? tk.drawn_key : 0xFFFFFFFFU,
+            is_hi ? 1U : 0U,
+            is_hi ? 2 : static_cast<int>(tk.sh),
             lane
         );
 
-        const int cnt = static_cast<int>(tk.draw_cnt);
-        const int sreq = static_cast<int>(tk.sum_req);
-        float m = 0.0F;
-        float g_tp = 0.0F;
-        float g_wp = 0.0F;
-        float g_ev = 0.0F;
-        if (lane < T) {
-            m = ss.not_tsumo_p[sreq][lane];
-            if (m > 0.0F && lane + 1 < T) {
-                const float w = ss.tsumo_p[cnt - 1][lane] * m;
-                g_tp = w * sm.child_tp[lane + 1];
-                g_wp = w * sm.child_wp[lane + 1];
-                g_ev = w * sm.child_ev[lane + 1];
+        if (is_hi) {
+            const int cnt = static_cast<int>(tk.draw_cnt);
+            const int sreq = static_cast<int>(tk.sum_req);
+            float m = 0.0F;
+            float g_tp = 0.0F;
+            float g_wp = 0.0F;
+            float g_ev = 0.0F;
+            if (lane < T) {
+                m = ss.not_tsumo_p[sreq][lane];
+                if (m > 0.0F && lane + 1 < T) {
+                    const float w = ss.tsumo_p[cnt - 1][lane] * m;
+                    g_tp = w * sm.child_tp[lane + 1];
+                    g_wp = w * sm.child_wp[lane + 1];
+                    g_ev = w * sm.child_ev[lane + 1];
+                }
             }
-        }
-        g_tp = warp_suffix_sum(g_tp, lane, T);
-        g_wp = warp_suffix_sum(g_wp, lane, T);
-        g_ev = warp_suffix_sum(g_ev, lane, T);
-        SpCacheVal& dst = a.wave_res
-                              [static_cast<std::size_t>(w_hi) * kMaxHiTasksPerSlot +
-                               static_cast<std::size_t>(t_idx)];
-        if (lane < T) {
-            const float inv_m = (m > 0.0F) ? (1.0F / m) : 0.0F;
-            dst.tp[lane] = g_tp * inv_m;
-            dst.wp[lane] = g_wp * inv_m;
-            dst.ev[lane] = g_ev * inv_m;
+            g_tp = warp_suffix_sum(g_tp, lane, T);
+            g_wp = warp_suffix_sum(g_wp, lane, T);
+            g_ev = warp_suffix_sum(g_ev, lane, T);
+            SpCacheVal& dst = a.wave_res
+                                  [static_cast<std::size_t>(w_hi) * kMaxHiTasksPerSlot +
+                                   static_cast<std::size_t>(t_idx)];
+            if (lane < T) {
+                const float inv_m = (m > 0.0F) ? (1.0F / m) : 0.0F;
+                dst.tp[lane] = g_tp * inv_m;
+                dst.wp[lane] = g_wp * inv_m;
+                dst.ev[lane] = g_ev * inv_m;
+            }
+        } else {
+            const int cur_sh = static_cast<int>(tk.sh);
+            if (lane < T) {
+                ss.cands[ci].tp[lane] = (cur_sh == 0) ? 1.0F : sm.child_tp[lane];
+                ss.cands[ci].wp[lane] = sm.child_wp[lane];
+                ss.cands[ci].ev[lane] = sm.child_ev[lane];
+            }
         }
         __syncwarp();
     }
@@ -2161,92 +3622,6 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_hopper_hi_reduce_kernel(SpHop
         ss.cands[ci].tp[lane] = s_tp;
         ss.cands[ci].wp[lane] = s_wp;
         ss.cands[ci].ev[lane] = s_ev;
-    }
-}
-
-// Hopper Stage 2D (cur_sh <= 2): 1 warp per LO slot (cur_sh == 2 first for LPT balance),
-// solving cand 0..nc-1 sequentially inside an L1/L2-hot private 8-way lock-free cache.
-__global__ void __launch_bounds__(32, 12) mortal_sp_hopper_lo_worker_kernel(
-    SpHopperLoWorkerArgs a
-) {
-    const u32 n_sh2 = *a.d_cnt_lo_sh2;
-    const u32 n_sh01 = *a.d_cnt_lo_sh01;
-    const u32 ntot = n_sh2 + n_sh01;
-    if (ntot == 0U) {
-        return;
-    }
-    const int lane = static_cast<int>(threadIdx.x);
-    const std::size_t wid = static_cast<std::size_t>(blockIdx.x);
-    SpPrivKey* const my_keys = a.priv_keys + wid * kHopperPrivCacheSlots;
-    SpCacheVal* const my_vals = a.priv_vals + wid * kHopperPrivCacheSlots;
-    u32 my_gen = a.priv_gen_base;
-
-    __shared__ SpWorkerSmem sm;
-
-    while (true) {
-        u32 bid = 0U;
-        if (lane == 0) {
-            bid = atomicAdd(a.d_work_cursor, 1U);
-        }
-        bid = __shfl_sync(kFullMask, bid, 0);
-        if (bid >= ntot) {
-            break;
-        }
-
-        const int slot = (bid < n_sh2) ? static_cast<int>(a.lo_sh2_slots[bid])
-                                       : static_cast<int>(a.lo_sh01_slots[bid - n_sh2]);
-        const MortalExtractedState& e = a.ext[slot];
-        SpSlotState& ss = a.slots[slot];
-
-        sm.init_wall[lane] = ss.init_wall[lane];
-        sm.dora34[lane] = ss.dora34[lane];
-        if (lane < 2) {
-            sm.init_wall[32 + lane] = ss.init_wall[32 + lane];
-            sm.dora34[32 + lane] = ss.dora34[32 + lane];
-        }
-        if (lane == 0) {
-            sm.init_aka_wall = ss.init_aka_wall;
-            sm.T = ss.T;
-            sm.calc_haitei = ss.calc_haitei;
-            sm.assume_riichi = ss.assume_riichi;
-            sm.calc_w_riichi = ss.calc_w_riichi;
-            sm.is_oya = ss.is_oya;
-        }
-        __syncwarp();
-
-        const int T = static_cast<int>(sm.T);
-        const int nc = static_cast<int>(ss.n_cands);
-        const int cur_sh = static_cast<int>(ss.cur_sh);
-        if (cur_sh >= 1) {
-            ++my_gen;
-        }
-        const PrivSpCachePolicy cache{my_keys, my_vals, my_gen};
-        const SpTask* const slot_tasks =
-            a.tasks_lo + static_cast<std::size_t>(slot) * kMaxCandsPerSlot;
-        for (int ci = 0; ci < nc; ++ci) {
-            const SpTask tk = slot_tasks[ci];
-            eval_draw_iterative(
-                e,
-                a.tables,
-                ss,
-                sm,
-                cache,
-                tk.dm,
-                tk.dp,
-                tk.ds,
-                tk.dz,
-                0xFFFFFFFFU,
-                0U,
-                cur_sh,
-                lane
-            );
-            if (lane < T) {
-                ss.cands[ci].tp[lane] = (cur_sh == 0) ? 1.0F : sm.child_tp[lane];
-                ss.cands[ci].wp[lane] = sm.child_wp[lane];
-                ss.cands[ci].ev[lane] = sm.child_ev[lane];
-            }
-            __syncwarp();
-        }
     }
 }
 
@@ -2355,28 +3730,27 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_write_obs_kernel(SpWriteObsAr
 struct MortalSpWorkspace {
     SpCacheKey* d_cache_keys = nullptr;
     SpCacheVal* d_cache_vals = nullptr;
-    SpPrivKey* d_priv_keys = nullptr;
-    SpCacheVal* d_priv_vals = nullptr;
     SpSlotState* d_slots = nullptr;
     SpTask* d_tasks_hi = nullptr;
     SpTask* d_tasks_lo = nullptr;
     u16* d_hi_slots = nullptr;
     u16* d_lo_slots = nullptr;
     u16* d_lo_sh2_slots = nullptr;
+    u16* d_lo_sh1_slots = nullptr;
     SpCacheVal* d_wave_res = nullptr;
     u32* d_wave_task_idx = nullptr;
-    // [0]=n_hi, [1]=n_lo(sh<=1 on Hopper), [2]=wave_total, [3]=hi_cursor,
-    // [4]=n_lo_sh2 (Hopper), [5]=hi_g0_c0 (Hopper), [6]=lo_cursor (Hopper)
+    // [0]=n_hi, [1]=n_lo(sh==0 on Hopper), [2]=wave_total, [3]=work_cursor,
+    // [4]=n_lo_sh2 (Hopper), [5]=n_lo_sh1 (Hopper)
     u32* d_cnts = nullptr;
     u32* h_cnts = nullptr;  // pinned [2], non-Hopper only
     u32 host_launch_gen = 0U;
-    u32 host_priv_gen = 0U;
     std::size_t cache_slots = kL2SpCacheSlots;
-    std::size_t priv_cache_total_slots = 0U;
+    std::size_t num_sub_tables = 1U;
     u32 cache_mask = static_cast<u32>(kL2SpCacheSlots - 1ULL);
     unsigned int sm_count_u = 48U;
     unsigned int hi_workers = 48U * kHiWorkersPerSm;
     unsigned int lo_workers = 48U * kLoWorkersPerSm;
+    unsigned int unified_workers = 48U * kHopperUnifiedWorkersPerSm;
     bool is_hopper = false;
     int max_b = 0;
 
@@ -2410,7 +3784,7 @@ struct MortalSpWorkspace {
             (void)cudaGetLastError();
         }
         sm_count_u = static_cast<unsigned int>(sm_count > 0 ? sm_count : 48);
-        is_hopper = (cc_major == 9) || (sm_count >= 100);
+        is_hopper = (cc_major == 9);
 
         const std::size_t b = static_cast<std::size_t>(max_b);
         auto mal = [](auto*& p, std::size_t n, bool zero) {
@@ -2424,43 +3798,33 @@ struct MortalSpWorkspace {
         };
 
         if (is_hopper) {
-            std::size_t want_slots = std::max(kL2SpCacheSlots, b * static_cast<std::size_t>(2048U));
-            if (want_slots > kHopperMaxSpCacheSlots) {
-                want_slots = kHopperMaxSpCacheSlots;
-            }
-            std::size_t pow2 = kL2SpCacheSlots;
-            while (pow2 < want_slots) {
-                pow2 <<= 1U;
-            }
-            cache_slots = pow2;
-            cache_mask = static_cast<u32>(cache_slots - 1ULL);
-            hi_workers = sm_count_u * kHopperHiWorkersPerSm;
-            lo_workers = std::max(
-                1U,
-                std::min(sm_count_u * kHopperLoWorkersPerSm, static_cast<unsigned int>(max_b))
+            num_sub_tables = std::min<std::size_t>(
+                kHopperMaxSubTables,
+                std::max<std::size_t>(1U, (b + 63U) / 64U)
             );
-            priv_cache_total_slots = static_cast<std::size_t>(lo_workers) * kHopperPrivCacheSlots;
+            cache_slots = num_sub_tables * kHopperSubCacheSlots;
+            cache_mask = kHopperSubCacheMask;
+            unified_workers = sm_count_u * kHopperUnifiedWorkersPerSm;
 
             mal(d_cache_keys, cache_slots, true);
             mal(d_cache_vals, cache_slots, false);
-            mal(d_priv_keys, priv_cache_total_slots, true);
-            mal(d_priv_vals, priv_cache_total_slots, false);
             mal(d_slots, b, false);
             mal(d_tasks_hi, b * kMaxHiTasksPerSlot, false);
             mal(d_tasks_lo, b * kMaxCandsPerSlot, false);
             mal(d_hi_slots, b, false);
             mal(d_lo_slots, b, false);
             mal(d_lo_sh2_slots, b, false);
+            mal(d_lo_sh1_slots, b, false);
             mal(d_wave_res, b * kMaxHiTasksPerSlot, false);
             mal(d_wave_task_idx, b * kMaxHiTasksPerSlot, false);
-            mal(d_cnts, 7U, true);
+            mal(d_cnts, 6U, true);
             h_cnts = nullptr;
         } else {
             hi_workers = sm_count_u * kHiWorkersPerSm;
             lo_workers = sm_count_u * kLoWorkersPerSm;
             cache_slots = kL2SpCacheSlots;
+            num_sub_tables = 1U;
             cache_mask = static_cast<u32>(cache_slots - 1ULL);
-            priv_cache_total_slots = 0U;
 
             const std::size_t max_wave_tasks = static_cast<std::size_t>(std::max(
                 kHiMicroWaveSlots * kMaxHiTasksPerSlot,
@@ -2485,7 +3849,6 @@ struct MortalSpWorkspace {
             h_cnts[1] = 0U;
         }
         host_launch_gen = 0U;
-        host_priv_gen = 0U;
     }
 
     ~MortalSpWorkspace() {
@@ -2497,14 +3860,13 @@ struct MortalSpWorkspace {
         };
         fr(d_cache_keys);
         fr(d_cache_vals);
-        fr(d_priv_keys);
-        fr(d_priv_vals);
         fr(d_slots);
         fr(d_tasks_hi);
         fr(d_tasks_lo);
         fr(d_hi_slots);
         fr(d_lo_slots);
         fr(d_lo_sh2_slots);
+        fr(d_lo_sh1_slots);
         fr(d_wave_res);
         fr(d_wave_task_idx);
         fr(d_cnts);
@@ -2566,7 +3928,7 @@ void launch_mortal_sp_tables(
 
     if (sp_ws.is_hopper) {
         ck_sp(
-            cudaMemsetAsync(sp_ws.d_cnts, 0, 7U * sizeof(u32), stream),
+            cudaMemsetAsync(sp_ws.d_cnts, 0, 6U * sizeof(u32), stream),
             "mortal sp zero hopper cnts"
         );
         mortal_sp_prep_kernel<<<static_cast<unsigned int>(active_count), 32U, 0U, stream>>>(
@@ -2581,56 +3943,49 @@ void launch_mortal_sp_tables(
              sp_ws.d_cnts + 1,
              sp_ws.d_lo_sh2_slots,
              sp_ws.d_cnts + 4,
+             sp_ws.d_lo_sh1_slots,
+             sp_ws.d_cnts + 5,
              d_obs_nchw,
              active_count}
         );
         ck_sp(cudaGetLastError(), "mortal sp prep launch");
 
         bump_gen();
-        const u32 need_priv_gen = static_cast<u32>(active_count);
-        if (sp_ws.host_priv_gen > 0xFFFFFF00U - need_priv_gen) {
-            ck_sp(
-                cudaMemsetAsync(
-                    sp_ws.d_priv_keys,
-                    0,
-                    sp_ws.priv_cache_total_slots * sizeof(SpPrivKey),
-                    stream
-                ),
-                "mortal sp zero priv keys"
-            );
-            sp_ws.host_priv_gen = 0U;
-        }
-        const u32 priv_gen_base = sp_ws.host_priv_gen;
-        sp_ws.host_priv_gen += need_priv_gen;
 
-        mortal_sp_hopper_build_hi_kernel<<<1U, 256U, 0U, stream>>>(
+        mortal_sp_hopper_build_unified_kernel<<<1U, 256U, 0U, stream>>>(
             {sp_ws.d_slots,
              sp_ws.d_hi_slots,
              sp_ws.d_cnts,
+             sp_ws.d_lo_sh2_slots,
+             sp_ws.d_cnts + 4,
+             sp_ws.d_lo_sh1_slots,
+             sp_ws.d_cnts + 5,
+             sp_ws.d_lo_slots,
+             sp_ws.d_cnts + 1,
              sp_ws.d_wave_task_idx,
              sp_ws.d_cnts + 2,
              sp_ws.d_cnts + 3,
-             sp_ws.d_cnts + 5}
+             static_cast<u32>(sp_ws.num_sub_tables)}
         );
-        ck_sp(cudaGetLastError(), "mortal sp hopper build hi");
+        ck_sp(cudaGetLastError(), "mortal sp hopper build unified");
 
-        mortal_sp_hopper_hi_worker_kernel<<<sp_ws.hi_workers, 32U, 0U, stream>>>(
+        mortal_sp_hopper_unified_worker_kernel<<<sp_ws.unified_workers, 32U, 0U, stream>>>(
             {d_ext,
              tables,
              sp_ws.d_slots,
              sp_ws.d_tasks_hi,
+             sp_ws.d_tasks_lo,
              sp_ws.d_hi_slots,
              sp_ws.d_wave_task_idx,
              sp_ws.d_cnts + 2,
-             sp_ws.d_cnts + 5,
              sp_ws.d_cnts + 3,
              sp_ws.d_wave_res,
              sp_ws.d_cache_keys,
              sp_ws.d_cache_vals,
-             sp_ws.cache_mask,
+             static_cast<u32>(sp_ws.num_sub_tables),
              sp_ws.host_launch_gen}
         );
-        ck_sp(cudaGetLastError(), "mortal sp hopper hi worker");
+        ck_sp(cudaGetLastError(), "mortal sp hopper unified worker");
 
         const unsigned int max_red_blks =
             static_cast<unsigned int>(active_count) * static_cast<unsigned int>(kMaxCandsPerSlot);
@@ -2639,24 +3994,6 @@ void launch_mortal_sp_tables(
             {sp_ws.d_slots, sp_ws.d_hi_slots, sp_ws.d_cnts, sp_ws.d_wave_res}
         );
         ck_sp(cudaGetLastError(), "mortal sp hopper hi reduce");
-
-        const unsigned int lo_grid =
-            std::min(sp_ws.lo_workers, static_cast<unsigned int>(active_count));
-        mortal_sp_hopper_lo_worker_kernel<<<lo_grid, 32U, 0U, stream>>>(
-            {d_ext,
-             tables,
-             sp_ws.d_slots,
-             sp_ws.d_tasks_lo,
-             sp_ws.d_lo_sh2_slots,
-             sp_ws.d_cnts + 4,
-             sp_ws.d_lo_slots,
-             sp_ws.d_cnts + 1,
-             sp_ws.d_cnts + 6,
-             sp_ws.d_priv_keys,
-             sp_ws.d_priv_vals,
-             priv_gen_base}
-        );
-        ck_sp(cudaGetLastError(), "mortal sp hopper lo worker");
 
         mortal_sp_write_obs_kernel<<<static_cast<unsigned int>(active_count), 32U, 0U, stream>>>(
             {d_ext, sp_ws.d_slots, d_obs_nchw, active_count}
@@ -2676,6 +4013,8 @@ void launch_mortal_sp_tables(
          sp_ws.d_tasks_lo,
          sp_ws.d_lo_slots,
          sp_ws.d_cnts + 1,
+         nullptr,
+         nullptr,
          nullptr,
          nullptr,
          d_obs_nchw,

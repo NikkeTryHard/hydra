@@ -823,15 +823,116 @@ inline void encode_actor_tokens_v72_fast(
         }
     }
 
-    int any_riichi_turn = 999;
-    for (int p = 0; p < kPlayers; ++p) {
-        const int dc = static_cast<int>(state.players.discard_counts[p]);
-        for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
-            if (river_is_riichi(state.players.river[p][s])) {
-                if (s < any_riichi_turn) {
-                    any_riichi_turn = s;
+    const int dealer = static_cast<int>(state.round.dealer);
+    const int rstep = clamp_int(static_cast<int>(state.round.round_step), 0, kActionHistoryLength);
+
+    int r_idx[kPlayers] = {
+        static_cast<int>(state.players.discard_counts[0]),
+        static_cast<int>(state.players.discard_counts[1]),
+        static_cast<int>(state.players.discard_counts[2]),
+        static_cast<int>(state.players.discard_counts[3])
+    };
+    u32 passed_done = 0U;
+    u64 passed_mask[3] = {0ULL, 0ULL, 0ULL};
+    u64 seen_discs = 0ULL;
+    int riichi_step[kPlayers] = {-1, -1, -1, -1};
+    u64 post_riichi_disc[kPlayers] = {0ULL, 0ULL, 0ULL, 0ULL};
+    u8 seen_call[kPlayers] = {0U, 0U, 0U, 0U};
+    u8 streak_done[kPlayers] = {0U, 0U, 0U, 0U};
+    int pc_tsumo_streak[kPlayers] = {0, 0, 0, 0};
+    u8 has_pf_ted[kPlayers] = {0U, 0U, 0U, 0U};
+    u64 pf_ted_mask[kPlayers] = {0ULL, 0ULL, 0ULL, 0ULL};
+    int first_pr_slot[kPlayers] = {999, 999, 999, 999};
+    bool found_hist_riichi = false;
+
+    for (int stp = rstep - 1; stp >= 0; --stp) {
+        const int a = static_cast<int>(state.round.action_history[0][stp]);
+        if (a < 0 || a >= kPlayers) {
+            continue;
+        }
+        const int act = static_cast<int>(state.round.action_history[1][stp]) & 0x7F;
+        const int tg = static_cast<int>(state.round.action_history[2][stp]);
+        const bool is_disc = (act >= 0 && act < kTileTypesWithRed) || act == kActionTsumogiri;
+        const bool is_call = (act >= kActionPon && act <= kActionChiRRed);
+        if (is_disc) {
+            int tile = -1;
+            bool is_tsumo = (tg == 1 || act == kActionTsumogiri);
+            if (r_idx[a] > 0) {
+                --r_idx[a];
+                if (r_idx[a] < kMaxRiverTiles) {
+                    const u16 rv = state.players.river[a][r_idx[a]];
+                    tile = river_tile(rv);
+                    if (tile >= 0) {
+                        is_tsumo = river_is_tsumogiri(rv);
+                    }
                 }
-                break;
+            }
+            if (tile < 0 && act >= 0 && act < kTileTypesWithRed) {
+                tile = act;
+            }
+            if (a != actor) {
+                const int o_a = (a - actor + 3) & 3;
+                passed_done |= 1U << static_cast<u32>(o_a);
+            }
+            if (tile >= 0 && tile < kTileTypesWithRed) {
+                const int face = to_tile_type(tile);
+                const u64 fbit = 1ULL << static_cast<u32>(face);
+                for (int o = 0; o < 3; ++o) {
+                    if (((passed_done >> static_cast<u32>(o)) & 1U) == 0U) {
+                        passed_mask[o] |= fbit;
+                    }
+                }
+                seen_discs |= fbit;
+                if (seen_call[a] == 0U) {
+                    if (is_tsumo) {
+                        if (streak_done[a] == 0U) {
+                            ++pc_tsumo_streak[a];
+                        }
+                    } else {
+                        streak_done[a] = 1U;
+                        has_pf_ted[a] = 1U;
+                        pf_ted_mask[a] |= fbit;
+                    }
+                }
+            }
+        } else if (is_call) {
+            if (a != actor) {
+                const int o_a = (a - actor + 3) & 3;
+                passed_done |= 1U << static_cast<u32>(o_a);
+            }
+            seen_call[a] = 1U;
+            streak_done[a] = 1U;
+        } else if (act == kActionRiichi) {
+            if (riichi_step[a] < 0) {
+                riichi_step[a] = stp;
+                post_riichi_disc[a] = seen_discs;
+            }
+            found_hist_riichi = true;
+            for (int q = 0; q < kPlayers; ++q) {
+                first_pr_slot[q] = r_idx[q] + ((q == a) ? 1 : 0);
+            }
+        }
+    }
+    if (!found_hist_riichi) {
+        int best_rt = 999;
+        int best_off = kPlayers;
+        for (int off = 0; off < kPlayers; ++off) {
+            const int p = (dealer + off) % kPlayers;
+            const int dc = static_cast<int>(state.players.discard_counts[p]);
+            for (int s = 0; s < dc && s < kMaxRiverTiles; ++s) {
+                if (river_is_riichi(state.players.river[p][s])) {
+                    if (s < best_rt) {
+                        best_rt = s;
+                        best_off = off;
+                    }
+                    break;
+                }
+            }
+        }
+        if (best_rt < 999) {
+            for (int off = 0; off < kPlayers; ++off) {
+                const int p = (dealer + off) % kPlayers;
+                first_pr_slot[p] = (off > best_off) ? best_rt : (best_rt + 1);
             }
         }
     }
@@ -863,7 +964,7 @@ inline void encode_actor_tokens_v72_fast(
             if (red) {
                 ++seat_red5_disc_cnt[p];
             }
-            if (s > any_riichi_turn && !tsumo) {
+            if (s >= first_pr_slot[p] && !tsumo) {
                 ++seat_post_riichi_push[p];
             }
             if (rel >= 1) {
@@ -872,7 +973,7 @@ inline void encode_actor_tokens_v72_fast(
                 if (opp_first_slot[o][f] < 0) {
                     opp_first_slot[o][f] = s;
                 }
-                if (s > any_riichi_turn) {
+                if (s >= first_pr_slot[p]) {
                     if (tsumo) {
                         ++opp_post_riichi_tsumo[o][f];
                     } else {
@@ -1043,10 +1144,8 @@ inline void encode_actor_tokens_v72_fast(
     put(38, 90, clampf(static_cast<float>(state.round.kyotaku) / 8.0F, 0.0F, 1.0F));
 
     // Bit-exact mirror of mahcu::encode_actor_tokens_v72 cols 96..111.
-    const int dealer = static_cast<int>(state.round.dealer);
     const int n_dora =
         clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
-    const int rstep = clamp_int(static_cast<int>(state.round.round_step), 0, kActionHistoryLength);
 
     int seen[kTileTypes] = {};
     bool hero_is_tenpai_now = false;
@@ -1112,87 +1211,6 @@ inline void encode_actor_tokens_v72_fast(
         }
     }
 
-    int r_idx[kPlayers] = {
-        static_cast<int>(state.players.discard_counts[0]),
-        static_cast<int>(state.players.discard_counts[1]),
-        static_cast<int>(state.players.discard_counts[2]),
-        static_cast<int>(state.players.discard_counts[3])
-    };
-    u32 passed_done = 0U;
-    u64 passed_mask[3] = {0ULL, 0ULL, 0ULL};
-    u64 seen_discs = 0ULL;
-    int riichi_step[kPlayers] = {-1, -1, -1, -1};
-    u64 post_riichi_disc[kPlayers] = {0ULL, 0ULL, 0ULL, 0ULL};
-    u8 seen_call[kPlayers] = {0U, 0U, 0U, 0U};
-    u8 streak_done[kPlayers] = {0U, 0U, 0U, 0U};
-    int pc_tsumo_streak[kPlayers] = {0, 0, 0, 0};
-    u8 has_pf_ted[kPlayers] = {0U, 0U, 0U, 0U};
-    u64 pf_ted_mask[kPlayers] = {0ULL, 0ULL, 0ULL, 0ULL};
-
-    for (int stp = rstep - 1; stp >= 0; --stp) {
-        const int a = static_cast<int>(state.round.action_history[0][stp]);
-        if (a < 0 || a >= kPlayers) {
-            continue;
-        }
-        const int act = static_cast<int>(state.round.action_history[1][stp]) & 0x7F;
-        const int tg = static_cast<int>(state.round.action_history[2][stp]);
-        const bool is_disc = (act >= 0 && act < kTileTypesWithRed) || act == kActionTsumogiri;
-        const bool is_call = (act >= kActionPon && act <= kActionChiRRed);
-        if (is_disc) {
-            int tile = -1;
-            bool is_tsumo = (tg == 1 || act == kActionTsumogiri);
-            if (r_idx[a] > 0) {
-                --r_idx[a];
-                if (r_idx[a] < kMaxRiverTiles) {
-                    const u16 rv = state.players.river[a][r_idx[a]];
-                    tile = river_tile(rv);
-                    if (tile >= 0) {
-                        is_tsumo = river_is_tsumogiri(rv);
-                    }
-                }
-            }
-            if (tile < 0 && act >= 0 && act < kTileTypesWithRed) {
-                tile = act;
-            }
-            if (a != actor) {
-                const int o_a = (a - actor + 3) & 3;
-                passed_done |= 1U << static_cast<u32>(o_a);
-            }
-            if (tile >= 0 && tile < kTileTypesWithRed) {
-                const int face = to_tile_type(tile);
-                const u64 fbit = 1ULL << static_cast<u32>(face);
-                for (int o = 0; o < 3; ++o) {
-                    if (((passed_done >> static_cast<u32>(o)) & 1U) == 0U) {
-                        passed_mask[o] |= fbit;
-                    }
-                }
-                seen_discs |= fbit;
-                if (seen_call[a] == 0U) {
-                    if (is_tsumo) {
-                        if (streak_done[a] == 0U) {
-                            ++pc_tsumo_streak[a];
-                        }
-                    } else {
-                        streak_done[a] = 1U;
-                        has_pf_ted[a] = 1U;
-                        pf_ted_mask[a] |= fbit;
-                    }
-                }
-            }
-        } else if (is_call) {
-            if (a != actor) {
-                const int o_a = (a - actor + 3) & 3;
-                passed_done |= 1U << static_cast<u32>(o_a);
-            }
-            seen_call[a] = 1U;
-            streak_done[a] = 1U;
-        } else if (act == kActionRiichi) {
-            if (riichi_step[a] < 0) {
-                riichi_step[a] = stp;
-                post_riichi_disc[a] = seen_discs;
-            }
-        }
-    }
     for (int p = 0; p < kPlayers; ++p) {
         if (open_mc[p] == 0) {
             pc_tsumo_streak[p] = 0;
@@ -1338,7 +1356,7 @@ inline void encode_actor_tokens_v72_fast(
 
     const int next_draw_seat = (state.round.target >= 0 && state.round.last_player >= 0)
         ? ((static_cast<int>(state.round.last_player) + 1) & 3)
-        : actor;
+        : ((actor + 1) & 3);
     const int hero_draws_left = (wall_rem + 3 - ((actor - next_draw_seat) & 3)) / 4;
     const float hero_draws_norm =
         clampf(fdiv_exact(static_cast<float>(hero_draws_left), 18.0F), 0.0F, 1.0F);
@@ -1705,6 +1723,7 @@ inline void encode_priv_extra_v72(
     int sum_opp_live_waits = 0;
     int sum_opp_red5 = 0;
 
+    const bool use_red = (rules_opt == nullptr) || rules_opt->use_red_fives;
     for (int o = 0; o < 3; ++o) {
         const int op = (actor + 1 + o) % kPlayers;
         int cnt34[kTileTypes];
@@ -1718,6 +1737,26 @@ inline void encode_priv_extra_v72(
         }
         for (int r = 34; r < kTileTypesWithRed; ++r) {
             red_cnt += static_cast<int>(state.players.hand_with_red[op][r]);
+        }
+        const int op_mc = static_cast<int>(state.players.meld_counts[op]);
+        for (int m = 0; m < op_mc && m < kMaxMelds; ++m) {
+            const u16 mw = state.players.melds[op][m];
+            if (meld_is_empty(mw)) {
+                continue;
+            }
+            const int tf = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = clamp_int(tf - chi_index(meld_action(mw)), 0, 31);
+                opp_dora += dora_mult[lo] + dora_mult[lo + 1] + dora_mult[lo + 2];
+                ura_cnt += ura_mult[lo] + ura_mult[lo + 1] + ura_mult[lo + 2];
+            } else if (tf >= 0 && tf < kTileTypes) {
+                const int mult = meld_is_kan(mw) ? 4 : 3;
+                opp_dora += mult * dora_mult[tf];
+                ura_cnt += mult * ura_mult[tf];
+            }
+            if (use_red && meld_contains_red(mw)) {
+                ++red_cnt;
+            }
         }
         int sn = 8;
         int sp = 8;
@@ -1982,7 +2021,6 @@ inline void encode_priv_extra_v72(
     if (out_b2_danger3 != nullptr) {
         const int prev_wind = (static_cast<int>(state.round.round) / 4) % 4;
         const bool is_haitei = (wall_rem == 0);
-        const bool use_red = (rules_opt == nullptr) || rules_opt->use_red_fives;
         const bool sdy = (rules_opt != nullptr) && rules_opt->enable_single_double_yakuman;
         for (int o = 0; o < 3; ++o) {
             const int op = (actor + 1 + o) & 3;

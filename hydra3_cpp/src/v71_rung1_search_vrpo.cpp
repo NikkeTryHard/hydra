@@ -558,6 +558,7 @@ int V71Rung1SearchRunner::Impl::run_ponder_step(
         ps.key.honba == cur_key.honba && ps.key.live_wall == cur_key.live_wall &&
         ps.key.total_discards == cur_key.total_discards &&
         ps.key.total_melds == cur_key.total_melds && ps.key.dora_len == cur_key.dora_len &&
+        ps.key.riichi_mask == cur_key.riichi_mask && ps.key.river_hash == cur_key.river_hash &&
         ps.key.hero_hand37 == cur_key.hero_hand37;
     if (same_state) {
         sampled = ps.worlds;

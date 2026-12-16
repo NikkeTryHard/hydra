@@ -66,9 +66,11 @@ __device__ __forceinline__ std::size_t nvfp4_sf_offset(
 )
 __device__ __forceinline__ std::uint8_t cvt_f32_to_e2m1_sw(float x) noexcept {
     if (!isfinite(x)) {
-        return isnan(x) ? 7U : ((x < 0.0f) ? 15U : 7U);
+        return isnan(x) ? 7U : (signbit(x) ? 15U : 7U);
     }
-    const std::uint8_t sign = (x < 0.0f) ? 8U : 0U;
+    // Use signbit(x) rather than (x < 0.0f) so -0.0f encodes as 0x8 matching hardware
+    // `cvt.rn.satfinite.e2m1x2.f32` (used on family-specific sm_100a/f and sm_120a/f builds).
+    const std::uint8_t sign = signbit(x) ? 8U : 0U;
     const float a = fabsf(x);
     const std::uint8_t mag = static_cast<std::uint8_t>(
         (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) +

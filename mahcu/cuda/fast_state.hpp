@@ -121,7 +121,9 @@ enum ColdMode : u32 {
 };
 
 // Cold metadata per game: never read or written by the hot fast-path kernel.
-struct ColdMeta {
+// Explicit 8-byte alignment + exact field offset assertions guarantee fast_reset.cu's
+// 21 x u64 word-packed loads/stores via std::memcpy stay aligned and UB-free.
+struct alignas(8) ColdMeta {
     i32 score[kPlayers];
     i32 order_points[kPlayers];
     float rewards[kPlayers];
@@ -140,6 +142,26 @@ struct ColdMeta {
     i32 fan[kPlayers][2];
     i32 fu[kPlayers][2];
 };
+
+static_assert(sizeof(ColdMeta) == 168U, "ColdMeta must stay 168 bytes (21 x u64)");
+static_assert(alignof(ColdMeta) == 8U, "ColdMeta must stay 8-byte aligned for u64 word I/O");
+static_assert(offsetof(ColdMeta, score) == 0U);
+static_assert(offsetof(ColdMeta, order_points) == 16U);
+static_assert(offsetof(ColdMeta, rewards) == 32U);
+static_assert(offsetof(ColdMeta, pending_rewards) == 48U);
+static_assert(offsetof(ColdMeta, honba) == 64U);
+static_assert(offsetof(ColdMeta, deal) == 68U);
+static_assert(offsetof(ColdMeta, dora_indicators) == 72U);
+static_assert(offsetof(ColdMeta, ura_dora_indicators) == 77U);
+static_assert(offsetof(ColdMeta, init_wind) == 82U);
+static_assert(offsetof(ColdMeta, seat_wind) == 86U);
+static_assert(offsetof(ColdMeta, round) == 90U);
+static_assert(offsetof(ColdMeta, round_limit) == 91U);
+static_assert(offsetof(ColdMeta, kyotaku) == 92U);
+static_assert(offsetof(ColdMeta, dummy_count) == 93U);
+static_assert(offsetof(ColdMeta, has_yaku) == 94U);
+static_assert(offsetof(ColdMeta, fan) == 104U);
+static_assert(offsetof(ColdMeta, fu) == 136U);
 
 // Device pointer bundle passed by value to hot and cold kernels.
 struct DeviceBatch {

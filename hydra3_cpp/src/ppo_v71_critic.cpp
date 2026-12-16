@@ -603,6 +603,9 @@ V71CriticTrainDiag V71CriticReplayFifo::train_generation(
         const float gnsq = g.h_met_pin.ptr[met_floats];
         const u32 nf = g.h_nf_pin.ptr[0];
         bool is_nf = (nf != 0U || !std::isfinite(gnsq));
+        // In DDP, any_nonfinite reduces across ranks and, on a rare asymmetric single-rank skip
+        // (any_nf && !all_nf), immediately broadcasts clean pre-step weights and Adam moments m/v
+        // before returning true so step st + 1 stays bit-locked across all ranks.
         if (is_ddp && ddp_hook->any_nonfinite != nullptr) {
             is_nf = ddp_hook->any_nonfinite(ddp_hook->ctx, is_nf);
         }

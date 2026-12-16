@@ -11,6 +11,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/phase5.hpp"
 #include "hydra3/v71/rl.hpp"
+#include "mahcu/common.hpp"
 #include "mahcu/search_primitives.hpp"
 
 namespace hydra3::v71 {
@@ -23,6 +24,12 @@ struct V71OorasuOptions {
     float sashikomi_tau = 0.0F;  // <= 0 falls back to tau_al; higher temp softens noisy deal-in
     float ppo_lambda = 8.0F;
     std::string grp_path;
+    // Ruleset / round-limit settings forwarded into V71AllLastPmcpaConfig (defaults match
+    // MahJax red_4p / Tenhou hanchan: round_limit=7, target_score=30000, West/tobi/agariyame on).
+    mahcu::RuleConfig rules{};
+    int round_limit = 7;  // 7 = South-4 hanchan; 3 = East-4 tonpuusen
+    int sudden_death_rounds = mahcu::kSuddenDeathRounds;  // 4 = West 1..4
+    int target_score = mahcu::kTargetScore * 100;  // 30000 pts
 };
 
 // Mirror of C ABI H3MjaiOorasuMeta and MahCu device extraction metadata (1-pt score units).
@@ -49,6 +56,11 @@ struct V71OorasuDecisionMeta {
     std::uint8_t win_fu = 0U;
     std::uint8_t win_yakuman = 0U;
     std::uint8_t pad0 = 0U;
+    // 4-bit absolute seat mask of opponents in Riichi (bit p=1 iff seat p declared Riichi);
+    // used as a conservative minimum-tenpai guard on Haitei/Houtei (live_wall == 0).
+    std::uint8_t opp_riichi_mask = 0U;
+    // Optional per-decision round_limit override (>= 0 overrides V71OorasuOptions::round_limit).
+    std::int8_t round_limit = -1;
 };
 
 // Pure-host helper: applies exact Ron or Tsumo 4-seat transfer (matching pikl_rerank.cu).

@@ -21,6 +21,10 @@ void print_ppo_v72_usage() {
         "  --from-scratch            Pure Zero-RL from random weights (zero BC/distill, skips "
         "actor_bc)\n"
         "  --init-privq <ckpt>       Optional initial v7.2-PrivQCritic checkpoint\n"
+        "  --init-actor-ema <ckpt>   Optional separate actor EMA checkpoint for resume\n"
+        "  --init-privq-ema <ckpt>   Optional separate PrivQCritic EMA checkpoint for resume\n"
+        "  --resume-opt-state <path> Optional optimizer-state checkpoint (opt_state.bin) for "
+        "resume\n"
         "  --out-dir <dir>           Output directory (default: v7/v7.2/runs/stage2a_rl_dev)\n"
         "  --assets-dir <dir>        MahCu lookup tables dir (default: mahcu/assets)\n"
         "  --arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset (default: 54m)\n"
@@ -165,6 +169,12 @@ bool parse_ppo_core_opt(
         cfg.actor_anchor_wd = 0.0F;
     } else if (a == "--init-privq") {
         cfg.init_privq_ckpt = need();
+    } else if (a == "--init-actor-ema") {
+        cfg.init_actor_ema_ckpt = need();
+    } else if (a == "--init-privq-ema") {
+        cfg.init_privq_ema_ckpt = need();
+    } else if (a == "--resume-opt-state") {
+        cfg.resume_opt_state_path = need();
     } else if (a == "--out-dir") {
         cfg.out_dir = need();
     } else if (a == "--assets-dir") {

@@ -14,6 +14,9 @@
 //   warps per block and a minimal tail inside each block.
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cstdint>
+
 #include "fast_hand.hpp"
 #include "fast_launch.hpp"
 #include "fast_sh_hand.hpp"
@@ -975,6 +978,35 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
     }
 }
 
+template <typename Fn>
+void configure_cuda_attr_once_per_device(
+    std::atomic<std::uint64_t>& dev_mask,
+    Fn&& configure
+) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return;
+    }
+    const bool trackable = (dev < 64);
+    const std::uint64_t bit =
+        trackable ? (std::uint64_t{1} << static_cast<unsigned int>(dev)) : 0ULL;
+    if (trackable && (dev_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    const cudaError_t err = configure();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    if (trackable) {
+        dev_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
 }  // namespace
 
 void launch_fast_hot_burst_with_rules(
@@ -988,20 +1020,20 @@ void launch_fast_hot_burst_with_rules(
     cudaStream_t stream,
     bool per_seat_draw_queues
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        const cudaError_t e0 = cudaFuncSetAttribute(
             self_play_hot_kernel<false, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e1 = cudaFuncSetAttribute(
             self_play_hot_kernel<false, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+        return (e0 != cudaSuccess) ? e0 : e1;
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
     const int flags = pack_hot_init_flags(init_rng, rules, per_seat_draw_queues);
@@ -1058,20 +1090,20 @@ void launch_fast_hot_external_step_with_rules(
     cudaStream_t stream,
     bool per_seat_draw_queues
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        const cudaError_t e0 = cudaFuncSetAttribute(
             self_play_hot_kernel<true, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e1 = cudaFuncSetAttribute(
             self_play_hot_kernel<true, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+        return (e0 != cudaSuccess) ? e0 : e1;
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
     if (blocks == 0U) {
@@ -1105,20 +1137,20 @@ void launch_fast_hot_cohort_step_with_rules(
     cudaStream_t stream,
     bool per_seat_draw_queues
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        const cudaError_t e0 = cudaFuncSetAttribute(
             self_play_hot_kernel<true, true, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        (void)cudaFuncSetAttribute(
+        const cudaError_t e1 = cudaFuncSetAttribute(
             self_play_hot_kernel<true, true, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+        return (e0 != cudaSuccess) ? e0 : e1;
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
     if (blocks == 0U) {

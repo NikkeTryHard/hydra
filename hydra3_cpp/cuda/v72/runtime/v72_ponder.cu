@@ -51,12 +51,21 @@ mahcu::State make_speculative_draw_state(
     mahcu::copy_hand37(st.players.hand_with_red[hero], hand37);
     mahcu::hand_add37(hand37, tile37);
 
-    // Recompute hero's 13-tile wait mask BEFORE draw for exact Tsumo/Furiten legality
+    // Recompute hero's 13-tile wait mask & river furiten BEFORE draw for exact Tsumo/Furiten.
     bool can_win[mahcu::kTileTypes]{};
     mahcu::hand_can_win_all(tables, st.players.hand_with_red[hero], can_win);
     for (int f = 0; f < mahcu::kTileTypes; ++f) {
         st.players.can_win[hero][f] = can_win[f];
     }
+    bool furiten_by_river = false;
+    for (int slot = 0; slot < mahcu::kMaxRiverTiles; ++slot) {
+        const int rt = mahcu::river_tile(st.players.river[hero][slot]);
+        if (rt >= 0 && can_win[mahcu::to_tile_type(rt)]) {
+            furiten_by_river = true;
+            break;
+        }
+    }
+    st.players.furiten_by_discard[hero] = furiten_by_river;
 
     st.round.is_haitei = (live_left == 1);
     mahcu::u8 mask[mahcu::kMaxActions]{};
@@ -111,9 +120,22 @@ mahcu::State make_speculative_call_state(
     const int live_left =
         static_cast<int>(st.round.next_deck_ix) - static_cast<int>(st.round.last_deck_ix) + 1;
 
-    // Check Ron legality (non-furiten + hand completes on face + exact yaku or houtei check)
+    // Check Ron legality (non-furiten + hand completes on face + exact yaku or houtei check).
+    // Always refresh can_win and furiten_by_discard strictly from hero's current hand + river.
     bool can_win[mahcu::kTileTypes]{};
     mahcu::hand_can_win_all(tables, st.players.hand_with_red[hero], can_win);
+    for (int f = 0; f < mahcu::kTileTypes; ++f) {
+        st.players.can_win[hero][f] = can_win[f];
+    }
+    bool furiten_by_river = false;
+    for (int slot = 0; slot < mahcu::kMaxRiverTiles; ++slot) {
+        const int rt = mahcu::river_tile(st.players.river[hero][slot]);
+        if (rt >= 0 && can_win[mahcu::to_tile_type(rt)]) {
+            furiten_by_river = true;
+            break;
+        }
+    }
+    st.players.furiten_by_discard[hero] = furiten_by_river;
     if (can_win[face] && !mahcu::is_furiten(st.players, hero)) {
         mahcu::i8 dora_z[mahcu::kTileTypes]{};
         const auto yv = mahcu::judge_hand(tables, st, rules, hero, true, tile37, dora_z);
@@ -191,7 +213,16 @@ std::uint64_t v72_public_state_hash(const mahcu::State& st, int hero_seat) noexc
     hash_mix(h, static_cast<U64>(static_cast<int>(st.round.target) + 8));
     hash_mix(h, static_cast<U64>(static_cast<int>(st.round.last_draw) + 8));
     hash_mix(h, static_cast<U64>(st.round.n_kan_doras));
-    hash_mix(h, static_cast<U64>(st.round.round_step));
+    const int rstep =
+        std::clamp(static_cast<int>(st.round.round_step), 0, mahcu::kActionHistoryLength);
+    hash_mix(h, static_cast<U64>(rstep));
+    for (int i = 0; i < rstep; ++i) {
+        const U64 packed_ev =
+            (static_cast<U64>(static_cast<std::uint8_t>(st.round.action_history[0][i])) << 16U) |
+            (static_cast<U64>(static_cast<std::uint8_t>(st.round.action_history[1][i])) << 8U) |
+            static_cast<U64>(static_cast<std::uint8_t>(st.round.action_history[2][i]));
+        hash_mix(h, packed_ev);
+    }
     hash_mix(h, static_cast<U64>(st.players.furiten_by_pass[hero] ? 1U : 0U));
     hash_mix(h, static_cast<U64>(st.round.is_haitei ? 1U : 0U));
     hash_mix(h, static_cast<U64>(st.round.can_after_kan ? 1U : 0U));
@@ -338,9 +369,12 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
     // Priority 1: Top-P highest-value unseen live hero draws.
     // Guard: NEVER generate 0%-hit speculative draw states while an opponent's discard is still
     // pending (because `v72_public_state_hash` hashes `round_step` and `river[opp]`).
-    const bool opp_discard_pending = (cur_player != hero) ||
-        (base_state.round.target >= 0 &&
-         ((static_cast<int>(base_state.round.last_player) & 3) != kamicha));
+    // Once Kamicha HAS discarded (`target >= 0 && last_player == kamicha`), Hero's draw is next
+    // even if `current_player` still points at Kamicha (as in live MJAI right after Dahai).
+    const bool kamicha_just_discarded = (base_state.round.target >= 0) &&
+        ((static_cast<int>(base_state.round.last_player) & 3) == kamicha);
+    const bool opp_discard_pending =
+        (base_state.round.target >= 0) ? !kamicha_just_discarded : (cur_player != hero);
     if (!opp_discard_pending && max_draws > 0 && oo.live_wall > 0U) {
         struct ScoredDraw {
             int score = 0;

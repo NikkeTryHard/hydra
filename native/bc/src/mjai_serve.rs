@@ -778,14 +778,20 @@ impl LiveGame {
                     .pon_count[actor][usize::from(face)]
                     > 0
                 {
+                    let pon_has_red = self.state.as_ref().is_some_and(|s| {
+                        s.melds[actor][..s.meld_len[actor]].iter().any(|m| {
+                            m.kind == KIND_PON as u8 && m.faces[0] == face && (m.red[0] || m.red[1])
+                        })
+                    });
                     let kt = if let Some(rt) = red_tile37_for_face(face)
                         && self.state.as_ref().is_some_and(|s| {
                             actor == self.player_id && s.hand_with_red[actor][usize::from(rt)] > 0
                         }) {
                         rt
-                    } else if consumed
-                        .iter()
-                        .any(|s| parse_tile37(s).is_some_and(tile37_is_red))
+                    } else if !pon_has_red
+                        && consumed
+                            .iter()
+                            .any(|s| parse_tile37(s).is_some_and(tile37_is_red))
                     {
                         red_tile37_for_face(face).unwrap_or(face)
                     } else {
@@ -804,25 +810,13 @@ impl LiveGame {
                         t
                     });
                 }
-                let pos = st.next_history_pos();
-                push_meld(
-                    st,
-                    actor,
-                    WireMeld {
-                        kind: KIND_ANKAN as u8,
-                        faces: [face; 4],
-                        red: [any_red, false, false, false],
-                        count: 4,
-                        called_slot: -1,
-                        source_abs: 4,
-                        call_pos: pos,
-                        called_exposure: 0,
-                        called_drawn: false,
-                    },
-                    true,
-                )?;
-                // M-02: Kokushi-Musou Chankan Ron window on opponent Ankan (Tenhou/MahJax/RiichiEnv rule).
-                if actor != self.player_id && st.meld_len[self.player_id] == 0 {
+                // Check Kokushi-Musou Ankan Chankan BEFORE push_meld(..., true) so n_kan,
+                // is_after_kan, and ippatsu are deferred via pending_kakan_commit (matching
+                // apply_kakan) and can_ron stays false until encode_current() is actually queried
+                // by a host that allows Kokushi Ankan Chankan (preventing false permanent
+                // furiten_by_pass against hosts disallowing Kokushi Ankan Chankan).
+                let kokushi_chankan = if actor != self.player_id && st.meld_len[self.player_id] == 0
+                {
                     const YAOCHUU: [usize; 13] = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
                     let f_idx = usize::from(face);
                     if YAOCHUU.contains(&f_idx) {
@@ -839,19 +833,54 @@ impl LiveGame {
                         let is_kokushi = yao_kinds == 13 && total_yao == 14;
                         let furiten = st.furiten_by_discard[self.player_id]
                             || st.furiten_by_pass[self.player_id];
-                        if is_kokushi && !furiten {
-                            st.last_player = actor as i8;
-                            st.target_tile = face as i8;
-                            st.kan_declared = true;
-                            self.pending_resp = Some(PendingResp {
-                                discarder: actor,
-                                tile37: face,
-                                is_chankan: true,
-                                can_ron: true,
-                                had_after_kan: false,
-                            });
-                        }
+                        is_kokushi && !furiten
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                let pos = st.next_history_pos();
+                let ankan_meld = WireMeld {
+                    kind: KIND_ANKAN as u8,
+                    faces: [face; 4],
+                    red: [any_red, false, false, false],
+                    count: 4,
+                    called_slot: -1,
+                    source_abs: 4,
+                    call_pos: pos,
+                    called_exposure: 0,
+                    called_drawn: false,
+                };
+                if kokushi_chankan {
+                    let n = st.meld_len[actor];
+                    if n >= 4 {
+                        return Err("meld overflow".to_owned());
+                    }
+                    st.melds[actor][n] = ankan_meld;
+                    st.meld_len[actor] = n + 1;
+                    st.current_player = actor as u8;
+                    st.last_draw = -1;
+                    st.last_player = actor as i8;
+                    st.target_tile = face as i8;
+                    st.kan_declared = true;
+                    st.last_public_pos[actor] = pos;
+                    st.last_call_pos[actor] = pos;
+                    st.any_calls = true;
+                    st.is_first_turn = false;
+                    if !st.riichi_accepted[actor] {
+                        st.furiten_by_pass[actor] = false;
+                    }
+                    self.pending_kakan_commit = Some(actor);
+                    self.pending_resp = Some(PendingResp {
+                        discarder: actor,
+                        tile37: face,
+                        is_chankan: true,
+                        can_ron: false,
+                        had_after_kan: false,
+                    });
+                } else {
+                    push_meld(st, actor, ankan_meld, true)?;
                 }
             }
             LiveEvent::Kakan { actor, pai } => {
@@ -939,7 +968,7 @@ impl LiveGame {
             });
         }
 
-        let legal = if let Some(pr) = self.pending_resp {
+        let legal = if let Some(mut pr) = self.pending_resp {
             st.current_player = me as u8;
             let mut rm = response_legal_mask(st, me, pr.discarder, pr.tile37, pr.is_chankan);
             let is_four_wind = !pr.is_chankan
@@ -963,6 +992,8 @@ impl LiveGame {
                 }
             }
             if rm[ACTION_RON] {
+                pr.can_ron = true;
+                self.pending_resp = Some(pr);
                 for (a, slot) in rm.iter_mut().enumerate() {
                     if a != ACTION_RON && a != ACTION_PASS {
                         *slot = false;
@@ -1926,5 +1957,85 @@ mod tests {
         assert_eq!(mt.win_yakuman, 0);
         assert_eq!(mt.tsumo_basic_pts, 3000);
         assert_eq!(mt.tsumo_basic_ura1, 3000);
+    }
+
+    #[test]
+    fn kokushi_ankan_chankan_defers_kan_mutation_and_avoids_false_furiten() {
+        let mut s = H3MjaiSession::new_v71(None).expect("v71 session");
+        s.reset_game(0, 0).unwrap();
+        // Seat 0 holds 12 distinct yaochuu + pair of 1m (waiting on C for Kokushi) and is in
+        // Riichi + Ippatsu; seat 1 declares Ankan on C.
+        let setup = concat!(
+            r#"[{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"#,
+            r#""scores":[25000,25000,25000,25000],"dora_marker":"2m","#,
+            r#""tehais":[["1m","1m","9m","1p","9p","1s","9s","E","S","W","N","P","F"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"],"#,
+            r#"["?","?","?","?","?","?","?","?","?","?","?","?","?"]]},"#,
+            r#"{"type":"tsumo","actor":0,"pai":"5m"},"#,
+            r#"{"type":"reach","actor":0},"#,
+            r#"{"type":"dahai","actor":0,"pai":"5m","tsumogiri":true},"#,
+            r#"{"type":"reach_accepted","actor":0},"#,
+            r#"{"type":"tsumo","actor":1,"pai":"?"},"#,
+            r#"{"type":"ankan","actor":1,"consumed":["C","C","C","C"]}]"#
+        );
+        s.feed(0, setup).unwrap();
+        let pub_pre = s.public_state(0).unwrap();
+        assert_eq!(
+            pub_pre.n_kan[1], 0,
+            "n_kan must defer until Chankan settles"
+        );
+        assert_eq!(
+            pub_pre.is_after_kan, 0,
+            "is_after_kan must stay 0 before settle"
+        );
+        assert_eq!(
+            pub_pre.ippatsu[0], 1,
+            "ippatsu must stay intact during Chankan window"
+        );
+        assert_eq!(pub_pre.is_chankan, 1);
+
+        // Case 1: Host disallows Kokushi Ankan Chankan and sends rinshan Tsumo directly without
+        // querying encode() -> kan state commits cleanly, and Hero MUST NOT get false furiten!
+        s.feed(0, r#"[{"type":"tsumo","actor":1,"pai":"?"}]"#)
+            .unwrap();
+        let pub_post = s.public_state(0).unwrap();
+        assert_eq!(pub_post.n_kan[1], 1);
+        assert_eq!(pub_post.is_after_kan, 1);
+        assert_eq!(pub_post.ippatsu[0], 0);
+        assert_eq!(
+            pub_post.furiten_by_pass[0], 0,
+            "unprompted host disallowing Kokushi Ankan Chankan must NOT trigger furiten_by_pass"
+        );
+
+        // Case 2: Host DOES allow Kokushi Ankan Chankan -> encode() offers Ron + Pass, and
+        // passing DOES trigger furiten_by_pass while committing kan state on rinshan Tsumo.
+        s.reset_game(1, 0).unwrap();
+        let enc = s.encode(1, setup).unwrap();
+        assert!(enc.action_ids.contains(&(ACTION_RON as u8)));
+        assert!(enc.action_ids.contains(&(ACTION_PASS as u8)));
+        let pub_mid = s.public_state(1).unwrap();
+        assert_eq!(pub_mid.n_kan[1], 0);
+        assert_eq!(pub_mid.is_after_kan, 0);
+        assert_eq!(pub_mid.ippatsu[0], 1);
+        s.feed(1, r#"[{"type":"tsumo","actor":1,"pai":"?"}]"#)
+            .unwrap();
+        let pub_pass = s.public_state(1).unwrap();
+        assert_eq!(pub_pass.n_kan[1], 1);
+        assert_eq!(pub_pass.furiten_by_pass[0], 1);
+
+        // Case 3: Host prompts Hero and Hero Rons -> Hora settles with no furiten & no kan commit.
+        s.reset_game(2, 0).unwrap();
+        let enc_ron = s.encode(2, setup).unwrap();
+        assert!(enc_ron.action_ids.contains(&(ACTION_RON as u8)));
+        assert_eq!(
+            s.format_action(2, ACTION_RON as u8).unwrap(),
+            r#"{"type":"hora","actor":0,"target":1,"pai":"C"}"#
+        );
+        s.feed(2, r#"[{"type":"hora","actor":0,"target":1,"pai":"C"}]"#)
+            .unwrap();
+        let pub_ron = s.public_state(2).unwrap();
+        assert_eq!(pub_ron.n_kan[1], 0);
+        assert_eq!(pub_ron.furiten_by_pass[0], 0);
     }
 }

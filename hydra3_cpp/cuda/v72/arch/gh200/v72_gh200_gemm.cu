@@ -27,6 +27,88 @@ inline void ck_blas(cublasStatus_t st, const char* msg) {
     }
 }
 
+bool lt_autotune_disabled() noexcept {
+    static const bool disabled = []() noexcept {
+        const char* const env = std::getenv("HYDRA3_DISABLE_LT_AUTOTUNE");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    return disabled;
+}
+
+struct ScopedCudaEvent {
+    cudaEvent_t ev = nullptr;
+
+    ScopedCudaEvent() noexcept = default;
+
+    ~ScopedCudaEvent() {
+        if (ev != nullptr) {
+            (void)cudaEventDestroy(ev);
+        }
+    }
+
+    ScopedCudaEvent(const ScopedCudaEvent&) = delete;
+    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
+
+    [[nodiscard]] bool create() noexcept {
+        if (cudaEventCreate(&ev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ev = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+struct ScopedDeviceBuf {
+    void* ptr = nullptr;
+    cudaStream_t stream = nullptr;
+
+    explicit ScopedDeviceBuf(cudaStream_t s = nullptr) noexcept : stream(s) {}
+
+    ~ScopedDeviceBuf() {
+        reset();
+    }
+
+    ScopedDeviceBuf(const ScopedDeviceBuf&) = delete;
+    ScopedDeviceBuf& operator=(const ScopedDeviceBuf&) = delete;
+
+    void reset() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+
+    [[nodiscard]] bool alloc(std::size_t bytes) noexcept {
+        reset();
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+            (void)cudaGetLastError();
+            ptr = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+// Canonical fixed batch/token dimensions for Hydra3 v7.2 on GH200:
+//   - Backbone chunks: B_chunk * 39 for B_chunk in {64, 128, 256, 512, 1024, 2048} (mult of 2496)
+//   - Tile projections: B * 34 for B in {256, 512, 1024, 2048} (mult of 8704)
+//   - Fixed power-of-two critic/seat/glob batch dims in [512, 8192]
+// Variable ragged candidate shapes (sc_mid) use cuBLASLt heuristic #0 immediately so dynamic TC
+// buckets never trigger cudaMalloc + l2_scrub + EventSync stalls mid-training.
+[[nodiscard]] bool is_canonical_gh200_batch_dim(int d) noexcept {
+    constexpr int kBackboneTokUnit = 64 * 39;  // 2496
+    constexpr int kTileTokUnit = 256 * 34;  // 8704
+    if (d <= 0) {
+        return false;
+    }
+    if ((d % kBackboneTokUnit) == 0 || (d % kTileTokUnit) == 0) {
+        return true;
+    }
+    return d >= 512 && d <= 8192 && (d & (d - 1)) == 0;
+}
+
 // 64 MiB cached read-modify-write pass to evict GH200's 50 MB L2 before each timed autotune run.
 __global__ void __launch_bounds__(
     256,
@@ -131,6 +213,7 @@ struct Gh200LtPlan {
     cublasLtMatrixLayout_t b_desc = nullptr;
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    std::size_t algo_ws_bytes = 0U;
     bool has_algo = false;
     bool eligible = false;
     bool autotuned = false;
@@ -237,7 +320,8 @@ void persist_disk_cache_algo_locked(
 }
 
 bool try_load_cached_algo(
-    const V72ModelWorkspace& ws,
+    cublasLtHandle_t lt_handle,
+    std::size_t lt_ws_bytes,
     const Gh200DeviceSig& sig,
     const Gh200LtKey& key,
     Gh200LtPlan& p
@@ -261,7 +345,7 @@ bool try_load_cached_algo(
     }
     cublasLtMatmulHeuristicResult_t chk{};
     const cublasStatus_t st = cublasLtMatmulAlgoCheck(
-        ws.cublas_lt,
+        lt_handle,
         p.op_desc,
         p.a_desc,
         p.b_desc,
@@ -271,8 +355,9 @@ bool try_load_cached_algo(
         &chk
     );
     if (st == CUBLAS_STATUS_SUCCESS && chk.state == CUBLAS_STATUS_SUCCESS &&
-        chk.workspaceSize <= ws.cublas_ws_bytes) {
+        chk.workspaceSize <= lt_ws_bytes) {
         p.algo = cand;
+        p.algo_ws_bytes = chk.workspaceSize;
         p.has_algo = true;
         p.autotuned = true;
         return true;
@@ -281,7 +366,8 @@ bool try_load_cached_algo(
 }
 
 Gh200LtPlan build_heuristic_plan(
-    const V72ModelWorkspace& ws,
+    cublasLtHandle_t lt_handle,
+    std::size_t lt_ws_bytes,
     const Gh200LtKey& key,
     cublasOperation_t op_a,
     cublasOperation_t op_b,
@@ -327,15 +413,15 @@ Gh200LtPlan build_heuristic_plan(
         cublasLtMatmulPreferenceSetAttribute(
             pref,
             CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &ws.cublas_ws_bytes,
-            sizeof(ws.cublas_ws_bytes)
+            &lt_ws_bytes,
+            sizeof(lt_ws_bytes)
         ),
         "gh200 pref ws"
     );
     cublasLtMatmulHeuristicResult_t res{};
     int returned = 0;
     const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-        ws.cublas_lt,
+        lt_handle,
         p.op_desc,
         p.a_desc,
         p.b_desc,
@@ -347,19 +433,21 @@ Gh200LtPlan build_heuristic_plan(
         &returned
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && res.state == CUBLAS_STATUS_SUCCESS &&
+        res.workspaceSize <= lt_ws_bytes) {
         p.algo = res.algo;
+        p.algo_ws_bytes = res.workspaceSize;
         p.has_algo = true;
     }
 
     const std::size_t flops = std::size_t{2U} * static_cast<std::size_t>(key.m) *
         static_cast<std::size_t>(key.n) * static_cast<std::size_t>(key.k);
-    // Autotune canonical recurring shapes (multiples of 32 or 32*39=1248 tokens) up to 512 MiB
-    // so B=512..2048 GH200 batches unlock top-32 Hopper WGMMA cluster & split-K kernels.
-    constexpr int kAlignedTokChunk = 32 * 39;  // 1248
-    const bool fixed_shape = ((key.m % 32) == 0) &&
-        (((key.n % 32) == 0) || ((key.n % kAlignedTokChunk) == 0)) &&
-        (((key.k % 32) == 0) || ((key.k % kAlignedTokChunk) == 0));
+    const bool is_dw = (op_a == CUBLAS_OP_N && op_b == CUBLAS_OP_T);
+    const bool is_fwd_or_dx = (op_b == CUBLAS_OP_N);
+    const bool fixed_shape = is_dw
+        ? (((key.m % 16) == 0) && ((key.n % 16) == 0) && is_canonical_gh200_batch_dim(key.k))
+        : (is_fwd_or_dx && ((key.m % 16) == 0) && ((key.k % 16) == 0) &&
+           is_canonical_gh200_batch_dim(key.n));
     const std::size_t a_bytes = static_cast<std::size_t>(key.lda) * a_cols * std::size_t{2U};
     const std::size_t b_bytes = static_cast<std::size_t>(key.ldb) * b_cols * std::size_t{2U};
     const std::size_t c_elem = (type_c == CUDA_R_32F) ? std::size_t{4U} : std::size_t{2U};
@@ -368,14 +456,20 @@ Gh200LtPlan build_heuristic_plan(
     p.eligible = fixed_shape && (flops >= (std::size_t{64U} << 20U)) &&
         ((a_bytes + b_bytes + c_bytes) <= (std::size_t{1024U} << 20U));
     if (p.eligible) {
-        const Gh200DeviceSig sig = query_dev_sig(key.dev);
-        (void)try_load_cached_algo(ws, sig, key, p);
+        if (lt_autotune_disabled()) {
+            p.autotuned = true;
+        } else {
+            const Gh200DeviceSig sig = query_dev_sig(key.dev);
+            (void)try_load_cached_algo(lt_handle, lt_ws_bytes, sig, key, p);
+        }
     }
     return p;
 }
 
 bool autotune_plan_algo(
-    const V72ModelWorkspace& ws,
+    cublasLtHandle_t lt_handle,
+    void* lt_ws,
+    std::size_t lt_ws_bytes,
     const Gh200LtKey& key,
     cublasOperation_t op_a,
     cublasOperation_t op_b,
@@ -384,6 +478,10 @@ bool autotune_plan_algo(
     cudaStream_t stream,
     Gh200LtPlan& p
 ) {
+    if (lt_autotune_disabled()) {
+        p.autotuned = true;
+        return true;
+    }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return false;
@@ -391,7 +489,7 @@ bool autotune_plan_algo(
     p.autotuned = true;
 
     const Gh200DeviceSig sig = query_dev_sig(key.dev);
-    if (try_load_cached_algo(ws, sig, key, p)) {
+    if (try_load_cached_algo(lt_handle, lt_ws_bytes, sig, key, p)) {
         return true;
     }
 
@@ -402,15 +500,15 @@ bool autotune_plan_algo(
     (void)cublasLtMatmulPreferenceSetAttribute(
         pref,
         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-        &ws.cublas_ws_bytes,
-        sizeof(ws.cublas_ws_bytes)
+        &lt_ws_bytes,
+        sizeof(lt_ws_bytes)
     );
     // Evaluate up to 32 Hopper WGMMA heuristic candidates (cluster shapes, persistent tiles, split-K).
     constexpr int kMaxCands = 32;
     cublasLtMatmulHeuristicResult_t res[kMaxCands]{};
     int returned = 0;
     const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-        ws.cublas_lt,
+        lt_handle,
         p.op_desc,
         p.a_desc,
         p.b_desc,
@@ -435,34 +533,35 @@ bool autotune_plan_algo(
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
     const std::size_t total_bytes = a_bytes + b_bytes + c_bytes;
 
-    void* d_buf = nullptr;
-    if (cudaMalloc(&d_buf, total_bytes) != cudaSuccess || d_buf == nullptr) {
-        (void)cudaGetLastError();
+    ScopedDeviceBuf d_buf{stream};
+    if (!d_buf.alloc(total_bytes)) {
         return true;
     }
     // 64 MiB L2-eviction scrub buffer (>50 MB GH200 L2) so candidates are scored on true cold L2.
     constexpr std::size_t kScrubBytes = std::size_t{64U} << 20U;
     constexpr std::size_t kScrubU4 = kScrubBytes / sizeof(uint4);
-    void* d_scrub = nullptr;
-    if (cudaMalloc(&d_scrub, kScrubBytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        d_scrub = nullptr;
-    } else if (d_scrub != nullptr) {
-        (void)cudaMemsetAsync(d_scrub, 0x5A, kScrubBytes, stream);
+    ScopedDeviceBuf d_scrub{stream};
+    if (d_scrub.alloc(kScrubBytes)) {
+        (void)cudaMemsetAsync(d_scrub.ptr, 0x5A, kScrubBytes, stream);
     }
 
-    (void)cudaMemsetAsync(d_buf, 0x3C, a_bytes + b_bytes, stream);
-    (void)
-        cudaMemsetAsync(static_cast<std::uint8_t*>(d_buf) + a_bytes + b_bytes, 0, c_bytes, stream);
-    auto* base = static_cast<std::uint8_t*>(d_buf);
+    (void)cudaMemsetAsync(d_buf.ptr, 0x3C, a_bytes + b_bytes, stream);
+    (void)cudaMemsetAsync(
+        static_cast<std::uint8_t*>(d_buf.ptr) + a_bytes + b_bytes,
+        0,
+        c_bytes,
+        stream
+    );
+    auto* base = static_cast<std::uint8_t*>(d_buf.ptr);
     const void* ta = base;
     const void* tb = base + a_bytes;
     void* tc = base + a_bytes + b_bytes;
 
-    cudaEvent_t e0 = nullptr;
-    cudaEvent_t e1 = nullptr;
-    (void)cudaEventCreate(&e0);
-    (void)cudaEventCreate(&e1);
+    ScopedCudaEvent e0{};
+    ScopedCudaEvent e1{};
+    if (!e0.create() || !e1.create()) {
+        return true;
+    }
 
     const unsigned int scrub_blocks = static_cast<unsigned int>(std::max(1, sig.sm_count) * 8);
     const float alpha = 1.0F;
@@ -470,13 +569,13 @@ bool autotune_plan_algo(
     bool found_winner = false;
     const int n_try = (returned < kMaxCands) ? returned : kMaxCands;
     for (int i = 0; i < n_try; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > lt_ws_bytes) {
             continue;
         }
         bool warm_ok = true;
         for (int w = 0; w < 2; ++w) {
             if (cublasLtMatmul(
-                    ws.cublas_lt,
+                    lt_handle,
                     p.op_desc,
                     &alpha,
                     ta,
@@ -489,8 +588,8 @@ bool autotune_plan_algo(
                     tc,
                     p.c_desc,
                     &res[i].algo,
-                    ws.cublas_ws,
-                    ws.cublas_ws_bytes,
+                    lt_ws,
+                    lt_ws_bytes,
                     stream
                 ) != CUBLAS_STATUS_SUCCESS) {
                 warm_ok = false;
@@ -505,9 +604,9 @@ bool autotune_plan_algo(
         float samples[kIters]{};
         bool ok = true;
         for (int it = 0; it < kIters; ++it) {
-            if (d_scrub != nullptr) {
+            if (d_scrub.ptr != nullptr) {
                 v72_gh200_l2_scrub_kernel<<<scrub_blocks, 256U, 0U, stream>>>(
-                    static_cast<uint4*>(d_scrub),
+                    static_cast<uint4*>(d_scrub.ptr),
                     kScrubU4,
                     static_cast<std::uint32_t>(i * 31 + it + 1)
                 );
@@ -516,9 +615,13 @@ bool autotune_plan_algo(
                     break;
                 }
             }
-            (void)cudaEventRecord(e0, stream);
+            if (cudaEventRecord(e0.ev, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+                break;
+            }
             if (cublasLtMatmul(
-                    ws.cublas_lt,
+                    lt_handle,
                     p.op_desc,
                     &alpha,
                     ta,
@@ -531,16 +634,17 @@ bool autotune_plan_algo(
                     tc,
                     p.c_desc,
                     &res[i].algo,
-                    ws.cublas_ws,
-                    ws.cublas_ws_bytes,
+                    lt_ws,
+                    lt_ws_bytes,
                     stream
                 ) != CUBLAS_STATUS_SUCCESS) {
                 ok = false;
                 break;
             }
-            (void)cudaEventRecord(e1, stream);
-            if (cudaEventSynchronize(e1) != cudaSuccess ||
-                cudaEventElapsedTime(&samples[it], e0, e1) != cudaSuccess) {
+            if (cudaEventRecord(e1.ev, stream) != cudaSuccess ||
+                cudaEventSynchronize(e1.ev) != cudaSuccess ||
+                cudaEventElapsedTime(&samples[it], e0.ev, e1.ev) != cudaSuccess) {
+                (void)cudaGetLastError();
                 ok = false;
                 break;
             }
@@ -551,6 +655,7 @@ bool autotune_plan_algo(
             if (score_ms < best_ms) {
                 best_ms = score_ms;
                 p.algo = res[i].algo;
+                p.algo_ws_bytes = res[i].workspaceSize;
                 p.has_algo = true;
                 found_winner = true;
             }
@@ -561,12 +666,6 @@ bool autotune_plan_algo(
         std::lock_guard<std::mutex> lk(reg.mu);
         persist_disk_cache_algo_locked(reg, sig, key, p.algo);
     }
-    (void)cudaEventDestroy(e0);
-    (void)cudaEventDestroy(e1);
-    if (d_scrub != nullptr) {
-        (void)cudaFree(d_scrub);
-    }
-    (void)cudaFree(d_buf);
     return true;
 }
 
@@ -590,6 +689,16 @@ void lt_gemm_bf16_gh200(
     float beta,
     cudaStream_t stream
 ) {
+    // Isolate secondary stream_dw onto its own cuBLASLt handle + workspace so concurrent
+    // dW || dX GEMMs on GH200 never race on ws.cublas_ws.
+    const bool use_dw_ctx =
+        (ws.gh200_exec.stream_dw != nullptr && stream == ws.gh200_exec.stream_dw &&
+         ws.gh200_exec.dw_cublas_lt != nullptr && ws.gh200_exec.dw_cublas_ws != nullptr);
+    const cublasLtHandle_t lt_handle = use_dw_ctx ? ws.gh200_exec.dw_cublas_lt : ws.cublas_lt;
+    void* const lt_ws = use_dw_ctx ? ws.gh200_exec.dw_cublas_ws : ws.cublas_ws;
+    const std::size_t lt_ws_bytes =
+        use_dw_ctx ? ws.gh200_exec.dw_cublas_ws_bytes : ws.cublas_ws_bytes;
+
     // Always query current CUDA device (~15ns TLS read) so single-thread multi-GPU DDP loops
     // across 4x GH200 ranks never alias another rank's device key.
     int dev = 0;
@@ -625,7 +734,8 @@ void lt_gemm_bf16_gh200(
             }
         }
         if (!found) {
-            Gh200LtPlan built = build_heuristic_plan(ws, key, op_a, op_b, type_c);
+            Gh200LtPlan built =
+                build_heuristic_plan(lt_handle, lt_ws_bytes, key, op_a, op_b, type_c);
             std::lock_guard<std::mutex> lk(reg.mu);
             const auto [ins_it, inserted] = reg.plans.emplace(key, built);
             plan = ins_it->second;
@@ -640,30 +750,47 @@ void lt_gemm_bf16_gh200(
     }
     Gh200LtPlan& plan = tl_it->second;
     if (plan.eligible && !plan.autotuned) {
-        if (plan.calls < 12) {
-            ++plan.calls;
-        }
-        if (plan.calls >= 12) {
-            auto& reg = registry();
-            bool already = false;
-            {
-                std::lock_guard<std::mutex> lk(reg.mu);
-                const auto it = reg.plans.find(key);
-                if (it != reg.plans.end() && it->second.autotuned) {
-                    plan.algo = it->second.algo;
-                    plan.has_algo = it->second.has_algo;
-                    plan.autotuned = true;
-                    already = true;
-                }
+        if (lt_autotune_disabled()) {
+            plan.autotuned = true;
+        } else {
+            if (plan.calls < 12) {
+                ++plan.calls;
             }
-            if (!already) {
-                if (autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan)) {
+            if (plan.calls >= 12) {
+                auto& reg = registry();
+                bool already = false;
+                {
                     std::lock_guard<std::mutex> lk(reg.mu);
-                    auto it = reg.plans.find(key);
-                    if (it != reg.plans.end()) {
-                        it->second.algo = plan.algo;
-                        it->second.has_algo = plan.has_algo;
-                        it->second.autotuned = true;
+                    const auto it = reg.plans.find(key);
+                    if (it != reg.plans.end() && it->second.autotuned) {
+                        plan.algo = it->second.algo;
+                        plan.algo_ws_bytes = it->second.algo_ws_bytes;
+                        plan.has_algo = it->second.has_algo;
+                        plan.autotuned = true;
+                        already = true;
+                    }
+                }
+                if (!already) {
+                    if (autotune_plan_algo(
+                            lt_handle,
+                            lt_ws,
+                            lt_ws_bytes,
+                            key,
+                            op_a,
+                            op_b,
+                            type_c,
+                            beta,
+                            stream,
+                            plan
+                        )) {
+                        std::lock_guard<std::mutex> lk(reg.mu);
+                        auto it = reg.plans.find(key);
+                        if (it != reg.plans.end()) {
+                            it->second.algo = plan.algo;
+                            it->second.algo_ws_bytes = plan.algo_ws_bytes;
+                            it->second.has_algo = plan.has_algo;
+                            it->second.autotuned = true;
+                        }
                     }
                 }
             }
@@ -672,8 +799,11 @@ void lt_gemm_bf16_gh200(
 
     const float alpha = 1.0F;
     const void* c_ptr = (c_in != nullptr) ? c_in : d_out;
+    // ARCH-U1: validate cached algo workspace requirement against active workspace capacity.
+    const cublasLtMatmulAlgo_t* algo_ptr =
+        (plan.has_algo && plan.algo_ws_bytes <= lt_ws_bytes) ? &plan.algo : nullptr;
     const cublasStatus_t mst = cublasLtMatmul(
-        ws.cublas_lt,
+        lt_handle,
         plan.op_desc,
         &alpha,
         a,
@@ -685,9 +815,9 @@ void lt_gemm_bf16_gh200(
         plan.c_desc,
         d_out,
         plan.c_desc,
-        plan.has_algo ? &plan.algo : nullptr,
-        ws.cublas_ws,
-        ws.cublas_ws_bytes,
+        algo_ptr,
+        lt_ws,
+        lt_ws_bytes,
         stream
     );
     ck_blas(mst, "v72 gh200 lt_gemm_bf16");

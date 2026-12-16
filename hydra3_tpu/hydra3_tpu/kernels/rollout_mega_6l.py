@@ -80,6 +80,8 @@ def pack_rollout_weights(
     """Stack all 6 layers' weights once outside rollout/sweep/eval loops (zero weight transposes!)."""
     W = cfg.width
     H = cfg.heads
+    assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
+    assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
 
     def _st128(arrs):
         return jnp.stack(
@@ -542,6 +544,8 @@ def _stage_rollout_2l_pallas(
         n_tiles, _, W = x_tiled.shape
     else:
         n_tiles, W, _ = stage_inputs[0].shape
+    assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
+    assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
     big_w = max(2 * F, 4 * W)
 
     # Layer-pair schedules inside each 2-layer stage:
@@ -993,6 +997,8 @@ def make_rollout_mega_6l_op(
         H = cfg.heads
         F = cfg.ff_dim
         assert F % 128 == 0
+        assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
+        assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
         eps = cfg.rms_eps
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)

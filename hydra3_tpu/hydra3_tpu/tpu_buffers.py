@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, NamedTuple
 
 import jax
@@ -21,7 +22,13 @@ import numpy as np
 from jax import lax
 from jax.experimental.layout import Format, Layout
 
-from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN
+from .config import (
+    PRIV_EXTRA_COLS,
+    PUBLIC_WIRE_WIDTH,
+    SEQ_LEN,
+    VR2_AIVAT_CHANNELS,
+    VR2_RIDGE_DIM,
+)
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
@@ -306,6 +313,7 @@ class TerminalVerifiedRing:
         seed: int = 777,
         p_calib: float = 0.0075,
         c_tv: float = 0.004,
+        crn_group: int = 1,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -317,6 +325,7 @@ class TerminalVerifiedRing:
         self.rng = np.random.default_rng(seed)
         self.p_calib = float(min(max(p_calib, 0.0), 1.0))
         self.c_tv = float(max(c_tv, 0.0))
+        self.crn_group = int(crn_group)
 
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
         init_pool = max(8 * self.L, 512)
@@ -423,16 +432,29 @@ class TerminalVerifiedRing:
         self._pool_cap = new_cap
 
     def is_heldout_lane(self, global_lane: int) -> bool:
-        """Reserve 1/8 independent game lanes exclusively for read-only held-out TV calibration."""
+        """Reserve 1/8 independent game lanes (whole quads under crn_group==4) for held-out TV calibration."""
+        gl = int(global_lane)
+        if self.crn_group == 4:
+            if self.L >= 32:
+                return ((gl >> 2) & 7) == 0
+            if self.L >= 8:
+                return (gl >> 2) == 0
+            return False
         if self.L >= 8:
-            return (int(global_lane) & 7) == 0
+            return (gl & 7) == 0
         if self.L >= 2:
-            return int(global_lane) == 0
+            return gl == 0
         return False
 
     def _build_heldout_mask_cohort(self, cohort: int) -> np.ndarray:
         base = cohort * self.Bc
         lanes = np.arange(base, base + self.Bc, dtype=np.int32)
+        if self.crn_group == 4:
+            if self.L >= 32:
+                return ((lanes >> 2) & 7) == 0
+            if self.L >= 8:
+                return (lanes >> 2) == 0
+            return np.zeros((self.Bc,), dtype=np.bool_)
         if self.L >= 8:
             return (lanes & 7) == 0
         if self.L >= 2:
@@ -450,9 +472,12 @@ class TerminalVerifiedRing:
         legal_counts: np.ndarray,  # [Bc]
         call_opp: np.ndarray,  # [Bc] u8
         riichi_opp: np.ndarray,  # [Bc] u8
+        hero_mask: np.ndarray | None = None,  # optional [Bc] bool
     ) -> np.ndarray:
         """Fast O(Bc) horizon-independent stratified Bernoulli draw returning taken lane indices."""
         active = legal_counts >= 2
+        if hero_mask is not None:
+            active = active & np.asarray(hero_mask, dtype=np.bool_)
         if not np.any(active):
             return np.empty((0,), dtype=np.int32)
         ho_mask = self._heldout_mask_cohort(cohort)
@@ -509,9 +534,12 @@ class TerminalVerifiedRing:
         legal_counts: np.ndarray,  # [Bc]
         call_opp: np.ndarray,  # [Bc] u8
         riichi_opp: np.ndarray,  # [Bc] u8
+        hero_mask: np.ndarray | None = None,  # optional [Bc] bool
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
-        idx = self.select_capture_indices(cohort, legal_counts, call_opp, riichi_opp)
+        idx = self.select_capture_indices(
+            cohort, legal_counts, call_opp, riichi_opp, hero_mask=hero_mask
+        )
         if idx.size == 0:
             return
         self.store_captured_rows(
@@ -710,12 +738,48 @@ class TerminalVerifiedRing:
         )
         os.replace(tmp, dst)
 
-    def load_state_npz(self, path: str | Any) -> None:
-        """Restore verified `train_ring (v_*)` & `calib_ring (u_*)` after preemption."""
+    def load_state_npz(self, path: str | Any) -> bool:
+        """Restore verified `train_ring (v_*)` & `calib_ring (u_*)` after preemption.
+
+        Guards cleanly against wire-width upgrades (e.g. legacy `[39, 96]` / `[39, 8]` ->
+        `[39, 112]` / `[39, 16]`): resets rings cleanly and returns False instead of crashing
+        or contaminating new-wire critic batches with zero-padded stale features.
+        """
         with np.load(str(path), allow_pickle=False) as z:
             meta = z["meta"]
             vf = min(int(meta[0]), self.cap, int(z["v_ret"].shape[0]))
             uf = min(int(meta[3]), self.unif_cap, int(z["u_ret"].shape[0]))
+            exp_checks = (
+                ("v_tok_pub", self.v_tok_pub.shape[1:], vf > 0),
+                ("v_priv_ex", self.v_priv_ex.shape[1:], vf > 0),
+                ("v_events", self.v_events.shape[1:], vf > 0),
+                ("v_ch_desc", self.v_ch_desc.shape[1:], vf > 0),
+                ("v_rk4", self.v_rk4.shape[1:], vf > 0),
+                ("u_tok_pub", self.u_tok_pub.shape[1:], uf > 0),
+                ("u_priv_ex", self.u_priv_ex.shape[1:], uf > 0),
+                ("u_events", self.u_events.shape[1:], uf > 0),
+                ("u_ch_desc", self.u_ch_desc.shape[1:], uf > 0),
+                ("u_rk4", self.u_rk4.shape[1:], uf > 0),
+            )
+            for key_name, exp_tail, need_check in exp_checks:
+                if not need_check:
+                    continue
+                got_tail = tuple(int(d) for d in z[key_name].shape[1:])
+                if got_tail != exp_tail:
+                    print(
+                        f"[TV-RING WARN] Skipping incompatible {path} ({key_name} tail "
+                        f"{got_tail} != expected {exp_tail}, e.g. 96->112 wire upgrade); "
+                        "resetting TV rings cleanly.",
+                        flush=True,
+                    )
+                    self.v_fill = 0
+                    self.v_ptr = 0
+                    self.u_fill = 0
+                    self.u_ptr = 0
+                    self._dev_cache = None
+                    self._v_dirty_count = 0
+                    self._v_dirty_start = 0
+                    return False
             if vf > 0:
                 self.v_tok_pub[:vf] = z["v_tok_pub"][:vf]
                 self.v_priv_ex[:vf] = z["v_priv_ex"][:vf]
@@ -742,6 +806,7 @@ class TerminalVerifiedRing:
             self._dev_cache = None
             self._v_dirty_count = vf
             self._v_dirty_start = 0
+            return True
 
     def _put_indices(
         self,
@@ -946,4 +1011,213 @@ class TerminalVerifiedRing:
             self.u_ret,
             self.u_rk4,
             device,
+        )
+
+
+def solve_vr2_ridge_corr(
+    xtx: np.ndarray,
+    xty: np.ndarray,
+    count: float,
+    *,
+    max_abs_w: float = 4.0,
+    corr_ridge: float = 0.002,
+) -> tuple[np.ndarray, float, int]:
+    """Scale-invariant FP64 Correlation-Cholesky Ridge solver matching CUDA v72_solve_vr2_ridge_corr.
+
+    Normalizes active columns (`A_ff > 1e-12`) by `d_f = sqrt(A_ff)` so correlation matrix
+    `R_ij = A_ij / (d_i * d_j)` has unit diagonal before applying `corr_ridge * I`. Solves
+    `(R + corr_ridge * I) y = b / d` via lower-triangular Cholesky with 3-attempt diagonal
+    fallback (`0 / 1e-2 / 1e-1`) and unscales `w_f = clamp(y_f / d_f, -max_abs_w, +max_abs_w)`.
+    """
+    a_mat = np.asarray(xtx, dtype=np.float64)
+    b_vec = np.asarray(xty, dtype=np.float64).reshape(-1)
+    dim = int(a_mat.shape[0])
+    w_out = np.zeros((max(dim, 0),), dtype=np.float32)
+    if (
+        dim <= 0
+        or dim > VR2_RIDGE_DIM
+        or a_mat.shape != (dim, dim)
+        or b_vec.shape[0] != dim
+        or (not math.isfinite(count))
+        or count < 16.0
+    ):
+        return w_out, 0.0, 0
+
+    act: list[int] = []
+    d_list: list[float] = []
+    for f in range(dim):
+        aff = float(a_mat[f, f])
+        if math.isfinite(aff) and aff > 1.0e-12:
+            act.append(f)
+            d_list.append(math.sqrt(aff))
+    m = len(act)
+    if m == 0:
+        return w_out, 0.0, 0
+
+    d = np.asarray(d_list, dtype=np.float64)
+    idx = np.asarray(act, dtype=np.intp)
+    sub_a = a_mat[np.ix_(idx, idx)]
+    sub_a_clean = np.where(np.isfinite(sub_a), sub_a, 0.0)
+    sym = 0.5 * (sub_a_clean + sub_a_clean.T)
+    base_ridge = max(float(corr_ridge), 1.0e-9)
+    r_mat = sym / np.outer(d, d)
+    np.fill_diagonal(r_mat, 1.0 + base_ridge)
+    sub_b = b_vec[idx]
+    bn = np.where(np.isfinite(sub_b), sub_b / d, 0.0)
+
+    l_mat: np.ndarray | None = None
+    pivot_floor = math.sqrt(1.0e-15)
+    for attempt in range(3):
+        if attempt > 0:
+            bump = 1.0e-2 if attempt == 1 else 1.0e-1
+            r_mat = r_mat.copy()
+            r_mat[np.diag_indices(m)] += bump
+        try:
+            cand = np.linalg.cholesky(r_mat)
+        except np.linalg.LinAlgError:
+            continue
+        if bool(np.all(np.isfinite(cand))) and float(np.min(np.diag(cand))) > pivot_floor:
+            l_mat = cand
+            break
+
+    if l_mat is None:
+        return w_out, 0.0, 0
+
+    z = np.zeros((m,), dtype=np.float64)
+    for i in range(m):
+        s = float(bn[i]) - float(np.dot(l_mat[i, :i], z[:i]))
+        z[i] = s / float(l_mat[i, i])
+    y = np.zeros((m,), dtype=np.float64)
+    for i in range(m - 1, -1, -1):
+        s = float(z[i]) - float(np.dot(l_mat[i + 1 :, i], y[i + 1 :]))
+        y[i] = s / float(l_mat[i, i])
+
+    cap = float(max_abs_w) if max_abs_w > 0.0 else 4.0
+    l2_sq = 0.0
+    for i in range(m):
+        wi = float(y[i]) / float(d[i])
+        if not math.isfinite(wi):
+            wi = 0.0
+        elif wi > cap:
+            wi = cap
+        elif wi < -cap:
+            wi = -cap
+        w_out[act[i]] = np.float32(wi)
+        l2_sq += wi * wi
+    return w_out, float(math.sqrt(l2_sq)), m
+
+
+class Vr2AivatEstimator:
+    """Running FP64 21x21 EMA Gram estimator with strictly lagged VR-2 control-variate weights.
+
+    Exact 1:1 parity with `hydra3_cpp/cuda/v72/runtime/v72_rl_trainer.cu` (`ema_aivat_gram`,
+    `v72_solve_vr2_ridge_corr`, `init_w_ch20 = M / (M + 1)`). Weights solved at the end of
+    generation `g` are ONLY applied starting on generation `g + 1`, guaranteeing strict
+    out-of-sample independence and zero policy-gradient bias.
+    """
+
+    def __init__(
+        self,
+        *,
+        imag_deal_m: int = 4,
+        corr_ridge: float = 0.002,
+        ema_beta: float = 0.85,
+        max_abs_w: float = 4.0,
+        dim: int = VR2_RIDGE_DIM,
+    ) -> None:
+        self.dim = int(dim)
+        self.imag_deal_m = max(0, int(imag_deal_m))
+        self.corr_ridge = float(corr_ridge)
+        self.ema_beta = float(min(max(ema_beta, 0.0), 0.9999))
+        self.max_abs_w = float(max_abs_w)
+        self.init_w_ch20 = (
+            float(self.imag_deal_m) / float(self.imag_deal_m + 1) if self.imag_deal_m > 0 else 0.0
+        )
+        self.G = np.zeros((self.dim, self.dim), dtype=np.float64)
+        self.b = np.zeros((self.dim,), dtype=np.float64)
+        self.n: float = 0.0
+        self.has_gram: bool = False
+        self.w_lag = np.zeros((self.dim,), dtype=np.float32)
+        if self.imag_deal_m > 0 and self.dim > VR2_AIVAT_CHANNELS:
+            self.w_lag[VR2_AIVAT_CHANNELS] = np.float32(self.init_w_ch20)
+        self.last_w_l2: float = float(np.linalg.norm(self.w_lag.astype(np.float64)))
+        self.last_active_ch: int = 0
+
+    def update_from_gram(
+        self,
+        xtx: np.ndarray,
+        xty: np.ndarray,
+        count: float,
+    ) -> tuple[float, int]:
+        """Fold one generation's score-weighted Gram into FP64 EMA and update lagged `w_lag`."""
+        xtx_64 = np.asarray(xtx, dtype=np.float64)
+        xty_64 = np.asarray(xty, dtype=np.float64).reshape(self.dim)
+        cnt_f = float(count)
+        if (
+            math.isfinite(cnt_f)
+            and cnt_f > 0.0
+            and bool(np.all(np.isfinite(xtx_64)))
+            and bool(np.all(np.isfinite(xty_64)))
+        ):
+            if not self.has_gram:
+                self.G = xtx_64.copy()
+                self.b = xty_64.copy()
+                self.n = cnt_f
+                self.has_gram = True
+            else:
+                beta = self.ema_beta
+                one_m_b = 1.0 - beta
+                self.G = beta * self.G + one_m_b * xtx_64
+                self.b = beta * self.b + one_m_b * xty_64
+                self.n = beta * self.n + one_m_b * cnt_f
+
+        w_new, w_l2, active_ch = solve_vr2_ridge_corr(
+            self.G,
+            self.b,
+            self.n,
+            max_abs_w=self.max_abs_w,
+            corr_ridge=self.corr_ridge,
+        )
+        if (
+            self.imag_deal_m > 0
+            and self.dim > VR2_AIVAT_CHANNELS
+            and float(self.G[VR2_AIVAT_CHANNELS, VR2_AIVAT_CHANNELS]) <= 1.0e-12
+        ):
+            w_new[VR2_AIVAT_CHANNELS] = np.float32(self.init_w_ch20)
+            w_l2 = float(np.linalg.norm(w_new.astype(np.float64)))
+        self.w_lag = w_new
+        self.last_w_l2 = w_l2
+        self.last_active_ch = active_ch
+        return w_l2, active_ch
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize 21x21 VR-2 estimator state for preemption-proof `resume_bundle`."""
+        return {
+            "aivat_G": [[float(v) for v in row] for row in self.G.tolist()],
+            "aivat_b": [float(v) for v in self.b.tolist()],
+            "aivat_w": [float(v) for v in self.w_lag.tolist()],
+            "aivat_n": float(self.n),
+            "aivat_has_gram": bool(self.has_gram),
+        }
+
+    def restore_state(self, data: dict[str, Any]) -> None:
+        """Restore 21x21 VR-2 estimator state from a `resume_bundle` JSON dict."""
+        if "aivat_G" in data:
+            g_arr = np.asarray(data["aivat_G"], dtype=np.float64)
+            if g_arr.shape == (self.dim, self.dim):
+                self.G = g_arr.copy()
+        if "aivat_b" in data:
+            b_arr = np.asarray(data["aivat_b"], dtype=np.float64).reshape(-1)
+            if b_arr.shape == (self.dim,):
+                self.b = b_arr.copy()
+        if "aivat_w" in data:
+            w_arr = np.asarray(data["aivat_w"], dtype=np.float32).reshape(-1)
+            if w_arr.shape == (self.dim,):
+                self.w_lag = w_arr.copy()
+        if "aivat_n" in data:
+            self.n = float(data["aivat_n"])
+        self.has_gram = bool(data.get("aivat_has_gram", self.n > 0.0))
+        self.last_w_l2 = float(np.linalg.norm(self.w_lag.astype(np.float64)))
+        self.last_active_ch = int(
+            np.sum(np.isfinite(np.diag(self.G)) & (np.diag(self.G) > 1.0e-12))
         )

@@ -195,6 +195,7 @@ void sample_v71_belief_worlds_host(
     out.wall_aka_3.assign(static_cast<std::size_t>(k_worlds) * 3U, 0U);
     out.world_seeds.resize(static_cast<std::size_t>(k_worlds));
     out.tenpai_worlds = {};
+    out.adapted_survivors = -1;
 
     const int hero = hero_seat & 3;
     const PublicTileCounts pub = detail::collect_public_tile_counts(root, hero);
@@ -420,12 +421,28 @@ V71PonderSlotKey make_v71_ponder_key(const mahcu::State& st, int hero_seat) noex
         std::clamp<int>(st.round.next_deck_ix - static_cast<int>(st.round.last_deck_ix) + 1, 0, 70);
     int disc = 0;
     int melds = 0;
+    std::uint8_t rii_mask = 0U;
+    std::uint64_t rhash = 0xCBF29CE484222325ULL;  // FNV-1a 64-bit offset basis
+    auto mix_u64 = [&](std::uint64_t v) noexcept {
+        rhash ^= v;
+        rhash *= 0x100000001B3ULL;
+    };
     for (int p = 0; p < 4; ++p) {
-        disc += std::clamp<int>(st.players.discard_counts[p], 0, mahcu::kMaxRiverTiles);
+        if (st.players.riichi[p] != 0) {
+            rii_mask |= static_cast<std::uint8_t>(1U << static_cast<unsigned int>(p));
+        }
+        const int dc = std::clamp<int>(st.players.discard_counts[p], 0, mahcu::kMaxRiverTiles);
+        disc += dc;
         melds += std::clamp<int>(st.players.meld_counts[p], 0, mahcu::kMaxMelds);
+        mix_u64(static_cast<std::uint64_t>(dc));
+        for (int r = 0; r < dc; ++r) {
+            mix_u64(static_cast<std::uint64_t>(st.players.river[p][r]));
+        }
     }
     k.total_discards = disc;
     k.total_melds = melds;
+    k.riichi_mask = rii_mask;
+    k.river_hash = rhash;
     int dlen = 0;
     for (int i = 0; i < mahcu::kMaxDoraIndicators; ++i) {
         if (st.round.dora_indicators[i] >= 0) {
@@ -455,7 +472,8 @@ int adapt_v71_pondered_worlds(
     const V71PonderSlotKey cur = make_v71_ponder_key(root, hero);
     if (cur.hero_seat != prev_key.hero_seat || cur.round != prev_key.round ||
         cur.honba != prev_key.honba || cur.total_discards != prev_key.total_discards ||
-        cur.total_melds != prev_key.total_melds || cur.dora_len != prev_key.dora_len) {
+        cur.total_melds != prev_key.total_melds || cur.dora_len != prev_key.dora_len ||
+        cur.riichi_mask != prev_key.riichi_mask || cur.river_hash != prev_key.river_hash) {
         return -1;
     }
 
@@ -484,9 +502,12 @@ int adapt_v71_pondered_worlds(
             return -1;
         }
         out_worlds = prev_worlds;
-        if (!verify_v71_belief_world_conservation(root, hero, out_worlds, 0)) {
-            return -1;
+        for (int k = 0; k < k_n; ++k) {
+            if (!verify_v71_belief_world_conservation(root, hero, out_worlds, k)) {
+                return -1;
+            }
         }
+        out_worlds.adapted_survivors = k_n;
         return k_n;
     }
 
@@ -526,19 +547,42 @@ int adapt_v71_pondered_worlds(
         return -1;
     }
 
-    std::vector<std::uint8_t> is_surv(static_cast<std::size_t>(k_n), 0U);
-    for (int s : survivors) {
-        is_surv[static_cast<std::size_t>(s)] = 1U;
-    }
-    FastRng rng{resample_seed ^ 0xD1B54A32D192ED03ULL};
-    for (int k = 0; k < k_n; ++k) {
-        const auto ku = static_cast<std::size_t>(k);
-        if (is_surv[ku] != 0U) {
+    // Compact unique surviving particles into [0 .. n_surv - 1] (survivors[i] >= i always holds,
+    // so forward copy never overwrites an uncopied survivor) before resampling [n_surv .. k_n - 1].
+    for (int i = 0; i < n_surv; ++i) {
+        const auto dst_k = static_cast<std::size_t>(i);
+        const auto src_k = static_cast<std::size_t>(survivors[dst_k]);
+        if (src_k == dst_k) {
             continue;
         }
-        const auto src_k = static_cast<std::size_t>(
-            survivors[static_cast<std::size_t>(rng.next_u64() % static_cast<std::uint64_t>(n_surv))]
+        std::copy_n(
+            out_worlds.opp_hands_3x34.data() + src_k * 3U * kFaces,
+            3U * kFaces,
+            out_worlds.opp_hands_3x34.data() + dst_k * 3U * kFaces
         );
+        std::copy_n(
+            out_worlds.opp_aka_3x3.data() + src_k * 3U * 3U,
+            3U * 3U,
+            out_worlds.opp_aka_3x3.data() + dst_k * 3U * 3U
+        );
+        std::copy_n(
+            out_worlds.wall_bag_34.data() + src_k * kFaces,
+            kFaces,
+            out_worlds.wall_bag_34.data() + dst_k * kFaces
+        );
+        std::copy_n(
+            out_worlds.wall_aka_3.data() + src_k * 3U,
+            3U,
+            out_worlds.wall_aka_3.data() + dst_k * 3U
+        );
+        out_worlds.world_seeds[dst_k] = out_worlds.world_seeds[src_k];
+    }
+
+    FastRng rng{resample_seed ^ 0xD1B54A32D192ED03ULL};
+    for (int k = n_surv; k < k_n; ++k) {
+        const auto ku = static_cast<std::size_t>(k);
+        const auto src_k =
+            static_cast<std::size_t>(rng.next_u64() % static_cast<std::uint64_t>(n_surv));
         std::copy_n(
             out_worlds.opp_hands_3x34.data() + src_k * 3U * kFaces,
             3U * kFaces,
@@ -561,9 +605,12 @@ int adapt_v71_pondered_worlds(
         );
         out_worlds.world_seeds[ku] = rng.next_u64();
     }
-    if (!verify_v71_belief_world_conservation(root, hero, out_worlds, 0)) {
-        return -1;
+    for (int k = 0; k < k_n; ++k) {
+        if (!verify_v71_belief_world_conservation(root, hero, out_worlds, k)) {
+            return -1;
+        }
     }
+    out_worlds.adapted_survivors = n_surv;
     return n_surv;
 }
 

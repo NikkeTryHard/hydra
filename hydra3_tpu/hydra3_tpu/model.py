@@ -7,7 +7,7 @@ Matches the verified CUDA reference equations across:
 - Per-head QK-RMSNorm + 16-edge 39x39 Graph-Bias G1 Attention + SwiGLU FFN
 - EditScorer (16-byte desc_i8 decoder, pre-activation residual INSIDE SiLU,
   Actor logit softcap 18.0, PrivQ dist_q_rank4 + linear regret head)
-- ValueHead (PMA-4 + 2x SimBaV2 unit-sphere L2 + rank4 + 21-bin HL-Gauss)
+- ValueHead (PMA-4 + SimBaV2 Hyper-MLP unit-sphere L2 + rank4 + 21-bin HL-Gauss)
 - BeliefHeads (B1_CD1 rank-128 + 20-iter log-Sinkhorn + exact 4x4 Schur VJP + B2a/b)
 
 Supports pluggable Pallas Mosaic TPU kernel backends (`xla`, `tier15`, `tier2`).
@@ -1324,21 +1324,28 @@ def _value_head_mlp_tail(
     cfg: V72ModelConfig,
     pooled: jax.Array,  # [B, 4*W] bf16
 ) -> tuple[jax.Array, jax.Array]:
-    """Shared ValueHead tail: input proj + SiLU + 2x SimBaV2 unit-sphere L2 + rank4 + HL-Gauss."""
+    """Shared ValueHead tail: input proj + SiLU + SimBaV2 Hyper-MLP + rank4 + HL-Gauss."""
     B = pooled.shape[0]
-    eps = cfg.rms_eps
+    eps = jnp.float32(cfg.rms_eps)
 
     # 2. Critic input projection + SiLU
     h0_mm = _gemm_bf16(pooled, params["critic.w_in"])
-    h = _bf16(jax.nn.silu(_f32(h0_mm) + _f32(_bf16(params["critic.b_in"]))[None, :]))
+    h0 = _bf16(jax.nn.silu(_f32(h0_mm) + _f32(_bf16(params["critic.b_in"]))[None, :]))
 
-    # 3. Two SimBaV2 hyperspherical L2 residual blocks (NO 1/W factor, raw FP32 alpha!)
-    for k in (1, 2):
-        r = _gemm_bf16(h, params[f"critic.w_sb{k}"])
-        a = _f32(params[f"critic.alpha_sb{k}"])[0]
-        y = (1.0 - a) * _f32(h) + a * _f32(r)
-        rstd = lax.rsqrt(jnp.sum(y * y, axis=-1, keepdims=True) + eps)
-        h = _bf16(y * rstd)
+    # 3. SimBaV2 Hyper-MLP block (arXiv:2502.15280), 1:1 with CUDA v72_model_fwd + v8_simbav2_block_fwd:
+    #    z1 = w_sb1 @ h0, a1 = ReLU(z1), r = w_sb2 @ a1,
+    #    h = L2Norm((1 - alpha_sb1) * L2Norm(h0) + alpha_sb1 * L2Norm(r))
+    z1 = _gemm_bf16(h0, params["critic.w_sb1"])
+    a1 = _bf16(jax.nn.relu(_f32(z1)))
+    r = _gemm_bf16(a1, params["critic.w_sb2"])
+    x_f = _f32(h0)
+    r_f = _f32(r)
+    x_hat = x_f * lax.rsqrt(jnp.sum(x_f * x_f, axis=-1, keepdims=True) + eps)
+    r_hat = r_f * lax.rsqrt(jnp.sum(r_f * r_f, axis=-1, keepdims=True) + eps)
+    a = _f32(params["critic.alpha_sb1"])[0]
+    y = (1.0 - a) * x_hat + a * r_hat
+    rstd = lax.rsqrt(jnp.sum(y * y, axis=-1, keepdims=True) + eps)
+    h = _bf16(y * rstd)
 
     # 4. Output heads (FP32 output + FP32 biases, native BF16 MXU VJP)
     rank4 = (
@@ -1355,7 +1362,7 @@ def value_head_forward(
     cfg: V72ModelConfig,
     encoded: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Exact Hydra3 v7.2 ValueHead: PMA-4 + 2x SimBaV2 unit-sphere L2 + rank4 + HL-Gauss."""
+    """Exact Hydra3 v7.2 ValueHead: PMA-4 + SimBaV2 Hyper-MLP unit-sphere L2 + rank4 + HL-Gauss."""
     B, _, W = encoded.shape
 
     # 1. PMA-4 pooling (NO Q/K/V projections; native BF16->FP32 MXU dot + pure BF16 MXU VJP!)
@@ -2282,7 +2289,7 @@ def forward_model(
                 params, cfg, enc_sb, orig_B, use_pallas=False
             )
 
-        # 6. Zero-copy enc_sb BeliefHeads (XLA batched proj + 1-concat VJP; beats Pallas on v6e!)
+        # 6. Zero-copy enc_sb BeliefHeads (single-HBM-read Pallas VMEM kernel; avoids +25.8 ms/gen XLA layout thrash!)
         b1_logits = None
         b1_probs = None
         b2_wait_logits = None
@@ -2296,7 +2303,7 @@ def forward_model(
                 cfg,
                 cd1_row_sums=cd1_row_sums,
                 cd1_col_sums=cd1_col_sums,
-                use_pallas=False,
+                use_pallas=True,
             )
 
         return ModelOutputs(

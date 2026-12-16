@@ -36,7 +36,7 @@ struct MuonV72Config {
     float grad_scale = 1.0F;
     float max_grad_norm = 1.0F;
     bool cautious_wd = true;
-    bool fair_cast_sr = true;
+    bool fair_cast_sr = false;
     bool allow_tf32 = true;
     bool bf16_ns = false;  // FP32 NS default (0.0005% vs 9.5%-12.6% BF16 spiked-RL error)
     bool col_slices = false;  // true for column-sliced per-head w_o [W, H * d_head]
@@ -58,6 +58,30 @@ struct MuonV72Views {
     const float* hyperball_radii_f32 = nullptr;  // optional [num_slices] initial Frobenius radii R
 };
 
+inline constexpr int kV72MuonMaxGroupSpecs = 16;
+
+struct MuonV72GroupItem {
+    std::size_t param_offset =
+        0U;  // element offset from weight_f32 / weight_bf16 / grad_f32 / mom_f32
+    std::size_t radius_offset = 0U;  // element offset from hyperball_radii_f32
+    std::uint64_t sr_seed = 0x517CC1B727220A95ULL;
+};
+
+struct MuonV72GroupViews {
+    float* weight_f32 = nullptr;  // base pointer (each item adds item.param_offset)
+    __nv_bfloat16* weight_bf16 = nullptr;  // optional BF16 mirror base pointer
+    const float* grad_f32 = nullptr;  // base pointer
+    float* mom_f32 = nullptr;  // base pointer
+    float* scratch_f32 =
+        nullptr;  // >= v72_muon_scratch_floats(rows, cols, num_items * slices_per_item)
+    const float* grad_norm_sq = nullptr;  // optional global squared grad norm on device
+    const std::uint32_t* nonfinite_flag = nullptr;  // optional nonfinite flag on device
+    const float* hyperball_radii_f32 =
+        nullptr;  // optional base pointer (each item adds item.radius_offset)
+    const MuonV72GroupItem* items = nullptr;  // host array [num_items], 1..kV72MuonMaxGroupSpecs
+    int num_items = 0;
+};
+
 inline std::size_t v72_muon_scratch_floats(int rows, int cols, int num_slices = 1) noexcept {
     const auto sl = static_cast<std::size_t>(num_slices > 0 ? num_slices : 1);
     const std::size_t mn = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
@@ -70,6 +94,13 @@ void launch_v72_muon_step(
     cublasHandle_t cublas,
     const MuonV72Config& cfg,
     const MuonV72Views& v,
+    cudaStream_t stream
+);
+
+void launch_v72_muon_group_step(
+    cublasHandle_t cublas,
+    const MuonV72Config& cfg,
+    const MuonV72GroupViews& v,
     cudaStream_t stream
 );
 

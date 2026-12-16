@@ -35,6 +35,62 @@ bool lt_autotune_disabled() noexcept {
     return disabled;
 }
 
+struct ScopedCudaEvent {
+    cudaEvent_t ev = nullptr;
+
+    ScopedCudaEvent() noexcept = default;
+
+    ~ScopedCudaEvent() {
+        if (ev != nullptr) {
+            (void)cudaEventDestroy(ev);
+        }
+    }
+
+    ScopedCudaEvent(const ScopedCudaEvent&) = delete;
+    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
+
+    [[nodiscard]] bool create() noexcept {
+        if (cudaEventCreate(&ev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ev = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+struct ScopedDeviceBuf {
+    void* ptr = nullptr;
+    cudaStream_t stream = nullptr;
+
+    explicit ScopedDeviceBuf(cudaStream_t s = nullptr) noexcept : stream(s) {}
+
+    ~ScopedDeviceBuf() {
+        reset();
+    }
+
+    ScopedDeviceBuf(const ScopedDeviceBuf&) = delete;
+    ScopedDeviceBuf& operator=(const ScopedDeviceBuf&) = delete;
+
+    void reset() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+
+    [[nodiscard]] bool alloc(std::size_t bytes) noexcept {
+        reset();
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+            (void)cudaGetLastError();
+            ptr = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
 struct Sm120DeviceSig {
     std::size_t cublas_ver = 0U;
     int cc_maj = 0;
@@ -99,6 +155,7 @@ struct Sm120LtPlan {
     cublasLtMatrixLayout_t b_desc = nullptr;
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    std::size_t algo_ws_bytes = 0U;
     bool has_algo = false;
     bool eligible = false;
     bool autotuned = false;
@@ -258,6 +315,7 @@ bool try_load_cached_algo(
     if (st == CUBLAS_STATUS_SUCCESS && chk.state == CUBLAS_STATUS_SUCCESS &&
         chk.workspaceSize <= ws.cublas_ws_bytes) {
         p.algo = cand;
+        p.algo_ws_bytes = chk.workspaceSize;
         p.has_algo = true;
         p.autotuned = true;
         return true;
@@ -332,8 +390,10 @@ Sm120LtPlan build_heuristic_plan(
         &returned
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && res.state == CUBLAS_STATUS_SUCCESS &&
+        res.workspaceSize <= ws.cublas_ws_bytes) {
         p.algo = res.algo;
+        p.algo_ws_bytes = res.workspaceSize;
         p.has_algo = true;
     }
 
@@ -427,31 +487,35 @@ void autotune_plan_algo(
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
     const std::size_t total_bytes = a_bytes + b_bytes + c_bytes;
 
-    void* d_buf = nullptr;
-    if (cudaMalloc(&d_buf, total_bytes) != cudaSuccess || d_buf == nullptr) {
-        (void)cudaGetLastError();
+    ScopedDeviceBuf d_buf{stream};
+    if (!d_buf.alloc(total_bytes)) {
         return;
     }
     // Non-zero BF16 pattern (0x3C3C -> ~0.0115) avoids zero-skipping / cold-clock bias in autotune.
-    (void)cudaMemsetAsync(d_buf, 0x3C, a_bytes + b_bytes, stream);
-    (void)
-        cudaMemsetAsync(static_cast<std::uint8_t*>(d_buf) + a_bytes + b_bytes, 0, c_bytes, stream);
-    auto* base = static_cast<std::uint8_t*>(d_buf);
+    (void)cudaMemsetAsync(d_buf.ptr, 0x3C, a_bytes + b_bytes, stream);
+    (void)cudaMemsetAsync(
+        static_cast<std::uint8_t*>(d_buf.ptr) + a_bytes + b_bytes,
+        0,
+        c_bytes,
+        stream
+    );
+    auto* base = static_cast<std::uint8_t*>(d_buf.ptr);
     const void* ta = base;
     const void* tb = base + a_bytes;
     void* tc = base + a_bytes + b_bytes;
 
-    cudaEvent_t e0 = nullptr;
-    cudaEvent_t e1 = nullptr;
-    (void)cudaEventCreate(&e0);
-    (void)cudaEventCreate(&e1);
+    ScopedCudaEvent e0{};
+    ScopedCudaEvent e1{};
+    if (!e0.create() || !e1.create()) {
+        return;
+    }
 
     const float alpha = 1.0F;
     float best_ms = 1.0e30F;
     bool found_winner = false;
     const int n_try = (returned < 16) ? returned : 16;
     for (int i = 0; i < n_try; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws.cublas_ws_bytes) {
             continue;
         }
         bool warm_ok = true;
@@ -488,7 +552,11 @@ void autotune_plan_algo(
         float samples[kIters]{};
         bool ok = true;
         for (int it = 0; it < kIters; ++it) {
-            (void)cudaEventRecord(e0, stream);
+            if (cudaEventRecord(e0.ev, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+                break;
+            }
             if (cublasLtMatmul(
                     ws.cublas_lt,
                     p.op_desc,
@@ -510,9 +578,10 @@ void autotune_plan_algo(
                 ok = false;
                 break;
             }
-            (void)cudaEventRecord(e1, stream);
-            if (cudaEventSynchronize(e1) != cudaSuccess ||
-                cudaEventElapsedTime(&samples[it], e0, e1) != cudaSuccess) {
+            if (cudaEventRecord(e1.ev, stream) != cudaSuccess ||
+                cudaEventSynchronize(e1.ev) != cudaSuccess ||
+                cudaEventElapsedTime(&samples[it], e0.ev, e1.ev) != cudaSuccess) {
+                (void)cudaGetLastError();
                 ok = false;
                 break;
             }
@@ -523,6 +592,7 @@ void autotune_plan_algo(
             if (score_ms < best_ms) {
                 best_ms = score_ms;
                 p.algo = res[i].algo;
+                p.algo_ws_bytes = res[i].workspaceSize;
                 p.has_algo = true;
                 found_winner = true;
             }
@@ -533,9 +603,6 @@ void autotune_plan_algo(
         std::lock_guard<std::mutex> lk(reg.mu);
         persist_disk_cache_algo_locked(reg, sig, key, p.algo);
     }
-    (void)cudaEventDestroy(e0);
-    (void)cudaEventDestroy(e1);
-    (void)cudaFree(d_buf);
 }
 
 }  // namespace
@@ -558,14 +625,32 @@ void lt_gemm_bf16_sm120(
     float beta,
     cudaStream_t stream
 ) {
-    thread_local int tl_dev = -1;
-    if (tl_dev < 0) {
-        int d = 0;
-        if (cudaGetDevice(&d) == cudaSuccess) {
-            tl_dev = d;
-        } else {
-            tl_dev = 0;
+    // ARCH-U2: keep fast thread-local device cache when dev_count == 1; query active device when
+    // dev_count > 1 so multi-GPU Blackwell never aliases device 0.
+    static const int dev_count = []() noexcept -> int {
+        int cnt = 0;
+        if (cudaGetDeviceCount(&cnt) != cudaSuccess || cnt <= 0) {
+            (void)cudaGetLastError();
+            return 1;
         }
+        return cnt;
+    }();
+    int dev = 0;
+    if (dev_count == 1) {
+        thread_local int tl_dev = -1;
+        if (tl_dev < 0) {
+            int d = 0;
+            if (cudaGetDevice(&d) == cudaSuccess) {
+                tl_dev = d;
+            } else {
+                (void)cudaGetLastError();
+                tl_dev = 0;
+            }
+        }
+        dev = tl_dev;
+    } else if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        dev = 0;
     }
     const Sm120LtKey key{
         m,
@@ -578,7 +663,7 @@ void lt_gemm_bf16_sm120(
         static_cast<int>(op_b),
         type_c == CUDA_R_32F ? 1 : 0,
         beta != 0.0F ? 1 : 0,
-        tl_dev
+        dev
     };
 
     // Fast lock-free thread-local descriptor & algo lookup (zero mutex, zero Create/Destroy!).
@@ -624,6 +709,7 @@ void lt_gemm_bf16_sm120(
                 const auto it = reg.plans.find(key);
                 if (it != reg.plans.end() && it->second.autotuned) {
                     plan.algo = it->second.algo;
+                    plan.algo_ws_bytes = it->second.algo_ws_bytes;
                     plan.has_algo = it->second.has_algo;
                     plan.autotuned = true;
                     already = true;
@@ -636,6 +722,7 @@ void lt_gemm_bf16_sm120(
                     auto it = reg.plans.find(key);
                     if (it != reg.plans.end()) {
                         it->second.algo = plan.algo;
+                        it->second.algo_ws_bytes = plan.algo_ws_bytes;
                         it->second.has_algo = plan.has_algo;
                         it->second.autotuned = true;
                     }
@@ -646,6 +733,9 @@ void lt_gemm_bf16_sm120(
 
     const float alpha = 1.0F;
     const void* c_ptr = (c_in != nullptr) ? c_in : d_out;
+    // ARCH-U1: validate cached algo workspace requirement against active workspace capacity.
+    const cublasLtMatmulAlgo_t* algo_ptr =
+        (plan.has_algo && plan.algo_ws_bytes <= ws.cublas_ws_bytes) ? &plan.algo : nullptr;
     const cublasStatus_t mst = cublasLtMatmul(
         ws.cublas_lt,
         plan.op_desc,
@@ -659,7 +749,7 @@ void lt_gemm_bf16_sm120(
         plan.c_desc,
         d_out,
         plan.c_desc,
-        plan.has_algo ? &plan.algo : nullptr,
+        algo_ptr,
         ws.cublas_ws,
         ws.cublas_ws_bytes,
         stream

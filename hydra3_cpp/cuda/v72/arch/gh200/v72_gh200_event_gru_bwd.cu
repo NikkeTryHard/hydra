@@ -19,42 +19,54 @@ namespace ptx = hydra3::v72::gh200::detail;
 using namespace hydra3::v72::detail;
 using namespace hydra3::v72::gh200::event_gru_detail;
 
-// Persistent single-launch 4-game/CTA (8 warps) BF16-MMA Event-GRU Backward + Prescan.
-// Keeps 100% of W_h[128, 384] resident (12 K-steps in regs + 12 K-steps in conflict-free uint4
-// dynamic SMEM), caches decoded events + seat mean grads in SMEM, keeps bias accumulators in
-// registers, and prefetches next-step cache_gates/cache_h/nh_bf16/dout_b across the 24-K-step MMA.
-// 2 CTAs/SM across 132 Hopper SMs (16 active warps/SM, 132 KiB SMEM / 124 KiB L1), STACK: 0!
-__global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_kernel(
+constexpr int kGamesPerCta = 8;  // 8 games/CTA -> 100% of m16n8k16 N=8 TensorCore columns active!
+constexpr int kBwdRegKs8 = 8;  // 32 weight regs + 16 SMEM K-steps (64 KiB) -> <=110 regs, STACK: 0
+constexpr int kBwdSmemKs8 = 24 - kBwdRegKs8;
+constexpr std::size_t kBwdDynSmemBytes8 =
+    static_cast<std::size_t>(kBwdSmemKs8 * kRecWarps * 32) * sizeof(uint4);  // 65,536 B
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+constexpr int kBwdRecMinBlocks = 2;  // 93.9 KiB SMEM/CTA -> 2 CTAs/SM at 100% Hopper carveout
+#else
+constexpr int kBwdRecMinBlocks = 1;  // 93.9 KiB <= 99 KiB on non-Hopper
+#endif
+
+// Persistent single-launch 8-game/CTA (8 warps = 1 warp/game, 4 channels/lane = float4/uint2)
+// BF16-MMA Event-GRU Backward + Prescan filling 100% of m16n8k16 N=8 TensorCore lanes.
+// Halves CTAs (512 -> 256 at B=2048 = exact 1 wave of 2 CTAs/SM on 132 Hopper SMs!), keeps 100%
+// of W_h[128, 384] resident (8 K-steps in regs + 16 K-steps in conflict-free uint4 dyn SMEM =
+// 93.9 KiB total SMEM -> 2 CTAs/SM on Hopper, <= 99 KiB on non-Hopper), stride-196 s_dph_bf2
+// (196%32==4 -> 0 bank conflicts!), and STACK: 0!
+__global__ void __launch_bounds__(kRecThreads, kBwdRecMinBlocks) v72_event_gru_rec_bwd_gh200_kernel(
     EventGruConfig cfg,
     EventGruWeights w,
     EventGruGradViews g,
     EventGruWorkspace ws,
     const Bf16* __restrict__ wh_bf16
 ) {
-    extern __shared__ uint4 dyn_wh_bwd[];  // [kRecBwdSmemKs][kRecWarps][32] = 48 KiB
-    alignas(16) __shared__ U32 s_dph_bf2[kRecGames][k3 / 2 + 2];
-    alignas(16) __shared__ float s_dh_add[kRecGames][kDim + 4];
-    alignas(16) __shared__ float s_dm_seat[kRecGames][4][kDim];
-    alignas(16) __shared__ float s_inv_cnt[kRecGames][40];
-    alignas(16) __shared__ std::uint16_t s_ev_dec[kRecGames][kMaxLen];
-    __shared__ std::int8_t s_cnt[kRecGames][40];
-    __shared__ std::int8_t s_last[kRecGames][40];
+    extern __shared__ uint4 dyn_wh_bwd[];  // [kBwdSmemKs8][kRecWarps][32] = 64 KiB
+    alignas(16) __shared__ U32 s_dph_bf2[kGamesPerCta][k3 / 2 + 4];  // stride 196%32==4 -> 0 conf!
+    alignas(16) __shared__ float s_dh_add[kGamesPerCta][kDim + 4];
+    alignas(16) __shared__ float s_dm_seat[kGamesPerCta][4][kDim];
+    alignas(16) __shared__ float s_inv_cnt[kGamesPerCta][40];
+    alignas(16) __shared__ std::uint16_t s_ev_dec[kGamesPerCta][kMaxLen];
+    __shared__ std::int8_t s_cnt[kGamesPerCta][40];
+    __shared__ std::int8_t s_last[kGamesPerCta][40];
     alignas(16) __shared__ float s_bhn[kDim];
-    __shared__ int s_len[kRecGames];
+    __shared__ int s_len[kGamesPerCta];
     __shared__ int s_max_t;
 
-    const int b0 = static_cast<int>(blockIdx.x) * kRecGames;
+    const int b0 = static_cast<int>(blockIdx.x) * kGamesPerCta;
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;  // 0..7
-    const int lane = tid & 31;  // 0..31
+    const int warp = tid >> 5;  // 0..7 (1 warp per game!)
+    const int lane = tid & 31;  // 0..31 (4 channels per lane!)
     const int gid = lane >> 2;  // 0..7
     const int tig = lane & 3;  // 0..3
-    const int g_idx = warp >> 1;  // 0..3 (2 warps per game)
-    const int w_half = warp & 1;  // 0..1
-    const int d2 = w_half * 64 + lane * 2;
+    const int g_idx = warp;  // 0..7
+    const int d4 = lane * 4;  // 0, 4, ..., 124
     const int b_me = b0 + g_idx;
     const bool valid_b = (b_me < cfg.batch);
-    const float2 z2 = make_float2(0.0F, 0.0F);
+    const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 
     if (tid < kDim) {
         s_bhn[tid] = w.gru_bh[2 * kDim + tid];
@@ -66,68 +78,67 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
     }
     const Sz ev_stride = static_cast<Sz>((cfg.event_stride > 0) ? cfg.event_stride : cfg.max_len);
     const Sz ev_base = static_cast<Sz>(b_me) * ev_stride;
-    if (w_half == 0) {
-        if (lane == 0) {
-            s_len[g_idx] = my_len;
+    if (lane == 0) {
+        s_len[g_idx] = my_len;
+    }
+    for (int tok = lane; tok < kToks; tok += 32) {
+        s_cnt[g_idx][tok] = 0;
+        s_last[g_idx][tok] = -1;
+    }
+    if (valid_b) {
+        for (int t = lane; t < my_len; t += 32) {
+            s_ev_dec[g_idx][t] =
+                encode_rec_ev_gh200(__ldg(g.events_u32 + ev_base + static_cast<Sz>(t)));
         }
-        for (int tok = lane; tok < kToks; tok += 32) {
-            s_cnt[g_idx][tok] = 0;
-            s_last[g_idx][tok] = -1;
-        }
-        if (valid_b) {
-            for (int t = lane; t < my_len; t += 32) {
-                s_ev_dec[g_idx][t] =
-                    encode_rec_ev_gh200(__ldg(g.events_u32 + ev_base + static_cast<Sz>(t)));
+    }
+    __syncwarp();
+    if (lane == 0 && valid_b) {
+        for (int t = 0; t < my_len; ++t) {
+            const std::uint16_t dec = s_ev_dec[g_idx][t];
+            if (dec == 0U) {
+                continue;
             }
-        }
-        __syncwarp();
-        if (lane == 0 && valid_b) {
-            for (int t = 0; t < my_len; ++t) {
-                const std::uint16_t dec = s_ev_dec[g_idx][t];
-                if (dec == 0U) {
-                    continue;
-                }
-                const int face = static_cast<int>(dec >> 4U);
-                if (face < 34) {
-                    s_cnt[g_idx][face] = static_cast<std::int8_t>(s_cnt[g_idx][face] + 1);
-                    s_last[g_idx][face] = static_cast<std::int8_t>(t);
-                }
-                if ((dec & 2U) != 0U) {
-                    const int rs = static_cast<int>((dec >> 2U) & 3U);
-                    s_cnt[g_idx][34 + rs] = static_cast<std::int8_t>(s_cnt[g_idx][34 + rs] + 1);
-                    s_last[g_idx][34 + rs] = static_cast<std::int8_t>(t);
-                }
-                s_cnt[g_idx][38] = static_cast<std::int8_t>(s_cnt[g_idx][38] + 1);
-                s_last[g_idx][38] = static_cast<std::int8_t>(t);
+            const int face = static_cast<int>(dec >> 4U);
+            if (face < 34) {
+                s_cnt[g_idx][face] = static_cast<std::int8_t>(s_cnt[g_idx][face] + 1);
+                s_last[g_idx][face] = static_cast<std::int8_t>(t);
             }
+            if ((dec & 2U) != 0U) {
+                const int rs = static_cast<int>((dec >> 2U) & 3U);
+                s_cnt[g_idx][34 + rs] = static_cast<std::int8_t>(s_cnt[g_idx][34 + rs] + 1);
+                s_last[g_idx][34 + rs] = static_cast<std::int8_t>(t);
+            }
+            s_cnt[g_idx][38] = static_cast<std::int8_t>(s_cnt[g_idx][38] + 1);
+            s_last[g_idx][38] = static_cast<std::int8_t>(t);
         }
-        __syncwarp();
-        for (int tok = lane; tok < kToks; tok += 32) {
-            const int c = static_cast<int>(s_cnt[g_idx][tok]);
-            s_inv_cnt[g_idx][tok] = (c > 0) ? (1.0F / static_cast<float>(c)) : 0.0F;
-        }
+    }
+    __syncwarp();
+    for (int tok = lane; tok < kToks; tok += 32) {
+        const int c = static_cast<int>(s_cnt[g_idx][tok]);
+        s_inv_cnt[g_idx][tok] = (c > 0) ? (1.0F / static_cast<float>(c)) : 0.0F;
     }
 
     const Sz b_sz = static_cast<Sz>(cfg.batch);
     Bf16* xg_bf16 = reinterpret_cast<Bf16*>(ws.x_gates);
     Bf16* dph_bf16 = reinterpret_cast<Bf16*>(ws.d_pre_h);
     const Bf16* nh_bf16 = reinterpret_cast<const Bf16*>(ws.nh_or_dc2);
+    const uint2 zu2 = make_uint2(0U, 0U);
     if (valid_b) {
         for (int t = my_len; t < cfg.max_len; ++t) {
             const Sz tb3 = (static_cast<Sz>(t) * b_sz + static_cast<Sz>(b_me)) * k3;
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + d2) = 0U;
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + kDim + d2) = 0U;
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + 2 * kDim + d2) = 0U;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + d2) = 0U;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + kDim + d2) = 0U;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + 2 * kDim + d2) = 0U;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + d4) = zu2;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + kDim + d4) = zu2;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + 2 * kDim + d4) = zu2;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + d4) = zu2;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + kDim + d4) = zu2;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + 2 * kDim + d4) = zu2;
         }
     }
     __syncthreads();
     if (tid == 0) {
         int mt = 0;
 #pragma unroll
-        for (int i = 0; i < kRecGames; ++i) {
+        for (int i = 0; i < kGamesPerCta; ++i) {
             if (s_len[i] > mt) {
                 mt = s_len[i];
             }
@@ -139,23 +150,23 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
     if (max_t <= 0) {
         if (valid_b) {
             float* ba = ws.bias_acc + static_cast<Sz>(b_me) * 4U * kDim;
-            *reinterpret_cast<float2*>(ba + d2) = z2;
-            *reinterpret_cast<float2*>(ba + kDim + d2) = z2;
-            *reinterpret_cast<float2*>(ba + 2 * kDim + d2) = z2;
-            *reinterpret_cast<float2*>(ba + 3 * kDim + d2) = z2;
+            *reinterpret_cast<float4*>(ba + d4) = z4;
+            *reinterpret_cast<float4*>(ba + kDim + d4) = z4;
+            *reinterpret_cast<float4*>(ba + 2 * kDim + d4) = z4;
+            *reinterpret_cast<float4*>(ba + 3 * kDim + d4) = z4;
         }
         return;
     }
 
-    // Load 100% of W_h[128, 384] BF16 -> 12 K-steps in regs (48 regs) + 12 K-steps in uint4 SMEM.
-    U32 wt_reg[kRecBwdRegKs][4];
+    // Load 100% of W_h[128, 384] BF16 -> 8 K-steps in regs (32 regs) + 16 K-steps in uint4 SMEM.
+    U32 wt_reg[kBwdRegKs8][4];
     const int n_base = warp * 16;
     const U32* wh_u32_r0 =
         reinterpret_cast<const U32*>(wh_bf16 + static_cast<Sz>(n_base + gid) * k3);
     const U32* wh_u32_r1 =
         reinterpret_cast<const U32*>(wh_bf16 + static_cast<Sz>(n_base + gid + 8) * k3);
 #pragma unroll
-    for (int ks = 0; ks < kRecBwdRegKs; ++ks) {
+    for (int ks = 0; ks < kBwdRegKs8; ++ks) {
         const int k2 = ks * 8 + tig;
         wt_reg[ks][0] = __ldg(wh_u32_r0 + k2);
         wt_reg[ks][1] = __ldg(wh_u32_r1 + k2);
@@ -163,8 +174,8 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
         wt_reg[ks][3] = __ldg(wh_u32_r1 + k2 + 4);
     }
 #pragma unroll 1
-    for (int ts = 0; ts < kRecBwdSmemKs; ++ts) {
-        const int k2 = (kRecBwdRegKs + ts) * 8 + tig;
+    for (int ts = 0; ts < kBwdSmemKs8; ++ts) {
+        const int k2 = (kBwdRegKs8 + ts) * 8 + tig;
         dyn_wh_bwd[(ts * kRecWarps + warp) * 32 + lane] = make_uint4(
             __ldg(wh_u32_r0 + k2),
             __ldg(wh_u32_r1 + k2),
@@ -174,56 +185,59 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
     }
 
     const float* dout_b =
-        valid_b ? (g.d_out_tokens_2d + static_cast<Sz>(b_me) * kToks * 2U * kDim + d2) : nullptr;
-    const float2 bhn2 = *reinterpret_cast<const float2*>(&s_bhn[d2]);
+        valid_b ? (g.d_out_tokens_2d + static_cast<Sz>(b_me) * kToks * 2U * kDim + d4) : nullptr;
     const int last38 = valid_b ? static_cast<int>(s_last[g_idx][38]) : -1;
-    float2 dm38_scaled = z2;
+    float4 dm38_scaled = z4;
     if (valid_b) {
 #pragma unroll
         for (int rs = 0; rs < 4; ++rs) {
             if (s_cnt[g_idx][34 + rs] > 0) {
                 const float inv_c = s_inv_cnt[g_idx][34 + rs];
-                const float2 dm =
-                    __ldg(reinterpret_cast<const float2*>(dout_b + (34 + rs) * 2 * kDim));
-                *reinterpret_cast<float2*>(&s_dm_seat[g_idx][rs][d2]) =
-                    make_float2(dm.x * inv_c, dm.y * inv_c);
+                const float4 dm =
+                    __ldg(reinterpret_cast<const float4*>(dout_b + (34 + rs) * 2 * kDim));
+                *reinterpret_cast<float4*>(&s_dm_seat[g_idx][rs][d4]) =
+                    make_float4(dm.x * inv_c, dm.y * inv_c, dm.z * inv_c, dm.w * inv_c);
             } else {
-                *reinterpret_cast<float2*>(&s_dm_seat[g_idx][rs][d2]) = z2;
+                *reinterpret_cast<float4*>(&s_dm_seat[g_idx][rs][d4]) = z4;
             }
         }
         if (s_cnt[g_idx][38] > 0) {
             const float inv_c38 = s_inv_cnt[g_idx][38];
-            const float2 dm38 = __ldg(reinterpret_cast<const float2*>(dout_b + 38 * 2 * kDim));
-            dm38_scaled = make_float2(dm38.x * inv_c38, dm38.y * inv_c38);
+            const float4 dm38 = __ldg(reinterpret_cast<const float4*>(dout_b + 38 * 2 * kDim));
+            dm38_scaled =
+                make_float4(dm38.x * inv_c38, dm38.y * inv_c38, dm38.z * inv_c38, dm38.w * inv_c38);
         }
     }
 
     float dh0 = 0.0F;
     float dh1 = 0.0F;
-    float2 ba0 = z2;
-    float2 ba1 = z2;
-    float2 ba2 = z2;
-    float2 ba3 = z2;
-    const int u_idx = w_half * 32 + lane;
+    float dh2 = 0.0F;
+    float dh3 = 0.0F;
+    float4 ba0 = z4;
+    float4 ba1 = z4;
+    float4 ba2 = z4;
+    float4 ba3 = z4;
+    const int u2_idx = lane * 2;
 
     for (int t = max_t - 1; t >= 0; --t) {
         const bool active = valid_b && (t < my_len);
         if (active) {
             const Sz tb = static_cast<Sz>(t) * b_sz + static_cast<Sz>(b_me);
             const Sz tb3 = tb * k3;
-            const float2 rv2 = __ldg(reinterpret_cast<const float2*>(g.cache_gates + tb3 + d2));
-            const float2 zv2 =
-                __ldg(reinterpret_cast<const float2*>(g.cache_gates + tb3 + kDim + d2));
-            const float2 nv2 =
-                __ldg(reinterpret_cast<const float2*>(g.cache_gates + tb3 + 2 * kDim + d2));
-            float2 hp2 = z2;
-            float2 nh2 = z2;
+            const float4 rv4 = __ldg(reinterpret_cast<const float4*>(g.cache_gates + tb3 + d4));
+            const float4 zv4 =
+                __ldg(reinterpret_cast<const float4*>(g.cache_gates + tb3 + kDim + d4));
+            const float4 nv4 =
+                __ldg(reinterpret_cast<const float4*>(g.cache_gates + tb3 + 2 * kDim + d4));
+            float4 hp4 = z4;
+            float2 nh_lo = make_float2(0.0F, 0.0F);
+            float2 nh_hi = make_float2(0.0F, 0.0F);
             if (t > 0) {
                 const Sz tb_prev = static_cast<Sz>(t - 1) * b_sz + static_cast<Sz>(b_me);
-                hp2 = __ldg(reinterpret_cast<const float2*>(g.cache_h + tb_prev * kDim + d2));
-                nh2 = unpack_bf16x2_gh200(
-                    __ldg(reinterpret_cast<const U32*>(nh_bf16 + tb * kDim + d2))
-                );
+                hp4 = __ldg(reinterpret_cast<const float4*>(g.cache_h + tb_prev * kDim + d4));
+                const uint2 nhu = __ldg(reinterpret_cast<const uint2*>(nh_bf16 + tb * kDim + d4));
+                nh_lo = unpack_bf16x2_gh200(nhu.x);
+                nh_hi = unpack_bf16x2_gh200(nhu.y);
             }
 
             const std::uint16_t ev_dec = s_ev_dec[g_idx][t];
@@ -231,96 +245,194 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
                 const int face = static_cast<int>(ev_dec >> 4U);
                 if (face < 34) {
                     const float inv_c = s_inv_cnt[g_idx][face];
-                    const float2 dm =
-                        __ldg(reinterpret_cast<const float2*>(dout_b + face * 2 * kDim));
+                    const float4 dm =
+                        __ldg(reinterpret_cast<const float4*>(dout_b + face * 2 * kDim));
                     dh0 = fmaf(dm.x, inv_c, dh0);
                     dh1 = fmaf(dm.y, inv_c, dh1);
+                    dh2 = fmaf(dm.z, inv_c, dh2);
+                    dh3 = fmaf(dm.w, inv_c, dh3);
                     if (static_cast<int>(s_last[g_idx][face]) == t) {
-                        const float2 dl =
-                            __ldg(reinterpret_cast<const float2*>(dout_b + face * 2 * kDim + kDim));
+                        const float4 dl =
+                            __ldg(reinterpret_cast<const float4*>(dout_b + face * 2 * kDim + kDim));
                         dh0 += dl.x;
                         dh1 += dl.y;
+                        dh2 += dl.z;
+                        dh3 += dl.w;
                     }
                 }
                 if ((ev_dec & 2U) != 0U) {
                     const int rs = static_cast<int>((ev_dec >> 2U) & 3U);
-                    const float2 dms = *reinterpret_cast<const float2*>(&s_dm_seat[g_idx][rs][d2]);
+                    const float4 dms = *reinterpret_cast<const float4*>(&s_dm_seat[g_idx][rs][d4]);
                     dh0 += dms.x;
                     dh1 += dms.y;
+                    dh2 += dms.z;
+                    dh3 += dms.w;
                     if (static_cast<int>(s_last[g_idx][34 + rs]) == t) {
-                        const float2 dl = __ldg(
-                            reinterpret_cast<const float2*>(dout_b + (34 + rs) * 2 * kDim + kDim)
+                        const float4 dl = __ldg(
+                            reinterpret_cast<const float4*>(dout_b + (34 + rs) * 2 * kDim + kDim)
                         );
                         dh0 += dl.x;
                         dh1 += dl.y;
+                        dh2 += dl.z;
+                        dh3 += dl.w;
                     }
                 }
                 dh0 += dm38_scaled.x;
                 dh1 += dm38_scaled.y;
+                dh2 += dm38_scaled.z;
+                dh3 += dm38_scaled.w;
                 if (last38 == t) {
-                    const float2 dl38 =
-                        __ldg(reinterpret_cast<const float2*>(dout_b + 38 * 2 * kDim + kDim));
+                    const float4 dl38 =
+                        __ldg(reinterpret_cast<const float4*>(dout_b + 38 * 2 * kDim + kDim));
                     dh0 += dl38.x;
                     dh1 += dl38.y;
+                    dh2 += dl38.z;
+                    dh3 += dl38.w;
                 }
             }
 
-            const float dn0 = dh0 * (1.0F - zv2.x);
-            const float dn1 = dh1 * (1.0F - zv2.y);
-            const float dz0 = dh0 * (hp2.x - nv2.x);
-            const float dz1 = dh1 * (hp2.y - nv2.y);
-            const float dpn0 = dn0 * (1.0F - nv2.x * nv2.x);
-            const float dpn1 = dn1 * (1.0F - nv2.y * nv2.y);
-            const float dpr0 = dpn0 * (bhn2.x + nh2.x) * rv2.x * (1.0F - rv2.x);
-            const float dpr1 = dpn1 * (bhn2.y + nh2.y) * rv2.y * (1.0F - rv2.y);
-            const float dpz0 = dz0 * zv2.x * (1.0F - zv2.x);
-            const float dpz1 = dz1 * zv2.y * (1.0F - zv2.y);
-            const float dpnh0 = dpn0 * rv2.x;
-            const float dpnh1 = dpn1 * rv2.y;
-            dh0 *= zv2.x;
-            dh1 *= zv2.y;
+            const float4 bhn4 = *reinterpret_cast<const float4*>(&s_bhn[d4]);
+            auto bwd_elem = [](float& dh,
+                               float rv,
+                               float zv,
+                               float nv,
+                               float hp,
+                               float nh,
+                               float bhn,
+                               float& b0_acc,
+                               float& b1_acc,
+                               float& b2_acc,
+                               float& b3_acc,
+                               float& dpr,
+                               float& dpz,
+                               float& dpn,
+                               float& dpnh) {
+                const float dn = dh * (1.0F - zv);
+                const float dz = dh * (hp - nv);
+                dpn = dn * (1.0F - nv * nv);
+                dpr = dpn * (bhn + nh) * rv * (1.0F - rv);
+                dpz = dz * zv * (1.0F - zv);
+                dpnh = dpn * rv;
+                dh *= zv;
+                b0_acc += dpr;
+                b1_acc += dpz;
+                b2_acc += dpn;
+                b3_acc += dpnh;
+            };
 
-            ba0.x += dpr0;
-            ba0.y += dpr1;
-            ba1.x += dpz0;
-            ba1.y += dpz1;
-            ba2.x += dpn0;
-            ba2.y += dpn1;
-            ba3.x += dpnh0;
-            ba3.y += dpnh1;
+            float dpr0 = 0.0F;
+            float dpz0 = 0.0F;
+            float dpn0 = 0.0F;
+            float dpnh0 = 0.0F;
+            float dpr1 = 0.0F;
+            float dpz1 = 0.0F;
+            float dpn1 = 0.0F;
+            float dpnh1 = 0.0F;
+            bwd_elem(
+                dh0,
+                rv4.x,
+                zv4.x,
+                nv4.x,
+                hp4.x,
+                nh_lo.x,
+                bhn4.x,
+                ba0.x,
+                ba1.x,
+                ba2.x,
+                ba3.x,
+                dpr0,
+                dpz0,
+                dpn0,
+                dpnh0
+            );
+            bwd_elem(
+                dh1,
+                rv4.y,
+                zv4.y,
+                nv4.y,
+                hp4.y,
+                nh_lo.y,
+                bhn4.y,
+                ba0.y,
+                ba1.y,
+                ba2.y,
+                ba3.y,
+                dpr1,
+                dpz1,
+                dpn1,
+                dpnh1
+            );
+            const U32 dpr_lo = pack_bf16x2_gh200(dpr0, dpr1);
+            const U32 dpz_lo = pack_bf16x2_gh200(dpz0, dpz1);
+            const U32 dpn_lo = pack_bf16x2_gh200(dpn0, dpn1);
+            const U32 dpnh_lo = pack_bf16x2_gh200(dpnh0, dpnh1);
 
-            const U32 dpr_u = pack_bf16x2_gh200(dpr0, dpr1);
-            const U32 dpz_u = pack_bf16x2_gh200(dpz0, dpz1);
-            const U32 dpn_u = pack_bf16x2_gh200(dpn0, dpn1);
-            const U32 dpnh_u = pack_bf16x2_gh200(dpnh0, dpnh1);
+            bwd_elem(
+                dh2,
+                rv4.z,
+                zv4.z,
+                nv4.z,
+                hp4.z,
+                nh_hi.x,
+                bhn4.z,
+                ba0.z,
+                ba1.z,
+                ba2.z,
+                ba3.z,
+                dpr0,
+                dpz0,
+                dpn0,
+                dpnh0
+            );
+            bwd_elem(
+                dh3,
+                rv4.w,
+                zv4.w,
+                nv4.w,
+                hp4.w,
+                nh_hi.y,
+                bhn4.w,
+                ba0.w,
+                ba1.w,
+                ba2.w,
+                ba3.w,
+                dpr1,
+                dpz1,
+                dpn1,
+                dpnh1
+            );
+            const uint2 dpr_u = make_uint2(dpr_lo, pack_bf16x2_gh200(dpr0, dpr1));
+            const uint2 dpz_u = make_uint2(dpz_lo, pack_bf16x2_gh200(dpz0, dpz1));
+            const uint2 dpn_u = make_uint2(dpn_lo, pack_bf16x2_gh200(dpn0, dpn1));
+            const uint2 dpnh_u = make_uint2(dpnh_lo, pack_bf16x2_gh200(dpnh0, dpnh1));
 
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + d2) = dpr_u;
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + kDim + d2) = dpz_u;
-            *reinterpret_cast<U32*>(xg_bf16 + tb3 + 2 * kDim + d2) = dpn_u;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + d2) = dpr_u;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + kDim + d2) = dpz_u;
-            *reinterpret_cast<U32*>(dph_bf16 + tb3 + 2 * kDim + d2) = dpnh_u;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + d4) = dpr_u;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + kDim + d4) = dpz_u;
+            *reinterpret_cast<uint2*>(xg_bf16 + tb3 + 2 * kDim + d4) = dpn_u;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + d4) = dpr_u;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + kDim + d4) = dpz_u;
+            *reinterpret_cast<uint2*>(dph_bf16 + tb3 + 2 * kDim + d4) = dpnh_u;
 
-            s_dph_bf2[g_idx][u_idx] = dpr_u;
-            s_dph_bf2[g_idx][64 + u_idx] = dpz_u;
-            s_dph_bf2[g_idx][128 + u_idx] = dpnh_u;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][u2_idx]) = dpr_u;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][64 + u2_idx]) = dpz_u;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][128 + u2_idx]) = dpnh_u;
         } else {
-            s_dph_bf2[g_idx][u_idx] = 0U;
-            s_dph_bf2[g_idx][64 + u_idx] = 0U;
-            s_dph_bf2[g_idx][128 + u_idx] = 0U;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][u2_idx]) = zu2;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][64 + u2_idx]) = zu2;
+            *reinterpret_cast<uint2*>(&s_dph_bf2[g_idx][128 + u2_idx]) = zu2;
         }
 
         if (t > 0) {
             if (valid_b && (t - 1) < my_len) {
                 const Sz tb_p = static_cast<Sz>(t - 1) * b_sz + static_cast<Sz>(b_me);
                 const Sz tb3_p = tb_p * k3;
-                ptx::prefetch_global_l1(g.cache_gates + tb3_p + d2);
-                ptx::prefetch_global_l1(g.cache_gates + tb3_p + kDim + d2);
-                ptx::prefetch_global_l1(g.cache_gates + tb3_p + 2 * kDim + d2);
+                ptx::prefetch_global_l1(g.cache_gates + tb3_p + d4);
+                ptx::prefetch_global_l1(g.cache_gates + tb3_p + kDim + d4);
+                ptx::prefetch_global_l1(g.cache_gates + tb3_p + 2 * kDim + d4);
                 if (t > 1) {
                     const Sz tb_p2 = static_cast<Sz>(t - 2) * b_sz + static_cast<Sz>(b_me);
-                    ptx::prefetch_global_l1(g.cache_h + tb_p2 * kDim + d2);
-                    ptx::prefetch_global_l1(nh_bf16 + tb_p * kDim + d2);
+                    ptx::prefetch_global_l1(g.cache_h + tb_p2 * kDim + d4);
+                    ptx::prefetch_global_l1(nh_bf16 + tb_p * kDim + d4);
                 }
                 const std::uint16_t ev_p = s_ev_dec[g_idx][t - 1];
                 if (ev_p != 0U) {
@@ -333,10 +445,10 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
             __syncthreads();
             float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
-            for (int ks = 0; ks < kRecBwdRegKs; ++ks) {
+            for (int ks = 0; ks < kBwdRegKs8; ++ks) {
                 const int k2 = ks * 8 + tig;
-                const U32 b_lo = (gid < kRecGames) ? s_dph_bf2[gid][k2] : 0U;
-                const U32 b_hi = (gid < kRecGames) ? s_dph_bf2[gid][k2 + 4] : 0U;
+                const U32 b_lo = s_dph_bf2[gid][k2];
+                const U32 b_hi = s_dph_bf2[gid][k2 + 4];
                 mma_m16n8k16_bf16_gh200(
                     c[0],
                     c[1],
@@ -351,36 +463,36 @@ __global__ void __launch_bounds__(kRecThreads, 2) v72_event_gru_rec_bwd_gh200_ke
                 );
             }
 #pragma unroll 1
-            for (int ts = 0; ts < kRecBwdSmemKs; ++ts) {
-                const int k2 = (kRecBwdRegKs + ts) * 8 + tig;
-                const U32 b_lo = (gid < kRecGames) ? s_dph_bf2[gid][k2] : 0U;
-                const U32 b_hi = (gid < kRecGames) ? s_dph_bf2[gid][k2 + 4] : 0U;
+            for (int ts = 0; ts < kBwdSmemKs8; ++ts) {
+                const int k2 = (kBwdRegKs8 + ts) * 8 + tig;
+                const U32 b_lo = s_dph_bf2[gid][k2];
+                const U32 b_hi = s_dph_bf2[gid][k2 + 4];
                 const uint4 wt = dyn_wh_bwd[(ts * kRecWarps + warp) * 32 + lane];
                 mma_m16n8k16_bf16_gh200(c[0], c[1], c[2], c[3], wt.x, wt.y, wt.z, wt.w, b_lo, b_hi);
             }
-            if (tig < 2) {
-                const int b_row = tig * 2;
-                const int n0 = n_base + gid;
-                s_dh_add[b_row][n0] = c[0];
-                s_dh_add[b_row + 1][n0] = c[1];
-                s_dh_add[b_row][n0 + 8] = c[2];
-                s_dh_add[b_row + 1][n0 + 8] = c[3];
-            }
+            const int b_row = tig * 2;  // 0, 2, 4, 6 -> all 8 games (0..7) active!
+            const int n0 = n_base + gid;
+            s_dh_add[b_row][n0] = c[0];
+            s_dh_add[b_row + 1][n0] = c[1];
+            s_dh_add[b_row][n0 + 8] = c[2];
+            s_dh_add[b_row + 1][n0 + 8] = c[3];
             __syncthreads();
             if (active) {
-                const float2 da = *reinterpret_cast<const float2*>(&s_dh_add[g_idx][d2]);
+                const float4 da = *reinterpret_cast<const float4*>(&s_dh_add[g_idx][d4]);
                 dh0 += da.x;
                 dh1 += da.y;
+                dh2 += da.z;
+                dh3 += da.w;
             }
         }
     }
 
     if (valid_b) {
         float* ba = ws.bias_acc + static_cast<Sz>(b_me) * 4U * kDim;
-        *reinterpret_cast<float2*>(ba + d2) = ba0;
-        *reinterpret_cast<float2*>(ba + kDim + d2) = ba1;
-        *reinterpret_cast<float2*>(ba + 2 * kDim + d2) = ba2;
-        *reinterpret_cast<float2*>(ba + 3 * kDim + d2) = ba3;
+        *reinterpret_cast<float4*>(ba + d4) = ba0;
+        *reinterpret_cast<float4*>(ba + kDim + d4) = ba1;
+        *reinterpret_cast<float4*>(ba + 2 * kDim + d4) = ba2;
+        *reinterpret_cast<float4*>(ba + 3 * kDim + d4) = ba3;
     }
 }
 
@@ -397,14 +509,14 @@ void ensure_event_gru_rec_bwd_smem_gh200() {
             cudaFuncSetAttribute(
                 v72_event_gru_rec_bwd_gh200_kernel,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(kRecBwdDynSmemBytes)
+                static_cast<int>(kBwdDynSmemBytes8)
             ),
             "v72_event_gru_rec_bwd_gh200_smem"
         );
         (void)cudaFuncSetAttribute(
             v72_event_gru_rec_bwd_gh200_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout,
-            60
+            100
         );
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
@@ -706,8 +818,8 @@ void launch_v72_event_gru_bwd_gh200(
 
     ensure_event_gru_rec_bwd_smem_gh200();
     const unsigned int rec_blocks =
-        static_cast<unsigned int>((cfg.batch + kRecGames - 1) / kRecGames);
-    v72_event_gru_rec_bwd_gh200_kernel<<<rec_blocks, kRecThreads, kRecBwdDynSmemBytes, stream>>>(
+        static_cast<unsigned int>((cfg.batch + kGamesPerCta - 1) / kGamesPerCta);
+    v72_event_gru_rec_bwd_gh200_kernel<<<rec_blocks, kRecThreads, kBwdDynSmemBytes8, stream>>>(
         cfg,
         w,
         v,

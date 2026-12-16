@@ -28,6 +28,7 @@ constexpr auto kD2H = cudaMemcpyDeviceToHost;
 struct CriticHookCtx {
     PpoDdpShared* sh = nullptr;
     sz rank_idx = 0U;
+    bool is_vrpo = false;
 };
 
 void critic_ddp_allreduce_cb(void* raw_ctx, float* /*grad_base*/, sz numel, cudaStream_t /*s*/) {
@@ -94,19 +95,84 @@ void critic_ddp_split_allreduce_cb(void* raw_ctx, bool detached_only) {
     sh.bar->arrive_and_wait();
 }
 
+void broadcast_critic_asym_heal_r0(PpoDdpShared& sh, int bcast_root, bool is_vrpo) {
+    const sz world = sh.ranks.size();
+    if (is_vrpo) {
+        if (sh.ranks[0]->vrpo == nullptr) {
+            return;
+        }
+        const sz vr_bytes = sh.ranks[0]->vrpo->total_numel() * sizeof(float);
+        std::vector<void*> vr_m(world);
+        std::vector<void*> vr_v(world);
+        for (sz r = 0U; r < world; ++r) {
+            vr_m[r] = sh.ranks[r]->vrpo->opt_m_base();
+            vr_v[r] = sh.ranks[r]->vrpo->opt_v_base();
+        }
+        sh.coll->broadcast_bytes(sh.vrpo_param_ptrs, vr_bytes, bcast_root, sh.train_streams);
+        sh.coll->broadcast_bytes(sh.vrpo_ema_ptrs, vr_bytes, bcast_root, sh.train_streams);
+        sh.coll->broadcast_bytes(vr_m, vr_bytes, bcast_root, sh.train_streams);
+        sh.coll->broadcast_bytes(vr_v, vr_bytes, bcast_root, sh.train_streams);
+        for (const auto& rp : sh.ranks) {
+            cuda_check(cudaSetDevice(rp->dev_id), "ppo ddp vrpo nf heal sync dev");
+            cuda_check(cudaStreamSynchronize(rp->train_s), "ppo ddp vrpo nf heal sync");
+        }
+        cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp vrpo nf heal restore r0");
+        return;
+    }
+    if (sh.ranks[0]->pr[0] == nullptr || sh.ranks[0]->po == nullptr) {
+        return;
+    }
+    const sz priv_bytes = sh.ranks[0]->pr[0]->total_numel() * sizeof(float);
+    std::vector<void*> po_m(world);
+    std::vector<void*> po_v(world);
+    for (sz r = 0U; r < world; ++r) {
+        po_m[r] = sh.ranks[r]->po->m_base();
+        po_v[r] = sh.ranks[r]->po->v_base();
+    }
+    sh.coll->broadcast_bytes(sh.priv_f32_ptrs, priv_bytes, bcast_root, sh.train_streams);
+    sh.coll->broadcast_bytes(po_m, priv_bytes, bcast_root, sh.train_streams);
+    sh.coll->broadcast_bytes(po_v, priv_bytes, bcast_root, sh.train_streams);
+    for (const auto& rp : sh.ranks) {
+        cuda_check(cudaSetDevice(rp->dev_id), "ppo ddp critic nf heal dev");
+        if (rp->pr[0]->precision() == PrecisionMode::Bf16Sr) {
+            rp->pr[0]->sync_bf16_from_f32(false, 0ULL, 0U, rp->train_s);
+        }
+        cuda_check(cudaStreamSynchronize(rp->train_s), "ppo ddp critic nf heal sync");
+    }
+    cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp critic nf heal restore r0");
+}
+
 bool critic_ddp_any_nf_cb(void* raw_ctx, bool local_nf) {
     auto* hc = static_cast<CriticHookCtx*>(raw_ctx);
     PpoDdpShared& sh = *hc->sh;
     sh.critic_nf_flags[hc->rank_idx] = local_nf;
     sh.bar->arrive_and_wait();
+    if (sh.has_failed()) {
+        return true;
+    }
     if (hc->rank_idx == 0U) {
-        sh.critic_step_any_nf = std::ranges::any_of(sh.critic_nf_flags, [](bool v) noexcept {
-            return v;
-        });
-        // Asymmetric critic or VRPO nonfinite skips leave finite ranks mutated relative to rank 0;
-        // flag the generation for an end-of-gen rank-0 broadcast of actor, priv, and VRPO weights.
-        if (sh.critic_step_any_nf) {
+        bool any_nf = false;
+        bool all_nf = true;
+        int skip_root = -1;
+        for (sz r = 0U; r < sh.critic_nf_flags.size(); ++r) {
+            if (sh.critic_nf_flags[r]) {
+                any_nf = true;
+                if (skip_root < 0) {
+                    skip_root = static_cast<int>(r);
+                }
+            } else {
+                all_nf = false;
+            }
+        }
+        sh.critic_step_any_nf = any_nf;
+        if (any_nf) {
             sh.gen_had_nf_skip = true;
+        }
+        // Only on a rare asymmetric step (any_nf && !all_nf) have finite ranks mutated weights
+        // and Adam moments m/v while skipping rank(s) preserved clean pre-step state. Immediately
+        // broadcast weights + moments from a skipping rank before step st + 1 so ranks stay locked.
+        if (any_nf && !all_nf && skip_root >= 0) {
+            broadcast_critic_asym_heal_r0(sh, skip_root, hc->is_vrpo);
         }
     }
     sh.bar->arrive_and_wait();
@@ -362,7 +428,7 @@ void rank_phase_critic_fifo(PpoDdpShared& sh, sz r_idx) {
         return;
     }
 
-    CriticHookCtx hctx{&sh, r_idx};
+    CriticHookCtx hctx{&sh, r_idx, false};
     const bool use_priv_split = sh.all_h100 && (sh.priv_stage_plan.num_stages > 1);
     const V71CriticDdpHook hook{
         static_cast<int>(sh.ranks.size()),
@@ -421,7 +487,7 @@ void rank_phase_vrpo_train(PpoDdpShared& sh, sz r_idx) {
     if (!o.enable_vrpo || me.vrpo == nullptr) {
         return;
     }
-    CriticHookCtx hctx{&sh, r_idx};
+    CriticHookCtx hctx{&sh, r_idx, true};
     const V71VrpoDdpHook hook{
         &hctx,
         &vrpo_ddp_allreduce_cb,

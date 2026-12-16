@@ -28,6 +28,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -1936,6 +1937,35 @@ __global__ void self_play_packet_kernel(
     deals[lane] = deal;
 }
 
+template <typename Fn>
+void configure_cuda_attr_once_per_device(
+    std::atomic<std::uint64_t>& dev_mask,
+    Fn&& configure
+) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return;
+    }
+    const bool trackable = (dev < 64);
+    const std::uint64_t bit =
+        trackable ? (std::uint64_t{1} << static_cast<unsigned int>(dev)) : 0ULL;
+    if (trackable && (dev_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    const cudaError_t err = configure();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    if (trackable) {
+        dev_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
 }  // namespace
 
 void launch_packet_state(
@@ -1945,15 +1975,14 @@ void launch_packet_state(
     int games,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::StateViewLoader, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(games) + static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
@@ -1976,15 +2005,14 @@ void launch_packet_state_v8(
     int games,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::StateViewLoader, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(games) + static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
@@ -2008,15 +2036,14 @@ void launch_packet_fast(
     std::int32_t* descriptors,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::FastViewLoader, false, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
                                  static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
@@ -2038,15 +2065,14 @@ void launch_packet_fast_v8(
     MahcuV8Sideband sideband,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::FastViewLoader, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
                                  static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
@@ -2069,15 +2095,14 @@ void launch_packet_compact_fast(
     CompactArchiveViews archive,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::FastViewLoader, true, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
                                  static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);
@@ -2101,15 +2126,14 @@ void launch_packet_compact_fast_v8(
     MahcuV8Sideband sideband,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             packet_warp_kernel<fast::FastViewLoader, true, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks = (static_cast<unsigned int>(batch.games) +
                                  static_cast<unsigned int>(kPacketWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kPacketWarpsPerBlock);

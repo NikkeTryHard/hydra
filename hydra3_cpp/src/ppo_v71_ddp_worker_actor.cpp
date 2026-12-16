@@ -44,16 +44,66 @@ struct ActorStepDesc {
     u64 step_salt = 0U;
 };
 
-void retire_actor_slot_r0(PpoDdpShared& sh, sz slot, int acc, int ep, bool bel, float lr) {
+struct ActorNfSummary {
+    bool any_nf = false;
+    bool all_nf = true;
+    int skip_root = -1;
+};
+
+void broadcast_actor_asym_heal_r0(PpoDdpShared& sh, int bcast_root) {
+    const sz world = sh.ranks.size();
+    const sz act_bytes = sh.ranks[0]->act->total_numel() * sizeof(float);
+    std::vector<void*> ao_m(world);
+    std::vector<void*> ao_v(world);
+    for (sz r = 0U; r < world; ++r) {
+        ao_m[r] = sh.ranks[r]->ao->m_base();
+        ao_v[r] = sh.ranks[r]->ao->v_base();
+    }
+    sh.coll->broadcast_bytes(sh.act_f32_ptrs, act_bytes, bcast_root, sh.train_streams);
+    sh.coll->broadcast_bytes(ao_m, act_bytes, bcast_root, sh.train_streams);
+    sh.coll->broadcast_bytes(ao_v, act_bytes, bcast_root, sh.train_streams);
+    for (const auto& rp : sh.ranks) {
+        cuda_check(cudaSetDevice(rp->dev_id), "ppo ddp actor nf heal dev");
+        if (rp->act->precision() == PrecisionMode::Bf16Sr) {
+            rp->act->sync_bf16_from_f32(false, 0ULL, 0U, rp->train_s);
+        }
+        cuda_check(cudaStreamSynchronize(rp->train_s), "ppo ddp actor nf heal sync");
+    }
+    cuda_check(cudaSetDevice(sh.devs[0]), "ppo ddp actor nf heal restore r0");
+}
+
+ActorNfSummary retire_actor_slot_r0(
+    PpoDdpShared& sh,
+    sz slot,
+    int acc,
+    int ep,
+    bool bel,
+    float lr,
+    std::vector<bool>* nf_flags_out = nullptr
+) {
     const V71PpoOptions& o = *sh.opt;
     const sz world = sh.ranks.size();
     V71PpoGenMetrics& out = *sh.cur_metrics;
     out.eff_lr = double{lr};
-    bool any_nf = false;
-    for (const auto& rp : sh.ranks) {
-        any_nf = any_nf || rp->step_local_nf;
+    ActorNfSummary nfs{};
+    if (nf_flags_out != nullptr) {
+        nf_flags_out->resize(world);
     }
-    sh.step_any_nf = any_nf;
+    for (sz r = 0U; r < world; ++r) {
+        const bool lnf = sh.ranks[r]->step_local_nf;
+        if (nf_flags_out != nullptr) {
+            (*nf_flags_out)[r] = lnf;
+        }
+        if (lnf) {
+            nfs.any_nf = true;
+            if (nfs.skip_root < 0) {
+                nfs.skip_root = static_cast<int>(r);
+            }
+        } else {
+            nfs.all_nf = false;
+        }
+    }
+    sh.step_any_nf = nfs.any_nf;
     if (!sh.ep0_recorded && out.updates == 0U && ep == 0 && acc > 0) {
         double kl_sum = 0.0;
         double row_sum = 0.0;
@@ -70,10 +120,10 @@ void retire_actor_slot_r0(PpoDdpShared& sh, sz slot, int acc, int ep, bool bel, 
         }
         sh.ep0_recorded = true;
     }
-    if (any_nf) {
+    if (nfs.any_nf) {
         ++out.nonfinite_skips;
         sh.gen_had_nf_skip = true;
-        return;
+        return nfs;
     }
     const double gn = std::sqrt(std::max(0.0, double{sh.ranks[0]->step_local_gnsq}));
     out.grad_norm_last = gn;
@@ -100,9 +150,10 @@ void retire_actor_slot_r0(PpoDdpShared& sh, sz slot, int acc, int ep, bool bel, 
             out.ratio_max = std::max(out.ratio_max, double{hm[kRlMetRatioMax]});
         }
     }
+    return nfs;
 }
 
-void sync_and_retire_actor_slot(
+ActorNfSummary sync_and_retire_actor_slot(
     PpoDdpShared& sh,
     PpoDdpRankState& me,
     sz r_idx,
@@ -110,7 +161,9 @@ void sync_and_retire_actor_slot(
     int acc,
     int ep,
     bool bel,
-    float lr
+    float lr,
+    bool heal_asym_now,
+    std::vector<bool>* nf_flags_out = nullptr
 ) {
     cuda_check(cudaEventSynchronize(me.ev_step_done[slot]), "ppo ddp opt sync");
     const sz met_n = static_cast<sz>(acc) * kPpoDdpMetStride;
@@ -119,12 +172,17 @@ void sync_and_retire_actor_slot(
     me.step_acc = acc;
     sh.bar->arrive_and_wait();
     if (sh.has_failed()) {
-        return;
+        return {};
     }
+    ActorNfSummary nfs{};
     if (r_idx == 0U) {
-        retire_actor_slot_r0(sh, slot, acc, ep, bel, lr);
+        nfs = retire_actor_slot_r0(sh, slot, acc, ep, bel, lr, nf_flags_out);
+        if (heal_asym_now && nfs.any_nf && !nfs.all_nf && nfs.skip_root >= 0) {
+            broadcast_actor_asym_heal_r0(sh, nfs.skip_root);
+        }
     }
     sh.bar->arrive_and_wait();
+    return nfs;
 }
 
 void rank_drain_pending_actor_step(
@@ -136,7 +194,7 @@ void rank_drain_pending_actor_step(
     if (!pipe.has_prev) {
         return;
     }
-    sync_and_retire_actor_slot(
+    static_cast<void>(sync_and_retire_actor_slot(
         sh,
         me,
         r_idx,
@@ -144,8 +202,9 @@ void rank_drain_pending_actor_step(
         pipe.prev_acc,
         pipe.prev_ep,
         pipe.prev_bel,
-        pipe.prev_lr
-    );
+        pipe.prev_lr,
+        /*heal_asym_now=*/true
+    ));
     if (sh.has_failed()) {
         return;
     }
@@ -155,6 +214,51 @@ void rank_drain_pending_actor_step(
     }
     pipe.has_prev = false;
 }
+
+namespace {
+
+[[nodiscard]] u32 resolve_pipelined_asym_heal_r0(
+    PpoDdpShared& sh,
+    const ActorNfSummary& prev_nfs,
+    const ActorNfSummary& cur_nfs,
+    const std::vector<bool>& prev_nf_flags,
+    const std::vector<bool>& cur_nf_flags,
+    u32 prev_step_before,
+    sz world
+) {
+    int bcast_root = 0;
+    u32 aligned_step = prev_step_before;
+    if (!cur_nfs.any_nf && prev_nfs.skip_root >= 0) {
+        bcast_root = prev_nfs.skip_root;
+        aligned_step = prev_step_before + 1U;
+    } else if (cur_nfs.all_nf && prev_nfs.skip_root >= 0) {
+        bcast_root = prev_nfs.skip_root;
+        aligned_step = prev_step_before;
+    } else if (prev_nfs.all_nf && cur_nfs.skip_root >= 0) {
+        bcast_root = cur_nfs.skip_root;
+        aligned_step = prev_step_before;
+    } else {
+        int both_skip = -1;
+        for (sz r = 0U; r < world; ++r) {
+            if (prev_nf_flags[r] && cur_nf_flags[r]) {
+                both_skip = static_cast<int>(r);
+                break;
+            }
+        }
+        if (both_skip >= 0) {
+            bcast_root = both_skip;
+            aligned_step = prev_step_before;
+        } else {
+            bcast_root = 0;
+            aligned_step =
+                prev_step_before + (prev_nf_flags[0] ? 0U : 1U) + (cur_nf_flags[0] ? 0U : 1U);
+        }
+    }
+    broadcast_actor_asym_heal_r0(sh, bcast_root);
+    return aligned_step;
+}
+
+}  // namespace
 
 void rank_finish_actor_step(
     PpoDdpShared& sh,
@@ -210,7 +314,8 @@ void rank_finish_actor_step(
 
     // 1-step host pipelining: retire `prev_slot` while `cur` executes on GPU.
     if (pipe.has_prev) {
-        sync_and_retire_actor_slot(
+        std::vector<bool> prev_nf_flags;
+        const ActorNfSummary prev_nfs = sync_and_retire_actor_slot(
             sh,
             me,
             r_idx,
@@ -218,22 +323,54 @@ void rank_finish_actor_step(
             pipe.prev_acc,
             pipe.prev_ep,
             pipe.prev_bel,
-            pipe.prev_lr
+            pipe.prev_lr,
+            /*heal_asym_now=*/false,
+            (r_idx == 0U) ? &prev_nf_flags : nullptr
         );
         if (sh.has_failed()) {
             return;
         }
         if (sh.step_any_nf) {
-            // Rare nonfinite on `prev`: drain already-enqueued `cur` before aligning step state.
-            sync_and_retire_actor_slot(sh, me, r_idx, cur, sd.acc, sd.ep, sd.bel, lr);
+            // Rare nonfinite on `prev`: drain already-enqueued `cur` before aligning step state
+            // and healing actor weights + Adam moments immediately on any asymmetric rank split.
+            cuda_check(cudaEventSynchronize(me.ev_step_done[cur]), "ppo ddp opt sync cur");
+            me.step_local_gnsq = me.h_met_pin[cur]->data()[met_n];
+            me.step_local_nf =
+                (me.h_u32_pin[cur]->data()[0] != 0U) || !std::isfinite(me.step_local_gnsq);
+            me.step_acc = sd.acc;
+            sh.bar->arrive_and_wait();
+            if (sh.has_failed()) {
+                return;
+            }
+            if (r_idx == 0U) {
+                std::vector<bool> cur_nf_flags;
+                const ActorNfSummary cur_nfs =
+                    retire_actor_slot_r0(sh, cur, sd.acc, sd.ep, sd.bel, lr, &cur_nf_flags);
+                const bool prev_asym = prev_nfs.any_nf && !prev_nfs.all_nf;
+                const bool cur_asym = cur_nfs.any_nf && !cur_nfs.all_nf;
+                u32 aligned_step =
+                    cur_nfs.any_nf ? pipe.prev_step_before : (pipe.prev_step_before + 1U);
+                if (prev_asym || cur_asym) {
+                    aligned_step = resolve_pipelined_asym_heal_r0(
+                        sh,
+                        prev_nfs,
+                        cur_nfs,
+                        prev_nf_flags,
+                        cur_nf_flags,
+                        pipe.prev_step_before,
+                        world
+                    );
+                }
+                for (const auto& rp : sh.ranks) {
+                    rp->ao->set_step(aligned_step);
+                }
+            }
+            sh.bar->arrive_and_wait();
             if (sh.has_failed()) {
                 return;
             }
             if (sh.step_any_nf) {
-                me.ao->set_step(pipe.prev_step_before);
                 me.ao->zero_grad(s);
-            } else {
-                me.ao->set_step(pipe.prev_step_before + 1U);
             }
             pipe.has_prev = false;
             return;

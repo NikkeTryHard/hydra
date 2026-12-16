@@ -238,12 +238,16 @@ set_tests_properties(mahcu_fork_copy_zero_spill PROPERTIES LABELS "cpu;spill;v72
 
 add_test(NAME hydra3_v72_eval_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_eval>
+        v72_eval_compact_active_lanes_kernel
+        v72_eval_count_desc_kernel
+        v72_eval_scan_offsets_kernel
         v72_eval_compact_desc_kernel
         v72_eval_gather_hydra_tok_kernel
         v72_eval_scatter_actions_kernel
         v72_eval_prepare_refill_kernel
         v72_eval_merge_actions_kernel
         v72_eval_latch_outcomes_kernel
+        v72_eval_record_combat_kernel
 )
 set_tests_properties(hydra3_v72_eval_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -271,17 +275,26 @@ add_test(NAME hydra3_ext_adapters_zero_spill
         mortal_stem_im2col_kernel
         mortal_stem_im2col_tiled_kernel
         mortal_bn_mish_im2col_kernel
+        mortal_bn_mish_im2col_hopper_kernel
         mortal_ca_resadd_kernel
+        mortal_ca_resadd_hopper_kernel
         mortal_bias_mish_kernel
         mortal_dueling_dqn_kernel
         mortal_cast_f32_bf16_kernel
+        mortal_cast_f32_bf16_padded_rows_kernel
         mortal_compact_active_kernel
         mortal_encode_base_kernel
         mortal_post_pass1_kernel
         mortal_prep_pass2_kernel
         mortal_finish_pass2_kernel
+        mortal_compact_pass2_kernel
         mortal_sp_prep_kernel
+        mortal_sp_build_wave_kernel
         mortal_sp_worker_kernel
+        mortal_sp_hi_reduce_kernel
+        mortal_sp_hopper_build_unified_kernel
+        mortal_sp_hopper_unified_worker_kernel
+        mortal_sp_hopper_hi_reduce_kernel
         mortal_sp_write_obs_kernel
         eps_compact_active_kernel
         eps_parse_state_tokens_kernel
@@ -353,10 +366,14 @@ add_test(NAME hydra3_v72_search_r34_zero_spill
         v72_r3_unpack_bnet_worlds_kernel
         v72_r3_apply_dealin_and_oorasu_kernel
         v72_r4_fill_root_actions_kernel
+        v72_r4_extract_roll_done_kernel
         v72_r4_compact_desc_kernel
         v72_r4_pick_actions_kernel
         v72_r4_latch_kyoku_end_kernel
         v72_r4_eval_leaf_utility_kernel
+        v72_r34_bayes_init_ll_kernel
+        v72_r34_bayes_accum_ll_kernel
+        v72_r34_bayes_temper_kernel
 )
 set_tests_properties(hydra3_v72_search_r34_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 

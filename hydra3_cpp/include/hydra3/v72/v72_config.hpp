@@ -100,6 +100,7 @@ struct V72ModelConfig {
     bool enable_smolgen = false;  // gated in Phase-0 Gate 0B (>= 0.002 val_ce)
     bool enable_attn_res = true;
     bool is_priv_qcritic = false;
+    bool privq_factorization_a = false;  // Fact-A PrivQ: conceal wall/ura cols in search & eval
     bool enable_dist_q_rank4 = false;  // Per-action 4-class hero rank dist P(rank | w, a)
     // Optional recurrent-depth shared core (e.g., 14m_rec: 2 opening + 3x2 shared + 1 exit = 9).
     int rec_core_start = 0;

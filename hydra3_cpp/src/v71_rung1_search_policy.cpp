@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +15,62 @@ namespace {
 
 using rung1_detail::kDescKindRiichi;
 using rung1_detail::RootEvalOut;
+
+void replicate_worlds_crn_inplace(V71BeliefSampleResult& worlds, int eff_k, int n_groups) {
+    const int g_n = std::clamp(n_groups, 1, std::max(1, eff_k));
+    const int base_k = std::max(1, eff_k / g_n);
+    if (g_n <= 1 || base_k >= eff_k || worlds.num_worlds < eff_k) {
+        return;
+    }
+    for (int k = base_k; k < eff_k; ++k) {
+        const auto ku = static_cast<std::size_t>(k);
+        const auto bu = static_cast<std::size_t>(k % base_k);
+        std::copy_n(
+            worlds.opp_hands_3x34.data() + bu * 3U * mahcu::kTileTypes,
+            3U * mahcu::kTileTypes,
+            worlds.opp_hands_3x34.data() + ku * 3U * mahcu::kTileTypes
+        );
+        std::copy_n(
+            worlds.opp_aka_3x3.data() + bu * 3U * 3U,
+            3U * 3U,
+            worlds.opp_aka_3x3.data() + ku * 3U * 3U
+        );
+        std::copy_n(
+            worlds.wall_bag_34.data() + bu * mahcu::kTileTypes,
+            mahcu::kTileTypes,
+            worlds.wall_bag_34.data() + ku * mahcu::kTileTypes
+        );
+        std::copy_n(worlds.wall_aka_3.data() + bu * 3U, 3U, worlds.wall_aka_3.data() + ku * 3U);
+        worlds.world_seeds[ku] = worlds.world_seeds[bu];
+    }
+}
+
+void copy_world_tail(
+    V71BeliefSampleResult& dst,
+    const V71BeliefSampleResult& src,
+    int dst_offset,
+    int count
+) {
+    if (count <= 0 || dst_offset < 0 || dst_offset + count > dst.num_worlds ||
+        count > src.num_worlds) {
+        return;
+    }
+    const auto off_u = static_cast<std::size_t>(dst_offset);
+    const auto cnt_u = static_cast<std::size_t>(count);
+    std::copy_n(
+        src.opp_hands_3x34.data(),
+        cnt_u * 3U * mahcu::kTileTypes,
+        dst.opp_hands_3x34.data() + off_u * 3U * mahcu::kTileTypes
+    );
+    std::copy_n(src.opp_aka_3x3.data(), cnt_u * 3U * 3U, dst.opp_aka_3x3.data() + off_u * 3U * 3U);
+    std::copy_n(
+        src.wall_bag_34.data(),
+        cnt_u * mahcu::kTileTypes,
+        dst.wall_bag_34.data() + off_u * mahcu::kTileTypes
+    );
+    std::copy_n(src.wall_aka_3.data(), cnt_u * 3U, dst.wall_aka_3.data() + off_u * 3U);
+    std::copy_n(src.world_seeds.data(), cnt_u, dst.world_seeds.data() + off_u);
+}
 
 int pool_and_select_stage2(
     const RootEvalOut& re,
@@ -494,25 +551,81 @@ int V71Rung1SearchRunner::Impl::run_stage2_anytime(
     std::vector<std::vector<float>> round_w;
     round_w.reserve(static_cast<std::size_t>(max_rounds));
 
+    const bool use_crn = cfg.crn_opp_groups && (n_opp_groups > 1);
     for (int r = 0; r < max_rounds; ++r) {
         const std::uint64_t r_seed =
             base_seed ^ (static_cast<std::uint64_t>(r) * std::uint64_t{0xBF58476D1CE4E5B9});
+        bool r0_worlds_mutated = false;
         if (r > 0) {
-            if (cfg.crn_opp_groups && n_opp_groups > 1) {
+            if (use_crn) {
                 sample_crn_grouped_worlds(root, hero, re, r_seed, max_k, n_opp_groups);
             } else {
                 static_cast<void>(sample_inject_and_dealin(root, hero, re, r_seed, max_k, stats));
             }
-        } else if (!r0_ponder_preloaded && cfg.crn_opp_groups && n_opp_groups > 1) {
+        } else if (!r0_ponder_preloaded && use_crn) {
             sample_crn_grouped_worlds(root, hero, re, r_seed, max_k, n_opp_groups);
+            r0_worlds_mutated = true;
         }
         std::vector<float> sw(k_sz, 1.0F / static_cast<float>(max_k));
         if (r == 0 && r0_ponder_preloaded) {
-            // Worlds already converged via deep opponent-turn MCMC pondering.
+            // Rejuvenate resampled particles (n_surv < max_k) so verbatim clones do not bias
+            // paired dq_se downward, then enforce CRN replication if multi-opponent CRN is active.
+            const int n_surv = sampled.adapted_survivors;
+            if (n_surv >= 0 && n_surv < max_k) {
+                V71Rung1SearchConfig rejuv_cfg = cfg;
+                rejuv_cfg.mcmc_steps = std::max(2, cfg.mcmc_steps / 2);
+                rejuv_cfg.mcmc_tedashi = true;
+                rejuv_cfg.mcmc_anchor_frac = 0.0F;
+                const std::uint64_t prev_turns = stats.mcmc_turns;
+                const std::uint64_t prev_accepts = stats.mcmc_accepts;
+                refine_worlds_mcmc(root, hero, re, r_seed, max_k, rejuv_cfg, stats);
+                if (stats.mcmc_turns == prev_turns) {
+                    // Zero observed Riichi/tedashi constraints => posterior equals B1/B2 prior;
+                    // replace resampled tail [n_surv .. max_k - 1] with fresh independent draws.
+                    V71BeliefSampleResult fresh{};
+                    sample_v71_belief_worlds_host(
+                        root,
+                        hero,
+                        re.has_beliefs ? re.b1.data() : nullptr,
+                        re.has_beliefs ? re.b2a.data() : nullptr,
+                        re.has_beliefs ? re.b2b.data() : nullptr,
+                        max_k - n_surv,
+                        r_seed ^ std::uint64_t{0x94D049BB133111EB},
+                        fresh
+                    );
+                    copy_world_tail(sampled, fresh, n_surv, max_k - n_surv);
+                    if (!use_crn) {
+                        upload_and_inject_sampled_worlds(root, hero, max_k);
+                    }
+                    r0_worlds_mutated = true;
+                } else if (stats.mcmc_accepts != prev_accepts) {
+                    r0_worlds_mutated = true;
+                }
+            }
+            if (use_crn) {
+                replicate_worlds_crn_inplace(sampled, max_k, n_opp_groups);
+                upload_and_inject_sampled_worlds(root, hero, max_k);
+                r0_worlds_mutated = true;
+            }
         } else if (cfg.mcmc_steps > 0) {
+            const std::uint64_t prev_accepts = stats.mcmc_accepts;
             refine_worlds_mcmc(root, hero, re, r_seed, max_k, cfg, stats);
+            if (use_crn && stats.mcmc_accepts != prev_accepts) {
+                replicate_worlds_crn_inplace(sampled, max_k, n_opp_groups);
+                upload_and_inject_sampled_worlds(root, hero, max_k);
+            }
+            if (r == 0 && stats.mcmc_accepts != prev_accepts) {
+                r0_worlds_mutated = true;
+            }
         } else {
             sw = compute_sir_riichi_weights(root, hero, max_k, cfg, stats);
+        }
+        if (r == 0 && want_vrpo && r0_worlds_mutated) {
+            const bool is_al = (root.round.round >= root.round.round_limit);
+            const std::array<float, 4> qk_start = (!cfg.grp_path.empty() || is_al)
+                ? oorasu.lookup_p4(rung1_detail::kyoku_start_state_from_mahcu(root), hero)
+                : std::array<float, 4>{0.25F, 0.25F, 0.25F, 0.25F};
+            eval_vrpo_q_all_worlds(re, qk_start, cfg.ppo_lambda);
         }
         for (int hp = 0; hp < n_hero_plans; ++hp) {
             std::vector<float> lu = run_1orbit_priv_rollout(

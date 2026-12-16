@@ -226,7 +226,8 @@ TEST(V72Phase0, WireV72LosslessExtendsV71AndRyuuiisouGuard) {
     mahcu::encode_priv_tokens_v72(tables, perm_st, rules, meta, priv72_perm.data());
     EXPECT_EQ(priv72, priv72_perm);
 
-    // Ryuuiisou guard: clear green tiles -> allowed; force 6 green tiles on seat 1 -> disallowed.
+    // Public Ryuuiisou guard (B-2c): hidden opponent hand must NOT leak into S3 permission,
+    // while 6 green tiles in the acting hero's own hand disables full S3 permutation.
     mahcu::State green_st = st;
     for (int p = 0; p < mahcu::kPlayers; ++p) {
         for (int gf : {19, 20, 21, 23, 25, 32}) {
@@ -234,8 +235,13 @@ TEST(V72Phase0, WireV72LosslessExtendsV71AndRyuuiisouGuard) {
         }
     }
     EXPECT_TRUE(mahcu::v72_s3_full_perm_allowed(green_st));
-    green_st.players.hand[1][19] = 3;
-    green_st.players.hand[1][20] = 3;
+    const int actor_p = static_cast<int>(green_st.current_player) & 3;
+    const int hidden_opp = (actor_p + 1) & 3;
+    green_st.players.hand[hidden_opp][19] = 3;
+    green_st.players.hand[hidden_opp][20] = 3;
+    EXPECT_TRUE(mahcu::v72_s3_full_perm_allowed(green_st));
+    green_st.players.hand[actor_p][19] = 3;
+    green_st.players.hand[actor_p][20] = 3;
     EXPECT_FALSE(mahcu::v72_s3_full_perm_allowed(green_st));
 }
 

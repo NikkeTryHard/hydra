@@ -1,9 +1,40 @@
-set(HYDRA3_BC_STATICLIB "${CMAKE_SOURCE_DIR}/native/bc/target/release/libhydra3_bc.a")
-if(HYDRA3_ENABLE_BC_RUST AND EXISTS "${HYDRA3_BC_STATICLIB}")
+set(HYDRA3_BC_DIR "${CMAKE_SOURCE_DIR}/native/bc")
+set(HYDRA3_BC_MANIFEST "${HYDRA3_BC_DIR}/Cargo.toml")
+set(HYDRA3_BC_STATICLIB "${HYDRA3_BC_DIR}/target/release/libhydra3_bc.a")
+find_program(HYDRA3_CARGO cargo)
+if(HYDRA3_ENABLE_BC_RUST AND (EXISTS "${HYDRA3_BC_STATICLIB}" OR (HYDRA3_CARGO AND EXISTS "${HYDRA3_BC_MANIFEST}")))
     add_library(hydra3_bc_rust STATIC IMPORTED GLOBAL)
     set_target_properties(hydra3_bc_rust PROPERTIES
         IMPORTED_LOCATION "${HYDRA3_BC_STATICLIB}"
     )
+    if(HYDRA3_CARGO AND EXISTS "${HYDRA3_BC_MANIFEST}")
+        file(GLOB_RECURSE HYDRA3_BC_RUST_SOURCES CONFIGURE_DEPENDS
+            "${HYDRA3_BC_DIR}/src/*.rs"
+        )
+        set(HYDRA3_BC_RUST_DEPS
+            "${HYDRA3_BC_MANIFEST}"
+            ${HYDRA3_BC_RUST_SOURCES}
+        )
+        if(EXISTS "${HYDRA3_BC_DIR}/Cargo.lock")
+            list(APPEND HYDRA3_BC_RUST_DEPS "${HYDRA3_BC_DIR}/Cargo.lock")
+        endif()
+        if(EXISTS "${CMAKE_SOURCE_DIR}/.cargo/config.toml")
+            list(APPEND HYDRA3_BC_RUST_DEPS "${CMAKE_SOURCE_DIR}/.cargo/config.toml")
+        endif()
+        add_custom_command(
+            OUTPUT "${HYDRA3_BC_STATICLIB}"
+            COMMAND ${HYDRA3_CARGO} build --release --manifest-path "${HYDRA3_BC_MANIFEST}"
+            COMMAND ${CMAKE_COMMAND} -E touch "${HYDRA3_BC_STATICLIB}"
+            DEPENDS ${HYDRA3_BC_RUST_DEPS}
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            COMMENT "Building Rust staticlib libhydra3_bc.a"
+            VERBATIM
+        )
+        add_custom_target(hydra3_bc_rust_build
+            DEPENDS "${HYDRA3_BC_STATICLIB}"
+        )
+        add_dependencies(hydra3_bc_rust hydra3_bc_rust_build)
+    endif()
     set(HYDRA3_HAS_BC_RUST_LIB TRUE)
 else()
     set(HYDRA3_HAS_BC_RUST_LIB FALSE)

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <print>
@@ -763,7 +764,20 @@ int cmd_ppo(const std::vector<std::string>& args) {
     opt_cfg.enc_lr_scale = opt.enc_lr_scale;
     opt_cfg.anchor_wd = opt.anchor_wd;
 
-    const std::uint32_t cap_dec = static_cast<std::uint32_t>(std::max(opt.games * 1450, 262144));
+    if (opt.games <= 0) {
+        throw std::invalid_argument("ppo --games must be positive");
+    }
+    const std::uint64_t cap_dec64 =
+        std::max<std::uint64_t>(static_cast<std::uint64_t>(opt.games) * 1450ULL, 262144ULL);
+    if (cap_dec64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) / 10ULL) {
+        throw std::invalid_argument(
+            std::format(
+                "ppo --games={} exceeds uint32 RolloutArchiveBuffers action capacity",
+                opt.games
+            )
+        );
+    }
+    const auto cap_dec = static_cast<std::uint32_t>(cap_dec64);
     const std::uint32_t cap_act = cap_dec * 10U;
     RolloutArchiveBuffers arch(opt.games, cap_dec, cap_act, opt.record_path.empty());
 

@@ -323,20 +323,34 @@ def get_git_sha() -> str:
     if _GIT_SHA_CACHE is not None:
         return _GIT_SHA_CACHE
     env_sha = os.environ.get("HYDRA3_GIT_SHA", "").strip()
-    if env_sha:
+    if env_sha and env_sha.lower() != "unknown":
         _GIT_SHA_CACHE = env_sha
         return _GIT_SHA_CACHE
+    pkg_dir = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     try:
-        repo_root = Path(__file__).resolve().parents[2]
         out = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "--short=12", "HEAD"],
             cwd=str(repo_root),
             stderr=subprocess.DEVNULL,
             timeout=3.0,
         )
-        _GIT_SHA_CACHE = out.decode("utf-8", errors="ignore").strip() or "unknown"
+        sha = out.decode("utf-8", errors="ignore").strip()
+        if sha:
+            _GIT_SHA_CACHE = sha
+            return _GIT_SHA_CACHE
     except (OSError, subprocess.SubprocessError):
-        _GIT_SHA_CACHE = "unknown"
+        pass
+    for marker in (pkg_dir / ".git_sha", repo_root / ".git_sha"):
+        try:
+            if marker.exists():
+                sha = marker.read_text(encoding="utf-8").strip()
+                if sha and sha.lower() != "unknown":
+                    _GIT_SHA_CACHE = sha
+                    return _GIT_SHA_CACHE
+        except OSError:
+            pass
+    _GIT_SHA_CACHE = "unknown"
     return _GIT_SHA_CACHE
 
 
@@ -358,9 +372,14 @@ def load_safetensors_params(
     specs = expected_param_specs(cfg)
     missing = [k for k in specs if k not in raw]
     extra = [k for k in raw if k not in specs]
-    # Allow loading CUDA --qboost-4seat PrivQ checkpoints seamlessly even when enable_qboost_4seat=False
-    if cfg.is_priv_qcritic and (not cfg.enable_qboost_4seat):
-        extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
+    # Symmetric CUDA parity (v72_model_params.cu:1368-1376):
+    # - Loading 4-seat qboost ckpt with enable_qboost_4seat=False drops optional opp keys.
+    # - Loading standard PrivQ ckpt with enable_qboost_4seat=True zero-inits optional opp keys.
+    if cfg.is_priv_qcritic:
+        if cfg.enable_qboost_4seat:
+            missing = [k for k in missing if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
+        else:
+            extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
     if strict and (missing or extra):
         raise KeyError(
             f"Safetensors key mismatch for {path}: missing={missing[:8]} ({len(missing)}), "
@@ -369,6 +388,12 @@ def load_safetensors_params(
     params: ParamsDict = {}
     for key, expected_shape in specs.items():
         if key not in raw:
+            if (
+                cfg.is_priv_qcritic
+                and cfg.enable_qboost_4seat
+                and key in _OPTIONAL_QBOOST_4SEAT_KEYS
+            ):
+                params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
         arr = raw[key]
         if arr.dtype != np.float32:
@@ -607,6 +632,13 @@ def load_opt_state_safetensors(
         for k, v_tmpl in tmpl.items():
             rk = f"{prefix}.{k}"
             if rk not in raw:
+                if (
+                    cfg.is_priv_qcritic
+                    and cfg.enable_qboost_4seat
+                    and k in _OPTIONAL_QBOOST_4SEAT_KEYS
+                ):
+                    res[k] = v_tmpl
+                    continue
                 if strict:
                     raise KeyError(f"Missing optimizer tensor {rk!r} in {path}")
                 res[k] = v_tmpl

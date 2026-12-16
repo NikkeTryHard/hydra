@@ -326,6 +326,19 @@ typedef struct H3BcV71ChunkDst {
 } H3BcV71ChunkDst;
 
 H3BcV71Stream* h3_bc_v71_stream_open(const H3BcManifest* manifest, const H3BcV71StreamOpts* opts);
+
+// Receive the next slice of v7.1 decisions into caller-owned destination buffers.
+// Returns 1 if a slice was filled, 0 on clean EOF, -1 on error (see h3_bc_last_error).
+//
+// Checkpoint cursor contract (`meta_out->next_game_cursor`, `meta_out->next_decision_offset`):
+//   - When `dst` capacities are smaller than an internally buffered chunk (`opts.chunk_decisions`),
+//     the chunk is split across carryover calls. Non-final carryover slices report
+//     `games_completed == 0` while `next_game_cursor` and `next_decision_offset` already reflect
+//     the end of the whole buffered chunk (and under reservoir shuffling, decisions inside one
+//     chunk interleave many games so no exact mid-chunk scalar cursor exists).
+//   - Callers saving resumable checkpoints MUST commit cursors only on full chunk boundaries
+//     (`games_completed > 0`, or when `dst` capacities satisfy `cap_dec >= opts.chunk_decisions`
+//     and `cap_act_rows >= opts.max_action_rows` so each chunk completes in a single call).
 int h3_bc_v71_stream_next(
     H3BcV71Stream* stream,
     const H3BcV71ChunkDst* dst,
@@ -345,4 +358,87 @@ int h3_bc_v71_augment_mp_swap_test(
 
 #ifdef __cplusplus
 }
+
+// Compile-time LP64 ABI layout parity guards paired with `abi_layout_tests` in
+// `native/bc/src/ffi/mod.rs`. Catches silent field reordering or alignment drift across the
+// C++ <-> Rust `#[repr(C)]` FFI boundary.
+#if defined(__LP64__) || defined(_LP64)
+static_assert(sizeof(H3BcManifestSummary) == 40U);
+static_assert(alignof(H3BcManifestSummary) == 8U);
+static_assert(offsetof(H3BcManifestSummary, train_count) == 0U);
+static_assert(offsetof(H3BcManifestSummary, dupes_dropped) == 32U);
+
+static_assert(sizeof(H3BcChunkDst) == 112U);
+static_assert(alignof(H3BcChunkDst) == 8U);
+static_assert(offsetof(H3BcChunkDst, tokens_bf16) == 0U);
+static_assert(offsetof(H3BcChunkDst, forced_cap) == 104U);
+
+static_assert(sizeof(H3BcChunkMeta) == 56U);
+static_assert(alignof(H3BcChunkMeta) == 8U);
+static_assert(offsetof(H3BcChunkMeta, decisions) == 0U);
+static_assert(offsetof(H3BcChunkMeta, next_decision_offset) == 40U);
+static_assert(offsetof(H3BcChunkMeta, max_readout_tokens) == 48U);
+
+static_assert(sizeof(H3BcReplayResult) == 112U);
+static_assert(alignof(H3BcReplayResult) == 8U);
+static_assert(offsetof(H3BcReplayResult, targets_f32) == 64U);
+static_assert(offsetof(H3BcReplayResult, scores) == 88U);
+static_assert(offsetof(H3BcReplayResult, ranks) == 104U);
+static_assert(offsetof(H3BcReplayResult, max_readout_tokens) == 108U);
+
+static_assert(sizeof(H3BcReplayV71Result) == 152U);
+static_assert(alignof(H3BcReplayV71Result) == 8U);
+static_assert(offsetof(H3BcReplayV71Result, b1_owner_u8) == 72U);
+static_assert(offsetof(H3BcReplayV71Result, b2b_waits_u64) == 88U);
+static_assert(offsetof(H3BcReplayV71Result, decisions) == 112U);
+static_assert(offsetof(H3BcReplayV71Result, scores) == 128U);
+static_assert(offsetof(H3BcReplayV71Result, ranks) == 144U);
+
+static_assert(sizeof(H3MjaiOorasuMeta) == 52U);
+static_assert(alignof(H3MjaiOorasuMeta) == 4U);
+static_assert(offsetof(H3MjaiOorasuMeta, valid) == 0U);
+static_assert(offsetof(H3MjaiOorasuMeta, init_wind4) == 12U);
+static_assert(offsetof(H3MjaiOorasuMeta, scores4) == 16U);
+static_assert(offsetof(H3MjaiOorasuMeta, ron_pts) == 32U);
+static_assert(offsetof(H3MjaiOorasuMeta, win_han) == 48U);
+static_assert(offsetof(H3MjaiOorasuMeta, pad0) == 51U);
+
+static_assert(sizeof(H3MjaiPublicState) == 940U);
+static_assert(alignof(H3MjaiPublicState) == 4U);
+static_assert(offsetof(H3MjaiPublicState, scores) == 0U);
+static_assert(offsetof(H3MjaiPublicState, river_pos) == 16U);
+static_assert(offsetof(H3MjaiPublicState, riichi_pos) == 208U);
+static_assert(offsetof(H3MjaiPublicState, meld_call_pos) == 216U);
+static_assert(offsetof(H3MjaiPublicState, valid) == 248U);
+static_assert(offsetof(H3MjaiPublicState, dora) == 256U);
+static_assert(offsetof(H3MjaiPublicState, hero_hand_with_red) == 303U);
+static_assert(offsetof(H3MjaiPublicState, river_tile37) == 344U);
+static_assert(offsetof(H3MjaiPublicState, river_flags) == 440U);
+static_assert(offsetof(H3MjaiPublicState, meld_len) == 536U);
+static_assert(offsetof(H3MjaiPublicState, meld_faces) == 556U);
+static_assert(offsetof(H3MjaiPublicState, meld_red) == 620U);
+static_assert(offsetof(H3MjaiPublicState, meld_called_slot) == 684U);
+static_assert(offsetof(H3MjaiPublicState, pon_count) == 716U);
+static_assert(offsetof(H3MjaiPublicState, legal_mask) == 852U);
+
+static_assert(sizeof(H3BcV71StreamOpts) == 120U);
+static_assert(alignof(H3BcV71StreamOpts) == 8U);
+static_assert(offsetof(H3BcV71StreamOpts, use_val) == 0U);
+static_assert(offsetof(H3BcV71StreamOpts, chunk_decisions) == 8U);
+static_assert(offsetof(H3BcV71StreamOpts, has_shuffle_seed) == 48U);
+static_assert(offsetof(H3BcV71StreamOpts, shuffle_seed) == 56U);
+static_assert(offsetof(H3BcV71StreamOpts, augment_mode) == 72U);
+static_assert(offsetof(H3BcV71StreamOpts, grp_lambda_mc) == 76U);
+static_assert(offsetof(H3BcV71StreamOpts, assets_dir_or_null) == 80U);
+static_assert(offsetof(H3BcV71StreamOpts, actor_weight_min) == 104U);
+static_assert(offsetof(H3BcV71StreamOpts, critic_subsample_kyoku) == 112U);
+
+static_assert(sizeof(H3BcV71ChunkDst) == 224U);
+static_assert(alignof(H3BcV71ChunkDst) == 8U);
+static_assert(offsetof(H3BcV71ChunkDst, tokens_bf16) == 0U);
+static_assert(offsetof(H3BcV71ChunkDst, soft_target4_f32) == 80U);
+static_assert(offsetof(H3BcV71ChunkDst, b1_owner_u8) == 144U);
+static_assert(offsetof(H3BcV71ChunkDst, b2b_waits_u64) == 176U);
+static_assert(offsetof(H3BcV71ChunkDst, b3_outcome_cap) == 216U);
+#endif
 #endif

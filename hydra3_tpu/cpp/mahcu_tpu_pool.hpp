@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "mahcu/aivat.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu_tpu_wire.hpp"
 
@@ -47,6 +50,1366 @@ inline u64 derive_game_seed(
         (static_cast<u64>(game_idx) << 16U) ^ gen_idx;
     return splitmix64(base_seed ^ splitmix64(k));
 }
+
+// Verified TPU-1 contract (fixed in 12047994): ds4_pts emits raw 100-pt MahCu score deltas
+// matching scores4 (Python multiplies by SCORE_UNIT_PTS = 100.0 for 1-pt units).
+inline constexpr bool kDs4PtsRawPoints = false;
+inline constexpr float kDs4PtsUnitPts = 100.0F;
+
+namespace vr2_detail {
+
+inline int compute_live_wall(const State& s) noexcept {
+    return clamp_int(
+        static_cast<int>(s.round.next_deck_ix) - static_cast<int>(s.round.last_deck_ix) + 1,
+        0,
+        70
+    );
+}
+
+// Exact parity with CUDA v72_rl_trainer.cu:417 / v72_ddp.cu:436 (TPU-DEF-1):
+// post_live_wall > pre_live_wall catches rare kyoku boundaries even if (round, honba) repeat.
+inline bool detect_kyoku_boundary(
+    bool term_done,
+    int pre_round,
+    int pre_honba,
+    int pre_live_wall,
+    int post_round,
+    int post_honba,
+    int post_live_wall
+) noexcept {
+    return term_done || (post_round != pre_round) || (post_honba != pre_honba) ||
+        (post_live_wall > pre_live_wall);
+}
+
+// Convert a live linear-wall State (per_seat_queues == 0) into call-resilient per-seat draw queues
+// when cloning into a counterfactual fork cohort (exact parity with mahcu/cuda/search_primitives.cu).
+inline void enable_per_seat_queues_on_state(
+    const Tables& tables,
+    const RuleConfig& rules,
+    State& s
+) noexcept {
+    if (s.terminated || s.round.per_seat_queues != 0U) {
+        return;
+    }
+    const int next_ix = static_cast<int>(s.round.next_deck_ix);
+    if (next_ix < kDeadWallTiles - 1 || next_ix > kFirstDrawIndex) {
+        return;
+    }
+    for (int ix = next_ix + 1; ix <= kFirstDrawIndex; ++ix) {
+        s.round.deck[ix] = static_cast<i8>(kDrawnDeckSentinel);
+    }
+    const int d = kFirstDrawIndex - next_ix;
+    const int dealer = static_cast<int>(s.round.dealer) & 3;
+    for (int p = 0; p < kPlayers; ++p) {
+        const int rel = (p - dealer) & 3;
+        s.round.seat_draw_cnt[p] = static_cast<u8>((d - rel + 3) >> 2);
+    }
+    s.round.per_seat_queues = 1U;
+
+    // If claims are pending after a discard, refresh next_drawer's kWinNextDraw yaku lookahead
+    // whenever an earlier call shifted phase so peek_seat_draw_ix != linear next_ix.
+    if (s.round.target >= 0 && !s.round.kan_declared && s.round.last_player >= 0) {
+        const int next_drawer = next_seat(static_cast<int>(s.round.last_player));
+        const int new_next_ix =
+            peek_seat_draw_ix(s.round.deck, s.round.seat_draw_cnt, dealer, next_drawer);
+        if (new_next_ix != next_ix) {
+            const int new_next_tile = static_cast<int>(s.round.deck[new_next_ix]);
+            const int new_next_type = (new_next_tile >= 0 && new_next_tile < kTileTypesWithRed)
+                ? to_tile_type(new_next_tile)
+                : -1;
+            if (new_next_type >= 0 && s.players.can_win[next_drawer][new_next_type] != 0) {
+                i8 state_indicators[kMaxDoraIndicators];
+                i8 state_ura[kMaxDoraIndicators];
+                dora_indicators_for_state(s, state_indicators, state_ura);
+                i8 tsumo_rows[2][kTileTypes] = {};
+                dora_rows(rules, state_indicators, state_ura, tsumo_rows);
+                i8 tsumo_dora[kTileTypes];
+                select_dora(tsumo_rows, s.players.riichi[next_drawer] != 0, tsumo_dora);
+                const YakuValue tsumo =
+                    judge_hand(tables, s, rules, next_drawer, false, new_next_tile, tsumo_dora);
+                s.players.has_yaku[next_drawer][kWinNextDraw] = tsumo.has_yaku ? 1 : 0;
+                s.players.fan[next_drawer][kWinNextDraw] = tsumo.fan;
+                s.players.fu[next_drawer][kWinNextDraw] = tsumo.fu;
+            } else {
+                s.players.has_yaku[next_drawer][kWinNextDraw] = 0;
+                s.players.fan[next_drawer][kWinNextDraw] = 0;
+                s.players.fu[next_drawer][kWinNextDraw] = 0;
+            }
+        }
+    }
+}
+
+inline int dora_next_face(int f34) noexcept {
+    if (f34 < 27) {
+        const int s = f34 / 9;
+        const int r = f34 - s * 9;
+        return s * 9 + ((r == 8) ? 0 : (r + 1));
+    }
+    if (f34 < 31) {
+        return 27 + ((f34 == 30) ? 0 : (f34 - 26));
+    }
+    return 31 + ((f34 == 33) ? 0 : (f34 - 30));
+}
+
+struct Util3 {
+    float u7d;
+    float umr;
+    float upl;
+};
+
+inline int rem_dealer_turns(int next_r, int iw_p) noexcept {
+    if (next_r >= 8) {
+        return 0;
+    }
+    const int rem_r = 8 - next_r;
+    const int offset = (iw_p - (next_r & 3)) & 3;
+    return (rem_r >> 2) + ((offset < (rem_r & 3)) ? 1 : 0);
+}
+
+inline Util3 eval_score_util_cpu(
+    const i32 sc[4],
+    const i8 iw[4],
+    int round_idx,
+    int oya,
+    bool dealer_cont,
+    int hero
+) noexcept {
+    const bool tobi = (sc[0] < 0) || (sc[1] < 0) || (sc[2] < 0) || (sc[3] < 0);
+    int best_sc = sc[0];
+    for (int p = 1; p < 4; ++p) {
+        if (sc[p] > best_sc) {
+            best_sc = sc[p];
+        }
+    }
+    const int sh = sc[hero];
+    const int ih = static_cast<int>(iw[hero]);
+    const int so = sc[oya];
+    const int io = static_cast<int>(iw[oya]);
+    int hero_rk = 0;
+    int oya_rk = 0;
+    for (int p = 0; p < 4; ++p) {
+        const int sp = sc[p];
+        const int ip = static_cast<int>(iw[p]);
+        if (sp > sh || (sp == sh && ip < ih)) {
+            ++hero_rk;
+        }
+        if (sp > so || (sp == so && ip < io)) {
+            ++oya_rk;
+        }
+    }
+
+    const bool final_r = (round_idx >= 7);
+    const bool deal_pass = (!dealer_cont) || (oya_rk == 0);
+    const bool ended =
+        tobi || (round_idx >= 11 && !dealer_cont) || (final_r && deal_pass && best_sc >= 300);
+
+    if (ended) {
+        const float u7 =
+            (hero_rk == 0) ? 90.0F : ((hero_rk == 1) ? 45.0F : ((hero_rk == 2) ? 0.0F : -135.0F));
+        const float um = static_cast<float>(hero_rk + 1);
+        const float up = (hero_rk == 0)
+            ? 0.75F
+            : ((hero_rk == 1) ? (5.0F / 12.0F)
+                              : ((hero_rk == 2) ? (-1.0F / 12.0F) : (-13.0F / 12.0F)));
+        return {u7, um, up};
+    }
+
+    const int next_r = dealer_cont ? round_idx : (round_idx + 1);
+    const float rem = std::fmax(1.0F, static_cast<float>(8 - next_r));
+    const float inv_sig = 1.0F / (44.0F * std::sqrt(rem));
+    const float eff_h = static_cast<float>(sh + 14 * rem_dealer_turns(next_r, ih));
+    float p0 = 1.0F;
+    float p1 = 0.0F;
+    float p2 = 0.0F;
+    float p3 = 0.0F;
+    for (int q = 0; q < 4; ++q) {
+        if (q == hero) {
+            continue;
+        }
+        const int iq = static_cast<int>(iw[q]);
+        const float eff_q = static_cast<float>(sc[q] + 14 * rem_dealer_turns(next_r, iq));
+        const float z = (eff_q - eff_h) * inv_sig + ((iq < ih) ? 0.015F : -0.015F);
+        const float p_behind = 1.0F / (1.0F + std::exp(-z));
+        const float p_ahead = 1.0F - p_behind;
+        p3 = p3 * p_ahead + p2 * p_behind;
+        p2 = p2 * p_ahead + p1 * p_behind;
+        p1 = p1 * p_ahead + p0 * p_behind;
+        p0 = p0 * p_ahead;
+    }
+    return {
+        p0 * 90.0F + p1 * 45.0F - p3 * 135.0F,
+        p0 * 1.0F + p1 * 2.0F + p2 * 3.0F + p3 * 4.0F,
+        p0 * 0.75F + p1 * (5.0F / 12.0F) - p2 * (1.0F / 12.0F) - p3 * (13.0F / 12.0F),
+    };
+}
+
+inline int ceil100_cpu(int x) noexcept {
+    return ((x + 99) / 100) * 100;
+}
+
+inline void apply_win_sc100_cpu(
+    const i32 base[4],
+    int winner,
+    int target,
+    int oya,
+    int honba,
+    int kyotaku,
+    int bp,
+    i32 out[4]
+) noexcept {
+    for (int p = 0; p < 4; ++p) {
+        out[p] = base[p];
+    }
+    if (winner == target) {
+        int tot = 0;
+        if (winner == oya) {
+            const int each = (ceil100_cpu(bp * 2) / 100) + honba;
+            for (int p = 0; p < 4; ++p) {
+                if (p == winner) {
+                    continue;
+                }
+                out[p] -= each;
+                tot += each;
+            }
+        } else {
+            const int dpay = (ceil100_cpu(bp * 2) / 100) + honba;
+            const int npay = (ceil100_cpu(bp) / 100) + honba;
+            for (int p = 0; p < 4; ++p) {
+                if (p == winner) {
+                    continue;
+                }
+                const int pay = (p == oya) ? dpay : npay;
+                out[p] -= pay;
+                tot += pay;
+            }
+        }
+        out[winner] += tot + 10 * kyotaku;
+    } else {
+        const int mult = (winner == oya) ? 6 : 4;
+        const int pay = (ceil100_cpu(bp * mult) / 100) + 3 * honba;
+        out[target] -= pay;
+        out[winner] += pay + 10 * kyotaku;
+    }
+}
+
+inline float binom_f32(int n, int r) noexcept {
+    if (r < 0 || r > n) {
+        return 0.0F;
+    }
+    float v = 1.0F;
+    for (int i = 1; i <= r; ++i) {
+        v = v * static_cast<float>(n - r + i) / static_cast<float>(i);
+    }
+    return v;
+}
+
+// Fast exact shanten matching mahcu/cuda/aivat_kernels.cu::shanten_swar_fast.
+inline int shanten_counts34_fast(const Tables& tables, const i8* cnt34, int mc) noexcept {
+    const int tsets = (mc <= 4) ? (4 - mc) : 0;
+    int c0 = 0;
+    int c1 = 0;
+    int c2 = 0;
+    for (int r = 0; r < 9; ++r) {
+        const int p5 = pow5(r);
+        c0 += static_cast<int>(cnt34[r]) * p5;
+        c1 += static_cast<int>(cnt34[9 + r]) * p5;
+        c2 += static_cast<int>(cnt34[18 + r]) * p5;
+    }
+    int c3 = static_cast<int>(kSuitCodeCount);
+    for (int h = 0; h < 7; ++h) {
+        c3 += static_cast<int>(cnt34[27 + h]) * pow5(h + 2);
+    }
+    const ShDp32 d0 = unpack_dp32_cpu(shanten_word(tables, c0));
+    const ShDp32 d1 = unpack_dp32_cpu(shanten_word(tables, c1));
+    const ShDp32 d2 = unpack_dp32_cpu(shanten_word(tables, c2));
+    const ShDp32 d3 = unpack_dp32_cpu(shanten_word(tables, c3));
+    int best = combine_at_t32_cpu(merge_dp32_cpu(d0, d1), merge_dp32_cpu(d2, d3), tsets) - 1;
+    if (mc == 0) {
+        int pairs = 0;
+        int kinds = 0;
+        int opairs = 0;
+        int okinds = 0;
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int c = static_cast<int>(cnt34[f]);
+            if (c > 0) {
+                ++kinds;
+                if (c >= 2) {
+                    ++pairs;
+                }
+                if (is_orphan_tile(f)) {
+                    ++okinds;
+                    if (c >= 2) {
+                        ++opairs;
+                    }
+                }
+            }
+        }
+        const int mk = (kinds < 7) ? (7 - kinds) : 0;
+        const int dp = 6 - pairs + mk;
+        const int dor = 13 - okinds - ((opairs > 0) ? 1 : 0);
+        if (dp < best) {
+            best = dp;
+        }
+        if (dor < best) {
+            best = dor;
+        }
+    }
+    return best;
+}
+
+inline int exact_yaku_bp_no_ura_cpu(
+    const Tables& tables,
+    const State& s,
+    int p,
+    const i8* pre_hand37,
+    int win_f,
+    bool is_tsumo,
+    const i8* omote_dora34,
+    bool is_riichi,
+    bool is_dbl_r,
+    bool is_ippatsu,
+    bool is_haitei
+) noexcept {
+    const int nm = static_cast<int>(s.players.meld_counts[p]);
+    const int pw = static_cast<int>(s.round.round) / 4;
+    const int sw = static_cast<int>(s.round.seat_wind[p]);
+    const YakuValue yv = yaku_evaluate(
+        tables,
+        pre_hand37,
+        s.players.melds[p],
+        nm,
+        win_f,
+        is_riichi,
+        !is_tsumo,
+        pw,
+        sw,
+        omote_dora34,
+        true,
+        nullptr,
+        false
+    );
+    if (yv.has_yaku && yv.fu == 0) {
+        return yaku_score(yv.fan, 0, false);
+    }
+    const bool has_yaku = yv.has_yaku || is_dbl_r || is_ippatsu || is_haitei;
+    if (!has_yaku) {
+        return 0;
+    }
+    const i32 han = yv.fan + (is_dbl_r ? 1 : 0) + (is_ippatsu ? 1 : 0) + (is_haitei ? 1 : 0);
+    return yaku_score(han, yv.fu, false);
+}
+
+inline u32 make_deal_key(const State& s, u32 deal) noexcept {
+    return (deal << 8U) | static_cast<u32>(static_cast<u8>(s.round.round));
+}
+
+inline u32 make_draw_key(const State& s, u32 deal) noexcept {
+    const u32 rp16 = static_cast<u32>(static_cast<u8>(static_cast<i8>(s.round.next_deck_ix))) |
+        (static_cast<u32>(static_cast<u8>(s.round.last_deck_ix)) << 8U);
+    return ((deal & 0xFFFFU) << 16U) | rp16;
+}
+
+inline void sync_aivat_lane_state(const State& s, u32 deal, AivatLaneState av4[4]) noexcept {
+    const u32 deal_key = make_deal_key(s, deal);
+    const u32 draw_key = make_draw_key(s, deal);
+    const u8 n_kan_doras = static_cast<u8>(clamp_int(static_cast<int>(s.round.n_kan_doras), 0, 7));
+    for (int seat = 0; seat < kPlayers; ++seat) {
+        AivatLaneState& av = av4[seat];
+        for (int c = 0; c < kAivatChannels; ++c) {
+            av.accum[c] = 0.0F;
+        }
+        av.last_deal_key = deal_key;
+        av.last_draw_key = draw_key;
+        av.last_ura_deal_key = 0xFFFFFFFFU;
+        av.last_n_kan_doras = n_kan_doras;
+        av.hero_seat = static_cast<u8>(seat);
+        av.pad0 = 0U;
+        av.pad1 = 0U;
+    }
+}
+
+// Compute base visible counts (4 hands + unclaimed rivers + 4 melds, excluding dora indicators)
+// and per-player full face counts (hand + melds) in one linear pass.
+inline void compute_vis_and_full(
+    const State& s,
+    int vis_base[kTileTypes],
+    int p_full[kPlayers][kTileTypes]
+) noexcept {
+    std::memset(vis_base, 0, static_cast<std::size_t>(kTileTypes) * sizeof(int));
+    for (int p = 0; p < kPlayers; ++p) {
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int hc = static_cast<int>(s.players.hand[p][f]);
+            vis_base[f] += hc;
+            p_full[p][f] = hc;
+        }
+        const int dc = std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
+        for (int i = 0; i < dc; ++i) {
+            const u16 rv = s.players.river[p][i];
+            if (rv != kEmptyRiver && !river_is_called_away(rv)) {
+                const int rt = river_tile(rv);
+                if (rt >= 0 && rt < kTileTypesWithRed) {
+                    ++vis_base[to_tile_type(rt)];
+                }
+            }
+        }
+        const int mc = std::min(static_cast<int>(s.players.meld_counts[p]), kMaxMelds);
+        for (int m = 0; m < mc; ++m) {
+            const u16 mw = s.players.melds[p][m];
+            if (meld_is_empty(mw)) {
+                continue;
+            }
+            const int tgt = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = tgt - chi_index(meld_action(mw));
+                for (int k = 0; k < 3; ++k) {
+                    if (lo + k >= 0 && lo + k < kTileTypes) {
+                        ++vis_base[lo + k];
+                        ++p_full[p][lo + k];
+                    }
+                }
+            } else if (tgt >= 0 && tgt < kTileTypes) {
+                const int add = meld_is_kan(mw) ? 4 : 3;
+                vis_base[tgt] += add;
+                p_full[p][tgt] += add;
+            }
+        }
+    }
+}
+
+// Exact 1:1 CPU port of mahcu/cuda/aivat_kernels.cu::aivat_pre_action_ura_kernel across all 4 seats.
+inline void aivat_pre_action_ura_4p(
+    const State& s,
+    u32 deal,
+    int act,
+    AivatLaneState av4[4]
+) noexcept {
+    if (act != kActionTsumo && act != kActionRon) {
+        return;
+    }
+    if (s.terminated || s.legal_action_mask[act] == 0U) {
+        return;
+    }
+    const int actor = static_cast<int>(s.current_player) & 3;
+    if (!s.players.riichi[actor]) {
+        return;
+    }
+    const bool is_first_ron =
+        (!s.pending_winners[0] && !s.pending_winners[1] && !s.pending_winners[2] &&
+         !s.pending_winners[3]);
+    const u32 deal_key = make_deal_key(s, deal);
+    const u8 actor_bit = static_cast<u8>(1U << static_cast<u32>(actor));
+    const u8 ura_mask0 = (av4[0].last_ura_deal_key == deal_key) ? av4[0].pad0 : 0U;
+    if ((ura_mask0 & actor_bit) != 0U) {
+        return;
+    }
+
+    // No-ura ruleset guard (enable_ura_dora == false sets ura_dora_indicators[d] = -1),
+    // matching CUDA MAHCU-U4 (mahcu/cuda/aivat_kernels.cu) for exact zero AIVAT bias.
+    const bool no_ura = (s.round.ura_dora_indicators[0] < 0);
+    const bool robbing = s.round.kan_declared;
+    const i32 exact_fu = s.players.fu[actor][kWinCurrentTile];
+    if (no_ura || robbing || exact_fu <= 0) {
+        for (int hero = 0; hero < kPlayers; ++hero) {
+            const u8 um = (av4[hero].last_ura_deal_key == deal_key) ? av4[hero].pad0 : 0U;
+            av4[hero].pad0 = static_cast<u8>(um | actor_bit);
+            av4[hero].last_ura_deal_key = deal_key;
+        }
+        return;
+    }
+
+    const int n_kan_doras = clamp_int(static_cast<int>(s.round.n_kan_doras), 0, 4);
+    const int n_dora = std::min(1 + n_kan_doras, kMaxDoraIndicators);
+    const bool is_tsumo = (act == kActionTsumo);
+    const int last_p = static_cast<int>(s.round.last_player);
+    const int tgt_seat = is_tsumo ? actor : ((last_p >= 0 && last_p < 4) ? last_p : actor);
+    const int win_t37 =
+        is_tsumo ? static_cast<int>(s.round.last_draw) : static_cast<int>(s.round.target);
+    const int win_f = (win_t37 >= 0 && win_t37 < kTileTypesWithRed) ? to_tile_type(win_t37) : -1;
+
+    int vis_base[kTileTypes];
+    int p_full[kPlayers][kTileTypes];
+    compute_vis_and_full(s, vis_base, p_full);
+    for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(s.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            ++vis_base[to_tile_type(di)];
+        }
+    }
+
+    int b[5] = {};
+    for (int ind_f = 0; ind_f < kTileTypes; ++ind_f) {
+        const int u = 4 - vis_base[ind_f];
+        if (u <= 0) {
+            continue;
+        }
+        const int df = dora_next_face(ind_f);
+        int wc = p_full[actor][df];
+        if (!is_tsumo && df == win_f) {
+            ++wc;
+        }
+        const int bucket = clamp_int(wc, 0, 4);
+        b[bucket] += u;
+    }
+    const int tot = b[0] + b[1] + b[2] + b[3] + b[4];
+    if (tot < n_dora) {
+        return;
+    }
+
+    float dp[6][17] = {};
+    float nxt[6][17] = {};
+    dp[0][0] = 1.0F;
+    for (int w = 0; w <= 4; ++w) {
+        std::memset(nxt, 0, sizeof(nxt));
+        const int bw = b[w];
+        for (int d = 0; d <= n_dora; ++d) {
+            for (int k = 0; k < 17; ++k) {
+                const float cur = dp[d][k];
+                if (cur <= 0.0F) {
+                    continue;
+                }
+                const int max_c = std::min(bw, n_dora - d);
+                for (int c = 0; c <= max_c; ++c) {
+                    const int nk = std::min(k + c * w, 16);
+                    nxt[d + c][nk] += cur * binom_f32(bw, c);
+                }
+            }
+        }
+        std::memcpy(dp, nxt, sizeof(dp));
+    }
+    const float denom = binom_f32(tot, n_dora);
+    if (denom <= 0.0F) {
+        return;
+    }
+
+    int obs_k_raw = 0;
+    for (int d = 0; d < n_dora; ++d) {
+        const int ui = static_cast<int>(s.round.ura_dora_indicators[d]);
+        if (ui >= 0 && ui < kTileTypesWithRed) {
+            const int df = dora_next_face(to_tile_type(ui));
+            obs_k_raw += p_full[actor][df] + ((!is_tsumo && df == win_f) ? 1 : 0);
+        }
+    }
+    const int obs_k = std::min(obs_k_raw, 16);
+
+    int han0 = s.players.fan[actor][kWinCurrentTile] - obs_k_raw +
+        (s.players.double_riichi[actor] ? 1 : 0) + (s.players.ippatsu[actor] ? 1 : 0);
+    if (is_tsumo) {
+        han0 += (s.round.can_after_kan ? 1 : 0) +
+            ((s.round.is_haitei && !s.round.can_after_kan) ? 1 : 0);
+    } else {
+        han0 += s.round.is_haitei ? 1 : 0;
+    }
+    if (han0 < 1) {
+        han0 = 1;
+    }
+
+    const int oya = static_cast<int>(s.round.dealer) & 3;
+    const int eff_honba = (is_tsumo || is_first_ron) ? static_cast<int>(s.round.honba) : 0;
+    const int eff_kyotaku = (is_tsumo || is_first_ron) ? static_cast<int>(s.round.kyotaku) : 0;
+
+    float exp7[4] = {};
+    float expm[4] = {};
+    float expp[4] = {};
+    float obs7[4] = {};
+    float obsm[4] = {};
+    float obsp[4] = {};
+    for (int k = 0; k < 17; ++k) {
+        const float pk = dp[n_dora][k] / denom;
+        if (pk <= 0.0F && k != obs_k) {
+            continue;
+        }
+        const int bp = yaku_score(han0 + k, exact_fu, false);
+        i32 sc_k[4];
+        apply_win_sc100_cpu(s.round.score, actor, tgt_seat, oya, eff_honba, eff_kyotaku, bp, sc_k);
+        for (int hero = 0; hero < kPlayers; ++hero) {
+            const Util3 uk = eval_score_util_cpu(
+                sc_k,
+                s.round.init_wind,
+                static_cast<int>(s.round.round),
+                oya,
+                actor == oya,
+                hero
+            );
+            exp7[hero] += pk * uk.u7d;
+            expm[hero] += pk * uk.umr;
+            expp[hero] += pk * uk.upl;
+            if (k == obs_k) {
+                obs7[hero] = uk.u7d;
+                obsm[hero] = uk.umr;
+                obsp[hero] = uk.upl;
+            }
+        }
+    }
+    for (int hero = 0; hero < kPlayers; ++hero) {
+        av4[hero].accum[kAivatUra7d] += (exp7[hero] - obs7[hero]);
+        av4[hero].accum[kAivatUraMr] += (expm[hero] - obsm[hero]);
+        av4[hero].accum[kAivatUraPl] += (expp[hero] - obsp[hero]);
+        const u8 um = (av4[hero].last_ura_deal_key == deal_key) ? av4[hero].pad0 : 0U;
+        av4[hero].pad0 = static_cast<u8>(um | actor_bit);
+        av4[hero].last_ura_deal_key = deal_key;
+    }
+}
+
+// Exact 1:1 CPU port of mahcu/cuda/aivat_kernels.cu::aivat_observe_post_step_kernel across all 4 seats.
+inline void aivat_observe_post_step_4p(
+    const Tables& tables,
+    const State& s,
+    u32 deal,
+    AivatLaneState av4[4]
+) noexcept {
+    if (s.terminated) {
+        return;
+    }
+    const int actor = static_cast<int>(s.current_player) & 3;
+    const int oya = static_cast<int>(s.round.dealer) & 3;
+    const int last_draw = static_cast<int>(s.round.last_draw);
+    const int target = static_cast<int>(s.round.target);
+    const bool draw_next = s.round.draw_next;
+    const bool is_haitei = s.round.is_haitei;
+    const int n_kan_doras = clamp_int(static_cast<int>(s.round.n_kan_doras), 0, 4);
+    const int n_dora = std::min(1 + n_kan_doras, kMaxDoraIndicators);
+    const u32 deal_key = make_deal_key(s, deal);
+    const u32 draw_key = make_draw_key(s, deal);
+
+    const bool new_kyoku = (deal_key != av4[0].last_deal_key);
+    const int prev_n_kan = static_cast<int>(av4[0].last_n_kan_doras);
+    const bool new_kan_dora = (!new_kyoku) && (n_kan_doras > prev_n_kan);
+    const bool is_new_draw =
+        (!draw_next) && (target < 0) && (last_draw >= 0) && (draw_key != av4[0].last_draw_key);
+    if (!new_kyoku && !new_kan_dora && !is_new_draw) {
+        return;
+    }
+
+    Util3 base_u[4];
+    float lev[4];
+    for (int hero = 0; hero < kPlayers; ++hero) {
+        base_u[hero] = eval_score_util_cpu(
+            s.round.score,
+            s.round.init_wind,
+            static_cast<int>(s.round.round),
+            oya,
+            false,
+            hero
+        );
+        i32 sc_hi[4];
+        for (int p = 0; p < 4; ++p) {
+            sc_hi[p] = s.round.score[p] + ((p == hero) ? 80 : ((p == oya) ? -40 : -20));
+        }
+        const Util3 hi_u = eval_score_util_cpu(
+            sc_hi,
+            s.round.init_wind,
+            static_cast<int>(s.round.round),
+            oya,
+            hero == oya,
+            hero
+        );
+        lev[hero] = std::fmin(6.0F, std::fmax(0.25F, (hi_u.u7d - base_u[hero].u7d) * 0.04F));
+    }
+
+    // 1) Kyoku-start exact S_4 seat-permutation contrast (ch 18, 19)
+    if (new_kyoku) {
+        float sh_val[4] = {};
+        float dora_val[4] = {};
+        const int d0 = static_cast<int>(s.round.dora_indicators[0]);
+        const int d0_face =
+            (d0 >= 0 && d0 < kTileTypesWithRed) ? dora_next_face(to_tile_type(d0)) : -1;
+        for (int p = 0; p < kPlayers; ++p) {
+            i8 h34[kTileTypes];
+            std::memcpy(h34, s.players.hand[p], sizeof(h34));
+            int red_cnt = static_cast<int>(s.players.hand_with_red[p][34]) +
+                static_cast<int>(s.players.hand_with_red[p][35]) +
+                static_cast<int>(s.players.hand_with_red[p][36]);
+            if (p == actor && last_draw >= 0 && last_draw < kTileTypesWithRed && target < 0) {
+                const int lf = to_tile_type(last_draw);
+                if (h34[lf] > 0) {
+                    --h34[lf];
+                }
+                if (last_draw >= kTileTypes && red_cnt > 0) {
+                    --red_cnt;
+                }
+            }
+            const int sh_init =
+                shanten_counts34_fast(tables, h34, static_cast<int>(s.players.meld_counts[p]));
+            sh_val[p] = std::exp(-0.55F * static_cast<float>(sh_init));
+            int dc = red_cnt;
+            if (d0_face >= 0) {
+                dc += static_cast<int>(h34[d0_face]);
+            }
+            dora_val[p] = static_cast<float>(dc);
+        }
+        const float sh_all = sh_val[0] + sh_val[1] + sh_val[2] + sh_val[3];
+        const float dr_all = dora_val[0] + dora_val[1] + dora_val[2] + dora_val[3];
+        for (int hero = 0; hero < kPlayers; ++hero) {
+            const float deal_mult = lev[hero] * ((hero == oya) ? 1.25F : 1.0F);
+            av4[hero].accum[kAivatDealShanten] += (0.25F * sh_all - sh_val[hero]) * deal_mult;
+            av4[hero].accum[kAivatDealDora] += (0.25F * dr_all - dora_val[hero]) * deal_mult;
+            av4[hero].last_deal_key = deal_key;
+            av4[hero].last_n_kan_doras = static_cast<u8>(n_kan_doras);
+        }
+    }
+
+    if (!new_kan_dora && !is_new_draw) {
+        return;
+    }
+
+    int vis_base[kTileTypes];
+    int p_full[kPlayers][kTileTypes];
+    compute_vis_and_full(s, vis_base, p_full);
+
+    // 2) Kan-dora flip exact zero-mean control variate (ch 17)
+    if (new_kan_dora) {
+        const int end_d = std::min(1 + n_kan_doras, kMaxDoraIndicators);
+        for (int kd = prev_n_kan + 1; kd < end_d; ++kd) {
+            const int cur_nd = kd + 1;
+            const int obs_di = static_cast<int>(s.round.dora_indicators[kd]);
+            const int obs_f =
+                (obs_di >= 0 && obs_di < kTileTypesWithRed) ? to_tile_type(obs_di) : -1;
+            int vis_d[kTileTypes];
+            std::memcpy(vis_d, vis_base, sizeof(vis_d));
+            for (int d = 0; d < cur_nd && d < kMaxDoraIndicators; ++d) {
+                const int di = static_cast<int>(s.round.dora_indicators[d]);
+                if (di >= 0 && di < kTileTypesWithRed) {
+                    ++vis_d[to_tile_type(di)];
+                }
+            }
+            int tot_u = 0;
+            float exp_num[4] = {};
+            for (int f = 0; f < kTileTypes; ++f) {
+                int u = 4 - vis_d[f];
+                if (f == obs_f) {
+                    ++u;
+                }
+                if (u <= 0) {
+                    continue;
+                }
+                tot_u += u;
+                const int df = dora_next_face(f);
+                const int sum_all = p_full[0][df] + p_full[1][df] + p_full[2][df] + p_full[3][df];
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    const int hc = p_full[hero][df];
+                    const int oc = sum_all - hc;
+                    const float nd =
+                        static_cast<float>(hc) - static_cast<float>(oc) * (1.0F / 3.0F);
+                    exp_num[hero] += static_cast<float>(u) * nd;
+                }
+            }
+            if (tot_u > 0 && obs_f >= 0) {
+                const float inv_tot = 1.0F / static_cast<float>(tot_u);
+                const int obs_df = dora_next_face(obs_f);
+                const int sum_obs =
+                    p_full[0][obs_df] + p_full[1][obs_df] + p_full[2][obs_df] + p_full[3][obs_df];
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    const int hc = p_full[hero][obs_df];
+                    const int oc = sum_obs - hc;
+                    const float obs_v =
+                        static_cast<float>(hc) - static_cast<float>(oc) * (1.0F / 3.0F);
+                    const float exp_v = exp_num[hero] * inv_tot;
+                    av4[hero].accum[kAivatKanDora] += (exp_v - obs_v) * lev[hero];
+                }
+            }
+        }
+        for (int hero = 0; hero < kPlayers; ++hero) {
+            av4[hero].last_n_kan_doras = static_cast<u8>(n_kan_doras);
+        }
+    }
+
+    // 3) Post-draw exact zero-mean Luck Ledger (ch 3..16)
+    if (!is_new_draw) {
+        return;
+    }
+
+    const int obs_f = to_tile_type(last_draw);
+    int vis_draw[kTileTypes];
+    std::memcpy(vis_draw, vis_base, sizeof(vis_draw));
+    i8 omote_dora34[kTileTypes] = {};
+    for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(s.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            const int dif = to_tile_type(di);
+            ++vis_draw[dif];
+            ++omote_dora34[dora_next_face(dif)];
+        }
+    }
+
+    int u_face[kTileTypes];
+    int n_unseen = 0;
+    for (int f = 0; f < kTileTypes; ++f) {
+        int u = 4 - vis_draw[f];
+        if (f == obs_f) {
+            ++u;
+        }
+        u_face[f] = (u > 0) ? u : 0;
+        n_unseen += u_face[f];
+    }
+    if (n_unseen <= 0) {
+        for (int hero = 0; hero < kPlayers; ++hero) {
+            av4[hero].last_draw_key = draw_key;
+        }
+        return;
+    }
+    const float inv_n = 1.0F / static_cast<float>(n_unseen);
+
+    // Pre-draw 13-tile hand of actor (subtract last_draw!)
+    i8 pre_hand37[kTileTypesWithRed];
+    std::memcpy(pre_hand37, s.players.hand_with_red[actor], sizeof(pre_hand37));
+    if (last_draw >= 0 && last_draw < kTileTypesWithRed && pre_hand37[last_draw] > 0) {
+        --pre_hand37[last_draw];
+    }
+    i8 pre_hand34[kTileTypes];
+    std::memcpy(pre_hand34, s.players.hand[actor], sizeof(pre_hand34));
+    if (pre_hand34[obs_f] > 0) {
+        --pre_hand34[obs_f];
+    }
+
+    const int amc = static_cast<int>(s.players.meld_counts[actor]);
+    const int tsets = (amc <= 4) ? (4 - amc) : 0;
+    int base_c[4] = {0, 0, 0, static_cast<int>(kSuitCodeCount)};
+    for (int r = 0; r < 9; ++r) {
+        const int p5 = pow5(r);
+        base_c[0] += static_cast<int>(pre_hand34[r]) * p5;
+        base_c[1] += static_cast<int>(pre_hand34[9 + r]) * p5;
+        base_c[2] += static_cast<int>(pre_hand34[18 + r]) * p5;
+    }
+    for (int h = 0; h < 7; ++h) {
+        base_c[3] += static_cast<int>(pre_hand34[27 + h]) * pow5(h + 2);
+    }
+    const ShDp32 d0 = unpack_dp32_cpu(shanten_word(tables, base_c[0]));
+    const ShDp32 d1 = unpack_dp32_cpu(shanten_word(tables, base_c[1]));
+    const ShDp32 d2 = unpack_dp32_cpu(shanten_word(tables, base_c[2]));
+    const ShDp32 d3 = unpack_dp32_cpu(shanten_word(tables, base_c[3]));
+    const ShDp32 m01 = merge_dp32_cpu(d0, d1);
+    const ShDp32 m23 = merge_dp32_cpu(d2, d3);
+
+    int base_pairs = 0;
+    int base_kinds = 0;
+    int base_opairs = 0;
+    int base_okinds = 0;
+    int base_honors = 0;
+    int base_terms = 0;
+    int suit_cnt[3] = {};
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int c = static_cast<int>(pre_hand34[f]);
+        if (c > 0) {
+            ++base_kinds;
+            if (c >= 2) {
+                ++base_pairs;
+            }
+            if (f < 27) {
+                suit_cnt[f / 9] += c;
+                const int r = f % 9;
+                if (r == 0 || r == 8) {
+                    base_terms += c;
+                    ++base_okinds;
+                    if (c >= 2) {
+                        ++base_opairs;
+                    }
+                }
+            } else {
+                base_honors += c;
+                ++base_okinds;
+                if (c >= 2) {
+                    ++base_opairs;
+                }
+            }
+        }
+    }
+    int sh0 = combine_at_t32_cpu(m01, m23, tsets) - 1;
+    if (amc == 0) {
+        const int mk = (base_kinds < 7) ? (7 - base_kinds) : 0;
+        const int dp = 6 - base_pairs + mk;
+        const int dor = 13 - base_okinds - ((base_opairs > 0) ? 1 : 0);
+        if (dp < sh0) {
+            sh0 = dp;
+        }
+        if (dor < sh0) {
+            sh0 = dor;
+        }
+    }
+
+    // Pre-draw hand-value metadata of actor (G^- measurable)
+    int actor_dora_pre = static_cast<int>(pre_hand37[34]) + static_cast<int>(pre_hand37[35]) +
+        static_cast<int>(pre_hand37[36]);
+    u32 actor_meld_flags = 0U;
+    const int pw_h = static_cast<int>(s.round.round) / 4;
+    const int sw_actor_h = static_cast<int>(s.round.seat_wind[actor]);
+    const int pw_tile = 27 + pw_h;
+    const int sw_tile = 27 + sw_actor_h;
+    for (int m = 0; m < amc && m < kMaxMelds; ++m) {
+        const u16 mw = s.players.melds[actor][m];
+        if (meld_is_empty(mw)) {
+            continue;
+        }
+        if (meld_contains_red(mw)) {
+            ++actor_dora_pre;
+        }
+        const int tgt = meld_target_type(mw);
+        if (meld_is_chi(mw)) {
+            const int lo = tgt - chi_index(meld_action(mw));
+            actor_meld_flags |= (1U << static_cast<u32>(lo / 9));
+            if ((lo % 9) == 0 || (lo % 9) == 6) {
+                actor_meld_flags |= 8U;
+            }
+        } else if (tgt < 27) {
+            actor_meld_flags |= (1U << static_cast<u32>(tgt / 9));
+            if ((tgt % 9) == 0 || (tgt % 9) == 8) {
+                actor_meld_flags |= 8U;
+            }
+        } else {
+            actor_meld_flags |= 8U;
+            if (tgt >= 31 || tgt == pw_tile || tgt == sw_tile) {
+                actor_meld_flags |= 16U;
+            }
+        }
+    }
+    for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(s.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            const int df = dora_next_face(to_tile_type(di));
+            // Subtract actor's drawn tile if df == obs_f since p_full includes post-draw hand!
+            const int actor_df = p_full[actor][df] - ((df == obs_f) ? 1 : 0);
+            actor_dora_pre += (actor_df > 0) ? actor_df : 0;
+        }
+    }
+
+    const bool actor_closed = s.players.is_hand_concealed[actor];
+    const int rem_wall = (s.round.next_deck_ix > static_cast<int>(s.round.last_deck_ix))
+        ? (s.round.next_deck_ix - static_cast<int>(s.round.last_deck_ix))
+        : 0;
+    const float wall_w = std::fmin(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
+    const float actor_val_w = (1.0F + 0.25F * std::fmin(4.0F, static_cast<float>(actor_dora_pre)) +
+                               (actor_closed ? 0.30F : 0.0F)) *
+        ((actor == oya) ? 1.35F : 1.0F) * wall_w;
+
+    u64 seat_cw[4] = {};
+    bool seat_fur[4] = {};
+    for (int p = 0; p < kPlayers; ++p) {
+        u64 m = 0ULL;
+        for (int f = 0; f < kTileTypes; ++f) {
+            if (s.players.can_win[p][f] != 0) {
+                m |= (1ULL << static_cast<u32>(f));
+            }
+        }
+        seat_cw[p] = m;
+        seat_fur[p] = is_furiten(s.players, p);
+    }
+    const u64 actor_cw = seat_cw[actor];
+    u64 opp_nonfur_cw = 0ULL;
+    bool any_opp_tp = false;
+    for (int q = 0; q < kPlayers; ++q) {
+        if (q == actor) {
+            continue;
+        }
+        if (seat_cw[q] != 0ULL) {
+            any_opp_tp = true;
+            if (!seat_fur[q]) {
+                opp_nonfur_cw |= seat_cw[q];
+            }
+        }
+    }
+    const bool actor_rii = s.players.riichi[actor];
+
+    float exp_imp = 0.0F;
+    float obs_imp = 0.0F;
+    float exp_ts7[4] = {};
+    float obs_ts7[4] = {};
+    float exp_tsm[4] = {};
+    float obs_tsm[4] = {};
+    float exp_fdi_s[4] = {};
+    float obs_fdi_s[4] = {};
+    float exp_fdi_h[4] = {};
+    float obs_fdi_h[4] = {};
+    float exp_fdi_o[4] = {};
+    float obs_fdi_o[4] = {};
+    float exp_dng[4] = {};
+    float obs_dng[4] = {};
+
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int u_cnt = u_face[f];
+        const bool is_obs = (f == obs_f);
+        if (u_cnt <= 0 && !is_obs) {
+            continue;
+        }
+        const float pf = static_cast<float>(u_cnt) * inv_n;
+        const u64 fbit = 1ULL << static_cast<u32>(f);
+        const bool is_ts_win = (sh0 == 0) && ((actor_cw & fbit) != 0ULL);
+
+        // A) Value/dora/wait-quality shanten improvement for sh0 >= 1 (computed once across all 4 seats!)
+        if (sh0 >= 1 && static_cast<int>(pre_hand34[f]) < 4) {
+            int sh1 = 0;
+            if (f < 9) {
+                const ShDp32 dn = unpack_dp32_cpu(shanten_word(tables, base_c[0] + pow5(f)));
+                sh1 = combine_at_t32_cpu(merge_dp32_cpu(dn, d1), m23, tsets) - 1;
+            } else if (f < 18) {
+                const ShDp32 dn = unpack_dp32_cpu(shanten_word(tables, base_c[1] + pow5(f - 9)));
+                sh1 = combine_at_t32_cpu(merge_dp32_cpu(d0, dn), m23, tsets) - 1;
+            } else if (f < 27) {
+                const ShDp32 dn = unpack_dp32_cpu(shanten_word(tables, base_c[2] + pow5(f - 18)));
+                sh1 = combine_at_t32_cpu(m01, merge_dp32_cpu(dn, d3), tsets) - 1;
+            } else {
+                const ShDp32 dn =
+                    unpack_dp32_cpu(shanten_word(tables, base_c[3] + pow5(f - 27 + 2)));
+                sh1 = combine_at_t32_cpu(m01, merge_dp32_cpu(d2, dn), tsets) - 1;
+            }
+            if (amc == 0) {
+                const int old_c = static_cast<int>(pre_hand34[f]);
+                const int p1 = base_pairs + ((old_c == 1) ? 1 : 0);
+                const int k1 = base_kinds + ((old_c == 0) ? 1 : 0);
+                const int dp = 6 - p1 + ((k1 < 7) ? (7 - k1) : 0);
+                const bool is_o = is_orphan_tile(f);
+                const int op1 = base_opairs + ((is_o && old_c == 1) ? 1 : 0);
+                const int ok1 = base_okinds + ((is_o && old_c == 0) ? 1 : 0);
+                const int dor = 13 - ok1 - ((op1 > 0) ? 1 : 0);
+                if (dp < sh1) {
+                    sh1 = dp;
+                }
+                if (dor < sh1) {
+                    sh1 = dor;
+                }
+            }
+            if (sh1 < sh0) {
+                float w = 1.0F + 0.45F * static_cast<float>(omote_dora34[f]);
+                if (sh0 == 1) {
+                    const int new_honors = base_honors + ((f >= 27) ? 1 : 0);
+                    const int new_terms =
+                        base_terms + ((f < 27 && ((f % 9) == 0 || (f % 9) == 8)) ? 1 : 0);
+                    const bool has_th =
+                        ((actor_meld_flags & 8U) != 0U) || (new_honors > 0) || (new_terms > 0);
+                    if (!has_th) {
+                        w += 0.25F;
+                    }
+                    const u32 sm = (actor_meld_flags & 7U) |
+                        ((suit_cnt[0] + ((f < 9) ? 1 : 0) > 0) ? 1U : 0U) |
+                        ((suit_cnt[1] + ((f >= 9 && f < 18) ? 1 : 0) > 0) ? 2U : 0U) |
+                        ((suit_cnt[2] + ((f >= 18 && f < 27) ? 1 : 0) > 0) ? 4U : 0U);
+                    if (std::popcount(sm) == 1) {
+                        w += ((new_honors == 0 && (actor_meld_flags & 8U) == 0U) ? 0.90F : 0.55F);
+                    }
+                    auto cnt_after = [&](int tile_f) -> int {
+                        return static_cast<int>(pre_hand34[tile_f]) + ((f == tile_f) ? 1 : 0);
+                    };
+                    const bool yk = ((actor_meld_flags & 16U) != 0U) || (cnt_after(31) >= 3) ||
+                        (cnt_after(32) >= 3) || (cnt_after(33) >= 3) || (cnt_after(pw_tile) >= 3) ||
+                        (cnt_after(sw_tile) >= 3);
+                    if (yk) {
+                        w += 0.30F;
+                    }
+                    if (f < 27) {
+                        const int r = f % 9;
+                        if (r >= 2 && r <= 6) {
+                            w += 0.10F;
+                        }
+                    }
+                }
+                if (u_cnt > 0) {
+                    exp_imp += pf * w;
+                }
+                if (is_obs) {
+                    obs_imp += w;
+                }
+            }
+        }
+
+        // B) Exact MahJax yaku+fu scoring for Tsumo, Forced Ron Deal-in, and Non-Riichi Drawn Risk
+        if (is_ts_win) {
+            const int bp = exact_yaku_bp_no_ura_cpu(
+                tables,
+                s,
+                actor,
+                pre_hand37,
+                f,
+                true,
+                omote_dora34,
+                s.players.riichi[actor],
+                s.players.double_riichi[actor],
+                s.players.ippatsu[actor],
+                is_haitei
+            );
+            if (bp > 0) {
+                i32 sc_w[4];
+                apply_win_sc100_cpu(
+                    s.round.score,
+                    actor,
+                    actor,
+                    oya,
+                    static_cast<int>(s.round.honba),
+                    static_cast<int>(s.round.kyotaku),
+                    bp,
+                    sc_w
+                );
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    const Util3 du = eval_score_util_cpu(
+                        sc_w,
+                        s.round.init_wind,
+                        static_cast<int>(s.round.round),
+                        oya,
+                        actor == oya,
+                        hero
+                    );
+                    const float d7 = du.u7d - base_u[hero].u7d;
+                    const float dm_r = du.umr - base_u[hero].umr;
+                    if (u_cnt > 0) {
+                        exp_ts7[hero] += pf * d7;
+                        exp_tsm[hero] += pf * dm_r;
+                    }
+                    if (is_obs) {
+                        obs_ts7[hero] += d7;
+                        obs_tsm[hero] += dm_r;
+                    }
+                }
+            }
+        } else if ((opp_nonfur_cw & fbit) != 0ULL) {
+            // Compute exact Ron basic points lazily per waiting non-furiten opponent q != actor
+            int ron_bp[4] = {-1, -1, -1, -1};
+            i32 ron_sc[4][4] = {};
+            int first_ron_q = -1;
+            for (int off = 1; off <= 3; ++off) {
+                const int q = (actor + off) & 3;
+                if (!seat_fur[q] && ((seat_cw[q] & fbit) != 0ULL)) {
+                    if (first_ron_q < 0) {
+                        first_ron_q = q;
+                    }
+                    const int bp = exact_yaku_bp_no_ura_cpu(
+                        tables,
+                        s,
+                        q,
+                        s.players.hand_with_red[q],
+                        f,
+                        false,
+                        omote_dora34,
+                        s.players.riichi[q],
+                        s.players.double_riichi[q],
+                        s.players.ippatsu[q],
+                        is_haitei
+                    );
+                    ron_bp[q] = bp;
+                    if (bp > 0) {
+                        apply_win_sc100_cpu(
+                            s.round.score,
+                            q,
+                            actor,
+                            oya,
+                            static_cast<int>(s.round.honba),
+                            static_cast<int>(s.round.kyotaku),
+                            bp,
+                            ron_sc[q]
+                        );
+                    }
+                }
+            }
+            if (actor_rii && first_ron_q >= 0) {
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    const bool hero_waits = (hero != actor) && (ron_bp[hero] >= 0);
+                    const int sp = hero_waits ? hero : first_ron_q;
+                    if (ron_bp[sp] <= 0) {
+                        continue;
+                    }
+                    const Util3 du = eval_score_util_cpu(
+                        ron_sc[sp],
+                        s.round.init_wind,
+                        static_cast<int>(s.round.round),
+                        oya,
+                        sp == oya,
+                        hero
+                    );
+                    const float d7 = du.u7d - base_u[hero].u7d;
+                    if (actor == hero) {
+                        if (u_cnt > 0) {
+                            exp_fdi_s[hero] += pf * d7;
+                        }
+                        if (is_obs) {
+                            obs_fdi_s[hero] += d7;
+                        }
+                    } else if (hero_waits) {
+                        if (u_cnt > 0) {
+                            exp_fdi_h[hero] += pf * d7;
+                        }
+                        if (is_obs) {
+                            obs_fdi_h[hero] += d7;
+                        }
+                    } else {
+                        if (u_cnt > 0) {
+                            exp_fdi_o[hero] += pf * d7;
+                        }
+                        if (is_obs) {
+                            obs_fdi_o[hero] += d7;
+                        }
+                    }
+                }
+            } else if (!actor_rii) {
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    int sp = -1;
+                    if (actor == hero && any_opp_tp && first_ron_q >= 0) {
+                        sp = first_ron_q;
+                    } else if (actor != hero && ron_bp[hero] >= 0) {
+                        sp = hero;
+                    }
+                    if (sp < 0 || ron_bp[sp] <= 0) {
+                        continue;
+                    }
+                    const Util3 du = eval_score_util_cpu(
+                        ron_sc[sp],
+                        s.round.init_wind,
+                        static_cast<int>(s.round.round),
+                        oya,
+                        sp == oya,
+                        hero
+                    );
+                    const float d7 = du.u7d - base_u[hero].u7d;
+                    if (u_cnt > 0) {
+                        exp_dng[hero] += pf * d7;
+                    }
+                    if (is_obs) {
+                        obs_dng[hero] += d7;
+                    }
+                }
+            }
+        }
+    }
+
+    const float base_d_imp = (exp_imp - obs_imp) * actor_val_w;
+    for (int hero = 0; hero < kPlayers; ++hero) {
+        const float d_ts7 = exp_ts7[hero] - obs_ts7[hero];
+        const float d_tsm = exp_tsm[hero] - obs_tsm[hero];
+        const float d_imp = base_d_imp * lev[hero];
+        if (sh0 == 0) {
+            if (actor == hero) {
+                av4[hero].accum[kAivatOwnTsumo7d] += d_ts7;
+                av4[hero].accum[kAivatOwnTsumoMr] += d_tsm;
+            } else {
+                av4[hero].accum[kAivatOppTsumo7d] += d_ts7;
+                av4[hero].accum[kAivatOppTsumoMr] += d_tsm;
+            }
+        } else if (actor == hero) {
+            if (sh0 == 1) {
+                av4[hero].accum[kAivatOwnImp1] += d_imp;
+            } else if (sh0 == 2) {
+                av4[hero].accum[kAivatOwnImp2] += d_imp;
+            } else {
+                av4[hero].accum[kAivatOwnImp3] += d_imp;
+            }
+        } else {
+            if (sh0 == 1) {
+                av4[hero].accum[kAivatOppImp1] += d_imp;
+            } else if (sh0 == 2) {
+                av4[hero].accum[kAivatOppImp2] += d_imp;
+            }
+        }
+        if (actor_rii) {
+            av4[hero].accum[kAivatOwnForcedDi] += (exp_fdi_s[hero] - obs_fdi_s[hero]);
+            av4[hero].accum[kAivatOppForcedToSelf] += (exp_fdi_h[hero] - obs_fdi_h[hero]);
+            av4[hero].accum[kAivatOppForcedToOther] += (exp_fdi_o[hero] - obs_fdi_o[hero]);
+        } else if (actor == hero) {
+            av4[hero].accum[kAivatOwnDrawnDanger] += (exp_dng[hero] - obs_dng[hero]);
+        } else {
+            av4[hero].accum[kAivatOppDrawnChance] += (exp_dng[hero] - obs_dng[hero]);
+        }
+        av4[hero].last_draw_key = draw_key;
+    }
+}
+
+inline void philox4x32_round_cpu(u32& c0, u32& c1, u32& c2, u32& c3, u32 k0, u32 k1) noexcept {
+    constexpr u64 kMul0 = 0xD2511F53ULL;
+    constexpr u64 kMul1 = 0xCD9E8D57ULL;
+    const u64 p0 = kMul0 * static_cast<u64>(c0);
+    const u64 p1 = kMul1 * static_cast<u64>(c2);
+    const u32 hi0 = static_cast<u32>(p0 >> 32U);
+    const u32 lo0 = static_cast<u32>(p0);
+    const u32 hi1 = static_cast<u32>(p1 >> 32U);
+    const u32 lo1 = static_cast<u32>(p1);
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+}
+
+inline void philox4x32_10_cpu(u32 c0, u32 c1, u32 c2, u32 c3, u32 k0, u32 k1, u32 out[4]) noexcept {
+    constexpr u32 kWeyl0 = 0x9E3779B9U;
+    constexpr u32 kWeyl1 = 0xBB67AE85U;
+    for (int r = 0; r < 10; ++r) {
+        philox4x32_round_cpu(c0, c1, c2, c3, k0, k1);
+        k0 += kWeyl0;
+        k1 += kWeyl1;
+    }
+    out[0] = c0;
+    out[1] = c1;
+    out[2] = c2;
+    out[3] = c3;
+}
+
+inline bool is_valid_opening_deal_state(const State& s) noexcept {
+    return !s.terminated && s.round.round_step == 0 && s.round.target < 0 &&
+        s.players.discard_counts[0] == 0 && s.players.discard_counts[1] == 0 &&
+        s.players.discard_counts[2] == 0 && s.players.discard_counts[3] == 0;
+}
+
+// Exact 1:1 CPU port of mahcu/cuda/aivat_kernels.cu::imag_deal_reshuffle_kernel:
+// generates an i.i.d. Philox-4x32-10 136-tile opening deal while keeping all pre-deal match
+// context (score, order_points, init_wind, seat_wind, round, round_limit, dealer, honba,
+// kyotaku, dummy_count, per_seat_queues) bit-identical to `real_st`.
+inline void reshuffle_opening_deal_state(
+    const Tables& tables,
+    const RuleConfig& rules,
+    const State& real_st,
+    u64 rng_seed,
+    u64 rng_step,
+    int lane_id,
+    u32 draw_idx_m,
+    State& out_st
+) noexcept {
+    i8 wall[kPhysicalTiles];
+    for (int id = 0; id < kPhysicalTiles; ++id) {
+        wall[id] = static_cast<i8>(tile_from_id(id));
+    }
+    const u64 mixed_key = mix_u64(rng_seed ^ mix_u64(rng_step ^ 0xA0761D6478BD642FULL));
+    const u32 k0 = static_cast<u32>(mixed_key);
+    const u32 k1 = static_cast<u32>(mixed_key >> 32U);
+    const u32 c3_step = static_cast<u32>(rng_step);
+    u32 rbuf[4] = {};
+    u32 blk_idx = 0U;
+    int rpos = 4;
+    for (int i = kPhysicalTiles - 1; i > 0; --i) {
+        if (rpos == 4) {
+            philox4x32_10_cpu(
+                static_cast<u32>(lane_id),
+                draw_idx_m,
+                blk_idx,
+                c3_step,
+                k0,
+                k1,
+                rbuf
+            );
+            ++blk_idx;
+            rpos = 0;
+        }
+        const u32 r = rbuf[rpos++];
+        const u32 other = static_cast<u32>((static_cast<u64>(r) * static_cast<u64>(i + 1)) >> 32U);
+        const i8 tmp = wall[i];
+        wall[i] = wall[other];
+        wall[other] = tmp;
+    }
+
+    PreparedRound prepared{};
+    prepare_round_assets_from_faces(tables, rules, wall, prepared);
+
+    reset_state(out_st);
+    out_st.current_player = real_st.round.dealer;
+    out_st.round.dealer = real_st.round.dealer;
+    out_st.round.round = real_st.round.round;
+    out_st.round.round_limit = real_st.round.round_limit;
+    out_st.round.honba = real_st.round.honba;
+    out_st.round.kyotaku = real_st.round.kyotaku;
+    out_st.round.dummy_count = real_st.round.dummy_count;
+    out_st.round.per_seat_queues = real_st.round.per_seat_queues;
+    for (int p = 0; p < kPlayers; ++p) {
+        out_st.round.score[p] = real_st.round.score[p];
+        out_st.round.order_points[p] = real_st.round.order_points[p];
+        out_st.round.init_wind[p] = real_st.round.init_wind[p];
+        out_st.round.seat_wind[p] = real_st.round.seat_wind[p];
+    }
+    init_round_from_prepared<false>(tables, out_st, prepared, rules);
+}
+
+}  // namespace vr2_detail
 
 template <typename T>
 struct AlignedSlab {
@@ -239,6 +1602,48 @@ struct RawKFlatBuffer {
     }
 };
 
+// Zero-copy 4 KiB-aligned PrivQ packet batch for VR-2 Channel-20 Imaginary Opening-Deal CV.
+struct ImagDealBatch {
+    int n_kyoku = 0;
+    int n_imag = 0;
+    int imag_deal_m = 0;
+    bool include_real = false;
+    int cap_rows = 0;
+
+    AlignedSlab<i32> cohort_ids;  // [n_imag]
+    AlignedSlab<i32> tick_ids;  // [n_imag] (-1 if immediate cohort materialize)
+    AlignedSlab<i32> game_ids;  // [n_imag]
+    AlignedSlab<i32> seat_ids;  // [n_imag] opening dealer / actor seat (0..3)
+    AlignedSlab<i32> draw_idx;  // [n_imag] 0 = real (if include_real), 1..M = imaginary reshuffle
+    AlignedSlab<u16> tok_pub_u16;  // [n_imag, 39, 112]
+    AlignedSlab<u16> tok_pub_pad128_u16;  // [n_imag, 39, 128]
+    AlignedSlab<u16> priv_extra_u16;  // [n_imag, 39, 16]
+    AlignedSlab<u32> events_u32;  // [n_imag, 72]
+    AlignedSlab<i32> event_lens;  // [n_imag]
+    std::vector<State> states;  // populated only when store_states=true (unit tests)
+
+    void ensure(int n_rows) {
+        const int need = std::max(1, n_rows);
+        if (cap_rows >= need && tok_pub_u16.ptr != nullptr) {
+            return;
+        }
+        cap_rows = need;
+        const std::size_t nu = static_cast<std::size_t>(need);
+        cohort_ids.allocate(nu);
+        tick_ids.allocate(nu);
+        game_ids.allocate(nu);
+        seat_ids.allocate(nu);
+        draw_idx.allocate(nu);
+        tok_pub_u16.allocate(nu * static_cast<std::size_t>(kTpuTokenFloatsV72));
+        tok_pub_pad128_u16.allocate(nu * 39U * 128U);
+        priv_extra_u16.allocate(
+            nu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
+        );
+        events_u32.allocate(nu * 72U);
+        event_lens.allocate(nu);
+    }
+};
+
 struct CohortBuffers {
     int batch = 0;
     int max_tc = 0;
@@ -302,6 +1707,11 @@ struct CohortBuffers {
     AlignedSlab<u8> win_opp_u8;  // [B] 1 if current state has legal ron/tsumo
     // Per-step cohort scalar sums: [call_opp, call_ch, riichi_opp, riichi_ch, win_leg, win_ch, ron, tsumo, kyoku, term]
     AlignedSlab<u32> step_stats_u32;  // [10]
+
+    // VR-2 20-channel Tier-0++ AIVAT slabs (allocated ONLY when enable_aivat_vr2=true; zero overhead otherwise!)
+    AlignedSlab<float> aivat_step_delta;  // [B, 4, 20] exact 1:1 CUDA VR-2 per-step scaled deltas
+    AlignedSlab<float>
+        aivat_kyoku_ch20;  // [B, 4, 20] per-kyoku accumulated scaled deltas (non-zero on kyoku_done)
 
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
     std::vector<i8> scratch_desc;  // [B * 125 * 16]
@@ -391,7 +1801,7 @@ struct CohortBuffers {
 
     PartitionBuffers part;
 
-    void init(int b, int tc_mult = 16) {
+    void init(int b, int tc_mult = 16, bool enable_aivat_vr2 = false) {
         batch = b;
         max_tc = b * tc_mult;
         tok_pub.allocate(
@@ -446,6 +1856,14 @@ struct CohortBuffers {
         riichi_opp_u8.allocate(static_cast<std::size_t>(b));
         win_opp_u8.allocate(static_cast<std::size_t>(b));
         step_stats_u32.allocate(10U);
+        if (enable_aivat_vr2) {
+            aivat_step_delta.allocate(
+                static_cast<std::size_t>(b) * 4U * static_cast<std::size_t>(kAivatChannels)
+            );
+            aivat_kyoku_ch20.allocate(
+                static_cast<std::size_t>(b) * 4U * static_cast<std::size_t>(kAivatChannels)
+            );
+        }
 
         scratch_desc.assign(static_cast<std::size_t>(b) * 125U * 16U, 0);
     }
@@ -489,6 +1907,32 @@ public:
     WorkPool& operator=(const WorkPool&) = delete;
 
     void parallel_for_dynamic(int total, int chunk, const std::function<void(int, int)>& fn) {
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+
+            explicit BusyGuard(std::atomic<bool>& f) : flag(f) {
+                bool expected = false;
+                if (!flag.compare_exchange_strong(
+                        expected,
+                        true,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire
+                    )) {
+                    throw std::logic_error(
+                        "WorkPool::parallel_for_dynamic: concurrent or nested reentrancy detected"
+                    );
+                }
+            }
+
+            ~BusyGuard() {
+                flag.store(false, std::memory_order_release);
+            }
+
+            BusyGuard(const BusyGuard&) = delete;
+            BusyGuard& operator=(const BusyGuard&) = delete;
+        };
+
+        const BusyGuard busy_guard(busy_);
         if (n_ <= 1 || total <= chunk) {
             fn(0, total);
             return;
@@ -523,6 +1967,7 @@ private:
     std::barrier<> done_b_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> busy_{false};
     std::atomic<int> next_{0};
     int total_ = 0;
     int chunk_ = 8;
@@ -540,7 +1985,9 @@ public:
         int rank = 0,
         int tc_mult = 16,
         bool privq_factorization_a = false,
-        int crn_group = 1
+        int crn_group = 1,
+        bool fork_per_seat_draw_queues = true,
+        bool enable_aivat_vr2 = false
     )
         : batch_(validate_positive("batch_per_cohort", batch_per_cohort)),
           num_cohorts_(validate_positive("num_cohorts", num_cohorts)),
@@ -548,6 +1995,8 @@ public:
           base_seed_(seed),
           rank_(rank),
           crn_group_(crn_group),
+          fork_per_seat_draw_queues_(fork_per_seat_draw_queues),
+          enable_aivat_vr2_(enable_aivat_vr2),
           pool_(
               num_threads > 0 ? num_threads
                               : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))
@@ -573,6 +2022,7 @@ public:
         ecfg_.rules = rules_;
         ecfg_.fused_riichi = true;
         ecfg_.crn_round_wall_key = true;
+        ecfg_.per_seat_draw_queues = false;
         meta_ = V72EncodeMeta{};
         meta_.privq_factorization_a = privq_factorization_a;
 
@@ -581,13 +2031,25 @@ public:
         deals_.resize(static_cast<std::size_t>(num_cohorts_));
         game_gen_.resize(static_cast<std::size_t>(num_cohorts_));
         bufs_.resize(static_cast<std::size_t>(num_cohorts_));
+        if (enable_aivat_vr2_) {
+            aivat_states_.resize(static_cast<std::size_t>(num_cohorts_));
+            aivat_kyoku_accum_.resize(static_cast<std::size_t>(num_cohorts_));
+        }
 
         for (int c = 0; c < num_cohorts_; ++c) {
             states_[c].resize(static_cast<std::size_t>(batch_));
             seeds_[c].resize(static_cast<std::size_t>(batch_));
             deals_[c].assign(static_cast<std::size_t>(batch_), 0U);
             game_gen_[c].assign(static_cast<std::size_t>(batch_), 0ULL);
-            bufs_[c].init(batch_, tc_mult_);
+            bufs_[c].init(batch_, tc_mult_, enable_aivat_vr2_);
+            if (enable_aivat_vr2_) {
+                aivat_states_[c].resize(static_cast<std::size_t>(batch_) * 4U);
+                aivat_kyoku_accum_[c].assign(
+                    static_cast<std::size_t>(batch_) * 4U *
+                        static_cast<std::size_t>(kAivatChannels),
+                    0.0F
+                );
+            }
         }
     }
 
@@ -623,6 +2085,9 @@ public:
                     bf.term_rank4.ptr[g * 4 + p] = 0;
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+                }
+                if (enable_aivat_vr2_) {
+                    reset_aivat_lane(cohort, g);
                 }
                 encode_game_into_scratch(cohort, g, encode_priv);
                 chunk_tc += bf.legal_counts.ptr[g];
@@ -691,6 +2156,9 @@ public:
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                 }
+                if (enable_aivat_vr2_) {
+                    reset_aivat_lane(cohort, g);
+                }
                 encode_game_into_scratch(cohort, g, encode_priv);
                 chunk_tc += bf.legal_counts.ptr[g];
             }
@@ -717,7 +2185,8 @@ public:
         bool encode_priv = true,
         bool auto_reset = true,
         bool skip_compact = false,
-        bool stop_at_kyoku = false
+        bool stop_at_kyoku = false,
+        bool compute_aivat = true
     ) {
         check_cohort(cohort);
         if (actions_ext == nullptr) {
@@ -728,6 +2197,7 @@ public:
         auto& dl = deals_[cohort];
         auto& gg = game_gen_[cohort];
         auto& bf = bufs_[cohort];
+        const bool do_aivat = enable_aivat_vr2_ && compute_aivat;
 
         std::atomic<u32> sum_stats[10];
         for (int i = 0; i < 10; ++i) {
@@ -761,6 +2231,9 @@ public:
                     for (int p = 0; p < 4; ++p) {
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
+                    if (enable_aivat_vr2_) {
+                        zero_aivat_lane_outputs(bf, g);
+                    }
                     bf.dead_cleared.ptr[g] = 1U;
                     continue;
                 }
@@ -783,6 +2256,9 @@ public:
                     for (int p = 0; p < 4; ++p) {
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
+                    if (enable_aivat_vr2_) {
+                        zero_aivat_lane_outputs(bf, g);
+                    }
                     bf.dead_cleared.ptr[g] = 1U;
                     continue;
                 }
@@ -795,6 +2271,7 @@ public:
                 const int pre_actor = static_cast<int>(s.current_player);
                 const int pre_round = static_cast<int>(s.round.round);
                 const int pre_honba = static_cast<int>(s.round.honba);
+                const int pre_live_wall = vr2_detail::compute_live_wall(s);
                 int pre_scores[4];
                 for (int p = 0; p < 4; ++p) {
                     pre_scores[p] = s.round.score[p];
@@ -819,11 +2296,25 @@ public:
                 bf.step_ron.ptr[g] = ron_ch;
                 bf.step_tsumo.ptr[g] = tsu_ch;
 
+                if (do_aivat) {
+                    AivatLaneState* av4 = aivat_states_[cohort].data() +
+                        static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+                    vr2_detail::aivat_pre_action_ura_4p(s, dl[g], act, av4);
+                }
+
                 step_with_seed(tables_, s, act, sd[g], dl[g], ecfg_);
 
+                const int post_live_wall = vr2_detail::compute_live_wall(s);
                 const bool td = s.terminated;
-                const bool kd = td || (static_cast<int>(s.round.round) != pre_round) ||
-                    (static_cast<int>(s.round.honba) != pre_honba);
+                const bool kd = vr2_detail::detect_kyoku_boundary(
+                    td,
+                    pre_round,
+                    pre_honba,
+                    pre_live_wall,
+                    static_cast<int>(s.round.round),
+                    static_cast<int>(s.round.honba),
+                    post_live_wall
+                );
 
                 bf.prev_actor_seat.ptr[g] = pre_actor;
                 bf.term_done.ptr[g] = td ? 1U : 0U;
@@ -845,6 +2336,53 @@ public:
                         static_cast<float>(s.round.score[p] - pre_scores[p]);
                 }
 
+                if (do_aivat) {
+                    const std::size_t g4c =
+                        static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
+                    AivatLaneState* av4 = aivat_states_[cohort].data() +
+                        static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+                    float* kacc = aivat_kyoku_accum_[cohort].data() + g4c;
+                    float* dst_step = bf.aivat_step_delta.ptr + g4c;
+                    float* dst_kyoku = bf.aivat_kyoku_ch20.ptr + g4c;
+
+                    float pre_scaled[4][kAivatChannels];
+                    for (int seat = 0; seat < kPlayers; ++seat) {
+                        for (int c = 0; c < kAivatChannels; ++c) {
+                            const float sc = av4[seat].accum[c] * kAivatRlChanScale[c];
+                            av4[seat].accum[c] = 0.0F;
+                            pre_scaled[seat][c] = sc;
+                            const std::size_t sc_idx =
+                                static_cast<std::size_t>(seat) * kAivatChannels +
+                                static_cast<std::size_t>(c);
+                            kacc[sc_idx] += sc;
+                            if (kd) {
+                                dst_kyoku[sc_idx] = kacc[sc_idx];
+                                kacc[sc_idx] = 0.0F;
+                            } else {
+                                dst_kyoku[sc_idx] = 0.0F;
+                            }
+                        }
+                    }
+
+                    if (!(stop_at_kyoku && kd)) {
+                        vr2_detail::aivat_observe_post_step_4p(tables_, s, dl[g], av4);
+                    }
+
+                    for (int seat = 0; seat < kPlayers; ++seat) {
+                        for (int c = 0; c < kAivatChannels; ++c) {
+                            const float post_sc = av4[seat].accum[c] * kAivatRlChanScale[c];
+                            av4[seat].accum[c] = 0.0F;
+                            const std::size_t sc_idx =
+                                static_cast<std::size_t>(seat) * kAivatChannels +
+                                static_cast<std::size_t>(c);
+                            dst_step[sc_idx] = pre_scaled[seat][c] + post_sc;
+                            kacc[sc_idx] += post_sc;
+                        }
+                    }
+                } else if (enable_aivat_vr2_) {
+                    reset_aivat_lane(cohort, g);
+                }
+
                 if (td) {
                     int order[4];
                     rank_order(s.round, order);
@@ -856,6 +2394,21 @@ public:
                         bf.is_terminated.ptr[g] = 0U;
                         bf.dead_cleared.ptr[g] = 0U;
                         bf.fork_frozen.ptr[g] = 0U;
+                        if (enable_aivat_vr2_) {
+                            // Sync keys to the freshly reset hanchan's opening deal so East-1's
+                            // pre-action deal never fires as post-action luck, while keeping this
+                            // tick's emitted aivat_step_delta & aivat_kyoku_ch20 intact!
+                            AivatLaneState* av4 = aivat_states_[cohort].data() +
+                                static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+                            vr2_detail::sync_aivat_lane_state(s, dl[g], av4);
+                            const std::size_t g4c = static_cast<std::size_t>(g) * 4U *
+                                static_cast<std::size_t>(kAivatChannels);
+                            std::memset(
+                                aivat_kyoku_accum_[cohort].data() + g4c,
+                                0,
+                                4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float)
+                            );
+                        }
                     } else {
                         bf.is_terminated.ptr[g] = 1U;
                         bf.dead_cleared.ptr[g] = 0U;
@@ -870,13 +2423,24 @@ public:
                         bf.term_rank4.ptr[g * 4 + p] = 0;
                     }
                     if (stop_at_kyoku && kd) {
+                        // B-1b pre-deal freeze contract: step_with_seed already advanced round
+                        // scores/winds/dealer/honba/kyotaku into kyoku k+1 AND dealt kyoku k+1's
+                        // random wall and private hands. Scrub all kyoku k+1 dealt private hands,
+                        // wall, and dora/ura indicators so frozen kyoku-end bootstrap reads ONLY
+                        // the pre-deal kyoku-end public match state (scores, round, honba,
+                        // kyotaku, winds, dealer) and NEVER leaks kyoku k+1's random deal.
                         bf.fork_frozen.ptr[g] = 1U;
+                        scrub_pre_deal_kyoku_state(s);
                     }
                 }
 
                 if (!s.terminated) {
-                    encode_game_into_scratch(cohort, g, encode_priv);
-                    chunk_tc += bf.legal_counts.ptr[g];
+                    if (stop_at_kyoku && bf.fork_frozen.ptr[g] != 0U) {
+                        encode_pre_deal_kyoku_frozen(cohort, g);
+                    } else {
+                        encode_game_into_scratch(cohort, g, encode_priv);
+                        chunk_tc += bf.legal_counts.ptr[g];
+                    }
                 } else {
                     // Zero dense descriptors + action IDs ONCE at termination transition
                     bf.legal_counts.ptr[g] = 0;
@@ -922,6 +2486,8 @@ public:
 
     // Encode only privileged + belief targets for the current state (used when rolling out with
     // encode_priv=false on low-vCPU containers and filling priv/belief asynchronously later).
+    // Pre-deal frozen kyoku-end lanes (fork_frozen[g] != 0, B-1b) are strictly zeroed so PrivQ
+    // fork bootstrap cannot read any kyoku k+1 dealt private hand, wall, or dora state.
     void encode_priv_only(int cohort) {
         check_cohort(cohort);
         const auto& st = states_[cohort];
@@ -929,6 +2495,10 @@ public:
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
             for (int g = lo; g < hi; ++g) {
                 if (st[g].terminated) {
+                    continue;
+                }
+                if (bf.fork_frozen.ptr[g] != 0U) {
+                    zero_priv_lane_outputs(bf, g);
                     continue;
                 }
                 encode_priv_extra_v72(
@@ -950,13 +2520,15 @@ public:
     // Commit-E P0.1 Cross-Kyoku CRN Fork Clone:
     // Copies `num_pairs` source games from `src_cohort` into `dst_cohort` as paired lanes
     // `(2*p, 2*p+1)` sharing the EXACT SAME fresh continuation seed so future kyoku walls match!
+    // `per_seat_draw_queues`: <0 inherits `fork_per_seat_draw_queues_` (default true), 0=off, >0=on.
     void clone_crn_pairs(
         int src_cohort,
         int dst_cohort,
         const i32* src_indices,
         int num_pairs,
         u64 pair_seed_base,
-        bool skip_compact = false
+        bool skip_compact = false,
+        int per_seat_draw_queues = -1
     ) {
         check_cohort(src_cohort);
         check_cohort(dst_cohort);
@@ -977,6 +2549,8 @@ public:
                 throw std::out_of_range("clone_crn_pairs: src_indices element out of range");
             }
         }
+        const bool use_ps =
+            (per_seat_draw_queues < 0) ? fork_per_seat_draw_queues_ : (per_seat_draw_queues != 0);
         const auto& sst = states_[src_cohort];
         const auto& sdl = deals_[src_cohort];
         auto& dst = states_[dst_cohort];
@@ -995,7 +2569,10 @@ public:
                 const int d0 = 2 * p;
                 const int d1 = 2 * p + 1;
                 dst[d0] = sst[sg];
-                dst[d1] = sst[sg];
+                if (use_ps) {
+                    vr2_detail::enable_per_seat_queues_on_state(tables_, rules_, dst[d0]);
+                }
+                dst[d1] = dst[d0];
                 dsd[d0] = pseed;
                 dsd[d1] = pseed;
                 ddl[d0] = sdl[sg];
@@ -1008,6 +2585,10 @@ public:
                 bf.term_done.ptr[d1] = 0U;
                 bf.kyoku_done.ptr[d0] = 0U;
                 bf.kyoku_done.ptr[d1] = 0U;
+                if (enable_aivat_vr2_) {
+                    reset_aivat_lane(dst_cohort, d0);
+                    reset_aivat_lane(dst_cohort, d1);
+                }
                 encode_game_into_scratch(dst_cohort, d0, false);
                 encode_game_into_scratch(dst_cohort, d1, false);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
@@ -1038,6 +2619,9 @@ public:
             bf.is_terminated.ptr[g] = 1U;
             bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
+            if (enable_aivat_vr2_) {
+                zero_aivat_lane_outputs(bf, g);
+            }
         }
         if (!skip_compact) {
             compact_descriptors(dst_cohort);
@@ -1145,7 +2729,8 @@ public:
         u64 pair_seed_base,
         bool encode_priv = true,
         int src_pair_offset = 0,
-        bool skip_compact = false
+        bool skip_compact = false,
+        int per_seat_draw_queues = -1
     ) {
         check_cohort(dst_cohort);
         if (src_pair_offset < 0 || num_pairs < 0 || num_pairs > batch_ / 2 ||
@@ -1155,6 +2740,8 @@ public:
                 "materialize_crn_forks: invalid num_pairs or src_pair_offset"
             );
         }
+        const bool use_ps =
+            (per_seat_draw_queues < 0) ? fork_per_seat_draw_queues_ : (per_seat_draw_queues != 0);
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
         auto& ddl = deals_[dst_cohort];
@@ -1171,7 +2758,10 @@ public:
                 const int d0 = 2 * p;
                 const int d1 = 2 * p + 1;
                 dst[d0] = fork_snaps_[static_cast<std::size_t>(src_p)];
-                dst[d1] = fork_snaps_[static_cast<std::size_t>(src_p)];
+                if (use_ps) {
+                    vr2_detail::enable_per_seat_queues_on_state(tables_, rules_, dst[d0]);
+                }
+                dst[d1] = dst[d0];
                 dsd[d0] = pseed;
                 dsd[d1] = pseed;
                 ddl[d0] = fork_snap_deals_[static_cast<std::size_t>(src_p)];
@@ -1184,6 +2774,10 @@ public:
                 bf.term_done.ptr[d1] = 0U;
                 bf.kyoku_done.ptr[d0] = 0U;
                 bf.kyoku_done.ptr[d1] = 0U;
+                if (enable_aivat_vr2_) {
+                    reset_aivat_lane(dst_cohort, d0);
+                    reset_aivat_lane(dst_cohort, d1);
+                }
                 encode_game_into_scratch(dst_cohort, d0, encode_priv);
                 encode_game_into_scratch(dst_cohort, d1, encode_priv);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
@@ -1213,6 +2807,9 @@ public:
             bf.is_terminated.ptr[g] = 1U;
             bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
+            if (enable_aivat_vr2_) {
+                zero_aivat_lane_outputs(bf, g);
+            }
         }
         if (!skip_compact) {
             compact_descriptors(dst_cohort);
@@ -1235,7 +2832,8 @@ public:
         int k_branches,
         u64 pair_seed_base,
         bool encode_priv = true,
-        bool skip_compact = false
+        bool skip_compact = false,
+        int per_seat_draw_queues = -1
     ) {
         check_cohort(dst_cohort);
         if (num_roots < 0 || k_branches < 1 ||
@@ -1258,6 +2856,8 @@ public:
                 );
             }
         }
+        const bool use_ps =
+            (per_seat_draw_queues < 0) ? fork_per_seat_draw_queues_ : (per_seat_draw_queues != 0);
 
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
@@ -1277,7 +2877,18 @@ public:
                 const int lane0 = i * k_branches;
                 for (int b = 0; b < k_branches; ++b) {
                     const int lane = lane0 + b;
-                    dst[lane] = snap_st;
+                    if (b == 0) {
+                        dst[lane0] = snap_st;
+                        if (use_ps) {
+                            vr2_detail::enable_per_seat_queues_on_state(
+                                tables_,
+                                rules_,
+                                dst[lane0]
+                            );
+                        }
+                    } else {
+                        dst[lane] = dst[lane0];
+                    }
                     dsd[lane] = pseed;
                     ddl[lane] = snap_dl;
                     bf.prev_actor_seat.ptr[lane] = static_cast<i32>(snap_st.current_player);
@@ -1298,6 +2909,9 @@ public:
                         bf.term_rank4.ptr[lane * 4 + p] = 0;
                         bf.rewards4.ptr[lane * 4 + p] = 0.0F;
                         bf.ds4_pts.ptr[lane * 4 + p] = 0.0F;
+                    }
+                    if (enable_aivat_vr2_) {
+                        reset_aivat_lane(dst_cohort, lane);
                     }
                     if (b == 0) {
                         encode_game_into_scratch(dst_cohort, lane0, encode_priv);
@@ -1337,6 +2951,9 @@ public:
             bf.dead_cleared.ptr[g] = 1U;
             bf.fork_frozen.ptr[g] = 0U;
             dst[g].terminated = true;
+            if (enable_aivat_vr2_) {
+                zero_aivat_lane_outputs(bf, g);
+            }
         }
         if (!skip_compact) {
             compact_descriptors(dst_cohort);
@@ -1344,6 +2961,243 @@ public:
             bf.actual_tc = total_tc.load(std::memory_order_relaxed);
             bf.overflow_count = 0;
         }
+    }
+
+    // VR-2 Channel-20 Imaginary Opening-Deal Reshuffle & PrivQ Packet Encoder:
+    // Reshuffles every newly-started kyoku in `cohort` (kyoku_done != 0 && term_done == 0, or all
+    // valid opening-deal lanes when only_kyoku_done=false) into `imag_deal_m` i.i.d. Philox-4x32-10
+    // 136-tile opening deals (plus the real opening deal as draw_idx=0 when include_real=true) and
+    // encodes [N_imag, 39, 112], [N_imag, 39, 128] (pad128), [N_imag, 39, 16] (priv_extra),
+    // [N_imag, 72] events_u32, and [N_imag] event_lens in parallel.
+    void materialize_imag_deals_into(
+        int cohort,
+        int imag_deal_m,
+        u64 seed,
+        ImagDealBatch& out,
+        bool include_real = false,
+        bool only_kyoku_done = true,
+        bool store_states = false
+    ) {
+        check_cohort(cohort);
+        if (imag_deal_m < 0 || (imag_deal_m == 0 && !include_real)) {
+            throw std::invalid_argument(
+                "materialize_imag_deals: imag_deal_m must be positive (or >= 0 with include_real)"
+            );
+        }
+        const auto& st = states_[cohort];
+        const auto& bf = bufs_[cohort];
+        std::vector<i32> gids;
+        gids.reserve(static_cast<std::size_t>(batch_));
+        for (int g = 0; g < batch_; ++g) {
+            if (only_kyoku_done && (bf.kyoku_done.ptr[g] == 0U || bf.term_done.ptr[g] != 0U)) {
+                continue;
+            }
+            if (!vr2_detail::is_valid_opening_deal_state(st[g])) {
+                continue;
+            }
+            gids.push_back(g);
+        }
+        const int n_kyoku = static_cast<int>(gids.size());
+        const std::int64_t stride64 =
+            static_cast<std::int64_t>(imag_deal_m) + (include_real ? 1LL : 0LL);
+        const std::int64_t n_imag64 = static_cast<std::int64_t>(n_kyoku) * stride64;
+        if (n_imag64 > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("materialize_imag_deals: n_kyoku * stride overflows int");
+        }
+        const int stride = static_cast<int>(stride64);
+        const int n_imag = static_cast<int>(n_imag64);
+        out.n_kyoku = n_kyoku;
+        out.n_imag = n_imag;
+        out.imag_deal_m = imag_deal_m;
+        out.include_real = include_real;
+        out.ensure(n_imag);
+        if (store_states) {
+            out.states.resize(static_cast<std::size_t>(n_imag));
+        } else {
+            out.states.clear();
+        }
+        if (n_imag == 0) {
+            return;
+        }
+        const u64 step_salt =
+            (static_cast<u64>(static_cast<u32>(cohort)) << 32U) ^ static_cast<u64>(n_kyoku);
+        pool_.parallel_for_dynamic(n_imag, 8, [&](int lo, int hi) {
+            for (int row = lo; row < hi; ++row) {
+                const int k = row / stride;
+                const int d = row - k * stride;
+                const int g = gids[static_cast<std::size_t>(k)];
+                const State& real_st = st[g];
+                const bool is_real = include_real && (d == 0);
+                const u32 draw_m = static_cast<u32>(include_real ? d : (d + 1));
+
+                State local_st;
+                const State* enc_st = &real_st;
+                if (!is_real) {
+                    vr2_detail::reshuffle_opening_deal_state(
+                        tables_,
+                        rules_,
+                        real_st,
+                        seed,
+                        step_salt,
+                        k,
+                        draw_m,
+                        local_st
+                    );
+                    enc_st = &local_st;
+                }
+                if (store_states) {
+                    out.states[static_cast<std::size_t>(row)] = *enc_st;
+                }
+                encode_imag_row(
+                    *enc_st,
+                    out,
+                    row,
+                    cohort,
+                    -1,
+                    g,
+                    static_cast<i32>(real_st.round.dealer),
+                    is_real ? 0 : static_cast<i32>(draw_m)
+                );
+            }
+        });
+    }
+
+    std::unique_ptr<ImagDealBatch> materialize_imag_deals(
+        int cohort,
+        int imag_deal_m,
+        u64 seed,
+        bool include_real = false,
+        bool only_kyoku_done = true,
+        bool store_states = false
+    ) {
+        auto out = std::make_unique<ImagDealBatch>();
+        materialize_imag_deals_into(
+            cohort,
+            imag_deal_m,
+            seed,
+            *out,
+            include_real,
+            only_kyoku_done,
+            store_states
+        );
+        return out;
+    }
+
+    // Rollout-wide lightweight kyoku-start capture for a single end-of-rollout TPU privq_ema pass.
+    void clear_imag_deals() noexcept {
+        imag_snaps_.clear();
+        imag_snap_meta_.clear();
+    }
+
+    int imag_deal_snap_count() const noexcept {
+        return static_cast<int>(imag_snaps_.size());
+    }
+
+    int capture_imag_deals(int cohort, int tick_meta = -1) {
+        check_cohort(cohort);
+        const auto& st = states_[cohort];
+        const auto& bf = bufs_[cohort];
+        int added = 0;
+        for (int g = 0; g < batch_; ++g) {
+            if (bf.kyoku_done.ptr[g] == 0U || bf.term_done.ptr[g] != 0U) {
+                continue;
+            }
+            const State& s = st[g];
+            if (!vr2_detail::is_valid_opening_deal_state(s)) {
+                continue;
+            }
+            imag_snaps_.push_back(s);
+            imag_snap_meta_.push_back(static_cast<i32>(cohort));
+            imag_snap_meta_.push_back(static_cast<i32>(g));
+            imag_snap_meta_.push_back(static_cast<i32>(tick_meta));
+            imag_snap_meta_.push_back(static_cast<i32>(s.round.dealer));
+            ++added;
+        }
+        return added;
+    }
+
+    ImagDealBatch& materialize_captured_imag_deals(
+        int imag_deal_m,
+        u64 seed,
+        bool include_real = true,
+        bool store_states = false
+    ) {
+        if (imag_deal_m < 0 || (imag_deal_m == 0 && !include_real)) {
+            throw std::invalid_argument(
+                "materialize_captured_imag_deals: imag_deal_m must be positive (or >= 0 with "
+                "include_real)"
+            );
+        }
+        const int n_kyoku = static_cast<int>(imag_snaps_.size());
+        const std::int64_t stride64 =
+            static_cast<std::int64_t>(imag_deal_m) + (include_real ? 1LL : 0LL);
+        const std::int64_t n_imag64 = static_cast<std::int64_t>(n_kyoku) * stride64;
+        if (n_imag64 > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error(
+                "materialize_captured_imag_deals: n_kyoku * stride overflows int"
+            );
+        }
+        const int stride = static_cast<int>(stride64);
+        const int n_imag = static_cast<int>(n_imag64);
+        auto& out = captured_imag_buf_;
+        out.n_kyoku = n_kyoku;
+        out.n_imag = n_imag;
+        out.imag_deal_m = imag_deal_m;
+        out.include_real = include_real;
+        out.ensure(n_imag);
+        if (store_states) {
+            out.states.resize(static_cast<std::size_t>(n_imag));
+        } else {
+            out.states.clear();
+        }
+        if (n_imag == 0) {
+            return out;
+        }
+        const u64 step_salt = 0x1A6DEA1ULL ^ static_cast<u64>(n_kyoku);
+        pool_.parallel_for_dynamic(n_imag, 8, [&](int lo, int hi) {
+            for (int row = lo; row < hi; ++row) {
+                const int k = row / stride;
+                const int d = row - k * stride;
+                const std::size_t ku = static_cast<std::size_t>(k);
+                const State& real_st = imag_snaps_[ku];
+                const i32 src_c = imag_snap_meta_[ku * 4U + 0U];
+                const i32 src_g = imag_snap_meta_[ku * 4U + 1U];
+                const i32 src_t = imag_snap_meta_[ku * 4U + 2U];
+                const i32 dealer = imag_snap_meta_[ku * 4U + 3U];
+                const bool is_real = include_real && (d == 0);
+                const u32 draw_m = static_cast<u32>(include_real ? d : (d + 1));
+
+                State local_st;
+                const State* enc_st = &real_st;
+                if (!is_real) {
+                    vr2_detail::reshuffle_opening_deal_state(
+                        tables_,
+                        rules_,
+                        real_st,
+                        seed,
+                        step_salt,
+                        k,
+                        draw_m,
+                        local_st
+                    );
+                    enc_st = &local_st;
+                }
+                if (store_states) {
+                    out.states[static_cast<std::size_t>(row)] = *enc_st;
+                }
+                encode_imag_row(
+                    *enc_st,
+                    out,
+                    row,
+                    src_c,
+                    src_t,
+                    src_g,
+                    dealer,
+                    is_real ? 0 : static_cast<i32>(draw_m)
+                );
+            }
+        });
+        return out;
     }
 
     // Wave-8 Host-side maj/min partition pack (AVX-512 memcpy in ~30us vs 235us/step TPU gather_fusion!).
@@ -1777,7 +3631,99 @@ public:
         return crn_group_;
     }
 
+    bool fork_per_seat_draw_queues() const noexcept {
+        return fork_per_seat_draw_queues_;
+    }
+
+    bool enable_aivat_vr2() const noexcept {
+        return enable_aivat_vr2_;
+    }
+
 private:
+    static void zero_aivat_lane_outputs(CohortBuffers& bf, int g) noexcept {
+        const std::size_t off =
+            static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
+        const std::size_t bytes = 4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float);
+        if (bf.aivat_step_delta.ptr != nullptr) {
+            std::memset(bf.aivat_step_delta.ptr + off, 0, bytes);
+        }
+        if (bf.aivat_kyoku_ch20.ptr != nullptr) {
+            std::memset(bf.aivat_kyoku_ch20.ptr + off, 0, bytes);
+        }
+    }
+
+    void reset_aivat_lane(int cohort, int g) noexcept {
+        AivatLaneState* av4 = aivat_states_[cohort].data() +
+            static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+        vr2_detail::sync_aivat_lane_state(states_[cohort][g], deals_[cohort][g], av4);
+        const std::size_t off =
+            static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
+        std::memset(
+            aivat_kyoku_accum_[cohort].data() + off,
+            0,
+            4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float)
+        );
+        zero_aivat_lane_outputs(bufs_[cohort], g);
+    }
+
+    void encode_imag_row(
+        const State& s,
+        ImagDealBatch& out,
+        int row,
+        i32 cohort_id,
+        i32 tick_id,
+        i32 game_id,
+        i32 seat_id,
+        i32 draw_idx_val
+    ) const noexcept {
+        const std::size_t ru = static_cast<std::size_t>(row);
+        out.cohort_ids.ptr[ru] = cohort_id;
+        out.tick_ids.ptr[ru] = tick_id;
+        out.game_ids.ptr[ru] = game_id;
+        out.seat_ids.ptr[ru] = seat_id;
+        out.draw_idx.ptr[ru] = draw_idx_val;
+
+        u16* pub_dst = out.tok_pub_u16.ptr + ru * static_cast<std::size_t>(kTpuTokenFloatsV72);
+        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, nullptr);
+        u16* pad_dst = out.tok_pub_pad128_u16.ptr + ru * 39U * 128U;
+        for (int r = 0; r < 39; ++r) {
+            u16* row_dst = pad_dst + static_cast<std::size_t>(r) * 128U;
+            std::memcpy(
+                row_dst,
+                pub_dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
+                static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(u16)
+            );
+            std::memset(
+                row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
+                0,
+                static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(u16)
+            );
+        }
+        encode_priv_extra_v72(
+            tables_,
+            s,
+            out.priv_extra_u16.ptr +
+                ru * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
+            nullptr,
+            nullptr,
+            nullptr,
+            &rules_,
+            meta_.privq_factorization_a
+        );
+        u32* ev_dst = out.events_u32.ptr + ru * 72U;
+        PublicEventV72 ev_tmp[kMaxEventsV72];
+        const int ev_len = encode_public_events_v72(s, ev_tmp);
+        out.event_lens.ptr[ru] = ev_len;
+        for (int i = 0; i < ev_len; ++i) {
+            u32 bits = 0U;
+            std::memcpy(&bits, &ev_tmp[i], sizeof(u32));
+            ev_dst[i] = bits;
+        }
+        for (int i = ev_len; i < kMaxEventsV72; ++i) {
+            ev_dst[i] = 0U;
+        }
+    }
+
     void reset_lane_crn(
         int cohort,
         int g,
@@ -1806,12 +3752,7 @@ private:
         }
     }
 
-    void pack_flat_part_payload(
-        const CohortBuffers& bf,
-        FlatPartBuffer& fb,
-        int n_maj,
-        int n_min
-    ) noexcept {
+    void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) {
         const auto& L = fb.layout;
         const int b_maj = L.b_maj;
         const int b_min = L.b_min;
@@ -1943,6 +3884,107 @@ private:
         if (c < 0 || c >= num_cohorts_) {
             throw std::out_of_range("Invalid cohort index");
         }
+    }
+
+    static void scrub_pre_deal_kyoku_state(State& s) noexcept {
+        std::memset(s.players.hand, 0, sizeof(s.players.hand));
+        std::memset(s.players.hand_with_red, 0, sizeof(s.players.hand_with_red));
+        std::fill_n(
+            &s.players.hand_ids[0][0],
+            static_cast<std::size_t>(kPlayers * kMaxHandTiles),
+            static_cast<i8>(-1)
+        );
+        std::memset(s.players.can_win, 0, sizeof(s.players.can_win));
+        std::memset(s.players.has_yaku, 0, sizeof(s.players.has_yaku));
+        std::memset(s.players.fan, 0, sizeof(s.players.fan));
+        std::memset(s.players.fu, 0, sizeof(s.players.fu));
+        std::memset(s.players.legal_action_mask, 0, sizeof(s.players.legal_action_mask));
+        std::memset(s.legal_action_mask, 0, sizeof(s.legal_action_mask));
+        std::fill_n(s.round.deck, static_cast<std::size_t>(kPhysicalTiles), static_cast<i8>(-1));
+        std::fill_n(
+            s.round.dora_indicators,
+            static_cast<std::size_t>(kMaxDoraIndicators),
+            static_cast<i8>(-1)
+        );
+        std::fill_n(
+            s.round.ura_dora_indicators,
+            static_cast<std::size_t>(kMaxDoraIndicators),
+            static_cast<i8>(-1)
+        );
+        s.round.round_step = 0;
+        s.round.next_deck_ix = kFirstDrawIndex;
+        s.round.last_deck_ix = kDeadWallTiles;
+        s.round.n_kan_doras = 0;
+        s.round.last_draw = -1;
+        s.round.last_player = -1;
+        s.round.target = -1;
+    }
+
+    static void zero_priv_lane_outputs(CohortBuffers& bf, int g) noexcept {
+        const std::size_t gu = static_cast<std::size_t>(g);
+        std::memset(
+            bf.priv_extra.ptr +
+                gu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
+            0,
+            static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
+        );
+        std::memset(bf.b1_cd1_u8.ptr + gu * 4U * 37U, 0, 4U * 37U);
+        std::memset(bf.b2_wait_u64.ptr + gu * 3U, 0, 3U * sizeof(u64));
+        std::memset(bf.b2_danger_u64.ptr + gu * 3U, 0, 3U * sizeof(u64));
+    }
+
+    void encode_pre_deal_kyoku_frozen(int cohort, int g) noexcept {
+        const State& s = states_[cohort][g];
+        auto& bf = bufs_[cohort];
+        const std::size_t gu = static_cast<std::size_t>(g);
+
+        bf.actor_seat.ptr[g] = static_cast<i32>(s.current_player);
+        for (int p = 0; p < 4; ++p) {
+            bf.scores4.ptr[g * 4 + p] = s.round.score[p];
+        }
+        bf.game_wall_seed.ptr[g] = seeds_[cohort][g];
+        bf.quad_gen.ptr[g] = static_cast<i32>(game_gen_[cohort][g] & 0x7FFFFFFFULL);
+        bf.round_key.ptr[g] =
+            (static_cast<i32>(s.round.round) << 8) | std::min(static_cast<int>(s.round.honba), 255);
+        bf.round_dealer.ptr[g] = static_cast<i32>(s.round.dealer);
+        int init_d = 0;
+        for (int p = 0; p < 4; ++p) {
+            if (s.round.init_wind[p] == 0) {
+                init_d = p;
+                break;
+            }
+        }
+        bf.init_dealer.ptr[g] = init_d;
+        bf.kyotaku.ptr[g] = static_cast<i32>(s.round.kyotaku);
+
+        u16* pub_dst = bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72);
+        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, true, pub_dst, nullptr);
+        u16* pad_dst = bf.tok_pub_pad128.ptr + gu * 39U * 128U;
+        for (int r = 0; r < 39; ++r) {
+            u16* row_dst = pad_dst + static_cast<std::size_t>(r) * 128U;
+            std::memcpy(
+                row_dst,
+                pub_dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
+                static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(u16)
+            );
+            std::memset(
+                row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
+                0,
+                static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(u16)
+            );
+        }
+
+        zero_priv_lane_outputs(bf, g);
+
+        std::memset(bf.events_u32.ptr + gu * 72U, 0, 72U * sizeof(u32));
+        bf.event_lens.ptr[g] = 0;
+
+        bf.legal_counts.ptr[g] = 0;
+        bf.call_opp_u8.ptr[g] = 0U;
+        bf.riichi_opp_u8.ptr[g] = 0U;
+        bf.win_opp_u8.ptr[g] = 0U;
+        std::memset(bf.desc_bk.ptr + gu * 32U * 16U, 0, 32U * 16U);
+        std::fill_n(bf.cand_action_id_bk.ptr + gu * 32U, 32U, -1);
     }
 
     void encode_game_into_scratch(int cohort, int g, bool encode_priv) noexcept {
@@ -2197,6 +4239,8 @@ private:
     u64 base_seed_ = 1ULL;
     int rank_ = 0;
     int crn_group_ = 1;
+    bool fork_per_seat_draw_queues_ = true;
+    bool enable_aivat_vr2_ = false;
     WorkPool pool_;
 
     std::vector<std::vector<State>> states_;
@@ -2204,10 +4248,15 @@ private:
     std::vector<std::vector<u32>> deals_;
     std::vector<std::vector<u64>> game_gen_;
     std::vector<CohortBuffers> bufs_;
+    std::vector<std::vector<AivatLaneState>> aivat_states_;  // [C][B * 4] when enable_aivat_vr2_
+    std::vector<std::vector<float>> aivat_kyoku_accum_;  // [C][B * 4 * 20] when enable_aivat_vr2_
     std::vector<State> fork_snaps_;
     std::vector<u32> fork_snap_deals_;
     std::vector<i32> fork_snap_live_walls_;
     std::vector<i32> fork_snap_meta_;  // [N * 4]: (src_cohort, game_idx, tick_meta, live_wall)
+    std::vector<State> imag_snaps_;
+    std::vector<i32> imag_snap_meta_;  // [N * 4]: (src_cohort, game_idx, tick_meta, dealer)
+    ImagDealBatch captured_imag_buf_;
     int raw_k_default_k_ = 4;
     std::vector<std::unique_ptr<RawKFlatBuffer>> raw_k_bufs_;
 };

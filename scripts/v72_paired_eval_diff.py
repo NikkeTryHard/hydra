@@ -164,23 +164,8 @@ def main() -> int:
     mean_a = sum(float(x) for x in va) / n
     mean_b = sum(float(x) for x in vb) / n
     mean_d = sum(diffs) / n
-    var_d = sum((d - mean_d) ** 2 for d in diffs) / max(1, n - 1)
-    se_d = math.sqrt(var_d / n)
-    df = max(1, n - 1)
-    t_stat = (mean_d / se_d) if se_d > 1.0e-12 else 0.0
-    t_crit = _student_t_crit_95(df)
-    p2 = _student_t_p_2sided(t_stat, df)
-    ci_lo = mean_d - t_crit * se_d
-    ci_hi = mean_d + t_crit * se_d
 
-    var_a = sum((float(x) - mean_a) ** 2 for x in va) / max(1, n - 1)
-    var_b = sum((float(x) - mean_b) ** 2 for x in vb) / max(1, n - 1)
-    unpaired_se = math.sqrt((var_a + var_b) / n)
-    corr = sum(
-        (float(a) - mean_a) * (float(b) - mean_b) for a, b in zip(va, vb, strict=True)
-    ) / max(1.0e-12, math.sqrt(max(1.0e-12, var_a * var_b)) * max(1, n - 1))
-
-    out = {
+    out: dict[str, object] = {
         "field": field,
         "paired_groups": n,
         "seed": da.get("seed"),
@@ -189,18 +174,54 @@ def main() -> int:
         "mean_a_pl120": round(mean_a, 4),
         "mean_b_pl120": round(mean_b, 4),
         "paired_diff_pl120": round(mean_d, 4),
-        "paired_se_pl120": round(se_d, 4),
-        "unpaired_se_pl120": round(unpaired_se, 4),
-        "pairing_vr_factor": round((unpaired_se / max(se_d, 1.0e-12)) ** 2, 3),
-        "pair_corr": round(corr, 4),
-        "ci95_lo_pl120": round(ci_lo, 4),
-        "ci95_hi_pl120": round(ci_hi, 4),
-        "student_t_df": df,
-        "student_t_crit95": round(t_crit, 4),
-        "t_stat": round(t_stat, 3),
-        "z_score": round(t_stat, 3),
-        "p_two_sided": round(p2, 6),
     }
+    if n < 2:
+        out.update(
+            {
+                "paired_se_pl120": None,
+                "unpaired_se_pl120": None,
+                "pairing_vr_factor": None,
+                "pair_corr": None,
+                "ci95_lo_pl120": None,
+                "ci95_hi_pl120": None,
+                "student_t_df": None,
+                "student_t_crit95": None,
+                "t_stat": None,
+                "z_score": None,
+                "p_two_sided": None,
+            }
+        )
+    else:
+        var_d = sum((d - mean_d) ** 2 for d in diffs) / (n - 1)
+        se_d = math.sqrt(var_d / n)
+        df = n - 1
+        t_stat = (mean_d / se_d) if se_d > 1.0e-12 else 0.0
+        t_crit = _student_t_crit_95(df)
+        p2 = _student_t_p_2sided(t_stat, df)
+        ci_lo = mean_d - t_crit * se_d
+        ci_hi = mean_d + t_crit * se_d
+
+        var_a = sum((float(x) - mean_a) ** 2 for x in va) / (n - 1)
+        var_b = sum((float(x) - mean_b) ** 2 for x in vb) / (n - 1)
+        unpaired_se = math.sqrt((var_a + var_b) / n)
+        corr = sum(
+            (float(a) - mean_a) * (float(b) - mean_b) for a, b in zip(va, vb, strict=True)
+        ) / max(1.0e-12, math.sqrt(max(1.0e-12, var_a * var_b)) * (n - 1))
+        out.update(
+            {
+                "paired_se_pl120": round(se_d, 4),
+                "unpaired_se_pl120": round(unpaired_se, 4),
+                "pairing_vr_factor": round((unpaired_se / max(se_d, 1.0e-12)) ** 2, 3),
+                "pair_corr": round(corr, 4),
+                "ci95_lo_pl120": round(ci_lo, 4),
+                "ci95_hi_pl120": round(ci_hi, 4),
+                "student_t_df": df,
+                "student_t_crit95": round(t_crit, 4),
+                "t_stat": round(t_stat, 3),
+                "z_score": round(t_stat, 3),
+                "p_two_sided": round(p2, 6),
+            }
+        )
     print(json.dumps(out, indent=2))
     return 0
 

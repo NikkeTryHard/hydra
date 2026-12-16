@@ -21,7 +21,9 @@
 //   Phase 3c on the long scoreboard.
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 #include "fast_hand.hpp"
 #include "game_view.hpp"
@@ -996,6 +998,35 @@ struct FastObsLoader {
     DeviceBatch batch;
 };
 
+template <typename Fn>
+void configure_cuda_attr_once_per_device(
+    std::atomic<std::uint64_t>& dev_mask,
+    Fn&& configure
+) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return;
+    }
+    const bool trackable = (dev < 64);
+    const std::uint64_t bit =
+        trackable ? (std::uint64_t{1} << static_cast<unsigned int>(dev)) : 0ULL;
+    if (trackable && (dev_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    const cudaError_t err = configure();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+    if (trackable) {
+        dev_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
 }  // namespace
 
 void launch_observe_state(
@@ -1005,15 +1036,14 @@ void launch_observe_state(
     Tables tables,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             observe_warp_kernel<StateObsLoader>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kWarpsPerBlock);
@@ -1031,15 +1061,14 @@ void launch_observe_fast(
     Tables tables,
     cudaStream_t stream
 ) {
-    static bool configured = false;
-    if (!configured) {
-        (void)cudaFuncSetAttribute(
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    configure_cuda_attr_once_per_device(configured_mask, []() noexcept {
+        return cudaFuncSetAttribute(
             observe_warp_kernel<FastObsLoader>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
-        configured = true;
-    }
+    });
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
         static_cast<unsigned int>(kWarpsPerBlock);

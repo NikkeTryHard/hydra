@@ -157,9 +157,26 @@ def ensure_aivat_binary(build_dir: Path) -> Path:
     """Build scripts/aivat_mjai_scorer.cu -> build/hydra3/aivat_mjai_scorer if missing or stale."""
     src = SCRIPTS_DIR / "aivat_mjai_scorer.cu"
     out_bin = build_dir / "aivat_mjai_scorer"
-    if out_bin.exists() and out_bin.stat().st_mtime >= src.stat().st_mtime:
-        return out_bin
     hcpp = build_dir / "hydra3_cpp"
+    linked_libs = [
+        hcpp / "libhydra3_v71_rl_host.a",
+        hcpp / "libhydra3_nn.a",
+        hcpp / "libhydra3_v72_kernels.a",
+        *(
+            [hcpp / "libhydra3_v72_cutlass_sm90a.a"]
+            if (hcpp / "libhydra3_v72_cutlass_sm90a.a").is_file()
+            else []
+        ),
+        hcpp / "libhydra3_v8_kernels.a",
+        hcpp / "libhydra3_device_profile.a",
+        build_dir / "mahcu" / "cuda" / "libmahcu_cuda.a",
+        build_dir / "mahcu" / "libmahcu_rules.a",
+        hcpp / "libhydra3_host.a",
+        hcpp / "libhydra3_build_info.a",
+    ]
+    dep_mtimes = [src.stat().st_mtime, *(p.stat().st_mtime for p in linked_libs if p.exists())]
+    if out_bin.exists() and out_bin.stat().st_mtime >= max(dep_mtimes):
+        return out_bin
     cmd = [
         "clang++",
         "-std=c++23",
@@ -182,20 +199,7 @@ def ensure_aivat_binary(build_dir: Path) -> Path:
         "-L/opt/cuda/targets/x86_64-linux/lib",
         "-Wl,-rpath,/opt/cuda/targets/x86_64-linux/lib",
         "-fuse-ld=mold",
-        str(hcpp / "libhydra3_v71_rl_host.a"),
-        str(hcpp / "libhydra3_nn.a"),
-        str(hcpp / "libhydra3_v72_kernels.a"),
-        *(
-            [str(hcpp / "libhydra3_v72_cutlass_sm90a.a")]
-            if (hcpp / "libhydra3_v72_cutlass_sm90a.a").is_file()
-            else []
-        ),
-        str(hcpp / "libhydra3_v8_kernels.a"),
-        str(hcpp / "libhydra3_device_profile.a"),
-        str(build_dir / "mahcu" / "cuda" / "libmahcu_cuda.a"),
-        str(build_dir / "mahcu" / "libmahcu_rules.a"),
-        str(hcpp / "libhydra3_host.a"),
-        str(hcpp / "libhydra3_build_info.a"),
+        *(str(p) for p in linked_libs),
         "-lcudart",
         "-lcublas",
         "-lcublasLt",

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "hydra3/v71/mjai_rung1_bridge.hpp"
+#include "hydra3/v72/agari_order_certified.hpp"
 #include "hydra3/v72/v72_bnet.hpp"
 #include "hydra3/v72/v72_config.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
@@ -40,7 +41,7 @@ namespace {
 
 constexpr std::uint8_t kUnsetSeat = 255U;
 constexpr std::uint32_t kUnsetSlot = std::numeric_limits<std::uint32_t>::max();
-constexpr std::uint64_t kMaxSlot = static_cast<std::uint64_t>(kUnsetSlot) - 1ULL;
+constexpr std::uint64_t kMaxSlot = 4096ULL;
 
 struct ServeV72Options {
     std::string gpu_target;
@@ -357,6 +358,7 @@ std::string format_override_log_jsonl(
 
 struct SlotPonHist {
     std::uint16_t pon_pos[4][34];
+    std::uint8_t pon_has_red[4][34];  // 0=black-5/no-red hand pon, 1=hand red-5 pon, 2=unseen
 
     SlotPonHist() {
         reset();
@@ -366,6 +368,7 @@ struct SlotPonHist {
         for (int p = 0; p < 4; ++p) {
             for (int f = 0; f < 34; ++f) {
                 pon_pos[p][f] = 0xFFFFU;
+                pon_has_red[p][f] = 2U;
             }
         }
     }
@@ -374,12 +377,19 @@ struct SlotPonHist {
         for (int p = 0; p < mahcu::kPlayers; ++p) {
             const int ml = std::clamp<int>(pub.meld_len[p], 0, mahcu::kMaxMelds);
             for (int m = 0; m < ml; ++m) {
-                if (pub.meld_kind[p][m] == 5U) {  // Pon: remember original call history position
-                    const int f = std::clamp<int>(pub.meld_faces[p][m][0], 0, 33);
-                    if (pon_pos[p][f] == 0xFFFFU) {
-                        pon_pos[p][f] = pub.meld_call_pos[p][m];
-                    }
+                if (pub.meld_kind[p][m] != 5U) {  // Only Pon needs original call history & red-5
+                    continue;
                 }
+                const int f = std::clamp<int>(pub.meld_faces[p][m][0], 0, 33);
+                if (pon_pos[p][f] != 0xFFFFU) {
+                    continue;
+                }
+                pon_pos[p][f] = pub.meld_call_pos[p][m];
+                const int cs = std::clamp<int>(pub.meld_called_slot[p][m], 0, 2);
+                const bool hand_red = (cs != 0 && pub.meld_red[p][m][0] != 0U) ||
+                    (cs != 1 && pub.meld_red[p][m][1] != 0U) ||
+                    (cs != 2 && pub.meld_red[p][m][2] != 0U);
+                pon_has_red[p][f] = hand_red ? 1U : 0U;
             }
         }
     }
@@ -534,7 +544,11 @@ mahcu::State mahcu_state_from_mjai_public_v72(
             const int mact = mahcu::meld_action(mw);
             if (pub.meld_kind[p][m] == 8U) {  // Kakan: emit original Pon event + Kakan upgrade!
                 const std::uint16_t orig_pos = find_kakan_pon_pos(pub, pon_hist_opt, p, m);
-                const bool has_red = mahcu::meld_contains_red(mw);
+                const int kf = std::clamp<int>(pub.meld_faces[p][m][0], 0, 33);
+                const bool has_red =
+                    (pon_hist_opt != nullptr && pon_hist_opt->pon_has_red[p][kf] != 2U)
+                    ? (pon_hist_opt->pon_has_red[p][kf] != 0U)
+                    : mahcu::meld_contains_red(mw);
                 const auto pon_act =
                     static_cast<std::int8_t>(has_red ? mahcu::kActionPonRed : mahcu::kActionPon);
                 evs.push_back({orig_pos, 2U, static_cast<std::int8_t>(p), pon_act, -1});
@@ -626,6 +640,23 @@ struct JsonCursor {
         return val;
     }
 
+    std::int64_t i64(std::int64_t lo, std::int64_t hi) {
+        ws();
+        const std::size_t st = pos;
+        if (pos < sv.size() && sv[pos] == '-') {
+            ++pos;
+        }
+        while (pos < sv.size() && std::isdigit(static_cast<unsigned char>(sv[pos])) != 0) {
+            ++pos;
+        }
+        std::int64_t val = 0;
+        const auto res = std::from_chars(sv.data() + st, sv.data() + pos, val);
+        if (res.ec != std::errc{} || res.ptr != sv.data() + pos || val < lo || val > hi) {
+            throw std::runtime_error("mjai-serve-v72 invalid integer");
+        }
+        return val;
+    }
+
     std::string_view skip_val() {
         ws();
         const std::size_t st = pos;
@@ -710,11 +741,11 @@ RiichiDevClockV72 parse_time_obj(JsonCursor& c) {
         const std::string k = c.str();
         c.expect(':');
         if (k == "grace_ms") {
-            t.grace_ms = static_cast<int>(c.u64(600000ULL));
+            t.grace_ms = static_cast<int>(std::max<std::int64_t>(0, c.i64(-600000LL, 600000LL)));
         } else if (k == "bank_ms") {
-            t.bank_ms = static_cast<int>(c.u64(600000ULL));
+            t.bank_ms = static_cast<int>(std::max<std::int64_t>(0, c.i64(-600000LL, 600000LL)));
         } else if (k == "deadline_ms") {
-            t.deadline_ms = static_cast<int>(c.u64(600000ULL));
+            t.deadline_ms = static_cast<int>(std::max<std::int64_t>(0, c.i64(-600000LL, 600000LL)));
         } else {
             (void)c.skip_val();
         }
@@ -772,6 +803,40 @@ void free_dev(T*& ptr) noexcept {
     }
 }
 
+struct R0AgariCertOutcome {
+    int forced_action = -1;  // kActionTsumo or kActionRon on CertTop, else -1
+    bool forbid_tsumo = false;  // true on Tsumo-only CertBottom with live_wall > 0
+};
+
+R0AgariCertOutcome evaluate_agari_cert(
+    const mahcu::State& root_state,
+    const mahcu::Tables& tables_view
+) noexcept {
+    R0AgariCertOutcome out{};
+    const bool can_tsumo = (root_state.legal_action_mask[mahcu::kActionTsumo] != 0U);
+    const bool can_ron = (root_state.legal_action_mask[mahcu::kActionRon] != 0U);
+    if (!can_tsumo && !can_ron) {
+        return out;
+    }
+    V72OorasuState oo{};
+    float rows4[4]{};
+    float cols37[37]{};
+    v72_extract_public_search_state(root_state, tables_view, oo, rows4, cols37);
+    if (can_tsumo && oo.tsumo_cert == static_cast<std::uint8_t>(AgariCert::CertTop)) {
+        out.forced_action = mahcu::kActionTsumo;
+        return out;
+    }
+    if (can_ron && oo.ron_cert == static_cast<std::uint8_t>(AgariCert::CertTop)) {
+        out.forced_action = mahcu::kActionRon;
+        return out;
+    }
+    if (can_tsumo && oo.live_wall > 0U &&
+        oo.tsumo_cert == static_cast<std::uint8_t>(AgariCert::CertBottom)) {
+        out.forbid_tsumo = true;
+    }
+    return out;
+}
+
 // Lightweight B=1 policy-only runner used when search_rung <= 0 (and no override log), avoiding
 // full Rung-1..5 multi-world search workspaces, rollout batches, and ponder thread allocation.
 class Rung0Runner {
@@ -790,6 +855,7 @@ public:
     void init(const V72ModelConfig& acfg, const mahcu::TableSet& tables) {
         free_all();
         try {
+            tables_view_ = tables.view;
             mahcu::EngineConfig ecfg{};
             ecfg.fused_riichi = true;
             batch_ = std::make_unique<mahcu::CudaBatch>(tables.view, ecfg, 1, 72701ULL, false);
@@ -826,7 +892,17 @@ public:
         }
     }
 
-    int infer_action(const mahcu::State& root_state, const V72ModelParams& actor) {
+    int infer_action(
+        const mahcu::State& root_state,
+        const V72ModelParams& actor,
+        bool enable_agari_certified
+    ) {
+        const R0AgariCertOutcome cert = enable_agari_certified
+            ? evaluate_agari_cert(root_state, tables_view_)
+            : R0AgariCertOutcome{};
+        if (cert.forced_action >= 0) {
+            return cert.forced_action;
+        }
         batch_->upload_state_broadcast_async(root_state, 1, stream_);
         mahcu::PacketV72DenseViews pv{};
         pv.tok_v71_bf16 = d_tok71_;
@@ -920,18 +996,27 @@ public:
             "mjai r0 logits d2h"
         );
         ck_cuda(cudaStreamSynchronize(stream_), "mjai r0 fwd sync");
-        int best_i = 0;
-        float best_v = h_logits[0];
-        for (int idx = 1; idx < num_act; ++idx) {
-            if (h_logits[static_cast<std::size_t>(idx)] > best_v) {
-                best_v = h_logits[static_cast<std::size_t>(idx)];
+        int best_i = -1;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int idx = 0; idx < num_act; ++idx) {
+            const int cand_act = static_cast<int>(h_desc_c[static_cast<std::size_t>(idx) * 16U]);
+            if (cert.forbid_tsumo && num_act >= 2 && cand_act == mahcu::kActionTsumo) {
+                continue;
+            }
+            const float lv = h_logits[static_cast<std::size_t>(idx)];
+            if (best_i < 0 || lv > best_v) {
+                best_v = lv;
                 best_i = idx;
             }
+        }
+        if (best_i < 0) {
+            best_i = 0;
         }
         return static_cast<int>(h_desc_c[static_cast<std::size_t>(best_i) * 16U]);
     }
 
 private:
+    mahcu::Tables tables_view_{};
     std::unique_ptr<mahcu::CudaBatch> batch_;
     V72ModelWorkspace ws_;
     cudaStream_t stream_ = nullptr;
@@ -1109,7 +1194,8 @@ public:
             } else if (k == "bank_consumed_ms") {
                 ack_bank_consumed_ms = static_cast<int>(c.u64(600000ULL));
             } else if (k == "bank_ms") {
-                ack_bank_ms = static_cast<int>(c.u64(600000ULL));
+                ack_bank_ms =
+                    static_cast<int>(std::max<std::int64_t>(0, c.i64(-600000LL, 600000LL)));
             } else if (k == "events" || k == "events_delta") {
                 c.ws();
                 ev = (c.pos < c.sv.size() && c.sv[c.pos] == '"') ? c.str()
@@ -1208,6 +1294,9 @@ public:
             return true;
         }
         if (op == "set_player_ids") {
+            if (pids.size() > static_cast<std::size_t>(kMaxSlot) + 1U) {
+                throw std::runtime_error("mjai-serve-v72: set_player_ids exceeds kMaxSlot");
+            }
             slots_.assign(pids.size(), kUnsetSeat);
             slot_pon_hist_.assign(pids.size(), SlotPonHist{});
             for (std::size_t i = 0U; i < pids.size(); ++i) {
@@ -1311,7 +1400,7 @@ private:
                     mahcu_state_from_mjai_public_v72(pub, tables_.view, &slot_pon_hist_[st.slot]);
                 int best_mahcu_action = 0;
                 if (use_r0_fast_) {
-                    best_mahcu_action = r0_.infer_action(mst, actor_);
+                    best_mahcu_action = r0_.infer_action(mst, actor_, opt_.agari_certified);
                 } else {
                     const auto pcfg = make_ponder_cfg(&st.clock, mst.round.round >= 7);
                     const auto sr = ponder_.search_or_hit(

@@ -36,160 +36,237 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
 
 }  // namespace
 
+// Canonical SimBaV2 hyperspherical LERP block (arXiv:2502.15280 Sec. 4.1):
+//   x_hat = L2Norm(x_in), r_hat = L2Norm(residual_in),
+//   y = (1 - alpha) * x_hat + alpha * r_hat, out = L2Norm(y).
 __global__ void __launch_bounds__(kBlockThreads, 4) v8_simbav2_block_fwd_kernel(
-    const __nv_bfloat16* __restrict__ x_in,
-    const __nv_bfloat16* __restrict__ residual_in,
-    const float* __restrict__ alpha_f32,
-    __nv_bfloat16* __restrict__ out,
-    float* __restrict__ rstd_out,
-    int batch,
-    int width,
-    float eps,
-    float lerp_alpha_init
+    SimBaV2Config cfg,
+    SimBaV2FwdViews v
 ) {
     const int b = static_cast<int>(blockIdx.x);
-    if (b >= batch) {
+    if (b >= cfg.batch) {
         return;
     }
     __shared__ float s_y[kSimbaSmemWidth];
-    __shared__ float s_warp[kWarpsPerBlock];
+    __shared__ float s_warp_x[kWarpsPerBlock];
+    __shared__ float s_warp_r[kWarpsPerBlock];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const float alpha = (alpha_f32 != nullptr) ? alpha_f32[0] : lerp_alpha_init;
+    const float alpha = (v.alpha_f32 != nullptr) ? v.alpha_f32[0] : cfg.lerp_alpha_init;
     const float one_minus_a = 1.0f - alpha;
-    const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
+    const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg.width);
 
-    float local_sq = 0.0f;
-    for (int j = tid; j < width; j += kBlockThreads) {
-        const float x = __bfloat162float(x_in[row_off + static_cast<std::size_t>(j)]);
-        const float r = __bfloat162float(residual_in[row_off + static_cast<std::size_t>(j)]);
-        const float y = one_minus_a * x + alpha * r;
+    float local_sq_x = 0.0f;
+    float local_sq_r = 0.0f;
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(j);
+        const float x = __bfloat162float(v.x_in[idx]);
+        const float r = __bfloat162float(v.residual_in[idx]);
+        local_sq_x += x * x;
+        local_sq_r += r * r;
+    }
+    local_sq_x = warp_reduce_sum(local_sq_x);
+    local_sq_r = warp_reduce_sum(local_sq_r);
+    if (lane == 0) {
+        s_warp_x[warp] = local_sq_x;
+        s_warp_r[warp] = local_sq_r;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float tot_x = (lane < kWarpsPerBlock) ? s_warp_x[lane] : 0.0f;
+        float tot_r = (lane < kWarpsPerBlock) ? s_warp_r[lane] : 0.0f;
+        tot_x = warp_reduce_sum(tot_x);
+        tot_r = warp_reduce_sum(tot_r);
+        if (lane == 0) {
+            s_warp_x[0] = rsqrtf(tot_x + cfg.eps);
+            s_warp_r[0] = rsqrtf(tot_r + cfg.eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_x = s_warp_x[0];
+    const float inv_r = s_warp_r[0];
+    __syncthreads();
+
+    float local_sq_y = 0.0f;
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(j);
+        const float x_hat = __bfloat162float(v.x_in[idx]) * inv_x;
+        const float r_hat = __bfloat162float(v.residual_in[idx]) * inv_r;
+        const float y = one_minus_a * x_hat + alpha * r_hat;
         if (j < kSimbaSmemWidth) {
             s_y[j] = y;
         }
-        local_sq += y * y;
+        local_sq_y += y * y;
     }
-    local_sq = warp_reduce_sum(local_sq);
+    local_sq_y = warp_reduce_sum(local_sq_y);
     if (lane == 0) {
-        s_warp[warp] = local_sq;
+        s_warp_x[warp] = local_sq_y;
     }
     __syncthreads();
 
-    float total_sq = (tid < kWarpsPerBlock) ? s_warp[tid] : 0.0f;
     if (warp == 0) {
-        total_sq = warp_reduce_sum(total_sq);
+        float tot_y = (lane < kWarpsPerBlock) ? s_warp_x[lane] : 0.0f;
+        tot_y = warp_reduce_sum(tot_y);
         if (lane == 0) {
-            s_warp[0] = rsqrtf(total_sq + eps);
+            s_warp_x[0] = rsqrtf(tot_y + cfg.eps);
         }
     }
     __syncthreads();
 
-    const float rstd = s_warp[0];
-    if (tid == 0 && rstd_out != nullptr) {
-        rstd_out[b] = rstd;
+    const float rstd = s_warp_x[0];
+    if (tid == 0 && v.rstd_out != nullptr) {
+        v.rstd_out[b] = rstd;
     }
-    for (int j = tid; j < width; j += kBlockThreads) {
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(j);
         float y = 0.0f;
         if (j < kSimbaSmemWidth) {
             y = s_y[j];
         } else {
-            const float x = __bfloat162float(x_in[row_off + static_cast<std::size_t>(j)]);
-            const float r = __bfloat162float(residual_in[row_off + static_cast<std::size_t>(j)]);
-            y = one_minus_a * x + alpha * r;
+            const float x_hat = __bfloat162float(v.x_in[idx]) * inv_x;
+            const float r_hat = __bfloat162float(v.residual_in[idx]) * inv_r;
+            y = one_minus_a * x_hat + alpha * r_hat;
         }
-        out[row_off + static_cast<std::size_t>(j)] = __float2bfloat16(y * rstd);
+        v.out[idx] = __float2bfloat16(y * rstd);
     }
 }
 
+// Exact VJP through outer L2Norm, hyperspherical LERP, and pre-LERP L2Norm on x_in & residual_in.
 __global__ void __launch_bounds__(kBlockThreads, 4) v8_simbav2_block_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ x_in,
-    const __nv_bfloat16* __restrict__ residual_in,
-    const float* __restrict__ alpha_f32,
-    const float* __restrict__ rstd_in,
-    __nv_bfloat16* __restrict__ d_x_out,
-    __nv_bfloat16* __restrict__ d_residual_out,
-    float* __restrict__ d_alpha_f32_out,
-    int batch,
-    int width,
-    float lerp_alpha_init
+    SimBaV2Config cfg,
+    SimBaV2BwdViews v
 ) {
     const int b = static_cast<int>(blockIdx.x);
-    if (b >= batch) {
+    if (b >= cfg.batch) {
         return;
     }
-    __shared__ float s_yhat[kSimbaSmemWidth];
-    __shared__ float s_warp[kWarpsPerBlock];
+    __shared__ float s_red[5][kWarpsPerBlock];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const float alpha = (alpha_f32 != nullptr) ? alpha_f32[0] : lerp_alpha_init;
+    const float alpha = (v.alpha_f32 != nullptr) ? v.alpha_f32[0] : cfg.lerp_alpha_init;
     const float one_minus_a = 1.0f - alpha;
-    const float rstd = rstd_in[b];
-    const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(width);
+    const float rstd_y = v.rstd[b];
+    const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg.width);
 
-    float local_dot = 0.0f;
-    for (int j = tid; j < width; j += kBlockThreads) {
+    float local_sq_x = 0.0f;
+    float local_sq_r = 0.0f;
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
         const std::size_t idx = row_off + static_cast<std::size_t>(j);
-        const float x = __bfloat162float(x_in[idx]);
-        const float r = __bfloat162float(residual_in[idx]);
-        const float dy = __bfloat162float(d_out[idx]);
-        const float yhat = (one_minus_a * x + alpha * r) * rstd;
-        if (j < kSimbaSmemWidth) {
-            s_yhat[j] = yhat;
-        }
-        local_dot += dy * yhat;
+        const float x = __bfloat162float(v.x_in[idx]);
+        const float r = __bfloat162float(v.residual_in[idx]);
+        local_sq_x += x * x;
+        local_sq_r += r * r;
     }
-    local_dot = warp_reduce_sum(local_dot);
+    local_sq_x = warp_reduce_sum(local_sq_x);
+    local_sq_r = warp_reduce_sum(local_sq_r);
     if (lane == 0) {
-        s_warp[warp] = local_dot;
+        s_red[0][warp] = local_sq_x;
+        s_red[1][warp] = local_sq_r;
     }
     __syncthreads();
 
-    float total_dot = (tid < kWarpsPerBlock) ? s_warp[tid] : 0.0f;
     if (warp == 0) {
-        total_dot = warp_reduce_sum(total_dot);
+        float tot_x = (lane < kWarpsPerBlock) ? s_red[0][lane] : 0.0f;
+        float tot_r = (lane < kWarpsPerBlock) ? s_red[1][lane] : 0.0f;
+        tot_x = warp_reduce_sum(tot_x);
+        tot_r = warp_reduce_sum(tot_r);
         if (lane == 0) {
-            s_warp[0] = total_dot;
+            s_red[0][0] = rsqrtf(tot_x + cfg.eps);
+            s_red[1][0] = rsqrtf(tot_r + cfg.eps);
         }
     }
     __syncthreads();
 
-    const float dot_val = s_warp[0];
+    const float inv_x = s_red[0][0];
+    const float inv_r = s_red[1][0];
     __syncthreads();
-    float local_da = 0.0f;
-    for (int j = tid; j < width; j += kBlockThreads) {
+
+    // Fused 5-dot reduction using dy = rstd_y * (g - y_hat * <g, y_hat>):
+    //   <dy, x_hat> = rstd_y * (<g, x_hat> - <g, y_hat> * <y_hat, x_hat>)
+    //   <dy, r_hat> = rstd_y * (<g, r_hat> - <g, y_hat> * <y_hat, r_hat>)
+    //   d_alpha     = <dy, r_hat> - <dy, x_hat>
+    float dot_gy = 0.0f;
+    float dot_gx = 0.0f;
+    float dot_gr = 0.0f;
+    float dot_yx = 0.0f;
+    float dot_yr = 0.0f;
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
         const std::size_t idx = row_off + static_cast<std::size_t>(j);
-        const float x = __bfloat162float(x_in[idx]);
-        const float r = __bfloat162float(residual_in[idx]);
-        const float dy = __bfloat162float(d_out[idx]);
-        const float yhat =
-            (j < kSimbaSmemWidth) ? s_yhat[j] : ((one_minus_a * x + alpha * r) * rstd);
-        const float d_yraw = rstd * (dy - yhat * dot_val);
-        if (d_x_out != nullptr) {
-            d_x_out[idx] = __float2bfloat16(one_minus_a * d_yraw);
-        }
-        if (d_residual_out != nullptr) {
-            d_residual_out[idx] = __float2bfloat16(alpha * d_yraw);
-        }
-        local_da += d_yraw * (r - x);
+        const float x_hat = __bfloat162float(v.x_in[idx]) * inv_x;
+        const float r_hat = __bfloat162float(v.residual_in[idx]) * inv_r;
+        const float g = __bfloat162float(v.d_out[idx]);
+        const float y_hat = (one_minus_a * x_hat + alpha * r_hat) * rstd_y;
+        dot_gy += g * y_hat;
+        dot_gx += g * x_hat;
+        dot_gr += g * r_hat;
+        dot_yx += y_hat * x_hat;
+        dot_yr += y_hat * r_hat;
     }
+    dot_gy = warp_reduce_sum(dot_gy);
+    dot_gx = warp_reduce_sum(dot_gx);
+    dot_gr = warp_reduce_sum(dot_gr);
+    dot_yx = warp_reduce_sum(dot_yx);
+    dot_yr = warp_reduce_sum(dot_yr);
+    if (lane == 0) {
+        s_red[0][warp] = dot_gy;
+        s_red[1][warp] = dot_gx;
+        s_red[2][warp] = dot_gr;
+        s_red[3][warp] = dot_yx;
+        s_red[4][warp] = dot_yr;
+    }
+    __syncthreads();
 
-    if (d_alpha_f32_out != nullptr) {
-        local_da = warp_reduce_sum(local_da);
+    if (warp == 0) {
+        float t0 = (lane < kWarpsPerBlock) ? s_red[0][lane] : 0.0f;
+        float t1 = (lane < kWarpsPerBlock) ? s_red[1][lane] : 0.0f;
+        float t2 = (lane < kWarpsPerBlock) ? s_red[2][lane] : 0.0f;
+        float t3 = (lane < kWarpsPerBlock) ? s_red[3][lane] : 0.0f;
+        float t4 = (lane < kWarpsPerBlock) ? s_red[4][lane] : 0.0f;
+        t0 = warp_reduce_sum(t0);
+        t1 = warp_reduce_sum(t1);
+        t2 = warp_reduce_sum(t2);
+        t3 = warp_reduce_sum(t3);
+        t4 = warp_reduce_sum(t4);
         if (lane == 0) {
-            s_warp[warp] = local_da;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float tot_da = (lane < kWarpsPerBlock) ? s_warp[lane] : 0.0f;
-            tot_da = warp_reduce_sum(tot_da);
-            if (lane == 0 && tot_da != 0.0f) {
-                atomicAdd(d_alpha_f32_out, tot_da);
+            const float dy_dot_x = rstd_y * (t1 - t0 * t3);
+            const float dy_dot_r = rstd_y * (t2 - t0 * t4);
+            s_red[0][0] = t0;
+            s_red[1][0] = dy_dot_x;
+            s_red[2][0] = dy_dot_r;
+            if (v.d_alpha_f32_out != nullptr) {
+                const float d_alpha_row = dy_dot_r - dy_dot_x;
+                if (d_alpha_row != 0.0f) {
+                    atomicAdd(v.d_alpha_f32_out, d_alpha_row);
+                }
             }
+        }
+    }
+    __syncthreads();
+
+    const float tot_dot_gy = s_red[0][0];
+    const float dy_dot_x = s_red[1][0];
+    const float dy_dot_r = s_red[2][0];
+    const float scale_x = inv_x * one_minus_a;
+    const float scale_r = inv_r * alpha;
+
+    for (int j = tid; j < cfg.width; j += kBlockThreads) {
+        const std::size_t idx = row_off + static_cast<std::size_t>(j);
+        const float x_hat = __bfloat162float(v.x_in[idx]) * inv_x;
+        const float r_hat = __bfloat162float(v.residual_in[idx]) * inv_r;
+        const float g = __bfloat162float(v.d_out[idx]);
+        const float y_hat = (one_minus_a * x_hat + alpha * r_hat) * rstd_y;
+        const float d_yraw = rstd_y * (g - y_hat * tot_dot_gy);
+        if (v.d_x_out != nullptr) {
+            v.d_x_out[idx] = __float2bfloat16(scale_x * (d_yraw - x_hat * dy_dot_x));
+        }
+        if (v.d_residual_out != nullptr) {
+            v.d_residual_out[idx] = __float2bfloat16(scale_r * (d_yraw - r_hat * dy_dot_r));
         }
     }
 }
@@ -329,15 +406,8 @@ void launch_v8_simbav2_block_fwd(
         return;
     }
     v8_simbav2_block_fwd_kernel<<<static_cast<unsigned int>(cfg.batch), kBlockThreads, 0, s>>>(
-        v.x_in,
-        v.residual_in,
-        v.alpha_f32,
-        v.out,
-        v.rstd_out,
-        cfg.batch,
-        cfg.width,
-        cfg.eps,
-        cfg.lerp_alpha_init
+        cfg,
+        v
     );
 }
 
@@ -351,17 +421,8 @@ void launch_v8_simbav2_block_bwd(
         return;
     }
     v8_simbav2_block_bwd_kernel<<<static_cast<unsigned int>(cfg.batch), kBlockThreads, 0, s>>>(
-        v.d_out,
-        v.x_in,
-        v.residual_in,
-        v.alpha_f32,
-        v.rstd,
-        v.d_x_out,
-        v.d_residual_out,
-        v.d_alpha_f32_out,
-        cfg.batch,
-        cfg.width,
-        cfg.lerp_alpha_init
+        cfg,
+        v
     );
 }
 
