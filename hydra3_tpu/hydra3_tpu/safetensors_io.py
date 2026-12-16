@@ -306,6 +306,10 @@ def get_git_sha() -> str:
     global _GIT_SHA_CACHE
     if _GIT_SHA_CACHE is not None:
         return _GIT_SHA_CACHE
+    env_sha = os.environ.get("HYDRA3_GIT_SHA", "").strip()
+    if env_sha:
+        _GIT_SHA_CACHE = env_sha
+        return _GIT_SHA_CACHE
     try:
         repo_root = Path(__file__).resolve().parents[2]
         out = subprocess.check_output(

@@ -26,6 +26,7 @@ from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
+_BF16_NP_DTYPE: np.dtype[Any] = np.dtype(jnp.bfloat16)
 
 
 def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
@@ -189,6 +190,7 @@ class ContiguousCriticReplayRing:
         self.max_hbm_bytes = int(max_hbm_bytes)
         self._slab: CriticReplayGroup | None = None
         self._device: jax.Device | None = None
+        self._slot_starts_d: list[jax.Array] | None = None
         self._num_gens: int = 0
         self._write_idx: int = 0
         self._last_written_slot: int = 0
@@ -241,12 +243,14 @@ class ContiguousCriticReplayRing:
 
             self._slab = _alloc_slab_jit()
             self._device = device
+            self._slot_starts_d = [jax.device_put(np.int32(s * G), device) for s in range(self.max_gens)]
             self._num_gens = 0
             self._write_idx = 0
             self._allocated_bytes = est_bytes
 
         slot = self._write_idx
-        start_g = jax.device_put(np.int32(slot * G), device)
+        assert self._slot_starts_d is not None
+        start_g = self._slot_starts_d[slot]
         upd_fn = get_slab_update_slot_jit(device)
         self._slab = upd_fn(self._slab, gen_slab, start_g)
         self._last_written_slot = slot
@@ -754,11 +758,11 @@ class TerminalVerifiedRing:
         rk4_arr: np.ndarray,
         device: jax.Device,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) to TPU with ZERO 64 MB concat!"""
+        """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) directly as bf16 (zero bitcast launches!)."""
         d = jax.device_put(
             (
-                tok_pub_arr[idx],
-                priv_ex_arr[idx],
+                tok_pub_arr[idx].view(_BF16_NP_DTYPE),
+                priv_ex_arr[idx].view(_BF16_NP_DTYPE),
                 ev_arr[idx],
                 evl_arr[idx],
                 desc_arr[idx],
@@ -767,15 +771,7 @@ class TerminalVerifiedRing:
             ),
             device,
         )
-        return (
-            jax.lax.bitcast_convert_type(d[0], jnp.bfloat16),
-            jax.lax.bitcast_convert_type(d[1], jnp.bfloat16),
-            d[2],
-            d[3],
-            d[4],
-            d[5],
-            d[6],
-        )
+        return (d[0], d[1], d[2], d[3], d[4], d[5], d[6])
 
     def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
         """Keep fixed-shape `[cap, ...]` verified training ring (`v_*` ONLY) resident in TPU HBM.
@@ -787,7 +783,12 @@ class TerminalVerifiedRing:
         is_cpu = device.platform == "cpu"
 
         def _put_safe(vals: tuple[Any, ...]) -> tuple[jax.Array, ...]:
-            return jax.device_put(vals, device, may_alias=False) if is_cpu else jax.device_put(vals, device)
+            if is_cpu:
+                return jax.device_put(
+                    tuple(np.array(x, copy=True) if isinstance(x, np.ndarray) else x for x in vals),
+                    device,
+                )
+            return jax.device_put(vals, device)
 
         if (
             self._dev_cache is None
@@ -796,8 +797,8 @@ class TerminalVerifiedRing:
         ):
             d = _put_safe(
                 (
-                    self.v_tok_pub,
-                    self.v_priv_ex,
+                    self.v_tok_pub.view(_BF16_NP_DTYPE),
+                    self.v_priv_ex.view(_BF16_NP_DTYPE),
                     self.v_events,
                     self.v_ev_lens,
                     self.v_ch_desc,
@@ -805,15 +806,7 @@ class TerminalVerifiedRing:
                     self.v_rk4,
                 )
             )
-            self._dev_cache = (
-                lax.bitcast_convert_type(d[0], jnp.bfloat16),
-                lax.bitcast_convert_type(d[1], jnp.bfloat16),
-                d[2],
-                d[3],
-                d[4],
-                d[5],
-                d[6],
-            )
+            self._dev_cache = (d[0], d[1], d[2], d[3], d[4], d[5], d[6])
             self._dev_cache_ver = self.v_committed_total
             self._dev_cache_device = device
             self._v_dirty_count = 0
@@ -843,7 +836,7 @@ class TerminalVerifiedRing:
             while cur < s_hi:
                 p = min(cur, self.cap - chunk)
                 sl = slice(p, p + chunk)
-                c_raw = _put_safe(
+                c_raw_p = _put_safe(
                     (
                         self.v_tok_pub[sl],
                         self.v_priv_ex[sl],
@@ -852,9 +845,10 @@ class TerminalVerifiedRing:
                         self.v_ch_desc[sl],
                         self.v_ret[sl],
                         self.v_rk4[sl],
+                        np.int32(p),
                     )
                 )
-                ring = _tv_ring_update_chunk_jit(ring, c_raw, jax.device_put(np.int32(p), device))
+                ring = _tv_ring_update_chunk_jit(ring, c_raw_p[:7], c_raw_p[7])
                 self._sync_delta_chunks += 1
                 cur = p + chunk
 

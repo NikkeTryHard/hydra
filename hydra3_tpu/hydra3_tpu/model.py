@@ -15,20 +15,19 @@ Supports pluggable Pallas Mosaic TPU kernel backends (`xla`, `tier15`, `tier2`).
 
 from __future__ import annotations
 
-from functools import partial
 import math
+from functools import partial
 from typing import Any, NamedTuple
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
+from jax import lax
 
 from .config import (
     BELIEF_RANK,
     HEAD_DIM,
     RED5_FACES,
     SEQ_LEN,
-    KernelBackend,
     V72ModelConfig,
     attnres_source_slots,
     build_edge_type_39x39,
@@ -1366,7 +1365,11 @@ def _pma4_pool_sb_xla_bwd(orig_B: int, res, g_pooled: jax.Array):
     inv_sqrt_w = 1.0 / math.sqrt(float(W))
 
     pad_b = n_sb * 3 - orig_B
-    gp_3 = jnp.pad(g_pooled, ((0, pad_b), (0, 0))) if pad_b > 0 else g_pooled
+    gp_3 = (
+        jnp.concatenate([g_pooled, jnp.zeros((pad_b, g_pooled.shape[1]), dtype=g_pooled.dtype)], axis=0)
+        if pad_b > 0
+        else g_pooled
+    )
     dp_12 = _bf16(gp_3.reshape(n_sb, 12, W))
 
     d_alpha = lax.dot_general(
@@ -1446,7 +1449,7 @@ def _schur_4x4_backward(
     w_inv = w * inv_u[None, :, :]                          # [4, 37, B]
 
     # Explicit 6-entry symmetric FP32 VPU Gram: S_ik = -sum_j w_ij w_kj inv_u_j
-    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    w1, w2, w3 = w[1], w[2], w[3]
     wi0, wi1, wi2 = w_inv[0], w_inv[1], w_inv[2]
     s01 = -jnp.sum(wi0 * w1, axis=0)
     s02 = -jnp.sum(wi0 * w2, axis=0)
@@ -1754,16 +1757,101 @@ def _extract_belief_zr_sb_bwd(dt_carrier: jax.Array, g_zr: jax.Array):
 _extract_belief_zr_sb.defvjp(_extract_belief_zr_sb_fwd, _extract_belief_zr_sb_bwd)
 
 
+@partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _unpack_belief_tiles_sb(
+    tiles_sb: jax.Array, orig_B: int
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Unpack `[n_sb, 128, 134]` projected belief tiles -> `(b1_t34_bf, b2_wait_raw, b2_danger_raw)` with 1-concat VJP."""
+    n_sb = tiles_sb.shape[0]
+    tiles_out = jnp.stack(
+        [tiles_sb[:, 0:34, :], tiles_sb[:, 39:73, :], tiles_sb[:, 78:112, :]], axis=1
+    ).reshape(n_sb * 3, 34, BELIEF_RANK + 6)[:orig_B]
+    b1_t34_bf = _bf16(tiles_out[:, :, :BELIEF_RANK])
+    b2_wait_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK : BELIEF_RANK + 3], 1, 2)
+    b2_danger_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK + 3 : BELIEF_RANK + 6], 1, 2)
+    return b1_t34_bf, b2_wait_raw, b2_danger_raw
+
+
+def _unpack_belief_tiles_sb_fwd(tiles_sb: jax.Array, orig_B: int):
+    outs = _unpack_belief_tiles_sb(tiles_sb, orig_B)
+    return outs, (tiles_sb.shape[0], jnp.empty((0,), dtype=tiles_sb.dtype))
+
+
+def _unpack_belief_tiles_sb_bwd(
+    orig_B: int, res: tuple[int, jax.Array], g_outs: tuple[jax.Array, jax.Array, jax.Array]
+):
+    n_sb, dt_carrier = res
+    d_b1_t34, d_b2w, d_b2d = g_outs
+    d_tiles = jnp.concatenate(
+        [_f32(d_b1_t34), jnp.swapaxes(_f32(d_b2w), 1, 2), jnp.swapaxes(_f32(d_b2d), 1, 2)],
+        axis=-1,
+    )
+    pad_b = n_sb * 3 - orig_B
+    if pad_b > 0:
+        d_tiles = jnp.concatenate(
+            [d_tiles, jnp.zeros((pad_b, 34, BELIEF_RANK + 6), dtype=d_tiles.dtype)], axis=0
+        )
+    d_3g = d_tiles.reshape(n_sb, 3, 34, BELIEF_RANK + 6)
+    z5 = jnp.zeros((n_sb, 5, BELIEF_RANK + 6), dtype=jnp.float32)
+    z16 = jnp.zeros((n_sb, 16, BELIEF_RANK + 6), dtype=jnp.float32)
+    d_tiles_sb = jnp.concatenate(
+        [d_3g[:, 0, :, :], z5, d_3g[:, 1, :, :], z5, d_3g[:, 2, :, :], z16],
+        axis=1,
+    )
+    return (d_tiles_sb.astype(dt_carrier.dtype),)
+
+
+_unpack_belief_tiles_sb.defvjp(_unpack_belief_tiles_sb_fwd, _unpack_belief_tiles_sb_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _split_belief_zr_sb(zr_21: jax.Array, orig_B: int) -> tuple[jax.Array, jax.Array]:
+    """Split `[n_sb, 21, W]` zone+red5 tokens -> `(zones [orig_B, 4, W], red5 [orig_B, 3, W])` with 1-concat VJP."""
+    n_sb, _, W = zr_21.shape
+    zones = zr_21[:, 0:12, :].reshape(n_sb * 3, 4, W)[:orig_B]
+    red5_toks = jnp.swapaxes(zr_21[:, 12:21, :].reshape(n_sb, 3, 3, W), 1, 2).reshape(n_sb * 3, 3, W)[:orig_B]
+    return zones, red5_toks
+
+
+def _split_belief_zr_sb_fwd(zr_21: jax.Array, orig_B: int):
+    outs = _split_belief_zr_sb(zr_21, orig_B)
+    return outs, (zr_21.shape[0], zr_21.shape[2], jnp.empty((0,), dtype=zr_21.dtype))
+
+
+def _split_belief_zr_sb_bwd(
+    orig_B: int, res: tuple[int, int, jax.Array], g_outs: tuple[jax.Array, jax.Array]
+):
+    n_sb, W, dt_carrier = res
+    d_zones, d_red5 = g_outs
+    pad_b = n_sb * 3 - orig_B
+    dz_p = (
+        jnp.concatenate([d_zones, jnp.zeros((pad_b, 4, W), dtype=d_zones.dtype)], axis=0)
+        if pad_b > 0
+        else d_zones
+    )
+    dr_p = (
+        jnp.concatenate([d_red5, jnp.zeros((pad_b, 3, W), dtype=d_red5.dtype)], axis=0)
+        if pad_b > 0
+        else d_red5
+    )
+    dz_12 = dz_p.reshape(n_sb, 12, W)
+    dr_9 = jnp.swapaxes(dr_p.reshape(n_sb, 3, 3, W), 1, 2).reshape(n_sb, 9, W)
+    return (jnp.concatenate([dz_12, dr_9], axis=1).astype(dt_carrier.dtype),)
+
+
+_split_belief_zr_sb.defvjp(_split_belief_zr_sb_fwd, _split_belief_zr_sb_bwd)
+
+
 def _belief_heads_proj_sb_xla(
     params: ParamsDict,
     enc_sb: jax.Array,
     orig_B: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Zero-unpack pure-JAX BeliefHeads projection directly on `enc_sb [n_sb, 128, W]`."""
-    n_sb, s_sb, W = enc_sb.shape
+    _, s_sb, W = enc_sb.shape
     assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
 
-    # Project all 128 tokens down from W -> 134 first, then slice compact [orig_B, 34, 134]
+    # Project all 128 tokens down from W -> 134 first, then unpack with 1-concat VJP (zero pad+add!)
     w_tiles_all = jnp.concatenate(
         [
             params["belief.w_b1_tile"],
@@ -1773,27 +1861,18 @@ def _belief_heads_proj_sb_xla(
         axis=0,
     )  # [134, W] (keeps FP32 weight gradients via _gemm_bf16_to_f32)
     tiles_sb = _gemm_bf16_to_f32(enc_sb, w_tiles_all)  # [n_sb, 128, 134] f32
-    tiles_out = jnp.stack(
-        [tiles_sb[:, 0:34, :], tiles_sb[:, 39:73, :], tiles_sb[:, 78:112, :]], axis=1
-    ).reshape(n_sb * 3, 34, BELIEF_RANK + 6)[:orig_B]
+    b1_t34_bf, b2_wait_raw, b2_danger_raw = _unpack_belief_tiles_sb(tiles_sb, orig_B)
 
     # Extract only the 12 zone + 9 red5 tokens per SB (ZERO [orig_B, 39, W] tensor!)
     zr_21 = _extract_belief_zr_sb(enc_sb)  # [n_sb, 21, W] bf16 (preserves enc_sb.dtype in BWD)
-    zones = zr_21[:, 0:12, :].reshape(n_sb * 3, 4, W)[:orig_B]
-    r5_0 = zr_21[:, 12:15, :].reshape(n_sb * 3, W)[:orig_B]
-    r5_1 = zr_21[:, 15:18, :].reshape(n_sb * 3, W)[:orig_B]
-    r5_2 = zr_21[:, 18:21, :].reshape(n_sb * 3, W)[:orig_B]
-    red5_toks = jnp.stack([r5_0, r5_1, r5_2], axis=1)  # [orig_B, 3, W] bf16
+    zones, red5_toks = _split_belief_zr_sb(zr_21, orig_B)
 
     b1_seat_bf = _gemm_bf16(zones, params["belief.w_b1_seat"])
-    b1_t34_bf = _bf16(tiles_out[:, :, :BELIEF_RANK])
     w_red5 = params["belief.w_b1_red5"].reshape(3, BELIEF_RANK, W)
     b1_t3_bf = _red5_proj_bf16(red5_toks, w_red5)
     b1_tile_bf = jnp.concatenate([b1_t34_bf, b1_t3_bf], axis=1)
 
     b1_raw = _bmm_nt_bf16_to_f32(b1_seat_bf, b1_tile_bf) / math.sqrt(float(BELIEF_RANK))
-    b2_wait_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK : BELIEF_RANK + 3], 1, 2)
-    b2_danger_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK + 3 : BELIEF_RANK + 6], 1, 2)
     return b1_raw, b2_wait_raw, b2_danger_raw
 
 
@@ -2076,15 +2155,15 @@ def forward_model(
                     custom_gather_fn=ops.get("edit_scorer_gather"),
                 )
 
-        # 5. Zero-copy enc_sb ValueHead (single-HBM-read PMA-4 + fused K=16 VJP!)
+        # 5. Zero-copy enc_sb ValueHead (XLA batched PMA-4 + single-dot K=16 VJP; beats Pallas on v6e!)
         rank4_logits = None
         hlgauss_logits = None
         if not skip_value_head:
             rank4_logits, hlgauss_logits = value_head_forward_sb(
-                params, cfg, enc_sb, orig_B, use_pallas=True
+                params, cfg, enc_sb, orig_B, use_pallas=False
             )
 
-        # 6. Zero-copy enc_sb BeliefHeads (ZERO [B, 39, W] unpack in Actor training!)
+        # 6. Zero-copy enc_sb BeliefHeads (XLA batched proj + 1-concat VJP; beats Pallas on v6e!)
         b1_logits = None
         b1_probs = None
         b2_wait_logits = None
@@ -2098,7 +2177,7 @@ def forward_model(
                 cfg,
                 cd1_row_sums=cd1_row_sums,
                 cd1_col_sums=cd1_col_sums,
-                use_pallas=True,
+                use_pallas=False,
             )
 
         return ModelOutputs(

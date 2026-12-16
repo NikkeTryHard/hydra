@@ -491,7 +491,11 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         assert "2048x39x384" not in mlir_sw and "1024x39x384" not in mlir_sw and "1536x39x" not in mlir_sw
         assert mlir_sw.count("stablehlo.case") == 0 and mlir_sw.count('"stablehlo.scatter"') == 0
         cc_sw = "\n".join(ln for ln in mlir_sw.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln)
-        assert cc_sw.count("hydra_rollout_s0_3l") == 3 and cc_sw.count("hydra_rollout_s1_3l") == 3
+        assert (
+            cc_sw.count("hydra_rollout_s0_2l") == 3
+            and cc_sw.count("hydra_rollout_s1_2l") == 3
+            and cc_sw.count("hydra_rollout_s2_2l") == 3
+        )
         assert cc_sw.count("edit_scorer_all_k_sb_vmem_fwd") == 3
         assert mlir_act.count('"stablehlo.scatter"') == 0 and mlir_act.count("stablehlo.case") == 0
         extra_msg = " + sweep_and_gae(3x enc_sb, 0 2048x39x384) + actor_mb_step(0 scatter)"
