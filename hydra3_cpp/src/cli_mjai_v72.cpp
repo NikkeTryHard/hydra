@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <format>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -48,11 +50,17 @@ struct ServeV72Options {
     int search_rung = 0;  // 0..4 = live search, 5 = Rung-4 + async opponent-turn pondering
     int search_worlds = 256;
     int search_depth = 4;
+    int search_shortlist = 8;
     int rollout_lanes = 0;  // 0 => auto max(search_worlds, 256) matching eval-v72
     float search_tau = kV72DefaultSearchTau;
     float search_oorasu_tau = -1.0F;
+    float search_dealin_blend = 0.35F;
+    float search_voi_skip = 0.985F;
     bool search_sparta_guard = false;
     float search_sparta_z = 2.0F;
+    bool search_control_variate = true;
+    bool search_ataraxos_core = false;
+    bool search_kyoku_end = false;
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool dist_q_rank4 = false;
@@ -62,8 +70,27 @@ struct ServeV72Options {
     bool policy_portfolio = false;
     int ponder_max_calls = 6;
     int ponder_max_draws = 10;
+    std::string override_log_path;
     std::uint64_t seed = 72900ULL;
 };
+
+void apply_ataraxos_core_to_options(ServeV72Options& opt) noexcept {
+    V72SearchR34Config ac{};
+    v72_apply_ataraxos_core_defaults(ac);
+    opt.search_ataraxos_core = true;
+    opt.search_tau = ac.tau;
+    opt.search_oorasu_tau = ac.oorasu_tau;
+    opt.search_dealin_blend = ac.dealin_blend;
+    opt.search_voi_skip = ac.voi_skip_prob;
+    opt.search_sparta_guard = ac.use_sparta_guard;
+    opt.search_sparta_z = ac.sparta_z;
+    opt.search_control_variate = ac.use_control_variate;
+    opt.screen_worlds = ac.screen_worlds;
+    opt.confirm_worlds = ac.confirm_worlds;
+    opt.policy_portfolio = ac.enable_policy_portfolio;
+    opt.search_shortlist = ac.init_shortlist;
+    opt.search_depth = ac.rollout_depth;
+}
 
 void print_serve_v72_usage() {
     std::puts(
@@ -74,17 +101,25 @@ void print_serve_v72_usage() {
         "  --privq <ckpt>            Optional v7.2-PrivQCritic ckpt (Rung 1..5)\n"
         "  --privq-arch <auto|14m|...> Optional PrivQCritic preset (default: auto)\n"
         "  --bnet <ckpt>             Optional B-Net v7.2 ckpt (Rung 2..5)\n"
-        "  --fast <ckpt>             Optional v7.2-Fast 13.7M ckpt (Rung 4..5)\n"
+        "  --fast <ckpt>             Optional v7.2-Fast ckpt (Rung 4..5; optional with "
+        "--search-ataraxos-core)\n"
         "  --fast-arch <auto|fast12m|14m> Optional Fast rollout preset (default: auto)\n"
         "  --assets <dir>            MahCu tables dir (default: mahcu/assets)\n"
         "  --search-rung <0..5>      0=0ply, 1=B1, 2=BNet, 3=DealIn+Oorasu, 4=FastHalving, "
         "5=Ponder\n"
         "  --search-worlds <K>       Belief worlds K (default: 256)\n"
-        "  --search-depth <D>        Rung-4 rollout depth plies (default: 4)\n"
-        "  --search-tau <T>          God-Equation KL temperature (default: 0.25)\n"
-        "  --search-oorasu-tau <T>   Oorasu pMCPA tau (<0=default 0.15, 0=exact argmax)\n"
+        "  --search-depth <D>        Rung-4 rollout depth plies (default: 4; 12 in ataraxos-core)\n"
+        "  --search-shortlist <M>    Rung-4 initial shortlist size (default: 8; 4 in "
+        "ataraxos-core)\n"
+        "  --search-tau <T>          God-Equation KL temperature (default: 0.25; 0.03 in "
+        "ataraxos-core)\n"
+        "  --search-oorasu-tau <T>   Oorasu pMCPA tau (<0=inherit tau, 0=exact argmax)\n"
+        "  --search-voi-skip <P>     Non-Oorasu VoI skip prior threshold (default: 0.985; >1=off)\n"
+        "  --search-ataraxos-core    Enable Clean Ataraxos-Core Rung-4 defaults (direct actor)\n"
+        "  --search-kyoku-end        Latch Rung-4 rollout lanes at kyoku settlement\n"
         "  --search-sparta-guard     Require Welch LCB / signed z >= sparta-z to override prior\n"
         "  --search-sparta-z <Z>     Signed Welch z threshold (default: 2.0)\n"
+        "  --override-log <path>     Append per-decision V72OverrideGateRecord JSONL diagnostics\n"
         "  --uma-lambda <L>          Placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
@@ -136,14 +171,24 @@ ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
             opt.search_worlds = std::stoi(need());
         } else if (a == "--search-depth") {
             opt.search_depth = std::stoi(need());
+        } else if (a == "--search-shortlist") {
+            opt.search_shortlist = std::stoi(need());
         } else if (a == "--search-tau") {
             opt.search_tau = std::stof(need());
         } else if (a == "--search-oorasu-tau") {
             opt.search_oorasu_tau = std::stof(need());
+        } else if (a == "--search-voi-skip") {
+            opt.search_voi_skip = std::stof(need());
+        } else if (a == "--search-ataraxos-core") {
+            apply_ataraxos_core_to_options(opt);
+        } else if (a == "--search-kyoku-end") {
+            opt.search_kyoku_end = true;
         } else if (a == "--search-sparta-guard") {
             opt.search_sparta_guard = true;
         } else if (a == "--search-sparta-z") {
             opt.search_sparta_z = std::stof(need());
+        } else if (a == "--override-log") {
+            opt.override_log_path = need();
         } else if (a == "--uma-lambda") {
             opt.uma_lambda = std::stof(need());
         } else if (a == "--utility-mode") {
@@ -199,6 +244,68 @@ void write_line(std::ostream& out, std::string_view s) {
     out.write(s.data(), static_cast<std::streamsize>(s.size()));
     out.put('\n');
     out.flush();
+}
+
+std::string format_override_log_jsonl(
+    const V72SearchR34Result& sr,
+    std::uint32_t slot,
+    std::uint64_t turn_seq
+) {
+    const auto& r = sr.override_diag;
+    auto fin = [](float v) noexcept -> float {
+        return std::isfinite(v) ? v : 0.0F;
+    };
+    return std::format(
+        R"({{"slot":{},"turn_seq":{},"voi_skipped":{},"prior_idx":{},"prior_mahcu_action":{},)"
+        R"("challenger_idx":{},"challenger_mahcu_action":{},"final_mahcu_action":{},)"
+        R"("action_kind_prior":{},"action_kind_challenger":{},"would_override":{},"did_override":{},)"
+        R"("prior_top1_prob":{:.6f},"prior_top2_prob":{:.6f},"prior_entropy":{:.6f},)"
+        R"("prior_log_gap":{:.6f},"num_legal_actions":{},"q_r3_gap":{:.6f},"q_r4_gap":{:.6f},)"
+        R"("god_score_gap":{:.6f},"paired_se":{:.6f},"paired_z_raw":{:.6f},)"
+        R"("sparta_z_vs_prior":{:.6f},"jensen_gap":{:.6f},"worlds_valid":{},"worlds_total":{},)"
+        R"("rollout_depth":{},"rollout_plies":{},"tau_used":{:.6f},"round_num":{},"honba":{},)"
+        R"("kyotaku":{},"live_wall":{},"hero_rank":{},"is_oorasu":{},"opp_riichi_count":{},)"
+        R"("hero_riichi":{},"dealin_prob_prior":{:.6f},"dealin_prob_challenger":{:.6f}}})",
+        slot,
+        turn_seq,
+        sr.voi_skipped ? "true" : "false",
+        r.prior_idx,
+        r.prior_mahcu_action,
+        r.challenger_idx,
+        r.challenger_mahcu_action,
+        r.final_mahcu_action,
+        r.action_kind_prior,
+        r.action_kind_challenger,
+        r.would_override ? "true" : "false",
+        r.did_override ? "true" : "false",
+        fin(r.prior_top1_prob),
+        fin(r.prior_top2_prob),
+        fin(r.prior_entropy),
+        fin(r.prior_log_gap),
+        r.num_legal_actions,
+        fin(r.q_r3_gap),
+        fin(r.q_r4_gap),
+        fin(r.god_score_gap),
+        fin(r.paired_se),
+        fin(r.paired_z_raw),
+        fin(r.sparta_z_vs_prior),
+        fin(r.jensen_gap),
+        r.worlds_valid,
+        r.worlds_total,
+        r.rollout_depth,
+        r.rollout_plies,
+        fin(r.tau_used),
+        r.round_num,
+        r.honba,
+        r.kyotaku,
+        r.live_wall,
+        r.hero_rank,
+        r.is_oorasu ? "true" : "false",
+        r.opp_riichi_count,
+        r.hero_riichi ? "true" : "false",
+        fin(r.dealin_prob_prior),
+        fin(r.dealin_prob_challenger)
+    );
 }
 
 struct SlotPonHist {
@@ -563,13 +670,19 @@ public:
                 "mjai-serve-v72: --search-rung >= 2 requires --bnet <ckpt> (or __synthetic__)"
             );
         }
-        if (opt_.search_rung >= 4 && opt_.fast_ckpt.empty()) {
+        if (opt_.search_rung >= 4 && !opt_.search_ataraxos_core && opt_.fast_ckpt.empty()) {
             throw std::invalid_argument(
                 "mjai-serve-v72: --search-rung >= 4 requires --fast <ckpt> (or __synthetic__)"
             );
         }
         if (opt_.rollout_lanes <= 0) {
-            opt_.rollout_lanes = std::max(opt_.search_worlds, 256);
+            const int flat_lanes = opt_.search_ataraxos_core
+                ? std::min(
+                      512,
+                      std::max(1, opt_.search_shortlist) * std::max(1, opt_.search_worlds)
+                  )
+                : 256;
+            opt_.rollout_lanes = std::max({opt_.search_worlds, 256, flat_lanes});
         }
         std::string err;
         if (!mahcu::load_tables(opt_.assets_dir, tables_, err)) {
@@ -578,11 +691,13 @@ public:
         acfg_ = v72_actor_config_from_name(opt_.arch);
         qcfg_ = v72_privq_config_from_names(opt_.privq_arch, opt_.arch);
         qcfg_.enable_dist_q_rank4 = opt_.dist_q_rank4;
-        fcfg_ = v72_fast_config_from_names(
-            opt_.fast_arch,
-            acfg_,
-            !opt_.fast_ckpt.empty() && opt_.fast_ckpt == opt_.cand_ckpt
-        );
+        const bool omit_fast_ataraxos = opt_.search_ataraxos_core && opt_.fast_ckpt.empty();
+        const bool same_fast_ckpt = !opt_.fast_ckpt.empty() && opt_.fast_ckpt == opt_.cand_ckpt;
+        const bool alias_fast_to_actor =
+            omit_fast_ataraxos || (same_fast_ckpt && opt_.fast_ckpt != "__synthetic__");
+        fcfg_ = alias_fast_to_actor
+            ? acfg_
+            : v72_fast_config_from_names(opt_.fast_arch, acfg_, same_fast_ckpt);
         bcfg_.enc_width = acfg_.width;
 
         actor_.allocate_and_init(acfg_, opt_.seed + 1ULL, false);
@@ -603,11 +718,24 @@ public:
                 bnet_->load_safetensors(opt_.bnet_ckpt);
             }
         }
-        if (opt_.search_rung >= 4 && !opt_.fast_ckpt.empty()) {
-            fast_ = std::make_unique<V72ModelParams>();
-            fast_->allocate_and_init(fcfg_, opt_.seed + 4ULL, false);
-            if (opt_.fast_ckpt != "__synthetic__") {
-                fast_->load_safetensors(opt_.fast_ckpt, false);
+        if (opt_.search_rung >= 4) {
+            if (alias_fast_to_actor) {
+                fast_ptr_ = &actor_;
+            } else if (!opt_.fast_ckpt.empty()) {
+                fast_ = std::make_unique<V72ModelParams>();
+                fast_->allocate_and_init(fcfg_, opt_.seed + 4ULL, false);
+                if (opt_.fast_ckpt != "__synthetic__") {
+                    fast_->load_safetensors(opt_.fast_ckpt, false);
+                }
+                fast_ptr_ = fast_.get();
+            }
+        }
+        if (!opt_.override_log_path.empty()) {
+            override_log_.open(opt_.override_log_path, std::ios::out | std::ios::app);
+            if (!override_log_.is_open()) {
+                throw std::runtime_error(
+                    "mjai-serve-v72: failed to open --override-log " + opt_.override_log_path
+                );
             }
         }
 
@@ -744,7 +872,7 @@ public:
                                 actor_,
                                 privq_.get(),
                                 bnet_.get(),
-                                fast_.get(),
+                                fast_ptr_,
                                 pcfg,
                                 std::max(1, ponder_steps)
                             );
@@ -755,7 +883,7 @@ public:
                                 &actor_,
                                 privq_.get(),
                                 bnet_.get(),
-                                fast_.get(),
+                                fast_ptr_,
                                 pcfg
                             );
                         }
@@ -871,10 +999,14 @@ private:
                     actor_,
                     privq_.get(),
                     bnet_.get(),
-                    fast_.get(),
+                    fast_ptr_,
                     pcfg,
                     nullptr
                 );
+                if (override_log_.is_open()) {
+                    override_log_ << format_override_log_jsonl(sr, st.slot, turn_seq_) << '\n';
+                    override_log_.flush();
+                }
                 const auto cand_aid =
                     static_cast<std::uint8_t>(std::clamp(sr.base.best_mahcu_action, 0, 124));
                 bool found = false;
@@ -965,16 +1097,22 @@ private:
             }
         }
 
+        if (opt_.search_ataraxos_core) {
+            v72_apply_ataraxos_core_defaults(pcfg.search);
+        }
         pcfg.search.rung = static_cast<V72Rung>(eff_r);
         pcfg.search.num_worlds = eff_w;
+        pcfg.search.init_shortlist = opt_.search_shortlist;
         pcfg.search.rollout_depth = opt_.search_depth;
+        pcfg.search.rollout_to_kyoku_end = opt_.search_kyoku_end;
         pcfg.search.max_rollout_lanes = opt_.rollout_lanes;
         pcfg.search.tau = opt_.search_tau;
-        if (opt_.search_oorasu_tau >= 0.0F) {
-            pcfg.search.oorasu_tau = opt_.search_oorasu_tau;
-        }
+        pcfg.search.oorasu_tau = opt_.search_oorasu_tau;
+        pcfg.search.dealin_blend = opt_.search_dealin_blend;
+        pcfg.search.voi_skip_prob = opt_.search_voi_skip;
         pcfg.search.use_sparta_guard = opt_.search_sparta_guard;
         pcfg.search.sparta_z = opt_.search_sparta_z;
+        pcfg.search.use_control_variate = opt_.search_control_variate;
         pcfg.search.uma_lambda = opt_.uma_lambda;
         pcfg.search.utility_mode = opt_.utility_mode;
         pcfg.search.screen_worlds = eff_screen;
@@ -999,6 +1137,8 @@ private:
     std::unique_ptr<V72ModelParams> privq_;
     std::unique_ptr<BNetV72Params> bnet_;
     std::unique_ptr<V72ModelParams> fast_;
+    const V72ModelParams* fast_ptr_ = nullptr;
+    std::ofstream override_log_;
     V72PonderEngine ponder_;
     H3MjaiSession* session_ = nullptr;
     std::vector<std::uint8_t> slots_;

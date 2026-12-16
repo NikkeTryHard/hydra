@@ -288,7 +288,7 @@ inline V72ModelConfig v72_fast_config_from_names(
     bool same_ckpt_as_actor
 ) {
     if (fast_arch.empty() || fast_arch == "auto") {
-        if (same_ckpt_as_actor && actor_cfg.width == 384 && actor_cfg.depth == 6) {
+        if (same_ckpt_as_actor) {
             return actor_cfg;
         }
         return v72_fast_12m_config();

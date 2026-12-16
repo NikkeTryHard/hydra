@@ -221,7 +221,7 @@ struct R3AdjustArgs {
     int num_actions = 0;
     float dealin_blend = 0.35F;
     float tau = 0.25F;
-    float oorasu_tau = 0.15F;
+    float oorasu_tau = -1.0F;
 };
 
 __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(R3AdjustArgs a) {
@@ -388,7 +388,19 @@ __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(
 
                 // Continuation if no Ron: exact static Ryukyoku Keiten oracle applies ONLY at
                 // haitei (live_wall == 0), conditioned on NO opponent winning on this discard!
-                float safe_ev = cont_base;
+                // Bug 3C: for Riichi discards in Oorasu, a non-Ronned Riichi is accepted and
+                // deducts the 1,000-pt stick from Hero (while a Ronned Riichi on the Deal-In
+                // branch above does NOT pay the 1k stick and keeps `base_sc`).
+                const bool is_riichi_disc = (kind == mahcu::token_wire_detail::kKindRiichiDiscard);
+                Scores4 safe_sc = base_sc;
+                float safe_cont_base = cont_base;
+                if (is_riichi_disc) {
+                    add_s4(safe_sc, hero, -1000);
+                    const float riichi_cur_u =
+                        rank_util_payoff(compute_rank_s4(safe_sc, iw_pack, hero), a.payoff);
+                    safe_cont_base = 0.5F * riichi_cur_u + 0.5F * qb;
+                }
+                float safe_ev = safe_cont_base;
                 if (oo.live_wall == 0U) {
                     const bool h_ten = (oo.disc_keeps_tenpai[face] != 0U);
                     const float wtot = fmaxf(1.0F, static_cast<float>(di.world_count));
@@ -426,7 +438,7 @@ __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(
                             }
                         }
                         const int n_ten = __popc(static_cast<U32>(full_m));
-                        Scores4 sc = base_sc;
+                        Scores4 sc = safe_sc;
                         if (n_ten > 0 && n_ten < 4) {
                             const int gain = 3000 / n_ten;
                             const int loss = 3000 / (4 - n_ten);
@@ -440,7 +452,7 @@ __global__ void __launch_bounds__(128, 2) v72_r3_apply_dealin_and_oorasu_kernel(
                             oorasu_game_ends_s4(sc, iw_pack, dlr, oo.round_num, dlr_ten);
                         const float tu =
                             rank_util_payoff(compute_rank_s4(sc, iw_pack, hero), a.payoff);
-                        ryu_u += pm * (ends ? tu : (0.70F * tu + 0.30F * cont_base));
+                        ryu_u += pm * (ends ? tu : (0.70F * tu + 0.30F * safe_cont_base));
                     }
                     safe_ev = ryu_u;
                 }
@@ -674,6 +686,72 @@ __global__ void __launch_bounds__(256, 4) v72_r4_pick_actions_kernel(R4PickArgs 
         }
     }
     a.acts_out[g] = static_cast<std::int32_t>(dc_base[static_cast<Sz>(chosen) * 16U]);
+}
+
+// Kernel 5b: Latch newly kyoku-settled rollout lanes (done != 0 || round/honba changed) or all
+// remaining lanes at D_max (`force_all != 0`) into preallocated leaf buffers (1 warp/lane, STACK: 0).
+struct R4LatchArgs {
+    const std::uint16_t* roll_priv = nullptr;  // [lanes, 39 * 104]
+    const mahcu::LaneRolloutMeta* roll_meta = nullptr;  // [lanes]
+    const U32* roll_ev = nullptr;  // optional [lanes, 72]
+    const std::int32_t* roll_evl = nullptr;  // optional [lanes]
+    std::uint16_t* latched_priv = nullptr;  // [lanes, 39 * 104]
+    mahcu::LaneRolloutMeta* latched_meta = nullptr;  // [lanes]
+    U32* latched_ev = nullptr;  // optional [lanes, 72]
+    std::int32_t* latched_evl = nullptr;  // optional [lanes]
+    std::uint8_t* lane_latched = nullptr;  // [lanes]
+    U32* latch_stats2 = nullptr;  // [2]: {latched_cnt, max_latched_evlen}
+    int lanes = 0;
+    int root_round = 0;
+    int root_honba = 0;
+    int force_all = 0;
+};
+
+__global__ void __launch_bounds__(128, 4) v72_r4_latch_kyoku_end_kernel(R4LatchArgs a) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (g >= a.lanes || a.lane_latched[g] != 0U) {
+        return;
+    }
+    const mahcu::LaneRolloutMeta& m = a.roll_meta[g];
+    const bool settled = (a.force_all != 0) || (m.done != 0U) ||
+        (static_cast<int>(m.round) != a.root_round) || (m.honba != a.root_honba);
+    if (!settled) {
+        return;
+    }
+    // 39 * 104 * sizeof(uint16_t) = 8112 bytes = 507 exact 16-byte uint4 vectors per lane.
+    constexpr int kPrivVec4 = (39 * 104 * 2) / 16;
+    const auto* src_u4 = reinterpret_cast<const uint4*>(
+        a.roll_priv + static_cast<Sz>(g) * static_cast<Sz>(39U * 104U)
+    );
+    auto* dst_u4 =
+        reinterpret_cast<uint4*>(a.latched_priv + static_cast<Sz>(g) * static_cast<Sz>(39U * 104U));
+    for (int i = lane; i < kPrivVec4; i += 32) {
+        dst_u4[i] = src_u4[i];
+    }
+    if (a.roll_ev != nullptr && a.latched_ev != nullptr && a.roll_evl != nullptr &&
+        a.latched_evl != nullptr) {
+        const int raw_ev = a.roll_evl[g];
+        const int ev_c = (raw_ev < 0) ? 0 : ((raw_ev > kV72MaxEvents) ? kV72MaxEvents : raw_ev);
+        const Sz ev_base = static_cast<Sz>(g) * static_cast<Sz>(kV72MaxEvents);
+        for (int t = lane; t < ev_c; t += 32) {
+            a.latched_ev[ev_base + static_cast<Sz>(t)] = a.roll_ev[ev_base + static_cast<Sz>(t)];
+        }
+        if (lane == 0) {
+            a.latched_evl[g] = ev_c;
+            if (ev_c > 0 && a.latch_stats2 != nullptr) {
+                atomicMax(&a.latch_stats2[1], static_cast<U32>(ev_c));
+            }
+        }
+    }
+    if (lane == 0) {
+        a.latched_meta[g] = m;
+        a.lane_latched[g] = 1U;
+        if (a.latch_stats2 != nullptr) {
+            atomicAdd(&a.latch_stats2[0], 1U);
+        }
+    }
 }
 
 // Kernel 6: Evaluate exact terminal / PrivQCritic 4-seat leaf utility for hero_seat (STACK: 0).
@@ -1293,9 +1371,11 @@ void V72SearchR34Engine::init(
     batch_root1_ = std::make_unique<mahcu::CudaBatch>(host_tables.view, ecfg, 1, 72701ULL, false);
     batch_worlds_ =
         std::make_unique<mahcu::CudaBatch>(host_tables.view, ecfg, max_worlds_, 72702ULL, false);
+    mahcu::EngineConfig ecfg_roll = ecfg;
+    ecfg_roll.crn_round_wall_key = true;
     batch_roll_ = std::make_unique<mahcu::CudaBatch>(
         host_tables.view,
-        ecfg,
+        ecfg_roll,
         max_roll_lanes_,
         72703ULL,
         false
@@ -1324,6 +1404,8 @@ void V72SearchR34Engine::init(
     mal(d_wall_bag_, K * 34U);
     mal(d_wall_aka_, K * 3U);
     mal(d_world_seeds_, K);
+    mal(d_world_perm_, K);
+    ck(cudaMallocHost(&h_world_valid_pin_, K * sizeof(std::uint8_t)), "r34 pin wvalid");
     mal(d_dealin34_, 1U);
     mal(d_oorasu_, 1U);
     mal(d_r3_q_in_, static_cast<Sz>(kMaxAct));
@@ -1346,8 +1428,15 @@ void V72SearchR34Engine::init(
     mal(d_roll_acts_, L);
     mal(d_cand_mahcu_, 16U);
     mal(d_roll_meta_, L);
+    mal(d_latched_priv_, L * 39U * 104U);
+    mal(d_latched_meta_, L);
+    mal(d_latched_ev_, L * 72U);
+    mal(d_latched_evl_, L);
+    mal(d_lane_latched_, L);
+    mal(d_latch_cnt_, 2U);
     mal(d_leaf_util_, L);
     ck(cudaMallocHost(&h_tc2_pin_, 2U * sizeof(U32)), "r34 pin tc2");
+    ck(cudaMallocHost(&h_latch_cnt_pin_, 2U * sizeof(U32)), "r34 pin lcnt");
     ck(cudaMallocHost(&h_leaf_util_pin_, L * sizeof(float)), "r34 pin leaf");
     ck(cudaMallocHost(&h_q_kxa_pin_, K * static_cast<Sz>(kMaxAct) * sizeof(float)), "r34 pin qkxa");
     ck(cudaMallocHost(&h_stage_pin_, 16384U), "r34 pin stage");
@@ -1379,6 +1468,7 @@ void V72SearchR34Engine::free_all() noexcept {
     fr(d_wall_bag_);
     fr(d_wall_aka_);
     fr(d_world_seeds_);
+    fr(d_world_perm_);
     fr(d_dealin34_);
     fr(d_oorasu_);
     fr(d_r3_q_in_);
@@ -1400,10 +1490,24 @@ void V72SearchR34Engine::free_all() noexcept {
     fr(d_roll_acts_);
     fr(d_cand_mahcu_);
     fr(d_roll_meta_);
+    fr(d_latched_priv_);
+    fr(d_latched_meta_);
+    fr(d_latched_ev_);
+    fr(d_latched_evl_);
+    fr(d_lane_latched_);
+    fr(d_latch_cnt_);
     fr(d_leaf_util_);
+    if (h_world_valid_pin_ != nullptr) {
+        (void)cudaFreeHost(h_world_valid_pin_);
+        h_world_valid_pin_ = nullptr;
+    }
     if (h_tc2_pin_ != nullptr) {
         (void)cudaFreeHost(h_tc2_pin_);
         h_tc2_pin_ = nullptr;
+    }
+    if (h_latch_cnt_pin_ != nullptr) {
+        (void)cudaFreeHost(h_latch_cnt_pin_);
+        h_latch_cnt_pin_ = nullptr;
     }
     if (h_leaf_util_pin_ != nullptr) {
         (void)cudaFreeHost(h_leaf_util_pin_);
@@ -1611,6 +1715,129 @@ V72SearchR34Result V72SearchR34Engine::search_state(
 
     const V72PayoffVec payoff_vec = v72_payoff_vec(cfg.utility_mode, cfg.uma_lambda);
 
+    const int hero_seat_i = static_cast<int>(stg.oorasu.hero_seat) & 3;
+    const Scores4 root_sc4{
+        stg.oorasu.scores[0],
+        stg.oorasu.scores[1],
+        stg.oorasu.scores[2],
+        stg.oorasu.scores[3]
+    };
+    const U32 root_iw_pack = static_cast<U32>(stg.oorasu.init_wind[0] & 3U) |
+        (static_cast<U32>(stg.oorasu.init_wind[1] & 3U) << 8U) |
+        (static_cast<U32>(stg.oorasu.init_wind[2] & 3U) << 16U) |
+        (static_cast<U32>(stg.oorasu.init_wind[3] & 3U) << 24U);
+    const int root_hero_rank = compute_rank_s4(root_sc4, root_iw_pack, hero_seat_i);
+    int root_opp_riichi_cnt = 0;
+    for (int rel = 1; rel <= 3; ++rel) {
+        if (root_state.players.riichi[(hero_seat_i + rel) & 3] != 0) {
+            ++root_opp_riichi_cnt;
+        }
+    }
+
+    auto fill_override_diag = [&](V72SearchR34Result& out_res,
+                                  int chall_idx_arg,
+                                  int worlds_valid_arg,
+                                  int worlds_total_arg,
+                                  int r_depth_arg,
+                                  float tau_arg,
+                                  bool has_r3,
+                                  bool has_r4,
+                                  float paired_se_arg,
+                                  float paired_z_raw_arg) {
+        V72OverrideGateRecord rec{};
+        int p_idx = 0;
+        float mp_a = out_res.base.actor_logits[0];
+        for (int i = 1; i < A; ++i) {
+            if (out_res.base.actor_logits[i] > mp_a) {
+                mp_a = out_res.base.actor_logits[i];
+                p_idx = i;
+            }
+        }
+        float sum_e = 0.0F;
+        for (int i = 0; i < A; ++i) {
+            sum_e += std::exp(out_res.base.actor_logits[i] - mp_a);
+        }
+        const float lzp_a = mp_a + std::log(std::max(sum_e, 1.0e-30F));
+        const float inv_s = 1.0F / std::max(sum_e, 1.0e-30F);
+        float top2_p = 0.0F;
+        float second_logit = -1.0e30F;
+        float ent = 0.0F;
+        for (int i = 0; i < A; ++i) {
+            const float lp = out_res.base.actor_logits[i] - lzp_a;
+            const float pi = std::exp(out_res.base.actor_logits[i] - mp_a) * inv_s;
+            if (pi > 1.0e-30F) {
+                ent -= pi * lp;
+            }
+            if (i != p_idx && out_res.base.actor_logits[i] > second_logit) {
+                second_logit = out_res.base.actor_logits[i];
+                top2_p = pi;
+            }
+        }
+        const int c_idx = std::clamp(chall_idx_arg, 0, A - 1);
+        const int f_idx = std::clamp(out_res.base.best_idx, 0, A - 1);
+        auto kind_of = [&](int idx) -> int {
+            return static_cast<int>(
+                stg.desc_c[static_cast<Sz>(idx) * 16U + mahcu::token_wire_detail::kActionKind]
+            );
+        };
+        auto dealin_of = [&](int idx) -> float {
+            if (!has_r3) {
+                return 0.0F;
+            }
+            const std::int8_t* d = stg.desc_c + static_cast<Sz>(idx) * 16U;
+            const int kind = static_cast<int>(d[mahcu::token_wire_detail::kActionKind]);
+            const int face = static_cast<int>(d[mahcu::token_wire_detail::kActionPrimaryFace]);
+            const bool disc_like =
+                (kind == mahcu::token_wire_detail::kKindDiscard ||
+                 kind == mahcu::token_wire_detail::kKindTsumogiri ||
+                 kind == mahcu::token_wire_detail::kKindRiichiDiscard);
+            return (disc_like && face >= 0 && face < 34) ? out_res.dealin34.deal_in_prob[face]
+                                                         : 0.0F;
+        };
+
+        rec.prior_idx = p_idx;
+        rec.prior_mahcu_action = cand_mahcu_all[p_idx];
+        rec.challenger_idx = c_idx;
+        rec.challenger_mahcu_action = cand_mahcu_all[c_idx];
+        rec.final_mahcu_action = cand_mahcu_all[f_idx];
+        rec.action_kind_prior = kind_of(p_idx);
+        rec.action_kind_challenger = kind_of(c_idx);
+        rec.would_override = (c_idx != p_idx);
+        rec.did_override = (f_idx != p_idx);
+        rec.prior_top1_prob = inv_s;
+        rec.prior_top2_prob = (A >= 2) ? top2_p : 0.0F;
+        rec.prior_entropy = std::max(0.0F, ent);
+        rec.prior_log_gap = (A >= 2) ? std::max(0.0F, mp_a - second_logit) : 0.0F;
+        rec.num_legal_actions = A;
+        rec.q_r3_gap = has_r3 ? (out_res.q_r3[c_idx] - out_res.q_r3[p_idx])
+                              : (out_res.base.q_bar[c_idx] - out_res.base.q_bar[p_idx]);
+        rec.q_r4_gap = has_r4 ? (out_res.q_r4[c_idx] - out_res.q_r4[p_idx]) : 0.0F;
+        const float q_gap_use = has_r4 ? rec.q_r4_gap : rec.q_r3_gap;
+        const float lp_c = out_res.base.actor_logits[c_idx] - lzp_a;
+        const float lp_p = out_res.base.actor_logits[p_idx] - lzp_a;
+        rec.god_score_gap = (tau_arg > 1.0e-5F) ? (tau_arg * (lp_c - lp_p) + q_gap_use) : q_gap_use;
+        rec.paired_se = paired_se_arg;
+        rec.paired_z_raw = paired_z_raw_arg;
+        rec.sparta_z_vs_prior = out_res.sparta_z_vs_prior;
+        rec.jensen_gap = out_res.base.jensen_gap;
+        rec.worlds_valid = worlds_valid_arg;
+        rec.worlds_total = worlds_total_arg;
+        rec.rollout_depth = r_depth_arg;
+        rec.rollout_plies = out_res.total_rollout_plies;
+        rec.tau_used = tau_arg;
+        rec.round_num = static_cast<int>(stg.oorasu.round_num);
+        rec.honba = static_cast<int>(stg.oorasu.honba);
+        rec.kyotaku = static_cast<int>(stg.oorasu.kyotaku);
+        rec.live_wall = static_cast<int>(stg.oorasu.live_wall);
+        rec.hero_rank = root_hero_rank;
+        rec.is_oorasu = is_oorasu;
+        rec.opp_riichi_count = root_opp_riichi_cnt;
+        rec.hero_riichi = (stg.oorasu.hero_riichi != 0U);
+        rec.dealin_prob_prior = dealin_of(p_idx);
+        rec.dealin_prob_challenger = dealin_of(c_idx);
+        out_res.override_diag = rec;
+    };
+
     // 3. VoI fast check via Rung-0 when forced (A==1) or Rung0 requested
     if (A == 1 || cfg.rung == V72Rung::Rung0 || privq_opt == nullptr) {
         V72SearchR34Result out{};
@@ -1626,6 +1853,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         out.base = base_.search_decision(actor, nullptr, nullptr, st_in, bc, stream);
         out.voi_skipped = (A == 1 && cfg.rung != V72Rung::Rung0);
         out.oorasu_active = is_oorasu;
+        fill_override_diag(out, out.base.best_idx, 0, 0, 0, cfg.tau, false, false, 0.0F, 0.0F);
         return out;
     }
 
@@ -1658,6 +1886,18 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             skipped.base = r0;
             skipped.voi_skipped = true;
             skipped.oorasu_active = false;
+            fill_override_diag(
+                skipped,
+                skipped.base.best_idx,
+                0,
+                0,
+                0,
+                cfg.tau,
+                false,
+                false,
+                0.0F,
+                0.0F
+            );
             return skipped;
         }
     }
@@ -1673,44 +1913,91 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     res.base = base_.search_decision(actor, privq_opt, bnet_opt, st_in, bc, stream);
     res.oorasu_active = is_oorasu;
 
+    // Bug 2B: Always-on valid-world compaction whenever 0 < riichi_invalid_worlds < K.
+    // Zero-sync fast path when riichi_invalid_worlds == 0.
+    const int worlds_valid_reported = std::max(0, K - res.base.riichi_invalid_worlds);
+    int K_eff = K;
+    const int* d_valid_perm = nullptr;
+    std::vector<int> valid_worlds(static_cast<Sz>(K));
+    std::iota(valid_worlds.begin(), valid_worlds.end(), 0);
+    if (res.base.riichi_invalid_worlds > 0 && res.base.riichi_invalid_worlds < K &&
+        base_.last_world_valid_dev() != nullptr) {
+        ck(cudaMemcpyAsync(
+               h_world_valid_pin_,
+               base_.last_world_valid_dev(),
+               static_cast<Sz>(K) * sizeof(std::uint8_t),
+               cudaMemcpyDeviceToHost,
+               stream
+           ),
+           "r34 wvalid d2h");
+        ck(cudaStreamSynchronize(stream), "r34 wvalid sync");
+        std::vector<int> compact_w;
+        compact_w.reserve(static_cast<Sz>(K));
+        for (int k = 0; k < K; ++k) {
+            if (h_world_valid_pin_[k] != 0U) {
+                compact_w.push_back(k);
+            }
+        }
+        if (!compact_w.empty() && static_cast<int>(compact_w.size()) < K) {
+            K_eff = static_cast<int>(compact_w.size());
+            valid_worlds = std::move(compact_w);
+            ck(cudaMemcpyAsync(
+                   d_world_perm_,
+                   valid_worlds.data(),
+                   static_cast<Sz>(K_eff) * sizeof(int),
+                   cudaMemcpyHostToDevice,
+                   stream
+               ),
+               "r34 wperm h2d");
+            d_valid_perm = d_world_perm_;
+        }
+    }
+
     if (cfg.rung <= V72Rung::Rung2BNet) {
+        fill_override_diag(
+            res,
+            res.base.best_idx,
+            worlds_valid_reported,
+            K,
+            0,
+            cfg.tau,
+            false,
+            false,
+            0.0F,
+            0.0F
+        );
         return res;
     }
 
-    // 5. Rung-3: Unpack B-Net/B1 worlds -> GPU-tile root1 -> inject -> exact DealInTable34!
-    v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(K), 128U, 0U, stream>>>(
+    // 5. Rung-3: Unpack valid B-Net/B1 worlds -> GPU-tile root1 -> inject -> exact DealInTable34!
+    v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(K_eff), 128U, 0U, stream>>>(
         {base_.last_worlds_dev(),
-         nullptr,
+         d_valid_perm,
          d_opp_hands_,
          d_opp_aka_,
          d_wall_bag_,
          d_wall_aka_,
          d_world_seeds_,
-         K,
+         K_eff,
          cfg.rng_seed ^ 0x517CC1B727220A95ULL}
     );
-    batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, K, stream);
+    batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, K_eff, stream);
     mahcu::BeliefWorldInjectViews iv{};
     iv.opp_hands_3x34 = d_opp_hands_;
     iv.opp_aka_3x3 = d_opp_aka_;
     iv.wall_bag_34 = d_wall_bag_;
     iv.wall_aka_3 = d_wall_aka_;
     iv.world_seeds = d_world_seeds_;
-    iv.hero_seat = static_cast<int>(stg.oorasu.hero_seat);
-    iv.num_worlds = K;
+    iv.hero_seat = hero_seat_i;
+    iv.num_worlds = K_eff;
     batch_worlds_->inject_belief_worlds_async(iv, stream);
     mahcu::OorasuDealInSpec oo_spec{};
     oo_spec.enabled = is_oorasu;
     for (int r = 0; r < 4; ++r) {
         oo_spec.payoff[r] = payoff_vec.u[r];
     }
-    batch_worlds_->compute_analytical_dealin_table_async(
-        static_cast<int>(stg.oorasu.hero_seat),
-        K,
-        d_dealin34_,
-        stream,
-        &oo_spec
-    );
+    batch_worlds_
+        ->compute_analytical_dealin_table_async(hero_seat_i, K_eff, d_dealin34_, stream, &oo_spec);
 
     std::memcpy(stg.q_in, res.base.q_bar, static_cast<Sz>(A) * 4U);
     std::memcpy(stg.actor_in, res.base.actor_logits, static_cast<Sz>(A) * 4U);
@@ -1791,13 +2078,44 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     res.base.best_mahcu_action = static_cast<int>(stg.meta4[1] + 0.5F);
     res.base.v_god = stg.meta4[2];
 
-    if (cfg.rung == V72Rung::Rung3DealInOorasu || fast_opt == nullptr || cfg.rollout_depth <= 0) {
+    const float eff_tau = (is_oorasu && cfg.oorasu_tau >= 0.0F) ? cfg.oorasu_tau : cfg.tau;
+    const V72ModelParams* rollout_model =
+        (fast_opt != nullptr) ? fast_opt : (cfg.ataraxos_core ? &actor : nullptr);
+    if (cfg.rung == V72Rung::Rung3DealInOorasu || rollout_model == nullptr ||
+        cfg.rollout_depth <= 0) {
+        fill_override_diag(
+            res,
+            res.base.best_idx,
+            worlds_valid_reported,
+            K,
+            0,
+            eff_tau,
+            true,
+            false,
+            0.0F,
+            0.0F
+        );
         return res;
     }
+    if (cfg.ataraxos_core) {
+        const auto& rc = rollout_model->cfg;
+        if (rc.width != fast_cfg_.width || rc.depth != fast_cfg_.depth ||
+            rc.heads != fast_cfg_.heads || rc.head_dim != fast_cfg_.head_dim ||
+            rc.swiglu_ff != fast_cfg_.swiglu_ff ||
+            rc.enable_attn_res != fast_cfg_.enable_attn_res ||
+            rc.enable_event_gru != fast_cfg_.enable_event_gru ||
+            rc.enable_graph_bias != fast_cfg_.enable_graph_bias ||
+            rc.enable_smolgen != fast_cfg_.enable_smolgen ||
+            rc.rec_core_start != fast_cfg_.rec_core_start ||
+            rc.rec_core_len != fast_cfg_.rec_core_len || rc.rec_loops != fast_cfg_.rec_loops) {
+            throw std::invalid_argument(
+                "V72SearchR34Engine::search_state: rollout_model->cfg does not match fast_cfg_"
+            );
+        }
+    }
 
-    // 6. Rung-4: Depth-Sweep v7.2-Fast Paired-CRN Sequential Gumbel Halving + 4-Seat PrivQ Leaf
-    //    + Disjoint World Slices across Halving Rounds + Optional Sec-10 Control Variate!
-    const float eff_tau = (is_oorasu && cfg.oorasu_tau >= 0.0F) ? cfg.oorasu_tau : cfg.tau;
+    // 6. Rung-4: Depth-Sweep Paired-CRN Rollouts (Clean Ataraxos-Core flat wave OR Sequential
+    //    Gumbel Halving) + 4-Seat PrivQCritic Leaf + Optional Kyoku-End Latch + Control Variate!
     const bool use_tau = (eff_tau > 1.0e-5F);
     const float inv_eff_tau = use_tau ? (1.0F / eff_tau) : 0.0F;
 
@@ -1821,8 +2139,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         log_pi[static_cast<Sz>(i)] = res.base.actor_logits[i] - lzp;
     }
 
-    // Pull cheap 1-ply Q_priv(w_k, a) [K, A] for Sec 10 unbiased control variate!
-    const bool use_cv = cfg.use_control_variate && (base_.last_q_kxa_dev() != nullptr) && (K >= 2);
+    // Pull cheap 1-ply Q_priv(w_k, a) [K, A] for Sec 10 unbiased control variate (valid worlds only)!
+    const bool use_cv =
+        cfg.use_control_variate && (base_.last_q_kxa_dev() != nullptr) && (K_eff >= 2);
     std::vector<double> q_cheap_mean(static_cast<Sz>(A), 0.0);
     if (use_cv) {
         ck(cudaMemcpyAsync(
@@ -1836,36 +2155,80 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         ck(cudaStreamSynchronize(stream), "r4 qkxa sync");
         for (int a = 0; a < A; ++a) {
             double acc = 0.0;
-            for (int k = 0; k < K; ++k) {
+            for (int j = 0; j < K_eff; ++j) {
+                const int orig_w = valid_worlds[static_cast<Sz>(j)];
                 acc += static_cast<double>(
-                    h_q_kxa_pin_[static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a)]
+                    h_q_kxa_pin_[static_cast<Sz>(orig_w) * static_cast<Sz>(A) + static_cast<Sz>(a)]
                 );
             }
-            q_cheap_mean[static_cast<Sz>(a)] = acc / static_cast<double>(K);
+            q_cheap_mean[static_cast<Sz>(a)] = acc / static_cast<double>(K_eff);
         }
     }
 
-    // Select shortlist of M_0 surviving actions ranked by Gumbel + Rung-3 God-Equation score.
-    // Always retain `prior_best` so SPARTA guard & baseline comparison have true rollout stats!
+    // Select shortlist of M_0 surviving actions:
+    //   - Clean Ataraxos-Core: deterministic (zero Gumbel jitter) ranked by
+    //     `log_pi(a) + q_rank(a) / eff_tau` (`q_base` non-Oorasu, `q_r3` in Oorasu), retaining
+    //     `prior_best` (+ `Ron`/`Tsumo`/`Pass` in Oorasu).
+    //   - Legacy mode: Gumbel + Rung-3 God-Equation score, retaining `prior_best`.
     std::vector<int> surv(static_cast<Sz>(A));
     std::iota(surv.begin(), surv.end(), 0);
-    std::mt19937_64 g_rng(cfg.rng_seed ^ 0xA24BAED4963EE407ULL);
-    std::uniform_real_distribution<double> u01(1.0e-7, 1.0 - 1.0e-7);
-    std::vector<double> g_score(static_cast<Sz>(A), 0.0);
-    for (int i = 0; i < A; ++i) {
-        const double gumbel = -std::log(-std::log(u01(g_rng)));
-        const double base_sc = use_tau
-            ? static_cast<double>(log_pi[static_cast<Sz>(i)] + res.q_r3[i] * inv_eff_tau)
-            : static_cast<double>(res.q_r3[i]);
-        g_score[static_cast<Sz>(i)] = base_sc + 0.05 * gumbel;
+    std::vector<double> rank_score(static_cast<Sz>(A), 0.0);
+    if (cfg.ataraxos_core) {
+        for (int i = 0; i < A; ++i) {
+            const float q_rank = is_oorasu ? res.q_r3[i] : stg.q_in[i];
+            rank_score[static_cast<Sz>(i)] = use_tau
+                ? static_cast<double>(log_pi[static_cast<Sz>(i)] + q_rank * inv_eff_tau)
+                : static_cast<double>(q_rank);
+        }
+        std::sort(surv.begin(), surv.end(), [&](int x, int y) {
+            const double sx = rank_score[static_cast<Sz>(x)];
+            const double sy = rank_score[static_cast<Sz>(y)];
+            if (sx != sy) {
+                return sx > sy;
+            }
+            if (log_pi[static_cast<Sz>(x)] != log_pi[static_cast<Sz>(y)]) {
+                return log_pi[static_cast<Sz>(x)] > log_pi[static_cast<Sz>(y)];
+            }
+            return x < y;
+        });
+    } else {
+        std::mt19937_64 g_rng(cfg.rng_seed ^ 0xA24BAED4963EE407ULL);
+        std::uniform_real_distribution<double> u01(1.0e-7, 1.0 - 1.0e-7);
+        for (int i = 0; i < A; ++i) {
+            const double gumbel = -std::log(-std::log(u01(g_rng)));
+            const double base_sc = use_tau
+                ? static_cast<double>(log_pi[static_cast<Sz>(i)] + res.q_r3[i] * inv_eff_tau)
+                : static_cast<double>(res.q_r3[i]);
+            rank_score[static_cast<Sz>(i)] = base_sc + 0.05 * gumbel;
+        }
+        std::sort(surv.begin(), surv.end(), [&](int x, int y) {
+            return rank_score[static_cast<Sz>(x)] > rank_score[static_cast<Sz>(y)];
+        });
     }
-    std::sort(surv.begin(), surv.end(), [&](int x, int y) {
-        return g_score[static_cast<Sz>(x)] > g_score[static_cast<Sz>(y)];
-    });
     const int m0 = std::min<int>({A, std::max(2, cfg.init_shortlist), 16, max_roll_lanes_});
     surv.resize(static_cast<Sz>(m0));
-    if (std::find(surv.begin(), surv.end(), prior_best) == surv.end()) {
-        surv.back() = prior_best;
+    std::vector<int> must_keep = {prior_best};
+    if (cfg.ataraxos_core && is_oorasu) {
+        for (int i = 0; i < A; ++i) {
+            const int ma = cand_mahcu_all[i];
+            if ((ma == mahcu::kActionRon || ma == mahcu::kActionTsumo ||
+                 ma == mahcu::kActionPass) &&
+                std::find(must_keep.begin(), must_keep.end(), i) == must_keep.end()) {
+                must_keep.push_back(i);
+            }
+        }
+    }
+    for (int req_idx : must_keep) {
+        if (std::find(surv.begin(), surv.end(), req_idx) != surv.end()) {
+            continue;
+        }
+        for (int pos = m0 - 1; pos >= 0; --pos) {
+            if (std::find(must_keep.begin(), must_keep.end(), surv[static_cast<Sz>(pos)]) ==
+                must_keep.end()) {
+                surv[static_cast<Sz>(pos)] = req_idx;
+                break;
+            }
+        }
     }
 
     for (int i = 0; i < A; ++i) {
@@ -1875,36 +2238,37 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     const float inv_ft = (cfg.fast_rollout_temp > 1.0e-4F) ? (1.0F / cfg.fast_rollout_temp) : 0.0F;
     U64 roll_rng = cfg.rng_seed ^ 0xD6E8FEB86659FD93ULL;
 
-    // Precompute number of halving rounds so we partition K worlds into strictly disjoint slices!
-    // Optional Two-Phase Stratified Lethal-Tail Screening (Frontier Theorem F6):
-    // stratifies K worlds by max pairwise cheap-critic swing |C_k(a) - C_k(prior)| into
-    // lethal-tail (top 25%) vs calm (bottom 75%), computes exact Neyman sample counts, and reuses
-    // world_perm_host to track exact finite-population stratum weights (N_h / K)!
-    const bool use_strat = (cfg.screen_worlds > 0) && use_cv && (K >= 8);
-    std::vector<int> strat_of(static_cast<Sz>(K), 0);
-    std::vector<int> world_perm(static_cast<Sz>(K));
-    std::iota(world_perm.begin(), world_perm.end(), 0);
+    // Precompute world permutation over valid worlds [0..K_eff-1].
+    // Optional Two-Phase Stratified Lethal-Tail Screening (Frontier Theorem F6) reuses
+    // preallocated `d_world_perm_` (zero per-move cudaMalloc/cudaFree!).
+    const bool use_strat = (cfg.screen_worlds > 0) && use_cv && (K_eff >= 8);
+    std::vector<int> strat_of(static_cast<Sz>(K_eff), 0);
+    std::vector<int> world_perm_compact(static_cast<Sz>(K_eff));
+    std::iota(world_perm_compact.begin(), world_perm_compact.end(), 0);
+    std::vector<int> world_perm_orig = valid_worlds;
     int strat_n1 = 0;
     if (use_strat) {
-        std::vector<std::pair<double, int>> swing(static_cast<Sz>(K));
-        for (int k = 0; k < K; ++k) {
+        std::vector<std::pair<double, int>> swing(static_cast<Sz>(K_eff));
+        for (int j = 0; j < K_eff; ++j) {
+            const int orig_w = valid_worlds[static_cast<Sz>(j)];
             const double c_pri = static_cast<double>(
-                h_q_kxa_pin_[static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(prior_best)]
+                h_q_kxa_pin_
+                    [static_cast<Sz>(orig_w) * static_cast<Sz>(A) + static_cast<Sz>(prior_best)]
             );
             double mx_d = 0.0;
             for (int idx : surv) {
                 const double c_a = static_cast<double>(
-                    h_q_kxa_pin_[static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(idx)]
+                    h_q_kxa_pin_
+                        [static_cast<Sz>(orig_w) * static_cast<Sz>(A) + static_cast<Sz>(idx)]
                 );
                 mx_d = std::max(mx_d, std::fabs(c_a - c_pri));
             }
-            swing[static_cast<Sz>(k)] = {mx_d, k};
+            swing[static_cast<Sz>(j)] = {mx_d, j};
         }
         std::sort(swing.begin(), swing.end(), [](const auto& x, const auto& y) {
             return x.first > y.first;
         });
-        strat_n1 = std::clamp(K / 4, 2, K - 2);
-        // Compute Neyman sample allocation ratio between lethal-tail (h=1) and calm (h=0)
+        strat_n1 = std::clamp(K_eff / 4, 2, K_eff - 2);
         auto stratum_std = [&](int beg, int end) -> double {
             const int cnt = std::max(1, end - beg);
             double mu = 0.0;
@@ -1920,15 +2284,13 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             return std::sqrt(ss / static_cast<double>(std::max(1, cnt - 1))) + 1.0e-4;
         };
         const double s1 = stratum_std(0, strat_n1);
-        const double s0 = stratum_std(strat_n1, K);
+        const double s0 = stratum_std(strat_n1, K_eff);
         const double w1 = static_cast<double>(strat_n1) * s1;
-        const double w0 = static_cast<double>(K - strat_n1) * s0;
+        const double w0 = static_cast<double>(K_eff - strat_n1) * s0;
         const double frac1 = w1 / std::max(w1 + w0, 1.0e-12);
-        for (int i = 0; i < K; ++i) {
+        for (int i = 0; i < K_eff; ++i) {
             strat_of[static_cast<Sz>(swing[static_cast<Sz>(i)].second)] = (i < strat_n1) ? 1 : 0;
         }
-        // Independently randomize order WITHIN each stratum before Neyman interleaving so every
-        // disjoint halving slice is an unbiased without-replacement SRS within each stratum!
         std::mt19937_64 strat_rng(cfg.rng_seed ^ 0x94D049BB133111EBULL);
         std::shuffle(
             swing.begin(),
@@ -1936,50 +2298,50 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             strat_rng
         );
         std::shuffle(swing.begin() + static_cast<std::ptrdiff_t>(strat_n1), swing.end(), strat_rng);
-        // Interleave lethal-tail and calm worlds in Neyman proportion across [0..K-1] so every
-        // disjoint halving slice inherits exact Neyman allocation without extra GPU gathers!
         int p1 = 0;
         int p0 = strat_n1;
         double acc_target = 0.0;
         int taken1 = 0;
-        for (int i = 0; i < K; ++i) {
+        for (int i = 0; i < K_eff; ++i) {
             acc_target += frac1;
             const bool want1 =
-                (p1 < strat_n1) && ((p0 >= K) || (static_cast<double>(taken1) < acc_target));
+                (p1 < strat_n1) && ((p0 >= K_eff) || (static_cast<double>(taken1) < acc_target));
+            const int cj =
+                want1 ? swing[static_cast<Sz>(p1++)].second : swing[static_cast<Sz>(p0++)].second;
             if (want1) {
-                world_perm[static_cast<Sz>(i)] = swing[static_cast<Sz>(p1++)].second;
                 ++taken1;
-            } else {
-                world_perm[static_cast<Sz>(i)] = swing[static_cast<Sz>(p0++)].second;
             }
+            world_perm_compact[static_cast<Sz>(i)] = cj;
+            world_perm_orig[static_cast<Sz>(i)] = valid_worlds[static_cast<Sz>(cj)];
         }
-        int* d_perm_tmp = nullptr;
-        ck(cudaMalloc(&d_perm_tmp, static_cast<Sz>(K) * sizeof(int)), "r4 perm malloc");
         ck(cudaMemcpyAsync(
-               d_perm_tmp,
-               world_perm.data(),
-               static_cast<Sz>(K) * sizeof(int),
+               d_world_perm_,
+               world_perm_orig.data(),
+               static_cast<Sz>(K_eff) * sizeof(int),
                cudaMemcpyHostToDevice,
                stream
            ),
            "r4 perm h2d");
-        v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(K), 128U, 0U, stream>>>(
+        v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(K_eff), 128U, 0U, stream>>>(
             {base_.last_worlds_dev(),
-             d_perm_tmp,
+             d_world_perm_,
              d_opp_hands_,
              d_opp_aka_,
              d_wall_bag_,
              d_wall_aka_,
              d_world_seeds_,
-             K,
+             K_eff,
              cfg.rng_seed ^ 0x517CC1B727220A95ULL}
         );
-        batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, K, stream);
+        batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, K_eff, stream);
         batch_worlds_->inject_belief_worlds_async(iv, stream);
         ck(cudaStreamSynchronize(stream), "r4 perm sync");
-        (void)cudaFree(d_perm_tmp);
         res.stratified_used = true;
     }
+
+    const bool use_kyoku_latch = cfg.rollout_to_kyoku_end;
+    const int root_round_i = static_cast<int>(stg.oorasu.round_num);
+    const int root_honba_i = static_cast<int>(stg.oorasu.honba);
 
     auto run_rollout_wave = [&](const std::vector<int>& cand_list,
                                 int w_off,
@@ -1987,7 +2349,16 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                                 int policy_tilt) {
         const int m_cnt = static_cast<int>(cand_list.size());
         const int lanes = m_cnt * kr;
-        batch_roll_->tile_worlds_slice_from_async(*batch_worlds_, w_off, kr, m_cnt, stream);
+        // Bug 3B: forward per-world seeds so all actions m=0..M-1 for world k draw identical
+        // next-kyoku walls under `crn_round_wall_key = true`.
+        batch_roll_->tile_worlds_slice_from_async(
+            *batch_worlds_,
+            w_off,
+            kr,
+            m_cnt,
+            stream,
+            d_world_seeds_
+        );
         for (int m = 0; m < m_cnt; ++m) {
             stg.cands[m] = static_cast<std::int32_t>(cand_mahcu_all[cand_list[static_cast<Sz>(m)]]);
         }
@@ -2004,17 +2375,58 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             256U,
             0U,
             stream>>>(d_cand_mahcu_, d_roll_acts_, m_cnt, kr);
+        if (use_kyoku_latch) {
+            ck(cudaMemsetAsync(d_lane_latched_, 0, static_cast<Sz>(lanes), stream), "r4 zlat");
+            ck(cudaMemsetAsync(d_latch_cnt_, 0, 2U * sizeof(U32), stream), "r4 zlcnt");
+        }
         batch_roll_->step_cohort_async(d_roll_acts_, stream, true);
         ++res.total_rollout_plies;
+
+        const bool need_roll_ev = rollout_model->cfg.enable_event_gru ||
+            (use_kyoku_latch && privq_opt->cfg.enable_event_gru);
+        U32 latched_so_far = 0U;
+        U32 max_latched_ev = 0U;
 
         for (int ply = 1; ply < D; ++ply) {
             mahcu::PacketV72DenseViews rpv{};
             rpv.tok_v71_bf16 = d_roll_tok71_;
             rpv.desc_i8 = d_roll_desc_d_;
             rpv.tok_v72_pub_bf16 = d_roll_tok72_;
-            rpv.events_u32 = fast_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
-            rpv.event_lens = fast_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+            rpv.tok_v72_priv_bf16 = use_kyoku_latch ? d_roll_priv_ : nullptr;
+            rpv.events_u32 = need_roll_ev ? d_roll_ev_ : nullptr;
+            rpv.event_lens = need_roll_ev ? d_roll_evl_ : nullptr;
             batch_roll_->encode_packet_v72_dense_async(rpv, stream);
+            if (use_kyoku_latch) {
+                batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
+                v72_r4_latch_kyoku_end_kernel<<<
+                    static_cast<unsigned int>((lanes + 3) / 4),
+                    128U,
+                    0U,
+                    stream>>>(
+                    {d_roll_priv_,
+                     d_roll_meta_,
+                     privq_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr,
+                     privq_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                     d_latched_priv_,
+                     d_latched_meta_,
+                     privq_opt->cfg.enable_event_gru ? d_latched_ev_ : nullptr,
+                     privq_opt->cfg.enable_event_gru ? d_latched_evl_ : nullptr,
+                     d_lane_latched_,
+                     d_latch_cnt_,
+                     lanes,
+                     root_round_i,
+                     root_honba_i,
+                     0}
+                );
+                ck(cudaMemcpyAsync(
+                       h_latch_cnt_pin_,
+                       d_latch_cnt_,
+                       2U * sizeof(U32),
+                       cudaMemcpyDeviceToHost,
+                       stream
+                   ),
+                   "r4 lcnt");
+            }
             ck(cudaMemsetAsync(d_roll_tc2_, 0, 8U, stream), "r4 ztc");
             v72_r4_compact_desc_kernel<<<
                 static_cast<unsigned int>((lanes + 3) / 4),
@@ -2022,7 +2434,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 0U,
                 stream>>>(
                 {d_roll_desc_d_,
-                 fast_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                 rollout_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
                  d_roll_desc_c_,
                  d_roll_offs_,
                  d_roll_lc_,
@@ -2033,6 +2445,13 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             ck(cudaMemcpyAsync(h_tc2_pin_, d_roll_tc2_, 8U, cudaMemcpyDeviceToHost, stream),
                "r4 tc");
             ck(cudaStreamSynchronize(stream), "r4 tc sync");
+            if (use_kyoku_latch) {
+                latched_so_far = h_latch_cnt_pin_[0];
+                max_latched_ev = h_latch_cnt_pin_[1];
+                if (latched_so_far >= static_cast<U32>(lanes)) {
+                    break;
+                }
+            }
             const int tc =
                 static_cast<int>(std::min<U32>(h_tc2_pin_[0], static_cast<U32>(lanes) * 64U));
             if (tc <= 0) {
@@ -2047,17 +2466,18 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             fin_f.offsets = d_roll_offs_;
             fin_f.legal_count = d_roll_lc_;
             fin_f.events_u32 =
-                (fast_opt->cfg.enable_event_gru && max_ev > 0) ? d_roll_ev_ : nullptr;
+                (rollout_model->cfg.enable_event_gru && max_ev > 0) ? d_roll_ev_ : nullptr;
             fin_f.event_lens =
-                (fast_opt->cfg.enable_event_gru && max_ev > 0) ? d_roll_evl_ : nullptr;
-            fin_f.event_seq_len = (fast_opt->cfg.enable_event_gru && max_ev > 0) ? max_ev : 0;
-            fin_f.event_stride = (fast_opt->cfg.enable_event_gru && max_ev > 0) ? kV72MaxEvents : 0;
+                (rollout_model->cfg.enable_event_gru && max_ev > 0) ? d_roll_evl_ : nullptr;
+            fin_f.event_seq_len = (rollout_model->cfg.enable_event_gru && max_ev > 0) ? max_ev : 0;
+            fin_f.event_stride =
+                (rollout_model->cfg.enable_event_gru && max_ev > 0) ? kV72MaxEvents : 0;
             fin_f.skip_value_head = true;
             fin_f.skip_belief_heads = true;
             V72ForwardOutput fout_f{};
-            v72_model_forward(*fast_opt, ws_fast_, fin_f, fout_f, false, stream);
+            v72_model_forward(*rollout_model, ws_fast_, fin_f, fout_f, false, stream);
             ++roll_rng;
-            if (policy_tilt != 0) {
+            if (policy_tilt != 0 && !use_kyoku_latch) {
                 batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
             }
             v72_r4_pick_actions_kernel<<<
@@ -2075,31 +2495,85 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                  inv_ft,
                  roll_rng,
                  policy_tilt,
-                 static_cast<int>(stg.oorasu.hero_seat)}
+                 hero_seat_i}
             );
             batch_roll_->step_cohort_async(d_roll_acts_, stream, true);
             ++res.total_rollout_plies;
         }
 
-        batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
-        mahcu::PacketV72DenseViews lpv{};
-        lpv.tok_v71_bf16 = d_roll_tok71_;
-        lpv.desc_i8 = d_roll_desc_d_;
-        lpv.tok_v72_pub_bf16 = d_roll_tok72_;
-        lpv.tok_v72_priv_bf16 = d_roll_priv_;
-        lpv.events_u32 = privq_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
-        lpv.event_lens = privq_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
-        batch_roll_->encode_packet_v72_dense_async(lpv, stream);
-        const int leaf_max_ev = std::min<int>(kV72MaxEvents, root_ev_len + D + 2);
+        const std::uint16_t* leaf_priv_ptr = d_roll_priv_;
+        const mahcu::LaneRolloutMeta* leaf_meta_ptr = d_roll_meta_;
+        const U32* leaf_ev_ptr = d_roll_ev_;
+        const std::int32_t* leaf_evl_ptr = d_roll_evl_;
+        int leaf_max_ev = std::min<int>(kV72MaxEvents, root_ev_len + D + 2);
+
+        if (use_kyoku_latch) {
+            if (latched_so_far < static_cast<U32>(lanes)) {
+                batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
+                mahcu::PacketV72DenseViews lpv{};
+                lpv.tok_v71_bf16 = d_roll_tok71_;
+                lpv.desc_i8 = d_roll_desc_d_;
+                lpv.tok_v72_pub_bf16 = d_roll_tok72_;
+                lpv.tok_v72_priv_bf16 = d_roll_priv_;
+                lpv.events_u32 = privq_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
+                lpv.event_lens = privq_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+                batch_roll_->encode_packet_v72_dense_async(lpv, stream);
+                v72_r4_latch_kyoku_end_kernel<<<
+                    static_cast<unsigned int>((lanes + 3) / 4),
+                    128U,
+                    0U,
+                    stream>>>(
+                    {d_roll_priv_,
+                     d_roll_meta_,
+                     privq_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr,
+                     privq_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                     d_latched_priv_,
+                     d_latched_meta_,
+                     privq_opt->cfg.enable_event_gru ? d_latched_ev_ : nullptr,
+                     privq_opt->cfg.enable_event_gru ? d_latched_evl_ : nullptr,
+                     d_lane_latched_,
+                     d_latch_cnt_,
+                     lanes,
+                     root_round_i,
+                     root_honba_i,
+                     1}
+                );
+                ck(cudaMemcpyAsync(
+                       h_latch_cnt_pin_,
+                       d_latch_cnt_,
+                       2U * sizeof(U32),
+                       cudaMemcpyDeviceToHost,
+                       stream
+                   ),
+                   "r4 lcnt final");
+                ck(cudaStreamSynchronize(stream), "r4 lcnt sync");
+                max_latched_ev = h_latch_cnt_pin_[1];
+            }
+            leaf_priv_ptr = d_latched_priv_;
+            leaf_meta_ptr = d_latched_meta_;
+            leaf_ev_ptr = d_latched_ev_;
+            leaf_evl_ptr = d_latched_evl_;
+            leaf_max_ev = std::min<int>(kV72MaxEvents, static_cast<int>(max_latched_ev));
+        } else {
+            batch_roll_->extract_lane_rollout_meta_async(d_roll_meta_, lanes, stream);
+            mahcu::PacketV72DenseViews lpv{};
+            lpv.tok_v71_bf16 = d_roll_tok71_;
+            lpv.desc_i8 = d_roll_desc_d_;
+            lpv.tok_v72_pub_bf16 = d_roll_tok72_;
+            lpv.tok_v72_priv_bf16 = d_roll_priv_;
+            lpv.events_u32 = privq_opt->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
+            lpv.event_lens = privq_opt->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+            batch_roll_->encode_packet_v72_dense_async(lpv, stream);
+        }
 
         V72ForwardInput fin_l{};
         fin_l.batch = lanes;
         fin_l.total_cands = 0;
-        fin_l.tokens_bf16 = reinterpret_cast<const Bf16*>(d_roll_priv_);
+        fin_l.tokens_bf16 = reinterpret_cast<const Bf16*>(leaf_priv_ptr);
         fin_l.events_u32 =
-            (privq_opt->cfg.enable_event_gru && leaf_max_ev > 0) ? d_roll_ev_ : nullptr;
+            (privq_opt->cfg.enable_event_gru && leaf_max_ev > 0) ? leaf_ev_ptr : nullptr;
         fin_l.event_lens =
-            (privq_opt->cfg.enable_event_gru && leaf_max_ev > 0) ? d_roll_evl_ : nullptr;
+            (privq_opt->cfg.enable_event_gru && leaf_max_ev > 0) ? leaf_evl_ptr : nullptr;
         fin_l.event_seq_len =
             (privq_opt->cfg.enable_event_gru && leaf_max_ev > 0) ? leaf_max_ev : 0;
         fin_l.event_stride =
@@ -2113,12 +2587,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             256U,
             0U,
             stream>>>(
-            {d_roll_meta_,
-             fout_l.rank4_logits,
-             d_leaf_util_,
-             payoff_vec,
-             lanes,
-             static_cast<int>(stg.oorasu.hero_seat)}
+            {leaf_meta_ptr, fout_l.rank4_logits, d_leaf_util_, payoff_vec, lanes, hero_seat_i}
         );
         ck(cudaMemcpyAsync(
                h_leaf_util_pin_,
@@ -2131,26 +2600,32 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         ck(cudaStreamSynchronize(stream), "r4 leaf sync");
     };
 
+    const bool flat_single_wave = cfg.ataraxos_core && (m0 * K_eff <= max_roll_lanes_);
+    const float eff_sparta_z = cfg.ataraxos_core ? 0.0F : cfg.sparta_z;
     int total_rounds_est = 1;
-    for (int tmp_m = m0; tmp_m > 2; tmp_m = std::max(2, tmp_m / 2)) {
-        ++total_rounds_est;
+    if (!flat_single_wave) {
+        for (int tmp_m = m0; tmp_m > 2; tmp_m = std::max(2, tmp_m / 2)) {
+            ++total_rounds_est;
+        }
     }
     int world_cursor = 0;
     int round_idx = 0;
+    double last_prior_se = 0.0;
+    float last_prior_z_raw = 0.0F;
     while (surv.size() >= 2U) {
         const int M = static_cast<int>(surv.size());
         const int rounds_left = std::max(1, total_rounds_est - round_idx);
         const int cap_k = std::max(1, max_roll_lanes_ / M);
         int world_offset = 0;
         int Kr = 1;
-        if (world_cursor < K) {
-            const int rem_k = K - world_cursor;
+        if (world_cursor < K_eff) {
+            const int rem_k = K_eff - world_cursor;
             const int slice_target = (rounds_left > 1) ? std::max(1, rem_k / rounds_left) : rem_k;
             Kr = std::max(1, std::min({cap_k, rem_k, slice_target}));
             world_offset = world_cursor;
             world_cursor += Kr;
         } else {
-            Kr = std::max(1, std::min(K, cap_k));
+            Kr = std::max(1, std::min(K_eff, cap_k));
             world_offset = 0;
         }
 
@@ -2159,8 +2634,10 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         std::vector<double> world_u(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
         std::vector<double> world_g(static_cast<Sz>(M) * static_cast<Sz>(Kr), 0.0);
         std::vector<int> s_idx_round(static_cast<Sz>(Kr), 0);
+        std::vector<int> orig_wk_round(static_cast<Sz>(Kr), 0);
         for (int k = 0; k < Kr; ++k) {
-            s_idx_round[static_cast<Sz>(k)] = world_perm[static_cast<Sz>(world_offset + k)];
+            s_idx_round[static_cast<Sz>(k)] = world_perm_compact[static_cast<Sz>(world_offset + k)];
+            orig_wk_round[static_cast<Sz>(k)] = world_perm_orig[static_cast<Sz>(world_offset + k)];
         }
         double best_pol_ev = -1.0e30;
         int best_pol = 0;
@@ -2174,7 +2651,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 std::vector<double> g_vec(static_cast<Sz>(Kr), 0.0);
                 double s = 0.0;
                 for (int k = 0; k < Kr; ++k) {
-                    const int wk = s_idx_round[static_cast<Sz>(k)];
+                    const int orig_wk = orig_wk_round[static_cast<Sz>(k)];
                     double u_k = static_cast<double>(h_leaf_util_pin_[m * Kr + k]);
                     g_vec[static_cast<Sz>(k)] = u_k;
                     pol_world_g[static_cast<Sz>(m) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] =
@@ -2182,11 +2659,13 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                     if (use_cv) {
                         const double q_wk =
                             static_cast<double>(h_q_kxa_pin_
-                                                    [static_cast<Sz>(wk) * static_cast<Sz>(A) +
+                                                    [static_cast<Sz>(orig_wk) * static_cast<Sz>(A) +
                                                      static_cast<Sz>(orig_idx)]);
                         u_k = q_cheap_mean[static_cast<Sz>(orig_idx)] + (u_k - q_wk);
                     }
-                    if (is_oorasu) {
+                    // Bug 3A: under Ataraxos-Core, use exact per-world rollout u_k directly in
+                    // Oorasu instead of smearing 50/50 with Rung-3 q_r3.
+                    if (is_oorasu && !cfg.ataraxos_core) {
                         u_k = 0.5 * u_k + 0.5 * static_cast<double>(res.q_r3[orig_idx]);
                     }
                     pol_world_u[static_cast<Sz>(m) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] =
@@ -2194,23 +2673,24 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                     s += u_k;
                 }
                 if (use_strat) {
-                    std::vector<double> c_all(static_cast<Sz>(K), 0.0);
-                    for (int k = 0; k < K; ++k) {
-                        c_all[static_cast<Sz>(k)] =
+                    std::vector<double> c_all(static_cast<Sz>(K_eff), 0.0);
+                    for (int j = 0; j < K_eff; ++j) {
+                        const int orig_w = valid_worlds[static_cast<Sz>(j)];
+                        c_all[static_cast<Sz>(j)] =
                             static_cast<double>(h_q_kxa_pin_
-                                                    [static_cast<Sz>(k) * static_cast<Sz>(A) +
+                                                    [static_cast<Sz>(orig_w) * static_cast<Sz>(A) +
                                                      static_cast<Sz>(orig_idx)]);
                     }
                     double est = v72_stratified_residual_mean(
                         c_all.data(),
-                        K,
+                        K_eff,
                         strat_of.data(),
                         2,
                         s_idx_round.data(),
                         g_vec.data(),
                         Kr
                     );
-                    if (is_oorasu) {
+                    if (is_oorasu && !cfg.ataraxos_core) {
                         est = 0.5 * est + 0.5 * static_cast<double>(res.q_r3[orig_idx]);
                     }
                     pol_q[static_cast<Sz>(m)] = est;
@@ -2245,12 +2725,19 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         });
 
         // Signed Paired-CRN Welch z (or matching Stratified Residual z when use_strat is active)
-        // on the actual God-Equation objective difference:
+        // on both raw Q difference and the God-Equation objective difference:
         //   d = eff_tau * (log_pi[a1] - log_pi[a2]) + (Q_hat(a1) - Q_hat(a2))
         // NEVER uses std::fabs(md): negative md MUST NOT trigger early stopping or SPARTA pass!
-        auto paired_signed_z = [&](int m1, int m2) -> float {
+        auto paired_stats = [&](int m1,
+                                int m2,
+                                double& se_out,
+                                float& z_raw_out,
+                                float& z_god_out) {
+            se_out = 0.0;
+            z_raw_out = 0.0F;
+            z_god_out = 0.0F;
             if (Kr < 2 || m1 == m2) {
-                return 0.0F;
+                return;
             }
             const int a1 = surv[static_cast<Sz>(m1)];
             const int a2 = surv[static_cast<Sz>(m2)];
@@ -2259,19 +2746,27 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                    (static_cast<double>(log_pi[static_cast<Sz>(a1)]) -
                     static_cast<double>(log_pi[static_cast<Sz>(a2)])))
                 : 0.0;
+            auto ratio_clamp = [](double num, double se) -> float {
+                if (se > 1.0e-7) {
+                    return std::clamp(static_cast<float>(num / se), -20.0F, 20.0F);
+                }
+                return (num > 1.0e-7) ? 20.0F : ((num < -1.0e-7) ? -20.0F : 0.0F);
+            };
             if (use_strat) {
-                const double md = prior_delta +
-                    (static_cast<double>(res.q_r4[a1]) - static_cast<double>(res.q_r4[a2]));
-                std::vector<double> c_diff_all(static_cast<Sz>(K), 0.0);
-                for (int k = 0; k < K; ++k) {
-                    c_diff_all[static_cast<Sz>(k)] =
+                const double q_diff =
+                    static_cast<double>(res.q_r4[a1]) - static_cast<double>(res.q_r4[a2]);
+                const double md = prior_delta + q_diff;
+                std::vector<double> c_diff_all(static_cast<Sz>(K_eff), 0.0);
+                for (int j = 0; j < K_eff; ++j) {
+                    const int orig_w = valid_worlds[static_cast<Sz>(j)];
+                    c_diff_all[static_cast<Sz>(j)] =
                         static_cast<double>(
                             h_q_kxa_pin_
-                                [static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a1)]
+                                [static_cast<Sz>(orig_w) * static_cast<Sz>(A) + static_cast<Sz>(a1)]
                         ) -
                         static_cast<double>(
                             h_q_kxa_pin_
-                                [static_cast<Sz>(k) * static_cast<Sz>(A) + static_cast<Sz>(a2)]
+                                [static_cast<Sz>(orig_w) * static_cast<Sz>(A) + static_cast<Sz>(a2)]
                         );
                 }
                 std::vector<double> g_diff_s(static_cast<Sz>(Kr), 0.0);
@@ -2280,45 +2775,46 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                         world_g[static_cast<Sz>(m1) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] -
                         world_g[static_cast<Sz>(m2) * static_cast<Sz>(Kr) + static_cast<Sz>(k)];
                 }
-                const double se = (is_oorasu ? 0.5 : 1.0) *
+                se_out = ((is_oorasu && !cfg.ataraxos_core) ? 0.5 : 1.0) *
                     v72_stratified_paired_se(
-                                      c_diff_all.data(),
-                                      K,
-                                      strat_of.data(),
-                                      2,
-                                      s_idx_round.data(),
-                                      g_diff_s.data(),
-                                      Kr
+                             c_diff_all.data(),
+                             K_eff,
+                             strat_of.data(),
+                             2,
+                             s_idx_round.data(),
+                             g_diff_s.data(),
+                             Kr
                     );
-                if (se > 1.0e-7) {
-                    return std::clamp(static_cast<float>(md / se), -20.0F, 20.0F);
-                }
-                return (md > 1.0e-7) ? 20.0F : ((md < -1.0e-7) ? -20.0F : 0.0F);
+                z_raw_out = ratio_clamp(q_diff, se_out);
+                z_god_out = ratio_clamp(md, se_out);
+                return;
             }
-            double md = 0.0;
+            double md_raw = 0.0;
             for (int k = 0; k < Kr; ++k) {
-                md += prior_delta +
+                md_raw +=
                     (world_u[static_cast<Sz>(m1) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] -
                      world_u[static_cast<Sz>(m2) * static_cast<Sz>(Kr) + static_cast<Sz>(k)]);
             }
-            md /= static_cast<double>(Kr);
+            md_raw /= static_cast<double>(Kr);
             double var = 0.0;
             for (int k = 0; k < Kr; ++k) {
-                const double d = prior_delta +
+                const double d =
                     (world_u[static_cast<Sz>(m1) * static_cast<Sz>(Kr) + static_cast<Sz>(k)] -
                      world_u[static_cast<Sz>(m2) * static_cast<Sz>(Kr) + static_cast<Sz>(k)]) -
-                    md;
+                    md_raw;
                 var += d * d;
             }
-            const double se =
-                std::sqrt(var / (static_cast<double>(Kr) * static_cast<double>(Kr - 1)));
-            if (se > 1.0e-7) {
-                return std::clamp(static_cast<float>(md / se), -20.0F, 20.0F);
-            }
-            return (md > 1.0e-7) ? 20.0F : ((md < -1.0e-7) ? -20.0F : 0.0F);
+            se_out = std::sqrt(var / (static_cast<double>(Kr) * static_cast<double>(Kr - 1)));
+            z_raw_out = ratio_clamp(md_raw, se_out);
+            z_god_out = ratio_clamp(prior_delta + md_raw, se_out);
         };
 
-        const float z_pair = (M >= 2) ? paired_signed_z(order[0], order[1]) : 0.0F;
+        double se_top2 = 0.0;
+        float z_raw_top2 = 0.0F;
+        float z_pair = 0.0F;
+        if (M >= 2) {
+            paired_stats(order[0], order[1], se_top2, z_raw_top2, z_pair);
+        }
         res.sparta_z_top2 = z_pair;
 
         // Track exact signed z(rank-1, prior_best) whenever prior_best is in the active set!
@@ -2332,8 +2828,19 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         if (prior_m >= 0) {
             // Strictly measure challenger evidence against prior_best; report 0 when prior wins
             // so confident agreements never inflate override z diagnostics (use sparta_z_top2).
-            res.sparta_z_vs_prior =
-                (order[0] == prior_m) ? 0.0F : paired_signed_z(order[0], prior_m);
+            if (order[0] == prior_m) {
+                last_prior_se = 0.0;
+                last_prior_z_raw = 0.0F;
+                res.sparta_z_vs_prior = 0.0F;
+            } else {
+                paired_stats(
+                    order[0],
+                    prior_m,
+                    last_prior_se,
+                    last_prior_z_raw,
+                    res.sparta_z_vs_prior
+                );
+            }
         }
 
         ++round_idx;
@@ -2341,8 +2848,8 @@ V72SearchR34Result V72SearchR34Engine::search_state(
 
         // Bonferroni / multiple-testing adjustment across halving checks (M > 2)
         const float stop_z =
-            cfg.sparta_z * std::sqrt(1.0F + 0.25F * static_cast<float>(std::max(0, round_idx - 1)));
-        if (M <= 2 || (cfg.sparta_z > 0.0F && z_pair >= stop_z)) {
+            eff_sparta_z * std::sqrt(1.0F + 0.25F * static_cast<float>(std::max(0, round_idx - 1)));
+        if (flat_single_wave || M <= 2 || (eff_sparta_z > 0.0F && z_pair >= stop_z)) {
             break;
         }
         const int next_m = std::max(2, M / 2);
@@ -2374,6 +2881,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             best_i = idx;
         }
     }
+    const int pre_guard_best_i = best_i;
     float sm_s = 0.0F;
     for (int i = 0; i < A; ++i) {
         res.base.q_bar[i] = res.q_r4[i];
@@ -2404,54 +2912,88 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             cfg.rng_seed ^ static_cast<U64>(0xC0AF123456789ABULL),
             payoff_vec
         };
-        (void)base_.search_decision(actor, privq_opt, bnet_opt, st_in, cbc, stream);
-        v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(Kc), 128U, 0U, stream>>>(
+        const auto cres = base_.search_decision(actor, privq_opt, bnet_opt, st_in, cbc, stream);
+        int Kc_eff = Kc;
+        const int* d_cperm = nullptr;
+        std::vector<int> c_valid;
+        if (cres.riichi_invalid_worlds > 0 && cres.riichi_invalid_worlds < Kc &&
+            base_.last_world_valid_dev() != nullptr) {
+            ck(cudaMemcpyAsync(
+                   h_world_valid_pin_,
+                   base_.last_world_valid_dev(),
+                   static_cast<Sz>(Kc) * sizeof(std::uint8_t),
+                   cudaMemcpyDeviceToHost,
+                   stream
+               ),
+               "r4 confirm wvalid d2h");
+            ck(cudaStreamSynchronize(stream), "r4 confirm wvalid sync");
+            c_valid.reserve(static_cast<Sz>(Kc));
+            for (int k = 0; k < Kc; ++k) {
+                if (h_world_valid_pin_[k] != 0U) {
+                    c_valid.push_back(k);
+                }
+            }
+            if (!c_valid.empty() && static_cast<int>(c_valid.size()) < Kc) {
+                Kc_eff = static_cast<int>(c_valid.size());
+                ck(cudaMemcpyAsync(
+                       d_world_perm_,
+                       c_valid.data(),
+                       static_cast<Sz>(Kc_eff) * sizeof(int),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ),
+                   "r4 confirm wperm h2d");
+                d_cperm = d_world_perm_;
+            }
+        }
+        v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(Kc_eff), 128U, 0U, stream>>>(
             {base_.last_worlds_dev(),
-             nullptr,
+             d_cperm,
              d_opp_hands_,
              d_opp_aka_,
              d_wall_bag_,
              d_wall_aka_,
              d_world_seeds_,
-             Kc,
+             Kc_eff,
              cfg.rng_seed ^ static_cast<U64>(0xBEEF72009911ULL)}
         );
-        batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, Kc, stream);
+        batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, Kc_eff, stream);
         mahcu::BeliefWorldInjectViews civ = iv;
-        civ.num_worlds = Kc;
+        civ.num_worlds = Kc_eff;
         batch_worlds_->inject_belief_worlds_async(civ, stream);
 
         const std::vector<int> pair_cands = {best_i, prior_best};
-        run_rollout_wave(pair_cands, 0, Kc, res.best_continuation_policy);
+        run_rollout_wave(pair_cands, 0, Kc_eff, res.best_continuation_policy);
         const double prior_delta = use_tau
             ? (static_cast<double>(eff_tau) *
                (static_cast<double>(log_pi[static_cast<Sz>(best_i)]) -
                 static_cast<double>(log_pi[static_cast<Sz>(prior_best)])))
             : 0.0;
-        std::vector<double> c_diffs(static_cast<Sz>(Kc), 0.0);
+        std::vector<double> c_diffs(static_cast<Sz>(Kc_eff), 0.0);
         double c_mean = 0.0;
-        for (int k = 0; k < Kc; ++k) {
+        for (int k = 0; k < Kc_eff; ++k) {
             double u_best = static_cast<double>(h_leaf_util_pin_[k]);
-            double u_prior = static_cast<double>(h_leaf_util_pin_[Kc + k]);
-            if (is_oorasu) {
+            double u_prior = static_cast<double>(h_leaf_util_pin_[Kc_eff + k]);
+            if (is_oorasu && !cfg.ataraxos_core) {
                 u_best = 0.5 * u_best + 0.5 * static_cast<double>(res.q_r3[best_i]);
                 u_prior = 0.5 * u_prior + 0.5 * static_cast<double>(res.q_r3[prior_best]);
             }
             c_diffs[static_cast<Sz>(k)] = prior_delta + (u_best - u_prior);
             c_mean += c_diffs[static_cast<Sz>(k)];
         }
-        c_mean /= static_cast<double>(Kc);
+        c_mean /= static_cast<double>(Kc_eff);
         double c_ss = 0.0;
-        for (int k = 0; k < Kc; ++k) {
+        for (int k = 0; k < Kc_eff; ++k) {
             const double df = c_diffs[static_cast<Sz>(k)] - c_mean;
             c_ss += df * df;
         }
-        const double c_se =
-            std::sqrt(c_ss / (static_cast<double>(Kc) * static_cast<double>(std::max(1, Kc - 1))));
-        // Paired one-sided Student-t confirmation LCB on independent fresh worlds Kc
+        const double c_se = std::sqrt(
+            c_ss / (static_cast<double>(Kc_eff) * static_cast<double>(std::max(1, Kc_eff - 1)))
+        );
+        // Paired one-sided Student-t confirmation LCB on independent fresh worlds Kc_eff
         // (Cornish-Fisher expansion of t_{1-alpha, df} matching one-sided normal quantile z_base).
         const double z_base = std::max(1.645, static_cast<double>(cfg.sparta_z));
-        const double df = static_cast<double>(std::max(1, Kc - 1));
+        const double df = static_cast<double>(std::max(1, Kc_eff - 1));
         const double z2 = z_base * z_base;
         const double z3 = z2 * z_base;
         const double z5 = z3 * z2;
@@ -2459,7 +3001,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             (5.0 * z5 + 16.0 * z3 + 3.0 * z_base) / (96.0 * df * df);
         const double confirm_lcb = c_mean - t_crit * c_se;
         res.confirm_eb_lower = static_cast<float>(confirm_lcb);
-        res.confirm_worlds_run = Kc;
+        res.confirm_worlds_run = Kc_eff;
         if (cfg.use_sparta_guard && confirm_lcb <= 0.0) {
             best_i = prior_best;
         }
@@ -2472,6 +3014,18 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     res.base.best_mahcu_action = cand_mahcu_all[best_i];
     res.base.v_god =
         use_tau ? (eff_tau * (mx_s + std::log(std::max(sm_s, 1.0e-30F)))) : res.q_r4[best_i];
+    fill_override_diag(
+        res,
+        pre_guard_best_i,
+        worlds_valid_reported,
+        K,
+        D,
+        eff_tau,
+        true,
+        true,
+        static_cast<float>(last_prior_se),
+        last_prior_z_raw
+    );
     return res;
 }
 

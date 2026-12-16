@@ -25,6 +25,8 @@ struct TileArgs {
     int src_k = 0;
     int m_actions = 0;
     int src_offset = 0;
+    const std::uint64_t* d_world_seeds = nullptr;
+    u64* dst_lane_seeds = nullptr;
 };
 
 struct CopyIndexedPairsArgs {
@@ -340,7 +342,13 @@ __global__ void __launch_bounds__(
         return;
     }
     const int src_lane = args.src_offset + (dst_lane % args.src_k);
-    if (src_lane < 0 || src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
+    if (src_lane < 0 || src_lane >= src.games) {
+        return;
+    }
+    if (args.d_world_seeds != nullptr && args.dst_lane_seeds != nullptr) {
+        args.dst_lane_seeds[dst_lane] = args.d_world_seeds[src_lane];
+    }
+    if (src.hot == dst.hot && src_lane == dst_lane) {
         return;
     }
 
@@ -545,93 +553,40 @@ __global__ void __launch_bounds__(
             }
         }
     }
+    // Bug 1A: clear stale lookahead tile indices (bits 16..31 = 0xFFFF => -1, -1) so
+    // download_states(materialize_yaku=true) never overwrites the rebuilt Hero/opponent win
+    // cache with pre-injection lookahead tiles when yaku_stale = 1.
+    hi_word |= 0xFFFF0000U;
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)] = hi_word;
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)] = flags0;
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kColdAction)] = cold_act;
-
-    // 1b. On Hero claim/chankan turns (target >= 0), clear stale opponent claim masks and hidden
-    //     ColdMeta yaku from root so Pass never activates a Pon/Chi on missing tiles (SWAR
-    //     underflow) or leaks root's hidden Ron fan/fu. When Hero holds Pon/OpenKan (no Ron),
-    //     recompute Shimocha's lower-priority Chi claim strictly from the newly injected hand.
-    const u32 flags1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
-    const int tgt = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
-    if (tgt >= 0 && tgt < 37) {
-        u32 clo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)];
-        u32 chi = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)];
-        const u32 hero_claim = fast::get_claim(clo, chi, hero);
-        fast::ColdMeta& cm_c = batch.cold[k];
-#pragma unroll
-        for (int rel = 1; rel <= 3; ++rel) {
-            const int opp = (hero + rel) & 3;
-            fast::set_claim(clo, chi, opp, 0U);
-            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 0)] = 0U;
-            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 1)] = 0U;
-            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 2)] = 0U;
-            cm_c.has_yaku[opp][0] = 0U;
-            cm_c.has_yaku[opp][1] = 0U;
-            cm_c.fan[opp][0] = 0;
-            cm_c.fan[opp][1] = 0;
-            cm_c.fu[opp][0] = 0;
-            cm_c.fu[opp][1] = 0;
-        }
-        const bool kan_decl = ((flags1 >> 28U) & 1U) != 0U;
-        const bool post_ron = ((flags1 >> 4U) & 0xFU) != 0U;
-        const int last_p = static_cast<int>((flags1 >> 12U) & 7U) - 1;
-        const u32 rp_c = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
-        const int next_ix_c = static_cast<int>(static_cast<i8>(rp_c & 0xFFU));
-        const int last_ix_c = static_cast<int>(static_cast<i8>((rp_c >> 8U) & 0xFFU));
-        if (!kan_decl && !post_ron && last_p >= 0 && last_p < 4 && next_ix_c >= last_ix_c &&
-            (hero_claim & fast::kClaimRonBit) == 0U &&
-            (hero_claim & fast::kClaimPonKanBits) != 0U) {
-            const int left = (last_p + 1) & 3;
-            const int ttype = to_tile_type(tgt);
-            const bool left_riichi = ((flags0 >> static_cast<u32>(left)) & 1U) != 0U;
-            if (left != hero && !left_riichi && ttype >= 0 && ttype < 27) {
-                const int tgroup = ttype / 9;
-                const int tidx = ttype - tgroup * 9;
-                const u32 lhm =
-                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + left)];
-                const u32 lhp =
-                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + left)];
-                const u32 lhs =
-                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + left)];
-                const u32 lhz =
-                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + left)];
-                const u32 lchi = compute_chi_claims_word(lhm, lhp, lhs, lhz, tgroup, tidx);
-                if (lchi != 0U) {
-                    fast::set_claim(clo, chi, left, lchi);
-                    batch.pmask[fast::aosoa_idx(k, 12, left * 3 + 2)] = lchi << 10U;
-                }
-            }
-        }
-        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)] = clo;
-        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)] = chi;
-    }
 
     // Mark yaku_stale so subsequent rollouts recompute yaku cleanly.
     u32 dm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kDiscAndMeta)];
     dm |= (1U << 28U);
     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kDiscAndMeta)] = dm;
 
+    int total_kans = 0;
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+        const u32 hz_p = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + p)];
+        total_kans += static_cast<int>((hz_p >> 27U) & 7U);
+    }
+    if (total_kans > kMaxKansPerRound) {
+        total_kans = kMaxKansPerRound;
+    }
+
     // 2. Deterministically shuffle unseen wall bag 1-to-1 into all unseen slots of
     //    deck[0..next_deck_ix] (live wall + un-drawn dead wall + remaining rinshan + ura-dora),
     //    strictly preserving revealed omote dora indicators deck[9 - 2*i] and drawn rinshan
-    //    deck[10..10+total_kans-1]. Zero local arrays (STACK: 0).
+    //    deck[10..10+total_kans-1]. Runs BEFORE claim/win yaku rebuild so BOTH Hero and injected
+    //    opponents evaluate strictly against THIS world's sampled ura-dora (zero root leakage).
     if (args.v.wall_bag_34 != nullptr) {
         const u32 rp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
         const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
         const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
         const int n_ind =
             (n_kan_doras + 1 < kMaxDoraIndicators) ? (n_kan_doras + 1) : kMaxDoraIndicators;
-        int total_kans = 0;
-#pragma unroll
-        for (int p = 0; p < kPlayers; ++p) {
-            const u32 hz_p = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + p)];
-            total_kans += static_cast<int>((hz_p >> 27U) & 7U);
-        }
-        if (total_kans > kMaxKansPerRound) {
-            total_kans = kMaxKansPerRound;
-        }
         auto is_skipped = [&](int d) -> bool {
             if ((d & 1) == 1 && d <= kFirstDoraIndicatorIndex &&
                 d >= kFirstDoraIndicatorIndex - 2 * (n_ind - 1)) {
@@ -710,9 +665,11 @@ __global__ void __launch_bounds__(
         }
     }
 
-    // 3. P0.3: Rebuild Hero's immediate Ron/Tsumo win-scoring cache strictly from THIS injected
-    //    world's omote + sampled ura-dora indicators (eliminates hidden-ura leakage from root in
-    //    eval AND eliminates live/eval scoring mismatch where live MJAI leaves fan/fu uncached!).
+    // 3. Rebuild Hero's immediate Ron/Tsumo win-scoring cache AND (Bug 1B) on Hero claim/chankan
+    //    turns (`tgt >= 0`) clear stale opponent claims/ColdMeta and rebuild injected opponents'
+    //    exact Ron (+ Pon/OpenKan/Shimocha Chi) claims strictly from THIS world's hands & sampled
+    //    ura-dora using one shared `yaku_evaluate` call site and `sh_hw` SMEM (ZERO extra SMEM,
+    //    STACK: 0).
     __shared__ InjectHeroWinSmem sh_hw;
     const int tid = static_cast<int>(threadIdx.x);
     fast::ColdMeta& cm_h = batch.cold[k];
@@ -723,15 +680,118 @@ __global__ void __launch_bounds__(
     cm_h.fu[hero][0] = 0;
     cm_h.fu[hero][1] = 0;
 
+    const u32 flags1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
+    const int tgt = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
+    const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
+    u32 clo = 0U;
+    u32 chi = 0U;
+    u32 hero_claim = 0U;
+    if (has_tgt) {
+        clo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)];
+        chi = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)];
+        hero_claim = fast::get_claim(clo, chi, hero);
+#pragma unroll
+        for (int rel = 1; rel <= 3; ++rel) {
+            const int opp = (hero + rel) & 3;
+            fast::set_claim(clo, chi, opp, 0U);
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 0)] = 0U;
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 1)] = 0U;
+            batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 2)] = 0U;
+            cm_h.has_yaku[opp][0] = 0U;
+            cm_h.has_yaku[opp][1] = 0U;
+            cm_h.fan[opp][0] = 0;
+            cm_h.fan[opp][1] = 0;
+            cm_h.fu[opp][0] = 0;
+            cm_h.fu[opp][1] = 0;
+        }
+    }
+
     const u32 em2 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kEnvMask2)];
     const bool hero_can_tsumo = ((em2 >> static_cast<u32>(kActionTsumo - 64)) & 1U) != 0U;
     const bool hero_can_ron = ((em2 >> static_cast<u32>(kActionRon - 64)) & 1U) != 0U;
-    if (hero_can_tsumo || hero_can_ron) {
-        const bool is_ron = hero_can_ron;
-        const int last_draw = static_cast<int>((flags1 >> 15U) & 0x3FU) - 1;
-        const int win_tile = is_ron ? tgt : last_draw;
-        if (win_tile >= 0 && win_tile < kTileTypesWithRed) {
-            const bool hero_rii = ((flags0 >> static_cast<u32>(hero)) & 1U) != 0U;
+    const int last_draw = static_cast<int>((flags1 >> 15U) & 0x3FU) - 1;
+    const bool kan_decl = ((flags1 >> 28U) & 1U) != 0U;
+    const bool post_ron = ((flags1 >> 4U) & 0xFU) != 0U;
+    const int last_p = static_cast<int>((flags1 >> 12U) & 7U) - 1;
+    const u32 rp_c = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
+    const int next_ix_c = static_cast<int>(static_cast<i8>(rp_c & 0xFFU));
+    const int last_ix_c = static_cast<int>(static_cast<i8>((rp_c >> 8U) & 0xFFU));
+    const bool is_haitei_c = (((flags1 >> 30U) & 1U) != 0U) || (next_ix_c < last_ix_c);
+    const int left_p = (last_p >= 0 && last_p < kPlayers) ? ((last_p + 1) & 3) : -1;
+    const int ttype = has_tgt ? to_tile_type(tgt) : -1;
+    const int tgroup = (ttype >= 0 && ttype < 27) ? (ttype / 9) : 3;
+    const int tidx = (tgroup < 3) ? (ttype - tgroup * 9) : (ttype - 27);
+    const bool can_opp_claim = has_tgt && !post_ron && last_p >= 0 && last_p < kPlayers;
+    const int prev_wind = static_cast<int>(cm_h.round) / kPlayers;
+
+#pragma unroll 1
+    for (int rel = 0; rel < kPlayers; ++rel) {
+        const int seat = (hero + rel) & 3;
+        bool do_eval = false;
+        bool is_ron = true;
+        int win_tile = tgt;
+        u32 opp_c = 0U;
+        const bool seat_rii = ((flags0 >> static_cast<u32>(seat)) & 1U) != 0U;
+
+        if (rel == 0) {
+            if (hero_can_tsumo || hero_can_ron) {
+                is_ron = hero_can_ron;
+                win_tile = is_ron ? tgt : last_draw;
+                do_eval = (win_tile >= 0 && win_tile < kTileTypesWithRed);
+            }
+        } else if (can_opp_claim && seat != last_p) {
+            const u32 cw_lo =
+                batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + seat)];
+            const u32 cw_hi = (hi_word >> static_cast<u32>(seat * 2)) & 3U;
+            const bool opp_cw = (ttype < 32)
+                ? (((cw_lo >> static_cast<u32>(ttype)) & 1U) != 0U)
+                : (((cw_hi >> static_cast<u32>(ttype - 32)) & 1U) != 0U);
+            const bool opp_fur = (((flags0 >> static_cast<u32>(16 + seat)) |
+                                   (flags0 >> static_cast<u32>(20 + seat))) &
+                                  1U) != 0U;
+            if (opp_cw && !opp_fur) {
+                do_eval = true;
+                is_ron = true;
+                win_tile = tgt;
+            }
+            if (!kan_decl && !is_haitei_c && !seat_rii) {
+                const u32 ohm =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + seat)];
+                const u32 ohp =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + seat)];
+                const u32 ohs =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + seat)];
+                const u32 ohz =
+                    batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + seat)];
+                if ((hero_claim & fast::kClaimPonKanBits) == 0U) {
+                    const u32 grp_w =
+                        (tgroup == 0) ? ohm : ((tgroup == 1) ? ohp : ((tgroup == 2) ? ohs : ohz));
+                    const u32 folded = (grp_w >> static_cast<u32>(tidx * 3)) & 7U;
+                    if (folded >= 2U) {
+                        if (tgroup < 3 && tidx == 4) {
+                            const u32 hr = (ohz >> static_cast<u32>(21 + tgroup)) & 1U;
+                            const u32 blk = folded - hr;
+                            if (blk >= 2U) {
+                                opp_c |= fast::kClaimPonBit;
+                            }
+                            if (blk >= 1U && hr != 0U) {
+                                opp_c |= fast::kClaimPonRedBit;
+                            }
+                        } else {
+                            opp_c |= fast::kClaimPonBit;
+                        }
+                        if (total_kans < kMaxKansPerRound && folded == 3U) {
+                            opp_c |= fast::kClaimOpenKanBit;
+                        }
+                    }
+                }
+                if (seat == left_p && tgroup < 3) {
+                    opp_c |= compute_chi_claims_word(ohm, ohp, ohs, ohz, tgroup, tidx);
+                }
+            }
+        }
+
+        if (do_eval) {
             i8* const dora = sh_hw.dora[tid];
 #pragma unroll
             for (int f = 0; f < kTileTypes; ++f) {
@@ -743,21 +803,21 @@ __global__ void __launch_bounds__(
                 if (ind >= 0) {
                     dora[dora_of_indicator(to_tile_type(ind))] += 1;
                 }
-                if (hero_rii && args.enable_ura_dora) {
+                if (seat_rii && args.enable_ura_dora) {
                     const int ura = static_cast<int>(cm_h.ura_dora_indicators[i]);
                     if (ura >= 0) {
                         dora[dora_of_indicator(to_tile_type(ura))] += 1;
                     }
                 }
             }
-            const u32 hm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + hero)];
-            const u32 hp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + hero)];
-            const u32 hs = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + hero)];
-            const u32 hz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + hero)];
+            const u32 hm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + seat)];
+            const u32 hp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + seat)];
+            const u32 hs = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + seat)];
+            const u32 hz = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + seat)];
             const int n_meld = static_cast<int>((hz >> 24U) & 7U);
             i8* const h37 = sh_hw.hand37[tid];
             expand_hand37_local(h37, hm, hp, hs, hz);
-            if (!is_ron && h37[win_tile] > 0) {
+            if (rel == 0 && !is_ron && h37[win_tile] > 0) {
                 // Hero's 14-tile Tsumo hand already includes last_draw; yaku_evaluate folds
                 // `win_tile` in, matching pre-draw yaku_lookahead.
                 h37[win_tile] = static_cast<i8>(h37[win_tile] - 1);
@@ -765,29 +825,47 @@ __global__ void __launch_bounds__(
             u16* const melds = sh_hw.melds[tid];
 #pragma unroll
             for (int m = 0; m < kMaxMelds; ++m) {
-                melds[m] = batch.melds[fast::aosoa_idx(k, 16, hero * kMaxMelds + m)];
+                melds[m] = batch.melds[fast::aosoa_idx(k, 16, seat * kMaxMelds + m)];
             }
-            const int prev_wind = static_cast<int>(cm_h.round) / kPlayers;
-            const int hero_wind = static_cast<int>(cm_h.seat_wind[hero]);
+            const int seat_wind = static_cast<int>(cm_h.seat_wind[seat]);
             const YakuValue yv = yaku_evaluate(
                 tables,
                 h37,
                 melds,
                 n_meld,
                 win_tile,
-                hero_rii,
+                seat_rii,
                 is_ron,
                 prev_wind,
-                hero_wind,
+                seat_wind,
                 dora,
                 args.use_red_fives,
                 nullptr,
                 args.enable_single_double_yakuman
             );
-            cm_h.has_yaku[hero][0] = yv.has_yaku ? 1U : 0U;
-            cm_h.fan[hero][0] = yv.fan;
-            cm_h.fu[hero][0] = yv.fu;
+            cm_h.has_yaku[seat][0] = yv.has_yaku ? 1U : 0U;
+            cm_h.fan[seat][0] = yv.fan;
+            cm_h.fu[seat][0] = yv.fu;
+            if (rel > 0) {
+                if (yv.has_yaku || is_haitei_c || kan_decl) {
+                    opp_c |= fast::kClaimRonBit;
+                } else {
+                    // Completed hand without yaku triggers temporary pass-furiten (rules.hpp:414).
+                    flags0 |= 1U << static_cast<u32>(20 + seat);
+                }
+            }
         }
+
+        if (rel > 0 && opp_c != 0U) {
+            fast::set_claim(clo, chi, seat, opp_c);
+            batch.pmask[fast::aosoa_idx(k, 12, seat * 3 + 2)] = opp_c << 10U;
+        }
+    }
+
+    if (has_tgt) {
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)] = clo;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)] = chi;
+        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)] = flags0;
     }
 }
 
@@ -1300,7 +1378,9 @@ void launch_tile_worlds_for_actions(
     int src_k,
     int m_actions,
     cudaStream_t stream,
-    int src_offset
+    int src_offset,
+    const std::uint64_t* d_world_seeds,
+    u64* dst_lane_seeds
 ) {
     if (src_k <= 0 || m_actions <= 0 || dst.games <= 0) {
         return;
@@ -1309,7 +1389,7 @@ void launch_tile_worlds_for_actions(
     tile_worlds_for_actions_kernel<<<blocks, 128U, 0U, stream>>>(
         src,
         dst,
-        {src_k, m_actions, src_offset}
+        {src_k, m_actions, src_offset, d_world_seeds, dst_lane_seeds}
     );
 }
 

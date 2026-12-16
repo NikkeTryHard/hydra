@@ -83,14 +83,72 @@ struct V72SearchR34Config {
     float confirm_delta = 0.05F;  // Maurer-Pontil confidence failure probability delta
     bool enable_policy_portfolio =
         false;  // evaluate {neutral, safety, value} bounded continuations
+    bool ataraxos_core = false;  // Clean Ataraxos-Core Rung-4 mode (direct actor, flat CRN wave)
+    bool rollout_to_kyoku_end = false;  // Latch rollout lanes on kyoku settlement
     float world_temp = 1.0F;
     float fast_rollout_temp = 0.0F;  // 0.0 => greedy v7.2-Fast continuation
     std::uint64_t rng_seed = 72700ULL;
 };
 
+inline void v72_apply_ataraxos_core_defaults(V72SearchR34Config& cfg) noexcept {
+    cfg.ataraxos_core = true;
+    cfg.tau = 0.03F;
+    cfg.oorasu_tau = -1.0F;
+    cfg.dealin_blend = 0.0F;
+    cfg.voi_skip_prob = 1.01F;
+    cfg.use_sparta_guard = false;
+    cfg.sparta_z = 0.0F;
+    cfg.use_control_variate = false;
+    cfg.screen_worlds = 0;
+    cfg.confirm_worlds = 0;
+    cfg.enable_policy_portfolio = false;
+    cfg.init_shortlist = 4;
+    cfg.rollout_depth = 12;
+}
+
+struct V72OverrideGateRecord {
+    int prior_idx = 0;
+    int prior_mahcu_action = 0;
+    int challenger_idx = 0;
+    int challenger_mahcu_action = 0;
+    int final_mahcu_action = 0;
+    int action_kind_prior = 0;
+    int action_kind_challenger = 0;
+    bool would_override = false;
+    bool did_override = false;
+    float prior_top1_prob = 0.0F;
+    float prior_top2_prob = 0.0F;
+    float prior_entropy = 0.0F;
+    float prior_log_gap = 0.0F;
+    int num_legal_actions = 0;
+    float q_r3_gap = 0.0F;
+    float q_r4_gap = 0.0F;
+    float god_score_gap = 0.0F;
+    float paired_se = 0.0F;
+    float paired_z_raw = 0.0F;
+    float sparta_z_vs_prior = 0.0F;
+    float jensen_gap = 0.0F;
+    int worlds_valid = 0;
+    int worlds_total = 0;
+    int rollout_depth = 0;
+    int rollout_plies = 0;
+    float tau_used = 0.0F;
+    int round_num = 0;
+    int honba = 0;
+    int kyotaku = 0;
+    int live_wall = 0;
+    int hero_rank = 0;
+    bool is_oorasu = false;
+    int opp_riichi_count = 0;
+    bool hero_riichi = false;
+    float dealin_prob_prior = 0.0F;
+    float dealin_prob_challenger = 0.0F;
+};
+
 struct V72SearchR34Result {
     V72SearchResult base{};
     mahcu::DealInTable34 dealin34{};
+    V72OverrideGateRecord override_diag{};
     bool voi_skipped = false;
     bool oorasu_active = false;
     bool stratified_used = false;
@@ -247,6 +305,8 @@ private:
     std::uint8_t* d_wall_bag_ = nullptr;  // [max_K, 34]
     std::uint8_t* d_wall_aka_ = nullptr;  // [max_K, 3]
     std::uint64_t* d_world_seeds_ = nullptr;  // [max_K]
+    int* d_world_perm_ = nullptr;  // [max_K] preallocated valid-world / stratified permutation
+    std::uint8_t* h_world_valid_pin_ = nullptr;  // [max_K] pinned host validity flags
     mahcu::DealInTable34* d_dealin34_ = nullptr;
     V72OorasuState* d_oorasu_ = nullptr;
     float* d_r3_q_in_ = nullptr;  // [125]
@@ -270,8 +330,15 @@ private:
     std::int32_t* d_roll_acts_ = nullptr;
     std::int32_t* d_cand_mahcu_ = nullptr;  // [16] surviving action codes
     mahcu::LaneRolloutMeta* d_roll_meta_ = nullptr;
+    std::uint16_t* d_latched_priv_ = nullptr;  // [max_roll_lanes, 39 * 104]
+    mahcu::LaneRolloutMeta* d_latched_meta_ = nullptr;  // [max_roll_lanes]
+    std::uint32_t* d_latched_ev_ = nullptr;  // [max_roll_lanes, 72]
+    std::int32_t* d_latched_evl_ = nullptr;  // [max_roll_lanes]
+    std::uint8_t* d_lane_latched_ = nullptr;  // [max_roll_lanes]
+    std::uint32_t* d_latch_cnt_ = nullptr;  // [2]: {latched_cnt, max_latched_evlen}
     float* d_leaf_util_ = nullptr;  // [max_roll_lanes]
     std::uint32_t* h_tc2_pin_ = nullptr;
+    std::uint32_t* h_latch_cnt_pin_ = nullptr;
     float* h_leaf_util_pin_ = nullptr;
     float* h_q_kxa_pin_ =
         nullptr;  // [max_worlds_ * 125] pinned host slab for Sec 10 control variate

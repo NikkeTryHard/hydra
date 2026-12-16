@@ -45,7 +45,9 @@ void launch_tile_worlds_for_actions(
     int src_k,
     int m_actions,
     cudaStream_t stream,
-    int src_offset = 0
+    int src_offset = 0,
+    const std::uint64_t* d_world_seeds = nullptr,
+    u64* dst_lane_seeds = nullptr
 );
 void launch_copy_indexed_pairs(
     const fast::DeviceBatch& src,
@@ -2620,7 +2622,8 @@ void CudaBatch::tile_worlds_slice_from_async(
     int src_offset,
     int src_k,
     int m_actions,
-    void* cuda_stream
+    void* cuda_stream,
+    const std::uint64_t* d_world_seeds
 ) {
     Impl& dst_impl = *impl_;
     const Impl& src_impl = *src.impl_;
@@ -2636,13 +2639,21 @@ void CudaBatch::tile_worlds_slice_from_async(
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : dst_impl.stream;
     dst_impl.ensure_fast(s);
+    u64* dst_seeds = nullptr;
+    if (d_world_seeds != nullptr) {
+        dst_impl.ensure_lane_seeds();
+        dst_impl.fast_batch.lane_seeds = dst_impl.device_lane_seeds;
+        dst_seeds = dst_impl.device_lane_seeds;
+    }
     cuda_detail::launch_tile_worlds_for_actions(
         src_impl.fast_batch,
         dst_impl.fast_batch,
         src_k,
         m_actions,
         s,
-        src_offset
+        src_offset,
+        d_world_seeds,
+        dst_seeds
     );
     check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
     dst_impl.fast_valid = true;

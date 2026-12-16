@@ -253,7 +253,8 @@ public:
         int src_offset,
         int src_k,
         int m_actions,
-        void* cuda_stream = nullptr
+        void* cuda_stream = nullptr,
+        const std::uint64_t* d_world_seeds = nullptr
     );
     // Copy `count` arbitrary source lanes (`d_src_lanes[0..count-1]`) into paired destination
     // slots `dst_offset + i` (branch A) and `dst_offset + dst_stride + i` (branch B).

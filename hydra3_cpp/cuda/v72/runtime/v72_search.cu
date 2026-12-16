@@ -805,16 +805,20 @@ __global__ void __launch_bounds__(128, 4) v72_search_enforce_riichi_tenpai_kerne
                 if (((riichi_mask >> z) & 1) == 0) {
                     continue;
                 }
+                int tot = 0;
                 for (int f = 0; f < 34; ++f) {
                     const int rf = s_red_slot_for_face(f);
-                    ws.hand34[f] =
+                    const std::uint8_t c =
                         static_cast<std::uint8_t>(ws.w4[z][f] + ((rf >= 0) ? ws.w4[z][rf] : 0U));
+                    ws.hand34[f] = c;
+                    tot += static_cast<int>(c);
                 }
-                const int mc = static_cast<int>(
-                    rintf(__bfloat162float(a.tok_pub_96[(35 + z) * kTokPubW + 45]) * 4.0F)
-                );
-                const int sh_f = s_opp_shanten_swapped(a.tables, ws.hand34, mc, -1, -1);
-                if (sh_f != 0 || !s_is_legal_tenpai_swapped(a.tables, ws.hand34, mc, -1, -1)) {
+                const int mc = max(0, min(4, (13 - tot + 1) / 3));
+                const int sh_f = (tot > 0 && (tot % 3) == 1)
+                    ? s_opp_shanten_swapped(a.tables, ws.hand34, mc, -1, -1)
+                    : 1;
+                if (tot <= 0 || (tot % 3) != 1 || sh_f != 0 ||
+                    !s_is_legal_tenpai_swapped(a.tables, ws.hand34, mc, -1, -1)) {
                     all_ok = 0U;
                     break;
                 }

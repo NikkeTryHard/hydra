@@ -329,6 +329,7 @@ add_test(NAME hydra3_v72_search_r34_zero_spill
         v72_r4_fill_root_actions_kernel
         v72_r4_compact_desc_kernel
         v72_r4_pick_actions_kernel
+        v72_r4_latch_kyoku_end_kernel
         v72_r4_eval_leaf_utility_kernel
 )
 set_tests_properties(hydra3_v72_search_r34_zero_spill PROPERTIES LABELS "cpu;spill;v72")
