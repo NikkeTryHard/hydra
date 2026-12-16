@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "hydra3/v72/v72_config.hpp"
+
 namespace hydra3::v72::detail {
 namespace {
 
@@ -28,7 +30,7 @@ struct V72CriticReplayRing {
     int write_wave = 0;
     int filled_waves = 0;
 
-    std::uint16_t* tok_priv = nullptr;  // [cap_ticks, B, 39, 104]
+    std::uint16_t* tok_priv = nullptr;  // [cap_ticks, B, 39, 128]
     U32* events_u32 = nullptr;  // [cap_ticks, B, 72] (if has_eg)
     std::int32_t* event_lens = nullptr;  // [cap_ticks, B] (if has_eg)
     std::int8_t* desc_compact = nullptr;  // [cap_ticks, cap_cands, 16]
@@ -71,7 +73,7 @@ struct V72CriticReplayRing {
         auto mal = [](auto*& p, Sz n, const char* tag) {
             ck_rr(cudaMalloc(&p, n * sizeof(*p)), tag);
         };
-        mal(tok_priv, ct * b * 39U * 104U, "rr tok_priv");
+        mal(tok_priv, ct * b * static_cast<Sz>(kV72PrivWireFloats), "rr tok_priv");
         if (has_eg) {
             mal(events_u32, ct * b * 72U, "rr ev_u32");
             mal(event_lens, ct * b, "rr ev_lens");
@@ -159,7 +161,7 @@ struct V72CriticReplayRing {
                 tag
             );
         };
-        cpy(tok_priv, src.tok_priv, b * 39U * 104U, "rr cpy tok_priv");
+        cpy(tok_priv, src.tok_priv, b * static_cast<Sz>(kV72PrivWireFloats), "rr cpy tok_priv");
         if (has_eg && src.events_u32 != nullptr && src.event_lens != nullptr) {
             cpy(events_u32, src.events_u32, b * 72U, "rr cpy ev");
             cpy(event_lens, src.event_lens, b, "rr cpy evl");

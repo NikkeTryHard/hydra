@@ -813,11 +813,11 @@ __global__ void __launch_bounds__(256, 4) v72_r4_pick_actions_kernel(R4PickArgs 
 // Kernel 5b: Latch newly kyoku-settled rollout lanes (done != 0 || round/honba changed) or all
 // remaining lanes at D_max (`force_all != 0`) into preallocated leaf buffers (1 warp/lane, STACK: 0).
 struct R4LatchArgs {
-    const std::uint16_t* roll_priv = nullptr;  // [lanes, 39 * 104]
+    const std::uint16_t* roll_priv = nullptr;  // [lanes, 39 * 128]
     const mahcu::LaneRolloutMeta* roll_meta = nullptr;  // [lanes]
     const U32* roll_ev = nullptr;  // optional [lanes, 72]
     const std::int32_t* roll_evl = nullptr;  // optional [lanes]
-    std::uint16_t* latched_priv = nullptr;  // [lanes, 39 * 104]
+    std::uint16_t* latched_priv = nullptr;  // [lanes, 39 * 128]
     mahcu::LaneRolloutMeta* latched_meta = nullptr;  // [lanes]
     U32* latched_ev = nullptr;  // optional [lanes, 72]
     std::int32_t* latched_evl = nullptr;  // optional [lanes]
@@ -842,13 +842,14 @@ __global__ void __launch_bounds__(128, 4) v72_r4_latch_kyoku_end_kernel(R4LatchA
     if (!settled) {
         return;
     }
-    // 39 * 104 * sizeof(uint16_t) = 8112 bytes = 507 exact 16-byte uint4 vectors per lane.
-    constexpr int kPrivVec4 = (39 * 104 * 2) / 16;
+    // 39 * 128 * sizeof(uint16_t) = 9984 bytes = 624 exact 16-byte uint4 vectors per lane.
+    constexpr int kPrivVec4 = (kV72PrivWireFloats * 2) / 16;
     const auto* src_u4 = reinterpret_cast<const uint4*>(
-        a.roll_priv + static_cast<Sz>(g) * static_cast<Sz>(39U * 104U)
+        a.roll_priv + static_cast<Sz>(g) * static_cast<Sz>(kV72PrivWireFloats)
     );
-    auto* dst_u4 =
-        reinterpret_cast<uint4*>(a.latched_priv + static_cast<Sz>(g) * static_cast<Sz>(39U * 104U));
+    auto* dst_u4 = reinterpret_cast<uint4*>(
+        a.latched_priv + static_cast<Sz>(g) * static_cast<Sz>(kV72PrivWireFloats)
+    );
     for (int i = lane; i < kPrivVec4; i += 32) {
         dst_u4[i] = src_u4[i];
     }
@@ -2137,7 +2138,7 @@ void V72SearchR34Engine::init(
         ck(cudaMemset(p, 0, n * sizeof(*p)), "r34 memset");
     };
     mal(d_root_tok71_, 39U * 64U);
-    mal(d_root_tok72_, 39U * 96U);
+    mal(d_root_tok72_, static_cast<Sz>(kV72PublicWireFloats));
     mal(d_root_desc_d_, static_cast<Sz>(kMaxAct) * 16U);
     mal(d_root_desc_c_, static_cast<Sz>(kMaxAct) * 16U);
     mal(d_root_ev_, 72U);
@@ -2164,8 +2165,8 @@ void V72SearchR34Engine::init(
     mal(d_r3_meta_out_, 4U);
 
     mal(d_roll_tok71_, L * 39U * 64U);
-    mal(d_roll_tok72_, L * 39U * 96U);
-    mal(d_roll_priv_, L * 39U * 104U);
+    mal(d_roll_tok72_, L * static_cast<Sz>(kV72PublicWireFloats));
+    mal(d_roll_priv_, L * static_cast<Sz>(kV72PrivWireFloats));
     mal(d_roll_desc_d_, L * static_cast<Sz>(kMaxAct) * 16U);
     mal(d_roll_desc_c_, L * static_cast<Sz>(mahcu::kMaxActions) * 16U);
     mal(d_roll_offs_, L);
@@ -2176,7 +2177,7 @@ void V72SearchR34Engine::init(
     mal(d_roll_acts_, L);
     mal(d_cand_mahcu_, 16U);
     mal(d_roll_meta_, L);
-    mal(d_latched_priv_, L * 39U * 104U);
+    mal(d_latched_priv_, L * static_cast<Sz>(kV72PrivWireFloats));
     mal(d_latched_meta_, L);
     mal(d_latched_ev_, L * 72U);
     mal(d_latched_evl_, L);
@@ -2492,7 +2493,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         }
     }
 
-    // 2. Encode root public [39, 96] wire + legal descriptors + public events on GPU (B=1)
+    // 2. Encode root public [39, 112] wire + legal descriptors + public events on GPU (B=1)
     batch_root1_->upload_state_broadcast_async(root_state, 1, stream);
     mahcu::PacketV72DenseViews pv{};
     pv.tok_v71_bf16 = d_root_tok71_;

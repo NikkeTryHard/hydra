@@ -2460,7 +2460,7 @@ void CudaBatch::encode_packet_v72_dense_async(
         }
     }
 
-    // 2. Extend to lossless v7.2 [39, 96] public wire + strictly public PublicEventV72[<=72]
+    // 2. Extend to lossless v7.2 [39, 112] public wire + strictly public PublicEventV72[<=72]
     cuda_detail::PacketV72Config pcfg{};
     pcfg.games = n_act;
     pcfg.rules = impl.config.rules;

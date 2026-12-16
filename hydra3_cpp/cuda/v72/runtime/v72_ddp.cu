@@ -625,9 +625,9 @@ struct DistillRankCtx {
         };
         mal(tok71_bf16, b * 39U * 64U);
         mal(tok71_f32, b * 39U * 64U);
-        mal(tok72_pub, b * 39U * 96U);
+        mal(tok72_pub, b * static_cast<Sz>(kV72PublicWireFloats));
         if (mcfg.is_priv_qcritic) {
-            mal(tok72_priv, b * 39U * 104U);
+            mal(tok72_priv, b * static_cast<Sz>(kV72PrivWireFloats));
         }
         mal(desc_dense, b * static_cast<Sz>(kMaxActV71) * 16U);
         mal(desc_compact, static_cast<Sz>(cap_cands) * 16U);
@@ -1629,8 +1629,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         mal(rk.desc_d, b * static_cast<Sz>(kMaxActV71) * 16U);
         mal(rk.b2_wait_u64, b * 3U);
         mal(rk.b2_danger_u64, b * 3U);
-        mal(rk.boot_pub, b * 39U * 96U);
-        mal(rk.boot_priv, b * 39U * 104U);
+        mal(rk.boot_pub, b * static_cast<Sz>(kV72PublicWireFloats));
+        mal(rk.boot_priv, b * static_cast<Sz>(kV72PrivWireFloats));
         mal(rk.boot_ev, b * 72U);
         mal(rk.boot_evl, b);
         mal(rk.boot_cur_p, b);
@@ -1639,8 +1639,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         mal(rk.acts, b);
         mal(rk.m_pre, b);
         mal(rk.m_post, b);
-        mal(rk.tok_pub, t_sz * b * 39U * 96U);
-        mal(rk.tok_priv, t_sz * b * 39U * 104U);
+        mal(rk.tok_pub, t_sz * b * static_cast<Sz>(kV72PublicWireFloats));
+        mal(rk.tok_priv, t_sz * b * static_cast<Sz>(kV72PrivWireFloats));
         mal(rk.ev_u32, t_sz * b * 72U);
         mal(rk.evl, t_sz * b);
         mal(rk.desc_c, t_sz * cc * 16U);
@@ -1777,8 +1777,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             ck(cudaMallocHost(&rk.h_kd_cnt_pin, sizeof(U32)), "ddp pin kd_cnt");
             mal(rk.imag_tok71, ic * 39U * 64U);
             mal(rk.imag_desc_dense, ic * static_cast<Sz>(kMaxActV71) * 16U);
-            mal(rk.imag_tok_pub, ic * 39U * 96U);
-            mal(rk.imag_tok_priv, ic * 39U * 104U);
+            mal(rk.imag_tok_pub, ic * static_cast<Sz>(kV72PublicWireFloats));
+            mal(rk.imag_tok_priv, ic * static_cast<Sz>(kV72PrivWireFloats));
             mal(rk.imag_v_real, ic * 4U);
             mal(rk.imag_v_sum, ic * 4U);
         }
@@ -2340,10 +2340,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 mahcu::PacketV72DenseViews pv{};
                 pv.tok_v71_bf16 = rk.tok71;
                 pv.desc_i8 = rk.desc_d;
-                pv.tok_v72_pub_bf16 = rk.tok_pub + tu * b * 39U * 96U;
+                pv.tok_v72_pub_bf16 = rk.tok_pub + tu * b * static_cast<Sz>(kV72PublicWireFloats);
                 pv.events_u32 = acfg.enable_event_gru ? (rk.ev_u32 + tu * b * 72U) : nullptr;
                 pv.event_lens = acfg.enable_event_gru ? (rk.evl + tu * b) : nullptr;
-                pv.tok_v72_priv_bf16 = rk.tok_priv + tu * b * 39U * 104U;
+                pv.tok_v72_priv_bf16 = rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats);
                 pv.b1_cd1_4x37 = rk.b1c + tu * b * 148U;
                 pv.b1_row_sums_4 = rk.b1r + tu * b * 4U;
                 pv.b1_col_sums_37 = rk.b1k + tu * b * 37U;
@@ -2432,7 +2432,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 V72ForwardInput fin_a{};
                 fin_a.batch = B;
                 fin_a.total_cands = tc;
-                fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                    rk.tok_pub + tu * b * static_cast<Sz>(kV72PublicWireFloats)
+                );
                 fin_a.desc_i8 = rk.desc_c + tu * cc * 16U;
                 fin_a.offsets = rk.offs + tu * b;
                 fin_a.legal_count = rk.lc + tu * b;
@@ -2712,8 +2714,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
                     fin_q.total_cands = tc_eff;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = rk.pack_desc;
                     fin_q.offsets = rk.pack_offsets;
                     fin_q.legal_count = rk.lc + tu * b;
@@ -2775,8 +2778,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     V72ForwardInput fin_q{};
                     fin_q.batch = B;
                     fin_q.total_cands = tc0;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
                     fin_q.offsets = rk.offs + tu * b;
                     fin_q.legal_count = rk.lc + tu * b;
@@ -2847,7 +2851,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     }
                     ++rk.rng;
                     RlTvCaptureArgs cap_a{};
-                    cap_a.tok_priv_b = rk.tok_priv + tu * b * 39U * 104U;
+                    cap_a.tok_priv_b = rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats);
                     cap_a.events_b = qcfg.enable_event_gru ? (rk.ev_u32 + tu * b * 72U) : nullptr;
                     cap_a.event_lens_b = qcfg.enable_event_gru ? (rk.evl + tu * b) : nullptr;
                     cap_a.desc_compact_c = rk.desc_c + tu * cc * 16U;
@@ -3432,8 +3436,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72ForwardInput fin_r{};
                         fin_r.batch = b_eff;
                         fin_r.total_cands = tc_eff;
-                        fin_r.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                        fin_r.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                            rk.tok_pub + tu * b * static_cast<Sz>(kV72PublicWireFloats)
+                        );
                         fin_r.desc_i8 = rk.pack_desc;
                         fin_r.offsets = rk.pack_offsets;
                         fin_r.legal_count = rk.lc + tu * b;
@@ -3474,8 +3479,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72ForwardInput fin_r{};
                         fin_r.batch = B;
                         fin_r.total_cands = tc0;
-                        fin_r.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                        fin_r.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                            rk.tok_pub + tu * b * static_cast<Sz>(kV72PublicWireFloats)
+                        );
                         fin_r.desc_i8 = rk.desc_c + tu * cc * 16U;
                         fin_r.offsets = rk.offs + tu * b;
                         fin_r.legal_count = rk.lc + tu * b;
@@ -3725,7 +3731,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             fin_im.batch = chunk;
                             fin_im.total_cands = 0;
                             fin_im.tokens_bf16 = reinterpret_cast<const Bf16*>(
-                                rk.imag_tok_priv + static_cast<Sz>(off) * 39U * 104U
+                                rk.imag_tok_priv +
+                                static_cast<Sz>(off) * static_cast<Sz>(kV72PrivWireFloats)
                             );
                             fin_im.events_u32 = nullptr;
                             fin_im.event_lens = nullptr;
@@ -4128,8 +4135,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72ForwardInput fin_a{};
                         fin_a.batch = b_eff;
                         fin_a.total_cands = tc_eff;
-                        fin_a.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rk.tok_pub + tu * b * 39U * 96U);
+                        fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                            rk.tok_pub + tu * b * static_cast<Sz>(kV72PublicWireFloats)
+                        );
                         fin_a.desc_i8 = desc_ptr;
                         fin_a.offsets = off_ptr;
                         fin_a.legal_count = rk.lc + tu * b;
@@ -4641,8 +4649,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72ForwardInput fin_q{};
                         fin_q.batch = b_eff;
                         fin_q.total_cands = tc_eff;
-                        fin_q.tokens_bf16 =
-                            reinterpret_cast<const Bf16*>(rk.tok_priv + tu * b * 39U * 104U);
+                        fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                            rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
+                        );
                         fin_q.desc_i8 = desc_ptr;
                         fin_q.offsets = off_ptr;
                         fin_q.legal_count = rk.lc + tu * b;
@@ -5051,7 +5060,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.batch = b_eff;
                         fin_q.total_cands = tc_eff;
                         fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
-                            rk.replay_ring.tok_priv + su * b * 39U * 104U
+                            rk.replay_ring.tok_priv + su * b * static_cast<Sz>(kV72PrivWireFloats)
                         );
                         fin_q.desc_i8 = desc_ptr;
                         fin_q.offsets = off_ptr;

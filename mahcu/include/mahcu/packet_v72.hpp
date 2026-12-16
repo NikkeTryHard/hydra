@@ -1,5 +1,5 @@
-// Warp-cooperative zero-spill GPU launchers for Hydra3 v7.2 [39, 96] public wire,
-// strictly public 4-byte PublicEventV72[<=72] event stream, stem-privileged [39, 104]
+// Warp-cooperative zero-spill GPU launchers for Hydra3 v7.2 [39, 112] public wire,
+// strictly public 4-byte PublicEventV72[<=72] event stream, stem-privileged [39, 128]
 // critic wire (order-invariant unordered wall bag), and [4, 37] B1_CD1 true ownership targets.
 // Strictly isolated from v7.1: extends v7.1 [39, 64] tokens without modifying any v7.1 kernel.
 #pragma once
@@ -19,14 +19,14 @@ namespace mahcu::cuda_detail {
 
 struct PacketV72PublicViews {
     const u16* tok_v71_bf16 = nullptr;  // [B, 39, 64] input from v7.1 packet core
-    u16* out_tok72_bf16 = nullptr;  // [B, 39, 96] output lossless v7.2 public tokens
+    u16* out_tok72_bf16 = nullptr;  // [B, 39, 112] output lossless v7.2 public tokens
     u32* out_events_u32 = nullptr;  // optional [B, 72] packed PublicEventV72
     i32* out_event_lens = nullptr;  // optional [B] valid event counts [0..72]
 };
 
 struct PacketV72PrivViews {
-    const u16* tok_v72_bf16 = nullptr;  // [B, 39, 96] input public tokens
-    u16* out_priv72_bf16 = nullptr;  // [B, 39, 104] output stem-privileged tokens
+    const u16* tok_v72_bf16 = nullptr;  // [B, 39, 112] input public tokens
+    u16* out_priv72_bf16 = nullptr;  // [B, 39, 128] output stem-privileged tokens
     // Optional unified [4, 37] B1_CD1 belief targets {Opp1, Opp2, Opp3, WallBag}:
     float* out_b1_cd1_4x37 = nullptr;  // optional [B, 4, 37] exact hidden tile counts
     float* out_b1_row_sums_4 = nullptr;  // optional [B, 4] hidden tile totals per zone
@@ -48,13 +48,16 @@ void set_packet_v72_priv_factorization_a_tls(bool enabled) noexcept;
 
 struct ScopedPacketV72PrivFactorizationA {
     bool prev = false;
+
     explicit ScopedPacketV72PrivFactorizationA(bool enabled) noexcept
         : prev(get_packet_v72_priv_factorization_a_tls()) {
         set_packet_v72_priv_factorization_a_tls(enabled);
     }
+
     ~ScopedPacketV72PrivFactorizationA() {
         set_packet_v72_priv_factorization_a_tls(prev);
     }
+
     ScopedPacketV72PrivFactorizationA(const ScopedPacketV72PrivFactorizationA&) = delete;
     ScopedPacketV72PrivFactorizationA& operator=(const ScopedPacketV72PrivFactorizationA&) = delete;
 };

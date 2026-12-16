@@ -10,8 +10,10 @@ namespace hydra3::v72 {
 
 // Canonical Hydra3 v7.2 architecture presets (§2.2 of HYDRA3_V72_MASTER_PLAN.md).
 inline constexpr int kV72SeqLen = 39;
-inline constexpr int kV72PublicWireWidth = 96;
-inline constexpr int kV72PrivWireWidth = 104;
+inline constexpr int kV72PublicWireWidth = 112;
+inline constexpr int kV72PrivWireWidth = 128;
+inline constexpr int kV72PublicWireFloats = kV72SeqLen * kV72PublicWireWidth;  // 4368
+inline constexpr int kV72PrivWireFloats = kV72SeqLen * kV72PrivWireWidth;  // 4992
 inline constexpr int kV72MaxEvents = 72;
 inline constexpr int kV72EventDim = 128;
 inline constexpr int kV72EventConvKernel = 5;

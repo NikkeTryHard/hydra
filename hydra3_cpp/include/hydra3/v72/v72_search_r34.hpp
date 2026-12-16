@@ -380,7 +380,7 @@ private:
     std::int32_t* d_roll_acts_ = nullptr;
     std::int32_t* d_cand_mahcu_ = nullptr;  // [16] surviving action codes
     mahcu::LaneRolloutMeta* d_roll_meta_ = nullptr;
-    std::uint16_t* d_latched_priv_ = nullptr;  // [max_roll_lanes, 39 * 104]
+    std::uint16_t* d_latched_priv_ = nullptr;  // [max_roll_lanes, 39 * 128]
     mahcu::LaneRolloutMeta* d_latched_meta_ = nullptr;  // [max_roll_lanes]
     std::uint32_t* d_latched_ev_ = nullptr;  // [max_roll_lanes, 72]
     std::int32_t* d_latched_evl_ = nullptr;  // [max_roll_lanes]

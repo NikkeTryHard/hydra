@@ -253,7 +253,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
         ck(cudaMemset(p, 0, n * sizeof(*p)), "bnet_tr memset");
     };
     mal(d_tok71, b * 39U * 64U);
-    mal(d_tok72, b * 39U * 96U);
+    mal(d_tok72, b * static_cast<Sz>(kV72PublicWireFloats));
     mal(d_desc_d, b * static_cast<Sz>(kMaxActV71) * 16U);
     mal(d_desc_c, static_cast<Sz>(cap_cands) * 16U);
     mal(d_offs, b);

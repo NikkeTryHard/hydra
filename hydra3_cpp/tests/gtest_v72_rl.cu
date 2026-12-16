@@ -2023,7 +2023,9 @@ TEST(V72Rl, FrontierRegretHeadAndTerminalVerifiedCriticExactMathAndSmoke) {
         V72ModelWorkspace ws;
         ws.allocate(qcfg, B, TC, false);
 
-        std::vector<std::uint16_t> h_tok(static_cast<std::size_t>(B) * 39U * 104U);
+        std::vector<std::uint16_t> h_tok(
+            static_cast<std::size_t>(B) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+        );
         for (std::size_t i = 0; i < h_tok.size(); ++i) {
             h_tok[i] = __bfloat16_as_ushort(
                 __float2bfloat16(0.25F * std::sin(static_cast<float>(i) * 0.017F))
@@ -2343,9 +2345,15 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     const int calib_cap = 8;
     const int batch_tv = 4;
 
-    std::vector<std::uint16_t> h_tok(static_cast<std::size_t>(B) * 4056U, 0U);
+    std::vector<std::uint16_t> h_tok(
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats),
+        0U
+    );
     for (int g = 0; g < B; ++g) {
-        h_tok[static_cast<std::size_t>(g) * 4056U] = static_cast<std::uint16_t>(100 + g);
+        h_tok
+            [static_cast<std::size_t>(g) *
+             static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)] =
+                static_cast<std::uint16_t>(100 + g);
     }
     std::vector<std::int8_t> h_desc(static_cast<std::size_t>(B) * 2U * 16U, 0);
     for (int g = 0; g < B; ++g) {
@@ -2391,10 +2399,17 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         ASSERT_EQ(cudaMemset(p, 0, n * sizeof(*p)), cudaSuccess);
     };
     mal(d_tok, h_tok.size());
-    mal(d_ptok, static_cast<std::size_t>(pend_cap) * 4056U);
-    mal(d_rtok, static_cast<std::size_t>(cap) * 4056U);
-    mal(d_ctok, static_cast<std::size_t>(calib_cap) * 4056U);
-    mal(d_otok, static_cast<std::size_t>(batch_tv) * 4056U);
+    mal(d_ptok,
+        static_cast<std::size_t>(pend_cap) *
+            static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats));
+    mal(d_rtok,
+        static_cast<std::size_t>(cap) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats));
+    mal(d_ctok,
+        static_cast<std::size_t>(calib_cap) *
+            static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats));
+    mal(d_otok,
+        static_cast<std::size_t>(batch_tv) *
+            static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats));
     mal(d_desc, h_desc.size());
     mal(d_pdesc, static_cast<std::size_t>(pend_cap) * 16U);
     mal(d_rdesc, static_cast<std::size_t>(cap) * 16U);
@@ -2592,7 +2607,10 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     ga.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvGather, 0, 0);
     launch_v72_tv_gather_minibatch(ga, nullptr);
 
-    std::vector<std::uint16_t> h_otok(static_cast<std::size_t>(batch_tv) * 4056U);
+    std::vector<std::uint16_t> h_otok(
+        static_cast<std::size_t>(batch_tv) *
+        static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+    );
     std::vector<std::int8_t> h_odesc(static_cast<std::size_t>(batch_tv) * 16U);
     std::vector<std::uint32_t> h_ooff(batch_tv);
     std::vector<std::uint8_t> h_olc(batch_tv), h_ork(batch_tv * 4U);
@@ -2623,7 +2641,8 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         EXPECT_EQ(h_ooff[iu], static_cast<std::uint32_t>(i));
         EXPECT_EQ(h_olc[iu], 1U);
         EXPECT_FLOAT_EQ(h_oqm[iu], 1.0F);
-        const std::uint16_t tag = h_otok[iu * 4056U];
+        const std::uint16_t tag =
+            h_otok[iu * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)];
         ASSERT_TRUE(tag == 101U || tag == 102U);  // NEVER held-out lane 0 (100)!
         if (tag == 101U) {
             EXPECT_EQ(h_odesc[iu * 16U], 21);
@@ -2657,7 +2676,12 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     ga.ring_cap = calib_cap;
     launch_v72_tv_gather_minibatch(ga, nullptr);
     ASSERT_EQ(
-        cudaMemcpy(h_otok.data(), d_otok, 2U * 4056U * 2U, cudaMemcpyDeviceToHost),
+        cudaMemcpy(
+            h_otok.data(),
+            d_otok,
+            2U * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * 2U,
+            cudaMemcpyDeviceToHost
+        ),
         cudaSuccess
     );
     ASSERT_EQ(cudaMemcpy(h_oqt.data(), d_oqt, 2U * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
@@ -3050,13 +3074,13 @@ TEST(V72Rl, PrivQFactorizationAZeroLeakageCpuAndGpu) {
         }
     }
     EXPECT_GT(leg_diffs, 0);
-    // Verify ura cols (tile col 103 & opp col 102) are exact zero in Factorization-A!
+    // Verify ura cols (tile col 119 & opp col 118) are exact zero in Factorization-A!
     for (int f = 0; f < mahcu::kTileTypes; ++f) {
-        EXPECT_EQ(cpu_fa0[static_cast<std::size_t>(f * mahcu::kPrivTokenWidthV72 + 103)], 0U);
+        EXPECT_EQ(cpu_fa0[static_cast<std::size_t>(f * mahcu::kPrivTokenWidthV72 + 119)], 0U);
     }
     for (int o = 0; o < 3; ++o) {
         EXPECT_EQ(
-            cpu_fa0[static_cast<std::size_t>((35 + o) * mahcu::kPrivTokenWidthV72 + 102)],
+            cpu_fa0[static_cast<std::size_t>((35 + o) * mahcu::kPrivTokenWidthV72 + 118)],
             0U
         );
     }
@@ -3523,14 +3547,27 @@ TEST(V72Rl, QBoost4SeatAllPlyAndCompatCkptAndFixQmseJacobian) {
     U32* d_offs = nullptr;
     std::uint8_t* d_lcs = nullptr;
     float *d_qt = nullptr, *d_qm = nullptr, *d_qopp_t = nullptr;
-    ASSERT_EQ(cudaMalloc(&d_tok, 2U * 39U * 104U * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_tok,
+            2U * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * sizeof(__nv_bfloat16)
+        ),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_desc, 4U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_offs, 2U * sizeof(U32)), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_lcs, 2U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_qt, 4U * sizeof(float)), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_qm, 4U * sizeof(float)), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_qopp_t, 4U * 12U * sizeof(float)), cudaSuccess);
-    ASSERT_EQ(cudaMemset(d_tok, 0, 2U * 39U * 104U * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(
+            d_tok,
+            0,
+            2U * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * sizeof(__nv_bfloat16)
+        ),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMemset(d_desc, 0, 4U * 16U), cudaSuccess);
     const U32 offs2[2] = {0U, 2U};
     const std::uint8_t lc2[2] = {2U, 2U};
@@ -4351,11 +4388,19 @@ TEST(V72Rl, ImagDealInterKyokuCvExactDistributionAndZeroBias) {
         );
         ASSERT_EQ(cudaMalloc(&d_desc, static_cast<Sz>(NZ) * 125U * 16U), cudaSuccess);
         ASSERT_EQ(
-            cudaMalloc(&d_tok_pub, static_cast<Sz>(NZ) * 39U * 96U * sizeof(std::uint16_t)),
+            cudaMalloc(
+                &d_tok_pub,
+                static_cast<Sz>(NZ) * static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) *
+                    sizeof(std::uint16_t)
+            ),
             cudaSuccess
         );
         ASSERT_EQ(
-            cudaMalloc(&d_tok_priv, static_cast<Sz>(NZ) * 39U * 104U * sizeof(std::uint16_t)),
+            cudaMalloc(
+                &d_tok_priv,
+                static_cast<Sz>(NZ) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) *
+                    sizeof(std::uint16_t)
+            ),
             cudaSuccess
         );
         ASSERT_EQ(cudaMalloc(&d_vr, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
@@ -5159,15 +5204,42 @@ TEST(V72Rl, Vr2CorrelationCholeskyScoreWeightAndPartialEncode) {
     std::int8_t* d_dd = nullptr;
     ASSERT_EQ(cudaMalloc(&d_t71, kFullB * 39U * 64U * 2U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_dd, kFullB * 125U * 16U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_pub_f, kFullB * 39U * 96U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_priv_f, kFullB * 39U * 104U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_pub_p, kFullB * 39U * 96U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_priv_p, kFullB * 39U * 104U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_pub_f,
+            kFullB * static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_priv_f,
+            kFullB * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_pub_p,
+            kFullB * static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_priv_p,
+            kFullB * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
     mahcu::PacketV72DenseViews vf{d_t71, d_dd, d_pub_f, nullptr, nullptr, d_priv_f};
     mahcu::PacketV72DenseViews vp{d_t71, d_dd, d_pub_p, nullptr, nullptr, d_priv_p};
     batch.encode_packet_v72_dense_async(vf, nullptr);
     batch.encode_packet_v72_dense_async(vp, nullptr, kActB);
-    std::vector<std::uint16_t> hp_f(kActB * 39U * 104U), hp_p(kActB * 39U * 104U);
+    std::vector<std::uint16_t> hp_f(
+        kActB * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+    ),
+        hp_p(kActB * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats));
     ASSERT_EQ(
         cudaMemcpy(hp_f.data(), d_priv_f, hp_f.size() * 2U, cudaMemcpyDeviceToHost),
         cudaSuccess

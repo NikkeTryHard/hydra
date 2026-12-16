@@ -1117,10 +1117,20 @@ TEST(V72Phase0, P0WireHasAka5MeldAndGpuKokushiPrivQParity) {
     // Seat 3 is rel=3 -> row 34 + 3 = 37; meld m has_aka5 is col 65 + m*6 + 3.
     const mahcu::u16 bf1 = mahcu::token_wire_detail::float_to_bfloat16_bits(1.0F);
     const mahcu::u16 bf0 = mahcu::token_wire_detail::float_to_bfloat16_bits(0.0F);
-    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 0U * 6U + 3U)], bf1);
-    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 1U * 6U + 3U)], bf1);
-    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 2U * 6U + 3U)], bf1);
-    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 3U * 6U + 3U)], bf0);
+    EXPECT_EQ(ref_tok72[37U * mahcu::kTokenWidthV72 + (65U + 0U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * mahcu::kTokenWidthV72 + (65U + 1U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * mahcu::kTokenWidthV72 + (65U + 2U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * mahcu::kTokenWidthV72 + (65U + 3U * 6U + 3U)], bf0);
+    // New public cols: Seat 3 has 4 open melds (1 ChiL => chi_pos_mean = 1/3), Match col 100 = 1.0, col 105 = 0.25.
+    EXPECT_EQ(
+        ref_tok72[37U * mahcu::kTokenWidthV72 + 110U],
+        mahcu::token_wire_detail::float_to_bfloat16_bits(1.0F / 3.0F)
+    );
+    EXPECT_EQ(ref_tok72[38U * mahcu::kTokenWidthV72 + 100U], bf1);
+    EXPECT_EQ(
+        ref_tok72[38U * mahcu::kTokenWidthV72 + 105U],
+        mahcu::token_wire_detail::float_to_bfloat16_bits(0.25F)
+    );
 
     // Verify GPU State path AND GPU Fast path match CPU ref bit-for-bit (has_aka5 + Kokushi PrivQ)!
     DevBuf<mahcu::State> d_st(1);
@@ -1145,13 +1155,27 @@ TEST(V72Phase0, P0WireHasAka5MeldAndGpuKokushiPrivQParity) {
     EXPECT_EQ(d_t72.copy_to(), ref_tok72);
     EXPECT_EQ(d_p72.copy_to(), ref_priv72);
 
-    // Check Kokushi waits & tenpai flags directly on priv72:
-    EXPECT_EQ(ref_priv72[35U * 104U + 98U], bf1);  // seat 1 (13-wait Kokushi) tenpai == 1
-    EXPECT_EQ(ref_priv72[36U * 104U + 98U], bf1);  // seat 2 (1-wait Kokushi) tenpai == 1
-    EXPECT_EQ(ref_priv72[0U * 104U + 100U], bf1);  // seat 1 waits on 1m
-    EXPECT_EQ(ref_priv72[33U * 104U + 100U], bf1);  // seat 1 waits on Chun
-    EXPECT_EQ(ref_priv72[8U * 104U + 101U], bf1);  // seat 2 waits on 9m
-    EXPECT_EQ(ref_priv72[0U * 104U + 101U], bf0);  // seat 2 does NOT wait on 1m
+    // Check Kokushi waits & tenpai flags directly on priv72 (shifted to cols 112..127):
+    EXPECT_EQ(ref_priv72[35U * mahcu::kPrivTokenWidthV72 + 114U], bf1);  // seat 1 tenpai == 1
+    EXPECT_EQ(ref_priv72[36U * mahcu::kPrivTokenWidthV72 + 114U], bf1);  // seat 2 tenpai == 1
+    EXPECT_EQ(ref_priv72[35U * mahcu::kPrivTokenWidthV72 + 122U], bf1);  // seat 1 dama tenpai == 1
+    EXPECT_EQ(ref_priv72[36U * mahcu::kPrivTokenWidthV72 + 122U], bf1);  // seat 2 dama tenpai == 1
+    EXPECT_EQ(ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 116U], bf1);  // seat 1 waits on 1m
+    EXPECT_EQ(ref_priv72[33U * mahcu::kPrivTokenWidthV72 + 116U], bf1);  // seat 1 waits on Chun
+    EXPECT_EQ(
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 120U],
+        bf1
+    );  // seat 1 nonfuriten danger 1m
+    EXPECT_EQ(ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 126U], bf1);  // dama wait on 1m
+    EXPECT_EQ(ref_priv72[8U * mahcu::kPrivTokenWidthV72 + 117U], bf1);  // seat 2 waits on 9m
+    EXPECT_EQ(
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 117U],
+        bf0
+    );  // seat 2 does NOT wait on 1m
+    EXPECT_EQ(
+        ref_priv72[38U * mahcu::kPrivTokenWidthV72 + 123U],
+        mahcu::token_wire_detail::float_to_bfloat16_bits(2.0F / 3.0F)
+    );
 
     // Also verify GPU Fast path (`CudaBatch::encode_packet_v72_dense_async`) matches bit-exact!
     mahcu::EngineConfig ecfg{};

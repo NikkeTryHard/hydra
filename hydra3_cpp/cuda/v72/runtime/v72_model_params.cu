@@ -1296,10 +1296,50 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
             );
         }
         if (ent.shape != s.shape) {
-            throw std::runtime_error(
-                "v72 load_safetensors: shape mismatch on " + s.name + " (expected " +
-                format_shape(s.shape) + ", got " + format_shape(ent.shape) + ")"
+            const bool is_leg_pub = s.name == "stem.w" && s.shape.size() == 2U &&
+                ent.shape.size() == 2U && ent.shape[0] == s.shape[0] && ent.shape[1] == 96U &&
+                s.shape[1] == 112U;
+            const bool is_leg_priv = s.name == "stem.w" && s.shape.size() == 2U &&
+                ent.shape.size() == 2U && ent.shape[0] == s.shape[0] && ent.shape[1] == 104U &&
+                s.shape[1] == 128U;
+            if (!is_leg_pub && !is_leg_priv) {
+                throw std::runtime_error(
+                    "v72 load_safetensors: shape mismatch on " + s.name + " (expected " +
+                    format_shape(s.shape) + ", got " + format_shape(ent.shape) + ")"
+                );
+            }
+            const Sz rows = s.shape[0];
+            const Sz src_cols = ent.shape[1];
+            const Sz dst_cols = s.shape[1];
+            const Sz src_numel = rows * src_cols;
+            if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != src_numel * sizeof(float)) {
+                throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);
+            }
+            std::vector<float> leg(src_numel, 0.0F);
+            in.seekg(data_base + static_cast<std::streamoff>(ent.b0), std::ios::beg);
+            in.read(
+                reinterpret_cast<char*>(leg.data()),
+                static_cast<std::streamsize>(src_numel * sizeof(float))
             );
+            if (!in.good()) {
+                throw std::runtime_error(
+                    "v72 load_safetensors: truncated tensor data on " + s.name
+                );
+            }
+            std::fill(
+                h.begin() + static_cast<std::ptrdiff_t>(s.offset),
+                h.begin() + static_cast<std::ptrdiff_t>(s.offset + s.numel),
+                0.0F
+            );
+            for (Sz r = 0U; r < rows; ++r) {
+                float* dst_row = h.data() + s.offset + r * dst_cols;
+                const float* src_row = leg.data() + r * src_cols;
+                std::memcpy(dst_row, src_row, 96U * sizeof(float));
+                if (is_leg_priv) {
+                    std::memcpy(dst_row + 112U, src_row + 96U, 8U * sizeof(float));
+                }
+            }
+            continue;
         }
         if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != s.numel * sizeof(float)) {
             throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);

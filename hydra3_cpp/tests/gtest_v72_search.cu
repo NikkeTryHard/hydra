@@ -198,7 +198,10 @@ TEST(V72SearchAndBNet, Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors) {
     std::int32_t* d_evl = nullptr;
     float *d_b1c = nullptr, *d_b1r = nullptr, *d_b1k = nullptr;
     ASSERT_EQ(cudaMalloc(&d_t71, 39U * 64U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_t72, 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_t72, static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_dd, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_dc, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_ev, 72U * 4U), cudaSuccess);
@@ -322,9 +325,9 @@ TEST(V72SearchAndBNet, Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors) {
     verify_worlds("Rung2-BNet");
     EXPECT_GE(r2.jensen_gap, -1e-5F);
 
-    // Critique C2 verification: inspect injected [K, 39, 104] priv tokens from v72_search_inject_worlds_kernel!
-    //   1. Ura-dora indicators (tile col 103) MUST be non-zero in every sampled world (old code left col 103 == 0).
-    //   2. Live wall bag sum (tile col 101 * 4) MUST equal live_wall (< unseen_wall = live + unseen_dead_wall)!
+    // Critique C2 verification: inspect injected [K, 39, 128] priv tokens from v72_search_inject_worlds_kernel!
+    //   1. Ura-dora indicators (tile col 119) MUST be non-zero in every sampled world.
+    //   2. Live wall bag sum (tile col 115 * 4) MUST equal live_wall (< unseen_wall = live + unseen_dead_wall)!
     {
         mahcu::State h_st{};
         batch.download_states(&h_st);
@@ -334,7 +337,9 @@ TEST(V72SearchAndBNet, Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors) {
                 1
         );
         const int unseen_wall_tot = static_cast<int>(h_rows[3] + 0.5F);
-        std::vector<__nv_bfloat16> h_priv(static_cast<std::size_t>(K) * 39U * 104U);
+        std::vector<__nv_bfloat16> h_priv(
+            static_cast<std::size_t>(K) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+        );
         ASSERT_EQ(
             cudaMemcpy(
                 h_priv.data(),
@@ -347,14 +352,17 @@ TEST(V72SearchAndBNet, Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors) {
         int ura_nonzero_worlds = 0;
         int wall_exact_worlds = 0;
         for (int k = 0; k < K; ++k) {
-            const auto* tp = h_priv.data() + static_cast<std::size_t>(k) * 39U * 104U;
+            const auto* tp = h_priv.data() +
+                static_cast<std::size_t>(k) *
+                    static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats);
             float ura_sum = 0.0F;
             float wall_sum = 0.0F;
             for (int f = 0; f < 34; ++f) {
-                ura_sum += __bfloat162float(tp[f * 104 + 103]) * 4.0F;
-                wall_sum += __bfloat162float(tp[f * 104 + 99]) * 4.0F;
+                ura_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 119]) * 4.0F;
+                wall_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 115]) * 4.0F;
             }
-            const float g_wall_rem = __bfloat162float(tp[38 * 104 + 98]) * 70.0F;
+            const float g_wall_rem =
+                __bfloat162float(tp[38 * hydra3::v72::kV72PrivWireWidth + 114]) * 70.0F;
             if (ura_sum >= 0.9F) {
                 ++ura_nonzero_worlds;
             }
@@ -426,8 +434,14 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
     std::int32_t* d_evl = nullptr;
     float *d_b1c = nullptr, *d_b1r = nullptr, *d_b1k = nullptr;
     ASSERT_EQ(cudaMalloc(&d_t71, 39U * 64U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_t72, 39U * 96U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_tpriv_ref, 39U * 104U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_t72, static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(&d_tpriv_ref, static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats) * 2U),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_dd, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_dc, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_ev, 72U * 4U), cudaSuccess);
@@ -449,7 +463,7 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
     batch.encode_packet_v72_dense_async(pv, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    std::vector<std::uint16_t> h_t72(39U * 96U);
+    std::vector<std::uint16_t> h_t72(static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats));
     std::vector<std::int8_t> h_dd(125U * 16U), h_dc;
     std::int32_t h_evl = 0;
     std::vector<float> h_rows(4U), h_cols(37U);
@@ -463,14 +477,21 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
     ASSERT_EQ(cudaMemcpy(h_cols.data(), d_b1k, 148U, cudaMemcpyDeviceToHost), cudaSuccess);
 
     // Confirm public token encodes declared riichi on rows 35 & 36 col 94 and dora_mult on col 7!
-    EXPECT_GT(__bfloat162float(__ushort_as_bfloat16(h_t72[35U * 96U + 94U])), 0.5F);
-    EXPECT_GT(__bfloat162float(__ushort_as_bfloat16(h_t72[36U * 96U + 94U])), 0.5F);
+    EXPECT_GT(
+        __bfloat162float(__ushort_as_bfloat16(h_t72[35U * hydra3::v72::kV72PublicWireWidth + 94U])),
+        0.5F
+    );
+    EXPECT_GT(
+        __bfloat162float(__ushort_as_bfloat16(h_t72[36U * hydra3::v72::kV72PublicWireWidth + 94U])),
+        0.5F
+    );
     std::vector<int> dora_mult(34U, 0);
     for (int f = 0; f < 34; ++f) {
         dora_mult[static_cast<std::size_t>(f)] = static_cast<int>(std::max(
             0.0F,
-            __bfloat162float(__ushort_as_bfloat16(h_t72[static_cast<std::size_t>(f) * 96U + 7U])) *
-                    4.0F +
+            __bfloat162float(__ushort_as_bfloat16(
+                h_t72[static_cast<std::size_t>(f) * hydra3::v72::kV72PublicWireWidth + 7U]
+            )) * 4.0F +
                 0.5F
         ));
     }
@@ -566,7 +587,9 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
         (void)eng.search_decision(actor, &privq, &bnet, st, sc);
 
         std::vector<std::uint8_t> hw(static_cast<std::size_t>(K) * 148U);
-        std::vector<std::uint16_t> hpriv(static_cast<std::size_t>(K) * 39U * 104U);
+        std::vector<std::uint16_t> hpriv(
+            static_cast<std::size_t>(K) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+        );
         ASSERT_EQ(
             cudaMemcpy(hw.data(), eng.last_worlds_dev(), hw.size(), cudaMemcpyDeviceToHost),
             cudaSuccess
@@ -614,7 +637,7 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
             if (is_tenpai_cpu(w + 1 * 37)) {
                 ++tenpai_ok1;
             }
-            // Verify col 101 == clamp01(opp_dora * 0.125F) (exact omote dora, NOT red_cnt!)
+            // Verify col 117 == clamp01(opp_dora * 0.125F) (exact omote dora, NOT red_cnt!)
             for (int z = 0; z < 3; ++z) {
                 int opp_dora = 0;
                 for (int f = 0; f < 34; ++f) {
@@ -630,8 +653,8 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
                 const float got_v = __bfloat162float(__ushort_as_bfloat16(
                     hpriv
                         [(static_cast<std::size_t>(k) * 39U + 35U + static_cast<std::size_t>(z)) *
-                             104U +
-                         101U]
+                             static_cast<std::size_t>(hydra3::v72::kV72PrivWireWidth) +
+                         117U]
                 ));
                 if (std::fabs(got_v - exp_v) > 1.0e-2F) {
                     ++dora_mismatch;
@@ -691,7 +714,10 @@ TEST(V72SearchAndBNet, Bug2ARiichiValidationGateManzuRiverAndImpossibleHand) {
     float *d_b1c = nullptr, *d_b1r = nullptr, *d_b1k = nullptr;
     float *d_imp_r = nullptr, *d_imp_k = nullptr;
     ASSERT_EQ(cudaMalloc(&d_t71, 39U * 64U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_t72, 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_t72, static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_dd, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_dc, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_ev, 72U * 4U), cudaSuccess);
@@ -714,7 +740,7 @@ TEST(V72SearchAndBNet, Bug2ARiichiValidationGateManzuRiverAndImpossibleHand) {
     batch.encode_packet_v72_dense_async(pv, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    std::vector<std::uint16_t> h_t72(39U * 96U);
+    std::vector<std::uint16_t> h_t72(static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats));
     std::vector<std::int8_t> h_dd(125U * 16U), h_dc;
     std::int32_t h_evl = 0;
     ASSERT_EQ(
@@ -725,8 +751,14 @@ TEST(V72SearchAndBNet, Bug2ARiichiValidationGateManzuRiverAndImpossibleHand) {
     ASSERT_EQ(cudaMemcpy(&h_evl, d_evl, 4U, cudaMemcpyDeviceToHost), cudaSuccess);
 
     // Confirm opp0 (row 35) has declared riichi (col 94 > 0.5) AND >= 50% Manzu river (col 45 >= 0.5)!
-    EXPECT_GT(__bfloat162float(__ushort_as_bfloat16(h_t72[35U * 96U + 94U])), 0.5F);
-    EXPECT_GE(__bfloat162float(__ushort_as_bfloat16(h_t72[35U * 96U + 45U])), 0.5F);
+    EXPECT_GT(
+        __bfloat162float(__ushort_as_bfloat16(h_t72[35U * hydra3::v72::kV72PublicWireWidth + 94U])),
+        0.5F
+    );
+    EXPECT_GE(
+        __bfloat162float(__ushort_as_bfloat16(h_t72[35U * hydra3::v72::kV72PublicWireWidth + 45U])),
+        0.5F
+    );
 
     int legal_cnt = 0;
     for (int a = 0; a < 125; ++a) {
@@ -1152,7 +1184,10 @@ TEST(V72SearchAndBNet, ValidCntZeroGracefulPriorFallbackAndFactorizationA) {
     float *d_b1c = nullptr, *d_b1r = nullptr, *d_b1k = nullptr;
     float *d_imp_r = nullptr, *d_imp_k = nullptr;
     ASSERT_EQ(cudaMalloc(&d_t71, 39U * 64U * 2U), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_t72, 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_t72, static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_dd, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_dc, 125U * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_ev, 72U * 4U), cudaSuccess);
@@ -1262,7 +1297,9 @@ TEST(V72SearchAndBNet, ValidCntZeroGracefulPriorFallbackAndFactorizationA) {
         (void)eng.search_decision(actor, &privq, &bnet, st_ok, c2);
     }
     const int unseen_wall_tot = static_cast<int>(h_rows[3] + 0.5F);
-    std::vector<__nv_bfloat16> h_priv(static_cast<std::size_t>(K) * 39U * 104U);
+    std::vector<__nv_bfloat16> h_priv(
+        static_cast<std::size_t>(K) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats)
+    );
     ASSERT_EQ(
         cudaMemcpy(
             h_priv.data(),
@@ -1273,14 +1310,18 @@ TEST(V72SearchAndBNet, ValidCntZeroGracefulPriorFallbackAndFactorizationA) {
         cudaSuccess
     );
     for (int k = 0; k < K; ++k) {
-        const auto* tp = h_priv.data() + static_cast<std::size_t>(k) * 39U * 104U;
+        const auto* tp = h_priv.data() +
+            static_cast<std::size_t>(k) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats);
         float wall_sum = 0.0F;
         for (int f = 0; f < 34; ++f) {
-            EXPECT_FLOAT_EQ(__bfloat162float(tp[f * 104 + 103]), 0.0F);
-            wall_sum += __bfloat162float(tp[f * 104 + 99]) * 4.0F;
+            EXPECT_FLOAT_EQ(__bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 119]), 0.0F);
+            wall_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 115]) * 4.0F;
         }
         for (int z = 0; z < 3; ++z) {
-            EXPECT_FLOAT_EQ(__bfloat162float(tp[(35 + z) * 104 + 102]), 0.0F);
+            EXPECT_FLOAT_EQ(
+                __bfloat162float(tp[(35 + z) * hydra3::v72::kV72PrivWireWidth + 118]),
+                0.0F
+            );
         }
         EXPECT_NEAR(wall_sum, static_cast<float>(unseen_wall_tot), 0.5F);
     }

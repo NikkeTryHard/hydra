@@ -420,8 +420,8 @@ __global__ void __launch_bounds__(256, 4) v72_rl_reward_delta4_kernel(RewardDelt
 // Stage-2C: Stamps discrete multi-lambda conditioning into Match token (row 38, cols 81..86)
 // matching mahcu/include/mahcu/token_wire_v72.hpp bit-for-bit.
 struct StampLambdaArgs {
-    std::uint16_t* tok_pub = nullptr;  // [B, 39, 96]
-    std::uint16_t* tok_priv = nullptr;  // [B, 39, 104]
+    std::uint16_t* tok_pub = nullptr;  // [B, 39, 112]
+    std::uint16_t* tok_priv = nullptr;  // [B, 39, 128]
     const std::uint8_t* lane_lid = nullptr;  // [B] in 0..4
     const float* lane_lambda = nullptr;  // [B] in {2.5, 7.4, 8.5, 10.0, 12.0}
     int games = 0;
@@ -438,8 +438,12 @@ __global__ void __launch_bounds__(256, 4) v72_rl_stamp_lambda_kernel(StampLambda
     const std::uint16_t zero_u16 = __bfloat16_as_ushort(__float2bfloat16(0.0F));
     const std::uint16_t val_u16 = __bfloat16_as_ushort(__float2bfloat16(lnorm));
 
-    std::uint16_t* r_pub = a.tok_pub + (static_cast<Sz>(g) * 39U + 38U) * 96U;
-    std::uint16_t* r_priv = a.tok_priv + (static_cast<Sz>(g) * 39U + 38U) * 104U;
+    std::uint16_t* r_pub = a.tok_pub +
+        (static_cast<Sz>(g) * static_cast<Sz>(kV72SeqLen) + 38U) *
+            static_cast<Sz>(kV72PublicWireWidth);
+    std::uint16_t* r_priv = a.tok_priv +
+        (static_cast<Sz>(g) * static_cast<Sz>(kV72SeqLen) + 38U) *
+            static_cast<Sz>(kV72PrivWireWidth);
 #pragma unroll
     for (int i = 0; i < 5; ++i) {
         const std::uint16_t bit = (i == lid) ? one_u16 : zero_u16;
@@ -577,8 +581,8 @@ struct RlRolloutArena {
     mahcu::LaneRolloutMeta* meta_post = nullptr;
 
     // [T, ...] rollout trajectory storage
-    std::uint16_t* tok_pub = nullptr;  // [T, B, 39, 96]
-    std::uint16_t* tok_priv = nullptr;  // [T, B, 39, 104]
+    std::uint16_t* tok_pub = nullptr;  // [T, B, 39, 112]
+    std::uint16_t* tok_priv = nullptr;  // [T, B, 39, 128]
     U32* events_u32 = nullptr;  // [T, B, 72]
     std::int32_t* event_lens = nullptr;  // [T, B]
     std::int8_t* desc_compact = nullptr;  // [T, cap_cands, 16]
@@ -721,8 +725,8 @@ struct RlRolloutArena {
     U32* h_kd_cnt_pinned = nullptr;  // [1] pinned host copy
     std::uint16_t* imag_tok71 = nullptr;  // [imag_cap, 39, 64]
     std::int8_t* imag_desc_dense = nullptr;  // [imag_cap, 125, 16]
-    std::uint16_t* imag_tok_pub = nullptr;  // [imag_cap, 39, 96]
-    std::uint16_t* imag_tok_priv = nullptr;  // [imag_cap, 39, 104]
+    std::uint16_t* imag_tok_pub = nullptr;  // [imag_cap, 39, 112]
+    std::uint16_t* imag_tok_priv = nullptr;  // [imag_cap, 39, 128]
     float* imag_v_real = nullptr;  // [imag_cap, 4]
     float* imag_v_sum = nullptr;  // [imag_cap, 4]
 
@@ -750,8 +754,8 @@ struct RlRolloutArena {
         mal(desc_dense_tmp, b * static_cast<Sz>(kMaxActV71) * 16U);
         mal(b2_wait_u64_tmp, b * 3U);
         mal(b2_danger_u64_tmp, b * 3U);
-        mal(boot_pub_tmp, b * 39U * 96U);
-        mal(boot_priv_tmp, b * 39U * 104U);
+        mal(boot_pub_tmp, b * static_cast<Sz>(kV72PublicWireFloats));
+        mal(boot_priv_tmp, b * static_cast<Sz>(kV72PrivWireFloats));
         mal(boot_ev_tmp, b * 72U);
         mal(boot_evl_tmp, b);
         mal(boot_cur_player, b);
@@ -761,8 +765,8 @@ struct RlRolloutArena {
         mal(meta_pre, b);
         mal(meta_post, b);
 
-        mal(tok_pub, t * b * 39U * 96U);
-        mal(tok_priv, t * b * 39U * 104U);
+        mal(tok_pub, t * b * static_cast<Sz>(kV72PublicWireFloats));
+        mal(tok_priv, t * b * static_cast<Sz>(kV72PrivWireFloats));
         mal(events_u32, t * b * 72U);
         mal(event_lens, t * b);
         mal(desc_compact, t * cc * 16U);
@@ -922,8 +926,8 @@ struct RlRolloutArena {
             ck(cudaMallocHost(&h_kd_cnt_pinned, sizeof(U32)), "rl host kd_cnt");
             mal(imag_tok71, ic * 39U * 64U);
             mal(imag_desc_dense, ic * static_cast<Sz>(kMaxActV71) * 16U);
-            mal(imag_tok_pub, ic * 39U * 96U);
-            mal(imag_tok_priv, ic * 39U * 104U);
+            mal(imag_tok_pub, ic * static_cast<Sz>(kV72PublicWireFloats));
+            mal(imag_tok_priv, ic * static_cast<Sz>(kV72PrivWireFloats));
             mal(imag_v_real, ic * 4U);
             mal(imag_v_sum, ic * 4U);
         }
@@ -1234,8 +1238,9 @@ int run_imag_deal_cv_pass(const ImagDealEvalCtx& ctx, cudaStream_t stream) {
             V72ForwardInput fin{};
             fin.batch = chunk;
             fin.total_cands = 0;
-            fin.tokens_bf16 =
-                reinterpret_cast<const Bf16*>(rb.imag_tok_priv + static_cast<Sz>(off) * 39U * 104U);
+            fin.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                rb.imag_tok_priv + static_cast<Sz>(off) * static_cast<Sz>(kV72PrivWireFloats)
+            );
             fin.events_u32 = nullptr;
             fin.event_lens = nullptr;
             fin.event_seq_len = 0;
@@ -1749,8 +1754,8 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
         }
         for (int t = 0; t < T; ++t) {
             const Sz tu = static_cast<Sz>(t);
-            auto* pub_t = rb.tok_pub + tu * bu * 39U * 96U;
-            auto* priv_t = rb.tok_priv + tu * bu * 39U * 104U;
+            auto* pub_t = rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats);
+            auto* priv_t = rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats);
             auto* ev_t = rb.events_u32 + tu * bu * 72U;
             auto* evl_t = rb.event_lens + tu * bu;
             auto* desc_t = rb.desc_compact + tu * ccu * 16U;
@@ -1975,7 +1980,9 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
             V72ForwardInput fin_q{};
             fin_q.batch = B_half;
             fin_q.total_cands = tc0;
-            fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
+            fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats)
+            );
             fin_q.desc_i8 = rb.desc_compact + tu * ccu * 16U;
             fin_q.offsets = rb.offsets + tu * bu;
             fin_q.legal_count = rb.lc + tu * bu;
@@ -2024,7 +2031,9 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                 V72ForwardInput fin_r{};
                 fin_r.batch = B_half;
                 fin_r.total_cands = tc0;
-                fin_r.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                fin_r.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                    rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats)
+                );
                 fin_r.desc_i8 = rb.desc_compact + tu * ccu * 16U;
                 fin_r.offsets = rb.offsets + tu * bu;
                 fin_r.legal_count = rb.lc + tu * bu;
@@ -2322,7 +2331,9 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
             V72ForwardInput fin_a{};
             fin_a.batch = B_half;
             fin_a.total_cands = tc;
-            fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+            fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats)
+            );
             fin_a.desc_i8 = rb.desc_compact + tu * ccu * 16U;
             fin_a.offsets = rb.offsets + tu * bu;
             fin_a.legal_count = rb.lc + tu * bu;
@@ -3382,8 +3393,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const Sz bu = static_cast<Sz>(B);
             const Sz ccu = static_cast<Sz>(rb.cap_cands);
 
-            auto* pub_t = rb.tok_pub + tu * bu * 39U * 96U;
-            auto* priv_t = rb.tok_priv + tu * bu * 39U * 104U;
+            auto* pub_t = rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats);
+            auto* priv_t = rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats);
             auto* ev_t = rb.events_u32 + tu * bu * 72U;
             auto* evl_t = rb.event_lens + tu * bu;
             auto* desc_t = rb.desc_compact + tu * ccu * 16U;
@@ -3928,8 +3939,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
                     fin_q.total_cands = tc_eff;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = rb.pack_desc;
                     fin_q.offsets = rb.pack_offsets;
                     fin_q.legal_count = rb.lc + tu * bu;
@@ -3991,8 +4003,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardInput fin_q{};
                     fin_q.batch = B;
                     fin_q.total_cands = tc0;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = rb.desc_compact + tu * ccu * 16U;
                     fin_q.offsets = rb.offsets + tu * bu;
                     fin_q.legal_count = rb.lc + tu * bu;
@@ -4064,7 +4077,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     }
                     ++rng_tick;
                     RlTvCaptureArgs cap_a{};
-                    cap_a.tok_priv_b = rb.tok_priv + tu * bu * 39U * 104U;
+                    cap_a.tok_priv_b = rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats);
                     cap_a.events_b =
                         qcfg.enable_event_gru ? (rb.events_u32 + tu * bu * 72U) : nullptr;
                     cap_a.event_lens_b =
@@ -4627,8 +4640,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                             V72ForwardInput fin_anc{};
                             fin_anc.batch = b_eff;
                             fin_anc.total_cands = tc_eff;
-                            fin_anc.tokens_bf16 =
-                                reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                            fin_anc.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                                rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats)
+                            );
                             fin_anc.desc_i8 = rb.pack_desc;
                             fin_anc.offsets = rb.pack_offsets;
                             fin_anc.legal_count = rb.lc + tu * bu;
@@ -4670,8 +4684,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                             V72ForwardInput fin_anc{};
                             fin_anc.batch = B;
                             fin_anc.total_cands = tc0;
-                            fin_anc.tokens_bf16 =
-                                reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                            fin_anc.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                                rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats)
+                            );
                             fin_anc.desc_i8 = rb.desc_compact + tu * ccu * 16U;
                             fin_anc.offsets = rb.offsets + tu * bu;
                             fin_anc.legal_count = rb.lc + tu * bu;
@@ -5132,8 +5147,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardInput fin_a{};
                     fin_a.batch = b_eff;
                     fin_a.total_cands = tc_eff;
-                    fin_a.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rb.tok_pub + tu * bu * 39U * 96U);
+                    fin_a.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rb.tok_pub + tu * bu * static_cast<Sz>(kV72PublicWireFloats)
+                    );
                     fin_a.desc_i8 = desc_ptr;
                     fin_a.offsets = off_ptr;
                     fin_a.legal_count = rb.lc + tu * bu;
@@ -5715,8 +5731,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
                     fin_q.total_cands = tc_eff;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(rb.tok_priv + tu * bu * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        rb.tok_priv + tu * bu * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = desc_ptr;
                     fin_q.offsets = off_ptr;
                     fin_q.legal_count = rb.lc + tu * bu;
@@ -6110,8 +6127,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
                     fin_q.total_cands = tc_eff;
-                    fin_q.tokens_bf16 =
-                        reinterpret_cast<const Bf16*>(replay_ring.tok_priv + su * bu * 39U * 104U);
+                    fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                        replay_ring.tok_priv + su * bu * static_cast<Sz>(kV72PrivWireFloats)
+                    );
                     fin_q.desc_i8 = desc_ptr;
                     fin_q.offsets = off_ptr;
                     fin_q.legal_count = replay_ring.lc + su * bu;

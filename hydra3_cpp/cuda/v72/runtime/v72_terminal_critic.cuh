@@ -42,7 +42,7 @@ struct V72TerminalCriticRing {
     mahcu::LaneRolloutMeta* meta_pre_tb = nullptr;  // [T * B]
 
     // Lock-free flat global pending pool [pend_cap, ...] + per-lane linked list
-    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 104]
+    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 128]
     U32* pend_events = nullptr;  // [pend_cap, 72] (if has_eg)
     std::int32_t* pend_event_lens = nullptr;  // [pend_cap] (if has_eg)
     std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
@@ -55,7 +55,7 @@ struct V72TerminalCriticRing {
     U32* d_pend_overflow = nullptr;  // [1] overflow alert counter
 
     // Split verified training ring [cap, ...] (strictly training lanes (g&7)!=0)
-    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39 * 104]
+    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39 * 128]
     U32* ring_events = nullptr;  // [cap, 72] (if has_eg)
     std::int32_t* ring_event_lens = nullptr;  // [cap] (if has_eg)
     std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
@@ -66,7 +66,7 @@ struct V72TerminalCriticRing {
     U32* d_gen_verified = nullptr;  // [1] per-gen train+calib verified count
 
     // Split verified held-out calibration ring [calib_cap, ...] (strictly (g&7)==0; 0% leakage!)
-    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 104]
+    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 128]
     U32* calib_events = nullptr;  // [calib_cap, 72] (if has_eg)
     std::int32_t* calib_event_lens = nullptr;  // [calib_cap] (if has_eg)
     std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
@@ -76,7 +76,7 @@ struct V72TerminalCriticRing {
     U32* d_calib_cursor = nullptr;  // [1] calib_ring atomic cursor
 
     // Contiguous gathered lc=1 minibatch scratch [batch_tv, ...]
-    std::uint16_t* mb_tok_priv = nullptr;  // [batch_tv, 39 * 104]
+    std::uint16_t* mb_tok_priv = nullptr;  // [batch_tv, 39 * 128]
     U32* mb_events = nullptr;  // [batch_tv, 72] (if has_eg)
     std::int32_t* mb_event_lens = nullptr;  // [batch_tv] (if has_eg)
     std::int8_t* mb_desc16 = nullptr;  // [batch_tv, 16]
@@ -129,7 +129,7 @@ struct V72TerminalCriticRing {
 
         mal(meta_pre_tb, tb, "tv meta_pre_tb");
 
-        mal(pend_tok_priv, pc * 39U * 104U, "tv pend_tok");
+        mal(pend_tok_priv, pc * static_cast<Sz>(kV72PrivWireFloats), "tv pend_tok");
         if (has_eg) {
             mal(pend_events, pc * 72U, "tv pend_ev");
             mal(pend_event_lens, pc, "tv pend_evl");
@@ -143,7 +143,7 @@ struct V72TerminalCriticRing {
         mal(d_free_top, 1U, "tv free_top");
         mal(d_pend_overflow, 1U, "tv pend_ovf");
 
-        mal(ring_tok_priv, cu * 39U * 104U, "tv ring_tok");
+        mal(ring_tok_priv, cu * static_cast<Sz>(kV72PrivWireFloats), "tv ring_tok");
         if (has_eg) {
             mal(ring_events, cu * 72U, "tv ring_ev");
             mal(ring_event_lens, cu, "tv ring_evl");
@@ -155,7 +155,7 @@ struct V72TerminalCriticRing {
         mal(d_write_cursor, 1U, "tv cursor");
         mal(d_gen_verified, 1U, "tv gver");
 
-        mal(calib_tok_priv, ccu * 39U * 104U, "tv calib_tok");
+        mal(calib_tok_priv, ccu * static_cast<Sz>(kV72PrivWireFloats), "tv calib_tok");
         if (has_eg) {
             mal(calib_events, ccu * 72U, "tv calib_ev");
             mal(calib_event_lens, ccu, "tv calib_evl");
@@ -166,7 +166,7 @@ struct V72TerminalCriticRing {
         mal(calib_lambda, ccu, "tv calib_lam");
         mal(d_calib_cursor, 1U, "tv ccursor");
 
-        mal(mb_tok_priv, bt * 39U * 104U, "tv mb_tok");
+        mal(mb_tok_priv, bt * static_cast<Sz>(kV72PrivWireFloats), "tv mb_tok");
         if (has_eg) {
             mal(mb_events, bt * 72U, "tv mb_ev");
             mal(mb_event_lens, bt, "tv mb_evl");

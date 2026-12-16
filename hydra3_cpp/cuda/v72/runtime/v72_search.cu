@@ -21,8 +21,8 @@ using U32 = std::uint32_t;
 using U64 = std::uint64_t;
 
 constexpr int kMaxAct = 125;
-constexpr int kTokPubW = 96;
-constexpr int kTokPrivW = 104;
+constexpr int kTokPubW = kV72PublicWireWidth;  // 112
+constexpr int kTokPrivW = kV72PrivWireWidth;  // 128
 
 template <typename T>
 bool model_cfg_has_fact_a(const T* p) noexcept {
@@ -486,7 +486,7 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
 // and leaves already-tenpai sampled hands untouched.
 struct RiichiRepairArgs {
     mahcu::Tables tables{};
-    const Bf16* tok_pub_96 = nullptr;  // [39, 96]
+    const Bf16* tok_pub_96 = nullptr;  // [39, 112]
     const std::uint8_t* forbid_4x37_opt = nullptr;  // optional [4, 37]
     std::uint8_t* worlds_4x37 = nullptr;  // [K, 4, 37] in-place
     std::uint8_t* world_valid_out = nullptr;  // optional [K] 1 iff all riichi opps verified tenpai
@@ -899,14 +899,14 @@ __global__ void __launch_bounds__(128, 4) v72_search_enforce_riichi_tenpai_kerne
     }
 }
 
-// Kernel 2: Exact [39, 104] world-injection kernel (1 warp/world, 4 warps/CTA, STACK: 0).
-// Matches mahcu/cuda/packet_v72.cu cols 96..103 including live-wall vs dead-wall split,
+// Kernel 2: Exact [39, 128] world-injection kernel (1 warp/world, 4 warps/CTA, STACK: 0).
+// Matches mahcu/cuda/packet_v72.cu cols 112..127 including live-wall vs dead-wall split,
 // sampled ura-dora indicators, opponent river furiten, fast_can_win_mask, and opp_shanten!
 struct InjectWorldsArgs {
     mahcu::Tables tables{};
-    const Bf16* tok_pub_96 = nullptr;  // [39, 96]
+    const Bf16* tok_pub_96 = nullptr;  // [39, 112]
     const std::uint8_t* worlds_4x37 = nullptr;  // [K, 4, 37]
-    Bf16* tok_priv_104_out = nullptr;  // [K, 39, 104]
+    Bf16* tok_priv_104_out = nullptr;  // [K, 39, 128]
     int num_worlds = 0;
     U64 rng_seed = 0ULL;
     bool privq_factorization_a = false;
@@ -964,10 +964,20 @@ struct alignas(16) WorldWarpSmem {
     std::uint8_t hero_hand[34];
     std::uint8_t opp_red_mask[3];
     std::uint8_t opp_mc[3];
+    std::uint8_t opp_riichi[3];
+    std::uint8_t opp_concealed[3];
+    std::uint8_t opp_furiten[3];
+    std::int8_t opp_sh[3];
+    std::uint8_t opp_dora[3];
+    std::uint8_t opp_red[3];
+    std::uint8_t opp_ura[3];
+    std::uint8_t opp_deal_in_nf[3];
+    std::uint16_t opp_wait_live[3];
     U64 cw[3];
     int wall_rem;
     int wall_red5;
     int hero_deal_in;
+    int hero_nf_deal_in;
     int total_opp_tenpai;
 };
 
@@ -983,16 +993,18 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
     WorldWarpSmem& ws = s_all[warp];
 
     const auto* pub_u4 = reinterpret_cast<const uint4*>(a.tok_pub_96);
-    Bf16* dst104_bf = a.tok_priv_104_out + static_cast<Sz>(kw) * 39U * kTokPrivW;
-    auto* dst_u4 = reinterpret_cast<uint4*>(dst104_bf);
-    auto* dst104 = reinterpret_cast<std::uint16_t*>(dst104_bf);
+    Bf16* dst128_bf = a.tok_priv_104_out + static_cast<Sz>(kw) * 39U * kTokPrivW;
+    auto* dst_u4 = reinterpret_cast<uint4*>(dst128_bf);
+    auto* dst128 = reinterpret_cast<std::uint16_t*>(dst128_bf);
     const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
 
-    // 1. Broadcast public [39, 96] into [39, 104] cols 0..95 & zero cols 96..103 (all 32 lanes)
-    for (int idx = lane; idx < 39 * 13; idx += 32) {
-        const int row = idx / 13;
-        const int c4 = idx - row * 13;
-        dst_u4[idx] = (c4 < 12) ? pub_u4[row * 12 + c4] : z4;
+    // 1. Broadcast public [39, 112] into [39, 128] cols 0..111 & zero cols 112..127 (all 32 lanes)
+    constexpr int kPubU4 = kTokPubW / 8;  // 14
+    constexpr int kPrivU4 = kTokPrivW / 8;  // 16
+    for (int idx = lane; idx < 39 * kPrivU4; idx += 32) {
+        const int row = idx >> 4;
+        const int c4 = idx & 15;
+        dst_u4[idx] = (c4 < kPubU4) ? pub_u4[row * kPubU4 + c4] : z4;
     }
 
     // 2. Unpack sampled world [4, 37] -> folded 34-face opponent hands + unseen wall bag + red masks
@@ -1024,6 +1036,10 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
             ((w4[lane * 37 + 34] > 0U) ? 1U : 0U) | ((w4[lane * 37 + 35] > 0U) ? 2U : 0U) |
             ((w4[lane * 37 + 36] > 0U) ? 4U : 0U)
         );
+        ws.opp_riichi[lane] =
+            (__bfloat162float(a.tok_pub_96[(35 + lane) * kTokPubW + 94]) > 0.5F) ? 1U : 0U;
+        ws.opp_concealed[lane] =
+            (__bfloat162float(a.tok_pub_96[(35 + lane) * kTokPubW + 95]) > 0.5F) ? 1U : 0U;
     }
     __syncwarp();
 
@@ -1093,7 +1109,7 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
     }
     __syncwarp();
 
-    // 3. Exact SWAR fast_can_win_mask for all 3 opponents in parallel (lanes 0..2!)
+    // 3. Exact SWAR fast_can_win_mask + opp stats for all 3 opponents in parallel (lanes 0..2!)
     if (lane < 3) {
         const int z = lane;
         U32 hm = 0U;
@@ -1136,43 +1152,6 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
             cw |= s_kokushi_wait_mask(hm, hp, hs, hz);
         }
         ws.cw[z] = cw;
-    }
-    __syncwarp();
-
-    if (lane == 0) {
-        int hdi = 0;
-        const U64 any_cw = ws.cw[0] | ws.cw[1] | ws.cw[2];
-        for (int f = 0; f < 34; ++f) {
-            if (((any_cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
-                hdi += static_cast<int>(ws.hero_hand[f]);
-            }
-        }
-        ws.hero_deal_in = hdi;
-        ws.total_opp_tenpai =
-            (ws.cw[0] != 0ULL ? 1 : 0) + (ws.cw[1] != 0ULL ? 1 : 0) + (ws.cw[2] != 0ULL ? 1 : 0);
-    }
-    __syncwarp();
-
-    // 4. Write tile rows 0..33 cols 96..103 via 16-byte uint4 store (matches packet_v72.cu)
-    for (int f = lane; f < 34; f += 32) {
-        const std::uint16_t h0 = f2bf_u16(static_cast<float>(ws.opp_hand[0][f]) * 0.25F);
-        const std::uint16_t h1 = f2bf_u16(static_cast<float>(ws.opp_hand[1][f]) * 0.25F);
-        const std::uint16_t h2 = f2bf_u16(static_cast<float>(ws.opp_hand[2][f]) * 0.25F);
-        const std::uint16_t wb = f2bf_u16(static_cast<float>(ws.wall_bag[f]) * 0.25F);
-        const std::uint16_t w0 = f2bf_u16(((ws.cw[0] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
-        const std::uint16_t w1 = f2bf_u16(((ws.cw[1] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
-        const std::uint16_t w2 = f2bf_u16(((ws.cw[2] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
-        const std::uint16_t ur = a.privq_factorization_a
-            ? static_cast<std::uint16_t>(0U)
-            : f2bf_u16(static_cast<float>(ws.ura_mult[f]) * 0.25F);
-        *reinterpret_cast<uint4*>(dst104 + f * kTokPrivW + 96) =
-            make_uint4(pack2_u16(h0, h1), pack2_u16(h2, wb), pack2_u16(w0, w1), pack2_u16(w2, ur));
-    }
-
-    // 5. Opponent seat rows 35..37 cols 96..103 (lanes 0..2)
-    if (lane < 3) {
-        const int z = lane;
-        std::uint16_t* r = dst104 + (35 + z) * kTokPrivW;
         const int opp_sh = (a.tables.shanten != nullptr)
             ? s_opp_shanten(a.tables, ws.opp_hand[z], static_cast<int>(ws.opp_mc[z]))
             : 3;
@@ -1180,7 +1159,6 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         int opp_dora = 0;
         int ura_cnt = 0;
         bool river_furiten = false;
-        const U64 wm = ws.cw[z];
         for (int f = 0; f < 34; ++f) {
             const int dm = static_cast<int>(
                 fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 7]) * 4.0F + 0.5F)
@@ -1189,34 +1167,190 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
             if (!a.privq_factorization_a) {
                 ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
             }
-            if (((wm >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
+            if (((cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                 wait_live += static_cast<int>(ws.wall_bag[f]);
                 if (__bfloat162float(a.tok_pub_96[f * kTokPubW + 64 + z]) > 0.1F) {
                     river_furiten = true;
                 }
             }
         }
-        const int red_cnt = __popc(static_cast<U32>(ws.opp_red_mask[z]) & 7U);
-        r[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(opp_sh), 7.0F)));
-        r[97] = f2bf_u16(clamp01(static_cast<float>(wait_live) * (1.0F / 32.0F)));
-        r[98] = f2bf_u16(wm != 0ULL ? 1.0F : 0.0F);
-        r[99] = f2bf_u16(river_furiten ? 1.0F : 0.0F);
-        r[100] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
-        r[101] = f2bf_u16(clamp01(static_cast<float>(opp_dora) * 0.125F));
-        r[102] = a.privq_factorization_a ? static_cast<std::uint16_t>(0U)
-                                         : f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
-        r[103] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
+        int deal_in_nf = 0;
+        if (!river_furiten && cw != 0ULL) {
+            for (int f = 0; f < 34; ++f) {
+                if (((cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
+                    deal_in_nf += static_cast<int>(ws.hero_hand[f]);
+                }
+            }
+        }
+        ws.opp_furiten[z] = river_furiten ? 1U : 0U;
+        ws.opp_sh[z] = static_cast<std::int8_t>(opp_sh);
+        ws.opp_dora[z] = static_cast<std::uint8_t>(opp_dora);
+        ws.opp_red[z] =
+            static_cast<std::uint8_t>(__popc(static_cast<U32>(ws.opp_red_mask[z]) & 7U));
+        ws.opp_ura[z] = static_cast<std::uint8_t>(ura_cnt);
+        ws.opp_wait_live[z] = static_cast<std::uint16_t>(wait_live);
+        ws.opp_deal_in_nf[z] = static_cast<std::uint8_t>(deal_in_nf);
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        int hdi = 0;
+        int hdi_nf = 0;
+        const U64 any_cw = ws.cw[0] | ws.cw[1] | ws.cw[2];
+        const U64 any_nf = ((ws.opp_furiten[0] == 0U) ? ws.cw[0] : 0ULL) |
+            ((ws.opp_furiten[1] == 0U) ? ws.cw[1] : 0ULL) |
+            ((ws.opp_furiten[2] == 0U) ? ws.cw[2] : 0ULL);
+        for (int f = 0; f < 34; ++f) {
+            const U64 fb = 1ULL << static_cast<U32>(f);
+            if ((any_cw & fb) != 0ULL) {
+                hdi += static_cast<int>(ws.hero_hand[f]);
+            }
+            if ((any_nf & fb) != 0ULL) {
+                hdi_nf += static_cast<int>(ws.hero_hand[f]);
+            }
+        }
+        ws.hero_deal_in = hdi;
+        ws.hero_nf_deal_in = hdi_nf;
+        ws.total_opp_tenpai =
+            (ws.cw[0] != 0ULL ? 1 : 0) + (ws.cw[1] != 0ULL ? 1 : 0) + (ws.cw[2] != 0ULL ? 1 : 0);
+    }
+    __syncwarp();
+
+    // 4. Write tile rows 0..33 cols 112..127 via TWO 16-byte uint4 stores (matches packet_v72.cu)
+    const int dr0 = static_cast<int>(ws.opp_dora[0]) + static_cast<int>(ws.opp_red[0]);
+    const int dr1 = static_cast<int>(ws.opp_dora[1]) + static_cast<int>(ws.opp_red[1]);
+    const int dr2 = static_cast<int>(ws.opp_dora[2]) + static_cast<int>(ws.opp_red[2]);
+    for (int f = lane; f < 34; f += 32) {
+        const U64 fb = 1ULL << static_cast<U32>(f);
+        const std::uint16_t h0 = f2bf_u16(static_cast<float>(ws.opp_hand[0][f]) * 0.25F);
+        const std::uint16_t h1 = f2bf_u16(static_cast<float>(ws.opp_hand[1][f]) * 0.25F);
+        const std::uint16_t h2 = f2bf_u16(static_cast<float>(ws.opp_hand[2][f]) * 0.25F);
+        const std::uint16_t wb = f2bf_u16(static_cast<float>(ws.wall_bag[f]) * 0.25F);
+        const bool bw0 = (ws.cw[0] & fb) != 0ULL;
+        const bool bw1 = (ws.cw[1] & fb) != 0ULL;
+        const bool bw2 = (ws.cw[2] & fb) != 0ULL;
+        const std::uint16_t w0 = f2bf_u16(bw0 ? 1.0F : 0.0F);
+        const std::uint16_t w1 = f2bf_u16(bw1 ? 1.0F : 0.0F);
+        const std::uint16_t w2 = f2bf_u16(bw2 ? 1.0F : 0.0F);
+        const std::uint16_t ur = a.privq_factorization_a
+            ? static_cast<std::uint16_t>(0U)
+            : f2bf_u16(static_cast<float>(ws.ura_mult[f]) * 0.25F);
+
+        const bool nf0 = bw0 && (ws.opp_furiten[0] == 0U);
+        const bool nf1 = bw1 && (ws.opp_furiten[1] == 0U);
+        const bool nf2 = bw2 && (ws.opp_furiten[2] == 0U);
+        int max_dw = 0;
+        if (nf0 && dr0 > max_dw) {
+            max_dw = dr0;
+        }
+        if (nf1 && dr1 > max_dw) {
+            max_dw = dr1;
+        }
+        if (nf2 && dr2 > max_dw) {
+            max_dw = dr2;
+        }
+        const bool any_rii_w = (bw0 && ws.opp_riichi[0] != 0U) || (bw1 && ws.opp_riichi[1] != 0U) ||
+            (bw2 && ws.opp_riichi[2] != 0U);
+        const bool any_dama_w = (bw0 && ws.opp_riichi[0] == 0U && ws.opp_concealed[0] != 0U) ||
+            (bw1 && ws.opp_riichi[1] == 0U && ws.opp_concealed[1] != 0U) ||
+            (bw2 && ws.opp_riichi[2] == 0U && ws.opp_concealed[2] != 0U);
+
+        auto* r4 = reinterpret_cast<uint4*>(dst128 + f * kTokPrivW + 112);
+        r4[0] =
+            make_uint4(pack2_u16(h0, h1), pack2_u16(h2, wb), pack2_u16(w0, w1), pack2_u16(w2, ur));
+        r4[1] = make_uint4(
+            pack2_u16(f2bf_u16(nf0 ? 1.0F : 0.0F), f2bf_u16(nf1 ? 1.0F : 0.0F)),
+            pack2_u16(f2bf_u16(nf2 ? 1.0F : 0.0F), f2bf_u16((nf0 || nf1 || nf2) ? 1.0F : 0.0F)),
+            pack2_u16(
+                f2bf_u16(clamp01(static_cast<float>(max_dw) * 0.125F)),
+                f2bf_u16(any_rii_w ? 1.0F : 0.0F)
+            ),
+            pack2_u16(f2bf_u16(any_dama_w ? 1.0F : 0.0F), 0U)
+        );
     }
 
-    // 6. Hero seat row 34 & Match row 38 cols 96..103 (lane 3)
+    // 5. Opponent seat rows 35..37 cols 112..127 (lanes 0..2)
+    if (lane < 3) {
+        const int z = lane;
+        std::uint16_t* r = dst128 + (35 + z) * kTokPrivW;
+        const int opp_sh = static_cast<int>(ws.opp_sh[z]);
+        const int wait_live = static_cast<int>(ws.opp_wait_live[z]);
+        const bool tenpai = ws.cw[z] != 0ULL;
+        const bool fur = ws.opp_furiten[z] != 0U;
+        const int red_cnt = static_cast<int>(ws.opp_red[z]);
+        const int opp_dora = static_cast<int>(ws.opp_dora[z]);
+        const int ura_cnt = static_cast<int>(ws.opp_ura[z]);
+        r[112] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(opp_sh), 7.0F)));
+        r[113] = f2bf_u16(clamp01(static_cast<float>(wait_live) * (1.0F / 32.0F)));
+        r[114] = f2bf_u16(tenpai ? 1.0F : 0.0F);
+        r[115] = f2bf_u16(fur ? 1.0F : 0.0F);
+        r[116] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
+        r[117] = f2bf_u16(clamp01(static_cast<float>(opp_dora) * 0.125F));
+        r[118] = a.privq_factorization_a ? static_cast<std::uint16_t>(0U)
+                                         : f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
+        r[119] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
+        r[120] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.opp_deal_in_nf[z]), 14.0F)));
+        r[121] = f2bf_u16(opp_sh == 1 ? 1.0F : 0.0F);
+        r[122] =
+            f2bf_u16((tenpai && ws.opp_riichi[z] == 0U && ws.opp_concealed[z] != 0U) ? 1.0F : 0.0F);
+        r[123] = f2bf_u16(clamp01(static_cast<float>(opp_dora + red_cnt) * 0.125F));
+        r[124] = !fur ? f2bf_u16(clamp01(static_cast<float>(wait_live) * (1.0F / 32.0F))) : 0U;
+    }
+
+    // 6. Hero seat row 34 & Match row 38 cols 112..127 (lane 3)
     if (lane == 3) {
-        std::uint16_t* r34 = dst104 + 34 * kTokPrivW;
-        std::uint16_t* r38 = dst104 + 38 * kTokPrivW;
-        r34[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
-        r34[100] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
-        r38[96] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.wall_red5), 3.0F)));
-        r38[97] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
-        r38[98] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.wall_rem), 70.0F));
+        std::uint16_t* r34 = dst128 + 34 * kTokPrivW;
+        std::uint16_t* r38 = dst128 + 38 * kTokPrivW;
+        int n_ii = 0;
+        int n_dama = 0;
+        bool any_ft = false;
+        int sum_dr = 0;
+        int max_dr = 0;
+        int min_sh = 14;
+        int sum_wl = 0;
+        int sum_r5 = 0;
+#pragma unroll
+        for (int z = 0; z < 3; ++z) {
+            const int sh = static_cast<int>(ws.opp_sh[z]);
+            const bool tp = ws.cw[z] != 0ULL;
+            const int dr = static_cast<int>(ws.opp_dora[z]) + static_cast<int>(ws.opp_red[z]);
+            if (sh == 1) {
+                ++n_ii;
+            }
+            if (tp && ws.opp_riichi[z] == 0U && ws.opp_concealed[z] != 0U) {
+                ++n_dama;
+            }
+            if (tp && ws.opp_furiten[z] != 0U) {
+                any_ft = true;
+            }
+            sum_dr += dr;
+            if (dr > max_dr) {
+                max_dr = dr;
+            }
+            if (sh < min_sh) {
+                min_sh = sh;
+            }
+            sum_wl += static_cast<int>(ws.opp_wait_live[z]);
+            sum_r5 += static_cast<int>(ws.opp_red[z]);
+        }
+        r34[112] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
+        r34[116] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
+        r34[120] = f2bf_u16(ws.hero_nf_deal_in > 0 ? 1.0F : 0.0F);
+        r34[121] = f2bf_u16(__fdiv_rn(static_cast<float>(n_ii), 3.0F));
+        r34[122] = f2bf_u16(clamp01(static_cast<float>(sum_dr) * 0.125F));
+        r34[123] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(max_dr), 6.0F)));
+        r34[124] = f2bf_u16(__fdiv_rn(static_cast<float>(n_dama), 3.0F));
+        r34[125] = f2bf_u16(any_ft ? 1.0F : 0.0F);
+
+        r38[112] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.wall_red5), 3.0F)));
+        r38[113] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.total_opp_tenpai), 3.0F));
+        r38[114] = f2bf_u16(__fdiv_rn(static_cast<float>(ws.wall_rem), 70.0F));
+        r38[120] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(min_sh), 7.0F)));
+        r38[121] = f2bf_u16(clamp01(static_cast<float>(sum_wl) * (1.0F / 32.0F)));
+        r38[122] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(sum_r5), 3.0F)));
+        r38[123] = f2bf_u16(__fdiv_rn(static_cast<float>(n_dama), 3.0F));
+        r38[124] = f2bf_u16(__fdiv_rn(static_cast<float>(n_ii), 3.0F));
+        r38[125] = f2bf_u16(any_ft ? 1.0F : 0.0F);
     }
 }
 
@@ -1694,7 +1828,7 @@ V72SearchResult V72SearchEngine::search_decision(
     const bool fact_a = mahcu::cuda_detail::get_packet_v72_priv_factorization_a_tls() ||
         model_cfg_has_fact_a(privq_opt);
 
-    // 3. Inject all K worlds into [K, 39, 104] (exact SWAR can_win_mask, opp_shanten, ura, furiten!)
+    // 3. Inject all K worlds into [K, 39, 128] (exact SWAR can_win_mask, opp_shanten, ura, furiten!)
     v72_search_inject_worlds_kernel<<<static_cast<unsigned int>((K + 3) / 4), 128U, 0U, stream>>>(
         {d_tables_,
          state.tok_v72_pub_bf16,

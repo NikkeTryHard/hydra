@@ -362,9 +362,9 @@ struct DistillBuffers {
         ck(cudaMallocHost(&h_nf_pinned, sizeof(U32)), "distill host nf");
         mal(tok71_bf16, b * 39U * 64U);
         mal(tok71_f32, b * 39U * 64U);
-        mal(tok72_pub_bf16, b * 39U * 96U);
+        mal(tok72_pub_bf16, b * static_cast<Sz>(kV72PublicWireFloats));
         if (want_priv) {
-            mal(tok72_priv_bf16, b * 39U * 104U);
+            mal(tok72_priv_bf16, b * static_cast<Sz>(kV72PrivWireFloats));
         }
         mal(desc_dense, b * static_cast<Sz>(kMaxActV71) * 16U);
         mal(desc_compact, static_cast<Sz>(cap_cands) * 16U);

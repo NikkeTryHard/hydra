@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalG
     const int tid = static_cast<int>(threadIdx.x);
     if (slot >= a.active_n) {
         if (a.tok72_compact != nullptr) {
-            constexpr Sz kTok72U4 = (39U * 96U) / 8U;
+            constexpr Sz kTok72U4 = static_cast<Sz>(kV72PublicWireFloats) / 8U;
             auto* dst =
                 reinterpret_cast<uint4*>(a.tok72_compact) + static_cast<Sz>(slot) * kTok72U4;
             const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalG
         }
     }
     if (a.tok72_compact != nullptr) {
-        constexpr Sz kTok72U4 = (39U * 96U) / 8U;
+        constexpr Sz kTok72U4 = static_cast<Sz>(kV72PublicWireFloats) / 8U;
         const auto* src =
             reinterpret_cast<const uint4*>(a.tok72_bf16) + static_cast<Sz>(g) * kTok72U4;
         auto* dst = reinterpret_cast<uint4*>(a.tok72_compact) + static_cast<Sz>(slot) * kTok72U4;
@@ -655,8 +655,8 @@ struct EvalBuffers {
             mal(opp_logits, static_cast<Sz>(cap_cands));
         }
         if (need_v72) {
-            mal(tok72_pub_bf16, b * 39U * 96U);
-            mal(tok72_compact_bf16, cb * 39U * 96U);
+            mal(tok72_pub_bf16, b * static_cast<Sz>(kV72PublicWireFloats));
+            mal(tok72_compact_bf16, cb * static_cast<Sz>(kV72PublicWireFloats));
             mal(events_u32, b * 72U);
             mal(events_compact_u32, cb * 72U);
             mal(event_lens, b);

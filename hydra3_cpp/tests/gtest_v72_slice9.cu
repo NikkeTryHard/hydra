@@ -68,13 +68,28 @@ TEST(V72Slice9, Fast12mDistillFromV72TeacherAndGate4Latency) {
     std::uint8_t* d_lc = nullptr;
     std::uint32_t* d_ev = nullptr;
     std::int32_t* d_evl = nullptr;
-    ASSERT_EQ(cudaMalloc(&d_tok, static_cast<std::size_t>(B) * 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_tok,
+            static_cast<std::size_t>(B) *
+                static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMalloc(&d_desc, static_cast<std::size_t>(TC) * 16U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_off, static_cast<std::size_t>(B) * 4U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_lc, static_cast<std::size_t>(B)), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_ev, static_cast<std::size_t>(B) * 72U * 4U), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_evl, static_cast<std::size_t>(B) * 4U), cudaSuccess);
-    ASSERT_EQ(cudaMemset(d_tok, 0, static_cast<std::size_t>(B) * 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(
+            d_tok,
+            0,
+            static_cast<std::size_t>(B) *
+                static_cast<std::size_t>(hydra3::v72::kV72PublicWireFloats) * 2U
+        ),
+        cudaSuccess
+    );
     ASSERT_EQ(cudaMemset(d_desc, 0, static_cast<std::size_t>(TC) * 16U), cudaSuccess);
     ASSERT_EQ(cudaMemset(d_ev, 0, static_cast<std::size_t>(B) * 72U * 4U), cudaSuccess);
 

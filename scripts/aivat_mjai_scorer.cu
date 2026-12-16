@@ -539,10 +539,10 @@ inline void get_full_hand34(const mahcu::State& st, int p, int out34[34]) noexce
     }
 }
 
-// Factorization-A privileged [39, 104] token encoder:
+// Factorization-A privileged [39, 128] token encoder:
 // NEVER reads st.round.deck or st.round.ura_dora_indicators (both must be -1).
 // Populates wall_bag / wall_red5 / opp_wait_live strictly from unified pre-reveal unseen37
-// scaled by (wall_rem / N_unseen) and forces col 103 & rows 35..37 col 102 == 0.0F!
+// scaled by (wall_rem / N_unseen) and forces col 119 & rows 35..37 col 118 == 0.0F!
 inline void encode_priv_tokens_factorA(
     const mahcu::Tables& tables,
     const mahcu::State& st_in,
@@ -562,6 +562,7 @@ inline void encode_priv_tokens_factorA(
     mahcu::V72EncodeMeta meta{};
     meta.lambda_id = 2;
     meta.lambda_val = 8.5F;
+    meta.privq_factorization_a = true;
     mahcu::encode_priv_tokens_v72(tables, st, rules, meta, out_priv_bf16);
 
     // Overwrite wall-derived cols strictly from unified unseen37 * (wall_rem / n_unseen)
@@ -579,23 +580,30 @@ inline void encode_priv_tokens_factorA(
     };
 
     for (int f = 0; f < 34; ++f) {
-        put(f, 99, static_cast<float>(u34[f]) * scale * 0.25F);
-        put(f, 103, 0.0F);  // strictly zero ura_mult
+        put(f, 115, static_cast<float>(u34[f]) * scale * 0.25F);
+        put(f, 119, 0.0F);  // strictly zero ura_mult
     }
-    put(38, 96, std::clamp(static_cast<float>(u_red5) * scale / 3.0F, 0.0F, 1.0F));
+    put(38, 112, std::clamp(static_cast<float>(u_red5) * scale / 3.0F, 0.0F, 1.0F));
 
     mahcu::BeliefTargetsV71 bel{};
     mahcu::extract_belief_targets_v71(st, bel, &tables);
+    const int actor = static_cast<int>(st.current_player);
+    float sum_opp_wait_exp = 0.0F;
     for (int o = 0; o < 3; ++o) {
+        const int op = (actor + 1 + o) & 3;
         float opp_wait_exp = 0.0F;
         for (int f = 0; f < 34; ++f) {
             if (((bel.b2b_waits[o] >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                 opp_wait_exp += static_cast<float>(u34[f]) * scale;
             }
         }
-        put(35 + o, 97, std::clamp(opp_wait_exp / 32.0F, 0.0F, 1.0F));
-        put(35 + o, 102, 0.0F);  // strictly zero ura_cnt
+        sum_opp_wait_exp += opp_wait_exp;
+        const float wait_norm = std::clamp(opp_wait_exp / 32.0F, 0.0F, 1.0F);
+        put(35 + o, 113, wait_norm);
+        put(35 + o, 118, 0.0F);  // strictly zero ura_cnt
+        put(35 + o, 124, !mahcu::is_furiten(st.players, op) ? wait_norm : 0.0F);
     }
+    put(38, 121, std::clamp(sum_opp_wait_exp / 32.0F, 0.0F, 1.0F));
 }
 
 struct StyleCounts {

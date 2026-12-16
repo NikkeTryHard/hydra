@@ -42,7 +42,7 @@ struct V72SearchConfig {
 };
 
 struct V72SearchStateInput {
-    const __nv_bfloat16* tok_v72_pub_bf16 = nullptr;  // [39, 96] on device
+    const __nv_bfloat16* tok_v72_pub_bf16 = nullptr;  // [39, 112] on device
     const std::int8_t* desc_i8 = nullptr;  // [legal_count, 16] on device
     int legal_count = 0;  // 1..125
     const std::uint32_t* events_u32 = nullptr;  // optional [event_len] on device
@@ -150,7 +150,7 @@ private:
     std::int32_t* d_evlen1_ = nullptr;
     std::uint8_t* d_worlds_4x37_ = nullptr;  // [max_K, 4, 37]
     std::uint8_t* d_world_valid_ = nullptr;  // [max_K] 1 iff all declared-riichi opps are tenpai
-    __nv_bfloat16* d_tok_priv_k_ = nullptr;  // [max_K, 39, 104]
+    __nv_bfloat16* d_tok_priv_k_ = nullptr;  // [max_K, 39, 128]
     std::int8_t* d_desc_k_ = nullptr;  // [max_K * 125, 16]
     std::uint32_t* d_offs_k_ = nullptr;  // [max_K]
     std::uint8_t* d_lc_k_ = nullptr;  // [max_K]

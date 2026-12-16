@@ -177,8 +177,8 @@ struct V72ModelParams {
     ) const;
     void load_safetensors(const std::string& path, bool load_into_ema = false) const;
     // Warm-starts a PrivQCritic from a pretrained Actor with identical backbone geometry:
-    // copies all matching trunk/Event-GRU/scorer/critic tensors, copies actor.stem.w[:, 0..95]
-    // with zero-init on privileged cols 96..103, and keeps Q-output weights zero-initialized.
+    // copies all matching trunk/Event-GRU/scorer/critic tensors, copies actor.stem.w[:, 0..111]
+    // with zero-init on privileged cols 112..127, and keeps Q-output weights zero-initialized.
     void init_privq_from_actor(const V72ModelParams& actor, cudaStream_t stream = nullptr) const;
 };
 

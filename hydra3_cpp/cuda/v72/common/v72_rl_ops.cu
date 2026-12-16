@@ -2223,9 +2223,12 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
     const int ch_b = __shfl_sync(kFullMask, ch_v, 0);
     const Sz su = static_cast<Sz>(slot_id);
 
-    const U32* src_tp = reinterpret_cast<const U32*>(a.tok_priv_b + static_cast<Sz>(g) * 4056U);
-    U32* dst_tp = reinterpret_cast<U32*>(a.pend_tok_priv + su * 4056U);
-    for (int idx = lane; idx < 2028; idx += 32) {
+    constexpr Sz kPrivFloats = static_cast<Sz>(kV72PrivWireFloats);
+    constexpr int kPrivU32 = kV72PrivWireFloats / 2;
+    const U32* src_tp =
+        reinterpret_cast<const U32*>(a.tok_priv_b + static_cast<Sz>(g) * kPrivFloats);
+    U32* dst_tp = reinterpret_cast<U32*>(a.pend_tok_priv + su * kPrivFloats);
+    for (int idx = lane; idx < kPrivU32; idx += 32) {
         dst_tp[idx] = src_tp[idx];
     }
     if (a.events_b != nullptr && a.pend_events != nullptr) {
@@ -2317,9 +2320,11 @@ __global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCom
 
         if (dst_i >= 0) {
             const Sz du = static_cast<Sz>(dst_i);
-            const U32* src_tp = reinterpret_cast<const U32*>(a.pend_tok_priv + su * 4056U);
-            U32* dst_tp = reinterpret_cast<U32*>(dst_tok + du * 4056U);
-            for (int idx = lane; idx < 2028; idx += 32) {
+            constexpr Sz kPrivFloats = static_cast<Sz>(kV72PrivWireFloats);
+            constexpr int kPrivU32 = kV72PrivWireFloats / 2;
+            const U32* src_tp = reinterpret_cast<const U32*>(a.pend_tok_priv + su * kPrivFloats);
+            U32* dst_tp = reinterpret_cast<U32*>(dst_tok + du * kPrivFloats);
+            for (int idx = lane; idx < kPrivU32; idx += 32) {
                 dst_tp[idx] = src_tp[idx];
             }
             if (a.pend_events != nullptr && dst_ev_arr != nullptr) {
@@ -2383,9 +2388,11 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
     const Sz su = static_cast<Sz>(src_i);
     const Sz du = static_cast<Sz>(i);
 
-    const U32* src_tp = reinterpret_cast<const U32*>(a.ring_tok_priv + su * 4056U);
-    U32* dst_tp = reinterpret_cast<U32*>(a.out_tok_priv + du * 4056U);
-    for (int idx = lane; idx < 2028; idx += 32) {
+    constexpr Sz kPrivFloats = static_cast<Sz>(kV72PrivWireFloats);
+    constexpr int kPrivU32 = kV72PrivWireFloats / 2;
+    const U32* src_tp = reinterpret_cast<const U32*>(a.ring_tok_priv + su * kPrivFloats);
+    U32* dst_tp = reinterpret_cast<U32*>(a.out_tok_priv + du * kPrivFloats);
+    for (int idx = lane; idx < kPrivU32; idx += 32) {
         dst_tp[idx] = src_tp[idx];
     }
     if (a.ring_events != nullptr && a.out_events != nullptr) {
@@ -2633,7 +2640,9 @@ __global__ void __launch_bounds__(256, 4) v72_imag_deal_stamp_lambda_kernel(
     const std::uint16_t one_u16 = __bfloat16_as_ushort(__float2bfloat16(1.0F));
     const std::uint16_t zero_u16 = __bfloat16_as_ushort(__float2bfloat16(0.0F));
     const std::uint16_t val_u16 = __bfloat16_as_ushort(__float2bfloat16(lnorm));
-    std::uint16_t* r_priv = a.tok_priv_bf16 + (static_cast<Sz>(k) * 39U + 38U) * 104U;
+    std::uint16_t* r_priv = a.tok_priv_bf16 +
+        (static_cast<Sz>(k) * static_cast<Sz>(kV72SeqLen) + 38U) *
+            static_cast<Sz>(kV72PrivWireWidth);
 #pragma unroll
     for (int i = 0; i < 5; ++i) {
         r_priv[81 + i] = (i == lid) ? one_u16 : zero_u16;
