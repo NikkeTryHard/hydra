@@ -1922,9 +1922,16 @@ void process_single_game(
             if (dvec.size() == 4U) {
                 for (int p = 0; p < 4; ++p) ryukyoku_deltas[p] = dvec[static_cast<Sz>(p)];
             }
-            // Detect kyuushu kyuuhai (abortive draw on pure first turn with 0 deltas)
+            // Detect kyuushu kyuuhai (never miscount suufon_renda!)
             const auto reason = json_get_str(ln, "reason");
-            if (reason == "kyuushu_kyuuhai" || (wall_rem >= 66 && !any_call_this_kyoku && ryukyoku_deltas[0] == 0 && ryukyoku_deltas[1] == 0 && ryukyoku_deltas[2] == 0 && ryukyoku_deltas[3] == 0)) {
+            const bool is_kyuushu_reason =
+                (reason == "kyuushu_kyuuhai" || reason == "kyushu_kyuhai");
+            const bool is_other_known_abort =
+                (!reason.empty() && !is_kyuushu_reason);
+            if (is_kyuushu_reason ||
+                (!is_other_known_abort && wall_rem >= 66 && !any_call_this_kyoku &&
+                 ryukyoku_deltas[0] == 0 && ryukyoku_deltas[1] == 0 &&
+                 ryukyoku_deltas[2] == 0 && ryukyoku_deltas[3] == 0)) {
                 const int act = static_cast<int>(st.current_player);
                 if (act == hero) ++rec.chal_style.kyuushu_taken;
                 else ++rec.champ_style.kyuushu_taken;
@@ -1942,9 +1949,21 @@ void process_single_game(
         }
     }
 
-    // Final game scores & ranks (remaining kyotaku goes to 1st on end_game if needed)
-    // Wait: libriichi already applies kyotaku inside final hora/ryukyoku or keeps final scores;
-    // verify conservation: sum(cur_scores) + 1000*rem_kyotaku == 100000
+    // Final game scores & ranks: Tenhou/MahJax/RiichiEnv award any leftover kyotaku
+    // on an abortive/exhaustive end_game to the top seat (preserving sum == 100,000).
+    if (kyotaku > 0) {
+        const int tot_sc = cur_scores[0] + cur_scores[1] + cur_scores[2] + cur_scores[3];
+        if (tot_sc + kyotaku * 1000 == 100000) {
+            const auto pre_rks = compute_ranks_from_scores(cur_scores);
+            for (int p = 0; p < 4; ++p) {
+                if (pre_rks[p] == 0) {
+                    cur_scores[p] += kyotaku * 1000;
+                    break;
+                }
+            }
+            kyotaku = 0;
+        }
+    }
     const auto rks = compute_ranks_from_scores(cur_scores);
     rec.final_rank = rks[hero];
     rec.final_score = cur_scores[hero];
@@ -2282,6 +2301,9 @@ int main(int argc, char** argv) {
 
         // Optional GPU PrivQCritic
         const bool use_privq = !privq_ckpt.empty();
+        if (use_privq && k_brick <= 0) {
+            throw std::invalid_argument("--k-brick must be > 0 when --privq is enabled");
+        }
         std::unique_ptr<hydra3::v72::V72ModelParams> privq;
         std::unique_ptr<hydra3::v72::V72ModelWorkspace> ws;
         cudaStream_t stream = nullptr;

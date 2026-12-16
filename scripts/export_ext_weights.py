@@ -127,7 +127,7 @@ def main() -> None:
     ap.add_argument(
         "--mortal-pth",
         type=Path,
-        default=Path("v7/v7.1/eval/mortal-models/v4/model_v4_20240308_best_min.pth"),
+        default=Path("v7/v7.1/eval/mortal-models/v4/model_v4_20240308_mortal_min.pth"),
     )
     ap.add_argument(
         "--mortal-out",

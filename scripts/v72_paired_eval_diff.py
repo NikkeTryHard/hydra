@@ -5,8 +5,8 @@ Usage:
   python3 scripts/v72_paired_eval_diff.py cand_a.json cand_b.json [--raw]
 
 Computes the exact paired difference `d_q = PL120_A[q] - PL120_B[q]` across matching duplicate-deal
-groups (requiring identical `seed`, `bidirectional`, `opp_type`, and quad count), eliminating the
-between-deal variance that inflates naive unpaired difference SEs.
+groups (requiring identical `seed`, `bidirectional`, `indep_dir_seeds`, `opp_type`, and quad count),
+eliminating the between-deal variance that inflates naive unpaired difference SEs.
 """
 
 from __future__ import annotations
@@ -107,6 +107,11 @@ def main() -> int:
         action="store_true",
         help="Warn instead of failing if seed/opp_type metadata differs",
     )
+    ap.add_argument(
+        "--allow-seed-mismatch",
+        action="store_true",
+        help="Warn instead of failing if indep_dir_seeds differs between eval JSONs",
+    )
     args = ap.parse_args()
 
     da = json.loads(args.eval_a.read_text(encoding="utf-8"))
@@ -120,6 +125,20 @@ def main() -> int:
             else:
                 print(f"[ERROR] {msg}", file=sys.stderr)
                 return 2
+
+    indep_a = bool(da.get("indep_dir_seeds", False))
+    indep_b = bool(db.get("indep_dir_seeds", False))
+    if indep_a != indep_b:
+        msg = (
+            f"indep_dir_seeds mismatch: A={indep_a!r} (raw={da.get('indep_dir_seeds')!r}) "
+            f"vs B={indep_b!r} (raw={db.get('indep_dir_seeds')!r}) — cannot silently pair "
+            f"independent vs coupled directional seeds (pass --allow-seed-mismatch to override)"
+        )
+        if args.allow_seed_mismatch:
+            print(f"[WARN] {msg}", file=sys.stderr)
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+            return 2
 
     field = "quad_raw_pl120_net" if args.raw else "quad_pl120_net"
     va = da.get(field)
@@ -160,6 +179,8 @@ def main() -> int:
         "field": field,
         "paired_groups": n,
         "seed": da.get("seed"),
+        "indep_dir_seeds_a": indep_a,
+        "indep_dir_seeds_b": indep_b,
         "mean_a_pl120": round(mean_a, 4),
         "mean_b_pl120": round(mean_b, 4),
         "paired_diff_pl120": round(mean_d, 4),
